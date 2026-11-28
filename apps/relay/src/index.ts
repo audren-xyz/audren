@@ -21,7 +21,11 @@ import {
   validateRelaySubmission,
   type ValidatedAudrenInstruction,
 } from './policy/firewall'
-import { RelayGuard, normalizeClientIpForRateLimit } from './policy/guard-do'
+import {
+  OPEN_PAGE_LOCK_TTL_MS,
+  RelayGuard,
+  normalizeClientIpForRateLimit,
+} from './policy/guard-do'
 import {
   computeNativeFeeQuote,
   computeSwapFeePlan,
@@ -704,14 +708,26 @@ interface RelayerSignerEntry {
   pubkeyB58: string
 }
 
+const RELAYER_PUBKEY_MEMO = new Map<string, { pubkey: Uint8Array; pubkeyB58: string }>()
+
 function getRelayerPoolForCluster(env: Env, cluster: Cluster): RelayerSignerEntry[] {
   const secrets = getRelayerSecretsB64(env, cluster)
   const out: RelayerSignerEntry[] = []
   for (const raw of secrets) {
     const secret32 = decodeRelayerSecret(raw)
     if (!secret32) continue
-    const pubkey = ed25519.getPublicKey(secret32)
-    out.push({ secret32, pubkey, pubkeyB58: base58Encode(pubkey) })
+    // Key memoization by SHA-256(secret32) rather than raw plaintext secret material.
+    const cacheKey = toHex(sha256(secret32))
+    let derived = RELAYER_PUBKEY_MEMO.get(cacheKey)
+    if (!derived) {
+      const pubkey = ed25519.getPublicKey(secret32)
+      derived = { pubkey, pubkeyB58: base58Encode(pubkey) }
+      if (RELAYER_PUBKEY_MEMO.size >= 32) {
+        RELAYER_PUBKEY_MEMO.clear()
+      }
+      RELAYER_PUBKEY_MEMO.set(cacheKey, derived)
+    }
+    out.push({ secret32, pubkey: derived.pubkey, pubkeyB58: derived.pubkeyB58 })
   }
   return out
 }
@@ -908,14 +924,23 @@ async function handleStats(request: Request, env: Env): Promise<Response> {
   if (STATS_CACHE && STATS_CACHE.key === statsKey && STATS_CACHE.expiresAt > now) {
     return json(request, cfg.corsOrigins, STATS_CACHE.payload)
   }
-  const guard = getGuardStub(env)
-  const stats = await guard.stats({
-    mainnet: Number(cfg.maxDailySponsoredLamports.mainnet) / 1e9,
-    devnet: Number(cfg.maxDailySponsoredLamports.devnet) / 1e9,
-  })
-  const payload = { ok: true, ...stats }
-  STATS_CACHE = { key: statsKey, expiresAt: now + STATS_CACHE_TTL_MS, payload }
-  return json(request, cfg.corsOrigins, payload)
+  try {
+    const guard = getGuardStub(env)
+    const stats = await guard.stats({
+      mainnet: Number(cfg.maxDailySponsoredLamports.mainnet) / 1e9,
+      devnet: Number(cfg.maxDailySponsoredLamports.devnet) / 1e9,
+    })
+    const payload = { ok: true, ...stats }
+    STATS_CACHE = { key: statsKey, expiresAt: now + STATS_CACHE_TTL_MS, payload }
+    return json(request, cfg.corsOrigins, payload)
+  } catch (err) {
+    return json(
+      request,
+      cfg.corsOrigins,
+      { error: sanitizeError(err, 'Failed to read relay stats'), code: 'STATS_UNAVAILABLE' },
+      503,
+    )
+  }
 }
 
 async function handleFeeQuote(request: Request, env: Env): Promise<Response> {
@@ -1006,6 +1031,11 @@ async function handleFeeQuote(request: Request, env: Env): Promise<Response> {
       }
       extraAtaMints.push(part)
     }
+  }
+  // Private transfers (`op === 'transfer'`) forbid `setupAtas` in the firewall, so ignore any
+  // caller-supplied `extraAtaMints` to prevent unauthenticated RPC mint-meta amplification.
+  if (op === 'transfer' && extraAtaMints.length > 0) {
+    extraAtaMints.length = 0
   }
 
   let shardId: number | undefined
@@ -1189,12 +1219,10 @@ async function handleFeeQuote(request: Request, env: Env): Promise<Response> {
       return json(request, cfg.corsOrigins, quote)
     }
 
-    const [mintMetasWithData, rentSchedule, prices] = await Promise.all([
+    // Fetch on-chain mint metadata first so random invalid pubkeys never burn paid Jupiter Price v3 quota.
+    const [mintMetasWithData, rentSchedule] = await Promise.all([
       fetchMintMetasWithData(rpcUrl, [rawMint, ...extraAtaMints]),
       fetchLiveRentSchedule(rpcUrl),
-      cluster === 'mainnet'
-        ? fetchMintPricesUsd(env, [WSOL_MINT_STR, rawMint])
-        : Promise.resolve({} as Record<string, number>),
     ])
     const entry = mintMetasWithData[rawMint]
     const meta = entry?.meta
@@ -1206,6 +1234,16 @@ async function handleFeeQuote(request: Request, env: Env): Promise<Response> {
         400,
       )
     }
+    const priceMints =
+      cluster === 'mainnet'
+        ? cfg.selfPayFeeMints.has(rawMint)
+          ? [WSOL_MINT_STR, rawMint]
+          : [WSOL_MINT_STR]
+        : []
+    const prices =
+      priceMints.length > 0
+        ? await fetchMintPricesUsd(env, priceMints)
+        : ({} as Record<string, number>)
     const hasTransferFeeExt = Boolean(meta.safety?.hasTransferFeeConfigExt)
     const feeAtaByteLen =
       meta.safety?.ataByteLen ?? computeToken2022AtaByteLen(meta.tokenProgram, entry?.rawBytes)
@@ -1415,14 +1453,11 @@ async function handleSwapQuote(request: Request, env: Env): Promise<Response> {
   const escrowPubkey = base58Encode(deriveEscrowPda(0, shardId).address)
 
   try {
-    // Dynamically fetch on-chain mint metadata (tokenProgram + decimals + Token-2022 TLV bytes),
-    // live rent schedule, and live USD prices — ZERO hardcoded mint lists or rent estimates!
-    const [mintMetasWithData, rentSchedule, prices] = await Promise.all([
+    // Fetch on-chain mint metadata + live rent schedule first so invalid mints never trigger
+    // paid Jupiter Price API v3 calls.
+    const [mintMetasWithData, rentSchedule] = await Promise.all([
       fetchMintMetasWithData(rpcUrl, [inputMint, outputMint]),
       fetchLiveRentSchedule(rpcUrl),
-      cluster === 'mainnet'
-        ? fetchMintPricesUsd(env, [WSOL_MINT_STR, inputMint, outputMint])
-        : Promise.resolve({} as Record<string, number>),
     ])
 
     const inEntry = mintMetasWithData[inputMint]
@@ -1437,6 +1472,10 @@ async function handleSwapQuote(request: Request, env: Env): Promise<Response> {
         400,
       )
     }
+    const prices =
+      cluster === 'mainnet'
+        ? await fetchMintPricesUsd(env, [WSOL_MINT_STR, inputMint, outputMint])
+        : ({} as Record<string, number>)
 
     // Account for Token-2022 TransferFeeConfig on the vault_in_ata -> escrow_in_ata transfer
     // that runs BEFORE the external DEX router CPI inside ExecViaEscrow.
@@ -1525,10 +1564,18 @@ async function handleSwapQuote(request: Request, env: Env): Promise<Response> {
     // Estimate output amount from live USD prices when available so we only make 1 aggregator call
     let preEstimatedOut: bigint | null = null
     if (inPriceUsd && outPriceUsd && inPriceUsd > 0 && outPriceUsd > 0) {
-      const inUi = Number(quoteInputAmount) / Math.pow(10, inMeta.decimals)
-      const estOutUi = (inUi * inPriceUsd) / outPriceUsd
-      if (Number.isFinite(estOutUi) && estOutUi > 0) {
-        preEstimatedOut = BigInt(Math.max(1, Math.floor(estOutUi * Math.pow(10, outMeta.decimals))))
+      const inScale = Math.pow(10, Math.max(0, inMeta.decimals))
+      const outScale = Math.pow(10, Math.max(0, outMeta.decimals))
+      if (Number.isFinite(inScale) && inScale > 0 && Number.isFinite(outScale) && outScale > 0) {
+        const inUi = Number(quoteInputAmount) / inScale
+        const estOutScaled = ((inUi * inPriceUsd) / outPriceUsd) * outScale
+        if (
+          Number.isFinite(estOutScaled) &&
+          estOutScaled > 0 &&
+          estOutScaled <= Number.MAX_SAFE_INTEGER
+        ) {
+          preEstimatedOut = BigInt(Math.max(1, Math.floor(estOutScaled)))
+        }
       }
     }
 
@@ -2110,6 +2157,30 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
     // Now that per-IP rate limits & nullifier dedup passed, decrypt & verify Mode 1 shielded `cm2` fee notes.
     resolveShieldedCm2Fees(verdict, fvkInfo?.fvk ?? null)
 
+    // Fail fast on impossible multi-instruction batches before burning RPC pre-fetches,
+    // rollover locks, or multi-Groth16 simulations (multi-ix batches ALWAYS require self-pay cm2 fees).
+    if (verdict.audrenInstructions.length > 1 && verdict.shieldedCm2Fees.length === 0) {
+      await guard.release({
+        ipHash,
+        cluster,
+        lockOwner,
+        nullifiers: verdict.nullifiers,
+        recordFailure: true,
+      })
+      lockHeld = false
+      return json(
+        request,
+        cfg.corsOrigins,
+        {
+          error: fvkInfo
+            ? 'Multi-instruction batches require valid shielded cm2 relayer fees covering Solana rent/gas.'
+            : 'Multi-instruction batches require a relayer with shielded cm2 fee support enabled.',
+          code: 'FEE_REQUIRED',
+        },
+        402,
+      )
+    }
+
     // 2. Fetch blockhash + pre-simulation balances (with `context.slot`) + PoolState + all touched
     //    LaneTreeStates, LaneRentVaults, primary/rollover page PDAs, and setupAtas in ONE RPC batch.
     const baseWatchAddresses = [relayer.pubkeyB58]
@@ -2262,6 +2333,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       await guard.release({
         ipHash,
         cluster,
+        lockOwner,
         nullifiers: verdict.nullifiers,
         recordFailure: true,
       })
@@ -2333,6 +2405,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       await guard.release({
         ipHash,
         cluster,
+        lockOwner,
         nullifiers: verdict.nullifiers,
         recordFailure: true,
       })
@@ -2359,12 +2432,13 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
         poolId: openPagePoolId,
         laneIds: exactLaneIds,
         leaseId: exactLeaseId,
-        ttlMs: 45_000,
+        ttlMs: OPEN_PAGE_LOCK_TTL_MS,
       })
       if (!exactLock.allowed) {
         await guard.release({
           ipHash,
           cluster,
+          lockOwner,
           nullifiers: verdict.nullifiers,
           recordFailure: false,
         })
@@ -2400,7 +2474,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
           poolId: openPagePoolId,
           laneIds: [laneId],
           leaseId: proactiveLeaseId,
-          ttlMs: 45_000,
+          ttlMs: OPEN_PAGE_LOCK_TTL_MS,
         })
         if (proLock.allowed) {
           acquiredProactiveOnlyLanes.push(laneId)
@@ -2479,6 +2553,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
           await guard.release({
             ipHash,
             cluster,
+            lockOwner,
             nullifiers: verdict.nullifiers,
             recordFailure: true,
           })
@@ -2497,6 +2572,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
         await guard.release({
           ipHash,
           cluster,
+          lockOwner,
           nullifiers: verdict.nullifiers,
           recordFailure: true,
         })
@@ -2729,6 +2805,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       await guard.release({
         ipHash,
         cluster,
+        lockOwner,
         nullifiers: verdict.nullifiers,
         recordFailure: false,
       })
@@ -2752,6 +2829,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       await guard.release({
         ipHash,
         cluster,
+        lockOwner,
         nullifiers: verdict.nullifiers,
         recordFailure: true,
       })
@@ -2779,6 +2857,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       await guard.release({
         ipHash,
         cluster,
+        lockOwner,
         nullifiers: verdict.nullifiers,
         recordFailure: false,
       })
@@ -2800,6 +2879,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       await guard.release({
         ipHash,
         cluster,
+        lockOwner,
         nullifiers: verdict.nullifiers,
         recordFailure: true,
       })
@@ -2818,6 +2898,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       await guard.release({
         ipHash,
         cluster,
+        lockOwner,
         nullifiers: verdict.nullifiers,
         recordFailure: true,
       })
@@ -2836,6 +2917,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       await guard.release({
         ipHash,
         cluster,
+        lockOwner,
         nullifiers: verdict.nullifiers,
         recordFailure: true,
       })
@@ -3053,8 +3135,18 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
                 hops: 2,
               })
               if (netAmount > 0n) {
-                const feeUsd = (Number(netAmount) / Math.pow(10, feeMeta.decimals)) * feeUsdPrice
-                feeEquivalentLamports += BigInt(Math.max(0, Math.floor((feeUsd / solUsd) * 1e9)))
+                const feeScale = Math.pow(10, Math.max(0, feeMeta.decimals))
+                const lamportsFloat =
+                  Number.isFinite(feeScale) && feeScale > 0
+                    ? (((Number(netAmount) / feeScale) * feeUsdPrice) / solUsd) * 1e9
+                    : NaN
+                if (
+                  Number.isFinite(lamportsFloat) &&
+                  lamportsFloat > 0 &&
+                  lamportsFloat <= Number.MAX_SAFE_INTEGER
+                ) {
+                  feeEquivalentLamports += BigInt(Math.floor(lamportsFloat))
+                }
               }
             }
           }
@@ -3100,9 +3192,18 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
             hops: 1,
           })
           if (netAmount > 0n) {
-            const feeUsd = (Number(netAmount) / Math.pow(10, feeMeta.decimals)) * feeUsdPrice
-            const feeSol = feeUsd / solUsd
-            feeEquivalentLamports = BigInt(Math.max(0, Math.floor(feeSol * 1e9)))
+            const feeScale = Math.pow(10, Math.max(0, feeMeta.decimals))
+            const lamportsFloat =
+              Number.isFinite(feeScale) && feeScale > 0
+                ? (((Number(netAmount) / feeScale) * feeUsdPrice) / solUsd) * 1e9
+                : NaN
+            if (
+              Number.isFinite(lamportsFloat) &&
+              lamportsFloat > 0 &&
+              lamportsFloat <= Number.MAX_SAFE_INTEGER
+            ) {
+              feeEquivalentLamports = BigInt(Math.floor(lamportsFloat))
+            }
           }
         }
       }
@@ -3132,6 +3233,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       await guard.release({
         ipHash,
         cluster,
+        lockOwner,
         nullifiers: verdict.nullifiers,
         recordFailure: true,
       })
@@ -3160,6 +3262,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       await guard.release({
         ipHash,
         cluster,
+        lockOwner,
         nullifiers: verdict.nullifiers,
         recordFailure: true,
       })
@@ -3184,6 +3287,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       await guard.release({
         ipHash,
         cluster,
+        lockOwner,
         nullifiers: verdict.nullifiers,
         recordFailure: true,
       })
@@ -3206,6 +3310,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       await guard.release({
         ipHash,
         cluster,
+        lockOwner,
         nullifiers: verdict.nullifiers,
         recordFailure: true,
       })
@@ -3260,15 +3365,77 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
     }
     reservationId = reservation.reservationId
 
+    // Renew active `OpenPage` leases immediately before broadcast so slow pre-simulation /
+    // slot-pinning work can never cause a lease to expire during `sendTransaction` +
+    // `waitForConfirmation` (up to ~46s). If a mandatory exact rollover lease was lost to
+    // another live request, release the reservation and return `503 LANE_ROLLOVER_BUSY`.
+    let proactiveDroppedOnRenew = false
+    if (exactOpenPageLockLease) {
+      const exactLeaseSnapshot = exactOpenPageLockLease
+      const exactRenew = await guard.acquireOpenPageLock({
+        cluster,
+        poolId: exactLeaseSnapshot.poolId,
+        laneIds: exactLeaseSnapshot.laneIds,
+        leaseId: exactLeaseSnapshot.leaseId,
+        ttlMs: OPEN_PAGE_LOCK_TTL_MS,
+      })
+      if (!exactRenew.allowed) {
+        exactOpenPageLockLease = null
+        await guard.release({
+          reservationId,
+          ipHash,
+          cluster,
+          lockOwner,
+          nullifiers: verdict.nullifiers,
+          recordFailure: false,
+        })
+        lockHeld = false
+        reservationId = undefined
+        return json(
+          request,
+          cfg.corsOrigins,
+          {
+            error: `Lane ${exactRenew.busyLaneId ?? exactLeaseSnapshot.laneIds[0] ?? 0} page rollover is already in progress; please retry shortly`,
+            code: 'LANE_ROLLOVER_BUSY',
+            retryAfterSec: 2,
+          },
+          503,
+          { 'retry-after': '2' },
+        )
+      }
+    }
+    if (proactiveOpenPageLockLease) {
+      const proRenew = await guard.acquireOpenPageLock({
+        cluster,
+        poolId: proactiveOpenPageLockLease.poolId,
+        laneIds: proactiveOpenPageLockLease.laneIds,
+        leaseId: proactiveOpenPageLockLease.leaseId,
+        ttlMs: OPEN_PAGE_LOCK_TTL_MS,
+      })
+      if (!proRenew.allowed) {
+        proactiveOpenPageLockLease = null
+        activeProactiveIxs = []
+        proactiveDroppedOnRenew = true
+      }
+    }
+
     // H-1 TOCTOU defense: tighten each exact `OpenPage` instruction's `max_payer_deficit` from the
     // broad simulation ceiling (`300M`) down to its exact slot-pinned deficit (`0n` when
     // `LaneRentVault` covers 100%, or the exact authorized deficit `D_i`) and re-sign with identical
     // wire length, accounts, and CU budget so a post-simulation `LaneRentVault` drain reverts cleanly.
-    if (exactOpenPageIxs.length > 0) {
-      const { perExactDeficits } = computeOpenPageDeficits(exactOpenPageIxs, activeProactiveIxs)
-      const tightenedExactIxs = exactOpenPageIxs.map((ix, idx) =>
-        withOpenPageMaxPayerDeficit(ix, perExactDeficits[idx] ?? 0n),
-      )
+    if (exactOpenPageIxs.length > 0 || proactiveDroppedOnRenew) {
+      const tightenedExactIxs =
+        exactOpenPageIxs.length > 0
+          ? (() => {
+              const { perExactDeficits } = computeOpenPageDeficits(
+                exactOpenPageIxs,
+                activeProactiveIxs,
+              )
+              return exactOpenPageIxs.map((ix, idx) =>
+                withOpenPageMaxPayerDeficit(ix, perExactDeficits[idx] ?? 0n),
+              )
+            })()
+          : []
       activeOpenPageIxs = [...tightenedExactIxs, ...activeProactiveIxs]
       txAttempt = buildTxAttempt(activeOpenPageIxs)
     }
@@ -3308,6 +3475,8 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
               burnedFeeLamports,
               lastValidBlockHeight: bhRes.value.lastValidBlockHeight ?? 0,
               reservationId,
+              nullifiers: verdict.nullifiers,
+              lockOwner,
             })
             .catch(() => {})
         }
@@ -3335,6 +3504,9 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       const conf = await waitForConfirmation(rpcUrl, sentSig)
       slot = conf.slot
       openPageConfirmed = true
+      // Once confirmed on Solana, NEVER fall through to `guard.release()` in the outer catch:
+      // the relayer has already spent SOL on-chain.
+      lockHeld = false
     } catch (confErr) {
       if (confErr instanceof TransactionFailedOnChainError) {
         // Confirmed on-chain revert: relayer burned `5_000 + priorityFeeLamports` with zero fee
@@ -3371,6 +3543,8 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
               burnedFeeLamports,
               lastValidBlockHeight: bhRes.value.lastValidBlockHeight ?? 0,
               reservationId,
+              nullifiers: verdict.nullifiers,
+              lockOwner,
             })
             .catch(() => {})
         }
@@ -3380,8 +3554,11 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       throw confErr
     }
 
-    // 9. Commit EXACT simulated cost into SQLite Durable Object & clear pending reservation
-    await guard.commit({
+    // 9. Commit EXACT simulated cost into SQLite Durable Object & clear pending reservation.
+    //    Guard against transient DO eviction/errors post-confirmation: retry once, otherwise
+    //    record into `pending_broadcasts` for durable cron settlement and STILL return HTTP 200
+    //    with the confirmed `signature` (never leaking budget via `guard.release()` or hiding sig).
+    const commitReq = {
       reservationId,
       lockOwner,
       ipHash,
@@ -3390,7 +3567,33 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       nullifiers: verdict.nullifiers,
       sponsoredLamports: Number(netSponsoredLamports),
       selfPaying: isSelfPaying,
-    })
+    }
+    try {
+      await guard.commit(commitReq)
+    } catch {
+      try {
+        await guard.commit(commitReq)
+      } catch {
+        if (typeof guard.recordPendingBroadcast === 'function') {
+          await guard
+            .recordPendingBroadcast({
+              signature: sentSig,
+              cluster,
+              payerPubkey: relayer.pubkeyB58,
+              ipHash,
+              opKind: verdict.opKind,
+              selfPaying: isSelfPaying,
+              sponsoredLamports: Number(netSponsoredLamports),
+              burnedFeeLamports,
+              lastValidBlockHeight: bhRes.value.lastValidBlockHeight ?? 0,
+              reservationId,
+              nullifiers: verdict.nullifiers,
+              lockOwner,
+            })
+            .catch(() => {})
+        }
+      }
+    }
     lockHeld = false
     reservationId = undefined
 
@@ -3414,8 +3617,10 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
     await Promise.all([releaseLeaseNow(exactToRelease), releaseLeaseNow(proactiveToRelease)])
 
     const actualOut =
-      typeof body.vaultOutAta === 'string' && isValidPubkey(body.vaultOutAta)
-        ? await resolveVaultOutDelta(rpcUrl, sentSig, body.vaultOutAta)
+      verdict.execMeta &&
+      typeof body.vaultOutAta === 'string' &&
+      body.vaultOutAta === verdict.execMeta.vaultOut
+        ? await resolveVaultOutDelta(rpcUrl, sentSig, verdict.execMeta.vaultOut)
         : null
 
     return json(request, cfg.corsOrigins, {
@@ -3523,12 +3728,12 @@ function timingSafeEqualStrings(a: string, b: string): boolean {
 
 async function reconcilePendingBroadcasts(env: Env): Promise<{ checked: number; settled: number }> {
   const guard = getGuardStub(env)
-  const pending = await guard.listPendingBroadcasts()
-  if (pending.length === 0) return { checked: 0, settled: 0 }
+  let checked = 0
   let settled = 0
   for (const cluster of ['mainnet', 'devnet'] as const) {
-    const group = pending.filter((p) => p.cluster === cluster)
+    const group = await guard.listPendingBroadcasts(cluster)
     if (group.length === 0) continue
+    checked += group.length
     const rpcUrl = getRpcUrl(env, cluster)
     if (!rpcUrl) continue
     try {
@@ -3545,13 +3750,26 @@ async function reconcilePendingBroadcasts(env: Env): Promise<{ checked: number; 
       for (let i = 0; i < group.length; i++) {
         const item = group[i]!
         const st = statuses[i]
-        if (st) {
-          const outcome = st.err ? 'failed' : 'confirmed'
-          if (await guard.settlePendingBroadcast({ signature: item.signature, outcome })) {
+        if (
+          st &&
+          st.err !== null &&
+          st.err !== undefined &&
+          st.confirmationStatus !== 'processed'
+        ) {
+          if (await guard.settlePendingBroadcast({ signature: item.signature, outcome: 'failed' })) {
             settled += 1
           }
         } else if (
-          (item.lastValidBlockHeight > 0 && blockHeight > item.lastValidBlockHeight) ||
+          st &&
+          (st.confirmationStatus === 'confirmed' || st.confirmationStatus === 'finalized')
+        ) {
+          if (
+            await guard.settlePendingBroadcast({ signature: item.signature, outcome: 'confirmed' })
+          ) {
+            settled += 1
+          }
+        } else if (
+          (!st && item.lastValidBlockHeight > 0 && blockHeight > item.lastValidBlockHeight + 8) ||
           now - item.createdAt > 180_000
         ) {
           if (await guard.settlePendingBroadcast({ signature: item.signature, outcome: 'expired' })) {
@@ -3563,7 +3781,7 @@ async function reconcilePendingBroadcasts(env: Env): Promise<{ checked: number; 
       // Transient RPC error — leave rows pending for next 2-minute cron tick
     }
   }
-  return { checked: pending.length, settled }
+  return { checked, settled }
 }
 
 async function runLockedAutoRefill(env: Env, cfg: ReturnType<typeof loadPolicyConfig>) {
@@ -3587,11 +3805,20 @@ async function handleAdminRefill(request: Request, env: Env): Promise<Response> 
   if (!expected || !provided || !timingSafeEqualStrings(provided, expected)) {
     return json(request, cfg.corsOrigins, { error: 'Unauthorized' }, 401)
   }
-  const [reconcile, report] = await Promise.all([
-    reconcilePendingBroadcasts(env),
-    runLockedAutoRefill(env, cfg),
-  ])
-  return json(request, cfg.corsOrigins, { ok: true, reconcile, report })
+  try {
+    const [reconcile, report] = await Promise.all([
+      reconcilePendingBroadcasts(env),
+      runLockedAutoRefill(env, cfg),
+    ])
+    return json(request, cfg.corsOrigins, { ok: true, reconcile, report })
+  } catch (err) {
+    return json(
+      request,
+      cfg.corsOrigins,
+      { error: sanitizeError(err, 'Admin refill failed'), code: 'ADMIN_REFILL_ERROR' },
+      500,
+    )
+  }
 }
 
 const RELAY_ENDPOINTS = [

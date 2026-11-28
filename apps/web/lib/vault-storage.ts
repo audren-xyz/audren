@@ -194,11 +194,17 @@ async function deriveStoreAesKey(
   const preimage = new Uint8Array(viewSk.byteLength + info.byteLength)
   preimage.set(viewSk, 0)
   preimage.set(info, viewSk.byteLength)
-  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', toArrayBuffer(preimage)))
-  return crypto.subtle.importKey('raw', toArrayBuffer(digest), 'AES-GCM', false, [
-    'encrypt',
-    'decrypt',
-  ])
+  let digest: Uint8Array | null = null
+  try {
+    digest = new Uint8Array(await crypto.subtle.digest('SHA-256', toArrayBuffer(preimage)))
+    return await crypto.subtle.importKey('raw', toArrayBuffer(digest), 'AES-GCM', false, [
+      'encrypt',
+      'decrypt',
+    ])
+  } finally {
+    preimage.fill(0)
+    digest?.fill(0)
+  }
 }
 
 export async function loadEncryptedCompactStore(
@@ -230,7 +236,13 @@ export async function loadEncryptedCompactStore(
       aesKey,
       toArrayBuffer(fromBase64(env.ct)),
     )
-    const store = CompactWalletStore.fromJSON(decoder.decode(new Uint8Array(plain)))
+    const plainBytes = new Uint8Array(plain)
+    let store: CompactWalletStore
+    try {
+      store = CompactWalletStore.fromJSON(decoder.decode(plainBytes))
+    } finally {
+      plainBytes.fill(0)
+    }
     if (migratedFromLegacy) {
       try {
         await idbSet(hashedKey, raw)
@@ -285,7 +297,13 @@ export async function loadEncryptedMintMeta(
       aesKey,
       toArrayBuffer(fromBase64(env.ct)),
     )
-    const parsed = JSON.parse(decoder.decode(new Uint8Array(plain))) as Record<string, unknown>
+    const plainBytes = new Uint8Array(plain)
+    let parsed: Record<string, unknown>
+    try {
+      parsed = JSON.parse(decoder.decode(plainBytes)) as Record<string, unknown>
+    } finally {
+      plainBytes.fill(0)
+    }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
     const out: Record<string, PersistedMintMeta> = {}
     for (const [mint, val] of Object.entries(parsed)) {
@@ -383,7 +401,11 @@ export async function clearEncryptedCompactStore(
   if (typeof window === 'undefined') return
   const hashedKey = await hashedStoreKey(cluster, poolId, spendPkBytes, walletScope)
   const legKey = legacyStoreKey(cluster, poolId, spendPkBytes, walletScope)
-  await Promise.all([idbDelete(hashedKey), idbDelete(legKey)])
+  await Promise.all([
+    idbDelete(hashedKey),
+    idbDelete(`${hashedKey}:mints`),
+    idbDelete(legKey),
+  ])
 }
 
 // ============================================================================
@@ -454,11 +476,17 @@ export async function exportEncryptedVaultBackup(params: {
     birthdaySlots: serializedSlots,
   }
   const aad = encoder.encode(`audren-vault-backup-v1:${params.cluster}:${params.audrenAddress}`)
-  const ct = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv: toArrayBuffer(iv), additionalData: toArrayBuffer(aad) },
-    aesKey,
-    toArrayBuffer(encoder.encode(JSON.stringify(payload))),
-  )
+  const payloadBytes = encoder.encode(JSON.stringify(payload))
+  let ct: ArrayBuffer
+  try {
+    ct = await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv: toArrayBuffer(iv), additionalData: toArrayBuffer(aad) },
+      aesKey,
+      toArrayBuffer(payloadBytes),
+    )
+  } finally {
+    payloadBytes.fill(0)
+  }
   return {
     format: 'audren-vault-backup-v1',
     kdf: 'PBKDF2-SHA256',
@@ -499,12 +527,18 @@ export async function importEncryptedVaultBackup(
   } catch {
     throw new Error('Wrong passphrase or tampered vault backup file')
   }
-  const parsed = JSON.parse(decoder.decode(new Uint8Array(plainBuf))) as {
+  const plainBytes = new Uint8Array(plainBuf)
+  let parsed: {
     version: number
     cluster: 'devnet' | 'mainnet'
     seedB64: string
     birthdaySlot?: string
     birthdaySlots?: Partial<Record<'devnet' | 'mainnet', string>>
+  }
+  try {
+    parsed = JSON.parse(decoder.decode(plainBytes)) as typeof parsed
+  } finally {
+    plainBytes.fill(0)
   }
   if (parsed.version !== 1 || !parsed.seedB64) {
     throw new Error('Malformed decrypted vault backup payload')

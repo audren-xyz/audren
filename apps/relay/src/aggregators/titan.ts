@@ -69,20 +69,41 @@ const SYSTEM_PROGRAM = '11111111111111111111111111111111'
 const CLASSIC_TOKEN_PROGRAM = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'
 const TOKEN_2022_PROGRAM = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb'
 
-function normalizeTitanInstruction(ix: TitanInstructionJson): EncodedRouterInstruction | null {
-  const programId = ix.programId ?? ix.p
-  const data = ix.data ?? ix.d
-  const rawAccs = ix.accounts ?? ix.a
-  if (!programId || !data || !Array.isArray(rawAccs)) return null
-  return {
-    programId,
-    data,
-    accounts: rawAccs.map((a) => ({
-      pubkey: a.pubkey ?? a.p ?? '',
+function normalizeTitanInstruction(ix: unknown): EncodedRouterInstruction | null {
+  if (!ix || typeof ix !== 'object' || Array.isArray(ix)) return null
+  const rec = ix as TitanInstructionJson
+  const programId = rec.programId ?? rec.p
+  const data = rec.data ?? rec.d
+  const rawAccs = rec.accounts ?? rec.a
+  if (
+    typeof programId !== 'string' ||
+    programId.length === 0 ||
+    typeof data !== 'string' ||
+    data.length === 0 ||
+    !Array.isArray(rawAccs)
+  ) {
+    return null
+  }
+  const accounts: EncodedRouterInstruction['accounts'] = []
+  for (const rawAcc of rawAccs) {
+    if (!rawAcc || typeof rawAcc !== 'object' || Array.isArray(rawAcc)) return null
+    const a = rawAcc as {
+      pubkey?: unknown
+      p?: unknown
+      isSigner?: unknown
+      s?: unknown
+      isWritable?: unknown
+      w?: unknown
+    }
+    const pubkey = a.pubkey ?? a.p
+    if (typeof pubkey !== 'string' || pubkey.length === 0) return null
+    accounts.push({
+      pubkey,
       isSigner: Boolean(a.isSigner ?? a.s),
       isWritable: Boolean(a.isWritable ?? a.w),
-    })),
+    })
   }
+  return { programId, data, accounts }
 }
 
 export const titanAdapter: AggregatorAdapter = {
@@ -126,42 +147,66 @@ export const titanAdapter: AggregatorAdapter = {
       signal: AbortSignal.timeout(10_000),
     })
     if (!res.ok) {
-      const txt = await res.text().catch(() => '')
-      throw new Error(`Titan quote HTTP ${res.status}: ${txt.slice(0, 140)}`)
+      throw new Error(`Titan quote HTTP ${res.status}`)
     }
 
     const decoded = (await res.json()) as TitanQuoteResponseJson
-    const quotesMap = decoded.quotes ?? {}
+    const quotesMap =
+      decoded.quotes && typeof decoded.quotes === 'object' && !Array.isArray(decoded.quotes)
+        ? decoded.quotes
+        : {}
+    const parsePosUint = (v: unknown): bigint | null => {
+      const s = String(v ?? '').trim()
+      if (!/^\d+$/.test(s)) return null
+      const bi = BigInt(s)
+      return bi > 0n ? bi : null
+    }
     const winnerId = decoded.metadata?.ExpectedWinner
-    let winnerKey = winnerId && quotesMap[winnerId] ? winnerId : ''
-    let route = winnerKey ? quotesMap[winnerKey] : undefined
-    if (!route) {
-      let bestOut = -1n
+    let winnerKey = ''
+    let route: TitanRouteJson | undefined
+    let routeOut: bigint | null = null
+    if (typeof winnerId === 'string' && Object.hasOwn(quotesMap, winnerId)) {
+      const candidate = quotesMap[winnerId]
+      const candidateOut = parsePosUint(candidate?.outAmount)
+      if (candidate && candidateOut !== null) {
+        winnerKey = winnerId
+        route = candidate
+        routeOut = candidateOut
+      }
+    }
+    if (!route || routeOut === null) {
+      let bestOut = 0n
       for (const [k, r] of Object.entries(quotesMap)) {
-        const out = BigInt(String(r.outAmount ?? '0'))
-        if (out > bestOut) {
+        const out = parsePosUint(r?.outAmount)
+        if (out !== null && out > bestOut) {
           bestOut = out
           winnerKey = k
           route = r
+          routeOut = out
         }
       }
     }
-    if (!route || BigInt(String(route.outAmount ?? '0')) <= 0n) {
+    if (!route || routeOut === null) {
       throw new Error('Titan returned no valid quotes')
     }
 
-    const outAmount = String(route.outAmount)
+    const outAmount = routeOut.toString()
     const minOut = (
       (BigInt(outAmount) * BigInt(10_000 - req.slippageBps)) /
       10_000n
     ).toString()
 
-    const steps = route.steps ?? []
+    const steps = Array.isArray(route.steps)
+      ? route.steps.filter((s): s is NonNullable<typeof s> => Boolean(s && typeof s === 'object'))
+      : []
     const routePlan =
       steps.length > 0
         ? steps.map((s) => {
             const info: RouteLegSummary = {
-              label: s.label ?? winnerKey ?? 'Titan',
+              label:
+                typeof s.label === 'string' && s.label.trim()
+                  ? s.label.trim()
+                  : winnerKey || 'Titan',
               ammKey: s.ammKey,
               inputMint: s.inputMint ?? req.inputMint,
               outputMint: s.outputMint ?? req.outputMint,
@@ -216,14 +261,20 @@ export const titanAdapter: AggregatorAdapter = {
     _env: Env,
     req: AdapterSwapInstructionsRequest,
   ): Promise<NormalizedSwapInstructions> {
+    if (!req.quoteResponse || typeof req.quoteResponse !== 'object' || Array.isArray(req.quoteResponse)) {
+      throw new Error('Invalid Titan quoteResponse object')
+    }
     const raw = req.quoteResponse as {
-      escrowPubkey?: string
+      escrowPubkey?: unknown
       route?: TitanRouteJson
     }
-    if (raw.escrowPubkey && raw.escrowPubkey !== req.escrowPubkey) {
+    if (typeof raw.escrowPubkey === 'string' && raw.escrowPubkey !== req.escrowPubkey) {
       throw new Error(`Titan quote was built for ${raw.escrowPubkey}, not ${req.escrowPubkey}`)
     }
-    const ixs = (raw.route?.instructions ?? [])
+    if (!raw.route || typeof raw.route !== 'object' || !Array.isArray(raw.route.instructions)) {
+      throw new Error('Titan quoteResponse missing route.instructions array')
+    }
+    const ixs = raw.route.instructions
       .map(normalizeTitanInstruction)
       .filter((x): x is EncodedRouterInstruction => x !== null)
 
@@ -248,7 +299,7 @@ export const titanAdapter: AggregatorAdapter = {
       provider: 'titan',
       swapInstruction: swapIx,
       addressLookupTableAddresses: Array.isArray(raw.route?.addressLookupTables)
-        ? raw.route.addressLookupTables
+        ? raw.route.addressLookupTables.filter((x): x is string => typeof x === 'string')
         : [],
       computeUnitLimit: computeAggregatorExecCuLimit({
         reportedRouterCu: raw.route?.computeUnits,

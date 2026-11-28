@@ -91,27 +91,28 @@ export const bedrockAdapter: AggregatorAdapter = {
       signal: AbortSignal.timeout(10_000),
     })
     if (!res.ok) {
-      const txt = await res.text().catch(() => '')
-      throw new Error(`Bedrock quote HTTP ${res.status}: ${txt.slice(0, 140)}`)
+      throw new Error(`Bedrock quote HTTP ${res.status}`)
     }
     const raw = (await res.json()) as BedrockQuoteRaw
     if (!raw.outAmount || !/^\d+$/.test(raw.outAmount) || BigInt(raw.outAmount) <= 0n) {
       throw new Error('Bedrock returned zero outAmount')
     }
 
-    const routePlan = (raw.routePlan ?? []).map((item) => {
-      const si = item.swapInfo ?? {}
-      const leg: RouteLegSummary = {
-        label: si.label ?? 'Bedrock',
-        ammKey: si.ammKey,
-        inputMint: si.inputMint ?? req.inputMint,
-        outputMint: si.outputMint ?? req.outputMint,
-        inAmount: si.inAmount ?? req.amount,
-        outAmount: si.outAmount ?? raw.outAmount!,
-        percent: item.percent,
-      }
-      return { swapInfo: leg, percent: item.percent }
-    })
+    const routePlan = (Array.isArray(raw.routePlan) ? raw.routePlan : [])
+      .filter((item): item is NonNullable<typeof item> => Boolean(item && typeof item === 'object'))
+      .map((item) => {
+        const si = item.swapInfo && typeof item.swapInfo === 'object' ? item.swapInfo : {}
+        const leg: RouteLegSummary = {
+          label: typeof si.label === 'string' && si.label.trim() ? si.label.trim() : 'Bedrock',
+          ammKey: si.ammKey,
+          inputMint: si.inputMint ?? req.inputMint,
+          outputMint: si.outputMint ?? req.outputMint,
+          inAmount: si.inAmount ?? req.amount,
+          outAmount: si.outAmount ?? raw.outAmount!,
+          percent: item.percent,
+        }
+        return { swapInfo: leg, percent: item.percent }
+      })
 
     const feeObj = raw.fee ?? raw.platformFee
     return {
@@ -157,8 +158,7 @@ export const bedrockAdapter: AggregatorAdapter = {
       signal: AbortSignal.timeout(10_000),
     })
     if (!res.ok) {
-      const txt = await res.text().catch(() => '')
-      throw new Error(`Bedrock swap-instructions HTTP ${res.status}: ${txt.slice(0, 160)}`)
+      throw new Error(`Bedrock swap-instructions HTTP ${res.status}`)
     }
     const payload = (await res.json()) as {
       swapInstruction?: {

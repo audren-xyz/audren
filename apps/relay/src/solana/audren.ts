@@ -332,6 +332,7 @@ const TOKEN_2022_TLV_START = 166
 const TOKEN_2022_EXT_TRANSFER_FEE_CONFIG = 1
 const TOKEN_2022_EXT_DEFAULT_ACCOUNT_STATE = 6
 const TOKEN_2022_EXT_NON_TRANSFERABLE = 9
+const TOKEN_2022_EXT_INTEREST_BEARING_CONFIG = 10
 const TOKEN_2022_EXT_TRANSFER_HOOK = 14
 const TOKEN_2022_EXT_SCALED_UI_AMOUNT = 25
 const TOKEN_2022_EXT_PAUSABLE = 26
@@ -552,7 +553,10 @@ export function parseMintSafetyInfo(
           if (extLen < 1 || mintBytes[valStart] === 2) {
             hasUnsafeToken2022Ext = true
           }
-        } else if (extType === TOKEN_2022_EXT_SCALED_UI_AMOUNT) {
+        } else if (
+          extType === TOKEN_2022_EXT_SCALED_UI_AMOUNT ||
+          extType === TOKEN_2022_EXT_INTEREST_BEARING_CONFIG
+        ) {
           hasUnsafeToken2022Ext = true
         } else if (extType === TOKEN_2022_EXT_TRANSFER_HOOK) {
           if (extLen < 64) {

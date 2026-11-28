@@ -2545,6 +2545,20 @@ test('AudrenRelayClient supports transfer privacy, zero-crank info, and multi-ix
         { status: 200, headers: { 'content-type': 'application/json' } },
       );
     }
+    if (String(url).includes('/v1/swap/instructions')) {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          provider: 'jupiter',
+          swapInstruction: {
+            programId: AUDREN_AUDITED_SWAP_ROUTERS[0],
+            accounts: [],
+            data: '',
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
     if (String(url).includes('/v1/relay/submit')) {
       return new Response(
         JSON.stringify({ signature: 'batchSig999', cluster: 'mainnet', relayerPubkey: SYSTEM_PROGRAM_ID }),
@@ -11250,4 +11264,197 @@ test('AudrenRelayClient typed AudrenRelayError + allowedRouterPrograms guard', a
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test('Fresh-audit regressions: Pass 2 incomplete, OpenPage fail-closed, srMandatoryNext, router allowlist default, T22 InterestBearing, secret redaction, Tx v1 & store.reset', async () => {
+  // 1. SDK-M2: buildOpenPageInstruction defaults maxPayerDeficit to 0n (fail-closed)
+  const openPageDefault = buildOpenPageInstruction({
+    payer: SYSTEM_PROGRAM_ID,
+    pageKind: OPEN_PAGE_KIND_MEMO,
+    poolId: 0,
+    laneId: 0,
+    pageSeq: 1n,
+  });
+  const dvOpen = new DataView(openPageDefault.data.buffer, openPageDefault.data.byteOffset);
+  assert.equal(dvOpen.getBigUint64(15, true), 0n, 'buildOpenPageInstruction must default maxPayerDeficit to 0n');
+
+  // 2. SDK-M2: planAutoOpenPages at nextLeaf = 76_799 (last leaf of SubtreePage #299) marks SubtreeRootPage #1 proactive (not mandatory)
+  const plan76799 = planAutoOpenPages({
+    poolId: 0,
+    laneId: 0,
+    nextLeaf: 76_799n,
+    nfCount: 0n,
+    numOutputs: 2,
+    numNfs: 0,
+  });
+  const sr1 = plan76799.find((t) => t.pageKind === OPEN_PAGE_KIND_SUBROOT && t.pageSeq === 1n);
+  assert.ok(sr1, 'SubtreeRootPage #1 should still be proactively planned at subrootSlot 299 >= 280');
+  assert.equal(sr1.mandatory, false, 'SubtreeRootPage #1 must NOT be mandatory at nextLeaf=76,799');
+
+  // 3. SDK-L4: buildDepositInstruction nativeSol sets accounts[5].isSigner = true matching Rust/FFI
+  const depSol = buildDepositInstruction({
+    depositor: SYSTEM_PROGRAM_ID,
+    poolId: 0,
+    laneId: 0,
+    nativeSol: true,
+    amount: 1_000_000n,
+    stealthOwner: new Uint8Array(32).fill(1),
+    blinding: new Uint8Array(32).fill(2),
+    memo: new Uint8Array(106),
+    subPageSeq: 0n,
+    rootPageSeq: 0n,
+    memoPageSeq: 0n,
+  });
+  assert.equal(depSol.accounts[5].isSigner, true, 'nativeSol sourceAccount must carry isSigner=true');
+
+  // 4. Relay-L1: inspectToken2022UnsafeSelfPay rejects InterestBearingConfig (TLV type 10)
+  const t22InterestBearing = new Uint8Array(174);
+  t22InterestBearing[165] = 1; // AccountType::Mint
+  const dvT22 = new DataView(t22InterestBearing.buffer);
+  dvT22.setUint16(166, 10, true); // InterestBearingConfig
+  dvT22.setUint16(168, 4, true);
+  assert.equal(inspectToken2022UnsafeSelfPay(t22InterestBearing), true, 'InterestBearingConfig must be flagged unsafe');
+
+  // 5. SDK-L3: TS key objects redact secrets in JSON.stringify
+  const seed = new Uint8Array(32).fill(0x2a);
+  const k = deriveKeysFromSeed(seed);
+  const fvk = exportFullViewingKey(k);
+  const sess = deriveDefiSessionKeypair(seed, 0);
+  const kJson = JSON.stringify(k);
+  const fvkJson = JSON.stringify(fvk);
+  const sessJson = JSON.stringify(sess);
+  assert.ok(kJson.includes('[REDACTED]') && !kJson.includes(String(k.spendSk)));
+  assert.ok(fvkJson.includes('[REDACTED]'));
+  assert.ok(sessJson.includes('[REDACTED]') && sessJson.includes(sess.pubkeyBase58));
+
+  // 6. SDK-L4: serializeV1Transaction rejects < 42 B message or mismatched header signature count
+  assert.throws(
+    () =>
+      serializeV1Transaction(
+        { messageBytes: new Uint8Array([0x81, 1, 0, 0]), numRequiredSignatures: 1, signerPubkeys: [] },
+        [new Uint8Array(64)],
+      ),
+    RangeError,
+  );
+  const fakeMsg = new Uint8Array(48);
+  fakeMsg[0] = 0x81;
+  fakeMsg[1] = 2; // mismatches numRequiredSignatures: 1
+  assert.throws(
+    () =>
+      serializeV1Transaction(
+        { messageBytes: fakeMsg, numRequiredSignatures: 1, signerPubkeys: [] },
+        [new Uint8Array(64)],
+      ),
+    RangeError,
+  );
+
+  // 7. SDK-L4: CompactWalletStore.reset clears state and updates birthdaySlot
+  const stReset = new CompactWalletStore(0, 123n);
+  stReset.lanes[0].nextMemoLeaf = 99n;
+  stReset.lanes[0].nextNfIndex = 42n;
+  stReset.reset(456n);
+  assert.equal(stReset.birthdaySlot, 456n);
+  assert.equal(stReset.lanes[0].nextMemoLeaf, 0n);
+  assert.equal(stReset.lanes[0].nextNfIndex, 0n);
+  assert.equal(stReset.notes.length, 0);
+
+  // 8. SDK-M3: buildSwapInstructions rejects rogue router fail-closed by default (no options passed)
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () =>
+    new Response(
+      JSON.stringify({
+        provider: 'jupiter',
+        swapInstruction: {
+          programId: '11111111111111111111111111111111',
+          accounts: [],
+          data: '',
+        },
+        missingAtas: [],
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  try {
+    const rogueClient = new AudrenRelayClient('https://relay.example.test');
+    await assert.rejects(
+      () =>
+        rogueClient.buildSwapInstructions({
+          provider: 'jupiter',
+          quoteResponse: {},
+          inputMint: WSOL_MINT,
+          outputMint: WSOL_MINT,
+        }),
+      (err) => err instanceof AudrenRelayError && err.code === 'UNAPPROVED_SWAP_ROUTER',
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 9. SDK-H1 + R1-SDK-M2/M3: Pass 2 NullifierPage truncation returns incomplete: true,
+  //    explicit empty allowedRouterPrograms: [] fails closed, & birthdaySlot is NOT mutated on incomplete Pass 1.
+  const origFetch2 = globalThis.fetch;
+  try {
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          provider: 'jupiter',
+          swapInstruction: { programId: AUDREN_AUDITED_SWAP_ROUTERS[0], data: 'AA==', accounts: [] },
+          addressLookupTableAddresses: [],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    const strictClient = new AudrenRelayClient('https://relay.example.com');
+    await assert.rejects(
+      () =>
+        strictClient.buildSwapInstructions(
+          {
+            provider: 'jupiter',
+            quoteResponse: {},
+            inputMint: WSOL_MINT,
+            outputMint: WSOL_MINT,
+          },
+          { allowedRouterPrograms: [] },
+        ),
+      (err) => err instanceof AudrenRelayError && err.code === 'UNAPPROVED_SWAP_ROUTER',
+      'Explicit empty allowedRouterPrograms: [] MUST fail closed (0 routers allowed)',
+    );
+  } finally {
+    globalThis.fetch = origFetch2;
+  }
+
+  const poolPda = derivePoolPdaSync(0).address;
+  const lane0Pda = deriveLanePdaSync(0, 0).address;
+  const poolRaw = makePoolState(1);
+  const lane0Raw = makeLaneState(0, 0n, 5n);
+  const nfPage0Pda = deriveNfPagePdaSync(0, 0, 0n).address;
+  const storeNf = new CompactWalletStore(0, 0n);
+  const nfRes = await syncCompactStoreWithRpc({
+    store: storeNf,
+    fvk,
+    fetchBatch: async (addrs) =>
+      addrs.map((a) => {
+        if (a === poolPda) return poolRaw;
+        if (a === lane0Pda) return lane0Raw;
+        if (a === nfPage0Pda) return null; // simulate missing/lagging NullifierPage!
+        return null;
+      }),
+  });
+  assert.equal(nfRes.incomplete, true, 'Pass 2 missing NullifierPage MUST return incomplete: true');
+  assert.equal(storeNf.lanes[0].nextNfIndex, 0n);
+
+  // R1-SDK-M3: incomplete Pass 1 MUST NOT persist birthdaySlot onto store
+  const lane0WithLeaf = makeLaneState(0, 1n, 0n);
+  const storeBday = new CompactWalletStore(0, 0n);
+  const bdayIncRes = await syncCompactStoreWithRpc({
+    store: storeBday,
+    fvk,
+    birthdaySlot: 12345n,
+    fetchBatch: async (addrs) =>
+      addrs.map((a) => {
+        if (a === poolPda) return poolRaw;
+        if (a === lane0Pda) return lane0WithLeaf;
+        return null; // missing frontier SubtreePage -> pass1Incomplete = true
+      }),
+  });
+  assert.equal(bdayIncRes.incomplete, true);
+  assert.equal(storeBday.birthdaySlot, 0n, 'Incomplete Pass 1 MUST NOT mutate store.birthdaySlot');
 });

@@ -12,6 +12,7 @@ const TOKEN_2022_TLV_START = 166;
 const EXT_TRANSFER_FEE_CONFIG = 1;
 const EXT_DEFAULT_ACCOUNT_STATE = 6;
 const EXT_NON_TRANSFERABLE = 9;
+const EXT_INTEREST_BEARING_CONFIG = 10;
 const EXT_PERMANENT_DELEGATE = 12;
 const EXT_TRANSFER_HOOK = 14;
 const EXT_SCALED_UI_AMOUNT = 25;
@@ -144,6 +145,7 @@ export function inspectToken2022UnsafeSelfPay(mintData: Uint8Array | null | unde
     if (valEnd > mintData.byteLength) return true;
     if (
       extType === EXT_NON_TRANSFERABLE ||
+      extType === EXT_INTEREST_BEARING_CONFIG ||
       extType === EXT_PERMANENT_DELEGATE ||
       extType === EXT_SCALED_UI_AMOUNT ||
       extType === EXT_PAUSABLE

@@ -664,25 +664,35 @@ function base64ToBytes(b64: string): Uint8Array {
   return out;
 }
 
-/** Ordinary Solana JSON-RPC `getMultipleAccounts` batch fetcher (chunks by 100 accounts, supports `dataSlice`). */
+/** Ordinary Solana JSON-RPC `getMultipleAccounts` batch fetcher (chunks by 100 accounts, supports `dataSlice` and timeouts/abort signals). */
 export function createSolanaRpcBatchFetcher(
   rpcUrl: string,
   commitment: 'confirmed' | 'finalized' = 'confirmed',
+  options?: { timeoutMs?: number; signal?: AbortSignal },
 ): AccountBatchFetcher {
-  return async (addresses: readonly string[], options?: AccountBatchFetchOptions) => {
+  const timeoutMs = options?.timeoutMs ?? 30_000;
+  return async (addresses: readonly string[], fetchOptions?: AccountBatchFetchOptions) => {
     const out: (Uint8Array | null)[] = new Array(addresses.length).fill(null);
     const rpcCfg: Record<string, unknown> = { encoding: 'base64', commitment };
-    if (options?.dataSlice) {
+    if (fetchOptions?.dataSlice) {
       rpcCfg.dataSlice = {
-        offset: options.dataSlice.offset,
-        length: options.dataSlice.length,
+        offset: fetchOptions.dataSlice.offset,
+        length: fetchOptions.dataSlice.length,
       };
     }
     for (let off = 0; off < addresses.length; off += RPC_BATCH_CHUNK) {
       const chunk = addresses.slice(off, off + RPC_BATCH_CHUNK);
+      const signal =
+        options?.signal ??
+        (typeof AbortSignal !== 'undefined' &&
+        typeof AbortSignal.timeout === 'function' &&
+        timeoutMs > 0
+          ? AbortSignal.timeout(timeoutMs)
+          : undefined);
       const res = await fetch(rpcUrl, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
+        ...(signal ? { signal } : {}),
         body: JSON.stringify({
           jsonrpc: '2.0',
           id: 1,
@@ -845,10 +855,18 @@ export async function syncCompactStoreWithRpc(params: {
   if (privacyMode !== 'strict' && privacyMode !== 'fast') {
     throw new RangeError(`Invalid privacyMode: ${String(privacyMode)}`);
   }
-  const birthdaySlot =
+  const storeWasGenesis = params.store.lanes.every((ln) => ln.nextMemoLeaf === 0n);
+  const storedBirthdaySlot = assertU64OrSafeInt(params.store.birthdaySlot, 'store.birthdaySlot');
+  const requestedBirthdaySlot =
     params.birthdaySlot !== undefined
       ? assertU64OrSafeInt(params.birthdaySlot, 'birthdaySlot')
-      : assertU64OrSafeInt(params.store.birthdaySlot, 'store.birthdaySlot');
+      : storedBirthdaySlot;
+  // Once any lane has advanced past genesis, never let a repeated loop parameter raise a lowered
+  // persisted birthday floor (prevents multi-round ghost balances after Pass 1B subtree rounding).
+  const birthdaySlot =
+    storeWasGenesis || requestedBirthdaySlot <= storedBirthdaySlot
+      ? requestedBirthdaySlot
+      : storedBirthdaySlot;
   if (
     params.decoyEpochBucket !== undefined &&
     (typeof params.decoyEpochBucket !== 'bigint' ||
@@ -909,6 +927,7 @@ export async function syncCompactStoreWithRpc(params: {
   }
 
   let srPagesFetched = 0;
+  let anyPass1aRpcLag = false;
   while (srPagesFetched < MAX_SYNC_PAGES_PER_CALL) {
     const chunk: Array<{ cursor: SrCursor; rootPageSeq: bigint; addr: string }> = [];
     for (const cursor of srCursors) {
@@ -950,6 +969,7 @@ export async function syncCompactStoreWithRpc(params: {
       );
       if (!raw) {
         cursor.stopped = true;
+        anyPass1aRpcLag = true;
         continue;
       }
       const dec = decodeSubtreeRootPage(raw);
@@ -974,6 +994,7 @@ export async function syncCompactStoreWithRpc(params: {
       const avail = Math.min(dec.count, expectedOnPage);
       if (avail < startInPage) {
         cursor.stopped = true;
+        anyPass1aRpcLag = true;
         continue;
       }
       for (let k = startInPage; k < avail; k++) {
@@ -981,6 +1002,7 @@ export async function syncCompactStoreWithRpc(params: {
       }
       if (dec.count < expectedOnPage) {
         cursor.stopped = true;
+        anyPass1aRpcLag = true;
       }
     }
   }
@@ -1004,6 +1026,7 @@ export async function syncCompactStoreWithRpc(params: {
   //          (deferred commit so Pass 1D misses preserve zero store mutation).
   // =========================================================================
   const scanStartLeafByLane = new Map<number, bigint>();
+  const pass1bSkippedLanes = new Set<number>();
   for (const laneHdr of lanes) {
     scanStartLeafByLane.set(laneHdr.laneId, params.store.lanes[laneHdr.laneId]!.nextMemoLeaf);
   }
@@ -1053,6 +1076,7 @@ export async function syncCompactStoreWithRpc(params: {
       if (st.lo > 0n) {
         const skipTo = st.lo * memoSize;
         scanStartLeafByLane.set(st.laneId, skipTo < st.nextLeaf ? skipTo : st.nextLeaf);
+        pass1bSkippedLanes.add(st.laneId);
       }
     }
   }
@@ -1087,13 +1111,18 @@ export async function syncCompactStoreWithRpc(params: {
   // middle of a sealed `256`-leaf subtree (`skipTo < finalizedCount * 256`), align `startLeaf`
   // down to the exact `256`-leaf boundary so distinct `MemoPage` skip points inside the same
   // subtree can NEVER share `startSub` while scanning different subsets of leaves.
+  const pass1bRoundedDownStartMemo = new Map<number, bigint>();
   if (strictSubtreeAtomic) {
     for (const laneHdr of lanes) {
       const l = laneHdr.laneId;
       const finalizedLeaves = (laneHdr.nextLeaf / subSize) * subSize;
       const skipTo = scanStartLeafByLane.get(l);
       if (skipTo !== undefined && skipTo < finalizedLeaves) {
-        scanStartLeafByLane.set(l, (skipTo / subSize) * subSize);
+        const aligned = (skipTo / subSize) * subSize;
+        if (pass1bSkippedLanes.has(l) && aligned < skipTo) {
+          pass1bRoundedDownStartMemo.set(l, aligned / memoSize);
+        }
+        scanStartLeafByLane.set(l, aligned);
       }
     }
   }
@@ -1135,8 +1164,10 @@ export async function syncCompactStoreWithRpc(params: {
     | { multi: false; laneId: number; subSeq: bigint }
     | { multi: true; set: Map<string, { laneId: number; subSeq: bigint }> };
   const publicEpkSubtrees = new Map<string, PublicEpkSubtrees>();
+  const roundedDownCreatedSlots = new Map<number, bigint>();
 
   let memoPagesFetched = 0;
+  let anyPass1cRpcDrop = false;
   while (memoPagesFetched < MAX_SYNC_PAGES_PER_CALL) {
     const chunk: Array<{ cursor: MemoCursor; memoSeq: bigint; addr: string }> = [];
     for (const cursor of memoCursors) {
@@ -1177,6 +1208,7 @@ export async function syncCompactStoreWithRpc(params: {
       const raw = raws[i];
       if (!raw) {
         cursor.stopped = true;
+        anyPass1cRpcDrop = true;
         continue;
       }
       if (!useMemoDataSlice && (!(raw instanceof Uint8Array) || raw.byteLength !== MEMO_PAGE_LEN)) {
@@ -1194,7 +1226,7 @@ export async function syncCompactStoreWithRpc(params: {
           `MemoPage header mismatch (expected pool=${poolId}, lane=${cursor.laneId}, seq=${item.memoSeq})`,
         );
       }
-      let wm = scannedWatermarkByLane.get(cursor.laneId)!;
+      const wm = scannedWatermarkByLane.get(cursor.laneId)!;
       const pageBase = item.memoSeq * memoSize;
       const startSlot = wm > pageBase ? Number(wm - pageBase) : 0;
       const maxForSnapshot = Math.min(
@@ -1202,6 +1234,9 @@ export async function syncCompactStoreWithRpc(params: {
         cursor.nextLeaf > pageBase ? Number(cursor.nextLeaf - pageBase) : 0,
       );
       const limitSlot = Math.min(scan.count, maxForSnapshot);
+      if (pass1bRoundedDownStartMemo.get(cursor.laneId) === item.memoSeq && limitSlot >= startSlot) {
+        roundedDownCreatedSlots.set(cursor.laneId, scan.createdSlot);
+      }
 
       // Never skip a mid-scan `MemoPage` via `closedSlot < birthdaySlot`: Pass 1B already skips
       // pre-birthday prefixes via binary search, and honoring unauthenticated `closedSlot`
@@ -1281,10 +1316,13 @@ export async function syncCompactStoreWithRpc(params: {
           });
         }
       }
-      wm = pageBase + BigInt(limitSlot);
-      scannedWatermarkByLane.set(cursor.laneId, wm);
+      const nextWm = pageBase + BigInt(limitSlot);
+      if (nextWm > wm) {
+        scannedWatermarkByLane.set(cursor.laneId, nextWm);
+      }
       if (scan.count < maxForSnapshot) {
         cursor.stopped = true;
+        anyPass1cRpcDrop = true;
       }
     }
   }
@@ -1492,10 +1530,18 @@ export async function syncCompactStoreWithRpc(params: {
       frontierSeq < finalizedCount &&
       laneState.nextMemoLeaf > frontierSeq * subSize &&
       frontierSeq >= startSub;
+    const allowPass1aCatchupSealedFrontier =
+      srPagesFetched >= MAX_SYNC_PAGES_PER_CALL &&
+      !anyPass1aRpcLag &&
+      memoPagesFetched >= MAX_SYNC_PAGES_PER_CALL &&
+      !anyPass1cRpcDrop &&
+      Boolean(lookupVerifiedSubroot(l, frontierSeq));
     if (
       hasScannedSealedFrontier &&
       ((privacyMode === 'fast' && Boolean(lookupVerifiedSubroot(l, frontierSeq))) ||
-        (privacyMode === 'strict' && scannedLeaf > startLeaf && frontierSeq < actualEndSub))
+        (privacyMode === 'strict' &&
+          ((scannedLeaf > startLeaf && frontierSeq < actualEndSub) ||
+            allowPass1aCatchupSealedFrontier)))
     ) {
       addNeededSubtree(l, frontierSeq);
       publicSealedSubtrees.set(`${l}:${frontierSeq.toString()}`, { laneId: l, subSeq: frontierSeq });
@@ -1891,7 +1937,8 @@ export async function syncCompactStoreWithRpc(params: {
   // hits AND decoys) for exact header `(poolId, laneId, pageSeq)`, strict canonical Fr on ALL
   // `0..count` leaves, and exact Poseidon root parity against Pass 1A's verified SubtreeRootPage
   // BEFORE any store mutation and BEFORE Pass 2 executes.
-  let anyPass1dSubtreeMissing = false;
+  let anyPass1dRpcMissing = false;
+  let anyPass1dSubrootUnavailable = false;
   for (let off = 0; off < subListWithKeys.length; off += RPC_BATCH_CHUNK) {
     const chunk = subListWithKeys.slice(off, off + RPC_BATCH_CHUNK);
     const raws = await params.fetchBatch(chunk.map((item) => item.req.addr));
@@ -1899,7 +1946,7 @@ export async function syncCompactStoreWithRpc(params: {
       const item = chunk[i]!;
       const raw = raws[i];
       if (!raw) {
-        anyPass1dSubtreeMissing = true;
+        anyPass1dRpcMissing = true;
         continue;
       }
       const sub = decodeSubtreePage(raw);
@@ -1945,12 +1992,12 @@ export async function syncCompactStoreWithRpc(params: {
       const expectedMinLeaves =
         item.req.subSeq < fc ? SUBTREE_LEAVES : (frontierRemByLane.get(item.req.laneId) ?? 0);
       if (sub.leaves.length < expectedMinLeaves) {
-        anyPass1dSubtreeMissing = true;
+        anyPass1dRpcMissing = true;
         continue;
       } else if (item.req.subSeq < fc) {
         const expectedSubrootBe = lookupVerifiedSubroot(item.req.laneId, item.req.subSeq);
         if (!expectedSubrootBe) {
-          anyPass1dSubtreeMissing = true;
+          anyPass1dSubrootUnavailable = true;
           continue;
         }
         const expectedSubrootFr = frFromBeBytesStrict(expectedSubrootBe);
@@ -1989,6 +2036,7 @@ export async function syncCompactStoreWithRpc(params: {
   // `LaneTreeState.currentRoot`. If Pass 1A stopped short of `finalizedCount` (transient RPC lag),
   // withhold committing Pass 1A/1D for this sync cycle rather than committing unverified leaves.
   let anyPass1aIncomplete = false;
+  const pass1aVerifiedLanes = new Set<number>();
   for (const laneHdr of lanes) {
     const l = laneHdr.laneId;
     const finalizedCount = laneHdr.nextLeaf / subSize;
@@ -1998,6 +2046,7 @@ export async function syncCompactStoreWithRpc(params: {
       if (expectedEmpty !== ZERO_HASHES_4ARY[LANE_DEPTH_4ARY]) {
         throw new Error(`Empty lane ${l} carries non-zero currentRoot`);
       }
+      pass1aVerifiedLanes.add(l);
       continue;
     }
 
@@ -2014,7 +2063,7 @@ export async function syncCompactStoreWithRpc(params: {
     if (frontierRem > 0) {
       const frontierFetched = fetchedSubtrees.get(`${l}:${finalizedCount.toString()}`);
       if (!frontierFetched || frontierFetched.frLeaves.length < frontierRem) {
-        anyPass1dSubtreeMissing = true;
+        anyPass1dRpcMissing = true;
         continue;
       }
       frontierFrSlice = frontierFetched.frLeaves.slice(0, frontierRem);
@@ -2038,6 +2087,7 @@ export async function syncCompactStoreWithRpc(params: {
     if (computedLaneRootFr !== expectedLaneRootFr) {
       throw new Error(`Lane #${l} root mismatch against LaneTreeState.currentRoot`);
     }
+    pass1aVerifiedLanes.add(l);
   }
 
   let discoveredNotes = 0;
@@ -2048,6 +2098,7 @@ export async function syncCompactStoreWithRpc(params: {
     cmBe: Uint8Array;
   }> = [];
   const pendingWatermarks = new Map<number, bigint>();
+  const publicWatermarks = new Map<number, bigint>();
   const holdSealedFrontierLanes = new Set<number>();
 
   for (const laneHdr of lanes) {
@@ -2094,6 +2145,12 @@ export async function syncCompactStoreWithRpc(params: {
     if (holdSealedFrontier && verifiedWatermark > oldNextMemoLeaf) {
       verifiedWatermark = oldNextMemoLeaf;
     }
+    if (pass1bRoundedDownStartMemo.has(l) && !roundedDownCreatedSlots.has(l)) {
+      verifiedWatermark = oldNextMemoLeaf;
+    }
+    // Snapshot hit-independent public watermark BEFORE inspecting private view-tag hits so Pass 2
+    // and `committedBirthdayFloor` can NEVER leak a 1-bit hit/drop oracle.
+    publicWatermarks.set(l, verifiedWatermark);
     const hits = hitsByLane.get(l) ?? [];
     for (const hit of hits) {
       if (hit.leafIdx >= verifiedWatermark) break;
@@ -2141,7 +2198,32 @@ export async function syncCompactStoreWithRpc(params: {
   // mutations (`finalizedSubroots`, `notes`, `discoveredNotes`, `nextMemoLeaf`, note freezing,
   // and frontier updates) across ALL lanes. Precompute ALL frozen intra-subtree witnesses BEFORE
   // mutating `store` so a validation error can NEVER leave partially mutated store state!
-  const pass1Incomplete = anyPass1dSubtreeMissing || anyPass1aIncomplete;
+  const pass1Incomplete =
+    anyPass1dRpcMissing || anyPass1dSubrootUnavailable || anyPass1aIncomplete;
+  if (
+    pass1Incomplete &&
+    anyPass1aIncomplete &&
+    srPagesFetched >= MAX_SYNC_PAGES_PER_CALL &&
+    !anyPass1aRpcLag &&
+    !anyPass1dRpcMissing
+  ) {
+    // Public, note-independent Pass 1A forward progress: when total unsynced `SubtreeRootPage`s
+    // across active lanes exceed `MAX_SYNC_PAGES_PER_CALL` (4,096), commit `finalizedSubroots`
+    // for every lane whose full `SubtreeRootPage` set already passed cryptographic verification
+    // against `LaneTreeState.currentRoot` and does not hold an unverified sealed frontier
+    // (preserving `frontierLeaves` prefix immutability before persisting the sealed subroot).
+    for (const laneHdr of lanes) {
+      const l = laneHdr.laneId;
+      if (!pass1aVerifiedLanes.has(l) || holdSealedFrontierLanes.has(l)) continue;
+      if (laneHdr.nextLeaf / subSize < BigInt(params.store.lanes[l]!.finalizedSubroots.length)) {
+        continue;
+      }
+      const newRoots = pass1aNewSubroots.get(l);
+      if (newRoots && newRoots.length > 0) {
+        params.store.lanes[l]!.finalizedSubroots.push(...newRoots);
+      }
+    }
+  }
   if (!pass1Incomplete) {
     if (pendingVerifiedMemos.length > 0) {
       frFromBeBytesStrict(params.fvk.spendPk);
@@ -2257,6 +2339,34 @@ export async function syncCompactStoreWithRpc(params: {
           added.frozenIntraPositions = frozen.positions;
         }
       }
+    }
+
+    // Public, note-independent birthday-slot floor persistence (placed after all fallible Fr /
+    // witness precomputation, matching Rust `scanner.rs`): lower `store.birthdaySlot` only for
+    // rounded-down lanes whose `startMemo` was actually fetched and advanced in Pass 1C.
+    let committedBirthdayFloor = birthdaySlot;
+    for (const lid of pass1bRoundedDownStartMemo.keys()) {
+      const wm = publicWatermarks.get(lid) ?? 0n;
+      if (wm > 0n && !laggingLanes.has(lid)) {
+        const cs = roundedDownCreatedSlots.get(lid);
+        if (cs === undefined) {
+          committedBirthdayFloor = 0n;
+          break;
+        }
+        if (cs < committedBirthdayFloor) {
+          committedBirthdayFloor = cs;
+        }
+      }
+    }
+    if (
+      storeWasGenesis &&
+      params.birthdaySlot !== undefined &&
+      params.store.birthdaySlot === 0n &&
+      birthdaySlot > 0n
+    ) {
+      params.store.birthdaySlot = committedBirthdayFloor;
+    } else if (params.store.birthdaySlot > committedBirthdayFloor) {
+      params.store.birthdaySlot = committedBirthdayFloor;
     }
 
     for (const [laneId, verifiedWatermark] of pendingWatermarks) {
@@ -2390,7 +2500,27 @@ export async function syncCompactStoreWithRpc(params: {
     // Optional birthdaySlot binary search on `64 B` NullifierPage headers for fresh wallets
     // (runs uniformly regardless of owned-note balance so RPC cannot infer first receipt;
     // keeps working start index local so Pass 2 errors never leak mutated `nextNfIndex`).
-    if (birthdaySlot > 0n) {
+    // When Pass 1B subtree-boundary alignment rounded any lane down to an earlier `256`-leaf
+    // boundary, lower `effectiveNfBirthdaySlot` to the minimum `createdSlot` across those
+    // rounded-down starting MemoPages so cross-lane and multi-NullifierPage spends are never skipped.
+    let effectiveNfBirthdaySlot = birthdaySlot;
+    if (effectiveNfBirthdaySlot > 0n && pass1bRoundedDownStartMemo.size > 0) {
+      for (const lid of pass1bRoundedDownStartMemo.keys()) {
+        const wm = publicWatermarks.get(lid) ?? 0n;
+        const laneLagging =
+          (finalizedByLane.get(lid) ?? 0n) < BigInt(params.store.lanes[lid]!.finalizedSubroots.length);
+        if (wm === 0n || laneLagging) continue;
+        const cs = roundedDownCreatedSlots.get(lid);
+        if (cs === undefined) {
+          effectiveNfBirthdaySlot = 0n;
+          break;
+        }
+        if (cs < effectiveNfBirthdaySlot) {
+          effectiveNfBirthdaySlot = cs;
+        }
+      }
+    }
+    if (effectiveNfBirthdaySlot > 0n) {
       const nfBsStates: Array<{ laneId: number; nfCount: bigint; lo: bigint; hi: bigint }> = [];
       for (const laneHdr of lanes) {
         const l = laneHdr.laneId;
@@ -2422,7 +2552,11 @@ export async function syncCompactStoreWithRpc(params: {
                 `NullifierPage header mismatch (expected pool=${poolId}, lane=${st.laneId}, seq=${mid})`,
               );
             }
-            if (hdr.count === NF_PER_PAGE && hdr.closedSlot > 0n && hdr.closedSlot < birthdaySlot) {
+            if (
+              hdr.count === NF_PER_PAGE &&
+              hdr.closedSlot > 0n &&
+              hdr.closedSlot < effectiveNfBirthdaySlot
+            ) {
               st.lo = mid + 1n;
             } else {
               st.hi = mid;
@@ -2555,7 +2689,15 @@ export async function syncCompactStoreWithRpc(params: {
     }
   }
 
-  return { pool, lanes, discoveredNotes, incomplete: pass1Incomplete || !allLanesCaughtUp };
+  const allNullifiersCaughtUp = lanes.every(
+    (h) => params.store.lanes[h.laneId]!.nextNfIndex >= h.nfCount,
+  );
+  return {
+    pool,
+    lanes,
+    discoveredNotes,
+    incomplete: pass1Incomplete || !allLanesCaughtUp || !allNullifiersCaughtUp,
+  };
 }
 
 const U32_MAX = 0xffff_ffff;
@@ -3183,10 +3325,8 @@ export async function reconstructWitnessesForNotes(params: {
 
   if (privacyMode === 'strict') {
     let totalSrPages = 0;
-    let totalSealedBound = 0n;
     for (let l = 0; l < NUM_LANES; l++) {
       const laneSealed = chosen.laneCounts[l]! / subSize;
-      totalSealedBound += laneSealed;
       if (laneSealed > 0n) {
         totalSrPages += Math.ceil(Number(laneSealed) / SUBROOTS_PER_PAGE);
       }
@@ -3194,11 +3334,6 @@ export async function reconstructWitnessesForNotes(params: {
     if (totalSrPages > MAX_WITNESS_SR_PAGES) {
       throw new RangeError(
         `Root snapshot requires ${totalSrPages} SubtreeRootPages across active lanes (exceeds witness bound ${MAX_WITNESS_SR_PAGES})`,
-      );
-    }
-    if (totalSealedBound > BigInt(MAX_HRW_SEALED_SUBTREES)) {
-      throw new RangeError(
-        `Root snapshot total sealed subtrees (${totalSealedBound}) exceeds HRW bound (${MAX_HRW_SEALED_SUBTREES})`,
       );
     }
   }
@@ -3313,14 +3448,25 @@ export async function reconstructWitnessesForNotes(params: {
       const desiredBig = BigInt(buckets * STRICT_DECOY_SEALED_SUBTREE_TARGET);
       const targetSealed = Number(totalSealed < desiredBig ? totalSealed : desiredBig);
       const epochBucket = params.decoyEpochBucket ?? 0n;
-      const decoys = selectHrwSealedDecoys({
-        viewSk: params.viewSk!,
-        scope: makeWitnessDecoyScopeForNotes(params.notes, subSize),
-        epochBucket,
-        sealedByLane,
-        alreadySelected: alreadySealed,
-        targetSealed,
-      });
+      const witnessScope = makeWitnessDecoyScopeForNotes(params.notes, subSize);
+      const decoys =
+        totalSealed <= BigInt(MAX_HRW_SEALED_SUBTREES)
+          ? selectHrwSealedDecoys({
+              viewSk: params.viewSk!,
+              scope: witnessScope,
+              epochBucket,
+              sealedByLane,
+              alreadySelected: alreadySealed,
+              targetSealed,
+            })
+          : selectLargePoolHrwSealedDecoys({
+              viewSk: params.viewSk!,
+              scope: witnessScope,
+              epochBucket,
+              sealedByLane,
+              alreadySelected: alreadySealed,
+              targetSealed,
+            });
       for (const d of decoys) {
         const addr = deriveSubtreePdaSync(params.poolId, d.laneId, d.pageSeq, programId).address;
         if (!subExpected.has(addr)) {

@@ -469,6 +469,24 @@ export class CompactWalletStore {
     this.notes = [];
   }
 
+  /** Clear all cached lane state and notes and optionally set a new `birthdaySlot` for clean rescanning. */
+  reset(birthdaySlot = 0n): void {
+    if (typeof birthdaySlot !== 'bigint' || birthdaySlot < 0n || birthdaySlot > U64_MAX) {
+      throw new RangeError(`birthdaySlot must be a u64 bigint, got ${String(birthdaySlot)}`);
+    }
+    this.birthdaySlot = birthdaySlot;
+    this.lanes = Array.from({ length: NUM_LANES }, () => ({
+      finalizedSubroots: [],
+      frontierSubSeq: 0n,
+      frontierLeaves: [],
+      prevSealedSubSeq: null,
+      prevSealedLeaves: [],
+      nextMemoLeaf: 0n,
+      nextNfIndex: 0n,
+    }));
+    this.notes = [];
+  }
+
   unspentNotes(mintHex?: string): OwnedNote[] {
     return this.notes.filter((n) => !n.spent && (!mintHex || bytesToHex(n.mint) === mintHex));
   }

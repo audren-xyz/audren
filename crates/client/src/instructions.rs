@@ -572,19 +572,17 @@ pub fn plan_auto_open_pages(
                 true,
             );
         }
-        let sr_mandatory_next = sub_mandatory_next
-            && cur_sub
-                .checked_add(1)
-                .map(|ns| ns / sr_size > cur_sr)
-                .unwrap_or(false);
-        if sr_mandatory_next || subroot_slot >= AUTO_OPEN_SUBROOT_LOOKAHEAD_SLOT {
+        // A single transaction appends at most 3 outputs (<< 256), so crossing from SubtreePage #299
+        // into #300 seals #299 into `cur_sr` and writes leaf 0 of #300 without touching `cur_sr + 1`.
+        // `cur_sr + 1` is therefore proactive at `subroot_slot >= 280` (and becomes mandatory at `subroot_slot == 0`).
+        if subroot_slot >= AUTO_OPEN_SUBROOT_LOOKAHEAD_SLOT {
             if let Some(next_sr) = cur_sr.checked_add(1) {
                 if next_sr < max_sr_pages {
                     maybe_push(
                         OPEN_PAGE_KIND_SUBROOT,
                         next_sr,
                         derive_subroot_pda(program_id, pool_id, lane_id, next_sr).0,
-                        sr_mandatory_next,
+                        false,
                     );
                 }
             }

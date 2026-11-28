@@ -1,5 +1,6 @@
 import { AUDREN_PROGRAM_ID, CLASSIC_TOKEN_PROGRAM_ID } from './constants.ts';
 import { deriveAssociatedTokenAddress, deriveEscrowPda } from './pda.ts';
+import { AUDREN_AUDITED_SWAP_ROUTERS } from './relayer.ts';
 
 /**
  * Protocol-Agnostic Shielded DeFi Execution (`ExecViaEscrow`) & Aggregator Route Helpers.
@@ -61,21 +62,44 @@ export interface ResolvedEscrowIndices {
   escrowOutIdx: number;
 }
 
+export interface FetchSwapRouteOptions {
+  /** Approved router program IDs (defaults to `AUDREN_AUDITED_SWAP_ROUTERS` fail-closed). */
+  allowedRouterPrograms?: readonly string[];
+  /** Explicitly opt out of router program allowlist validation (use with caution). */
+  allowUnverifiedRouter?: boolean;
+  /** Per-request timeout in ms (default `30_000`). Ignored when `signal` is passed. */
+  timeoutMs?: number;
+  /** Optional external abort signal for both `/quote` and `/swap-instructions`. */
+  signal?: AbortSignal;
+}
+
 /**
  * Request a quote + `swap-instructions` payload from a Jupiter-compatible aggregator API
  * targeting Audren's shared sharded `escrow` PDA (e.g. `https://api.jup.ag/swap/v1`
  * or any self-hosted / custom aggregator endpoint).
+ *
+ * Enforces `AUDREN_AUDITED_SWAP_ROUTERS` fail-closed by default unless `allowUnverifiedRouter: true`
+ * or a custom `allowedRouterPrograms` list is provided.
  */
 export async function fetchAggregatorPrivateSwapRoute(
   aggregatorBaseUrl: string,
   quoteParams: RouterQuoteParams,
   escrowAddress: string,
+  options?: FetchSwapRouteOptions,
 ): Promise<{
   quote: Record<string, unknown>;
   swap: RouterSwapInstructionsResponse;
 }> {
   const base = aggregatorBaseUrl.replace(/\/$/, '');
   const excluded = quoteParams.excludeDexes ?? JUPITER_CPI_EXCLUDED_DEXES;
+  const timeoutMs = options?.timeoutMs ?? 30_000;
+  const makeSignal = (): AbortSignal | undefined => {
+    if (options?.signal) return options.signal;
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' && timeoutMs > 0) {
+      return AbortSignal.timeout(timeoutMs);
+    }
+    return undefined;
+  };
   const qs = new URLSearchParams({
     inputMint: quoteParams.inputMint,
     outputMint: quoteParams.outputMint,
@@ -85,7 +109,7 @@ export async function fetchAggregatorPrivateSwapRoute(
     ...(quoteParams.onlyDirectRoutes ? { onlyDirectRoutes: 'true' } : {}),
     ...(excluded.length > 0 ? { excludeDexes: excluded.join(',') } : {}),
   });
-  const quoteRes = await fetch(`${base}/quote?${qs.toString()}`);
+  const quoteRes = await fetch(`${base}/quote?${qs.toString()}`, { signal: makeSignal() });
   if (!quoteRes.ok) {
     throw new Error(`Aggregator /quote failed: HTTP ${quoteRes.status}`);
   }
@@ -94,6 +118,7 @@ export async function fetchAggregatorPrivateSwapRoute(
   const swapRes = await fetch(`${base}/swap-instructions`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
+    signal: makeSignal(),
     body: JSON.stringify({
       quoteResponse: quote,
       userPublicKey: escrowAddress,
@@ -107,6 +132,13 @@ export async function fetchAggregatorPrivateSwapRoute(
     throw new Error(`Aggregator /swap-instructions failed: HTTP ${swapRes.status}`);
   }
   const swap = (await swapRes.json()) as RouterSwapInstructionsResponse;
+  if (!options?.allowUnverifiedRouter) {
+    const allowed = options?.allowedRouterPrograms ?? AUDREN_AUDITED_SWAP_ROUTERS;
+    const routerProg = swap?.swapInstruction?.programId;
+    if (typeof routerProg !== 'string' || !allowed.includes(routerProg)) {
+      throw new Error(`Aggregator returned unapproved swap router program: ${String(routerProg)}`);
+    }
+  }
   return { quote, swap };
 }
 

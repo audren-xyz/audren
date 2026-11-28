@@ -131,8 +131,7 @@ export const jupiterAdapter: AggregatorAdapter = {
       })
       const res = await fetchJupiterWithRetry(env, `/quote?${qs.toString()}`)
       if (!res.ok) {
-        const txt = await res.text().catch(() => '')
-        throw new Error(`Jupiter quote HTTP ${res.status}: ${txt.slice(0, 140)}`)
+        throw new Error(`Jupiter quote HTTP ${res.status}`)
       }
       return (await res.json()) as JupQuoteRaw
     }
@@ -153,19 +152,21 @@ export const jupiterAdapter: AggregatorAdapter = {
       throw new Error('Jupiter returned zero outAmount')
     }
 
-    const routePlan = (raw.routePlan ?? []).map((item) => {
-      const si = item.swapInfo ?? {}
-      const leg: RouteLegSummary = {
-        label: si.label ?? 'Jupiter',
-        ammKey: si.ammKey,
-        inputMint: si.inputMint ?? req.inputMint,
-        outputMint: si.outputMint ?? req.outputMint,
-        inAmount: si.inAmount ?? req.amount,
-        outAmount: si.outAmount ?? raw.outAmount!,
-        percent: item.percent,
-      }
-      return { swapInfo: leg, percent: item.percent }
-    })
+    const routePlan = (Array.isArray(raw.routePlan) ? raw.routePlan : [])
+      .filter((item): item is NonNullable<typeof item> => Boolean(item && typeof item === 'object'))
+      .map((item) => {
+        const si = item.swapInfo && typeof item.swapInfo === 'object' ? item.swapInfo : {}
+        const leg: RouteLegSummary = {
+          label: typeof si.label === 'string' && si.label.trim() ? si.label.trim() : 'Jupiter',
+          ammKey: si.ammKey,
+          inputMint: si.inputMint ?? req.inputMint,
+          outputMint: si.outputMint ?? req.outputMint,
+          inAmount: si.inAmount ?? req.amount,
+          outAmount: si.outAmount ?? raw.outAmount!,
+          percent: item.percent,
+        }
+        return { swapInfo: leg, percent: item.percent }
+      })
 
     return {
       provider: 'jupiter',
@@ -211,8 +212,7 @@ export const jupiterAdapter: AggregatorAdapter = {
       body: JSON.stringify(body),
     })
     if (!res.ok) {
-      const txt = await res.text().catch(() => '')
-      throw new Error(`Jupiter swap-instructions HTTP ${res.status}: ${txt.slice(0, 160)}`)
+      throw new Error(`Jupiter swap-instructions HTTP ${res.status}`)
     }
     const payload = (await res.json()) as {
       swapInstruction?: {

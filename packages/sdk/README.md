@@ -12,7 +12,7 @@ For maintainer & WASM rebuild rules, see [`AGENTS.md`](AGENTS.md).
 
 > **Safety defaults to know:**
 > - `syncCompactStoreWithRpc` caps per-call scanning at `MAX_SYNC_PAGES_PER_CALL = 4_096` and returns `{ pool, lanes, discoveredNotes, incomplete }` — loop until `incomplete === false` on large catch-ups.
-> - `buildOpenPageInstruction` defaults `maxPayerDeficit` to `U64_MAX`; `buildAutoOpenPageInstructions` automatically sets `0n` on proactive pages and `U64_MAX` on mandatory rollover pages.
+> - `buildOpenPageInstruction` defaults `maxPayerDeficit` to `0n` (fail-closed, matching UniFFI Swift/Kotlin); `buildAutoOpenPageInstructions` automatically sets `0n` on proactive pages and `U64_MAX` (or `mandatoryMaxPayerDeficit`) on mandatory rollover pages.
 
 ## Install
 

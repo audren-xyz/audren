@@ -26,7 +26,8 @@ const CPI_EXCLUDED_NORMALIZED = CPI_EXCLUDED_VENUE_LIST.map((name) => ({
  */
 export function findExcludedCpiVenue(quote: Pick<NormalizedQuote, 'routePlan'>): string | null {
   for (const leg of quote.routePlan ?? []) {
-    const label = leg?.swapInfo?.label?.trim()
+    const rawLabel = leg?.swapInfo?.label
+    const label = typeof rawLabel === 'string' ? rawLabel.trim() : ''
     if (!label) continue
     const norm = normalizeVenueName(label)
     if (!norm) continue

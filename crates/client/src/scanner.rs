@@ -1076,15 +1076,11 @@ where
 
     if strict_view_sk.is_some() {
         let mut total_sr_pages = 0u64;
-        let mut total_sealed_bound = 0u64;
         for &cnt in &snapshot.lane_counts {
             let lane_sealed = cnt / sub_size;
-            total_sealed_bound = total_sealed_bound.saturating_add(lane_sealed);
             total_sr_pages = total_sr_pages.saturating_add(lane_sealed.div_ceil(sr_size));
         }
-        if total_sr_pages > MAX_WITNESS_SR_PAGES as u64
-            || total_sealed_bound > MAX_HRW_SEALED_SUBTREES
-        {
+        if total_sr_pages > MAX_WITNESS_SR_PAGES as u64 {
             return Err(ClientError::InvalidEncoding(
                 "root snapshot lane counts exceed strict witness operational bound",
             ));
@@ -1186,14 +1182,25 @@ where
             .min(total_sealed) as usize;
             let epoch_bucket = options.decoy_epoch_bucket.unwrap_or(0);
             let scope = make_witness_decoy_scope_for_notes(notes, sub_size);
-            let decoys = try_select_hrw_sealed_decoys(
-                &key,
-                &scope,
-                epoch_bucket,
-                &sealed_by_lane,
-                &already_sealed,
-                target_sealed,
-            )?;
+            let decoys = if total_sealed <= MAX_HRW_SEALED_SUBTREES {
+                try_select_hrw_sealed_decoys(
+                    &key,
+                    &scope,
+                    epoch_bucket,
+                    &sealed_by_lane,
+                    &already_sealed,
+                    target_sealed,
+                )?
+            } else {
+                select_large_pool_hrw_sealed_decoys(
+                    &key,
+                    &scope,
+                    epoch_bucket,
+                    &sealed_by_lane,
+                    &already_sealed,
+                    target_sealed,
+                )?
+            };
             for (d_lane, d_seq) in decoys {
                 sub_expected
                     .entry(derive_subtree_pda(program_id, pool_id, d_lane, d_seq).0)
@@ -1586,6 +1593,18 @@ where
     )
 }
 
+/// Result returned by [`sync_compact_store_with_batch_status`], matching TypeScript
+/// `syncCompactStoreWithRpc`'s `{ pool, lanes, discoveredNotes, incomplete }` contract.
+#[derive(Clone, Debug)]
+pub struct SyncBatchResult {
+    pub pool: PoolState,
+    pub lanes: Vec<LaneTreeHeader>,
+    pub discovered_notes: usize,
+    /// `true` if Pass 1A, Pass 1C, Pass 1D, or Pass 2 stopped short of on-chain lane counts
+    /// (caller should loop `while res.incomplete` to catch up completely).
+    pub incomplete: bool,
+}
+
 /// Incrementally sync `CompactWalletStore` across ALL active lanes via batched
 /// `getMultipleAccounts` + optional [`AccountDataSlice`] calls and [`SyncOptions`]:
 ///
@@ -1610,10 +1629,25 @@ where
 pub fn sync_compact_store_with_batch<F>(
     store: &mut CompactWalletStore,
     fvk: &FullViewingKey,
-    mut fetch_batch: F,
+    fetch_batch: F,
     program_id: &Address,
     options: SyncOptions,
 ) -> Result<(PoolState, Vec<LaneTreeHeader>, usize), ClientError>
+where
+    F: FnMut(&[Address], Option<AccountDataSlice>) -> Vec<Option<Vec<u8>>>,
+{
+    let res = sync_compact_store_with_batch_status(store, fvk, fetch_batch, program_id, options)?;
+    Ok((res.pool, res.lanes, res.discovered_notes))
+}
+
+/// Same as [`sync_compact_store_with_batch`], returning [`SyncBatchResult`] with `incomplete`.
+pub fn sync_compact_store_with_batch_status<F>(
+    store: &mut CompactWalletStore,
+    fvk: &FullViewingKey,
+    mut fetch_batch: F,
+    program_id: &Address,
+    options: SyncOptions,
+) -> Result<SyncBatchResult, ClientError>
 where
     F: FnMut(&[Address], Option<AccountDataSlice>) -> Vec<Option<Vec<u8>>>,
 {
@@ -1694,6 +1728,7 @@ where
     }
 
     let mut sr_pages_fetched = 0usize;
+    let mut any_pass1a_rpc_lag = false;
     while sr_pages_fetched < MAX_SYNC_PAGES_PER_CALL {
         let mut chunk: Vec<(usize, u8, u64, u64, Address)> = Vec::new();
         for (c_idx, cursor) in sr_cursors.iter_mut().enumerate() {
@@ -1740,6 +1775,7 @@ where
 
             let Some(sr_raw) = raws.get(i).and_then(|o| o.as_ref()) else {
                 sr_cursors[c_idx].stopped = true;
+                any_pass1a_rpc_lag = true;
                 continue;
             };
             if sr_raw.len() != SUBROOT_PAGE_LEN || sr_raw[0..8] != SUBROOT_MAGIC {
@@ -1777,6 +1813,7 @@ where
             let avail = cnt.min(expected_on_page);
             if avail < start_in_page {
                 sr_cursors[c_idx].stopped = true;
+                any_pass1a_rpc_lag = true;
                 continue;
             }
             for k in start_in_page..avail {
@@ -1784,6 +1821,7 @@ where
             }
             if cnt < expected_on_page {
                 sr_cursors[c_idx].stopped = true;
+                any_pass1a_rpc_lag = true;
             }
         }
     }
@@ -1804,6 +1842,7 @@ where
     //          (deferred commit so Pass 1D misses preserve zero store mutation).
     // =========================================================================
     let mut scan_start_leaf_by_lane: BTreeMap<u8, u64> = BTreeMap::new();
+    let mut pass1b_skipped_lanes: BTreeSet<u8> = BTreeSet::new();
     for lane_hdr in &lanes {
         scan_start_leaf_by_lane.insert(
             lane_hdr.lane_id,
@@ -1890,6 +1929,7 @@ where
             if st.lo > 0 {
                 let skip_to = st.lo.saturating_mul(memo_size).min(st.next_leaf);
                 scan_start_leaf_by_lane.insert(st.lane_id, skip_to);
+                pass1b_skipped_lanes.insert(st.lane_id);
             }
         }
     }
@@ -1927,13 +1967,18 @@ where
     // middle of a sealed `256`-leaf subtree (`skip_to < finalized_count * 256`), align `start_leaf`
     // down to the exact `256`-leaf boundary so distinct `MemoPage` skip points inside the same
     // subtree can NEVER share `start_sub` while scanning different subsets of leaves.
+    let mut pass1b_rounded_down_start_memo: BTreeMap<u8, u64> = BTreeMap::new();
     if strict_subtree_atomic {
         for lane_hdr in &lanes {
             let lane_id = lane_hdr.lane_id;
             let finalized_leaves = (lane_hdr.next_leaf / sub_size) * sub_size;
             if let Some(skip_to) = scan_start_leaf_by_lane.get_mut(&lane_id) {
                 if *skip_to < finalized_leaves {
-                    *skip_to = (*skip_to / sub_size) * sub_size;
+                    let aligned = (*skip_to / sub_size) * sub_size;
+                    if pass1b_skipped_lanes.contains(&lane_id) && aligned < *skip_to {
+                        pass1b_rounded_down_start_memo.insert(lane_id, aligned / memo_size);
+                    }
+                    *skip_to = aligned;
                 }
             }
         }
@@ -1989,8 +2034,10 @@ where
         Multi(BTreeSet<(u8, u64)>),
     }
     let mut public_epk_subtrees: HashMap<[u8; 32], PublicEpkSubtrees> = HashMap::new();
+    let mut rounded_down_created_slots: BTreeMap<u8, u64> = BTreeMap::new();
 
     let mut memo_pages_fetched = 0usize;
+    let mut any_pass1c_rpc_drop = false;
     while memo_pages_fetched < MAX_SYNC_PAGES_PER_CALL {
         let mut chunk: Vec<(usize, u8, u64, u64, Address)> = Vec::new();
         for (c_idx, cursor) in memo_cursors.iter_mut().enumerate() {
@@ -2027,6 +2074,7 @@ where
             }
             let Some(mraw) = raws.get(i).and_then(|o| o.as_ref()) else {
                 memo_cursors[c_idx].stopped = true;
+                any_pass1c_rpc_drop = true;
                 continue;
             };
             if !use_memo_data_slice {
@@ -2054,6 +2102,12 @@ where
             let start_slot = cursor_wm.saturating_sub(page_base).min(memo_size) as usize;
             let max_for_snapshot = next_leaf.saturating_sub(page_base).min(memo_size) as usize;
             let limit_slot = count.min(max_for_snapshot);
+            if pass1b_rounded_down_start_memo.get(&lane_id) == Some(&memo_seq)
+                && limit_slot >= start_slot
+            {
+                rounded_down_created_slots
+                    .insert(lane_id, read_u64(mraw, audren_core::layout::MM_OFF_CREATED_SLOT));
+            }
 
             // Never skip a mid-scan `MemoPage` via `MM_OFF_CLOSED_SLOT < birthday_slot`: Pass 1B
             // already skips pre-birthday prefixes via binary search, and honoring unauthenticated
@@ -2122,9 +2176,13 @@ where
                     needed_full_memos.entry(key).or_insert(addr);
                 }
             }
-            scanned_watermark_by_lane.insert(lane_id, page_base + limit_slot as u64);
+            let next_wm = page_base + limit_slot as u64;
+            if next_wm > cursor_wm {
+                scanned_watermark_by_lane.insert(lane_id, next_wm);
+            }
             if count < max_for_snapshot {
                 memo_cursors[c_idx].stopped = true;
+                any_pass1c_rpc_drop = true;
             }
         }
     }
@@ -2335,12 +2393,17 @@ where
             && frontier_seq < finalized_count
             && store.lanes[l].next_memo_leaf > frontier_seq.saturating_mul(sub_size)
             && frontier_seq >= start_sub;
+        let allow_pass1a_catchup_sealed_frontier = sr_pages_fetched >= MAX_SYNC_PAGES_PER_CALL
+            && !any_pass1a_rpc_lag
+            && memo_pages_fetched >= MAX_SYNC_PAGES_PER_CALL
+            && !any_pass1c_rpc_drop
+            && lookup_verified_subroot(lane_id, frontier_seq).is_some();
         if has_scanned_sealed_frontier
             && ((privacy_mode == SyncPrivacyMode::Fast
                 && lookup_verified_subroot(lane_id, frontier_seq).is_some())
                 || (privacy_mode == SyncPrivacyMode::Strict
-                    && scanned_leaf > start_leaf
-                    && frontier_seq < actual_end_sub))
+                    && ((scanned_leaf > start_leaf && frontier_seq < actual_end_sub)
+                        || allow_pass1a_catchup_sealed_frontier)))
         {
             add_needed_subtree(&mut needed_subtrees, lane_id, frontier_seq);
             public_sealed_subtrees.insert((lane_id, frontier_seq));
@@ -2756,13 +2819,14 @@ where
     // BEFORE any store mutation and BEFORE Pass 2 executes.
     type DecodedSubtreeLeaves = (Vec<[u8; 32]>, Vec<Fr>);
     let mut fetched_subtrees: BTreeMap<(u8, u64), DecodedSubtreeLeaves> = BTreeMap::new();
-    let mut any_pass1d_subtree_missing = false;
+    let mut any_pass1d_rpc_missing = false;
+    let mut any_pass1d_subroot_unavailable = false;
     for chunk in sub_list.chunks(RPC_BATCH_CHUNK) {
         let addrs: Vec<Address> = chunk.iter().map(|(_, a)| *a).collect();
         let raws = fetch_batch(&addrs, None);
         for (i, &(key, _)) in chunk.iter().enumerate() {
             let Some(raw) = raws.get(i).and_then(|o| o.as_ref()) else {
-                any_pass1d_subtree_missing = true;
+                any_pass1d_rpc_missing = true;
                 continue;
             };
             let (leaves_be, leaves_fr) = decode_subtree_page_strict(raw, pool_id, key.0, key.1)?;
@@ -2796,11 +2860,11 @@ where
                 *frontier_rem_by_lane.get(&key.0).unwrap_or(&0)
             };
             if leaves_be.len() < expected_min_leaves {
-                any_pass1d_subtree_missing = true;
+                any_pass1d_rpc_missing = true;
                 continue;
             } else if key.1 < fc {
                 let Some(expected_subroot_be) = lookup_verified_subroot(key.0, key.1) else {
-                    any_pass1d_subtree_missing = true;
+                    any_pass1d_subroot_unavailable = true;
                     continue;
                 };
                 let expected_subroot_fr = fr_from_be_bytes_strict(&expected_subroot_be)
@@ -2847,6 +2911,7 @@ where
     // (transient RPC lag), withhold committing Pass 1A/1D for this sync cycle rather than
     // committing unverified leaves.
     let mut any_pass1a_incomplete = false;
+    let mut pass1a_verified_lanes: BTreeSet<u8> = BTreeSet::new();
     for lane_hdr in &lanes {
         let l = lane_hdr.lane_id as usize;
         let finalized_count = lane_hdr.next_leaf / sub_size;
@@ -2857,6 +2922,7 @@ where
                     "empty lane header carries non-zero current_root",
                 ));
             }
+            pass1a_verified_lanes.insert(lane_hdr.lane_id);
             continue;
         }
 
@@ -2878,7 +2944,7 @@ where
             match fetched_subtrees.get(&(lane_hdr.lane_id, finalized_count)) {
                 Some((_, f_fr)) if f_fr.len() >= frontier_rem => Some(&f_fr[..frontier_rem]),
                 _ => {
-                    any_pass1d_subtree_missing = true;
+                    any_pass1d_rpc_missing = true;
                     continue;
                 }
             }
@@ -2910,11 +2976,13 @@ where
                 "lane root mismatch against LaneTreeState.current_root",
             ));
         }
+        pass1a_verified_lanes.insert(lane_hdr.lane_id);
     }
 
     let mut discovered_notes = 0usize;
     let mut pending_verified_memos: Vec<(u8, u64, DecryptedMemo, [u8; 32])> = Vec::new();
     let mut pending_watermarks: BTreeMap<usize, u64> = BTreeMap::new();
+    let mut public_watermarks: BTreeMap<usize, u64> = BTreeMap::new();
     let mut hold_sealed_frontier_lanes: BTreeSet<u8> = BTreeSet::new();
 
     for lane_hdr in &lanes {
@@ -2963,6 +3031,14 @@ where
         if hold_sealed_frontier && verified_watermark > old_next_memo_leaf {
             verified_watermark = old_next_memo_leaf;
         }
+        if pass1b_rounded_down_start_memo.contains_key(&lane_id)
+            && !rounded_down_created_slots.contains_key(&lane_id)
+        {
+            verified_watermark = old_next_memo_leaf;
+        }
+        // Snapshot hit-independent public watermark BEFORE inspecting private view-tag hits so
+        // Pass 2 and `committed_birthday_floor` can NEVER leak a 1-bit hit/drop oracle.
+        public_watermarks.insert(l, verified_watermark);
         if let Some(hits) = hits_by_lane.get(&lane_id) {
             for hit in hits {
                 if hit.leaf_idx >= verified_watermark {
@@ -3022,7 +3098,35 @@ where
     // mutations (`finalized_subroots`, `notes`, `discovered_notes`, `next_memo_leaf`, note
     // freezing, and frontier updates) across ALL lanes. Precompute ALL frozen intra-subtree
     // witnesses BEFORE mutating `store` so a validation error can NEVER leave partially mutated state!
-    let pass1_incomplete = any_pass1d_subtree_missing || any_pass1a_incomplete;
+    let pass1_incomplete =
+        any_pass1d_rpc_missing || any_pass1d_subroot_unavailable || any_pass1a_incomplete;
+    if pass1_incomplete
+        && any_pass1a_incomplete
+        && sr_pages_fetched >= MAX_SYNC_PAGES_PER_CALL
+        && !any_pass1a_rpc_lag
+        && !any_pass1d_rpc_missing
+    {
+        // Public, note-independent Pass 1A forward progress: commit `finalized_subroots` for
+        // every lane whose complete `SubtreeRootPage` set passed `LaneTreeState.current_root`
+        // verification and does not hold an unverified sealed frontier (preserving `frontier_leaves`
+        // prefix immutability before persisting the sealed subroot).
+        for lane_hdr in &lanes {
+            let l = lane_hdr.lane_id as usize;
+            if !pass1a_verified_lanes.contains(&lane_hdr.lane_id)
+                || hold_sealed_frontier_lanes.contains(&lane_hdr.lane_id)
+                || (lane_hdr.next_leaf / sub_size) < (store.lanes[l].finalized_subroots.len() as u64)
+            {
+                continue;
+            }
+            if let Some(new_roots) = pass1a_new_subroots.get(&lane_hdr.lane_id) {
+                if !new_roots.is_empty() {
+                    store.lanes[l]
+                        .finalized_subroots
+                        .extend_from_slice(new_roots);
+                }
+            }
+        }
+    }
     if !pass1_incomplete {
         if !pending_verified_memos.is_empty() {
             fr_from_be_bytes_strict(&fvk.spend_pk).ok_or(ClientError::InvalidFieldElement)?;
@@ -3129,7 +3233,28 @@ where
             }
         }
 
-        for (l, verified_watermark) in pending_watermarks {
+        let mut committed_birthday_floor = birthday_slot;
+        for &lid in pass1b_rounded_down_start_memo.keys() {
+            let wm = public_watermarks.get(&(lid as usize)).copied().unwrap_or(0);
+            if wm > 0 && !lagging_lanes.contains(&lid) {
+                match rounded_down_created_slots.get(&lid) {
+                    Some(&cs) => {
+                        if cs < committed_birthday_floor {
+                            committed_birthday_floor = cs;
+                        }
+                    }
+                    None => {
+                        committed_birthday_floor = 0;
+                        break;
+                    }
+                }
+            }
+        }
+        if store.birthday_slot > committed_birthday_floor {
+            store.birthday_slot = committed_birthday_floor;
+        }
+
+        for (&l, &verified_watermark) in &pending_watermarks {
             if lagging_lanes.contains(&(l as u8)) {
                 continue;
             }
@@ -3256,7 +3381,32 @@ where
         // Optional birthday_slot binary search on `64 B` NullifierPage headers for fresh wallets
         // (runs unconditionally regardless of owned-note balance so RPC cannot infer first receipt;
         // keeps working start index local so Pass 2 errors never leak mutated `next_nf_index`).
-        if birthday_slot > 0 {
+        // When Pass 1B subtree-boundary alignment rounded any lane down to an earlier `256`-leaf
+        // boundary, lower `effective_nf_birthday_slot` to the minimum `created_slot` across those
+        // rounded-down starting MemoPages so cross-lane and multi-NullifierPage spends are never skipped.
+        let mut effective_nf_birthday_slot = birthday_slot;
+        if effective_nf_birthday_slot > 0 && !pass1b_rounded_down_start_memo.is_empty() {
+            for &lid in pass1b_rounded_down_start_memo.keys() {
+                let wm = public_watermarks.get(&(lid as usize)).copied().unwrap_or(0);
+                let lane_lagging = (*finalized_by_lane.get(&lid).unwrap_or(&0))
+                    < (store.lanes[lid as usize].finalized_subroots.len() as u64);
+                if wm == 0 || lane_lagging {
+                    continue;
+                }
+                match rounded_down_created_slots.get(&lid) {
+                    Some(&cs) => {
+                        if cs < effective_nf_birthday_slot {
+                            effective_nf_birthday_slot = cs;
+                        }
+                    }
+                    None => {
+                        effective_nf_birthday_slot = 0;
+                        break;
+                    }
+                }
+            }
+        }
+        if effective_nf_birthday_slot > 0 {
             struct NfBsState {
                 lane_id: u8,
                 nf_count: u64,
@@ -3331,7 +3481,7 @@ where
                                 ));
                             }
                             let closed = read_u64(nraw, NF_OFF_CLOSED_SLOT);
-                            cnt == NF_PER_PAGE && closed > 0 && closed < birthday_slot
+                            cnt == NF_PER_PAGE && closed > 0 && closed < effective_nf_birthday_slot
                         }
                         None => false,
                     };
@@ -3470,7 +3620,17 @@ where
         }
     }
 
-    Ok((pool, lanes, discovered_notes))
+    let all_nullifiers_caught_up = lanes
+        .iter()
+        .all(|h| store.lanes[h.lane_id as usize].next_nf_index >= h.nf_count);
+    let incomplete = pass1_incomplete || !all_caught_up || !all_nullifiers_caught_up;
+
+    Ok(SyncBatchResult {
+        pool,
+        lanes,
+        discovered_notes,
+        incomplete,
+    })
 }
 
 #[cfg(test)]
@@ -11652,6 +11812,40 @@ mod tests {
                     st_r9_1c.lanes[0].next_nf_index, 0,
                     "Round-9 Finding #1 (1C): caught-up wallet with lagging active_lanes=1 hiding Lane 15 MUST roll back next_nf_index"
                 );
+
+                // SDK-H1 parity: `sync_compact_store_with_batch_status` MUST report `incomplete == true`
+                // whenever Pass 2 (`NullifierPage`) fails to fetch a page (even when Pass 1 completed).
+                let mut st_nf_miss = make_caught_up();
+                st_nf_miss.lanes[15] = Default::default();
+                let res_nf_miss = sync_compact_store_with_batch_status(
+                    &mut st_nf_miss,
+                    &fvk,
+                    |addrs, _| {
+                        addrs
+                            .iter()
+                            .map(|a| {
+                                if *a == pool_pda {
+                                    Some(pool1.clone())
+                                } else if *a == derive_lane_pda(&program_id, 0, 0).0 {
+                                    Some(make_lane_with_root(0, 100, 1, root_100))
+                                } else if *a == derive_subtree_pda(&program_id, 0, 0, 0).0 {
+                                    Some(make_subtree(0, 0, &dummy_leaves[..100]))
+                                } else {
+                                    // NullifierPage intentionally omitted -> Pass 2 incomplete!
+                                    None
+                                }
+                            })
+                            .collect()
+                    },
+                    &program_id,
+                    SyncOptions::default(),
+                )
+                .unwrap();
+                assert!(
+                    res_nf_miss.incomplete,
+                    "SDK-H1: missing Pass 2 NullifierPage MUST surface incomplete == true"
+                );
+                assert_eq!(st_nf_miss.lanes[0].next_nf_index, 0);
             }
         }
     }

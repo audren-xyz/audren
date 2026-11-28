@@ -462,15 +462,17 @@ export function planAutoOpenPages(params: {
         true,
       );
     }
-    const srMandatoryNext = subMandatoryNext && (curSubSeq + 1n) / srSize > curRootSeq;
-    if (srMandatoryNext || subrootSlot >= AUTO_OPEN_SUBROOT_SLOT_THRESHOLD) {
+    // A single transaction appends at most 3 outputs (<< 256), so crossing from SubtreePage #299
+    // into #300 seals #299 into `curRootSeq` and writes leaf 0 of #300 without touching `curRootSeq + 1`.
+    // `curRootSeq + 1` is therefore proactive at `subrootSlot >= 280` (and becomes mandatory at `subrootSlot === 0`).
+    if (subrootSlot >= AUTO_OPEN_SUBROOT_SLOT_THRESHOLD) {
       const nextRootSeq = curRootSeq + 1n;
       if (nextRootSeq < maxSrPages) {
         addCandidate(
           OPEN_PAGE_KIND_SUBROOT,
           nextRootSeq,
           deriveSubrootPdaSync(poolId, params.laneId, nextRootSeq, programId).address,
-          srMandatoryNext,
+          false,
         );
       }
     }
@@ -1034,13 +1036,13 @@ export function buildOpenPageInstruction(params: {
   poolId: number;
   laneId: number;
   pageSeq: bigint;
-  /** Maximum lamports `payer` consents to cover if `LaneRentVault` cannot cover full page rent (default `U64_MAX`; pass `0n` for proactive `>= 90%` lookaheads). */
+  /** Maximum lamports `payer` consents to cover if `LaneRentVault` cannot cover full page rent (default `0n` fail-closed, matching UniFFI Swift/Kotlin; pass an explicit budget or `U64_MAX` for mandatory rollovers). */
   maxPayerDeficit?: bigint;
 }): AudrenInstruction {
   assertU32(params.poolId, 'poolId');
   assertLaneId(params.laneId, 'laneId');
   assertU64(params.pageSeq, 'pageSeq');
-  const maxPayerDeficit = params.maxPayerDeficit ?? U64_MAX;
+  const maxPayerDeficit = params.maxPayerDeficit ?? 0n;
   assertU64(maxPayerDeficit, 'maxPayerDeficit');
   const programId = params.programId ?? AUDREN_PROGRAM_ID;
   let pagePda: string;
@@ -1186,7 +1188,7 @@ export function buildDepositInstruction(params: {
     { pubkey: deriveRootsPdaSync(params.poolId, programId).address, isSigner: false, isWritable: true },
     { pubkey: vaultAuth, isSigner: false, isWritable: false },
     { pubkey: mint, isSigner: false, isWritable: false },
-    { pubkey: sourceAccount, isSigner: false, isWritable: true },
+    { pubkey: sourceAccount, isSigner: nativeSol, isWritable: true },
     { pubkey: vaultAta, isSigner: false, isWritable: true },
     { pubkey: tokenProgram, isSigner: false, isWritable: false },
     { pubkey: deriveLanePdaSync(params.poolId, params.laneId, programId).address, isSigner: false, isWritable: true },

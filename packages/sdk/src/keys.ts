@@ -82,6 +82,26 @@ function u32le(n: number): Uint8Array {
   return out;
 }
 
+const NODE_INSPECT_CUSTOM = Symbol.for('nodejs.util.inspect.custom');
+
+function attachSecretRedaction<T extends object>(
+  obj: T,
+  summary: () => Record<string, unknown>,
+  label: string,
+): T {
+  Object.defineProperty(obj, 'toJSON', {
+    value: () => summary(),
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(obj, NODE_INSPECT_CUSTOM, {
+    value: () => `${label} ${JSON.stringify(summary())}`,
+    enumerable: false,
+    configurable: true,
+  });
+  return obj;
+}
+
 export function deriveKeysFromSeed(seed32: Uint8Array): AudrenKeys {
   if (!(seed32 instanceof Uint8Array) || seed32.byteLength !== 32) {
     throw new RangeError(
@@ -90,7 +110,12 @@ export function deriveKeysFromSeed(seed32: Uint8Array): AudrenKeys {
   }
   const salt = utf8Encoder.encode('audren/v1/root');
   const spendRaw = hkdf(sha256, seed32, salt, utf8Encoder.encode('audren/v1/spend_sk'), 32);
-  const spendSk = bytes32ToFrMasked(spendRaw);
+  let spendSk: bigint;
+  try {
+    spendSk = bytes32ToFrMasked(spendRaw);
+  } finally {
+    spendRaw.fill(0);
+  }
   const spendPk = deriveSpendPk(spendSk);
   const nk = deriveNullifierKey(spendSk);
 
@@ -102,17 +127,21 @@ export function deriveKeysFromSeed(seed32: Uint8Array): AudrenKeys {
   const nkBytes = frToBeBytes(nk);
   const address = formatAudrenAddress(spendPkBytes, viewPk);
 
-  return {
-    spendSk,
-    spendSkBytes,
-    spendPk,
-    spendPkBytes,
-    nk,
-    nkBytes,
-    viewSk,
-    viewPk,
-    address,
-  };
+  return attachSecretRedaction(
+    {
+      spendSk,
+      spendSkBytes,
+      spendPk,
+      spendPkBytes,
+      nk,
+      nkBytes,
+      viewSk,
+      viewPk,
+      address,
+    },
+    () => ({ address, spendSk: '[REDACTED]', nk: '[REDACTED]', viewSk: '[REDACTED]' }),
+    'AudrenKeys',
+  );
 }
 
 export function deriveSubaccountKeys(masterSeed32: Uint8Array, accountIndex: number): AudrenKeys {
@@ -132,7 +161,11 @@ export function deriveSubaccountKeys(masterSeed32: Uint8Array, accountIndex: num
     u32le(accountIndex),
     32,
   );
-  return deriveKeysFromSeed(child);
+  try {
+    return deriveKeysFromSeed(child);
+  } finally {
+    child.fill(0);
+  }
 }
 
 export function exportFullViewingKey(keys: AudrenKeys): FullViewingKey {
@@ -150,12 +183,17 @@ export function exportFullViewingKey(keys: AudrenKeys): FullViewingKey {
   ) {
     throw new RangeError('keys must provide 32-byte Uint8Array spendPkBytes, nkBytes, viewSk, and viewPk');
   }
-  return {
-    spendPk: new Uint8Array(keys.spendPkBytes),
-    nk: new Uint8Array(keys.nkBytes),
-    viewSk: new Uint8Array(keys.viewSk),
-    viewPk: new Uint8Array(keys.viewPk),
-  };
+  const address = formatAudrenAddress(keys.spendPkBytes, keys.viewPk);
+  return attachSecretRedaction(
+    {
+      spendPk: new Uint8Array(keys.spendPkBytes),
+      nk: new Uint8Array(keys.nkBytes),
+      viewSk: new Uint8Array(keys.viewSk),
+      viewPk: new Uint8Array(keys.viewPk),
+    },
+    () => ({ address, nk: '[REDACTED]', viewSk: '[REDACTED]' }),
+    'FullViewingKey',
+  );
 }
 
 export function deriveDefiSessionKeypair(
@@ -178,12 +216,17 @@ export function deriveDefiSessionKeypair(
     32,
   );
   const pubkey = ed25519.getPublicKey(secretSeed);
-  return {
-    sessionIndex,
-    secretSeed,
-    pubkey,
-    pubkeyBase58: base58Encode(pubkey),
-  };
+  const pubkeyBase58 = base58Encode(pubkey);
+  return attachSecretRedaction(
+    {
+      sessionIndex,
+      secretSeed,
+      pubkey,
+      pubkeyBase58,
+    },
+    () => ({ sessionIndex, pubkeyBase58, secretSeed: '[REDACTED]' }),
+    'DefiSessionKeypair',
+  );
 }
 
 export function fvkStealthOwner(fvk: FullViewingKey, tweak: bigint): bigint {

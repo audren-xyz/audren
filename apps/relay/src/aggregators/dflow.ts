@@ -80,27 +80,33 @@ export const dflowAdapter: AggregatorAdapter = {
       signal: AbortSignal.timeout(10_000),
     })
     if (!res.ok) {
-      const txt = await res.text().catch(() => '')
-      throw new Error(`DFlow quote HTTP ${res.status}: ${txt.slice(0, 140)}`)
+      throw new Error(`DFlow quote HTTP ${res.status}`)
     }
     const raw = (await res.json()) as DflowQuoteRaw
     if (!raw.outAmount || !/^\d+$/.test(String(raw.outAmount)) || BigInt(raw.outAmount) <= 0n) {
       throw new Error('DFlow returned zero outAmount')
     }
 
-    const legs = raw.routePlan ?? []
+    const parseUintOrZero = (v: unknown): bigint => {
+      const s = String(v ?? '').trim()
+      return /^\d+$/.test(s) ? BigInt(s) : 0n
+    }
+    const legs = Array.isArray(raw.routePlan)
+      ? raw.routePlan.filter((l): l is NonNullable<typeof l> => Boolean(l && typeof l === 'object'))
+      : []
     const flowByMint = new Map<string, bigint>()
     for (const leg of legs) {
       const m = leg.inputMint ?? req.inputMint
-      flowByMint.set(m, (flowByMint.get(m) ?? 0n) + BigInt(leg.inAmount ?? '0'))
+      flowByMint.set(m, (flowByMint.get(m) ?? 0n) + parseUintOrZero(leg.inAmount))
     }
 
     const routePlan = legs.map((leg) => {
       const m = leg.inputMint ?? req.inputMint
       const total = flowByMint.get(m) ?? 0n
-      const pct = total > 0n ? Number((BigInt(leg.inAmount ?? '0') * 10_000n) / total) / 100 : 100
+      const legIn = parseUintOrZero(leg.inAmount)
+      const pct = total > 0n ? Number((legIn * 10_000n) / total) / 100 : 100
       const info: RouteLegSummary = {
-        label: leg.venue ?? 'DFlow',
+        label: typeof leg.venue === 'string' && leg.venue.trim() ? leg.venue.trim() : 'DFlow',
         ammKey: leg.marketKey,
         inputMint: m,
         outputMint: leg.outputMint ?? req.outputMint,
@@ -152,8 +158,7 @@ export const dflowAdapter: AggregatorAdapter = {
       signal: AbortSignal.timeout(10_000),
     })
     if (!res.ok) {
-      const txt = await res.text().catch(() => '')
-      throw new Error(`DFlow swap-instructions HTTP ${res.status}: ${txt.slice(0, 160)}`)
+      throw new Error(`DFlow swap-instructions HTTP ${res.status}`)
     }
     const payload = (await res.json()) as {
       swapInstruction?: {

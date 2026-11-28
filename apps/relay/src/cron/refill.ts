@@ -90,44 +90,52 @@ async function refillSinglePayer(
       a.ata === wsolAtaB58,
   )
   if (wsolEntry && wsolEntry.amount >= 5_000_000n) {
-    const [bh, preLamports] = await Promise.all([
-      rpcCall<{ value: { blockhash: string } }>(rpcUrl, 'getLatestBlockhash', [
-        { commitment: 'confirmed' },
-      ]),
-      fetchBalance(rpcUrl, relayerB58),
-    ])
-    const ixs: SolanaInstruction[] = [
-      buildCloseTokenAccountIx({
-        account: wsolAta,
-        destination: relayerPubkey,
-        authority: relayerPubkey,
-      }),
-      buildCreateAtaIdempotentIx({
-        payer: relayerPubkey,
-        ata: wsolAta,
-        owner: relayerPubkey,
-        mint: WSOL_MINT,
-        tokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
-      }),
-    ]
-    const signed = buildAndSignV1Transaction(secret32, bh.value.blockhash, ixs, {
-      computeUnitLimit: 100_000,
-      priorityFeeLamports: 10_000n,
-    })
-    const unwrapSim = await simulateV1Transaction(rpcUrl, signed.wireBytes, [relayerB58])
-    const postUnwrapLamports = unwrapSim.accounts[0]?.lamports ?? 0
-    if (unwrapSim.err || postUnwrapLamports <= preLamports) {
-      details.push(
-        `Skipped WSOL unwrap: pre-flight simulation did not increase SOL (${unwrapSim.err ? JSON.stringify(unwrapSim.err) : 'no net SOL gain'})`,
-      )
-    } else {
-      const sig = await rpcCall<string>(rpcUrl, 'sendTransaction', [
-        toBase64(signed.wireBytes),
-        { encoding: 'base64', preflightCommitment: 'confirmed', maxRetries: 3 },
+    try {
+      const [bh, preLamports] = await Promise.all([
+        rpcCall<{ value: { blockhash: string } }>(rpcUrl, 'getLatestBlockhash', [
+          { commitment: 'confirmed' },
+        ]),
+        fetchBalance(rpcUrl, relayerB58),
       ])
-      await waitForConfirmation(rpcUrl, sig)
-      signatures.push(sig)
-      details.push(`Unwrapped ${(Number(wsolEntry.amount) / 1e9).toFixed(4)} WSOL → native SOL (${sig})`)
+      const ixs: SolanaInstruction[] = [
+        buildCloseTokenAccountIx({
+          account: wsolAta,
+          destination: relayerPubkey,
+          authority: relayerPubkey,
+        }),
+        buildCreateAtaIdempotentIx({
+          payer: relayerPubkey,
+          ata: wsolAta,
+          owner: relayerPubkey,
+          mint: WSOL_MINT,
+          tokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
+        }),
+      ]
+      const signed = buildAndSignV1Transaction(secret32, bh.value.blockhash, ixs, {
+        computeUnitLimit: 100_000,
+        priorityFeeLamports: 10_000n,
+      })
+      const unwrapSim = await simulateV1Transaction(rpcUrl, signed.wireBytes, [relayerB58])
+      const postUnwrapLamports = unwrapSim.accounts[0]?.lamports ?? 0
+      if (unwrapSim.err || postUnwrapLamports <= preLamports) {
+        details.push(
+          `Skipped WSOL unwrap: pre-flight simulation did not increase SOL (${unwrapSim.err ? JSON.stringify(unwrapSim.err) : 'no net SOL gain'})`,
+        )
+      } else {
+        const sig = await rpcCall<string>(rpcUrl, 'sendTransaction', [
+          toBase64(signed.wireBytes),
+          { encoding: 'base64', preflightCommitment: 'confirmed', maxRetries: 3 },
+        ])
+        await waitForConfirmation(rpcUrl, sig)
+        signatures.push(sig)
+        details.push(
+          `Unwrapped ${(Number(wsolEntry.amount) / 1e9).toFixed(4)} WSOL → native SOL (${sig})`,
+        )
+      }
+    } catch (err) {
+      const rawErr = err instanceof Error ? err.message : String(err)
+      const safeErr = rawErr.replace(/https?:\/\/\S+/gi, '[redacted-url]').slice(0, 140)
+      details.push(`WSOL unwrap failed: ${safeErr}`)
     }
   }
 
@@ -242,23 +250,31 @@ async function refillSinglePayer(
           grossAmount: acc.amount,
           hops: 1,
         })
-        const usdVal = (Number(netAmountForValuation) / Math.pow(10, meta.decimals)) * price
-        if (usdVal < cfg.refillMinTokenUsd) {
+        const scale = Math.pow(10, Math.max(0, meta.decimals))
+        if (!Number.isFinite(scale) || scale <= 0) continue
+        const usdVal = (Number(netAmountForValuation) / scale) * price
+        if (!Number.isFinite(usdVal) || usdVal < cfg.refillMinTokenUsd) {
           details.push(
-            `Skipping ${acc.mint.slice(0, 6)}… ($${usdVal.toFixed(2)} < $${cfg.refillMinTokenUsd})`,
-          )
-          continue
-        }
-
-        const minSolOutLamports = BigInt(Math.floor((usdVal / solUsd) * 1e9 * 0.95))
-        if (minSolOutLamports <= 0n) {
-          details.push(
-            `Skipped refill swap for ${acc.mint.slice(0, 6)}…: computed oracle min SOL floor <= 0`,
+            `Skipping ${acc.mint.slice(0, 6)}… ($${Number.isFinite(usdVal) ? usdVal.toFixed(2) : 'NaN'} < $${cfg.refillMinTokenUsd})`,
           )
           continue
         }
 
         try {
+          const minSolFloat = (usdVal / solUsd) * 1e9 * 0.95
+          if (!Number.isFinite(minSolFloat) || minSolFloat <= 0) {
+            details.push(
+              `Skipped refill swap for ${acc.mint.slice(0, 6)}…: computed oracle min SOL floor invalid`,
+            )
+            continue
+          }
+          const minSolOutLamports = BigInt(Math.floor(minSolFloat))
+          if (minSolOutLamports <= 0n) {
+            details.push(
+              `Skipped refill swap for ${acc.mint.slice(0, 6)}…: computed oracle min SOL floor <= 0`,
+            )
+            continue
+          }
           let winner: Awaited<ReturnType<typeof quoteWithSelection>>['winner'] | null = null
           try {
             const directRes = await quoteWithSelection(env, cfg, cfg.defaultAggregator, {
@@ -624,7 +640,23 @@ export async function runAutoRefill(env: Env, cfg: RelayPolicyConfig): Promise<R
 
   const reports: RefillReport[] = []
   for (const secret32 of secrets) {
-    reports.push(await refillSinglePayer(env, cfg, rpcUrl, secret32, checkedAt))
+    try {
+      reports.push(await refillSinglePayer(env, cfg, rpcUrl, secret32, checkedAt))
+    } catch (err) {
+      const pubkeyB58 = base58Encode(ed25519.getPublicKey(secret32))
+      const rawErr = err instanceof Error ? err.message : String(err)
+      const safeErr = rawErr.replace(/https?:\/\/\S+/gi, '[redacted-url]').slice(0, 140)
+      reports.push({
+        checkedAt,
+        relayerPubkey: pubkeyB58,
+        solBefore: 0,
+        solAfter: 0,
+        minSolThreshold: cfg.refillMinSol,
+        action: 'no_fees_to_swap',
+        signatures: [],
+        details: [`Refill failed for ${pubkeyB58}: ${safeErr}`],
+      })
+    }
   }
 
   if (reports.length === 1) return reports[0]!

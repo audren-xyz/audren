@@ -322,6 +322,13 @@ impl CompactWalletStore {
         }
     }
 
+    /// Clear all cached lane state and notes and set a new `birthday_slot` for clean rescanning.
+    pub fn reset(&mut self, birthday_slot: u64) {
+        self.birthday_slot = birthday_slot;
+        self.lanes = (0..NUM_LANES).map(|_| CompactLaneState::default()).collect();
+        self.notes.clear();
+    }
+
     /// Serialize compact store to JSON bytes (mobile disk / browser IndexedDB).
     pub fn to_json_bytes(&self) -> Result<Vec<u8>, ClientError> {
         serde_json::to_vec(self).map_err(|_| ClientError::InvalidEncoding("serialize store"))

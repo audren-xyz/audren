@@ -245,14 +245,11 @@ function bytesToHex(bytes: Uint8Array): string {
   return out;
 }
 
-async function sha256Hex(bytes: Uint8Array): Promise<string> {
+function sha256Hex(bytes: Uint8Array): string {
   if (!(bytes instanceof Uint8Array)) {
     throw new RangeError(`Expected Uint8Array for SHA-256, got ${String(bytes)}`);
   }
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  const digest = await globalThis.crypto.subtle.digest('SHA-256', copy.buffer);
-  return bytesToHex(new Uint8Array(digest));
+  return bytesToHex(sha256(bytes));
 }
 
 function toStrictUint8ArrayOrArrayBuffer(
@@ -392,7 +389,7 @@ export class AudrenWasmProver {
           `Audren WASM prover size/SHA-256 mismatch: got ${bytes.byteLength} B, expected ${CANONICAL_WASM_BYTES} B`,
         );
       }
-      const wasmDigest = await sha256Hex(bytes);
+      const wasmDigest = sha256Hex(bytes);
       if (wasmDigest !== CANONICAL_WASM_SHA256) {
         throw new Error(
           `Audren WASM prover SHA-256 mismatch: got ${wasmDigest}, expected ${CANONICAL_WASM_SHA256}`,
@@ -406,9 +403,14 @@ export class AudrenWasmProver {
     const prover = new AudrenWasmProver(instance.exports as unknown as AudrenWasmExports);
 
     if (pkBytes) {
-      prover.loadProvingKeyCompressed(pkBytes, {
-        allowCustomPk: options.verifyPkHash === false,
-      });
+      try {
+        prover.loadProvingKeyCompressed(pkBytes, {
+          allowCustomPk: options.verifyPkHash === false,
+        });
+      } catch (err) {
+        prover.dispose();
+        throw err;
+      }
     }
     return prover;
   }

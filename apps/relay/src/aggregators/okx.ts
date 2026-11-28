@@ -128,45 +128,90 @@ export const okxAdapter: AggregatorAdapter = {
       signal: AbortSignal.timeout(10_000),
     })
     if (!res.ok) {
-      const txt = await res.text().catch(() => '')
-      throw new Error(`OKX swap-instruction HTTP ${res.status}: ${txt.slice(0, 140)}`)
+      throw new Error(`OKX swap-instruction HTTP ${res.status}`)
     }
     const body = (await res.json()) as OkxSwapIxResponse
     const entry = Array.isArray(body.data) ? body.data[0] : body.data
     if (body.code !== '0' || !entry?.routerResult?.toTokenAmount) {
-      throw new Error(`OKX API error: ${body.msg ?? 'No route returned'}`)
+      throw new Error('OKX API returned no valid route')
     }
 
     const rr = entry.routerResult
-    const outAmount = rr.toTokenAmount!
+    const outAmount = String(rr.toTokenAmount).trim()
+    if (!/^\d+$/.test(outAmount) || BigInt(outAmount) <= 0n) {
+      throw new Error('OKX returned invalid or zero outAmount')
+    }
     const minOut = ((BigInt(outAmount) * BigInt(10_000 - req.slippageBps)) / 10_000n).toString()
 
-    const hops = rr.dexRouterList ?? []
-    const routePlan =
-      hops.length > 0
-        ? hops.map((h) => {
-            const info: RouteLegSummary = {
-              label: h.dexProtocol?.dexName ?? 'OKX',
-              inputMint: h.fromToken?.tokenContractAddress ?? req.inputMint,
-              outputMint: h.toToken?.tokenContractAddress ?? req.outputMint,
-              inAmount: req.amount,
-              outAmount,
-              percent: Number(h.dexProtocol?.percent ?? 100),
-            }
-            return { swapInfo: info, percent: info.percent }
-          })
-        : [
-            {
-              swapInfo: {
-                label: 'OKX Aggregator',
-                inputMint: req.inputMint,
-                outputMint: req.outputMint,
-                inAmount: req.amount,
-                outAmount,
-              },
-              percent: 100,
-            },
-          ]
+    // Extract venue labels from both flat `dexRouterList` and nested `subRouterList` / array `dexProtocol`
+    const routePlan: Array<{ swapInfo: RouteLegSummary; percent: number }> = []
+    const pushDexProtocols = (
+      dexProtocol: unknown,
+      fromMint: string,
+      toMint: string,
+    ) => {
+      const protos = Array.isArray(dexProtocol)
+        ? dexProtocol
+        : dexProtocol && typeof dexProtocol === 'object'
+          ? [dexProtocol]
+          : []
+      for (const p of protos) {
+        if (!p || typeof p !== 'object') continue
+        const rec = p as { dexName?: unknown; percent?: unknown }
+        const label = typeof rec.dexName === 'string' && rec.dexName.trim() ? rec.dexName.trim() : 'OKX'
+        const pct = Number(rec.percent ?? 100)
+        routePlan.push({
+          swapInfo: {
+            label,
+            inputMint: fromMint,
+            outputMint: toMint,
+            inAmount: req.amount,
+            outAmount,
+            percent: Number.isFinite(pct) ? pct : 100,
+          },
+          percent: Number.isFinite(pct) ? pct : 100,
+        })
+      }
+    }
+    const hops = Array.isArray(rr.dexRouterList) ? rr.dexRouterList : []
+    for (const h of hops as Array<Record<string, unknown> | null | undefined>) {
+      if (!h || typeof h !== 'object') continue
+      const subList = Array.isArray(h.subRouterList)
+        ? (h.subRouterList as Array<Record<string, unknown> | null | undefined>)
+        : null
+      if (subList && subList.length > 0) {
+        for (const sub of subList) {
+          if (!sub || typeof sub !== 'object') continue
+          const fromMint =
+            (sub.fromToken as { tokenContractAddress?: string } | undefined)?.tokenContractAddress ??
+            req.inputMint
+          const toMint =
+            (sub.toToken as { tokenContractAddress?: string } | undefined)?.tokenContractAddress ??
+            req.outputMint
+          pushDexProtocols(sub.dexProtocol, fromMint, toMint)
+        }
+      } else {
+        const fromMint =
+          (h.fromToken as { tokenContractAddress?: string } | undefined)?.tokenContractAddress ??
+          req.inputMint
+        const toMint =
+          (h.toToken as { tokenContractAddress?: string } | undefined)?.tokenContractAddress ??
+          req.outputMint
+        pushDexProtocols(h.dexProtocol, fromMint, toMint)
+      }
+    }
+    if (routePlan.length === 0) {
+      routePlan.push({
+        swapInfo: {
+          label: 'OKX Aggregator',
+          inputMint: req.inputMint,
+          outputMint: req.outputMint,
+          inAmount: req.amount,
+          outAmount,
+        },
+        percent: 100,
+      })
+    }
 
     return {
       provider: 'okx',
@@ -202,15 +247,36 @@ export const okxAdapter: AggregatorAdapter = {
     _env: Env,
     req: AdapterSwapInstructionsRequest,
   ): Promise<NormalizedSwapInstructions> {
-    const raw = req.quoteResponse as {
-      escrowPubkey?: string
-      instructionLists?: EncodedRouterInstruction[]
-      addressLookupTableAccount?: string[]
+    if (!req.quoteResponse || typeof req.quoteResponse !== 'object' || Array.isArray(req.quoteResponse)) {
+      throw new Error('Invalid OKX quoteResponse object')
     }
-    if (raw.escrowPubkey && raw.escrowPubkey !== req.escrowPubkey) {
+    const raw = req.quoteResponse as {
+      escrowPubkey?: unknown
+      instructionLists?: unknown
+      addressLookupTableAccount?: unknown
+    }
+    if (typeof raw.escrowPubkey === 'string' && raw.escrowPubkey !== req.escrowPubkey) {
       throw new Error(`OKX quote was built for ${raw.escrowPubkey}, not ${req.escrowPubkey}`)
     }
-    const ixs = raw.instructionLists ?? []
+    if (!Array.isArray(raw.instructionLists)) {
+      throw new Error('OKX quoteResponse missing instructionLists array')
+    }
+    const isValidEncodedIx = (v: unknown): v is EncodedRouterInstruction => {
+      if (!v || typeof v !== 'object' || Array.isArray(v)) return false
+      const ix = v as Record<string, unknown>
+      if (typeof ix.programId !== 'string' || typeof ix.data !== 'string' || !Array.isArray(ix.accounts)) {
+        return false
+      }
+      return ix.accounts.every(
+        (a) =>
+          a &&
+          typeof a === 'object' &&
+          typeof (a as Record<string, unknown>).pubkey === 'string' &&
+          typeof (a as Record<string, unknown>).isSigner === 'boolean' &&
+          typeof (a as Record<string, unknown>).isWritable === 'boolean',
+      )
+    }
+    const ixs = raw.instructionLists.filter(isValidEncodedIx)
     const swapIx = ixs.find(
       (ix) =>
         ix.programId !== 'ComputeBudget111111111111111111111111111111' &&
@@ -227,7 +293,7 @@ export const okxAdapter: AggregatorAdapter = {
       provider: 'okx',
       swapInstruction: swapIx,
       addressLookupTableAddresses: Array.isArray(raw.addressLookupTableAccount)
-        ? raw.addressLookupTableAccount
+        ? raw.addressLookupTableAccount.filter((x): x is string => typeof x === 'string')
         : [],
       computeUnitLimit: computeAggregatorExecCuLimit({ forceMultiHopHeadroom: true }),
       feeAccount: req.feeOwnerWallet ?? req.feeAccountAta ?? null,

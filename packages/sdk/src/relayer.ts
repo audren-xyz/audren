@@ -411,16 +411,22 @@ export class AudrenRelayClient {
 
   async buildSwapInstructions(
     params: RelaySwapInstructionsRequest,
-    options?: { allowedRouterPrograms?: readonly string[] },
+    options?: {
+      /** Approved router program IDs (defaults to `AUDREN_AUDITED_SWAP_ROUTERS` fail-closed). */
+      allowedRouterPrograms?: readonly string[];
+      /** Explicitly opt out of router program allowlist validation (use with caution). */
+      allowUnverifiedRouter?: boolean;
+    },
   ): Promise<RelaySwapInstructionsResponse> {
     const res = await this.requestJson<RelaySwapInstructionsResponse>('/v1/swap/instructions', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(params),
     });
-    if (options?.allowedRouterPrograms && options.allowedRouterPrograms.length > 0) {
+    if (!options?.allowUnverifiedRouter) {
+      const allowed = options?.allowedRouterPrograms ?? AUDREN_AUDITED_SWAP_ROUTERS;
       const routerProg = res?.swapInstruction?.programId;
-      if (typeof routerProg !== 'string' || !options.allowedRouterPrograms.includes(routerProg)) {
+      if (typeof routerProg !== 'string' || !allowed.includes(routerProg)) {
         throw new AudrenRelayError(
           `Relay returned unapproved swap router program: ${String(routerProg)}`,
           { status: 422, code: 'UNAPPROVED_SWAP_ROUTER' },

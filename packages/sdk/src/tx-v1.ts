@@ -305,11 +305,11 @@ export function serializeV1Transaction(
   }
   if (
     !(compiled.messageBytes instanceof Uint8Array) ||
-    compiled.messageBytes.byteLength === 0 ||
+    compiled.messageBytes.byteLength < 42 ||
     compiled.messageBytes[0] !== SOLANA_TX_V1_PREFIX
   ) {
     throw new RangeError(
-      `compiled.messageBytes must be a V1 message starting with 0x${SOLANA_TX_V1_PREFIX.toString(16)}`,
+      `compiled.messageBytes must be a V1 message (>= 42 B) starting with 0x${SOLANA_TX_V1_PREFIX.toString(16)}`,
     );
   }
   if (
@@ -319,6 +319,11 @@ export function serializeV1Transaction(
   ) {
     throw new RangeError(
       `compiled.numRequiredSignatures must be an integer in 1..=${SOLANA_TX_V1_MAX_SIGNATURES}, got ${String(compiled.numRequiredSignatures)}`,
+    );
+  }
+  if (compiled.messageBytes[1] !== compiled.numRequiredSignatures) {
+    throw new RangeError(
+      `compiled.messageBytes header signature count (${compiled.messageBytes[1]}) does not match numRequiredSignatures (${compiled.numRequiredSignatures})`,
     );
   }
   if (!Array.isArray(signatures)) {

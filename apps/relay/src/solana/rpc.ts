@@ -58,12 +58,17 @@ export class SolanaRpcJsonError extends Error {
   }
 }
 
-export async function rpcCall<T>(rpcUrl: string, method: string, params: unknown[]): Promise<T> {
+export async function rpcCall<T>(
+  rpcUrl: string,
+  method: string,
+  params: unknown[],
+  timeoutMs = 15_000,
+): Promise<T> {
   const res = await fetch(rpcUrl, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
-    signal: AbortSignal.timeout(15_000),
+    signal: AbortSignal.timeout(Math.max(1_000, Math.min(15_000, Math.trunc(timeoutMs)))),
   })
   if (!res.ok) {
     throw new Error(`Solana RPC HTTP ${res.status}`)
@@ -740,23 +745,39 @@ export async function waitForConfirmation(
   maxWaitMs = 30_000,
 ): Promise<{ slot: number }> {
   const deadline = Date.now() + Math.max(1_000, maxWaitMs)
-  for (let attempt = 0; attempt < 36; attempt++) {
-    const res = await rpcCall<{
-      value: Array<{
-        slot: number
-        err: unknown
-        confirmationStatus?: string
-      } | null>
-    }>(rpcUrl, 'getSignatureStatuses', [[signature], { searchTransactionHistory: true }])
+  for (let attempt = 0; attempt < 48; attempt++) {
+    const remainingBefore = deadline - Date.now()
+    if (remainingBefore <= 0) break
+    try {
+      const res = await rpcCall<{
+        value: Array<{
+          slot: number
+          err: unknown
+          confirmationStatus?: string
+        } | null>
+      }>(
+        rpcUrl,
+        'getSignatureStatuses',
+        [[signature], { searchTransactionHistory: true }],
+        Math.min(15_000, remainingBefore),
+      )
 
-    const status = res.value[0]
-    if (status) {
-      if (status.err !== null && status.err !== undefined) {
-        throw new TransactionFailedOnChainError(signature, status.err, status.slot)
+      const status = res.value[0]
+      if (status) {
+        if (
+          status.err !== null &&
+          status.err !== undefined &&
+          status.confirmationStatus !== 'processed'
+        ) {
+          throw new TransactionFailedOnChainError(signature, status.err, status.slot)
+        }
+        if (status.confirmationStatus === 'confirmed' || status.confirmationStatus === 'finalized') {
+          return { slot: status.slot }
+        }
       }
-      if (status.confirmationStatus === 'confirmed' || status.confirmationStatus === 'finalized') {
-        return { slot: status.slot }
-      }
+    } catch (err) {
+      if (err instanceof TransactionFailedOnChainError) throw err
+      // Retry transient getSignatureStatuses RPC glitches until deadline
     }
     const remaining = deadline - Date.now()
     if (remaining <= 0) break
@@ -796,15 +817,14 @@ export async function resolveVaultOutDelta(
           ...(tx.meta.loadedAddresses?.readonly ?? []),
         ]
         const idx = allKeys.indexOf(vaultOutAta)
-        if (idx >= 0) {
-          const pre = BigInt(
-            tx.meta.preTokenBalances?.find((b) => b.accountIndex === idx)?.uiTokenAmount?.amount ?? '0',
-          )
-          const post = BigInt(
-            tx.meta.postTokenBalances?.find((b) => b.accountIndex === idx)?.uiTokenAmount?.amount ?? '0',
-          )
-          if (post > pre) return (post - pre).toString()
-        }
+        if (idx < 0) return null
+        const pre = BigInt(
+          tx.meta.preTokenBalances?.find((b) => b.accountIndex === idx)?.uiTokenAmount?.amount ?? '0',
+        )
+        const post = BigInt(
+          tx.meta.postTokenBalances?.find((b) => b.accountIndex === idx)?.uiTokenAmount?.amount ?? '0',
+        )
+        return post > pre ? (post - pre).toString() : null
       }
     } catch {
       // retry once RPC indexes the tx

@@ -301,7 +301,25 @@ function shuffleWithCsprng<T>(items: T[]): T[] {
   return arr
 }
 
-const MAX_DIRECT_OPEN_PAGE_DEFICIT = 50_000_000n
+const MAX_DIRECT_OPEN_PAGE_DEFICIT = 80_000_000n
+
+/**
+ * Decimal-scaled submit-time relayer fee tolerance (1.25x preview + 0.0001 whole-token dust cushion).
+ * Prevents unscaled lamport cushions from permitting multi-dollar or fractional-BTC silent jumps on
+ * 6-decimal stablecoins or 8-decimal wrapped assets.
+ */
+function computeMaxAllowedRelayerFee(previewFee: bigint, decimals: number): bigint {
+  // Never allow a silent Sponsored (0) -> Self-Paying (> 0) transition without explicit confirmation
+  // (also closes 1-whole-token dust-cushion bypass on 0-decimal mints).
+  if (previewFee <= 0n) return 0n
+  const safeDec = Number.isInteger(decimals) ? Math.max(0, Math.min(18, decimals)) : 9
+  const dustExp = Math.max(0, safeDec - 4)
+  const rawDust = 10n ** BigInt(dustExp)
+  // Bound dust cushion by previewFee so a 1-base-unit preview on an unhydrated 18-decimal mint
+  // can never silently permit a 10^14x fee jump while preserving full 0.0001-token headroom on normal fees.
+  const dustCushion = rawDust < previewFee ? rawDust : previewFee
+  return (previewFee * 125n) / 100n + dustCushion
+}
 
 function buildMaxWithdrawKey(params: {
   cluster: SolanaCluster
@@ -943,6 +961,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
   const [pubSolLamports, setPubSolLamports] = useState<bigint>(0n)
   const [pubTokens, setPubTokens] = useState<PublicTokenBalance[]>([])
   const [tokenMeta, setTokenMeta] = useState<Record<string, TokenMetaEntry>>(INITIAL_TOKEN_META)
+  const tokenMetaRef = useRef<Record<string, TokenMetaEntry>>(INITIAL_TOKEN_META)
 
   const [tab, setTab] = useState<VaultTab>('deposit')
   const [showAdvanced, setShowAdvanced] = useState(false)
@@ -972,6 +991,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
   const [sendRecipient, setSendRecipient] = useState<string>('')
   const [sendAmount, setSendAmount] = useState<string>('')
   const [sendFeePreview, setSendFeePreview] = useState<{
+    scope: string
     relayerFee: bigint
     billingMode: 'self_paying' | 'sponsored'
     reason: string
@@ -981,6 +1001,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
   const [swapOutMint, setSwapOutMint] = useState<string>(USDC_DEVNET_MINT)
   const [swapAmount, setSwapAmount] = useState<string>('')
   const [swapSlippageBps, setSwapSlippageBps] = useState<number>(100)
+  const [swapSlippageInput, setSwapSlippageInput] = useState<string>('100')
   const [swapFeeOnOutput, setSwapFeeOnOutput] = useState<boolean>(true)
   const [swapEscrowShard, setSwapEscrowShard] = useState<number | null>(null)
   const [swapQuoteShard, setSwapQuoteShard] = useState<number | null>(null)
@@ -999,6 +1020,27 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     outputDecimals?: number
     outputTransferFee?: Token2022TransferFee | null
   } | null>(null)
+  const [swapFeePreview, setSwapFeePreview] = useState<{
+    quoteKey: string
+    relayerFee: bigint
+    feeMint: string
+    feeDecimals: number
+    feeOnOutput: boolean
+    feeRecipient: string | null
+    billingMode: 'self_paying' | 'sponsored'
+    reason: string
+  } | null>(null)
+  const [quotingMaxSwap, setQuotingMaxSwap] = useState(false)
+  const [mergeFeeApproval, setMergeFeeApproval] = useState<{
+    scope: string
+    feePerIx: bigint
+    feeShieldedAddress: string
+    pairCount: number
+    mint: string
+  } | null>(null)
+  const [showBackupRawSeed, setShowBackupRawSeed] = useState(false)
+  const keysRef = useRef<AudrenKeys | null>(null)
+  const maxSwapSeqRef = useRef<number>(0)
   const swapQuoteSeqRef = useRef<number>(0)
   const swapQuoteAbortRef = useRef<AbortController | null>(null)
   const sessionEpochRef = useRef<number>(0)
@@ -1036,6 +1078,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
   const [unwrapWsol, setUnwrapWsol] = useState<boolean>(true)
   const [recipientNeedsAta, setRecipientNeedsAta] = useState<boolean>(true)
   const [withdrawFeePreview, setWithdrawFeePreview] = useState<{
+    scope: string
     relayerFee: bigint
     billingMode: 'self_paying' | 'sponsored'
     reason: string
@@ -1114,6 +1157,10 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
   }, [cluster])
 
   useEffect(() => {
+    tokenMetaRef.current = tokenMeta
+  }, [tokenMeta])
+
+  useEffect(() => {
     let active = true
     if (typeof window === 'undefined') return
     const readSavedIdx = (c: SolanaCluster): number => {
@@ -1138,12 +1185,22 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     }
   }, [])
 
-  // Scrub raw master seed bytes from memory if the Vault component unmounts.
+  // Scrub raw master seed and derived key bytes from memory if the Vault component unmounts.
+  useEffect(() => {
+    keysRef.current = keys
+  }, [keys])
+
   useEffect(() => {
     return () => {
       if (seedBytesRef.current) {
         seedBytesRef.current.fill(0)
         seedBytesRef.current = null
+      }
+      if (keysRef.current) {
+        keysRef.current.spendSkBytes.fill(0)
+        keysRef.current.nkBytes.fill(0)
+        keysRef.current.viewSk.fill(0)
+        keysRef.current = null
       }
     }
   }, [])
@@ -1175,18 +1232,35 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
   )
 
   const hydrateMintMeta = useCallback(
-    (mintStr: string, decimals?: number | null, tokenProgram?: string | null) => {
+    (
+      mintStr: string,
+      decimals?: number | null,
+      tokenProgram?: string | null,
+      opts?: { trusted?: boolean },
+    ) => {
       const validDec = parseValidDecimals(decimals)
       const validTp =
         tokenProgram === TOKEN_2022_PROGRAM_ID || tokenProgram === CLASSIC_TOKEN_PROGRAM_ID
           ? tokenProgram
           : undefined
       if (validDec === undefined && validTp === undefined) return
+      const wellKnown = WELL_KNOWN_TOKENS[mintStr]
       setTokenMeta((prev) => {
         const cur = prev[mintStr]
-        const nextKnown = validDec !== undefined ? true : Boolean(cur?.decimalsKnown)
-        const nextDec = validDec ?? cur?.decimals ?? 6
-        const nextTp = validTp ?? cur?.tokenProgram
+        // Untrusted relayer/aggregator quotes may only fill unknown decimals/tokenProgram; they
+        // must never spoof or overwrite canonical WELL_KNOWN_TOKENS or already-verified metadata.
+        const allowDec = Boolean(opts?.trusted) || (!wellKnown && !cur?.decimalsKnown)
+        const allowTp = Boolean(opts?.trusted) || (!wellKnown && !cur?.tokenProgram)
+        const nextKnown =
+          validDec !== undefined && allowDec ? true : Boolean(cur?.decimalsKnown || wellKnown)
+        const nextDec =
+          validDec !== undefined && allowDec
+            ? validDec
+            : (cur?.decimals ?? wellKnown?.decimals ?? 6)
+        const nextTp =
+          validTp !== undefined && allowTp
+            ? validTp
+            : (cur?.tokenProgram ?? wellKnown?.tokenProgram)
         if (
           cur &&
           cur.decimals === nextDec &&
@@ -1198,7 +1272,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         return {
           ...prev,
           [mintStr]: {
-            symbol: cur?.symbol ?? shortHash(mintStr, 4, 4),
+            symbol: cur?.symbol ?? wellKnown?.symbol ?? shortHash(mintStr, 4, 4),
             decimals: nextDec,
             decimalsKnown: nextKnown,
             tokenProgram: nextTp,
@@ -1238,7 +1312,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       if (info.decimals === null) {
         throw new Error(`Mint account ${shortHash(mintStr, 6, 4)} could not be decoded on ${targetCluster}`)
       }
-      hydrateMintMeta(mintStr, info.decimals, info.tokenProgram)
+      hydrateMintMeta(mintStr, info.decimals, info.tokenProgram, { trusted: true })
       setStatusMsg(
         `Resolved on-chain decimals (${info.decimals}) for ${shortHash(mintStr, 6, 4)} on ${targetCluster}.`,
       )
@@ -1261,6 +1335,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     setSwapInputFeeBps(0)
     setSwapQuoteKey(null)
     setSwapQuoteMintMeta(null)
+    setSwapFeePreview(null)
     setSwapQuoteLoading(false)
   }, [])
 
@@ -1270,12 +1345,16 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     clearSwapQuoteState()
     maxSendSeqRef.current += 1
     maxWithdrawSeqRef.current += 1
+    maxSwapSeqRef.current += 1
     verifyReceiptSeqRef.current += 1
     setQuotingMaxSend(false)
     setQuotingMaxWithdraw(false)
+    setQuotingMaxSwap(false)
     setVerifyingReceipt(false)
     setSendFeePreview(null)
     setWithdrawFeePreview(null)
+    setMergeFeeApproval(null)
+    setShowBackupRawSeed(false)
     lastQuotedMaxWithdrawRef.current = null
     setLastReceipt(null)
     setReceiptJson('')
@@ -1292,6 +1371,12 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       seedBytesRef.current.fill(0)
       seedBytesRef.current = null
     }
+    if (keysRef.current) {
+      keysRef.current.spendSkBytes.fill(0)
+      keysRef.current.nkBytes.fill(0)
+      keysRef.current.viewSk.fill(0)
+      keysRef.current = null
+    }
     setKeys(null)
     setSeedBytes(null)
     setUnlockSource(null)
@@ -1302,6 +1387,12 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     setEphemeralBackupCheckbox(false)
     setEphemeralSeedConfirmInput('')
     setEphemeralBackupDownloaded(false)
+    setRestoreBirthdayInput('')
+    setRestoreSeedInput('')
+    setBackupPassphrase('')
+    setShowBackupRawSeed(false)
+    setMergeFeeApproval(null)
+    setSwapFeePreview(null)
     setSyncIncomplete(false)
     setUnspentNotes([])
     setSelectedMintStr(WSOL_MINT)
@@ -1827,9 +1918,11 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       const unlockedVaultEpoch = ++vaultEpochRef.current
       maxSendSeqRef.current += 1
       maxWithdrawSeqRef.current += 1
+      maxSwapSeqRef.current += 1
       verifyReceiptSeqRef.current += 1
       setQuotingMaxSend(false)
       setQuotingMaxWithdraw(false)
+      setQuotingMaxSwap(false)
       setVerifyingReceipt(false)
       setBackupStatus(null)
       const derived = deriveKeysFromSeed(seed)
@@ -1865,9 +1958,13 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     const startSession = sessionEpochRef.current
     setBusy(true)
     setErrorMsg(null)
+    let sig: Uint8Array | null = null
+    let bufView: Uint8Array | null = null
+    let digest: Uint8Array | null = null
+    let transferredToVault = false
     try {
       const msg = `Audren Vault Key Derivation\nCluster: ${targetCluster}\nWallet: ${targetWallet}`
-      const sig = await signUtf8MessageWithWallet(connected, msg)
+      sig = await signUtf8MessageWithWallet(connected, msg)
       if (
         clusterRef.current !== targetCluster ||
         connectedAddrRef.current !== targetWallet ||
@@ -1876,8 +1973,9 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         return
       }
       const buf = new ArrayBuffer(sig.byteLength)
-      new Uint8Array(buf).set(sig)
-      const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', buf))
+      bufView = new Uint8Array(buf)
+      bufView.set(sig)
+      digest = new Uint8Array(await crypto.subtle.digest('SHA-256', buf))
       if (
         clusterRef.current !== targetCluster ||
         connectedAddrRef.current !== targetWallet ||
@@ -1886,7 +1984,8 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         return
       }
       setBirthdayByCluster({ devnet: 0n, mainnet: 0n })
-      await unlockFromSeed(digest, targetCluster, 'wallet', targetWallet)
+      const unlockedEpoch = await unlockFromSeed(digest, targetCluster, 'wallet', targetWallet)
+      transferredToVault = unlockedEpoch !== null
     } catch (err) {
       if (
         clusterRef.current === targetCluster &&
@@ -1896,6 +1995,11 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         setErrorMsg(err instanceof Error ? err.message : String(err))
       }
     } finally {
+      sig?.fill(0)
+      bufView?.fill(0)
+      if (!transferredToVault) {
+        digest?.fill(0)
+      }
       setBusy(false)
     }
   }
@@ -1965,9 +2069,12 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     setBusy(true)
     setErrorMsg(null)
     setBackupStatus(null)
+    let restoredSeed: Uint8Array | null = null
+    let transferredToVault = false
     try {
-      const restoredSeed = fromHex(trimmedHex)
+      restoredSeed = fromHex(trimmedHex)
       setRestoreSeedInput('')
+      setRestoreBirthdayInput('')
       setBirthdayByCluster((prev) => ({
         ...prev,
         [targetCluster]: effectiveBirthday,
@@ -1977,6 +2084,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         resetStore: true,
       })
       if (unlockedEpoch === null) return
+      transferredToVault = true
       setStatusMsg(
         effectiveBirthday > 0n
           ? `Restored Audren vault from 64-hex seed on ${targetCluster} (birthday slot #${effectiveBirthday.toString()}).`
@@ -1987,6 +2095,9 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         setErrorMsg(err instanceof Error ? err.message : String(err))
       }
     } finally {
+      if (!transferredToVault) {
+        restoredSeed?.fill(0)
+      }
       setBusy(false)
     }
   }
@@ -2089,10 +2200,32 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     })
   }, [activeMintNotes, withdrawAmount, activeMintDecimals, economyMode, manualPreferredNote, stableLaneCounts])
 
+  const knownSelfRecipientHasAta =
+    Boolean(connectedAddress) &&
+    withdrawRecipient.trim() === connectedAddress &&
+    pubTokens.some((t) => t.mint === activeMintStr)
+  const effectiveRelayedMissingAta =
+    useRelayer &&
+    !(activeMintStr === WSOL_MINT && unwrapWsol) &&
+    !knownSelfRecipientHasAta &&
+    recipientNeedsAta
+      ? 1
+      : 0
+  const currentSendFeeScope = `${cluster}|${relayUrl}|${activeMintStr}`
+  const currentWithdrawFeeScope = `${cluster}|${relayUrl}|${activeMintStr}|${withdrawAmount.trim()}|${unwrapWsol}|${effectiveRelayedMissingAta}|${economyMode}`
+  const activeSendFeePreview =
+    useRelayer && sendFeePreview && sendFeePreview.scope === currentSendFeeScope
+      ? sendFeePreview
+      : null
+  const activeWithdrawFeePreview =
+    useRelayer && withdrawFeePreview && withdrawFeePreview.scope === currentWithdrawFeeScope
+      ? withdrawFeePreview
+      : null
+
   const plannedSendNotes = useMemo(() => {
     if (activeMintNotes.length === 0) return null
     const amt = parseUnits(sendAmount, activeMintDecimals) ?? 0n
-    const fee = useRelayer && sendFeePreview ? sendFeePreview.relayerFee : 0n
+    const fee = activeSendFeePreview ? activeSendFeePreview.relayerFee : 0n
     return (
       selectInputNotesForMint(activeMintNotes, amt + fee, {
         economyMode,
@@ -2104,8 +2237,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     activeMintNotes,
     sendAmount,
     activeMintDecimals,
-    useRelayer,
-    sendFeePreview,
+    activeSendFeePreview,
     economyMode,
     manualPreferredNote,
     stableLaneCounts,
@@ -2115,7 +2247,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
   const plannedWithdrawNotes = useMemo(() => {
     if (activeMintNotes.length === 0) return null
     const amt = parseUnits(withdrawAmount, activeMintDecimals) ?? 0n
-    const fee = useRelayer && withdrawFeePreview ? withdrawFeePreview.relayerFee : 0n
+    const fee = activeWithdrawFeePreview ? activeWithdrawFeePreview.relayerFee : 0n
     return (
       selectInputNotesForMint(activeMintNotes, amt + fee, {
         economyMode,
@@ -2127,8 +2259,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     activeMintNotes,
     withdrawAmount,
     activeMintDecimals,
-    useRelayer,
-    withdrawFeePreview,
+    activeWithdrawFeePreview,
     economyMode,
     manualPreferredNote,
     stableLaneCounts,
@@ -2152,10 +2283,10 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     const req = parseUnits(rawStr, activeMintDecimals)
     if (!req || req <= 0n) return false
     const fee =
-      tab === 'send' && useRelayer && sendFeePreview
-        ? sendFeePreview.relayerFee
-        : tab === 'withdraw' && useRelayer && withdrawFeePreview
-          ? withdrawFeePreview.relayerFee
+      tab === 'send' && activeSendFeePreview
+        ? activeSendFeePreview.relayerFee
+        : tab === 'withdraw' && activeWithdrawFeePreview
+          ? activeWithdrawFeePreview.relayerFee
           : 0n
     const totalReq = req + fee
     return totalReq > maxSpendableNotePair && totalReq <= activeMintTotal
@@ -2166,16 +2297,20 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     withdrawAmount,
     swapAmount,
     activeMintDecimals,
-    useRelayer,
-    sendFeePreview,
-    withdrawFeePreview,
+    activeSendFeePreview,
+    activeWithdrawFeePreview,
     maxSpendableNotePair,
     activeMintTotal,
   ])
 
-  const currentSwapQuoteKey = `${cluster}|${useRelayer}|${useRelayer ? relayUrl : ''}|${activeMintStr}|${activeMintDecimals}|${swapOutMint}|${swapAmount}|${swapSlippageBps}`
+  const slippageDraftSynced = swapSlippageInput.trim() === String(swapSlippageBps)
+  const currentSwapQuoteKey = `${cluster}|${useRelayer}|${useRelayer ? relayUrl : ''}|${activeMintStr}|${activeMintDecimals}|${swapOutMint}|${swapAmount}|${swapSlippageBps}|${swapFeeOnOutput}`
   const swapQuoteMatches = Boolean(
-    swapQuoteRaw && swapQuoteOut && swapQuoteKey === currentSwapQuoteKey && !swapQuoteLoading,
+    slippageDraftSynced &&
+      swapQuoteRaw &&
+      swapQuoteOut &&
+      swapQuoteKey === currentSwapQuoteKey &&
+      !swapQuoteLoading,
   )
 
   const fetchSwapQuote = useCallback(
@@ -2189,6 +2324,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       activeRelay: string,
       relayed: boolean,
       shardId: number,
+      feeOnOutput: boolean,
       quoteKey: string,
     ) => {
       swapQuoteAbortRef.current?.abort()
@@ -2247,12 +2383,18 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
               outMetaResp.tokenProgram === CLASSIC_TOKEN_PROGRAM_ID)
               ? outMetaResp.tokenProgram
               : undefined
+          const effectiveOutTp =
+            WELL_KNOWN_TOKENS[outMint]?.tokenProgram ??
+            tokenMetaRef.current[outMint]?.tokenProgram ??
+            hydratedOutTp
           const rawOutTransferFee = resp.outputTransferFee
           const hydratedOutTransferFee: Token2022TransferFee | null =
+            effectiveOutTp === TOKEN_2022_PROGRAM_ID &&
             rawOutTransferFee &&
             typeof rawOutTransferFee.bps === 'number' &&
             Number.isInteger(rawOutTransferFee.bps) &&
             rawOutTransferFee.bps > 0 &&
+            rawOutTransferFee.bps <= 10_000 &&
             typeof rawOutTransferFee.maxFee === 'string' &&
             /^\d+$/.test(rawOutTransferFee.maxFee)
               ? {
@@ -2263,7 +2405,12 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
               : null
           hydrateMintMeta(inMint, hydratedInDec, hydratedInTp)
           hydrateMintMeta(outMint, hydratedOutDec, hydratedOutTp)
-          if (hydratedInDec !== undefined && hydratedInDec !== inDecimals) {
+          if (
+            !WELL_KNOWN_TOKENS[inMint] &&
+            !tokenMetaRef.current[inMint]?.decimalsKnown &&
+            hydratedInDec !== undefined &&
+            hydratedInDec !== inDecimals
+          ) {
             setSwapAmount('')
             clearSwapQuoteState()
             setStatusMsg(
@@ -2292,6 +2439,63 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
             outputTransferFee: hydratedOutTransferFee,
           })
           setSwapQuoteKey(quoteKey)
+          // Fetch relayer swap fee preview alongside the route quote so UI displays exact
+          // relayer fee & accurate net minimum output before submission (Web-H2).
+          if (outAmt && parseBigIntSafe(outAmt) !== null) {
+            const feeMint = feeOnOutput ? outMint : inMint
+            const activeRelayer =
+              typeof resp.relayerPubkey === 'string' && resp.relayerPubkey
+                ? resp.relayerPubkey
+                : pinnedRelayer
+            try {
+              const fq = await client.getFeeQuote({
+                cluster: targetCluster,
+                op: 'exec_escrow',
+                mint: feeMint,
+                amount: feeOnOutput ? outAmt : rawAmt.toString(),
+                feeOnOutput,
+                outputCount: 2,
+                omitNf1: false,
+                ...(activeRelayer ? { relayerPubkey: activeRelayer } : {}),
+              })
+              if (seq !== swapQuoteSeqRef.current || controller.signal.aborted) return
+              if (
+                typeof fq.relayerPubkey === 'string' &&
+                fq.relayerPubkey &&
+                (!resp.relayerPubkey || typeof resp.relayerPubkey !== 'string')
+              ) {
+                setSwapQuoteRelayerPubkey(fq.relayerPubkey)
+                pinnedRelayerRef.current = { scope: relayScope, pubkey: fq.relayerPubkey }
+              }
+              if (fq.feeMint && fq.feeMint !== feeMint) {
+                setSwapFeePreview(null)
+              } else {
+                const knownMeta = tokenMetaRef.current[feeMint]
+                const canonicalFeeDec =
+                  WELL_KNOWN_TOKENS[feeMint]?.decimals ??
+                  (knownMeta?.decimalsKnown ? knownMeta.decimals : undefined)
+                const feeDec =
+                  canonicalFeeDec ??
+                  (feeOnOutput
+                    ? (hydratedOutDec ?? parseValidDecimals(fq.feeDecimals) ?? 6)
+                    : inDecimals)
+                setSwapFeePreview({
+                  quoteKey,
+                  relayerFee: BigInt(fq.relayerFee || '0'),
+                  feeMint,
+                  feeDecimals: feeDec,
+                  feeOnOutput,
+                  feeRecipient: fq.feeRecipient ?? null,
+                  billingMode: fq.billingMode,
+                  reason: fq.reason,
+                })
+              }
+            } catch {
+              if (seq === swapQuoteSeqRef.current && !controller.signal.aborted) {
+                setSwapFeePreview(null)
+              }
+            }
+          }
         } else {
           const res = await fetch('/api/jupiter/quote', {
             method: 'POST',
@@ -2331,7 +2535,12 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
               : undefined
           hydrateMintMeta(inMint, hydratedInDec, hydratedInTp)
           hydrateMintMeta(outMint, hydratedOutDec, hydratedOutTp)
-          if (hydratedInDec !== undefined && hydratedInDec !== inDecimals) {
+          if (
+            !WELL_KNOWN_TOKENS[inMint] &&
+            !tokenMetaRef.current[inMint]?.decimalsKnown &&
+            hydratedInDec !== undefined &&
+            hydratedInDec !== inDecimals
+          ) {
             setSwapAmount('')
             clearSwapQuoteState()
             setStatusMsg(
@@ -2399,6 +2608,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         relayUrl,
         useRelayer,
         swapEscrowShard,
+        swapFeeOnOutput,
         currentSwapQuoteKey,
       )
     }, 350)
@@ -2416,6 +2626,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     swapOutMint,
     swapAmount,
     swapSlippageBps,
+    swapFeeOnOutput,
     cluster,
     relayUrl,
     useRelayer,
@@ -2427,14 +2638,13 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
 
   // Live relayer fee preview: strictly primitive, fee-independent dependencies only.
   // Privacy invariants:
-  // - Send quote NEVER fires eagerly on tab switch and NEVER transmits private amounts.
-  // - Withdraw quote NEVER fires when `withdrawAmount` is empty (zero `?? totalAvail` leak).
+  // - Send quote NEVER fires eagerly on tab switch, NEVER falls through when `/v1/info` fails,
+  //   NEVER transmits private amounts, and NEVER flips `omitNf1` while typing in Economy Mode.
+  // - Withdraw quote NEVER fires when `withdrawAmount` is empty and NEVER fires speculative
+  //   `outputCount: 0` balance-boundary probes while typing.
   // - Never feeds `feePreview` back into note-selection inputs (zero oscillation loops).
   const activeMintNoteCount = activeMintNotes.length
-  const quoteSendInputCount = sendInputNotesBase
-    ? sendInputNotesBase.length
-    : Math.min(2, activeMintNoteCount)
-  const sendQuoteOmitNf1 = economyMode && quoteSendInputCount <= 1
+  const hasSendAmount = Boolean(sendAmount.trim())
   const quoteWithdrawInputCount = withdrawInputNotesBase
     ? withdrawInputNotesBase.length
     : Math.min(2, activeMintNoteCount)
@@ -2443,92 +2653,123 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     ? withdrawInputNotesBase.reduce((s, n) => s + n.amount, 0n).toString()
     : maxSpendableNotePairStr
   const poolPausedFlag = Boolean(poolInfo?.paused)
-  const knownSelfRecipientHasAta =
-    Boolean(connectedAddress) &&
-    withdrawRecipient.trim() === connectedAddress &&
-    pubTokens.some((t) => t.mint === activeMintStr)
-  const effectiveRelayedMissingAta =
-    useRelayer &&
-    !(activeMintStr === WSOL_MINT && unwrapWsol) &&
-    !knownSelfRecipientHasAta &&
-    recipientNeedsAta
-      ? 1
-      : 0
 
+  // Send tab relayer fee preview (separated cleanly from Withdraw tab state)
   useEffect(() => {
-    if ((tab !== 'send' && tab !== 'withdraw') || !useRelayer || activeMintNoteCount === 0) {
+    if (tab !== 'send' || !useRelayer || activeMintNoteCount === 0) {
       return
     }
     let active = true
-    if (tab === 'send') {
-      const timer = setTimeout(() => {
-        void (async () => {
-          const info = await getCachedRelayInfo(cluster, relayUrl)
-          if (!active) return
-          // M-2: When the relayer has no shielded FVK configured, all private transfers are
-          // sponsored at 0 fee regardless of mint or amount. Resolve locally without transmitting
-          // the hidden mint or firing keystroke-correlated `/v1/fee-quote` requests.
-          if (info && !info.relayerShieldedAddress) {
-            setSendFeePreview({
-              relayerFee: 0n,
-              billingMode: 'sponsored',
-              reason: 'Relayer sponsors private transfers under rate limits.',
-            })
-            return
-          }
-          const client = new AudrenRelayClient(relayUrl)
-          const omitNf1 = sendQuoteOmitNf1
-          const relayScope = `${cluster}|${relayUrl}`
-          const pinnedRelayer =
-            pinnedRelayerRef.current?.scope === relayScope ? pinnedRelayerRef.current.pubkey : undefined
-          try {
-            const fq = await client.getFeeQuote({
-              cluster,
-              op: 'transfer',
-              ...(info?.relayerShieldedAddress ? { mint: activeMintStr } : {}),
-              outputCount: 3,
-              omitNf1,
-              ...(pinnedRelayer ? { relayerPubkey: pinnedRelayer } : {}),
-            })
-            if (!active) return
-            if (typeof fq.relayerPubkey === 'string' && fq.relayerPubkey) {
-              pinnedRelayerRef.current = { scope: relayScope, pubkey: fq.relayerPubkey }
-            }
-            const validDec = parseValidDecimals(fq.feeDecimals)
-            if (fq.feeMint) {
-              hydrateMintMeta(fq.feeMint, fq.feeDecimals, fq.feeTokenProgram)
-            }
-            if (
-              fq.feeMint &&
-              fq.feeMint === activeMintStr &&
-              validDec !== undefined &&
-              validDec !== activeMintDecimals
-            ) {
-              setSendAmount('')
-              setSendFeePreview(null)
-              setStatusMsg(
-                `Synced on-chain decimals (${validDec}) for ${shortHash(activeMintStr, 4, 4)} (previously ${activeMintDecimals}). Re-enter the amount or click Max.`,
-              )
-              return
-            }
-            setSendFeePreview({
-              relayerFee: BigInt(fq.relayerFee || '0'),
-              billingMode: fq.billingMode,
-              reason: fq.reason,
-              feeShieldedAddress: fq.feeShieldedAddress ?? null,
-            })
-          } catch {
-            if (active) setSendFeePreview(null)
-          }
-        })()
-      }, 250)
+    if (!hasSendAmount) {
+      void Promise.resolve().then(() => {
+        if (active) setSendFeePreview(null)
+      })
       return () => {
         active = false
-        clearTimeout(timer)
       }
     }
+    const targetSendScope = currentSendFeeScope
+    void Promise.resolve().then(() => {
+      if (active) {
+        setSendFeePreview((prev) => (prev && prev.scope !== targetSendScope ? null : prev))
+      }
+    })
+    const timer = setTimeout(() => {
+      void (async () => {
+        const info = await getCachedRelayInfo(cluster, relayUrl)
+        if (!active) return
+        // Fail closed on `/v1/info` unavailability: never probe `/v1/fee-quote` with the hidden
+        // mint when we do not know whether this relay charges shielded `cm2` fees.
+        if (!info) {
+          setSendFeePreview(null)
+          return
+        }
+        // When the relayer has no shielded FVK configured, all private transfers are sponsored
+        // at 0 fee regardless of mint or amount. Resolve locally with zero `/v1/fee-quote` traffic.
+        if (!info.relayerShieldedAddress) {
+          setSendFeePreview({
+            scope: targetSendScope,
+            relayerFee: 0n,
+            billingMode: 'sponsored',
+            reason: 'Relayer sponsors private transfers under rate limits.',
+          })
+          return
+        }
+        const client = new AudrenRelayClient(relayUrl)
+        const relayScope = `${cluster}|${relayUrl}`
+        const pinnedRelayer =
+          pinnedRelayerRef.current?.scope === relayScope ? pinnedRelayerRef.current.pubkey : undefined
+        try {
+          const fq = await client.getFeeQuote({
+            cluster,
+            op: 'transfer',
+            mint: activeMintStr,
+            outputCount: 3,
+            omitNf1: false,
+            ...(pinnedRelayer ? { relayerPubkey: pinnedRelayer } : {}),
+          })
+          if (!active) return
+          if (typeof fq.relayerPubkey === 'string' && fq.relayerPubkey) {
+            pinnedRelayerRef.current = { scope: relayScope, pubkey: fq.relayerPubkey }
+          }
+          if (fq.feeMint && fq.feeMint !== activeMintStr) {
+            setSendFeePreview(null)
+            return
+          }
+          const validDec = parseValidDecimals(fq.feeDecimals)
+          if (fq.feeMint) {
+            hydrateMintMeta(fq.feeMint, fq.feeDecimals, fq.feeTokenProgram)
+          }
+          if (
+            !WELL_KNOWN_TOKENS[activeMintStr] &&
+            !tokenMetaRef.current[activeMintStr]?.decimalsKnown &&
+            fq.feeMint === activeMintStr &&
+            validDec !== undefined &&
+            validDec !== activeMintDecimals
+          ) {
+            setSendAmount('')
+            setSendFeePreview(null)
+            setStatusMsg(
+              `Synced on-chain decimals (${validDec}) for ${shortHash(activeMintStr, 4, 4)} (previously ${activeMintDecimals}). Re-enter the amount or click Max.`,
+            )
+            return
+          }
+          setSendFeePreview({
+            scope: targetSendScope,
+            relayerFee: BigInt(fq.relayerFee || '0'),
+            billingMode: fq.billingMode,
+            reason: fq.reason,
+            feeShieldedAddress: fq.feeShieldedAddress ?? null,
+          })
+        } catch {
+          if (active) setSendFeePreview(null)
+        }
+      })()
+    }, 350)
+    return () => {
+      active = false
+      clearTimeout(timer)
+    }
+  }, [
+    tab,
+    useRelayer,
+    activeMintNoteCount,
+    hasSendAmount,
+    activeMintStr,
+    activeMintDecimals,
+    cluster,
+    relayUrl,
+    currentSendFeeScope,
+    hydrateMintMeta,
+    getCachedRelayInfo,
+  ])
 
-    // Withdraw tab: strictly require an explicit non-empty positive user-entered amount.
+  // Withdraw tab relayer fee preview (separated cleanly from Send tab state)
+  useEffect(() => {
+    if (tab !== 'withdraw' || !useRelayer || activeMintNoteCount === 0) {
+      return
+    }
+    let active = true
     if (!withdrawAmount.trim()) {
       void Promise.resolve().then(() => {
         if (active) setWithdrawFeePreview(null)
@@ -2546,6 +2787,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         active = false
       }
     }
+    const targetWithdrawScope = currentWithdrawFeeScope
     const maxQuoteKey = buildMaxWithdrawKey({
       cluster,
       relayUrl,
@@ -2562,6 +2804,11 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         active = false
       }
     }
+    void Promise.resolve().then(() => {
+      if (active) {
+        setWithdrawFeePreview((prev) => (prev && prev.scope !== targetWithdrawScope ? null : prev))
+      }
+    })
     const totalAvail = BigInt(quoteWithdrawTotalStr || '0')
     const initialOutputCount = computeWithdrawOutputCount({
       amount: rawAmt,
@@ -2589,16 +2836,22 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
           omitNf1,
           ...(pinnedRelayer ? { relayerPubkey: pinnedRelayer } : {}),
         })
-        .then(async (fq) => {
+        .then((fq) => {
           if (!active) return
           const activeRelayer =
             typeof fq.relayerPubkey === 'string' && fq.relayerPubkey ? fq.relayerPubkey : pinnedRelayer
           if (activeRelayer) {
             pinnedRelayerRef.current = { scope: relayScope, pubkey: activeRelayer }
           }
+          if (fq.feeMint && fq.feeMint !== activeMintStr) {
+            setWithdrawFeePreview(null)
+            return
+          }
           const validDec = parseValidDecimals(fq.feeDecimals)
           hydrateMintMeta(fq.feeMint || activeMintStr, fq.feeDecimals, fq.feeTokenProgram)
           if (
+            !WELL_KNOWN_TOKENS[activeMintStr] &&
+            !tokenMetaRef.current[activeMintStr]?.decimalsKnown &&
             (!fq.feeMint || fq.feeMint === activeMintStr) &&
             validDec !== undefined &&
             validDec !== activeMintDecimals
@@ -2612,41 +2865,8 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
             return
           }
           const fee = BigInt(fq.relayerFee || '0')
-          if (
-            economyMode &&
-            !poolPausedFlag &&
-            initialOutputCount === 1 &&
-            rawAmt + fee >= totalAvail
-          ) {
-            try {
-              const fq0 = await client.getFeeQuote({
-                cluster,
-                op: 'withdraw',
-                mint: activeMintStr,
-                amount: rawAmt.toString(),
-                unwrapWsol: unwrapFlag,
-                outputCount: 0,
-                missingAtaCount: effectiveRelayedMissingAta,
-                omitNf1,
-                ...(activeRelayer ? { relayerPubkey: activeRelayer } : {}),
-              })
-              if (!active) return
-              const fee0 = BigInt(fq0.relayerFee || '0')
-              if (rawAmt + fee0 >= totalAvail) {
-                setWithdrawFeePreview({
-                  relayerFee: fee0,
-                  billingMode: fq0.billingMode,
-                  reason: fq0.reason,
-                  feeRecipient: fq0.feeRecipient ?? null,
-                })
-                return
-              }
-            } catch {
-              // Keep initial quote on fallback error
-            }
-          }
-          if (!active) return
           setWithdrawFeePreview({
+            scope: targetWithdrawScope,
             relayerFee: fee,
             billingMode: fq.billingMode,
             reason: fq.reason,
@@ -2656,7 +2876,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         .catch(() => {
           if (active) setWithdrawFeePreview(null)
         })
-    }, 300)
+    }, 450)
     return () => {
       active = false
       clearTimeout(timer)
@@ -2672,14 +2892,13 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     economyMode,
     poolPausedFlag,
     effectiveRelayedMissingAta,
-    sendQuoteOmitNf1,
     quoteWithdrawInputCount,
     quoteWithdrawTotalStr,
     maxSpendableNotePairStr,
     cluster,
     relayUrl,
+    currentWithdrawFeeScope,
     hydrateMintMeta,
-    getCachedRelayInfo,
   ])
 
   const handleClickMaxSend = async () => {
@@ -2702,9 +2921,17 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     try {
       const info = await getCachedRelayInfo(targetCluster, relayUrl)
       if (!isCurrent()) return
+      // Fail closed when `/v1/info` is unavailable (matching Send useEffect): never call
+      // `/v1/fee-quote` with an omitted mint (which would return `feeDecimals: 0` on sponsored
+      // relays or WSOL lamport fees on FVK relays and poison `sendAmount`/`sendFeePreview`).
+      if (!info) {
+        setSendAmount(formatUnitsExact(maxSpendableNotePair, activeMintDecimals))
+        return
+      }
       // M-2: Sponsored relays without shielded FVK charge 0 fee regardless of mint.
-      if (info && !info.relayerShieldedAddress) {
+      if (!info.relayerShieldedAddress) {
         setSendFeePreview({
+          scope: `${targetCluster}|${relayUrl}|${targetMint}`,
           relayerFee: 0n,
           billingMode: 'sponsored',
           reason: 'Relayer sponsors private transfers under rate limits.',
@@ -2724,7 +2951,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       const fq = await client.getFeeQuote({
         cluster: targetCluster,
         op: 'transfer',
-        ...(info?.relayerShieldedAddress ? { mint: targetMint } : {}),
+        mint: targetMint,
         outputCount: 3,
         omitNf1,
         ...(pinnedRelayer ? { relayerPubkey: pinnedRelayer } : {}),
@@ -2733,15 +2960,23 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       if (typeof fq.relayerPubkey === 'string' && fq.relayerPubkey) {
         pinnedRelayerRef.current = { scope: relayScope, pubkey: fq.relayerPubkey }
       }
-      const resolvedDecimals = parseValidDecimals(fq.feeDecimals) ?? activeMintDecimals
-      if (fq.feeMint) {
-        hydrateMintMeta(fq.feeMint, fq.feeDecimals, fq.feeTokenProgram)
+      if (fq.feeMint !== targetMint) {
+        setSendAmount(formatUnitsExact(maxSpendableNotePair, activeMintDecimals))
+        return
       }
+      const resolvedDecimals =
+        WELL_KNOWN_TOKENS[targetMint]?.decimals ??
+        (activeMintMeta.decimalsKnown
+          ? activeMintMeta.decimals
+          : (parseValidDecimals(fq.feeDecimals) ?? activeMintDecimals))
+      hydrateMintMeta(fq.feeMint, fq.feeDecimals, fq.feeTokenProgram)
       const fee = BigInt(fq.relayerFee || '0')
       setSendFeePreview({
+        scope: `${targetCluster}|${relayUrl}|${targetMint}`,
         relayerFee: fee,
         billingMode: fq.billingMode,
         reason: fq.reason,
+        feeShieldedAddress: fq.feeShieldedAddress ?? null,
       })
       const netMax = maxSpendableNotePair > fee ? maxSpendableNotePair - fee : 0n
       setSendAmount(formatUnitsExact(netMax, resolvedDecimals))
@@ -2751,6 +2986,62 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     } finally {
       if (maxSendSeqRef.current === mySeq) {
         setQuotingMaxSend(false)
+      }
+    }
+  }
+
+  const handleClickMaxSwap = async () => {
+    if (activeMintNotes.length === 0 || maxSpendableNotePair <= 0n) return
+    const mySeq = ++maxSwapSeqRef.current
+    if (!useRelayer || swapFeeOnOutput) {
+      setQuotingMaxSwap(false)
+      setSwapAmount(formatUnitsExact(maxSpendableNotePair, activeMintDecimals))
+      return
+    }
+    const targetCluster = cluster
+    const targetMint = activeMintStr
+    const startSession = sessionEpochRef.current
+    const isCurrent = () =>
+      clusterRef.current === targetCluster &&
+      sessionEpochRef.current === startSession &&
+      maxSwapSeqRef.current === mySeq &&
+      activeMintRef.current === targetMint
+    setQuotingMaxSwap(true)
+    try {
+      const client = new AudrenRelayClient(relayUrl)
+      const relayScope = `${targetCluster}|${relayUrl}`
+      const pinnedRelayer =
+        pinnedRelayerRef.current?.scope === relayScope ? pinnedRelayerRef.current.pubkey : undefined
+      const fq = await client.getFeeQuote({
+        cluster: targetCluster,
+        op: 'exec_escrow',
+        mint: targetMint,
+        amount: maxSpendableNotePair.toString(),
+        feeOnOutput: false,
+        outputCount: economyMode ? 1 : 2,
+        omitNf1: false,
+        ...(pinnedRelayer ? { relayerPubkey: pinnedRelayer } : {}),
+      })
+      if (!isCurrent()) return
+      if (fq.feeMint && fq.feeMint !== targetMint) {
+        setSwapAmount(formatUnitsExact(maxSpendableNotePair, activeMintDecimals))
+        return
+      }
+      const resolvedDecimals =
+        WELL_KNOWN_TOKENS[targetMint]?.decimals ??
+        (activeMintMeta.decimalsKnown
+          ? activeMintMeta.decimals
+          : (parseValidDecimals(fq.feeDecimals) ?? activeMintDecimals))
+      hydrateMintMeta(fq.feeMint || targetMint, fq.feeDecimals, fq.feeTokenProgram)
+      const fee = BigInt(fq.relayerFee || '0')
+      const netMax = maxSpendableNotePair > fee ? maxSpendableNotePair - fee : 0n
+      setSwapAmount(formatUnitsExact(netMax, resolvedDecimals))
+    } catch {
+      if (!isCurrent()) return
+      setSwapAmount(formatUnitsExact(maxSpendableNotePair, activeMintDecimals))
+    } finally {
+      if (maxSwapSeqRef.current === mySeq) {
+        setQuotingMaxSwap(false)
       }
     }
   }
@@ -2807,6 +3098,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       let finalFee = 0n
       let finalBillingMode: 'self_paying' | 'sponsored' = 'sponsored'
       let finalReason = 'Small or unpriced withdrawal sponsored under relay rate limits.'
+      let finalFeeRecipient: string | null = null
       let netMax = maxSpendableNotePair
 
       const solveLocalFixedPoint = (flatFloorUnits: bigint): {
@@ -2878,6 +3170,20 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         finalReason = solved.selfPaying
           ? 'Self-paying atomic WSOL-unwrap relay fee covers nullifier rent & gas (computed locally from relay schedule).'
           : 'Small action sponsored under relay rate limits.'
+        const activePool =
+          Array.isArray(info.relayerPubkeys) && info.relayerPubkeys.length > 0
+            ? info.relayerPubkeys
+            : info.relayerPubkey
+              ? [info.relayerPubkey]
+              : []
+        const selectedRelayer =
+          pinnedRelayer && activePool.includes(pinnedRelayer)
+            ? pinnedRelayer
+            : (info.relayerPubkey ?? null)
+        if (selectedRelayer) {
+          pinnedRelayerRef.current = { scope: relayScope, pubkey: selectedRelayer }
+        }
+        finalFeeRecipient = solved.selfPaying ? selectedRelayer : null
       } else {
         // Fixed public probe amount (10^15 base units, independent of user balance) to read
         // exact `minFlatFeeUnits`, decimals, and allowlist eligibility without leaking note size.
@@ -2899,8 +3205,17 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         if (activeRelayer) {
           pinnedRelayerRef.current = { scope: relayScope, pubkey: activeRelayer }
         }
-        resolvedDecimals = parseValidDecimals(fq.feeDecimals) ?? activeMintDecimals
+        if (fq.feeMint && fq.feeMint !== targetMint) {
+          setWithdrawAmount(formatUnitsExact(maxSpendableNotePair, activeMintDecimals))
+          return
+        }
+        resolvedDecimals =
+          WELL_KNOWN_TOKENS[targetMint]?.decimals ??
+          (activeMintMeta.decimalsKnown
+            ? activeMintMeta.decimals
+            : (parseValidDecimals(fq.feeDecimals) ?? activeMintDecimals))
         hydrateMintMeta(fq.feeMint || targetMint, fq.feeDecimals, fq.feeTokenProgram)
+        finalFeeRecipient = fq.feeRecipient ?? null
 
         let flatFloorUnits = 0n
         if (typeof fq.minFlatFeeUnits === 'string' && /^\d+$/.test(fq.minFlatFeeUnits)) {
@@ -3025,9 +3340,11 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         billingMode: finalBillingMode,
       }
       setWithdrawFeePreview({
+        scope: `${targetCluster}|${relayUrl}|${targetMint}|${netMaxStr}|${unwrapWsol}|${effectiveRelayedMissingAta}|${economyMode}`,
         relayerFee: finalFee,
         billingMode: finalBillingMode,
         reason: finalReason,
+        feeRecipient: finalBillingMode === 'self_paying' ? finalFeeRecipient : null,
       })
       setWithdrawAmount(netMaxStr)
     } catch {
@@ -3550,7 +3867,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
             }
       if (!isPreSubmitActive()) return
       if (mode === 'withdraw' && !useRelayer && mintInfo.decimals !== null) {
-        hydrateMintMeta(mintStr, mintInfo.decimals, mintInfo.tokenProgram)
+        hydrateMintMeta(mintStr, mintInfo.decimals, mintInfo.tokenProgram, { trusted: true })
         if (!localMeta.decimalsKnown || mintInfo.decimals !== localMeta.decimals) {
           setWithdrawAmount('')
           lastQuotedMaxWithdrawRef.current = null
@@ -3746,9 +4063,14 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                 omitNf1: curOmitNf1,
                 relayerPubkey: payerPubkey,
               })
+        if (fq.feeMint && fq.feeMint !== mintStr) {
+          throw new Error('Relayer returned a fee quote for an unexpected mint.')
+        }
         if (
           mode === 'withdraw' &&
           !isWsolUnwrap &&
+          !wellKnownMint &&
+          !localMeta.tokenProgram &&
           (fq.feeTokenProgram === TOKEN_2022_PROGRAM_ID ||
             fq.feeTokenProgram === CLASSIC_TOKEN_PROGRAM_ID)
         ) {
@@ -3757,7 +4079,12 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         const relayerDecimals = parseValidDecimals(fq.feeDecimals)
         if ((!fq.feeMint || fq.feeMint === mintStr) && isVaultActive()) {
           hydrateMintMeta(mintStr, relayerDecimals, fq.feeTokenProgram)
-          if (relayerDecimals !== undefined && relayerDecimals !== decimals) {
+          if (
+            !WELL_KNOWN_TOKENS[mintStr] &&
+            !localMeta.decimalsKnown &&
+            relayerDecimals !== undefined &&
+            relayerDecimals !== decimals
+          ) {
             if (mode === 'withdraw') {
               setWithdrawAmount('')
             } else {
@@ -3775,7 +4102,10 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
           feeRecipient: fq.feeRecipient,
           feeShieldedAddress: fq.feeShieldedAddress,
           needsFeeAtaSetup: Boolean(fq.needsFeeAtaSetup),
-          feeBps: typeof fq.feeBps === 'number' ? fq.feeBps : 0,
+          feeBps:
+            typeof fq.feeBps === 'number' && Number.isInteger(fq.feeBps)
+              ? Math.max(0, Math.min(500, fq.feeBps))
+              : 0,
           feeRecipientExists: Boolean(fq.feeRecipientExists),
           outputCount: mode === 'withdraw' ? withdrawOutCount : 3,
         }
@@ -3934,54 +4264,30 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
           )
         }
 
-        // Bind submit-time relayer fee and fee recipient against previewed quote and relayer identity.
-        if (mode === 'withdraw' && relayerFeeAmount > 0n) {
-          const expectedFeeRecipient = isWsolUnwrap
-            ? payerPubkey
-            : deriveAssociatedTokenAddressSync(payerPubkey, mintStr, tokenProgram).address
-          if (!relayerFeeRecipient || relayerFeeRecipient !== expectedFeeRecipient) {
+        // Bind submit-time Send fee against scoped preview (Withdraw fee & recipient are verified
+        // immediately after residual folding below so post-fold fees can never bypass validation).
+        if (mode === 'send' && feeShieldedAddr && relayerFeeAmount > 0n) {
+          const expectedSendScope = `${targetCluster}|${relayUrl}|${mintStr}`
+          const matchingSendPreview =
+            sendFeePreview && sendFeePreview.scope === expectedSendScope ? sendFeePreview : null
+          if (!matchingSendPreview) {
+            setSendFeePreview({
+              scope: expectedSendScope,
+              relayerFee: relayerFeeAmount,
+              billingMode: activeQuote.billingMode,
+              reason: 'Fee quote loaded; review and re-submit.',
+              feeShieldedAddress: feeShieldedAddr,
+            })
             throw new Error(
-              'Relayer returned an unexpected fee recipient that does not match the active relayer fee payer.',
+              `Relayer fee preview was unavailable before submit (${formatUnits(relayerFeeAmount, decimals)} ${symbol}). Review the updated fee and click Send again to confirm.`,
             )
           }
-          if (withdrawFeePreview) {
-            if (
-              withdrawFeePreview.feeRecipient &&
-              withdrawFeePreview.feeRecipient !== relayerFeeRecipient
-            ) {
-              setWithdrawFeePreview({
-                relayerFee: relayerFeeAmount,
-                billingMode: activeQuote.billingMode,
-                reason: 'Fee recipient changed; review and re-submit.',
-                feeRecipient: relayerFeeRecipient,
-              })
-              throw new Error(
-                'Relayer fee recipient changed since the fee preview. Review the updated quote and submit again.',
-              )
-            }
-            const maxAllowedFee =
-              withdrawFeePreview.relayerFee > 0n
-                ? (withdrawFeePreview.relayerFee * 125n) / 100n + 1_000_000n
-                : (amount * 5n) / 100n + 10_000_000n
-            if (relayerFeeAmount > maxAllowedFee) {
-              setWithdrawFeePreview({
-                relayerFee: relayerFeeAmount,
-                billingMode: activeQuote.billingMode,
-                reason: 'Relayer fee increased; review and re-submit.',
-                feeRecipient: relayerFeeRecipient,
-              })
-              throw new Error(
-                `Relayer fee increased from ${formatUnits(withdrawFeePreview.relayerFee, decimals)} to ${formatUnits(relayerFeeAmount, decimals)} ${symbol}. Review the updated quote and submit again.`,
-              )
-            }
-          }
-        }
-        if (mode === 'send' && feeShieldedAddr && relayerFeeAmount > 0n) {
           if (
-            sendFeePreview?.feeShieldedAddress &&
-            sendFeePreview.feeShieldedAddress !== feeShieldedAddr
+            matchingSendPreview.feeShieldedAddress &&
+            matchingSendPreview.feeShieldedAddress !== feeShieldedAddr
           ) {
             setSendFeePreview({
+              scope: expectedSendScope,
               relayerFee: relayerFeeAmount,
               billingMode: activeQuote.billingMode,
               reason: 'Shielded fee address changed; review and re-submit.',
@@ -3991,22 +4297,18 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
               'Relayer shielded fee address changed since the preview. Review the updated quote and submit again.',
             )
           }
-          if (sendFeePreview) {
-            const maxAllowedSendFee =
-              sendFeePreview.relayerFee > 0n
-                ? (sendFeePreview.relayerFee * 125n) / 100n + 1_000_000n
-                : (amount * 5n) / 100n + 10_000_000n
-            if (relayerFeeAmount > maxAllowedSendFee) {
-              setSendFeePreview({
-                relayerFee: relayerFeeAmount,
-                billingMode: activeQuote.billingMode,
-                reason: 'Relayer fee increased; review and re-submit.',
-                feeShieldedAddress: feeShieldedAddr,
-              })
-              throw new Error(
-                `Relayer fee increased from ${formatUnits(sendFeePreview.relayerFee, decimals)} to ${formatUnits(relayerFeeAmount, decimals)} ${symbol}. Review the updated quote and submit again.`,
-              )
-            }
+          const maxAllowedSendFee = computeMaxAllowedRelayerFee(matchingSendPreview.relayerFee, decimals)
+          if (relayerFeeAmount > maxAllowedSendFee) {
+            setSendFeePreview({
+              scope: expectedSendScope,
+              relayerFee: relayerFeeAmount,
+              billingMode: activeQuote.billingMode,
+              reason: 'Relayer fee increased; review and re-submit.',
+              feeShieldedAddress: feeShieldedAddr,
+            })
+            throw new Error(
+              `Relayer fee increased from ${formatUnits(matchingSendPreview.relayerFee, decimals)} to ${formatUnits(relayerFeeAmount, decimals)} ${symbol}. Review the updated quote and submit again.`,
+            )
           }
         }
       } else if (!connected) {
@@ -4063,6 +4365,66 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
           )
         ) {
           relayerFeeAmount += residual
+        }
+      }
+
+      // Bind final post-fold Withdraw relayer fee & fee recipient against scoped preview and
+      // active relayer identity (runs AFTER residual folding so no folded residual can ever bypass
+      // recipient verification or silently drain shielded change).
+      if (useRelayer && mode === 'withdraw' && relayerFeeAmount > 0n) {
+        const expectedFeeRecipient = isWsolUnwrap
+          ? payerPubkey
+          : deriveAssociatedTokenAddressSync(payerPubkey, mintStr, tokenProgram).address
+        if (!relayerFeeRecipient || relayerFeeRecipient !== expectedFeeRecipient) {
+          throw new Error(
+            'Relayer returned an unexpected fee recipient that does not match the active relayer fee payer.',
+          )
+        }
+        const expectedWithdrawScope = `${targetCluster}|${relayUrl}|${mintStr}|${withdrawAmount.trim()}|${unwrapWsol}|${effectiveRelayedMissingAta}|${economyMode}`
+        const matchingWithdrawPreview =
+          withdrawFeePreview && withdrawFeePreview.scope === expectedWithdrawScope
+            ? withdrawFeePreview
+            : null
+        const billingModeForPreview = activeQuote?.billingMode ?? 'self_paying'
+        if (!matchingWithdrawPreview) {
+          setWithdrawFeePreview({
+            scope: expectedWithdrawScope,
+            relayerFee: relayerFeeAmount,
+            billingMode: billingModeForPreview,
+            reason: 'Fee quote loaded; review and re-submit.',
+            feeRecipient: relayerFeeRecipient,
+          })
+          throw new Error(
+            `Relayer fee preview was unavailable before submit (${formatUnits(relayerFeeAmount, decimals)} ${symbol}). Review the updated fee and click Withdraw again to confirm.`,
+          )
+        }
+        if (
+          matchingWithdrawPreview.feeRecipient &&
+          matchingWithdrawPreview.feeRecipient !== relayerFeeRecipient
+        ) {
+          setWithdrawFeePreview({
+            scope: expectedWithdrawScope,
+            relayerFee: relayerFeeAmount,
+            billingMode: billingModeForPreview,
+            reason: 'Fee recipient changed; review and re-submit.',
+            feeRecipient: relayerFeeRecipient,
+          })
+          throw new Error(
+            'Relayer fee recipient changed since the fee preview. Review the updated quote and submit again.',
+          )
+        }
+        const maxAllowedFee = computeMaxAllowedRelayerFee(matchingWithdrawPreview.relayerFee, decimals)
+        if (relayerFeeAmount > maxAllowedFee) {
+          setWithdrawFeePreview({
+            scope: expectedWithdrawScope,
+            relayerFee: relayerFeeAmount,
+            billingMode: billingModeForPreview,
+            reason: 'Relayer fee increased; review and re-submit.',
+            feeRecipient: relayerFeeRecipient,
+          })
+          throw new Error(
+            `Relayer fee increased from ${formatUnits(matchingWithdrawPreview.relayerFee, decimals)} to ${formatUnits(relayerFeeAmount, decimals)} ${symbol}. Review the updated quote and submit again.`,
+          )
         }
       }
 
@@ -4584,8 +4946,13 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
             relayerPubkey: payerPubkey,
           })
           if (!isVaultActive()) return
+          if (fq.feeMint && fq.feeMint !== mintStr) {
+            throw new Error('Relayer returned a consolidation fee quote for an unexpected mint.')
+          }
           hydrateMintMeta(fq.feeMint || mintStr, fq.feeDecimals, fq.feeTokenProgram)
-          decimals = parseValidDecimals(fq.feeDecimals) ?? decimals
+          decimals =
+            WELL_KNOWN_TOKENS[mintStr]?.decimals ??
+            (info.decimalsKnown ? info.decimals : (parseValidDecimals(fq.feeDecimals) ?? decimals))
           relayerFeePerIx = BigInt(fq.relayerFee || '0')
           feeShieldedAddr = fq.feeShieldedAddress
         } else {
@@ -4645,6 +5012,9 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
           relayerPubkey: payerPubkey,
         })
         if (!isVaultActive()) return
+        if (fq3.feeMint && fq3.feeMint !== mintStr) {
+          throw new Error('Relayer returned a consolidation fee quote for an unexpected mint.')
+        }
         relayerFeePerIx = BigInt(fq3.relayerFee || '0')
         feeShieldedAddr = fq3.feeShieldedAddress
         effectiveShieldedFee = feeShieldedAddr ? relayerFeePerIx : 0n
@@ -4654,6 +5024,41 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
             `No ${info.symbol} note pair exceeds the relayer fee (${formatUnits(effectiveShieldedFee, decimals)} ${info.symbol}).`,
           )
         }
+      }
+
+      // Web-H1: Require explicit user preview + confirmation (plus hard 50% ceiling) whenever
+      // a custom fee-charging relayer quotes a non-zero shielded consolidation fee.
+      if (useRelayer && feeShieldedAddr && effectiveShieldedFee > 0n) {
+        const totalMergedInput = validPairs.reduce((acc, [a, b]) => acc + a.amount + b.amount, 0n)
+        const totalMergeFee = effectiveShieldedFee * BigInt(validPairs.length)
+        if (totalMergeFee * 2n >= totalMergedInput) {
+          throw new Error(
+            `Relayer consolidation fee (${formatUnits(totalMergeFee, decimals)} ${info.symbol}) reaches or exceeds 50% of merged notes; switch to Direct Self-Pay or another relayer.`,
+          )
+        }
+        const approvalScope = `${targetCluster}|${relayUrl}|${mintStr}|${validPairs.length}|${feeShieldedAddr}`
+        const isApproved =
+          mergeFeeApproval !== null &&
+          mergeFeeApproval.scope === approvalScope &&
+          effectiveShieldedFee <= computeMaxAllowedRelayerFee(mergeFeeApproval.feePerIx, decimals)
+        if (!isApproved) {
+          const feePct =
+            totalMergedInput > 0n
+              ? (Number((totalMergeFee * 10_000n) / totalMergedInput) / 100).toFixed(2)
+              : '0.00'
+          setMergeFeeApproval({
+            scope: approvalScope,
+            feePerIx: effectiveShieldedFee,
+            feeShieldedAddress: feeShieldedAddr,
+            pairCount: validPairs.length,
+            mint: mintStr,
+          })
+          setStatusMsg(
+            `Relayer quotes ${formatUnits(effectiveShieldedFee, decimals)} ${info.symbol} per merge (${formatUnits(totalMergeFee, decimals)} ${info.symbol} total across ${validPairs.length} pair${validPairs.length === 1 ? '' : 's'}, ${feePct}% of merged value). Click Consolidate again to confirm and sign.`,
+          )
+          return
+        }
+        setMergeFeeApproval(null)
       }
 
       // Multi-instruction relayed batches (`2..4` parallel merges) omit dummy `pad1` (`outputMask = 0b101`:
@@ -5095,6 +5500,15 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     setErrorMsg(null)
     setStatusMsg('Building isolated Escrow swap route…')
     try {
+      if (swapSlippageInput.trim() !== String(swapSlippageBps)) {
+        const clamped = clampSlippageBps(Number(swapSlippageInput || swapSlippageBps))
+        setSwapSlippageBps(clamped)
+        setSwapSlippageInput(String(clamped))
+        clearSwapQuoteState()
+        throw new Error(
+          `Slippage tolerance updated to ${clamped} bps (${(clamped / 100).toFixed(2)}%). Wait for the refreshed quote and click Swap again.`,
+        )
+      }
       const inMintStr = activeMintStr
       const inMintBytes = base58Decode(inMintStr)
       if (!isValidSolanaPubkey(swapOutMint)) {
@@ -5139,42 +5553,49 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
 
       // Privacy invariant: in Relayed mode (`useRelayer === true`), NEVER issue pinpoint
       // `/api/rpc/accounts` single-mint lookups against the same-origin web host.
-      // Derive mint `tokenProgram` & `decimals` from `WELL_KNOWN_TOKENS` + the external
-      // Privacy Relayer's `/v1/swap/quote` & `/v1/swap/instructions` responses.
+      // Anchor canonical `WELL_KNOWN_TOKENS` and already-verified `local*Meta` ahead of untrusted
+      // relayer quote metadata so spoofed `mints.*.decimals` can never override known decimals.
       const [inMintInfo, outMintInfo] = useRelayer
         ? [
             {
               tokenProgram:
-                swapQuoteMintMeta?.inputTokenProgram ??
                 wellKnownIn?.tokenProgram ??
                 localInMeta.tokenProgram ??
+                swapQuoteMintMeta?.inputTokenProgram ??
                 CLASSIC_TOKEN_PROGRAM_ID,
               isToken2022:
-                (swapQuoteMintMeta?.inputTokenProgram ??
-                  wellKnownIn?.tokenProgram ??
-                  localInMeta.tokenProgram) === TOKEN_2022_PROGRAM_ID,
+                (wellKnownIn?.tokenProgram ??
+                  localInMeta.tokenProgram ??
+                  swapQuoteMintMeta?.inputTokenProgram) === TOKEN_2022_PROGRAM_ID,
               decimals:
-                swapQuoteMintMeta?.inputDecimals ??
                 wellKnownIn?.decimals ??
-                localInMeta.decimals,
+                (localInMeta.decimalsKnown
+                  ? localInMeta.decimals
+                  : (swapQuoteMintMeta?.inputDecimals ?? localInMeta.decimals)),
               transferFee: null as Token2022TransferFee | null,
               hasTransferHook: false,
             },
             {
               tokenProgram:
-                swapQuoteMintMeta?.outputTokenProgram ??
                 wellKnownOut?.tokenProgram ??
                 localOutMeta.tokenProgram ??
+                swapQuoteMintMeta?.outputTokenProgram ??
                 CLASSIC_TOKEN_PROGRAM_ID,
               isToken2022:
-                (swapQuoteMintMeta?.outputTokenProgram ??
-                  wellKnownOut?.tokenProgram ??
-                  localOutMeta.tokenProgram) === TOKEN_2022_PROGRAM_ID,
+                (wellKnownOut?.tokenProgram ??
+                  localOutMeta.tokenProgram ??
+                  swapQuoteMintMeta?.outputTokenProgram) === TOKEN_2022_PROGRAM_ID,
               decimals:
-                swapQuoteMintMeta?.outputDecimals ??
                 wellKnownOut?.decimals ??
-                localOutMeta.decimals,
-              transferFee: swapQuoteMintMeta?.outputTransferFee ?? null,
+                (localOutMeta.decimalsKnown
+                  ? localOutMeta.decimals
+                  : (swapQuoteMintMeta?.outputDecimals ?? localOutMeta.decimals)),
+              transferFee:
+                (wellKnownOut?.tokenProgram ??
+                  localOutMeta.tokenProgram ??
+                  swapQuoteMintMeta?.outputTokenProgram) === TOKEN_2022_PROGRAM_ID
+                  ? (swapQuoteMintMeta?.outputTransferFee ?? null)
+                  : null,
               hasTransferHook: false,
             },
           ]
@@ -5188,10 +5609,10 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       const resolvedInDec = parseValidDecimals(inMintInfo.decimals)
       const resolvedOutDec = parseValidDecimals(outMintInfo.decimals)
       if (resolvedInDec !== undefined) {
-        hydrateMintMeta(inMintStr, resolvedInDec, inTokenProgram)
+        hydrateMintMeta(inMintStr, resolvedInDec, inTokenProgram, { trusted: !useRelayer })
       }
       if (resolvedOutDec !== undefined) {
-        hydrateMintMeta(swapOutMint, resolvedOutDec, outTokenProgram)
+        hydrateMintMeta(swapOutMint, resolvedOutDec, outTokenProgram, { trusted: !useRelayer })
       }
       if (!useRelayer && resolvedInDec !== undefined && resolvedInDec !== localInMeta.decimals) {
         setSwapAmount('')
@@ -5202,6 +5623,8 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       }
       const inDec = resolvedInDec ?? localInMeta.decimals
       const inSym = localInMeta.symbol
+      const outDec = resolvedOutDec ?? localOutMeta.decimals
+      const outSym = localOutMeta.symbol
       const safeSlippageBps = clampSlippageBps(swapSlippageBps)
 
       const amountIn = parseUnits(swapAmount, inDec)
@@ -5300,6 +5723,9 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
           swapQuoteRelayerPubkey && activePool.includes(swapQuoteRelayerPubkey)
             ? swapQuoteRelayerPubkey
             : info.relayerPubkey
+        const swapRelayScope = `${targetCluster}|${relayUrl}`
+        setSwapQuoteRelayerPubkey(payerPubkey)
+        pinnedRelayerRef.current = { scope: swapRelayScope, pubkey: payerPubkey }
 
         const built = await relayClient.buildSwapInstructions(
           {
@@ -5318,40 +5744,27 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         winningProvider = built.provider
         if (built.relayerPubkey && activePool.includes(built.relayerPubkey)) {
           payerPubkey = built.relayerPubkey
+          setSwapQuoteRelayerPubkey(payerPubkey)
+          pinnedRelayerRef.current = { scope: swapRelayScope, pubkey: payerPubkey }
         }
         if (
-          built.tokenProgramIn === TOKEN_2022_PROGRAM_ID ||
-          built.tokenProgramIn === CLASSIC_TOKEN_PROGRAM_ID
+          !wellKnownIn &&
+          !localInMeta.tokenProgram &&
+          (built.tokenProgramIn === TOKEN_2022_PROGRAM_ID ||
+            built.tokenProgramIn === CLASSIC_TOKEN_PROGRAM_ID)
         ) {
           inTokenProgram = built.tokenProgramIn
         }
         if (
-          built.tokenProgramOut === TOKEN_2022_PROGRAM_ID ||
-          built.tokenProgramOut === CLASSIC_TOKEN_PROGRAM_ID
+          !wellKnownOut &&
+          !localOutMeta.tokenProgram &&
+          (built.tokenProgramOut === TOKEN_2022_PROGRAM_ID ||
+            built.tokenProgramOut === CLASSIC_TOKEN_PROGRAM_ID)
         ) {
           outTokenProgram = built.tokenProgramOut
         }
-        const resolvedInTp = inTokenProgram
-        const resolvedOutTp = outTokenProgram
-        setTokenMeta((prev) => {
-          let next = prev
-          const patchTp = (mint: string, tp: string, fallbackDec: number) => {
-            const cur = next[mint]
-            if (cur && cur.tokenProgram === tp) return
-            next = {
-              ...next,
-              [mint]: {
-                symbol: cur?.symbol ?? shortHash(mint, 4, 4),
-                decimals: cur?.decimals ?? fallbackDec,
-                decimalsKnown: cur?.decimalsKnown ?? false,
-                tokenProgram: tp,
-              },
-            }
-          }
-          patchTp(inMintStr, resolvedInTp, inDec)
-          patchTp(swapOutMint, resolvedOutTp, outMintInfo.decimals ?? localOutMeta.decimals)
-          return next
-        })
+        hydrateMintMeta(inMintStr, undefined, inTokenProgram)
+        hydrateMintMeta(swapOutMint, undefined, outTokenProgram)
         routerProg = built.swapInstruction.programId
         rawRouterAccounts = built.swapInstruction.accounts
         routerIxData = fromBase64(built.swapInstruction.data)
@@ -5386,11 +5799,16 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
             omitNf1: curOmitNf1,
             relayerPubkey: payerPubkey,
           })
+          if (fq.feeMint && fq.feeMint !== feeMint) {
+            throw new Error('Relayer returned a swap fee quote for an unexpected mint.')
+          }
           const validFeeDec = parseValidDecimals(fq.feeDecimals)
           if (isVaultActive()) {
             hydrateMintMeta(fq.feeMint || feeMint, fq.feeDecimals, fq.feeTokenProgram)
             if (
               !swapFeeOnOutput &&
+              !wellKnownIn &&
+              !localInMeta.decimalsKnown &&
               (!fq.feeMint || fq.feeMint === inMintStr) &&
               validFeeDec !== undefined &&
               validFeeDec !== inDec
@@ -5613,9 +6031,43 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       }
       if (useRelayer && relayerFeeAmount > 0n) {
         const feeDenom = effectiveFeeOnOutput ? grossMinOut : amountIn
-        if (relayerFeeAmount > feeDenom / 2n) {
+        const feeDec = effectiveFeeOnOutput ? outDec : inDec
+        const feeSym = effectiveFeeOnOutput ? outSym : inSym
+        // Hard absolute ceiling (15%) blocks extreme custom-relayer swap drains even after confirmation.
+        if (relayerFeeAmount * 100n > feeDenom * 15n) {
           throw new Error(
-            'Relayer swap fee exceeds 50% of this swap amount; try a larger amount or switch to Direct Self-Pay.',
+            `Relayer swap fee (${formatUnits(relayerFeeAmount, feeDec)} ${feeSym}) exceeds 15% of this swap; try a larger amount or switch to Direct Self-Pay.`,
+          )
+        }
+        // Fail-closed preview verification (Web-H2): never silently pay an unpreviewed or jumped swap fee.
+        const matchingPreview =
+          swapFeePreview &&
+          swapFeePreview.quoteKey === currentSwapQuoteKey &&
+          swapFeePreview.feeOnOutput === effectiveFeeOnOutput
+            ? swapFeePreview
+            : null
+        const previewMismatch =
+          !matchingPreview ||
+          matchingPreview.feeDecimals !== feeDec ||
+          (matchingPreview.feeRecipient &&
+            relayerFeeRecipient &&
+            matchingPreview.feeRecipient !== relayerFeeRecipient) ||
+          relayerFeeAmount > computeMaxAllowedRelayerFee(matchingPreview.relayerFee, feeDec)
+        if (previewMismatch) {
+          setSwapFeePreview({
+            quoteKey: currentSwapQuoteKey,
+            relayerFee: relayerFeeAmount,
+            feeMint: effectiveFeeOnOutput ? swapOutMint : inMintStr,
+            feeDecimals: feeDec,
+            feeOnOutput: effectiveFeeOnOutput,
+            feeRecipient: relayerFeeRecipient,
+            billingMode: 'self_paying',
+            reason: 'Updated submit-time relayer fee; review and re-submit.',
+          })
+          throw new Error(
+            matchingPreview
+              ? `Relayer swap fee changed from ${formatUnits(matchingPreview.relayerFee, feeDec)} to ${formatUnits(relayerFeeAmount, feeDec)} ${feeSym}. Review the updated minimum output and click Swap again to confirm.`
+              : `Relayer swap fee preview was unavailable (${formatUnits(relayerFeeAmount, feeDec)} ${feeSym}). Review the updated fee and minimum output, then click Swap again to confirm.`,
           )
         }
       }
@@ -5963,6 +6415,12 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     return deriveDefiSessionKeypair(seedBytes, sessionIndex)
   }, [seedBytes, sessionIndex])
 
+  useEffect(() => {
+    return () => {
+      defiSession?.secretSeed.fill(0)
+    }
+  }, [defiSession])
+
   const fvkExport = useMemo(() => {
     if (!keys) return null
     const fvk = exportFullViewingKey(keys)
@@ -6230,7 +6688,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       a.href = url
       a.download = `audren-backup-${targetCluster}.json`
       a.click()
-      URL.revokeObjectURL(url)
+      window.setTimeout(() => URL.revokeObjectURL(url), 1_000)
       setEphemeralBackupDownloaded(true)
       setBackupPassphrase('')
       setBackupStatus(
@@ -6293,6 +6751,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       })
       if (unlockedEpoch === null) return
       setBackupPassphrase('')
+      setRestoreBirthdayInput('')
       setBackupStatus(
         `Restored Audren vault on ${restored.cluster} (birthday slot #${effectiveBirthday.toString()})`,
       )
@@ -6307,9 +6766,9 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
 
   const maxSendNet = useMemo(() => {
     if (activeMintNotes.length === 0) return 0n
-    const fee = useRelayer && sendFeePreview ? sendFeePreview.relayerFee : 0n
+    const fee = activeSendFeePreview ? activeSendFeePreview.relayerFee : 0n
     return maxSpendableNotePair > fee ? maxSpendableNotePair - fee : 0n
-  }, [activeMintNotes.length, maxSpendableNotePair, useRelayer, sendFeePreview])
+  }, [activeMintNotes.length, maxSpendableNotePair, activeSendFeePreview])
 
   const activePlannedNotes =
     tab === 'send' ? plannedSendNotes : tab === 'withdraw' ? plannedWithdrawNotes : tab === 'swap' ? plannedSwapNotes : null
@@ -6597,6 +7056,17 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                   <RefreshCw size={12} className={syncing ? 'spin' : ''} />
                   {syncing ? 'Syncing…' : 'Sync RPC'}
                 </button>
+                <button
+                  type="button"
+                  className="lv-mini-btn"
+                  disabled={busy || connecting}
+                  onClick={() => {
+                    resetTransientActionState()
+                    lockWalletVaultState('Vault locked and secret keys scrubbed from memory.')
+                  }}
+                >
+                  <Lock size={12} /> Lock
+                </button>
               </div>
             </div>
 
@@ -6650,9 +7120,14 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                               onClick={() => {
                                 maxSendSeqRef.current += 1
                                 maxWithdrawSeqRef.current += 1
+                                maxSwapSeqRef.current += 1
                                 setQuotingMaxSend(false)
                                 setQuotingMaxWithdraw(false)
+                                setQuotingMaxSwap(false)
                                 lastQuotedMaxWithdrawRef.current = null
+                                setSendFeePreview(null)
+                                setWithdrawFeePreview(null)
+                                setMergeFeeApproval(null)
                                 setSelectedMintStr(m)
                                 setManualNoteKey('')
                                 if (m === swapOutMint) {
@@ -6741,9 +7216,14 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                       onChange={(e) => {
                         maxSendSeqRef.current += 1
                         maxWithdrawSeqRef.current += 1
+                        maxSwapSeqRef.current += 1
                         setQuotingMaxSend(false)
                         setQuotingMaxWithdraw(false)
+                        setQuotingMaxSwap(false)
                         lastQuotedMaxWithdrawRef.current = null
+                        setSendFeePreview(null)
+                        setWithdrawFeePreview(null)
+                        setMergeFeeApproval(null)
                         setUseRelayer(e.target.checked)
                       }}
                     />
@@ -6774,10 +7254,15 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                         if (isAllowedRelayUrl(trimmedRelay)) {
                           maxSendSeqRef.current += 1
                           maxWithdrawSeqRef.current += 1
+                          maxSwapSeqRef.current += 1
                           setQuotingMaxSend(false)
                           setQuotingMaxWithdraw(false)
+                          setQuotingMaxSwap(false)
                           lastQuotedMaxWithdrawRef.current = null
                           relayInfoCacheRef.current = null
+                          setSendFeePreview(null)
+                          setWithdrawFeePreview(null)
+                          setMergeFeeApproval(null)
                           setRelayDraft(trimmedRelay)
                           setRelayUrl(trimmedRelay)
                           window.localStorage.setItem(RELAY_STORAGE_KEY, trimmedRelay)
@@ -6979,9 +7464,14 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                         const nextMint = e.target.value
                         maxSendSeqRef.current += 1
                         maxWithdrawSeqRef.current += 1
+                        maxSwapSeqRef.current += 1
                         setQuotingMaxSend(false)
                         setQuotingMaxWithdraw(false)
+                        setQuotingMaxSwap(false)
                         lastQuotedMaxWithdrawRef.current = null
+                        setSendFeePreview(null)
+                        setWithdrawFeePreview(null)
+                        setMergeFeeApproval(null)
                         setSelectedMintStr(nextMint)
                         setManualNoteKey('')
                         setSwapEscrowShard(pickRandomEscrowShard(NUM_ESCROW_SHARDS))
@@ -7033,7 +7523,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                     <p className="lv-quote-loading mono">
                       {activePlannedNotes.every((n) => isNoteEpochSettled(n, stableLaneCounts))
                         ? 'Witness root: stable epoch ring (ROOT_RING_EPOCH · full anonymity window)'
-                        : 'Witness root: fast slot ring (ROOT_RING_SLOT · includes a recent deposit; epoch ring activates in ~10s)'}
+                        : 'Witness root: fast slot ring (ROOT_RING_SLOT · includes a recent deposit; epoch ring activates in ~7s / 32 Alpenglow slots)'}
                     </p>
                   )}
 
@@ -7100,16 +7590,16 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                           placeholder="0.01"
                         />
                       </div>
-                      {useRelayer && sendFeePreview && (
+                      {activeSendFeePreview && (
                         <div className="lv-quote-card">
                           <div className="lv-quote-head">
                             <span>
                               Relayer fee ·{' '}
-                              {sendFeePreview.billingMode === 'self_paying' ? 'Self-paying' : 'Sponsored'}
+                              {activeSendFeePreview.billingMode === 'self_paying' ? 'Self-paying' : 'Sponsored'}
                             </span>
                           </div>
                           <p className="lv-quote-loading mono">
-                            Flat fee: {formatUnits(sendFeePreview.relayerFee, activeMintDecimals)}{' '}
+                            Flat fee: {formatUnits(activeSendFeePreview.relayerFee, activeMintDecimals)}{' '}
                             {activeMintMeta.symbol} · private amount never sent to relayer
                           </p>
                         </div>
@@ -7199,11 +7689,12 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                             <button
                               type="button"
                               className="lv-inline-link mono"
-                              onClick={() =>
-                                setSwapAmount(formatUnitsExact(maxSpendableNotePair, activeMintDecimals))
-                              }
+                              disabled={quotingMaxSwap}
+                              onClick={() => void handleClickMaxSwap()}
                             >
-                              Max ({formatUnits(maxSpendableNotePair, activeMintDecimals)})
+                              {quotingMaxSwap
+                                ? 'Quoting max…'
+                                : `Max (${formatUnits(maxSpendableNotePair, activeMintDecimals)})`}
                             </button>
                           )}
                         </div>
@@ -7213,6 +7704,8 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                           className="lv-input lv-amount-big mono"
                           value={swapAmount}
                           onChange={(e) => {
+                            maxSwapSeqRef.current += 1
+                            setQuotingMaxSwap(false)
                             const next = e.target.value
                             setSwapAmount(next)
                             if (!next.trim()) {
@@ -7237,34 +7730,68 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                             const parsedOut = parseBigIntSafe(swapQuoteOut)!
                             const safeSlip = clampSlippageBps(swapSlippageBps)
                             const minGuaranteedGross = (parsedOut * BigInt(10_000 - safeSlip)) / 10_000n
+                            const matchingSwapFee =
+                              useRelayer && swapFeePreview && swapFeePreview.quoteKey === currentSwapQuoteKey
+                                ? swapFeePreview
+                                : null
+                            const outputFeeDeduction =
+                              matchingSwapFee && swapFeeOnOutput ? matchingSwapFee.relayerFee : 0n
+                            const minAfterRelayerFee =
+                              minGuaranteedGross > outputFeeDeduction
+                                ? minGuaranteedGross - outputFeeDeduction
+                                : 0n
+                            const activeOutputTransferFee =
+                              swapOutMeta.tokenProgram === TOKEN_2022_PROGRAM_ID
+                                ? (swapQuoteMintMeta?.outputTransferFee ?? null)
+                                : null
                             const minGuaranteedNet = computeToken2022NetAmount(
-                              minGuaranteedGross,
-                              swapQuoteMintMeta?.outputTransferFee ?? null,
+                              minAfterRelayerFee,
+                              activeOutputTransferFee,
                             )
                             return (
-                              <div className="lv-quote-pair">
-                                <div>
-                                  <span>Estimated shielded output</span>
-                                  <span className="lv-quote-val is-pine mono">
-                                    {formatUnits(parsedOut, swapOutMeta.decimals)} {swapOutMeta.symbol}
-                                  </span>
+                              <>
+                                <div className="lv-quote-pair">
+                                  <div>
+                                    <span>Estimated shielded output</span>
+                                    <span className="lv-quote-val is-pine mono">
+                                      {formatUnits(parsedOut, swapOutMeta.decimals)} {swapOutMeta.symbol}
+                                    </span>
+                                  </div>
+                                  <div>
+                                    <span>
+                                      Minimum guaranteed ({(safeSlip / 100).toFixed(2)}% max slippage
+                                      {outputFeeDeduction > 0n ? ' · net of relay fee' : ''}
+                                      {activeOutputTransferFee && activeOutputTransferFee.bps > 0n
+                                        ? ` · ${(Number(activeOutputTransferFee.bps) / 100).toFixed(2)}% T22 fee`
+                                        : ''}
+                                      )
+                                    </span>
+                                    <span className="lv-quote-val mono">
+                                      {formatUnits(minGuaranteedNet, swapOutMeta.decimals)} {swapOutMeta.symbol}
+                                    </span>
+                                  </div>
                                 </div>
-                                <div>
-                                  <span>Minimum guaranteed ({(safeSlip / 100).toFixed(2)}% max slippage)</span>
-                                  <span className="lv-quote-val mono">
-                                    {formatUnits(minGuaranteedNet, swapOutMeta.decimals)} {swapOutMeta.symbol}
-                                  </span>
-                                </div>
-                              </div>
+                                {useRelayer && (
+                                  <p className="lv-quote-loading mono">
+                                    {matchingSwapFee
+                                      ? matchingSwapFee.relayerFee > 0n
+                                        ? `Relayer fee (${swapFeeOnOutput ? 'deducted from output' : 'deducted from input'}): ${formatUnits(matchingSwapFee.relayerFee, matchingSwapFee.feeDecimals)} ${swapFeeOnOutput ? swapOutMeta.symbol : activeMintMeta.symbol}`
+                                        : 'Relayer fee: 0 (sponsored micro-swap)'
+                                      : 'Relayer fee preview unavailable; submit will require explicit confirmation if non-zero.'}
+                                  </p>
+                                )}
+                              </>
                             )
                           })()
                         ) : (
                           <p className="lv-quote-loading">
                             {cluster !== 'mainnet'
                               ? 'Live DEX swap quotes are available on Mainnet only.'
-                              : swapQuoteLoading
-                                ? 'Fetching live PDA-safe route…'
-                                : 'Enter an amount to fetch a live PDA-safe route.'}
+                              : !slippageDraftSynced
+                                ? 'Enter a valid slippage tolerance (10 to 1500 bps) to quote.'
+                                : swapQuoteLoading
+                                  ? 'Fetching live PDA-safe route…'
+                                  : 'Enter an amount to fetch a live PDA-safe route.'}
                           </p>
                         )}
                         {swapQuoteMatches &&
@@ -7342,6 +7869,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                             maxWithdrawSeqRef.current += 1
                             setQuotingMaxWithdraw(false)
                             lastQuotedMaxWithdrawRef.current = null
+                            setWithdrawFeePreview(null)
                             setWithdrawAmount(e.target.value)
                           }}
                           placeholder="0.01"
@@ -7357,6 +7885,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                                 maxWithdrawSeqRef.current += 1
                                 setQuotingMaxWithdraw(false)
                                 lastQuotedMaxWithdrawRef.current = null
+                                setWithdrawFeePreview(null)
                                 setRecipientNeedsAta(e.target.checked)
                               }}
                             />
@@ -7364,24 +7893,24 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                               Create recipient token account if missing (includes ATA rent in relayer fee; zero web-host recipient lookup)
                             </span>
                           </label>
-                          {recipientNeedsAta && withdrawFeePreview?.billingMode === 'sponsored' && (
+                          {recipientNeedsAta && activeWithdrawFeePreview?.billingMode === 'sponsored' && (
                             <p className="lv-quote-loading">
                               Sponsored relays cannot create a new recipient token account; uncheck if the recipient already has an ATA to unlock self-paying settlement, or switch to Direct Self-Pay.
                             </p>
                           )}
                         </>
                       )}
-                      {useRelayer && withdrawFeePreview && (
+                      {activeWithdrawFeePreview && (
                         <div className="lv-quote-card">
                           <div className="lv-quote-head">
                             <span>
                               Relayer fee ·{' '}
-                              {withdrawFeePreview.billingMode === 'self_paying' ? 'Self-paying' : 'Sponsored'}
+                              {activeWithdrawFeePreview.billingMode === 'self_paying' ? 'Self-paying' : 'Sponsored'}
                             </span>
                           </div>
                           <p className="lv-quote-loading mono">
-                            Fee: {formatUnits(withdrawFeePreview.relayerFee, activeMintDecimals)}{' '}
-                            {activeMintMeta.symbol} · {withdrawFeePreview.reason}
+                            Fee: {formatUnits(activeWithdrawFeePreview.relayerFee, activeMintDecimals)}{' '}
+                            {activeMintMeta.symbol} · {activeWithdrawFeePreview.reason}
                           </p>
                         </div>
                       )}
@@ -7446,6 +7975,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                               maxWithdrawSeqRef.current += 1
                               setQuotingMaxWithdraw(false)
                               lastQuotedMaxWithdrawRef.current = null
+                              setWithdrawFeePreview(null)
                               setUnwrapWsol(e.target.checked)
                             }}
                           />
@@ -7459,21 +7989,38 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                       {tab === 'swap' && (
                         <>
                           <div className="lv-field-block">
-                            <label className="lv-label">Slippage tolerance (bps)</label>
+                            <label className="lv-label">Slippage tolerance (bps · 10..1500)</label>
                             <input
-                              type="number"
+                              type="text"
+                              inputMode="numeric"
                               className="lv-input mono"
-                              value={swapSlippageBps}
-                              min={10}
-                              max={1500}
-                              onChange={(e) => setSwapSlippageBps(clampSlippageBps(Number(e.target.value)))}
+                              value={swapSlippageInput}
+                              onChange={(e) => {
+                                const raw = e.target.value.replace(/[^\d]/g, '').slice(0, 4)
+                                setSwapSlippageInput(raw)
+                                if (raw.length > 0) {
+                                  const n = Number(raw)
+                                  if (n >= 10 && n <= 1500) {
+                                    setSwapSlippageBps(n)
+                                  }
+                                }
+                              }}
+                              onBlur={() => {
+                                const clamped = clampSlippageBps(Number(swapSlippageInput || swapSlippageBps))
+                                setSwapSlippageBps(clamped)
+                                setSwapSlippageInput(String(clamped))
+                              }}
                             />
                           </div>
                           <label className="lv-checkbox-card">
                             <input
                               type="checkbox"
                               checked={swapFeeOnOutput}
-                              onChange={(e) => setSwapFeeOnOutput(e.target.checked)}
+                              onChange={(e) => {
+                                maxSwapSeqRef.current += 1
+                                setQuotingMaxSwap(false)
+                                setSwapFeeOnOutput(e.target.checked)
+                              }}
                             />
                             <div>
                               <span className="lv-checkbox-title">Pay relayer from swap output (EXEC_FLAG_FEE_ON_OUTPUT)</span>
@@ -7493,9 +8040,12 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                               onChange={(e) => {
                                 maxSendSeqRef.current += 1
                                 maxWithdrawSeqRef.current += 1
+                                maxSwapSeqRef.current += 1
                                 setQuotingMaxSend(false)
                                 setQuotingMaxWithdraw(false)
+                                setQuotingMaxSwap(false)
                                 lastQuotedMaxWithdrawRef.current = null
+                                setMergeFeeApproval(null)
                                 setManualNoteKey(e.target.value)
                                 setSwapEscrowShard(pickRandomEscrowShard(NUM_ESCROW_SHARDS))
                               }}
@@ -7544,9 +8094,13 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                               onChange={(e) => {
                                 maxSendSeqRef.current += 1
                                 maxWithdrawSeqRef.current += 1
+                                maxSwapSeqRef.current += 1
                                 setQuotingMaxSend(false)
                                 setQuotingMaxWithdraw(false)
+                                setQuotingMaxSwap(false)
                                 lastQuotedMaxWithdrawRef.current = null
+                                setWithdrawFeePreview(null)
+                                setMergeFeeApproval(null)
                                 setEconomyMode(e.target.checked)
                               }}
                             />
@@ -7583,7 +8137,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                       </button>
                     </div>
                     <p className="lv-receipt-copy">
-                      Proves one note&apos;s mint, amount, and Poseidon commitment directly against its live on-chain <code>SubtreePage</code> leaf without revealing your viewing key, spend key, or any other note.
+                      Proves one note&apos;s commitment preimage opening (mint, amount, and Poseidon commitment) directly against its live on-chain <code>SubtreePage</code> leaf without revealing your viewing key, spend key, or any other note. Note: proves commitment opening only, not exclusive current ownership or unspent status (the sender knows the same opening).
                     </p>
                     {unspentNotes.length > 0 && (
                       <select
@@ -7697,6 +8251,33 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                     <p>
                       Export or restore your Audren master seed with its recorded birthday slot (#{vaultBirthdaySlot.toString()}). Local IndexedDB cache can also be cleared anytime.
                     </p>
+                    {seedBytes && (unlockSource === 'local' || unlockSource === 'backup') && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', marginBottom: '10px' }}>
+                        <div className="lv-backup-row">
+                          <button
+                            type="button"
+                            className="lv-mini-btn"
+                            onClick={() => setShowBackupRawSeed((v) => !v)}
+                          >
+                            {showBackupRawSeed ? <EyeOff size={13} /> : <Eye size={13} />}
+                            {showBackupRawSeed ? 'Hide 64-hex seed' : 'Reveal 64-hex recovery seed'}
+                          </button>
+                          <button
+                            type="button"
+                            className="lv-mini-btn"
+                            onClick={() => copyText('backupRawSeed', toHex(seedBytes))}
+                          >
+                            {copiedField === 'backupRawSeed' ? <Check size={13} /> : <Copy size={13} />}
+                            {copiedField === 'backupRawSeed' ? 'Seed copied' : 'Copy 64-hex seed'}
+                          </button>
+                        </div>
+                        {showBackupRawSeed && (
+                          <code className="mono" style={{ wordBreak: 'break-all', fontSize: '13px' }}>
+                            {toHex(seedBytes)}
+                          </code>
+                        )}
+                      </div>
+                    )}
                     <div className="lv-backup-row">
                       <input
                         type="password"
@@ -7719,7 +8300,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                       <button
                         type="button"
                         className="lv-mini-btn"
-                        disabled={busy || connecting}
+                        disabled={busy || connecting || backupPassphrase.length < 8}
                         onClick={() => fileInputRef.current?.click()}
                       >
                         <Upload size={13} /> Restore

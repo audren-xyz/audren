@@ -89,11 +89,18 @@ function lamportsToGrossTokenUnits(params: {
     return null
   }
   const scale = Math.pow(10, Math.max(0, decimals))
+  if (!Number.isFinite(scale) || scale <= 0) return null
   const neededUi = ((Number(requiredLamports) / 1e9) * solPriceUsd) / tokenPriceUsd
-  if (!Number.isFinite(neededUi) || neededUi <= 0) return null
-  let netUnits = BigInt(Math.max(1, Math.ceil(neededUi * scale)))
-  const valuedLamports = (u: bigint) =>
-    BigInt(Math.max(0, Math.floor((((Number(u) / scale) * tokenPriceUsd) / solPriceUsd) * 1e9)))
+  const scaledUnits = neededUi * scale
+  if (!Number.isFinite(scaledUnits) || scaledUnits <= 0 || scaledUnits > Number.MAX_SAFE_INTEGER) {
+    return null
+  }
+  let netUnits = BigInt(Math.max(1, Math.ceil(scaledUnits)))
+  const valuedLamports = (u: bigint) => {
+    const lamportsFloat = (((Number(u) / scale) * tokenPriceUsd) / solPriceUsd) * 1e9
+    if (!Number.isFinite(lamportsFloat) || lamportsFloat <= 0) return 0n
+    return BigInt(Math.floor(lamportsFloat))
+  }
   if (valuedLamports(netUnits) < requiredLamports) {
     netUnits += 1n
   }
@@ -101,12 +108,13 @@ function lamportsToGrossTokenUnits(params: {
 }
 
 interface CachedPrice {
-  usd: number
+  usd: number | null
   fetchedAt: number
 }
 
 const PRICE_CACHE = new Map<string, CachedPrice>()
 const PRICE_TTL_MS = 60_000
+const NEGATIVE_PRICE_TTL_MS = 15_000
 export const PRICE_CACHE_MAX_ENTRIES = 512
 
 function setBoundedPriceCache(key: string, entry: CachedPrice, now: number): void {
@@ -115,7 +123,8 @@ function setBoundedPriceCache(key: string, entry: CachedPrice, now: number): voi
   }
   if (PRICE_CACHE.size >= PRICE_CACHE_MAX_ENTRIES) {
     for (const [k, v] of PRICE_CACHE) {
-      if (now - v.fetchedAt >= PRICE_TTL_MS) {
+      const ttl = v.usd === null ? NEGATIVE_PRICE_TTL_MS : PRICE_TTL_MS
+      if (now - v.fetchedAt >= ttl) {
         PRICE_CACHE.delete(k)
       }
     }
@@ -150,8 +159,11 @@ export async function fetchMintPricesUsd(
 
   for (const m of mints) {
     const cached = PRICE_CACHE.get(m)
-    if (cached && now - cached.fetchedAt < PRICE_TTL_MS) {
-      out[m] = cached.usd
+    const ttl = cached?.usd === null ? NEGATIVE_PRICE_TTL_MS : PRICE_TTL_MS
+    if (cached && now - cached.fetchedAt < ttl) {
+      if (cached.usd !== null) {
+        out[m] = cached.usd
+      }
     } else {
       if (cached) PRICE_CACHE.delete(m)
       if (!missing.includes(m)) {
@@ -189,6 +201,8 @@ export async function fetchMintPricesUsd(
           if (Number.isFinite(val) && val > 0) {
             out[m] = val
             setBoundedPriceCache(m, { usd: val, fetchedAt: now }, now)
+          } else {
+            setBoundedPriceCache(m, { usd: null, fetchedAt: now }, now)
           }
         }
       }

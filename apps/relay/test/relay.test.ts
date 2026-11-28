@@ -7909,16 +7909,16 @@ test('R3-R1: pre-funded System-owned ATA griefing is detected as missing in /v1/
   )
 })
 
-test('R3-R2: openPageLock uses 45s TTL and guards NaN/Infinity TTL inputs safely', async () => {
+test('R3-R2: openPageLock uses 60s TTL and guards NaN/Infinity TTL inputs safely', async () => {
   const guardMod = await import('../src/policy/guard-do')
   const { RelayGuard, OPEN_PAGE_LOCK_TTL_MS } = guardMod
-  assert.equal(OPEN_PAGE_LOCK_TTL_MS, 45_000)
+  assert.equal(OPEN_PAGE_LOCK_TTL_MS, 60_000)
 
   const harness = createSqliteDoHarness()
   const guardDo = new RelayGuard(harness.ctx, {} as Env)
   await harness.ready()
 
-  // 1. Default openPageLock TTL is 45,000 ms (outlasting worst-case 25.2s+ waitForConfirmation)
+  // 1. Default openPageLock TTL is 60,000 ms (outlasting worst-case 15s send + 31s waitForConfirmation)
   const t0 = Date.now()
   const defaultAcq = await guardDo.acquireOpenPageLock({
     cluster: 'mainnet',
@@ -7930,7 +7930,7 @@ test('R3-R2: openPageLock uses 45s TTL and guards NaN/Infinity TTL inputs safely
   const defaultRow = harness.db
     .prepare('SELECT expires_at FROM open_page_locks WHERE lane_key = ?')
     .get('mainnet:0:1') as { expires_at: number }
-  assert.ok(defaultRow.expires_at - t0 >= 44_000 && defaultRow.expires_at - t0 <= 46_000)
+  assert.ok(defaultRow.expires_at - t0 >= 59_000 && defaultRow.expires_at - t0 <= 61_000)
   await guardDo.releaseOpenPageLock({
     cluster: 'mainnet',
     poolId: 0,
@@ -7938,7 +7938,7 @@ test('R3-R2: openPageLock uses 45s TTL and guards NaN/Infinity TTL inputs safely
     leaseId: 'default-ttl-lease',
   })
 
-  // 2. Non-finite ttlMs (NaN / Infinity) on acquireOpenPageLock falls back cleanly to 45_000 ms (no SQLite NOT NULL failure)
+  // 2. Non-finite ttlMs (NaN / Infinity) on acquireOpenPageLock falls back cleanly to 60_000 ms (no SQLite NOT NULL failure)
   for (const badTtl of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
     const before = Date.now()
     const acq = await guardDo.acquireOpenPageLock({
@@ -7953,7 +7953,7 @@ test('R3-R2: openPageLock uses 45s TTL and guards NaN/Infinity TTL inputs safely
       .prepare('SELECT expires_at FROM open_page_locks WHERE lane_key = ?')
       .get('mainnet:0:2') as { expires_at: number }
     assert.ok(Number.isFinite(row.expires_at))
-    assert.ok(row.expires_at - before >= 44_000 && row.expires_at - before <= 46_000)
+    assert.ok(row.expires_at - before >= 59_000 && row.expires_at - before <= 61_000)
     // Non-finite graceTtlMs (NaN / Infinity) MUST cleanly delete the lock rather than writing NaN or bogus grace!
     await guardDo.releaseOpenPageLock({
       cluster: 'mainnet',
@@ -7968,7 +7968,7 @@ test('R3-R2: openPageLock uses 45s TTL and guards NaN/Infinity TTL inputs safely
     assert.equal(deleted, undefined)
   }
 
-  // 3. Verify `handleRelaySubmit` passes `ttlMs: 45_000` to `acquireOpenPageLock`
+  // 3. Verify `handleRelaySubmit` passes `ttlMs: 60_000` (`OPEN_PAGE_LOCK_TTL_MS`) on acquire & pre-broadcast renew
   const worker = await getWorker()
   const mockGuard = createMockGuard()
   const poolPda = derivePoolPdaSync(0).address
@@ -8071,8 +8071,10 @@ test('R3-R2: openPageLock uses 45s TTL and guards NaN/Infinity TTL inputs safely
         env,
       )
       assert.equal(res.status, 200)
-      assert.equal(mockGuard.openPageAcquireCalls.length, 1)
-      assert.equal(mockGuard.openPageAcquireCalls[0]?.ttlMs, 45_000)
+      assert.equal(mockGuard.openPageAcquireCalls.length, 2)
+      assert.equal(mockGuard.openPageAcquireCalls[0]?.ttlMs, 60_000)
+      assert.equal(mockGuard.openPageAcquireCalls[1]?.ttlMs, 60_000)
+      assert.equal(mockGuard.openPageAcquireCalls[0]?.leaseId, mockGuard.openPageAcquireCalls[1]?.leaseId)
     },
   )
 })
@@ -18366,5 +18368,345 @@ test('Round-1 review fixes: exact OpenPage deficit tightening, multi-pass setupA
     )
     const body = (await res.json()) as { code?: string }
     assert.equal(body.code, 'FEE_REQUIRED')
+  }
+})
+
+test('Fresh-eyes hardening: DO lockOwner isolation, pending-broadcast TTL extension, cluster-scoped reconcile, processed-status guard, Token-2022 InterestBearing, and malformed aggregator payloads', async () => {
+  const RelayGuard = await getRelayGuardClass()
+  const harness = createSqliteDoHarness()
+  const guard = new RelayGuard(harness.ctx, {} as Env)
+  await harness.ready()
+
+  const nfHex = 'aa'.repeat(32)
+  const limits = loadPolicyConfig({} as Env)
+
+  // 1. Relay-M1: release() with wrong lockOwner MUST NOT delete another live request's inflight_nullifiers lock
+  const beginA = await guard.begin({
+    clientIp: '198.51.100.10',
+    cluster: 'mainnet',
+    nullifiers: [nfHex],
+    limits,
+  })
+  assert.equal(beginA.allowed, true)
+  assert.ok(beginA.lockOwner, 'begin() MUST return a lockOwner token')
+
+  await guard.release({
+    ipHash: beginA.ipHash ?? 'dummy',
+    cluster: 'mainnet',
+    nullifiers: [nfHex],
+    lockOwner: 'owner-B-wrong',
+    recordFailure: false,
+  })
+  // Duplicate submission MUST still be blocked with 409 because owner-A still holds the lock!
+  const dupAttempt = await guard.begin({
+    clientIp: '198.51.100.11',
+    cluster: 'mainnet',
+    nullifiers: [nfHex],
+    limits,
+  })
+  assert.equal(dupAttempt.allowed, false)
+  assert.equal(dupAttempt.status, 409)
+  assert.equal(dupAttempt.code, 'DUPLICATE_NULLIFIER')
+
+  // 2. Relay-M2: recordPendingBroadcast extends inflight_nullifiers TTL to ~90s only for matching lockOwner
+  const beforeRow = harness.db
+    .prepare('SELECT expires_at FROM inflight_nullifiers WHERE nullifier = ?')
+    .get(nfHex) as { expires_at: number }
+  await guard.recordPendingBroadcast({
+    signature: 'sig-devnet-pending-1',
+    cluster: 'devnet',
+    payerPubkey: base58Encode(new Uint8Array(32).fill(0x31)),
+    ipHash: beginA.ipHash ?? 'dummy',
+    opKind: 'transfer',
+    selfPaying: false,
+    sponsoredLamports: 1_500_000,
+    burnedFeeLamports: 10_000,
+    lastValidBlockHeight: 999_999_999,
+    nullifiers: [nfHex],
+    lockOwner: beginA.lockOwner,
+  })
+  const afterRow = harness.db
+    .prepare('SELECT expires_at FROM inflight_nullifiers WHERE nullifier = ?')
+    .get(nfHex) as { expires_at: number }
+  assert.ok(
+    afterRow.expires_at >= beforeRow.expires_at + 40_000,
+    `Expected recordPendingBroadcast to extend inflight_nullifiers TTL to ~90s (before=${beforeRow.expires_at}, after=${afterRow.expires_at})`,
+  )
+
+  // Release with matching lockOwner cleans up cleanly
+  await guard.release({
+    ipHash: beginA.ipHash ?? 'dummy',
+    cluster: 'mainnet',
+    nullifiers: [nfHex],
+    lockOwner: beginA.lockOwner,
+    recordFailure: false,
+  })
+  const afterRelease = harness.db
+    .prepare('SELECT nullifier FROM inflight_nullifiers WHERE nullifier = ?')
+    .all(nfHex)
+  assert.equal(afterRelease.length, 0)
+
+  // 3. Relay-M4 (cluster starvation): 70 mainnet pending broadcasts MUST NOT starve listPendingBroadcasts('devnet')
+  for (let i = 0; i < 70; i++) {
+    await guard.recordPendingBroadcast({
+      signature: `sig-mainnet-pad-${i}`,
+      cluster: 'mainnet',
+      payerPubkey: base58Encode(new Uint8Array(32).fill(0x32)),
+      ipHash: 'pad-ip',
+      opKind: 'transfer',
+      selfPaying: true,
+      sponsoredLamports: 0,
+      burnedFeeLamports: 10_000,
+      lastValidBlockHeight: 999_999_999,
+    })
+  }
+  const devnetPending = await guard.listPendingBroadcasts('devnet')
+  assert.equal(devnetPending.length, 1)
+  assert.equal(devnetPending[0]!.signature, 'sig-devnet-pending-1')
+
+  // 4. Relay-M4 (premature 'processed' settlement): reconcile MUST keep 'processed' tx pending, then settle on 'confirmed'
+  const worker = await getWorker()
+  const guardNamespace = {
+    idFromName: () => 'global',
+    get: () => guard,
+  } as unknown as DurableObjectNamespace
+  const relayerSecret = new Uint8Array(32).fill(0x55)
+
+  for (const statusPhase of ['processed', 'confirmed'] as const) {
+    const res = await withMockFetch(
+      async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { method: string; params: unknown[] }
+        if (body.method === 'getBlockHeight') {
+          return Response.json({ jsonrpc: '2.0', id: 1, result: 1_000 })
+        }
+        if (body.method === 'getSignatureStatuses') {
+          const sigs = body.params[0] as string[]
+          return Response.json({
+            jsonrpc: '2.0',
+            id: 1,
+            result: {
+              value: sigs.map(() => ({
+                err: null,
+                confirmationStatus: statusPhase,
+              })),
+            },
+          })
+        }
+        if (body.method === 'getBalance') {
+          return Response.json({ jsonrpc: '2.0', id: 1, result: { value: 5_000_000_000 } })
+        }
+        return Response.json({ jsonrpc: '2.0', id: 1, result: null })
+      },
+      () =>
+        worker.fetch(
+          new Request('https://relay.audren.xyz/v1/admin/refill', {
+            method: 'POST',
+            headers: { 'x-admin-token': 'test-admin-secret-token' },
+          }),
+          {
+            RELAY_GUARD: guardNamespace,
+            RELAY_ADMIN_TOKEN: 'test-admin-secret-token',
+            DEVNET_RPC_URL: 'https://mock-rpc.local/devnet-reconcile',
+            DEVNET_RELAYER_SECRET_B64: toBase64(relayerSecret),
+            AUTO_REFILL_ENABLED: 'false',
+          } as Env,
+        ),
+    )
+    assert.equal(res.status, 200)
+    const remaining = await guard.listPendingBroadcasts('devnet')
+    if (statusPhase === 'processed') {
+      assert.equal(
+        remaining.length,
+        1,
+        'Reconciler MUST NOT settle a pending broadcast while confirmationStatus is only processed',
+      )
+    } else {
+      assert.equal(
+        remaining.length,
+        0,
+        'Reconciler MUST settle a pending broadcast once confirmationStatus reaches confirmed',
+      )
+    }
+  }
+
+  // 5. Relay-L1: parseMintSafetyInfo MUST reject Token-2022 InterestBearingConfig (TLV type 10)
+  {
+    const mintData = new Uint8Array(170)
+    mintData[44] = 9 // decimals
+    mintData[45] = 1 // is_initialized
+    mintData[165] = 1 // AccountType::Mint
+    // TLV entry: type = 10 (InterestBearingConfig), len = 0
+    mintData[166] = 10
+    mintData[167] = 0
+    mintData[168] = 0
+    mintData[169] = 0
+    const fakeMint = base58Encode(new Uint8Array(32).fill(0x77))
+    const safety = parseMintSafetyInfo(fakeMint, TOKEN_2022_PROGRAM_ID, mintData)
+    assert.equal(safety.safeForSelfPay, false)
+    assert.equal(safety.hasUnsafeToken2022Ext, true)
+  }
+
+  // 6. Relay-M6 + R1-Relay-M2: OKX & Titan swapInstructions MUST cleanly reject malformed quoteResponse & element types
+  const dummyEscrow = base58Encode(new Uint8Array(32).fill(0x41))
+  await assert.rejects(
+    () =>
+      okxAdapter.swapInstructions({} as Env, {
+        quoteResponse: { notValid: true },
+        escrowPubkey: dummyEscrow,
+      }),
+    /OKX quoteResponse missing instructionLists array/,
+  )
+  await assert.rejects(
+    () =>
+      titanAdapter.swapInstructions({} as Env, {
+        quoteResponse: { notValid: true },
+        escrowPubkey: dummyEscrow,
+      }),
+    /Titan quoteResponse missing route\.instructions array/,
+  )
+  await assert.rejects(
+    () =>
+      titanAdapter.swapInstructions({} as Env, {
+        quoteResponse: {
+          route: {
+            instructions: [
+              null,
+              { programId: 123, data: {}, accounts: [{ pubkey: dummyEscrow }] },
+              { p: 'Prog', d: 'AA==', a: [null] },
+            ],
+          },
+        },
+        escrowPubkey: dummyEscrow,
+      }),
+    /Titan route did not expose a single escrow-signed swapInstruction/,
+  )
+
+  // 7. R1-Relay-H1: authorizeSpend rejects contested lockOwner (409) and refreshes TTL to 60s;
+  //    recordPendingBroadcast re-inserts pruned nullifier rows cleanly
+  {
+    const nfToctou = 'bb'.repeat(32)
+    const b1 = await guard.begin({
+      clientIp: '198.51.100.20',
+      cluster: 'mainnet',
+      nullifiers: [nfToctou],
+      limits,
+    })
+    assert.equal(b1.allowed, true)
+    // Stale owner attempting authorizeSpend while b1 owns nfToctou MUST get 409 DUPLICATE_NULLIFIER
+    const authContested = await guard.authorizeSpend({
+      ipHash: b1.ipHash ?? 'ip1',
+      cluster: 'mainnet',
+      opKind: 'transfer',
+      nullifiers: [nfToctou],
+      lockOwner: 'stale-owner-token',
+      sponsoredLamports: 0,
+      selfPaying: true,
+      limits,
+    })
+    assert.equal(authContested.allowed, false)
+    assert.equal(authContested.status, 409)
+    assert.equal(authContested.code, 'DUPLICATE_NULLIFIER')
+
+    // Real owner b1 succeeds and extends inflight_nullifiers TTL to ~60s
+    const beforeAuth = harness.db
+      .prepare('SELECT expires_at FROM inflight_nullifiers WHERE nullifier = ?')
+      .get(nfToctou) as { expires_at: number }
+    const authOk = await guard.authorizeSpend({
+      ipHash: b1.ipHash ?? 'ip1',
+      cluster: 'mainnet',
+      opKind: 'transfer',
+      nullifiers: [nfToctou],
+      lockOwner: b1.lockOwner,
+      sponsoredLamports: 0,
+      selfPaying: true,
+      limits,
+    })
+    assert.equal(authOk.allowed, true)
+    const afterAuth = harness.db
+      .prepare('SELECT expires_at FROM inflight_nullifiers WHERE nullifier = ?')
+      .get(nfToctou) as { expires_at: number }
+    assert.ok(
+      afterAuth.expires_at >= beforeAuth.expires_at + 10_000,
+      'authorizeSpend MUST extend inflight_nullifiers TTL to 60s',
+    )
+
+    // Simulate prune deleting inflight_nullifiers before recordPendingBroadcast -> MUST re-insert
+    harness.db.prepare('DELETE FROM inflight_nullifiers WHERE nullifier = ?').run(nfToctou)
+    await guard.recordPendingBroadcast({
+      signature: 'sig-reinsert-nf-1',
+      cluster: 'devnet',
+      payerPubkey: base58Encode(new Uint8Array(32).fill(0x33)),
+      ipHash: b1.ipHash ?? 'ip1',
+      opKind: 'transfer',
+      selfPaying: true,
+      sponsoredLamports: 0,
+      burnedFeeLamports: 10_000,
+      lastValidBlockHeight: 999_999_999,
+      nullifiers: [nfToctou],
+      lockOwner: b1.lockOwner,
+    })
+    const reinserted = harness.db
+      .prepare('SELECT owner_token, expires_at FROM inflight_nullifiers WHERE nullifier = ?')
+      .get(nfToctou) as { owner_token: string; expires_at: number } | undefined
+    assert.equal(reinserted?.owner_token, b1.lockOwner)
+    assert.ok((reinserted?.expires_at ?? 0) > Date.now() + 60_000)
+  }
+
+  // 8. R1-Relay-M1: reconciler MUST NOT prematurely expire a live 'processed' tx past lastValidBlockHeight
+  //    or commit revert-burn for an unconfirmed 'processed' error
+  {
+    const harness2 = createSqliteDoHarness()
+    const guard2 = new RelayGuard(harness2.ctx, {} as Env)
+    await harness2.ready()
+    const guardNs2 = { idFromName: () => 'global', get: () => guard2 } as unknown as DurableObjectNamespace
+    await guard2.recordPendingBroadcast({
+      signature: 'sig-processed-edge-1',
+      cluster: 'devnet',
+      payerPubkey: base58Encode(new Uint8Array(32).fill(0x34)),
+      ipHash: 'ip-edge',
+      opKind: 'transfer',
+      selfPaying: false,
+      sponsoredLamports: 1_500_000,
+      burnedFeeLamports: 10_000,
+      lastValidBlockHeight: 500, // lower than blockHeight=600 returned by mock RPC!
+    })
+    const resProcErr = await withMockFetch(
+      async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { method: string; params: unknown[] }
+        if (body.method === 'getBlockHeight') {
+          return Response.json({ jsonrpc: '2.0', id: 1, result: 600 })
+        }
+        if (body.method === 'getSignatureStatuses') {
+          return Response.json({
+            jsonrpc: '2.0',
+            id: 1,
+            result: {
+              value: [{ err: { InstructionError: [0, 'Custom'] }, confirmationStatus: 'processed' }],
+            },
+          })
+        }
+        return Response.json({ jsonrpc: '2.0', id: 1, result: null })
+      },
+      () =>
+        worker.fetch(
+          new Request('https://relay.audren.xyz/v1/admin/refill', {
+            method: 'POST',
+            headers: { 'x-admin-token': 'test-admin-secret-token' },
+          }),
+          {
+            RELAY_GUARD: guardNs2,
+            RELAY_ADMIN_TOKEN: 'test-admin-secret-token',
+            DEVNET_RPC_URL: 'https://mock-rpc.local/devnet-reconcile-edge',
+            DEVNET_RELAYER_SECRET_B64: toBase64(relayerSecret),
+            AUTO_REFILL_ENABLED: 'false',
+          } as Env,
+        ),
+    )
+    assert.equal(resProcErr.status, 200)
+    assert.equal(
+      (await guard2.listPendingBroadcasts('devnet')).length,
+      1,
+      'Reconciler MUST keep unconfirmed processed-status tx (even with err or blockHeight > lastValidBlockHeight) pending',
+    )
   }
 })

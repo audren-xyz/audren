@@ -155,8 +155,9 @@ const TEN_MIN_MS = 600_000
 const HOUR_MS = 3_600_000
 const DAY_MS = 86_400_000
 const INFLIGHT_TTL_MS = 45_000
+const AUTHORIZED_RESERVATION_TTL_MS = 60_000
 const MAX_FAILED_ATTEMPTS_PER_HOUR = 30
-export const OPEN_PAGE_LOCK_TTL_MS = 45_000
+export const OPEN_PAGE_LOCK_TTL_MS = 60_000
 
 const IP_HASH_DOMAIN_SEP = 'audren/relay/ip-salt'
 
@@ -841,6 +842,40 @@ export class RelayGuard extends DurableObject<Env> {
       return decision
     }
 
+    // TOCTOU protection: if our pre-sim lock expired and another live request acquired any of
+    // these nullifiers under a different `owner_token`, reject with 409 before authorizing spend.
+    if (req.lockOwner) {
+      for (const nf of req.nullifiers) {
+        const rows = this.sql
+          .exec('SELECT owner_token FROM inflight_nullifiers WHERE nullifier = ?', nf)
+          .toArray()
+        if (rows.length > 0) {
+          const existingOwner = String(rows[0]?.owner_token ?? '')
+          if (existingOwner !== '' && existingOwner !== req.lockOwner) {
+            return deny({
+              allowed: false,
+              status: 409,
+              code: 'DUPLICATE_NULLIFIER',
+              reason: 'This private note nullifier is already being submitted to Solana.',
+            })
+          }
+        }
+      }
+    }
+
+    const refreshAuthorizedNullifiers = (): void => {
+      const expiresAt = now + AUTHORIZED_RESERVATION_TTL_MS
+      const ownerToken = req.lockOwner ?? ''
+      for (const nf of req.nullifiers) {
+        this.sql.exec(
+          'INSERT OR REPLACE INTO inflight_nullifiers (nullifier, expires_at, owner_token) VALUES (?, ?, ?)',
+          nf,
+          expiresAt,
+          ownerToken,
+        )
+      }
+    }
+
     const txBurnRiskLamports =
       typeof req.maxRevertBurnLamports === 'number' &&
       Number.isFinite(req.maxRevertBurnLamports) &&
@@ -954,8 +989,9 @@ export class RelayGuard extends DurableObject<Env> {
         burnRiskLamports,
         txBurnRiskLamports,
         now,
-        now + INFLIGHT_TTL_MS,
+        now + AUTHORIZED_RESERVATION_TTL_MS,
       )
+      refreshAuthorizedNullifiers()
       return { allowed: true, reservationId }
     }
 
@@ -1103,11 +1139,13 @@ export class RelayGuard extends DurableObject<Env> {
         req.sponsoredLamports,
         txBurnRiskLamports,
         now,
-        now + INFLIGHT_TTL_MS,
+        now + AUTHORIZED_RESERVATION_TTL_MS,
       )
+      refreshAuthorizedNullifiers()
       return { allowed: true, reservationId }
     }
 
+    refreshAuthorizedNullifiers()
     return { allowed: true }
   }
 
@@ -1227,7 +1265,12 @@ export class RelayGuard extends DurableObject<Env> {
    * reconciles it to exact on-chain confirmation, revert-burn, or blockhash expiry instead of
    * silently expiring the reservation or misreporting a later revert as a confirmed success.
    */
-  async recordPendingBroadcast(req: Omit<PendingBroadcastRecord, 'createdAt'>): Promise<void> {
+  async recordPendingBroadcast(
+    req: Omit<PendingBroadcastRecord, 'createdAt'> & {
+      nullifiers?: string[]
+      lockOwner?: string
+    },
+  ): Promise<void> {
     const now = Date.now()
     this.sql.exec(
       `INSERT OR IGNORE INTO pending_broadcasts
@@ -1252,6 +1295,48 @@ export class RelayGuard extends DurableObject<Env> {
         now + 180_000,
         req.reservationId,
       )
+    }
+    if (Array.isArray(req.nullifiers) && req.nullifiers.length > 0) {
+      // Keep inflight_nullifiers held across Solana blockhash expiry (~90s) so duplicate
+      // submissions cannot slip past 409 DUPLICATE_NULLIFIER while the signed tx may still land.
+      // Re-insert via INSERT OR IGNORE if the row expired while uncontested, never overwriting
+      // a live row owned by a different `owner_token`.
+      const extendedUntil = now + 90_000
+      const ownerToken = req.lockOwner ?? ''
+      for (const nf of req.nullifiers) {
+        if (req.lockOwner) {
+          const existing = this.sql
+            .exec('SELECT owner_token FROM inflight_nullifiers WHERE nullifier = ?', nf)
+            .toArray()
+          if (existing.length === 0) {
+            this.sql.exec(
+              'INSERT OR IGNORE INTO inflight_nullifiers (nullifier, expires_at, owner_token) VALUES (?, ?, ?)',
+              nf,
+              extendedUntil,
+              ownerToken,
+            )
+          } else if (String(existing[0]?.owner_token ?? '') === req.lockOwner) {
+            this.sql.exec(
+              'UPDATE inflight_nullifiers SET expires_at = MAX(expires_at, ?) WHERE nullifier = ? AND owner_token = ?',
+              extendedUntil,
+              nf,
+              req.lockOwner,
+            )
+          }
+        } else {
+          this.sql.exec(
+            'INSERT OR IGNORE INTO inflight_nullifiers (nullifier, expires_at, owner_token) VALUES (?, ?, ?)',
+            nf,
+            extendedUntil,
+            '',
+          )
+          this.sql.exec(
+            'UPDATE inflight_nullifiers SET expires_at = MAX(expires_at, ?) WHERE nullifier = ?',
+            extendedUntil,
+            nf,
+          )
+        }
+      }
     }
   }
 

@@ -544,7 +544,9 @@ function jsonResponse(body: unknown, status = 200, extraHeaders?: Record<string,
     headers: {
       'content-type': 'application/json; charset=utf-8',
       'cache-control': 'no-store',
-      'strict-transport-security': 'max-age=63072000; includeSubDomains; preload',
+      'content-security-policy': "default-src 'none'; frame-ancestors 'none'",
+      'cross-origin-opener-policy': 'same-origin',
+      'strict-transport-security': 'max-age=31536000; includeSubDomains; preload',
       'x-content-type-options': 'nosniff',
       'referrer-policy': 'no-referrer',
       'x-frame-options': 'DENY',
@@ -943,14 +945,18 @@ async function handleRpcAccounts(request: Request, env: Env): Promise<Response> 
     dataSlice = { offset, length }
   }
   const MAX_TOTAL_B64_CHARS = 3_000_000 // ~2.25 MiB decoded (covers 100 x 10,240 B MemoPages with headroom)
+  // Default upper-bound dataSlice when omitted: every Audren account, SPL/Token-2022 mint/ATA,
+  // and frozen Pool #0 ALT is <= 10,240 B, so clamping unsliced fetches to 10,500 B prevents
+  // 100x multi-MiB BPF ProgramData responses from blowing the 128 MiB Worker isolate RAM limit.
+  const effectiveDataSlice = dataSlice ?? { offset: 0, length: 10_500 }
   let totalB64Chars = 0
   const out: Array<string | null> = []
   const owners: Array<string | null> = []
   const lamports: Array<number | null> = []
-  const rpcCfg: { encoding: 'base64'; commitment: 'confirmed' | 'finalized'; dataSlice?: { offset: number; length: number } } = {
+  const rpcCfg: { encoding: 'base64'; commitment: 'confirmed' | 'finalized'; dataSlice: { offset: number; length: number } } = {
     encoding: 'base64',
     commitment,
-    ...(dataSlice ? { dataSlice } : {}),
+    dataSlice: effectiveDataSlice,
   }
   const res = await solanaRpc<{
     value: Array<{ data: [string, string]; owner?: string; lamports?: number } | null>
@@ -1652,7 +1658,9 @@ async function handleJupiterSwapInstructions(request: Request, env: Env): Promis
       : undefined
 
   // Resolve Address Lookup Tables for Direct Self-Pay v0 transaction compression
-  const altAddresses = (jup.addressLookupTableAddresses ?? []).slice(0, 8)
+  const altAddresses = (jup.addressLookupTableAddresses ?? [])
+    .filter((a): a is string => isValidPubkeyStr(a))
+    .slice(0, 8)
   const lookupTables: Record<string, string[]> = {}
   if (altAddresses.length > 0) {
     try {
@@ -1903,7 +1911,7 @@ async function handleDevnetDeposit(request: Request, env: Env): Promise<Response
             pageKind: c.pageKind,
             pageSeq: c.pageSeq,
             payer: demo.pubkeyStr,
-            maxPayerDeficit: c.mandatory ? undefined : 0n,
+            maxPayerDeficit: c.mandatory ? 80_000_000n : 0n,
           }),
         ),
       )
@@ -2320,12 +2328,23 @@ async function handleDevnetRelaySubmit(request: Request, env: Env): Promise<Resp
               pageKind: p.pageKind,
               pageSeq: p.pageSeq,
               payer: demo.pubkeyStr,
-              maxPayerDeficit: p.mandatory ? undefined : 0n,
+              maxPayerDeficit: p.mandatory ? 80_000_000n : 0n,
             }),
           ),
         )
       }
     }
+  }
+
+  // Reserve daily Devnet sandbox relay rent budget ONLY after all payload & RPC preflight
+  // validation succeeds, and release on non-timeout broadcast errors (matching handleDevnetDeposit).
+  const dailyRelayReserve = reserveDevnetDailyFaucet(4_000_000n)
+  if (!dailyRelayReserve.allowed) {
+    return jsonResponse(
+      { error: 'Devnet sandbox daily budget reached; try again tomorrow or use Direct Self-Pay.' },
+      429,
+      { 'retry-after': '3600' },
+    )
   }
 
   const ix: V1Instruction = {
@@ -2344,7 +2363,15 @@ async function handleDevnetRelaySubmit(request: Request, env: Env): Promise<Resp
       ? Math.trunc(body.computeUnitLimit) + preIxs.length * CU_LIMIT_OPEN_PAGE
       : defaultCu
   const cuLimit = Math.min(1_400_000, Math.max(CU_LIMIT_TRANSACT_FULL_EXIT, rawCu))
-  const tx = await sendAndConfirmV1(env, 'devnet', demo, [...preIxs, ix], cuLimit)
+  let tx: Awaited<ReturnType<typeof sendAndConfirmV1>>
+  try {
+    tx = await sendAndConfirmV1(env, 'devnet', demo, [...preIxs, ix], cuLimit)
+  } catch (err) {
+    if (!(err instanceof TxConfirmationTimeoutError)) {
+      releaseDevnetDailyFaucet(4_000_000n)
+    }
+    throw err
+  }
   return jsonResponse({ cluster: 'devnet', relayerPubkey: demo.pubkeyStr, ...tx })
 }
 

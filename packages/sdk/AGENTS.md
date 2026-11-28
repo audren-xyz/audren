@@ -20,7 +20,7 @@ Read the root [`AGENTS.md`](../../AGENTS.md) first. On-chain wire layouts and co
 - **Scanner & `OpenPage` safety defaults:**
   - `syncCompactStoreWithRpc` defaults to `privacyMode: 'strict'` (Rendezvous HRW decoys synced bit-for-bit with Rust `crates/client/src/scanner.rs`) and returns `{ pool, lanes, discoveredNotes, incomplete }` — callers must loop while `incomplete === true`.
   - Multi-note spends should use `reconstructWitnessesForNotes` (shares one decoy-padded RPC batch) rather than looping `reconstructWitness`.
-  - `buildOpenPageInstruction` defaults `maxPayerDeficit` to `U64_MAX` (unbounded), while `buildAutoOpenPageInstructions` passes `0n` for proactive pages and `U64_MAX` for mandatory pages (note: UniFFI Swift/Kotlin defaults `maxPayerDeficit` to `0` fail-closed).
+  - `buildOpenPageInstruction` defaults `maxPayerDeficit` to `0n` (fail-closed, matching UniFFI Swift/Kotlin), while `buildAutoOpenPageInstructions` passes `0n` for proactive pages and `U64_MAX` (or `mandatoryMaxPayerDeficit`) for mandatory rollover pages.
 - **Relayer allowlist & WASM memory hygiene:** Keep `AUDREN_AUDITED_SWAP_ROUTERS` and `allowedRouterPrograms` enforcement in `src/relayer.ts`, default `verifyWasmHash: true` / `verifyPkHash: true` in `AudrenWasmProver.init()`, and `prover.dispose()` linear-memory zeroization in `src/prover.ts`.
 
 ## 3. Verification
