@@ -473,8 +473,35 @@ def main() -> None:
     sdk_wasm = ROOT / "packages" / "sdk" / "wasm" / "audren_circuits.wasm"
     web_wasm = ROOT / "apps" / "web" / "public" / "wasm" / "audren_circuits.wasm"
     assert sdk_wasm.is_file() and web_wasm.is_file(), "Missing audren_circuits.wasm in packages/sdk/wasm or apps/web/public/wasm"
-    assert sdk_wasm.read_bytes() == web_wasm.read_bytes(), (
+    wasm_bytes = sdk_wasm.read_bytes()
+    assert web_wasm.read_bytes() == wasm_bytes, (
         "apps/web/public/wasm/audren_circuits.wasm drifted from packages/sdk/wasm/audren_circuits.wasm"
+    )
+    wasm_sha256 = hashlib.sha256(wasm_bytes).hexdigest()
+    wasm_tag8 = wasm_sha256[:8]
+    assert wasm_sha256 in sdk_consts, "packages/sdk/src/constants.ts CANONICAL_WASM_SHA256 drifted"
+    assert parse_const_val(sdk_consts, "CANONICAL_WASM_BYTES", "ts") == len(wasm_bytes), (
+        "packages/sdk/src/constants.ts CANONICAL_WASM_BYTES drifted"
+    )
+    worker_js_path = ROOT / "apps" / "web" / "public" / "wasm" / "prover-worker.js"
+    worker_js_bytes = worker_js_path.read_bytes()
+    worker_js_txt = worker_js_bytes.decode("utf-8")
+    worker_js_tag8 = hashlib.sha256(worker_js_bytes).hexdigest()[:8]
+    assert wasm_sha256 in worker_js_txt and f"CANONICAL_WASM_BYTES = {len(wasm_bytes)}" in worker_js_txt, (
+        "apps/web/public/wasm/prover-worker.js CANONICAL_WASM_* drifted from audren_circuits.wasm"
+    )
+    for rel_pin_file in (
+        "apps/web/public/wasm/prover-worker.js",
+        "apps/web/lib/audren-prover.ts",
+        "apps/web/scripts/e2e-full-audit.ts",
+        "apps/web/scripts/e2e-web-ui.ts",
+    ):
+        assert f"?v={wasm_tag8}" in (ROOT / rel_pin_file).read_text(encoding="utf-8"), (
+            f"{rel_pin_file} WASM cache-buster ?v= drifted from {wasm_tag8}"
+        )
+    worker_client_txt = (ROOT / "apps" / "web" / "lib" / "prover-worker-client.ts").read_text(encoding="utf-8")
+    assert f"/wasm/prover-worker.js?v={worker_js_tag8}" in worker_client_txt, (
+        f"apps/web/lib/prover-worker-client.ts PROVER_WORKER_URL drifted from ?v={worker_js_tag8}"
     )
     rust_pk = ROOT / "crates" / "audren-circuits" / "params" / "audren_joinsplit.pk"
     sdk_pk = ROOT / "packages" / "sdk" / "wasm" / "audren_joinsplit.pk"
@@ -485,6 +512,17 @@ def main() -> None:
     assert sdk_pk.read_bytes() == pk_bytes, "packages/sdk/wasm/audren_joinsplit.pk drifted from Rust ceremony PK"
     assert web_pk.read_bytes() == pk_bytes, "apps/web/public/wasm/audren_joinsplit.pk drifted from Rust ceremony PK"
     pk_sha256 = hashlib.sha256(pk_bytes).hexdigest()
+    pk_tag8 = pk_sha256[:8]
+    assert pk_sha256 in worker_js_txt and f"CANONICAL_PK_BYTES = {len(pk_bytes)}" in worker_js_txt, (
+        "apps/web/public/wasm/prover-worker.js CANONICAL_PK_* drifted from audren_joinsplit.pk"
+    )
+    for rel_pk_pin_file in (
+        "apps/web/public/wasm/prover-worker.js",
+        "apps/web/lib/audren-prover.ts",
+    ):
+        assert f"?v={pk_tag8}" in (ROOT / rel_pk_pin_file).read_text(encoding="utf-8"), (
+            f"{rel_pk_pin_file} PK cache-buster ?v= drifted from {pk_tag8}"
+        )
     vk_gen_path = ROOT / "program" / "src" / "vk_generated.rs"
     vk_gen_bytes = vk_gen_path.read_bytes()
     vk_gen = vk_gen_bytes.decode("utf-8")
@@ -705,7 +743,7 @@ def main() -> None:
 
     ffi_src = (ROOT / "crates" / "audren-ffi" / "src" / "lib.rs").read_text(encoding="utf-8")
     ffi_exports = re.findall(r"#\[uniffi::export(?:\([^\n]*\))?\](?:\s*#\[[^\]]+\])*\s*pub fn (\w+)\s*\(", ffi_src)
-    assert len(ffi_exports) >= 41, f"Expected >= 41 UniFFI exports, found {len(ffi_exports)}"
+    assert len(ffi_exports) >= 52, f"Expected >= 52 UniFFI exports, found {len(ffi_exports)}"
     swift_gen = (ROOT / "packages" / "swift" / "Sources" / "AudrenSDK" / "AudrenSDK.swift").read_text(encoding="utf-8")
     kotlin_gen = (ROOT / "packages" / "kotlin" / "src" / "main" / "kotlin" / "xyz" / "audren" / "sdk" / "audren_ffi.kt").read_text(encoding="utf-8")
     for fn_snake in ffi_exports:
@@ -716,6 +754,13 @@ def main() -> None:
         )
         assert f"fun `{fn_camel}`(" in kotlin_gen or f"fun {fn_camel}(" in kotlin_gen, (
             f"Kotlin binding missing UniFFI export `{fn_snake}` -> `{fn_camel}` (run ./scripts/build-mobile-sdks.sh bindings)"
+        )
+    for sensitive_type in ("FfiAudrenKeys", "FfiDefiSessionKeypair", "FfiFullViewingKey"):
+        assert f'"{sensitive_type}(' in kotlin_gen and "<REDACTED>" in kotlin_gen, (
+            f"Kotlin binding missing <REDACTED> toString() for {sensitive_type} (run ./scripts/build-mobile-sdks.sh bindings)"
+        )
+        assert f"extension {sensitive_type}: CustomStringConvertible, CustomDebugStringConvertible" in swift_gen and "<REDACTED>" in swift_gen, (
+            f"Swift binding missing <REDACTED> CustomStringConvertible for {sensitive_type} (run ./scripts/build-mobile-sdks.sh bindings)"
         )
 
     dead_api_re = re.compile(r"\b(fetchRelayerInfo|submitToRelayer)\b")

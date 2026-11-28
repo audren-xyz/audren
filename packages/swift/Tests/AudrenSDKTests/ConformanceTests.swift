@@ -221,6 +221,23 @@ final class ConformanceTests: XCTestCase {
         let sess3 = try deriveDefiSessionKeypair(seed: aliceSeed, sessionIndex: 3)
         XCTAssertEqual(sess3.pubkeyB58, v.defi_session_3.pubkey_b58)
 
+        // Secret-redacted CustomStringConvertible / CustomDebugStringConvertible descriptions
+        for desc in [
+            String(describing: alice),
+            String(reflecting: alice),
+            String(describing: fvk),
+            String(reflecting: fvk),
+            String(describing: sess0),
+            String(reflecting: sess0),
+        ] {
+            XCTAssertTrue(desc.contains("<REDACTED>"))
+        }
+        XCTAssertFalse(String(describing: alice).contains(v.alice.spend_sk_hex))
+        XCTAssertFalse(String(reflecting: alice).contains(v.alice.view_sk_hex))
+        XCTAssertFalse(String(reflecting: fvk).contains(v.alice.view_sk_hex))
+        XCTAssertFalse(String(reflecting: fvk).contains(v.alice.nk_hex))
+        XCTAssertFalse(String(reflecting: sess0).contains(dataToHex(sess0.secretSeed)))
+
         // 2. Asset ID & 12 Canonical v1 PDAs
         let wsolMint = hexToData(v.memo.mint_hex)
         XCTAssertEqual(

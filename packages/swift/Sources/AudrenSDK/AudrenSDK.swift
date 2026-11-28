@@ -3747,4 +3747,26 @@ public func uniffiEnsureAudrenFfiInitialized() {
     }
 }
 
+// Secret-redacted string descriptions for sensitive key material (re-applied by scripts/build-mobile-sdks.sh)
+extension FfiAudrenKeys: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiAudrenKeys(spendSk=<REDACTED>, spendPk=<32B>, nk=<REDACTED>, viewSk=<REDACTED>, viewPk=<32B>, address=\(address))"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiDefiSessionKeypair: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiDefiSessionKeypair(sessionIndex=\(sessionIndex), secretSeed=<REDACTED>, pubkeyB58=\(pubkeyB58))"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiFullViewingKey: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiFullViewingKey(spendPk=<32B>, nk=<REDACTED>, viewSk=<REDACTED>, viewPk=<32B>)"
+    }
+    public var debugDescription: String { description }
+}
+
 // swiftlint:enable all

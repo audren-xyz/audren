@@ -1,34 +1,44 @@
 # `AudrenSDK` — Audren Swift SDK (iOS & macOS)
 
-Native Swift Package for **Audren** (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`), targeting **iOS 15+** and **macOS 13+**.
+Native Swift Package (`swift-tools-version: 5.10`) for **Audren** (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`), targeting **iOS 15+** and **macOS 13+** (Apple `Darwin` modulemap; host tests run on macOS).
 
-Backed by the canonical Rust core (`crates/client` + `crates/audren-circuits` via `crates/audren-ffi` + UniFFI) with a zero-panic `Result`/`throws` API across all `52` exports (typed `AudrenFfiError`, Bech32m low-order X25519 `view_pk` rejection, and `extraWritablePubkeys` on `FfiExecCtxHashParams` / `FfiExecViaEscrowParams`) so mobile apps run native local BN254 Groth16 proving (`17,861` R1CS, 4-ary Depth-20 global MASP, 16-lane-capable architecture) with zero cryptographic re-implementation drift. Verified byte-for-byte against [`spec/test-vectors.json`](../../spec/test-vectors.json) on every CI run.
+Backed by the canonical Rust core (`crates/client` + `crates/audren-circuits` via `crates/audren-ffi` + UniFFI) with **52 zero-panic exports** (**42 fallible `throws`** functions throwing typed `AudrenFfiError` + **10 pure infallible** helpers, Bech32m low-order X25519 `view_pk` rejection, `<REDACTED>` `CustomStringConvertible`/`CustomDebugStringConvertible` formatting on secret types, and `extraWritablePubkeys` on `FfiExecCtxHashParams` / `FfiExecViaEscrowParams`) so mobile apps run native local BN254 Groth16 proving (`17,861` R1CS, 4-ary Depth-20 global MASP, 16-lane-capable architecture) with zero cryptographic re-implementation drift. Verified byte-for-byte against [`spec/test-vectors.json`](../../spec/test-vectors.json) on every CI run.
 
-## Core Building Blocks
+For maintainer rules, see [`AGENTS.md`](AGENTS.md).
+
+## Core Building Blocks & Scope
 
 1. **Keys & Compliance** — `deriveKeysFromSeed`, `deriveSubaccountKeys`, `exportFullViewingKey`, `deriveDefiSessionKeypair` (pseudonymous session keypair for stateful public DeFi), `decodeAudrenAddress`, `deriveAssetIdBytes`
 2. **PDAs, Zero-Copy Decoders & Snapshot Selection** — `derivePoolPda`, `deriveVaultAuthPda`, `deriveLanePda`, `deriveLaneRentPda`, `deriveSubtreePda`, `deriveSubrootPda`, `deriveMemoPda`, `deriveNfPagePda`, `deriveRootsPda`, `deriveNullifierPda`, `deriveEscrowPda`, `deriveUnwrapPda`, `deriveAta`, `decodePoolStateAccount`, `decodeLaneHeaderAccount`, `decodeGlobalRootHistoryAccount`, `selectRootSnapshotForNotes`
 3. **Wallet Store Schema & Memos** — `encryptNoteMemo`, `prepareDynamicSwapMemo`, `checkMemoViewTag`, `decryptAndVerifyMemoEntry`, `verifySelectiveDisclosureProof`, `compactStoreNewJson` (initializes the canonical `CompactWalletStore` JSON schema; pair with ordinary Solana RPC `getMultipleAccounts` page fetches)
-4. **Local BN254 Groth16 Prover, Auto-OpenPage & Builders** — `proveJoinsplitWitnessBytes` (proves canonical `4,611 B` binary witnesses into `192 B` Groth16 proofs), `computeTransactCtxHashFfi`, `computeExecCtxHashFfi`, `deterministicNoteRentFeeFfi`, `computePageRolloversFfi`, `planAutoOpenPages`, `recommendedCuLimitOpenPage`, `recommendedCuLimitDeposit`, `recommendedCuLimitTransact`, `recommendedCuLimitExecViaEscrow`, `buildInitPoolIx`, `buildInitLaneIx`, `buildOpenPageIx`, `buildDepositIx`, `buildInitRootHistoryIx`, `buildTransactIx`, `buildExecViaEscrowIx`, `buildSetPausedIx`, `buildUpdatePoolIx`
-5. **Relayer & Escrow CPI** — `canonicalProgramId`, `protocolVersion`, `defaultRelayUrl`, `jupiterCpiExcludedDexes`
+4. **Local BN254 Groth16 Prover, Auto-OpenPage & Builders** — `proveJoinsplitWitnessBytes` (proves canonical `4,611 B` binary witnesses into `192 B` Groth16 proofs — see [`crates/audren-circuits/src/lib.rs`](../../crates/audren-circuits/src/lib.rs) and `examples/swift/quickstart` for the exact binary witness layout), `computeTransactCtxHashFfi`, `computeExecCtxHashFfi`, `deterministicNoteRentFeeFfi` *(infallible)*, `computePageRolloversFfi` *(infallible)*, `planAutoOpenPages`, `recommendedCuLimitOpenPage` *(infallible)*, `recommendedCuLimitDeposit` *(infallible)*, `recommendedCuLimitTransact` *(infallible)*, `recommendedCuLimitExecViaEscrow` *(infallible)*, `buildInitPoolIx`, `buildInitLaneIx`, `buildOpenPageIx` *(defaults `maxPayerDeficit = nil` -> `0` fail-closed)*, `buildDepositIx`, `buildInitRootHistoryIx`, `buildTransactIx`, `buildExecViaEscrowIx`, `buildSetPausedIx`, `buildUpdatePoolIx`
+5. **Relayer & Escrow CPI** *(all 4 infallible)* — `canonicalProgramId`, `protocolVersion`, `defaultRelayUrl`, `jupiterCpiExcludedDexes`
 
-## Build & Run Conformance Tests Locally
+> **Scope boundary:** `AudrenSDK` provides native proving from a prepared `4,611 B` witness, PDA/layout/snapshot/auto-`OpenPage`/CU helpers, and all 9 instruction builders. Network transport (batched Solana RPC sync, Merkle witness assembly, Solana Transaction v1 framing, and HTTP relayer submission) is supplied by the host app.
+
+## Build & Run Conformance Tests Locally (macOS 13+ / Swift 5.10)
+
+Bindings are already committed in git — only the native Rust FFI library needs to be built:
 
 ```bash
-# 1. Build native Rust FFI library & refresh Swift bindings (from repo root)
-./scripts/build-mobile-sdks.sh bindings
+# 1. Build native Rust FFI library (from repo root)
+cargo build -p audren-ffi --release
 
-# 2. Run full Swift conformance & Groth16 prover suite
-cd packages/swift && swift test
+# 2. Run full Swift conformance & Groth16 prover suite (optional: AUDREN_FFI_LIB_DIR=/path/to/release)
+(cd packages/swift && swift test)
 ```
 
-## Packaging for iOS (`XCFramework`)
+*(Maintainers modifying `crates/audren-ffi/src/lib.rs` should run `./scripts/build-mobile-sdks.sh bindings` to regenerate Swift + Kotlin bindings and re-apply `<REDACTED>` redaction.)*
+
+## Packaging for iOS (`XCFramework`) & SwiftPM Integration
 
 ```bash
-# Requires rustup targets: aarch64-apple-ios, aarch64-apple-ios-sim, x86_64-apple-ios
+# macOS + Xcode + rustup targets: aarch64-apple-ios, aarch64-apple-ios-sim, x86_64-apple-ios
 ./scripts/build-mobile-sdks.sh ios
 # Produces packages/swift/AudrenFFI.xcframework
 ```
+
+> **SwiftPM dependency note:** `packages/swift/Package.swift` uses `.unsafeFlags` to link the local host build (`target/release` or `AUDREN_FFI_LIB_DIR`), which works for local `.package(path: ...)` dependencies (as in `audren-xyz/examples/swift/quickstart`). Because SwiftPM disallows `.unsafeFlags` in versioned remote dependencies, package `AudrenFFI.xcframework` via `.binaryTarget(name: "AudrenFFI", path: "AudrenFFI.xcframework")` when distributing to remote iOS apps.
 
 ## Quick Example
 
@@ -36,7 +46,7 @@ cd packages/swift && swift test
 import AudrenSDK
 import Foundation
 
-let seed = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
+let seed = Data((0..<32).map { _ in UInt8.random(in: 0...255) }) // Use SecRandomCopyBytes in production
 let alice = try deriveKeysFromSeed(seed: seed)
 let sub1 = try deriveSubaccountKeys(seed: seed, accountIndex: 1)
 let fvk = try exportFullViewingKey(seed: seed)

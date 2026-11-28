@@ -1,74 +1,221 @@
-# Audren — Repository Agent & Engineering Rules
+# Audren — Master Repository Agent & Operations Handbook
 
-Standalone open-source repository for the **Audren** zero-crank Solana shielded protocol (`v1.3.0`), BN254 Groth16 circuit & WASM prover, published IDLs, four standardized Apache-2.0 SDKs (Rust, TypeScript, Swift, Kotlin), self-hostable Privacy Relayer, and Web App.
+Standalone open-source repository for the **Audren** zero-crank Solana shielded protocol (`v1.3.0`, `PROTOCOL_VERSION = 1`), BN254 Groth16 circuit & WASM prover, published IDLs, four Apache-2.0 SDKs (Rust, TypeScript, Swift, Kotlin), self-hostable Privacy Relayer, and Web App.
 
-## Workspace boundaries
+Use this handbook first for any investigation, bug fix, dependency update, documentation change, or production deployment, then consult the subsystem guide for the area you are touching:
 
-- **`crates/audren-core/`** is `#![no_std]` with zero dependencies and is the single source of truth for `PROTOCOL_VERSION = 1`, all 12 canonical PDA seeds (`audren_*`, including `audren_roots` -> `249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7` bump `254`), 8 account layouts (`AUD1*`, including `GlobalRootHistory` `AUD1RT01` `10,216 B`), 9 instruction tags (`0x00..=0x08`, `Tag 4 = InitRootHistory`), calibrated tight CU limit constants, proof/memo wire lengths (`192 B` Groth16, `72 B` versioned ciphertext / `106 B` SoA memo, `96` notes/page = `10,240 B`), `audren/v1/*` domain separators, and 33 `AudrenError` codes (`6007 = InvalidRootRing`, `6008 = RootIndexOutOfBounds`, `6009 = RootHistoryMismatch`).
-- **`crates/audren-circuits/`** owns the frozen BN254 Groth16 `JoinSplit4AryCircuit` (`17,861` R1CS, `2^15` FFT domain, 4-ary Depth-20 global MASP, 16-lane-capable), deterministic `gen_vk` / `--dump-ts-poseidon` generators, and the `wasm32-unknown-unknown` `extern "C"` prover compiled to `audren_circuits.wasm` (`2.4 MB`).
+- On-chain sBPFv3 program: [`program/AGENTS.md`](program/AGENTS.md)
+- Core layouts & wire SSOT: [`crates/audren-core/README.md`](crates/audren-core/README.md)
+- BN254 Groth16 circuit, ceremony & WASM prover: [`crates/audren-circuits/README.md`](crates/audren-circuits/README.md) · [`ceremony/README.md`](ceremony/README.md)
+- Rust SDK & LiteSVM E2E: [`crates/client/README.md`](crates/client/README.md)
+- UniFFI native mobile bridge: [`crates/audren-ffi/README.md`](crates/audren-ffi/README.md)
+- TypeScript SDK (`@audren/sdk` + `@audren/sdk/prover`): [`packages/sdk/AGENTS.md`](packages/sdk/AGENTS.md) · [`packages/sdk/README.md`](packages/sdk/README.md)
+- Swift SDK (`AudrenSDK`): [`packages/swift/AGENTS.md`](packages/swift/AGENTS.md) · [`packages/swift/README.md`](packages/swift/README.md)
+- Kotlin SDK (`xyz.audren.sdk`): [`packages/kotlin/AGENTS.md`](packages/kotlin/AGENTS.md) · [`packages/kotlin/README.md`](packages/kotlin/README.md)
+- Privacy Relayer (`relay.audren.xyz`): [`apps/relay/AGENTS.md`](apps/relay/AGENTS.md) · [`docs/DEPLOY_YOUR_OWN_RELAY.md`](docs/DEPLOY_YOUR_OWN_RELAY.md)
+- Landing Page & Web Vault (`audren.xyz`): [`apps/web/AGENTS.md`](apps/web/AGENTS.md) · [`apps/web/README.md`](apps/web/README.md)
+- Build, upgrade, E2E & mobile packaging scripts: [`scripts/README.md`](scripts/README.md)
+- Canonical cluster addresses, tx evidence & release register: [`docs/DEPLOYMENTS.md`](docs/DEPLOYMENTS.md) · [`idl/README.md`](idl/README.md)
+
+---
+
+## 1. Frozen Protocol & Ceremony Artifacts (DO NOT MODIFY casually)
+
+Never modify these files unless executing an explicit, planned on-chain protocol upgrade or new Groth16 Phase-2 ceremony adoption:
+
+- **`program/src/lib.rs` & `program/Cargo.toml`** — Frozen deployed `v1.3.0` sBPFv3 binary (`158,056 B`, ELF SHA-256 `b529626e54571b5c244fd85b20db73ff15795c4bdc40329e5721a84e5f672996`, `solana-verify` hash `661bfc0d7582349f8bdd67cc6cf8cde72840322032e3183df819c701c642b100`, OtterSec verified commit `385d032129d90483e4394d7a1f2d5cae012b9d4a`).
+- **`crates/audren-circuits/params/audren_joinsplit.pk`** (and its byte-identical mirrors at `packages/sdk/wasm/audren_joinsplit.pk` and `apps/web/public/wasm/audren_joinsplit.pk`) — Frozen BGM17 Phase-2 proving key (`3,927,280 B`, SHA-256 `2b22603e466c79b6710e01898dc8b458b09a3ee905b25db996f0c59e76187ee4`).
+- **`program/src/vk_generated.rs` & `ceremony/transcript.json`** — Frozen release assets. **Critical footgun:** `ceremony/transcript.json` pins `vk_generated_rs_sha256` (`a93911a19ea782bf276f8325e9e97f21fd4004372919bf3ca2a38a9851e668e8`), enforced by both `ceremony verify` and `idl/verify-idl.py`. Running `gen_vk` or `ceremony export` overwrites `program/src/vk_generated.rs` with updated comment headers and immediately breaks both verifiers. Never regenerate `vk_generated.rs` unless running a full ceremony replacement.
+
+---
+
+## 2. Workspace Boundaries
+
+- **`crates/audren-core/`** is `#![no_std]` with zero dependencies and is the single source of truth for `PROTOCOL_VERSION = 1`, all 12 canonical PDA seeds (`audren_*`, including `audren_roots` -> `249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7` bump `254`), 8 account layouts (`AUD1*`, including `GlobalRootHistory` `AUD1RT01` `10,216 B`), 9 instruction tags (`0x00..=0x08`, `Tag 4 = InitRootHistory`), 11 calibrated tight `CU_LIMIT_*` constants, proof/memo wire lengths (`192 B` Groth16, `72 B` versioned ciphertext / `106 B` SoA memo = `34 B` header/AAD + `72 B` ciphertext, `96` notes/page = `10,240 B`), `audren/v1/*` domain separators, and 33 `AudrenError` codes (`6000..=6032`; `6007 = InvalidRootRing`, `6008 = RootIndexOutOfBounds`, `6009 = RootHistoryMismatch`).
+- **`crates/audren-circuits/`** owns the frozen BN254 Groth16 `JoinSplit4AryCircuit` (`17,861` R1CS, `2^15` FFT domain, 4-ary Depth-20 global MASP, 16-lane-capable), deterministic `gen_vk` (`--dump-ts-poseidon`) / `ceremony` binaries, and the `wasm32-unknown-unknown` `extern "C"` prover compiled to `audren_circuits.wasm` (`2,440,431 B`, SHA-256 `b1316246118753e28d68442efb7412ebf20a65d80d4ced5a303705b76e627ab7`).
 - **`program/`** is an isolated `#![no_std]` `pinocchio 0.11.1` sBPFv3 program manifest excluded from the root Cargo workspace so sBPFv3 dependencies never collide with host crates (`ark-groth16`, `litesvm`). Always check both manifests independently.
-- **`tests/mock-router/`** and **`tests/mock-hook/`** are isolated `#![no_std]` `pinocchio 0.11.1` sBPFv3 programs used by `litesvm_e2e` to test adversarial `ExecViaEscrow` target routers and Token-2022 `TransferHook` execution.
-- **`crates/client/`** provides the Rust SDK (native Groth16 prover, BIP-350 Bech32m `aud1...` addresses rejecting non-canonical `spend_pk` and low-order X25519 `view_pk` points, zero-indexer `CompactWalletStore`, Rendezvous HRW privacy-first ordinary Solana RPC scanner, `GlobalRootHistory` snapshot selection & uniform batched witness reconstruction, zero-crank auto-`OpenPage` planning, fallible `try_*` + unified `Deposit` / `InitRootHistory` / `Transact` / `ExecViaEscrow` / `UpdatePool` builders, calibrated CU helpers, deterministic `DefiSessionKeypair`, Mode 1 `SelectiveDisclosureProof`, Mode 2 `FullViewingKey`, and LiteSVM suites).
-- **`crates/audren-ffi/`** is the zero-panic UniFFI native FFI facade (`52` exported functions returning typed `Result` errors) over `crates/client` generating the Swift (`packages/swift/`) and Kotlin (`packages/kotlin/`) mobile SDKs with zero cryptographic re-implementation drift, plus the real-sBPFv3 cross-SDK LiteSVM integration suite (`cross_sdk_litesvm`).
-- **`spec/test-vectors.json`** is the single canonical cross-language conformance suite verified byte-for-byte by Rust (`audren-client` & `audren-ffi`), TypeScript (`@audren/sdk` & `@audren/sdk/prover`), Swift (`AudrenSDK`), and Kotlin (`xyz.audren.sdk`) on every CI run.
-- **`idl/`** owns deterministic Codama v1.8.0 and Anchor v0.30+ IDL generation (`idl/generate-idl.py`) and zero-drift verification (`idl/verify-idl.py`), mirrored into `packages/sdk/`.
-- **`packages/sdk/`** is the unified TypeScript ESM SDK: `@audren/sdk` (zero-WASM core with pure-TS Circom BN254 Poseidon, RFC 8439 ChaCha20-Poly1305 with `34 B` AAD + X25519 low-order rejection, Bech32m `aud1...` addresses, 12 PDAs, `GlobalRootHistory` & account layouts, `CompactWalletStore`, `fetchGlobalRootHistory` / `selectRootSnapshotForNotes`, `planAutoOpenPages` / `buildAutoOpenPageInstructions`, calibrated CU helpers, relayer client, Transaction v1 `0x81`, and IDLs) and `@audren/sdk/prover` (`audren_circuits.wasm` Groth16 prover shared directly with `apps/web`).
-- **`packages/swift/`** is the SwiftPM SDK (`AudrenSDK`) for iOS 15+ and macOS 13+ backed by `crates/audren-ffi`.
-- **`packages/kotlin/`** is the Gradle/JNA Kotlin SDK (`xyz.audren.sdk`) for Android API 24+ and JVM 21+ backed by `crates/audren-ffi`.
-- **`apps/relay/`** is the standalone, open-source, self-hostable, zero-crank Cloudflare Worker Privacy Relayer. See [`apps/relay/AGENTS.md`](apps/relay/AGENTS.md).
-- **`apps/web/`** is the Next.js 16 + Cloudflare Worker web app, live Wallet Vault, and browser WASM Sandbox. See [`apps/web/AGENTS.md`](apps/web/AGENTS.md).
+- **`tests/mock-router/`** and **`tests/mock-hook/`** are isolated `#![no_std]` `pinocchio 0.11.1` sBPFv3 programs used by `litesvm_e2e` and `cross_sdk_litesvm` to test adversarial `ExecViaEscrow` target routers and Token-2022 `TransferHook` execution.
+- **`crates/client/`** provides the Rust SDK (native Groth16 prover, BIP-350 Bech32m `aud1...` addresses rejecting non-canonical `spend_pk` and low-order X25519 `view_pk` points, zero-indexer `CompactWalletStore`, Rendezvous HRW privacy-first ordinary Solana RPC scanner, `GlobalRootHistory` snapshot selection & uniform batched witness reconstruction, zero-crank auto-`OpenPage` planning, fallible `try_build_*` builders for Tags `0..=6` + infallible builders for Tags `7..=8`, calibrated CU helpers, deterministic `DefiSessionKeypair`, Mode 1 `SelectiveDisclosureProof`, Mode 2 `FullViewingKey`, and LiteSVM suites). Note: HTTP relayer calls (`AudrenRelayClient`) and Solana Transaction v1 (`0x81`) serialization live in TypeScript (`packages/sdk`), not Rust (`crates/client` has zero HTTP dependencies).
+- **`crates/audren-ffi/`** is the zero-panic UniFFI `0.32.2` native FFI facade (`52` zero-panic exports: `42` fallible `Result<_, AudrenFfiError>` + `10` pure infallible helpers) over `crates/client` generating the Swift (`packages/swift/`) and Kotlin (`packages/kotlin/`) mobile SDKs with zero cryptographic re-implementation drift, plus the real-sBPFv3 cross-SDK LiteSVM integration suite (`cross_sdk_litesvm`).
+- **`spec/test-vectors.json`** is the single canonical cross-language conformance suite verified byte-for-byte by Rust (`audren-client` & `audren-ffi`), TypeScript (`@audren/sdk` & `@audren/sdk/prover`), Swift (`AudrenSDK`), and Kotlin (`xyz.audren.sdk`) on every CI run. Regenerate only intentionally via `AUDREN_REGEN_VECTORS=1 cargo test -p audren-client --release --test conformance_vectors`.
+- **`idl/`** owns deterministic Codama v1.8.0 and Anchor v0.30+ IDL generation (`idl/generate-idl.py`), `idl/security.json` version alignment, and the 18-category repo-wide zero-drift verifier (`idl/verify-idl.py`), mirrored into `packages/sdk/`.
+- **`packages/sdk/`** is the unified TypeScript ESM SDK (`@audren/sdk` zero-WASM core + `@audren/sdk/prover` WASM Groth16 prover). Its build output `packages/sdk/dist/` is gitignored and is a hard prerequisite for `apps/relay`, `apps/web`, `cross_sdk_litesvm`, and `scripts/upgrade-program.sh`.
+- **`packages/swift/`** (`AudrenSDK`, iOS 15+ / macOS 13+, `swift-tools-version: 5.10`) and **`packages/kotlin/`** (`xyz.audren:audren-sdk-kotlin`, Android API 24+ / JVM 21+, Gradle `9.7.1`) are the native mobile SDKs backed by `crates/audren-ffi`.
+- **`apps/relay/`** is the standalone, self-hostable Cloudflare Worker Privacy Relayer. See [`apps/relay/AGENTS.md`](apps/relay/AGENTS.md).
+- **`apps/web/`** is the Next.js 16 static export + Cloudflare Worker landing page, Wallet Vault, and browser WASM Sandbox. See [`apps/web/AGENTS.md`](apps/web/AGENTS.md).
 
-## Mandatory protocol invariants
+---
 
-1. **Byte-for-byte wire parity across all layers:** Any change to account offsets, PDA seeds, transcript domain separators, instruction tags, CU limit constants, or proof/memo layouts in `crates/audren-core/` or `program/src/` must match `idl/` (re-run `python3 idl/generate-idl.py && python3 idl/verify-idl.py`), `crates/client/`, `packages/sdk/`, `apps/relay/src/solana/`, and `apps/web/lib/`. Keep `JUPITER_CPI_EXCLUDED_DEXES` synced verbatim across `crates/client/src/router.rs`, `packages/sdk/src/swap.ts`, `apps/relay/src/aggregators/jupiter.ts`, and `apps/web/worker/index.ts`. Keep `packages/sdk/wasm/audren_circuits.wasm` & `apps/web/public/wasm/audren_circuits.wasm` AND `packages/sdk/wasm/audren_joinsplit.pk` & `apps/web/public/wasm/audren_joinsplit.pk` byte-identical.
+## 3. Pinned Toolchain Matrix
+
+Always match CI toolchain pins to avoid non-deterministic builds or lockfile drift:
+
+| Component | Pin | Source of Truth |
+|---|---|---|
+| Rust host toolchain | `1.97.1` (`rustfmt`, `clippy`, `wasm32-unknown-unknown`) | `rust-toolchain.toml`, `.github/workflows/ci.yml` |
+| Solana / Agave CLI & `cargo-build-sbf` | `4.3.0`, platform-tools `v1.57`, `--arch v3` | `scripts/build-sbf.py`, `scripts/upgrade-program.sh`, `program/Cargo.toml` |
+| Verifiable Build Docker image | `solanafoundation/solana-verifiable-build@sha256:12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd` | `scripts/upgrade-program.sh`, `.github/workflows/ci.yml` |
+| `solana-verify` CLI | `v0.5.2` (`--git https://github.com/solana-foundation/solana-verifiable-build --tag v0.5.2 --locked`) | `scripts/upgrade-program.sh` |
+| Program Metadata CLI | `@solana-program/program-metadata@0.11.0` | `scripts/upgrade-program.sh` |
+| Python | `>= 3.11` (`tomllib` stdlib required by `scripts/build-sbf.py`) | `scripts/build-sbf.py`, `idl/*.py` |
+| Node.js & pnpm | Node `22+`, **`pnpm 10`** (CI enforces `--frozen-lockfile` under pnpm 10; if host has pnpm 11, run `CI=1 npx --yes pnpm@10 ...` when updating lockfiles) | `.github/workflows/{ci,deploy,verify-production}.yml`, `{packages/sdk,apps/web,apps/relay}/package.json` |
+| Kotlin / JVM | JDK `21` (Temurin) + Gradle `9.7.1` (no `gradlew` wrapper) | `packages/kotlin/build.gradle.kts`, `.github/workflows/ci.yml` |
+| Swift | Swift `5.10` on macOS 13+ / Xcode (`Darwin` modulemap) | `packages/swift/Package.swift`, `.github/workflows/ci.yml` |
+
+---
+
+## 4. Mandatory Protocol Invariants
+
+1. **Byte-for-byte wire parity across all layers:** Any change to account offsets, PDA seeds, transcript domain separators, instruction tags, CU limit constants, or proof/memo layouts in `crates/audren-core/` or `program/src/` must match `idl/` (re-run `python3 idl/generate-idl.py && python3 idl/verify-idl.py`), `crates/client/`, `packages/sdk/`, `apps/relay/src/solana/`, and `apps/web/lib/`. Keep `JUPITER_CPI_EXCLUDED_DEXES` (8 venues) synced verbatim across `crates/client/src/router.rs`, `packages/sdk/src/swap.ts`, `apps/relay/src/aggregators/jupiter.ts`, and `apps/web/worker/index.ts`. Keep `packages/sdk/wasm/audren_circuits.wasm` == `apps/web/public/wasm/audren_circuits.wasm` AND `crates/audren-circuits/params/audren_joinsplit.pk` == `packages/sdk/wasm/audren_joinsplit.pk` == `apps/web/public/wasm/audren_joinsplit.pk` byte-identical.
 2. **Escrow custody isolation (`ExecViaEscrow`, Tag 6) & atomic WSOL unwrap (`Transact`, Tag 5):**
    - `NullifierPDA` is created before the external DeFi CPI and appended to `NullifierPage`.
-   - `vk_id`, `router_prog`, `router_accounts` hash (normalized with Solana transaction-wide writability promotion across `escrow_pda`, `relayer_fee_recipient`, and `extra_writable_pubkeys`), `router_ix_data`, `relayer_fee`, `fee_on_output`, `relayer_fee_recipient`, `min_amount_out`, `out_stealth_owner`, `out_blinding`, and `72 B` `AUD1DYN1` dynamic XOR-masked memo bytes are bound inside the SHA-256 `ctx_hash`.
+   - `program_id`, `pool_id`, `vk_id`, `out_lane_id`, `escrow_shard`, `change_mask`, `asset_in`, `amount_in`, `asset_out`, `router_prog`, `router_accounts` hash (normalized with Solana transaction-wide writability promotion across `escrow_pda`, `relayer_fee_recipient`, and `extra_writable_pubkeys`), `router_ix_len` + `router_ix_data`, `relayer_fee`, `fee_on_output`, `relayer_fee_recipient`, `min_amount_out`, `out_stealth_owner`, `out_blinding`, `34 B` `dyn_memo_head`, `72 B` `dyn_mask_72` XOR keystream mask (which masks `AUD1DYN1 || actual_out || out_mint` on-chain after CPI), and `change_memos` are bound inside the SHA-256 `ctx_hash`.
    - `vault_auth` and `payer` are never signers on the external CPI; only the selected `escrow` shard PDA (`0..16`) signs.
    - No Audren program, `PoolState`, `GlobalRootHistory`, `LaneTreeState`, pages, `NullifierPDA`, or custody vault may appear in `router_accounts`.
    - `escrow` and canonical escrow token accounts (`validate_canonical_ata`) pass pre- and post-CPI owner, delegate, `close_authority`, lamport non-drain, and net slippage (`actual_out >= min_amount_out`) checks; `EXEC_FLAG_FEE_ON_OUTPUT` deducts relayer fee atomically from output proceeds after CPI. Both `!unwrap_wsol` `Transact` withdrawals and `ExecViaEscrow` input legs enforce post-transfer vault validation, exact outflow delta checks, and anti-aliasing rejecting `recipient`/`relayer_fee_recipient` collisions with `nf0`/`nf1`/`vault_ata` or `vault_auth`-owned ATAs.
    - `Transact` (`Tag 5`, `ASSET_MODE_PUBLIC`) with `WITHDRAW_FLAG_UNWRAP_WSOL` initializes an ephemeral 1-shot `audren_unwrap` PDA (`["audren_unwrap", pool_id_le4, nf0_32]`), transfers WSOL from `vault_auth`'s canonical WSOL ATA, closes `audren_unwrap` atomically to `payer` (refunding temporary rent + WSOL lamports), and transfers exact `amount_out` SOL to `recipient` and optional `relayer_fee` SOL to `fee_recipient` in the same instruction (preserving full-exit pause bypass and read-only `GlobalRootHistory` at account `[2]`).
 3. **Unified SOL=WSOL custody, Token-2022 solvency & hook isolation:** Unified `Deposit` (`Tag 3`) handles both Native SOL (`DEPOSIT_FLAG_NATIVE_SOL` via `SyncNative` into the canonical `vault_auth` WSOL ATA) and SPL / Token-2022 deposits. Both `Deposit` and `ExecViaEscrow` enforce canonical vault ATAs and commit the measured net vault balance delta (`after - before > 0`) so fee-on-transfer (`TransferFeeConfig`) deposits are never credited above the measured net receipt. Token-2022 TLV inspection is gated strictly on `TOKEN_2022_ID`, and transfer-hook mints execute safely with `is_signer` cleared and Audren custody accounts filtered from trailing accounts (preserving `SYSTEM_PROGRAM_ID` in economy 1-input mode).
-4. **16-lane-capable global MASP, inline `GlobalRootHistory`, zero-crank auto-`OpenPage` & governance (`Tag 1` / `Tag 2` / `Tag 4` / `Tag 8`):** The frozen `JoinSplit4AryCircuit` supports 16 lanes (`DEPTH = 20`, 4-ary); `PoolState` starts with `active_lanes = 4` and expands monotonically (`4 -> 8 -> 16`) via `InitLane` without modifying the circuit or breaking historical `GlobalRootHistory` spendability, scaling global tree capacity to `4^20` (`1.099T` notes), isolating per-lane page rollovers (enabling 4-merge Tx v1 batches across distinct lanes), and parallelizing read-only full exits. Unified canonical `vault_auth` ATAs and canonical `NullifierPDA`s are shared across all lanes. Every note-appending `Deposit`, `Transact` (`output_mask != 0`), and `ExecViaEscrow` write-locks the single `GlobalRootHistory` PDA (`accounts[2]`, `10,216 B`, `AUD1RT01`, dual ring: `128`-entry recent `slot_ring` retaining `64–128` active slots / `~13.8s–27.5s` under saturation + `89`-entry stable `epoch_ring` retaining `>= 2,848` slots / `>= 10.2m` with zero idle wall-clock expiry) inline for instant spendability on confirmation (`~150ms` Alpenglow finality) with zero cranks (`InvalidRootRing = 6007`, `RootIndexOutOfBounds = 6008`, `RootHistoryMismatch = 6009`); `Transact` full exits (`output_mask == 0`) lock `GlobalRootHistory` read-only with zero global write-lock contention across Solana's `100M CU` blocks. `InitRootHistory` (`Tag 4`) performs authority-gated one-shot migration on existing pools. Wallets and relayers prepend idempotent `LaneRentVault`-funded `OpenPage` (`Tag 2`) pre-instructions at rollover or `>= 90%` lookahead. `UpdatePool` (`Tag 8`) keeps `root_epoch_interval` immutable after initialization (updating `note_rent_fee` and `nf_rent_fee`), supports 2-step authority transfer (rejecting `AcceptAuthority` once renounced), and allows permanent authority renouncement (forbidden while paused).
-5. **Solana Transaction Version 1 (`0x81`, `4,096 B`) & Calibrated Tight CU Limits:** Every instruction including `Transact` (`192 B` proof) and `ExecViaEscrow` fits comfortably in a single Solana Transaction v1 (`0x81`) with inline `TransactionConfig` and calibrated tight CU limits (`45k` InitPool, `75k` InitLane / InitRootHistory, `40k` OpenPage, `75k` Deposit / `140k` T22 Hook, `165k` Full Exit, `255k` Withdraw / `295k` T22 Hook, `235k` Private 2in/3out, `285k` base `ExecViaEscrow` + router CPI).
-6. **sBPFv3 runtime & Pinocchio discipline:**
-   - Keep `program/`, `tests/mock-router/`, and `tests/mock-hook/` `#![no_std]` on `pinocchio 0.11.1` with zero `serde`/`bincode`/`core::fmt` overhead.
-   - Keep `rent_minimum_balance` reading raw `SysvarRent` (`lamports_per_byte_year` + `exemption_threshold` via pure-integer `u128` exact IEEE-754 binary64 emulation of Agave's `Rent::minimum_balance`) so pre- and post-SIMD-0194 / SIMD-0437 clusters compute exact rent exemption with zero floating-point ops, and keep the `>= 1` lamport zero-rent floor on `create_pda_safe` and `OpenPage` so no Audren PDA can ever be reaped on a zero-rent cluster.
-   - Keep large CPI/verifier stack buffers `#[inline(never)]` and place scratch regions in disjoint compile-time-checked slices of Solana's `32 KiB` SBF heap (`pinocchio::no_allocator!()`, zero `liballoc`) well under Solana's `4,096 B` stack frame limit.
-   - Every on-chain account (`SubtreePage` `8,256 B`, `SubtreeRootPage` `9,664 B`, `MemoPage` `10,240 B`, `NullifierPage` `9,664 B`, `GlobalRootHistory` `10,216 B`) stays within Solana's `10,240 B` CPI allocation limit with zero `realloc`.
+4. **16-lane-capable global MASP, inline `GlobalRootHistory`, zero-crank auto-`OpenPage` & governance (`Tag 1` / `Tag 2` / `Tag 4` / `Tag 8`):** The frozen `JoinSplit4AryCircuit` supports 16 lanes (`DEPTH = 20`, 4-ary). On-chain, `InitPool` starts `active_lanes = 0` and each `InitLane` appends sequentially (`lane_id == cfg.active_lanes`, `+1` up to `16`); Pool #0 launches operationally with `DEFAULT_INITIAL_LANES = 4` active lanes and scales `4 -> 8 -> 16` without modifying the circuit or breaking historical `GlobalRootHistory` spendability. Every note-appending `Deposit`, `Transact` (`output_mask != 0`), and `ExecViaEscrow` write-locks `GlobalRootHistory` (`accounts[2]`, `10,216 B`, `AUD1RT01`, dual ring: `128`-entry recent `slot_ring` retaining `64–128` active slots / `~13.8s–27.5s` under saturation + `89`-entry stable `epoch_ring` retaining `2,816–2,848` active slots / `~9.4–10.2m` under continuous activity at `epoch_interval = 32` with zero idle wall-clock expiry) inline for instant spendability on confirmation (`~150ms` Alpenglow finality) with zero cranks (`InvalidRootRing = 6007`, `RootIndexOutOfBounds = 6008`, `RootHistoryMismatch = 6009`); `Transact` full exits (`output_mask == 0`) lock `GlobalRootHistory` read-only with zero global write-lock contention. `InitRootHistory` (`Tag 4`) performs authority-gated one-shot migration on existing pools. Wallets and relayers prepend idempotent `LaneRentVault`-funded `OpenPage` (`Tag 2`) pre-instructions at rollover or `>= 90%` lookahead. `UpdatePool` (`Tag 8`) keeps `root_epoch_interval` immutable after initialization, updates `note_rent_fee` / `nf_rent_fee`, supports 2-step authority transfer (rejecting `AcceptAuthority` once renounced), and allows permanent authority renouncement (forbidden while paused).
+5. **Solana Transaction Version 1 (`0x81`, `4,096 B`) & Calibrated Tight CU Limits:** Every instruction fits in a single Solana Transaction v1 (`0x81`) with inline `TransactionConfig` and calibrated tight `CU_LIMIT_*` budgets (`45k` InitPool, `75k` InitLane / InitRootHistory, `40k` OpenPage, `75k` Deposit / `140k` T22 Hook, `165k` Full Exit, `255k` Withdraw / `295k` T22 Hook, `235k` Private 2in/3out, `285k` base `ExecViaEscrow` + router CPI; `SetPaused`/`UpdatePool` recommend `25k`).
+6. **sBPFv3 runtime & Pinocchio discipline:** See [`program/AGENTS.md`](program/AGENTS.md) for the exact `#![no_std]` Pinocchio `0.11.1` rules, 32 KiB disjoint SBF heap arenas, 4 KiB stack frame (`#[inline(never)]`) discipline, pure-`u128` IEEE-754 `SysvarRent` emulation, `>= 1` lamport zero-rent floor, and `<= 10,240 B` zero-`realloc` account ceilings.
 
-## On-chain upgrade & compliance continuity (MANDATORY)
+---
+
+## 5. Deterministic WASM Prover Rebuild & 6-File Pin Checklist
+
+Whenever `crates/audren-circuits` changes (never change the R1CS constraints without a new ceremony!), CI checks bit-for-bit equality against a fresh host-path-free build. Rebuild with exact path remapping and update all 6 pin/cache-buster sites:
+
+```bash
+rustup target add wasm32-unknown-unknown
+CARGO_HOME_EFF="${CARGO_HOME:-$HOME/.cargo}"
+CARGO_INCREMENTAL=0 RUSTFLAGS="--remap-path-prefix=${CARGO_HOME_EFF}=/cargo --remap-path-prefix=$(pwd)=/audren" \
+  cargo build -p audren-circuits --target wasm32-unknown-unknown --release --no-default-features --features wasm
+cp target/wasm32-unknown-unknown/release/audren_circuits.wasm packages/sdk/wasm/audren_circuits.wasm
+cp target/wasm32-unknown-unknown/release/audren_circuits.wasm apps/web/public/wasm/audren_circuits.wasm
+sha256sum packages/sdk/wasm/audren_circuits.wasm
+```
+
+Then update `CANONICAL_WASM_BYTES`, `CANONICAL_WASM_SHA256`, and `?v=<first-8-hex>` in all 6 files (automatically enforced by `python3 idl/verify-idl.py`):
+1. `packages/sdk/src/constants.ts` (then rebuild `pnpm --dir packages/sdk build`)
+2. `apps/web/public/wasm/prover-worker.js`
+3. `apps/web/lib/prover-worker-client.ts` (`PROVER_WORKER_URL` `?v=` must equal `sha256sum apps/web/public/wasm/prover-worker.js | cut -c1-8`)
+4. `apps/web/lib/audren-prover.ts`
+5. `apps/web/scripts/e2e-full-audit.ts`
+6. `apps/web/scripts/e2e-web-ui.ts`
+
+---
+
+## 6. On-Chain Upgrade & Compliance Continuity (2-Commit Mainnet Release Pattern)
 
 Every program change, release, and cluster upgrade MUST keep all six trust surfaces strictly synchronized with zero drift — never run raw `solana program deploy` without carrying forward metadata, build attestation, GitHub Release, and web register parity:
 
-1. **Deterministic sBPFv3 binary, `.security.txt` & Mainnet Ceremony VK:** Every Solana program crate (`program/`, `tests/mock-router/`, `tests/mock-hook/`) keeps `[lib] name` explicitly set, `[workspace.metadata.cli] solana` pinned to the exact Agave version in `scripts/build-sbf.py` and `scripts/upgrade-program.sh`, and `.security.txt` (`email:security@audren.xyz`) bound to `env!("CARGO_PKG_VERSION")`. Mainnet releases MUST verify against the frozen Perpetual Powers of Tau + BGM17 Phase-2 ceremony verifying key (`program/src/vk_generated.rs` & `ceremony/transcript.json`) and build deterministically in Docker via `./scripts/upgrade-program.sh build-verifiable`.
-2. **Zero-drift local parity across IDLs, 4 SDKs, WASM prover, Relayer, Web & Docs:** Any protocol or version change must align all 12 release manifests, regenerate `idl/*` and `packages/sdk/src/idl.ts` via `python3 idl/generate-idl.py`, rebuild `audren_circuits.wasm` into `packages/sdk/wasm/` and `apps/web/public/wasm/` when `crates/audren-circuits` changes, regenerate Swift/Kotlin bindings via `./scripts/build-mobile-sdks.sh bindings` when `crates/audren-ffi` changes, update `apps/web/lib/protocol.ts` and `docs/DEPLOYMENTS.md`, and pass `python3 idl/verify-idl.py`.
-3. **On-chain Solana Program Metadata (`ProgM6JCCvbYkfKqJYHePx4xxSUSqJp7rh8Lyv7nk7S`):** Every Devnet and Mainnet program upgrade MUST republish and round-trip verify both canonical `security` (`GU7K3e7p8zUHoKQuQ1fidi9atxQc3UN1e3Q1Xomzs2Lj`) and `idl` (`5QoLwK1C3NpUXjsHEV14RsQE65MaaiT9WxGvoTyxBPsn`) accounts via `./scripts/upgrade-program.sh <devnet|mainnet>`.
-4. **Solana Verified Builds (`verifycLy8mB96wd9wqq3WDXQwM4oU6r42Th37Db9fC`):** Every Mainnet upgrade MUST come from a clean, pushed commit on `https://github.com/audren-xyz/audren`, update the Otter Verify PDA (`FUQpuou8R4iDA5iMVTZiCB6X8uMdWdhSXxgo85Viv4Qt`), and pass OtterSec remote attestation (`verify.osec.io`).
-5. **Annotated Git Tag & GitHub Release (`v<version>`):** Every Mainnet upgrade cuts an annotated git tag `v<version>` and publishes a GitHub Release attaching `audren.so`, `audren.so.sha256`, `audren_joinsplit.pk`, `transcript.json`, `audren.codama.json`, `audren.anchor.json`, and `security.json`.
-6. **Live Web App & Relayer parity + timeless docs:** Keep `apps/web/lib/protocol.ts`, `apps/web`, and `apps/relay` synced with live deployments. Keep all docs, READMEs, IDLs, and comments strictly present-tense and authoritative.
+1. **Deterministic sBPFv3 binary, `.security.txt` & Mainnet Ceremony VK:** `program/`, `tests/mock-router/`, and `tests/mock-hook/` keep `[lib] name` explicitly set and `[workspace.metadata.cli] solana` pinned to `scripts/build-sbf.py` / `scripts/upgrade-program.sh` (`4.3.0`). `program/src/lib.rs` and `tests/mock-router/src/lib.rs` embed `.security.txt` (`email:security@audren.xyz`, `env!("CARGO_PKG_VERSION")`). Mainnet builds MUST use Docker via `./scripts/upgrade-program.sh build-verifiable`.
+2. **Zero-drift local parity across 12 manifests, IDLs, 4 SDKs, WASM prover, Relayer, Web & Docs:** Align all 12 version manifests (`Cargo.toml` workspace, `program/Cargo.toml`, `crates/{audren-core,audren-circuits,client,audren-ffi}/Cargo.toml`, `tests/{mock-router,mock-hook}/Cargo.toml`, `packages/sdk/package.json`, `apps/{relay,web}/package.json`, `packages/kotlin/build.gradle.kts`) plus `apps/web/scripts/e2e-full-audit.ts` version assertion and `README.md` release badge; run `python3 idl/generate-idl.py && python3 idl/verify-idl.py`; rebuild `packages/sdk` before running `upgrade-program.sh`; run `./scripts/build-mobile-sdks.sh bindings` only when `crates/audren-ffi` exports change.
+3. **Commit 1 -> Deploy -> Verify -> Tag -> Release (2-Commit Choreography):**
+   - **Commit 1:** Clean source + 12 manifests pushed to `origin/main` (required because OtterSec remote attestation clones the pushed commit).
+   - Run `pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk build`.
+   - Run `./scripts/upgrade-program.sh build-verifiable` (produces `program/target/deploy/audren.so` + `audren.verifiable.json` stamped with `HEAD`).
+   - Run `./scripts/upgrade-program.sh devnet` first, then `./scripts/upgrade-program.sh mainnet` (deploys Docker ELF, auto-runs `[1c]` `InitRootHistory` if needed, publishes & round-trip verifies on-chain Program Metadata `security` `GU7K3e7p8zUHoKQuQ1fidi9atxQc3UN1e3Q1Xomzs2Lj` and `idl` `5QoLwK1C3NpUXjsHEV14RsQE65MaaiT9WxGvoTyxBPsn` under `ProgM6JCCvbYkfKqJYHePx4xxSUSqJp7rh8Lyv7nk7S`, updates Otter Verify PDA `FUQpuou8R4iDA5iMVTZiCB6X8uMdWdhSXxgo85Viv4Qt` under `verifycLy8mB96wd9wqq3WDXQwM4oU6r42Th37Db9fC`, polls `verify.osec.io`, cuts an annotated `v<version>` tag, and publishes the GitHub Release attaching `audren.so`, `audren.so.sha256`, `audren_joinsplit.pk`, `transcript.json`, `audren.codama.json`, `audren.anchor.json`, and `security.json`).
+   - **Warning:** GitHub tag ruleset `"Protect release tags"` (`id: 28192228`) locks `refs/tags/v*` with **zero bypass actors** — once pushed, a `v*` tag is permanently immutable.
+   - **Commit 2:** Update `apps/web/lib/protocol.ts` and `docs/DEPLOYMENTS.md` with Commit 1's SHA, ELF size/SHA-256, `solana-verify` executable hash, and deployment slot; run `python3 idl/verify-idl.py`; push to `main`; deploy `apps/web` & `apps/relay`; audit live parity with `./scripts/upgrade-program.sh check mainnet`.
 
-## Open-source hygiene & secret safety (MANDATORY)
+---
 
-- **NEVER commit secrets, private RPC URLs, Cloudflare `account_id`s, or operator keypairs.**
-- Local operator files live strictly in gitignored paths: `.credentials/`, `apps/relay/wrangler.prod.jsonc`, `apps/web/wrangler.prod.jsonc`, `apps/relay/.dev.vars`, `apps/web/.dev.vars`.
-- Public tracked `wrangler.jsonc` files must remain 100% self-hostable out of the box.
+## 7. CI/CD Workflows, GitHub Rulesets & Dependabot
+
+- **`.github/workflows/ci.yml` (`CI`):** Runs on `push` to `main`, `tags: ['v*']`, `pull_request`, and `workflow_dispatch`. All **4 jobs** are required status checks under branch ruleset `"Protect main branch"` (`id: 28192225`, blocks deletion & force-push):
+  1. `Zero-Drift & Docs Verification` (`python3 idl/verify-idl.py` + `bash -n` / `py_compile` / `node --check` on `scripts/`).
+  2. `Rust Circuits, sBPFv3, SDK, FFI & Kotlin (Android/JVM)` (clippy `-D warnings` across all 4 Cargo manifests, unit/circuit/ceremony/conformance tests, bit-for-bit WASM rebuild check, Docker `solana-verifiable-build` sBPFv3 builds + `litesvm_e2e` + `cross_sdk_litesvm`, Kotlin `gradle test`).
+  3. `Swift (iOS/macOS) SDK Conformance` (`macos-latest`, `cargo build -p audren-ffi --release`, `swift test`).
+  4. `TypeScript SDK, Relayer & Web App Build` (`packages/sdk`, `apps/relay` + `wrangler deploy --dry-run`, `apps/web` `check` + `e2e:audit` + `.well-known/security.txt` + 3-copy WASM SHA-256 parity + **zero-slop/SEO HTML/CSS audit** + `wrangler deploy --dry-run`).
+- **`.github/workflows/verify-production.yml` (`Production Verification`):** Runs automatically after `CI` succeeds on `main`, every 6 hours (`0 */6 * * *`), and via `workflow_dispatch`. Audits live `https://audren.xyz` (`e2e:api`, `e2e:ui`, `/.well-known/security.txt`, live WASM SHA-256 == repo WASM), live `https://relay.audren.xyz` (`/health`, `/v1/info` Mainnet & Devnet configured), and live Solana Mainnet OtterSec `verify.osec.io` parity against `apps/web/lib/protocol.ts`.
+- **`.github/workflows/deploy.yml` (`CD (Deploy Production)`):** Runs automatically after `CI` succeeds on `main`, or via `workflow_dispatch` (`target: all | web | relay`). Uses the `main`-locked GitHub **`production` environment** secrets (`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `WRANGLER_WEB_PROD_CONFIG`, `WRANGLER_RELAY_PROD_CONFIG`). On `workflow_run`, gracefully skips if `CLOUDFLARE_API_TOKEN` is unset (operators deploy locally via `pnpm deploy:prod`); on `workflow_dispatch`, fails loudly if credentials are missing. Runs post-deploy live verification immediately.
+- **`.github/dependabot.yml`:** Weekly grouped minor/patch updates across Cargo (`/`), npm (`/packages/sdk`, `/apps/relay`, `/apps/web`), and `github-actions`; ignores all `version-update:semver-major` bumps globally and ignores exact-pinned `litesvm` & `agave-feature-set`. Isolated sBPFv3 manifests (`program/`, `tests/mock-router/`, `tests/mock-hook/`) are intentionally excluded from Dependabot.
+- **Cross-repo sync order:** When updating `audren`, always: (1) verify & push `audren` `main`, (2) deploy Cloudflare `apps/relay` & `apps/web` if changed, (3) sync `audren-xyz/examples` (`(cd ../examples && cargo update --manifest-path rust/Cargo.toml -p audren-client -p audren-core -p audren-circuits)`, verify 4-language parity, push), (4) update `audren-xyz/.github` if release/protocol capabilities changed, (5) watch all GitHub Actions runs finish green.
+
+---
+
+## 8. Open-Source Hygiene & Credential Boundaries (MANDATORY)
+
+- **NEVER commit or print secrets, private RPC URLs, Cloudflare `account_id`s, custom domain routes, private service bindings, or operator keypairs in public git.**
+- **Local gitignored operator files:**
+  - `.credentials/operator.env` (`MAINNET_RPC_URL`, `DEVNET_RPC_URL`, `AUDREN_KEYPAIR_PATH`)
+  - `.credentials/funder.json` (default `AUDREN_KEYPAIR_PATH` for `scripts/upgrade-program.sh`)
+  - `.credentials/permanent/program-account-keypair.json` (permanent program keypair backup)
+  - `.credentials/relayer-{mainnet,devnet}.json` (local relayer fee-payer keypairs)
+  - `apps/relay/wrangler.prod.jsonc`, `apps/web/wrangler.prod.jsonc`, `apps/relay/.dev.vars`, `apps/web/.dev.vars`
+- **GitHub Actions `production` environment secrets (separate from local disk):** `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `WRANGLER_WEB_PROD_CONFIG`, `WRANGLER_RELAY_PROD_CONFIG`.
+- Public tracked `wrangler.jsonc` files must remain 100% self-hostable (checked by `idl/verify-idl.py`: zero `account_id`, zero `routes`, zero private RPC hostnames).
 - Never hardcode or fall back to throttled public Solana RPC endpoints.
 - Never run `solana program close` on `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`.
 
-## Verification commands
+---
+
+## 9. Quick Debugging & Triage Index
+
+| Symptom / Area | Where to Look First |
+|---|---|
+| `idl/verify-idl.py` failure | Run `python3 idl/verify-idl.py`; check stale IDL (`python3 idl/generate-idl.py`), broken relative markdown links, forbidden tokens, WASM/PK/worker `?v=` pin mismatch, or missing Swift/Kotlin UniFFI exports/redaction. |
+| `cross_sdk_litesvm` or `apps/{web,relay}` fails with missing `@audren/sdk` | Build `packages/sdk/dist/` first: `pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk build`. |
+| `program/` stack overflow, heap panic, or CU regression | See [`program/AGENTS.md`](program/AGENTS.md); rebuild ELFs with `scripts/build-sbf.py` and run `cargo test -p audren-client --release --test litesvm_e2e -- --nocapture`. |
+| Browser WASM prover fails (`rc=-6`, hash mismatch, stale cached `.wasm`) | See [`apps/web/AGENTS.md`](apps/web/AGENTS.md) & [`packages/sdk/AGENTS.md`](packages/sdk/AGENTS.md); check all 6 `?v=` / SHA-256 pin files and `public/_headers` immutable cache rule. |
+| Landing page CI fails HTML/CSS gate | See [`apps/web/AGENTS.md`](apps/web/AGENTS.md); check zero-slop rules (no `<strong>`, no em-dash `—`, no `font-weight >= 600`, no `italic`, no `text-transform: uppercase`, `og:url` + `twitter:card`). |
+| Relayer returns `400`, `402`, `409`, `429`, `502`, or `503` | See [`apps/relay/AGENTS.md`](apps/relay/AGENTS.md) error-code triage matrix (`FIREWALL_REJECTED`, `FEE_REQUIRED`, `REVERT_BURN_CIRCUIT_BREAKER`, `SLOT_SKEW`, `LANE_ROLLOVER_BUSY`, `BROADCAST_AMBIGUOUS`). |
+| `pnpm install --frozen-lockfile` fails locally with `ERR_PNPM_IGNORED_BUILDS` | Host has pnpm 11 while CI pins pnpm 10; run `CI=1 npx --yes pnpm@10 ...`. |
+| Swift / Kotlin test fails with `UnsatisfiedLinkError` or missing `libaudren_ffi` | Run `cargo build -p audren-ffi --release` (no need to run `bindings` unless `crates/audren-ffi` changed); set `AUDREN_FFI_LIB_DIR` if using a custom target dir. |
+
+---
+
+## 10. Cold-Start Verification Commands (Exact CI-Aligned Order)
 
 ```bash
+# 1. Zero-drift verifier & script syntax checks
+python3 idl/verify-idl.py
+bash -n scripts/upgrade-program.sh scripts/build-mobile-sdks.sh
+python3 -m py_compile scripts/build-sbf.py idl/generate-idl.py idl/verify-idl.py
+node --check scripts/live-cluster-e2e.mjs
+
+# 2. Rust isolated program manifests + host workspace (check, clippy -D warnings, tests, ceremony)
 cargo check --manifest-path program/Cargo.toml
 cargo check --manifest-path program/Cargo.toml --features no-entrypoint
+cargo clippy --manifest-path program/Cargo.toml -- -D warnings
+cargo clippy --manifest-path program/Cargo.toml --features no-entrypoint -- -D warnings
 cargo test --manifest-path program/Cargo.toml
-cargo check --manifest-path tests/mock-router/Cargo.toml
-cargo check --manifest-path tests/mock-hook/Cargo.toml
-cargo check --workspace --tests
+cargo clippy --manifest-path tests/mock-router/Cargo.toml -- -D warnings
+cargo clippy --manifest-path tests/mock-hook/Cargo.toml -- -D warnings
+cargo clippy --workspace --tests -- -D warnings
 cargo test -p audren-core
 cargo test -p audren-circuits --release
-python3 idl/verify-idl.py
+cargo run -p audren-circuits --release --bin ceremony -- verify \
+  --transcript ceremony/transcript.json \
+  --pk crates/audren-circuits/params/audren_joinsplit.pk \
+  --vk-rs program/src/vk_generated.rs
+cargo test -p audren-client --release --lib
+cargo test -p audren-client --release --test conformance_vectors
+cargo test -p audren-ffi --release --test conformance_ffi
+
+# 3. TypeScript SDK (MUST build before apps/relay, apps/web, and cross_sdk_litesvm)
+pnpm --dir packages/sdk install --frozen-lockfile
 pnpm --dir packages/sdk typecheck && pnpm --dir packages/sdk test
+
+# 4. Privacy Relayer & Web App (with wrangler bundle dry-runs)
+pnpm --dir apps/relay install --frozen-lockfile
 pnpm --dir apps/relay typecheck && pnpm --dir apps/relay test
+pnpm --dir apps/relay exec wrangler deploy --dry-run --outdir /tmp/wrangler-relay-dry && rm -rf /tmp/wrangler-relay-dry
+
+pnpm --dir apps/web install --frozen-lockfile
 pnpm --dir apps/web check && pnpm --dir apps/web e2e:audit
+pnpm --dir apps/web exec wrangler deploy --dry-run --outdir /tmp/wrangler-web-dry && rm -rf /tmp/wrangler-web-dry
+
+# 5. Deterministic sBPFv3 ELFs & full LiteSVM + Cross-SDK suites
+python3 scripts/build-sbf.py --manifest-path program/Cargo.toml --sbf-out-dir target/deploy
+python3 scripts/build-sbf.py --manifest-path tests/mock-router/Cargo.toml --sbf-out-dir target/deploy
+python3 scripts/build-sbf.py --manifest-path tests/mock-hook/Cargo.toml --sbf-out-dir target/deploy
+cargo test -p audren-client --release --test litesvm_e2e -- --nocapture
+cargo test -p audren-ffi --release --test cross_sdk_litesvm -- --nocapture
+
+# 6. Mobile SDKs (use `cargo build -p audren-ffi --release`; only run `bindings` when editing crates/audren-ffi)
+cargo build -p audren-ffi --release
+(cd packages/swift && swift test)     # macOS 13+ / Swift 5.10
+(cd packages/kotlin && gradle test)   # JDK 21 + Gradle 9.7.1
 ```

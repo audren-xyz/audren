@@ -2,13 +2,15 @@
 
 Standalone, open-source, router-agnostic Cloudflare Worker Privacy Relayer for the **Audren** shielded protocol (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`).
 
-`audren-relay` allows Audren users and integrators to submit private transfers (including up to 4 parallel `2 -> 1` private merge batches), withdrawals, atomic WSOL unwraps, and protocol-agnostic DeFi swaps in **one Solana Transaction Version 1 (`0x81`, `4,096 B`)** without their public wallet ever signing or appearing as a fee payer on-chain. The protocol is completely relayer-agnostic: anyone can deploy their own instance in under 5 minutes (see [`../../docs/DEPLOY_YOUR_OWN_RELAY.md`](../../docs/DEPLOY_YOUR_OWN_RELAY.md)) and point the Audren Web UI ("Use Your Own Relay") or `@audren/sdk` at it.
+`audren-relay` allows Audren users and integrators to submit private transfers (including up to 4 parallel `2 -> 1` private merge batches), withdrawals, atomic WSOL unwraps, and protocol-agnostic DeFi swaps in **one Solana Transaction Version 1 (`0x81`, `4,096 B`)** without their public wallet ever signing or appearing as a fee payer on-chain. The protocol is completely relayer-agnostic: anyone can deploy their own instance in under 5 minutes (see [`../../docs/DEPLOY_YOUR_OWN_RELAY.md`](../../docs/DEPLOY_YOUR_OWN_RELAY.md)) and point the Audren Web UI ("Use your own relay") or `@audren/sdk` at it.
+
+For deep firewall invariants, TOCTOU defenses, Durable Object schema, and the full HTTP error-code triage matrix, see [`AGENTS.md`](AGENTS.md).
 
 ## Privacy boundary
 
 Anyone can operate a compatible relay; users can choose a provider or submit directly. A relay supplies the network fee payer without receiving user spending keys. Public deposits, withdrawals, and external DeFi details remain observable by design. Relaying separates the user wallet from the fee-payer field; it does not guarantee that other evidence cannot link activity.
 
-The service sees connection metadata and public instruction/quote parameters. `src/policy/guard-do.ts` generates a random 32-byte secret salt rotated and purged daily strictly in memory inside the `RelayGuard` Durable Object (never persisted to SQLite storage), never derived from any public key or environment variable, and hashes client IPs strictly inside the Durable Object. `inflight_nullifiers` stores only `(nullifier, expires_at)` with zero IP-hash linkage. Its `prune` method removes expired entries during guard operations (`DAY_MS`, `HOUR_MS`, `INFLIGHT_TTL_MS`). Hashing is not anonymization, and infrastructure logs are a separate operator responsibility.
+The service sees connection metadata and public instruction/quote parameters. `src/policy/guard-do.ts` generates a random 32-byte secret salt rotated and purged daily strictly in memory inside the `RelayGuard` Durable Object (never persisted to SQLite storage), never derived from any public key or environment variable, normalizes IPv6 addresses to `/64`, and hashes client IPs strictly inside the Durable Object. `inflight_nullifiers` stores only `(nullifier, expires_at, owner_token)` with zero IP-hash linkage. Its `prune` method removes expired entries during guard operations (`DAY_MS`, `HOUR_MS`, `INFLIGHT_TTL_MS`). Hashing is not anonymization, and infrastructure logs are a separate operator responsibility.
 
 ## How it fits together
 
@@ -21,9 +23,9 @@ The service sees connection metadata and public instruction/quote parameters. `s
   audren-relay (Cloudflare Worker + SQLite Durable Object `RelayGuard`)
     │  • Firewall: allows ONLY Audren Tag 5 (`Transact`, vk_id=0, 380 B fixed) & Tag 6 (`ExecViaEscrow`, vk_id=0, 560 B fixed), canonical `GlobalRootHistory` (`audren_roots`) at [2] (read-only on full exits), canonical ATAs, accounts[0] == relayer, 0 extra signers
     │  • Zero-crank Auto-OpenPage: inline idempotent `OpenPage` (Tag 2) at exact rollover boundaries & `>= 90%` lane occupancy when `LaneRentVault` covers rent
-    │  • Live RPC pricing: fetches mint decimals/program & live rent schedule (`MemoPage` 10,240 B / 96 notes) via Solana RPC
+    │  • Live RPC pricing: fetches mint decimals/program & live rent schedule (`MemoPage` 10,240 B / 96 notes) via Solana RPC + Jupiter Price API v3
     │  • Pre-flight simulation: verifies exact lamport outflow, Mode 1 shielded cm2 fee(s) (via read-only FVK), or Mode 2/3 fee inflow
-    │  • Atomic RelayGuard reservation: ephemeral daily-salted IP rate limits, daily SOL budget, per-lane `open_page_locks` & IP-unlinked nullifier locks
+    │  • Atomic RelayGuard reservation: ephemeral daily-salted IP rate limits, daily SOL & revert-burn circuit breakers, per-lane `open_page_locks` & IP-unlinked nullifier locks
     │  • Signs & broadcasts single Solana Transaction v1 (`0x81`, <= 4,096 B) with calibrated tight CU limits
     ▼
   Solana Mainnet & Devnet RPC
@@ -32,17 +34,17 @@ The service sees connection metadata and public instruction/quote parameters. `s
 ## Layout
 
 ```text
-src/index.ts                  HTTP router, relayer rotation, inline auto-OpenPage, tight CU compilation, simulation accounting, broadcast
-src/env.ts                    Environment & Wrangler var parser (`RelayPolicyConfig`, multi-payer & FVK config)
+src/index.ts                  HTTP router, relayer rotation, inline auto-OpenPage, tight CU compilation, simulation accounting, broadcast & cron coordinator
+src/env.ts                    Environment & Wrangler var parser (`RelayPolicyConfig`, multi-payer, FVK & circuit-breaker config)
 src/types.ts                  Wire & internal request/response types
 src/policy/firewall.ts        Zero-trust Audren v1.3.0 Tag 5 / Tag 6 / batch, GlobalRootHistory & allowlisted preInstruction firewall
-src/policy/pricing.ts         Dynamic SwapFeePlan & native fee-quote calculation from live rent (default omitNf1=false)
-src/policy/guard-do.ts        SQLite Durable Object (`RelayGuard`) ephemeral daily IP salt, IP-unlinked nullifier locks, open_page_locks & budget ledger
+src/policy/pricing.ts         Dynamic SwapFeePlan, Jupiter Price API v3 oracle & native fee-quote calculation from live rent (default omitNf1=false)
+src/policy/guard-do.ts        SQLite Durable Object (`RelayGuard`, 8 tables: ephemeral daily IP salt, IP-unlinked nullifier locks, open_page_locks, daily_revert_burns, pending_broadcasts, refill_locks)
 src/solana/codec.ts           Base58, ATA builder, Solana Transaction v1 (`0x81`) serializer
-src/solana/audren.ts          Audren v1.3.0 PoolState / LaneTreeState / GlobalRootHistory / Page decoders, canonical ATA checks & rollover/lookahead helpers (via `@audren/sdk`)
+src/solana/audren.ts          Audren v1.3.0 PoolState / LaneTreeState / GlobalRootHistory / Page decoders, canonical ATA & mint safety checks, rollover/lookahead helpers (via `@audren/sdk`)
 src/solana/rpc.ts             Solana JSON-RPC client (`fetchMintMetasWithData`, `fetchLiveRentSchedule`, Token-2022 fee deduction, `simulateV1Transaction`)
 src/aggregators/              Pluggable DEX adapters: `jupiter.ts`, `bedrock.ts`, `dflow.ts`, `titan.ts`, `okx.ts`, `registry.ts`
-src/cron/refill.ts            `*/2 * * * *` scheduled treasury SOL auto-refill from collected fee tokens (100% zero-crank)
+src/cron/refill.ts            Treasury SOL auto-refill from collected fee tokens (run alongside `reconcilePendingBroadcasts` on `*/2 * * * *`)
 scripts/bootstrap-relayer.ts  Idempotent keypair creation, funding & common ATA pre-opening
 scripts/e2e-relay.ts          Live empirical E2E suite (health, info, multi-aggregator quotes, firewall rejections)
 wrangler.jsonc                Self-hostable open-source Cloudflare Worker configuration
@@ -53,48 +55,59 @@ wrangler.jsonc                Self-hostable open-source Cloudflare Worker config
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/health` | Service liveness check (`version`, `programId`, `rootsPda`) |
-| `GET` | `/v1/info?cluster=mainnet\|devnet` | Service `version`, canonical Pool #0 `rootsPda` (`249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7`), rotated relayer pubkey + full `relayerPubkeys`, live SOL balance, live on-chain rent schedule, optional shielded fee address (`FullViewingKey`), active aggregators, and policy limits |
+| `GET` | `/` , `/health` | Service liveness check (`version`, `programId`, `rootsPda`; `/` also lists `endpoints`) |
+| `GET` | `/v1/info?cluster=mainnet\|devnet` | Service `version`, canonical Pool #0 `rootsPda` (`249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7`), rotated relayer pubkey + full `relayerPubkeys`, live SOL balance & `lowBalance`, live on-chain rent schedule, optional shielded fee address (`FullViewingKey`), `supportedOperations`, `allowedPreIxPrograms`, `auditedSwapRouterPrograms`, `selfPayFeeMints`, active aggregators, and policy limits |
 | `GET` | `/v1/aggregators` | Configured DEX aggregators and per-adapter capabilities |
 | `GET` | `/v1/stats` | Daily aggregate relay counts and remaining sponsor budget (zero PII) |
 | `GET` | `/v1/fee-quote` | Dynamic `relayer_fee` quote (default `omitNf1=false` across all ops, random `shardId` for `exec_escrow`): flat per-mint shielded `cm2` fee for `transfer` (`amount` omitted/ignored) and self-paying quotes for `withdraw` (`WITHDRAW_FLAG_UNWRAP_WSOL`) & `ExecViaEscrow` (`EXEC_FLAG_FEE_ON_OUTPUT`) |
-| `GET` / `POST` | `/v1/swap/quote` | Multi-aggregator swap quote (`jupiter`, `bedrock`, `dflow`, `titan`, `okx`, or `auto` parallel race; random `shardId` when omitted) with Token-2022 `TransferFeeConfig` net input deduction + dynamic `SwapFeePlan` |
+| `GET` / `POST` | `/v1/swap/quote` | Multi-aggregator swap quote (`jupiter`, `bedrock`, `dflow`, `titan`, `okx`, or `auto` parallel race; defaults `onlyDirectRoutes=true`, `includeFee=false`, random `shardId`) with Token-2022 `TransferFeeConfig` net input deduction + dynamic `SwapFeePlan` |
 | `POST` | `/v1/swap/instructions` | Normalized `swapInstruction`, `missingAtas`, `lookupTables`, tight `computeUnitLimit`, and fee-account wiring for `ExecViaEscrow` |
 | `POST` | `/v1/relay/submit` | Firewall (single Tag 5 / 1..=4 private Tag 5 batch / Tag 6 + allowlisted zero-signer `preInstructions`) -> inline exact & `>= 90%` lookahead `OpenPage` prepending -> tight CU compilation -> `simulateV1Transaction` -> atomic `RelayGuard` reserve -> Solana Transaction v1 (`0x81`, `<= 4,096 B`) sign, send & confirm |
-| `POST` | `/v1/admin/refill` | Manual treasury auto-refill trigger (authenticated via constant-time `x-admin-token`) |
+| `POST` | `/v1/admin/refill` | Manual pending-broadcast reconciliation (`reconcilePendingBroadcasts`) + locked treasury auto-refill (`runLockedAutoRefill`) trigger (authenticated via constant-time `x-admin-token`) |
 
 ## Pluggable aggregators & 3-mode fee economics
 
-- **Standardized multi-aggregator routing:** Every DEX adapter (`jupiter`, `bedrock`, `dflow`, `titan`, `okx`) uses the same credential convention (`<PROVIDER>_API_KEY` and optional `<PROVIDER>_API_URL`). Select `provider` per request or pass `auto` to race all configured adapters in parallel for the highest `outAmount`.
+- **Multi-aggregator routing & Jupiter Price v3 oracle:** Select `provider` per request or pass `auto` to race all configured adapters in parallel (`findExcludedCpiVenue` enforces the 8 CPI-excluded venues across all 5 adapters). Exact credentials differ per adapter:
+  - `jupiter` / `dflow`: `*_API_KEY` or `*_API_URL` (`JUPITER_API_KEY` also powers Jupiter Price API v3 `/price/v3` for non-WSOL USD fee pricing and treasury refill — without it, only WSOL self-prices 1:1 with SOL).
+  - `bedrock` / `titan`: `*_API_URL` is **required** (`*_API_KEY` optional); operators enabling Bedrock should also add its router ID to `AUDITED_SWAP_ROUTER_PROGRAMS`.
+  - `okx`: **all three** of `OKX_API_KEY`, `OKX_SECRET_KEY`, and `OKX_PASSPHRASE` are required (`OKX_API_URL` optional).
 - **Mode 1 — Shielded private transfer & merge batch fee (`Tag 5`, `ASSET_MODE_PRIVATE`):** When `MAINNET_RELAYER_FVK_JSON` / `DEVNET_RELAYER_FVK_JSON` is configured, the hot Worker decrypts `106 B` output memo `cm2` (across single or 1..=4 batched `2 -> 1` merge instructions) using its read-only `FullViewingKey` (zero spend key on the Worker) and verifies `cm2 == Poseidon5(owner, asset_id, fee_amount, blinding)` before relaying.
-- **Mode 2 — Public withdraw & atomic WSOL unwrap (`Tag 5`, `ASSET_MODE_PUBLIC`):** Reimburses the relayer via `relayer_fee` (quoted by `/v1/fee-quote`, covering 100% of live gas, rent, and any ATA creation) or atomic `WITHDRAW_FLAG_UNWRAP_WSOL` when funding a 0-SOL wallet or DeFi session keypair. Full exits (`outputMask === 0`) lock `GlobalRootHistory` read-only (`165,000` CU budget).
-- **Mode 3 — Self-paying DeFi swaps (`Tag 6`, `ExecViaEscrow`):** SPL/Token-2022 only; supports both input-asset and output-asset (`EXEC_FLAG_FEE_ON_OUTPUT`) relayer fees deducted atomically from swap proceeds after CPI (`285,000` CU base, `+25,000` for Token-2022 legs, plus `350,000` single-hop or `550,000` multi-hop / unknown-CU router headroom).
-- **Zero-crank architecture & treasury auto-refill cron (`*/2 * * * *`):** `GlobalRootHistory` updates inline on every state mutation and `planRolloverOpenPages` auto-prepends idempotent `OpenPage` (`Tag 2`) inline at exact rollover boundaries and opportunistically at `>= 90%` lookahead (`subRem <= 26`, `memoRem <= 10`, `nfRem <= 60`, `subrootSlot >= 280`) whenever live rent is known, `LaneRentVault` covers 100% of rent with zero post-pin deficit, and account/wire/CU limits permit. The scheduled cron runs exclusively `runAutoRefill` to convert accumulated fee tokens back into native SOL gas float when below `REFILL_MIN_SOL`.
+- **Mode 2 — Public withdraw & atomic WSOL unwrap (`Tag 5`, `ASSET_MODE_PUBLIC`):** Reimburses the relayer via `relayer_fee` (quoted by `/v1/fee-quote`, covering 100% of live gas, rent, and any ATA creation) or atomic `WITHDRAW_FLAG_UNWRAP_WSOL` when funding a 0-SOL wallet or DeFi session keypair. Full exits (`outputMask === 0`, non-Token-2022) lock `GlobalRootHistory` read-only (`165,000` CU budget; Token-2022/Hook withdraws use `295,000` CU).
+- **Mode 3 — Self-paying DeFi swaps (`Tag 6`, `ExecViaEscrow`):** SPL/Token-2022 only; supports both input-asset and output-asset (`EXEC_FLAG_FEE_ON_OUTPUT`) relayer fees deducted atomically from swap proceeds after CPI (`285,000` CU base, `+25,000` for Token-2022 legs, `+40,000` per `preInstruction`, plus `350,000` single-hop or `550,000` multi-hop / OKX / unknown-CU router headroom).
+- **Zero-crank cron (`*/2 * * * *`):** Runs zero protocol cranks. Each tick runs `reconcilePendingBroadcasts` (settling any confirmation-timed-out broadcasts in `pending_broadcasts`) alongside `runLockedAutoRefill` (Mainnet-only conversion of accumulated fee tokens back into native SOL gas float when below `REFILL_MIN_SOL`, guarded by `refill_locks`).
 
-## Secrets & deployment
+## Secrets, policy vars & deployment
 
-See [`../../docs/DEPLOY_YOUR_OWN_RELAY.md`](../../docs/DEPLOY_YOUR_OWN_RELAY.md) for the full self-hosting walkthrough.
+See [`../../docs/DEPLOY_YOUR_OWN_RELAY.md`](../../docs/DEPLOY_YOUR_OWN_RELAY.md) for the full self-hosting walkthrough. **Build `packages/sdk` first on fresh clones** (`Node 22+`, `pnpm 10`):
+
+```bash
+pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk build
+```
 
 **Wrangler secrets (`npx wrangler secret put <NAME>`):**
 - Required (Mainnet): `MAINNET_RPC_URL`, `MAINNET_RELAYER_SECRET_B64` (32-byte or 64-byte base64 Ed25519 key).
 - Optional (Devnet): `DEVNET_RPC_URL`, `DEVNET_RELAYER_SECRET_B64`.
-- Optional multi-payer pool & Mode 1 read-only FVK: `MAINNET_RELAYER_SECRETS_JSON`, `DEVNET_RELAYER_SECRETS_JSON`, `MAINNET_RELAYER_FVK_JSON`, `DEVNET_RELAYER_FVK_JSON`.
-- DEX aggregators (configure any subset you want active): `JUPITER_API_KEY` (+ optional `JUPITER_API_URL`), `BEDROCK_API_URL` / `BEDROCK_API_KEY`, `DFLOW_API_URL` / `DFLOW_API_KEY`, `TITAN_API_URL` / `TITAN_API_KEY`, `OKX_API_URL` / `OKX_API_KEY` / `OKX_SECRET_KEY` / `OKX_PASSPHRASE`.
+- Optional multi-payer pool & Mode 1 read-only FVK: `MAINNET_RELAYER_SECRETS_JSON` / `DEVNET_RELAYER_SECRETS_JSON` (overrides `*_SECRET_B64`), `MAINNET_RELAYER_FVK_JSON`, `DEVNET_RELAYER_FVK_JSON`.
+- DEX aggregators & price oracle: `JUPITER_API_KEY` (+ optional `JUPITER_API_URL`), `DFLOW_API_KEY` / `DFLOW_API_URL`, `BEDROCK_API_URL` (+ optional `BEDROCK_API_KEY`), `TITAN_API_URL` (+ optional `TITAN_API_KEY`), `OKX_API_KEY` + `OKX_SECRET_KEY` + `OKX_PASSPHRASE` (+ optional `OKX_API_URL`).
 - Optional admin token: `RELAY_ADMIN_TOKEN`.
+- Optional policy vars (`wrangler.jsonc` or gitignored `wrangler.prod.jsonc`): `SELF_PAY_FEE_MINTS`, `AUDITED_SWAP_ROUTER_PROGRAMS`, `ALLOWED_PRE_IX_PROGRAMS`, `MAX_DAILY_REVERT_BURN_SOL_MAINNET`, `MAX_DAILY_REVERT_BURN_SOL_DEVNET`, `CORS_ORIGINS`, `REFILL_MIN_SOL`, `REFILL_MIN_TOKEN_USD`.
 
-**Commands:**
+**Commands (from `audren/` repo root):**
 
 ```bash
-pnpm install
-pnpm typecheck                        # TypeScript strict check
-pnpm test                             # Unit + firewall + RelayGuard + Mode 1/2/3 + batch tests
-pnpm dev                              # Local Worker + SQLite DO at http://localhost:8788 (reads .dev.vars)
-pnpm deploy                           # Deploy open-source wrangler.jsonc to your Cloudflare account
-pnpm deploy:prod                      # Deploy operator gitignored wrangler.prod.jsonc (custom domain / account_id)
+pnpm --dir apps/relay install --frozen-lockfile
+pnpm --dir apps/relay typecheck                        # TypeScript strict check
+pnpm --dir apps/relay test                             # 79 tests (firewall, RelayGuard DO, Mode 1/2/3, batch, TOCTOU, revert-burn) via tsx --test
+pnpm --dir apps/relay exec wrangler deploy --dry-run --outdir /tmp/wrangler-relay-dry && rm -rf /tmp/wrangler-relay-dry
+pnpm --dir apps/relay dev                              # Local Worker + SQLite DO at http://localhost:8788 (reads apps/relay/.dev.vars)
+pnpm --dir apps/relay deploy                           # Deploy open-source wrangler.jsonc to your Cloudflare account
+pnpm --dir apps/relay deploy:prod                      # Deploy operator gitignored wrangler.prod.jsonc (custom domain / account_id)
 ```
 
 ## Empirical end-to-end testing
 
 ```bash
-RELAY_BASE="https://relay.audren.xyz" pnpm e2e
+RELAY_BASE="https://relay.audren.xyz" pnpm --dir apps/relay e2e
 ```
+
+Production deployments are also validated automatically via `.github/workflows/deploy.yml` and `.github/workflows/verify-production.yml`.

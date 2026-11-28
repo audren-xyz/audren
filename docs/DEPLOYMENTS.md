@@ -21,7 +21,7 @@ All addresses below are public on-chain Solana accounts. No private keys or RPC 
 | **Proving Key (`audren_joinsplit.pk`)** | `3,927,280 B` · SHA-256 `2b22603e466c79b6710e01898dc8b458b09a3ee905b25db996f0c59e76187ee4` |
 | **Compiled sBPFv3 ELF** | `158,056 B` · SHA-256 `b529626e54571b5c244fd85b20db73ff15795c4bdc40329e5721a84e5f672996` · `solana-verify` `661bfc0d7582349f8bdd67cc6cf8cde72840322032e3183df819c701c642b100` |
 | **Published IDLs** | [`idl/audren.codama.json`](../idl/audren.codama.json) (Codama v1.8.0) · [`idl/audren.anchor.json`](../idl/audren.anchor.json) (Anchor v0.30+) |
-| **Security Policy & Metadata** | [`SECURITY.md`](../SECURITY.md) · [`idl/security.json`](../idl/security.json) (`security@audren.xyz`) |
+| **Security Policy & Metadata** | [`SECURITY.md`](../SECURITY.md) · [`idl/security.json`](../idl/security.json) (`security@audren.xyz`) · [`https://audren.xyz/.well-known/security.txt`](https://audren.xyz/.well-known/security.txt) |
 
 ## On-Chain Program Metadata (`ProgM6JCCvbYkfKqJYHePx4xxSUSqJp7rh8Lyv7nk7S`)
 
@@ -47,14 +47,16 @@ Mainnet releases use deterministic Linux/Docker builds via the Solana Foundation
 | **GitHub Release** | [`v1.3.0`](https://github.com/audren-xyz/audren/releases/tag/v1.3.0) |
 | **Explorer / OtterSec Status** | [Mainnet Verified Build](https://explorer.solana.com/address/AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3/verified-build) · [`verify.osec.io`](https://verify.osec.io/status/AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3) |
 
-## Empirically Verified Mainnet Transactions (`v1.3.0`)
+## Empirically Verified Mainnet & Devnet Transactions (`v1.3.0`)
 
-The latest deterministic `sBPFv3` binary (`385d032129d90483e4394d7a1f2d5cae012b9d4a`, `158,056 B`) was deployed at Mainnet slot `474,171,894` (verified via OtterSec `verify.osec.io` and 14/14 LiteSVM E2E suites against the exact compiled ELF). The 15 empirical DeFi, lending, vault, transfer, withdrawal, and session-wallet transactions below were executed on Solana Mainnet against the prior `v1.3.0` deployment (`842ada95af872735a6daf187223a310bb9629954`, slot `473,476,583`, sharing the same frozen verifying key and instruction wire format) and `https://relay.audren.xyz`:
+The latest deterministic `sBPFv3` binary (`385d032129d90483e4394d7a1f2d5cae012b9d4a`, `158,056 B`) was deployed at Mainnet slot `474,171,894` (verified via OtterSec `verify.osec.io` and 14/14 LiteSVM E2E suites against the exact compiled ELF). Pool #0 bootstrap (`InitPool`, `InitRootHistory`) and the 15 empirical DeFi, lending, vault, transfer, withdrawal, and session-wallet transactions below are recorded in `apps/web/lib/protocol.ts` (executed against the prior `v1.3.0` deployment `842ada95af872735a6daf187223a310bb9629954`, slot `473,476,583`, sharing the same frozen verifying key and instruction wire format, and `https://relay.audren.xyz`):
 
 | Flow | Instruction & Mode | Mainnet Slot | CU | Transaction Signature |
 |---|---|---|---|---|
 | **Program Upgrade (`v1.3.0`, current `385d032`)** | `BPFLoaderUpgradeable` deterministic ELF (`158,056 B`) | `474,171,894` | — | `Rs8FmnsumQqg1RJbHXuscrKyKxr78SpuaenW3EjKFNu2pCkbXyQTzBD1mFn9Dm74ZN9M3K2m8DaJuL8JCVxLmfN` |
 | **Prior Program Upgrade (`v1.3.0`, `842ada9`)** | `BPFLoaderUpgradeable` deterministic ELF (`157,008 B`) | `473,476,583` | — | `cLnyzjJyqs4nPqsFaA4xPV9hd3SSwyVCryVHsaBd6AxujPU2DGhQP6XYjfKe5KMHJ9PR1AUsmFKt4s67tWPLodv` |
+| **Pool #0 Init (`InitPool`)** | Tag 0 `InitPool` (Pool #0) | — | — | `5PXHvSPRzMhXYHzidnoafHe6VVR5GN3ATXBT5Vxw7fovfnzvYnqEPiW1qgRRYXZkwr9L2QT7t1o1qDGKUhv4BJKt` |
+| **GlobalRootHistory Migration** | Tag 4 `InitRootHistory` (Pool #0, `AUD1RT01`) | — | — | `3JLHJn1Bb6CraQeSRKx7x92d2vZAC7qf23Mb39o7k4WLUXDNxu9LB9sgjy6G6UGGxQy1o3n5yYt7yh4XMadXemGE` |
 | **Native SOL Deposit** | Tag 3 `Deposit` (`DEPOSIT_FLAG_NATIVE_SOL`) | `473,479,958` | `53,950` | `2sxVUPJL4V5EUeXg66jV7Spg4ASMwLE5TCS3Mzyzt37sHuiTFn41B1EwfMevMy9EFVNhgWeeMbdDjYzPTuvnSWPY` |
 | **Relayed Private Transfer** | Tag 5 `Transact` (`2-in/3-out`, 0 user signers) | `473,479,987` | `200,561` | `2tYSzyMcSTJpgYXGiWe1uZJLxjZagQobSsVjcnzm4cy86Mty359VHUKJdHaqG6d5FTqRSYS7qZCECfistrzKtXV3` |
 | **Relayed Full Exit + WSOL Unwrap** | Tag 5 `Transact` (`WITHDRAW_FLAG_UNWRAP_WSOL`, self-paying) | `473,480,014` | `117,732` | `4mkKXz4cLt5Z3qj5m6xgFoRvtzQ8d5VFYYSkXvnnkxfKn7F9anoBiXa2uTK73DeqwGhC6okfCMxeG7bKr2y5KQc7` |
@@ -71,31 +73,53 @@ The latest deterministic `sBPFv3` binary (`385d032129d90483e4394d7a1f2d5cae012b9
 | **Session Wallet `B_0` Zero-SOL Fund** | Tag 5 `Transact` (`WITHDRAW_FLAG_UNWRAP_WSOL`, relayed, 0 user signers) | `473,481,297` | `152,960` | `5M9PcjyJjQR8RBk13YhSqZkFoKtRXiVn9E5bGUaAm23QRPmribb3KoVuCQAehF4TKn44YQUULAERXd8oWnYTrZ5v` |
 | **Session Wallet `B_0` Zero-Dust Sweep** | Tag 3 `Deposit` (`DEPOSIT_FLAG_NATIVE_SOL \| DEPOSIT_FLAG_FEE_FROM_AMOUNT`, `0` lamports left) | `473,481,303` | `52,964` | `SQgWxMmLYHbDGAk2hcTWcHNhQBXxXLUaZ2qjo3P3SyNdFMNfZV1URu2omgCLUmnxf4AJc4aLGsA4HryBkX1Z5Ns` |
 
-## Deployment, Metadata, Verified Build & Release Workflow
+**Devnet reference transactions (`slot 526,529,051`, matching `apps/web/lib/protocol.ts`):**
+- Program deploy: `35bKb21GDGDC9JwWjXTj4ZngqzoPeHXsuR7Vwu4m9zUTbY1sGqJpcgF7oroa4i7bns5fj66nfQ49WqDLBiCSedxG`
+- `InitRootHistory`: `4omckSRcLCfjoW3WXr9sfDwvdcxsVAPtzpXgPQJDfqdnn1bnCMTNeJfwNJmeUfzfeCVn6CwSngidwczPa686Dwzz`
+- Relayed Private Transfer: `3JN8JSiaSdkGkanL8Zv9pmVvpCRNHTjVCuCJTjRsJhXLZMjks6TzPLcKBsy6vumNjQVry1vjoNZZpAq6uStzTYyw`
+- Relayed Full Exit Withdraw: `3f9sdXe5GvTkXJAJ9bbZ4pJM4NsxnNQnxDZxsXmztCS9qxh76SmTGiCP9Q81SifCy9i759sTpqCZgcNgXbvWTtFu`
 
-Configure RPC URLs and the upgrade authority keypair in environment variables or gitignored `.credentials/operator.env` (`MAINNET_RPC_URL`, `DEVNET_RPC_URL`, `AUDREN_KEYPAIR_PATH`). Every program upgrade runs through `./scripts/upgrade-program.sh`:
+## Deployment, Metadata, Verified Build & Release Workflow (2-Commit Pattern)
+
+### Prerequisites & Credential Boundaries
+
+- **Pinned operator tools:** Docker, Rust `1.97.1`, Python `>= 3.11`, Node `22+`, `pnpm 10`, `solana` CLI `4.3.0`, `solana-verify` `v0.5.2` (`cargo install solana-verify --git https://github.com/solana-foundation/solana-verifiable-build --tag v0.5.2 --locked`), `gh` CLI (for GitHub Release creation), and `npx` (invokes `@solana-program/program-metadata@0.11.0`).
+- **Solana cluster credentials (local gitignored):** Configure `MAINNET_RPC_URL`, `DEVNET_RPC_URL`, and `AUDREN_KEYPAIR_PATH` (default: `.credentials/funder.json`) via environment variables or gitignored `.credentials/operator.env`. See [`scripts/README.md`](../scripts/README.md) for all 9 `upgrade-program.sh` subcommands and 14 environment variables.
+- **Cloudflare Worker credentials (separate boundary):** Local operator production deploys read gitignored `apps/web/wrangler.prod.jsonc` and `apps/relay/wrangler.prod.jsonc` (`pnpm deploy:prod`). Automated GitHub Actions CD (`.github/workflows/deploy.yml`) reads the `main`-locked GitHub **`production` environment** secrets (`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `WRANGLER_WEB_PROD_CONFIG`, `WRANGLER_RELAY_PROD_CONFIG`).
+- **Immutable release tags:** GitHub tag ruleset `"Protect release tags"` (`id: 28192228`) locks `refs/tags/v*` with zero bypass actors. Verify Commit 1 thoroughly before cutting a release tag.
+
+### Exact 2-Commit Mainnet Release Sequence
 
 ```bash
-# 1. Regenerate and verify all cross-repo parity invariants
+# --- Commit 1: Code + 12 version manifests + README release badge + e2e-full-audit version ---
+# 1. Regenerate & verify all cross-repo parity invariants and build @audren/sdk (required by upgrade-program.sh)
 python3 idl/generate-idl.py && python3 idl/verify-idl.py
+pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk build
+# Push clean Commit 1 to origin/main so OtterSec remote verification can clone it.
 
-# 2. Build deterministic Linux/Docker sBPFv3 artifact (`program/target/deploy/audren.so`)
+# 2. Build deterministic Linux/Docker sBPFv3 artifact (`program/target/deploy/audren.so` + `audren.verifiable.json`)
 ./scripts/upgrade-program.sh build-verifiable
 
-# 3. Upgrade Devnet (deploys ELF + auto-runs [1c] Pool #0 InitRootHistory + syncs & verifies `security` and `idl` metadata)
+# 3. Upgrade Devnet first (deploys ELF + auto-runs [1c] Pool #0 InitRootHistory + syncs & verifies `security` & `idl`)
 ./scripts/upgrade-program.sh devnet
 
-# 4. Upgrade Mainnet from a clean, pushed commit (deploys Docker ELF + auto-runs [1c] Pool #0 InitRootHistory + metadata + OtterSec verify + GitHub Release)
+# 4. Upgrade Mainnet from the clean, pushed commit (two-step RPC buffer deploy + [1c] InitRootHistory +
+#    Program Metadata + OtterSec PDA & verify.osec.io poll + immutable v<version> tag + GitHub Release)
 ./scripts/upgrade-program.sh mainnet
 
-# 5. Update `apps/web/lib/protocol.ts` & `docs/DEPLOYMENTS.md` with the new commit / ELF SHA-256 / release tag,
-#    verify cross-repo parity (`python3 idl/verify-idl.py`), deploy `apps/web`, then audit live Mainnet compliance:
+# --- Commit 2: Post-deploy register parity + Cloudflare web/relayer deploy ---
+# 5. Update `apps/web/lib/protocol.ts` & `docs/DEPLOYMENTS.md` with Commit 1's SHA, ELF size/SHA-256,
+#    `solana-verify` executableHash, deployment slot & deployTx, then verify and push:
+python3 idl/verify-idl.py
+pnpm --dir apps/web install --frozen-lockfile
+pnpm --dir apps/web check && pnpm --dir apps/web e2e:audit
+# Deploy apps/web & apps/relay (via `pnpm deploy:prod` or GitHub Actions CD), then audit live Mainnet compliance:
 ./scripts/upgrade-program.sh check mainnet
 ```
 
 ## Public Reference Infrastructure (Optional)
 
-Audren is permissionless and relayer-agnostic — you may use direct self-pay transactions, the reference endpoints below, or deploy your own relayer ([`docs/DEPLOY_YOUR_OWN_RELAY.md`](DEPLOY_YOUR_OWN_RELAY.md)).
+Audren is permissionless and relayer-agnostic — you may use direct self-pay transactions, the reference endpoints below, or deploy your own relayer ([`docs/DEPLOY_YOUR_OWN_RELAY.md`](DEPLOY_YOUR_OWN_RELAY.md)). Continuous live verification runs every 6 hours and after every `main` CI pass via `.github/workflows/verify-production.yml`.
 
 | Service | Endpoint | Public Signer Address |
 |---|---|---|

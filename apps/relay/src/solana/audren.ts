@@ -446,7 +446,7 @@ export function hasToken2022TransferFeeConfigExt(
  * Inspect raw on-chain SPL / Token-2022 mint account bytes to verify whether a non-WSOL mint
  * is safe for relayer self-pay fee settlement:
  *   - Rejects untrusted `FreezeAuthority` (permits only known regulated stablecoins in
- *     `trustedFreezeMints`, defaulting to USDC / USDT / PYUSD / EURC).
+ *     `trustedFreezeMints`, defaulting to USDC / USDT / EURC).
  *   - Rejects Token-2022 `Pausable` extension (TLV type `26`).
  *   - Rejects Token-2022 `DefaultAccountState` extension (TLV type `6`) when `Frozen` (`2`) or truncated.
  *   - Rejects Token-2022 `TransferFeeConfig` (TLV type `1`) with a non-zero (mutable)

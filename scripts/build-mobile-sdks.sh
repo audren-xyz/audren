@@ -52,6 +52,75 @@ case "$CMD" in
       --no-format \
       --out-dir packages/kotlin/src/main/kotlin
 
+    echo "==> Applying secret-redacted string representations to Swift & Kotlin bindings..."
+    python3 - <<'PY'
+from pathlib import Path
+import re
+
+kt_path = Path("packages/kotlin/src/main/kotlin/xyz/audren/sdk/audren_ffi.kt")
+kt = kt_path.read_text(encoding="utf-8")
+kt_patches = [
+    (
+        "FfiAudrenKeys",
+        '    override fun toString(): String =\n'
+        '        "FfiAudrenKeys(spendSk=<REDACTED>, spendPk=<32B>, nk=<REDACTED>, viewSk=<REDACTED>, viewPk=<32B>, address=$address)"\n',
+    ),
+    (
+        "FfiDefiSessionKeypair",
+        '    override fun toString(): String =\n'
+        '        "FfiDefiSessionKeypair(sessionIndex=$sessionIndex, secretSeed=<REDACTED>, pubkeyB58=$pubkeyB58)"\n',
+    ),
+    (
+        "FfiFullViewingKey",
+        '    override fun toString(): String =\n'
+        '        "FfiFullViewingKey(spendPk=<32B>, nk=<REDACTED>, viewSk=<REDACTED>, viewPk=<32B>)"\n',
+    ),
+]
+for cls, override_code in kt_patches:
+    marker = f'"{cls}('
+    if marker in kt:
+        continue
+    pattern = re.compile(
+        rf"(data class {cls}\s*\(.*?\)\s*\{{)\s*(\n\s*companion object\b)",
+        re.S,
+    )
+    kt_new, count = pattern.subn(rf"\1\n{override_code}\2", kt, count=1)
+    assert count == 1, f"Failed to inject Kotlin toString() redaction for {cls}"
+    kt = kt_new
+kt_path.write_text(kt, encoding="utf-8")
+
+swift_path = Path("packages/swift/Sources/AudrenSDK/AudrenSDK.swift")
+swift = swift_path.read_text(encoding="utf-8")
+swift_redaction = """
+// Secret-redacted string descriptions for sensitive key material (re-applied by scripts/build-mobile-sdks.sh)
+extension FfiAudrenKeys: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiAudrenKeys(spendSk=<REDACTED>, spendPk=<32B>, nk=<REDACTED>, viewSk=<REDACTED>, viewPk=<32B>, address=\\(address))"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiDefiSessionKeypair: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiDefiSessionKeypair(sessionIndex=\\(sessionIndex), secretSeed=<REDACTED>, pubkeyB58=\\(pubkeyB58))"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiFullViewingKey: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiFullViewingKey(spendPk=<32B>, nk=<REDACTED>, viewSk=<REDACTED>, viewPk=<32B>)"
+    }
+    public var debugDescription: String { description }
+}
+"""
+if "extension FfiAudrenKeys: CustomStringConvertible" not in swift:
+    anchor = "// swiftlint:enable all"
+    assert anchor in swift, "Missing swiftlint footer in AudrenSDK.swift"
+    swift = swift.replace(anchor, swift_redaction.lstrip("\n") + "\n" + anchor, 1)
+    swift_path.write_text(swift, encoding="utf-8")
+PY
+
     echo "==> Done! Swift -> packages/swift/, Kotlin -> packages/kotlin/"
     ;;
 

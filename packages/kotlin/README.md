@@ -1,39 +1,63 @@
 # `xyz.audren.sdk` — Audren Kotlin SDK (Android & JVM)
 
-Native Kotlin SDK for **Audren** (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`), targeting **Android (API 24+)** and **JVM 21+**.
+Native Kotlin SDK (`xyz.audren:audren-sdk-kotlin:1.3.0`) for **Audren** (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`), targeting **Android (API 24+)** and **JVM 21+** (**Gradle `9.7.1`**, no `./gradlew` wrapper).
 
-Backed by the canonical Rust core (`crates/client` + `crates/audren-circuits` via `crates/audren-ffi` + UniFFI + JNA) with a zero-panic `Result`/`AudrenFfiException` API across all `52` exports (Bech32m low-order X25519 `view_pk` rejection and `extraWritablePubkeys` on `FfiExecCtxHashParams` / `FfiExecViaEscrowParams`) so Android wallets and JVM backends run native local BN254 Groth16 proving (`17,861` R1CS, 4-ary Depth-20 global MASP, 16-lane-capable architecture) with zero cryptographic re-implementation drift. Verified byte-for-byte against [`spec/test-vectors.json`](../../spec/test-vectors.json) on every CI run.
+Backed by the canonical Rust core (`crates/client` + `crates/audren-circuits` via `crates/audren-ffi` + UniFFI + JNA `5.15.0`) with **52 zero-panic exports** (**42 fallible** `@Throws(AudrenFfiException)` functions + **10 pure infallible** helpers, Bech32m low-order X25519 `view_pk` rejection, `<REDACTED>` `toString()` overrides on `FfiAudrenKeys` / `FfiDefiSessionKeypair` / `FfiFullViewingKey`, and `extraWritablePubkeys` on `FfiExecCtxHashParams` / `FfiExecViaEscrowParams`) so Android wallets and JVM backends run native local BN254 Groth16 proving (`17,861` R1CS, 4-ary Depth-20 global MASP, 16-lane-capable architecture) with zero cryptographic re-implementation drift. Verified byte-for-byte against [`spec/test-vectors.json`](../../spec/test-vectors.json) on every CI run.
 
-## Core Building Blocks
+For maintainer rules, see [`AGENTS.md`](AGENTS.md).
+
+## Core Building Blocks & Scope
 
 1. **Keys & Compliance** — `deriveKeysFromSeed`, `deriveSubaccountKeys`, `exportFullViewingKey`, `deriveDefiSessionKeypair` (pseudonymous session keypair for stateful public DeFi), `decodeAudrenAddress`, `deriveAssetIdBytes`
 2. **PDAs, Zero-Copy Decoders & Snapshot Selection** — `derivePoolPda`, `deriveVaultAuthPda`, `deriveLanePda`, `deriveLaneRentPda`, `deriveSubtreePda`, `deriveSubrootPda`, `deriveMemoPda`, `deriveNfPagePda`, `deriveRootsPda`, `deriveNullifierPda`, `deriveEscrowPda`, `deriveUnwrapPda`, `deriveAta`, `decodePoolStateAccount`, `decodeLaneHeaderAccount`, `decodeGlobalRootHistoryAccount`, `selectRootSnapshotForNotes`
 3. **Wallet Store Schema & Memos** — `encryptNoteMemo`, `prepareDynamicSwapMemo`, `checkMemoViewTag`, `decryptAndVerifyMemoEntry`, `verifySelectiveDisclosureProof`, `compactStoreNewJson` (initializes the canonical `CompactWalletStore` JSON schema; pair with ordinary Solana RPC `getMultipleAccounts` page fetches)
-4. **Local BN254 Groth16 Prover, Auto-OpenPage & Builders** — `proveJoinsplitWitnessBytes` (proves canonical `4,611 B` binary witnesses into `192 B` Groth16 proofs), `computeTransactCtxHashFfi`, `computeExecCtxHashFfi`, `deterministicNoteRentFeeFfi`, `computePageRolloversFfi`, `planAutoOpenPages`, `recommendedCuLimitOpenPage`, `recommendedCuLimitDeposit`, `recommendedCuLimitTransact`, `recommendedCuLimitExecViaEscrow`, `buildInitPoolIx`, `buildInitLaneIx`, `buildOpenPageIx`, `buildDepositIx`, `buildInitRootHistoryIx`, `buildTransactIx`, `buildExecViaEscrowIx`, `buildSetPausedIx`, `buildUpdatePoolIx`
-5. **Relayer & Escrow CPI** — `canonicalProgramId`, `protocolVersion`, `defaultRelayUrl`, `jupiterCpiExcludedDexes`
+4. **Local BN254 Groth16 Prover, Auto-OpenPage & Builders** — `proveJoinsplitWitnessBytes` (proves canonical `4,611 B` binary witnesses into `192 B` Groth16 proofs — see [`crates/audren-circuits/src/lib.rs`](../../crates/audren-circuits/src/lib.rs) and `examples/kotlin/quickstart` for the exact binary witness layout), `computeTransactCtxHashFfi`, `computeExecCtxHashFfi`, `deterministicNoteRentFeeFfi` *(infallible)*, `computePageRolloversFfi` *(infallible)*, `planAutoOpenPages`, `recommendedCuLimitOpenPage` *(infallible)*, `recommendedCuLimitDeposit` *(infallible)*, `recommendedCuLimitTransact` *(infallible)*, `recommendedCuLimitExecViaEscrow` *(infallible)*, `buildInitPoolIx`, `buildInitLaneIx`, `buildOpenPageIx` *(defaults `maxPayerDeficit = null` -> `0uL` fail-closed)*, `buildDepositIx`, `buildInitRootHistoryIx`, `buildTransactIx`, `buildExecViaEscrowIx`, `buildSetPausedIx`, `buildUpdatePoolIx`
+5. **Relayer & Escrow CPI** *(all 4 infallible)* — `canonicalProgramId`, `protocolVersion`, `defaultRelayUrl`, `jupiterCpiExcludedDexes`
 
-## Build & Run Conformance Tests Locally
+> **Scope boundary:** `xyz.audren.sdk` provides native proving from a prepared `4,611 B` witness, PDA/layout/snapshot/auto-`OpenPage`/CU helpers, and all 9 instruction builders. Network transport (batched Solana RPC sync, Merkle witness assembly, Solana Transaction v1 framing, and HTTP relayer submission) is supplied by the host app.
+
+## Build & Run Conformance Tests Locally (JDK 21 + Gradle 9.7.1)
+
+Bindings are already committed in git — only the native Rust FFI library needs to be built:
 
 ```bash
-# 1. Build native Rust FFI library & refresh Kotlin bindings (from repo root)
-./scripts/build-mobile-sdks.sh bindings
+# 1. Build native Rust FFI library (from repo root)
+cargo build -p audren-ffi --release
 
-# 2. Run full Kotlin conformance & Groth16 prover suite (requires JDK 21)
-cd packages/kotlin && gradle test
+# 2. Run full Kotlin conformance & Groth16 prover suite (optional: AUDREN_FFI_LIB_DIR=/path/to/release)
+(cd packages/kotlin && gradle test)
 ```
 
-## Packaging for Android (`jniLibs`)
+*(Maintainers modifying `crates/audren-ffi/src/lib.rs` should run `./scripts/build-mobile-sdks.sh bindings` to regenerate Kotlin + Swift bindings and automatically preserve the 3 `<REDACTED>` `toString()` overrides.)*
+
+## Packaging for JVM & Android (`jniLibs`)
+
+`xyz.audren:audren-sdk-kotlin:1.3.0` is not yet published to Maven Central; include it via Gradle composite build in your `settings.gradle.kts`:
+
+```kotlin
+includeBuild("/path/to/audren/packages/kotlin")
+```
+
+For JVM apps, pass `-Djna.library.path=/path/to/audren/target/release` so JNA locates `libaudren_ffi.{so,dylib}` (`AUDREN_FFI_LIB_DIR` is wired into `jna.library.path` by `packages/kotlin/build.gradle.kts` for `gradle test` and by `examples/kotlin/quickstart`, not by `audren_ffi.kt` itself). For Android apps, cross-compile `libaudren_ffi.so` for all 3 ABIs:
 
 ```bash
-# Requires Android NDK + `cargo install cargo-ndk` + rustup Android targets
+# Requires Android NDK + `cargo install cargo-ndk` + rustup targets:
+#   rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
 ./scripts/build-mobile-sdks.sh android
 # Produces packages/kotlin/src/main/jniLibs/{arm64-v8a,armeabi-v7a,x86_64}/libaudren_ffi.so
 ```
 
-In your Android app module's `build.gradle.kts`, depend on JNA's Android AAR alongside `xyz.audren.sdk`:
+Because `packages/kotlin` is a `kotlin("jvm")` module, exclude the desktop JNA JAR in your Android app's `build.gradle.kts`, add JNA's Android AAR, and include `jniLibs` in `sourceSets`:
 
 ```kotlin
+android {
+    sourceSets["main"].jniLibs.srcDirs("/path/to/audren/packages/kotlin/src/main/jniLibs")
+}
+
 dependencies {
+    implementation("xyz.audren:audren-sdk-kotlin:1.3.0") {
+        exclude(group = "net.java.dev.jna", module = "jna")
+    }
     implementation("net.java.dev.jna:jna:5.15.0@aar")
 }
 ```

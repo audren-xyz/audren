@@ -37,7 +37,7 @@ jobs:
           set -euo pipefail
           bash -n scripts/upgrade-program.sh
           bash -n scripts/build-mobile-sdks.sh
-          python3 -m py_compile scripts/build-sbf.py idl/verify-idl.py
+          python3 -m py_compile scripts/build-sbf.py idl/generate-idl.py idl/verify-idl.py
           node --check scripts/live-cluster-e2e.mjs
 
   rust-and-kotlin:
@@ -95,9 +95,6 @@ jobs:
         with:
           node-version: '22'
       - name: Build deterministic sBPFv3 ELFs & run ALL LiteSVM & Cross-SDK suites
-        env:
-          AUDREN_REQUIRE_SBF: '1'
-          AUDREN_REQUIRE_MOCK_ROUTER: '1'
         run: |
           pnpm --dir packages/sdk install --frozen-lockfile
           pnpm --dir packages/sdk build

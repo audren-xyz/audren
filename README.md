@@ -41,17 +41,17 @@ Audren is an open-source, self-custodial, zero-crank privacy protocol on Solana 
        • `#![no_std]` Pinocchio 0.11.1 zero-copy entrypoint & disjoint SBF heap arenas
        • Verifies 192 B BN254 Groth16 via `groth16-solana` + `alt_bn128` syscall (`~116k–217k` CU; tight budgets `165k–255k` CU, `295k` T22 Hook)
        • Inline `GlobalRootHistory` (`AUD1RT01`, 10,216 B): 128-entry recent ring (64–128 active slots) + 89-entry stable epoch ring (`~150ms` Alpenglow finality, 0 cranks)
-       • 16-lane-capable 4-ary Poseidon Merkle tree (4 active lanes by default, monotonic 4 -> 8 -> 16)
+       • 16-lane-capable 4-ary Poseidon Merkle tree (4 active lanes on Pool #0, expanding sequentially up to 16)
        • Unified canonical `vault_auth` ATAs (SOL=WSOL), NullifierPDA + NullifierPage, ExecViaEscrow firewall & atomic WSOL unwrap
 ```
 
 ## Official SDKs (4 Languages, 1 Shared Conformance Spec)
 
-All four official Audren SDKs share the same canonical building blocks (`keys & Bech32m aud1... addresses`, `12 PDAs & layouts`, `BN254 Groth16 prover & 9 instruction builders`, `Mode 1 & Mode 2 disclosure`) and are verified byte-for-byte in CI against [`spec/test-vectors.json`](spec/test-vectors.json). Rust and TypeScript additionally ship the `CompactWalletStore` privacy-first RPC scanner, `GlobalRootHistory` snapshot selection, zero-crank auto-`OpenPage` planning, witness building, and the relayer client; Swift and Kotlin prove natively from a prepared witness:
+All four official Audren SDKs share the same canonical building blocks (`keys & Bech32m aud1... addresses`, `12 PDAs & zero-copy decoders`, `GlobalRootHistory` snapshot selection, `auto-OpenPage` planning & tight CU helpers, `BN254 Groth16 prover & 9 instruction builders`, and `Mode 1 & Mode 2 disclosure`) and are verified byte-for-byte in CI against [`spec/test-vectors.json`](spec/test-vectors.json). Rust and TypeScript additionally ship the full batched ordinary-RPC `CompactWalletStore` sync engine & Rendezvous (HRW) decoy-padded Merkle witness builder; TypeScript (`@audren/sdk`) also ships the HTTP `AudrenRelayClient` and Solana Transaction v1 (`0x81`) compiler, while Swift and Kotlin expose `52` zero-panic UniFFI exports (`42` fallible + `10` infallible) proving natively from a prepared `4,611 B` witness:
 
 | Language | Package Path | Engine | Target Runtime | Local Proof Speed (`17,861` R1CS) |
 |---|---|---|---|---|
-| **Rust** | [`crates/client/`](crates/client/Cargo.toml) | Native `audren-circuits` (`ark-groth16`) | Services, CLIs, bots, validators | ~90–140 ms |
+| **Rust** | [`crates/client/`](crates/client/README.md) | Native `audren-circuits` (`ark-groth16`) | Services, CLIs, bots, validators | ~90–140 ms |
 | **TypeScript** | [`packages/sdk/`](packages/sdk/README.md) (`@audren/sdk` + `@audren/sdk/prover`) | Zero-WASM pure-TS Poseidon core + `audren_circuits.wasm` (`2.4 MB`) | Browsers, Node 22+, Cloudflare Workers | ~2.0 s |
 | **Swift (iOS / macOS)** | [`packages/swift/`](packages/swift/README.md) (`AudrenSDK`) | UniFFI (`52` exports) over `crates/audren-ffi` (`audren-client`) | iOS 15+, macOS 13+ (`XCFramework` / SwiftPM) | ~120 ms |
 | **Kotlin (Android / JVM)** | [`packages/kotlin/`](packages/kotlin/README.md) (`xyz.audren.sdk`) | UniFFI + JNA (`52` exports) over `crates/audren-ffi` (`audren-client`) | Android API 24+ (`jniLibs`), JVM 21+ | ~120 ms |
@@ -61,26 +61,30 @@ Runnable examples for all 4 languages live in [`audren-xyz/examples`](https://gi
 ## Repository layout
 
 ```text
-program/                On-chain sBPFv3 Solana program (#![no_std], pinocchio 0.11.1, groth16-solana)
+program/                On-chain sBPFv3 Solana program (#![no_std], pinocchio 0.11.1, groth16-solana; see program/AGENTS.md)
 crates/audren-core/     #![no_std] account layouts, 12 PDA seeds, 9 tags, tight CU budgets & 33 AudrenError codes
-crates/audren-circuits/ BN254 Groth16 JoinSplit4AryCircuit (17,861 R1CS), VK codegen, & wasm32 prover
+crates/audren-circuits/ BN254 Groth16 JoinSplit4AryCircuit (17,861 R1CS), VK codegen, ceremony CLI & wasm32 prover
 crates/client/          Rust SDK (prover, CompactWalletStore, RPC scanner, ExecViaEscrow, LiteSVM E2E)
-crates/audren-ffi/      UniFFI native FFI layer (52 exports) backing Swift & Kotlin + cross-SDK LiteSVM harness
-packages/sdk/           TypeScript SDK (@audren/sdk zero-WASM core + @audren/sdk/prover WASM prover)
-packages/swift/         Swift SDK (AudrenSDK SwiftPM package + iOS XCFramework build script)
-packages/kotlin/        Kotlin SDK (xyz.audren.sdk Gradle/JVM + Android jniLibs build script)
-spec/                   Canonical cross-language conformance vectors (spec/test-vectors.json)
-idl/                    Published Codama v1.8.0 & Anchor v0.30+ IDLs, security.json, and verifier
-apps/relay/             Open-source, self-hostable Cloudflare Worker Privacy Relayer (zero-crank firewall & treasury refill)
-apps/web/               Next.js 16 + Cloudflare Worker landing page, Wallet Vault & WASM Sandbox
+crates/audren-ffi/      UniFFI native FFI layer (52 zero-panic exports) backing Swift & Kotlin + cross-SDK LiteSVM harness
+packages/sdk/           TypeScript SDK (@audren/sdk zero-WASM core + @audren/sdk/prover WASM prover; see packages/sdk/AGENTS.md)
+packages/swift/         Swift SDK (AudrenSDK SwiftPM package + iOS XCFramework; see packages/swift/AGENTS.md)
+packages/kotlin/        Kotlin SDK (xyz.audren.sdk Gradle/JVM + Android jniLibs; see packages/kotlin/AGENTS.md)
+ceremony/               Verifiable BGM17 Phase-2 transcript (`transcript.json`) and independent verification guide
+spec/                   Canonical cross-language conformance vectors (`spec/test-vectors.json`)
+idl/                    Published Codama v1.8.0 & Anchor v0.30+ IDLs, `security.json`, generator & zero-drift verifier
+apps/relay/             Open-source, self-hostable Cloudflare Worker Privacy Relayer (see apps/relay/AGENTS.md)
+apps/web/               Next.js 16 + Cloudflare Worker landing page, Wallet Vault & WASM Sandbox (see apps/web/AGENTS.md)
 tests/mock-router/      Isolated Pinocchio sBPFv3 mock router for adversarial ExecViaEscrow tests
 tests/mock-hook/        Isolated Pinocchio sBPFv3 TransferHook mock for Token-2022 solvency tests
-scripts/                Deterministic sBPFv3 build helper (`build-sbf.py`), upgrade, E2E & mobile SDK scripts
+scripts/                Deterministic sBPFv3 build helper, cluster upgrade/audit, live E2E & mobile SDK scripts (see scripts/README.md)
 assets/brand/           Canonical Audren SVG/PNG logos, README wordmarks, and social preview cards
-docs/                   Self-host relayer guide and canonical deployment register
+docs/                   Self-host relayer guide (`DEPLOY_YOUR_OWN_RELAY.md`) and canonical deployment register (`DEPLOYMENTS.md`)
+.github/                CI, Production Verification, CD workflows, Dependabot config, and PR/Issue templates
+AGENTS.md               Master agent & operations handbook (frozen invariants, WASM/sBPFv3 builds, CI/CD, debugging)
 ARCHITECTURE.md         Account byte layouts, BN254 Groth16 equations, and security specification
 SECURITY.md             Responsible disclosure policy (`security@audren.xyz`)
 CONTRIBUTING.md         Contributor workflow and zero-drift verification checklist
+CODE_OF_CONDUCT.md      Community code of conduct
 ```
 
 ## Instruction set (`0x00..=0x08`)
@@ -88,49 +92,58 @@ CONTRIBUTING.md         Contributor workflow and zero-drift verification checkli
 | Tag | Instruction | Measured CU / Budget | Description |
 | --- | --- | --- | --- |
 | `0x00` | `InitPool` | `10,433` / `45,000` | Create `PoolState` (`128 B`) and `GlobalRootHistory` (`10,216 B`, `AUD1RT01`), cache `vault_auth` bump, and configure `root_epoch_interval` (`default 32`, `1..=256`) & rent caps |
-| `0x01` | `InitLane` | `36,665` / `75,000` | Initialize append lane `0..15` (`LaneTreeState` `1,824 B` + `LaneRentVault` + initial pages); monotonically expands `active_lanes` (`4 -> 8 -> 16`) |
+| `0x01` | `InitLane` | `36,665` / `75,000` | Initialize append lane `0..15` (`LaneTreeState` `1,824 B` + `LaneRentVault` + initial pages); on-chain enforces sequential `lane_id == active_lanes` (`+1` up to `16`; Pool #0 scales `4 -> 8 -> 16` operationally) |
 | `0x02` | `OpenPage` | `13,514` / `40,000` | Permissionlessly allocate next `SubtreePage`, `SubtreeRootPage`, `MemoPage`, or `NullifierPage` funded by `LaneRentVault`; auto-prepended inline by wallets & relayers at rollover or `>= 90%` lookahead |
 | `0x03` | `Deposit` | `53,971–55,590` / `75,000` (`67,117` / `140,000` T22 Hook) | Unified Native SOL (`DEPOSIT_FLAG_NATIVE_SOL` + atomic `SyncNative` WSOL, optional `DEPOSIT_FLAG_FEE_FROM_AMOUNT`) and SPL / Token-2022 net vault delta solvency + safe `TransferHook` execution + inline `GlobalRootHistory` update (`0` ZK proof) |
 | `0x04` | `InitRootHistory` | `17,169` (4 lanes) – `41,755` (16 lanes) / `75,000` | Authority-gated one-shot initialization of `GlobalRootHistory` (`10,216 B`, `AUD1RT01`, PDA `249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7`) from live active lane roots on existing pools |
 | `0x05` | `Transact` | `115,691–121,091` / `165,000` Full Exit; `144,813–217,442` / `255,000` Withdraw (`231,828` / `295,000` T22 Hook); `204,906` / `235,000` Private 2in/3out | 2-in/3-out global MASP private transfer (`ASSET_MODE_PRIVATE`) or public withdrawal (`ASSET_MODE_PUBLIC`, `192 B` Groth16, `WITHDRAW_FLAG_UNWRAP_WSOL`, pause bypass & read-only `GlobalRootHistory` on `output_mask == 0` full exit) |
 | `0x06` | `ExecViaEscrow` | `164,563–237,889` / `285,000` base + router CPI | Protocol-agnostic SPL / Token-2022 DeFi CPI via isolated `escrow` shard (`0..16`) with `EXEC_FLAG_FEE_ON_OUTPUT`, inline `GlobalRootHistory` update & `72 B` `AUD1DYN1` dynamic XOR-masked memo |
-| `0x07` | `SetPaused` | `< 10,000` / `25,000` | Emergency pause toggle by pool authority (zero vault custody; full exits remain enabled) |
-| `0x08` | `UpdatePool` | `< 10,000` / `25,000` | Update mutable pool rent caps (`note_rent_fee`, `nf_rent_fee`; `root_epoch_interval` is immutable after initialization), execute 2-step authority transfer (`propose` -> `accept`), or permanently renounce pool authority (forbidden while paused) |
+| `0x07` | `SetPaused` | `< 10,000` / `25,000` *(recommended)* | Emergency pause toggle by pool authority (zero vault custody; full exits remain enabled) |
+| `0x08` | `UpdatePool` | `< 10,000` / `25,000` *(recommended)* | Update mutable pool rent caps (`note_rent_fee`, `nf_rent_fee`; `root_epoch_interval` is immutable after initialization), execute 2-step authority transfer (`propose` -> `accept`), or permanently renounce pool authority (forbidden while paused) |
 
 ## Quickstart: Verification, Build & Testing
 
+Requires Rust `1.97.1` (`rust-toolchain.toml`), Python `>= 3.11`, Node `22+`, and `pnpm 10` (plus JDK `21` + Gradle `9.7.1` for Kotlin, and macOS 13+ / Swift `5.10` for Swift). See [`AGENTS.md`](AGENTS.md) for the complete operational handbook.
+
 ```bash
-# 1. Rust program, circuits, host workspace & canonical conformance tests
+# 1. Verify IDLs, 4-language SDKs, WASM/PK pins, docs & zero-drift invariants
+python3 idl/verify-idl.py
+
+# 2. Rust isolated program manifests, circuits, host workspace & canonical conformance tests
 cargo check --manifest-path program/Cargo.toml
 cargo check --manifest-path program/Cargo.toml --features no-entrypoint
+cargo clippy --manifest-path program/Cargo.toml -- -D warnings
 cargo test --manifest-path program/Cargo.toml
-cargo check --manifest-path tests/mock-router/Cargo.toml
-cargo check --manifest-path tests/mock-hook/Cargo.toml
-cargo check --workspace --tests
+cargo clippy --manifest-path tests/mock-router/Cargo.toml -- -D warnings
+cargo clippy --manifest-path tests/mock-hook/Cargo.toml -- -D warnings
+cargo clippy --workspace --tests -- -D warnings
 cargo test -p audren-core
 cargo test -p audren-circuits --release
+cargo test -p audren-client --release --lib
 cargo test -p audren-client --release --test conformance_vectors
 cargo test -p audren-ffi --release --test conformance_ffi
 
-# 2. Verify IDLs, 4-language SDKs, WASM binary parity, docs & zero-drift invariants
-python3 idl/verify-idl.py
-
-# 3. TypeScript SDK (WASM prover conformance), Relayer & Web App
+# 3. TypeScript SDK (MUST be built first: required by apps/relay, apps/web & cross_sdk_litesvm)
+pnpm --dir packages/sdk install --frozen-lockfile
 pnpm --dir packages/sdk typecheck && pnpm --dir packages/sdk test
+
+# 4. Privacy Relayer & Web App
+pnpm --dir apps/relay install --frozen-lockfile
 pnpm --dir apps/relay typecheck && pnpm --dir apps/relay test
+pnpm --dir apps/web install --frozen-lockfile
 pnpm --dir apps/web check && pnpm --dir apps/web e2e:audit
 
-# 4. Mobile SDKs (Swift iOS/macOS & Kotlin Android/JVM)
-./scripts/build-mobile-sdks.sh bindings
-(cd packages/swift && swift test)
-(cd packages/kotlin && gradle test)
+# 5. Mobile SDKs (bindings are already committed; build native libaudren_ffi only)
+cargo build -p audren-ffi --release
+(cd packages/swift && swift test)     # macOS 13+ / Swift 5.10
+(cd packages/kotlin && gradle test)   # JDK 21 + Gradle 9.7.1 (no wrapper)
 
-# 5. Deterministic sBPFv3 ELFs & full LiteSVM + Cross-SDK suites
+# 6. Deterministic sBPFv3 ELFs & full LiteSVM + Cross-SDK suites (requires packages/sdk built in step 3)
 python3 scripts/build-sbf.py --manifest-path program/Cargo.toml --sbf-out-dir target/deploy
 python3 scripts/build-sbf.py --manifest-path tests/mock-router/Cargo.toml --sbf-out-dir target/deploy
 python3 scripts/build-sbf.py --manifest-path tests/mock-hook/Cargo.toml --sbf-out-dir target/deploy
 cargo test -p audren-client --release --test litesvm_e2e -- --nocapture
-AUDREN_REQUIRE_SBF=1 cargo test -p audren-ffi --release --test cross_sdk_litesvm -- --nocapture
+cargo test -p audren-ffi --release --test cross_sdk_litesvm -- --nocapture
 ```
 
 ## License

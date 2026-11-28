@@ -1,0 +1,53 @@
+# `audren-client` — Audren Rust SDK
+
+Native Rust SDK for **Audren** (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`), re-exporting `audren_core` and `audren_circuits` and verified byte-for-byte against [`spec/test-vectors.json`](../../spec/test-vectors.json) and real deterministic sBPFv3 `audren.so` in LiteSVM CI.
+
+## Module Map & Capabilities
+
+- **`keys`** — `AudrenKeys`, `FullViewingKey` (Mode 2), `SelectiveDisclosureProof` (Mode 1), deterministic `DefiSessionKeypair`, BIP-350 Bech32m `aud1...` addresses (rejecting non-canonical `spend_pk`, whitespace, mixed case, and low-order X25519 `view_pk` points), and `106 B` SoA versioned memo / `AUD1DYN1` dynamic swap memo crypto (`<REDACTED>` `Debug` formatting on secret types).
+- **`pda`** — All 12 canonical `audren_*` PDAs (including `GlobalRootHistory` `audren_roots` `249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7`) and canonical ATA derivations.
+- **`prover`** — Native `ark-groth16` `AudrenProver` (~90–140 ms locally on `17,861` R1CS) with embedded canonical `audren_joinsplit.pk` and fallible `try_prove_with_seed` (returns `Err` instead of panicking on unsatisfied witnesses).
+- **`store`** — Zero-indexer `CompactWalletStore` (freezes `384 B` intra-subtree siblings per owned note, discards raw sealed pages, supports bidirectional Rust <-> TypeScript JSON serialization, dual-ring `GlobalRootHistory` snapshot selection via `GlobalRootHistory::select_snapshot_for_notes`, and post-seal `prev_sealed_leaves` pruning).
+- **`scanner`** — Privacy-first ordinary Solana RPC `getMultipleAccounts` sync (`SyncPrivacyMode::Strict` default with Rendezvous HRW wallet-keyed decoys & large-pool dyadic HRW fallback, opt-in `SyncPrivacyMode::Fast` with SoA `dataSlice`), `fetch_root_history` (`finalized`-first + `confirmed`-fallback), and uniform batched witness reconstruction (`reconstruct_witness_for_notes`, `reconstruct_witness_for_notes_with_batch`, `reconstruct_witness_for_notes_with_snapshot_batch`).
+- **`instructions`** — Fallible `try_build_*` and panicking `build_*` builders for Tags `0..=6` (`InitPool`, `InitLane`, `OpenPage`, `Deposit`, `InitRootHistory`, `Transact`, `ExecViaEscrow`) plus infallible builders for Tags `7..=8` (`build_set_paused`, `build_update_pool`, `build_update_pool_params`), `plan_auto_open_pages` / `build_auto_open_page_ixs` (`u64::MAX` for mandatory rollover pages, `0` for proactive pages; `try_build_open_page` / `build_open_page` require explicit `max_payer_deficit: u64`), `extra_writable_pubkeys` writability promotion on `ExecViaEscrow`, and calibrated bump-aware CU limit helpers.
+- **`router`** — `DEFAULT_RELAY_URL` (`https://relay.audren.xyz`), `JUPITER_CPI_EXCLUDED_DEXES` (8 venues), Token-2022 `TransferFeeConfig` helpers, random lane/shard pickers, and `ExecViaEscrow` account preparation.
+
+> **Scope note:** `audren-client` has zero HTTP dependencies — HTTP relayer submission (`AudrenRelayClient`) and Solana Transaction Version 1 (`0x81`) serialization live in TypeScript (`packages/sdk`). Rust callers can inspect `DEFAULT_RELAY_URL` and submit wire payloads over their own HTTP/RPC transport.
+
+## Quick Example
+
+```rust
+use audren_client::audren_core::AUDREN_PROGRAM_ID;
+use audren_client::keys::AudrenKeys;
+use audren_client::pda::{derive_pool_pda, derive_roots_pda};
+use audren_client::store::CompactWalletStore;
+use solana_address::Address;
+
+let seed = [0x42u8; 32]; // Use OS CSPRNG in production!
+let keys = AudrenKeys::from_seed(&seed);
+let fvk = keys.full_viewing_key();
+let program_id = Address::new_from_array(AUDREN_PROGRAM_ID);
+let (pool_pda, _pool_bump) = derive_pool_pda(&program_id, 0);
+let (roots_pda, _roots_bump) = derive_roots_pda(&program_id, 0);
+let store = CompactWalletStore::new(0, 0);
+```
+
+See runnable examples in [`audren-xyz/examples/rust`](https://github.com/audren-xyz/examples/tree/main/rust) (`quickstart`, `institutional-audit`, `shielded-transfer`).
+
+## Testing & Regenerating Conformance Vectors
+
+```bash
+# Unit & canonical conformance tests (ALWAYS use --release for fast Groth16 proving)
+cargo clippy -p audren-client --tests -- -D warnings
+cargo test -p audren-client --release --lib
+cargo test -p audren-client --release --test conformance_vectors
+
+# Full 14-suite LiteSVM E2E against real deterministic sBPFv3 ELFs
+python3 scripts/build-sbf.py --manifest-path program/Cargo.toml --sbf-out-dir target/deploy
+python3 scripts/build-sbf.py --manifest-path tests/mock-router/Cargo.toml --sbf-out-dir target/deploy
+python3 scripts/build-sbf.py --manifest-path tests/mock-hook/Cargo.toml --sbf-out-dir target/deploy
+cargo test -p audren-client --release --test litesvm_e2e -- --nocapture
+
+# Regenerate spec/test-vectors.json (ONLY when intentionally updating protocol vectors)
+AUDREN_REGEN_VECTORS=1 cargo test -p audren-client --release --test conformance_vectors
+```

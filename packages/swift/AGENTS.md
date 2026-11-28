@@ -1,0 +1,20 @@
+# `packages/swift` (`AudrenSDK`) — Agent & Maintainer Rules
+
+Read the root [`AGENTS.md`](../../AGENTS.md) and [`crates/audren-ffi/README.md`](../../crates/audren-ffi/README.md) first.
+
+## 1. Platform, Toolchain & SwiftPM Constraints
+
+- **Platform & Swift version:** Targets **iOS 15+** and **macOS 13+** (`swift-tools-version: 5.10`). `Sources/AudrenFFI/include/module.modulemap` declares `use "Darwin"`, so `swift test` runs on **macOS only** (verified on `macos-latest` in CI).
+- **Running tests without editing `crates/audren-ffi`:** Bindings (`Sources/AudrenSDK/AudrenSDK.swift`, `Sources/AudrenFFI/include/*`) are already committed. Build ONLY the native Rust library: `cargo build -p audren-ffi --release`, then run `(cd packages/swift && swift test)`. Override library lookup path via `AUDREN_FFI_LIB_DIR` (defaults to `../../target/release` in `Package.swift`).
+- **SwiftPM `.unsafeFlags` vs `AudrenFFI.xcframework`:** `Package.swift` links the host library via `.unsafeFlags(["-L...", "-laudren_ffi", ...])`, which SwiftPM forbids in versioned remote `.package(url: ..., from: ...)` dependencies. Local packages consume it via `.package(path: ...)` (as in `examples/swift/quickstart/Package.swift`). For remote/App Store iOS distribution, run `./scripts/build-mobile-sdks.sh ios` to produce `AudrenFFI.xcframework` and switch the C target in your consumer manifest to `.binaryTarget(name: "AudrenFFI", path: "AudrenFFI.xcframework")`.
+
+## 2. Regenerating Bindings & Parity Checks
+
+- **Whenever `crates/audren-ffi/src/lib.rs` changes:**
+  ```bash
+  ./scripts/build-mobile-sdks.sh bindings   # Regenerates Swift + Kotlin bindings and auto-reapplies <REDACTED> extensions
+  python3 idl/verify-idl.py                 # Verifies all 52 exports + CustomStringConvertible <REDACTED> parity
+  ```
+- **52 zero-panic exports (`42` `throws` + `10` infallible):** Do not mark infallible helpers (`protocolVersion`, `canonicalProgramId`, `defaultRelayUrl`, `jupiterCpiExcludedDexes`, `deterministicNoteRentFeeFfi`, `computePageRolloversFfi`, `recommendedCuLimit*`) with `try`.
+- **Secret redaction:** `AudrenSDK.swift` appends `CustomStringConvertible` & `CustomDebugStringConvertible` `<REDACTED>` extensions on `FfiAudrenKeys`, `FfiDefiSessionKeypair`, and `FfiFullViewingKey` (re-applied automatically by `scripts/build-mobile-sdks.sh`, asserted in `Tests/AudrenSDKTests/ConformanceTests.swift` and `idl/verify-idl.py`).
+- **`OpenPage` fail-closed default:** `buildOpenPageIx` defaults `maxPayerDeficit = nil` to `0` (pass an explicit cap if the payer should fund a `LaneRentVault` shortfall).

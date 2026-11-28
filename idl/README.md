@@ -1,35 +1,46 @@
-# Audren Program IDLs & On-Chain Metadata
+# Audren Program IDLs, Metadata & Zero-Drift Verifier
 
-Complete, machine-verified Interface Definition Languages (IDLs) and canonical security metadata for the Audren Solana programs.
+Complete, machine-verified Interface Definition Languages (IDLs), canonical on-chain security metadata, and the repo-wide 18-category zero-drift verifier for Audren.
 
-## Published Files
+## Published & Generated Files
 
-| File | Standard | Program | Address |
+| File | Standard / Role | Program / Scope | Address |
 | :--- | :--- | :--- | :--- |
 | [`audren.codama.json`](./audren.codama.json) | **Codama v1.8.0** (canonical Solana standard) | `audren` (`program/`) | `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3` |
 | [`audren.anchor.json`](./audren.anchor.json) | **Anchor v0.30+ compatible** (`spec: 0.1.0`) | `audren` (`program/`) | `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3` |
 | [`security.json`](./security.json) | **Solana Program Metadata (`security`)** | `audren` (`program/`) | `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3` |
 | [`audren-mock-router.codama.json`](./audren-mock-router.codama.json) | **Codama v1.8.0** | `audren-mock-router` (`tests/mock-router/`) | Test-only (ephemeral LiteSVM ID) |
 
-Both `audren.codama.json` and `audren.anchor.json` are bundled and exported directly from `@audren/sdk`:
+Running `python3 idl/generate-idl.py` deterministically updates all of the following from `crates/audren-core/src/{lib.rs,instruction.rs,layout.rs}` and `program/Cargo.toml`:
+- `idl/audren.codama.json`, `idl/audren.anchor.json`, `idl/audren-mock-router.codama.json`
+- `packages/sdk/idl/audren.codama.json`, `packages/sdk/idl/audren.anchor.json`
+- `packages/sdk/src/idl.ts` (`AUDREN_CODAMA_IDL`, `AUDREN_ANCHOR_IDL` — never edit by hand)
+- `idl/security.json` (`version` and `source_release` synced to `program/Cargo.toml`)
 
 ```ts
 import { AUDREN_CODAMA_IDL, AUDREN_ANCHOR_IDL } from "@audren/sdk";
 ```
 
-> **Direct IDL vs. Prover/Raw Framing Scope:** `Deposit` (`Tag 3`), `OpenPage` (`Tag 2`), and pool/lane admin instructions are directly callable from the published IDLs alone. Shielded spends (`Tag 5 Transact`) and atomic DeFi CPIs (`Tag 6 ExecViaEscrow`) additionally require local BN254 Groth16 proof generation (`audren_joinsplit.pk`) and raw (un-length-prefixed) binary trailing framing plus conditional rollover/token/router accounts documented in [`crates/audren-core/src/instruction.rs`](../crates/audren-core/src/instruction.rs) and implemented in the optional open-source SDK builders (`audren-client`, `@audren/sdk`, Swift, Kotlin). Anchor's default Borsh serializer prefixes `bytes` fields with a `u32` length, which the on-chain program rejects on `Transact`, `ExecViaEscrow`, and `UpdatePool`.
+> **Direct IDL vs. Prover/Raw Framing Scope:** `Deposit` (`Tag 3`), `OpenPage` (`Tag 2`), and pool/lane admin instructions are directly callable from the published IDLs alone. Shielded spends (`Tag 5 Transact`) and atomic DeFi CPIs (`Tag 6 ExecViaEscrow`) additionally require local BN254 Groth16 proof generation (`audren_joinsplit.pk`) and raw (un-length-prefixed) binary trailing framing plus conditional rollover/token/router accounts defined in [`program/src/lib.rs`](../program/src/lib.rs) and [`crates/client/src/instructions.rs`](../crates/client/src/instructions.rs) (with tags/flags/domains in [`crates/audren-core/src/instruction.rs`](../crates/audren-core/src/instruction.rs)) and implemented in the optional open-source SDK builders (`audren-client`, `@audren/sdk`, Swift, Kotlin). Anchor's default Borsh serializer prefixes `bytes` fields with a `u32` length, which the on-chain program rejects on `Transact`, `ExecViaEscrow`, and `UpdatePool`.
 
-## Regenerating & Verifying Against Rust Source
-
-IDLs are deterministically derived from `crates/audren-core/src/{lib.rs,instruction.rs,layout.rs}` so all 9 instruction tags (`0..=8`: `InitPool`, `InitLane`, `OpenPage`, `Deposit`, `InitRootHistory`, `Transact`, `ExecViaEscrow`, `SetPaused`, `UpdatePool`), 8 account byte layouts (`PoolState` 128 B, `LaneRentVault` 16 B, `LaneTreeState` 1,824 B, `SubtreePage` 8,256 B, `SubtreeRootPage` 9,664 B, `MemoPage` 10,240 B, `NullifierPage` 9,664 B, `GlobalRootHistory` 10,216 B), 12 PDA seeds (`audren_*`, including `audren_roots` -> `249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7`), and 33 error codes (`6000..=6032`, including `6007 = InvalidRootRing`, `6008 = RootIndexOutOfBounds`, `6009 = RootHistoryMismatch`) remain strictly synchronized with the on-chain sBPFv3 program:
+## Regenerating & Running the 18-Category Zero-Drift Verifier
 
 ```bash
 python3 idl/generate-idl.py
 python3 idl/verify-idl.py
 ```
 
+`idl/verify-idl.py` is not just an IDL diff — it is the authoritative cross-repository consistency gate run on every CI build (`Zero-Drift & Docs Verification`):
+1. Byte-for-byte freshness of all 5 IDL JSONs and `packages/sdk/src/idl.ts`.
+2. Exact 9 instruction tags (`0..=8`), 33 error codes (`6000..=6032`), 8 fixed account layouts (Codama & Anchor round-trip sizing), and 12 PDA seeds (`audren_*`).
+3. Unified release version alignment across all 12 Rust, TypeScript, and Kotlin manifests + `idl/security.json` + embedded `.security.txt` in `program/src/lib.rs` and `tests/mock-router/src/lib.rs`.
+4. Verifiable build toolchain pins (`rust-toolchain.toml`, `scripts/build-sbf.py`, `scripts/upgrade-program.sh`, `program/Cargo.toml`, `tests/mock-{router,hook}/Cargo.toml`, `.github/workflows/ci.yml`).
+5. Cross-layer wire constant, `JUPITER_CPI_EXCLUDED_DEXES` (4 layers), `DEFAULT_RELAY_URL`, and thin-wrapper byte-ceiling checks (`apps/web/lib/audren-prover.ts < 2,500 B`, `apps/web/lib/audren-crypto.ts < 3,000 B`).
+6. Byte-identical WASM prover & ceremony ProvingKey parity across Rust, SDK, Web, `ceremony/transcript.json`, `program/src/vk_generated.rs`, and all 6 WASM/worker `?v=<8-hex>` cache-buster pins.
+7. `apps/web/lib/protocol.ts` & `docs/DEPLOYMENTS.md` register parity, Apache-2.0 license & `og-image.png` brand parity, relative markdown link resolution, forbidden/stale token scanning, clean public `wrangler.jsonc` hygiene, `spec/test-vectors.json`, and all 52 UniFFI Swift/Kotlin export + `<REDACTED>` redaction checks.
+
 ## On-Chain Solana Program Metadata (`ProgM6JCCvbYkfKqJYHePx4xxSUSqJp7rh8Lyv7nk7S`)
 
-Audren publishes both its canonical **Codama IDL** (`seed: "idl"`, PDA `5QoLwK1C3NpUXjsHEV14RsQE65MaaiT9WxGvoTyxBPsn`) and **Security metadata** (`seed: "security"`, PDA `GU7K3e7p8zUHoKQuQ1fidi9atxQc3UN1e3Q1Xomzs2Lj`) on-chain via the Solana Foundation Program Metadata standard (`@solana-program/program-metadata`), read directly by Solana Explorer, Solscan, and Codama tooling.
+Audren publishes both its canonical **Codama IDL** (`seed: "idl"`, PDA `5QoLwK1C3NpUXjsHEV14RsQE65MaaiT9WxGvoTyxBPsn`) and **Security metadata** (`seed: "security"`, PDA `GU7K3e7p8zUHoKQuQ1fidi9atxQc3UN1e3Q1Xomzs2Lj`) on-chain via the Solana Foundation Program Metadata standard (`@solana-program/program-metadata@0.11.0`), read directly by Solana Explorer, Solscan, and Codama tooling.
 
 Use `./scripts/upgrade-program.sh metadata <devnet|mainnet>` to publish and round-trip verify both accounts, or `./scripts/upgrade-program.sh check <devnet|mainnet>` to audit live cluster parity.
