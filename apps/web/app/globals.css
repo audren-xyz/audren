@@ -1,4 +1,7 @@
-@import 'tailwindcss';
+@import 'tailwindcss' source(none);
+@source '../app';
+@source '../components';
+@source '../lib';
 
 /* ============================================================================
    AUDREN — SWISS PRIVATE LEDGER DESIGN SYSTEM
