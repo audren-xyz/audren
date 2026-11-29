@@ -1,7 +1,7 @@
-import { AudrenWasmProver, encodeJoinsplitWitness, type JoinSplitProofResult, type JoinSplitWitness } from '@audren/sdk/prover'
+import { AudrenWasmProver, encodeJoinsplitWitness, type JoinSplitProofResult, type JoinSplitWitness } from '@audren-xyz/sdk/prover'
 import { callProverWorker, PROVER_PROVE_TIMEOUT_MS, PROVER_WARM_TIMEOUT_MS } from './prover-worker-client'
 
-export * from '@audren/sdk/prover'
+export * from '@audren-xyz/sdk/prover'
 export * from './vault-storage'
 
 const WASM_URL = '/wasm/audren_circuits.wasm?v=b1316246'

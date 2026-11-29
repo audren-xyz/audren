@@ -6,6 +6,7 @@
  * real WASM BN254 Groth16 proving for `Transact` (`Tag 5`), and Mode 1 selective disclosure.
  */
 
+import { ed25519 } from '@noble/curves/ed25519.js'
 import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import {
@@ -46,6 +47,7 @@ import {
   ZERO_HASHES_4ARY,
   audrenInstructionToSolana,
   base58Decode,
+  buildDepositInstruction,
   buildTransactInstruction,
   buildWitnessFromFrozenSubsiblings,
   computeMerkleRoot4Ary,
@@ -73,7 +75,7 @@ import {
 import { AudrenWasmProver, dummyInputWitness, dummyOutputWitness } from '../lib/audren-prover'
 import { AUDREN, getPool0LookupTable } from '../lib/protocol'
 import { compileKitV0Transaction } from '../lib/solana-wallet'
-import webWorker from '../worker/index'
+import webWorker, { verifySignedScreeningSnapshot } from '../worker/index'
 
 async function main() {
   const seed = new Uint8Array(32).fill(7)
@@ -426,7 +428,7 @@ async function main() {
   }
 
   // R2-1 High #1: Verify /api/rpc/send accepts 23-byte OpenPage and rejects stale 15-byte OpenPage
-  const { buildOpenPageInstruction, OPEN_PAGE_KIND_MEMO } = await import('@audren/sdk')
+  const { buildOpenPageInstruction, OPEN_PAGE_KIND_MEMO } = await import('@audren-xyz/sdk')
   const openPage23 = buildOpenPageInstruction({
     payer: AUDREN.mainnetRelayer,
     pageKind: OPEN_PAGE_KIND_MEMO,
@@ -504,8 +506,167 @@ async function main() {
     globalThis.fetch = origFetch
   }
 
+  // Layer 1 signed-snapshot depositor screening on Tag 3 Deposit in /api/rpc/send
+  const screenSk = new Uint8Array(32).fill(0x42)
+  const screenPk = ed25519.getPublicKey(screenSk)
+  const screenPkHex = Buffer.from(screenPk).toString('hex')
+  const nowSec = Math.floor(Date.now() / 1000)
+  const blockedDepositor = AUDREN.mainnetRelayer
+  const payloadObj = {
+    addresses: [blockedDepositor],
+    schema: 'audren-gateway-screen-v1',
+    sources: ['ofac-sdn'],
+    updatedAt: nowSec - 60,
+    verifiedAt: nowSec - 30,
+    version: 1,
+  }
+  const canonicalMsg = new TextEncoder().encode(
+    `audren-gateway-screen-v1\n${JSON.stringify(payloadObj)}`,
+  )
+  const screenSigHex = Buffer.from(ed25519.sign(canonicalMsg, screenSk)).toString('hex')
+  const signedSnapJson = JSON.stringify({ ...payloadObj, signatureHex: screenSigHex })
+  const verifyOk = verifySignedScreeningSnapshot(signedSnapJson, screenPkHex, 3600, nowSec)
+  if (!verifyOk.ok || !verifyOk.blockedSet.has(blockedDepositor)) {
+    throw new Error('verifySignedScreeningSnapshot failed on valid Ed25519 snapshot')
+  }
+  const verifyStale = verifySignedScreeningSnapshot(signedSnapJson, screenPkHex, 10, nowSec)
+  if (verifyStale.ok) {
+    throw new Error('verifySignedScreeningSnapshot must reject stale snapshot')
+  }
+
+  const depIx = buildDepositInstruction({
+    poolId: 0,
+    laneId: 0,
+    subPageSeq: 0n,
+    rootPageSeq: 0n,
+    memoPageSeq: 0n,
+    depositor: blockedDepositor,
+    nativeSol: true,
+    amount,
+    stealthOwner,
+    blinding,
+    memo,
+  })
+  const depWire = compileKitV0Transaction({
+    feePayer: blockedDepositor,
+    recentBlockhash: '11111111111111111111111111111111',
+    lastValidBlockHeight: 1n,
+    instructions: [audrenInstructionToSolana(depIx)],
+    computeUnitLimit: CU_LIMIT_DEPOSIT,
+    lookupTables: getPool0LookupTable('mainnet'),
+  })
+  const envWithScreening = {
+    ...envWithDummyRpc,
+    SCREENING_ENABLED: 'true',
+    SCREENING_LIST_URL: 'r2://screening-v1.json',
+    SCREENING_SIGNING_PUBKEY_HEX: screenPkHex,
+    SCREENING_MAX_AGE_SEC: '3600',
+    SCREENING_BUCKET: {
+      get: async (key: string) =>
+        key === 'screening-v1.json' ? { text: async () => signedSnapJson } : null,
+    },
+  }
+  const blockedRes = await webWorker.fetch(
+    new Request('https://audren.xyz/api/rpc/send', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        origin: 'https://audren.xyz',
+        'sec-fetch-site': 'same-origin',
+      },
+      body: JSON.stringify({ cluster: 'mainnet', transactionB64: Buffer.from(depWire).toString('base64') }),
+    }),
+    envWithScreening,
+  )
+  const blockedText = await blockedRes.text()
+  if (
+    blockedRes.status !== 403 ||
+    !blockedText.includes('POLICY_DENIED') ||
+    blockedText.includes(blockedDepositor) ||
+    blockedText.includes('ofac')
+  ) {
+    throw new Error(`Expected opaque 403 POLICY_DENIED for blocked depositor, got ${blockedRes.status}: ${blockedText}`)
+  }
+
+  const envWithMissingScreening = {
+    ...envWithDummyRpc,
+    SCREENING_ENABLED: 'true',
+    SCREENING_LIST_URL: 'r2://missing.json',
+    SCREENING_SIGNING_PUBKEY_HEX: screenPkHex,
+    SCREENING_BUCKET: { get: async () => null },
+  }
+  const unavailRes = await webWorker.fetch(
+    new Request('https://audren.xyz/api/rpc/send', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        origin: 'https://audren.xyz',
+        'sec-fetch-site': 'same-origin',
+      },
+      body: JSON.stringify({ cluster: 'mainnet', transactionB64: Buffer.from(depWire).toString('base64') }),
+    }),
+    envWithMissingScreening,
+  )
+  if (unavailRes.status !== 503) {
+    throw new Error(`Expected fail-closed 503 SCREENING_UNAVAILABLE when snapshot missing, got ${unavailRes.status}`)
+  }
+
+  // Regression: Tag 5 Transact (ASSET_MODE_PUBLIC) must screen `accounts[17]` (`relayer_fee_acc`) when relayerFeeAmount > 0
+  const cleanPayer = '3WzAUVNX5tm9gJWS2Y2Vg3wMnAtTm23fFX2jHaYy67bV'
+  const cleanRecipient = 'H2JcTKgrP5Hqj7v2hTuz5u6Tt1VB8yrznotT62hhp3vY'
+  const feeAccScreenIx = buildTransactInstruction({
+    payer: cleanPayer,
+    poolId: 0,
+    rootRingKind: ROOT_RING_SLOT,
+    rootRingIdx: 0,
+    outLaneId: 0,
+    outSubSeq: 0n,
+    outRootSeq: 0n,
+    outMemoSeq: 0n,
+    outNfSeq: 0n,
+    outputMask: 0,
+    assetMode: ASSET_MODE_PUBLIC,
+    unwrapWsol: true,
+    proof192: new Uint8Array(192).fill(1),
+    nf0: new Uint8Array(32).fill(2),
+    nf1: new Uint8Array(32),
+    cm0: new Uint8Array(32),
+    cm1: new Uint8Array(32),
+    cm2: new Uint8Array(32),
+    publicAmountOut: 1n,
+    relayerFeeAmount: 100_000n,
+    recipient: cleanRecipient,
+    relayerFeeRecipient: blockedDepositor,
+    memosBytes: new Uint8Array(0),
+  })
+  const feeAccWire = compileKitV0Transaction({
+    feePayer: cleanPayer,
+    recentBlockhash: '11111111111111111111111111111111',
+    lastValidBlockHeight: 1n,
+    instructions: [audrenInstructionToSolana(feeAccScreenIx)],
+    computeUnitLimit: CU_LIMIT_TRANSACT_FULL_EXIT,
+    lookupTables: getPool0LookupTable('mainnet'),
+  })
+  const blockedFeeAccRes = await webWorker.fetch(
+    new Request('https://audren.xyz/api/rpc/send', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        origin: 'https://audren.xyz',
+        'sec-fetch-site': 'same-origin',
+      },
+      body: JSON.stringify({ cluster: 'mainnet', transactionB64: Buffer.from(feeAccWire).toString('base64') }),
+    }),
+    envWithScreening,
+  )
+  if (blockedFeeAccRes.status !== 403) {
+    throw new Error(
+      `Expected opaque 403 POLICY_DENIED for blocked Tag 5 accounts[17] relayer_fee_acc, got ${blockedFeeAccRes.status}: ${await blockedFeeAccRes.text()}`,
+    )
+  }
+
   console.log(
-    `Audren v1.3.0 full crypto + GlobalRootHistory + Bech32m + Pool #0 ALT (${v0Wire.byteLength} B v0) + Worker CSRF/headers/OpenPage23 + WASM prover audit PASSED (192 B Groth16 in ${ms} ms)`,
+    `Audren v1.3.0 full crypto + GlobalRootHistory + Bech32m + Pool #0 ALT (${v0Wire.byteLength} B v0) + Worker CSRF/headers/OpenPage23/Layer1-Screening + WASM prover audit PASSED (192 B Groth16 in ${ms} ms)`,
   )
 }
 

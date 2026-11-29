@@ -9,11 +9,11 @@ Use this handbook first for any investigation, bug fix, dependency update, docum
 - BN254 Groth16 circuit, ceremony & WASM prover: [`crates/audren-circuits/README.md`](crates/audren-circuits/README.md) · [`ceremony/README.md`](ceremony/README.md)
 - Rust SDK & LiteSVM E2E: [`crates/client/README.md`](crates/client/README.md)
 - UniFFI native mobile bridge: [`crates/audren-ffi/README.md`](crates/audren-ffi/README.md)
-- TypeScript SDK (`@audren/sdk` + `@audren/sdk/prover`): [`packages/sdk/AGENTS.md`](packages/sdk/AGENTS.md) · [`packages/sdk/README.md`](packages/sdk/README.md)
+- TypeScript SDK (`@audren-xyz/sdk`, `@audren-xyz/sdk/idl`, `@audren-xyz/sdk/prover`): [`packages/sdk/AGENTS.md`](packages/sdk/AGENTS.md) · [`packages/sdk/README.md`](packages/sdk/README.md)
 - Swift SDK (`AudrenSDK`): [`packages/swift/AGENTS.md`](packages/swift/AGENTS.md) · [`packages/swift/README.md`](packages/swift/README.md)
 - Kotlin SDK (`xyz.audren.sdk`): [`packages/kotlin/AGENTS.md`](packages/kotlin/AGENTS.md) · [`packages/kotlin/README.md`](packages/kotlin/README.md)
-- Privacy Relayer (`relay.audren.xyz`): [`apps/relay/AGENTS.md`](apps/relay/AGENTS.md) · [`docs/DEPLOY_YOUR_OWN_RELAY.md`](docs/DEPLOY_YOUR_OWN_RELAY.md)
-- Landing Page & Web Vault (`audren.xyz`): [`apps/web/AGENTS.md`](apps/web/AGENTS.md) · [`apps/web/README.md`](apps/web/README.md)
+- Standalone Audren Gateway v1 (`audren-gateway/v1`, `audren-xyz/gateway`): [`docs/DEPLOY_YOUR_OWN_RELAY.md`](docs/DEPLOY_YOUR_OWN_RELAY.md) · Legacy monorepo relayer (`apps/relay/`, kept intact until cutover): [`apps/relay/AGENTS.md`](apps/relay/AGENTS.md)
+- Landing Page, `/gateways/` Policy Builder & Web Vault (`audren.xyz`): [`apps/web/AGENTS.md`](apps/web/AGENTS.md) · [`apps/web/README.md`](apps/web/README.md)
 - Build, upgrade, E2E & mobile packaging scripts: [`scripts/README.md`](scripts/README.md)
 - Canonical cluster addresses, tx evidence & release register: [`docs/DEPLOYMENTS.md`](docs/DEPLOYMENTS.md) · [`idl/README.md`](idl/README.md)
 
@@ -37,12 +37,12 @@ Never modify these files unless executing an explicit, planned on-chain protocol
 - **`tests/mock-router/`** and **`tests/mock-hook/`** are isolated `#![no_std]` `pinocchio 0.11.1` sBPFv3 programs used by `litesvm_e2e` and `cross_sdk_litesvm` to test adversarial `ExecViaEscrow` target routers and Token-2022 `TransferHook` execution.
 - **`crates/client/`** provides the Rust SDK (native Groth16 prover, BIP-350 Bech32m `aud1...` addresses rejecting non-canonical `spend_pk` and low-order X25519 `view_pk` points, zero-indexer `CompactWalletStore`, Rendezvous HRW privacy-first ordinary Solana RPC scanner, `GlobalRootHistory` snapshot selection & uniform batched witness reconstruction, zero-crank auto-`OpenPage` planning, fallible `try_build_*` builders for Tags `0..=6` + infallible builders for Tags `7..=8`, calibrated CU helpers, deterministic `DefiSessionKeypair`, Mode 1 `SelectiveDisclosureProof`, Mode 2 `FullViewingKey`, and LiteSVM suites). Note: HTTP relayer calls (`AudrenRelayClient`) and Solana Transaction v1 (`0x81`) serialization live in TypeScript (`packages/sdk`), not Rust (`crates/client` has zero HTTP dependencies).
 - **`crates/audren-ffi/`** is the zero-panic UniFFI `0.32.2` native FFI facade (`52` zero-panic exports: `42` fallible `Result<_, AudrenFfiError>` + `10` pure infallible helpers) over `crates/client` generating the Swift (`packages/swift/`) and Kotlin (`packages/kotlin/`) mobile SDKs with zero cryptographic re-implementation drift, plus the real-sBPFv3 cross-SDK LiteSVM integration suite (`cross_sdk_litesvm`).
-- **`spec/test-vectors.json`** is the single canonical cross-language conformance suite verified byte-for-byte by Rust (`audren-client` & `audren-ffi`), TypeScript (`@audren/sdk` & `@audren/sdk/prover`), Swift (`AudrenSDK`), and Kotlin (`xyz.audren.sdk`) on every CI run. Regenerate only intentionally via `AUDREN_REGEN_VECTORS=1 cargo test -p audren-client --release --test conformance_vectors`.
+- **`spec/test-vectors.json`** is the single canonical cross-language conformance suite verified byte-for-byte by Rust (`audren-client` & `audren-ffi`), TypeScript (`@audren-xyz/sdk` & `@audren-xyz/sdk/prover`), Swift (`AudrenSDK`), and Kotlin (`xyz.audren.sdk`) on every CI run. Regenerate only intentionally via `AUDREN_REGEN_VECTORS=1 cargo test -p audren-client --release --test conformance_vectors`.
 - **`idl/`** owns deterministic Codama v1.8.0 and Anchor v0.30+ IDL generation (`idl/generate-idl.py`), `idl/security.json` version alignment, and the 18-category repo-wide zero-drift verifier (`idl/verify-idl.py`), mirrored into `packages/sdk/`.
-- **`packages/sdk/`** is the unified TypeScript ESM SDK (`@audren/sdk` zero-WASM core + `@audren/sdk/prover` WASM Groth16 prover). Its build output `packages/sdk/dist/` is gitignored and is a hard prerequisite for `apps/relay`, `apps/web`, `cross_sdk_litesvm`, and `scripts/upgrade-program.sh`.
+- **`packages/sdk/`** is the unified TypeScript ESM SDK published publicly on npm as **`@audren-xyz/sdk`** (`@audren-xyz/sdk` zero-WASM `"sideEffects": false` core + `@audren-xyz/sdk/idl` + `@audren-xyz/sdk/prover` WASM Groth16 prover, exposing `AudrenRelayClient`/`AudrenGatewayClient`, `AUDREN_DEFAULT_RELAY_URL`, `DEFAULT_DEVNET_RELAY_URL`, and `AUDREN_DEFAULT_DEVNET_RELAY_URL`). `apps/web`, `apps/relay`, standalone `audren-xyz/gateway`, and `audren-xyz/examples` consume the published npm package; local gitignored `packages/sdk/dist/` is still built for `cross_sdk_litesvm`, `scripts/live-cluster-e2e.mjs`, and `scripts/upgrade-program.sh`. See [`packages/sdk/AGENTS.md`](packages/sdk/AGENTS.md#3-publishing--upgrading-audren-xyzsdk-on-npm) for the full npm publish & downstream upgrade workflow (token stored strictly in gitignored `.credentials/npm-publish.npmrc`).
 - **`packages/swift/`** (`AudrenSDK`, iOS 15+ / macOS 13+, `swift-tools-version: 5.10`) and **`packages/kotlin/`** (`xyz.audren:audren-sdk-kotlin`, Android API 24+ / JVM 21+, Gradle `9.7.1`) are the native mobile SDKs backed by `crates/audren-ffi`.
-- **`apps/relay/`** is the standalone, self-hostable Cloudflare Worker Privacy Relayer. See [`apps/relay/AGENTS.md`](apps/relay/AGENTS.md).
-- **`apps/web/`** is the Next.js 16 static export + Cloudflare Worker landing page, Wallet Vault, and browser WASM Sandbox. See [`apps/web/AGENTS.md`](apps/web/AGENTS.md).
+- **`apps/relay/`** is the legacy multi-cluster Cloudflare Worker relayer kept intact until live production cutover to standalone **`audren-xyz/gateway`** (`audren-gateway/v1`, single-cluster per deployment, 4 fee models, 4 opt-in hooks, 24-check `@audren-xyz/gateway-conformance`). See [`apps/relay/AGENTS.md`](apps/relay/AGENTS.md) and [`docs/DEPLOY_YOUR_OWN_RELAY.md`](docs/DEPLOY_YOUR_OWN_RELAY.md).
+- **`apps/web/`** is the Next.js 16 static export + Cloudflare Worker landing page, `/gateways/` interactive policy builder, Wallet Vault, and browser WASM Sandbox. See [`apps/web/AGENTS.md`](apps/web/AGENTS.md).
 
 ---
 
@@ -131,7 +131,7 @@ Every program change, release, and cluster upgrade MUST keep all six trust surfa
 - **`.github/workflows/verify-production.yml` (`Production Verification`):** Runs automatically after `CI` succeeds on `main`, every 6 hours (`0 */6 * * *`), and via `workflow_dispatch`. Audits live `https://audren.xyz` (`e2e:api`, `e2e:ui`, `/.well-known/security.txt`, live WASM SHA-256 == repo WASM), live `https://relay.audren.xyz` (`/health`, `/v1/info` Mainnet & Devnet configured), and live Solana Mainnet OtterSec `verify.osec.io` parity against `apps/web/lib/protocol.ts`.
 - **`.github/workflows/deploy.yml` (`CD (Deploy Production)`):** Runs automatically after `CI` succeeds on `main`, or via `workflow_dispatch` (`target: all | web | relay`). Uses the `main`-locked GitHub **`production` environment** secrets (`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `WRANGLER_WEB_PROD_CONFIG`, `WRANGLER_RELAY_PROD_CONFIG`). On `workflow_run`, gracefully skips if `CLOUDFLARE_API_TOKEN` is unset (operators deploy locally via `pnpm deploy:prod`); on `workflow_dispatch`, fails loudly if credentials are missing. Runs post-deploy live verification immediately.
 - **`.github/dependabot.yml`:** Weekly grouped minor/patch updates across Cargo (`/`), npm (`/packages/sdk`, `/apps/relay`, `/apps/web`), and `github-actions`; ignores all `version-update:semver-major` bumps globally and ignores exact-pinned `litesvm` & `agave-feature-set`. Isolated sBPFv3 manifests (`program/`, `tests/mock-router/`, `tests/mock-hook/`) are intentionally excluded from Dependabot.
-- **Cross-repo sync order:** When updating `audren`, always: (1) verify & push `audren` `main`, (2) deploy Cloudflare `apps/relay` & `apps/web` if changed, (3) sync `audren-xyz/examples` (`(cd ../examples && cargo update --manifest-path rust/Cargo.toml -p audren-client -p audren-core -p audren-circuits)`, verify 4-language parity, push), (4) update `audren-xyz/.github` if release/protocol capabilities changed, (5) watch all GitHub Actions runs finish green.
+- **Cross-repo sync order:** When updating `audren`, always: (1) verify & push `audren` `main` (and publish `@audren-xyz/sdk` on npm if SDK wire/API changed), (2) deploy Cloudflare `apps/web` & `apps/relay` (or standalone `audren-xyz/gateway` Mainnet/Devnet workers) if changed, (3) sync `audren-xyz/gateway` (verify `cloudflare` tests, `< 150 KiB` gzipped bundle, `tools/screening-publisher`, and 24/24 `@audren-xyz/gateway-conformance`), (4) sync `audren-xyz/examples` (`(cd ../examples && cargo update --manifest-path rust/Cargo.toml -p audren-client -p audren-core -p audren-circuits)`, verify 4-language parity, push), (5) update `audren-xyz/.github` if release/protocol capabilities changed, (6) watch all GitHub Actions runs finish green.
 
 ---
 
@@ -139,6 +139,7 @@ Every program change, release, and cluster upgrade MUST keep all six trust surfa
 
 - **NEVER commit or print secrets, private RPC URLs, Cloudflare `account_id`s, custom domain routes, private service bindings, or operator keypairs in public git.**
 - **Local gitignored operator files:**
+  - `.credentials/npm-publish.npmrc` & `.credentials/npm-owner.json` (`@audren-xyz` npm org granular publish token for `audren-publisher` — NEVER print or commit)
   - `.credentials/operator.env` (`MAINNET_RPC_URL`, `DEVNET_RPC_URL`, `AUDREN_KEYPAIR_PATH`)
   - `.credentials/funder.json` (default `AUDREN_KEYPAIR_PATH` for `scripts/upgrade-program.sh`)
   - `.credentials/permanent/program-account-keypair.json` (permanent program keypair backup)
@@ -156,7 +157,7 @@ Every program change, release, and cluster upgrade MUST keep all six trust surfa
 | Symptom / Area | Where to Look First |
 |---|---|
 | `idl/verify-idl.py` failure | Run `python3 idl/verify-idl.py`; check stale IDL (`python3 idl/generate-idl.py`), broken relative markdown links, forbidden tokens, WASM/PK/worker `?v=` pin mismatch, or missing Swift/Kotlin UniFFI exports/redaction. |
-| `cross_sdk_litesvm` or `apps/{web,relay}` fails with missing `@audren/sdk` | Build `packages/sdk/dist/` first: `pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk build`. |
+| `cross_sdk_litesvm`, `scripts/live-cluster-e2e.mjs`, or `scripts/upgrade-program.sh` fails with missing local SDK build | Build `packages/sdk/dist/` first: `pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk build`. (`apps/web` and `apps/relay` install published `@audren-xyz/sdk` from npm.) |
 | `program/` stack overflow, heap panic, or CU regression | See [`program/AGENTS.md`](program/AGENTS.md); rebuild ELFs with `scripts/build-sbf.py` and run `cargo test -p audren-client --release --test litesvm_e2e -- --nocapture`. |
 | Browser WASM prover fails (`rc=-6`, hash mismatch, stale cached `.wasm`) | See [`apps/web/AGENTS.md`](apps/web/AGENTS.md) & [`packages/sdk/AGENTS.md`](packages/sdk/AGENTS.md); check all 6 `?v=` / SHA-256 pin files and `public/_headers` immutable cache rule. |
 | Landing page CI fails HTML/CSS gate | See [`apps/web/AGENTS.md`](apps/web/AGENTS.md); check zero-slop rules (no `<strong>`, no em-dash `—`, no `font-weight >= 600`, no `italic`, no `text-transform: uppercase`, `og:url` + `twitter:card`). |
@@ -194,11 +195,11 @@ cargo test -p audren-client --release --lib
 cargo test -p audren-client --release --test conformance_vectors
 cargo test -p audren-ffi --release --test conformance_ffi
 
-# 3. TypeScript SDK (MUST build before apps/relay, apps/web, and cross_sdk_litesvm)
+# 3. TypeScript SDK (local dist/ required by cross_sdk_litesvm, scripts/live-cluster-e2e.mjs, and scripts/upgrade-program.sh)
 pnpm --dir packages/sdk install --frozen-lockfile
 pnpm --dir packages/sdk typecheck && pnpm --dir packages/sdk test
 
-# 4. Privacy Relayer & Web App (with wrangler bundle dry-runs)
+# 4. Privacy Relayer & Web App (consume published @audren-xyz/sdk from npm; with wrangler bundle dry-runs)
 pnpm --dir apps/relay install --frozen-lockfile
 pnpm --dir apps/relay typecheck && pnpm --dir apps/relay test
 pnpm --dir apps/relay exec wrangler deploy --dry-run --outdir /tmp/wrangler-relay-dry && rm -rf /tmp/wrangler-relay-dry

@@ -14,10 +14,10 @@ type SnippetId = 'ts' | 'rust' | 'swift' | 'kotlin'
 const SNIPPETS: Record<SnippetId, { tab: string; file: string; code: string }> = {
   ts: {
     tab: 'TypeScript (Web / Node)',
-    file: 'packages/sdk · @audren/sdk (zero-WASM core) + @audren/sdk/prover (BN254 Groth16 WASM)',
+    file: 'packages/sdk · @audren-xyz/sdk (zero-WASM core) + @audren-xyz/sdk/prover (BN254 Groth16 WASM)',
     code: `import {
   AUDREN_DEFAULT_RELAY_URL,
-  AudrenRelayClient,
+  AudrenGatewayClient,
   CompactWalletStore,
   createSolanaRpcBatchFetcher,
   decodeSubtreePage,
@@ -32,8 +32,8 @@ const SNIPPETS: Record<SnippetId, { tab: string; file: string; code: string }> =
   fetchGlobalRootHistory,
   syncCompactStoreWithRpc,
   verifySelectiveDisclosureProof,
-} from '@audren/sdk';
-import { AudrenWasmProver } from '@audren/sdk/prover';
+} from '@audren-xyz/sdk';
+import { AudrenWasmProver } from '@audren-xyz/sdk/prover';
 
 // 1. Keys: reusable aud1… address, sub-account, read-only viewing key, session wallet B_0
 const alice   = deriveKeysFromSeed(seed32);
@@ -63,12 +63,14 @@ if (note) {
   console.log(verifySelectiveDisclosureProof(receipt, leaf));
 }
 
-// 5. Local Groth16 prover (browser: serve the wasm and 3.93 MB proving key) and relay client
+// 5. Local Groth16 prover (browser: serve the wasm and 3.93 MB proving key) and optional Gateway client
 const prover = await AudrenWasmProver.init({
   wasmUrl: '/wasm/audren_circuits.wasm',
   pkUrl: '/wasm/audren_joinsplit.pk',
 });
-const relay = new AudrenRelayClient(AUDREN_DEFAULT_RELAY_URL);`,
+const gateway = new AudrenGatewayClient(AUDREN_DEFAULT_RELAY_URL, {
+  apiKey: process.env.AUDREN_GATEWAY_API_KEY, // optional for authenticated operator gateways
+});`,
   },
   rust: {
     tab: 'Rust (Cargo)',
@@ -332,15 +334,15 @@ export function DevelopersExperience() {
 
               <article className={styles.ledgerCell}>
                 <span className={styles.cellIndex}>TypeScript · Web, Node 22+, and Workers</span>
-                <h3><code>@audren/sdk</code> + <code>@audren/sdk/prover</code></h3>
+                <h3><code>@audren-xyz/sdk</code> + <code>@audren-xyz/sdk/prover</code></h3>
                 <p className={styles.cellLead}>
                   Zero-WASM pure-TS root entrypoint (runs natively in Cloudflare Workers) paired
                   with the exact Rust-compiled <code>audren_circuits.wasm</code> Groth16 prover.
                 </p>
                 <ul className={styles.dashList}>
-                  <li><code>@audren/sdk</code>: pure-TS BN254 Poseidon, ChaCha20-Poly1305 AEAD, BIP-350 Bech32m <code>aud1…</code>, 12 PDAs, <code>CompactWalletStore</code>, Transaction v1, IDLs &amp; <code>AudrenRelayClient</code></li>
-                  <li><code>@audren/sdk/prover</code>: the Rust prover compiled to <code>audren_circuits.wasm</code>, producing the same 192 B proof as native Rust for the same witness and seed</li>
-                  <li>Not on npm yet: build <code>packages/sdk</code> from the repository and add it as a local dependency</li>
+                  <li><code>@audren-xyz/sdk</code>: zero-WASM pure-TS BN254 Poseidon, ChaCha20-Poly1305 AEAD, BIP-350 Bech32m <code>aud1…</code>, 12 PDAs, <code>CompactWalletStore</code>, Transaction v1 &amp; <code>AudrenGatewayClient</code> (IDLs on <code>@audren-xyz/sdk/idl</code>)</li>
+                  <li><code>@audren-xyz/sdk/prover</code>: the Rust prover compiled to <code>audren_circuits.wasm</code>, producing the same 192 B proof as native Rust for the same witness and seed</li>
+                  <li>Published on npm: install with <code>pnpm add @audren-xyz/sdk</code> (upgrade anytime via <code>pnpm update @audren-xyz/sdk --latest</code>)</li>
                   <li>Cross-SDK LiteSVM tests verify TS WASM proofs directly on sBPFv3 <code>audren.so</code></li>
                 </ul>
                 <div className={styles.cellFoot}>
@@ -505,6 +507,9 @@ export function DevelopersExperience() {
                   <li>Fetch <code>GlobalRootHistory</code> via <code>fetchGlobalRootHistory</code> (finalized-first with confirmed fallback for instant spendability on ~150ms Alpenglow finality), pass all input notes to <code>selectRootSnapshotForNotes</code>, and prepend <code>buildAutoOpenPageInstructions</code> on direct transactions with calibrated tight CU limits.</li>
                 </ul>
                 <div className={styles.cellFoot}>
+                  <Link href="/gateways" className={styles.textLink}>
+                    Operate a Gateway <ArrowRight size={13} />
+                  </Link>
                   <Link href="/architecture" className={styles.textLink}>
                     Protocol specification <ArrowRight size={13} />
                   </Link>

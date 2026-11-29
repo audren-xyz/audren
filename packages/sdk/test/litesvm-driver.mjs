@@ -3,7 +3,7 @@
  *
  * Reads a JSON request from stdin describing on-chain `GlobalRootHistory` + `SubtreePage` + `MemoPage`
  * raw bytes from a live LiteSVM instance, ingests them via TypeScript `CompactWalletStore`,
- * builds a real BN254 Groth16 proof inside `@audren/sdk/prover` WASM, compiles a complete
+ * builds a real BN254 Groth16 proof inside `@audren-xyz/sdk/prover` WASM, compiles a complete
  * Audren v1.3.0 instruction (`Deposit` / `Transact`), and writes the resulting instruction JSON
  * to stdout for Rust LiteSVM to execute on-chain against `audren.so`.
  */

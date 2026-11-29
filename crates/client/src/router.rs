@@ -13,9 +13,13 @@ use crate::{
     ClientError,
 };
 
-/// Default public reference Privacy Relayer endpoint (optional — Audren is permissionless and
-/// supports direct self-pay Transaction v1 or any self-hosted `apps/relay` instance).
+/// Default public reference Mainnet Audren Gateway / Privacy Relayer endpoint (optional — Audren
+/// is permissionless and supports direct self-pay, ephemeral one-time wallets, or any self-hosted
+/// Gateway implementing `audren-gateway/v1`).
 pub const DEFAULT_RELAY_URL: &str = "https://relay.audren.xyz";
+
+/// Default isolated Devnet Audren Gateway / Privacy Relayer endpoint.
+pub const DEFAULT_DEVNET_RELAY_URL: &str = "https://devnet-relay.audren.xyz";
 
 /// DEX venues excluded from Jupiter CPI routes executed via PDA `invoke_signed` in `ExecViaEscrow`
 /// (venues requiring non-PDA Ed25519 signers, incompatible account counts, or non-CPI-safe hooks).
@@ -216,7 +220,7 @@ pub fn parse_token2022_transfer_fee_config(
 }
 
 /// Compute exact net received base units after SPL Token-2022 `TransferFee` ceiling deduction,
-/// matching `computeToken2022NetAmount` in `@audren/sdk` bit-for-bit.
+/// matching `computeToken2022NetAmount` in `@audren-xyz/sdk` bit-for-bit.
 pub fn compute_token2022_net_amount(gross_amount: u64, fee: Option<Token2022TransferFee>) -> u64 {
     let Some(fee) = fee else {
         return gross_amount;
@@ -336,5 +340,11 @@ mod tests {
         assert!(pick_random_lane_id(17).is_err());
         assert!(pick_random_escrow_shard(0).is_err());
         assert!(pick_random_escrow_shard(17).is_err());
+    }
+
+    #[test]
+    fn default_gateway_urls_match_canonical_endpoints() {
+        assert_eq!(DEFAULT_RELAY_URL, "https://relay.audren.xyz");
+        assert_eq!(DEFAULT_DEVNET_RELAY_URL, "https://devnet-relay.audren.xyz");
     }
 }

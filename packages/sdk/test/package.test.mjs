@@ -5,15 +5,17 @@ import {
   ASSET_MODE_PRIVATE,
   ASSET_MODE_PUBLIC,
   ASSOCIATED_TOKEN_PROGRAM_ID,
-  AUDREN_ANCHOR_IDL,
   AUDREN_AUDITED_SWAP_ROUTERS,
-  AUDREN_CODAMA_IDL,
+  AUDREN_DEFAULT_DEVNET_RELAY_URL,
+  AUDREN_DEFAULT_RELAY_URL,
   AUDREN_ERRORS,
   AUDREN_PROGRAM_ID,
   AUTO_OPEN_MEMO_REM_THRESHOLD,
   AUTO_OPEN_NF_REM_THRESHOLD,
   AUTO_OPEN_SUBROOT_SLOT_THRESHOLD,
   AUTO_OPEN_SUBTREE_REM_THRESHOLD,
+  AudrenGatewayClient,
+  AudrenGatewayError,
   AudrenRelayClient,
   AudrenRelayError,
   BN254_FR_MODULUS,
@@ -31,6 +33,7 @@ import {
   CU_LIMIT_TRANSACT_WITHDRAW,
   CU_LIMIT_TRANSACT_WITHDRAW_HOOK,
   CompactWalletStore,
+  DEFAULT_DEVNET_RELAY_URL,
   DEFAULT_ROOT_EPOCH_INTERVAL,
   DEPOSIT_FLAG_FEE_FROM_AMOUNT,
   DEPOSIT_FLAG_NATIVE_SOL,
@@ -269,6 +272,8 @@ import {
   dummyOutputWitness,
   encodeJoinsplitWitness,
 } from '../dist/prover-entry.js';
+import { AUDREN_ANCHOR_IDL, AUDREN_CODAMA_IDL } from '../dist/idl.js';
+import * as rootBarrel from '../dist/index.js';
 
 const enc = new TextEncoder();
 const WSOL_MINT_BYTES = base58Decode(WSOL_MINT);
@@ -11457,4 +11462,114 @@ test('Fresh-audit regressions: Pass 2 incomplete, OpenPage fail-closed, srMandat
   });
   assert.equal(bdayIncRes.incomplete, true);
   assert.equal(storeBday.birthdaySlot, 0n, 'Incomplete Pass 1 MUST NOT mutate store.birthdaySlot');
+});
+
+test('Audren Gateway v1 SDK readiness: @audren-xyz/sdk/idl split, auth headers, targetProgramId, 202 sent_unconfirmed, innocenceProof & aliases', async () => {
+  // 1. Root barrel no longer eagerly bundles heavy IDLs; @audren-xyz/sdk/idl exports them cleanly
+  assert.equal('AUDREN_CODAMA_IDL' in rootBarrel, false, 'Root barrel must not export AUDREN_CODAMA_IDL');
+  assert.equal('AUDREN_ANCHOR_IDL' in rootBarrel, false, 'Root barrel must not export AUDREN_ANCHOR_IDL');
+  assert.equal(AUDREN_CODAMA_IDL.program.publicKey, AUDREN_PROGRAM_ID);
+  assert.equal(AUDREN_ANCHOR_IDL.instructions.length, 9);
+
+  // 2. Canonical URLs and Gateway aliases
+  assert.equal(AUDREN_DEFAULT_RELAY_URL, 'https://relay.audren.xyz');
+  assert.equal(DEFAULT_DEVNET_RELAY_URL, 'https://devnet-relay.audren.xyz');
+  assert.equal(AUDREN_DEFAULT_DEVNET_RELAY_URL, DEFAULT_DEVNET_RELAY_URL);
+  assert.equal(AudrenGatewayClient, AudrenRelayClient);
+  assert.equal(AudrenGatewayError, AudrenRelayError);
+
+  // 3. Auth headers, custom headers, custom fetch, targetProgramId, transfer amount privacy, 202 & innocenceProof
+  const seen = [];
+  const customFetch = async (url, init) => {
+    const hdrs = new Headers(init?.headers);
+    seen.push({
+      url: String(url),
+      method: init?.method ?? 'GET',
+      apiKey: hdrs.get('x-api-key'),
+      authorization: hdrs.get('authorization'),
+      custom: hdrs.get('x-kyc-token'),
+      contentType: hdrs.get('content-type'),
+      body: typeof init?.body === 'string' ? JSON.parse(init.body) : null,
+    });
+    if (String(url).includes('/v1/relay/submit')) {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          status: 'sent_unconfirmed',
+          signature: '5TestSigUnconfirmed11111111111111111111111111111111111111111111111',
+          cluster: 'mainnet',
+          relayerPubkey: '11111111111111111111111111111111',
+          openedPagesCount: 0,
+        }),
+        { status: 202, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        cluster: 'mainnet',
+        op: 'exec_escrow',
+        billingMode: 'self_paying',
+        feeSide: 'out',
+        feeMint: WSOL_MINT,
+        feeTokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
+        feeRecipient: '11111111111111111111111111111111',
+        feeShieldedAddress: null,
+        feeRecipientExists: true,
+        needsFeeAtaSetup: false,
+        relayerFee: '2000000',
+        feeBps: 25,
+        estimatedRelayCostLamports: '1500000',
+        estimatedRelayCostUsd: null,
+        validUntilUnix: Math.floor(Date.now() / 1000) + 60,
+        reason: 'ok',
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  };
+
+  const gw = new AudrenGatewayClient('https://gateway.example.com/', {
+    apiKey: 'ak_test_123',
+    bearerToken: 'jwt_test_456',
+    headers: { 'x-kyc-token': 'tier-2' },
+    fetch: customFetch,
+  });
+
+  // Transfer fee-quote MUST omit amount (privacy invariant) while forwarding auth headers
+  await gw.getFeeQuote({
+    op: 'transfer',
+    mint: WSOL_MINT,
+    amount: '999999999',
+  });
+  assert.equal(seen[0].url.includes('amount='), false, 'transfer fee-quote must NEVER transmit private amount');
+  assert.equal(seen[0].apiKey, 'ak_test_123');
+  assert.equal(seen[0].authorization, 'Bearer jwt_test_456');
+  assert.equal(seen[0].custom, 'tier-2');
+
+  // Exec fee-quote forwards targetProgramId and amount
+  await gw.getFeeQuote({
+    op: 'exec_escrow',
+    mint: WSOL_MINT,
+    amount: '50000000',
+    feeOnOutput: true,
+    targetProgramId: AUDREN_AUDITED_SWAP_ROUTERS[0],
+  });
+  assert.equal(seen[1].url.includes(`targetProgramId=${AUDREN_AUDITED_SWAP_ROUTERS[0]}`), true);
+  assert.equal(seen[1].url.includes('amount=50000000'), true);
+
+  // Submit handles HTTP 202 sent_unconfirmed cleanly and passes through innocenceProof
+  const submitRes = await gw.submitRelayedInstruction({
+    cluster: 'mainnet',
+    instructionDataB64: 'AA==',
+    accounts: [],
+    innocenceProof: {
+      aspId: 'audren-asp-v1',
+      aspRootHex: 'aa'.repeat(32),
+      proofB64: 'AQID',
+    },
+  });
+  assert.equal(submitRes.status, 'sent_unconfirmed');
+  assert.equal(seen[2].contentType, 'application/json');
+  assert.equal(seen[2].body.innocenceProof.aspId, 'audren-asp-v1');
+  assert.equal(seen[2].apiKey, 'ak_test_123');
 });

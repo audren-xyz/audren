@@ -23,7 +23,7 @@ In-scope components:
 - `crates/audren-circuits/` — BN254 Groth16 `JoinSplit4AryCircuit` (`17,861` R1CS) and `audren_circuits.wasm` prover
 - `crates/client/` — Rust SDK (prover, `CompactWalletStore`, RPC scanner, selective disclosure, `ExecViaEscrow` builder, deterministic `DefiSessionKeypair`)
 - `crates/audren-ffi/` — zero-panic UniFFI native mobile bridge backing Swift & Kotlin (`52` synced zero-panic exports: `42` fallible `Result` + `10` infallible)
-- `packages/sdk/` — `@audren/sdk` + `@audren/sdk/prover` TypeScript SDK, WASM prover, and published IDLs
+- `packages/sdk/` — `@audren-xyz/sdk` + `@audren-xyz/sdk/prover` TypeScript SDK, WASM prover, and published IDLs
 - `packages/swift/` — `AudrenSDK` Swift (iOS 15+ / macOS 13+) SDK
 - `packages/kotlin/` — `xyz.audren.sdk` Kotlin (Android API 24+ / JVM 21+) SDK
 - `apps/relay/` — standalone zero-crank Privacy Relayer firewall, FVK fee verification, inline auto-`OpenPage`, broadcast reconciliation, and treasury refill

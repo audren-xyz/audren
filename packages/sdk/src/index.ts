@@ -11,4 +11,3 @@ export * from './relayer.ts';
 export * from './instructions.ts';
 export * from './token2022.ts';
 export * from './tx-v1.ts';
-export * from './idl.ts';

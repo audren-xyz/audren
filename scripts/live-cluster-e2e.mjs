@@ -2,7 +2,7 @@
 /**
  * Live Cluster Pool #0 Initializer, v1.3.0 `GlobalRootHistory` Migrator & Full Empirical On-Chain E2E Suite.
  *
- * Uses `@audren/sdk` + `@audren/sdk/prover` (WASM) over real Solana Transaction v1 (`0x81`)
+ * Uses `@audren-xyz/sdk` + `@audren-xyz/sdk/prover` (WASM) over real Solana Transaction v1 (`0x81`)
  * against Devnet or Mainnet:
  *   1. Idempotent `InitPool` (Tag 0, Pool #0, `root_epoch_interval=32`, atomically initializes
  *      `GlobalRootHistory` PDA `249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7`) + `InitLane`

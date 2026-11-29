@@ -2,7 +2,7 @@ import Link from 'next/link'
 import { ArrowRight, ArrowUpRight } from 'lucide-react'
 import { AUDREN } from '@/lib/protocol'
 
-export type NavSection = 'home' | 'compare' | 'developers' | 'how-it-works' | 'demo' | 'architecture' | 'faq' | 'privacy' | 'terms'
+export type NavSection = 'home' | 'compare' | 'developers' | 'gateways' | 'how-it-works' | 'demo' | 'architecture' | 'faq' | 'privacy' | 'terms'
 
 export function SiteHeader({ current = 'home' }: { current?: NavSection }) {
   return (
@@ -25,6 +25,7 @@ export function SiteHeader({ current = 'home' }: { current?: NavSection }) {
         <nav className="header-nav" aria-label="Primary navigation">
           <Link href="/how-it-works" aria-current={current === 'how-it-works' ? 'page' : undefined}>How it works</Link>
           <Link href="/compare" aria-current={current === 'compare' ? 'page' : undefined}>Compare</Link>
+          <Link href="/gateways" aria-current={current === 'gateways' ? 'page' : undefined}>Gateways</Link>
           <Link href="/developers" aria-current={current === 'developers' ? 'page' : undefined}>Developers</Link>
           <Link href="/faq" aria-current={current === 'faq' ? 'page' : undefined}>FAQ</Link>
         </nav>
@@ -52,6 +53,7 @@ export function SiteHeader({ current = 'home' }: { current?: NavSection }) {
         <div className="container mobile-subnav-inner">
           <Link href="/how-it-works" aria-current={current === 'how-it-works' ? 'page' : undefined}>How it works</Link>
           <Link href="/compare" aria-current={current === 'compare' ? 'page' : undefined}>Compare</Link>
+          <Link href="/gateways" aria-current={current === 'gateways' ? 'page' : undefined}>Gateways</Link>
           <Link href="/developers" aria-current={current === 'developers' ? 'page' : undefined}>Developers</Link>
           <Link href="/faq" aria-current={current === 'faq' ? 'page' : undefined}>FAQ</Link>
           <a href={AUDREN.githubCore} target="_blank" rel="noreferrer">

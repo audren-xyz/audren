@@ -23,7 +23,6 @@ fn dump_ts_poseidon(out_path: &str) {
     out.push_str("  readonly ark: readonly bigint[];\n");
     out.push_str("  readonly mds: readonly (readonly bigint[])[];\n");
     out.push_str("}\n\n");
-    out.push_str("export const POSEIDON_PARAMS: Record<number, PoseidonParams> = {\n");
     for width in 2u8..=6u8 {
         let p = get_poseidon_parameters::<Fr>(width).expect("params");
         let hex_bi = |f: &Fr| -> String {
@@ -35,18 +34,18 @@ fn dump_ts_poseidon(out_path: &str) {
             s.push('n');
             s
         };
-        out.push_str(&format!("  {width}: {{\n"));
-        out.push_str(&format!("    width: {width},\n"));
-        out.push_str(&format!("    fullRounds: {},\n", p.full_rounds));
-        out.push_str(&format!("    partialRounds: {},\n", p.partial_rounds));
-        out.push_str("    ark: [\n");
+        out.push_str(&format!("export const POSEIDON_PARAMS_{width}: PoseidonParams = {{\n"));
+        out.push_str(&format!("  width: {width},\n"));
+        out.push_str(&format!("  fullRounds: {},\n", p.full_rounds));
+        out.push_str(&format!("  partialRounds: {},\n", p.partial_rounds));
+        out.push_str("  ark: [\n");
         for c in &p.ark {
-            out.push_str(&format!("      {},\n", hex_bi(c)));
+            out.push_str(&format!("    {},\n", hex_bi(c)));
         }
-        out.push_str("    ],\n");
-        out.push_str("    mds: [\n");
+        out.push_str("  ],\n");
+        out.push_str("  mds: [\n");
         for row in &p.mds {
-            out.push_str("      [");
+            out.push_str("    [");
             for (i, c) in row.iter().enumerate() {
                 if i > 0 {
                     out.push_str(", ");
@@ -55,8 +54,12 @@ fn dump_ts_poseidon(out_path: &str) {
             }
             out.push_str("],\n");
         }
-        out.push_str("    ],\n");
-        out.push_str("  },\n");
+        out.push_str("  ],\n");
+        out.push_str("};\n\n");
+    }
+    out.push_str("export const POSEIDON_PARAMS: Record<number, PoseidonParams> = {\n");
+    for width in 2u8..=6u8 {
+        out.push_str(&format!("  {width}: POSEIDON_PARAMS_{width},\n"));
     }
     out.push_str("};\n");
     std::fs::write(out_path, out).expect("write poseidon-constants.ts");

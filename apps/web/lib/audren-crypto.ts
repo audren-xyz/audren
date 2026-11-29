@@ -1,7 +1,7 @@
 // Canonical zero-WASM Audren cryptography, PDAs, layouts, CompactWalletStore, and Transaction v1.
-import { base58Decode, type AudrenInstruction } from '@audren/sdk'
+import { base58Decode, type AudrenInstruction } from '@audren-xyz/sdk'
 
-export * from '@audren/sdk'
+export * from '@audren-xyz/sdk'
 export {
   buildDepositInstruction,
   buildTransactInstruction,
@@ -13,7 +13,7 @@ export {
   pickRandomEscrowShard,
   pickRandomLaneId,
   tryDecryptAndVerifyMemo,
-} from '@audren/sdk'
+} from '@audren-xyz/sdk'
 
 const utf8Encoder = new TextEncoder()
 

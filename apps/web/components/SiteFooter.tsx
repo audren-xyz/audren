@@ -48,11 +48,17 @@ export function SiteFooter({ current }: { current?: NavSection }) {
         <div className="footer-links-group">
           <h4>Developers</h4>
           <Link href="/developers">Start Building</Link>
+          <Link href="/gateways" aria-current={current === 'gateways' ? 'page' : undefined}>
+            Operate a Gateway
+          </Link>
           <Link href="/architecture" aria-current={current === 'architecture' ? 'page' : undefined}>
             Protocol Specification
           </Link>
           <a href={AUDREN.githubCore} target="_blank" rel="noreferrer">
             Protocol Source <ArrowUpRight size={12} />
+          </a>
+          <a href={AUDREN.githubGateway} target="_blank" rel="noreferrer">
+            Gateway Reference <ArrowUpRight size={12} />
           </a>
           <a href={AUDREN.githubExamples} target="_blank" rel="noreferrer">
             SDK Examples <ArrowUpRight size={12} />

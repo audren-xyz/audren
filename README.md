@@ -24,7 +24,7 @@ Audren is an open-source, self-custodial, zero-crank privacy protocol on Solana 
 
 - **Groth16 Ceremony & Pre-audit Status:** Audren's `vk_id = 0` parameters are derived from the official Hermez Perpetual Powers of Tau (`powersOfTau28_hez_final_15.ptau`, **54 public contributions plus a beacon**) plus Audren's verifiable BGM17 Phase-2 ceremony (`ceremony/transcript.json`, two Audren-generated contributions + live drand Quicknet `#34194203` & Solana Mainnet finalized slot `472705896` blockhash beacon, SHA-256 `2b22603e...7ee4`). Until an independent contributor joins, Phase-2 soundness relies on Audren having destroyed its contribution secrets. Additional independent Phase-2 contributions remain open via [`ceremony/README.md`](ceremony/README.md) (a new contribution takes effect only when a program upgrade adopts its verifying key), and no independent third-party security audit has been published yet. The BPF upgrade authority stays mutable during pre-audit releases; any decision to revoke it will be announced separately.
 - **Public boundaries:** Unified deposits (`Tag 3 Deposit`), public withdrawals (`Tag 5 Transact` with `ASSET_MODE_PUBLIC`), external DeFi CPI calls (`Tag 6 ExecViaEscrow`), and stateful positions opened by deterministic session wallets (`DefiSessionKeypair`) are public boundaries on Solana. Cryptographic proofs enforce global pool unlinkability within the active note set; timing, amount matching, asset choice, and network metadata remain operational factors.
-- **Permissionless optional relayers:** Relayers hold no user spend or viewing keys, relay only `Transact` (`Tag 5`) and `ExecViaEscrow` (`Tag 6`) spends (auto-prepending idempotent `OpenPage` `Tag 2` pre-instructions inline on rollover or `>= 90%` lookahead with zero background cranks), and can observe IP/request metadata and the fee token. Direct submission exposes its fee payer. See [`ARCHITECTURE.md`](ARCHITECTURE.md#5-privacy-boundaries-and-effective-anonymity).
+- **Permissionless optional gateways (`audren-gateway/v1`):** Independent operators can deploy their own Audren Gateway ([`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) · [`https://audren.xyz/gateways/`](https://audren.xyz/gateways/)) with custom fee schedules, authentication, and opt-in compliance middlewares — or users can submit directly with zero gateway. Gateways hold no user spend or viewing keys, relay only `Transact` (`Tag 5`) and `ExecViaEscrow` (`Tag 6`) spends (auto-prepending idempotent `OpenPage` `Tag 2` pre-instructions inline on rollover or `>= 90%` lookahead with zero background cranks), and can observe IP/request metadata and the fee token. Direct submission exposes its fee payer. See [`ARCHITECTURE.md`](ARCHITECTURE.md#5-privacy-boundaries-and-effective-anonymity).
 
 ## How Audren fits together
 
@@ -34,7 +34,7 @@ Audren is an open-source, self-custodial, zero-crank privacy protocol on Solana 
     │  2. Persists CompactWalletStore locally (freezes 384 B intra-subtree siblings; discards raw pages)
     │  3. Selects dual-ring GlobalRootHistory snapshot (`finalized`-first, `confirmed`-fallback) & proves 192 B Groth16 locally
     ▼
-  Optional Pluggable Privacy Relayer (`apps/relay/`, self-hostable or `relay.audren.xyz` — or Direct wallet)
+  Optional Pluggable Audren Gateway (`audren-xyz/gateway`, `audren.xyz/gateways` — or Direct self-pay wallet)
     │  4. Auto-prepends idempotent OpenPage if needed & submits single Solana Transaction v1 (`0x81`, <= 4,096 B)
     ▼
   Audren sBPFv3 Program (`program/`, AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3)
@@ -47,12 +47,12 @@ Audren is an open-source, self-custodial, zero-crank privacy protocol on Solana 
 
 ## Official SDKs (4 Languages, 1 Shared Conformance Spec)
 
-All four official Audren SDKs share the same canonical building blocks (`keys & Bech32m aud1... addresses`, `12 PDAs & zero-copy decoders`, `GlobalRootHistory` snapshot selection, `auto-OpenPage` planning & tight CU helpers, `BN254 Groth16 prover & 9 instruction builders`, and `Mode 1 & Mode 2 disclosure`) and are verified byte-for-byte in CI against [`spec/test-vectors.json`](spec/test-vectors.json). Rust and TypeScript additionally ship the full batched ordinary-RPC `CompactWalletStore` sync engine & Rendezvous (HRW) decoy-padded Merkle witness builder; TypeScript (`@audren/sdk`) also ships the HTTP `AudrenRelayClient` and Solana Transaction v1 (`0x81`) compiler, while Swift and Kotlin expose `52` zero-panic UniFFI exports (`42` fallible + `10` infallible) proving natively from a prepared `4,611 B` witness:
+All four official Audren SDKs share the same canonical building blocks (`keys & Bech32m aud1... addresses`, `12 PDAs & zero-copy decoders`, `GlobalRootHistory` snapshot selection, `auto-OpenPage` planning & tight CU helpers, `BN254 Groth16 prover & 9 instruction builders`, and `Mode 1 & Mode 2 disclosure`) and are verified byte-for-byte in CI against [`spec/test-vectors.json`](spec/test-vectors.json). Rust and TypeScript additionally ship the full batched ordinary-RPC `CompactWalletStore` sync engine & Rendezvous (HRW) decoy-padded Merkle witness builder; TypeScript (`@audren-xyz/sdk`) also ships the HTTP `AudrenRelayClient` and Solana Transaction v1 (`0x81`) compiler, while Swift and Kotlin expose `52` zero-panic UniFFI exports (`42` fallible + `10` infallible) proving natively from a prepared `4,611 B` witness:
 
 | Language | Package Path | Engine | Target Runtime | Local Proof Speed (`17,861` R1CS) |
 |---|---|---|---|---|
 | **Rust** | [`crates/client/`](crates/client/README.md) | Native `audren-circuits` (`ark-groth16`) | Services, CLIs, bots, validators | ~90–140 ms |
-| **TypeScript** | [`packages/sdk/`](packages/sdk/README.md) (`@audren/sdk` + `@audren/sdk/prover`) | Zero-WASM pure-TS Poseidon core + `audren_circuits.wasm` (`2.4 MB`) | Browsers, Node 22+, Cloudflare Workers | ~2.0 s |
+| **TypeScript** | [`packages/sdk/`](packages/sdk/README.md) (`@audren-xyz/sdk` + `@audren-xyz/sdk/prover`) | Zero-WASM pure-TS Poseidon core + `audren_circuits.wasm` (`2.4 MB`) | Browsers, Node 22+, Cloudflare Workers | ~2.0 s |
 | **Swift (iOS / macOS)** | [`packages/swift/`](packages/swift/README.md) (`AudrenSDK`) | UniFFI (`52` exports) over `crates/audren-ffi` (`audren-client`) | iOS 15+, macOS 13+ (`XCFramework` / SwiftPM) | ~120 ms |
 | **Kotlin (Android / JVM)** | [`packages/kotlin/`](packages/kotlin/README.md) (`xyz.audren.sdk`) | UniFFI + JNA (`52` exports) over `crates/audren-ffi` (`audren-client`) | Android API 24+ (`jniLibs`), JVM 21+ | ~120 ms |
 
@@ -66,14 +66,14 @@ crates/audren-core/     #![no_std] account layouts, 12 PDA seeds, 9 tags, tight 
 crates/audren-circuits/ BN254 Groth16 JoinSplit4AryCircuit (17,861 R1CS), VK codegen, ceremony CLI & wasm32 prover
 crates/client/          Rust SDK (prover, CompactWalletStore, RPC scanner, ExecViaEscrow, LiteSVM E2E)
 crates/audren-ffi/      UniFFI native FFI layer (52 zero-panic exports) backing Swift & Kotlin + cross-SDK LiteSVM harness
-packages/sdk/           TypeScript SDK (@audren/sdk zero-WASM core + @audren/sdk/prover WASM prover; see packages/sdk/AGENTS.md)
+packages/sdk/           TypeScript SDK (@audren-xyz/sdk zero-WASM core + @audren-xyz/sdk/idl + @audren-xyz/sdk/prover WASM prover; see packages/sdk/AGENTS.md)
 packages/swift/         Swift SDK (AudrenSDK SwiftPM package + iOS XCFramework; see packages/swift/AGENTS.md)
 packages/kotlin/        Kotlin SDK (xyz.audren.sdk Gradle/JVM + Android jniLibs; see packages/kotlin/AGENTS.md)
 ceremony/               Verifiable BGM17 Phase-2 transcript (`transcript.json`) and independent verification guide
 spec/                   Canonical cross-language conformance vectors (`spec/test-vectors.json`)
 idl/                    Published Codama v1.8.0 & Anchor v0.30+ IDLs, `security.json`, generator & zero-drift verifier
-apps/relay/             Open-source, self-hostable Cloudflare Worker Privacy Relayer (see apps/relay/AGENTS.md)
-apps/web/               Next.js 16 + Cloudflare Worker landing page, Wallet Vault & WASM Sandbox (see apps/web/AGENTS.md)
+apps/relay/             Legacy multi-cluster Cloudflare Worker relayer (new operators use standalone audren-xyz/gateway; see apps/relay/AGENTS.md)
+apps/web/               Next.js 16 + Cloudflare Worker landing page, /gateways/ builder, Wallet Vault & WASM Sandbox (see apps/web/AGENTS.md)
 tests/mock-router/      Isolated Pinocchio sBPFv3 mock router for adversarial ExecViaEscrow tests
 tests/mock-hook/        Isolated Pinocchio sBPFv3 TransferHook mock for Token-2022 solvency tests
 scripts/                Deterministic sBPFv3 build helper, cluster upgrade/audit, live E2E & mobile SDK scripts (see scripts/README.md)
@@ -123,11 +123,11 @@ cargo test -p audren-client --release --lib
 cargo test -p audren-client --release --test conformance_vectors
 cargo test -p audren-ffi --release --test conformance_ffi
 
-# 3. TypeScript SDK (MUST be built first: required by apps/relay, apps/web & cross_sdk_litesvm)
+# 3. TypeScript SDK (local dist/ required by cross_sdk_litesvm & cluster scripts)
 pnpm --dir packages/sdk install --frozen-lockfile
 pnpm --dir packages/sdk typecheck && pnpm --dir packages/sdk test
 
-# 4. Privacy Relayer & Web App
+# 4. Privacy Relayer & Web App (consume published @audren-xyz/sdk from npm)
 pnpm --dir apps/relay install --frozen-lockfile
 pnpm --dir apps/relay typecheck && pnpm --dir apps/relay test
 pnpm --dir apps/web install --frozen-lockfile

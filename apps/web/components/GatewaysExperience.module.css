@@ -1,0 +1,290 @@
+.builderGrid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+  gap: 28px;
+  align-items: start;
+}
+
+.panel {
+  background: var(--surface);
+  border-radius: var(--radius-card);
+  padding: 28px;
+  min-width: 0;
+}
+
+.panelDark {
+  background: #141412;
+  color: #f4f1ea;
+  border-radius: var(--radius-card);
+  padding: 24px;
+  min-width: 0;
+}
+
+.group {
+  padding-bottom: 20px;
+  margin-bottom: 20px;
+  border-bottom: 1px solid var(--divider);
+}
+
+.group:last-child {
+  padding-bottom: 0;
+  margin-bottom: 0;
+  border-bottom: 0;
+}
+
+.groupTitle {
+  font-size: var(--text-card-title);
+  font-family: var(--font-serif), Georgia, serif;
+  font-weight: 400;
+  color: var(--ink);
+  margin: 0 0 14px;
+}
+
+.fieldGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.fieldFull {
+  grid-column: 1 / -1;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.fieldLabel {
+  font-size: var(--text-meta);
+  font-weight: 500;
+  color: var(--ink-muted);
+}
+
+.fieldHint {
+  font-size: 12px;
+  color: var(--ink-subtle);
+  line-height: 1.45;
+}
+
+.input,
+.select {
+  width: 100%;
+  min-width: 0;
+  padding: 9px 12px;
+  border: 1px solid rgba(22, 22, 20, 0.18);
+  border-radius: 4px;
+  background: #ffffff;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 400;
+}
+
+.checkRow {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  font-size: 14px;
+  color: var(--ink);
+  line-height: 1.45;
+  cursor: pointer;
+}
+
+.checkRow input {
+  margin-top: 3px;
+  accent-color: var(--green);
+}
+
+.chipRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.chipBtn {
+  padding: 6px 11px;
+  border-radius: 4px;
+  border: 1px solid rgba(22, 22, 20, 0.16);
+  background: #ffffff;
+  color: var(--ink-muted);
+  font-size: 13px;
+  font-weight: 400;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.chipBtnActive {
+  background: var(--green);
+  border-color: var(--green);
+  color: #f4f1ea;
+  font-weight: 500;
+}
+
+.outputHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 12px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid rgba(244, 241, 234, 0.14);
+}
+
+.outputTitle {
+  font-size: 13px;
+  font-weight: 500;
+  color: #d6d2c7;
+}
+
+.outputActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.darkBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 11px;
+  border-radius: 4px;
+  border: 1px solid rgba(244, 241, 234, 0.24);
+  background: transparent;
+  color: #f4f1ea;
+  font-size: 12px;
+  font-weight: 400;
+  cursor: pointer;
+}
+
+.darkBtn:hover {
+  background: rgba(244, 241, 234, 0.1);
+}
+
+.codeBox {
+  margin: 0;
+  padding: 12px 0 4px;
+  max-height: 410px;
+  overflow: auto;
+  font-family: var(--font-mono), monospace;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: #f4f1ea;
+  white-space: pre;
+}
+
+.deployCard {
+  margin-top: 18px;
+  padding: 20px;
+  border-radius: var(--radius-card);
+  background: var(--green-wash);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.deployCard h3 {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 400;
+  color: var(--ink);
+}
+
+.deployCard p {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--ink-muted);
+}
+
+.deployActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+}
+
+.primaryBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 11px 18px;
+  border-radius: 4px;
+  background: var(--ink);
+  color: #f4f1ea;
+  font-size: 14px;
+  font-weight: 500;
+  text-decoration: none;
+  border: 0;
+  cursor: pointer;
+}
+
+.primaryBtn:hover {
+  background: var(--green);
+}
+
+.secondaryLink {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--green);
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+
+.vaultTestBox {
+  margin-top: 18px;
+  padding: 20px;
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.vaultTestRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.vaultTestRow .input {
+  flex: 1 1 220px;
+}
+
+.errorNote {
+  font-size: 13px;
+  color: var(--accent);
+  margin: 0;
+}
+
+.modeTag {
+  display: inline-block;
+  padding: 4px 8px;
+  border-radius: 4px;
+  background: rgba(24, 68, 51, 0.1);
+  color: var(--green);
+  font-size: 12px;
+  font-weight: 500;
+  margin-bottom: 12px;
+}
+
+@media (max-width: 960px) {
+  .builderGrid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 640px) {
+  .fieldGrid {
+    grid-template-columns: 1fr;
+  }
+  .panel,
+  .panelDark {
+    padding: 20px;
+  }
+}

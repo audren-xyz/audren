@@ -1,140 +1,105 @@
-# Deploy Your Own Audren Privacy Relayer
+# Deploy Your Own Audren Gateway (`audren-gateway/v1`)
 
-Audren is **100% relayer-agnostic** and **zero-crank**. Anyone can run an independent Privacy Relayer in under 5 minutes on Cloudflare Workers (free or paid plan) with zero shared credentials, zero trust in `relay.audren.xyz`, and full support for all three fee settlement modes:
+Audren is **100% gateway-agnostic** and **zero-crank**. Users can transact directly via self-paid wallets (or one-time session wallets) with zero intermediaries, use a hosted reference gateway, or point any wallet or SDK at an independent operator's **Audren Gateway**.
 
-1. **Private Transfers (`Transact` Tag 5, `ASSET_MODE_PRIVATE`)** — collects an encrypted shielded `cm2` fee note verified instantaneously in the Worker via a read-only `FullViewingKey` (zero spend authority in hot Worker memory).
-2. **Public Withdrawals (`Transact` Tag 5, `ASSET_MODE_PUBLIC` + optional `WITHDRAW_FLAG_UNWRAP_WSOL`)** — collects an explicit on-chain `relayer_fee` directly to the relayer fee recipient (or atomic unwrapped Native SOL).
-3. **Shielded DeFi Execution (`ExecViaEscrow` Tag 6)** — routes through Jupiter, Bedrock, DFlow, Titan, or OKX via isolated `escrow` shards with input-leg or post-CPI output-leg (`EXEC_FLAG_FEE_ON_OUTPUT`) fee deduction.
+A Gateway acts purely as an optional **Solana fee payer / cosigner** (`accounts[0]`) for `Transact` (`Tag 5`) and `ExecViaEscrow` (`Tag 6`) transactions, separating the user's public wallet from the on-chain fee-payer field so users can transact with zero SOL. Gateways **never** receive user spending keys or viewing keys, **never** take custody of user funds, and **never** require DEX aggregator API keys (wallets route Jupiter / DFlow / Kamino client-side and submit standard Audren instructions).
 
-A relayer **never** receives user spending keys or viewing keys — its strict firewall rejects `Deposit` (`Tag 3`) and admin instructions (`InitPool`, `InitLane`, `InitRootHistory`, `SetPaused`, `UpdatePool`), requires a configured `relayerPool` member to be the sole signer (`accounts[0]`), validates canonical `GlobalRootHistory` (`rootsPda`) at account `[2]` (requiring read-only `rootsPda` on `output_mask == 0` full exits and blocking `rootsPda` from `router_accounts` / `preInstructions` / `setupAtas`), auto-prepends idempotent `LaneRentVault`-funded `OpenPage` (`Tag 2`) pre-instructions inline at rollover or `>= 90%` lookahead under Durable Object `open_page_locks` mutual exclusion, enforces calibrated tight Compute Unit budgets, enforces a configurable `SELF_PAY_FEE_MINTS` allowlist with on-chain mint safety inspection (rejecting Token-2022 `Pausable`, `DefaultAccountState=Frozen`, `ScaledUiAmount`, `PermanentDelegate`, `NonTransferable`, active/mutable `TransferHook`, mutable `TransferFeeConfig` or `> 500 bps`, and untrusted `FreezeAuthority`), uses `AUDITED_SWAP_ROUTER_PROGRAMS` both to restrict relayer treasury auto-refill swaps and to classify `/v1/relay/submit` `ExecViaEscrow` untrusted CPI targets (enforcing the `5_000` vs `50_000` lamport priority-fee cap, pre-sim/in-flight revert-burn cooldown serialization, and `DAILY_SPONSOR_BUDGET_REACHED`; `ExecViaEscrow` self-pay always requires an on-chain `relayer_fee > 0`), enforces a global daily revert-burn circuit breaker (`REVERT_BURN_CIRCUIT_BREAKER`), pins pre-state and simulation slots (`preSlot`/`simSlot`) with a deterministic minimum-outflow floor, enforces self-pay (`isSelfPaying`) and `<= 2` outputs/ix on multi-instruction merge batches, keeps its UTC-day domain-separated IP-hash salt strictly in ephemeral DO memory, and runs zero background protocol cranks (its `*/2 * * * *` scheduled cron runs only `reconcilePendingBroadcasts` for confirmation-timed-out signatures and `runLockedAutoRefill` to convert collected fee tokens back into SOL gas float).
+The standalone, non-opinionated Gateway v1 reference implementation, normative specification, signed OFAC/multi-feed screening publisher, and 24-check conformance CLI live in **[`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)**.
 
 ---
 
-## Step 0 — Build `@audren/sdk` First (Required on Fresh Clones)
+## Option A — Interactive Visual Policy Builder & One-Click Cloudflare Deploy
 
-`apps/relay` depends on `"@audren/sdk": "file:../../packages/sdk"`, whose `./dist/` output is gitignored. Build `packages/sdk` first using Node `22+` and `pnpm 10`:
+Use the interactive policy builder at **[`https://audren.xyz/gateways/`](https://audren.xyz/gateways/)** to pick your cluster (`mainnet` or `devnet`), commercial fee model, optional compliance/auth middlewares, and target programs, download a ready-to-deploy `wrangler.jsonc`, and test your live gateway directly in the Web Vault via `/demo/?gateway=<url>&cluster=<cluster>`.
 
-```bash
-pnpm --dir packages/sdk install --frozen-lockfile
-pnpm --dir packages/sdk build
-```
+You can also deploy the standalone `cloudflare/` package directly via Cloudflare's one-click button:
+`https://deploy.workers.cloudflare.com/?url=https://github.com/audren-xyz/gateway/tree/main/cloudflare`
 
 ---
 
-## Step 1 — Generate Rotating Fee-Payer Keypairs & Read-Only Relayer FVK
+## Option B — CLI Deployment (`audren-xyz/gateway`)
 
-You can either run the idempotent bootstrap helper (`apps/relay/scripts/bootstrap-relayer.ts`, which creates keypairs under gitignored `.credentials/`, funds them with `0.10 SOL` Mainnet / `0.25 SOL` Devnet, and pre-opens WSOL/USDC ATAs) or generate keypairs manually:
+Each deployment serves **one Solana cluster** (`CLUSTER="mainnet"` or `CLUSTER="devnet"`), ships 100% neutral by default (all compliance/auth/audit hooks disabled), and stays under `150 KiB` gzipped on Cloudflare Workers + SQLite Durable Object (`RelayGuard`).
+
+### Step 1 — Clone & Install
+
+Requires Node `>= 22` and `pnpm 10`:
 
 ```bash
-mkdir -p .credentials && chmod 700 .credentials
-solana-keygen new --no-bip39-passphrase -o .credentials/my-relayer-mainnet.json
-chmod 600 .credentials/my-relayer-mainnet.json
-solana-keygen pubkey .credentials/my-relayer-mainnet.json
+git clone https://github.com/audren-xyz/gateway.git
+cd gateway/cloudflare
+pnpm install
 ```
 
-Convert the first 32 bytes (Ed25519 seed) to base64:
+### Step 2 — Generate a Dedicated Hot Fee-Payer Keypair (and Optional Cold Fee Owner)
+
+Never reuse a personal wallet as a hot fee payer. Keep only a small SOL fee float (`~0.25 SOL`) in your rotating hot fee payers (`RELAYER_SECRETS_JSON`) and optionally route all collected tolls to a separate hardware/multisig `FEE_OWNER_PUBKEY`:
 
 ```bash
-node -e "const k=JSON.parse(require('fs').readFileSync('.credentials/my-relayer-mainnet.json','utf8')); console.log(Buffer.from(k.slice(0,32)).toString('base64'))"
+solana-keygen new --no-bip39-passphrase -o hot-payer.json
+HOT_SECRET_B64=$(node -e 'console.log(Buffer.from(JSON.parse(require("fs").readFileSync("hot-payer.json","utf8"))).toString("base64"))')
 ```
 
-For Mode 1 shielded `cm2` transfer fees, keep your relayer's Audren master seed **offline** (cold storage) and derive/export **only** its read-only `FullViewingKey` JSON (e.g., offline via `@audren/sdk` `deriveKeysFromSeed` + `exportFullViewingKey` or `audren-client`) as `{ "spendPkHex": "<hex>", "nkHex": "<hex>", "viewSkHex": "<hex>", "viewPkHex": "<hex>" }` (short aliases `spendPk`/`nk`/`viewSk`/`viewPk` are also accepted) into the Worker secret `MAINNET_RELAYER_FVK_JSON`.
+For Mode 1 shielded `cm2` private transfer fees, keep your gateway's Audren master seed **offline** and export **only** its read-only `FullViewingKey` JSON (`{ "spendPkHex", "nkHex", "viewSkHex", "viewPkHex" }`) into the Worker secret `RELAYER_FVK_JSON`.
 
-> **Multi-payer pool precedence:** If `MAINNET_RELAYER_SECRETS_JSON` (JSON array of base64 32-byte or 64-byte seeds) is set, it takes precedence over `MAINNET_RELAYER_SECRET_B64`. Same for `DEVNET_RELAYER_SECRETS_JSON` vs `DEVNET_RELAYER_SECRET_B64`.
-
----
-
-## Step 2 — Configure Wrangler Secrets & Policy Vars
-
-Run from the `audren/` repository root:
+### Step 3 — Configure Secrets & Policy Rules
 
 ```bash
-pnpm --dir apps/relay install --frozen-lockfile
-pnpm --dir apps/relay exec wrangler login
+# Required secrets (never commit to git):
+echo "https://your-solana-rpc.example.com" | pnpm exec wrangler secret put RPC_URL
+echo "[\"${HOT_SECRET_B64}\"]" | pnpm exec wrangler secret put RELAYER_SECRETS_JSON
 
-# Required for Mainnet relaying:
-pnpm --dir apps/relay exec wrangler secret put MAINNET_RPC_URL
-pnpm --dir apps/relay exec wrangler secret put MAINNET_RELAYER_SECRET_B64
-# Optional rotating multi-payer pool (JSON array of base64 seeds; overrides *_SECRET_B64):
-# pnpm --dir apps/relay exec wrangler secret put MAINNET_RELAYER_SECRETS_JSON
-# Optional read-only FVK for shielded cm2 transfer fees:
-# pnpm --dir apps/relay exec wrangler secret put MAINNET_RELAYER_FVK_JSON
-
-# Optional — enable Devnet relaying too:
-pnpm --dir apps/relay exec wrangler secret put DEVNET_RPC_URL
-pnpm --dir apps/relay exec wrangler secret put DEVNET_RELAYER_SECRET_B64
-
-# Strongly recommended — Jupiter powers BOTH swap routing AND Jupiter Price API v3 (/price/v3)
-# for non-WSOL USD fee pricing & treasury auto-refill! Without JUPITER_API_KEY (or JUPITER_API_URL),
-# only WSOL self-prices (1:1 with SOL); non-WSOL mints fall back to sponsored / skip auto-refill.
-pnpm --dir apps/relay exec wrangler secret put JUPITER_API_KEY
-
-# Optional additional aggregators (exact credential requirements differ per adapter):
-# - DFlow:   DFLOW_API_KEY or DFLOW_API_URL (default https://quote-api.dflow.net)
-# - Bedrock: BEDROCK_API_URL is REQUIRED (BEDROCK_API_KEY optional); ALSO add Bedrock's router ID
-#            to AUDITED_SWAP_ROUTER_PROGRAMS if you want it treated as an audited router.
-# - Titan:   TITAN_API_URL is REQUIRED (TITAN_API_KEY optional)
-# - OKX:     ALL THREE of OKX_API_KEY, OKX_SECRET_KEY, and OKX_PASSPHRASE are REQUIRED
-#            (OKX_API_URL optional, default https://web3.okx.com)
-
-# Optional manual admin refill/reconcile endpoint (`POST /v1/admin/refill` with `x-admin-token`):
-# pnpm --dir apps/relay exec wrangler secret put RELAY_ADMIN_TOKEN
+# Optional secrets:
+# pnpm exec wrangler secret put SEND_RPC_URL          # Dedicated staked SWQoS / Jito / Sender landing RPC
+# pnpm exec wrangler secret put RELAYER_FVK_JSON      # Read-only FVK for shielded cm2 transfer fees
+# pnpm exec wrangler secret put PRICE_FEED_API_KEY    # API key for live non-WSOL price oracle (PRICE_FEED_URL)
+# pnpm exec wrangler secret put API_KEYS_JSON         # SHA-256 hashed caller API keys + per-caller overrides
+# pnpm exec wrangler secret put ADMIN_TOKEN           # Enables GET /v1/stats and POST /v1/admin/refill
 ```
 
-Optional non-secret firewall, solvency, and CORS overrides in `apps/relay/wrangler.jsonc` (`vars`, or gitignored `wrangler.prod.jsonc`):
+Choose your operator policy in `wrangler.jsonc` (or gitignored `wrangler.prod.jsonc`):
 
-- `SELF_PAY_FEE_MINTS` — comma-separated allowlist of liquid self-pay fee mints (defaults to WSOL, USDC, USDT, and verified liquid blue-chips; non-allowlisted mints and unsafe Token-2022 mints never earn self-pay credit).
-- `AUDITED_SWAP_ROUTER_PROGRAMS` — comma-separated allowlist of audited DEX router program IDs governing both relayer treasury auto-refill swaps and `/v1/relay/submit` `ExecViaEscrow` untrusted-CPI classification (unlisted routers are capped at `5_000` vs `50_000` lamports priority fee, serialized under pre-sim/in-flight revert-burn cooldowns, and gated by `DAILY_SPONSOR_BUDGET_REACHED`; add custom audited routers such as Bedrock here; `ExecViaEscrow` self-pay always requires an on-chain `relayer_fee > 0`).
-- `ALLOWED_PRE_IX_PROGRAMS` — comma-separated allowlist of zero-signer DeFi refresh/oracle crank programs permitted in `preInstructions` before `ExecViaEscrow`.
-- `MAX_DAILY_REVERT_BURN_SOL_MAINNET` / `MAX_DAILY_REVERT_BURN_SOL_DEVNET` — global daily revert-burn circuit-breaker ceiling (defaults to `max(MAX_DAILY_SPONSORED_SOL_*, 0.05)` Mainnet / `max(MAX_DAILY_SPONSORED_SOL_*, 0.25)` Devnet), returning `429 REVERT_BURN_CIRCUIT_BREAKER` across both `sponsored` and `self_paying` traffic when exceeded.
-- `REFILL_MIN_SOL` (`"0.08"`) & `REFILL_MIN_TOKEN_USD` (`"5.0"`) — thresholds for `*/2 * * * *` automatic fee-token-to-SOL conversion.
-- `CORS_ORIGINS` (`"*"` or comma-separated allowed origins).
+- **4 Commercial Fee Models (`FEE_MODEL`):**
+  - `free` — Sponsor Solana transaction fees, priority fees, and rent under per-IP and daily SOL budgets (`MAX_DAILY_SPONSORED_SOL`, `SPONSORED_PER_IP_PER_HOUR`, `SPONSORED_PER_IP_PER_DAY`, `SPONSORED_COOLDOWN_SEC`).
+  - `offchain` — Require API key or Bearer JWT (`AUTH_REQUIRED` forced `true`) and monetize via subscriptions, Stripe, or enterprise plans.
+  - `onchain` — Collect self-paying flat tolls, percentage bps (including `EXEC_FLAG_FEE_ON_OUTPUT` swap tolls), and dynamic `costMultiplierBps` floors directly on-chain (`FEE_SCHEDULE_JSON`, `SELF_PAY_MARGIN_BPS`, optional cold `FEE_OWNER_PUBKEY`).
+  - `hybrid` — Self-paying on-chain fees with optional bounded onboarding (`ALLOW_PUBLIC_ONBOARDING_SUBSIDY`) and micro-transaction (`ALLOW_MICRO_SUBSIDY`) sponsorship.
+- **4 Built-In Opt-In Middlewares (`cloudflare/src/hooks/`):**
+  - `geo.ts` — `BLOCKED_COUNTRIES`, `BLOCKED_US_STATES`, `BLOCK_TOR_EXIT`, `GEO_FAIL_CLOSED`.
+  - `auth.ts` — `AUTH_MODE` (`none | apikey | jwt | either`), `API_KEYS_JSON`, `JWT_JWKS_URL`, `JWT_ISSUER`, `JWT_AUDIENCE`, `JWT_REQUIRED_CLAIMS_JSON`.
+  - `screen.ts` — Ed25519-verified Layer 1 address screening (`audren-gateway-screen-v1`) over post-simulation decoded SPL/Token-2022 `owner`, `delegate`, and `closeAuthority` pubkeys (returns opaque `403 POLICY_DENIED`, fails closed `503 SCREENING_UNAVAILABLE` on missing/stale snapshots). Publish signed OFAC + multi-feed snapshots with `tools/screening-publisher/`.
+  - `audit.ts` — Zero-PII async R2 / webhook archival (`onAfterSubmit` in `ctx.waitUntil()`, zero IP or nullifier fields).
+- **5 Drop-In Operator Recipes (`cloudflare/src/hooks/examples/`):**
+  - `tiered-toll.ts` (partner router `0 bps` discounts & caller tiers), `x402-micropayment.ts` (HTTP `402` per-request micropayments), `kyc-attestation.ts` (KYC tiers & public withdrawal caps), `realtime-risk-api.ts` (fail-closed external risk API), and `poi-verifier.ts` (Layer 2 Proof-of-Innocence hook consuming `tx.innocenceProof`).
 
----
+All 15 Core Firewall invariants (strict `Tag 5` / `Tag 6` allowlist, single fee-payer signer isolation, canonical `GlobalRootHistory` `audren_roots` read-only full-exit check, ElGamal Registry ban, cold `FEE_OWNER_PUBKEY` enforcement, discriminator-locked `preInstructions`, slot-pinned simulation + H-1/H-2 `OpenPage`/`setupAtas` TOCTOU protections, tight CU & unaudited-router priority-fee clamping, and global daily revert-burn circuit breaker) are enforced unconditionally in core and cannot be weakened by hooks.
 
-## Step 3 — Local Test, Deploy & Verify
-
-For local development, copy `apps/relay/.dev.vars.example` to gitignored `apps/relay/.dev.vars`, then run `pnpm --dir apps/relay dev` (`http://localhost:8788`, backed by local SQLite Durable Object `RelayGuard`).
-
-```bash
-# Run from audren/ repo root:
-pnpm --dir apps/relay typecheck && pnpm --dir apps/relay test
-pnpm --dir apps/relay exec wrangler deploy --dry-run --outdir /tmp/wrangler-relay-dry && rm -rf /tmp/wrangler-relay-dry
-
-# Deploy to your Cloudflare *.workers.dev subdomain (includes SQLite DO migration `v1` for `RelayGuard`):
-pnpm --dir apps/relay deploy
-
-# Or for custom domains / operator account_id, copy apps/relay/wrangler.jsonc -> gitignored apps/relay/wrangler.prod.jsonc and run:
-# pnpm --dir apps/relay deploy:prod
-```
-
-Verify your live Worker immediately:
+### Step 4 — Deploy & Run the 24-Check Conformance Suite
 
 ```bash
-RELAY_URL="https://audren-relay.<your-subdomain>.workers.dev"
-curl -fsSL "$RELAY_URL/health" | jq .
-curl -fsSL "$RELAY_URL/v1/info?cluster=mainnet" | jq .
-RELAY_BASE="$RELAY_URL" pnpm --dir apps/relay e2e
-```
-
-If `RELAY_ADMIN_TOKEN` is configured, you can trigger immediate pending-broadcast reconciliation + treasury refill at any time:
-
-```bash
-curl -fsSL -X POST "$RELAY_URL/v1/admin/refill" -H "x-admin-token: $RELAY_ADMIN_TOKEN" | jq .
+pnpm typecheck && pnpm test
+pnpm run deploy
+npx @audren-xyz/gateway-conformance --url https://your-gateway.<your-subdomain>.workers.dev --cluster devnet
 ```
 
 ---
 
-## Step 4 — Connect Clients to Your Relayer
+## Step 5 — Connect Wallets & SDKs to Your Gateway
 
-- **In the Audren Web UI (`/demo/`):** Click **Use your own relay**, paste your Worker URL (`https://...` or `http://localhost:...`), and save.
-- **In `@audren/sdk`:**
+- **In the Audren Web Vault (`/demo/`):** Click **Use your own gateway** (or open `https://audren.xyz/demo/?gateway=https://your-gateway.workers.dev&cluster=mainnet`), optionally add an origin-scoped session `x-api-key` or `Bearer` JWT, and save.
+- **In `@audren-xyz/sdk`:**
 
 ```ts
-import { AudrenRelayClient } from '@audren/sdk';
+import { AudrenGatewayClient } from '@audren-xyz/sdk';
 
-const relay = new AudrenRelayClient('https://audren-relay.<your-subdomain>.workers.dev');
-const info = await relay.getInfo('mainnet');
-console.log('Relayer fee payer:', info.relayerPubkey);
+const gateway = new AudrenGatewayClient('https://your-gateway.workers.dev', {
+  // Optional: apiKey: process.env.GATEWAY_API_KEY, or bearerToken: jwt
+});
+const info = await gateway.getInfo('mainnet');
+console.log('Gateway spec:', info.spec);
+console.log('Fee payer:', info.relayerPubkey);
+console.log('Fee owner:', info.feeOwner);
 console.log('GlobalRootHistory PDA:', info.rootsPda);
 ```
+
+> **Legacy `apps/relay/` note:** The monorepo `apps/relay/` worker remains intact during live production cutover; see [`apps/relay/README.md`](../apps/relay/README.md) for legacy multi-cluster commands.

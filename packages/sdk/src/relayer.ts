@@ -1,8 +1,9 @@
 /**
- * HTTP client for any Audren Privacy Relayer (`https://relay.audren.xyz` or self-hosted).
+ * HTTP client for any Audren Gateway / Privacy Relayer (`https://relay.audren.xyz`,
+ * `https://gateway.audren.xyz`, `https://devnet-relay.audren.xyz`, or self-hosted).
  *
- * Supports all three protocol fee settlement modes:
- * 1. `transfer` (`ASSET_MODE_PRIVATE`): shielded `cm2` fee note verified via relayer read-only FVK.
+ * Supports all three on-chain fee settlement modes:
+ * 1. `transfer` (`ASSET_MODE_PRIVATE`): shielded `cm2` fee note verified via gateway read-only FVK.
  * 2. `withdraw` (`ASSET_MODE_PUBLIC` / `WITHDRAW_FLAG_UNWRAP_WSOL`): public fee deduction.
  * 3. `exec_escrow` (`ExecViaEscrow` Tag 6): input-leg fee or `EXEC_FLAG_FEE_ON_OUTPUT`.
  */
@@ -17,7 +18,7 @@ export type RelayOperation = 'transfer' | 'withdraw' | 'exec_escrow';
 export interface RelayRentSchedule {
   nullifierRentLamports: string;
   nfPageRentPerNfLamports?: string;
-  noteRentPerLeafLamports: string;
+  noteRentPerLeafLamports?: string;
   pageRentPerNoteLamports?: string;
   ataRentLamports: string;
   swapBaselineLamports: string;
@@ -33,16 +34,33 @@ export interface RelayRootHistoryInfo {
   epochCount?: number;
 }
 
+export interface RelayAuthInfo {
+  mode?: 'none' | 'apikey' | 'jwt' | 'either' | string;
+  required?: boolean;
+  infoRequiresAuth?: boolean;
+  [key: string]: unknown;
+}
+
 export interface RelayInfoResponse {
+  spec?: string;
+  configured?: boolean;
   protocolVersion: number;
   cluster: RelayCluster;
+  programId?: string;
+  allowedPoolIds?: number[];
   relayerPubkey: string | null;
   relayerPubkeys?: string[];
+  feeOwner?: string | null;
   relayerShieldedAddress?: string | null;
   rootsPda?: string | null;
   rootHistory?: RelayRootHistoryInfo | null;
   balanceSol: number | null;
   rentSchedule: RelayRentSchedule | null;
+  feeModel?: 'free' | 'offchain' | 'onchain' | 'hybrid' | string;
+  acceptedFeeMints?: string[];
+  capabilities?: string[];
+  auth?: RelayAuthInfo;
+  limits?: Record<string, unknown>;
   supportedOperations?: {
     transfer?: {
       maxBatchSize?: number;
@@ -56,8 +74,18 @@ export interface RelayInfoResponse {
     maxSelfPayBps?: number;
     microSwapFeeBps?: number;
     selfPayMarginBps?: number;
+    geoBlocking?: boolean;
+    geoRestricted?: boolean;
+    addressScreening?: boolean;
+    screeningEnabled?: boolean;
+    allowPublicOnboardingSubsidy?: boolean;
+    allowMicroSubsidy?: boolean;
+    customTargetAllowlist?: boolean;
+    allowedTargetPrograms?: string[] | null;
     [key: string]: unknown;
   };
+  termsUrl?: string | null;
+  policyUrl?: string | null;
   aggregators?: unknown;
   allowedPreIxPrograms?: string[];
   [key: string]: unknown;
@@ -76,6 +104,8 @@ export interface RelayFeeQuoteRequest {
   missingAtaCount?: number;
   extraAtaMints?: string[];
   relayerPubkey?: string;
+  /** Optional Tag 6 target program ID for operator per-protocol toll/bps schedules. */
+  targetProgramId?: string;
 }
 
 export interface RelayFeeQuoteResponse {
@@ -83,6 +113,7 @@ export interface RelayFeeQuoteResponse {
   cluster: RelayCluster;
   op: RelayOperation;
   relayerPubkey?: string | null;
+  feeOwner?: string | null;
   billingMode: 'self_paying' | 'sponsored';
   feeSide: 'in' | 'out' | 'shielded_cm2';
   feeMint: string;
@@ -98,6 +129,7 @@ export interface RelayFeeQuoteResponse {
   feeBps: number;
   estimatedRelayCostLamports: string;
   estimatedRelayCostUsd: number | null;
+  validUntilUnix?: number;
   reason: string;
   [key: string]: unknown;
 }
@@ -209,6 +241,12 @@ export interface RelayInstructionPayload {
   accounts: RouterAccountMeta[];
 }
 
+export interface RelayInnocenceProof {
+  aspId: string;
+  aspRootHex: string;
+  proofB64: string;
+}
+
 export interface RelaySubmitRequest {
   cluster?: RelayCluster;
   /** Single-instruction wire payload (omit when passing batched `instructions`). */
@@ -227,17 +265,40 @@ export interface RelaySubmitRequest {
   priorityFeeLamports?: string;
   vaultOutAta?: string;
   provider?: RelayAggregatorId;
+  /** Optional forward-compatible Layer 2 Proof-of-Innocence attestation payload. */
+  innocenceProof?: RelayInnocenceProof;
 }
 
 export interface RelaySubmitResponse {
+  ok?: boolean;
+  /** `'confirmed'` on HTTP 200; `'sent_unconfirmed'` on HTTP 202 when broadcast succeeded but confirmation timed out. */
+  status?: 'confirmed' | 'sent_unconfirmed';
   signature: string;
   cluster: RelayCluster;
   relayerPubkey: string;
+  slot?: number;
+  openedPagesCount?: number;
+  feeMode?: string;
+  warning?: string;
   [key: string]: unknown;
 }
 
 export const AUDREN_DEFAULT_RELAY_URL = 'https://relay.audren.xyz';
+export const DEFAULT_DEVNET_RELAY_URL = 'https://devnet-relay.audren.xyz';
+export const AUDREN_DEFAULT_DEVNET_RELAY_URL = DEFAULT_DEVNET_RELAY_URL;
 export const AUDREN_DEFAULT_RELAY_TIMEOUT_MS = 45_000;
+
+export interface AudrenRelayClientOptions {
+  timeoutMs?: number;
+  /** Sent as `x-api-key` on every gateway request. */
+  apiKey?: string;
+  /** Sent as `Authorization: Bearer <token>` on every gateway request. */
+  bearerToken?: string;
+  /** Additional static headers merged into every gateway request (e.g., `payment-signature`, `x-kyc-token`). */
+  headers?: Record<string, string>;
+  /** Optional custom `fetch` implementation. Defaults dynamically to `globalThis.fetch`. */
+  fetch?: typeof globalThis.fetch;
+}
 
 /** Audited production swap aggregator router programs supported by Audren `ExecViaEscrow`. */
 export const AUDREN_AUDITED_SWAP_ROUTERS: readonly string[] = [
@@ -277,13 +338,55 @@ export class AudrenRelayError extends Error {
 export class AudrenRelayClient {
   readonly baseUrl: string;
   readonly timeoutMs: number;
+  private readonly defaultHeaders: ReadonlyArray<readonly [string, string]>;
+  private readonly customFetch?: typeof globalThis.fetch;
 
   constructor(
     baseUrl: string = AUDREN_DEFAULT_RELAY_URL,
-    options?: { timeoutMs?: number },
+    options?: AudrenRelayClientOptions,
   ) {
     this.baseUrl = baseUrl.replace(/\/+$/, '');
     this.timeoutMs = options?.timeoutMs ?? AUDREN_DEFAULT_RELAY_TIMEOUT_MS;
+    this.customFetch = options?.fetch;
+
+    const merged = new Headers();
+    if (options?.headers) {
+      for (const [key, value] of Object.entries(options.headers)) {
+        if (typeof value === 'string') {
+          merged.set(key, value);
+        }
+      }
+    }
+    const apiKey = options?.apiKey?.trim();
+    if (apiKey) {
+      merged.set('x-api-key', apiKey);
+    }
+    const bearerToken = options?.bearerToken?.trim();
+    if (bearerToken) {
+      merged.set('authorization', `Bearer ${bearerToken}`);
+    }
+    const pairs: Array<readonly [string, string]> = [];
+    merged.forEach((value, key) => {
+      pairs.push([key, value]);
+    });
+    this.defaultHeaders = pairs;
+  }
+
+  private buildHeaders(requestHeaders?: HeadersInit): Headers | undefined {
+    if (this.defaultHeaders.length === 0 && !requestHeaders) {
+      return undefined;
+    }
+    const headers = new Headers();
+    for (const [key, value] of this.defaultHeaders) {
+      headers.set(key, value);
+    }
+    if (requestHeaders) {
+      const extra = new Headers(requestHeaders);
+      extra.forEach((value, key) => {
+        headers.set(key, value);
+      });
+    }
+    return headers;
   }
 
   private async requestJson<T>(path: string, init?: RequestInit): Promise<T> {
@@ -301,10 +404,16 @@ export class AudrenRelayClient {
         init.signal.addEventListener('abort', onCallerAbort, { once: true });
       }
     }
+    const fetchFn = this.customFetch ?? globalThis.fetch;
+    const headers = this.buildHeaders(init?.headers);
     let res: Response;
     let text: string;
     try {
-      res = await fetch(`${this.baseUrl}${path}`, { ...init, signal: controller.signal });
+      res = await fetchFn(`${this.baseUrl}${path}`, {
+        ...init,
+        ...(headers ? { headers } : {}),
+        signal: controller.signal,
+      });
       text = await res.text();
     } finally {
       if (timer !== null) clearTimeout(timer);
@@ -353,6 +462,11 @@ export class AudrenRelayClient {
     return this.requestJson<RelayInfoResponse>(`/v1/info?cluster=${encodeURIComponent(cluster)}`);
   }
 
+  /**
+   * @deprecated Audren Gateway v1 (`audren-gateway/v1`) decouples DEX aggregation from the fee-payer
+   * gateway. Fetch swap routes directly from your chosen DEX aggregator (or app backend) and submit
+   * `Tag 6 ExecViaEscrow` through `getFeeQuote` + `submitRelayedInstruction`.
+   */
   async getAggregators(): Promise<Record<string, unknown>> {
     return this.requestJson<Record<string, unknown>>('/v1/aggregators');
   }
@@ -386,10 +500,18 @@ export class AudrenRelayClient {
     if (params.relayerPubkey) {
       query.relayerPubkey = params.relayerPubkey;
     }
+    if (params.targetProgramId) {
+      query.targetProgramId = params.targetProgramId;
+    }
     const qs = new URLSearchParams(query);
     return this.requestJson<RelayFeeQuoteResponse>(`/v1/fee-quote?${qs.toString()}`);
   }
 
+  /**
+   * @deprecated Audren Gateway v1 (`audren-gateway/v1`) removes built-in DEX swap proxying.
+   * Quote swaps directly via your DEX aggregator (e.g., Jupiter `/swap/v1/quote`) and price fees
+   * via `getFeeQuote({ op: 'exec_escrow', ... })`.
+   */
   async quoteSwap(params: RelaySwapQuoteRequest): Promise<RelaySwapQuoteResponse> {
     const qs = new URLSearchParams({
       inputMint: params.inputMint,
@@ -409,6 +531,11 @@ export class AudrenRelayClient {
     return this.requestJson<RelaySwapQuoteResponse>(`/v1/swap/quote?${qs.toString()}`);
   }
 
+  /**
+   * @deprecated Audren Gateway v1 (`audren-gateway/v1`) removes built-in DEX swap proxying.
+   * Build swap instructions directly via your DEX aggregator (targeting `escrowPda`) and submit
+   * `Tag 6 ExecViaEscrow` via `submitRelayedInstruction`.
+   */
   async buildSwapInstructions(
     params: RelaySwapInstructionsRequest,
     options?: {
@@ -449,3 +576,9 @@ export class AudrenRelayClient {
     });
   }
 }
+
+export type AudrenGatewayClientOptions = AudrenRelayClientOptions;
+export const AudrenGatewayClient = AudrenRelayClient;
+export type AudrenGatewayClient = AudrenRelayClient;
+export const AudrenGatewayError = AudrenRelayError;
+export type AudrenGatewayError = AudrenRelayError;

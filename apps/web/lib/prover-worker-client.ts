@@ -1,4 +1,4 @@
-import type { JoinSplitProofResult } from '@audren/sdk/prover'
+import type { JoinSplitProofResult } from '@audren-xyz/sdk/prover'
 
 export interface ProverWorkerReply {
   id: number

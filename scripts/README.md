@@ -30,7 +30,7 @@ python3 scripts/build-sbf.py --check-elf target/deploy/audren.so
 
 Single authoritative entrypoint for building verifiable Mainnet binaries, upgrading Devnet/Mainnet, running idempotent `[1c]` Pool #0 `InitRootHistory`, syncing on-chain Solana Program Metadata (`idl` + `security`), submitting & polling OtterSec Verified Builds (`verify.osec.io`), cutting immutable `v<version>` GitHub Releases, and auditing live clusters.
 
-- **Hard prerequisite:** `packages/sdk/dist/` must be built first (`pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk build`) because `upgrade-program.sh` runs a preflight check on `@audren/sdk` + `@noble/curves` before deploying.
+- **Hard prerequisite:** `packages/sdk/dist/` must be built first (`pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk build`) because `upgrade-program.sh` runs a preflight check on `@audren-xyz/sdk` + `@noble/curves` before deploying.
 - **Credentials:** Sources gitignored `.credentials/operator.env` automatically if present. Never prints secrets.
 
 ### Subcommands (All 9)
@@ -70,7 +70,7 @@ Single authoritative entrypoint for building verifiable Mainnet binaries, upgrad
 
 ## 3. `scripts/live-cluster-e2e.mjs` — Live Cluster Pool Bootstrap, ALT Creator & E2E Suite
 
-Runs real Solana Transaction v1 (`0x81`) flows against Devnet or Mainnet using `@audren/sdk` + `@audren/sdk/prover` (WASM). Requires `packages/sdk` built (`dist/`) and reads `DEVNET_RPC_URL` / `MAINNET_RPC_URL` and `AUDREN_KEYPAIR_PATH` (or `.credentials/operator.env` / `.credentials/funder.json`).
+Runs real Solana Transaction v1 (`0x81`) flows against Devnet or Mainnet using `@audren-xyz/sdk` + `@audren-xyz/sdk/prover` (WASM). Requires `packages/sdk` built (`dist/`) and reads `DEVNET_RPC_URL` / `MAINNET_RPC_URL` and `AUDREN_KEYPAIR_PATH` (or `.credentials/operator.env` / `.credentials/funder.json`).
 
 | Flag / Env Var | Purpose |
 |---|---|

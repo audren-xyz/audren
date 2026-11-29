@@ -82,15 +82,20 @@ export function PrivacyExperience() {
               </article>
 
               <article className={styles.ledgerCell}>
-                <span className={styles.cellIndex}>Providers &amp; relays</span>
-                <h3>Relayer &amp; host metadata</h3>
+                <span className={styles.cellIndex}>Providers &amp; gateways</span>
+                <h3>Gateway &amp; host metadata</h3>
                 <ul className={styles.dashList}>
-                  <li>Anyone can run a compatible relayer, or submit directly with your own fee payer. Neither choice provides network anonymity by itself.</li>
-                  <li>The web app sends its RPC reads, token metadata, swap quotes, and directly paid transactions through the audren.xyz Cloudflare Worker; relayed spends go to the relay you select. That worker sees your IP together with your connected public wallet address (balance lookup), the pool pages your wallet reads, transactions you broadcast directly, and swap quote details (tokens and amount). To avoid it, self-host the app or use an SDK with your own RPC.</li>
-                  <li>The hosted relay rate-limits by a truncated SHA-256 of your IP and a random salt held only in memory and replaced every UTC day. Hashed-IP events (operation type, sponsorship amount, timestamp) are kept about 25 hours; in-flight nullifiers are kept 45 seconds with no IP attached. The relay still sees your IP and your transaction together while processing it.</li>
-                  <li>The hosted relay has Cloudflare Workers request logging enabled; those logs follow Cloudflare’s retention, separate from the relay’s own rate-limit records.</li>
-                  <li>audren.xyz and the hosted relay are run by the same operator, so with the default settings one party can connect your IP, connected wallet, page reads, and relayed spends. On a fee-charging relayer, private transfers request a fee quote naming the token (never the amount); on the hosted sponsored relayer (no shielded FVK configured), private transfers skip /v1/fee-quote altogether. Relayed swap quotes are forwarded to the selected aggregator (Jupiter, DFlow, or OKX), while Direct Self-Pay swaps route through Jupiter via /api/jupiter/*. A relay you choose yourself, or your own RPC, splits these views.</li>
+                  <li>Gateways are 100% optional: anyone can run a compatible Audren Gateway with their own rules, submit directly with their own wallet, or fund a one-time burner wallet from inside Audren to pay transaction fees and rent with zero gateway involvement.</li>
+                  <li>The web app sends its RPC reads, token metadata, Jupiter swap routes (/api/jupiter/*), and directly paid transactions through the audren.xyz Cloudflare Worker; relayed spends go directly to the Audren Gateway you select. That web worker sees your IP together with your connected public wallet address (balance lookup), the pool pages your wallet reads, transactions you broadcast directly, and swap quote details. To avoid it, self-host the app or use an SDK with your own RPC.</li>
+                  <li>Audren’s hosted Mainnet reference Gateway (relay.audren.xyz / gateway.audren.xyz) runs the open-source audren-xyz/gateway reference implementation with GeoIP country blocking (CU, IR, KP, SY), signed OFAC SDN address screening against public recipients and target accounts, and zero-PII R2 audit archival (no IP addresses or nullifiers stored in audit logs). Rate limits hash your IP with a random salt held strictly in Durable Object RAM and rotated every UTC day; in-flight nullifiers store zero IP data.</li>
+                  <li>Devnet traffic uses an isolated Gateway (devnet-relay.audren.xyz) with separate keys and state. Any Gateway still observes your IP and submitted transaction together while processing it.</li>
+                  <li>Because audren.xyz and the default hosted Gateway are run by the same operator, using the defaults lets one party observe both surfaces. Pointing the Web Vault to your own self-hosted Gateway (or another operator’s Gateway) and your own RPC splits those views cleanly.</li>
                 </ul>
+                <div className={styles.cellFoot}>
+                  <Link href="/gateways" className={styles.textLink}>
+                    Deploy your own Gateway <ArrowRight size={13} />
+                  </Link>
+                </div>
               </article>
             </div>
           </div>

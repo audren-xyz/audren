@@ -1,8 +1,10 @@
 # `audren-relay`
 
+> **Transition Notice (Audren Gateway v1):** New independent operators should deploy the standalone, non-opinionated **[`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)** (`audren-gateway/v1`, single-cluster per deployment, 4 commercial fee models, 4 opt-in compliance/auth/audit middlewares, 5 operator hook recipes, 24-check `@audren-xyz/gateway-conformance` CLI, and interactive policy builder at [`https://audren.xyz/gateways/`](https://audren.xyz/gateways/)). See [`../../docs/DEPLOY_YOUR_OWN_RELAY.md`](../../docs/DEPLOY_YOUR_OWN_RELAY.md). `apps/relay` remains intact in this repository as the legacy multi-cluster v1.3.0 worker during production cutover.
+
 Standalone, open-source, router-agnostic Cloudflare Worker Privacy Relayer for the **Audren** shielded protocol (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`).
 
-`audren-relay` allows Audren users and integrators to submit private transfers (including up to 4 parallel `2 -> 1` private merge batches), withdrawals, atomic WSOL unwraps, and protocol-agnostic DeFi swaps in **one Solana Transaction Version 1 (`0x81`, `4,096 B`)** without their public wallet ever signing or appearing as a fee payer on-chain. The protocol is completely relayer-agnostic: anyone can deploy their own instance in under 5 minutes (see [`../../docs/DEPLOY_YOUR_OWN_RELAY.md`](../../docs/DEPLOY_YOUR_OWN_RELAY.md)) and point the Audren Web UI ("Use your own relay") or `@audren/sdk` at it.
+`audren-relay` allows Audren users and integrators to submit private transfers (including up to 4 parallel `2 -> 1` private merge batches), withdrawals, atomic WSOL unwraps, and protocol-agnostic DeFi swaps in **one Solana Transaction Version 1 (`0x81`, `4,096 B`)** without their public wallet ever signing or appearing as a fee payer on-chain. The protocol is completely relayer-agnostic: anyone can deploy their own instance in under 5 minutes (see [`../../docs/DEPLOY_YOUR_OWN_RELAY.md`](../../docs/DEPLOY_YOUR_OWN_RELAY.md)) and point the Audren Web UI ("Use your own gateway") or `@audren-xyz/sdk` at it.
 
 For deep firewall invariants, TOCTOU defenses, Durable Object schema, and the full HTTP error-code triage matrix, see [`AGENTS.md`](AGENTS.md).
 
@@ -15,7 +17,7 @@ The service sees connection metadata and public instruction/quote parameters. `s
 ## How it fits together
 
 ```text
-  Client (Web UI, @audren/sdk, Rust / Swift / Kotlin SDKs, custom wallet)
+  Client (Web UI, @audren-xyz/sdk, Rust / Swift / Kotlin SDKs, custom wallet)
     │  1. Generates 192 B BN254 Groth16 proof locally (spending & viewing keys never leave client)
     │  2. POST /v1/swap/quote & /v1/swap/instructions (for Tag 6 ExecViaEscrow swaps; random shardId 0..15)
     │  3. POST /v1/relay/submit (unsigned Audren Tag 5 / 1..=4 private Tag 5 batch / Tag 6 wire payload)
@@ -41,7 +43,7 @@ src/policy/firewall.ts        Zero-trust Audren v1.3.0 Tag 5 / Tag 6 / batch, Gl
 src/policy/pricing.ts         Dynamic SwapFeePlan, Jupiter Price API v3 oracle & native fee-quote calculation from live rent (default omitNf1=false)
 src/policy/guard-do.ts        SQLite Durable Object (`RelayGuard`, 8 tables: ephemeral daily IP salt, IP-unlinked nullifier locks, open_page_locks, daily_revert_burns, pending_broadcasts, refill_locks)
 src/solana/codec.ts           Base58, ATA builder, Solana Transaction v1 (`0x81`) serializer
-src/solana/audren.ts          Audren v1.3.0 PoolState / LaneTreeState / GlobalRootHistory / Page decoders, canonical ATA & mint safety checks, rollover/lookahead helpers (via `@audren/sdk`)
+src/solana/audren.ts          Audren v1.3.0 PoolState / LaneTreeState / GlobalRootHistory / Page decoders, canonical ATA & mint safety checks, rollover/lookahead helpers (via `@audren-xyz/sdk`)
 src/solana/rpc.ts             Solana JSON-RPC client (`fetchMintMetasWithData`, `fetchLiveRentSchedule`, Token-2022 fee deduction, `simulateV1Transaction`)
 src/aggregators/              Pluggable DEX adapters: `jupiter.ts`, `bedrock.ts`, `dflow.ts`, `titan.ts`, `okx.ts`, `registry.ts`
 src/cron/refill.ts            Treasury SOL auto-refill from collected fee tokens (run alongside `reconcilePendingBroadcasts` on `*/2 * * * *`)
@@ -72,17 +74,13 @@ wrangler.jsonc                Self-hostable open-source Cloudflare Worker config
   - `bedrock` / `titan`: `*_API_URL` is **required** (`*_API_KEY` optional); operators enabling Bedrock should also add its router ID to `AUDITED_SWAP_ROUTER_PROGRAMS`.
   - `okx`: **all three** of `OKX_API_KEY`, `OKX_SECRET_KEY`, and `OKX_PASSPHRASE` are required (`OKX_API_URL` optional).
 - **Mode 1 — Shielded private transfer & merge batch fee (`Tag 5`, `ASSET_MODE_PRIVATE`):** When `MAINNET_RELAYER_FVK_JSON` / `DEVNET_RELAYER_FVK_JSON` is configured, the hot Worker decrypts `106 B` output memo `cm2` (across single or 1..=4 batched `2 -> 1` merge instructions) using its read-only `FullViewingKey` (zero spend key on the Worker) and verifies `cm2 == Poseidon5(owner, asset_id, fee_amount, blinding)` before relaying.
-- **Mode 2 — Public withdraw & atomic WSOL unwrap (`Tag 5`, `ASSET_MODE_PUBLIC`):** Reimburses the relayer via `relayer_fee` (quoted by `/v1/fee-quote`, covering 100% of live gas, rent, and any ATA creation) or atomic `WITHDRAW_FLAG_UNWRAP_WSOL` when funding a 0-SOL wallet or DeFi session keypair. Full exits (`outputMask === 0`, non-Token-2022) lock `GlobalRootHistory` read-only (`165,000` CU budget; Token-2022/Hook withdraws use `295,000` CU).
+- **Mode 2 — Public withdraw & atomic WSOL unwrap (`Tag 5`, `ASSET_MODE_PUBLIC`):** Reimburses the relayer via `relayer_fee` (quoted by `/v1/fee-quote`, covering 100% of live Solana transaction fees, priority fees, rent, and any ATA creation) or atomic `WITHDRAW_FLAG_UNWRAP_WSOL` when funding a 0-SOL wallet or DeFi session keypair. Full exits (`outputMask === 0`, non-Token-2022) lock `GlobalRootHistory` read-only (`165,000` CU budget; Token-2022/Hook withdraws use `295,000` CU).
 - **Mode 3 — Self-paying DeFi swaps (`Tag 6`, `ExecViaEscrow`):** SPL/Token-2022 only; supports both input-asset and output-asset (`EXEC_FLAG_FEE_ON_OUTPUT`) relayer fees deducted atomically from swap proceeds after CPI (`285,000` CU base, `+25,000` for Token-2022 legs, `+40,000` per `preInstruction`, plus `350,000` single-hop or `550,000` multi-hop / OKX / unknown-CU router headroom).
-- **Zero-crank cron (`*/2 * * * *`):** Runs zero protocol cranks. Each tick runs `reconcilePendingBroadcasts` (settling any confirmation-timed-out broadcasts in `pending_broadcasts`) alongside `runLockedAutoRefill` (Mainnet-only conversion of accumulated fee tokens back into native SOL gas float when below `REFILL_MIN_SOL`, guarded by `refill_locks`).
+- **Zero-crank cron (`*/2 * * * *`):** Runs zero protocol cranks. Each tick runs `reconcilePendingBroadcasts` (settling any confirmation-timed-out broadcasts in `pending_broadcasts`) alongside `runLockedAutoRefill` (Mainnet-only conversion of accumulated fee tokens back into native SOL fee float when below `REFILL_MIN_SOL`, guarded by `refill_locks`).
 
 ## Secrets, policy vars & deployment
 
-See [`../../docs/DEPLOY_YOUR_OWN_RELAY.md`](../../docs/DEPLOY_YOUR_OWN_RELAY.md) for the full self-hosting walkthrough. **Build `packages/sdk` first on fresh clones** (`Node 22+`, `pnpm 10`):
-
-```bash
-pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk build
-```
+See [`../../docs/DEPLOY_YOUR_OWN_RELAY.md`](../../docs/DEPLOY_YOUR_OWN_RELAY.md) for deploying the standalone Gateway v1 reference (`audren-xyz/gateway`). `apps/relay` installs [`@audren-xyz/sdk`](https://www.npmjs.com/package/@audren-xyz/sdk) directly from npm (`Node 22+`, `pnpm 10`).
 
 **Wrangler secrets (`npx wrangler secret put <NAME>`):**
 - Required (Mainnet): `MAINNET_RPC_URL`, `MAINNET_RELAYER_SECRET_B64` (32-byte or 64-byte base64 Ed25519 key).
@@ -97,10 +95,10 @@ pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk bui
 ```bash
 pnpm --dir apps/relay install --frozen-lockfile
 pnpm --dir apps/relay typecheck                        # TypeScript strict check
-pnpm --dir apps/relay test                             # 79 tests (firewall, RelayGuard DO, Mode 1/2/3, batch, TOCTOU, revert-burn) via tsx --test
+pnpm --dir apps/relay test                             # 80 tests (firewall, RelayGuard DO, Mode 1/2/3, batch, TOCTOU, revert-burn) via tsx --test
 pnpm --dir apps/relay exec wrangler deploy --dry-run --outdir /tmp/wrangler-relay-dry && rm -rf /tmp/wrangler-relay-dry
 pnpm --dir apps/relay dev                              # Local Worker + SQLite DO at http://localhost:8788 (reads apps/relay/.dev.vars)
-pnpm --dir apps/relay deploy                           # Deploy open-source wrangler.jsonc to your Cloudflare account
+pnpm --dir apps/relay run deploy                       # Deploy open-source wrangler.jsonc to your Cloudflare account
 pnpm --dir apps/relay deploy:prod                      # Deploy operator gitignored wrangler.prod.jsonc (custom domain / account_id)
 ```
 

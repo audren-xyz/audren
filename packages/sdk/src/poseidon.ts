@@ -20,7 +20,14 @@ import {
   NUM_LANES,
   ZERO_HASHES_4ARY,
 } from './constants.ts';
-import { POSEIDON_PARAMS } from './poseidon-constants.ts';
+import {
+  POSEIDON_PARAMS,
+  POSEIDON_PARAMS_3,
+  POSEIDON_PARAMS_4,
+  POSEIDON_PARAMS_5,
+  POSEIDON_PARAMS_6,
+  type PoseidonParams,
+} from './poseidon-constants.ts';
 
 const utf8Encoder = new TextEncoder();
 const ASSET_ID_DOMAIN_BYTES = utf8Encoder.encode(ASSET_ID_DOMAIN);
@@ -94,18 +101,8 @@ function sbox5(x: bigint): bigint {
   return (x4 * x) % BN254_FR_MODULUS;
 }
 
-/**
- * Exact Circom / Solana `sol_poseidon` BN254 x^5 Poseidon hash for 1..=5 inputs.
- */
-export function poseidonHash(inputs: readonly bigint[]): bigint {
-  if (!Array.isArray(inputs)) {
-    throw new RangeError('Expected array of bigint inputs for poseidonHash');
-  }
-  const width = inputs.length + 1;
-  const params = POSEIDON_PARAMS[width];
-  if (!params) {
-    throw new RangeError(`Unsupported Poseidon arity ${inputs.length} (expected 1..=5)`);
-  }
+function poseidonPermuteWithParams(params: PoseidonParams, inputs: readonly bigint[]): bigint {
+  const width = params.width;
   const state = new Array<bigint>(width);
   state[0] = 0n;
   for (let i = 0; i < inputs.length; i++) {
@@ -148,20 +145,35 @@ export function poseidonHash(inputs: readonly bigint[]): bigint {
   return state[0]!;
 }
 
+/**
+ * Exact Circom / Solana `sol_poseidon` BN254 x^5 Poseidon hash for 1..=5 inputs.
+ */
+export function poseidonHash(inputs: readonly bigint[]): bigint {
+  if (!Array.isArray(inputs)) {
+    throw new RangeError('Expected array of bigint inputs for poseidonHash');
+  }
+  const width = inputs.length + 1;
+  const params = POSEIDON_PARAMS[width];
+  if (!params) {
+    throw new RangeError(`Unsupported Poseidon arity ${inputs.length} (expected 1..=5)`);
+  }
+  return poseidonPermuteWithParams(params, inputs);
+}
+
 export function poseidon2(a: bigint, b: bigint): bigint {
-  return poseidonHash([a, b]);
+  return poseidonPermuteWithParams(POSEIDON_PARAMS_3, [a, b]);
 }
 
 export function poseidon3(a: bigint, b: bigint, c: bigint): bigint {
-  return poseidonHash([a, b, c]);
+  return poseidonPermuteWithParams(POSEIDON_PARAMS_4, [a, b, c]);
 }
 
 export function poseidon4(a: bigint, b: bigint, c: bigint, d: bigint): bigint {
-  return poseidonHash([a, b, c, d]);
+  return poseidonPermuteWithParams(POSEIDON_PARAMS_5, [a, b, c, d]);
 }
 
 export function poseidon5(a: bigint, b: bigint, c: bigint, d: bigint, e: bigint): bigint {
-  return poseidonHash([a, b, c, d, e]);
+  return poseidonPermuteWithParams(POSEIDON_PARAMS_6, [a, b, c, d, e]);
 }
 
 /** `asset_id = mask_to_fr_be(SHA-256("audren/v1/asset" || mint_32))`. */

@@ -1,5 +1,5 @@
 /**
- * `@audren/sdk/prover` — Exact BN254 Groth16 WASM prover backed by `crates/audren-circuits`
+ * `@audren-xyz/sdk/prover` — Exact BN254 Groth16 WASM prover backed by `crates/audren-circuits`
  * (`JoinSplit4AryCircuit`, `DEPTH = 20`, `17,861` R1CS, `2^15` FFT domain, `192 B` proof).
  *
  * Works identically in Node.js and Browser Web Workers with zero `wasm-bindgen` glue

@@ -103,8 +103,6 @@ jobs:
           WRANGLER_RELAY_PROD_CONFIG: ${{ secrets.WRANGLER_RELAY_PROD_CONFIG }}
         run: |
           set -euo pipefail
-          pnpm --dir packages/sdk install --frozen-lockfile
-          pnpm --dir packages/sdk build
           pnpm --dir apps/relay install --frozen-lockfile
           pnpm --dir apps/relay typecheck
           pnpm --dir apps/relay test
@@ -141,8 +139,6 @@ jobs:
           WRANGLER_WEB_PROD_CONFIG: ${{ secrets.WRANGLER_WEB_PROD_CONFIG }}
         run: |
           set -euo pipefail
-          pnpm --dir packages/sdk install --frozen-lockfile
-          pnpm --dir packages/sdk build
           pnpm --dir apps/web install --frozen-lockfile
           pnpm --dir apps/web check
           pnpm --dir apps/web e2e:audit

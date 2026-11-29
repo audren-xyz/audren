@@ -157,12 +157,12 @@ const FLOWS: FlowDefinition[] = [
         cryptoTag: 'Poseidon5(3, stealth, asset_id, amt, r) · 1 public_input_hash',
       },
       {
-        actor: 'Open privacy relayer',
-        title: 'Relayer pays gas while your wallet never signs',
+        actor: 'Open Audren Gateway',
+        title: 'Gateway pays fees and rent while your wallet never signs',
         shortLabel: '1 Solana v1 tx · Sponsored or private cm2 fee note',
         packetLabel: 'Relayed Solana v1 Tx',
         detail:
-          'Your browser sends the finished proof to relay.audren.xyz (or your own self-hosted relay). The hosted relay currently sponsors private transfers and takes no fee note. A relay that charges a fee is paid as a private output (cm2) that it checks with its own read-only viewing key, so it learns the fee’s token and amount (not the amount sent to Bob). Any relay sees your IP. Your public wallet never signs.',
+          'Your browser sends the finished proof to relay.audren.xyz (or any self-hosted Audren Gateway). Operators choose their own fee model: sponsored onboarding, off-chain API subscription, or a private cm2 fee note checked with a read-only viewing key (learning only the fee token and amount, never the transfer amount sent to Bob). Any Gateway sees your IP; you can also bypass Gateways entirely via Direct Self-Pay or a one-time burner wallet. Your public wallet never signs.',
         cryptoTag: 'Solana Tx v1 (0x81) · ~205k CU (235k budget) · Zero user wallet signers',
       },
       {
@@ -262,7 +262,7 @@ const FLOWS: FlowDefinition[] = [
         label: 'Your public wallet',
         visibility: 'hidden',
         badge: 'Absent',
-        value: 'Relayer paid gas and was reimbursed from the input WSOL (or from output via EXEC_FLAG_FEE_ON_OUTPUT); shared escrow PDA signed the DeFi CPI',
+        value: 'Gateway paid transaction fees, priority fees, and rent and was reimbursed from input or output via EXEC_FLAG_FEE_ON_OUTPUT; shared escrow PDA signed the DeFi CPI',
       },
       {
         label: 'Public unshield step',
@@ -320,7 +320,7 @@ const FLOWS: FlowDefinition[] = [
         shortLabel: 'Tag 5 Transact · WITHDRAW_FLAG_UNWRAP_WSOL · Full exits pass pause',
         packetLabel: 'Direct Native SOL',
         detail:
-          'Withdraw SOL or any SPL token to any wallet or deterministic DeFi Session keypair B_i with zero prior gas: pay relayer_fee natively from the withdrawn note and unwrap WSOL straight into Native SOL in one instruction via an ephemeral audren_unwrap PDA (full exit bypasses SetPaused).',
+          'Withdraw SOL or any SPL token to any wallet or deterministic DeFi Session keypair B_i with zero prior SOL for fees: pay relayer_fee natively from the withdrawn note and unwrap WSOL straight into Native SOL in one instruction via an ephemeral audren_unwrap PDA (full exit bypasses SetPaused).',
         cryptoTag: 'Tag 5 Transact · WITHDRAW_FLAG_UNWRAP_WSOL · ~116k–121k CU full exit / ~145k–217k CU withdraw',
       },
       {

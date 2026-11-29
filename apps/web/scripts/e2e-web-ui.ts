@@ -12,6 +12,7 @@ const ROUTES = [
   '/',
   '/how-it-works/',
   '/compare/',
+  '/gateways/',
   '/architecture/',
   '/developers/',
   '/demo/',

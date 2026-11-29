@@ -148,7 +148,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
-      - name: Typecheck & run @audren/sdk + @audren/sdk/prover WASM conformance tests
+      - name: Typecheck & run @audren-xyz/sdk + @audren-xyz/sdk/prover WASM conformance tests
         run: |
           pnpm --dir packages/sdk install --frozen-lockfile
           pnpm --dir packages/sdk typecheck
@@ -176,7 +176,7 @@ jobs:
           import glob, re, sys
           html_files = sorted(glob.glob('apps/web/out/**/*.html', recursive=True))
           css_files = sorted(glob.glob('apps/web/out/**/*.css', recursive=True))
-          assert len(html_files) >= 9, f'expected >= 9 html files, got {len(html_files)}'
+          assert len(html_files) >= 10, f'expected >= 10 html files, got {len(html_files)}'
           for f in html_files:
               s = open(f, encoding='utf-8').read()
               if '<strong' in s.lower():

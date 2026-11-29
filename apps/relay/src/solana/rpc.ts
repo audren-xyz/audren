@@ -1,7 +1,7 @@
 import {
   computeToken2022NetAmount,
   parseToken2022TransferFeeConfig,
-} from '@audren/sdk'
+} from '@audren-xyz/sdk'
 import {
   CLASSIC_TOKEN_PROGRAM_ID_STR,
   TOKEN_2022_PROGRAM_ID_STR,

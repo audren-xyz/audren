@@ -1,4 +1,4 @@
-import { buildCreateAtaIdempotentInstruction } from '@audren/sdk'
+import { buildCreateAtaIdempotentInstruction } from '@audren-xyz/sdk'
 import { ed25519 } from '@noble/curves/ed25519.js'
 import { sha256 } from '@noble/hashes/sha2.js'
 import type { SolanaAccountMeta, SolanaInstruction } from '../types'

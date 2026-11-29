@@ -197,10 +197,15 @@ export const AUDREN = {
   securityEmail: 'security@audren.xyz',
   githubOrg: 'https://github.com/audren-xyz',
   githubCore: 'https://github.com/audren-xyz/audren',
+  githubGateway: 'https://github.com/audren-xyz/gateway',
+  cloudflareDeployGatewayUrl:
+    'https://deploy.workers.cloudflare.com/?url=https://github.com/audren-xyz/gateway/tree/main/cloudflare',
   githubRelease: 'https://github.com/audren-xyz/audren/releases/tag/v1.3.0',
   githubExamples: 'https://github.com/audren-xyz/examples',
   osecVerifyStatusUrl: 'https://verify.osec.io/status/AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3',
   relayUrl: 'https://relay.audren.xyz',
+  gatewayUrl: 'https://gateway.audren.xyz',
+  devnetRelayUrl: 'https://devnet-relay.audren.xyz',
   mainnetRelayer: 'H2JcTKgrP5Hqj7v2hTuz5u6Tt1VB8yrznotT62hhp3vY',
   devnetRelayer: 'G3tGgntjaDAcamZX2Jcgn616PrjArKYdGXv5C13MzMP',
   mainnet: {

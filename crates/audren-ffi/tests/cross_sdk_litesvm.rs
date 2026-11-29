@@ -1,7 +1,7 @@
 //! Empirical Cross-SDK On-Chain Verification Suite (LiteSVM + Real sBPFv3 `audren.so`).
 //!
 //! Proves with ZERO mocks over real Solana Transaction v1 (`0x81`) that:
-//!   1. TypeScript `@audren/sdk` + `@audren/sdk/prover` WASM (`audren_circuits.wasm`) builds a
+//!   1. TypeScript `@audren-xyz/sdk` + `@audren-xyz/sdk/prover` WASM (`audren_circuits.wasm`) builds a
 //!      unified `Deposit(DEPOSIT_FLAG_NATIVE_SOL)` instruction, ingests on-chain `SubtreePage`/
 //!      `MemoPage` via TS `CompactWalletStore`, proves a real BN254 Groth16 `Transact` private
 //!      transfer inside WASM, and executes it on-chain against `target/deploy/audren.so`!
@@ -9,7 +9,7 @@
 //!      on-chain pages produced by TypeScript, proves a Groth16 `Transact(WITHDRAW_FLAG_UNWRAP_WSOL)`
 //!      SOL withdrawal with relayer fee via `prove_joinsplit_witness_bytes` + `build_transact_ix`,
 //!      and executes on-chain!
-//!   3. TypeScript `@audren/sdk/prover` WASM then spends Alice's change note in a public
+//!   3. TypeScript `@audren-xyz/sdk/prover` WASM then spends Alice's change note in a public
 //!      `Transact(WITHDRAW_FLAG_UNWRAP_WSOL)` withdrawal with relayer fee, verifying full
 //!      bidirectional cross-SDK interoperability!
 
@@ -255,7 +255,7 @@ fn cross_sdk_typescript_wasm_and_uniffi_execute_onchain() {
     send_v1(&mut svm, &authority, &[&authority], &[create_vault_wsol_ix], 200_000)
         .expect("create canonical vault WSOL ATA");
 
-    // 2. TypeScript @audren/sdk builds unified Deposit(DEPOSIT_FLAG_NATIVE_SOL) (2.0 SOL to Alice on lane 0)
+    // 2. TypeScript @audren-xyz/sdk builds unified Deposit(DEPOSIT_FLAG_NATIVE_SOL) (2.0 SOL to Alice on lane 0)
     let alice_seed = [0x11u8; 32];
     let bob_seed = [0x22u8; 32];
     let dep_res = run_ts_driver(&json!({
@@ -281,7 +281,7 @@ fn cross_sdk_typescript_wasm_and_uniffi_execute_onchain() {
     );
 
     // 3. Instant spendability via GlobalRootHistory (zero external checkpoint crank!):
-    //    TypeScript @audren/sdk + @audren/sdk/prover WASM scans lane 0 and proves private Transact:
+    //    TypeScript @audren-xyz/sdk + @audren-xyz/sdk/prover WASM scans lane 0 and proves private Transact:
     //    Alice sends 1.2 SOL to Bob + 0.8 SOL change to Alice on lane 1!
     let sub0_addr: Address = derive_subtree_pda(program_id_str.clone(), 0, 0, 0)
         .unwrap()
@@ -477,7 +477,7 @@ fn cross_sdk_typescript_wasm_and_uniffi_execute_onchain() {
         bob_meta.compute_units_consumed
     );
 
-    // 5. TypeScript @audren/sdk/prover WASM spends Alice's 0.8 SOL change note from lane 1
+    // 5. TypeScript @audren-xyz/sdk/prover WASM spends Alice's 0.8 SOL change note from lane 1
     //    with READ-ONLY GlobalRootHistory!
     let ts_wd = run_ts_driver(&json!({
         "action": "transact_withdraw_sol",

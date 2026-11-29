@@ -1,4 +1,4 @@
-import { CompactWalletStore, base58Encode, type AudrenKeys } from '@audren/sdk'
+import { CompactWalletStore, base58Encode, type AudrenKeys } from '@audren-xyz/sdk'
 
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()

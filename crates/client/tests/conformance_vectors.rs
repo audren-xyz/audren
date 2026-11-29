@@ -3,7 +3,7 @@
 //! Verified byte-for-byte on every CI run by:
 //! - Rust (`audren-client`)
 //! - Native FFI (`audren-ffi`)
-//! - TypeScript (`@audren/sdk` + `@audren/sdk/prover` WASM)
+//! - TypeScript (`@audren-xyz/sdk` + `@audren-xyz/sdk/prover` WASM)
 //! - Swift (`AudrenSDK`)
 //! - Kotlin (`xyz.audren.sdk`)
 //!

@@ -29,7 +29,7 @@ import {
   deriveEscrowPdaSync,
   deriveRootsPdaSync,
   deriveVaultAuthPdaSync,
-} from '@audren/sdk'
+} from '@audren-xyz/sdk'
 import { USDC_MAINNET_MINT_STR, toBase64 } from '../src/solana/codec'
 
 const WSOL_MINT_STR = WSOL_MINT

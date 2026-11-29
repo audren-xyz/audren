@@ -92,7 +92,7 @@ The latest deterministic `sBPFv3` binary (`385d032129d90483e4394d7a1f2d5cae012b9
 
 ```bash
 # --- Commit 1: Code + 12 version manifests + README release badge + e2e-full-audit version ---
-# 1. Regenerate & verify all cross-repo parity invariants and build @audren/sdk (required by upgrade-program.sh)
+# 1. Regenerate & verify all cross-repo parity invariants and build @audren-xyz/sdk (required by upgrade-program.sh)
 python3 idl/generate-idl.py && python3 idl/verify-idl.py
 pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk build
 # Push clean Commit 1 to origin/main so OtterSec remote verification can clone it.
@@ -119,10 +119,10 @@ pnpm --dir apps/web check && pnpm --dir apps/web e2e:audit
 
 ## Public Reference Infrastructure (Optional)
 
-Audren is permissionless and relayer-agnostic — you may use direct self-pay transactions, the reference endpoints below, or deploy your own relayer ([`docs/DEPLOY_YOUR_OWN_RELAY.md`](DEPLOY_YOUR_OWN_RELAY.md)). Continuous live verification runs every 6 hours and after every `main` CI pass via `.github/workflows/verify-production.yml`.
+Audren is permissionless and gateway-agnostic — you may use direct self-pay transactions, the reference endpoints below, or deploy your own independent Gateway ([`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) · [`docs/DEPLOY_YOUR_OWN_RELAY.md`](DEPLOY_YOUR_OWN_RELAY.md) · [`https://audren.xyz/gateways/`](https://audren.xyz/gateways/)). Continuous live verification runs every 6 hours and after every `main` CI pass via `.github/workflows/verify-production.yml`.
 
 | Service | Endpoint | Public Signer Address |
 |---|---|---|
-| **Reference Web App** | `https://audren.xyz` | — (holds no Mainnet relayer key) |
-| **Reference Privacy Relayer (Mainnet)** | `https://relay.audren.xyz` | `H2JcTKgrP5Hqj7v2hTuz5u6Tt1VB8yrznotT62hhp3vY` |
-| **Reference Privacy Relayer (Devnet)** | `https://relay.audren.xyz` | `G3tGgntjaDAcamZX2Jcgn616PrjArKYdGXv5C13MzMP` |
+| **Reference Web App** | `https://audren.xyz` | — (holds no Mainnet fee-payer key) |
+| **Reference Gateway (Mainnet)** | `https://relay.audren.xyz` *(alias `https://gateway.audren.xyz`)* | `H2JcTKgrP5Hqj7v2hTuz5u6Tt1VB8yrznotT62hhp3vY` |
+| **Reference Gateway (Devnet)** | `https://devnet-relay.audren.xyz` | `G3tGgntjaDAcamZX2Jcgn616PrjArKYdGXv5C13MzMP` |

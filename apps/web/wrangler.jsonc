@@ -6,7 +6,7 @@
   //   2. wrangler secret put MAINNET_RPC_URL
   //   3. (Optional) wrangler secret put DEVNET_RPC_URL / DEVNET_DEMO_SECRET_B64 / JUPITER_API_KEY
   //   4. (Optional) NEXT_PUBLIC_AUDREN_RELAY_URL="https://your-relay.workers.dev" pnpm build
-  //   5. pnpm deploy
+  //   5. pnpm run deploy
   //
   // To attach a custom domain or private service bindings, copy this file to
   // `wrangler.prod.jsonc` (gitignored) and deploy with `pnpm deploy:prod`.

@@ -1,14 +1,15 @@
-# `@audren/sdk` — Audren TypeScript SDK
+# `@audren-xyz/sdk` — Audren TypeScript SDK
 
-Unified TypeScript ESM SDK for **Audren** (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`), requiring **Node `>= 22`** (CI pins **`pnpm 10`**) and verified byte-for-byte against [`spec/test-vectors.json`](../../spec/test-vectors.json) and real sBPFv3 `audren.so` in LiteSVM CI.
+Unified TypeScript ESM SDK for **Audren** (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`), published on npm under [`@audren-xyz/sdk`](https://www.npmjs.com/package/@audren-xyz/sdk), requiring **Node `>= 22`** (CI pins **`pnpm 10`**), and verified byte-for-byte against [`spec/test-vectors.json`](../../spec/test-vectors.json) and real sBPFv3 `audren.so` in LiteSVM CI.
 
-For maintainer & WASM rebuild rules, see [`AGENTS.md`](AGENTS.md).
+For maintainer, npm publishing, and WASM rebuild rules, see [`AGENTS.md`](AGENTS.md).
 
 ## Package Entrypoints (`package.json` `exports`)
 
-- **`@audren/sdk`** (`.`): Zero-WASM core for Node.js, Browsers, and Cloudflare Workers — pure-TS Circom BN254 Poseidon, BIP-350 Bech32m `aud1...` stealth addresses (rejecting non-canonical `spend_pk`, whitespace, and low-order X25519 `view_pk` points), RFC 8439 ChaCha20-Poly1305 versioned `106 B` SoA memos (`34 B` header/AAD + `72 B` ciphertext containing `56 B` plaintext with `14 B` encrypted `paymentId` + `16 B` Poly1305 tag, with X25519 low-order rejection), all 12 canonical PDAs (`audren_*`, including `GlobalRootHistory` `audren_roots`), zero-copy account decoders (`decodeGlobalRootHistory` + `selectRootSnapshotForNotes`), zero-indexer `CompactWalletStore` (bidirectional Rust <-> TS JSON compatible) + Rendezvous (HRW) privacy-first ordinary Solana RPC `getMultipleAccounts` scanner (`syncCompactStoreWithRpc`, default `privacyMode: 'strict'`), `finalized`-first / `confirmed`-fallback `fetchGlobalRootHistory` & batched witness reconstruction (`reconstructWitnessesForNotes` for multi-input spends; `reconstructWitness` for single notes), all 9 instruction builders (`InitPool`, `InitLane`, `OpenPage`, `Deposit`, `InitRootHistory`, `Transact`, `ExecViaEscrow` with `extraWritablePubkeys`, `SetPaused`, `UpdatePool`), zero-crank Auto-`OpenPage` planner (`planAutoOpenPages` / `buildAutoOpenPageInstructions`), bump-aware tight CU limit helpers (`CU_LIMIT_*`, `recommendedOpenPageCuLimit`, `recommendedDepositCuLimit`, `recommendedTransactCuLimit`, `recommendedExecViaEscrowCuLimit`, `computeBumpCuMargin`), Token-2022 helpers (`parseToken2022TransferFeeConfig`, `computeToken2022NetAmount`, `inspectToken2022UnsafeSelfPay`), Solana Transaction v1 (`0x81`) compiler, Privacy Relayer client (`AudrenRelayClient`, `AudrenRelayError`, `AUDREN_AUDITED_SWAP_ROUTERS`, `buildSwapInstructions(..., { allowedRouterPrograms })`), and Codama/Anchor IDLs.
-- **`@audren/sdk/prover`** (`./prover`): Exact Rust-compiled WASM BN254 Groth16 prover (`audren_circuits.wasm`, `17,861` R1CS, 4-ary Depth-20 global MASP, `192 B` proof) running natively in Node.js and Browser Web Workers. `AudrenWasmProver.init()` verifies both `CANONICAL_WASM_SHA256` and `CANONICAL_PK_SHA256` by default (`verifyWasmHash: true`, `verifyPkHash: true`), auto-derives sibling `audren_joinsplit.pk` if only `wasmUrl` is passed, and exposes `prover.dispose()` to zeroize WASM linear memory.
-- **Static asset & IDL subpaths:** `@audren/sdk/wasm/audren_circuits.wasm`, `@audren/sdk/wasm/audren_joinsplit.pk`, `@audren/sdk/idl/codama.json`, `@audren/sdk/idl/anchor.json`.
+- **`@audren-xyz/sdk`** (`.`): Zero-WASM, `"sideEffects": false` tree-shakeable core for Node.js, Browsers, and Cloudflare Workers — pure-TS Circom BN254 Poseidon (backed by per-width tree-shakeable `POSEIDON_PARAMS_2..6` constants in `src/poseidon-constants.ts`), BIP-350 Bech32m `aud1...` stealth addresses (rejecting non-canonical `spend_pk`, whitespace, and low-order X25519 `view_pk` points), RFC 8439 ChaCha20-Poly1305 versioned `106 B` SoA memos (`34 B` header/AAD + `72 B` ciphertext containing `56 B` plaintext with `14 B` encrypted `paymentId` + `16 B` Poly1305 tag, with X25519 low-order rejection), all 12 canonical PDAs (`audren_*`, including `GlobalRootHistory` `audren_roots`), zero-copy account decoders (`decodeGlobalRootHistory` + `selectRootSnapshotForNotes`), zero-indexer `CompactWalletStore` (bidirectional Rust <-> TS JSON compatible) + Rendezvous (HRW) privacy-first ordinary Solana RPC `getMultipleAccounts` scanner (`syncCompactStoreWithRpc`, default `privacyMode: 'strict'`), `finalized`-first / `confirmed`-fallback `fetchGlobalRootHistory` & batched witness reconstruction (`reconstructWitnessesForNotes` for multi-input spends; `reconstructWitness` for single notes), all 9 instruction builders (`InitPool`, `InitLane`, `OpenPage`, `Deposit`, `InitRootHistory`, `Transact`, `ExecViaEscrow` with `extraWritablePubkeys`, `SetPaused`, `UpdatePool`), zero-crank Auto-`OpenPage` planner (`planAutoOpenPages` / `buildAutoOpenPageInstructions`), bump-aware tight CU limit helpers (`CU_LIMIT_*`, `recommendedOpenPageCuLimit`, `recommendedDepositCuLimit`, `recommendedTransactCuLimit`, `recommendedExecViaEscrowCuLimit`, `computeBumpCuMargin`), Token-2022 helpers (`parseToken2022TransferFeeConfig`, `computeToken2022NetAmount`, `inspectToken2022UnsafeSelfPay`), Solana Transaction v1 (`0x81`) compiler, and the Audren Gateway v1 (`audren-gateway/v1`) / Relayer client (`AudrenRelayClient`, `AudrenRelayError`, `AudrenGatewayClient`, `AudrenGatewayError`, `AUDREN_DEFAULT_RELAY_URL`, `DEFAULT_DEVNET_RELAY_URL`, `AUDREN_DEFAULT_DEVNET_RELAY_URL`, `AUDREN_AUDITED_SWAP_ROUTERS`, `buildSwapInstructions(..., { allowedRouterPrograms })`, supporting `apiKey` / `bearerToken` / custom `headers`, `targetProgramId`, `innocenceProof`, and HTTP `202 sent_unconfirmed`; legacy `quoteSwap` / `buildSwapInstructions` / `getAggregators` proxy methods are `@deprecated` in favor of direct client-side DEX routing).
+- **`@audren-xyz/sdk/idl`** (`./idl`): Generated `AUDREN_CODAMA_IDL` and `AUDREN_ANCHOR_IDL` TypeScript constants (kept off the root `.` barrel so Cloudflare Workers and edge gateways stay lightweight).
+- **`@audren-xyz/sdk/prover`** (`./prover`): Exact Rust-compiled WASM BN254 Groth16 prover (`audren_circuits.wasm`, `17,861` R1CS, 4-ary Depth-20 global MASP, `192 B` proof) running natively in Node.js and Browser Web Workers. `AudrenWasmProver.init()` verifies both `CANONICAL_WASM_SHA256` and `CANONICAL_PK_SHA256` by default (`verifyWasmHash: true`, `verifyPkHash: true`), auto-derives sibling `audren_joinsplit.pk` if only `wasmUrl` is passed, and exposes `prover.dispose()` to zeroize WASM linear memory.
+- **Static asset & raw JSON IDL subpaths:** `@audren-xyz/sdk/wasm/audren_circuits.wasm`, `@audren-xyz/sdk/wasm/audren_joinsplit.pk`, `@audren-xyz/sdk/idl/codama.json`, `@audren-xyz/sdk/idl/anchor.json`.
 
 > **Safety defaults to know:**
 > - `syncCompactStoreWithRpc` caps per-call scanning at `MAX_SYNC_PAGES_PER_CALL = 4_096` and returns `{ pool, lanes, discoveredNotes, incomplete }` — loop until `incomplete === false` on large catch-ups.
@@ -16,7 +17,29 @@ For maintainer & WASM rebuild rules, see [`AGENTS.md`](AGENTS.md).
 
 ## Install
 
-`@audren/sdk` is not yet published to npm. Build it from the repository (Node `>= 22`, `pnpm 10`) and add it as a local dependency:
+Install from npm (Node `>= 22`):
+
+```bash
+pnpm add @audren-xyz/sdk
+# or: npm install @audren-xyz/sdk
+```
+
+## Upgrading `@audren-xyz/sdk`
+
+### For Application, Wallet & Gateway Operators
+
+```bash
+# Check latest published version on npm
+npm view @audren-xyz/sdk version
+
+# Upgrade to the latest compatible release
+pnpm update @audren-xyz/sdk --latest
+# or: npm install @audren-xyz/sdk@latest
+```
+
+> **Browser WASM & Proving Key pin check:** If a release updates `audren_circuits.wasm` or `audren_joinsplit.pk`, copy the updated files from `node_modules/@audren-xyz/sdk/wasm/` to your static `/wasm/` directory and update any `?v=` cache-busters to match `CANONICAL_WASM_SHA256` / `CANONICAL_PK_SHA256`.
+
+### For Contributors Testing Unreleased Local Changes
 
 ```bash
 git clone https://github.com/audren-xyz/audren
@@ -24,6 +47,8 @@ pnpm --dir audren/packages/sdk install --frozen-lockfile
 pnpm --dir audren/packages/sdk build
 pnpm add file:./audren/packages/sdk
 ```
+
+For full maintainer npm release & downstream lockfile upgrade instructions across `apps/web`, `apps/relay`, `audren-xyz/gateway`, and `audren-xyz/examples`, see [`AGENTS.md`](AGENTS.md#3-publishing--upgrading-audren-xyzsdk-on-npm).
 
 ## Quick Example
 
@@ -37,8 +62,8 @@ import {
   createSolanaRpcBatchFetcher,
   fetchGlobalRootHistory,
   syncCompactStoreWithRpc,
-} from '@audren/sdk';
-import { AudrenWasmProver } from '@audren/sdk/prover';
+} from '@audren-xyz/sdk';
+import { AudrenWasmProver } from '@audren-xyz/sdk/prover';
 
 const seed = crypto.getRandomValues(new Uint8Array(32));
 const keys = deriveKeysFromSeed(seed);

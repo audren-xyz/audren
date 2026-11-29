@@ -750,7 +750,7 @@ def build_audren_anchor(core: dict, codama: dict) -> dict:
         ix_docs = list(ix.get("docs", []))
         if has_raw_tail:
             ix_docs.append(
-                "Wire note (Pinocchio raw framing): trailing `bytes` argument is raw unprefixed bytes on-chain (NOT Borsh u32-length-prefixed); use @audren/sdk or audren-client builders to serialize instruction data."
+                "Wire note (Pinocchio raw framing): trailing `bytes` argument is raw unprefixed bytes on-chain (NOT Borsh u32-length-prefixed); use @audren-xyz/sdk or audren-client builders to serialize instruction data."
             )
         anchor_instructions.append({
             "name": snake(ix["name"]),

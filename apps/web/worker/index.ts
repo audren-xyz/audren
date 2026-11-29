@@ -7,7 +7,9 @@ import {
   CLASSIC_TOKEN_PROGRAM_ID,
   CU_LIMIT_OPEN_PAGE,
   CU_LIMIT_TRANSACT_FULL_EXIT,
+  DEPOSIT_FLAG_NATIVE_SOL,
   EPOCH_RING_LEN,
+  EXEC_FLAG_FEE_ON_OUTPUT,
   MEMO_ENTRY_WIRE_LEN,
   MEMO_NOTES_PER_PAGE,
   MEMO_PAGE_LEN,
@@ -78,9 +80,18 @@ import {
   type AudrenInstruction,
   type V1Instruction,
 } from '../lib/audren-crypto'
+import { getPool0LookupTable } from '../lib/protocol'
 
 interface ServiceBinding {
   fetch(input: Request | URL | string, init?: RequestInit): Promise<Response>
+}
+
+interface R2ObjectBodyLike {
+  text(): Promise<string>
+}
+
+interface R2BucketLike {
+  get(key: string): Promise<R2ObjectBodyLike | null>
 }
 
 interface Env {
@@ -93,6 +104,11 @@ interface Env {
   MAINNET_RPC_URL?: string
   JUPITER_API_URL?: string
   JUPITER_API_KEY?: string
+  SCREENING_ENABLED?: string
+  SCREENING_LIST_URL?: string
+  SCREENING_SIGNING_PUBKEY_HEX?: string
+  SCREENING_MAX_AGE_SEC?: string
+  SCREENING_BUCKET?: R2BucketLike
 }
 
 type Cluster = 'mainnet' | 'devnet'
@@ -231,14 +247,32 @@ function readShortVec(bytes: Uint8Array, start: number): [number, number] {
 
 interface ParsedWireInstruction {
   programId: string
+  /** Raw account indices into the transaction's static + ALT loaded key list. */
+  accountIndices: number[]
+  /** Positional account keys (`null` indicates an unresolved v0 ALT-indexed account prior to lookup resolution). */
+  accountKeys: Array<string | null>
+  hasUnresolvedAltIndices: boolean
   data: Uint8Array
+}
+
+interface ParsedAddressTableLookup {
+  tableAddress: string
+  writableIndexes: number[]
+  readonlyIndexes: number[]
+}
+
+interface ParsedWireTransaction {
+  signers: string[]
+  staticKeys: string[]
+  addressTableLookups: ParsedAddressTableLookup[]
+  instructions: ParsedWireInstruction[]
 }
 
 /**
  * Decode a signed Solana legacy, v0 (`0x80`), or v1 (`0x81`) wire transaction and return
- * the ordered list of top-level instructions (`programId` + raw instruction `data`).
+ * the static signer pubkeys plus the ordered list of top-level instructions.
  */
-function extractTransactionInstructions(wire: Uint8Array): ParsedWireInstruction[] {
+function extractTransactionDetails(wire: Uint8Array): ParsedWireTransaction {
   if (wire.byteLength < 42 || wire.byteLength > 4_096) {
     throw new Error(`Invalid transaction byte length (${wire.byteLength})`)
   }
@@ -300,15 +334,36 @@ function extractTransactionInstructions(wire: Uint8Array): ParsedWireInstruction
       if (off + h.numAccs + h.dataLen > wire.byteLength) {
         throw new Error('Truncated v1 instruction payload')
       }
+      const accountIndices: number[] = []
+      const accountKeys: string[] = []
+      for (let a = 0; a < h.numAccs; a++) {
+        const idx = wire[off + a]!
+        if (idx >= numAddresses) {
+          throw new Error('Invalid v1 instruction account index')
+        }
+        accountIndices.push(idx)
+        accountKeys.push(keys[idx]!)
+      }
       off += h.numAccs
       const data = wire.subarray(off, off + h.dataLen)
       off += h.dataLen
-      instructions.push({ programId: h.programId, data })
+      instructions.push({
+        programId: h.programId,
+        accountIndices,
+        accountKeys,
+        hasUnresolvedAltIndices: false,
+        data,
+      })
     }
     if (off + numReqSigs * 64 !== wire.byteLength) {
       throw new Error('Malformed v1 transaction payload or signature length')
     }
-    return instructions
+    return {
+      signers: keys.slice(0, numReqSigs),
+      staticKeys: keys,
+      addressTableLookups: [],
+      instructions,
+    }
   }
 
   // Solana legacy or v0 (`0x80`) wire transaction: short_vec(sigs) || message
@@ -341,7 +396,7 @@ function extractTransactionInstructions(wire: Uint8Array): ParsedWireInstruction
   off += 3
   const [numStaticKeys, afterKeysLen] = readShortVec(wire, off)
   off = afterKeysLen
-  if (numStaticKeys === 0 || off + numStaticKeys * 32 + 32 > wire.byteLength) {
+  if (numStaticKeys === 0 || numReqSigs > numStaticKeys || off + numStaticKeys * 32 + 32 > wire.byteLength) {
     throw new Error('Truncated transaction static account keys')
   }
   const staticKeys: string[] = []
@@ -365,46 +420,183 @@ function extractTransactionInstructions(wire: Uint8Array): ParsedWireInstruction
     }
     const programId = staticKeys[programIdx]!
     const [accLen, afterAccLen] = readShortVec(wire, off)
+    if (afterAccLen + accLen > wire.byteLength) throw new Error('Truncated instruction account indices')
+    const accountIndices: number[] = []
+    const accountKeys: Array<string | null> = []
+    let hasUnresolvedAltIndices = false
+    for (let a = 0; a < accLen; a++) {
+      const accIdx = wire[afterAccLen + a]!
+      accountIndices.push(accIdx)
+      if (accIdx < numStaticKeys) {
+        accountKeys.push(staticKeys[accIdx]!)
+      } else {
+        accountKeys.push(null)
+        hasUnresolvedAltIndices = true
+      }
+    }
     off = afterAccLen + accLen
-    if (off > wire.byteLength) throw new Error('Truncated instruction account indices')
     const [dataLen, afterDataLen] = readShortVec(wire, off)
     off = afterDataLen + dataLen
     if (off > wire.byteLength) throw new Error('Truncated instruction data')
-    instructions.push({ programId, data: wire.subarray(afterDataLen, off) })
+    instructions.push({
+      programId,
+      accountIndices,
+      accountKeys,
+      hasUnresolvedAltIndices,
+      data: wire.subarray(afterDataLen, off),
+    })
   }
 
+  const addressTableLookups: ParsedAddressTableLookup[] = []
   if (isV0) {
     const [numLookups, afterLookupsLen] = readShortVec(wire, off)
     off = afterLookupsLen
     for (let i = 0; i < numLookups; i++) {
+      if (off + 32 > wire.byteLength) throw new Error('Truncated ALT lookup table address')
+      const tableAddress = base58Encode(wire.subarray(off, off + 32))
       off += 32
-      if (off > wire.byteLength) throw new Error('Truncated ALT lookup table address')
       const [wLen, afterW] = readShortVec(wire, off)
+      if (afterW + wLen > wire.byteLength) throw new Error('Truncated ALT lookup writable indices')
+      const writableIndexes = Array.from(wire.subarray(afterW, afterW + wLen))
       off = afterW + wLen
       const [rLen, afterR] = readShortVec(wire, off)
+      if (afterR + rLen > wire.byteLength) throw new Error('Truncated ALT lookup readonly indices')
+      const readonlyIndexes = Array.from(wire.subarray(afterR, afterR + rLen))
       off = afterR + rLen
-      if (off > wire.byteLength) throw new Error('Truncated ALT lookup indices')
+      addressTableLookups.push({ tableAddress, writableIndexes, readonlyIndexes })
     }
   }
 
   if (off !== wire.byteLength) {
     throw new Error('Unexpected trailing bytes in serialized transaction')
   }
-  return instructions
+  return { signers: staticKeys.slice(0, numReqSigs), staticKeys, addressTableLookups, instructions }
 }
 
-function resolveSafeJupiterBaseUrl(env: Env): string {
-  const raw = env.JUPITER_API_URL?.trim() || 'https://api.jup.ag'
+const SCREENING_SCHEMA = 'audren-gateway-screen-v1'
+const SCREENING_SIGNING_DOMAIN = `${SCREENING_SCHEMA}\n`
+const SCREENING_CACHE_TTL_MS = 300_000
+const SCREENING_MAX_FUTURE_SKEW_SEC = 300
+const SCREENING_MAX_SNAPSHOT_BYTES = 4 * 1024 * 1024
+const SCREENING_TEXT_ENCODER = new TextEncoder()
+
+interface SignedScreeningSnapshot {
+  schema: string
+  version: number
+  updatedAt: number
+  verifiedAt: number
+  sources: string[]
+  addresses: string[]
+  signatureHex: string
+}
+
+let screeningCache: {
+  cacheKey: string
+  blockedSet: ReadonlySet<string>
+  verifiedAt: number
+  expiresAtMs: number
+} | null = null
+
+function parseHexBytesStrict(hex: string, expectedBytes: number): Uint8Array | null {
+  const clean = hex.trim().replace(/^0x/i, '')
+  if (clean.length !== expectedBytes * 2 || !/^[0-9a-fA-F]+$/.test(clean)) return null
+  const out = new Uint8Array(expectedBytes)
+  for (let i = 0; i < expectedBytes; i++) {
+    out[i] = Number.parseInt(clean.slice(i * 2, i * 2 + 2), 16)
+  }
+  return out
+}
+
+function canonicalScreeningSigningBytes(payload: Omit<SignedScreeningSnapshot, 'signatureHex'>): Uint8Array {
+  const canonical = JSON.stringify({
+    addresses: payload.addresses,
+    schema: payload.schema,
+    sources: payload.sources,
+    updatedAt: payload.updatedAt,
+    verifiedAt: payload.verifiedAt,
+    version: payload.version,
+  })
+  return SCREENING_TEXT_ENCODER.encode(`${SCREENING_SIGNING_DOMAIN}${canonical}`)
+}
+
+export function verifySignedScreeningSnapshot(
+  rawJson: string,
+  signingPubkeyHex: string,
+  maxAgeSec: number,
+  nowSec = Math.floor(Date.now() / 1000),
+): { ok: true; blockedSet: ReadonlySet<string>; verifiedAt: number } | { ok: false; reason: string } {
+  if (rawJson.length > SCREENING_MAX_SNAPSHOT_BYTES) {
+    return { ok: false, reason: 'Screening snapshot exceeds byte ceiling' }
+  }
+  const pubkey = parseHexBytesStrict(signingPubkeyHex, 32)
+  if (!pubkey) return { ok: false, reason: 'Invalid SCREENING_SIGNING_PUBKEY_HEX' }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawJson)
+  } catch {
+    return { ok: false, reason: 'Malformed screening JSON' }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, reason: 'Screening payload must be an object' }
+  }
+  const snap = parsed as Partial<SignedScreeningSnapshot>
+  if (snap.schema !== SCREENING_SCHEMA || snap.version !== 1) {
+    return { ok: false, reason: 'Unsupported screening schema or version' }
+  }
+  if (
+    typeof snap.updatedAt !== 'number' ||
+    !Number.isSafeInteger(snap.updatedAt) ||
+    typeof snap.verifiedAt !== 'number' ||
+    !Number.isSafeInteger(snap.verifiedAt)
+  ) {
+    return { ok: false, reason: 'Invalid screening timestamps' }
+  }
+  if (
+    snap.verifiedAt > nowSec + SCREENING_MAX_FUTURE_SKEW_SEC ||
+    nowSec - snap.verifiedAt > maxAgeSec
+  ) {
+    return { ok: false, reason: 'Screening snapshot is stale or future-dated' }
+  }
+  if (
+    !Array.isArray(snap.sources) ||
+    !snap.sources.every((s) => typeof s === 'string') ||
+    !Array.isArray(snap.addresses) ||
+    !snap.addresses.every((a) => isValidPubkeyStr(a))
+  ) {
+    return { ok: false, reason: 'Invalid screening sources or addresses array' }
+  }
+  if (typeof snap.signatureHex !== 'string') {
+    return { ok: false, reason: 'Missing screening signatureHex' }
+  }
+  const sig = parseHexBytesStrict(snap.signatureHex, 64)
+  if (!sig) return { ok: false, reason: 'Invalid Ed25519 signatureHex' }
+  const msg = canonicalScreeningSigningBytes({
+    schema: snap.schema,
+    version: snap.version,
+    updatedAt: snap.updatedAt,
+    verifiedAt: snap.verifiedAt,
+    sources: snap.sources,
+    addresses: snap.addresses,
+  })
+  let validSig = false
+  try {
+    validSig = ed25519.verify(sig, msg, pubkey)
+  } catch {
+    validSig = false
+  }
+  if (!validSig) return { ok: false, reason: 'Screening Ed25519 signature verification failed' }
+  return { ok: true, blockedSet: new Set(snap.addresses), verifiedAt: snap.verifiedAt }
+}
+
+function isSafePublicHttpsUrl(raw: string): boolean {
   let parsed: URL
   try {
     parsed = new URL(raw)
   } catch {
-    throw new Error('Invalid JUPITER_API_URL configuration')
+    return false
   }
-  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
-    throw new Error('JUPITER_API_URL must be an HTTPS URL without credentials')
-  }
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return false
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
   if (
     !host ||
     host === 'localhost' ||
@@ -414,14 +606,143 @@ function resolveSafeJupiterBaseUrl(env: Env): string {
     host.endsWith('.localhost') ||
     host.endsWith('.local') ||
     host.endsWith('.internal') ||
-    /^(0\.|10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host) ||
+    /^(0\.|10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(host) ||
     host.startsWith('::ffff:') ||
+    /^::[0-9a-f]{1,4}:[0-9a-f]{1,4}$/.test(host) ||
     /^0{1,4}(:0{1,4}){0,7}$/.test(host) ||
     /^0{1,4}(:0{1,4}){6}:0{0,3}1$/.test(host) ||
     /^f[cd][0-9a-f]{0,2}:/.test(host) ||
     /^fe[89ab][0-9a-f]?:/.test(host)
   ) {
-    throw new Error('JUPITER_API_URL must point to a public HTTPS host')
+    return false
+  }
+  return true
+}
+
+async function readStreamBoundedUtf8(
+  stream: ReadableStream<Uint8Array> | null,
+  maxBytes: number,
+): Promise<string | null> {
+  if (!stream) return null
+  const reader = stream.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        return null
+      }
+      chunks.push(value)
+    }
+  } catch {
+    return null
+  }
+  const merged = new Uint8Array(total)
+  let off = 0
+  for (const c of chunks) {
+    merged.set(c, off)
+    off += c.byteLength
+  }
+  return new TextDecoder('utf-8', { fatal: true }).decode(merged)
+}
+
+function decodeSplAccountAuthorities(ownerProg: string, bytes: Uint8Array): string[] {
+  if (
+    (ownerProg !== CLASSIC_TOKEN_PROGRAM_ID && ownerProg !== TOKEN_2022_PROGRAM_ID) ||
+    bytes.byteLength < 165
+  ) {
+    return []
+  }
+  const state = bytes[108]
+  if (state !== 1 && state !== 2) return []
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const out = [base58Encode(bytes.subarray(32, 64))]
+  if (dv.getUint32(72, true) === 1) {
+    out.push(base58Encode(bytes.subarray(76, 108)))
+  }
+  if (dv.getUint32(129, true) === 1) {
+    out.push(base58Encode(bytes.subarray(133, 165)))
+  }
+  return out
+}
+
+async function loadDepositScreeningBlockedSet(
+  env: Env,
+): Promise<{ ok: true; blockedSet: ReadonlySet<string> } | { ok: false }> {
+  const listUrl = env.SCREENING_LIST_URL?.trim() ?? ''
+  const pubkeyHex = env.SCREENING_SIGNING_PUBKEY_HEX?.trim() ?? ''
+  const rawMaxAge = Number(env.SCREENING_MAX_AGE_SEC ?? '86400')
+  const maxAgeSec =
+    Number.isFinite(rawMaxAge) && rawMaxAge >= 60 && rawMaxAge <= 7 * 86_400
+      ? Math.trunc(rawMaxAge)
+      : 86_400
+  if (!listUrl || !pubkeyHex) return { ok: false }
+  const nowMs = Date.now()
+  const nowSec = Math.floor(nowMs / 1000)
+  const cacheKey = `${listUrl}|${pubkeyHex}`
+  if (
+    screeningCache &&
+    screeningCache.cacheKey === cacheKey &&
+    screeningCache.expiresAtMs > nowMs &&
+    nowSec - screeningCache.verifiedAt <= maxAgeSec
+  ) {
+    return { ok: true, blockedSet: screeningCache.blockedSet }
+  }
+  let rawText: string | null = null
+  try {
+    if (listUrl.startsWith('r2://')) {
+      const key = listUrl.slice('r2://'.length)
+      if (!key || !env.SCREENING_BUCKET) return { ok: false }
+      const obj = await env.SCREENING_BUCKET.get(key)
+      if (!obj) return { ok: false }
+      if ('size' in obj && typeof obj.size === 'number' && obj.size > SCREENING_MAX_SNAPSHOT_BYTES) {
+        return { ok: false }
+      }
+      rawText =
+        'body' in obj && obj.body instanceof ReadableStream
+          ? await readStreamBoundedUtf8(obj.body as ReadableStream<Uint8Array>, SCREENING_MAX_SNAPSHOT_BYTES)
+          : await obj.text()
+    } else if (isSafePublicHttpsUrl(listUrl)) {
+      const res = await fetch(listUrl, {
+        headers: { accept: 'application/json' },
+        redirect: 'error',
+        signal: AbortSignal.timeout(5_000),
+      })
+      if (!res.ok) return { ok: false }
+      const declared = Number(res.headers.get('content-length') ?? '')
+      if (Number.isFinite(declared) && declared > SCREENING_MAX_SNAPSHOT_BYTES) {
+        return { ok: false }
+      }
+      rawText = res.body
+        ? await readStreamBoundedUtf8(res.body, SCREENING_MAX_SNAPSHOT_BYTES)
+        : await res.text()
+    } else {
+      return { ok: false }
+    }
+  } catch {
+    return { ok: false }
+  }
+  if (!rawText) return { ok: false }
+  const verified = verifySignedScreeningSnapshot(rawText, pubkeyHex, maxAgeSec, nowSec)
+  if (!verified.ok) return { ok: false }
+  screeningCache = {
+    cacheKey,
+    blockedSet: verified.blockedSet,
+    verifiedAt: verified.verifiedAt,
+    expiresAtMs: nowMs + SCREENING_CACHE_TTL_MS,
+  }
+  return { ok: true, blockedSet: verified.blockedSet }
+}
+
+function resolveSafeJupiterBaseUrl(env: Env): string {
+  const raw = env.JUPITER_API_URL?.trim() || 'https://api.jup.ag'
+  if (!isSafePublicHttpsUrl(raw)) {
+    throw new Error('JUPITER_API_URL must point to a public HTTPS host without credentials')
   }
   return raw.replace(/\/+$/, '').replace(/\/swap\/v1$/, '')
 }
@@ -1061,6 +1382,10 @@ function readU32Le(bytes: Uint8Array, offset: number): number {
   return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(offset, true)
 }
 
+function readU64Le(bytes: Uint8Array, offset: number): bigint {
+  return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getBigUint64(offset, true)
+}
+
 function popcountMask(mask: number): number {
   let n = 0
   let v = mask >>> 0
@@ -1200,15 +1525,16 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
       403,
     )
   }
-  let instructions: ParsedWireInstruction[]
+  let parsedTx: ParsedWireTransaction
   try {
-    instructions = extractTransactionInstructions(wire)
+    parsedTx = extractTransactionDetails(wire)
   } catch (err) {
     return jsonResponse(
       { error: err instanceof Error ? err.message : 'Malformed Solana transaction wire payload' },
       400,
     )
   }
+  const { signers, instructions } = parsedTx
   let audrenCount = 0
   let ataCreateIdempotentCount = 0
   for (const ix of instructions) {
@@ -1245,6 +1571,195 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
   }
 
   const cluster = parseCluster(body.cluster)
+
+  // Opt-in Layer 1 signed-snapshot screening on broadcast entrypoints (disabled by default)
+  if (env.SCREENING_ENABLED?.trim().toLowerCase() === 'true') {
+    const loaded = await loadDepositScreeningBlockedSet(env)
+    if (!loaded.ok) {
+      return jsonResponse(
+        { error: 'Screening service unavailable', code: 'SCREENING_UNAVAILABLE' },
+        503,
+      )
+    }
+
+    // Resolve all v0 Address Lookup Table entries so every instruction slot is screened with zero blind spots
+    let fullAccountList: Array<string | null> = [...parsedTx.staticKeys]
+    let hasUnresolvedScreenedSlot = false
+    if (parsedTx.addressTableLookups.length > 0) {
+      const tableEntries = new Map<string, string[]>(Object.entries(getPool0LookupTable(cluster)))
+      const unknownTables = Array.from(
+        new Set(
+          parsedTx.addressTableLookups
+            .map((l) => l.tableAddress)
+            .filter((addr) => !tableEntries.has(addr)),
+        ),
+      )
+      if (unknownTables.length > 0) {
+        try {
+          const altRes = await solanaRpc<{
+            value: Array<{ owner?: string; data?: [string, string] } | null>
+          }>(env, cluster, 'getMultipleAccounts', [
+            unknownTables,
+            { encoding: 'base64', commitment: 'confirmed', dataSlice: { offset: 0, length: 8_248 } },
+          ])
+          for (let i = 0; i < unknownTables.length; i++) {
+            const acc = altRes.value?.[i]
+            if (
+              !acc ||
+              acc.owner !== 'AddressLookupTab1e1111111111111111111111111' ||
+              !acc.data?.[0]
+            ) {
+              continue
+            }
+            const raw = fromBase64(acc.data[0])
+            if (raw.byteLength < 56 || (raw.byteLength - 56) % 32 !== 0) continue
+            const entries: string[] = []
+            for (let off = 56; off + 32 <= raw.byteLength; off += 32) {
+              entries.push(base58Encode(raw.subarray(off, off + 32)))
+            }
+            tableEntries.set(unknownTables[i]!, entries)
+          }
+        } catch {
+          return jsonResponse(
+            { error: 'Screening service unavailable', code: 'SCREENING_UNAVAILABLE' },
+            503,
+          )
+        }
+      }
+      // Solana v0 loaded account order: staticKeys || all writable lookup keys || all readonly lookup keys
+      const writableLoaded: Array<string | null> = []
+      const readonlyLoaded: Array<string | null> = []
+      for (const lookup of parsedTx.addressTableLookups) {
+        const entries = tableEntries.get(lookup.tableAddress)
+        for (const idx of lookup.writableIndexes) {
+          writableLoaded.push(entries && idx < entries.length ? entries[idx]! : null)
+        }
+        for (const idx of lookup.readonlyIndexes) {
+          readonlyLoaded.push(entries && idx < entries.length ? entries[idx]! : null)
+        }
+      }
+      fullAccountList = [...parsedTx.staticKeys, ...writableLoaded, ...readonlyLoaded]
+    }
+
+    const directAddressesToScreen = new Set<string>(signers)
+    const splAccountsToDecode = new Set<string>()
+    const screenSlot = (keys: Array<string | null>, idx: number, decodeSpl = false) => {
+      const addr = idx >= 0 && idx < keys.length ? keys[idx] : null
+      if (addr) {
+        directAddressesToScreen.add(addr)
+        if (decodeSpl) splAccountsToDecode.add(addr)
+      } else {
+        hasUnresolvedScreenedSlot = true
+      }
+    }
+
+    for (const ix of instructions) {
+      const resolvedKeys = ix.accountIndices.map((idx) =>
+        idx < fullAccountList.length ? (fullAccountList[idx] ?? null) : null,
+      )
+      if (ix.programId === ASSOCIATED_TOKEN_PROGRAM_ID) {
+        screenSlot(resolvedKeys, 1, false) // ata
+        screenSlot(resolvedKeys, 2, false) // owner
+        screenSlot(resolvedKeys, 3, false) // mint
+      } else if (ix.programId === AUDREN_PROGRAM_ID) {
+        const tag = ix.data[0]
+        if (tag === TAG_DEPOSIT) {
+          const flags = ix.data[6] ?? 0
+          const isNativeSol = (flags & DEPOSIT_FLAG_NATIVE_SOL) !== 0
+          screenSlot(resolvedKeys, 0, false) // depositor
+          screenSlot(resolvedKeys, 4, false) // mint
+          if (!isNativeSol) {
+            screenSlot(resolvedKeys, 5, true) // sourceAccount (SPL/Token-2022)
+          }
+          const rollCnt = popcountMask(flags & 0x03)
+          for (let k = 14 + rollCnt; k < resolvedKeys.length; k++) {
+            screenSlot(resolvedKeys, k, true) // trailing TransferHook accounts
+          }
+        } else if (tag === TAG_TRANSACT) {
+          const assetMode = ix.data[8] ?? 0
+          if (assetMode === ASSET_MODE_PUBLIC) {
+            const flags = ix.data[9] ?? 0
+            const unwrap = (flags & WITHDRAW_FLAG_UNWRAP_WSOL) !== 0
+            const relayerFee = readU64Le(ix.data, 372)
+            screenSlot(resolvedKeys, 13, false) // mint
+            // Always decode SPL/Token-2022 authorities even on unwrapWsol (SystemProgram::Transfer can pay SOL into a sanctioned owner's SPL account)
+            screenSlot(resolvedKeys, 16, true) // recipient_acc
+            if (relayerFee > 0n) {
+              screenSlot(resolvedKeys, 17, true) // relayer_fee_acc
+            }
+            const hookStart = (unwrap ? 19 : 18) + popcountMask(flags & 0x07)
+            for (let k = hookStart; k < resolvedKeys.length; k++) {
+              screenSlot(resolvedKeys, k, true) // trailing TransferHook accounts
+            }
+          }
+        } else if (tag === TAG_EXEC_VIA_ESCROW) {
+          const flags = ix.data[9] ?? 0
+          const feeOnOutput = (flags & EXEC_FLAG_FEE_ON_OUTPUT) !== 0
+          const relayerFee = readU64Le(ix.data, 380)
+          const hasInFee = relayerFee > 0n && !feeOnOutput
+          const hasOutFee = relayerFee > 0n && feeOnOutput
+          screenSlot(resolvedKeys, 12, false) // routerProg
+          screenSlot(resolvedKeys, 15, false) // mint_in
+          if (hasInFee) {
+            screenSlot(resolvedKeys, 19, true) // input-leg fee_ata
+          }
+          const outLegStart = hasInFee ? 20 : 19
+          screenSlot(resolvedKeys, outLegStart + 1, false) // mint_out
+          if (hasOutFee) {
+            screenSlot(resolvedKeys, outLegStart + 5, true) // output-leg fee_ata
+          }
+          const routerStart = outLegStart + 5 + (hasOutFee ? 1 : 0) + popcountMask(flags & 0x07)
+          for (let k = routerStart; k < resolvedKeys.length; k++) {
+            screenSlot(resolvedKeys, k, true) // all external router accounts
+          }
+        }
+      }
+    }
+
+    if (hasUnresolvedScreenedSlot || splAccountsToDecode.size > 64) {
+      return jsonResponse(
+        { error: 'Request denied by operator policy', code: 'POLICY_DENIED' },
+        403,
+      )
+    }
+    for (const addr of directAddressesToScreen) {
+      if (loaded.blockedSet.has(addr)) {
+        return jsonResponse(
+          { error: 'Request denied by operator policy', code: 'POLICY_DENIED' },
+          403,
+        )
+      }
+    }
+    if (splAccountsToDecode.size > 0) {
+      try {
+        const probeAddrs = Array.from(splAccountsToDecode)
+        const splRes = await solanaRpc<{
+          value: Array<{ owner?: string; data?: [string, string] } | null>
+        }>(env, cluster, 'getMultipleAccounts', [
+          probeAddrs,
+          { encoding: 'base64', commitment: 'confirmed', dataSlice: { offset: 0, length: 165 } },
+        ])
+        for (const acc of splRes.value ?? []) {
+          if (!acc?.owner || !acc.data?.[0]) continue
+          const decodedAuths = decodeSplAccountAuthorities(acc.owner, fromBase64(acc.data[0]))
+          for (const authAddr of decodedAuths) {
+            if (loaded.blockedSet.has(authAddr)) {
+              return jsonResponse(
+                { error: 'Request denied by operator policy', code: 'POLICY_DENIED' },
+                403,
+              )
+            }
+          }
+        }
+      } catch {
+        return jsonResponse(
+          { error: 'Screening service unavailable', code: 'SCREENING_UNAVAILABLE' },
+          503,
+        )
+      }
+    }
+  }
+
   const signature = await solanaRpc<string>(env, cluster, 'sendTransaction', [
     body.transactionB64,
     { encoding: 'base64', preflightCommitment: 'confirmed', maxRetries: 3 },
@@ -1328,7 +1843,11 @@ async function fetchJupiterTokens(env: Env, pathAndQuery: string): Promise<Jupit
     'x-api-key': apiKey,
   }
   try {
-    const res = await fetch(`${base}/tokens/v2/${pathAndQuery}`, { headers })
+    const res = await fetch(`${base}/tokens/v2/${pathAndQuery}`, {
+      headers,
+      redirect: 'error',
+      signal: AbortSignal.timeout(5_000),
+    })
     if (!res.ok) return []
     const data = (await res.json()) as unknown
     return Array.isArray(data) ? (data as JupiterTokenV2[]) : []
@@ -1446,6 +1965,8 @@ async function handleJupiterQuote(request: Request, env: Env): Promise<Response>
 
   let quoteAmount = body.amount
   let inputTransferFeeBps = 0
+  let outputTransferFeeBps: number | null = null
+  let outputTransferFeeMax: string | null = null
   let inputDecimals: number | null = body.inputMint === WSOL_MINT ? 9 : null
   let inputTokenProgram: string | null = body.inputMint === WSOL_MINT ? CLASSIC_TOKEN_PROGRAM_ID : null
   let outputDecimals: number | null = body.outputMint === WSOL_MINT ? 9 : null
@@ -1466,7 +1987,7 @@ async function handleJupiterQuote(request: Request, env: Env): Promise<Response>
           'getMultipleAccounts',
           [mintsToFetch, { encoding: 'base64', commitment: 'confirmed' }],
         ),
-        needInputFeeCheck
+        needInputFeeCheck || needOutputMeta
           ? solanaRpc<{ epoch: number }>(env, cluster, 'getEpochInfo', [{ commitment: 'confirmed' }])
           : Promise.resolve(null),
       ])
@@ -1502,6 +2023,13 @@ async function handleJupiterQuote(request: Request, env: Env): Promise<Response>
           if (isInitializedSplMint(outAcc.owner, outBytes)) {
             outputDecimals = outBytes[44]!
             outputTokenProgram = outAcc.owner
+            if (outAcc.owner === TOKEN_2022_PROGRAM_ID && epochInfo) {
+              const outFee = parseToken2022TransferFeeConfig(outBytes, epochInfo.epoch)
+              if (outFee && outFee.bps > 0n) {
+                outputTransferFeeBps = Number(outFee.bps)
+                outputTransferFeeMax = outFee.maxFee.toString()
+              }
+            }
           }
         }
       }
@@ -1514,6 +2042,12 @@ async function handleJupiterQuote(request: Request, env: Env): Promise<Response>
             ...(inputTokenProgram ? { 'x-audren-input-token-program': inputTokenProgram } : {}),
             ...(outputDecimals !== null ? { 'x-audren-output-decimals': String(outputDecimals) } : {}),
             ...(outputTokenProgram ? { 'x-audren-output-token-program': outputTokenProgram } : {}),
+            ...(outputTransferFeeBps !== null
+              ? { 'x-audren-output-transfer-fee-bps': String(outputTransferFeeBps) }
+              : {}),
+            ...(outputTransferFeeMax !== null
+              ? { 'x-audren-output-transfer-fee-max': outputTransferFeeMax }
+              : {}),
           },
         )
       }
@@ -1557,7 +2091,11 @@ async function handleJupiterQuote(request: Request, env: Env): Promise<Response>
     accept: 'application/json',
     'x-api-key': apiKey,
   }
-  const res = await fetch(`${base}/swap/v1/quote?${qs.toString()}`, { headers })
+  const res = await fetch(`${base}/swap/v1/quote?${qs.toString()}`, {
+    headers,
+    redirect: 'error',
+    signal: AbortSignal.timeout(8_000),
+  })
   const data = await res.json().catch(() => ({ error: `Jupiter HTTP ${res.status}` }))
   return jsonResponse(data, res.status, {
     'x-audren-net-input-amount': quoteAmount,
@@ -1566,6 +2104,12 @@ async function handleJupiterQuote(request: Request, env: Env): Promise<Response>
     ...(inputTokenProgram ? { 'x-audren-input-token-program': inputTokenProgram } : {}),
     ...(outputDecimals !== null ? { 'x-audren-output-decimals': String(outputDecimals) } : {}),
     ...(outputTokenProgram ? { 'x-audren-output-token-program': outputTokenProgram } : {}),
+    ...(outputTransferFeeBps !== null
+      ? { 'x-audren-output-transfer-fee-bps': String(outputTransferFeeBps) }
+      : {}),
+    ...(outputTransferFeeMax !== null
+      ? { 'x-audren-output-transfer-fee-max': outputTransferFeeMax }
+      : {}),
   })
 }
 
@@ -1632,6 +2176,8 @@ async function handleJupiterSwapInstructions(request: Request, env: Env): Promis
   const res = await fetch(`${base}/swap/v1/swap-instructions`, {
     method: 'POST',
     headers,
+    redirect: 'error',
+    signal: AbortSignal.timeout(10_000),
     body: JSON.stringify({
       quoteResponse: body.quoteResponse,
       userPublicKey: escrowPda,
@@ -1657,30 +2203,61 @@ async function handleJupiterSwapInstructions(request: Request, env: Env): Promis
       ? jup.computeUnitLimit
       : undefined
 
-  // Resolve Address Lookup Tables for Direct Self-Pay v0 transaction compression
+  // Resolve Address Lookup Tables AND check initialization of the 4 canonical vault/escrow ATAs
+  // in a single batched RPC call so both Direct Self-Pay and Gateway v1 relayed swaps have exact
+  // missingAtas without needing a DEX swap proxy in the Gateway.
   const altAddresses = (jup.addressLookupTableAddresses ?? [])
     .filter((a): a is string => isValidPubkeyStr(a))
     .slice(0, 8)
+  const requiredAtaCandidates: Array<{
+    label: string
+    ata: string
+    owner: string
+    mint: string
+    tokenProgram: string
+  }> = [
+    { label: 'vaultInAta', ata: vaultInAta, owner: vaultAuth, mint: body.inputMint, tokenProgram: tpIn },
+    { label: 'vaultOutAta', ata: vaultOutAta, owner: vaultAuth, mint: body.outputMint, tokenProgram: tpOut },
+    { label: 'escrowInAta', ata: escrowInAta, owner: escrowPda, mint: body.inputMint, tokenProgram: tpIn },
+    { label: 'escrowOutAta', ata: escrowOutAta, owner: escrowPda, mint: body.outputMint, tokenProgram: tpOut },
+  ]
+  const uniqueAtaCandidates = requiredAtaCandidates.filter(
+    (entry, idx, arr) => arr.findIndex((other) => other.ata === entry.ata) === idx,
+  )
   const lookupTables: Record<string, string[]> = {}
-  if (altAddresses.length > 0) {
-    try {
-      const altRes = await solanaRpc<{
-        value: Array<{ data: [string, string] } | null>
-      }>(env, cluster, 'getMultipleAccounts', [altAddresses, { encoding: 'base64', commitment: 'confirmed' }])
-      altAddresses.forEach((altAddr, idx) => {
-        const raw = altRes.value[idx]?.data?.[0]
-        if (!raw) return
-        const bytes = fromBase64(raw)
-        if (bytes.byteLength < 56) return
-        const addrs: string[] = []
-        for (let off = 56; off + 32 <= bytes.byteLength; off += 32) {
-          addrs.push(base58Encode(bytes.subarray(off, off + 32)))
-        }
-        if (addrs.length > 0) lookupTables[altAddr] = addrs
-      })
-    } catch {
-      // Proceed without resolved ALTs if RPC lookup fails
-    }
+  const missingAtas: Array<{
+    label: string
+    ata: string
+    owner: string
+    mint: string
+    tokenProgram: string
+  }> = []
+  const ALT_PROGRAM_ID = 'AddressLookupTab1e1111111111111111111111111'
+  try {
+    const batchAddrs = [...uniqueAtaCandidates.map((c) => c.ata), ...altAddresses]
+    const batchRes = await solanaRpc<{
+      value: Array<{ owner?: string; data: [string, string] } | null>
+    }>(env, cluster, 'getMultipleAccounts', [batchAddrs, { encoding: 'base64', commitment: 'confirmed' }])
+    uniqueAtaCandidates.forEach((cand, idx) => {
+      const acc = batchRes.value[idx]
+      const isInitializedAta = Boolean(acc && acc.owner === cand.tokenProgram && acc.data?.[0])
+      if (!isInitializedAta) {
+        missingAtas.push(cand)
+      }
+    })
+    altAddresses.forEach((altAddr, idx) => {
+      const acc = batchRes.value[uniqueAtaCandidates.length + idx]
+      if (!acc || acc.owner !== ALT_PROGRAM_ID || !acc.data?.[0]) return
+      const bytes = fromBase64(acc.data[0])
+      if (bytes.byteLength < 56) return
+      const addrs: string[] = []
+      for (let off = 56; off + 32 <= bytes.byteLength; off += 32) {
+        addrs.push(base58Encode(bytes.subarray(off, off + 32)))
+      }
+      if (addrs.length > 0) lookupTables[altAddr] = addrs
+    })
+  } catch {
+    // Proceed without resolved ALTs / ATA presence if RPC lookup fails
   }
 
   return jsonResponse({
@@ -1691,6 +2268,9 @@ async function handleJupiterSwapInstructions(request: Request, env: Env): Promis
     escrowOutAta,
     vaultInAta,
     vaultOutAta,
+    tokenProgramIn: tpIn,
+    tokenProgramOut: tpOut,
+    missingAtas,
     swapInstruction: jup.swapInstruction,
     addressLookupTableAddresses: jup.addressLookupTableAddresses ?? [],
     lookupTables,

@@ -1,7 +1,7 @@
 import type { AggregatorId, Cluster } from './types'
 import type { RelayGuard } from './policy/guard-do'
-import type { FullViewingKey } from '@audren/sdk'
-import { formatAudrenAddress } from '@audren/sdk'
+import type { FullViewingKey } from '@audren-xyz/sdk'
+import { formatAudrenAddress } from '@audren-xyz/sdk'
 
 export interface Env {
   RELAY_GUARD: DurableObjectNamespace<RelayGuard>

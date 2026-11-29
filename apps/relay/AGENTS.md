@@ -1,10 +1,12 @@
 # `apps/relay` — Agent & Operations Rules
 
+> **Transition Status:** `apps/relay` is the legacy multi-cluster v1.3.0 relayer kept intact in `audren` during live production cutover. New Gateway v1 (`audren-gateway/v1`) features, operator compliance/commercial hooks, signed OFAC screening, and the 24-check conformance suite live in the standalone **[`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)** repository. Keep `apps/relay` passing `idl/verify-idl.py` and CI until cutover completes.
+
 Read the root [`AGENTS.md`](../../AGENTS.md) first. On-chain wire layouts and instruction tags are owned by `crates/audren-core/` and `program/`.
 
 ## 1. Prerequisites & Architectural Boundaries
 
-- **Build `@audren/sdk` first:** `apps/relay` depends on `"@audren/sdk": "file:../../packages/sdk"` (gitignored `./dist/`). On fresh clones or after editing `packages/sdk`, ALWAYS run `pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk build` before `pnpm --dir apps/relay install`. CI pins Node `22+` and **`pnpm 10`** (use `CI=1 npx --yes pnpm@10 ...` when updating lockfiles on pnpm 11 hosts).
+- **Published `@audren-xyz/sdk` dependency:** `apps/relay` consumes the published `"@audren-xyz/sdk": "^1.3.0"` package from npm. After publishing a new `@audren-xyz/sdk` version (see [`packages/sdk/AGENTS.md`](../../packages/sdk/AGENTS.md#3-publishing--upgrading-audren-xyzsdk-on-npm)), upgrade via `CI=1 npx --yes pnpm@10 --dir apps/relay update @audren-xyz/sdk --latest`. CI pins Node `22+` and **`pnpm 10`**.
 - **Standalone, relayer-agnostic service:** `apps/relay` runs as an independent Cloudflare Worker (`v1.3.0`) decoupled from `apps/web`. Any web client, mobile wallet, or backend SDK can target a hosted instance or self-host via `wrangler.jsonc` implementing `/health`, `/`, `/v1/info`, `/v1/aggregators`, `/v1/stats`, `/v1/fee-quote`, `/v1/swap/quote`, `/v1/swap/instructions`, `/v1/relay/submit`, and `/v1/admin/refill`.
 - **Zero-trust Audren v1.3.0 instruction firewall (`src/policy/firewall.ts`):**
   - Permit **only** Audren `Tag 5` (`Transact`, `380 B` fixed header — private transfer or public SPL/Token-2022/WSOL-unwrap withdraw, plus 1..=4 batched parallel `2 -> 1` private `Transact` merges capped at `<= 2` outputs/ix) and `Tag 6` (`ExecViaEscrow`, `560 B` fixed header — SPL/Token-2022 atomic DeFi CPI with optional `EXEC_FLAG_FEE_ON_OUTPUT`) targeting `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3` on Pool #0 (`audren_pool`, up to `96` instruction accounts matching Pinocchio while Solana v1 enforces `<= 64` unique accounts), enforcing `vk_id === 0`, valid dual-ring root bounds (`rootRingKind = 0` `< 128`, `rootRingKind = 1` `< 89`), canonical `GlobalRootHistory` (`audren_roots`, `249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7`) at `accounts[2]` with `isWritable: false` on full exits (`outputMask === 0`) and `isWritable: true` on non-zero outputs & `ExecViaEscrow`, trailing `Transact` accounts restricted strictly to Token-2022 non-unwrap public withdrawals, canonical ATAs, protocol-enforced on-chain `relayerFee > 0` for `ExecViaEscrow` self-pay credit, and `SELF_PAY_FEE_MINTS` + `parseMintSafetyInfo` (rejecting Token-2022 `Pausable`, `DefaultAccountState=Frozen`, `ScaledUiAmount`, `PermanentDelegate`, `NonTransferable`, active/mutable `TransferHook`, mutable `TransferFeeConfig` or `> 500 bps`, and untrusted `FreezeAuthority` outside `USDC`/`USDT`/`EURC`), plus strictly allowlisted zero-signer `preInstructions` immediately preceding single `Tag 6`.
@@ -67,10 +69,7 @@ Read the root [`AGENTS.md`](../../AGENTS.md) first. On-chain wire layouts and in
 Run from `audren/` repo root:
 
 ```bash
-# Build @audren/sdk first on fresh clones:
-pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk build
-
-# Install, typecheck, 79-test suite & Wrangler dry-run:
+# Install (pulls published @audren-xyz/sdk from npm — no local SDK pre-build required), typecheck, 80-test suite & Wrangler dry-run:
 pnpm --dir apps/relay install --frozen-lockfile
 pnpm --dir apps/relay typecheck && pnpm --dir apps/relay test
 pnpm --dir apps/relay exec wrangler deploy --dry-run --outdir /tmp/wrangler-relay-dry && rm -rf /tmp/wrangler-relay-dry

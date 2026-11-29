@@ -1,4 +1,4 @@
-import { computeToken2022NetAmount, type Token2022TransferFee } from '@audren/sdk'
+import { computeToken2022NetAmount, type Token2022TransferFee } from '@audren-xyz/sdk'
 import type { Env, RelayPolicyConfig } from '../env'
 import { TOKEN_2022_PROGRAM_ID_STR, WSOL_MINT_STR } from '../solana/codec'
 import type { LiveRentSchedule } from '../solana/rpc'

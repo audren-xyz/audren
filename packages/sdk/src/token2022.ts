@@ -1,7 +1,7 @@
 /**
  * SPL Token-2022 mint extension parsers and fee-on-transfer net amount helpers.
  *
- * Shared canonical implementation used by `@audren/sdk`, `apps/relay`, and `apps/web`
+ * Shared canonical implementation used by `@audren-xyz/sdk`, `apps/relay`, and `apps/web`
  * so wallets and relayers never drift on Token-2022 TLV offsets or epoch-aware fee selection.
  */
 

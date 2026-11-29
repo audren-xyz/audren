@@ -90,7 +90,7 @@ import {
   encryptNoteMemo,
   exportFullViewingKey,
   frToBeBytes,
-} from '@audren/sdk'
+} from '@audren-xyz/sdk'
 import {
   DEFAULT_ALLOWED_PRE_IX_PROGRAMS,
   DEFAULT_AUDITED_SWAP_ROUTER_PROGRAMS,

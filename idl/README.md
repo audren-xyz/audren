@@ -18,10 +18,10 @@ Running `python3 idl/generate-idl.py` deterministically updates all of the follo
 - `idl/security.json` (`version` and `source_release` synced to `program/Cargo.toml`)
 
 ```ts
-import { AUDREN_CODAMA_IDL, AUDREN_ANCHOR_IDL } from "@audren/sdk";
+import { AUDREN_CODAMA_IDL, AUDREN_ANCHOR_IDL } from "@audren-xyz/sdk/idl";
 ```
 
-> **Direct IDL vs. Prover/Raw Framing Scope:** `Deposit` (`Tag 3`), `OpenPage` (`Tag 2`), and pool/lane admin instructions are directly callable from the published IDLs alone. Shielded spends (`Tag 5 Transact`) and atomic DeFi CPIs (`Tag 6 ExecViaEscrow`) additionally require local BN254 Groth16 proof generation (`audren_joinsplit.pk`) and raw (un-length-prefixed) binary trailing framing plus conditional rollover/token/router accounts defined in [`program/src/lib.rs`](../program/src/lib.rs) and [`crates/client/src/instructions.rs`](../crates/client/src/instructions.rs) (with tags/flags/domains in [`crates/audren-core/src/instruction.rs`](../crates/audren-core/src/instruction.rs)) and implemented in the optional open-source SDK builders (`audren-client`, `@audren/sdk`, Swift, Kotlin). Anchor's default Borsh serializer prefixes `bytes` fields with a `u32` length, which the on-chain program rejects on `Transact`, `ExecViaEscrow`, and `UpdatePool`.
+> **Direct IDL vs. Prover/Raw Framing Scope:** `Deposit` (`Tag 3`), `OpenPage` (`Tag 2`), and pool/lane admin instructions are directly callable from the published IDLs alone. Shielded spends (`Tag 5 Transact`) and atomic DeFi CPIs (`Tag 6 ExecViaEscrow`) additionally require local BN254 Groth16 proof generation (`audren_joinsplit.pk`) and raw (un-length-prefixed) binary trailing framing plus conditional rollover/token/router accounts defined in [`program/src/lib.rs`](../program/src/lib.rs) and [`crates/client/src/instructions.rs`](../crates/client/src/instructions.rs) (with tags/flags/domains in [`crates/audren-core/src/instruction.rs`](../crates/audren-core/src/instruction.rs)) and implemented in the optional open-source SDK builders (`audren-client`, `@audren-xyz/sdk`, Swift, Kotlin). Anchor's default Borsh serializer prefixes `bytes` fields with a `u32` length, which the on-chain program rejects on `Transact`, `ExecViaEscrow`, and `UpdatePool`.
 
 ## Regenerating & Running the 18-Category Zero-Drift Verifier
 

@@ -41,10 +41,8 @@ jobs:
       - name: Install web E2E dependencies
         run: |
           set -euo pipefail
-          pnpm --dir packages/sdk install --frozen-lockfile
-          pnpm --dir packages/sdk build
           pnpm --dir apps/web install --frozen-lockfile
-      - name: Verify live audren.xyz API, 9 UI routes, security.txt & WASM SHA-256 parity
+      - name: Verify live audren.xyz API, 10 UI routes, security.txt & WASM SHA-256 parity
         env:
           BASE_URL: https://audren.xyz
         run: |

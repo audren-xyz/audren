@@ -106,7 +106,7 @@ import {
   type FullViewingKey,
   type RootEntry,
   type RootSnapshotChoice,
-} from '@audren/sdk'
+} from '@audren-xyz/sdk'
 import { TRUSTED_FREEZE_AUTHORITY_MINTS } from '../env'
 import {
   SYSTEM_PROGRAM_ID,

@@ -7,7 +7,7 @@
 - [ ] `program/` (on-chain sBPFv3 program)
 - [ ] `crates/audren-core/`, `crates/audren-circuits/`, `crates/client/`, or `crates/audren-ffi/`
 - [ ] `ceremony/`, `idl/` (Codama / Anchor IDLs or `security.json`), or `spec/test-vectors.json`
-- [ ] `packages/sdk/` (`@audren/sdk`), `packages/swift/`, or `packages/kotlin/`
+- [ ] `packages/sdk/` (`@audren-xyz/sdk`), `packages/swift/`, or `packages/kotlin/`
 - [ ] `apps/relay/` (Privacy Relayer)
 - [ ] `apps/web/` (Web App & Docs)
 - [ ] `docs/` or `scripts/`

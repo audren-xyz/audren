@@ -15,7 +15,7 @@ body:
         - program/ (Solana sBPFv3 program)
         - crates/client or crates/audren-core (Rust)
         - crates/audren-ffi (UniFFI native bridge)
-        - packages/sdk (@audren/sdk TypeScript)
+        - packages/sdk (@audren-xyz/sdk TypeScript)
         - packages/swift (AudrenSDK iOS/macOS)
         - packages/kotlin (xyz.audren.sdk Android/JVM)
         - apps/relay (Privacy Relayer)

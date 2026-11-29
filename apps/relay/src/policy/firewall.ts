@@ -1,4 +1,4 @@
-import type { FullViewingKey } from '@audren/sdk'
+import type { FullViewingKey } from '@audren-xyz/sdk'
 import { DEFAULT_SELF_PAY_FEE_MINTS } from '../env'
 import {
   ASSET_MODE_PRIVATE,

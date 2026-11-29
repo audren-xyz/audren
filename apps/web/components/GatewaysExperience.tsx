@@ -1,0 +1,1079 @@
+'use client'
+
+import { useMemo, useState } from 'react'
+import Link from 'next/link'
+import { useRouter } from 'next/navigation'
+import { ArrowLeft, ArrowRight, ArrowUpRight, Check, Copy, Download } from 'lucide-react'
+import { SiteHeader } from '@/components/SiteHeader'
+import { SiteFooter } from '@/components/SiteFooter'
+import { AUDREN } from '@/lib/protocol'
+import shell from '@/components/SubpageShell.module.css'
+import styles from '@/components/GatewaysExperience.module.css'
+
+type FeeModel = 'free' | 'onchain' | 'offchain' | 'hybrid'
+type AuthMode = 'none' | 'apikey' | 'jwt' | 'either'
+type HookTab = 'onRequest' | 'onQuoteFee' | 'onBeforeBroadcast' | 'onAfterSubmit'
+
+const COUNTRY_PRESETS: ReadonlyArray<{ code: string; label: string }> = [
+  { code: 'CU', label: 'CU (Cuba)' },
+  { code: 'IR', label: 'IR (Iran)' },
+  { code: 'KP', label: 'KP (North Korea)' },
+  { code: 'SY', label: 'SY (Syria)' },
+  { code: 'RU', label: 'RU (Russia)' },
+  { code: 'BY', label: 'BY (Belarus)' },
+]
+
+const US_STATE_PRESETS: ReadonlyArray<{ code: string; label: string }> = [
+  { code: 'NY', label: 'NY (New York)' },
+  { code: 'TX', label: 'TX (Texas)' },
+]
+
+const HOOK_EXAMPLES: Record<HookTab, { title: string; file: string; summary: string; code: string }> = {
+  onRequest: {
+    title: 'onRequest: GeoIP, API Keys, JWT/KYC & x402',
+    file: 'cloudflare/src/hooks/examples/x402-micropayment.ts',
+    summary:
+      'Runs before any RPC call or simulation. Enforce regional access rules, API key or JWT/KYC claims, per-caller rate limits, or HTTP 402 micropayments.',
+    code: `import type { GatewayHooks } from '../../types';
+
+export const hooks: GatewayHooks = {
+  async onRequest(ctx) {
+    // Example: require a verified JWT claim or x402 payment header
+    if (ctx.route === 'submit' && !ctx.callerId) {
+      return {
+        allow: false,
+        status: 402,
+        code: 'PAYMENT_REQUIRED',
+        error: 'Attach PAYMENT-SIGNATURE or API key to submit',
+        headers: { 'payment-required': 'x402-usdc-v1' },
+      };
+    }
+    return { allow: true };
+  },
+};`,
+  },
+  onQuoteFee: {
+    title: 'onQuoteFee: Custom Swap Bps, Flat Tolls & Partner Discounts',
+    file: 'cloudflare/src/hooks/examples/tiered-toll.ts',
+    summary:
+      'Customize fee quotes per caller tier, token mint, or target DeFi program. Charge convenience bps on swaps, flat tolls on transfers, or waive fees on your partner router.',
+    code: `import type { GatewayHooks } from '../../types';
+
+const PARTNER_ROUTER = 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4';
+
+export const hooks: GatewayHooks = {
+  async onQuoteFee(ctx, draft) {
+    if (draft.billingMode !== 'self_paying') return draft;
+    // 0 bps on a partner router (keeps underlying flat/cost floor); custom toll otherwise
+    if (ctx.op === 'exec_escrow' && ctx.targetProgramId === PARTNER_ROUTER) {
+      return { ...draft, feeBps: 0, requiredNetUnits: draft.minFlatFeeUnits };
+    }
+    return {
+      ...draft,
+      requiredNetUnits: draft.requiredNetUnits + 100_000n,
+    };
+  },
+};`,
+  },
+  onBeforeBroadcast: {
+    title: 'onBeforeBroadcast: OFAC Screening, KYC Caps & Proof-of-Innocence',
+    file: 'cloudflare/src/hooks/examples/poi-verifier.ts',
+    summary:
+      'Runs after slot-pinned simulation with all decoded public recipients, token account owners, and router targets. Core enforces opaque 403 POLICY_DENIED on every policy denial.',
+    code: `import type { GatewayHooks } from '../../types';
+
+export const hooks: GatewayHooks = {
+  async onBeforeBroadcast(ctx, tx) {
+    // tx.involvedAddresses contains decoded SPL/Token-2022 owners,
+    // delegates, closeAuthorities, recipients, and router accounts.
+    if (tx.tag === 'transact_public' && !tx.innocenceProof) {
+      return { allow: false, status: 403, code: 'POLICY_DENIED' };
+    }
+    return { allow: true };
+  },
+};`,
+  },
+  onAfterSubmit: {
+    title: 'onAfterSubmit: Zero-PII Billing, SIEM & R2 Audit Archival',
+    file: 'cloudflare/src/hooks/audit.ts',
+    summary:
+      'Executes asynchronously inside ctx.waitUntil() after the HTTP response is returned, adding zero latency to user confirmations. Never emits raw IPs or nullifier hashes.',
+    code: `import type { GatewayHooks } from '../types';
+
+export const hooks: GatewayHooks = {
+  async onAfterSubmit(ctx, outcome) {
+    // Meter callerId credits or archive zero-PII compliance receipts to R2 / SIEM
+    await fetch(ctx.env.AUDIT_WEBHOOK_URL!, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        requestId: ctx.requestId,
+        callerId: ctx.callerId,
+        op: outcome.op,
+        status: outcome.status,
+        signature: outcome.signature,
+        feeMint: outcome.feeMint,
+        feePaidUnits: outcome.feePaidUnits,
+      }),
+    });
+  },
+};`,
+  },
+}
+
+function isValidTestGatewayUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw.trim())
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) return false
+    if (parsed.protocol === 'https:') return true
+    if (
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+    ) {
+      return true
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
+export function GatewaysExperience() {
+  const router = useRouter()
+
+  const [workerName, setWorkerName] = useState('my-audren-gateway')
+  const [cluster, setCluster] = useState<'mainnet' | 'devnet'>('mainnet')
+  const [programId, setProgramId] = useState<string>(AUDREN.programId)
+  const [allowedPools, setAllowedPools] = useState('0')
+
+  const [feeModel, setFeeModel] = useState<FeeModel>('hybrid')
+  const [feeOwnerPubkey, setFeeOwnerPubkey] = useState('')
+  const [swapWithdrawBps, setSwapWithdrawBps] = useState('25')
+  const [maxFeeBps, setMaxFeeBps] = useState('450')
+  const [costMultiplierBps, setCostMultiplierBps] = useState('11500')
+  const [wsolMinLamports, setWsolMinLamports] = useState('2000000')
+  const [usdcMinUnits, setUsdcMinUnits] = useState('250000')
+  const [flatTollLamports, setFlatTollLamports] = useState('0')
+  const [enablePriceFeed, setEnablePriceFeed] = useState(false)
+  const [allowOnboardingSubsidy, setAllowOnboardingSubsidy] = useState(true)
+
+  const [blockedCountries, setBlockedCountries] = useState<string[]>(['CU', 'IR', 'KP', 'SY'])
+  const [blockedUsStates, setBlockedUsStates] = useState<string[]>([])
+  const [enableScreening, setEnableScreening] = useState(true)
+  const [authMode, setAuthMode] = useState<AuthMode>('none')
+  const [authRequired, setAuthRequired] = useState(false)
+  const [jwtKycClaim, setJwtKycClaim] = useState(false)
+
+  const [useSendRpc, setUseSendRpc] = useState(true)
+  const [allowedTargets, setAllowedTargets] = useState('')
+  const [enableR2Audit, setEnableR2Audit] = useState(false)
+  const [enableRefillCron, setEnableRefillCron] = useState(true)
+  const [enableLookaheadCron, setEnableLookaheadCron] = useState(false)
+
+  const [activeOutputTab, setActiveOutputTab] = useState<'wrangler' | 'commands'>('wrangler')
+  const [activeHookTab, setActiveHookTab] = useState<HookTab>('onRequest')
+  const [copiedId, setCopiedId] = useState<string | null>(null)
+  const [testGatewayUrl, setTestGatewayUrl] = useState('')
+  const [testGatewayError, setTestGatewayError] = useState<string | null>(null)
+
+  const toggleItem = (list: string[], code: string, setter: (next: string[]) => void) => {
+    setter(list.includes(code) ? list.filter((c) => c !== code) : [...list, code])
+  }
+
+  const sanitizedWorkerName =
+    workerName
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9-]/g, '-')
+      .replace(/^-+|-+$/g, '') || 'my-audren-gateway'
+
+  const generatedWrangler = useMemo(() => {
+    const bpsNum = Math.max(0, Math.min(2000, Number.parseInt(swapWithdrawBps || '0', 10) || 0))
+    const maxBpsNum = Math.max(50, Math.min(5000, Number.parseInt(maxFeeBps || '450', 10) || 450))
+    const multNum = Math.max(10000, Math.min(50000, Number.parseInt(costMultiplierBps || '11500', 10) || 11500))
+    const wsolMin = /^\d+$/.test(wsolMinLamports.trim()) ? wsolMinLamports.trim() : '2000000'
+    const usdcMin = /^\d+$/.test(usdcMinUnits.trim()) ? usdcMinUnits.trim() : '250000'
+    const flatToll = /^\d+$/.test(flatTollLamports.trim()) ? flatTollLamports.trim() : '0'
+
+    const usdcMint =
+      cluster === 'devnet'
+        ? '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU'
+        : 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+
+    const feeSchedule =
+      feeModel === 'onchain' || feeModel === 'hybrid'
+        ? {
+            So11111111111111111111111111111111111111112: {
+              minFeeBaseUnits: wsolMin,
+              flatTollBaseUnits: flatToll,
+              bps: bpsNum,
+              maxFeeBps: maxBpsNum,
+              costMultiplierBps: multNum,
+              ops: {
+                transfer: { minFeeBaseUnits: wsolMin, bps: 0 },
+                withdraw: { minFeeBaseUnits: wsolMin, bps: bpsNum },
+                exec_escrow: { minFeeBaseUnits: wsolMin, bps: bpsNum },
+              },
+            },
+            [usdcMint]: {
+              minFeeBaseUnits: usdcMin,
+              flatTollBaseUnits: '0',
+              bps: bpsNum,
+              maxFeeBps: maxBpsNum,
+              costMultiplierBps: multNum,
+              perMissingAtaBaseUnits: '300000',
+              ops: {
+                transfer: { minFeeBaseUnits: usdcMin, bps: 0 },
+              },
+            },
+          }
+        : {}
+
+    const effectiveAuthMode =
+      feeModel === 'offchain' && authMode === 'none' ? 'apikey' : authMode
+    const effectiveAuthRequired =
+      feeModel === 'offchain' ? true : effectiveAuthMode === 'none' ? false : authRequired
+    const effectiveEnablePriceFeed =
+      (feeModel === 'onchain' || feeModel === 'hybrid') && enablePriceFeed
+
+    const vars: Record<string, string> = {
+      CLUSTER: cluster,
+      ENVIRONMENT: 'production',
+      PROGRAM_ID: programId.trim() || AUDREN.programId,
+      ALLOWED_POOL_IDS: allowedPools.trim() || '0',
+      FEE_MODEL: feeModel,
+      FEE_OWNER_PUBKEY: feeOwnerPubkey.trim(),
+      FEE_SCHEDULE_JSON: JSON.stringify(feeSchedule),
+      SELF_PAY_MARGIN_BPS: String(multNum),
+      PRICE_FEED_URL: effectiveEnablePriceFeed ? 'https://api.jup.ag/price/v3' : '',
+      ALLOW_PUBLIC_ONBOARDING_SUBSIDY:
+        feeModel === 'hybrid' && allowOnboardingSubsidy ? 'true' : 'false',
+      MAX_DAILY_SPONSORED_SOL: cluster === 'devnet' ? '1.0' : '0.05',
+      BLOCKED_COUNTRIES: blockedCountries.join(','),
+      BLOCKED_US_STATES: blockedUsStates.join(','),
+      GEO_FAIL_CLOSED: 'true',
+      SCREENING_ENABLED: enableScreening ? 'true' : 'false',
+      SCREENING_LIST_URL: enableScreening ? 'r2://screening-v1.json' : '',
+      SCREENING_SIGNING_PUBKEY_HEX: enableScreening ? '<YOUR_ED25519_SIGNING_PUBKEY_HEX>' : '',
+      SCREENING_MAX_AGE_SEC: '43200',
+      AUTH_MODE: effectiveAuthMode,
+      AUTH_REQUIRED: effectiveAuthRequired ? 'true' : 'false',
+      ...(effectiveAuthMode === 'jwt' || effectiveAuthMode === 'either'
+        ? {
+            JWT_JWKS_URL: 'https://<your-idp>/.well-known/jwks.json',
+            JWT_ISSUER: 'https://<your-idp>',
+            JWT_AUDIENCE: sanitizedWorkerName,
+            ...(jwtKycClaim ? { JWT_REQUIRED_CLAIMS_JSON: JSON.stringify({ kyc_verified: true }) } : {}),
+          }
+        : {}),
+      ALLOWED_TARGET_PROGRAMS: allowedTargets.trim(),
+      CORS_ORIGINS: '*',
+      ENABLE_REFILL_CRON: enableRefillCron ? 'true' : 'false',
+      ENABLE_OPEN_PAGE_LOOKAHEAD_CRON: enableLookaheadCron ? 'true' : 'false',
+    }
+
+    const r2Buckets: Array<{ binding: string; bucket_name: string }> = []
+    if (enableScreening) {
+      r2Buckets.push({ binding: 'SCREENING_BUCKET', bucket_name: `${sanitizedWorkerName}-screening` })
+    }
+    if (enableR2Audit) {
+      r2Buckets.push({ binding: 'AUDIT_BUCKET', bucket_name: `${sanitizedWorkerName}-audit` })
+    }
+
+    const cfg: Record<string, unknown> = {
+      name: sanitizedWorkerName,
+      main: './src/index.ts',
+      compatibility_date: '2026-11-01',
+      workers_dev: true,
+      observability: { enabled: false },
+      triggers: { crons: ['*/2 * * * *'] },
+      durable_objects: {
+        bindings: [{ name: 'RELAY_GUARD', class_name: 'RelayGuard' }],
+      },
+      migrations: [{ tag: 'v1', new_sqlite_classes: ['RelayGuard'] }],
+      ...(r2Buckets.length > 0 ? { r2_buckets: r2Buckets } : {}),
+      vars,
+    }
+
+    return `// Generated zero-secret Cloudflare Worker config for Audren Gateway v1.\n// Set RPC_URL, RELAYER_SECRETS_JSON, and optional secrets via \`wrangler secret put\`.\n${JSON.stringify(cfg, null, 2)}\n`
+  }, [
+    sanitizedWorkerName,
+    cluster,
+    programId,
+    allowedPools,
+    feeModel,
+    feeOwnerPubkey,
+    swapWithdrawBps,
+    maxFeeBps,
+    costMultiplierBps,
+    wsolMinLamports,
+    usdcMinUnits,
+    flatTollLamports,
+    enablePriceFeed,
+    allowOnboardingSubsidy,
+    blockedCountries,
+    blockedUsStates,
+    enableScreening,
+    authMode,
+    authRequired,
+    jwtKycClaim,
+    allowedTargets,
+    enableR2Audit,
+    enableRefillCron,
+    enableLookaheadCron,
+  ])
+
+  const generatedCommands = useMemo(() => {
+    const lines = [
+      '# 1. Clone the standalone Audren Gateway reference repository',
+      'git clone https://github.com/audren-xyz/gateway.git',
+      'cd gateway/cloudflare && pnpm install',
+      '',
+      '# 2. Generate a dedicated hot fee-payer keypair and fund it with ~0.25 SOL',
+      'solana-keygen new --no-bip39-passphrase -o ./gateway-payer.json',
+      'KEY_B64=$(node -e "const a=JSON.parse(require(\'fs\').readFileSync(\'./gateway-payer.json\',\'utf8\')); console.log(Buffer.from(a).toString(\'base64\'))")',
+      'printf \'["%s"]\\n\' "$KEY_B64" | npx wrangler secret put RELAYER_SECRETS_JSON',
+      'npx wrangler secret put RPC_URL',
+    ]
+    if (useSendRpc) {
+      lines.push('# Optional staked SWQoS / Jito / Sender landing endpoint')
+      lines.push('npx wrangler secret put SEND_RPC_URL')
+    }
+    if (feeModel === 'onchain' || feeModel === 'hybrid') {
+      lines.push('# Optional read-only FullViewingKey for Mode 1 shielded cm2 transfer fees')
+      lines.push('npx wrangler secret put RELAYER_FVK_JSON')
+    }
+    const effectiveEnablePriceFeed =
+      (feeModel === 'onchain' || feeModel === 'hybrid') && enablePriceFeed
+    if (effectiveEnablePriceFeed) {
+      lines.push('npx wrangler secret put PRICE_FEED_API_KEY')
+    }
+    const effectiveAuthMode = feeModel === 'offchain' && authMode === 'none' ? 'apikey' : authMode
+    const effectiveAuthRequired =
+      feeModel === 'offchain' ? true : effectiveAuthMode === 'none' ? false : authRequired
+    if (effectiveAuthMode === 'apikey' || effectiveAuthMode === 'either') {
+      lines.push('npx wrangler secret put API_KEYS_JSON')
+    }
+    if (enableScreening) {
+      lines.push('')
+      lines.push('# 3. Create screening R2 bucket, generate an Ed25519 signing key, and publish signed OFAC snapshot')
+      lines.push(`npx wrangler r2 bucket create ${sanitizedWorkerName}-screening`)
+      lines.push('cd ../tools/screening-publisher && pnpm install')
+      lines.push('pnpm publish:snapshot -- --generate-key  # paste signingPubkeyHex into SCREENING_SIGNING_PUBKEY_HEX')
+      lines.push('SCREENING_SIGNING_KEY_HEX=<YOUR_64_HEX_SEED> pnpm publish:snapshot -- --out /tmp/screening-v1.json')
+      lines.push('cd ../../cloudflare')
+      lines.push(`npx wrangler r2 object put ${sanitizedWorkerName}-screening/screening-v1.json --file /tmp/screening-v1.json --content-type application/json --remote`)
+    }
+    if (enableR2Audit) {
+      lines.push(`npx wrangler r2 bucket create ${sanitizedWorkerName}-audit`)
+    }
+    lines.push('')
+    lines.push('# Deploy and verify against the 24-check Gateway v1 conformance suite')
+    lines.push('npx wrangler deploy')
+    const conformanceAuthArg = effectiveAuthRequired
+      ? effectiveAuthMode === 'jwt'
+        ? ' --bearer <YOUR_JWT>'
+        : ' --api-key <YOUR_API_KEY>'
+      : ''
+    lines.push(
+      `npx @audren-xyz/gateway-conformance --url https://${sanitizedWorkerName}.<your-subdomain>.workers.dev --cluster ${cluster}${conformanceAuthArg}`,
+    )
+    return lines.join('\n')
+  }, [
+    useSendRpc,
+    feeModel,
+    enablePriceFeed,
+    authMode,
+    authRequired,
+    enableScreening,
+    enableR2Audit,
+    sanitizedWorkerName,
+    cluster,
+  ])
+
+  const copyText = (id: string, text: string) => {
+    void navigator.clipboard.writeText(text)
+    setCopiedId(id)
+    setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 1600)
+  }
+
+  const downloadWrangler = () => {
+    const blob = new Blob([generatedWrangler], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = 'wrangler.jsonc'
+    a.click()
+    URL.revokeObjectURL(url)
+  }
+
+  const handleOpenInVault = () => {
+    const trimmed = testGatewayUrl.trim()
+    if (!isValidTestGatewayUrl(trimmed)) {
+      setTestGatewayError('Enter a valid https:// or http://localhost gateway URL (no query or hash)')
+      return
+    }
+    setTestGatewayError(null)
+    router.push(`/demo/?gateway=${encodeURIComponent(trimmed)}&cluster=${cluster}`)
+  }
+
+  const currentHook = HOOK_EXAMPLES[activeHookTab]
+
+  return (
+    <div className={`page-shell ${shell.page}`}>
+      <SiteHeader current="gateways" />
+
+      <main>
+        {/* HERO */}
+        <section className={`container ${shell.hero}`}>
+          <Link href="/" className={shell.backLink}>
+            <ArrowLeft size={13} /> audren.xyz
+          </Link>
+          <div className={shell.heroSingle}>
+            <h1>Run an Audren Gateway on your own rules, or transact with none.</h1>
+            <p className={shell.heroLead}>
+              On Solana, every transaction needs a fee payer to fund base transaction fees,
+              priority fees, and account rent. An Audren Gateway acts strictly as that third-party
+              fee payer and transaction signer while your spending keys stay on your device.
+              Gateways are 100% optional, non-custodial, and open for any operator to deploy.
+            </p>
+          </div>
+
+          <div className={shell.heroMetaStrip}>
+            <div className={shell.heroMetaCell}>
+              <span>Protocol spec</span>
+              <span className="mono">audren-gateway/v1</span>
+            </div>
+            <div className={shell.heroMetaCell}>
+              <span>Required HTTP endpoints</span>
+              <span>3 core + 1 optional quote</span>
+            </div>
+            <div className={shell.heroMetaCell}>
+              <span>Background cranks</span>
+              <span>Zero (inline GlobalRootHistory)</span>
+            </div>
+            <div className={shell.heroMetaCell}>
+              <span>Reference repository</span>
+              <a href={AUDREN.githubGateway} target="_blank" rel="noreferrer">
+                audren-xyz/gateway <ArrowUpRight size={13} />
+              </a>
+            </div>
+          </div>
+        </section>
+
+        {/* SECTION 1: THREE PERMISSIONLESS SUBMISSION MODES */}
+        <section className={`container ${shell.section}`} id="modes">
+          <div className={shell.sectionIntro}>
+            <div>
+              <h2>Three permissionless ways to submit. Zero gateway lock-in.</h2>
+            </div>
+            <p>
+              Audren updates GlobalRootHistory inline inside every transaction and auto-opens pages
+              permissionlessly. No user or wallet is ever forced to route through a hosted gateway.
+            </p>
+          </div>
+
+          <div className={shell.ledger3}>
+            <article className={shell.ledgerCell}>
+              <span className={styles.modeTag}>Mode A · No gateway</span>
+              <h3>Direct self-pay wallet</h3>
+              <p className={shell.cellLead}>
+                Sign and submit directly from your connected public wallet using Solana v0 with
+                Pool #0 lookup tables or Transaction v1.
+              </p>
+              <ul className={shell.dashList}>
+                <li>Zero third-party gateway and zero operator markup</li>
+                <li>Pays standard Solana transaction fees, priority fees, and rent directly</li>
+                <li>Trade-off: your connected public wallet appears on-chain as accounts[0]</li>
+              </ul>
+            </article>
+
+            <article className={shell.ledgerCell}>
+              <span className={styles.modeTag}>Mode B · No gateway</span>
+              <h3>One-time burner wallet</h3>
+              <p className={shell.cellLead}>
+                Withdraw a tiny SOL float from inside Audren (WITHDRAW_FLAG_UNWRAP_WSOL) into a
+                fresh disposable wallet or session keypair to pay your own fees.
+              </p>
+              <ul className={shell.dashList}>
+                <li>Separates your main public wallet from on-chain fee payment with zero gateway</li>
+                <li>Zero third-party IP or timing exposure outside your own RPC provider</li>
+                <li>Trade-off: user manages a small local SOL float for fees and rent</li>
+              </ul>
+            </article>
+
+            <article className={`${shell.ledgerCell} ${shell.ledgerCellHighlight}`}>
+              <span className={styles.modeTag}>Mode C · User-chosen operator</span>
+              <h3>Any Audren Gateway</h3>
+              <p className={shell.cellLead}>
+                An operator acts as sole transaction signer (accounts[0]), delivering zero-SOL
+                confirmations in 4,096 B Solana Transaction v1 with auto-OpenPage.
+              </p>
+              <ul className={shell.dashList}>
+                <li>Hides who funded transaction fees, priority fees, and rent on-chain</li>
+                <li>Compensated via on-chain bps/tolls (Mode 1/2/3), API subscriptions, or sponsorship</li>
+                <li>Pick the hosted reference, an RPC provider, a wallet gateway, or your own</li>
+              </ul>
+            </article>
+          </div>
+        </section>
+
+        {/* SECTION 2: INTERACTIVE POLICY BUILDER */}
+        <section className={shell.sectionAlt} id="builder">
+          <div className="container">
+            <div className={shell.sectionIntro}>
+              <div>
+                <h2>Configure and deploy your own Gateway.</h2>
+              </div>
+              <p>
+                Every policy toggle below runs 100% locally in your browser. All compliance and
+                monetization hooks ship disabled by default in the open-source template so you
+                choose only the rules your users and jurisdiction require.
+              </p>
+            </div>
+
+            <div className={styles.builderGrid}>
+              {/* LEFT: CONTROLS */}
+              <div className={styles.panel}>
+                <div className={styles.group}>
+                  <h3 className={styles.groupTitle}>1. Network and pool scope</h3>
+                  <div className={styles.fieldGrid}>
+                    <label className={styles.field}>
+                      <span className={styles.fieldLabel}>Worker name</span>
+                      <input
+                        className={`${styles.input} mono`}
+                        value={workerName}
+                        onChange={(e) => setWorkerName(e.target.value)}
+                      />
+                    </label>
+                    <label className={styles.field}>
+                      <span className={styles.fieldLabel}>Solana cluster (single-cluster)</span>
+                      <select
+                        className={styles.select}
+                        value={cluster}
+                        onChange={(e) => setCluster(e.target.value as 'mainnet' | 'devnet')}
+                      >
+                        <option value="mainnet">mainnet</option>
+                        <option value="devnet">devnet</option>
+                      </select>
+                    </label>
+                    <label className={`${styles.field} ${styles.fieldFull}`}>
+                      <span className={styles.fieldLabel}>Audren Program ID (Pool #0 or isolated Layer 3)</span>
+                      <input
+                        className={`${styles.input} mono`}
+                        value={programId}
+                        onChange={(e) => setProgramId(e.target.value)}
+                      />
+                    </label>
+                    <label className={styles.field}>
+                      <span className={styles.fieldLabel}>Allowed Pool IDs</span>
+                      <input
+                        className={`${styles.input} mono`}
+                        value={allowedPools}
+                        onChange={(e) => setAllowedPools(e.target.value)}
+                        placeholder="0"
+                      />
+                    </label>
+                    <label className={styles.field}>
+                      <span className={styles.fieldLabel}>Cold Fee Owner Pubkey (optional)</span>
+                      <input
+                        className={`${styles.input} mono`}
+                        value={feeOwnerPubkey}
+                        onChange={(e) => setFeeOwnerPubkey(e.target.value)}
+                        placeholder="Defaults to hot fee payer"
+                      />
+                    </label>
+                  </div>
+                </div>
+
+                <div className={styles.group}>
+                  <h3 className={styles.groupTitle}>2. Monetization and fee schedule</h3>
+                  <div className={styles.fieldGrid}>
+                    <label className={`${styles.field} ${styles.fieldFull}`}>
+                      <span className={styles.fieldLabel}>Commercial fee model</span>
+                      <select
+                        className={styles.select}
+                        value={feeModel}
+                        onChange={(e) => setFeeModel(e.target.value as FeeModel)}
+                      >
+                        <option value="free">free (sponsored / Devnet / personal self-host)</option>
+                        <option value="onchain">onchain (pure self-pay tolls and swap bps)</option>
+                        <option value="offchain">offchain (API key / JWT subscription billing)</option>
+                        <option value="hybrid">hybrid (on-chain tolls + partner keys + bounded onboarding)</option>
+                      </select>
+                    </label>
+                    {(feeModel === 'onchain' || feeModel === 'hybrid') && (
+                      <>
+                        <label className={styles.field}>
+                          <span className={styles.fieldLabel}>Swap / Withdraw bps (e.g. 25 = 0.25%)</span>
+                          <input
+                            className={`${styles.input} mono`}
+                            value={swapWithdrawBps}
+                            onChange={(e) => setSwapWithdrawBps(e.target.value)}
+                          />
+                        </label>
+                        <label className={styles.field}>
+                          <span className={styles.fieldLabel}>Max fee cap bps</span>
+                          <input
+                            className={`${styles.input} mono`}
+                            value={maxFeeBps}
+                            onChange={(e) => setMaxFeeBps(e.target.value)}
+                          />
+                        </label>
+                        <label className={styles.field}>
+                          <span className={styles.fieldLabel}>WSOL costMultiplierBps (&gt;= 10000)</span>
+                          <input
+                            className={`${styles.input} mono`}
+                            value={costMultiplierBps}
+                            onChange={(e) => setCostMultiplierBps(e.target.value)}
+                          />
+                        </label>
+                        <label className={styles.field}>
+                          <span className={styles.fieldLabel}>Flat operator toll (lamports)</span>
+                          <input
+                            className={`${styles.input} mono`}
+                            value={flatTollLamports}
+                            onChange={(e) => setFlatTollLamports(e.target.value)}
+                          />
+                        </label>
+                        <label className={styles.field}>
+                          <span className={styles.fieldLabel}>WSOL floor (lamports)</span>
+                          <input
+                            className={`${styles.input} mono`}
+                            value={wsolMinLamports}
+                            onChange={(e) => setWsolMinLamports(e.target.value)}
+                          />
+                        </label>
+                        <label className={styles.field}>
+                          <span className={styles.fieldLabel}>USDC floor (base units)</span>
+                          <input
+                            className={`${styles.input} mono`}
+                            value={usdcMinUnits}
+                            onChange={(e) => setUsdcMinUnits(e.target.value)}
+                          />
+                        </label>
+                        <label className={`${styles.checkRow} ${styles.fieldFull}`}>
+                          <input
+                            type="checkbox"
+                            checked={enablePriceFeed}
+                            onChange={(e) => setEnablePriceFeed(e.target.checked)}
+                          />
+                          <span>Enable opt-in live USD price feed (Mode B multi-mint floor pricing)</span>
+                        </label>
+                      </>
+                    )}
+                    {feeModel === 'hybrid' && (
+                      <label className={`${styles.checkRow} ${styles.fieldFull}`}>
+                        <input
+                          type="checkbox"
+                          checked={allowOnboardingSubsidy}
+                          onChange={(e) => setAllowOnboardingSubsidy(e.target.checked)}
+                        />
+                        <span>Sponsor bounded single private transfers for public onboarding</span>
+                      </label>
+                    )}
+                  </div>
+                </div>
+
+                <div className={styles.group}>
+                  <h3 className={styles.groupTitle}>3. Compliance, access control and execution</h3>
+                  <div className={styles.fieldGrid}>
+                    <div className={`${styles.field} ${styles.fieldFull}`}>
+                      <span className={styles.fieldLabel}>Blocked ISO countries (geo.ts)</span>
+                      <div className={styles.chipRow}>
+                        {COUNTRY_PRESETS.map((c) => {
+                          const active = blockedCountries.includes(c.code)
+                          return (
+                            <button
+                              key={c.code}
+                              type="button"
+                              className={`${styles.chipBtn} ${active ? styles.chipBtnActive : ''}`}
+                              onClick={() => toggleItem(blockedCountries, c.code, setBlockedCountries)}
+                            >
+                              {c.label}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    </div>
+
+                    <div className={`${styles.field} ${styles.fieldFull}`}>
+                      <span className={styles.fieldLabel}>Blocked US states (optional)</span>
+                      <div className={styles.chipRow}>
+                        {US_STATE_PRESETS.map((s) => {
+                          const active = blockedUsStates.includes(s.code)
+                          return (
+                            <button
+                              key={s.code}
+                              type="button"
+                              className={`${styles.chipBtn} ${active ? styles.chipBtnActive : ''}`}
+                              onClick={() => toggleItem(blockedUsStates, s.code, setBlockedUsStates)}
+                            >
+                              {s.label}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    </div>
+
+                    <label className={`${styles.checkRow} ${styles.fieldFull}`}>
+                      <input
+                        type="checkbox"
+                        checked={enableScreening}
+                        onChange={(e) => setEnableScreening(e.target.checked)}
+                      />
+                      <span>
+                        Enable signed OFAC SDN / multi-feed address screening (screen.ts + R2 snapshot)
+                      </span>
+                    </label>
+
+                    <label className={styles.field}>
+                      <span className={styles.fieldLabel}>Authentication mode</span>
+                      <select
+                        className={styles.select}
+                        value={feeModel === 'offchain' && authMode === 'none' ? 'apikey' : authMode}
+                        onChange={(e) => {
+                          const next = e.target.value as AuthMode
+                          setAuthMode(next)
+                          if (next === 'none') setAuthRequired(false)
+                        }}
+                      >
+                        <option value="none" disabled={feeModel === 'offchain'}>
+                          none (public)
+                        </option>
+                        <option value="apikey">apikey (x-api-key)</option>
+                        <option value="jwt">jwt (Bearer JWKS)</option>
+                        <option value="either">either (API key or JWT)</option>
+                      </select>
+                    </label>
+
+                    <label className={styles.field}>
+                      <span className={styles.fieldLabel}>Allowed Tag 6 target programs</span>
+                      <input
+                        className={`${styles.input} mono`}
+                        value={allowedTargets}
+                        onChange={(e) => setAllowedTargets(e.target.value)}
+                        placeholder="Empty = permissionless"
+                      />
+                    </label>
+
+                    {(feeModel === 'offchain' ||
+                      authMode === 'apikey' ||
+                      authMode === 'jwt' ||
+                      authMode === 'either') && (
+                      <label className={`${styles.checkRow} ${styles.fieldFull}`}>
+                        <input
+                          type="checkbox"
+                          checked={authRequired || feeModel === 'offchain'}
+                          disabled={feeModel === 'offchain'}
+                          onChange={(e) => setAuthRequired(e.target.checked)}
+                        />
+                        <span>Require authentication on /v1/relay/submit and /v1/fee-quote</span>
+                      </label>
+                    )}
+
+                    {(authMode === 'jwt' || authMode === 'either') && (
+                      <label className={`${styles.checkRow} ${styles.fieldFull}`}>
+                        <input
+                          type="checkbox"
+                          checked={jwtKycClaim}
+                          onChange={(e) => setJwtKycClaim(e.target.checked)}
+                        />
+                        <span>Require JWT claim kyc_verified: true (zero-code KYC gating)</span>
+                      </label>
+                    )}
+
+                    <label className={`${styles.checkRow} ${styles.fieldFull}`}>
+                      <input
+                        type="checkbox"
+                        checked={useSendRpc}
+                        onChange={(e) => setUseSendRpc(e.target.checked)}
+                      />
+                      <span>Use dedicated SEND_RPC_URL for SWQoS / Jito / Sender landing</span>
+                    </label>
+
+                    <label className={styles.checkRow}>
+                      <input
+                        type="checkbox"
+                        checked={enableR2Audit}
+                        onChange={(e) => setEnableR2Audit(e.target.checked)}
+                      />
+                      <span>Zero-PII R2 audit logs</span>
+                    </label>
+
+                    <label className={styles.checkRow}>
+                      <input
+                        type="checkbox"
+                        checked={enableRefillCron}
+                        onChange={(e) => setEnableRefillCron(e.target.checked)}
+                      />
+                      <span>WSOL auto-unwrap refill</span>
+                    </label>
+
+                    <label className={`${styles.checkRow} ${styles.fieldFull}`}>
+                      <input
+                        type="checkbox"
+                        checked={enableLookaheadCron}
+                        onChange={(e) => setEnableLookaheadCron(e.target.checked)}
+                      />
+                      <span>Optional warm-path OpenPage pre-opener cron at 90% page occupancy</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              {/* RIGHT: LIVE GENERATED OUTPUT + 1-CLICK DEPLOY + TEST IN VAULT */}
+              <div>
+                <div className={styles.panelDark}>
+                  <div className={styles.outputHead}>
+                    <div className={styles.outputActions}>
+                      <button
+                        type="button"
+                        className={styles.darkBtn}
+                        onClick={() => setActiveOutputTab('wrangler')}
+                        aria-pressed={activeOutputTab === 'wrangler'}
+                      >
+                        wrangler.jsonc
+                      </button>
+                      <button
+                        type="button"
+                        className={styles.darkBtn}
+                        onClick={() => setActiveOutputTab('commands')}
+                        aria-pressed={activeOutputTab === 'commands'}
+                      >
+                        CLI setup &amp; verify
+                      </button>
+                    </div>
+                    <div className={styles.outputActions}>
+                      <button
+                        type="button"
+                        className={styles.darkBtn}
+                        onClick={() =>
+                          copyText(
+                            activeOutputTab,
+                            activeOutputTab === 'wrangler' ? generatedWrangler : generatedCommands,
+                          )
+                        }
+                      >
+                        {copiedId === activeOutputTab ? <Check size={12} /> : <Copy size={12} />}
+                        {copiedId === activeOutputTab ? 'Copied' : 'Copy'}
+                      </button>
+                      {activeOutputTab === 'wrangler' && (
+                        <button type="button" className={styles.darkBtn} onClick={downloadWrangler}>
+                          <Download size={12} /> Download
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <pre className={styles.codeBox}>
+                    <code>{activeOutputTab === 'wrangler' ? generatedWrangler : generatedCommands}</code>
+                  </pre>
+                </div>
+
+                <div className={styles.deployCard}>
+                  <h3>Deploy to Cloudflare Workers in a few clicks</h3>
+                  <p>
+                    Forks the standalone cloudflare/ directory into your own GitHub and Cloudflare
+                    account with the SQLite RelayGuard Durable Object pre-wired. Add your RPC_URL
+                    and RELAYER_SECRETS_JSON secrets, paste the generated wrangler.jsonc vars, and
+                    you are live.
+                  </p>
+                  <div className={styles.deployActions}>
+                    <a
+                      href={AUDREN.cloudflareDeployGatewayUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className={styles.primaryBtn}
+                    >
+                      Deploy to Cloudflare Workers <ArrowUpRight size={15} />
+                    </a>
+                    <a
+                      href={AUDREN.githubGateway}
+                      target="_blank"
+                      rel="noreferrer"
+                      className={styles.secondaryLink}
+                    >
+                      Inspect reference source <ArrowUpRight size={13} />
+                    </a>
+                  </div>
+                </div>
+
+                <div className={styles.vaultTestBox}>
+                  <span className={styles.fieldLabel}>Test your Gateway in the Web Vault</span>
+                  <span className={styles.fieldHint}>
+                    Opens /demo/ with your custom Gateway URL pre-filled in &ldquo;Use your own
+                    gateway&rdquo;. Supports https:// or http://localhost endpoints.
+                  </span>
+                  <div className={styles.vaultTestRow}>
+                    <input
+                      type="url"
+                      className={`${styles.input} mono`}
+                      value={testGatewayUrl}
+                      onChange={(e) => {
+                        setTestGatewayUrl(e.target.value)
+                        setTestGatewayError(null)
+                      }}
+                      placeholder={`https://${sanitizedWorkerName}.example.workers.dev`}
+                      aria-label="Your deployed Audren Gateway URL"
+                    />
+                    <button type="button" className={styles.primaryBtn} onClick={handleOpenInVault}>
+                      Test in Web Vault <ArrowRight size={14} />
+                    </button>
+                  </div>
+                  {testGatewayError && <p className={styles.errorNote}>{testGatewayError}</p>}
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* SECTION 3: 4-HOOK MIDDLEWARE SHOWCASE */}
+        <section className={`container ${shell.section}`} id="hooks">
+          <div className={shell.sectionIntro}>
+            <div>
+              <h2>Four typed hooks. Fifteen non-overridable firewall invariants.</h2>
+            </div>
+            <p>
+              Core enforces transaction wire validity, PDA bindings, calibrated Compute Unit caps,
+              slot-pinned simulation, and anti-oracle opaque denials. Your hooks own commercial and
+              compliance policy cleanly on top.
+            </p>
+          </div>
+
+          <div className={shell.tabBar} role="tablist" aria-label="Gateway middleware hooks">
+            {(['onRequest', 'onQuoteFee', 'onBeforeBroadcast', 'onAfterSubmit'] as const).map(
+              (hookKey) => (
+                <button
+                  key={hookKey}
+                  type="button"
+                  role="tab"
+                  aria-selected={activeHookTab === hookKey}
+                  className={`${shell.tabBtn} ${activeHookTab === hookKey ? shell.tabBtnActive : ''}`}
+                  onClick={() => setActiveHookTab(hookKey)}
+                >
+                  <span className="mono">{hookKey}</span>
+                </button>
+              ),
+            )}
+          </div>
+
+          <div className={styles.panelDark}>
+            <div className={styles.outputHead}>
+              <div>
+                <div className={styles.outputTitle}>{currentHook.title}</div>
+                <div className="mono" style={{ fontSize: '12px', color: '#a5a298', marginTop: '4px' }}>
+                  {currentHook.file}
+                </div>
+              </div>
+              <button
+                type="button"
+                className={styles.darkBtn}
+                onClick={() => copyText('hook', currentHook.code)}
+              >
+                {copiedId === 'hook' ? <Check size={12} /> : <Copy size={12} />}
+                {copiedId === 'hook' ? 'Copied' : 'Copy'}
+              </button>
+            </div>
+            <p style={{ margin: '0 0 12px', fontSize: '14px', lineHeight: 1.55, color: '#d6d2c7' }}>
+              {currentHook.summary}
+            </p>
+            <pre className={styles.codeBox}>
+              <code>{currentHook.code}</code>
+            </pre>
+          </div>
+        </section>
+
+        {/* SECTION 4: BUILD IN ANY LANGUAGE */}
+        <section className={shell.sectionAlt} id="spec">
+          <div className="container">
+            <div className={shell.sectionIntro}>
+              <div>
+                <h2>Implement in Cloudflare Workers, Rust, Go, Node.js, or Bun.</h2>
+              </div>
+              <p>
+                Cloudflare Workers is the fast reference template, not a lock-in. Any HTTP service
+                implementing the 3 required Gateway v1 endpoints and passing all 24 conformance
+                checks works immediately with every Audren SDK and the Web Vault.
+              </p>
+            </div>
+
+            <div className={shell.ledger3}>
+              <article className={shell.ledgerCell}>
+                <span className={shell.cellIndex}>Specification</span>
+                <h3>audren-gateway/v1 &amp; OpenAPI 3.1</h3>
+                <p className={shell.cellLead}>
+                  Normative wire, firewall, error-code, and privacy-boundary contract for third-party
+                  fee payers: GET /health, GET /v1/info, POST /v1/relay/submit, and optional GET
+                  /v1/fee-quote.
+                </p>
+                <div className={shell.cellFoot}>
+                  <a
+                    href={`${AUDREN.githubGateway}/blob/main/spec/gateway-v1.md`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className={shell.textLink}
+                  >
+                    Read spec/gateway-v1.md <ArrowUpRight size={13} />
+                  </a>
+                </div>
+              </article>
+
+              <article className={shell.ledgerCell}>
+                <span className={shell.cellIndex}>Automated verification</span>
+                <h3>24-check conformance CLI</h3>
+                <p className={shell.cellLead}>
+                  Verify firewall rejections, read-only GlobalRootHistory full exits, CU clamping,
+                  untrusted CPI priority-fee caps, opaque policy denials, and 200/202 settlement
+                  against any deployment.
+                </p>
+                <div className={shell.cellFoot}>
+                  <span className="mono" style={{ fontSize: '13px', color: 'var(--ink-muted)' }}>
+                    npx @audren-xyz/gateway-conformance
+                  </span>
+                </div>
+              </article>
+
+              <article className={shell.ledgerCell}>
+                <span className={shell.cellIndex}>Production reference</span>
+                <h3>Hosted reference policy</h3>
+                <p className={shell.cellLead}>
+                  Audren operates relay.audren.xyz (and gateway.audren.xyz) directly from the open
+                  reference with live OFAC screening, GeoIP blocking (CU, IR, KP, SY), hybrid fees,
+                  and isolated devnet-relay.audren.xyz for developers.
+                </p>
+                <div className={shell.cellFoot}>
+                  <Link href="/privacy" className={shell.textLink}>
+                    Inspect privacy disclosures <ArrowRight size={13} />
+                  </Link>
+                </div>
+              </article>
+            </div>
+          </div>
+        </section>
+
+        {/* CLOSING */}
+        <section className={shell.closing}>
+          <div className={`container ${shell.closingInner}`}>
+            <div>
+              <h2>Ready to integrate or run your own infrastructure?</h2>
+              <p>
+                Use AudrenGatewayClient with API keys or Bearer JWTs from @audren-xyz/sdk, or open the
+                Web Vault and point it to your newly deployed Gateway.
+              </p>
+            </div>
+            <div className={shell.closingActions}>
+              <Link href="/demo" className="btn-paper">
+                Open Web Vault
+              </Link>
+              <Link href="/developers" className={shell.closingLink}>
+                SDK documentation <ArrowRight size={15} />
+              </Link>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <SiteFooter current="gateways" />
+    </div>
+  )
+}

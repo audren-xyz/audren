@@ -1,8 +1,33 @@
 {
-  "name": "@audren/sdk",
+  "name": "@audren-xyz/sdk",
   "version": "1.3.0",
   "type": "module",
-  "description": "TypeScript SDK for Audren — zero-indexer BN254 Groth16 global MASP core (PDAs, Poseidon, layouts, CompactWalletStore, relayer, tx v1, IDLs) plus WASM Groth16 prover (@audren/sdk/prover)",
+  "sideEffects": false,
+  "description": "TypeScript SDK for Audren — zero-indexer BN254 Groth16 global MASP core (PDAs, Poseidon, layouts, CompactWalletStore, gateway/relayer client, tx v1) plus WASM Groth16 prover (@audren-xyz/sdk/prover) and IDLs (@audren-xyz/sdk/idl)",
+  "homepage": "https://audren.xyz",
+  "bugs": {
+    "url": "https://github.com/audren-xyz/audren/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/audren-xyz/audren.git",
+    "directory": "packages/sdk"
+  },
+  "keywords": [
+    "solana",
+    "audren",
+    "privacy",
+    "zk",
+    "groth16",
+    "bn254",
+    "masp",
+    "shielded",
+    "wasm",
+    "defi"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -13,6 +38,11 @@
       "types": "./dist/prover-entry.d.ts",
       "import": "./dist/prover-entry.js",
       "default": "./dist/prover-entry.js"
+    },
+    "./idl": {
+      "types": "./dist/idl.d.ts",
+      "import": "./dist/idl.js",
+      "default": "./dist/idl.js"
     },
     "./wasm/audren_circuits.wasm": "./wasm/audren_circuits.wasm",
     "./wasm/audren_joinsplit.pk": "./wasm/audren_joinsplit.pk",

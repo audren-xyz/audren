@@ -40,11 +40,11 @@ cargo test -p audren-client --release --lib
 cargo test -p audren-client --release --test conformance_vectors
 cargo test -p audren-ffi --release --test conformance_ffi
 
-# 3. TypeScript SDK (MUST be built first: required by apps/relay, apps/web, and cross_sdk_litesvm)
+# 3. TypeScript SDK (local dist/ required by cross_sdk_litesvm & cluster scripts)
 pnpm --dir packages/sdk install --frozen-lockfile
 pnpm --dir packages/sdk typecheck && pnpm --dir packages/sdk test
 
-# 4. Privacy Relayer & Web UI checks + Wrangler bundle dry-runs
+# 4. Privacy Relayer & Web UI checks + Wrangler bundle dry-runs (consume published @audren-xyz/sdk from npm)
 pnpm --dir apps/relay install --frozen-lockfile
 pnpm --dir apps/relay typecheck && pnpm --dir apps/relay test
 pnpm --dir apps/relay exec wrangler deploy --dry-run --outdir /tmp/wrangler-relay-dry && rm -rf /tmp/wrangler-relay-dry

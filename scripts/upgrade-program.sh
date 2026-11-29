@@ -4,7 +4,7 @@ set -euo pipefail
 # Audren release, upgrade, Program Metadata, and Verified Build operator script.
 #
 # Every program upgrade automatically enforces release compliance:
-#   1. Local drift verification (`idl/verify-idl.py`: IDLs, @audren/sdk, security.json,
+#   1. Local drift verification (`idl/verify-idl.py`: IDLs, @audren-xyz/sdk, security.json,
 #      embedded .security.txt, Cargo.toml versions, and pinned Agave/sBPFv3 toolchain).
 #   2. sBPFv3 ELF64 header verification (`scripts/build-sbf.py --check-elf`) and, on Mainnet,
 #      ELF-to-HEAD freshness verification against `program/target/deploy/audren.verifiable.json`
@@ -1051,7 +1051,7 @@ PY
         echo "Error: node is required for immediate post-deploy Pool #0 InitRootHistory migration (or set SKIP_INIT_ROOT_HISTORY=1)." >&2
         exit 1
       }
-      echo "Pre-flight: verifying @audren/sdk ESM dist & runtime imports for Step [1c] InitRootHistory..."
+      echo "Pre-flight: verifying @audren-xyz/sdk ESM dist & runtime imports for Step [1c] InitRootHistory..."
       if ! (
         cd "$ROOT" && node --input-type=module <<'JS'
 import {
@@ -1091,11 +1091,11 @@ if (
   typeof dummyOutputWitness !== 'function' ||
   typeof ed25519?.getPublicKey !== 'function'
 ) {
-  throw new Error('Stale or incomplete @audren/sdk ESM exports for InitRootHistory.');
+  throw new Error('Stale or incomplete @audren-xyz/sdk ESM exports for InitRootHistory.');
 }
 JS
       ); then
-        echo "Error: @audren/sdk ESM dist or runtime dependencies are missing/stale for post-deploy Pool #0 InitRootHistory migration." >&2
+        echo "Error: @audren-xyz/sdk ESM dist or runtime dependencies are missing/stale for post-deploy Pool #0 InitRootHistory migration." >&2
         echo "Run: pnpm --dir packages/sdk build  (and pnpm --dir packages/sdk install if @noble/curves is missing, or set SKIP_INIT_ROOT_HISTORY=1)." >&2
         exit 1
       fi

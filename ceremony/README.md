@@ -23,7 +23,7 @@ Audren's Groth16 proving and verifying keys are derived from a two-phase BGM17 c
 The verified compressed proving key (`audren_joinsplit.pk`, `3,927,280 B`, SHA-256 `2b22603e466c79b6710e01898dc8b458b09a3ee905b25db996f0c59e76187ee4`) is shipped identically across every layer and enforced by `python3 idl/verify-idl.py`:
 
 - **Rust / Swift / Kotlin (`crates/audren-circuits/params/audren_joinsplit.pk`)**: embedded directly into native binaries (`include_bytes!`) for instant offline loading (~15 ms).
-- **TypeScript SDK (`packages/sdk/wasm/audren_joinsplit.pk`)**: loaded automatically by `@audren/sdk/prover` in Node.js and verified against `CANONICAL_PK_SHA256`.
+- **TypeScript SDK (`packages/sdk/wasm/audren_joinsplit.pk`)**: loaded automatically by `@audren-xyz/sdk/prover` in Node.js and verified against `CANONICAL_PK_SHA256`.
 - **Browser Web App (`apps/web/public/wasm/audren_joinsplit.pk`)**: served immutably at `/wasm/audren_joinsplit.pk` and SHA-256 verified inside `AudrenWasmProver.init()` and `prover-worker.js`.
 - **On-chain Verifying Key (`program/src/vk_generated.rs`)**: exported directly from `audren_joinsplit.pk` into `groth16-solana` `alt_bn128` format.
 - **Transcript (`ceremony/transcript.json`)**: complete structured cryptographic transcript with every Schnorr PoK, G1/G2 delta point, and public beacon input.

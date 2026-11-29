@@ -467,7 +467,7 @@ def main() -> None:
     )
 
     relay_audren = (ROOT / "apps" / "relay" / "src" / "solana" / "audren.ts").read_text()
-    assert "@audren/sdk" in relay_audren, "apps/relay/src/solana/audren.ts must import canonical helpers from @audren/sdk"
+    assert "@audren-xyz/sdk" in relay_audren, "apps/relay/src/solana/audren.ts must import canonical helpers from @audren-xyz/sdk"
 
     # 13. Verify WASM prover & canonical ceremony ProvingKey parity across Rust, SDK, Web, and program VK
     sdk_wasm = ROOT / "packages" / "sdk" / "wasm" / "audren_circuits.wasm"
@@ -724,11 +724,11 @@ def main() -> None:
         assert (ROOT / sdk_artifact).is_file(), f"Missing canonical 4-language SDK artifact: {sdk_artifact}"
 
     web_prover_txt = (ROOT / "apps" / "web" / "lib" / "audren-prover.ts").read_text(encoding="utf-8")
-    assert "@audren/sdk/prover" in web_prover_txt, "apps/web/lib/audren-prover.ts must import from @audren/sdk/prover"
+    assert "@audren-xyz/sdk/prover" in web_prover_txt, "apps/web/lib/audren-prover.ts must import from @audren-xyz/sdk/prover"
     assert len(web_prover_txt) < 2500, f"apps/web/lib/audren-prover.ts looks duplicated ({len(web_prover_txt)} B)"
 
     web_crypto_txt = (ROOT / "apps" / "web" / "lib" / "audren-crypto.ts").read_text(encoding="utf-8")
-    assert "@audren/sdk" in web_crypto_txt, "apps/web/lib/audren-crypto.ts must re-export from @audren/sdk"
+    assert "@audren-xyz/sdk" in web_crypto_txt, "apps/web/lib/audren-crypto.ts must re-export from @audren-xyz/sdk"
     assert len(web_crypto_txt) < 3000, f"apps/web/lib/audren-crypto.ts looks duplicated ({len(web_crypto_txt)} B)"
 
     # 18. Cross-SDK DEFAULT_RELAY_URL, UniFFI -> Swift/Kotlin binding parity & zero dead doc APIs

@@ -78,7 +78,7 @@ const vectors = JSON.parse(
 const toHex = (bytes) => Buffer.from(bytes).toString('hex');
 const fromHex = (hex) => new Uint8Array(Buffer.from(hex, 'hex'));
 
-test('TypeScript @audren/sdk & @audren/sdk/prover WASM match spec/test-vectors.json byte-for-byte', async () => {
+test('TypeScript @audren-xyz/sdk & @audren-xyz/sdk/prover WASM match spec/test-vectors.json byte-for-byte', async () => {
   assert.equal(PROTOCOL_VERSION, vectors.protocol_version);
   assert.equal(AUDREN_PROGRAM_ID, vectors.program_id);
 

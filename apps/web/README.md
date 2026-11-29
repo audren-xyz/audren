@@ -12,7 +12,8 @@ For full agent editing constraints (CI zero-slop/SEO gates, WASM cache-busting p
 | `/how-it-works/` | `app/how-it-works/page.tsx`, `components/HowAudrenWorksVisual.tsx`, `components/motion/{StealthDemo,ViewTagScanner,AttackSimulator}` | Address anatomy (`aud1…`), four detailed privacy flows (`Deposit`, `Private Transfer`, `ExecViaEscrow`, `Self-Paying Exit & Sessions`), and cryptographic checks |
 | `/compare/` | `app/compare/page.tsx`, `components/CompareExperience.tsx` | Sourced native and protocol comparison with explicit operation-specific privacy limits |
 | `/developers/` | `app/developers/page.tsx`, `components/DevelopersExperience.tsx`, `components/motion/IntegrationPipeline` | Unified 4-language SDK overview (Rust, TypeScript, Swift iOS, Kotlin Android), 6 building blocks, `spec/test-vectors.json` conformance, and copyable code workbench |
-| `/demo/` | `app/demo/page.tsx`, `components/LiveWalletVault.tsx`, `components/DevnetDemoExperience.tsx` | Full Mainnet & Devnet Wallet Vault (**Shield** Native SOL, Classic SPL, and Token-2022 via unified `Deposit` with `DEPOSIT_FLAG_NATIVE_SOL` / `DEPOSIT_FLAG_FEE_FROM_AMOUNT` and zero-crank auto-`OpenPage`, **Private Send** & opportunistic consolidation via `Transact` with inline `GlobalRootHistory` instant spendability on `~150ms` Alpenglow confirmation, **Shielded DeFi Swaps** via `ExecViaEscrow` with `EXEC_FLAG_FEE_ON_OUTPUT`, **Withdraw** with atomic `WITHDRAW_FLAG_UNWRAP_WSOL` and read-only `GlobalRootHistory` on full exits, **DeFi Session `B_0, B_1…`**, **Stranger View**, **Encrypted Vault Backup Export/Restore** with `birthdaySlot`, **Mode 1 Selective Disclosure Receipts** with on-chain `SubtreePage` verification, **Mode 2 FullViewingKey**, **Use your own relay** + **Direct Self-Pay**) plus a no-wallet **Browser WASM Groth16 Sandbox** (dedicated Web Worker `/wasm/prover-worker.js`) with live Devnet `Deposit` & instant `Transact` relay |
+| `/gateways/` | `app/gateways/page.tsx`, `components/GatewaysExperience.tsx`, `components/GatewaysExperience.module.css` | Open Gateway ecosystem overview (`audren-gateway/v1`), Direct Self-Pay vs Gateway comparison, interactive policy builder generating ready-to-deploy `wrangler.jsonc` & CLI commands, 4-hook code tabs, 1-click Cloudflare deploy, and `/demo/?gateway=...&cluster=...` handoff |
+| `/demo/` | `app/demo/page.tsx`, `components/LiveWalletVault.tsx`, `components/DevnetDemoExperience.tsx` | Full Mainnet & Devnet Wallet Vault (**Shield** Native SOL, Classic SPL, and Token-2022 via unified `Deposit` with `DEPOSIT_FLAG_NATIVE_SOL` / `DEPOSIT_FLAG_FEE_FROM_AMOUNT` and zero-crank auto-`OpenPage`, **Private Send** & opportunistic consolidation via `Transact` with inline `GlobalRootHistory` instant spendability on `~150ms` Alpenglow confirmation, **Shielded DeFi Swaps** via `ExecViaEscrow` with `EXEC_FLAG_FEE_ON_OUTPUT` decoupled onto `/api/jupiter/*`, **Withdraw** with atomic `WITHDRAW_FLAG_UNWRAP_WSOL` and read-only `GlobalRootHistory` on full exits, **DeFi Session `B_0, B_1…`**, **Stranger View**, **Encrypted Vault Backup Export/Restore** with `birthdaySlot`, **Mode 1 Selective Disclosure Receipts** with on-chain `SubtreePage` verification, **Mode 2 FullViewingKey**, **Use your own gateway** with origin-scoped `sessionStorage` API key/JWT auth + `?gateway=&cluster=` handoff + **Direct Self-Pay**) plus a no-wallet **Browser WASM Groth16 Sandbox** (dedicated Web Worker `/wasm/prover-worker.js`) with live Devnet `Deposit` & instant `Transact` relay |
 | `/architecture/` | `app/architecture/page.tsx`, `components/ArchitectureExperience.tsx`, `components/motion/MemoFetchModes` | On-chain instruction register (`0x00..=0x08`), inline dual-ring `GlobalRootHistory` (`10,216 B` `AUD1RT01`), `MemoPage` SoA layout (`10,240 B`, `96` notes/page, `72 B` versioned ciphertexts / `106 B` entries), frozen `17,861`-R1CS BN254 Groth16 circuit spec, optional zero-crank Privacy Relay overview, and measured sBPFv3 Compute Units & tight CU budgets |
 | `/faq/` | `app/faq/page.tsx`, `components/FaqExperience.tsx` | Protocol, privacy model, relayer optionality, and Token-2022 FAQ |
 | `/privacy/` | `app/privacy/page.tsx`, `components/PrivacyExperience.tsx`, `components/motion/DataBoundaryMap` | Privacy notice |
@@ -26,18 +27,18 @@ The homepage, FAQ, and protocol specification distinguish public entry/exit by d
 
 ```text
   Browser (Web UI)
-    │  • Client-side BN254 Poseidon + ChaCha20-Poly1305 (`@audren/sdk`) & WASM Groth16 prover (`@audren/sdk/prover` + `/wasm/audren_circuits.wasm` + `/wasm/audren_joinsplit.pk` + `/wasm/prover-worker.js`, SHA-256 verified)
+    │  • Client-side BN254 Poseidon + ChaCha20-Poly1305 (`@audren-xyz/sdk`) & WASM Groth16 prover (`@audren-xyz/sdk/prover` + `/wasm/audren_circuits.wasm` + `/wasm/audren_joinsplit.pk` + `/wasm/prover-worker.js`, SHA-256 verified)
     │  • Pure `@solana/kit` Wallet Standard connection (`lib/solana-wallet.ts`: Phantom, Solflare, Backpack)
     │  • Encrypted local IndexedDB vault & mint cache (`lib/vault-storage.ts`, AES-256-GCM) + 24 local `WELL_KNOWN_TOKENS` (`lib/protocol.ts`)
     │
     ├──► audren-web Worker (`worker/index.ts`, same-origin `/api/*`, POST CSRF + JSON enforced)
-    │      • Ordinary Solana Mainnet & Devnet RPC reads (`/api/pool`, `/api/rpc/accounts`, `/api/wallet/balances`, `/api/rpc/blockhash`, firewalled Direct Self-Pay `/api/rpc/send`)
+    │      • Ordinary Solana Mainnet & Devnet RPC reads (`/api/pool`, `/api/rpc/accounts`, `/api/wallet/balances`, `/api/rpc/blockhash`, firewalled Direct Self-Pay `/api/rpc/send` with opt-in Layer 1 Ed25519 signed-snapshot screening & v0 ALT resolution)
     │      • Dynamic token symbol/decimals resolution (`/api/tokens/resolve`) via optional `GATEWAY`, Jupiter API (`JUPITER_API_KEY`), or direct RPC fallback (no logo proxy)
-    │      • Direct Self-Pay Jupiter proxy (`/api/jupiter/quote`, `/api/jupiter/swap-instructions` with resolved ALTs) via `JUPITER_API_KEY`
+    │      • Swap routing Jupiter proxy (`/api/jupiter/quote` with Token-2022 output transfer fee headers, `/api/jupiter/swap-instructions` with resolved ALTs & batched `missingAtas`) via `JUPITER_API_KEY` (powers both Direct Self-Pay and Gateway v1 swaps)
     │      • Optional no-wallet Devnet Sandbox (`/api/devnet/pool`, `/api/devnet/deposit`, Devnet-only private `Tag 5` `/api/relay/submit`)
     │
-    └──► Pluggable Zero-Crank Privacy Relayer (configurable via `NEXT_PUBLIC_AUDREN_RELAY_URL`, default `https://relay.audren.xyz`, or user-supplied HTTPS/localhost URL)
-           • `/v1/info`, `/v1/fee-quote`, `/v1/swap/quote`, `/v1/swap/instructions`, `/v1/relay/submit`
+    └──► Pluggable Audren Gateway v1 (`audren-gateway/v1`, configurable via `NEXT_PUBLIC_AUDREN_RELAY_URL` / `NEXT_PUBLIC_AUDREN_DEVNET_RELAY_URL`, defaults `https://relay.audren.xyz` Mainnet & `https://devnet-relay.audren.xyz` Devnet, or user-supplied HTTPS/localhost URL + optional `x-api-key` / `Bearer` JWT)
+           • `/health`, `/v1/info`, `/v1/fee-quote`, `/v1/relay/submit` (no swap proxy required on gateways)
            • Auto-prepends idempotent `OpenPage` if needed & signs/submits single Solana Transaction v1 (`0x81`, `<= 4,096 B`) with 0 user wallet signers
 ```
 
@@ -52,25 +53,21 @@ All `POST /api/*` routes enforce `Content-Type: application/json`, same-origin `
 | `POST` | `/api/rpc/accounts` | Ordinary batched `getMultipleAccounts` proxy powering zero-indexer `CompactWalletStore` sync (`SubtreePage`, `SubtreeRootPage`, `MemoPage`, `NullifierPage`, `GlobalRootHistory`) |
 | `GET` | `/api/wallet/balances?cluster=...&owner=...` | Public SOL, Classic SPL, and Token-2022 balances |
 | `POST` | `/api/tokens/resolve` | Dynamic token symbol, program, and on-chain `decimals` resolution (`logoUrl` is always `null`) |
-| `GET` / `POST` | `/api/rpc/blockhash`, `/api/rpc/send` | Fresh blockhash and firewalled Direct Self-Pay legacy/v0 transaction submission + confirmation (rejects v1 `0x81` and non-allowlisted programs/tags) |
-| `POST` | `/api/jupiter/quote`, `/api/jupiter/swap-instructions` | Jupiter swap routing + ALT resolution used when the user chooses **Direct Self-Pay (NO RELAYER)** |
+| `GET` / `POST` | `/api/rpc/blockhash`, `/api/rpc/send` | Fresh blockhash and firewalled Direct Self-Pay legacy/v0 transaction submission + confirmation (rejects v1 `0x81` and non-allowlisted programs/tags; supports opt-in Layer 1 signed-snapshot screening via `SCREENING_ENABLED`) |
+| `POST` | `/api/jupiter/quote`, `/api/jupiter/swap-instructions` | Jupiter swap routing + ALT resolution + batched `missingAtas` + Token-2022 output transfer fee headers powering both **Direct Self-Pay** and **Gateway v1** shielded swaps |
 | `POST` | `/api/devnet/deposit`, `/api/relay/submit` | Free Devnet Sandbox faucet deposit (`0.0001..0.005 SOL`, `0.25 SOL/day` cap) and hardened Devnet-only private `Tag 5` sandbox relay (`DEVNET_DEMO_SECRET_B64`) |
 
 ## Self-hosting, local development, secrets & deployment
 
-Requires Node `22+` and `pnpm 10`. **Build `packages/sdk` first on fresh clones** (`apps/web` consumes gitignored `packages/sdk/dist/`):
-
-```bash
-pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk build
-```
+Requires Node `22+` and `pnpm 10`. `apps/web` installs [`@audren-xyz/sdk`](https://www.npmjs.com/package/@audren-xyz/sdk) directly from npm (no local SDK pre-build required; upgrade via `CI=1 npx --yes pnpm@10 --dir apps/web update @audren-xyz/sdk --latest`).
 
 `wrangler.jsonc` is a clean, self-hostable Cloudflare Worker config with zero private account IDs, custom routes, or RPC URLs:
 - **Static assets:** `./out` (`ASSETS`, `run_worker_first: true`)
 - **Wrangler secrets (`npx wrangler secret put <NAME>`):**
   - Required: `MAINNET_RPC_URL`
-  - Required for Direct Self-Pay swaps & Jupiter token search: `JUPITER_API_KEY` (and optional `JUPITER_API_URL`, defaults to `https://api.jup.ag`)
-  - Optional: `DEVNET_RPC_URL`, `DEVNET_DEMO_SECRET_B64`
-- **Build-time relayer default:** Set `NEXT_PUBLIC_AUDREN_RELAY_URL="https://your-relay.workers.dev"` before `pnpm build` to point the UI at your own relayer by default.
+  - Required for shielded swaps (Direct Self-Pay & Gateway v1) & Jupiter token search: `JUPITER_API_KEY` (and optional `JUPITER_API_URL`, defaults to `https://api.jup.ag`)
+  - Optional: `DEVNET_RPC_URL`, `DEVNET_DEMO_SECRET_B64`, and opt-in Layer 1 broadcast screening (`SCREENING_ENABLED="true"`, `SCREENING_LIST_URL`, `SCREENING_SIGNING_PUBKEY_HEX`, `SCREENING_MAX_AGE_SEC`, `SCREENING_BUCKET` R2 binding)
+- **Build-time gateway defaults:** Set `NEXT_PUBLIC_AUDREN_RELAY_URL` (Mainnet, default `https://relay.audren.xyz`) and `NEXT_PUBLIC_AUDREN_DEVNET_RELAY_URL` (Devnet, default `https://devnet-relay.audren.xyz`) before `pnpm build` to point the UI at your own gateways by default.
 - **Operator custom domain / private service bindings:** Copy `wrangler.jsonc` to gitignored `wrangler.prod.jsonc` and deploy with `pnpm deploy:prod` (or via `.github/workflows/deploy.yml` using the GitHub `production` environment secrets).
 
 ```bash
@@ -86,7 +83,7 @@ pnpm --dir apps/web exec wrangler dev
 # Pre-deploy bundle sanity check (mirrors CI):
 pnpm --dir apps/web exec wrangler deploy --dry-run --outdir /tmp/wrangler-web-dry && rm -rf /tmp/wrangler-web-dry
 
-pnpm --dir apps/web deploy           # pnpm check && wrangler deploy (open-source wrangler.jsonc)
+pnpm --dir apps/web run deploy       # pnpm check && wrangler deploy (open-source wrangler.jsonc)
 pnpm --dir apps/web deploy:prod      # pnpm check && wrangler deploy --config wrangler.prod.jsonc (gitignored operator config)
 ```
 
@@ -95,7 +92,7 @@ pnpm --dir apps/web deploy:prod      # pnpm check && wrangler deploy --config wr
 ```bash
 pnpm --dir apps/web e2e:audit                             # Local keys/Bech32m/memo/Merkle/WASM Groth16 prover, GlobalRootHistory, 73-entry ALTs, prover-worker.js pins & in-process Worker CSRF/headers/OpenPage firewall audit
 BASE_URL="https://audren.xyz" pnpm --dir apps/web e2e:api # Live Worker API smoke suite (defaults to http://127.0.0.1:8787 when BASE_URL is unset)
-BASE_URL="https://audren.xyz" pnpm --dir apps/web e2e:ui  # Live 9-route HTTP 200 & legacy-snippet sweep, /wasm/audren_circuits.wasm magic/size & /wasm/prover-worker.js pin check
+BASE_URL="https://audren.xyz" pnpm --dir apps/web e2e:ui  # Live 10-route HTTP 200 & legacy-snippet sweep, /wasm/audren_circuits.wasm magic/size & /wasm/prover-worker.js pin check
 ```
 
 Production deployments are also continuously verified every 6 hours and after every green `main` CI run by `.github/workflows/verify-production.yml`.
