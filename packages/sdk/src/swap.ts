@@ -1,6 +1,6 @@
-import { AUDREN_PROGRAM_ID, CLASSIC_TOKEN_PROGRAM_ID } from './constants.ts';
-import { deriveAssociatedTokenAddress, deriveEscrowPda } from './pda.ts';
-import { AUDREN_AUDITED_SWAP_ROUTERS } from './relayer.ts';
+import { AUDREN_PROGRAM_ID, CLASSIC_TOKEN_PROGRAM_ID } from './constants.js';
+import { deriveAssociatedTokenAddress, deriveEscrowPda } from './pda.js';
+import { AUDREN_AUDITED_SWAP_ROUTERS } from './relayer.js';
 
 /**
  * Protocol-Agnostic Shielded DeFi Execution (`ExecViaEscrow`) & Aggregator Route Helpers.

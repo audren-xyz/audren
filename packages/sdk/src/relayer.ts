@@ -8,7 +8,7 @@
  * 3. `exec_escrow` (`ExecViaEscrow` Tag 6): input-leg fee or `EXEC_FLAG_FEE_ON_OUTPUT`.
  */
 
-import type { RouterAccountMeta, RouterSwapInstruction } from './swap.ts';
+import type { RouterAccountMeta, RouterSwapInstruction } from './swap.js';
 
 export type RelayCluster = 'mainnet' | 'devnet';
 export type RelayAggregatorId = 'jupiter' | 'bedrock' | 'dflow' | 'titan' | 'okx';
@@ -127,6 +127,8 @@ export interface RelayFeeQuoteResponse {
   /** Minimum flat fee floor in base units of `feeMint` (independent of `amount` / percentage bps). */
   minFlatFeeUnits?: string;
   feeBps: number;
+  /** Maximum percentage fee ceiling in bps for this mint/op, or `null` when unbounded. */
+  maxFeeBps?: number | null;
   estimatedRelayCostLamports: string;
   estimatedRelayCostUsd: number | null;
   validUntilUnix?: number;
@@ -308,12 +310,26 @@ export const AUDREN_AUDITED_SWAP_ROUTERS: readonly string[] = [
   'T1TANpTeScyeqVzzgNViGDNrkQ6qHz9KrSBS4aNXvGT', // Titan Meta-Aggregator
 ];
 
+export interface RelayHealthResponse {
+  ok: boolean;
+  spec?: string;
+  version?: string;
+  protocolVersion?: number;
+  cluster?: RelayCluster;
+  programId?: string;
+  rootsPda?: string;
+  timestamp?: string;
+  [key: string]: unknown;
+}
+
 export class AudrenRelayError extends Error {
   readonly status: number;
   readonly code?: string;
   readonly retryAfterSec?: number;
   readonly signature?: string;
   readonly details?: Record<string, unknown>;
+  /** Lowercased HTTP response headers (e.g. `payment-required`, `www-authenticate`, `retry-after`). */
+  readonly headers?: Record<string, string>;
 
   constructor(
     message: string,
@@ -323,6 +339,7 @@ export class AudrenRelayError extends Error {
       retryAfterSec?: number;
       signature?: string;
       details?: Record<string, unknown>;
+      headers?: Record<string, string>;
     },
   ) {
     super(message);
@@ -332,6 +349,7 @@ export class AudrenRelayError extends Error {
     this.retryAfterSec = opts.retryAfterSec;
     this.signature = opts.signature;
     this.details = opts.details;
+    this.headers = opts.headers;
   }
 }
 
@@ -444,12 +462,17 @@ export class AudrenRelayClient {
             : undefined;
       const signature =
         obj && typeof obj.signature === 'string' ? obj.signature : undefined;
+      const responseHeaders: Record<string, string> = {};
+      res.headers?.forEach?.((value, key) => {
+        responseHeaders[key.toLowerCase()] = value;
+      });
       throw new AudrenRelayError(msg, {
         status: res.status,
         code,
         retryAfterSec,
         signature,
         details: obj,
+        ...(Object.keys(responseHeaders).length > 0 ? { headers: responseHeaders } : {}),
       });
     }
     if (parseFailed) {
@@ -458,8 +481,13 @@ export class AudrenRelayClient {
     return parsed as T;
   }
 
-  async getInfo(cluster: RelayCluster = 'mainnet'): Promise<RelayInfoResponse> {
-    return this.requestJson<RelayInfoResponse>(`/v1/info?cluster=${encodeURIComponent(cluster)}`);
+  async getHealth(): Promise<RelayHealthResponse> {
+    return this.requestJson<RelayHealthResponse>('/health');
+  }
+
+  async getInfo(cluster?: RelayCluster): Promise<RelayInfoResponse> {
+    const query = cluster ? `?cluster=${encodeURIComponent(cluster)}` : '';
+    return this.requestJson<RelayInfoResponse>(`/v1/info${query}`);
   }
 
   /**

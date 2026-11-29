@@ -125,14 +125,8 @@ function isValidTestGatewayUrl(raw: string): boolean {
   try {
     const parsed = new URL(raw.trim())
     if (parsed.username || parsed.password || parsed.search || parsed.hash) return false
-    if (parsed.protocol === 'https:') return true
-    if (
-      parsed.protocol === 'http:' &&
-      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
-    ) {
-      return true
-    }
-    return false
+    // URL query handoff (?gateway=) strictly requires https:// (enter http://localhost manually inside "Use your own gateway")
+    return parsed.protocol === 'https:'
   } catch {
     return false
   }
@@ -159,6 +153,7 @@ export function GatewaysExperience() {
 
   const [blockedCountries, setBlockedCountries] = useState<string[]>(['CU', 'IR', 'KP', 'SY'])
   const [blockedUsStates, setBlockedUsStates] = useState<string[]>([])
+  const [blockTorExit, setBlockTorExit] = useState(false)
   const [enableScreening, setEnableScreening] = useState(true)
   const [authMode, setAuthMode] = useState<AuthMode>('none')
   const [authRequired, setAuthRequired] = useState(false)
@@ -180,16 +175,20 @@ export function GatewaysExperience() {
     setter(list.includes(code) ? list.filter((c) => c !== code) : [...list, code])
   }
 
+  // Cap at 53 chars so `${sanitizedWorkerName}-screening` stays <= 63 chars (R2 bucket name limit)
   const sanitizedWorkerName =
     workerName
       .trim()
       .toLowerCase()
       .replace(/[^a-z0-9-]/g, '-')
-      .replace(/^-+|-+$/g, '') || 'my-audren-gateway'
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 53)
+      .replace(/-+$/g, '') || 'my-audren-gateway'
 
   const generatedWrangler = useMemo(() => {
     const bpsNum = Math.max(0, Math.min(2000, Number.parseInt(swapWithdrawBps || '0', 10) || 0))
-    const maxBpsNum = Math.max(50, Math.min(5000, Number.parseInt(maxFeeBps || '450', 10) || 450))
+    const rawMaxBps = Math.max(50, Math.min(5000, Number.parseInt(maxFeeBps || '450', 10) || 450))
+    const maxBpsNum = Math.max(bpsNum, rawMaxBps)
     const multNum = Math.max(10000, Math.min(50000, Number.parseInt(costMultiplierBps || '11500', 10) || 11500))
     const wsolMin = /^\d+$/.test(wsolMinLamports.trim()) ? wsolMinLamports.trim() : '2000000'
     const usdcMin = /^\d+$/.test(usdcMinUnits.trim()) ? usdcMinUnits.trim() : '250000'
@@ -234,7 +233,7 @@ export function GatewaysExperience() {
     const effectiveAuthRequired =
       feeModel === 'offchain' ? true : effectiveAuthMode === 'none' ? false : authRequired
     const effectiveEnablePriceFeed =
-      (feeModel === 'onchain' || feeModel === 'hybrid') && enablePriceFeed
+      cluster === 'mainnet' && (feeModel === 'onchain' || feeModel === 'hybrid') && enablePriceFeed
 
     const vars: Record<string, string> = {
       CLUSTER: cluster,
@@ -251,11 +250,12 @@ export function GatewaysExperience() {
       MAX_DAILY_SPONSORED_SOL: cluster === 'devnet' ? '1.0' : '0.05',
       BLOCKED_COUNTRIES: blockedCountries.join(','),
       BLOCKED_US_STATES: blockedUsStates.join(','),
+      BLOCK_TOR_EXIT: blockTorExit ? 'true' : 'false',
       GEO_FAIL_CLOSED: 'true',
       SCREENING_ENABLED: enableScreening ? 'true' : 'false',
       SCREENING_LIST_URL: enableScreening ? 'r2://screening-v1.json' : '',
       SCREENING_SIGNING_PUBKEY_HEX: enableScreening ? '<YOUR_ED25519_SIGNING_PUBKEY_HEX>' : '',
-      SCREENING_MAX_AGE_SEC: '43200',
+      SCREENING_MAX_AGE_SEC: '86400',
       AUTH_MODE: effectiveAuthMode,
       AUTH_REQUIRED: effectiveAuthRequired ? 'true' : 'false',
       ...(effectiveAuthMode === 'jwt' || effectiveAuthMode === 'either'
@@ -284,6 +284,7 @@ export function GatewaysExperience() {
       name: sanitizedWorkerName,
       main: './src/index.ts',
       compatibility_date: '2026-11-01',
+      minify: true,
       workers_dev: true,
       observability: { enabled: false },
       triggers: { crons: ['*/2 * * * *'] },
@@ -295,7 +296,7 @@ export function GatewaysExperience() {
       vars,
     }
 
-    return `// Generated zero-secret Cloudflare Worker config for Audren Gateway v1.\n// Set RPC_URL, RELAYER_SECRETS_JSON, and optional secrets via \`wrangler secret put\`.\n${JSON.stringify(cfg, null, 2)}\n`
+    return `// Generated zero-secret Cloudflare Worker config (save as gitignored gateway/cloudflare/wrangler.prod.jsonc).\n// Set RPC_URL, RELAYER_SECRETS_JSON, and optional secrets via \`wrangler secret put --config wrangler.prod.jsonc\`.\n${JSON.stringify(cfg, null, 2)}\n`
   }, [
     sanitizedWorkerName,
     cluster,
@@ -313,6 +314,7 @@ export function GatewaysExperience() {
     allowOnboardingSubsidy,
     blockedCountries,
     blockedUsStates,
+    blockTorExit,
     enableScreening,
     authMode,
     authRequired,
@@ -324,59 +326,70 @@ export function GatewaysExperience() {
   ])
 
   const generatedCommands = useMemo(() => {
+    const cfgFlag = '--config wrangler.prod.jsonc'
     const lines = [
-      '# 1. Clone the standalone Audren Gateway reference repository',
+      '# 1. Clone the standalone Audren Gateway reference repository and save the generated config',
       'git clone https://github.com/audren-xyz/gateway.git',
       'cd gateway/cloudflare && pnpm install',
+      '# Download wrangler.prod.jsonc from the previous tab into gateway/cloudflare/wrangler.prod.jsonc (gitignored)',
       '',
       '# 2. Generate a dedicated hot fee-payer keypair and fund it with ~0.25 SOL',
       'solana-keygen new --no-bip39-passphrase -o ./gateway-payer.json',
       'KEY_B64=$(node -e "const a=JSON.parse(require(\'fs\').readFileSync(\'./gateway-payer.json\',\'utf8\')); console.log(Buffer.from(a).toString(\'base64\'))")',
-      'printf \'["%s"]\\n\' "$KEY_B64" | npx wrangler secret put RELAYER_SECRETS_JSON',
-      'npx wrangler secret put RPC_URL',
+      `printf '["%s"]\\n' "$KEY_B64" | npx wrangler secret put RELAYER_SECRETS_JSON ${cfgFlag}`,
+      `npx wrangler secret put RPC_URL ${cfgFlag}`,
     ]
     if (useSendRpc) {
       lines.push('# Optional staked SWQoS / Jito / Sender landing endpoint')
-      lines.push('npx wrangler secret put SEND_RPC_URL')
+      lines.push(`npx wrangler secret put SEND_RPC_URL ${cfgFlag}`)
     }
     if (feeModel === 'onchain' || feeModel === 'hybrid') {
-      lines.push('# Optional read-only FullViewingKey for Mode 1 shielded cm2 transfer fees')
-      lines.push('npx wrangler secret put RELAYER_FVK_JSON')
+      lines.push(
+        feeModel === 'onchain'
+          ? '# Required for private transfers in onchain mode: read-only FullViewingKey JSON {"spend_pk_hex":"...","view_sk_hex":"..."}'
+          : '# Optional read-only FullViewingKey JSON {"spend_pk_hex":"...","view_sk_hex":"..."} for Mode 1 shielded cm2 transfer fees',
+      )
+      lines.push(`npx wrangler secret put RELAYER_FVK_JSON ${cfgFlag}`)
     }
     const effectiveEnablePriceFeed =
-      (feeModel === 'onchain' || feeModel === 'hybrid') && enablePriceFeed
+      cluster === 'mainnet' && (feeModel === 'onchain' || feeModel === 'hybrid') && enablePriceFeed
     if (effectiveEnablePriceFeed) {
-      lines.push('npx wrangler secret put PRICE_FEED_API_KEY')
+      lines.push(`npx wrangler secret put PRICE_FEED_API_KEY ${cfgFlag}`)
     }
     const effectiveAuthMode = feeModel === 'offchain' && authMode === 'none' ? 'apikey' : authMode
     const effectiveAuthRequired =
       feeModel === 'offchain' ? true : effectiveAuthMode === 'none' ? false : authRequired
     if (effectiveAuthMode === 'apikey' || effectiveAuthMode === 'either') {
-      lines.push('npx wrangler secret put API_KEYS_JSON')
+      lines.push(
+        '# API_KEYS_JSON format: {"<sha256_hex_of_key>":{"callerId":"partner-a","rateLimitPerMin":120,"feeExempt":true}}',
+      )
+      lines.push(`npx wrangler secret put API_KEYS_JSON ${cfgFlag}`)
+    }
+    if (effectiveAuthMode === 'jwt' || effectiveAuthMode === 'either') {
+      lines.push('# Replace https://<your-idp> in JWT_JWKS_URL and JWT_ISSUER inside wrangler.prod.jsonc before deploying')
     }
     if (enableScreening) {
       lines.push('')
       lines.push('# 3. Create screening R2 bucket, generate an Ed25519 signing key, and publish signed OFAC snapshot')
       lines.push(`npx wrangler r2 bucket create ${sanitizedWorkerName}-screening`)
-      lines.push('cd ../tools/screening-publisher && pnpm install')
-      lines.push('pnpm publish:snapshot -- --generate-key  # paste signingPubkeyHex into SCREENING_SIGNING_PUBKEY_HEX')
-      lines.push('SCREENING_SIGNING_KEY_HEX=<YOUR_64_HEX_SEED> pnpm publish:snapshot -- --out /tmp/screening-v1.json')
-      lines.push('cd ../../cloudflare')
+      lines.push('npx --yes @audren-xyz/gateway-screening-publisher --generate-key  # paste signingPubkeyHex into SCREENING_SIGNING_PUBKEY_HEX')
+      lines.push('SCREENING_SIGNING_KEY_HEX=<YOUR_64_HEX_SEED> npx --yes @audren-xyz/gateway-screening-publisher --out /tmp/screening-v1.json')
       lines.push(`npx wrangler r2 object put ${sanitizedWorkerName}-screening/screening-v1.json --file /tmp/screening-v1.json --content-type application/json --remote`)
+      lines.push('# Schedule this publish step at least every 12h (e.g. GitHub Actions cron) so snapshots stay within SCREENING_MAX_AGE_SEC=86400')
     }
     if (enableR2Audit) {
       lines.push(`npx wrangler r2 bucket create ${sanitizedWorkerName}-audit`)
     }
     lines.push('')
     lines.push('# Deploy and verify against the 24-check Gateway v1 conformance suite')
-    lines.push('npx wrangler deploy')
+    lines.push(`npx wrangler deploy ${cfgFlag}`)
     const conformanceAuthArg = effectiveAuthRequired
       ? effectiveAuthMode === 'jwt'
         ? ' --bearer <YOUR_JWT>'
         : ' --api-key <YOUR_API_KEY>'
       : ''
     lines.push(
-      `npx @audren-xyz/gateway-conformance --url https://${sanitizedWorkerName}.<your-subdomain>.workers.dev --cluster ${cluster}${conformanceAuthArg}`,
+      `npx --yes @audren-xyz/gateway-conformance --url https://${sanitizedWorkerName}.<your-subdomain>.workers.dev --cluster ${cluster}${conformanceAuthArg}`,
     )
     return lines.join('\n')
   }, [
@@ -402,7 +415,7 @@ export function GatewaysExperience() {
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
-    a.download = 'wrangler.jsonc'
+    a.download = 'wrangler.prod.jsonc'
     a.click()
     URL.revokeObjectURL(url)
   }
@@ -410,7 +423,7 @@ export function GatewaysExperience() {
   const handleOpenInVault = () => {
     const trimmed = testGatewayUrl.trim()
     if (!isValidTestGatewayUrl(trimmed)) {
-      setTestGatewayError('Enter a valid https:// or http://localhost gateway URL (no query or hash)')
+      setTestGatewayError('Enter a valid https:// gateway URL (no query or hash); enter http://localhost directly in the Web Vault.')
       return
     }
     setTestGatewayError(null)
@@ -621,7 +634,7 @@ export function GatewaysExperience() {
                           />
                         </label>
                         <label className={styles.field}>
-                          <span className={styles.fieldLabel}>WSOL costMultiplierBps (&gt;= 10000)</span>
+                          <span className={styles.fieldLabel}>WSOL &amp; USDC costMultiplierBps (&gt;= 10000)</span>
                           <input
                             className={`${styles.input} mono`}
                             value={costMultiplierBps}
@@ -655,10 +668,14 @@ export function GatewaysExperience() {
                         <label className={`${styles.checkRow} ${styles.fieldFull}`}>
                           <input
                             type="checkbox"
-                            checked={enablePriceFeed}
+                            checked={cluster === 'mainnet' && enablePriceFeed}
+                            disabled={cluster !== 'mainnet'}
                             onChange={(e) => setEnablePriceFeed(e.target.checked)}
                           />
-                          <span>Enable opt-in live USD price feed (Mode B multi-mint floor pricing)</span>
+                          <span>
+                            Enable opt-in live USD price feed (Mode B multi-mint floor pricing
+                            {cluster !== 'mainnet' ? ' — Mainnet only' : ''})
+                          </span>
                         </label>
                       </>
                     )}
@@ -687,6 +704,7 @@ export function GatewaysExperience() {
                             <button
                               key={c.code}
                               type="button"
+                              aria-pressed={active}
                               className={`${styles.chipBtn} ${active ? styles.chipBtnActive : ''}`}
                               onClick={() => toggleItem(blockedCountries, c.code, setBlockedCountries)}
                             >
@@ -706,6 +724,7 @@ export function GatewaysExperience() {
                             <button
                               key={s.code}
                               type="button"
+                              aria-pressed={active}
                               className={`${styles.chipBtn} ${active ? styles.chipBtnActive : ''}`}
                               onClick={() => toggleItem(blockedUsStates, s.code, setBlockedUsStates)}
                             >
@@ -715,6 +734,15 @@ export function GatewaysExperience() {
                         })}
                       </div>
                     </div>
+
+                    <label className={`${styles.checkRow} ${styles.fieldFull}`}>
+                      <input
+                        type="checkbox"
+                        checked={blockTorExit}
+                        onChange={(e) => setBlockTorExit(e.target.checked)}
+                      />
+                      <span>Block Tor exit nodes via Cloudflare GeoIP (BLOCK_TOR_EXIT)</span>
+                    </label>
 
                     <label className={`${styles.checkRow} ${styles.fieldFull}`}>
                       <input
@@ -833,7 +861,7 @@ export function GatewaysExperience() {
                         onClick={() => setActiveOutputTab('wrangler')}
                         aria-pressed={activeOutputTab === 'wrangler'}
                       >
-                        wrangler.jsonc
+                        wrangler.prod.jsonc
                       </button>
                       <button
                         type="button"
@@ -875,8 +903,8 @@ export function GatewaysExperience() {
                   <p>
                     Forks the standalone cloudflare/ directory into your own GitHub and Cloudflare
                     account with the SQLite RelayGuard Durable Object pre-wired. Add your RPC_URL
-                    and RELAYER_SECRETS_JSON secrets, paste the generated wrangler.jsonc vars, and
-                    you are live.
+                    and RELAYER_SECRETS_JSON secrets, paste the generated vars into your Wrangler
+                    config, and you are live.
                   </p>
                   <div className={styles.deployActions}>
                     <a
@@ -901,8 +929,8 @@ export function GatewaysExperience() {
                 <div className={styles.vaultTestBox}>
                   <span className={styles.fieldLabel}>Test your Gateway in the Web Vault</span>
                   <span className={styles.fieldHint}>
-                    Opens /demo/ with your custom Gateway URL pre-filled in &ldquo;Use your own
-                    gateway&rdquo;. Supports https:// or http://localhost endpoints.
+                    Opens /demo/ with an explicit confirmation banner for your https:// Gateway URL
+                    (for http://localhost, enter it manually inside &ldquo;Use your own gateway&rdquo;).
                   </span>
                   <div className={styles.vaultTestRow}>
                     <input

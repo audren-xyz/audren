@@ -237,7 +237,13 @@ def main() -> None:
             continue
         ver = gen.read_cargo_version(ROOT / rel_manifest)
         assert ver == prog_version, f"{rel_manifest} version {ver} != program/Cargo.toml {prog_version}"
-    for rel_pkg in ("packages/sdk/package.json", "apps/relay/package.json", "apps/web/package.json"):
+    sdk_pkg = json.loads((ROOT / "packages" / "sdk" / "package.json").read_text())
+    sdk_parts = tuple(int(x) for x in sdk_pkg["version"].split("."))
+    prog_parts = tuple(int(x) for x in prog_version.split("."))
+    assert len(sdk_parts) == 3 and sdk_parts[:2] == prog_parts[:2] and sdk_parts[2] >= prog_parts[2], (
+        f"packages/sdk/package.json version {sdk_pkg['version']} must match program/Cargo.toml {prog_version} MAJOR.MINOR with patch >= {prog_parts[2]}"
+    )
+    for rel_pkg in ("apps/relay/package.json", "apps/web/package.json"):
         pkg = json.loads((ROOT / rel_pkg).read_text())
         assert pkg["version"] == prog_version, (
             f"{rel_pkg} version {pkg['version']} != program/Cargo.toml {prog_version}"

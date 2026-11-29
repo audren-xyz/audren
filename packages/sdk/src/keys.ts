@@ -7,9 +7,9 @@
 import { ed25519, x25519 } from '@noble/curves/ed25519.js';
 import { hkdf } from '@noble/hashes/hkdf.js';
 import { sha256 } from '@noble/hashes/sha2.js';
-import { NUM_LANES } from './constants.ts';
-import { MAX_LEAVES_PER_LANE } from './layout.ts';
-import { base58Encode, formatAudrenAddress } from './pda.ts';
+import { NUM_LANES } from './constants.js';
+import { MAX_LEAVES_PER_LANE } from './layout.js';
+import { base58Encode, formatAudrenAddress } from './pda.js';
 import {
   bytes32ToFrMasked,
   computeNoteCommitment,
@@ -20,7 +20,7 @@ import {
   deriveStealthOwner,
   frFromBeBytesStrict,
   frToBeBytes,
-} from './poseidon.ts';
+} from './poseidon.js';
 
 const utf8Encoder = new TextEncoder();
 const U32_MAX = 0xffff_ffff;

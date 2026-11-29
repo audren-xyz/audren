@@ -24,8 +24,8 @@ import {
   SUBTREE_SEED,
   UNWRAP_SEED,
   VAULT_AUTH_SEED,
-} from './constants.ts';
-import { isCanonicalFr } from './poseidon.ts';
+} from './constants.js';
+import { isCanonicalFr } from './poseidon.js';
 
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 const BASE58_MAP = new Int16Array(128).fill(-1);

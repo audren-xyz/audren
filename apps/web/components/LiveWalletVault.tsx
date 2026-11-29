@@ -239,10 +239,28 @@ const DEPOSIT_NATIVE_SOL = 'native_sol'
 const USDC_MAINNET_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
 const USDC_DEVNET_MINT = '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU'
 const RELAY_STORAGE_KEY = 'audren_custom_relay_url'
+const getRelayStorageKey = (targetCluster: SolanaCluster) => `${RELAY_STORAGE_KEY}:${targetCluster}`
 const GATEWAY_AUTH_MODE_SESSION_KEY = 'audren_gateway_auth_mode'
 const GATEWAY_AUTH_TOKEN_SESSION_KEY = 'audren_gateway_auth_token'
 const GATEWAY_AUTH_ORIGIN_SESSION_KEY = 'audren_gateway_auth_origin'
 const MAX_PARALLEL_MERGE_IXS = 4
+
+function normalizeRelayUrlForCompare(raw: string): string {
+  return raw.trim().replace(/\/+$/, '')
+}
+
+function stripGatewayQueryParam(): void {
+  if (typeof window === 'undefined') return
+  try {
+    const url = new URL(window.location.href)
+    if (!url.searchParams.has('gateway')) return
+    url.searchParams.delete('gateway')
+    const next = `${url.pathname}${url.search}${url.hash}`
+    window.history.replaceState(window.history.state, '', next)
+  } catch {
+    // ignore history errors
+  }
+}
 
 function getUrlOriginSafe(raw: string | null | undefined): string {
   if (!raw) return ''
@@ -485,6 +503,32 @@ function isAllowedRelayUrl(raw: string): boolean {
   } catch {
     return false
   }
+}
+
+function isAllowedQueryGatewayUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw)
+    if (u.username || u.password || u.search || u.hash) return false
+    // URL query ?gateway= only accepts https:// (enter http://localhost manually inside "Use your own gateway")
+    return u.protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
+function loadSavedRelayForCluster(targetCluster: SolanaCluster, migrateLegacy: boolean): string | null {
+  if (typeof window === 'undefined') return null
+  const scoped = window.localStorage.getItem(getRelayStorageKey(targetCluster))
+  if (scoped && isAllowedRelayUrl(scoped)) return scoped
+  if (migrateLegacy) {
+    const legacy = window.localStorage.getItem(RELAY_STORAGE_KEY)
+    if (legacy && isAllowedRelayUrl(legacy)) {
+      window.localStorage.setItem(getRelayStorageKey(targetCluster), legacy)
+      window.localStorage.removeItem(RELAY_STORAGE_KEY)
+      return legacy
+    }
+  }
+  return null
 }
 
 function isValidSolanaPubkey(raw: string): boolean {
@@ -1028,8 +1072,13 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
   const defaultDevnetRelay =
     process.env.NEXT_PUBLIC_AUDREN_DEVNET_RELAY_URL?.trim() || DEFAULT_DEVNET_RELAY_URL
   const activeDefaultRelay = cluster === 'devnet' ? defaultDevnetRelay : defaultMainnetRelay
-  const [customRelayUrl, setCustomRelayUrl] = useState<string | null>(null)
+  const [customRelayByCluster, setCustomRelayByCluster] = useState<Record<SolanaCluster, string | null>>({
+    devnet: null,
+    mainnet: null,
+  })
+  const customRelayUrl = customRelayByCluster[cluster]
   const relayUrl = customRelayUrl ?? activeDefaultRelay
+  const [pendingGatewayPrompt, setPendingGatewayPrompt] = useState<string | null>(null)
   const [relayDraft, setRelayDraft] = useState<string>(defaultDevnetRelay)
   const [gatewayAuthMode, setGatewayAuthMode] = useState<'none' | 'apikey' | 'bearer'>('none')
   const [gatewayAuthToken, setGatewayAuthToken] = useState<string>('')
@@ -1533,20 +1582,24 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       const gwParam = params.get('gateway')?.trim() ?? ''
       const clusterParam = params.get('cluster')?.trim().toLowerCase() ?? ''
       const initialCluster: SolanaCluster = clusterParam === 'mainnet' ? 'mainnet' : 'devnet'
-      const saved = window.localStorage.getItem(RELAY_STORAGE_KEY)
+      const savedDevnet = loadSavedRelayForCluster('devnet', initialCluster === 'devnet')
+      const savedMainnet = loadSavedRelayForCluster('mainnet', initialCluster === 'mainnet')
+      const savedForInitial = initialCluster === 'mainnet' ? savedMainnet : savedDevnet
+      const defaultForInitial = initialCluster === 'mainnet' ? defaultMainnetRelay : defaultDevnetRelay
       const sessModeRaw = window.sessionStorage.getItem(GATEWAY_AUTH_MODE_SESSION_KEY)
       const sessTok = window.sessionStorage.getItem(GATEWAY_AUTH_TOKEN_SESSION_KEY) ?? ''
       const sessOrigin = window.sessionStorage.getItem(GATEWAY_AUTH_ORIGIN_SESSION_KEY) ?? ''
       const sessMode: 'none' | 'apikey' | 'bearer' =
         sessModeRaw === 'apikey' || sessModeRaw === 'bearer' ? sessModeRaw : 'none'
-      const hasValidGwParam = Boolean(gwParam && isAllowedRelayUrl(gwParam))
-      const effectiveInitialUrl = hasValidGwParam
-        ? gwParam
-        : saved && isAllowedRelayUrl(saved)
-          ? saved
-          : initialCluster === 'mainnet'
-            ? defaultMainnetRelay
-            : defaultDevnetRelay
+      const effectiveInitialUrl = savedForInitial ?? defaultForInitial
+      const hasValidQueryGw = Boolean(gwParam && isAllowedQueryGatewayUrl(gwParam))
+      const needsConfirmGw =
+        hasValidQueryGw &&
+        normalizeRelayUrlForCompare(gwParam) !== normalizeRelayUrlForCompare(effectiveInitialUrl)
+      if (gwParam && !needsConfirmGw) {
+        // Strip invalid/loopback or redundant ?gateway= query params immediately
+        stripGatewayQueryParam()
+      }
       void Promise.resolve().then(() => {
         if (!active) return
         if (clusterParam === 'mainnet' || clusterParam === 'devnet') {
@@ -1554,9 +1607,13 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
           setCluster(initialCluster)
           setSwapOutMint(initialCluster === 'mainnet' ? USDC_MAINNET_MINT : USDC_DEVNET_MINT)
         }
-        // Only restore sessionStorage credentials when NOT overridden by ?gateway= AND origin matches
+        setCustomRelayByCluster({
+          devnet: savedDevnet,
+          mainnet: savedMainnet,
+        })
+        setRelayDraft(effectiveInitialUrl)
+        // Restore sessionStorage credentials strictly when origin matches the active (confirmed) gateway
         if (
-          !hasValidGwParam &&
           sessMode !== 'none' &&
           sessTok &&
           sessOrigin &&
@@ -1570,18 +1627,9 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
           setGatewayAuthDraftDirty(false)
           setGatewayAuthEpoch((e) => e + 1)
         }
-        if (hasValidGwParam) {
-          setCustomRelayUrl(gwParam)
-          setRelayDraft(gwParam)
-          setGatewayAuthModeDraft('none')
-          setGatewayAuthTokenDraft('')
-          setGatewayAuthDraftDirty(false)
-          setShowRelayConfig(true)
-        } else if (saved && isAllowedRelayUrl(saved)) {
-          setCustomRelayUrl(saved)
-          setRelayDraft(saved)
-        } else if (clusterParam === 'mainnet') {
-          setRelayDraft(defaultMainnetRelay)
+        // Never silently switch gateways from ?gateway= URL query params; require explicit user confirmation
+        if (needsConfirmGw) {
+          setPendingGatewayPrompt(gwParam)
         }
       })
     }
@@ -1979,28 +2027,27 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     setSyncError(null)
     setStatusMsg(null)
     resetTransientActionState()
-    if (customRelayUrl === null) {
-      const nextDefaultRelay = nextCluster === 'devnet' ? defaultDevnetRelay : defaultMainnetRelay
-      const prevOrigin = getUrlOriginSafe(relayUrl)
-      const nextOrigin = getUrlOriginSafe(nextDefaultRelay)
-      setRelayDraft(nextDefaultRelay)
-      if (prevOrigin !== nextOrigin) {
-        setGatewayAuthMode('none')
-        setGatewayAuthToken('')
-        setGatewayAuthModeDraft('none')
-        setGatewayAuthTokenDraft('')
-        setGatewayAuthDraftDirty(false)
-        gatewayAuthRef.current = { mode: 'none', token: '', origin: '' }
-        if (typeof window !== 'undefined') {
-          window.sessionStorage.removeItem(GATEWAY_AUTH_MODE_SESSION_KEY)
-          window.sessionStorage.removeItem(GATEWAY_AUTH_TOKEN_SESSION_KEY)
-          window.sessionStorage.removeItem(GATEWAY_AUTH_ORIGIN_SESSION_KEY)
-        }
-        relayInfoCacheRef.current = null
-        pinnedRelayerRef.current = null
-        lastQuotedMaxWithdrawRef.current = null
-        setGatewayAuthEpoch((v) => v + 1)
+    const nextDefaultRelay = nextCluster === 'devnet' ? defaultDevnetRelay : defaultMainnetRelay
+    const nextEffectiveRelay = customRelayByCluster[nextCluster] ?? nextDefaultRelay
+    const prevOrigin = getUrlOriginSafe(relayUrl)
+    const nextOrigin = getUrlOriginSafe(nextEffectiveRelay)
+    setRelayDraft(nextEffectiveRelay)
+    if (prevOrigin !== nextOrigin) {
+      setGatewayAuthMode('none')
+      setGatewayAuthToken('')
+      setGatewayAuthModeDraft('none')
+      setGatewayAuthTokenDraft('')
+      setGatewayAuthDraftDirty(false)
+      gatewayAuthRef.current = { mode: 'none', token: '', origin: '' }
+      if (typeof window !== 'undefined') {
+        window.sessionStorage.removeItem(GATEWAY_AUTH_MODE_SESSION_KEY)
+        window.sessionStorage.removeItem(GATEWAY_AUTH_TOKEN_SESSION_KEY)
+        window.sessionStorage.removeItem(GATEWAY_AUTH_ORIGIN_SESSION_KEY)
       }
+      relayInfoCacheRef.current = null
+      pinnedRelayerRef.current = null
+      lastQuotedMaxWithdrawRef.current = null
+      setGatewayAuthEpoch((v) => v + 1)
     }
     setSwapEscrowShard(pickRandomEscrowShard(NUM_ESCROW_SHARDS))
     setSwapOutMint(nextCluster === 'devnet' ? USDC_DEVNET_MINT : USDC_MAINNET_MINT)
@@ -3255,11 +3302,13 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         flatFloorUnits: bigint,
         effectiveBps: bigint = baseSwapFeeBps,
         flatTollUnits: bigint = 0n,
+        effectiveMaxFeeBps: bigint | null = maxSelfPayBps,
       ): {
         net: bigint
         fee: bigint
         selfPaying: boolean
         belowMinFloor?: boolean
+        exceedsMaxFeeBps?: boolean
       } => {
         if (flatFloorUnits <= 0n && effectiveBps <= 0n) {
           return { net: maxSpendableNotePair, fee: 0n, selfPaying: false }
@@ -3268,18 +3317,21 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         const baseFloor = flatFloorUnits - safeToll
         const ceilBps = (cand: bigint) =>
           effectiveBps > 0n ? (cand * effectiveBps + 9_999n) / 10_000n : 0n
-        // Exact parity with Gateway v1 `pricing.ts` (`required <= floor(basis * maxFeeBps / 10_000)`)
-        const withinMaxFeeBps = (fee: bigint, basis: bigint) =>
-          info?.feeModel
-            ? fee <= (basis * maxSelfPayBps) / 10_000n
-            : (fee * 10_000n) / basis <= maxSelfPayBps
+        // Exact parity with Gateway v1 `pricing.ts` (`required <= floor(basis * maxFeeBps / 10_000)`, or unlimited when `null`)
+        const withinMaxFeeBps = (fee: bigint, basis: bigint) => {
+          if (effectiveMaxFeeBps === null) return true
+          if (basis <= 0n) return false
+          return info?.feeModel
+            ? fee <= (basis * effectiveMaxFeeBps) / 10_000n
+            : (fee * 10_000n) / basis <= effectiveMaxFeeBps
+        }
 
         // 1. O(1) percentage-fee regime (`ceilBps(net) >= baseFloor`):
         //    `net + ceilBps(net) + safeToll <= total` -> `net <= (total - safeToll) * 10000 / (10000 + bps)`
         if (
           effectiveBps > 0n &&
           maxSpendableNotePair > safeToll &&
-          (!allowSponsoredMicroFallback || effectiveBps <= maxSelfPayBps)
+          (effectiveMaxFeeBps === null || effectiveBps <= effectiveMaxFeeBps)
         ) {
           const rem = maxSpendableNotePair - safeToll
           const n0 = (rem * 10_000n) / (10_000n + effectiveBps)
@@ -3287,7 +3339,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
             if (cand <= 0n) continue
             const pctFee = ceilBps(cand)
             const totalFee = (pctFee > baseFloor ? pctFee : baseFloor) + safeToll
-            const ratioOk = !allowSponsoredMicroFallback || withinMaxFeeBps(totalFee, cand)
+            const ratioOk = withinMaxFeeBps(totalFee, cand)
             const feeLtBasisOk = !allowSponsoredMicroFallback || totalFee < cand
             if (
               pctFee >= baseFloor &&
@@ -3305,16 +3357,23 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
           const pctAtFlat = ceilBps(candFlatNet)
           if (
             pctAtFlat <= baseFloor &&
-            flatFloorUnits < candFlatNet &&
-            (!allowSponsoredMicroFallback || withinMaxFeeBps(flatFloorUnits, candFlatNet))
+            (!allowSponsoredMicroFallback || flatFloorUnits < candFlatNet) &&
+            withinMaxFeeBps(flatFloorUnits, candFlatNet)
           ) {
             return { net: candFlatNet, fee: flatFloorUnits, selfPaying: true }
           }
           // 3. O(1) `maxSelfPayBps` cliff band (strictly guarded by `pctAtFlat <= baseFloor`)
           if (pctAtFlat <= baseFloor) {
             if (!allowSponsoredMicroFallback) {
-              if (candFlatNet > 0n) {
+              if (candFlatNet > 0n && effectiveMaxFeeBps === null) {
                 return { net: candFlatNet, fee: flatFloorUnits, selfPaying: true }
+              }
+              return {
+                net: 0n,
+                fee: flatFloorUnits,
+                selfPaying: true,
+                exceedsMaxFeeBps: candFlatNet > 0n && effectiveMaxFeeBps !== null,
+                belowMinFloor: candFlatNet <= 0n,
               }
             } else if (withinMaxFeeBps(flatFloorUnits, maxSpendableNotePair)) {
               return { net: candFlatNet, fee: flatFloorUnits, selfPaying: true }
@@ -3371,7 +3430,13 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         if (selectedRelayer) {
           pinnedRelayerRef.current = { scope: relayScope, pubkey: selectedRelayer }
         }
-        finalFeeRecipient = solved.selfPaying ? (info.feeOwner ?? selectedRelayer) : null
+        const infoFeeOwnerIsCold =
+          typeof info.feeOwner === 'string' &&
+          isValidSolanaPubkey(info.feeOwner) &&
+          info.feeOwner !== info.relayerPubkey
+        finalFeeRecipient = solved.selfPaying
+          ? (infoFeeOwnerIsCold ? info.feeOwner! : selectedRelayer)
+          : null
       } else {
         // Fixed public probe amount (10^15 base units, independent of user balance) to read
         // exact `minFlatFeeUnits`, decimals, and allowlist eligibility without leaking note size.
@@ -3507,8 +3572,27 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
             ? probeFeeTotal - probeBpsCeil
             : 0n
 
+        const effectiveMaxFeeBps: bigint | null =
+          fq.maxFeeBps === null
+            ? null
+            : typeof fq.maxFeeBps === 'number' && Number.isFinite(fq.maxFeeBps) && fq.maxFeeBps > 0
+              ? BigInt(Math.trunc(fq.maxFeeBps))
+              : maxSelfPayBps
+
         if (fq.billingMode === 'self_paying' && (flatFloorUnits > 0n || effectiveFeeBps > 0n)) {
-          const solved = solveLocalFixedPoint(flatFloorUnits, effectiveFeeBps, inferredFlatToll)
+          const solved = solveLocalFixedPoint(
+            flatFloorUnits,
+            effectiveFeeBps,
+            inferredFlatToll,
+            effectiveMaxFeeBps,
+          )
+          if (solved.exceedsMaxFeeBps) {
+            setWithdrawFeePreview(null)
+            setErrorMsg(
+              `Note balance fee ratio exceeds this gateway's maxFeeBps cap (${Number(effectiveMaxFeeBps ?? maxSelfPayBps)} bps). Switch to Direct Self-Pay or choose another gateway.`,
+            )
+            return
+          }
           if (solved.belowMinFloor) {
             setWithdrawFeePreview(null)
             setErrorMsg(
@@ -4154,6 +4238,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
 
       let payerPubkey = connected?.address ?? ''
       let feeOwnerPubkey = payerPubkey
+      let allowedWithdrawFeeOwners: string[] = [payerPubkey]
       let relayerFeeAmount = 0n
       let relayerFeeRecipient: string | null = null
       let feeShieldedAddr: string | null = null
@@ -4399,10 +4484,21 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
           pinnedPubkey && activePool.includes(pinnedPubkey)
             ? pinnedPubkey
             : info.relayerPubkey
-        feeOwnerPubkey =
-          typeof info.feeOwner === 'string' && isValidSolanaPubkey(info.feeOwner)
-            ? info.feeOwner
-            : payerPubkey
+        const infoFeeOwnerIsCold =
+          typeof info.feeOwner === 'string' &&
+          isValidSolanaPubkey(info.feeOwner) &&
+          info.feeOwner !== info.relayerPubkey
+        feeOwnerPubkey = infoFeeOwnerIsCold ? info.feeOwner! : payerPubkey
+        allowedWithdrawFeeOwners = infoFeeOwnerIsCold
+          ? [info.feeOwner!]
+          : Array.from(
+              new Set([
+                payerPubkey,
+                ...(typeof info.feeOwner === 'string' && isValidSolanaPubkey(info.feeOwner)
+                  ? [info.feeOwner]
+                  : []),
+              ]),
+            )
         pinnedRelayerRef.current = { scope: relayScope, pubkey: payerPubkey }
         let quotedOmitNf1 = omitNf1
         activeQuote = await quoteRelayerFee(omitNf1, totalIn)
@@ -4595,14 +4691,18 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       // active relayer identity (runs AFTER residual folding so no folded residual can ever bypass
       // recipient verification or silently drain shielded change).
       if (useRelayer && mode === 'withdraw' && relayerFeeAmount > 0n) {
-        const expectedFeeRecipient = isWsolUnwrap
-          ? feeOwnerPubkey
-          : deriveAssociatedTokenAddressSync(feeOwnerPubkey, mintStr, tokenProgram).address
-        if (!relayerFeeRecipient || relayerFeeRecipient !== expectedFeeRecipient) {
+        const matchedOwner = allowedWithdrawFeeOwners.find((owner) => {
+          const expected = isWsolUnwrap
+            ? owner
+            : deriveAssociatedTokenAddressSync(owner, mintStr, tokenProgram).address
+          return relayerFeeRecipient === expected
+        })
+        if (!relayerFeeRecipient || !matchedOwner) {
           throw new Error(
             'Gateway returned an unexpected fee recipient that does not match the active gateway fee owner.',
           )
         }
+        feeOwnerPubkey = matchedOwner
         const expectedWithdrawScope = `${targetCluster}|${relayUrl}|${gatewayAuthEpoch}|${mintStr}|${withdrawAmount.trim()}|${unwrapWsol}|${effectiveRelayedMissingAta}|${economyMode}`
         const matchingWithdrawPreview =
           withdrawFeePreview && withdrawFeePreview.scope === expectedWithdrawScope
@@ -5124,6 +5224,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       )
       let initialQuotedOutputs = candidateMaxBatch > 1 ? 2 : 3
       let singleMergeFallbackNote: string | null = null
+      let gatewayAllowsZeroFeeBatch = false
 
       if (useRelayer) {
         if (!isVaultActive()) return
@@ -5133,13 +5234,19 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         if (!relayInfo.relayerPubkey) {
           throw new Error(`Relayer at ${relayUrl} has no fee payer for ${targetCluster}`)
         }
-        // H-6: Respect `supportedOperations.transfer.maxBatchSize` advertised by `/v1/info`
-        // (1 when relayer has no shielded FVK; up to 4 when shielded cm2 fees are enabled).
+        // H-6: Respect `supportedOperations.transfer.maxBatchSize` & `capabilities` advertised by `/v1/info`
+        // (up to 4 when shielded cm2 fees are enabled OR standalone `free`/`offchain` gateway advertises `batch-private`).
+        const supportsBatchPrivate =
+          (typeof relayInfo.supportedOperations?.transfer?.maxBatchSize === 'number' &&
+            relayInfo.supportedOperations.transfer.maxBatchSize > 1) ||
+          (Array.isArray(relayInfo.capabilities) && relayInfo.capabilities.includes('batch-private'))
+        gatewayAllowsZeroFeeBatch =
+          supportsBatchPrivate && (relayInfo.feeModel === 'free' || relayInfo.feeModel === 'offchain')
         const relayMaxBatch =
           typeof relayInfo.supportedOperations?.transfer?.maxBatchSize === 'number' &&
           relayInfo.supportedOperations.transfer.maxBatchSize >= 1
             ? Math.trunc(relayInfo.supportedOperations.transfer.maxBatchSize)
-            : relayInfo.relayerShieldedAddress
+            : relayInfo.relayerShieldedAddress || gatewayAllowsZeroFeeBatch
               ? MAX_PARALLEL_MERGE_IXS
               : 1
         if (candidateMaxBatch > relayMaxBatch) {
@@ -5220,9 +5327,12 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       }
 
       let effectiveShieldedFee = useRelayer && feeShieldedAddr ? relayerFeePerIx : 0n
-      // Relayer requires self-paying fees for multi-ix batches (`isSelfPaying === true`).
-      // Cap batch size to 1 whenever sponsored / Devnet / unpriced (`effectiveShieldedFee === 0n`).
-      const maxBatch = useRelayer && effectiveShieldedFee === 0n ? 1 : candidateMaxBatch
+      // Legacy relays and hybrid/onchain gateways require self-paying fees for multi-ix batches;
+      // standalone `free`/`offchain` Gateways advertising `batch-private` accept multi-ix zero-fee batches.
+      const maxBatch =
+        useRelayer && effectiveShieldedFee === 0n && !gatewayAllowsZeroFeeBatch
+          ? 1
+          : candidateMaxBatch
       let validPairs = buildValidPairs(effectiveShieldedFee, maxBatch)
       if (validPairs.length === 0) {
         throw new Error(
@@ -5924,6 +6034,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       const relayClient = createRelayClient(relayUrl)
       let payerPubkey = connected?.address ?? ''
       let feeOwnerPubkey = payerPubkey
+      let allowedSwapFeeOwners: string[] = [payerPubkey]
       let relayerFeeAmount = 0n
       let relayerFeeRecipient: string | null = null
       let relaySetupAtas: RelaySetupAta[] = []
@@ -6037,10 +6148,21 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
           swapQuoteRelayerPubkey && activePool.includes(swapQuoteRelayerPubkey)
             ? swapQuoteRelayerPubkey
             : info.relayerPubkey
-        feeOwnerPubkey =
-          typeof info.feeOwner === 'string' && isValidSolanaPubkey(info.feeOwner)
-            ? info.feeOwner
-            : payerPubkey
+        const infoFeeOwnerIsCold =
+          typeof info.feeOwner === 'string' &&
+          isValidSolanaPubkey(info.feeOwner) &&
+          info.feeOwner !== info.relayerPubkey
+        feeOwnerPubkey = infoFeeOwnerIsCold ? info.feeOwner! : payerPubkey
+        allowedSwapFeeOwners = infoFeeOwnerIsCold
+          ? [info.feeOwner!]
+          : Array.from(
+              new Set([
+                payerPubkey,
+                ...(typeof info.feeOwner === 'string' && isValidSolanaPubkey(info.feeOwner)
+                  ? [info.feeOwner]
+                  : []),
+              ]),
+            )
         const swapRelayScope = `${targetCluster}|${relayUrl}`
         setSwapQuoteRelayerPubkey(payerPubkey)
         pinnedRelayerRef.current = { scope: swapRelayScope, pubkey: payerPubkey }
@@ -6206,11 +6328,23 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
           }
         }
 
-        if (needsSwapFeeAtaSetup) {
+        if (relayerFeeAmount > 0n) {
           const feeMint = swapFeeOnOutput ? swapOutMint : inMintStr
           const feeTp = swapFeeOnOutput ? outTokenProgram : inTokenProgram
-          if (!relaySetupAtas.some((a) => a.owner === feeOwnerPubkey && a.mint === feeMint)) {
-            relaySetupAtas.push({ owner: feeOwnerPubkey, mint: feeMint, tokenProgram: feeTp })
+          const matchedSwapOwner = allowedSwapFeeOwners.find(
+            (owner) =>
+              deriveAssociatedTokenAddressSync(owner, feeMint, feeTp).address === relayerFeeRecipient,
+          )
+          if (!relayerFeeRecipient || !matchedSwapOwner) {
+            throw new Error(
+              'Gateway returned an unexpected swap fee recipient that does not match the active gateway fee owner ATA.',
+            )
+          }
+          feeOwnerPubkey = matchedSwapOwner
+          if (needsSwapFeeAtaSetup) {
+            if (!relaySetupAtas.some((a) => a.owner === feeOwnerPubkey && a.mint === feeMint)) {
+              relaySetupAtas.push({ owner: feeOwnerPubkey, mint: feeMint, tokenProgram: feeTp })
+            }
           }
         }
       } else {
@@ -6974,6 +7108,26 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         setPubSolLamports(0n)
         setPubTokens([])
         setDepositSource(DEPOSIT_NATIVE_SOL)
+        const nextDefaultRelay = restored.cluster === 'devnet' ? defaultDevnetRelay : defaultMainnetRelay
+        const nextEffectiveRelay = customRelayByCluster[restored.cluster] ?? nextDefaultRelay
+        setRelayDraft(nextEffectiveRelay)
+        if (getUrlOriginSafe(relayUrl) !== getUrlOriginSafe(nextEffectiveRelay)) {
+          setGatewayAuthMode('none')
+          setGatewayAuthToken('')
+          setGatewayAuthModeDraft('none')
+          setGatewayAuthTokenDraft('')
+          setGatewayAuthDraftDirty(false)
+          gatewayAuthRef.current = { mode: 'none', token: '', origin: '' }
+          if (typeof window !== 'undefined') {
+            window.sessionStorage.removeItem(GATEWAY_AUTH_MODE_SESSION_KEY)
+            window.sessionStorage.removeItem(GATEWAY_AUTH_TOKEN_SESSION_KEY)
+            window.sessionStorage.removeItem(GATEWAY_AUTH_ORIGIN_SESSION_KEY)
+          }
+          relayInfoCacheRef.current = null
+          pinnedRelayerRef.current = null
+          lastQuotedMaxWithdrawRef.current = null
+          setGatewayAuthEpoch((v) => v + 1)
+        }
       }
       clusterRef.current = restored.cluster
       setBirthdayByCluster(restoredSlots)
@@ -7066,6 +7220,81 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
           Pre-audit release with active program upgrade authority (open for independent security review &amp; community Phase-2 contributions).
         </span>
       </div>
+
+      {pendingGatewayPrompt && (
+        <div className="lv-notice-bar is-warn" role="alert" data-testid="gateway-switch-banner">
+          <AlertCircle size={15} />
+          <span style={{ flex: 1 }}>
+            <span className="lv-strong">External link requested a custom Gateway:</span>{' '}
+            <code className="mono">{pendingGatewayPrompt}</code>. Switching routes future relayed quotes and transactions through this operator instead of{' '}
+            <code className="mono">{(() => { try { return new URL(relayUrl).host } catch { return relayUrl } })()}</code>.
+          </span>
+          <button
+            type="button"
+            className="lv-mini-btn"
+            onClick={() => {
+              const target = pendingGatewayPrompt.trim()
+              if (!isAllowedQueryGatewayUrl(target)) {
+                setPendingGatewayPrompt(null)
+                stripGatewayQueryParam()
+                return
+              }
+              const isDefaultForCluster =
+                normalizeRelayUrlForCompare(target) === normalizeRelayUrlForCompare(activeDefaultRelay)
+              maxSendSeqRef.current += 1
+              maxWithdrawSeqRef.current += 1
+              maxSwapSeqRef.current += 1
+              setQuotingMaxSend(false)
+              setQuotingMaxWithdraw(false)
+              setQuotingMaxSwap(false)
+              lastQuotedMaxWithdrawRef.current = null
+              relayInfoCacheRef.current = null
+              pinnedRelayerRef.current = null
+              setSendFeePreview(null)
+              setWithdrawFeePreview(null)
+              setMergeFeeApproval(null)
+              setGatewayAuthMode('none')
+              setGatewayAuthToken('')
+              setGatewayAuthModeDraft('none')
+              setGatewayAuthTokenDraft('')
+              setGatewayAuthDraftDirty(false)
+              gatewayAuthRef.current = { mode: 'none', token: '', origin: '' }
+              if (typeof window !== 'undefined') {
+                window.sessionStorage.removeItem(GATEWAY_AUTH_MODE_SESSION_KEY)
+                window.sessionStorage.removeItem(GATEWAY_AUTH_TOKEN_SESSION_KEY)
+                window.sessionStorage.removeItem(GATEWAY_AUTH_ORIGIN_SESSION_KEY)
+                if (isDefaultForCluster) {
+                  window.localStorage.removeItem(getRelayStorageKey(cluster))
+                } else {
+                  window.localStorage.setItem(getRelayStorageKey(cluster), target)
+                }
+              }
+              setCustomRelayByCluster((prev) => ({
+                ...prev,
+                [cluster]: isDefaultForCluster ? null : target,
+              }))
+              setRelayDraft(isDefaultForCluster ? activeDefaultRelay : target)
+              setGatewayAuthEpoch((v) => v + 1)
+              setPendingGatewayPrompt(null)
+              setErrorMsg(null)
+              setShowRelayConfig(false)
+              stripGatewayQueryParam()
+            }}
+          >
+            Switch to {(() => { try { return new URL(pendingGatewayPrompt).host } catch { return 'gateway' } })()}
+          </button>
+          <button
+            type="button"
+            className="lv-mini-btn"
+            onClick={() => {
+              setPendingGatewayPrompt(null)
+              stripGatewayQueryParam()
+            }}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {rootHistoryMigrationInProgress && (
         <div className="lv-notice-bar is-warn">
@@ -7488,15 +7717,15 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                       value={relayDraft}
                       onChange={(e) => {
                         const nextUrl = e.target.value
+                        const prevDraftOrigin = getUrlOriginSafe(relayDraft.trim())
+                        const nextDraftOrigin = getUrlOriginSafe(nextUrl.trim())
                         setRelayDraft(nextUrl)
-                        // If user switches to a different gateway origin without editing auth draft,
-                        // wipe old gateway credentials from the draft so they cannot be re-bound on Save.
-                        if (
-                          !gatewayAuthDraftDirty &&
-                          getUrlOriginSafe(nextUrl.trim()) !== getUrlOriginSafe(relayUrl)
-                        ) {
+                        // Always wipe draft credentials whenever the draft URL's origin changes
+                        // (even if the user previously edited the auth draft for another origin).
+                        if (nextDraftOrigin !== prevDraftOrigin) {
                           setGatewayAuthModeDraft('none')
                           setGatewayAuthTokenDraft('')
+                          setGatewayAuthDraftDirty(false)
                         }
                       }}
                       placeholder={activeDefaultRelay}
@@ -7588,10 +7817,22 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                             window.sessionStorage.removeItem(GATEWAY_AUTH_TOKEN_SESSION_KEY)
                             window.sessionStorage.removeItem(GATEWAY_AUTH_ORIGIN_SESSION_KEY)
                           }
+                          const isDefaultForCluster =
+                            normalizeRelayUrlForCompare(trimmedRelay) ===
+                            normalizeRelayUrlForCompare(activeDefaultRelay)
                           setGatewayAuthEpoch((v) => v + 1)
-                          setRelayDraft(trimmedRelay)
-                          setCustomRelayUrl(trimmedRelay)
-                          window.localStorage.setItem(RELAY_STORAGE_KEY, trimmedRelay)
+                          setRelayDraft(isDefaultForCluster ? activeDefaultRelay : trimmedRelay)
+                          setCustomRelayByCluster((prev) => ({
+                            ...prev,
+                            [cluster]: isDefaultForCluster ? null : trimmedRelay,
+                          }))
+                          if (isDefaultForCluster) {
+                            window.localStorage.removeItem(getRelayStorageKey(cluster))
+                          } else {
+                            window.localStorage.setItem(getRelayStorageKey(cluster), trimmedRelay)
+                          }
+                          setPendingGatewayPrompt(null)
+                          stripGatewayQueryParam()
                           setErrorMsg(null)
                           setShowRelayConfig(false)
                         } else {
@@ -7618,7 +7859,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                           setSendFeePreview(null)
                           setWithdrawFeePreview(null)
                           setMergeFeeApproval(null)
-                          setCustomRelayUrl(null)
+                          setCustomRelayByCluster((prev) => ({ ...prev, [cluster]: null }))
                           setRelayDraft(activeDefaultRelay)
                           setGatewayAuthMode('none')
                           setGatewayAuthToken('')
@@ -7626,11 +7867,14 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                           setGatewayAuthTokenDraft('')
                           setGatewayAuthDraftDirty(false)
                           gatewayAuthRef.current = { mode: 'none', token: '', origin: '' }
+                          window.localStorage.removeItem(getRelayStorageKey(cluster))
                           window.localStorage.removeItem(RELAY_STORAGE_KEY)
                           window.sessionStorage.removeItem(GATEWAY_AUTH_MODE_SESSION_KEY)
                           window.sessionStorage.removeItem(GATEWAY_AUTH_TOKEN_SESSION_KEY)
                           window.sessionStorage.removeItem(GATEWAY_AUTH_ORIGIN_SESSION_KEY)
                           setGatewayAuthEpoch((v) => v + 1)
+                          setPendingGatewayPrompt(null)
+                          stripGatewayQueryParam()
                           setErrorMsg(null)
                           setShowRelayConfig(false)
                         }}

@@ -14,6 +14,7 @@ import {
   ASSET_MODE_PUBLIC,
   AUDREN_PROGRAM_ID,
   CU_LIMIT_DEPOSIT,
+  CU_LIMIT_EXEC_VIA_ESCROW_BASE,
   CU_LIMIT_TRANSACT_FULL_EXIT,
   CU_LIMIT_TRANSACT_PRIVATE,
   CU_LIMIT_TRANSACT_WITHDRAW,
@@ -48,6 +49,7 @@ import {
   audrenInstructionToSolana,
   base58Decode,
   buildDepositInstruction,
+  buildExecViaEscrowInstruction,
   buildTransactInstruction,
   buildWitnessFromFrozenSubsiblings,
   computeMerkleRoot4Ary,
@@ -663,6 +665,105 @@ async function main() {
     throw new Error(
       `Expected opaque 403 POLICY_DENIED for blocked Tag 5 accounts[17] relayer_fee_acc, got ${blockedFeeAccRes.status}: ${await blockedFeeAccRes.text()}`,
     )
+  }
+
+  // Regression: Tag 6 ExecViaEscrow post-simulation screening catches mid-CPI SPL account initialization to a sanctioned owner
+  const execRouterProg = 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4'
+  const execRouterAcc = '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P'
+  const execIx = buildExecViaEscrowInstruction({
+    payer: cleanPayer,
+    poolId: 0,
+    rootRingKind: ROOT_RING_SLOT,
+    rootRingIdx: 0,
+    outLaneId: 0,
+    outSubSeq: 0n,
+    outRootSeq: 0n,
+    outMemoSeq: 0n,
+    outNfSeq: 0n,
+    escrowShard: 0,
+    changeMask: 0,
+    feeOnOutput: true,
+    proof192: new Uint8Array(192).fill(1),
+    nf0: new Uint8Array(32).fill(3),
+    nf1: new Uint8Array(32),
+    cm0: new Uint8Array(32),
+    cm1: new Uint8Array(32),
+    cm2: new Uint8Array(32),
+    inLeg: { mint: WSOL_MINT },
+    outLeg: { mint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v' },
+    amountIn: 1_000_000n,
+    relayerFeeAmount: 0n,
+    minAmountOut: 100n,
+    outStealthOwner: new Uint8Array(32).fill(4),
+    outBlinding: new Uint8Array(32).fill(5),
+    dynMemoHead: new Uint8Array(34).fill(6),
+    dynMemoMask: new Uint8Array(72).fill(7),
+    changeMemos: new Uint8Array(0),
+    routerProg: execRouterProg,
+    routerIxData: new Uint8Array([1, 2, 3]),
+    routerAccounts: [{ pubkey: execRouterAcc, isSigner: false, isWritable: true }],
+  })
+  const execWire = compileKitV0Transaction({
+    feePayer: cleanPayer,
+    recentBlockhash: '11111111111111111111111111111111',
+    lastValidBlockHeight: 1n,
+    instructions: [audrenInstructionToSolana(execIx)],
+    computeUnitLimit: CU_LIMIT_EXEC_VIA_ESCROW_BASE,
+    lookupTables: getPool0LookupTable('mainnet'),
+  })
+  const fakePostSimSpl = new Uint8Array(165)
+  fakePostSimSpl.set(base58Decode(WSOL_MINT), 0)
+  fakePostSimSpl.set(base58Decode(blockedDepositor), 32) // owner = sanctioned address initialized mid-CPI
+  fakePostSimSpl[108] = 1 // SPL Token AccountState::Initialized
+  let postSimRpcSimulated = false
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    const rpcReq = JSON.parse(String(init?.body ?? '{}')) as { method?: string }
+    if (rpcReq.method === 'getMultipleAccounts') {
+      // Account does not exist pre-simulation
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { value: [null] } }))
+    }
+    if (rpcReq.method === 'simulateTransaction') {
+      postSimRpcSimulated = true
+      return new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            value: {
+              err: null,
+              accounts: [
+                {
+                  owner: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+                  data: [Buffer.from(fakePostSimSpl).toString('base64'), 'base64'],
+                },
+              ],
+            },
+          },
+        }),
+      )
+    }
+    throw new Error(`Unexpected RPC call after post-sim denial: ${rpcReq.method}`)
+  }) as typeof fetch
+  try {
+    const blockedExecRes = await webWorker.fetch(
+      new Request('https://audren.xyz/api/rpc/send', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: 'https://audren.xyz',
+          'sec-fetch-site': 'same-origin',
+        },
+        body: JSON.stringify({ cluster: 'mainnet', transactionB64: Buffer.from(execWire).toString('base64') }),
+      }),
+      envWithScreening,
+    )
+    if (!postSimRpcSimulated || blockedExecRes.status !== 403) {
+      throw new Error(
+        `Expected post-sim opaque 403 POLICY_DENIED for Tag 6 ExecViaEscrow CPI SPL owner, got ${blockedExecRes.status} (simulated=${postSimRpcSimulated}): ${await blockedExecRes.text()}`,
+      )
+    }
+  } finally {
+    globalThis.fetch = origFetch
   }
 
   console.log(

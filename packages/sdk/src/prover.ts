@@ -16,9 +16,9 @@ import {
   PROVE_OUTPUT_BYTES,
   TOTAL_DEPTH_4ARY,
   WITNESS_TOTAL_BYTES,
-} from './constants.ts';
-import { frToBeBytes } from './poseidon.ts';
-import { emptyMerklePath4Ary, type MerklePath4Ary } from './store.ts';
+} from './constants.js';
+import { frToBeBytes } from './poseidon.js';
+import { emptyMerklePath4Ary, type MerklePath4Ary } from './store.js';
 
 export interface JoinSplitInputWitness {
   spendSk: bigint;

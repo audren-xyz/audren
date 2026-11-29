@@ -62,8 +62,8 @@ import {
   VK_ID_DEFAULT,
   WITHDRAW_FLAG_UNWRAP_WSOL,
   WSOL_MINT,
-} from './constants.ts';
-import { MAX_LEAVES_PER_LANE } from './layout.ts';
+} from './constants.js';
+import { MAX_LEAVES_PER_LANE } from './layout.js';
 import {
   base58Decode,
   base58Encode,
@@ -81,9 +81,9 @@ import {
   deriveUnwrapPdaSync,
   deriveVaultAuthPdaSync,
   toPubkeyBytes,
-} from './pda.ts';
-import { bytes32ToFrMasked, frToBeBytes } from './poseidon.ts';
-import { prepareEscrowAccountsForAudren, type RouterAccountMeta } from './swap.ts';
+} from './pda.js';
+import { bytes32ToFrMasked, frToBeBytes } from './poseidon.js';
+import { prepareEscrowAccountsForAudren, type RouterAccountMeta } from './swap.js';
 
 const utf8Encoder = new TextEncoder();
 

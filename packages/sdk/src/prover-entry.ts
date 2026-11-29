@@ -1,1 +1,1 @@
-export * from './prover.ts';
+export * from './prover.js';

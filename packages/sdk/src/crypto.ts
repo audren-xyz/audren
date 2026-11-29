@@ -25,7 +25,7 @@ import {
   MEMO_VERSION_V1,
   NUM_ESCROW_SHARDS,
   NUM_LANES,
-} from './constants.ts';
+} from './constants.js';
 import {
   bytes32ToFrMasked,
   computeNoteCommitment,
@@ -33,7 +33,7 @@ import {
   deriveStealthOwner,
   frFromBeBytesStrict,
   frToBeBytes,
-} from './poseidon.ts';
+} from './poseidon.js';
 
 const utf8Encoder = new TextEncoder();
 const DYN_MAGIC_BYTES = utf8Encoder.encode(DYN_MEMO_MAGIC);

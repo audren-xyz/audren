@@ -19,7 +19,7 @@ import {
   DOMAIN_STEALTH,
   NUM_LANES,
   ZERO_HASHES_4ARY,
-} from './constants.ts';
+} from './constants.js';
 import {
   POSEIDON_PARAMS,
   POSEIDON_PARAMS_3,
@@ -27,7 +27,7 @@ import {
   POSEIDON_PARAMS_5,
   POSEIDON_PARAMS_6,
   type PoseidonParams,
-} from './poseidon-constants.ts';
+} from './poseidon-constants.js';
 
 const utf8Encoder = new TextEncoder();
 const ASSET_ID_DOMAIN_BYTES = utf8Encoder.encode(ASSET_ID_DOMAIN);

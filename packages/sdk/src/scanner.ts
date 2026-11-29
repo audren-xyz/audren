@@ -48,15 +48,15 @@ import {
   SUBTREE_LEAVES,
   SUBTREE_LEVELS_4ARY,
   ZERO_HASHES_4ARY,
-} from './constants.ts';
+} from './constants.js';
 import {
   canonicalizePublicEpk,
   checkMemoPayloadForScan,
   checkMemoViewTag,
   tryDecryptAndVerifyMemoEntry,
   type DecryptedMemo,
-} from './crypto.ts';
-import type { FullViewingKey } from './keys.ts';
+} from './crypto.js';
+import type { FullViewingKey } from './keys.js';
 import {
   MAX_LEAVES_PER_LANE,
   decodeGlobalRootHistory,
@@ -74,7 +74,7 @@ import {
   type DecodedMemoPage,
   type DecodedPoolState,
   type RootSnapshotChoice,
-} from './layout.ts';
+} from './layout.js';
 import {
   base58Decode,
   deriveLanePdaSync,
@@ -84,21 +84,21 @@ import {
   deriveRootsPdaSync,
   deriveSubrootPdaSync,
   deriveSubtreePdaSync,
-} from './pda.ts';
+} from './pda.js';
 import {
   computeSubtree256Root,
   computeSuperRoot4Ary,
   frFromBeBytesStrict,
   frToBeBytes,
   poseidon4,
-} from './poseidon.ts';
+} from './poseidon.js';
 import {
   buildHistoricalWitness4Ary,
   computeMerkleRoot4Ary,
   extractIntraSubtreeSiblings,
   type CompactWalletStore,
   type MerklePath4Ary,
-} from './store.ts';
+} from './store.js';
 
 const RPC_BATCH_CHUNK = 100;
 const utf8Encoder = new TextEncoder();

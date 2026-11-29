@@ -2536,6 +2536,25 @@ test('AudrenRelayClient supports transfer privacy, zero-crank info, and multi-ix
   const origFetch = globalThis.fetch;
   globalThis.fetch = async (url, init) => {
     calls.push({ url: String(url), init });
+    if (String(url).endsWith('/health')) {
+      return new Response(
+        JSON.stringify({ ok: true, spec: 'audren-gateway/v1', cluster: 'devnet' }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    if (String(url).includes('/v1/stats')) {
+      return new Response(
+        JSON.stringify({ error: 'Payment required', code: 'PAYMENT_REQUIRED' }),
+        {
+          status: 402,
+          headers: {
+            'content-type': 'application/json',
+            'payment-required': 'x402-usdc-v1',
+            'www-authenticate': 'Bearer realm="audren-gateway"',
+          },
+        },
+      );
+    }
     if (String(url).includes('/v1/info')) {
       return new Response(
         JSON.stringify({
@@ -2651,6 +2670,27 @@ test('AudrenRelayClient supports transfer privacy, zero-crank info, and multi-ix
     assert.equal(info.rootsPda, deriveRootsPdaSync(0).address);
     assert.equal(info.rootHistory?.slotCount, 12);
 
+    // Zero-arg getInfo() omits ?cluster= so standalone devnet/mainnet Gateways never 400 CLUSTER_MISMATCH
+    await client.getInfo();
+    const zeroArgInfoUrl = new URL(calls[5].url);
+    assert.equal(zeroArgInfoUrl.pathname, '/v1/info');
+    assert.equal(zeroArgInfoUrl.search, '');
+
+    // getHealth() calls /health
+    const health = await client.getHealth();
+    assert.equal(health.ok, true);
+    assert.equal(health.spec, 'audren-gateway/v1');
+
+    // AudrenRelayError exposes lowercased response headers (payment-required, www-authenticate)
+    await assert.rejects(
+      () => client.getStats(),
+      (err) =>
+        err?.status === 402 &&
+        err?.code === 'PAYMENT_REQUIRED' &&
+        err?.headers?.['payment-required'] === 'x402-usdc-v1' &&
+        err?.headers?.['www-authenticate'] === 'Bearer realm="audren-gateway"',
+    );
+
     // Multi-ix batch submit (parallel 2 -> 1 private Transact merges in 1 Solana Tx v1)
     const batchRes = await client.submitRelayedInstruction({
       cluster: 'mainnet',
@@ -2660,7 +2700,7 @@ test('AudrenRelayClient supports transfer privacy, zero-crank info, and multi-ix
       ],
     });
     assert.equal(batchRes.signature, 'batchSig999');
-    const submittedBody = JSON.parse(calls[5].init.body);
+    const submittedBody = JSON.parse(calls[calls.length - 1].init.body);
     assert.equal(submittedBody.instructions.length, 2);
 
     // Reject empty submit payload

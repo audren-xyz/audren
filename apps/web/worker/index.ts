@@ -1005,6 +1005,8 @@ async function solanaRpc<T>(env: Env, cluster: Cluster, method: string, params: 
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      redirect: 'error',
+      signal: AbortSignal.timeout(15_000),
     })
   } catch {
     throw new Error(`Solana RPC ${method} transport error`)
@@ -1643,11 +1645,19 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
 
     const directAddressesToScreen = new Set<string>(signers)
     const splAccountsToDecode = new Set<string>()
-    const screenSlot = (keys: Array<string | null>, idx: number, decodeSpl = false) => {
+    const execPostSimProbeAddrs = new Set<string>()
+    let hasExecViaEscrow = false
+    const screenSlot = (
+      keys: Array<string | null>,
+      idx: number,
+      decodeSpl = false,
+      trackPostSim = false,
+    ) => {
       const addr = idx >= 0 && idx < keys.length ? keys[idx] : null
       if (addr) {
         directAddressesToScreen.add(addr)
         if (decodeSpl) splAccountsToDecode.add(addr)
+        if (trackPostSim) execPostSimProbeAddrs.add(addr)
       } else {
         hasUnresolvedScreenedSlot = true
       }
@@ -1693,6 +1703,7 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
             }
           }
         } else if (tag === TAG_EXEC_VIA_ESCROW) {
+          hasExecViaEscrow = true
           const flags = ix.data[9] ?? 0
           const feeOnOutput = (flags & EXEC_FLAG_FEE_ON_OUTPUT) !== 0
           const relayerFee = readU64Le(ix.data, 380)
@@ -1701,16 +1712,16 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
           screenSlot(resolvedKeys, 12, false) // routerProg
           screenSlot(resolvedKeys, 15, false) // mint_in
           if (hasInFee) {
-            screenSlot(resolvedKeys, 19, true) // input-leg fee_ata
+            screenSlot(resolvedKeys, 19, true, true) // input-leg fee_ata
           }
           const outLegStart = hasInFee ? 20 : 19
           screenSlot(resolvedKeys, outLegStart + 1, false) // mint_out
           if (hasOutFee) {
-            screenSlot(resolvedKeys, outLegStart + 5, true) // output-leg fee_ata
+            screenSlot(resolvedKeys, outLegStart + 5, true, true) // output-leg fee_ata
           }
           const routerStart = outLegStart + 5 + (hasOutFee ? 1 : 0) + popcountMask(flags & 0x07)
           for (let k = routerStart; k < resolvedKeys.length; k++) {
-            screenSlot(resolvedKeys, k, true) // all external router accounts
+            screenSlot(resolvedKeys, k, true, true) // all external router accounts
           }
         }
       }
@@ -1756,6 +1767,55 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
           { error: 'Screening service unavailable', code: 'SCREENING_UNAVAILABLE' },
           503,
         )
+      }
+    }
+    // Parity with Gateway v1 post-simulation screening: on Tag 6 ExecViaEscrow, simulate and decode
+    // post-CPI SPL/Token-2022 authorities to catch mid-CPI InitializeAccount3 / SetAuthority transfers
+    // to sanctioned owners.
+    if (hasExecViaEscrow && execPostSimProbeAddrs.size > 0) {
+      let simRes: {
+        value?: {
+          err?: unknown
+          accounts?: Array<{ owner?: string; data?: [string, string] } | null>
+        }
+      }
+      try {
+        simRes = await solanaRpc(env, cluster, 'simulateTransaction', [
+          body.transactionB64,
+          {
+            encoding: 'base64',
+            commitment: 'confirmed',
+            sigVerify: false,
+            replaceRecentBlockhash: true,
+            accounts: {
+              encoding: 'base64',
+              addresses: Array.from(execPostSimProbeAddrs),
+            },
+          },
+        ])
+      } catch {
+        return jsonResponse(
+          { error: 'Screening service unavailable', code: 'SCREENING_UNAVAILABLE' },
+          503,
+        )
+      }
+      if (simRes?.value?.err) {
+        return jsonResponse(
+          { error: 'Transaction simulation failed', code: 'SIMULATION_FAILED' },
+          422,
+        )
+      }
+      for (const acc of simRes?.value?.accounts ?? []) {
+        if (!acc?.owner || !acc.data?.[0]) continue
+        const decodedAuths = decodeSplAccountAuthorities(acc.owner, fromBase64(acc.data[0]))
+        for (const authAddr of decodedAuths) {
+          if (loaded.blockedSet.has(authAddr)) {
+            return jsonResponse(
+              { error: 'Request denied by operator policy', code: 'POLICY_DENIED' },
+              403,
+            )
+          }
+        }
       }
     }
   }

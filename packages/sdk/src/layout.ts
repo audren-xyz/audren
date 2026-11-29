@@ -106,8 +106,8 @@ import {
   SUBTREE_MAGIC,
   SUBTREE_PAGE_LEN,
   ZERO_HASHES_4ARY,
-} from './constants.ts';
-import { base58Encode } from './pda.ts';
+} from './constants.js';
+import { base58Encode } from './pda.js';
 
 /** Maximum note commitments per lane (`4^18 = 2^36 = 68,719,476,736`). */
 export const MAX_LEAVES_PER_LANE = 1n << 36n;

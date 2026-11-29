@@ -34,7 +34,8 @@ Never print or commit `.credentials/npm-publish.npmrc` or `.credentials/npm-owne
 ### A. Publishing a New Release to npm
 
 1. **Bump version:**
-   - Remember `idl/verify-idl.py` enforces unified release version parity across all 12 manifests (`Cargo.toml`, `program/Cargo.toml`, `crates/*/Cargo.toml`, `tests/*/Cargo.toml`, `packages/sdk/package.json`, `apps/{relay,web}/package.json`, `packages/kotlin/build.gradle.kts`) plus `idl/security.json`, `apps/web/lib/protocol.ts`, `apps/web/scripts/e2e-full-audit.ts`, and `README.md`. Bump all aligned manifests together (or run a coordinated patch release), then run `python3 idl/generate-idl.py && python3 idl/verify-idl.py`.
+   - **Independent TypeScript SDK patch release (e.g. `1.3.0` -> `1.3.1`):** Bump ONLY `packages/sdk/package.json` within the deployed on-chain protocol's `MAJOR.MINOR` series (`idl/verify-idl.py` allows `packages/sdk` `MAJOR.MINOR == program/Cargo.toml` with `patch >= prog_patch` without touching frozen `program/Cargo.toml`, `ceremony/transcript.json`, or IDLs).
+   - **Full protocol / minor release (e.g. `1.4.0`):** Bump all 12 aligned manifests (`Cargo.toml`, `program/Cargo.toml`, `crates/*/Cargo.toml`, `tests/*/Cargo.toml`, `packages/sdk/package.json`, `apps/{relay,web}/package.json`, `packages/kotlin/build.gradle.kts`) plus `idl/security.json`, `apps/web/lib/protocol.ts`, `apps/web/scripts/e2e-full-audit.ts`, and `README.md`, then run `python3 idl/generate-idl.py && python3 idl/verify-idl.py`.
 2. **Build, verify tests & inspect exact tarball contents (zero leaked files):**
    ```bash
    CI=1 npx --yes pnpm@10 --dir packages/sdk install --frozen-lockfile

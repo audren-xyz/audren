@@ -23,10 +23,10 @@ import {
   SUBTREE_LEVELS_4ARY,
   TOTAL_DEPTH_4ARY,
   ZERO_HASHES_4ARY,
-} from './constants.ts';
-import { tryDecryptAndVerifyMemoEntry, type DecryptedMemo } from './crypto.ts';
-import type { FullViewingKey, SelectiveDisclosureProof } from './keys.ts';
-import { fvkRealNullifier, fvkStealthOwner } from './keys.ts';
+} from './constants.js';
+import { tryDecryptAndVerifyMemoEntry, type DecryptedMemo } from './crypto.js';
+import type { FullViewingKey, SelectiveDisclosureProof } from './keys.js';
+import { fvkRealNullifier, fvkStealthOwner } from './keys.js';
 import {
   MAX_LEAVES_PER_LANE,
   decodeMemoPage,
@@ -36,7 +36,7 @@ import {
   selectRootSnapshotForNotes,
   type DecodedGlobalRootHistory,
   type RootSnapshotChoice,
-} from './layout.ts';
+} from './layout.js';
 
 const MAX_SUBROOTS_PER_LANE = MAX_LEAVES_PER_LANE / BigInt(SUBTREE_LEAVES);
 const U32_MAX = 0xffff_ffff;
@@ -62,8 +62,8 @@ import {
   frFromBeBytesStrict,
   frToBeBytes,
   poseidon4,
-} from './poseidon.ts';
-import { validateGlobalRootHistory, validateRootSnapshotChoice } from './scanner.ts';
+} from './poseidon.js';
+import { validateGlobalRootHistory, validateRootSnapshotChoice } from './scanner.js';
 
 export interface MerklePath4Ary {
   siblings: bigint[][]; // [20][3]
