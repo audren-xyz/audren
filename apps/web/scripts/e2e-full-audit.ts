@@ -766,6 +766,12 @@ async function main() {
     globalThis.fetch = origFetch
   }
 
+  // Regression: Cloudflare Workers (`workerd`) throws synchronously on `redirect: 'error'` — enforce `redirect: 'manual'`
+  const workerSource = await readFile(resolve('worker/index.ts'), 'utf8')
+  if (/redirect\s*:\s*['"]error['"]/.test(workerSource)) {
+    throw new Error("apps/web/worker/index.ts must use redirect: 'manual' (Cloudflare workerd throws on redirect: 'error')")
+  }
+
   console.log(
     `Audren v1.3.0 full crypto + GlobalRootHistory + Bech32m + Pool #0 ALT (${v0Wire.byteLength} B v0) + Worker CSRF/headers/OpenPage23/Layer1-Screening + WASM prover audit PASSED (192 B Groth16 in ${ms} ms)`,
   )

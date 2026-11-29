@@ -346,8 +346,8 @@ export function GatewaysExperience() {
     if (feeModel === 'onchain' || feeModel === 'hybrid') {
       lines.push(
         feeModel === 'onchain'
-          ? '# Required for private transfers in onchain mode: read-only FullViewingKey JSON {"spend_pk_hex":"...","view_sk_hex":"..."}'
-          : '# Optional read-only FullViewingKey JSON {"spend_pk_hex":"...","view_sk_hex":"..."} for Mode 1 shielded cm2 transfer fees',
+          ? '# Required for private transfers in onchain mode: read-only FullViewingKey JSON {"spendPkHex":"...","nkHex":"...","viewSkHex":"...","viewPkHex":"..."}'
+          : '# Optional read-only FullViewingKey JSON {"spendPkHex":"...","nkHex":"...","viewSkHex":"...","viewPkHex":"..."} for Mode 1 shielded cm2 transfer fees',
       )
       lines.push(`npx wrangler secret put RELAYER_FVK_JSON ${cfgFlag}`)
     }
@@ -361,7 +361,7 @@ export function GatewaysExperience() {
       feeModel === 'offchain' ? true : effectiveAuthMode === 'none' ? false : authRequired
     if (effectiveAuthMode === 'apikey' || effectiveAuthMode === 'either') {
       lines.push(
-        '# API_KEYS_JSON format: {"<sha256_hex_of_key>":{"callerId":"partner-a","rateLimitPerMin":120,"feeExempt":true}}',
+        '# API_KEYS_JSON format: [{"keySha256Hex":"<sha256_hex_of_key>","callerId":"partner-a","rateLimitPerMin":120,"feeExempt":true}]',
       )
       lines.push(`npx wrangler secret put API_KEYS_JSON ${cfgFlag}`)
     }
@@ -674,7 +674,7 @@ export function GatewaysExperience() {
                           />
                           <span>
                             Enable opt-in live USD price feed (Mode B multi-mint floor pricing
-                            {cluster !== 'mainnet' ? ' — Mainnet only' : ''})
+                            {cluster !== 'mainnet' ? ', Mainnet only' : ''})
                           </span>
                         </label>
                       </>

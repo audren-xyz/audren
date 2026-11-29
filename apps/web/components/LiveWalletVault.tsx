@@ -2048,6 +2048,11 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       pinnedRelayerRef.current = null
       lastQuotedMaxWithdrawRef.current = null
       setGatewayAuthEpoch((v) => v + 1)
+    } else {
+      // Discard any unsaved cross-origin draft credentials when cluster switches within the same origin
+      setGatewayAuthModeDraft(gatewayAuthMode)
+      setGatewayAuthTokenDraft(gatewayAuthToken)
+      setGatewayAuthDraftDirty(false)
     }
     setSwapEscrowShard(pickRandomEscrowShard(NUM_ESCROW_SHARDS))
     setSwapOutMint(nextCluster === 'devnet' ? USDC_DEVNET_MINT : USDC_MAINNET_MINT)
@@ -3326,6 +3331,11 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
             : (fee * 10_000n) / basis <= effectiveMaxFeeBps
         }
 
+        // Gateway v1 `pricing.ts` only triggers micro-subsidy when `maxFeeBps !== null`.
+        // When `effectiveMaxFeeBps === null` on a `hybrid` gateway, micro-subsidy never fires.
+        const canMicroSubsidize =
+          allowSponsoredMicroFallback && (!info?.feeModel || effectiveMaxFeeBps !== null)
+
         // 1. O(1) percentage-fee regime (`ceilBps(net) >= baseFloor`):
         //    `net + ceilBps(net) + safeToll <= total` -> `net <= (total - safeToll) * 10000 / (10000 + bps)`
         if (
@@ -3340,7 +3350,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
             const pctFee = ceilBps(cand)
             const totalFee = (pctFee > baseFloor ? pctFee : baseFloor) + safeToll
             const ratioOk = withinMaxFeeBps(totalFee, cand)
-            const feeLtBasisOk = !allowSponsoredMicroFallback || totalFee < cand
+            const feeLtBasisOk = !canMicroSubsidize || totalFee < cand
             if (
               pctFee >= baseFloor &&
               feeLtBasisOk &&
@@ -3357,14 +3367,14 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
           const pctAtFlat = ceilBps(candFlatNet)
           if (
             pctAtFlat <= baseFloor &&
-            (!allowSponsoredMicroFallback || flatFloorUnits < candFlatNet) &&
+            (!canMicroSubsidize || flatFloorUnits < candFlatNet) &&
             withinMaxFeeBps(flatFloorUnits, candFlatNet)
           ) {
             return { net: candFlatNet, fee: flatFloorUnits, selfPaying: true }
           }
           // 3. O(1) `maxSelfPayBps` cliff band (strictly guarded by `pctAtFlat <= baseFloor`)
           if (pctAtFlat <= baseFloor) {
-            if (!allowSponsoredMicroFallback) {
+            if (!canMicroSubsidize) {
               if (candFlatNet > 0n && effectiveMaxFeeBps === null) {
                 return { net: candFlatNet, fee: flatFloorUnits, selfPaying: true }
               }
@@ -3380,7 +3390,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
             }
           }
         }
-        if (!allowSponsoredMicroFallback) {
+        if (!canMicroSubsidize) {
           return { net: 0n, fee: flatFloorUnits, selfPaying: true, belowMinFloor: true }
         }
         return { net: maxSpendableNotePair, fee: 0n, selfPaying: false }
@@ -7127,6 +7137,10 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
           pinnedRelayerRef.current = null
           lastQuotedMaxWithdrawRef.current = null
           setGatewayAuthEpoch((v) => v + 1)
+        } else {
+          setGatewayAuthModeDraft(gatewayAuthMode)
+          setGatewayAuthTokenDraft(gatewayAuthToken)
+          setGatewayAuthDraftDirty(false)
         }
       }
       clusterRef.current = restored.cluster

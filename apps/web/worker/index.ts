@@ -710,7 +710,7 @@ async function loadDepositScreeningBlockedSet(
     } else if (isSafePublicHttpsUrl(listUrl)) {
       const res = await fetch(listUrl, {
         headers: { accept: 'application/json' },
-        redirect: 'error',
+        redirect: 'manual',
         signal: AbortSignal.timeout(5_000),
       })
       if (!res.ok) return { ok: false }
@@ -1005,7 +1005,7 @@ async function solanaRpc<T>(env: Env, cluster: Cluster, method: string, params: 
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
-      redirect: 'error',
+      redirect: 'manual',
       signal: AbortSignal.timeout(15_000),
     })
   } catch {
@@ -1647,6 +1647,7 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
     const splAccountsToDecode = new Set<string>()
     const execPostSimProbeAddrs = new Set<string>()
     let hasExecViaEscrow = false
+    let hasTrailingHookAccounts = false
     const screenSlot = (
       keys: Array<string | null>,
       idx: number,
@@ -1683,7 +1684,8 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
           }
           const rollCnt = popcountMask(flags & 0x03)
           for (let k = 14 + rollCnt; k < resolvedKeys.length; k++) {
-            screenSlot(resolvedKeys, k, true) // trailing TransferHook accounts
+            hasTrailingHookAccounts = true
+            screenSlot(resolvedKeys, k, true, true) // trailing TransferHook accounts (post-sim screened)
           }
         } else if (tag === TAG_TRANSACT) {
           const assetMode = ix.data[8] ?? 0
@@ -1699,7 +1701,8 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
             }
             const hookStart = (unwrap ? 19 : 18) + popcountMask(flags & 0x07)
             for (let k = hookStart; k < resolvedKeys.length; k++) {
-              screenSlot(resolvedKeys, k, true) // trailing TransferHook accounts
+              hasTrailingHookAccounts = true
+              screenSlot(resolvedKeys, k, true, true) // trailing TransferHook accounts (post-sim screened)
             }
           }
         } else if (tag === TAG_EXEC_VIA_ESCROW) {
@@ -1750,7 +1753,13 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
           probeAddrs,
           { encoding: 'base64', commitment: 'confirmed', dataSlice: { offset: 0, length: 165 } },
         ])
-        for (const acc of splRes.value ?? []) {
+        if (!Array.isArray(splRes?.value) || splRes.value.length !== probeAddrs.length) {
+          return jsonResponse(
+            { error: 'Screening service unavailable', code: 'SCREENING_UNAVAILABLE' },
+            503,
+          )
+        }
+        for (const acc of splRes.value) {
           if (!acc?.owner || !acc.data?.[0]) continue
           const decodedAuths = decodeSplAccountAuthorities(acc.owner, fromBase64(acc.data[0]))
           for (const authAddr of decodedAuths) {
@@ -1769,10 +1778,11 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
         )
       }
     }
-    // Parity with Gateway v1 post-simulation screening: on Tag 6 ExecViaEscrow, simulate and decode
-    // post-CPI SPL/Token-2022 authorities to catch mid-CPI InitializeAccount3 / SetAuthority transfers
-    // to sanctioned owners.
-    if (hasExecViaEscrow && execPostSimProbeAddrs.size > 0) {
+    // Parity with Gateway v1 post-simulation screening: on Tag 6 ExecViaEscrow OR Token-2022
+    // TransferHook CPIs, simulate and decode post-CPI SPL/Token-2022 authorities to catch mid-CPI
+    // InitializeAccount3 / SetAuthority transfers to sanctioned owners (fail closed if accounts omitted).
+    if ((hasExecViaEscrow || hasTrailingHookAccounts) && execPostSimProbeAddrs.size > 0) {
+      const postSimAddrs = Array.from(execPostSimProbeAddrs)
       let simRes: {
         value?: {
           err?: unknown
@@ -1789,7 +1799,7 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
             replaceRecentBlockhash: true,
             accounts: {
               encoding: 'base64',
-              addresses: Array.from(execPostSimProbeAddrs),
+              addresses: postSimAddrs,
             },
           },
         ])
@@ -1805,7 +1815,16 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
           422,
         )
       }
-      for (const acc of simRes?.value?.accounts ?? []) {
+      if (
+        !Array.isArray(simRes?.value?.accounts) ||
+        simRes.value.accounts.length !== postSimAddrs.length
+      ) {
+        return jsonResponse(
+          { error: 'Screening service unavailable', code: 'SCREENING_UNAVAILABLE' },
+          503,
+        )
+      }
+      for (const acc of simRes.value.accounts) {
         if (!acc?.owner || !acc.data?.[0]) continue
         const decodedAuths = decodeSplAccountAuthorities(acc.owner, fromBase64(acc.data[0]))
         for (const authAddr of decodedAuths) {
@@ -1905,7 +1924,7 @@ async function fetchJupiterTokens(env: Env, pathAndQuery: string): Promise<Jupit
   try {
     const res = await fetch(`${base}/tokens/v2/${pathAndQuery}`, {
       headers,
-      redirect: 'error',
+      redirect: 'manual',
       signal: AbortSignal.timeout(5_000),
     })
     if (!res.ok) return []
@@ -2153,9 +2172,12 @@ async function handleJupiterQuote(request: Request, env: Env): Promise<Response>
   }
   const res = await fetch(`${base}/swap/v1/quote?${qs.toString()}`, {
     headers,
-    redirect: 'error',
+    redirect: 'manual',
     signal: AbortSignal.timeout(8_000),
   })
+  if (res.status >= 300 && res.status < 400) {
+    return jsonResponse({ error: 'Upstream Jupiter redirect rejected' }, 502)
+  }
   const data = await res.json().catch(() => ({ error: `Jupiter HTTP ${res.status}` }))
   return jsonResponse(data, res.status, {
     'x-audren-net-input-amount': quoteAmount,
@@ -2236,7 +2258,7 @@ async function handleJupiterSwapInstructions(request: Request, env: Env): Promis
   const res = await fetch(`${base}/swap/v1/swap-instructions`, {
     method: 'POST',
     headers,
-    redirect: 'error',
+    redirect: 'manual',
     signal: AbortSignal.timeout(10_000),
     body: JSON.stringify({
       quoteResponse: body.quoteResponse,
@@ -2247,6 +2269,9 @@ async function handleJupiterSwapInstructions(request: Request, env: Env): Promis
       dynamicComputeUnitLimit: false,
     }),
   })
+  if (res.status >= 300 && res.status < 400) {
+    return jsonResponse({ error: 'Upstream Jupiter redirect rejected' }, 502)
+  }
   const jup = (await res.json().catch(() => ({ error: `Jupiter HTTP ${res.status}` }))) as {
     swapInstruction?: unknown
     addressLookupTableAddresses?: string[]
