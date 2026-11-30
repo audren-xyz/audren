@@ -228,7 +228,7 @@
 
   .stage::after {
     left: auto;
-    right: 70px;
+    right: 68px;
     top: 30px;
     bottom: 30px;
     border-top: 0;
@@ -262,8 +262,10 @@
     position: absolute;
     z-index: 1;
     right: 8px;
-    top: 7px;
+    top: 4px;
     padding: 0 4px;
+    font-size: 10.5px;
+    line-height: 1.2;
     background: inherit;
   }
 
@@ -274,13 +276,13 @@
   .node[data-idx='3'] {
     grid-column: 1;
     display: grid;
-    grid-template-columns: 22px minmax(0, 1fr) 140px;
+    grid-template-columns: 22px minmax(0, 1fr) 136px;
     grid-template-rows: auto auto;
     align-items: center;
     column-gap: 6px;
     row-gap: 0;
-    padding: 12px 0 12px 12px;
-    min-height: 62px;
+    padding: 20px 0 12px 12px;
+    min-height: 68px;
   }
 
   .node[data-idx='0'] {

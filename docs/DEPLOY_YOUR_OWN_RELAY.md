@@ -2,7 +2,7 @@
 
 Audren is **100% gateway-agnostic** and **zero-crank**. Users can transact directly via self-paid wallets (or one-time session wallets) with zero intermediaries, use a hosted reference gateway, or point any wallet or SDK at an independent operator's **Audren Gateway**.
 
-A Gateway acts purely as an optional **Solana fee payer / cosigner** (`accounts[0]`) for `Transact` (`Tag 5`) and `ExecViaEscrow` (`Tag 6`) transactions, separating the user's public wallet from the on-chain fee-payer field so users can transact with zero SOL. Gateways **never** receive user spending keys or viewing keys, **never** take custody of user funds, and **never** require DEX aggregator API keys (wallets route Jupiter / DFlow / Kamino client-side and submit standard Audren instructions).
+A Gateway acts purely as an optional **Solana fee payer / cosigner** (`accounts[0]`) for `Transact` (`Tag 5`) and `ExecViaEscrow` (`Tag 6`) transactions, separating the user's public wallet from the on-chain fee-payer field so users can transact with zero SOL. Gateways **never** receive user spending keys or viewing keys, **never** take custody of user funds, and **never** require DEX aggregator API keys (wallets route Jupiter, DFlow, OKX, Titan, Bedrock, or Kamino client-side via `AudrenSwapRouter` and submit standard Audren instructions).
 
 The standalone, non-opinionated Gateway v1 reference implementation, normative specification, signed OFAC/multi-feed screening publisher, and 24-check conformance CLI live in **[`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)**.
 
@@ -10,7 +10,7 @@ The standalone, non-opinionated Gateway v1 reference implementation, normative s
 
 ## Option A — Interactive Visual Policy Builder & One-Click Cloudflare Deploy
 
-Use the interactive policy builder at **[`https://audren.xyz/gateways/`](https://audren.xyz/gateways/)** to pick your cluster (`mainnet` or `devnet`), commercial fee model, optional compliance/auth middlewares, and target programs, download a ready-to-deploy `wrangler.jsonc`, and test your live gateway directly in the Web Vault via `/demo/?gateway=<url>&cluster=<cluster>`.
+Use the interactive policy builder at **[`https://audren.xyz/gateways/`](https://audren.xyz/gateways/)** to pick your cluster (`mainnet` or `devnet`), commercial fee model, optional compliance/auth middlewares, and target programs, download a ready-to-deploy `wrangler.prod.jsonc`, and test your live gateway directly in the Web Vault via `/demo/?gateway=<url>&cluster=<cluster>`.
 
 You can also deploy the standalone `cloudflare/` package directly via Cloudflare's one-click button:
 `https://deploy.workers.cloudflare.com/?url=https://github.com/audren-xyz/gateway/tree/main/cloudflare`
@@ -31,21 +31,25 @@ cd gateway/cloudflare
 pnpm install
 ```
 
-### Step 2 — Generate a Dedicated Hot Fee-Payer Keypair (and Optional Cold Fee Owner)
+### Step 2 — Deploy the Worker, Generate & Fund a Dedicated Hot Fee-Payer Keypair, and Set Secrets
 
-Never reuse a personal wallet as a hot fee payer. Keep only a small SOL fee float (`~0.25 SOL`) in your rotating hot fee payers (`RELAYER_SECRETS_JSON`) and optionally route all collected tolls to a separate hardware/multisig `FEE_OWNER_PUBKEY`:
+Never reuse a personal wallet as a hot fee payer. Keep only a small SOL fee float (`~0.25 SOL`, minimum `0.02 SOL` to stay above `LOW_BALANCE`) in your rotating hot fee payers (`RELAYER_SECRETS_JSON`) and optionally route all collected tolls to a separate hardware/multisig `FEE_OWNER_PUBKEY`.
+
+First run `pnpm run deploy` so Cloudflare creates the Worker service (if your config enables R2 screening/audit buckets, create them first with `npx wrangler r2 bucket create`), then generate and fund the hot payer and upload secrets:
 
 ```bash
+# 1. Verify tests and deploy the Worker so Cloudflare registers the service
+pnpm typecheck && pnpm test
+pnpm run deploy
+
+# 2. Generate and fund a dedicated hot fee-payer keypair (gitignored by .gitignore)
 solana-keygen new --no-bip39-passphrase -o hot-payer.json
+# Devnet:
+solana airdrop 1 "$(solana-keygen pubkey hot-payer.json)" --url devnet
+# Mainnet: transfer ~0.25 SOL to $(solana-keygen pubkey hot-payer.json)
 HOT_SECRET_B64=$(node -e 'console.log(Buffer.from(JSON.parse(require("fs").readFileSync("hot-payer.json","utf8"))).toString("base64"))')
-```
 
-For Mode 1 shielded `cm2` private transfer fees, keep your gateway's Audren master seed **offline** and export **only** its read-only `FullViewingKey` JSON (`{ "spendPkHex", "nkHex", "viewSkHex", "viewPkHex" }`) into the Worker secret `RELAYER_FVK_JSON`.
-
-### Step 3 — Configure Secrets & Policy Rules
-
-```bash
-# Required secrets (never commit to git):
+# 3. Upload required secrets (never commit to git):
 echo "https://your-solana-rpc.example.com" | pnpm exec wrangler secret put RPC_URL
 echo "[\"${HOT_SECRET_B64}\"]" | pnpm exec wrangler secret put RELAYER_SECRETS_JSON
 
@@ -56,6 +60,10 @@ echo "[\"${HOT_SECRET_B64}\"]" | pnpm exec wrangler secret put RELAYER_SECRETS_J
 # pnpm exec wrangler secret put API_KEYS_JSON         # SHA-256 hashed caller API keys + per-caller overrides
 # pnpm exec wrangler secret put ADMIN_TOKEN           # Enables GET /v1/stats and POST /v1/admin/refill
 ```
+
+For Mode 1 shielded `cm2` private transfer fees, keep your gateway's Audren master seed **offline** and export **only** its read-only `FullViewingKey` JSON (`{ "spendPkHex", "nkHex", "viewSkHex", "viewPkHex" }`) into the Worker secret `RELAYER_FVK_JSON`.
+
+### Step 3 — Choose Your Operator Policy Rules
 
 Choose your operator policy in `wrangler.jsonc` (or gitignored `wrangler.prod.jsonc`):
 
@@ -73,14 +81,13 @@ Choose your operator policy in `wrangler.jsonc` (or gitignored `wrangler.prod.js
 - **5 Drop-In Operator Recipes (`cloudflare/src/hooks/examples/`):**
   - `tiered-toll.ts` (partner router `0 bps` discounts & caller tiers), `x402-micropayment.ts` (HTTP `402` per-request micropayments), `kyc-attestation.ts` (KYC tiers & public withdrawal caps), `realtime-risk-api.ts` (fail-closed external risk API), and `poi-verifier.ts` (Layer 2 Proof-of-Innocence hook consuming `tx.innocenceProof`).
 
-All 15 Core Firewall invariants (strict `Tag 5` / `Tag 6` allowlist, single fee-payer signer isolation, canonical `GlobalRootHistory` `audren_roots` read-only full-exit check, ElGamal Registry ban, cold `FEE_OWNER_PUBKEY` enforcement, discriminator-locked `preInstructions`, slot-pinned simulation + H-1/H-2 `OpenPage`/`setupAtas` TOCTOU protections, tight CU & unaudited-router priority-fee clamping, and global daily revert-burn circuit breaker) are enforced unconditionally in core and cannot be weakened by hooks.
+All 15 Core Firewall invariants (strict `Tag 5` / `Tag 6` allowlist, single fee-payer signer isolation, canonical `GlobalRootHistory` `audren_roots` read-only full-exit check, ElGamal Registry ban, cold `FEE_OWNER_PUBKEY` enforcement, discriminator-locked `preInstructions`, slot-pinned simulation with exact `OpenPage` deficit tightening and `setupAtas` convergence, tight CU & unaudited-router priority-fee clamping, and global daily revert-burn circuit breaker) are enforced unconditionally in core and cannot be weakened by hooks.
 
-### Step 4 — Deploy & Run the 24-Check Conformance Suite
+### Step 4 — Re-deploy After Policy Edits & Run the 24-Check Conformance Suite
 
 ```bash
-pnpm typecheck && pnpm test
-pnpm run deploy
-npx @audren-xyz/gateway-conformance --url https://your-gateway.<your-subdomain>.workers.dev --cluster devnet
+pnpm run deploy        # or `pnpm run deploy:prod` if using gitignored wrangler.prod.jsonc (pass `--config wrangler.prod.jsonc` to `wrangler secret put` too)
+npx --yes @audren-xyz/gateway-conformance --url https://audren-gateway.<your-subdomain>.workers.dev --cluster devnet
 ```
 
 ---
@@ -103,4 +110,4 @@ console.log('Fee owner:', info.feeOwner);
 console.log('GlobalRootHistory PDA:', info.rootsPda);
 ```
 
-> **Legacy `apps/relay/` note:** The monorepo `apps/relay/` worker remains intact during live production cutover; see [`apps/relay/README.md`](../apps/relay/README.md) for legacy multi-cluster commands.
+> **Bundled `apps/relay/` worker:** For documentation on the bundled multi-cluster worker in this repository, see [`apps/relay/README.md`](../apps/relay/README.md). Independent operators should always start from [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway).

@@ -155,7 +155,7 @@ Because full-exit `Transact` intentionally remains open under `SetPaused(true)`,
 
 Secret names differ by deployment:
 - **Standalone `audren-gateway/v1` (`gateway.audren.xyz` / `devnet-relay.audren.xyz`):** secret **`RELAYER_SECRETS_JSON`** + non-secret var **`FEE_OWNER_PUBKEY`** (cold/hardware revenue destination).
-- **Legacy monorepo `apps/relay/` (`relay.audren.xyz`):** secrets **`MAINNET_RELAYER_SECRETS_JSON`** / **`DEVNET_RELAYER_SECRETS_JSON`**.
+- **Bundled multi-cluster `apps/relay/` (`relay.audren.xyz`):** secrets **`MAINNET_RELAYER_SECRETS_JSON`** / **`DEVNET_RELAYER_SECRETS_JSON`**.
 
 Safe rotation sequence (respects `REFILL_LOCK_TTL_MS = 120_000` / 120s in `refill_locks` and in-flight `ctx_hash`-bound transactions):
 1. Generate a fresh Ed25519 hot fee-payer keypair (`NEW`) funded with `0.15–0.25 SOL`; set `FEE_OWNER_PUBKEY` to a separate cold/hardware address so accumulated fee revenue never sits on the hot Worker key.

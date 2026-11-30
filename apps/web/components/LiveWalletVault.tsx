@@ -1021,7 +1021,7 @@ export interface LiveWalletVaultProps {
 }
 
 export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultProps = {}) {
-  const [cluster, setCluster] = useState<SolanaCluster>('devnet')
+  const [cluster, setCluster] = useState<SolanaCluster>('mainnet')
   const clusterRef = useRef<SolanaCluster>(cluster)
   const [discovered, setDiscovered] = useState<DiscoveredSolanaWallet[]>([])
   const [connected, setConnected] = useState<ConnectedSolanaWallet | null>(null)
@@ -1080,7 +1080,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
   const customRelayUrl = customRelayByCluster[cluster]
   const relayUrl = customRelayUrl ?? activeDefaultRelay
   const [pendingGatewayPrompt, setPendingGatewayPrompt] = useState<string | null>(null)
-  const [relayDraft, setRelayDraft] = useState<string>(defaultDevnetRelay)
+  const [relayDraft, setRelayDraft] = useState<string>(defaultMainnetRelay)
   const [gatewayAuthMode, setGatewayAuthMode] = useState<'none' | 'apikey' | 'bearer'>('none')
   const [gatewayAuthToken, setGatewayAuthToken] = useState<string>('')
   const [gatewayAuthModeDraft, setGatewayAuthModeDraft] = useState<'none' | 'apikey' | 'bearer'>('none')
@@ -1170,7 +1170,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     feeShieldedAddress?: string | null
   } | null>(null)
 
-  const [swapOutMint, setSwapOutMint] = useState<string>(USDC_DEVNET_MINT)
+  const [swapOutMint, setSwapOutMint] = useState<string>(USDC_MAINNET_MINT)
   const [swapAmount, setSwapAmount] = useState<string>('')
   const [swapSlippageBps, setSwapSlippageBps] = useState<number>(100)
   const [swapSlippageInput, setSwapSlippageInput] = useState<string>('100')
@@ -1595,7 +1595,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       const params = new URLSearchParams(window.location.search)
       const gwParam = params.get('gateway')?.trim() ?? ''
       const clusterParam = params.get('cluster')?.trim().toLowerCase() ?? ''
-      const initialCluster: SolanaCluster = clusterParam === 'mainnet' ? 'mainnet' : 'devnet'
+      const initialCluster: SolanaCluster = clusterParam === 'devnet' ? 'devnet' : 'mainnet'
       const savedDevnet = loadSavedRelayForCluster('devnet', initialCluster === 'devnet')
       const savedMainnet = loadSavedRelayForCluster('mainnet', initialCluster === 'mainnet')
       const savedForInitial = initialCluster === 'mainnet' ? savedMainnet : savedDevnet
@@ -1744,6 +1744,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
 
   const refreshPoolAndBalances = useCallback(
     async (targetCluster: SolanaCluster, ownerAddr: string | null) => {
+      if (clusterRef.current !== targetCluster) return
       const seq = ++poolSeqRef.current
       try {
         const poolRes = await fetch(`/api/pool?cluster=${targetCluster}&poolId=0`)
@@ -2032,6 +2033,8 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     poolSeqRef.current += 1
     setSyncing(false)
     setPoolInfo(null)
+    setPendingGatewayPrompt(null)
+    stripGatewayQueryParam()
     setCluster(nextCluster)
     setStore(null)
     setMintMetaHydratedScope(null)
@@ -3392,7 +3395,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         info.feeModel === 'offchain' ||
         (info.feeModel === 'hybrid' && info.policy?.allowMicroSubsidy !== false)
 
-      // M-2: Solve Max Withdraw fixed-point locally WITHOUT transmitting exact pre-fee
+      // Solve Max Withdraw fixed-point locally WITHOUT transmitting exact pre-fee
       // `maxSpendableNotePair` to `/v1/fee-quote`!
       //   - For legacy relays with WSOL unwrap (`unwrapFlag`), compute exact fee directly from `/v1/info` rentSchedule + policy.
       //   - For Gateway v1 (`onchain`/`hybrid`) and SPL/Token-2022 mints, query `/v1/fee-quote` with a fixed public reference probe
@@ -3923,7 +3926,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
   }> => {
     const { activeStore, fetcher, history, snapshot, inputNotes } = params
     try {
-      // M-1: Pass full `DecodedGlobalRootHistory` so offline `CompactWalletStore` can fall back
+      // Pass full `DecodedGlobalRootHistory` so offline `CompactWalletStore` can fall back
       // from `ROOT_RING_EPOCH` to `ROOT_RING_SLOT` locally without hitting RPC.
       const localBatch = activeStore.buildWitnessesForNotes(inputNotes, history)
       if (localBatch.paths.length === inputNotes.length) {
@@ -3995,7 +3998,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         )
       }
       if (!poolSnap.rootHistory) {
-        throw new Error('Pool #0 GlobalRootHistory migration in progress; retry shortly')
+        throw new Error('Pool #0 GlobalRootHistory is initializing; retry shortly')
       }
       if (poolSnap.paused) {
         throw new Error('Pool #0 is currently paused; deposits are disabled')
@@ -4229,7 +4232,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         )
       }
       if (!snap.rootHistory) {
-        throw new Error('Pool #0 GlobalRootHistory migration in progress; retry shortly')
+        throw new Error('Pool #0 GlobalRootHistory is initializing; retry shortly')
       }
       const poolPaused = Boolean(snap.paused)
       if (mode === 'send' && poolPaused) {
@@ -4328,7 +4331,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       const allowCliffMaxSelfPayFold =
         wasMaxWithdrawClick && quotedMaxBillingMode === 'self_paying' && quotedMaxFee > 0n
 
-      // R3-4 Medium #2: When submitting a Max Withdraw that quoted a self-paying fee (including
+      // When submitting a Max Withdraw that quoted a self-paying fee (including
       // Regime-3 cliff-band balances on 3+ note wallets), select notes covering `amount + quotedMaxFee`
       // upfront so note selection picks the full `maxSpendableNotePair` rather than a smaller pair.
       const initialSelectTarget =
@@ -4427,7 +4430,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         curTotalIn: bigint,
         forcedWithdrawOutputs?: number,
       ): Promise<QuotedRelayerFee> => {
-        // M-2: When the relayer has no shielded FVK configured, all private transfers are
+        // When the gateway has no shielded FVK configured, all private transfers are
         // sponsored at 0 fee regardless of mint or amount. Skip `/v1/fee-quote` so the hidden
         // shielded `mint` is never transmitted to the relayer on submit.
         if (mode === 'send' && !relayerSupportsShieldedSendFee) {
@@ -5314,7 +5317,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         )
       }
       if (!snap.rootHistory) {
-        throw new Error('Pool #0 GlobalRootHistory migration in progress; retry shortly')
+        throw new Error('Pool #0 GlobalRootHistory is initializing; retry shortly')
       }
       if (snap.paused) {
         throw new Error('Pool #0 is currently paused; note consolidation is disabled')
@@ -5346,7 +5349,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         if (!relayInfo.relayerPubkey) {
           throw new Error(`Relayer at ${relayUrl} has no fee payer for ${targetCluster}`)
         }
-        // H-6: Respect `supportedOperations.transfer.maxBatchSize` & `capabilities` advertised by `/v1/info`
+        // Respect `supportedOperations.transfer.maxBatchSize` & `capabilities` advertised by `/v1/info`
         // (up to 4 when shielded cm2 fees are enabled OR standalone `free`/`offchain` gateway advertises `batch-private`).
         const supportsBatchPrivate =
           (typeof relayInfo.supportedOperations?.transfer?.maxBatchSize === 'number' &&
@@ -5983,7 +5986,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         )
       }
       if (!snap.rootHistory) {
-        throw new Error('Pool #0 GlobalRootHistory migration in progress; retry shortly')
+        throw new Error('Pool #0 GlobalRootHistory is initializing; retry shortly')
       }
       if (snap.paused) {
         throw new Error('Pool #0 is currently paused; shielded swaps are disabled')
@@ -7256,6 +7259,8 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       if (clusterChanged) {
         poolSeqRef.current += 1
         setPoolInfo(null)
+        setPendingGatewayPrompt(null)
+        stripGatewayQueryParam()
         setPubSolLamports(0n)
         setPubTokens([])
         setDepositSource(DEPOSIT_NATIVE_SOL)
@@ -7327,21 +7332,21 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         <div className="lv-cluster-switch" role="group" aria-label="Solana cluster">
           <button
             type="button"
-            className={`lv-cluster-btn ${cluster === 'devnet' ? 'is-active' : ''}`}
-            disabled={busy || connecting}
-            onClick={() => handleClusterSwitch('devnet')}
-          >
-            <span className="lv-cluster-dot is-devnet" />
-            Devnet
-          </button>
-          <button
-            type="button"
             className={`lv-cluster-btn ${cluster === 'mainnet' ? 'is-active' : ''}`}
             disabled={busy || connecting}
             onClick={() => handleClusterSwitch('mainnet')}
           >
             <span className="lv-cluster-dot is-mainnet" />
             Mainnet
+          </button>
+          <button
+            type="button"
+            className={`lv-cluster-btn ${cluster === 'devnet' ? 'is-active' : ''}`}
+            disabled={busy || connecting}
+            onClick={() => handleClusterSwitch('devnet')}
+          >
+            <span className="lv-cluster-dot is-devnet" />
+            Devnet
           </button>
         </div>
 
@@ -7459,7 +7464,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         <div className="lv-notice-bar is-warn">
           <AlertCircle size={15} />
           <span style={{ flex: 1 }}>
-            Pool #0 GlobalRootHistory migration in progress on {cluster}; deposits, sends, swaps, withdrawals, and note merges are paused until initialization completes. Retry shortly.
+            Pool #0 GlobalRootHistory is initializing on {cluster}; deposits, sends, swaps, withdrawals, and note merges are paused until initialization completes. Retry shortly.
           </span>
         </div>
       )}
@@ -7790,8 +7795,18 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                   <span className="lv-pub-num mono">{totalShieldedByMint.length}</span>
                 </div>
                 <div className="lv-pub-val">
-                  <span>Relayer</span>
-                  <span className="lv-pub-num mono">{useRelayer ? new URL(relayUrl).host : 'Direct self-pay'}</span>
+                  <span>Gateway</span>
+                  <span className="lv-pub-num mono">
+                    {useRelayer
+                      ? (() => {
+                          try {
+                            return new URL(relayUrl).host
+                          } catch {
+                            return relayUrl
+                          }
+                        })()
+                      : 'Direct self-pay'}
+                  </span>
                 </div>
               </div>
             </div>
@@ -7869,7 +7884,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                   </button>
                 </div>
                 {showRelayConfig && (
-                  <div className="lv-custom-relay-form" style={{ flexWrap: 'wrap', gap: '8px' }}>
+                  <div className="lv-custom-relay-form">
                     <input
                       type="url"
                       className="lv-input mono"
@@ -7892,7 +7907,6 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                     />
                     <select
                       className="lv-input"
-                      style={{ maxWidth: '150px' }}
                       value={gatewayAuthModeDraft}
                       aria-label="Gateway authentication header mode"
                       onChange={(e) => {

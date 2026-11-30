@@ -77,7 +77,7 @@ export interface NativeFeeQuote {
    */
   minFlatFeeUnits?: string
   feeBps: number
-  /** True when the fee is a flat per-mint rent/gas fee independent of transfer amount (`op === 'transfer'`). */
+  /** True when the fee is a flat per-mint rent/fee quote independent of transfer amount (`op === 'transfer'`). */
   flatFee?: boolean
   /** Number of NullifierPDA accounts priced into the quote (`1` when `omitNf1=true`, `2` when `omitNf1=false`). */
   nullifierCount?: number

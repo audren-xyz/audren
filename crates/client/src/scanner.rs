@@ -1228,7 +1228,7 @@ where
         }
     }
 
-    // Privacy & integrity invariant (R1-C1 + R2-C2): uniformly validate EVERY requested page
+    // Privacy & integrity invariant: uniformly validate EVERY requested page
     // (both target AND decoy/non-target lanes in Strict mode) for presence, header, count,
     // strict canonical BN254 Fr on ALL `0..cnt` entries, sealed subtree root parity, and
     // per-lane Merkle root parity against `snapshot.lane_roots` before extracting target witnesses.
@@ -2813,7 +2813,7 @@ where
     // insertion order (hits vs decoys vs frontiers) and 0 bits of `view_sk` wallet identity.
     sub_list.sort_by(|(_, a), (_, b)| a.as_ref().cmp(b.as_ref()));
 
-    // Privacy & integrity invariant (R2-C1): uniformly validate EVERY fetched SubtreePage (both
+    // Privacy & integrity invariant: uniformly validate EVERY fetched SubtreePage (both
     // hits AND decoys) for exact header `(pool_id, lane_id, page_seq)`, strict canonical Fr on ALL
     // `0..count` leaves, and exact Poseidon root parity against Pass 1A's verified SubtreeRootPage
     // BEFORE any store mutation and BEFORE Pass 2 executes.

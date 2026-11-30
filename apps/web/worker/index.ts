@@ -2604,7 +2604,7 @@ async function handleDevnetDeposit(request: Request, env: Env): Promise<Response
   }
   if (!snap.rootHistory) {
     return jsonResponse(
-      { error: 'Pool #0 GlobalRootHistory migration in progress; retry shortly' },
+      { error: 'Pool #0 GlobalRootHistory is initializing; retry shortly' },
       503,
     )
   }
@@ -2962,7 +2962,7 @@ async function handleDevnetRelaySubmit(request: Request, env: Env): Promise<Resp
   }
   if (!snap.rootHistory) {
     return jsonResponse(
-      { error: 'Pool #0 GlobalRootHistory migration in progress; retry shortly' },
+      { error: 'Pool #0 GlobalRootHistory is initializing; retry shortly' },
       503,
     )
   }

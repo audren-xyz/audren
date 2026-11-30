@@ -8,7 +8,7 @@
 - [ ] `crates/audren-core/`, `crates/audren-circuits/`, `crates/client/`, or `crates/audren-ffi/`
 - [ ] `ceremony/`, `idl/` (Codama / Anchor IDLs or `security.json`), or `spec/test-vectors.json`
 - [ ] `packages/sdk/` (`@audren-xyz/sdk`), `packages/swift/`, or `packages/kotlin/`
-- [ ] `apps/relay/` (Privacy Relayer)
+- [ ] `apps/relay/` (Bundled Multi-Cluster Relayer — standalone Gateway v1 changes belong in `audren-xyz/gateway`)
 - [ ] `apps/web/` (Web App & Docs)
 - [ ] `docs/` or `scripts/`
 

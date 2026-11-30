@@ -12,7 +12,21 @@ Native Rust SDK for **Audren** (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`),
 - **`instructions`** — Fallible `try_build_*` and panicking `build_*` builders for Tags `0..=6` (`InitPool`, `InitLane`, `OpenPage`, `Deposit`, `InitRootHistory`, `Transact`, `ExecViaEscrow`) plus infallible builders for Tags `7..=8` (`build_set_paused`, `build_update_pool`, `build_update_pool_params`), `plan_auto_open_pages` / `build_auto_open_page_ixs` (`u64::MAX` for mandatory rollover pages, `0` for proactive pages; `try_build_open_page` / `build_open_page` require explicit `max_payer_deficit: u64`), `extra_writable_pubkeys` writability promotion on `ExecViaEscrow`, and calibrated bump-aware CU limit helpers.
 - **`router`** — `DEFAULT_RELAY_URL` (`https://relay.audren.xyz`), `DEFAULT_DEVNET_RELAY_URL` (`https://devnet-relay.audren.xyz`), `JUPITER_CPI_EXCLUDED_DEXES` (8 venues), Token-2022 `TransferFeeConfig` helpers, random lane/shard pickers, and `ExecViaEscrow` account preparation.
 
-> **Scope note:** `audren-client` has zero HTTP dependencies — HTTP Gateway v1 / relayer submission (`AudrenRelayClient` / `AudrenGatewayClient`) and Solana Transaction Version 1 (`0x81`) serialization live in TypeScript (`packages/sdk`). Rust callers can inspect `DEFAULT_RELAY_URL` / `DEFAULT_DEVNET_RELAY_URL` and submit wire payloads over their own HTTP/RPC transport.
+> **Scope & optional Gateways:** `audren-client` has zero HTTP dependencies — HTTP Gateway v1 submission (`AudrenGatewayClient` / `AudrenRelayClient`) and Solana Transaction Version 1 (`0x81`) serialization live in TypeScript (`packages/sdk`). Using any Gateway is strictly optional: submit directly with your own wallet, withdraw a small SOL float into a one-time burner wallet (`WITHDRAW_FLAG_UNWRAP_WSOL`), or route through any operator running [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) over your own HTTP/RPC transport.
+
+## Installation (`Cargo.toml`)
+
+```toml
+[dependencies]
+audren-client = { git = "https://github.com/audren-xyz/audren.git", branch = "main" }
+solana-address = { version = "~2.7.0", features = ["copy", "curve25519", "std"] }
+
+# Recommended: compile Poseidon & BN254 field arithmetic with opt-level = 2 in dev builds
+[profile.dev.package.light-poseidon]
+opt-level = 2
+[profile.dev.package.ark-ff]
+opt-level = 2
+```
 
 ## Quick Example
 

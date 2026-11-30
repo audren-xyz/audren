@@ -114,7 +114,7 @@ const plan = await router.planPrivateSwap({
 // plan.provider, plan.quote.outAmount, plan.instructions.swapInstruction, plan.prepared.accounts
 ```
 
-Gateways are strictly optional: submit your proven instruction directly via your own Solana wallet or a one-time burner wallet funded from inside Audren, or pass it to any `audren-gateway/v1` operator via `AudrenGatewayClient`.
+Gateways are strictly optional: submit your proven instruction directly via your own Solana wallet or a one-time burner wallet funded from inside Audren (`WITHDRAW_FLAG_UNWRAP_WSOL`), or pass it to any [`audren-gateway/v1`](https://github.com/audren-xyz/gateway) operator ([configure & deploy at audren.xyz/gateways](https://audren.xyz/gateways/)) via `AudrenGatewayClient`.
 
 ## Verify Locally
 

@@ -1,6 +1,6 @@
 # `apps/relay` — Agent & Operations Rules
 
-> **Transition Status:** `apps/relay` is the legacy multi-cluster v1.3.0 relayer kept intact in `audren` during live production cutover. New Gateway v1 (`audren-gateway/v1`) features, operator compliance/commercial hooks, signed OFAC screening, and the 24-check conformance suite live in the standalone **[`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)** repository. Keep `apps/relay` passing `idl/verify-idl.py` and CI until cutover completes.
+> **Scope:** `apps/relay` is the bundled multi-cluster Cloudflare Worker relayer in `audren`. Standalone Gateway v1 (`audren-gateway/v1`) development, operator compliance/commercial hooks, signed OFAC screening, and the 24-check conformance suite live in **[`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)**. Keep `apps/relay` passing `idl/verify-idl.py` and CI.
 
 Read the root [`AGENTS.md`](../../AGENTS.md) first. On-chain wire layouts and instruction tags are owned by `crates/audren-core/` and `program/`.
 
@@ -17,7 +17,7 @@ Read the root [`AGENTS.md`](../../AGENTS.md) first. On-chain wire layouts and in
 ## 2. Zero-Crank Auto-`OpenPage`, TOCTOU Defenses & Calibrated CU Limits (`src/index.ts`, `src/solana/audren.ts`)
 
 - **`planRolloverOpenPages`:** Splits mandatory exact rollover `OpenPage` (`Tag 2`, `40_000` CU + `(240 - bump) * 1_500` when `bump < 240`, skipping all 5 note/memo page slots `outSub`/`outRoot`/`outMemo`/`nextSub`/`nextMemo` on `outputCount === 0` full exits) from optional proactive `>= 90%` lookahead (`subRem <= 26`, `memoRem <= 10`, `nfRem <= 60`, `subrootSlot >= 280`). Exact rollover lanes acquire mandatory `openPageLock` (returning `503 LANE_ROLLOVER_BUSY` only on exact rollover contention); proactive-only lanes acquire locks opportunistically (dropping busy lanes cleanly). Proactive lookahead runs strictly when live rent is known (`rentSchedule !== null`), `LaneRentVault` covers 100% of full `pageRent` (`0n` deficit without subtracting un-pinned pre-funded lamports), and account (`<= 64`), wire-size (`<= 4,096 B`, `65 B`/page), and bump-aware CU (`<= 1,400,000`) caps permit. Any wire overflow, post-pin proactive deficit, `sim.err`, or proactive-only `SLOT_SKEW` drops optional proactive pages, releases proactive-only locks, and recompiles with exact pages only (preserving `preCtxCommitment` and failing closed with `503 SLOT_SKEW` whenever `preCtx.slot === null || sim.slot === null`).
-- **H-1 & H-2 TOCTOU hardening:**
+- **Slot-pinned `OpenPage` & `setupAtas` TOCTOU protections:**
   - Exact `OpenPage` `max_payer_deficit` is tightened from `300M` down to exact slot-pinned `perExactDeficits[idx]` and re-signed before broadcast.
   - `setupAtas` already initialized on-chain are stripped pre-compile and across up to 3 post-pin convergence passes (returning `503 SLOT_SKEW` if still mutating after 3 passes); user-owned `isWithdrawRecipientAta` never credits pre-funded lamports in `setupAtaDeficitFloor`, and sponsored (`!isSelfPaying`) Withdraw recipient ATA setup is unconditionally blocked (`402 FEE_REQUIRED`) across all mints to prevent `CloseAccount` SOL extraction.
 - **Revert-burn accounting & priority-fee clamps:** Confirmed on-chain reverts (`TransactionFailedOnChainError`) charge `5_000 + priorityFeeLamports` against `daily_budgets` (`failed = 1`) and `daily_revert_burns`, count toward per-IP `SPONSOR_COOLDOWN`, hourly/daily limits on both sponsored and `selfPaying` requests, gate `selfPaying` requests with `DAILY_SPONSOR_BUDGET_REACHED` whenever `revertBurnsDay > 0 || hasUntrustedCpiTarget`, clamp priority fee to `5_000` lamports for untrusted CPI targets (unaudited `ExecViaEscrow` routers, non-allowlisted Token-2022 `ExecViaEscrow` legs, `Transact` `TransferHook` withdrawals) **or** any IP with `beginDecision.hasRecentRevert` (`>= 1` revert today), enforce the global daily revert-burn circuit breaker (`MAX_DAILY_REVERT_BURN_SOL_MAINNET` / `MAX_DAILY_REVERT_BURN_SOL_DEVNET` -> `429 REVERT_BURN_CIRCUIT_BREAKER` across all traffic), and immediately release `open_page_locks` (`graceTtlMs = 0`).
@@ -45,7 +45,7 @@ Read the root [`AGENTS.md`](../../AGENTS.md) first. On-chain wire layouts and in
 
 ## 4. `RelayGuard` Durable Object (`src/policy/guard-do.ts`) & Isolate Caches
 
-- **8 SQLite tables:** `ip_events`, `daily_budgets`, `daily_revert_burns`, `inflight_nullifiers (nullifier, expires_at, owner_token)` (zero `ip_hash` linkage), `pending_reservations` (tracks `burn_risk_lamports`), `open_page_locks` (`45s` TTL), `pending_broadcasts`, and `refill_locks` (plus startup `DROP TABLE IF EXISTS` cleanup for legacy `daily_ip_salts`, `checkpoint_locks`, `checkpoint_ip_hits`).
+- **8 SQLite tables:** `ip_events`, `daily_budgets`, `daily_revert_burns`, `inflight_nullifiers (nullifier, expires_at, owner_token)` (zero `ip_hash` linkage), `pending_reservations` (tracks `burn_risk_lamports`), `open_page_locks` (`45s` TTL), `pending_broadcasts`, and `refill_locks`.
 - **Ephemeral IP hashing:** Random 32-byte daily salt lives strictly in DO RAM (never written to SQLite; rotated/purged via UTC day rollover & UTC midnight DO `alarm()`, label `audren/relay/ip-salt`). Client IPs normalize IPv4-mapped IPv6 (`::ffff:a.b.c.d`) and mask IPv6 to `/64` (`normalizeClientIpForRateLimit`).
 - **Policy defaults vs `wrangler.jsonc`:** Code fallbacks in `src/env.ts` are `12/hr`, `25/day` (Mainnet) and hardcoded `40/hr`, `150/day`, `2s` cooldown (Devnet), whereas `wrangler.jsonc` sets Mainnet to `4/hr` and `8/day`. `MAX_DAILY_REVERT_BURN_SOL_*` defaults to `max(maxDailySponsored, 0.05)` Mainnet / `max(maxDailySponsored, 0.25)` Devnet.
 - **In-memory isolate caches (for debugging stale values):** `BALANCE_CACHE` 15s, `STATS_CACHE` 15s, `RENT_CACHE` 5m, `MINT_META_CACHE` 60s (max 512), `EPOCH_CACHE` 60s, `PRICE_CACHE` 60s (max 512).
@@ -69,7 +69,7 @@ Read the root [`AGENTS.md`](../../AGENTS.md) first. On-chain wire layouts and in
 Run from `audren/` repo root:
 
 ```bash
-# Install (pulls published @audren-xyz/sdk from npm — no local SDK pre-build required), typecheck, 80-test suite & Wrangler dry-run:
+# Install (pulls published @audren-xyz/sdk from npm — no local SDK pre-build required), typecheck, 81-test suite & Wrangler dry-run:
 pnpm --dir apps/relay install --frozen-lockfile
 pnpm --dir apps/relay typecheck && pnpm --dir apps/relay test
 pnpm --dir apps/relay exec wrangler deploy --dry-run --outdir /tmp/wrangler-relay-dry && rm -rf /tmp/wrangler-relay-dry

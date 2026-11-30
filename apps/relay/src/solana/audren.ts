@@ -636,7 +636,7 @@ export const OPEN_PAGE_CU_PER_BUMP_RETRY = 1_500
  * Compute bump-aware `OpenPage` (`Tag 2`) Compute Unit limit:
  *   - Keeps the calibrated tight `40_000` CU budget when `bump >= 240` (>99.99% of pages).
  *   - Adds `(240 - bump) * 1_500` CU when `bump < 240` so rare low-bump page PDAs (even `bump = 0`)
- *     never out-of-gas inside Solana's `sol_try_find_program_address` syscall (`1,500` CU/retry).
+ *     never exceeds the Compute Unit limit inside Solana's `sol_try_find_program_address` syscall (`1,500` CU/retry).
  */
 export function computeOpenPageCuLimitForBump(bump: number): number {
   const clampedBump = Math.max(0, Math.min(255, Math.trunc(bump)))

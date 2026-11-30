@@ -56,12 +56,14 @@ export function PrivacyExperience() {
             <div className={styles.ledger3}>
               <article className={`${styles.ledgerCell} ${styles.ledgerCellHighlight}`}>
                 <span className={styles.cellIndex}>Local custody</span>
-                <h3>Local keys &amp; exports</h3>
+                <h3>Local keys, storage &amp; exports</h3>
                 <ul className={styles.dashList}>
-                  <li>The wallet derives keys, decrypts notes, generates Groth16 proofs in a dedicated Web Worker, and checks receipt openings locally in your browser.</li>
-                  <li>Spending and viewing keys are not included in ordinary RPC or relay requests.</li>
+                  <li>The wallet derives keys, decrypts notes, generates 192-byte BN254 Groth16 proofs in a dedicated Web Worker, and checks receipt openings locally in your browser.</li>
+                  <li>Spending keys and viewing keys are never included in ordinary RPC, swap, or Gateway requests, and your master seed stays in RAM only (zeroized on lock or tab close; optional encrypted backup files use PBKDF2-SHA256 at 600,000 iterations plus AES-256-GCM).</li>
+                  <li>Synced wallet state and custom token metadata are cached in browser IndexedDB (<code>audren_vault_store</code>) encrypted at rest with AES-256-GCM under domain-separated SHA-256 keys derived from the hash-derived nullifier key (<code>nk</code>, which has no public curve point), binding <code>spend_pk</code> as AEAD AAD under SHA-256-hashed storage keys.</li>
+                  <li>Non-secret preferences (custom Gateway URL and DeFi session index per cluster) live in <code>localStorage</code>; optional custom Gateway auth headers (<code>x-api-key</code> or <code>Bearer</code> JWT) live strictly in origin-scoped <code>sessionStorage</code> and clear on origin switch or tab close.</li>
                   <li>Exporting a backup, single-note receipt, or viewing key deliberately shares the information inside that export; any recipient can retain or redistribute it.</li>
-                  <li>The site loads zero advertising or third-party analytics scripts.</li>
+                  <li>The site loads zero advertising or third-party analytics scripts, and token metadata lookup (<code>/api/tokens/resolve</code>) queries only unknown public wallet mints (never shielded mints) with zero external logo fetches.</li>
                 </ul>
               </article>
 
@@ -83,13 +85,13 @@ export function PrivacyExperience() {
 
               <article className={styles.ledgerCell}>
                 <span className={styles.cellIndex}>Providers &amp; gateways</span>
-                <h3>Gateway &amp; host metadata</h3>
+                <h3>Gateway, aggregator &amp; host metadata</h3>
                 <ul className={styles.dashList}>
-                  <li>Gateways are 100% optional: anyone can run a compatible Audren Gateway with their own rules, submit directly with their own wallet, or fund a one-time burner wallet from inside Audren to pay transaction fees and rent with zero gateway involvement.</li>
-                  <li>The web app sends its RPC reads, token metadata, Jupiter swap routes (/api/jupiter/*), and directly paid transactions through the audren.xyz Cloudflare Worker; relayed spends go directly to the Audren Gateway you select. That web worker sees your IP together with your connected public wallet address (balance lookup), the pool pages your wallet reads, transactions you broadcast directly, and swap quote details. To avoid it, self-host the app or use an SDK with your own RPC.</li>
-                  <li>Audren’s hosted Mainnet reference Gateway (relay.audren.xyz / gateway.audren.xyz) runs the open-source audren-xyz/gateway reference implementation with GeoIP country blocking (CU, IR, KP, SY), signed OFAC SDN address screening against public recipients and target accounts, and zero-PII R2 audit archival (no IP addresses or nullifiers stored in audit logs). Rate limits hash your IP with a random salt held strictly in Durable Object RAM and rotated every UTC day; in-flight nullifiers store zero IP data.</li>
-                  <li>Devnet traffic uses an isolated Gateway (devnet-relay.audren.xyz) with separate keys and state. Any Gateway still observes your IP and submitted transaction together while processing it.</li>
-                  <li>Because audren.xyz and the default hosted Gateway are run by the same operator, using the defaults lets one party observe both surfaces. Pointing the Web Vault to your own self-hosted Gateway (or another operator’s Gateway) and your own RPC splits those views cleanly.</li>
+                  <li>Gateways are 100% optional: anyone can clone and deploy an open-source <code>audren-xyz/gateway</code> instance with their own rules, submit directly with their own wallet, or fund a one-time burner wallet from inside Audren (<code>WITHDRAW_FLAG_UNWRAP_WSOL</code>) to pay Solana transaction fees, priority fees, and rent with zero gateway involvement.</li>
+                  <li>The web app sends its ordinary Solana RPC reads (using default strict Rendezvous HRW deterministic wallet-keyed decoy-padded batches and full 10,240 B MemoPages), public wallet token lookups, multi-aggregator swap requests (<code>/api/swap/*</code> across Jupiter, DFlow, OKX, Titan, and Bedrock via <code>AudrenSwapRouter</code>), and directly paid transactions through the <code>audren.xyz</code> Cloudflare Worker. That worker enforces same-origin POST CSRF checks, applies transient isolate-RAM rolling IP rate limits, and observes your IP with connected public wallet lookups, scanned pool pages, direct broadcasts, and swap quote parameters. Swap aggregators receive only the token mints, net amount, slippage, and shared pool escrow shard PDA (never your wallet, <code>aud1…</code> address, or keys). To avoid the hosted web proxy, self-host <code>apps/web</code> or use an SDK with your own RPC.</li>
+                  <li>Audren’s standalone Mainnet Gateway reference (<code>gateway.audren.xyz</code>) runs <code>audren-xyz/gateway</code> (<code>audren-gateway/v1</code>) with GeoIP country blocking (CU, IR, KP, SY) and signed OFAC SDN screening via R2 (<code>SCREENING_BUCKET</code>); optional R2 audit logging is supported by the open-source codebase and is not bound on the hosted instance. Rate limits hash your IP with a random salt held strictly in Durable Object RAM and rotated every UTC day, while in-flight nullifiers store zero IP data. The hosted Mainnet relayer (<code>relay.audren.xyz</code>) uses the same ephemeral RAM-only daily IP salt and zero IP-nullifier storage.</li>
+                  <li>Devnet traffic uses an isolated standalone Gateway (<code>devnet-relay.audren.xyz</code>) with separate keys and state. Any Gateway still observes your IP and submitted transaction together while processing it.</li>
+                  <li>Because <code>audren.xyz</code> and the default hosted endpoints are run by the same operator, using the defaults lets one party observe both surfaces. Pointing the Web Vault to your own self-hosted Gateway (or another operator’s Gateway) and your own RPC splits those views cleanly.</li>
                 </ul>
                 <div className={styles.cellFoot}>
                   <Link href="/gateways" className={styles.textLink}>

@@ -117,7 +117,7 @@ const MODE_META: Record<
   swap: {
     label: 'Shielded DeFi',
     headline: 'Composing with live Solana DeFi vs. custom per-app circuits',
-    note: 'Two architectural paths exist for shielded DeFi on Solana. Helius Privacy Rings requires each app to build custom ZK proofs for private DeFi CPI (where amounts and prices stay hidden), while public withdraw → swap → deposit flows lack a built-in sharded-escrow measured-delta CPI (its public deposit takes a fixed amount and its live default ring exposes wallets). Audren takes the permissionless, protocol-agnostic path: atomic ExecViaEscrow (Tag 6) composes directly with unmodified Mainnet liquidity in one transaction (~165k–238k CU base / 285k budget plus the route), with verified Mainnet transactions across Jupiter, DFlow, JitoSOL, JLP, Kamino Lending (USDC ⇄ cUSDC), and Kamino Prime USDC Yield Vault (and OKX quoted on the hosted relay), keeping the external DeFi pair and amount public while hiding which pool note funded it (plus deterministic Bᵢ session wallets with zero-dust sweeps for stateful borrowing or perps).',
+    note: 'Two architectural paths exist for shielded DeFi on Solana. Helius Privacy Rings requires each app to build custom ZK proofs for private DeFi CPI (where amounts and prices stay hidden), while public withdraw → swap → deposit flows lack a built-in sharded-escrow measured-delta CPI (its public deposit takes a fixed amount and its live default ring exposes wallets). Audren takes the permissionless, protocol-agnostic path: atomic ExecViaEscrow (Tag 6) composes directly with unmodified Mainnet liquidity in one transaction (~165k–238k CU base / 285k budget plus the route), with decoupled 5-aggregator swap routing via AudrenSwapRouter (Jupiter, DFlow, OKX, Titan, and Bedrock with auto best-price racing) plus verified Mainnet transactions on JitoSOL, JLP, Kamino Lending (USDC ⇄ cUSDC), and Kamino Prime USDC Yield Vault, keeping the external DeFi pair and amount public while hiding which pool note funded it (plus deterministic Bᵢ session wallets with zero-dust sweeps for stateful borrowing or perps).',
     col5Header: 'Liquidity & execution',
     rows: [
       {
@@ -159,7 +159,7 @@ const MODE_META: Record<
         senderRecipient: { text: 'Pool proof hides the funding note · shared escrow signs (or Bᵢ session) · fresh stealth note', state: 'partial' },
         token: { text: 'Public external DeFi mints', state: 'public' },
         amount: { text: 'Public external DeFi amounts (optional hidden change)', state: 'public' },
-        assets: 'Verified on Mainnet in 1 tx across Jupiter, DFlow, JitoSOL, JLP, Kamino Lending & Kamino Vaults (OKX quoted on relay; ~165k–238k CU base + route) + zero-dust Bᵢ sessions',
+        assets: 'Live on Mainnet in 1 tx across 5 DEX aggregators via AudrenSwapRouter (Jupiter, DFlow, OKX, Titan, Bedrock) plus JitoSOL, JLP, Kamino Lending & Kamino Vaults (~165k–238k CU base + route) + zero-dust Bᵢ sessions',
       },
     ],
   },
@@ -189,7 +189,7 @@ const PEER_COMPARISONS: readonly PeerComparison[] = [
       },
       {
         label: 'DeFi composability',
-        text: 'Helius Privacy Rings requires each DeFi app to add custom ZK proofs for private DeFi CPI (where trade amounts stay hidden), while public withdraw → swap → deposit flows lack a built-in sharded-escrow measured-delta CPI and the live default ring exposes wallets. Audren’s atomic ExecViaEscrow composes permissionlessly in one transaction with unmodified Mainnet liquidity across Jupiter, DFlow, JitoSOL, JLP, Kamino Lending, and Kamino Prime USDC Vault (with OKX also quoted on the hosted relay, keeping the external DeFi leg public).',
+        text: 'Helius Privacy Rings requires each DeFi app to add custom ZK proofs for private DeFi CPI (where trade amounts stay hidden), while public withdraw → swap → deposit flows lack a built-in sharded-escrow measured-delta CPI and the live default ring exposes wallets. Audren’s atomic ExecViaEscrow composes permissionlessly in one transaction with unmodified Mainnet liquidity across five DEX aggregators via AudrenSwapRouter (Jupiter, DFlow, OKX, Titan, and Bedrock) plus JitoSOL, JLP, Kamino Lending, and Kamino Prime USDC Vault (keeping the external DeFi leg public).',
       },
       {
         label: 'Fees, instant spendability & exits',
@@ -601,7 +601,7 @@ export function CompareExperience() {
                   <code>CompactWalletStore</code> runs a 2-pass sync over{' '}
                   <code>SubtreeRootPage</code>, full 10,240 B <code>MemoPage</code>s, and
                   unconditional <code>NullifierPage</code> streaming via ordinary{' '}
-                  <code>getMultipleAccounts</code>, using deterministic wallet-keyed decoys in
+                  <code>getMultipleAccounts</code>, using deterministic wallet-keyed Rendezvous (HRW) decoys in
                   default <code>strict</code> mode and discarding stranger prefixes and raw pages
                   (~1.28 MB kept @ 10M notes) with no Photon indexer or Forester. Cold-sync
                   bandwidth still grows with the pool.
@@ -624,7 +624,8 @@ export function CompareExperience() {
                 <p className={styles.cellLead}>
                   Call the Apache-2.0 on-chain program directly from its published Codama and
                   Anchor IDLs with any client, drop in our optional Rust/TS/Swift/Kotlin SDKs for
-                  convenience, or host your own zero-crank relay without an Audren account.
+                  convenience, or submit directly, fund a one-time burner wallet, or self-host an
+                  open-source Gateway from <code>audren-xyz/gateway</code> without an Audren account.
                 </p>
               </div>
               <div className={styles.ledgerCell}>

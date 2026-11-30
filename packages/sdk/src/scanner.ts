@@ -1933,7 +1933,7 @@ export async function syncCompactStoreWithRpc(params: {
     .map(([key, req]) => ({ key, req }))
     .sort((a, b) => compareBytes32(a.req.addrBytes, b.req.addrBytes));
 
-  // Privacy & integrity invariant (R2-C1): uniformly validate EVERY fetched SubtreePage (both
+  // Privacy & integrity invariant: uniformly validate EVERY fetched SubtreePage (both
   // hits AND decoys) for exact header `(poolId, laneId, pageSeq)`, strict canonical Fr on ALL
   // `0..count` leaves, and exact Poseidon root parity against Pass 1A's verified SubtreeRootPage
   // BEFORE any store mutation and BEFORE Pass 2 executes.

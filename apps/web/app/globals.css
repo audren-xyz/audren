@@ -70,13 +70,17 @@ a {
 }
 
 button,
-input {
+input,
+select,
+textarea {
   font: inherit;
 }
 
 button:focus-visible,
 a:focus-visible,
 input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
 summary:focus-visible {
   outline: 2px solid var(--carbon);
   outline-offset: 2px;
@@ -1098,7 +1102,12 @@ pre,
 }
 
 @media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
   .flow-rail-fill,
+  .flow-rail-dot,
   .flow-packet,
   .flow-node {
     transition: none;
@@ -2007,7 +2016,7 @@ pre,
   line-height: 1.55;
 }
 
-/* Jupiter Live Quote Card */
+/* Multi-Aggregator Live Quote Card */
 
 .lv-quote-card {
   padding: 15px 16px;
@@ -2757,7 +2766,7 @@ pre,
   color: var(--vermilion);
 }
 
-/* Bring Your Own Relayer Endpoint Controls */
+/* Custom Gateway Endpoint Controls */
 
 .lv-custom-relay {
   display: flex;

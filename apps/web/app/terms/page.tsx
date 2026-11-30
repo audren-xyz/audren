@@ -60,6 +60,7 @@ export default function TermsPage() {
               <ul className={styles.dashList}>
                 <li>Nothing on this site constitutes financial, legal, tax, or investment advice.</li>
                 <li>Software and hosted web endpoints are provided as-is without warranty of merchantability, uptime, or fitness for a particular purpose.</li>
+                <li>Third-party DEX aggregators (Jupiter, DFlow, OKX, Titan, Bedrock), external Solana DeFi programs called through <code>ExecViaEscrow</code>, and independent <code>audren-gateway/v1</code> operators are separate services governed by their own policies, smart contracts, liquidity, and availability.</li>
               </ul>
             </article>
 
@@ -227,8 +228,8 @@ export default function TermsPage() {
             <div>
               <h2>Read the privacy boundaries and technical spec.</h2>
               <p>
-                Understand exactly what stays on your device, what relays observe, and what lands
-                on Solana.
+                Understand exactly what stays on your device, what Gateways and infrastructure
+                providers observe, and what lands on Solana.
               </p>
             </div>
             <div className={styles.closingActions}>

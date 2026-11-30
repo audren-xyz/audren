@@ -1,6 +1,6 @@
 # Audren — Master Repository Agent & Operations Handbook
 
-Standalone open-source repository for the **Audren** zero-crank Solana shielded protocol (`v1.3.0`, `PROTOCOL_VERSION = 1`), BN254 Groth16 circuit & WASM prover, published IDLs, four Apache-2.0 SDKs (Rust, TypeScript, Swift, Kotlin), self-hostable Privacy Relayer, and Web App.
+Standalone open-source repository for the **Audren** zero-crank Solana shielded protocol (`v1.3.0`, `PROTOCOL_VERSION = 1`), BN254 Groth16 circuit & WASM prover, published IDLs, four Apache-2.0 SDKs (Rust, TypeScript, Swift, Kotlin), Web App, and bundled multi-cluster relayer (the canonical standalone Gateway v1 reference lives in [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)).
 
 Use this handbook first for any investigation, bug fix, dependency update, documentation change, or production deployment, then consult the subsystem guide for the area you are touching:
 
@@ -12,7 +12,7 @@ Use this handbook first for any investigation, bug fix, dependency update, docum
 - TypeScript SDK (`@audren-xyz/sdk`, `@audren-xyz/sdk/idl`, `@audren-xyz/sdk/prover`): [`packages/sdk/AGENTS.md`](packages/sdk/AGENTS.md) · [`packages/sdk/README.md`](packages/sdk/README.md)
 - Swift SDK (`AudrenSDK`): [`packages/swift/AGENTS.md`](packages/swift/AGENTS.md) · [`packages/swift/README.md`](packages/swift/README.md)
 - Kotlin SDK (`xyz.audren.sdk`): [`packages/kotlin/AGENTS.md`](packages/kotlin/AGENTS.md) · [`packages/kotlin/README.md`](packages/kotlin/README.md)
-- Standalone Audren Gateway v1 (`audren-gateway/v1`, `audren-xyz/gateway`): [`docs/DEPLOY_YOUR_OWN_RELAY.md`](docs/DEPLOY_YOUR_OWN_RELAY.md) · Legacy monorepo relayer (`apps/relay/`, kept intact until cutover): [`apps/relay/AGENTS.md`](apps/relay/AGENTS.md)
+- Standalone Audren Gateway v1 (`audren-gateway/v1`, [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)): [`docs/DEPLOY_YOUR_OWN_RELAY.md`](docs/DEPLOY_YOUR_OWN_RELAY.md) · Bundled multi-cluster worker (`apps/relay/`): [`apps/relay/AGENTS.md`](apps/relay/AGENTS.md)
 - Landing Page, `/gateways/` Policy Builder & Web Vault (`audren.xyz`): [`apps/web/AGENTS.md`](apps/web/AGENTS.md) · [`apps/web/README.md`](apps/web/README.md)
 - Build, upgrade, E2E & mobile packaging scripts: [`scripts/README.md`](scripts/README.md)
 - Canonical cluster addresses, tx evidence & release register: [`docs/DEPLOYMENTS.md`](docs/DEPLOYMENTS.md) · [`idl/README.md`](idl/README.md)
@@ -41,7 +41,7 @@ Never modify these files unless executing an explicit, planned on-chain protocol
 - **`idl/`** owns deterministic Codama v1.8.0 and Anchor v0.30+ IDL generation (`idl/generate-idl.py`), `idl/security.json` version alignment, and the 18-category repo-wide zero-drift verifier (`idl/verify-idl.py`), mirrored into `packages/sdk/`.
 - **`packages/sdk/`** is the unified TypeScript ESM SDK published publicly on npm as **`@audren-xyz/sdk`** (`@audren-xyz/sdk` zero-WASM `"sideEffects": false` core + `@audren-xyz/sdk/idl` + `@audren-xyz/sdk/prover` WASM Groth16 prover, exposing `AudrenRelayClient`/`AudrenGatewayClient`, `AUDREN_DEFAULT_RELAY_URL`, `DEFAULT_DEVNET_RELAY_URL`, and `AUDREN_DEFAULT_DEVNET_RELAY_URL`). `apps/web`, `apps/relay`, standalone `audren-xyz/gateway`, and `audren-xyz/examples` consume the published npm package; local gitignored `packages/sdk/dist/` is still built for `cross_sdk_litesvm`, `scripts/live-cluster-e2e.mjs`, and `scripts/upgrade-program.sh`. See [`packages/sdk/AGENTS.md`](packages/sdk/AGENTS.md#3-publishing--upgrading-audren-xyzsdk-on-npm) for the full npm publish & downstream upgrade workflow (token stored strictly in gitignored `.credentials/npm-publish.npmrc`).
 - **`packages/swift/`** (`AudrenSDK`, iOS 15+ / macOS 13+, `swift-tools-version: 5.10`) and **`packages/kotlin/`** (`xyz.audren:audren-sdk-kotlin`, Android API 24+ / JVM 21+, Gradle `9.7.1`) are the native mobile SDKs backed by `crates/audren-ffi`.
-- **`apps/relay/`** is the legacy multi-cluster Cloudflare Worker relayer kept intact until live production cutover to standalone **`audren-xyz/gateway`** (`audren-gateway/v1`, single-cluster per deployment, 4 fee models, 4 opt-in hooks, 24-check `@audren-xyz/gateway-conformance`). See [`apps/relay/AGENTS.md`](apps/relay/AGENTS.md) and [`docs/DEPLOY_YOUR_OWN_RELAY.md`](docs/DEPLOY_YOUR_OWN_RELAY.md).
+- **`apps/relay/`** is the bundled multi-cluster Cloudflare Worker relayer; independent operators deploy the standalone **`audren-xyz/gateway`** repository (`audren-gateway/v1`, single-cluster per deployment, 4 fee models, 4 opt-in hooks, 24-check `@audren-xyz/gateway-conformance`). See [`apps/relay/AGENTS.md`](apps/relay/AGENTS.md) and [`docs/DEPLOY_YOUR_OWN_RELAY.md`](docs/DEPLOY_YOUR_OWN_RELAY.md).
 - **`apps/web/`** is the Next.js 16 static export + Cloudflare Worker landing page, `/gateways/` interactive policy builder, Wallet Vault, and browser WASM Sandbox. See [`apps/web/AGENTS.md`](apps/web/AGENTS.md).
 
 ---
@@ -161,7 +161,7 @@ Every program change, release, and cluster upgrade MUST keep all six trust surfa
 | `program/` stack overflow, heap panic, or CU regression | See [`program/AGENTS.md`](program/AGENTS.md); rebuild ELFs with `scripts/build-sbf.py` and run `cargo test -p audren-client --release --test litesvm_e2e -- --nocapture`. |
 | Browser WASM prover fails (`rc=-6`, hash mismatch, stale cached `.wasm`) | See [`apps/web/AGENTS.md`](apps/web/AGENTS.md) & [`packages/sdk/AGENTS.md`](packages/sdk/AGENTS.md); check all 6 `?v=` / SHA-256 pin files and `public/_headers` immutable cache rule. |
 | Landing page CI fails HTML/CSS gate | See [`apps/web/AGENTS.md`](apps/web/AGENTS.md); check zero-slop rules (no `<strong>`, no em-dash `—`, no `font-weight >= 600`, no `italic`, no `text-transform: uppercase`, `og:url` + `twitter:card`). |
-| Relayer returns `400`, `402`, `409`, `429`, `502`, or `503` | See [`apps/relay/AGENTS.md`](apps/relay/AGENTS.md) error-code triage matrix (`FIREWALL_REJECTED`, `FEE_REQUIRED`, `REVERT_BURN_CIRCUIT_BREAKER`, `SLOT_SKEW`, `LANE_ROLLOVER_BUSY`, `BROADCAST_AMBIGUOUS`). |
+| Gateway / Relayer returns `400`, `402`, `409`, `429`, `502`, or `503` | See [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) (`spec/gateway-v1.md`) or [`apps/relay/AGENTS.md`](apps/relay/AGENTS.md) error-code triage matrix (`FIREWALL_REJECTED`, `FEE_REQUIRED`, `REVERT_BURN_CIRCUIT_BREAKER`, `SLOT_SKEW`, `LANE_ROLLOVER_BUSY`, `BROADCAST_AMBIGUOUS`). |
 | `pnpm install --frozen-lockfile` fails locally with `ERR_PNPM_IGNORED_BUILDS` | Host has pnpm 11 while CI pins pnpm 10; run `CI=1 npx --yes pnpm@10 ...`. |
 | Swift / Kotlin test fails with `UnsatisfiedLinkError` or missing `libaudren_ffi` | Run `cargo build -p audren-ffi --release` (no need to run `bindings` unless `crates/audren-ffi` changed); set `AUDREN_FFI_LIB_DIR` if using a custom target dir. |
 

@@ -43,8 +43,8 @@ const FAQS: readonly FaqItem[] = [
     id: 'relayer-down',
     category: 'privacy',
     catLabel: 'Privacy',
-    q: 'What if the relayer is down or out of funds?',
-    a: 'Relayers are optional and replaceable. You can point the wallet at any compatible relay, self-host the open-source relay in apps/relay, or submit with your own wallet as fee payer (Direct Self-Pay), which publicly shows your wallet as the fee payer. GlobalRootHistory updates inline on every deposit and spend, and wallets auto-prepend idempotent OpenPage instructions on Direct Self-Pay, so zero external cranks are required. Direct wallet transactions use Solana’s smaller v0 format (1,232 B), so very large swap routes or merge batches may need a relay, which submits Transaction v1 (4,096 B).',
+    q: 'What if a Gateway is down, or I want to transact without one?',
+    a: 'Gateways are 100% optional and completely replaceable. You have three paths at any time: (1) point the wallet at any audren-gateway/v1 operator or clone and deploy your own from github.com/audren-xyz/gateway (or configure one visually at /gateways/), (2) submit directly with your own wallet as fee payer (Direct Self-Pay), which shows your wallet as fee payer on-chain, or (3) withdraw a small SOL float from inside Audren into a one-time burner wallet (WITHDRAW_FLAG_UNWRAP_WSOL) to pay Solana transaction fees, priority fees, and rent yourself with zero gateway involvement. GlobalRootHistory updates inline on every deposit and spend, and wallets auto-prepend idempotent OpenPage instructions, so zero external cranks are required. Direct browser wallet signing uses Solana’s smaller v0 format (1,232 B), while Gateways and Transaction v1 clients submit 4,096 B transactions for large multi-hop swap routes or multi-merge batches.',
   },
   {
     id: 'authority',
@@ -93,7 +93,7 @@ const FAQS: readonly FaqItem[] = [
     category: 'swaps',
     catLabel: 'DeFi & tokens',
     q: 'Which DeFi protocols work with ExecViaEscrow (Tag 6)?',
-    a: 'Today the hosted relay quotes swaps through DEX aggregators (Jupiter, DFlow, and OKX), direct self-pay in the app uses Jupiter, and self-hosted relays can also enable Titan or Bedrock. Those aggregators reach AMMs such as Raydium, Orca, and Meteora and can buy LSTs (such as JitoSOL) or JLP. The instruction itself is completely permissionless and protocol-agnostic: any wallet, frontend, or raw client can build Tag 6 ExecViaEscrow directly from the open binary wire spec and Groth16 circuit without needing an Audren SDK (our 4-language SDKs simply make integration easier). Kamino Lending supply/redeem (KLend2g3c…, USDC ⇄ cUSDC with zero-signer refreshReserve) and Kamino Yield Vault deposit/withdraw (KvauGMsp…, Prime USDC shares) are both live and verified on Mainnet via Tag 6 and the hosted relay (the reference web demo UI focuses on swaps). The program binds the router program, every router account, the minimum output, and the relayer fee into ctx_hash, checks that the escrow accounts were not altered, and reshields exactly what arrived (~165k–238k CU base / 285k budget, leaving >1.11M CU for the route).',
+    a: 'Swap routing is decoupled from Gateways and powered uniformly by AudrenSwapRouter (/api/swap/* in the web app) across five Solana DEX aggregators: Jupiter, DFlow, OKX, Titan, and Bedrock (plus custom adapters), with automatic best-price racing and PDA-CPI excluded-venue filtering for both Direct Self-Pay and Gateway v1 swaps. Those aggregators reach AMMs such as Raydium, Orca, and Meteora and can buy LSTs (such as JitoSOL) or JLP. The instruction itself is completely permissionless and protocol-agnostic: any wallet, frontend, or raw client can build Tag 6 ExecViaEscrow directly from the open binary wire spec and Groth16 circuit without needing an Audren SDK (our 4-language SDKs simply make integration easier). Kamino Lending supply/redeem (KLend2g3c…, USDC ⇄ cUSDC with zero-signer refreshReserve) and Kamino Yield Vault deposit/withdraw (KvauGMsp…, Prime USDC shares) are both live and verified on Mainnet via Tag 6 (the reference web app UI focuses on swaps). The program binds the router program, every router account, the minimum output, and the gateway fee into ctx_hash, checks that the escrow accounts were not altered, and reshields exactly what arrived (~165k–238k CU base / 285k budget, leaving >1.11M CU for the route).',
   },
   {
     id: 'defi-sessions',
@@ -114,7 +114,7 @@ const FAQS: readonly FaqItem[] = [
     category: 'crypto',
     catLabel: 'Proofs, sync & costs',
     q: 'How does a wallet find its payments without an indexer?',
-    a: 'Your device reads the pool’s pages directly with ordinary Solana RPC getMultipleAccounts. It downloads full 10,240 B MemoPages (96 encrypted memos each), checks each memo’s 2-byte view tag, decrypts only the matches, and re-hashes every decrypted note against the commitment on-chain so a forged memo cannot add balance. It then streams NullifierPages to see which of its notes were spent. In the default strict mode, full pages hide which memo is yours, and on large catch-ups the tree page you need is fetched inside a fixed batch of 16 pages (or every sealed page, while fewer than 16 exist). Local storage stays small (~1.28 MB at 10M notes), but a cold sync from the beginning downloads every memo and nullifier page; a birthday slot skips pages older than your wallet. Opt-in fast mode reads only the first 3,328 B of each page on catch-ups over 25 pages, at the cost of revealing which pages matched to the RPC. In the web app, those RPC requests pass through the audren.xyz worker.',
+    a: 'Your device reads the pool’s pages directly with ordinary Solana RPC getMultipleAccounts. It downloads full 10,240 B MemoPages (96 encrypted memos each), checks each memo’s 2-byte view tag, decrypts only the matches, and re-hashes every decrypted note against the commitment on-chain so a forged memo cannot add balance. It then streams NullifierPages to see which of its notes were spent. In the default strict mode, full pages hide which memo is yours, and on large catch-ups the tree page you need is fetched inside a deterministic wallet-keyed Rendezvous (HRW) decoy-padded batch of 16 pages (or every sealed page, while fewer than 16 exist). Local storage stays small (~1.28 MB at 10M notes) and is encrypted in IndexedDB under nk-v2 AES-256-GCM, though a cold sync from the beginning downloads every memo and nullifier page; a birthday slot skips pages older than your wallet. Opt-in fast mode reads only the first 3,328 B of each page on catch-ups over 25 pages, at the cost of revealing which pages matched to the RPC. In the web app, those RPC requests pass through the audren.xyz worker.',
   },
   {
     id: 'spendability-rent',
@@ -128,7 +128,7 @@ const FAQS: readonly FaqItem[] = [
     category: 'crypto',
     catLabel: 'Proofs, sync & costs',
     q: 'What does using Audren cost?',
-    a: 'The protocol charges no fee of its own. Every transaction pays Solana’s base transaction fee and priority fee, and every spend pays permanent rent for its nullifier and note accounts (see the rent answer above); a native SOL deposit with DEPOSIT_FLAG_FEE_FROM_AMOUNT must exceed the per-note rent fee of about 0.0007 SOL (standard deposits without that flag pay note rent from the depositor’s SOL balance alongside any amount). Gateways are 100% optional: you can self-pay directly, fund a one-time burner wallet from inside Audren, or pick any Gateway operator. Each operator sets its own rules and fee schedule, and the wallet shows the quote before you sign. The hosted reference Gateway publishes its live policy at relay.audren.xyz/v1/info: private transfers can be sponsored within rate limits (4 per hour and 8 per day per IP on Mainnet with a 12s cooldown inside a 0.05 SOL daily sponsorship budget), while self-paying withdrawals and ExecViaEscrow DeFi calls settle operator tolls and Solana fee/rent reimbursement natively from the input or output token (capped by the operator’s maxFeeBps). DEX swap routes add their own price impact.',
+    a: 'The protocol charges no fee of its own. Every transaction pays Solana’s base transaction fee and priority fee, and every spend pays permanent rent for its nullifier and note accounts (see the rent answer above); a native SOL deposit with DEPOSIT_FLAG_FEE_FROM_AMOUNT must exceed the per-note rent fee of about 0.0007 SOL (standard deposits without that flag pay note rent from the depositor’s SOL balance alongside any amount). Gateways are 100% optional: you can self-pay directly, fund a one-time burner wallet from inside Audren, or pick any Gateway operator. Each operator sets its own rules and fee schedule, and the wallet shows the live quote before you sign. Audren’s hosted Mainnet endpoints publish their live policies at gateway.audren.xyz/v1/info and relay.audren.xyz/v1/info: private transfers can be sponsored within per-IP rate limits inside a 0.05 SOL daily sponsorship budget, while self-paying withdrawals and ExecViaEscrow DeFi calls settle operator tolls and Solana fee/rent reimbursement natively from the input or output token (capped by the operator’s maxFeeBps). DEX swap routes add their own price impact.',
   },
   {
     id: 'single-tx',
@@ -251,12 +251,8 @@ export function FaqExperience() {
                     </span>
                     <ChevronDown
                       size={18}
-                      style={{
-                        flexShrink: 0,
-                        transform: isOpen ? 'rotate(180deg)' : 'none',
-                        transition: 'transform 280ms cubic-bezier(0.22, 1, 0.36, 1)',
-                        color: '#696b61',
-                      }}
+                      className={styles.faqChevron}
+                      data-open={isOpen ? 'true' : 'false'}
                     />
                   </button>
                   <div

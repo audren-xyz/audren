@@ -397,7 +397,7 @@ export class RelayGuard extends DurableObject<Env> {
       }
 
       // Schema migration: add `burn_risk_lamports` to existing `pending_reservations` tables
-      // so concurrent Wave-1 in-flight burn exposure is enforced against `daily_revert_burns`.
+      // so concurrent first-wave in-flight burn exposure is enforced against `daily_revert_burns`.
       const pendingCols = this.sql.exec('PRAGMA table_info(pending_reservations)').toArray()
       if (!pendingCols.some((c) => String(c.name) === 'burn_risk_lamports')) {
         this.sql.exec(
@@ -473,7 +473,7 @@ export class RelayGuard extends DurableObject<Env> {
   /**
    * Persistent global daily revert-burn circuit breaker (`daily_revert_burns` + in-flight
    * `pending_reservations.burn_risk_lamports`) spanning BOTH `sponsored` AND `selfPaying` requests
-   * across all client IPs. Stops distributed multi-IP botnets (including Wave-1 concurrent bursts)
+   * across all client IPs. Stops distributed multi-IP botnets (including concurrent first-wave bursts)
    * from draining relayer SOL via deliberate on-chain reverts even on audited routers, while leaving
    * honest audited `self_paying` users unaffected when `daily_budgets` is spent solely by honest
    * sponsored transactions (`burnedToday + pendingBurnRiskToday + txRisk <= rawCap`).
@@ -517,7 +517,7 @@ export class RelayGuard extends DurableObject<Env> {
     )
     if (rawCap === 0) {
       // Explicit zero revert-burn tolerance: serialize pre-revert exposure to at most 1 in-flight
-      // tx (closing Wave-1 concurrent botnet bursts) and halt until UTC midnight on the first revert.
+      // tx (closing concurrent first-wave botnet bursts) and halt until UTC midnight on the first revert.
       if (burnedToday <= 0 && pendingBurnRiskToday <= 0) return null
       const capExhausted = burnedToday > 0
       return {

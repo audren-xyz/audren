@@ -275,7 +275,7 @@ export function DevnetDemoExperience() {
       if (pool?.relayerAddress) setDevnetRelayerAddress(pool.relayerAddress)
       if (pool?.initialized && !pool.rootHistory) {
         setDevnetRootHistoryMigrating(true)
-        throw new Error('Pool #0 GlobalRootHistory migration in progress; retry shortly')
+        throw new Error('Pool #0 GlobalRootHistory is initializing; retry shortly')
       }
       if (pool?.rootHistory) {
         setDevnetRootHistoryMigrating(false)
@@ -312,7 +312,7 @@ export function DevnetDemoExperience() {
   const handleShieldSandboxNote = async (broadcastDevnet: boolean) => {
     if (!keys || fundingDevnet || proving || verifyingReceipt) return
     if (broadcastDevnet && devnetRootHistoryMigrating) {
-      setErrorMsg('Pool #0 GlobalRootHistory migration in progress; retry shortly')
+      setErrorMsg('Pool #0 GlobalRootHistory is initializing; retry shortly')
       return
     }
     const startEpoch = sandboxEpochRef.current
@@ -393,7 +393,7 @@ export function DevnetDemoExperience() {
         if (pool?.relayerAddress) setDevnetRelayerAddress(pool.relayerAddress)
         if (pool?.initialized && !pool.rootHistory) {
           setDevnetRootHistoryMigrating(true)
-          throw new Error('Pool #0 GlobalRootHistory migration in progress; retry shortly')
+          throw new Error('Pool #0 GlobalRootHistory is initializing; retry shortly')
         }
         if (pool?.rootHistory) {
           setDevnetRootHistoryMigrating(false)
@@ -478,7 +478,7 @@ export function DevnetDemoExperience() {
       return
     }
     if (broadcastLiveTransact && devnetRootHistoryMigrating) {
-      setErrorMsg('Pool #0 GlobalRootHistory migration in progress; retry shortly')
+      setErrorMsg('Pool #0 GlobalRootHistory is initializing; retry shortly')
       return
     }
     const startEpoch = sandboxEpochRef.current
@@ -503,7 +503,7 @@ export function DevnetDemoExperience() {
         if (sandboxEpochRef.current !== startEpoch) return
         if (poolRes.ok && pool.initialized && !pool.rootHistory) {
           setDevnetRootHistoryMigrating(true)
-          throw new Error('Pool #0 GlobalRootHistory migration in progress; retry shortly')
+          throw new Error('Pool #0 GlobalRootHistory is initializing; retry shortly')
         }
         if (poolRes.ok && pool.rootHistory) {
           setDevnetRootHistoryMigrating(false)
@@ -818,10 +818,10 @@ export function DevnetDemoExperience() {
         <header className="demo-header">
           <h1>Audren Wallet &amp; Sandbox</h1>
           <p>
-            Connect a Solana wallet on Devnet or Mainnet, or run the zero-wallet Sandbox right in your
-            browser to encrypt a 72-byte memo (a 106 B on-chain entry), generate a real 192-byte
-            BN254 Groth16 proof in a dedicated Web Worker, broadcast live on Devnet, and verify a Mode 1
-            selective disclosure receipt.
+            Connect a Solana wallet on Mainnet or Devnet, or run the free no-wallet Devnet Sandbox
+            right in your browser to encrypt a 72-byte memo (a 106 B on-chain entry), generate a
+            real 192-byte BN254 Groth16 proof in a dedicated Web Worker, broadcast live on Devnet,
+            and verify a Mode 1 selective disclosure receipt.
           </p>
 
           <div className="lv-cluster-switch" role="tablist" aria-label="App mode" style={{ marginTop: '1.25rem' }}>
@@ -841,7 +841,7 @@ export function DevnetDemoExperience() {
               className={`lv-cluster-btn ${mode === 'sandbox' ? 'is-active' : ''}`}
               onClick={() => selectMode('sandbox')}
             >
-              <Cpu size={14} /> No-wallet WASM sandbox
+              <Cpu size={14} /> Free Devnet sandbox (no wallet)
             </button>
           </div>
         </header>
@@ -886,7 +886,7 @@ export function DevnetDemoExperience() {
               <div className="lv-notice-bar is-warn" role="status">
                 <AlertCircle size={15} />
                 <span style={{ flex: 1 }}>
-                  Devnet Pool #0 GlobalRootHistory migration is in progress; live Devnet deposits and
+                  Devnet Pool #0 GlobalRootHistory is initializing; live Devnet deposits and
                   relayed spends are temporarily paused while offline WASM sandbox proving remains
                   available.
                 </span>

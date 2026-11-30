@@ -24,7 +24,15 @@ Audren is an open-source, self-custodial, zero-crank privacy protocol on Solana 
 
 - **Groth16 Ceremony & Pre-audit Status:** Audren's `vk_id = 0` parameters are derived from the official Hermez Perpetual Powers of Tau (`powersOfTau28_hez_final_15.ptau`, **54 public contributions plus a beacon**) plus Audren's verifiable BGM17 Phase-2 ceremony (`ceremony/transcript.json`, two Audren-generated contributions + live drand Quicknet `#34194203` & Solana Mainnet finalized slot `472705896` blockhash beacon, SHA-256 `2b22603e...7ee4`). Until an independent contributor joins, Phase-2 soundness relies on Audren having destroyed its contribution secrets. Additional independent Phase-2 contributions remain open via [`ceremony/README.md`](ceremony/README.md) (a new contribution takes effect only when a program upgrade adopts its verifying key), and no independent third-party security audit has been published yet. The BPF upgrade authority stays mutable during pre-audit releases; any decision to revoke it will be announced separately.
 - **Public boundaries:** Unified deposits (`Tag 3 Deposit`), public withdrawals (`Tag 5 Transact` with `ASSET_MODE_PUBLIC`), external DeFi CPI calls (`Tag 6 ExecViaEscrow`), and stateful positions opened by deterministic session wallets (`DefiSessionKeypair`) are public boundaries on Solana. Cryptographic proofs enforce global pool unlinkability within the active note set; timing, amount matching, asset choice, and network metadata remain operational factors.
-- **Permissionless optional gateways (`audren-gateway/v1`):** Independent operators can deploy their own Audren Gateway ([`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) · [`https://audren.xyz/gateways/`](https://audren.xyz/gateways/)) with custom fee schedules, authentication, and opt-in compliance middlewares — or users can submit directly with zero gateway. Gateways hold no user spend or viewing keys, relay only `Transact` (`Tag 5`) and `ExecViaEscrow` (`Tag 6`) spends (auto-prepending idempotent `OpenPage` `Tag 2` pre-instructions inline on rollover or `>= 90%` lookahead with zero background cranks), and can observe IP/request metadata and the fee token. Direct submission exposes its fee payer. See [`ARCHITECTURE.md`](ARCHITECTURE.md#5-privacy-boundaries-and-effective-anonymity).
+- **Permissionless optional gateways (`audren-gateway/v1`):** Using any Gateway is strictly optional. Users can submit directly with their own wallet, fund a one-time burner wallet from inside Audren (`WITHDRAW_FLAG_UNWRAP_WSOL`) to pay Solana transaction fees, priority fees, and rent with zero gateway involvement, or route through any operator's Audren Gateway ([`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) · [`https://audren.xyz/gateways/`](https://audren.xyz/gateways/)) with custom fee schedules, authentication, and opt-in compliance middlewares. Gateways hold no user spend or viewing keys, relay only `Transact` (`Tag 5`) and `ExecViaEscrow` (`Tag 6`) spends (auto-prepending idempotent `OpenPage` `Tag 2` pre-instructions inline on rollover or `>= 90%` lookahead with zero background cranks), and observe IP/request metadata and the fee token. Direct submission exposes its fee payer. See [`ARCHITECTURE.md`](ARCHITECTURE.md#5-privacy-boundaries-and-effective-anonymity).
+
+## Audren Ecosystem Repositories
+
+| Repository | Purpose |
+|---|---|
+| **[`audren-xyz/audren`](https://github.com/audren-xyz/audren)** *(this repo)* | Core `#![no_std]` sBPFv3 Solana program (`program/`), BN254 Groth16 circuit & WASM prover, Codama & Anchor IDLs, 4 official Apache-2.0 SDKs (`Rust`, published npm [`@audren-xyz/sdk`](https://www.npmjs.com/package/@audren-xyz/sdk), `Swift iOS/macOS`, `Kotlin Android/JVM`), and `audren.xyz` web app + `/gateways/` policy builder |
+| **[`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)** | Standalone, non-opinionated **Audren Gateway v1** (`audren-gateway/v1`) spec & OpenAPI 3.1 contract, 1-click Cloudflare Workers reference implementation (`4` fee models, `4` opt-in compliance/auth/audit hooks, `5` operator recipes), 24-check conformance CLI (`@audren-xyz/gateway-conformance`), and signed OFAC screening publisher (`@audren-xyz/gateway-screening-publisher`) |
+| **[`audren-xyz/examples`](https://github.com/audren-xyz/examples)** | Runnable 6-building-block examples across Rust, TypeScript (`@audren-xyz/sdk` + `AudrenSwapRouter`), Swift, and Kotlin verified for byte-for-byte canonical stdout parity in CI |
 
 ## How Audren fits together
 
@@ -72,13 +80,13 @@ packages/kotlin/        Kotlin SDK (xyz.audren.sdk Gradle/JVM + Android jniLibs;
 ceremony/               Verifiable BGM17 Phase-2 transcript (`transcript.json`) and independent verification guide
 spec/                   Canonical cross-language conformance vectors (`spec/test-vectors.json`)
 idl/                    Published Codama v1.8.0 & Anchor v0.30+ IDLs, `security.json`, generator & zero-drift verifier
-apps/relay/             Legacy multi-cluster Cloudflare Worker relayer (new operators use standalone audren-xyz/gateway; see apps/relay/AGENTS.md)
+apps/relay/             Bundled multi-cluster Cloudflare Worker relayer (standalone operators clone audren-xyz/gateway; see apps/relay/AGENTS.md)
 apps/web/               Next.js 16 + Cloudflare Worker landing page, /gateways/ builder, Wallet Vault & WASM Sandbox (see apps/web/AGENTS.md)
 tests/mock-router/      Isolated Pinocchio sBPFv3 mock router for adversarial ExecViaEscrow tests
 tests/mock-hook/        Isolated Pinocchio sBPFv3 TransferHook mock for Token-2022 solvency tests
 scripts/                Deterministic sBPFv3 build helper, cluster upgrade/audit, live E2E & mobile SDK scripts (see scripts/README.md)
 assets/brand/           Canonical Audren SVG/PNG logos, README wordmarks, and social preview cards
-docs/                   Self-host relayer guide (`DEPLOY_YOUR_OWN_RELAY.md`) and canonical deployment register (`DEPLOYMENTS.md`)
+docs/                   Gateway deployment guide (`DEPLOY_YOUR_OWN_RELAY.md`), deployment register (`DEPLOYMENTS.md`) & incident runbook (`CRYPTOGRAPHIC_RESPONSE.md`)
 .github/                CI, Production Verification, CD workflows, Dependabot config, and PR/Issue templates
 AGENTS.md               Master agent & operations handbook (frozen invariants, WASM/sBPFv3 builds, CI/CD, debugging)
 ARCHITECTURE.md         Account byte layouts, BN254 Groth16 equations, and security specification

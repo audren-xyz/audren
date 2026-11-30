@@ -7,7 +7,7 @@ Thank you for your interest in contributing to Audren. Every pull request is ver
 1. Read [`AGENTS.md`](AGENTS.md) for workspace boundaries, frozen artifacts, pinned toolchains, and operational rules.
 2. Read [`ARCHITECTURE.md`](ARCHITECTURE.md) and [`program/AGENTS.md`](program/AGENTS.md) if your change touches `program/`, `crates/audren-core/`, or `crates/client/`.
 3. Read [`apps/web/AGENTS.md`](apps/web/AGENTS.md) before editing landing/vault UI or copy (CI enforces strict zero-slop typography, HTML, SEO, and WASM cache-buster gates).
-4. Read [`apps/relay/AGENTS.md`](apps/relay/AGENTS.md) before editing relayer policy, pricing, aggregators, or Durable Object state.
+4. For standalone Audren Gateway v1 (`audren-gateway/v1`) features, hooks, or conformance tests, contribute directly to [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway). Read [`apps/relay/AGENTS.md`](apps/relay/AGENTS.md) before editing the bundled multi-cluster worker in `apps/relay/`.
 5. For security vulnerabilities, **do not** open a public issue or pull request — follow [`SECURITY.md`](SECURITY.md) (`security@audren.xyz`).
 
 ## Local Verification Checklist (Cold-Start Order)

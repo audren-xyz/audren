@@ -394,7 +394,7 @@ async function main() {
     throw new Error(`Direct Self-Pay v0 Transact with Pool #0 ALT exceeded 1,232 B (${v0Wire.byteLength} B)`)
   }
 
-  // H-8 / M-8 / M-10: Verify apps/web worker CSRF guard, security headers, and Jupiter clamps
+  // Verify apps/web worker CSRF guard, security headers, and swap route clamps
   const dummyEnv = {
     ASSETS: { fetch: async () => new Response('not found', { status: 404 }) },
   }
@@ -414,7 +414,7 @@ async function main() {
     ctReject.headers.get('referrer-policy') !== 'no-referrer' ||
     !ctReject.headers.get('strict-transport-security')?.includes('max-age=')
   ) {
-    throw new Error('jsonResponse missing required M-8 security headers')
+    throw new Error('jsonResponse missing required security headers')
   }
   const csrfReject = await webWorker.fetch(
     new Request('https://audren.xyz/api/devnet/deposit', {
@@ -443,7 +443,7 @@ async function main() {
     throw new Error(`Expected 403 when both Origin and Sec-Fetch-Site are absent, got ${missingOriginReject.status}`)
   }
 
-  // R2-1 High #1: Verify /api/rpc/send accepts 23-byte OpenPage and rejects stale 15-byte OpenPage
+  // Verify /api/rpc/send accepts 23-byte OpenPage and rejects truncated 15-byte OpenPage
   const { buildOpenPageInstruction, OPEN_PAGE_KIND_MEMO } = await import('@audren-xyz/sdk')
   const openPage23 = buildOpenPageInstruction({
     payer: AUDREN.mainnetRelayer,

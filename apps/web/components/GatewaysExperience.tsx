@@ -329,18 +329,49 @@ export function GatewaysExperience() {
 
   const generatedCommands = useMemo(() => {
     const cfgFlag = '--config wrangler.prod.jsonc'
+    const effectiveAuthMode = feeModel === 'offchain' && authMode === 'none' ? 'apikey' : authMode
+    const effectiveAuthRequired =
+      feeModel === 'offchain' ? true : effectiveAuthMode === 'none' ? false : authRequired
     const lines = [
       '# 1. Clone the standalone Audren Gateway reference repository and save the generated config',
       'git clone https://github.com/audren-xyz/gateway.git',
       'cd gateway/cloudflare && pnpm install',
       '# Download wrangler.prod.jsonc from the previous tab into gateway/cloudflare/wrangler.prod.jsonc (gitignored)',
-      '',
-      '# 2. Generate a dedicated hot fee-payer keypair and fund it with ~0.25 SOL',
-      'solana-keygen new --no-bip39-passphrase -o ./gateway-payer.json',
-      'KEY_B64=$(node -e "const a=JSON.parse(require(\'fs\').readFileSync(\'./gateway-payer.json\',\'utf8\')); console.log(Buffer.from(a).toString(\'base64\'))")',
-      `printf '["%s"]\\n' "$KEY_B64" | npx wrangler secret put RELAYER_SECRETS_JSON ${cfgFlag}`,
-      `npx wrangler secret put RPC_URL ${cfgFlag}`,
     ]
+    if (effectiveAuthMode === 'jwt' || effectiveAuthMode === 'either') {
+      lines.push('# Before deploying: replace https://<your-idp> in JWT_JWKS_URL and JWT_ISSUER inside wrangler.prod.jsonc')
+    }
+    if (enableScreening || enableR2Audit) {
+      lines.push('')
+      lines.push('# 2. Provision required R2 buckets (and signed OFAC screening snapshot if enabled)')
+    }
+    if (enableScreening) {
+      lines.push(`npx wrangler r2 bucket create ${sanitizedWorkerName}-screening`)
+      lines.push('npx --yes @audren-xyz/gateway-screening-publisher --generate-key  # paste signingPubkeyHex into SCREENING_SIGNING_PUBKEY_HEX inside wrangler.prod.jsonc before deploying')
+      lines.push('SCREENING_SIGNING_KEY_HEX=<YOUR_64_HEX_SEED> npx --yes @audren-xyz/gateway-screening-publisher --out /tmp/screening-v1.json')
+      lines.push(`npx wrangler r2 object put ${sanitizedWorkerName}-screening/screening-v1.json --file /tmp/screening-v1.json --content-type application/json --remote`)
+      lines.push('# Schedule this publish step at least every 12h (e.g. GitHub Actions cron) so snapshots stay within SCREENING_MAX_AGE_SEC=86400')
+    }
+    if (enableR2Audit) {
+      lines.push(`npx wrangler r2 bucket create ${sanitizedWorkerName}-audit`)
+    }
+    const deployStepNum = enableScreening || enableR2Audit ? 3 : 2
+    lines.push('')
+    lines.push(`# ${deployStepNum}. Deploy the Worker first so Cloudflare creates the service before attaching secrets`)
+    lines.push(`npx wrangler deploy ${cfgFlag}`)
+    lines.push('')
+    lines.push(
+      `# ${deployStepNum + 1}. Generate a dedicated hot fee-payer keypair, fund it (>= 0.02 SOL; ~0.25 SOL recommended), and upload secrets`,
+    )
+    lines.push('solana-keygen new --no-bip39-passphrase -o ./gateway-payer.json')
+    if (cluster === 'devnet') {
+      lines.push('solana airdrop 1 "$(solana-keygen pubkey ./gateway-payer.json)" --url devnet')
+    } else {
+      lines.push('# Transfer ~0.25 SOL on Mainnet to: solana-keygen pubkey ./gateway-payer.json')
+    }
+    lines.push('KEY_B64=$(node -e "const a=JSON.parse(require(\'fs\').readFileSync(\'./gateway-payer.json\',\'utf8\')); console.log(Buffer.from(a).toString(\'base64\'))")')
+    lines.push(`printf '["%s"]\\n' "$KEY_B64" | npx wrangler secret put RELAYER_SECRETS_JSON ${cfgFlag}`)
+    lines.push(`npx wrangler secret put RPC_URL ${cfgFlag}`)
     if (useSendRpc) {
       lines.push('# Optional staked SWQoS / Jito / Sender landing endpoint')
       lines.push(`npx wrangler secret put SEND_RPC_URL ${cfgFlag}`)
@@ -358,33 +389,14 @@ export function GatewaysExperience() {
     if (effectiveEnablePriceFeed) {
       lines.push(`npx wrangler secret put PRICE_FEED_API_KEY ${cfgFlag}`)
     }
-    const effectiveAuthMode = feeModel === 'offchain' && authMode === 'none' ? 'apikey' : authMode
-    const effectiveAuthRequired =
-      feeModel === 'offchain' ? true : effectiveAuthMode === 'none' ? false : authRequired
     if (effectiveAuthMode === 'apikey' || effectiveAuthMode === 'either') {
       lines.push(
         '# API_KEYS_JSON format: [{"keySha256Hex":"<sha256_hex_of_key>","callerId":"partner-a","rateLimitPerMin":120,"feeExempt":true}]',
       )
       lines.push(`npx wrangler secret put API_KEYS_JSON ${cfgFlag}`)
     }
-    if (effectiveAuthMode === 'jwt' || effectiveAuthMode === 'either') {
-      lines.push('# Replace https://<your-idp> in JWT_JWKS_URL and JWT_ISSUER inside wrangler.prod.jsonc before deploying')
-    }
-    if (enableScreening) {
-      lines.push('')
-      lines.push('# 3. Create screening R2 bucket, generate an Ed25519 signing key, and publish signed OFAC snapshot')
-      lines.push(`npx wrangler r2 bucket create ${sanitizedWorkerName}-screening`)
-      lines.push('npx --yes @audren-xyz/gateway-screening-publisher --generate-key  # paste signingPubkeyHex into SCREENING_SIGNING_PUBKEY_HEX')
-      lines.push('SCREENING_SIGNING_KEY_HEX=<YOUR_64_HEX_SEED> npx --yes @audren-xyz/gateway-screening-publisher --out /tmp/screening-v1.json')
-      lines.push(`npx wrangler r2 object put ${sanitizedWorkerName}-screening/screening-v1.json --file /tmp/screening-v1.json --content-type application/json --remote`)
-      lines.push('# Schedule this publish step at least every 12h (e.g. GitHub Actions cron) so snapshots stay within SCREENING_MAX_AGE_SEC=86400')
-    }
-    if (enableR2Audit) {
-      lines.push(`npx wrangler r2 bucket create ${sanitizedWorkerName}-audit`)
-    }
     lines.push('')
-    lines.push('# Deploy and verify against the 24-check Gateway v1 conformance suite')
-    lines.push(`npx wrangler deploy ${cfgFlag}`)
+    lines.push(`# ${deployStepNum + 2}. Verify against the 24-check Gateway v1 conformance suite`)
     const conformanceAuthArg = effectiveAuthRequired
       ? effectiveAuthMode === 'jwt'
         ? ' --bearer <YOUR_JWT>'

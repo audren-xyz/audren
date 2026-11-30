@@ -16,21 +16,21 @@ const ZONES = [
       'Spend, nk & view key derivation',
       'ChaCha20-Poly1305 memo scan',
       'BN254 Groth16 Worker proving',
-      'CompactWalletStore & receipts',
+      'nk-v2 AES-256-GCM IndexedDB cache',
     ],
-    foot: 'Never sent in ordinary RPC or relay calls',
+    foot: 'Never sent in ordinary RPC, swap, or Gateway calls',
   },
   {
     id: 'infra',
     kicker: 'Infrastructure operators',
-    title: 'Web host, RPC & relay',
+    title: 'Web host, DEXs & Gateway',
     items: [
-      'Connection & IP request metadata',
-      'Account lookups & swap quotes',
-      'Relay: daily-salted IP rate limits',
-      'Zero user spend or view keys',
+      'Worker: IP, page reads & isolate-RAM limits',
+      '5 DEX aggregators: mints, amount & escrow PDA',
+      'Gateway (optional): daily-salted RAM IP limits',
+      'Zero user spend keys, view keys, or seeds',
     ],
-    foot: 'Pluggable relay · RPC via the site host (self-host to change)',
+    foot: 'Pluggable Gateway (or zero gateway) · self-host web/RPC to split views',
   },
   {
     id: 'chain',
@@ -51,25 +51,25 @@ const STEPS = [
     label: 'Keys stay local',
     focus: 'device',
     caption:
-      'Spending and view keys, memo decryption and proof generation all run in your browser. Keys are never part of a request.',
+      'Spending and viewing keys, nk-v2 IndexedDB cache encryption, memo decryption, and Groth16 proving all run locally in your browser. Keys never leave your device.',
   },
   {
     label: 'Requests',
     focus: 'infra',
     caption:
-      'To sync and fetch quotes, your browser talks to the web host (which forwards RPC reads) and optionally a relay. They can see your IP, which accounts you read and any public wallet you connect, never your keys.',
+      'To sync and quote swaps, your browser talks to the web host (forwarding ordinary Rendezvous HRW RPC reads and 5-aggregator swap routes using shared escrow PDAs) and optionally a Gateway. They see connection metadata, never your keys.',
   },
   {
     label: 'Transactions',
     focus: 'infra',
     caption:
-      'A finished transaction travels through an RPC or relay to Solana. A relay can pay the fee so your wallet is not the fee payer.',
+      'A finished transaction travels through your RPC, a one-time burner wallet, or an optional Audren Gateway to Solana. A Gateway pays Solana fees and rent so your public wallet stays off-chain.',
   },
   {
     label: 'Public record',
     focus: 'chain',
     caption:
-      'Solana keeps everything it receives forever: deposit and exit amounts, DeFi legs, fee payers and timing. A private transfer adds sealed notes, encrypted memos, spent marks and its proof, but no readable amounts or recipients.',
+      'Solana keeps everything it receives forever: deposit and exit amounts, DeFi legs, fee payers, and timing. A private transfer adds sealed notes, encrypted memos, spent marks, and its proof, with no readable amounts or recipients.',
   },
 ] as const
 

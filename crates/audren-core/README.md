@@ -14,5 +14,5 @@ Any change to constants, layouts, tags, PDA seeds, or errors in `crates/audren-c
 
 1. Regenerate IDLs & TypeScript mirrors: `python3 idl/generate-idl.py`.
 2. Sync TypeScript constants (`packages/sdk/src/constants.ts`), decoders, and builders (`packages/sdk/src/`), then rebuild `packages/sdk`.
-3. Sync Rust SDK (`crates/client/`), UniFFI exports (`crates/audren-ffi/` -> `./scripts/build-mobile-sdks.sh bindings`), Relayer (`apps/relay/`), and Web App (`apps/web/`).
+3. Sync Rust SDK (`crates/client/`), UniFFI exports (`crates/audren-ffi/` -> `./scripts/build-mobile-sdks.sh bindings`), standalone Gateway ([`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)), bundled Relayer (`apps/relay/`), and Web App (`apps/web/`).
 4. Run `cargo test -p audren-core` and `python3 idl/verify-idl.py` (verifies every constant, offset, tag, seed, and error code across Rust, IDLs, and TypeScript).

@@ -768,7 +768,9 @@
   .stealthRow,
   .check,
   .checkIcon,
-  .mixer {
+  .mixer,
+  .scanSteps li,
+  .scanStepNum {
     transition: none;
     animation: none;
   }

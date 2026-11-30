@@ -520,20 +520,20 @@
     border-left: 1px dashed #a9a395;
   }
 
-  /* stacked: packets travel down the empty right edge, not through text */
+  /* stacked: reserve bottom dock strip inside each card so animated packets never collide with card headings on 390px screens */
   .zone {
-    padding-bottom: 18px;
+    padding-bottom: 42px;
   }
 
   .zoneDock {
-    left: auto;
-    right: 16px;
-    bottom: auto;
-    top: 28px;
+    left: 50%;
+    right: auto;
+    bottom: 16px;
+    top: auto;
   }
 
   .zonePacket {
-    transform: translate(-100%, -50%);
+    transform: translate(-50%, -50%);
   }
 }
 

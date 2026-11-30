@@ -1,6 +1,6 @@
 # `apps/web` — Agent & Operations Rules
 
-Read the root [`AGENTS.md`](../../AGENTS.md) first. On-chain wire layouts are owned by `crates/audren-core/` and `program/`; the standalone Gateway v1 (`audren-gateway/v1`) contract lives in [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) (and the legacy monorepo relayer rules remain in [`../relay/AGENTS.md`](../relay/AGENTS.md) during cutover).
+Read the root [`AGENTS.md`](../../AGENTS.md) first. On-chain wire layouts are owned by `crates/audren-core/` and `program/`; the standalone Gateway v1 (`audren-gateway/v1`) contract lives in [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) (the bundled multi-cluster worker rules live in [`../relay/AGENTS.md`](../relay/AGENTS.md)).
 
 ## 1. Runtime Architecture & Boundaries
 
@@ -53,8 +53,8 @@ Whenever `audren_circuits.wasm`, `audren_joinsplit.pk`, or `public/wasm/prover-w
 - **Direct Self-Pay v0 vs Relayed v1 (`worker/index.ts`):**
   - Every `POST /api/*` requires `Content-Type: application/json` (`415` otherwise) and same-origin `Origin` or `Sec-Fetch-Site: same-origin` (`403` otherwise — pass `-H "Origin: https://audren.xyz"` when curling manually!). Max POST body is `64 KiB` (`413`).
   - `/api/rpc/send` rejects Solana v1 (`0x81`) with `403` (Direct Self-Pay only — compiles legacy/v0 `<= 1,232 B` using the frozen 73-entry Pool #0 ALT; base64 cap `2,000` chars) and permits ONLY `{AUDREN_PROGRAM_ID, ComputeBudget, AssociatedTokenProgram (CreateIdempotent 0x01, max 3)}` and Audren tags `{OpenPage (23 B), Deposit (185 B), Transact (>= 380 B), ExecViaEscrow (>= 560 B)}` on Pool #0.
-  - Isolate rate limits (`RATE_BUCKETS`, max 2,048 entries): `120/min` reads, `40/min` Jupiter, `30/min` `/api/rpc/send`, `8/10min` Devnet deposit & Devnet relay, plus Devnet daily faucet cap `0.25 SOL / 100 requests` (`0.0001..0.005 SOL` per deposit).
-- **Security headers split:** Static assets use `public/_headers` (`X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `HSTS max-age=31536000; includeSubDomains; preload`, `COOP: same-origin`, `Permissions-Policy`, `CSP` with `'wasm-unsafe-eval'`, `worker-src 'self' blob:`, `connect-src 'self' https: http://localhost:* http://127.0.0.1:*`); Worker JSON API responses set `cache-control: no-store`, `HSTS max-age=63072000`, `referrer-policy: no-referrer`, `x-content-type-options: nosniff`, `x-frame-options: DENY`.
+  - Isolate rate limits (`RATE_BUCKETS`, max 2,048 entries): `120/min` reads, `40/min` multi-aggregator swap routes, `30/min` `/api/rpc/send`, `8/10min` Devnet deposit & Devnet relay, plus Devnet daily faucet cap `0.25 SOL / 100 requests` (`0.0001..0.005 SOL` per deposit).
+- **Security headers split:** Static assets use `public/_headers` (`X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `HSTS max-age=31536000; includeSubDomains; preload`, `COOP: same-origin`, `Permissions-Policy`, `CSP` with `'wasm-unsafe-eval'`, `worker-src 'self' blob:`, `connect-src 'self' https: http://localhost:* http://127.0.0.1:*`); Worker JSON API responses set `cache-control: no-store`, `HSTS max-age=31536000; includeSubDomains; preload`, `content-security-policy: default-src 'none'; frame-ancestors 'none'`, `cross-origin-opener-policy: same-origin`, `referrer-policy: no-referrer`, `x-content-type-options: nosniff`, `x-frame-options: DENY`.
 
 ## 6. Verification, Deployment & CD
 

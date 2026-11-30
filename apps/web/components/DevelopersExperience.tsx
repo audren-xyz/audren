@@ -49,7 +49,10 @@ const rootsPda = deriveRootsPdaSync(0).address;
 // 3. Sync over ordinary Solana RPC + finalized-first GlobalRootHistory (~150ms Alpenglow finality)
 const fetchBatch = createSolanaRpcBatchFetcher(rpcUrl);
 const store = new CompactWalletStore(0);
-await syncCompactStoreWithRpc({ store, fvk, fetchBatch });
+for (let i = 0; i < 64; i++) {
+  const res = await syncCompactStoreWithRpc({ store, fvk, fetchBatch });
+  if (!res.incomplete) break;
+}
 const { snapshot } = await fetchGlobalRootHistory({ poolId: 0, rpcUrl });
 
 // 4. Mode 1 receipt for one note; the verifier checks it against the on-chain leaf
@@ -477,7 +480,7 @@ export function DevelopersExperience() {
                   Mainnet/Devnet submission examples in Rust and TypeScript.
                 </p>
                 <ul className={styles.dashList}>
-                  <li><code>ExecViaEscrow</code> (Tag 6) supports any compatible PDA-signing SPL or Token-2022 Token A → Token B CPI with input or output relayer fees (<code>EXEC_FLAG_FEE_ON_OUTPUT</code>) and hardened pre/post escrow checks.</li>
+                  <li><code>ExecViaEscrow</code> (Tag 6) supports any compatible PDA-signing SPL or Token-2022 Token A → Token B CPI with input or output gateway fees (<code>EXEC_FLAG_FEE_ON_OUTPUT</code>) and strict pre/post escrow integrity checks.</li>
                   <li>Self-paying <code>Transact</code> (Tag 5) supports atomic <code>WITHDRAW_FLAG_UNWRAP_WSOL</code> to fund 0-SOL wallets or session keypairs (plus up to 4 parallel 2 → 1 merges per Solana Transaction v1), paired with unified zero-dust <code>Deposit(DEPOSIT_FLAG_NATIVE_SOL | DEPOSIT_FLAG_FEE_FROM_AMOUNT)</code> sweeps.</li>
                   <li>All four example suites import the official SDKs directly with zero duplicated cryptography.</li>
                 </ul>

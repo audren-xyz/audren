@@ -434,7 +434,7 @@ export function computeSwapFeePlan(params: {
       estimatedRelayCostUsd,
       estimatedSwapUsd,
       estimatedFeeUsd,
-      reason: `${(feeBps / 100).toFixed(2)}% relay fee fully covers Solana rent & gas — zero SOL needed.`,
+      reason: `${(feeBps / 100).toFixed(2)}% relay fee fully covers Solana rent and transaction fees — zero SOL needed.`,
     }
   }
 
@@ -628,8 +628,8 @@ export function computeNativeFeeQuote(params: {
         estimatedRelayCostUsd: costUsd(txBaseLamports),
         reason:
           feeMint === WSOL_MINT_STR
-            ? 'Flat shielded cm2 WSOL relay fee covering exact nullifier & page rent + gas (verified via read-only relayer FVK; transfer amount not required).'
-            : 'Flat shielded cm2 SPL/Token-2022 relay fee covering exact nullifier & page rent + gas (verified via read-only relayer FVK; transfer amount not required).',
+            ? 'Flat shielded cm2 WSOL relay fee covering exact nullifier & page rent plus Solana transaction and priority fees (verified via read-only relayer FVK; transfer amount not required).'
+            : 'Flat shielded cm2 SPL/Token-2022 relay fee covering exact nullifier & page rent plus Solana transaction and priority fees (verified via read-only relayer FVK; transfer amount not required).',
       }
     }
 
@@ -717,7 +717,7 @@ export function computeNativeFeeQuote(params: {
         estimatedRelayCostLamports: txBaseLamports.toString(),
         estimatedRelayCostUsd: costUsd(txBaseLamports),
         reason:
-          'Self-paying atomic WSOL-unwrap relay fee covers nullifier rent & gas — zero SOL needed in caller wallet.',
+          'Self-paying atomic WSOL-unwrap relay fee covers nullifier rent and Solana transaction fees — zero SOL needed in caller wallet.',
       }
     }
     return {
@@ -785,7 +785,7 @@ export function computeNativeFeeQuote(params: {
         estimatedRelayCostLamports: effectiveLamports.toString(),
         estimatedRelayCostUsd: costUsd(effectiveLamports),
         reason: feeRecipientExists
-          ? 'Self-paying protocol relay fee fully covers Solana rent & gas.'
+          ? 'Self-paying protocol relay fee fully covers Solana rent and transaction fees.'
           : 'Self-paying protocol relay fee covers first-time relayer fee ATA creation + Solana rent.',
       }
     }

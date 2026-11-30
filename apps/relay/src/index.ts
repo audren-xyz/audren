@@ -2173,7 +2173,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
         cfg.corsOrigins,
         {
           error: fvkInfo
-            ? 'Multi-instruction batches require valid shielded cm2 relayer fees covering Solana rent/gas.'
+            ? 'Multi-instruction batches require valid shielded cm2 relayer fees covering Solana rent and transaction fees.'
             : 'Multi-instruction batches require a relayer with shielded cm2 fee support enabled.',
           code: 'FEE_REQUIRED',
         },
@@ -2278,7 +2278,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
     const memoRentFloor = rentSchedule?.memoPageRentLamports ?? 72_161_280n
     const nfPageRentFloor = rentSchedule?.nfPageRentLamports ?? 68_152_320n
 
-    // H-2: Never compile `CreateIdempotent` for any `setupAtas` entry already proven to exist
+    // Never compile `CreateIdempotent` for any `setupAtas` entry already proven to exist
     // in `preAccountInfoMap` (closes ATA close-after-simulation TOCTOU rent drain).
     const isExistingSetupAta = (ataB58: string, tpB58: string): boolean => {
       const acc = preAccountInfoMap.get(ataB58)
@@ -2736,7 +2736,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       watchedNativeRecipientIdx >= 0
 
     // Bounded post-pin convergence loop (up to 3 passes):
-    //   1. H-2 TOCTOU defense: strip any `activeSetupAtas` proven initialized in `preAccountInfoMap`
+    //   1. TOCTOU defense: strip any `activeSetupAtas` proven initialized in `preAccountInfoMap`
     //      across multi-ATA staggers, proactive-drop slot advances, and `sim.err` retries so
     //      `CreateIdempotent` is NEVER compiled for an ATA already proven initialized.
     //   2. Guarantee zero relayer deficit and zero false rejections from optional proactive `OpenPage`s:
@@ -2968,7 +2968,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       const tpB58 = base58Encode(s.tokenProgram)
       const acc = preAccountInfoMap.get(ataB58)
       if (!acc || acc.owner !== tpB58 || acc.bytes.length === 0) {
-        // R3-3 High: Never credit pre-funded lamports on a user-owned uninitialized
+        // Never credit pre-funded lamports on a user-owned uninitialized
         // `isWithdrawRecipientAta` because the recipient owner can reclaim them via atomic
         // `CreateIdempotent + CloseAccount` after simulation, forcing the relayer to fund
         // the full ATA rent on-chain.
@@ -3297,7 +3297,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
         cfg.corsOrigins,
         {
           error:
-            'Combined shielded cm2 relayer fees across multi-instruction batch did not cover simulated Solana rent/gas (including margin and any auto-prepended OpenPage instructions).',
+            'Combined shielded cm2 relayer fees across multi-instruction batch did not cover simulated Solana rent and transaction fees (including margin and any auto-prepended OpenPage instructions).',
           code: 'FEE_REQUIRED',
           simulatedCostLamports: simulatedCostLamports.toString(),
           feeEquivalentLamports: feeEquivalentLamports.toString(),
@@ -3320,7 +3320,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
         cfg.corsOrigins,
         {
           error:
-            'ExecViaEscrow relay fee did not cover simulated Solana rent/gas and micro-action subsidy is disabled.',
+            'ExecViaEscrow relay fee did not cover simulated Solana rent and transaction fees and micro-action subsidy is disabled.',
           code: 'FEE_REQUIRED',
           simulatedCostLamports: simulatedCostLamports.toString(),
           feeEquivalentLamports: feeEquivalentLamports.toString(),
@@ -3419,7 +3419,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       }
     }
 
-    // H-1 TOCTOU defense: tighten each exact `OpenPage` instruction's `max_payer_deficit` from the
+    // TOCTOU defense: tighten each exact `OpenPage` instruction's `max_payer_deficit` from the
     // broad simulation ceiling (`300M`) down to its exact slot-pinned deficit (`0n` when
     // `LaneRentVault` covers 100%, or the exact authorized deficit `D_i`) and re-sign with identical
     // wire length, accounts, and CU budget so a post-simulation `LaneRentVault` drain reverts cleanly.
@@ -3459,7 +3459,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       ])
     } catch (sendErr) {
       if (!isDefiniteSendPreflightRejection(sendErr)) {
-        // M-7 + Durable Reconciliation: Ambiguous broadcast error (timeout, HTTP 5xx, network reset):
+        // Durable reconciliation: ambiguous broadcast error (timeout, HTTP 5xx, network reset):
         // persist signature + lastValidBlockHeight in RelayGuard so the 2-minute cron reconciles it
         // to exact confirmation, revert-burn, or expiry while holding the reservation & grace lease.
         if (typeof guard.recordPendingBroadcast === 'function') {

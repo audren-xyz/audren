@@ -236,7 +236,7 @@ export function ArchitectureExperience() {
               ingests <code>SubtreeRootPage</code> (9,664 B, 300 sealed roots), fetches full 10,240
               B <code>MemoPage</code>s (96 notes/page) in uniform batches (with uniform newly-synced{' '}
               <code>SubtreePage</code> fetches on incremental syncs of 25 pages or fewer, and
-              deterministic wallet-keyed decoy-padded <code>SubtreePage</code> batches on larger
+              deterministic wallet-keyed Rendezvous (HRW) decoy-padded <code>SubtreePage</code> batches on larger
               catch-up and witness reconstruction) so the RPC cannot tell which memo is yours and the
               tree page you need hides among decoys; Pass
               2 always streams <code>NullifierPage</code>s (9,664 B, 600 × 16 B prefixes)
@@ -548,37 +548,48 @@ export function ArchitectureExperience() {
               </article>
 
               <article className={styles.ledgerCell}>
-                <span className={styles.cellIndex}>Relay contract</span>
-                <h3>Three-mode pluggable privacy relay</h3>
+                <span className={styles.cellIndex}>Gateway contract</span>
+                <h3>Optional open Gateway (audren-gateway/v1)</h3>
                 <ul className={styles.dashList}>
                   <li>
-                    Clients submit directly through any Solana RPC or via{' '}
-                    <code>{AUDREN.relayUrl}</code> / a self-hosted relay, which can rotate a pool of
-                    fee-payer keys (one key on the hosted relay today).
+                    Using any Gateway is strictly optional: submit directly through your own Solana
+                    RPC, withdraw a small SOL float into a one-time burner wallet (
+                    <code>WITHDRAW_FLAG_UNWRAP_WSOL</code>), or route through any{' '}
+                    <code>audren-gateway/v1</code> operator (clone and self-host from{' '}
+                    <code>audren-xyz/gateway</code>) with multi-key fee-payer pools and cold{' '}
+                    <code>FEE_OWNER_PUBKEY</code> routing.
                   </li>
                   <li>
-                    Can charge private-transfer fees as a shielded <code>cm2</code> note (flat per-mint quotes
-                    defaulting to 2-nullifier spends with zero plaintext transfer amount sent to the
-                    relayer, verified via read-only FVK, plus up to 4 parallel 2 → 1 private{' '}
-                    <code>Transact</code> merges per Transaction v1), Mode 2 public withdraw fees,
-                    and Mode 3 <code>ExecViaEscrow</code> input/output fees (
-                    <code>EXEC_FLAG_FEE_ON_OUTPUT</code>) over random escrow shards. The hosted relay
-                    currently sponsors private transfers with no fee note.
+                    Supports four fee models (<code>free</code>, <code>onchain</code>,{' '}
+                    <code>offchain</code>, <code>hybrid</code>) and four typed operator hooks (
+                    <code>onRequest</code>, <code>onQuoteFee</code>, <code>onBeforeBroadcast</code>,{' '}
+                    <code>onAfterSubmit</code>): shielded <code>cm2</code> transfer fee notes
+                    verified via read-only FVK (flat per-mint quotes with zero plaintext transfer
+                    amount, plus up to 4 parallel 2 → 1 private <code>Transact</code> merges per
+                    Transaction v1), public withdrawal fees, and <code>ExecViaEscrow</code>{' '}
+                    input/output fees (<code>EXEC_FLAG_FEE_ON_OUTPUT</code>) decoupled from
+                    5-aggregator swap routing (<code>AudrenSwapRouter</code> across Jupiter, DFlow,
+                    OKX, Titan, and Bedrock).
                   </li>
                   <li>
-                    True zero-crank architecture: inline <code>GlobalRootHistory</code> (
+                    Zero-crank architecture: inline <code>GlobalRootHistory</code> (
                     <code>AUD1RT01</code>, 10,216 B PDA) updates on every deposit and spend with
-                    zero external root-update requests, zero cranks, and zero crank fees,
-                    while relayers and direct wallets auto-prepend idempotent <code>OpenPage</code>{' '}
-                    instructions subsidized by <code>LaneRentVault</code>. Rate limits use an
-                    ephemeral daily secret IP-hash salt never stored alongside nullifiers, and
-                    relayers hold zero spend keys and cannot alter <code>ctx_hash</code>-bound
-                    outputs or router accounts.
+                    zero external cranks, while Gateways and direct wallets auto-prepend idempotent{' '}
+                    <code>OpenPage</code> instructions funded by <code>LaneRentVault</code>. Rate
+                    limits use an ephemeral daily IP-hash salt held strictly in Durable Object RAM
+                    (zero IP-nullifier linkage), and Gateways hold zero spend keys and cannot alter{' '}
+                    <code>ctx_hash</code>-bound outputs or router accounts.
                   </li>
                 </ul>
                 <div className={styles.cellFoot}>
-                  <a href={`${AUDREN.relayUrl}/v1/info`} target="_blank" rel="noreferrer" className={styles.textLink}>
-                    Inspect relay /v1/info <ArrowUpRight size={13} />
+                  <Link href="/gateways" className={styles.textLink}>
+                    Configure a Gateway <ArrowRight size={13} />
+                  </Link>
+                  <a href={AUDREN.githubGateway} target="_blank" rel="noreferrer" className={styles.textLink}>
+                    audren-xyz/gateway <ArrowUpRight size={13} />
+                  </a>
+                  <a href={`${AUDREN.gatewayUrl}/v1/info`} target="_blank" rel="noreferrer" className={styles.textLink}>
+                    Live /v1/info <ArrowUpRight size={13} />
                   </a>
                 </div>
               </article>

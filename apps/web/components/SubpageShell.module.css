@@ -854,6 +854,16 @@
   transition: grid-template-rows 280ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+.faqChevron {
+  flex-shrink: 0;
+  color: #696b61;
+  transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.faqChevron[data-open='true'] {
+  transform: rotate(180deg);
+}
+
 .faqPanel[data-open='true'] {
   grid-template-rows: 1fr;
 }
@@ -877,6 +887,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .faqPanel,
+  .faqChevron,
   .faqPanel .faqA {
     transition: none;
   }

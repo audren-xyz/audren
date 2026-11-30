@@ -1093,6 +1093,21 @@ export function LandingExperience() {
               </article>
 
               <article className={styles.compareCol}>
+                <h3>Clone or 1-click deploy the reference repo</h3>
+                <p className={styles.colLead}>
+                  The standalone <code>audren-xyz/gateway</code> repository ships the complete
+                  Cloudflare Workers reference implementation, OpenAPI 3.1 schema, signed OFAC
+                  screening publisher, and 24-check conformance CLI ready to fork, customize, or
+                  deploy in one click.
+                </p>
+                <ul className={styles.colList}>
+                  <li>100% standalone Apache-2.0 repository at github.com/audren-xyz/gateway</li>
+                  <li>Visual /gateways/ policy builder exports ready-to-deploy wrangler.prod.jsonc</li>
+                  <li>Decoupled from DEX routing: swap API keys stay off the Gateway</li>
+                </ul>
+              </article>
+
+              <article className={styles.compareCol}>
                 <h3>Just an open spec, never required</h3>
                 <p className={styles.colLead}>
                   Every Audren instruction updates GlobalRootHistory inline with zero background
