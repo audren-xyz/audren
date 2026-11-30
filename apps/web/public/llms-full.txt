@@ -146,17 +146,14 @@ import {
   WSOL_MINT,
   base58Decode,
   createSolanaRpcBatchFetcher,
-  decodeSubtreePage,
   deriveDefiSessionKeypair,
   deriveKeysFromSeed,
   deriveSubaccountKeys,
-  deriveSubtreePdaSync,
   exportFullViewingKey,
   exportSelectiveDisclosureProof,
   fetchGlobalRootHistory,
   reconstructWitnessesForNotes,
   syncCompactStoreWithRpc,
-  verifySelectiveDisclosureProof,
 } from '@audren-xyz/sdk';
 import { AudrenWasmProver } from '@audren-xyz/sdk/prover';
 
@@ -202,21 +199,9 @@ if (selectedInputs.length > 0) {
   });
 }
 
-// 4. Mode 1 selective disclosure receipt (wallet exports receipt; a separate auditor/verifier checks
-//    the single SubtreePage leaf on its own RPC so the spending wallet never issues pinpoint queries)
-const note = selectedInputs[0];
-if (note) {
-  const receipt = exportSelectiveDisclosureProof(note);
-  // --- Auditor / counterparty verifier side (separate RPC connection) ---
-  const verifierFetchBatch = createSolanaRpcBatchFetcher('https://auditor-rpc.example.com');
-  const pageSeq = receipt.leafIndex / 256n;
-  const [pageBytes] = await verifierFetchBatch([
-    deriveSubtreePdaSync(receipt.poolId, receipt.laneId, pageSeq).address,
-  ]);
-  if (!pageBytes) throw new Error('SubtreePage unavailable from RPC');
-  const leaf = decodeSubtreePage(pageBytes).leaves[Number(receipt.leafIndex % 256n)];
-  const isValid = leaf ? verifySelectiveDisclosureProof(receipt, leaf) : false;
-}
+// 4. Optional: export a Mode 1 selective disclosure receipt locally (zero keys shared; zero pinpoint RPC
+//    from the wallet — send `receipt` out-of-band to the auditor/counterparty to verify independently)
+const receipt = selectedInputs[0] ? exportSelectiveDisclosureProof(selectedInputs[0]) : null;
 
 // 5. Local BN254 Groth16 WASM prover (in browsers serve /wasm/*; in Node omit URLs to use bundled files)
 const prover = await AudrenWasmProver.init({
@@ -228,12 +213,15 @@ const prover = await AudrenWasmProver.init({
 //   (a) Optional Gateway (any audren-gateway/v1 operator URL — never hardcoded to one host):
 //       const gateway = new AudrenGatewayClient(operatorGatewayUrl, { bearerToken });
 //       const info = await gateway.getInfo('mainnet');
-//       // GET /v1/fee-quote is optional; check capabilities first (omit mint on sponsored transfers)
+//       // GET /v1/fee-quote is optional; only send `mint` when the Gateway actually prices shielded cm2
+//       // transfer fees (omit `mint` on `free`, `offchain`, or sponsored `hybrid` Gateways without FVK!)
+//       const needsTransferFeeMint =
+//         (info.feeModel === 'onchain' || info.feeModel === 'hybrid') && Boolean(info.relayerShieldedAddress);
 //       const feeQuote = info.capabilities?.includes('fee-quote')
 //         ? await gateway.getFeeQuote({
 //             op: 'transfer',
 //             cluster: 'mainnet',
-//             ...(info.feeModel === 'free' ? {} : { mint: WSOL_MINT }),
+//             ...(needsTransferFeeMint ? { mint: WSOL_MINT } : {}),
 //             outputCount: 3,
 //           })
 //         : null;
@@ -241,6 +229,32 @@ const prover = await AudrenWasmProver.init({
 //   (b) Zero-Gateway Direct Self-Pay or Funded Burner Wallet:
 //       Compile via compileV1Message + serializeV1Transaction (or v0 with Pool #0 ALT), sign locally,
 //       and send directly to Solana RPC sendTransaction.
+```
+
+### Verified Auditor / Counterparty Mode 1 Receipt Verification (Separate Verifier Process)
+
+```ts
+import {
+  createSolanaRpcBatchFetcher,
+  decodeSubtreePage,
+  deriveSubtreePdaSync,
+  verifySelectiveDisclosureProof,
+  type SelectiveDisclosureProof,
+} from '@audren-xyz/sdk';
+
+export async function verifyReceiptOnAuditorRpc(
+  receipt: SelectiveDisclosureProof,
+  auditorRpcUrl: string,
+): Promise<boolean> {
+  const fetchBatch = createSolanaRpcBatchFetcher(auditorRpcUrl);
+  const pageSeq = receipt.leafIndex / 256n;
+  const [pageBytes] = await fetchBatch([
+    deriveSubtreePdaSync(receipt.poolId, receipt.laneId, pageSeq).address,
+  ]);
+  if (!pageBytes) throw new Error('SubtreePage unavailable from RPC');
+  const leaf = decodeSubtreePage(pageBytes).leaves[Number(receipt.leafIndex % 256n)];
+  return leaf ? verifySelectiveDisclosureProof(receipt, leaf) : false;
+}
 ```
 
 ### Verified Server-Side Multi-Aggregator Swap Routing (`AudrenSwapRouter`)

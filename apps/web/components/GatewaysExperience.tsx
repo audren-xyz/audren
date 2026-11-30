@@ -253,7 +253,7 @@ export function GatewaysExperience() {
       BLOCK_TOR_EXIT: blockTorExit ? 'true' : 'false',
       GEO_FAIL_CLOSED: 'true',
       SCREENING_ENABLED: enableScreening ? 'true' : 'false',
-      SCREENING_LIST_URL: enableScreening ? 'r2://screening-v1.json' : '',
+      SCREENING_LIST_URL: enableScreening ? 'r2://screening/ofac-solana.json' : '',
       SCREENING_SIGNING_PUBKEY_HEX: enableScreening ? '<YOUR_ED25519_SIGNING_PUBKEY_HEX>' : '',
       SCREENING_MAX_AGE_SEC: '86400',
       AUTH_MODE: effectiveAuthMode,
@@ -348,9 +348,9 @@ export function GatewaysExperience() {
     if (enableScreening) {
       lines.push(`npx wrangler r2 bucket create ${sanitizedWorkerName}-screening`)
       lines.push('npx --yes @audren-xyz/gateway-screening-publisher --generate-key  # paste signingPubkeyHex into SCREENING_SIGNING_PUBKEY_HEX inside wrangler.prod.jsonc before deploying')
-      lines.push('SCREENING_SIGNING_KEY_HEX=<YOUR_64_HEX_SEED> npx --yes @audren-xyz/gateway-screening-publisher --out /tmp/screening-v1.json')
-      lines.push(`npx wrangler r2 object put ${sanitizedWorkerName}-screening/screening-v1.json --file /tmp/screening-v1.json --content-type application/json --remote`)
-      lines.push('# Schedule this publish step at least every 12h (e.g. GitHub Actions cron) so snapshots stay within SCREENING_MAX_AGE_SEC=86400')
+      lines.push('SCREENING_SIGNING_KEY_HEX=<YOUR_64_HEX_SEED> npx --yes @audren-xyz/gateway-screening-publisher --out /tmp/ofac-solana.json --min-addresses 1')
+      lines.push(`npx wrangler r2 object put ${sanitizedWorkerName}-screening/screening/ofac-solana.json --file /tmp/ofac-solana.json --content-type application/json --remote`)
+      lines.push('# Schedule refreshes well within SCREENING_MAX_AGE_SEC=86400 (e.g. .github/workflows/publish-screening.yml every 6h; defaults to screening/ofac-solana.json)')
     }
     if (enableR2Audit) {
       lines.push(`npx wrangler r2 bucket create ${sanitizedWorkerName}-audit`)

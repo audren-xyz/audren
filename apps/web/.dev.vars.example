@@ -32,7 +32,7 @@ JUPITER_API_KEY=""
 
 # Optional Layer 1 broadcast screening for Direct Self-Pay `/api/rpc/send` (disabled by default)
 # SCREENING_ENABLED="true"
-# SCREENING_LIST_URL="r2://screening-v1.json"
+# SCREENING_LIST_URL="r2://screening/ofac-solana.json"
 # SCREENING_SIGNING_PUBKEY_HEX=""
 # SCREENING_MAX_AGE_SEC="86400"
 
