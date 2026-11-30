@@ -309,6 +309,7 @@ export const AUDREN_AUDITED_SWAP_ROUTERS: readonly string[] = [
   '6m2CDdhRgxpH4WjvdzxAYbGxwdGUz5MziiL5jek2kBma', // OKX DEX Router (v1)
   'T1TANpTeScyeqVzzgNViGDNrkQ6qHz9KrSBS4aNXvGT', // Titan Meta-Aggregator
   'proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u', // OKX DEX Aggregation Router V2/V6
+  'BrqCvvZwUaJY2fxkByyahaDuvdbmTXiAghQnfQsHvJoc', // Bedrock (Order OS)
 ];
 
 export interface RelayHealthResponse {

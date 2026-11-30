@@ -71,7 +71,7 @@ wrangler.jsonc                Self-hostable open-source Cloudflare Worker config
 
 - **Multi-aggregator routing & Jupiter Price v3 oracle:** Select `provider` per request or pass `auto` to race all configured adapters in parallel (`findExcludedCpiVenue` enforces the 8 CPI-excluded venues across all 5 adapters). Exact credentials differ per adapter:
   - `jupiter` / `dflow`: `*_API_KEY` or `*_API_URL` (`JUPITER_API_KEY` also powers Jupiter Price API v3 `/price/v3` for non-WSOL USD fee pricing and treasury refill — without it, only WSOL self-prices 1:1 with SOL).
-  - `bedrock` / `titan`: `*_API_URL` is **required** (`*_API_KEY` optional); operators enabling Bedrock should also add its router ID to `AUDITED_SWAP_ROUTER_PROGRAMS`.
+  - `bedrock` / `titan`: `*_API_URL` is **required** (`BEDROCK_SIGNING_KEY` / `ORDER_OS_SIGNING_KEY` for Order OS EdDSA JWT auth or `*_API_KEY` optional; Bedrock router `BrqCvvZwUaJY2fxkByyahaDuvdbmTXiAghQnfQsHvJoc` is included in `DEFAULT_AUDITED_SWAP_ROUTER_PROGRAMS`).
   - `okx`: **all three** of `OKX_API_KEY`, `OKX_SECRET_KEY`, and `OKX_PASSPHRASE` are required (`OKX_API_URL` optional).
 - **Mode 1 — Shielded private transfer & merge batch fee (`Tag 5`, `ASSET_MODE_PRIVATE`):** When `MAINNET_RELAYER_FVK_JSON` / `DEVNET_RELAYER_FVK_JSON` is configured, the hot Worker decrypts `106 B` output memo `cm2` (across single or 1..=4 batched `2 -> 1` merge instructions) using its read-only `FullViewingKey` (zero spend key on the Worker) and verifies `cm2 == Poseidon5(owner, asset_id, fee_amount, blinding)` before relaying.
 - **Mode 2 — Public withdraw & atomic WSOL unwrap (`Tag 5`, `ASSET_MODE_PUBLIC`):** Reimburses the relayer via `relayer_fee` (quoted by `/v1/fee-quote`, covering 100% of live Solana transaction fees, priority fees, rent, and any ATA creation) or atomic `WITHDRAW_FLAG_UNWRAP_WSOL` when funding a 0-SOL wallet or DeFi session keypair. Full exits (`outputMask === 0`, non-Token-2022) lock `GlobalRootHistory` read-only (`165,000` CU budget; Token-2022/Hook withdraws use `295,000` CU).
@@ -86,7 +86,7 @@ See [`../../docs/DEPLOY_YOUR_OWN_RELAY.md`](../../docs/DEPLOY_YOUR_OWN_RELAY.md)
 - Required (Mainnet): `MAINNET_RPC_URL`, `MAINNET_RELAYER_SECRET_B64` (32-byte or 64-byte base64 Ed25519 key).
 - Optional (Devnet): `DEVNET_RPC_URL`, `DEVNET_RELAYER_SECRET_B64`.
 - Optional multi-payer pool & Mode 1 read-only FVK: `MAINNET_RELAYER_SECRETS_JSON` / `DEVNET_RELAYER_SECRETS_JSON` (overrides `*_SECRET_B64`), `MAINNET_RELAYER_FVK_JSON`, `DEVNET_RELAYER_FVK_JSON`.
-- DEX aggregators & price oracle: `JUPITER_API_KEY` (+ optional `JUPITER_API_URL`), `DFLOW_API_KEY` / `DFLOW_API_URL`, `BEDROCK_API_URL` (+ optional `BEDROCK_API_KEY`), `TITAN_API_URL` (+ optional `TITAN_API_KEY`), `OKX_API_KEY` + `OKX_SECRET_KEY` + `OKX_PASSPHRASE` (+ optional `OKX_API_URL`).
+- DEX aggregators & price oracle: `JUPITER_API_KEY` (+ optional `JUPITER_API_URL`), `DFLOW_API_KEY` / `DFLOW_API_URL`, `BEDROCK_API_URL` (+ optional `BEDROCK_SIGNING_KEY` / `ORDER_OS_SIGNING_KEY` or `BEDROCK_API_KEY`), `TITAN_API_URL` (+ optional `TITAN_API_KEY`), `OKX_API_KEY` + `OKX_SECRET_KEY` + `OKX_PASSPHRASE` (+ optional `OKX_API_URL`).
 - Optional admin token: `RELAY_ADMIN_TOKEN`.
 - Optional policy vars (`wrangler.jsonc` or gitignored `wrangler.prod.jsonc`): `SELF_PAY_FEE_MINTS`, `AUDITED_SWAP_ROUTER_PROGRAMS`, `ALLOWED_PRE_IX_PROGRAMS`, `MAX_DAILY_REVERT_BURN_SOL_MAINNET`, `MAX_DAILY_REVERT_BURN_SOL_DEVNET`, `CORS_ORIGINS`, `REFILL_MIN_SOL`, `REFILL_MIN_TOKEN_USD`.
 

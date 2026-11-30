@@ -2,43 +2,12 @@ import type { Env, RelayPolicyConfig } from '../env'
 import type { AggregatorId, AggregatorSelection, NormalizedQuote } from '../types'
 import { bedrockAdapter } from './bedrock'
 import { dflowAdapter } from './dflow'
-import { jupiterAdapter, JUPITER_CPI_EXCLUDED_DEXES } from './jupiter'
+import { findExcludedCpiVenue, jupiterAdapter } from './jupiter'
 import { okxAdapter } from './okx'
 import { titanAdapter } from './titan'
 import type { AdapterQuoteRequest, AggregatorAdapter } from './types'
 
-const CPI_EXCLUDED_VENUE_LIST = JUPITER_CPI_EXCLUDED_DEXES.split(',')
-  .map((s) => s.trim())
-  .filter(Boolean)
-
-function normalizeVenueName(raw: string): string {
-  return raw.toLowerCase().replace(/[^a-z0-9]/g, '')
-}
-
-const CPI_EXCLUDED_NORMALIZED = CPI_EXCLUDED_VENUE_LIST.map((name) => ({
-  name,
-  norm: normalizeVenueName(name),
-}))
-
-/**
- * Returns the first PDA-CPI-hostile venue label present in `quote.routePlan`, or `null`
- * if every leg is safe to execute through Audren's `ExecViaEscrow` (`Tag 6`) PDA CPI.
- */
-export function findExcludedCpiVenue(quote: Pick<NormalizedQuote, 'routePlan'>): string | null {
-  for (const leg of quote.routePlan ?? []) {
-    const rawLabel = leg?.swapInfo?.label
-    const label = typeof rawLabel === 'string' ? rawLabel.trim() : ''
-    if (!label) continue
-    const norm = normalizeVenueName(label)
-    if (!norm) continue
-    for (const ex of CPI_EXCLUDED_NORMALIZED) {
-      if (norm === ex.norm || norm.includes(ex.norm)) {
-        return label
-      }
-    }
-  }
-  return null
-}
+export { findExcludedCpiVenue }
 
 const ALL_ADAPTERS: readonly AggregatorAdapter[] = [
   jupiterAdapter,
@@ -86,6 +55,10 @@ export async function quoteWithSelection(
   winner: NormalizedQuote
   candidates: Array<{ provider: AggregatorId; outAmount?: string; latencyMs?: number; error?: string }>
 }> {
+  const enrichedReq: AdapterQuoteRequest = {
+    ...req,
+    allowedRouterPrograms: req.allowedRouterPrograms ?? cfg.auditedSwapRouterPrograms,
+  }
   const chosen = selection ?? cfg.defaultAggregator
   if (chosen !== 'auto') {
     const adapter = getAggregatorAdapter(chosen)
@@ -95,7 +68,7 @@ export async function quoteWithSelection(
     if (!adapter.isConfigured(env)) {
       throw new Error(`Aggregator "${chosen}" credentials are not configured on this relay`)
     }
-    const quote = await adapter.quote(env, req)
+    const quote = await adapter.quote(env, enrichedReq)
     const excluded = findExcludedCpiVenue(quote)
     if (excluded) {
       throw new Error(`Aggregator "${chosen}" routed via PDA-CPI-excluded venue "${excluded}"`)
@@ -111,7 +84,7 @@ export async function quoteWithSelection(
     throw new Error('No swap aggregators are enabled and configured on this relay')
   }
 
-  const settled = await Promise.allSettled(active.map((a) => a.quote(env, req)))
+  const settled = await Promise.allSettled(active.map((a) => a.quote(env, enrichedReq)))
   const quotes: NormalizedQuote[] = []
   const candidates: Array<{
     provider: AggregatorId

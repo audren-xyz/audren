@@ -1,3 +1,4 @@
+import { ed25519 } from '@noble/curves/ed25519.js';
 import {
   AUDREN_PROGRAM_ID,
   CLASSIC_TOKEN_PROGRAM_ID,
@@ -113,6 +114,10 @@ export interface SwapAdapterQuoteRequest {
   feeAccountAta?: string;
   /** Isolated Audren `escrow` PDA (required at quote time for Titan & OKX). */
   escrowPubkey?: string;
+  /** Optional router allowlist used by meta-aggregators (Titan) when ranking sub-providers. */
+  allowedRouterPrograms?: readonly string[];
+  /** Optional opt-out of router allowlist checks during meta-aggregator sub-provider ranking. */
+  allowUnverifiedRouter?: boolean;
   timeoutMs?: number;
   signal?: AbortSignal;
 }
@@ -253,6 +258,16 @@ export interface TitanAdapterConfig {
 export interface BedrockAdapterConfig {
   apiUrl?: string;
   apiKey?: string;
+  /**
+   * Optional Ed25519 private signing key for Order OS `EdDSA` edge JWT authentication
+   * (32-byte seed hex/base64/base64url, 64-byte Ed25519 keypair, 48-byte PKCS#8 DER, or JWK JSON).
+   * Takes precedence over static `apiKey` when configured.
+   */
+  signingKey?: string;
+  jwtKeyId?: string;
+  jwtIssuer?: string;
+  jwtAudience?: string;
+  jwtSubject?: string;
   fetchImpl?: typeof fetch;
 }
 
@@ -401,6 +416,117 @@ function bytesToBase64(bytes: Uint8Array): string {
     bin += String.fromCharCode(bytes[i]!);
   }
   return btoa(bin);
+}
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  return bytesToBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function decodeBase64Any(str: string): Uint8Array {
+  const norm = str.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = norm.length % 4 === 0 ? norm : norm + '='.repeat(4 - (norm.length % 4));
+  const bin = atob(padded);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+const ED25519_PKCS8_PREFIX = new Uint8Array([
+  0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+]);
+
+function parseEd25519Seed32(raw: string): Uint8Array {
+  const trimmed = raw.trim();
+  if (!trimmed) throw new Error('Bedrock signingKey must not be empty');
+  let bytes: Uint8Array;
+  if (trimmed.startsWith('{')) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      // Never propagate raw V8 SyntaxError snippets that could include secret key material
+      throw new Error('Bedrock signingKey JWK is not valid JSON');
+    }
+    if (!isPlainObject(parsed)) {
+      throw new Error('Bedrock signingKey JWK must be a JSON object');
+    }
+    if (parsed.kty !== undefined && parsed.kty !== 'OKP') {
+      throw new Error('Bedrock signingKey JWK must have kty "OKP"');
+    }
+    if (parsed.crv !== undefined && parsed.crv !== 'Ed25519') {
+      throw new Error('Bedrock signingKey JWK must have crv "Ed25519"');
+    }
+    if (typeof parsed.d !== 'string' || !parsed.d.trim()) {
+      throw new Error('Bedrock signingKey JWK missing "d" private key field');
+    }
+    try {
+      bytes = decodeBase64Any(parsed.d.trim());
+    } catch {
+      throw new Error('Bedrock signingKey JWK "d" is not valid base64');
+    }
+  } else if (/^[0-9a-fA-F]{64}$/.test(trimmed)) {
+    bytes = new Uint8Array(32);
+    for (let i = 0; i < 32; i++) {
+      bytes[i] = parseInt(trimmed.slice(i * 2, i * 2 + 2), 16);
+    }
+  } else {
+    const body = trimmed.startsWith('-----BEGIN')
+      ? trimmed.replace(/-----[^-]+-----/g, '').replace(/\s+/g, '')
+      : trimmed;
+    try {
+      bytes = decodeBase64Any(body);
+    } catch {
+      throw new Error('Bedrock signingKey is not valid base64 or hex');
+    }
+  }
+  let seed: Uint8Array;
+  if (bytes.byteLength === 32) {
+    seed = bytes;
+  } else if (bytes.byteLength === 64) {
+    seed = bytes.subarray(0, 32);
+  } else if (
+    bytes.byteLength === 48 &&
+    ED25519_PKCS8_PREFIX.every((b, idx) => bytes[idx] === b)
+  ) {
+    seed = bytes.subarray(16, 48);
+  } else {
+    throw new Error(`Bedrock signingKey has unsupported byte length (${bytes.byteLength})`);
+  }
+  if (seed.every((b) => b === 0)) {
+    throw new Error('Bedrock signingKey must not be all-zero');
+  }
+  return seed;
+}
+
+const JWT_TEXT_ENCODER = new TextEncoder();
+
+function signBedrockEdDsaJwt(
+  seed32: Uint8Array,
+  opts: { kid: string; iss: string; aud: string; sub: string },
+): string {
+  const now = Math.floor(Date.now() / 1000);
+  const reqBytes = new Uint8Array(8);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(reqBytes);
+  }
+  const reqId = `audren-${bytesToBase64Url(reqBytes)}`;
+  const hdr = bytesToBase64Url(
+    JWT_TEXT_ENCODER.encode(JSON.stringify({ alg: 'EdDSA', typ: 'JWT', kid: opts.kid })),
+  );
+  const pay = bytesToBase64Url(
+    JWT_TEXT_ENCODER.encode(
+      JSON.stringify({
+        iss: opts.iss,
+        aud: opts.aud,
+        sub: opts.sub,
+        iat: now,
+        exp: now + 120,
+        request: reqId,
+      }),
+    ),
+  );
+  const sig = ed25519.sign(JWT_TEXT_ENCODER.encode(`${hdr}.${pay}`), seed32);
+  return `${hdr}.${pay}.${bytesToBase64Url(sig)}`;
 }
 
 function parsePositiveUintString(v: unknown): bigint | null {
@@ -839,7 +965,7 @@ export function createDFlowSwapAdapter(config: DFlowAdapterConfig = {}): SwapAgg
         slippageBps: String(req.slippageBps),
         transactionVersion: 'v1',
         ...(excluded.length > 0 ? { excludeDexes: excluded.join(',') } : {}),
-        ...(req.onlyDirectRoutes ? { onlyDirectRoutes: 'true' } : {}),
+        ...(req.onlyDirectRoutes ? { onlyDirectRoutes: 'true' } : { maxRouteLength: '2' }),
         ...(req.platformFeeBps && req.platformFeeBps > 0
           ? { platformFeeBps: String(req.platformFeeBps) }
           : {}),
@@ -1277,6 +1403,7 @@ interface TitanRouteJson {
   slippageBps?: number;
   contextSlot?: number;
   computeUnits?: number;
+  computeUnitsSafe?: number;
   steps?: Array<{
     ammKey?: string;
     label?: string;
@@ -1359,76 +1486,177 @@ export function createTitanSwapAdapter(config: TitanAdapterConfig = {}): SwapAgg
       }
       const base = resolveBase();
       const t0 = Date.now();
-      const qs = new URLSearchParams({
-        inputMint: req.inputMint,
-        outputMint: req.outputMint,
-        amount: req.amount,
-        slippageBps: String(req.slippageBps),
-        userPublicKey: req.escrowPubkey,
-        ...(req.onlyDirectRoutes ? { onlyDirectRoutes: 'true' } : {}),
-        ...(req.platformFeeBps && req.platformFeeBps > 0 && req.feeAccountAta
-          ? { feeBps: String(req.platformFeeBps), feeAccount: req.feeAccountAta }
-          : {}),
-      });
+      const escrowPubkey = req.escrowPubkey;
+      const rawMaxAccounts =
+        typeof req.maxAccounts === 'number' && Number.isFinite(req.maxAccounts)
+          ? Math.trunc(req.maxAccounts)
+          : 36;
+      const defaultAccountsLimit = Math.min(Math.max(rawMaxAccounts, 16), 40);
+      const excludedBase = req.excludeDexes ?? JUPITER_CPI_EXCLUDED_DEXES;
+      // Titan labels Obsidian pools as "Obsidian V2"; include it when "Obsidian" is excluded without mutating the canonical 8-venue constant.
+      const titanExcludeDexes =
+        excludedBase.some((v) => v.toLowerCase() === 'obsidian') &&
+        !excludedBase.some((v) => v.toLowerCase() === 'obsidian v2')
+          ? [...excludedBase, 'Obsidian V2']
+          : [...excludedBase];
+      const allowedRouters = req.allowUnverifiedRouter
+        ? null
+        : (req.allowedRouterPrograms ?? null);
 
-      const res = await safeAggregatorFetch(
-        fetchImpl,
-        `${base}/quote/swap?${qs.toString()}`,
-        {
-          headers: {
-            accept: 'application/json',
-            ...(apiKey ? { authorization: `Bearer ${apiKey}`, 'x-api-key': apiKey } : {}),
+      const fetchTitanCandidate = async (
+        onlyDirect: boolean,
+        accountsLimit: number,
+      ): Promise<{
+        decoded: TitanQuoteResponseJson;
+        winnerKey: string;
+        route: TitanRouteJson;
+        routeOut: bigint;
+        swapIx: RouterSwapInstruction;
+      }> => {
+        const qs = new URLSearchParams({
+          inputMint: req.inputMint,
+          outputMint: req.outputMint,
+          amount: req.amount,
+          slippageBps: String(req.slippageBps),
+          userPublicKey: escrowPubkey,
+          outputWsol: 'true',
+          accountsLimitTotal: String(accountsLimit),
+          ...(titanExcludeDexes.length > 0 ? { excludeDexes: titanExcludeDexes.join(',') } : {}),
+          ...(onlyDirect ? { onlyDirectRoutes: 'true' } : {}),
+          ...(req.platformFeeBps && req.platformFeeBps > 0 && req.feeAccountAta
+            ? { feeBps: String(req.platformFeeBps), feeAccount: req.feeAccountAta }
+            : {}),
+        });
+
+        const res = await safeAggregatorFetch(
+          fetchImpl,
+          `${base}/quote/swap?${qs.toString()}`,
+          {
+            headers: {
+              accept: 'application/json',
+              ...(apiKey ? { authorization: `Bearer ${apiKey}`, 'x-api-key': apiKey } : {}),
+            },
+            signal: buildFetchSignal(req.signal, req.timeoutMs ?? 10_000),
           },
-          signal: buildFetchSignal(req.signal, req.timeoutMs ?? 10_000),
-        },
-        'Titan',
-      );
-      if (!res.ok) {
-        await cancelBodyQuietly(res);
-        throw new Error(`Titan quote HTTP ${res.status}`);
-      }
-      const decodedRaw = await res.json();
-      if (!isPlainObject(decodedRaw)) throw new Error('Titan returned non-object quote JSON');
-      const decoded = decodedRaw as TitanQuoteResponseJson;
-      const quotesMap =
-        decoded.quotes && typeof decoded.quotes === 'object' && !Array.isArray(decoded.quotes)
-          ? decoded.quotes
-          : {};
-
-      const winnerId = decoded.metadata?.ExpectedWinner;
-      let winnerKey = '';
-      let route: TitanRouteJson | undefined;
-      let routeOut: bigint | null = null;
-      if (typeof winnerId === 'string' && Object.prototype.hasOwnProperty.call(quotesMap, winnerId)) {
-        const candidate = quotesMap[winnerId];
-        const candidateOut = parsePositiveUintString(candidate?.outAmount);
-        if (candidate && candidateOut !== null) {
-          winnerKey = winnerId;
-          route = candidate;
-          routeOut = candidateOut;
+          'Titan',
+        );
+        if (!res.ok) {
+          await cancelBodyQuietly(res);
+          throw new Error(`Titan quote HTTP ${res.status}`);
         }
-      }
-      if (!route || routeOut === null) {
-        let bestOut = 0n;
+        const decodedRaw = await res.json();
+        if (!isPlainObject(decodedRaw)) throw new Error('Titan returned non-object quote JSON');
+        const decoded = decodedRaw as TitanQuoteResponseJson;
+        const quotesMap =
+          decoded.quotes && typeof decoded.quotes === 'object' && !Array.isArray(decoded.quotes)
+            ? decoded.quotes
+            : {};
+
+        // Rank sub-providers: ExpectedWinner first (when valid), then remaining sub-providers by highest outAmount.
+        const ranked: Array<{ key: string; route: TitanRouteJson; out: bigint }> = [];
+        const winnerId = decoded.metadata?.ExpectedWinner;
         for (const [k, r] of Object.entries(quotesMap)) {
           const out = parsePositiveUintString(r?.outAmount);
-          if (out !== null && out > bestOut) {
-            bestOut = out;
-            winnerKey = k;
-            route = r;
-            routeOut = out;
+          if (r && out !== null) {
+            ranked.push({ key: k, route: r, out });
           }
         }
+        if (ranked.length === 0) {
+          throw new Error('Titan returned no valid quotes');
+        }
+        ranked.sort((a, b) => {
+          if (a.key === winnerId && b.key !== winnerId) return -1;
+          if (b.key === winnerId && a.key !== winnerId) return 1;
+          return b.out > a.out ? 1 : b.out < a.out ? -1 : 0;
+        });
+
+        let firstErr: unknown = null;
+        let firstBoundsErr: PrebuiltRouteBoundsError | null = null;
+        for (const cand of ranked) {
+          if (excludedBase.length > 0 && Array.isArray(cand.route.steps)) {
+            const bad = findExcludedCpiVenue(
+              {
+                routePlan: cand.route.steps
+                  .filter((s): s is NonNullable<typeof s> => Boolean(s && typeof s === 'object'))
+                  .map((s) => ({
+                    swapInfo: {
+                      label: typeof s.label === 'string' ? s.label : '',
+                      inputMint: s.inputMint ?? req.inputMint,
+                      outputMint: s.outputMint ?? req.outputMint,
+                      inAmount: String(s.inAmount ?? req.amount),
+                      outAmount: String(s.outAmount ?? cand.out.toString()),
+                    },
+                  })),
+              },
+              excludedBase,
+            );
+            if (bad) {
+              if (firstErr === null) {
+                firstErr = new Error(`Aggregator "titan" routed via PDA-CPI-excluded venue "${bad}"`);
+              }
+              continue;
+            }
+          }
+          if (!Array.isArray(cand.route.instructions) || cand.route.instructions.length === 0) {
+            if (firstErr === null) {
+              firstErr = new Error('Titan route missing instructions array');
+            }
+            continue;
+          }
+          const prebuiltIxs: RouterSwapInstruction[] = [];
+          let hasMalformedIx = false;
+          for (const rawIx of cand.route.instructions) {
+            const norm = normalizeTitanInstruction(rawIx);
+            if (!norm) {
+              hasMalformedIx = true;
+              break;
+            }
+            prebuiltIxs.push(norm);
+          }
+          if (hasMalformedIx) {
+            if (firstErr === null) {
+              firstErr = new Error('Titan route contained a malformed instruction');
+            }
+            continue;
+          }
+          try {
+            const swapIx = validatePrebuiltEscrowInstructionBounds(prebuiltIxs, escrowPubkey, 'Titan');
+            if (allowedRouters && !allowedRouters.includes(swapIx.programId)) {
+              if (firstErr === null) {
+                firstErr = new Error(
+                  `Aggregator "titan" returned unapproved swap router program ${swapIx.programId}`,
+                );
+              }
+              continue;
+            }
+            return {
+              decoded,
+              winnerKey: cand.key,
+              route: cand.route,
+              routeOut: cand.out,
+              swapIx,
+            };
+          } catch (err) {
+            if (err instanceof PrebuiltRouteBoundsError && firstBoundsErr === null) {
+              firstBoundsErr = err;
+            }
+            if (firstErr === null) firstErr = err;
+          }
+        }
+        throw firstBoundsErr ?? firstErr ?? new Error('Titan returned no bounded escrow-compatible quotes');
+      };
+
+      let chosen: Awaited<ReturnType<typeof fetchTitanCandidate>>;
+      try {
+        chosen = await fetchTitanCandidate(Boolean(req.onlyDirectRoutes), defaultAccountsLimit);
+      } catch (err) {
+        if (!req.onlyDirectRoutes && err instanceof PrebuiltRouteBoundsError && !req.signal?.aborted) {
+          chosen = await fetchTitanCandidate(true, Math.min(defaultAccountsLimit, 28));
+        } else {
+          throw err;
+        }
       }
-      if (!route || routeOut === null) {
-        throw new Error('Titan returned no valid quotes');
-      }
-      const prebuiltIxs = Array.isArray(route.instructions)
-        ? route.instructions
-            .map(normalizeTitanInstruction)
-            .filter((x): x is RouterSwapInstruction => x !== null)
-        : [];
-      const swapIx = validatePrebuiltEscrowInstructionBounds(prebuiltIxs, req.escrowPubkey, 'Titan');
+      const { decoded, winnerKey, route, routeOut, swapIx } = chosen;
 
       const outAmount = routeOut.toString();
       const minOut = ((routeOut * BigInt(10_000 - req.slippageBps)) / 10_000n).toString();
@@ -1504,9 +1732,14 @@ export function createTitanSwapAdapter(config: TitanAdapterConfig = {}): SwapAgg
       if (!raw.route || typeof raw.route !== 'object' || !Array.isArray(raw.route.instructions)) {
         throw new Error('Titan quoteResponse missing route.instructions array');
       }
-      const ixs = raw.route.instructions
-        .map(normalizeTitanInstruction)
-        .filter((x): x is RouterSwapInstruction => x !== null);
+      const ixs: RouterSwapInstruction[] = [];
+      for (const rawIx of raw.route.instructions) {
+        const norm = normalizeTitanInstruction(rawIx);
+        if (!norm) {
+          throw new Error('Titan quoteResponse contained a malformed instruction');
+        }
+        ixs.push(norm);
+      }
       const swapIx = validatePrebuiltEscrowInstructionBounds(ixs, req.escrowPubkey, 'Titan');
       const routeHopCount =
         Array.isArray(raw.route.steps) && raw.route.steps.length > 0 ? raw.route.steps.length : null;
@@ -1517,7 +1750,7 @@ export function createTitanSwapAdapter(config: TitanAdapterConfig = {}): SwapAgg
           ? raw.route.addressLookupTables.filter((x): x is string => typeof x === 'string')
           : [],
         computeUnitLimit: computeAggregatorExecCuLimit({
-          reportedRouterCu: raw.route.computeUnits,
+          reportedRouterCu: raw.route.computeUnitsSafe ?? raw.route.computeUnits,
           routeHopCount,
         }),
         feeAccount: req.feeAccountAta ?? null,
@@ -1547,18 +1780,35 @@ interface BedrockQuoteRaw extends Record<string, unknown> {
 export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): SwapAggregatorAdapter {
   const fetchImpl = config.fetchImpl ?? defaultFetchImpl;
   const apiKey = config.apiKey?.trim() ?? '';
+  const signingKeyRaw = config.signingKey?.trim() ?? '';
   const rawUrl = config.apiUrl?.trim() ?? '';
+  const jwtOpts = {
+    kid: config.jwtKeyId?.trim() || 'k256-app-order-os-1',
+    iss: config.jwtIssuer?.trim() || 'k256-gateway',
+    aud: config.jwtAudience?.trim() || 'k256-order-os',
+    sub: config.jwtSubject?.trim() || 'gateway',
+  };
+  let cachedSeed32: Uint8Array | null = null;
 
   const resolveBase = (): string => {
     if (!rawUrl) throw new Error('Bedrock adapter not configured (set apiUrl)');
     return validateAggregatorBaseUrl(rawUrl, 'Bedrock');
   };
 
-  const makeHeaders = (): Record<string, string> => ({
-    accept: 'application/json',
-    'content-type': 'application/json',
-    ...(apiKey ? { authorization: `Bearer ${apiKey}`, 'x-api-key': apiKey } : {}),
-  });
+  const makeHeaders = (): Record<string, string> => {
+    const baseHeaders: Record<string, string> = {
+      accept: 'application/json',
+      'content-type': 'application/json',
+    };
+    if (signingKeyRaw) {
+      if (!cachedSeed32) cachedSeed32 = parseEd25519Seed32(signingKeyRaw);
+      baseHeaders.authorization = `Bearer ${signBedrockEdDsaJwt(cachedSeed32, jwtOpts)}`;
+    } else if (apiKey) {
+      baseHeaders.authorization = `Bearer ${apiKey}`;
+      baseHeaders['x-api-key'] = apiKey;
+    }
+    return baseHeaders;
+  };
 
   return {
     id: 'bedrock',
@@ -1579,6 +1829,10 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
       validateQuoteParams(req);
       const base = resolveBase();
       const t0 = Date.now();
+      const safeMaxAccounts =
+        typeof req.maxAccounts === 'number' && Number.isFinite(req.maxAccounts) && req.maxAccounts > 0
+          ? Math.min(Math.max(Math.trunc(req.maxAccounts), 1), 64)
+          : 28;
       const qs = new URLSearchParams({
         inputMint: req.inputMint,
         outputMint: req.outputMint,
@@ -1587,7 +1841,7 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
         slippageBps: String(req.slippageBps),
         programAuthority: 'true',
         wrapAndUnwrapSol: 'false',
-        maxAccounts: String(req.maxAccounts ?? 28),
+        maxAccounts: String(safeMaxAccounts),
         ...(req.onlyDirectRoutes ? { onlyDirectRoutes: 'true' } : {}),
         ...(req.platformFeeBps && req.platformFeeBps > 0 && req.feeOwnerWallet
           ? { platformFeeBps: String(req.platformFeeBps), feeAccount: req.feeOwnerWallet }
@@ -1661,23 +1915,92 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
         throw new Error('Bedrock adapter not configured (set apiUrl)');
       }
       const base = resolveBase();
-      const res = await safeAggregatorFetch(
-        fetchImpl,
-        `${base}/swap-instructions`,
-        {
-          method: 'POST',
-          headers: makeHeaders(),
-          body: JSON.stringify({
-            userPublicKey: req.escrowPubkey,
-            quoteResponse: req.quoteResponse,
-            programAuthority: true,
-            wrapAndUnwrapSol: false,
-            skipUserAccountsRpcCalls: true,
-          }),
-          signal: buildFetchSignal(req.signal, req.timeoutMs ?? 10_000),
-        },
-        'Bedrock',
-      );
+      const postSwapIx = (quoteResponse: Record<string, unknown>) =>
+        safeAggregatorFetch(
+          fetchImpl,
+          `${base}/swap-instructions`,
+          {
+            method: 'POST',
+            headers: makeHeaders(),
+            body: JSON.stringify({
+              userPublicKey: req.escrowPubkey,
+              quoteResponse,
+              programAuthority: true,
+              wrapAndUnwrapSol: false,
+              skipUserAccountsRpcCalls: true,
+            }),
+            signal: buildFetchSignal(req.signal, req.timeoutMs ?? 10_000),
+          },
+          'Bedrock',
+        );
+
+      let activeQuote = req.quoteResponse;
+      let res = await postSwapIx(activeQuote);
+      if (res.status === 409 && !req.signal?.aborted) {
+        // Order OS returns 409 QUOTE_NOT_EXECUTABLE with a `freshQuote` when a pool tick moves
+        // between /quote and /swap-instructions. Retry once ONLY if freshQuote preserves exact
+        // mints & input amount, avoids PDA-CPI-excluded venues, and satisfies the original
+        // slippage floor on both outAmount AND otherAmountThreshold.
+        let errBody: unknown = null;
+        try {
+          errBody = await res.json();
+        } catch {
+          errBody = null;
+        }
+        const errRec = isPlainObject(errBody) ? errBody : null;
+        const freshQuote =
+          errRec?.errorCode === 'QUOTE_NOT_EXECUTABLE' && isPlainObject(errRec.freshQuote)
+            ? (errRec.freshQuote as BedrockQuoteRaw)
+            : null;
+        const origRaw = req.quoteResponse as BedrockQuoteRaw | undefined;
+        const origMinOut = parsePositiveUintString(origRaw?.otherAmountThreshold ?? origRaw?.outAmount);
+        const origIn = origRaw?.inAmount !== undefined ? parsePositiveUintString(origRaw.inAmount) : null;
+        const freshOut = parsePositiveUintString(freshQuote?.outAmount);
+        const freshMinOut = parsePositiveUintString(
+          freshQuote?.otherAmountThreshold ?? freshQuote?.outAmount,
+        );
+        const freshIn = freshQuote?.inAmount !== undefined ? parsePositiveUintString(freshQuote.inAmount) : null;
+        const freshBadVenue =
+          freshQuote && Array.isArray(freshQuote.routePlan)
+            ? findExcludedCpiVenue(
+                {
+                  routePlan: freshQuote.routePlan
+                    .filter((item): item is NonNullable<typeof item> => Boolean(item && typeof item === 'object'))
+                    .map((item) => ({
+                      swapInfo: {
+                        label: typeof item.swapInfo?.label === 'string' ? item.swapInfo.label : '',
+                        inputMint: item.swapInfo?.inputMint ?? req.inputMint,
+                        outputMint: item.swapInfo?.outputMint ?? req.outputMint,
+                        inAmount: String(item.swapInfo?.inAmount ?? ''),
+                        outAmount: String(item.swapInfo?.outAmount ?? ''),
+                      },
+                    })),
+                },
+                JUPITER_CPI_EXCLUDED_DEXES,
+              )
+            : null;
+        const inAmountOk =
+          origRaw?.inAmount === undefined ||
+          (origIn !== null && freshIn !== null && freshIn === origIn);
+        if (
+          !req.signal?.aborted &&
+          freshQuote &&
+          origMinOut !== null &&
+          freshOut !== null &&
+          freshMinOut !== null &&
+          freshOut >= origMinOut &&
+          freshMinOut >= origMinOut &&
+          inAmountOk &&
+          freshQuote.inputMint === req.inputMint &&
+          freshQuote.outputMint === req.outputMint &&
+          freshBadVenue === null
+        ) {
+          activeQuote = freshQuote;
+          res = await postSwapIx(activeQuote);
+        } else {
+          throw new Error('Bedrock swap-instructions HTTP 409');
+        }
+      }
       if (!res.ok) {
         await cancelBodyQuietly(res);
         throw new Error(`Bedrock swap-instructions HTTP ${res.status}`);
@@ -1692,7 +2015,7 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
       if (!isValidRouterInstruction(payload.swapInstruction)) {
         throw new Error('Bedrock did not return a valid swapInstruction');
       }
-      const rawRoutePlan = (req.quoteResponse as BedrockQuoteRaw | undefined)?.routePlan;
+      const rawRoutePlan = (activeQuote as BedrockQuoteRaw | undefined)?.routePlan;
       const routeHopCount =
         Array.isArray(rawRoutePlan) && rawRoutePlan.length > 0 ? rawRoutePlan.length : null;
 
@@ -1729,6 +2052,12 @@ export interface SwapRouterEnvLike {
   TITAN_API_URL?: string;
   BEDROCK_API_URL?: string;
   BEDROCK_API_KEY?: string;
+  BEDROCK_SIGNING_KEY?: string;
+  ORDER_OS_SIGNING_KEY?: string;
+  BEDROCK_JWT_KID?: string;
+  BEDROCK_JWT_ISS?: string;
+  BEDROCK_JWT_AUD?: string;
+  BEDROCK_JWT_SUB?: string;
   ENABLED_AGGREGATORS?: string;
   DEFAULT_AGGREGATOR?: string;
   /** Optional comma-separated list of approved swap router program IDs (defaults to `AUDREN_AUDITED_SWAP_ROUTERS`). */
@@ -1797,7 +2126,15 @@ export class AudrenSwapRouter {
         apiUrl: env.OKX_API_URL,
       },
       titan: { apiKey: env.TITAN_API_KEY, apiUrl: env.TITAN_API_URL },
-      bedrock: { apiUrl: env.BEDROCK_API_URL, apiKey: env.BEDROCK_API_KEY },
+      bedrock: {
+        apiUrl: env.BEDROCK_API_URL,
+        apiKey: env.BEDROCK_API_KEY,
+        signingKey: env.BEDROCK_SIGNING_KEY?.trim() || env.ORDER_OS_SIGNING_KEY?.trim(),
+        jwtKeyId: env.BEDROCK_JWT_KID,
+        jwtIssuer: env.BEDROCK_JWT_ISS,
+        jwtAudience: env.BEDROCK_JWT_AUD,
+        jwtSubject: env.BEDROCK_JWT_SUB,
+      },
       ...(enabledProviders && enabledProviders.length > 0 ? { enabledProviders } : {}),
       ...(defaultRaw ? { defaultProvider: defaultRaw as SwapAggregatorSelection } : {}),
       ...(allowedRouterPrograms && allowedRouterPrograms.length > 0 ? { allowedRouterPrograms } : {}),
@@ -1884,6 +2221,8 @@ export class AudrenSwapRouter {
     const adapterReq: SwapAdapterQuoteRequest = {
       ...req,
       escrowPubkey,
+      allowedRouterPrograms: req.allowedRouterPrograms ?? this.allowedRouterPrograms,
+      allowUnverifiedRouter: req.allowUnverifiedRouter ?? this.allowUnverifiedRouter,
       timeoutMs: req.timeoutMs ?? this.defaultTimeoutMs,
     };
     const excluded = req.excludeDexes ?? JUPITER_CPI_EXCLUDED_DEXES;

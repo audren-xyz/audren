@@ -18710,3 +18710,183 @@ test('Fresh-eyes hardening: DO lockOwner isolation, pending-broadcast TTL extens
     )
   }
 })
+
+test('Bedrock & Titan relay adapters enforce secret-safe JWT parsing, strict 409 freshQuote bounds, malformed-ix fail-closed, and bounds-retry preservation', async () => {
+  const escrow = base58Encode(new Uint8Array(32).fill(0x5a))
+  const auditedRouter = 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4'
+  const evilRouter = 'Ev11111111111111111111111111111111111111111'
+  const secretSentinel = 'TOP_SECRET_MARKER_XYZ_9876'
+
+  // 1. Secret-safe malformed JWK error MUST NOT echo secret material
+  await assert.rejects(
+    () =>
+      withMockFetch(
+        async () => Response.json({ outAmount: '1000' }),
+        () =>
+          bedrockAdapter.quote(
+            {
+              BEDROCK_API_URL: 'https://mock-bed.local',
+              BEDROCK_SIGNING_KEY: `{"d":"${secretSentinel}`,
+            } as Env,
+            { inputMint: WSOL_MINT, outputMint: USDC_MINT, amount: '1000000', slippageBps: 50 },
+          ),
+      ),
+    (err: unknown) => {
+      assert.ok(err instanceof Error)
+      assert.ok(!err.message.includes(secretSentinel), 'Error message leaked secret key prefix!')
+      return true
+    },
+  )
+
+  // 2. Empty BEDROCK_SIGNING_KEY="" falls back to ORDER_OS_SIGNING_KEY and emits EdDSA JWT
+  let capturedAuth = ''
+  await withMockFetch(
+    async (_url, init) => {
+      capturedAuth = String((init?.headers as Record<string, string>)?.authorization ?? '')
+      return Response.json({
+        inputMint: WSOL_MINT,
+        outputMint: USDC_MINT,
+        inAmount: '1000000',
+        outAmount: '150000',
+        otherAmountThreshold: '149250',
+      })
+    },
+    () =>
+      bedrockAdapter.quote(
+        {
+          BEDROCK_API_URL: 'https://mock-bed.local',
+          BEDROCK_SIGNING_KEY: '   ',
+          ORDER_OS_SIGNING_KEY: '11'.repeat(32),
+        } as Env,
+        { inputMint: WSOL_MINT, outputMint: USDC_MINT, amount: '1000000', slippageBps: 50 },
+      ),
+  )
+  assert.ok(capturedAuth.startsWith('Bearer '), 'Expected Bearer EdDSA JWT')
+  assert.equal(capturedAuth.slice(7).split('.').length, 3)
+
+  // 3. Bedrock 409 QUOTE_NOT_EXECUTABLE rejects bad freshQuote (missing mints, bad inAmount, low threshold, excluded venue)
+  const origQuote = {
+    inputMint: WSOL_MINT,
+    outputMint: USDC_MINT,
+    inAmount: '1000000',
+    outAmount: '150000',
+    otherAmountThreshold: '149250',
+  }
+  const badFreshCases = [
+    { outAmount: '150000', otherAmountThreshold: '149250', inAmount: '1000000' }, // omitted mints
+    { inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '2000000', outAmount: '150000', otherAmountThreshold: '149250' }, // inflated inAmount
+    { inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '1000000', outAmount: '150000', otherAmountThreshold: '140000' }, // lowered threshold
+    {
+      inputMint: WSOL_MINT,
+      outputMint: USDC_MINT,
+      inAmount: '1000000',
+      outAmount: '150000',
+      otherAmountThreshold: '149250',
+      routePlan: [{ swapInfo: { label: 'Kipseli' } }],
+    }, // excluded venue
+  ]
+  for (const freshQuote of badFreshCases) {
+    let calls = 0
+    await assert.rejects(
+      () =>
+        withMockFetch(
+          async () => {
+            calls++
+            return Response.json({ errorCode: 'QUOTE_NOT_EXECUTABLE', freshQuote }, { status: 409 })
+          },
+          () =>
+            bedrockAdapter.swapInstructions(
+              { BEDROCK_API_URL: 'https://mock-bed.local' } as Env,
+              { quoteResponse: origQuote, escrowPubkey: escrow, inputMint: WSOL_MINT, outputMint: USDC_MINT },
+            ),
+        ),
+      /Bedrock swap-instructions HTTP 409/,
+    )
+    assert.equal(calls, 1, 'Rejected 409 freshQuote MUST NOT trigger a retry')
+  }
+
+  // 4. Titan rejects malformed instruction even alongside valid swap ix, filters allowedRouterPrograms,
+  //    and still retries with onlyDirectRoutes=true when cand #1 fails non-bounds and cand #2 fails bounds.
+  let titanCalls = 0
+  let sawDirectRetry = false
+  const validSwapIx = {
+    p: auditedRouter,
+    a: [{ p: escrow, s: true, w: true }],
+    d: 'AQID',
+  }
+  const oversizedAccounts = Array.from({ length: 65 }, (_, i) => ({
+    p: i === 0 ? escrow : base58Encode(new Uint8Array(32).fill((i % 250) + 1)),
+    s: i === 0,
+    w: true,
+  }))
+  const titanQuote = await withMockFetch(
+    async (url) => {
+      titanCalls++
+      if (url.includes('onlyDirectRoutes=true')) {
+        sawDirectRetry = true
+        return Response.json({
+          inputMint: WSOL_MINT,
+          outputMint: USDC_MINT,
+          quotes: {
+            jup: { inAmount: 1000000, outAmount: 149500, instructions: [validSwapIx] },
+          },
+        })
+      }
+      return Response.json({
+        inputMint: WSOL_MINT,
+        outputMint: USDC_MINT,
+        metadata: { ExpectedWinner: 'evil' },
+        quotes: {
+          // Cand #1: non-bounds error (unapproved router program)
+          evil: {
+            inAmount: 1000000,
+            outAmount: 160000,
+            instructions: [{ p: evilRouter, a: [{ p: escrow, s: true, w: true }], d: 'AQID' }],
+          },
+          // Cand #2: non-bounds error (malformed instruction alongside valid ix)
+          malformed: {
+            inAmount: 1000000,
+            outAmount: 155000,
+            instructions: [validSwapIx, { p: 999, d: 'bad', a: [] }],
+          },
+          // Cand #3: bounds error (too many unique accounts) -> MUST trigger onlyDirectRoutes=true retry
+          oversized: {
+            inAmount: 1000000,
+            outAmount: 150000,
+            instructions: [{ p: auditedRouter, a: oversizedAccounts, d: 'AQID' }],
+          },
+        },
+      })
+    },
+    () =>
+      titanAdapter.quote(
+        { TITAN_API_URL: 'https://mock-titan.local/api/v1' } as Env,
+        {
+          inputMint: WSOL_MINT,
+          outputMint: USDC_MINT,
+          amount: '1000000',
+          slippageBps: 50,
+          escrowPubkey: escrow,
+          allowedRouterPrograms: new Set([auditedRouter]),
+        },
+      ),
+  )
+  assert.equal(titanCalls, 2)
+  assert.equal(sawDirectRetry, true)
+  assert.equal(titanQuote.outAmount, '149500')
+
+  // 5. Titan swapInstructions rejects malformed instruction even when a valid swap ix is also present
+  await assert.rejects(
+    () =>
+      titanAdapter.swapInstructions({} as Env, {
+        escrowPubkey: escrow,
+        inputMint: WSOL_MINT,
+        outputMint: USDC_MINT,
+        quoteResponse: {
+          escrowPubkey: escrow,
+          route: { instructions: [validSwapIx, null] },
+        },
+      }),
+    /Titan route did not expose a single escrow-signed swapInstruction/,
+  )
+})

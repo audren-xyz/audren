@@ -71,7 +71,7 @@ export const dflowAdapter: AggregatorAdapter = {
       slippageBps: String(req.slippageBps),
       transactionVersion: 'v1',
       excludeDexes: JUPITER_CPI_EXCLUDED_DEXES,
-      ...(req.onlyDirectRoutes ? { onlyDirectRoutes: 'true' } : {}),
+      ...(req.onlyDirectRoutes ? { onlyDirectRoutes: 'true' } : { maxRouteLength: '2' }),
       ...(req.platformFeeBps && req.platformFeeBps > 0
         ? { platformFeeBps: String(req.platformFeeBps) }
         : {}),

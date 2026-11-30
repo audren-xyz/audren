@@ -99,6 +99,39 @@ export const JUPITER_CPI_EXCLUDED_DEXES = [
   'Sanctum Prop S',
 ].join(',')
 
+const CPI_EXCLUDED_VENUE_LIST = JUPITER_CPI_EXCLUDED_DEXES.split(',')
+  .map((s) => s.trim())
+  .filter(Boolean)
+
+function normalizeVenueName(raw: string): string {
+  return raw.toLowerCase().replace(/[^a-z0-9]/g, '')
+}
+
+const CPI_EXCLUDED_NORMALIZED = CPI_EXCLUDED_VENUE_LIST.map((name) => ({
+  name,
+  norm: normalizeVenueName(name),
+}))
+
+/**
+ * Returns the first PDA-CPI-hostile venue label present in `quote.routePlan`, or `null`
+ * if every leg is safe to execute through Audren's `ExecViaEscrow` (`Tag 6`) PDA CPI.
+ */
+export function findExcludedCpiVenue(quote: Pick<NormalizedQuote, 'routePlan'>): string | null {
+  for (const leg of quote.routePlan ?? []) {
+    const rawLabel = leg?.swapInfo?.label
+    const label = typeof rawLabel === 'string' ? rawLabel.trim() : ''
+    if (!label) continue
+    const norm = normalizeVenueName(label)
+    if (!norm) continue
+    for (const ex of CPI_EXCLUDED_NORMALIZED) {
+      if (norm === ex.norm || norm.includes(ex.norm)) {
+        return label
+      }
+    }
+  }
+  return null
+}
+
 export const jupiterAdapter: AggregatorAdapter = {
   id: 'jupiter',
   name: 'Jupiter Swap v1',

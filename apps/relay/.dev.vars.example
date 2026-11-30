@@ -27,11 +27,12 @@ DEVNET_RELAYER_SECRET_B64=""
 # Jupiter (JUPITER_API_KEY or JUPITER_API_URL) also powers /price/v3 for non-WSOL USD fee pricing & treasury refill.
 # Per-adapter requirements:
 #   - jupiter / dflow: *_API_KEY or *_API_URL
-#   - bedrock / titan: *_API_URL is REQUIRED (*_API_KEY optional; Bedrock also needs AUDITED_SWAP_ROUTER_PROGRAMS)
+#   - bedrock / titan: *_API_URL is REQUIRED (BEDROCK_SIGNING_KEY / ORDER_OS_SIGNING_KEY or *_API_KEY optional)
 #   - okx: ALL THREE of OKX_API_KEY, OKX_SECRET_KEY, and OKX_PASSPHRASE are REQUIRED (*_API_URL optional)
 JUPITER_API_KEY=""
 # JUPITER_API_URL="https://api.jup.ag"
 # BEDROCK_API_URL=""
+# BEDROCK_SIGNING_KEY=""
 # BEDROCK_API_KEY=""
 # DFLOW_API_URL=""
 # DFLOW_API_KEY=""

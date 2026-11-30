@@ -12129,6 +12129,280 @@ test('AudrenSwapRouter abstracts Jupiter, DFlow, OKX (HMAC-SHA256), Titan, Bedro
     /not configured/i,
   );
 
+  // 8. Live-Mainnet Titan & Bedrock upgrades + adversarial security regressions:
+  //    outputWsol=true, accountsLimitTotal, excludeDexes (without mutating canonical 8 venues),
+  //    sub-provider bounds/venue/allowlist fallback, malformed ix rejection, onlyDirectRoutes retry,
+  //    Bedrock EdDSA JWT cryptographic verification + secret-safe parsing + strict 409 freshQuote validation
+  assert.deepEqual(AUDREN_AUDITED_SWAP_ROUTERS.slice(0, 5), [
+    'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4',
+    'DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH',
+    '6m2CDdhRgxpH4WjvdzxAYbGxwdGUz5MziiL5jek2kBma',
+    'T1TANpTeScyeqVzzgNViGDNrkQ6qHz9KrSBS4aNXvGT',
+    'proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u',
+  ]);
+  assert.equal(AUDREN_AUDITED_SWAP_ROUTERS[5], 'BrqCvvZwUaJY2fxkByyahaDuvdbmTXiAghQnfQsHvJoc');
+  assert.equal(JUPITER_CPI_EXCLUDED_DEXES.length, 8);
+
+  let seenTitanUrl = null;
+  const titanSubFallback = createTitanSwapAdapter({
+    apiUrl: 'https://titan.example.com/api/v1',
+    fetchImpl: async (url) => {
+      seenTitanUrl = new URL(String(url));
+      return Response.json({
+        inputMint: WSOL_MINT,
+        outputMint: USDC_MINT,
+        metadata: { ExpectedWinner: 'Oversized' },
+        quotes: {
+          Oversized: {
+            inAmount: 10000000,
+            outAmount: 999999,
+            instructions: [{
+              p: 'T1TANpTeScyeqVzzgNViGDNrkQ6qHz9KrSBS4aNXvGT',
+              a: Array.from({ length: 75 }, (_, idx) => ({ p: idx === 0 ? escrowPda : escrowInAta, s: idx === 0, w: true })),
+              d: 'AQID',
+            }],
+          },
+          UnapprovedRouter: {
+            inAmount: 10000000,
+            outAmount: 850000,
+            instructions: [{
+              p: base58Encode(new Uint8Array(32).fill(0xcd)),
+              a: mkRouterAccs().map((x) => ({ p: x.pubkey, s: x.isSigner, w: x.isWritable })),
+              d: 'AQID',
+            }],
+          },
+          MalformedIx: {
+            inAmount: 10000000,
+            outAmount: 840000,
+            instructions: [
+              { p: 'T1TANpTeScyeqVzzgNViGDNrkQ6qHz9KrSBS4aNXvGT', a: mkRouterAccs().map((x) => ({ p: x.pubkey, s: x.isSigner, w: x.isWritable })), d: 'AQID' },
+              { p: '', a: [], d: '' },
+            ],
+          },
+          Compact: {
+            inAmount: 10000000,
+            outAmount: 706543,
+            computeUnitsSafe: 250000,
+            instructions: [{
+              p: 'T1TANpTeScyeqVzzgNViGDNrkQ6qHz9KrSBS4aNXvGT',
+              a: mkRouterAccs().map((x) => ({ p: x.pubkey, s: x.isSigner, w: x.isWritable })),
+              d: 'AQID',
+            }],
+          },
+        },
+      });
+    },
+  });
+  const titanCompactRes = await titanSubFallback.quote({
+    escrowPubkey: escrowPda,
+    inputMint: WSOL_MINT,
+    outputMint: USDC_MINT,
+    amount: '10000000',
+    slippageBps: 50,
+    maxAccounts: Number.NaN,
+    allowedRouterPrograms: AUDREN_AUDITED_SWAP_ROUTERS,
+  });
+  assert.equal(seenTitanUrl.searchParams.get('outputWsol'), 'true');
+  assert.equal(seenTitanUrl.searchParams.get('accountsLimitTotal'), '36');
+  assert.ok(seenTitanUrl.searchParams.get('excludeDexes')?.includes('BisonFi'), 'Titan must forward excludeDexes');
+  assert.ok(seenTitanUrl.searchParams.get('excludeDexes')?.includes('Obsidian V2'), 'Titan must include Obsidian V2 when Obsidian is excluded');
+  assert.equal(JUPITER_CPI_EXCLUDED_DEXES.length, 8);
+  assert.equal(titanCompactRes.outAmount, '706543');
+  assert.equal(titanCompactRes.rawQuote.winner, 'Compact');
+
+  // Titan: non-bounds error on candidate #1 (excluded venue) MUST NOT mask bounds error on candidate #2 and skip onlyDirectRoutes retry
+  const titanRetryUrls = [];
+  const titanBoundsRetryAdapter = createTitanSwapAdapter({
+    apiUrl: 'https://titan.example.com/api/v1',
+    fetchImpl: async (url) => {
+      const u = new URL(String(url));
+      titanRetryUrls.push(u);
+      const isDirect = u.searchParams.get('onlyDirectRoutes') === 'true';
+      if (!isDirect) {
+        return Response.json({
+          inputMint: WSOL_MINT,
+          outputMint: USDC_MINT,
+          metadata: { ExpectedWinner: 'BadVenue' },
+          quotes: {
+            BadVenue: {
+              inAmount: 10000000,
+              outAmount: 950000,
+              steps: [{ label: 'BisonFi', inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: 10000000, outAmount: 950000 }],
+              instructions: [{ p: 'T1TANpTeScyeqVzzgNViGDNrkQ6qHz9KrSBS4aNXvGT', a: mkRouterAccs().map((x) => ({ p: x.pubkey, s: x.isSigner, w: x.isWritable })), d: 'AQID' }],
+            },
+            TooBig: {
+              inAmount: 10000000,
+              outAmount: 900000,
+              instructions: [{ p: 'T1TANpTeScyeqVzzgNViGDNrkQ6qHz9KrSBS4aNXvGT', a: Array.from({ length: 70 }, (_, idx) => ({ p: idx === 0 ? escrowPda : escrowInAta, s: idx === 0, w: true })), d: 'AQID' }],
+            },
+          },
+        });
+      }
+      return Response.json({
+        inputMint: WSOL_MINT,
+        outputMint: USDC_MINT,
+        metadata: { ExpectedWinner: 'DirectOk' },
+        quotes: {
+          DirectOk: {
+            inAmount: 10000000,
+            outAmount: 704000,
+            instructions: [{ p: 'T1TANpTeScyeqVzzgNViGDNrkQ6qHz9KrSBS4aNXvGT', a: mkRouterAccs().map((x) => ({ p: x.pubkey, s: x.isSigner, w: x.isWritable })), d: 'AQID' }],
+          },
+        },
+      });
+    },
+  });
+  const titanRetried = await titanBoundsRetryAdapter.quote({
+    escrowPubkey: escrowPda,
+    inputMint: WSOL_MINT,
+    outputMint: USDC_MINT,
+    amount: '10000000',
+    slippageBps: 50,
+  });
+  assert.equal(titanRetryUrls.length, 2);
+  assert.equal(titanRetryUrls[0].searchParams.get('onlyDirectRoutes'), null);
+  assert.equal(titanRetryUrls[1].searchParams.get('onlyDirectRoutes'), 'true');
+  assert.equal(titanRetried.outAmount, '704000');
+
+  // Bedrock 409 QUOTE_NOT_EXECUTABLE: strict validation (mints, inAmount, outAmount, otherAmountThreshold, excluded venue, single-retry cap)
+  let bedrock409Calls = 0;
+  const bedrock409Adapter = createBedrockSwapAdapter({
+    apiUrl: 'https://order-os.example.com',
+    signingKey: '11'.repeat(32),
+    fetchImpl: async () => {
+      bedrock409Calls += 1;
+      if (bedrock409Calls === 1) {
+        return new Response(
+          JSON.stringify({
+            errorCode: 'QUOTE_NOT_EXECUTABLE',
+            retryable: true,
+            freshQuote: {
+              inputMint: WSOL_MINT,
+              outputMint: USDC_MINT,
+              inAmount: '10000000',
+              outAmount: '708200',
+              otherAmountThreshold: '704800',
+              routePlan: [{ swapInfo: { label: 'Whirlpool', inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '10000000', outAmount: '708200' } }],
+            },
+          }),
+          { status: 409, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return Response.json({
+        swapInstruction: { programId: 'BrqCvvZwUaJY2fxkByyahaDuvdbmTXiAghQnfQsHvJoc', accounts: mkRouterAccs(), data: 'AQID' },
+        transactionConfig: { computeUnitLimit: 320_000 },
+      });
+    },
+  });
+  const bedrockRecovered = await bedrock409Adapter.swapInstructions({
+    quoteResponse: { inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '10000000', outAmount: '708000', otherAmountThreshold: '704460' },
+    escrowPubkey: escrowPda,
+    inputMint: WSOL_MINT,
+    outputMint: USDC_MINT,
+  });
+  assert.equal(bedrock409Calls, 2);
+  assert.equal(bedrockRecovered.swapInstruction.programId, 'BrqCvvZwUaJY2fxkByyahaDuvdbmTXiAghQnfQsHvJoc');
+
+  // Bedrock 409 rejections: lowered otherAmountThreshold, excluded venue, mismatched inAmount, missing mint, double 409 cap
+  for (const badFresh of [
+    { inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '10000000', outAmount: '708000', otherAmountThreshold: '700000' },
+    { inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '10000000', outAmount: '709000', otherAmountThreshold: '705000', routePlan: [{ swapInfo: { label: 'BisonFi' } }] },
+    { inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '20000000', outAmount: '709000', otherAmountThreshold: '705000' },
+    { outputMint: USDC_MINT, inAmount: '10000000', outAmount: '709000', otherAmountThreshold: '705000' },
+  ]) {
+    const bad409 = createBedrockSwapAdapter({
+      apiUrl: 'https://order-os.example.com',
+      signingKey: '11'.repeat(32),
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ errorCode: 'QUOTE_NOT_EXECUTABLE', retryable: true, freshQuote: badFresh }), { status: 409 }),
+    });
+    await assert.rejects(
+      () => bad409.swapInstructions({ quoteResponse: { inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '10000000', outAmount: '708000', otherAmountThreshold: '704460' }, escrowPubkey: escrowPda, inputMint: WSOL_MINT, outputMint: USDC_MINT }),
+      /Bedrock swap-instructions HTTP 409/i,
+    );
+  }
+  let double409Calls = 0;
+  const double409Adapter = createBedrockSwapAdapter({
+    apiUrl: 'https://order-os.example.com',
+    signingKey: '11'.repeat(32),
+    fetchImpl: async () => {
+      double409Calls += 1;
+      return new Response(
+        JSON.stringify({
+          errorCode: 'QUOTE_NOT_EXECUTABLE',
+          freshQuote: { inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '10000000', outAmount: '709000', otherAmountThreshold: '705000' },
+        }),
+        { status: 409 },
+      );
+    },
+  });
+  await assert.rejects(
+    () => double409Adapter.swapInstructions({ quoteResponse: { inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '10000000', outAmount: '708000', otherAmountThreshold: '704460' }, escrowPubkey: escrowPda, inputMint: WSOL_MINT, outputMint: USDC_MINT }),
+    /Bedrock swap-instructions HTTP 409/i,
+  );
+  assert.equal(double409Calls, 2);
+
+  // Bedrock EdDSA JWT cryptographic signature verification (RFC 8032 via node:crypto) + secret-safe parse failures
+  const nodeCrypto = await import('node:crypto');
+  const testSeed = Buffer.alloc(32, 0x11);
+  const pkcs8Key = nodeCrypto.createPrivateKey({
+    key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), testSeed]),
+    format: 'der',
+    type: 'pkcs8',
+  });
+  const pubKeyObj = nodeCrypto.createPublicKey(pkcs8Key);
+  let seenBedrockAuth = null;
+  const bedrockJwtAdapter = createBedrockSwapAdapter({
+    apiUrl: 'https://order-os.example.com',
+    signingKey: JSON.stringify({ kty: 'OKP', crv: 'Ed25519', d: testSeed.toString('base64url') }),
+    fetchImpl: async (_url, init) => {
+      seenBedrockAuth = new Headers(init?.headers).get('authorization');
+      return Response.json({
+        inputMint: WSOL_MINT,
+        outputMint: USDC_MINT,
+        inAmount: '10000000',
+        outAmount: '708000',
+        otherAmountThreshold: '704460',
+        slippageBps: 50,
+        routePlan: [{ swapInfo: { label: 'Whirlpool', inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '10000000', outAmount: '708000' }, percent: 100 }],
+      });
+    },
+  });
+  await bedrockJwtAdapter.quote({ inputMint: WSOL_MINT, outputMint: USDC_MINT, amount: '10000000', slippageBps: 50 });
+  assert.ok(seenBedrockAuth && seenBedrockAuth.startsWith('Bearer '), 'Bedrock signingKey must emit Bearer EdDSA JWT');
+  const jwtParts = seenBedrockAuth.slice(7).split('.');
+  assert.equal(jwtParts.length, 3);
+  const jwtHdr = JSON.parse(Buffer.from(jwtParts[0], 'base64url').toString('utf8'));
+  const jwtPay = JSON.parse(Buffer.from(jwtParts[1], 'base64url').toString('utf8'));
+  assert.equal(jwtHdr.alg, 'EdDSA');
+  assert.equal(jwtHdr.kid, 'k256-app-order-os-1');
+  assert.equal(jwtPay.iss, 'k256-gateway');
+  assert.equal(jwtPay.aud, 'k256-order-os');
+  assert.equal(
+    nodeCrypto.verify(null, Buffer.from(`${jwtParts[0]}.${jwtParts[1]}`), pubKeyObj, Buffer.from(jwtParts[2], 'base64url')),
+    true,
+    'Bedrock EdDSA JWT signature must cryptographically verify under RFC 8032',
+  );
+
+  // Secret-safe parsing: malformed JWK NEVER leaks secret substring; wrong kty/crv, bad PKCS#8 prefix, and all-zero rejected
+  for (const [badKey, expectedRe] of [
+    ['{"d": "TOP_SECRET_MARKER_999', /not valid JSON/i],
+    [JSON.stringify({ kty: 'EC', crv: 'P-256', d: testSeed.toString('base64url') }), /kty "OKP"/i],
+    [JSON.stringify({ kty: 'OKP', crv: 'X25519', d: testSeed.toString('base64url') }), /crv "Ed25519"/i],
+    ['00'.repeat(32), /all-zero/i],
+    [Buffer.concat([Buffer.from('302e020100300506032b656e04220420', 'hex'), testSeed]).toString('base64'), /unsupported byte length/i],
+  ]) {
+    const badKeyAdapter = createBedrockSwapAdapter({ apiUrl: 'https://order-os.example.com', signingKey: badKey });
+    await assert.rejects(
+      () => badKeyAdapter.quote({ inputMint: WSOL_MINT, outputMint: USDC_MINT, amount: '10000000', slippageBps: 50 }),
+      (err) => {
+        assert.match(err.message, expectedRe);
+        assert.ok(!err.message.includes('TOP_SECRET_MARKER_999'), 'Error message must NEVER leak secret material!');
+        return true;
+      },
+    );
+  }
+
   // Unfair feeAccountStyle race: when platformFeeBps > 0 with only feeAccountAta (no feeOwnerWallet), OKX/Bedrock are excluded cleanly
   const feeFairRes = await router.quote({
     provider: 'auto',
@@ -12158,6 +12432,59 @@ test('AudrenSwapRouter abstracts Jupiter, DFlow, OKX (HMAC-SHA256), Titan, Bedro
     fetch: async () => new Response(null, { status: 302, headers: { location: 'https://evil.example' } }),
   });
   await assert.rejects(() => redirGw.getHealth(), /unexpected HTTP 302 redirect/i);
+  // DFlow caps multi-hop splits via maxRouteLength=2 (unless onlyDirectRoutes=true)
+  const dflowUrls = [];
+  const dflowBoundsAdapter = createDFlowSwapAdapter({
+    apiKey: 'df-test',
+    fetchImpl: async (url) => {
+      dflowUrls.push(String(url));
+      return new Response(
+        JSON.stringify({ inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '10000000', outAmount: '1500000', minOutAmount: '1492500' }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    },
+  });
+  await dflowBoundsAdapter.quote({ inputMint: WSOL_MINT, outputMint: USDC_MINT, amount: '10000000', slippageBps: 50 });
+  await dflowBoundsAdapter.quote({ inputMint: WSOL_MINT, outputMint: USDC_MINT, amount: '10000000', slippageBps: 50, onlyDirectRoutes: true });
+  assert.match(dflowUrls[0], /maxRouteLength=2/);
+  assert.doesNotMatch(dflowUrls[1], /maxRouteLength=2/);
+  assert.match(dflowUrls[1], /onlyDirectRoutes=true/);
+
+  // Bedrock sanitizes NaN maxAccounts -> 28 and rejects malformed origRaw.inAmount fail-closed on 409
+  let bedrockSanitizedUrl = '';
+  const bedrockHardened = createBedrockSwapAdapter({
+    apiUrl: 'https://order-os.example.com',
+    fetchImpl: async (url) => {
+      const s = String(url);
+      if (s.includes('/quote')) {
+        bedrockSanitizedUrl = s;
+        return new Response(
+          JSON.stringify({ inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '10000000', outAmount: '1500000', otherAmountThreshold: '1492500' }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          errorCode: 'QUOTE_NOT_EXECUTABLE',
+          freshQuote: { inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '10000000', outAmount: '1500000', otherAmountThreshold: '1492500' },
+        }),
+        { status: 409, headers: { 'content-type': 'application/json' } },
+      );
+    },
+  });
+  await bedrockHardened.quote({ inputMint: WSOL_MINT, outputMint: USDC_MINT, amount: '10000000', slippageBps: 50, maxAccounts: Number.NaN });
+  assert.match(bedrockSanitizedUrl, /maxAccounts=28/);
+  await assert.rejects(
+    () =>
+      bedrockHardened.swapInstructions({
+        quoteResponse: { inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: 'malformed', outAmount: '1500000', otherAmountThreshold: '1492500' },
+        escrowPubkey: escrowPda,
+        inputMint: WSOL_MINT,
+        outputMint: USDC_MINT,
+      }),
+    /Bedrock swap-instructions HTTP 409/,
+  );
+
   assert.equal(typeof createDFlowSwapAdapter, 'function');
   assert.equal(typeof createOkxSwapAdapter, 'function');
   assert.equal(typeof createTitanSwapAdapter, 'function');

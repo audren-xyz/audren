@@ -71,6 +71,8 @@ export interface AdapterQuoteRequest {
   relayerFeeAta?: string
   /** Swap escrow PDA (passed when `quoteRequiresUserPubkey` is true, e.g. Titan/OKX). */
   escrowPubkey?: string
+  /** Optional allowlist of audited router program IDs used by meta-aggregators (e.g. Titan) to filter sub-provider routes. */
+  allowedRouterPrograms?: ReadonlySet<string>
 }
 
 export interface AdapterSwapInstructionsRequest {

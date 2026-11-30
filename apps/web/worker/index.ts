@@ -116,6 +116,12 @@ interface Env {
   TITAN_API_KEY?: string
   BEDROCK_API_URL?: string
   BEDROCK_API_KEY?: string
+  BEDROCK_SIGNING_KEY?: string
+  ORDER_OS_SIGNING_KEY?: string
+  BEDROCK_JWT_KID?: string
+  BEDROCK_JWT_ISS?: string
+  BEDROCK_JWT_AUD?: string
+  BEDROCK_JWT_SUB?: string
   ENABLED_AGGREGATORS?: string
   DEFAULT_AGGREGATOR?: string
   AUDITED_SWAP_ROUTER_PROGRAMS?: string

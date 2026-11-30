@@ -32,6 +32,12 @@ export interface Env {
   JUPITER_API_KEY?: string
   BEDROCK_API_URL?: string
   BEDROCK_API_KEY?: string
+  BEDROCK_SIGNING_KEY?: string
+  ORDER_OS_SIGNING_KEY?: string
+  BEDROCK_JWT_KID?: string
+  BEDROCK_JWT_ISS?: string
+  BEDROCK_JWT_AUD?: string
+  BEDROCK_JWT_SUB?: string
   DFLOW_API_URL?: string
   DFLOW_API_KEY?: string
   TITAN_API_URL?: string
@@ -129,11 +135,12 @@ export const DEFAULT_ALLOWED_PRE_IX_PROGRAMS: readonly string[] = [
  *   - OKX DEX Router v1 (`6m2CDdhRgxpH4WjvdzxAYbGxwdGUz5MziiL5jek2kBma`)
  *   - Titan Meta-Aggregator (`T1TANpTeScyeqVzzgNViGDNrkQ6qHz9KrSBS4aNXvGT`)
  *   - OKX DEX Aggregation Router V2/V6 (`proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u`)
+ *   - Bedrock / Order OS Router (`BrqCvvZwUaJY2fxkByyahaDuvdbmTXiAghQnfQsHvJoc`)
  *
  * Unlisted `ExecViaEscrow` routers are classified as untrusted CPI targets on `/v1/relay/submit`
  * (priority-fee cap `5_000` vs `50_000` lamports, pre-sim/in-flight revert-burn cooldown
  * serialization, and `DAILY_SPONSOR_BUDGET_REACHED` gating). Operators adding a custom audited
- * router (e.g. Bedrock) may override via `AUDITED_SWAP_ROUTER_PROGRAMS`.
+ * router (e.g. a private AMM router) may override via `AUDITED_SWAP_ROUTER_PROGRAMS`.
  */
 export const DEFAULT_AUDITED_SWAP_ROUTER_PROGRAMS: readonly string[] = [
   'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4',
@@ -141,6 +148,7 @@ export const DEFAULT_AUDITED_SWAP_ROUTER_PROGRAMS: readonly string[] = [
   '6m2CDdhRgxpH4WjvdzxAYbGxwdGUz5MziiL5jek2kBma',
   'T1TANpTeScyeqVzzgNViGDNrkQ6qHz9KrSBS4aNXvGT',
   'proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u',
+  'BrqCvvZwUaJY2fxkByyahaDuvdbmTXiAghQnfQsHvJoc',
 ]
 
 /**

@@ -1,4 +1,9 @@
+import {
+  MAX_EXEC_ROUTER_CPI_ACCOUNTS,
+  MAX_TX_V1_UNIQUE_ROUTER_ACCOUNTS,
+} from '@audren-xyz/sdk'
 import type { Env } from '../env'
+import { findExcludedCpiVenue, JUPITER_CPI_EXCLUDED_DEXES } from './jupiter'
 import type {
   EncodedRouterInstruction,
   NormalizedQuote,
@@ -44,6 +49,7 @@ interface TitanRouteJson {
   slippageBps?: number
   contextSlot?: number
   computeUnits?: number
+  computeUnitsSafe?: number
   steps?: Array<{
     ammKey?: string
     label?: string
@@ -127,68 +133,192 @@ export const titanAdapter: AggregatorAdapter = {
     if (!req.escrowPubkey) throw new Error('Titan requires escrowPubkey at quote time')
 
     const t0 = Date.now()
-    const qs = new URLSearchParams({
-      inputMint: req.inputMint,
-      outputMint: req.outputMint,
-      amount: req.amount,
-      slippageBps: String(req.slippageBps),
-      userPublicKey: req.escrowPubkey,
-      ...(req.onlyDirectRoutes ? { onlyDirectRoutes: 'true' } : {}),
-      ...(req.platformFeeBps && req.platformFeeBps > 0 && req.relayerFeeAta
-        ? { feeBps: String(req.platformFeeBps), feeAccount: req.relayerFeeAta }
-        : {}),
-    })
+    const escrowPubkey = req.escrowPubkey
+    const rawMaxAccounts =
+      typeof req.maxAccounts === 'number' && Number.isFinite(req.maxAccounts)
+        ? Math.trunc(req.maxAccounts)
+        : 36
+    const defaultAccountsLimit = Math.min(Math.max(rawMaxAccounts, 16), 40)
+    const U64_MAX = 0xffff_ffff_ffff_ffffn
 
-    const res = await fetch(`${base}/quote/swap?${qs.toString()}`, {
-      headers: {
-        accept: 'application/json',
-        ...(env.TITAN_API_KEY ? { authorization: `Bearer ${env.TITAN_API_KEY}`, 'x-api-key': env.TITAN_API_KEY } : {}),
-      },
-      signal: AbortSignal.timeout(10_000),
-    })
-    if (!res.ok) {
-      throw new Error(`Titan quote HTTP ${res.status}`)
-    }
-
-    const decoded = (await res.json()) as TitanQuoteResponseJson
-    const quotesMap =
-      decoded.quotes && typeof decoded.quotes === 'object' && !Array.isArray(decoded.quotes)
-        ? decoded.quotes
-        : {}
     const parsePosUint = (v: unknown): bigint | null => {
-      const s = String(v ?? '').trim()
-      if (!/^\d+$/.test(s)) return null
-      const bi = BigInt(s)
-      return bi > 0n ? bi : null
-    }
-    const winnerId = decoded.metadata?.ExpectedWinner
-    let winnerKey = ''
-    let route: TitanRouteJson | undefined
-    let routeOut: bigint | null = null
-    if (typeof winnerId === 'string' && Object.hasOwn(quotesMap, winnerId)) {
-      const candidate = quotesMap[winnerId]
-      const candidateOut = parsePosUint(candidate?.outAmount)
-      if (candidate && candidateOut !== null) {
-        winnerKey = winnerId
-        route = candidate
-        routeOut = candidateOut
+      if (typeof v === 'number') {
+        return Number.isSafeInteger(v) && v > 0 ? BigInt(v) : null
       }
+      if (typeof v !== 'string') return null
+      if (!/^\d+$/.test(v) || v.length > 20) return null
+      const bi = BigInt(v)
+      return bi > 0n && bi <= U64_MAX ? bi : null
     }
-    if (!route || routeOut === null) {
-      let bestOut = 0n
-      for (const [k, r] of Object.entries(quotesMap)) {
-        const out = parsePosUint(r?.outAmount)
-        if (out !== null && out > bestOut) {
-          bestOut = out
-          winnerKey = k
-          route = r
-          routeOut = out
+
+    const extractBoundedEscrowIx = (
+      routeCandidate: TitanRouteJson,
+    ): { ok: true; ix: EncodedRouterInstruction } | { ok: false; boundsExceeded: boolean; reason: string } => {
+      if (Array.isArray(routeCandidate.steps)) {
+        const badVenue = findExcludedCpiVenue({
+          routePlan: routeCandidate.steps
+            .filter((s): s is NonNullable<typeof s> => Boolean(s && typeof s === 'object'))
+            .map((s) => ({
+              swapInfo: {
+                label: typeof s.label === 'string' ? s.label : '',
+                inputMint: s.inputMint ?? req.inputMint,
+                outputMint: s.outputMint ?? req.outputMint,
+                inAmount: String(s.inAmount ?? req.amount),
+                outAmount: String(s.outAmount ?? ''),
+              },
+            })),
+        })
+        if (badVenue) {
+          return {
+            ok: false,
+            boundsExceeded: false,
+            reason: `Aggregator "titan" routed via PDA-CPI-excluded venue "${badVenue}"`,
+          }
         }
       }
+      if (!Array.isArray(routeCandidate.instructions) || routeCandidate.instructions.length === 0) {
+        return {
+          ok: false,
+          boundsExceeded: false,
+          reason: 'Titan route missing instructions array',
+        }
+      }
+      const ixs: EncodedRouterInstruction[] = []
+      for (const rawIx of routeCandidate.instructions) {
+        const norm = normalizeTitanInstruction(rawIx)
+        if (!norm) {
+          return {
+            ok: false,
+            boundsExceeded: false,
+            reason: 'Titan route contained a malformed instruction',
+          }
+        }
+        ixs.push(norm)
+      }
+      const nonWrap = ixs.filter(
+        (ix) =>
+          ix.programId !== COMPUTE_BUDGET_PROGRAM &&
+          ix.programId !== ATA_PROGRAM &&
+          ix.programId !== SYSTEM_PROGRAM &&
+          ix.programId !== CLASSIC_TOKEN_PROGRAM &&
+          ix.programId !== TOKEN_2022_PROGRAM,
+      )
+      if (nonWrap.length !== 1) {
+        return {
+          ok: false,
+          boundsExceeded: true,
+          reason: `Titan returned ${nonWrap.length} non-wrapper swap instructions (ExecViaEscrow requires 1)`,
+        }
+      }
+      const ix = nonWrap[0]
+      if (!ix.accounts.some((a) => a.pubkey === escrowPubkey)) {
+        return { ok: false, boundsExceeded: false, reason: 'Titan swap instruction does not reference escrow PDA' }
+      }
+      if (ix.accounts.length > MAX_EXEC_ROUTER_CPI_ACCOUNTS) {
+        return {
+          ok: false,
+          boundsExceeded: true,
+          reason: `Titan route uses ${ix.accounts.length} router accounts (max ${MAX_EXEC_ROUTER_CPI_ACCOUNTS})`,
+        }
+      }
+      const uniq = new Set(ix.accounts.map((a) => a.pubkey)).size
+      if (uniq > MAX_TX_V1_UNIQUE_ROUTER_ACCOUNTS) {
+        return {
+          ok: false,
+          boundsExceeded: true,
+          reason: `Titan route uses ${uniq} unique router accounts (max ${MAX_TX_V1_UNIQUE_ROUTER_ACCOUNTS})`,
+        }
+      }
+      if (req.allowedRouterPrograms && !req.allowedRouterPrograms.has(ix.programId)) {
+        return {
+          ok: false,
+          boundsExceeded: false,
+          reason: `Aggregator "titan" returned unapproved swap router program ${ix.programId}`,
+        }
+      }
+      return { ok: true, ix }
     }
-    if (!route || routeOut === null) {
-      throw new Error('Titan returned no valid quotes')
+
+    const fetchTitan = async (onlyDirect: boolean, accountsLimit: number) => {
+      const qs = new URLSearchParams({
+        inputMint: req.inputMint,
+        outputMint: req.outputMint,
+        amount: req.amount,
+        slippageBps: String(req.slippageBps),
+        userPublicKey: escrowPubkey,
+        outputWsol: 'true',
+        accountsLimitTotal: String(accountsLimit),
+        excludeDexes: `${JUPITER_CPI_EXCLUDED_DEXES},Obsidian V2`,
+        ...(onlyDirect ? { onlyDirectRoutes: 'true' } : {}),
+        ...(req.platformFeeBps && req.platformFeeBps > 0 && req.relayerFeeAta
+          ? { feeBps: String(req.platformFeeBps), feeAccount: req.relayerFeeAta }
+          : {}),
+      })
+
+      const res = await fetch(`${base}/quote/swap?${qs.toString()}`, {
+        headers: {
+          accept: 'application/json',
+          ...(env.TITAN_API_KEY
+            ? { authorization: `Bearer ${env.TITAN_API_KEY}`, 'x-api-key': env.TITAN_API_KEY }
+            : {}),
+        },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(10_000),
+      })
+      if (res.status >= 300 && res.status < 400) {
+        await res.body?.cancel?.().catch(() => {})
+        throw new Error(`Titan quote unexpected HTTP ${res.status} redirect`)
+      }
+      if (!res.ok) {
+        await res.body?.cancel?.().catch(() => {})
+        throw new Error(`Titan quote HTTP ${res.status}`)
+      }
+      const decodedRaw = await res.json()
+      if (!decodedRaw || typeof decodedRaw !== 'object' || Array.isArray(decodedRaw)) {
+        throw new Error('Titan returned non-object quote JSON')
+      }
+      const decoded = decodedRaw as TitanQuoteResponseJson
+      const quotesMap =
+        decoded.quotes && typeof decoded.quotes === 'object' && !Array.isArray(decoded.quotes)
+          ? decoded.quotes
+          : {}
+      const winnerId = decoded.metadata?.ExpectedWinner
+      const ranked: Array<{ key: string; route: TitanRouteJson; out: bigint }> = []
+      for (const [k, r] of Object.entries(quotesMap)) {
+        const out = parsePosUint(r?.outAmount)
+        if (r && out !== null) ranked.push({ key: k, route: r, out })
+      }
+      if (ranked.length === 0) throw new Error('Titan returned no valid quotes')
+      ranked.sort((a, b) => {
+        if (a.key === winnerId && b.key !== winnerId) return -1
+        if (b.key === winnerId && a.key !== winnerId) return 1
+        return b.out > a.out ? 1 : b.out < a.out ? -1 : 0
+      })
+
+      let firstFailure: { boundsExceeded: boolean; reason: string } | null = null
+      let firstBoundsFailure: { boundsExceeded: boolean; reason: string } | null = null
+      for (const cand of ranked) {
+        const check = extractBoundedEscrowIx(cand.route)
+        if (check.ok) {
+          return { ok: true as const, decoded, winnerKey: cand.key, route: cand.route, routeOut: cand.out }
+        }
+        if (check.boundsExceeded && !firstBoundsFailure) firstBoundsFailure = check
+        if (!firstFailure) firstFailure = check
+      }
+      return {
+        ok: false as const,
+        error: firstBoundsFailure ?? firstFailure ?? { boundsExceeded: false, reason: 'Titan returned no valid quotes' },
+      }
     }
+
+    let fetched = await fetchTitan(Boolean(req.onlyDirectRoutes), defaultAccountsLimit)
+    if (!fetched.ok && fetched.error.boundsExceeded && !req.onlyDirectRoutes) {
+      fetched = await fetchTitan(true, Math.min(defaultAccountsLimit, 28))
+    }
+    if (!fetched.ok) {
+      throw new Error(fetched.error.reason)
+    }
+    const { decoded, winnerKey, route, routeOut } = fetched
 
     const outAmount = routeOut.toString()
     const minOut = (
@@ -268,28 +398,45 @@ export const titanAdapter: AggregatorAdapter = {
       escrowPubkey?: unknown
       route?: TitanRouteJson
     }
-    if (typeof raw.escrowPubkey === 'string' && raw.escrowPubkey !== req.escrowPubkey) {
-      throw new Error(`Titan quote was built for ${raw.escrowPubkey}, not ${req.escrowPubkey}`)
+    if (raw.escrowPubkey !== undefined && raw.escrowPubkey !== req.escrowPubkey) {
+      throw new Error(`Titan quote was built for ${String(raw.escrowPubkey)}, not ${req.escrowPubkey}`)
     }
     if (!raw.route || typeof raw.route !== 'object' || !Array.isArray(raw.route.instructions)) {
       throw new Error('Titan quoteResponse missing route.instructions array')
     }
-    const ixs = raw.route.instructions
-      .map(normalizeTitanInstruction)
-      .filter((x): x is EncodedRouterInstruction => x !== null)
+    const ixs: EncodedRouterInstruction[] = []
+    for (const rawIx of raw.route.instructions) {
+      const norm = normalizeTitanInstruction(rawIx)
+      if (!norm) {
+        throw new Error(
+          'Titan route did not expose a single escrow-signed swapInstruction (malformed instruction entry)',
+        )
+      }
+      ixs.push(norm)
+    }
 
-    // Pick the primary router swap instruction (exclude ComputeBudget / ATA / System / Token wrappers)
-    const swapIx = ixs.find(
+    const nonWrap = ixs.filter(
       (ix) =>
         ix.programId !== COMPUTE_BUDGET_PROGRAM &&
         ix.programId !== ATA_PROGRAM &&
         ix.programId !== SYSTEM_PROGRAM &&
         ix.programId !== CLASSIC_TOKEN_PROGRAM &&
-        ix.programId !== TOKEN_2022_PROGRAM &&
-        ix.accounts.some((a) => a.pubkey === req.escrowPubkey),
+        ix.programId !== TOKEN_2022_PROGRAM,
     )
-    if (!swapIx) {
+    if (nonWrap.length !== 1 || !nonWrap[0].accounts.some((a) => a.pubkey === req.escrowPubkey)) {
       throw new Error('Titan route did not expose a single escrow-signed swapInstruction')
+    }
+    const swapIx = nonWrap[0]
+    if (swapIx.accounts.length > MAX_EXEC_ROUTER_CPI_ACCOUNTS) {
+      throw new Error(
+        `Titan route uses ${swapIx.accounts.length} router accounts (max ${MAX_EXEC_ROUTER_CPI_ACCOUNTS})`,
+      )
+    }
+    const uniq = new Set(swapIx.accounts.map((a) => a.pubkey)).size
+    if (uniq > MAX_TX_V1_UNIQUE_ROUTER_ACCOUNTS) {
+      throw new Error(
+        `Titan route uses ${uniq} unique router accounts (max ${MAX_TX_V1_UNIQUE_ROUTER_ACCOUNTS})`,
+      )
     }
 
     const routeHopCount =
@@ -302,7 +449,7 @@ export const titanAdapter: AggregatorAdapter = {
         ? raw.route.addressLookupTables.filter((x): x is string => typeof x === 'string')
         : [],
       computeUnitLimit: computeAggregatorExecCuLimit({
-        reportedRouterCu: raw.route?.computeUnits,
+        reportedRouterCu: raw.route?.computeUnitsSafe ?? raw.route?.computeUnits,
         routeHopCount,
       }),
       feeAccount: req.feeAccountAta ?? null,

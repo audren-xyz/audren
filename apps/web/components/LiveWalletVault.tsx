@@ -2730,6 +2730,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
           dflow: 'DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH',
           okx: 'proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u',
           titan: 'T1TANpTeScyeqVzzgNViGDNrkQ6qHz9KrSBS4aNXvGT',
+          bedrock: 'BrqCvvZwUaJY2fxkByyahaDuvdbmTXiAghQnfQsHvJoc',
         }
         const quoteTargetProgramId = prebuiltRouterProg ?? KNOWN_ROUTER_BY_PROVIDER[resolvedProvider]
         setSwapQuoteOut(outAmt)
@@ -3274,6 +3275,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         dflow: 'DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH',
         okx: 'proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u',
         titan: 'T1TANpTeScyeqVzzgNViGDNrkQ6qHz9KrSBS4aNXvGT',
+        bedrock: 'BrqCvvZwUaJY2fxkByyahaDuvdbmTXiAghQnfQsHvJoc',
       }
       const maxTargetProgramId =
         swapProviderChoice === 'auto'
@@ -8466,12 +8468,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                               ] as const
                             ).map((agg) => {
                               const status = swapAggregators.find((a) => a.id === agg.id)
-                              const enabled =
-                                agg.id === 'bedrock'
-                                  ? false
-                                  : status
-                                    ? status.enabled
-                                    : agg.id === 'jupiter'
+                              const enabled = status ? status.enabled : agg.id === 'jupiter'
                               return (
                                 <button
                                   key={agg.id}
@@ -8480,9 +8477,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                                   title={
                                     enabled
                                       ? `Route via ${agg.label}`
-                                      : agg.id === 'bedrock'
-                                        ? 'Bedrock is supported in @audren-xyz/sdk AudrenSwapRouter with a custom AUDITED_SWAP_ROUTER_PROGRAMS allowlist'
-                                        : `${agg.label} is supported via AudrenSwapRouter (add ${agg.id.toUpperCase()} API credentials on your Worker to enable)`
+                                      : `${agg.label} is supported via AudrenSwapRouter (add ${agg.id.toUpperCase()} API credentials on your Worker to enable)`
                                   }
                                   className={`lv-quick-pill mono ${swapProviderChoice === agg.id ? 'is-active' : ''}`}
                                   onClick={() => setSwapProviderChoice(agg.id)}
