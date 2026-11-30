@@ -853,7 +853,10 @@ export function DevnetDemoExperience() {
             <div className="lv-topbar">
               <div className="lv-wallet-bar">
                 <span className="lv-wallet-pill mono">
-                  <Lock size={12} /> Web Worker · <code>/wasm/audren_circuits.wasm</code>
+                  <Lock size={12} /> Web Worker prover
+                </span>
+                <span className="lv-wallet-pill mono">
+                  <code>audren_circuits.wasm</code>
                 </span>
                 <span className="lv-wallet-pill mono">
                   17,861 R1CS · 2^15 FFT · No indexer

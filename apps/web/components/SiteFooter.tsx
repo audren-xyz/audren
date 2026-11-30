@@ -75,7 +75,7 @@ export function SiteFooter({ current }: { current?: NavSection }) {
             Verified Build ({AUDREN.deployedReleaseTag}) <ArrowUpRight size={12} />
           </a>
           <a href={explorerAddress(AUDREN.programId, 'idl')} target="_blank" rel="noreferrer">
-            On-Chain Program IDL <ArrowUpRight size={12} />
+            Program IDL <ArrowUpRight size={12} />
           </a>
           <a href={explorerAddress(AUDREN.programId, 'security')} target="_blank" rel="noreferrer">
             Security Metadata <ArrowUpRight size={12} />

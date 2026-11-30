@@ -7597,7 +7597,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                   className="lv-input mono"
                   value={restoreBirthdayInput}
                   onChange={(e) => setRestoreBirthdayInput(e.target.value)}
-                  placeholder="Birthday slot (optional)"
+                  placeholder="Birthday slot (opt.)"
                 />
                 <button
                   type="button"

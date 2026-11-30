@@ -41,7 +41,7 @@ export function MemoFetchModes() {
   const fast = mode.id === 'fast'
   const rowsDone = Math.min(phase, PAGES)
   const secondFetch = fast && phase >= PAGES + 1
-  const summary = phase >= PAGES + 2
+  const summary = fast ? phase >= PAGES + 1 : true
 
   return (
     <div ref={ref} className={x.fetch}>
@@ -89,7 +89,7 @@ export function MemoFetchModes() {
         <span className={x.fetchSideHead}>What the RPC provider sees</span>
         <ol className={x.fetchLog}>
           {mode.log.map((line, idx) => {
-            const shown = idx === 0 ? phase >= 1 : secondFetch
+            const shown = idx === 0 ? true : secondFetch
             return (
               <li key={line} data-shown={shown ? 'true' : 'false'} data-alert={idx === 1 ? 'true' : 'false'}>
                 {line}

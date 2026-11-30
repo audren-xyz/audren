@@ -141,7 +141,7 @@ export default function TermsPage() {
             </div>
 
             <div className={styles.tableWrap}>
-              <table className={styles.table}>
+              <table className={`${styles.table} ${styles.registerTable}`}>
                 <thead>
                   <tr>
                     <th>Artifact</th>
@@ -178,7 +178,7 @@ export default function TermsPage() {
                     </td>
                   </tr>
                   <tr>
-                    <td><span className={styles.tableLead}>GlobalRootHistory PDA (Pool #0, AUD1RT01, 10,216 B)</span></td>
+                    <td><span className={styles.tableLead}>GlobalRootHistory PDA (Pool #0, AUD1RT01, 10,216&nbsp;B)</span></td>
                     <td><code>{AUDREN.rootsPda}</code></td>
                     <td>
                       <a href={solscanAddress(AUDREN.rootsPda)} target="_blank" rel="noreferrer" className={styles.textLink}>
@@ -205,7 +205,7 @@ export default function TermsPage() {
                     </td>
                   </tr>
                   <tr>
-                    <td><span className={styles.tableLead}>Deployed ELF SHA-256 ({AUDREN.elfBytes.toLocaleString()} B)</span></td>
+                    <td><span className={styles.tableLead}>Deployed ELF SHA-256 ({AUDREN.elfBytes.toLocaleString()}&nbsp;B)</span></td>
                     <td><code>{AUDREN.elfSha256}</code></td>
                     <td>
                       <a href={AUDREN.deployedReleaseUrl} target="_blank" rel="noreferrer" className={styles.textLink}>

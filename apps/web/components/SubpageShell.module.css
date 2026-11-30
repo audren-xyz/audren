@@ -43,6 +43,10 @@
   color: var(--ink);
 }
 
+.page :global(.ink-callout) h3 {
+  color: #f4f1ea;
+}
+
 .page strong,
 .page b {
   font-weight: 500;
@@ -170,18 +174,22 @@
 .section {
   padding-top: 96px;
   padding-bottom: 96px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .sectionAlt {
   padding-top: 96px;
   padding-bottom: 96px;
   background: var(--surface-alt);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .sectionIntro {
   display: grid;
   grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
-  align-items: end;
+  align-items: start;
   gap: 24px 64px;
   margin-bottom: 44px;
 }
@@ -266,6 +274,10 @@
 .ledger2 {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 24px;
+}
+
+.ledgerTop {
+  align-items: start;
 }
 
 .ledger3 {
@@ -381,6 +393,16 @@
   background: var(--ink-subtle);
 }
 
+.dashListTwoCol {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px 36px;
+}
+
+.ledgerFull {
+  margin-top: 24px;
+}
+
 .ledgerCellHighlight .dashList li::before {
   background: var(--green);
 }
@@ -438,9 +460,14 @@
   color: var(--ink);
 }
 
+.textLink svg {
+  flex-shrink: 0;
+}
+
 .cellFoot .textLink,
 .table .textLink {
   font-size: var(--text-card-action);
+  white-space: nowrap;
 }
 
 /* ============================================================================
@@ -518,6 +545,8 @@
 .tableWrap {
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
+  max-width: 100%;
+  min-width: 0;
   border: 0;
   border-radius: var(--radius-card);
   background: var(--surface);
@@ -570,6 +599,16 @@
   color: var(--ink);
   padding: 2px 6px;
   border-radius: 3px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.registerTable td:last-child {
+  white-space: nowrap;
+}
+
+.registerTable code {
+  word-break: break-all;
 }
 
 /* Visibility status text inside matrices (flat, capped at weight 500) */
@@ -597,6 +636,8 @@
   background: #171715;
   color: #f0ece2;
   overflow: hidden;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .codeBar {
@@ -1005,6 +1046,11 @@
     justify-self: start;
     max-width: 600px;
   }
+
+  .dashListTwoCol {
+    grid-template-columns: 1fr;
+    gap: 11px;
+  }
 }
 
 @media (max-width: 760px) {
@@ -1016,6 +1062,82 @@
     --text-card-action: 13px;
     --text-meta: 12.5px;
     --text-card-title: 19px;
+  }
+
+  .tabBar {
+    flex-wrap: wrap;
+    overflow-x: visible;
+    gap: 4px 10px;
+    margin-bottom: 24px;
+  }
+
+  .tabBtn {
+    padding: 9px 10px;
+    font-size: 13.5px;
+  }
+
+  .table th,
+  .table td {
+    padding: 11px 12px;
+    font-size: 13.5px;
+  }
+
+  .registerTable thead {
+    display: none;
+  }
+
+  .registerTable tbody,
+  .registerTable tr,
+  .registerTable td {
+    display: block;
+    width: 100%;
+  }
+
+  .registerTable tr {
+    padding: 14px 16px;
+    border-bottom: 1px solid var(--divider);
+  }
+
+  .registerTable tr:last-child {
+    border-bottom: 0;
+  }
+
+  .registerTable td {
+    padding: 0;
+    border-bottom: 0;
+  }
+
+  .registerTable td + td {
+    margin-top: 6px;
+  }
+
+  .registerTable code {
+    font-size: 11px;
+    display: inline-block;
+    max-width: 100%;
+    padding: 3px 6px;
+  }
+
+  .soaBar {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    overflow: visible;
+    border-radius: 4px;
+  }
+
+  .soaSeg {
+    min-width: 0;
+    border-right: 1px solid rgba(22, 22, 20, 0.1);
+    border-bottom: 1px solid rgba(22, 22, 20, 0.1);
+    padding: 11px 10px;
+  }
+
+  .soaSeg:nth-child(2n) {
+    border-right: 0;
+  }
+
+  .soaSeg:nth-last-child(-n + 2) {
+    border-bottom: 0;
   }
 
   .hero {
@@ -1183,22 +1305,5 @@
 }
 
 .matrixRow {
-  animation: matrixRowIn 0.4s cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-
-@keyframes matrixRowIn {
-  from {
-    opacity: 0;
-    transform: translateY(4px);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .matrixRow {
-    animation: none;
-  }
+  opacity: 1;
 }

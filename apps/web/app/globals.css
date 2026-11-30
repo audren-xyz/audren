@@ -101,11 +101,20 @@ pre,
   min-height: 100vh;
   display: flex;
   flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.page-shell > main,
+.page-shell > main > section {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .container {
   width: 100%;
   max-width: var(--container);
+  min-width: 0;
   margin: 0 auto;
   padding-inline: var(--pad);
 }
@@ -329,7 +338,7 @@ pre,
   display: grid;
   grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr);
   gap: clamp(20px, 4vw, 56px);
-  align-items: end;
+  align-items: start;
   margin-bottom: clamp(32px, 4.5vw, 52px);
 }
 
@@ -1144,6 +1153,7 @@ pre,
   line-height: 1.15;
   letter-spacing: -0.014em;
   text-wrap: balance;
+  color: var(--paper);
 }
 
 .ink-callout p {
@@ -1283,6 +1293,7 @@ pre,
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
 }
 
 .footer-links-group h4 {
@@ -1296,12 +1307,19 @@ pre,
 }
 
 .footer-links-group a {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
+  display: inline;
+  align-self: flex-start;
   font-size: 14px;
   font-weight: 400;
+  line-height: 1.45;
   color: var(--ink-secondary);
+}
+
+.footer-links-group a svg {
+  display: inline-block;
+  vertical-align: -0.14em;
+  margin-left: 3px;
+  flex-shrink: 0;
 }
 
 .footer-links-group a:hover {
@@ -1371,16 +1389,12 @@ pre,
 
   .mobile-subnav-inner {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 16px;
-    overflow-x: auto;
-    padding-top: 8px;
-    padding-bottom: 8px;
-    scrollbar-width: none;
-  }
-
-  .mobile-subnav-inner::-webkit-scrollbar {
-    display: none;
+    justify-content: flex-start;
+    gap: 6px 14px;
+    padding-top: 9px;
+    padding-bottom: 9px;
   }
 
   .mobile-subnav-inner a {
@@ -1388,7 +1402,7 @@ pre,
     align-items: center;
     gap: 3px;
     white-space: nowrap;
-    font-size: 13px;
+    font-size: 12px;
     font-weight: 400;
     color: var(--ink-secondary);
     flex-shrink: 0;
@@ -1559,16 +1573,20 @@ pre,
 .lv-wallet-pill {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   padding: 6px 11px;
   border: 0;
   border-radius: 4px;
   background: #e8efe8;
   color: var(--vault);
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 500;
   max-width: 100%;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
+}
+
+.lv-wallet-pill svg {
+  flex-shrink: 0;
 }
 
 .lv-inline-link {
@@ -2583,6 +2601,17 @@ pre,
 }
 
 @media (max-width: 680px) {
+  .lv-cluster-switch {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+  }
+
+  .lv-cluster-btn {
+    width: 100%;
+    justify-content: center;
+  }
+
   .lv-verb-tabs {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -2681,8 +2710,9 @@ pre,
 }
 
 .lv-backup-row .lv-input {
-  flex: 1 1 180px;
+  flex: 1 1 200px;
   min-width: 0;
+  font-size: 14px;
 }
 
 .lv-backup-status {

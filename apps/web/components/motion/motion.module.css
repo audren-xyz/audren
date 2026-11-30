@@ -134,33 +134,22 @@
 }
 
 @media (max-width: 560px) {
+  .controls {
+    gap: 10px;
+  }
+
   .stepList {
-    display: flex;
-    gap: 6px;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px 12px;
   }
 
   .stepList > li {
-    flex: 1 1 0;
     min-width: 0;
   }
 
   .stepBtn {
-    font-size: 11.5px;
-  }
-
-  /* With 4+ steps, only the current step keeps its words on a phone;
-     the others show their number (the label stays for screen readers). */
-  .stepList:has(> li:nth-child(4)) > li:has(.stepBtn[data-state='current']) {
-    flex-grow: 2.6;
-  }
-
-  .stepList:has(> li:nth-child(4)) .stepBtn:not([data-state='current']) .stepLabel {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip: rect(0, 0, 0, 0);
-    white-space: nowrap;
+    font-size: 12px;
   }
 }
 

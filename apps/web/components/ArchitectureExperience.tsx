@@ -110,7 +110,7 @@ const MEMO_PAGE_MAP = [
     offset: '0..64',
     bytes: '64 B',
     weight: 8,
-    short: 'Hdr',
+    short: 'Header',
     field: 'MemoPageHeader',
     inScan: true,
     bg: '#ebe7dc',
@@ -232,20 +232,9 @@ export function ArchitectureExperience() {
             <p>
               Every on-chain account fits within Solana’s 10,240 B CPI allocation cap with zero{' '}
               <code>realloc</code>. <code>CompactWalletStore</code> runs a 2-pass sync over ordinary{' '}
-              <code>getMultipleAccounts</code>: in default <code>strict</code> privacy mode, Pass 1
-              ingests <code>SubtreeRootPage</code> (9,664 B, 300 sealed roots), fetches full 10,240
-              B <code>MemoPage</code>s (96 notes/page) in uniform batches (with uniform newly-synced{' '}
-              <code>SubtreePage</code> fetches on incremental syncs of 25 pages or fewer, and
-              deterministic wallet-keyed Rendezvous (HRW) decoy-padded <code>SubtreePage</code> batches on larger
-              catch-up and witness reconstruction) so the RPC cannot tell which memo is yours and the
-              tree page you need hides among decoys; Pass
-              2 always streams <code>NullifierPage</code>s (9,664 B, 600 × 16 B prefixes)
-              unconditionally to lane head without early-exit, matching only owned unspent notes and
-              discarding stranger prefixes permanently (
-              <span style={{ fontWeight: 500, color: '#161614' }}>~1.28 MB</span> kept locally at 10M
-              pool notes, though a cold sync still downloads every memo and nullifier page). Opt-in <code>fast</code> mode enables 3,328 B SoA <code>dataSlice</code>{' '}
-              scanning (<code>[0..3,328]</code>) on large historical catch-up (&gt;25 pages) for
-              self-hosted or trusted RPCs, trading RPC hit-visibility for lower bandwidth.
+              <code>getMultipleAccounts</code>, keeping{' '}
+              <span style={{ fontWeight: 500, color: '#161614' }}>~1.28 MB</span> locally at 10M
+              pool notes with no indexer required.
             </p>
           </div>
 
@@ -307,6 +296,33 @@ export function ArchitectureExperience() {
             </div>
 
             <MemoFetchModes />
+          </div>
+
+          <div className={styles.ledger2} style={{ marginTop: 24 }}>
+            <article className={styles.ledgerCell}>
+              <span className={styles.cellIndex}>Pass 1 · Discovery &amp; witness privacy</span>
+              <h3>Uniform MemoPages &amp; Rendezvous (HRW) decoys</h3>
+              <p className={styles.cellLead}>
+                In default <code>strict</code> mode, Pass 1 ingests <code>SubtreeRootPage</code>{' '}
+                (9,664 B, 300 sealed roots) and fetches full 10,240 B <code>MemoPage</code>s (96
+                notes/page) in uniform batches, pairing uniform newly-synced{' '}
+                <code>SubtreePage</code> fetches (&le;25 pages) with deterministic wallet-keyed
+                Rendezvous (HRW) decoy-padded batches on larger catch-up and witness reconstruction.
+                Opt-in <code>fast</code> mode enables 3,328 B SoA <code>dataSlice</code> scanning (
+                <code>[0..3,328]</code>) above 25 pages on self-hosted or trusted RPCs.
+              </p>
+            </article>
+            <article className={styles.ledgerCell}>
+              <span className={styles.cellIndex}>Pass 2 · Spent-note detection</span>
+              <h3>Unconditional NullifierPage streaming</h3>
+              <p className={styles.cellLead}>
+                Pass 2 always streams <code>NullifierPage</code>s (9,664 B, 600 &times; 16 B
+                prefixes) unconditionally to lane head without early-exit, matching only owned
+                unspent notes and discarding stranger prefixes permanently. Local storage stays near{' '}
+                <span style={{ fontWeight: 500, color: '#161614' }}>~1.28 MB</span> at 10M pool
+                notes, while a cold sync still downloads every memo and nullifier page.
+              </p>
+            </article>
           </div>
         </section>
 

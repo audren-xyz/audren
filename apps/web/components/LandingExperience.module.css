@@ -323,7 +323,7 @@
 .sectionIntro {
   display: grid;
   grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
-  align-items: end;
+  align-items: start;
   gap: 24px 64px;
   margin-bottom: 44px;
 }
@@ -897,6 +897,11 @@
   text-decoration: underline;
   text-underline-offset: 4px;
   text-decoration-thickness: 1px;
+}
+
+.vaultLinks a svg,
+.proofLinks a svg {
+  flex-shrink: 0;
 }
 
 .vaultLinks a:hover {

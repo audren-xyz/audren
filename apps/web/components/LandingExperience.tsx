@@ -479,7 +479,7 @@ function ProofHandoff() {
             target="_blank"
             rel="noreferrer"
           >
-            Inspect Vault Authority · WSOL &amp; Token Custody <ArrowUpRight size={13} />
+            Inspect Vault Authority (WSOL &amp; SPL) <ArrowUpRight size={13} />
           </a>
           <a href={solscanAddress(AUDREN.pool0Pda)} target="_blank" rel="noreferrer">
             Inspect Pool #0 state <ArrowUpRight size={13} />

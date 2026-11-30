@@ -53,15 +53,15 @@ export function FaqExperience() {
             </div>
             <div className={styles.heroMetaCell}>
               <span className={styles.heroMetaLabel}>Zero indexer</span>
-              <span className={styles.heroMetaValue}>Ordinary Solana RPC · ~1.28 MB kept @ 10M notes</span>
+              <span className={styles.heroMetaValue}>Ordinary Solana RPC (~1.28 MB kept at 10M notes)</span>
             </div>
             <div className={styles.heroMetaCell}>
               <span className={styles.heroMetaLabel}>Zero-crank &amp; instant</span>
-              <span className={styles.heroMetaValue}>~150ms Alpenglow finality · Inline GlobalRootHistory · Auto-OpenPage</span>
+              <span className={styles.heroMetaValue}>~150ms Alpenglow finality, inline GlobalRootHistory, and auto-OpenPage</span>
             </div>
             <div className={styles.heroMetaCell}>
               <span className={styles.heroMetaLabel}>Ceremony &amp; audit</span>
-              <span className={styles.heroMetaValue}>Apache-2.0 · Phase 2 Audren-only so far · No audit yet</span>
+              <span className={styles.heroMetaValue}>Apache-2.0, Audren-only Phase 2 so far, pre-audit</span>
             </div>
           </div>
         </section>

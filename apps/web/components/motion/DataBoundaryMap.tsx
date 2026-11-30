@@ -120,7 +120,15 @@ export function DataBoundaryMap() {
               >
                 <KeyRound size={11} /> keys stay here <Lock size={10} />
               </span>
-            ) : null}
+            ) : zone.id === 'infra' ? (
+              <span className={`${m.chip} ${x.zoneKey}`} data-tone="fee" aria-hidden="true">
+                network metadata only
+              </span>
+            ) : (
+              <span className={`${m.chip} ${x.zoneKey}`} data-tone="public" aria-hidden="true">
+                public ledger record
+              </span>
+            )}
             <span className={x.zoneFoot}>{zone.foot}</span>
             <span className={x.zoneDock} data-dock={zone.id} />
           </div>

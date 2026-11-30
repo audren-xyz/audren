@@ -430,12 +430,7 @@ export function CompareExperience() {
                   <tr
                     key={row.method}
                     className={styles.matrixRow}
-                    style={
-                      {
-                        ...(row.highlight ? { background: '#e8efe8' } : {}),
-                        animationDelay: `${rowIdx * 60}ms`,
-                      } as CSSProperties
-                    }
+                    style={row.highlight ? { background: '#e8efe8' } : undefined}
                   >
                     <td>
                       <span className={styles.tableLead} style={{ display: 'block' }}>
@@ -478,7 +473,7 @@ export function CompareExperience() {
               </p>
             </div>
 
-            <div className={styles.ledger2}>
+            <div className={`${styles.ledger2} ${styles.ledgerTop}`}>
               {PEER_COMPARISONS.map((peer) => (
                 <article key={peer.name} className={styles.ledgerCell}>
                   <span className={styles.cellIndex}>{peer.tag}</span>

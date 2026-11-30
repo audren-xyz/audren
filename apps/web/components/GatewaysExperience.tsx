@@ -298,7 +298,7 @@ export function GatewaysExperience() {
       vars,
     }
 
-    return `// Generated zero-secret Cloudflare Worker config (save as gitignored gateway/cloudflare/wrangler.prod.jsonc).\n// Set RPC_URL, RELAYER_SECRETS_JSON, and optional secrets via \`wrangler secret put --config wrangler.prod.jsonc\`.\n${JSON.stringify(cfg, null, 2)}\n`
+    return `// Zero-secret Cloudflare Worker config\n// Save: gateway/cloudflare/wrangler.prod.jsonc\n// Secrets: wrangler secret put -c wrangler.prod.jsonc\n${JSON.stringify(cfg, null, 2)}\n`
   }, [
     sanitizedWorkerName,
     cluster,
@@ -1094,7 +1094,6 @@ export function GatewaysExperience() {
                   >
                     gateway.audren.xyz <ArrowUpRight size={13} />
                   </a>
-                  {' · '}
                   <a
                     href={`${AUDREN.devnetRelayUrl}/v1/info`}
                     target="_blank"
