@@ -2,10 +2,10 @@
 
 Zero-panic UniFFI `0.32.2` native FFI facade (`cdylib` + `staticlib`) over `crates/client` + `crates/audren-circuits`, generating the official Swift (`packages/swift/`) and Kotlin (`packages/kotlin/`) mobile SDKs with zero cryptographic re-implementation drift.
 
-## Export Surface (`52` Zero-Panic Exports)
+## Export Surface (`53` Zero-Panic Exports)
 
-`src/lib.rs` exports **52** `#[uniffi::export]` functions (configured by `uniffi.toml` and verified 1:1 against Swift & Kotlin bindings by `python3 idl/verify-idl.py`):
-- **42 fallible exports** returning `Result<_, AudrenFfiError>` (`throws` in Swift / `@Throws(AudrenFfiException)` in Kotlin).
+`src/lib.rs` exports **53** `#[uniffi::export]` functions (configured by `uniffi.toml` and verified 1:1 against Swift & Kotlin bindings by `python3 idl/verify-idl.py`):
+- **43 fallible exports** returning `Result<_, AudrenFfiError>` (`throws` in Swift / `@Throws(AudrenFfiException)` in Kotlin), including unopinionated coin selection & multi-note consolidation planning (`plan_multi_note_spend_ffi`).
 - **10 pure infallible exports** returning values directly: `protocol_version`, `canonical_program_id`, `default_relay_url`, `jupiter_cpi_excluded_dexes`, `deterministic_note_rent_fee_ffi`, `compute_page_rollovers_ffi`, `recommended_cu_limit_open_page`, `recommended_cu_limit_deposit`, `recommended_cu_limit_transact`, `recommended_cu_limit_exec_via_escrow`.
 - **`OpenPage` fail-closed default:** `build_open_page_ix` defaults `max_payer_deficit: Option<u64>` = `None` to **`0`** (fail-closed) so mobile callers never unexpectedly pay unbounded `OpenPage` deficits unless an explicit cap is supplied.
 - **Secret redaction:** `FfiAudrenKeys`, `FfiDefiSessionKeypair`, and `FfiFullViewingKey` redact private key fields with `<REDACTED>` in Rust (`Debug`), Kotlin (`toString()`), and Swift (`CustomStringConvertible` & `CustomDebugStringConvertible`).
@@ -16,7 +16,7 @@ Zero-panic UniFFI `0.32.2` native FFI facade (`cdylib` + `staticlib`) over `crat
 - **After adding or modifying `#[uniffi::export]` signatures in `src/lib.rs`:**
   ```bash
   ./scripts/build-mobile-sdks.sh bindings   # Rebuilds release lib, runs uniffi-bindgen, and auto-applies Kotlin & Swift <REDACTED> overrides
-  python3 idl/verify-idl.py                 # Confirms all 52 exports + <REDACTED> parity across Swift & Kotlin
+  python3 idl/verify-idl.py                 # Confirms all 53 exports + <REDACTED> parity across Swift & Kotlin
   ```
 
 ## Verification (`conformance_ffi` & `cross_sdk_litesvm`)

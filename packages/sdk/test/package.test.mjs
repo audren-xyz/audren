@@ -25,7 +25,11 @@ import {
   createJupiterSwapAdapter,
   createOkxSwapAdapter,
   createTitanSwapAdapter,
+  discoverIntermediateEscrowAtas,
   findExcludedCpiVenue,
+  planConsolidationPairs,
+  planMultiNoteSpend,
+  selectInputNotes,
   BN254_FR_MODULUS,
   CANONICAL_WASM_BYTES,
   CLASSIC_TOKEN_PROGRAM_ID,
@@ -12677,4 +12681,87 @@ test('SDK hardening: non-enumerable secrets, custom adapter outAmount, OKX fail-
       }),
     /unwrapWsol requires WSOL_MINT/,
   );
+
+  // 6. Unopinionated coin selection & multi-note spend planner ([0.03, 0.02, 0.01] scenarios)
+  const mintBytes = base58Decode('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v');
+  const mkNote = (laneId, leafIndex, amount) => ({
+    poolId: 0,
+    laneId,
+    leafIndex: BigInt(leafIndex),
+    globalLeafIndex: (BigInt(laneId) << 36n) | BigInt(leafIndex),
+    mint: mintBytes,
+    amount: BigInt(amount),
+    tweak: new Uint8Array(32),
+    blinding: new Uint8Array(32),
+    stealthOwner: new Uint8Array(32),
+    commitment: new Uint8Array(32),
+    nullifier: new Uint8Array(32),
+    paymentId: new Uint8Array(14),
+    isDynamic: false,
+    spent: false,
+  });
+  const fragNotes = [mkNote(0, 1, 30_000_000), mkNote(1, 2, 20_000_000), mkNote(2, 3, 10_000_000)];
+  // 0.005 in default privacy mode opportunistically pairs 0.01 + 0.02 -> 2->1 consolidation
+  const planSmall = planMultiNoteSpend(fragNotes, 5_000_000n);
+  assert.equal(planSmall.status, 'ready');
+  assert.equal(planSmall.inputs.length, 2);
+  assert.equal(planSmall.totalInput, 30_000_000n);
+  assert.equal(planSmall.changeAmount, 25_000_000n);
+  // 0.005 in economy mode picks single 0.01 note (`omitNf1Recommended = true`)
+  const planEcon = planMultiNoteSpend(fragNotes, 5_000_000n, { strategy: 'economy' });
+  assert.equal(planEcon.status, 'ready');
+  assert.equal(planEcon.inputs.length, 1);
+  assert.equal(planEcon.totalInput, 10_000_000n);
+  assert.equal(planEcon.omitNf1Recommended, true);
+  // 0.045 fits in 1 tx via 0.03 + 0.02
+  const planMid = planMultiNoteSpend(fragNotes, 45_000_000n);
+  assert.equal(planMid.status, 'ready');
+  assert.equal(planMid.totalInput, 50_000_000n);
+  assert.equal(planMid.changeAmount, 5_000_000n);
+  // 0.055 spans all 3 notes -> needs_consolidation with 1 merge pair [0.02, 0.01]
+  const planBig = planMultiNoteSpend(fragNotes, 55_000_000n);
+  assert.equal(planBig.status, 'needs_consolidation');
+  assert.equal(planBig.mergePairs.length, 1);
+  assert.equal(planBig.mergePairs[0][0].amount + planBig.mergePairs[0][1].amount, 30_000_000n);
+  assert.equal(planBig.roundsNeeded, 1);
+  assert.equal(planBig.maxSingleTxAmount, 50_000_000n);
+  // 0.07 > 0.06 -> insufficient_balance
+  const planInsuff = planMultiNoteSpend(fragNotes, 70_000_000n);
+  assert.equal(planInsuff.status, 'insufficient_balance');
+  assert.equal(planInsuff.deficit, 10_000_000n);
+  assert.equal(selectInputNotes(fragNotes, 5_000_000n, { strategy: 'largest_first' })[0].amount, 30_000_000n);
+  assert.equal(planConsolidationPairs(fragNotes).length, 1);
+
+  // 7. Multi-hop intermediate escrow ATA discovery (e.g. DFlow 2-hop USDC -> WSOL -> JLP)
+  const usdcMint = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+  const jlpMint = '27G8MtK7VtTcCHkpASjSDdkWWYfoqT6ggEuKidVJidD4';
+  const esc11 = deriveEscrowPdaSync(0, 11).address;
+  const esc11WsolAta = deriveAssociatedTokenAddressSync(esc11, WSOL_MINT, CLASSIC_TOKEN_PROGRAM_ID).address;
+  const esc11UsdcAta = deriveAssociatedTokenAddressSync(esc11, usdcMint, CLASSIC_TOKEN_PROGRAM_ID).address;
+  const esc11JlpAta = deriveAssociatedTokenAddressSync(esc11, jlpMint, CLASSIC_TOKEN_PROGRAM_ID).address;
+  const discoveredInterm = discoverIntermediateEscrowAtas({
+    escrowPubkey: esc11,
+    inputMint: usdcMint,
+    outputMint: jlpMint,
+    swapInstruction: {
+      programId: AUDREN_AUDITED_SWAP_ROUTERS[1],
+      accounts: [
+        { pubkey: esc11, isSigner: true, isWritable: false },
+        { pubkey: esc11UsdcAta, isSigner: false, isWritable: true },
+        { pubkey: esc11WsolAta, isSigner: false, isWritable: true },
+        { pubkey: esc11JlpAta, isSigner: false, isWritable: true },
+      ],
+      data: 'AQID',
+    },
+    quoteResponse: {
+      routePlan: [
+        { inputMint: usdcMint, outputMint: WSOL_MINT },
+        { inputMint: WSOL_MINT, outputMint: jlpMint },
+      ],
+    },
+  });
+  assert.equal(discoveredInterm.length, 1);
+  assert.equal(discoveredInterm[0].ata, esc11WsolAta);
+  assert.equal(discoveredInterm[0].mint, WSOL_MINT);
+  assert.equal(discoveredInterm[0].tokenProgram, CLASSIC_TOKEN_PROGRAM_ID);
 });

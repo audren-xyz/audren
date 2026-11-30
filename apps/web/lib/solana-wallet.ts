@@ -71,7 +71,7 @@ const COMPUTE_BUDGET_PROGRAM_ID = base58Decode(COMPUTE_BUDGET_PROGRAM_ID_STR)
 /** Official Phantom / Blowfish Lighthouse read-only state assertion program on Solana. */
 const LIGHTHOUSE_PROGRAM_ID_STR = 'L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95'
 const MAX_WALLET_PRIORITY_MICRO_LAMPORTS_PER_CU = 50_000_000n
-const MAX_WALLET_LIGHTHOUSE_IXS = 8
+const MAX_WALLET_LIGHTHOUSE_IXS = 24
 const MAX_SOLANA_CU_LIMIT = 1_400_000
 
 function isSolanaWallet(w: Wallet): boolean {
@@ -479,8 +479,14 @@ export function verifySignedTransactionMessageIntegrity(
 
     if (prog.key === `static:${LIGHTHOUSE_PROGRAM_ID_STR}`) {
       lighthouseCount += 1
-      if (lighthouseCount > MAX_WALLET_LIGHTHOUSE_IXS || data.byteLength === 0) {
-        return { ok: false, reason: 'invalid Lighthouse guard instruction added by wallet' }
+      if (lighthouseCount > MAX_WALLET_LIGHTHOUSE_IXS) {
+        return {
+          ok: false,
+          reason: `too many Lighthouse guard instructions added by wallet (${lighthouseCount} > ${MAX_WALLET_LIGHTHOUSE_IXS})`,
+        }
+      }
+      if (data.byteLength === 0) {
+        return { ok: false, reason: 'empty Lighthouse guard instruction added by wallet' }
       }
       continue
     }

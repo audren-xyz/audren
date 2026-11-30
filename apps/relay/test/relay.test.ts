@@ -18890,3 +18890,169 @@ test('Bedrock & Titan relay adapters enforce secret-safe JWT parsing, strict 409
     /Titan route did not expose a single escrow-signed swapInstruction/,
   )
 })
+
+test('v1.4.0 Firewall permits writable intermediate-hop escrow setupAtas (<=2) and blocks unreferenced, readonly, vaultAuth, or >2 intermediate setupAtas', () => {
+  const relayerSecret = new Uint8Array(32).fill(0x41)
+  const relayerPubkey = ed25519.getPublicKey(relayerSecret)
+  const relayerB58 = base58Encode(relayerPubkey)
+  const jlpMint = '27G8MtK7VtTcCHkpASjSDdkWWYfoqT6ggEuKidVJidD4'
+  const extraMint2 = base58Encode(new Uint8Array(32).fill(0x61))
+  const extraMint3 = base58Encode(new Uint8Array(32).fill(0x62))
+  const unrefMint = base58Encode(new Uint8Array(32).fill(0x63))
+  const shardId = 11
+  const vaultAuth = deriveVaultAuthPdaSync(0).address
+  const escrowPda = deriveEscrowPdaSync(0, shardId).address
+  const escrowWsolAta = deriveAssociatedTokenAddressSync(
+    escrowPda,
+    WSOL_MINT,
+    CLASSIC_TOKEN_PROGRAM_ID,
+  ).address
+  const escrowMint2Ata = deriveAssociatedTokenAddressSync(
+    escrowPda,
+    extraMint2,
+    CLASSIC_TOKEN_PROGRAM_ID,
+  ).address
+  const escrowMint3Ata = deriveAssociatedTokenAddressSync(
+    escrowPda,
+    extraMint3,
+    CLASSIC_TOKEN_PROGRAM_ID,
+  ).address
+
+  const buildMultiHopExec = (
+    routerAccounts: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>,
+  ) =>
+    buildExecViaEscrowInstruction({
+      payer: relayerB58,
+      poolId: 0,
+      rootRingKind: ROOT_RING_EPOCH,
+      rootRingIdx: 0,
+      outLaneId: 0,
+      outSubSeq: 0n,
+      outRootSeq: 0n,
+      outMemoSeq: 0n,
+      outNfSeq: 0n,
+      escrowShard: shardId,
+      changeMask: 0x01,
+      feeOnOutput: false,
+      inLeg: {
+        mint: USDC_MINT,
+        vaultAta: deriveAssociatedTokenAddressSync(vaultAuth, USDC_MINT, CLASSIC_TOKEN_PROGRAM_ID).address,
+        escrowAta: deriveAssociatedTokenAddressSync(escrowPda, USDC_MINT, CLASSIC_TOKEN_PROGRAM_ID).address,
+        tokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
+      },
+      outLeg: {
+        mint: jlpMint,
+        vaultAta: deriveAssociatedTokenAddressSync(vaultAuth, jlpMint, CLASSIC_TOKEN_PROGRAM_ID).address,
+        escrowAta: deriveAssociatedTokenAddressSync(escrowPda, jlpMint, CLASSIC_TOKEN_PROGRAM_ID).address,
+        tokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
+      },
+      relayerFeeAmount: 0n,
+      relayerFeeRecipient: null,
+      proof192: new Uint8Array(192).fill(1),
+      nf0: new Uint8Array(32).fill(0x91),
+      nf1: new Uint8Array(32),
+      cm0: new Uint8Array(32).fill(0x92),
+      cm1: new Uint8Array(32),
+      cm2: new Uint8Array(32),
+      amountIn: 500_000n,
+      minAmountOut: 100_000n,
+      outStealthOwner: new Uint8Array(32).fill(0x02),
+      outBlinding: new Uint8Array(32).fill(0x03),
+      dynMemoHead: new Uint8Array(34).fill(0x95),
+      dynMemoMask: new Uint8Array(72).fill(0x96),
+      routerProg: 'DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH',
+      routerAccounts,
+      routerIxData: new Uint8Array([1, 2, 3, 4]),
+      changeMemos: new Uint8Array(MEMO_ENTRY_WIRE_LEN).fill(0x97),
+    })
+
+  const twoHopIx = buildMultiHopExec([
+    { pubkey: escrowWsolAta, isSigner: false, isWritable: true },
+    { pubkey: escrowMint2Ata, isSigner: false, isWritable: true },
+    { pubkey: escrowMint3Ata, isSigner: false, isWritable: true },
+  ])
+
+  // 1. Writable intermediate-hop escrow WSOL ATA MUST be accepted
+  const okVerdict = validateRelaySubmission(
+    {
+      cluster: 'mainnet',
+      instructionDataB64: toBase64(twoHopIx.data),
+      accounts: twoHopIx.accounts,
+      setupAtas: [{ owner: escrowPda, mint: WSOL_MINT, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID }],
+    },
+    relayerPubkey,
+    new Set(),
+  )
+  assert.equal(okVerdict.setupAtas.length, 1)
+
+  // 2. Unreferenced mint owned by escrowPda MUST be rejected
+  assert.throws(
+    () =>
+      validateRelaySubmission(
+        {
+          cluster: 'mainnet',
+          instructionDataB64: toBase64(twoHopIx.data),
+          accounts: twoHopIx.accounts,
+          setupAtas: [{ owner: escrowPda, mint: unrefMint, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID }],
+        },
+        relayerPubkey,
+        new Set(),
+      ),
+    FirewallError,
+  )
+
+  // 3. Read-only intermediate escrow ATA MUST be rejected
+  const readOnlyIx = buildMultiHopExec([
+    { pubkey: escrowWsolAta, isSigner: false, isWritable: false },
+  ])
+  assert.throws(
+    () =>
+      validateRelaySubmission(
+        {
+          cluster: 'mainnet',
+          instructionDataB64: toBase64(readOnlyIx.data),
+          accounts: readOnlyIx.accounts,
+          setupAtas: [{ owner: escrowPda, mint: WSOL_MINT, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID }],
+        },
+        relayerPubkey,
+        new Set(),
+      ),
+    FirewallError,
+  )
+
+  // 4. Intermediate mint owned by vaultAuth MUST be rejected
+  assert.throws(
+    () =>
+      validateRelaySubmission(
+        {
+          cluster: 'mainnet',
+          instructionDataB64: toBase64(twoHopIx.data),
+          accounts: twoHopIx.accounts,
+          setupAtas: [{ owner: vaultAuth, mint: WSOL_MINT, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID }],
+        },
+        relayerPubkey,
+        new Set(),
+      ),
+    FirewallError,
+  )
+
+  // 5. > 2 intermediate escrow setupAtas MUST be rejected
+  assert.throws(
+    () =>
+      validateRelaySubmission(
+        {
+          cluster: 'mainnet',
+          instructionDataB64: toBase64(twoHopIx.data),
+          accounts: twoHopIx.accounts,
+          setupAtas: [
+            { owner: escrowPda, mint: WSOL_MINT, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID },
+            { owner: escrowPda, mint: extraMint2, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID },
+            { owner: escrowPda, mint: extraMint3, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID },
+          ],
+        },
+        relayerPubkey,
+        new Set(),
+      ),
+    /At most 2 intermediate-hop escrow setupAtas/,
+  )
+})

@@ -3468,6 +3468,7 @@ fn ix_exec_via_escrow(
     let escrow_in_key = *in_leg[3].address();
     let escrow_out_key = *out_leg[3].address();
     let escrow_sol_baseline = escrow_acc.lamports();
+    let mut funded_in_delta: u64 = 0;
     WatchedEscrowBuf::with_buf(|watched_escrow_accs| -> ProgramResult {
         let mut pre_token_mask: u128 = 0;
         for (idx, acc) in router_accounts.iter().enumerate() {
@@ -3558,6 +3559,14 @@ fn ix_exec_via_escrow(
             pre_vault_in_spl.checked_sub(vault_in_after) == Some(total_in_outflow),
             AudrenError::CustodyInvariantViolated,
         )?;
+        let funded_escrow_in = validate_token_account(
+            escrow_in_ata,
+            token_prog_in.address(),
+            mint_in.address(),
+            escrow_acc.address(),
+            true,
+        )?;
+        funded_in_delta = funded_escrow_in.saturating_sub(pre_escrow_in_spl);
 
         // Invoke external DeFi router CPI via zero-alloc 64-account arena, signed ONLY by `escrow_acc`
         invoke_router_cpi_arena(
@@ -3627,7 +3636,15 @@ fn ix_exec_via_escrow(
         Ok(())
     })?;
 
-    // Exact input drain & non-drain lamport check (ZERO trapped input dust or excess-lamport skim!)
+    // Input drain & atomic CLOB rounding-dust sweep:
+    //  - Reject any pre-existing token or lamport drainage (`post < pre` -> `EscrowNotDrained`).
+    //  - When a discrete-lot orderbook CLOB (e.g. Manifest, OpenBook V2, Phoenix) fills an ExactIn
+    //    swap and leaves unspent lot-rounding dust (`0 < leftover_in < funded_in_delta`) inside
+    //    `escrow_in_ata`, sweep `leftover_in` atomically back into `vault_in_ata` so the shared
+    //    escrow shard returns strictly to `pre_escrow_in_spl` (zero stranded dust, pool solvency
+    //    strictly improves, and `actual_out >= min_amount_out` bound in `ctx_hash` still protects
+    //    the user against partial-fill slippage).
+    //  - Reject 0-spend no-op CPIs (`leftover_in >= funded_in_delta`) with `EscrowNotDrained`.
     let post_escrow_in = validate_token_account(
         &in_leg[3],
         in_leg[4].address(),
@@ -3636,9 +3653,39 @@ fn ix_exec_via_escrow(
         true,
     )?;
     ensure(
-        post_escrow_in == pre_escrow_in_spl && in_leg[3].lamports() >= pre_escrow_in_lamports,
+        post_escrow_in >= pre_escrow_in_spl && in_leg[3].lamports() >= pre_escrow_in_lamports,
         AudrenError::EscrowNotDrained,
     )?;
+    let leftover_in = post_escrow_in - pre_escrow_in_spl;
+    if leftover_in > 0 {
+        ensure(leftover_in < funded_in_delta, AudrenError::EscrowNotDrained)?;
+        invoke_token_transfer_checked(
+            program_id,
+            in_leg[0].address(),
+            &in_leg[4],
+            &in_leg[3],
+            &in_leg[1],
+            &in_leg[2],
+            escrow_acc,
+            leftover_in,
+            in_mint_info,
+            router_accounts,
+            &blocked_hook,
+            &[Signer::from(&escrow_seeds)],
+        )?;
+        let post_sweep_escrow_in = validate_token_account(
+            &in_leg[3],
+            in_leg[4].address(),
+            in_leg[1].address(),
+            escrow_acc.address(),
+            true,
+        )?;
+        ensure(
+            post_sweep_escrow_in == pre_escrow_in_spl
+                && in_leg[3].lamports() >= pre_escrow_in_lamports,
+            AudrenError::EscrowNotDrained,
+        )?;
+    }
 
     // Sweep actual output from isolated escrow -> unified output vault (& optional output-side
     // relayer fee directly from escrow) & measure exact net user vault delta!

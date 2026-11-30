@@ -461,6 +461,11 @@ RustBuffer uniffi_audren_ffi_fn_func_jupiter_cpi_excluded_dexes(RustCallStatus *
 RustBuffer uniffi_audren_ffi_fn_func_plan_auto_open_pages(RustBuffer program_id, uint32_t pool_id, uint8_t lane_id, uint64_t next_leaf, uint64_t nf_count, uint8_t num_outputs, uint8_t num_nfs, RustBuffer existing_pages, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_PLAN_MULTI_NOTE_SPEND_FFI
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_PLAN_MULTI_NOTE_SPEND_FFI
+RustBuffer uniffi_audren_ffi_fn_func_plan_multi_note_spend_ffi(RustBuffer store_json, RustBuffer mint_b58, uint64_t required_amount, RustBuffer strategy, RustBuffer stable_lane_counts, uint32_t max_batch_pairs, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_PREPARE_DYNAMIC_SWAP_MEMO
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_PREPARE_DYNAMIC_SWAP_MEMO
 RustBuffer uniffi_audren_ffi_fn_func_prepare_dynamic_swap_memo(RustBuffer recipient_view_pk, RustBuffer eph_secret, RustCallStatus *_Nonnull out_status
@@ -1022,6 +1027,12 @@ uint16_t uniffi_audren_ffi_checksum_func_jupiter_cpi_excluded_dexes(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_PLAN_AUTO_OPEN_PAGES
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_PLAN_AUTO_OPEN_PAGES
 uint16_t uniffi_audren_ffi_checksum_func_plan_auto_open_pages(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_PLAN_MULTI_NOTE_SPEND_FFI
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_PLAN_MULTI_NOTE_SPEND_FFI
+uint16_t uniffi_audren_ffi_checksum_func_plan_multi_note_spend_ffi(void
     
 );
 #endif

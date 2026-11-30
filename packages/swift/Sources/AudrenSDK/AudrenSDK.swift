@@ -1875,6 +1875,64 @@ public func FfiConverterTypeFfiLaneHeader_lower(_ value: FfiLaneHeader) -> RustB
 }
 
 
+public struct FfiMergePair: Equatable, Hashable {
+    public var first: FfiNoteCoord
+    public var second: FfiNoteCoord
+    public var combinedAmount: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(first: FfiNoteCoord, second: FfiNoteCoord, combinedAmount: UInt64) {
+        self.first = first
+        self.second = second
+        self.combinedAmount = combinedAmount
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiMergePair: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiMergePair: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiMergePair {
+        return
+            try FfiMergePair(
+                first: FfiConverterTypeFfiNoteCoord.read(from: &buf), 
+                second: FfiConverterTypeFfiNoteCoord.read(from: &buf), 
+                combinedAmount: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiMergePair, into buf: inout [UInt8]) {
+        FfiConverterTypeFfiNoteCoord.write(value.first, into: &buf)
+        FfiConverterTypeFfiNoteCoord.write(value.second, into: &buf)
+        FfiConverterUInt64.write(value.combinedAmount, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiMergePair_lift(_ buf: RustBuffer) throws -> FfiMergePair {
+    return try FfiConverterTypeFfiMergePair.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiMergePair_lower(_ value: FfiMergePair) -> RustBuffer {
+    return FfiConverterTypeFfiMergePair.lower(value)
+}
+
+
 public struct FfiNoteCoord: Equatable, Hashable {
     public var laneId: UInt8
     public var leafIndex: UInt64
@@ -2719,6 +2777,168 @@ public func FfiConverterTypeAudrenFfiError_lower(_ value: AudrenFfiError) -> Rus
 
 
 
+public enum FfiNoteSelectionStrategy: Equatable, Hashable {
+    
+    case privacyConsolidate
+    case economy
+    case largestFirst
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiNoteSelectionStrategy: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiNoteSelectionStrategy: FfiConverterRustBuffer {
+    typealias SwiftType = FfiNoteSelectionStrategy
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiNoteSelectionStrategy {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .privacyConsolidate
+        
+        case 2: return .economy
+        
+        case 3: return .largestFirst
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiNoteSelectionStrategy, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .privacyConsolidate:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .economy:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .largestFirst:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiNoteSelectionStrategy_lift(_ buf: RustBuffer) throws -> FfiNoteSelectionStrategy {
+    return try FfiConverterTypeFfiNoteSelectionStrategy.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiNoteSelectionStrategy_lower(_ value: FfiNoteSelectionStrategy) -> RustBuffer {
+    return FfiConverterTypeFfiNoteSelectionStrategy.lower(value)
+}
+
+
+
+
+public enum FfiSpendPlan: Equatable, Hashable {
+    
+    case ready(inputs: [FfiNoteCoord], totalInput: UInt64, changeAmount: UInt64, omitNf1Recommended: Bool
+    )
+    case needsConsolidation(mergePairs: [FfiMergePair], roundsNeeded: UInt32, maxSingleTxAmount: UInt64, totalAvailable: UInt64
+    )
+    case insufficientBalance(totalAvailable: UInt64, deficit: UInt64
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiSpendPlan: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiSpendPlan: FfiConverterRustBuffer {
+    typealias SwiftType = FfiSpendPlan
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiSpendPlan {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .ready(inputs: try FfiConverterSequenceTypeFfiNoteCoord.read(from: &buf), totalInput: try FfiConverterUInt64.read(from: &buf), changeAmount: try FfiConverterUInt64.read(from: &buf), omitNf1Recommended: try FfiConverterBool.read(from: &buf)
+        )
+        
+        case 2: return .needsConsolidation(mergePairs: try FfiConverterSequenceTypeFfiMergePair.read(from: &buf), roundsNeeded: try FfiConverterUInt32.read(from: &buf), maxSingleTxAmount: try FfiConverterUInt64.read(from: &buf), totalAvailable: try FfiConverterUInt64.read(from: &buf)
+        )
+        
+        case 3: return .insufficientBalance(totalAvailable: try FfiConverterUInt64.read(from: &buf), deficit: try FfiConverterUInt64.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiSpendPlan, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .ready(inputs,totalInput,changeAmount,omitNf1Recommended):
+            writeInt(&buf, Int32(1))
+            FfiConverterSequenceTypeFfiNoteCoord.write(inputs, into: &buf)
+            FfiConverterUInt64.write(totalInput, into: &buf)
+            FfiConverterUInt64.write(changeAmount, into: &buf)
+            FfiConverterBool.write(omitNf1Recommended, into: &buf)
+            
+        
+        case let .needsConsolidation(mergePairs,roundsNeeded,maxSingleTxAmount,totalAvailable):
+            writeInt(&buf, Int32(2))
+            FfiConverterSequenceTypeFfiMergePair.write(mergePairs, into: &buf)
+            FfiConverterUInt32.write(roundsNeeded, into: &buf)
+            FfiConverterUInt64.write(maxSingleTxAmount, into: &buf)
+            FfiConverterUInt64.write(totalAvailable, into: &buf)
+            
+        
+        case let .insufficientBalance(totalAvailable,deficit):
+            writeInt(&buf, Int32(3))
+            FfiConverterUInt64.write(totalAvailable, into: &buf)
+            FfiConverterUInt64.write(deficit, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiSpendPlan_lift(_ buf: RustBuffer) throws -> FfiSpendPlan {
+    return try FfiConverterTypeFfiSpendPlan.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiSpendPlan_lower(_ value: FfiSpendPlan) -> RustBuffer {
+    return FfiConverterTypeFfiSpendPlan.lower(value)
+}
+
+
+
+
 public enum FfiUpdatePoolAction: Equatable, Hashable {
     
     case updateParams(noteRentFee: UInt64, nfRentFee: UInt64
@@ -2903,6 +3123,30 @@ fileprivate struct FfiConverterOptionTypeFfiDecryptedMemo: FfiConverterRustBuffe
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionSequenceUInt64: FfiConverterRustBuffer {
+    typealias SwiftType = [UInt64]?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterSequenceUInt64.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterSequenceUInt64.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceUInt64: FfiConverterRustBuffer {
     typealias SwiftType = [UInt64]
 
@@ -2995,6 +3239,31 @@ fileprivate struct FfiConverterSequenceTypeFfiAccountMeta: FfiConverterRustBuffe
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeFfiAccountMeta.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiMergePair: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiMergePair]
+
+    public static func write(_ value: [FfiMergePair], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiMergePair.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiMergePair] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiMergePair]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiMergePair.read(from: &buf))
         }
         return seq
     }
@@ -3466,6 +3735,19 @@ public func planAutoOpenPages(programId: String, poolId: UInt32, laneId: UInt8, 
     )
 })
 }
+public func planMultiNoteSpendFfi(storeJson: String, mintB58: String, requiredAmount: UInt64, strategy: FfiNoteSelectionStrategy, stableLaneCounts: [UInt64]?, maxBatchPairs: UInt32)throws  -> FfiSpendPlan  {
+    return try  FfiConverterTypeFfiSpendPlan_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_plan_multi_note_spend_ffi(
+        FfiConverterString.lower(storeJson),
+        FfiConverterString.lower(mintB58),
+        FfiConverterUInt64.lower(requiredAmount),
+        FfiConverterTypeFfiNoteSelectionStrategy_lower(strategy),
+        FfiConverterOptionSequenceUInt64.lower(stableLaneCounts),
+        FfiConverterUInt32.lower(maxBatchPairs),uniffiCallStatus
+    )
+})
+}
 public func prepareDynamicSwapMemo(recipientViewPk: Data, ephSecret: Data)throws  -> FfiDynamicMemoPrep  {
     return try  FfiConverterTypeFfiDynamicMemoPrep_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
@@ -3701,6 +3983,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_plan_auto_open_pages() != 55313) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_plan_multi_note_spend_ffi() != 32829) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_prepare_dynamic_swap_memo() != 60466) {

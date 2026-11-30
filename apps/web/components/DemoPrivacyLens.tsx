@@ -1,0 +1,616 @@
+'use client'
+
+import { useState } from 'react'
+import {
+  ArrowUpRight,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  Eye,
+  EyeOff,
+  FileKey2,
+  Globe,
+  Lock,
+  RotateCcw,
+  Server,
+  ShieldCheck,
+  X,
+} from 'lucide-react'
+import { AUDREN, shortHash, solscanAddress, solscanTx } from '@/lib/protocol'
+import styles from '@/components/DemoPrivacyLens.module.css'
+
+export type PerspectiveLens = 'owner' | 'counterparty' | 'infra' | 'chain'
+
+export interface StoryboardReceipt {
+  kind: string
+  category: 'deposit' | 'send' | 'swap' | 'defi' | 'withdraw' | 'merge'
+  signature: string
+  cluster: 'mainnet' | 'devnet'
+  proverMs?: number
+  relayed: boolean
+  pending?: boolean
+  summary: string
+  gatewayHost?: string
+  walletAddress?: string | null
+  escrowShard?: number
+  venueLabel?: string
+}
+
+interface DemoPrivacyLensProps {
+  lens: PerspectiveLens
+  onLensChange: (next: PerspectiveLens) => void
+  cluster: 'mainnet' | 'devnet'
+  walletAddress: string | null
+  audrenAddress: string
+  gatewayHost: string
+  useRelayer: boolean
+  shieldedAssetCount: number
+  unspentNoteCount: number
+  poolTotalNotes: string
+  lastReceipt: StoryboardReceipt | null
+}
+
+type MeterState = 'open' | 'partial' | 'sealed'
+
+export function DemoPrivacyLens({
+  lens,
+  onLensChange,
+  cluster,
+  walletAddress,
+  audrenAddress,
+  gatewayHost,
+  useRelayer,
+  shieldedAssetCount,
+  unspentNoteCount,
+  poolTotalNotes,
+  lastReceipt,
+}: DemoPrivacyLensProps) {
+  const [ownerExpanded, setOwnerExpanded] = useState(false)
+  const isExpanded = lens !== 'owner' || ownerExpanded
+  const shortWallet = walletAddress ? shortHash(walletAddress, 5, 4) : 'Ephemeral local vault'
+  const shortAud1 = shortHash(audrenAddress, 10, 6)
+
+  const handleSelectLens = (next: PerspectiveLens) => {
+    onLensChange(next)
+    if (next === 'owner') {
+      setOwnerExpanded(false)
+    }
+  }
+
+  const content = {
+    owner: {
+      kicker: 'Perspective 1 of 4 · Local browser only',
+      shortHint: 'Only your browser decrypts balances & memos',
+      title: 'What you see (Vault Owner)',
+      summary:
+        'Your spending key (spend_sk) and viewing key (view_sk) stay strictly in browser RAM. Your browser scans public pool pages locally and decrypts only the 72-byte memos addressed to you.',
+      activeNode: 0,
+      meters: [
+        { label: 'Your wallet', badge: 'Local', state: 'open' as MeterState },
+        { label: 'Token & amount', badge: 'Decrypted', state: 'open' as MeterState },
+        { label: 'Spent note', badge: 'Known', state: 'open' as MeterState },
+        { label: 'Spend authority', badge: 'RAM only', state: 'sealed' as MeterState },
+      ],
+      visibleTitle: 'Visible only on your device',
+      visible: [
+        ['Shielded balances', `${shieldedAssetCount} asset${shieldedAssetCount === 1 ? '' : 's'} · ${unspentNoteCount} note${unspentNoteCount === 1 ? '' : 's'}`],
+        ['Reusable receive address', shortAud1],
+        ['Proving & note decryption', 'Local Web Worker (192 B Groth16)'],
+      ],
+      hiddenTitle: 'Protected from every external party',
+      hidden: [
+        ['Spending authority', 'Never leaves RAM'],
+        ['Which note you spend', 'Zero-knowledge proof'],
+        ['IndexedDB cache at rest', 'nk-v2 AES-256-GCM'],
+      ],
+    },
+    counterparty: {
+      kicker: 'Perspective 2 of 4 · Selective disclosure',
+      shortHint: 'Recipients see only their note; auditors see only exported proofs',
+      title: 'What a counterparty or auditor sees',
+      summary:
+        'A payment recipient only decrypts the single note sent to their X25519 view_pk. An auditor only sees what you explicitly export: one single-note Mode 1 receipt or a read-only Mode 2 FullViewingKey.',
+      activeNode: 1,
+      meters: [
+        { label: 'Your wallet', badge: useRelayer ? 'Absent' : 'Direct', state: (useRelayer ? 'sealed' : 'partial') as MeterState },
+        { label: 'Token & amount', badge: '1 note only', state: 'partial' as MeterState },
+        { label: 'Other notes', badge: 'Sealed', state: 'sealed' as MeterState },
+        { label: 'Spend authority', badge: 'Zero access', state: 'sealed' as MeterState },
+      ],
+      visibleTitle: 'Only what you choose to share',
+      visible: [
+        ['Payment recipient', 'Only their incoming note (106 B memo)'],
+        ['Mode 1 receipt (1 note)', 'Mint + amount + SubtreePage leaf match'],
+        ['Mode 2 FullViewingKey', 'Read-only inbound & outbound ledger'],
+      ],
+      hiddenTitle: 'Never exposed to recipients or auditors',
+      hidden: [
+        ['Your other shielded notes', 'Hidden by default'],
+        ['Your main Phantom wallet', useRelayer ? 'Absent on relayed spends' : 'Visible only on direct self-pay'],
+        ['Ability to move funds', 'Zero spend authority'],
+      ],
+    },
+    infra: {
+      kicker: 'Perspective 3 of 4 · Infrastructure boundary',
+      shortHint: 'RPC sees uniform pages; Gateway pays fees blind to private amounts',
+      title: 'What Gateway, RPC & DEX aggregators see',
+      summary:
+        'Audren splits roles cleanly. Ordinary RPC sees uniform full 10,240 B MemoPages + Rendezvous HRW decoy batches; DEX routers only see the pool escrow PDA; your Gateway pays Solana fees without knowing private transfer amounts.',
+      activeNode: 2,
+      meters: [
+        { label: 'Your wallet', badge: useRelayer ? 'Hidden' : 'Direct', state: (useRelayer ? 'sealed' : 'partial') as MeterState },
+        { label: 'Private send', badge: 'Encrypted', state: 'sealed' as MeterState },
+        { label: 'RPC page scan', badge: 'HRW decoys', state: 'sealed' as MeterState },
+        { label: 'DeFi quote leg', badge: 'Escrow PDA', state: 'partial' as MeterState },
+      ],
+      visibleTitle: `Visible to ${useRelayer ? gatewayHost : 'RPC / host'}`,
+      visible: [
+        ['Gateway fee payer', useRelayer ? `${gatewayHost} (tx wire + daily RAM IP salt)` : 'Bypassed (Direct Self-Pay)'],
+        ['Ordinary Solana RPC', 'Uniform 10,240 B pages + HRW decoys'],
+        ['DEX quote routers', 'Mints + net amount + shared escrow PDA'],
+      ],
+      hiddenTitle: 'Blind to infrastructure operators',
+      hidden: [
+        ['Private transfer amount & token', 'Encrypted inside commitment'],
+        ['Your spend_sk / view_sk / aud1', 'Never transmitted'],
+        ['IP-to-nullifier storage', 'Zero stored in Durable Object'],
+      ],
+    },
+    chain: {
+      kicker: 'Perspective 4 of 4 · Solscan & public blockchain',
+      shortHint: 'Relayed private spends hide wallet, spent note, token, & amount',
+      title: 'What anyone on Solana / Solscan sees',
+      summary:
+        'Everything that touches Solana stays public forever. Relayed private transfers conceal sender wallet, spent note, recipient, token, and amount; deposits, withdrawals, and external DeFi CPI legs remain intentionally public.',
+      activeNode: 3,
+      meters: [
+        { label: 'Your wallet', badge: 'Absent (relayed)', state: 'sealed' as MeterState },
+        { label: 'Private transfer', badge: '106 B cipher', state: 'sealed' as MeterState },
+        { label: 'Spent deposit link', badge: 'Unlinkable', state: 'sealed' as MeterState },
+        { label: 'Entry / exit / CPI', badge: 'Public leg', state: 'partial' as MeterState },
+      ],
+      visibleTitle: 'Public on Solscan',
+      visible: [
+        ['Shared Pool #0', `${poolTotalNotes} notes across 4 append lanes`],
+        ['Relayed private tx', '192 B proof · nullifiers · 106 B ciphertext'],
+        ['Public entry / exit / DeFi leg', 'Deposit, Withdraw, & Escrow CPI amounts'],
+      ],
+      hiddenTitle: 'Redacted on Solscan',
+      hidden: [
+        ['Your Phantom wallet on relayed spend', shortWallet],
+        ['Spent note & link to deposit', 'Unlinkable nullifier'],
+        ['Private transfer token & amount', 'Encrypted 106 B memo'],
+      ],
+    },
+  }[lens]
+
+  const pipeNodes = [
+    {
+      tag: '1 · Browser RAM',
+      title: 'Local keys & prover',
+      detail: `${shortWallet} · ${unspentNoteCount} note${unspentNoteCount === 1 ? '' : 's'}`,
+    },
+    {
+      tag: '2 · ZK Envelope',
+      title: '192 B Groth16 + memo',
+      detail: '106 B X25519 sealed cipher',
+    },
+    {
+      tag: '3 · Gateway / Pool',
+      title: useRelayer ? gatewayHost : 'Direct Self-Pay',
+      detail: 'Shared Pool #0 & Escrow PDA',
+    },
+    {
+      tag: '4 · Solscan',
+      title: 'Public Solana ledger',
+      detail: `${poolTotalNotes} notes · zero sender link`,
+    },
+  ]
+
+  return (
+    <section className={styles.lensCard} data-lens={lens} aria-label="Privacy perspective switcher">
+      <div className={styles.lensBarRow}>
+        <div className={styles.lensBarLeft}>
+          <span className={styles.lensPulseDot} aria-hidden="true" />
+          <span className={styles.lensKicker}>Privacy lens</span>
+          <span className={styles.lensHint}>{content.shortHint}</span>
+        </div>
+
+        <div className={styles.lensBarRight}>
+          <div className={styles.lensTabs} role="tablist" aria-label="Switch visibility perspective">
+            {(
+              [
+                ['owner', 'You (Owner)', Eye],
+                ['counterparty', 'Counterparty', FileKey2],
+                ['infra', 'Gateway / RPC', Server],
+                ['chain', 'Solscan / Chain', EyeOff],
+              ] as const
+            ).map(([id, label, Icon]) => (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                aria-selected={lens === id}
+                className={styles.lensBtn}
+                onClick={() => handleSelectLens(id)}
+              >
+                <Icon size={13} aria-hidden="true" /> {label}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            className={styles.lensExpandBtn}
+            aria-expanded={isExpanded}
+            onClick={() => {
+              if (lens === 'owner') {
+                setOwnerExpanded((v) => !v)
+              } else {
+                onLensChange('owner')
+                setOwnerExpanded(false)
+              }
+            }}
+          >
+            {isExpanded ? (
+              <>
+                Hide visual <ChevronUp size={13} aria-hidden="true" />
+              </>
+            ) : (
+              <>
+                See visual flow <ChevronDown size={13} aria-hidden="true" />
+              </>
+            )}
+          </button>
+        </div>
+      </div>
+
+      {isExpanded && (
+        <div key={lens} className={styles.lensBody}>
+          <div className={styles.lensSummaryRow}>
+            <h3 className={styles.lensTitle}>{content.title}</h3>
+            <span className={styles.lensKicker}>{content.kicker}</span>
+          </div>
+          <p className={styles.lensSummary}>{content.summary}</p>
+
+          <div className={styles.pipeStage} aria-label="Animated privacy data flow">
+            <div className={styles.pipeScanBeam} aria-hidden="true" />
+            <div className={styles.pipeGrid}>
+              {pipeNodes.map((node, idx) => (
+                <div key={node.tag} style={{ display: 'contents' }}>
+                  <div className={styles.pipeNode} data-active={content.activeNode === idx}>
+                    <span className={styles.pipeNodeTag}>{node.tag}</span>
+                    <span className={styles.pipeNodeTitle}>{node.title}</span>
+                    <span className={styles.pipeNodeDetail}>{node.detail}</span>
+                  </div>
+                  {idx < pipeNodes.length - 1 && (
+                    <div className={styles.pipeRail} aria-hidden="true">
+                      <span className={styles.pipeRailLine} />
+                      <span className={styles.pipePacket} data-delay={String(idx)} />
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            <div className={styles.meterGrid}>
+              {content.meters.map((m) => (
+                <div key={m.label} className={styles.meterItem}>
+                  <div className={styles.meterTop}>
+                    <span>{m.label}</span>
+                    <span className={styles.meterBadge} data-state={m.state}>
+                      {m.badge}
+                    </span>
+                  </div>
+                  <div className={styles.meterTrack}>
+                    <div className={styles.meterFill} data-state={m.state} />
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className={styles.lensSplit}>
+            <div className={styles.lensCol}>
+              <span className={styles.lensColHead}>
+                <Globe size={13} aria-hidden="true" /> {content.visibleTitle}
+              </span>
+              <ul className={styles.lensList}>
+                {content.visible.map(([label, val]) => (
+                  <li key={label}>
+                    <span>{label}</span>
+                    <span className={styles.lensVal}>{val}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+            <div className={`${styles.lensCol} ${styles.lensColHidden}`}>
+              <span className={styles.lensColHead}>
+                <Lock size={13} aria-hidden="true" /> {content.hiddenTitle}
+              </span>
+              <ul className={styles.lensList}>
+                {content.hidden.map(([label, val]) => (
+                  <li key={label}>
+                    <span>{label}</span>
+                    <span className={styles.lensBar}>{val}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+
+          <div className={styles.lensLinks}>
+            <a
+              href={solscanAddress(AUDREN.pool0Pda, cluster)}
+              target="_blank"
+              rel="noreferrer"
+              className={styles.lensExtLink}
+            >
+              Inspect Pool #0 on Solscan <ArrowUpRight size={12} />
+            </a>
+            <a
+              href={`${solscanAddress(AUDREN.vaultAuthPda, cluster)}#portfolio`}
+              target="_blank"
+              rel="noreferrer"
+              className={styles.lensExtLink}
+            >
+              Inspect Vault Custody <ArrowUpRight size={12} />
+            </a>
+            {lastReceipt && (
+              <a
+                href={solscanTx(lastReceipt.signature, lastReceipt.cluster)}
+                target="_blank"
+                rel="noreferrer"
+                className={styles.lensExtLink}
+              >
+                Inspect latest tx ({shortHash(lastReceipt.signature, 6, 4)}) <ArrowUpRight size={12} />
+              </a>
+            )}
+          </div>
+        </div>
+      )}
+    </section>
+  )
+}
+
+interface LiveReceiptStoryboardProps {
+  receipt: StoryboardReceipt
+  onOpenReceiptsTab: () => void
+  onSwitchToChainLens: () => void
+  onDismiss?: () => void
+}
+
+export function LiveReceiptStoryboard({
+  receipt,
+  onOpenReceiptsTab,
+  onSwitchToChainLens,
+  onDismiss,
+}: LiveReceiptStoryboardProps) {
+  const [copiedPeer, setCopiedPeer] = useState(false)
+  const [replayEpoch, setReplayEpoch] = useState(0)
+  const shortWallet = receipt.walletAddress ? shortHash(receipt.walletAddress, 5, 4) : 'your wallet'
+  const txUrl = solscanTx(receipt.signature, receipt.cluster)
+
+  const storyboard = (() => {
+    if (receipt.category === 'deposit') {
+      return {
+        nodes: [
+          {
+            step: '1 · Public entry',
+            title: shortWallet,
+            desc: 'Signed Tag 3 Deposit into the shared Vault Authority ATA.',
+            tone: 'public' as const,
+          },
+          {
+            step: '2 · Inline root',
+            title: 'GlobalRootHistory',
+            desc: 'Commitment appended to 4-ary tree with zero background cranks.',
+            tone: 'normal' as const,
+          },
+          {
+            step: '3 · Sealed note',
+            title: '106 B encrypted memo',
+            desc: 'Only your X25519 view_sk decrypts ownership; ready to spend now.',
+            tone: 'sealed' as const,
+          },
+        ],
+        xray: [
+          { field: 'Depositor & amount', value: 'Public on entry', kind: 'public' as const },
+          { field: 'Shielded recipient', value: 'Encrypted 106 B memo', kind: 'hidden' as const },
+          { field: 'Future spends', value: 'Cryptographically unlinked', kind: 'hidden' as const },
+        ],
+        observerCheck:
+          'Open Solscan: your public deposit amount and wallet are visible (normal for shielding), while the shielded recipient key and future spends remain cryptographically unlinked.',
+      }
+    }
+    if (receipt.category === 'send' || receipt.category === 'merge') {
+      return {
+        nodes: [
+          {
+            step: '1 · Local proof',
+            title: '192 B BN254 Groth16',
+            desc: `Proved in browser Web Worker${receipt.proverMs ? ` (${receipt.proverMs} ms)` : ''}; keys never left RAM.`,
+            tone: 'sealed' as const,
+          },
+          {
+            step: '2 · Fee payer',
+            title: receipt.relayed ? (receipt.gatewayHost ?? 'Audren Gateway') : shortWallet,
+            desc: receipt.relayed
+              ? `Gateway paid Solana fees & rent; ${shortWallet} is absent from this tx.`
+              : 'Submitted directly with your connected wallet as fee payer.',
+            tone: receipt.relayed ? ('normal' as const) : ('public' as const),
+          },
+          {
+            step: '3 · On-chain state',
+            title: 'Nullifiers + sealed memos',
+            desc: 'Spent marks recorded; token, amount, and stealth recipient stay hidden.',
+            tone: 'sealed' as const,
+          },
+        ],
+        xray: [
+          {
+            field: 'Your Phantom wallet',
+            value: receipt.relayed ? 'Absent on Solscan' : 'Fee payer (Direct)',
+            kind: (receipt.relayed ? 'hidden' : 'public') as 'hidden' | 'public',
+          },
+          { field: 'Token & amount', value: 'Sealed inside 106 B memo', kind: 'hidden' as const },
+          { field: 'Spent source note', value: 'Unlinkable nullifier', kind: 'hidden' as const },
+        ],
+        observerCheck: receipt.relayed
+          ? `Open Solscan and look for ${shortWallet}, the token, the amount, or the recipient: none of them appear. Only the Gateway fee payer, 192 B proof, nullifiers, and 106 B ciphertexts are on-chain.`
+          : 'Open Solscan: token, amount, and stealth recipient are hidden inside encrypted memos, while your wallet appears as fee payer because Direct Self-Pay was selected.',
+      }
+    }
+    if (receipt.category === 'swap' || receipt.category === 'defi') {
+      return {
+        nodes: [
+          {
+            step: '1 · Shielded input',
+            title: 'Zero-signer Groth16',
+            desc: `Proved note ownership locally${receipt.proverMs ? ` (${receipt.proverMs} ms)` : ''} without exposing your wallet.`,
+            tone: 'sealed' as const,
+          },
+          {
+            step: '2 · Public CPI leg',
+            title:
+              receipt.escrowShard !== undefined
+                ? `Escrow Shard #${receipt.escrowShard}`
+                : 'Shared Escrow PDA',
+            desc: `${receipt.venueLabel ?? 'External DeFi'} ran atomically through a shared pool escrow PDA.`,
+            tone: 'public' as const,
+          },
+          {
+            step: '3 · Private output',
+            title: 'Reshielded note',
+            desc: 'Exact measured net output reshielded into an XOR-masked AUD1DYN1 note.',
+            tone: 'sealed' as const,
+          },
+        ],
+        xray: [
+          { field: 'Your Phantom wallet', value: receipt.relayed ? 'Absent on Solscan' : 'Fee payer (Direct)', kind: (receipt.relayed ? 'hidden' : 'public') as 'hidden' | 'public' },
+          { field: 'DeFi / DEX CPI leg', value: `Public via Escrow #${receipt.escrowShard ?? 0}`, kind: 'public' as const },
+          { field: 'New output owner', value: 'Sealed AUD1DYN1 note', kind: 'hidden' as const },
+        ],
+        observerCheck:
+          'Open Solscan: observers see the shared Audren escrow PDA interacting with the DeFi protocol (public trade/yield leg), never your Phantom wallet or who owns the newly shielded output note.',
+      }
+    }
+    return {
+      nodes: [
+        {
+          step: '1 · Hidden input',
+          title: '192 B Groth16 proof',
+          desc: `Spent a shielded note without linking back to its original deposit${receipt.proverMs ? ` (${receipt.proverMs} ms)` : ''}.`,
+          tone: 'sealed' as const,
+        },
+        {
+          step: '2 · Vault payout',
+          title: receipt.relayed ? (receipt.gatewayHost ?? 'Audren Gateway') : shortWallet,
+          desc: 'Shared Vault Authority released exact funds (or atomic WSOL unwrap PDA).',
+          tone: 'normal' as const,
+        },
+        {
+          step: '3 · Public exit',
+          title: 'Destination funded',
+          desc: 'Recipient address, token, and amount are public on Solana as expected on exit.',
+          tone: 'public' as const,
+        },
+      ],
+      xray: [
+        { field: 'Prior funding deposit', value: 'Unlinkable nullifier', kind: 'hidden' as const },
+        { field: 'Vault payout & exit', value: 'Public on Solscan', kind: 'public' as const },
+        { field: 'Change note (if any)', value: 'Encrypted 106 B memo', kind: 'hidden' as const },
+      ],
+      observerCheck:
+        'Open Solscan: you see the shared Audren vault paying the exit destination, with zero on-chain link showing which prior deposit funded the spent note.',
+    }
+  })()
+
+  const handleCopyWalkthrough = () => {
+    const shareText = [
+      `Audren ${receipt.cluster === 'mainnet' ? 'Mainnet' : 'Devnet'} · ${receipt.kind}`,
+      `What happened: ${receipt.summary}`,
+      `Verify on Solscan: ${txUrl}`,
+      `What to check: ${storyboard.observerCheck}`,
+    ].join('\n')
+    navigator.clipboard?.writeText(shareText).catch(() => {})
+    setCopiedPeer(true)
+    setTimeout(() => setCopiedPeer(false), 1800)
+  }
+
+  return (
+    <div key={`${receipt.signature}-${replayEpoch}`} className={styles.storyCard}>
+      <div className={styles.storyHead}>
+        <div className={styles.storyTitleWrap}>
+          <span className={styles.storyKicker}>
+            {receipt.pending ? 'Pending confirmation' : 'Confirmed on Solana'} ·{' '}
+            {receipt.relayed ? 'Zero-signer relayed' : 'Direct self-pay'}
+            {receipt.proverMs !== undefined ? ` · ${receipt.proverMs} ms local proof` : ''}
+          </span>
+          <h4 className={styles.storyTitle}>{receipt.kind}</h4>
+        </div>
+        <div className={styles.storyHeadRight}>
+          <a href={txUrl} target="_blank" rel="noreferrer" className="lv-ledger-ext mono">
+            Verify on Solscan ({shortHash(receipt.signature, 6, 4)}) <ArrowUpRight size={12} />
+          </a>
+          {onDismiss && (
+            <button type="button" className="lv-mini-btn" aria-label="Dismiss receipt" onClick={onDismiss}>
+              <X size={12} />
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className={styles.storyProgressTrack} aria-hidden="true">
+        <div className={styles.storyProgressFill} />
+      </div>
+
+      <div className={styles.storyFlow}>
+        {storyboard.nodes.map((node, idx) => (
+          <div key={node.step} className={styles.storyNode} data-tone={node.tone} data-step={String(idx)}>
+            <span className={styles.storyNodeStep}>{node.step}</span>
+            <span className={styles.storyNodeTitle}>{node.title}</span>
+            <span className={styles.storyNodeDesc}>{node.desc}</span>
+          </div>
+        ))}
+      </div>
+
+      <div className={styles.storyCompare}>
+        <div className={styles.storyPane}>
+          <span className={styles.storyPaneHead}>What you did</span>
+          <p>{receipt.summary}</p>
+        </div>
+        <div className={`${styles.storyPane} ${styles.storyPaneObserver}`}>
+          <span className={styles.storyPaneHead}>What a friend sees on Solscan</span>
+          <p>{storyboard.observerCheck}</p>
+          <div className={styles.xrayRows}>
+            {storyboard.xray.map((row) => (
+              <div key={row.field} className={styles.xrayRow}>
+                <span>{row.field}</span>
+                <span className={styles.xrayChip} data-kind={row.kind}>
+                  {row.value}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      <div className={styles.storyActions}>
+        <button type="button" className="lv-mini-btn" onClick={() => setReplayEpoch((n) => n + 1)}>
+          <RotateCcw size={12} /> Replay flow
+        </button>
+        <button type="button" className="lv-mini-btn" onClick={handleCopyWalkthrough}>
+          {copiedPeer ? <Check size={12} /> : <Copy size={12} />}
+          {copiedPeer ? 'Walkthrough copied' : 'Copy peer walkthrough'}
+        </button>
+        <button type="button" className="lv-mini-btn" onClick={onSwitchToChainLens}>
+          <EyeOff size={12} /> View as Solscan observer
+        </button>
+        <button type="button" className="lv-mini-btn" onClick={onOpenReceiptsTab}>
+          <ShieldCheck size={12} /> Verify Mode 1 receipt
+        </button>
+      </div>
+    </div>
+  )
+}

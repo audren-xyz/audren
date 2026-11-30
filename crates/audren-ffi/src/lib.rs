@@ -52,7 +52,10 @@ use audren_client::{
         decode_global_root_history_boxed, decode_lane_header, decode_pool_state,
         validate_global_root_history,
     },
-    store::CompactWalletStore,
+    store::{
+        plan_multi_note_spend as rust_plan_multi_note_spend, CompactWalletStore,
+        NoteSelectionStrategy as RustNoteSelectionStrategy, SpendPlan as RustSpendPlan,
+    },
     ClientError,
 };
 use audren_core::{
@@ -1651,4 +1654,126 @@ pub fn recommended_cu_limit_exec_via_escrow(
         create_token_2022_ata_count as usize,
         &bumps,
     )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiNoteSelectionStrategy {
+    PrivacyConsolidate,
+    Economy,
+    LargestFirst,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct FfiMergePair {
+    pub first: FfiNoteCoord,
+    pub second: FfiNoteCoord,
+    pub combined_amount: u64,
+}
+
+#[derive(Clone, Debug, uniffi::Enum)]
+pub enum FfiSpendPlan {
+    Ready {
+        inputs: Vec<FfiNoteCoord>,
+        total_input: u64,
+        change_amount: u64,
+        omit_nf1_recommended: bool,
+    },
+    NeedsConsolidation {
+        merge_pairs: Vec<FfiMergePair>,
+        rounds_needed: u32,
+        max_single_tx_amount: u64,
+        total_available: u64,
+    },
+    InsufficientBalance {
+        total_available: u64,
+        deficit: u64,
+    },
+}
+
+#[uniffi::export]
+pub fn plan_multi_note_spend_ffi(
+    store_json: String,
+    mint_b58: String,
+    required_amount: u64,
+    strategy: FfiNoteSelectionStrategy,
+    stable_lane_counts: Option<Vec<u64>>,
+    max_batch_pairs: u32,
+) -> Result<FfiSpendPlan, AudrenFfiError> {
+    let store = CompactWalletStore::from_json_bytes(store_json.as_bytes()).map_err(|e| {
+        AudrenFfiError::InvalidInput {
+            reason: format!("invalid CompactWalletStore JSON: {e}"),
+        }
+    })?;
+    let mint = parse_addr(&mint_b58, "mint_b58")?.to_bytes();
+    let same_mint: Vec<_> = store
+        .notes
+        .iter()
+        .filter(|n| !n.spent && n.mint == mint)
+        .cloned()
+        .collect();
+    let rust_strategy = match strategy {
+        FfiNoteSelectionStrategy::PrivacyConsolidate => {
+            RustNoteSelectionStrategy::PrivacyConsolidate
+        }
+        FfiNoteSelectionStrategy::Economy => RustNoteSelectionStrategy::Economy,
+        FfiNoteSelectionStrategy::LargestFirst => RustNoteSelectionStrategy::LargestFirst,
+    };
+    let plan = rust_plan_multi_note_spend(
+        &same_mint,
+        required_amount,
+        rust_strategy,
+        None,
+        stable_lane_counts.as_deref(),
+        max_batch_pairs as usize,
+    );
+    Ok(match plan {
+        RustSpendPlan::Ready {
+            inputs,
+            total_input,
+            change_amount,
+            omit_nf1_recommended,
+        } => FfiSpendPlan::Ready {
+            inputs: inputs
+                .into_iter()
+                .map(|n| FfiNoteCoord {
+                    lane_id: n.lane_id,
+                    leaf_index: n.leaf_index,
+                })
+                .collect(),
+            total_input,
+            change_amount,
+            omit_nf1_recommended,
+        },
+        RustSpendPlan::NeedsConsolidation {
+            merge_pairs,
+            rounds_needed,
+            max_single_tx_amount,
+            total_available,
+        } => FfiSpendPlan::NeedsConsolidation {
+            merge_pairs: merge_pairs
+                .into_iter()
+                .map(|(a, b)| FfiMergePair {
+                    first: FfiNoteCoord {
+                        lane_id: a.lane_id,
+                        leaf_index: a.leaf_index,
+                    },
+                    second: FfiNoteCoord {
+                        lane_id: b.lane_id,
+                        leaf_index: b.leaf_index,
+                    },
+                    combined_amount: a.amount.saturating_add(b.amount),
+                })
+                .collect(),
+            rounds_needed: rounds_needed as u32,
+            max_single_tx_amount,
+            total_available,
+        },
+        RustSpendPlan::InsufficientBalance {
+            total_available,
+            deficit,
+        } => FfiSpendPlan::InsufficientBalance {
+            total_available,
+            deficit,
+        },
+    })
 }

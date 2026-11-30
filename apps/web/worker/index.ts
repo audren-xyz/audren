@@ -161,12 +161,16 @@ const RATE_BUCKETS_MAX_ENTRIES = 2_048
 const COMPUTE_BUDGET_PROGRAM_ID = 'ComputeBudget111111111111111111111111111111'
 /** Official Phantom / Blowfish Lighthouse read-only state assertion program on Solana. */
 const LIGHTHOUSE_PROGRAM_ID = 'L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95'
-const MAX_RPC_SEND_LIGHTHOUSE_IXS = 8
+/** Kamino Lending Main Market program — permitted strictly for 8-byte zero-signer `refreshReserve`. */
+const KLEND_PROGRAM_ID = 'KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD'
+const KLEND_REFRESH_RESERVE_DISC = Uint8Array.from([2, 218, 138, 235, 79, 201, 25, 102])
+const MAX_RPC_SEND_LIGHTHOUSE_IXS = 24
 const RPC_SEND_ALLOWED_COMPANION_PROGRAMS = new Set<string>([
   AUDREN_PROGRAM_ID,
   COMPUTE_BUDGET_PROGRAM_ID,
   ASSOCIATED_TOKEN_PROGRAM_ID,
   LIGHTHOUSE_PROGRAM_ID,
+  KLEND_PROGRAM_ID,
 ])
 const RPC_SEND_ALLOWED_AUDREN_TAGS = new Set<number>([
   TAG_OPEN_PAGE,
@@ -1586,6 +1590,7 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
   let audrenCount = 0
   let ataCreateIdempotentCount = 0
   let lighthouseCount = 0
+  let klendRefreshCount = 0
   for (const ix of instructions) {
     if (!RPC_SEND_ALLOWED_COMPANION_PROGRAMS.has(ix.programId)) {
       return jsonResponse(
@@ -1598,6 +1603,17 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
       if (lighthouseCount > MAX_RPC_SEND_LIGHTHOUSE_IXS || ix.data.byteLength === 0) {
         return jsonResponse(
           { error: 'Invalid Lighthouse guard instruction in RPC broadcast proxy' },
+          403,
+        )
+      }
+    } else if (ix.programId === KLEND_PROGRAM_ID) {
+      klendRefreshCount += 1
+      const discOk =
+        ix.data.byteLength === 8 &&
+        KLEND_REFRESH_RESERVE_DISC.every((b, idx) => ix.data[idx] === b)
+      if (klendRefreshCount > 1 || !discOk) {
+        return jsonResponse(
+          { error: 'Only a single Kamino Lending refreshReserve pre-instruction is permitted' },
           403,
         )
       }
@@ -2336,6 +2352,76 @@ async function handleJupiterQuote(request: Request, env: Env): Promise<Response>
   return handleSwapQuote(request, env, 'jupiter')
 }
 
+const COMMON_INTERMEDIATE_BRIDGE_MINTS = [
+  WSOL_MINT,
+  'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', // USDC
+  'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB', // USDT
+]
+
+function discoverIntermediateEscrowAtasFallback(params: {
+  escrowPubkey: string
+  inputMint: string
+  outputMint: string
+  swapInstruction: { accounts: Array<{ pubkey: string; isWritable: boolean }> }
+  quoteResponse?: Record<string, unknown>
+}): Array<{ ata: string; owner: string; mint: string; tokenProgram: string }> {
+  const writablePubkeys = new Set<string>()
+  for (const acc of params.swapInstruction.accounts) {
+    if (acc.isWritable) writablePubkeys.add(acc.pubkey)
+  }
+  if (writablePubkeys.size === 0) return []
+
+  const candidateMints = new Set<string>(COMMON_INTERMEDIATE_BRIDGE_MINTS)
+  const addMint = (val: unknown) => {
+    if (typeof val === 'string' && isValidPubkeyStr(val)) candidateMints.add(val)
+  }
+  const walk = (node: unknown, depth: number) => {
+    if (depth > 5 || !node || typeof node !== 'object') return
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, depth + 1)
+      return
+    }
+    const rec = node as Record<string, unknown>
+    addMint(rec.inputMint)
+    addMint(rec.outputMint)
+    addMint(rec.inMint)
+    addMint(rec.outMint)
+    addMint(rec.fromTokenAddress)
+    addMint(rec.toTokenAddress)
+    addMint(rec.tokenContractAddress)
+    if (rec.swapInfo) walk(rec.swapInfo, depth + 1)
+    if (rec.routePlan) walk(rec.routePlan, depth + 1)
+    if (rec.route) walk(rec.route, depth + 1)
+    if (rec.steps) walk(rec.steps, depth + 1)
+    if (rec.legs) walk(rec.legs, depth + 1)
+    if (rec.dexRouterList) walk(rec.dexRouterList, depth + 1)
+    if (rec.subRouterList) walk(rec.subRouterList, depth + 1)
+    if (rec.fromToken) walk(rec.fromToken, depth + 1)
+    if (rec.toToken) walk(rec.toToken, depth + 1)
+  }
+  walk(params.quoteResponse, 0)
+  candidateMints.delete(params.inputMint)
+  candidateMints.delete(params.outputMint)
+
+  const found: Array<{ ata: string; owner: string; mint: string; tokenProgram: string }> = []
+  const seen = new Set<string>()
+  for (const mint of candidateMints) {
+    for (const tokenProgram of [CLASSIC_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID]) {
+      let ata: string
+      try {
+        ata = deriveAssociatedTokenAddressSync(params.escrowPubkey, mint, tokenProgram).address
+      } catch {
+        continue
+      }
+      if (writablePubkeys.has(ata) && !seen.has(ata)) {
+        seen.add(ata)
+        found.push({ ata, owner: params.escrowPubkey, mint, tokenProgram })
+      }
+    }
+  }
+  return found
+}
+
 async function handleSwapInstructions(
   request: Request,
   env: Env,
@@ -2444,6 +2530,35 @@ async function handleSwapInstructions(
     { label: 'escrowInAta', ata: escrowInAta, owner: escrowPda, mint: body.inputMint, tokenProgram: tpIn },
     { label: 'escrowOutAta', ata: escrowOutAta, owner: escrowPda, mint: body.outputMint, tokenProgram: tpOut },
   ]
+  const sdkIntermediateAtas = (
+    built as {
+      intermediateEscrowAtas?: Array<{
+        ata: string
+        owner: string
+        mint: string
+        tokenProgram: string
+      }>
+    }
+  ).intermediateEscrowAtas
+  const intermediateAtas =
+    Array.isArray(sdkIntermediateAtas) && sdkIntermediateAtas.length > 0
+      ? sdkIntermediateAtas
+      : discoverIntermediateEscrowAtasFallback({
+          escrowPubkey: escrowPda,
+          inputMint: body.inputMint,
+          outputMint: body.outputMint,
+          swapInstruction: built.swapInstruction,
+          quoteResponse: body.quoteResponse as Record<string, unknown>,
+        })
+  for (const mid of intermediateAtas.slice(0, 2)) {
+    requiredAtaCandidates.push({
+      label: `escrowIntermediateAta:${shortMint(mid.mint)}`,
+      ata: mid.ata,
+      owner: mid.owner,
+      mint: mid.mint,
+      tokenProgram: mid.tokenProgram,
+    })
+  }
   const uniqueAtaCandidates = requiredAtaCandidates.filter(
     (entry, idx, arr) => arr.findIndex((other) => other.ata === entry.ata) === idx,
   )
@@ -3185,6 +3300,124 @@ async function handleDevnetRelaySubmit(request: Request, env: Env): Promise<Resp
   return jsonResponse({ cluster: 'devnet', relayerPubkey: demo.pubkeyStr, ...tx })
 }
 
+async function handleDefiKaminoQuote(url: URL, env: Env): Promise<Response> {
+  const action = (url.searchParams.get('action') ?? '').trim()
+  const rawAmt = (url.searchParams.get('amount') ?? '').trim()
+  if (
+    action !== 'klend_supply' &&
+    action !== 'klend_redeem' &&
+    action !== 'kvault_deposit' &&
+    action !== 'kvault_withdraw'
+  ) {
+    return jsonResponse({ error: 'Invalid Kamino action' }, 400)
+  }
+  if (!/^\d+$/.test(rawAmt)) {
+    return jsonResponse({ error: 'Invalid amount (expected integer base units)' }, 400)
+  }
+  const amountIn = BigInt(rawAmt)
+  if (amountIn <= 0n || amountIn > U64_MAX) {
+    return jsonResponse({ error: 'Amount out of u64 bounds' }, 400)
+  }
+
+  const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+  const CUSDC_MINT = 'B8V6WVjPxW1UGwVDfxH2d2r8SyT4cqn7dQRK6XneVa7D'
+  const KVAULT_SHARES_MINT = 'FFC3xZPuie63y2iq7WFz8JQg9Dxa5E1kn8FDQpE3GJ31'
+  const KLEND_MAIN_MARKET = '7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF'
+  const KLEND_USDC_RESERVE = 'D6q6wuQSrifJKZYpR1M8R4YawnLDtDsMmWM1NbBmgJ59'
+  const KVAULT_PRIME_USDC = '8AMY55aBV8JboErk4H4hzCsiApnxKxnFtpKi9t8qMTH'
+
+  if (action === 'klend_supply' || action === 'klend_redeem') {
+    const [metricsRes, cUsdcSupply] = await Promise.all([
+      fetch(
+        `https://api.kamino.finance/kamino-market/${KLEND_MAIN_MARKET}/reserves/metrics?env=mainnet-beta`,
+        { signal: AbortSignal.timeout(10_000) },
+      ),
+      solanaRpc<{ value?: { amount?: string; uiAmountString?: string } }>(
+        env,
+        'mainnet',
+        'getTokenSupply',
+        [CUSDC_MINT],
+      ),
+    ])
+    if (!metricsRes.ok) {
+      return jsonResponse({ error: `Kamino Lending metrics HTTP ${metricsRes.status}` }, 502)
+    }
+    const reserves = (await metricsRes.json()) as Array<{
+      reserve?: string
+      totalSupply?: string
+      supplyApy?: string
+      totalSupplyUsd?: string
+    }>
+    const usdcReserve = reserves.find((r) => r.reserve === KLEND_USDC_RESERVE)
+    const totalSupplyUi = Number(usdcReserve?.totalSupply ?? '0')
+    const cUsdcUi = Number(cUsdcSupply?.value?.uiAmountString ?? '0')
+    if (!Number.isFinite(totalSupplyUi) || !Number.isFinite(cUsdcUi) || totalSupplyUi <= 0 || cUsdcUi <= 0) {
+      return jsonResponse({ error: 'Unable to compute live Kamino Lending exchange rate' }, 502)
+    }
+    const usdcPerCUsdc = totalSupplyUi / cUsdcUi
+    const supplyApyNum = Number(usdcReserve?.supplyApy ?? '0')
+    const tvlUsdNum = Number(usdcReserve?.totalSupplyUsd ?? '0')
+    const rate = action === 'klend_supply' ? 1 / usdcPerCUsdc : usdcPerCUsdc
+    const expectedOut = BigInt(Math.max(1, Math.floor(Number(amountIn) * rate)))
+    return jsonResponse({
+      action,
+      protocolName: 'Kamino Lending',
+      marketName: 'Main Market · USDC Reserve',
+      inMint: action === 'klend_supply' ? USDC_MINT : CUSDC_MINT,
+      outMint: action === 'klend_supply' ? CUSDC_MINT : USDC_MINT,
+      inSymbol: action === 'klend_supply' ? 'USDC' : 'cUSDC',
+      outSymbol: action === 'klend_supply' ? 'cUSDC' : 'USDC',
+      amountIn: amountIn.toString(),
+      expectedOut: expectedOut.toString(),
+      rate,
+      apyPct: Number.isFinite(supplyApyNum) ? Number((supplyApyNum * 100).toFixed(2)) : null,
+      tvlUsd: Number.isFinite(tvlUsdNum) && tvlUsdNum > 0 ? Math.round(tvlUsdNum) : null,
+      tokensAvailableUnits: null,
+      useDisinvestWithdraw: false,
+    })
+  }
+
+  const vaultRes = await fetch(`https://api.kamino.finance/kvaults/vaults/${KVAULT_PRIME_USDC}/metrics`, {
+    signal: AbortSignal.timeout(10_000),
+  })
+  if (!vaultRes.ok) {
+    return jsonResponse({ error: `Kamino Vault metrics HTTP ${vaultRes.status}` }, 502)
+  }
+  const metrics = (await vaultRes.json()) as {
+    tokensPerShare?: string
+    apy?: string
+    apyActual?: string
+    tokensAvailable?: string
+    tokensInvested?: string
+  }
+  const tokensPerShare = Number(metrics.tokensPerShare ?? '0')
+  if (!Number.isFinite(tokensPerShare) || tokensPerShare <= 0) {
+    return jsonResponse({ error: 'Unable to compute live Kamino Vault share price' }, 502)
+  }
+  const rate = action === 'kvault_deposit' ? 1 / tokensPerShare : tokensPerShare
+  const expectedOut = BigInt(Math.max(1, Math.floor(Number(amountIn) * rate)))
+  const availUi = Number(metrics.tokensAvailable ?? '0')
+  const availUnits = Number.isFinite(availUi) && availUi >= 0 ? BigInt(Math.floor(availUi * 1e6)) : 0n
+  const apyNum = Number(metrics.apyActual ?? metrics.apy ?? '0')
+  const tvlNum = (Number(metrics.tokensAvailable ?? '0') || 0) + (Number(metrics.tokensInvested ?? '0') || 0)
+  return jsonResponse({
+    action,
+    protocolName: 'Kamino Yield Vault',
+    marketName: 'Prime USDC Vault',
+    inMint: action === 'kvault_deposit' ? USDC_MINT : KVAULT_SHARES_MINT,
+    outMint: action === 'kvault_deposit' ? KVAULT_SHARES_MINT : USDC_MINT,
+    inSymbol: action === 'kvault_deposit' ? 'USDC' : 'kPrimeUSDC',
+    outSymbol: action === 'kvault_deposit' ? 'kPrimeUSDC' : 'USDC',
+    amountIn: amountIn.toString(),
+    expectedOut: expectedOut.toString(),
+    rate,
+    apyPct: Number.isFinite(apyNum) ? Number((apyNum * 100).toFixed(2)) : null,
+    tvlUsd: Number.isFinite(tvlNum) && tvlNum > 0 ? Number(tvlNum.toFixed(2)) : null,
+    tokensAvailableUnits: availUnits.toString(),
+    useDisinvestWithdraw: action === 'kvault_withdraw' && expectedOut > availUnits,
+  })
+}
+
 const worker = {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url)
@@ -3297,6 +3530,18 @@ const worker = {
         )
         if (rlRes) return rlRes
         return await handleTokensResolve(request, env)
+      }
+
+      if (url.pathname === '/api/defi/kamino-quote' && request.method === 'GET') {
+        const rlRes = enforceRateLimit(
+          request,
+          'api_read',
+          RATE_MAX_READ_PER_MIN,
+          RATE_WINDOW_SHORT_MS,
+          'API read rate limit exceeded; retry shortly',
+        )
+        if (rlRes) return rlRes
+        return await handleDefiKaminoQuote(url, env)
       }
 
       if (url.pathname === '/api/swap/aggregators' && request.method === 'GET') {

@@ -3169,4 +3169,476 @@ mod tests {
         assert_eq!(reparsed.notes[0].amount, big_u64);
         assert_eq!(reparsed.notes[0].frozen_intra_siblings, parsed.notes[0].frozen_intra_siblings);
     }
+
+    #[test]
+    fn coin_selection_and_multi_note_spend_planner_handles_fragmented_notes() {
+        let mk = |lane_id: u8, leaf_index: u64, amount: u64| OwnedNote {
+            pool_id: 0,
+            lane_id,
+            leaf_index,
+            global_leaf_index: ((lane_id as u64) << 36) | leaf_index,
+            mint: [0x22u8; 32],
+            amount,
+            tweak: [0u8; 32],
+            blinding: [0u8; 32],
+            stealth_owner: [0u8; 32],
+            commitment: [0u8; 32],
+            nullifier: [0u8; 32],
+            payment_id: [0u8; 14],
+            is_dynamic: false,
+            spent: false,
+            frozen_intra_siblings: None,
+            frozen_intra_positions: None,
+        };
+        // Notes: 0.03, 0.02, 0.01 SOL (in lamports)
+        let notes = vec![
+            mk(0, 1, 30_000_000),
+            mk(1, 2, 20_000_000),
+            mk(2, 3, 10_000_000),
+        ];
+
+        // 1. Pay 0.005: PrivacyConsolidate pairs 0.01 + 0.02 for free 2->1 defragmentation
+        let p_small = plan_multi_note_spend(
+            &notes,
+            5_000_000,
+            NoteSelectionStrategy::PrivacyConsolidate,
+            None,
+            None,
+            4,
+        );
+        match p_small {
+            SpendPlan::Ready {
+                inputs,
+                total_input,
+                change_amount,
+                omit_nf1_recommended,
+            } => {
+                assert_eq!(inputs.len(), 2);
+                assert_eq!(total_input, 30_000_000);
+                assert_eq!(change_amount, 25_000_000);
+                assert!(!omit_nf1_recommended);
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        }
+
+        // 2. Pay 0.005 in Economy mode: picks single 0.01 note (`omit_nf1_recommended = true`)
+        let p_econ = plan_multi_note_spend(
+            &notes,
+            5_000_000,
+            NoteSelectionStrategy::Economy,
+            None,
+            None,
+            4,
+        );
+        match p_econ {
+            SpendPlan::Ready {
+                inputs,
+                total_input,
+                omit_nf1_recommended,
+                ..
+            } => {
+                assert_eq!(inputs.len(), 1);
+                assert_eq!(total_input, 10_000_000);
+                assert!(omit_nf1_recommended);
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        }
+
+        // 3. Pay 0.045: fits in 1 tx via 0.03 + 0.02 = 0.05
+        let p_mid = plan_multi_note_spend(
+            &notes,
+            45_000_000,
+            NoteSelectionStrategy::PrivacyConsolidate,
+            None,
+            None,
+            4,
+        );
+        assert!(matches!(
+            p_mid,
+            SpendPlan::Ready {
+                total_input: 50_000_000,
+                change_amount: 5_000_000,
+                ..
+            }
+        ));
+
+        // 4. Pay 0.055 (spans all 3 notes!): NeedsConsolidation with 1 merge pair [0.02, 0.01]
+        let p_big = plan_multi_note_spend(
+            &notes,
+            55_000_000,
+            NoteSelectionStrategy::PrivacyConsolidate,
+            None,
+            None,
+            4,
+        );
+        match p_big {
+            SpendPlan::NeedsConsolidation {
+                merge_pairs,
+                rounds_needed,
+                max_single_tx_amount,
+                total_available,
+            } => {
+                assert_eq!(merge_pairs.len(), 1);
+                assert_eq!(merge_pairs[0].0.amount + merge_pairs[0].1.amount, 30_000_000);
+                assert_eq!(rounds_needed, 1);
+                assert_eq!(max_single_tx_amount, 50_000_000);
+                assert_eq!(total_available, 60_000_000);
+            }
+            other => panic!("expected NeedsConsolidation, got {other:?}"),
+        }
+
+        // 5. Pay 0.07 > 0.06 total: InsufficientBalance
+        let p_insuff = plan_multi_note_spend(
+            &notes,
+            70_000_000,
+            NoteSelectionStrategy::PrivacyConsolidate,
+            None,
+            None,
+            4,
+        );
+        assert!(matches!(
+            p_insuff,
+            SpendPlan::InsufficientBalance {
+                total_available: 60_000_000,
+                deficit: 10_000_000,
+            }
+        ));
+    }
+}
+
+/// Strategy for unopinionated UTXO note selection in `select_input_notes` / `plan_multi_note_spend`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoteSelectionStrategy {
+    /// Default privacy mode: prefers epoch-settled notes (`ROOT_RING_EPOCH`) and opportunistically
+    /// pairs a second small settled note when `notes.len() >= 2` for free 2->1 consolidation.
+    PrivacyConsolidate,
+    /// Rent-saving mode: prefers the smallest single covering note so 1-note spends can set `omit_nf1 = true`.
+    Economy,
+    /// Spends largest notes first to maintain compact liquidity.
+    LargestFirst,
+}
+
+/// Multi-note spend plan returned by `plan_multi_note_spend`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpendPlan {
+    /// Fits in a single 2-input JoinSplit (`Transact` or `ExecViaEscrow`).
+    Ready {
+        inputs: Vec<OwnedNote>,
+        total_input: u64,
+        change_amount: u64,
+        omit_nf1_recommended: bool,
+    },
+    /// Required amount is `<= total_available` but spans `>= 3` notes; run `merge_pairs` in 1
+    /// Transaction v1 batch (up to 4 parallel 2->1 private merges) before spending.
+    NeedsConsolidation {
+        merge_pairs: Vec<(OwnedNote, OwnedNote)>,
+        rounds_needed: usize,
+        max_single_tx_amount: u64,
+        total_available: u64,
+    },
+    /// Required amount exceeds total unspent balance across all notes of this mint.
+    InsufficientBalance {
+        total_available: u64,
+        deficit: u64,
+    },
+}
+
+fn same_owned_note(a: &OwnedNote, b: &OwnedNote) -> bool {
+    a.pool_id == b.pool_id && a.lane_id == b.lane_id && a.leaf_index == b.leaf_index
+}
+
+fn is_note_epoch_settled(note: &OwnedNote, stable_lane_counts: Option<&[u64]>) -> bool {
+    let Some(counts) = stable_lane_counts else {
+        return true;
+    };
+    counts
+        .get(note.lane_id as usize)
+        .is_some_and(|&cnt| note.leaf_index < cnt)
+}
+
+fn cmp_note_asc(a: &OwnedNote, b: &OwnedNote) -> std::cmp::Ordering {
+    a.amount
+        .cmp(&b.amount)
+        .then_with(|| a.leaf_index.cmp(&b.leaf_index))
+        .then_with(|| a.lane_id.cmp(&b.lane_id))
+}
+
+fn cmp_note_desc(a: &OwnedNote, b: &OwnedNote) -> std::cmp::Ordering {
+    b.amount
+        .cmp(&a.amount)
+        .then_with(|| a.leaf_index.cmp(&b.leaf_index))
+        .then_with(|| a.lane_id.cmp(&b.lane_id))
+}
+
+/// Select 1 or 2 same-mint notes covering `required_amount` under `strategy`.
+/// Returns `None` when `required_amount` exceeds the largest 2-note pair.
+pub fn select_input_notes(
+    same_mint_notes: &[OwnedNote],
+    required_amount: u64,
+    strategy: NoteSelectionStrategy,
+    preferred_note: Option<&OwnedNote>,
+    stable_lane_counts: Option<&[u64]>,
+) -> Option<Vec<OwnedNote>> {
+    if same_mint_notes.is_empty() {
+        return None;
+    }
+    let mut asc = same_mint_notes.to_vec();
+    asc.sort_by(cmp_note_asc);
+    let mut desc = same_mint_notes.to_vec();
+    desc.sort_by(cmp_note_desc);
+    let settled_asc: Vec<OwnedNote> = asc
+        .iter()
+        .filter(|n| is_note_epoch_settled(n, stable_lane_counts))
+        .cloned()
+        .collect();
+    let settled_desc: Vec<OwnedNote> = desc
+        .iter()
+        .filter(|n| is_note_epoch_settled(n, stable_lane_counts))
+        .cloned()
+        .collect();
+    let preferred = preferred_note
+        .filter(|p| same_mint_notes.iter().any(|n| same_owned_note(n, p)))
+        .cloned();
+
+    if same_mint_notes.len() == 1 {
+        let only = asc[0].clone();
+        return if required_amount == 0 || only.amount >= required_amount {
+            Some(vec![only])
+        } else {
+            None
+        };
+    }
+
+    match strategy {
+        NoteSelectionStrategy::Economy => {
+            if let Some(ref pref) = preferred {
+                if required_amount == 0 || pref.amount >= required_amount {
+                    return Some(vec![pref.clone()]);
+                }
+            }
+            if required_amount == 0 {
+                return Some(vec![settled_desc.first().unwrap_or(&desc[0]).clone()]);
+            }
+            if let Some(n) = settled_asc.iter().find(|n| n.amount >= required_amount) {
+                return Some(vec![n.clone()]);
+            }
+            if let Some(n) = asc.iter().find(|n| n.amount >= required_amount) {
+                return Some(vec![n.clone()]);
+            }
+            if let Some(ref pref) = preferred {
+                let deficit = required_amount.saturating_sub(pref.amount);
+                if let Some(p) = settled_asc
+                    .iter()
+                    .find(|n| !same_owned_note(n, pref) && n.amount >= deficit)
+                {
+                    return Some(vec![pref.clone(), p.clone()]);
+                }
+                if let Some(p) = asc
+                    .iter()
+                    .find(|n| !same_owned_note(n, pref) && n.amount >= deficit)
+                {
+                    return Some(vec![pref.clone(), p.clone()]);
+                }
+            }
+            if settled_desc.len() >= 2
+                && settled_desc[0].amount.saturating_add(settled_desc[1].amount) >= required_amount
+            {
+                return Some(vec![settled_desc[0].clone(), settled_desc[1].clone()]);
+            }
+            if desc[0].amount.saturating_add(desc[1].amount) >= required_amount {
+                return Some(vec![desc[0].clone(), desc[1].clone()]);
+            }
+            None
+        }
+        NoteSelectionStrategy::LargestFirst => {
+            let primary = preferred
+                .or_else(|| settled_desc.first().cloned())
+                .unwrap_or_else(|| desc[0].clone());
+            if required_amount == 0 || primary.amount >= required_amount {
+                return Some(vec![primary]);
+            }
+            let deficit = required_amount.saturating_sub(primary.amount);
+            if let Some(p) = settled_desc
+                .iter()
+                .find(|n| !same_owned_note(n, &primary) && n.amount >= deficit)
+                .or_else(|| {
+                    desc.iter()
+                        .find(|n| !same_owned_note(n, &primary) && n.amount >= deficit)
+                })
+            {
+                return Some(vec![primary, p.clone()]);
+            }
+            if desc[0].amount.saturating_add(desc[1].amount) >= required_amount {
+                return Some(vec![desc[0].clone(), desc[1].clone()]);
+            }
+            None
+        }
+        NoteSelectionStrategy::PrivacyConsolidate => {
+            let primary = preferred.unwrap_or_else(|| {
+                if required_amount > 0 {
+                    settled_asc
+                        .iter()
+                        .find(|n| n.amount >= required_amount)
+                        .or_else(|| asc.iter().find(|n| n.amount >= required_amount))
+                        .or_else(|| settled_desc.first())
+                        .unwrap_or(&desc[0])
+                        .clone()
+                } else {
+                    settled_desc.first().unwrap_or(&desc[0]).clone()
+                }
+            });
+            let primary_settled = is_note_epoch_settled(&primary, stable_lane_counts);
+            let others_asc: Vec<OwnedNote> = asc
+                .iter()
+                .filter(|n| !same_owned_note(n, &primary))
+                .cloned()
+                .collect();
+            let settled_others_asc: Vec<OwnedNote> = settled_asc
+                .iter()
+                .filter(|n| !same_owned_note(n, &primary))
+                .cloned()
+                .collect();
+
+            if required_amount == 0 || primary.amount >= required_amount {
+                if let Some(partner) = settled_others_asc.first() {
+                    return Some(vec![primary, partner.clone()]);
+                }
+                return if primary_settled {
+                    Some(vec![primary])
+                } else {
+                    Some(vec![primary, others_asc[0].clone()])
+                };
+            }
+
+            let deficit = required_amount.saturating_sub(primary.amount);
+            if let Some(p) = settled_others_asc
+                .iter()
+                .find(|n| n.amount >= deficit)
+                .or_else(|| others_asc.iter().find(|n| n.amount >= deficit))
+            {
+                return Some(vec![primary, p.clone()]);
+            }
+            if settled_desc.len() >= 2
+                && settled_desc[0].amount.saturating_add(settled_desc[1].amount) >= required_amount
+            {
+                return Some(vec![settled_desc[0].clone(), settled_desc[1].clone()]);
+            }
+            if desc[0].amount.saturating_add(desc[1].amount) >= required_amount {
+                return Some(vec![desc[0].clone(), desc[1].clone()]);
+            }
+            None
+        }
+    }
+}
+
+/// Plan disjoint 2->1 merge pairs (up to `max_pairs`, clamped to `1..=4`).
+pub fn plan_consolidation_pairs(
+    same_mint_notes: &[OwnedNote],
+    max_pairs: usize,
+    stable_lane_counts: Option<&[u64]>,
+) -> Vec<(OwnedNote, OwnedNote)> {
+    let cap = max_pairs.clamp(1, 4);
+    let mut sorted = same_mint_notes.to_vec();
+    sorted.sort_by(|a, b| {
+        let sa = if is_note_epoch_settled(a, stable_lane_counts) { 0u8 } else { 1u8 };
+        let sb = if is_note_epoch_settled(b, stable_lane_counts) { 0u8 } else { 1u8 };
+        sa.cmp(&sb).then_with(|| cmp_note_asc(a, b))
+    });
+    let mut pairs = Vec::new();
+    let mut i = 0;
+    while i + 1 < sorted.len() && pairs.len() < cap {
+        pairs.push((sorted[i].clone(), sorted[i + 1].clone()));
+        i += 2;
+    }
+    pairs
+}
+
+/// Plan a single-tx or multi-note consolidation-then-spend execution for `required_amount`.
+pub fn plan_multi_note_spend(
+    same_mint_notes: &[OwnedNote],
+    required_amount: u64,
+    strategy: NoteSelectionStrategy,
+    preferred_note: Option<&OwnedNote>,
+    stable_lane_counts: Option<&[u64]>,
+    max_batch_pairs: usize,
+) -> SpendPlan {
+    let total_available: u64 = same_mint_notes
+        .iter()
+        .fold(0u64, |acc, n| acc.saturating_add(n.amount));
+    if required_amount > total_available {
+        return SpendPlan::InsufficientBalance {
+            total_available,
+            deficit: required_amount - total_available,
+        };
+    }
+
+    if let Some(inputs) = select_input_notes(
+        same_mint_notes,
+        required_amount,
+        strategy,
+        preferred_note,
+        stable_lane_counts,
+    ) {
+        let total_input: u64 = inputs.iter().fold(0u64, |acc, n| acc.saturating_add(n.amount));
+        return SpendPlan::Ready {
+            omit_nf1_recommended: strategy == NoteSelectionStrategy::Economy && inputs.len() == 1,
+            change_amount: total_input.saturating_sub(required_amount),
+            total_input,
+            inputs,
+        };
+    }
+
+    let mut desc = same_mint_notes.to_vec();
+    desc.sort_by(cmp_note_desc);
+    let max_single_tx_amount = desc
+        .first()
+        .map(|n| n.amount)
+        .unwrap_or(0)
+        .saturating_add(desc.get(1).map(|n| n.amount).unwrap_or(0));
+    let cap = max_batch_pairs.clamp(1, 4);
+
+    let mut acc: u64 = 0;
+    let mut needed_count = 0usize;
+    for n in &desc {
+        acc = acc.saturating_add(n.amount);
+        needed_count += 1;
+        if acc >= required_amount {
+            break;
+        }
+    }
+    let merge_pool = &desc[..needed_count];
+    let mut merge_pairs = Vec::new();
+    let mut idx = merge_pool.len();
+    while idx >= 2 && merge_pairs.len() < cap {
+        merge_pairs.push((merge_pool[idx - 2].clone(), merge_pool[idx - 1].clone()));
+        idx -= 2;
+    }
+
+    let mut sim: Vec<u64> = merge_pool.iter().map(|n| n.amount).collect();
+    let mut rounds_needed = 0usize;
+    while sim.len() > 2 {
+        sim.sort_unstable_by(|a, b| b.cmp(a));
+        if sim[0].saturating_add(sim[1]) >= required_amount {
+            break;
+        }
+        rounds_needed += 1;
+        let pairs_this_round = cap.min(sim.len() / 2);
+        let start = sim.len() - pairs_this_round * 2;
+        let mut next = Vec::with_capacity(start + pairs_this_round);
+        next.extend_from_slice(&sim[..start]);
+        let mut j = start;
+        while j + 1 < sim.len() {
+            next.push(sim[j].saturating_add(sim[j + 1]));
+            j += 2;
+        }
+        sim = next;
+    }
+    rounds_needed = rounds_needed.max(1);
+
+    SpendPlan::NeedsConsolidation {
+        merge_pairs,
+        rounds_needed,
+        max_single_tx_amount,
+        total_available,
+    }
 }

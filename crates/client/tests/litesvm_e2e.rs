@@ -9810,3 +9810,359 @@ fn test_v130_auto_open_page_lookahead_and_empirical_cu_budgets() {
     );
     println!("  [V1.3.0 TEST D PASSED] Auto-OpenPage >=90% lookahead (100% subsidized) & all CU limits verified");
 }
+
+// ----------------------------------------------------------------------------
+// V1.4.0 TEST: ExecViaEscrow discrete-lot CLOB leftover-dust sweep (Manifest /
+//              OpenBook V2 / Phoenix) + 0-spend no-op EscrowNotDrained (6022)
+//              + under-fill SlippageExceeded (6014)!
+// ----------------------------------------------------------------------------
+#[test]
+fn test_v140_exec_via_escrow_clob_leftover_dust_sweep_and_zero_spend_reject() {
+    let program_id = Address::new_from_array(AUDREN_PROGRAM_ID);
+    let router_id = Keypair::new().pubkey();
+    let mut svm = new_svm(program_id, Some(router_id), None);
+    let prover = AudrenProver::from_canonical_pk();
+
+    let payer = Keypair::new();
+    let relayer = Keypair::new();
+    svm.airdrop(&payer.pubkey(), 200_000_000_000).unwrap();
+    svm.airdrop(&relayer.pubkey(), 20_000_000_000).unwrap();
+    svm.warp_to_slot(200);
+
+    let _vault_wsol = bootstrap_pool(&mut svm, program_id, &payer, 4);
+    let (va, _) = derive_vault_auth_pda(&program_id, POOL_ID);
+    let (esc0, _) = derive_escrow_pda(&program_id, POOL_ID, 0);
+
+    let mint_in = create_spl_mint(&mut svm, &payer, 6);
+    let mint_out = create_spl_mint(&mut svm, &payer, 6);
+    let dex_pool = dex_pool_pda(&router_id);
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[dex_init_ix(router_id, payer.pubkey(), 10_000, 10_000_000_000)],
+            200_000,
+        ),
+        "init mock router for CLOB dust test",
+    );
+
+    let vault_in = create_canonical_ata(&mut svm, &payer, va, mint_in, spl_token_id());
+    let esc0_in = create_canonical_ata(&mut svm, &payer, esc0, mint_in, spl_token_id());
+    let dex_in = create_canonical_ata(&mut svm, &payer, dex_pool, mint_in, spl_token_id());
+    let payer_in = create_canonical_ata(&mut svm, &payer, payer.pubkey(), mint_in, spl_token_id());
+    mint_to(&mut svm, &payer, spl_token_id(), mint_in, payer_in, 200_000_000);
+
+    let vault_out = create_canonical_ata(&mut svm, &payer, va, mint_out, spl_token_id());
+    let esc0_out = create_canonical_ata(&mut svm, &payer, esc0, mint_out, spl_token_id());
+    let dex_out = create_canonical_ata(&mut svm, &payer, dex_pool, mint_out, spl_token_id());
+    mint_to(&mut svm, &payer, spl_token_id(), mint_out, dex_out, 500_000_000);
+
+    // Seed pre-existing griefed dust (77 units) inside `esc0_in` to prove exact baseline restoration!
+    mint_to(&mut svm, &payer, spl_token_id(), mint_in, esc0_in, 77);
+
+    let alice = AudrenKeys::from_seed(&[0xC1u8; 32]);
+    let (tw, bl, memo) =
+        encrypt_note_memo(&alice.view_pk, [0xC2; 32], 100_000_000, &mint_in.to_bytes()).unwrap();
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_deposit(
+                program_id,
+                payer.pubkey(),
+                POOL_ID,
+                mint_in,
+                payer_in,
+                vault_in,
+                spl_token_id(),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                false,
+                false,
+                100_000_000,
+                derive_stealth_owner(alice.spend_pk, tw),
+                bl,
+                &memo,
+                &[],
+            ))],
+            200_000,
+        ),
+        "deposit 100M mint_in",
+    );
+    assert_eq!(token_balance(&svm, &vault_in), 100_000_000);
+
+    let (path, rk, ri, sr) = reconstruct_witness_with(
+        |a| svm.get_account(a).map(|x| x.data),
+        &program_id,
+        POOL_ID,
+        0,
+        0,
+        alice.view_sk,
+    )
+    .unwrap();
+    let asset_in = asset_id_for_mint(Some(&mint_in));
+    let asset_out = asset_id_for_mint(Some(&mint_out));
+    let router_accs = vec![
+        AudrenAccountMeta::writable(esc0, false),
+        AudrenAccountMeta::writable(esc0_in, false),
+        AudrenAccountMeta::writable(dex_in, false),
+        AudrenAccountMeta::writable(dex_pool, false),
+        AudrenAccountMeta::writable(dex_out, false),
+        AudrenAccountMeta::writable(esc0_out, false),
+        AudrenAccountMeta::readonly(mint_in, false),
+        AudrenAccountMeta::readonly(mint_out, false),
+        AudrenAccountMeta::readonly(spl_token_id(), false),
+        AudrenAccountMeta::readonly(spl_token_id(), false),
+    ];
+
+    let (dtw, dbl, dhead, dmask) = prepare_dynamic_swap_memo(&alice.view_pk, [0xC3; 32]).unwrap();
+    let ost = fr_to_be_bytes(&derive_stealth_owner(alice.spend_pk, dtw));
+    let obl = fr_to_be_bytes(&dbl);
+
+    // 1. Adversarial 0-spend no-op CPI (leaves 100% of `amount_in = 25_000_000` untouched in `esc0_in`)
+    //    MUST still be rejected with `EscrowNotDrained (6022)`!
+    let noop_data = dex_swap_spl_to_spl_data(0, 0, 24_900_000, 6, 6);
+    let ctx_noop = compute_exec_ctx_hash(
+        &program_id,
+        POOL_ID,
+        VK_ID_DEFAULT,
+        1,
+        0,
+        0,
+        false,
+        &fr_to_be_bytes(&asset_in),
+        25_000_000,
+        0,
+        None,
+        &fr_to_be_bytes(&asset_out),
+        24_000_000,
+        &router_id,
+        &router_accs,
+        &[],
+        &ost,
+        &obl,
+        &dhead,
+        &dmask,
+        &noop_data,
+        &[],
+    );
+    let b_noop = prover.build_and_prove(
+        sr,
+        asset_in,
+        asset_in,
+        25_000_000,
+        0,
+        ctx_noop,
+        true,
+        [
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: tw,
+                asset_id: asset_in,
+                amount: 100_000_000,
+                blinding: bl,
+                is_dummy: false,
+                merkle_path: path.clone(),
+            },
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: Fr::from(0u64),
+                asset_id: asset_in,
+                amount: 0,
+                blinding: Fr::from(1u64),
+                is_dummy: true,
+                merkle_path: MerklePath4Ary::default(),
+            },
+        ],
+        [
+            JoinSplitOutputWitness {
+                stealth_owner: derive_stealth_owner(alice.spend_pk, Fr::from(11u64)),
+                asset_id: asset_in,
+                amount: 75_000_000,
+                blinding: Fr::from(12u64),
+            },
+            JoinSplitOutputWitness::dummy(asset_in, Fr::from(2u64)),
+            JoinSplitOutputWitness::dummy(asset_in, Fr::from(3u64)),
+        ],
+        [0xC4; 32],
+    );
+    expect_err_code(
+        send_v1(
+            &mut svm,
+            &relayer,
+            &[],
+            &[to_svm_ix(&build_exec_via_escrow(
+                program_id,
+                relayer.pubkey(),
+                POOL_ID,
+                VK_ID_DEFAULT,
+                rk,
+                ri,
+                1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                false,
+                (mint_in, vault_in, esc0_in, spl_token_id()),
+                (mint_out, vault_out, esc0_out, spl_token_id()),
+                0,
+                None,
+                (None, None, None),
+                &b_noop.proof_192,
+                &b_noop.nf0,
+                &b_noop.nf1,
+                &b_noop.cm0,
+                &b_noop.cm1,
+                &b_noop.cm2,
+                25_000_000,
+                24_000_000,
+                &ost,
+                &obl,
+                &dhead,
+                &dmask,
+                router_id,
+                &noop_data,
+                router_accs.clone(),
+                &[],
+                &[],
+            ))],
+            400_000,
+        ),
+        6022,
+        "0-spend no-op CPI MUST fail with EscrowNotDrained (6022)",
+    );
+
+    // 2. Discrete-lot CLOB partial-lot fill (Manifest / OpenBook V2 / Phoenix style):
+    //    `ExecViaEscrow` funds 25,000,000; CLOB consumes 24,999,842 and leaves 158 rounding dust
+    //    in `esc0_in` while delivering 24,950,000 >= min_amount_out (24,000,000)!
+    //    Program sweeps 158 back into `vault_in`, restoring `esc0_in` strictly to baseline (77).
+    let (ch_tw, ch_bl, ch_memo) =
+        encrypt_note_memo(&alice.view_pk, [0xC5; 32], 75_000_000, &mint_in.to_bytes()).unwrap();
+    let clob_data = dex_swap_spl_to_spl_data(0, 24_999_842, 24_950_000, 6, 6);
+    let ctx_clob = compute_exec_ctx_hash(
+        &program_id,
+        POOL_ID,
+        VK_ID_DEFAULT,
+        1,
+        0,
+        1,
+        false,
+        &fr_to_be_bytes(&asset_in),
+        25_000_000,
+        0,
+        None,
+        &fr_to_be_bytes(&asset_out),
+        24_000_000,
+        &router_id,
+        &router_accs,
+        &[],
+        &ost,
+        &obl,
+        &dhead,
+        &dmask,
+        &clob_data,
+        &ch_memo,
+    );
+    let b_clob = prover.build_and_prove(
+        sr,
+        asset_in,
+        asset_in,
+        25_000_000,
+        0,
+        ctx_clob,
+        true,
+        [
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: tw,
+                asset_id: asset_in,
+                amount: 100_000_000,
+                blinding: bl,
+                is_dummy: false,
+                merkle_path: path,
+            },
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: Fr::from(0u64),
+                asset_id: asset_in,
+                amount: 0,
+                blinding: Fr::from(1u64),
+                is_dummy: true,
+                merkle_path: MerklePath4Ary::default(),
+            },
+        ],
+        [
+            JoinSplitOutputWitness {
+                stealth_owner: derive_stealth_owner(alice.spend_pk, ch_tw),
+                asset_id: asset_in,
+                amount: 75_000_000,
+                blinding: ch_bl,
+            },
+            JoinSplitOutputWitness::dummy(asset_in, Fr::from(2u64)),
+            JoinSplitOutputWitness::dummy(asset_in, Fr::from(3u64)),
+        ],
+        [0xC6; 32],
+    );
+    let cu_clob = expect_ok(
+        send_v1(
+            &mut svm,
+            &relayer,
+            &[],
+            &[to_svm_ix(&build_exec_via_escrow(
+                program_id,
+                relayer.pubkey(),
+                POOL_ID,
+                VK_ID_DEFAULT,
+                rk,
+                ri,
+                1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                1,
+                false,
+                (mint_in, vault_in, esc0_in, spl_token_id()),
+                (mint_out, vault_out, esc0_out, spl_token_id()),
+                0,
+                None,
+                (None, None, None),
+                &b_clob.proof_192,
+                &b_clob.nf0,
+                &b_clob.nf1,
+                &b_clob.cm0,
+                &b_clob.cm1,
+                &b_clob.cm2,
+                25_000_000,
+                24_000_000,
+                &ost,
+                &obl,
+                &dhead,
+                &dmask,
+                router_id,
+                &clob_data,
+                router_accs,
+                &[],
+                &ch_memo,
+            ))],
+            400_000,
+        ),
+        "Discrete-lot CLOB fill leaving 158 rounding dust MUST succeed via atomic dust sweep",
+    );
+    assert_eq!(token_balance(&svm, &esc0_in), 77, "escrow_in_ata MUST return strictly to pre-CPI baseline");
+    assert_eq!(token_balance(&svm, &vault_in), 75_000_158, "vault_in_ata MUST recover 158 CLOB rounding dust");
+    assert_eq!(token_balance(&svm, &dex_in), 24_999_842, "CLOB received exact lot-filled input");
+    assert_eq!(token_balance(&svm, &vault_out), 24_950_000, "vault_out_ata received full output");
+    assert_eq!(token_balance(&svm, &esc0_out), 0, "escrow_out_ata drained cleanly");
+    println!("  [V1.4.0 CLOB TEST PASSED] Manifest/CLOB 158-unit rounding dust swept atomically ({cu_clob} CU); 0-spend no-op rejected with 6022");
+}

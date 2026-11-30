@@ -75,7 +75,7 @@ const POOL_CASES: readonly PoolCase[] = [
     stageMeta: 'Isolated escrow CPI · ExecViaEscrow (Tag 6)',
     title: 'Swap, lend, and earn yield from private balances in one transaction.',
     detail:
-      'ExecViaEscrow spends a private note through an isolated sharded escrow PDA into any compatible Token A → Token B Solana program call and reshields the exact net output in the same transaction. Plug-and-play multi-aggregator routing via AudrenSwapRouter abstracts Jupiter, DFlow, OKX, Titan, and Bedrock (plus custom adapters) with automatic best-price racing, alongside verified Mainnet txs on JitoSOL, JLP, Kamino Lending (USDC ⇄ cUSDC), and Kamino Prime USDC Yield Vault. Any wallet or client can call Tag 6 directly from the open on-chain IDL (the official SDKs are optional convenience wrappers; the reference web demo currently exposes swaps). Gateway fees settle from input or output tokens (EXEC_FLAG_FEE_ON_OUTPUT); the external DeFi call, its mints, amounts, and output note remain public.',
+      'ExecViaEscrow spends a private note through an isolated sharded escrow PDA into any compatible Token A → Token B Solana program call and reshields the exact net output in the same transaction. Plug-and-play multi-aggregator routing via AudrenSwapRouter abstracts Jupiter, DFlow, OKX, Titan, and Bedrock (plus custom adapters) with automatic best-price racing, alongside verified Mainnet txs on JitoSOL, JLP, Kamino Lending (USDC ⇄ cUSDC), and Kamino Prime USDC Yield Vault. Any wallet or client can call Tag 6 directly from the open on-chain IDL, or try swaps, Kamino Lending, and Kamino Yield Vaults live in the Web Vault (/demo/). Gateway fees settle from input or output tokens (EXEC_FLAG_FEE_ON_OUTPUT); the external DeFi call, its mints, amounts, and output note remain public.',
     steps: [
       {
         phase: 'Escrow out',
@@ -675,9 +675,9 @@ export function LandingExperience() {
                   Live and verified on Mainnet with Kamino Lending (<code>KLend2g3c…</code>):
                   supply shielded USDC in one escrow-signed call (with zero-signer{' '}
                   <code>refreshReserve</code>), hold interest-bearing <code>cUSDC</code> privately,
-                  and redeem back via <code>EXEC_FLAG_FEE_ON_OUTPUT</code>. Any client can call
-                  Tag 6 directly against the on-chain IDL or use the optional SDKs (our web demo UI
-                  currently exposes swaps).
+                  and redeem back via <code>EXEC_FLAG_FEE_ON_OUTPUT</code>. Try it live in the Web
+                  Vault&rsquo;s <code>DeFi / Earn</code> tab, or call Tag 6 directly from the
+                  on-chain IDL or SDKs.
                 </p>
                 <span className={styles.defiFlowTag}>
                   Tag 6 · USDC → Kamino Lending → cUSDC note

@@ -5,6 +5,7 @@ export * from './pda.js';
 export * from './keys.js';
 export * from './layout.js';
 export * from './store.js';
+export * from './wallet-planner.js';
 export * from './scanner.js';
 export * from './swap.js';
 export * from './aggregators.js';

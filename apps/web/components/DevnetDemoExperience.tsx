@@ -816,33 +816,34 @@ export function DevnetDemoExperience() {
         </div>
 
         <header className="demo-header">
-          <h1>Audren Wallet &amp; Sandbox</h1>
-          <p>
-            Connect a Solana wallet on Mainnet or Devnet, or run the free no-wallet Devnet Sandbox
-            right in your browser to encrypt a 72-byte memo (a 106 B on-chain entry), generate a
-            real 192-byte BN254 Groth16 proof in a dedicated Web Worker, broadcast live on Devnet,
-            and verify a Mode 1 selective disclosure receipt.
-          </p>
+          <div className="demo-header-row">
+            <div className="demo-header-copy">
+              <h1>Audren Wallet &amp; Sandbox</h1>
+              <p>
+                Shield SOL, SPL, and Token-2022, run private sends, 5-aggregator swaps, and Kamino DeFi on Mainnet, or test the no-wallet Devnet Sandbox with local 192 B Groth16 proofs.
+              </p>
+            </div>
 
-          <div className="lv-cluster-switch" role="tablist" aria-label="App mode" style={{ marginTop: '1.25rem' }}>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === 'wallet'}
-              className={`lv-cluster-btn ${mode === 'wallet' ? 'is-active' : ''}`}
-              onClick={() => selectMode('wallet')}
-            >
-              <Wallet size={14} /> Connect wallet (Mainnet / Devnet)
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === 'sandbox'}
-              className={`lv-cluster-btn ${mode === 'sandbox' ? 'is-active' : ''}`}
-              onClick={() => selectMode('sandbox')}
-            >
-              <Cpu size={14} /> Free Devnet sandbox (no wallet)
-            </button>
+            <div className="lv-cluster-switch" role="tablist" aria-label="App mode">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === 'wallet'}
+                className={`lv-cluster-btn ${mode === 'wallet' ? 'is-active' : ''}`}
+                onClick={() => selectMode('wallet')}
+              >
+                <Wallet size={14} /> Connect wallet (Mainnet / Devnet)
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === 'sandbox'}
+                className={`lv-cluster-btn ${mode === 'sandbox' ? 'is-active' : ''}`}
+                onClick={() => selectMode('sandbox')}
+              >
+                <Cpu size={14} /> Free Devnet sandbox (no wallet)
+              </button>
+            </div>
           </div>
         </header>
 

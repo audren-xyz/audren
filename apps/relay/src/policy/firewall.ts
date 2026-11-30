@@ -123,6 +123,7 @@ export interface FirewallVerdict {
 
 export const MAX_BATCH_INSTRUCTIONS = 4
 export const MAX_BATCH_OUTPUTS_PER_IX = 2
+const MAX_INTERMEDIATE_ESCROW_SETUP_ATAS = 2
 const MAX_PRE_INSTRUCTIONS = 3
 const MAX_PRE_IX_DATA_BYTES = 512
 const MAX_PRE_IX_DATA_B64_CHARS = 700
@@ -682,6 +683,16 @@ export function validateRelaySubmission(
       transactMeta !== null &&
       transactMeta.assetMode === ASSET_MODE_PUBLIC &&
       !transactMeta.unwrapWsol
+    const writableExecRouterPubkeys = new Set<string>()
+    if (execMeta) {
+      for (let i = execMeta.routerAccountsStartIdx; i < single.decodedAccounts.length; i++) {
+        const acc = single.decodedAccounts[i]!
+        if (acc.isWritable) {
+          writableExecRouterPubkeys.add(base58Encode(acc.pubkey))
+        }
+      }
+    }
+    let intermediateEscrowAtaCount = 0
 
     for (const req of body.setupAtas) {
       if (
@@ -731,6 +742,20 @@ export function validateRelaySubmission(
         execMeta !== null &&
         (req.owner === vaultAuthB58 || req.owner === execMeta.escrowPda) &&
         matchesExecMintAndProg
+      const isIntermediateEscrowAta =
+        execMeta !== null &&
+        req.owner === execMeta.escrowPda &&
+        !matchesExecMintAndProg &&
+        writableExecRouterPubkeys.has(ataB58)
+      if (isIntermediateEscrowAta) {
+        intermediateEscrowAtaCount += 1
+        if (intermediateEscrowAtaCount > MAX_INTERMEDIATE_ESCROW_SETUP_ATAS) {
+          throw new FirewallError(
+            `At most ${MAX_INTERMEDIATE_ESCROW_SETUP_ATAS} intermediate-hop escrow setupAtas are permitted`,
+            400,
+          )
+        }
+      }
       const isWithdrawRecipientAta =
         isTokenWithdraw &&
         ataB58 === transactMeta!.recipientAccount &&
@@ -755,12 +780,13 @@ export function validateRelaySubmission(
 
       if (
         !isAllowedPda &&
+        !isIntermediateEscrowAta &&
         !isWithdrawRecipientAta &&
         !isRelayerWithdrawFeeAta &&
         !isRelayerExecFeeAta
       ) {
         throw new FirewallError(
-          'Relayer setupAtas only allowed for active ExecViaEscrow vault/escrow ATAs, allowlisted relayer fee ATA, or SPL/Token-2022 Withdraw recipient ATA',
+          'Relayer setupAtas only allowed for active ExecViaEscrow vault/escrow ATAs (including writable intermediate-hop escrow ATAs), allowlisted relayer fee ATA, or SPL/Token-2022 Withdraw recipient ATA',
           400,
         )
       }

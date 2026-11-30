@@ -760,6 +760,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_audren_ffi_checksum_func_plan_auto_open_pages(
     ): Int
+    external fun uniffi_audren_ffi_checksum_func_plan_multi_note_spend_ffi(
+    ): Int
     external fun uniffi_audren_ffi_checksum_func_prepare_dynamic_swap_memo(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_protocol_version(
@@ -878,6 +880,8 @@ internal object UniffiLib {
     external fun uniffi_audren_ffi_fn_func_jupiter_cpi_excluded_dexes(uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_plan_auto_open_pages(`programId`: RustBuffer.ByValue,`poolId`: Int,`laneId`: Byte,`nextLeaf`: Long,`nfCount`: Long,`numOutputs`: Byte,`numNfs`: Byte,`existingPages`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_plan_multi_note_spend_ffi(`storeJson`: RustBuffer.ByValue,`mintB58`: RustBuffer.ByValue,`requiredAmount`: Long,`strategy`: RustBuffer.ByValue,`stableLaneCounts`: RustBuffer.ByValue,`maxBatchPairs`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_prepare_dynamic_swap_memo(`recipientViewPk`: RustBuffer.ByValue,`ephSecret`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1143,6 +1147,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_plan_auto_open_pages() and 0xFFFF) != 55313) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_plan_multi_note_spend_ffi() and 0xFFFF) != 32829) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_prepare_dynamic_swap_memo() and 0xFFFF) != 60466) {
@@ -2622,6 +2629,49 @@ public object FfiConverterTypeFfiLaneHeader: FfiConverterRustBuffer<FfiLaneHeade
 
 
 
+data class FfiMergePair (
+    var `first`: FfiNoteCoord
+    , 
+    var `second`: FfiNoteCoord
+    , 
+    var `combinedAmount`: kotlin.ULong
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiMergePair: FfiConverterRustBuffer<FfiMergePair> {
+    override fun read(buf: ByteBuffer): FfiMergePair {
+        return FfiMergePair(
+            FfiConverterTypeFfiNoteCoord.read(buf),
+            FfiConverterTypeFfiNoteCoord.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiMergePair) = (
+            FfiConverterTypeFfiNoteCoord.allocationSize(value.`first`) +
+            FfiConverterTypeFfiNoteCoord.allocationSize(value.`second`) +
+            FfiConverterULong.allocationSize(value.`combinedAmount`)
+    )
+
+    override fun write(value: FfiMergePair, buf: ByteBuffer) {
+            FfiConverterTypeFfiNoteCoord.write(value.`first`, buf)
+            FfiConverterTypeFfiNoteCoord.write(value.`second`, buf)
+            FfiConverterULong.write(value.`combinedAmount`, buf)
+    }
+}
+
+
+
 data class FfiNoteCoord (
     var `laneId`: kotlin.UByte
     , 
@@ -3387,6 +3437,176 @@ public object FfiConverterTypeAudrenFfiError : FfiConverterRustBuffer<AudrenFfiE
 
 
 
+
+enum class FfiNoteSelectionStrategy {
+    
+    PRIVACY_CONSOLIDATE,
+    ECONOMY,
+    LARGEST_FIRST;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiNoteSelectionStrategy: FfiConverterRustBuffer<FfiNoteSelectionStrategy> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiNoteSelectionStrategy.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiNoteSelectionStrategy) = 4UL
+
+    override fun write(value: FfiNoteSelectionStrategy, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+sealed class FfiSpendPlan {
+    
+    data class Ready(
+        val `inputs`: List<xyz.audren.sdk.FfiNoteCoord>, 
+        val `totalInput`: kotlin.ULong, 
+        val `changeAmount`: kotlin.ULong, 
+        val `omitNf1Recommended`: kotlin.Boolean) : FfiSpendPlan()
+        
+    {
+        
+
+        companion object
+    }
+    
+    data class NeedsConsolidation(
+        val `mergePairs`: List<xyz.audren.sdk.FfiMergePair>, 
+        val `roundsNeeded`: kotlin.UInt, 
+        val `maxSingleTxAmount`: kotlin.ULong, 
+        val `totalAvailable`: kotlin.ULong) : FfiSpendPlan()
+        
+    {
+        
+
+        companion object
+    }
+    
+    data class InsufficientBalance(
+        val `totalAvailable`: kotlin.ULong, 
+        val `deficit`: kotlin.ULong) : FfiSpendPlan()
+        
+    {
+        
+
+        companion object
+    }
+    
+
+    
+
+    
+    
+
+
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiSpendPlan : FfiConverterRustBuffer<FfiSpendPlan>{
+    override fun read(buf: ByteBuffer): FfiSpendPlan {
+        return when(buf.getInt()) {
+            1 -> FfiSpendPlan.Ready(
+                FfiConverterSequenceTypeFfiNoteCoord.read(buf),
+                FfiConverterULong.read(buf),
+                FfiConverterULong.read(buf),
+                FfiConverterBoolean.read(buf),
+                )
+            2 -> FfiSpendPlan.NeedsConsolidation(
+                FfiConverterSequenceTypeFfiMergePair.read(buf),
+                FfiConverterUInt.read(buf),
+                FfiConverterULong.read(buf),
+                FfiConverterULong.read(buf),
+                )
+            3 -> FfiSpendPlan.InsufficientBalance(
+                FfiConverterULong.read(buf),
+                FfiConverterULong.read(buf),
+                )
+            else -> throw RuntimeException("invalid enum value, something is very wrong!!")
+        }
+    }
+
+    override fun allocationSize(value: FfiSpendPlan): ULong = when(value) {
+        is FfiSpendPlan.Ready -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterSequenceTypeFfiNoteCoord.allocationSize(value.`inputs`)
+                + FfiConverterULong.allocationSize(value.`totalInput`)
+                + FfiConverterULong.allocationSize(value.`changeAmount`)
+                + FfiConverterBoolean.allocationSize(value.`omitNf1Recommended`)
+            )
+        }
+        is FfiSpendPlan.NeedsConsolidation -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterSequenceTypeFfiMergePair.allocationSize(value.`mergePairs`)
+                + FfiConverterUInt.allocationSize(value.`roundsNeeded`)
+                + FfiConverterULong.allocationSize(value.`maxSingleTxAmount`)
+                + FfiConverterULong.allocationSize(value.`totalAvailable`)
+            )
+        }
+        is FfiSpendPlan.InsufficientBalance -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterULong.allocationSize(value.`totalAvailable`)
+                + FfiConverterULong.allocationSize(value.`deficit`)
+            )
+        }
+    }
+
+    override fun write(value: FfiSpendPlan, buf: ByteBuffer) {
+        when(value) {
+            is FfiSpendPlan.Ready -> {
+                buf.putInt(1)
+                FfiConverterSequenceTypeFfiNoteCoord.write(value.`inputs`, buf)
+                FfiConverterULong.write(value.`totalInput`, buf)
+                FfiConverterULong.write(value.`changeAmount`, buf)
+                FfiConverterBoolean.write(value.`omitNf1Recommended`, buf)
+                Unit
+            }
+            is FfiSpendPlan.NeedsConsolidation -> {
+                buf.putInt(2)
+                FfiConverterSequenceTypeFfiMergePair.write(value.`mergePairs`, buf)
+                FfiConverterUInt.write(value.`roundsNeeded`, buf)
+                FfiConverterULong.write(value.`maxSingleTxAmount`, buf)
+                FfiConverterULong.write(value.`totalAvailable`, buf)
+                Unit
+            }
+            is FfiSpendPlan.InsufficientBalance -> {
+                buf.putInt(3)
+                FfiConverterULong.write(value.`totalAvailable`, buf)
+                FfiConverterULong.write(value.`deficit`, buf)
+                Unit
+            }
+        }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
+    }
+}
+
+
+
+
+
 sealed class FfiUpdatePoolAction {
     
     data class UpdateParams(
@@ -3634,6 +3854,38 @@ public object FfiConverterOptionalTypeFfiDecryptedMemo: FfiConverterRustBuffer<F
 /**
  * @suppress
  */
+public object FfiConverterOptionalSequenceULong: FfiConverterRustBuffer<List<kotlin.ULong>?> {
+    override fun read(buf: ByteBuffer): List<kotlin.ULong>? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterSequenceULong.read(buf)
+    }
+
+    override fun allocationSize(value: List<kotlin.ULong>?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterSequenceULong.allocationSize(value)
+        }
+    }
+
+    override fun write(value: List<kotlin.ULong>?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterSequenceULong.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceULong: FfiConverterRustBuffer<List<kotlin.ULong>> {
     override fun read(buf: ByteBuffer): List<kotlin.ULong> {
         val len = buf.getInt()
@@ -3736,6 +3988,34 @@ public object FfiConverterSequenceTypeFfiAccountMeta: FfiConverterRustBuffer<Lis
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeFfiAccountMeta.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiMergePair: FfiConverterRustBuffer<List<FfiMergePair>> {
+    override fun read(buf: ByteBuffer): List<FfiMergePair> {
+        val len = buf.getInt()
+        return List<FfiMergePair>(len) {
+            FfiConverterTypeFfiMergePair.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiMergePair>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiMergePair.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiMergePair>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiMergePair.write(it, buf)
         }
     }
 }
@@ -4374,6 +4654,23 @@ public object FfiConverterSequenceTypeFfiOpenPageSpec: FfiConverterRustBuffer<Li
         FfiConverterUByte.lower(`numOutputs`),
         FfiConverterUByte.lower(`numNfs`),
         FfiConverterSequenceTypeFfiOpenPageSpec.lower(`existingPages`),_status)
+}
+    )
+    }
+    
+
+    @Throws(AudrenFfiException::class) fun `planMultiNoteSpendFfi`(`storeJson`: kotlin.String, `mintB58`: kotlin.String, `requiredAmount`: kotlin.ULong, `strategy`: FfiNoteSelectionStrategy, `stableLaneCounts`: List<kotlin.ULong>?, `maxBatchPairs`: kotlin.UInt): FfiSpendPlan {
+            return FfiConverterTypeFfiSpendPlan.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_plan_multi_note_spend_ffi(
+    
+        
+        FfiConverterString.lower(`storeJson`),
+        FfiConverterString.lower(`mintB58`),
+        FfiConverterULong.lower(`requiredAmount`),
+        FfiConverterTypeFfiNoteSelectionStrategy.lower(`strategy`),
+        FfiConverterOptionalSequenceULong.lower(`stableLaneCounts`),
+        FfiConverterUInt.lower(`maxBatchPairs`),_status)
 }
     )
     }

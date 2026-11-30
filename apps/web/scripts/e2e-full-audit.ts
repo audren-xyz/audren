@@ -74,7 +74,13 @@ import {
   tryDecryptAndVerifyMemo,
   verifySelectiveDisclosureProof,
 } from '../lib/audren-crypto'
-import { CompactWalletStore, base58Encode } from '@audren-xyz/sdk'
+import {
+  CLASSIC_TOKEN_PROGRAM_ID,
+  CompactWalletStore,
+  base58Encode,
+  deriveAssociatedTokenAddressSync,
+  deriveEscrowPdaSync,
+} from '@audren-xyz/sdk'
 import { AudrenWasmProver, dummyInputWitness, dummyOutputWitness } from '../lib/audren-prover'
 import { AUDREN, getPool0LookupTable } from '../lib/protocol'
 import { compileKitV0Transaction, verifySignedTransactionMessageIntegrity } from '../lib/solana-wallet'
@@ -238,10 +244,10 @@ async function main() {
   )
   if (forgedAmountOk) throw new Error('SelectiveDisclosureProof failed to reject amount > u64::MAX')
 
-  // Verify v1.3.0 register, canonical rootsPda, GlobalRootHistory decoder + selector,
+  // Verify v1.4.0 register, canonical rootsPda, GlobalRootHistory decoder + selector,
   // frozen Pool #0 ALTs (73 entries each), prover-worker.js, tight CU limits, & v0 ALT compression <= 1,232 B
-  if (AUDREN.version !== '1.3.0' || AUDREN.releaseTag !== 'v1.3.0') {
-    throw new Error(`Expected AUDREN version 1.3.0 / v1.3.0, got ${AUDREN.version} / ${AUDREN.releaseTag}`)
+  if (AUDREN.version !== '1.4.0' || AUDREN.releaseTag !== 'v1.4.0') {
+    throw new Error(`Expected AUDREN version 1.4.0 / v1.4.0, got ${AUDREN.version} / ${AUDREN.releaseTag}`)
   }
   const derivedRoots = deriveRootsPdaSync(0, AUDREN_PROGRAM_ID)
   if (derivedRoots.address !== AUDREN.rootsPda || derivedRoots.bump !== 254) {
@@ -800,6 +806,7 @@ async function main() {
   const escrowOut = deriveAta(escrow0, usdcMint, splTokenProg).address
   const swapEnv = {
     ...dummyEnv,
+    MAINNET_RPC_URL: 'https://mock-rpc.example.com',
     JUPITER_API_KEY: 'test-jup-key',
     DFLOW_API_KEY: 'test-dflow-key',
     OKX_API_KEY: 'test-okx-key',
@@ -853,6 +860,13 @@ async function main() {
     }
     if (u.startsWith('https://bedrock.example.com/quote')) {
       throw new Error('upstream fetch failed at https://secret-bedrock.example.com/key=123')
+    }
+    if (u === swapEnv.MAINNET_RPC_URL) {
+      return Response.json({
+        jsonrpc: '2.0',
+        id: 1,
+        result: { value: [null, null, null, null, null, null] },
+      })
     }
     throw new Error(`Unexpected fetch during /api/swap test: ${u}`)
   }) as typeof fetch
@@ -927,6 +941,71 @@ async function main() {
     const builtIxJson = (await buildIxRes.json()) as { provider: string; swapInstruction: { programId: string } }
     if (builtIxJson.provider !== 'okx' || builtIxJson.swapInstruction.programId !== auditedRouters[4]) {
       throw new Error(`Unexpected /api/swap/instructions payload: ${JSON.stringify(builtIxJson)}`)
+    }
+
+    // Verify 2-hop multi-hop intermediate escrow ATA discovery (USDC -> WSOL -> JLP on shard #11)
+    const jlpMint = '27G8MtK7VtTcCHkpASjSDdkWWYfoqT6ggEuKidVJidD4'
+    const shard11Escrow = deriveEscrowPdaSync(0, 11, AUDREN_PROGRAM_ID).address
+    const shard11WsolAta = deriveAssociatedTokenAddressSync(
+      shard11Escrow,
+      wsolMint,
+      CLASSIC_TOKEN_PROGRAM_ID,
+    ).address
+    const dflowSwapRes = await webWorker.fetch(
+      new Request('https://audren.xyz/api/swap/instructions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: 'https://audren.xyz', 'sec-fetch-site': 'same-origin' },
+        body: JSON.stringify({
+          cluster: 'mainnet',
+          provider: 'okx',
+          quoteResponse: {
+            escrowPubkey: shard11Escrow,
+            routerResult: {
+              toTokenAmount: '150000',
+              dexRouterList: [
+                {
+                  fromToken: { tokenContractAddress: usdcMint },
+                  toToken: { tokenContractAddress: wsolMint },
+                  dexProtocol: { dexName: 'Raydium', percent: '100' },
+                },
+                {
+                  fromToken: { tokenContractAddress: wsolMint },
+                  toToken: { tokenContractAddress: jlpMint },
+                  dexProtocol: { dexName: 'Orca', percent: '100' },
+                },
+              ],
+            },
+            instructionLists: [
+              {
+                programId: auditedRouters[4],
+                accounts: [
+                  { pubkey: shard11Escrow, isSigner: true, isWritable: true },
+                  { pubkey: shard11WsolAta, isSigner: false, isWritable: true },
+                ],
+                data: 'AQID',
+              },
+            ],
+            addressLookupTableAccount: [],
+          },
+          poolId: 0,
+          shardId: 11,
+          inputMint: usdcMint,
+          outputMint: jlpMint,
+        }),
+      }),
+      swapEnv,
+    )
+    if (dflowSwapRes.status !== 200) {
+      throw new Error(`2-hop /api/swap/instructions expected 200, got ${dflowSwapRes.status}: ${await dflowSwapRes.text()}`)
+    }
+    const twoHopJson = (await dflowSwapRes.json()) as {
+      missingAtas?: Array<{ ata: string; owner: string; mint: string; tokenProgram: string }>
+    }
+    const hasIntermediateWsolAta = (twoHopJson.missingAtas ?? []).some(
+      (a) => a.ata === shard11WsolAta && a.owner === shard11Escrow && a.mint === wsolMint,
+    )
+    if (!hasIntermediateWsolAta) {
+      throw new Error(`Expected 2-hop /api/swap/instructions to emit intermediate escrow WSOL ATA in missingAtas, got ${JSON.stringify(twoHopJson.missingAtas)}`)
     }
   } finally {
     globalThis.fetch = origSwapFetch
@@ -1328,8 +1407,8 @@ async function main() {
       feePayer: testFeePayer,
       recentBlockhash: '11111111111111111111111111111111',
       lastValidBlockHeight: 1n,
-      instructions: [testDepIx, lighthouseIx],
-      computeUnitLimit: CU_LIMIT_DEPOSIT + 25_000,
+      instructions: [...Array.from({ length: 10 }, () => lighthouseIx), testDepIx, lighthouseIx, lighthouseIx],
+      computeUnitLimit: CU_LIMIT_DEPOSIT + 40_000,
       priorityMicroLamportsPerCu: 250_000n,
       lookupTables: getPool0LookupTable('mainnet'),
     })
@@ -1443,8 +1522,132 @@ async function main() {
     }
   }
 
+  // Kamino Lending & Yield Vault ExecViaEscrow plan + /api/defi/kamino-quote + /api/rpc/send KLend refreshReserve guard
+  {
+    const {
+      KLEND_PROGRAM_ID,
+      KVAULT_PROGRAM_ID,
+      USDC_MAINNET_MINT,
+      KLEND_CUSDC_MINT,
+      KVAULT_PRIME_USDC_SHARES_MINT,
+      DISC_KLEND_REFRESH_RESERVE,
+      buildKaminoExecPlan,
+    } = await import('../lib/kamino-defi')
+    const escrow0 = deriveEscrow(0, 0).address
+    const pSupply = buildKaminoExecPlan({ action: 'klend_supply', escrowPda: escrow0, amountIn: 1_000_000n })
+    if (
+      pSupply.routerProg !== KLEND_PROGRAM_ID ||
+      pSupply.inMint !== USDC_MAINNET_MINT ||
+      pSupply.outMint !== KLEND_CUSDC_MINT ||
+      pSupply.routerAccounts.length !== 12 ||
+      pSupply.preInstructions.length !== 1 ||
+      pSupply.preInstructions[0]!.accounts.some((a) => a.isSigner) ||
+      pSupply.feeOnOutput !== false
+    ) {
+      throw new Error('Unexpected klend_supply plan layout')
+    }
+    const pRedeem = buildKaminoExecPlan({ action: 'klend_redeem', escrowPda: escrow0, amountIn: 800_000n })
+    if (pRedeem.routerAccounts.length !== 12 || pRedeem.feeOnOutput !== true || pRedeem.preInstructions.length !== 1) {
+      throw new Error('Unexpected klend_redeem plan layout')
+    }
+    const pVDep = buildKaminoExecPlan({ action: 'kvault_deposit', escrowPda: escrow0, amountIn: 1_000_000n })
+    if (
+      pVDep.routerProg !== KVAULT_PROGRAM_ID ||
+      pVDep.outMint !== KVAULT_PRIME_USDC_SHARES_MINT ||
+      pVDep.routerAccounts.length !== 15 ||
+      pVDep.preInstructions.length !== 0
+    ) {
+      throw new Error('Unexpected kvault_deposit plan layout')
+    }
+    const pVWAvail = buildKaminoExecPlan({
+      action: 'kvault_withdraw',
+      escrowPda: escrow0,
+      amountIn: 900_000n,
+      useDisinvestWithdraw: false,
+    })
+    const pVWDisinv = buildKaminoExecPlan({
+      action: 'kvault_withdraw',
+      escrowPda: escrow0,
+      amountIn: 900_000n,
+      useDisinvestWithdraw: true,
+    })
+    if (
+      pVWAvail.routerAccounts.length !== 16 ||
+      pVWAvail.preInstructions.length !== 0 ||
+      pVWAvail.feeOnOutput !== true ||
+      pVWDisinv.routerAccounts.length !== 27 ||
+      pVWDisinv.preInstructions.length !== 1 ||
+      pVWDisinv.feeOnOutput !== true
+    ) {
+      throw new Error('Unexpected kvault_withdraw plan layout')
+    }
+
+    // Worker /api/defi/kamino-quote must reject bad actions/amounts cleanly with 400
+    const badKaminoRes = await webWorker.fetch(
+      new Request('https://audren.xyz/api/defi/kamino-quote?action=bogus&amount=1000000', { method: 'GET' }),
+      dummyEnv,
+    )
+    if (badKaminoRes.status !== 400) {
+      throw new Error(`Expected 400 for bogus kamino-quote action, got ${badKaminoRes.status}`)
+    }
+    const zeroKaminoRes = await webWorker.fetch(
+      new Request('https://audren.xyz/api/defi/kamino-quote?action=klend_supply&amount=0', { method: 'GET' }),
+      dummyEnv,
+    )
+    if (zeroKaminoRes.status !== 400) {
+      throw new Error(`Expected 400 for zero kamino-quote amount, got ${zeroKaminoRes.status}`)
+    }
+
+    // Worker /api/rpc/send must reject a non-refreshReserve KLend instruction
+    const badKlendWire = compileKitV0Transaction({
+      feePayer: keys.spendPk ? deriveEscrow(0, 1).address : escrow0,
+      recentBlockhash: '11111111111111111111111111111111',
+      lastValidBlockHeight: 1n,
+      instructions: [
+        {
+          programId: base58Decode(KLEND_PROGRAM_ID),
+          accounts: pSupply.preInstructions[0]!.accounts.map((a) => ({
+            pubkey: base58Decode(a.pubkey),
+            isSigner: a.isSigner,
+            isWritable: a.isWritable,
+          })),
+          data: Uint8Array.from([0xff, ...DISC_KLEND_REFRESH_RESERVE.slice(1)]),
+        },
+        {
+          programId: base58Decode(AUDREN_PROGRAM_ID),
+          accounts: [],
+          data: Uint8Array.from([3, 0, 0, 0, 0]),
+        },
+      ],
+      computeUnitLimit: 300_000,
+      lookupTables: getPool0LookupTable('mainnet'),
+    })
+    const badKlendRes = await webWorker.fetch(
+      new Request('https://audren.xyz/api/rpc/send', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: 'https://audren.xyz',
+          'sec-fetch-site': 'same-origin',
+        },
+        body: JSON.stringify({
+          cluster: 'mainnet',
+          transactionB64: Buffer.from(badKlendWire).toString('base64'),
+        }),
+      }),
+      dummyEnv,
+    )
+    if (badKlendRes.status !== 403 && badKlendRes.status !== 400) {
+      throw new Error(`Expected 403/400 for non-refreshReserve KLend ix on /api/rpc/send, got ${badKlendRes.status}`)
+    }
+    const badKlendText = await badKlendRes.text()
+    if (!/refreshReserve|allowlist|not permitted/i.test(badKlendText)) {
+      throw new Error(`Expected KLend refreshReserve rejection detail, got ${badKlendText}`)
+    }
+  }
+
   console.log(
-    `Audren v1.3.0 full crypto + GlobalRootHistory + Bech32m + Pool #0 ALT (${v0Wire.byteLength} B v0) + Worker CSRF/headers/OpenPage23/Layer1-Screening/Lighthouse/5-Aggregator-Router + VaultStorage-nkV2 + WASM prover audit PASSED (192 B Groth16 in ${ms} ms)`,
+    `Audren v1.4.0 full crypto + GlobalRootHistory + Bech32m + Pool #0 ALT (${v0Wire.byteLength} B v0) + Worker CSRF/headers/OpenPage23/Layer1-Screening/Lighthouse/Kamino-DeFi/5-Aggregator-Router + VaultStorage-nkV2 + WASM prover audit PASSED (192 B Groth16 in ${ms} ms)`,
   )
 }
 
