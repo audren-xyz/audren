@@ -681,11 +681,15 @@ def main() -> None:
         "assets/brand/audren-wordmark-light.svg",
         "assets/brand/audren-wordmark-dark.svg",
         "apps/web/public/og-image.png",
+        "apps/web/public/logo.png",
     ):
         assert (ROOT / req_file).is_file(), f"Missing required brand/community file: {req_file}"
     assert (ROOT / "apps/web/public/og-image.png").read_bytes() == (
         ROOT / "assets/brand/audren-social-preview.png"
     ).read_bytes(), "apps/web/public/og-image.png drifted from assets/brand/audren-social-preview.png"
+    assert (ROOT / "apps/web/public/logo.png").read_bytes() == (
+        ROOT / "assets/brand/audren-logo.png"
+    ).read_bytes(), "apps/web/public/logo.png drifted from assets/brand/audren-logo.png"
     readme_txt = (ROOT / "README.md").read_text(encoding="utf-8")
     assert f"releases/tag/v{prog_version}" in readme_txt, (
         f"README.md release badge must reference releases/tag/v{prog_version}"

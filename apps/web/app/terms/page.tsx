@@ -4,31 +4,55 @@ import { ArrowLeft, ArrowRight, ArrowUpRight } from 'lucide-react'
 import { SiteHeader } from '@/components/SiteHeader'
 import { SiteFooter } from '@/components/SiteFooter'
 import { AUDREN, explorerAddress, solscanAddress } from '@/lib/protocol'
+import { breadcrumbList, jsonLdScript, pageAlternates } from '@/lib/seo'
 import styles from '@/components/SubpageShell.module.css'
 
 export const metadata: Metadata = {
-  title: 'Protocol Terms',
-  description: 'Open-source cryptographic software notice for audren.xyz.',
-  alternates: { canonical: 'https://audren.xyz/terms/' },
+  title: 'Protocol Terms, Security & Mainnet Verification',
+  description:
+    'Apache-2.0 non-custodial terms, pre-audit & authority disclosures, OtterSec Verified Build hash, and Mainnet PDA register for AUDRBK6k...VSv3 on Solana.',
+  alternates: pageAlternates('https://audren.xyz/terms/'),
   openGraph: {
-    title: 'Protocol Terms · Audren',
-    description: 'Open-source cryptographic software notice for audren.xyz.',
+    title: 'Protocol Terms, Security & Mainnet Verification · Audren',
+    description:
+      'Apache-2.0 non-custodial software notice, pre-audit and ceremony disclosures, and Mainnet verified-build register for Audren on Solana.',
     url: 'https://audren.xyz/terms/',
     siteName: 'Audren',
     type: 'website',
-    images: [{ url: '/og-image.png', width: 1280, height: 640, alt: 'Audren Protocol Terms' }],
+    images: [{ url: '/og-image.png', width: 1280, height: 640, alt: 'Audren Protocol Terms & Verification Register' }],
   },
   twitter: {
     card: 'summary_large_image',
-    title: 'Protocol Terms · Audren',
-    description: 'Open-source cryptographic software notice for audren.xyz.',
+    title: 'Protocol Terms, Security & Mainnet Verification · Audren',
+    description:
+      'Apache-2.0 terms, pre-audit disclosures, OtterSec verified build hash, and Mainnet PDA verification table for Audren.',
     images: ['/og-image.png'],
   },
 }
 
+const TERMS_JSON_LD = jsonLdScript({
+  '@context': 'https://schema.org',
+  '@graph': [
+    breadcrumbList([
+      { name: 'Audren', url: 'https://audren.xyz/' },
+      { name: 'Protocol Terms & Verification', url: 'https://audren.xyz/terms/' },
+    ]),
+    {
+      '@type': 'WebPage',
+      name: 'Audren Protocol Terms, Security Disclosures & Mainnet Verification Register',
+      url: 'https://audren.xyz/terms/',
+      publisher: { '@id': 'https://audren.xyz/#organization' },
+    },
+  ],
+})
+
 export default function TermsPage() {
   return (
     <div className={`page-shell ${styles.page}`}>
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{ __html: TERMS_JSON_LD }}
+      />
       <SiteHeader current="terms" />
 
       <main>

@@ -1,29 +1,80 @@
 import type { Metadata } from 'next'
 import { GatewaysExperience } from '@/components/GatewaysExperience'
+import { breadcrumbList, jsonLdScript, pageAlternates } from '@/lib/seo'
 
 export const metadata: Metadata = {
-  title: 'Operate an Audren Gateway',
+  title: 'Deploy a Solana Privacy Gateway on Cloudflare Workers',
   description:
-    'Deploy your own non-opinionated Audren Gateway in Cloudflare Workers, Rust, Go, or Node. Pick your own compliance rules, fee schedule, and landing RPC, or transact without any gateway.',
-  alternates: { canonical: 'https://audren.xyz/gateways/' },
+    'Deploy a non-opinionated Audren Gateway v1 fee-payer on Cloudflare Workers, Rust, Go, or Node with 4 fee models, OFAC/GeoIP/JWT hooks, and 24-check CLI.',
+  alternates: pageAlternates('https://audren.xyz/gateways/'),
   openGraph: {
-    title: 'Operate an Audren Gateway · Audren',
+    title: 'Deploy a Solana Privacy Gateway on Cloudflare Workers · Audren',
     description:
-      'Deploy your own Audren Gateway with composable compliance hooks, native on-chain or off-chain fee models, and zero background protocol cranks.',
+      'Operate a custom Audren Gateway v1 with composable compliance hooks, 4 commercial fee models, zero swap API keys, and zero background protocol cranks.',
     url: 'https://audren.xyz/gateways/',
     siteName: 'Audren',
     type: 'website',
-    images: [{ url: '/og-image.png', width: 1280, height: 640, alt: 'Operate an Audren Gateway' }],
+    images: [{ url: '/og-image.png', width: 1280, height: 640, alt: 'Deploy a Solana Privacy Gateway' }],
   },
   twitter: {
     card: 'summary_large_image',
-    title: 'Operate an Audren Gateway · Audren',
+    title: 'Deploy a Solana Privacy Gateway on Cloudflare Workers · Audren',
     description:
       'Configure your own Audren Gateway policy, deploy to Cloudflare Workers in a few clicks, and verify with the 24-check conformance CLI.',
     images: ['/og-image.png'],
   },
 }
 
+const GATEWAYS_JSON_LD = jsonLdScript({
+  '@context': 'https://schema.org',
+  '@graph': [
+    breadcrumbList([
+      { name: 'Audren', url: 'https://audren.xyz/' },
+      { name: 'Audren Gateways', url: 'https://audren.xyz/gateways/' },
+    ]),
+    {
+      '@type': 'HowTo',
+      name: 'Deploy an Audren Gateway v1 Fee-Payer on Cloudflare Workers',
+      description:
+        'Deploy a standalone audren-gateway/v1 fee-payer with optional GeoIP, JWKS JWT auth, Ed25519-signed OFAC screening, and 4 commercial fee models.',
+      step: [
+        {
+          '@type': 'HowToStep',
+          position: 1,
+          name: 'Configure policy and fee model',
+          text: 'Clone audren-xyz/gateway or generate wrangler.prod.jsonc in the visual policy builder choosing free, onchain, offchain, or hybrid billing plus optional GeoIP, JWT, and signed R2 screening hooks.',
+        },
+        {
+          '@type': 'HowToStep',
+          position: 2,
+          name: 'Provision optional R2 screening snapshot and deploy Worker',
+          text: 'If enabling signed OFAC screening, create the R2 bucket and upload screening/ofac-solana.json first, then run wrangler deploy --config wrangler.prod.jsonc.',
+        },
+        {
+          '@type': 'HowToStep',
+          position: 3,
+          name: 'Fund dedicated hot fee-payer and attach Worker secrets',
+          text: 'Generate a dedicated Solana keypair, fund ~0.25 SOL (above the 0.02 SOL LOW_BALANCE cutoff), and attach RPC_URL and RELAYER_SECRETS_JSON via wrangler secret put.',
+        },
+        {
+          '@type': 'HowToStep',
+          position: 4,
+          name: 'Verify 24/24 audren-gateway/v1 conformance',
+          text: 'Run npx @audren-xyz/gateway-conformance against your live Gateway URL to verify all 15 Core Firewall invariants and HTTP endpoints.',
+        },
+      ],
+    },
+  ],
+})
+
 export default function GatewaysPage() {
-  return <GatewaysExperience />
+  return (
+    <>
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{ __html: GATEWAYS_JSON_LD }}
+      />
+      <GatewaysExperience />
+    </>
+  )
 }

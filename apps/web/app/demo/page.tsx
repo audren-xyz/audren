@@ -1,29 +1,63 @@
 import type { Metadata } from 'next'
 import { DevnetDemoExperience } from '@/components/DevnetDemoExperience'
+import { AUDREN } from '@/lib/protocol'
+import { breadcrumbList, jsonLdScript, pageAlternates } from '@/lib/seo'
 
 export const metadata: Metadata = {
-  title: 'Wallet App & Devnet Sandbox',
+  title: 'Private Solana Wallet & Free Devnet Sandbox (WASM)',
   description:
-    'Connect a Solana wallet on Mainnet (default) or switch to Devnet, or run the free Devnet sandbox without installing a wallet: deposit, send privately, run shielded 5-aggregator DeFi swaps, fund DeFi sessions, and verify Mode 1 selective receipts.',
-  alternates: { canonical: 'https://audren.xyz/demo/' },
+    'Shield SOL, SPL, and Token-2022, send privately, run 5-aggregator shielded DeFi swaps, or test the free no-wallet Devnet Sandbox with local WASM proofs.',
+  alternates: pageAlternates('https://audren.xyz/demo/'),
   openGraph: {
-    title: 'Wallet App & Devnet Sandbox · Audren',
+    title: 'Private Solana Wallet & Free Devnet Sandbox (WASM) · Audren',
     description:
-      'Connect a Solana wallet on Mainnet or Devnet, or run the free no-wallet Devnet sandbox with local browser Groth16 proofs.',
+      'Connect a Solana wallet on Mainnet or Devnet, or run the free no-wallet Devnet Sandbox with local browser BN254 Groth16 proofs.',
     url: 'https://audren.xyz/demo/',
     siteName: 'Audren',
     type: 'website',
-    images: [{ url: '/og-image.png', width: 1280, height: 640, alt: 'Audren Wallet App & Devnet Sandbox' }],
+    images: [{ url: '/og-image.png', width: 1280, height: 640, alt: 'Audren Private Solana Wallet & Devnet Sandbox' }],
   },
   twitter: {
     card: 'summary_large_image',
-    title: 'Wallet App & Devnet Sandbox · Audren',
+    title: 'Private Solana Wallet & Free Devnet Sandbox (WASM) · Audren',
     description:
-      'Connect a Solana wallet on Mainnet or Devnet, or run the free no-wallet Devnet sandbox with local browser Groth16 proofs.',
+      'Shield SOL/SPL/Token-2022 on Mainnet or try the free no-wallet Devnet Sandbox with local browser Groth16 proofs.',
     images: ['/og-image.png'],
   },
 }
 
+const DEMO_JSON_LD = jsonLdScript({
+  '@context': 'https://schema.org',
+  '@graph': [
+    breadcrumbList([
+      { name: 'Audren', url: 'https://audren.xyz/' },
+      { name: 'Wallet App & Devnet Sandbox', url: 'https://audren.xyz/demo/' },
+    ]),
+    {
+      '@type': 'WebApplication',
+      name: 'Audren Private Solana Wallet & Devnet Sandbox',
+      url: 'https://audren.xyz/demo/',
+      applicationCategory: 'FinanceApplication',
+      browserRequirements: 'Modern browser with WebAssembly and WebCrypto',
+      softwareVersion: AUDREN.version,
+      offers: {
+        '@type': 'Offer',
+        price: '0',
+        priceCurrency: 'USD',
+      },
+      publisher: { '@id': 'https://audren.xyz/#organization' },
+    },
+  ],
+})
+
 export default function DemoPage() {
-  return <DevnetDemoExperience />
+  return (
+    <>
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{ __html: DEMO_JSON_LD }}
+      />
+      <DevnetDemoExperience />
+    </>
+  )
 }

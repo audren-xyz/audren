@@ -1,43 +1,52 @@
 import type { Metadata } from 'next'
 import { FaqExperience } from '@/components/FaqExperience'
 import { FAQS } from '@/lib/faq-data'
+import { breadcrumbList, jsonLdScript, pageAlternates } from '@/lib/seo'
 
 export const metadata: Metadata = {
-  title: 'FAQ',
+  title: 'Solana Privacy FAQ: Pools, DeFi CPIs, Fees & Audits',
   description:
-    'Technical and institutional questions about Audren multi-asset shielded pools, protocol-agnostic ExecViaEscrow DeFi CPIs, deterministic DeFi sessions, Solana Transaction v1 (4,096 B) single-tx execution, standard RPC scanning, and auditability.',
-  alternates: { canonical: 'https://audren.xyz/faq/' },
+    'Direct technical answers on Solana shielded pool anonymity sets, zero-indexer RPC sync, ExecViaEscrow DeFi CPIs, SysvarRent costs, viewing keys, and audits.',
+  alternates: pageAlternates('https://audren.xyz/faq/'),
   openGraph: {
-    title: 'FAQ · Audren',
+    title: 'Solana Privacy FAQ: Pools, DeFi CPIs, Fees & Audits · Audren',
     description:
-      'Technical and institutional questions about Audren multi-asset shielded pools, ExecViaEscrow DeFi CPIs, RPC scanning, and auditability.',
+      'Technical and institutional answers on Audren shielded pools, ExecViaEscrow DeFi CPIs, zero-indexer RPC scanning, selective disclosure, and audit status.',
     url: 'https://audren.xyz/faq/',
     siteName: 'Audren',
     type: 'website',
-    images: [{ url: '/og-image.png', width: 1280, height: 640, alt: 'Audren FAQ' }],
+    images: [{ url: '/og-image.png', width: 1280, height: 640, alt: 'Audren Solana Privacy FAQ' }],
   },
   twitter: {
     card: 'summary_large_image',
-    title: 'FAQ · Audren',
+    title: 'Solana Privacy FAQ: Pools, DeFi CPIs, Fees & Audits · Audren',
     description:
-      'Technical and institutional questions about Audren multi-asset shielded pools, ExecViaEscrow DeFi CPIs, RPC scanning, and auditability.',
+      'Direct technical answers on Audren shielded pools, ExecViaEscrow DeFi CPIs, RPC scanning, viewing keys, and pre-audit disclosures.',
     images: ['/og-image.png'],
   },
 }
 
-const FAQ_JSON_LD = JSON.stringify({
+const FAQ_JSON_LD = jsonLdScript({
   '@context': 'https://schema.org',
-  '@type': 'FAQPage',
-  url: 'https://audren.xyz/faq/',
-  mainEntity: FAQS.map((item) => ({
-    '@type': 'Question',
-    name: item.q,
-    acceptedAnswer: {
-      '@type': 'Answer',
-      text: item.a,
+  '@graph': [
+    breadcrumbList([
+      { name: 'Audren', url: 'https://audren.xyz/' },
+      { name: 'FAQ', url: 'https://audren.xyz/faq/' },
+    ]),
+    {
+      '@type': 'FAQPage',
+      url: 'https://audren.xyz/faq/',
+      mainEntity: FAQS.map((item) => ({
+        '@type': 'Question',
+        name: item.q,
+        acceptedAnswer: {
+          '@type': 'Answer',
+          text: item.a,
+        },
+      })),
     },
-  })),
-}).replace(/</g, '\\u003c')
+  ],
+})
 
 export default function FaqPage() {
   return (

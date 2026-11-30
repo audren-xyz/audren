@@ -1,29 +1,62 @@
 import type { Metadata } from 'next'
 import { ArchitectureExperience } from '@/components/ArchitectureExperience'
+import { breadcrumbList, jsonLdScript, pageAlternates } from '@/lib/seo'
 
 export const metadata: Metadata = {
-  title: 'Protocol Specification',
+  title: 'Solana MASP Specification: BN254 Groth16 & sBPFv3',
   description:
-    'Formal binary layout, BN254 Groth16 4-ary Depth-20 global MASP equations, Solana Transaction v1 (4,096 B) single-tx execution, inline GlobalRootHistory, 16-lane global MASP capacity and read-only full-exit scaling, and security invariants for Audren on Solana.',
-  alternates: { canonical: 'https://audren.xyz/architecture/' },
+    'Formal Audren v1.3.0 specification: 4-ary Depth-20 MASP, 17,861-R1CS BN254 Groth16 circuit, inline GlobalRootHistory, 9 instruction tags, and CU limits.',
+  alternates: pageAlternates('https://audren.xyz/architecture/'),
   openGraph: {
-    title: 'Protocol Specification · Audren',
+    title: 'Solana MASP Specification: BN254 Groth16 & sBPFv3 · Audren',
     description:
-      'Formal binary layout, BN254 Groth16 4-ary Depth-20 global MASP, inline GlobalRootHistory, and security invariants for Audren on Solana.',
+      'Formal binary layouts, 4-ary Depth-20 MASP equations, inline GlobalRootHistory, Transaction v1 execution, measured CU benchmarks, and security invariants.',
     url: 'https://audren.xyz/architecture/',
     siteName: 'Audren',
-    type: 'website',
-    images: [{ url: '/og-image.png', width: 1280, height: 640, alt: 'Audren Protocol Specification' }],
+    type: 'article',
+    images: [{ url: '/og-image.png', width: 1280, height: 640, alt: 'Audren Solana MASP Protocol Specification' }],
   },
   twitter: {
     card: 'summary_large_image',
-    title: 'Protocol Specification · Audren',
+    title: 'Solana MASP Specification: BN254 Groth16 & sBPFv3 · Audren',
     description:
-      'Formal binary layout, BN254 Groth16 4-ary Depth-20 global MASP, inline GlobalRootHistory, and security invariants for Audren on Solana.',
+      'Formal binary layout, 17,861-R1CS BN254 Groth16 circuit, inline GlobalRootHistory, 9 instruction tags, and security invariants on Solana.',
     images: ['/og-image.png'],
   },
 }
 
+const ARCHITECTURE_JSON_LD = jsonLdScript({
+  '@context': 'https://schema.org',
+  '@graph': [
+    breadcrumbList([
+      { name: 'Audren', url: 'https://audren.xyz/' },
+      { name: 'Protocol Specification', url: 'https://audren.xyz/architecture/' },
+    ]),
+    {
+      '@type': 'TechArticle',
+      headline: 'Audren v1.3.0 Solana Multi-Asset Shielded Pool (MASP) Specification',
+      url: 'https://audren.xyz/architecture/',
+      author: { '@id': 'https://audren.xyz/#organization' },
+      publisher: { '@id': 'https://audren.xyz/#organization' },
+      about: [
+        'BN254 Groth16',
+        'Solana sBPFv3 Pinocchio program',
+        '4-ary Depth-20 Merkle tree',
+        'GlobalRootHistory',
+        'ExecViaEscrow DeFi CPI',
+      ],
+    },
+  ],
+})
+
 export default function ArchitecturePage() {
-  return <ArchitectureExperience />
+  return (
+    <>
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{ __html: ARCHITECTURE_JSON_LD }}
+      />
+      <ArchitectureExperience />
+    </>
+  )
 }

@@ -4,34 +4,81 @@ import { ArrowLeft } from 'lucide-react'
 import { SiteHeader } from '@/components/SiteHeader'
 import { SiteFooter } from '@/components/SiteFooter'
 import { HowAudrenWorksVisual } from '@/components/HowAudrenWorksVisual'
+import { breadcrumbList, jsonLdScript, pageAlternates } from '@/lib/seo'
 import styles from '@/components/SubpageShell.module.css'
 
 export const metadata: Metadata = {
-  title: 'How Audren works',
+  title: 'How Solana Shielded Transfers & Stealth Addresses Work',
   description:
-    'Follow existing assets, private ownership records, local proofs and public settlement through Audren.',
-  alternates: { canonical: 'https://audren.xyz/how-it-works/' },
+    'See how reusable aud1... stealth addresses, local BN254 Groth16 proofs, zero-indexer RPC sync, and ExecViaEscrow DeFi CPIs work in one Solana MASP.',
+  alternates: pageAlternates('https://audren.xyz/how-it-works/'),
   openGraph: {
-    title: 'How Audren works · Audren',
+    title: 'How Solana Shielded Transfers & Stealth Addresses Work · Audren',
     description:
-      'Follow existing assets, private ownership records, local proofs and public settlement through Audren.',
+      'Step through reusable aud1... stealth addresses, local BN254 Groth16 proofs, zero-indexer RPC sync, and atomic shielded DeFi settlement on Solana.',
     url: 'https://audren.xyz/how-it-works/',
     siteName: 'Audren',
-    type: 'website',
-    images: [{ url: '/og-image.png', width: 1280, height: 640, alt: 'How Audren works' }],
+    type: 'article',
+    images: [{ url: '/og-image.png', width: 1280, height: 640, alt: 'How Audren Solana Shielded Transfers Work' }],
   },
   twitter: {
     card: 'summary_large_image',
-    title: 'How Audren works · Audren',
+    title: 'How Solana Shielded Transfers & Stealth Addresses Work · Audren',
     description:
-      'Follow existing assets, private ownership records, local proofs and public settlement through Audren.',
+      'Follow existing Solana assets through reusable aud1... stealth addresses, local Groth16 proofs, and atomic shielded DeFi settlement.',
     images: ['/og-image.png'],
   },
 }
 
+const HOW_IT_WORKS_JSON_LD = jsonLdScript({
+  '@context': 'https://schema.org',
+  '@graph': [
+    breadcrumbList([
+      { name: 'Audren', url: 'https://audren.xyz/' },
+      { name: 'How It Works', url: 'https://audren.xyz/how-it-works/' },
+    ]),
+    {
+      '@type': 'HowTo',
+      name: 'How Private Transfers and Shielded DeFi Work on Solana with Audren',
+      description:
+        'Four-stage lifecycle of a shielded note in Audren: deposit existing SOL/SPL/Token-2022 assets, transfer privately to reusable aud1... stealth addresses, execute atomic DeFi CPIs via ExecViaEscrow, and withdraw or prove receipts.',
+      step: [
+        {
+          '@type': 'HowToStep',
+          position: 1,
+          name: 'Deposit existing SOL, SPL, or Token-2022 assets',
+          text: 'Deposit native SOL (wrapped atomically as WSOL), classic SPL, or transferable Token-2022 tokens into the shared vault via Tag 3 Deposit with zero ZK proof and instant inline GlobalRootHistory update.',
+        },
+        {
+          '@type': 'HowToStep',
+          position: 2,
+          name: 'Send privately to a reusable aud1... stealth address',
+          text: 'Generate a local 192 B BN254 Groth16 proof in WASM or native FFI to spend prior notes and create encrypted 106 B memos hiding spent note, recipient, asset, and amount.',
+        },
+        {
+          '@type': 'HowToStep',
+          position: 3,
+          name: 'Run single-transaction shielded DeFi via ExecViaEscrow',
+          text: 'Route SPL or Token-2022 liquidity through unmodified Solana routers (Jupiter, DFlow, OKX, Titan, Bedrock, Kamino) inside one Transaction v1 and reshield the measured net output.',
+        },
+        {
+          '@type': 'HowToStep',
+          position: 4,
+          name: 'Withdraw with pause-immune full exits or export Mode 1 receipts',
+          text: 'Exit to any public wallet (including atomic WSOL unwrap to native SOL) or export a single-note Mode 1 SelectiveDisclosureProof without sharing viewing or spending keys.',
+        },
+      ],
+    },
+  ],
+})
+
 export default function HowItWorksPage() {
   return (
     <div className={`page-shell ${styles.page}`}>
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{ __html: HOW_IT_WORKS_JSON_LD }}
+      />
       <SiteHeader current="how-it-works" />
       <main>
         <section className={`container ${styles.hero}`}>

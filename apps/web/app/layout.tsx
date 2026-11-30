@@ -1,6 +1,7 @@
 import type { Metadata } from 'next'
 import { IBM_Plex_Mono, Instrument_Sans, Newsreader } from 'next/font/google'
 import { AUDREN } from '@/lib/protocol'
+import { pageAlternates } from '@/lib/seo'
 import './globals.css'
 
 const serif = Newsreader({
@@ -32,9 +33,9 @@ const SITE_JSON_LD = JSON.stringify({
       url: 'https://audren.xyz',
       logo: {
         '@type': 'ImageObject',
-        url: 'https://audren.xyz/og-image.png',
-        width: 1280,
-        height: 640,
+        url: 'https://audren.xyz/logo.png',
+        width: 1024,
+        height: 1024,
       },
       sameAs: [
         AUDREN.githubOrg,
@@ -71,6 +72,36 @@ const SITE_JSON_LD = JSON.stringify({
       license: 'https://www.apache.org/licenses/LICENSE-2.0',
       programmingLanguage: ['Rust', 'TypeScript', 'Swift', 'Kotlin'],
       runtimePlatform: ['Solana sBPFv3', 'WebAssembly', 'Node.js', 'iOS', 'Android', 'JVM'],
+      keywords:
+        'Solana privacy protocol, Multi-Asset Shielded Pool, MASP, BN254 Groth16, zero-indexer, Token-2022 privacy, ExecViaEscrow, shielded DeFi, selective disclosure',
+      author: { '@id': 'https://audren.xyz/#organization' },
+    },
+    {
+      '@type': 'SoftwareSourceCode',
+      '@id': 'https://audren.xyz/#sdk',
+      name: '@audren-xyz/sdk',
+      version: '1.3.12',
+      description:
+        'Apache-2.0 TypeScript ESM SDK for Audren on Solana, including local BN254 Groth16 WASM proving (@audren-xyz/sdk/prover), ordinary-RPC CompactWalletStore sync, 5-aggregator AudrenSwapRouter, and Codama/Anchor IDLs (@audren-xyz/sdk/idl). Companion native Rust, Swift, and Kotlin SDKs live in audren-xyz/audren.',
+      codeRepository: AUDREN.githubCore,
+      url: 'https://www.npmjs.com/package/@audren-xyz/sdk',
+      license: 'https://www.apache.org/licenses/LICENSE-2.0',
+      programmingLanguage: ['TypeScript'],
+      runtimePlatform: ['Browser WebAssembly', 'Node.js 22+'],
+      author: { '@id': 'https://audren.xyz/#organization' },
+    },
+    {
+      '@type': 'SoftwareSourceCode',
+      '@id': 'https://audren.xyz/#gateway',
+      name: 'Audren Gateway v1 (audren-gateway/v1)',
+      version: '1.0.0',
+      description:
+        'Standalone open-source Cloudflare Workers reference implementation and language-agnostic OpenAPI 3.1 specification for optional Solana privacy fee-payer Gateways with 4 fee models, opt-in GeoIP/JWT/OFAC/audit hooks, and a 24-check conformance CLI.',
+      codeRepository: AUDREN.githubGateway,
+      url: 'https://audren.xyz/gateways/',
+      license: 'https://www.apache.org/licenses/LICENSE-2.0',
+      programmingLanguage: ['TypeScript'],
+      runtimePlatform: ['Cloudflare Workers', 'Node.js', 'Bun'],
       author: { '@id': 'https://audren.xyz/#organization' },
     },
     {
@@ -78,7 +109,7 @@ const SITE_JSON_LD = JSON.stringify({
       '@id': 'https://audren.xyz/#app',
       name: 'Audren Wallet & Devnet Sandbox',
       applicationCategory: 'FinanceApplication',
-      operatingSystem: 'Web, iOS, Android, macOS, Linux',
+      operatingSystem: 'Web',
       url: 'https://audren.xyz/demo/',
       softwareVersion: AUDREN.version,
       license: 'https://www.apache.org/licenses/LICENSE-2.0',
@@ -95,24 +126,29 @@ const SITE_JSON_LD = JSON.stringify({
 export const metadata: Metadata = {
   metadataBase: new URL('https://audren.xyz'),
   title: {
-    default: 'Audren · Permissionless Private Payments & Shielded DeFi on Solana',
+    default: 'Audren · Solana Privacy Protocol for Payments & Shielded DeFi',
     template: '%s · Audren',
   },
   description:
-    'Open-source (Apache-2.0), zero-crank Multi-Asset Shielded Pool on Solana for SOL, SPL, and Token-2022. Local BN254 Groth16 proofs, zero mandatory indexers, atomic ExecViaEscrow DeFi swaps across 5 aggregators, optional open Gateways, and 4 verified SDKs.',
+    'Open-source Apache-2.0 Solana Multi-Asset Shielded Pool for SOL, SPL, and Token-2022. Local Groth16 proofs, zero indexers, atomic DeFi swaps, and 4 SDKs.',
   keywords: [
     'Solana privacy protocol',
     'Solana shielded pool',
     'Multi-Asset Shielded Pool',
     'MASP Solana',
+    'Solana ZK SDK',
+    '@audren-xyz/sdk',
     'BN254 Groth16 Solana',
-    'private payments Solana',
+    'Solana private transfers',
     'shielded DeFi Solana',
+    'Solana private swap',
     'Token-2022 privacy',
     'zero-indexer Solana privacy',
-    'Audren',
+    'Solana stealth addresses',
+    'Solana privacy relayer',
     'audren-gateway',
     'selective disclosure Solana',
+    'Audren',
   ],
   authors: [{ name: 'Audren', url: 'https://audren.xyz' }],
   creator: 'Audren',
@@ -128,20 +164,12 @@ export const metadata: Metadata = {
       'max-video-preview': -1,
     },
   },
-  alternates: {
-    canonical: '/',
-    types: {
-      'text/plain': [
-        { url: 'https://audren.xyz/llms.txt', title: 'Audren LLM & AI Agent Index' },
-        { url: 'https://audren.xyz/llms-full.txt', title: 'Audren Complete AI Agent Reference' },
-      ],
-    },
-  },
+  alternates: pageAlternates('https://audren.xyz/'),
   openGraph: {
-    title: 'Audren · Permissionless Private Payments & Shielded DeFi on Solana',
+    title: 'Audren · Solana Privacy Protocol for Payments & Shielded DeFi',
     description:
-      'Zero-crank Multi-Asset Shielded Pool on Solana for SOL, SPL, and Token-2022. Local Groth16 proofs, ordinary RPC sync, atomic DeFi swaps, and optional Gateways.',
-    url: 'https://audren.xyz',
+      'Apache-2.0 Multi-Asset Shielded Pool on Solana for SOL, SPL, and Token-2022. Local Groth16 proofs, ordinary RPC sync, atomic DeFi swaps, and 4 SDKs.',
+    url: 'https://audren.xyz/',
     siteName: 'Audren',
     type: 'website',
     images: [
@@ -155,9 +183,9 @@ export const metadata: Metadata = {
   },
   twitter: {
     card: 'summary_large_image',
-    title: 'Audren · Permissionless Private Payments & Shielded DeFi on Solana',
+    title: 'Audren · Solana Privacy Protocol for Payments & Shielded DeFi',
     description:
-      'Apache-2.0 Multi-Asset Shielded Pool on Solana. Local Groth16 proofs, zero indexers, 5-aggregator shielded swaps, optional Gateways, and 4 verified SDKs.',
+      'Apache-2.0 Multi-Asset Shielded Pool on Solana. Local Groth16 proofs, zero indexers, 5-aggregator shielded swaps, optional Gateways, and 4 SDKs.',
     images: ['/og-image.png'],
   },
 }

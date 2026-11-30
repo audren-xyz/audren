@@ -19,23 +19,25 @@ const SNIPPETS: Record<SnippetId, { tab: string; file: string; code: string }> =
   AUDREN_DEFAULT_RELAY_URL,
   AudrenGatewayClient,
   CompactWalletStore,
+  WSOL_MINT,
+  base58Decode,
   createSolanaRpcBatchFetcher,
-  decodeSubtreePage,
   deriveDefiSessionKeypair,
   deriveKeysFromSeed,
   derivePoolPdaSync,
   deriveRootsPdaSync,
   deriveSubaccountKeys,
-  deriveSubtreePdaSync,
   exportFullViewingKey,
   exportSelectiveDisclosureProof,
   fetchGlobalRootHistory,
+  reconstructWitnessesForNotes,
   syncCompactStoreWithRpc,
-  verifySelectiveDisclosureProof,
 } from '@audren-xyz/sdk';
 import { AudrenWasmProver } from '@audren-xyz/sdk/prover';
 
 // 1. Keys: reusable aud1… address, sub-account, read-only viewing key, session wallet B_0
+const seed32  = crypto.getRandomValues(new Uint8Array(32)); // load from encrypted backup in production
+const rpcUrl  = 'https://your-solana-rpc.example.com';
 const alice   = deriveKeysFromSeed(seed32);
 const trading = deriveSubaccountKeys(seed32, 1);
 const fvk     = exportFullViewingKey(alice);
@@ -46,33 +48,36 @@ console.log(alice.address, trading.address);
 const poolPda  = derivePoolPdaSync(0).address;
 const rootsPda = deriveRootsPdaSync(0).address;
 
-// 3. Sync over ordinary Solana RPC + finalized-first GlobalRootHistory (~150ms Alpenglow finality)
+// 3. Zero-indexer sync over ordinary Solana RPC (loop until !res.incomplete)
 const fetchBatch = createSolanaRpcBatchFetcher(rpcUrl);
 const store = new CompactWalletStore(0);
-for (let i = 0; i < 64; i++) {
+let synced = false;
+for (let i = 0; i < 10_000; i++) {
   const res = await syncCompactStoreWithRpc({ store, fvk, fetchBatch });
-  if (!res.incomplete) break;
+  if (!res.incomplete) { synced = true; break; }
 }
-const { snapshot } = await fetchGlobalRootHistory({ poolId: 0, rpcUrl });
+if (!synced) throw new Error('Wallet sync incomplete; do not display balance or spend');
 
-// 4. Mode 1 receipt for one note; the verifier checks it against the on-chain leaf
-const note = store.unspentNotes()[0];
-if (note) {
-  const receipt = exportSelectiveDisclosureProof(note);
-  const [page] = await fetchBatch([
-    deriveSubtreePdaSync(receipt.poolId, receipt.laneId, receipt.leafIndex / 256n).address,
-  ]);
-  const leaf = decodeSubtreePage(page!).leaves[Number(receipt.leafIndex % 256n)]!;
-  console.log(verifySelectiveDisclosureProof(receipt, leaf));
+// 4. Same-asset note selection + finalized-first GlobalRootHistory + decoy-padded Merkle witnesses
+const wsolHex = Array.from(base58Decode(WSOL_MINT), (b) => b.toString(16).padStart(2, '0')).join('');
+const notes = store.unspentNotes(wsolHex).slice(0, 2);
+const { history, snapshot } = await fetchGlobalRootHistory({ poolId: 0, rpcUrl, requiredNotes: notes });
+if (notes.length > 0) {
+  const { paths, superRoot } = await reconstructWitnessesForNotes({
+    fetchBatch, poolId: 0, notes, rootHistory: history, rootSnapshot: snapshot, viewSk: fvk.viewSk,
+  });
+  // Optional Mode 1 receipt (sent out-of-band; verifier checks SubtreePage on its own RPC)
+  const receipt = exportSelectiveDisclosureProof(notes[0]!);
+  console.log(superRoot, paths.length, receipt.leafIndex);
 }
 
-// 5. Local Groth16 prover (browser: serve the wasm and 3.93 MB proving key) and optional Gateway client
+// 5. Local Groth16 prover (browser: serve wasm & 3.93 MB PK; Node: omit URLs) + optional Gateway
 const prover = await AudrenWasmProver.init({
   wasmUrl: '/wasm/audren_circuits.wasm',
   pkUrl: '/wasm/audren_joinsplit.pk',
 });
 const gateway = new AudrenGatewayClient(AUDREN_DEFAULT_RELAY_URL, {
-  apiKey: process.env.AUDREN_GATEWAY_API_KEY, // optional for authenticated operator gateways
+  bearerToken: undefined, // optional JWT or apiKey for authenticated operator gateways
 });`,
   },
   rust: {
@@ -523,6 +528,9 @@ export function DevelopersExperience() {
                   <Link href="/faq" className={styles.textLink}>
                     FAQ <ArrowRight size={13} />
                   </Link>
+                  <a href="/llms-full.txt" className={styles.textLink}>
+                    AI agent handbook (llms-full.txt) <ArrowUpRight size={13} />
+                  </a>
                 </div>
               </article>
             </div>

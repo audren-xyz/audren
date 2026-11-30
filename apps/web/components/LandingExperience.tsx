@@ -43,7 +43,7 @@ const POOL_CASES: readonly PoolCase[] = [
     stageMeta: 'Global MASP · Transact (Tag 5)',
     title: 'Pay privately with existing tokens.',
     detail:
-      'Pay any reusable Bech32m aud1… address with native SOL, Classic SPL, or transferable Token-2022 inside one shared 4-ary Depth-20 Multi-Asset Shielded Pool (1.099T-note capacity across 16 lanes; 4 active today). Every relayed transfer hides which pool notes you spent, creates fresh one-time stealth outputs, and conceals token and amount inside opaque 32-byte Poseidon5 commitments with instant spendability on ~150ms Alpenglow finality.',
+      'Pay any reusable Bech32m aud1… address with native SOL, Classic SPL, or transferable Token-2022 inside one shared 4-ary Depth-20 Multi-Asset Shielded Pool (1.099T-note capacity across 16 lanes; 4 active today). Every relayed transfer hides which pool notes you spent, creates fresh one-time stealth outputs, and conceals token and amount inside opaque 32-byte Poseidon5 commitments with instant spendability on confirmation (target ~150ms under Alpenglow).',
     steps: [
       {
         phase: 'Input',
@@ -62,7 +62,7 @@ const POOL_CASES: readonly PoolCase[] = [
       },
     ],
     resultText:
-      'Private Transact settles in ~200k–205k CU (235k budget) with inline GlobalRootHistory update (~150ms Alpenglow finality), hidden inputs, stealth recipient, hidden asset, and hidden amount.',
+      'Private Transact settles in ~200k–205k CU (235k budget) with inline GlobalRootHistory update (target ~150ms under Alpenglow), hidden inputs, stealth recipient, hidden asset, and hidden amount.',
     hiddenLabel: 'Which pool note was spent, recipient, token, and amount',
     publicLabel: 'GlobalRootHistory ring index, lane append slot, timing, and fee payer',
     txHref: solscanTx(AUDREN.mainnet.transferTx),
@@ -1110,7 +1110,7 @@ export function LandingExperience() {
               <article className={styles.compareCol}>
                 <h3>Just an open spec, never required</h3>
                 <p className={styles.colLead}>
-                  Every Audren instruction updates GlobalRootHistory inline with zero background
+                  Every note-appending Audren instruction updates GlobalRootHistory inline (while whole-note full exits lock it read-only) with zero background
                   protocol cranks and zero gateway lock-in. Users always choose how Solana
                   transaction fees, priority fees, and account rent are paid.
                 </p>
