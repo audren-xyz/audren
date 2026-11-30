@@ -306,8 +306,9 @@ export interface AudrenRelayClientOptions {
 export const AUDREN_AUDITED_SWAP_ROUTERS: readonly string[] = [
   'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4', // Jupiter Swap v1
   'DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH', // DFlow Trading API
-  '6m2CDdhRgxpH4WjvdzxAYbGxwdGUz5MziiL5jek2kBma', // OKX DEX Aggregator
+  '6m2CDdhRgxpH4WjvdzxAYbGxwdGUz5MziiL5jek2kBma', // OKX DEX Router (v1)
   'T1TANpTeScyeqVzzgNViGDNrkQ6qHz9KrSBS4aNXvGT', // Titan Meta-Aggregator
+  'proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u', // OKX DEX Aggregation Router V2/V6
 ];
 
 export interface RelayHealthResponse {
@@ -430,8 +431,16 @@ export class AudrenRelayClient {
       res = await fetchFn(`${this.baseUrl}${path}`, {
         ...init,
         ...(headers ? { headers } : {}),
+        redirect: 'manual',
         signal: controller.signal,
       });
+      if (res.status >= 300 && res.status < 400) {
+        await res.body?.cancel?.().catch(() => {});
+        throw new AudrenRelayError(`Relay returned unexpected HTTP ${res.status} redirect`, {
+          status: res.status,
+          code: 'UNEXPECTED_REDIRECT',
+        });
+      }
       text = await res.text();
     } finally {
       if (timer !== null) clearTimeout(timer);

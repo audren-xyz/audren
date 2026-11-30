@@ -1,3 +1,7 @@
+import {
+  MAX_EXEC_ROUTER_CPI_ACCOUNTS,
+  MAX_TX_V1_UNIQUE_ROUTER_ACCOUNTS,
+} from '@audren-xyz/sdk'
 import { toBase64, utf8 } from '../solana/codec'
 import type { Env } from '../env'
 import type {
@@ -81,6 +85,38 @@ interface OkxSwapIxResponse {
   data?: OkxSwapIxData | OkxSwapIxData[]
 }
 
+const OKX_WRAPPER_PROGRAMS = new Set([
+  'ComputeBudget111111111111111111111111111111',
+  'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL',
+  '11111111111111111111111111111111',
+  'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+  'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb',
+])
+
+function isValidEncodedIx(v: unknown): v is EncodedRouterInstruction {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return false
+  const ix = v as Record<string, unknown>
+  if (
+    typeof ix.programId !== 'string' ||
+    ix.programId.length === 0 ||
+    typeof ix.data !== 'string' ||
+    ix.data.length === 0 ||
+    !Array.isArray(ix.accounts)
+  ) {
+    return false
+  }
+  return ix.accounts.every(
+    (a) =>
+      Boolean(a) &&
+      typeof a === 'object' &&
+      !Array.isArray(a) &&
+      typeof (a as Record<string, unknown>).pubkey === 'string' &&
+      ((a as Record<string, unknown>).pubkey as string).length > 0 &&
+      typeof (a as Record<string, unknown>).isSigner === 'boolean' &&
+      typeof (a as Record<string, unknown>).isWritable === 'boolean',
+  )
+}
+
 export const okxAdapter: AggregatorAdapter = {
   id: 'okx',
   name: 'OKX DEX Aggregator',
@@ -104,39 +140,94 @@ export const okxAdapter: AggregatorAdapter = {
 
     const base = (env.OKX_API_URL?.trim() || 'https://web3.okx.com').replace(/\/+$/, '')
     const t0 = Date.now()
-    const qs = new URLSearchParams({
-      chainIndex: OKX_CHAIN_INDEX,
-      amount: req.amount,
-      // Keep WSOL mint literal as-is so OKX swaps SPL WSOL directly without native SOL wrap/unwrap
-      fromTokenAddress: req.inputMint,
-      toTokenAddress: req.outputMint,
-      slippagePercent: (req.slippageBps / 100).toString(),
-      userWalletAddress: req.escrowPubkey,
-      swapMode: 'exactIn',
-      ...(req.platformFeeBps && req.platformFeeBps > 0 && req.relayerOwner
-        ? {
-            feePercent: (req.platformFeeBps / 100).toFixed(4).replace(/\.?0+$/, ''),
-            toTokenReferrerWalletAddress: req.relayerOwner,
-          }
-        : {}),
-    })
-    const queryString = `?${qs.toString()}`
-    const headers = await signOkxHeaders(env, 'GET', OKX_SWAP_IX_PATH, queryString)
+    const escrowPubkey = req.escrowPubkey
 
-    const res = await fetch(`${base}${OKX_SWAP_IX_PATH}${queryString}`, {
-      headers,
-      signal: AbortSignal.timeout(10_000),
-    })
-    if (!res.ok) {
-      throw new Error(`OKX swap-instruction HTTP ${res.status}`)
-    }
-    const body = (await res.json()) as OkxSwapIxResponse
-    const entry = Array.isArray(body.data) ? body.data[0] : body.data
-    if (body.code !== '0' || !entry?.routerResult?.toTokenAmount) {
-      throw new Error('OKX API returned no valid route')
+    const fetchOkxEntry = async (directRoute: boolean): Promise<OkxSwapIxData> => {
+      const qs = new URLSearchParams({
+        chainIndex: OKX_CHAIN_INDEX,
+        amount: req.amount,
+        // Keep WSOL mint literal as-is so OKX swaps SPL WSOL directly without native SOL wrap/unwrap
+        fromTokenAddress: req.inputMint,
+        toTokenAddress: req.outputMint,
+        slippagePercent: (req.slippageBps / 100).toString(),
+        userWalletAddress: escrowPubkey,
+        swapMode: 'exactIn',
+        ...(directRoute ? { directRoute: 'true' } : {}),
+        ...(req.platformFeeBps && req.platformFeeBps > 0 && req.relayerOwner
+          ? {
+              feePercent: (req.platformFeeBps / 100).toFixed(4).replace(/\.?0+$/, ''),
+              toTokenReferrerWalletAddress: req.relayerOwner,
+            }
+          : {}),
+      })
+      const queryString = `?${qs.toString()}`
+      const headers = await signOkxHeaders(env, 'GET', OKX_SWAP_IX_PATH, queryString)
+
+      const res = await fetch(`${base}${OKX_SWAP_IX_PATH}${queryString}`, {
+        headers,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(10_000),
+      })
+      if (res.status >= 300 && res.status < 400) {
+        await res.body?.cancel?.().catch(() => {})
+        throw new Error(`OKX swap-instruction unexpected HTTP ${res.status} redirect`)
+      }
+      if (!res.ok) {
+        await res.body?.cancel?.().catch(() => {})
+        throw new Error(`OKX swap-instruction HTTP ${res.status}`)
+      }
+      const body = (await res.json()) as OkxSwapIxResponse
+      const entry = Array.isArray(body.data) ? body.data[0] : body.data
+      if (body.code !== '0' || !entry?.routerResult?.toTokenAmount) {
+        throw new Error('OKX API returned no valid route')
+      }
+      return entry
     }
 
-    const rr = entry.routerResult
+    const extractBoundedEscrowIx = (
+      entry: OkxSwapIxData,
+    ): { ok: true } | { ok: false; reason: string } => {
+      const list = Array.isArray(entry.instructionLists)
+        ? entry.instructionLists.filter(isValidEncodedIx)
+        : []
+      const nonWrapper = list.filter((ix) => !OKX_WRAPPER_PROGRAMS.has(ix.programId))
+      if (nonWrapper.length !== 1) {
+        return {
+          ok: false,
+          reason: `OKX returned ${nonWrapper.length} non-wrapper swap instructions (ExecViaEscrow requires 1)`,
+        }
+      }
+      const ix = nonWrapper[0]
+      if (!ix.accounts.some((a) => a.pubkey === escrowPubkey)) {
+        return { ok: false, reason: 'OKX swap instruction does not reference escrow PDA' }
+      }
+      if (ix.accounts.length > MAX_EXEC_ROUTER_CPI_ACCOUNTS) {
+        return {
+          ok: false,
+          reason: `OKX route uses ${ix.accounts.length} router accounts (max ${MAX_EXEC_ROUTER_CPI_ACCOUNTS})`,
+        }
+      }
+      const uniqueCount = new Set(ix.accounts.map((a) => a.pubkey)).size
+      if (uniqueCount > MAX_TX_V1_UNIQUE_ROUTER_ACCOUNTS) {
+        return {
+          ok: false,
+          reason: `OKX route uses ${uniqueCount} unique router accounts (max ${MAX_TX_V1_UNIQUE_ROUTER_ACCOUNTS})`,
+        }
+      }
+      return { ok: true }
+    }
+
+    let entry = await fetchOkxEntry(Boolean(req.onlyDirectRoutes))
+    let check = extractBoundedEscrowIx(entry)
+    if (!check.ok && !req.onlyDirectRoutes) {
+      entry = await fetchOkxEntry(true)
+      check = extractBoundedEscrowIx(entry)
+    }
+    if (!check.ok) {
+      throw new Error(check.reason)
+    }
+
+    const rr = entry.routerResult!
     const outAmount = String(rr.toTokenAmount).trim()
     if (!/^\d+$/.test(outAmount) || BigInt(outAmount) <= 0n) {
       throw new Error('OKX returned invalid or zero outAmount')
@@ -255,39 +346,33 @@ export const okxAdapter: AggregatorAdapter = {
       instructionLists?: unknown
       addressLookupTableAccount?: unknown
     }
-    if (typeof raw.escrowPubkey === 'string' && raw.escrowPubkey !== req.escrowPubkey) {
-      throw new Error(`OKX quote was built for ${raw.escrowPubkey}, not ${req.escrowPubkey}`)
+    if (raw.escrowPubkey !== undefined && raw.escrowPubkey !== req.escrowPubkey) {
+      throw new Error(`OKX quote was built for ${String(raw.escrowPubkey)}, not ${req.escrowPubkey}`)
     }
     if (!Array.isArray(raw.instructionLists)) {
       throw new Error('OKX quoteResponse missing instructionLists array')
     }
-    const isValidEncodedIx = (v: unknown): v is EncodedRouterInstruction => {
-      if (!v || typeof v !== 'object' || Array.isArray(v)) return false
-      const ix = v as Record<string, unknown>
-      if (typeof ix.programId !== 'string' || typeof ix.data !== 'string' || !Array.isArray(ix.accounts)) {
-        return false
-      }
-      return ix.accounts.every(
-        (a) =>
-          a &&
-          typeof a === 'object' &&
-          typeof (a as Record<string, unknown>).pubkey === 'string' &&
-          typeof (a as Record<string, unknown>).isSigner === 'boolean' &&
-          typeof (a as Record<string, unknown>).isWritable === 'boolean',
+    const ixs = raw.instructionLists.filter(isValidEncodedIx)
+    const nonWrapper = ixs.filter((ix) => !OKX_WRAPPER_PROGRAMS.has(ix.programId))
+    if (nonWrapper.length !== 1) {
+      throw new Error(
+        `OKX response returned ${nonWrapper.length} non-wrapper swap instructions (ExecViaEscrow requires 1)`,
       )
     }
-    const ixs = raw.instructionLists.filter(isValidEncodedIx)
-    const swapIx = ixs.find(
-      (ix) =>
-        ix.programId !== 'ComputeBudget111111111111111111111111111111' &&
-        ix.programId !== 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL' &&
-        ix.programId !== '11111111111111111111111111111111' &&
-        ix.programId !== 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA' &&
-        ix.programId !== 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb' &&
-        ix.accounts.some((a) => a.pubkey === req.escrowPubkey),
-    )
-    if (!swapIx) {
+    const swapIx = nonWrapper[0]
+    if (!swapIx.accounts.some((a) => a.pubkey === req.escrowPubkey)) {
       throw new Error('OKX response did not include an escrow-signed swap instruction')
+    }
+    if (swapIx.accounts.length > MAX_EXEC_ROUTER_CPI_ACCOUNTS) {
+      throw new Error(
+        `OKX route uses ${swapIx.accounts.length} router accounts (max ${MAX_EXEC_ROUTER_CPI_ACCOUNTS})`,
+      )
+    }
+    const uniqueCount = new Set(swapIx.accounts.map((a) => a.pubkey)).size
+    if (uniqueCount > MAX_TX_V1_UNIQUE_ROUTER_ACCOUNTS) {
+      throw new Error(
+        `OKX route uses ${uniqueCount} unique router accounts (max ${MAX_TX_V1_UNIQUE_ROUTER_ACCOUNTS})`,
+      )
     }
     return {
       provider: 'okx',

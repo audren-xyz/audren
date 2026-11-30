@@ -281,6 +281,7 @@ export function GatewaysExperience() {
     }
 
     const cfg: Record<string, unknown> = {
+      $schema: './node_modules/wrangler/config-schema.json',
       name: sanitizedWorkerName,
       main: './src/index.ts',
       compatibility_date: '2026-11-01',
@@ -1032,7 +1033,9 @@ export function GatewaysExperience() {
                 <p className={shell.cellLead}>
                   Normative wire, firewall, error-code, and privacy-boundary contract for third-party
                   fee payers: GET /health, GET /v1/info, POST /v1/relay/submit, and optional GET
-                  /v1/fee-quote.
+                  /v1/fee-quote. Swap routing (AudrenSwapRouter across Jupiter, DFlow, OKX, Titan,
+                  and Bedrock) stays decoupled on the client so Gateway operators never need DEX
+                  aggregator keys or swap proxies.
                 </p>
                 <div className={shell.cellFoot}>
                   <a
@@ -1063,16 +1066,30 @@ export function GatewaysExperience() {
 
               <article className={shell.ledgerCell}>
                 <span className={shell.cellIndex}>Production reference</span>
-                <h3>Hosted reference policy</h3>
+                <h3>Live hosted reference Gateways</h3>
                 <p className={shell.cellLead}>
-                  Audren operates relay.audren.xyz (and gateway.audren.xyz) directly from the open
-                  reference with live OFAC screening, GeoIP blocking (CU, IR, KP, SY), hybrid fees,
-                  and isolated devnet-relay.audren.xyz for developers.
+                  Audren runs live standalone Gateways directly from the open reference template
+                  with signed US Treasury OFAC screening on R2, GeoIP blocking (CU, IR, KP, SY),
+                  hybrid Mainnet fees, and free Devnet sponsorship.
                 </p>
                 <div className={shell.cellFoot}>
-                  <Link href="/privacy" className={shell.textLink}>
-                    Inspect privacy disclosures <ArrowRight size={13} />
-                  </Link>
+                  <a
+                    href={`${AUDREN.gatewayUrl}/v1/info`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className={shell.textLink}
+                  >
+                    gateway.audren.xyz <ArrowUpRight size={13} />
+                  </a>
+                  {' · '}
+                  <a
+                    href={`${AUDREN.devnetRelayUrl}/v1/info`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className={shell.textLink}
+                  >
+                    devnet-relay.audren.xyz <ArrowUpRight size={13} />
+                  </a>
                 </div>
               </article>
             </div>

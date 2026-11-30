@@ -1,5 +1,6 @@
 import type { Env } from '../env'
 import type { NormalizedQuote, NormalizedSwapInstructions, RouteLegSummary } from '../types'
+import { JUPITER_CPI_EXCLUDED_DEXES } from './jupiter'
 import {
   computeAggregatorExecCuLimit,
   type AdapterQuoteRequest,
@@ -69,6 +70,7 @@ export const dflowAdapter: AggregatorAdapter = {
       amount: req.amount,
       slippageBps: String(req.slippageBps),
       transactionVersion: 'v1',
+      excludeDexes: JUPITER_CPI_EXCLUDED_DEXES,
       ...(req.onlyDirectRoutes ? { onlyDirectRoutes: 'true' } : {}),
       ...(req.platformFeeBps && req.platformFeeBps > 0
         ? { platformFeeBps: String(req.platformFeeBps) }
@@ -77,9 +79,15 @@ export const dflowAdapter: AggregatorAdapter = {
 
     const res = await fetch(`${base}/quote?${qs.toString()}`, {
       headers: dflowHeaders(env),
+      redirect: 'manual',
       signal: AbortSignal.timeout(10_000),
     })
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel?.().catch(() => {})
+      throw new Error(`DFlow quote unexpected HTTP ${res.status} redirect`)
+    }
     if (!res.ok) {
+      await res.body?.cancel?.().catch(() => {})
       throw new Error(`DFlow quote HTTP ${res.status}`)
     }
     const raw = (await res.json()) as DflowQuoteRaw
@@ -148,6 +156,7 @@ export const dflowAdapter: AggregatorAdapter = {
     const res = await fetch(`${base}/swap-instructions`, {
       method: 'POST',
       headers: dflowHeaders(env),
+      redirect: 'manual',
       body: JSON.stringify({
         userPublicKey: req.escrowPubkey,
         quoteResponse: req.quoteResponse,
@@ -157,7 +166,12 @@ export const dflowAdapter: AggregatorAdapter = {
       }),
       signal: AbortSignal.timeout(10_000),
     })
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel?.().catch(() => {})
+      throw new Error(`DFlow swap-instructions unexpected HTTP ${res.status} redirect`)
+    }
     if (!res.ok) {
+      await res.body?.cancel?.().catch(() => {})
       throw new Error(`DFlow swap-instructions HTTP ${res.status}`)
     }
     const payload = (await res.json()) as {

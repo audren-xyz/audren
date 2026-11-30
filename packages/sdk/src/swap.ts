@@ -90,7 +90,24 @@ export async function fetchAggregatorPrivateSwapRoute(
   quote: Record<string, unknown>;
   swap: RouterSwapInstructionsResponse;
 }> {
-  const base = aggregatorBaseUrl.replace(/\/$/, '');
+  const trimmed = aggregatorBaseUrl.trim();
+  if (!trimmed || /[?#@]/.test(trimmed)) {
+    throw new Error('aggregatorBaseUrl must not contain credentials, query, or hash');
+  }
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(trimmed);
+  } catch {
+    throw new Error('aggregatorBaseUrl is not a valid URL');
+  }
+  const isHttps = parsedUrl.protocol === 'https:';
+  const isLoopbackHttp =
+    parsedUrl.protocol === 'http:' &&
+    (parsedUrl.hostname === 'localhost' || parsedUrl.hostname === '127.0.0.1');
+  if (!isHttps && !isLoopbackHttp) {
+    throw new Error('aggregatorBaseUrl must use https:// (or http://localhost for local dev)');
+  }
+  const base = `${parsedUrl.origin}${parsedUrl.pathname.replace(/\/+$/, '')}`;
   const excluded = quoteParams.excludeDexes ?? JUPITER_CPI_EXCLUDED_DEXES;
   const timeoutMs = options?.timeoutMs ?? 30_000;
   const makeSignal = (): AbortSignal | undefined => {
@@ -109,8 +126,16 @@ export async function fetchAggregatorPrivateSwapRoute(
     ...(quoteParams.onlyDirectRoutes ? { onlyDirectRoutes: 'true' } : {}),
     ...(excluded.length > 0 ? { excludeDexes: excluded.join(',') } : {}),
   });
-  const quoteRes = await fetch(`${base}/quote?${qs.toString()}`, { signal: makeSignal() });
+  const quoteRes = await fetch(`${base}/quote?${qs.toString()}`, {
+    signal: makeSignal(),
+    redirect: 'manual',
+  });
+  if (quoteRes.status >= 300 && quoteRes.status < 400) {
+    await quoteRes.body?.cancel?.().catch(() => {});
+    throw new Error(`Aggregator /quote returned unexpected HTTP ${quoteRes.status} redirect`);
+  }
   if (!quoteRes.ok) {
+    await quoteRes.body?.cancel?.().catch(() => {});
     throw new Error(`Aggregator /quote failed: HTTP ${quoteRes.status}`);
   }
   const quote = (await quoteRes.json()) as Record<string, unknown>;
@@ -119,6 +144,7 @@ export async function fetchAggregatorPrivateSwapRoute(
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     signal: makeSignal(),
+    redirect: 'manual',
     body: JSON.stringify({
       quoteResponse: quote,
       userPublicKey: escrowAddress,
@@ -128,14 +154,50 @@ export async function fetchAggregatorPrivateSwapRoute(
       skipUserAccountsRpcCalls: true,
     }),
   });
+  if (swapRes.status >= 300 && swapRes.status < 400) {
+    await swapRes.body?.cancel?.().catch(() => {});
+    throw new Error(`Aggregator /swap-instructions returned unexpected HTTP ${swapRes.status} redirect`);
+  }
   if (!swapRes.ok) {
+    await swapRes.body?.cancel?.().catch(() => {});
     throw new Error(`Aggregator /swap-instructions failed: HTTP ${swapRes.status}`);
   }
   const swap = (await swapRes.json()) as RouterSwapInstructionsResponse;
+  const ix = swap?.swapInstruction;
+  if (
+    !ix ||
+    typeof ix !== 'object' ||
+    typeof ix.programId !== 'string' ||
+    ix.programId.length === 0 ||
+    typeof ix.data !== 'string' ||
+    ix.data.length === 0 ||
+    !Array.isArray(ix.accounts) ||
+    !ix.accounts.every(
+      (a) =>
+        Boolean(a) &&
+        typeof a === 'object' &&
+        typeof a.pubkey === 'string' &&
+        a.pubkey.length > 0 &&
+        typeof a.isSigner === 'boolean' &&
+        typeof a.isWritable === 'boolean',
+    )
+  ) {
+    throw new Error('Aggregator /swap-instructions returned an invalid swapInstruction');
+  }
+  if (ix.accounts.length > 64) {
+    throw new Error(`Aggregator returned ${ix.accounts.length} router accounts (exceeds ExecViaEscrow max 64)`);
+  }
+  const uniquePubkeys = new Set(ix.accounts.map((a) => a.pubkey)).size;
+  if (uniquePubkeys > 46) {
+    throw new Error(`Aggregator returned ${uniquePubkeys} unique router accounts (exceeds Tx v1 safe budget 46)`);
+  }
+  if (!ix.accounts.some((a) => a.pubkey === escrowAddress)) {
+    throw new Error(`Aggregator swapInstruction does not reference escrow PDA ${escrowAddress}`);
+  }
   if (!options?.allowUnverifiedRouter) {
     const allowed = options?.allowedRouterPrograms ?? AUDREN_AUDITED_SWAP_ROUTERS;
-    const routerProg = swap?.swapInstruction?.programId;
-    if (typeof routerProg !== 'string' || !allowed.includes(routerProg)) {
+    const routerProg = ix.programId;
+    if (!allowed.includes(routerProg)) {
       throw new Error(`Aggregator returned unapproved swap router program: ${String(routerProg)}`);
     }
   }

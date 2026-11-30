@@ -75,7 +75,7 @@ const POOL_CASES: readonly PoolCase[] = [
     stageMeta: 'Isolated escrow CPI · ExecViaEscrow (Tag 6)',
     title: 'Swap, lend, and earn yield from private balances in one transaction.',
     detail:
-      'ExecViaEscrow spends a private note through an isolated sharded escrow PDA into any compatible Token A → Token B Solana program call and reshields the exact net output in the same transaction. Verified on Mainnet across Jupiter and DFlow swaps (clients can also quote OKX or Titan directly), JitoSOL, JLP, Kamino Lending (USDC ⇄ cUSDC), and Kamino Prime USDC Yield Vault. Any wallet or client can call Tag 6 directly from the open on-chain IDL (the official SDKs are optional convenience wrappers; the reference web demo currently exposes swaps). Gateway fees settle from input or output tokens (EXEC_FLAG_FEE_ON_OUTPUT); the external DeFi call, its mints, amounts, and output note remain public.',
+      'ExecViaEscrow spends a private note through an isolated sharded escrow PDA into any compatible Token A → Token B Solana program call and reshields the exact net output in the same transaction. Plug-and-play multi-aggregator routing via AudrenSwapRouter abstracts Jupiter, DFlow, OKX, Titan, and Bedrock (plus custom adapters) with automatic best-price racing, alongside verified Mainnet txs on JitoSOL, JLP, Kamino Lending (USDC ⇄ cUSDC), and Kamino Prime USDC Yield Vault. Any wallet or client can call Tag 6 directly from the open on-chain IDL (the official SDKs are optional convenience wrappers; the reference web demo currently exposes swaps). Gateway fees settle from input or output tokens (EXEC_FLAG_FEE_ON_OUTPUT); the external DeFi call, its mints, amounts, and output note remain public.',
     steps: [
       {
         phase: 'Escrow out',
@@ -656,9 +656,10 @@ export function LandingExperience() {
               <article className={styles.defiCell} data-flow="dex">
                 <h3>DEX aggregators</h3>
                 <p>
-                  Verified on Mainnet with Jupiter and DFlow (clients can also route OKX or Titan
-                  directly, reaching AMMs such as Raydium, Orca, and Meteora), or target any other
-                  CPI-safe router directly on-chain. Every call cryptographically binds{' '}
+                  Plug-and-play <code>AudrenSwapRouter</code> abstracts Jupiter, DFlow, OKX, Titan,
+                  and Bedrock (plus custom adapters) behind one uniform API with automatic
+                  best-price racing and PDA-CPI excluded venue filtering, reaching AMMs such as
+                  Raydium, Orca, and Meteora. Every call cryptographically binds{' '}
                   <code>router_accounts</code>, <code>min_amount_out</code>, and relayer fee into{' '}
                   <code>ctx_hash</code>, with input-leg or output-leg fees via{' '}
                   <code>EXEC_FLAG_FEE_ON_OUTPUT</code>.
@@ -800,8 +801,8 @@ export function LandingExperience() {
                   </td>
                   <td>
                     <span className={styles.matrixGood}>Live on Mainnet in 1 tx</span> (Jupiter,
-                    DFlow, JitoSOL, JLP, Kamino Lending &amp; Vaults; OKX &amp; Titan supported) · full
-                    exits bypass pause
+                    DFlow, JitoSOL, JLP, Kamino Lending &amp; Vaults; OKX, Titan &amp; Bedrock
+                    supported via <code>AudrenSwapRouter</code>) · full exits bypass pause
                   </td>
                 </tr>
                 <tr>
@@ -923,7 +924,8 @@ export function LandingExperience() {
               <ul className={styles.colList}>
                 <li>
                   Verified Mainnet txs across Jupiter, DFlow, JitoSOL, JLP, Kamino Lending, and
-                  Kamino Prime USDC Vault (clients also support OKX &amp; Titan)
+                  Kamino Prime USDC Vault (<code>AudrenSwapRouter</code> also supports OKX, Titan,
+                  Bedrock &amp; custom adapters)
                 </li>
                   <li>
                     Call the program directly via the on-chain Codama/Anchor IDL (deposits, page
@@ -1066,10 +1068,11 @@ export function LandingExperience() {
               <h2>Open Gateways on your own rules, or transact with zero gateway.</h2>
               <p>
                 On Solana, every transaction needs a fee payer to fund base transaction fees,
-                priority fees, and account rent. An Audren Gateway acts strictly as that
-                third-party fee payer and signer so your public wallet stays off-chain. Gateways
-                are 100% optional: submit directly from your wallet, fund a one-time burner wallet
-                from inside Audren, or deploy your own Gateway in a few clicks.
+                priority fees, and account rent. An Audren Gateway is strictly an open HTTP spec (
+                <code>audren-gateway/v1</code>) for an optional third-party fee payer and signer so
+                your public wallet stays off-chain. Nobody is ever required to use a gateway: submit
+                directly from your wallet, withdraw a tiny SOL float into a one-time burner wallet
+                from inside Audren to pay your own fees, or deploy your own Gateway in a few clicks.
               </p>
             </div>
 
@@ -1079,25 +1082,27 @@ export function LandingExperience() {
                 <p className={styles.colLead}>
                   Like Yellowstone Geyser for Solana data streaming, Audren keeps the on-chain
                   protocol neutral while any RPC provider, wallet, fintech, or independent operator
-                  runs their own edge Gateway with custom monetization and compliance hooks.
+                  runs their own Gateway in Cloudflare Workers, Rust, Go, Node.js, or Bun with
+                  complete control over commercial and compliance rules.
                 </p>
                 <ul className={styles.colList}>
                   <li>Four typed hooks (onRequest, onQuoteFee, onBeforeBroadcast, onAfterSubmit)</li>
-                  <li>Choose free sponsorship, on-chain bps or flat tolls, API keys, JWT/KYC, or x402</li>
-                  <li>Opt-in signed OFAC screening, GeoIP country blocking, and zero-PII R2 audit logs</li>
+                  <li>Choose free sponsorship, swap bps, flat tolls, API keys, JWT/KYC, or x402</li>
+                  <li>Opt-in signed US Treasury OFAC screening, GeoIP/Tor blocking, and R2 audit logs</li>
                 </ul>
               </article>
 
               <article className={styles.compareCol}>
-                <h3>100% optional, zero lock-in</h3>
+                <h3>Just an open spec, never required</h3>
                 <p className={styles.colLead}>
                   Every Audren instruction updates GlobalRootHistory inline with zero background
-                  protocol cranks. Users always choose how transaction fees and rent are funded.
+                  protocol cranks and zero gateway lock-in. Users always choose how Solana
+                  transaction fees, priority fees, and account rent are paid.
                 </p>
                 <ul className={styles.colList}>
-                  <li>Direct Self-Pay from your connected public wallet with zero gateway fee</li>
-                  <li>Ephemeral one-time burner wallet funded directly from inside Audren</li>
-                  <li>Any Audren Gateway passing the 24-check audren-gateway/v1 conformance suite</li>
+                  <li>Direct Self-Pay from your connected public wallet with zero gateway involvement</li>
+                  <li>One-time burner wallet funded directly from inside Audren (WITHDRAW_FLAG_UNWRAP_WSOL)</li>
+                  <li>Any operator Gateway passing the 24-check audren-gateway/v1 conformance CLI</li>
                 </ul>
               </article>
             </div>

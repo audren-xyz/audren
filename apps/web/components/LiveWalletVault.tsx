@@ -1179,7 +1179,12 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
   const [swapQuoteNetIn, setSwapQuoteNetIn] = useState<string | null>(null)
   const [swapInputFeeBps, setSwapInputFeeBps] = useState<number>(0)
   const [swapQuoteOut, setSwapQuoteOut] = useState<string | null>(null)
+  const [swapProviderChoice, setSwapProviderChoice] = useState<'auto' | RelayAggregatorId>('auto')
+  const [swapAggregators, setSwapAggregators] = useState<
+    Array<{ id: string; name: string; enabled: boolean; configured: boolean }>
+  >([])
   const [swapQuoteProvider, setSwapQuoteProvider] = useState<RelayAggregatorId | null>(null)
+  const [swapQuoteVenue, setSwapQuoteVenue] = useState<string | null>(null)
   const [swapQuoteRelayerPubkey, setSwapQuoteRelayerPubkey] = useState<string | null>(null)
   const [swapQuoteLoading, setSwapQuoteLoading] = useState(false)
   const [swapQuoteRaw, setSwapQuoteRaw] = useState<unknown>(null)
@@ -1500,6 +1505,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     setSwapQuoteOut(null)
     setSwapQuoteRaw(null)
     setSwapQuoteProvider(null)
+    setSwapQuoteVenue(null)
     setSwapQuoteRelayerPubkey(null)
     setSwapQuoteShard(null)
     setSwapQuoteNetIn(null)
@@ -2549,8 +2555,24 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     activeMintTotal,
   ])
 
+  useEffect(() => {
+    if (tab !== 'swap' || cluster !== 'mainnet' || swapAggregators.length > 0) return
+    let active = true
+    void fetch('/api/swap/aggregators')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { aggregators?: Array<{ id: string; name: string; enabled: boolean; configured: boolean }> } | null) => {
+        if (active && Array.isArray(data?.aggregators)) {
+          setSwapAggregators(data.aggregators)
+        }
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [tab, cluster, swapAggregators.length])
+
   const slippageDraftSynced = swapSlippageInput.trim() === String(swapSlippageBps)
-  const currentSwapQuoteKey = `${cluster}|${useRelayer}|${useRelayer ? relayUrl : ''}|${useRelayer ? gatewayAuthEpoch : 0}|${activeMintStr}|${activeMintDecimals}|${swapOutMint}|${swapAmount}|${swapSlippageBps}|${swapFeeOnOutput}`
+  const currentSwapQuoteKey = `${cluster}|${swapProviderChoice}|${swapEscrowShard ?? ''}|${useRelayer}|${useRelayer ? relayUrl : ''}|${useRelayer ? gatewayAuthEpoch : 0}|${activeMintStr}|${activeMintDecimals}|${swapOutMint}|${swapAmount}|${swapSlippageBps}|${swapFeeOnOutput}`
   const swapQuoteMatches = Boolean(
     slippageDraftSynced &&
       swapQuoteRaw &&
@@ -2571,6 +2593,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       relayed: boolean,
       shardId: number,
       feeOnOutput: boolean,
+      providerChoice: 'auto' | RelayAggregatorId,
       quoteKey: string,
     ) => {
       swapQuoteAbortRef.current?.abort()
@@ -2594,14 +2617,18 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       setSwapQuoteLoading(true)
       try {
         // Audren Gateway v1 decouples DEX routing from the fee-payer gateway: both relayed and
-        // direct swaps fetch the route via `/api/jupiter/quote`, then relayed swaps price fees
+        // direct swaps fetch the route via `/api/swap/quote` (Jupiter, DFlow, OKX, Titan, Bedrock,
+        // or 'auto' best-price racing via AudrenSwapRouter), then relayed swaps price fees
         // natively against the selected Gateway (`GET /v1/fee-quote?op=exec_escrow`).
-        const res = await fetch('/api/jupiter/quote', {
+        const res = await fetch('/api/swap/quote', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           signal: controller.signal,
           body: JSON.stringify({
             cluster: targetCluster,
+            provider: providerChoice,
+            poolId: 0,
+            shardId,
             inputMint: inMint,
             outputMint: outMint,
             amount: rawAmt.toString(),
@@ -2672,10 +2699,44 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         }
         if (!res.ok) throw new Error(String(quote.error ?? `Quote HTTP ${res.status}`))
         const outAmt = typeof quote.outAmount === 'string' ? quote.outAmount : null
+        const resolvedProvider = (
+          typeof quote.provider === 'string' &&
+          (quote.provider === 'jupiter' ||
+            quote.provider === 'dflow' ||
+            quote.provider === 'okx' ||
+            quote.provider === 'titan' ||
+            quote.provider === 'bedrock')
+            ? quote.provider
+            : 'jupiter'
+        ) as RelayAggregatorId
+        const rawPlan = Array.isArray(quote.routePlan) ? quote.routePlan : []
+        const firstVenue =
+          rawPlan.length > 0 &&
+          rawPlan[0] &&
+          typeof rawPlan[0] === 'object' &&
+          typeof (rawPlan[0] as { swapInfo?: { label?: unknown } }).swapInfo?.label === 'string'
+            ? (rawPlan[0] as { swapInfo: { label: string } }).swapInfo.label
+            : null
+        const payloadQuote =
+          quote.rawQuote && typeof quote.rawQuote === 'object' && !Array.isArray(quote.rawQuote)
+            ? (quote.rawQuote as Record<string, unknown>)
+            : quote
+        const prebuiltRouterProg =
+          typeof payloadQuote.routerProgramId === 'string' && payloadQuote.routerProgramId.length > 0
+            ? payloadQuote.routerProgramId
+            : undefined
+        const KNOWN_ROUTER_BY_PROVIDER: Partial<Record<RelayAggregatorId, string>> = {
+          jupiter: 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4',
+          dflow: 'DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH',
+          okx: 'proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u',
+          titan: 'T1TANpTeScyeqVzzgNViGDNrkQ6qHz9KrSBS4aNXvGT',
+        }
+        const quoteTargetProgramId = prebuiltRouterProg ?? KNOWN_ROUTER_BY_PROVIDER[resolvedProvider]
         setSwapQuoteOut(outAmt)
-        setSwapQuoteProvider('jupiter')
+        setSwapQuoteProvider(resolvedProvider)
+        setSwapQuoteVenue(firstVenue)
         setSwapQuoteRelayerPubkey(null)
-        setSwapQuoteRaw(quote)
+        setSwapQuoteRaw(payloadQuote)
         setSwapQuoteShard(shardId)
         setSwapQuoteNetIn(
           netInHeader ?? (typeof quote.inAmount === 'string' ? quote.inAmount : rawAmt.toString()),
@@ -2704,7 +2765,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
               feeOnOutput,
               outputCount: 2,
               omitNf1: false,
-              targetProgramId: AUDREN_AUDITED_SWAP_ROUTERS[0],
+              ...(quoteTargetProgramId ? { targetProgramId: quoteTargetProgramId } : {}),
               ...(pinnedRelayer ? { relayerPubkey: pinnedRelayer } : {}),
             })
             if (seq !== swapQuoteSeqRef.current || controller.signal.aborted) return
@@ -2785,6 +2846,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         useRelayer,
         swapEscrowShard,
         swapFeeOnOutput,
+        swapProviderChoice,
         currentSwapQuoteKey,
       )
     }, 350)
@@ -2803,6 +2865,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     swapAmount,
     swapSlippageBps,
     swapFeeOnOutput,
+    swapProviderChoice,
     cluster,
     relayUrl,
     gatewayAuthEpoch,
@@ -3206,6 +3269,16 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       const relayScope = `${targetCluster}|${relayUrl}`
       const pinnedRelayer =
         pinnedRelayerRef.current?.scope === relayScope ? pinnedRelayerRef.current.pubkey : undefined
+      const maxTargetByChoice: Partial<Record<RelayAggregatorId, string>> = {
+        jupiter: 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4',
+        dflow: 'DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH',
+        okx: 'proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u',
+        titan: 'T1TANpTeScyeqVzzgNViGDNrkQ6qHz9KrSBS4aNXvGT',
+      }
+      const maxTargetProgramId =
+        swapProviderChoice === 'auto'
+          ? maxTargetByChoice[swapQuoteProvider ?? 'jupiter']
+          : maxTargetByChoice[swapProviderChoice]
       const fq = await client.getFeeQuote({
         cluster: targetCluster,
         op: 'exec_escrow',
@@ -3214,7 +3287,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         feeOnOutput: false,
         outputCount: economyMode ? 1 : 2,
         omitNf1: false,
-        targetProgramId: AUDREN_AUDITED_SWAP_ROUTERS[0],
+        ...(maxTargetProgramId ? { targetProgramId: maxTargetProgramId } : {}),
         ...(pinnedRelayer ? { relayerPubkey: pinnedRelayer } : {}),
       })
       if (!isCurrent()) return
@@ -6007,6 +6080,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
 
       let activeQuoteRaw: unknown = swapQuoteRaw
       let activeQuoteOut: string = swapQuoteOut
+      let winningProvider: RelayAggregatorId = swapQuoteProvider ?? 'jupiter'
 
       if (!useRelayer) {
         const expectedNetIn = inMintInfo.transferFee
@@ -6015,16 +6089,20 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         if (expectedNetIn <= 0n) {
           throw new Error('Net swap input after Token-2022 TransferFeeConfig must be > 0')
         }
-        const quotedIn =
+        const quotedIn = swapQuoteNetIn ?? (
           activeQuoteRaw && typeof activeQuoteRaw === 'object' && 'inAmount' in activeQuoteRaw
             ? String((activeQuoteRaw as { inAmount?: unknown }).inAmount ?? '')
             : ''
+        )
         if (quotedIn !== expectedNetIn.toString()) {
-          const requoteRes = await fetch('/api/jupiter/quote', {
+          const requoteRes = await fetch('/api/swap/quote', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
               cluster,
+              provider: swapProviderChoice,
+              poolId: 0,
+              shardId: escrowShard,
               inputMint: inMintStr,
               outputMint: swapOutMint,
               amount: expectedNetIn.toString(),
@@ -6033,11 +6111,32 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
             }),
           })
           const requoted = (await requoteRes.json()) as Record<string, unknown>
+          if (!isPreSubmitActive()) return
           if (!requoteRes.ok || typeof requoted.outAmount !== 'string') {
             throw new Error(String(requoted.error ?? 'Failed to refresh swap quote for resolved input amount'))
           }
-          activeQuoteRaw = requoted
+          const prevOut = parseBigIntSafe(activeQuoteOut)
+          const nextOut = parseBigIntSafe(requoted.outAmount)
+          if (prevOut !== null && nextOut !== null) {
+            const minAcceptable = (prevOut * BigInt(10_000 - safeSlippageBps)) / 10_000n
+            if (nextOut < minAcceptable) {
+              throw new Error('Refreshed swap quote moved beyond your slippage tolerance; review the updated quote and retry')
+            }
+          }
+          activeQuoteRaw =
+            requoted.rawQuote && typeof requoted.rawQuote === 'object' && !Array.isArray(requoted.rawQuote)
+              ? requoted.rawQuote
+              : requoted
           activeQuoteOut = requoted.outAmount
+          if (
+            requoted.provider === 'jupiter' ||
+            requoted.provider === 'dflow' ||
+            requoted.provider === 'okx' ||
+            requoted.provider === 'titan' ||
+            requoted.provider === 'bedrock'
+          ) {
+            winningProvider = requoted.provider
+          }
         }
       }
 
@@ -6049,13 +6148,15 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       let relayerFeeRecipient: string | null = null
       let relaySetupAtas: RelaySetupAta[] = []
       let directLookupTables: Record<string, string[]> | undefined
-      const routeHops =
-        activeQuoteRaw &&
-        typeof activeQuoteRaw === 'object' &&
-        Array.isArray((activeQuoteRaw as { routePlan?: unknown }).routePlan)
-          ? (activeQuoteRaw as { routePlan: unknown[] }).routePlan.length
-          : 0
-      let swapRouterCuLimit = routeHops > 1 ? 600_000 : 350_000
+      const routeHops = (() => {
+        if (activeQuoteRaw && typeof activeQuoteRaw === 'object') {
+          const rec = activeQuoteRaw as { routePlan?: unknown; route?: { steps?: unknown } }
+          if (Array.isArray(rec.routePlan) && rec.routePlan.length > 0) return rec.routePlan.length
+          if (Array.isArray(rec.route?.steps) && rec.route.steps.length > 0) return rec.route.steps.length
+        }
+        return winningProvider === 'okx' ? 2 : 0
+      })()
+      const swapRouterCuLimit = routeHops > 1 ? 600_000 : 350_000
       const computeExecBaseCu = (inTp: string, outTp: string) =>
         Math.max(CU_LIMIT_EXEC_VIA_ESCROW_BASE, 285_000) +
         (inTp === TOKEN_2022_PROGRAM_ID || outTp === TOKEN_2022_PROGRAM_ID ? 25_000 : 0)
@@ -6063,18 +6164,18 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         1_400_000,
         computeExecBaseCu(inTokenProgram, outTokenProgram) + swapRouterCuLimit,
       )
-      let winningProvider: RelayAggregatorId = swapQuoteProvider ?? 'jupiter'
 
       // Both Direct Self-Pay and Gateway v1 relayed swaps build the router CPI instruction via
-      // `/api/jupiter/swap-instructions` (zero DEX proxy dependency inside the Gateway).
+      // `/api/swap/instructions` (zero DEX proxy dependency inside the Gateway).
       if (!useRelayer && !connected) {
         throw new Error('Connect a wallet or enable Audren Gateway')
       }
-      const routeRes = await fetch('/api/jupiter/swap-instructions', {
+      const routeRes = await fetch('/api/swap/instructions', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           cluster,
+          provider: winningProvider,
           quoteResponse: activeQuoteRaw,
           poolId: 0,
           shardId: escrowShard,
@@ -6114,7 +6215,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
           `Blocked unapproved swap router program ${routerProg} (not in AUDREN_AUDITED_SWAP_ROUTERS).`,
         )
       }
-      winningProvider = builtRoute.provider ?? 'jupiter'
+      winningProvider = builtRoute.provider ?? winningProvider
       if (
         !wellKnownIn &&
         !localInMeta.tokenProgram &&
@@ -6135,16 +6236,19 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       hydrateMintMeta(swapOutMint, undefined, outTokenProgram)
       const rawRouterAccounts = builtRoute.swapInstruction.accounts
       const routerIxData = fromBase64(builtRoute.swapInstruction.data)
-      if (
+      const t22CuBonus =
+        inTokenProgram === TOKEN_2022_PROGRAM_ID || outTokenProgram === TOKEN_2022_PROGRAM_ID
+          ? 25_000
+          : 0
+      const builtTotalCu =
         typeof builtRoute.computeUnitLimit === 'number' &&
         Number.isInteger(builtRoute.computeUnitLimit) &&
         builtRoute.computeUnitLimit > 0
-      ) {
-        swapRouterCuLimit = Math.max(swapRouterCuLimit, builtRoute.computeUnitLimit)
-      }
+          ? builtRoute.computeUnitLimit + t22CuBonus
+          : 0
       swapCuLimit = Math.min(
         1_400_000,
-        computeExecBaseCu(inTokenProgram, outTokenProgram) + swapRouterCuLimit,
+        Math.max(computeExecBaseCu(inTokenProgram, outTokenProgram) + swapRouterCuLimit, builtTotalCu),
       )
 
       if (useRelayer) {
@@ -6713,10 +6817,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
           )
           setupAtaCu += inTokenProgram === TOKEN_2022_PROGRAM_ID ? 45_000 : 30_000
         }
-        const execMainCu = Math.min(
-          1_400_000,
-          computeExecBaseCu(inTokenProgram, outTokenProgram) + swapRouterCuLimit,
-        )
+        const execMainCu = swapCuLimit
         const baseCuLimit = Math.min(1_400_000, execMainCu + setupAtaCu)
         const combinedCuLimit = Math.min(
           1_400_000,
@@ -6756,8 +6857,13 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
           ? 'Swap submitted to Solana; confirmation timed out at the proxy. Check Solscan and click Sync RPC before retrying.'
           : `Swapped ${swapAmount} ${inSym} -> ${getTokenMeta(swapOutMint).symbol} via Escrow #${escrowShard} (${winningProvider})${inputNotes.length === 2 ? ' · 2-note consolidation' : ''}`,
       })
-      setSwapEscrowShard(pickRandomEscrowShard(NUM_ESCROW_SHARDS))
-      setSwapQuoteShard(null)
+      clearSwapQuoteState()
+      const nextShardCandidate = pickRandomEscrowShard(NUM_ESCROW_SHARDS)
+      setSwapEscrowShard(
+        nextShardCandidate === escrowShard
+          ? (escrowShard + 1) % NUM_ESCROW_SHARDS
+          : nextShardCandidate,
+      )
       setStatusMsg(
         swapPending
           ? 'Swap broadcast submitted (confirmation pending). Syncing CompactWalletStore…'
@@ -8339,11 +8445,61 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                           placeholder="0.05"
                         />
                       </div>
+                      {cluster === 'mainnet' && (
+                        <div className="lv-field-block">
+                          <label className="lv-label">DEX aggregator</label>
+                          <div className="lv-quick-pills">
+                            <button
+                              type="button"
+                              className={`lv-quick-pill mono ${swapProviderChoice === 'auto' ? 'is-active' : ''}`}
+                              onClick={() => setSwapProviderChoice('auto')}
+                            >
+                              Auto (Best)
+                            </button>
+                            {(
+                              [
+                                { id: 'jupiter', label: 'Jupiter' },
+                                { id: 'dflow', label: 'DFlow' },
+                                { id: 'okx', label: 'OKX' },
+                                { id: 'titan', label: 'Titan' },
+                                { id: 'bedrock', label: 'Bedrock' },
+                              ] as const
+                            ).map((agg) => {
+                              const status = swapAggregators.find((a) => a.id === agg.id)
+                              const enabled =
+                                agg.id === 'bedrock'
+                                  ? false
+                                  : status
+                                    ? status.enabled
+                                    : agg.id === 'jupiter'
+                              return (
+                                <button
+                                  key={agg.id}
+                                  type="button"
+                                  disabled={!enabled}
+                                  title={
+                                    enabled
+                                      ? `Route via ${agg.label}`
+                                      : agg.id === 'bedrock'
+                                        ? 'Bedrock is supported in @audren-xyz/sdk AudrenSwapRouter with a custom AUDITED_SWAP_ROUTER_PROGRAMS allowlist'
+                                        : `${agg.label} is supported via AudrenSwapRouter (add ${agg.id.toUpperCase()} API credentials on your Worker to enable)`
+                                  }
+                                  className={`lv-quick-pill mono ${swapProviderChoice === agg.id ? 'is-active' : ''}`}
+                                  onClick={() => setSwapProviderChoice(agg.id)}
+                                >
+                                  {agg.label}
+                                </button>
+                              )
+                            })}
+                          </div>
+                        </div>
+                      )}
                       <div className="lv-quote-card">
                         <div className="lv-quote-head">
                           <span>
                             Live escrow quote
                             {swapQuoteProvider ? ` · ${swapQuoteProvider}` : ''}
+                            {swapQuoteVenue ? ` (${swapQuoteVenue})` : ''}
                           </span>
                           {swapQuoteLoading && <Loader2 size={13} className="spin" />}
                         </div>

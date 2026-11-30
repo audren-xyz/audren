@@ -772,8 +772,154 @@ async function main() {
     throw new Error("apps/web/worker/index.ts must use redirect: 'manual' (Cloudflare workerd throws on redirect: 'error')")
   }
 
+  // Multi-aggregator Worker routes: GET /api/swap/aggregators, POST /api/swap/quote (auto racing), POST /api/swap/instructions
+  const {
+    AUDREN_AUDITED_SWAP_ROUTERS: auditedRouters,
+    deriveEscrowPdaSync: deriveEscrow,
+    deriveAssociatedTokenAddressSync: deriveAta,
+    CLASSIC_TOKEN_PROGRAM_ID: splTokenProg,
+    WSOL_MINT: wsolMint,
+  } = await import('@audren-xyz/sdk')
+  const usdcMint = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+  const escrow0 = deriveEscrow(0, 2).address
+  const escrowIn = deriveAta(escrow0, wsolMint, splTokenProg).address
+  const escrowOut = deriveAta(escrow0, usdcMint, splTokenProg).address
+  const swapEnv = {
+    ...dummyEnv,
+    JUPITER_API_KEY: 'test-jup-key',
+    DFLOW_API_KEY: 'test-dflow-key',
+    OKX_API_KEY: 'test-okx-key',
+    OKX_SECRET_KEY: 'test-okx-secret',
+    OKX_PASSPHRASE: 'test-okx-pass',
+    TITAN_API_KEY: 'test-titan-key',
+    BEDROCK_API_URL: 'https://bedrock.example.com',
+  }
+  const aggListRes = await webWorker.fetch(
+    new Request('https://audren.xyz/api/swap/aggregators', { method: 'GET' }),
+    swapEnv,
+  )
+  if (aggListRes.status !== 200) {
+    throw new Error(`GET /api/swap/aggregators expected 200, got ${aggListRes.status}`)
+  }
+  const aggListJson = (await aggListRes.json()) as { aggregators: Array<{ id: string; enabled: boolean }> }
+  if (aggListJson.aggregators.length !== 5 || !aggListJson.aggregators.every((a) => a.enabled)) {
+    throw new Error(`Expected all 5 aggregators enabled on /api/swap/aggregators, got ${JSON.stringify(aggListJson.aggregators)}`)
+  }
+  const mockRouterAccounts = [
+    { pubkey: escrow0, isSigner: true, isWritable: false },
+    { pubkey: escrowIn, isSigner: false, isWritable: true },
+    { pubkey: escrowOut, isSigner: false, isWritable: true },
+  ]
+  const origSwapFetch = globalThis.fetch
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const u = String(input)
+    if (u.startsWith('https://api.jup.ag/swap/v1/quote')) {
+      return Response.json({ inputMint: wsolMint, outputMint: usdcMint, inAmount: '10000000', outAmount: '704000', routePlan: [{ swapInfo: { label: 'Raydium' }, percent: 100 }] })
+    }
+    if (u.startsWith('https://quote-api.dflow.net/quote')) {
+      return Response.json({ inputMint: wsolMint, outputMint: usdcMint, inAmount: '10000000', outAmount: '704200', routePlan: [{ venue: 'Meteora' }] })
+    }
+    if (u.startsWith('https://web3.okx.com/api/v6/dex/aggregator/swap-instruction')) {
+      return Response.json({
+        code: '0',
+        data: [{
+          routerResult: { toTokenAmount: '705500', dexRouterList: [{ dexProtocol: { dexName: 'Whirlpool', percent: '100' } }] },
+          instructionLists: [{ programId: auditedRouters[4], accounts: mockRouterAccounts, data: 'AQID' }],
+          addressLookupTableAccount: [],
+        }],
+      })
+    }
+    if (u.startsWith('https://api.titan.exchange/api/v1/quote/swap')) {
+      return Response.json({
+        inputMint: wsolMint,
+        outputMint: usdcMint,
+        metadata: { ExpectedWinner: 'orca' },
+        quotes: { orca: { inAmount: '10000000', outAmount: '704900', steps: [{ label: 'Orca' }], instructions: [{ p: auditedRouters[3], a: mockRouterAccounts, d: 'AQID' }] } },
+      })
+    }
+    if (u.startsWith('https://bedrock.example.com/quote')) {
+      throw new Error('upstream fetch failed at https://secret-bedrock.example.com/key=123')
+    }
+    throw new Error(`Unexpected fetch during /api/swap test: ${u}`)
+  }) as typeof fetch
+  try {
+    // Non-string provider and same-mint must fail cleanly with HTTP 400 (never 500)
+    const badProvRes = await webWorker.fetch(
+      new Request('https://audren.xyz/api/swap/quote', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: 'https://audren.xyz', 'sec-fetch-site': 'same-origin' },
+        body: JSON.stringify({ cluster: 'mainnet', provider: 123, inputMint: wsolMint, outputMint: usdcMint, amount: '10000000' }),
+      }),
+      swapEnv,
+    )
+    if (badProvRes.status !== 400) {
+      throw new Error(`Non-string provider expected 400, got ${badProvRes.status}`)
+    }
+    const sameMintRes = await webWorker.fetch(
+      new Request('https://audren.xyz/api/swap/quote', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: 'https://audren.xyz', 'sec-fetch-site': 'same-origin' },
+        body: JSON.stringify({ cluster: 'mainnet', inputMint: wsolMint, outputMint: wsolMint, amount: '10000000' }),
+      }),
+      swapEnv,
+    )
+    if (sameMintRes.status !== 400) {
+      throw new Error(`Same input/output mint expected 400, got ${sameMintRes.status}`)
+    }
+
+    const autoQuoteRes = await webWorker.fetch(
+      new Request('https://audren.xyz/api/swap/quote', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: 'https://audren.xyz', 'sec-fetch-site': 'same-origin' },
+        body: JSON.stringify({ cluster: 'mainnet', provider: 'auto', poolId: 0, shardId: 2, inputMint: wsolMint, outputMint: usdcMint, amount: '10000000', slippageBps: 50 }),
+      }),
+      swapEnv,
+    )
+    if (autoQuoteRes.status !== 200) {
+      throw new Error(`POST /api/swap/quote expected 200, got ${autoQuoteRes.status}: ${await autoQuoteRes.text()}`)
+    }
+    const autoQuoteJson = (await autoQuoteRes.json()) as {
+      provider: string
+      outAmount: string
+      rawQuote: Record<string, unknown>
+      candidates: Array<{ provider: string; error?: string }>
+    }
+    if (autoQuoteJson.provider !== 'okx' || autoQuoteJson.outAmount !== '705500' || autoQuoteJson.candidates.length !== 5) {
+      throw new Error(`Expected OKX to win 5-way auto race, got ${JSON.stringify(autoQuoteJson)}`)
+    }
+    const bedrockCand = autoQuoteJson.candidates.find((c) => c.provider === 'bedrock')
+    if (!bedrockCand?.error || bedrockCand.error.includes('secret-bedrock') || !bedrockCand.error.includes('[redacted-url]')) {
+      throw new Error(`Expected redacted URL in failing candidate error, got ${JSON.stringify(bedrockCand)}`)
+    }
+    const buildIxRes = await webWorker.fetch(
+      new Request('https://audren.xyz/api/swap/instructions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: 'https://audren.xyz', 'sec-fetch-site': 'same-origin' },
+        body: JSON.stringify({
+          cluster: 'mainnet',
+          provider: 'okx',
+          quoteResponse: autoQuoteJson.rawQuote,
+          poolId: 0,
+          shardId: 2,
+          inputMint: wsolMint,
+          outputMint: usdcMint,
+        }),
+      }),
+      swapEnv,
+    )
+    if (buildIxRes.status !== 200) {
+      throw new Error(`POST /api/swap/instructions expected 200, got ${buildIxRes.status}: ${await buildIxRes.text()}`)
+    }
+    const builtIxJson = (await buildIxRes.json()) as { provider: string; swapInstruction: { programId: string } }
+    if (builtIxJson.provider !== 'okx' || builtIxJson.swapInstruction.programId !== auditedRouters[4]) {
+      throw new Error(`Unexpected /api/swap/instructions payload: ${JSON.stringify(builtIxJson)}`)
+    }
+  } finally {
+    globalThis.fetch = origSwapFetch
+  }
+
   console.log(
-    `Audren v1.3.0 full crypto + GlobalRootHistory + Bech32m + Pool #0 ALT (${v0Wire.byteLength} B v0) + Worker CSRF/headers/OpenPage23/Layer1-Screening + WASM prover audit PASSED (192 B Groth16 in ${ms} ms)`,
+    `Audren v1.3.0 full crypto + GlobalRootHistory + Bech32m + Pool #0 ALT (${v0Wire.byteLength} B v0) + Worker CSRF/headers/OpenPage23/Layer1-Screening/5-Aggregator-Router + WASM prover audit PASSED (192 B Groth16 in ${ms} ms)`,
   )
 }
 

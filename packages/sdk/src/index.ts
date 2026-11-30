@@ -7,6 +7,7 @@ export * from './layout.js';
 export * from './store.js';
 export * from './scanner.js';
 export * from './swap.js';
+export * from './aggregators.js';
 export * from './relayer.js';
 export * from './instructions.js';
 export * from './token2022.js';

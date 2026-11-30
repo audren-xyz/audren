@@ -1,0 +1,2105 @@
+import {
+  AUDREN_PROGRAM_ID,
+  CLASSIC_TOKEN_PROGRAM_ID,
+  CU_LIMIT_EXEC_VIA_ESCROW_BASE,
+  TOKEN_2022_PROGRAM_ID,
+} from './constants.js';
+import { deriveEscrowPda } from './pda.js';
+import { AUDREN_AUDITED_SWAP_ROUTERS, type RelayAggregatorId } from './relayer.js';
+import {
+  JUPITER_CPI_EXCLUDED_DEXES,
+  prepareEscrowAccounts,
+  type PreparedEscrowAccounts,
+  type RouterSwapInstruction,
+} from './swap.js';
+
+/**
+ * Plug-and-Play Multi-Aggregator Swap Router for Audren `ExecViaEscrow` (`Tag 6`).
+ *
+ * Abstracts away provider-specific authentication (API keys, Bearer tokens, OKX WebCrypto
+ * HMAC-SHA256 signing), endpoint paths, quote-time vs. instruction-time `escrow` PDA binding,
+ * fee account styles (ATA vs. owner wallet), wrapper-instruction stripping, PDA-CPI excluded
+ * venue filtering, calibrated Compute Unit budgets, and `'auto'` parallel best-price racing
+ * across Jupiter, DFlow, OKX, Titan, Bedrock, and custom operator adapters.
+ *
+ * Zero runtime dependencies; uses `redirect: 'manual'` everywhere for full Cloudflare Workers
+ * (`workerd`), Node.js 22+, Bun, Deno, and browser compatibility.
+ */
+
+export type SwapAggregatorId = RelayAggregatorId;
+export type SwapAggregatorSelection = SwapAggregatorId | 'auto' | (string & {});
+
+export const SINGLE_HOP_ROUTER_CU_HEADROOM = 350_000;
+export const MULTI_HOP_ROUTER_CU_HEADROOM = 550_000;
+export const MAX_AGGREGATOR_TX_CU_LIMIT = 1_400_000;
+/** On-chain `ExecViaEscrow` (`program/src/lib.rs`) hard ceiling for CPI router account metas. */
+export const MAX_EXEC_ROUTER_CPI_ACCOUNTS = 64;
+/** Safe unique router account ceiling leaving headroom for Audren's fixed `ExecViaEscrow` accounts inside Solana Tx v1's 64-key cap. */
+export const MAX_TX_V1_UNIQUE_ROUTER_ACCOUNTS = 46;
+
+const COMPUTE_BUDGET_PROGRAM = 'ComputeBudget111111111111111111111111111111';
+const ATA_PROGRAM = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';
+const SYSTEM_PROGRAM = '11111111111111111111111111111111';
+
+const WRAPPER_PROGRAMS = new Set<string>([
+  COMPUTE_BUDGET_PROGRAM,
+  ATA_PROGRAM,
+  SYSTEM_PROGRAM,
+  CLASSIC_TOKEN_PROGRAM_ID,
+  TOKEN_2022_PROGRAM_ID,
+]);
+
+export interface SwapAggregatorCapabilities {
+  supportsPlatformFeeBps: boolean;
+  supportsSwapInstructions: boolean;
+  /** True when the provider binds `escrowPubkey` at quote time (Titan, OKX). */
+  quoteRequiresUserPubkey: boolean;
+  /** Fee side charged by this aggregator in ExactIn mode. */
+  feeSide: 'output' | 'input' | 'either';
+  /** Whether `feeAccount` expects the token ATA (Jupiter/DFlow/Titan) or owner wallet (OKX/Bedrock). */
+  feeAccountStyle: 'ata' | 'owner_wallet';
+}
+
+export interface SwapRouteLegSummary {
+  label: string;
+  ammKey?: string;
+  inputMint: string;
+  outputMint: string;
+  inAmount: string;
+  outAmount: string;
+  percent?: number;
+}
+
+export interface NormalizedSwapQuote {
+  provider: string;
+  inputMint: string;
+  outputMint: string;
+  inAmount: string;
+  outAmount: string;
+  otherAmountThreshold: string;
+  slippageBps: number;
+  priceImpactPct?: string | null;
+  platformFee?: {
+    amount: string;
+    feeBps: number;
+    mint: string;
+  } | null;
+  routePlan: Array<{ swapInfo: SwapRouteLegSummary; percent?: number }>;
+  contextSlot?: number | null;
+  latencyMs: number;
+  rawQuote: Record<string, unknown>;
+}
+
+export interface NormalizedSwapInstructions {
+  provider: string;
+  swapInstruction: RouterSwapInstruction;
+  addressLookupTableAddresses: string[];
+  computeUnitLimit: number;
+  feeAccount: string | null;
+}
+
+export interface SwapAdapterQuoteRequest {
+  inputMint: string;
+  outputMint: string;
+  amount: string;
+  slippageBps: number;
+  onlyDirectRoutes?: boolean;
+  maxAccounts?: number;
+  excludeDexes?: readonly string[];
+  platformFeeBps?: number;
+  /** Fee collector owner wallet (for `feeAccountStyle: 'owner_wallet'`, e.g. OKX/Bedrock). */
+  feeOwnerWallet?: string;
+  /** Fee collector token ATA (for `feeAccountStyle: 'ata'`, e.g. Jupiter/DFlow/Titan). */
+  feeAccountAta?: string;
+  /** Isolated Audren `escrow` PDA (required at quote time for Titan & OKX). */
+  escrowPubkey?: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface SwapAdapterInstructionsRequest {
+  quoteResponse: Record<string, unknown>;
+  escrowPubkey: string;
+  inputMint: string;
+  outputMint: string;
+  feeAccountAta?: string;
+  feeOwnerWallet?: string;
+  platformFeeBps?: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface SwapAggregatorAdapter {
+  readonly id: string;
+  readonly name: string;
+  readonly capabilities: SwapAggregatorCapabilities;
+  isConfigured(): boolean;
+  quote(req: SwapAdapterQuoteRequest): Promise<NormalizedSwapQuote>;
+  swapInstructions(req: SwapAdapterInstructionsRequest): Promise<NormalizedSwapInstructions>;
+}
+
+export interface SwapProviderStatus {
+  id: string;
+  name: string;
+  enabled: boolean;
+  configured: boolean;
+  isDefault: boolean;
+  capabilities: SwapAggregatorCapabilities;
+}
+
+export interface SwapQuoteCandidate {
+  provider: string;
+  outAmount?: string;
+  latencyMs?: number;
+  error?: string;
+}
+
+export interface AudrenSwapQuoteRequest extends SwapAdapterQuoteRequest {
+  /** Specific provider id or `'auto'` to race all active providers for best `outAmount`. */
+  provider?: SwapAggregatorSelection;
+  /** Used to derive `escrowPubkey` automatically if omitted (defaults to pool 0, shard 0). */
+  poolId?: number;
+  shardId?: number;
+  programId?: string;
+  /** Optional per-request router allowlist override (checked for prebuilt adapters like OKX/Titan). */
+  allowedRouterPrograms?: readonly string[];
+  /** Optional per-request opt-out of prebuilt router allowlist checks. */
+  allowUnverifiedRouter?: boolean;
+}
+
+export interface AudrenSwapQuoteResult {
+  winner: NormalizedSwapQuote;
+  candidates: SwapQuoteCandidate[];
+  escrowPubkey: string;
+}
+
+export interface AudrenBuildSwapInstructionsRequest {
+  provider: string;
+  quoteResponse: Record<string, unknown>;
+  escrowPubkey: string;
+  inputMint: string;
+  outputMint: string;
+  feeAccountAta?: string;
+  feeOwnerWallet?: string;
+  platformFeeBps?: number;
+  allowedRouterPrograms?: readonly string[];
+  allowUnverifiedRouter?: boolean;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface AudrenPlanPrivateSwapRequest {
+  poolId: number;
+  shardId: number;
+  inputMint: string;
+  outputMint: string;
+  amount: string;
+  slippageBps: number;
+  provider?: SwapAggregatorSelection;
+  inputTokenProgram?: string;
+  outputTokenProgram?: string;
+  onlyDirectRoutes?: boolean;
+  maxAccounts?: number;
+  excludeDexes?: readonly string[];
+  platformFeeBps?: number;
+  feeAccountAta?: string;
+  feeOwnerWallet?: string;
+  extraWritablePubkeys?: readonly string[];
+  allowedRouterPrograms?: readonly string[];
+  allowUnverifiedRouter?: boolean;
+  programId?: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface AudrenPlannedPrivateSwap {
+  provider: string;
+  quote: NormalizedSwapQuote;
+  candidates: SwapQuoteCandidate[];
+  instructions: NormalizedSwapInstructions;
+  prepared: PreparedEscrowAccounts;
+}
+
+export interface JupiterAdapterConfig {
+  apiKey?: string;
+  /** Defaults to `https://api.jup.ag` (appends `/swap/v1` if omitted). */
+  apiUrl?: string;
+  fetchImpl?: typeof fetch;
+}
+
+export interface DFlowAdapterConfig {
+  apiKey?: string;
+  /** Defaults to `https://quote-api.dflow.net`. */
+  apiUrl?: string;
+  fetchImpl?: typeof fetch;
+}
+
+export interface OkxAdapterConfig {
+  apiKey?: string;
+  secretKey?: string;
+  passphrase?: string;
+  /** Defaults to `https://web3.okx.com`. */
+  apiUrl?: string;
+  fetchImpl?: typeof fetch;
+}
+
+export interface TitanAdapterConfig {
+  apiKey?: string;
+  /** Defaults to `https://api.titan.exchange/api/v1` when `apiKey` is provided. */
+  apiUrl?: string;
+  fetchImpl?: typeof fetch;
+}
+
+export interface BedrockAdapterConfig {
+  apiUrl?: string;
+  apiKey?: string;
+  fetchImpl?: typeof fetch;
+}
+
+export interface AudrenSwapRouterConfig {
+  jupiter?: JupiterAdapterConfig;
+  dflow?: DFlowAdapterConfig;
+  okx?: OkxAdapterConfig;
+  titan?: TitanAdapterConfig;
+  bedrock?: BedrockAdapterConfig;
+  customAdapters?: readonly SwapAggregatorAdapter[];
+  /** Restrict active adapters to this allowlist (defaults to all registered adapters). */
+  enabledProviders?: readonly string[];
+  /** Default selection when `provider` is omitted in `quote()` / `planPrivateSwap()` (defaults to `'auto'`). */
+  defaultProvider?: SwapAggregatorSelection;
+  /** Default HTTP timeout in ms (defaults to `10_000`). */
+  timeoutMs?: number;
+  /** Default router program allowlist (defaults to `AUDREN_AUDITED_SWAP_ROUTERS`). */
+  allowedRouterPrograms?: readonly string[];
+  /** Disable fail-closed `AUDREN_AUDITED_SWAP_ROUTERS` validation by default (use with caution). */
+  allowUnverifiedRouter?: boolean;
+  /** Optional custom `fetch` implementation for testing or proxying. */
+  fetchImpl?: typeof fetch;
+}
+
+export function computeAggregatorExecCuLimit(params: {
+  reportedRouterCu?: number;
+  routeHopCount?: number | null;
+  forceMultiHopHeadroom?: boolean;
+}): number {
+  const reported =
+    typeof params.reportedRouterCu === 'number' &&
+    Number.isFinite(params.reportedRouterCu) &&
+    params.reportedRouterCu > 0
+      ? Math.trunc(params.reportedRouterCu)
+      : null;
+  const hopCount =
+    typeof params.routeHopCount === 'number' &&
+    Number.isFinite(params.routeHopCount) &&
+    params.routeHopCount > 0
+      ? Math.trunc(params.routeHopCount)
+      : null;
+  const isSingleHopDirect = !params.forceMultiHopHeadroom && hopCount === 1;
+  const useMultiHopFloor =
+    params.forceMultiHopHeadroom === true ||
+    (hopCount !== null && hopCount > 1) ||
+    (!isSingleHopDirect && reported === null);
+  const minHeadroom = useMultiHopFloor ? MULTI_HOP_ROUTER_CU_HEADROOM : SINGLE_HOP_ROUTER_CU_HEADROOM;
+  const routerCu = Math.max(reported ?? minHeadroom, minHeadroom);
+  return Math.min(CU_LIMIT_EXEC_VIA_ESCROW_BASE + routerCu, MAX_AGGREGATOR_TX_CU_LIMIT);
+}
+
+function normalizeVenueName(raw: string): string {
+  return raw.toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+/**
+ * Returns the first PDA-CPI-hostile venue label present in `quote.routePlan`, or `null`
+ * if every leg is safe to execute through Audren's `ExecViaEscrow` (`Tag 6`) PDA CPI.
+ */
+export function findExcludedCpiVenue(
+  quote: Pick<NormalizedSwapQuote, 'routePlan'>,
+  excludedDexes: readonly string[] = JUPITER_CPI_EXCLUDED_DEXES,
+): string | null {
+  const normalizedExcluded = excludedDexes
+    .map((name) => ({ name, norm: normalizeVenueName(name) }))
+    .filter((entry) => entry.norm.length > 0);
+  if (normalizedExcluded.length === 0) return null;
+  for (const leg of quote.routePlan ?? []) {
+    const rawLabel = leg?.swapInfo?.label;
+    const label = typeof rawLabel === 'string' ? rawLabel.trim() : '';
+    if (!label) continue;
+    const norm = normalizeVenueName(label);
+    if (!norm) continue;
+    for (const ex of normalizedExcluded) {
+      if (norm === ex.norm || norm.includes(ex.norm)) {
+        return label;
+      }
+    }
+  }
+  return null;
+}
+
+const U64_MAX = 0xffff_ffff_ffff_ffffn;
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function defaultFetchImpl(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  return globalThis.fetch(input, init);
+}
+
+function validateAggregatorBaseUrl(raw: string, providerLabel: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || /[?#@]/.test(trimmed)) {
+    throw new Error(`${providerLabel} base URL must not contain credentials, query, or hash`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`${providerLabel} base URL is not a valid URL`);
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error(`${providerLabel} base URL must not contain credentials, query, or hash`);
+  }
+  const isHttps = parsed.protocol === 'https:';
+  const isLoopbackHttp =
+    parsed.protocol === 'http:' &&
+    (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
+  if (!isHttps && !isLoopbackHttp) {
+    throw new Error(`${providerLabel} base URL must use https:// (or http://localhost for local dev)`);
+  }
+  return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+}
+
+function buildFetchSignal(signal?: AbortSignal, timeoutMs = 10_000): AbortSignal | undefined {
+  if (signal) return signal;
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' && timeoutMs > 0) {
+    return AbortSignal.timeout(timeoutMs);
+  }
+  return undefined;
+}
+
+async function safeAggregatorFetch(
+  fetchImpl: typeof fetch,
+  url: string,
+  init: RequestInit,
+  providerLabel: string,
+): Promise<Response> {
+  const res = await fetchImpl(url, {
+    ...init,
+    // Cloudflare Workers (`workerd`) throws on `redirect: 'error'`; use `'manual'` and reject 3xx explicitly
+    redirect: 'manual',
+  });
+  if (res.status >= 300 && res.status < 400) {
+    await res.body?.cancel?.().catch(() => {});
+    throw new Error(`${providerLabel} returned unexpected HTTP ${res.status} redirect`);
+  }
+  return res;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let bin = '';
+  for (let i = 0; i < bytes.byteLength; i++) {
+    bin += String.fromCharCode(bytes[i]!);
+  }
+  return btoa(bin);
+}
+
+function parsePositiveUintString(v: unknown): bigint | null {
+  if (typeof v === 'bigint') {
+    return v > 0n && v <= U64_MAX ? v : null;
+  }
+  if (typeof v === 'number') {
+    if (!Number.isSafeInteger(v) || v <= 0) return null;
+    return BigInt(v);
+  }
+  if (typeof v !== 'string') return null;
+  if (!/^\d+$/.test(v) || v.length > 20) return null;
+  const bi = BigInt(v);
+  return bi > 0n && bi <= U64_MAX ? bi : null;
+}
+
+function validateQuoteParams(req: SwapAdapterQuoteRequest): void {
+  if (typeof req.inputMint !== 'string' || !req.inputMint.trim() || typeof req.outputMint !== 'string' || !req.outputMint.trim()) {
+    throw new RangeError('inputMint and outputMint must be non-empty mint pubkey strings');
+  }
+  if (req.inputMint === req.outputMint) {
+    throw new RangeError('inputMint and outputMint must be distinct');
+  }
+  if (typeof req.amount !== 'string' || parsePositiveUintString(req.amount) === null) {
+    throw new RangeError('amount must be a positive base-10 u64 integer string');
+  }
+  if (!Number.isInteger(req.slippageBps) || req.slippageBps < 0 || req.slippageBps >= 10_000) {
+    throw new RangeError('slippageBps must be an integer between 0 and 9999');
+  }
+  if (
+    req.platformFeeBps !== undefined &&
+    (!Number.isInteger(req.platformFeeBps) || req.platformFeeBps < 0 || req.platformFeeBps > 1_000)
+  ) {
+    throw new RangeError('platformFeeBps must be an integer between 0 and 1000');
+  }
+}
+
+function isValidRouterInstruction(v: unknown): v is RouterSwapInstruction {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+  const ix = v as Record<string, unknown>;
+  if (
+    typeof ix.programId !== 'string' ||
+    ix.programId.length === 0 ||
+    typeof ix.data !== 'string' ||
+    ix.data.length === 0 ||
+    !Array.isArray(ix.accounts)
+  ) {
+    return false;
+  }
+  return ix.accounts.every(
+    (a) =>
+      Boolean(a) &&
+      typeof a === 'object' &&
+      !Array.isArray(a) &&
+      typeof (a as Record<string, unknown>).pubkey === 'string' &&
+      ((a as Record<string, unknown>).pubkey as string).length > 0 &&
+      typeof (a as Record<string, unknown>).isSigner === 'boolean' &&
+      typeof (a as Record<string, unknown>).isWritable === 'boolean',
+  );
+}
+
+class PrebuiltRouteBoundsError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PrebuiltRouteBoundsError';
+  }
+}
+
+async function cancelBodyQuietly(res: Response): Promise<void> {
+  try {
+    await res.body?.cancel?.();
+  } catch {
+    // ignore already-locked or closed stream
+  }
+}
+
+function validatePrebuiltEscrowInstructionBounds(
+  ixs: readonly RouterSwapInstruction[],
+  escrowPubkey: string,
+  providerLabel: string,
+): RouterSwapInstruction {
+  const nonWrapper = ixs.filter((ix) => !WRAPPER_PROGRAMS.has(ix.programId));
+  if (nonWrapper.length !== 1) {
+    throw new PrebuiltRouteBoundsError(
+      `${providerLabel} route must expose exactly 1 non-wrapper swap instruction (got ${nonWrapper.length})`,
+    );
+  }
+  const swapIx = nonWrapper[0]!;
+  if (!swapIx.accounts.some((a) => a.pubkey === escrowPubkey)) {
+    throw new Error(`${providerLabel} did not include an escrow-signed swap instruction`);
+  }
+  if (swapIx.accounts.length > MAX_EXEC_ROUTER_CPI_ACCOUNTS) {
+    throw new PrebuiltRouteBoundsError(
+      `${providerLabel} route requires ${swapIx.accounts.length} router accounts (exceeds ExecViaEscrow max ${MAX_EXEC_ROUTER_CPI_ACCOUNTS})`,
+    );
+  }
+  const uniquePubkeys = new Set(swapIx.accounts.map((a) => a.pubkey)).size;
+  if (uniquePubkeys > MAX_TX_V1_UNIQUE_ROUTER_ACCOUNTS) {
+    throw new PrebuiltRouteBoundsError(
+      `${providerLabel} route requires ${uniquePubkeys} unique router accounts (exceeds Tx v1 safe budget ${MAX_TX_V1_UNIQUE_ROUTER_ACCOUNTS})`,
+    );
+  }
+  return swapIx;
+}
+
+function extractPrebuiltRouterProgramId(rawQuote: Record<string, unknown>): string | null {
+  if (typeof rawQuote.routerProgramId === 'string' && rawQuote.routerProgramId.length > 0) {
+    return rawQuote.routerProgramId;
+  }
+  return null;
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return new Promise((resolve) => setTimeout(resolve, ms));
+  if (signal.aborted) {
+    return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error('Aborted'));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason instanceof Error ? signal.reason : new Error('Aborted'));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 1. Jupiter Swap v1 Adapter
+// ---------------------------------------------------------------------------
+
+interface JupRoutePlanItem {
+  swapInfo?: {
+    ammKey?: string;
+    label?: string;
+    inputMint?: string;
+    outputMint?: string;
+    inAmount?: string;
+    outAmount?: string;
+  };
+  percent?: number;
+}
+
+interface JupQuoteRaw extends Record<string, unknown> {
+  inputMint?: string;
+  outputMint?: string;
+  inAmount?: string;
+  outAmount?: string;
+  otherAmountThreshold?: string;
+  slippageBps?: number;
+  priceImpactPct?: string;
+  contextSlot?: number;
+  platformFee?: { amount?: string; feeBps?: number } | null;
+  routePlan?: JupRoutePlanItem[];
+}
+
+export function createJupiterSwapAdapter(config: JupiterAdapterConfig = {}): SwapAggregatorAdapter {
+  const fetchImpl = config.fetchImpl ?? defaultFetchImpl;
+  const apiKey = config.apiKey?.trim() ?? '';
+  const rawUrl = config.apiUrl?.trim() ?? '';
+
+  const resolveBase = (): string => {
+    const base = validateAggregatorBaseUrl(rawUrl || 'https://api.jup.ag', 'Jupiter');
+    return base.endsWith('/swap/v1') ? base : `${base}/swap/v1`;
+  };
+
+  const makeHeaders = (): Record<string, string> => ({
+    accept: 'application/json',
+    'content-type': 'application/json',
+    ...(apiKey ? { 'x-api-key': apiKey } : {}),
+  });
+
+  const fetchWithRetry = async (
+    pathAndQuery: string,
+    init: { method?: string; body?: string; signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<Response> => {
+    const base = resolveBase();
+    const headers = makeHeaders();
+    const retryDelays = [300, 750];
+    let lastRes: Response | null = null;
+    for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+      const res = await safeAggregatorFetch(
+        fetchImpl,
+        `${base}${pathAndQuery}`,
+        {
+          method: init.method ?? 'GET',
+          headers,
+          body: init.body,
+          signal: buildFetchSignal(init.signal, init.timeoutMs ?? 10_000),
+        },
+        'Jupiter',
+      );
+      if (res.ok || (res.status !== 429 && res.status < 500)) return res;
+      lastRes = res;
+      if (attempt < retryDelays.length) {
+        await res.body?.cancel?.().catch(() => {});
+        const retryAfter = Number(res.headers.get('retry-after') ?? '');
+        const delayMs =
+          Number.isFinite(retryAfter) && retryAfter > 0
+            ? Math.min(Math.max(retryAfter * 1000, 250), 1_500)
+            : retryDelays[attempt]!;
+        await sleepAbortable(delayMs, init.signal);
+      }
+    }
+    return lastRes!;
+  };
+
+  return {
+    id: 'jupiter',
+    name: 'Jupiter Swap v1',
+    capabilities: {
+      supportsPlatformFeeBps: true,
+      supportsSwapInstructions: true,
+      quoteRequiresUserPubkey: false,
+      feeSide: 'output',
+      feeAccountStyle: 'ata',
+    },
+
+    isConfigured(): boolean {
+      return Boolean(apiKey || rawUrl);
+    },
+
+    async quote(req: SwapAdapterQuoteRequest): Promise<NormalizedSwapQuote> {
+      validateQuoteParams(req);
+      if (!this.isConfigured()) {
+        throw new Error('Jupiter adapter not configured (set apiKey or apiUrl)');
+      }
+      const t0 = Date.now();
+      const excluded = req.excludeDexes ?? JUPITER_CPI_EXCLUDED_DEXES;
+      const doFetch = async (directOnly: boolean): Promise<{ ok: true; data: JupQuoteRaw } | { ok: false; status: number }> => {
+        const qs = new URLSearchParams({
+          inputMint: req.inputMint,
+          outputMint: req.outputMint,
+          amount: req.amount,
+          slippageBps: String(req.slippageBps),
+          maxAccounts: String(req.maxAccounts ?? (directOnly ? 24 : 28)),
+          ...(excluded.length > 0 ? { excludeDexes: excluded.join(',') } : {}),
+          ...(directOnly ? { onlyDirectRoutes: 'true' } : {}),
+          ...(req.platformFeeBps && req.platformFeeBps > 0
+            ? { platformFeeBps: String(req.platformFeeBps) }
+            : {}),
+        });
+        const res = await fetchWithRetry(`/quote?${qs.toString()}`, {
+          signal: req.signal,
+          timeoutMs: req.timeoutMs,
+        });
+        if (!res.ok) {
+          await res.body?.cancel?.().catch(() => {});
+          return { ok: false, status: res.status };
+        }
+        const json = await res.json();
+        if (!isPlainObject(json)) throw new Error('Jupiter returned non-object quote JSON');
+        return { ok: true, data: json as JupQuoteRaw };
+      };
+
+      const wantDirect = req.onlyDirectRoutes ?? true;
+      let first = await doFetch(wantDirect);
+      if (
+        !first.ok &&
+        wantDirect &&
+        req.onlyDirectRoutes === undefined &&
+        !req.signal?.aborted &&
+        (first.status === 400 || first.status === 404)
+      ) {
+        first = await doFetch(false);
+      }
+      if (!first.ok) throw new Error(`Jupiter quote HTTP ${first.status}`);
+      const raw = first.data;
+      const outBi = parsePositiveUintString(raw.outAmount);
+      if (outBi === null) throw new Error('Jupiter returned invalid or zero outAmount');
+
+      const routePlan = (Array.isArray(raw.routePlan) ? raw.routePlan : [])
+        .filter((item): item is NonNullable<typeof item> => Boolean(item && typeof item === 'object'))
+        .map((item) => {
+          const si = item.swapInfo && typeof item.swapInfo === 'object' ? item.swapInfo : {};
+          const leg: SwapRouteLegSummary = {
+            label: typeof si.label === 'string' && si.label.trim() ? si.label.trim() : 'Jupiter',
+            ammKey: si.ammKey,
+            inputMint: si.inputMint ?? req.inputMint,
+            outputMint: si.outputMint ?? req.outputMint,
+            inAmount: si.inAmount ?? req.amount,
+            outAmount: si.outAmount ?? outBi.toString(),
+            percent: item.percent,
+          };
+          return { swapInfo: leg, percent: item.percent };
+        });
+
+      return {
+        provider: 'jupiter',
+        inputMint: raw.inputMint ?? req.inputMint,
+        outputMint: raw.outputMint ?? req.outputMint,
+        inAmount: raw.inAmount ?? req.amount,
+        outAmount: outBi.toString(),
+        otherAmountThreshold: raw.otherAmountThreshold ?? outBi.toString(),
+        slippageBps: raw.slippageBps ?? req.slippageBps,
+        priceImpactPct: raw.priceImpactPct ?? null,
+        platformFee: raw.platformFee?.amount
+          ? {
+              amount: raw.platformFee.amount,
+              feeBps: raw.platformFee.feeBps ?? req.platformFeeBps ?? 0,
+              mint: req.outputMint,
+            }
+          : null,
+        routePlan,
+        contextSlot: raw.contextSlot ?? null,
+        latencyMs: Date.now() - t0,
+        rawQuote: raw,
+      };
+    },
+
+    async swapInstructions(req: SwapAdapterInstructionsRequest): Promise<NormalizedSwapInstructions> {
+      if (!this.isConfigured()) {
+        throw new Error('Jupiter adapter not configured (set apiKey or apiUrl)');
+      }
+      const body: Record<string, unknown> = {
+        quoteResponse: req.quoteResponse,
+        userPublicKey: req.escrowPubkey,
+        wrapAndUnwrapSol: false,
+        useSharedAccounts: false,
+        skipUserAccountsRpcCalls: true,
+        dynamicComputeUnitLimit: false,
+      };
+      if (req.feeAccountAta) body.feeAccount = req.feeAccountAta;
+
+      const res = await fetchWithRetry('/swap-instructions', {
+        method: 'POST',
+        body: JSON.stringify(body),
+        signal: req.signal,
+        timeoutMs: req.timeoutMs,
+      });
+      if (!res.ok) {
+        await cancelBodyQuietly(res);
+        throw new Error(`Jupiter swap-instructions HTTP ${res.status}`);
+      }
+      const payloadRaw = await res.json();
+      if (!isPlainObject(payloadRaw)) throw new Error('Jupiter returned non-object swap-instructions JSON');
+      const payload = payloadRaw as {
+        swapInstruction?: unknown;
+        addressLookupTableAddresses?: unknown;
+        computeUnitLimit?: number;
+      };
+      if (!isValidRouterInstruction(payload.swapInstruction)) {
+        throw new Error('Jupiter did not return a valid swapInstruction');
+      }
+      const rawRoutePlan = (req.quoteResponse as JupQuoteRaw | undefined)?.routePlan;
+      const routeHopCount =
+        Array.isArray(rawRoutePlan) && rawRoutePlan.length > 0 ? rawRoutePlan.length : null;
+
+      return {
+        provider: 'jupiter',
+        swapInstruction: payload.swapInstruction,
+        addressLookupTableAddresses: Array.isArray(payload.addressLookupTableAddresses)
+          ? payload.addressLookupTableAddresses.filter((x): x is string => typeof x === 'string')
+          : [],
+        computeUnitLimit: computeAggregatorExecCuLimit({
+          reportedRouterCu: payload.computeUnitLimit,
+          routeHopCount,
+        }),
+        feeAccount: req.feeAccountAta ?? null,
+      };
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 2. DFlow Trading API Adapter
+// ---------------------------------------------------------------------------
+
+interface DFlowLeg {
+  venue?: string;
+  marketKey?: string;
+  inputMint?: string;
+  outputMint?: string;
+  inAmount?: string;
+  outAmount?: string;
+}
+
+interface DFlowQuoteRaw extends Record<string, unknown> {
+  inputMint?: string;
+  outputMint?: string;
+  inAmount?: string;
+  outAmount?: string;
+  minOutAmount?: string;
+  otherAmountThreshold?: string;
+  slippageBps?: number;
+  priceImpactPct?: string;
+  contextSlot?: number;
+  platformFee?: { amount?: string; feeBps?: number } | null;
+  routePlan?: DFlowLeg[];
+}
+
+export function createDFlowSwapAdapter(config: DFlowAdapterConfig = {}): SwapAggregatorAdapter {
+  const fetchImpl = config.fetchImpl ?? defaultFetchImpl;
+  const apiKey = config.apiKey?.trim() ?? '';
+  const rawUrl = config.apiUrl?.trim() ?? '';
+
+  const resolveBase = (): string =>
+    validateAggregatorBaseUrl(rawUrl || 'https://quote-api.dflow.net', 'DFlow');
+
+  const makeHeaders = (): Record<string, string> => ({
+    accept: 'application/json',
+    'content-type': 'application/json',
+    ...(apiKey ? { 'x-api-key': apiKey } : {}),
+  });
+
+  return {
+    id: 'dflow',
+    name: 'DFlow Trading API',
+    capabilities: {
+      supportsPlatformFeeBps: true,
+      supportsSwapInstructions: true,
+      quoteRequiresUserPubkey: false,
+      feeSide: 'output',
+      feeAccountStyle: 'ata',
+    },
+
+    isConfigured(): boolean {
+      return Boolean(apiKey || rawUrl);
+    },
+
+    async quote(req: SwapAdapterQuoteRequest): Promise<NormalizedSwapQuote> {
+      validateQuoteParams(req);
+      if (!this.isConfigured()) {
+        throw new Error('DFlow adapter not configured (set apiKey or apiUrl)');
+      }
+      const base = resolveBase();
+      const t0 = Date.now();
+      const excluded = req.excludeDexes ?? JUPITER_CPI_EXCLUDED_DEXES;
+      const qs = new URLSearchParams({
+        inputMint: req.inputMint,
+        outputMint: req.outputMint,
+        amount: req.amount,
+        slippageBps: String(req.slippageBps),
+        transactionVersion: 'v1',
+        ...(excluded.length > 0 ? { excludeDexes: excluded.join(',') } : {}),
+        ...(req.onlyDirectRoutes ? { onlyDirectRoutes: 'true' } : {}),
+        ...(req.platformFeeBps && req.platformFeeBps > 0
+          ? { platformFeeBps: String(req.platformFeeBps) }
+          : {}),
+      });
+
+      const res = await safeAggregatorFetch(
+        fetchImpl,
+        `${base}/quote?${qs.toString()}`,
+        {
+          headers: makeHeaders(),
+          signal: buildFetchSignal(req.signal, req.timeoutMs ?? 10_000),
+        },
+        'DFlow',
+      );
+      if (!res.ok) {
+        await cancelBodyQuietly(res);
+        throw new Error(`DFlow quote HTTP ${res.status}`);
+      }
+      const rawJson = await res.json();
+      if (!isPlainObject(rawJson)) throw new Error('DFlow returned non-object quote JSON');
+      const raw = rawJson as DFlowQuoteRaw;
+      const outBi = parsePositiveUintString(raw.outAmount);
+      if (outBi === null) throw new Error('DFlow returned invalid or zero outAmount');
+
+      const legs = Array.isArray(raw.routePlan)
+        ? raw.routePlan.filter((l): l is NonNullable<typeof l> => Boolean(l && typeof l === 'object'))
+        : [];
+      const flowByMint = new Map<string, bigint>();
+      for (const leg of legs) {
+        const m = leg.inputMint ?? req.inputMint;
+        flowByMint.set(m, (flowByMint.get(m) ?? 0n) + (parsePositiveUintString(leg.inAmount) ?? 0n));
+      }
+      const routePlan = legs.map((leg) => {
+        const m = leg.inputMint ?? req.inputMint;
+        const total = flowByMint.get(m) ?? 0n;
+        const legIn = parsePositiveUintString(leg.inAmount) ?? 0n;
+        const pct = total > 0n ? Number((legIn * 10_000n) / total) / 100 : 100;
+        const info: SwapRouteLegSummary = {
+          label: typeof leg.venue === 'string' && leg.venue.trim() ? leg.venue.trim() : 'DFlow',
+          ammKey: leg.marketKey,
+          inputMint: m,
+          outputMint: leg.outputMint ?? req.outputMint,
+          inAmount: String(leg.inAmount ?? req.amount),
+          outAmount: String(leg.outAmount ?? outBi.toString()),
+          percent: pct,
+        };
+        return { swapInfo: info, percent: pct };
+      });
+
+      return {
+        provider: 'dflow',
+        inputMint: raw.inputMint ?? req.inputMint,
+        outputMint: raw.outputMint ?? req.outputMint,
+        inAmount: String(raw.inAmount ?? req.amount),
+        outAmount: outBi.toString(),
+        otherAmountThreshold: String(raw.minOutAmount ?? raw.otherAmountThreshold ?? outBi.toString()),
+        slippageBps: raw.slippageBps ?? req.slippageBps,
+        priceImpactPct: raw.priceImpactPct ?? null,
+        platformFee: raw.platformFee?.amount
+          ? {
+              amount: String(raw.platformFee.amount),
+              feeBps: raw.platformFee.feeBps ?? req.platformFeeBps ?? 0,
+              mint: req.outputMint,
+            }
+          : null,
+        routePlan,
+        contextSlot: raw.contextSlot ?? null,
+        latencyMs: Date.now() - t0,
+        rawQuote: raw,
+      };
+    },
+
+    async swapInstructions(req: SwapAdapterInstructionsRequest): Promise<NormalizedSwapInstructions> {
+      if (!this.isConfigured()) {
+        throw new Error('DFlow adapter not configured (set apiKey or apiUrl)');
+      }
+      const base = resolveBase();
+      const res = await safeAggregatorFetch(
+        fetchImpl,
+        `${base}/swap-instructions`,
+        {
+          method: 'POST',
+          headers: makeHeaders(),
+          body: JSON.stringify({
+            userPublicKey: req.escrowPubkey,
+            quoteResponse: req.quoteResponse,
+            wrapAndUnwrapSol: false,
+            transactionVersion: 'v1',
+            ...(req.feeAccountAta ? { feeAccount: req.feeAccountAta } : {}),
+          }),
+          signal: buildFetchSignal(req.signal, req.timeoutMs ?? 10_000),
+        },
+        'DFlow',
+      );
+      if (!res.ok) {
+        await cancelBodyQuietly(res);
+        throw new Error(`DFlow swap-instructions HTTP ${res.status}`);
+      }
+      const payloadRaw = await res.json();
+      if (!isPlainObject(payloadRaw)) throw new Error('DFlow returned non-object swap-instructions JSON');
+      const payload = payloadRaw as {
+        swapInstruction?: unknown;
+        addressLookupTableAddresses?: unknown;
+        computeUnitLimit?: number;
+      };
+      if (!isValidRouterInstruction(payload.swapInstruction)) {
+        throw new Error('DFlow did not return a valid swapInstruction');
+      }
+      const rawRoutePlan = (req.quoteResponse as DFlowQuoteRaw | undefined)?.routePlan;
+      const routeHopCount =
+        Array.isArray(rawRoutePlan) && rawRoutePlan.length > 0 ? rawRoutePlan.length : null;
+
+      return {
+        provider: 'dflow',
+        swapInstruction: payload.swapInstruction,
+        addressLookupTableAddresses: Array.isArray(payload.addressLookupTableAddresses)
+          ? payload.addressLookupTableAddresses.filter((x): x is string => typeof x === 'string')
+          : [],
+        computeUnitLimit: computeAggregatorExecCuLimit({
+          reportedRouterCu: payload.computeUnitLimit,
+          routeHopCount,
+        }),
+        feeAccount: req.feeAccountAta ?? null,
+      };
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 3. OKX DEX Aggregator Adapter (Solana chainIndex=501, WebCrypto HMAC-SHA256)
+// ---------------------------------------------------------------------------
+
+const OKX_CHAIN_INDEX = '501';
+const OKX_SWAP_IX_PATH = '/api/v6/dex/aggregator/swap-instruction';
+
+interface OkxSwapIxData {
+  instructionLists?: unknown[];
+  addressLookupTableAccount?: unknown[];
+  routerResult?: {
+    toTokenAmount?: string;
+    fromTokenAmount?: string;
+    priceImpactPercentage?: string;
+    dexRouterList?: Array<Record<string, unknown> | null | undefined>;
+  };
+}
+
+interface OkxSwapIxResponse {
+  code?: string;
+  msg?: string;
+  data?: OkxSwapIxData | OkxSwapIxData[];
+}
+
+export function createOkxSwapAdapter(config: OkxAdapterConfig = {}): SwapAggregatorAdapter {
+  const fetchImpl = config.fetchImpl ?? defaultFetchImpl;
+  const apiKey = config.apiKey?.trim() ?? '';
+  const secretKey = config.secretKey?.trim() ?? '';
+  const passphrase = config.passphrase?.trim() ?? '';
+  const rawUrl = config.apiUrl?.trim() ?? '';
+  const encoder = new TextEncoder();
+
+  const resolveBase = (): string =>
+    validateAggregatorBaseUrl(rawUrl || 'https://web3.okx.com', 'OKX');
+
+  const signHeaders = async (
+    method: string,
+    requestPath: string,
+    queryString: string,
+  ): Promise<Record<string, string>> => {
+    const timestamp = new Date().toISOString().replace(/\.\d{3}Z$/, '.000Z');
+    const prehash = `${timestamp}${method.toUpperCase()}${requestPath}${queryString}`;
+    const key = await crypto.subtle.importKey(
+      'raw',
+      encoder.encode(secretKey),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign'],
+    );
+    const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, encoder.encode(prehash)));
+    return {
+      'OK-ACCESS-KEY': apiKey,
+      'OK-ACCESS-SIGN': bytesToBase64(sig),
+      'OK-ACCESS-TIMESTAMP': timestamp,
+      'OK-ACCESS-PASSPHRASE': passphrase,
+      accept: 'application/json',
+    };
+  };
+
+  return {
+    id: 'okx',
+    name: 'OKX DEX Aggregator',
+    capabilities: {
+      supportsPlatformFeeBps: true,
+      supportsSwapInstructions: true,
+      quoteRequiresUserPubkey: true,
+      feeSide: 'output',
+      feeAccountStyle: 'owner_wallet',
+    },
+
+    isConfigured(): boolean {
+      return Boolean(apiKey && secretKey && passphrase);
+    },
+
+    async quote(req: SwapAdapterQuoteRequest): Promise<NormalizedSwapQuote> {
+      validateQuoteParams(req);
+      if (!this.isConfigured()) {
+        throw new Error('OKX adapter not configured (set apiKey, secretKey, and passphrase)');
+      }
+      if (!req.escrowPubkey) {
+        throw new Error('OKX requires escrowPubkey at quote time');
+      }
+      const base = resolveBase();
+      const t0 = Date.now();
+      const escrowPubkey = req.escrowPubkey;
+
+      const fetchOkxCandidate = async (directRoute: boolean): Promise<{
+        entry: OkxSwapIxData;
+        rr: NonNullable<OkxSwapIxData['routerResult']>;
+        outBi: bigint;
+        swapIx: RouterSwapInstruction;
+      }> => {
+        const qs = new URLSearchParams({
+          chainIndex: OKX_CHAIN_INDEX,
+          amount: req.amount,
+          fromTokenAddress: req.inputMint,
+          toTokenAddress: req.outputMint,
+          slippagePercent: (req.slippageBps / 100).toString(),
+          userWalletAddress: escrowPubkey,
+          swapMode: 'exactIn',
+          ...(directRoute ? { directRoute: 'true' } : {}),
+          ...(req.platformFeeBps && req.platformFeeBps > 0 && req.feeOwnerWallet
+            ? {
+                feePercent: (req.platformFeeBps / 100).toFixed(4).replace(/\.?0+$/, ''),
+                toTokenReferrerWalletAddress: req.feeOwnerWallet,
+              }
+            : {}),
+        });
+        const queryString = `?${qs.toString()}`;
+        const headers = await signHeaders('GET', OKX_SWAP_IX_PATH, queryString);
+
+        const res = await safeAggregatorFetch(
+          fetchImpl,
+          `${base}${OKX_SWAP_IX_PATH}${queryString}`,
+          {
+            headers,
+            signal: buildFetchSignal(req.signal, req.timeoutMs ?? 10_000),
+          },
+          'OKX',
+        );
+        if (!res.ok) {
+          await cancelBodyQuietly(res);
+          throw new Error(`OKX swap-instruction HTTP ${res.status}`);
+        }
+        const bodyRaw = await res.json();
+        if (!isPlainObject(bodyRaw)) throw new Error('OKX returned non-object response JSON');
+        const body = bodyRaw as OkxSwapIxResponse;
+        const entry = Array.isArray(body.data) ? body.data[0] : body.data;
+        const outBi = parsePositiveUintString(entry?.routerResult?.toTokenAmount);
+        if (body.code !== '0' || !entry?.routerResult || outBi === null) {
+          const safeCode =
+            typeof body.code === 'string' && body.code.trim() ? body.code.trim().slice(0, 16) : 'unknown';
+          throw new Error(`OKX API returned no valid route (code ${safeCode})`);
+        }
+        const prebuiltIxs = Array.isArray(entry.instructionLists)
+          ? entry.instructionLists.filter(isValidRouterInstruction)
+          : [];
+        const swapIx = validatePrebuiltEscrowInstructionBounds(prebuiltIxs, escrowPubkey, 'OKX');
+        return { entry, rr: entry.routerResult, outBi, swapIx };
+      };
+
+      let candidate: Awaited<ReturnType<typeof fetchOkxCandidate>>;
+      try {
+        candidate = await fetchOkxCandidate(Boolean(req.onlyDirectRoutes));
+      } catch (err) {
+        if (!req.onlyDirectRoutes && err instanceof PrebuiltRouteBoundsError && !req.signal?.aborted) {
+          candidate = await fetchOkxCandidate(true);
+        } else {
+          throw err;
+        }
+      }
+      const { entry, rr, outBi, swapIx } = candidate;
+      const outAmount = outBi.toString();
+      const minOut = ((outBi * BigInt(10_000 - req.slippageBps)) / 10_000n).toString();
+
+      const routePlan: Array<{ swapInfo: SwapRouteLegSummary; percent: number }> = [];
+      const pushDexProtocols = (dexProtocol: unknown, fromMint: string, toMint: string) => {
+        const protos = Array.isArray(dexProtocol)
+          ? dexProtocol
+          : dexProtocol && typeof dexProtocol === 'object'
+            ? [dexProtocol]
+            : [];
+        for (const p of protos) {
+          if (!p || typeof p !== 'object') continue;
+          const rec = p as { dexName?: unknown; percent?: unknown };
+          const label =
+            typeof rec.dexName === 'string' && rec.dexName.trim() ? rec.dexName.trim() : 'OKX';
+          const pct = Number(rec.percent ?? 100);
+          routePlan.push({
+            swapInfo: {
+              label,
+              inputMint: fromMint,
+              outputMint: toMint,
+              inAmount: req.amount,
+              outAmount,
+              percent: Number.isFinite(pct) ? pct : 100,
+            },
+            percent: Number.isFinite(pct) ? pct : 100,
+          });
+        }
+      };
+
+      for (const h of Array.isArray(rr.dexRouterList) ? rr.dexRouterList : []) {
+        if (!h || typeof h !== 'object') continue;
+        const subList = Array.isArray(h.subRouterList)
+          ? (h.subRouterList as Array<Record<string, unknown> | null | undefined>)
+          : null;
+        if (subList && subList.length > 0) {
+          for (const sub of subList) {
+            if (!sub || typeof sub !== 'object') continue;
+            const fromMint =
+              (sub.fromToken as { tokenContractAddress?: string } | undefined)?.tokenContractAddress ??
+              req.inputMint;
+            const toMint =
+              (sub.toToken as { tokenContractAddress?: string } | undefined)?.tokenContractAddress ??
+              req.outputMint;
+            pushDexProtocols(sub.dexProtocol, fromMint, toMint);
+          }
+        } else {
+          const fromMint =
+            (h.fromToken as { tokenContractAddress?: string } | undefined)?.tokenContractAddress ??
+            req.inputMint;
+          const toMint =
+            (h.toToken as { tokenContractAddress?: string } | undefined)?.tokenContractAddress ??
+            req.outputMint;
+          pushDexProtocols(h.dexProtocol, fromMint, toMint);
+        }
+      }
+      if (routePlan.length === 0) {
+        routePlan.push({
+          swapInfo: {
+            label: 'OKX Aggregator',
+            inputMint: req.inputMint,
+            outputMint: req.outputMint,
+            inAmount: req.amount,
+            outAmount,
+          },
+          percent: 100,
+        });
+      }
+
+      const feeApplied = Boolean(req.platformFeeBps && req.platformFeeBps > 0 && req.feeOwnerWallet);
+      return {
+        provider: 'okx',
+        inputMint: req.inputMint,
+        outputMint: req.outputMint,
+        inAmount: req.amount,
+        outAmount,
+        otherAmountThreshold: minOut,
+        slippageBps: req.slippageBps,
+        priceImpactPct: rr.priceImpactPercentage ?? null,
+        platformFee: feeApplied
+          ? {
+              amount: ((outBi * BigInt(req.platformFeeBps!)) / 10_000n).toString(),
+              feeBps: req.platformFeeBps!,
+              mint: req.outputMint,
+            }
+          : null,
+        routePlan,
+        contextSlot: null,
+        latencyMs: Date.now() - t0,
+        rawQuote: {
+          escrowPubkey: req.escrowPubkey,
+          routerProgramId: swapIx.programId,
+          instructionLists: entry.instructionLists ?? [],
+          addressLookupTableAccount: entry.addressLookupTableAccount ?? [],
+          platformFee: feeApplied ? { feeBps: req.platformFeeBps! } : null,
+        },
+      };
+    },
+
+    async swapInstructions(req: SwapAdapterInstructionsRequest): Promise<NormalizedSwapInstructions> {
+      if (!req.quoteResponse || typeof req.quoteResponse !== 'object' || Array.isArray(req.quoteResponse)) {
+        throw new Error('Invalid OKX quoteResponse object');
+      }
+      const raw = req.quoteResponse as {
+        escrowPubkey?: unknown;
+        instructionLists?: unknown;
+        addressLookupTableAccount?: unknown;
+      };
+      if (raw.escrowPubkey !== undefined && raw.escrowPubkey !== req.escrowPubkey) {
+        throw new Error(`OKX quote was built for ${String(raw.escrowPubkey)}, not ${req.escrowPubkey}`);
+      }
+      if (!Array.isArray(raw.instructionLists)) {
+        throw new Error('OKX quoteResponse missing instructionLists array');
+      }
+      const ixs = raw.instructionLists.filter(isValidRouterInstruction);
+      const swapIx = validatePrebuiltEscrowInstructionBounds(ixs, req.escrowPubkey, 'OKX');
+      return {
+        provider: 'okx',
+        swapInstruction: swapIx,
+        addressLookupTableAddresses: Array.isArray(raw.addressLookupTableAccount)
+          ? raw.addressLookupTableAccount.filter((x): x is string => typeof x === 'string')
+          : [],
+        computeUnitLimit: computeAggregatorExecCuLimit({ forceMultiHopHeadroom: true }),
+        feeAccount: req.feeOwnerWallet ?? null,
+      };
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 4. Titan Meta-Aggregator Adapter
+// ---------------------------------------------------------------------------
+
+interface TitanAccountJson {
+  pubkey?: string;
+  p?: string;
+  isSigner?: boolean;
+  s?: boolean;
+  isWritable?: boolean;
+  w?: boolean;
+}
+
+interface TitanInstructionJson {
+  programId?: string;
+  p?: string;
+  accounts?: TitanAccountJson[];
+  a?: TitanAccountJson[];
+  data?: string;
+  d?: string;
+}
+
+interface TitanRouteJson {
+  inAmount?: string | number;
+  outAmount?: string | number;
+  slippageBps?: number;
+  contextSlot?: number;
+  computeUnits?: number;
+  steps?: Array<{
+    ammKey?: string;
+    label?: string;
+    inputMint?: string;
+    outputMint?: string;
+    inAmount?: string | number;
+    outAmount?: string | number;
+  }>;
+  instructions?: TitanInstructionJson[];
+  addressLookupTables?: string[];
+}
+
+interface TitanQuoteResponseJson extends Record<string, unknown> {
+  inputMint?: string;
+  outputMint?: string;
+  metadata?: { ExpectedWinner?: string };
+  quotes?: Record<string, TitanRouteJson>;
+}
+
+function normalizeTitanInstruction(ix: unknown): RouterSwapInstruction | null {
+  if (!ix || typeof ix !== 'object' || Array.isArray(ix)) return null;
+  const rec = ix as TitanInstructionJson;
+  const programId = rec.programId ?? rec.p;
+  const data = rec.data ?? rec.d;
+  const rawAccs = rec.accounts ?? rec.a;
+  if (
+    typeof programId !== 'string' ||
+    programId.length === 0 ||
+    typeof data !== 'string' ||
+    data.length === 0 ||
+    !Array.isArray(rawAccs)
+  ) {
+    return null;
+  }
+  const accounts: RouterSwapInstruction['accounts'] = [];
+  for (const rawAcc of rawAccs) {
+    if (!rawAcc || typeof rawAcc !== 'object' || Array.isArray(rawAcc)) return null;
+    const a = rawAcc as TitanAccountJson;
+    const pubkey = a.pubkey ?? a.p;
+    if (typeof pubkey !== 'string' || pubkey.length === 0) return null;
+    accounts.push({
+      pubkey,
+      isSigner: Boolean(a.isSigner ?? a.s),
+      isWritable: Boolean(a.isWritable ?? a.w),
+    });
+  }
+  return { programId, data, accounts };
+}
+
+export function createTitanSwapAdapter(config: TitanAdapterConfig = {}): SwapAggregatorAdapter {
+  const fetchImpl = config.fetchImpl ?? defaultFetchImpl;
+  const apiKey = config.apiKey?.trim() ?? '';
+  const rawUrl = config.apiUrl?.trim() ?? '';
+
+  const resolveBase = (): string =>
+    validateAggregatorBaseUrl(rawUrl || 'https://api.titan.exchange/api/v1', 'Titan');
+
+  return {
+    id: 'titan',
+    name: 'Titan Meta-Aggregator',
+    capabilities: {
+      supportsPlatformFeeBps: true,
+      supportsSwapInstructions: true,
+      quoteRequiresUserPubkey: true,
+      feeSide: 'output',
+      feeAccountStyle: 'ata',
+    },
+
+    isConfigured(): boolean {
+      return Boolean(rawUrl || apiKey);
+    },
+
+    async quote(req: SwapAdapterQuoteRequest): Promise<NormalizedSwapQuote> {
+      validateQuoteParams(req);
+      if (!this.isConfigured()) {
+        throw new Error('Titan adapter not configured (set apiUrl or apiKey)');
+      }
+      if (!req.escrowPubkey) {
+        throw new Error('Titan requires escrowPubkey at quote time');
+      }
+      const base = resolveBase();
+      const t0 = Date.now();
+      const qs = new URLSearchParams({
+        inputMint: req.inputMint,
+        outputMint: req.outputMint,
+        amount: req.amount,
+        slippageBps: String(req.slippageBps),
+        userPublicKey: req.escrowPubkey,
+        ...(req.onlyDirectRoutes ? { onlyDirectRoutes: 'true' } : {}),
+        ...(req.platformFeeBps && req.platformFeeBps > 0 && req.feeAccountAta
+          ? { feeBps: String(req.platformFeeBps), feeAccount: req.feeAccountAta }
+          : {}),
+      });
+
+      const res = await safeAggregatorFetch(
+        fetchImpl,
+        `${base}/quote/swap?${qs.toString()}`,
+        {
+          headers: {
+            accept: 'application/json',
+            ...(apiKey ? { authorization: `Bearer ${apiKey}`, 'x-api-key': apiKey } : {}),
+          },
+          signal: buildFetchSignal(req.signal, req.timeoutMs ?? 10_000),
+        },
+        'Titan',
+      );
+      if (!res.ok) {
+        await cancelBodyQuietly(res);
+        throw new Error(`Titan quote HTTP ${res.status}`);
+      }
+      const decodedRaw = await res.json();
+      if (!isPlainObject(decodedRaw)) throw new Error('Titan returned non-object quote JSON');
+      const decoded = decodedRaw as TitanQuoteResponseJson;
+      const quotesMap =
+        decoded.quotes && typeof decoded.quotes === 'object' && !Array.isArray(decoded.quotes)
+          ? decoded.quotes
+          : {};
+
+      const winnerId = decoded.metadata?.ExpectedWinner;
+      let winnerKey = '';
+      let route: TitanRouteJson | undefined;
+      let routeOut: bigint | null = null;
+      if (typeof winnerId === 'string' && Object.prototype.hasOwnProperty.call(quotesMap, winnerId)) {
+        const candidate = quotesMap[winnerId];
+        const candidateOut = parsePositiveUintString(candidate?.outAmount);
+        if (candidate && candidateOut !== null) {
+          winnerKey = winnerId;
+          route = candidate;
+          routeOut = candidateOut;
+        }
+      }
+      if (!route || routeOut === null) {
+        let bestOut = 0n;
+        for (const [k, r] of Object.entries(quotesMap)) {
+          const out = parsePositiveUintString(r?.outAmount);
+          if (out !== null && out > bestOut) {
+            bestOut = out;
+            winnerKey = k;
+            route = r;
+            routeOut = out;
+          }
+        }
+      }
+      if (!route || routeOut === null) {
+        throw new Error('Titan returned no valid quotes');
+      }
+      const prebuiltIxs = Array.isArray(route.instructions)
+        ? route.instructions
+            .map(normalizeTitanInstruction)
+            .filter((x): x is RouterSwapInstruction => x !== null)
+        : [];
+      const swapIx = validatePrebuiltEscrowInstructionBounds(prebuiltIxs, req.escrowPubkey, 'Titan');
+
+      const outAmount = routeOut.toString();
+      const minOut = ((routeOut * BigInt(10_000 - req.slippageBps)) / 10_000n).toString();
+      const steps = Array.isArray(route.steps)
+        ? route.steps.filter((s): s is NonNullable<typeof s> => Boolean(s && typeof s === 'object'))
+        : [];
+      const routePlan =
+        steps.length > 0
+          ? steps.map((s) => ({
+              swapInfo: {
+                label:
+                  typeof s.label === 'string' && s.label.trim()
+                    ? s.label.trim()
+                    : winnerKey || 'Titan',
+                ammKey: s.ammKey,
+                inputMint: s.inputMint ?? req.inputMint,
+                outputMint: s.outputMint ?? req.outputMint,
+                inAmount: String(s.inAmount ?? req.amount),
+                outAmount: String(s.outAmount ?? outAmount),
+              },
+              percent: 100,
+            }))
+          : [
+              {
+                swapInfo: {
+                  label: winnerKey || 'Titan',
+                  inputMint: req.inputMint,
+                  outputMint: req.outputMint,
+                  inAmount: req.amount,
+                  outAmount,
+                },
+                percent: 100,
+              },
+            ];
+
+      const feeApplied = Boolean(req.platformFeeBps && req.platformFeeBps > 0 && req.feeAccountAta);
+      return {
+        provider: 'titan',
+        inputMint: decoded.inputMint ?? req.inputMint,
+        outputMint: decoded.outputMint ?? req.outputMint,
+        inAmount: String(route.inAmount ?? req.amount),
+        outAmount,
+        otherAmountThreshold: minOut,
+        slippageBps: route.slippageBps ?? req.slippageBps,
+        platformFee: feeApplied
+          ? {
+              amount: ((routeOut * BigInt(req.platformFeeBps!)) / 10_000n).toString(),
+              feeBps: req.platformFeeBps!,
+              mint: req.outputMint,
+            }
+          : null,
+        routePlan,
+        contextSlot: route.contextSlot ?? null,
+        latencyMs: Date.now() - t0,
+        rawQuote: {
+          winner: winnerKey,
+          escrowPubkey: req.escrowPubkey,
+          routerProgramId: swapIx.programId,
+          route,
+          platformFee: feeApplied ? { feeBps: req.platformFeeBps! } : null,
+        },
+      };
+    },
+
+    async swapInstructions(req: SwapAdapterInstructionsRequest): Promise<NormalizedSwapInstructions> {
+      if (!req.quoteResponse || typeof req.quoteResponse !== 'object' || Array.isArray(req.quoteResponse)) {
+        throw new Error('Invalid Titan quoteResponse object');
+      }
+      const raw = req.quoteResponse as { escrowPubkey?: unknown; route?: TitanRouteJson };
+      if (raw.escrowPubkey !== undefined && raw.escrowPubkey !== req.escrowPubkey) {
+        throw new Error(`Titan quote was built for ${String(raw.escrowPubkey)}, not ${req.escrowPubkey}`);
+      }
+      if (!raw.route || typeof raw.route !== 'object' || !Array.isArray(raw.route.instructions)) {
+        throw new Error('Titan quoteResponse missing route.instructions array');
+      }
+      const ixs = raw.route.instructions
+        .map(normalizeTitanInstruction)
+        .filter((x): x is RouterSwapInstruction => x !== null);
+      const swapIx = validatePrebuiltEscrowInstructionBounds(ixs, req.escrowPubkey, 'Titan');
+      const routeHopCount =
+        Array.isArray(raw.route.steps) && raw.route.steps.length > 0 ? raw.route.steps.length : null;
+      return {
+        provider: 'titan',
+        swapInstruction: swapIx,
+        addressLookupTableAddresses: Array.isArray(raw.route.addressLookupTables)
+          ? raw.route.addressLookupTables.filter((x): x is string => typeof x === 'string')
+          : [],
+        computeUnitLimit: computeAggregatorExecCuLimit({
+          reportedRouterCu: raw.route.computeUnits,
+          routeHopCount,
+        }),
+        feeAccount: req.feeAccountAta ?? null,
+      };
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 5. Bedrock Aggregator Adapter
+// ---------------------------------------------------------------------------
+
+interface BedrockQuoteRaw extends Record<string, unknown> {
+  inputMint?: string;
+  outputMint?: string;
+  inAmount?: string;
+  outAmount?: string;
+  otherAmountThreshold?: string;
+  slippageBps?: number | string;
+  priceImpactPct?: string;
+  contextSlot?: number;
+  fee?: { amount?: string; feeBps?: number; mint?: string } | null;
+  platformFee?: { amount?: string; feeBps?: number } | null;
+  routePlan?: JupRoutePlanItem[];
+}
+
+export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): SwapAggregatorAdapter {
+  const fetchImpl = config.fetchImpl ?? defaultFetchImpl;
+  const apiKey = config.apiKey?.trim() ?? '';
+  const rawUrl = config.apiUrl?.trim() ?? '';
+
+  const resolveBase = (): string => {
+    if (!rawUrl) throw new Error('Bedrock adapter not configured (set apiUrl)');
+    return validateAggregatorBaseUrl(rawUrl, 'Bedrock');
+  };
+
+  const makeHeaders = (): Record<string, string> => ({
+    accept: 'application/json',
+    'content-type': 'application/json',
+    ...(apiKey ? { authorization: `Bearer ${apiKey}`, 'x-api-key': apiKey } : {}),
+  });
+
+  return {
+    id: 'bedrock',
+    name: 'Bedrock',
+    capabilities: {
+      supportsPlatformFeeBps: true,
+      supportsSwapInstructions: true,
+      quoteRequiresUserPubkey: false,
+      feeSide: 'either',
+      feeAccountStyle: 'owner_wallet',
+    },
+
+    isConfigured(): boolean {
+      return Boolean(rawUrl);
+    },
+
+    async quote(req: SwapAdapterQuoteRequest): Promise<NormalizedSwapQuote> {
+      validateQuoteParams(req);
+      const base = resolveBase();
+      const t0 = Date.now();
+      const qs = new URLSearchParams({
+        inputMint: req.inputMint,
+        outputMint: req.outputMint,
+        amount: req.amount,
+        swapMode: 'ExactIn',
+        slippageBps: String(req.slippageBps),
+        programAuthority: 'true',
+        wrapAndUnwrapSol: 'false',
+        maxAccounts: String(req.maxAccounts ?? 28),
+        ...(req.onlyDirectRoutes ? { onlyDirectRoutes: 'true' } : {}),
+        ...(req.platformFeeBps && req.platformFeeBps > 0 && req.feeOwnerWallet
+          ? { platformFeeBps: String(req.platformFeeBps), feeAccount: req.feeOwnerWallet }
+          : { platformFeeBps: '0' }),
+      });
+
+      const res = await safeAggregatorFetch(
+        fetchImpl,
+        `${base}/quote?${qs.toString()}`,
+        {
+          headers: makeHeaders(),
+          signal: buildFetchSignal(req.signal, req.timeoutMs ?? 10_000),
+        },
+        'Bedrock',
+      );
+      if (!res.ok) {
+        await cancelBodyQuietly(res);
+        throw new Error(`Bedrock quote HTTP ${res.status}`);
+      }
+      const rawJson = await res.json();
+      if (!isPlainObject(rawJson)) throw new Error('Bedrock returned non-object quote JSON');
+      const raw = rawJson as BedrockQuoteRaw;
+      const outBi = parsePositiveUintString(raw.outAmount);
+      if (outBi === null) throw new Error('Bedrock returned invalid or zero outAmount');
+
+      const routePlan = (Array.isArray(raw.routePlan) ? raw.routePlan : [])
+        .filter((item): item is NonNullable<typeof item> => Boolean(item && typeof item === 'object'))
+        .map((item) => {
+          const si = item.swapInfo && typeof item.swapInfo === 'object' ? item.swapInfo : {};
+          return {
+            swapInfo: {
+              label: typeof si.label === 'string' && si.label.trim() ? si.label.trim() : 'Bedrock',
+              ammKey: si.ammKey,
+              inputMint: si.inputMint ?? req.inputMint,
+              outputMint: si.outputMint ?? req.outputMint,
+              inAmount: si.inAmount ?? req.amount,
+              outAmount: si.outAmount ?? outBi.toString(),
+              percent: item.percent,
+            },
+            percent: item.percent,
+          };
+        });
+
+      const feeObj = raw.fee ?? raw.platformFee;
+      const parsedSlippage = Number(raw.slippageBps);
+      return {
+        provider: 'bedrock',
+        inputMint: raw.inputMint ?? req.inputMint,
+        outputMint: raw.outputMint ?? req.outputMint,
+        inAmount: raw.inAmount ?? req.amount,
+        outAmount: outBi.toString(),
+        otherAmountThreshold: raw.otherAmountThreshold ?? outBi.toString(),
+        slippageBps: Number.isFinite(parsedSlippage) && parsedSlippage >= 0 ? parsedSlippage : req.slippageBps,
+        priceImpactPct: raw.priceImpactPct ?? null,
+        platformFee: feeObj?.amount
+          ? {
+              amount: feeObj.amount,
+              feeBps: feeObj.feeBps ?? req.platformFeeBps ?? 0,
+              mint: raw.fee?.mint ?? req.outputMint,
+            }
+          : null,
+        routePlan,
+        contextSlot: raw.contextSlot ?? null,
+        latencyMs: Date.now() - t0,
+        rawQuote: raw,
+      };
+    },
+
+    async swapInstructions(req: SwapAdapterInstructionsRequest): Promise<NormalizedSwapInstructions> {
+      if (!this.isConfigured()) {
+        throw new Error('Bedrock adapter not configured (set apiUrl)');
+      }
+      const base = resolveBase();
+      const res = await safeAggregatorFetch(
+        fetchImpl,
+        `${base}/swap-instructions`,
+        {
+          method: 'POST',
+          headers: makeHeaders(),
+          body: JSON.stringify({
+            userPublicKey: req.escrowPubkey,
+            quoteResponse: req.quoteResponse,
+            programAuthority: true,
+            wrapAndUnwrapSol: false,
+            skipUserAccountsRpcCalls: true,
+          }),
+          signal: buildFetchSignal(req.signal, req.timeoutMs ?? 10_000),
+        },
+        'Bedrock',
+      );
+      if (!res.ok) {
+        await cancelBodyQuietly(res);
+        throw new Error(`Bedrock swap-instructions HTTP ${res.status}`);
+      }
+      const payloadRaw = await res.json();
+      if (!isPlainObject(payloadRaw)) throw new Error('Bedrock returned non-object swap-instructions JSON');
+      const payload = payloadRaw as {
+        swapInstruction?: unknown;
+        transactionConfig?: { computeUnitLimit?: number };
+        addressLookupTableAddresses?: unknown;
+      };
+      if (!isValidRouterInstruction(payload.swapInstruction)) {
+        throw new Error('Bedrock did not return a valid swapInstruction');
+      }
+      const rawRoutePlan = (req.quoteResponse as BedrockQuoteRaw | undefined)?.routePlan;
+      const routeHopCount =
+        Array.isArray(rawRoutePlan) && rawRoutePlan.length > 0 ? rawRoutePlan.length : null;
+
+      return {
+        provider: 'bedrock',
+        swapInstruction: payload.swapInstruction,
+        addressLookupTableAddresses: Array.isArray(payload.addressLookupTableAddresses)
+          ? payload.addressLookupTableAddresses.filter((x): x is string => typeof x === 'string')
+          : [],
+        computeUnitLimit: computeAggregatorExecCuLimit({
+          reportedRouterCu: payload.transactionConfig?.computeUnitLimit,
+          routeHopCount,
+        }),
+        feeAccount: req.feeOwnerWallet ?? null,
+      };
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Unified Plug-and-Play Multi-Aggregator Router
+// ---------------------------------------------------------------------------
+
+export interface SwapRouterEnvLike {
+  JUPITER_API_KEY?: string;
+  JUPITER_API_URL?: string;
+  DFLOW_API_KEY?: string;
+  DFLOW_API_URL?: string;
+  OKX_API_KEY?: string;
+  OKX_SECRET_KEY?: string;
+  OKX_PASSPHRASE?: string;
+  OKX_API_URL?: string;
+  TITAN_API_KEY?: string;
+  TITAN_API_URL?: string;
+  BEDROCK_API_URL?: string;
+  BEDROCK_API_KEY?: string;
+  ENABLED_AGGREGATORS?: string;
+  DEFAULT_AGGREGATOR?: string;
+  /** Optional comma-separated list of approved swap router program IDs (defaults to `AUDREN_AUDITED_SWAP_ROUTERS`). */
+  AUDITED_SWAP_ROUTER_PROGRAMS?: string;
+}
+
+export class AudrenSwapRouter {
+  private readonly adapters = new Map<string, SwapAggregatorAdapter>();
+  private readonly enabledProviders: Set<string> | null;
+  private readonly defaultProvider: SwapAggregatorSelection;
+  private readonly defaultTimeoutMs: number;
+  private readonly allowedRouterPrograms: readonly string[];
+  private readonly allowUnverifiedRouter: boolean;
+
+  constructor(config: AudrenSwapRouterConfig = {}) {
+    const sharedFetch = config.fetchImpl;
+    const builtins: SwapAggregatorAdapter[] = [
+      createJupiterSwapAdapter({ ...config.jupiter, fetchImpl: config.jupiter?.fetchImpl ?? sharedFetch }),
+      createDFlowSwapAdapter({ ...config.dflow, fetchImpl: config.dflow?.fetchImpl ?? sharedFetch }),
+      createOkxSwapAdapter({ ...config.okx, fetchImpl: config.okx?.fetchImpl ?? sharedFetch }),
+      createTitanSwapAdapter({ ...config.titan, fetchImpl: config.titan?.fetchImpl ?? sharedFetch }),
+      createBedrockSwapAdapter({ ...config.bedrock, fetchImpl: config.bedrock?.fetchImpl ?? sharedFetch }),
+    ];
+    for (const adapter of builtins) {
+      this.register(adapter);
+    }
+    for (const custom of config.customAdapters ?? []) {
+      this.register(custom);
+    }
+    this.enabledProviders = config.enabledProviders
+      ? new Set(config.enabledProviders.map((s) => s.trim().toLowerCase()).filter(Boolean))
+      : null;
+    this.defaultProvider = (config.defaultProvider ?? 'auto').trim().toLowerCase() as SwapAggregatorSelection;
+    this.defaultTimeoutMs = config.timeoutMs ?? 10_000;
+    this.allowedRouterPrograms = config.allowedRouterPrograms ?? AUDREN_AUDITED_SWAP_ROUTERS;
+    this.allowUnverifiedRouter = config.allowUnverifiedRouter ?? false;
+  }
+
+  /** Construct a router directly from Worker/Node environment variables. */
+  static fromEnv(
+    env: SwapRouterEnvLike,
+    overrides: Partial<AudrenSwapRouterConfig> = {},
+  ): AudrenSwapRouter {
+    const enabledRaw = env.ENABLED_AGGREGATORS?.trim();
+    const enabledProviders = enabledRaw
+      ? enabledRaw
+          .split(',')
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean)
+      : undefined;
+    const defaultRaw = env.DEFAULT_AGGREGATOR?.trim().toLowerCase();
+    const routersRaw = env.AUDITED_SWAP_ROUTER_PROGRAMS?.trim();
+    const allowedRouterPrograms = routersRaw
+      ? routersRaw
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : undefined;
+    return new AudrenSwapRouter({
+      jupiter: { apiKey: env.JUPITER_API_KEY, apiUrl: env.JUPITER_API_URL },
+      dflow: { apiKey: env.DFLOW_API_KEY, apiUrl: env.DFLOW_API_URL },
+      okx: {
+        apiKey: env.OKX_API_KEY,
+        secretKey: env.OKX_SECRET_KEY,
+        passphrase: env.OKX_PASSPHRASE,
+        apiUrl: env.OKX_API_URL,
+      },
+      titan: { apiKey: env.TITAN_API_KEY, apiUrl: env.TITAN_API_URL },
+      bedrock: { apiUrl: env.BEDROCK_API_URL, apiKey: env.BEDROCK_API_KEY },
+      ...(enabledProviders && enabledProviders.length > 0 ? { enabledProviders } : {}),
+      ...(defaultRaw ? { defaultProvider: defaultRaw as SwapAggregatorSelection } : {}),
+      ...(allowedRouterPrograms && allowedRouterPrograms.length > 0 ? { allowedRouterPrograms } : {}),
+      ...overrides,
+    });
+  }
+
+  /** Register or override a custom aggregator adapter at runtime. */
+  register(adapter: SwapAggregatorAdapter): this {
+    const key = adapter.id.trim().toLowerCase();
+    if (!key || key === 'auto') {
+      throw new RangeError(`Invalid swap aggregator id "${adapter.id}" (must be non-empty and not "auto")`);
+    }
+    this.adapters.set(key, adapter);
+    return this;
+  }
+
+  getAdapter(id: string): SwapAggregatorAdapter | undefined {
+    return this.adapters.get(id.trim().toLowerCase());
+  }
+
+  getAllowedRouterPrograms(): readonly string[] {
+    return [...this.allowedRouterPrograms];
+  }
+
+  private isEnabled(id: string): boolean {
+    return this.enabledProviders === null || this.enabledProviders.has(id.trim().toLowerCase());
+  }
+
+  listProviders(): SwapProviderStatus[] {
+    return Array.from(this.adapters.entries()).map(([key, a]) => ({
+      id: key,
+      name: a.name,
+      enabled: this.isEnabled(key) && a.isConfigured(),
+      configured: a.isConfigured(),
+      isDefault: key === this.defaultProvider,
+      capabilities: a.capabilities,
+    }));
+  }
+
+  private resolveActiveAdapters(): Array<{ key: string; adapter: SwapAggregatorAdapter }> {
+    return Array.from(this.adapters.entries())
+      .filter(([key, a]) => this.isEnabled(key) && a.isConfigured())
+      .map(([key, adapter]) => ({ key, adapter }));
+  }
+
+  private checkFeeAccountForAdapter(
+    adapter: SwapAggregatorAdapter,
+    req: SwapAdapterQuoteRequest,
+  ): string | null {
+    if (!req.platformFeeBps || req.platformFeeBps <= 0) return null;
+    if (!adapter.capabilities.supportsPlatformFeeBps) {
+      return `Aggregator "${adapter.id}" does not support platformFeeBps`;
+    }
+    if (adapter.capabilities.feeAccountStyle === 'ata' && !req.feeAccountAta) {
+      return `Aggregator "${adapter.id}" requires feeAccountAta when platformFeeBps > 0`;
+    }
+    if (adapter.capabilities.feeAccountStyle === 'owner_wallet' && !req.feeOwnerWallet) {
+      return `Aggregator "${adapter.id}" requires feeOwnerWallet when platformFeeBps > 0`;
+    }
+    return null;
+  }
+
+  private checkPrebuiltRouterAllowlist(
+    quote: NormalizedSwapQuote,
+    req: Pick<AudrenSwapQuoteRequest, 'allowedRouterPrograms' | 'allowUnverifiedRouter'>,
+  ): string | null {
+    const allowUnverified = req.allowUnverifiedRouter ?? this.allowUnverifiedRouter;
+    if (allowUnverified) return null;
+    const allowed = req.allowedRouterPrograms ?? this.allowedRouterPrograms;
+    const prebuiltRouter = extractPrebuiltRouterProgramId(quote.rawQuote);
+    if (prebuiltRouter && !allowed.includes(prebuiltRouter)) {
+      return `Aggregator "${quote.provider}" returned unapproved swap router program ${prebuiltRouter}`;
+    }
+    return null;
+  }
+
+  async quote(req: AudrenSwapQuoteRequest): Promise<AudrenSwapQuoteResult> {
+    validateQuoteParams(req);
+    const escrowPubkey =
+      req.escrowPubkey ??
+      (await deriveEscrowPda(req.poolId ?? 0, req.shardId ?? 0, req.programId ?? AUDREN_PROGRAM_ID))
+        .address;
+    const adapterReq: SwapAdapterQuoteRequest = {
+      ...req,
+      escrowPubkey,
+      timeoutMs: req.timeoutMs ?? this.defaultTimeoutMs,
+    };
+    const excluded = req.excludeDexes ?? JUPITER_CPI_EXCLUDED_DEXES;
+    const chosen = (req.provider ?? this.defaultProvider).trim().toLowerCase();
+
+    if (chosen !== 'auto') {
+      const adapter = this.adapters.get(chosen);
+      if (!adapter) throw new Error(`Unknown swap aggregator "${chosen}"`);
+      if (!this.isEnabled(chosen)) {
+        throw new Error(`Swap aggregator "${chosen}" is disabled by router configuration`);
+      }
+      if (!adapter.isConfigured()) {
+        throw new Error(`Swap aggregator "${chosen}" is not configured`);
+      }
+      const feeErr = this.checkFeeAccountForAdapter(adapter, adapterReq);
+      if (feeErr) throw new Error(feeErr);
+      const quote = await adapter.quote(adapterReq);
+      const badVenue = findExcludedCpiVenue(quote, excluded);
+      if (badVenue) {
+        throw new Error(`Aggregator "${chosen}" routed via PDA-CPI-excluded venue "${badVenue}"`);
+      }
+      const routerErr = this.checkPrebuiltRouterAllowlist(quote, req);
+      if (routerErr) throw new Error(routerErr);
+      return {
+        winner: quote,
+        candidates: [{ provider: chosen, outAmount: quote.outAmount, latencyMs: quote.latencyMs }],
+        escrowPubkey,
+      };
+    }
+
+    const active = this.resolveActiveAdapters();
+    if (active.length === 0) {
+      throw new Error('No swap aggregators are configured on this AudrenSwapRouter');
+    }
+
+    const eligible: Array<{ key: string; adapter: SwapAggregatorAdapter }> = [];
+    const candidates: SwapQuoteCandidate[] = [];
+    for (const entry of active) {
+      const feeErr = this.checkFeeAccountForAdapter(entry.adapter, adapterReq);
+      if (feeErr) {
+        candidates.push({ provider: entry.key, error: feeErr });
+      } else {
+        eligible.push(entry);
+      }
+    }
+
+    const settled = await Promise.allSettled(eligible.map((e) => e.adapter.quote(adapterReq)));
+    const quotes: NormalizedSwapQuote[] = [];
+
+    settled.forEach((res, idx) => {
+      const id = eligible[idx]!.key;
+      if (res.status === 'fulfilled') {
+        const badVenue = findExcludedCpiVenue(res.value, excluded);
+        if (badVenue) {
+          candidates.push({
+            provider: id,
+            latencyMs: res.value.latencyMs,
+            error: `Rejected PDA-CPI-excluded venue "${badVenue}"`,
+          });
+          return;
+        }
+        const routerErr = this.checkPrebuiltRouterAllowlist(res.value, req);
+        if (routerErr) {
+          candidates.push({
+            provider: id,
+            latencyMs: res.value.latencyMs,
+            error: routerErr,
+          });
+          return;
+        }
+        quotes.push(res.value);
+        candidates.push({
+          provider: id,
+          outAmount: res.value.outAmount,
+          latencyMs: res.value.latencyMs,
+        });
+      } else {
+        candidates.push({
+          provider: id,
+          error: res.reason instanceof Error ? res.reason.message : String(res.reason),
+        });
+      }
+    });
+
+    if (quotes.length === 0) {
+      throw new Error(
+        `All configured swap aggregators failed: ${candidates.map((c) => `${c.provider}: ${c.error}`).join('; ')}`,
+      );
+    }
+
+    quotes.sort((a, b) => {
+      const diff = BigInt(b.outAmount) - BigInt(a.outAmount);
+      if (diff !== 0n) return diff > 0n ? 1 : -1;
+      return a.latencyMs - b.latencyMs;
+    });
+
+    return { winner: quotes[0]!, candidates, escrowPubkey };
+  }
+
+  async buildSwapInstructions(
+    req: AudrenBuildSwapInstructionsRequest,
+  ): Promise<NormalizedSwapInstructions> {
+    const providerId = req.provider.trim().toLowerCase();
+    const adapter = this.adapters.get(providerId);
+    if (!adapter) throw new Error(`Unknown swap aggregator "${providerId}"`);
+    if (!this.isEnabled(providerId)) {
+      throw new Error(`Swap aggregator "${providerId}" is disabled by router configuration`);
+    }
+    if (!adapter.isConfigured()) {
+      throw new Error(`Swap aggregator "${providerId}" is not configured`);
+    }
+
+    const built = await adapter.swapInstructions({
+      quoteResponse: req.quoteResponse,
+      escrowPubkey: req.escrowPubkey,
+      inputMint: req.inputMint,
+      outputMint: req.outputMint,
+      feeAccountAta: req.feeAccountAta,
+      feeOwnerWallet: req.feeOwnerWallet,
+      platformFeeBps: req.platformFeeBps,
+      timeoutMs: req.timeoutMs ?? this.defaultTimeoutMs,
+      signal: req.signal,
+    });
+
+    if (!built.swapInstruction.accounts.some((a) => a.pubkey === req.escrowPubkey)) {
+      throw new Error(
+        `Aggregator "${providerId}" swapInstruction does not reference escrow PDA ${req.escrowPubkey}`,
+      );
+    }
+    if (built.swapInstruction.accounts.length > MAX_EXEC_ROUTER_CPI_ACCOUNTS) {
+      throw new Error(
+        `Aggregator "${providerId}" returned ${built.swapInstruction.accounts.length} router accounts (exceeds ExecViaEscrow max ${MAX_EXEC_ROUTER_CPI_ACCOUNTS})`,
+      );
+    }
+    const uniquePubkeys = new Set(built.swapInstruction.accounts.map((a) => a.pubkey)).size;
+    if (uniquePubkeys > MAX_TX_V1_UNIQUE_ROUTER_ACCOUNTS) {
+      throw new Error(
+        `Aggregator "${providerId}" returned ${uniquePubkeys} unique router accounts (exceeds Tx v1 safe budget ${MAX_TX_V1_UNIQUE_ROUTER_ACCOUNTS})`,
+      );
+    }
+
+    const allowUnverified = req.allowUnverifiedRouter ?? this.allowUnverifiedRouter;
+    if (!allowUnverified) {
+      const allowed = req.allowedRouterPrograms ?? this.allowedRouterPrograms;
+      const routerProg = built.swapInstruction.programId;
+      if (!allowed.includes(routerProg)) {
+        throw new Error(
+          `Aggregator "${providerId}" returned unapproved swap router program ${routerProg}`,
+        );
+      }
+    }
+
+    return built;
+  }
+
+  /**
+   * 1-call turnkey planner: derives the sharded `escrow` PDA, quotes (single or `'auto'` race),
+   * builds normalized instructions, verifies router allowlist, strips the external `escrow` signer
+   * bit, and promotes Solana transaction-wide writability for `ExecViaEscrow` (`Tag 6`).
+   */
+  async planPrivateSwap(req: AudrenPlanPrivateSwapRequest): Promise<AudrenPlannedPrivateSwap> {
+    const programId = req.programId ?? AUDREN_PROGRAM_ID;
+    const { winner, candidates, escrowPubkey } = await this.quote({
+      provider: req.provider,
+      poolId: req.poolId,
+      shardId: req.shardId,
+      programId,
+      inputMint: req.inputMint,
+      outputMint: req.outputMint,
+      amount: req.amount,
+      slippageBps: req.slippageBps,
+      onlyDirectRoutes: req.onlyDirectRoutes,
+      maxAccounts: req.maxAccounts,
+      excludeDexes: req.excludeDexes,
+      platformFeeBps: req.platformFeeBps,
+      feeAccountAta: req.feeAccountAta,
+      feeOwnerWallet: req.feeOwnerWallet,
+      allowedRouterPrograms: req.allowedRouterPrograms,
+      allowUnverifiedRouter: req.allowUnverifiedRouter,
+      timeoutMs: req.timeoutMs,
+      signal: req.signal,
+    });
+
+    const instructions = await this.buildSwapInstructions({
+      provider: winner.provider,
+      quoteResponse: winner.rawQuote,
+      escrowPubkey,
+      inputMint: req.inputMint,
+      outputMint: req.outputMint,
+      feeAccountAta: req.feeAccountAta,
+      feeOwnerWallet: req.feeOwnerWallet,
+      platformFeeBps: req.platformFeeBps,
+      allowedRouterPrograms: req.allowedRouterPrograms,
+      allowUnverifiedRouter: req.allowUnverifiedRouter,
+      timeoutMs: req.timeoutMs,
+      signal: req.signal,
+    });
+
+    const prepared = await prepareEscrowAccounts({
+      poolId: req.poolId,
+      shardId: req.shardId,
+      inputMint: req.inputMint,
+      outputMint: req.outputMint,
+      inputTokenProgram: req.inputTokenProgram,
+      outputTokenProgram: req.outputTokenProgram,
+      actionAccounts: instructions.swapInstruction.accounts,
+      extraWritablePubkeys: req.extraWritablePubkeys,
+      programId,
+    });
+
+    return {
+      provider: winner.provider,
+      quote: winner,
+      candidates,
+      instructions,
+      prepared,
+    };
+  }
+}

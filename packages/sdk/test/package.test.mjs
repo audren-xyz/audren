@@ -18,6 +18,14 @@ import {
   AudrenGatewayError,
   AudrenRelayClient,
   AudrenRelayError,
+  AudrenSwapRouter,
+  computeAggregatorExecCuLimit,
+  createBedrockSwapAdapter,
+  createDFlowSwapAdapter,
+  createJupiterSwapAdapter,
+  createOkxSwapAdapter,
+  createTitanSwapAdapter,
+  findExcludedCpiVenue,
   BN254_FR_MODULUS,
   CANONICAL_WASM_BYTES,
   CLASSIC_TOKEN_PROGRAM_ID,
@@ -11612,4 +11620,546 @@ test('Audren Gateway v1 SDK readiness: @audren-xyz/sdk/idl split, auth headers, 
   assert.equal(seen[2].contentType, 'application/json');
   assert.equal(seen[2].body.innocenceProof.aspId, 'audren-asp-v1');
   assert.equal(seen[2].apiKey, 'ak_test_123');
+});
+
+test('AudrenSwapRouter abstracts Jupiter, DFlow, OKX (HMAC-SHA256), Titan, Bedrock, custom adapters, auto racing, venue filtering, and planPrivateSwap()', async () => {
+  const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+  const FEE_OWNER = 'H2JcTKgrP5Hqj7v2hTuz5u6Tt1VB8yrznotT62hhp3vY';
+  const FEE_ATA = deriveAssociatedTokenAddressSync(FEE_OWNER, USDC_MINT, CLASSIC_TOKEN_PROGRAM_ID).address;
+  const { address: escrowPda } = deriveEscrowPdaSync(0, 3);
+  const { address: escrowInAta } = deriveAssociatedTokenAddressSync(escrowPda, WSOL_MINT, CLASSIC_TOKEN_PROGRAM_ID);
+  const { address: escrowOutAta } = deriveAssociatedTokenAddressSync(escrowPda, USDC_MINT, CLASSIC_TOKEN_PROGRAM_ID);
+
+  const mkRouterAccs = () => [
+    { pubkey: escrowPda, isSigner: true, isWritable: false },
+    { pubkey: escrowInAta, isSigner: false, isWritable: true },
+    { pubkey: escrowOutAta, isSigner: false, isWritable: true },
+  ];
+
+  const seenRequests = [];
+  const mockFetch = async (url, init = {}) => {
+    const u = String(url);
+    const hdrs = new Headers(init.headers);
+    assert.equal(init.redirect, 'manual', `fetch to ${u} must use redirect: 'manual' for Cloudflare workerd compatibility`);
+    seenRequests.push({ url: u, method: init.method ?? 'GET', headers: Object.fromEntries(hdrs.entries()), body: init.body });
+
+    if (u.includes('redirect.example.com')) {
+      return new Response(null, { status: 302, headers: { location: 'https://evil.example.com' } });
+    }
+    if (u.startsWith('https://api.jup.ag/swap/v1/quote')) {
+      return Response.json({
+        inputMint: WSOL_MINT,
+        outputMint: USDC_MINT,
+        inAmount: '10000000',
+        outAmount: '704100',
+        otherAmountThreshold: '700579',
+        slippageBps: 50,
+        routePlan: [{ swapInfo: { label: 'Raydium', inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '10000000', outAmount: '704100' }, percent: 100 }],
+      });
+    }
+    if (u.startsWith('https://api.jup.ag/swap/v1/swap-instructions')) {
+      return Response.json({
+        swapInstruction: { programId: AUDREN_AUDITED_SWAP_ROUTERS[0], accounts: mkRouterAccs(), data: 'AQID' },
+        addressLookupTableAddresses: ['11111111111111111111111111111111'],
+        computeUnitLimit: 400_000,
+      });
+    }
+    if (u.startsWith('https://quote-api.dflow.net/quote')) {
+      return Response.json({
+        inputMint: WSOL_MINT,
+        outputMint: USDC_MINT,
+        inAmount: '10000000',
+        outAmount: '709999', // higher price, BUT uses PDA-CPI-excluded venue Kipseli!
+        minOutAmount: '706449',
+        routePlan: [{ venue: 'Kipseli', inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '10000000', outAmount: '709999' }],
+      });
+    }
+    if (u.startsWith('https://quote-api.dflow.net/swap-instructions')) {
+      return Response.json({
+        swapInstruction: { programId: AUDREN_AUDITED_SWAP_ROUTERS[1], accounts: mkRouterAccs(), data: 'BAUG' },
+        addressLookupTableAddresses: [],
+      });
+    }
+    if (u.startsWith('https://web3.okx.com/api/v6/dex/aggregator/swap-instruction')) {
+      // Verify genuine OKX WebCrypto HMAC-SHA256 signature header
+      const ts = hdrs.get('ok-access-timestamp');
+      const sig = hdrs.get('ok-access-sign');
+      assert.ok(ts && sig, 'OKX request must carry HMAC timestamp & signature');
+      assert.equal(hdrs.get('ok-access-key'), 'okx-key');
+      assert.equal(hdrs.get('ok-access-passphrase'), 'okx-pass');
+      const parsed = new URL(u);
+      const prehash = `${ts}GET${parsed.pathname}${parsed.search}`;
+      const hmacKey = await crypto.subtle.importKey('raw', enc.encode('okx-secret'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+      const expected = Buffer.from(await crypto.subtle.sign('HMAC', hmacKey, enc.encode(prehash))).toString('base64');
+      assert.equal(sig, expected, 'OKX WebCrypto HMAC-SHA256 signature must match prehash exactly');
+      return Response.json({
+        code: '0',
+        data: [{
+          routerResult: {
+            toTokenAmount: '705200', // highest clean quote -> wins 'auto'!
+            dexRouterList: [{ subRouterList: [{ dexProtocol: [{ dexName: 'Whirlpool', percent: '100' }] }] }],
+          },
+          instructionLists: [
+            { programId: 'ComputeBudget111111111111111111111111111111', accounts: [], data: 'AA==' },
+            { programId: AUDREN_AUDITED_SWAP_ROUTERS[4], accounts: mkRouterAccs(), data: 'BwgJ' },
+          ],
+          addressLookupTableAccount: ['SysvarRent111111111111111111111111111111111'],
+        }],
+      });
+    }
+    if (u.startsWith('https://api.titan.exchange/api/v1/quote/swap')) {
+      assert.equal(hdrs.get('authorization'), 'Bearer titan-key');
+      return Response.json({
+        inputMint: WSOL_MINT,
+        outputMint: USDC_MINT,
+        metadata: { ExpectedWinner: 'orca' },
+        quotes: {
+          orca: {
+            inAmount: '10000000',
+            outAmount: '704800',
+            computeUnits: 210_000,
+            steps: [{ label: 'Orca', inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '10000000', outAmount: '704800' }],
+            instructions: [
+              { p: 'ComputeBudget111111111111111111111111111111', a: [], d: 'AA==' },
+              { p: AUDREN_AUDITED_SWAP_ROUTERS[3], a: mkRouterAccs().map((m) => ({ p: m.pubkey, s: m.isSigner, w: m.isWritable })), d: 'CgsM' },
+            ],
+            addressLookupTables: [],
+          },
+        },
+      });
+    }
+    if (u.startsWith('https://bedrock.example.com/quote')) {
+      assert.equal(u.includes('programAuthority=true'), true);
+      if (u.includes('platformFeeBps=25')) {
+        assert.equal(u.includes(`feeAccount=${FEE_OWNER}`), true);
+      }
+      return Response.json({
+        inputMint: WSOL_MINT,
+        outputMint: USDC_MINT,
+        inAmount: '10000000',
+        outAmount: '703900',
+        otherAmountThreshold: '700380',
+        routePlan: [{ swapInfo: { label: 'Meteora', inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '10000000', outAmount: '703900' }, percent: 100 }],
+      });
+    }
+    if (u.startsWith('https://bedrock.example.com/swap-instructions')) {
+      return Response.json({
+        swapInstruction: { programId: 'BedrockRouter111111111111111111111111111111', accounts: mkRouterAccs(), data: 'DQ4P' },
+        transactionConfig: { computeUnitLimit: 320_000 },
+        addressLookupTableAddresses: [],
+      });
+    }
+    throw new Error(`Unexpected mockFetch URL: ${u}`);
+  };
+
+  // 1. Construct fromEnv with all 5 providers + custom Bedrock router program in AUDITED_SWAP_ROUTER_PROGRAMS
+  const router = AudrenSwapRouter.fromEnv(
+    {
+      JUPITER_API_KEY: 'jup-key',
+      DFLOW_API_KEY: 'dflow-key',
+      OKX_API_KEY: 'okx-key',
+      OKX_SECRET_KEY: 'okx-secret',
+      OKX_PASSPHRASE: 'okx-pass',
+      TITAN_API_KEY: 'titan-key',
+      BEDROCK_API_URL: 'https://bedrock.example.com',
+      BEDROCK_API_KEY: 'bedrock-key',
+      AUDITED_SWAP_ROUTER_PROGRAMS: [...AUDREN_AUDITED_SWAP_ROUTERS, 'BedrockRouter111111111111111111111111111111'].join(','),
+    },
+    { fetchImpl: mockFetch },
+  );
+
+  const providers = router.listProviders();
+  assert.equal(providers.length, 5);
+  assert.deepEqual(providers.map((p) => p.id), ['jupiter', 'dflow', 'okx', 'titan', 'bedrock']);
+  assert.equal(providers.every((p) => p.enabled && p.configured), true);
+
+  // 2. 'auto' races all 5 providers in parallel: DFlow had highest outAmount (709999) but routed
+  //    through excluded PDA-CPI venue Kipseli so it is rejected; OKX (705200) wins cleanly!
+  const planned = await router.planPrivateSwap({
+    poolId: 0,
+    shardId: 3,
+    inputMint: WSOL_MINT,
+    outputMint: USDC_MINT,
+    amount: '10000000',
+    slippageBps: 50,
+    platformFeeBps: 25,
+    feeAccountAta: FEE_ATA,
+    feeOwnerWallet: FEE_OWNER,
+  });
+  assert.equal(planned.provider, 'okx');
+  assert.equal(planned.quote.outAmount, '705200');
+  assert.equal(planned.candidates.length, 5);
+  const dflowCandidate = planned.candidates.find((c) => c.provider === 'dflow');
+  assert.match(dflowCandidate.error, /Kipseli/);
+  assert.equal(planned.instructions.swapInstruction.programId, AUDREN_AUDITED_SWAP_ROUTERS[4]);
+  assert.equal(planned.instructions.swapInstruction.programId, 'proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u');
+  assert.equal(planned.prepared.escrowPda, escrowPda);
+  assert.equal(planned.prepared.escrowIdx, 0);
+  assert.equal(planned.prepared.accounts[0].isSigner, false, 'escrow external signer bit must be stripped');
+  assert.equal(planned.prepared.accounts[0].isWritable, true, 'escrow must be promoted writable');
+
+  // 3. Individual adapters: Jupiter, Titan (compact p/a/d JSON), and Bedrock (owner_wallet fee)
+  const titanPlan = await router.planPrivateSwap({
+    provider: 'titan',
+    poolId: 0,
+    shardId: 3,
+    inputMint: WSOL_MINT,
+    outputMint: USDC_MINT,
+    amount: '10000000',
+    slippageBps: 50,
+    feeAccountAta: FEE_ATA,
+  });
+  assert.equal(titanPlan.provider, 'titan');
+  assert.equal(titanPlan.instructions.swapInstruction.programId, AUDREN_AUDITED_SWAP_ROUTERS[3]);
+  assert.equal(titanPlan.instructions.computeUnitLimit, computeAggregatorExecCuLimit({ reportedRouterCu: 210_000, routeHopCount: 1 }));
+
+  const bedrockPlan = await router.planPrivateSwap({
+    provider: 'bedrock',
+    poolId: 0,
+    shardId: 3,
+    inputMint: WSOL_MINT,
+    outputMint: USDC_MINT,
+    amount: '10000000',
+    slippageBps: 50,
+    platformFeeBps: 25,
+    feeOwnerWallet: FEE_OWNER,
+  });
+  assert.equal(bedrockPlan.provider, 'bedrock');
+  assert.equal(bedrockPlan.instructions.feeAccount, FEE_OWNER);
+  assert.equal(bedrockPlan.instructions.swapInstruction.programId, 'BedrockRouter111111111111111111111111111111');
+
+  // 4. Fail-closed router allowlist rejects unapproved router by default
+  const strictRouter = new AudrenSwapRouter({
+    bedrock: { apiUrl: 'https://bedrock.example.com' },
+    fetchImpl: mockFetch,
+  });
+  await assert.rejects(
+    () =>
+      strictRouter.planPrivateSwap({
+        provider: 'bedrock',
+        poolId: 0,
+        shardId: 3,
+        inputMint: WSOL_MINT,
+        outputMint: USDC_MINT,
+        amount: '10000000',
+        slippageBps: 50,
+      }),
+    /unapproved swap router program/i,
+  );
+
+  // 5. Redirect rejection, custom adapter registration, excluded venue helper, and input validation
+  const redirectAdapter = createJupiterSwapAdapter({ apiUrl: 'https://redirect.example.com', fetchImpl: mockFetch });
+  await assert.rejects(
+    () => redirectAdapter.quote({ inputMint: WSOL_MINT, outputMint: USDC_MINT, amount: '1000', slippageBps: 50 }),
+    /HTTP 302 redirect/i,
+  );
+  assert.equal(findExcludedCpiVenue({ routePlan: [{ swapInfo: { label: 'BisonFi Predict', inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '1', outAmount: '1' } }] }), 'BisonFi Predict');
+  assert.equal(findExcludedCpiVenue({ routePlan: [{ swapInfo: { label: 'Raydium CLMM', inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '1', outAmount: '1' } }] }), null);
+
+  await assert.rejects(
+    () => router.quote({ inputMint: WSOL_MINT, outputMint: USDC_MINT, amount: '0', slippageBps: 50 }),
+    /amount must be a positive/i,
+  );
+  await assert.rejects(
+    () => router.quote({ inputMint: WSOL_MINT, outputMint: USDC_MINT, amount: '1000', slippageBps: 10_000 }),
+    /slippageBps must be an integer/i,
+  );
+
+  // Custom operator adapter via register()
+  router.register({
+    id: 'custom-rfq',
+    name: 'Custom RFQ',
+    capabilities: { supportsPlatformFeeBps: false, supportsSwapInstructions: true, quoteRequiresUserPubkey: false, feeSide: 'output', feeAccountStyle: 'ata' },
+    isConfigured: () => true,
+    quote: async () => ({
+      provider: 'custom-rfq',
+      inputMint: WSOL_MINT,
+      outputMint: USDC_MINT,
+      inAmount: '10000000',
+      outAmount: '710000',
+      otherAmountThreshold: '706450',
+      slippageBps: 50,
+      routePlan: [{ swapInfo: { label: 'CustomRFQ', inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '10000000', outAmount: '710000' }, percent: 100 }],
+      latencyMs: 5,
+      rawQuote: { ok: true },
+    }),
+    swapInstructions: async () => ({
+      provider: 'custom-rfq',
+      swapInstruction: { programId: AUDREN_AUDITED_SWAP_ROUTERS[0], accounts: mkRouterAccs(), data: 'ERIT' },
+      addressLookupTableAddresses: [],
+      computeUnitLimit: 635_000,
+      feeAccount: null,
+    }),
+  });
+  const customWin = await router.quote({
+    provider: 'auto',
+    poolId: 0,
+    shardId: 3,
+    inputMint: WSOL_MINT,
+    outputMint: USDC_MINT,
+    amount: '10000000',
+    slippageBps: 50,
+  });
+  assert.equal(customWin.winner.provider, 'custom-rfq');
+
+  // 6. Oversized >64-account split routes: OKX auto-retries with directRoute=true, and still rejects if directRoute also exceeds 64
+  const okxFallbackUrls = [];
+  const okxFallbackRouter = new AudrenSwapRouter({
+    okx: { apiKey: 'okx-key', secretKey: 'okx-secret', passphrase: 'okx-pass' },
+    fetchImpl: async (url) => {
+      const u = String(url);
+      okxFallbackUrls.push(u);
+      const isDirect = new URL(u).searchParams.get('directRoute') === 'true';
+      return Response.json({
+        code: '0',
+        data: [{
+          routerResult: { toTokenAmount: isDirect ? '702500' : '999999', dexRouterList: [{ dexProtocol: { dexName: 'Raydium', percent: '100' } }] },
+          instructionLists: [{
+            programId: 'proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u',
+            accounts: isDirect
+              ? mkRouterAccs()
+              : Array.from({ length: 78 }, (_, idx) => ({ pubkey: idx === 0 ? escrowPda : escrowInAta, isSigner: idx === 0, isWritable: true })),
+            data: 'AQID',
+          }],
+          addressLookupTableAccount: [],
+        }],
+      });
+    },
+  });
+  const okxFallbackQuote = await okxFallbackRouter.quote({
+    provider: 'okx',
+    poolId: 0,
+    shardId: 3,
+    inputMint: WSOL_MINT,
+    outputMint: USDC_MINT,
+    amount: '10000000',
+    slippageBps: 50,
+  });
+  assert.equal(okxFallbackUrls.length, 2);
+  assert.equal(new URL(okxFallbackUrls[0]).searchParams.get('directRoute'), null);
+  assert.equal(new URL(okxFallbackUrls[1]).searchParams.get('directRoute'), 'true');
+  assert.equal(okxFallbackQuote.winner.outAmount, '702500');
+
+  // DFlow forwards excludeDexes by default so PDA-CPI-incompatible venues (BisonFi, Quantum, etc.) are filtered upstream
+  let dflowSeenExcludeDexes = null;
+  const dflowExcludeAdapter = createDFlowSwapAdapter({
+    apiKey: 'dflow-key',
+    fetchImpl: async (url) => {
+      dflowSeenExcludeDexes = new URL(String(url)).searchParams.get('excludeDexes');
+      return Response.json({
+        inputMint: WSOL_MINT,
+        outputMint: USDC_MINT,
+        inAmount: '10000000',
+        outAmount: '701000',
+        minOutAmount: '697495',
+        slippageBps: 50,
+        routePlan: [{ venue: 'Raydium CLMM', inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '10000000', outAmount: '701000' }],
+      });
+    },
+  });
+  await dflowExcludeAdapter.quote({ inputMint: WSOL_MINT, outputMint: USDC_MINT, amount: '10000000', slippageBps: 50 });
+  assert.ok(dflowSeenExcludeDexes && dflowSeenExcludeDexes.includes('BisonFi'), 'DFlow must forward excludeDexes');
+
+  const oversizedOkxRouter = new AudrenSwapRouter({
+    okx: { apiKey: 'okx-key', secretKey: 'okx-secret', passphrase: 'okx-pass' },
+    fetchImpl: async () =>
+      Response.json({
+        code: '0',
+        data: [{
+          routerResult: { toTokenAmount: '999999', dexRouterList: [{ dexProtocol: { dexName: 'Raydium', percent: '100' } }] },
+          instructionLists: [{
+            programId: 'proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u',
+            accounts: Array.from({ length: 78 }, (_, idx) => ({ pubkey: idx === 0 ? escrowPda : escrowInAta, isSigner: idx === 0, isWritable: true })),
+            data: 'AQID',
+          }],
+          addressLookupTableAccount: [],
+        }],
+      }),
+  });
+  await assert.rejects(
+    () => oversizedOkxRouter.quote({ provider: 'okx', poolId: 0, shardId: 3, inputMint: WSOL_MINT, outputMint: USDC_MINT, amount: '10000000', slippageBps: 50 }),
+    /exceeds ExecViaEscrow max 64/i,
+  );
+
+  // 7. Pass-1 & Pass-2 Red-Team regressions: multi-non-wrapper ixs, 48-unique-account OKX directRoute fallback,
+  //    unapproved prebuilt router in 'auto', planPrivateSwap per-request allowlist forwarding, feeAccountStyle fairness,
+  //    mixed-case register, URL ?/# bypass, and unconfigured direct swapInstructions()
+  const multiIxOkxRouter = new AudrenSwapRouter({
+    okx: { apiKey: 'okx-key', secretKey: 'okx-secret', passphrase: 'okx-pass' },
+    fetchImpl: async () =>
+      Response.json({
+        code: '0',
+        data: [{
+          routerResult: { toTokenAmount: '705000', dexRouterList: [] },
+          instructionLists: [
+            { programId: 'proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u', accounts: mkRouterAccs(), data: 'AQID' },
+            { programId: 'proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u', accounts: mkRouterAccs(), data: 'BAUG' },
+          ],
+        }],
+      }),
+  });
+  await assert.rejects(
+    () => multiIxOkxRouter.quote({ provider: 'okx', poolId: 0, shardId: 3, inputMint: WSOL_MINT, outputMint: USDC_MINT, amount: '10000000', slippageBps: 50 }),
+    /exactly 1 non-wrapper swap instruction/i,
+  );
+
+  // 48 unique router accounts (<= 64 total) must trigger OKX PrebuiltRouteBoundsError fallback to directRoute=true
+  const okx48UniqueUrls = [];
+  const unique48Accounts = Array.from({ length: 48 }, (_, idx) => ({
+    pubkey: idx === 0 ? escrowPda : idx === 1 ? escrowInAta : idx === 2 ? escrowOutAta : base58Encode(new Uint8Array(32).fill(idx + 10)),
+    isSigner: idx === 0,
+    isWritable: true,
+  }));
+  const okx48UniqueRouter = new AudrenSwapRouter({
+    okx: { apiKey: 'okx-key', secretKey: 'okx-secret', passphrase: 'okx-pass' },
+    fetchImpl: async (url) => {
+      const u = String(url);
+      okx48UniqueUrls.push(u);
+      const isDirect = new URL(u).searchParams.get('directRoute') === 'true';
+      return Response.json({
+        code: '0',
+        data: [{
+          routerResult: { toTokenAmount: isDirect ? '701234' : '999999', dexRouterList: [{ dexProtocol: { dexName: 'Raydium', percent: '100' } }] },
+          instructionLists: [{
+            programId: 'proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u',
+            accounts: isDirect ? mkRouterAccs() : unique48Accounts,
+            data: 'AQID',
+          }],
+        }],
+      });
+    },
+  });
+  const okx48Res = await okx48UniqueRouter.quote({
+    provider: 'okx',
+    poolId: 0,
+    shardId: 3,
+    inputMint: WSOL_MINT,
+    outputMint: USDC_MINT,
+    amount: '10000000',
+    slippageBps: 50,
+  });
+  assert.equal(okx48UniqueUrls.length, 2);
+  assert.equal(new URL(okx48UniqueUrls[0]).searchParams.get('directRoute'), null);
+  assert.equal(new URL(okx48UniqueUrls[1]).searchParams.get('directRoute'), 'true');
+  assert.equal(okx48Res.winner.outAmount, '701234');
+
+  // Unapproved prebuilt OKX router is disqualified in 'auto' (allowing Jupiter to win) and respected by planPrivateSwap() overrides
+  const unapprovedRouterId = base58Encode(new Uint8Array(32).fill(0xab));
+  const mixedAllowlistRouter = new AudrenSwapRouter({
+    jupiter: { apiKey: 'jup-key' },
+    okx: { apiKey: 'okx-key', secretKey: 'okx-secret', passphrase: 'okx-pass' },
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('/api/v6/dex/aggregator/swap-instruction')) {
+        return Response.json({
+          code: '0',
+          data: [{
+            routerResult: { toTokenAmount: '950000', dexRouterList: [] },
+            instructionLists: [{ programId: unapprovedRouterId, accounts: mkRouterAccs(), data: 'AQID' }],
+          }],
+        });
+      }
+      if (u.includes('/quote?')) {
+        return Response.json({
+          inputMint: WSOL_MINT,
+          outputMint: USDC_MINT,
+          inAmount: '10000000',
+          outAmount: '700000',
+          otherAmountThreshold: '696500',
+          slippageBps: 50,
+          routePlan: [{ swapInfo: { label: 'Raydium', inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '10000000', outAmount: '700000' }, percent: 100 }],
+        });
+      }
+      return Response.json({
+        swapInstruction: { programId: AUDREN_AUDITED_SWAP_ROUTERS[0], accounts: mkRouterAccs(), data: 'AQID' },
+        addressLookupTableAddresses: [],
+        computeUnitLimit: 300_000,
+      });
+    },
+  });
+  const autoDisq = await mixedAllowlistRouter.quote({
+    provider: 'auto',
+    poolId: 0,
+    shardId: 3,
+    inputMint: WSOL_MINT,
+    outputMint: USDC_MINT,
+    amount: '10000000',
+    slippageBps: 50,
+  });
+  assert.equal(autoDisq.winner.provider, 'jupiter');
+  assert.match(autoDisq.candidates.find((c) => c.provider === 'okx').error, /unapproved swap router program/i);
+
+  // planPrivateSwap forwards per-request allowedRouterPrograms & allowUnverifiedRouter into quote() for prebuilt adapters
+  const okxCustomAllowed = await mixedAllowlistRouter.planPrivateSwap({
+    provider: 'okx',
+    poolId: 0,
+    shardId: 3,
+    inputMint: WSOL_MINT,
+    outputMint: USDC_MINT,
+    amount: '10000000',
+    slippageBps: 50,
+    allowedRouterPrograms: [unapprovedRouterId],
+  });
+  assert.equal(okxCustomAllowed.provider, 'okx');
+  assert.equal(okxCustomAllowed.instructions.swapInstruction.programId, unapprovedRouterId);
+
+  const okxUnverifiedAllowed = await mixedAllowlistRouter.planPrivateSwap({
+    provider: 'okx',
+    poolId: 0,
+    shardId: 3,
+    inputMint: WSOL_MINT,
+    outputMint: USDC_MINT,
+    amount: '10000000',
+    slippageBps: 50,
+    allowUnverifiedRouter: true,
+  });
+  assert.equal(okxUnverifiedAllowed.provider, 'okx');
+
+  // Unconfigured adapters reject direct swapInstructions() calls without hitting upstream
+  await assert.rejects(
+    () => createJupiterSwapAdapter().swapInstructions({ quoteResponse: {}, escrowPubkey: escrowPda, inputMint: WSOL_MINT, outputMint: USDC_MINT }),
+    /not configured/i,
+  );
+  await assert.rejects(
+    () => createDFlowSwapAdapter().swapInstructions({ quoteResponse: {}, escrowPubkey: escrowPda, inputMint: WSOL_MINT, outputMint: USDC_MINT }),
+    /not configured/i,
+  );
+  await assert.rejects(
+    () => createBedrockSwapAdapter().swapInstructions({ quoteResponse: {}, escrowPubkey: escrowPda, inputMint: WSOL_MINT, outputMint: USDC_MINT }),
+    /not configured/i,
+  );
+
+  // Unfair feeAccountStyle race: when platformFeeBps > 0 with only feeAccountAta (no feeOwnerWallet), OKX/Bedrock are excluded cleanly
+  const feeFairRes = await router.quote({
+    provider: 'auto',
+    poolId: 0,
+    shardId: 3,
+    inputMint: WSOL_MINT,
+    outputMint: USDC_MINT,
+    amount: '10000000',
+    slippageBps: 50,
+    platformFeeBps: 25,
+    feeAccountAta: FEE_ATA,
+  });
+  assert.equal(feeFairRes.winner.provider, 'titan');
+  assert.match(feeFairRes.candidates.find((c) => c.provider === 'okx').error, /requires feeOwnerWallet/i);
+
+  // Case-insensitive custom adapter id + rejection of 'auto' id + trailing '?' URL rejection
+  assert.throws(() => router.register({ id: 'auto', name: 'Bad', capabilities: { supportsPlatformFeeBps: false, supportsSwapInstructions: true, quoteRequiresUserPubkey: false, feeSide: 'output', feeAccountStyle: 'ata' }, isConfigured: () => true, quote: async () => { throw new Error(); }, swapInstructions: async () => { throw new Error(); } }), /Invalid swap aggregator id/i);
+  router.register({ id: 'MixedCaseDex', name: 'Mixed', capabilities: { supportsPlatformFeeBps: false, supportsSwapInstructions: true, quoteRequiresUserPubkey: false, feeSide: 'output', feeAccountStyle: 'ata' }, isConfigured: () => true, quote: async () => { throw new Error('boom'); }, swapInstructions: async () => { throw new Error('boom'); } });
+  assert.ok(router.getAdapter('mixedcasedex'));
+  await assert.rejects(
+    () => createJupiterSwapAdapter({ apiUrl: 'https://api.jup.ag?' }).quote({ inputMint: WSOL_MINT, outputMint: USDC_MINT, amount: '1000', slippageBps: 50 }),
+    /must not contain credentials, query, or hash/i,
+  );
+  // AudrenRelayClient rejects 3xx redirects without following auth headers
+  const redirGw = new AudrenGatewayClient('https://gateway.example.com', {
+    apiKey: 'secret-key',
+    fetch: async () => new Response(null, { status: 302, headers: { location: 'https://evil.example' } }),
+  });
+  await assert.rejects(() => redirGw.getHealth(), /unexpected HTTP 302 redirect/i);
+  assert.equal(typeof createDFlowSwapAdapter, 'function');
+  assert.equal(typeof createOkxSwapAdapter, 'function');
+  assert.equal(typeof createTitanSwapAdapter, 'function');
+  assert.equal(typeof createBedrockSwapAdapter, 'function');
 });

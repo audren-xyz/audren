@@ -126,8 +126,9 @@ export const DEFAULT_ALLOWED_PRE_IX_PROGRAMS: readonly string[] = [
  * swaps AND `/v1/relay/submit` `ExecViaEscrow` untrusted-CPI classification:
  *   - Jupiter v6 Aggregator (`JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4`)
  *   - DFlow Aggregator v4 (`DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH`)
- *   - OKX DEX Router (`6m2CDdhRgxpH4WjvdzxAYbGxwdGUz5MziiL5jek2kBma`)
+ *   - OKX DEX Router v1 (`6m2CDdhRgxpH4WjvdzxAYbGxwdGUz5MziiL5jek2kBma`)
  *   - Titan Meta-Aggregator (`T1TANpTeScyeqVzzgNViGDNrkQ6qHz9KrSBS4aNXvGT`)
+ *   - OKX DEX Aggregation Router V2/V6 (`proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u`)
  *
  * Unlisted `ExecViaEscrow` routers are classified as untrusted CPI targets on `/v1/relay/submit`
  * (priority-fee cap `5_000` vs `50_000` lamports, pre-sim/in-flight revert-burn cooldown
@@ -139,6 +140,7 @@ export const DEFAULT_AUDITED_SWAP_ROUTER_PROGRAMS: readonly string[] = [
   'DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH',
   '6m2CDdhRgxpH4WjvdzxAYbGxwdGUz5MziiL5jek2kBma',
   'T1TANpTeScyeqVzzgNViGDNrkQ6qHz9KrSBS4aNXvGT',
+  'proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u',
 ]
 
 /**

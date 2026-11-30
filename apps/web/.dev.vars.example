@@ -12,9 +12,29 @@ DEVNET_RPC_URL="https://YOUR-SOLANA-DEVNET-RPC-ENDPOINT/"
 # Optional: Base64-encoded 32-byte Ed25519 seed for the no-wallet Free Devnet Sandbox faucet
 # DEVNET_DEMO_SECRET_B64=""
 
-# Jupiter API key (and optional base URL override) for Direct Self-Pay swaps and token metadata lookup
+# Swap Aggregators (plug-and-play via AudrenSwapRouter — configure any subset; `'auto'` races all active providers)
 JUPITER_API_KEY=""
 # JUPITER_API_URL="https://api.jup.ag"
+# DFLOW_API_KEY=""
+# DFLOW_API_URL="https://quote-api.dflow.net"
+# OKX_API_KEY=""
+# OKX_SECRET_KEY=""
+# OKX_PASSPHRASE=""
+# OKX_API_URL="https://web3.okx.com"
+# TITAN_API_KEY=""
+# TITAN_API_URL="https://api.titan.exchange/api/v1"
+# BEDROCK_API_URL=""
+# BEDROCK_API_KEY=""
+# ENABLED_AGGREGATORS="jupiter,dflow,okx,titan,bedrock"
+# DEFAULT_AGGREGATOR="auto"
+# AUDITED_SWAP_ROUTER_PROGRAMS=""
 
-# Optional build-time Next.js variable (set in shell or `.env.local`) to point the UI at your own relayer:
-# NEXT_PUBLIC_AUDREN_RELAY_URL="https://your-relay.workers.dev"
+# Optional Layer 1 broadcast screening for Direct Self-Pay `/api/rpc/send` (disabled by default)
+# SCREENING_ENABLED="true"
+# SCREENING_LIST_URL="r2://screening-v1.json"
+# SCREENING_SIGNING_PUBKEY_HEX=""
+# SCREENING_MAX_AGE_SEC="86400"
+
+# Optional build-time Next.js variables (set in shell or `.env.local`) to point the UI at your own Audren Gateway v1:
+# NEXT_PUBLIC_AUDREN_RELAY_URL="https://your-mainnet-gateway.workers.dev"
+# NEXT_PUBLIC_AUDREN_DEVNET_RELAY_URL="https://your-devnet-gateway.workers.dev"

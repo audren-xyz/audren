@@ -75,6 +75,30 @@ jobs:
           assert d['clusters']['devnet']['configured'] is True, d
           print('Relay /v1/info OK: mainnet=', d['clusters']['mainnet']['balanceSol'], 'SOL, devnet=', d['clusters']['devnet']['balanceSol'], 'SOL')
           "
+      - name: Verify live standalone Gateways (gateway.audren.xyz & devnet-relay.audren.xyz)
+        run: |
+          set -euo pipefail
+          for pair in "https://gateway.audren.xyz|mainnet|hybrid" "https://devnet-relay.audren.xyz|devnet|free"; do
+            IFS='|' read -r url cluster model <<< "$pair"
+            curl -fsSL "${url}/health" | python3 -c "
+          import json, sys
+          d = json.load(sys.stdin)
+          assert d.get('ok') is True and d.get('spec') == 'audren-gateway/v1', d
+          assert d.get('cluster') == '${cluster}', d
+          assert d.get('programId') == 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', d
+          print('Gateway health OK:', '${url}', d['cluster'])
+          "
+            curl -fsSL "${url}/v1/info" | python3 -c "
+          import json, sys
+          d = json.load(sys.stdin)
+          assert d.get('spec') == 'audren-gateway/v1' and d.get('configured') is True, d
+          assert d.get('cluster') == '${cluster}' and d.get('feeModel') == '${model}', d
+          assert d.get('balanceSol') is None, 'Gateway must never expose hot balance'
+          assert d.get('policy', {}).get('addressScreening') is True, d
+          assert d.get('policy', {}).get('geoRestricted') is True, d
+          print('Gateway /v1/info OK:', '${url}', d['feeModel'], d['relayerPubkey'])
+          "
+          done
       - name: Verify live Solana Mainnet OtterSec Verified Build parity
         run: |
           set -euo pipefail

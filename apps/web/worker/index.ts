@@ -4,6 +4,7 @@ import {
   ASSET_MODE_PUBLIC,
   ASSOCIATED_TOKEN_PROGRAM_ID,
   AUDREN_PROGRAM_ID,
+  AudrenSwapRouter,
   CLASSIC_TOKEN_PROGRAM_ID,
   CU_LIMIT_OPEN_PAGE,
   CU_LIMIT_TRANSACT_FULL_EXIT,
@@ -78,6 +79,7 @@ import {
   toBase64,
   toHex,
   type AudrenInstruction,
+  type SwapAggregatorSelection,
   type V1Instruction,
 } from '../lib/audren-crypto'
 import { getPool0LookupTable } from '../lib/protocol'
@@ -104,6 +106,19 @@ interface Env {
   MAINNET_RPC_URL?: string
   JUPITER_API_URL?: string
   JUPITER_API_KEY?: string
+  DFLOW_API_URL?: string
+  DFLOW_API_KEY?: string
+  OKX_API_URL?: string
+  OKX_API_KEY?: string
+  OKX_SECRET_KEY?: string
+  OKX_PASSPHRASE?: string
+  TITAN_API_URL?: string
+  TITAN_API_KEY?: string
+  BEDROCK_API_URL?: string
+  BEDROCK_API_KEY?: string
+  ENABLED_AGGREGATORS?: string
+  DEFAULT_AGGREGATOR?: string
+  AUDITED_SWAP_ROUTER_PROGRAMS?: string
   SCREENING_ENABLED?: string
   SCREENING_LIST_URL?: string
   SCREENING_SIGNING_PUBKEY_HEX?: string
@@ -589,13 +604,14 @@ export function verifySignedScreeningSnapshot(
 }
 
 function isSafePublicHttpsUrl(raw: string): boolean {
+  if (/[?#@]/.test(raw)) return false
   let parsed: URL
   try {
     parsed = new URL(raw)
   } catch {
     return false
   }
-  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return false
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.search || parsed.hash) return false
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
   if (
     !host ||
@@ -606,8 +622,10 @@ function isSafePublicHttpsUrl(raw: string): boolean {
     host.endsWith('.localhost') ||
     host.endsWith('.local') ||
     host.endsWith('.internal') ||
-    /^(0\.|10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(host) ||
+    /^(0\.|10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|198\.1[89]\.|2(?:2[4-9]|3\d|4\d|5[0-5])\.)/.test(host) ||
     host.startsWith('::ffff:') ||
+    /^64:ff9b(?::1)?:/.test(host) ||
+    /^100::/.test(host) ||
     /^::[0-9a-f]{1,4}:[0-9a-f]{1,4}$/.test(host) ||
     /^0{1,4}(:0{1,4}){0,7}$/.test(host) ||
     /^0{1,4}(:0{1,4}){6}:0{0,3}1$/.test(host) ||
@@ -745,6 +763,24 @@ function resolveSafeJupiterBaseUrl(env: Env): string {
     throw new Error('JUPITER_API_URL must point to a public HTTPS host without credentials')
   }
   return raw.replace(/\/+$/, '').replace(/\/swap\/v1$/, '')
+}
+
+const VALID_WEB_SWAP_PROVIDERS = new Set<string>(['jupiter', 'dflow', 'okx', 'titan', 'bedrock'])
+
+function createWebSwapRouter(env: Env): AudrenSwapRouter {
+  const urlChecks: Array<[string, string | undefined]> = [
+    ['JUPITER_API_URL', env.JUPITER_API_URL],
+    ['DFLOW_API_URL', env.DFLOW_API_URL],
+    ['OKX_API_URL', env.OKX_API_URL],
+    ['TITAN_API_URL', env.TITAN_API_URL],
+    ['BEDROCK_API_URL', env.BEDROCK_API_URL],
+  ]
+  for (const [label, raw] of urlChecks) {
+    if (raw?.trim() && !isSafePublicHttpsUrl(raw.trim())) {
+      throw new Error(`${label} must point to a public HTTPS host without credentials`)
+    }
+  }
+  return AudrenSwapRouter.fromEnv(env, { timeoutMs: 8_000 })
 }
 
 // Kept byte-for-byte in sync with crates/client/src/router.rs,
@@ -1980,7 +2016,10 @@ async function handleTokensResolve(request: Request, env: Env): Promise<Response
     try {
       const res = await solanaRpc<{
         value: Array<{ data: [string, string]; owner: string } | null>
-      }>(env, cluster, 'getMultipleAccounts', [needsChain, { encoding: 'base64', commitment: 'confirmed' }])
+      }>(env, cluster, 'getMultipleAccounts', [
+        needsChain,
+        { encoding: 'base64', commitment: 'confirmed', dataSlice: { offset: 0, length: 4_096 } },
+      ])
       needsChain.forEach((mint, idx) => {
         const acc = res.value[idx]
         if (!acc?.data?.[0]) return
@@ -2011,9 +2050,31 @@ async function handleTokensResolve(request: Request, env: Env): Promise<Response
   return jsonResponse({ tokens: out })
 }
 
-async function handleJupiterQuote(request: Request, env: Env): Promise<Response> {
+function handleSwapAggregators(env: Env): Response {
+  let router: AudrenSwapRouter
+  try {
+    router = createWebSwapRouter(env)
+  } catch (err) {
+    return jsonResponse({ error: err instanceof Error ? err.message : 'Invalid aggregator configuration' }, 503)
+  }
+  const defaultProvider = env.DEFAULT_AGGREGATOR?.trim().toLowerCase() || 'auto'
+  return jsonResponse({
+    ok: true,
+    defaultProvider,
+    aggregators: router.listProviders(),
+    auditedRouters: router.getAllowedRouterPrograms(),
+    excludedDexes: JUPITER_CPI_EXCLUDED_DEXES,
+  })
+}
+
+async function handleSwapQuote(
+  request: Request,
+  env: Env,
+  forcedProvider?: 'jupiter',
+): Promise<Response> {
   const body = await readJsonBodyBounded<{
     cluster?: string
+    provider?: string
     inputMint?: string
     outputMint?: string
     amount?: string
@@ -2021,12 +2082,17 @@ async function handleJupiterQuote(request: Request, env: Env): Promise<Response>
     slippageBps?: number
     maxAccounts?: number
     onlyDirectRoutes?: boolean
+    poolId?: number
+    shardId?: number
   }>(request)
   if (!body?.inputMint || !body.outputMint || !body.amount) {
     return jsonResponse({ error: 'inputMint, outputMint, and amount are required' }, 400)
   }
   if (!isValidPubkeyStr(body.inputMint) || !isValidPubkeyStr(body.outputMint)) {
     return jsonResponse({ error: 'inputMint and outputMint must be valid 32-byte Solana pubkeys' }, 400)
+  }
+  if (body.inputMint === body.outputMint) {
+    return jsonResponse({ error: 'inputMint and outputMint must be distinct' }, 400)
   }
   if (
     typeof body.amount !== 'string' ||
@@ -2039,7 +2105,24 @@ async function handleJupiterQuote(request: Request, env: Env): Promise<Response>
   }
   const cluster = parseCluster(body.cluster)
   if (cluster !== 'mainnet') {
-    return jsonResponse({ error: 'Jupiter swap routing is available on Mainnet only' }, 400)
+    return jsonResponse({ error: 'Swap aggregator routing is available on Mainnet only' }, 400)
+  }
+
+  if (body.provider !== undefined && typeof body.provider !== 'string') {
+    return jsonResponse({ error: 'provider must be a string' }, 400)
+  }
+  const requestedProviderRaw = (
+    forcedProvider ??
+    body.provider ??
+    (env.DEFAULT_AGGREGATOR?.trim() || 'auto')
+  )
+    .trim()
+    .toLowerCase()
+  if (requestedProviderRaw !== 'auto' && !VALID_WEB_SWAP_PROVIDERS.has(requestedProviderRaw)) {
+    return jsonResponse(
+      { error: `Unknown swap aggregator "${requestedProviderRaw}". Valid: auto, jupiter, dflow, okx, titan, bedrock` },
+      400,
+    )
   }
 
   let quoteAmount = body.amount
@@ -2064,7 +2147,7 @@ async function handleJupiterQuote(request: Request, env: Env): Promise<Response>
           env,
           cluster,
           'getMultipleAccounts',
-          [mintsToFetch, { encoding: 'base64', commitment: 'confirmed' }],
+          [mintsToFetch, { encoding: 'base64', commitment: 'confirmed', dataSlice: { offset: 0, length: 4_096 } }],
         ),
         needInputFeeCheck || needOutputMeta
           ? solanaRpc<{ epoch: number }>(env, cluster, 'getEpochInfo', [{ commitment: 'confirmed' }])
@@ -2135,51 +2218,35 @@ async function handleJupiterQuote(request: Request, env: Env): Promise<Response>
     }
   }
 
-  const apiKey = env.JUPITER_API_KEY?.trim()
-  if (!apiKey) {
-    return jsonResponse({ error: 'JUPITER_API_KEY is not configured on this Worker' }, 503)
-  }
-  let base: string
+  let router: AudrenSwapRouter
   try {
-    base = resolveSafeJupiterBaseUrl(env)
+    router = createWebSwapRouter(env)
   } catch (err) {
-    return jsonResponse({ error: err instanceof Error ? err.message : 'Invalid JUPITER_API_URL' }, 503)
+    return jsonResponse({ error: err instanceof Error ? err.message : 'Invalid aggregator configuration' }, 503)
   }
-  const rawSlippage = body.slippageBps === undefined ? 100 : Number(body.slippageBps)
-  if (!Number.isFinite(rawSlippage)) {
+
+  if (body.slippageBps !== undefined && (typeof body.slippageBps !== 'number' || !Number.isFinite(body.slippageBps))) {
     return jsonResponse({ error: 'slippageBps must be a finite number' }, 400)
   }
+  const rawSlippage = body.slippageBps === undefined ? 100 : body.slippageBps
   const clampedSlippageBps = Math.min(5000, Math.max(1, Math.trunc(rawSlippage)))
 
-  const rawMaxAccounts = body.maxAccounts === undefined ? 28 : Number(body.maxAccounts)
-  if (!Number.isFinite(rawMaxAccounts)) {
+  if (body.maxAccounts !== undefined && (typeof body.maxAccounts !== 'number' || !Number.isFinite(body.maxAccounts))) {
     return jsonResponse({ error: 'maxAccounts must be a finite integer' }, 400)
   }
-  const clampedMaxAccounts = Math.min(48, Math.max(12, Math.trunc(rawMaxAccounts)))
+  const rawMaxAccounts = body.maxAccounts === undefined ? 28 : body.maxAccounts
+  const clampedMaxAccounts = Math.min(46, Math.max(12, Math.trunc(rawMaxAccounts)))
 
-  const qs = new URLSearchParams({
-    inputMint: body.inputMint,
-    outputMint: body.outputMint,
-    amount: quoteAmount,
-    slippageBps: String(clampedSlippageBps),
-    maxAccounts: String(clampedMaxAccounts),
-    excludeDexes: JUPITER_CPI_EXCLUDED_DEXES.join(','),
-    ...(body.onlyDirectRoutes ? { onlyDirectRoutes: 'true' } : {}),
-  })
-  const headers: Record<string, string> = {
-    accept: 'application/json',
-    'x-api-key': apiKey,
-  }
-  const res = await fetch(`${base}/swap/v1/quote?${qs.toString()}`, {
-    headers,
-    redirect: 'manual',
-    signal: AbortSignal.timeout(8_000),
-  })
-  if (res.status >= 300 && res.status < 400) {
-    return jsonResponse({ error: 'Upstream Jupiter redirect rejected' }, 502)
-  }
-  const data = await res.json().catch(() => ({ error: `Jupiter HTTP ${res.status}` }))
-  return jsonResponse(data, res.status, {
+  const poolId =
+    typeof body.poolId === 'number' && Number.isInteger(body.poolId) && body.poolId >= 0 && body.poolId <= 0xffff_ffff
+      ? body.poolId
+      : 0
+  const shardId =
+    (typeof body.shardId === 'number' && Number.isInteger(body.shardId) && body.shardId >= 0 ? body.shardId : 0) %
+    NUM_ESCROW_SHARDS
+  const escrowPda = deriveEscrowPdaSync(poolId, shardId, AUDREN_PROGRAM_ID).address
+
+  const metaHeaders: Record<string, string> = {
     'x-audren-net-input-amount': quoteAmount,
     'x-audren-input-transfer-fee-bps': String(inputTransferFeeBps),
     ...(inputDecimals !== null ? { 'x-audren-input-decimals': String(inputDecimals) } : {}),
@@ -2192,12 +2259,72 @@ async function handleJupiterQuote(request: Request, env: Env): Promise<Response>
     ...(outputTransferFeeMax !== null
       ? { 'x-audren-output-transfer-fee-max': outputTransferFeeMax }
       : {}),
-  })
+  }
+
+  try {
+    const result = await router.quote({
+      provider: requestedProviderRaw as SwapAggregatorSelection,
+      escrowPubkey: escrowPda,
+      inputMint: body.inputMint,
+      outputMint: body.outputMint,
+      amount: quoteAmount,
+      slippageBps: clampedSlippageBps,
+      maxAccounts: clampedMaxAccounts,
+      onlyDirectRoutes: typeof body.onlyDirectRoutes === 'boolean' ? body.onlyDirectRoutes : undefined,
+      excludeDexes: JUPITER_CPI_EXCLUDED_DEXES,
+    })
+    const { winner, candidates } = result
+    const sanitizedCandidates = candidates.map((c) =>
+      c.error ? { ...c, error: c.error.replace(/https?:\/\/\S+/gi, '[redacted-url]') } : c,
+    )
+    if (forcedProvider === 'jupiter') {
+      return jsonResponse({ ...winner.rawQuote, provider: 'jupiter' }, 200, metaHeaders)
+    }
+    return jsonResponse(
+      {
+        ok: true,
+        provider: winner.provider,
+        inputMint: winner.inputMint,
+        outputMint: winner.outputMint,
+        inAmount: winner.inAmount,
+        outAmount: winner.outAmount,
+        otherAmountThreshold: winner.otherAmountThreshold,
+        slippageBps: winner.slippageBps,
+        priceImpactPct: winner.priceImpactPct ?? null,
+        routePlan: winner.routePlan,
+        latencyMs: winner.latencyMs,
+        rawQuote: winner.rawQuote,
+        candidates: sanitizedCandidates,
+        escrowPda,
+        shardId,
+      },
+      200,
+      metaHeaders,
+    )
+  } catch (err) {
+    const msg = (err instanceof Error ? err.message : String(err)).replace(/https?:\/\/\S+/gi, '[redacted-url]')
+    const status =
+      /not configured|no swap aggregators are configured/i.test(msg)
+        ? 503
+        : /unknown swap aggregator|disabled by router|must be/i.test(msg)
+          ? 400
+          : 502
+    return jsonResponse({ error: msg }, status, metaHeaders)
+  }
 }
 
-async function handleJupiterSwapInstructions(request: Request, env: Env): Promise<Response> {
+async function handleJupiterQuote(request: Request, env: Env): Promise<Response> {
+  return handleSwapQuote(request, env, 'jupiter')
+}
+
+async function handleSwapInstructions(
+  request: Request,
+  env: Env,
+  forcedProvider?: 'jupiter',
+): Promise<Response> {
   const body = await readJsonBodyBounded<{
     cluster?: string
+    provider?: string
     quoteResponse?: unknown
     poolId?: number
     shardId?: number
@@ -2206,15 +2333,28 @@ async function handleJupiterSwapInstructions(request: Request, env: Env): Promis
     tokenProgramIn?: string
     tokenProgramOut?: string
   }>(request)
-  if (!body?.quoteResponse || !body.inputMint || !body.outputMint) {
+  if (!body?.quoteResponse || typeof body.quoteResponse !== 'object' || Array.isArray(body.quoteResponse) || !body.inputMint || !body.outputMint) {
     return jsonResponse({ error: 'quoteResponse, inputMint, and outputMint are required' }, 400)
   }
   if (!isValidPubkeyStr(body.inputMint) || !isValidPubkeyStr(body.outputMint)) {
     return jsonResponse({ error: 'inputMint and outputMint must be valid 32-byte Solana pubkeys' }, 400)
   }
+  if (body.inputMint === body.outputMint) {
+    return jsonResponse({ error: 'inputMint and outputMint must be distinct' }, 400)
+  }
   const cluster = parseCluster(body.cluster)
   if (cluster !== 'mainnet') {
-    return jsonResponse({ error: 'Jupiter swap routing is available on Mainnet only' }, 400)
+    return jsonResponse({ error: 'Swap aggregator routing is available on Mainnet only' }, 400)
+  }
+  if (body.provider !== undefined && typeof body.provider !== 'string') {
+    return jsonResponse({ error: 'provider must be a string' }, 400)
+  }
+  const providerId = (forcedProvider ?? body.provider ?? 'jupiter').trim().toLowerCase()
+  if (!VALID_WEB_SWAP_PROVIDERS.has(providerId)) {
+    return jsonResponse(
+      { error: `Unknown swap aggregator "${providerId}". Valid: jupiter, dflow, okx, titan, bedrock` },
+      400,
+    )
   }
   const tpIn = body.tokenProgramIn ?? CLASSIC_TOKEN_PROGRAM_ID
   const tpOut = body.tokenProgramOut ?? CLASSIC_TOKEN_PROGRAM_ID
@@ -2226,16 +2366,14 @@ async function handleJupiterSwapInstructions(request: Request, env: Env): Promis
   ) {
     return jsonResponse({ error: 'tokenProgramIn and tokenProgramOut must be SPL Token or Token-2022' }, 400)
   }
-  const apiKey = env.JUPITER_API_KEY?.trim()
-  if (!apiKey) {
-    return jsonResponse({ error: 'JUPITER_API_KEY is not configured on this Worker' }, 503)
-  }
-  let base: string
+
+  let router: AudrenSwapRouter
   try {
-    base = resolveSafeJupiterBaseUrl(env)
+    router = createWebSwapRouter(env)
   } catch (err) {
-    return jsonResponse({ error: err instanceof Error ? err.message : 'Invalid JUPITER_API_URL' }, 503)
+    return jsonResponse({ error: err instanceof Error ? err.message : 'Invalid aggregator configuration' }, 503)
   }
+
   const poolId =
     typeof body.poolId === 'number' && Number.isInteger(body.poolId) && body.poolId >= 0 && body.poolId <= 0xffff_ffff
       ? body.poolId
@@ -2250,48 +2388,29 @@ async function handleJupiterSwapInstructions(request: Request, env: Env): Promis
   const vaultInAta = deriveAssociatedTokenAddressSync(vaultAuth, body.inputMint, tpIn).address
   const vaultOutAta = deriveAssociatedTokenAddressSync(vaultAuth, body.outputMint, tpOut).address
 
-  const headers: Record<string, string> = {
-    'content-type': 'application/json',
-    accept: 'application/json',
-    'x-api-key': apiKey,
+  let built: Awaited<ReturnType<AudrenSwapRouter['buildSwapInstructions']>>
+  try {
+    built = await router.buildSwapInstructions({
+      provider: providerId,
+      quoteResponse: body.quoteResponse as Record<string, unknown>,
+      escrowPubkey: escrowPda,
+      inputMint: body.inputMint,
+      outputMint: body.outputMint,
+    })
+  } catch (err) {
+    const msg = (err instanceof Error ? err.message : String(err)).replace(/https?:\/\/\S+/gi, '[redacted-url]')
+    const status = /not configured/i.test(msg)
+      ? 503
+      : /unknown swap aggregator|disabled by router|invalid .* quoteResponse|built for/i.test(msg)
+        ? 400
+        : 502
+    return jsonResponse({ error: msg }, status)
   }
-  const res = await fetch(`${base}/swap/v1/swap-instructions`, {
-    method: 'POST',
-    headers,
-    redirect: 'manual',
-    signal: AbortSignal.timeout(10_000),
-    body: JSON.stringify({
-      quoteResponse: body.quoteResponse,
-      userPublicKey: escrowPda,
-      wrapAndUnwrapSol: false,
-      useSharedAccounts: false,
-      skipUserAccountsRpcCalls: true,
-      dynamicComputeUnitLimit: false,
-    }),
-  })
-  if (res.status >= 300 && res.status < 400) {
-    return jsonResponse({ error: 'Upstream Jupiter redirect rejected' }, 502)
-  }
-  const jup = (await res.json().catch(() => ({ error: `Jupiter HTTP ${res.status}` }))) as {
-    swapInstruction?: unknown
-    addressLookupTableAddresses?: string[]
-    computeUnitLimit?: unknown
-    error?: string
-  }
-  if (!res.ok || !jup.swapInstruction) {
-    return jsonResponse({ error: jup.error ?? `Jupiter swap-instructions HTTP ${res.status}` }, res.status)
-  }
-  const computeUnitLimit =
-    typeof jup.computeUnitLimit === 'number' &&
-    Number.isInteger(jup.computeUnitLimit) &&
-    jup.computeUnitLimit > 0
-      ? jup.computeUnitLimit
-      : undefined
 
   // Resolve Address Lookup Tables AND check initialization of the 4 canonical vault/escrow ATAs
   // in a single batched RPC call so both Direct Self-Pay and Gateway v1 relayed swaps have exact
   // missingAtas without needing a DEX swap proxy in the Gateway.
-  const altAddresses = (jup.addressLookupTableAddresses ?? [])
+  const altAddresses = (built.addressLookupTableAddresses ?? [])
     .filter((a): a is string => isValidPubkeyStr(a))
     .slice(0, 8)
   const requiredAtaCandidates: Array<{
@@ -2322,7 +2441,10 @@ async function handleJupiterSwapInstructions(request: Request, env: Env): Promis
     const batchAddrs = [...uniqueAtaCandidates.map((c) => c.ata), ...altAddresses]
     const batchRes = await solanaRpc<{
       value: Array<{ owner?: string; data: [string, string] } | null>
-    }>(env, cluster, 'getMultipleAccounts', [batchAddrs, { encoding: 'base64', commitment: 'confirmed' }])
+    }>(env, cluster, 'getMultipleAccounts', [
+      batchAddrs,
+      { encoding: 'base64', commitment: 'confirmed', dataSlice: { offset: 0, length: 8_248 } },
+    ])
     uniqueAtaCandidates.forEach((cand, idx) => {
       const acc = batchRes.value[idx]
       const isInitializedAta = Boolean(acc && acc.owner === cand.tokenProgram && acc.data?.[0])
@@ -2334,7 +2456,7 @@ async function handleJupiterSwapInstructions(request: Request, env: Env): Promis
       const acc = batchRes.value[uniqueAtaCandidates.length + idx]
       if (!acc || acc.owner !== ALT_PROGRAM_ID || !acc.data?.[0]) return
       const bytes = fromBase64(acc.data[0])
-      if (bytes.byteLength < 56) return
+      if (bytes.byteLength < 56 || (bytes.byteLength - 56) % 32 !== 0) return
       const addrs: string[] = []
       for (let off = 56; off + 32 <= bytes.byteLength; off += 32) {
         addrs.push(base58Encode(bytes.subarray(off, off + 32)))
@@ -2346,7 +2468,7 @@ async function handleJupiterSwapInstructions(request: Request, env: Env): Promis
   }
 
   return jsonResponse({
-    provider: 'jupiter',
+    provider: built.provider,
     escrowPda,
     vaultAuth,
     escrowInAta,
@@ -2356,12 +2478,16 @@ async function handleJupiterSwapInstructions(request: Request, env: Env): Promis
     tokenProgramIn: tpIn,
     tokenProgramOut: tpOut,
     missingAtas,
-    swapInstruction: jup.swapInstruction,
-    addressLookupTableAddresses: jup.addressLookupTableAddresses ?? [],
+    swapInstruction: built.swapInstruction,
+    addressLookupTableAddresses: built.addressLookupTableAddresses,
     lookupTables,
-    ...(computeUnitLimit !== undefined ? { computeUnitLimit } : {}),
+    computeUnitLimit: built.computeUnitLimit,
     excludedDexes: JUPITER_CPI_EXCLUDED_DEXES,
   })
+}
+
+async function handleJupiterSwapInstructions(request: Request, env: Env): Promise<Response> {
+  return handleSwapInstructions(request, env, 'jupiter')
 }
 
 async function locateConfirmedDepositLeafIndex(
@@ -3152,6 +3278,42 @@ const worker = {
         )
         if (rlRes) return rlRes
         return await handleTokensResolve(request, env)
+      }
+
+      if (url.pathname === '/api/swap/aggregators' && request.method === 'GET') {
+        const rlRes = enforceRateLimit(
+          request,
+          'api_read',
+          RATE_MAX_READ_PER_MIN,
+          RATE_WINDOW_SHORT_MS,
+          'API read rate limit exceeded; retry shortly',
+        )
+        if (rlRes) return rlRes
+        return handleSwapAggregators(env)
+      }
+
+      if (url.pathname === '/api/swap/quote' && request.method === 'POST') {
+        const rlRes = enforceRateLimit(
+          request,
+          'api_jupiter',
+          RATE_MAX_JUPITER_PER_MIN,
+          RATE_WINDOW_SHORT_MS,
+          'Swap quote rate limit exceeded; retry shortly',
+        )
+        if (rlRes) return rlRes
+        return await handleSwapQuote(request, env)
+      }
+
+      if (url.pathname === '/api/swap/instructions' && request.method === 'POST') {
+        const rlRes = enforceRateLimit(
+          request,
+          'api_jupiter',
+          RATE_MAX_JUPITER_PER_MIN,
+          RATE_WINDOW_SHORT_MS,
+          'Swap routing rate limit exceeded; retry shortly',
+        )
+        if (rlRes) return rlRes
+        return await handleSwapInstructions(request, env)
       }
 
       if (url.pathname === '/api/jupiter/quote' && request.method === 'POST') {
