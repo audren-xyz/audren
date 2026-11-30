@@ -159,10 +159,14 @@ const RATE_BUCKETS_SWEEP_THRESHOLD = 512
 const RATE_BUCKETS_MAX_ENTRIES = 2_048
 
 const COMPUTE_BUDGET_PROGRAM_ID = 'ComputeBudget111111111111111111111111111111'
+/** Official Phantom / Blowfish Lighthouse read-only state assertion program on Solana. */
+const LIGHTHOUSE_PROGRAM_ID = 'L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95'
+const MAX_RPC_SEND_LIGHTHOUSE_IXS = 8
 const RPC_SEND_ALLOWED_COMPANION_PROGRAMS = new Set<string>([
   AUDREN_PROGRAM_ID,
   COMPUTE_BUDGET_PROGRAM_ID,
   ASSOCIATED_TOKEN_PROGRAM_ID,
+  LIGHTHOUSE_PROGRAM_ID,
 ])
 const RPC_SEND_ALLOWED_AUDREN_TAGS = new Set<number>([
   TAG_OPEN_PAGE,
@@ -1581,6 +1585,7 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
   const { signers, instructions } = parsedTx
   let audrenCount = 0
   let ataCreateIdempotentCount = 0
+  let lighthouseCount = 0
   for (const ix of instructions) {
     if (!RPC_SEND_ALLOWED_COMPANION_PROGRAMS.has(ix.programId)) {
       return jsonResponse(
@@ -1588,7 +1593,15 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
         403,
       )
     }
-    if (ix.programId === ASSOCIATED_TOKEN_PROGRAM_ID) {
+    if (ix.programId === LIGHTHOUSE_PROGRAM_ID) {
+      lighthouseCount += 1
+      if (lighthouseCount > MAX_RPC_SEND_LIGHTHOUSE_IXS || ix.data.byteLength === 0) {
+        return jsonResponse(
+          { error: 'Invalid Lighthouse guard instruction in RPC broadcast proxy' },
+          403,
+        )
+      }
+    } else if (ix.programId === ASSOCIATED_TOKEN_PROGRAM_ID) {
       if (ix.data.byteLength !== 1 || ix.data[0] !== 1) {
         return jsonResponse(
           { error: 'Only Associated Token Program CreateIdempotent instructions are permitted' },

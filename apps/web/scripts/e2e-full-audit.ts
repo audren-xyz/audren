@@ -77,7 +77,7 @@ import {
 import { CompactWalletStore, base58Encode } from '@audren-xyz/sdk'
 import { AudrenWasmProver, dummyInputWitness, dummyOutputWitness } from '../lib/audren-prover'
 import { AUDREN, getPool0LookupTable } from '../lib/protocol'
-import { compileKitV0Transaction } from '../lib/solana-wallet'
+import { compileKitV0Transaction, verifySignedTransactionMessageIntegrity } from '../lib/solana-wallet'
 import {
   decryptCompactStoreEnvelope,
   decryptMintMetaEnvelope,
@@ -1286,8 +1286,165 @@ async function main() {
     }
   }
 
+  // Wallet post-sign integrity verification: allow safe ComputeBudget adjustments + Phantom Lighthouse
+  // guards (even when static/ALT indices shift), while rejecting mutated instructions or unknown programs.
+  {
+    const extractMsg = (wire: Uint8Array): Uint8Array => wire.subarray(1 + wire[0]! * 64)
+    const testFeePayer = AUDREN.mainnetRelayer
+    const testDepIx = audrenInstructionToSolana(
+      buildDepositInstruction({
+        poolId: 0,
+        laneId: 0,
+        subPageSeq: 0n,
+        rootPageSeq: 0n,
+        memoPageSeq: 0n,
+        depositor: testFeePayer,
+        nativeSol: true,
+        amount,
+        stealthOwner,
+        blinding,
+        memo,
+      }),
+    )
+    const expectedWire = compileKitV0Transaction({
+      feePayer: testFeePayer,
+      recentBlockhash: '11111111111111111111111111111111',
+      lastValidBlockHeight: 1n,
+      instructions: [testDepIx],
+      computeUnitLimit: CU_LIMIT_DEPOSIT,
+      priorityMicroLamportsPerCu: 10_000n,
+      lookupTables: getPool0LookupTable('mainnet'),
+    })
+    const expectedMsg = extractMsg(expectedWire)
+    const exactOk = verifySignedTransactionMessageIntegrity(expectedMsg, expectedMsg, testFeePayer)
+    if (!exactOk.ok) throw new Error(`Expected exact tx integrity pass, got: ${exactOk.reason}`)
+
+    const lighthouseIx = {
+      programId: base58Decode('L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95'),
+      accounts: [{ pubkey: base58Decode(testFeePayer), isSigner: false, isWritable: false }],
+      data: new Uint8Array([0, 1, 2, 3]),
+    }
+    const phantomAdjustedWire = compileKitV0Transaction({
+      feePayer: testFeePayer,
+      recentBlockhash: '11111111111111111111111111111111',
+      lastValidBlockHeight: 1n,
+      instructions: [testDepIx, lighthouseIx],
+      computeUnitLimit: CU_LIMIT_DEPOSIT + 25_000,
+      priorityMicroLamportsPerCu: 250_000n,
+      lookupTables: getPool0LookupTable('mainnet'),
+    })
+    const phantomOk = verifySignedTransactionMessageIntegrity(
+      expectedMsg,
+      extractMsg(phantomAdjustedWire),
+      testFeePayer,
+    )
+    if (!phantomOk.ok) {
+      throw new Error(`Expected Phantom ComputeBudget+Lighthouse tx pass, got: ${phantomOk.reason}`)
+    }
+
+    // Malicious extra SystemProgram instruction must be rejected
+    const rogueSysIx = {
+      programId: base58Decode('11111111111111111111111111111111'),
+      accounts: [{ pubkey: base58Decode(testFeePayer), isSigner: true, isWritable: true }],
+      data: new Uint8Array([2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]),
+    }
+    const rogueWire = compileKitV0Transaction({
+      feePayer: testFeePayer,
+      recentBlockhash: '11111111111111111111111111111111',
+      lastValidBlockHeight: 1n,
+      instructions: [testDepIx, rogueSysIx],
+      computeUnitLimit: CU_LIMIT_DEPOSIT,
+      priorityMicroLamportsPerCu: 10_000n,
+      lookupTables: getPool0LookupTable('mainnet'),
+    })
+    const rogueRes = verifySignedTransactionMessageIntegrity(
+      expectedMsg,
+      extractMsg(rogueWire),
+      testFeePayer,
+    )
+    if (rogueRes.ok) throw new Error('Expected rogue SystemProgram injection to be rejected')
+
+    // Mutated core Audren instruction payload must be rejected
+    const mutatedDepIx = { ...testDepIx, data: new Uint8Array(testDepIx.data) }
+    mutatedDepIx.data[mutatedDepIx.data.length - 1] ^= 0x01
+    const mutatedWire = compileKitV0Transaction({
+      feePayer: testFeePayer,
+      recentBlockhash: '11111111111111111111111111111111',
+      lastValidBlockHeight: 1n,
+      instructions: [mutatedDepIx],
+      computeUnitLimit: CU_LIMIT_DEPOSIT,
+      priorityMicroLamportsPerCu: 10_000n,
+      lookupTables: getPool0LookupTable('mainnet'),
+    })
+    const mutatedRes = verifySignedTransactionMessageIntegrity(
+      expectedMsg,
+      extractMsg(mutatedWire),
+      testFeePayer,
+    )
+    if (mutatedRes.ok) throw new Error('Expected mutated Audren instruction to be rejected')
+
+    // Excessive wallet priority fee must be rejected
+    const crazyFeeWire = compileKitV0Transaction({
+      feePayer: testFeePayer,
+      recentBlockhash: '11111111111111111111111111111111',
+      lastValidBlockHeight: 1n,
+      instructions: [testDepIx],
+      computeUnitLimit: CU_LIMIT_DEPOSIT,
+      priorityMicroLamportsPerCu: 99_000_000n,
+      lookupTables: getPool0LookupTable('mainnet'),
+    })
+    const crazyFeeRes = verifySignedTransactionMessageIntegrity(
+      expectedMsg,
+      extractMsg(crazyFeeWire),
+      testFeePayer,
+    )
+    if (crazyFeeRes.ok) throw new Error('Expected excessive wallet priority fee to be rejected')
+
+    // Worker /api/rpc/send must accept Phantom Lighthouse companion instruction alongside Audren Deposit
+    const origFetchLh = globalThis.fetch
+    try {
+      globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+        const rpcBody = JSON.parse(String(init?.body ?? '{}')) as { method?: string }
+        if (rpcBody.method === 'getSignatureStatuses') {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              result: { value: [{ slot: 999_999, err: null, confirmationStatus: 'confirmed' }] },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        return new Response(
+          JSON.stringify({ jsonrpc: '2.0', id: 1, result: '5LighthouseOkSig111111111111111111111111111' }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }) as typeof fetch
+      const lhRes = await webWorker.fetch(
+        new Request('https://audren.xyz/api/rpc/send', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            origin: 'https://audren.xyz',
+            'sec-fetch-site': 'same-origin',
+          },
+          body: JSON.stringify({
+            cluster: 'mainnet',
+            transactionB64: Buffer.from(phantomAdjustedWire).toString('base64'),
+          }),
+        }),
+        { ...dummyEnv, MAINNET_RPC_URL: 'https://rpc.example.invalid' },
+      )
+      if (lhRes.status !== 200) {
+        throw new Error(`Expected 200 for Deposit + Phantom Lighthouse on /api/rpc/send, got ${lhRes.status}`)
+      }
+    } finally {
+      globalThis.fetch = origFetchLh
+    }
+  }
+
   console.log(
-    `Audren v1.3.0 full crypto + GlobalRootHistory + Bech32m + Pool #0 ALT (${v0Wire.byteLength} B v0) + Worker CSRF/headers/OpenPage23/Layer1-Screening/5-Aggregator-Router + VaultStorage-nkV2 + WASM prover audit PASSED (192 B Groth16 in ${ms} ms)`,
+    `Audren v1.3.0 full crypto + GlobalRootHistory + Bech32m + Pool #0 ALT (${v0Wire.byteLength} B v0) + Worker CSRF/headers/OpenPage23/Layer1-Screening/Lighthouse/5-Aggregator-Router + VaultStorage-nkV2 + WASM prover audit PASSED (192 B Groth16 in ${ms} ms)`,
   )
 }
 

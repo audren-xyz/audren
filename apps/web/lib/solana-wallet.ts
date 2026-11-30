@@ -13,6 +13,7 @@ import {
   compileTransaction,
   compressTransactionMessageUsingAddressLookupTables,
   createTransactionMessage,
+  getCompiledTransactionMessageDecoder,
   getTransactionEncoder,
   pipe,
   setTransactionMessageFeePayer,
@@ -65,7 +66,13 @@ export interface ConnectedSolanaWallet {
   account: WalletAccount
 }
 
-const COMPUTE_BUDGET_PROGRAM_ID = base58Decode('ComputeBudget111111111111111111111111111111')
+const COMPUTE_BUDGET_PROGRAM_ID_STR = 'ComputeBudget111111111111111111111111111111'
+const COMPUTE_BUDGET_PROGRAM_ID = base58Decode(COMPUTE_BUDGET_PROGRAM_ID_STR)
+/** Official Phantom / Blowfish Lighthouse read-only state assertion program on Solana. */
+const LIGHTHOUSE_PROGRAM_ID_STR = 'L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95'
+const MAX_WALLET_PRIORITY_MICRO_LAMPORTS_PER_CU = 50_000_000n
+const MAX_WALLET_LIGHTHOUSE_IXS = 8
+const MAX_SOLANA_CU_LIMIT = 1_400_000
 
 function isSolanaWallet(w: Wallet): boolean {
   const hasConnect = 'standard:connect' in w.features
@@ -275,6 +282,246 @@ function bytesEqualExact(a: Uint8Array, b: Uint8Array): boolean {
   return true
 }
 
+interface CanonicalAccountRef {
+  key: string
+  isSigner: boolean
+  isWritable: boolean
+}
+
+function readU32Le(bytes: Uint8Array, offset: number): number {
+  return (
+    (bytes[offset]! |
+      (bytes[offset + 1]! << 8) |
+      (bytes[offset + 2]! << 16) |
+      (bytes[offset + 3]! << 24)) >>>
+    0
+  )
+}
+
+function readU64Le(bytes: Uint8Array, offset: number): bigint {
+  const lo = BigInt(readU32Le(bytes, offset))
+  const hi = BigInt(readU32Le(bytes, offset + 4))
+  return lo | (hi << 32n)
+}
+
+function buildCanonicalAccountTable(
+  decoded: ReturnType<ReturnType<typeof getCompiledTransactionMessageDecoder>['decode']>,
+): CanonicalAccountRef[] {
+  const { numSignerAccounts, numReadonlySignerAccounts, numReadonlyNonSignerAccounts } = decoded.header
+  const numStatic = decoded.staticAccounts.length
+  const writableSignerEnd = numSignerAccounts - numReadonlySignerAccounts
+  const writableNonSignerEnd = numStatic - numReadonlyNonSignerAccounts
+  const table: CanonicalAccountRef[] = []
+  for (let i = 0; i < numStatic; i++) {
+    const isSigner = i < numSignerAccounts
+    const isWritable = isSigner ? i < writableSignerEnd : i < writableNonSignerEnd
+    table.push({
+      key: `static:${decoded.staticAccounts[i]!}`,
+      isSigner,
+      isWritable,
+    })
+  }
+  const lookups = 'addressTableLookups' in decoded && decoded.addressTableLookups ? decoded.addressTableLookups : []
+  for (const alt of lookups) {
+    for (const idx of alt.writableIndexes) {
+      table.push({
+        key: `alt:${alt.lookupTableAddress}:${idx}`,
+        isSigner: false,
+        isWritable: true,
+      })
+    }
+  }
+  for (const alt of lookups) {
+    for (const idx of alt.readonlyIndexes) {
+      table.push({
+        key: `alt:${alt.lookupTableAddress}:${idx}`,
+        isSigner: false,
+        isWritable: false,
+      })
+    }
+  }
+  return table
+}
+
+function validateWalletComputeBudgetIx(
+  data: Uint8Array,
+  accountCount: number,
+  expectedMinCuLimit: number | null,
+): string | null {
+  if (accountCount !== 0 || data.byteLength === 0) {
+    return 'malformed ComputeBudget instruction'
+  }
+  const tag = data[0]!
+  if (tag === 2) {
+    if (data.byteLength !== 5) return 'invalid SetComputeUnitLimit length'
+    const cu = readU32Le(data, 1)
+    if (cu > MAX_SOLANA_CU_LIMIT || (expectedMinCuLimit !== null && cu < expectedMinCuLimit)) {
+      return `SetComputeUnitLimit out of bounds (${cu})`
+    }
+    return null
+  }
+  if (tag === 3) {
+    if (data.byteLength !== 9) return 'invalid SetComputeUnitPrice length'
+    const microLamports = readU64Le(data, 1)
+    if (microLamports > MAX_WALLET_PRIORITY_MICRO_LAMPORTS_PER_CU) {
+      return `SetComputeUnitPrice exceeds safety cap (${microLamports.toString()})`
+    }
+    return null
+  }
+  if (tag === 1) {
+    if (data.byteLength !== 5) return 'invalid RequestHeapFrame length'
+    const heapBytes = readU32Le(data, 1)
+    if (heapBytes > 256 * 1024) return `RequestHeapFrame exceeds cap (${heapBytes})`
+    return null
+  }
+  if (tag === 4) {
+    if (data.byteLength !== 5) return 'invalid SetLoadedAccountsDataSizeLimit length'
+    const maxData = readU32Le(data, 1)
+    if (maxData > 64 * 1024 * 1024) return `SetLoadedAccountsDataSizeLimit exceeds cap (${maxData})`
+    return null
+  }
+  return `unsupported ComputeBudget opcode ${tag}`
+}
+
+/**
+ * Cryptographically verify that a wallet-signed Solana transaction message preserves every
+ * expected application instruction verbatim while permitting only safe wallet-injected
+ * ComputeBudget priority/CU adjustments and Phantom Lighthouse read-only guard assertions.
+ */
+export function verifySignedTransactionMessageIntegrity(
+  expectedMsgBytes: Uint8Array,
+  actualMsgBytes: Uint8Array,
+  expectedFeePayer: string,
+): { ok: true } | { ok: false; reason: string } {
+  if (bytesEqualExact(expectedMsgBytes, actualMsgBytes)) {
+    return { ok: true }
+  }
+  const decoder = getCompiledTransactionMessageDecoder()
+  let expected: ReturnType<typeof decoder.decode>
+  let actual: ReturnType<typeof decoder.decode>
+  try {
+    expected = decoder.decode(expectedMsgBytes)
+    actual = decoder.decode(actualMsgBytes)
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `failed to decode compiled message (${err instanceof Error ? err.message : String(err)})`,
+    }
+  }
+
+  if (actual.version !== expected.version) {
+    return { ok: false, reason: `message version changed (${String(expected.version)} -> ${String(actual.version)})` }
+  }
+  if (expected.version === 1 || actual.version === 1) {
+    return { ok: false, reason: 'unexpected transaction v1 message from wallet signer' }
+  }
+  if (actual.staticAccounts[0] !== expectedFeePayer || actual.staticAccounts[0] !== expected.staticAccounts[0]) {
+    return { ok: false, reason: 'fee payer was changed by wallet' }
+  }
+  if (actual.header.numSignerAccounts !== expected.header.numSignerAccounts) {
+    return { ok: false, reason: 'signer account count was changed by wallet' }
+  }
+  for (let i = 0; i < expected.header.numSignerAccounts; i++) {
+    if (actual.staticAccounts[i] !== expected.staticAccounts[i]) {
+      return { ok: false, reason: `signer #${i} was changed by wallet` }
+    }
+  }
+  if (actual.lifetimeToken !== expected.lifetimeToken) {
+    return { ok: false, reason: 'recent blockhash was changed by wallet' }
+  }
+
+  const expAccounts = buildCanonicalAccountTable(expected)
+  const actAccounts = buildCanonicalAccountTable(actual)
+
+  let expectedMinCuLimit: number | null = null
+  const expCoreIxs: Array<{
+    programKey: string
+    accounts: CanonicalAccountRef[]
+    data: Uint8Array
+  }> = []
+
+  for (const ix of expected.instructions) {
+    const prog = expAccounts[ix.programAddressIndex]
+    if (!prog) return { ok: false, reason: 'invalid expected program index' }
+    const data = ix.data ? new Uint8Array(ix.data) : new Uint8Array(0)
+    if (prog.key === `static:${COMPUTE_BUDGET_PROGRAM_ID_STR}`) {
+      if (data.byteLength === 5 && data[0] === 2) {
+        expectedMinCuLimit = readU32Le(data, 1)
+      }
+      continue
+    }
+    const accs = (ix.accountIndices ?? []).map((idx) => expAccounts[idx]!)
+    if (accs.some((a) => !a)) return { ok: false, reason: 'invalid expected account index' }
+    expCoreIxs.push({ programKey: prog.key, accounts: accs, data })
+  }
+
+  let matchedCoreIdx = 0
+  let lighthouseCount = 0
+  let computeBudgetCount = 0
+
+  for (const ix of actual.instructions) {
+    const prog = actAccounts[ix.programAddressIndex]
+    if (!prog) return { ok: false, reason: 'invalid signed program index' }
+    const accIndices = ix.accountIndices ?? []
+    const accs = accIndices.map((idx) => actAccounts[idx]!)
+    if (accs.some((a) => !a)) return { ok: false, reason: 'invalid signed account index' }
+    const data = ix.data ? new Uint8Array(ix.data) : new Uint8Array(0)
+
+    if (prog.key === `static:${COMPUTE_BUDGET_PROGRAM_ID_STR}`) {
+      computeBudgetCount += 1
+      if (computeBudgetCount > 4) {
+        return { ok: false, reason: 'excessive ComputeBudget instructions added by wallet' }
+      }
+      const err = validateWalletComputeBudgetIx(data, accs.length, expectedMinCuLimit)
+      if (err) return { ok: false, reason: err }
+      continue
+    }
+
+    if (prog.key === `static:${LIGHTHOUSE_PROGRAM_ID_STR}`) {
+      lighthouseCount += 1
+      if (lighthouseCount > MAX_WALLET_LIGHTHOUSE_IXS || data.byteLength === 0) {
+        return { ok: false, reason: 'invalid Lighthouse guard instruction added by wallet' }
+      }
+      continue
+    }
+
+    const nextExpected = expCoreIxs[matchedCoreIdx]
+    if (!nextExpected) {
+      return { ok: false, reason: `unexpected extra instruction for program ${prog.key.replace(/^static:/, '')}` }
+    }
+    if (
+      prog.key !== nextExpected.programKey ||
+      accs.length !== nextExpected.accounts.length ||
+      !bytesEqualExact(data, nextExpected.data)
+    ) {
+      return {
+        ok: false,
+        reason: `core instruction #${matchedCoreIdx + 1} (${nextExpected.programKey.replace(/^static:/, '')}) was altered by wallet`,
+      }
+    }
+    for (let j = 0; j < accs.length; j++) {
+      const eAcc = nextExpected.accounts[j]!
+      const aAcc = accs[j]!
+      if (
+        aAcc.key !== eAcc.key ||
+        aAcc.isSigner !== eAcc.isSigner ||
+        (eAcc.isWritable && !aAcc.isWritable)
+      ) {
+        return {
+          ok: false,
+          reason: `core instruction #${matchedCoreIdx + 1} account #${j} was altered by wallet`,
+        }
+      }
+    }
+    matchedCoreIdx += 1
+  }
+
+  if (matchedCoreIdx !== expCoreIxs.length) {
+    return { ok: false, reason: 'one or more core instructions were removed by wallet' }
+  }
+  return { ok: true }
+}
+
 export async function signUtf8MessageWithWallet(
   connected: ConnectedSolanaWallet,
   message: string,
@@ -432,9 +679,14 @@ export async function signCompiledTransactionsWithWallet(
     const signedWire = new Uint8Array(signedOutputs[i]!.signedTransaction)
     const expected = extractTxSignaturesAndMessage(unsignedTransactions[i]!)
     const actual = extractTxSignaturesAndMessage(signedWire)
-    if (!bytesEqualExact(expected.messageBytes, actual.messageBytes)) {
+    const integrity = verifySignedTransactionMessageIntegrity(
+      expected.messageBytes,
+      actual.messageBytes,
+      connected.address,
+    )
+    if (!integrity.ok) {
       throw new Error(
-        `Wallet modified transaction #${i + 1} message bytes during signing; broadcast aborted for safety`,
+        `Wallet modified transaction #${i + 1} unexpectedly (${integrity.reason}); broadcast aborted for safety`,
       )
     }
     if (

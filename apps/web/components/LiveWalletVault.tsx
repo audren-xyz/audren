@@ -4184,6 +4184,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
           ? `Submitted ${depositAmount} ${sym} deposit to Solana; confirmation timed out at the proxy. Check Solscan and click Sync RPC before retrying.`
           : `Shielded ${depositAmount} ${sym}${mintInfo.isToken2022 ? ' (Token-2022)' : ''} into Pool #0 (instant spend ready)`,
       })
+      setDepositAmount('')
       setStatusMsg(
         res.pending
           ? 'Deposit broadcast submitted (confirmation pending). Syncing CompactWalletStore…'
@@ -5235,6 +5236,14 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
             ? `Sent ${sendAmount} ${symbol} privately (${inputNotes.length} ${inputNotes.length === 1 ? 'note' : 'notes'} · 192 B Groth16 · ${witnessBatch.rootRingKind === ROOT_RING_EPOCH ? 'epoch' : 'slot'} ring #${witnessBatch.rootRingIdx})`
             : `Withdrew ${withdrawAmount} ${symbol}${isWsolUnwrap ? ' as native SOL' : ''}${inputNotes.length === 2 ? ' (2-note consolidation)' : ''}`,
       })
+      if (mode === 'withdraw') {
+        setWithdrawAmount('')
+        setWithdrawFeePreview(null)
+        lastQuotedMaxWithdrawRef.current = null
+      } else {
+        setSendAmount('')
+        setSendFeePreview(null)
+      }
       setStatusMsg(
         receiptPending
           ? 'Broadcast submitted (confirmation pending). Syncing CompactWalletStore…'
@@ -6889,6 +6898,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
           ? 'Swap submitted to Solana; confirmation timed out at the proxy. Check Solscan and click Sync RPC before retrying.'
           : `Swapped ${swapAmount} ${inSym} -> ${getTokenMeta(swapOutMint).symbol} via Escrow #${escrowShard} (${winningProvider})${inputNotes.length === 2 ? ' · 2-note consolidation' : ''}`,
       })
+      setSwapAmount('')
       clearSwapQuoteState()
       const nextShardCandidate = pickRandomEscrowShard(NUM_ESCROW_SHARDS)
       setSwapEscrowShard(
