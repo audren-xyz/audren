@@ -34,7 +34,7 @@ Read the root [`AGENTS.md`](../../AGENTS.md) first. On-chain wire layouts are ow
 
 ## 4. WASM Prover & Immutable `/wasm/*` Cache-Busting Checklist
 
-`public/_headers` serves `/wasm/*` with `Cache-Control: public, max-age=31536000, immutable`. `public/wasm/prover-worker.js` fails closed on byte-length or SHA-256 mismatch (`CANONICAL_WASM_BYTES = 2440431`, `CANONICAL_WASM_SHA256 = b1316246...`, `CANONICAL_PK_BYTES = 3927280`, `CANONICAL_PK_SHA256 = 2b22603e...`).
+`public/_headers` serves `/wasm/*` with `Cache-Control: public, max-age=31536000, immutable`. `public/wasm/prover-worker.js` fails closed on byte-length or SHA-256 mismatch (`CANONICAL_WASM_BYTES = 2440431`, `CANONICAL_WASM_SHA256 = 1199a5f2...`, `CANONICAL_PK_BYTES = 3927280`, `CANONICAL_PK_SHA256 = 2b22603e...`).
 
 Whenever `audren_circuits.wasm`, `audren_joinsplit.pk`, or `public/wasm/prover-worker.js` changes, you MUST update the `?v=<first-8-hex>` cache-busters & pins across ALL of these files (enforced by `idl/verify-idl.py`):
 1. `packages/sdk/wasm/audren_circuits.wasm` == `apps/web/public/wasm/audren_circuits.wasm`, `crates/audren-circuits/params/audren_joinsplit.pk` == `packages/sdk/wasm/audren_joinsplit.pk` == `apps/web/public/wasm/audren_joinsplit.pk`, and `packages/sdk/src/constants.ts` (`CANONICAL_WASM_*`, `CANONICAL_PK_*`)

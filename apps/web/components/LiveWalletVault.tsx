@@ -7000,6 +7000,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     targetAmount: bigint
     initialNotes: readonly OwnedNote[]
     actionLabel: string
+    preflightCheck?: () => Promise<void>
     runAction: (freshNotes: readonly OwnedNote[]) => Promise<void>
   }) => {
     if (busy || connecting || !keys || !store) return
@@ -7007,6 +7008,10 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     setErrorMsg(null)
     let handedOff = false
     try {
+      if (params.preflightCheck) {
+        setStatusMsg(`Checking gateway eligibility before consolidating for ${params.actionLabel}…`)
+        await params.preflightCheck()
+      }
       let curNotes: readonly OwnedNote[] = params.initialNotes
       for (let round = 0; round < 3; round++) {
         const covered = selectInputNotesForMint(curNotes, params.targetAmount, {
@@ -8441,7 +8446,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                         </span>
                         <span className="mono">
                           {isWellKnown ? WELL_KNOWN_TOKENS[m]!.name : shortHash(m, 6, 4)}
-                          {count >= 3 ? ` · ${count} fragmented notes` : ''}
+                          {!strangerView && count >= 3 ? ` · ${count} fragmented notes` : ''}
                         </span>
                       </div>
                       {strangerView ? (
@@ -9520,14 +9525,28 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                         }
                         onClick={() => {
                           if (needsBatchConsolidation) {
+                            const rawWithdrawAmt = parseUnits(withdrawAmount, activeMintDecimals) ?? 0n
                             const reqAmt =
-                              (parseUnits(withdrawAmount, activeMintDecimals) ?? 0n) +
-                              (activeWithdrawFeePreview?.relayerFee ?? 0n)
+                              rawWithdrawAmt + (activeWithdrawFeePreview?.relayerFee ?? 0n)
                             void handleAutoConsolidateAndRun({
                               mintStr: activeMintStr,
                               targetAmount: reqAmt,
                               initialNotes: activeMintNotes,
                               actionLabel: `withdrawing ${activeMintMeta.symbol}`,
+                              preflightCheck: useRelayer
+                                ? async () => {
+                                    const client = createRelayClient(relayUrl)
+                                    await client.getFeeQuote({
+                                      cluster,
+                                      op: 'withdraw',
+                                      mint: activeMintStr,
+                                      amount: rawWithdrawAmt.toString(),
+                                      outputCount: 1,
+                                      omitNf1: false,
+                                      missingAtaCount: effectiveRelayedMissingAta,
+                                    })
+                                  }
+                                : undefined,
                               runAction: (freshNotes) =>
                                 handleTransactAction('withdraw', { overrideNotes: freshNotes, allowWhileBusy: true }),
                             })
