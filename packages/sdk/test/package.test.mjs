@@ -6670,7 +6670,13 @@ test('v1.3.0 Audit Round 7 regressions: strict Uint8Array byte boundaries, u64 c
     assert.throws(() => deriveSubaccountKeys(bad32, 1), RangeError, `deriveSubaccountKeys(${label})`);
     assert.throws(() => deriveDefiSessionKeypair(bad32, 0), RangeError, `deriveDefiSessionKeypair(${label})`);
     assert.throws(
-      () => exportFullViewingKey({ ...keys, spendPkBytes: bad32 }),
+      () =>
+        exportFullViewingKey({
+          spendPkBytes: bad32,
+          nkBytes: keys.nkBytes,
+          viewSk: keys.viewSk,
+          viewPk: keys.viewPk,
+        }),
       RangeError,
       `exportFullViewingKey(${label})`,
     );
@@ -6738,7 +6744,7 @@ test('v1.3.0 Audit Round 7 regressions: strict Uint8Array byte boundaries, u64 c
       () =>
         syncCompactStoreWithRpc({
           store: syncStore,
-          fvk: { ...fvk, viewSk: bad32 },
+          fvk: { spendPk: fvk.spendPk, nk: fvk.nk, viewSk: bad32, viewPk: fvk.viewPk },
           fetchBatch: async () => [],
         }),
       RangeError,
@@ -6748,7 +6754,7 @@ test('v1.3.0 Audit Round 7 regressions: strict Uint8Array byte boundaries, u64 c
       () =>
         syncCompactStoreWithRpc({
           store: syncStore,
-          fvk: { ...fvk, spendPk: bad32 },
+          fvk: { spendPk: bad32, nk: fvk.nk, viewSk: fvk.viewSk, viewPk: fvk.viewPk },
           fetchBatch: async () => [],
         }),
       RangeError,
@@ -8407,7 +8413,7 @@ test('v1.3.0 audit fixes #1-#6: lane currentRoot verification, RPC batch strictn
         () =>
           syncCompactStoreWithRpc({
             store,
-            fvk: { ...fvk, nk: badNk },
+            fvk: { spendPk: fvk.spendPk, nk: badNk, viewSk: fvk.viewSk, viewPk: fvk.viewPk },
             fetchBatch: async () => {
               fetchCalls++;
               return [];
@@ -12511,4 +12517,164 @@ test('AudrenSwapRouter abstracts Jupiter, DFlow, OKX (HMAC-SHA256), Titan, Bedro
   assert.equal(typeof createOkxSwapAdapter, 'function');
   assert.equal(typeof createTitanSwapAdapter, 'function');
   assert.equal(typeof createBedrockSwapAdapter, 'function');
+});
+
+test('SDK hardening: non-enumerable secrets, custom adapter outAmount, OKX fail-closed, opaqueredirect, Fr & WSOL checks', async () => {
+  const seed = new Uint8Array(32).fill(0x5a);
+  const keys = deriveKeysFromSeed(seed);
+  const fvk = exportFullViewingKey(keys);
+  const sess = deriveDefiSessionKeypair(seed, 0);
+
+  // 1. Secret properties are non-enumerable (Object.keys / spread safe) while directly readable
+  for (const k of ['spendSk', 'spendSkBytes', 'nk', 'nkBytes', 'viewSk']) {
+    assert.equal(Object.keys(keys).includes(k), false, `AudrenKeys.${k} must not be enumerable`);
+    assert.ok(keys[k] !== undefined, `AudrenKeys.${k} must remain directly readable`);
+  }
+  assert.equal(Object.keys({ ...keys }).includes('spendSk'), false);
+  for (const k of ['nk', 'viewSk']) {
+    assert.equal(Object.keys(fvk).includes(k), false, `FullViewingKey.${k} must not be enumerable`);
+    assert.ok(fvk[k] instanceof Uint8Array);
+  }
+  assert.equal(Object.keys(sess).includes('secretSeed'), false);
+  assert.ok(sess.secretSeed instanceof Uint8Array);
+
+  // 2. AudrenSwapRouter.quote isolates malformed custom adapter outAmount in 'auto' mode
+  const router = new AudrenSwapRouter({ defaultProvider: 'auto' });
+  router.register({
+    id: 'badcustom',
+    name: 'BadCustom',
+    capabilities: { supportsFeeAccount: false, feeAccountStyle: 'none', supportsExcludeDexes: false, requiresEscrowAtQuote: false, maxAccountsSupported: false, prebuiltInstructions: false },
+    isConfigured: () => true,
+    quote: async () => ({
+      provider: 'badcustom',
+      inputMint: WSOL_MINT,
+      outputMint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+      inAmount: '10000000',
+      outAmount: 'not-a-bigint',
+      otherAmountThreshold: '100',
+      slippageBps: 50,
+      priceImpactPct: null,
+      routePlan: [],
+      latencyMs: 1,
+      rawQuote: {},
+    }),
+    swapInstructions: async () => { throw new Error('unused'); },
+  });
+  router.register({
+    id: 'goodcustom',
+    name: 'GoodCustom',
+    capabilities: { supportsFeeAccount: false, feeAccountStyle: 'none', supportsExcludeDexes: false, requiresEscrowAtQuote: false, maxAccountsSupported: false, prebuiltInstructions: false },
+    isConfigured: () => true,
+    quote: async () => ({
+      provider: 'goodcustom',
+      inputMint: WSOL_MINT,
+      outputMint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+      inAmount: '10000000',
+      outAmount: '1500000',
+      otherAmountThreshold: '1492500',
+      slippageBps: 50,
+      priceImpactPct: null,
+      routePlan: [],
+      latencyMs: 2,
+      rawQuote: {},
+    }),
+    swapInstructions: async () => { throw new Error('unused'); },
+  });
+  const raced = await router.quote({
+    provider: 'auto',
+    inputMint: WSOL_MINT,
+    outputMint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+    amount: '10000000',
+    slippageBps: 50,
+  });
+  assert.equal(raced.winner.provider, 'goodcustom');
+  assert.match(raced.candidates.find((c) => c.provider === 'badcustom')?.error ?? '', /invalid non-positive outAmount/);
+  await assert.rejects(
+    () => router.quote({ provider: 'badcustom', inputMint: WSOL_MINT, outputMint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', amount: '10000000', slippageBps: 50 }),
+    /invalid non-positive outAmount/,
+  );
+
+  // 3. OKX adapter fails closed if any instructionLists entry is malformed
+  const escrowPda = deriveEscrowPdaSync(0, 0).address;
+  const okxMalformed = createOkxSwapAdapter({
+    apiKey: 'k',
+    secretKey: 's',
+    passphrase: 'p',
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          code: '0',
+          data: [{
+            routerResult: { toTokenAmount: '1500000', fromTokenAmount: '10000000' },
+            instructionLists: [
+              { programId: '6m2CDdhRgxpH4WjvdzxAYbGxwdGUz5MziiL5jek2kBma', accounts: [{ pubkey: escrowPda, isSigner: true, isWritable: true }], data: 'AQ==' },
+              { programId: '', accounts: 'broken' },
+            ],
+          }],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+  });
+  await assert.rejects(
+    () => okxMalformed.quote({ inputMint: WSOL_MINT, outputMint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', amount: '10000000', slippageBps: 50, escrowPubkey: escrowPda }),
+    /malformed instruction in instructionLists/,
+  );
+
+  // 4. Browser opaqueredirect response preserves UNEXPECTED_REDIRECT code on AudrenRelayClient
+  const opaqueResp = { type: 'opaqueredirect', status: 0, ok: false, body: { cancel: async () => {} } };
+  const relayClient = new AudrenRelayClient('https://gateway.example.invalid', { fetch: async () => opaqueResp });
+  await assert.rejects(
+    () => relayClient.getHealth(),
+    (err) => err instanceof AudrenRelayError && err.code === 'UNEXPECTED_REDIRECT',
+  );
+
+  // 5. Canonical BN254 Fr scalar check on buildDepositInstruction & WSOL unwrap check on buildTransactInstruction
+  const nonCanonicalFr = new Uint8Array(32).fill(0xff);
+  assert.throws(
+    () =>
+      buildDepositInstruction({
+        poolId: 0,
+        laneId: 0,
+        depositor: escrowPda,
+        nativeSol: true,
+        amount: 1_000_000n,
+        stealthOwner: nonCanonicalFr,
+        blinding: new Uint8Array(32),
+        memo: new Uint8Array(106),
+        outSubSeq: 0n,
+        outRootSeq: 0n,
+        outMemoSeq: 0n,
+      }),
+    RangeError,
+  );
+  assert.throws(
+    () =>
+      buildTransactInstruction({
+        poolId: 0,
+        rootRingKind: 0,
+        rootRingIdx: 0,
+        outLaneId: 0,
+        outputMask: 0,
+        assetMode: ASSET_MODE_PUBLIC,
+        unwrapWsol: true,
+        publicOutflow: { mint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', tokenProgram: CLASSIC_TOKEN_PROGRAM_ID },
+        payer: escrowPda,
+        proof192: new Uint8Array(192),
+        nf0: new Uint8Array(32).fill(1),
+        nf1: new Uint8Array(32).fill(2),
+        cm0: new Uint8Array(32),
+        cm1: new Uint8Array(32),
+        cm2: new Uint8Array(32),
+        publicAmountIn: 0n,
+        publicAmountOut: 1_000_000n,
+        recipient: escrowPda,
+        relayerFeeAmount: 0n,
+        memosBytes: new Uint8Array(0),
+        outSubSeq: 0n,
+        outRootSeq: 0n,
+        outMemoSeq: 0n,
+        outNfSeq: 0n,
+      }),
+    /unwrapWsol requires WSOL_MINT/,
+  );
 });

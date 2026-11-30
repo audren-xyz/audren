@@ -18,7 +18,7 @@
 
 **Private money on Solana. Existing tokens. One global multi-asset shielded pool.**
 
-Audren is an open-source, self-custodial, zero-crank privacy protocol on Solana (`sBPFv3`, `pinocchio 0.11.1`, `#![no_std]`, `PROTOCOL_VERSION = 1`). Native SOL (canonically unified as WSOL via atomic `SyncNative`), Classic SPL tokens, and transferable Token-2022 mints share one open global 4-ary Depth-20 Multi-Asset Shielded Pool (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`, capacity $4^{20} \approx 1.099 \times 10^{12}$ notes) verified on-chain via `192 B` BN254 Groth16 proofs (`17,861` R1CS constraints, `alt_bn128` syscall) against an inline dual-ring `GlobalRootHistory` PDA (`249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7`, `10,216 B`) delivering instant spendability on confirmation (`~150ms` Alpenglow finality) with zero cranks. Shield assets without wrapper tokens using BIP-350 Bech32m `aud1...` stealth addresses, send private 2-in/3-out `Transact` (`Tag 5`) transfers with hidden asset, amount, recipient, sender (when relayed), and encrypted `14 B` `payment_id`, compose with arbitrary Solana DeFi via isolated `ExecViaEscrow` CPIs (`Tag 6`), fund pseudonymous `DefiSessionKeypair`s with atomic WSOL unwrapping (`WITHDRAW_FLAG_UNWRAP_WSOL`) and zero-dust SOL sweeps (`DEPOSIT_FLAG_NATIVE_SOL | DEPOSIT_FLAG_FEE_FROM_AMOUNT`), and sync wallets directly over ordinary Solana RPC with zero mandatory indexer.
+Audren is an open-source, self-custodial, zero-crank privacy protocol on Solana (`sBPFv3`, `pinocchio 0.11.1`, `#![no_std]`, `PROTOCOL_VERSION = 1`, Program ID `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`). Native SOL (canonically unified as WSOL via atomic `SyncNative`), Classic SPL tokens, and transferable Token-2022 mints share one open global 4-ary Depth-20 Multi-Asset Shielded Pool (Pool #0 PDA `5Bvt5f5QMfsVb9TyX8bzkRMvAX6JSWwRtnymGveF9U3G`, capacity $4^{20} \approx 1.099 \times 10^{12}$ notes) verified on-chain via `192 B` BN254 Groth16 proofs (`17,861` R1CS constraints, `alt_bn128` syscall) against an inline dual-ring `GlobalRootHistory` PDA (`249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7`, `10,216 B`) delivering instant spendability on confirmation (targeting `~150ms` Alpenglow finality) with zero cranks. Shield assets without wrapper tokens using BIP-350 Bech32m `aud1...` stealth addresses, send private 2-in/3-out `Transact` (`Tag 5`) transfers with hidden asset, amount, recipient, sender (when relayed), and encrypted `14 B` `payment_id`, compose with arbitrary Solana DeFi via isolated `ExecViaEscrow` CPIs (`Tag 6`), fund pseudonymous `DefiSessionKeypair`s with atomic WSOL unwrapping (`WITHDRAW_FLAG_UNWRAP_WSOL`) and zero-dust SOL sweeps (`DEPOSIT_FLAG_NATIVE_SOL | DEPOSIT_FLAG_FEE_FROM_AMOUNT`), and sync wallets directly over ordinary Solana RPC with zero mandatory indexer.
 
 ## Privacy, ceremony, and accounting boundaries
 
@@ -42,8 +42,9 @@ Audren is an open-source, self-custodial, zero-crank privacy protocol on Solana 
     │  2. Persists CompactWalletStore locally (freezes 384 B intra-subtree siblings; discards raw pages)
     │  3. Selects dual-ring GlobalRootHistory snapshot (`finalized`-first, `confirmed`-fallback) & proves 192 B Groth16 locally
     ▼
-  Optional Pluggable Audren Gateway (`audren-xyz/gateway`, `audren.xyz/gateways` — or Direct self-pay wallet)
-    │  4. Auto-prepends idempotent OpenPage if needed & submits single Solana Transaction v1 (`0x81`, <= 4,096 B)
+  Optional Pluggable Audren Gateway (`audren-xyz/gateway`, `audren.xyz/gateways`)
+    │  4a. Relayed: auto-prepends idempotent OpenPage & submits single Solana Transaction v1 (`0x81`, <= 4,096 B)
+    │  4b. Zero-Gateway (Direct Self-Pay or funded burner wallet): submits v0 (`<= 1,232 B` w/ ALT) or v1 directly via RPC
     ▼
   Audren sBPFv3 Program (`program/`, AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3)
        • `#![no_std]` Pinocchio 0.11.1 zero-copy entrypoint & disjoint SBF heap arenas

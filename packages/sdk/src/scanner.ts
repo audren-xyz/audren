@@ -14,9 +14,9 @@
  *      uses `MemoPage` SoA `dataSlice` (`[0..3,328]`) on large catch-ups (`> 25` pages), while
  *      still fetching full `MemoPage`s directly on small incremental syncs (`<= 25` pages).
  *   4. Optional `birthdaySlot` binary search on `64 B` page headers (`closedSlot < birthdaySlot`).
- *   5. `reconstructWitness()` decoy-pads `SubtreePage` fetches across active lanes up to
- *      `min(16, totalSubtrees)` and shuffles them so spending never issues a pinpoint single-page
- *      fetch.
+ *   5. `reconstructWitness()` / `reconstructWitnessesForNotes()` decoy-pads `SubtreePage` fetches
+ *      across active lanes up to `min(16, totalSubtrees)` and canonically sorts by 32-byte PDA
+ *      address so spending never issues a pinpoint single-page fetch.
  *
  * Pass 1 ingests tree subroots, memos, and frontier leaves across ALL active lanes first so every
  * owned note is present in `store.notes`. Pass 2 ALWAYS executes unconditionally on every sync
@@ -692,6 +692,7 @@ export function createSolanaRpcBatchFetcher(
       const res = await fetch(rpcUrl, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
+        redirect: 'manual',
         ...(signal ? { signal } : {}),
         body: JSON.stringify({
           jsonrpc: '2.0',
@@ -700,6 +701,12 @@ export function createSolanaRpcBatchFetcher(
           params: [chunk, rpcCfg],
         }),
       });
+      if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+        await res.body?.cancel?.().catch(() => {});
+        throw new Error(
+          `Solana RPC getMultipleAccounts returned unexpected HTTP ${res.status || 302} redirect`,
+        );
+      }
       if (!res.ok) throw new Error(`Solana RPC getMultipleAccounts HTTP ${res.status}`);
       const json: unknown = await res.json();
       if (!json || typeof json !== 'object' || Array.isArray(json)) {
@@ -3147,26 +3154,6 @@ export interface ReconstructedWitnessResult {
   path: MerklePath4Ary;
 }
 
-/**
- * Stateless witness reconstruction for `(laneId, leafIdx)` against `GlobalRootHistory`
- * (`deriveRootsPdaSync(poolId)`).
- *
- * Supports multi-note snapshot selection (`allInputNotes` or pre-selected `rootSnapshot`) so
- * 2-input `Transact` / `ExecViaEscrow` and multi-instruction batches all prove against the exact
- * same `(rootRingKind, rootRingIdx, superRoot)`.
- *
- * In default `'strict'` mode, eliminates `laneId` and pinpoint-spend correlation:
- * - Requires a 32-byte `viewSk` (preventing fresh-key retry intersection).
- * - Fetches ALL active lanes' `SubtreeRootPage`s uniformly (never capped by `neededSrPages`).
- * - Fetches ALL active lanes' unsealed frontier `SubtreePage`s uniformly (never only `params.laneId`).
- * - Fetches `min(16, totalSealed)` sealed `SubtreePage`s via Rendezvous (HRW) hashing scoped to
- *   `("witness" || laneId || targetPageSeq_le8, epochBucket=0)` so spending two different notes
- *   in the same epoch uses independent decoy sets while retries of the same note stay identical.
- * - Shuffles the combined batch, fetches in 100-account chunks, and uniformly validates EVERY
- *   fetched page (both target AND decoy/non-target lanes) so an adversarial RPC dropping half the
- *   batch cannot learn which lane or page is the user's.
- * - Verifies `computeMerkleRoot4Ary(path, targetLeaf) === superRoot` before returning.
- */
 export interface ReconstructedWitnessesBatchResult {
   roots: DecodedGlobalRootHistory | null;
   snapshot: RootSnapshotChoice;
@@ -3181,11 +3168,23 @@ export interface ReconstructedWitnessesBatchResult {
 
 /**
  * Reconstruct 4-ary Depth-20 Merkle witnesses for one or more notes in a SINGLE uniform,
- * decoy-padded `getMultipleAccounts` batch matching Rust
- * `crates/client/src/scanner.rs::reconstruct_witness_for_notes_with_batch` bit-for-bit.
+ * decoy-padded `getMultipleAccounts` batch against `GlobalRootHistory` (`deriveRootsPdaSync(poolId)`),
+ * matching Rust `crates/client/src/scanner.rs::reconstruct_witness_for_notes_with_batch` bit-for-bit.
  *
- * Eliminates multi-note input-count leakage (`1` vs `2` vs `2k`) on RPC fallback by combining
- * all notes into one canonical byte-sorted batch with order-independent HRW decoy scope.
+ * Supports multi-note snapshot selection (`allInputNotes` or pre-selected `rootSnapshot`) so
+ * 2-input `Transact` / `ExecViaEscrow` and multi-instruction batches all prove against the exact
+ * same `(rootRingKind, rootRingIdx, superRoot)`.
+ *
+ * In default `'strict'` mode, eliminates `laneId`, input-count, and pinpoint-spend correlation:
+ * - Requires a 32-byte `viewSk` (preventing fresh-key retry intersection).
+ * - Fetches ALL active lanes' `SubtreeRootPage`s uniformly (never capped by `neededSrPages`).
+ * - Fetches ALL active lanes' unsealed frontier `SubtreePage`s uniformly across all active lanes.
+ * - Fetches `min(16 * buckets, totalSealed)` sealed `SubtreePage`s via Rendezvous (HRW) hashing
+ *   with order-independent decoy scope so retries stay identical while distinct spends use independent decoys.
+ * - Canonically sorts the combined batch by 32-byte PDA address, fetches in 100-account chunks,
+ *   and uniformly validates EVERY fetched page (both target AND decoy/non-target lanes) so an
+ *   adversarial RPC dropping half the batch cannot learn which lane or page is the user's.
+ * - Verifies `computeMerkleRoot4Ary(path, targetLeaf) === superRoot` before returning.
  */
 export async function reconstructWitnessesForNotes(params: {
   fetchBatch: AccountBatchFetcher;

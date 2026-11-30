@@ -1,3 +1,33 @@
 User-agent: *
 Allow: /
+
+# Search & AI agent discovery
+User-agent: GPTBot
+Allow: /
+
+User-agent: OAI-SearchBot
+Allow: /
+
+User-agent: ClaudeBot
+Allow: /
+
+User-agent: Claude-Web
+Allow: /
+
+User-agent: anthropic-ai
+Allow: /
+
+User-agent: PerplexityBot
+Allow: /
+
+User-agent: Google-Extended
+Allow: /
+
+User-agent: Applebot-Extended
+Allow: /
+
 Sitemap: https://audren.xyz/sitemap.xml
+
+# Machine-readable protocol documentation for AI agents (llmstxt.org)
+# https://audren.xyz/llms.txt
+# https://audren.xyz/llms-full.txt

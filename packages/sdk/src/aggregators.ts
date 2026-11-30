@@ -130,6 +130,7 @@ export interface SwapAdapterInstructionsRequest {
   feeAccountAta?: string;
   feeOwnerWallet?: string;
   platformFeeBps?: number;
+  excludeDexes?: readonly string[];
   timeoutMs?: number;
   signal?: AbortSignal;
 }
@@ -187,6 +188,7 @@ export interface AudrenBuildSwapInstructionsRequest {
   feeAccountAta?: string;
   feeOwnerWallet?: string;
   platformFeeBps?: number;
+  excludeDexes?: readonly string[];
   allowedRouterPrograms?: readonly string[];
   allowUnverifiedRouter?: boolean;
   timeoutMs?: number;
@@ -403,9 +405,13 @@ async function safeAggregatorFetch(
     // Cloudflare Workers (`workerd`) throws on `redirect: 'error'`; use `'manual'` and reject 3xx explicitly
     redirect: 'manual',
   });
-  if (res.status >= 300 && res.status < 400) {
+  if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
     await res.body?.cancel?.().catch(() => {});
-    throw new Error(`${providerLabel} returned unexpected HTTP ${res.status} redirect`);
+    throw new Error(
+      res.type === 'opaqueredirect'
+        ? `${providerLabel} returned unexpected opaque HTTP redirect`
+        : `${providerLabel} returned unexpected HTTP ${res.status} redirect`,
+    );
   }
   return res;
 }
@@ -766,12 +772,20 @@ export function createJupiterSwapAdapter(config: JupiterAdapterConfig = {}): Swa
       const t0 = Date.now();
       const excluded = req.excludeDexes ?? JUPITER_CPI_EXCLUDED_DEXES;
       const doFetch = async (directOnly: boolean): Promise<{ ok: true; data: JupQuoteRaw } | { ok: false; status: number }> => {
+        const safeMaxAccounts =
+          typeof req.maxAccounts === 'number' &&
+          Number.isFinite(req.maxAccounts) &&
+          req.maxAccounts >= 1
+            ? Math.min(64, Math.trunc(req.maxAccounts))
+            : directOnly
+              ? 24
+              : 28;
         const qs = new URLSearchParams({
           inputMint: req.inputMint,
           outputMint: req.outputMint,
           amount: req.amount,
           slippageBps: String(req.slippageBps),
-          maxAccounts: String(req.maxAccounts ?? (directOnly ? 24 : 28)),
+          maxAccounts: String(safeMaxAccounts),
           ...(excluded.length > 0 ? { excludeDexes: excluded.join(',') } : {}),
           ...(directOnly ? { onlyDirectRoutes: 'true' } : {}),
           ...(req.platformFeeBps && req.platformFeeBps > 0
@@ -1234,9 +1248,16 @@ export function createOkxSwapAdapter(config: OkxAdapterConfig = {}): SwapAggrega
             typeof body.code === 'string' && body.code.trim() ? body.code.trim().slice(0, 16) : 'unknown';
           throw new Error(`OKX API returned no valid route (code ${safeCode})`);
         }
-        const prebuiltIxs = Array.isArray(entry.instructionLists)
-          ? entry.instructionLists.filter(isValidRouterInstruction)
-          : [];
+        if (!Array.isArray(entry.instructionLists)) {
+          throw new Error('OKX API returned missing instructionLists array');
+        }
+        const prebuiltIxs: RouterSwapInstruction[] = [];
+        for (const rawIx of entry.instructionLists) {
+          if (!isValidRouterInstruction(rawIx)) {
+            throw new Error('OKX API returned a malformed instruction in instructionLists');
+          }
+          prebuiltIxs.push(rawIx);
+        }
         const swapIx = validatePrebuiltEscrowInstructionBounds(prebuiltIxs, escrowPubkey, 'OKX');
         return { entry, rr: entry.routerResult, outBi, swapIx };
       };
@@ -1366,7 +1387,13 @@ export function createOkxSwapAdapter(config: OkxAdapterConfig = {}): SwapAggrega
       if (!Array.isArray(raw.instructionLists)) {
         throw new Error('OKX quoteResponse missing instructionLists array');
       }
-      const ixs = raw.instructionLists.filter(isValidRouterInstruction);
+      const ixs: RouterSwapInstruction[] = [];
+      for (const rawIx of raw.instructionLists) {
+        if (!isValidRouterInstruction(rawIx)) {
+          throw new Error('OKX quoteResponse contains a malformed instruction in instructionLists');
+        }
+        ixs.push(rawIx);
+      }
       const swapIx = validatePrebuiltEscrowInstructionBounds(ixs, req.escrowPubkey, 'OKX');
       return {
         provider: 'okx',
@@ -1982,7 +2009,7 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
                       },
                     })),
                 },
-                JUPITER_CPI_EXCLUDED_DEXES,
+                req.excludeDexes ?? JUPITER_CPI_EXCLUDED_DEXES,
               )
             : null;
         const inAmountOk =
@@ -2246,6 +2273,9 @@ export class AudrenSwapRouter {
       const feeErr = this.checkFeeAccountForAdapter(adapter, adapterReq);
       if (feeErr) throw new Error(feeErr);
       const quote = await adapter.quote(adapterReq);
+      if (parsePositiveUintString(quote.outAmount) === null) {
+        throw new Error(`Aggregator "${chosen}" returned invalid non-positive outAmount`);
+      }
       const badVenue = findExcludedCpiVenue(quote, excluded);
       if (badVenue) {
         throw new Error(`Aggregator "${chosen}" routed via PDA-CPI-excluded venue "${badVenue}"`);
@@ -2281,6 +2311,14 @@ export class AudrenSwapRouter {
     settled.forEach((res, idx) => {
       const id = eligible[idx]!.key;
       if (res.status === 'fulfilled') {
+        if (parsePositiveUintString(res.value.outAmount) === null) {
+          candidates.push({
+            provider: id,
+            latencyMs: res.value.latencyMs,
+            error: 'Aggregator returned invalid non-positive outAmount',
+          });
+          return;
+        }
         const badVenue = findExcludedCpiVenue(res.value, excluded);
         if (badVenue) {
           candidates.push({
@@ -2349,6 +2387,7 @@ export class AudrenSwapRouter {
       feeAccountAta: req.feeAccountAta,
       feeOwnerWallet: req.feeOwnerWallet,
       platformFeeBps: req.platformFeeBps,
+      excludeDexes: req.excludeDexes,
       timeoutMs: req.timeoutMs ?? this.defaultTimeoutMs,
       signal: req.signal,
     });
@@ -2421,6 +2460,7 @@ export class AudrenSwapRouter {
       feeAccountAta: req.feeAccountAta,
       feeOwnerWallet: req.feeOwnerWallet,
       platformFeeBps: req.platformFeeBps,
+      excludeDexes: req.excludeDexes,
       allowedRouterPrograms: req.allowedRouterPrograms,
       allowUnverifiedRouter: req.allowUnverifiedRouter,
       timeoutMs: req.timeoutMs,

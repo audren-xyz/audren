@@ -23,9 +23,9 @@ Use this handbook first for any investigation, bug fix, dependency update, docum
 
 Never modify these files unless executing an explicit, planned on-chain protocol upgrade or new Groth16 Phase-2 ceremony adoption:
 
-- **`program/src/lib.rs` & `program/Cargo.toml`** — Frozen deployed `v1.3.0` sBPFv3 binary (`158,056 B`, ELF SHA-256 `b529626e54571b5c244fd85b20db73ff15795c4bdc40329e5721a84e5f672996`, `solana-verify` hash `661bfc0d7582349f8bdd67cc6cf8cde72840322032e3183df819c701c642b100`, OtterSec verified commit `385d032129d90483e4394d7a1f2d5cae012b9d4a`).
+- **`program/src/**` & `program/Cargo.toml` (plus `crates/audren-core` wire inputs & `program/Cargo.lock`)** — Frozen deployed `v1.3.0` sBPFv3 binary (`158,056 B`, ELF SHA-256 `b529626e54571b5c244fd85b20db73ff15795c4bdc40329e5721a84e5f672996`, `solana-verify` hash `661bfc0d7582349f8bdd67cc6cf8cde72840322032e3183df819c701c642b100`, OtterSec verified commit `385d032129d90483e4394d7a1f2d5cae012b9d4a`).
 - **`crates/audren-circuits/params/audren_joinsplit.pk`** (and its byte-identical mirrors at `packages/sdk/wasm/audren_joinsplit.pk` and `apps/web/public/wasm/audren_joinsplit.pk`) — Frozen BGM17 Phase-2 proving key (`3,927,280 B`, SHA-256 `2b22603e466c79b6710e01898dc8b458b09a3ee905b25db996f0c59e76187ee4`).
-- **`program/src/vk_generated.rs` & `ceremony/transcript.json`** — Frozen release assets. **Critical footgun:** `ceremony/transcript.json` pins `vk_generated_rs_sha256` (`a93911a19ea782bf276f8325e9e97f21fd4004372919bf3ca2a38a9851e668e8`), enforced by both `ceremony verify` and `idl/verify-idl.py`. Running `gen_vk` or `ceremony export` overwrites `program/src/vk_generated.rs` with updated comment headers and immediately breaks both verifiers. Never regenerate `vk_generated.rs` unless running a full ceremony replacement.
+- **`program/src/vk_generated.rs` & `ceremony/transcript.json`** — Frozen release assets (note: `ceremony/README.md` documents the erratum explaining why the frozen transcript header says `71+` while verified Hermez Phase 1 has `54` contributions + beacon). **Critical footgun:** `ceremony/transcript.json` pins `vk_generated_rs_sha256` (`a93911a19ea782bf276f8325e9e97f21fd4004372919bf3ca2a38a9851e668e8`), enforced by both `ceremony verify` and `idl/verify-idl.py`. Writing over `program/src/vk_generated.rs` via `gen_vk` (without `--dump-ts-poseidon`) or `ceremony export --out-vk program/src/vk_generated.rs` rewrites comment headers and immediately breaks both verifiers. Never overwrite `vk_generated.rs` unless running a full ceremony replacement.
 
 ---
 
@@ -38,11 +38,11 @@ Never modify these files unless executing an explicit, planned on-chain protocol
 - **`crates/client/`** provides the Rust SDK (native Groth16 prover, BIP-350 Bech32m `aud1...` addresses rejecting non-canonical `spend_pk` and low-order X25519 `view_pk` points, zero-indexer `CompactWalletStore`, Rendezvous HRW privacy-first ordinary Solana RPC scanner, `GlobalRootHistory` snapshot selection & uniform batched witness reconstruction, zero-crank auto-`OpenPage` planning, fallible `try_build_*` builders for Tags `0..=6` + infallible builders for Tags `7..=8`, calibrated CU helpers, deterministic `DefiSessionKeypair`, Mode 1 `SelectiveDisclosureProof`, Mode 2 `FullViewingKey`, and LiteSVM suites). Note: HTTP relayer calls (`AudrenRelayClient`) and Solana Transaction v1 (`0x81`) serialization live in TypeScript (`packages/sdk`), not Rust (`crates/client` has zero HTTP dependencies).
 - **`crates/audren-ffi/`** is the zero-panic UniFFI `0.32.2` native FFI facade (`52` zero-panic exports: `42` fallible `Result<_, AudrenFfiError>` + `10` pure infallible helpers) over `crates/client` generating the Swift (`packages/swift/`) and Kotlin (`packages/kotlin/`) mobile SDKs with zero cryptographic re-implementation drift, plus the real-sBPFv3 cross-SDK LiteSVM integration suite (`cross_sdk_litesvm`).
 - **`spec/test-vectors.json`** is the single canonical cross-language conformance suite verified byte-for-byte by Rust (`audren-client` & `audren-ffi`), TypeScript (`@audren-xyz/sdk` & `@audren-xyz/sdk/prover`), Swift (`AudrenSDK`), and Kotlin (`xyz.audren.sdk`) on every CI run. Regenerate only intentionally via `AUDREN_REGEN_VECTORS=1 cargo test -p audren-client --release --test conformance_vectors`.
-- **`idl/`** owns deterministic Codama v1.8.0 and Anchor v0.30+ IDL generation (`idl/generate-idl.py`), `idl/security.json` version alignment, and the 18-category repo-wide zero-drift verifier (`idl/verify-idl.py`), mirrored into `packages/sdk/`.
-- **`packages/sdk/`** is the unified TypeScript ESM SDK published publicly on npm as **`@audren-xyz/sdk`** (`@audren-xyz/sdk` zero-WASM `"sideEffects": false` core + `@audren-xyz/sdk/idl` + `@audren-xyz/sdk/prover` WASM Groth16 prover, exposing `AudrenRelayClient`/`AudrenGatewayClient`, `AUDREN_DEFAULT_RELAY_URL`, `DEFAULT_DEVNET_RELAY_URL`, and `AUDREN_DEFAULT_DEVNET_RELAY_URL`). `apps/web`, `apps/relay`, standalone `audren-xyz/gateway`, and `audren-xyz/examples` consume the published npm package; local gitignored `packages/sdk/dist/` is still built for `cross_sdk_litesvm`, `scripts/live-cluster-e2e.mjs`, and `scripts/upgrade-program.sh`. See [`packages/sdk/AGENTS.md`](packages/sdk/AGENTS.md#3-publishing--upgrading-audren-xyzsdk-on-npm) for the full npm publish & downstream upgrade workflow (token stored strictly in gitignored `.credentials/npm-publish.npmrc`).
+- **`idl/`** owns deterministic Codama v1.8.0 and Anchor v0.30+ IDL generation (`idl/generate-idl.py`), `idl/security.json` version alignment, and the 19-check repo-wide zero-drift verifier (`idl/verify-idl.py`, including `llms.txt`/`llms-full.txt` source-parity checks), mirrored into `packages/sdk/`.
+- **`packages/sdk/`** is the unified TypeScript ESM SDK published publicly on npm as **`@audren-xyz/sdk`** (`@audren-xyz/sdk` zero-WASM `"sideEffects": false` core + `@audren-xyz/sdk/idl` + `@audren-xyz/sdk/prover` WASM Groth16 prover, exposing `AudrenSwapRouter` across Jupiter/DFlow/OKX/Titan/Bedrock, `AudrenRelayClient`/`AudrenGatewayClient`, `AUDREN_DEFAULT_RELAY_URL`, `DEFAULT_DEVNET_RELAY_URL`, and `AUDREN_DEFAULT_DEVNET_RELAY_URL`). `apps/web`, `apps/relay`, standalone `audren-xyz/gateway`, and `audren-xyz/examples` consume the published npm package; local gitignored `packages/sdk/dist/` is still built for `cross_sdk_litesvm`, `scripts/live-cluster-e2e.mjs`, and `scripts/upgrade-program.sh`. See [`packages/sdk/AGENTS.md`](packages/sdk/AGENTS.md#3-publishing--upgrading-audren-xyzsdk-on-npm) for the full npm publish & downstream upgrade workflow (token stored strictly in gitignored `.credentials/npm-publish.npmrc`).
 - **`packages/swift/`** (`AudrenSDK`, iOS 15+ / macOS 13+, `swift-tools-version: 5.10`) and **`packages/kotlin/`** (`xyz.audren:audren-sdk-kotlin`, Android API 24+ / JVM 21+, Gradle `9.7.1`) are the native mobile SDKs backed by `crates/audren-ffi`.
-- **`apps/relay/`** is the bundled multi-cluster Cloudflare Worker relayer; independent operators deploy the standalone **`audren-xyz/gateway`** repository (`audren-gateway/v1`, single-cluster per deployment, 4 fee models, 4 opt-in hooks, 24-check `@audren-xyz/gateway-conformance`). See [`apps/relay/AGENTS.md`](apps/relay/AGENTS.md) and [`docs/DEPLOY_YOUR_OWN_RELAY.md`](docs/DEPLOY_YOUR_OWN_RELAY.md).
-- **`apps/web/`** is the Next.js 16 static export + Cloudflare Worker landing page, `/gateways/` interactive policy builder, Wallet Vault, and browser WASM Sandbox. See [`apps/web/AGENTS.md`](apps/web/AGENTS.md).
+- **`apps/relay/`** is the bundled multi-cluster Cloudflare Worker relayer (`relay.audren.xyz`, still exposing legacy swap proxy routes); independent operators deploy the standalone **`audren-xyz/gateway`** repository (`audren-gateway/v1`, single-cluster per deployment, 4 fee models, 4 opt-in hooks, zero swap API keys required, 24-check `@audren-xyz/gateway-conformance`). See [`apps/relay/AGENTS.md`](apps/relay/AGENTS.md) and [`docs/DEPLOY_YOUR_OWN_RELAY.md`](docs/DEPLOY_YOUR_OWN_RELAY.md).
+- **`apps/web/`** is the Next.js 16 static export + Cloudflare Worker landing page, `/gateways/` interactive policy builder, Mainnet-first Wallet Vault (with `nk-v2` encrypted IndexedDB/`localStorage` persistence in `apps/web/lib/vault-storage.ts`), browser WASM Sandbox, Schema.org JSON-LD, and AI-agent discovery docs (`apps/web/public/llms.txt`, `apps/web/public/llms-full.txt`). See [`apps/web/AGENTS.md`](apps/web/AGENTS.md) and [`docs/CRYPTOGRAPHIC_RESPONSE.md`](docs/CRYPTOGRAPHIC_RESPONSE.md).
 
 ---
 
@@ -95,13 +95,16 @@ cp target/wasm32-unknown-unknown/release/audren_circuits.wasm apps/web/public/wa
 sha256sum packages/sdk/wasm/audren_circuits.wasm
 ```
 
-Then update `CANONICAL_WASM_BYTES`, `CANONICAL_WASM_SHA256`, and `?v=<first-8-hex>` in all 6 files (automatically enforced by `python3 idl/verify-idl.py`):
-1. `packages/sdk/src/constants.ts` (then rebuild `pnpm --dir packages/sdk build`)
-2. `apps/web/public/wasm/prover-worker.js`
-3. `apps/web/lib/prover-worker-client.ts` (`PROVER_WORKER_URL` `?v=` must equal `sha256sum apps/web/public/wasm/prover-worker.js | cut -c1-8`)
-4. `apps/web/lib/audren-prover.ts`
-5. `apps/web/scripts/e2e-full-audit.ts`
-6. `apps/web/scripts/e2e-web-ui.ts`
+Then update the exact artifact pins that depend on each changed file (automatically enforced by `python3 idl/verify-idl.py`):
+- **When `audren_circuits.wasm` changes (`<wasm8>` = first 8 hex of its SHA-256):**
+  1. `packages/sdk/src/constants.ts` (`CANONICAL_WASM_BYTES`, `CANONICAL_WASM_SHA256`; then rebuild `packages/sdk`)
+  2. `apps/web/public/wasm/prover-worker.js` (`CANONICAL_WASM_BYTES`, `CANONICAL_WASM_SHA256`, `DEFAULT_WASM_URL` `?v=<wasm8>`)
+  3. `apps/web/lib/audren-prover.ts` (`WASM_URL` `?v=<wasm8>`)
+  4. `apps/web/scripts/e2e-full-audit.ts` & `apps/web/scripts/e2e-web-ui.ts` (`?v=<wasm8>`)
+- **When `apps/web/public/wasm/prover-worker.js` changes (including after step 2 above):**
+  5. Recompute `sha256sum apps/web/public/wasm/prover-worker.js | cut -c1-8` and update `PROVER_WORKER_URL` `?v=` in `apps/web/lib/prover-worker-client.ts`.
+- **When `audren_joinsplit.pk` changes (full ceremony replacement ONLY):**
+  6. Sync all 3 copies (`crates/audren-circuits/params/`, `packages/sdk/wasm/`, `apps/web/public/wasm/`) and update `CANONICAL_PK_*` / `?v=<pk8>` across `crates/audren-circuits/src/lib.rs`, `packages/sdk/src/constants.ts`, `apps/web/public/wasm/prover-worker.js`, `apps/web/lib/audren-prover.ts`, `apps/web/lib/protocol.ts`, `docs/DEPLOYMENTS.md`, `ceremony/transcript.json`, and `program/src/vk_generated.rs`.
 
 ---
 
@@ -110,7 +113,7 @@ Then update `CANONICAL_WASM_BYTES`, `CANONICAL_WASM_SHA256`, and `?v=<first-8-he
 Every program change, release, and cluster upgrade MUST keep all six trust surfaces strictly synchronized with zero drift — never run raw `solana program deploy` without carrying forward metadata, build attestation, GitHub Release, and web register parity:
 
 1. **Deterministic sBPFv3 binary, `.security.txt` & Mainnet Ceremony VK:** `program/`, `tests/mock-router/`, and `tests/mock-hook/` keep `[lib] name` explicitly set and `[workspace.metadata.cli] solana` pinned to `scripts/build-sbf.py` / `scripts/upgrade-program.sh` (`4.3.0`). `program/src/lib.rs` and `tests/mock-router/src/lib.rs` embed `.security.txt` (`email:security@audren.xyz`, `env!("CARGO_PKG_VERSION")`). Mainnet builds MUST use Docker via `./scripts/upgrade-program.sh build-verifiable`.
-2. **Zero-drift local parity across 12 manifests, IDLs, 4 SDKs, WASM prover, Relayer, Web & Docs:** Align all 12 version manifests (`Cargo.toml` workspace, `program/Cargo.toml`, `crates/{audren-core,audren-circuits,client,audren-ffi}/Cargo.toml`, `tests/{mock-router,mock-hook}/Cargo.toml`, `packages/sdk/package.json`, `apps/{relay,web}/package.json`, `packages/kotlin/build.gradle.kts`) plus `apps/web/scripts/e2e-full-audit.ts` version assertion and `README.md` release badge; run `python3 idl/generate-idl.py && python3 idl/verify-idl.py`; rebuild `packages/sdk` before running `upgrade-program.sh`; run `./scripts/build-mobile-sdks.sh bindings` only when `crates/audren-ffi` exports change.
+2. **Zero-drift local parity across 12 manifests, IDLs, 4 SDKs, WASM prover, Relayer, Web & Docs:** For on-chain protocol releases, align all 12 version manifests (`Cargo.toml` workspace, `program/Cargo.toml`, `crates/{audren-core,audren-circuits,client,audren-ffi}/Cargo.toml`, `tests/{mock-router,mock-hook}/Cargo.toml`, `packages/sdk/package.json`, `apps/{relay,web}/package.json`, `packages/kotlin/build.gradle.kts`) plus `apps/web/scripts/e2e-full-audit.ts` version assertion and `README.md` release badge. **Independent TypeScript SDK patch exception:** `@audren-xyz/sdk` (`packages/sdk/package.json`) may publish independent `MAJOR.MINOR.PATCH` releases (`1.3.x` >= program `1.3.0`, enforced by `idl/verify-idl.py`) without bumping `program/Cargo.toml` or touching frozen on-chain artifacts. Run `python3 idl/generate-idl.py && python3 idl/verify-idl.py`; rebuild `packages/sdk` before running `upgrade-program.sh`; run `./scripts/build-mobile-sdks.sh bindings` only when `crates/audren-ffi` exports change.
 3. **Commit 1 -> Deploy -> Verify -> Tag -> Release (2-Commit Choreography):**
    - **Commit 1:** Clean source + 12 manifests pushed to `origin/main` (required because OtterSec remote attestation clones the pushed commit).
    - Run `pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk build`.
@@ -167,12 +170,12 @@ Every program change, release, and cluster upgrade MUST keep all six trust surfa
 
 ---
 
-## 10. Cold-Start Verification Commands (Exact CI-Aligned Order)
+## 10. Cold-Start Verification Commands (Local Checklist)
 
 ```bash
-# 1. Zero-drift verifier & script syntax checks
+# 1. Zero-drift verifier & script syntax checks (check each shell script individually!)
 python3 idl/verify-idl.py
-bash -n scripts/upgrade-program.sh scripts/build-mobile-sdks.sh
+for s in scripts/upgrade-program.sh scripts/build-mobile-sdks.sh; do bash -n "$s"; done
 python3 -m py_compile scripts/build-sbf.py idl/generate-idl.py idl/verify-idl.py
 node --check scripts/live-cluster-e2e.mjs
 
@@ -208,15 +211,23 @@ pnpm --dir apps/web install --frozen-lockfile
 pnpm --dir apps/web check && pnpm --dir apps/web e2e:audit
 pnpm --dir apps/web exec wrangler deploy --dry-run --outdir /tmp/wrangler-web-dry && rm -rf /tmp/wrangler-web-dry
 
-# 5. Deterministic sBPFv3 ELFs & full LiteSVM + Cross-SDK suites
+# 5. Deterministic sBPFv3 ELFs & full LiteSVM + Cross-SDK suites (CI uses Docker solana-verifiable-build)
 python3 scripts/build-sbf.py --manifest-path program/Cargo.toml --sbf-out-dir target/deploy
 python3 scripts/build-sbf.py --manifest-path tests/mock-router/Cargo.toml --sbf-out-dir target/deploy
 python3 scripts/build-sbf.py --manifest-path tests/mock-hook/Cargo.toml --sbf-out-dir target/deploy
 cargo test -p audren-client --release --test litesvm_e2e -- --nocapture
 cargo test -p audren-ffi --release --test cross_sdk_litesvm -- --nocapture
 
-# 6. Mobile SDKs (use `cargo build -p audren-ffi --release`; only run `bindings` when editing crates/audren-ffi)
+# 6. Mobile SDKs & 4-Language Examples (set AUDREN_REPO_DIR & AUDREN_EXAMPLES_DIR for cross-repo examples)
 cargo build -p audren-ffi --release
 (cd packages/swift && swift test)     # macOS 13+ / Swift 5.10
 (cd packages/kotlin && gradle test)   # JDK 21 + Gradle 9.7.1
+
+# 7. Cross-repo 4-language quickstart parity (Rust uses git main; TS uses npm; Swift/Kotlin use AUDREN_REPO_DIR)
+export AUDREN_REPO_DIR="$PWD"
+EXAMPLES_DIR="${AUDREN_EXAMPLES_DIR:-../examples}"
+cargo run --release --quiet --manifest-path "$EXAMPLES_DIR/rust/Cargo.toml" -p audren-example-quickstart
+pnpm --dir "$EXAMPLES_DIR/typescript" install --frozen-lockfile && pnpm --dir "$EXAMPLES_DIR/typescript" --silent quickstart
+(cd "$EXAMPLES_DIR/swift/quickstart" && swift run -q)
+(cd "$EXAMPLES_DIR/kotlin/quickstart" && gradle -q run --no-daemon)
 ```

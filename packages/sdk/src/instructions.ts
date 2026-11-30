@@ -9,6 +9,7 @@ import {
   ASSET_MODE_PUBLIC,
   ASSOCIATED_TOKEN_PROGRAM_ID,
   AUDREN_PROGRAM_ID,
+  BN254_FR_MODULUS,
   CLASSIC_TOKEN_PROGRAM_ID,
   CTX_DOMAIN_EXEC_VIA_ESCROW,
   CTX_DOMAIN_ROUTER_ACCOUNTS,
@@ -82,7 +83,7 @@ import {
   deriveVaultAuthPdaSync,
   toPubkeyBytes,
 } from './pda.js';
-import { bytes32ToFrMasked, frToBeBytes } from './poseidon.js';
+import { bytes32ToFrMasked, frToBeBytes, isCanonicalFr } from './poseidon.js';
 import { prepareEscrowAccountsForAudren, type RouterAccountMeta } from './swap.js';
 
 const utf8Encoder = new TextEncoder();
@@ -307,6 +308,10 @@ export interface PageRolloverPlan {
 /**
  * Compute primary page sequences and atomic rollover page sequences matching
  * `append_leaf_and_memo` and `append_nullifier_prefix` in `program/src/lib.rs` byte-for-byte.
+ *
+ * @remarks Returns `number` fields in `PageRolloverPlan` for JSON ergonomics. Wrap values with
+ * `BigInt(...)` when forwarding them into instruction builders (`buildDepositInstruction`,
+ * `buildTransactInstruction`, `buildExecViaEscrowInstruction`) or PDA derivations, which require `bigint`.
  */
 export function computePageRollovers(params: {
   leafCount: bigint | number;
@@ -880,6 +885,12 @@ export function computeExecCtxHash(params: {
   assertLen(params.assetOut, 32, 'assetOut');
   assertLen(params.outStealthOwner, 32, 'outStealthOwner');
   assertLen(params.outBlinding, 32, 'outBlinding');
+  if (!isCanonicalFr(params.outStealthOwner)) {
+    throw new RangeError('outStealthOwner must be a canonical BN254 Fr scalar (< modulus)');
+  }
+  if (!isCanonicalFr(params.outBlinding)) {
+    throw new RangeError('outBlinding must be a canonical BN254 Fr scalar (< modulus)');
+  }
   assertLen(params.dynMemoHead, DYN_MEMO_HEAD_LEN, 'dynMemoHead');
   assertLen(params.dynMemoMask, MEMO_CT_LEN, 'dynMemoMask');
   assertUint8Array(params.routerIxData, 'routerIxData');
@@ -1165,12 +1176,32 @@ export function buildDepositInstruction(params: {
     (feeFromAmount ? DEPOSIT_FLAG_FEE_FROM_AMOUNT : 0) |
     (nativeSol ? DEPOSIT_FLAG_NATIVE_SOL : 0);
 
-  const stealthBytes =
-    typeof params.stealthOwner === 'bigint' ? frToBeBytes(params.stealthOwner) : params.stealthOwner;
-  const blindBytes =
-    typeof params.blinding === 'bigint' ? frToBeBytes(params.blinding) : params.blinding;
-  assertLen(stealthBytes, 32, 'stealthOwner');
-  assertLen(blindBytes, 32, 'blinding');
+  let stealthBytes: Uint8Array;
+  if (typeof params.stealthOwner === 'bigint') {
+    if (params.stealthOwner < 0n || params.stealthOwner >= BN254_FR_MODULUS) {
+      throw new RangeError('stealthOwner must be a canonical BN254 Fr scalar in 0..r-1');
+    }
+    stealthBytes = frToBeBytes(params.stealthOwner);
+  } else {
+    assertLen(params.stealthOwner, 32, 'stealthOwner');
+    if (!isCanonicalFr(params.stealthOwner)) {
+      throw new RangeError('stealthOwner must be a canonical BN254 Fr scalar (< modulus)');
+    }
+    stealthBytes = params.stealthOwner;
+  }
+  let blindBytes: Uint8Array;
+  if (typeof params.blinding === 'bigint') {
+    if (params.blinding < 0n || params.blinding >= BN254_FR_MODULUS) {
+      throw new RangeError('blinding must be a canonical BN254 Fr scalar in 0..r-1');
+    }
+    blindBytes = frToBeBytes(params.blinding);
+  } else {
+    assertLen(params.blinding, 32, 'blinding');
+    if (!isCanonicalFr(params.blinding)) {
+      throw new RangeError('blinding must be a canonical BN254 Fr scalar (< modulus)');
+    }
+    blindBytes = params.blinding;
+  }
 
   const data = concat(
     new Uint8Array([TAG_DEPOSIT]),
@@ -1398,6 +1429,14 @@ export function buildTransactInstruction(params: {
     }
     const vaultAuth = deriveVaultAuthPdaSync(params.poolId, programId).address;
     const tokenProgram = outflow.tokenProgram ?? CLASSIC_TOKEN_PROGRAM_ID;
+    if (unwrapWsol) {
+      if (outflow.mint !== WSOL_MINT) {
+        throw new Error(`unwrapWsol requires WSOL_MINT (${WSOL_MINT})`);
+      }
+      if (tokenProgram !== CLASSIC_TOKEN_PROGRAM_ID) {
+        throw new Error('unwrapWsol requires CLASSIC_TOKEN_PROGRAM_ID');
+      }
+    }
     const vaultAta =
       outflow.vaultAta ??
       deriveAssociatedTokenAddressSync(vaultAuth, outflow.mint, tokenProgram).address;
@@ -1490,6 +1529,12 @@ export function buildExecViaEscrowInstruction(params: {
   assertLen(params.cm2, 32, 'cm2');
   assertLen(params.outStealthOwner, 32, 'outStealthOwner');
   assertLen(params.outBlinding, 32, 'outBlinding');
+  if (!isCanonicalFr(params.outStealthOwner)) {
+    throw new RangeError('outStealthOwner must be a canonical BN254 Fr scalar (< modulus)');
+  }
+  if (!isCanonicalFr(params.outBlinding)) {
+    throw new RangeError('outBlinding must be a canonical BN254 Fr scalar (< modulus)');
+  }
   assertLen(params.dynMemoHead, DYN_MEMO_HEAD_LEN, 'dynMemoHead');
   assertLen(params.dynMemoMask, MEMO_CT_LEN, 'dynMemoMask');
   assertUint8Array(params.routerIxData, 'routerIxData');

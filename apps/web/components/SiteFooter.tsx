@@ -66,6 +66,7 @@ export function SiteFooter({ current }: { current?: NavSection }) {
           <Link href="/faq" aria-current={current === 'faq' ? 'page' : undefined}>
             FAQ
           </Link>
+          <a href="/llms.txt">llms.txt (AI Agents)</a>
         </div>
 
         <div className="footer-links-group">

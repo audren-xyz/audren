@@ -1628,6 +1628,18 @@ pub fn try_build_transact(
         let (mint, vault_ata, token_prog) = public_withdraw_accs.ok_or(
             ClientError::InvalidEncoding("public_withdraw_accs required for ASSET_MODE_PUBLIC"),
         )?;
+        if unwrap_wsol {
+            if mint.to_bytes() != WSOL_MINT {
+                return Err(ClientError::InvalidEncoding(
+                    "unwrap_wsol requires WSOL_MINT",
+                ));
+            }
+            if token_prog.to_bytes() != CLASSIC_TOKEN_PROGRAM_ID {
+                return Err(ClientError::InvalidEncoding(
+                    "unwrap_wsol requires CLASSIC_TOKEN_PROGRAM_ID",
+                ));
+            }
+        }
         accounts.push(AudrenAccountMeta::readonly(
             derive_vault_auth_pda(&program_id, pool_id).0,
             false,

@@ -1018,7 +1018,7 @@ where
 /// - Fetches `min(16 * buckets, total_sealed)` sealed `SubtreePage`s via Rendezvous (HRW) hashing
 ///   scoped to `("witness" || lane_id || target_page_seq_le8, epoch_bucket=0)` matching TypeScript
 ///   `reconstructWitness` bit-for-bit.
-/// - Shuffles the combined batch, fetches in `RPC_BATCH_CHUNK` (100) chunks, and uniformly
+/// - Canonically sorts the combined batch by 32-byte PDA address, fetches in `RPC_BATCH_CHUNK` (100) chunks, and uniformly
 ///   validates EVERY fetched page (both target and decoy/non-target lanes) for presence, header,
 ///   count, strict canonical BN254 `Fr` on ALL `0..cnt` entries, sealed subtree root parity, and
 ///   all-16-lane Merkle root rollup parity against `snapshot.lane_roots` and `snapshot.super_root`.
@@ -1616,13 +1616,13 @@ pub struct SyncBatchResult {
 ///   - `Fast` (opt-in): fetches full `10,240 B` `MemoPage`s on small incremental syncs
 ///     (`<= 25` pages), and uses `3,328 B` SoA `dataSlice` on large catch-ups (`> 25` pages)
 ///     followed by Pass 1D full fetches on view-tag hits.
-/// - **Pass 1D:** Fetch required `SubtreePage`s in uniform shuffled batches:
+/// - **Pass 1D:** Fetch required `SubtreePage`s in uniform canonically byte-sorted batches:
 ///   - `Strict` incremental sync (`<= 25` MemoPages & `<= 25` newly synced SubtreePages): fetches
 ///     all `SubtreePage`s covering newly synced leaves uniformly without revealing hits.
 ///   - `Strict` large catch-up (`> 25` MemoPages): pads sealed `SubtreePage` fetch batches with
 ///     deterministic wallet-keyed decoy sealed `SubtreePage`s across active lanes up to a fixed
-///     uniform batch size (`min(16, total_sealed_subtrees)`, even when 0 hits occur) and shuffles
-///     deterministically before fetching.
+///     uniform batch size (`min(16, total_sealed_subtrees)`, even when 0 hits occur) and canonically
+///     sorts by 32-byte PDA address before fetching.
 /// - **Pass 2:** Unconditionally streams ALL new `NullifierPage`s across ALL active lanes up to
 ///   `lane_hdr.nf_count` in uniform 100-account batches with ZERO early-exit (even when 0 unspent
 ///   notes exist or after the last unspent note is marked spent), discarding all stranger prefixes.

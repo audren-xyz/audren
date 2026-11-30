@@ -778,12 +778,78 @@ def main() -> None:
     for tab_id in ("ts:", "rust:", "swift:", "kotlin:"):
         assert tab_id in dev_tsx, f"apps/web/components/DevelopersExperience.tsx missing SDK tab {tab_id}"
 
+    # 19. Verify apps/web/public/llms.txt & llms-full.txt stay mechanically aligned with source APIs, domains & Gateway config
+    llms_short = (ROOT / "apps" / "web" / "public" / "llms.txt").read_text(encoding="utf-8")
+    llms_full = (ROOT / "apps" / "web" / "public" / "llms-full.txt").read_text(encoding="utf-8")
+    vault_storage_src = (ROOT / "apps" / "web" / "lib" / "vault-storage.ts").read_text(encoding="utf-8")
+    agg_src = (ROOT / "packages" / "sdk" / "src" / "aggregators.ts").read_text(encoding="utf-8")
+    assert "`audren/v2/${domain}:${cluster}:${poolId}`" in vault_storage_src, (
+        "vault-storage.ts missing expected v2 domain template"
+    )
+    for dom_name in ("compact-store-key", "mint-meta-key"):
+        assert f"'{dom_name}'" in vault_storage_src, f"vault-storage.ts missing domain '{dom_name}'"
+        assert f"audren/v2/{dom_name}:${{cluster}}:${{poolId}}" in llms_full, (
+            f"apps/web/public/llms-full.txt missing exact vault-storage domain audren/v2/{dom_name}:${{cluster}}:${{poolId}}"
+        )
+    assert "async quote(" in agg_src and "async planPrivateSwap(" in agg_src
+    assert "async submitRelayedInstruction(" in ts_relayer
+    for req_short in (
+        CANONICAL_PROGRAM_ID,
+        CANONICAL_POOL0_PDA,
+        proto_elf_sha,
+        proto_exec_hash,
+        proto_verified_commit,
+        "GET /v1/fee-quote",
+        "POST /v1/relay/submit",
+        "https://audren.xyz/llms-full.txt",
+    ):
+        assert req_short in llms_short, f"apps/web/public/llms.txt missing canonical marker: {req_short}"
+    for req_full in (
+        CANONICAL_PROGRAM_ID,
+        CANONICAL_POOL0_PDA,
+        proto_elf_sha,
+        proto_exec_hash,
+        proto_verified_commit,
+        wasm_sha256,
+        pk_sha256,
+        f"@audren-xyz/sdk@{sdk_pkg['version']}",
+        "submitRelayedInstruction",
+        "reconstructWitnessesForNotes",
+        "router.quote(",
+        "planPrivateSwap(",
+        "RPC_URL",
+        "RELAYER_SECRETS_JSON",
+        "BLOCKED_COUNTRIES",
+        "SCREENING_ENABLED",
+        "AUTH_MODE",
+        "JWT_ALLOWED_ALGS",
+        "MAX_DAILY_SPONSORED_SOL",
+        "POST /v1/relay/submit",
+    ):
+        assert req_full in llms_full, f"apps/web/public/llms-full.txt missing canonical marker: {req_full}"
+    for bad_llms in (
+        "router.getQuote(",
+        "gateway.submit(",
+        "POST /v1/submit",
+        "POST /v1/fee-quote",
+        "RELAYER_SECRET_B64",
+        "HOOK_GEO_BLOCK_COUNTRIES",
+        "HOOK_SCREENING_MODE",
+        "HOOK_AUTH_MODE",
+        "DAILY_SPONSOR_BUDGET_LAMPORTS",
+        "audren/v2/indexeddb/",
+        "proveJoinsplit(encodeJoinsplitWitness",
+        "proveJoinsplit(witness4611",
+    ):
+        assert bad_llms not in llms_short, f"Disallowed/drifted string `{bad_llms}` in apps/web/public/llms.txt"
+        assert bad_llms not in llms_full, f"Disallowed/drifted string `{bad_llms}` in apps/web/public/llms-full.txt"
+
     print(
         f"verify-idl: ok (v{prog_version}, {len(ix_tags)} instructions, {len(expected_sizes)} accounts, "
         f"{len(pda_prefixes)} PDAs ({len(seen_pda_to_acc)} linked in ixs), {len(core_errs)} errors, "
         f"12 version manifests, 4 SDKs (Rust/TS/Swift/Kotlin, {len(ffi_exports)} synced UniFFI exports) + spec/test-vectors.json, "
         f"WASM prover parity ({sdk_wasm.stat().st_size:,} B), {len(rust_dexes)} CPI-excluded DEXes, {len(md_files)} docs, "
-        f"Apache-2.0, brand/OG parity, security.json, .security.txt, protocol.ts, and Agave {builder_ver}/{tools_ver}/sBPF{sbf_arch} pins matched)"
+        f"llms*.txt source parity, Apache-2.0, brand/OG parity, security.json, .security.txt, protocol.ts, and Agave {builder_ver}/{tools_ver}/sBPF{sbf_arch} pins matched)"
     )
 
 

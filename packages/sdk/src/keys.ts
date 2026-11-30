@@ -86,9 +86,19 @@ const NODE_INSPECT_CUSTOM = Symbol.for('nodejs.util.inspect.custom');
 
 function attachSecretRedaction<T extends object>(
   obj: T,
+  secretKeys: ReadonlyArray<keyof T>,
   summary: () => Record<string, unknown>,
   label: string,
 ): T {
+  for (const key of secretKeys) {
+    const value = obj[key];
+    Object.defineProperty(obj, key, {
+      value,
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    });
+  }
   Object.defineProperty(obj, 'toJSON', {
     value: () => summary(),
     enumerable: false,
@@ -139,6 +149,7 @@ export function deriveKeysFromSeed(seed32: Uint8Array): AudrenKeys {
       viewPk,
       address,
     },
+    ['spendSk', 'spendSkBytes', 'nk', 'nkBytes', 'viewSk'],
     () => ({ address, spendSk: '[REDACTED]', nk: '[REDACTED]', viewSk: '[REDACTED]' }),
     'AudrenKeys',
   );
@@ -191,6 +202,7 @@ export function exportFullViewingKey(keys: AudrenKeys): FullViewingKey {
       viewSk: new Uint8Array(keys.viewSk),
       viewPk: new Uint8Array(keys.viewPk),
     },
+    ['nk', 'viewSk'],
     () => ({ address, nk: '[REDACTED]', viewSk: '[REDACTED]' }),
     'FullViewingKey',
   );
@@ -224,6 +236,7 @@ export function deriveDefiSessionKeypair(
       pubkey,
       pubkeyBase58,
     },
+    ['secretSeed'],
     () => ({ sessionIndex, pubkeyBase58, secretSeed: '[REDACTED]' }),
     'DefiSessionKeypair',
   );

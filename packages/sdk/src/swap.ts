@@ -117,12 +117,18 @@ export async function fetchAggregatorPrivateSwapRoute(
     }
     return undefined;
   };
+  const safeMaxAccounts =
+    typeof quoteParams.maxAccounts === 'number' &&
+    Number.isFinite(quoteParams.maxAccounts) &&
+    quoteParams.maxAccounts >= 1
+      ? Math.min(64, Math.trunc(quoteParams.maxAccounts))
+      : 28;
   const qs = new URLSearchParams({
     inputMint: quoteParams.inputMint,
     outputMint: quoteParams.outputMint,
     amount: quoteParams.amount,
     slippageBps: String(quoteParams.slippageBps),
-    maxAccounts: String(quoteParams.maxAccounts ?? 28),
+    maxAccounts: String(safeMaxAccounts),
     ...(quoteParams.onlyDirectRoutes ? { onlyDirectRoutes: 'true' } : {}),
     ...(excluded.length > 0 ? { excludeDexes: excluded.join(',') } : {}),
   });
@@ -130,9 +136,9 @@ export async function fetchAggregatorPrivateSwapRoute(
     signal: makeSignal(),
     redirect: 'manual',
   });
-  if (quoteRes.status >= 300 && quoteRes.status < 400) {
+  if (quoteRes.type === 'opaqueredirect' || (quoteRes.status >= 300 && quoteRes.status < 400)) {
     await quoteRes.body?.cancel?.().catch(() => {});
-    throw new Error(`Aggregator /quote returned unexpected HTTP ${quoteRes.status} redirect`);
+    throw new Error(`Aggregator /quote returned unexpected HTTP ${quoteRes.status || 302} redirect`);
   }
   if (!quoteRes.ok) {
     await quoteRes.body?.cancel?.().catch(() => {});
@@ -154,9 +160,11 @@ export async function fetchAggregatorPrivateSwapRoute(
       skipUserAccountsRpcCalls: true,
     }),
   });
-  if (swapRes.status >= 300 && swapRes.status < 400) {
+  if (swapRes.type === 'opaqueredirect' || (swapRes.status >= 300 && swapRes.status < 400)) {
     await swapRes.body?.cancel?.().catch(() => {});
-    throw new Error(`Aggregator /swap-instructions returned unexpected HTTP ${swapRes.status} redirect`);
+    throw new Error(
+      `Aggregator /swap-instructions returned unexpected HTTP ${swapRes.status || 302} redirect`,
+    );
   }
   if (!swapRes.ok) {
     await swapRes.body?.cancel?.().catch(() => {});

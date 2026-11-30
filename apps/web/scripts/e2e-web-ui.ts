@@ -1,6 +1,7 @@
 /**
- * Route availability, v1 copy hygiene, and WASM / Web Worker artifact verifier
- * for the Audren static export + Cloudflare Worker.
+ * Route availability, SEO/AI-agent discovery (llms.txt, JSON-LD, robots.txt, sitemap.xml),
+ * v1 copy hygiene, and WASM / Web Worker artifact verifier for the Audren static export +
+ * Cloudflare Worker.
  *
  * Usage:
  *   BASE_URL=http://127.0.0.1:3040 pnpm --dir apps/web e2e:ui
@@ -46,12 +47,40 @@ async function main() {
     if (!html.includes('Audren')) {
       throw new Error(`Route ${route} missing expected Audren title/copy`)
     }
+    if (!html.includes('application/ld+json')) {
+      throw new Error(`Route ${route} missing Schema.org JSON-LD`)
+    }
+    if (route === '/faq/' && !html.includes('"@type":"FAQPage"')) {
+      throw new Error('Route /faq/ missing FAQPage JSON-LD')
+    }
     for (const forbidden of FORBIDDEN_SNIPPETS) {
       if (html.includes(forbidden)) {
         throw new Error(`Route ${route} contains disallowed string: ${forbidden}`)
       }
     }
   }
+
+  for (const [docPath, mustInclude] of [
+    ['/llms.txt', 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3'],
+    ['/llms-full.txt', 'audren-gateway/v1'],
+    ['/robots.txt', 'Sitemap: https://audren.xyz/sitemap.xml'],
+    ['/sitemap.xml', 'https://audren.xyz/llms.txt'],
+  ] as const) {
+    const res = await fetch(`${BASE_URL}${docPath}`)
+    if (!res.ok) {
+      throw new Error(`Discovery artifact ${docPath} returned HTTP ${res.status}`)
+    }
+    const body = await res.text()
+    if (!body.includes(mustInclude)) {
+      throw new Error(`Discovery artifact ${docPath} missing expected marker: ${mustInclude}`)
+    }
+    for (const forbidden of FORBIDDEN_SNIPPETS) {
+      if (body.includes(forbidden)) {
+        throw new Error(`Discovery artifact ${docPath} contains disallowed string: ${forbidden}`)
+      }
+    }
+  }
+
   const wasmRes = await fetch(`${BASE_URL}/wasm/audren_circuits.wasm`)
   if (!wasmRes.ok) {
     throw new Error(`/wasm/audren_circuits.wasm returned HTTP ${wasmRes.status}`)
@@ -74,7 +103,7 @@ async function main() {
     throw new Error('Invalid or stale /wasm/prover-worker.js payload')
   }
   console.log(
-    `Audren v1.3.0 Web UI route, WASM (${wasmBytes.byteLength} B), & Web Worker check PASSED (${ROUTES.length} routes)`,
+    `Audren v1.3.0 Web UI route, SEO/llms.txt/JSON-LD, WASM (${wasmBytes.byteLength} B), & Web Worker check PASSED (${ROUTES.length} routes + 4 discovery endpoints)`,
   )
 }
 

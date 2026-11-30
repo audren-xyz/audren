@@ -115,7 +115,7 @@ export function computeToken2022NetAmount(
  * - Malformed length (`!== 82` and `< 166`), non-zero padding in `[82..165]`, non-Mint account
  *   type at offset `165`, truncated TLV value, or trailing partial TLV header (`1..3` bytes)
  * - `DefaultAccountState` (6) if truncated (`< 1` byte) or `Frozen` (`state === 2`)
- * - `NonTransferable` (9), `PermanentDelegate` (12), `ScaledUiAmount` (25), or `Pausable` (26)
+ * - `NonTransferable` (9), `InterestBearingConfig` (10), `PermanentDelegate` (12), `ScaledUiAmount` (25), or `Pausable` (26)
  * - `TransferHook` (14) if truncated (`< 64` bytes) or carrying any non-zero `authority` or `program_id`
  * - `TransferFeeConfig` (1) if truncated (`< 108` bytes), carrying a non-zero mutable
  *   `transfer_fee_config_authority` (`[0..32]`), or either older or newer fee > 500 bps (5%)

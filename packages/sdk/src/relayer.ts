@@ -451,12 +451,17 @@ export class AudrenRelayClient {
         redirect: 'manual',
         signal: controller.signal,
       });
-      if (res.status >= 300 && res.status < 400) {
+      if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
         await res.body?.cancel?.().catch(() => {});
-        throw new AudrenRelayError(`Relay returned unexpected HTTP ${res.status} redirect`, {
-          status: res.status,
-          code: 'UNEXPECTED_REDIRECT',
-        });
+        throw new AudrenRelayError(
+          res.type === 'opaqueredirect'
+            ? 'Relay returned unexpected opaque HTTP redirect'
+            : `Relay returned unexpected HTTP ${res.status} redirect`,
+          {
+            status: res.status || 302,
+            code: 'UNEXPECTED_REDIRECT',
+          },
+        );
       }
       text = await res.text();
     } finally {

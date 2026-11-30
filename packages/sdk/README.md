@@ -1,8 +1,8 @@
 # `@audren-xyz/sdk` — Audren TypeScript SDK
 
-Unified TypeScript ESM SDK for **Audren** (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`), published on npm under [`@audren-xyz/sdk`](https://www.npmjs.com/package/@audren-xyz/sdk), requiring **Node `>= 22`** (CI pins **`pnpm 10`**), and verified byte-for-byte against [`spec/test-vectors.json`](../../spec/test-vectors.json) and real sBPFv3 `audren.so` in LiteSVM CI.
+Unified TypeScript ESM SDK for **Audren** (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`), published on npm under [`@audren-xyz/sdk`](https://www.npmjs.com/package/@audren-xyz/sdk), requiring **Node `>= 22`** (CI pins **`pnpm 10`**), and verified byte-for-byte against [`spec/test-vectors.json`](https://github.com/audren-xyz/audren/blob/main/spec/test-vectors.json) and real sBPFv3 `audren.so` in LiteSVM CI.
 
-For maintainer, npm publishing, and WASM rebuild rules, see [`AGENTS.md`](AGENTS.md).
+For maintainer, npm publishing, and WASM rebuild rules, see [`packages/sdk/AGENTS.md`](https://github.com/audren-xyz/audren/blob/main/packages/sdk/AGENTS.md).
 
 ## Package Entrypoints (`package.json` `exports`)
 
@@ -32,7 +32,7 @@ pnpm add @audren-xyz/sdk
 # Check latest published version on npm
 npm view @audren-xyz/sdk version
 
-# Upgrade to the latest compatible release
+# Upgrade to the latest published version (inspect semver before crossing a major release)
 pnpm update @audren-xyz/sdk --latest
 # or: npm install @audren-xyz/sdk@latest
 ```
@@ -48,7 +48,7 @@ pnpm --dir audren/packages/sdk build
 pnpm add file:./audren/packages/sdk
 ```
 
-For full maintainer npm release & downstream lockfile upgrade instructions across `apps/web`, `apps/relay`, `audren-xyz/gateway`, and `audren-xyz/examples`, see [`AGENTS.md`](AGENTS.md#3-publishing--upgrading-audren-xyzsdk-on-npm).
+For full maintainer npm release & downstream lockfile upgrade instructions across `apps/web`, `apps/relay`, `audren-xyz/gateway`, and `audren-xyz/examples`, see [`packages/sdk/AGENTS.md`](https://github.com/audren-xyz/audren/blob/main/packages/sdk/AGENTS.md#3-publishing--upgrading-audren-xyzsdk-on-npm).
 
 ## Quick Example
 
@@ -95,12 +95,19 @@ const prover = await AudrenWasmProver.init();
 
 ## Plug-and-Play Multi-Aggregator Private Swaps (`AudrenSwapRouter`)
 
-`AudrenSwapRouter` abstracts Jupiter, DFlow, OKX (WebCrypto HMAC-SHA256), Titan, Bedrock, and custom adapters behind one uniform API for `ExecViaEscrow` (`Tag 6`), handling quote-time `escrow` PDA binding, ATA vs. owner-wallet fee accounts, wrapper-instruction stripping, PDA-CPI venue filtering, fail-closed `AUDREN_AUDITED_SWAP_ROUTERS` validation, and `'auto'` best-price racing:
+`AudrenSwapRouter` abstracts Jupiter, DFlow, OKX (WebCrypto HMAC-SHA256), Titan, Bedrock, and custom adapters behind one uniform server-side API for `ExecViaEscrow` (`Tag 6`), handling quote-time `escrow` PDA binding, ATA vs. owner-wallet fee accounts, wrapper-instruction stripping, PDA-CPI venue filtering, fail-closed `AUDREN_AUDITED_SWAP_ROUTERS` validation, and `'auto'` best-price racing. Pass any subset of provider credentials via `SwapRouterEnvLike` (`JUPITER_API_KEY`, `DFLOW_API_KEY`, `OKX_API_KEY` + `OKX_SECRET_KEY` + `OKX_PASSPHRASE`, `TITAN_API_KEY` / `TITAN_API_URL`, `BEDROCK_API_URL` + `BEDROCK_API_KEY` or `BEDROCK_SIGNING_KEY`), inspect active providers with `router.listProviders()`, and keep `excludeDexes` omitted (defaults to `JUPITER_CPI_EXCLUDED_DEXES`; passing `excludeDexes: []` disables PDA-CPI venue filtering):
 
 ```ts
 import { AudrenSwapRouter, WSOL_MINT } from '@audren-xyz/sdk';
 
-const router = AudrenSwapRouter.fromEnv(process.env); // Jupiter, DFlow, OKX, Titan, Bedrock
+// Server-side / backend only — keep aggregator API keys off browser clients
+const router = AudrenSwapRouter.fromEnv({
+  JUPITER_API_KEY: process.env.JUPITER_API_KEY,
+  DFLOW_API_KEY: process.env.DFLOW_API_KEY,
+  // Optional: OKX_API_KEY/OKX_SECRET_KEY/OKX_PASSPHRASE, TITAN_API_KEY, BEDROCK_API_URL/...
+});
+console.log(router.listProviders());
+
 const plan = await router.planPrivateSwap({
   poolId: 0,
   shardId: 0,
