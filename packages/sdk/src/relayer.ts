@@ -355,11 +355,13 @@ export class AudrenRelayError extends Error {
   }
 }
 
+const RELAY_CLIENT_INSPECT = Symbol.for('nodejs.util.inspect.custom');
+
 export class AudrenRelayClient {
   readonly baseUrl: string;
   readonly timeoutMs: number;
-  private readonly defaultHeaders: ReadonlyArray<readonly [string, string]>;
-  private readonly customFetch?: typeof globalThis.fetch;
+  #defaultHeaders: ReadonlyArray<readonly [string, string]>;
+  #customFetch?: typeof globalThis.fetch;
 
   constructor(
     baseUrl: string = AUDREN_DEFAULT_RELAY_URL,
@@ -367,7 +369,7 @@ export class AudrenRelayClient {
   ) {
     this.baseUrl = baseUrl.replace(/\/+$/, '');
     this.timeoutMs = options?.timeoutMs ?? AUDREN_DEFAULT_RELAY_TIMEOUT_MS;
-    this.customFetch = options?.fetch;
+    this.#customFetch = options?.fetch;
 
     const merged = new Headers();
     if (options?.headers) {
@@ -389,15 +391,29 @@ export class AudrenRelayClient {
     merged.forEach((value, key) => {
       pairs.push([key, value]);
     });
-    this.defaultHeaders = pairs;
+    this.#defaultHeaders = pairs;
+  }
+
+  toJSON(): Record<string, unknown> {
+    return {
+      baseUrl: this.baseUrl,
+      timeoutMs: this.timeoutMs,
+      hasAuthHeaders: this.#defaultHeaders.some(
+        ([k]) => k === 'authorization' || k === 'x-api-key',
+      ),
+    };
+  }
+
+  [RELAY_CLIENT_INSPECT](): string {
+    return `AudrenRelayClient ${JSON.stringify(this.toJSON())}`;
   }
 
   private buildHeaders(requestHeaders?: HeadersInit): Headers | undefined {
-    if (this.defaultHeaders.length === 0 && !requestHeaders) {
+    if (this.#defaultHeaders.length === 0 && !requestHeaders) {
       return undefined;
     }
     const headers = new Headers();
-    for (const [key, value] of this.defaultHeaders) {
+    for (const [key, value] of this.#defaultHeaders) {
       headers.set(key, value);
     }
     if (requestHeaders) {
@@ -424,7 +440,7 @@ export class AudrenRelayClient {
         init.signal.addEventListener('abort', onCallerAbort, { once: true });
       }
     }
-    const fetchFn = this.customFetch ?? globalThis.fetch;
+    const fetchFn = this.#customFetch ?? globalThis.fetch;
     const headers = this.buildHeaders(init?.headers);
     let res: Response;
     let text: string;

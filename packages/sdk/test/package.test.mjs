@@ -12426,12 +12426,34 @@ test('AudrenSwapRouter abstracts Jupiter, DFlow, OKX (HMAC-SHA256), Titan, Bedro
     () => createJupiterSwapAdapter({ apiUrl: 'https://api.jup.ag?' }).quote({ inputMint: WSOL_MINT, outputMint: USDC_MINT, amount: '1000', slippageBps: 50 }),
     /must not contain credentials, query, or hash/i,
   );
-  // AudrenRelayClient rejects 3xx redirects without following auth headers
+  // AudrenRelayClient rejects 3xx redirects without following auth headers AND redacts credentials on JSON/inspect
   const redirGw = new AudrenGatewayClient('https://gateway.example.com', {
-    apiKey: 'secret-key',
+    apiKey: 'secret-key-do-not-leak',
+    bearerToken: 'secret-jwt-do-not-leak',
     fetch: async () => new Response(null, { status: 302, headers: { location: 'https://evil.example' } }),
   });
   await assert.rejects(() => redirGw.getHealth(), /unexpected HTTP 302 redirect/i);
+  const serializedGw = JSON.stringify(redirGw);
+  assert.ok(!serializedGw.includes('secret-key-do-not-leak'), 'AudrenRelayClient toJSON leaked apiKey!');
+  assert.ok(!serializedGw.includes('secret-jwt-do-not-leak'), 'AudrenRelayClient toJSON leaked bearerToken!');
+  assert.equal(Object.keys(redirGw).includes('defaultHeaders'), false, 'defaultHeaders must be private');
+  const inspectFn = redirGw[Symbol.for('nodejs.util.inspect.custom')];
+  assert.equal(typeof inspectFn, 'function');
+  const inspectedGw = inspectFn.call(redirGw);
+  assert.ok(!inspectedGw.includes('secret-key-do-not-leak') && !inspectedGw.includes('secret-jwt-do-not-leak'));
+
+  // Bedrock 64-byte keypair with mismatched embedded public key is rejected
+  const mismatchedKeypair = new Uint8Array(64);
+  mismatchedKeypair.set(new Uint8Array(32).fill(0x22), 0);
+  mismatchedKeypair.set(new Uint8Array(32).fill(0xff), 32);
+  const badPubBedrock = createBedrockSwapAdapter({
+    apiUrl: 'https://order-os.example.com',
+    signingKey: Buffer.from(mismatchedKeypair).toString('base64'),
+  });
+  await assert.rejects(
+    () => badPubBedrock.quote({ inputMint: WSOL_MINT, outputMint: USDC_MINT, amount: '10000000', slippageBps: 50 }),
+    /embedded public key mismatch/i,
+  );
   // DFlow caps multi-hop splits via maxRouteLength=2 (unless onlyDirectRoutes=true)
   const dflowUrls = [];
   const dflowBoundsAdapter = createDFlowSwapAdapter({

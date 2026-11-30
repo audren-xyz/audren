@@ -136,14 +136,20 @@ function parseBedrockSeed32(raw: string): Uint8Array {
       throw new Error('Bedrock signing key is not valid base64 or hex')
     }
   }
-  const seed =
-    bytes.byteLength === 32
-      ? bytes
-      : bytes.byteLength === 64
-        ? bytes.subarray(0, 32)
-        : bytes.byteLength === 48 && ED25519_PKCS8_PREFIX.every((b, idx) => bytes[idx] === b)
-          ? bytes.subarray(16, 48)
-          : null
+  let seed: Uint8Array | null = null
+  if (bytes.byteLength === 32) {
+    seed = bytes
+  } else if (bytes.byteLength === 64) {
+    seed = bytes.subarray(0, 32)
+    const derivedPub = ed25519.getPublicKey(seed)
+    for (let i = 0; i < 32; i++) {
+      if (derivedPub[i] !== bytes[32 + i]) {
+        throw new Error('Bedrock 64-byte signing key embedded public key mismatch')
+      }
+    }
+  } else if (bytes.byteLength === 48 && ED25519_PKCS8_PREFIX.every((b, idx) => bytes[idx] === b)) {
+    seed = bytes.subarray(16, 48)
+  }
   if (!seed || seed.every((b) => b === 0)) {
     throw new Error('Invalid Bedrock Ed25519 signing key')
   }

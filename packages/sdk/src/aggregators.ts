@@ -484,6 +484,12 @@ function parseEd25519Seed32(raw: string): Uint8Array {
     seed = bytes;
   } else if (bytes.byteLength === 64) {
     seed = bytes.subarray(0, 32);
+    const derivedPub = ed25519.getPublicKey(seed);
+    for (let i = 0; i < 32; i++) {
+      if (derivedPub[i] !== bytes[32 + i]) {
+        throw new Error('Bedrock 64-byte signingKey embedded public key mismatch');
+      }
+    }
   } else if (
     bytes.byteLength === 48 &&
     ED25519_PKCS8_PREFIX.every((b, idx) => bytes[idx] === b)

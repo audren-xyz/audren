@@ -263,6 +263,7 @@ export function GatewaysExperience() {
             JWT_JWKS_URL: 'https://<your-idp>/.well-known/jwks.json',
             JWT_ISSUER: 'https://<your-idp>',
             JWT_AUDIENCE: sanitizedWorkerName,
+            JWT_ALLOWED_ALGS: 'EdDSA,ES256',
             ...(jwtKycClaim ? { JWT_REQUIRED_CLAIMS_JSON: JSON.stringify({ kyc_verified: true }) } : {}),
           }
         : {}),

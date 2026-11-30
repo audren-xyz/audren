@@ -74,9 +74,23 @@ import {
   tryDecryptAndVerifyMemo,
   verifySelectiveDisclosureProof,
 } from '../lib/audren-crypto'
+import { CompactWalletStore, base58Encode } from '@audren-xyz/sdk'
 import { AudrenWasmProver, dummyInputWitness, dummyOutputWitness } from '../lib/audren-prover'
 import { AUDREN, getPool0LookupTable } from '../lib/protocol'
 import { compileKitV0Transaction } from '../lib/solana-wallet'
+import {
+  decryptCompactStoreEnvelope,
+  decryptMintMetaEnvelope,
+  encryptCompactStoreEnvelope,
+  encryptMintMetaEnvelope,
+  exportEncryptedVaultBackup,
+  importEncryptedVaultBackup,
+  loadEncryptedCompactStore,
+  loadEncryptedMintMeta,
+  saveEncryptedCompactStore,
+  saveEncryptedMintMeta,
+  type PersistedMintMeta,
+} from '../lib/vault-storage'
 import webWorker, { verifySignedScreeningSnapshot } from '../worker/index'
 
 async function main() {
@@ -918,8 +932,362 @@ async function main() {
     globalThis.fetch = origSwapFetch
   }
 
+  // Verify Web Vault IndexedDB AES-256-GCM v2 `nkBytes` KDF, domain separation, tamper checks,
+  // and lossless transparent v1 (`viewSk`) -> v2 (`nkBytes`) auto-migration on read.
+  {
+    const storeV2 = new CompactWalletStore(0)
+    const v2Json = storeV2.toJSON()
+    const v2Raw = await encryptCompactStoreEnvelope(keys, 'mainnet', 0, v2Json)
+    const v2Parsed = JSON.parse(v2Raw) as { kdf?: string; iv: string; ct: string }
+    if (v2Parsed.kdf !== 'nk-v2') {
+      throw new Error(`Expected compact store v2 kdf="nk-v2", got ${String(v2Parsed.kdf)}`)
+    }
+
+    // 1. Decrypts cleanly with nkBytes alone (even with viewSk omitted!)
+    const decOk = await decryptCompactStoreEnvelope(
+      { spendPkBytes: keys.spendPkBytes, nkBytes: keys.nkBytes },
+      'mainnet',
+      0,
+      v2Raw,
+    )
+    if (decOk.migratedFromV1 || decOk.plainJson !== v2Json) {
+      throw new Error('v2 CompactWalletStore envelope round-trip failed')
+    }
+
+    // 2. Fails decryption when only viewSk is known (substituting viewSk for nkBytes)
+    let viewSkFailed = false
+    try {
+      await decryptCompactStoreEnvelope(
+        { spendPkBytes: keys.spendPkBytes, nkBytes: keys.viewSk, viewSk: keys.viewSk },
+        'mainnet',
+        0,
+        v2Raw,
+      )
+    } catch {
+      viewSkFailed = true
+    }
+    if (!viewSkFailed) {
+      throw new Error('v2 CompactWalletStore ciphertext MUST NOT decrypt with viewSk alone')
+    }
+
+    // 3. Domain separation: v2 store ciphertext MUST NOT decrypt as v2 mint-meta (and vice versa)
+    const sampleMeta: Record<string, PersistedMintMeta> = {
+      EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v: {
+        symbol: 'USDC',
+        name: 'USD Coin',
+        decimals: 6,
+        tokenProgram: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+      },
+    }
+    const v2MetaRaw = await encryptMintMetaEnvelope(keys, 'mainnet', 0, sampleMeta)
+    const v2MetaParsed = JSON.parse(v2MetaRaw) as { v: number; kdf?: string; iv: string; ct: string }
+    if (v2MetaParsed.v !== 2 || v2MetaParsed.kdf !== 'nk-v2') {
+      throw new Error(`Expected mint meta v2 envelope, got ${v2MetaRaw}`)
+    }
+    let crossDomainFailed = false
+    try {
+      await decryptMintMetaEnvelope(
+        keys,
+        'mainnet',
+        0,
+        JSON.stringify({ v: 2, kdf: 'nk-v2', iv: v2Parsed.iv, ct: v2Parsed.ct }),
+      )
+    } catch {
+      crossDomainFailed = true
+    }
+    if (!crossDomainFailed) {
+      throw new Error('CompactWalletStore v2 ciphertext MUST NOT decrypt under MintMeta v2 key')
+    }
+
+    // 4. Tampered AAD (spendPkBytes), tampered ciphertext, downgrade (stripped kdf), and unknown kdf fail closed
+    const wrongSpendPk = new Uint8Array(keys.spendPkBytes)
+    wrongSpendPk[0] ^= 0xff
+    const tamperedCtBytes = Buffer.from(v2Parsed.ct, 'base64')
+    tamperedCtBytes[0] ^= 0x01
+    const failCases: Array<{ label: string; run: () => Promise<unknown> }> = [
+      {
+        label: 'tampered AAD',
+        run: () =>
+          decryptCompactStoreEnvelope(
+            { spendPkBytes: wrongSpendPk, nkBytes: keys.nkBytes, viewSk: keys.viewSk },
+            'mainnet',
+            0,
+            v2Raw,
+          ),
+      },
+      {
+        label: 'tampered ciphertext',
+        run: () =>
+          decryptCompactStoreEnvelope(
+            keys,
+            'mainnet',
+            0,
+            JSON.stringify({ kdf: 'nk-v2', iv: v2Parsed.iv, ct: tamperedCtBytes.toString('base64') }),
+          ),
+      },
+      {
+        label: 'kdf downgrade strip',
+        run: () =>
+          decryptCompactStoreEnvelope(
+            keys,
+            'mainnet',
+            0,
+            JSON.stringify({ iv: v2Parsed.iv, ct: v2Parsed.ct }),
+          ),
+      },
+      {
+        label: 'unknown kdf version',
+        run: () =>
+          decryptCompactStoreEnvelope(
+            keys,
+            'mainnet',
+            0,
+            JSON.stringify({ kdf: 'nk-v99', iv: v2Parsed.iv, ct: v2Parsed.ct }),
+          ),
+      },
+      {
+        label: 'mint meta unknown version',
+        run: () =>
+          decryptMintMetaEnvelope(
+            keys,
+            'mainnet',
+            0,
+            JSON.stringify({ v: 3, iv: v2MetaParsed.iv, ct: v2MetaParsed.ct }),
+          ),
+      },
+      {
+        label: 'mint meta v2 stripped kdf',
+        run: () =>
+          decryptMintMetaEnvelope(
+            keys,
+            'mainnet',
+            0,
+            JSON.stringify({ v: 2, iv: v2MetaParsed.iv, ct: v2MetaParsed.ct }),
+          ),
+      },
+      {
+        label: 'mint meta v2 -> v1 downgrade',
+        run: () =>
+          decryptMintMetaEnvelope(
+            keys,
+            'mainnet',
+            0,
+            JSON.stringify({ v: 1, iv: v2MetaParsed.iv, ct: v2MetaParsed.ct }),
+          ),
+      },
+      {
+        label: 'reverse MintMeta v2 -> CompactStore v2 cross-domain',
+        run: () =>
+          decryptCompactStoreEnvelope(
+            keys,
+            'mainnet',
+            0,
+            JSON.stringify({ kdf: 'nk-v2', iv: v2MetaParsed.iv, ct: v2MetaParsed.ct }),
+          ),
+      },
+      {
+        label: 'non-12-byte IV on CompactStore',
+        run: () =>
+          decryptCompactStoreEnvelope(
+            keys,
+            'mainnet',
+            0,
+            JSON.stringify({ kdf: 'nk-v2', iv: Buffer.alloc(16, 1).toString('base64'), ct: v2Parsed.ct }),
+          ),
+      },
+    ]
+    for (const fc of failCases) {
+      let threw = false
+      try {
+        await fc.run()
+      } catch {
+        threw = true
+      }
+      if (!threw) throw new Error(`Vault storage check MUST fail closed on ${fc.label}`)
+    }
+
+    // 4b. Vault backup export/import rejects bad seed length, bad IV/salt length, null backup, and bad cluster
+    const validBackup = await exportEncryptedVaultBackup({
+      seed: new Uint8Array(32).fill(9),
+      audrenAddress: keys.address,
+      cluster: 'mainnet',
+      passphrase: 'strong-passphrase-123',
+      birthdaySlot: 1234n,
+    })
+    const restoredBackup = await importEncryptedVaultBackup(validBackup, 'strong-passphrase-123')
+    if (restoredBackup.cluster !== 'mainnet' || restoredBackup.birthdaySlot !== 1234n || restoredBackup.seed.byteLength !== 32) {
+      throw new Error('Valid vault backup round-trip failed')
+    }
+    const backupFailCases: Array<{ label: string; run: () => Promise<unknown> }> = [
+      {
+        label: 'export invalid seed length',
+        run: () =>
+          exportEncryptedVaultBackup({
+            seed: new Uint8Array(16),
+            audrenAddress: keys.address,
+            cluster: 'mainnet',
+            passphrase: 'strong-passphrase-123',
+          }),
+      },
+      {
+        label: 'import null backup',
+        run: () => importEncryptedVaultBackup(null as never, 'strong-passphrase-123'),
+      },
+      {
+        label: 'import non-12-byte IV',
+        run: () =>
+          importEncryptedVaultBackup(
+            { ...validBackup, ivB64: Buffer.alloc(16, 2).toString('base64') },
+            'strong-passphrase-123',
+          ),
+      },
+      {
+        label: 'import non-16-byte salt',
+        run: () =>
+          importEncryptedVaultBackup(
+            { ...validBackup, saltB64: Buffer.alloc(8, 2).toString('base64') },
+            'strong-passphrase-123',
+          ),
+      },
+      {
+        label: 'import invalid cluster',
+        run: () =>
+          importEncryptedVaultBackup(
+            { ...validBackup, cluster: 'testnet' as 'mainnet' },
+            'strong-passphrase-123',
+          ),
+      },
+    ]
+    for (const bfc of backupFailCases) {
+      let threw = false
+      try {
+        await bfc.run()
+      } catch {
+        threw = true
+      }
+      if (!threw) throw new Error(`Vault backup check MUST fail closed on ${bfc.label}`)
+    }
+
+    // 5. Lossless transparent migration: real legacy v1 (`viewSk`) envelopes in storage auto-upgrade to v2 (`nkBytes`)
+    const enc = new TextEncoder()
+    const v1Info = enc.encode('audren/v1/compact-store-key:mainnet:0')
+    const v1Pre = new Uint8Array(keys.viewSk.byteLength + v1Info.byteLength)
+    v1Pre.set(keys.viewSk, 0)
+    v1Pre.set(v1Info, keys.viewSk.byteLength)
+    const v1Digest = new Uint8Array(await crypto.subtle.digest('SHA-256', v1Pre))
+    const v1AesKey = await crypto.subtle.importKey('raw', v1Digest, 'AES-GCM', false, ['encrypt'])
+    const v1Aad = new Uint8Array(keys.spendPkBytes)
+    const v1Iv1 = crypto.getRandomValues(new Uint8Array(12))
+    const v1StoreCt = new Uint8Array(
+      await crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv: v1Iv1, additionalData: v1Aad },
+        v1AesKey,
+        enc.encode(v2Json),
+      ),
+    )
+    const legacyStorePayload = JSON.stringify({
+      iv: Buffer.from(v1Iv1).toString('base64'),
+      ct: Buffer.from(v1StoreCt).toString('base64'),
+    })
+    const v1Iv2 = crypto.getRandomValues(new Uint8Array(12))
+    const v1MetaCt = new Uint8Array(
+      await crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv: v1Iv2, additionalData: v1Aad },
+        v1AesKey,
+        enc.encode(JSON.stringify(sampleMeta)),
+      ),
+    )
+    const legacyMetaPayload = JSON.stringify({
+      v: 1,
+      iv: Buffer.from(v1Iv2).toString('base64'),
+      ct: Buffer.from(v1MetaCt).toString('base64'),
+    })
+
+    const memStorage = new Map<string, string>()
+    const origWindow = (globalThis as { window?: unknown }).window
+    ;(globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (k: string) => memStorage.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          memStorage.set(k, v)
+        },
+        removeItem: (k: string) => {
+          memStorage.delete(k)
+        },
+      },
+    }
+    try {
+      const legStoreKey = `audren_store:mainnet:0:local:${base58Encode(keys.spendPkBytes)}`
+      const hashPre = enc.encode(`audren/v1/store-key:mainnet:0:local:${base58Encode(keys.spendPkBytes)}`)
+      const hashHex = Buffer.from(await crypto.subtle.digest('SHA-256', hashPre)).toString('hex')
+      const hashedKey = `audren_store_v2:mainnet:0:${hashHex}`
+      const metaKey = `${hashedKey}:mints`
+
+      memStorage.set(legStoreKey, legacyStorePayload)
+      memStorage.set(metaKey, legacyMetaPayload)
+
+      const loadedStore = await loadEncryptedCompactStore(keys, 'mainnet', 0, 'local')
+      if (!loadedStore || loadedStore.toJSON() !== v2Json) {
+        throw new Error('Legacy v1 CompactWalletStore transparent migration failed')
+      }
+      if (memStorage.has(legStoreKey)) {
+        throw new Error('Legacy unhashed store key should be removed after transparent migration')
+      }
+      const upgradedStoreRaw = memStorage.get(hashedKey)
+      if (!upgradedStoreRaw) throw new Error('Expected upgraded v2 compact store under hashedKey')
+      const upgradedStoreEnv = JSON.parse(upgradedStoreRaw) as { kdf?: string; iv: string }
+      if (upgradedStoreEnv.kdf !== 'nk-v2' || upgradedStoreEnv.iv === Buffer.from(v1Iv1).toString('base64')) {
+        throw new Error('CompactWalletStore MUST transparently re-encrypt with nk-v2 and fresh IV')
+      }
+
+      const loadedMeta = await loadEncryptedMintMeta(keys, 'mainnet', 0, 'local')
+      if (loadedMeta.EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v?.symbol !== 'USDC') {
+        throw new Error('Legacy v1 PersistedMintMeta transparent migration failed')
+      }
+      const upgradedMetaRaw = memStorage.get(metaKey)
+      if (!upgradedMetaRaw) throw new Error('Expected upgraded v2 mint meta under metaKey')
+      const upgradedMetaEnv = JSON.parse(upgradedMetaRaw) as { v?: number; kdf?: string; iv: string }
+      if (
+        upgradedMetaEnv.v !== 2 ||
+        upgradedMetaEnv.kdf !== 'nk-v2' ||
+        upgradedMetaEnv.iv === Buffer.from(v1Iv2).toString('base64')
+      ) {
+        throw new Error('PersistedMintMeta MUST transparently re-encrypt with v=2/nk-v2 and fresh IV')
+      }
+
+      // Direct v2 save -> load roundtrip works without viewSk
+      await saveEncryptedCompactStore({ spendPkBytes: keys.spendPkBytes, nkBytes: keys.nkBytes }, 'mainnet', 0, loadedStore, 'local')
+      await saveEncryptedMintMeta({ spendPkBytes: keys.spendPkBytes, nkBytes: keys.nkBytes }, 'mainnet', 0, sampleMeta, 'local')
+      const reloadNoView = await loadEncryptedCompactStore({ spendPkBytes: keys.spendPkBytes, nkBytes: keys.nkBytes }, 'mainnet', 0, 'local')
+      const reloadMetaNoView = await loadEncryptedMintMeta({ spendPkBytes: keys.spendPkBytes, nkBytes: keys.nkBytes }, 'mainnet', 0, 'local')
+      if (!reloadNoView || reloadMetaNoView.EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v?.decimals !== 6) {
+        throw new Error('v2 save/load without viewSk failed')
+      }
+
+      // Partial migration write failure preserves legacy key & still returns decrypted store
+      memStorage.clear()
+      memStorage.set(legStoreKey, legacyStorePayload)
+      ;(globalThis as { window?: { localStorage: { setItem: (k: string, v: string) => void } } }).window!.localStorage.setItem = () => {
+        throw new Error('QuotaExceededError')
+      }
+      const loadedOnQuotaFail = await loadEncryptedCompactStore(keys, 'mainnet', 0, 'local')
+      if (!loadedOnQuotaFail || loadedOnQuotaFail.toJSON() !== v2Json) {
+        throw new Error('Partial migration write failure should still return decrypted store')
+      }
+      if (!memStorage.has(legStoreKey)) {
+        throw new Error('Partial migration write failure MUST preserve legacy key intact')
+      }
+    } finally {
+      if (origWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window
+      } else {
+        ;(globalThis as { window?: unknown }).window = origWindow
+      }
+    }
+  }
+
   console.log(
-    `Audren v1.3.0 full crypto + GlobalRootHistory + Bech32m + Pool #0 ALT (${v0Wire.byteLength} B v0) + Worker CSRF/headers/OpenPage23/Layer1-Screening/5-Aggregator-Router + WASM prover audit PASSED (192 B Groth16 in ${ms} ms)`,
+    `Audren v1.3.0 full crypto + GlobalRootHistory + Bech32m + Pool #0 ALT (${v0Wire.byteLength} B v0) + Worker CSRF/headers/OpenPage23/Layer1-Screening/5-Aggregator-Router + VaultStorage-nkV2 + WASM prover audit PASSED (192 B Groth16 in ${ms} ms)`,
   )
 }
 

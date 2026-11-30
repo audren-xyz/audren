@@ -1056,6 +1056,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
   const [pubSolLamports, setPubSolLamports] = useState<bigint>(0n)
   const [pubTokens, setPubTokens] = useState<PublicTokenBalance[]>([])
   const [tokenMeta, setTokenMeta] = useState<Record<string, TokenMetaEntry>>(INITIAL_TOKEN_META)
+  const [mintMetaHydratedScope, setMintMetaHydratedScope] = useState<string | null>(null)
   const tokenMetaRef = useRef<Record<string, TokenMetaEntry>>(INITIAL_TOKEN_META)
 
   const [tab, setTab] = useState<VaultTab>('deposit')
@@ -1460,8 +1461,12 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
   )
 
   // Persist learned non-well-known mint metadata encrypted in IndexedDB under this vault's key.
+  // Gated on `mintMetaHydratedScope` so stale `tokenMeta` from a previous cluster/vault can never
+  // overwrite the target vault/cluster's IndexedDB cache before `loadEncryptedMintMeta` completes.
   useEffect(() => {
     if (!keys) return
+    const currentScope = `${keys.address}:${cluster}:${walletScope}`
+    if (mintMetaHydratedScope !== currentScope) return
     const toPersist: Record<string, PersistedMintMeta> = {}
     for (const [mint, entry] of Object.entries(tokenMeta)) {
       if (WELL_KNOWN_TOKENS[mint] || !entry.decimalsKnown) continue
@@ -1474,7 +1479,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     }
     if (Object.keys(toPersist).length === 0) return
     void saveEncryptedMintMeta(keys, cluster, 0, toPersist, walletScope).catch(() => {})
-  }, [keys, cluster, walletScope, tokenMeta])
+  }, [keys, cluster, walletScope, tokenMeta, mintMetaHydratedScope])
 
   const handleResolveMintDecimals = async (mintStr: string) => {
     if (resolvingMintDecimals) return
@@ -1558,6 +1563,9 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     setSeedBytes(null)
     setUnlockSource(null)
     setStore(null)
+    setMintMetaHydratedScope(null)
+    setTokenMeta(INITIAL_TOKEN_META)
+    tokenMetaRef.current = INITIAL_TOKEN_META
     setBirthdayByCluster({ devnet: 0n, mainnet: 0n })
     setEphemeralBackedUp(false)
     setEphemeralSeedRevealed(false)
@@ -1952,6 +1960,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
             return changed ? next : prev
           })
         }
+        setMintMetaHydratedScope(`${activeKeys.address}:${targetCluster}:${scope}`)
 
         const fvk = exportFullViewingKey(activeKeys)
         const fetcher = createWorkerBatchFetcher(targetCluster)
@@ -2025,6 +2034,9 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     setPoolInfo(null)
     setCluster(nextCluster)
     setStore(null)
+    setMintMetaHydratedScope(null)
+    setTokenMeta(INITIAL_TOKEN_META)
+    tokenMetaRef.current = INITIAL_TOKEN_META
     setUnspentNotes([])
     setManualNoteKey('')
     setComplianceNoteKey('')
@@ -2177,11 +2189,20 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       setQuotingMaxSwap(false)
       setVerifyingReceipt(false)
       setBackupStatus(null)
+      setMintMetaHydratedScope(null)
+      setTokenMeta(INITIAL_TOKEN_META)
+      tokenMetaRef.current = INITIAL_TOKEN_META
       const derived = deriveKeysFromSeed(seed)
       if (seedBytesRef.current && seedBytesRef.current !== seed) {
         seedBytesRef.current.fill(0)
       }
+      if (keysRef.current && keysRef.current !== derived) {
+        keysRef.current.spendSkBytes.fill(0)
+        keysRef.current.nkBytes.fill(0)
+        keysRef.current.viewSk.fill(0)
+      }
       seedBytesRef.current = seed
+      keysRef.current = derived
       unlockSourceRef.current = source
       setSeedBytes(seed)
       setKeys(derived)
@@ -2261,6 +2282,8 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     const targetCluster = cluster
     setBusy(true)
     setErrorMsg(null)
+    let freshSeed: Uint8Array | null = null
+    let transferredToVault = false
     try {
       // Capture current cluster slot as birthdaySlot so brand-new ephemeral vaults skip old closed pages
       let capturedBirthday = poolInfo?.currentSlot ?? 0n
@@ -2277,7 +2300,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         }
       }
       if (clusterRef.current !== targetCluster) return
-      const freshSeed = crypto.getRandomValues(new Uint8Array(32))
+      freshSeed = crypto.getRandomValues(new Uint8Array(32))
       setBirthdayByCluster({
         devnet: targetCluster === 'devnet' ? capturedBirthday : 0n,
         mainnet: targetCluster === 'mainnet' ? capturedBirthday : 0n,
@@ -2286,6 +2309,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         birthdaySlot: capturedBirthday,
         resetStore: true,
       })
+      transferredToVault = unlockedEpoch !== null
       if (unlockedEpoch === null) return
       setStatusMsg(
         capturedBirthday > 0n
@@ -2297,6 +2321,9 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         setErrorMsg(err instanceof Error ? err.message : String(err))
       }
     } finally {
+      if (!transferredToVault) {
+        freshSeed?.fill(0)
+      }
       setBusy(false)
     }
   }
@@ -7192,9 +7219,12 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     setBusy(true)
     setBackupStatus(null)
     setErrorMsg(null)
+    let restoredSeed: Uint8Array | null = null
+    let transferredToVault = false
     try {
       const parsed = JSON.parse(await file.text()) as AudrenEncryptedBackupFile
       const restored = await importEncryptedVaultBackup(parsed, backupPassphrase)
+      restoredSeed = restored.seed
       const overrideTrimmed = restoreBirthdayInput.trim()
       let effectiveBirthday = restored.birthdaySlot
       if (overrideTrimmed.length > 0) {
@@ -7215,6 +7245,9 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       setSyncing(false)
       resetTransientActionState()
       setStore(null)
+      setMintMetaHydratedScope(null)
+      setTokenMeta(INITIAL_TOKEN_META)
+      tokenMetaRef.current = INITIAL_TOKEN_META
       setUnspentNotes([])
       setSelectedMintStr(WSOL_MINT)
       setManualNoteKey('')
@@ -7260,6 +7293,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         birthdaySlot: effectiveBirthday,
         resetStore: true,
       })
+      transferredToVault = unlockedEpoch !== null
       if (unlockedEpoch === null) return
       setBackupPassphrase('')
       setRestoreBirthdayInput('')
@@ -7271,6 +7305,9 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       setBackupStatus(msg)
       setErrorMsg(msg)
     } finally {
+      if (!transferredToVault) {
+        restoredSeed?.fill(0)
+      }
       setBusy(false)
     }
   }
@@ -9101,6 +9138,9 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                             return
                           }
                           setStore(null)
+                          setMintMetaHydratedScope(null)
+                          setTokenMeta(INITIAL_TOKEN_META)
+                          tokenMetaRef.current = INITIAL_TOKEN_META
                           setUnspentNotes([])
                           setSyncError(null)
                           setBackupStatus('Cleared local cache; rescanning from birthday slot...')
@@ -9135,6 +9175,9 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                         return
                       }
                       setStore(null)
+                      setMintMetaHydratedScope(null)
+                      setTokenMeta(INITIAL_TOKEN_META)
+                      tokenMetaRef.current = INITIAL_TOKEN_META
                       setUnspentNotes([])
                       setSyncError(null)
                       void syncVault(keys, targetCluster, null, walletScope, {

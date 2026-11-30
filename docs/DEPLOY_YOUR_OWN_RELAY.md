@@ -66,7 +66,8 @@ Choose your operator policy in `wrangler.jsonc` (or gitignored `wrangler.prod.js
   - `hybrid` — Self-paying on-chain fees with optional bounded onboarding (`ALLOW_PUBLIC_ONBOARDING_SUBSIDY`) and micro-transaction (`ALLOW_MICRO_SUBSIDY`) sponsorship.
 - **4 Built-In Opt-In Middlewares (`cloudflare/src/hooks/`):**
   - `geo.ts` — `BLOCKED_COUNTRIES`, `BLOCKED_US_STATES`, `BLOCK_TOR_EXIT`, `GEO_FAIL_CLOSED`.
-  - `auth.ts` — `AUTH_MODE` (`none | apikey | jwt | either`), `API_KEYS_JSON`, `JWT_JWKS_URL`, `JWT_ISSUER`, `JWT_AUDIENCE`, `JWT_REQUIRED_CLAIMS_JSON`.
+  - `auth.ts` — `AUTH_MODE` (`none | apikey | jwt | either`), `API_KEYS_JSON`, `JWT_JWKS_URL`, `JWT_ISSUER`, `JWT_AUDIENCE`, `JWT_REQUIRED_CLAIMS_JSON`, `JWT_ALLOWED_ALGS`.
+    - **JWT algorithm hardening:** `auth.ts` unconditionally rejects `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `HS256`, and `none`, and allows only `EdDSA`, `ES256`, and `RS256`. Configure your IdP to sign tokens with **`EdDSA`** or **`ES256`** and pin `JWT_ALLOWED_ALGS="EdDSA,ES256"` so the gateway rejects all six RFC 7518 RSA JWS algorithms (`RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`) even if your IdP publishes RSA keys in its JWKS — or prefer SHA-256 hashed `API_KEYS_JSON` (`AUTH_MODE=apikey`) to eliminate asymmetric JWT verification entirely.
   - `screen.ts` — Ed25519-verified Layer 1 address screening (`audren-gateway-screen-v1`) over post-simulation decoded SPL/Token-2022 `owner`, `delegate`, and `closeAuthority` pubkeys (returns opaque `403 POLICY_DENIED`, fails closed `503 SCREENING_UNAVAILABLE` on missing/stale snapshots). Publish signed OFAC + multi-feed snapshots with `tools/screening-publisher/`.
   - `audit.ts` — Zero-PII async R2 / webhook archival (`onAfterSubmit` in `ctx.waitUntil()`, zero IP or nullifier fields).
 - **5 Drop-In Operator Recipes (`cloudflare/src/hooks/examples/`):**
