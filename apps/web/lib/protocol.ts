@@ -166,11 +166,11 @@ export const AUDREN = {
   releaseTag: 'v1.4.0',
   // The release actually running on Mainnet (the build verifiedCommit / executableHash / elfSha256 describe).
   // It can trail `version` while a newer source release awaits its deploy ceremony.
-  deployedReleaseTag: 'v1.3.0',
-  deployedReleaseUrl: 'https://github.com/audren-xyz/audren/releases/tag/v1.3.0',
+  deployedReleaseTag: 'v1.4.0',
+  deployedReleaseUrl: 'https://github.com/audren-xyz/audren/releases/tag/v1.4.0',
   // Holds both the program upgrade authority and the Pool #0 authority (a single key, not a multisig).
   operatorAuthority: '3WzAUVNX5tm9gJWS2Y2Vg3wMnAtTm23fFX2jHaYy67bV',
-  verifiedCommit: '385d032129d90483e4394d7a1f2d5cae012b9d4a',
+  verifiedCommit: '53ee689665bcf6e62d9fbff4e27f1819b22fa0cb',
   vkProvenance:
     'Hermez Perpetual Powers of Tau (54 contributions + beacon) + Audren BGM17 Phase-2 Ceremony (2 contributions · drand #34194203 · Solana slot 472705896 · pre-audit)',
   circuitConstraints: 17_861,
@@ -188,10 +188,10 @@ export const AUDREN = {
   idlPda: '5QoLwK1C3NpUXjsHEV14RsQE65MaaiT9WxGvoTyxBPsn',
   securityPda: 'GU7K3e7p8zUHoKQuQ1fidi9atxQc3UN1e3Q1Xomzs2Lj',
   otterVerifyPda: 'FUQpuou8R4iDA5iMVTZiCB6X8uMdWdhSXxgo85Viv4Qt',
-  elfBytes: 158_056,
-  sourceElfBytes: 158_056,
-  elfSha256: 'b529626e54571b5c244fd85b20db73ff15795c4bdc40329e5721a84e5f672996',
-  executableHash: '661bfc0d7582349f8bdd67cc6cf8cde72840322032e3183df819c701c642b100',
+  elfBytes: 159_024,
+  sourceElfBytes: 159_024,
+  elfSha256: '0e1522207b688905111bd0eabdf2f5ac630baf4f4919998b4fa3a40c57e76fcb',
+  executableHash: '2194bbf1b09c60686a44694bda0d7c0b7512c7a15afbe422d3b99dd4035b0087',
   pkCompressedBytes: 3_927_280,
   pkCompressedSha256: '2b22603e466c79b6710e01898dc8b458b09a3ee905b25db996f0c59e76187ee4',
   securityEmail: 'security@audren.xyz',
@@ -209,8 +209,8 @@ export const AUDREN = {
   mainnetRelayer: 'H2JcTKgrP5Hqj7v2hTuz5u6Tt1VB8yrznotT62hhp3vY',
   devnetRelayer: 'G3tGgntjaDAcamZX2Jcgn616PrjArKYdGXv5C13MzMP',
   mainnet: {
-    slot: '474,171,894',
-    deployTx: 'Rs8FmnsumQqg1RJbHXuscrKyKxr78SpuaenW3EjKFNu2pCkbXyQTzBD1mFn9Dm74ZN9M3K2m8DaJuL8JCVxLmfN',
+    slot: '475,916,829',
+    deployTx: '3XwjoDTeUqqXUa7cGjfQQoX86EwpkcupZtSExEwwjtWe94mAdTzBZWTxkUm1koc9aHKTWw2aD5xxg4XoJ7hRCLcr',
     initPoolTx: '5PXHvSPRzMhXYHzidnoafHe6VVR5GN3ATXBT5Vxw7fovfnzvYnqEPiW1qgRRYXZkwr9L2QT7t1o1qDGKUhv4BJKt',
     initRootHistoryTx: '3JLHJn1Bb6CraQeSRKx7x92d2vZAC7qf23Mb39o7k4WLUXDNxu9LB9sgjy6G6UGGxQy1o3n5yYt7yh4XMadXemGE',
     depositTx: '2sxVUPJL4V5EUeXg66jV7Spg4ASMwLE5TCS3Mzyzt37sHuiTFn41B1EwfMevMy9EFVNhgWeeMbdDjYzPTuvnSWPY',
@@ -234,8 +234,8 @@ export const AUDREN = {
     },
   },
   devnet: {
-    slot: '526,529,051',
-    deployTx: '35bKb21GDGDC9JwWjXTj4ZngqzoPeHXsuR7Vwu4m9zUTbY1sGqJpcgF7oroa4i7bns5fj66nfQ49WqDLBiCSedxG',
+    slot: '528,083,349',
+    deployTx: '5X8mD9yA1ayz2WEQZb2QHRV7Ak7gsAk9ZWoPRpVsLeG7x3rQ3BiDtJhZSFKHxBq3j7BWFwc8Ww19FrrpXNKGUF2f',
     initRootHistoryTx: '4omckSRcLCfjoW3WXr9sfDwvdcxsVAPtzpXgPQJDfqdnn1bnCMTNeJfwNJmeUfzfeCVn6CwSngidwczPa686Dwzz',
     transferTx: '3JN8JSiaSdkGkanL8Zv9pmVvpCRNHTjVCuCJTjRsJhXLZMjks6TzPLcKBsy6vumNjQVry1vjoNZZpAq6uStzTYyw',
     withdrawTx: '3f9sdXe5GvTkXJAJ9bbZ4pJM4NsxnNQnxDZxsXmztCS9qxh76SmTGiCP9Q81SifCy9i759sTpqCZgcNgXbvWTtFu',

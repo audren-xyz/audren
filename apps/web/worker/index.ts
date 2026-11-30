@@ -65,6 +65,7 @@ import {
   deriveSubrootPdaSync,
   deriveSubtreePdaSync,
   deriveVaultAuthPdaSync,
+  discoverIntermediateEscrowAtas,
   encryptNoteMemo,
   frFromBeBytesStrict,
   frToBeBytes,
@@ -2352,76 +2353,6 @@ async function handleJupiterQuote(request: Request, env: Env): Promise<Response>
   return handleSwapQuote(request, env, 'jupiter')
 }
 
-const COMMON_INTERMEDIATE_BRIDGE_MINTS = [
-  WSOL_MINT,
-  'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', // USDC
-  'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB', // USDT
-]
-
-function discoverIntermediateEscrowAtasFallback(params: {
-  escrowPubkey: string
-  inputMint: string
-  outputMint: string
-  swapInstruction: { accounts: Array<{ pubkey: string; isWritable: boolean }> }
-  quoteResponse?: Record<string, unknown>
-}): Array<{ ata: string; owner: string; mint: string; tokenProgram: string }> {
-  const writablePubkeys = new Set<string>()
-  for (const acc of params.swapInstruction.accounts) {
-    if (acc.isWritable) writablePubkeys.add(acc.pubkey)
-  }
-  if (writablePubkeys.size === 0) return []
-
-  const candidateMints = new Set<string>(COMMON_INTERMEDIATE_BRIDGE_MINTS)
-  const addMint = (val: unknown) => {
-    if (typeof val === 'string' && isValidPubkeyStr(val)) candidateMints.add(val)
-  }
-  const walk = (node: unknown, depth: number) => {
-    if (depth > 5 || !node || typeof node !== 'object') return
-    if (Array.isArray(node)) {
-      for (const item of node) walk(item, depth + 1)
-      return
-    }
-    const rec = node as Record<string, unknown>
-    addMint(rec.inputMint)
-    addMint(rec.outputMint)
-    addMint(rec.inMint)
-    addMint(rec.outMint)
-    addMint(rec.fromTokenAddress)
-    addMint(rec.toTokenAddress)
-    addMint(rec.tokenContractAddress)
-    if (rec.swapInfo) walk(rec.swapInfo, depth + 1)
-    if (rec.routePlan) walk(rec.routePlan, depth + 1)
-    if (rec.route) walk(rec.route, depth + 1)
-    if (rec.steps) walk(rec.steps, depth + 1)
-    if (rec.legs) walk(rec.legs, depth + 1)
-    if (rec.dexRouterList) walk(rec.dexRouterList, depth + 1)
-    if (rec.subRouterList) walk(rec.subRouterList, depth + 1)
-    if (rec.fromToken) walk(rec.fromToken, depth + 1)
-    if (rec.toToken) walk(rec.toToken, depth + 1)
-  }
-  walk(params.quoteResponse, 0)
-  candidateMints.delete(params.inputMint)
-  candidateMints.delete(params.outputMint)
-
-  const found: Array<{ ata: string; owner: string; mint: string; tokenProgram: string }> = []
-  const seen = new Set<string>()
-  for (const mint of candidateMints) {
-    for (const tokenProgram of [CLASSIC_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID]) {
-      let ata: string
-      try {
-        ata = deriveAssociatedTokenAddressSync(params.escrowPubkey, mint, tokenProgram).address
-      } catch {
-        continue
-      }
-      if (writablePubkeys.has(ata) && !seen.has(ata)) {
-        seen.add(ata)
-        found.push({ ata, owner: params.escrowPubkey, mint, tokenProgram })
-      }
-    }
-  }
-  return found
-}
-
 async function handleSwapInstructions(
   request: Request,
   env: Env,
@@ -2530,20 +2461,10 @@ async function handleSwapInstructions(
     { label: 'escrowInAta', ata: escrowInAta, owner: escrowPda, mint: body.inputMint, tokenProgram: tpIn },
     { label: 'escrowOutAta', ata: escrowOutAta, owner: escrowPda, mint: body.outputMint, tokenProgram: tpOut },
   ]
-  const sdkIntermediateAtas = (
-    built as {
-      intermediateEscrowAtas?: Array<{
-        ata: string
-        owner: string
-        mint: string
-        tokenProgram: string
-      }>
-    }
-  ).intermediateEscrowAtas
   const intermediateAtas =
-    Array.isArray(sdkIntermediateAtas) && sdkIntermediateAtas.length > 0
-      ? sdkIntermediateAtas
-      : discoverIntermediateEscrowAtasFallback({
+    Array.isArray(built.intermediateEscrowAtas) && built.intermediateEscrowAtas.length > 0
+      ? built.intermediateEscrowAtas
+      : discoverIntermediateEscrowAtas({
           escrowPubkey: escrowPda,
           inputMint: body.inputMint,
           outputMint: body.outputMint,

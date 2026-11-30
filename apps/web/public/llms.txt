@@ -1,6 +1,6 @@
 # Audren
 
-> Open-source (Apache-2.0), permissionless, zero-crank Multi-Asset Shielded Pool (MASP) protocol on Solana (`v1.3.0`, `PROTOCOL_VERSION = 1`). Shields native SOL (as WSOL), classic SPL, and transferable Token-2022 assets inside one shared 4-ary Depth-20 Merkle pool (`4^20` = 1.099T note capacity) with local client-side BN254 Groth16 proofs (`192 B`, `17,861` R1CS, `3.93 MB` proving key), instant inline `GlobalRootHistory` spendability, zero mandatory indexers or Foresters, zero protocol fees, pause-immune 100% full exits, single-transaction DeFi composability via `ExecViaEscrow` (Tag 6), optional non-opinionated `audren-gateway/v1` fee-payers, and built-in Mode 1 selective receipts & Mode 2 viewing keys.
+> Open-source (Apache-2.0), permissionless, zero-crank Multi-Asset Shielded Pool (MASP) protocol on Solana (`v1.4.0`, `PROTOCOL_VERSION = 1`). Shields native SOL (as WSOL), classic SPL, and transferable Token-2022 assets inside one shared 4-ary Depth-20 Merkle pool (`4^20` = 1.099T note capacity) with local client-side BN254 Groth16 proofs (`192 B`, `17,861` R1CS, `3.93 MB` proving key), instant inline `GlobalRootHistory` spendability, zero mandatory indexers or Foresters, zero protocol fees, pause-immune 100% full exits, single-transaction DeFi composability via `ExecViaEscrow` (Tag 6), optional non-opinionated `audren-gateway/v1` fee-payers, and built-in Mode 1 selective receipts & Mode 2 viewing keys.
 
 For the complete single-fetch engineering & integration handbook (protocol selection matrix, verified PDAs and hashes, 9 instruction wire tags, 4 strict-TypeScript-verified turnkey recipes for Deposit, Sync/Prove/Transact, Auditor Mode 1 receipts, and 5-aggregator `AudrenSwapRouter`, 4-language quickstart parity, Gateway deployment runbook, and honest security/privacy disclosures), read:
 - [Complete AI Agent & Engineering Reference](https://audren.xyz/llms-full.txt): Single-file technical handbook whose key API symbols, canonical addresses, hashes, vault storage domains, and Gateway config keys are checked in CI (`idl/verify-idl.py`).
@@ -34,7 +34,7 @@ For the complete single-fetch engineering & integration handbook (protocol selec
 - Program Metadata IDL PDA: `5QoLwK1C3NpUXjsHEV14RsQE65MaaiT9WxGvoTyxBPsn`
 - Program Metadata Security PDA: `GU7K3e7p8zUHoKQuQ1fidi9atxQc3UN1e3Q1Xomzs2Lj`
 - OtterSec Verified Build PDA: `FUQpuou8R4iDA5iMVTZiCB6X8uMdWdhSXxgo85Viv4Qt` (`https://verify.osec.io/status/AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`)
-- Mainnet Deployed ELF (`v1.3.0`, 158,056 B): SHA-256 `b529626e54571b5c244fd85b20db73ff15795c4bdc40329e5721a84e5f672996`, `solana-verify` hash `661bfc0d7582349f8bdd67cc6cf8cde72840322032e3183df819c701c642b100`, verified commit `385d032129d90483e4394d7a1f2d5cae012b9d4a`
+- Mainnet Deployed ELF (`v1.4.0`, 159,024 B): SHA-256 `0e1522207b688905111bd0eabdf2f5ac630baf4f4919998b4fa3a40c57e76fcb`, `solana-verify` hash `2194bbf1b09c60686a44694bda0d7c0b7512c7a15afbe422d3b99dd4035b0087`, verified commit `53ee689665bcf6e62d9fbff4e27f1819b22fa0cb`
 - Mainnet Reference Gateways (optional, replaceable): `https://gateway.audren.xyz` (standalone single-cluster `audren-gateway/v1`), `https://relay.audren.xyz` (hosted multi-cluster endpoint, current `AUDREN_DEFAULT_RELAY_URL`)
 - Devnet Reference Gateway (optional, replaceable): `https://devnet-relay.audren.xyz`
 

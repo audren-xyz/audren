@@ -103,6 +103,7 @@ import {
   recommendedDepositCuLimit,
   recommendedTransactCuLimit,
   reconstructWitnessesForNotes,
+  selectInputNotes,
   syncCompactStoreWithRpc,
   toBase64,
   toHex,
@@ -656,10 +657,6 @@ function popcount3(mask: number): number {
   return ((mask & 1) !== 0 ? 1 : 0) + ((mask & 2) !== 0 ? 1 : 0) + ((mask & 4) !== 0 ? 1 : 0)
 }
 
-function sameNote(a: OwnedNote, b: OwnedNote): boolean {
-  return a.laneId === b.laneId && a.leafIndex === b.leafIndex
-}
-
 function noteKey(n: OwnedNote): string {
   return `${n.laneId}:${n.leafIndex.toString()}`
 }
@@ -695,92 +692,11 @@ function selectInputNotesForMint(
     stableLaneCounts?: readonly bigint[] | null
   },
 ): OwnedNote[] | null {
-  if (sameMintNotes.length === 0) return null
-  const cmpAsc = (a: OwnedNote, b: OwnedNote) => {
-    if (a.amount !== b.amount) return a.amount < b.amount ? -1 : 1
-    if (a.leafIndex !== b.leafIndex) return a.leafIndex < b.leafIndex ? -1 : 1
-    return a.laneId - b.laneId
-  }
-  const cmpDesc = (a: OwnedNote, b: OwnedNote) => {
-    if (a.amount !== b.amount) return a.amount > b.amount ? -1 : 1
-    if (a.leafIndex !== b.leafIndex) return a.leafIndex < b.leafIndex ? -1 : 1
-    return a.laneId - b.laneId
-  }
-  const asc = [...sameMintNotes].sort(cmpAsc)
-  const desc = [...sameMintNotes].sort(cmpDesc)
-  const settledAsc = asc.filter((n) => isNoteEpochSettled(n, options.stableLaneCounts))
-  const settledDesc = desc.filter((n) => isNoteEpochSettled(n, options.stableLaneCounts))
-  const preferred =
-    options.preferredNote && sameMintNotes.some((n) => sameNote(n, options.preferredNote!))
-      ? options.preferredNote
-      : null
-
-  if (sameMintNotes.length === 1) {
-    const only = asc[0]!
-    return requiredAmount <= 0n || only.amount >= requiredAmount ? [only] : null
-  }
-
-  if (options.economyMode) {
-    if (preferred && (requiredAmount <= 0n || preferred.amount >= requiredAmount)) {
-      return [preferred]
-    }
-    if (requiredAmount <= 0n) return [settledDesc[0] ?? desc[0]!]
-    const smallestSettledCovering = settledAsc.find((n) => n.amount >= requiredAmount)
-    if (smallestSettledCovering) return [smallestSettledCovering]
-    const smallestCovering = asc.find((n) => n.amount >= requiredAmount)
-    if (smallestCovering) return [smallestCovering]
-    if (preferred) {
-      const deficit = requiredAmount - preferred.amount
-      const settledPartner = settledAsc.find((n) => !sameNote(n, preferred) && n.amount >= deficit)
-      if (settledPartner) return [preferred, settledPartner]
-      const partner = asc.find((n) => !sameNote(n, preferred) && n.amount >= deficit)
-      if (partner) return [preferred, partner]
-    }
-    if (settledDesc.length >= 2 && settledDesc[0]!.amount + settledDesc[1]!.amount >= requiredAmount) {
-      return [settledDesc[0]!, settledDesc[1]!]
-    }
-    if (desc[0]!.amount + desc[1]!.amount >= requiredAmount) {
-      return [desc[0]!, desc[1]!]
-    }
-    return null
-  }
-
-  // Default privacy mode: prefer epoch-settled notes so spends stay in `ROOT_RING_EPOCH`
-  // whenever possible, and pair 2 epoch-settled notes for free consolidation.
-  const primary =
-    preferred ??
-    (requiredAmount > 0n
-      ? settledAsc.find((n) => n.amount >= requiredAmount) ??
-        asc.find((n) => n.amount >= requiredAmount) ??
-        settledDesc[0] ??
-        desc[0]!
-      : settledDesc[0] ?? desc[0]!)
-  const primarySettled = isNoteEpochSettled(primary, options.stableLaneCounts)
-  const othersAsc = asc.filter((n) => !sameNote(n, primary))
-  const settledOthersAsc = settledAsc.filter((n) => !sameNote(n, primary))
-
-  if (requiredAmount <= 0n || primary.amount >= requiredAmount) {
-    if (settledOthersAsc.length > 0) {
-      return [primary, settledOthersAsc[0]!]
-    }
-    // Avoid downgrading an epoch-settled primary note into `ROOT_RING_SLOT` purely to sweep a
-    // brand-new unsettled note; if `primary` itself is already unsettled, pairing is fine.
-    return primarySettled ? [primary] : [primary, othersAsc[0]!]
-  }
-
-  const deficit = requiredAmount - primary.amount
-  const bestSettledPartner = settledOthersAsc.find((n) => n.amount >= deficit)
-  if (bestSettledPartner) return [primary, bestSettledPartner]
-  const bestPartner = othersAsc.find((n) => n.amount >= deficit)
-  if (bestPartner) return [primary, bestPartner]
-
-  if (settledDesc.length >= 2 && settledDesc[0]!.amount + settledDesc[1]!.amount >= requiredAmount) {
-    return [settledDesc[0]!, settledDesc[1]!]
-  }
-  if (desc[0]!.amount + desc[1]!.amount >= requiredAmount) {
-    return [desc[0]!, desc[1]!]
-  }
-  return null
+  return selectInputNotes(sameMintNotes, requiredAmount, {
+    strategy: options.economyMode ? 'economy' : 'privacy_consolidate',
+    preferredNote: options.preferredNote ?? null,
+    stableLaneCounts: options.stableLaneCounts ?? null,
+  })
 }
 
 function createZeroDummyOutput(

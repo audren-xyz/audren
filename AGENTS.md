@@ -1,6 +1,6 @@
 # Audren — Master Repository Agent & Operations Handbook
 
-Standalone open-source repository for the **Audren** zero-crank Solana shielded protocol (`v1.3.0`, `PROTOCOL_VERSION = 1`), BN254 Groth16 circuit & WASM prover, published IDLs, four Apache-2.0 SDKs (Rust, TypeScript, Swift, Kotlin), Web App, and bundled multi-cluster relayer (the canonical standalone Gateway v1 reference lives in [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)).
+Standalone open-source repository for the **Audren** zero-crank Solana shielded protocol (`v1.4.0`, `PROTOCOL_VERSION = 1`), BN254 Groth16 circuit & WASM prover, published IDLs, four Apache-2.0 SDKs (Rust, TypeScript, Swift, Kotlin), Web App, and bundled multi-cluster relayer (the canonical standalone Gateway v1 reference lives in [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)).
 
 Use this handbook first for any investigation, bug fix, dependency update, documentation change, or production deployment, then consult the subsystem guide for the area you are touching:
 
@@ -23,7 +23,7 @@ Use this handbook first for any investigation, bug fix, dependency update, docum
 
 Never modify these files unless executing an explicit, planned on-chain protocol upgrade or new Groth16 Phase-2 ceremony adoption:
 
-- **`program/src/**` & `program/Cargo.toml` (plus `crates/audren-core` wire inputs & `program/Cargo.lock`)** — Frozen deployed `v1.3.0` sBPFv3 binary (`158,056 B`, ELF SHA-256 `b529626e54571b5c244fd85b20db73ff15795c4bdc40329e5721a84e5f672996`, `solana-verify` hash `661bfc0d7582349f8bdd67cc6cf8cde72840322032e3183df819c701c642b100`, OtterSec verified commit `385d032129d90483e4394d7a1f2d5cae012b9d4a`).
+- **`program/src/**` & `program/Cargo.toml` (plus `crates/audren-core` wire inputs & `program/Cargo.lock`)** — Frozen deployed `v1.4.0` sBPFv3 binary (`159,024 B`, ELF SHA-256 `0e1522207b688905111bd0eabdf2f5ac630baf4f4919998b4fa3a40c57e76fcb`, `solana-verify` hash `2194bbf1b09c60686a44694bda0d7c0b7512c7a15afbe422d3b99dd4035b0087`, OtterSec verified commit `53ee689665bcf6e62d9fbff4e27f1819b22fa0cb`).
 - **`crates/audren-circuits/params/audren_joinsplit.pk`** (and its byte-identical mirrors at `packages/sdk/wasm/audren_joinsplit.pk` and `apps/web/public/wasm/audren_joinsplit.pk`) — Frozen BGM17 Phase-2 proving key (`3,927,280 B`, SHA-256 `2b22603e466c79b6710e01898dc8b458b09a3ee905b25db996f0c59e76187ee4`).
 - **`program/src/vk_generated.rs` & `ceremony/transcript.json`** — Frozen release assets (note: `ceremony/README.md` documents the erratum explaining why the frozen transcript header says `71+` while verified Hermez Phase 1 has `54` contributions + beacon). **Critical footgun:** `ceremony/transcript.json` pins `vk_generated_rs_sha256` (`a93911a19ea782bf276f8325e9e97f21fd4004372919bf3ca2a38a9851e668e8`), enforced by both `ceremony verify` and `idl/verify-idl.py`. Writing over `program/src/vk_generated.rs` via `gen_vk` (without `--dump-ts-poseidon`) or `ceremony export --out-vk program/src/vk_generated.rs` rewrites comment headers and immediately breaks both verifiers. Never overwrite `vk_generated.rs` unless running a full ceremony replacement.
 
