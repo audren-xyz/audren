@@ -14,7 +14,7 @@ use std::{collections::BTreeSet, sync::OnceLock};
 
 use audren_circuits::{
     note::{compute_note_commitment, derive_asset_id, derive_stealth_owner},
-    poseidon::{fr_from_be_bytes_strict, fr_to_be_bytes},
+    poseidon::{fr_from_be_bytes_strict, fr_to_be_bytes, poseidon2, poseidon3, poseidon4},
 };
 use audren_client::{
     instructions::{
@@ -24,15 +24,15 @@ use audren_client::{
         recommended_cu_limit_exec_via_escrow_with_bumps as rust_recommended_cu_limit_exec_via_escrow_with_bumps,
         recommended_cu_limit_open_page_with_bumps as rust_recommended_cu_limit_open_page_with_bumps,
         recommended_cu_limit_transact_with_bumps as rust_recommended_cu_limit_transact_with_bumps,
-        try_build_deposit, try_build_exec_via_escrow, try_build_init_lane, try_build_init_pool,
+        try_build_deposit, try_build_exec_via_escrow_v2, try_build_init_lane, try_build_init_pool,
         try_build_init_root_history, try_build_open_page, try_build_transact,
-        try_compute_exec_ctx_hash_with_writable, try_compute_transact_ctx_hash,
-        AudrenAccountMeta, AudrenInstruction, ExecCtxWritableAccounts, UpdatePoolAction,
+        try_compute_exec_ctx_hash_v2, try_compute_transact_ctx_hash, AudrenAccountMeta,
+        AudrenInstruction, ExecCtxWritableAccounts, ExecViaEscrowOptions, UpdatePoolAction,
     },
     keys::{
         check_memo_view_tag as rust_check_view_tag,
         encrypt_note_memo_with_payment_id as rust_encrypt_memo_with_pid,
-        prepare_dynamic_swap_memo as rust_prepare_dyn_memo,
+        prepare_dynamic_note_memo as rust_prepare_dyn_memo,
         try_decrypt_and_verify_memo_entry as rust_decrypt_memo, AudrenAddress, AudrenKeys,
         FullViewingKey, SelectiveDisclosureProof,
     },
@@ -47,13 +47,21 @@ use audren_client::{
         derive_vault_auth_pda as rust_derive_vault_auth_pda,
     },
     prover::AudrenProver,
-    router::{DEFAULT_RELAY_URL, JUPITER_CPI_EXCLUDED_DEXES},
+    router::{
+        compute_exec_router_input_amount as rust_compute_exec_router_input_amount,
+        derive_extra_account_meta_list_pda as rust_derive_extra_account_meta_list_pda,
+        inspect_token2022_unsafe_self_pay as rust_inspect_token2022_unsafe_self_pay,
+        parse_token2022_transfer_hook as rust_parse_token2022_transfer_hook,
+        DEFAULT_DEVNET_RELAY_URL, DEFAULT_RELAY_URL, JUPITER_CPI_EXCLUDED_DEXES,
+    },
     scanner::{
         decode_global_root_history_boxed, decode_lane_header, decode_pool_state,
         validate_global_root_history,
     },
     store::{
-        plan_multi_note_spend as rust_plan_multi_note_spend, CompactWalletStore,
+        plan_consolidation_pairs as rust_plan_consolidation_pairs,
+        plan_multi_note_spend_with_fee as rust_plan_multi_note_spend_with_fee,
+        select_input_notes as rust_select_input_notes, CompactWalletStore,
         NoteSelectionStrategy as RustNoteSelectionStrategy, SpendPlan as RustSpendPlan,
     },
     ClientError,
@@ -292,7 +300,7 @@ pub struct FfiPageRolloverPlan {
     pub next_nf_seq: Option<u64>,
 }
 
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, uniffi::Record)]
 pub struct FfiEncryptedMemo {
     pub tweak: Vec<u8>,
     pub blinding: Vec<u8>,
@@ -301,7 +309,19 @@ pub struct FfiEncryptedMemo {
     pub memo_106: Vec<u8>,
 }
 
-#[derive(Clone, Debug, uniffi::Record)]
+impl std::fmt::Debug for FfiEncryptedMemo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FfiEncryptedMemo")
+            .field("tweak", &"<redacted>")
+            .field("blinding", &"<redacted>")
+            .field("stealth_owner", &self.stealth_owner)
+            .field("commitment", &self.commitment)
+            .field("memo_106_len", &self.memo_106.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, uniffi::Record)]
 pub struct FfiDynamicMemoPrep {
     pub tweak: Vec<u8>,
     pub blinding: Vec<u8>,
@@ -309,7 +329,18 @@ pub struct FfiDynamicMemoPrep {
     pub dyn_mask_72: Vec<u8>,
 }
 
-#[derive(Clone, Debug, uniffi::Record)]
+impl std::fmt::Debug for FfiDynamicMemoPrep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FfiDynamicMemoPrep")
+            .field("tweak", &"<redacted>")
+            .field("blinding", &"<redacted>")
+            .field("dyn_head_34_len", &self.dyn_head_34.len())
+            .field("dyn_mask_72", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Clone, uniffi::Record)]
 pub struct FfiDecryptedMemo {
     pub tweak: Vec<u8>,
     pub blinding: Vec<u8>,
@@ -319,6 +350,20 @@ pub struct FfiDecryptedMemo {
     pub memo_flags: u8,
     pub payment_id: Vec<u8>,
     pub is_dynamic: bool,
+}
+
+impl std::fmt::Debug for FfiDecryptedMemo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FfiDecryptedMemo")
+            .field("tweak", &"<redacted>")
+            .field("blinding", &"<redacted>")
+            .field("amount", &self.amount)
+            .field("mint", &self.mint)
+            .field("memo_version", &self.memo_version)
+            .field("memo_flags", &self.memo_flags)
+            .field("is_dynamic", &self.is_dynamic)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -455,6 +500,11 @@ pub fn default_relay_url() -> String {
 }
 
 #[uniffi::export]
+pub fn default_devnet_relay_url() -> String {
+    DEFAULT_DEVNET_RELAY_URL.to_string()
+}
+
+#[uniffi::export]
 pub fn jupiter_cpi_excluded_dexes() -> Vec<String> {
     JUPITER_CPI_EXCLUDED_DEXES
         .iter()
@@ -493,6 +543,22 @@ pub fn export_full_viewing_key(seed: Vec<u8>) -> Result<FfiFullViewingKey, Audre
 }
 
 #[uniffi::export]
+pub fn export_subaccount_full_viewing_key(
+    seed: Vec<u8>,
+    account_index: u32,
+) -> Result<FfiFullViewingKey, AudrenFfiError> {
+    let seed = Zeroizing::new(seed);
+    let s = Zeroizing::new(to_arr::<32>(&seed, "seed")?);
+    let fvk = FvkGuard(AudrenKeys::from_seed_subaccount(&s, account_index).full_viewing_key());
+    Ok(FfiFullViewingKey {
+        spend_pk: fvk.0.spend_pk.to_vec(),
+        nk: fvk.0.nk.to_vec(),
+        view_sk: fvk.0.view_sk.to_vec(),
+        view_pk: fvk.0.view_pk.to_vec(),
+    })
+}
+
+#[uniffi::export]
 pub fn derive_defi_session_keypair(
     seed: Vec<u8>,
     session_index: u32,
@@ -508,9 +574,48 @@ pub fn derive_defi_session_keypair(
 }
 
 #[uniffi::export]
+pub fn encode_audren_address(
+    spend_pk: Vec<u8>,
+    view_pk: Vec<u8>,
+) -> Result<String, AudrenFfiError> {
+    let spk = to_arr::<32>(&spend_pk, "spend_pk")?;
+    let vpk = to_arr::<32>(&view_pk, "view_pk")?;
+    if fr_from_be_bytes_strict(&spk).is_none() {
+        return Err(ClientError::InvalidFieldElement.into());
+    }
+    Ok(AudrenAddress {
+        spend_pk: spk,
+        view_pk: vpk,
+    }
+    .encode()?)
+}
+
+#[uniffi::export]
 pub fn decode_audren_address(encoded: String) -> Result<Vec<Vec<u8>>, AudrenFfiError> {
     let addr = AudrenAddress::decode(&encoded)?;
     Ok(vec![addr.spend_pk.to_vec(), addr.view_pk.to_vec()])
+}
+
+#[uniffi::export]
+pub fn poseidon_hash(inputs: Vec<Vec<u8>>) -> Result<Vec<u8>, AudrenFfiError> {
+    if !(2..=4).contains(&inputs.len()) {
+        return Err(AudrenFfiError::InvalidInput {
+            reason: format!("poseidon_hash supports 2..=4 field elements, got {}", inputs.len()),
+        });
+    }
+    let mut frs = Vec::with_capacity(inputs.len());
+    for (i, item) in inputs.iter().enumerate() {
+        let arr = to_arr::<32>(item, &format!("inputs[{i}]"))?;
+        let fr = fr_from_be_bytes_strict(&arr).ok_or(ClientError::InvalidFieldElement)?;
+        frs.push(fr);
+    }
+    let out = match frs.len() {
+        2 => poseidon2(frs[0], frs[1]),
+        3 => poseidon3(frs[0], frs[1], frs[2]),
+        4 => poseidon4(frs[0], frs[1], frs[2], frs[3]),
+        _ => unreachable!(),
+    };
+    Ok(fr_to_be_bytes(&out).to_vec())
 }
 
 #[uniffi::export]
@@ -808,7 +913,7 @@ pub fn encrypt_note_memo(
 }
 
 #[uniffi::export]
-pub fn prepare_dynamic_swap_memo(
+pub fn prepare_dynamic_note_memo(
     recipient_view_pk: Vec<u8>,
     eph_secret: Vec<u8>,
 ) -> Result<FfiDynamicMemoPrep, AudrenFfiError> {
@@ -822,6 +927,14 @@ pub fn prepare_dynamic_swap_memo(
         dyn_head_34: head.to_vec(),
         dyn_mask_72: mask.to_vec(),
     })
+}
+
+#[uniffi::export]
+pub fn prepare_dynamic_swap_memo(
+    recipient_view_pk: Vec<u8>,
+    eph_secret: Vec<u8>,
+) -> Result<FfiDynamicMemoPrep, AudrenFfiError> {
+    prepare_dynamic_note_memo(recipient_view_pk, eph_secret)
 }
 
 #[uniffi::export]
@@ -982,7 +1095,7 @@ pub fn compute_transact_ctx_hash_ffi(
     Ok(fr_to_be_bytes(&h).to_vec())
 }
 
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, uniffi::Record)]
 pub struct FfiExecCtxHashParams {
     pub program_id: String,
     pub pool_id: u32,
@@ -1016,6 +1129,43 @@ pub struct FfiExecCtxHashParams {
     pub vault_in_ata: Option<String>,
     #[uniffi(default = None)]
     pub vault_out_ata: Option<String>,
+    #[uniffi(default = false)]
+    pub refund_leftover: bool,
+    #[uniffi(default = false)]
+    pub zero_output: bool,
+    #[uniffi(default = false)]
+    pub native_sol_in: bool,
+    #[uniffi(default = false)]
+    pub native_sol_out: bool,
+    #[uniffi(default = false)]
+    pub separate_hook_accounts: bool,
+    #[uniffi(default = [])]
+    pub hook_accounts: Vec<FfiAccountMeta>,
+}
+
+impl std::fmt::Debug for FfiExecCtxHashParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FfiExecCtxHashParams")
+            .field("program_id", &self.program_id)
+            .field("pool_id", &self.pool_id)
+            .field("vk_id", &self.vk_id)
+            .field("out_lane_id", &self.out_lane_id)
+            .field("escrow_shard", &self.escrow_shard)
+            .field("change_mask", &self.change_mask)
+            .field("fee_on_output", &self.fee_on_output)
+            .field("amount_in", &self.amount_in)
+            .field("relayer_fee_amount", &self.relayer_fee_amount)
+            .field("min_amount_out", &self.min_amount_out)
+            .field("router_prog", &self.router_prog)
+            .field("out_blinding", &"<REDACTED>")
+            .field("dyn_mask_72", &"<REDACTED>")
+            .field("refund_leftover", &self.refund_leftover)
+            .field("zero_output", &self.zero_output)
+            .field("native_sol_in", &self.native_sol_in)
+            .field("native_sol_out", &self.native_sol_out)
+            .field("separate_hook_accounts", &self.separate_hook_accounts)
+            .finish()
+    }
 }
 
 #[uniffi::export]
@@ -1030,11 +1180,27 @@ pub fn compute_exec_ctx_hash_ffi(
         .map(|s| parse_addr(s, "relayer_fee_recipient"))
         .transpose()?;
     let raccs = to_audren_metas(&params.router_accounts)?;
-    let extra_writable: Vec<Address> = params
+    let hook_accs = to_audren_metas(&params.hook_accounts)?;
+    if !params.separate_hook_accounts && !hook_accs.is_empty() {
+        return Err(AudrenFfiError::InvalidInput {
+            reason: "hook_accounts requires separate_hook_accounts = true".to_string(),
+        });
+    }
+    if hook_accs.len() > 64 {
+        return Err(AudrenFfiError::InvalidInput {
+            reason: format!("hook_accounts length exceeds 64 (got {})", hook_accs.len()),
+        });
+    }
+    let mut extra_writable: Vec<Address> = params
         .extra_writable_pubkeys
         .iter()
         .map(|s| parse_addr(s, "extra_writable_pubkeys"))
         .collect::<Result<_, _>>()?;
+    for ha in &hook_accs {
+        if ha.is_writable {
+            extra_writable.push(Address::new_from_array(ha.pubkey));
+        }
+    }
     let writable_ctx = ExecCtxWritableAccounts {
         payer: params
             .payer
@@ -1062,14 +1228,22 @@ pub fn compute_exec_ctx_hash_ffi(
             .map(|s| parse_addr(s, "vault_out_ata"))
             .transpose()?,
     };
-    let h = try_compute_exec_ctx_hash_with_writable(
+    let options = ExecViaEscrowOptions {
+        fee_on_output: params.fee_on_output,
+        refund_leftover: params.refund_leftover,
+        zero_output: params.zero_output,
+        native_sol_in: params.native_sol_in,
+        native_sol_out: params.native_sol_out,
+        separate_hook_accounts: params.separate_hook_accounts,
+    };
+    let h = try_compute_exec_ctx_hash_v2(
         &pid,
         params.pool_id,
         params.vk_id,
         params.out_lane_id,
         params.escrow_shard,
         params.change_mask,
-        params.fee_on_output,
+        options,
         &to_arr::<32>(&params.asset_in, "asset_in")?,
         params.amount_in,
         params.relayer_fee_amount,
@@ -1182,7 +1356,7 @@ pub fn build_open_page_ix(
     )?))
 }
 
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, uniffi::Record)]
 pub struct FfiDepositParams {
     pub program_id: String,
     pub depositor: String,
@@ -1204,6 +1378,22 @@ pub struct FfiDepositParams {
     pub blinding: Vec<u8>,
     pub memo_106: Vec<u8>,
     pub transfer_hook_accounts: Vec<FfiAccountMeta>,
+}
+
+impl std::fmt::Debug for FfiDepositParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FfiDepositParams")
+            .field("program_id", &self.program_id)
+            .field("depositor", &self.depositor)
+            .field("pool_id", &self.pool_id)
+            .field("mint", &self.mint)
+            .field("lane_id", &self.lane_id)
+            .field("native_sol", &self.native_sol)
+            .field("fee_from_amount", &self.fee_from_amount)
+            .field("amount", &self.amount)
+            .field("blinding", &"<REDACTED>")
+            .finish()
+    }
 }
 
 #[uniffi::export]
@@ -1285,8 +1475,10 @@ pub struct FfiTransactParams {
     pub cm2: Vec<u8>,
     pub public_amount_out: u64,
     pub relayer_fee_amount: u64,
-    pub recipient: String,
-    pub relayer_fee_recipient: String,
+    #[uniffi(default = None)]
+    pub recipient: Option<String>,
+    #[uniffi(default = None)]
+    pub relayer_fee_recipient: Option<String>,
     pub memos_bytes: Vec<u8>,
     pub transfer_hook_accounts: Vec<FfiAccountMeta>,
 }
@@ -1309,6 +1501,24 @@ pub fn build_transact_ix(params: FfiTransactParams) -> Result<FfiInstruction, Au
                 reason: "public_mint, public_vault_ata, and public_token_prog must either all be Some or all be None".to_string(),
             });
         }
+    };
+    let recipient_addr = match params.recipient.as_deref() {
+        Some(s) if !s.is_empty() => parse_addr(s, "recipient")?,
+        _ if params.public_amount_out > 0 => {
+            return Err(AudrenFfiError::InvalidInput {
+                reason: "recipient is required when public_amount_out > 0".to_string(),
+            });
+        }
+        _ => Address::new_from_array(audren_core::SYSTEM_PROGRAM_ID),
+    };
+    let fee_recipient_addr = match params.relayer_fee_recipient.as_deref() {
+        Some(s) if !s.is_empty() => parse_addr(s, "relayer_fee_recipient")?,
+        _ if params.relayer_fee_amount > 0 => {
+            return Err(AudrenFfiError::InvalidInput {
+                reason: "relayer_fee_recipient is required when relayer_fee_amount > 0".to_string(),
+            });
+        }
+        _ => Address::new_from_array(audren_core::SYSTEM_PROGRAM_ID),
     };
     let hooks = to_audren_metas(&params.transfer_hook_accounts)?;
     Ok(from_audren_ix(try_build_transact(
@@ -1336,14 +1546,14 @@ pub fn build_transact_ix(params: FfiTransactParams) -> Result<FfiInstruction, Au
         &to_arr::<32>(&params.cm2, "cm2")?,
         params.public_amount_out,
         params.relayer_fee_amount,
-        parse_addr(&params.recipient, "recipient")?,
-        parse_addr(&params.relayer_fee_recipient, "relayer_fee_recipient")?,
+        recipient_addr,
+        fee_recipient_addr,
         &params.memos_bytes,
         &hooks,
     )?))
 }
 
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, uniffi::Record)]
 pub struct FfiExecViaEscrowParams {
     pub program_id: String,
     pub payer: String,
@@ -1383,6 +1593,43 @@ pub struct FfiExecViaEscrowParams {
     pub router_accounts: Vec<FfiAccountMeta>,
     pub extra_writable_pubkeys: Vec<String>,
     pub change_memos: Vec<u8>,
+    #[uniffi(default = false)]
+    pub refund_leftover: bool,
+    #[uniffi(default = false)]
+    pub zero_output: bool,
+    #[uniffi(default = false)]
+    pub native_sol_in: bool,
+    #[uniffi(default = false)]
+    pub native_sol_out: bool,
+    #[uniffi(default = false)]
+    pub separate_hook_accounts: bool,
+    #[uniffi(default = [])]
+    pub hook_accounts: Vec<FfiAccountMeta>,
+}
+
+impl std::fmt::Debug for FfiExecViaEscrowParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FfiExecViaEscrowParams")
+            .field("program_id", &self.program_id)
+            .field("payer", &self.payer)
+            .field("pool_id", &self.pool_id)
+            .field("out_lane_id", &self.out_lane_id)
+            .field("escrow_shard", &self.escrow_shard)
+            .field("change_mask", &self.change_mask)
+            .field("fee_on_output", &self.fee_on_output)
+            .field("amount_in", &self.amount_in)
+            .field("min_amount_out", &self.min_amount_out)
+            .field("relayer_fee_amount", &self.relayer_fee_amount)
+            .field("router_prog", &self.router_prog)
+            .field("out_blinding", &"<REDACTED>")
+            .field("dyn_mask_72", &"<REDACTED>")
+            .field("refund_leftover", &self.refund_leftover)
+            .field("zero_output", &self.zero_output)
+            .field("native_sol_in", &self.native_sol_in)
+            .field("native_sol_out", &self.native_sol_out)
+            .field("separate_hook_accounts", &self.separate_hook_accounts)
+            .finish()
+    }
 }
 
 #[uniffi::export]
@@ -1413,7 +1660,16 @@ pub fn build_exec_via_escrow_ix(
         .iter()
         .map(|s| parse_addr(s, "extra_writable_pubkeys"))
         .collect::<Result<_, _>>()?;
-    Ok(from_audren_ix(try_build_exec_via_escrow(
+    let hook_accs = to_audren_metas(&params.hook_accounts)?;
+    let options = ExecViaEscrowOptions {
+        fee_on_output: params.fee_on_output,
+        refund_leftover: params.refund_leftover,
+        zero_output: params.zero_output,
+        native_sol_in: params.native_sol_in,
+        native_sol_out: params.native_sol_out,
+        separate_hook_accounts: params.separate_hook_accounts,
+    };
+    Ok(from_audren_ix(try_build_exec_via_escrow_v2(
         parse_addr(&params.program_id, "program_id")?,
         parse_addr(&params.payer, "payer")?,
         params.pool_id,
@@ -1427,7 +1683,7 @@ pub fn build_exec_via_escrow_ix(
         params.out_nf_seq,
         params.escrow_shard,
         params.change_mask,
-        params.fee_on_output,
+        options,
         parse_leg(params.in_leg, "in_leg")?,
         parse_leg(params.out_leg, "out_leg")?,
         params.relayer_fee_amount,
@@ -1448,6 +1704,7 @@ pub fn build_exec_via_escrow_ix(
         parse_addr(&params.router_prog, "router_prog")?,
         &params.router_ix_data,
         to_audren_metas(&params.router_accounts)?,
+        &hook_accs,
         &extra_writable,
         &params.change_memos,
     )?))
@@ -1690,7 +1947,7 @@ pub enum FfiSpendPlan {
     },
 }
 
-#[uniffi::export]
+#[uniffi::export(default(consolidation_fee_per_tx = 0))]
 pub fn plan_multi_note_spend_ffi(
     store_json: String,
     mint_b58: String,
@@ -1698,6 +1955,7 @@ pub fn plan_multi_note_spend_ffi(
     strategy: FfiNoteSelectionStrategy,
     stable_lane_counts: Option<Vec<u64>>,
     max_batch_pairs: u32,
+    consolidation_fee_per_tx: u64,
 ) -> Result<FfiSpendPlan, AudrenFfiError> {
     let store = CompactWalletStore::from_json_bytes(store_json.as_bytes()).map_err(|e| {
         AudrenFfiError::InvalidInput {
@@ -1718,13 +1976,14 @@ pub fn plan_multi_note_spend_ffi(
         FfiNoteSelectionStrategy::Economy => RustNoteSelectionStrategy::Economy,
         FfiNoteSelectionStrategy::LargestFirst => RustNoteSelectionStrategy::LargestFirst,
     };
-    let plan = rust_plan_multi_note_spend(
+    let plan = rust_plan_multi_note_spend_with_fee(
         &same_mint,
         required_amount,
         rust_strategy,
         None,
         stable_lane_counts.as_deref(),
         max_batch_pairs as usize,
+        consolidation_fee_per_tx,
     );
     Ok(match plan {
         RustSpendPlan::Ready {
@@ -1776,4 +2035,119 @@ pub fn plan_multi_note_spend_ffi(
             deficit,
         },
     })
+}
+
+#[uniffi::export]
+pub fn select_input_notes_ffi(
+    store_json: String,
+    mint_b58: String,
+    required_amount: u64,
+    strategy: FfiNoteSelectionStrategy,
+    stable_lane_counts: Option<Vec<u64>>,
+) -> Result<Option<Vec<FfiNoteCoord>>, AudrenFfiError> {
+    let store = CompactWalletStore::from_json_bytes(store_json.as_bytes()).map_err(|e| {
+        AudrenFfiError::InvalidInput {
+            reason: format!("invalid CompactWalletStore JSON: {e}"),
+        }
+    })?;
+    let mint = parse_addr(&mint_b58, "mint_b58")?.to_bytes();
+    let same_mint: Vec<_> = store
+        .notes
+        .iter()
+        .filter(|n| !n.spent && n.mint == mint)
+        .cloned()
+        .collect();
+    let rust_strategy = match strategy {
+        FfiNoteSelectionStrategy::PrivacyConsolidate => {
+            RustNoteSelectionStrategy::PrivacyConsolidate
+        }
+        FfiNoteSelectionStrategy::Economy => RustNoteSelectionStrategy::Economy,
+        FfiNoteSelectionStrategy::LargestFirst => RustNoteSelectionStrategy::LargestFirst,
+    };
+    Ok(rust_select_input_notes(
+        &same_mint,
+        required_amount,
+        rust_strategy,
+        None,
+        stable_lane_counts.as_deref(),
+    )
+    .map(|v| {
+        v.into_iter()
+            .map(|n| FfiNoteCoord {
+                lane_id: n.lane_id,
+                leaf_index: n.leaf_index,
+            })
+            .collect()
+    }))
+}
+
+#[uniffi::export]
+pub fn plan_consolidation_pairs_ffi(
+    store_json: String,
+    mint_b58: String,
+    max_pairs: u32,
+    stable_lane_counts: Option<Vec<u64>>,
+) -> Result<Vec<FfiMergePair>, AudrenFfiError> {
+    let store = CompactWalletStore::from_json_bytes(store_json.as_bytes()).map_err(|e| {
+        AudrenFfiError::InvalidInput {
+            reason: format!("invalid CompactWalletStore JSON: {e}"),
+        }
+    })?;
+    let mint = parse_addr(&mint_b58, "mint_b58")?.to_bytes();
+    let same_mint: Vec<_> = store
+        .notes
+        .iter()
+        .filter(|n| !n.spent && n.mint == mint)
+        .cloned()
+        .collect();
+    Ok(
+        rust_plan_consolidation_pairs(&same_mint, max_pairs as usize, stable_lane_counts.as_deref())
+            .into_iter()
+            .map(|(a, b)| FfiMergePair {
+                first: FfiNoteCoord {
+                    lane_id: a.lane_id,
+                    leaf_index: a.leaf_index,
+                },
+                second: FfiNoteCoord {
+                    lane_id: b.lane_id,
+                    leaf_index: b.leaf_index,
+                },
+                combined_amount: a.amount.saturating_add(b.amount),
+            })
+            .collect(),
+    )
+}
+
+#[uniffi::export]
+pub fn parse_token2022_transfer_hook_ffi(mint_data: Vec<u8>) -> Option<String> {
+    rust_parse_token2022_transfer_hook(&mint_data).map(|a| a.to_string())
+}
+
+#[uniffi::export]
+pub fn derive_extra_account_meta_list_pda_ffi(
+    mint: String,
+    hook_program_id: String,
+) -> Result<FfiPdaResult, AudrenFfiError> {
+    let (addr, bump) = rust_derive_extra_account_meta_list_pda(
+        &parse_addr(&mint, "mint")?,
+        &parse_addr(&hook_program_id, "hook_program_id")?,
+    );
+    Ok(FfiPdaResult {
+        address: addr.to_string(),
+        bump,
+    })
+}
+
+#[uniffi::export]
+pub fn inspect_token2022_unsafe_self_pay_ffi(mint_data: Vec<u8>) -> bool {
+    rust_inspect_token2022_unsafe_self_pay(&mint_data)
+}
+
+#[uniffi::export]
+pub fn compute_exec_router_input_amount_ffi(
+    gross_amount_in: u64,
+    mint_data: Option<Vec<u8>>,
+    current_epoch: u64,
+) -> u64 {
+    rust_compute_exec_router_input_amount(gross_amount_in, mint_data.as_deref(), current_epoch)
 }

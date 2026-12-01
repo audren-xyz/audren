@@ -185,9 +185,12 @@ export async function fetchMintPricesUsd(
     try {
       const res = await fetch(`${base}/price/v3?ids=${encodeURIComponent(ids)}`, {
         headers,
+        redirect: 'manual',
         signal: AbortSignal.timeout(4_000),
       })
-      if (res.ok) {
+      if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+        await res.body?.cancel?.().catch(() => {})
+      } else if (res.ok) {
         const body = (await res.json()) as Record<
           string,
           { usdPrice?: number; price?: string | number }
@@ -287,7 +290,7 @@ export function computeSwapFeePlan(params: {
     (hasCustomShape
       ? BigInt(omitNf1 ? 1 : 2) *
           (rentSchedule.nullifierRentLamports + rentSchedule.nfPageRentPerNfLamports) +
-        BigInt(Math.max(0, Math.min(3, Math.trunc(outputCount ?? 2)))) *
+        BigInt(Math.max(0, Math.min(4, Math.trunc(outputCount ?? 2)))) *
           rentSchedule.pageRentPerNoteLamports +
         20_000n
       : rentSchedule.swapBaselineLamports) + extraAtaLamports
@@ -536,7 +539,9 @@ export function computeNativeFeeQuote(params: {
   const isDirectLamportPayout = op === 'withdraw' && unwrapWsol
   const mintAllowedForSelfPay = isDirectLamportPayout || cfg.selfPayFeeMints.has(feeMint)
   const nullifierCount = omitNf1 ? 1n : 2n
-  const clampedOutputs = BigInt(Math.max(0, Math.min(3, Math.trunc(outputCount))))
+  const clampedOutputs = BigInt(
+    Math.max(0, Math.min(op === 'exec_escrow' ? 4 : 3, Math.trunc(outputCount))),
+  )
   const nullifierRent =
     nullifierCount * (rentSchedule.nullifierRentLamports + rentSchedule.nfPageRentPerNfLamports)
   const noteRent = clampedOutputs * rentSchedule.pageRentPerNoteLamports
@@ -550,7 +555,7 @@ export function computeNativeFeeQuote(params: {
       ? extraAtaRentLamports > 0n
         ? extraAtaRentLamports
         : 0n
-      : BigInt(Math.max(0, Math.min(6, Math.trunc(missingAtaCount)))) * effectiveAtaRent
+      : BigInt(Math.max(0, Math.min(7, Math.trunc(missingAtaCount)))) * effectiveAtaRent
   const txBaseLamports = nullifierRent + noteRent + extraAtas + 20_000n
   const withAtaLamports = txBaseLamports + effectiveAtaRent
   const marginBps = BigInt(Math.max(cfg.selfPayMarginBps, 10_000))

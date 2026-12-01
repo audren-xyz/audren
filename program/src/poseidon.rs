@@ -10,7 +10,7 @@ use solana_poseidon::{hashv, Endianness, Parameters};
 
 use crate::state::{
     err, read_u64, AudrenError, LANE_DEPTH_4ARY, LN_OFF_CURRENT_ROOT, LN_OFF_FRONTIER,
-    LN_OFF_NEXT_LEAF,
+    LN_OFF_NEXT_LEAF, MAX_LEAVES_PER_LANE,
 };
 
 #[inline(always)]
@@ -104,7 +104,7 @@ pub fn append_leaf_4ary_in_place(
     leaf: &[u8; 32],
 ) -> Result<(u64, Option<[u8; 32]>), ProgramError> {
     let idx = read_u64(lane_data, LN_OFF_NEXT_LEAF);
-    if idx >= (1u64 << 36) {
+    if idx >= MAX_LEAVES_PER_LANE {
         return Err(err(AudrenError::Overflow));
     }
     let mut cur = *leaf;

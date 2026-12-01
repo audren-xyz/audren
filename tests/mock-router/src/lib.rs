@@ -1,26 +1,19 @@
 //! Multi-Asset & Adversarial sBPFv3 Mock AMM Router for Audren LiteSVM verification.
 //!
-//! Supports both honest swaps (SPL->SOL, SOL->SPL, SPL->SPL across multiple indexed pools + up to
-//! 64 trailing router accounts) and adversarial router attacks strictly blocked by the Audren
-//! escrow firewall:
+//! Supports both honest swaps (SPL->Native SOL, Native SOL->SPL, SPL->SPL, strict-count
+//! Token-2022 TransferHook swaps, same-mint swaps, zero-output actions, and partial fills)
+//! and all 14 adversarial router attacks strictly blocked by the Audren escrow firewall:
 //!   - `TAG_INIT_DEX` (0): init `dex_pool` PDA `["dex_pool", pool_idx]` with `(rate_bps, liq)`
-//!   - `TAG_SET_RATE` (1): update `rate_bps` on a `dex_pool`
-//!   - `TAG_SWAP_SPL_TO_SOL` (3): SPL/T22 -> Native SOL (reads `rate_bps` from passed `dex_pool`)
-//!   - `TAG_SWAP_SOL_TO_SPL` (4): Native SOL -> SPL/T22 (with optional `leave_dust_lamports`)
-//!   - `TAG_SWAP_SPL_TO_SPL` (5): SPL/T22 -> SPL/T22 with `attack_mode`:
-//!     0 = honest swap
-//!     1 = `SystemProgram::Assign(escrow, attacker_prog)` (permanent escrow shard ownership hijack)
-//!     2 = `spl_token::SetAuthority(AccountOwner -> attacker)` on unrelated `other_escrow_ata`
-//!     3 = `SystemProgram::Transfer(escrow -> attacker)` (SPL->SPL escrow lamport drain)
-//!     4 = Token-2022 `Reallocate([MemoTransfer]) + EnableRequiredMemoTransfers` on `escrow_in`
-//!     5 = `spl_token::Approve(delegate = attacker)` on `escrow_in`
-//!     6 = Create uninitialized canonical escrow ATA + hijack owner to `attacker`
+//!   - `TAG_STRICT_HOOK_SWAP` (2): strict exact-account-count Token-2022 TransferHook swap
+//!   - `TAG_SWAP_SPL_TO_SOL` (3): SPL/T22 -> Native SOL (`EXEC_EXT_FLAG_NATIVE_SOL_OUT`)
+//!   - `TAG_SWAP_SOL_TO_SPL` (4): Native SOL -> SPL/T22 (`EXEC_FLAG_NATIVE_SOL_IN`, optional dust)
+//!   - `TAG_SWAP_SPL_TO_SPL` (5): SPL/T22 -> SPL/T22 with `attack_mode` `0..=14`
 
 #![no_std]
 #![allow(unexpected_cfgs)]
 
 use pinocchio::{
-    cpi::{invoke, invoke_signed, Seed, Signer},
+    cpi::{invoke, invoke_signed, invoke_signed_unchecked, CpiAccount, Seed, Signer},
     error::ProgramError,
     instruction::{InstructionAccount, InstructionView},
     sysvars::{rent::Rent, Sysvar},
@@ -52,17 +45,13 @@ pub const DEX_POOL_SEED: &[u8] = b"dex_pool";
 pub const DEX_POOL_LEN: usize = 16; // rate_bps (u64) | bump (u8) | pool_idx (u8) | pad (6)
 
 pub const TAG_INIT_DEX: u8 = 0;
-pub const TAG_SET_RATE: u8 = 1;
+pub const TAG_STRICT_HOOK_SWAP: u8 = 2;
 pub const TAG_SWAP_SPL_TO_SOL: u8 = 3;
 pub const TAG_SWAP_SOL_TO_SPL: u8 = 4;
 pub const TAG_SWAP_SPL_TO_SPL: u8 = 5;
-pub const TAG_MULTI_HOP_SWAP: u8 = 6;
-pub const TAG_YIELD_VAULT: u8 = 7;
 
 const TOKEN_IX_APPROVE: u8 = 4;
 const TOKEN_IX_SET_AUTHORITY: u8 = 6;
-const TOKEN_IX_MINT_TO: u8 = 7;
-const TOKEN_IX_BURN: u8 = 8;
 const TOKEN_IX_CLOSE_ACCOUNT: u8 = 9;
 const TOKEN_IX_TRANSFER_CHECKED: u8 = 12;
 const AUTHORITY_TYPE_ACCOUNT_OWNER: u8 = 2;
@@ -122,16 +111,112 @@ pub fn process(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) 
             d[9] = pool_idx;
             Ok(())
         }
-        TAG_SET_RATE => {
-            if data.len() != 9 {
+        TAG_STRICT_HOOK_SWAP => {
+            // Strict exact-account-count swap supporting Token-2022 TransferHook accounts on input
+            // and/or output leg. Fails if ANY unexpected extra accounts pollute `router_accounts`!
+            // data: [tag(1), amount_in(8), out_amount(8), dec_in(1), dec_out(1), in_hook_cnt(1), out_hook_cnt(1)] = 21 B
+            if data.len() != 21 {
                 return Err(ProgramError::InvalidInstructionData);
             }
-            let [pool, ..] = accounts else {
-                return Err(ProgramError::NotEnoughAccountKeys);
+            let amount_in = u64::from_le_bytes(data[1..9].try_into().unwrap());
+            let out_amount = u64::from_le_bytes(data[9..17].try_into().unwrap());
+            let dec_in = data[17];
+            let dec_out = data[18];
+            let in_hook_cnt = data[19] as usize;
+            let out_hook_cnt = data[20] as usize;
+            let expected_accs = 10 + in_hook_cnt + out_hook_cnt;
+            if accounts.len() != expected_accs || in_hook_cnt > 8 || out_hook_cnt > 8 {
+                return Err(ProgramError::InvalidInstructionData);
+            }
+            let escrow = &accounts[0];
+            let escrow_in_ata = &accounts[1];
+            let dex_in_vault = &accounts[2];
+            let dex_pool = &accounts[3];
+            let dex_out_vault = &accounts[4];
+            let escrow_out_ata = &accounts[5];
+            let mint_in = &accounts[6];
+            let mint_out = &accounts[7];
+            let token_prog_in = &accounts[8];
+            let token_prog_out = &accounts[9];
+            if !escrow.is_signer() || !dex_pool.owned_by(program_id) {
+                return Err(ProgramError::MissingRequiredSignature);
+            }
+            let (bump, pool_idx) = {
+                let d = dex_pool.try_borrow()?;
+                (d[8], d[9])
             };
-            let rate_bps = u64::from_le_bytes(data[1..9].try_into().unwrap());
-            let mut d = pool.try_borrow_mut()?;
-            d[0..8].copy_from_slice(&rate_bps.to_le_bytes());
+            let b = [bump];
+            let idx_b = [pool_idx];
+
+            if amount_in > 0 {
+                let mut ix_in = [0u8; 10];
+                ix_in[0] = TOKEN_IX_TRANSFER_CHECKED;
+                ix_in[1..9].copy_from_slice(&amount_in.to_le_bytes());
+                ix_in[9] = dec_in;
+                let mut metas = [const { core::mem::MaybeUninit::<InstructionAccount>::uninit() }; 12];
+                let mut cpis = [const { core::mem::MaybeUninit::<CpiAccount>::uninit() }; 12];
+                metas[0].write(InstructionAccount::writable(escrow_in_ata.address()));
+                metas[1].write(InstructionAccount::readonly(mint_in.address()));
+                metas[2].write(InstructionAccount::writable(dex_in_vault.address()));
+                metas[3].write(InstructionAccount::readonly_signer(escrow.address()));
+                CpiAccount::init_from_account_view(escrow_in_ata, &mut cpis[0]);
+                CpiAccount::init_from_account_view(mint_in, &mut cpis[1]);
+                CpiAccount::init_from_account_view(dex_in_vault, &mut cpis[2]);
+                CpiAccount::init_from_account_view(escrow, &mut cpis[3]);
+                for i in 0..in_hook_cnt {
+                    let av = &accounts[10 + i];
+                    metas[4 + i].write(InstructionAccount::new(av.address(), av.is_writable(), false));
+                    CpiAccount::init_from_account_view(av, &mut cpis[4 + i]);
+                }
+                let n = 4 + in_hook_cnt;
+                unsafe {
+                    let ix = InstructionView {
+                        program_id: token_prog_in.address(),
+                        accounts: core::slice::from_raw_parts(metas.as_ptr() as *const InstructionAccount, n),
+                        data: &ix_in,
+                    };
+                    let cpi_slice = core::slice::from_raw_parts(cpis.as_ptr() as *const CpiAccount, n);
+                    invoke_signed_unchecked(&ix, cpi_slice, &[]);
+                }
+            }
+
+            if out_amount > 0 {
+                let mut ix_out = [0u8; 10];
+                ix_out[0] = TOKEN_IX_TRANSFER_CHECKED;
+                ix_out[1..9].copy_from_slice(&out_amount.to_le_bytes());
+                ix_out[9] = dec_out;
+                let mut metas = [const { core::mem::MaybeUninit::<InstructionAccount>::uninit() }; 12];
+                let mut cpis = [const { core::mem::MaybeUninit::<CpiAccount>::uninit() }; 12];
+                metas[0].write(InstructionAccount::writable(dex_out_vault.address()));
+                metas[1].write(InstructionAccount::readonly(mint_out.address()));
+                metas[2].write(InstructionAccount::writable(escrow_out_ata.address()));
+                metas[3].write(InstructionAccount::readonly_signer(dex_pool.address()));
+                CpiAccount::init_from_account_view(dex_out_vault, &mut cpis[0]);
+                CpiAccount::init_from_account_view(mint_out, &mut cpis[1]);
+                CpiAccount::init_from_account_view(escrow_out_ata, &mut cpis[2]);
+                CpiAccount::init_from_account_view(dex_pool, &mut cpis[3]);
+                for i in 0..out_hook_cnt {
+                    let av = &accounts[10 + in_hook_cnt + i];
+                    metas[4 + i].write(InstructionAccount::new(av.address(), av.is_writable(), false));
+                    CpiAccount::init_from_account_view(av, &mut cpis[4 + i]);
+                }
+                let n = 4 + out_hook_cnt;
+                unsafe {
+                    let ix = InstructionView {
+                        program_id: token_prog_out.address(),
+                        accounts: core::slice::from_raw_parts(metas.as_ptr() as *const InstructionAccount, n),
+                        data: &ix_out,
+                    };
+                    let cpi_slice = core::slice::from_raw_parts(cpis.as_ptr() as *const CpiAccount, n);
+                    if pool_idx == 0 {
+                        let s = [Seed::from(DEX_POOL_SEED), Seed::from(&b)];
+                        invoke_signed_unchecked(&ix, cpi_slice, &[Signer::from(&s)]);
+                    } else {
+                        let s = [Seed::from(DEX_POOL_SEED), Seed::from(&idx_b), Seed::from(&b)];
+                        invoke_signed_unchecked(&ix, cpi_slice, &[Signer::from(&s)]);
+                    }
+                }
+            }
             Ok(())
         }
         TAG_SWAP_SPL_TO_SOL => {
@@ -751,265 +836,6 @@ pub fn process(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) 
                     Ok(())
                 }
                 _ => Err(ProgramError::InvalidInstructionData),
-            }
-        }
-        // 2-hop multi-pool AMM route (in_mint -> mid_mint -> out_mint across pool_a & pool_b!)
-        TAG_MULTI_HOP_SWAP => {
-            // data: [tag(1), amount_in(8), mid_amount(8), out_amount(8), dec_in(1), dec_mid(1), dec_out(1)] = 28 B
-            if data.len() != 28 || accounts.len() < 13 {
-                return Err(ProgramError::InvalidInstructionData);
-            }
-            let accs: &[AccountView] = accounts;
-            let [escrow, esc_in, pool_a_in, pool_a, pool_a_mid, pool_b_mid, pool_b, pool_b_out, esc_out, mint_in, mint_mid, mint_out, tp, ..] =
-                accs
-            else {
-                return Err(ProgramError::NotEnoughAccountKeys);
-            };
-            if !escrow.is_signer() || !pool_a.owned_by(program_id) || !pool_b.owned_by(program_id) {
-                return Err(ProgramError::MissingRequiredSignature);
-            }
-            let amount_in = u64::from_le_bytes(data[1..9].try_into().unwrap());
-            let mid_amount = u64::from_le_bytes(data[9..17].try_into().unwrap());
-            let out_amount = u64::from_le_bytes(data[17..25].try_into().unwrap());
-            let (dec_in, dec_mid, dec_out) = (data[25], data[26], data[27]);
-
-            let (bump_a, idx_a) = {
-                let d = pool_a.try_borrow()?;
-                (d[8], d[9])
-            };
-            let (bump_b, idx_b) = {
-                let d = pool_b.try_borrow()?;
-                (d[8], d[9])
-            };
-
-            // Hop 1a: escrow_in -> pool_a_in
-            let mut ix1 = [0u8; 10];
-            ix1[0] = TOKEN_IX_TRANSFER_CHECKED;
-            ix1[1..9].copy_from_slice(&amount_in.to_le_bytes());
-            ix1[9] = dec_in;
-            let m1 = [
-                InstructionAccount::writable(esc_in.address()),
-                InstructionAccount::readonly(mint_in.address()),
-                InstructionAccount::writable(pool_a_in.address()),
-                InstructionAccount::readonly_signer(escrow.address()),
-            ];
-            invoke(
-                &InstructionView {
-                    program_id: tp.address(),
-                    accounts: &m1,
-                    data: &ix1,
-                },
-                &[esc_in, mint_in, pool_a_in, escrow],
-            )?;
-
-            // Hop 1b: pool_a_mid -> pool_b_mid (signed by pool_a)
-            let mut ix2 = [0u8; 10];
-            ix2[0] = TOKEN_IX_TRANSFER_CHECKED;
-            ix2[1..9].copy_from_slice(&mid_amount.to_le_bytes());
-            ix2[9] = dec_mid;
-            let m2 = [
-                InstructionAccount::writable(pool_a_mid.address()),
-                InstructionAccount::readonly(mint_mid.address()),
-                InstructionAccount::writable(pool_b_mid.address()),
-                InstructionAccount::readonly_signer(pool_a.address()),
-            ];
-            let ba = [bump_a];
-            let ia = [idx_a];
-            if idx_a == 0 {
-                let s = [Seed::from(DEX_POOL_SEED), Seed::from(&ba)];
-                invoke_signed(
-                    &InstructionView {
-                        program_id: tp.address(),
-                        accounts: &m2,
-                        data: &ix2,
-                    },
-                    &[pool_a_mid, mint_mid, pool_b_mid, pool_a],
-                    &[Signer::from(&s)],
-                )?;
-            } else {
-                let s = [Seed::from(DEX_POOL_SEED), Seed::from(&ia), Seed::from(&ba)];
-                invoke_signed(
-                    &InstructionView {
-                        program_id: tp.address(),
-                        accounts: &m2,
-                        data: &ix2,
-                    },
-                    &[pool_a_mid, mint_mid, pool_b_mid, pool_a],
-                    &[Signer::from(&s)],
-                )?;
-            }
-
-            // Hop 2: pool_b_out -> esc_out (signed by pool_b)
-            let mut ix3 = [0u8; 10];
-            ix3[0] = TOKEN_IX_TRANSFER_CHECKED;
-            ix3[1..9].copy_from_slice(&out_amount.to_le_bytes());
-            ix3[9] = dec_out;
-            let m3 = [
-                InstructionAccount::writable(pool_b_out.address()),
-                InstructionAccount::readonly(mint_out.address()),
-                InstructionAccount::writable(esc_out.address()),
-                InstructionAccount::readonly_signer(pool_b.address()),
-            ];
-            let bb = [bump_b];
-            let ib = [idx_b];
-            if idx_b == 0 {
-                let s = [Seed::from(DEX_POOL_SEED), Seed::from(&bb)];
-                invoke_signed(
-                    &InstructionView {
-                        program_id: tp.address(),
-                        accounts: &m3,
-                        data: &ix3,
-                    },
-                    &[pool_b_out, mint_out, esc_out, pool_b],
-                    &[Signer::from(&s)],
-                )
-            } else {
-                let s = [Seed::from(DEX_POOL_SEED), Seed::from(&ib), Seed::from(&bb)];
-                invoke_signed(
-                    &InstructionView {
-                        program_id: tp.address(),
-                        accounts: &m3,
-                        data: &ix3,
-                    },
-                    &[pool_b_out, mint_out, esc_out, pool_b],
-                    &[Signer::from(&s)],
-                )
-            }
-        }
-        // Protocol-agnostic Lending/Yield Vault Supply (action=0: mint cUSDC) & Redeem (action=1: burn cUSDC + yield!)
-        TAG_YIELD_VAULT => {
-            // data: [tag(1), action(1: 0=supply, 1=redeem), amount_in(8), dec_underlying(1)] = 11 B
-            if data.len() != 11 || accounts.len() < 8 {
-                return Err(ProgramError::InvalidInstructionData);
-            }
-            let accs: &[AccountView] = accounts;
-            let [escrow, esc_in, esc_out, dex_pool, vault_underlying, mint_underlying, mint_receipt, tp, ..] =
-                accs
-            else {
-                return Err(ProgramError::NotEnoughAccountKeys);
-            };
-            if !escrow.is_signer() || !dex_pool.owned_by(program_id) {
-                return Err(ProgramError::MissingRequiredSignature);
-            }
-            let action = data[1];
-            let amount_in = u64::from_le_bytes(data[2..10].try_into().unwrap());
-            let dec = data[10];
-            let (rate_bps, bump, pool_idx) = {
-                let d = dex_pool.try_borrow()?;
-                (u64::from_le_bytes(d[0..8].try_into().unwrap()), d[8], d[9])
-            };
-            let b = [bump];
-            let ib = [pool_idx];
-
-            if action == 0 {
-                // Supply: transfer underlying escrow_in -> vault_underlying, then MintTo receipt -> escrow_out!
-                let mut xfer = [0u8; 10];
-                xfer[0] = TOKEN_IX_TRANSFER_CHECKED;
-                xfer[1..9].copy_from_slice(&amount_in.to_le_bytes());
-                xfer[9] = dec;
-                let xm = [
-                    InstructionAccount::writable(esc_in.address()),
-                    InstructionAccount::readonly(mint_underlying.address()),
-                    InstructionAccount::writable(vault_underlying.address()),
-                    InstructionAccount::readonly_signer(escrow.address()),
-                ];
-                invoke(
-                    &InstructionView {
-                        program_id: tp.address(),
-                        accounts: &xm,
-                        data: &xfer,
-                    },
-                    &[esc_in, mint_underlying, vault_underlying, escrow],
-                )?;
-
-                // Mint 1:1 receipt shares (amount_in * 10_000 / rate_bps) into escrow_out!
-                let shares = ((amount_in as u128) * 10_000u128 / (rate_bps.max(1) as u128)) as u64;
-                let mut mdata = [0u8; 9];
-                mdata[0] = TOKEN_IX_MINT_TO;
-                mdata[1..9].copy_from_slice(&shares.to_le_bytes());
-                let mm = [
-                    InstructionAccount::writable(mint_receipt.address()),
-                    InstructionAccount::writable(esc_out.address()),
-                    InstructionAccount::readonly_signer(dex_pool.address()),
-                ];
-                if pool_idx == 0 {
-                    let s = [Seed::from(DEX_POOL_SEED), Seed::from(&b)];
-                    invoke_signed(
-                        &InstructionView {
-                            program_id: tp.address(),
-                            accounts: &mm,
-                            data: &mdata,
-                        },
-                        &[mint_receipt, esc_out, dex_pool],
-                        &[Signer::from(&s)],
-                    )
-                } else {
-                    let s = [Seed::from(DEX_POOL_SEED), Seed::from(&ib), Seed::from(&b)];
-                    invoke_signed(
-                        &InstructionView {
-                            program_id: tp.address(),
-                            accounts: &mm,
-                            data: &mdata,
-                        },
-                        &[mint_receipt, esc_out, dex_pool],
-                        &[Signer::from(&s)],
-                    )
-                }
-            } else if action == 1 {
-                // Redeem: Burn receipt from escrow_in, pay out dynamic `amount_in * rate_bps / 10_000` underlying!
-                let mut bdata = [0u8; 9];
-                bdata[0] = TOKEN_IX_BURN;
-                bdata[1..9].copy_from_slice(&amount_in.to_le_bytes());
-                let bm = [
-                    InstructionAccount::writable(esc_in.address()),
-                    InstructionAccount::writable(mint_receipt.address()),
-                    InstructionAccount::readonly_signer(escrow.address()),
-                ];
-                invoke(
-                    &InstructionView {
-                        program_id: tp.address(),
-                        accounts: &bm,
-                        data: &bdata,
-                    },
-                    &[esc_in, mint_receipt, escrow],
-                )?;
-
-                let payout = ((amount_in as u128) * (rate_bps as u128) / 10_000u128) as u64;
-                let mut xfer = [0u8; 10];
-                xfer[0] = TOKEN_IX_TRANSFER_CHECKED;
-                xfer[1..9].copy_from_slice(&payout.to_le_bytes());
-                xfer[9] = dec;
-                let xm = [
-                    InstructionAccount::writable(vault_underlying.address()),
-                    InstructionAccount::readonly(mint_underlying.address()),
-                    InstructionAccount::writable(esc_out.address()),
-                    InstructionAccount::readonly_signer(dex_pool.address()),
-                ];
-                if pool_idx == 0 {
-                    let s = [Seed::from(DEX_POOL_SEED), Seed::from(&b)];
-                    invoke_signed(
-                        &InstructionView {
-                            program_id: tp.address(),
-                            accounts: &xm,
-                            data: &xfer,
-                        },
-                        &[vault_underlying, mint_underlying, esc_out, dex_pool],
-                        &[Signer::from(&s)],
-                    )
-                } else {
-                    let s = [Seed::from(DEX_POOL_SEED), Seed::from(&ib), Seed::from(&b)];
-                    invoke_signed(
-                        &InstructionView {
-                            program_id: tp.address(),
-                            accounts: &xm,
-                            data: &xfer,
-                        },
-                        &[vault_underlying, mint_underlying, esc_out, dex_pool],
-                        &[Signer::from(&s)],
-                    )
-                }
-            } else {
-                Err(ProgramError::InvalidInstructionData)
             }
         }
         _ => Err(ProgramError::InvalidInstructionData),

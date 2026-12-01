@@ -1,11 +1,12 @@
 import type { Metadata } from 'next'
 import { ArchitectureExperience } from '@/components/ArchitectureExperience'
+import { AUDREN } from '@/lib/protocol'
 import { breadcrumbList, jsonLdScript, pageAlternates } from '@/lib/seo'
 
 export const metadata: Metadata = {
   title: 'Solana MASP Specification: BN254 Groth16 & sBPFv3',
   description:
-    'Formal Audren v1.3.0 specification: 4-ary Depth-20 MASP, 17,861-R1CS BN254 Groth16 circuit, inline GlobalRootHistory, 9 instruction tags, and CU limits.',
+    `Formal Audren ${AUDREN.releaseTag} specification: 4-ary Depth-20 MASP, 17,861-R1CS BN254 Groth16 circuit, inline GlobalRootHistory, 9 instruction tags, and CU limits.`,
   alternates: pageAlternates('https://audren.xyz/architecture/'),
   openGraph: {
     title: 'Solana MASP Specification: BN254 Groth16 & sBPFv3 · Audren',
@@ -34,7 +35,7 @@ const ARCHITECTURE_JSON_LD = jsonLdScript({
     ]),
     {
       '@type': 'TechArticle',
-      headline: 'Audren v1.3.0 Solana Multi-Asset Shielded Pool (MASP) Specification',
+      headline: `Audren ${AUDREN.releaseTag} Solana Multi-Asset Shielded Pool (MASP) Specification`,
       url: 'https://audren.xyz/architecture/',
       author: { '@id': 'https://audren.xyz/#organization' },
       publisher: { '@id': 'https://audren.xyz/#organization' },

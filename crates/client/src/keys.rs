@@ -15,11 +15,13 @@ use audren_circuits::{
 use audren_core::{
     instruction::{
         KDF_DOMAIN_BLIND, KDF_DOMAIN_DYN_BLIND, KDF_DOMAIN_DYN_MASK, KDF_DOMAIN_DYN_TWEAK,
-        KDF_DOMAIN_MEMO_KEY, KDF_DOMAIN_MEMO_NONCE, KDF_DOMAIN_TWEAK, KDF_DOMAIN_VIEW_TAG,
+        KDF_DOMAIN_MEMO_KEY, KDF_DOMAIN_MEMO_NONCE, KDF_DOMAIN_REFUND_BLIND,
+        KDF_DOMAIN_REFUND_MASK_0, KDF_DOMAIN_REFUND_MASK_1, KDF_DOMAIN_REFUND_MASK_2,
+        KDF_DOMAIN_TWEAK, KDF_DOMAIN_VIEW_TAG,
     },
     layout::{
-        DYN_MEMO_HEAD_LEN, DYN_MEMO_MAGIC, MEMO_CT_LEN, MEMO_ENTRY_WIRE_LEN, MEMO_PAYMENT_ID_LEN,
-        MEMO_PLAINTEXT_LEN, MEMO_VERSION_V1,
+        DYN_MEMO_HEAD_LEN, DYN_MEMO_MAGIC, DYN_REFUND_MAGIC, MEMO_CT_LEN, MEMO_ENTRY_WIRE_LEN,
+        MEMO_PAYMENT_ID_LEN, MEMO_PLAINTEXT_LEN, MEMO_VERSION_V1,
     },
 };
 use chacha20poly1305::{
@@ -412,13 +414,20 @@ impl AudrenAddress {
 ///
 /// Enables watch-only wallets, offline balance tracking, relayer hot-worker fee verification,
 /// and compliance auditors to decrypt incoming notes AND compute exact spent nullifiers with
-/// zero spend capability (`spend_sk` is never exposed).
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// zero spend capability (`spend_sk` is never exposed). Zeroizes `nk` and `view_sk` on drop.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FullViewingKey {
     pub spend_pk: [u8; 32],
     pub nk: [u8; 32],
     pub view_sk: [u8; 32],
     pub view_pk: [u8; 32],
+}
+
+impl Drop for FullViewingKey {
+    fn drop(&mut self) {
+        self.nk.zeroize();
+        self.view_sk.zeroize();
+    }
 }
 
 impl std::fmt::Debug for FullViewingKey {
@@ -495,8 +504,9 @@ impl SelectiveDisclosureProof {
 }
 
 /// Decrypted note fields recovered from a versioned `106 B` `MemoPage` entry and verified
-/// against `SubtreePage`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// against `SubtreePage` (supports static AEAD memos, `AUD1DYN1` dynamic outputs, and `AUD1RFD1`
+/// dynamic leftover refunds). Redacts `tweak` and `blinding` in `Debug`.
+#[derive(Clone, PartialEq, Eq)]
 pub struct DecryptedMemo {
     pub tweak: Fr,
     pub blinding: Fr,
@@ -506,6 +516,20 @@ pub struct DecryptedMemo {
     pub memo_flags: u8,
     pub payment_id: [u8; MEMO_PAYMENT_ID_LEN],
     pub is_dynamic: bool,
+}
+
+impl std::fmt::Debug for DecryptedMemo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DecryptedMemo")
+            .field("tweak", &"<redacted>")
+            .field("blinding", &"<redacted>")
+            .field("amount", &self.amount)
+            .field("mint", &bs58::encode(self.mint).into_string())
+            .field("memo_version", &self.memo_version)
+            .field("memo_flags", &self.memo_flags)
+            .field("is_dynamic", &self.is_dynamic)
+            .finish()
+    }
 }
 
 fn sha256_labeled(label: &[u8], data: &[u8]) -> [u8; 32] {
@@ -659,6 +683,15 @@ pub fn prepare_dynamic_swap_memo(
     Ok((dyn_tweak, dyn_blinding, head, dyn_mask))
 }
 
+/// Protocol-neutral alias for [`prepare_dynamic_swap_memo`] for arbitrary `ExecViaEscrow` DeFi actions.
+#[inline]
+pub fn prepare_dynamic_note_memo(
+    recipient_view_pk: &[u8; 32],
+    eph_secret_32: [u8; 32],
+) -> Result<(Fr, Fr, [u8; DYN_MEMO_HEAD_LEN], [u8; MEMO_CT_LEN]), ClientError> {
+    prepare_dynamic_swap_memo(recipient_view_pk, eph_secret_32)
+}
+
 /// Public fixed RFC 7748 clamped Curve25519 scalar `8 * (2^251 + 1)` (`gcd(2^251 + 1, L) = 1`
 /// and `gcd(2^251 + 1, L_twist) = 1`): multiplying any 32-byte Montgomery u-coordinate by this
 /// scalar maps all 12 low-order points (curve + twist) to `None` and maps any two non-zero
@@ -724,6 +757,7 @@ fn try_decrypt_memo_payload_with_dedup_tag(
     aad[2..34].copy_from_slice(epk);
 
     let cipher = ChaCha20Poly1305::new((&*key).into());
+    let mut is_refund = false;
     let candidate = if let Ok(plain_vec) = cipher.decrypt(
         Nonce::from_slice(&nonce),
         Payload {
@@ -757,27 +791,70 @@ fn try_decrypt_memo_payload_with_dedup_tag(
         for i in 0..MEMO_CT_LEN {
             unmasked[i] = ct72[i] ^ dyn_mask[i];
         }
-        dyn_mask.zeroize();
-        if unmasked[0..8] != DYN_MEMO_MAGIC || unmasked[48..72] != [0u8; 24] {
-            return None;
-        }
-        let amount = u64::from_le_bytes(unmasked[8..16].try_into().unwrap());
-        let mint: [u8; 32] = unmasked[16..48].try_into().unwrap();
-        DecryptedMemo {
-            tweak: dyn_tweak,
-            blinding: dyn_blinding,
-            amount,
-            mint,
-            memo_version: MEMO_VERSION_V1,
-            memo_flags: 0,
-            payment_id: [0u8; MEMO_PAYMENT_ID_LEN],
-            is_dynamic: true,
+        if unmasked[0..8] == DYN_MEMO_MAGIC && unmasked[48..72] == [0u8; 24] {
+            dyn_mask.zeroize();
+            let amount = u64::from_le_bytes(unmasked[8..16].try_into().unwrap());
+            let mint: [u8; 32] = unmasked[16..48].try_into().unwrap();
+            DecryptedMemo {
+                tweak: dyn_tweak,
+                blinding: dyn_blinding,
+                amount,
+                mint,
+                memo_version: MEMO_VERSION_V1,
+                memo_flags: 0,
+                payment_id: [0u8; MEMO_PAYMENT_ID_LEN],
+                is_dynamic: true,
+            }
+        } else {
+            // Check v1.5.0 lossless dynamic refund note (`AUD1RFD1`, `EXEC_FLAG_REFUND_LEFTOVER`)
+            let m0 = Zeroizing::new(sha256_labeled(KDF_DOMAIN_REFUND_MASK_0, &dyn_mask));
+            let m1 = Zeroizing::new(sha256_labeled(KDF_DOMAIN_REFUND_MASK_1, &dyn_mask));
+            let m2 = Zeroizing::new(sha256_labeled(KDF_DOMAIN_REFUND_MASK_2, &dyn_mask));
+            dyn_mask.zeroize();
+            for i in 0..32 {
+                unmasked[i] = ct72[i] ^ m0[i];
+                unmasked[32 + i] = ct72[32 + i] ^ m1[i];
+            }
+            for i in 0..8 {
+                unmasked[64 + i] = ct72[64 + i] ^ m2[i];
+            }
+            if unmasked[0..8] != DYN_REFUND_MAGIC || unmasked[48..72] != [0u8; 24] {
+                return None;
+            }
+            let dyn_blind_be = Zeroizing::new(fr_to_be_bytes(&dyn_blinding));
+            let rfd_raw = Zeroizing::new(audren_core::mask_to_fr_be(sha256_labeled(
+                KDF_DOMAIN_REFUND_BLIND,
+                &*dyn_blind_be,
+            )));
+            let refund_blinding = Fr::from_be_bytes_mod_order(&*rfd_raw);
+            let amount = u64::from_le_bytes(unmasked[8..16].try_into().unwrap());
+            let mint: [u8; 32] = unmasked[16..48].try_into().unwrap();
+            is_refund = true;
+            DecryptedMemo {
+                tweak: dyn_tweak,
+                blinding: refund_blinding,
+                amount,
+                mint,
+                memo_version: MEMO_VERSION_V1,
+                memo_flags: 1,
+                payment_id: [0u8; MEMO_PAYMENT_ID_LEN],
+                is_dynamic: true,
+            }
         }
     };
     // Key cross-subtree Pass 1D hit deduplication on the X25519 shared secret (domain-separated)
-    // so all 16 Curve25519 torsion + bit-255 + non-canonical `epk` equivalents for `AUD1DYN1`
-    // dynamic swap memos collapse into a single deduplication entry.
-    let dedup_tag = Zeroizing::new(sha256_labeled(KDF_DOMAIN_HIT_DEDUP, shared.as_bytes()));
+    // so all 16 Curve25519 torsion + bit-255 + non-canonical `epk` equivalents collapse into one
+    // entry while keeping `AUD1DYN1` output notes and `AUD1RFD1` refund notes from the same
+    // `ExecViaEscrow` transaction distinct.
+    let dedup_tag = if is_refund {
+        let mut h = Sha256::new();
+        h.update(KDF_DOMAIN_HIT_DEDUP);
+        h.update(shared.as_bytes());
+        h.update([2u8]);
+        Zeroizing::new(<[u8; 32]>::from(h.finalize()))
+    } else {
+        Zeroizing::new(sha256_labeled(KDF_DOMAIN_HIT_DEDUP, shared.as_bytes()))
+    };
     Some((candidate, dedup_tag))
 }
 
@@ -1024,5 +1101,54 @@ mod tests {
         let mut bad_dct = dct;
         bad_dct[48] ^= 0x01;
         assert!(try_decrypt_and_verify_memo_entry(&fvk, dvt, &depk, &bad_dct, &dcm_be).is_none());
+
+        // v1.5.0 lossless dynamic refund note (`AUD1RFD1`, `EXEC_FLAG_REFUND_LEFTOVER`):
+        // decrypts cleanly with separate dedup tag from `AUD1DYN1` using the same `epk`!
+        let (dtw2, dbl2, dhead2, dmask2) = prepare_dynamic_note_memo(&alice.view_pk, [0x44u8; 32]).unwrap();
+        assert_eq!((dtw2, dbl2, dhead2, dmask2), (dtw, dbl, dhead, dmask));
+        let m0 = sha256_labeled(KDF_DOMAIN_REFUND_MASK_0, &dmask);
+        let m1 = sha256_labeled(KDF_DOMAIN_REFUND_MASK_1, &dmask);
+        let m2 = sha256_labeled(KDF_DOMAIN_REFUND_MASK_2, &dmask);
+        let rfd_blind_be = audren_core::mask_to_fr_be(sha256_labeled(
+            KDF_DOMAIN_REFUND_BLIND,
+            &fr_to_be_bytes(&dbl),
+        ));
+        let rfd_blind = Fr::from_be_bytes_mod_order(&rfd_blind_be);
+        let rfd_mint = [0xAAu8; 32];
+        let rfd_cm = compute_note_commitment(
+            derive_stealth_owner(alice.spend_pk, dtw),
+            derive_asset_id(&rfd_mint),
+            123_456,
+            rfd_blind,
+        );
+        let rfd_cm_be = fr_to_be_bytes(&rfd_cm);
+        let mut rplain = [0u8; MEMO_CT_LEN];
+        rplain[0..8].copy_from_slice(&DYN_REFUND_MAGIC);
+        rplain[8..16].copy_from_slice(&123_456u64.to_le_bytes());
+        rplain[16..48].copy_from_slice(&rfd_mint);
+        let mut rct = [0u8; MEMO_CT_LEN];
+        for i in 0..32 {
+            rct[i] = rplain[i] ^ m0[i];
+            rct[32 + i] = rplain[32 + i] ^ m1[i];
+        }
+        for i in 0..8 {
+            rct[64 + i] = rplain[64 + i] ^ m2[i];
+        }
+        let rdec = try_decrypt_and_verify_memo_entry(&fvk, dvt, &depk, &rct, &rfd_cm_be).unwrap();
+        assert!(rdec.is_dynamic);
+        assert_eq!(rdec.memo_flags, 1);
+        assert_eq!(rdec.amount, 123_456);
+        assert_eq!(rdec.mint, rfd_mint);
+        assert_eq!(rdec.blinding, rfd_blind);
+        let dyn_dedup = compute_memo_scan_dedup_tag(&fvk, dvt, &depk, &dct).unwrap();
+        let rfd_dedup = compute_memo_scan_dedup_tag(&fvk, dvt, &depk, &rct).unwrap();
+        assert_ne!(
+            *dyn_dedup, *rfd_dedup,
+            "AUD1DYN1 and AUD1RFD1 from the same ExecViaEscrow tx MUST NOT collide in Pass 1D dedup"
+        );
+        // Debug redaction check on DecryptedMemo
+        let dbg = format!("{rdec:?}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains(&format!("{rfd_blind:?}")));
     }
 }

@@ -45,11 +45,13 @@ use audren_client::{
         plan_auto_open_pages, recommended_cu_limit_deposit, recommended_cu_limit_exec_via_escrow,
         recommended_cu_limit_init_lane, recommended_cu_limit_init_pool,
         recommended_cu_limit_init_root_history, recommended_cu_limit_open_page,
-        recommended_cu_limit_transact, AudrenAccountMeta, AudrenInstruction, UpdatePoolAction,
+        recommended_cu_limit_transact, try_build_exec_via_escrow_v2, try_compute_exec_ctx_hash_v2,
+        AudrenAccountMeta, AudrenInstruction, ExecViaEscrowOptions, UpdatePoolAction,
     },
     keys::{
         check_memo_view_tag, encrypt_note_memo, encrypt_note_memo_with_payment_id,
-        prepare_dynamic_swap_memo, try_decrypt_and_verify_memo_entry, AudrenAddress, AudrenKeys,
+        prepare_dynamic_note_memo, prepare_dynamic_swap_memo, try_decrypt_and_verify_memo_entry,
+        AudrenAddress, AudrenKeys,
     },
     pda::{
         derive_ata, derive_escrow_pda, derive_lane_pda, derive_lane_rent_pda, derive_memo_pda,
@@ -10165,4 +10167,1771 @@ fn test_v140_exec_via_escrow_clob_leftover_dust_sweep_and_zero_spend_reject() {
     assert_eq!(token_balance(&svm, &vault_out), 24_950_000, "vault_out_ata received full output");
     assert_eq!(token_balance(&svm, &esc0_out), 0, "escrow_out_ata drained cleanly");
     println!("  [V1.4.0 CLOB TEST PASSED] Manifest/CLOB 158-unit rounding dust swept atomically ({cu_clob} CU); 0-spend no-op rejected with 6022");
+}
+
+// ============================================================================
+// TEST 16: v1.5.0 Protocol-Neutral ExecViaEscrow Comprehensive Suite
+//   (1) 20% partial fill WITHOUT EXEC_FLAG_REFUND_LEFTOVER -> REJECTS 6022 (closes H-1 silent burn!)
+//   (2) 20% partial fill WITH EXEC_FLAG_REFUND_LEFTOVER -> mints BOTH AUD1DYN1 + AUD1RFD1,
+//       FVK decrypts both with distinct dedup tags, AND Alice spends refunded note in Groth16 Transact!
+//   (3) Same-mint yield/lending (USDC -> USDC, +5% yield, escrow_in_ata == escrow_out_ata)
+//   (4) EXEC_FLAG_ZERO_OUTPUT (loan repay / burn / margin: read-only GlobalRootHistory + 0 notes)
+//       AND EXEC_FLAG_ZERO_OUTPUT | EXEC_FLAG_REFUND_LEFTOVER (partial repay refunding unused input)
+//   (5) EXEC_FLAG_NATIVE_SOL_IN | EXEC_FLAG_REFUND_LEFTOVER (WSOL -> SOL -> SPL + SOL refund)
+//       AND EXEC_EXT_FLAG_NATIVE_SOL_OUT | EXEC_FLAG_FEE_ON_OUTPUT (SPL -> SOL -> WSOL with stray lamports)
+//   (6) EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS against TAG_STRICT_HOOK_SWAP (Token-2022 TransferHook,
+//       zero router_accounts pollution, hook invoked across all 4 transfers!)
+// ============================================================================
+#[test]
+fn test_v150_protocol_neutral_exec_via_escrow_suite() {
+    let program_id = Address::new_from_array(AUDREN_PROGRAM_ID);
+    let router_id = Keypair::new().pubkey();
+    let hook_id = Keypair::new().pubkey();
+    let mut svm = new_svm(program_id, Some(router_id), Some(hook_id));
+    let prover = AudrenProver::from_canonical_pk();
+
+    let payer = Keypair::new();
+    let relayer = Keypair::new();
+    svm.airdrop(&payer.pubkey(), 300_000_000_000).unwrap();
+    svm.airdrop(&relayer.pubkey(), 100_000_000_000).unwrap();
+    svm.warp_to_slot(250);
+    let vault_wsol = bootstrap_pool(&mut svm, program_id, &payer, 4);
+
+    let alice = AudrenKeys::from_seed(&[0xD5u8; 32]);
+    let fvk = alice.full_viewing_key();
+    let (va, _) = derive_vault_auth_pda(&program_id, POOL_ID);
+    let (esc0, _) = derive_escrow_pda(&program_id, POOL_ID, 0);
+    svm.airdrop(&esc0, 5_000_000).unwrap();
+
+    // Init mock router with 10_000 bps (1:1) and 50 SOL liquidity
+    let dex_pool = dex_pool_pda(&router_id);
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[dex_init_ix(router_id, payer.pubkey(), 10_000, 50_000_000_000)],
+            200_000,
+        ),
+        "init v1.5.0 mock router",
+    );
+
+    let usdc = create_spl_mint(&mut svm, &payer, 6);
+    let usdt = create_spl_mint(&mut svm, &payer, 6);
+    let payer_usdc = create_canonical_ata(&mut svm, &payer, payer.pubkey(), usdc, spl_token_id());
+    let vault_usdc = create_canonical_ata(&mut svm, &payer, va, usdc, spl_token_id());
+    let esc0_usdc = create_canonical_ata(&mut svm, &payer, esc0, usdc, spl_token_id());
+    let dex_usdc = create_canonical_ata(&mut svm, &payer, dex_pool, usdc, spl_token_id());
+
+    let vault_usdt = create_canonical_ata(&mut svm, &payer, va, usdt, spl_token_id());
+    let esc0_usdt = create_canonical_ata(&mut svm, &payer, esc0, usdt, spl_token_id());
+    let dex_usdt = create_canonical_ata(&mut svm, &payer, dex_pool, usdt, spl_token_id());
+    let relayer_wsol = create_canonical_ata(&mut svm, &payer, relayer.pubkey(), wsol_mint_id(), spl_token_id());
+    let recip_usdc = create_canonical_ata(&mut svm, &payer, payer.pubkey(), usdc, spl_token_id());
+
+    mint_to(&mut svm, &payer, spl_token_id(), usdc, payer_usdc, 500_000_000);
+    mint_to(&mut svm, &payer, spl_token_id(), usdc, dex_usdc, 500_000_000);
+    mint_to(&mut svm, &payer, spl_token_id(), usdt, dex_usdt, 500_000_000);
+
+    // Deposit 100M USDC (lane 0, leaf 0), 100M USDC (lane 0, leaf 1), 100M USDC (lane 0, leaf 2),
+    // and 100M SOL (lane 0, leaf 3)
+    let mut deps_usdc = Vec::new();
+    for i in 0..3u8 {
+        let (tw, bl, memo) =
+            encrypt_note_memo(&alice.view_pk, [0xD0 + i; 32], 100_000_000, &usdc.to_bytes()).unwrap();
+        expect_ok(
+            send_v1(
+                &mut svm,
+                &payer,
+                &[],
+                &[to_svm_ix(&build_deposit(
+                    program_id,
+                    payer.pubkey(),
+                    POOL_ID,
+                    usdc,
+                    payer_usdc,
+                    vault_usdc,
+                    spl_token_id(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    false,
+                    false,
+                    100_000_000,
+                    derive_stealth_owner(alice.spend_pk, tw),
+                    bl,
+                    &memo,
+                    &[],
+                ))],
+                200_000,
+            ),
+            "deposit USDC note",
+        );
+        deps_usdc.push((tw, bl));
+    }
+    let (tw_sol, bl_sol, memo_sol) =
+        encrypt_note_memo(&alice.view_pk, [0xD9; 32], 100_000_000, &WSOL_MINT).unwrap();
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_deposit(
+                program_id,
+                payer.pubkey(),
+                POOL_ID,
+                wsol_mint_id(),
+                payer.pubkey(),
+                vault_wsol,
+                spl_token_id(),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                true,
+                false,
+                100_000_000,
+                derive_stealth_owner(alice.spend_pk, tw_sol),
+                bl_sol,
+                &memo_sol,
+                &[],
+            ))],
+            200_000,
+        ),
+        "deposit WSOL note",
+    );
+
+    let asset_usdc = asset_id_for_mint(Some(&usdc));
+    let asset_usdt = asset_id_for_mint(Some(&usdt));
+    let asset_wsol = asset_id_for_mint(Some(&wsol_mint_id()));
+    let router_usdc_usdt = vec![
+        AudrenAccountMeta::writable(esc0, false),
+        AudrenAccountMeta::writable(esc0_usdc, false),
+        AudrenAccountMeta::writable(dex_usdc, false),
+        AudrenAccountMeta::writable(dex_pool, false),
+        AudrenAccountMeta::writable(dex_usdt, false),
+        AudrenAccountMeta::writable(esc0_usdt, false),
+        AudrenAccountMeta::readonly(usdc, false),
+        AudrenAccountMeta::readonly(usdt, false),
+        AudrenAccountMeta::readonly(spl_token_id(), false),
+        AudrenAccountMeta::readonly(spl_token_id(), false),
+    ];
+
+    // --- (1) 20% partial fill (80M filled, 20M leftover > 10 bps cap) WITHOUT REFUND_LEFTOVER -> REJECT 6022! ---
+    let (path0, rk0, ri0, sr0) = reconstruct_witness_with(
+        |a| svm.get_account(a).map(|x| x.data),
+        &program_id,
+        POOL_ID,
+        0,
+        0,
+        alice.view_sk,
+    )
+    .unwrap();
+    let (dtw1, dbl1, dhead1, dmask1) = prepare_dynamic_note_memo(&alice.view_pk, [0xE1; 32]).unwrap();
+    let ost1 = fr_to_be_bytes(&derive_stealth_owner(alice.spend_pk, dtw1));
+    let obl1 = fr_to_be_bytes(&dbl1);
+    let partial_data = dex_swap_spl_to_spl_data(0, 80_000_000, 79_000_000, 6, 6);
+    let ctx_burn = try_compute_exec_ctx_hash_v2(
+        &program_id,
+        POOL_ID,
+        VK_ID_DEFAULT,
+        1,
+        0,
+        0,
+        ExecViaEscrowOptions::default(),
+        &fr_to_be_bytes(&asset_usdc),
+        100_000_000,
+        0,
+        None,
+        &fr_to_be_bytes(&asset_usdt),
+        75_000_000,
+        &router_id,
+        &router_usdc_usdt,
+        None,
+        &[],
+        &ost1,
+        &obl1,
+        &dhead1,
+        &dmask1,
+        &partial_data,
+        &[],
+    )
+    .unwrap();
+    let b_burn = prover.build_and_prove(
+        sr0,
+        asset_usdc,
+        asset_usdc,
+        100_000_000,
+        0,
+        ctx_burn,
+        true,
+        [
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: deps_usdc[0].0,
+                asset_id: asset_usdc,
+                amount: 100_000_000,
+                blinding: deps_usdc[0].1,
+                is_dummy: false,
+                merkle_path: path0.clone(),
+            },
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: Fr::from(0u64),
+                asset_id: asset_usdc,
+                amount: 0,
+                blinding: Fr::from(1u64),
+                is_dummy: true,
+                merkle_path: MerklePath4Ary::default(),
+            },
+        ],
+        [
+            JoinSplitOutputWitness::dummy(asset_usdc, Fr::from(1u64)),
+            JoinSplitOutputWitness::dummy(asset_usdc, Fr::from(2u64)),
+            JoinSplitOutputWitness::dummy(asset_usdc, Fr::from(3u64)),
+        ],
+        [0xE2; 32],
+    );
+    expect_err_code(
+        send_v1(
+            &mut svm,
+            &relayer,
+            &[],
+            &[to_svm_ix(&try_build_exec_via_escrow_v2(
+                program_id,
+                relayer.pubkey(),
+                POOL_ID,
+                VK_ID_DEFAULT,
+                rk0,
+                ri0,
+                1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                ExecViaEscrowOptions::default(),
+                (usdc, vault_usdc, esc0_usdc, spl_token_id()),
+                (usdt, vault_usdt, esc0_usdt, spl_token_id()),
+                0,
+                None,
+                (None, None, None),
+                &b_burn.proof_192,
+                &b_burn.nf0,
+                &b_burn.nf1,
+                &b_burn.cm0,
+                &b_burn.cm1,
+                &b_burn.cm2,
+                100_000_000,
+                75_000_000,
+                &ost1,
+                &obl1,
+                &dhead1,
+                &dmask1,
+                router_id,
+                &partial_data,
+                router_usdc_usdt.clone(),
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap())],
+            450_000,
+        ),
+        6022,
+        "20% partial fill without REFUND_LEFTOVER MUST revert 6022 (never silently burn!)",
+    );
+
+    // --- (2) Same 20% partial fill WITH EXEC_FLAG_REFUND_LEFTOVER -> lossless AUD1DYN1 + AUD1RFD1! ---
+    let opt_rfd = ExecViaEscrowOptions {
+        refund_leftover: true,
+        ..Default::default()
+    };
+    let ctx_rfd = try_compute_exec_ctx_hash_v2(
+        &program_id,
+        POOL_ID,
+        VK_ID_DEFAULT,
+        1,
+        0,
+        0,
+        opt_rfd,
+        &fr_to_be_bytes(&asset_usdc),
+        100_000_000,
+        0,
+        None,
+        &fr_to_be_bytes(&asset_usdt),
+        75_000_000,
+        &router_id,
+        &router_usdc_usdt,
+        None,
+        &[],
+        &ost1,
+        &obl1,
+        &dhead1,
+        &dmask1,
+        &partial_data,
+        &[],
+    )
+    .unwrap();
+    let b_rfd = prover.build_and_prove(
+        sr0,
+        asset_usdc,
+        asset_usdc,
+        100_000_000,
+        0,
+        ctx_rfd,
+        true,
+        [
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: deps_usdc[0].0,
+                asset_id: asset_usdc,
+                amount: 100_000_000,
+                blinding: deps_usdc[0].1,
+                is_dummy: false,
+                merkle_path: path0,
+            },
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: Fr::from(0u64),
+                asset_id: asset_usdc,
+                amount: 0,
+                blinding: Fr::from(1u64),
+                is_dummy: true,
+                merkle_path: MerklePath4Ary::default(),
+            },
+        ],
+        [
+            JoinSplitOutputWitness::dummy(asset_usdc, Fr::from(1u64)),
+            JoinSplitOutputWitness::dummy(asset_usdc, Fr::from(2u64)),
+            JoinSplitOutputWitness::dummy(asset_usdc, Fr::from(3u64)),
+        ],
+        [0xE3; 32],
+    );
+    let cu_rfd = expect_ok(
+        send_v1(
+            &mut svm,
+            &relayer,
+            &[],
+            &[to_svm_ix(&try_build_exec_via_escrow_v2(
+                program_id,
+                relayer.pubkey(),
+                POOL_ID,
+                VK_ID_DEFAULT,
+                rk0,
+                ri0,
+                1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                opt_rfd,
+                (usdc, vault_usdc, esc0_usdc, spl_token_id()),
+                (usdt, vault_usdt, esc0_usdt, spl_token_id()),
+                0,
+                None,
+                (None, None, None),
+                &b_rfd.proof_192,
+                &b_rfd.nf0,
+                &b_rfd.nf1,
+                &b_rfd.cm0,
+                &b_rfd.cm1,
+                &b_rfd.cm2,
+                100_000_000,
+                75_000_000,
+                &ost1,
+                &obl1,
+                &dhead1,
+                &dmask1,
+                router_id,
+                &partial_data,
+                router_usdc_usdt.clone(),
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap())],
+            500_000,
+        ),
+        "20% partial fill WITH EXEC_FLAG_REFUND_LEFTOVER",
+    );
+    assert_eq!(token_balance(&svm, &vault_usdt), 79_000_000);
+    assert_eq!(token_balance(&svm, &vault_usdc), 220_000_000, "20M leftover swept back to vault_usdc");
+    // Verify BOTH lane 1 leaf 0 (AUD1RFD1 20M USDC) AND leaf 1 (AUD1DYN1 79M USDT) decrypt & verify!
+    let memo_l1 = svm.get_account(&derive_memo_pda(&program_id, POOL_ID, 1, 0).0).unwrap().data;
+    let sub_l1 = svm.get_account(&derive_subtree_pda(&program_id, POOL_ID, 1, 0).0).unwrap().data;
+    assert_eq!(read_u16(&memo_l1, MM_OFF_COUNT), 2);
+    let dec_rfd = try_decrypt_and_verify_memo_entry(
+        &fvk,
+        [memo_l1[MM_OFF_VIEW_TAGS], memo_l1[MM_OFF_VIEW_TAGS + 1]],
+        &read_32(&memo_l1, MM_OFF_EPHEMERAL_PKS),
+        memo_l1[MM_OFF_CIPHERTEXTS..MM_OFF_CIPHERTEXTS + MEMO_CT_LEN].try_into().unwrap(),
+        &read_32(&sub_l1, SB_OFF_LEAVES),
+    )
+    .expect("AUD1RFD1 refund note must decrypt & verify");
+    assert_eq!(dec_rfd.amount, 20_000_000);
+    assert_eq!(dec_rfd.mint, usdc.to_bytes());
+    assert_eq!(dec_rfd.memo_flags, 1);
+    let dec_out = try_decrypt_and_verify_memo_entry(
+        &fvk,
+        [memo_l1[MM_OFF_VIEW_TAGS + 2], memo_l1[MM_OFF_VIEW_TAGS + 3]],
+        &read_32(&memo_l1, MM_OFF_EPHEMERAL_PKS + 32),
+        memo_l1[MM_OFF_CIPHERTEXTS + MEMO_CT_LEN..MM_OFF_CIPHERTEXTS + 2 * MEMO_CT_LEN].try_into().unwrap(),
+        &read_32(&sub_l1, SB_OFF_LEAVES + 32),
+    )
+    .expect("AUD1DYN1 output note must decrypt & verify");
+    assert_eq!(dec_out.amount, 79_000_000);
+    assert_eq!(dec_out.mint, usdt.to_bytes());
+
+    // Spend the refunded AUD1RFD1 note (lane 1, leaf 0) right away via full-exit Transact!
+    let (path_rfd, rk_rfd, ri_rfd, sr_rfd) = reconstruct_witness_with(
+        |a| svm.get_account(a).map(|x| x.data),
+        &program_id,
+        POOL_ID,
+        1,
+        0,
+        alice.view_sk,
+    )
+    .unwrap();
+    let ctx_spend_rfd = compute_transact_ctx_hash(
+        &program_id,
+        POOL_ID,
+        VK_ID_DEFAULT,
+        1,
+        0,
+        ASSET_MODE_PUBLIC,
+        false,
+        Some(&recip_usdc),
+        None,
+        &fr_to_be_bytes(&asset_usdc),
+        20_000_000,
+        0,
+        &[],
+    );
+    let b_spend_rfd = prover.build_and_prove(
+        sr_rfd,
+        asset_usdc,
+        asset_usdc,
+        20_000_000,
+        0,
+        ctx_spend_rfd,
+        true,
+        [
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: dec_rfd.tweak,
+                asset_id: asset_usdc,
+                amount: 20_000_000,
+                blinding: dec_rfd.blinding,
+                is_dummy: false,
+                merkle_path: path_rfd,
+            },
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: Fr::from(0u64),
+                asset_id: asset_usdc,
+                amount: 0,
+                blinding: Fr::from(1u64),
+                is_dummy: true,
+                merkle_path: MerklePath4Ary::default(),
+            },
+        ],
+        [
+            JoinSplitOutputWitness::dummy(asset_usdc, Fr::from(1u64)),
+            JoinSplitOutputWitness::dummy(asset_usdc, Fr::from(2u64)),
+            JoinSplitOutputWitness::dummy(asset_usdc, Fr::from(3u64)),
+        ],
+        [0xE4; 32],
+    );
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &relayer,
+            &[],
+            &[to_svm_ix(&build_transact(
+                program_id,
+                relayer.pubkey(),
+                POOL_ID,
+                VK_ID_DEFAULT,
+                rk_rfd,
+                ri_rfd,
+                1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                ASSET_MODE_PUBLIC,
+                false,
+                Some((usdc, vault_usdc, spl_token_id())),
+                (None, None, None),
+                &b_spend_rfd.proof_192,
+                &b_spend_rfd.nf0,
+                &b_spend_rfd.nf1,
+                &b_spend_rfd.cm0,
+                &b_spend_rfd.cm1,
+                &b_spend_rfd.cm2,
+                20_000_000,
+                0,
+                recip_usdc,
+                Address::default(),
+                &[],
+                &[],
+            ))],
+            300_000,
+        ),
+        "Spend lossless AUD1RFD1 refunded note via Groth16 Transact",
+    );
+    assert_eq!(token_balance(&svm, &vault_usdc), 200_000_000);
+
+    // --- (3) Same-mint yield/lending: USDC -> USDC (+5% yield, escrow_in_ata == escrow_out_ata!) ---
+    let (path1, rk1, ri1, sr1) = reconstruct_witness_with(
+        |a| svm.get_account(a).map(|x| x.data),
+        &program_id,
+        POOL_ID,
+        0,
+        1,
+        alice.view_sk,
+    )
+    .unwrap();
+    let router_same = vec![
+        AudrenAccountMeta::writable(esc0, false),
+        AudrenAccountMeta::writable(esc0_usdc, false),
+        AudrenAccountMeta::writable(dex_usdc, false),
+        AudrenAccountMeta::writable(dex_pool, false),
+        AudrenAccountMeta::writable(dex_usdc, false),
+        AudrenAccountMeta::writable(esc0_usdc, false),
+        AudrenAccountMeta::readonly(usdc, false),
+        AudrenAccountMeta::readonly(usdc, false),
+        AudrenAccountMeta::readonly(spl_token_id(), false),
+        AudrenAccountMeta::readonly(spl_token_id(), false),
+    ];
+    let same_data = dex_swap_spl_to_spl_data(0, 100_000_000, 105_000_000, 6, 6);
+    let (dtw_sm, dbl_sm, dhead_sm, dmask_sm) =
+        prepare_dynamic_note_memo(&alice.view_pk, [0xE5; 32]).unwrap();
+    let ost_sm = fr_to_be_bytes(&derive_stealth_owner(alice.spend_pk, dtw_sm));
+    let obl_sm = fr_to_be_bytes(&dbl_sm);
+    let ctx_sm = try_compute_exec_ctx_hash_v2(
+        &program_id,
+        POOL_ID,
+        VK_ID_DEFAULT,
+        2,
+        0,
+        0,
+        ExecViaEscrowOptions::default(),
+        &fr_to_be_bytes(&asset_usdc),
+        100_000_000,
+        0,
+        None,
+        &fr_to_be_bytes(&asset_usdc),
+        104_000_000,
+        &router_id,
+        &router_same,
+        None,
+        &[],
+        &ost_sm,
+        &obl_sm,
+        &dhead_sm,
+        &dmask_sm,
+        &same_data,
+        &[],
+    )
+    .unwrap();
+    let b_sm = prover.build_and_prove(
+        sr1,
+        asset_usdc,
+        asset_usdc,
+        100_000_000,
+        0,
+        ctx_sm,
+        true,
+        [
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: deps_usdc[1].0,
+                asset_id: asset_usdc,
+                amount: 100_000_000,
+                blinding: deps_usdc[1].1,
+                is_dummy: false,
+                merkle_path: path1,
+            },
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: Fr::from(0u64),
+                asset_id: asset_usdc,
+                amount: 0,
+                blinding: Fr::from(1u64),
+                is_dummy: true,
+                merkle_path: MerklePath4Ary::default(),
+            },
+        ],
+        [
+            JoinSplitOutputWitness::dummy(asset_usdc, Fr::from(1u64)),
+            JoinSplitOutputWitness::dummy(asset_usdc, Fr::from(2u64)),
+            JoinSplitOutputWitness::dummy(asset_usdc, Fr::from(3u64)),
+        ],
+        [0xE6; 32],
+    );
+    let cu_same = expect_ok(
+        send_v1(
+            &mut svm,
+            &relayer,
+            &[],
+            &[to_svm_ix(&try_build_exec_via_escrow_v2(
+                program_id,
+                relayer.pubkey(),
+                POOL_ID,
+                VK_ID_DEFAULT,
+                rk1,
+                ri1,
+                2,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                ExecViaEscrowOptions::default(),
+                (usdc, vault_usdc, esc0_usdc, spl_token_id()),
+                (usdc, vault_usdc, esc0_usdc, spl_token_id()),
+                0,
+                None,
+                (None, None, None),
+                &b_sm.proof_192,
+                &b_sm.nf0,
+                &b_sm.nf1,
+                &b_sm.cm0,
+                &b_sm.cm1,
+                &b_sm.cm2,
+                100_000_000,
+                104_000_000,
+                &ost_sm,
+                &obl_sm,
+                &dhead_sm,
+                &dmask_sm,
+                router_id,
+                &same_data,
+                router_same.clone(),
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap())],
+            450_000,
+        ),
+        "Same-mint USDC->USDC +5% yield ExecViaEscrow",
+    );
+    assert_eq!(token_balance(&svm, &vault_usdc), 205_000_000);
+    assert_eq!(token_balance(&svm, &esc0_usdc), 0);
+
+    // --- (4) EXEC_FLAG_ZERO_OUTPUT (loan repayment: 100M USDC consumed, 0 output, roots_acc READ-ONLY!) ---
+    let (path2, rk2, ri2, sr2) = reconstruct_witness_with(
+        |a| svm.get_account(a).map(|x| x.data),
+        &program_id,
+        POOL_ID,
+        0,
+        2,
+        alice.view_sk,
+    )
+    .unwrap();
+    let repay_data = dex_swap_spl_to_spl_data(0, 100_000_000, 0, 6, 6);
+    let opt_zero = ExecViaEscrowOptions {
+        zero_output: true,
+        ..Default::default()
+    };
+    let ctx_zero = try_compute_exec_ctx_hash_v2(
+        &program_id,
+        POOL_ID,
+        VK_ID_DEFAULT,
+        3,
+        0,
+        0,
+        opt_zero,
+        &fr_to_be_bytes(&asset_usdc),
+        100_000_000,
+        0,
+        None,
+        &fr_to_be_bytes(&asset_usdc),
+        0,
+        &router_id,
+        &router_same,
+        None,
+        &[],
+        &[0u8; 32],
+        &[0u8; 32],
+        &[0u8; 34],
+        &[0u8; 72],
+        &repay_data,
+        &[],
+    )
+    .unwrap();
+    let b_zero = prover.build_and_prove(
+        sr2,
+        asset_usdc,
+        asset_usdc,
+        100_000_000,
+        0,
+        ctx_zero,
+        true,
+        [
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: deps_usdc[2].0,
+                asset_id: asset_usdc,
+                amount: 100_000_000,
+                blinding: deps_usdc[2].1,
+                is_dummy: false,
+                merkle_path: path2,
+            },
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: Fr::from(0u64),
+                asset_id: asset_usdc,
+                amount: 0,
+                blinding: Fr::from(1u64),
+                is_dummy: true,
+                merkle_path: MerklePath4Ary::default(),
+            },
+        ],
+        [
+            JoinSplitOutputWitness::dummy(asset_usdc, Fr::from(1u64)),
+            JoinSplitOutputWitness::dummy(asset_usdc, Fr::from(2u64)),
+            JoinSplitOutputWitness::dummy(asset_usdc, Fr::from(3u64)),
+        ],
+        [0xE7; 32],
+    );
+    let zero_ix = to_svm_ix(
+        &try_build_exec_via_escrow_v2(
+            program_id,
+            relayer.pubkey(),
+            POOL_ID,
+            VK_ID_DEFAULT,
+            rk2,
+            ri2,
+            3,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            opt_zero,
+            (usdc, vault_usdc, esc0_usdc, spl_token_id()),
+            (usdc, vault_usdc, esc0_usdc, spl_token_id()),
+            0,
+            None,
+            (None, None, None),
+            &b_zero.proof_192,
+            &b_zero.nf0,
+            &b_zero.nf1,
+            &b_zero.cm0,
+            &b_zero.cm1,
+            &b_zero.cm2,
+            100_000_000,
+            0,
+            &[0u8; 32],
+            &[0u8; 32],
+            &[0u8; 34],
+            &[0u8; 72],
+            router_id,
+            &repay_data,
+            router_same,
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap(),
+    );
+    assert!(
+        !zero_ix.accounts[2].is_writable,
+        "ZERO_OUTPUT with change_mask=0 & !refund_leftover MUST mark GlobalRootHistory READ-ONLY!"
+    );
+    let cu_zero = expect_ok(
+        send_v1(&mut svm, &relayer, &[], &[zero_ix], 400_000),
+        "EXEC_FLAG_ZERO_OUTPUT loan repayment (0 output, read-only GlobalRootHistory)",
+    );
+    assert_eq!(token_balance(&svm, &vault_usdc), 105_000_000);
+    assert_eq!(
+        read_u64(&svm.get_account(&derive_lane_pda(&program_id, POOL_ID, 3).0).unwrap().data, LN_OFF_NEXT_LEAF),
+        0,
+        "ZERO_OUTPUT appended 0 notes"
+    );
+
+    // --- (5a) EXEC_FLAG_NATIVE_SOL_IN | EXEC_FLAG_REFUND_LEFTOVER (WSOL->SOL->USDT with 15M SOL refund!) ---
+    let (path_sol, rk_sol, ri_sol, sr_sol) = reconstruct_witness_with(
+        |a| svm.get_account(a).map(|x| x.data),
+        &program_id,
+        POOL_ID,
+        0,
+        3,
+        alice.view_sk,
+    )
+    .unwrap();
+    let (dtw_si, dbl_si, dhead_si, dmask_si) =
+        prepare_dynamic_note_memo(&alice.view_pk, [0xE8; 32]).unwrap();
+    let ost_si = fr_to_be_bytes(&derive_stealth_owner(alice.spend_pk, dtw_si));
+    let obl_si = fr_to_be_bytes(&dbl_si);
+    // TAG_SWAP_SOL_TO_SPL (4): amount_in=100M, out=85M USDT, dec=6, leave_dust=15M lamports
+    let mut sol_in_data = Vec::with_capacity(26);
+    sol_in_data.push(4u8);
+    sol_in_data.extend_from_slice(&100_000_000u64.to_le_bytes());
+    sol_in_data.extend_from_slice(&85_000_000u64.to_le_bytes());
+    sol_in_data.push(6u8);
+    sol_in_data.extend_from_slice(&15_000_000u64.to_le_bytes());
+    let router_sol_in = vec![
+        AudrenAccountMeta::writable(esc0, false),
+        AudrenAccountMeta::writable(dex_pool, false),
+        AudrenAccountMeta::writable(dex_usdt, false),
+        AudrenAccountMeta::writable(esc0_usdt, false),
+        AudrenAccountMeta::readonly(usdt, false),
+        AudrenAccountMeta::readonly(spl_token_id(), false),
+        AudrenAccountMeta::readonly(sys_program_id(), false),
+    ];
+    let opt_sol_in = ExecViaEscrowOptions {
+        refund_leftover: true,
+        native_sol_in: true,
+        ..Default::default()
+    };
+    let ctx_sol_in = try_compute_exec_ctx_hash_v2(
+        &program_id,
+        POOL_ID,
+        VK_ID_DEFAULT,
+        3,
+        0,
+        0,
+        opt_sol_in,
+        &fr_to_be_bytes(&asset_wsol),
+        100_000_000,
+        0,
+        None,
+        &fr_to_be_bytes(&asset_usdt),
+        80_000_000,
+        &router_id,
+        &router_sol_in,
+        None,
+        &[],
+        &ost_si,
+        &obl_si,
+        &dhead_si,
+        &dmask_si,
+        &sol_in_data,
+        &[],
+    )
+    .unwrap();
+    let b_sol_in = prover.build_and_prove(
+        sr_sol,
+        asset_wsol,
+        asset_wsol,
+        100_000_000,
+        0,
+        ctx_sol_in,
+        true,
+        [
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: tw_sol,
+                asset_id: asset_wsol,
+                amount: 100_000_000,
+                blinding: bl_sol,
+                is_dummy: false,
+                merkle_path: path_sol,
+            },
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: Fr::from(0u64),
+                asset_id: asset_wsol,
+                amount: 0,
+                blinding: Fr::from(1u64),
+                is_dummy: true,
+                merkle_path: MerklePath4Ary::default(),
+            },
+        ],
+        [
+            JoinSplitOutputWitness::dummy(asset_wsol, Fr::from(1u64)),
+            JoinSplitOutputWitness::dummy(asset_wsol, Fr::from(2u64)),
+            JoinSplitOutputWitness::dummy(asset_wsol, Fr::from(3u64)),
+        ],
+        [0xE9; 32],
+    );
+    let (unwrap_pda_si, _) = derive_unwrap_pda(&program_id, POOL_ID, &b_sol_in.nf0);
+    let cu_sol_in = expect_ok(
+        send_v1(
+            &mut svm,
+            &relayer,
+            &[],
+            &[to_svm_ix(&try_build_exec_via_escrow_v2(
+                program_id,
+                relayer.pubkey(),
+                POOL_ID,
+                VK_ID_DEFAULT,
+                rk_sol,
+                ri_sol,
+                3,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                opt_sol_in,
+                (wsol_mint_id(), vault_wsol, unwrap_pda_si, spl_token_id()),
+                (usdt, vault_usdt, esc0_usdt, spl_token_id()),
+                0,
+                None,
+                (None, None, None),
+                &b_sol_in.proof_192,
+                &b_sol_in.nf0,
+                &b_sol_in.nf1,
+                &b_sol_in.cm0,
+                &b_sol_in.cm1,
+                &b_sol_in.cm2,
+                100_000_000,
+                80_000_000,
+                &ost_si,
+                &obl_si,
+                &dhead_si,
+                &dmask_si,
+                router_id,
+                &sol_in_data,
+                router_sol_in,
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap())],
+            500_000,
+        ),
+        "EXEC_FLAG_NATIVE_SOL_IN | EXEC_FLAG_REFUND_LEFTOVER (15M SOL refund)",
+    );
+    assert_eq!(token_balance(&svm, &vault_wsol), 15_000_000, "15M leftover SOL wrapped back into vault_wsol");
+    assert_eq!(svm.get_account(&esc0).unwrap().lamports, 5_000_000, "escrow lamports restored strictly");
+    assert_eq!(
+        read_u64(&svm.get_account(&derive_lane_pda(&program_id, POOL_ID, 3).0).unwrap().data, LN_OFF_NEXT_LEAF),
+        2,
+        "both AUD1DYN1 USDT + AUD1RFD1 WSOL notes minted on lane 3"
+    );
+
+    // --- (5b) EXEC_EXT_FLAG_NATIVE_SOL_OUT | EXEC_FLAG_FEE_ON_OUTPUT (USDT->Native SOL->WSOL)
+    //          WITH 7_777_777 pre-donated stray lamports on vault_wsol to prove immune to lamport theft! ---
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[sys_ix::transfer(&payer.pubkey(), &vault_wsol, 7_777_777)],
+            50_000,
+        ),
+        "donate 7_777_777 unsynced stray lamports to vault_wsol",
+    );
+    let (path_u, rk_u, ri_u, sr_u) = reconstruct_witness_with(
+        |a| svm.get_account(a).map(|x| x.data),
+        &program_id,
+        POOL_ID,
+        1,
+        1,
+        alice.view_sk,
+    )
+    .unwrap();
+    // TAG_SWAP_SPL_TO_SOL (3): amount_in=79_000_000 USDT, dec=6 -> pays 79_000_000 native SOL to esc0!
+    let mut sol_out_data = Vec::with_capacity(10);
+    sol_out_data.push(3u8);
+    sol_out_data.extend_from_slice(&79_000_000u64.to_le_bytes());
+    sol_out_data.push(6u8);
+    let router_sol_out = vec![
+        AudrenAccountMeta::writable(esc0, false),
+        AudrenAccountMeta::writable(esc0_usdt, false),
+        AudrenAccountMeta::writable(dex_usdt, false),
+        AudrenAccountMeta::writable(dex_pool, false),
+        AudrenAccountMeta::readonly(usdt, false),
+        AudrenAccountMeta::readonly(spl_token_id(), false),
+    ];
+    let opt_sol_out = ExecViaEscrowOptions {
+        fee_on_output: true,
+        native_sol_out: true,
+        ..Default::default()
+    };
+    let (dtw_so, dbl_so, dhead_so, dmask_so) =
+        prepare_dynamic_note_memo(&alice.view_pk, [0xEA; 32]).unwrap();
+    let ost_so = fr_to_be_bytes(&derive_stealth_owner(alice.spend_pk, dtw_so));
+    let obl_so = fr_to_be_bytes(&dbl_so);
+    let ctx_sol_out = try_compute_exec_ctx_hash_v2(
+        &program_id,
+        POOL_ID,
+        VK_ID_DEFAULT,
+        2,
+        0,
+        0,
+        opt_sol_out,
+        &fr_to_be_bytes(&asset_usdt),
+        79_000_000,
+        2_000_000,
+        Some(&relayer_wsol),
+        &fr_to_be_bytes(&asset_wsol),
+        77_000_000,
+        &router_id,
+        &router_sol_out,
+        None,
+        &[],
+        &ost_so,
+        &obl_so,
+        &dhead_so,
+        &dmask_so,
+        &sol_out_data,
+        &[],
+    )
+    .unwrap();
+    let b_sol_out = prover.build_and_prove(
+        sr_u,
+        asset_usdt,
+        asset_usdt,
+        79_000_000,
+        0,
+        ctx_sol_out,
+        true,
+        [
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: dec_out.tweak,
+                asset_id: asset_usdt,
+                amount: 79_000_000,
+                blinding: dec_out.blinding,
+                is_dummy: false,
+                merkle_path: path_u,
+            },
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: Fr::from(0u64),
+                asset_id: asset_usdt,
+                amount: 0,
+                blinding: Fr::from(1u64),
+                is_dummy: true,
+                merkle_path: MerklePath4Ary::default(),
+            },
+        ],
+        [
+            JoinSplitOutputWitness::dummy(asset_usdt, Fr::from(1u64)),
+            JoinSplitOutputWitness::dummy(asset_usdt, Fr::from(2u64)),
+            JoinSplitOutputWitness::dummy(asset_usdt, Fr::from(3u64)),
+        ],
+        [0xEB; 32],
+    );
+    let cu_sol_out = expect_ok(
+        send_v1(
+            &mut svm,
+            &relayer,
+            &[],
+            &[to_svm_ix(&try_build_exec_via_escrow_v2(
+                program_id,
+                relayer.pubkey(),
+                POOL_ID,
+                VK_ID_DEFAULT,
+                rk_u,
+                ri_u,
+                2,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                opt_sol_out,
+                (usdt, vault_usdt, esc0_usdt, spl_token_id()),
+                (wsol_mint_id(), vault_wsol, esc0, spl_token_id()),
+                2_000_000,
+                Some(relayer_wsol),
+                (None, None, None),
+                &b_sol_out.proof_192,
+                &b_sol_out.nf0,
+                &b_sol_out.nf1,
+                &b_sol_out.cm0,
+                &b_sol_out.cm1,
+                &b_sol_out.cm2,
+                79_000_000,
+                77_000_000,
+                &ost_so,
+                &obl_so,
+                &dhead_so,
+                &dmask_so,
+                router_id,
+                &sol_out_data,
+                router_sol_out,
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap())],
+            450_000,
+        ),
+        "EXEC_EXT_FLAG_NATIVE_SOL_OUT | EXEC_FLAG_FEE_ON_OUTPUT (immune to stray lamports)",
+    );
+    assert_eq!(token_balance(&svm, &relayer_wsol), 2_000_000, "relayer received exact 2M WSOL fee");
+    // Verify committed note amount on lane 2 leaf 1 is strictly 77_000_000 (NOT 77_000_000 + 7_777_777!)
+    let memo_l2 = svm.get_account(&derive_memo_pda(&program_id, POOL_ID, 2, 0).0).unwrap().data;
+    let sub_l2 = svm.get_account(&derive_subtree_pda(&program_id, POOL_ID, 2, 0).0).unwrap().data;
+    let dec_so = try_decrypt_and_verify_memo_entry(
+        &fvk,
+        [memo_l2[MM_OFF_VIEW_TAGS + 2], memo_l2[MM_OFF_VIEW_TAGS + 3]],
+        &read_32(&memo_l2, MM_OFF_EPHEMERAL_PKS + 32),
+        memo_l2[MM_OFF_CIPHERTEXTS + MEMO_CT_LEN..MM_OFF_CIPHERTEXTS + 2 * MEMO_CT_LEN].try_into().unwrap(),
+        &read_32(&sub_l2, SB_OFF_LEAVES + 32),
+    )
+    .expect("NATIVE_SOL_OUT dynamic WSOL note must decrypt & verify");
+    assert_eq!(
+        dec_so.amount, 77_000_000,
+        "committed WSOL note MUST equal exact user_gross_out (77M), immune to 7.77M stray lamports!"
+    );
+
+    // --- (6) EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS against TAG_STRICT_HOOK_SWAP (Token-2022 TransferHook!) ---
+    let hook_mint = create_t22_hook_mint(&mut svm, &payer, 6, hook_id);
+    let extra_meta_pda =
+        Address::find_program_address(&[b"extra-account-metas", hook_mint.as_ref()], &hook_id).0;
+    let hook_state_pda =
+        Address::find_program_address(&[b"hook_state", hook_mint.as_ref()], &hook_id).0;
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[Instruction {
+                program_id: hook_id,
+                accounts: vec![
+                    AccountMeta::new(payer.pubkey(), true),
+                    AccountMeta::new_readonly(hook_mint, false),
+                    AccountMeta::new(extra_meta_pda, false),
+                    AccountMeta::new(hook_state_pda, false),
+                    AccountMeta::new_readonly(sys_program_id(), false),
+                ],
+                data: vec![0u8],
+            }],
+            200_000,
+        ),
+        "init hook_mint extra metas for ExecViaEscrow",
+    );
+    let payer_hk = create_canonical_ata(&mut svm, &payer, payer.pubkey(), hook_mint, token_2022_id());
+    let vault_hk = create_canonical_ata(&mut svm, &payer, va, hook_mint, token_2022_id());
+    let esc0_hk = create_canonical_ata(&mut svm, &payer, esc0, hook_mint, token_2022_id());
+    let dex_hk = create_canonical_ata(&mut svm, &payer, dex_pool, hook_mint, token_2022_id());
+    mint_to(&mut svm, &payer, token_2022_id(), hook_mint, payer_hk, 50_000_000);
+    mint_to(&mut svm, &payer, token_2022_id(), hook_mint, dex_hk, 50_000_000);
+
+    let hook_only_metas = vec![
+        AudrenAccountMeta::readonly(extra_meta_pda, false),
+        AudrenAccountMeta::writable(hook_state_pda, false),
+        AudrenAccountMeta::readonly(hook_id, false),
+    ];
+    let (tw_hk, bl_hk, memo_hk) =
+        encrypt_note_memo(&alice.view_pk, [0xEC; 32], 40_000_000, &hook_mint.to_bytes()).unwrap();
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_deposit(
+                program_id,
+                payer.pubkey(),
+                POOL_ID,
+                hook_mint,
+                payer_hk,
+                vault_hk,
+                token_2022_id(),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                false,
+                false,
+                40_000_000,
+                derive_stealth_owner(alice.spend_pk, tw_hk),
+                bl_hk,
+                &memo_hk,
+                &hook_only_metas,
+            ))],
+            250_000,
+        ),
+        "Deposit TransferHook mint for strict ExecViaEscrow test",
+    );
+    assert_eq!(read_u64(&svm.get_account(&hook_state_pda).unwrap().data, 0), 1);
+
+    // Swap 40M hook_mint -> 39M USDT via TAG_STRICT_HOOK_SWAP (2):
+    //   router_accounts = 10 base + 3 in_hook = 13 EXACT accounts;
+    //   hook_accounts   = 3 accounts passed SEPARATELY via EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS!
+    let (path_hk, rk_hk, ri_hk, sr_hk) = reconstruct_witness_with(
+        |a| svm.get_account(a).map(|x| x.data),
+        &program_id,
+        POOL_ID,
+        0,
+        4,
+        alice.view_sk,
+    )
+    .unwrap();
+    let asset_hk = asset_id_for_mint(Some(&hook_mint));
+    let mut strict_hk_data = Vec::with_capacity(21);
+    strict_hk_data.push(2u8); // TAG_STRICT_HOOK_SWAP
+    strict_hk_data.extend_from_slice(&40_000_000u64.to_le_bytes());
+    strict_hk_data.extend_from_slice(&39_000_000u64.to_le_bytes());
+    strict_hk_data.push(6u8);
+    strict_hk_data.push(6u8);
+    strict_hk_data.push(3u8); // in_hook_cnt
+    strict_hk_data.push(0u8); // out_hook_cnt
+    let mut router_hk_accs = vec![
+        AudrenAccountMeta::writable(esc0, false),
+        AudrenAccountMeta::writable(esc0_hk, false),
+        AudrenAccountMeta::writable(dex_hk, false),
+        AudrenAccountMeta::writable(dex_pool, false),
+        AudrenAccountMeta::writable(dex_usdt, false),
+        AudrenAccountMeta::writable(esc0_usdt, false),
+        AudrenAccountMeta::readonly(hook_mint, false),
+        AudrenAccountMeta::readonly(usdt, false),
+        AudrenAccountMeta::readonly(token_2022_id(), false),
+        AudrenAccountMeta::readonly(spl_token_id(), false),
+    ];
+    router_hk_accs.extend_from_slice(&hook_only_metas);
+    let opt_sep_hk = ExecViaEscrowOptions {
+        separate_hook_accounts: true,
+        ..Default::default()
+    };
+    let (dtw_hk, dbl_hk, dhead_hk, dmask_hk) =
+        prepare_dynamic_note_memo(&alice.view_pk, [0xED; 32]).unwrap();
+    let ost_hk = fr_to_be_bytes(&derive_stealth_owner(alice.spend_pk, dtw_hk));
+    let obl_hk = fr_to_be_bytes(&dbl_hk);
+    let ctx_hk = try_compute_exec_ctx_hash_v2(
+        &program_id,
+        POOL_ID,
+        VK_ID_DEFAULT,
+        1,
+        0,
+        0,
+        opt_sep_hk,
+        &fr_to_be_bytes(&asset_hk),
+        40_000_000,
+        0,
+        None,
+        &fr_to_be_bytes(&asset_usdt),
+        38_000_000,
+        &router_id,
+        &router_hk_accs,
+        None,
+        &[],
+        &ost_hk,
+        &obl_hk,
+        &dhead_hk,
+        &dmask_hk,
+        &strict_hk_data,
+        &[],
+    )
+    .unwrap();
+    let b_hk = prover.build_and_prove(
+        sr_hk,
+        asset_hk,
+        asset_hk,
+        40_000_000,
+        0,
+        ctx_hk,
+        true,
+        [
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: tw_hk,
+                asset_id: asset_hk,
+                amount: 40_000_000,
+                blinding: bl_hk,
+                is_dummy: false,
+                merkle_path: path_hk,
+            },
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: Fr::from(0u64),
+                asset_id: asset_hk,
+                amount: 0,
+                blinding: Fr::from(1u64),
+                is_dummy: true,
+                merkle_path: MerklePath4Ary::default(),
+            },
+        ],
+        [
+            JoinSplitOutputWitness::dummy(asset_hk, Fr::from(1u64)),
+            JoinSplitOutputWitness::dummy(asset_hk, Fr::from(2u64)),
+            JoinSplitOutputWitness::dummy(asset_hk, Fr::from(3u64)),
+        ],
+        [0xEE; 32],
+    );
+    let cu_sep_hk = expect_ok(
+        send_v1(
+            &mut svm,
+            &relayer,
+            &[],
+            &[to_svm_ix(&try_build_exec_via_escrow_v2(
+                program_id,
+                relayer.pubkey(),
+                POOL_ID,
+                VK_ID_DEFAULT,
+                rk_hk,
+                ri_hk,
+                1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                opt_sep_hk,
+                (hook_mint, vault_hk, esc0_hk, token_2022_id()),
+                (usdt, vault_usdt, esc0_usdt, spl_token_id()),
+                0,
+                None,
+                (None, None, None),
+                &b_hk.proof_192,
+                &b_hk.nf0,
+                &b_hk.nf1,
+                &b_hk.cm0,
+                &b_hk.cm1,
+                &b_hk.cm2,
+                40_000_000,
+                38_000_000,
+                &ost_hk,
+                &obl_hk,
+                &dhead_hk,
+                &dmask_hk,
+                router_id,
+                &strict_hk_data,
+                router_hk_accs,
+                &hook_only_metas,
+                &[],
+                &[],
+            )
+            .unwrap())],
+            500_000,
+        ),
+        "EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS against TAG_STRICT_HOOK_SWAP (Token-2022 TransferHook)",
+    );
+    assert_eq!(
+        read_u64(&svm.get_account(&hook_state_pda).unwrap().data, 0),
+        3,
+        "hook fired on deposit (1), vault->escrow (2), and escrow->dex (3)"
+    );
+    assert_eq!(token_balance(&svm, &vault_hk), 0);
+    assert_eq!(token_balance(&svm, &esc0_hk), 0);
+    println!(
+        "  [TEST 16 v1.5.0 NEUTRAL EXEC PASSED] refund={cu_rfd} CU | same_mint={cu_same} CU | zero_out={cu_zero} CU | sol_in={cu_sol_in} CU | sol_out={cu_sol_out} CU | sep_hook={cu_sep_hk} CU"
+    );
+}
+
+// ============================================================================
+// TEST 17: Exhaustive Adversarial Router (Modes 2,3,4,5,6,8,9,10,11,12) &
+//          Adversarial TransferHook Signer-Escalation Firewall Verification
+// ============================================================================
+#[test]
+fn test_v150_all_adversarial_firewall_and_hook_attacks() {
+    let program_id = Address::new_from_array(AUDREN_PROGRAM_ID);
+    let router_id = Keypair::new().pubkey();
+    let hook_id = Keypair::new().pubkey();
+    let mut svm = new_svm(program_id, Some(router_id), Some(hook_id));
+    let prover = AudrenProver::from_canonical_pk();
+
+    let payer = Keypair::new();
+    let relayer = Keypair::new();
+    let attacker = Keypair::new();
+    svm.airdrop(&payer.pubkey(), 200_000_000_000).unwrap();
+    svm.airdrop(&relayer.pubkey(), 100_000_000_000).unwrap();
+    svm.airdrop(&attacker.pubkey(), 10_000_000_000).unwrap();
+    svm.warp_to_slot(300);
+    let _vault_wsol = bootstrap_pool(&mut svm, program_id, &payer, 4);
+
+    let alice = AudrenKeys::from_seed(&[0xF9u8; 32]);
+    let (va, _) = derive_vault_auth_pda(&program_id, POOL_ID);
+    let (esc0, _) = derive_escrow_pda(&program_id, POOL_ID, 0);
+    svm.airdrop(&esc0, 20_000_000).unwrap();
+
+    let dex_pool = dex_pool_pda(&router_id);
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[dex_init_ix(router_id, payer.pubkey(), 10_000, 10_000_000_000)],
+            200_000,
+        ),
+        "init adversarial mock router",
+    );
+
+    // Use Token-2022 mint_in so Modes 4 & 9 (Reallocate MemoTransfer / CpiGuard) execute natively!
+    let mint_in = create_t22_fee_mint(&mut svm, &payer, 6, 0, 0);
+    let mint_out = create_spl_mint(&mut svm, &payer, 6);
+    let other_mint = create_spl_mint(&mut svm, &payer, 6);
+    let brand_new_mint = create_spl_mint(&mut svm, &payer, 6);
+
+    let payer_in = create_canonical_ata(&mut svm, &payer, payer.pubkey(), mint_in, token_2022_id());
+    let vault_in = create_canonical_ata(&mut svm, &payer, va, mint_in, token_2022_id());
+    let esc0_in = create_canonical_ata(&mut svm, &payer, esc0, mint_in, token_2022_id());
+    // Pre-fund esc0_in with extra rent lamports so Token-2022 Reallocate (Modes 4 & 9) succeeds inside
+    // the adversarial router CPI and is strictly caught by Audren's post-CPI firewall (Custom 6032)!
+    svm.airdrop(&esc0_in, 10_000_000).unwrap();
+    let dex_in = create_canonical_ata(&mut svm, &payer, dex_pool, mint_in, token_2022_id());
+
+    let vault_out = create_canonical_ata(&mut svm, &payer, va, mint_out, spl_token_id());
+    let esc0_out = create_canonical_ata(&mut svm, &payer, esc0, mint_out, spl_token_id());
+    let dex_out = create_canonical_ata(&mut svm, &payer, dex_pool, mint_out, spl_token_id());
+
+    let other_esc_ata = create_canonical_ata(&mut svm, &payer, esc0, other_mint, spl_token_id());
+    let new_esc_ata = derive_ata(&esc0, &spl_token_id(), &brand_new_mint);
+
+    mint_to(&mut svm, &payer, token_2022_id(), mint_in, payer_in, 100_000_000);
+    mint_to(&mut svm, &payer, spl_token_id(), mint_out, dex_out, 500_000_000);
+
+    let (tw, bl, memo) =
+        encrypt_note_memo(&alice.view_pk, [0x91; 32], 50_000_000, &mint_in.to_bytes()).unwrap();
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_deposit(
+                program_id,
+                payer.pubkey(),
+                POOL_ID,
+                mint_in,
+                payer_in,
+                vault_in,
+                token_2022_id(),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                false,
+                false,
+                50_000_000,
+                derive_stealth_owner(alice.spend_pk, tw),
+                bl,
+                &memo,
+                &[],
+            ))],
+            200_000,
+        ),
+        "deposit mint_in for adversarial suite",
+    );
+
+    let (path, rk, ri, sr) = reconstruct_witness_with(
+        |a| svm.get_account(a).map(|x| x.data),
+        &program_id,
+        POOL_ID,
+        0,
+        0,
+        alice.view_sk,
+    )
+    .unwrap();
+    let asset_in = asset_id_for_mint(Some(&mint_in));
+    let asset_out = asset_id_for_mint(Some(&mint_out));
+    let base_accs = vec![
+        AudrenAccountMeta::writable(esc0, false),
+        AudrenAccountMeta::writable(esc0_in, false),
+        AudrenAccountMeta::writable(dex_in, false),
+        AudrenAccountMeta::writable(dex_pool, false),
+        AudrenAccountMeta::writable(dex_out, false),
+        AudrenAccountMeta::writable(esc0_out, false),
+        AudrenAccountMeta::readonly(mint_in, false),
+        AudrenAccountMeta::readonly(mint_out, false),
+        AudrenAccountMeta::readonly(token_2022_id(), false),
+        AudrenAccountMeta::readonly(spl_token_id(), false),
+    ];
+
+    let attack_cases: Vec<(u8, &str, Vec<AudrenAccountMeta>, Option<u32>)> = vec![
+        (
+            2,
+            "Mode 2: cross-mint SetAuthority(AccountOwner) on other_esc_ata",
+            vec![
+                AudrenAccountMeta::writable(other_esc_ata, false),
+                AudrenAccountMeta::readonly(spl_token_id(), false),
+                AudrenAccountMeta::readonly(attacker.pubkey(), false),
+            ],
+            Some(6032),
+        ),
+        (
+            3,
+            "Mode 3: drain SOL lamports from escrow_acc",
+            vec![
+                AudrenAccountMeta::writable(attacker.pubkey(), false),
+                AudrenAccountMeta::readonly(sys_program_id(), false),
+            ],
+            Some(6031),
+        ),
+        (
+            4,
+            "Mode 4: Token-2022 MemoTransfer poisoning on escrow_in_ata",
+            vec![AudrenAccountMeta::readonly(sys_program_id(), false)],
+            Some(6032),
+        ),
+        (
+            5,
+            "Mode 5: Approve attacker delegate on escrow_in_ata",
+            vec![AudrenAccountMeta::readonly(attacker.pubkey(), false)],
+            Some(6032),
+        ),
+        (
+            6,
+            "Mode 6: CreateIdempotent + hijack brand-new canonical escrow ATA",
+            vec![
+                AudrenAccountMeta::readonly(attacker.pubkey(), false),
+                AudrenAccountMeta::readonly(sys_program_id(), false),
+                AudrenAccountMeta::writable(new_esc_ata, false),
+                AudrenAccountMeta::readonly(brand_new_mint, false),
+                AudrenAccountMeta::readonly(spl_token_id(), false),
+                AudrenAccountMeta::readonly(ata_program_id(), false),
+            ],
+            Some(6032),
+        ),
+        (
+            8,
+            "Mode 8: SetAuthority(CloseAccount) on other_esc_ata",
+            vec![
+                AudrenAccountMeta::writable(other_esc_ata, false),
+                AudrenAccountMeta::readonly(spl_token_id(), false),
+                AudrenAccountMeta::readonly(attacker.pubkey(), false),
+            ],
+            Some(6032),
+        ),
+        (
+            9,
+            "Mode 9: Token-2022 Reallocate([CpiGuard]) TLV resize on escrow_in_ata",
+            vec![AudrenAccountMeta::readonly(sys_program_id(), false)],
+            Some(6032),
+        ),
+        (
+            10,
+            "Mode 10: SystemProgram::Allocate(escrow, 64) keeping System owner",
+            vec![AudrenAccountMeta::readonly(sys_program_id(), false)],
+            Some(6031),
+        ),
+        (
+            11,
+            "Mode 11: payer signer-escalation SystemProgram::Transfer(payer -> attacker)",
+            vec![
+                AudrenAccountMeta::writable(relayer.pubkey(), false),
+                AudrenAccountMeta::writable(attacker.pubkey(), false),
+                AudrenAccountMeta::readonly(sys_program_id(), false),
+            ],
+            None, // fails inside CPI with MissingRequiredSignature / PrivilegeEscalation
+        ),
+        (
+            12,
+            "Mode 12: CloseAccount on escrow_in_ata itself",
+            vec![AudrenAccountMeta::writable(attacker.pubkey(), false)],
+            Some(6032),
+        ),
+    ];
+
+    for (mode, label, extra_accs, expected_custom) in attack_cases {
+        let mut r_accs = base_accs.clone();
+        r_accs.extend(extra_accs);
+        let r_data = dex_swap_spl_to_spl_data(mode, 50_000_000, 49_000_000, 6, 6);
+        let (dtw, dbl, dhead, dmask) =
+            prepare_dynamic_note_memo(&alice.view_pk, [0xA0 + mode; 32]).unwrap();
+        let ost = fr_to_be_bytes(&derive_stealth_owner(alice.spend_pk, dtw));
+        let obl = fr_to_be_bytes(&dbl);
+        let extra_wr: Vec<Address> = if mode == 11 { vec![relayer.pubkey()] } else { vec![] };
+        let ctx = try_compute_exec_ctx_hash_v2(
+            &program_id,
+            POOL_ID,
+            VK_ID_DEFAULT,
+            1,
+            0,
+            0,
+            ExecViaEscrowOptions::default(),
+            &fr_to_be_bytes(&asset_in),
+            50_000_000,
+            0,
+            None,
+            &fr_to_be_bytes(&asset_out),
+            48_000_000,
+            &router_id,
+            &r_accs,
+            None,
+            &extra_wr,
+            &ost,
+            &obl,
+            &dhead,
+            &dmask,
+            &r_data,
+            &[],
+        )
+        .unwrap();
+        let b = prover.build_and_prove(
+            sr,
+            asset_in,
+            asset_in,
+            50_000_000,
+            0,
+            ctx,
+            true,
+            [
+                JoinSplitInputWitness {
+                    spend_sk: alice.spend_sk,
+                    tweak: tw,
+                    asset_id: asset_in,
+                    amount: 50_000_000,
+                    blinding: bl,
+                    is_dummy: false,
+                    merkle_path: path.clone(),
+                },
+                JoinSplitInputWitness {
+                    spend_sk: alice.spend_sk,
+                    tweak: Fr::from(0u64),
+                    asset_id: asset_in,
+                    amount: 0,
+                    blinding: Fr::from(1u64),
+                    is_dummy: true,
+                    merkle_path: MerklePath4Ary::default(),
+                },
+            ],
+            [
+                JoinSplitOutputWitness::dummy(asset_in, Fr::from(1u64)),
+                JoinSplitOutputWitness::dummy(asset_in, Fr::from(2u64)),
+                JoinSplitOutputWitness::dummy(asset_in, Fr::from(3u64)),
+            ],
+            [0xB0 + mode; 32],
+        );
+        let res = send_v1(
+            &mut svm,
+            &relayer,
+            &[],
+            &[to_svm_ix(&try_build_exec_via_escrow_v2(
+                program_id,
+                relayer.pubkey(),
+                POOL_ID,
+                VK_ID_DEFAULT,
+                rk,
+                ri,
+                1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                ExecViaEscrowOptions::default(),
+                (mint_in, vault_in, esc0_in, token_2022_id()),
+                (mint_out, vault_out, esc0_out, spl_token_id()),
+                0,
+                None,
+                (None, None, None),
+                &b.proof_192,
+                &b.nf0,
+                &b.nf1,
+                &b.cm0,
+                &b.cm1,
+                &b.cm2,
+                50_000_000,
+                48_000_000,
+                &ost,
+                &obl,
+                &dhead,
+                &dmask,
+                router_id,
+                &r_data,
+                r_accs,
+                &[],
+                &extra_wr,
+                &[],
+            )
+            .unwrap())],
+            500_000,
+        );
+        if let Some(code) = expected_custom {
+            expect_err_code(res, code, label);
+        } else {
+            assert!(res.is_err(), "{label}: MUST fail");
+        }
+    }
+
+    // --- Adversarial TransferHook attack_mode == 1 (payer signer escalation on Deposit!) ---
+    let evil_hook_mint = create_t22_hook_mint(&mut svm, &payer, 6, hook_id);
+    let evil_extra = Address::find_program_address(
+        &[b"extra-account-metas", evil_hook_mint.as_ref()],
+        &hook_id,
+    )
+    .0;
+    let evil_state =
+        Address::find_program_address(&[b"hook_state", evil_hook_mint.as_ref()], &hook_id).0;
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[
+                Instruction {
+                    program_id: hook_id,
+                    accounts: vec![
+                        AccountMeta::new(payer.pubkey(), true),
+                        AccountMeta::new_readonly(evil_hook_mint, false),
+                        AccountMeta::new(evil_extra, false),
+                        AccountMeta::new(evil_state, false),
+                        AccountMeta::new_readonly(sys_program_id(), false),
+                        AccountMeta::new_readonly(payer.pubkey(), false),
+                    ],
+                    data: vec![0u8, 1u8],
+                },
+                Instruction {
+                    program_id: hook_id,
+                    accounts: vec![AccountMeta::new(evil_state, false)],
+                    data: vec![1u8, 1u8], // attack_mode = 1 (steal 1_000_000 from accounts[6] = payer)
+                },
+            ],
+            250_000,
+        ),
+        "init adversarial TransferHook (attack_mode=1)",
+    );
+    let payer_evil = create_canonical_ata(&mut svm, &payer, payer.pubkey(), evil_hook_mint, token_2022_id());
+    let vault_evil = create_canonical_ata(&mut svm, &payer, va, evil_hook_mint, token_2022_id());
+    mint_to(&mut svm, &payer, token_2022_id(), evil_hook_mint, payer_evil, 10_000_000);
+    let (tw_ev, bl_ev, memo_ev) =
+        encrypt_note_memo(&alice.view_pk, [0x9F; 32], 5_000_000, &evil_hook_mint.to_bytes()).unwrap();
+    let ev_res = send_v1(
+        &mut svm,
+        &payer,
+        &[],
+        &[to_svm_ix(&build_deposit(
+            program_id,
+            payer.pubkey(),
+            POOL_ID,
+            evil_hook_mint,
+            payer_evil,
+            vault_evil,
+            token_2022_id(),
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            false,
+            false,
+            5_000_000,
+            derive_stealth_owner(alice.spend_pk, tw_ev),
+            bl_ev,
+            &memo_ev,
+            &[
+                AudrenAccountMeta::readonly(evil_extra, false),
+                AudrenAccountMeta::writable(evil_state, false),
+                AudrenAccountMeta::writable(payer.pubkey(), false),
+                AudrenAccountMeta::readonly(hook_id, false),
+            ],
+        ))],
+        300_000,
+    );
+    assert!(
+        ev_res.is_err(),
+        "Adversarial TransferHook signer escalation MUST be rejected (Audren strips is_signer!)"
+    );
+    println!("  [TEST 17 ADVERSARIAL FIREWALL PASSED] All 10 remaining router attacks (Modes 2,3,4,5,6,8,9,10,11,12) + TransferHook signer escalation BLOCKED!");
 }

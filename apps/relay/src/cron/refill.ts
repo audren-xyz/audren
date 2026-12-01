@@ -329,22 +329,14 @@ async function refillSinglePayer(
             continue
           }
 
-          // Cross-ATA drain protection: forbid any other relayer-owned token account or extra signer
-          // inside `built.swapInstruction.accounts`, and watch all non-zero `otherOwnedAtas` during
-          // pinned pre-flight simulation.
+          // Cross-ATA drain protection: allow multi-hop bridge ATAs (e.g. EURC -> USDC -> WSOL)
+          // ONLY when every referenced other relayer-owned ATA is guaranteed to be watched in the
+          // slot-pinned pre/post simulation invariant (zero balance decrease and zero owner/delegate/
+          // close_authority/lamport tampering), and forbid any unexpected signer.
           const otherOwnedAtas = new Set<string>(allRelayerTokenAccounts)
           otherOwnedAtas.delete(acc.ata)
           otherOwnedAtas.delete(wsolAtaB58)
 
-          const forbiddenOtherAta = built.swapInstruction.accounts.find((a) =>
-            otherOwnedAtas.has(a.pubkey),
-          )
-          if (forbiddenOtherAta) {
-            details.push(
-              `Skipped refill swap for ${acc.mint.slice(0, 6)}…: swap instruction references other relayer-owned token account ${forbiddenOtherAta.pubkey}`,
-            )
-            continue
-          }
           const unexpectedSigner = built.swapInstruction.accounts.find(
             (a) => a.isSigner && a.pubkey !== relayerB58,
           )
@@ -355,12 +347,64 @@ async function refillSinglePayer(
             continue
           }
 
-          // Prioritize canonical `selfPayFeeMints` non-zero ATAs first, then remaining non-zero
-          // `otherOwnedAtas` (capped at 59 extra accounts so `simulateTransaction` stays <= 62 watch addrs
-          // alongside `[relayerB58, wsolAtaB58, acc.ata]`).
+          // Compute verified multi-hop intermediate bridge ATAs explicitly present in `winner.routePlan`
+          // (e.g. EURC -> USDC -> WSOL) so legitimate multi-hop refills are not self-blocked while
+          // arbitrary unreferenced other relayer-owned ATAs are still rejected BEFORE simulation.
+          const verifiedBridgeAtas = new Set<string>()
+          if (Array.isArray(winner.routePlan) && winner.routePlan.length > 1) {
+            for (const leg of winner.routePlan) {
+              for (const m of [leg?.swapInfo?.inputMint, leg?.swapInfo?.outputMint]) {
+                if (!m || m === acc.mint || m === WSOL_MINT_STR) continue
+                try {
+                  const mb = base58Decode(m)
+                  if (mb.length !== 32) continue
+                  verifiedBridgeAtas.add(
+                    base58Encode(deriveAta(relayerPubkey, CLASSIC_TOKEN_PROGRAM_ID, mb)),
+                  )
+                  verifiedBridgeAtas.add(
+                    base58Encode(deriveAta(relayerPubkey, TOKEN_2022_PROGRAM_ID, mb)),
+                  )
+                } catch {
+                  // Ignore malformed routePlan mint
+                }
+              }
+            }
+          }
+
+          const referencedOtherAtas: string[] = []
+          const seenReferencedOther = new Set<string>()
+          let forbiddenOtherAta: string | null = null
+          const nonZeroByAta = new Set(nonZero.map((o) => o.ata))
+          for (const ixAcc of built.swapInstruction.accounts) {
+            if (!otherOwnedAtas.has(ixAcc.pubkey)) continue
+            if (!verifiedBridgeAtas.has(ixAcc.pubkey) || nonZeroByAta.has(ixAcc.pubkey)) {
+              forbiddenOtherAta = ixAcc.pubkey
+              break
+            }
+            if (!seenReferencedOther.has(ixAcc.pubkey)) {
+              seenReferencedOther.add(ixAcc.pubkey)
+              referencedOtherAtas.push(ixAcc.pubkey)
+            }
+          }
+          if (forbiddenOtherAta) {
+            details.push(
+              `Skipped refill swap for ${acc.mint.slice(0, 6)}…: swap instruction references other relayer-owned token account ${forbiddenOtherAta}`,
+            )
+            continue
+          }
+          if (referencedOtherAtas.length > 4) {
+            details.push(
+              `Skipped refill swap for ${acc.mint.slice(0, 6)}…: swap instruction references too many intermediate bridge ATAs (${referencedOtherAtas.length})`,
+            )
+            continue
+          }
+
+          // Prioritize referenced empty bridge ATAs first, then canonical `selfPayFeeMints` non-zero
+          // ATAs, then remaining non-zero `otherOwnedAtas` (capped at 59 extra accounts so
+          // `simulateTransaction` stays <= 62 watch addrs alongside `[relayerB58, wsolAtaB58, acc.ata]`).
           const nonZeroOtherCanonical: string[] = []
           const nonZeroOtherExtra: string[] = []
-          const seenWatchedOther = new Set<string>()
+          const seenWatchedOther = new Set<string>(referencedOtherAtas)
           for (const owned of nonZero) {
             if (!otherOwnedAtas.has(owned.ata) || seenWatchedOther.has(owned.ata)) continue
             seenWatchedOther.add(owned.ata)
@@ -370,7 +414,11 @@ async function refillSinglePayer(
               nonZeroOtherExtra.push(owned.ata)
             }
           }
-          const watchedOtherAtas = [...nonZeroOtherCanonical, ...nonZeroOtherExtra].slice(0, 59)
+          const watchedOtherAtas = [
+            ...referencedOtherAtas,
+            ...nonZeroOtherCanonical,
+            ...nonZeroOtherExtra,
+          ].slice(0, 59)
           const watchAddresses = [relayerB58, wsolAtaB58, acc.ata, ...watchedOtherAtas]
 
           const [bh, initialPreCtx] = await Promise.all([

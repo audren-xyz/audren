@@ -45,8 +45,12 @@ use crate::{
         AudrenError, ASSET_ID_DOMAIN, ASSET_MODE_PRIVATE, ASSET_MODE_PUBLIC, ATA_PROGRAM_ID,
         CTX_DOMAIN_EXEC_VIA_ESCROW, CTX_DOMAIN_ROUTER_ACCOUNTS, CTX_DOMAIN_TRANSACT,
         DEPOSIT_FLAG_FEE_FROM_AMOUNT, DEPOSIT_FLAG_NATIVE_SOL, DYN_MEMO_HEAD_LEN, DYN_MEMO_MAGIC,
-        ELGAMAL_REGISTRY_ID, EPOCH_RING_LEN, ESCROW_SEED, EXEC_FLAG_FEE_ON_OUTPUT,
-        GROTH16_PROOF_LEN, LANE_MAGIC, LANE_RENT_MAGIC, LANE_RENT_SEED, LANE_SEED, LANE_STATE_LEN,
+        DYN_REFUND_MAGIC, ELGAMAL_REGISTRY_ID, EPOCH_RING_LEN, ESCROW_SEED,
+        EXEC_EXT_FLAG_NATIVE_SOL_OUT, EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS,
+        EXEC_FLAG_EXTENDED, EXEC_FLAG_FEE_ON_OUTPUT, EXEC_FLAG_NATIVE_SOL_IN,
+        EXEC_FLAG_REFUND_LEFTOVER, EXEC_FLAG_ZERO_OUTPUT, EXEC_MAX_DUST_SWEEP_ABS,
+        EXEC_MAX_DUST_SWEEP_BPS, GROTH16_PROOF_LEN, KDF_DOMAIN_REFUND_BLIND,
+        KDF_DOMAIN_REFUND_MASK_0, KDF_DOMAIN_REFUND_MASK_1, KDF_DOMAIN_REFUND_MASK_2, LANE_MAGIC, LANE_RENT_MAGIC, LANE_RENT_SEED, LANE_SEED, LANE_STATE_LEN,
         LN_OFF_BUMP, LN_OFF_CURRENT_ROOT, LN_OFF_LANE_ID, LN_OFF_MAGIC, LN_OFF_NEXT_LEAF,
         LN_OFF_NF_COUNT, LN_OFF_POOL_ID, LN_OFF_RENT_BUMP, LN_OFF_VERSION, MAX_CPI_ACCOUNT_ALLOC,
         MAX_ROOT_EPOCH_INTERVAL, MEMO_CT_LEN, MEMO_ENTRY_WIRE_LEN, MEMO_MAGIC, MEMO_NOTES_PER_PAGE,
@@ -423,18 +427,18 @@ impl WatchedEscrowBuf {
         amount: u64,
         lamports: u64,
         data_len: u16,
-    ) {
-        if self.len < MAX_ROUTER_CPI_ACCOUNTS {
-            self.entries[self.len] = WatchedEscrowSnap {
-                idx: idx as u8,
-                data_len,
-                amount,
-                lamports,
-                token_program,
-                mint,
-            };
-            self.len += 1;
-        }
+    ) -> ProgramResult {
+        ensure(self.len < MAX_ROUTER_CPI_ACCOUNTS, AudrenError::InvalidAccount)?;
+        self.entries[self.len] = WatchedEscrowSnap {
+            idx: idx as u8,
+            data_len,
+            amount,
+            lamports,
+            token_program,
+            mint,
+        };
+        self.len += 1;
+        Ok(())
     }
 
     #[inline(always)]
@@ -613,7 +617,7 @@ struct TokenSecuritySnapshot {
     amount: u64,
     is_frozen: bool,
     has_delegate: bool,
-    close_authority: Option<Address>,
+    has_close_authority: bool,
     data_len: u16,
     has_restrictive_ext: bool,
 }
@@ -646,12 +650,9 @@ fn parse_token_account_security(
         [1, 0, 0, 0] => true,
         _ => return None,
     };
-    let close_authority = match &data[129..133] {
-        [0, 0, 0, 0] => None,
-        [1, 0, 0, 0] => {
-            let ca_bytes: [u8; 32] = data[133..165].try_into().ok()?;
-            Some(Address::new_from_array(ca_bytes))
-        }
+    let has_close_authority = match &data[129..133] {
+        [0, 0, 0, 0] => false,
+        [1, 0, 0, 0] => true,
         _ => return None,
     };
     let mut has_restrictive_ext = false;
@@ -688,7 +689,7 @@ fn parse_token_account_security(
         amount,
         is_frozen,
         has_delegate,
-        close_authority,
+        has_close_authority,
         data_len,
         has_restrictive_ext,
     })
@@ -724,7 +725,7 @@ fn validate_token_account(
     )?;
     if strict_custody {
         ensure(
-            !snap.has_delegate && snap.close_authority.is_none() && !snap.has_restrictive_ext,
+            !snap.has_delegate && !snap.has_close_authority && !snap.has_restrictive_ext,
             AudrenError::InvalidTokenAccount,
         )?;
     }
@@ -782,14 +783,17 @@ fn invoke_token_transfer_checked_with_hook<'a>(
 
         for acc in hook_candidates {
             let key = acc.address();
-            if key == program_id || acc.owned_by(program_id) {
+            if key == program_id
+                || acc.owned_by(program_id)
+                || key == &ELGAMAL_REGISTRY_ID
+                || acc.owned_by(&ELGAMAL_REGISTRY_ID)
+            {
                 continue;
             }
             if key == source.address()
                 || key == mint.address()
                 || key == dest.address()
                 || key == authority.address()
-                || key == token_prog.address()
             {
                 continue;
             }
@@ -844,6 +848,8 @@ fn invoke_token_transfer_checked_with_hook<'a>(
             core::mem::size_of::<[MaybeUninit<CpiAccount<'static>>; MAX_HOOK_CPI_ACCOUNTS]>()
                 <= 12 * 1024
         );
+        const _: () = assert!(HEAP_METAS_OFFSET % core::mem::align_of::<InstructionAccount<'static>>() == 0);
+        const _: () = assert!(HEAP_CPI_OFFSET % core::mem::align_of::<CpiAccount<'static>>() == 0);
         let metas = unsafe {
             &mut *((pinocchio::entrypoint::HEAP_START_ADDRESS as usize + HEAP_METAS_OFFSET)
                 as *mut [MaybeUninit<InstructionAccount<'a>>; MAX_HOOK_CPI_ACCOUNTS])
@@ -1528,6 +1534,277 @@ fn unwrap_wsol_and_payout(
         }
         .invoke()?;
     }
+    Ok(())
+}
+
+/// Out-of-line atomic WSOL unwrap helper for `ExecViaEscrow` with `EXEC_FLAG_NATIVE_SOL_IN`:
+/// creates the 1-shot `audren_unwrap` PDA (`["audren_unwrap", pool_id, nf0]`), transfers
+/// `amount_in` WSOL into it (+ optional input-side `relayer_fee_amount` WSOL to `fee_ata`),
+/// closes `audren_unwrap` to `payer` (refunding 100% temporary rent + `amount_in` SOL), and
+/// funds `escrow_acc` with exact `amount_in` Native SOL lamports.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn unwrap_wsol_into_escrow(
+    pool_id: u32,
+    nf0: &[u8; 32],
+    unwrap_bump: u8,
+    payer: &AccountView,
+    sys_prog: &AccountView,
+    vault_auth: &AccountView,
+    mint_in: &AccountView,
+    vault_in_ata: &AccountView,
+    unwrap_acc: &AccountView,
+    token_prog_in: &AccountView,
+    escrow_acc: &AccountView,
+    fee_ata_opt: Option<&AccountView>,
+    amount_in: u64,
+    relayer_fee_amount: u64,
+    va_signer: &[Signer],
+) -> ProgramResult {
+    let total_outflow = amount_in
+        .checked_add(if fee_ata_opt.is_some() { relayer_fee_amount } else { 0 })
+        .ok_or_else(|| err(AudrenError::Overflow))?;
+    ensure(
+        unwrap_acc.is_writable()
+            && unwrap_acc.owned_by(&SYSTEM_PROGRAM_ID)
+            && unwrap_acc.is_data_empty(),
+        AudrenError::InvalidAccount,
+    )?;
+
+    let pool_le = pool_id.to_le_bytes();
+    let ub = [unwrap_bump];
+    let unwrap_seeds = [
+        Seed::from(UNWRAP_SEED),
+        Seed::from(&pool_le),
+        Seed::from(nf0.as_slice()),
+        Seed::from(&ub),
+    ];
+    create_pda_safe(
+        payer,
+        unwrap_acc,
+        sys_prog,
+        SPL_ACCOUNT_LEN,
+        token_prog_in.address(),
+        &unwrap_seeds,
+    )?;
+
+    let mut init_data = [0u8; 33];
+    init_data[0] = TOKEN_IX_INITIALIZE_ACCOUNT3;
+    init_data[1..33].copy_from_slice(vault_auth.address().as_ref());
+    let init_metas = [
+        InstructionAccount::writable(unwrap_acc.address()),
+        InstructionAccount::readonly(mint_in.address()),
+    ];
+    let init_ix = InstructionView {
+        program_id: token_prog_in.address(),
+        accounts: &init_metas,
+        data: &init_data,
+    };
+    invoke_signed(&init_ix, &[unwrap_acc, mint_in], &[])?;
+
+    let vault_before = validate_token_account(
+        vault_in_ata,
+        token_prog_in.address(),
+        mint_in.address(),
+        vault_auth.address(),
+        true,
+    )?;
+    let mut xfer_data = [0u8; 10];
+    xfer_data[0] = TOKEN_IX_TRANSFER_CHECKED;
+    xfer_data[1..9].copy_from_slice(&amount_in.to_le_bytes());
+    xfer_data[9] = 9;
+    let xfer_metas = [
+        InstructionAccount::writable(vault_in_ata.address()),
+        InstructionAccount::readonly(mint_in.address()),
+        InstructionAccount::writable(unwrap_acc.address()),
+        InstructionAccount::readonly_signer(vault_auth.address()),
+    ];
+    let xfer_ix = InstructionView {
+        program_id: token_prog_in.address(),
+        accounts: &xfer_metas,
+        data: &xfer_data,
+    };
+    invoke_signed(
+        &xfer_ix,
+        &[vault_in_ata, mint_in, unwrap_acc, vault_auth],
+        va_signer,
+    )?;
+
+    if let Some(fee_ata) = fee_ata_opt {
+        let mut fee_data = [0u8; 10];
+        fee_data[0] = TOKEN_IX_TRANSFER_CHECKED;
+        fee_data[1..9].copy_from_slice(&relayer_fee_amount.to_le_bytes());
+        fee_data[9] = 9;
+        let fee_metas = [
+            InstructionAccount::writable(vault_in_ata.address()),
+            InstructionAccount::readonly(mint_in.address()),
+            InstructionAccount::writable(fee_ata.address()),
+            InstructionAccount::readonly_signer(vault_auth.address()),
+        ];
+        let fee_ix = InstructionView {
+            program_id: token_prog_in.address(),
+            accounts: &fee_metas,
+            data: &fee_data,
+        };
+        invoke_signed(
+            &fee_ix,
+            &[vault_in_ata, mint_in, fee_ata, vault_auth],
+            va_signer,
+        )?;
+    }
+
+    let vault_after = validate_token_account(
+        vault_in_ata,
+        token_prog_in.address(),
+        mint_in.address(),
+        vault_auth.address(),
+        true,
+    )?;
+    ensure(
+        vault_before.checked_sub(vault_after) == Some(total_outflow),
+        AudrenError::CustodyInvariantViolated,
+    )?;
+
+    let payer_before_close = payer.lamports();
+    let close_data = [TOKEN_IX_CLOSE_ACCOUNT];
+    let close_metas = [
+        InstructionAccount::writable(unwrap_acc.address()),
+        InstructionAccount::writable(payer.address()),
+        InstructionAccount::readonly_signer(vault_auth.address()),
+    ];
+    let close_ix = InstructionView {
+        program_id: token_prog_in.address(),
+        accounts: &close_metas,
+        data: &close_data,
+    };
+    invoke_signed(&close_ix, &[unwrap_acc, payer, vault_auth], va_signer)?;
+    let unwrapped_received = payer
+        .lamports()
+        .checked_sub(payer_before_close)
+        .ok_or_else(|| err(AudrenError::CustodyInvariantViolated))?;
+    ensure(
+        unwrap_acc.lamports() == 0 && unwrapped_received >= amount_in,
+        AudrenError::CustodyInvariantViolated,
+    )?;
+
+    let escrow_before = escrow_acc.lamports();
+    Transfer {
+        from: payer,
+        to: escrow_acc,
+        lamports: amount_in,
+    }
+    .invoke()?;
+    ensure(
+        escrow_acc.lamports() == escrow_before.checked_add(amount_in).ok_or_else(|| err(AudrenError::Overflow))?,
+        AudrenError::CustodyInvariantViolated,
+    )
+}
+
+/// Out-of-line atomic Native SOL -> WSOL wrap helper (`escrow_acc` -> `dest_wsol_ata` + `SyncNative`).
+#[inline(never)]
+fn wrap_escrow_sol_to_wsol_ata(
+    escrow_acc: &AccountView,
+    dest_wsol_ata: &AccountView,
+    token_prog: &AccountView,
+    lamports: u64,
+    escrow_signer: &[Signer],
+) -> ProgramResult {
+    let pre_escrow = escrow_acc.lamports();
+    let pre_dest = dest_wsol_ata.lamports();
+    let exp_escrow = pre_escrow
+        .checked_sub(lamports)
+        .ok_or_else(|| err(AudrenError::CustodyInvariantViolated))?;
+    let exp_dest = pre_dest
+        .checked_add(lamports)
+        .ok_or_else(|| err(AudrenError::Overflow))?;
+    Transfer {
+        from: escrow_acc,
+        to: dest_wsol_ata,
+        lamports,
+    }
+    .invoke_signed(escrow_signer)?;
+
+    let sync_data = [TOKEN_IX_SYNC_NATIVE];
+    let sync_metas = [InstructionAccount::writable(dest_wsol_ata.address())];
+    let sync_ix = InstructionView {
+        program_id: token_prog.address(),
+        accounts: &sync_metas,
+        data: &sync_data,
+    };
+    invoke_signed(&sync_ix, &[dest_wsol_ata], &[])?;
+    ensure(
+        escrow_acc.lamports() == exp_escrow && dest_wsol_ata.lamports() == exp_dest,
+        AudrenError::CustodyInvariantViolated,
+    )
+}
+
+/// Out-of-line lossless dynamic refund note minter (`ExecViaEscrow` with `EXEC_FLAG_REFUND_LEFTOVER`):
+/// deterministically derives domain-separated `refund_blinding` and `refund_mask_72`, appends the
+/// shielded refund note (`asset_in`, `net_refund`) + XOR-masked `AUD1RFD1` memo, and collects 1 note
+/// rent contribution into `LaneRentVault`.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn mint_dynamic_refund_note(
+    program_id: &Address,
+    pool_id: u32,
+    out_lane_id: u8,
+    payer: &AccountView,
+    cfg: &PoolConfig,
+    lane_acc: &mut AccountView,
+    lane_rent_vault: &AccountView,
+    subtree_acc: &mut AccountView,
+    next_subtree_opt: Option<&mut AccountView>,
+    subroot_acc: &mut AccountView,
+    memo_acc: &mut AccountView,
+    next_memo_opt: Option<&mut AccountView>,
+    out_stealth_owner: &[u8; 32],
+    asset_in: &[u8; 32],
+    mint_in_32: &[u8; 32],
+    net_refund: u64,
+    out_blinding: &[u8; 32],
+    dyn_memo_head: &[u8],
+    dyn_mask_72: &[u8],
+    now: u64,
+) -> ProgramResult {
+    let raw_refund_blind = sha256_v(&[KDF_DOMAIN_REFUND_BLIND, out_blinding]);
+    let refund_blinding = mask_to_fr_be(&raw_refund_blind);
+    let refund_cm =
+        compute_note_commitment(out_stealth_owner, asset_in, net_refund, &refund_blinding)?;
+
+    let m0 = sha256_v(&[KDF_DOMAIN_REFUND_MASK_0, dyn_mask_72]);
+    let m1 = sha256_v(&[KDF_DOMAIN_REFUND_MASK_1, dyn_mask_72]);
+    let m2 = sha256_v(&[KDF_DOMAIN_REFUND_MASK_2, dyn_mask_72]);
+
+    let mut plain_72 = [0u8; MEMO_CT_LEN];
+    plain_72[0..8].copy_from_slice(&DYN_REFUND_MAGIC);
+    plain_72[8..16].copy_from_slice(&net_refund.to_le_bytes());
+    plain_72[16..48].copy_from_slice(mint_in_32);
+
+    let mut stamped = [0u8; MEMO_ENTRY_WIRE_LEN];
+    stamped[0..DYN_MEMO_HEAD_LEN].copy_from_slice(dyn_memo_head);
+    for i in 0..32 {
+        stamped[DYN_MEMO_HEAD_LEN + i] = plain_72[i] ^ m0[i];
+        stamped[DYN_MEMO_HEAD_LEN + 32 + i] = plain_72[32 + i] ^ m1[i];
+    }
+    for i in 0..8 {
+        stamped[DYN_MEMO_HEAD_LEN + 64 + i] = plain_72[64 + i] ^ m2[i];
+    }
+
+    append_leaf_and_memo(
+        program_id,
+        pool_id,
+        out_lane_id,
+        lane_acc,
+        subtree_acc,
+        next_subtree_opt,
+        subroot_acc,
+        memo_acc,
+        next_memo_opt,
+        &refund_cm,
+        &stamped,
+        now,
+    )?;
+    collect_lane_rent_fee(payer, lane_rent_vault, cfg, 1, 0)?;
     Ok(())
 }
 
@@ -3047,7 +3324,7 @@ fn ix_transact(
 }
 
 // =============================================================================
-// 6. ExecViaEscrow (SPL / Token-2022 Escrow Firewall + `router_accounts` ctx_hash + XOR 72 B Memo)
+// 6. ExecViaEscrow (Protocol-Neutral SPL / Token-2022 / Native-SOL Escrow CPI Firewall)
 // =============================================================================
 
 #[inline(never)]
@@ -3056,12 +3333,18 @@ fn ix_exec_via_escrow(
     accounts: &mut [AccountView],
     data: &[u8],
 ) -> ProgramResult {
-    // pool_id(4) + vk_id(1) + out_lane(1) + escrow_shard(1) + change_mask(1) + flags(1)
-    // + root_ring_kind(1) + root_ring_idx(1)
-    // + proof(192) + nf0(32) + nf1(32) + cm0(32) + cm1(32) + cm2(32)
-    // + amount_in(8) + min_amount_out(8) + relayer_fee_amount(8)
-    // + out_stealth_owner(32) + out_blinding(32) + dyn_memo_head(34) + dyn_mask_72(72)
-    // + router_ix_len(2) = 559 B (560 B w/ tag)
+    // Base header (`559 B`, `560 B` w/ tag):
+    //   pool_id(4) + vk_id(1) + out_lane(1) + escrow_shard(1) + change_mask(1) + flags(1)
+    //   + root_ring_kind(1) + root_ring_idx(1)
+    //   + proof(192) + nf0(32) + nf1(32) + cm0(32) + cm1(32) + cm2(32)
+    //   + amount_in(8) + min_amount_out(8) + relayer_fee_amount(8)
+    //   + out_stealth_owner(32) + out_blinding(32) + dyn_memo_head(34) + dyn_mask_72(72)
+    //   + router_ix_len(2)
+    // Optional extension suffix (only when `EXEC_FLAG_EXTENDED` is set):
+    //   + ext_flags(1)
+    //   + router_accounts_count(1) (only when `EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS` is set)
+    // Trailing payload:
+    //   + router_ix_data(router_ix_len) + change_memos(num_changes * 106)
     const HEADER_LEN: usize =
         11 + GROTH16_PROOF_LEN + 32 * 5 + 8 * 3 + 32 + 32 + DYN_MEMO_HEAD_LEN + MEMO_CT_LEN + 2;
     const _: () = assert!(HEADER_LEN == 559);
@@ -3106,16 +3389,47 @@ fn ix_exec_via_escrow(
     let num_changes = (change_mask & 1).count_ones() as usize
         + ((change_mask >> 1) & 1).count_ones() as usize;
     let fee_on_output = (rollover_flags & EXEC_FLAG_FEE_ON_OUTPUT) != 0;
+    let refund_leftover = (rollover_flags & EXEC_FLAG_REFUND_LEFTOVER) != 0;
+    let zero_output = (rollover_flags & EXEC_FLAG_ZERO_OUTPUT) != 0;
+    let native_sol_in = (rollover_flags & EXEC_FLAG_NATIVE_SOL_IN) != 0;
+    let has_extended = (rollover_flags & EXEC_FLAG_EXTENDED) != 0;
+
+    let mut payload_off = HEADER_LEN;
+    let ext_flags = if has_extended {
+        ensure(data.len() > payload_off, AudrenError::InvalidInstruction)?;
+        let ef = data[payload_off];
+        payload_off += 1;
+        ensure(
+            ef != 0
+                && (ef & !(EXEC_EXT_FLAG_NATIVE_SOL_OUT | EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS))
+                    == 0,
+            AudrenError::InvalidInstruction,
+        )?;
+        ef
+    } else {
+        0u8
+    };
+    let native_sol_out = (ext_flags & EXEC_EXT_FLAG_NATIVE_SOL_OUT) != 0;
+    let separate_hook_accounts = (ext_flags & EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS) != 0;
+    let explicit_router_acc_count = if separate_hook_accounts {
+        ensure(data.len() > payload_off, AudrenError::InvalidInstruction)?;
+        let rc = data[payload_off] as usize;
+        payload_off += 1;
+        Some(rc)
+    } else {
+        None
+    };
+
     ensure((escrow_shard as usize) < NUM_ESCROW_SHARDS, AudrenError::InvalidEscrowShard)?;
     ensure(
         (out_lane_id as usize) < NUM_LANES
             && (change_mask & !0b11) == 0
-            && (rollover_flags & !(0b111 | EXEC_FLAG_FEE_ON_OUTPUT)) == 0
-            && (!fee_on_output || relayer_fee_amount > 0)
+            && (!fee_on_output || (relayer_fee_amount > 0 && !zero_output))
+            && (!zero_output || (min_amount_out == 0 && !native_sol_out))
             && amount_in > 0
             && nf0 != [0u8; 32]
-            && out_blinding != [0u8; 32]
-            && data.len() == HEADER_LEN + router_ix_len + num_changes * MEMO_ENTRY_WIRE_LEN,
+            && ((zero_output && !refund_leftover) || out_blinding != [0u8; 32])
+            && data.len() == payload_off + router_ix_len + num_changes * MEMO_ENTRY_WIRE_LEN,
         AudrenError::InvalidInstruction,
     )?;
     ensure_canonical_fr(&nf0)?;
@@ -3126,13 +3440,16 @@ fn ix_exec_via_escrow(
     ensure_canonical_fr(&out_stealth_owner)?;
     ensure_canonical_fr(&out_blinding)?;
 
-    let router_ix_data = &data[HEADER_LEN..HEADER_LEN + router_ix_len];
-    let change_memos = &data[HEADER_LEN + router_ix_len..];
+    let router_ix_data = &data[payload_off..payload_off + router_ix_len];
+    let change_memos = &data[payload_off + router_ix_len..];
 
     let cfg = load_and_verify_pool(program_id, pool_id, pool_acc)?;
     ensure(!cfg.paused, AudrenError::PoolPaused)?;
     ensure(out_lane_id < cfg.active_lanes, AudrenError::InvalidLane)?;
-    ensure(roots_acc.is_writable(), AudrenError::InvalidAccount)?;
+    let needs_root_write = !(zero_output && change_mask == 0 && !refund_leftover);
+    if needs_root_write {
+        ensure(roots_acc.is_writable(), AudrenError::InvalidAccount)?;
+    }
 
     let now = Clock::get()?.slot;
     let super_root = verify_and_load_global_root(
@@ -3153,6 +3470,9 @@ fn ix_exec_via_escrow(
         escrow_acc.owned_by(&SYSTEM_PROGRAM_ID) && escrow_acc.is_data_empty(),
         AudrenError::EscrowAuthorityAltered,
     )?;
+    if native_sol_in || native_sol_out {
+        ensure(escrow_acc.is_writable(), AudrenError::InvalidAccount)?;
+    }
     ensure(
         router_prog.executable()
             && router_prog.address() != program_id
@@ -3170,7 +3490,7 @@ fn ix_exec_via_escrow(
     )
     .map_err(|_| err(AudrenError::InvalidPda))?;
 
-    // Split SPL/Token-2022 leg accounts + optional rollover accounts + router accounts
+    // Split SPL/Token-2022/Native-SOL leg accounts + optional rollover accounts + router/hook accounts
     let has_fee = relayer_fee_amount > 0;
     let has_in_fee = has_fee && !fee_on_output;
     let has_out_fee = has_fee && fee_on_output;
@@ -3184,7 +3504,23 @@ fn ix_exec_via_escrow(
 
     let (in_leg, rest2) = rest.split_at_mut(in_cnt);
     let (out_leg, rest3) = rest2.split_at_mut(out_cnt);
-    let (roll_leg, router_accounts) = rest3.split_at_mut(roll_cnt);
+    let (roll_leg, trailing_accounts) = rest3.split_at_mut(roll_cnt);
+    let (router_accounts, hook_accounts): (&[AccountView], &[AccountView]) =
+        if let Some(rc) = explicit_router_acc_count {
+            ensure(
+                (1..=MAX_ROUTER_CPI_ACCOUNTS).contains(&rc)
+                    && trailing_accounts.len() >= rc
+                    && trailing_accounts.len() - rc <= MAX_HOOK_CPI_ACCOUNTS - 4,
+                AudrenError::InvalidAccount,
+            )?;
+            trailing_accounts.split_at(rc)
+        } else {
+            ensure(
+                !trailing_accounts.is_empty() && trailing_accounts.len() <= MAX_ROUTER_CPI_ACCOUNTS,
+                AudrenError::InvalidAccount,
+            )?;
+            (trailing_accounts, trailing_accounts)
+        };
 
     let circuit_relayer_fee = if fee_on_output { 0 } else { relayer_fee_amount };
     let total_in_outflow = amount_in
@@ -3193,18 +3529,27 @@ fn ix_exec_via_escrow(
     // Economy mode: `nf1 == [0;32]` is ONLY provable when `is_dummy[1] == true && amount[1] == 0`.
     let has_nf1 = nf1 != [0u8; 32];
 
-    let mut forbidden_keys: [Address; 6] = [ZERO_ADDRESS; 6];
+    let mut forbidden_keys: [Address; 5] = [ZERO_ADDRESS; 5];
     let mut forbidden_len = 0usize;
     forbidden_keys[forbidden_len] = exp_va;
     forbidden_len += 1;
 
-    // Validate SPL/Token-2022 input leg (enforcing canonical vault & escrow ATAs) and derive `asset_in`
+    // Validate input leg (canonical vault ATA + canonical escrow ATA OR 1-shot `audren_unwrap` PDA
+    // when `EXEC_FLAG_NATIVE_SOL_IN`) and derive `asset_in`
     let mut relayer_fee_key = [0u8; 32];
-    let (asset_in, in_mint_info, pre_vault_in_spl, pre_escrow_in_spl, pre_escrow_in_lamports) = {
+    let (
+        asset_in,
+        mint_in_32,
+        in_mint_info,
+        pre_vault_in_spl,
+        pre_escrow_in_spl,
+        pre_escrow_in_lamports,
+        unwrap_in_bump,
+    ) = {
         let va_in = &in_leg[0];
         let mint_in = &in_leg[1];
         let vault_in_ata = &in_leg[2];
-        let escrow_in_ata = &in_leg[3];
+        let escrow_in_slot = &in_leg[3];
         let token_prog_in = &in_leg[4];
         ensure(va_in.address() == &exp_va, AudrenError::InvalidPda)?;
         let mi = load_mint_info(mint_in, token_prog_in.address())?;
@@ -3215,20 +3560,38 @@ fn ix_exec_via_escrow(
             va_in.address(),
         )?;
         ensure(v_bal >= total_in_outflow, AudrenError::InsufficientVaultBalance)?;
-        let e_bal = validate_canonical_ata(
-            escrow_in_ata,
-            token_prog_in.address(),
-            mint_in.address(),
-            escrow_acc.address(),
-        )?;
-        let e_lamports = escrow_in_ata.lamports();
+        let (e_bal, e_lamports, u_bump) = if native_sol_in {
+            ensure(
+                mint_in.address() == &WSOL_MINT && token_prog_in.address() == &SPL_TOKEN_ID,
+                AudrenError::InvalidTokenAccount,
+            )?;
+            let (exp_unwrap, ub) = unwrap_pda(program_id, pool_id, &nf0);
+            ensure(
+                escrow_in_slot.address() == &exp_unwrap
+                    && escrow_in_slot.is_writable()
+                    && escrow_in_slot.owned_by(&SYSTEM_PROGRAM_ID)
+                    && escrow_in_slot.is_data_empty(),
+                AudrenError::InvalidAccount,
+            )?;
+            forbidden_keys[forbidden_len] = exp_unwrap;
+            forbidden_len += 1;
+            (0u64, 0u64, ub)
+        } else {
+            let bal = validate_canonical_ata(
+                escrow_in_slot,
+                token_prog_in.address(),
+                mint_in.address(),
+                escrow_acc.address(),
+            )?;
+            (bal, escrow_in_slot.lamports(), 0u8)
+        };
         forbidden_keys[forbidden_len] = *vault_in_ata.address();
         forbidden_len += 1;
         if has_in_fee {
             let fee_ata = &in_leg[5];
             ensure(
                 fee_ata.address() != vault_in_ata.address()
-                    && fee_ata.address() != escrow_in_ata.address()
+                    && fee_ata.address() != escrow_in_slot.address()
                     && fee_ata.address() != &exp_va
                     && fee_ata.address() != &exp_escrow
                     && fee_ata.address() != nf0_acc.address()
@@ -3254,15 +3617,16 @@ fn ix_exec_via_escrow(
         }
         let mut m32 = [0u8; 32];
         m32.copy_from_slice(mint_in.address().as_ref());
-        (derive_asset_id(&m32), mi, v_bal, e_bal, e_lamports)
+        (derive_asset_id(&m32), m32, mi, v_bal, e_bal, e_lamports, u_bump)
     };
 
-    // Validate SPL/Token-2022 output leg (enforcing canonical vault & escrow ATAs) and derive `asset_out`
+    // Validate output leg (canonical vault ATA + canonical escrow ATA OR `escrow_acc` when
+    // `EXEC_EXT_FLAG_NATIVE_SOL_OUT`) and derive `asset_out`
     let (asset_out, mint_out_32, out_mint_info, pre_escrow_out_spl, pre_escrow_out_lamports) = {
         let va_out = &out_leg[0];
         let mint_out = &out_leg[1];
         let vault_out_ata = &out_leg[2];
-        let escrow_out_ata = &out_leg[3];
+        let escrow_out_slot = &out_leg[3];
         let token_prog_out = &out_leg[4];
         ensure(va_out.address() == &exp_va, AudrenError::InvalidPda)?;
         let mi = load_mint_info(mint_out, token_prog_out.address())?;
@@ -3272,20 +3636,41 @@ fn ix_exec_via_escrow(
             mint_out.address(),
             va_out.address(),
         )?;
-        let e_bal = validate_canonical_ata(
-            escrow_out_ata,
-            token_prog_out.address(),
-            mint_out.address(),
-            escrow_acc.address(),
-        )?;
-        let e_lamports = escrow_out_ata.lamports();
-        forbidden_keys[forbidden_len] = *vault_out_ata.address();
-        forbidden_len += 1;
+        let (e_bal, e_lamports) = if native_sol_out {
+            ensure(
+                mint_out.address() == &WSOL_MINT && token_prog_out.address() == &SPL_TOKEN_ID,
+                AudrenError::InvalidTokenAccount,
+            )?;
+            ensure(escrow_out_slot.address() == &exp_escrow, AudrenError::InvalidAccount)?;
+            (0u64, 0u64)
+        } else if zero_output && native_sol_in && mint_out.address() == in_leg[1].address() {
+            // Zero-output Native-SOL-in callers may pass `out_leg == in_leg` (no dummy WSOL ATA required)
+            ensure(
+                escrow_out_slot.address() == in_leg[3].address()
+                    || escrow_out_slot.address() == &exp_escrow,
+                AudrenError::InvalidAccount,
+            )?;
+            (0u64, 0u64)
+        } else {
+            let bal = validate_canonical_ata(
+                escrow_out_slot,
+                token_prog_out.address(),
+                mint_out.address(),
+                escrow_acc.address(),
+            )?;
+            (bal, escrow_out_slot.lamports())
+        };
+        if vault_out_ata.address() != in_leg[2].address() {
+            forbidden_keys[forbidden_len] = *vault_out_ata.address();
+            forbidden_len += 1;
+        }
         if has_out_fee {
             let fee_ata = &out_leg[5];
             ensure(
                 fee_ata.address() != vault_out_ata.address()
-                    && fee_ata.address() != escrow_out_ata.address()
+                    && fee_ata.address() != in_leg[2].address()
+                    && fee_ata.address() != escrow_out_slot.address()
+                    && fee_ata.address() != in_leg[3].address()
                     && fee_ata.address() != &exp_va
                     && fee_ata.address() != &exp_escrow
                     && fee_ata.address() != nf0_acc.address()
@@ -3314,23 +3699,36 @@ fn ix_exec_via_escrow(
         (derive_asset_id(&m32), m32, mi, e_bal, e_lamports)
     };
 
-    // Forbid self-swaps (Mint X -> Mint X)
-    ensure(asset_in != asset_out, AudrenError::InvalidInstruction)?;
+    // Native same-mint DeFi (`asset_in == asset_out`): allowed! When the input and output escrow
+    // conduits are the same account (`same_mint && native_sol_in == native_sol_out`) and `!zero_output`,
+    // all proceeds above baseline sweep into `actual_out`, so `EXEC_FLAG_REFUND_LEFTOVER` is redundant.
+    let same_mint = asset_in == asset_out;
+    let escrow_aliases = same_mint && (native_sol_in == native_sol_out);
+    ensure(!(escrow_aliases && !zero_output && refund_leftover), AudrenError::InvalidInstruction)?;
 
     // Cryptographically bind every router account pubkey, order, & writable flag inside ctx_hash.
     let router_accs_hash = hash_router_accounts_arena(router_accounts)?;
+
+    // Prefix-free backward-compatible flags encoding in `ctx_hash`:
+    //   - `has_extended == false`: 5 bytes `[vk_id, out_lane_id, escrow_shard, change_mask, (flags & !0b111) >> 3]`
+    //     (100% bit-identical to v1.3/v1.4 for plain `0` and `EXEC_FLAG_FEE_ON_OUTPUT` `1`).
+    //   - `has_extended == true`:  6 bytes appending `ext_flags` (`exec_flags_hi & 0x10 != 0`).
+    let exec_flags_hi = (rollover_flags & !0b111) >> 3;
+    let flags_buf = [
+        vk_id,
+        out_lane_id,
+        escrow_shard,
+        change_mask,
+        exec_flags_hi,
+        ext_flags,
+    ];
+    let flags_slice: &[u8] = if has_extended { &flags_buf[..6] } else { &flags_buf[..5] };
 
     let raw_ctx = sha256_v(&[
         CTX_DOMAIN_EXEC_VIA_ESCROW,
         program_id.as_ref(),
         &pool_le,
-        &[
-            vk_id,
-            out_lane_id,
-            escrow_shard,
-            change_mask,
-            u8::from(fee_on_output),
-        ],
+        flags_slice,
         &asset_in,
         &amount_in.to_le_bytes(),
         &relayer_fee_amount.to_le_bytes(),
@@ -3434,10 +3832,11 @@ fn ix_exec_via_escrow(
         )?;
     }
 
-    // Collect self-balancing `LaneRentVault` fees for (1 dynamic output + change notes, 1 or 2 nfs)
-    let total_notes = 1u64 + num_changes as u64;
+    // Collect self-balancing `LaneRentVault` fees for base notes (0 or 1 dynamic output + changes, 1 or 2 nfs).
+    // Any dynamic refund note minted on `EXEC_FLAG_REFUND_LEFTOVER` collects its 1-note fee inside `mint_dynamic_refund_note`.
+    let base_notes = u64::from(!zero_output) + num_changes as u64;
     let total_nfs = if has_nf1 { 2u64 } else { 1u64 };
-    collect_lane_rent_fee(payer, lane_rent_vault, &cfg, total_notes, total_nfs)?;
+    collect_lane_rent_fee(payer, lane_rent_vault, &cfg, base_notes, total_nfs)?;
 
     // WatchedEscrowBuf firewall + escrow funding + router CPI + post-CPI audit
     let shard_b = [escrow_shard];
@@ -3458,11 +3857,12 @@ fn ix_exec_via_escrow(
         if has_nf1 { nf1_acc.address() } else { nf0_acc.address() },
         lane_acc.address(),
         lane_rent_vault.address(),
-        subtree_acc.address(),
-        subroot_acc.address(),
-        memo_acc.address(),
+        if needs_root_write { subtree_acc.address() } else { pool_acc.address() },
+        if needs_root_write { subroot_acc.address() } else { pool_acc.address() },
+        if needs_root_write { memo_acc.address() } else { pool_acc.address() },
         nf_page_acc.address(),
         &exp_va,
+        if native_sol_in { in_leg[3].address() } else { nf0_acc.address() },
     ];
 
     let escrow_in_key = *in_leg[3].address();
@@ -3496,7 +3896,7 @@ fn ix_exec_via_escrow(
                     ensure(
                         !snap.is_frozen
                             && !snap.has_delegate
-                            && snap.close_authority.is_none()
+                            && !snap.has_close_authority
                             && !snap.has_restrictive_ext,
                         AudrenError::EscrowAccountAltered,
                     )?;
@@ -3507,7 +3907,7 @@ fn ix_exec_via_escrow(
                         snap.amount,
                         acc.lamports(),
                         snap.data_len,
-                    );
+                    )?;
                 }
             }
         }
@@ -3516,57 +3916,79 @@ fn ix_exec_via_escrow(
         let va_in = &in_leg[0];
         let mint_in = &in_leg[1];
         let vault_in_ata = &in_leg[2];
-        let escrow_in_ata = &in_leg[3];
+        let escrow_in_slot = &in_leg[3];
         let token_prog_in = &in_leg[4];
-        invoke_token_transfer_checked(
-            program_id,
-            va_in.address(),
-            token_prog_in,
-            vault_in_ata,
-            mint_in,
-            escrow_in_ata,
-            va_in,
-            amount_in,
-            in_mint_info,
-            router_accounts,
-            &blocked_hook,
-            &[Signer::from(&va_seeds)],
-        )?;
-        if has_in_fee {
+        if native_sol_in {
+            unwrap_wsol_into_escrow(
+                pool_id,
+                &nf0,
+                unwrap_in_bump,
+                payer,
+                sys_prog,
+                va_in,
+                mint_in,
+                vault_in_ata,
+                escrow_in_slot,
+                token_prog_in,
+                escrow_acc,
+                if has_in_fee { Some(&in_leg[5]) } else { None },
+                amount_in,
+                relayer_fee_amount,
+                &[Signer::from(&va_seeds)],
+            )?;
+            funded_in_delta = amount_in;
+        } else {
             invoke_token_transfer_checked(
                 program_id,
                 va_in.address(),
                 token_prog_in,
                 vault_in_ata,
                 mint_in,
-                &in_leg[5],
+                escrow_in_slot,
                 va_in,
-                relayer_fee_amount,
+                amount_in,
                 in_mint_info,
-                router_accounts,
+                hook_accounts,
                 &blocked_hook,
                 &[Signer::from(&va_seeds)],
             )?;
+            if has_in_fee {
+                invoke_token_transfer_checked(
+                    program_id,
+                    va_in.address(),
+                    token_prog_in,
+                    vault_in_ata,
+                    mint_in,
+                    &in_leg[5],
+                    va_in,
+                    relayer_fee_amount,
+                    in_mint_info,
+                    hook_accounts,
+                    &blocked_hook,
+                    &[Signer::from(&va_seeds)],
+                )?;
+            }
+            let vault_in_after = validate_token_account(
+                vault_in_ata,
+                token_prog_in.address(),
+                mint_in.address(),
+                va_in.address(),
+                true,
+            )?;
+            ensure(
+                pre_vault_in_spl.checked_sub(vault_in_after) == Some(total_in_outflow),
+                AudrenError::CustodyInvariantViolated,
+            )?;
+            let funded_escrow_in = validate_token_account(
+                escrow_in_slot,
+                token_prog_in.address(),
+                mint_in.address(),
+                escrow_acc.address(),
+                true,
+            )?;
+            funded_in_delta = funded_escrow_in.saturating_sub(pre_escrow_in_spl);
+            ensure(funded_in_delta > 0, AudrenError::CustodyInvariantViolated)?;
         }
-        let vault_in_after = validate_token_account(
-            vault_in_ata,
-            token_prog_in.address(),
-            mint_in.address(),
-            va_in.address(),
-            true,
-        )?;
-        ensure(
-            pre_vault_in_spl.checked_sub(vault_in_after) == Some(total_in_outflow),
-            AudrenError::CustodyInvariantViolated,
-        )?;
-        let funded_escrow_in = validate_token_account(
-            escrow_in_ata,
-            token_prog_in.address(),
-            mint_in.address(),
-            escrow_acc.address(),
-            true,
-        )?;
-        funded_in_delta = funded_escrow_in.saturating_sub(pre_escrow_in_spl);
 
         // Invoke external DeFi router CPI via zero-alloc 64-account arena, signed ONLY by `escrow_acc`
         invoke_router_cpi_arena(
@@ -3577,7 +3999,7 @@ fn ix_exec_via_escrow(
             &[Signer::from(&escrow_seeds)],
         )?;
 
-        // Unconditional post-CPI `escrow_acc` ownership, data, and lamport check.
+        // Unconditional post-CPI `escrow_acc` ownership, data, and lamport floor check.
         ensure(
             escrow_acc.owned_by(&SYSTEM_PROGRAM_ID)
                 && escrow_acc.is_data_empty()
@@ -3586,7 +4008,7 @@ fn ix_exec_via_escrow(
         )?;
 
         // Verify every pre-existing writable escrow-owned token account against tampering, TLV edits,
-        // and non-in/out token or lamport drainage.
+        // and non-active-leg token or lamport drainage.
         for entry in watched_escrow_accs.as_slice() {
             let acc = &router_accounts[entry.idx as usize];
             let Some(snap) = token_account_security(acc) else {
@@ -3598,13 +4020,15 @@ fn ix_exec_via_escrow(
                     && snap.mint == entry.mint
                     && !snap.is_frozen
                     && !snap.has_delegate
-                    && snap.close_authority.is_none()
+                    && !snap.has_close_authority
                     && !snap.has_restrictive_ext
                     && snap.data_len == entry.data_len,
                 AudrenError::EscrowAccountAltered,
             )?;
             let key = acc.address();
-            if key != &escrow_in_key && key != &escrow_out_key {
+            let is_active_in = !native_sol_in && key == &escrow_in_key;
+            let is_active_out = !native_sol_out && !zero_output && key == &escrow_out_key;
+            if !is_active_in && !is_active_out {
                 ensure(
                     snap.amount >= entry.amount && acc.lamports() >= entry.lamports,
                     AudrenError::EscrowAccountAltered,
@@ -3626,7 +4050,7 @@ fn ix_exec_via_escrow(
                         is_escrow_owned
                             && !post_snap.is_frozen
                             && !post_snap.has_delegate
-                            && post_snap.close_authority.is_none()
+                            && !post_snap.has_close_authority
                             && !post_snap.has_restrictive_ext,
                         AudrenError::EscrowAccountAltered,
                     )?;
@@ -3636,193 +4060,367 @@ fn ix_exec_via_escrow(
         Ok(())
     })?;
 
-    // Input drain & atomic CLOB rounding-dust sweep:
-    //  - Reject any pre-existing token or lamport drainage (`post < pre` -> `EscrowNotDrained`).
-    //  - When a discrete-lot orderbook CLOB (e.g. Manifest, OpenBook V2, Phoenix) fills an ExactIn
-    //    swap and leaves unspent lot-rounding dust (`0 < leftover_in < funded_in_delta`) inside
-    //    `escrow_in_ata`, sweep `leftover_in` atomically back into `vault_in_ata` so the shared
-    //    escrow shard returns strictly to `pre_escrow_in_spl` (zero stranded dust, pool solvency
-    //    strictly improves, and `actual_out >= min_amount_out` bound in `ctx_hash` still protects
-    //    the user against partial-fill slippage).
-    //  - Reject 0-spend no-op CPIs (`leftover_in >= funded_in_delta`) with `EscrowNotDrained`.
-    let post_escrow_in = validate_token_account(
-        &in_leg[3],
-        in_leg[4].address(),
-        in_leg[1].address(),
-        escrow_acc.address(),
-        true,
-    )?;
-    ensure(
-        post_escrow_in >= pre_escrow_in_spl && in_leg[3].lamports() >= pre_escrow_in_lamports,
-        AudrenError::EscrowNotDrained,
-    )?;
-    let leftover_in = post_escrow_in - pre_escrow_in_spl;
-    if leftover_in > 0 {
-        ensure(leftover_in < funded_in_delta, AudrenError::EscrowNotDrained)?;
-        invoke_token_transfer_checked(
-            program_id,
-            in_leg[0].address(),
-            &in_leg[4],
-            &in_leg[3],
-            &in_leg[1],
-            &in_leg[2],
-            escrow_acc,
-            leftover_in,
-            in_mint_info,
-            router_accounts,
-            &blocked_hook,
-            &[Signer::from(&escrow_seeds)],
-        )?;
-        let post_sweep_escrow_in = validate_token_account(
-            &in_leg[3],
-            in_leg[4].address(),
-            in_leg[1].address(),
-            escrow_acc.address(),
-            true,
-        )?;
-        ensure(
-            post_sweep_escrow_in == pre_escrow_in_spl
-                && in_leg[3].lamports() >= pre_escrow_in_lamports,
-            AudrenError::EscrowNotDrained,
-        )?;
+    // Input drain, bounded rounding-dust sweep, and optional lossless dynamic refund note:
+    //  - Skipped ONLY when input & output share the exact same escrow conduit (`escrow_aliases && !zero_output`).
+    //  - Rejects 0-spend no-op CPIs (`leftover_in >= funded_in_delta`) with `EscrowNotDrained`.
+    //  - Without `EXEC_FLAG_REFUND_LEFTOVER`: permits sweeping strictly small rounding dust
+    //    (`<= max(100, funded_in_delta * 10 / 10_000)` = `10 bps`) back into `vault_in_ata` so
+    //    discrete-lot CLOBs settle with zero dust-note clutter while large partial fills / ExactOut
+    //    buffers can NEVER be silently burned!
+    //  - With `EXEC_FLAG_REFUND_LEFTOVER`: sweeps any `0 < leftover_in < funded_in_delta` back into
+    //    `vault_in_ata` and mints a lossless dynamic shielded refund note (`AUD1RFD1`) in `asset_in`.
+    let mut refund_net_amount: u64 = 0;
+    if !escrow_aliases || zero_output {
+        let leftover_in = if native_sol_in {
+            escrow_acc.lamports() - escrow_sol_baseline
+        } else {
+            let post_escrow_in = validate_token_account(
+                &in_leg[3],
+                in_leg[4].address(),
+                in_leg[1].address(),
+                escrow_acc.address(),
+                true,
+            )?;
+            ensure(
+                post_escrow_in >= pre_escrow_in_spl
+                    && in_leg[3].lamports() >= pre_escrow_in_lamports,
+                AudrenError::EscrowNotDrained,
+            )?;
+            post_escrow_in - pre_escrow_in_spl
+        };
+
+        if leftover_in > 0 {
+            ensure(leftover_in < funded_in_delta, AudrenError::EscrowNotDrained)?;
+            if !refund_leftover {
+                let max_dust = EXEC_MAX_DUST_SWEEP_ABS
+                    .max(funded_in_delta / (10_000 / EXEC_MAX_DUST_SWEEP_BPS));
+                ensure(leftover_in <= max_dust, AudrenError::EscrowNotDrained)?;
+            }
+
+            let net_refund = if native_sol_in {
+                let vault_before = validate_token_account(
+                    &in_leg[2],
+                    in_leg[4].address(),
+                    in_leg[1].address(),
+                    in_leg[0].address(),
+                    true,
+                )?;
+                wrap_escrow_sol_to_wsol_ata(
+                    escrow_acc,
+                    &in_leg[2],
+                    &in_leg[4],
+                    leftover_in,
+                    &[Signer::from(&escrow_seeds)],
+                )?;
+                let vault_after = validate_token_account(
+                    &in_leg[2],
+                    in_leg[4].address(),
+                    in_leg[1].address(),
+                    in_leg[0].address(),
+                    true,
+                )?;
+                let min_after = vault_before
+                    .checked_add(leftover_in)
+                    .ok_or_else(|| err(AudrenError::Overflow))?;
+                ensure(
+                    escrow_acc.lamports() == escrow_sol_baseline && vault_after >= min_after,
+                    AudrenError::EscrowNotDrained,
+                )?;
+                leftover_in
+            } else {
+                let vault_before = validate_token_account(
+                    &in_leg[2],
+                    in_leg[4].address(),
+                    in_leg[1].address(),
+                    in_leg[0].address(),
+                    true,
+                )?;
+                invoke_token_transfer_checked(
+                    program_id,
+                    in_leg[0].address(),
+                    &in_leg[4],
+                    &in_leg[3],
+                    &in_leg[1],
+                    &in_leg[2],
+                    escrow_acc,
+                    leftover_in,
+                    in_mint_info,
+                    hook_accounts,
+                    &blocked_hook,
+                    &[Signer::from(&escrow_seeds)],
+                )?;
+                let post_sweep_escrow_in = validate_token_account(
+                    &in_leg[3],
+                    in_leg[4].address(),
+                    in_leg[1].address(),
+                    escrow_acc.address(),
+                    true,
+                )?;
+                ensure(
+                    post_sweep_escrow_in == pre_escrow_in_spl
+                        && in_leg[3].lamports() >= pre_escrow_in_lamports,
+                    AudrenError::EscrowNotDrained,
+                )?;
+                let vault_after = validate_token_account(
+                    &in_leg[2],
+                    in_leg[4].address(),
+                    in_leg[1].address(),
+                    in_leg[0].address(),
+                    true,
+                )?;
+                vault_after.saturating_sub(vault_before)
+            };
+
+            if refund_leftover {
+                refund_net_amount = net_refund;
+            }
+        }
     }
 
-    // Sweep actual output from isolated escrow -> unified output vault (& optional output-side
-    // relayer fee directly from escrow) & measure exact net user vault delta!
-    let actual_out = {
-        let va_out = &out_leg[0];
-        let mint_out = &out_leg[1];
-        let vault_out_ata = &out_leg[2];
-        let escrow_out_ata = &out_leg[3];
-        let token_prog_out = &out_leg[4];
-        let post_escrow_out = validate_token_account(
-            escrow_out_ata,
-            token_prog_out.address(),
-            mint_out.address(),
-            escrow_acc.address(),
-            true,
-        )?;
-        ensure(post_escrow_out > pre_escrow_out_spl, AudrenError::SlippageExceeded)?;
-        let gross_out = post_escrow_out - pre_escrow_out_spl;
-        let user_gross_out = if has_out_fee {
-            let rem = gross_out
-                .checked_sub(relayer_fee_amount)
-                .ok_or_else(|| err(AudrenError::SlippageExceeded))?;
-            ensure(rem > 0, AudrenError::SlippageExceeded)?;
-            invoke_token_transfer_checked(
-                program_id,
-                va_out.address(),
-                token_prog_out,
-                escrow_out_ata,
-                mint_out,
-                &out_leg[5],
-                escrow_acc,
-                relayer_fee_amount,
-                out_mint_info,
-                router_accounts,
-                &blocked_hook,
-                &[Signer::from(&escrow_seeds)],
-            )?;
-            rem
-        } else {
-            gross_out
+    // Sweep actual output from isolated escrow -> unified output vault (unless `EXEC_FLAG_ZERO_OUTPUT`)
+    let actual_out_opt: Option<u64> = if !zero_output {
+        let actual_out = {
+            let va_out = &out_leg[0];
+            let mint_out = &out_leg[1];
+            let vault_out_ata = &out_leg[2];
+            let escrow_out_slot = &out_leg[3];
+            let token_prog_out = &out_leg[4];
+
+            if native_sol_out {
+                let post_escrow_lamports = escrow_acc.lamports();
+                ensure(post_escrow_lamports > escrow_sol_baseline, AudrenError::SlippageExceeded)?;
+                let gross_out = post_escrow_lamports - escrow_sol_baseline;
+                let user_gross_out = if has_out_fee {
+                    let rem = gross_out
+                        .checked_sub(relayer_fee_amount)
+                        .ok_or_else(|| err(AudrenError::SlippageExceeded))?;
+                    ensure(rem > 0, AudrenError::SlippageExceeded)?;
+                    wrap_escrow_sol_to_wsol_ata(
+                        escrow_acc,
+                        &out_leg[5],
+                        token_prog_out,
+                        relayer_fee_amount,
+                        &[Signer::from(&escrow_seeds)],
+                    )?;
+                    rem
+                } else {
+                    gross_out
+                };
+                let vault_before_sweep = validate_token_account(
+                    vault_out_ata,
+                    token_prog_out.address(),
+                    mint_out.address(),
+                    va_out.address(),
+                    true,
+                )?;
+                wrap_escrow_sol_to_wsol_ata(
+                    escrow_acc,
+                    vault_out_ata,
+                    token_prog_out,
+                    user_gross_out,
+                    &[Signer::from(&escrow_seeds)],
+                )?;
+                let vault_after_sweep = validate_token_account(
+                    vault_out_ata,
+                    token_prog_out.address(),
+                    mint_out.address(),
+                    va_out.address(),
+                    true,
+                )?;
+                let min_vault_after = vault_before_sweep
+                    .checked_add(user_gross_out)
+                    .ok_or_else(|| err(AudrenError::Overflow))?;
+                ensure(
+                    escrow_acc.lamports() == escrow_sol_baseline
+                        && vault_after_sweep >= min_vault_after,
+                    AudrenError::CustodyInvariantViolated,
+                )?;
+                ensure(user_gross_out >= min_amount_out, AudrenError::SlippageExceeded)?;
+                user_gross_out
+            } else {
+                let post_escrow_out = validate_token_account(
+                    escrow_out_slot,
+                    token_prog_out.address(),
+                    mint_out.address(),
+                    escrow_acc.address(),
+                    true,
+                )?;
+                ensure(post_escrow_out > pre_escrow_out_spl, AudrenError::SlippageExceeded)?;
+                let gross_out = post_escrow_out - pre_escrow_out_spl;
+                let user_gross_out = if has_out_fee {
+                    let rem = gross_out
+                        .checked_sub(relayer_fee_amount)
+                        .ok_or_else(|| err(AudrenError::SlippageExceeded))?;
+                    ensure(rem > 0, AudrenError::SlippageExceeded)?;
+                    invoke_token_transfer_checked(
+                        program_id,
+                        va_out.address(),
+                        token_prog_out,
+                        escrow_out_slot,
+                        mint_out,
+                        &out_leg[5],
+                        escrow_acc,
+                        relayer_fee_amount,
+                        out_mint_info,
+                        hook_accounts,
+                        &blocked_hook,
+                        &[Signer::from(&escrow_seeds)],
+                    )?;
+                    rem
+                } else {
+                    gross_out
+                };
+                let vault_before_sweep = validate_token_account(
+                    vault_out_ata,
+                    token_prog_out.address(),
+                    mint_out.address(),
+                    va_out.address(),
+                    true,
+                )?;
+                invoke_token_transfer_checked(
+                    program_id,
+                    va_out.address(),
+                    token_prog_out,
+                    escrow_out_slot,
+                    mint_out,
+                    vault_out_ata,
+                    escrow_acc,
+                    user_gross_out,
+                    out_mint_info,
+                    hook_accounts,
+                    &blocked_hook,
+                    &[Signer::from(&escrow_seeds)],
+                )?;
+                let post_sweep_escrow_out = validate_token_account(
+                    escrow_out_slot,
+                    token_prog_out.address(),
+                    mint_out.address(),
+                    escrow_acc.address(),
+                    true,
+                )?;
+                ensure(
+                    post_sweep_escrow_out == pre_escrow_out_spl
+                        && escrow_out_slot.lamports() >= pre_escrow_out_lamports,
+                    AudrenError::CustodyInvariantViolated,
+                )?;
+                let vault_after_sweep = validate_token_account(
+                    vault_out_ata,
+                    token_prog_out.address(),
+                    mint_out.address(),
+                    va_out.address(),
+                    true,
+                )?;
+                ensure(
+                    vault_after_sweep > vault_before_sweep,
+                    AudrenError::CustodyInvariantViolated,
+                )?;
+                let net_out = vault_after_sweep - vault_before_sweep;
+                ensure(net_out >= min_amount_out, AudrenError::SlippageExceeded)?;
+                net_out
+            }
         };
-        let vault_before_sweep = validate_token_account(
-            vault_out_ata,
-            token_prog_out.address(),
-            mint_out.address(),
-            va_out.address(),
-            true,
-        )?;
-        invoke_token_transfer_checked(
-            program_id,
-            va_out.address(),
-            token_prog_out,
-            escrow_out_ata,
-            mint_out,
-            vault_out_ata,
-            escrow_acc,
-            user_gross_out,
-            out_mint_info,
-            router_accounts,
-            &blocked_hook,
-            &[Signer::from(&escrow_seeds)],
-        )?;
-        let post_sweep_escrow_out = validate_token_account(
-            escrow_out_ata,
-            token_prog_out.address(),
-            mint_out.address(),
-            escrow_acc.address(),
-            true,
-        )?;
-        ensure(
-            post_sweep_escrow_out == pre_escrow_out_spl
-                && escrow_out_ata.lamports() >= pre_escrow_out_lamports,
-            AudrenError::CustodyInvariantViolated,
-        )?;
-        let vault_after_sweep = validate_token_account(
-            vault_out_ata,
-            token_prog_out.address(),
-            mint_out.address(),
-            va_out.address(),
-            true,
-        )?;
-        ensure(vault_after_sweep > vault_before_sweep, AudrenError::CustodyInvariantViolated)?;
-        let net_out = vault_after_sweep - vault_before_sweep;
-        ensure(net_out >= min_amount_out && net_out > 0, AudrenError::SlippageExceeded)?;
-        net_out
+        Some(actual_out)
+    } else {
+        if !same_mint {
+            // Zero-output with distinct `out_leg`: verify `escrow_out_ata` was neither drained nor stranded.
+            let post_escrow_out = validate_token_account(
+                &out_leg[3],
+                out_leg[4].address(),
+                out_leg[1].address(),
+                escrow_acc.address(),
+                true,
+            )?;
+            ensure(
+                post_escrow_out == pre_escrow_out_spl
+                    && out_leg[3].lamports() >= pre_escrow_out_lamports,
+                AudrenError::CustodyInvariantViolated,
+            )?;
+        }
+        None
     };
+
+    // Append lossless dynamic refund note in `asset_in` (only when `EXEC_FLAG_REFUND_LEFTOVER` & `refund_net_amount > 0`)
+    let minted_refund = refund_net_amount > 0;
+    if minted_refund {
+        mint_dynamic_refund_note(
+            program_id,
+            pool_id,
+            out_lane_id,
+            payer,
+            &cfg,
+            lane_acc,
+            lane_rent_vault,
+            subtree_acc,
+            sub_slot.first_mut(),
+            subroot_acc,
+            memo_acc,
+            memo_slot.first_mut(),
+            &out_stealth_owner,
+            &asset_in,
+            &mint_in_32,
+            refund_net_amount,
+            &out_blinding,
+            dyn_memo_head,
+            dyn_mask_72,
+            now,
+        )?;
+    }
 
     // Commit dynamic output using user's ECDH `out_blinding` and XOR-mask the 72 B dynamic
     // payload (`AUD1DYN1[8] || actual_out[8] || mint_out[32] || [0u8; 24]`) with `dyn_mask_72`
     // so zero plaintext magic/amount/mint sits at rest in `MemoPage`.
-    let dynamic_cm =
-        compute_note_commitment(&out_stealth_owner, &asset_out, actual_out, &out_blinding)?;
+    if let Some(actual_out) = actual_out_opt {
+        let dynamic_cm =
+            compute_note_commitment(&out_stealth_owner, &asset_out, actual_out, &out_blinding)?;
 
-    let mut plain_72 = [0u8; MEMO_CT_LEN];
-    plain_72[0..8].copy_from_slice(&DYN_MEMO_MAGIC);
-    plain_72[8..16].copy_from_slice(&actual_out.to_le_bytes());
-    plain_72[16..48].copy_from_slice(&mint_out_32);
+        let mut plain_72 = [0u8; MEMO_CT_LEN];
+        plain_72[0..8].copy_from_slice(&DYN_MEMO_MAGIC);
+        plain_72[8..16].copy_from_slice(&actual_out.to_le_bytes());
+        plain_72[16..48].copy_from_slice(&mint_out_32);
 
-    let mut stamped_dyn_memo = [0u8; MEMO_ENTRY_WIRE_LEN];
-    stamped_dyn_memo[0..DYN_MEMO_HEAD_LEN].copy_from_slice(dyn_memo_head);
-    for i in 0..MEMO_CT_LEN {
-        stamped_dyn_memo[DYN_MEMO_HEAD_LEN + i] = plain_72[i] ^ dyn_mask_72[i];
+        let mut stamped_dyn_memo = [0u8; MEMO_ENTRY_WIRE_LEN];
+        stamped_dyn_memo[0..DYN_MEMO_HEAD_LEN].copy_from_slice(dyn_memo_head);
+        for i in 0..MEMO_CT_LEN {
+            stamped_dyn_memo[DYN_MEMO_HEAD_LEN + i] = plain_72[i] ^ dyn_mask_72[i];
+        }
+
+        append_leaf_and_memo(
+            program_id,
+            pool_id,
+            out_lane_id,
+            lane_acc,
+            subtree_acc,
+            sub_slot.first_mut(),
+            subroot_acc,
+            memo_acc,
+            memo_slot.first_mut(),
+            &dynamic_cm,
+            &stamped_dyn_memo,
+            now,
+        )?;
     }
 
-    append_leaf_and_memo(
-        program_id,
-        pool_id,
-        out_lane_id,
-        lane_acc,
-        subtree_acc,
-        sub_slot.first_mut(),
-        subroot_acc,
-        memo_acc,
-        memo_slot.first_mut(),
-        &dynamic_cm,
-        &stamped_dyn_memo,
-        now,
-    )?;
-
-    let (new_lane_root, new_next_leaf) = {
-        let ld = lane_acc.try_borrow()?;
-        (read_32(&ld, LN_OFF_CURRENT_ROOT), read_u64(&ld, LN_OFF_NEXT_LEAF))
-    };
-    update_global_root_history(
-        program_id,
-        pool_id,
-        roots_acc,
-        out_lane_id,
-        &new_lane_root,
-        new_next_leaf,
-        now,
-        if root_ring_kind == ROOT_RING_SLOT {
-            Some(root_ring_idx)
-        } else {
-            None
-        },
-    )
+    if !zero_output || num_changes > 0 || minted_refund {
+        let (new_lane_root, new_next_leaf) = {
+            let ld = lane_acc.try_borrow()?;
+            (read_32(&ld, LN_OFF_CURRENT_ROOT), read_u64(&ld, LN_OFF_NEXT_LEAF))
+        };
+        update_global_root_history(
+            program_id,
+            pool_id,
+            roots_acc,
+            out_lane_id,
+            &new_lane_root,
+            new_next_leaf,
+            now,
+            if root_ring_kind == ROOT_RING_SLOT {
+                Some(root_ring_idx)
+            } else {
+                None
+            },
+        )?;
+    }
+    Ok(())
 }
 
 // =============================================================================
@@ -3943,6 +4541,7 @@ fn ix_update_pool(
 mod tests {
     use super::*;
 
+    #[cfg(not(feature = "no-entrypoint"))]
     #[test]
     fn embedded_security_txt_matches_package_version() {
         let ver = concat!("source_release\0v", env!("CARGO_PKG_VERSION"), "\0");

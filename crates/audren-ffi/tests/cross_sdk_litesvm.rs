@@ -458,8 +458,8 @@ fn cross_sdk_typescript_wasm_and_uniffi_execute_onchain() {
             cm2: bob_proof.cm2,
             public_amount_out: bob_out,
             relayer_fee_amount: bob_fee,
-            recipient: recipient_bob.pubkey().to_string(),
-            relayer_fee_recipient: relayer.pubkey().to_string(),
+            recipient: Some(recipient_bob.pubkey().to_string()),
+            relayer_fee_recipient: Some(relayer.pubkey().to_string()),
             memos_bytes: vec![],
             transfer_hook_accounts: vec![],
         })

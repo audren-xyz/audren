@@ -35,6 +35,7 @@ jobs:
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     environment: production
     outputs:
       deploy_relay: ${{ steps.check.outputs.deploy_relay }}
@@ -64,7 +65,7 @@ jobs:
 
           if [[ ${#MISSING[@]} -gt 0 ]]; then
             echo "### Production CD Skipped (Missing GitHub \`production\` Environment Secrets)" >> "$GITHUB_STEP_SUMMARY"
-            echo "Configure the following secret(s) in **Settings → Environments → production**:" >> "$GITHUB_STEP_SUMMARY"
+            echo "Configure the following secret(s) in **Settings -> Environments -> production**:" >> "$GITHUB_STEP_SUMMARY"
             for s in "${MISSING[@]}"; do
               echo "- \`$s\`" >> "$GITHUB_STEP_SUMMARY"
             done
@@ -72,6 +73,7 @@ jobs:
               echo "::error::Missing production environment secret(s): ${MISSING[*]}"
               exit 1
             fi
+            echo "::warning::Production CD skipped on workflow_run because secret(s) are unset: ${MISSING[*]}"
             echo "deploy_relay=false" >> "$GITHUB_OUTPUT"
             echo "deploy_web=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -85,11 +87,14 @@ jobs:
     needs: preflight
     if: needs.preflight.outputs.deploy_relay == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment:
       name: production
       url: https://relay.audren.xyz
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
       - uses: pnpm/action-setup@v6
         with:
           version: 10
@@ -113,19 +118,26 @@ jobs:
       - name: Post-deploy live relay verification
         run: |
           set -euo pipefail
-          curl -fsSL https://relay.audren.xyz/health | grep -q '"ok":true'
-          curl -fsSL "https://relay.audren.xyz/v1/info?cluster=mainnet" | grep -q '"configured":true'
+          sleep 5
+          EXPECTED_VER=$(node -p "require('./apps/relay/package.json').version")
+          HEALTH=$(curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors https://relay.audren.xyz/health)
+          echo "$HEALTH" | grep -q '"ok":true'
+          echo "$HEALTH" | grep -q "\"version\":\"${EXPECTED_VER}\""
+          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "https://relay.audren.xyz/v1/info?cluster=mainnet" | grep -q '"configured":true'
 
   deploy-web:
     name: Deploy audren.xyz
     needs: preflight
     if: needs.preflight.outputs.deploy_web == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment:
       name: production
       url: https://audren.xyz
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
       - uses: pnpm/action-setup@v6
         with:
           version: 10
@@ -151,8 +163,17 @@ jobs:
           BASE_URL: https://audren.xyz
         run: |
           set -euo pipefail
+          sleep 5
           pnpm --dir apps/web e2e:api
           pnpm --dir apps/web e2e:ui
-          LIVE_WASM=$(curl -fsSL https://audren.xyz/wasm/audren_circuits.wasm | sha256sum | awk '{print $1}')
+          SEC_TXT=$(curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors https://audren.xyz/.well-known/security.txt)
+          echo "$SEC_TXT" | grep -q "^Contact: mailto:security@audren.xyz"
+          LIVE_WASM=$(curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors https://audren.xyz/wasm/audren_circuits.wasm | sha256sum | awk '{print $1}')
           REPO_WASM=$(sha256sum packages/sdk/wasm/audren_circuits.wasm | awk '{print $1}')
           test "$LIVE_WASM" = "$REPO_WASM"
+          LIVE_PK=$(curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors https://audren.xyz/wasm/audren_joinsplit.pk | sha256sum | awk '{print $1}')
+          REPO_PK=$(sha256sum crates/audren-circuits/params/audren_joinsplit.pk | awk '{print $1}')
+          test "$LIVE_PK" = "$REPO_PK"
+          LIVE_PW=$(curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors https://audren.xyz/wasm/prover-worker.js | sha256sum | awk '{print $1}')
+          REPO_PW=$(sha256sum apps/web/public/wasm/prover-worker.js | awk '{print $1}')
+          test "$LIVE_PW" = "$REPO_PW"

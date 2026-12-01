@@ -5,6 +5,8 @@
  * so wallets and relayers never drift on Token-2022 TLV offsets or epoch-aware fee selection.
  */
 
+import { base58Decode, base58Encode, type DerivedPda, findProgramAddressSync } from './pda.js';
+
 const TOKEN_2022_ACCOUNT_TYPE_OFFSET = 165;
 const TOKEN_2022_ACCOUNT_TYPE_MINT = 1;
 const TOKEN_2022_TLV_START = 166;
@@ -177,4 +179,79 @@ export function inspectToken2022UnsafeSelfPay(mintData: Uint8Array | null | unde
     pos = valEnd;
   }
   return false;
+}
+
+/**
+ * Compute exact net input amount reaching `escrow_in_ata` when funding an `ExecViaEscrow`
+ * router CPI for a classic SPL or Token-2022 `TransferFeeConfig` mint.
+ */
+export function computeExecRouterInputAmount(
+  grossAmountIn: bigint,
+  mintData: Uint8Array | null | undefined,
+  currentEpoch: bigint | number,
+): bigint {
+  const fee = parseToken2022TransferFeeConfig(mintData, currentEpoch);
+  return computeToken2022NetAmount(grossAmountIn, fee);
+}
+
+/**
+ * Parse a Token-2022 mint's `TransferHook` extension (TLV type `14`, 64 bytes:
+ * `[0..32] authority`, `[32..64] program_id`).
+ *
+ * Returns the base58 hook program ID if non-zero, or `null` when absent / unset.
+ */
+export function parseToken2022TransferHook(
+  mintData: Uint8Array | null | undefined,
+): string | null {
+  if (
+    !(mintData instanceof Uint8Array) ||
+    mintData.byteLength <= TOKEN_2022_TLV_START ||
+    mintData[TOKEN_2022_ACCOUNT_TYPE_OFFSET] !== TOKEN_2022_ACCOUNT_TYPE_MINT
+  ) {
+    return null;
+  }
+  const dv = new DataView(mintData.buffer, mintData.byteOffset, mintData.byteLength);
+  let pos = TOKEN_2022_TLV_START;
+  while (pos + 4 <= mintData.byteLength) {
+    const extType = dv.getUint16(pos, true);
+    if (extType === 0) break;
+    const extLen = dv.getUint16(pos + 2, true);
+    const valStart = pos + 4;
+    const valEnd = valStart + extLen;
+    if (valEnd > mintData.byteLength) break;
+    if (extType === EXT_TRANSFER_HOOK && extLen >= 64) {
+      const progBytes = mintData.subarray(valStart + 32, valStart + 64);
+      let anyNonZero = false;
+      for (let i = 0; i < 32; i++) {
+        if (progBytes[i] !== 0) {
+          anyNonZero = true;
+          break;
+        }
+      }
+      return anyNonZero ? base58Encode(progBytes) : null;
+    }
+    pos = valEnd;
+  }
+  return null;
+}
+
+const EXTRA_ACCOUNT_METAS_SEED = new TextEncoder().encode('extra-account-metas');
+
+/**
+ * Derive the canonical SPL TransferHook `ExtraAccountMetaList` PDA
+ * `["extra-account-metas", mint]` under `hookProgramId`.
+ */
+export function deriveExtraAccountMetaListPda(
+  mint: string | Uint8Array,
+  hookProgramId: string | Uint8Array,
+): DerivedPda {
+  const mintBytes = typeof mint === 'string' ? base58Decode(mint) : mint;
+  const hookBytes = typeof hookProgramId === 'string' ? base58Decode(hookProgramId) : hookProgramId;
+  if (mintBytes.byteLength !== 32) {
+    throw new RangeError(`mint must be 32 bytes, got ${mintBytes.byteLength}`);
+  }
+  if (hookBytes.byteLength !== 32) {
+    throw new RangeError(`hookProgramId must be 32 bytes, got ${hookBytes.byteLength}`);
+  }
+  return findProgramAddressSync([EXTRA_ACCOUNT_METAS_SEED, mintBytes], hookBytes);
 }

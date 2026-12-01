@@ -26,7 +26,7 @@ export const RAIL_FLOWS: readonly RailFlow[] = [
     stopNotes: ['1 of 16, signs the CPI', 'Jupiter, DFlow, OKX, Titan, Bedrock'],
     chips: ['sealed note', '100 USDC', 'SOL ≥ min out', 'sealed note'],
     caption:
-      'Your note funds a shared escrow shard, the escrow trades through a public aggregator route, and the public output passes through the escrow ATA before being swept into the unified vault and sealed as a fresh recipient note commitment in the same transaction. This is the flow the app ships today.',
+      'Your note funds a shared escrow shard, the escrow trades through any public AMM, CLOB, or aggregator route (including lossless refund notes for partial fills and native SOL or Token-2022 legs), and the measured net output is swept into the unified vault and sealed as a fresh recipient note commitment in the same transaction.',
   },
   {
     id: 'lend',

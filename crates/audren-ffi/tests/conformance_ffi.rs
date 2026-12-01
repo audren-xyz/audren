@@ -240,6 +240,12 @@ fn ffi_conformance_matches_spec_vectors() {
         escrow_out_ata: None,
         vault_in_ata: None,
         vault_out_ata: None,
+        refund_leftover: false,
+        zero_output: false,
+        native_sol_in: false,
+        native_sol_out: false,
+        separate_hook_accounts: false,
+        hook_accounts: vec![],
     })
     .unwrap();
     assert_eq!(to_hex(&ctx_exec), v["ctx_hashes"]["exec_fee_on_output_ctx_hash_hex"]);
@@ -408,8 +414,8 @@ fn ffi_conformance_matches_spec_vectors() {
         cm2: proved.cm2.clone(),
         public_amount_out: 1,
         relayer_fee_amount: 0,
-        recipient: s0.pubkey_b58.clone(),
-        relayer_fee_recipient: s0.pubkey_b58.clone(),
+        recipient: Some(s0.pubkey_b58.clone()),
+        relayer_fee_recipient: Some(s0.pubkey_b58.clone()),
         memos_bytes: vec![],
         transfer_hook_accounts: vec![],
     });
@@ -445,8 +451,8 @@ fn ffi_conformance_matches_spec_vectors() {
         cm2: proved.cm2.clone(),
         public_amount_out: 1,
         relayer_fee_amount: 0,
-        recipient: s0.pubkey_b58.clone(),
-        relayer_fee_recipient: s0.pubkey_b58.clone(),
+        recipient: Some(s0.pubkey_b58.clone()),
+        relayer_fee_recipient: Some(s0.pubkey_b58.clone()),
         memos_bytes: vec![],
         transfer_hook_accounts: vec![],
     });
@@ -534,6 +540,12 @@ fn ffi_conformance_matches_spec_vectors() {
         escrow_out_ata: None,
         vault_in_ata: None,
         vault_out_ata: None,
+        refund_leftover: false,
+        zero_output: false,
+        native_sol_in: false,
+        native_sol_out: false,
+        separate_hook_accounts: false,
+        hook_accounts: vec![],
     })
     .is_err());
 
@@ -579,6 +591,12 @@ fn ffi_conformance_matches_spec_vectors() {
         escrow_out_ata: None,
         vault_in_ata: None,
         vault_out_ata: None,
+        refund_leftover: false,
+        zero_output: false,
+        native_sol_in: false,
+        native_sol_out: false,
+        separate_hook_accounts: false,
+        hook_accounts: vec![],
     })
     .unwrap();
     let h_explicit = compute_exec_ctx_hash_ffi(FfiExecCtxHashParams {
@@ -620,6 +638,12 @@ fn ffi_conformance_matches_spec_vectors() {
         escrow_out_ata: None,
         vault_in_ata: None,
         vault_out_ata: None,
+        refund_leftover: false,
+        zero_output: false,
+        native_sol_in: false,
+        native_sol_out: false,
+        separate_hook_accounts: false,
+        hook_accounts: vec![],
     })
     .unwrap();
     assert_eq!(h_promoted, h_explicit);
@@ -666,6 +690,12 @@ fn ffi_conformance_matches_spec_vectors() {
         }],
         extra_writable_pubkeys: vec![sibling_b58],
         change_memos: vec![],
+        refund_leftover: false,
+        zero_output: false,
+        native_sol_in: false,
+        native_sol_out: false,
+        separate_hook_accounts: false,
+        hook_accounts: vec![],
     })
     .unwrap();
     assert!(exec_ix.accounts.last().unwrap().is_writable);

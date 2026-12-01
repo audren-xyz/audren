@@ -204,16 +204,16 @@ export {
   type RootSnapshotChoice,
 }
 
-// Canonical v1 instruction discriminator aliases (`0x00..=0x08`)
-export const IX_TAG_INIT_POOL = TAG_INIT_POOL
-export const IX_TAG_INIT_LANE = TAG_INIT_LANE
-export const IX_TAG_OPEN_PAGE = TAG_OPEN_PAGE
-export const IX_TAG_DEPOSIT = TAG_DEPOSIT
-export const IX_TAG_INIT_ROOT_HISTORY = TAG_INIT_ROOT_HISTORY
-export const IX_TAG_TRANSACT = TAG_TRANSACT
-export const IX_TAG_EXEC_VIA_ESCROW = TAG_EXEC_VIA_ESCROW
-export const IX_TAG_SET_PAUSED = TAG_SET_PAUSED
-export const IX_TAG_UPDATE_POOL = TAG_UPDATE_POOL
+// v1.5.0 protocol-neutral ExecViaEscrow flags & ElGamal Registry ID (mirrored locally from
+// crates/audren-core so Commit 1 builds cleanly against both @audren-xyz/sdk@1.4.1 and @1.5.0)
+export const EXEC_FLAG_REFUND_LEFTOVER = 1 << 4
+export const EXEC_FLAG_ZERO_OUTPUT = 1 << 5
+export const EXEC_FLAG_NATIVE_SOL_IN = 1 << 6
+export const EXEC_FLAG_EXTENDED = 1 << 7
+export const EXEC_EXT_FLAG_NATIVE_SOL_OUT = 1 << 0
+export const EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS = 1 << 1
+export const ELGAMAL_REGISTRY_ID_STR = 'regVYJW7tcT8zipN5YiBvHsvR5jXW1uLFxaHSbugABg'
+export const ELGAMAL_REGISTRY_ID = base58Decode(ELGAMAL_REGISTRY_ID_STR)
 
 export const AUDREN_PROGRAM_ID = base58Decode(AUDREN_PROGRAM_ID_STR)
 
@@ -407,40 +407,6 @@ export function computeToken2022AtaByteLen(
     (hasTransferHook ? 5 : 0) +
     (hasPausable ? 4 : 0)
   )
-}
-
-/**
- * Return `true` when raw mint bytes belong to a Token-2022 mint carrying a valid `TransferFeeConfig`
- * TLV extension (type `1`, >= 108 B), which causes `spl-associated-token-account` to allocate
- * `182 B` (`ImmutableOwner` + `TransferFeeAmount`) instead of `170 B` for every ATA of this mint.
- */
-export function hasToken2022TransferFeeConfigExt(
-  tokenProgram: string | null | undefined,
-  mintBytes: Uint8Array | null | undefined,
-): boolean {
-  if (
-    tokenProgram !== TOKEN_2022_PROGRAM_ID_STR ||
-    !mintBytes ||
-    mintBytes.byteLength <= TOKEN_2022_TLV_START ||
-    mintBytes[TOKEN_2022_ACCOUNT_TYPE_OFFSET] !== TOKEN_2022_ACCOUNT_TYPE_MINT
-  ) {
-    return false
-  }
-  const dv = new DataView(mintBytes.buffer, mintBytes.byteOffset, mintBytes.byteLength)
-  let pos = TOKEN_2022_TLV_START
-  while (pos + 4 <= mintBytes.byteLength) {
-    const extType = dv.getUint16(pos, true)
-    if (extType === 0) break
-    const extLen = dv.getUint16(pos + 2, true)
-    const valStart = pos + 4
-    const valEnd = valStart + extLen
-    if (valEnd > mintBytes.byteLength) break
-    if (extType === TOKEN_2022_EXT_TRANSFER_FEE_CONFIG && extLen >= 108) {
-      return true
-    }
-    pos = valEnd
-  }
-  return false
 }
 
 /**
@@ -934,9 +900,16 @@ export interface ParsedExecEscrowMeta extends ParsedPageAccounts {
   changeMask: number
   outputCount: number
   flags: number
+  extFlags: number
   rootRingKind: number
   rootRingIdx: number
   feeOnOutput: boolean
+  refundLeftover: boolean
+  zeroOutput: boolean
+  nativeSolIn: boolean
+  nativeSolOut: boolean
+  separateHookAccounts: boolean
+  needsRootWrite: boolean
   amountIn: bigint
   minAmountOut: bigint
   relayerFee: bigint
@@ -954,28 +927,34 @@ export interface ParsedExecEscrowMeta extends ParsedPageAccounts {
   feeTokenProg: string
   escrowPda: string
   routerAccountsStartIdx: number
+  routerAccountsEndIdx: number
+  hasTrailingHookAccounts: boolean
 }
 
 /**
- * Parse Tag 6 (`ExecViaEscrow`) v1.3.0 SPL / Token-2022 wire payload & account layout.
- * Wire (`560 + router_ix_len + popcount(change_mask) * 106 B`):
+ * Parse Tag 6 (`ExecViaEscrow`) v1.5.0 protocol-neutral SPL / Token-2022 / Native SOL wire payload & account layout.
+ * Wire (`560 + (extended ? 1 : 0) + (separateHookAccounts ? 1 : 0) + router_ix_len + popcount(change_mask) * 106 B`):
  *   [0] tag(6), [1..5] pool_id, [5] vk_id, [6] out_lane_id, [7] escrow_shard,
- *   [8] change_mask, [9] flags (bits 0..2 rollover, bit 3 EXEC_FLAG_FEE_ON_OUTPUT),
+ *   [8] change_mask, [9] flags (bits 0..2 rollover, bit 3 FEE_ON_OUTPUT, bit 4 REFUND_LEFTOVER,
+ *                               bit 5 ZERO_OUTPUT, bit 6 NATIVE_SOL_IN, bit 7 EXTENDED),
  *   [10] root_ring_kind (0=SLOT, 1=EPOCH), [11] root_ring_idx (<128 or <89),
  *   [12..204] proof(192), [204..236] nf0, [236..268] nf1,
  *   [268..300] cm0, [300..332] cm1, [332..364] cm2,
  *   [364..372] amount_in, [372..380] min_amount_out, [380..388] relayer_fee_amount,
  *   [388..420] out_stealth_owner, [420..452] out_blinding,
  *   [452..486] dyn_memo_head(34), [486..558] dyn_mask_72(72),
- *   [558..560] router_ix_len(u16 LE), [560..560+len] router_ix_data, [...] change_memos(106 B each)
+ *   [558..560] router_ix_len(u16 LE),
+ *   [560?] ext_flags (when EXEC_FLAG_EXTENDED),
+ *   [561?] explicit_router_acc_count (when EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS),
+ *   [header..] router_ix_data, [...] change_memos(106 B each)
  */
 export function parseExecEscrowMeta(
   ixData: Uint8Array,
   accounts: SolanaAccountMeta[],
 ): ParsedExecEscrowMeta | null {
-  const HEADER_LEN = 560
+  const BASE_HEADER_LEN = 560
   // Minimum accounts: 14 fixed head + 5 input leg + 5 output leg + >= 1 router account = 25
-  if (ixData.length < HEADER_LEN || ixData[0] !== TAG_EXEC_VIA_ESCROW || accounts.length < 25) {
+  if (ixData.length < BASE_HEADER_LEN || ixData[0] !== TAG_EXEC_VIA_ESCROW || accounts.length < 25) {
     return null
   }
   const poolId = readU32le(ixData, 1)
@@ -986,23 +965,56 @@ export function parseExecEscrowMeta(
   const flags = ixData[9]!
   const rootRingKind = ixData[10]!
   const rootRingIdx = ixData[11]!
+  const ALLOWED_FLAGS =
+    0x07 |
+    EXEC_FLAG_FEE_ON_OUTPUT |
+    EXEC_FLAG_REFUND_LEFTOVER |
+    EXEC_FLAG_ZERO_OUTPUT |
+    EXEC_FLAG_NATIVE_SOL_IN |
+    EXEC_FLAG_EXTENDED
   if (
     outLaneId >= NUM_LANES ||
     shardId >= NUM_ESCROW_SHARDS ||
     (changeMask & ~0x03) !== 0 ||
-    (flags & ~(0x07 | EXEC_FLAG_FEE_ON_OUTPUT)) !== 0 ||
+    (flags & ~ALLOWED_FLAGS) !== 0 ||
     !isValidRootRing(rootRingKind, rootRingIdx)
   ) {
     return null
   }
+  const feeOnOutput = (flags & EXEC_FLAG_FEE_ON_OUTPUT) !== 0
+  const refundLeftover = (flags & EXEC_FLAG_REFUND_LEFTOVER) !== 0
+  const zeroOutput = (flags & EXEC_FLAG_ZERO_OUTPUT) !== 0
+  const nativeSolIn = (flags & EXEC_FLAG_NATIVE_SOL_IN) !== 0
+  const hasExtended = (flags & EXEC_FLAG_EXTENDED) !== 0
+
+  let extFlags = 0
+  let headerLen = BASE_HEADER_LEN
+  if (hasExtended) {
+    if (ixData.length < headerLen + 1) return null
+    extFlags = ixData[headerLen++]!
+    const ALLOWED_EXT_FLAGS =
+      EXEC_EXT_FLAG_NATIVE_SOL_OUT | EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS
+    if (extFlags === 0 || (extFlags & ~ALLOWED_EXT_FLAGS) !== 0) return null
+  }
+  const nativeSolOut = (extFlags & EXEC_EXT_FLAG_NATIVE_SOL_OUT) !== 0
+  const separateHookAccounts = (extFlags & EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS) !== 0
+
+  let explicitRouterAccCount = 0
+  if (separateHookAccounts) {
+    if (ixData.length < headerLen + 1) return null
+    explicitRouterAccCount = ixData[headerLen++]!
+    if (explicitRouterAccCount < 1 || explicitRouterAccCount > 64) return null
+  }
+
   const routerIxLen = readU16le(ixData, 558)
   const changeCount = (changeMask & 1) + ((changeMask >> 1) & 1)
-  if (ixData.length !== HEADER_LEN + routerIxLen + changeCount * MEMO_ENTRY_WIRE_LEN) return null
+  if (ixData.length !== headerLen + routerIxLen + changeCount * MEMO_ENTRY_WIRE_LEN) return null
 
   const nf0 = ixData.subarray(204, 236)
   const nf1 = ixData.subarray(236, 268)
   const outBlinding = ixData.subarray(420, 452)
-  if (isAllZero32(nf0) || isAllZero32(outBlinding)) return null
+  if (isAllZero32(nf0)) return null
+  if (!(zeroOutput && !refundLeftover) && isAllZero32(outBlinding)) return null
   if (!bytesEqual(accounts[1]!.pubkey, derivePoolPda(poolId).address)) return null
   if (!bytesEqual(accounts[2]!.pubkey, deriveRootsPda(poolId).address)) return null
   if (!bytesEqual(accounts[3]!.pubkey, deriveNullifierPda(poolId, nf0).address)) return null
@@ -1023,39 +1035,45 @@ export function parseExecEscrowMeta(
   const outMemo = base58Encode(accounts[9]!.pubkey)
   const nfPage = base58Encode(accounts[10]!.pubkey)
 
-  const feeOnOutput = (flags & EXEC_FLAG_FEE_ON_OUTPUT) !== 0
   const amountIn = readU64le(ixData, 364)
   const minAmountOut = readU64le(ixData, 372)
   const relayerFee = readU64le(ixData, 380)
   if (amountIn === 0n) return null
   if (feeOnOutput && relayerFee === 0n) return null
+  if (zeroOutput && (feeOnOutput || minAmountOut > 0n || nativeSolOut)) return null
 
   const expectedVaultAuth = deriveVaultAuthPda(poolId).address
   const expectedEscrow = deriveEscrowPda(poolId, shardId).address
   if (!bytesEqual(accounts[11]!.pubkey, expectedEscrow)) return null
+  if ((nativeSolIn || nativeSolOut) && !accounts[11]!.isWritable) return null
   const targetProgramId = base58Encode(accounts[12]!.pubkey)
 
   let cursor = 14
   let feeRecipient: string | null = null
 
-  // Input leg (SPL / Token-2022 only; canonical vault_in_ata and escrow_in_ata enforced)
+  // Input leg (SPL / Token-2022 or NATIVE_SOL_IN via 1-shot audren_unwrap PDA)
   if (cursor + 5 > accounts.length) return null
   const vaInBytes = accounts[cursor++]!.pubkey
   const mintInBytes = accounts[cursor++]!.pubkey
   const vaultInBytes = accounts[cursor++]!.pubkey
-  const escrowInBytes = accounts[cursor++]!.pubkey
+  const escrowInAcc = accounts[cursor++]!
+  const escrowInBytes = escrowInAcc.pubkey
   const tokenProgInBytes = accounts[cursor++]!.pubkey
   const tokenProgIn = base58Encode(tokenProgInBytes)
+  const mintIn = base58Encode(mintInBytes)
   if (!bytesEqual(vaInBytes, expectedVaultAuth) || !isSupportedTokenProgram(tokenProgIn)) {
     return null
   }
   if (!bytesEqual(vaultInBytes, deriveAta(expectedVaultAuth, tokenProgInBytes, mintInBytes))) {
     return null
   }
-  if (!bytesEqual(escrowInBytes, deriveAta(expectedEscrow, tokenProgInBytes, mintInBytes))) {
+  if (nativeSolIn) {
+    if (mintIn !== WSOL_MINT_STR || tokenProgIn !== CLASSIC_TOKEN_PROGRAM_ID_STR) return null
+    if (!escrowInAcc.isWritable) return null
+    if (!bytesEqual(escrowInBytes, deriveUnwrapPda(poolId, nf0).address)) return null
+  } else if (!bytesEqual(escrowInBytes, deriveAta(expectedEscrow, tokenProgInBytes, mintInBytes))) {
     return null
   }
-  const mintIn = base58Encode(mintInBytes)
   const vaultIn = base58Encode(vaultInBytes)
   const escrowIn = base58Encode(escrowInBytes)
 
@@ -1064,7 +1082,7 @@ export function parseExecEscrowMeta(
     feeRecipient = base58Encode(accounts[cursor++]!.pubkey)
   }
 
-  // Output leg (SPL / Token-2022 only; canonical vault_out_ata and escrow_out_ata enforced)
+  // Output leg (SPL / Token-2022 or NATIVE_SOL_OUT via escrow PDA lamports -> SyncNative)
   if (cursor + 5 > accounts.length) return null
   const vaOutBytes = accounts[cursor++]!.pubkey
   const mintOutBytes = accounts[cursor++]!.pubkey
@@ -1072,16 +1090,26 @@ export function parseExecEscrowMeta(
   const escrowOutBytes = accounts[cursor++]!.pubkey
   const tokenProgOutBytes = accounts[cursor++]!.pubkey
   const tokenProgOut = base58Encode(tokenProgOutBytes)
+  const mintOut = base58Encode(mintOutBytes)
   if (!bytesEqual(vaOutBytes, expectedVaultAuth) || !isSupportedTokenProgram(tokenProgOut)) {
     return null
   }
   if (!bytesEqual(vaultOutBytes, deriveAta(expectedVaultAuth, tokenProgOutBytes, mintOutBytes))) {
     return null
   }
-  if (!bytesEqual(escrowOutBytes, deriveAta(expectedEscrow, tokenProgOutBytes, mintOutBytes))) {
+  if (nativeSolOut) {
+    if (mintOut !== WSOL_MINT_STR || tokenProgOut !== CLASSIC_TOKEN_PROGRAM_ID_STR) return null
+    if (!bytesEqual(escrowOutBytes, expectedEscrow)) return null
+  } else if (zeroOutput && nativeSolIn && mintOut === mintIn) {
+    if (!bytesEqual(escrowOutBytes, escrowInBytes) && !bytesEqual(escrowOutBytes, expectedEscrow)) {
+      return null
+    }
+  } else if (!bytesEqual(escrowOutBytes, deriveAta(expectedEscrow, tokenProgOutBytes, mintOutBytes))) {
     return null
   }
-  const mintOut = base58Encode(mintOutBytes)
+  const sameMint = mintIn === mintOut
+  const escrowAliases = sameMint && nativeSolIn === nativeSolOut
+  if (escrowAliases && !zeroOutput && refundLeftover) return null
   const vaultOut = base58Encode(vaultOutBytes)
   const escrowOut = base58Encode(escrowOutBytes)
 
@@ -1095,12 +1123,19 @@ export function parseExecEscrowMeta(
   const hasNextMemo = (flags & 0x02) !== 0
   const hasNextNf = (flags & 0x04) !== 0
   const rolloverCount = (hasNextSub ? 1 : 0) + (hasNextMemo ? 1 : 0) + (hasNextNf ? 1 : 0)
-  // Strictly 1..=64 router accounts must follow rollover accounts (matches `program/src/lib.rs`).
-  const routerCount = accounts.length - (cursor + rolloverCount)
-  if (routerCount < 1 || routerCount > 64) return null
+  const routerAccountsStartIdx = cursor + rolloverCount
+  const routerAccountsEndIdx = separateHookAccounts
+    ? routerAccountsStartIdx + explicitRouterAccCount
+    : accounts.length
+  const routerCount = routerAccountsEndIdx - routerAccountsStartIdx
+  if (routerAccountsEndIdx > accounts.length || routerCount < 1 || routerCount > 64) return null
+  if (separateHookAccounts && accounts.length - routerAccountsEndIdx > 64) return null
   const nextSub = hasNextSub ? base58Encode(accounts[cursor++]!.pubkey) : null
   const nextMemo = hasNextMemo ? base58Encode(accounts[cursor++]!.pubkey) : null
   const nextNf = hasNextNf ? base58Encode(accounts[cursor++]!.pubkey) : null
+
+  const needsRootWrite = !(zeroOutput && changeMask === 0 && !refundLeftover)
+  const outputCount = changeCount + (zeroOutput ? 0 : 1) + (refundLeftover ? 1 : 0)
 
   return {
     poolId,
@@ -1108,11 +1143,18 @@ export function parseExecEscrowMeta(
     outLaneId,
     shardId,
     changeMask,
-    outputCount: changeCount + 1, // change notes + dynamic output note
+    outputCount,
     flags,
+    extFlags,
     rootRingKind,
     rootRingIdx,
     feeOnOutput,
+    refundLeftover,
+    zeroOutput,
+    nativeSolIn,
+    nativeSolOut,
+    separateHookAccounts,
+    needsRootWrite,
     amountIn,
     minAmountOut,
     relayerFee,
@@ -1129,7 +1171,9 @@ export function parseExecEscrowMeta(
     feeMint: feeOnOutput ? mintOut : mintIn,
     feeTokenProg: feeOnOutput ? tokenProgOut : tokenProgIn,
     escrowPda: base58Encode(expectedEscrow),
-    routerAccountsStartIdx: cursor,
+    routerAccountsStartIdx,
+    routerAccountsEndIdx,
+    hasTrailingHookAccounts: accounts.length > routerAccountsEndIdx,
     outSub,
     outRoot,
     outMemo,
@@ -1328,7 +1372,7 @@ export function planMissingOpenPageIxs(params: {
 
     // Gate `cur + 1` rollover opens strictly to lanes genuinely within rollover distance
     // so an attacker setting `flags = 0x07` at leaf 0 / nf 0 can never trigger premature OpenPage rent drain.
-    const clampedOut = Math.max(0, Math.min(3, Math.trunc(outputCount)))
+    const clampedOut = Math.max(0, Math.min(4, Math.trunc(outputCount)))
     const clampedNf = Math.max(0, Math.min(2, Math.trunc(nullifierCount)))
     if (
       clampedOut === 0 &&

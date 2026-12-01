@@ -1567,8 +1567,9 @@ test('HTTP /v1/fee-quote defaults omitNf1=false across ALL ops, randomizes omitt
         assert.ok(poolPubkeys.includes(lastInfo!.relayerPubkey))
         seenRelayers.add(lastInfo!.relayerPubkey)
       }
-      assert.ok(seenRelayers.size >= 2, `Expected rotated relayerPubkeys across pool, got ${Array.from(seenRelayers)}`)
-      assert.equal(lastInfo!.version, '1.3.0')
+  const { RELAY_VERSION } = await import('../src/index')
+  assert.ok(seenRelayers.size >= 2, `Expected rotated relayerPubkeys across pool, got ${Array.from(seenRelayers)}`)
+  assert.equal(lastInfo!.version, RELAY_VERSION)
       assert.equal(lastInfo!.protocolVersion, PROTOCOL_VERSION)
       assert.equal(lastInfo!.rootsPda, '249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7')
       assert.deepEqual(lastInfo!.relayerPubkeys, poolPubkeys)
@@ -1588,7 +1589,7 @@ test('HTTP /v1/fee-quote defaults omitNf1=false across ALL ops, randomizes omitt
       // 7. Root index omits removed POST /v1/checkpoint and POST /v1/checkpoint returns HTTP 404
       const rootRes = await worker.fetch(new Request('https://relay.audren.xyz/'), env)
       const rootJson = (await rootRes.json()) as { version: string; rootsPda: string; endpoints: string[] }
-      assert.equal(rootJson.version, '1.3.0')
+      assert.equal(rootJson.version, RELAY_VERSION)
       assert.equal(rootJson.rootsPda, '249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7')
       assert.equal(rootJson.endpoints.some((e) => e.includes('checkpoint')), false)
       const removedCkptRes = await worker.fetch(
@@ -3981,7 +3982,14 @@ function buildTestExecSwapIx(params: {
     routerProg: params.routerProg,
     routerIxData: new Uint8Array([1, 2, 3]),
     routerAccounts: [
-      { pubkey: params.feeAta, isSigner: false, isWritable: params.feeAtaWritable },
+      {
+        pubkey:
+          params.feeRecipient && params.feeAta === params.feeRecipient
+            ? base58Encode(new Uint8Array(32).fill(0x9a))
+            : params.feeAta,
+        isSigner: false,
+        isWritable: params.feeAtaWritable,
+      },
     ],
     changeMemos: new Uint8Array(0),
   })
@@ -7683,7 +7691,11 @@ test('R2-R3: RelayGuard per-lane OpenPage lock blocks concurrent rollovers (503 
         }),
         env,
       )
-      assert.equal(req3Unconfirmed.status, 502)
+      assert.equal(req3Unconfirmed.status, 202)
+      const unconfJson = (await req3Unconfirmed.json()) as { ok: boolean; status: string; signature: string }
+      assert.equal(unconfJson.ok, true)
+      assert.equal(unconfJson.status, 'sent_unconfirmed')
+      assert.ok(typeof unconfJson.signature === 'string' && unconfJson.signature.length > 20)
       assert.equal(sendCount, 2)
       // Lane 0 MUST still be locked under the short post-broadcast grace lease!
       const probeAfterUnconfirmed = await guardDo.acquireOpenPageLock({
@@ -9427,9 +9439,9 @@ test('R4-R2: /v1/fee-quote extraAtaMints (170B / 182B / 187B), Token-2022 non-fe
       )
       assert.equal(badTrailingComma.status, 400)
 
-      const sevenMints = Array(7).fill(WSOL_MINT).join(',')
+      const eightMints = Array(8).fill(WSOL_MINT).join(',')
       const badTooMany = await worker.fetch(
-        new Request(`https://relay.audren.xyz/v1/fee-quote?cluster=mainnet&op=exec_escrow&mint=${WSOL_MINT}&amount=500000000&extraAtaMints=${sevenMints}`),
+        new Request(`https://relay.audren.xyz/v1/fee-quote?cluster=mainnet&op=exec_escrow&mint=${WSOL_MINT}&amount=500000000&extraAtaMints=${eightMints}`),
         env,
       )
       assert.equal(badTooMany.status, 400)
@@ -15493,14 +15505,35 @@ test('v1.3.0 SysAudit-R2 #1: RelayGuard enforces confirmed revert burn limits & 
   assert.equal(deniedDay.status, 429)
   assert.equal(deniedDay.code, 'IP_DAILY_SPONSOR_LIMIT')
 
-  // 5. Exhaust daily sponsor budget 100% (spentToday = 100_000 === maxDailySponsoredLamports):
-  //    (a) IP with `revertBurnsDay > 0` (even with higher daily IP limit & `hasUntrustedCpiTarget: false`) -> `429 DAILY_SPONSOR_BUDGET_REACHED`!
-  //    (b) Fresh IP with `revertBurnsDay === 0` AND `hasUntrustedCpiTarget: true` -> `429 DAILY_SPONSOR_BUDGET_REACHED`!
-  //    (c) Honest fresh IP with `revertBurnsDay === 0` AND `hasUntrustedCpiTarget: false` -> STILL ALLOWED (`allowed === true`)!
+  // 5. E-1 decoupling: Exhausting daily_budgets (sponsored SOL cap) MUST NOT block self-paying
+  //    transactions (even with `hasUntrustedCpiTarget: true` or prior reverts), while exhausting
+  //    `daily_revert_burns` (`maxDailyRevertBurnLamports`) MUST trip `429 REVERT_BURN_CIRCUIT_BREAKER`!
   const todayKey = new Date().toISOString().slice(0, 10)
   harness.db
     .prepare('UPDATE daily_budgets SET sponsored_lamports = ? WHERE day = ? AND cluster = ?')
     .run(100_000, todayKey, 'mainnet')
+
+  const bBudgetUntrusted = await guard.begin({ clientIp: '198.51.100.21', nullifiers: ['nf-r2-budget-untrusted'] })
+  assert.equal(bBudgetUntrusted.allowed, true)
+  const allowedUntrustedSelfPay = await guard.authorizeSpend({
+    ipHash: bBudgetUntrusted.ipHash!,
+    cluster: 'mainnet',
+    opKind: 'exec_escrow',
+    nullifiers: ['nf-r2-budget-untrusted'],
+    sponsoredLamports: 0,
+    selfPaying: true,
+    hasUntrustedCpiTarget: true,
+    maxRevertBurnLamports: 10_000,
+    limits: { ...baseLimits, maxDailyRevertBurnLamports: 50_000 },
+  })
+  assert.equal(allowedUntrustedSelfPay.allowed, true)
+
+  // Exhaust `daily_revert_burns` -> BOTH prior-revert caller AND untrusted CPI target hit 429 REVERT_BURN_CIRCUIT_BREAKER!
+  harness.db
+    .prepare(
+      'INSERT OR REPLACE INTO daily_revert_burns (day, cluster, burned_lamports, revert_count) VALUES (?, ?, ?, ?)',
+    )
+    .run(todayKey, 'mainnet', 50_000, 5)
 
   const bBudgetRev = await guard.begin({ clientIp: '198.51.100.20', nullifiers: ['nf-r2-budget-rev'] })
   assert.equal(bBudgetRev.allowed, true)
@@ -15513,28 +15546,22 @@ test('v1.3.0 SysAudit-R2 #1: RelayGuard enforces confirmed revert burn limits & 
     selfPaying: true,
     hasUntrustedCpiTarget: false,
     maxRevertBurnLamports: 10_000,
-    limits: { ...baseLimits, ipCooldownSec: 0, ipMaxSponsoredPerHour: 10, ipMaxSponsoredPerDay: 10 },
+    limits: {
+      ...baseLimits,
+      ipCooldownSec: 0,
+      ipMaxSponsoredPerHour: 10,
+      ipMaxSponsoredPerDay: 10,
+      maxDailyRevertBurnLamports: 50_000,
+    },
   })
   assert.equal(deniedBudgetRev.allowed, false)
   assert.equal(deniedBudgetRev.status, 429)
-  assert.equal(deniedBudgetRev.code, 'DAILY_SPONSOR_BUDGET_REACHED')
+  assert.equal(deniedBudgetRev.code, 'REVERT_BURN_CIRCUIT_BREAKER')
 
-  const bBudgetUntrusted = await guard.begin({ clientIp: '198.51.100.21', nullifiers: ['nf-r2-budget-untrusted'] })
-  assert.equal(bBudgetUntrusted.allowed, true)
-  const deniedBudgetUntrusted = await guard.authorizeSpend({
-    ipHash: bBudgetUntrusted.ipHash!,
-    cluster: 'mainnet',
-    opKind: 'exec_escrow',
-    nullifiers: ['nf-r2-budget-untrusted'],
-    sponsoredLamports: 0,
-    selfPaying: true,
-    hasUntrustedCpiTarget: true,
-    maxRevertBurnLamports: 10_000,
-    limits: baseLimits,
-  })
-  assert.equal(deniedBudgetUntrusted.allowed, false)
-  assert.equal(deniedBudgetUntrusted.status, 429)
-  assert.equal(deniedBudgetUntrusted.code, 'DAILY_SPONSOR_BUDGET_REACHED')
+  // Reset daily_revert_burns so honest fresh self-paying check below verifies sponsor-budget independence
+  harness.db
+    .prepare('DELETE FROM daily_revert_burns WHERE day = ? AND cluster = ?')
+    .run(todayKey, 'mainnet')
 
   const bHonestFresh = await guard.begin({ clientIp: '198.51.100.22', nullifiers: ['nf-r2-honest-exhausted'] })
   assert.equal(bHonestFresh.allowed, true)
@@ -15555,10 +15582,13 @@ test('v1.3.0 SysAudit-R2 #1: RelayGuard enforces confirmed revert burn limits & 
     'Honest selfPaying: true user (revertBurnsDay===0 && !hasUntrustedCpiTarget) MUST succeed even when daily_budgets is 100% exhausted',
   )
 
-  // 6. Concurrent untrusted CPI self-pay reservations account for `pending_reservations` against `daily_budgets`!
+  // 6. Concurrent untrusted CPI self-pay reservations account for `pending_reservations.burn_risk_lamports` against `daily_revert_burns`!
+  harness.db.prepare('DELETE FROM pending_reservations').run()
   harness.db
-    .prepare('UPDATE daily_budgets SET sponsored_lamports = ? WHERE day = ? AND cluster = ?')
-    .run(90_000, todayKey, 'mainnet')
+    .prepare(
+      'INSERT OR REPLACE INTO daily_revert_burns (day, cluster, burned_lamports, revert_count) VALUES (?, ?, ?, ?)',
+    )
+    .run(todayKey, 'mainnet', 90_000, 9)
   const bConc1 = await guard.begin({ clientIp: '198.51.100.23', nullifiers: ['nf-r2-conc-1'] })
   assert.equal(bConc1.allowed, true)
   const authConc1 = await guard.authorizeSpend({
@@ -15570,7 +15600,7 @@ test('v1.3.0 SysAudit-R2 #1: RelayGuard enforces confirmed revert burn limits & 
     selfPaying: true,
     hasUntrustedCpiTarget: true,
     maxRevertBurnLamports: 10_000,
-    limits: baseLimits,
+    limits: { ...baseLimits, maxDailyRevertBurnLamports: 100_000 },
   })
   assert.equal(authConc1.allowed, true, 'First concurrent untrusted CPI tx fits remaining 10_000 lamports')
   const bConc2 = await guard.begin({ clientIp: '198.51.100.24', nullifiers: ['nf-r2-conc-2'] })
@@ -15584,11 +15614,11 @@ test('v1.3.0 SysAudit-R2 #1: RelayGuard enforces confirmed revert burn limits & 
     selfPaying: true,
     hasUntrustedCpiTarget: true,
     maxRevertBurnLamports: 10_000,
-    limits: baseLimits,
+    limits: { ...baseLimits, maxDailyRevertBurnLamports: 100_000 },
   })
   assert.equal(deniedConc2.allowed, false, 'Second concurrent untrusted CPI tx must see pending burn reservation')
   assert.equal(deniedConc2.status, 429)
-  assert.equal(deniedConc2.code, 'DAILY_SPONSOR_BUDGET_REACHED')
+  assert.equal(deniedConc2.code, 'REVERT_BURN_CIRCUIT_BREAKER')
 
   // 7. End-to-end handleRelaySubmit wiring: passes `hasUntrustedCpiTarget` and `maxRevertBurnLamports` into `guard.authorizeSpend`!
   const worker = await getWorker()
@@ -19054,5 +19084,298 @@ test('v1.4.0 Firewall permits writable intermediate-hop escrow setupAtas (<=2) a
         new Set(),
       ),
     /At most 2 intermediate-hop escrow setupAtas/,
+  )
+})
+
+test('v1.5.0 Relayer Hardening: protocol-neutral ExecViaEscrow flags, S-1/S-3/S-5 firewall & redirect guards', async () => {
+  const {
+    ELGAMAL_REGISTRY_ID_STR,
+    EXEC_EXT_FLAG_NATIVE_SOL_OUT,
+    EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS,
+    EXEC_FLAG_EXTENDED,
+    EXEC_FLAG_NATIVE_SOL_IN,
+    EXEC_FLAG_REFUND_LEFTOVER,
+    EXEC_FLAG_ZERO_OUTPUT,
+    deriveLanePda,
+    deriveLaneRentVaultPda,
+    deriveMemoPda,
+    deriveNfPagePda,
+    deriveNullifierPda,
+    deriveSubrootPda,
+    deriveSubtreePda,
+    deriveUnwrapPda,
+  } = await import('../src/solana/audren')
+
+  const relayerSecret = new Uint8Array(32).fill(0x5a)
+  const relayerPubkey = ed25519.getPublicKey(relayerSecret)
+  const relayerB58 = base58Encode(relayerPubkey)
+  const routerProg = base58Encode(new Uint8Array(32).fill(0x6b))
+  const routerAcc = base58Encode(new Uint8Array(32).fill(0x6c))
+  const hookAcc = base58Encode(new Uint8Array(32).fill(0x6d))
+  const nf0 = new Uint8Array(32).fill(0x21)
+  const poolPda = derivePoolPdaSync(0).address
+  const rootsPda = deriveRootsPdaSync(0).address
+  const vaultAuth = deriveVaultAuthPdaSync(0).address
+  const escrowPda = deriveEscrowPdaSync(0, 0).address
+  const unwrapPda = base58Encode(deriveUnwrapPda(0, nf0).address)
+  const nf0Pda = base58Encode(deriveNullifierPda(0, nf0).address)
+  const lane0Pda = base58Encode(deriveLanePda(0, 0).address)
+  const lane0RentPda = base58Encode(deriveLaneRentVaultPda(0, 0).address)
+  const sub0Pda = base58Encode(deriveSubtreePda(0, 0, 0n).address)
+  const sr0Pda = base58Encode(deriveSubrootPda(0, 0, 0n).address)
+  const memo0Pda = base58Encode(deriveMemoPda(0, 0, 0n).address)
+  const nfPage0Pda = base58Encode(deriveNfPagePda(0, 0, 0n).address)
+  const usdcMint = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+  const vaultWsol = deriveAssociatedTokenAddressSync(vaultAuth, WSOL_MINT, CLASSIC_TOKEN_PROGRAM_ID).address
+  const escrowWsol = deriveAssociatedTokenAddressSync(escrowPda, WSOL_MINT, CLASSIC_TOKEN_PROGRAM_ID).address
+  const vaultUsdc = deriveAssociatedTokenAddressSync(vaultAuth, usdcMint, CLASSIC_TOKEN_PROGRAM_ID).address
+  const escrowUsdc = deriveAssociatedTokenAddressSync(escrowPda, usdcMint, CLASSIC_TOKEN_PROGRAM_ID).address
+
+  const buildV15Exec = (opts: {
+    flags: number
+    extFlags?: number
+    explicitRouterCount?: number
+    rootsWritable: boolean
+    targetProg?: string
+    inMint?: string
+    inVault?: string
+    inEscrow?: string
+    outMint?: string
+    outVault?: string
+    outEscrow?: string
+    outBlindingZero?: boolean
+    minOut?: bigint
+    extraAccounts?: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>
+  }) => {
+    const routerIx = new Uint8Array([0x01, 0x02])
+    const hasExt = (opts.flags & EXEC_FLAG_EXTENDED) !== 0
+    const hasSep = hasExt && ((opts.extFlags ?? 0) & EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS) !== 0
+    const headerLen = 560 + (hasExt ? 1 : 0) + (hasSep ? 1 : 0)
+    const data = new Uint8Array(headerLen + routerIx.length)
+    data[0] = TAG_EXEC_VIA_ESCROW
+    data[9] = opts.flags
+    data[10] = ROOT_RING_EPOCH
+    data[11] = 0
+    data.set(nf0, 204)
+    new DataView(data.buffer).setBigUint64(364, 1_000_000n, true)
+    new DataView(data.buffer).setBigUint64(372, opts.minOut ?? 0n, true)
+    if (!opts.outBlindingZero) data.fill(0x33, 420, 452)
+    new DataView(data.buffer).setUint16(558, routerIx.length, true)
+    let pos = 560
+    if (hasExt) data[pos++] = opts.extFlags ?? 0
+    if (hasSep) data[pos++] = opts.explicitRouterCount ?? 1
+    data.set(routerIx, pos)
+
+    const accounts = [
+      { pubkey: relayerB58, isSigner: true, isWritable: true },
+      { pubkey: poolPda, isSigner: false, isWritable: false },
+      { pubkey: rootsPda, isSigner: false, isWritable: opts.rootsWritable },
+      { pubkey: nf0Pda, isSigner: false, isWritable: true },
+      { pubkey: '11111111111111111111111111111111', isSigner: false, isWritable: false },
+      { pubkey: lane0Pda, isSigner: false, isWritable: true },
+      { pubkey: lane0RentPda, isSigner: false, isWritable: true },
+      { pubkey: sub0Pda, isSigner: false, isWritable: true },
+      { pubkey: sr0Pda, isSigner: false, isWritable: true },
+      { pubkey: memo0Pda, isSigner: false, isWritable: true },
+      { pubkey: nfPage0Pda, isSigner: false, isWritable: true },
+      { pubkey: escrowPda, isSigner: false, isWritable: true },
+      { pubkey: opts.targetProg ?? routerProg, isSigner: false, isWritable: false },
+      { pubkey: '11111111111111111111111111111111', isSigner: false, isWritable: false },
+      // Input leg
+      { pubkey: vaultAuth, isSigner: false, isWritable: false },
+      { pubkey: opts.inMint ?? WSOL_MINT, isSigner: false, isWritable: false },
+      { pubkey: opts.inVault ?? vaultWsol, isSigner: false, isWritable: true },
+      { pubkey: opts.inEscrow ?? escrowWsol, isSigner: false, isWritable: true },
+      { pubkey: CLASSIC_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+      // Output leg
+      { pubkey: vaultAuth, isSigner: false, isWritable: false },
+      { pubkey: opts.outMint ?? WSOL_MINT, isSigner: false, isWritable: false },
+      { pubkey: opts.outVault ?? vaultWsol, isSigner: false, isWritable: true },
+      { pubkey: opts.outEscrow ?? escrowWsol, isSigner: false, isWritable: true },
+      { pubkey: CLASSIC_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+      // Router + optional hook accounts
+      { pubkey: routerAcc, isSigner: false, isWritable: true },
+      ...(opts.extraAccounts ?? []),
+    ]
+    return { data, accounts }
+  }
+
+  // 1. ZERO_OUTPUT with zero outBlinding and read-only GlobalRootHistory passes!
+  const zeroIx = buildV15Exec({
+    flags: EXEC_FLAG_ZERO_OUTPUT,
+    rootsWritable: false,
+    outBlindingZero: true,
+    minOut: 0n,
+  })
+  const zeroVerdict = validateRelaySubmission(
+    { cluster: 'mainnet', instructionDataB64: toBase64(zeroIx.data), accounts: zeroIx.accounts },
+    relayerPubkey,
+    new Set(),
+  )
+  assert.equal(zeroVerdict.execMeta?.zeroOutput, true)
+  assert.equal(zeroVerdict.execMeta?.needsRootWrite, false)
+  assert.equal(zeroVerdict.execMeta?.outputCount, 0)
+
+  // ZERO_OUTPUT + NATIVE_SOL_IN same-mint WSOL accepts escrowPda or unwrapPda in out_leg[3]!
+  for (const outSlot of [escrowPda, unwrapPda]) {
+    const zeroNativeIx = buildV15Exec({
+      flags: EXEC_FLAG_ZERO_OUTPUT | EXEC_FLAG_NATIVE_SOL_IN,
+      rootsWritable: false,
+      outBlindingZero: true,
+      inEscrow: unwrapPda,
+      outEscrow: outSlot,
+      minOut: 0n,
+    })
+    const zv = validateRelaySubmission(
+      { cluster: 'mainnet', instructionDataB64: toBase64(zeroNativeIx.data), accounts: zeroNativeIx.accounts },
+      relayerPubkey,
+      new Set(),
+    )
+    assert.equal(zv.execMeta?.zeroOutput, true)
+    assert.equal(zv.execMeta?.nativeSolIn, true)
+  }
+
+  // ZERO_OUTPUT with writable GlobalRootHistory MUST be rejected!
+  const zeroBadRoots = buildV15Exec({
+    flags: EXEC_FLAG_ZERO_OUTPUT,
+    rootsWritable: true,
+    outBlindingZero: true,
+  })
+  assert.throws(
+    () =>
+      validateRelaySubmission(
+        { cluster: 'mainnet', instructionDataB64: toBase64(zeroBadRoots.data), accounts: zeroBadRoots.accounts },
+        relayerPubkey,
+        new Set(),
+      ),
+    FirewallError,
+  )
+
+  // 2a. Distinct-mint WSOL -> USDC with NATIVE_SOL_IN + REFUND_LEFTOVER + SEPARATE_HOOK_ACCOUNTS passes!
+  const nativeInIx = buildV15Exec({
+    flags: EXEC_FLAG_REFUND_LEFTOVER | EXEC_FLAG_NATIVE_SOL_IN | EXEC_FLAG_EXTENDED,
+    extFlags: EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS,
+    explicitRouterCount: 1,
+    rootsWritable: true,
+    inEscrow: unwrapPda,
+    outMint: usdcMint,
+    outVault: vaultUsdc,
+    outEscrow: escrowUsdc,
+    minOut: 100n,
+    extraAccounts: [{ pubkey: hookAcc, isSigner: false, isWritable: true }],
+  })
+  const nativeInVerdict = validateRelaySubmission(
+    { cluster: 'mainnet', instructionDataB64: toBase64(nativeInIx.data), accounts: nativeInIx.accounts },
+    relayerPubkey,
+    new Set(),
+  )
+  assert.equal(nativeInVerdict.execMeta?.nativeSolIn, true)
+  assert.equal(nativeInVerdict.execMeta?.refundLeftover, true)
+  assert.equal(nativeInVerdict.execMeta?.separateHookAccounts, true)
+  assert.equal(nativeInVerdict.execMeta?.hasTrailingHookAccounts, true)
+  assert.equal(nativeInVerdict.execMeta?.outputCount, 2) // AUD1RFD1 + AUD1DYN1
+  assert.equal(
+    nativeInVerdict.execMeta!.routerAccountsEndIdx - nativeInVerdict.execMeta!.routerAccountsStartIdx,
+    1,
+  )
+
+  // 2b. Distinct-mint USDC -> WSOL with NATIVE_SOL_OUT passes!
+  const nativeOutIx = buildV15Exec({
+    flags: EXEC_FLAG_EXTENDED,
+    extFlags: EXEC_EXT_FLAG_NATIVE_SOL_OUT,
+    rootsWritable: true,
+    inMint: usdcMint,
+    inVault: vaultUsdc,
+    inEscrow: escrowUsdc,
+    outMint: WSOL_MINT,
+    outVault: vaultWsol,
+    outEscrow: escrowPda,
+    minOut: 100n,
+  })
+  const nativeOutVerdict = validateRelaySubmission(
+    { cluster: 'mainnet', instructionDataB64: toBase64(nativeOutIx.data), accounts: nativeOutIx.accounts },
+    relayerPubkey,
+    new Set(),
+  )
+  assert.equal(nativeOutVerdict.execMeta?.nativeSolOut, true)
+
+  // 2c. Reject escrowAliases && !zeroOutput && refundLeftover AND unwrapPda in router_accounts!
+  const aliasedRefundIx = buildV15Exec({
+    flags: EXEC_FLAG_REFUND_LEFTOVER | EXEC_FLAG_NATIVE_SOL_IN | EXEC_FLAG_EXTENDED,
+    extFlags: EXEC_EXT_FLAG_NATIVE_SOL_OUT,
+    rootsWritable: true,
+    inEscrow: unwrapPda,
+    outEscrow: escrowPda,
+    minOut: 100n,
+  })
+  assert.throws(
+    () =>
+      validateRelaySubmission(
+        { cluster: 'mainnet', instructionDataB64: toBase64(aliasedRefundIx.data), accounts: aliasedRefundIx.accounts },
+        relayerPubkey,
+        new Set(),
+      ),
+    FirewallError,
+  )
+  const unwrapInRouterIx = buildV15Exec({
+    flags: EXEC_FLAG_NATIVE_SOL_IN,
+    rootsWritable: true,
+    inEscrow: unwrapPda,
+    outMint: usdcMint,
+    outVault: vaultUsdc,
+    outEscrow: escrowUsdc,
+    minOut: 100n,
+    extraAccounts: [{ pubkey: unwrapPda, isSigner: false, isWritable: true }],
+  })
+  assert.throws(
+    () =>
+      validateRelaySubmission(
+        { cluster: 'mainnet', instructionDataB64: toBase64(unwrapInRouterIx.data), accounts: unwrapInRouterIx.accounts },
+        relayerPubkey,
+        new Set(),
+      ),
+    /cannot reference Audren custody/,
+  )
+
+  // 3. S-5: Forbidden targetProgramId (ElGamal Registry / System / Audren) & vault custody inside router_accounts rejected!
+  for (const badTarget of [ELGAMAL_REGISTRY_ID_STR, AUDREN_PROGRAM_ID, CLASSIC_TOKEN_PROGRAM_ID]) {
+    const badProgIx = buildV15Exec({ flags: 0, rootsWritable: true, targetProg: badTarget })
+    assert.throws(
+      () =>
+        validateRelaySubmission(
+          { cluster: 'mainnet', instructionDataB64: toBase64(badProgIx.data), accounts: badProgIx.accounts },
+          relayerPubkey,
+          new Set(),
+        ),
+      /target router program.*forbidden/i,
+    )
+  }
+  const badCustodyIx = buildV15Exec({
+    flags: 0,
+    rootsWritable: true,
+    extraAccounts: [{ pubkey: vaultWsol, isSigner: false, isWritable: true }],
+  })
+  assert.throws(
+    () =>
+      validateRelaySubmission(
+        { cluster: 'mainnet', instructionDataB64: toBase64(badCustodyIx.data), accounts: badCustodyIx.accounts },
+        relayerPubkey,
+        new Set(),
+      ),
+    /cannot reference Audren custody/i,
+  )
+
+  // 4. S-3: rpcCall & fetchMintPricesUsd reject HTTP 3xx redirects without following!
+  await withMockFetch(
+    async () => new Response(null, { status: 302, headers: { location: 'https://evil.example/' } }),
+    async () => {
+      await assert.rejects(() => rpcCall('https://mock-rpc.local', 'getSlot', []), /redirect/i)
+      clearPriceCache()
+      const prices = await fetchMintPricesUsd(
+        { JUPITER_API_URL: 'https://mock-jup.local' } as Env,
+        [WSOL_MINT],
+      )
+      assert.equal(prices[WSOL_MINT], undefined)
+    },
   )
 })

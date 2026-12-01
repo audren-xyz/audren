@@ -668,10 +668,18 @@ function base64ToBytes(b64: string): Uint8Array {
 export function createSolanaRpcBatchFetcher(
   rpcUrl: string,
   commitment: 'confirmed' | 'finalized' = 'confirmed',
-  options?: { timeoutMs?: number; signal?: AbortSignal },
+  options?: {
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    headers?: Record<string, string>;
+    fetch?: typeof globalThis.fetch;
+  },
 ): AccountBatchFetcher {
   const timeoutMs = options?.timeoutMs ?? 30_000;
+  const customFetch = options?.fetch;
+  const extraHeaders = options?.headers;
   return async (addresses: readonly string[], fetchOptions?: AccountBatchFetchOptions) => {
+    const fetchFn = customFetch ?? globalThis.fetch;
     const out: (Uint8Array | null)[] = new Array(addresses.length).fill(null);
     const rpcCfg: Record<string, unknown> = { encoding: 'base64', commitment };
     if (fetchOptions?.dataSlice) {
@@ -689,9 +697,12 @@ export function createSolanaRpcBatchFetcher(
         timeoutMs > 0
           ? AbortSignal.timeout(timeoutMs)
           : undefined);
-      const res = await fetch(rpcUrl, {
+      const res = await fetchFn(rpcUrl, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: {
+          ...extraHeaders,
+          'content-type': 'application/json',
+        },
         redirect: 'manual',
         ...(signal ? { signal } : {}),
         body: JSON.stringify({
@@ -707,7 +718,10 @@ export function createSolanaRpcBatchFetcher(
           `Solana RPC getMultipleAccounts returned unexpected HTTP ${res.status || 302} redirect`,
         );
       }
-      if (!res.ok) throw new Error(`Solana RPC getMultipleAccounts HTTP ${res.status}`);
+      if (!res.ok) {
+        await res.body?.cancel?.().catch(() => {});
+        throw new Error(`Solana RPC getMultipleAccounts HTTP ${res.status}`);
+      }
       const json: unknown = await res.json();
       if (!json || typeof json !== 'object' || Array.isArray(json)) {
         throw new Error('Solana RPC getMultipleAccounts returned invalid JSON-RPC response');

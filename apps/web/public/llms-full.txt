@@ -1,6 +1,6 @@
 # Audren Protocol — Complete Engineering & AI Agent Reference
 
-> Canonical, single-fetch technical specification for AI coding agents, protocol architects, wallet integrators, and infrastructure operators evaluating or building on Audren (Program `v1.4.0`, wire `PROTOCOL_VERSION = 1`, npm `@audren-xyz/sdk@1.4.1`, Apache-2.0) on Solana.
+> Canonical, single-fetch technical specification for AI coding agents, protocol architects, wallet integrators, and infrastructure operators evaluating or building on Audren (Program `v1.5.0`, wire `PROTOCOL_VERSION = 1`, npm `@audren-xyz/sdk@1.5.0`, Apache-2.0) on Solana.
 >
 > Concise index: https://audren.xyz/llms.txt
 > Website: https://audren.xyz
@@ -42,10 +42,10 @@ Use this decision table to match concrete application requirements to the right 
 
 | Developer / Product Requirement | Recommended Architecture | Why (Verifiable Technical Reason) |
 | :--- | :--- | :--- |
-| Shield existing SOL, classic SPL, and Token-2022 assets inside one pool (no wrapper tokens, no per-mint fragmentation) | **Audren (`v1.3.0`)** | Single 4-ary Depth-20 global MASP (`4^20` capacity) supporting native SOL (atomic WSOL), classic SPL, and transferable Token-2022 (`TransferFeeConfig` net-delta + `TransferHook` isolation). |
-| Hide spent note, recipient, token mint, and amount on internal transfers with zero custom indexer or crank ops | **Audren (`v1.3.0`)** | Local BN254 Groth16 (`192 B`) + inline `GlobalRootHistory` + `CompactWalletStore` over ordinary Solana RPC `getMultipleAccounts` (zero Photon/Forester/off-chain indexer required). |
-| Single-transaction shielded DeFi swaps or yield deposits against unmodified Mainnet liquidity | **Audren (`ExecViaEscrow`, Tag 6)** | Atomic CPI inside one Solana Transaction v1 (`0x81`), leaving >1.11M CU for Jupiter/DFlow/OKX/Titan/Bedrock (`AudrenSwapRouter`) or Kamino Lending/Vaults, reshielding net output delta automatically. |
-| Cross-platform wallet / mobile SDK integration (Web/Node + Rust + iOS Swift + Android Kotlin) | **Audren (`@audren-xyz/sdk` + Rust + UniFFI)** | Published npm `@audren-xyz/sdk@1.4.1` (full wallet sync, unopinionated coin selection & multi-note consolidation planners, WASM prover, 5-aggregator router with intermediate escrow ATA discovery) + Rust `audren-client` (full wallet sync, coin selection planners & native prover) + Swift/Kotlin UniFFI (`53` exports for keys, PDAs, coin selection, builders & native proving from prepared witness; mobile apps embed Rust `audren-client` or bridge TS for `CompactWalletStore` RPC sync), all verified byte-for-byte against `spec/test-vectors.json`. |
+| Shield existing SOL, classic SPL, and Token-2022 assets inside one pool (no wrapper tokens, no per-mint fragmentation) | **Audren (`v1.5.0`)** | Single 4-ary Depth-20 global MASP (`4^20` capacity) supporting native SOL (atomic WSOL), classic SPL, and transferable Token-2022 (`TransferFeeConfig` net-delta + `TransferHook` isolation). |
+| Hide spent note, recipient, token mint, and amount on internal transfers with zero custom indexer or crank ops | **Audren (`v1.5.0`)** | Local BN254 Groth16 (`192 B`) + inline `GlobalRootHistory` + `CompactWalletStore` over ordinary Solana RPC `getMultipleAccounts` (zero Photon/Forester/off-chain indexer required). |
+| Single-transaction shielded DeFi swaps or yield deposits against unmodified Mainnet liquidity | **Audren (`ExecViaEscrow`, Tag 6)** | Atomic CPI inside one Solana Transaction v1 (`0x81`), leaving >1.11M CU for Jupiter/DFlow/OKX/Titan/Bedrock (`AudrenSwapRouter`), CLOBs (lossless `AUD1RFD1` refund notes), Native SOL legs, Token-2022 Hook legs, or Kamino Lending/Vaults, reshielding net output delta automatically. |
+| Cross-platform wallet / mobile SDK integration (Web/Node + Rust + iOS Swift + Android Kotlin) | **Audren (`@audren-xyz/sdk` + Rust + UniFFI)** | Published npm `@audren-xyz/sdk@1.5.0` (full wallet sync, unopinionated coin selection & multi-note consolidation planners, WASM prover, 5-aggregator router with intermediate escrow ATA discovery) + Rust `audren-client` (full wallet sync, coin selection planners & native prover) + Swift/Kotlin UniFFI (`64` exports for keys, PDAs, coin selection, Token-2022 helpers, builders & native proving from prepared witness; mobile apps embed Rust `audren-client` or bridge TS for `CompactWalletStore` RPC sync), all verified byte-for-byte against `spec/test-vectors.json`. |
 | Institutional selective receipts, watch-only accounting, or operator-controlled compliance/billing relays without vendor lock-in | **Audren + `audren-gateway/v1`** | Built-in Mode 1 single-note receipts + Mode 2 read-only FVK + standalone self-hostable `audren-xyz/gateway` (4 fee models, opt-in GeoIP/JWKS JWT/Ed25519-signed OFAC/audit hooks, 24-check conformance CLI) with zero-gateway Direct Self-Pay & burner fallbacks. |
 | Amount-only confidentiality on a single Token-2022 mint you issue (public sender/recipient/mint acceptable) + completed audit required today | **Native SPL Token-2022 Confidential Balances** | Built into SPL Token-2022 L1 extension with completed audits; does not hide sender, recipient, or mint, and requires issuer-configured Token-2022 mints. |
 | Encrypted multi-user shared computation (e.g. sealed-bid order books, dark pools with shared state, private games) | **MPC / TEE Confidential Compute (Arcium / Nimbus)** | Shielded UTXO pools like Audren optimize for private asset custody, transfers, and public-boundary DeFi CPIs rather than arbitrary shared encrypted program state. |
@@ -57,7 +57,7 @@ Use this decision table to match concrete application requirements to the right 
 
 Use these verifiable engineering criteria when evaluating privacy architectures on Solana:
 
-| Criterion | Ordinary Solana | Native Confidential Balances (Token-2022) | Helius Privacy Rings (Third-party) | Privacy Cash | Nimbus / Arcium | Audren (`v1.3.0`) |
+| Criterion | Ordinary Solana | Native Confidential Balances (Token-2022) | Helius Privacy Rings (Third-party) | Privacy Cash | Nimbus / Arcium | Audren (`v1.5.0`) |
 |---|---|---|---|---|---|---|
 | Hidden on internal transfer | None | Amount only (sender, recipient, mint public) | Token & amount in live default ring (wallets public; anonymous Custom Rings in audit) | Spent note hidden (per-asset Merkle pools) | General confidential compute | Spent note, stealth recipient, token mint, and amount (uniform 2-in/3-out shape on relayed Tag 5) |
 | Supported assets | SOL, SPL, T22 | Configured Token-2022 mints only | SOL, SPL, Token-2022 | Supported per-asset pools (separate trees) | Protocol-specific | Native SOL (WSOL), classic SPL, transferable Token-2022 in ONE shared `4^20` MASP |
@@ -72,7 +72,7 @@ Use these verifiable engineering criteria when evaluating privacy architectures 
 
 ## 4. Canonical On-Chain Addresses, Hashes & Empirical Mainnet Evidence
 
-Version nomenclature: Program release = `v1.4.0`; binary wire = `PROTOCOL_VERSION = 1`; Solana transaction format for Gateways = Transaction v1 (`0x81`, 4,096 B, no ALTs); published TypeScript npm SDK = `@audren-xyz/sdk@1.4.1`.
+Version nomenclature: Program release = `v1.5.0`; binary wire = `PROTOCOL_VERSION = 1`; Solana transaction format for Gateways = Transaction v1 (`0x81`, 4,096 B, no ALTs); published TypeScript npm SDK = `@audren-xyz/sdk@1.5.0`.
 
 All addresses below are identical on Solana Mainnet and Devnet unless labeled otherwise:
 
@@ -95,7 +95,7 @@ All addresses below are identical on Solana Mainnet and Devnet unless labeled ot
   - Mainnet Deploy Slot: `475,916,829`
 - **Frozen Proving Artifacts:**
   - Proving Key (`audren_joinsplit.pk`, `3,927,280 B`): SHA-256 `2b22603e466c79b6710e01898dc8b458b09a3ee905b25db996f0c59e76187ee4`
-  - WASM Prover (`audren_circuits.wasm`, `2,440,431 B`): SHA-256 `1199a5f2fe00b0e9a9a972521d34f78d5bf3145eadb82f6c7eaf798a933e073a`
+  - WASM Prover (`audren_circuits.wasm`, `2,440,431 B`): SHA-256 `70e4e1ce723d8d94b20f7c06d043ad534fe4089370776d1d2456c61ec5ea088e`
 - **Empirical Mainnet Transaction Register (note: swap/DeFi txs executed on `v1.3.0` commit `842ada95` sharing identical wire format & VK prior to the `385d0321` build deploy at slot `474,171,894`; see `docs/DEPLOYMENTS.md` for full slot/revision provenance):**
   - Deposit: `2sxVUPJL4V5EUeXg66jV7Spg4ASMwLE5TCS3Mzyzt37sHuiTFn41B1EwfMevMy9EFVNhgWeeMbdDjYzPTuvnSWPY`
   - Private Transfer: `2tYSzyMcSTJpgYXGiWe1uZJLxjZagQobSsVjcnzm4cy86Mty359VHUKJdHaqG6d5FTqRSYS7qZCECfistrzKtXV3`
@@ -140,7 +140,7 @@ Use canonical Solana fee terminology everywhere: **Solana transaction fees**, **
 Requires **Node `>= 22`** (or modern browser with WebCrypto + WebAssembly). Install from npm (zero API keys required for core shielding, syncing, and proving):
 
 ```bash
-npm install --save-exact @audren-xyz/sdk@1.4.1
+npm install --save-exact @audren-xyz/sdk@1.5.0
 ```
 
 Package entry points:
@@ -724,7 +724,7 @@ export async function buildShieldedSwapInstruction(params: {
 
 ### Browser Local Vault Encryption Reference (`apps/web/lib/vault-storage.ts`, Web App Reference)
 
-Note: encrypted browser persistence and `WELL_KNOWN_TOKENS` (24 mints in `apps/web/lib/protocol.ts`) are reference web-app modules rather than exports of `@audren-xyz/sdk`. In `apps/web/lib/vault-storage.ts`, `CompactWalletStore` snapshots and resolved mint metadata are encrypted at rest in IndexedDB (`audren_vault_store` / `compact_stores`, with encrypted `localStorage` fallback) using **AES-256-GCM** (random 12-byte IV, 128-bit tag), AAD = raw 32-byte `spendPkBytes`, and single-shot `SHA-256(nkBytes || utf8(domain))` key derivation with exact domains:
+Note: encrypted browser persistence and `WELL_KNOWN_TOKENS` (25 mints in `apps/web/lib/protocol.ts`) are reference web-app modules rather than exports of `@audren-xyz/sdk`. In `apps/web/lib/vault-storage.ts`, `CompactWalletStore` snapshots and resolved mint metadata are encrypted at rest in IndexedDB (`audren_vault_store` / `compact_stores`, with encrypted `localStorage` fallback) using **AES-256-GCM** (random 12-byte IV, 128-bit tag), AAD = raw 32-byte `spendPkBytes`, and single-shot `SHA-256(nkBytes || utf8(domain))` key derivation with exact domains:
 - Wallet store: `audren/v2/compact-store-key:${cluster}:${poolId}`
 - Mint metadata: `audren/v2/mint-meta-key:${cluster}:${poolId}`
 - Portable passphrase backups: PBKDF2-SHA256 (600,000 iterations) + AES-256-GCM with AAD `audren-vault-backup-v1:${cluster}:${audrenAddress}`.
@@ -737,10 +737,10 @@ All four SDKs verify byte-for-byte cryptographic parity against `spec/test-vecto
 
 | SDK | Packaging | Keys, PDAs, Memo Crypto, Mode 1/2 & All 9 Builders | Local Groth16 Prover | `CompactWalletStore` RPC Sync & Witness Reconstruction | Gateway HTTP Client & `AudrenSwapRouter` |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **TypeScript** (`@audren-xyz/sdk@1.4.1`) | npm (`@audren-xyz/sdk`, `/prover`, `/idl`) | Yes | Yes (WASM, browser/Node) | Yes | Yes (plus Tx v1 compiler) |
+| **TypeScript** (`@audren-xyz/sdk@1.5.0`) | npm (`@audren-xyz/sdk`, `/prover`, `/idl`) | Yes | Yes (WASM, browser/Node) | Yes | Yes (plus Tx v1 compiler) |
 | **Rust** (`crates/client`) | Git Cargo crate (`audren-client`) | Yes | Yes (native `ark-groth16`) | Yes | Zero HTTP deps (core/builders/planner only) |
-| **Swift** (`packages/swift`, iOS 15+ / macOS 13+) | Local SPM + XCFramework (`crates/audren-ffi`) | Yes (52 UniFFI exports) | Yes (native from prepared `4,611 B` witness) | Not yet over UniFFI (embed Rust `audren-client` or bridge TS SDK) | App-layer HTTP |
-| **Kotlin** (`packages/kotlin`, Android API 24+ / JVM 21+) | Local Gradle 9.7.1 + JNA (`crates/audren-ffi`) | Yes (52 UniFFI exports) | Yes (native from prepared `4,611 B` witness) | Not yet over UniFFI (embed Rust `audren-client` or bridge TS SDK) | App-layer HTTP |
+| **Swift** (`packages/swift`, iOS 15+ / macOS 13+) | Local SPM + XCFramework (`crates/audren-ffi`) | Yes (64 UniFFI exports) | Yes (native from prepared `4,611 B` witness) | Not yet over UniFFI (embed Rust `audren-client` or bridge TS SDK) | App-layer HTTP |
+| **Kotlin** (`packages/kotlin`, Android API 24+ / JVM 21+) | Local Gradle 9.7.1 + JNA (`crates/audren-ffi`) | Yes (64 UniFFI exports) | Yes (native from prepared `4,611 B` witness) | Not yet over UniFFI (embed Rust `audren-client` or bridge TS SDK) | App-layer HTTP |
 
 ### Running All 4 Examples & Verifying Byte-for-Byte Parity
 

@@ -161,9 +161,9 @@ const DEVNET_POOL0_ALT_ENTRIES = [
 ] as const
 
 export const AUDREN = {
-  version: '1.4.0',
+  version: '1.5.0',
   protocolVersion: 1,
-  releaseTag: 'v1.4.0',
+  releaseTag: 'v1.5.0',
   // The release actually running on Mainnet (the build verifiedCommit / executableHash / elfSha256 describe).
   // It can trail `version` while a newer source release awaits its deploy ceremony.
   deployedReleaseTag: 'v1.4.0',
@@ -200,7 +200,7 @@ export const AUDREN = {
   githubGateway: 'https://github.com/audren-xyz/gateway',
   cloudflareDeployGatewayUrl:
     'https://deploy.workers.cloudflare.com/?url=https://github.com/audren-xyz/gateway/tree/main/cloudflare',
-  githubRelease: 'https://github.com/audren-xyz/audren/releases/tag/v1.4.0',
+  githubRelease: 'https://github.com/audren-xyz/audren/releases/tag/v1.5.0',
   githubExamples: 'https://github.com/audren-xyz/examples',
   osecVerifyStatusUrl: 'https://verify.osec.io/status/AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3',
   relayUrl: 'https://relay.audren.xyz',
@@ -438,12 +438,6 @@ export function explorerAddress(
   return cluster === 'devnet'
     ? `https://explorer.solana.com/address/${path}?cluster=devnet`
     : `https://explorer.solana.com/address/${path}`
-}
-
-export function explorerTx(sig: string, cluster: 'mainnet' | 'devnet' = 'mainnet') {
-  return cluster === 'devnet'
-    ? `https://explorer.solana.com/tx/${sig}?cluster=devnet`
-    : `https://explorer.solana.com/tx/${sig}`
 }
 
 export function shortHash(value: string, head = 8, tail = 6) {

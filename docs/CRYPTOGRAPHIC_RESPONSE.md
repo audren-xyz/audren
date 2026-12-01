@@ -1,6 +1,6 @@
 # Audren Cryptographic Incident Response Runbook (Standby)
 
-**Protocol Target:** Audren `v1.3.0` (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`, `ProgramData` `Gj4hW4KuMTNR9YTPmixRPsNcMNwRvYTXdksxLgoGRiVM`)  
+**Protocol Target:** Audren `v1.5.0` (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`, `ProgramData` `Gj4hW4KuMTNR9YTPmixRPsNcMNwRvYTXdksxLgoGRiVM`)  
 **Scope:** Standby operator playbooks for cryptographic primitive breaks or severe security-level erosion. Do **not** execute destructive on-chain freeze steps during normal `T0` operations.
 
 See [`SECURITY.md`](../SECURITY.md) for disclosure contacts and [`docs/DEPLOYMENTS.md`](./DEPLOYMENTS.md) for canonical cluster addresses and upgrade prerequisites.
@@ -102,7 +102,7 @@ Because full-exit `Transact` intentionally remains open under `SetPaused(true)`,
 2. **`T+2min`: Deploy an emergency freeze ELF using the pre-warmed offline sBPFv3 toolchain:**
    - **Capacities & rent (empirically verified on Mainnet):**
      - On-chain `ProgramData` (`Gj4hW4KuMTNR9YTPmixRPsNcMNwRvYTXdksxLgoGRiVM`) allocated length: **`295,312 B`** (`0x48190`) — ample headroom for any freeze or upgraded ELF without `solana program extend`.
-     - Current `v1.3.0` ELF size: `158,056 B` (buffer account `158,093 B`; live Mainnet `solana rent 158093` = **`0.80376268 SOL`**; a minimal freeze ELF requires even less. Keep `>= 1.5 SOL` on the upgrade authority to cover buffer rent + priority fees comfortably; buffer rent is refunded upon deploy).
+     - Current `v1.5.0` ELF headroom: on-chain `ProgramData` (`295,312 B`) comfortably covers the `~175 KB` binary (`solana rent 175000` ≈ `0.89 SOL`; keep `>= 1.5 SOL` on the upgrade authority to cover buffer rent + priority fees comfortably; buffer rent is refunded upon deploy).
    - **Pre-warmed local offline build check (non-mutating, verified in `/tmp`):**
      ```bash
      TMP_OUT="$(mktemp -d /tmp/audren-offline-check.XXXXXX)"
@@ -110,9 +110,9 @@ Because full-exit `Transact` intentionally remains open under `SetPaused(true)`,
      python3 scripts/build-sbf.py --check-elf "$TMP_OUT/audren.so"
      rm -rf "$TMP_OUT"
      ```
-   - **Emergency raw Agave `4.3.0` two-step RPC deploy** (bypasses `upgrade-program.sh` Docker wait, immutable `v1.3.0` release tag ruleset `id: 28192228`, and `main` branch `litesvm_e2e` gate during an active drain; explicitly resolves Agave `>= 3.x` because `solana < 3.x` cannot deploy sBPFv3 ELFs):
+   - **Emergency raw Agave `4.3.0` two-step RPC deploy** (bypasses `upgrade-program.sh` Docker wait, immutable `v*` release tag ruleset `id: 28192228`, and `main` branch `litesvm_e2e` gate during an active drain; explicitly resolves Agave `>= 3.x` because `solana < 3.x` cannot deploy sBPFv3 ELFs):
      ```bash
-     # From an isolated emergency branch (e.g. emergency/v1.3.1-freeze) with a minimal freeze entrypoint
+     # From an isolated emergency branch (e.g. emergency/v1.5.1-freeze) with a minimal freeze entrypoint
      # that rejects Tag 3, Tag 5, and Tag 6 unconditionally while preserving PoolState/vault accounts:
      source .credentials/operator.env
      SOLANA_BIN="${AUDREN_SOLANA_BIN:-$( (ls -1d "$HOME"/.local/share/solana/install/releases/4.*/solana-release/bin/solana) 2>/dev/null | sort -V | tail -n1 )}"
@@ -145,7 +145,7 @@ Because full-exit `Transact` intentionally remains open under `SetPaused(true)`,
        --commitment confirmed --use-rpc --with-compute-unit-price 50000
      ```
 3. **Post-freeze transparency & attestation:**
-   - Immediately push the `emergency/v1.3.1-freeze` branch, publish the SHA-256 of the deployed freeze ELF, and publish an incident notice explaining the freeze, exact snapshot slot, and Merkle-verified recovery plan for honest depositors.
+   - Immediately push the `emergency/v1.5.1-freeze` branch, publish the SHA-256 of the deployed freeze ELF, and publish an incident notice explaining the freeze, exact snapshot slot, and Merkle-verified recovery plan for honest depositors.
 
 ---
 

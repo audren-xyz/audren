@@ -3303,6 +3303,56 @@ mod tests {
                 deficit: 10_000_000,
             }
         ));
+
+        // 6. P0 regression checks: empty notes with required=0, duplicate notes, spent notes,
+        //    u64::MAX sum overflow guard, and consolidation fee deduction.
+        assert!(matches!(
+            plan_multi_note_spend(&[], 0, NoteSelectionStrategy::PrivacyConsolidate, None, None, 4),
+            SpendPlan::InsufficientBalance { total_available: 0, deficit: 0 }
+        ));
+        let mut dup_and_spent = vec![mk(0, 1, 10_000_000), mk(0, 1, 10_000_000), mk(1, 2, 10_000_000)];
+        dup_and_spent[2].spent = true;
+        // After dedup & !spent filter only 1 note remains -> must NOT panic on others_asc[0]
+        // and must NOT double-count duplicate note (total_available = 10_000_000).
+        let sel_dup = select_input_notes(
+            &dup_and_spent,
+            5_000_000,
+            NoteSelectionStrategy::PrivacyConsolidate,
+            Some(&dup_and_spent[0]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(sel_dup.len(), 1);
+        assert!(matches!(
+            plan_multi_note_spend(
+                &dup_and_spent,
+                15_000_000,
+                NoteSelectionStrategy::PrivacyConsolidate,
+                None,
+                None,
+                4,
+            ),
+            SpendPlan::InsufficientBalance { total_available: 10_000_000, deficit: 5_000_000 }
+        ));
+
+        // Consolidation fee accounting: 3 notes of 10M (total 30M), required 28M, fee 5M -> insufficient!
+        let three_tens = vec![mk(0, 1, 10_000_000), mk(1, 2, 10_000_000), mk(2, 3, 10_000_000)];
+        assert!(matches!(
+            plan_multi_note_spend_with_fee(
+                &three_tens,
+                28_000_000,
+                NoteSelectionStrategy::PrivacyConsolidate,
+                None,
+                None,
+                4,
+                5_000_000,
+            ),
+            SpendPlan::InsufficientBalance { total_available: 30_000_000, deficit: 3_000_000 }
+        ));
+        // u64::MAX merge overflow guard: 2 notes each u64::MAX - 1 + small note must NOT overflow u64.
+        let huge = vec![mk(0, 1, u64::MAX - 1), mk(1, 2, u64::MAX - 1), mk(2, 3, 100)];
+        let pairs_huge = plan_consolidation_pairs(&huge, 4, None);
+        assert_eq!(pairs_huge.len(), 0, "no pair of huge notes fits in u64 without overflow");
     }
 }
 
@@ -3370,8 +3420,29 @@ fn cmp_note_desc(a: &OwnedNote, b: &OwnedNote) -> std::cmp::Ordering {
         .then_with(|| a.lane_id.cmp(&b.lane_id))
 }
 
-/// Select 1 or 2 same-mint notes covering `required_amount` under `strategy`.
-/// Returns `None` when `required_amount` exceeds the largest 2-note pair.
+fn normalize_same_mint_notes(same_mint_notes: &[OwnedNote]) -> Vec<OwnedNote> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut target_mint: Option<[u8; 32]> = None;
+    let mut out = Vec::with_capacity(same_mint_notes.len());
+    for n in same_mint_notes {
+        if n.spent {
+            continue;
+        }
+        let mint = *target_mint.get_or_insert(n.mint);
+        if n.mint != mint {
+            continue;
+        }
+        if seen.insert((n.pool_id, n.lane_id, n.leaf_index)) {
+            out.push(n.clone());
+        }
+    }
+    out
+}
+
+/// Select 1 or 2 same-mint unspent notes covering `required_amount` under `strategy`.
+/// Deduplicates identical `(pool_id, lane_id, leaf_index)` coordinates and ignores spent or
+/// mismatched-mint notes. Returns `None` when `required_amount` exceeds the largest 2-note pair
+/// (or when `same_mint_notes` has no unspent notes).
 pub fn select_input_notes(
     same_mint_notes: &[OwnedNote],
     required_amount: u64,
@@ -3379,12 +3450,13 @@ pub fn select_input_notes(
     preferred_note: Option<&OwnedNote>,
     stable_lane_counts: Option<&[u64]>,
 ) -> Option<Vec<OwnedNote>> {
-    if same_mint_notes.is_empty() {
+    let normalized = normalize_same_mint_notes(same_mint_notes);
+    if normalized.is_empty() {
         return None;
     }
-    let mut asc = same_mint_notes.to_vec();
+    let mut asc = normalized.clone();
     asc.sort_by(cmp_note_asc);
-    let mut desc = same_mint_notes.to_vec();
+    let mut desc = normalized;
     desc.sort_by(cmp_note_desc);
     let settled_asc: Vec<OwnedNote> = asc
         .iter()
@@ -3397,10 +3469,10 @@ pub fn select_input_notes(
         .cloned()
         .collect();
     let preferred = preferred_note
-        .filter(|p| same_mint_notes.iter().any(|n| same_owned_note(n, p)))
+        .and_then(|p| asc.iter().find(|n| same_owned_note(n, p)))
         .cloned();
 
-    if same_mint_notes.len() == 1 {
+    if asc.len() == 1 {
         let only = asc[0].clone();
         return if required_amount == 0 || only.amount >= required_amount {
             Some(vec![only])
@@ -3408,6 +3480,11 @@ pub fn select_input_notes(
             None
         };
     }
+
+    let req128 = required_amount as u128;
+    let pair_covers = |a: &OwnedNote, b: &OwnedNote| -> bool {
+        (a.amount as u128) + (b.amount as u128) >= req128
+    };
 
     match strategy {
         NoteSelectionStrategy::Economy => {
@@ -3440,12 +3517,10 @@ pub fn select_input_notes(
                     return Some(vec![pref.clone(), p.clone()]);
                 }
             }
-            if settled_desc.len() >= 2
-                && settled_desc[0].amount.saturating_add(settled_desc[1].amount) >= required_amount
-            {
+            if settled_desc.len() >= 2 && pair_covers(&settled_desc[0], &settled_desc[1]) {
                 return Some(vec![settled_desc[0].clone(), settled_desc[1].clone()]);
             }
-            if desc[0].amount.saturating_add(desc[1].amount) >= required_amount {
+            if pair_covers(&desc[0], &desc[1]) {
                 return Some(vec![desc[0].clone(), desc[1].clone()]);
             }
             None
@@ -3468,7 +3543,7 @@ pub fn select_input_notes(
             {
                 return Some(vec![primary, p.clone()]);
             }
-            if desc[0].amount.saturating_add(desc[1].amount) >= required_amount {
+            if pair_covers(&desc[0], &desc[1]) {
                 return Some(vec![desc[0].clone(), desc[1].clone()]);
             }
             None
@@ -3503,11 +3578,12 @@ pub fn select_input_notes(
                 if let Some(partner) = settled_others_asc.first() {
                     return Some(vec![primary, partner.clone()]);
                 }
-                return if primary_settled {
-                    Some(vec![primary])
-                } else {
-                    Some(vec![primary, others_asc[0].clone()])
-                };
+                if !primary_settled {
+                    if let Some(partner) = others_asc.first() {
+                        return Some(vec![primary, partner.clone()]);
+                    }
+                }
+                return Some(vec![primary]);
             }
 
             let deficit = required_amount.saturating_sub(primary.amount);
@@ -3518,12 +3594,10 @@ pub fn select_input_notes(
             {
                 return Some(vec![primary, p.clone()]);
             }
-            if settled_desc.len() >= 2
-                && settled_desc[0].amount.saturating_add(settled_desc[1].amount) >= required_amount
-            {
+            if settled_desc.len() >= 2 && pair_covers(&settled_desc[0], &settled_desc[1]) {
                 return Some(vec![settled_desc[0].clone(), settled_desc[1].clone()]);
             }
-            if desc[0].amount.saturating_add(desc[1].amount) >= required_amount {
+            if pair_covers(&desc[0], &desc[1]) {
                 return Some(vec![desc[0].clone(), desc[1].clone()]);
             }
             None
@@ -3531,14 +3605,15 @@ pub fn select_input_notes(
     }
 }
 
-/// Plan disjoint 2->1 merge pairs (up to `max_pairs`, clamped to `1..=4`).
+/// Plan disjoint 2->1 merge pairs (up to `max_pairs`, clamped to `1..=4`), deduplicating notes,
+/// skipping spent/mismatched-mint entries, and skipping pairs whose sum would overflow `u64::MAX`.
 pub fn plan_consolidation_pairs(
     same_mint_notes: &[OwnedNote],
     max_pairs: usize,
     stable_lane_counts: Option<&[u64]>,
 ) -> Vec<(OwnedNote, OwnedNote)> {
     let cap = max_pairs.clamp(1, 4);
-    let mut sorted = same_mint_notes.to_vec();
+    let mut sorted = normalize_same_mint_notes(same_mint_notes);
     sorted.sort_by(|a, b| {
         let sa = if is_note_epoch_settled(a, stable_lane_counts) { 0u8 } else { 1u8 };
         let sb = if is_note_epoch_settled(b, stable_lane_counts) { 0u8 } else { 1u8 };
@@ -3547,8 +3622,12 @@ pub fn plan_consolidation_pairs(
     let mut pairs = Vec::new();
     let mut i = 0;
     while i + 1 < sorted.len() && pairs.len() < cap {
-        pairs.push((sorted[i].clone(), sorted[i + 1].clone()));
-        i += 2;
+        if sorted[i].amount.checked_add(sorted[i + 1].amount).is_some() {
+            pairs.push((sorted[i].clone(), sorted[i + 1].clone()));
+            i += 2;
+        } else {
+            i += 1;
+        }
     }
     pairs
 }
@@ -3562,63 +3641,119 @@ pub fn plan_multi_note_spend(
     stable_lane_counts: Option<&[u64]>,
     max_batch_pairs: usize,
 ) -> SpendPlan {
-    let total_available: u64 = same_mint_notes
-        .iter()
-        .fold(0u64, |acc, n| acc.saturating_add(n.amount));
-    if required_amount > total_available {
-        return SpendPlan::InsufficientBalance {
-            total_available,
-            deficit: required_amount - total_available,
-        };
-    }
-
-    if let Some(inputs) = select_input_notes(
+    plan_multi_note_spend_with_fee(
         same_mint_notes,
         required_amount,
         strategy,
         preferred_note,
         stable_lane_counts,
+        max_batch_pairs,
+        0,
+    )
+}
+
+/// Plan a single-tx or multi-note consolidation-then-spend execution for `required_amount`,
+/// accounting for an optional per-merge-instruction `consolidation_fee_per_tx` (e.g., shielded
+/// `cm2` fee on self-paying gateways) so exact-balance fragmented spends never under-fund.
+pub fn plan_multi_note_spend_with_fee(
+    same_mint_notes: &[OwnedNote],
+    required_amount: u64,
+    strategy: NoteSelectionStrategy,
+    preferred_note: Option<&OwnedNote>,
+    stable_lane_counts: Option<&[u64]>,
+    max_batch_pairs: usize,
+    consolidation_fee_per_tx: u64,
+) -> SpendPlan {
+    let normalized = normalize_same_mint_notes(same_mint_notes);
+    let total_available_u128: u128 = normalized.iter().map(|n| n.amount as u128).sum();
+    let total_available: u64 = total_available_u128.min(u64::MAX as u128) as u64;
+
+    if normalized.is_empty() || (required_amount as u128) > total_available_u128 {
+        return SpendPlan::InsufficientBalance {
+            total_available,
+            deficit: required_amount.saturating_sub(total_available),
+        };
+    }
+
+    if let Some(inputs) = select_input_notes(
+        &normalized,
+        required_amount,
+        strategy,
+        preferred_note,
+        stable_lane_counts,
     ) {
-        let total_input: u64 = inputs.iter().fold(0u64, |acc, n| acc.saturating_add(n.amount));
+        let total_input_u128: u128 = inputs.iter().map(|n| n.amount as u128).sum();
+        let total_input: u64 = total_input_u128.min(u64::MAX as u128) as u64;
+        let change_amount = total_input_u128
+            .saturating_sub(required_amount as u128)
+            .min(u64::MAX as u128) as u64;
         return SpendPlan::Ready {
             omit_nf1_recommended: strategy == NoteSelectionStrategy::Economy && inputs.len() == 1,
-            change_amount: total_input.saturating_sub(required_amount),
+            change_amount,
             total_input,
             inputs,
         };
     }
 
-    let mut desc = same_mint_notes.to_vec();
+    let mut desc = normalized;
     desc.sort_by(cmp_note_desc);
-    let max_single_tx_amount = desc
-        .first()
-        .map(|n| n.amount)
-        .unwrap_or(0)
-        .saturating_add(desc.get(1).map(|n| n.amount).unwrap_or(0));
+    let max_single_tx_amount = ((desc.first().map(|n| n.amount as u128).unwrap_or(0))
+        + (desc.get(1).map(|n| n.amount as u128).unwrap_or(0)))
+    .min(u64::MAX as u128) as u64;
     let cap = max_batch_pairs.clamp(1, 4);
 
-    let mut acc: u64 = 0;
+    // Select minimal descending prefix covering `required_amount` plus per-merge fees,
+    // expanding if consolidation fees require additional notes.
+    let fee128 = consolidation_fee_per_tx as u128;
+    let req128 = required_amount as u128;
     let mut needed_count = 0usize;
+    let mut acc: u128 = 0;
     for n in &desc {
-        acc = acc.saturating_add(n.amount);
+        acc += n.amount as u128;
         needed_count += 1;
-        if acc >= required_amount {
+        let est_merges = needed_count.saturating_sub(2) as u128;
+        if acc >= req128.saturating_add(est_merges.saturating_mul(fee128)) {
             break;
         }
     }
+    let est_merges = needed_count.saturating_sub(2) as u128;
+    let total_needed_with_fees = req128.saturating_add(est_merges.saturating_mul(fee128));
+    if acc < total_needed_with_fees {
+        let deficit = total_needed_with_fees
+            .saturating_sub(acc)
+            .min(u64::MAX as u128) as u64;
+        return SpendPlan::InsufficientBalance {
+            total_available,
+            deficit,
+        };
+    }
+
     let merge_pool = &desc[..needed_count];
     let mut merge_pairs = Vec::new();
     let mut idx = merge_pool.len();
     while idx >= 2 && merge_pairs.len() < cap {
-        merge_pairs.push((merge_pool[idx - 2].clone(), merge_pool[idx - 1].clone()));
-        idx -= 2;
+        let a = &merge_pool[idx - 2];
+        let b = &merge_pool[idx - 1];
+        let merged_u128 = (a.amount as u128) + (b.amount as u128);
+        if merged_u128 > fee128 && merged_u128 - fee128 <= u64::MAX as u128 {
+            merge_pairs.push((a.clone(), b.clone()));
+            idx -= 2;
+        } else {
+            idx -= 1;
+        }
+    }
+    if merge_pairs.is_empty() {
+        return SpendPlan::InsufficientBalance {
+            total_available,
+            deficit: required_amount.saturating_sub(max_single_tx_amount),
+        };
     }
 
-    let mut sim: Vec<u64> = merge_pool.iter().map(|n| n.amount).collect();
+    let mut sim: Vec<u128> = merge_pool.iter().map(|n| n.amount as u128).collect();
     let mut rounds_needed = 0usize;
     while sim.len() > 2 {
         sim.sort_unstable_by(|a, b| b.cmp(a));
-        if sim[0].saturating_add(sim[1]) >= required_amount {
+        if sim[0] + sim[1] >= req128 {
             break;
         }
         rounds_needed += 1;
@@ -3628,10 +3763,20 @@ pub fn plan_multi_note_spend(
         next.extend_from_slice(&sim[..start]);
         let mut j = start;
         while j + 1 < sim.len() {
-            next.push(sim[j].saturating_add(sim[j + 1]));
+            let sum = (sim[j] + sim[j + 1]).saturating_sub(fee128);
+            if sum > u64::MAX as u128 {
+                return SpendPlan::InsufficientBalance {
+                    total_available,
+                    deficit: 0,
+                };
+            }
+            next.push(sum);
             j += 2;
         }
         sim = next;
+        if rounds_needed > 64 {
+            break;
+        }
     }
     rounds_needed = rounds_needed.max(1);
 

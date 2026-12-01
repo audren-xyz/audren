@@ -9,7 +9,7 @@ export const AUDREN_CODAMA_IDL = {
     "kind": "programNode",
     "name": "audren",
     "publicKey": "AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3",
-    "version": "1.4.0",
+    "version": "1.5.0",
     "origin": "shank",
     "docs": [
       "Audren \u2014 Global Multi-Asset Shielded Pool (BN254 Groth16, 4-ary Depth-20 MASP) and Protocol-Agnostic DeFi Execution Program on Solana."
@@ -2422,7 +2422,7 @@ export const AUDREN_CODAMA_IDL = {
         "kind": "instructionNode",
         "name": "execViaEscrow",
         "docs": [
-          "Atomic SPL / Token-2022 DeFi CPI behind WatchedEscrowBuf firewall with canonical vault/escrow ATAs, optional EXEC_FLAG_FEE_ON_OUTPUT, XOR-masked 72 B dynamic output memo, and inline GlobalRootHistory update."
+          "Protocol-neutral atomic SPL / Token-2022 / Native SOL DeFi CPI behind WatchedEscrowBuf firewall supporting swaps, same-mint lending/vaults, zero-output actions, lossless AUD1RFD1 leftover refunds, explicit hook account separation, EXEC_FLAG_FEE_ON_OUTPUT, XOR-masked 72 B dynamic memos, and inline GlobalRootHistory update."
         ],
         "discriminators": [
           {
@@ -2470,7 +2470,7 @@ export const AUDREN_CODAMA_IDL = {
             "isSigner": false,
             "isOptional": false,
             "docs": [
-              "GlobalRootHistory PDA (verified and updated atomically after output append)."
+              "GlobalRootHistory PDA (writable when appending notes; read-only when EXEC_FLAG_ZERO_OUTPUT && change_mask == 0 && !EXEC_FLAG_REFUND_LEFTOVER)."
             ]
           },
           {
@@ -2653,7 +2653,7 @@ export const AUDREN_CODAMA_IDL = {
               "endian": "le"
             },
             "docs": [
-              "bit0..2=rollover, bit3=EXEC_FLAG_FEE_ON_OUTPUT."
+              "bit0..2=rollover, bit3=EXEC_FLAG_FEE_ON_OUTPUT, bit4=EXEC_FLAG_REFUND_LEFTOVER, bit5=EXEC_FLAG_ZERO_OUTPUT, bit6=EXEC_FLAG_NATIVE_SOL_IN, bit7=EXEC_FLAG_EXTENDED (prefix ext_flags: bit0=NATIVE_SOL_OUT, bit1=SEPARATE_HOOK_ACCOUNTS)."
             ]
           },
           {
@@ -3758,9 +3758,9 @@ export const AUDREN_CODAMA_IDL = {
         "kind": "errorNode",
         "name": "escrowNotDrained",
         "code": 6022,
-        "message": "External DeFi CPI left unspent input tokens in escrow.",
+        "message": "External DeFi CPI did not spend input or left unconsumed input exceeding the 10 bps dust cap (set EXEC_FLAG_REFUND_LEFTOVER for lossless partial-fill refunds).",
         "docs": [
-          "External DeFi CPI left unspent input tokens in escrow."
+          "External DeFi CPI did not spend input or left unconsumed input exceeding the 10 bps dust cap (set EXEC_FLAG_REFUND_LEFTOVER for lossless partial-fill refunds)."
         ]
       },
       {
@@ -3862,7 +3862,7 @@ export const AUDREN_ANCHOR_IDL = {
   "address": "AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3",
   "metadata": {
     "name": "audren",
-    "version": "1.4.0",
+    "version": "1.5.0",
     "spec": "0.1.0",
     "description": "Audren \u2014 Global Multi-Asset Shielded Pool (BN254 Groth16) and Protocol-Agnostic DeFi Execution Program on Solana (Pinocchio + sBPFv3).",
     "repository": "https://github.com/audren-xyz/audren"
@@ -4400,7 +4400,7 @@ export const AUDREN_ANCHOR_IDL = {
     {
       "name": "exec_via_escrow",
       "docs": [
-        "Atomic SPL / Token-2022 DeFi CPI behind WatchedEscrowBuf firewall with canonical vault/escrow ATAs, optional EXEC_FLAG_FEE_ON_OUTPUT, XOR-masked 72 B dynamic output memo, and inline GlobalRootHistory update.",
+        "Protocol-neutral atomic SPL / Token-2022 / Native SOL DeFi CPI behind WatchedEscrowBuf firewall supporting swaps, same-mint lending/vaults, zero-output actions, lossless AUD1RFD1 leftover refunds, explicit hook account separation, EXEC_FLAG_FEE_ON_OUTPUT, XOR-masked 72 B dynamic memos, and inline GlobalRootHistory update.",
         "Wire note (Pinocchio raw framing): trailing `bytes` argument is raw unprefixed bytes on-chain (NOT Borsh u32-length-prefixed); use @audren-xyz/sdk or audren-client builders to serialize instruction data."
       ],
       "discriminator": [
@@ -5554,7 +5554,7 @@ export const AUDREN_ANCHOR_IDL = {
     {
       "code": 6022,
       "name": "EscrowNotDrained",
-      "msg": "External DeFi CPI left unspent input tokens in escrow."
+      "msg": "External DeFi CPI did not spend input or left unconsumed input exceeding the 10 bps dust cap (set EXEC_FLAG_REFUND_LEFTOVER for lossless partial-fill refunds)."
     },
     {
       "code": 6023,

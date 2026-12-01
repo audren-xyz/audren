@@ -5,6 +5,8 @@ import {
   ASSET_MODE_PUBLIC,
   AUDREN_PROGRAM_ID,
   AUDREN_PROGRAM_ID_STR,
+  ELGAMAL_REGISTRY_ID,
+  ELGAMAL_REGISTRY_ID_STR,
   TAG_DEPOSIT,
   TAG_EXEC_VIA_ESCROW,
   TAG_INIT_ROOT_HISTORY,
@@ -25,6 +27,7 @@ import {
   ASSOCIATED_TOKEN_PROGRAM_ID_STR,
   CLASSIC_TOKEN_PROGRAM_ID,
   CLASSIC_TOKEN_PROGRAM_ID_STR,
+  SYSTEM_PROGRAM_ID,
   SYSTEM_PROGRAM_ID_STR,
   TOKEN_2022_PROGRAM_ID_STR,
   WSOL_MINT,
@@ -52,11 +55,18 @@ export class FirewallError extends Error {
   }
 }
 
+export type SetupAtaRole =
+  | 'vault_or_escrow'
+  | 'intermediate_escrow'
+  | 'withdraw_recipient'
+  | 'relayer_fee'
+
 export interface ValidatedSetupAta {
   owner: Uint8Array
   mint: Uint8Array
   tokenProgram: Uint8Array
   ata: Uint8Array
+  role: SetupAtaRole
 }
 
 export interface ShieldedCm2Fee {
@@ -105,6 +115,10 @@ export interface FirewallVerdict {
   setupAtas: ValidatedSetupAta[]
   /** True when `setupAtas` includes a user-owned SPL/Token-2022 Withdraw recipient ATA. */
   hasWithdrawRecipientAta: boolean
+  /** True when `setupAtas` includes an intermediate-hop escrow ATA. */
+  hasIntermediateEscrowAta: boolean
+  /** True when `setupAtas` includes a relayer fee ATA. */
+  hasRelayerFeeAta: boolean
   preInstructions: SolanaInstruction[]
   transactMeta: ParsedTransactMeta | null
   execMeta: ParsedExecEscrowMeta | null
@@ -124,11 +138,20 @@ export interface FirewallVerdict {
 export const MAX_BATCH_INSTRUCTIONS = 4
 export const MAX_BATCH_OUTPUTS_PER_IX = 2
 const MAX_INTERMEDIATE_ESCROW_SETUP_ATAS = 2
-const MAX_PRE_INSTRUCTIONS = 3
+const MAX_PRE_INSTRUCTIONS = 4
+const MAX_SETUP_ATAS = 7
 const MAX_PRE_IX_DATA_BYTES = 512
 const MAX_PRE_IX_DATA_B64_CHARS = 700
 const MAX_PRE_IX_ACCOUNTS = 24
 const DEFAULT_SELF_PAY_MINT_SET: ReadonlySet<string> = new Set(DEFAULT_SELF_PAY_FEE_MINTS)
+const FORBIDDEN_CPI_TARGET_PROGRAMS = new Set([
+  AUDREN_PROGRAM_ID_STR,
+  SYSTEM_PROGRAM_ID_STR,
+  CLASSIC_TOKEN_PROGRAM_ID_STR,
+  TOKEN_2022_PROGRAM_ID_STR,
+  ASSOCIATED_TOKEN_PROGRAM_ID_STR,
+  ELGAMAL_REGISTRY_ID_STR,
+])
 
 /**
  * Cryptographically verify Mode 1 shielded `cm2` relayer fee notes (`X25519 + ChaCha20 + Poseidon`)
@@ -350,22 +373,67 @@ function validateSingleAudrenPayload(
         400,
       )
     }
-    if (!decodedAccounts[2]!.isWritable) {
+    if (execMeta.needsRootWrite) {
+      if (!decodedAccounts[2]!.isWritable) {
+        throw new FirewallError(
+          `${labelPrefix}ExecViaEscrow must mark accounts[2] (GlobalRootHistory) writable (isWritable: true)`,
+          400,
+        )
+      }
+    } else if (decodedAccounts[2]!.isWritable) {
       throw new FirewallError(
-        `${labelPrefix}ExecViaEscrow must mark accounts[2] (GlobalRootHistory) writable (isWritable: true)`,
+        `${labelPrefix}ExecViaEscrow with ZERO_OUTPUT, no change, and no refund must mark accounts[2] (GlobalRootHistory) read-only (isWritable: false)`,
         400,
       )
     }
+    if (FORBIDDEN_CPI_TARGET_PROGRAMS.has(execMeta.targetProgramId)) {
+      throw new FirewallError(
+        `${labelPrefix}ExecViaEscrow target router program ${execMeta.targetProgramId} is forbidden`,
+        400,
+      )
+    }
+    const vaultAuth0Pda = deriveVaultAuthPda(0).address
+    const vaultInBytes = base58Decode(execMeta.vaultIn)
+    const vaultOutBytes = base58Decode(execMeta.vaultOut)
+    const forbiddenRouterAccounts: Uint8Array[] = [
+      AUDREN_PROGRAM_ID,
+      ELGAMAL_REGISTRY_ID,
+      pool0Pda,
+      vaultAuth0Pda,
+      vaultInBytes,
+      vaultOutBytes,
+    ]
+    if (execMeta.nativeSolIn) {
+      forbiddenRouterAccounts.push(base58Decode(execMeta.escrowIn))
+    }
+    if (execMeta.relayerFee > 0n && execMeta.feeRecipient) {
+      forbiddenRouterAccounts.push(base58Decode(execMeta.feeRecipient))
+    }
+    for (let k = 3; k <= 10; k++) {
+      const corePk = decodedAccounts[k]!.pubkey
+      // Skip SYSTEM_PROGRAM_ID placeholder at accounts[4] in economy 1-input mode.
+      if (k === 4 && bytesEqual(corePk, SYSTEM_PROGRAM_ID)) continue
+      forbiddenRouterAccounts.push(corePk)
+    }
     for (let i = 0; i < decodedAccounts.length; i++) {
-      if (i !== 2 && bytesEqual(decodedAccounts[i]!.pubkey, roots0Pda)) {
+      const pk = decodedAccounts[i]!.pubkey
+      if (i !== 2 && bytesEqual(pk, roots0Pda)) {
         const location =
-          i >= execMeta.routerAccountsStartIdx
+          i >= execMeta.routerAccountsStartIdx && i < execMeta.routerAccountsEndIdx
             ? `router_accounts (accounts[${i}])`
             : `accounts[${i}]`
         throw new FirewallError(
           `${labelPrefix}ExecViaEscrow cannot reference GlobalRootHistory (audren_roots) outside accounts[2] (found at ${location})`,
           400,
         )
+      }
+      if (i >= execMeta.routerAccountsStartIdx && i < execMeta.routerAccountsEndIdx) {
+        if (forbiddenRouterAccounts.some((fk) => bytesEqual(pk, fk))) {
+          throw new FirewallError(
+            `${labelPrefix}ExecViaEscrow router_accounts (accounts[${i}]) cannot reference Audren custody or forbidden program accounts`,
+            400,
+          )
+        }
       }
     }
   }
@@ -539,6 +607,8 @@ export function validateRelaySubmission(
       pages: first.pages,
       setupAtas: [],
       hasWithdrawRecipientAta: false,
+      hasIntermediateEscrowAta: false,
+      hasRelayerFeeAta: false,
       preInstructions: [],
       transactMeta: first.transactMeta,
       execMeta: null,
@@ -569,13 +639,9 @@ export function validateRelaySubmission(
   const { tag, transactMeta, execMeta } = single
 
   // Validate strictly allowlisted zero-signer DeFi refresh cranks (`preInstructions`, Tag 6 only).
-  const FORBIDDEN_PRE_IX_PROGRAMS = new Set([
-    AUDREN_PROGRAM_ID_STR,
-    SYSTEM_PROGRAM_ID_STR,
-    CLASSIC_TOKEN_PROGRAM_ID_STR,
-    TOKEN_2022_PROGRAM_ID_STR,
-    ASSOCIATED_TOKEN_PROGRAM_ID_STR,
-  ])
+  const FORBIDDEN_PRE_IX_PROGRAMS = FORBIDDEN_CPI_TARGET_PROGRAMS
+  const execVaultInBytes = execMeta ? base58Decode(execMeta.vaultIn) : null
+  const execVaultOutBytes = execMeta ? base58Decode(execMeta.vaultOut) : null
   const relayerPoolExecInAtas = execMeta
     ? poolPubkeys.map((pk) =>
         deriveAta(pk, base58Decode(execMeta.tokenProgIn), base58Decode(execMeta.mintIn)),
@@ -656,6 +722,8 @@ export function validateRelaySubmission(
           bytesEqual(pk, pool0Pda) ||
           bytesEqual(pk, roots0Pda) ||
           bytesEqual(pk, vaultAuthPda) ||
+          (execVaultInBytes !== null && bytesEqual(pk, execVaultInBytes)) ||
+          (execVaultOutBytes !== null && bytesEqual(pk, execVaultOutBytes)) ||
           relayerPoolWsolAtas.some((ata) => bytesEqual(pk, ata)) ||
           relayerPoolExecInAtas.some((ata) => bytesEqual(pk, ata)) ||
           relayerPoolExecOutAtas.some((ata) => bytesEqual(pk, ata))
@@ -675,9 +743,11 @@ export function validateRelaySubmission(
   const setupAtas: ValidatedSetupAta[] = []
   const seenSetupAtas = new Set<string>()
   let hasWithdrawRecipientAta = false
+  let hasIntermediateEscrowAta = false
+  let hasRelayerFeeAta = false
   if (Array.isArray(body.setupAtas) && body.setupAtas.length > 0) {
-    if (body.setupAtas.length > 6) {
-      throw new FirewallError('setupAtas supports at most 6 entries', 400)
+    if (body.setupAtas.length > MAX_SETUP_ATAS) {
+      throw new FirewallError(`setupAtas supports at most ${MAX_SETUP_ATAS} entries`, 400)
     }
     const isTokenWithdraw =
       transactMeta !== null &&
@@ -685,7 +755,7 @@ export function validateRelaySubmission(
       !transactMeta.unwrapWsol
     const writableExecRouterPubkeys = new Set<string>()
     if (execMeta) {
-      for (let i = execMeta.routerAccountsStartIdx; i < single.decodedAccounts.length; i++) {
+      for (let i = execMeta.routerAccountsStartIdx; i < execMeta.routerAccountsEndIdx; i++) {
         const acc = single.decodedAccounts[i]!
         if (acc.isWritable) {
           writableExecRouterPubkeys.add(base58Encode(acc.pubkey))
@@ -734,18 +804,26 @@ export function validateRelaySubmission(
       if (seenSetupAtas.has(ataB58)) continue
 
       const ownerIsPoolMember = poolPubkeys.some((p) => bytesEqual(ownerBytes, p))
-      const matchesExecMintAndProg =
+      const matchesExecInMintAndProg =
         execMeta !== null &&
-        ((req.mint === execMeta.mintIn && req.tokenProgram === execMeta.tokenProgIn) ||
-          (req.mint === execMeta.mintOut && req.tokenProgram === execMeta.tokenProgOut))
+        req.mint === execMeta.mintIn &&
+        req.tokenProgram === execMeta.tokenProgIn
+      const matchesExecOutMintAndProg =
+        execMeta !== null &&
+        req.mint === execMeta.mintOut &&
+        req.tokenProgram === execMeta.tokenProgOut
       const isAllowedPda =
         execMeta !== null &&
-        (req.owner === vaultAuthB58 || req.owner === execMeta.escrowPda) &&
-        matchesExecMintAndProg
+        ((req.owner === vaultAuthB58 &&
+          (matchesExecInMintAndProg || matchesExecOutMintAndProg)) ||
+          (req.owner === execMeta.escrowPda &&
+            ((matchesExecInMintAndProg && !execMeta.nativeSolIn && ataB58 === execMeta.escrowIn) ||
+              (matchesExecOutMintAndProg && !execMeta.nativeSolOut && ataB58 === execMeta.escrowOut))))
       const isIntermediateEscrowAta =
         execMeta !== null &&
         req.owner === execMeta.escrowPda &&
-        !matchesExecMintAndProg &&
+        req.mint !== execMeta.mintIn &&
+        req.mint !== execMeta.mintOut &&
         writableExecRouterPubkeys.has(ataB58)
       if (isIntermediateEscrowAta) {
         intermediateEscrowAtaCount += 1
@@ -790,9 +868,19 @@ export function validateRelaySubmission(
           400,
         )
       }
-      if (isWithdrawRecipientAta) hasWithdrawRecipientAta = true
+      let role: SetupAtaRole = 'vault_or_escrow'
+      if (isWithdrawRecipientAta) {
+        hasWithdrawRecipientAta = true
+        role = 'withdraw_recipient'
+      } else if (isIntermediateEscrowAta) {
+        hasIntermediateEscrowAta = true
+        role = 'intermediate_escrow'
+      } else if (isRelayerWithdrawFeeAta || isRelayerExecFeeAta) {
+        hasRelayerFeeAta = true
+        role = 'relayer_fee'
+      }
       seenSetupAtas.add(ataB58)
-      setupAtas.push({ owner: ownerBytes, mint: mintBytes, tokenProgram: tpBytes, ata })
+      setupAtas.push({ owner: ownerBytes, mint: mintBytes, tokenProgram: tpBytes, ata, role })
     }
   }
 
@@ -866,6 +954,8 @@ export function validateRelaySubmission(
     pages: single.pages,
     setupAtas,
     hasWithdrawRecipientAta,
+    hasIntermediateEscrowAta,
+    hasRelayerFeeAta,
     preInstructions,
     transactMeta: single.transactMeta,
     execMeta: single.execMeta,

@@ -47,6 +47,7 @@ pub const MEMO_MAGIC: [u8; 8] = *b"AUD1MM01";
 pub const NF_PAGE_MAGIC: [u8; 8] = *b"AUD1NF01";
 pub const ROOTS_MAGIC: [u8; 8] = *b"AUD1RT01";
 pub const DYN_MEMO_MAGIC: [u8; 8] = *b"AUD1DYN1";
+pub const DYN_REFUND_MAGIC: [u8; 8] = *b"AUD1RFD1";
 
 /// Fixed account byte lengths (all `<= 10,240 B`, zero `realloc`).
 pub const POOL_STATE_LEN: usize = 128;

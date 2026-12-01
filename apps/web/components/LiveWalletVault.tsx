@@ -170,7 +170,9 @@ import {
   JITOSOL_MAINNET_MINT,
   JLP_MAINNET_MINT,
   KLEND_CUSDC_MINT,
+  KLEND_PROGRAM_ID,
   KVAULT_PRIME_USDC_SHARES_MINT,
+  KVAULT_PROGRAM_ID,
   buildKaminoExecPlan,
   type KaminoActionId,
   type KaminoQuoteResponse,
@@ -981,12 +983,16 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     feeMint: string
     feeDecimals: number
     feeOnOutput: boolean
+    feeRecipient: string | null
     billingMode: 'self_paying' | 'sponsored'
     reason: string
   } | null>(null)
   const [kaminoEscrowShard, setKaminoEscrowShard] = useState<number>(() =>
     pickRandomEscrowShard(NUM_ESCROW_SHARDS),
   )
+  const [quotingMaxKamino, setQuotingMaxKamino] = useState(false)
+  const maxKaminoSeqRef = useRef(0)
+  const kaminoAtaProbeCacheRef = useRef<Record<string, { missingCount: number; extraAtaMints: string[] }>>({})
 
   // Mandatory Mainnet seed backup gate for browser-generated ephemeral vaults
   const [ephemeralBackedUp, setEphemeralBackedUp] = useState(false)
@@ -2506,6 +2512,8 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     })
   }, [activeMintNotes, swapAmount, activeMintDecimals, economyMode, manualPreferredNote, stableLaneCounts])
 
+  const currentSwapQuoteKey = `${cluster}|${swapProviderChoice}|${swapEscrowShard ?? ''}|${useRelayer}|${useRelayer ? relayUrl : ''}|${useRelayer ? gatewayAuthEpoch : 0}|${activeMintStr}|${activeMintDecimals}|${swapOutMint}|${swapAmount}|${swapSlippageBps}|${swapFeeOnOutput}`
+
   // Detect when user entered an amount covered by total shielded balance but requiring >2 notes
   const needsBatchConsolidation = useMemo(() => {
     if (activeMintNotes.length < 3) return false
@@ -2517,7 +2525,14 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         ? activeSendFeePreview.relayerFee
         : tab === 'withdraw' && activeWithdrawFeePreview
           ? activeWithdrawFeePreview.relayerFee
-          : 0n
+          : tab === 'swap' &&
+              useRelayer &&
+              !swapFeeOnOutput &&
+              swapFeePreview &&
+              swapFeePreview.quoteKey === currentSwapQuoteKey &&
+              !swapFeePreview.feeOnOutput
+            ? swapFeePreview.relayerFee
+            : 0n
     const totalReq = req + fee
     return totalReq > maxSpendableNotePair && totalReq <= activeMintTotal
   }, [
@@ -2529,6 +2544,10 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     activeMintDecimals,
     activeSendFeePreview,
     activeWithdrawFeePreview,
+    useRelayer,
+    swapFeeOnOutput,
+    swapFeePreview,
+    currentSwapQuoteKey,
     maxSpendableNotePair,
     activeMintTotal,
   ])
@@ -2550,7 +2569,6 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
   }, [tab, cluster, swapAggregators.length])
 
   const slippageDraftSynced = swapSlippageInput.trim() === String(swapSlippageBps)
-  const currentSwapQuoteKey = `${cluster}|${swapProviderChoice}|${swapEscrowShard ?? ''}|${useRelayer}|${useRelayer ? relayUrl : ''}|${useRelayer ? gatewayAuthEpoch : 0}|${activeMintStr}|${activeMintDecimals}|${swapOutMint}|${swapAmount}|${swapSlippageBps}|${swapFeeOnOutput}`
   const swapQuoteMatches = Boolean(
     slippageDraftSynced &&
       swapQuoteRaw &&
@@ -3179,6 +3197,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       const maxPairNotes = selectInputNotesForMint(activeMintNotes, maxSpendableNotePair, {
         economyMode,
         preferredNote: manualPreferredNote,
+        stableLaneCounts,
       })
       const omitNf1 = economyMode && (maxPairNotes?.length ?? Math.min(2, activeMintNotes.length)) <= 1
       const relayScope = `${targetCluster}|${relayUrl}`
@@ -3319,6 +3338,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       const maxPairNotes = selectInputNotesForMint(activeMintNotes, maxSpendableNotePair, {
         economyMode,
         preferredNote: manualPreferredNote,
+        stableLaneCounts,
       })
       const omitNf1 = economyMode && (maxPairNotes?.length ?? Math.min(2, activeMintNotes.length)) <= 1
       const outputCount = computeWithdrawOutputCount({
@@ -4130,6 +4150,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         relayed: false,
         pending: res.pending,
         walletAddress: connectedAddrRef.current,
+        walletLabel: connected?.name ?? 'connected wallet',
         summary: res.pending
           ? `Submitted ${depositAmount} ${sym} deposit to Solana; confirmation timed out at the proxy. Check Solscan and click Sync RPC before retrying.`
           : `Shielded ${depositAmount} ${sym}${mintInfo.isToken2022 ? ' (Token-2022)' : ''} into Pool #0 (instant spend ready)`,
@@ -4599,6 +4620,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
             const expanded = selectInputNotesForMint(workingNotes, requiredWithFee, {
               economyMode,
               preferredNote: manualPreferredNote,
+              stableLaneCounts,
             })
             if (!expanded) {
               throw new Error(
@@ -4838,7 +4860,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         history: rootHistory,
         snapshot: rootSnapshot,
         witnessFetcher,
-      } = await fetchRootSnapshotForNotes(cluster, inputNotes)
+      } = await fetchRootSnapshotForNotes(targetCluster, inputNotes)
       const witnessBatch = await buildLocalOrRpcWitnesses({
         activeStore: store,
         fetcher: witnessFetcher,
@@ -5199,6 +5221,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         pending: receiptPending,
         gatewayHost: useRelayer ? receiptGatewayHost : undefined,
         walletAddress: connectedAddrRef.current,
+        walletLabel: connected?.name ?? 'connected wallet',
         summary: receiptPending
           ? 'Transaction submitted to Solana; confirmation timed out at the proxy. Check Solscan and click Sync RPC before retrying.'
           : mode === 'send'
@@ -5232,6 +5255,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
             relayed: true,
             pending: true,
             walletAddress: connectedAddrRef.current,
+            walletLabel: connected?.name ?? 'connected wallet',
             summary:
               'Relayer broadcast outcome is pending confirmation on Solana. Check Solscan and click Sync RPC before retrying so you do not resubmit the same spend.',
           })
@@ -5885,6 +5909,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         pending: mergePending,
         gatewayHost: useRelayer ? mergeGatewayHost : undefined,
         walletAddress: connectedAddrRef.current,
+        walletLabel: connected?.name ?? 'connected wallet',
         summary: mergePending
           ? 'Consolidation submitted to Solana; confirmation timed out at the proxy. Check Solscan and click Sync RPC before retrying.'
           : `Consolidated ${activeInputs.length} ${info.symbol} notes into ${builtMerges.length} (${formatMintBalance(totalMergedOut, info)})${useRelayer && builtMerges.length > 1 ? ' in 1 Transaction v1' : ''}`,
@@ -5918,6 +5943,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
             relayed: true,
             pending: true,
             walletAddress: connectedAddrRef.current,
+            walletLabel: connected?.name ?? 'connected wallet',
             summary:
               'Relayer merge broadcast outcome is pending confirmation on Solana. Check Solscan and click Sync RPC before retrying.',
           })
@@ -5987,13 +6013,13 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       }
 
       const fetcher = createWorkerBatchFetcher(targetCluster)
-      const snapRes = await fetch(`/api/pool?cluster=${cluster}&poolId=0`)
+      const snapRes = await fetch(`/api/pool?cluster=${targetCluster}&poolId=0`)
       const snap = (await snapRes.json().catch(() => ({}))) as PoolApiSnapshot
       if (!snapRes.ok || !snap.initialized) {
         throw new Error(
           snap.error ??
             (snapRes.ok
-              ? `Pool #0 is not initialized on ${cluster} yet`
+              ? `Pool #0 is not initialized on ${targetCluster} yet`
               : `Failed to fetch Pool #0 snapshot (HTTP ${snapRes.status})`),
         )
       }
@@ -6005,7 +6031,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       }
       const activeLanes = snap.activeLanes ?? 0
       if (!Number.isInteger(activeLanes) || activeLanes <= 0) {
-        throw new Error(`Pool #0 has no active lanes on ${cluster} yet`)
+        throw new Error(`Pool #0 has no active lanes on ${targetCluster} yet`)
       }
       if (!useRelayer && (snap.currentEpoch == null || !/^\d+$/.test(snap.currentEpoch))) {
         throw new Error('Pool #0 snapshot is missing currentEpoch; retry to read live Token-2022 fees')
@@ -6143,7 +6169,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
-              cluster,
+              cluster: targetCluster,
               provider: swapProviderChoice,
               poolId: 0,
               shardId: escrowShard,
@@ -6218,7 +6244,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
-          cluster,
+          cluster: targetCluster,
           provider: winningProvider,
           quoteResponse: activeQuoteRaw,
           poolId: 0,
@@ -6296,9 +6322,9 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       )
 
       if (useRelayer) {
-        const info = await relayClient.getInfo(cluster)
+        const info = await relayClient.getInfo(targetCluster)
         if (!isVaultActive()) return
-        if (!info.relayerPubkey) throw new Error(`Gateway missing fee payer for ${cluster}`)
+        if (!info.relayerPubkey) throw new Error(`Gateway missing fee payer for ${targetCluster}`)
         const activePool = Array.isArray(info.relayerPubkeys) && info.relayerPubkeys.length > 0
           ? info.relayerPubkeys
           : [info.relayerPubkey]
@@ -6342,7 +6368,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         const quoteExecFee = async (curOmitNf1: boolean, curOutputCount: number) => {
           const feeMint = swapFeeOnOutput ? swapOutMint : inMintStr
           const fq = await relayClient.getFeeQuote({
-            cluster,
+            cluster: targetCluster,
             op: 'exec_escrow',
             mint: feeMint,
             amount: swapFeeOnOutput ? activeQuoteOut : amountIn.toString(),
@@ -6419,6 +6445,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
               const expanded = selectInputNotesForMint(workingNotes, requiredWithFee, {
                 economyMode,
                 preferredNote: manualPreferredNote,
+                stableLaneCounts,
               })
               if (!expanded) {
                 throw new Error(
@@ -6608,7 +6635,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         history: rootHistory,
         snapshot: rootSnapshot,
         witnessFetcher,
-      } = await fetchRootSnapshotForNotes(cluster, inputNotes)
+      } = await fetchRootSnapshotForNotes(targetCluster, inputNotes)
       const witnessBatch = await buildLocalOrRpcWitnesses({
         activeStore: store,
         fetcher: witnessFetcher,
@@ -6907,6 +6934,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         pending: swapPending,
         gatewayHost: useRelayer ? swapGatewayHost : undefined,
         walletAddress: connectedAddrRef.current,
+        walletLabel: connected?.name ?? 'connected wallet',
         escrowShard,
         venueLabel: winningProvider,
         summary: swapPending
@@ -6940,6 +6968,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
             relayed: true,
             pending: true,
             walletAddress: connectedAddrRef.current,
+            walletLabel: connected?.name ?? 'connected wallet',
             summary:
               'Relayer swap broadcast outcome is pending confirmation on Solana. Check Solscan and click Sync RPC before retrying.',
           })
@@ -6983,17 +7012,43 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     () => kaminoNotes.reduce((s, n) => s + n.amount, 0n),
     [kaminoNotes],
   )
+  const currentKaminoUnits = parseUnits(kaminoAmount.trim(), 6)
+  const currentKaminoFeeKey =
+    currentKaminoUnits && currentKaminoUnits > 0n
+      ? `${kaminoAction}|${currentKaminoUnits.toString()}|${kaminoEscrowShard}|${relayUrl}|${gatewayAuthEpoch}|${economyMode}`
+      : ''
+  const kaminoPreviewOmitNf1 = useMemo(() => {
+    if (!economyMode) return false
+    if (!currentKaminoUnits || currentKaminoUnits <= 0n) {
+      return Math.min(2, kaminoNotes.length) <= 1
+    }
+    const sel = selectInputNotesForMint(kaminoNotes, currentKaminoUnits, {
+      economyMode,
+      stableLaneCounts,
+    })
+    return (sel?.length ?? Math.min(2, kaminoNotes.length)) <= 1
+  }, [economyMode, currentKaminoUnits, kaminoNotes, stableLaneCounts])
+  const activeKaminoFeePreview =
+    useRelayer && kaminoFeePreview && currentKaminoFeeKey && kaminoFeePreview.key === currentKaminoFeeKey
+      ? kaminoFeePreview
+      : null
+  const kaminoQuoteMatches = Boolean(
+    kaminoQuote &&
+      kaminoQuote.action === kaminoAction &&
+      (!kaminoAmount.trim() ||
+        (currentKaminoUnits !== null && kaminoQuote.amountIn === currentKaminoUnits.toString())),
+  )
   const needsKaminoBatchConsolidation = useMemo(() => {
     if (kaminoNotes.length < 3) return false
     const req = parseUnits(kaminoAmount, 6)
     if (!req || req <= 0n) return false
     const fee =
-      useRelayer && kaminoFeePreview && !kaminoFeePreview.feeOnOutput
-        ? kaminoFeePreview.relayerFee
+      useRelayer && activeKaminoFeePreview && !activeKaminoFeePreview.feeOnOutput
+        ? activeKaminoFeePreview.relayerFee
         : 0n
     const totalReq = req + fee
     return totalReq > kaminoMaxPair && totalReq <= kaminoTotal
-  }, [kaminoNotes.length, kaminoAmount, useRelayer, kaminoFeePreview, kaminoMaxPair, kaminoTotal])
+  }, [kaminoNotes.length, kaminoAmount, useRelayer, activeKaminoFeePreview, kaminoMaxPair, kaminoTotal])
 
   const handleAutoConsolidateAndRun = async (params: {
     mintStr: string
@@ -7074,10 +7129,12 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
           `/api/defi/kamino-quote?action=${encodeURIComponent(kaminoAction)}&amount=${queryUnits.toString()}`,
           { signal: controller.signal },
         )
-        const json = (await res.json()) as KaminoQuoteResponse & { error?: string }
+        const json = (await res.json().catch(() => ({}))) as KaminoQuoteResponse & { error?: string }
         if (!active) return
-        if (!res.ok || !json.expectedOut) {
+        const parsedExpectedOut = parseBigIntSafe(json.expectedOut)
+        if (!res.ok || parsedExpectedOut === null || parsedExpectedOut <= 0n) {
           setKaminoQuote(null)
+          setKaminoFeePreview(null)
           setKaminoQuoteError(json.error ?? 'Failed to fetch live Kamino quote')
           return
         }
@@ -7085,12 +7142,61 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
 
         if (useRelayer && kaminoAmount.trim() && rawUnits && rawUnits > 0n) {
           try {
+            const info = await getCachedRelayInfo('mainnet', relayUrl)
+            if (!active || !info?.relayerPubkey) {
+              if (active) setKaminoFeePreview(null)
+              return
+            }
             const rc = createRelayClient(relayUrl)
-            const info = await rc.getInfo('mainnet')
-            if (!active || !info.relayerPubkey) return
+            const relayScope = `mainnet|${relayUrl}`
+            const activePool =
+              Array.isArray(info.relayerPubkeys) && info.relayerPubkeys.length > 0
+                ? info.relayerPubkeys
+                : [info.relayerPubkey]
+            const pinned =
+              pinnedRelayerRef.current?.scope === relayScope &&
+              activePool.includes(pinnedRelayerRef.current.pubkey)
+                ? pinnedRelayerRef.current.pubkey
+                : info.relayerPubkey
             const feeOnOutput = kaminoAction === 'klend_redeem' || kaminoAction === 'kvault_withdraw'
             const feeMint = feeOnOutput ? kaminoOutMint : kaminoInMint
-            const feeAmt = feeOnOutput ? BigInt(json.expectedOut) : rawUnits
+            const feeAmt = feeOnOutput ? parsedExpectedOut : rawUnits
+            const targetProgramId = kaminoAction.startsWith('klend_') ? KLEND_PROGRAM_ID : KVAULT_PROGRAM_ID
+            const previewOmitNf1 = kaminoPreviewOmitNf1
+            const ataProbeKey = `${kaminoAction}|${kaminoEscrowShard}`
+            let probedAtas = kaminoAtaProbeCacheRef.current[ataProbeKey]
+            if (!probedAtas) {
+              const vaultAuth = deriveVaultAuthPdaSync(0).address
+              const escrowPda = deriveEscrowPdaSync(0, kaminoEscrowShard).address
+              const outVaultAta = deriveAssociatedTokenAddressSync(
+                vaultAuth,
+                kaminoOutMint,
+                CLASSIC_TOKEN_PROGRAM_ID,
+              ).address
+              const outEscrowAta = deriveAssociatedTokenAddressSync(
+                escrowPda,
+                kaminoOutMint,
+                CLASSIC_TOKEN_PROGRAM_ID,
+              ).address
+              const inEscrowAta = deriveAssociatedTokenAddressSync(
+                escrowPda,
+                kaminoInMint,
+                CLASSIC_TOKEN_PROGRAM_ID,
+              ).address
+              const fetcher = createWorkerBatchFetcher('mainnet')
+              const ataRes = await fetcher([outVaultAta, outEscrowAta, inEscrowAta]).catch(() => [
+                true,
+                true,
+                true,
+              ])
+              if (!active) return
+              const extraMints: string[] = []
+              if (!ataRes[0]) extraMints.push(kaminoOutMint)
+              if (!ataRes[1]) extraMints.push(kaminoOutMint)
+              if (!ataRes[2]) extraMints.push(kaminoInMint)
+              probedAtas = { missingCount: extraMints.length, extraAtaMints: extraMints }
+              kaminoAtaProbeCacheRef.current[ataProbeKey] = probedAtas
+            }
             const fq = await rc.getFeeQuote({
               cluster: 'mainnet',
               op: 'exec_escrow',
@@ -7098,16 +7204,28 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
               amount: feeAmt.toString(),
               feeOnOutput,
               outputCount: 2,
-              omitNf1: economyMode && kaminoNotes.length === 1,
-              relayerPubkey: info.relayerPubkey,
+              omitNf1: previewOmitNf1,
+              missingAtaCount: probedAtas.missingCount,
+              extraAtaMints: probedAtas.extraAtaMints,
+              targetProgramId,
+              relayerPubkey: pinned,
             })
             if (!active) return
+            if (typeof fq.relayerPubkey === 'string' && fq.relayerPubkey) {
+              pinnedRelayerRef.current = { scope: relayScope, pubkey: fq.relayerPubkey }
+            }
+            const parsedFee = parseBigIntSafe(fq.relayerFee || '0')
+            if (parsedFee === null || parsedFee < 0n) {
+              setKaminoFeePreview(null)
+              return
+            }
             setKaminoFeePreview({
-              key: `${kaminoAction}|${rawUnits.toString()}|${relayUrl}|${economyMode}`,
-              relayerFee: BigInt(fq.relayerFee || '0'),
+              key: `${kaminoAction}|${rawUnits.toString()}|${kaminoEscrowShard}|${relayUrl}|${gatewayAuthEpoch}|${economyMode}`,
+              relayerFee: parsedFee,
               feeMint: fq.feeMint || feeMint,
               feeDecimals: 6,
               feeOnOutput,
+              feeRecipient: fq.feeRecipient ?? null,
               billingMode: fq.billingMode,
               reason: fq.reason,
             })
@@ -7120,6 +7238,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       } catch (err) {
         if (!active || controller.signal.aborted) return
         setKaminoQuote(null)
+        setKaminoFeePreview(null)
         setKaminoQuoteError(err instanceof Error ? err.message : 'Kamino quote failed')
       } finally {
         if (active) setKaminoQuoteLoading(false)
@@ -7130,7 +7249,115 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       window.clearTimeout(timer)
       controller.abort()
     }
-  }, [tab, cluster, kaminoAction, kaminoAmount, useRelayer, relayUrl, economyMode, kaminoInMint, kaminoOutMint, kaminoNotes.length, createRelayClient, gatewayAuthEpoch])
+  }, [
+    tab,
+    cluster,
+    kaminoAction,
+    kaminoAmount,
+    kaminoEscrowShard,
+    useRelayer,
+    relayUrl,
+    economyMode,
+    kaminoInMint,
+    kaminoOutMint,
+    kaminoPreviewOmitNf1,
+    getCachedRelayInfo,
+    createRelayClient,
+    gatewayAuthEpoch,
+  ])
+
+  const handleClickMaxKamino = async () => {
+    const grossMax = kaminoNotes.length > 2 ? kaminoTotal : kaminoMaxPair
+    if (kaminoNotes.length === 0 || grossMax <= 0n) return
+    const mySeq = ++maxKaminoSeqRef.current
+    const feeOnOutput = kaminoAction === 'klend_redeem' || kaminoAction === 'kvault_withdraw'
+    if (!useRelayer || feeOnOutput) {
+      setQuotingMaxKamino(false)
+      setKaminoAmount(formatUnitsExact(grossMax, 6))
+      return
+    }
+    const targetAction = kaminoAction
+    const targetShard = kaminoEscrowShard
+    const startSession = sessionEpochRef.current
+    const isCurrent = () =>
+      clusterRef.current === 'mainnet' &&
+      sessionEpochRef.current === startSession &&
+      maxKaminoSeqRef.current === mySeq
+    setQuotingMaxKamino(true)
+    try {
+      const info = await getCachedRelayInfo('mainnet', relayUrl)
+      if (!isCurrent()) return
+      const rc = createRelayClient(relayUrl)
+      const relayScope = `mainnet|${relayUrl}`
+      const pinned =
+        pinnedRelayerRef.current?.scope === relayScope
+          ? pinnedRelayerRef.current.pubkey
+          : info?.relayerPubkey
+      const ataProbeKey = `${targetAction}|${targetShard}`
+      let probedAtas = kaminoAtaProbeCacheRef.current[ataProbeKey]
+      if (!probedAtas) {
+        const vaultAuth = deriveVaultAuthPdaSync(0).address
+        const escrowPda = deriveEscrowPdaSync(0, targetShard).address
+        const outVaultAta = deriveAssociatedTokenAddressSync(
+          vaultAuth,
+          kaminoOutMint,
+          CLASSIC_TOKEN_PROGRAM_ID,
+        ).address
+        const outEscrowAta = deriveAssociatedTokenAddressSync(
+          escrowPda,
+          kaminoOutMint,
+          CLASSIC_TOKEN_PROGRAM_ID,
+        ).address
+        const inEscrowAta = deriveAssociatedTokenAddressSync(
+          escrowPda,
+          kaminoInMint,
+          CLASSIC_TOKEN_PROGRAM_ID,
+        ).address
+        const fetcher = createWorkerBatchFetcher('mainnet')
+        const ataRes = await fetcher([outVaultAta, outEscrowAta, inEscrowAta]).catch(() => [
+          true,
+          true,
+          true,
+        ])
+        if (!isCurrent()) return
+        const extraMints: string[] = []
+        if (!ataRes[0]) extraMints.push(kaminoOutMint)
+        if (!ataRes[1]) extraMints.push(kaminoOutMint)
+        if (!ataRes[2]) extraMints.push(kaminoInMint)
+        probedAtas = { missingCount: extraMints.length, extraAtaMints: extraMints }
+        kaminoAtaProbeCacheRef.current[ataProbeKey] = probedAtas
+      }
+      const targetProgramId = targetAction.startsWith('klend_') ? KLEND_PROGRAM_ID : KVAULT_PROGRAM_ID
+      const fq = await rc.getFeeQuote({
+        cluster: 'mainnet',
+        op: 'exec_escrow',
+        mint: kaminoInMint,
+        amount: grossMax.toString(),
+        feeOnOutput: false,
+        outputCount: 2,
+        omitNf1: kaminoNotes.length === 1 && economyMode,
+        missingAtaCount: probedAtas.missingCount,
+        extraAtaMints: probedAtas.extraAtaMints,
+        targetProgramId,
+        ...(pinned ? { relayerPubkey: pinned } : {}),
+      })
+      if (!isCurrent()) return
+      const fee = parseBigIntSafe(fq.relayerFee || '0') ?? 0n
+      const netMax = grossMax > fee ? grossMax - fee : 0n
+      setKaminoAmount(formatUnitsExact(netMax, 6))
+    } catch {
+      if (!isCurrent()) return
+      const fallbackFee =
+        activeKaminoFeePreview && !activeKaminoFeePreview.feeOnOutput
+          ? activeKaminoFeePreview.relayerFee
+          : 0n
+      setKaminoAmount(formatUnitsExact(grossMax > fallbackFee ? grossMax - fallbackFee : grossMax, 6))
+    } finally {
+      if (maxKaminoSeqRef.current === mySeq) {
+        setQuotingMaxKamino(false)
+      }
+    }
+  }
 
   const handleKaminoDefiExec = async (opts?: {
     overrideNotes?: readonly OwnedNote[]
@@ -7162,7 +7389,10 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       const desc = [...workingKaminoNotes].sort((a, b) => (a.amount > b.amount ? -1 : a.amount < b.amount ? 1 : 0))
       return (desc[0]?.amount ?? 0n) + (desc[1]?.amount ?? 0n)
     })()
-    let inputNotes = selectInputNotesForMint(workingKaminoNotes, amountIn, { economyMode })
+    let inputNotes = selectInputNotesForMint(workingKaminoNotes, amountIn, {
+      economyMode,
+      stableLaneCounts,
+    })
     if (!inputNotes) {
       const sym = getTokenMeta(kaminoInMint).symbol
       setErrorMsg(
@@ -7188,7 +7418,8 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         quoteRes.json().catch(() => ({})),
       ])) as [PoolApiSnapshot, KaminoQuoteResponse & { error?: string }]
       if (!isVaultActive()) return
-      if (!quoteRes.ok || !liveQuote.expectedOut) {
+      const expectedOutBig = parseBigIntSafe(liveQuote.expectedOut)
+      if (!quoteRes.ok || expectedOutBig === null || expectedOutBig <= 0n) {
         throw new Error(liveQuote.error ?? 'Failed to fetch live Kamino exchange rate')
       }
       if (!snapRes.ok || !snap.initialized || !snap.lanes) {
@@ -7236,10 +7467,20 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       let omitNf1 = inputNotes.length === 1 && economyMode
 
       if (useRelayer) {
-        const info = await relayClient.getInfo('mainnet')
+        const info = await getCachedRelayInfo('mainnet', relayUrl)
         if (!isVaultActive()) return
-        if (!info.relayerPubkey) throw new Error('Gateway missing fee payer for mainnet')
-        payerPubkey = info.relayerPubkey
+        if (!info?.relayerPubkey) throw new Error('Gateway missing fee payer for mainnet')
+        const activePool =
+          Array.isArray(info.relayerPubkeys) && info.relayerPubkeys.length > 0
+            ? info.relayerPubkeys
+            : [info.relayerPubkey]
+        const relayScope = `mainnet|${relayUrl}`
+        payerPubkey =
+          pinnedRelayerRef.current?.scope === relayScope &&
+          activePool.includes(pinnedRelayerRef.current.pubkey)
+            ? pinnedRelayerRef.current.pubkey
+            : info.relayerPubkey
+        pinnedRelayerRef.current = { scope: relayScope, pubkey: payerPubkey }
         const infoFeeOwnerIsCold =
           typeof info.feeOwner === 'string' &&
           isValidSolanaPubkey(info.feeOwner) &&
@@ -7255,26 +7496,94 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
               ]),
             )
         const feeMint = plan.feeOnOutput ? outMintStr : inMintStr
-        const feeAmt = plan.feeOnOutput ? BigInt(liveQuote.expectedOut) : amountIn
+        const feeAmt = plan.feeOnOutput ? expectedOutBig : amountIn
         const baseMissingAtaCount = relaySetupAtas.length
         const baseExtraAtaMints = relaySetupAtas.map((a) => a.mint)
-        const fq = await relayClient.getFeeQuote({
-          cluster: 'mainnet',
-          op: 'exec_escrow',
-          mint: feeMint,
-          amount: feeAmt.toString(),
-          feeOnOutput: plan.feeOnOutput,
-          outputCount: economyMode && totalIn === amountIn ? 1 : 2,
-          ...(baseMissingAtaCount > 0
-            ? { missingAtaCount: baseMissingAtaCount, extraAtaMints: baseExtraAtaMints }
-            : {}),
-          omitNf1,
-          targetProgramId: plan.routerProg,
-          relayerPubkey: payerPubkey,
-        })
+        let needsFeeAtaSetup = false
+
+        const quoteKaminoFee = async (curOmitNf1: boolean, curOutputCount: number) => {
+          const fq = await relayClient.getFeeQuote({
+            cluster: 'mainnet',
+            op: 'exec_escrow',
+            mint: feeMint,
+            amount: feeAmt.toString(),
+            feeOnOutput: plan.feeOnOutput,
+            outputCount: curOutputCount,
+            ...(baseMissingAtaCount > 0
+              ? { missingAtaCount: baseMissingAtaCount, extraAtaMints: baseExtraAtaMints }
+              : {}),
+            omitNf1: curOmitNf1,
+            targetProgramId: plan.routerProg,
+            relayerPubkey: payerPubkey,
+          })
+          if (fq.feeMint && fq.feeMint !== feeMint) {
+            throw new Error('Gateway returned a Kamino fee quote for an unexpected mint.')
+          }
+          const parsedFee = parseBigIntSafe(fq.relayerFee || '0')
+          if (parsedFee === null || parsedFee < 0n) {
+            throw new Error('Gateway returned an invalid fee amount.')
+          }
+          return {
+            fee: parsedFee,
+            feeRecipient: fq.feeRecipient ?? null,
+            needsFeeAtaSetup: Boolean(parsedFee > 0n && fq.needsFeeAtaSetup),
+            outputCount: curOutputCount,
+          }
+        }
+
+        const computeKaminoOutCount = (curTotalIn: bigint, curFee: bigint) =>
+          1 + (curTotalIn > amountIn + (plan.feeOnOutput ? 0n : curFee) || !economyMode ? 1 : 0)
+
+        let quotedOutputCount = computeKaminoOutCount(totalIn, 0n)
+        let quotedOmitNf1 = omitNf1
+        let q = await quoteKaminoFee(omitNf1, quotedOutputCount)
         if (!isVaultActive()) return
-        relayerFeeAmount = BigInt(fq.relayerFee || '0')
-        relayerFeeRecipient = fq.feeRecipient ?? null
+        relayerFeeAmount = q.fee
+        relayerFeeRecipient = q.feeRecipient
+        needsFeeAtaSetup = q.needsFeeAtaSetup
+
+        if (!plan.feeOnOutput) {
+          for (let pass = 0; pass < 4; pass++) {
+            const requiredWithFee = amountIn + relayerFeeAmount
+            if (totalIn < requiredWithFee) {
+              const expanded = selectInputNotesForMint(workingKaminoNotes, requiredWithFee, {
+                economyMode,
+                stableLaneCounts,
+              })
+              if (!expanded) {
+                setKaminoFeePreview({
+                  key: `${kaminoAction}|${amountIn.toString()}|${escrowShard}|${relayUrl}|${gatewayAuthEpoch}|${economyMode}`,
+                  relayerFee: relayerFeeAmount,
+                  feeMint: inMintStr,
+                  feeDecimals: 6,
+                  feeOnOutput: false,
+                  feeRecipient: relayerFeeRecipient,
+                  billingMode: 'self_paying',
+                  reason: 'Updated submit-time gateway fee; reduce amount or click Max.',
+                })
+                throw new Error(
+                  `Insufficient shielded ${inSym} for amount + gateway fee (${formatUnits(relayerFeeAmount, 6)} ${inSym})`,
+                )
+              }
+              inputNotes = expanded
+              totalIn = inputNotes.reduce((s, n) => s + n.amount, 0n)
+            }
+            const nextOmitNf1 = inputNotes.length === 1 && economyMode
+            omitNf1 = nextOmitNf1
+            const neededOutputCount = computeKaminoOutCount(totalIn, relayerFeeAmount)
+            if (nextOmitNf1 === quotedOmitNf1 && neededOutputCount <= quotedOutputCount) {
+              if (totalIn >= amountIn + relayerFeeAmount) break
+            }
+            quotedOmitNf1 = nextOmitNf1
+            quotedOutputCount = neededOutputCount
+            q = await quoteKaminoFee(omitNf1, quotedOutputCount)
+            if (!isVaultActive()) return
+            relayerFeeAmount = q.fee
+            relayerFeeRecipient = q.feeRecipient
+            needsFeeAtaSetup = q.needsFeeAtaSetup
+          }
+        }
+
         if (relayerFeeAmount > 0n) {
           const matchedFeeOwner = allowedFeeOwners.find(
             (owner) =>
@@ -7286,22 +7595,11 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
               'Gateway returned an unexpected fee recipient that does not match the active gateway fee owner ATA.',
             )
           }
-          if (fq.needsFeeAtaSetup) {
+          if (needsFeeAtaSetup) {
             if (!relaySetupAtas.some((a) => a.owner === matchedFeeOwner && a.mint === feeMint)) {
               relaySetupAtas.push({ owner: matchedFeeOwner, mint: feeMint, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID })
             }
           }
-        }
-        if (!plan.feeOnOutput && totalIn < amountIn + relayerFeeAmount) {
-          const expanded = selectInputNotesForMint(workingKaminoNotes, amountIn + relayerFeeAmount, { economyMode })
-          if (!expanded) {
-            throw new Error(
-              `Insufficient shielded ${inSym} for amount + gateway fee (${formatUnits(relayerFeeAmount, 6)} ${inSym})`,
-            )
-          }
-          inputNotes = expanded
-          totalIn = inputNotes.reduce((s, n) => s + n.amount, 0n)
-          omitNf1 = inputNotes.length === 1 && economyMode
         }
       }
 
@@ -7310,11 +7608,66 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       const inFee = effectiveFeeOnOutput ? 0n : relayerFeeAmount
       const changeAmt = totalIn - amountIn - inFee
       if (changeAmt < 0n) {
+        if (useRelayer && inFee > 0n) {
+          setKaminoFeePreview({
+            key: `${kaminoAction}|${amountIn.toString()}|${escrowShard}|${relayUrl}|${gatewayAuthEpoch}|${economyMode}`,
+            relayerFee: inFee,
+            feeMint: inMintStr,
+            feeDecimals: 6,
+            feeOnOutput: false,
+            feeRecipient: relayerFeeRecipient,
+            billingMode: 'self_paying',
+            reason: 'Updated submit-time gateway fee; reduce amount or click Max.',
+          })
+        }
         throw new Error(`Insufficient shielded ${inSym} balance for input + gateway fee`)
       }
 
-      const expectedOutBig = BigInt(liveQuote.expectedOut)
       const grossMinOut = (expectedOutBig * 9_850n) / 10_000n
+      if (grossMinOut <= 0n) {
+        throw new Error('Expected Kamino output after slippage is too small to settle.')
+      }
+      if (useRelayer && relayerFeeAmount > 0n) {
+        const feeDenom = effectiveFeeOnOutput ? grossMinOut : amountIn
+        const feeSym = effectiveFeeOnOutput ? outSym : inSym
+        // Hard 15% ceiling blocks extreme custom-gateway DeFi drains even after confirmation.
+        if (relayerFeeAmount * 100n > feeDenom * 15n) {
+          throw new Error(
+            `Gateway fee (${formatUnits(relayerFeeAmount, 6)} ${feeSym}) exceeds 15% of this position; use a larger amount or switch to Direct Self-Pay.`,
+          )
+        }
+        // Fail-closed preview verification: never silently pay an unpreviewed or jumped gateway fee.
+        const feePreviewKey = `${kaminoAction}|${amountIn.toString()}|${escrowShard}|${relayUrl}|${gatewayAuthEpoch}|${economyMode}`
+        const matchingPreview =
+          kaminoFeePreview &&
+          kaminoFeePreview.key === feePreviewKey &&
+          kaminoFeePreview.feeOnOutput === effectiveFeeOnOutput
+            ? kaminoFeePreview
+            : null
+        const previewMismatch =
+          !matchingPreview ||
+          (matchingPreview.feeRecipient &&
+            relayerFeeRecipient &&
+            matchingPreview.feeRecipient !== relayerFeeRecipient) ||
+          relayerFeeAmount > computeMaxAllowedRelayerFee(matchingPreview.relayerFee, 6)
+        if (previewMismatch) {
+          setKaminoFeePreview({
+            key: feePreviewKey,
+            relayerFee: relayerFeeAmount,
+            feeMint: effectiveFeeOnOutput ? outMintStr : inMintStr,
+            feeDecimals: 6,
+            feeOnOutput: effectiveFeeOnOutput,
+            feeRecipient: relayerFeeRecipient,
+            billingMode: 'self_paying',
+            reason: 'Updated submit-time gateway fee; review and re-submit.',
+          })
+          throw new Error(
+            matchingPreview
+              ? `Gateway fee changed from ${formatUnits(matchingPreview.relayerFee, 6)} to ${formatUnits(relayerFeeAmount, 6)} ${feeSym}. Review the updated minimum output and click submit again to confirm.`
+              : `Gateway fee preview was unavailable (${formatUnits(relayerFeeAmount, 6)} ${feeSym}). Review the updated fee and minimum output, then click submit again to confirm.`,
+          )
+        }
+      }
       const minOut = effectiveFeeOnOutput ? grossMinOut - relayerFeeAmount : grossMinOut
       if (minOut <= 0n) {
         throw new Error('Expected Kamino output after slippage is too small to cover the gateway fee; use a larger amount.')
@@ -7554,23 +7907,24 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
           )
           setupCu += 30_000
         }
-        for (const pre of plan.preInstructions) {
-          otherPreIxs.push({
-            programId: pre.programId,
-            accounts: pre.accounts,
-            data: fromBase64(pre.data),
-          })
-          setupCu += 40_000
-        }
+        // Keep Kamino `refreshReserve` inside `mainIxs` so it ALWAYS runs atomically in the exact
+        // same transaction & slot as `ExecViaEscrow` (never split into an earlier setup transaction).
+        const atomicPreIxs: AudrenInstruction[] = plan.preInstructions.map((pre) => ({
+          programId: pre.programId,
+          accounts: pre.accounts,
+          data: fromBase64(pre.data),
+        }))
+        const atomicPreCu = atomicPreIxs.length * 40_000
+        const mainDefiCu = Math.min(1_400_000, defiCuLimit + atomicPreCu)
         setStatusMsg('Waiting for wallet approval…')
         const sent = await signAndBroadcastDirect({
-          mainIxs: [ix],
+          mainIxs: [...atomicPreIxs, ix],
           openPagePreIxs,
           otherPreIxs,
           otherPreCuLimit: setupCu,
-          mainOnlyCuLimit: defiCuLimit,
-          baseCuLimit: Math.min(1_400_000, defiCuLimit + setupCu),
-          combinedCuLimit: Math.min(1_400_000, defiCuLimit + setupCu + openPagePreIxs.length * CU_LIMIT_OPEN_PAGE),
+          mainOnlyCuLimit: mainDefiCu,
+          baseCuLimit: Math.min(1_400_000, mainDefiCu + setupCu),
+          combinedCuLimit: Math.min(1_400_000, mainDefiCu + setupCu + openPagePreIxs.length * CU_LIMIT_OPEN_PAGE),
           lookupTables: getPool0LookupTable('mainnet'),
           expectedSession: startSession,
           targetCluster: 'mainnet',
@@ -7601,6 +7955,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         pending: defiPending,
         gatewayHost: useRelayer ? gwHost : undefined,
         walletAddress: connectedAddrRef.current,
+        walletLabel: connected?.name ?? 'connected wallet',
         escrowShard,
         venueLabel: plan.protocolLabel,
         summary: defiPending
@@ -7610,13 +7965,31 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       setKaminoAmount('')
       setKaminoQuote(null)
       setKaminoFeePreview(null)
-      setKaminoEscrowShard((prev) => (prev + 1) % NUM_ESCROW_SHARDS)
+      kaminoAtaProbeCacheRef.current = {}
+      setKaminoEscrowShard(pickRandomEscrowShard(NUM_ESCROW_SHARDS))
       setStatusMsg(defiPending ? 'Kamino DeFi pending confirmation. Syncing…' : 'Confirmed. Syncing CompactWalletStore…')
       await syncVault(keys, 'mainnet', store, walletScope)
       if (!isVaultActive()) return
       await refreshPoolAndBalances('mainnet', connectedAddrRef.current)
     } catch (err) {
       if (useRelayer || broadcastStarted ? isVaultActive() : isSessionActive()) {
+        if (err instanceof AudrenRelayError && err.code === 'BROADCAST_AMBIGUOUS' && err.signature) {
+          setLastReceipt({
+            kind: 'Kamino DeFi (Tag 6)',
+            category: 'defi',
+            signature: err.signature,
+            cluster: 'mainnet',
+            relayed: true,
+            pending: true,
+            walletAddress: connectedAddrRef.current,
+            walletLabel: connected?.name ?? 'connected wallet',
+            summary:
+              'Relayer Kamino DeFi broadcast outcome is pending confirmation on Solana. Check Solscan and click Sync RPC before retrying.',
+          })
+          setStatusMsg('Relayed Kamino DeFi is pending confirmation. Syncing CompactWalletStore…')
+          void syncVault(keys, 'mainnet', store, walletScope).catch(() => {})
+          return
+        }
         setErrorMsg(formatUserActionError(err))
       }
     } finally {
@@ -8374,6 +8747,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
             onLensChange={setPerspectiveLens}
             cluster={cluster}
             walletAddress={connectedAddress}
+            walletLabel={connected?.name ?? 'connected wallet'}
             audrenAddress={keys.address}
             gatewayHost={(() => {
               try {
@@ -8383,6 +8757,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
               }
             })()}
             useRelayer={useRelayer}
+            activeLanes={poolInfo?.activeLanes ?? 4}
             shieldedAssetCount={totalShieldedByMint.length}
             unspentNoteCount={unspentNotes.length}
             poolTotalNotes={poolInfo?.totalNotes ?? '0'}
@@ -9400,7 +9775,15 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                         }
                         onClick={() => {
                           if (needsBatchConsolidation) {
-                            const reqAmt = parseUnits(swapAmount, activeMintDecimals) ?? 0n
+                            const swapInputFee =
+                              useRelayer &&
+                              !swapFeeOnOutput &&
+                              swapFeePreview &&
+                              swapFeePreview.quoteKey === currentSwapQuoteKey &&
+                              !swapFeePreview.feeOnOutput
+                                ? swapFeePreview.relayerFee
+                                : 0n
+                            const reqAmt = (parseUnits(swapAmount, activeMintDecimals) ?? 0n) + swapInputFee
                             void handleAutoConsolidateAndRun({
                               mintStr: activeMintStr,
                               targetAmount: reqAmt,
@@ -9640,19 +10023,12 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                           <button
                             type="button"
                             className="lv-inline-link mono"
-                            onClick={() => {
-                              const inputFee =
-                                useRelayer &&
-                                kaminoFeePreview &&
-                                !kaminoFeePreview.feeOnOutput &&
-                                kaminoFeePreview.relayerFee > 0n &&
-                                kaminoMaxPair > kaminoFeePreview.relayerFee
-                                  ? kaminoFeePreview.relayerFee
-                                  : 0n
-                              setKaminoAmount(formatUnits(kaminoMaxPair - inputFee, 6))
-                            }}
+                            disabled={quotingMaxKamino}
+                            onClick={() => void handleClickMaxKamino()}
                           >
-                            Max ({formatUnits(kaminoMaxPair, 6)} {getTokenMeta(kaminoInMint).symbol})
+                            {quotingMaxKamino
+                              ? 'Quoting max…'
+                              : `Max (${formatUnits(kaminoNotes.length > 2 ? kaminoTotal : kaminoMaxPair, 6)} ${getTokenMeta(kaminoInMint).symbol})`}
                           </button>
                         )}
                       </div>
@@ -9676,37 +10052,53 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                         </span>
                         {kaminoQuoteLoading && <Loader2 size={13} className="spin" />}
                       </div>
-                      {kaminoQuote ? (
-                        <>
-                          <div className="lv-quote-pair">
-                            <div>
-                              <span>Estimated shielded output</span>
-                              <span className="lv-quote-val is-pine mono">
-                                {kaminoAmount.trim()
-                                  ? `${formatUnits(BigInt(kaminoQuote.expectedOut), 6)} ${kaminoQuote.outSymbol}`
-                                  : `1 ${kaminoQuote.inSymbol} ≈ ${kaminoQuote.rate.toFixed(6)} ${kaminoQuote.outSymbol}`}
-                              </span>
+                      {kaminoQuote && kaminoQuoteMatches ? (() => {
+                        const expectedBig = parseBigIntSafe(kaminoQuote.expectedOut) ?? 0n
+                        const grossMin = (expectedBig * 9_850n) / 10_000n
+                        const outFee =
+                          useRelayer &&
+                          activeKaminoFeePreview &&
+                          activeKaminoFeePreview.feeOnOutput &&
+                          activeKaminoFeePreview.relayerFee > 0n
+                            ? activeKaminoFeePreview.relayerFee
+                            : 0n
+                        const netMin = grossMin > outFee ? grossMin - outFee : 0n
+                        return (
+                          <>
+                            <div className="lv-quote-pair">
+                              <div>
+                                <span>Estimated shielded output</span>
+                                <span className="lv-quote-val is-pine mono">
+                                  {kaminoAmount.trim()
+                                    ? `${formatUnits(expectedBig, 6)} ${kaminoQuote.outSymbol}`
+                                    : `1 ${kaminoQuote.inSymbol} ≈ ${kaminoQuote.rate.toFixed(6)} ${kaminoQuote.outSymbol}`}
+                                </span>
+                              </div>
+                              <div>
+                                <span>
+                                  {outFee > 0n
+                                    ? 'Minimum net guaranteed (after 1.50% & fee)'
+                                    : 'Minimum guaranteed (1.50% floor)'}
+                                </span>
+                                <span className="lv-quote-val mono">
+                                  {kaminoAmount.trim()
+                                    ? `${formatUnits(netMin, 6)} ${kaminoQuote.outSymbol}`
+                                    : `${formatUnits(grossMin, 6)} ${kaminoQuote.outSymbol} / 1`}
+                                </span>
+                              </div>
                             </div>
-                            <div>
-                              <span>Minimum guaranteed (1.50% floor)</span>
-                              <span className="lv-quote-val mono">
-                                {kaminoAmount.trim()
-                                  ? `${formatUnits((BigInt(kaminoQuote.expectedOut) * 9_850n) / 10_000n, 6)} ${kaminoQuote.outSymbol}`
-                                  : `${formatUnits((BigInt(kaminoQuote.expectedOut) * 9_850n) / 10_000n, 6)} ${kaminoQuote.outSymbol} / 1`}
-                              </span>
-                            </div>
-                          </div>
-                          {useRelayer && kaminoAmount.trim() && (
-                            <p className="lv-quote-loading mono">
-                              {kaminoFeePreview
-                                ? kaminoFeePreview.relayerFee > 0n
-                                  ? `Gateway fee (${kaminoFeePreview.feeOnOutput ? 'EXEC_FLAG_FEE_ON_OUTPUT from USDC' : 'from input USDC'}): ${formatUnits(kaminoFeePreview.relayerFee, 6)} USDC`
-                                  : 'Gateway fee: 0 (sponsored micro-tx)'
-                                : 'Gateway fee quoted automatically on submit.'}
-                            </p>
-                          )}
-                        </>
-                      ) : (
+                            {useRelayer && kaminoAmount.trim() && (
+                              <p className="lv-quote-loading mono">
+                                {activeKaminoFeePreview
+                                  ? activeKaminoFeePreview.relayerFee > 0n
+                                    ? `Gateway fee (${activeKaminoFeePreview.feeOnOutput ? 'EXEC_FLAG_FEE_ON_OUTPUT from USDC' : 'from input USDC'}): ${formatUnits(activeKaminoFeePreview.relayerFee, 6)} USDC`
+                                    : 'Gateway fee: 0 (sponsored micro-tx)'
+                                  : 'Gateway fee quoted automatically on submit.'}
+                              </p>
+                            )}
+                          </>
+                        )
+                      })() : (
                         <p className="lv-quote-loading">
                           {kaminoQuoteError ?? (cluster !== 'mainnet' ? 'Switch to Mainnet for live Kamino rates.' : 'Loading live on-chain Kamino rate…')}
                         </p>
@@ -9722,7 +10114,16 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                         <button
                           type="button"
                           className="lv-mini-btn"
-                          onClick={() => setTab(kaminoInMint === USDC_MAINNET_MINT ? 'deposit' : 'defi')}
+                          onClick={() => {
+                            if (kaminoInMint === USDC_MAINNET_MINT) {
+                              setTab('deposit')
+                            } else {
+                              setKaminoAction(kaminoAction === 'klend_redeem' ? 'klend_supply' : 'kvault_deposit')
+                              setKaminoAmount('')
+                              setKaminoFeePreview(null)
+                              setErrorMsg(null)
+                            }
+                          }}
                         >
                           {kaminoInMint === USDC_MAINNET_MINT ? 'Shield USDC' : 'Supply first'}
                         </button>
@@ -9753,8 +10154,8 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                         if (needsKaminoBatchConsolidation) {
                           const reqAmt =
                             (parseUnits(kaminoAmount, 6) ?? 0n) +
-                            (useRelayer && kaminoFeePreview && !kaminoFeePreview.feeOnOutput
-                              ? kaminoFeePreview.relayerFee
+                            (useRelayer && activeKaminoFeePreview && !activeKaminoFeePreview.feeOnOutput
+                              ? activeKaminoFeePreview.relayerFee
                               : 0n)
                           void handleAutoConsolidateAndRun({
                             mintStr: kaminoInMint,
@@ -9841,7 +10242,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                         </div>
                       </div>
                       <p className="lv-quote-loading">
-                        For stateful Solana protocols that require a persistent public position PDA (borrowing, perp margin, CLMM ranges), fund <span>B<sub>{sessionIndex}</sub></span> via relayed Withdraw with zero on-chain signer link to your Phantom wallet, then sweep back cleanly when closed.
+                        For stateful Solana protocols that require a persistent public position PDA (borrowing, perp margin, CLMM ranges), fund <span>B<sub>{sessionIndex}</sub></span> via relayed Withdraw with zero on-chain signer link to {connected?.name ? `your ${connected.name} wallet` : 'your connected wallet'}, then sweep back cleanly when closed.
                       </p>
                       <div className="lv-addr-row">
                         <code className="mono">{defiSession.pubkeyBase58}</code>

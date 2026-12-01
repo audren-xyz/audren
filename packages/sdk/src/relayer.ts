@@ -193,7 +193,7 @@ export interface RelaySwapQuoteRequest {
 }
 
 export interface RelaySwapInstructionsRequest {
-  provider: RelayAggregatorId;
+  provider: RelayAggregatorId | (string & {});
   quoteResponse: unknown;
   inputMint: string;
   outputMint: string;
@@ -266,7 +266,7 @@ export interface RelaySubmitRequest {
   computeUnitLimit?: number;
   priorityFeeLamports?: string;
   vaultOutAta?: string;
-  provider?: RelayAggregatorId;
+  provider?: RelayAggregatorId | (string & {});
   /** Optional forward-compatible Layer 2 Proof-of-Innocence attestation payload. */
   innocenceProof?: RelayInnocenceProof;
 }
@@ -367,7 +367,30 @@ export class AudrenRelayClient {
     baseUrl: string = AUDREN_DEFAULT_RELAY_URL,
     options?: AudrenRelayClientOptions,
   ) {
-    this.baseUrl = baseUrl.replace(/\/+$/, '');
+    const trimmed = typeof baseUrl === 'string' ? baseUrl.trim() : '';
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new RangeError(`AudrenRelayClient baseUrl is not a valid URL: ${String(baseUrl)}`);
+    }
+    const isHttps = parsed.protocol === 'https:';
+    const isLoopbackHttp =
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === 'localhost' ||
+        parsed.hostname === '127.0.0.1' ||
+        parsed.hostname === '[::1]');
+    if (!isHttps && !isLoopbackHttp) {
+      throw new RangeError(
+        'AudrenRelayClient baseUrl must use https:// (or http://localhost for local dev)',
+      );
+    }
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+      throw new RangeError(
+        'AudrenRelayClient baseUrl must not include credentials, query parameters, or hash',
+      );
+    }
+    this.baseUrl = `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
     this.timeoutMs = options?.timeoutMs ?? AUDREN_DEFAULT_RELAY_TIMEOUT_MS;
     this.#customFetch = options?.fetch;
 
@@ -624,7 +647,13 @@ export class AudrenRelayClient {
 
   async submitRelayedInstruction(params: RelaySubmitRequest): Promise<RelaySubmitResponse> {
     const hasBatch = Array.isArray(params.instructions) && params.instructions.length > 0;
+    const hasAnySingle = Boolean(params.instructionDataB64 !== undefined || params.accounts !== undefined);
     const hasSingle = Boolean(params.instructionDataB64 && params.accounts);
+    if (hasBatch && hasAnySingle) {
+      throw new Error(
+        'RelaySubmitRequest cannot combine batch `instructions` with single `instructionDataB64`/`accounts`',
+      );
+    }
     if (!hasBatch && !hasSingle) {
       throw new Error('RelaySubmitRequest requires either (instructionDataB64, accounts) or non-empty instructions');
     }

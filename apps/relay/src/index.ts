@@ -1,4 +1,4 @@
-import { parseToken2022TransferFeeConfig } from '@audren-xyz/sdk'
+import { discoverIntermediateEscrowAtas, parseToken2022TransferFeeConfig } from '@audren-xyz/sdk'
 import { ed25519 } from '@noble/curves/ed25519.js'
 import { sha256 } from '@noble/hashes/sha2.js'
 import {
@@ -123,7 +123,7 @@ import type {
 
 export { RelayGuard }
 
-export const RELAY_VERSION = '1.3.0'
+export const RELAY_VERSION = '1.5.0'
 export const DEFAULT_EXEC_ROUTER_CU_HEADROOM = 350_000
 export const CU_LIMIT_EXEC_TOKEN_2022_EXTRA = 25_000
 export const CU_LIMIT_SETUP_ATA_CLASSIC = 30_000
@@ -197,10 +197,18 @@ export function computeAudrenInstructionCuLimit(
   const hasToken2022Leg = Boolean(
     entry.execMeta &&
       (entry.execMeta.tokenProgIn === TOKEN_2022_PROGRAM_ID_STR ||
-        entry.execMeta.tokenProgOut === TOKEN_2022_PROGRAM_ID_STR),
+        entry.execMeta.tokenProgOut === TOKEN_2022_PROGRAM_ID_STR ||
+        entry.execMeta.hasTrailingHookAccounts),
   )
+  const v15Extra = entry.execMeta
+    ? (entry.execMeta.nativeSolIn ? 15_000 : 0) +
+      (entry.execMeta.nativeSolOut ? 15_000 : 0) +
+      (entry.execMeta.refundLeftover ? 25_000 : 0)
+    : 0
   const execBase =
-    CU_LIMIT_EXEC_VIA_ESCROW_BASE + (hasToken2022Leg ? CU_LIMIT_EXEC_TOKEN_2022_EXTRA : 0)
+    CU_LIMIT_EXEC_VIA_ESCROW_BASE +
+    (hasToken2022Leg ? CU_LIMIT_EXEC_TOKEN_2022_EXTRA : 0) +
+    v15Extra
   return {
     defaultCu: execBase + DEFAULT_EXEC_ROUTER_CU_HEADROOM,
     minFloorCu: execBase,
@@ -862,6 +870,11 @@ async function handleInfo(request: Request, env: Env): Promise<Response> {
         selfPaying: true,
         nativeRelayerFee: true,
         supportsFeeOnOutput: true,
+        supportsRefundLeftover: true,
+        supportsZeroOutput: true,
+        supportsNativeSolIn: true,
+        supportsNativeSolOut: true,
+        supportsSeparateHookAccounts: true,
         supportsPreInstructions: true,
         microSwapSubsidy: cfg.allowMicroSwapSubsidy,
       },
@@ -991,9 +1004,10 @@ async function handleFeeQuote(request: Request, env: Env): Promise<Response> {
   const omitNf1 = rawOmitNf1 === 'true' || rawOmitNf1 === '1'
   const rawOutputs = u.searchParams.get('outputCount')?.trim() ?? null
   const hasChange = u.searchParams.get('hasChange') === 'true'
+  const maxOutputs = op === 'exec_escrow' ? 4 : 3
   const outputCount =
     rawOutputs && rawOutputs.length <= 4 && /^\d+$/.test(rawOutputs)
-      ? Math.min(3, Math.max(0, Number(rawOutputs)))
+      ? Math.min(maxOutputs, Math.max(0, Number(rawOutputs)))
       : op === 'transfer'
         ? 3
         : op === 'exec_escrow'
@@ -1004,19 +1018,19 @@ async function handleFeeQuote(request: Request, env: Env): Promise<Response> {
             ? 1
             : 0
   const rawMissingAtas = (u.searchParams.get('missingAtaCount') ?? '0').trim()
-  const missingAtaCount =
+  let missingAtaCount =
     rawMissingAtas.length <= 4 && /^\d+$/.test(rawMissingAtas)
-      ? Math.min(6, Math.max(0, Number(rawMissingAtas)))
+      ? Math.min(7, Math.max(0, Number(rawMissingAtas)))
       : 0
   const rawExtraAtaMints = u.searchParams.get('extraAtaMints')
   const extraAtaMints: string[] = []
   if (rawExtraAtaMints !== null && rawExtraAtaMints.trim() !== '') {
     const parts = rawExtraAtaMints.split(',').map((s) => s.trim())
-    if (parts.length > 6) {
+    if (parts.length > 7) {
       return json(
         request,
         cfg.corsOrigins,
-        { error: 'extraAtaMints cannot contain more than 6 mint pubkeys' },
+        { error: 'extraAtaMints cannot contain more than 7 mint pubkeys' },
         400,
       )
     }
@@ -1032,9 +1046,11 @@ async function handleFeeQuote(request: Request, env: Env): Promise<Response> {
       extraAtaMints.push(part)
     }
   }
-  // Private transfers (`op === 'transfer'`) forbid `setupAtas` in the firewall, so ignore any
-  // caller-supplied `extraAtaMints` to prevent unauthenticated RPC mint-meta amplification.
-  if (op === 'transfer' && extraAtaMints.length > 0) {
+  // Private transfers (`op === 'transfer'`) and native-SOL WSOL unwrap withdrawals forbid `setupAtas`
+  // in the firewall, so ignore any caller-supplied `missingAtaCount` / `extraAtaMints` to prevent
+  // unauthenticated RPC mint-meta amplification and misquoted ATA rent.
+  if (op === 'transfer' || (op === 'withdraw' && unwrapWsol)) {
+    missingAtaCount = 0
     extraAtaMints.length = 0
   }
 
@@ -1472,9 +1488,15 @@ async function handleSwapQuote(request: Request, env: Env): Promise<Response> {
         400,
       )
     }
-    const prices =
+    const swapPriceMints =
       cluster === 'mainnet'
-        ? await fetchMintPricesUsd(env, [WSOL_MINT_STR, inputMint, outputMint])
+        ? cfg.selfPayFeeMints.has(outputMint) && outputMint !== WSOL_MINT_STR
+          ? [WSOL_MINT_STR, outputMint]
+          : [WSOL_MINT_STR]
+        : []
+    const prices =
+      swapPriceMints.length > 0
+        ? await fetchMintPricesUsd(env, swapPriceMints)
         : ({} as Record<string, number>)
 
     // Account for Token-2022 TransferFeeConfig on the vault_in_ata -> escrow_in_ata transfer
@@ -1927,6 +1949,38 @@ async function handleSwapInstructions(request: Request, env: Env): Promise<Respo
       })
     }
 
+    // Discover any intermediate-hop escrow ATAs referenced by multi-hop routes (e.g. USDC -> WSOL -> JLP)
+    // and check on-chain initialization so callers receive complete `missingAtas` in one round-trip.
+    const discoveredIntermediate = discoverIntermediateEscrowAtas({
+      escrowPubkey,
+      inputMint,
+      outputMint,
+      swapInstruction: built.swapInstruction,
+      quoteResponse: body.quoteResponse,
+    })
+    if (discoveredIntermediate.length > 0) {
+      const existingAtas = new Set(missingAtas.map((m) => m.ata))
+      const candidates = discoveredIntermediate.filter((d) => !existingAtas.has(d.ata))
+      if (candidates.length > 0) {
+        const interInfos = await fetchMultipleAccounts(
+          rpcUrl,
+          candidates.map((c) => c.ata),
+          { dataSlice: { offset: 0, length: 0 } },
+        )
+        candidates.forEach((cand, idx) => {
+          if (!isInitializedAta(interInfos[idx], cand.tokenProgram)) {
+            missingAtas.push({
+              label: `intermediateEscrow_${idx}`,
+              ata: cand.ata,
+              owner: cand.owner,
+              mint: cand.mint,
+              tokenProgram: cand.tokenProgram,
+            })
+          }
+        })
+      }
+    }
+
     const hasToken2022Leg =
       inMeta.tokenProgram === TOKEN_2022_PROGRAM_ID_STR ||
       outMeta.tokenProgram === TOKEN_2022_PROGRAM_ID_STR
@@ -2080,10 +2134,16 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
   const hasUntrustedCpiTarget =
     (verdict.execMeta !== null &&
       (!cfg.auditedSwapRouterPrograms.has(verdict.execMeta.targetProgramId) ||
+        verdict.execMeta.hasTrailingHookAccounts ||
         (verdict.execMeta.tokenProgIn === TOKEN_2022_PROGRAM_ID_STR &&
           !cfg.selfPayFeeMints.has(verdict.execMeta.mintIn)) ||
         (verdict.execMeta.tokenProgOut === TOKEN_2022_PROGRAM_ID_STR &&
           !cfg.selfPayFeeMints.has(verdict.execMeta.mintOut)))) ||
+    verdict.setupAtas.some(
+      (s) =>
+        bytesEqual(s.tokenProgram, TOKEN_2022_PROGRAM_ID) &&
+        !cfg.selfPayFeeMints.has(base58Encode(s.mint)),
+    ) ||
     Boolean(verdict.transactMeta?.hasTrailingHookAccounts)
   const maxPriorityFeeLamports = hasUntrustedCpiTarget
     ? MAX_UNAUDITED_ROUTER_PRIORITY_FEE_LAMPORTS
@@ -3249,16 +3309,20 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       )
     }
 
-    // Unconditionally block sponsored (`!isSelfPaying`) withdrawals from funding user-owned
-    // `isWithdrawRecipientAta` setupAtas on ANY mint (preventing direct SOL extraction via
-    // CloseAccount). Zero-SOL WSOL withdrawals already use `WITHDRAW_FLAG_UNWRAP_WSOL`.
+    // Unconditionally block sponsored (`!isSelfPaying`) transactions from funding user-owned
+    // `withdraw_recipient` ATAs, arbitrary `intermediate_escrow` ATAs, or `relayer_fee` ATAs on ANY
+    // mint (preventing direct SOL extraction via CloseAccount or uncompensated ATA rent griefing).
     // Check post-filter `activeSetupAtas` so an ATA proven already initialized on-chain is not
     // falsely rejected after stripping.
-    const hasActiveWithdrawRecipientAta =
-      verdict.hasWithdrawRecipientAta &&
-      verdict.transactMeta !== null &&
-      activeSetupAtas.some((s) => base58Encode(s.ata) === verdict.transactMeta!.recipientAccount)
-    if (hasActiveWithdrawRecipientAta && !isSelfPaying) {
+    const blockedSponsoredSetupAta = !isSelfPaying
+      ? activeSetupAtas.find(
+          (s) =>
+            s.role === 'withdraw_recipient' ||
+            s.role === 'intermediate_escrow' ||
+            s.role === 'relayer_fee',
+        ) ?? null
+      : null
+    if (blockedSponsoredSetupAta) {
       await guard.release({
         ipHash,
         cluster,
@@ -3267,12 +3331,17 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
         recordFailure: true,
       })
       lockHeld = false
+      const roleMsg =
+        blockedSponsoredSetupAta.role === 'withdraw_recipient'
+          ? 'Withdraw recipient ATA setup cannot be funded by the relay without full self-pay fee coverage.'
+          : blockedSponsoredSetupAta.role === 'intermediate_escrow'
+            ? 'Intermediate-hop escrow ATA setup cannot be funded by the relay without full self-pay fee coverage.'
+            : 'Relayer fee ATA setup cannot be funded by the relay without full self-pay fee coverage.'
       return json(
         request,
         cfg.corsOrigins,
         {
-          error:
-            'Withdraw recipient ATA setup cannot be funded by the relay without full self-pay fee coverage.',
+          error: roleMsg,
           code: 'FEE_REQUIRED',
           simulatedCostLamports: simulatedCostLamports.toString(),
           feeEquivalentLamports: feeEquivalentLamports.toString(),
@@ -3529,7 +3598,8 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
           .catch(() => {})
       } else {
         // Transaction was broadcast and confirmation timed out transiently — persist it in
-        // `pending_broadcasts` so the cron reconciles actual confirmed vs reverted vs expired outcome.
+        // `pending_broadcasts` so the cron reconciles actual confirmed vs reverted vs expired
+        // outcome, and return HTTP 202 with `signature` so the client can track finality directly.
         if (typeof guard.recordPendingBroadcast === 'function') {
           await guard
             .recordPendingBroadcast({
@@ -3548,6 +3618,34 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
             })
             .catch(() => {})
         }
+        lockHeld = false
+        reservationId = undefined
+        return json(
+          request,
+          cfg.corsOrigins,
+          {
+            ok: true,
+            status: 'sent_unconfirmed',
+            cluster,
+            opKind: verdict.opKind,
+            instructionCount: verdict.audrenInstructions.length,
+            billingMode: isSelfPaying ? 'self_paying' : 'sponsored',
+            txVersion: txAttempt.signed.version,
+            txWireBytes: txAttempt.signed.wireLen,
+            accountCount: txAttempt.signed.accountCount,
+            relayerPubkey: relayer.pubkeyB58,
+            priorityFeeLamports: cappedPriority.toString(),
+            computeUnitLimit: txAttempt.cuLimit,
+            openedPagesCount: activeOpenPageIxs.length,
+            simulatedUnitsConsumed: sim.unitsConsumed,
+            simulatedCostLamports: simulatedCostLamports.toString(),
+            netSponsoredLamports: netSponsoredLamports.toString(),
+            signature: sentSig,
+            solscanUrl: solscanTxUrl(sentSig, cluster),
+            explorerUrl: explorerTxUrl(sentSig, cluster),
+          },
+          202,
+        )
       }
       lockHeld = false
       reservationId = undefined

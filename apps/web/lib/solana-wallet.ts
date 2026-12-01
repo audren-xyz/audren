@@ -696,8 +696,9 @@ export async function signCompiledTransactionsWithWallet(
       )
     }
     if (
-      pubkeyBytes.byteLength === 32 &&
-      !ed25519.verify(actual.signatures[0]!, actual.messageBytes, pubkeyBytes)
+      pubkeyBytes.byteLength !== 32 ||
+      !actual.signatures[0] ||
+      !ed25519.verify(actual.signatures[0], actual.messageBytes, pubkeyBytes)
     ) {
       throw new Error(
         `Wallet signature #${i + 1} failed Ed25519 verification against the connected fee payer`,

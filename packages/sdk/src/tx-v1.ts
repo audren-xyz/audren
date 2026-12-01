@@ -221,8 +221,14 @@ export function compileV1Message(params: {
     configMask |= CONFIG_MASK_PRIORITY_FEE;
     configValues.push(u64le(config.priorityFeeLamports));
   }
-  if (!Number.isInteger(config.computeUnitLimit) || config.computeUnitLimit < 0 || config.computeUnitLimit > 0xffff_ffff) {
-    throw new RangeError(`Invalid computeUnitLimit (must be u32): ${config.computeUnitLimit}`);
+  if (
+    !Number.isInteger(config.computeUnitLimit) ||
+    config.computeUnitLimit < 1 ||
+    config.computeUnitLimit > 1_400_000
+  ) {
+    throw new RangeError(
+      `Invalid computeUnitLimit (must be integer in 1..=1_400_000): ${config.computeUnitLimit}`,
+    );
   }
   configMask |= CONFIG_MASK_COMPUTE_UNIT_LIMIT;
   configValues.push(u32le(config.computeUnitLimit));

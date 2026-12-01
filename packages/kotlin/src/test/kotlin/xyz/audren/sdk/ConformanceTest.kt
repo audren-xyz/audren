@@ -487,5 +487,192 @@ class ConformanceTest {
         assertEquals(3uL, deterministicNoteRentFeeFfi(10_000_000uL, 0uL, 0uL, 0uL))
         assertEquals(2uL, deterministicNoteRentFeeFfi(2uL, 0uL, 0uL, 0uL))
         assertEquals(0uL, deterministicNoteRentFeeFfi(0uL, 0uL, 0uL, 0uL))
+
+        // 8. v1.5.0 Protocol-neutral exports, ctx_hash vectors, wallet planners & Token-2022 helpers
+        assertEquals("https://devnet-relay.audren.xyz", defaultDevnetRelayUrl())
+        val sub1Fvk = exportSubaccountFullViewingKey(aliceSeed, 1u)
+        assertEquals(v.getJSONObject("alice_sub1").getString("nk_hex"), bytesToHex(sub1Fvk.nk))
+        assertEquals(alice.address, encodeAudrenAddress(alice.spendPk, alice.viewPk))
+
+        val p2 = poseidonHash(listOf(ByteArray(32), ByteArray(32)))
+        assertEquals(32, p2.size)
+        assertFailsWith<AudrenFfiException> { poseidonHash(listOf(ByteArray(32))) }
+
+        val dynGeneric = prepareDynamicNoteMemo(bobVpk, hexToBytes(memoVec.getString("dyn_eph_secret_hex")))
+        assertEquals(bytesToHex(dynM.dynHead34), bytesToHex(dynGeneric.dynHead34))
+        assertEquals(bytesToHex(dynM.dynMask72), bytesToHex(dynGeneric.dynMask72))
+
+        val ctxWsol = computeTransactCtxHashFfi(
+            FfiTransactCtxHashParams(
+                programId = pid,
+                poolId = 0u,
+                vkId = 0u,
+                outLaneId = 2u,
+                outputMask = 0u,
+                assetMode = 1u,
+                unwrapWsol = true,
+                recipient = s0.pubkeyB58,
+                relayerFeeRecipient = s3.pubkeyB58,
+                publicAssetId = wsolAsset,
+                publicAmountOut = 1_000_000_000uL,
+                relayerFeeAmount = 5_000_000uL,
+                memosBytes = ByteArray(0)
+            )
+        )
+        assertEquals(
+            v.getJSONObject("ctx_hashes").getString("transact_wsol_unwrap_ctx_hash_hex"),
+            bytesToHex(ctxWsol)
+        )
+
+        val usdcAsset = hexToBytes(v.getJSONObject("asset_ids").getString("usdc_asset_id_hex"))
+        val ctxExecV15 = computeExecCtxHashFfi(
+            FfiExecCtxHashParams(
+                programId = pid,
+                poolId = 0u,
+                vkId = 0u,
+                outLaneId = 1u,
+                escrowShard = 3u,
+                changeMask = 1u,
+                feeOnOutput = true,
+                assetIn = usdcAsset,
+                amountIn = 50_000_000uL,
+                relayerFeeAmount = 2_000_000uL,
+                relayerFeeRecipient = s3.pubkeyB58,
+                assetOut = wsolAsset,
+                minAmountOut = 400_000_000uL,
+                routerProg = s0.pubkeyB58,
+                routerAccounts = listOf(FfiAccountMeta(s3.pubkeyB58, false, true)),
+                extraWritablePubkeys = emptyList(),
+                outStealthOwner = enc.stealthOwner,
+                outBlinding = enc.blinding,
+                dynMemoHead = dynM.dynHead34,
+                dynMask72 = dynM.dynMask72,
+                routerIxData = byteArrayOf(1, 2, 3, 4),
+                changeMemos = enc.memo106,
+                refundLeftover = true,
+                zeroOutput = false,
+                nativeSolIn = false,
+                nativeSolOut = true,
+                separateHookAccounts = true,
+                hookAccounts = listOf(FfiAccountMeta(s0.pubkeyB58, false, false))
+            )
+        )
+        assertEquals(32, ctxExecV15.size)
+
+        val snap = selectRootSnapshotForNotes(
+            rhRaw,
+            rhVec.getLong("pool_id").toUInt(),
+            listOf(FfiNoteCoord(laneId = 2u, leafIndex = 0uL))
+        )
+        assertEquals(1u.toUByte(), snap.ringKind)
+
+        val mintHex = memoVec.getString("mint_hex")
+        val z32 = "00".repeat(32)
+        val z14 = "00".repeat(14)
+        val nfA = "01" + "00".repeat(31)
+        val nfB = "02" + "00".repeat(31)
+        val nfC = "03" + "00".repeat(31)
+        val lane0Json = """{"finalized_subroots":[],"frontier_sub_seq":0,"frontier_leaves":["$nfA","$nfB","$nfC"],"next_memo_leaf":3,"next_nf_index":0}"""
+        val emptyLaneJson = """{"finalized_subroots":[],"frontier_sub_seq":0,"frontier_leaves":[],"next_memo_leaf":0,"next_nf_index":0}"""
+        val lanesJson = (listOf(lane0Json) + List(15) { emptyLaneJson }).joinToString(",")
+        val storeJson = """
+            {"pool_id":0,"birthday_slot":0,"lanes":[$lanesJson],"notes":[
+              {"pool_id":0,"lane_id":0,"leaf_index":0,"global_leaf_index":0,"mint":"$mintHex","amount":300,"tweak":"$z32","blinding":"$z32","stealth_owner":"$z32","commitment":"$nfA","nullifier":"$nfA","payment_id":"$z14","is_dynamic":false,"spent":false},
+              {"pool_id":0,"lane_id":0,"leaf_index":1,"global_leaf_index":1,"mint":"$mintHex","amount":200,"tweak":"$z32","blinding":"$z32","stealth_owner":"$z32","commitment":"$nfB","nullifier":"$nfB","payment_id":"$z14","is_dynamic":false,"spent":false},
+              {"pool_id":0,"lane_id":0,"leaf_index":2,"global_leaf_index":2,"mint":"$mintHex","amount":100,"tweak":"$z32","blinding":"$z32","stealth_owner":"$z32","commitment":"$nfC","nullifier":"$nfC","payment_id":"$z14","is_dynamic":false,"spent":false}
+            ]}
+        """.trimIndent()
+        val wsolMintB58 = "So11111111111111111111111111111111111111112"
+        val sel = selectInputNotesFfi(storeJson, wsolMintB58, 500uL, FfiNoteSelectionStrategy.PRIVACY_CONSOLIDATE, null)
+        assertEquals(2, sel?.size)
+        val pairs = planConsolidationPairsFfi(storeJson, wsolMintB58, 4u, null)
+        assertEquals(1, pairs.size)
+        val plan = planMultiNoteSpendFfi(storeJson, wsolMintB58, 550uL, FfiNoteSelectionStrategy.PRIVACY_CONSOLIDATE, null, 4u, 10uL)
+        assertTrue(plan is FfiSpendPlan.NeedsConsolidation)
+        assertEquals(1, (plan as FfiSpendPlan.NeedsConsolidation).mergePairs.size)
+        assertEquals(1u, plan.roundsNeeded)
+        assertEquals(600uL, plan.totalAvailable)
+
+        assertEquals(null, parseToken2022TransferHookFfi(ByteArray(82)))
+        assertFalse(inspectToken2022UnsafeSelfPayFfi(ByteArray(82)))
+        assertEquals(1000uL, computeExecRouterInputAmountFfi(1000uL, null, 0uL))
+        assertTrue(deriveExtraAccountMetaListPdaFfi(wsolMintB58, s0.pubkeyB58).address.isNotEmpty())
+
+        val depIx = buildDepositIx(
+            FfiDepositParams(
+                programId = pid,
+                depositor = s0.pubkeyB58,
+                poolId = 0u,
+                mint = wsolMintB58,
+                sourceAccount = s0.pubkeyB58,
+                vaultAta = s3.pubkeyB58,
+                tokenProg = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+                laneId = 0u,
+                subPageSeq = 0uL,
+                rootPageSeq = 0uL,
+                memoPageSeq = 0uL,
+                nextSubSeq = null,
+                nextMemoSeq = null,
+                nativeSol = true,
+                feeFromAmount = false,
+                amount = 1_000_000uL,
+                stealthOwner = enc.stealthOwner,
+                blinding = enc.blinding,
+                memo106 = enc.memo106,
+                transferHookAccounts = emptyList()
+            )
+        )
+        assertEquals(3.toByte(), depIx.data[0])
+
+        val execIx = buildExecViaEscrowIx(
+            FfiExecViaEscrowParams(
+                programId = pid,
+                payer = s0.pubkeyB58,
+                poolId = 0u,
+                vkId = 0u,
+                rootRingKind = 1u,
+                rootRingIdx = 0u,
+                outLaneId = 0u,
+                outSubSeq = 0uL,
+                outRootSeq = 0uL,
+                outMemoSeq = 0uL,
+                outNfSeq = 0uL,
+                nextSubSeq = null,
+                nextMemoSeq = null,
+                nextNfSeq = null,
+                escrowShard = 0u,
+                changeMask = 0u,
+                feeOnOutput = false,
+                inLeg = listOf(wsolMintB58, s3.pubkeyB58, s0.pubkeyB58, "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"),
+                outLeg = listOf(wsolMintB58, s3.pubkeyB58, s0.pubkeyB58, "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"),
+                relayerFeeAmount = 0uL,
+                relayerFeeRecipient = null,
+                proof192 = proved.proof192,
+                nf0 = proved.nf0,
+                nf1 = proved.nf1,
+                cm0 = proved.cm0,
+                cm1 = proved.cm1,
+                cm2 = proved.cm2,
+                amountIn = 1000uL,
+                minAmountOut = 0uL,
+                outStealthOwner = ByteArray(32),
+                outBlinding = ByteArray(32),
+                dynMemoHead = dynM.dynHead34,
+                dynMask72 = dynM.dynMask72,
+                routerProg = s0.pubkeyB58,
+                routerIxData = byteArrayOf(1),
+                routerAccounts = listOf(FfiAccountMeta(s3.pubkeyB58, false, true)),
+                extraWritablePubkeys = emptyList(),
+                changeMemos = ByteArray(0),
+                refundLeftover = false,
+                zeroOutput = true,
+                nativeSolIn = false,
+                nativeSolOut = false,
+                separateHookAccounts = false,
+                hookAccounts = emptyList()
+            )
+        )
+        assertEquals(6.toByte(), execIx.data[0])
+        assertFalse(execIx.accounts[2].isWritable)
     }
 }

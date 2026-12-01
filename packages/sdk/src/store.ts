@@ -37,6 +37,17 @@ import {
   type DecodedGlobalRootHistory,
   type RootSnapshotChoice,
 } from './layout.js';
+import { base58Decode } from './pda.js';
+import {
+  computeNoteCommitment,
+  computeSubtree256Root,
+  computeSuperRoot4Ary,
+  deriveAssetId,
+  frFromBeBytesStrict,
+  frToBeBytes,
+  poseidon4,
+} from './poseidon.js';
+import { validateGlobalRootHistory, validateRootSnapshotChoice } from './scanner.js';
 
 const MAX_SUBROOTS_PER_LANE = MAX_LEAVES_PER_LANE / BigInt(SUBTREE_LEAVES);
 const U32_MAX = 0xffff_ffff;
@@ -54,16 +65,6 @@ function laneCountsEqual(a: readonly bigint[], b: readonly bigint[]): boolean {
   }
   return true;
 }
-import {
-  computeNoteCommitment,
-  computeSubtree256Root,
-  computeSuperRoot4Ary,
-  deriveAssetId,
-  frFromBeBytesStrict,
-  frToBeBytes,
-  poseidon4,
-} from './poseidon.js';
-import { validateGlobalRootHistory, validateRootSnapshotChoice } from './scanner.js';
 
 export interface MerklePath4Ary {
   siblings: bigint[][]; // [20][3]
@@ -487,8 +488,30 @@ export class CompactWalletStore {
     this.notes = [];
   }
 
-  unspentNotes(mintHex?: string): OwnedNote[] {
-    return this.notes.filter((n) => !n.spent && (!mintHex || bytesToHex(n.mint) === mintHex));
+  /**
+   * Return unspent notes, optionally filtered by mint (accepts 64-char hex, Solana base58 pubkey,
+   * or 32-byte `Uint8Array`).
+   */
+  unspentNotes(mint?: string | Uint8Array): OwnedNote[] {
+    if (mint === undefined) {
+      return this.notes.filter((n) => !n.spent);
+    }
+    let targetHex: string;
+    if (mint instanceof Uint8Array) {
+      if (mint.byteLength !== 32) {
+        throw new RangeError(`mint must be 32 bytes, got ${mint.byteLength}`);
+      }
+      targetHex = bytesToHex(mint);
+    } else if (/^[0-9a-fA-F]{64}$/.test(mint)) {
+      targetHex = mint.toLowerCase();
+    } else {
+      const decoded = base58Decode(mint);
+      if (decoded.byteLength !== 32) {
+        throw new RangeError(`mint must be a 64-char hex string or 32-byte base58 pubkey`);
+      }
+      targetHex = bytesToHex(decoded);
+    }
+    return this.notes.filter((n) => !n.spent && bytesToHex(n.mint) === targetHex);
   }
 
   balancesByMintHex(): Map<string, bigint> {

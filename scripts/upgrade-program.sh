@@ -318,6 +318,76 @@ PY
   verify_onchain_metadata idl "$rpc_url" "$IDL_PATH"
 }
 
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  else
+    python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$path"
+  fi
+}
+
+gh_api_get() {
+  local endpoint="$1"
+  if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+    gh api "$endpoint"
+  else
+    curl -fsS "https://api.github.com/${endpoint}"
+  fi
+}
+
+require_commit_ci_green() {
+  local commit="$1"
+  if [[ "${ALLOW_UNVERIFIED_CI:-0}" == "1" ]]; then
+    echo "WARNING: ALLOW_UNVERIFIED_CI=1 bypassed GitHub Actions CI gate for ${commit}." >&2
+    return 0
+  fi
+  echo "Pre-flight: verifying all 4 required GitHub Actions CI checks passed on ${REPO_OWNER_NAME}@${commit}..."
+  local runs_json
+  runs_json="$(gh_api_get "repos/${REPO_OWNER_NAME}/commits/${commit}/check-runs?per_page=100")" || {
+    echo "Error: unable to query GitHub check-runs for ${REPO_OWNER_NAME}@${commit}. Authenticate gh CLI or wait for GitHub API availability." >&2
+    exit 1
+  }
+  printf '%s' "$runs_json" | python3 - "$commit" <<'PY'
+import json, sys
+
+data = json.load(sys.stdin)
+commit = sys.argv[1]
+required = [
+    "Zero-Drift & Docs Verification",
+    "Rust Circuits, sBPFv3, SDK, FFI & Kotlin (Android/JVM)",
+    "Swift (iOS/macOS) SDK Conformance",
+    "TypeScript SDK, Relayer & Web App Build",
+]
+by_name = {}
+for r in data.get("check_runs", []):
+    name = r.get("name", "")
+    prev = by_name.get(name)
+    if prev is None or int(r.get("id", 0)) > int(prev.get("id", 0)):
+        by_name[name] = r
+
+problems = []
+for name in required:
+    r = by_name.get(name)
+    if not r:
+        problems.append(f"  - {name}: MISSING (CI has not reported yet)")
+    elif r.get("status") != "completed" or r.get("conclusion") != "success":
+        problems.append(
+            f"  - {name}: status={r.get('status')} conclusion={r.get('conclusion')}"
+        )
+
+if problems:
+    sys.exit(
+        f"Error: refusing Mainnet deploy / immutable release tag before GitHub Actions CI is 4/4 green on {commit}:\n"
+        + "\n".join(problems)
+        + "\nWait for CI to finish green (set ALLOW_UNVERIFIED_CI=1 only for explicit emergency overrides)."
+    )
+print(f"Verified all 4 required GitHub Actions CI jobs succeeded on {commit[:12]}.")
+PY
+}
+
 resolve_verified_commit() {
   local explicit_commit="${1:-}"
   local require_clean_head="${2:-0}"
@@ -339,7 +409,7 @@ resolve_verified_commit() {
       exit 1
     fi
   fi
-  if ! curl -fsS -o /dev/null "https://api.github.com/repos/${REPO_OWNER_NAME}/commits/${commit}"; then
+  if ! gh_api_get "repos/${REPO_OWNER_NAME}/commits/${commit}" >/dev/null 2>&1; then
     echo "Error: commit ${commit} is not publicly reachable on ${REPO_URL}. Push it before Mainnet deploy/verification." >&2
     exit 1
   fi
@@ -557,7 +627,7 @@ publish_github_release() {
   # Poll OtterSec until remote attestation matches commit & local verifiable ELF hash
   local exec_hash raw_sha elf_bytes status_json poll_attempt max_polls
   exec_hash="$(solana-verify get-executable-hash "$VERIFIABLE_SO_PATH" | tail -n 1 | tr -d '[:space:]')"
-  raw_sha="$(shasum -a 256 "$VERIFIABLE_SO_PATH" | awk '{print $1}')"
+  raw_sha="$(sha256_file "$VERIFIABLE_SO_PATH")"
   elf_bytes="$(wc -c < "$VERIFIABLE_SO_PATH" | tr -d '[:space:]')"
   max_polls="${AUDREN_VERIFY_POLL_ATTEMPTS:-60}"
   for ((poll_attempt = 1; poll_attempt <= max_polls; poll_attempt++)); do
@@ -621,7 +691,7 @@ EOF
   local pk_path="$ROOT/crates/audren-circuits/params/audren_joinsplit.pk"
   local transcript_path="$ROOT/ceremony/transcript.json"
   local pk_sha
-  pk_sha="$(shasum -a 256 "$pk_path" | awk '{print $1}')"
+  pk_sha="$(sha256_file "$pk_path")"
   local pk_bytes
   pk_bytes="$(wc -c < "$pk_path" | tr -d '[:space:]')"
 
@@ -809,7 +879,7 @@ PY
 
     echo "4. Checking GitHub Release ${tag} (${REPO_URL}/releases/tag/${tag})..."
     local release_json
-    release_json="$(curl -fsS "https://api.github.com/repos/${REPO_OWNER_NAME}/releases/tags/${tag}")"
+    release_json="$(gh_api_get "repos/${REPO_OWNER_NAME}/releases/tags/${tag}")"
     local sha_asset_url sha_manifest
     sha_asset_url="$(python3 - "$release_json" "$tag" <<'PY'
 import json, sys
@@ -863,8 +933,8 @@ PY
 
     echo "5. Checking GitHub org & repository metadata (${REPO_URL})..."
     local repo_json org_json
-    repo_json="$(curl -fsS "https://api.github.com/repos/${REPO_OWNER_NAME}")"
-    org_json="$(curl -fsS "https://api.github.com/orgs/${REPO_OWNER_NAME%%/*}")"
+    repo_json="$(gh_api_get "repos/${REPO_OWNER_NAME}")"
+    org_json="$(gh_api_get "orgs/${REPO_OWNER_NAME%%/*}")"
     python3 - "$repo_json" "$org_json" <<'PY'
 import json, sys
 repo = json.loads(sys.argv[1])
@@ -950,6 +1020,7 @@ case "$1" in
       REQUIRE_CLEAN_HEAD=0
     fi
     COMMIT_SHA="$(resolve_verified_commit "$COMMIT_ARG" "$REQUIRE_CLEAN_HEAD")"
+    require_commit_ci_green "$COMMIT_SHA"
     publish_github_release "$COMMIT_SHA"
     exit 0
     ;;
@@ -1043,6 +1114,7 @@ PY
       fi
       require_solana_verify
       COMMIT_SHA="$(resolve_verified_commit "$COMMIT_ARG" 1)"
+      require_commit_ci_green "$COMMIT_SHA"
       verify_verifiable_elf_freshness "$SO_PATH" "$COMMIT_SHA" "$EXPECTED_VERSION"
     fi
 
@@ -1132,9 +1204,13 @@ JS
         echo "  write-buffer attempt ${attempt} hit transient RPC lag; retrying same buffer in 4s..." >&2
         sleep 4
       done
+      RPC_VAR_NAME="MAINNET_RPC_URL"
+      if [[ "$CLUSTER" == "devnet" ]]; then
+        RPC_VAR_NAME="DEVNET_RPC_URL"
+      fi
       if [[ "$BUF_OK" != "1" ]]; then
         echo "Error: write-buffer failed after 3 attempts. Buffer keypair preserved at $BUF_KEYPAIR (pubkey: $BUF_PUBKEY)." >&2
-        echo "Reclaim rent via: solana program close \"$BUF_PUBKEY\" --authority \"\$AUDREN_KEYPAIR_PATH\" --keypair \"\$AUDREN_KEYPAIR_PATH\" --url \"\$MAINNET_RPC_URL\"" >&2
+        echo "Reclaim rent via: solana program close \"$BUF_PUBKEY\" --authority \"\$AUDREN_KEYPAIR_PATH\" --keypair \"\$AUDREN_KEYPAIR_PATH\" --url \"\$${RPC_VAR_NAME}\"" >&2
         exit 1
       fi
       sleep 3
@@ -1150,7 +1226,7 @@ JS
         --with-compute-unit-price "$PRIORITY_FEE" \
         --url "$RPC_URL"; then
         echo "Error: deploy from buffer $BUF_PUBKEY failed. Buffer keypair preserved at $BUF_KEYPAIR." >&2
-        echo "Reclaim rent via: solana program close \"$BUF_PUBKEY\" --authority \"\$AUDREN_KEYPAIR_PATH\" --keypair \"\$AUDREN_KEYPAIR_PATH\" --url \"\$MAINNET_RPC_URL\"" >&2
+        echo "Reclaim rent via: solana program close \"$BUF_PUBKEY\" --authority \"\$AUDREN_KEYPAIR_PATH\" --keypair \"\$AUDREN_KEYPAIR_PATH\" --url \"\$${RPC_VAR_NAME}\"" >&2
         exit 1
       fi
       rm -f "$BUF_KEYPAIR"
@@ -1202,8 +1278,9 @@ JS
       echo "Step 4/${TOTAL_STEPS}: Tagging & publishing GitHub Release..."
       publish_github_release "$COMMIT_SHA"
       echo ""
-      echo "Next: update apps/web/lib/protocol.ts + docs/DEPLOYMENTS.md with the v${EXPECTED_VERSION} commit & ELF SHA-256,"
-      echo "run 'python3 idl/verify-idl.py', deploy apps/web, and then run './scripts/upgrade-program.sh check mainnet'."
+      echo "Next (Commit 2): update apps/web/lib/protocol.ts, docs/DEPLOYMENTS.md, AGENTS.md, and apps/web/public/llms*.txt with the v${EXPECTED_VERSION} commit & ELF SHA-256,"
+      echo "publish @audren-xyz/sdk@${EXPECTED_VERSION} if changed, bump apps/{web,relay}, audren-xyz/gateway, and audren-xyz/examples under pnpm 10,"
+      echo "run 'python3 idl/verify-idl.py', deploy apps/web + apps/relay + gateway, run './scripts/upgrade-program.sh check mainnet', and verify 100% green GitHub Actions CI/CD across all 3 repos."
     elif [[ "$CLUSTER" == "mainnet" ]]; then
       echo "WARNING: ALLOW_UNVERIFIED_DEPLOY=1 skipped Verified Build attestation and GitHub Release. Run './scripts/upgrade-program.sh verify mainnet --commit <sha>' and './scripts/upgrade-program.sh release --commit <sha>' to restore compliance." >&2
     else

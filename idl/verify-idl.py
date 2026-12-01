@@ -248,6 +248,11 @@ def main() -> None:
         assert pkg["version"] == prog_version, (
             f"{rel_pkg} version {pkg['version']} != program/Cargo.toml {prog_version}"
         )
+    relay_index_src = (ROOT / "apps" / "relay" / "src" / "index.ts").read_text(encoding="utf-8")
+    relay_ver_m = re.search(r"export const RELAY_VERSION\s*=\s*['\"]([^'\"]+)['\"]", relay_index_src)
+    assert relay_ver_m and relay_ver_m.group(1) == prog_version, (
+        f"apps/relay/src/index.ts RELAY_VERSION ({relay_ver_m.group(1) if relay_ver_m else None}) != {prog_version}"
+    )
     kotlin_gradle = (ROOT / "packages" / "kotlin" / "build.gradle.kts").read_text()
     km = re.search(r'^version\s*=\s*"([^"]+)"', kotlin_gradle, re.M)
     assert km and km.group(1) == prog_version, (
@@ -401,6 +406,14 @@ def main() -> None:
         "ASSET_MODE_PUBLIC",
         "WITHDRAW_FLAG_UNWRAP_WSOL",
         "EXEC_FLAG_FEE_ON_OUTPUT",
+        "EXEC_FLAG_REFUND_LEFTOVER",
+        "EXEC_FLAG_ZERO_OUTPUT",
+        "EXEC_FLAG_NATIVE_SOL_IN",
+        "EXEC_FLAG_EXTENDED",
+        "EXEC_EXT_FLAG_NATIVE_SOL_OUT",
+        "EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS",
+        "EXEC_MAX_DUST_SWEEP_BPS",
+        "EXEC_MAX_DUST_SWEEP_ABS",
         "UPDATE_POOL_PARAMS",
         "UPDATE_POOL_PROPOSE_AUTHORITY",
         "UPDATE_POOL_ACCEPT_AUTHORITY",
@@ -753,7 +766,7 @@ def main() -> None:
 
     ffi_src = (ROOT / "crates" / "audren-ffi" / "src" / "lib.rs").read_text(encoding="utf-8")
     ffi_exports = re.findall(r"#\[uniffi::export(?:\([^\n]*\))?\](?:\s*#\[[^\]]+\])*\s*pub fn (\w+)\s*\(", ffi_src)
-    assert len(ffi_exports) >= 52, f"Expected >= 52 UniFFI exports, found {len(ffi_exports)}"
+    assert len(ffi_exports) >= 64, f"Expected >= 64 UniFFI exports, found {len(ffi_exports)}"
     swift_gen = (ROOT / "packages" / "swift" / "Sources" / "AudrenSDK" / "AudrenSDK.swift").read_text(encoding="utf-8")
     kotlin_gen = (ROOT / "packages" / "kotlin" / "src" / "main" / "kotlin" / "xyz" / "audren" / "sdk" / "audren_ffi.kt").read_text(encoding="utf-8")
     for fn_snake in ffi_exports:

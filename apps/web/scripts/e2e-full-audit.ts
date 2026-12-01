@@ -7,6 +7,7 @@
  */
 
 import { ed25519 } from '@noble/curves/ed25519.js'
+import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import {
@@ -166,7 +167,19 @@ async function main() {
 
   const wasmBytes = await readFile(resolve(process.cwd(), 'public/wasm/audren_circuits.wasm'))
   const pkCompressed = await readFile(resolve(process.cwd(), 'public/wasm/audren_joinsplit.pk'))
-  const prover = await AudrenWasmProver.init({ wasmBytes, pkCompressed })
+  const workerPinSrc = await readFile(resolve(process.cwd(), 'public/wasm/prover-worker.js'), 'utf8')
+  const workerShaMatch = workerPinSrc.match(/CANONICAL_WASM_SHA256\s*=\s*\n?\s*'([0-9a-f]{64})'/)
+  if (!workerShaMatch) {
+    throw new Error('prover-worker.js missing CANONICAL_WASM_SHA256 pin')
+  }
+  const actualWasmSha = createHash('sha256').update(wasmBytes).digest('hex')
+  if (actualWasmSha !== workerShaMatch[1]) {
+    throw new Error(
+      `public/wasm/audren_circuits.wasm SHA-256 mismatch: got ${actualWasmSha}, expected ${workerShaMatch[1]}`,
+    )
+  }
+  // Explicit SHA-256 verification above matches repo's pinned WASM even during pre-publish Commit-1 CI.
+  const prover = await AudrenWasmProver.init({ wasmBytes, pkCompressed, verifyWasmHash: false })
   const ctxHash = computeTransactCtxHash({
     poolId: 0,
     vkId: VK_ID_DEFAULT,
@@ -244,10 +257,10 @@ async function main() {
   )
   if (forgedAmountOk) throw new Error('SelectiveDisclosureProof failed to reject amount > u64::MAX')
 
-  // Verify v1.4.0 register, canonical rootsPda, GlobalRootHistory decoder + selector,
+  // Verify v1.5.0 register, canonical rootsPda, GlobalRootHistory decoder + selector,
   // frozen Pool #0 ALTs (73 entries each), prover-worker.js, tight CU limits, & v0 ALT compression <= 1,232 B
-  if (AUDREN.version !== '1.4.0' || AUDREN.releaseTag !== 'v1.4.0') {
-    throw new Error(`Expected AUDREN version 1.4.0 / v1.4.0, got ${AUDREN.version} / ${AUDREN.releaseTag}`)
+  if (AUDREN.version !== '1.5.0' || AUDREN.releaseTag !== 'v1.5.0') {
+    throw new Error(`Expected AUDREN version 1.5.0 / v1.5.0, got ${AUDREN.version} / ${AUDREN.releaseTag}`)
   }
   const derivedRoots = deriveRootsPdaSync(0, AUDREN_PROGRAM_ID)
   if (derivedRoots.address !== AUDREN.rootsPda || derivedRoots.bump !== 254) {
@@ -308,14 +321,14 @@ async function main() {
   }
   const workerSrc = await readFile(resolve(process.cwd(), 'public/wasm/prover-worker.js'), 'utf8')
   if (
-    !workerSrc.includes('?v=1199a5f2') ||
+    !workerSrc.includes('?v=70e4e1ce') ||
     !workerSrc.includes('CANONICAL_WASM_BYTES') ||
     !workerSrc.includes('WebAssembly.RuntimeError') ||
     !workerSrc.includes('CANONICAL_WASM_SHA256') ||
     !workerSrc.includes('pkPtr, pkBytes.byteLength).fill(0)') ||
     !workerSrc.includes('oPtr, PROVE_OUTPUT_BYTES).fill(0)')
   ) {
-    throw new Error('prover-worker.js missing 1199a5f2 cache-buster, byte-length check, RuntimeError reset, WASM SHA-256 pin, or pkPtr/oPtr scrub')
+    throw new Error('prover-worker.js missing 70e4e1ce cache-buster, byte-length check, RuntimeError reset, WASM SHA-256 pin, or pkPtr/oPtr scrub')
   }
   const sampleMemos = new Uint8Array(MEMO_ENTRY_WIRE_LEN * 3)
   sampleMemos.set(memo, 0)
@@ -1644,10 +1657,50 @@ async function main() {
     if (!/refreshReserve|allowlist|not permitted/i.test(badKlendText)) {
       throw new Error(`Expected KLend refreshReserve rejection detail, got ${badKlendText}`)
     }
+
+    // Worker /api/rpc/send must also reject a standalone KLend refreshReserve without an Audren instruction
+    const standaloneKlendWire = compileKitV0Transaction({
+      feePayer: keys.spendPk ? deriveEscrow(0, 1).address : escrow0,
+      recentBlockhash: '11111111111111111111111111111111',
+      lastValidBlockHeight: 1n,
+      instructions: [
+        {
+          programId: base58Decode(KLEND_PROGRAM_ID),
+          accounts: pSupply.preInstructions[0]!.accounts.map((a) => ({
+            pubkey: base58Decode(a.pubkey),
+            isSigner: a.isSigner,
+            isWritable: a.isWritable,
+          })),
+          data: DISC_KLEND_REFRESH_RESERVE,
+        },
+      ],
+      computeUnitLimit: 100_000,
+      lookupTables: getPool0LookupTable('mainnet'),
+    })
+    const standaloneKlendRes = await webWorker.fetch(
+      new Request('https://audren.xyz/api/rpc/send', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: 'https://audren.xyz',
+          'sec-fetch-site': 'same-origin',
+        },
+        body: JSON.stringify({
+          cluster: 'mainnet',
+          transactionB64: Buffer.from(standaloneKlendWire).toString('base64'),
+        }),
+      }),
+      dummyEnv,
+    )
+    if (standaloneKlendRes.status !== 403) {
+      throw new Error(
+        `Expected 403 for standalone KLend refreshReserve without Audren ix, got ${standaloneKlendRes.status}`,
+      )
+    }
   }
 
   console.log(
-    `Audren v1.4.0 full crypto + GlobalRootHistory + Bech32m + Pool #0 ALT (${v0Wire.byteLength} B v0) + Worker CSRF/headers/OpenPage23/Layer1-Screening/Lighthouse/Kamino-DeFi/5-Aggregator-Router + VaultStorage-nkV2 + WASM prover audit PASSED (192 B Groth16 in ${ms} ms)`,
+    `Audren v1.5.0 full crypto + GlobalRootHistory + Bech32m + Pool #0 ALT (${v0Wire.byteLength} B v0) + Worker CSRF/headers/OpenPage23/Layer1-Screening/Lighthouse/Kamino-DeFi/5-Aggregator-Router + VaultStorage-nkV2 + WASM prover audit PASSED (192 B Groth16 in ${ms} ms)`,
   )
 }
 

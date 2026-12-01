@@ -26,7 +26,24 @@ import {
   createOkxSwapAdapter,
   createTitanSwapAdapter,
   discoverIntermediateEscrowAtas,
+  filterNotesByMint,
   findExcludedCpiVenue,
+  parseToken2022TransferHook,
+  deriveExtraAccountMetaListPda,
+  computeExecRouterInputAmount,
+  prepareDynamicNoteMemo,
+  prepareExecViaEscrowAction,
+  DYN_REFUND_MAGIC,
+  EXEC_FLAG_REFUND_LEFTOVER,
+  EXEC_FLAG_ZERO_OUTPUT,
+  EXEC_FLAG_NATIVE_SOL_IN,
+  EXEC_FLAG_EXTENDED,
+  EXEC_EXT_FLAG_NATIVE_SOL_OUT,
+  EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS,
+  KDF_DOMAIN_REFUND_BLIND,
+  KDF_DOMAIN_REFUND_MASK_0,
+  KDF_DOMAIN_REFUND_MASK_1,
+  KDF_DOMAIN_REFUND_MASK_2,
   planConsolidationPairs,
   planMultiNoteSpend,
   selectInputNotes,
@@ -190,6 +207,7 @@ import {
   buildTransactInstruction,
   buildUpdatePoolInstruction,
   buildUpdatePoolParamsInstruction,
+  bytes32ToFrMasked,
   bytesToBigIntBe,
   canonicalizePublicEpk,
   chacha20Poly1305Decrypt,
@@ -12764,4 +12782,290 @@ test('SDK hardening: non-enumerable secrets, custom adapter outAmount, OKX fail-
   assert.equal(discoveredInterm[0].ata, esc11WsolAta);
   assert.equal(discoveredInterm[0].mint, WSOL_MINT);
   assert.equal(discoveredInterm[0].tokenProgram, CLASSIC_TOKEN_PROGRAM_ID);
+});
+
+test('v1.5.0 SDK hardening: AUD1RFD1 refund memos, neutral ExecViaEscrow flags, wallet-planner P0s, Token-2022 hooks, OKX/Bedrock & relay/store guards', async () => {
+  const { sha256 } = await import('@noble/hashes/sha2.js');
+  const utf8 = new TextEncoder();
+  const sha256Labeled = (label, data) => {
+    const lb = utf8.encode(label);
+    const buf = new Uint8Array(lb.byteLength + data.byteLength);
+    buf.set(lb, 0);
+    buf.set(data, lb.byteLength);
+    return sha256(buf);
+  };
+
+  // 1. AUD1RFD1 dynamic refund memo decryption + distinct Pass 1D dedup tag from AUD1DYN1
+  const alice = deriveKeysFromSeed(new Uint8Array(32).fill(0x5a));
+  const fvk = exportFullViewingKey(alice);
+  const dyn = prepareDynamicNoteMemo(alice.viewPk, new Uint8Array(32).fill(0x6b));
+  const mintOut = base58Decode(WSOL_MINT);
+  const mintIn = new Uint8Array(32).fill(0xab);
+
+  const dPlain = new Uint8Array(MEMO_CT_LEN);
+  dPlain.set(utf8.encode(DYN_MEMO_MAGIC), 0);
+  new DataView(dPlain.buffer).setBigUint64(8, 79_000_000n, true);
+  dPlain.set(mintOut, 16);
+  const dCt = new Uint8Array(MEMO_CT_LEN);
+  for (let i = 0; i < MEMO_CT_LEN; i++) dCt[i] = dPlain[i] ^ dyn.dynMask72[i];
+  const dCm = frToBeBytes(
+    computeNoteCommitment(
+      deriveStealthOwner(alice.spendPk, dyn.tweak),
+      deriveAssetId(mintOut),
+      79_000_000n,
+      dyn.blinding,
+    ),
+  );
+
+  const m0 = sha256Labeled(KDF_DOMAIN_REFUND_MASK_0, dyn.dynMask72);
+  const m1 = sha256Labeled(KDF_DOMAIN_REFUND_MASK_1, dyn.dynMask72);
+  const m2 = sha256Labeled(KDF_DOMAIN_REFUND_MASK_2, dyn.dynMask72);
+  const rfdBlind = bytes32ToFrMasked(sha256Labeled(KDF_DOMAIN_REFUND_BLIND, frToBeBytes(dyn.blinding)));
+  const rPlain = new Uint8Array(MEMO_CT_LEN);
+  rPlain.set(utf8.encode(DYN_REFUND_MAGIC), 0);
+  new DataView(rPlain.buffer).setBigUint64(8, 20_000_000n, true);
+  rPlain.set(mintIn, 16);
+  const rCt = new Uint8Array(MEMO_CT_LEN);
+  for (let i = 0; i < 32; i++) {
+    rCt[i] = rPlain[i] ^ m0[i];
+    rCt[32 + i] = rPlain[32 + i] ^ m1[i];
+  }
+  for (let i = 0; i < 8; i++) rCt[64 + i] = rPlain[64 + i] ^ m2[i];
+  const rCm = frToBeBytes(
+    computeNoteCommitment(
+      deriveStealthOwner(alice.spendPk, dyn.tweak),
+      deriveAssetId(mintIn),
+      20_000_000n,
+      rfdBlind,
+    ),
+  );
+
+  const vt = dyn.dynHead34.subarray(0, 2);
+  const epk = dyn.dynHead34.subarray(2, 34);
+  const decOut = tryDecryptAndVerifyMemoEntry(fvk, vt, epk, dCt, dCm);
+  const decRfd = tryDecryptAndVerifyMemoEntry(fvk, vt, epk, rCt, rCm);
+  assert.ok(decOut && decOut.isDynamic && decOut.amount === 79_000_000n && decOut.memoFlags === 0);
+  assert.ok(decRfd && decRfd.isDynamic && decRfd.amount === 20_000_000n && decRfd.memoFlags === 1);
+  assert.equal(decRfd.blinding, rfdBlind);
+  const tagOut = computeMemoScanDedupTag(fvk.viewSk, vt, epk, dCt);
+  const tagRfd = computeMemoScanDedupTag(fvk.viewSk, vt, epk, rCt);
+  assert.ok(tagOut && tagRfd && Buffer.compare(tagOut, tagRfd) !== 0);
+
+  // 2. Protocol-neutral v1.5.0 ExecViaEscrow flags & read-only GlobalRootHistory on zeroOutput
+  const payer = base58Encode(new Uint8Array(32).fill(0x11));
+  const routerProg = base58Encode(new Uint8Array(32).fill(0x22));
+  const mintA = WSOL_MINT;
+  const mintB = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+  const assetA = frToBeBytes(deriveAssetId(base58Decode(mintA)));
+  const assetB = frToBeBytes(deriveAssetId(base58Decode(mintB)));
+  const esc0 = deriveEscrowPdaSync(0, 0).address;
+  const actionAccs = [{ pubkey: esc0, isSigner: true, isWritable: false }];
+  const prep = prepareExecViaEscrowAction({
+    poolId: 0,
+    shardId: 0,
+    targetProgram: routerProg,
+    inputMint: mintA,
+    outputMint: mintB,
+    actionAccounts: actionAccs,
+    payer,
+  });
+  assert.equal(prep.routerAccounts[0].isSigner, false);
+  assert.equal(prep.routerAccounts[0].isWritable, true);
+  assert.throws(() =>
+    prepareExecViaEscrowAction({
+      poolId: 0,
+      shardId: 0,
+      targetProgram: AUDREN_PROGRAM_ID,
+      inputMint: mintA,
+      outputMint: mintB,
+      actionAccounts: actionAccs,
+    }),
+  );
+
+  const nf0 = new Uint8Array(32).fill(1);
+  const nf1 = new Uint8Array(32);
+  const cm0 = new Uint8Array(32).fill(2);
+  const zeroIx = buildExecViaEscrowInstruction({
+    payer,
+    poolId: 0,
+    rootRingKind: ROOT_RING_EPOCH,
+    rootRingIdx: 0,
+    outLaneId: 0,
+    outSubSeq: 0n,
+    outRootSeq: 0n,
+    outMemoSeq: 0n,
+    outNfSeq: 0n,
+    escrowShard: 0,
+    changeMask: 0,
+    zeroOutput: true,
+    nativeSolIn: true,
+    inLeg: { mint: WSOL_MINT },
+    outLeg: { mint: WSOL_MINT },
+    relayerFeeAmount: 0n,
+    proof192: new Uint8Array(192),
+    nf0,
+    nf1,
+    cm0,
+    cm1: new Uint8Array(32),
+    cm2: new Uint8Array(32),
+    amountIn: 100_000n,
+    minAmountOut: 0n,
+    outStealthOwner: new Uint8Array(32),
+    outBlinding: new Uint8Array(32),
+    dynMemoHead: new Uint8Array(34),
+    dynMemoMask: new Uint8Array(72),
+    routerProg,
+    routerIxData: new Uint8Array([1, 2, 3]),
+    routerAccounts: prep.routerAccounts,
+    changeMemos: new Uint8Array(0),
+  });
+  assert.equal(zeroIx.accounts[2].isWritable, false, 'zeroOutput+changeMask=0+!refundLeftover -> GlobalRootHistory READ-ONLY');
+  assert.equal(
+    zeroIx.data[9],
+    EXEC_FLAG_ZERO_OUTPUT | EXEC_FLAG_NATIVE_SOL_IN,
+    'ExecViaEscrow flags byte carries ZERO_OUTPUT | NATIVE_SOL_IN',
+  );
+  // Same-mint non-zero-output with refundLeftover rejected pre-proving
+  assert.throws(() =>
+    computeExecCtxHash({
+      poolId: 0,
+      outLaneId: 0,
+      escrowShard: 0,
+      changeMask: 0,
+      feeOnOutput: false,
+      refundLeftover: true,
+      assetIn: assetB,
+      amountIn: 10_000n,
+      relayerFeeAmount: 0n,
+      assetOut: assetB,
+      minAmountOut: 10_000n,
+      routerProg,
+      routerAccounts: prep.routerAccounts,
+      outStealthOwner: new Uint8Array(32),
+      outBlinding: frToBeBytes(1n),
+      dynMemoHead: new Uint8Array(34),
+      dynMemoMask: new Uint8Array(72),
+      routerIxData: new Uint8Array([1]),
+      changeMemos: new Uint8Array(0),
+    }),
+  );
+  // Extended flags (NATIVE_SOL_OUT | SEPARATE_HOOK_ACCOUNTS) encode ext header + router account count
+  const hookAcc = { pubkey: base58Encode(new Uint8Array(32).fill(0x55)), isSigner: true, isWritable: true };
+  const extIx = buildExecViaEscrowInstruction({
+    payer,
+    poolId: 0,
+    rootRingKind: ROOT_RING_EPOCH,
+    rootRingIdx: 0,
+    outLaneId: 0,
+    outSubSeq: 0n,
+    outRootSeq: 0n,
+    outMemoSeq: 0n,
+    outNfSeq: 0n,
+    escrowShard: 0,
+    changeMask: 0,
+    refundLeftover: true,
+    nativeSolOut: true,
+    separateHookAccounts: true,
+    hookAccounts: [hookAcc],
+    inLeg: { mint: mintB },
+    outLeg: { mint: WSOL_MINT },
+    relayerFeeAmount: 0n,
+    proof192: new Uint8Array(192),
+    nf0,
+    nf1,
+    cm0,
+    cm1: new Uint8Array(32),
+    cm2: new Uint8Array(32),
+    amountIn: 100_000n,
+    minAmountOut: 90_000n,
+    outStealthOwner: frToBeBytes(1n),
+    outBlinding: frToBeBytes(2n),
+    dynMemoHead: dyn.dynHead34,
+    dynMemoMask: dyn.dynMask72,
+    routerProg,
+    routerIxData: new Uint8Array([9, 8]),
+    routerAccounts: prep.routerAccounts,
+    changeMemos: new Uint8Array(0),
+  });
+  assert.equal(extIx.data[9], EXEC_FLAG_REFUND_LEFTOVER | EXEC_FLAG_EXTENDED);
+  assert.equal(extIx.data[560], EXEC_EXT_FLAG_NATIVE_SOL_OUT | EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS);
+  assert.equal(extIx.data[561], 1);
+  assert.equal(extIx.accounts.at(-1).isSigner, false, 'hookAccounts must strip isSigner');
+
+  // 3. wallet-planner P0s: filterNotesByMint (!spent), empty+required=0, duplicates, consolidationFeePerTx, U64_MAX
+  const mkNote = (lane, leaf, amt, spent = false) => ({
+    poolId: 0,
+    laneId: lane,
+    leafIndex: BigInt(leaf),
+    globalLeafIndex: (BigInt(lane) << 36n) | BigInt(leaf),
+    mint: base58Decode(mintB),
+    amount: BigInt(amt),
+    tweak: new Uint8Array(32),
+    blinding: new Uint8Array(32),
+    stealthOwner: new Uint8Array(32),
+    commitment: new Uint8Array(32),
+    nullifier: new Uint8Array(32),
+    paymentId: new Uint8Array(14),
+    isDynamic: false,
+    spent,
+  });
+  const dupList = [mkNote(0, 1, 10_000_000), mkNote(0, 1, 10_000_000), mkNote(1, 2, 10_000_000, true)];
+  assert.equal(filterNotesByMint(dupList, mintB).length, 2, 'filterNotesByMint filters spent');
+  assert.equal(planMultiNoteSpend([], 0n).status, 'insufficient_balance');
+  const selDup = selectInputNotes(dupList, 5_000_000n, { preferredNote: dupList[0] });
+  assert.equal(selDup.length, 1, 'deduped single note never yields [note, undefined]');
+  assert.equal(planMultiNoteSpend(dupList, 15_000_000n).status, 'insufficient_balance');
+  const threeTens = [mkNote(0, 1, 10_000_000), mkNote(1, 2, 10_000_000), mkNote(2, 3, 10_000_000)];
+  assert.equal(
+    planMultiNoteSpend(threeTens, 28_000_000n, { consolidationFeePerTx: 5_000_000n }).status,
+    'insufficient_balance',
+  );
+  const u64Huge = [mkNote(0, 1, (1n << 64n) - 2n), mkNote(1, 2, (1n << 64n) - 2n)];
+  assert.equal(planConsolidationPairs(u64Huge).length, 0, 'skips u64-overflowing consolidation pairs');
+
+  // 4. Token-2022 TransferHook TLV + deriveExtraAccountMetaListPda + computeExecRouterInputAmount
+  const hookProg = base58Encode(new Uint8Array(32).fill(0x77));
+  const t22HookMint = new Uint8Array(166 + 4 + 64);
+  t22HookMint[165] = 1;
+  new DataView(t22HookMint.buffer).setUint16(166, 14, true);
+  new DataView(t22HookMint.buffer).setUint16(168, 64, true);
+  t22HookMint.set(base58Decode(hookProg), 170 + 32);
+  assert.equal(parseToken2022TransferHook(t22HookMint), hookProg);
+  assert.ok(deriveExtraAccountMetaListPda(mintB, hookProg).address.length >= 32);
+  assert.equal(computeExecRouterInputAmount(100_000n, null, 100n), 100_000n);
+
+  // 5. AudrenRelayClient baseUrl validation & ambiguous submit rejection + store.unspentNotes base58
+  assert.throws(() => new AudrenRelayClient('http://evil.example.com'));
+  assert.throws(() => new AudrenRelayClient('https://user:pass@relay.audren.xyz'));
+  assert.doesNotThrow(() => new AudrenRelayClient('http://localhost:8787'));
+  const rc = new AudrenRelayClient('https://relay.audren.xyz');
+  await assert.rejects(() =>
+    rc.submitRelayedInstruction({
+      instructionDataB64: 'AQID',
+      accounts: [],
+      instructions: [{ instructionDataB64: 'AQID', accounts: [] }],
+    }),
+  );
+  const st = new CompactWalletStore(0, 0n);
+  st.notes.push(mkNote(0, 1, 500n));
+  assert.equal(st.unspentNotes(mintB).length, 1, 'store.unspentNotes accepts base58 mint directly');
+  assert.equal(st.unspentNotes(base58Decode(mintB)).length, 1, 'store.unspentNotes accepts Uint8Array mint');
+
+  // 6. compileV1Message computeUnitLimit bounds (1..=1_400_000)
+  assert.throws(() =>
+    compileV1Message({
+      feePayer: new Uint8Array(32).fill(1),
+      recentBlockhash: new Uint8Array(32).fill(2),
+      instructions: [{ programId: new Uint8Array(32).fill(3), accounts: [], data: new Uint8Array([1]) }],
+      config: { computeUnitLimit: 0 },
+    }),
+  );
+  assert.throws(() =>
+    compileV1Message({
+      feePayer: new Uint8Array(32).fill(1),
+      recentBlockhash: new Uint8Array(32).fill(2),
+      instructions: [{ programId: new Uint8Array(32).fill(3), accounts: [], data: new Uint8Array([1]) }],
+      config: { computeUnitLimit: 1_400_001 },
+    }),
+  );
 });

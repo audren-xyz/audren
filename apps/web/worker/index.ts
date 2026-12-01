@@ -83,7 +83,26 @@ import {
   type SwapAggregatorSelection,
   type V1Instruction,
 } from '../lib/audren-crypto'
+import {
+  DISC_KLEND_REFRESH_RESERVE,
+  KLEND_CUSDC_MINT,
+  KLEND_MAIN_MARKET,
+  KLEND_PROGRAM_ID,
+  KLEND_USDC_RESERVE,
+  KVAULT_PRIME_USDC_SHARES_MINT,
+  KVAULT_PRIME_USDC_STATE,
+  USDC_MAINNET_MINT,
+} from '../lib/kamino-defi'
 import { getPool0LookupTable } from '../lib/protocol'
+
+// Local v1.5.0 ExecViaEscrow flag definitions (matched byte-for-byte with crates/audren-core;
+// keeps Commit 1 building cleanly prior to @audren-xyz/sdk@1.5.0 npm publication).
+const EXEC_FLAG_REFUND_LEFTOVER = 1 << 4
+const EXEC_FLAG_ZERO_OUTPUT = 1 << 5
+const EXEC_FLAG_NATIVE_SOL_IN = 1 << 6
+const EXEC_FLAG_EXTENDED = 1 << 7
+const EXEC_EXT_FLAG_NATIVE_SOL_OUT = 1 << 0
+const EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS = 1 << 1
 
 interface ServiceBinding {
   fetch(input: Request | URL | string, init?: RequestInit): Promise<Response>
@@ -162,9 +181,6 @@ const RATE_BUCKETS_MAX_ENTRIES = 2_048
 const COMPUTE_BUDGET_PROGRAM_ID = 'ComputeBudget111111111111111111111111111111'
 /** Official Phantom / Blowfish Lighthouse read-only state assertion program on Solana. */
 const LIGHTHOUSE_PROGRAM_ID = 'L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95'
-/** Kamino Lending Main Market program — permitted strictly for 8-byte zero-signer `refreshReserve`. */
-const KLEND_PROGRAM_ID = 'KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD'
-const KLEND_REFRESH_RESERVE_DISC = Uint8Array.from([2, 218, 138, 235, 79, 201, 25, 102])
 const MAX_RPC_SEND_LIGHTHOUSE_IXS = 24
 const RPC_SEND_ALLOWED_COMPANION_PROGRAMS = new Set<string>([
   AUDREN_PROGRAM_ID,
@@ -1532,8 +1548,39 @@ function validateRpcSendAudrenInstruction(data: Uint8Array): string | null {
     if (changeMask > 0b11) {
       return `Invalid ExecViaEscrow change_mask (${changeMask})`
     }
+    const flags = data[9]!
+    const allowedFlags =
+      0x07 |
+      EXEC_FLAG_FEE_ON_OUTPUT |
+      EXEC_FLAG_REFUND_LEFTOVER |
+      EXEC_FLAG_ZERO_OUTPUT |
+      EXEC_FLAG_NATIVE_SOL_IN |
+      EXEC_FLAG_EXTENDED
+    if ((flags & ~allowedFlags) !== 0) {
+      return `Unsupported ExecViaEscrow flags (0x${flags.toString(16)})`
+    }
+    let headerLen = 560
+    if ((flags & EXEC_FLAG_EXTENDED) !== 0) {
+      if (data.byteLength < headerLen + 1) {
+        return `Truncated ExecViaEscrow ext_flags byte (${data.byteLength})`
+      }
+      const extFlags = data[headerLen++]!
+      const allowedExt = EXEC_EXT_FLAG_NATIVE_SOL_OUT | EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS
+      if (extFlags === 0 || (extFlags & ~allowedExt) !== 0) {
+        return `Unsupported ExecViaEscrow ext_flags (0x${extFlags.toString(16)})`
+      }
+      if ((extFlags & EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS) !== 0) {
+        if (data.byteLength < headerLen + 1) {
+          return `Truncated ExecViaEscrow router_account_count byte (${data.byteLength})`
+        }
+        const explicitRouterAccCount = data[headerLen++]!
+        if (explicitRouterAccCount < 1 || explicitRouterAccCount > 64) {
+          return `Invalid ExecViaEscrow router_account_count (${explicitRouterAccCount})`
+        }
+      }
+    }
     const routerIxDataLen = readU16Le(data, 558)
-    const expectedLen = 560 + routerIxDataLen + popcountMask(changeMask) * MEMO_ENTRY_WIRE_LEN
+    const expectedLen = headerLen + routerIxDataLen + popcountMask(changeMask) * MEMO_ENTRY_WIRE_LEN
     if (data.byteLength !== expectedLen) {
       return `Invalid ExecViaEscrow instruction length (${data.byteLength}; expected ${expectedLen})`
     }
@@ -1611,7 +1658,7 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
       klendRefreshCount += 1
       const discOk =
         ix.data.byteLength === 8 &&
-        KLEND_REFRESH_RESERVE_DISC.every((b, idx) => ix.data[idx] === b)
+        DISC_KLEND_REFRESH_RESERVE.every((b, idx) => ix.data[idx] === b)
       if (klendRefreshCount > 1 || !discOk) {
         return jsonResponse(
           { error: 'Only a single Kamino Lending refreshReserve pre-instruction is permitted' },
@@ -1634,11 +1681,20 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
       audrenCount += 1
     }
   }
-  if (ataCreateIdempotentCount > 3 || (audrenCount === 0 && ataCreateIdempotentCount < 1)) {
+  if (klendRefreshCount > 0 && audrenCount < 1) {
     return jsonResponse(
       {
         error:
-          'RPC broadcast proxy only accepts Audren transactions or 1..3 idempotent ATA setup transactions',
+          'Kamino Lending refreshReserve pre-instruction requires an Audren instruction in the same transaction',
+      },
+      403,
+    )
+  }
+  if (ataCreateIdempotentCount > 5 || (audrenCount === 0 && ataCreateIdempotentCount < 1)) {
+    return jsonResponse(
+      {
+        error:
+          'RPC broadcast proxy only accepts Audren transactions or 1..5 idempotent ATA setup transactions',
       },
       403,
     )
@@ -1781,6 +1837,12 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
           hasExecViaEscrow = true
           const flags = ix.data[9] ?? 0
           const feeOnOutput = (flags & EXEC_FLAG_FEE_ON_OUTPUT) !== 0
+          const hasExtended = (flags & EXEC_FLAG_EXTENDED) !== 0
+          const extFlags = hasExtended && ix.data.byteLength > 560 ? (ix.data[560] ?? 0) : 0
+          const separateHookAccounts =
+            hasExtended && (extFlags & EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS) !== 0
+          const explicitRouterAccCount =
+            separateHookAccounts && ix.data.byteLength > 561 ? (ix.data[561] ?? 0) : 0
           const relayerFee = readU64Le(ix.data, 380)
           const hasInFee = relayerFee > 0n && !feeOnOutput
           const hasOutFee = relayerFee > 0n && feeOnOutput
@@ -1795,8 +1857,11 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
             screenSlot(resolvedKeys, outLegStart + 5, true, true) // output-leg fee_ata
           }
           const routerStart = outLegStart + 5 + (hasOutFee ? 1 : 0) + popcountMask(flags & 0x07)
+          if (separateHookAccounts && resolvedKeys.length > routerStart + explicitRouterAccCount) {
+            hasTrailingHookAccounts = true
+          }
           for (let k = routerStart; k < resolvedKeys.length; k++) {
-            screenSlot(resolvedKeys, k, true, true) // all external router accounts
+            screenSlot(resolvedKeys, k, true, true) // all external router + trailing hook accounts
           }
         }
       }
@@ -2043,8 +2108,11 @@ async function handleTokensResolve(request: Request, env: Env): Promise<Response
   }
   const missingMeta = mints.filter((m) => !out[m])
   if (missingMeta.length > 0) {
+    const missingSet = new Set(missingMeta)
     const rows = await fetchJupiterTokens(env, `search?query=${encodeURIComponent(missingMeta.join(','))}`)
-    for (const r of rows) out[r.id] = normalizeJupiterToken(r)
+    for (const r of rows) {
+      if (missingSet.has(r.id)) out[r.id] = normalizeJupiterToken(r)
+    }
   }
   // Always hydrate on-chain decimals & tokenProgram for any mint still missing metadata or decimals
   const needsChain = mints.filter((m) => !out[m] || out[m]!.decimals === null)
@@ -3232,7 +3300,7 @@ async function handleDefiKaminoQuote(url: URL, env: Env): Promise<Response> {
   ) {
     return jsonResponse({ error: 'Invalid Kamino action' }, 400)
   }
-  if (!/^\d+$/.test(rawAmt)) {
+  if (rawAmt.length === 0 || rawAmt.length > 20 || !/^\d+$/.test(rawAmt)) {
     return jsonResponse({ error: 'Invalid amount (expected integer base units)' }, 400)
   }
   const amountIn = BigInt(rawAmt)
@@ -3240,35 +3308,52 @@ async function handleDefiKaminoQuote(url: URL, env: Env): Promise<Response> {
     return jsonResponse({ error: 'Amount out of u64 bounds' }, 400)
   }
 
-  const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
-  const CUSDC_MINT = 'B8V6WVjPxW1UGwVDfxH2d2r8SyT4cqn7dQRK6XneVa7D'
-  const KVAULT_SHARES_MINT = 'FFC3xZPuie63y2iq7WFz8JQg9Dxa5E1kn8FDQpE3GJ31'
-  const KLEND_MAIN_MARKET = '7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF'
-  const KLEND_USDC_RESERVE = 'D6q6wuQSrifJKZYpR1M8R4YawnLDtDsMmWM1NbBmgJ59'
-  const KVAULT_PRIME_USDC = '8AMY55aBV8JboErk4H4hzCsiApnxKxnFtpKi9t8qMTH'
+  const RATE_SCALE_NUM = 1_000_000_000_000
+  const RATE_SCALE = BigInt(RATE_SCALE_NUM)
+  const scaleAmountByRate = (amt: bigint, rate: number): bigint | null => {
+    if (!Number.isFinite(rate) || rate <= 0 || rate > 1e12) return null
+    const scaled = BigInt(Math.floor(rate * RATE_SCALE_NUM))
+    if (scaled <= 0n) return null
+    const out = (amt * scaled) / RATE_SCALE
+    if (out <= 0n || out > U64_MAX) return null
+    return out
+  }
 
   if (action === 'klend_supply' || action === 'klend_redeem') {
     const [metricsRes, cUsdcSupply] = await Promise.all([
       fetch(
         `https://api.kamino.finance/kamino-market/${KLEND_MAIN_MARKET}/reserves/metrics?env=mainnet-beta`,
-        { signal: AbortSignal.timeout(10_000) },
+        { redirect: 'manual', signal: AbortSignal.timeout(10_000) },
       ),
       solanaRpc<{ value?: { amount?: string; uiAmountString?: string } }>(
         env,
         'mainnet',
         'getTokenSupply',
-        [CUSDC_MINT],
+        [KLEND_CUSDC_MINT],
       ),
     ])
+    if (
+      metricsRes.type === 'opaqueredirect' ||
+      (metricsRes.status >= 300 && metricsRes.status < 400)
+    ) {
+      return jsonResponse({ error: 'Kamino Lending metrics returned unexpected redirect' }, 502)
+    }
     if (!metricsRes.ok) {
       return jsonResponse({ error: `Kamino Lending metrics HTTP ${metricsRes.status}` }, 502)
     }
-    const reserves = (await metricsRes.json()) as Array<{
+    let reserves: Array<{
       reserve?: string
       totalSupply?: string
       supplyApy?: string
       totalSupplyUsd?: string
     }>
+    try {
+      const parsed = (await metricsRes.json()) as unknown
+      if (!Array.isArray(parsed)) throw new Error('expected array')
+      reserves = parsed as typeof reserves
+    } catch {
+      return jsonResponse({ error: 'Malformed Kamino Lending metrics payload' }, 502)
+    }
     const usdcReserve = reserves.find((r) => r.reserve === KLEND_USDC_RESERVE)
     const totalSupplyUi = Number(usdcReserve?.totalSupply ?? '0')
     const cUsdcUi = Number(cUsdcSupply?.value?.uiAmountString ?? '0')
@@ -3279,13 +3364,19 @@ async function handleDefiKaminoQuote(url: URL, env: Env): Promise<Response> {
     const supplyApyNum = Number(usdcReserve?.supplyApy ?? '0')
     const tvlUsdNum = Number(usdcReserve?.totalSupplyUsd ?? '0')
     const rate = action === 'klend_supply' ? 1 / usdcPerCUsdc : usdcPerCUsdc
-    const expectedOut = BigInt(Math.max(1, Math.floor(Number(amountIn) * rate)))
+    const expectedOut = scaleAmountByRate(amountIn, rate)
+    if (expectedOut === null) {
+      return jsonResponse(
+        { error: 'Amount too small or exceeds u64 bounds at current Kamino Lending rate' },
+        400,
+      )
+    }
     return jsonResponse({
       action,
       protocolName: 'Kamino Lending',
       marketName: 'Main Market · USDC Reserve',
-      inMint: action === 'klend_supply' ? USDC_MINT : CUSDC_MINT,
-      outMint: action === 'klend_supply' ? CUSDC_MINT : USDC_MINT,
+      inMint: action === 'klend_supply' ? USDC_MAINNET_MINT : KLEND_CUSDC_MINT,
+      outMint: action === 'klend_supply' ? KLEND_CUSDC_MINT : USDC_MAINNET_MINT,
       inSymbol: action === 'klend_supply' ? 'USDC' : 'cUSDC',
       outSymbol: action === 'klend_supply' ? 'cUSDC' : 'USDC',
       amountIn: amountIn.toString(),
@@ -3298,35 +3389,63 @@ async function handleDefiKaminoQuote(url: URL, env: Env): Promise<Response> {
     })
   }
 
-  const vaultRes = await fetch(`https://api.kamino.finance/kvaults/vaults/${KVAULT_PRIME_USDC}/metrics`, {
-    signal: AbortSignal.timeout(10_000),
-  })
+  const vaultRes = await fetch(
+    `https://api.kamino.finance/kvaults/vaults/${KVAULT_PRIME_USDC_STATE}/metrics`,
+    {
+      redirect: 'manual',
+      signal: AbortSignal.timeout(10_000),
+    },
+  )
+  if (
+    vaultRes.type === 'opaqueredirect' ||
+    (vaultRes.status >= 300 && vaultRes.status < 400)
+  ) {
+    return jsonResponse({ error: 'Kamino Vault metrics returned unexpected redirect' }, 502)
+  }
   if (!vaultRes.ok) {
     return jsonResponse({ error: `Kamino Vault metrics HTTP ${vaultRes.status}` }, 502)
   }
-  const metrics = (await vaultRes.json()) as {
+  let metrics: {
     tokensPerShare?: string
     apy?: string
     apyActual?: string
     tokensAvailable?: string
     tokensInvested?: string
   }
+  try {
+    const parsed = (await vaultRes.json()) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('expected object')
+    }
+    metrics = parsed as typeof metrics
+  } catch {
+    return jsonResponse({ error: 'Malformed Kamino Vault metrics payload' }, 502)
+  }
   const tokensPerShare = Number(metrics.tokensPerShare ?? '0')
   if (!Number.isFinite(tokensPerShare) || tokensPerShare <= 0) {
     return jsonResponse({ error: 'Unable to compute live Kamino Vault share price' }, 502)
   }
   const rate = action === 'kvault_deposit' ? 1 / tokensPerShare : tokensPerShare
-  const expectedOut = BigInt(Math.max(1, Math.floor(Number(amountIn) * rate)))
+  const expectedOut = scaleAmountByRate(amountIn, rate)
+  if (expectedOut === null) {
+    return jsonResponse(
+      { error: 'Amount too small or exceeds u64 bounds at current Kamino Vault share price' },
+      400,
+    )
+  }
   const availUi = Number(metrics.tokensAvailable ?? '0')
-  const availUnits = Number.isFinite(availUi) && availUi >= 0 ? BigInt(Math.floor(availUi * 1e6)) : 0n
+  const availUnits =
+    Number.isFinite(availUi) && availUi >= 0 && availUi <= 1e12
+      ? BigInt(Math.floor(availUi * 1e6))
+      : 0n
   const apyNum = Number(metrics.apyActual ?? metrics.apy ?? '0')
   const tvlNum = (Number(metrics.tokensAvailable ?? '0') || 0) + (Number(metrics.tokensInvested ?? '0') || 0)
   return jsonResponse({
     action,
     protocolName: 'Kamino Yield Vault',
     marketName: 'Prime USDC Vault',
-    inMint: action === 'kvault_deposit' ? USDC_MINT : KVAULT_SHARES_MINT,
-    outMint: action === 'kvault_deposit' ? KVAULT_SHARES_MINT : USDC_MINT,
+    inMint: action === 'kvault_deposit' ? USDC_MAINNET_MINT : KVAULT_PRIME_USDC_SHARES_MINT,
+    outMint: action === 'kvault_deposit' ? KVAULT_PRIME_USDC_SHARES_MINT : USDC_MAINNET_MINT,
     inSymbol: action === 'kvault_deposit' ? 'USDC' : 'kPrimeUSDC',
     outSymbol: action === 'kvault_deposit' ? 'kPrimeUSDC' : 'USDC',
     amountIn: amountIn.toString(),

@@ -14,7 +14,7 @@ import {
   u64le,
   type RouterAccountMeta,
   type RouterSwapInstruction,
-} from '@/lib/audren-crypto'
+} from './audren-crypto'
 
 export const USDC_MAINNET_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
 export const JLP_MAINNET_MINT = '27G8MtK7VtTcCHkpASjSDdkWWYfoqT6ggEuKidVJidD4'

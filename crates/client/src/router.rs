@@ -3,13 +3,16 @@
 
 use std::collections::HashSet;
 
-use audren_core::{NUM_ESCROW_SHARDS, NUM_LANES};
+use audren_core::{
+    ASSOCIATED_TOKEN_PROGRAM_ID, CLASSIC_TOKEN_PROGRAM_ID, ELGAMAL_REGISTRY_PROGRAM_ID,
+    NUM_ESCROW_SHARDS, NUM_LANES, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID,
+};
 use rand::{rngs::OsRng, Rng};
 use solana_address::Address;
 
 use crate::{
     instructions::AudrenAccountMeta,
-    pda::{derive_ata, derive_escrow_pda},
+    pda::{derive_ata, derive_escrow_pda, derive_pool_pda, derive_roots_pda, derive_vault_auth_pda},
     ClientError,
 };
 
@@ -130,9 +133,15 @@ pub fn prepare_escrow_accounts(
         .position(|m| m.pubkey == out_b)
         .ok_or(ClientError::InvalidEncoding("escrow output ATA missing from router accounts"))?;
 
-    let mut all_extra = Vec::with_capacity(2 + extra_writable.len());
+    let (vault_auth, _) = derive_vault_auth_pda(program_id, pool_id);
+    let vault_in_ata = derive_ata(&vault_auth, input_token_program, input_mint);
+    let vault_out_ata = derive_ata(&vault_auth, output_token_program, output_mint);
+
+    let mut all_extra = Vec::with_capacity(4 + extra_writable.len());
     all_extra.push(escrow_in_ata);
     all_extra.push(escrow_out_ata);
+    all_extra.push(vault_in_ata);
+    all_extra.push(vault_out_ata);
     all_extra.extend_from_slice(extra_writable);
 
     let accounts = prepare_escrow_accounts_for_audren(action_accounts, &escrow_pda, &all_extra);
@@ -147,10 +156,232 @@ pub fn prepare_escrow_accounts(
     })
 }
 
+/// Protocol-neutral prepared DeFi action bundle for arbitrary `ExecViaEscrow` (`Tag 6`) CPIs
+/// (AMMs, CLOBs, lending markets, yield vaults, LST staking, loan repayments, native-SOL protocols).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedExecAction {
+    pub escrow_pda: Address,
+    pub vault_auth: Address,
+    pub vault_in_ata: Address,
+    pub vault_out_ata: Address,
+    pub escrow_in_ata: Address,
+    pub escrow_out_ata: Address,
+    pub router_accounts: Vec<AudrenAccountMeta>,
+}
+
+/// Validate and normalize ANY arbitrary external DeFi CPI for `ExecViaEscrow` (`Tag 6`),
+/// enforcing the on-chain target program denylist, forbidding Audren custody PDAs from appearing
+/// inside `router_accounts`, stripping `is_signer` from `escrow_pda`, and normalizing Solana's
+/// transaction-wide writability promotion identically to `try_compute_exec_ctx_hash_v2` /
+/// `try_build_exec_via_escrow_v2`.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_exec_via_escrow_action(
+    program_id: &Address,
+    pool_id: u32,
+    shard_id: u8,
+    target_program: &Address,
+    input_mint: &Address,
+    output_mint: &Address,
+    input_token_program: &Address,
+    output_token_program: &Address,
+    action_accounts: &[AudrenAccountMeta],
+    payer: Option<&Address>,
+    relayer_fee_recipient: Option<&Address>,
+    extra_writable: &[Address],
+) -> Result<PreparedExecAction, ClientError> {
+    if (shard_id as usize) >= NUM_ESCROW_SHARDS {
+        return Err(ClientError::InvalidEncoding("shard_id out of range"));
+    }
+    let tp = target_program.to_bytes();
+    if tp == program_id.to_bytes()
+        || tp == SYSTEM_PROGRAM_ID
+        || tp == CLASSIC_TOKEN_PROGRAM_ID
+        || tp == TOKEN_2022_PROGRAM_ID
+        || tp == ASSOCIATED_TOKEN_PROGRAM_ID
+        || tp == ELGAMAL_REGISTRY_PROGRAM_ID
+    {
+        return Err(ClientError::InvalidEncoding(
+            "target_program is on the on-chain ExecViaEscrow denylist",
+        ));
+    }
+    if action_accounts.is_empty() || action_accounts.len() > 64 {
+        return Err(ClientError::InvalidEncoding(
+            "action_accounts length must be in 1..=64",
+        ));
+    }
+
+    let (pool_pda, _) = derive_pool_pda(program_id, pool_id);
+    let (roots_pda, _) = derive_roots_pda(program_id, pool_id);
+    let (vault_auth, _) = derive_vault_auth_pda(program_id, pool_id);
+    let (escrow_pda, _) = derive_escrow_pda(program_id, pool_id, shard_id);
+    let vault_in_ata = derive_ata(&vault_auth, input_token_program, input_mint);
+    let vault_out_ata = derive_ata(&vault_auth, output_token_program, output_mint);
+    let escrow_in_ata = derive_ata(&escrow_pda, input_token_program, input_mint);
+    let escrow_out_ata = derive_ata(&escrow_pda, output_token_program, output_mint);
+
+    let forbidden: [[u8; 32]; 7] = [
+        program_id.to_bytes(),
+        ELGAMAL_REGISTRY_PROGRAM_ID,
+        pool_pda.to_bytes(),
+        roots_pda.to_bytes(),
+        vault_auth.to_bytes(),
+        vault_in_ata.to_bytes(),
+        vault_out_ata.to_bytes(),
+    ];
+    for meta in action_accounts {
+        if forbidden.contains(&meta.pubkey) {
+            return Err(ClientError::InvalidEncoding(
+                "action_accounts references a forbidden Audren or ElGamal account",
+            ));
+        }
+    }
+
+    let mut promoted = Vec::with_capacity(6 + extra_writable.len());
+    if let Some(p) = payer {
+        promoted.push(*p);
+    }
+    promoted.push(escrow_in_ata);
+    promoted.push(escrow_out_ata);
+    promoted.push(vault_in_ata);
+    promoted.push(vault_out_ata);
+    if let Some(f) = relayer_fee_recipient {
+        promoted.push(*f);
+    }
+    promoted.extend_from_slice(extra_writable);
+
+    let router_accounts = prepare_escrow_accounts_for_audren(action_accounts, &escrow_pda, &promoted);
+    Ok(PreparedExecAction {
+        escrow_pda,
+        vault_auth,
+        vault_in_ata,
+        vault_out_ata,
+        escrow_in_ata,
+        escrow_out_ata,
+        router_accounts,
+    })
+}
+
 const TOKEN_2022_ACCOUNT_TYPE_OFFSET: usize = 165;
 const TOKEN_2022_ACCOUNT_TYPE_MINT: u8 = 1;
 const TOKEN_2022_TLV_START: usize = 166;
 const EXT_TRANSFER_FEE_CONFIG: u16 = 1;
+const EXT_NON_TRANSFERABLE: u16 = 9;
+const EXT_INTEREST_BEARING_CONFIG: u16 = 10;
+const EXT_PERMANENT_DELEGATE: u16 = 12;
+const EXT_TRANSFER_HOOK: u16 = 14;
+const EXT_DEFAULT_ACCOUNT_STATE: u16 = 6;
+const EXT_SCALED_UI_AMOUNT: u16 = 25;
+const EXT_PAUSABLE: u16 = 26;
+
+/// Parse a Token-2022 mint's `TransferHook` TLV extension (`type = 14`, `>= 64 B`) and return
+/// the active hook program ID (`None` if Classic SPL, absent, or `[0u8; 32]`).
+pub fn parse_token2022_transfer_hook(mint_data: &[u8]) -> Option<Address> {
+    if mint_data.len() <= TOKEN_2022_TLV_START
+        || mint_data[TOKEN_2022_ACCOUNT_TYPE_OFFSET] != TOKEN_2022_ACCOUNT_TYPE_MINT
+    {
+        return None;
+    }
+    let mut pos = TOKEN_2022_TLV_START;
+    while pos + 4 <= mint_data.len() {
+        let ext_type = u16::from_le_bytes([mint_data[pos], mint_data[pos + 1]]);
+        if ext_type == 0 {
+            break;
+        }
+        let ext_len = u16::from_le_bytes([mint_data[pos + 2], mint_data[pos + 3]]) as usize;
+        let val_start = pos + 4;
+        let val_end = val_start.checked_add(ext_len)?;
+        if val_end > mint_data.len() {
+            break;
+        }
+        if ext_type == EXT_TRANSFER_HOOK && ext_len >= 64 {
+            let prog: [u8; 32] = mint_data[val_start + 32..val_start + 64].try_into().ok()?;
+            return (prog != [0u8; 32]).then_some(Address::new_from_array(prog));
+        }
+        pos = val_end;
+    }
+    None
+}
+
+/// Derive the canonical SPL TransferHook `ExtraAccountMetaList` PDA
+/// (`["extra-account-metas", mint]` under `hook_program_id`).
+pub fn derive_extra_account_meta_list_pda(
+    mint: &Address,
+    hook_program_id: &Address,
+) -> (Address, u8) {
+    Address::find_program_address(&[b"extra-account-metas", mint.as_ref()], hook_program_id)
+}
+
+/// Fail-closed Token-2022 self-pay safety classifier matching `inspectToken2022UnsafeSelfPay`
+/// in `@audren-xyz/sdk` bit-for-bit. Returns `true` if the mint carries extensions unsafe for
+/// gateway/relayer self-pay fee credit (`NonTransferable`, `PermanentDelegate`, active/mutable
+/// `TransferHook`, `DefaultAccountState=Frozen`, `InterestBearingConfig`, `ScaledUiAmount`,
+/// `Pausable`, mutable `TransferFeeConfig` authority, `> 500 bps` transfer fee, or malformed TLV).
+pub fn inspect_token2022_unsafe_self_pay(mint_data: &[u8]) -> bool {
+    if mint_data.len() == 82 {
+        return false;
+    }
+    if mint_data.len() <= TOKEN_2022_ACCOUNT_TYPE_OFFSET
+        || mint_data[TOKEN_2022_ACCOUNT_TYPE_OFFSET] != TOKEN_2022_ACCOUNT_TYPE_MINT
+        || mint_data[82..TOKEN_2022_ACCOUNT_TYPE_OFFSET]
+            .iter()
+            .any(|&b| b != 0)
+    {
+        return true;
+    }
+    let mut pos = TOKEN_2022_TLV_START;
+    while pos < mint_data.len() {
+        if pos + 4 > mint_data.len() {
+            return true;
+        }
+        let ext_type = u16::from_le_bytes([mint_data[pos], mint_data[pos + 1]]);
+        if ext_type == 0 {
+            break;
+        }
+        let ext_len = u16::from_le_bytes([mint_data[pos + 2], mint_data[pos + 3]]) as usize;
+        let val_start = pos + 4;
+        let Some(val_end) = val_start.checked_add(ext_len) else {
+            return true;
+        };
+        if val_end > mint_data.len() {
+            return true;
+        }
+        match ext_type {
+            EXT_NON_TRANSFERABLE
+            | EXT_PERMANENT_DELEGATE
+            | EXT_INTEREST_BEARING_CONFIG
+            | EXT_SCALED_UI_AMOUNT
+            | EXT_PAUSABLE => return true,
+            EXT_DEFAULT_ACCOUNT_STATE => {
+                if ext_len < 1 || mint_data[val_start] == 2 {
+                    return true;
+                }
+            }
+            EXT_TRANSFER_HOOK => {
+                if ext_len < 64 || mint_data[val_start..val_start + 64].iter().any(|&b| b != 0) {
+                    return true;
+                }
+            }
+            EXT_TRANSFER_FEE_CONFIG => {
+                if ext_len < 108 {
+                    return true;
+                }
+                if mint_data[val_start..val_start + 32].iter().any(|&b| b != 0) {
+                    return true;
+                }
+                let older_bps =
+                    u16::from_le_bytes([mint_data[val_start + 88], mint_data[val_start + 89]]);
+                let newer_bps =
+                    u16::from_le_bytes([mint_data[val_start + 106], mint_data[val_start + 107]]);
+                if older_bps > 500 || newer_bps > 500 {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        pos = val_end;
+    }
+    false
+}
 
 /// Active SPL Token-2022 `TransferFeeConfig` schedule for a given cluster epoch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -346,5 +577,87 @@ mod tests {
     fn default_gateway_urls_match_canonical_endpoints() {
         assert_eq!(DEFAULT_RELAY_URL, "https://relay.audren.xyz");
         assert_eq!(DEFAULT_DEVNET_RELAY_URL, "https://devnet-relay.audren.xyz");
+    }
+
+    #[test]
+    fn token2022_transfer_hook_tlv_and_unsafe_self_pay_inspection() {
+        let hook_prog = Address::new_from_array([0x77u8; 32]);
+        let mint_addr = Address::new_from_array([0x88u8; 32]);
+        let mut buf = vec![0u8; 166 + 4 + 64];
+        buf[44] = 6;
+        buf[45] = 1;
+        buf[TOKEN_2022_ACCOUNT_TYPE_OFFSET] = TOKEN_2022_ACCOUNT_TYPE_MINT;
+        buf[166..168].copy_from_slice(&EXT_TRANSFER_HOOK.to_le_bytes());
+        buf[168..170].copy_from_slice(&64u16.to_le_bytes());
+        buf[170 + 32..170 + 64].copy_from_slice(hook_prog.as_ref());
+
+        assert_eq!(parse_token2022_transfer_hook(&buf), Some(hook_prog));
+        let (pda, _) = derive_extra_account_meta_list_pda(&mint_addr, &hook_prog);
+        assert_ne!(pda, Address::default());
+        assert!(inspect_token2022_unsafe_self_pay(&buf));
+
+        // Zero hook program id -> None
+        let mut zero_hook = buf.clone();
+        zero_hook[170 + 32..170 + 64].fill(0);
+        assert_eq!(parse_token2022_transfer_hook(&zero_hook), None);
+        assert!(!inspect_token2022_unsafe_self_pay(&zero_hook));
+
+        // PermanentDelegate extension -> unsafe self-pay
+        let mut perm_buf = vec![0u8; 166 + 4 + 32];
+        perm_buf[TOKEN_2022_ACCOUNT_TYPE_OFFSET] = TOKEN_2022_ACCOUNT_TYPE_MINT;
+        perm_buf[166..168].copy_from_slice(&EXT_PERMANENT_DELEGATE.to_le_bytes());
+        perm_buf[168..170].copy_from_slice(&32u16.to_le_bytes());
+        perm_buf[170..202].fill(0x33);
+        assert!(inspect_token2022_unsafe_self_pay(&perm_buf));
+    }
+
+    #[test]
+    fn prepare_exec_via_escrow_action_promotes_writability_and_rejects_forbidden_accounts() {
+        let prog = Address::new_from_array(audren_core::AUDREN_PROGRAM_ID);
+        let router = Address::new_from_array([0x11u8; 32]);
+        let (escrow, _) = crate::pda::derive_escrow_pda(&prog, 0, 3);
+        let (pool_pda, _) = crate::pda::derive_pool_pda(&prog, 0);
+        let mint_in = Address::new_from_array([0x22u8; 32]);
+        let mint_out = Address::new_from_array([0x33u8; 32]);
+        let classic = Address::new_from_array(audren_core::CLASSIC_TOKEN_PROGRAM_ID);
+        let external = Address::new_from_array([0x44u8; 32]);
+
+        let prepared = prepare_exec_via_escrow_action(
+            &prog,
+            0,
+            3,
+            &router,
+            &mint_in,
+            &mint_out,
+            &classic,
+            &classic,
+            &[
+                AudrenAccountMeta::readonly(escrow, true),
+                AudrenAccountMeta::readonly(external, false),
+            ],
+            None,
+            None,
+            &[external],
+        )
+        .unwrap();
+        assert!(prepared.router_accounts[0].is_writable && !prepared.router_accounts[0].is_signer);
+        assert!(prepared.router_accounts[1].is_writable);
+
+        // Forbidden Audren pool PDA inside action accounts must fail closed!
+        let err = prepare_exec_via_escrow_action(
+            &prog,
+            0,
+            3,
+            &router,
+            &mint_in,
+            &mint_out,
+            &classic,
+            &classic,
+            &[AudrenAccountMeta::readonly(pool_pda, false)],
+            None,
+            None,
+            &[],
+        );
+        assert!(err.is_err());
     }
 }

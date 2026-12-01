@@ -38,12 +38,18 @@ async function fetchJupiterWithRetry(
     const res = await fetch(`${base}${pathAndQuery}`, {
       method: init?.method ?? 'GET',
       headers,
+      redirect: 'manual',
       body: init?.body,
       signal: AbortSignal.timeout(10_000),
     })
+    if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+      await res.body?.cancel?.().catch(() => {})
+      throw new Error(`Jupiter unexpected HTTP ${res.status} redirect`)
+    }
     if (res.ok || (res.status !== 429 && res.status < 500)) {
       return res
     }
+    await res.body?.cancel?.().catch(() => {})
     lastRes = res
     if (attempt < retryDelays.length) {
       const retryAfter = Number(res.headers.get('retry-after') ?? '')

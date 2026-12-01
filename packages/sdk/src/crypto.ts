@@ -10,12 +10,17 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import {
   DYN_MEMO_HEAD_LEN,
   DYN_MEMO_MAGIC,
+  DYN_REFUND_MAGIC,
   KDF_DOMAIN_BLIND,
   KDF_DOMAIN_DYN_BLIND,
   KDF_DOMAIN_DYN_MASK,
   KDF_DOMAIN_DYN_TWEAK,
   KDF_DOMAIN_MEMO_KEY,
   KDF_DOMAIN_MEMO_NONCE,
+  KDF_DOMAIN_REFUND_BLIND,
+  KDF_DOMAIN_REFUND_MASK_0,
+  KDF_DOMAIN_REFUND_MASK_1,
+  KDF_DOMAIN_REFUND_MASK_2,
   KDF_DOMAIN_TWEAK,
   KDF_DOMAIN_VIEW_TAG,
   MEMO_CT_LEN,
@@ -37,6 +42,7 @@ import {
 
 const utf8Encoder = new TextEncoder();
 const DYN_MAGIC_BYTES = utf8Encoder.encode(DYN_MEMO_MAGIC);
+const DYN_REFUND_MAGIC_BYTES = utf8Encoder.encode(DYN_REFUND_MAGIC);
 const DYN_MASK_LABEL_BYTES = utf8Encoder.encode(KDF_DOMAIN_DYN_MASK);
 const U64_MAX = 0xffff_ffff_ffff_ffffn;
 
@@ -307,27 +313,6 @@ function deriveDynMask72(shared: Uint8Array): Uint8Array {
   return out;
 }
 
-function deriveMemoSecrets(shared: Uint8Array): {
-  viewTag: Uint8Array;
-  aeadKey: Uint8Array;
-  nonce: Uint8Array;
-  tweak: bigint;
-  blinding: bigint;
-  dynTweak: bigint;
-  dynBlinding: bigint;
-  dynMask72: Uint8Array;
-} {
-  const viewTag = sha256Labeled(KDF_DOMAIN_VIEW_TAG, shared).slice(0, 2);
-  const aeadKey = sha256Labeled(KDF_DOMAIN_MEMO_KEY, shared);
-  const nonce = sha256Labeled(KDF_DOMAIN_MEMO_NONCE, shared).slice(0, 12);
-  const tweak = bytes32ToFrMasked(sha256Labeled(KDF_DOMAIN_TWEAK, shared));
-  const blinding = bytes32ToFrMasked(sha256Labeled(KDF_DOMAIN_BLIND, shared));
-  const dynTweak = bytes32ToFrMasked(sha256Labeled(KDF_DOMAIN_DYN_TWEAK, shared));
-  const dynBlinding = bytes32ToFrMasked(sha256Labeled(KDF_DOMAIN_DYN_BLIND, shared));
-  const dynMask72 = deriveDynMask72(shared);
-  return { viewTag, aeadKey, nonce, tweak, blinding, dynTweak, dynBlinding, dynMask72 };
-}
-
 /**
  * Encrypt a versioned `106 B` SoA note memo (`view_tag[2] || epk[32] || ct[72]`) with
  * `34 B` AEAD AAD (`view_tag[2] || epk[32]`) and `56 B` plaintext
@@ -368,33 +353,48 @@ export function encryptNoteMemo(
   if (!shared) {
     throw new Error('Low-order X25519 recipientViewPk (non-contributory shared secret)');
   }
-  const { viewTag, aeadKey, nonce, tweak, blinding } = deriveMemoSecrets(shared);
+  let aeadKey: Uint8Array | null = null;
+  let nonce: Uint8Array | null = null;
+  let plain: Uint8Array | null = null;
+  try {
+    const viewTag = sha256Labeled(KDF_DOMAIN_VIEW_TAG, shared).slice(0, 2);
+    aeadKey = sha256Labeled(KDF_DOMAIN_MEMO_KEY, shared);
+    nonce = sha256Labeled(KDF_DOMAIN_MEMO_NONCE, shared).slice(0, 12);
+    const tweak = bytes32ToFrMasked(sha256Labeled(KDF_DOMAIN_TWEAK, shared));
+    const blinding = bytes32ToFrMasked(sha256Labeled(KDF_DOMAIN_BLIND, shared));
 
-  const aad = new Uint8Array(DYN_MEMO_HEAD_LEN);
-  aad.set(viewTag, 0);
-  aad.set(ephPub, 2);
+    const aad = new Uint8Array(DYN_MEMO_HEAD_LEN);
+    aad.set(viewTag, 0);
+    aad.set(ephPub, 2);
 
-  const plain = new Uint8Array(MEMO_PLAINTEXT_LEN);
-  new DataView(plain.buffer).setBigUint64(0, amount, true);
-  plain.set(mint32, 8);
-  plain[40] = MEMO_VERSION_V1;
-  plain[41] = 0;
-  if (paymentId) {
-    plain.set(paymentId, 42);
+    plain = new Uint8Array(MEMO_PLAINTEXT_LEN);
+    new DataView(plain.buffer).setBigUint64(0, amount, true);
+    plain.set(mint32, 8);
+    plain[40] = MEMO_VERSION_V1;
+    plain[41] = 0;
+    if (paymentId) {
+      plain.set(paymentId, 42);
+    }
+    const ct72 = chacha20Poly1305Encrypt(aeadKey, nonce, plain, aad);
+
+    const memo = new Uint8Array(MEMO_ENTRY_WIRE_LEN);
+    memo.set(aad, 0);
+    memo.set(ct72, DYN_MEMO_HEAD_LEN);
+    return { tweak, blinding, memo };
+  } finally {
+    shared.fill(0);
+    aeadKey?.fill(0);
+    nonce?.fill(0);
+    plain?.fill(0);
   }
-  const ct72 = chacha20Poly1305Encrypt(aeadKey, nonce, plain, aad);
-
-  const memo = new Uint8Array(MEMO_ENTRY_WIRE_LEN);
-  memo.set(aad, 0);
-  memo.set(ct72, DYN_MEMO_HEAD_LEN);
-  return { tweak, blinding, memo };
 }
 
 /**
- * Prepare domain-separated XOR-masked `72 B` `AUD1DYN1` dynamic swap memo parameters for
- * `ExecViaEscrow`. Rejects low-order X25519 recipient public keys.
+ * Prepare domain-separated XOR-masked `72 B` `AUD1DYN1` (and optional `AUD1RFD1` refund)
+ * dynamic memo parameters for any `ExecViaEscrow` DeFi action (swaps, lending, staking, vaults).
+ * Rejects low-order X25519 recipient public keys.
  */
-export function prepareDynamicSwapMemo(
+export function prepareDynamicNoteMemo(
   recipientViewPk: Uint8Array,
   ephSecret32: Uint8Array,
 ): { tweak: bigint; blinding: bigint; dynHead34: Uint8Array; dynMask72: Uint8Array } {
@@ -411,12 +411,29 @@ export function prepareDynamicSwapMemo(
   if (!shared) {
     throw new Error('Low-order X25519 recipientViewPk (non-contributory shared secret)');
   }
-  const { viewTag, dynTweak, dynBlinding, dynMask72 } = deriveMemoSecrets(shared);
+  try {
+    const viewTag = sha256Labeled(KDF_DOMAIN_VIEW_TAG, shared).slice(0, 2);
+    const dynTweak = bytes32ToFrMasked(sha256Labeled(KDF_DOMAIN_DYN_TWEAK, shared));
+    const dynBlinding = bytes32ToFrMasked(sha256Labeled(KDF_DOMAIN_DYN_BLIND, shared));
+    const dynMask72 = deriveDynMask72(shared);
 
-  const dynHead34 = new Uint8Array(DYN_MEMO_HEAD_LEN);
-  dynHead34.set(viewTag, 0);
-  dynHead34.set(ephPub, 2);
-  return { tweak: dynTweak, blinding: dynBlinding, dynHead34, dynMask72 };
+    const dynHead34 = new Uint8Array(DYN_MEMO_HEAD_LEN);
+    dynHead34.set(viewTag, 0);
+    dynHead34.set(ephPub, 2);
+    return { tweak: dynTweak, blinding: dynBlinding, dynHead34, dynMask72 };
+  } finally {
+    shared.fill(0);
+  }
+}
+
+/**
+ * Backward-compatible alias for {@link prepareDynamicNoteMemo}.
+ */
+export function prepareDynamicSwapMemo(
+  recipientViewPk: Uint8Array,
+  ephSecret32: Uint8Array,
+): { tweak: bigint; blinding: bigint; dynHead34: Uint8Array; dynMask72: Uint8Array } {
+  return prepareDynamicNoteMemo(recipientViewPk, ephSecret32);
 }
 
 const KDF_DOMAIN_HIT_DEDUP = 'audren/v1/hit_dedup';
@@ -443,90 +460,157 @@ function decryptMemoPayloadInternal(
   if (!shared) {
     return null;
   }
-  const {
-    viewTag: expVt,
-    aeadKey,
-    nonce,
-    tweak,
-    blinding,
-    dynTweak,
-    dynBlinding,
-    dynMask72,
-  } = deriveMemoSecrets(shared);
-  if (expVt[0] !== viewTag[0] || expVt[1] !== viewTag[1]) {
-    shared.fill(0);
-    return null;
-  }
-
-  const aad = new Uint8Array(DYN_MEMO_HEAD_LEN);
-  aad.set(viewTag, 0);
-  aad.set(epk, 2);
-
-  let memo: DecryptedMemo | null = null;
-  const plain = chacha20Poly1305Decrypt(aeadKey, nonce, ct72, aad);
-  if (plain !== null) {
-    if (plain.byteLength !== MEMO_PLAINTEXT_LEN || plain[40] !== MEMO_VERSION_V1) {
-      plain.fill(0);
-      shared.fill(0);
+  let aeadKey: Uint8Array | null = null;
+  let nonce: Uint8Array | null = null;
+  let dynMask72: Uint8Array | null = null;
+  let plain: Uint8Array | null = null;
+  const unmasked = new Uint8Array(MEMO_CT_LEN);
+  try {
+    // Fast-path 2-byte view-tag check BEFORE deriving full AEAD / dynamic key material
+    const expVt = sha256Labeled(KDF_DOMAIN_VIEW_TAG, shared);
+    if (expVt[0] !== viewTag[0] || expVt[1] !== viewTag[1]) {
       return null;
     }
-    const dv = new DataView(plain.buffer, plain.byteOffset, plain.byteLength);
-    memo = {
-      tweak,
-      blinding,
-      amount: dv.getBigUint64(0, true),
-      mint: plain.slice(8, 40),
-      memoVersion: plain[40]!,
-      memoFlags: plain[41]!,
-      paymentId: plain.slice(42, 42 + MEMO_PAYMENT_ID_LEN),
-      isDynamic: false,
-    };
-    plain.fill(0);
-  } else {
-    const unmasked = new Uint8Array(MEMO_CT_LEN);
-    for (let i = 0; i < MEMO_CT_LEN; i++) {
-      unmasked[i] = ct72[i]! ^ dynMask72[i]!;
-    }
-    let magicOk = true;
-    for (let i = 0; i < 8; i++) {
-      if (unmasked[i] !== DYN_MAGIC_BYTES[i]) {
-        magicOk = false;
-        break;
+
+    aeadKey = sha256Labeled(KDF_DOMAIN_MEMO_KEY, shared);
+    nonce = sha256Labeled(KDF_DOMAIN_MEMO_NONCE, shared).slice(0, 12);
+
+    const aad = new Uint8Array(DYN_MEMO_HEAD_LEN);
+    aad.set(viewTag, 0);
+    aad.set(epk, 2);
+
+    let memo: DecryptedMemo | null = null;
+    let isRefund = false;
+    plain = chacha20Poly1305Decrypt(aeadKey, nonce, ct72, aad);
+    if (plain !== null) {
+      if (plain.byteLength !== MEMO_PLAINTEXT_LEN || plain[40] !== MEMO_VERSION_V1) {
+        return null;
       }
-    }
-    let paddingOk = magicOk;
-    if (paddingOk) {
-      let padOr = 0;
-      for (let i = 48; i < MEMO_CT_LEN; i++) {
-        padOr |= unmasked[i]!;
-      }
-      paddingOk = padOr === 0;
-    }
-    if (paddingOk) {
-      const dv = new DataView(unmasked.buffer);
+      const tweak = bytes32ToFrMasked(sha256Labeled(KDF_DOMAIN_TWEAK, shared));
+      const blinding = bytes32ToFrMasked(sha256Labeled(KDF_DOMAIN_BLIND, shared));
+      const dv = new DataView(plain.buffer, plain.byteOffset, plain.byteLength);
       memo = {
-        tweak: dynTweak,
-        blinding: dynBlinding,
-        amount: dv.getBigUint64(8, true),
-        mint: unmasked.slice(16, 48),
-        memoVersion: MEMO_VERSION_V1,
-        memoFlags: 0,
-        paymentId: new Uint8Array(MEMO_PAYMENT_ID_LEN),
-        isDynamic: true,
+        tweak,
+        blinding,
+        amount: dv.getBigUint64(0, true),
+        mint: plain.slice(8, 40),
+        memoVersion: plain[40]!,
+        memoFlags: plain[41]!,
+        paymentId: plain.slice(42, 42 + MEMO_PAYMENT_ID_LEN),
+        isDynamic: false,
       };
+    } else {
+      const dynTweak = bytes32ToFrMasked(sha256Labeled(KDF_DOMAIN_DYN_TWEAK, shared));
+      const dynBlinding = bytes32ToFrMasked(sha256Labeled(KDF_DOMAIN_DYN_BLIND, shared));
+      dynMask72 = deriveDynMask72(shared);
+      for (let i = 0; i < MEMO_CT_LEN; i++) {
+        unmasked[i] = ct72[i]! ^ dynMask72[i]!;
+      }
+      let magicOk = true;
+      for (let i = 0; i < 8; i++) {
+        if (unmasked[i] !== DYN_MAGIC_BYTES[i]) {
+          magicOk = false;
+          break;
+        }
+      }
+      let paddingOk = magicOk;
+      if (paddingOk) {
+        let padOr = 0;
+        for (let i = 48; i < MEMO_CT_LEN; i++) {
+          padOr |= unmasked[i]!;
+        }
+        paddingOk = padOr === 0;
+      }
+      if (paddingOk) {
+        const dv = new DataView(unmasked.buffer);
+        memo = {
+          tweak: dynTweak,
+          blinding: dynBlinding,
+          amount: dv.getBigUint64(8, true),
+          mint: unmasked.slice(16, 48),
+          memoVersion: MEMO_VERSION_V1,
+          memoFlags: 0,
+          paymentId: new Uint8Array(MEMO_PAYMENT_ID_LEN),
+          isDynamic: true,
+        };
+      } else {
+        // Check v1.5.0 lossless dynamic refund note (`AUD1RFD1`, `EXEC_FLAG_REFUND_LEFTOVER`)
+        const m0 = sha256Labeled(KDF_DOMAIN_REFUND_MASK_0, dynMask72);
+        const m1 = sha256Labeled(KDF_DOMAIN_REFUND_MASK_1, dynMask72);
+        const m2 = sha256Labeled(KDF_DOMAIN_REFUND_MASK_2, dynMask72);
+        try {
+          for (let i = 0; i < 32; i++) {
+            unmasked[i] = ct72[i]! ^ m0[i]!;
+            unmasked[32 + i] = ct72[32 + i]! ^ m1[i]!;
+          }
+          for (let i = 0; i < 8; i++) {
+            unmasked[64 + i] = ct72[64 + i]! ^ m2[i]!;
+          }
+        } finally {
+          m0.fill(0);
+          m1.fill(0);
+          m2.fill(0);
+        }
+        let rfdMagicOk = true;
+        for (let i = 0; i < 8; i++) {
+          if (unmasked[i] !== DYN_REFUND_MAGIC_BYTES[i]) {
+            rfdMagicOk = false;
+            break;
+          }
+        }
+        let rfdPadOk = rfdMagicOk;
+        if (rfdPadOk) {
+          let padOr = 0;
+          for (let i = 48; i < MEMO_CT_LEN; i++) {
+            padOr |= unmasked[i]!;
+          }
+          rfdPadOk = padOr === 0;
+        }
+        if (rfdPadOk) {
+          const dynBlindBe = frToBeBytes(dynBlinding);
+          const rfdBlind = bytes32ToFrMasked(sha256Labeled(KDF_DOMAIN_REFUND_BLIND, dynBlindBe));
+          dynBlindBe.fill(0);
+          const dv = new DataView(unmasked.buffer);
+          isRefund = true;
+          memo = {
+            tweak: dynTweak,
+            blinding: rfdBlind,
+            amount: dv.getBigUint64(8, true),
+            mint: unmasked.slice(16, 48),
+            memoVersion: MEMO_VERSION_V1,
+            memoFlags: 1,
+            paymentId: new Uint8Array(MEMO_PAYMENT_ID_LEN),
+            isDynamic: true,
+          };
+        }
+      }
     }
+    if (!memo) {
+      return null;
+    }
+    // Domain-separate Pass 1D dedup tag so `AUD1DYN1` output notes and `AUD1RFD1` refund notes
+    // from the same `ExecViaEscrow` tx never collide while preserving Curve25519 torsion collapse.
+    let dedupTag: Uint8Array;
+    if (isRefund) {
+      const lb = utf8Encoder.encode(KDF_DOMAIN_HIT_DEDUP);
+      const buf = new Uint8Array(lb.byteLength + 33);
+      buf.set(lb, 0);
+      buf.set(shared, lb.byteLength);
+      buf[lb.byteLength + 32] = 2;
+      dedupTag = sha256(buf);
+      buf.fill(0);
+    } else {
+      dedupTag = sha256Labeled(KDF_DOMAIN_HIT_DEDUP, shared);
+    }
+    return { memo, dedupTag };
+  } finally {
+    shared.fill(0);
+    aeadKey?.fill(0);
+    nonce?.fill(0);
+    dynMask72?.fill(0);
+    plain?.fill(0);
     unmasked.fill(0);
   }
-  if (!memo) {
-    shared.fill(0);
-    return null;
-  }
-  // Key cross-subtree Pass 1D hit deduplication on the X25519 shared secret (domain-separated)
-  // so all 16 Curve25519 torsion + bit-255 + non-canonical `epk` equivalents for `AUD1DYN1`
-  // dynamic swap memos collapse into a single deduplication entry.
-  const dedupTag = sha256Labeled(KDF_DOMAIN_HIT_DEDUP, shared);
-  shared.fill(0);
-  return { memo, dedupTag };
 }
 
 const PUBLIC_CANON_EPK_SCALAR = new Uint8Array(32);

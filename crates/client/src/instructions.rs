@@ -9,12 +9,14 @@ use audren_core::{
     instruction::{
         ASSET_MODE_PRIVATE, ASSET_MODE_PUBLIC, CTX_DOMAIN_EXEC_VIA_ESCROW,
         CTX_DOMAIN_ROUTER_ACCOUNTS, CTX_DOMAIN_TRANSACT, DEPOSIT_FLAG_FEE_FROM_AMOUNT,
-        DEPOSIT_FLAG_NATIVE_SOL, EXEC_FLAG_FEE_ON_OUTPUT, GROTH16_PROOF_LEN, OPEN_PAGE_KIND_MEMO,
-        OPEN_PAGE_KIND_NULLIFIER, OPEN_PAGE_KIND_SUBROOT, OPEN_PAGE_KIND_SUBTREE,
-        OPEN_PAGE_WIRE_LEN, TAG_DEPOSIT, TAG_EXEC_VIA_ESCROW, TAG_INIT_LANE, TAG_INIT_POOL,
-        TAG_INIT_ROOT_HISTORY, TAG_OPEN_PAGE, TAG_SET_PAUSED, TAG_TRANSACT, TAG_UPDATE_POOL,
-        UPDATE_POOL_ACCEPT_AUTHORITY, UPDATE_POOL_PARAMS, UPDATE_POOL_PROPOSE_AUTHORITY,
-        UPDATE_POOL_RENOUNCE_AUTHORITY, WITHDRAW_FLAG_UNWRAP_WSOL,
+        DEPOSIT_FLAG_NATIVE_SOL, EXEC_EXT_FLAG_NATIVE_SOL_OUT,
+        EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS, EXEC_FLAG_EXTENDED, EXEC_FLAG_FEE_ON_OUTPUT,
+        EXEC_FLAG_NATIVE_SOL_IN, EXEC_FLAG_REFUND_LEFTOVER, EXEC_FLAG_ZERO_OUTPUT,
+        GROTH16_PROOF_LEN, OPEN_PAGE_KIND_MEMO, OPEN_PAGE_KIND_NULLIFIER, OPEN_PAGE_KIND_SUBROOT,
+        OPEN_PAGE_KIND_SUBTREE, OPEN_PAGE_WIRE_LEN, TAG_DEPOSIT, TAG_EXEC_VIA_ESCROW,
+        TAG_INIT_LANE, TAG_INIT_POOL, TAG_INIT_ROOT_HISTORY, TAG_OPEN_PAGE, TAG_SET_PAUSED,
+        TAG_TRANSACT, TAG_UPDATE_POOL, UPDATE_POOL_ACCEPT_AUTHORITY, UPDATE_POOL_PARAMS,
+        UPDATE_POOL_PROPOSE_AUTHORITY, UPDATE_POOL_RENOUNCE_AUTHORITY, WITHDRAW_FLAG_UNWRAP_WSOL,
     },
     layout::{
         DYN_MEMO_HEAD_LEN, MAX_LEAVES_PER_LANE, MEMO_CT_LEN, MEMO_ENTRY_WIRE_LEN,
@@ -115,6 +117,61 @@ pub struct ExecCtxWritableAccounts {
     pub escrow_out_ata: Option<Address>,
     pub vault_in_ata: Option<Address>,
     pub vault_out_ata: Option<Address>,
+}
+
+/// Protocol-neutral `ExecViaEscrow` (`Tag 6`) execution mode flags (`v1.5.0`, 100% backward-compatible).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExecViaEscrowOptions {
+    /// Deduct `relayer_fee_amount` from `asset_out` after CPI (`EXEC_FLAG_FEE_ON_OUTPUT`).
+    pub fee_on_output: bool,
+    /// Mint any `0 < leftover_in < funded_in_delta` back as a lossless shielded refund note (`EXEC_FLAG_REFUND_LEFTOVER`).
+    pub refund_leftover: bool,
+    /// Execute a zero-output DeFi action without output sweep or dynamic note (`EXEC_FLAG_ZERO_OUTPUT`).
+    pub zero_output: bool,
+    /// Unwrap `amount_in` WSOL via 1-shot `audren_unwrap` (`in_leg[3]`) into Native SOL on `escrow_acc` (`EXEC_FLAG_NATIVE_SOL_IN`).
+    pub native_sol_in: bool,
+    /// Receive Native SOL output on `escrow_acc` (`out_leg[3] == escrow_acc`) and wrap via `SyncNative` (`EXEC_EXT_FLAG_NATIVE_SOL_OUT`).
+    pub native_sol_out: bool,
+    /// Separate trailing Token-2022 `hook_accounts` from `router_accounts` (`EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS`).
+    pub separate_hook_accounts: bool,
+}
+
+impl ExecViaEscrowOptions {
+    pub fn ext_flags(&self) -> u8 {
+        (if self.native_sol_out {
+            EXEC_EXT_FLAG_NATIVE_SOL_OUT
+        } else {
+            0
+        }) | (if self.separate_hook_accounts {
+            EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS
+        } else {
+            0
+        })
+    }
+
+    pub fn exec_flags(&self) -> u8 {
+        (if self.fee_on_output {
+            EXEC_FLAG_FEE_ON_OUTPUT
+        } else {
+            0
+        }) | (if self.refund_leftover {
+            EXEC_FLAG_REFUND_LEFTOVER
+        } else {
+            0
+        }) | (if self.zero_output {
+            EXEC_FLAG_ZERO_OUTPUT
+        } else {
+            0
+        }) | (if self.native_sol_in {
+            EXEC_FLAG_NATIVE_SOL_IN
+        } else {
+            0
+        }) | (if self.ext_flags() != 0 {
+            EXEC_FLAG_EXTENDED
+        } else {
+            0
+        })
+    }
 }
 
 /// Validate `(root_ring_kind, root_ring_idx)` against `GlobalRootHistory` ring capacities.
@@ -880,6 +937,135 @@ pub fn collect_exec_writable_pubkeys(
     out
 }
 
+/// Fallible exact `ExecViaEscrow` (`0x06`) `ctx_hash` supporting all `v1.5.0` protocol-neutral
+/// execution options (`ExecViaEscrowOptions`) and full transaction-wide writability promotion.
+#[allow(clippy::too_many_arguments)]
+pub fn try_compute_exec_ctx_hash_v2(
+    program_id: &Address,
+    pool_id: u32,
+    vk_id: u8,
+    out_lane_id: u8,
+    escrow_shard: u8,
+    change_mask: u8,
+    options: ExecViaEscrowOptions,
+    asset_in: &[u8; 32],
+    amount_in: u64,
+    relayer_fee_amount: u64,
+    relayer_fee_recipient: Option<&Address>,
+    asset_out: &[u8; 32],
+    min_amount_out: u64,
+    router_prog: &Address,
+    router_accounts: &[AudrenAccountMeta],
+    writable_accounts: Option<&ExecCtxWritableAccounts>,
+    extra_writable_pubkeys: &[Address],
+    out_stealth_owner: &[u8; 32],
+    out_blinding: &[u8; 32],
+    dyn_memo_head: &[u8; DYN_MEMO_HEAD_LEN],
+    dyn_mask_72: &[u8; MEMO_CT_LEN],
+    router_ix_data: &[u8],
+    change_memos: &[u8],
+) -> Result<Fr, ClientError> {
+    if (out_lane_id as usize) >= NUM_LANES {
+        return Err(ClientError::InvalidEncoding("out_lane_id out of range"));
+    }
+    if (escrow_shard as usize) >= NUM_ESCROW_SHARDS {
+        return Err(ClientError::InvalidEncoding("escrow_shard out of range"));
+    }
+    if change_mask > 0b11 {
+        return Err(ClientError::InvalidEncoding("change_mask must be 0..=3"));
+    }
+    if options.fee_on_output && (relayer_fee_amount == 0 || options.zero_output) {
+        return Err(ClientError::InvalidEncoding(
+            "fee_on_output requires relayer_fee_amount > 0 and !zero_output",
+        ));
+    }
+    if options.zero_output && (min_amount_out != 0 || options.native_sol_out) {
+        return Err(ClientError::InvalidEncoding(
+            "zero_output requires min_amount_out == 0 and !native_sol_out",
+        ));
+    }
+    let same_mint = asset_in == asset_out;
+    let escrow_aliases = same_mint && (options.native_sol_in == options.native_sol_out);
+    if escrow_aliases && !options.zero_output && options.refund_leftover {
+        return Err(ClientError::InvalidEncoding(
+            "refund_leftover cannot be combined with same-mint non-zero-output ExecViaEscrow",
+        ));
+    }
+    let num_changes = (change_mask & 1) as usize + ((change_mask >> 1) & 1) as usize;
+    if change_memos.len() != num_changes * MEMO_ENTRY_WIRE_LEN {
+        return Err(ClientError::InvalidEncoding(
+            "change_memos length must equal popcount(change_mask) * 106",
+        ));
+    }
+    if router_accounts.is_empty() || router_accounts.len() > 64 {
+        return Err(ClientError::InvalidEncoding(
+            "router_accounts length must be in 1..=64",
+        ));
+    }
+    let router_ix_len = u16::try_from(router_ix_data.len()).map_err(|_| {
+        ClientError::InvalidEncoding("router_ix_data length exceeds u16::MAX")
+    })?;
+    let fee_rec_bytes: [u8; 32] = if relayer_fee_amount > 0 {
+        relayer_fee_recipient
+            .ok_or(ClientError::InvalidEncoding(
+                "relayer_fee_recipient required when relayer_fee_amount > 0",
+            ))?
+            .to_bytes()
+    } else {
+        [0u8; 32]
+    };
+
+    let (escrow_pda, _) = derive_escrow_pda(program_id, pool_id, escrow_shard);
+    let extra_writable = collect_exec_writable_pubkeys(
+        writable_accounts,
+        relayer_fee_amount,
+        relayer_fee_recipient,
+        extra_writable_pubkeys,
+    );
+    let normalized_router_accs =
+        prepare_escrow_accounts_for_audren(router_accounts, &escrow_pda, &extra_writable);
+    let router_accs_hash = compute_router_accounts_hash(&normalized_router_accs);
+
+    let ext_flags = options.ext_flags();
+    let exec_flags_hi = options.exec_flags() >> 3;
+    let flags_buf = [
+        vk_id,
+        out_lane_id,
+        escrow_shard,
+        change_mask,
+        exec_flags_hi,
+        ext_flags,
+    ];
+    let flags_slice: &[u8] = if ext_flags != 0 {
+        &flags_buf[..6]
+    } else {
+        &flags_buf[..5]
+    };
+
+    let mut h = Sha256::new();
+    h.update(CTX_DOMAIN_EXEC_VIA_ESCROW);
+    h.update(program_id.as_ref());
+    h.update(pool_id.to_le_bytes());
+    h.update(flags_slice);
+    h.update(asset_in);
+    h.update(amount_in.to_le_bytes());
+    h.update(relayer_fee_amount.to_le_bytes());
+    h.update(fee_rec_bytes);
+    h.update(asset_out);
+    h.update(min_amount_out.to_le_bytes());
+    h.update(router_prog.as_ref());
+    h.update(router_accs_hash);
+    h.update(out_stealth_owner);
+    h.update(out_blinding);
+    h.update(dyn_memo_head);
+    h.update(dyn_mask_72);
+    h.update(router_ix_len.to_le_bytes());
+    h.update(router_ix_data);
+    h.update(change_memos);
+    let digest: [u8; 32] = h.finalize().into();
+    Ok(mask_to_fr(&digest))
+}
+
 /// Fallible exact `ExecViaEscrow` (`0x06`) `ctx_hash` matching `program/src/lib.rs` bit-for-bit,
 /// with full writability-promotion parity against `build_exec_via_escrow` (covering `payer`,
 /// `escrow_pda`, `escrow_in_ata`, `escrow_out_ata`, `vault_in_ata`, `vault_out_ata`,
@@ -910,72 +1096,34 @@ pub fn try_compute_exec_ctx_hash_with_writable(
     router_ix_data: &[u8],
     change_memos: &[u8],
 ) -> Result<Fr, ClientError> {
-    if (out_lane_id as usize) >= NUM_LANES {
-        return Err(ClientError::InvalidEncoding("out_lane_id out of range"));
-    }
-    if (escrow_shard as usize) >= NUM_ESCROW_SHARDS {
-        return Err(ClientError::InvalidEncoding("escrow_shard out of range"));
-    }
-    if change_mask > 0b11 {
-        return Err(ClientError::InvalidEncoding("change_mask must be 0..=3"));
-    }
-    if u16::try_from(router_accounts.len()).is_err() {
-        return Err(ClientError::InvalidEncoding(
-            "router_accounts length exceeds u16::MAX",
-        ));
-    }
-    let router_ix_len = u16::try_from(router_ix_data.len()).map_err(|_| {
-        ClientError::InvalidEncoding("router_ix_data length exceeds u16::MAX")
-    })?;
-    let fee_rec_bytes: [u8; 32] = if relayer_fee_amount > 0 {
-        relayer_fee_recipient
-            .ok_or(ClientError::InvalidEncoding(
-                "relayer_fee_recipient required when relayer_fee_amount > 0",
-            ))?
-            .to_bytes()
-    } else {
-        [0u8; 32]
-    };
-
-    let (escrow_pda, _) = derive_escrow_pda(program_id, pool_id, escrow_shard);
-    let extra_writable = collect_exec_writable_pubkeys(
-        writable_accounts,
-        relayer_fee_amount,
-        relayer_fee_recipient,
-        extra_writable_pubkeys,
-    );
-    let normalized_router_accs =
-        prepare_escrow_accounts_for_audren(router_accounts, &escrow_pda, &extra_writable);
-    let router_accs_hash = compute_router_accounts_hash(&normalized_router_accs);
-
-    let mut h = Sha256::new();
-    h.update(CTX_DOMAIN_EXEC_VIA_ESCROW);
-    h.update(program_id.as_ref());
-    h.update(pool_id.to_le_bytes());
-    h.update([
+    try_compute_exec_ctx_hash_v2(
+        program_id,
+        pool_id,
         vk_id,
         out_lane_id,
         escrow_shard,
         change_mask,
-        u8::from(fee_on_output),
-    ]);
-    h.update(asset_in);
-    h.update(amount_in.to_le_bytes());
-    h.update(relayer_fee_amount.to_le_bytes());
-    h.update(fee_rec_bytes);
-    h.update(asset_out);
-    h.update(min_amount_out.to_le_bytes());
-    h.update(router_prog.as_ref());
-    h.update(router_accs_hash);
-    h.update(out_stealth_owner);
-    h.update(out_blinding);
-    h.update(dyn_memo_head);
-    h.update(dyn_mask_72);
-    h.update(router_ix_len.to_le_bytes());
-    h.update(router_ix_data);
-    h.update(change_memos);
-    let digest: [u8; 32] = h.finalize().into();
-    Ok(mask_to_fr(&digest))
+        ExecViaEscrowOptions {
+            fee_on_output,
+            ..ExecViaEscrowOptions::default()
+        },
+        asset_in,
+        amount_in,
+        relayer_fee_amount,
+        relayer_fee_recipient,
+        asset_out,
+        min_amount_out,
+        router_prog,
+        router_accounts,
+        writable_accounts,
+        extra_writable_pubkeys,
+        out_stealth_owner,
+        out_blinding,
+        dyn_memo_head,
+        dyn_mask_72,
+        router_ix_data,
+        change_memos,
+    )
 }
 
 /// Fallible exact `ExecViaEscrow` (`0x06`) `ctx_hash` matching `program/src/lib.rs` bit-for-bit.
@@ -1594,6 +1742,23 @@ pub fn try_build_transact(
         AudrenAccountMeta::writable(roots_addr, false)
     };
 
+    let sub_addr = derive_subtree_pda(&program_id, pool_id, out_lane_id, out_sub_seq).0;
+    let sr_addr = derive_subroot_pda(&program_id, pool_id, out_lane_id, out_root_seq).0;
+    let memo_addr = derive_memo_pda(&program_id, pool_id, out_lane_id, out_memo_seq).0;
+    let (sub_meta, sr_meta, memo_meta) = if output_mask == 0 {
+        (
+            AudrenAccountMeta::readonly(sub_addr, false),
+            AudrenAccountMeta::readonly(sr_addr, false),
+            AudrenAccountMeta::readonly(memo_addr, false),
+        )
+    } else {
+        (
+            AudrenAccountMeta::writable(sub_addr, false),
+            AudrenAccountMeta::writable(sr_addr, false),
+            AudrenAccountMeta::writable(memo_addr, false),
+        )
+    };
+
     let mut accounts = vec![
         AudrenAccountMeta::writable(payer, true),
         AudrenAccountMeta::readonly(derive_pool_pda(&program_id, pool_id).0, false),
@@ -1605,18 +1770,9 @@ pub fn try_build_transact(
             derive_lane_rent_pda(&program_id, pool_id, out_lane_id).0,
             false,
         ),
-        AudrenAccountMeta::writable(
-            derive_subtree_pda(&program_id, pool_id, out_lane_id, out_sub_seq).0,
-            false,
-        ),
-        AudrenAccountMeta::writable(
-            derive_subroot_pda(&program_id, pool_id, out_lane_id, out_root_seq).0,
-            false,
-        ),
-        AudrenAccountMeta::writable(
-            derive_memo_pda(&program_id, pool_id, out_lane_id, out_memo_seq).0,
-            false,
-        ),
+        sub_meta,
+        sr_meta,
+        memo_meta,
         AudrenAccountMeta::writable(
             derive_nf_page_pda(&program_id, pool_id, out_lane_id, out_nf_seq).0,
             false,
@@ -1752,6 +1908,285 @@ pub fn build_transact(
     .expect("valid Transact parameters")
 }
 
+/// Fallible `ExecViaEscrow` (`0x06`) builder supporting all `v1.5.0` protocol-neutral options
+/// (`ExecViaEscrowOptions`) and optional separated Token-2022 `hook_accounts`.
+#[allow(clippy::too_many_arguments)]
+pub fn try_build_exec_via_escrow_v2(
+    program_id: Address,
+    payer: Address,
+    pool_id: u32,
+    vk_id: u8,
+    root_ring_kind: u8,
+    root_ring_idx: u8,
+    out_lane_id: u8,
+    out_sub_seq: u64,
+    out_root_seq: u64,
+    out_memo_seq: u64,
+    out_nf_seq: u64,
+    escrow_shard: u8,
+    change_mask: u8,
+    options: ExecViaEscrowOptions,
+    in_leg: (Address, Address, Address, Address), // (mint, vault_ata, escrow_ata OR unwrap_pda, token_prog)
+    out_leg: (Address, Address, Address, Address), // (mint, vault_ata, escrow_ata OR escrow_pda, token_prog)
+    relayer_fee_amount: u64,
+    relayer_fee_recipient: Option<Address>,
+    rollover: (Option<u64>, Option<u64>, Option<u64>),
+    proof_192: &[u8; GROTH16_PROOF_LEN],
+    nf0: &[u8; 32],
+    nf1: &[u8; 32],
+    cm0: &[u8; 32],
+    cm1: &[u8; 32],
+    cm2: &[u8; 32],
+    amount_in: u64,
+    min_amount_out: u64,
+    out_stealth_owner: &[u8; 32],
+    out_blinding: &[u8; 32],
+    dyn_memo_head: &[u8; DYN_MEMO_HEAD_LEN],
+    dyn_mask_72: &[u8; MEMO_CT_LEN],
+    router_prog: Address,
+    router_ix_data: &[u8],
+    router_accounts: Vec<AudrenAccountMeta>,
+    hook_accounts: &[AudrenAccountMeta],
+    extra_writable_pubkeys: &[Address],
+    change_memos: &[u8],
+) -> Result<AudrenInstruction, ClientError> {
+    validate_root_ring(root_ring_kind, root_ring_idx)?;
+    if (out_lane_id as usize) >= NUM_LANES {
+        return Err(ClientError::InvalidEncoding("out_lane_id out of range"));
+    }
+    if (escrow_shard as usize) >= NUM_ESCROW_SHARDS {
+        return Err(ClientError::InvalidEncoding("escrow_shard out of range"));
+    }
+    if change_mask > 0b11 {
+        return Err(ClientError::InvalidEncoding("change_mask must be 0..=3"));
+    }
+    if options.fee_on_output && (relayer_fee_amount == 0 || options.zero_output) {
+        return Err(ClientError::InvalidEncoding(
+            "fee_on_output requires relayer_fee_amount > 0 and !zero_output",
+        ));
+    }
+    if options.zero_output && (min_amount_out != 0 || options.native_sol_out) {
+        return Err(ClientError::InvalidEncoding(
+            "zero_output requires min_amount_out == 0 and !native_sol_out",
+        ));
+    }
+    let same_mint = in_leg.0 == out_leg.0;
+    let escrow_aliases = same_mint && (options.native_sol_in == options.native_sol_out);
+    if escrow_aliases && !options.zero_output && options.refund_leftover {
+        return Err(ClientError::InvalidEncoding(
+            "refund_leftover cannot be combined with same-mint non-zero-output ExecViaEscrow",
+        ));
+    }
+    if !options.separate_hook_accounts && !hook_accounts.is_empty() {
+        return Err(ClientError::InvalidEncoding(
+            "hook_accounts requires options.separate_hook_accounts = true",
+        ));
+    }
+    if router_accounts.is_empty() || router_accounts.len() > 64 {
+        return Err(ClientError::InvalidEncoding(
+            "router_accounts length must be in 1..=64",
+        ));
+    }
+    if hook_accounts.len() > 64 {
+        return Err(ClientError::InvalidEncoding(
+            "hook_accounts length exceeds 64",
+        ));
+    }
+    let num_changes = (change_mask & 1) as usize + ((change_mask >> 1) & 1) as usize;
+    if change_memos.len() != num_changes * MEMO_ENTRY_WIRE_LEN {
+        return Err(ClientError::InvalidEncoding(
+            "change_memos length must equal popcount(change_mask) * 106",
+        ));
+    }
+    if options.native_sol_in
+        && (in_leg.0.to_bytes() != WSOL_MINT || in_leg.3.to_bytes() != CLASSIC_TOKEN_PROGRAM_ID)
+    {
+        return Err(ClientError::InvalidEncoding(
+            "native_sol_in requires WSOL_MINT and CLASSIC_TOKEN_PROGRAM_ID",
+        ));
+    }
+    if options.native_sol_out
+        && (out_leg.0.to_bytes() != WSOL_MINT || out_leg.3.to_bytes() != CLASSIC_TOKEN_PROGRAM_ID)
+    {
+        return Err(ClientError::InvalidEncoding(
+            "native_sol_out requires WSOL_MINT and CLASSIC_TOKEN_PROGRAM_ID",
+        ));
+    }
+    let router_ix_len = u16::try_from(router_ix_data.len()).map_err(|_| {
+        ClientError::InvalidEncoding("router_ix_data length exceeds u16::MAX")
+    })?;
+    let fee_recipient = if relayer_fee_amount > 0 {
+        Some(relayer_fee_recipient.ok_or(ClientError::InvalidEncoding(
+            "relayer_fee_recipient required when relayer_fee_amount > 0",
+        ))?)
+    } else {
+        None
+    };
+
+    let ext_flags = options.ext_flags();
+    let flags = u8::from(rollover.0.is_some())
+        | (u8::from(rollover.1.is_some()) << 1)
+        | (u8::from(rollover.2.is_some()) << 2)
+        | options.exec_flags();
+    let mut data = Vec::with_capacity(562 + router_ix_data.len() + change_memos.len());
+    data.push(TAG_EXEC_VIA_ESCROW);
+    data.extend_from_slice(&pool_id.to_le_bytes());
+    data.push(vk_id);
+    data.push(out_lane_id);
+    data.push(escrow_shard);
+    data.push(change_mask);
+    data.push(flags);
+    data.push(root_ring_kind);
+    data.push(root_ring_idx);
+    data.extend_from_slice(proof_192);
+    data.extend_from_slice(nf0);
+    data.extend_from_slice(nf1);
+    data.extend_from_slice(cm0);
+    data.extend_from_slice(cm1);
+    data.extend_from_slice(cm2);
+    data.extend_from_slice(&amount_in.to_le_bytes());
+    data.extend_from_slice(&min_amount_out.to_le_bytes());
+    data.extend_from_slice(&relayer_fee_amount.to_le_bytes());
+    data.extend_from_slice(out_stealth_owner);
+    data.extend_from_slice(out_blinding);
+    data.extend_from_slice(dyn_memo_head);
+    data.extend_from_slice(dyn_mask_72);
+    data.extend_from_slice(&router_ix_len.to_le_bytes());
+    if ext_flags != 0 {
+        data.push(ext_flags);
+        if options.separate_hook_accounts {
+            data.push(router_accounts.len() as u8);
+        }
+    }
+    data.extend_from_slice(router_ix_data);
+    data.extend_from_slice(change_memos);
+
+    let nf1_meta = if *nf1 == [0u8; 32] {
+        AudrenAccountMeta::readonly(sys_id(), false)
+    } else {
+        AudrenAccountMeta::writable(derive_nullifier_pda(&program_id, pool_id, nf1).0, false)
+    };
+
+    let needs_root_write = !(options.zero_output && change_mask == 0 && !options.refund_leftover);
+    let roots_addr = derive_roots_pda(&program_id, pool_id).0;
+    let roots_meta = if needs_root_write {
+        AudrenAccountMeta::writable(roots_addr, false)
+    } else {
+        AudrenAccountMeta::readonly(roots_addr, false)
+    };
+    let sub_addr = derive_subtree_pda(&program_id, pool_id, out_lane_id, out_sub_seq).0;
+    let sr_addr = derive_subroot_pda(&program_id, pool_id, out_lane_id, out_root_seq).0;
+    let memo_addr = derive_memo_pda(&program_id, pool_id, out_lane_id, out_memo_seq).0;
+    let (sub_meta, sr_meta, memo_meta) = if needs_root_write {
+        (
+            AudrenAccountMeta::writable(sub_addr, false),
+            AudrenAccountMeta::writable(sr_addr, false),
+            AudrenAccountMeta::writable(memo_addr, false),
+        )
+    } else {
+        (
+            AudrenAccountMeta::readonly(sub_addr, false),
+            AudrenAccountMeta::readonly(sr_addr, false),
+            AudrenAccountMeta::readonly(memo_addr, false),
+        )
+    };
+
+    let (escrow_pda, _) = derive_escrow_pda(&program_id, pool_id, escrow_shard);
+    let (vault_auth, _) = derive_vault_auth_pda(&program_id, pool_id);
+    let mut accounts = vec![
+        AudrenAccountMeta::writable(payer, true),
+        AudrenAccountMeta::readonly(derive_pool_pda(&program_id, pool_id).0, false),
+        roots_meta,
+        AudrenAccountMeta::writable(derive_nullifier_pda(&program_id, pool_id, nf0).0, false),
+        nf1_meta,
+        AudrenAccountMeta::writable(derive_lane_pda(&program_id, pool_id, out_lane_id).0, false),
+        AudrenAccountMeta::writable(
+            derive_lane_rent_pda(&program_id, pool_id, out_lane_id).0,
+            false,
+        ),
+        sub_meta,
+        sr_meta,
+        memo_meta,
+        AudrenAccountMeta::writable(
+            derive_nf_page_pda(&program_id, pool_id, out_lane_id, out_nf_seq).0,
+            false,
+        ),
+        AudrenAccountMeta::writable(escrow_pda, false),
+        AudrenAccountMeta::readonly(router_prog, false),
+        AudrenAccountMeta::readonly(sys_id(), false),
+    ];
+
+    let (m_in, v_in, e_in, tp_in) = in_leg;
+    accounts.push(AudrenAccountMeta::readonly(vault_auth, false));
+    accounts.push(AudrenAccountMeta::readonly(m_in, false));
+    accounts.push(AudrenAccountMeta::writable(v_in, false));
+    accounts.push(AudrenAccountMeta::writable(e_in, false));
+    accounts.push(AudrenAccountMeta::readonly(tp_in, false));
+    if !options.fee_on_output {
+        if let Some(fee_r) = fee_recipient {
+            accounts.push(AudrenAccountMeta::writable(fee_r, false));
+        }
+    }
+
+    let (m_out, v_out, e_out, tp_out) = out_leg;
+    accounts.push(AudrenAccountMeta::readonly(vault_auth, false));
+    accounts.push(AudrenAccountMeta::readonly(m_out, false));
+    accounts.push(AudrenAccountMeta::writable(v_out, false));
+    accounts.push(AudrenAccountMeta::writable(e_out, false));
+    accounts.push(AudrenAccountMeta::readonly(tp_out, false));
+    if options.fee_on_output {
+        if let Some(fee_r) = fee_recipient {
+            accounts.push(AudrenAccountMeta::writable(fee_r, false));
+        }
+    }
+
+    if let Some(ns) = rollover.0 {
+        accounts.push(AudrenAccountMeta::writable(
+            derive_subtree_pda(&program_id, pool_id, out_lane_id, ns).0,
+            false,
+        ));
+    }
+    if let Some(nm) = rollover.1 {
+        accounts.push(AudrenAccountMeta::writable(
+            derive_memo_pda(&program_id, pool_id, out_lane_id, nm).0,
+            false,
+        ));
+    }
+    if let Some(nn) = rollover.2 {
+        accounts.push(AudrenAccountMeta::writable(
+            derive_nf_page_pda(&program_id, pool_id, out_lane_id, nn).0,
+            false,
+        ));
+    }
+
+    let mut all_extra_writable: Vec<Address> = accounts
+        .iter()
+        .filter(|a| a.is_writable)
+        .map(|a| Address::new_from_array(a.pubkey))
+        .collect();
+    for ha in hook_accounts {
+        if ha.is_writable {
+            all_extra_writable.push(Address::new_from_array(ha.pubkey));
+        }
+    }
+    all_extra_writable.extend_from_slice(extra_writable_pubkeys);
+    let normalized_router_accs =
+        prepare_escrow_accounts_for_audren(&router_accounts, &escrow_pda, &all_extra_writable);
+    accounts.extend(normalized_router_accs);
+    if options.separate_hook_accounts {
+        accounts.extend(hook_accounts.iter().map(|a| AudrenAccountMeta {
+            pubkey: a.pubkey,
+            is_signer: false,
+            is_writable: a.is_writable,
+        }));
+    }
+    Ok(AudrenInstruction {
+        program_id: program_id.to_bytes(),
+        accounts,
+        data,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn try_build_exec_via_escrow(
     program_id: Address,
@@ -1791,164 +2226,48 @@ pub fn try_build_exec_via_escrow(
     extra_writable_pubkeys: &[Address],
     change_memos: &[u8],
 ) -> Result<AudrenInstruction, ClientError> {
-    validate_root_ring(root_ring_kind, root_ring_idx)?;
-    if (out_lane_id as usize) >= NUM_LANES {
-        return Err(ClientError::InvalidEncoding("out_lane_id out of range"));
-    }
-    if (escrow_shard as usize) >= NUM_ESCROW_SHARDS {
-        return Err(ClientError::InvalidEncoding("escrow_shard out of range"));
-    }
-    if change_mask > 0b11 {
-        return Err(ClientError::InvalidEncoding("change_mask must be 0..=3"));
-    }
-    if u16::try_from(router_accounts.len()).is_err() {
-        return Err(ClientError::InvalidEncoding(
-            "router_accounts length exceeds u16::MAX",
-        ));
-    }
-    let router_ix_len = u16::try_from(router_ix_data.len()).map_err(|_| {
-        ClientError::InvalidEncoding("router_ix_data length exceeds u16::MAX")
-    })?;
-    let fee_recipient = if relayer_fee_amount > 0 {
-        Some(relayer_fee_recipient.ok_or(ClientError::InvalidEncoding(
-            "relayer_fee_recipient required when relayer_fee_amount > 0",
-        ))?)
-    } else {
-        None
-    };
-
-    let flags = u8::from(rollover.0.is_some())
-        | (u8::from(rollover.1.is_some()) << 1)
-        | (u8::from(rollover.2.is_some()) << 2)
-        | if fee_on_output {
-            EXEC_FLAG_FEE_ON_OUTPUT
-        } else {
-            0
-        };
-    let mut data = Vec::with_capacity(560 + router_ix_data.len() + change_memos.len());
-    data.push(TAG_EXEC_VIA_ESCROW);
-    data.extend_from_slice(&pool_id.to_le_bytes());
-    data.push(vk_id);
-    data.push(out_lane_id);
-    data.push(escrow_shard);
-    data.push(change_mask);
-    data.push(flags);
-    data.push(root_ring_kind);
-    data.push(root_ring_idx);
-    data.extend_from_slice(proof_192);
-    data.extend_from_slice(nf0);
-    data.extend_from_slice(nf1);
-    data.extend_from_slice(cm0);
-    data.extend_from_slice(cm1);
-    data.extend_from_slice(cm2);
-    data.extend_from_slice(&amount_in.to_le_bytes());
-    data.extend_from_slice(&min_amount_out.to_le_bytes());
-    data.extend_from_slice(&relayer_fee_amount.to_le_bytes());
-    data.extend_from_slice(out_stealth_owner);
-    data.extend_from_slice(out_blinding);
-    data.extend_from_slice(dyn_memo_head);
-    data.extend_from_slice(dyn_mask_72);
-    data.extend_from_slice(&router_ix_len.to_le_bytes());
-    data.extend_from_slice(router_ix_data);
-    data.extend_from_slice(change_memos);
-
-    let nf1_meta = if *nf1 == [0u8; 32] {
-        AudrenAccountMeta::readonly(sys_id(), false)
-    } else {
-        AudrenAccountMeta::writable(derive_nullifier_pda(&program_id, pool_id, nf1).0, false)
-    };
-
-    let (escrow_pda, _) = derive_escrow_pda(&program_id, pool_id, escrow_shard);
-    let (vault_auth, _) = derive_vault_auth_pda(&program_id, pool_id);
-    let mut accounts = vec![
-        AudrenAccountMeta::writable(payer, true),
-        AudrenAccountMeta::readonly(derive_pool_pda(&program_id, pool_id).0, false),
-        AudrenAccountMeta::writable(derive_roots_pda(&program_id, pool_id).0, false),
-        AudrenAccountMeta::writable(derive_nullifier_pda(&program_id, pool_id, nf0).0, false),
-        nf1_meta,
-        AudrenAccountMeta::writable(derive_lane_pda(&program_id, pool_id, out_lane_id).0, false),
-        AudrenAccountMeta::writable(
-            derive_lane_rent_pda(&program_id, pool_id, out_lane_id).0,
-            false,
-        ),
-        AudrenAccountMeta::writable(
-            derive_subtree_pda(&program_id, pool_id, out_lane_id, out_sub_seq).0,
-            false,
-        ),
-        AudrenAccountMeta::writable(
-            derive_subroot_pda(&program_id, pool_id, out_lane_id, out_root_seq).0,
-            false,
-        ),
-        AudrenAccountMeta::writable(
-            derive_memo_pda(&program_id, pool_id, out_lane_id, out_memo_seq).0,
-            false,
-        ),
-        AudrenAccountMeta::writable(
-            derive_nf_page_pda(&program_id, pool_id, out_lane_id, out_nf_seq).0,
-            false,
-        ),
-        AudrenAccountMeta::writable(escrow_pda, false),
-        AudrenAccountMeta::readonly(router_prog, false),
-        AudrenAccountMeta::readonly(sys_id(), false),
-    ];
-
-    let (m_in, v_in, e_in, tp_in) = in_leg;
-    accounts.push(AudrenAccountMeta::readonly(vault_auth, false));
-    accounts.push(AudrenAccountMeta::readonly(m_in, false));
-    accounts.push(AudrenAccountMeta::writable(v_in, false));
-    accounts.push(AudrenAccountMeta::writable(e_in, false));
-    accounts.push(AudrenAccountMeta::readonly(tp_in, false));
-    if !fee_on_output {
-        if let Some(fee_r) = fee_recipient {
-            accounts.push(AudrenAccountMeta::writable(fee_r, false));
-        }
-    }
-
-    let (m_out, v_out, e_out, tp_out) = out_leg;
-    accounts.push(AudrenAccountMeta::readonly(vault_auth, false));
-    accounts.push(AudrenAccountMeta::readonly(m_out, false));
-    accounts.push(AudrenAccountMeta::writable(v_out, false));
-    accounts.push(AudrenAccountMeta::writable(e_out, false));
-    accounts.push(AudrenAccountMeta::readonly(tp_out, false));
-    if fee_on_output {
-        if let Some(fee_r) = fee_recipient {
-            accounts.push(AudrenAccountMeta::writable(fee_r, false));
-        }
-    }
-
-    if let Some(ns) = rollover.0 {
-        accounts.push(AudrenAccountMeta::writable(
-            derive_subtree_pda(&program_id, pool_id, out_lane_id, ns).0,
-            false,
-        ));
-    }
-    if let Some(nm) = rollover.1 {
-        accounts.push(AudrenAccountMeta::writable(
-            derive_memo_pda(&program_id, pool_id, out_lane_id, nm).0,
-            false,
-        ));
-    }
-    if let Some(nn) = rollover.2 {
-        accounts.push(AudrenAccountMeta::writable(
-            derive_nf_page_pda(&program_id, pool_id, out_lane_id, nn).0,
-            false,
-        ));
-    }
-
-    let mut all_extra_writable: Vec<Address> = accounts
-        .iter()
-        .filter(|a| a.is_writable)
-        .map(|a| Address::new_from_array(a.pubkey))
-        .collect();
-    all_extra_writable.extend_from_slice(extra_writable_pubkeys);
-    let normalized_router_accs =
-        prepare_escrow_accounts_for_audren(&router_accounts, &escrow_pda, &all_extra_writable);
-    accounts.extend(normalized_router_accs);
-    Ok(AudrenInstruction {
-        program_id: program_id.to_bytes(),
-        accounts,
-        data,
-    })
+    try_build_exec_via_escrow_v2(
+        program_id,
+        payer,
+        pool_id,
+        vk_id,
+        root_ring_kind,
+        root_ring_idx,
+        out_lane_id,
+        out_sub_seq,
+        out_root_seq,
+        out_memo_seq,
+        out_nf_seq,
+        escrow_shard,
+        change_mask,
+        ExecViaEscrowOptions {
+            fee_on_output,
+            ..ExecViaEscrowOptions::default()
+        },
+        in_leg,
+        out_leg,
+        relayer_fee_amount,
+        relayer_fee_recipient,
+        rollover,
+        proof_192,
+        nf0,
+        nf1,
+        cm0,
+        cm1,
+        cm2,
+        amount_in,
+        min_amount_out,
+        out_stealth_owner,
+        out_blinding,
+        dyn_memo_head,
+        dyn_mask_72,
+        router_prog,
+        router_ix_data,
+        router_accounts,
+        &[],
+        extra_writable_pubkeys,
+        change_memos,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

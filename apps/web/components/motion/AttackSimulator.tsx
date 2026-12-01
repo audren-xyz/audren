@@ -137,7 +137,7 @@ export function AttackSimulator() {
                 </span>
                 <span className={h.checkLabel}>
                   {c.label}
-                  {state === 'skip' ? <em> · not used here</em> : null}
+                  {state === 'skip' ? <span> · not used here</span> : null}
                 </span>
               </li>
             )

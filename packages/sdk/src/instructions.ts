@@ -27,7 +27,13 @@ import {
   DEPOSIT_FLAG_NATIVE_SOL,
   DYN_MEMO_HEAD_LEN,
   EPOCH_RING_LEN,
+  EXEC_EXT_FLAG_NATIVE_SOL_OUT,
+  EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS,
+  EXEC_FLAG_EXTENDED,
   EXEC_FLAG_FEE_ON_OUTPUT,
+  EXEC_FLAG_NATIVE_SOL_IN,
+  EXEC_FLAG_REFUND_LEFTOVER,
+  EXEC_FLAG_ZERO_OUTPUT,
   GROTH16_PROOF_LEN,
   MAX_ROOT_EPOCH_INTERVAL,
   MAX_TX_CU_LIMIT,
@@ -66,7 +72,6 @@ import {
 } from './constants.js';
 import { MAX_LEAVES_PER_LANE } from './layout.js';
 import {
-  base58Decode,
   base58Encode,
   deriveAssociatedTokenAddressSync,
   deriveEscrowPdaSync,
@@ -269,7 +274,15 @@ function assertNonNegativeSafeInt(v: number, label: string): number {
 }
 
 function pubkeyToB58(pk: string | Uint8Array): string {
-  return typeof pk === 'string' ? pk : base58Encode(toPubkeyBytes(pk));
+  return base58Encode(toPubkeyBytes(pk));
+}
+
+function bytesEqual32(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== 32 || b.byteLength !== 32) return false;
+  for (let i = 0; i < 32; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 function divCeil(a: bigint, b: bigint): bigint {
@@ -590,9 +603,9 @@ export function toV1Instruction(ix: AudrenInstruction): {
   data: Uint8Array;
 } {
   return {
-    programId: base58Decode(ix.programId),
+    programId: toPubkeyBytes(ix.programId),
     accounts: ix.accounts.map((a) => ({
-      pubkey: base58Decode(a.pubkey),
+      pubkey: toPubkeyBytes(a.pubkey),
       isSigner: a.isSigner,
       isWritable: a.isWritable,
     })),
@@ -859,6 +872,18 @@ export function computeExecCtxHash(params: {
   escrowShard: number;
   changeMask: number;
   feeOnOutput: boolean;
+  /** v1.5.0: mint a lossless `AUD1RFD1` shielded refund note for any unconsumed input leftover. */
+  refundLeftover?: boolean;
+  /** v1.5.0: pure-outflow action (`actual_out == 0`, e.g. loan repayment, margin top-up, burn). */
+  zeroOutput?: boolean;
+  /** v1.5.0: unwrap WSOL via 1-shot `audren_unwrap` PDA so external CPI spends Native SOL from `escrow`. */
+  nativeSolIn?: boolean;
+  /** v1.5.0: external CPI delivers Native SOL to `escrow`, wrapped atomically via `SyncNative` into `vault_wsol_ata`. */
+  nativeSolOut?: boolean;
+  /** v1.5.0: separate Token-2022 `TransferHook` accounts from `routerAccounts`. */
+  separateHookAccounts?: boolean;
+  /** Optional `TransferHook` accounts (writable entries promoted onto `routerAccounts` matching Solana tx writability union). */
+  hookAccounts?: readonly RouterAccountMeta[];
   assetIn: Uint8Array;
   amountIn: bigint;
   relayerFeeAmount: bigint;
@@ -906,13 +931,48 @@ export function computeExecCtxHash(params: {
   if (!Number.isInteger(params.changeMask) || params.changeMask < 0 || params.changeMask > 0b11) {
     throw new RangeError(`changeMask must be an integer in 0..=3, got ${params.changeMask}`);
   }
+  const refundLeftover = Boolean(params.refundLeftover);
+  const zeroOutput = Boolean(params.zeroOutput);
+  const nativeSolIn = Boolean(params.nativeSolIn);
+  const nativeSolOut = Boolean(params.nativeSolOut);
+  const separateHookAccounts = Boolean(params.separateHookAccounts);
   assertU64(params.amountIn, 'amountIn');
   assertU64(params.relayerFeeAmount, 'relayerFeeAmount');
   assertU64(params.minAmountOut, 'minAmountOut');
-  assertU16(params.routerAccounts.length, 'routerAccounts.length');
+  if (params.routerAccounts.length === 0 || params.routerAccounts.length > 64) {
+    throw new RangeError(
+      `routerAccounts.length must be in 1..=64, got ${params.routerAccounts.length}`,
+    );
+  }
+  const hookAccounts = params.hookAccounts ?? [];
+  if (!separateHookAccounts && hookAccounts.length > 0) {
+    throw new Error('hookAccounts requires separateHookAccounts: true');
+  }
+  if (hookAccounts.length > 64) {
+    throw new RangeError(`hookAccounts.length must be <= 64, got ${hookAccounts.length}`);
+  }
   assertU16(params.routerIxData.byteLength, 'routerIxData.byteLength');
+  const numChanges = (params.changeMask & 1) + ((params.changeMask >> 1) & 1);
+  if (params.changeMemos.byteLength !== numChanges * MEMO_ENTRY_WIRE_LEN) {
+    throw new RangeError(
+      `changeMemos length must equal popcount(changeMask) * ${MEMO_ENTRY_WIRE_LEN} (${numChanges * MEMO_ENTRY_WIRE_LEN}), got ${params.changeMemos.byteLength}`,
+    );
+  }
   if (params.relayerFeeAmount > 0n && !params.relayerFeeRecipient) {
     throw new Error('relayerFeeRecipient is required when relayerFeeAmount > 0');
+  }
+  if (params.feeOnOutput && (params.relayerFeeAmount === 0n || zeroOutput)) {
+    throw new Error('feeOnOutput requires relayerFeeAmount > 0 and !zeroOutput');
+  }
+  if (zeroOutput && (params.minAmountOut !== 0n || nativeSolOut)) {
+    throw new Error('zeroOutput requires minAmountOut === 0n and !nativeSolOut');
+  }
+  const sameMint = bytesEqual32(params.assetIn, params.assetOut);
+  const escrowAliases = sameMint && nativeSolIn === nativeSolOut;
+  if (escrowAliases && !zeroOutput && refundLeftover) {
+    throw new Error(
+      'refundLeftover cannot be combined with same-mint non-zero-output ExecViaEscrow',
+    );
   }
   const programId = params.programId ?? AUDREN_PROGRAM_ID;
   const programBytes = toPubkeyBytes(programId);
@@ -925,6 +985,11 @@ export function computeExecCtxHash(params: {
   if (params.vaultOutAta) extraWritable.push(pubkeyToB58(params.vaultOutAta));
   if (params.relayerFeeAmount > 0n && params.relayerFeeRecipient) {
     extraWritable.push(pubkeyToB58(params.relayerFeeRecipient));
+  }
+  if (params.hookAccounts) {
+    for (const ha of params.hookAccounts) {
+      if (ha.isWritable) extraWritable.push(pubkeyToB58(ha.pubkey));
+    }
   }
   if (params.extraWritablePubkeys) {
     for (const pk of params.extraWritablePubkeys) {
@@ -939,17 +1004,27 @@ export function computeExecCtxHash(params: {
   const routerAccsHash = computeRouterAccountsHash(normalizedRouterAccounts);
   const feeRecBytes =
     params.relayerFeeAmount > 0n ? toPubkeyBytes(params.relayerFeeRecipient!) : new Uint8Array(32);
+
+  const extFlags =
+    (nativeSolOut ? EXEC_EXT_FLAG_NATIVE_SOL_OUT : 0) |
+    (separateHookAccounts ? EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS : 0);
+  const execFlags =
+    (params.feeOnOutput ? EXEC_FLAG_FEE_ON_OUTPUT : 0) |
+    (refundLeftover ? EXEC_FLAG_REFUND_LEFTOVER : 0) |
+    (zeroOutput ? EXEC_FLAG_ZERO_OUTPUT : 0) |
+    (nativeSolIn ? EXEC_FLAG_NATIVE_SOL_IN : 0) |
+    (extFlags !== 0 ? EXEC_FLAG_EXTENDED : 0);
+  const execFlagsHi = execFlags >> 3;
+  const flagsSlice =
+    extFlags !== 0
+      ? new Uint8Array([vkId, params.outLaneId, params.escrowShard, params.changeMask, execFlagsHi, extFlags])
+      : new Uint8Array([vkId, params.outLaneId, params.escrowShard, params.changeMask, execFlagsHi]);
+
   const preimage = concat(
     utf8Encoder.encode(CTX_DOMAIN_EXEC_VIA_ESCROW),
     programBytes,
     u32le(params.poolId, 'poolId'),
-    new Uint8Array([
-      vkId,
-      params.outLaneId,
-      params.escrowShard,
-      params.changeMask,
-      params.feeOnOutput ? 1 : 0,
-    ]),
+    flagsSlice,
     params.assetIn,
     u64le(params.amountIn, 'amountIn'),
     u64le(params.relayerFeeAmount, 'relayerFeeAmount'),
@@ -1398,21 +1473,22 @@ export function buildTransactInstruction(params: {
         isWritable: true,
       };
 
+  const hasOutputs = params.outputMask !== 0;
   const accounts: RouterAccountMeta[] = [
     { pubkey: params.payer, isSigner: true, isWritable: true },
     { pubkey: derivePoolPdaSync(params.poolId, programId).address, isSigner: false, isWritable: false },
     {
       pubkey: deriveRootsPdaSync(params.poolId, programId).address,
       isSigner: false,
-      isWritable: params.outputMask !== 0,
+      isWritable: hasOutputs,
     },
     { pubkey: deriveNullifierPdaSync(params.poolId, params.nf0, programId).address, isSigner: false, isWritable: true },
     nf1Meta,
     { pubkey: deriveLanePdaSync(params.poolId, params.outLaneId, programId).address, isSigner: false, isWritable: true },
     { pubkey: deriveLaneRentVaultPdaSync(params.poolId, params.outLaneId, programId).address, isSigner: false, isWritable: true },
-    { pubkey: deriveSubtreePdaSync(params.poolId, params.outLaneId, params.outSubSeq, programId).address, isSigner: false, isWritable: true },
-    { pubkey: deriveSubrootPdaSync(params.poolId, params.outLaneId, params.outRootSeq, programId).address, isSigner: false, isWritable: true },
-    { pubkey: deriveMemoPdaSync(params.poolId, params.outLaneId, params.outMemoSeq, programId).address, isSigner: false, isWritable: true },
+    { pubkey: deriveSubtreePdaSync(params.poolId, params.outLaneId, params.outSubSeq, programId).address, isSigner: false, isWritable: hasOutputs },
+    { pubkey: deriveSubrootPdaSync(params.poolId, params.outLaneId, params.outRootSeq, programId).address, isSigner: false, isWritable: hasOutputs },
+    { pubkey: deriveMemoPdaSync(params.poolId, params.outLaneId, params.outMemoSeq, programId).address, isSigner: false, isWritable: hasOutputs },
     { pubkey: deriveNfPagePdaSync(params.poolId, params.outLaneId, params.outNfSeq, programId).address, isSigner: false, isWritable: true },
     { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
   ];
@@ -1481,7 +1557,10 @@ export function buildTransactInstruction(params: {
 }
 
 /**
- * Tag 6: `ExecViaEscrow` (`560 + routerIxData.length + num_changes * 106 B`, SPL/Token-2022 only).
+ * Tag 6: `ExecViaEscrow` (`560 + ext + routerIxData.length + num_changes * 106 B`).
+ * Protocol-neutral shielded DeFi CPI supporting SPL, Token-2022 (including separate `TransferHook`
+ * accounts), Native SOL input/output (`nativeSolIn`/`nativeSolOut`), lossless partial-fill
+ * refunds (`refundLeftover`), same-mint yield/lending, and zero-output actions (`zeroOutput`).
  */
 export function buildExecViaEscrowInstruction(params: {
   programId?: string;
@@ -1498,6 +1577,12 @@ export function buildExecViaEscrowInstruction(params: {
   escrowShard: number;
   changeMask: number;
   feeOnOutput?: boolean;
+  refundLeftover?: boolean;
+  zeroOutput?: boolean;
+  nativeSolIn?: boolean;
+  nativeSolOut?: boolean;
+  separateHookAccounts?: boolean;
+  hookAccounts?: readonly RouterAccountMeta[];
   inLeg: EscrowTokenLeg;
   outLeg: EscrowTokenLeg;
   relayerFeeAmount: bigint;
@@ -1555,29 +1640,86 @@ export function buildExecViaEscrowInstruction(params: {
   if (!Number.isInteger(params.changeMask) || params.changeMask < 0 || params.changeMask > 0b11) {
     throw new RangeError(`changeMask must be an integer in 0..=3, got ${params.changeMask}`);
   }
+  const feeOnOutput = Boolean(params.feeOnOutput);
+  const refundLeftover = Boolean(params.refundLeftover);
+  const zeroOutput = Boolean(params.zeroOutput);
+  const nativeSolIn = Boolean(params.nativeSolIn);
+  const nativeSolOut = Boolean(params.nativeSolOut);
+  const separateHookAccounts = Boolean(params.separateHookAccounts);
   assertU64(params.amountIn, 'amountIn');
   assertU64(params.minAmountOut, 'minAmountOut');
   assertU64(params.relayerFeeAmount, 'relayerFeeAmount');
   assertU16(params.routerIxData.byteLength, 'routerIxData.byteLength');
-  assertU16(params.routerAccounts.length, 'routerAccounts.length');
+  if (params.routerAccounts.length === 0 || params.routerAccounts.length > 64) {
+    throw new RangeError(
+      `routerAccounts.length must be in 1..=64, got ${params.routerAccounts.length}`,
+    );
+  }
+  const hookAccounts = params.hookAccounts ?? [];
+  if (!separateHookAccounts && hookAccounts.length > 0) {
+    throw new Error('hookAccounts requires separateHookAccounts: true');
+  }
+  if (hookAccounts.length > 64) {
+    throw new RangeError(`hookAccounts.length must be <= 64, got ${hookAccounts.length}`);
+  }
+  const numChanges = (params.changeMask & 1) + ((params.changeMask >> 1) & 1);
+  if (params.changeMemos.byteLength !== numChanges * MEMO_ENTRY_WIRE_LEN) {
+    throw new RangeError(
+      `changeMemos length must equal popcount(changeMask) * ${MEMO_ENTRY_WIRE_LEN} (${numChanges * MEMO_ENTRY_WIRE_LEN}), got ${params.changeMemos.byteLength}`,
+    );
+  }
   if (params.relayerFeeAmount > 0n && !params.relayerFeeRecipient) {
     throw new Error('relayerFeeRecipient is required when relayerFeeAmount > 0');
+  }
+  if (feeOnOutput && (params.relayerFeeAmount === 0n || zeroOutput)) {
+    throw new Error('feeOnOutput requires relayerFeeAmount > 0 and !zeroOutput');
+  }
+  if (zeroOutput && (params.minAmountOut !== 0n || nativeSolOut)) {
+    throw new Error('zeroOutput requires minAmountOut === 0n and !nativeSolOut');
+  }
+  const inTokenProg = params.inLeg.tokenProgram ?? CLASSIC_TOKEN_PROGRAM_ID;
+  const outTokenProg = params.outLeg.tokenProgram ?? CLASSIC_TOKEN_PROGRAM_ID;
+  if (nativeSolIn && (params.inLeg.mint !== WSOL_MINT || inTokenProg !== CLASSIC_TOKEN_PROGRAM_ID)) {
+    throw new Error('nativeSolIn requires WSOL_MINT and CLASSIC_TOKEN_PROGRAM_ID');
+  }
+  if (nativeSolOut && (params.outLeg.mint !== WSOL_MINT || outTokenProg !== CLASSIC_TOKEN_PROGRAM_ID)) {
+    throw new Error('nativeSolOut requires WSOL_MINT and CLASSIC_TOKEN_PROGRAM_ID');
+  }
+  const sameMint = params.inLeg.mint === params.outLeg.mint;
+  const escrowAliases = sameMint && nativeSolIn === nativeSolOut;
+  if (escrowAliases && !zeroOutput && refundLeftover) {
+    throw new Error(
+      'refundLeftover cannot be combined with same-mint non-zero-output ExecViaEscrow',
+    );
   }
   const programId = params.programId ?? AUDREN_PROGRAM_ID;
   const vaultAuth = deriveVaultAuthPdaSync(params.poolId, programId).address;
   const escrowPda = deriveEscrowPdaSync(params.poolId, params.escrowShard, programId).address;
-  const feeOnOutput = Boolean(params.feeOnOutput);
   const rSub = params.rollover?.nextSubSeq ?? null;
   const rMemo = params.rollover?.nextMemoSeq ?? null;
   const rNf = params.rollover?.nextNfSeq ?? null;
   if (rSub != null) assertU64(rSub, 'rollover.nextSubSeq');
   if (rMemo != null) assertU64(rMemo, 'rollover.nextMemoSeq');
   if (rNf != null) assertU64(rNf, 'rollover.nextNfSeq');
+  const extFlags =
+    (nativeSolOut ? EXEC_EXT_FLAG_NATIVE_SOL_OUT : 0) |
+    (separateHookAccounts ? EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS : 0);
   const flags =
     (rSub != null ? 1 : 0) |
     (rMemo != null ? 2 : 0) |
     (rNf != null ? 4 : 0) |
-    (feeOnOutput ? EXEC_FLAG_FEE_ON_OUTPUT : 0);
+    (feeOnOutput ? EXEC_FLAG_FEE_ON_OUTPUT : 0) |
+    (refundLeftover ? EXEC_FLAG_REFUND_LEFTOVER : 0) |
+    (zeroOutput ? EXEC_FLAG_ZERO_OUTPUT : 0) |
+    (nativeSolIn ? EXEC_FLAG_NATIVE_SOL_IN : 0) |
+    (extFlags !== 0 ? EXEC_FLAG_EXTENDED : 0);
+
+  const extHeader =
+    extFlags === 0
+      ? new Uint8Array(0)
+      : separateHookAccounts
+        ? new Uint8Array([extFlags, params.routerAccounts.length])
+        : new Uint8Array([extFlags]);
 
   const data = concat(
     new Uint8Array([TAG_EXEC_VIA_ESCROW]),
@@ -1605,6 +1747,7 @@ export function buildExecViaEscrowInstruction(params: {
     params.dynMemoHead,
     params.dynMemoMask,
     u16le(params.routerIxData.byteLength),
+    extHeader,
     params.routerIxData,
     params.changeMemos,
   );
@@ -1617,33 +1760,36 @@ export function buildExecViaEscrowInstruction(params: {
         isWritable: true,
       };
 
-  const inTokenProg = params.inLeg.tokenProgram ?? CLASSIC_TOKEN_PROGRAM_ID;
   const inVaultAta =
     params.inLeg.vaultAta ??
     deriveAssociatedTokenAddressSync(vaultAuth, params.inLeg.mint, inTokenProg).address;
   const inEscrowAta =
     params.inLeg.escrowAta ??
-    deriveAssociatedTokenAddressSync(escrowPda, params.inLeg.mint, inTokenProg).address;
+    (nativeSolIn
+      ? deriveUnwrapPdaSync(params.poolId, params.nf0, programId).address
+      : deriveAssociatedTokenAddressSync(escrowPda, params.inLeg.mint, inTokenProg).address);
 
-  const outTokenProg = params.outLeg.tokenProgram ?? CLASSIC_TOKEN_PROGRAM_ID;
   const outVaultAta =
     params.outLeg.vaultAta ??
     deriveAssociatedTokenAddressSync(vaultAuth, params.outLeg.mint, outTokenProg).address;
   const outEscrowAta =
     params.outLeg.escrowAta ??
-    deriveAssociatedTokenAddressSync(escrowPda, params.outLeg.mint, outTokenProg).address;
+    (nativeSolOut || (zeroOutput && nativeSolIn && sameMint)
+      ? escrowPda
+      : deriveAssociatedTokenAddressSync(escrowPda, params.outLeg.mint, outTokenProg).address);
 
+  const needsRootWrite = !(zeroOutput && params.changeMask === 0 && !refundLeftover);
   const accounts: RouterAccountMeta[] = [
     { pubkey: params.payer, isSigner: true, isWritable: true },
     { pubkey: derivePoolPdaSync(params.poolId, programId).address, isSigner: false, isWritable: false },
-    { pubkey: deriveRootsPdaSync(params.poolId, programId).address, isSigner: false, isWritable: true },
+    { pubkey: deriveRootsPdaSync(params.poolId, programId).address, isSigner: false, isWritable: needsRootWrite },
     { pubkey: deriveNullifierPdaSync(params.poolId, params.nf0, programId).address, isSigner: false, isWritable: true },
     nf1Meta,
     { pubkey: deriveLanePdaSync(params.poolId, params.outLaneId, programId).address, isSigner: false, isWritable: true },
     { pubkey: deriveLaneRentVaultPdaSync(params.poolId, params.outLaneId, programId).address, isSigner: false, isWritable: true },
-    { pubkey: deriveSubtreePdaSync(params.poolId, params.outLaneId, params.outSubSeq, programId).address, isSigner: false, isWritable: true },
-    { pubkey: deriveSubrootPdaSync(params.poolId, params.outLaneId, params.outRootSeq, programId).address, isSigner: false, isWritable: true },
-    { pubkey: deriveMemoPdaSync(params.poolId, params.outLaneId, params.outMemoSeq, programId).address, isSigner: false, isWritable: true },
+    { pubkey: deriveSubtreePdaSync(params.poolId, params.outLaneId, params.outSubSeq, programId).address, isSigner: false, isWritable: needsRootWrite },
+    { pubkey: deriveSubrootPdaSync(params.poolId, params.outLaneId, params.outRootSeq, programId).address, isSigner: false, isWritable: needsRootWrite },
+    { pubkey: deriveMemoPdaSync(params.poolId, params.outLaneId, params.outMemoSeq, programId).address, isSigner: false, isWritable: needsRootWrite },
     { pubkey: deriveNfPagePdaSync(params.poolId, params.outLaneId, params.outNfSeq, programId).address, isSigner: false, isWritable: true },
     { pubkey: escrowPda, isSigner: false, isWritable: true },
     { pubkey: params.routerProg, isSigner: false, isWritable: false },
@@ -1696,6 +1842,11 @@ export function buildExecViaEscrowInstruction(params: {
   }
 
   const precedingWritable = accounts.filter((a) => a.isWritable).map((a) => a.pubkey);
+  if (params.hookAccounts) {
+    for (const ha of params.hookAccounts) {
+      if (ha.isWritable) precedingWritable.push(ha.pubkey);
+    }
+  }
   const normalizedRouterAccounts = prepareEscrowAccountsForAudren(
     params.routerAccounts,
     escrowPda,
@@ -1704,6 +1855,15 @@ export function buildExecViaEscrowInstruction(params: {
       : precedingWritable,
   );
   accounts.push(...normalizedRouterAccounts);
+  if (separateHookAccounts && params.hookAccounts) {
+    for (const ha of params.hookAccounts) {
+      accounts.push({
+        pubkey: ha.pubkey,
+        isSigner: false,
+        isWritable: ha.isWritable,
+      });
+    }
+  }
   return { programId, accounts, data };
 }
 

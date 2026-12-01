@@ -309,6 +309,11 @@ RustBuffer uniffi_audren_ffi_fn_func_compact_store_new_json(uint32_t pool_id, ui
 RustBuffer uniffi_audren_ffi_fn_func_compute_exec_ctx_hash_ffi(RustBuffer params, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_COMPUTE_EXEC_ROUTER_INPUT_AMOUNT_FFI
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_COMPUTE_EXEC_ROUTER_INPUT_AMOUNT_FFI
+uint64_t uniffi_audren_ffi_fn_func_compute_exec_router_input_amount_ffi(uint64_t gross_amount_in, RustBuffer mint_data, uint64_t current_epoch, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_COMPUTE_PAGE_ROLLOVERS_FFI
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_COMPUTE_PAGE_ROLLOVERS_FFI
 RustBuffer uniffi_audren_ffi_fn_func_compute_page_rollovers_ffi(uint64_t leaf_count, uint32_t output_count, uint64_t nf_count, uint32_t spent_nullifiers, RustCallStatus *_Nonnull out_status
@@ -344,6 +349,12 @@ RustBuffer uniffi_audren_ffi_fn_func_decode_pool_state_account(RustBuffer data, 
 RustBuffer uniffi_audren_ffi_fn_func_decrypt_and_verify_memo_entry(RustBuffer fvk, RustBuffer memo_106, RustBuffer onchain_commitment, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_DEFAULT_DEVNET_RELAY_URL
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_DEFAULT_DEVNET_RELAY_URL
+RustBuffer uniffi_audren_ffi_fn_func_default_devnet_relay_url(RustCallStatus *_Nonnull out_status
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_DEFAULT_RELAY_URL
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_DEFAULT_RELAY_URL
 RustBuffer uniffi_audren_ffi_fn_func_default_relay_url(RustCallStatus *_Nonnull out_status
@@ -368,6 +379,11 @@ RustBuffer uniffi_audren_ffi_fn_func_derive_defi_session_keypair(RustBuffer seed
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_DERIVE_ESCROW_PDA
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_DERIVE_ESCROW_PDA
 RustBuffer uniffi_audren_ffi_fn_func_derive_escrow_pda(RustBuffer program_id, uint32_t pool_id, uint8_t shard_id, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_DERIVE_EXTRA_ACCOUNT_META_LIST_PDA_FFI
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_DERIVE_EXTRA_ACCOUNT_META_LIST_PDA_FFI
+RustBuffer uniffi_audren_ffi_fn_func_derive_extra_account_meta_list_pda_ffi(RustBuffer mint, RustBuffer hook_program_id, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_DERIVE_KEYS_FROM_SEED
@@ -440,6 +456,11 @@ RustBuffer uniffi_audren_ffi_fn_func_derive_vault_auth_pda(RustBuffer program_id
 uint64_t uniffi_audren_ffi_fn_func_deterministic_note_rent_fee_ffi(uint64_t pool_note_rent_fee_cap, uint64_t sub_rent, uint64_t sr_rent, uint64_t memo_rent, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_ENCODE_AUDREN_ADDRESS
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_ENCODE_AUDREN_ADDRESS
+RustBuffer uniffi_audren_ffi_fn_func_encode_audren_address(RustBuffer spend_pk, RustBuffer view_pk, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_ENCRYPT_NOTE_MEMO
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_ENCRYPT_NOTE_MEMO
 RustBuffer uniffi_audren_ffi_fn_func_encrypt_note_memo(RustBuffer recipient_spend_pk, RustBuffer recipient_view_pk, RustBuffer eph_secret, uint64_t amount, RustBuffer mint, RustBuffer payment_id, RustCallStatus *_Nonnull out_status
@@ -450,10 +471,25 @@ RustBuffer uniffi_audren_ffi_fn_func_encrypt_note_memo(RustBuffer recipient_spen
 RustBuffer uniffi_audren_ffi_fn_func_export_full_viewing_key(RustBuffer seed, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_EXPORT_SUBACCOUNT_FULL_VIEWING_KEY
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_EXPORT_SUBACCOUNT_FULL_VIEWING_KEY
+RustBuffer uniffi_audren_ffi_fn_func_export_subaccount_full_viewing_key(RustBuffer seed, uint32_t account_index, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_INSPECT_TOKEN2022_UNSAFE_SELF_PAY_FFI
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_INSPECT_TOKEN2022_UNSAFE_SELF_PAY_FFI
+int8_t uniffi_audren_ffi_fn_func_inspect_token2022_unsafe_self_pay_ffi(RustBuffer mint_data, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_JUPITER_CPI_EXCLUDED_DEXES
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_JUPITER_CPI_EXCLUDED_DEXES
 RustBuffer uniffi_audren_ffi_fn_func_jupiter_cpi_excluded_dexes(RustCallStatus *_Nonnull out_status
     
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_PARSE_TOKEN2022_TRANSFER_HOOK_FFI
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_PARSE_TOKEN2022_TRANSFER_HOOK_FFI
+RustBuffer uniffi_audren_ffi_fn_func_parse_token2022_transfer_hook_ffi(RustBuffer mint_data, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_PLAN_AUTO_OPEN_PAGES
@@ -461,9 +497,24 @@ RustBuffer uniffi_audren_ffi_fn_func_jupiter_cpi_excluded_dexes(RustCallStatus *
 RustBuffer uniffi_audren_ffi_fn_func_plan_auto_open_pages(RustBuffer program_id, uint32_t pool_id, uint8_t lane_id, uint64_t next_leaf, uint64_t nf_count, uint8_t num_outputs, uint8_t num_nfs, RustBuffer existing_pages, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_PLAN_CONSOLIDATION_PAIRS_FFI
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_PLAN_CONSOLIDATION_PAIRS_FFI
+RustBuffer uniffi_audren_ffi_fn_func_plan_consolidation_pairs_ffi(RustBuffer store_json, RustBuffer mint_b58, uint32_t max_pairs, RustBuffer stable_lane_counts, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_PLAN_MULTI_NOTE_SPEND_FFI
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_PLAN_MULTI_NOTE_SPEND_FFI
-RustBuffer uniffi_audren_ffi_fn_func_plan_multi_note_spend_ffi(RustBuffer store_json, RustBuffer mint_b58, uint64_t required_amount, RustBuffer strategy, RustBuffer stable_lane_counts, uint32_t max_batch_pairs, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_audren_ffi_fn_func_plan_multi_note_spend_ffi(RustBuffer store_json, RustBuffer mint_b58, uint64_t required_amount, RustBuffer strategy, RustBuffer stable_lane_counts, uint32_t max_batch_pairs, uint64_t consolidation_fee_per_tx, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_POSEIDON_HASH
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_POSEIDON_HASH
+RustBuffer uniffi_audren_ffi_fn_func_poseidon_hash(RustBuffer inputs, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_PREPARE_DYNAMIC_NOTE_MEMO
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_PREPARE_DYNAMIC_NOTE_MEMO
+RustBuffer uniffi_audren_ffi_fn_func_prepare_dynamic_note_memo(RustBuffer recipient_view_pk, RustBuffer eph_secret, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_PREPARE_DYNAMIC_SWAP_MEMO
@@ -500,6 +551,11 @@ uint32_t uniffi_audren_ffi_fn_func_recommended_cu_limit_open_page(uint32_t open_
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_RECOMMENDED_CU_LIMIT_TRANSACT
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_RECOMMENDED_CU_LIMIT_TRANSACT
 uint32_t uniffi_audren_ffi_fn_func_recommended_cu_limit_transact(int8_t is_public_withdraw, int8_t has_transfer_hook, uint8_t output_mask, uint32_t open_page_count, uint32_t create_ata_count, uint32_t create_token_2022_ata_count, RustBuffer bumps, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_SELECT_INPUT_NOTES_FFI
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_SELECT_INPUT_NOTES_FFI
+RustBuffer uniffi_audren_ffi_fn_func_select_input_notes_ffi(RustBuffer store_json, RustBuffer mint_b58, uint64_t required_amount, RustBuffer strategy, RustBuffer stable_lane_counts, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_SELECT_ROOT_SNAPSHOT_FOR_NOTES
@@ -850,6 +906,12 @@ uint16_t uniffi_audren_ffi_checksum_func_compute_exec_ctx_hash_ffi(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_COMPUTE_EXEC_ROUTER_INPUT_AMOUNT_FFI
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_COMPUTE_EXEC_ROUTER_INPUT_AMOUNT_FFI
+uint16_t uniffi_audren_ffi_checksum_func_compute_exec_router_input_amount_ffi(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_COMPUTE_PAGE_ROLLOVERS_FFI
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_COMPUTE_PAGE_ROLLOVERS_FFI
 uint16_t uniffi_audren_ffi_checksum_func_compute_page_rollovers_ffi(void
@@ -892,6 +954,12 @@ uint16_t uniffi_audren_ffi_checksum_func_decrypt_and_verify_memo_entry(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_DEFAULT_DEVNET_RELAY_URL
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_DEFAULT_DEVNET_RELAY_URL
+uint16_t uniffi_audren_ffi_checksum_func_default_devnet_relay_url(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_DEFAULT_RELAY_URL
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_DEFAULT_RELAY_URL
 uint16_t uniffi_audren_ffi_checksum_func_default_relay_url(void
@@ -919,6 +987,12 @@ uint16_t uniffi_audren_ffi_checksum_func_derive_defi_session_keypair(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_DERIVE_ESCROW_PDA
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_DERIVE_ESCROW_PDA
 uint16_t uniffi_audren_ffi_checksum_func_derive_escrow_pda(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_DERIVE_EXTRA_ACCOUNT_META_LIST_PDA_FFI
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_DERIVE_EXTRA_ACCOUNT_META_LIST_PDA_FFI
+uint16_t uniffi_audren_ffi_checksum_func_derive_extra_account_meta_list_pda_ffi(void
     
 );
 #endif
@@ -1006,6 +1080,12 @@ uint16_t uniffi_audren_ffi_checksum_func_deterministic_note_rent_fee_ffi(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_ENCODE_AUDREN_ADDRESS
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_ENCODE_AUDREN_ADDRESS
+uint16_t uniffi_audren_ffi_checksum_func_encode_audren_address(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_ENCRYPT_NOTE_MEMO
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_ENCRYPT_NOTE_MEMO
 uint16_t uniffi_audren_ffi_checksum_func_encrypt_note_memo(void
@@ -1018,9 +1098,27 @@ uint16_t uniffi_audren_ffi_checksum_func_export_full_viewing_key(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_EXPORT_SUBACCOUNT_FULL_VIEWING_KEY
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_EXPORT_SUBACCOUNT_FULL_VIEWING_KEY
+uint16_t uniffi_audren_ffi_checksum_func_export_subaccount_full_viewing_key(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_INSPECT_TOKEN2022_UNSAFE_SELF_PAY_FFI
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_INSPECT_TOKEN2022_UNSAFE_SELF_PAY_FFI
+uint16_t uniffi_audren_ffi_checksum_func_inspect_token2022_unsafe_self_pay_ffi(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_JUPITER_CPI_EXCLUDED_DEXES
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_JUPITER_CPI_EXCLUDED_DEXES
 uint16_t uniffi_audren_ffi_checksum_func_jupiter_cpi_excluded_dexes(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_PARSE_TOKEN2022_TRANSFER_HOOK_FFI
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_PARSE_TOKEN2022_TRANSFER_HOOK_FFI
+uint16_t uniffi_audren_ffi_checksum_func_parse_token2022_transfer_hook_ffi(void
     
 );
 #endif
@@ -1030,9 +1128,27 @@ uint16_t uniffi_audren_ffi_checksum_func_plan_auto_open_pages(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_PLAN_CONSOLIDATION_PAIRS_FFI
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_PLAN_CONSOLIDATION_PAIRS_FFI
+uint16_t uniffi_audren_ffi_checksum_func_plan_consolidation_pairs_ffi(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_PLAN_MULTI_NOTE_SPEND_FFI
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_PLAN_MULTI_NOTE_SPEND_FFI
 uint16_t uniffi_audren_ffi_checksum_func_plan_multi_note_spend_ffi(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_POSEIDON_HASH
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_POSEIDON_HASH
+uint16_t uniffi_audren_ffi_checksum_func_poseidon_hash(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_PREPARE_DYNAMIC_NOTE_MEMO
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_PREPARE_DYNAMIC_NOTE_MEMO
+uint16_t uniffi_audren_ffi_checksum_func_prepare_dynamic_note_memo(void
     
 );
 #endif
@@ -1075,6 +1191,12 @@ uint16_t uniffi_audren_ffi_checksum_func_recommended_cu_limit_open_page(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_RECOMMENDED_CU_LIMIT_TRANSACT
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_RECOMMENDED_CU_LIMIT_TRANSACT
 uint16_t uniffi_audren_ffi_checksum_func_recommended_cu_limit_transact(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_SELECT_INPUT_NOTES_FFI
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_SELECT_INPUT_NOTES_FFI
+uint16_t uniffi_audren_ffi_checksum_func_select_input_notes_ffi(void
     
 );
 #endif

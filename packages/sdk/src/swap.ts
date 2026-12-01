@@ -1,5 +1,21 @@
-import { AUDREN_PROGRAM_ID, CLASSIC_TOKEN_PROGRAM_ID } from './constants.js';
-import { deriveAssociatedTokenAddress, deriveEscrowPda } from './pda.js';
+import {
+  ASSOCIATED_TOKEN_PROGRAM_ID,
+  AUDREN_PROGRAM_ID,
+  CLASSIC_TOKEN_PROGRAM_ID,
+  ELGAMAL_REGISTRY_PROGRAM_ID,
+  NUM_ESCROW_SHARDS,
+  SYSTEM_PROGRAM_ID,
+  TOKEN_2022_PROGRAM_ID,
+} from './constants.js';
+import {
+  deriveAssociatedTokenAddress,
+  deriveAssociatedTokenAddressSync,
+  deriveEscrowPda,
+  deriveEscrowPdaSync,
+  derivePoolPdaSync,
+  deriveRootsPdaSync,
+  deriveVaultAuthPdaSync,
+} from './pda.js';
 import { AUDREN_AUDITED_SWAP_ROUTERS } from './relayer.js';
 
 /**
@@ -295,6 +311,17 @@ export async function prepareEscrowAccounts(params: {
   const programId = params.programId ?? AUDREN_PROGRAM_ID;
   const inputTp = params.inputTokenProgram ?? CLASSIC_TOKEN_PROGRAM_ID;
   const outputTp = params.outputTokenProgram ?? CLASSIC_TOKEN_PROGRAM_ID;
+  const { address: vaultAuth } = deriveVaultAuthPdaSync(params.poolId, programId);
+  const { address: vaultInAta } = deriveAssociatedTokenAddressSync(
+    vaultAuth,
+    params.inputMint,
+    inputTp,
+  );
+  const { address: vaultOutAta } = deriveAssociatedTokenAddressSync(
+    vaultAuth,
+    params.outputMint,
+    outputTp,
+  );
   const { address: escrowPda } = await deriveEscrowPda(params.poolId, params.shardId, programId);
   const { address: escrowInAta } = await deriveAssociatedTokenAddress(
     escrowPda,
@@ -315,6 +342,8 @@ export async function prepareEscrowAccounts(params: {
   const accounts = prepareEscrowAccountsForAudren(params.actionAccounts, escrowPda, [
     escrowInAta,
     escrowOutAta,
+    vaultInAta,
+    vaultOutAta,
     ...(params.extraWritablePubkeys ?? []),
   ]);
   return {
@@ -325,5 +354,104 @@ export async function prepareEscrowAccounts(params: {
     escrowInIdx,
     escrowOutIdx,
     accounts,
+  };
+}
+
+export interface PreparedExecAction {
+  escrowPda: string;
+  vaultAuth: string;
+  vaultInAta: string;
+  vaultOutAta: string;
+  escrowInAta: string;
+  escrowOutAta: string;
+  routerAccounts: RouterAccountMeta[];
+}
+
+/**
+ * Protocol-neutral helper (mirrors Rust `prepare_exec_via_escrow_action`) for ANY external Solana
+ * DeFi program (AMMs, CLOBs, lending markets, yield vaults, LST staking, loan repayments, native
+ * SOL protocols). Validates the on-chain target program denylist, forbids Audren/ElGamal custody
+ * accounts from appearing in `actionAccounts`, strips `isSigner` on `escrowPda`, and applies
+ * Solana's transaction-wide writability promotion identically to `computeExecCtxHash` and
+ * `buildExecViaEscrowInstruction`.
+ */
+export function prepareExecViaEscrowAction(params: {
+  poolId: number;
+  shardId: number;
+  targetProgram: string;
+  inputMint: string;
+  outputMint: string;
+  inputTokenProgram?: string;
+  outputTokenProgram?: string;
+  actionAccounts: readonly RouterAccountMeta[];
+  payer?: string | null;
+  relayerFeeRecipient?: string | null;
+  extraWritablePubkeys?: readonly string[];
+  programId?: string;
+}): PreparedExecAction {
+  if (!Number.isInteger(params.shardId) || params.shardId < 0 || params.shardId >= NUM_ESCROW_SHARDS) {
+    throw new RangeError(`shardId must be in 0..${NUM_ESCROW_SHARDS - 1}, got ${params.shardId}`);
+  }
+  const programId = params.programId ?? AUDREN_PROGRAM_ID;
+  const deniedTargets = new Set([
+    programId,
+    SYSTEM_PROGRAM_ID,
+    CLASSIC_TOKEN_PROGRAM_ID,
+    TOKEN_2022_PROGRAM_ID,
+    ASSOCIATED_TOKEN_PROGRAM_ID,
+    ELGAMAL_REGISTRY_PROGRAM_ID,
+  ]);
+  if (deniedTargets.has(params.targetProgram)) {
+    throw new Error(`targetProgram ${params.targetProgram} is on the on-chain ExecViaEscrow denylist`);
+  }
+  if (!Array.isArray(params.actionAccounts) || params.actionAccounts.length === 0 || params.actionAccounts.length > 64) {
+    throw new RangeError('actionAccounts length must be in 1..=64');
+  }
+  const inputTp = params.inputTokenProgram ?? CLASSIC_TOKEN_PROGRAM_ID;
+  const outputTp = params.outputTokenProgram ?? CLASSIC_TOKEN_PROGRAM_ID;
+  const { address: poolPda } = derivePoolPdaSync(params.poolId, programId);
+  const { address: rootsPda } = deriveRootsPdaSync(params.poolId, programId);
+  const { address: vaultAuth } = deriveVaultAuthPdaSync(params.poolId, programId);
+  const { address: escrowPda } = deriveEscrowPdaSync(params.poolId, params.shardId, programId);
+  const { address: vaultInAta } = deriveAssociatedTokenAddressSync(vaultAuth, params.inputMint, inputTp);
+  const { address: vaultOutAta } = deriveAssociatedTokenAddressSync(vaultAuth, params.outputMint, outputTp);
+  const { address: escrowInAta } = deriveAssociatedTokenAddressSync(escrowPda, params.inputMint, inputTp);
+  const { address: escrowOutAta } = deriveAssociatedTokenAddressSync(escrowPda, params.outputMint, outputTp);
+
+  const forbidden = new Set([
+    programId,
+    ELGAMAL_REGISTRY_PROGRAM_ID,
+    poolPda,
+    rootsPda,
+    vaultAuth,
+    vaultInAta,
+    vaultOutAta,
+  ]);
+  for (const meta of params.actionAccounts) {
+    if (forbidden.has(meta.pubkey)) {
+      throw new Error(`actionAccounts references forbidden Audren or ElGamal account: ${meta.pubkey}`);
+    }
+  }
+
+  const promoted: string[] = [
+    escrowPda,
+    escrowInAta,
+    escrowOutAta,
+    vaultInAta,
+    vaultOutAta,
+  ];
+  if (params.payer) promoted.push(params.payer);
+  if (params.relayerFeeRecipient) promoted.push(params.relayerFeeRecipient);
+  if (params.extraWritablePubkeys) promoted.push(...params.extraWritablePubkeys);
+
+  const routerAccounts = prepareEscrowAccountsForAudren(params.actionAccounts, escrowPda, promoted);
+  return {
+    escrowPda,
+    vaultAuth,
+    vaultInAta,
+    vaultOutAta,
+    escrowInAta,
+    escrowOutAta,
+    routerAccounts,
   };
 }

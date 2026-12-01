@@ -56,8 +56,47 @@ export type MultiNoteSpendPlan =
       deficit: bigint;
     };
 
+const U64_MAX = 0xffff_ffff_ffff_ffffn;
+
 function sameOwnedNote(a: OwnedNote, b: OwnedNote): boolean {
   return a.poolId === b.poolId && a.laneId === b.laneId && a.leafIndex === b.leafIndex;
+}
+
+function sameMintBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Filter unspent notes, deduplicate by `(poolId, laneId, leafIndex)`, reject negative amounts,
+ * and verify single-mint homogeneity so callers can never double-spend a duplicate note or mix
+ * mints inside a JoinSplit plan.
+ */
+function normalizeSameMintNotes(notes: readonly OwnedNote[]): OwnedNote[] {
+  const seen = new Set<string>();
+  const out: OwnedNote[] = [];
+  let expectedMint: Uint8Array | null = null;
+  for (const n of notes) {
+    if (n.spent || n.amount < 0n) continue;
+    const key = `${n.poolId}:${n.laneId}:${n.leafIndex}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (expectedMint === null) {
+      expectedMint = n.mint;
+    } else if (!sameMintBytes(expectedMint, n.mint)) {
+      throw new Error('All notes passed to note selection / spend planning must share the same mint');
+    }
+    out.push(n);
+  }
+  return out;
+}
+
+function clampBatchPairs(maxPairs: number | undefined): number {
+  const n = typeof maxPairs === 'number' && Number.isFinite(maxPairs) ? Math.trunc(maxPairs) : 4;
+  return Math.max(1, Math.min(4, n));
 }
 
 function isEpochSettled(
@@ -91,7 +130,7 @@ export function filterNotesByMint(
   mint: string | Uint8Array,
 ): OwnedNote[] {
   const target = typeof mint === 'string' ? mint : base58Encode(mint);
-  return notes.filter((n) => base58Encode(n.mint) === target);
+  return notes.filter((n) => !n.spent && base58Encode(n.mint) === target);
 }
 
 /**
@@ -104,20 +143,23 @@ export function selectInputNotes(
   requiredAmount: bigint,
   options: SelectInputNotesOptions = {},
 ): OwnedNote[] | null {
-  if (sameMintNotes.length === 0) return null;
+  if (requiredAmount < 0n) {
+    throw new RangeError('requiredAmount must be non-negative');
+  }
+  const normalized = normalizeSameMintNotes(sameMintNotes);
+  if (normalized.length === 0) return null;
   const strategy: NoteSelectionStrategy =
     options.strategy ?? (options.economyMode ? 'economy' : 'privacy_consolidate');
 
-  const asc = [...sameMintNotes].sort(cmpAsc);
-  const desc = [...sameMintNotes].sort(cmpDesc);
+  const asc = [...normalized].sort(cmpAsc);
+  const desc = [...normalized].sort(cmpDesc);
   const settledAsc = asc.filter((n) => isEpochSettled(n, options.stableLaneCounts));
   const settledDesc = desc.filter((n) => isEpochSettled(n, options.stableLaneCounts));
-  const preferred =
-    options.preferredNote && sameMintNotes.some((n) => sameOwnedNote(n, options.preferredNote!))
-      ? options.preferredNote
-      : null;
+  const preferred = options.preferredNote
+    ? (normalized.find((n) => sameOwnedNote(n, options.preferredNote!)) ?? null)
+    : null;
 
-  if (sameMintNotes.length === 1) {
+  if (normalized.length === 1) {
     const only = asc[0]!;
     return requiredAmount <= 0n || only.amount >= requiredAmount ? [only] : null;
   }
@@ -188,7 +230,10 @@ export function selectInputNotes(
     if (settledOthersAsc.length > 0) {
       return [primary, settledOthersAsc[0]!];
     }
-    return primarySettled ? [primary] : [primary, othersAsc[0]!];
+    if (!primarySettled && othersAsc.length > 0) {
+      return [primary, othersAsc[0]!];
+    }
+    return [primary];
   }
 
   const deficit = requiredAmount - primary.amount;
@@ -212,46 +257,66 @@ export function selectInputNotes(
 /**
  * Plan disjoint 2->1 note merge pairs (up to `maxPairs`, default `4` matching a single
  * Solana Transaction v1 `0x81` batch of 4 parallel private `Transact` merges).
- * Pairs smallest/oldest notes first to eliminate UTXO dust fragmentation quickly.
+ * Pairs smallest/oldest notes first to eliminate UTXO dust fragmentation quickly while skipping
+ * any pair whose merged sum would overflow Solana's `u64` note amount ceiling.
  */
 export function planConsolidationPairs(
   sameMintNotes: readonly OwnedNote[],
   maxPairs = 4,
   options?: { stableLaneCounts?: readonly bigint[] | null },
 ): Array<[OwnedNote, OwnedNote]> {
-  const cap = Math.max(1, Math.min(4, Math.trunc(maxPairs)));
-  const sorted = [...sameMintNotes].sort((a, b) => {
+  const cap = clampBatchPairs(maxPairs);
+  const sorted = normalizeSameMintNotes(sameMintNotes).sort((a, b) => {
     const sa = isEpochSettled(a, options?.stableLaneCounts) ? 0 : 1;
     const sb = isEpochSettled(b, options?.stableLaneCounts) ? 0 : 1;
     if (sa !== sb) return sa - sb;
     return cmpAsc(a, b);
   });
   const pairs: Array<[OwnedNote, OwnedNote]> = [];
-  for (let i = 0; i + 1 < sorted.length && pairs.length < cap; i += 2) {
-    pairs.push([sorted[i]!, sorted[i + 1]!]);
+  let i = 0;
+  while (i + 1 < sorted.length && pairs.length < cap) {
+    if (sorted[i]!.amount + sorted[i + 1]!.amount <= U64_MAX) {
+      pairs.push([sorted[i]!, sorted[i + 1]!]);
+      i += 2;
+    } else {
+      i += 1;
+    }
   }
   return pairs;
 }
 
 /**
  * Full multi-note spend planner handling single-tx spends, opportunistic 2->1 consolidation,
- * and fragmented balances spanning >= 3 notes (e.g. `[0.03, 0.02, 0.01]` paying `0.055`).
+ * optional per-merge consolidation fees, and fragmented balances spanning >= 3 notes
+ * (e.g. `[0.03, 0.02, 0.01]` paying `0.055`).
  */
 export function planMultiNoteSpend(
   sameMintNotes: readonly OwnedNote[],
   requiredAmount: bigint,
-  options: SelectInputNotesOptions & { maxBatchPairs?: number } = {},
+  options: SelectInputNotesOptions & {
+    maxBatchPairs?: number;
+    /** Optional per-merge fee deducted from the same mint during each 2->1 consolidation step (default `0n`). */
+    consolidationFeePerTx?: bigint;
+  } = {},
 ): MultiNoteSpendPlan {
-  const totalAvailable = sameMintNotes.reduce((sum, n) => sum + n.amount, 0n);
-  if (requiredAmount > totalAvailable) {
+  if (requiredAmount < 0n) {
+    throw new RangeError('requiredAmount must be non-negative');
+  }
+  const feePerMerge = options.consolidationFeePerTx ?? 0n;
+  if (feePerMerge < 0n) {
+    throw new RangeError('consolidationFeePerTx must be non-negative');
+  }
+  const normalized = normalizeSameMintNotes(sameMintNotes);
+  const totalAvailable = normalized.reduce((sum, n) => sum + n.amount, 0n);
+  if (normalized.length === 0 || requiredAmount > totalAvailable) {
     return {
       status: 'insufficient_balance',
       totalAvailable,
-      deficit: requiredAmount - totalAvailable,
+      deficit: requiredAmount > totalAvailable ? requiredAmount - totalAvailable : 0n,
     };
   }
 
-  const selected = selectInputNotes(sameMintNotes, requiredAmount, options);
+  const selected = selectInputNotes(normalized, requiredAmount, options);
   if (selected) {
     const totalInput = selected.reduce((sum, n) => sum + n.amount, 0n);
     const strategy: NoteSelectionStrategy =
@@ -265,32 +330,51 @@ export function planMultiNoteSpend(
     };
   }
 
-  // Required amount is <= totalAvailable, but spans >= 3 notes.
-  // Plan 2->1 parallel merges (pairing largest/necessary notes so the resulting top-2 pair covers
-  // `requiredAmount` in the fewest possible rounds!).
-  const desc = [...sameMintNotes].sort(cmpDesc);
+  const desc = [...normalized].sort(cmpDesc);
   const maxSingleTxAmount = (desc[0]?.amount ?? 0n) + (desc[1]?.amount ?? 0n);
-  const maxBatchPairs = Math.max(1, Math.min(4, Math.trunc(options.maxBatchPairs ?? 4)));
+  const maxBatchPairs = clampBatchPairs(options.maxBatchPairs);
 
-  // Pick the shortest prefix of descending notes whose sum >= requiredAmount, then pair them
-  // (up to `maxBatchPairs` pairs per Tx v1) so 1 consolidation tx unlocks the target spend directly!
+  // Pick shortest descending prefix covering `requiredAmount + estMerges * consolidationFeePerTx`.
   let acc = 0n;
   let neededCount = 0;
   for (const n of desc) {
     acc += n.amount;
     neededCount += 1;
-    if (acc >= requiredAmount) break;
+    const estMerges = BigInt(Math.max(0, neededCount - 2));
+    if (acc >= requiredAmount + estMerges * feePerMerge) break;
   }
-  // If neededCount is odd (e.g. 3 notes: [0.03, 0.02, 0.01] for 0.055), merge the 2 smallest of the
-  // needed prefix ([0.02, 0.01] -> 0.03) leaving [0.03, 0.03] -> 1 single merge unlocks 0.06!
+  const estMerges = BigInt(Math.max(0, neededCount - 2));
+  const totalNeededWithFees = requiredAmount + estMerges * feePerMerge;
+  if (acc < totalNeededWithFees) {
+    return {
+      status: 'insufficient_balance',
+      totalAvailable,
+      deficit: totalNeededWithFees - acc,
+    };
+  }
+
   const mergePool = desc.slice(0, neededCount);
   const mergePairs: Array<[OwnedNote, OwnedNote]> = [];
   let idx = mergePool.length - 1;
   while (idx >= 1 && mergePairs.length < maxBatchPairs) {
-    mergePairs.push([mergePool[idx - 1]!, mergePool[idx]!]);
-    idx -= 2;
+    const a = mergePool[idx - 1]!;
+    const b = mergePool[idx]!;
+    const merged = a.amount + b.amount;
+    if (merged > feePerMerge && merged - feePerMerge <= U64_MAX) {
+      mergePairs.push([a, b]);
+      idx -= 2;
+    } else {
+      idx -= 1;
+    }
   }
-  // Estimate rounds needed by simulating pairing merges of size `maxBatchPairs` per tx
+  if (mergePairs.length === 0) {
+    return {
+      status: 'insufficient_balance',
+      totalAvailable,
+      deficit: requiredAmount > maxSingleTxAmount ? requiredAmount - maxSingleTxAmount : 0n,
+    };
+  }
+
   let simulated = mergePool.map((n) => n.amount);
   let roundsNeeded = 0;
   while (simulated.length > 2) {
@@ -302,9 +386,15 @@ export function planMultiNoteSpend(
     const startIdx = simulated.length - pairsThisRound * 2;
     for (let i = 0; i < startIdx; i++) next.push(simulated[i]!);
     for (let i = startIdx; i + 1 < simulated.length; i += 2) {
-      next.push(simulated[i]! + simulated[i + 1]!);
+      const merged = simulated[i]! + simulated[i + 1]!;
+      const net = merged > feePerMerge ? merged - feePerMerge : 0n;
+      if (net > U64_MAX) {
+        return { status: 'insufficient_balance', totalAvailable, deficit: 0n };
+      }
+      next.push(net);
     }
     simulated = next;
+    if (roundsNeeded > 64) break;
   }
   roundsNeeded = Math.max(1, roundsNeeded);
 

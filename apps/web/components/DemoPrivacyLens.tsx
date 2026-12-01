@@ -33,6 +33,7 @@ export interface StoryboardReceipt {
   summary: string
   gatewayHost?: string
   walletAddress?: string | null
+  walletLabel?: string
   escrowShard?: number
   venueLabel?: string
 }
@@ -42,9 +43,11 @@ interface DemoPrivacyLensProps {
   onLensChange: (next: PerspectiveLens) => void
   cluster: 'mainnet' | 'devnet'
   walletAddress: string | null
+  walletLabel?: string
   audrenAddress: string
   gatewayHost: string
   useRelayer: boolean
+  activeLanes?: number
   shieldedAssetCount: number
   unspentNoteCount: number
   poolTotalNotes: string
@@ -58,9 +61,11 @@ export function DemoPrivacyLens({
   onLensChange,
   cluster,
   walletAddress,
+  walletLabel = 'connected wallet',
   audrenAddress,
   gatewayHost,
   useRelayer,
+  activeLanes = 4,
   shieldedAssetCount,
   unspentNoteCount,
   poolTotalNotes,
@@ -70,6 +75,7 @@ export function DemoPrivacyLens({
   const isExpanded = lens !== 'owner' || ownerExpanded
   const shortWallet = walletAddress ? shortHash(walletAddress, 5, 4) : 'Ephemeral local vault'
   const shortAud1 = shortHash(audrenAddress, 10, 6)
+  const displayWallet = walletLabel.trim() || 'connected wallet'
 
   const handleSelectLens = (next: PerspectiveLens) => {
     onLensChange(next)
@@ -127,7 +133,7 @@ export function DemoPrivacyLens({
       hiddenTitle: 'Never exposed to recipients or auditors',
       hidden: [
         ['Your other shielded notes', 'Hidden by default'],
-        ['Your main Phantom wallet', useRelayer ? 'Absent on relayed spends' : 'Visible only on direct self-pay'],
+        [`Your ${displayWallet}`, useRelayer ? 'Absent on relayed spends' : 'Visible only on direct self-pay'],
         ['Ability to move funds', 'Zero spend authority'],
       ],
     },
@@ -154,31 +160,45 @@ export function DemoPrivacyLens({
       hidden: [
         ['Private transfer amount & token', 'Encrypted inside commitment'],
         ['Your spend_sk / view_sk / aud1', 'Never transmitted'],
-        ['IP-to-nullifier storage', 'Zero stored in Durable Object'],
+        ['Reference gateway IP-to-nullifier log', 'Zero stored in audren-gateway/v1 DO'],
       ],
     },
     chain: {
       kicker: 'Perspective 4 of 4 · Solscan & public blockchain',
-      shortHint: 'Relayed private spends hide wallet, spent note, token, & amount',
+      shortHint: useRelayer
+        ? 'Relayed private spends hide wallet, spent note, token, & amount'
+        : 'Direct Self-Pay hides note, token, & amount; your wallet pays fees',
       title: 'What anyone on Solana / Solscan sees',
       summary:
-        'Everything that touches Solana stays public forever. Relayed private transfers conceal sender wallet, spent note, recipient, token, and amount; deposits, withdrawals, and external DeFi CPI legs remain intentionally public.',
+        'Everything that touches Solana stays public forever. Relayed private transfers conceal sender wallet, spent note, recipient, token, and amount; Direct Self-Pay exposes your fee-payer wallet; deposits, withdrawals, and external DeFi CPI legs remain intentionally public.',
       activeNode: 3,
       meters: [
-        { label: 'Your wallet', badge: 'Absent (relayed)', state: 'sealed' as MeterState },
+        {
+          label: 'Your wallet',
+          badge: useRelayer ? 'Absent (relayed)' : 'Fee payer (Direct)',
+          state: (useRelayer ? 'sealed' : 'partial') as MeterState,
+        },
         { label: 'Private transfer', badge: '106 B cipher', state: 'sealed' as MeterState },
         { label: 'Spent deposit link', badge: 'Unlinkable', state: 'sealed' as MeterState },
         { label: 'Entry / exit / CPI', badge: 'Public leg', state: 'partial' as MeterState },
       ],
       visibleTitle: 'Public on Solscan',
       visible: [
-        ['Shared Pool #0', `${poolTotalNotes} notes across 4 append lanes`],
-        ['Relayed private tx', '192 B proof · nullifiers · 106 B ciphertext'],
+        ['Shared Pool #0', `${poolTotalNotes} notes across ${activeLanes} append lane${activeLanes === 1 ? '' : 's'}`],
+        [
+          useRelayer ? 'Relayed private tx' : 'Direct Self-Pay private tx',
+          useRelayer
+            ? '192 B proof · nullifiers · 106 B ciphertext'
+            : `${shortWallet} fee payer · 192 B proof · 106 B ciphertext`,
+        ],
         ['Public entry / exit / DeFi leg', 'Deposit, Withdraw, & Escrow CPI amounts'],
       ],
       hiddenTitle: 'Redacted on Solscan',
       hidden: [
-        ['Your Phantom wallet on relayed spend', shortWallet],
+        [
+          useRelayer ? `Your ${displayWallet} on relayed spend` : 'Fee payer privacy',
+          useRelayer ? shortWallet : 'Enable Gateway to hide fee payer',
+        ],
         ['Spent note & link to deposit', 'Unlinkable nullifier'],
         ['Private transfer token & amount', 'Encrypted 106 B memo'],
       ],
@@ -204,7 +224,9 @@ export function DemoPrivacyLens({
     {
       tag: '4 · Solscan',
       title: 'Public Solana ledger',
-      detail: `${poolTotalNotes} notes · zero sender link`,
+      detail: useRelayer
+        ? `${poolTotalNotes} notes · zero sender link`
+        : `${poolTotalNotes} notes · wallet pays fees`,
     },
   ]
 
@@ -389,6 +411,7 @@ export function LiveReceiptStoryboard({
   const [copiedPeer, setCopiedPeer] = useState(false)
   const [replayEpoch, setReplayEpoch] = useState(0)
   const shortWallet = receipt.walletAddress ? shortHash(receipt.walletAddress, 5, 4) : 'your wallet'
+  const receiptWalletLabel = receipt.walletLabel?.trim() || 'connected wallet'
   const txUrl = solscanTx(receipt.signature, receipt.cluster)
 
   const storyboard = (() => {
@@ -417,10 +440,10 @@ export function LiveReceiptStoryboard({
         xray: [
           { field: 'Depositor & amount', value: 'Public on entry', kind: 'public' as const },
           { field: 'Shielded recipient', value: 'Encrypted 106 B memo', kind: 'hidden' as const },
-          { field: 'Future spends', value: 'Cryptographically unlinked', kind: 'hidden' as const },
+          { field: 'Future spends', value: 'No direct cryptographic link', kind: 'hidden' as const },
         ],
         observerCheck:
-          'Open Solscan: your public deposit amount and wallet are visible (normal for shielding), while the shielded recipient key and future spends remain cryptographically unlinked.',
+          'Open Solscan: your public deposit amount and wallet are visible (normal for shielding). The shielded recipient key and future spends have no direct cryptographic link on-chain (avoid immediate exact-amount exits to reduce timing/amount correlation).',
       }
     }
     if (receipt.category === 'send' || receipt.category === 'merge') {
@@ -449,7 +472,7 @@ export function LiveReceiptStoryboard({
         ],
         xray: [
           {
-            field: 'Your Phantom wallet',
+            field: `Your ${receiptWalletLabel}`,
             value: receipt.relayed ? 'Absent on Solscan' : 'Fee payer (Direct)',
             kind: (receipt.relayed ? 'hidden' : 'public') as 'hidden' | 'public',
           },
@@ -466,8 +489,8 @@ export function LiveReceiptStoryboard({
         nodes: [
           {
             step: '1 · Shielded input',
-            title: 'Zero-signer Groth16',
-            desc: `Proved note ownership locally${receipt.proverMs ? ` (${receipt.proverMs} ms)` : ''} without exposing your wallet.`,
+            title: receipt.relayed ? 'Zero-signer Groth16' : 'Direct Groth16 proof',
+            desc: `Proved note ownership locally${receipt.proverMs ? ` (${receipt.proverMs} ms)` : ''}${receipt.relayed ? ' without exposing your wallet.' : '; submitted via Direct Self-Pay.'}`,
             tone: 'sealed' as const,
           },
           {
@@ -487,12 +510,13 @@ export function LiveReceiptStoryboard({
           },
         ],
         xray: [
-          { field: 'Your Phantom wallet', value: receipt.relayed ? 'Absent on Solscan' : 'Fee payer (Direct)', kind: (receipt.relayed ? 'hidden' : 'public') as 'hidden' | 'public' },
+          { field: `Your ${receiptWalletLabel}`, value: receipt.relayed ? 'Absent on Solscan' : 'Fee payer (Direct)', kind: (receipt.relayed ? 'hidden' : 'public') as 'hidden' | 'public' },
           { field: 'DeFi / DEX CPI leg', value: `Public via Escrow #${receipt.escrowShard ?? 0}`, kind: 'public' as const },
           { field: 'New output owner', value: 'Sealed AUD1DYN1 note', kind: 'hidden' as const },
         ],
-        observerCheck:
-          'Open Solscan: observers see the shared Audren escrow PDA interacting with the DeFi protocol (public trade/yield leg), never your Phantom wallet or who owns the newly shielded output note.',
+        observerCheck: receipt.relayed
+          ? `Open Solscan: observers see the shared Audren escrow PDA interacting with the DeFi protocol (public trade/yield leg), never your ${receiptWalletLabel} or who owns the newly shielded output note.`
+          : `Open Solscan: observers see the shared Audren escrow PDA interacting with the DeFi protocol and your ${receiptWalletLabel} paying transaction fees (Direct Self-Pay), while the spent input note and newly shielded output owner remain hidden.`,
       }
     }
     return {
@@ -506,8 +530,10 @@ export function LiveReceiptStoryboard({
         {
           step: '2 · Vault payout',
           title: receipt.relayed ? (receipt.gatewayHost ?? 'Audren Gateway') : shortWallet,
-          desc: 'Shared Vault Authority released exact funds (or atomic WSOL unwrap PDA).',
-          tone: 'normal' as const,
+          desc: receipt.relayed
+            ? 'Gateway paid transaction fees while Shared Vault Authority released exact funds (or atomic WSOL unwrap PDA).'
+            : `Your ${receiptWalletLabel} paid Solana fees directly while Shared Vault Authority released exact funds (or atomic WSOL unwrap PDA).`,
+          tone: receipt.relayed ? ('normal' as const) : ('public' as const),
         },
         {
           step: '3 · Public exit',
@@ -518,11 +544,21 @@ export function LiveReceiptStoryboard({
       ],
       xray: [
         { field: 'Prior funding deposit', value: 'Unlinkable nullifier', kind: 'hidden' as const },
+        ...(receipt.relayed
+          ? []
+          : [
+              {
+                field: `Your ${receiptWalletLabel}`,
+                value: 'Fee payer (Direct)',
+                kind: 'public' as const,
+              },
+            ]),
         { field: 'Vault payout & exit', value: 'Public on Solscan', kind: 'public' as const },
         { field: 'Change note (if any)', value: 'Encrypted 106 B memo', kind: 'hidden' as const },
       ],
-      observerCheck:
-        'Open Solscan: you see the shared Audren vault paying the exit destination, with zero on-chain link showing which prior deposit funded the spent note.',
+      observerCheck: receipt.relayed
+        ? `Open Solscan: you see the shared Audren vault paying the exit destination and the gateway paying gas, with zero on-chain link to your ${receiptWalletLabel} or which prior deposit funded the spent note.`
+        : `Open Solscan: you see the shared Audren vault paying the exit destination and your ${receiptWalletLabel} paying gas (Direct Self-Pay), with zero on-chain link showing which prior deposit funded the spent note.`,
     }
   })()
 

@@ -40,35 +40,37 @@ async function main() {
     throw new Error('AUDREN protocol register must not contain removed solVaultPda')
   }
   if (
-    AUDREN.version !== '1.4.0' ||
+    AUDREN.version !== '1.5.0' ||
     AUDREN.mainnet.pool0Alt.entries.length !== 73 ||
     AUDREN.devnet.pool0Alt.entries.length !== 73
   ) {
-    throw new Error('AUDREN protocol register missing v1.4.0 version or 73-entry frozen Pool #0 ALTs')
+    throw new Error('AUDREN protocol register missing v1.5.0 version or 73-entry frozen Pool #0 ALTs')
   }
 
-  const pool = await assertOkJson('/api/pool?cluster=devnet&poolId=0')
-  if (
-    pool.programId !== AUDREN_PROGRAM_ID ||
-    pool.poolPda !== expectedPool0 ||
-    pool.rootsPda !== expectedRoots ||
-    pool.vaultAuthPda !== expectedVaultAuth ||
-    'solVaultPda' in pool ||
-    'ckptInterval' in pool ||
-    'maxCkptAge' in pool ||
-    'latestCheckpoint' in pool
-  ) {
-    throw new Error(`Pool mismatch: ${JSON.stringify(pool)}`)
+  for (const cluster of ['mainnet', 'devnet'] as const) {
+    const pool = await assertOkJson(`/api/pool?cluster=${cluster}&poolId=0`)
+    if (
+      pool.programId !== AUDREN_PROGRAM_ID ||
+      pool.poolPda !== expectedPool0 ||
+      pool.rootsPda !== expectedRoots ||
+      pool.vaultAuthPda !== expectedVaultAuth ||
+      'solVaultPda' in pool ||
+      'ckptInterval' in pool ||
+      'maxCkptAge' in pool ||
+      'latestCheckpoint' in pool
+    ) {
+      throw new Error(`Pool mismatch (${cluster}): ${JSON.stringify(pool)}`)
+    }
+    const bh = await assertOkJson(`/api/rpc/blockhash?cluster=${cluster}`)
+    if (typeof bh.blockhash !== 'string' || bh.blockhash.length < 32) {
+      throw new Error(`Invalid blockhash response (${cluster}): ${JSON.stringify(bh)}`)
+    }
   }
   const devnetPool = await assertOkJson('/api/devnet/pool')
   if (devnetPool.protocolVersion !== PROTOCOL_VERSION) {
     throw new Error(
       `Expected protocolVersion=${PROTOCOL_VERSION}, got ${String(devnetPool.protocolVersion)}`,
     )
-  }
-  const bh = await assertOkJson('/api/rpc/blockhash?cluster=devnet')
-  if (typeof bh.blockhash !== 'string' || bh.blockhash.length < 32) {
-    throw new Error(`Invalid blockhash response: ${JSON.stringify(bh)}`)
   }
   const wasmRes = await fetch(`${BASE_URL}/wasm/audren_circuits.wasm`, { method: 'HEAD' })
   if (!wasmRes.ok) {

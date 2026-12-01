@@ -1,8 +1,8 @@
 # `xyz.audren.sdk` — Audren Kotlin SDK (Android & JVM)
 
-Native Kotlin SDK (`xyz.audren:audren-sdk-kotlin:1.4.0`) for **Audren** (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`), targeting **Android (API 24+)** and **JVM 21+** (**Gradle `9.7.1`**, no `./gradlew` wrapper).
+Native Kotlin SDK (`xyz.audren:audren-sdk-kotlin:1.5.0`) for **Audren** (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`), targeting **Android (API 24+)** and **JVM 21+** (**Gradle `9.7.1`**, no `./gradlew` wrapper).
 
-Backed by the canonical Rust core (`crates/client` + `crates/audren-circuits` via `crates/audren-ffi` + UniFFI + JNA `5.15.0`) with **53 zero-panic exports** (**43 fallible** `@Throws(AudrenFfiException)` functions + **10 pure infallible** helpers, Bech32m low-order X25519 `view_pk` rejection, `<REDACTED>` `toString()` overrides on `FfiAudrenKeys` / `FfiDefiSessionKeypair` / `FfiFullViewingKey`, unopinionated coin selection & consolidation planning via `planMultiNoteSpendFfi`, and `extraWritablePubkeys` on `FfiExecCtxHashParams` / `FfiExecViaEscrowParams`) so Android wallets and JVM backends run native local BN254 Groth16 proving (`17,861` R1CS, 4-ary Depth-20 global MASP, 16-lane-capable architecture) with zero cryptographic re-implementation drift. Verified byte-for-byte against [`spec/test-vectors.json`](../../spec/test-vectors.json) on every CI run.
+Backed by the canonical Rust core (`crates/client` + `crates/audren-circuits` via `crates/audren-ffi` + UniFFI + JNA `5.15.0`) with **64 zero-panic exports** (**50 fallible** `@Throws(AudrenFfiException)` functions + **14 pure infallible** helpers, Bech32m low-order X25519 `view_pk` rejection, `<REDACTED>` `toString()` overrides on `FfiAudrenKeys` / `FfiDefiSessionKeypair` / `FfiFullViewingKey`, unopinionated coin selection & consolidation planning via `planMultiNoteSpendFfi`, Token-2022 self-pay/hook helpers, and protocol-neutral `v1.5.0` `ExecViaEscrow` flags & `extraWritablePubkeys` on `FfiExecCtxHashParams` / `FfiExecViaEscrowParams`) so Android wallets and JVM backends run native local BN254 Groth16 proving (`17,861` R1CS, 4-ary Depth-20 global MASP, 16-lane-capable architecture) with zero cryptographic re-implementation drift. Verified byte-for-byte against [`spec/test-vectors.json`](../../spec/test-vectors.json) on every CI run.
 
 For maintainer rules, see [`AGENTS.md`](AGENTS.md).
 
@@ -10,9 +10,9 @@ For maintainer rules, see [`AGENTS.md`](AGENTS.md).
 
 1. **Keys & Compliance** — `deriveKeysFromSeed`, `deriveSubaccountKeys`, `exportFullViewingKey`, `deriveDefiSessionKeypair` (pseudonymous session keypair for stateful public DeFi), `decodeAudrenAddress`, `deriveAssetIdBytes`
 2. **PDAs, Zero-Copy Decoders & Snapshot Selection** — `derivePoolPda`, `deriveVaultAuthPda`, `deriveLanePda`, `deriveLaneRentPda`, `deriveSubtreePda`, `deriveSubrootPda`, `deriveMemoPda`, `deriveNfPagePda`, `deriveRootsPda`, `deriveNullifierPda`, `deriveEscrowPda`, `deriveUnwrapPda`, `deriveAta`, `decodePoolStateAccount`, `decodeLaneHeaderAccount`, `decodeGlobalRootHistoryAccount`, `selectRootSnapshotForNotes`
-3. **Wallet Store Schema, Coin Selection & Memos** — `encryptNoteMemo`, `prepareDynamicSwapMemo`, `checkMemoViewTag`, `decryptAndVerifyMemoEntry`, `verifySelectiveDisclosureProof`, `compactStoreNewJson` (initializes the canonical `CompactWalletStore` JSON schema; pair with ordinary Solana RPC `getMultipleAccounts` page fetches), `planMultiNoteSpendFfi` (unopinionated 2-input coin selection & batch merge planner across `Privacy` / `Economy` / `LargestFirst` strategies)
+3. **Wallet Store Schema, Coin Selection & Memos** — `encryptNoteMemo`, `prepareDynamicSwapMemo`, `checkMemoViewTag`, `decryptAndVerifyMemoEntry`, `verifySelectiveDisclosureProof`, `compactStoreNewJson` (initializes the canonical `CompactWalletStore` JSON schema; pair with ordinary Solana RPC `getMultipleAccounts` page fetches), `selectInputNotesFfi`, `planConsolidationPairsFfi`, `planMultiNoteSpendFfi` (unopinionated 2-input coin selection & batch merge planner across `Privacy` / `Economy` / `LargestFirst` strategies)
 4. **Local BN254 Groth16 Prover, Auto-OpenPage & Builders** — `proveJoinsplitWitnessBytes` (proves canonical `4,611 B` binary witnesses into `192 B` Groth16 proofs — see [`crates/audren-circuits/src/lib.rs`](../../crates/audren-circuits/src/lib.rs) and [`audren-xyz/examples/kotlin/quickstart`](https://github.com/audren-xyz/examples/tree/main/kotlin/quickstart) for the exact binary witness layout), `computeTransactCtxHashFfi`, `computeExecCtxHashFfi`, `deterministicNoteRentFeeFfi` *(infallible)*, `computePageRolloversFfi` *(infallible)*, `planAutoOpenPages`, `recommendedCuLimitOpenPage` *(infallible)*, `recommendedCuLimitDeposit` *(infallible)*, `recommendedCuLimitTransact` *(infallible)*, `recommendedCuLimitExecViaEscrow` *(infallible)*, `buildInitPoolIx`, `buildInitLaneIx`, `buildOpenPageIx` *(defaults `maxPayerDeficit = null` -> `0uL` fail-closed)*, `buildDepositIx`, `buildInitRootHistoryIx`, `buildTransactIx`, `buildExecViaEscrowIx`, `buildSetPausedIx`, `buildUpdatePoolIx`
-5. **Gateway & Escrow CPI** *(all 4 infallible)* — `canonicalProgramId`, `protocolVersion`, `defaultRelayUrl`, `jupiterCpiExcludedDexes`
+5. **Gateway, Token-2022 & Escrow CPI** — `canonicalProgramId` *(infallible)*, `protocolVersion` *(infallible)*, `defaultRelayUrl` *(infallible)*, `defaultDevnetRelayUrl` *(infallible)*, `jupiterCpiExcludedDexes` *(infallible)*, `parseToken2022TransferHookFfi` *(infallible)*, `deriveExtraAccountMetaListPdaFfi`, `inspectToken2022UnsafeSelfPayFfi` *(infallible)*, `computeExecRouterInputAmountFfi` *(infallible)*
 
 > **Scope & optional Gateways:** `xyz.audren.sdk` provides native proving from a prepared `4,611 B` witness, PDA/layout/snapshot/auto-`OpenPage`/CU helpers, and all 9 instruction builders. Network transport (batched Solana RPC sync, Merkle witness assembly, Solana Transaction v1 framing, and optional HTTP [`audren-gateway/v1`](https://github.com/audren-xyz/gateway) submission — or Direct Self-Pay / one-time burner wallet with zero gateway) is supplied by the host app.
 
@@ -32,7 +32,7 @@ cargo build -p audren-ffi --release
 
 ## Packaging for JVM & Android (`jniLibs`)
 
-`xyz.audren:audren-sdk-kotlin:1.4.0` is not yet published to Maven Central; include it via Gradle composite build in your `settings.gradle.kts`:
+`xyz.audren:audren-sdk-kotlin:1.5.0` is not yet published to Maven Central; include it via Gradle composite build in your `settings.gradle.kts`:
 
 ```kotlin
 includeBuild("/path/to/audren/packages/kotlin")
@@ -55,7 +55,7 @@ android {
 }
 
 dependencies {
-    implementation("xyz.audren:audren-sdk-kotlin:1.4.0") {
+    implementation("xyz.audren:audren-sdk-kotlin:1.5.0") {
         exclude(group = "net.java.dev.jna", module = "jna")
     }
     implementation("net.java.dev.jna:jna:5.15.0@aar")

@@ -1161,10 +1161,16 @@ public struct FfiExecCtxHashParams: Equatable, Hashable {
     public var escrowOutAta: String?
     public var vaultInAta: String?
     public var vaultOutAta: String?
+    public var refundLeftover: Bool
+    public var zeroOutput: Bool
+    public var nativeSolIn: Bool
+    public var nativeSolOut: Bool
+    public var separateHookAccounts: Bool
+    public var hookAccounts: [FfiAccountMeta]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(programId: String, poolId: UInt32, vkId: UInt8, outLaneId: UInt8, escrowShard: UInt8, changeMask: UInt8, feeOnOutput: Bool, assetIn: Data, amountIn: UInt64, relayerFeeAmount: UInt64, relayerFeeRecipient: String?, assetOut: Data, minAmountOut: UInt64, routerProg: String, routerAccounts: [FfiAccountMeta], extraWritablePubkeys: [String], outStealthOwner: Data, outBlinding: Data, dynMemoHead: Data, dynMask72: Data, routerIxData: Data, changeMemos: Data, payer: String? = nil, escrowInAta: String? = nil, escrowOutAta: String? = nil, vaultInAta: String? = nil, vaultOutAta: String? = nil) {
+    public init(programId: String, poolId: UInt32, vkId: UInt8, outLaneId: UInt8, escrowShard: UInt8, changeMask: UInt8, feeOnOutput: Bool, assetIn: Data, amountIn: UInt64, relayerFeeAmount: UInt64, relayerFeeRecipient: String?, assetOut: Data, minAmountOut: UInt64, routerProg: String, routerAccounts: [FfiAccountMeta], extraWritablePubkeys: [String], outStealthOwner: Data, outBlinding: Data, dynMemoHead: Data, dynMask72: Data, routerIxData: Data, changeMemos: Data, payer: String? = nil, escrowInAta: String? = nil, escrowOutAta: String? = nil, vaultInAta: String? = nil, vaultOutAta: String? = nil, refundLeftover: Bool = false, zeroOutput: Bool = false, nativeSolIn: Bool = false, nativeSolOut: Bool = false, separateHookAccounts: Bool = false, hookAccounts: [FfiAccountMeta] = []) {
         self.programId = programId
         self.poolId = poolId
         self.vkId = vkId
@@ -1192,6 +1198,12 @@ public struct FfiExecCtxHashParams: Equatable, Hashable {
         self.escrowOutAta = escrowOutAta
         self.vaultInAta = vaultInAta
         self.vaultOutAta = vaultOutAta
+        self.refundLeftover = refundLeftover
+        self.zeroOutput = zeroOutput
+        self.nativeSolIn = nativeSolIn
+        self.nativeSolOut = nativeSolOut
+        self.separateHookAccounts = separateHookAccounts
+        self.hookAccounts = hookAccounts
     }
 
     
@@ -1236,7 +1248,13 @@ public struct FfiConverterTypeFfiExecCtxHashParams: FfiConverterRustBuffer {
                 escrowInAta: FfiConverterOptionString.read(from: &buf), 
                 escrowOutAta: FfiConverterOptionString.read(from: &buf), 
                 vaultInAta: FfiConverterOptionString.read(from: &buf), 
-                vaultOutAta: FfiConverterOptionString.read(from: &buf)
+                vaultOutAta: FfiConverterOptionString.read(from: &buf), 
+                refundLeftover: FfiConverterBool.read(from: &buf), 
+                zeroOutput: FfiConverterBool.read(from: &buf), 
+                nativeSolIn: FfiConverterBool.read(from: &buf), 
+                nativeSolOut: FfiConverterBool.read(from: &buf), 
+                separateHookAccounts: FfiConverterBool.read(from: &buf), 
+                hookAccounts: FfiConverterSequenceTypeFfiAccountMeta.read(from: &buf)
         )
     }
 
@@ -1268,6 +1286,12 @@ public struct FfiConverterTypeFfiExecCtxHashParams: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.escrowOutAta, into: &buf)
         FfiConverterOptionString.write(value.vaultInAta, into: &buf)
         FfiConverterOptionString.write(value.vaultOutAta, into: &buf)
+        FfiConverterBool.write(value.refundLeftover, into: &buf)
+        FfiConverterBool.write(value.zeroOutput, into: &buf)
+        FfiConverterBool.write(value.nativeSolIn, into: &buf)
+        FfiConverterBool.write(value.nativeSolOut, into: &buf)
+        FfiConverterBool.write(value.separateHookAccounts, into: &buf)
+        FfiConverterSequenceTypeFfiAccountMeta.write(value.hookAccounts, into: &buf)
     }
 }
 
@@ -1326,10 +1350,16 @@ public struct FfiExecViaEscrowParams: Equatable, Hashable {
     public var routerAccounts: [FfiAccountMeta]
     public var extraWritablePubkeys: [String]
     public var changeMemos: Data
+    public var refundLeftover: Bool
+    public var zeroOutput: Bool
+    public var nativeSolIn: Bool
+    public var nativeSolOut: Bool
+    public var separateHookAccounts: Bool
+    public var hookAccounts: [FfiAccountMeta]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(programId: String, payer: String, poolId: UInt32, vkId: UInt8, rootRingKind: UInt8, rootRingIdx: UInt8, outLaneId: UInt8, outSubSeq: UInt64, outRootSeq: UInt64, outMemoSeq: UInt64, outNfSeq: UInt64, nextSubSeq: UInt64?, nextMemoSeq: UInt64?, nextNfSeq: UInt64?, escrowShard: UInt8, changeMask: UInt8, feeOnOutput: Bool, inLeg: [String], outLeg: [String], relayerFeeAmount: UInt64, relayerFeeRecipient: String?, proof192: Data, nf0: Data, nf1: Data, cm0: Data, cm1: Data, cm2: Data, amountIn: UInt64, minAmountOut: UInt64, outStealthOwner: Data, outBlinding: Data, dynMemoHead: Data, dynMask72: Data, routerProg: String, routerIxData: Data, routerAccounts: [FfiAccountMeta], extraWritablePubkeys: [String], changeMemos: Data) {
+    public init(programId: String, payer: String, poolId: UInt32, vkId: UInt8, rootRingKind: UInt8, rootRingIdx: UInt8, outLaneId: UInt8, outSubSeq: UInt64, outRootSeq: UInt64, outMemoSeq: UInt64, outNfSeq: UInt64, nextSubSeq: UInt64?, nextMemoSeq: UInt64?, nextNfSeq: UInt64?, escrowShard: UInt8, changeMask: UInt8, feeOnOutput: Bool, inLeg: [String], outLeg: [String], relayerFeeAmount: UInt64, relayerFeeRecipient: String?, proof192: Data, nf0: Data, nf1: Data, cm0: Data, cm1: Data, cm2: Data, amountIn: UInt64, minAmountOut: UInt64, outStealthOwner: Data, outBlinding: Data, dynMemoHead: Data, dynMask72: Data, routerProg: String, routerIxData: Data, routerAccounts: [FfiAccountMeta], extraWritablePubkeys: [String], changeMemos: Data, refundLeftover: Bool = false, zeroOutput: Bool = false, nativeSolIn: Bool = false, nativeSolOut: Bool = false, separateHookAccounts: Bool = false, hookAccounts: [FfiAccountMeta] = []) {
         self.programId = programId
         self.payer = payer
         self.poolId = poolId
@@ -1368,6 +1398,12 @@ public struct FfiExecViaEscrowParams: Equatable, Hashable {
         self.routerAccounts = routerAccounts
         self.extraWritablePubkeys = extraWritablePubkeys
         self.changeMemos = changeMemos
+        self.refundLeftover = refundLeftover
+        self.zeroOutput = zeroOutput
+        self.nativeSolIn = nativeSolIn
+        self.nativeSolOut = nativeSolOut
+        self.separateHookAccounts = separateHookAccounts
+        self.hookAccounts = hookAccounts
     }
 
     
@@ -1423,7 +1459,13 @@ public struct FfiConverterTypeFfiExecViaEscrowParams: FfiConverterRustBuffer {
                 routerIxData: FfiConverterData.read(from: &buf), 
                 routerAccounts: FfiConverterSequenceTypeFfiAccountMeta.read(from: &buf), 
                 extraWritablePubkeys: FfiConverterSequenceString.read(from: &buf), 
-                changeMemos: FfiConverterData.read(from: &buf)
+                changeMemos: FfiConverterData.read(from: &buf), 
+                refundLeftover: FfiConverterBool.read(from: &buf), 
+                zeroOutput: FfiConverterBool.read(from: &buf), 
+                nativeSolIn: FfiConverterBool.read(from: &buf), 
+                nativeSolOut: FfiConverterBool.read(from: &buf), 
+                separateHookAccounts: FfiConverterBool.read(from: &buf), 
+                hookAccounts: FfiConverterSequenceTypeFfiAccountMeta.read(from: &buf)
         )
     }
 
@@ -1466,6 +1508,12 @@ public struct FfiConverterTypeFfiExecViaEscrowParams: FfiConverterRustBuffer {
         FfiConverterSequenceTypeFfiAccountMeta.write(value.routerAccounts, into: &buf)
         FfiConverterSequenceString.write(value.extraWritablePubkeys, into: &buf)
         FfiConverterData.write(value.changeMemos, into: &buf)
+        FfiConverterBool.write(value.refundLeftover, into: &buf)
+        FfiConverterBool.write(value.zeroOutput, into: &buf)
+        FfiConverterBool.write(value.nativeSolIn, into: &buf)
+        FfiConverterBool.write(value.nativeSolOut, into: &buf)
+        FfiConverterBool.write(value.separateHookAccounts, into: &buf)
+        FfiConverterSequenceTypeFfiAccountMeta.write(value.hookAccounts, into: &buf)
     }
 }
 
@@ -2546,14 +2594,14 @@ public struct FfiTransactParams: Equatable, Hashable {
     public var cm2: Data
     public var publicAmountOut: UInt64
     public var relayerFeeAmount: UInt64
-    public var recipient: String
-    public var relayerFeeRecipient: String
+    public var recipient: String?
+    public var relayerFeeRecipient: String?
     public var memosBytes: Data
     public var transferHookAccounts: [FfiAccountMeta]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(programId: String, payer: String, poolId: UInt32, vkId: UInt8, rootRingKind: UInt8, rootRingIdx: UInt8, outLaneId: UInt8, outSubSeq: UInt64, outRootSeq: UInt64, outMemoSeq: UInt64, outNfSeq: UInt64, nextSubSeq: UInt64?, nextMemoSeq: UInt64?, nextNfSeq: UInt64?, outputMask: UInt8, assetMode: UInt8, unwrapWsol: Bool, publicMint: String?, publicVaultAta: String?, publicTokenProg: String?, proof192: Data, nf0: Data, nf1: Data, cm0: Data, cm1: Data, cm2: Data, publicAmountOut: UInt64, relayerFeeAmount: UInt64, recipient: String, relayerFeeRecipient: String, memosBytes: Data, transferHookAccounts: [FfiAccountMeta]) {
+    public init(programId: String, payer: String, poolId: UInt32, vkId: UInt8, rootRingKind: UInt8, rootRingIdx: UInt8, outLaneId: UInt8, outSubSeq: UInt64, outRootSeq: UInt64, outMemoSeq: UInt64, outNfSeq: UInt64, nextSubSeq: UInt64?, nextMemoSeq: UInt64?, nextNfSeq: UInt64?, outputMask: UInt8, assetMode: UInt8, unwrapWsol: Bool, publicMint: String?, publicVaultAta: String?, publicTokenProg: String?, proof192: Data, nf0: Data, nf1: Data, cm0: Data, cm1: Data, cm2: Data, publicAmountOut: UInt64, relayerFeeAmount: UInt64, recipient: String? = nil, relayerFeeRecipient: String? = nil, memosBytes: Data, transferHookAccounts: [FfiAccountMeta]) {
         self.programId = programId
         self.payer = payer
         self.poolId = poolId
@@ -2632,8 +2680,8 @@ public struct FfiConverterTypeFfiTransactParams: FfiConverterRustBuffer {
                 cm2: FfiConverterData.read(from: &buf), 
                 publicAmountOut: FfiConverterUInt64.read(from: &buf), 
                 relayerFeeAmount: FfiConverterUInt64.read(from: &buf), 
-                recipient: FfiConverterString.read(from: &buf), 
-                relayerFeeRecipient: FfiConverterString.read(from: &buf), 
+                recipient: FfiConverterOptionString.read(from: &buf), 
+                relayerFeeRecipient: FfiConverterOptionString.read(from: &buf), 
                 memosBytes: FfiConverterData.read(from: &buf), 
                 transferHookAccounts: FfiConverterSequenceTypeFfiAccountMeta.read(from: &buf)
         )
@@ -2668,8 +2716,8 @@ public struct FfiConverterTypeFfiTransactParams: FfiConverterRustBuffer {
         FfiConverterData.write(value.cm2, into: &buf)
         FfiConverterUInt64.write(value.publicAmountOut, into: &buf)
         FfiConverterUInt64.write(value.relayerFeeAmount, into: &buf)
-        FfiConverterString.write(value.recipient, into: &buf)
-        FfiConverterString.write(value.relayerFeeRecipient, into: &buf)
+        FfiConverterOptionString.write(value.recipient, into: &buf)
+        FfiConverterOptionString.write(value.relayerFeeRecipient, into: &buf)
         FfiConverterData.write(value.memosBytes, into: &buf)
         FfiConverterSequenceTypeFfiAccountMeta.write(value.transferHookAccounts, into: &buf)
     }
@@ -3147,6 +3195,30 @@ fileprivate struct FfiConverterOptionSequenceUInt64: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionSequenceTypeFfiNoteCoord: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiNoteCoord]?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterSequenceTypeFfiNoteCoord.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterSequenceTypeFfiNoteCoord.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceUInt64: FfiConverterRustBuffer {
     typealias SwiftType = [UInt64]
 
@@ -3448,6 +3520,16 @@ public func computeExecCtxHashFfi(params: FfiExecCtxHashParams)throws  -> Data  
     )
 })
 }
+public func computeExecRouterInputAmountFfi(grossAmountIn: UInt64, mintData: Data?, currentEpoch: UInt64) -> UInt64  {
+    return try!  FfiConverterUInt64.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_compute_exec_router_input_amount_ffi(
+        FfiConverterUInt64.lower(grossAmountIn),
+        FfiConverterOptionData.lower(mintData),
+        FfiConverterUInt64.lower(currentEpoch),uniffiCallStatus
+    )
+})
+}
 public func computePageRolloversFfi(leafCount: UInt64, outputCount: UInt32, nfCount: UInt64, spentNullifiers: UInt32) -> FfiPageRolloverPlan  {
     return try!  FfiConverterTypeFfiPageRolloverPlan_lift(try! rustCall() {
         uniffiCallStatus in
@@ -3509,6 +3591,13 @@ public func decryptAndVerifyMemoEntry(fvk: FfiFullViewingKey, memo106: Data, onc
     )
 })
 }
+public func defaultDevnetRelayUrl() -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_default_devnet_relay_url(uniffiCallStatus
+    )
+})
+}
 public func defaultRelayUrl() -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
         uniffiCallStatus in
@@ -3550,6 +3639,15 @@ public func deriveEscrowPda(programId: String, poolId: UInt32, shardId: UInt8)th
         FfiConverterString.lower(programId),
         FfiConverterUInt32.lower(poolId),
         FfiConverterUInt8.lower(shardId),uniffiCallStatus
+    )
+})
+}
+public func deriveExtraAccountMetaListPdaFfi(mint: String, hookProgramId: String)throws  -> FfiPdaResult  {
+    return try  FfiConverterTypeFfiPdaResult_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_derive_extra_account_meta_list_pda_ffi(
+        FfiConverterString.lower(mint),
+        FfiConverterString.lower(hookProgramId),uniffiCallStatus
     )
 })
 }
@@ -3692,6 +3790,15 @@ public func deterministicNoteRentFeeFfi(poolNoteRentFeeCap: UInt64, subRent: UIn
     )
 })
 }
+public func encodeAudrenAddress(spendPk: Data, viewPk: Data)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_encode_audren_address(
+        FfiConverterData.lower(spendPk),
+        FfiConverterData.lower(viewPk),uniffiCallStatus
+    )
+})
+}
 public func encryptNoteMemo(recipientSpendPk: Data, recipientViewPk: Data, ephSecret: Data, amount: UInt64, mint: Data, paymentId: Data?)throws  -> FfiEncryptedMemo  {
     return try  FfiConverterTypeFfiEncryptedMemo_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
@@ -3713,10 +3820,35 @@ public func exportFullViewingKey(seed: Data)throws  -> FfiFullViewingKey  {
     )
 })
 }
+public func exportSubaccountFullViewingKey(seed: Data, accountIndex: UInt32)throws  -> FfiFullViewingKey  {
+    return try  FfiConverterTypeFfiFullViewingKey_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_export_subaccount_full_viewing_key(
+        FfiConverterData.lower(seed),
+        FfiConverterUInt32.lower(accountIndex),uniffiCallStatus
+    )
+})
+}
+public func inspectToken2022UnsafeSelfPayFfi(mintData: Data) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_inspect_token2022_unsafe_self_pay_ffi(
+        FfiConverterData.lower(mintData),uniffiCallStatus
+    )
+})
+}
 public func jupiterCpiExcludedDexes() -> [String]  {
     return try!  FfiConverterSequenceString.lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_jupiter_cpi_excluded_dexes(uniffiCallStatus
+    )
+})
+}
+public func parseToken2022TransferHookFfi(mintData: Data) -> String?  {
+    return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_parse_token2022_transfer_hook_ffi(
+        FfiConverterData.lower(mintData),uniffiCallStatus
     )
 })
 }
@@ -3735,7 +3867,18 @@ public func planAutoOpenPages(programId: String, poolId: UInt32, laneId: UInt8, 
     )
 })
 }
-public func planMultiNoteSpendFfi(storeJson: String, mintB58: String, requiredAmount: UInt64, strategy: FfiNoteSelectionStrategy, stableLaneCounts: [UInt64]?, maxBatchPairs: UInt32)throws  -> FfiSpendPlan  {
+public func planConsolidationPairsFfi(storeJson: String, mintB58: String, maxPairs: UInt32, stableLaneCounts: [UInt64]?)throws  -> [FfiMergePair]  {
+    return try  FfiConverterSequenceTypeFfiMergePair.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_plan_consolidation_pairs_ffi(
+        FfiConverterString.lower(storeJson),
+        FfiConverterString.lower(mintB58),
+        FfiConverterUInt32.lower(maxPairs),
+        FfiConverterOptionSequenceUInt64.lower(stableLaneCounts),uniffiCallStatus
+    )
+})
+}
+public func planMultiNoteSpendFfi(storeJson: String, mintB58: String, requiredAmount: UInt64, strategy: FfiNoteSelectionStrategy, stableLaneCounts: [UInt64]?, maxBatchPairs: UInt32, consolidationFeePerTx: UInt64 = UInt64(0))throws  -> FfiSpendPlan  {
     return try  FfiConverterTypeFfiSpendPlan_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_plan_multi_note_spend_ffi(
@@ -3744,7 +3887,25 @@ public func planMultiNoteSpendFfi(storeJson: String, mintB58: String, requiredAm
         FfiConverterUInt64.lower(requiredAmount),
         FfiConverterTypeFfiNoteSelectionStrategy_lower(strategy),
         FfiConverterOptionSequenceUInt64.lower(stableLaneCounts),
-        FfiConverterUInt32.lower(maxBatchPairs),uniffiCallStatus
+        FfiConverterUInt32.lower(maxBatchPairs),
+        FfiConverterUInt64.lower(consolidationFeePerTx),uniffiCallStatus
+    )
+})
+}
+public func poseidonHash(inputs: [Data])throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_poseidon_hash(
+        FfiConverterSequenceData.lower(inputs),uniffiCallStatus
+    )
+})
+}
+public func prepareDynamicNoteMemo(recipientViewPk: Data, ephSecret: Data)throws  -> FfiDynamicMemoPrep  {
+    return try  FfiConverterTypeFfiDynamicMemoPrep_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_prepare_dynamic_note_memo(
+        FfiConverterData.lower(recipientViewPk),
+        FfiConverterData.lower(ephSecret),uniffiCallStatus
     )
 })
 }
@@ -3818,6 +3979,18 @@ public func recommendedCuLimitTransact(isPublicWithdraw: Bool, hasTransferHook: 
         FfiConverterUInt32.lower(createAtaCount),
         FfiConverterUInt32.lower(createToken2022AtaCount),
         FfiConverterData.lower(bumps),uniffiCallStatus
+    )
+})
+}
+public func selectInputNotesFfi(storeJson: String, mintB58: String, requiredAmount: UInt64, strategy: FfiNoteSelectionStrategy, stableLaneCounts: [UInt64]?)throws  -> [FfiNoteCoord]?  {
+    return try  FfiConverterOptionSequenceTypeFfiNoteCoord.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_select_input_notes_ffi(
+        FfiConverterString.lower(storeJson),
+        FfiConverterString.lower(mintB58),
+        FfiConverterUInt64.lower(requiredAmount),
+        FfiConverterTypeFfiNoteSelectionStrategy_lower(strategy),
+        FfiConverterOptionSequenceUInt64.lower(stableLaneCounts),uniffiCallStatus
     )
 })
 }
@@ -3895,6 +4068,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_compute_exec_ctx_hash_ffi() != 53052) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_audren_ffi_checksum_func_compute_exec_router_input_amount_ffi() != 35890) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_audren_ffi_checksum_func_compute_page_rollovers_ffi() != 62880) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3916,6 +4092,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_decrypt_and_verify_memo_entry() != 21943) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_audren_ffi_checksum_func_default_devnet_relay_url() != 8994) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_audren_ffi_checksum_func_default_relay_url() != 15592) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3929,6 +4108,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_derive_escrow_pda() != 47295) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_derive_extra_account_meta_list_pda_ffi() != 6632) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_derive_keys_from_seed() != 16134) {
@@ -3973,19 +4155,40 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_deterministic_note_rent_fee_ffi() != 64138) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_audren_ffi_checksum_func_encode_audren_address() != 46254) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_audren_ffi_checksum_func_encrypt_note_memo() != 63676) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_export_full_viewing_key() != 63114) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_audren_ffi_checksum_func_export_subaccount_full_viewing_key() != 34985) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_inspect_token2022_unsafe_self_pay_ffi() != 60095) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_audren_ffi_checksum_func_jupiter_cpi_excluded_dexes() != 47827) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_parse_token2022_transfer_hook_ffi() != 58623) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_plan_auto_open_pages() != 55313) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_plan_multi_note_spend_ffi() != 32829) {
+    if (uniffi_audren_ffi_checksum_func_plan_consolidation_pairs_ffi() != 23021) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_plan_multi_note_spend_ffi() != 49339) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_poseidon_hash() != 29247) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_prepare_dynamic_note_memo() != 20473) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_prepare_dynamic_swap_memo() != 60466) {
@@ -4007,6 +4210,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_recommended_cu_limit_transact() != 38536) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_select_input_notes_ffi() != 15783) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_select_root_snapshot_for_notes() != 64955) {

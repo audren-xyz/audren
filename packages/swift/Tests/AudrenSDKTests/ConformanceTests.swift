@@ -662,5 +662,194 @@ final class ConformanceTests: XCTestCase {
         XCTAssertEqual(deterministicNoteRentFeeFfi(poolNoteRentFeeCap: 10_000_000, subRent: 0, srRent: 0, memoRent: 0), 3)
         XCTAssertEqual(deterministicNoteRentFeeFfi(poolNoteRentFeeCap: 2, subRent: 0, srRent: 0, memoRent: 0), 2)
         XCTAssertEqual(deterministicNoteRentFeeFfi(poolNoteRentFeeCap: 0, subRent: 0, srRent: 0, memoRent: 0), 0)
+
+        // 8. v1.5.0 Protocol-neutral exports, ctx_hash vectors, wallet planners & Token-2022 helpers
+        XCTAssertEqual(defaultDevnetRelayUrl(), "https://devnet-relay.audren.xyz")
+        let sub1Fvk = try exportSubaccountFullViewingKey(seed: aliceSeed, accountIndex: 1)
+        XCTAssertEqual(dataToHex(sub1Fvk.nk), v.alice_sub1.nk_hex)
+        XCTAssertEqual(try encodeAudrenAddress(spendPk: alice.spendPk, viewPk: alice.viewPk), alice.address)
+
+        let p2 = try poseidonHash(inputs: [Data(repeating: 0, count: 32), Data(repeating: 0, count: 32)])
+        XCTAssertEqual(p2.count, 32)
+        XCTAssertThrowsError(try poseidonHash(inputs: [Data(repeating: 0, count: 32)]))
+
+        let dynGeneric = try prepareDynamicNoteMemo(
+            recipientViewPk: hexToData(v.bob.view_pk_hex),
+            ephSecret: hexToData(v.memo.dyn_eph_secret_hex)
+        )
+        XCTAssertEqual(dynGeneric.dynHead34, dynM.dynHead34)
+        XCTAssertEqual(dynGeneric.dynMask72, dynM.dynMask72)
+
+        let ctxWsol = try computeTransactCtxHashFfi(params: FfiTransactCtxHashParams(
+            programId: pid,
+            poolId: 0,
+            vkId: 0,
+            outLaneId: 2,
+            outputMask: 0,
+            assetMode: 1,
+            unwrapWsol: true,
+            recipient: sess0.pubkeyB58,
+            relayerFeeRecipient: sess3.pubkeyB58,
+            publicAssetId: wsolAsset,
+            publicAmountOut: 1_000_000_000,
+            relayerFeeAmount: 5_000_000,
+            memosBytes: Data()
+        ))
+        XCTAssertEqual(dataToHex(ctxWsol), v.ctx_hashes.transact_wsol_unwrap_ctx_hash_hex)
+
+        let usdcAsset = hexToData(v.asset_ids.usdc_asset_id_hex)
+        let ctxExecVec = try computeExecCtxHashFfi(params: FfiExecCtxHashParams(
+            programId: pid,
+            poolId: 0,
+            vkId: 0,
+            outLaneId: 1,
+            escrowShard: 3,
+            changeMask: 0b01,
+            feeOnOutput: true,
+            assetIn: usdcAsset,
+            amountIn: 50_000_000,
+            relayerFeeAmount: 2_000_000,
+            relayerFeeRecipient: sess3.pubkeyB58,
+            assetOut: wsolAsset,
+            minAmountOut: 400_000_000,
+            routerProg: sess0.pubkeyB58,
+            routerAccounts: [FfiAccountMeta(pubkeyB58: sess3.pubkeyB58, isSigner: false, isWritable: true)],
+            extraWritablePubkeys: [],
+            outStealthOwner: enc.stealthOwner,
+            outBlinding: enc.blinding,
+            dynMemoHead: dynM.dynHead34,
+            dynMask72: dynM.dynMask72,
+            routerIxData: Data([1, 2, 3, 4]),
+            changeMemos: enc.memo106,
+            refundLeftover: true,
+            zeroOutput: false,
+            nativeSolIn: false,
+            nativeSolOut: true,
+            separateHookAccounts: true,
+            hookAccounts: [FfiAccountMeta(pubkeyB58: sess0.pubkeyB58, isSigner: false, isWritable: false)]
+        ))
+        XCTAssertEqual(ctxExecVec.count, 32)
+
+        let snap = try selectRootSnapshotForNotes(
+            rootHistoryData: rhRaw,
+            expectedPoolId: v.root_history.pool_id,
+            notes: [FfiNoteCoord(laneId: 2, leafIndex: 0)]
+        )
+        XCTAssertEqual(snap.ringKind, 1)
+
+        // Wallet planner + multi-note spend with consolidationFeePerTx
+        let mintHex = v.memo.mint_hex
+        let z32 = String(repeating: "00", count: 32)
+        let z14 = String(repeating: "00", count: 14)
+        let nfA = "01" + String(repeating: "00", count: 31)
+        let nfB = "02" + String(repeating: "00", count: 31)
+        let nfC = "03" + String(repeating: "00", count: 31)
+        let lane0Json = """
+        {"finalized_subroots":[],"frontier_sub_seq":0,"frontier_leaves":["\(nfA)","\(nfB)","\(nfC)"],"next_memo_leaf":3,"next_nf_index":0}
+        """
+        let emptyLaneJson = """
+        {"finalized_subroots":[],"frontier_sub_seq":0,"frontier_leaves":[],"next_memo_leaf":0,"next_nf_index":0}
+        """
+        let lanesJson = ([lane0Json] + Array(repeating: emptyLaneJson, count: 15)).joined(separator: ",")
+        let storeJson = """
+        {"pool_id":0,"birthday_slot":0,"lanes":[\(lanesJson)],"notes":[
+          {"pool_id":0,"lane_id":0,"leaf_index":0,"global_leaf_index":0,"mint":"\(mintHex)","amount":300,"tweak":"\(z32)","blinding":"\(z32)","stealth_owner":"\(z32)","commitment":"\(nfA)","nullifier":"\(nfA)","payment_id":"\(z14)","is_dynamic":false,"spent":false},
+          {"pool_id":0,"lane_id":0,"leaf_index":1,"global_leaf_index":1,"mint":"\(mintHex)","amount":200,"tweak":"\(z32)","blinding":"\(z32)","stealth_owner":"\(z32)","commitment":"\(nfB)","nullifier":"\(nfB)","payment_id":"\(z14)","is_dynamic":false,"spent":false},
+          {"pool_id":0,"lane_id":0,"leaf_index":2,"global_leaf_index":2,"mint":"\(mintHex)","amount":100,"tweak":"\(z32)","blinding":"\(z32)","stealth_owner":"\(z32)","commitment":"\(nfC)","nullifier":"\(nfC)","payment_id":"\(z14)","is_dynamic":false,"spent":false}
+        ]}
+        """
+        let wsolMintB58 = "So11111111111111111111111111111111111111112"
+        let sel = try selectInputNotesFfi(storeJson: storeJson, mintB58: wsolMintB58, requiredAmount: 500, strategy: .privacyConsolidate, stableLaneCounts: nil)
+        XCTAssertEqual(sel?.count, 2)
+        let pairs = try planConsolidationPairsFfi(storeJson: storeJson, mintB58: wsolMintB58, maxPairs: 4, stableLaneCounts: nil)
+        XCTAssertEqual(pairs.count, 1)
+        let plan = try planMultiNoteSpendFfi(storeJson: storeJson, mintB58: wsolMintB58, requiredAmount: 550, strategy: .privacyConsolidate, stableLaneCounts: nil, maxBatchPairs: 4, consolidationFeePerTx: 10)
+        if case let .needsConsolidation(mergePairs, roundsNeeded, _, totalAvailable) = plan {
+            XCTAssertEqual(mergePairs.count, 1)
+            XCTAssertEqual(roundsNeeded, 1)
+            XCTAssertEqual(totalAvailable, 600)
+        } else {
+            XCTFail("Expected .needsConsolidation, got \(plan)")
+        }
+
+        // Token-2022 helpers & v1.5.0 ExecViaEscrow + Deposit + full-exit Transact builders
+        XCTAssertNil(parseToken2022TransferHookFfi(mintData: Data(repeating: 0, count: 82)))
+        XCTAssertFalse(inspectToken2022UnsafeSelfPayFfi(mintData: Data(repeating: 0, count: 82)))
+        XCTAssertEqual(computeExecRouterInputAmountFfi(grossAmountIn: 1000, mintData: nil, currentEpoch: 0), 1000)
+        let extraPda = try deriveExtraAccountMetaListPdaFfi(mint: wsolMintB58, hookProgramId: sess0.pubkeyB58)
+        XCTAssertFalse(extraPda.address.isEmpty)
+
+        let depIx = try buildDepositIx(params: FfiDepositParams(
+            programId: pid,
+            depositor: sess0.pubkeyB58,
+            poolId: 0,
+            mint: wsolMintB58,
+            sourceAccount: sess0.pubkeyB58,
+            vaultAta: sess3.pubkeyB58,
+            tokenProg: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+            laneId: 0,
+            subPageSeq: 0,
+            rootPageSeq: 0,
+            memoPageSeq: 0,
+            nextSubSeq: nil,
+            nextMemoSeq: nil,
+            nativeSol: true,
+            feeFromAmount: false,
+            amount: 1_000_000,
+            stealthOwner: enc.stealthOwner,
+            blinding: enc.blinding,
+            memo106: enc.memo106,
+            transferHookAccounts: []
+        ))
+        XCTAssertEqual(depIx.data[0], 3)
+
+        let execIx = try buildExecViaEscrowIx(params: FfiExecViaEscrowParams(
+            programId: pid,
+            payer: sess0.pubkeyB58,
+            poolId: 0,
+            vkId: 0,
+            rootRingKind: 1,
+            rootRingIdx: 0,
+            outLaneId: 0,
+            outSubSeq: 0,
+            outRootSeq: 0,
+            outMemoSeq: 0,
+            outNfSeq: 0,
+            nextSubSeq: nil,
+            nextMemoSeq: nil,
+            nextNfSeq: nil,
+            escrowShard: 0,
+            changeMask: 0,
+            feeOnOutput: false,
+            inLeg: [wsolMintB58, sess3.pubkeyB58, sess0.pubkeyB58, "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"],
+            outLeg: [wsolMintB58, sess3.pubkeyB58, sess0.pubkeyB58, "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"],
+            relayerFeeAmount: 0,
+            relayerFeeRecipient: nil,
+            proof192: proved.proof192,
+            nf0: proved.nf0,
+            nf1: proved.nf1,
+            cm0: proved.cm0,
+            cm1: proved.cm1,
+            cm2: proved.cm2,
+            amountIn: 1000,
+            minAmountOut: 0,
+            outStealthOwner: Data(repeating: 0, count: 32),
+            outBlinding: Data(repeating: 0, count: 32),
+            dynMemoHead: dynM.dynHead34,
+            dynMask72: dynM.dynMask72,
+            routerProg: sess0.pubkeyB58,
+            routerIxData: Data([0x01]),
+            routerAccounts: [FfiAccountMeta(pubkeyB58: sess3.pubkeyB58, isSigner: false, isWritable: true)],
+            extraWritablePubkeys: [],
+            changeMemos: Data(),
+            refundLeftover: false,
+            zeroOutput: true,
+            nativeSolIn: false,
+            nativeSolOut: false,
+            separateHookAccounts: false,
+            hookAccounts: []
+        ))
+        XCTAssertEqual(execIx.data[0], 6)
+        XCTAssertFalse(execIx.accounts[2].isWritable) // zeroOutput && changeMask == 0 && !refundLeftover => read-only roots
     }
 }

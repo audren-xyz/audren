@@ -361,15 +361,16 @@ export function GatewaysExperience() {
     lines.push(`npx wrangler deploy ${cfgFlag}`)
     lines.push('')
     lines.push(
-      `# ${deployStepNum + 1}. Generate a dedicated hot fee-payer keypair, fund it (>= 0.02 SOL; ~0.25 SOL recommended), and upload secrets`,
+      `# ${deployStepNum + 1}. Generate a dedicated hot fee-payer keypair outside the repo, fund it (>= 0.02 SOL; ~0.25 SOL recommended), and upload secrets`,
     )
-    lines.push('solana-keygen new --no-bip39-passphrase -o ./gateway-payer.json')
+    lines.push('mkdir -p ~/.config/audren-gateway && chmod 700 ~/.config/audren-gateway')
+    lines.push('solana-keygen new --no-bip39-passphrase -o ~/.config/audren-gateway/payer.json')
     if (cluster === 'devnet') {
-      lines.push('solana airdrop 1 "$(solana-keygen pubkey ./gateway-payer.json)" --url devnet')
+      lines.push('solana airdrop 1 "$(solana-keygen pubkey ~/.config/audren-gateway/payer.json)" --url devnet')
     } else {
-      lines.push('# Transfer ~0.25 SOL on Mainnet to: solana-keygen pubkey ./gateway-payer.json')
+      lines.push('# Transfer ~0.25 SOL on Mainnet to: solana-keygen pubkey ~/.config/audren-gateway/payer.json')
     }
-    lines.push('KEY_B64=$(node -e "const a=JSON.parse(require(\'fs\').readFileSync(\'./gateway-payer.json\',\'utf8\')); console.log(Buffer.from(a).toString(\'base64\'))")')
+    lines.push('KEY_B64=$(node -e "const os=require(\'os\'),fs=require(\'fs\'); const a=JSON.parse(fs.readFileSync(os.homedir()+\'/.config/audren-gateway/payer.json\',\'utf8\')); console.log(Buffer.from(a).toString(\'base64\'))")')
     lines.push(`printf '["%s"]\\n' "$KEY_B64" | npx wrangler secret put RELAYER_SECRETS_JSON ${cfgFlag}`)
     lines.push(`npx wrangler secret put RPC_URL ${cfgFlag}`)
     if (useSendRpc) {
@@ -379,8 +380,8 @@ export function GatewaysExperience() {
     if (feeModel === 'onchain' || feeModel === 'hybrid') {
       lines.push(
         feeModel === 'onchain'
-          ? '# Required for private transfers in onchain mode: read-only FullViewingKey JSON {"spendPkHex":"...","nkHex":"...","viewSkHex":"...","viewPkHex":"..."}'
-          : '# Optional read-only FullViewingKey JSON {"spendPkHex":"...","nkHex":"...","viewSkHex":"...","viewPkHex":"..."} for Mode 1 shielded cm2 transfer fees',
+          ? '# Required for private transfers in onchain mode: read-only Mode 2 FullViewingKey JSON {"spendPkHex":"...","nkHex":"...","viewSkHex":"...","viewPkHex":"..."}'
+          : '# Optional read-only Mode 2 FullViewingKey JSON {"spendPkHex":"...","nkHex":"...","viewSkHex":"...","viewPkHex":"..."} for shielded cm2 transfer fees',
       )
       lines.push(`npx wrangler secret put RELAYER_FVK_JSON ${cfgFlag}`)
     }
@@ -419,9 +420,13 @@ export function GatewaysExperience() {
   ])
 
   const copyText = (id: string, text: string) => {
-    void navigator.clipboard.writeText(text)
-    setCopiedId(id)
-    setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 1600)
+    void navigator.clipboard
+      ?.writeText(text)
+      .then(() => {
+        setCopiedId(id)
+        setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 1600)
+      })
+      .catch(() => {})
   }
 
   const downloadWrangler = () => {
@@ -946,7 +951,13 @@ export function GatewaysExperience() {
                     Opens /demo/ with an explicit confirmation banner for your https:// Gateway URL
                     (for http://localhost, enter it manually inside &ldquo;Use your own gateway&rdquo;).
                   </span>
-                  <div className={styles.vaultTestRow}>
+                  <form
+                    className={styles.vaultTestRow}
+                    onSubmit={(e) => {
+                      e.preventDefault()
+                      handleOpenInVault()
+                    }}
+                  >
                     <input
                       type="url"
                       className={`${styles.input} mono`}
@@ -958,10 +969,10 @@ export function GatewaysExperience() {
                       placeholder={`https://${sanitizedWorkerName}.example.workers.dev`}
                       aria-label="Your deployed Audren Gateway URL"
                     />
-                    <button type="button" className={styles.primaryBtn} onClick={handleOpenInVault}>
+                    <button type="submit" className={styles.primaryBtn}>
                       Test in Web Vault <ArrowRight size={14} />
                     </button>
-                  </div>
+                  </form>
                   {testGatewayError && <p className={styles.errorNote}>{testGatewayError}</p>}
                 </div>
               </div>

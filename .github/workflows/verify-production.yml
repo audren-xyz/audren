@@ -5,7 +5,7 @@ permissions:
 
 on:
   workflow_run:
-    workflows: ['CI']
+    workflows: ['CD (Deploy Production)']
     branches: [main]
     types: [completed]
   schedule:
@@ -27,8 +27,11 @@ jobs:
       github.event_name != 'workflow_run' ||
       github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
       - uses: pnpm/action-setup@v6
         with:
           version: 10
@@ -42,32 +45,46 @@ jobs:
         run: |
           set -euo pipefail
           pnpm --dir apps/web install --frozen-lockfile
-      - name: Verify live audren.xyz API, 10 UI routes, security.txt & WASM SHA-256 parity
+      - name: Verify live audren.xyz API, 10 UI routes, security.txt & WASM/PK/worker SHA-256 parity
         env:
           BASE_URL: https://audren.xyz
         run: |
           set -euo pipefail
           pnpm --dir apps/web e2e:api
           pnpm --dir apps/web e2e:ui
-          SEC_TXT=$(curl -fsSL https://audren.xyz/.well-known/security.txt)
+          SEC_TXT=$(curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors https://audren.xyz/.well-known/security.txt)
           echo "$SEC_TXT" | grep -q "^Contact: mailto:security@audren.xyz"
           echo "$SEC_TXT" | grep -q "^Canonical: https://audren.xyz/.well-known/security.txt"
-          LIVE_WASM=$(curl -fsSL https://audren.xyz/wasm/audren_circuits.wasm | sha256sum | awk '{print $1}')
+          LIVE_WASM=$(curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors https://audren.xyz/wasm/audren_circuits.wasm | sha256sum | awk '{print $1}')
           REPO_WASM=$(sha256sum packages/sdk/wasm/audren_circuits.wasm | awk '{print $1}')
           echo "WASM SHA-256: live=$LIVE_WASM repo=$REPO_WASM"
           test "$LIVE_WASM" = "$REPO_WASM"
-      - name: Verify live relay.audren.xyz health, info & cluster liquidity
+          LIVE_PK=$(curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors https://audren.xyz/wasm/audren_joinsplit.pk | sha256sum | awk '{print $1}')
+          REPO_PK=$(sha256sum crates/audren-circuits/params/audren_joinsplit.pk | awk '{print $1}')
+          echo "PK SHA-256: live=$LIVE_PK repo=$REPO_PK"
+          test "$LIVE_PK" = "$REPO_PK"
+          LIVE_PW=$(curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors https://audren.xyz/wasm/prover-worker.js | sha256sum | awk '{print $1}')
+          REPO_PW=$(sha256sum apps/web/public/wasm/prover-worker.js | awk '{print $1}')
+          echo "Prover Worker SHA-256: live=$LIVE_PW repo=$REPO_PW"
+          test "$LIVE_PW" = "$REPO_PW"
+      - name: Verify live relay.audren.xyz health, version, info & cluster liquidity
         run: |
           set -euo pipefail
-          curl -fsSL https://relay.audren.xyz/health | python3 -c "
-          import json, sys
+          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors https://relay.audren.xyz/health | python3 -c "
+          import json, re, sys
           d = json.load(sys.stdin)
+          proto = open('apps/web/lib/protocol.ts', encoding='utf-8').read()
+          m_dep = re.search(r\"deployedReleaseTag:\s*'v([0-9]+\.[0-9]+\.[0-9]+)'\", proto)
+          assert m_dep, 'deployedReleaseTag not found in protocol.ts'
+          relay_ver = json.load(open('apps/relay/package.json', encoding='utf-8'))['version']
+          expected_versions = {m_dep.group(1), relay_ver}
           assert d.get('ok') is True, d
+          assert d.get('version') in expected_versions, (d.get('version'), sorted(expected_versions))
           assert d.get('programId') == 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', d
           assert d.get('rootsPda') == '249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7', d
           print('Relay health OK:', d['version'], d['domain'])
           "
-          curl -fsSL "https://relay.audren.xyz/v1/info?cluster=mainnet" | python3 -c "
+          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "https://relay.audren.xyz/v1/info?cluster=mainnet" | python3 -c "
           import json, sys
           d = json.load(sys.stdin)
           assert d.get('ok') is True and d.get('configured') is True, d
@@ -80,15 +97,16 @@ jobs:
           set -euo pipefail
           for pair in "https://gateway.audren.xyz|mainnet|hybrid" "https://devnet-relay.audren.xyz|devnet|free"; do
             IFS='|' read -r url cluster model <<< "$pair"
-            curl -fsSL "${url}/health" | python3 -c "
+            curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "${url}/health" | python3 -c "
           import json, sys
           d = json.load(sys.stdin)
           assert d.get('ok') is True and d.get('spec') == 'audren-gateway/v1', d
           assert d.get('cluster') == '${cluster}', d
           assert d.get('programId') == 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', d
+          assert d.get('rootsPda') == '249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7', d
           print('Gateway health OK:', '${url}', d['cluster'])
           "
-            curl -fsSL "${url}/v1/info" | python3 -c "
+            curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "${url}/v1/info" | python3 -c "
           import json, sys
           d = json.load(sys.stdin)
           assert d.get('spec') == 'audren-gateway/v1' and d.get('configured') is True, d
@@ -102,14 +120,16 @@ jobs:
       - name: Verify live Solana Mainnet OtterSec Verified Build parity
         run: |
           set -euo pipefail
-          curl -fsSL "https://verify.osec.io/status/AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3" | python3 -c "
+          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "https://verify.osec.io/status/AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3" | python3 -c "
           import json, re, sys
           d = json.load(sys.stdin)
           assert d.get('is_verified') is True, d
           proto = open('apps/web/lib/protocol.ts', encoding='utf-8').read()
-          m = re.search(r\"executableHash:\s*'([0-9a-f]{64})'\", proto)
-          assert m, 'executableHash not found in protocol.ts'
-          assert d['on_chain_hash'] == m.group(1), (d['on_chain_hash'], m.group(1))
-          assert d['executable_hash'] == m.group(1), (d['executable_hash'], m.group(1))
+          m_hash = re.search(r\"executableHash:\s*'([0-9a-f]{64})'\", proto)
+          m_commit = re.search(r\"verifiedCommit:\s*'([0-9a-f]{40})'\", proto)
+          assert m_hash and m_commit, 'executableHash or verifiedCommit not found in protocol.ts'
+          assert d['on_chain_hash'] == m_hash.group(1), (d['on_chain_hash'], m_hash.group(1))
+          assert d['executable_hash'] == m_hash.group(1), (d['executable_hash'], m_hash.group(1))
+          assert d['commit'] == m_commit.group(1), (d['commit'], m_commit.group(1))
           print('OtterSec Verified Build OK:', d['on_chain_hash'], 'commit:', d['commit'])
           "

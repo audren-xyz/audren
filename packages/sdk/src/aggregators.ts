@@ -112,6 +112,11 @@ export interface NormalizedSwapInstructions {
    * intermediate ATAs prior to `ExecViaEscrow` because `escrow` holds 0 lamports for CPI ATA rent.
    */
   intermediateEscrowAtas?: RequiredEscrowAta[];
+  /**
+   * Populated when an aggregator refreshed a stale quote during `/swap-instructions` (e.g.
+   * Bedrock HTTP 409 `QUOTE_NOT_EXECUTABLE` retry with a `freshQuote` meeting original slippage).
+   */
+  updatedQuote?: Record<string, unknown>;
 }
 
 const COMMON_BRIDGE_MINTS = [
@@ -124,6 +129,8 @@ function collectCandidateIntermediateMints(
   quoteResponse: Record<string, unknown> | undefined,
   inputMint: string,
   outputMint: string,
+  extraCandidateMints?: readonly string[],
+  swapAccounts?: readonly { pubkey: string; isWritable: boolean }[],
 ): string[] {
   const out = new Set<string>(COMMON_BRIDGE_MINTS);
   const add = (val: unknown) => {
@@ -131,8 +138,17 @@ function collectCandidateIntermediateMints(
       out.add(val);
     }
   };
+  if (extraCandidateMints) {
+    for (const m of extraCandidateMints) add(m);
+  }
+  if (swapAccounts) {
+    // Mints referenced by multi-hop swaps appear as read-only accounts inside `swapInstruction.accounts`
+    for (const a of swapAccounts) {
+      if (!a.isWritable) add(a.pubkey);
+    }
+  }
   const walk = (node: unknown, depth: number) => {
-    if (depth > 5 || !node || typeof node !== 'object') return;
+    if (depth > 10 || !node || typeof node !== 'object') return;
     if (Array.isArray(node)) {
       for (const item of node) walk(item, depth + 1);
       return;
@@ -144,16 +160,17 @@ function collectCandidateIntermediateMints(
     add(rec.outMint);
     add(rec.fromTokenAddress);
     add(rec.toTokenAddress);
+    add(rec.tokenContractAddress);
     if (rec.swapInfo) walk(rec.swapInfo, depth + 1);
     if (rec.routePlan) walk(rec.routePlan, depth + 1);
     if (rec.route) walk(rec.route, depth + 1);
+    if (rec.routerResult) walk(rec.routerResult, depth + 1);
     if (rec.steps) walk(rec.steps, depth + 1);
     if (rec.legs) walk(rec.legs, depth + 1);
     if (rec.dexRouterList) walk(rec.dexRouterList, depth + 1);
     if (rec.subRouterList) walk(rec.subRouterList, depth + 1);
     if (rec.fromToken) walk(rec.fromToken, depth + 1);
     if (rec.toToken) walk(rec.toToken, depth + 1);
-    add(rec.tokenContractAddress);
   };
   walk(quoteResponse, 0);
   out.delete(inputMint);
@@ -172,6 +189,8 @@ export function discoverIntermediateEscrowAtas(params: {
   outputMint: string;
   swapInstruction: RouterSwapInstruction;
   quoteResponse?: Record<string, unknown>;
+  candidateMints?: readonly string[];
+  prebuiltEscrowAtas?: readonly RequiredEscrowAta[];
 }): RequiredEscrowAta[] {
   const writablePubkeys = new Set<string>();
   for (const acc of params.swapInstruction.accounts) {
@@ -179,13 +198,30 @@ export function discoverIntermediateEscrowAtas(params: {
   }
   if (writablePubkeys.size === 0) return [];
 
+  const found: RequiredEscrowAta[] = [];
+  const seenAta = new Set<string>();
+  if (params.prebuiltEscrowAtas) {
+    for (const pre of params.prebuiltEscrowAtas) {
+      if (
+        pre.owner === params.escrowPubkey &&
+        pre.mint !== params.inputMint &&
+        pre.mint !== params.outputMint &&
+        writablePubkeys.has(pre.ata) &&
+        !seenAta.has(pre.ata)
+      ) {
+        seenAta.add(pre.ata);
+        found.push(pre);
+      }
+    }
+  }
+
   const candidateMints = collectCandidateIntermediateMints(
     params.quoteResponse,
     params.inputMint,
     params.outputMint,
+    params.candidateMints,
+    params.swapInstruction.accounts,
   );
-  const found: RequiredEscrowAta[] = [];
-  const seenAta = new Set<string>();
   for (const mint of candidateMints) {
     for (const tokenProgram of [CLASSIC_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID]) {
       let ata: string;
@@ -246,6 +282,8 @@ export interface SwapAggregatorAdapter {
   isConfigured(): boolean;
   quote(req: SwapAdapterQuoteRequest): Promise<NormalizedSwapQuote>;
   swapInstructions(req: SwapAdapterInstructionsRequest): Promise<NormalizedSwapInstructions>;
+  /** Optional cleanup hook zeroizing cached signing material (e.g. Bedrock Ed25519 seed). */
+  dispose?(): void;
 }
 
 export interface SwapProviderStatus {
@@ -620,11 +658,12 @@ function signBedrockEdDsaJwt(
   seed32: Uint8Array,
   opts: { kid: string; iss: string; aud: string; sub: string },
 ): string {
+  if (typeof crypto === 'undefined' || typeof crypto.getRandomValues !== 'function') {
+    throw new Error('Bedrock EdDSA JWT signing requires WebCrypto crypto.getRandomValues');
+  }
   const now = Math.floor(Date.now() / 1000);
   const reqBytes = new Uint8Array(8);
-  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
-    crypto.getRandomValues(reqBytes);
-  }
+  crypto.getRandomValues(reqBytes);
   const reqId = `audren-${bytesToBase64Url(reqBytes)}`;
   const hdr = bytesToBase64Url(
     JWT_TEXT_ENCODER.encode(JSON.stringify({ alg: 'EdDSA', typ: 'JWT', kid: opts.kid })),
@@ -723,7 +762,35 @@ function validatePrebuiltEscrowInstructionBounds(
   ixs: readonly RouterSwapInstruction[],
   escrowPubkey: string,
   providerLabel: string,
-): RouterSwapInstruction {
+): { swapIx: RouterSwapInstruction; strippedEscrowAtas: RequiredEscrowAta[] } {
+  const strippedEscrowAtas: RequiredEscrowAta[] = [];
+  const seenAta = new Set<string>();
+  for (const ix of ixs) {
+    if (ix.programId === ATA_PROGRAM && ix.accounts.length >= 6) {
+      const ata = ix.accounts[1]?.pubkey;
+      const owner = ix.accounts[2]?.pubkey;
+      const mint = ix.accounts[3]?.pubkey;
+      const tokenProgram = ix.accounts[5]?.pubkey;
+      if (
+        owner === escrowPubkey &&
+        ata &&
+        mint &&
+        (tokenProgram === CLASSIC_TOKEN_PROGRAM_ID || tokenProgram === TOKEN_2022_PROGRAM_ID) &&
+        !seenAta.has(ata)
+      ) {
+        try {
+          const derived = deriveAssociatedTokenAddressSync(owner, mint, tokenProgram).address;
+          if (derived === ata) {
+            seenAta.add(ata);
+            strippedEscrowAtas.push({ ata, owner, mint, tokenProgram });
+          }
+        } catch {
+          // ignore non-canonical or invalid pubkey in wrapper ix
+        }
+      }
+    }
+  }
+
   const nonWrapper = ixs.filter((ix) => !WRAPPER_PROGRAMS.has(ix.programId));
   if (nonWrapper.length !== 1) {
     throw new PrebuiltRouteBoundsError(
@@ -745,7 +812,7 @@ function validatePrebuiltEscrowInstructionBounds(
       `${providerLabel} route requires ${uniquePubkeys} unique router accounts (exceeds Tx v1 safe budget ${MAX_TX_V1_UNIQUE_ROUTER_ACCOUNTS})`,
     );
   }
-  return swapIx;
+  return { swapIx, strippedEscrowAtas };
 }
 
 function extractPrebuiltRouterProgramId(rawQuote: Record<string, unknown>): string | null {
@@ -1362,7 +1429,7 @@ export function createOkxSwapAdapter(config: OkxAdapterConfig = {}): SwapAggrega
           }
           prebuiltIxs.push(rawIx);
         }
-        const swapIx = validatePrebuiltEscrowInstructionBounds(prebuiltIxs, escrowPubkey, 'OKX');
+        const { swapIx } = validatePrebuiltEscrowInstructionBounds(prebuiltIxs, escrowPubkey, 'OKX');
         return { entry, rr: entry.routerResult, outBi, swapIx };
       };
 
@@ -1469,6 +1536,7 @@ export function createOkxSwapAdapter(config: OkxAdapterConfig = {}): SwapAggrega
         rawQuote: {
           escrowPubkey: req.escrowPubkey,
           routerProgramId: swapIx.programId,
+          routerResult: rr,
           instructionLists: entry.instructionLists ?? [],
           addressLookupTableAccount: entry.addressLookupTableAccount ?? [],
           platformFee: feeApplied ? { feeBps: req.platformFeeBps! } : null,
@@ -1498,7 +1566,19 @@ export function createOkxSwapAdapter(config: OkxAdapterConfig = {}): SwapAggrega
         }
         ixs.push(rawIx);
       }
-      const swapIx = validatePrebuiltEscrowInstructionBounds(ixs, req.escrowPubkey, 'OKX');
+      const { swapIx, strippedEscrowAtas } = validatePrebuiltEscrowInstructionBounds(
+        ixs,
+        req.escrowPubkey,
+        'OKX',
+      );
+      const intermediateEscrowAtas = discoverIntermediateEscrowAtas({
+        escrowPubkey: req.escrowPubkey,
+        inputMint: req.inputMint,
+        outputMint: req.outputMint,
+        swapInstruction: swapIx,
+        quoteResponse: req.quoteResponse,
+        prebuiltEscrowAtas: strippedEscrowAtas,
+      });
       return {
         provider: 'okx',
         swapInstruction: swapIx,
@@ -1507,6 +1587,7 @@ export function createOkxSwapAdapter(config: OkxAdapterConfig = {}): SwapAggrega
           : [],
         computeUnitLimit: computeAggregatorExecCuLimit({ forceMultiHopHeadroom: true }),
         feeAccount: req.feeOwnerWallet ?? null,
+        ...(intermediateEscrowAtas.length > 0 ? { intermediateEscrowAtas } : {}),
       };
     },
   };
@@ -1757,7 +1838,7 @@ export function createTitanSwapAdapter(config: TitanAdapterConfig = {}): SwapAgg
             continue;
           }
           try {
-            const swapIx = validatePrebuiltEscrowInstructionBounds(prebuiltIxs, escrowPubkey, 'Titan');
+            const { swapIx } = validatePrebuiltEscrowInstructionBounds(prebuiltIxs, escrowPubkey, 'Titan');
             if (allowedRouters && !allowedRouters.includes(swapIx.programId)) {
               if (firstErr === null) {
                 firstErr = new Error(
@@ -1877,7 +1958,19 @@ export function createTitanSwapAdapter(config: TitanAdapterConfig = {}): SwapAgg
         }
         ixs.push(norm);
       }
-      const swapIx = validatePrebuiltEscrowInstructionBounds(ixs, req.escrowPubkey, 'Titan');
+      const { swapIx, strippedEscrowAtas } = validatePrebuiltEscrowInstructionBounds(
+        ixs,
+        req.escrowPubkey,
+        'Titan',
+      );
+      const intermediateEscrowAtas = discoverIntermediateEscrowAtas({
+        escrowPubkey: req.escrowPubkey,
+        inputMint: req.inputMint,
+        outputMint: req.outputMint,
+        swapInstruction: swapIx,
+        quoteResponse: req.quoteResponse,
+        prebuiltEscrowAtas: strippedEscrowAtas,
+      });
       const routeHopCount =
         Array.isArray(raw.route.steps) && raw.route.steps.length > 0 ? raw.route.steps.length : null;
       return {
@@ -1891,6 +1984,7 @@ export function createTitanSwapAdapter(config: TitanAdapterConfig = {}): SwapAgg
           routeHopCount,
         }),
         feeAccount: req.feeAccountAta ?? null,
+        ...(intermediateEscrowAtas.length > 0 ? { intermediateEscrowAtas } : {}),
       };
     },
   };
@@ -2167,7 +2261,15 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
           routeHopCount,
         }),
         feeAccount: req.feeOwnerWallet ?? null,
+        ...(activeQuote !== req.quoteResponse ? { updatedQuote: activeQuote } : {}),
       };
+    },
+
+    dispose(): void {
+      if (cachedSeed32) {
+        cachedSeed32.fill(0);
+        cachedSeed32 = null;
+      }
     },
   };
 }
@@ -2529,7 +2631,8 @@ export class AudrenSwapRouter {
       inputMint: req.inputMint,
       outputMint: req.outputMint,
       swapInstruction: built.swapInstruction,
-      quoteResponse: req.quoteResponse,
+      quoteResponse: built.updatedQuote ?? req.quoteResponse,
+      prebuiltEscrowAtas: built.intermediateEscrowAtas,
     });
 
     return {
@@ -2582,6 +2685,20 @@ export class AudrenSwapRouter {
       signal: req.signal,
     });
 
+    const effectiveQuote: NormalizedSwapQuote = instructions.updatedQuote
+      ? {
+          ...winner,
+          outAmount:
+            parsePositiveUintString(instructions.updatedQuote.outAmount)?.toString() ??
+            winner.outAmount,
+          otherAmountThreshold:
+            parsePositiveUintString(
+              instructions.updatedQuote.otherAmountThreshold ?? instructions.updatedQuote.outAmount,
+            )?.toString() ?? winner.otherAmountThreshold,
+          rawQuote: instructions.updatedQuote,
+        }
+      : winner;
+
     const prepared = await prepareEscrowAccounts({
       poolId: req.poolId,
       shardId: req.shardId,
@@ -2595,8 +2712,8 @@ export class AudrenSwapRouter {
     });
 
     return {
-      provider: winner.provider,
-      quote: winner,
+      provider: effectiveQuote.provider,
+      quote: effectiveQuote,
       candidates,
       instructions,
       prepared,

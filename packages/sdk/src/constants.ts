@@ -76,7 +76,7 @@ export const CANONICAL_PK_SHA256 =
   '2b22603e466c79b6710e01898dc8b458b09a3ee905b25db996f0c59e76187ee4';
 export const CANONICAL_WASM_BYTES = 2_440_431;
 export const CANONICAL_WASM_SHA256 =
-  '1199a5f2fe00b0e9a9a972521d34f78d5bf3145eadb82f6c7eaf798a933e073a';
+  '70e4e1ce723d8d94b20f7c06d043ad534fe4089370776d1d2456c61ec5ea088e';
 
 export const OPEN_PAGE_KIND_SUBTREE = 0;
 export const OPEN_PAGE_KIND_SUBROOT = 1;
@@ -97,6 +97,14 @@ export const ASSET_MODE_PUBLIC = 1;
 
 export const WITHDRAW_FLAG_UNWRAP_WSOL = 1 << 3;
 export const EXEC_FLAG_FEE_ON_OUTPUT = 1 << 3;
+export const EXEC_FLAG_REFUND_LEFTOVER = 1 << 4;
+export const EXEC_FLAG_ZERO_OUTPUT = 1 << 5;
+export const EXEC_FLAG_NATIVE_SOL_IN = 1 << 6;
+export const EXEC_FLAG_EXTENDED = 1 << 7;
+export const EXEC_EXT_FLAG_NATIVE_SOL_OUT = 1 << 0;
+export const EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS = 1 << 1;
+export const EXEC_MAX_DUST_SWEEP_BPS = 10n;
+export const EXEC_MAX_DUST_SWEEP_ABS = 100n;
 
 export const UPDATE_POOL_PARAMS = 0;
 export const UPDATE_POOL_PROPOSE_AUTHORITY = 1;
@@ -116,6 +124,10 @@ export const KDF_DOMAIN_BLIND = 'audren/v1/blind';
 export const KDF_DOMAIN_DYN_TWEAK = 'audren/v1/dyn_tweak';
 export const KDF_DOMAIN_DYN_BLIND = 'audren/v1/dyn_blind';
 export const KDF_DOMAIN_DYN_MASK = 'audren/v1/dyn_mask';
+export const KDF_DOMAIN_REFUND_BLIND = 'audren/v1/refund_blind';
+export const KDF_DOMAIN_REFUND_MASK_0 = 'audren/v1/refund_mask_0';
+export const KDF_DOMAIN_REFUND_MASK_1 = 'audren/v1/refund_mask_1';
+export const KDF_DOMAIN_REFUND_MASK_2 = 'audren/v1/refund_mask_2';
 
 // Poseidon domain tags (tag 6 is reserved)
 export const DOMAIN_PK = 1n;
@@ -151,6 +163,7 @@ export const MEMO_MAGIC = 'AUD1MM01';
 export const NF_PAGE_MAGIC = 'AUD1NF01';
 export const ROOTS_MAGIC = 'AUD1RT01';
 export const DYN_MEMO_MAGIC = 'AUD1DYN1';
+export const DYN_REFUND_MAGIC = 'AUD1RFD1';
 
 export const POOL_STATE_LEN = 128;
 export const SENTINEL_LEN = 16;

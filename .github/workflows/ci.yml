@@ -12,7 +12,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
   run:
@@ -22,6 +22,7 @@ jobs:
   drift-and-docs:
     name: Zero-Drift & Docs Verification
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -43,6 +44,7 @@ jobs:
   rust-and-kotlin:
     name: Rust Circuits, sBPFv3, SDK, FFI & Kotlin (Android/JVM)
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
@@ -96,6 +98,7 @@ jobs:
           node-version: '22'
       - name: Build deterministic sBPFv3 ELFs & run ALL LiteSVM & Cross-SDK suites
         run: |
+          set -euo pipefail
           pnpm --dir packages/sdk install --frozen-lockfile
           pnpm --dir packages/sdk build
           mkdir -p target/deploy
@@ -103,7 +106,12 @@ jobs:
             -v "${{ github.workspace }}:/build" \
             -w /build \
             solanafoundation/solana-verifiable-build@sha256:12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd \
-            -c "CARGO_TARGET_DIR=/tmp/sbf-target cargo-build-sbf --manifest-path /build/program/Cargo.toml --sbf-out-dir /build/target/deploy --arch v3 --tools-version v1.57 -- --locked && CARGO_TARGET_DIR=/tmp/sbf-target cargo-build-sbf --manifest-path /build/tests/mock-router/Cargo.toml --sbf-out-dir /build/target/deploy --arch v3 --tools-version v1.57 -- --locked && CARGO_TARGET_DIR=/tmp/sbf-target cargo-build-sbf --manifest-path /build/tests/mock-hook/Cargo.toml --sbf-out-dir /build/target/deploy --arch v3 --tools-version v1.57 -- --locked && chmod 644 /build/target/deploy/audren.so /build/target/deploy/audren_mock_router.so /build/target/deploy/audren_mock_hook.so"
+            -c "set -euo pipefail; CARGO_TARGET_DIR=/tmp/sbf-target cargo-build-sbf --manifest-path /build/program/Cargo.toml --sbf-out-dir /build/target/deploy --arch v3 --tools-version v1.57 -- --locked && CARGO_TARGET_DIR=/tmp/sbf-target cargo-build-sbf --manifest-path /build/tests/mock-router/Cargo.toml --sbf-out-dir /build/target/deploy --arch v3 --tools-version v1.57 -- --locked && CARGO_TARGET_DIR=/tmp/sbf-target cargo-build-sbf --manifest-path /build/tests/mock-hook/Cargo.toml --sbf-out-dir /build/target/deploy --arch v3 --tools-version v1.57 -- --locked && chmod 644 /build/target/deploy/audren.so /build/target/deploy/audren_mock_router.so /build/target/deploy/audren_mock_hook.so" \
+            2>&1 | tee /tmp/sbf-build.log
+          if grep -q "Stack offset of" /tmp/sbf-build.log; then
+            echo "::error::sBPFv3 4 KiB stack-frame overflow warning detected during cargo-build-sbf"
+            exit 1
+          fi
           python3 scripts/build-sbf.py --check-elf target/deploy/audren.so
           python3 scripts/build-sbf.py --check-elf target/deploy/audren_mock_router.so
           python3 scripts/build-sbf.py --check-elf target/deploy/audren_mock_hook.so
@@ -125,6 +133,7 @@ jobs:
   swift-sdk:
     name: Swift (iOS/macOS) SDK Conformance
     runs-on: macos-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
@@ -140,6 +149,7 @@ jobs:
   typescript-and-web:
     name: TypeScript SDK, Relayer & Web App Build
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
@@ -148,11 +158,14 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
-      - name: Typecheck & run @audren-xyz/sdk + @audren-xyz/sdk/prover WASM conformance tests
+      - name: Typecheck, test, build & pack-check @audren-xyz/sdk + @audren-xyz/sdk/prover
         run: |
+          set -euo pipefail
           pnpm --dir packages/sdk install --frozen-lockfile
           pnpm --dir packages/sdk typecheck
           pnpm --dir packages/sdk test
+          pnpm --dir packages/sdk build
+          (cd packages/sdk && npm pack --dry-run >/dev/null)
       - name: Typecheck, unit-test & bundle-check apps/relay
         run: |
           set -euo pipefail
@@ -161,17 +174,33 @@ jobs:
           pnpm --dir apps/relay test
           pnpm --dir apps/relay exec wrangler deploy --dry-run --outdir /tmp/wrangler-relay-dry
           rm -rf /tmp/wrangler-relay-dry
-      - name: Typecheck, lint, build, zero-slop/SEO/WASM audit & bundle-check apps/web
+      - name: Typecheck, lint, build, zero-slop/SEO/WASM/PK audit & bundle-check apps/web
         run: |
           set -euo pipefail
           pnpm --dir apps/web install --frozen-lockfile
           pnpm --dir apps/web check
           pnpm --dir apps/web e2e:audit
-          test -f apps/web/out/.well-known/security.txt
+          for f in \
+            apps/web/out/.well-known/security.txt \
+            apps/web/out/llms.txt \
+            apps/web/out/llms-full.txt \
+            apps/web/out/robots.txt \
+            apps/web/out/sitemap.xml \
+            apps/web/out/_headers \
+            apps/web/out/wasm/audren_joinsplit.pk \
+            apps/web/out/wasm/prover-worker.js; do
+            test -f "$f" || { echo "FAIL: missing exported static asset $f"; exit 1; }
+          done
           H1=$(sha256sum packages/sdk/wasm/audren_circuits.wasm | awk '{print $1}')
           H2=$(sha256sum apps/web/public/wasm/audren_circuits.wasm | awk '{print $1}')
           H3=$(sha256sum apps/web/out/wasm/audren_circuits.wasm | awk '{print $1}')
           test "$H1" = "$H2" && test "$H1" = "$H3"
+          PK1=$(sha256sum crates/audren-circuits/params/audren_joinsplit.pk | awk '{print $1}')
+          PK2=$(sha256sum apps/web/out/wasm/audren_joinsplit.pk | awk '{print $1}')
+          test "$PK1" = "$PK2"
+          PW1=$(sha256sum apps/web/public/wasm/prover-worker.js | awk '{print $1}')
+          PW2=$(sha256sum apps/web/out/wasm/prover-worker.js | awk '{print $1}')
+          test "$PW1" = "$PW2"
           python3 - <<'PY'
           import glob, re, sys
           html_files = sorted(glob.glob('apps/web/out/**/*.html', recursive=True))

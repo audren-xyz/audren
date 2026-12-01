@@ -26,7 +26,6 @@ import {
   decodePoolState,
   derivePoolPda,
   deterministicNoteRentFee,
-  hasToken2022TransferFeeConfigExt,
   parseMintSafetyInfo,
   type MintSafetyInfo,
 } from './audren'
@@ -36,7 +35,6 @@ export {
   CLASSIC_SPL_ATA_LEN,
   TOKEN_2022_BASE_ATA_LEN,
   computeToken2022AtaByteLen,
-  hasToken2022TransferFeeConfigExt,
   parseMintSafetyInfo,
   type MintSafetyInfo,
 }
@@ -67,10 +65,16 @@ export async function rpcCall<T>(
   const res = await fetch(rpcUrl, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
+    redirect: 'manual',
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
     signal: AbortSignal.timeout(Math.max(1_000, Math.min(15_000, Math.trunc(timeoutMs)))),
   })
+  if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+    await res.body?.cancel?.().catch(() => {})
+    throw new Error(`Solana RPC unexpected HTTP ${res.status} redirect`)
+  }
   if (!res.ok) {
+    await res.body?.cancel?.().catch(() => {})
     throw new Error(`Solana RPC HTTP ${res.status}`)
   }
   const body = (await res.json()) as {
