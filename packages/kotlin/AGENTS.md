@@ -19,4 +19,4 @@ Read the root [`AGENTS.md`](../../AGENTS.md) and [`crates/audren-ffi/README.md`]
   (cd packages/kotlin && gradle test --rerun-tasks)
   ```
 - **Never run raw `uniffi-bindgen generate --language kotlin` directly** without the post-processor in `scripts/build-mobile-sdks.sh`, or the 3 `<REDACTED>` `toString()` overrides on `FfiAudrenKeys`, `FfiDefiSessionKeypair`, and `FfiFullViewingKey` will be wiped and `ConformanceTest.kt` + `idl/verify-idl.py` will fail.
-- **64 zero-panic exports (`50` `@Throws(AudrenFfiException)` + `14` infallible)** and **`buildOpenPageIx` fail-closed default** (`maxPayerDeficit = null` -> `0uL`).
+- **64 zero-panic exports (`50` `@Throws(AudrenFfiException::class)` + `14` infallible)** and **`buildOpenPageIx` fail-closed default** (`maxPayerDeficit = null` -> `0uL`).

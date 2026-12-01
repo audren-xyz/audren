@@ -162,7 +162,7 @@ export function DemoPrivacyLens({
       hidden: [
         ['Private transfer amount & token', 'Encrypted inside commitment'],
         ['Your spend_sk / view_sk / aud1', 'Never transmitted'],
-        ['Reference gateway IP-to-nullifier log', 'Zero stored in audren-gateway/v1 DO'],
+        ['Reference gateway IP-to-nullifier log', 'Zero in inflight_nullifiers (202 timeout rows pruned <= 5m)'],
       ],
     },
     chain: {
@@ -559,8 +559,8 @@ export function LiveReceiptStoryboard({
         { field: 'Change note (if any)', value: 'Encrypted 106 B memo', kind: 'hidden' as const },
       ],
       observerCheck: receipt.relayed
-        ? `Open Solscan: you see the shared Audren vault paying the exit destination and the gateway paying gas, with zero on-chain link to your ${receiptWalletLabel} or which prior deposit funded the spent note.`
-        : `Open Solscan: you see the shared Audren vault paying the exit destination and your ${receiptWalletLabel} paying gas (Direct Self-Pay), with zero on-chain link showing which prior deposit funded the spent note.`,
+        ? `Open Solscan: you see the shared Audren vault paying the exit destination and the gateway paying Solana fees and rent, with zero on-chain link to your ${receiptWalletLabel} or which prior deposit funded the spent note.`
+        : `Open Solscan: you see the shared Audren vault paying the exit destination and your ${receiptWalletLabel} paying Solana fees and rent (Direct Self-Pay), with zero on-chain link showing which prior deposit funded the spent note.`,
     }
   })()
 

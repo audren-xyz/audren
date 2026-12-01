@@ -31,21 +31,33 @@ const US_STATE_PRESETS: ReadonlyArray<{ code: string; label: string }> = [
 const HOOK_EXAMPLES: Record<HookTab, { title: string; file: string; summary: string; code: string }> = {
   onRequest: {
     title: 'onRequest: GeoIP, API Keys, JWT/KYC & x402',
-    file: 'cloudflare/src/hooks/examples/x402-micropayment.ts',
+    file: 'Conceptual snippet (full recipe: cloudflare/src/hooks/examples/x402-micropayment.ts)',
     summary:
       'Runs before any RPC call or simulation. Enforce regional access rules, API key or JWT/KYC claims, per-caller rate limits, or HTTP 402 micropayments.',
     code: `import type { GatewayHooks } from '../../types';
 
+// Full production recipe: createX402MicropaymentHook(...) verifies PAYMENT-SIGNATURE
+// against a facilitator (add "payment-signature" to CORS_EXTRA_ALLOW_HEADERS).
 export const hooks: GatewayHooks = {
   async onRequest(ctx) {
-    // Example: require a verified JWT claim or x402 payment header
     if (ctx.route === 'submit' && !ctx.callerId) {
+      const challenge = btoa(
+        JSON.stringify({
+          x402Version: 2,
+          scheme: 'exact',
+          network: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
+          asset: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+          payTo: '<YOUR_USDC_TREASURY_PUBKEY>',
+          maxAmountRequired: '10000',
+          description: 'Audren Gateway relay request',
+        }),
+      );
       return {
         allow: false,
         status: 402,
         code: 'PAYMENT_REQUIRED',
         error: 'Attach PAYMENT-SIGNATURE or API key to submit',
-        headers: { 'payment-required': 'x402-usdc-v1' },
+        headers: { 'payment-required': challenge },
       };
     }
     return { allow: true };
@@ -54,7 +66,7 @@ export const hooks: GatewayHooks = {
   },
   onQuoteFee: {
     title: 'onQuoteFee: Custom Swap Bps, Flat Tolls & Partner Discounts',
-    file: 'cloudflare/src/hooks/examples/tiered-toll.ts',
+    file: 'Conceptual snippet (full recipe: cloudflare/src/hooks/examples/tiered-toll.ts)',
     summary:
       'Customize fee quotes per caller tier, token mint, or target DeFi program. Charge convenience bps on swaps, flat tolls on transfers, or waive fees on your partner router.',
     code: `import type { GatewayHooks } from '../../types';
@@ -77,17 +89,21 @@ export const hooks: GatewayHooks = {
   },
   onBeforeBroadcast: {
     title: 'onBeforeBroadcast: OFAC Screening, KYC Caps & Proof-of-Innocence',
-    file: 'cloudflare/src/hooks/examples/poi-verifier.ts',
+    file: 'Conceptual snippet (full recipe: cloudflare/src/hooks/examples/poi-verifier.ts)',
     summary:
       'Runs after slot-pinned simulation with all decoded public recipients, token account owners, and router targets. Core enforces opaque 403 POLICY_DENIED on every policy denial.',
     code: `import type { GatewayHooks } from '../../types';
 
+// Full production recipe: createPoiVerifierHook(...) also checks aspId,
+// aspRootHex against accepted ASP roots, and verifies the cryptographic proof.
 export const hooks: GatewayHooks = {
   async onBeforeBroadcast(ctx, tx) {
     // tx.involvedAddresses contains decoded SPL/Token-2022 owners,
     // delegates, closeAuthorities, recipients, and router accounts.
-    if (tx.tag === 'transact_public' && !tx.innocenceProof) {
-      return { allow: false, status: 403, code: 'POLICY_DENIED' };
+    if (tx.op === 'withdraw' || tx.op === 'exec_escrow') {
+      if (!tx.innocenceProof || !(await verifyAspProof(tx.innocenceProof, tx))) {
+        return { allow: false, status: 403, code: 'POLICY_DENIED' };
+      }
     }
     return { allow: true };
   },
@@ -95,18 +111,24 @@ export const hooks: GatewayHooks = {
   },
   onAfterSubmit: {
     title: 'onAfterSubmit: Zero-PII Billing, SIEM & R2 Audit Archival',
-    file: 'cloudflare/src/hooks/audit.ts',
+    file: 'Conceptual snippet (full implementation: cloudflare/src/hooks/audit.ts)',
     summary:
       'Executes asynchronously inside ctx.waitUntil() after the HTTP response is returned, adding zero latency to user confirmations. Never emits raw IPs or nullifier hashes.',
-    code: `import type { GatewayHooks } from '../types';
+    code: `import { isSafePublicHttpsUrl } from '../config';
+import type { GatewayHooks } from '../types';
 
 export const hooks: GatewayHooks = {
   async onAfterSubmit(ctx, outcome) {
-    // Meter callerId credits or archive zero-PII compliance receipts to R2 / SIEM
-    await fetch(ctx.env.AUDIT_WEBHOOK_URL!, {
+    // Full audit.ts also supports R2 AUDIT_BUCKET archival and AUDIT_WEBHOOK_AUTH.
+    const url = ctx.env.AUDIT_WEBHOOK_URL?.trim();
+    if (!url || !isSafePublicHttpsUrl(url)) return;
+    await fetch(url, {
       method: 'POST',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(5_000),
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
+        schema: 'audren-gateway-audit-v1',
         requestId: ctx.requestId,
         callerId: ctx.callerId,
         op: outcome.op,
@@ -162,7 +184,7 @@ export function GatewaysExperience() {
   const [useSendRpc, setUseSendRpc] = useState(true)
   const [allowedTargets, setAllowedTargets] = useState('')
   const [enableR2Audit, setEnableR2Audit] = useState(false)
-  const [enableRefillCron, setEnableRefillCron] = useState(true)
+  const [enableRefillCron, setEnableRefillCron] = useState(false)
   const [enableLookaheadCron, setEnableLookaheadCron] = useState(false)
 
   const [activeOutputTab, setActiveOutputTab] = useState<'wrangler' | 'commands'>('wrangler')
@@ -235,6 +257,11 @@ export function GatewaysExperience() {
     const effectiveEnablePriceFeed =
       cluster === 'mainnet' && (feeModel === 'onchain' || feeModel === 'hybrid') && enablePriceFeed
 
+    const effectiveEnableRefillCron =
+      enableRefillCron &&
+      (feeModel === 'onchain' || feeModel === 'hybrid') &&
+      feeOwnerPubkey.trim().length === 0
+
     const vars: Record<string, string> = {
       CLUSTER: cluster,
       ENVIRONMENT: 'production',
@@ -269,7 +296,7 @@ export function GatewaysExperience() {
         : {}),
       ALLOWED_TARGET_PROGRAMS: allowedTargets.trim(),
       CORS_ORIGINS: '*',
-      ENABLE_REFILL_CRON: enableRefillCron ? 'true' : 'false',
+      ENABLE_REFILL_CRON: effectiveEnableRefillCron ? 'true' : 'false',
       ENABLE_OPEN_PAGE_LOOKAHEAD_CRON: enableLookaheadCron ? 'true' : 'false',
     }
 
@@ -333,9 +360,9 @@ export function GatewaysExperience() {
     const effectiveAuthRequired =
       feeModel === 'offchain' ? true : effectiveAuthMode === 'none' ? false : authRequired
     const lines = [
-      '# 1. Clone the standalone Audren Gateway reference repository and save the generated config',
+      '# 1. Clone the standalone Audren Gateway reference repository and install (Node >= 22.13, pnpm 10)',
       'git clone https://github.com/audren-xyz/gateway.git',
-      'cd gateway/cloudflare && pnpm install',
+      'cd gateway/cloudflare && npx --yes pnpm@10 install --frozen-lockfile',
       '# Download wrangler.prod.jsonc from the previous tab into gateway/cloudflare/wrangler.prod.jsonc (gitignored)',
     ]
     if (effectiveAuthMode === 'jwt' || effectiveAuthMode === 'either') {
@@ -346,19 +373,19 @@ export function GatewaysExperience() {
       lines.push('# 2. Provision required R2 buckets (and signed OFAC screening snapshot if enabled)')
     }
     if (enableScreening) {
-      lines.push(`npx wrangler r2 bucket create ${sanitizedWorkerName}-screening`)
+      lines.push(`pnpm exec wrangler r2 bucket create ${sanitizedWorkerName}-screening ${cfgFlag}`)
       lines.push('npx --yes @audren-xyz/gateway-screening-publisher --generate-key  # paste signingPubkeyHex into SCREENING_SIGNING_PUBKEY_HEX inside wrangler.prod.jsonc before deploying')
       lines.push('SCREENING_SIGNING_KEY_HEX=<YOUR_64_HEX_SEED> npx --yes @audren-xyz/gateway-screening-publisher --out /tmp/ofac-solana.json --min-addresses 1')
-      lines.push(`npx wrangler r2 object put ${sanitizedWorkerName}-screening/screening/ofac-solana.json --file /tmp/ofac-solana.json --content-type application/json --remote`)
-      lines.push('# Schedule refreshes well within SCREENING_MAX_AGE_SEC=86400 (e.g. .github/workflows/publish-screening.yml every 6h; defaults to screening/ofac-solana.json)')
+      lines.push(`pnpm exec wrangler r2 object put ${sanitizedWorkerName}-screening/screening/ofac-solana.json --file /tmp/ofac-solana.json --content-type application/json --remote ${cfgFlag}`)
+      lines.push('# Schedule refreshes within SCREENING_MAX_AGE_SEC=86400 (e.g. .github/workflows/publish-screening.yml every 6h: configure GitHub production secrets SCREENING_SIGNING_KEY_HEX, SCREENING_R2_BUCKET, CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN)')
     }
     if (enableR2Audit) {
-      lines.push(`npx wrangler r2 bucket create ${sanitizedWorkerName}-audit`)
+      lines.push(`pnpm exec wrangler r2 bucket create ${sanitizedWorkerName}-audit ${cfgFlag}`)
     }
     const deployStepNum = enableScreening || enableR2Audit ? 3 : 2
     lines.push('')
     lines.push(`# ${deployStepNum}. Deploy the Worker first so Cloudflare creates the service before attaching secrets`)
-    lines.push(`npx wrangler deploy ${cfgFlag}`)
+    lines.push(`pnpm exec wrangler deploy ${cfgFlag}`)
     lines.push('')
     lines.push(
       `# ${deployStepNum + 1}. Generate a dedicated hot fee-payer keypair outside the repo, fund it (>= 0.02 SOL; ~0.25 SOL recommended), and upload secrets`,
@@ -371,11 +398,11 @@ export function GatewaysExperience() {
       lines.push('# Transfer ~0.25 SOL on Mainnet to: solana-keygen pubkey ~/.config/audren-gateway/payer.json')
     }
     lines.push('KEY_B64=$(node -e "const os=require(\'os\'),fs=require(\'fs\'); const a=JSON.parse(fs.readFileSync(os.homedir()+\'/.config/audren-gateway/payer.json\',\'utf8\')); console.log(Buffer.from(a).toString(\'base64\'))")')
-    lines.push(`printf '["%s"]\\n' "$KEY_B64" | npx wrangler secret put RELAYER_SECRETS_JSON ${cfgFlag}`)
-    lines.push(`npx wrangler secret put RPC_URL ${cfgFlag}`)
+    lines.push(`printf '["%s"]\\n' "$KEY_B64" | pnpm exec wrangler secret put RELAYER_SECRETS_JSON ${cfgFlag}`)
+    lines.push(`pnpm exec wrangler secret put RPC_URL ${cfgFlag}`)
     if (useSendRpc) {
       lines.push('# Optional staked SWQoS / Jito / Sender landing endpoint')
-      lines.push(`npx wrangler secret put SEND_RPC_URL ${cfgFlag}`)
+      lines.push(`pnpm exec wrangler secret put SEND_RPC_URL ${cfgFlag}`)
     }
     if (feeModel === 'onchain' || feeModel === 'hybrid') {
       lines.push(
@@ -383,18 +410,18 @@ export function GatewaysExperience() {
           ? '# Required for private transfers in onchain mode: read-only Mode 2 FullViewingKey JSON {"spendPkHex":"...","nkHex":"...","viewSkHex":"...","viewPkHex":"..."}'
           : '# Optional read-only Mode 2 FullViewingKey JSON {"spendPkHex":"...","nkHex":"...","viewSkHex":"...","viewPkHex":"..."} for shielded cm2 transfer fees',
       )
-      lines.push(`npx wrangler secret put RELAYER_FVK_JSON ${cfgFlag}`)
+      lines.push(`pnpm exec wrangler secret put RELAYER_FVK_JSON ${cfgFlag}`)
     }
     const effectiveEnablePriceFeed =
       cluster === 'mainnet' && (feeModel === 'onchain' || feeModel === 'hybrid') && enablePriceFeed
     if (effectiveEnablePriceFeed) {
-      lines.push(`npx wrangler secret put PRICE_FEED_API_KEY ${cfgFlag}`)
+      lines.push(`pnpm exec wrangler secret put PRICE_FEED_API_KEY ${cfgFlag}`)
     }
     if (effectiveAuthMode === 'apikey' || effectiveAuthMode === 'either') {
       lines.push(
         '# API_KEYS_JSON format: [{"keySha256Hex":"<sha256_hex_of_key>","callerId":"partner-a","rateLimitPerMin":120,"feeExempt":true}]',
       )
-      lines.push(`npx wrangler secret put API_KEYS_JSON ${cfgFlag}`)
+      lines.push(`pnpm exec wrangler secret put API_KEYS_JSON ${cfgFlag}`)
     }
     lines.push('')
     lines.push(`# ${deployStepNum + 2}. Verify against the 24-check Gateway v1 conformance suite`)
@@ -521,16 +548,17 @@ export function GatewaysExperience() {
             </article>
 
             <article className={shell.ledgerCell}>
-              <span className={styles.modeTag}>Mode B · No gateway</span>
+              <span className={styles.modeTag}>Mode B · No ongoing gateway</span>
               <h3>One-time burner wallet</h3>
               <p className={shell.cellLead}>
-                Withdraw a tiny SOL float from inside Audren (WITHDRAW_FLAG_UNWRAP_WSOL) into a
-                fresh disposable wallet or session keypair to pay your own fees.
+                Fund a fresh disposable wallet or session keypair (from an external SOL source or a
+                one-time WITHDRAW_FLAG_UNWRAP_WSOL withdrawal paid by an already-funded wallet or
+                Gateway) to pay subsequent fees directly.
               </p>
               <ul className={shell.dashList}>
-                <li>Separates your main public wallet from on-chain fee payment with zero gateway</li>
+                <li>Once funded, subsequent spends keep your main public wallet off-chain with zero gateway</li>
                 <li>Zero third-party IP or timing exposure outside your own RPC provider</li>
-                <li>Trade-off: user manages a small local SOL float for fees and rent</li>
+                <li>Trade-off: user manages initial funding and a small local SOL float for fees and rent</li>
               </ul>
             </article>
 
@@ -543,7 +571,7 @@ export function GatewaysExperience() {
               </p>
               <ul className={shell.dashList}>
                 <li>Hides who funded transaction fees, priority fees, and rent on-chain</li>
-                <li>Compensated via on-chain bps/tolls (Mode 1/2/3), API subscriptions, or sponsorship</li>
+                <li>Compensated via on-chain fees (shielded cm2 transfer fees, public withdraw fees, or ExecViaEscrow input/output bps &amp; tolls), API subscriptions, or sponsorship</li>
                 <li>Pick the hosted reference, an RPC provider, a wallet gateway, or your own</li>
               </ul>
             </article>
@@ -692,7 +720,7 @@ export function GatewaysExperience() {
                             onChange={(e) => setEnablePriceFeed(e.target.checked)}
                           />
                           <span>
-                            Enable opt-in live USD price feed (Mode B multi-mint floor pricing
+                            Enable opt-in live USD price feed (dynamic multi-mint floor pricing
                             {cluster !== 'mainnet' ? ', Mainnet only' : ''})
                           </span>
                         </label>
@@ -851,10 +879,18 @@ export function GatewaysExperience() {
                     <label className={styles.checkRow}>
                       <input
                         type="checkbox"
-                        checked={enableRefillCron}
+                        checked={
+                          enableRefillCron &&
+                          (feeModel === 'onchain' || feeModel === 'hybrid') &&
+                          feeOwnerPubkey.trim().length === 0
+                        }
+                        disabled={
+                          (feeModel !== 'onchain' && feeModel !== 'hybrid') ||
+                          feeOwnerPubkey.trim().length > 0
+                        }
                         onChange={(e) => setEnableRefillCron(e.target.checked)}
                       />
-                      <span>WSOL auto-unwrap refill</span>
+                      <span>WSOL auto-unwrap refill (hot payer ATAs only)</span>
                     </label>
 
                     <label className={`${styles.checkRow} ${styles.fieldFull}`}>

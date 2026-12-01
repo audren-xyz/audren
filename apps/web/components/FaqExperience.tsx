@@ -57,7 +57,7 @@ export function FaqExperience() {
             </div>
             <div className={styles.heroMetaCell}>
               <span className={styles.heroMetaLabel}>Zero-crank &amp; instant</span>
-              <span className={styles.heroMetaValue}>~150ms Alpenglow finality, inline GlobalRootHistory, and auto-OpenPage</span>
+              <span className={styles.heroMetaValue}>Inline GlobalRootHistory (target ~150ms Alpenglow) and auto-OpenPage</span>
             </div>
             <div className={styles.heroMetaCell}>
               <span className={styles.heroMetaLabel}>Ceremony &amp; audit</span>

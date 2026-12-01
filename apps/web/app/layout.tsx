@@ -80,7 +80,7 @@ const SITE_JSON_LD = JSON.stringify({
       '@type': 'SoftwareSourceCode',
       '@id': 'https://audren.xyz/#sdk',
       name: '@audren-xyz/sdk',
-      version: AUDREN.version,
+      version: AUDREN.sdkVersion,
       description:
         'Apache-2.0 TypeScript ESM SDK for Audren on Solana, including local BN254 Groth16 WASM proving (@audren-xyz/sdk/prover), ordinary-RPC CompactWalletStore sync, 5-aggregator AudrenSwapRouter, and Codama/Anchor IDLs (@audren-xyz/sdk/idl). Companion native Rust, Swift, and Kotlin SDKs live in audren-xyz/audren.',
       codeRepository: AUDREN.githubCore,

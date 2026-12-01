@@ -4317,7 +4317,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       if (!inputNotes) {
         throw new Error(
           workingNotes.length >= 3 && amount <= workingTotal
-            ? `Amount spans more than 2 notes (largest pair is ${formatUnits(workingMaxPair, decimals)} ${symbol}). Click "Consolidate notes" to batch up to 4 parallel 2-to-1 merges in one transaction first.`
+            ? `Amount spans more than 2 notes (largest pair is ${formatUnits(workingMaxPair, decimals)} ${symbol}). Click "Consolidate" to merge your notes first (batches up to 4 parallel 2-to-1 merges when supported by your gateway, or 1 merge per tx otherwise).`
             : `Amount must be between 0 and ${formatUnits(workingMaxPair, decimals)} ${symbol}`,
         )
       }
@@ -6137,7 +6137,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       if (!inputNotes) {
         throw new Error(
           workingNotes.length >= 3 && amountIn <= workingTotal
-            ? `Swap input spans more than 2 notes (largest pair is ${formatUnits(workingMaxPair, inDec)} ${inSym}). Click "Consolidate notes" first.`
+            ? `Swap input spans more than 2 notes (largest pair is ${formatUnits(workingMaxPair, inDec)} ${inSym}). Click "Consolidate" first.`
             : `Invalid swap input amount (max ${formatUnits(workingMaxPair, inDec)} ${inSym})`,
         )
       }
@@ -9345,7 +9345,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                 [
                   ['deposit', 'Shield', 'Deposit', ArrowDownToLine],
                   ['send', 'Send', 'Private', Send],
-                  ['swap', 'Swap', '5 DEXs', ArrowLeftRight],
+                  ['swap', 'Swap', '5 routers', ArrowLeftRight],
                   ['defi', 'DeFi', 'Kamino', Landmark],
                   ['withdraw', 'Withdraw', 'Exit', ArrowUpFromLine],
                   ['compliance', 'Receipts', 'Audit', FileKey2],
@@ -9583,7 +9583,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                     <p className="lv-quote-loading mono">
                       {activePlannedNotes.every((n) => isNoteEpochSettled(n, stableLaneCounts))
                         ? 'Witness root: stable epoch ring (ROOT_RING_EPOCH · full anonymity window)'
-                        : 'Witness root: fast slot ring (ROOT_RING_SLOT · includes a recent deposit; epoch ring activates in ~7s / 32 Alpenglow slots)'}
+                        : 'Witness root: fast slot ring (ROOT_RING_SLOT · includes a recent deposit; epoch ring activates after 32 slots, ~7s–13s depending on slot time)'}
                     </p>
                   )}
 

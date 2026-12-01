@@ -89,7 +89,7 @@ const gateway = new AudrenGatewayClient(AUDREN_DEFAULT_RELAY_URL, {
     pda::{derive_pool_pda, derive_roots_pda},
     prover::AudrenProver,
     router::DEFAULT_RELAY_URL,
-    scanner::{sync_compact_store_with_batch, SyncOptions},
+    scanner::{sync_compact_store_with_batch_status, SyncOptions},
     store::CompactWalletStore,
 };
 use solana_address::Address;
@@ -106,10 +106,21 @@ let pid = Address::new_from_array(AUDREN_PROGRAM_ID);
 let (pool_pda, _)  = derive_pool_pda(&pid, 0);
 let (roots_pda, _) = derive_roots_pda(&pid, 0);
 
-// 3. Sync over ordinary Solana RPC (strict privacy mode by default);
+// 3. Sync over ordinary Solana RPC (strict privacy mode by default, looping until !incomplete);
 //    rpc_get_multiple_accounts is your getMultipleAccounts closure
 let mut store = CompactWalletStore::new(0, 0);
-sync_compact_store_with_batch(&mut store, &fvk, rpc_get_multiple_accounts, &pid, SyncOptions::default())?;
+loop {
+    let status = sync_compact_store_with_batch_status(
+        &mut store,
+        &fvk,
+        &rpc_get_multiple_accounts,
+        &pid,
+        SyncOptions::default(),
+    )?;
+    if !status.incomplete {
+        break;
+    }
+}
 
 // 4. Mode 1 receipt for one note (a verifier checks it against the on-chain SubtreePage leaf)
 if let Some(note) = store.unspent_notes(None).first() {
@@ -194,8 +205,8 @@ const PIPELINE_STEPS = [
   {
     tag: '3. Submit',
     title: 'One transaction',
-    line1: 'Relay: Tx v1 (0x81, 4,096 B)',
-    line2: 'Direct wallet: v0 + Auto-OpenPage',
+    line1: 'Gateway / Tx v1 client: 0x81 (4,096 B)',
+    line2: 'Browser wallet: v0 + Auto-OpenPage',
     foot: '75k–285k CU tight budgets',
   },
   {
@@ -493,7 +504,7 @@ export function DevelopersExperience() {
                 </p>
                 <ul className={styles.dashList}>
                   <li><code>ExecViaEscrow</code> (Tag 6) supports any compatible PDA-signing Native SOL, SPL, or Token-2022 Solana program CPI (including lossless partial-fill <code>AUD1RFD1</code> refunds via <code>EXEC_FLAG_REFUND_LEFTOVER</code>, zero-output actions via <code>EXEC_FLAG_ZERO_OUTPUT</code>, direct native SOL legs via <code>EXEC_FLAG_NATIVE_SOL_IN</code> / <code>EXEC_EXT_FLAG_NATIVE_SOL_OUT</code>, separate <code>TransferHook</code> accounts via <code>EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS</code>, and input/output gateway fees via <code>EXEC_FLAG_FEE_ON_OUTPUT</code>) with strict pre/post escrow integrity checks.</li>
-                  <li>Self-paying <code>Transact</code> (Tag 5) supports atomic <code>WITHDRAW_FLAG_UNWRAP_WSOL</code> to fund 0-SOL wallets or session keypairs (plus up to 4 parallel 2 → 1 merges per Solana Transaction v1), paired with unified zero-dust <code>Deposit(DEPOSIT_FLAG_NATIVE_SOL | DEPOSIT_FLAG_FEE_FROM_AMOUNT)</code> sweeps.</li>
+                  <li>Self-paying <code>Transact</code> (Tag 5) supports atomic <code>WITHDRAW_FLAG_UNWRAP_WSOL</code> to fund 0-SOL wallets or session keypairs (plus up to 4 parallel 2 → 1 merges per Solana Transaction v1 via direct Transaction v1 self-pay or on Gateways with FVK, free, or offchain batch-private support), paired with unified zero-dust <code>Deposit(DEPOSIT_FLAG_NATIVE_SOL | DEPOSIT_FLAG_FEE_FROM_AMOUNT)</code> sweeps.</li>
                   <li>All four example suites import the official SDKs directly with zero duplicated cryptography.</li>
                 </ul>
                 <div className={styles.cellFoot}>
@@ -519,8 +530,8 @@ export function DevelopersExperience() {
                   <li>Persist <code>CompactWalletStore</code> locally (IndexedDB / mobile disk) with an optional birthday slot so recovery skips pages closed before the wallet existed.</li>
                   <li>Back up the encrypted 32-byte master seed; lost spend keys cannot be recovered by any operator.</li>
                   <li>Surface clear UX notices that deposits, withdrawals, DeFi CPI legs, and session wallet positions remain public on Solana.</li>
-                  <li>Fetch <code>GlobalRootHistory</code> via <code>fetchGlobalRootHistory</code> (finalized-first with confirmed fallback for instant spendability on ~150ms Alpenglow finality), pass all input notes to <code>selectRootSnapshotForNotes</code>, and prepend <code>buildAutoOpenPageInstructions</code> on direct transactions with calibrated tight CU limits.</li>
-                  <li>Gateways (<code>audren-gateway/v1</code>) are strictly optional: submit via Direct Self-Pay or fund a one-time burner wallet from inside Audren (<code>WITHDRAW_FLAG_UNWRAP_WSOL</code>) with zero gateway, or deploy your own Gateway with custom monetization and compliance hooks.</li>
+                  <li>Fetch <code>GlobalRootHistory</code> via <code>fetchGlobalRootHistory({'{'} poolId: 0, rpcUrl, requiredNotes: notes {'}'})</code> (finalized-first with confirmed fallback for instant spendability upon confirmation, target ~150ms under Alpenglow; or call <code>selectRootSnapshotForNotes</code> on decoded history), and prepend <code>buildAutoOpenPageInstructions</code> on direct transactions with calibrated tight CU limits.</li>
+                  <li>Gateways (<code>audren-gateway/v1</code>) are strictly optional: submit via Direct Self-Pay, fund a one-time burner wallet (from an external SOL source or a one-time <code>WITHDRAW_FLAG_UNWRAP_WSOL</code> withdrawal paid by an already-funded wallet or Gateway) for subsequent zero-gateway spends, or deploy your own Gateway with custom monetization and compliance hooks.</li>
                 </ul>
                 <div className={styles.cellFoot}>
                   <Link href="/gateways" className={styles.textLink}>

@@ -515,9 +515,10 @@ export function LandingExperience() {
             <p>
               Shield native SOL, Classic SPL, and transferable Token-2022 inside one global pool
               with no wrapper token and no protocol fee. Hide spent notes, recipient, token, and
-              amount by default (and your sender wallet when relayed), spend immediately on ~150ms
-              Alpenglow finality with zero indexers or cranks, and run 1-transaction Mainnet swaps,
-              lending, and yield vaults while spending keys stay strictly on your device.
+              amount by default (and your sender wallet when relayed), spend immediately upon
+              confirmation (target ~150ms under Alpenglow) with zero indexers or cranks, and run
+              1-transaction Mainnet swaps, lending, and yield vaults while spending keys stay
+              strictly on your device.
             </p>
             <div className={styles.actions}>
               <Link href="/demo" className="btn-ink">
@@ -677,7 +678,7 @@ export function LandingExperience() {
                   supply shielded USDC in one escrow-signed call (with zero-signer{' '}
                   <code>refreshReserve</code>), hold interest-bearing <code>cUSDC</code> privately,
                   and redeem back via <code>EXEC_FLAG_FEE_ON_OUTPUT</code>. Try it live in the Web
-                  Vault&rsquo;s <code>DeFi / Earn</code> tab, or call Tag 6 directly from the
+                  Vault&rsquo;s <code>DeFi (Kamino)</code> tab, or call Tag 6 directly from the
                   on-chain IDL or SDKs.
                 </p>
                 <span className={styles.defiFlowTag}>
@@ -702,11 +703,12 @@ export function LandingExperience() {
               <article className={styles.defiCell} data-flow="stake">
                 <h3>Liquid staking tokens</h3>
                 <p>
-                  Live and verified on Mainnet: swap shielded SOL into liquid staking tokens such as{' '}
-                  <code>JitoSOL</code> or <code>mSOL</code> through an aggregator route, or pass
-                  raw native SOL directly into stake pools via <code>EXEC_FLAG_NATIVE_SOL_IN</code>{' '}
-                  and unwind back with <code>EXEC_EXT_FLAG_NATIVE_SOL_OUT</code> and{' '}
-                  <code>EXEC_FLAG_FEE_ON_OUTPUT</code>.
+                  Verified on Mainnet via aggregator routes (<code>WSOL ⇄ JitoSOL</code> or{' '}
+                  <code>mSOL</code>); <code>v1.5.0</code> also deploys{' '}
+                  <code>EXEC_FLAG_NATIVE_SOL_IN</code> and{' '}
+                  <code>EXEC_EXT_FLAG_NATIVE_SOL_OUT</code> (with{' '}
+                  <code>EXEC_FLAG_FEE_ON_OUTPUT</code>) on Mainnet for direct native-SOL
+                  stake-pool CPIs (verified in LiteSVM against the deployed ELF).
                 </p>
                 <span className={styles.defiFlowTag}>
                   Tag 6 · SOL / WSOL → Direct stake pool or DEX → LST note
@@ -910,7 +912,7 @@ export function LandingExperience() {
               <p className={styles.colLead}>
                 Every note-appending instruction updates inline <code>GlobalRootHistory</code>{' '}
                 (128-entry recent <code>slot_ring</code> + 89-entry stable <code>epoch_ring</code>)
-                for instant spendability on ~150ms Alpenglow finality.
+                for instant spendability upon confirmation (target ~150ms under Alpenglow).
               </p>
               <ul className={styles.colList}>
                 <li>Syncs over ordinary Solana RPC (~1.28 MB kept at 10M notes)</li>
@@ -980,7 +982,10 @@ export function LandingExperience() {
             <p>
               Open settled Mainnet transactions on Solscan: a Native SOL deposit plus relayed (0
               user signers) private transfer, DEX swap, Kamino Lending supply, Kamino Yield Vault
-              deposit, and self-paying full withdrawal. Or inspect the program account{' '}
+              deposit, and self-paying full withdrawal (historical <code>v1.3.0</code> verification
+              txs sharing Pool #0, the frozen VK, and <code>PROTOCOL_VERSION = 1</code>; current
+              deployed build is <code>v1.5.0</code> at slot 475,987,752). Or inspect the program
+              account{' '}
               <code>
                 {AUDREN.programId.slice(0, 8)}…{AUDREN.programId.slice(-6)}
               </code>
@@ -1075,8 +1080,10 @@ export function LandingExperience() {
                 priority fees, and account rent. An Audren Gateway is strictly an open HTTP spec (
                 <code>audren-gateway/v1</code>) for an optional third-party fee payer and signer so
                 your public wallet stays off-chain. Nobody is ever required to use a gateway: submit
-                directly from your wallet, withdraw a tiny SOL float into a one-time burner wallet
-                from inside Audren to pay your own fees, or deploy your own Gateway in a few clicks.
+                directly from your wallet, use a one-time burner wallet (funded from an external SOL
+                source or a one-time <code>WITHDRAW_FLAG_UNWRAP_WSOL</code> withdrawal paid by an
+                already-funded wallet or Gateway) for subsequent zero-gateway spends, or deploy your
+                own Gateway in a few clicks.
               </p>
             </div>
 
@@ -1120,7 +1127,7 @@ export function LandingExperience() {
                 </p>
                 <ul className={styles.colList}>
                   <li>Direct Self-Pay from your connected public wallet with zero gateway involvement</li>
-                  <li>One-time burner wallet funded directly from inside Audren (WITHDRAW_FLAG_UNWRAP_WSOL)</li>
+                  <li>One-time burner wallet (funded externally or via a one-time WITHDRAW_FLAG_UNWRAP_WSOL tx) for ongoing zero-gateway spends</li>
                   <li>Any operator Gateway passing the 24-check audren-gateway/v1 conformance CLI</li>
                 </ul>
               </article>

@@ -35,7 +35,7 @@ pnpm install
 
 Never reuse a personal wallet as a hot fee payer. Keep only a small SOL fee float (`~0.25 SOL`, minimum `0.02 SOL` to stay above `LOW_BALANCE`) in your rotating hot fee payers (`RELAYER_SECRETS_JSON`) and optionally route all collected tolls to a separate hardware/multisig `FEE_OWNER_PUBKEY`.
 
-First run `pnpm run deploy` so Cloudflare creates the Worker service (if your config enables R2 screening/audit buckets, create them first with `npx wrangler r2 bucket create`), then generate and fund the hot payer and upload secrets:
+First run `pnpm run deploy` so Cloudflare creates the Worker service (if your config enables R2 screening/audit buckets, create them first with `pnpm exec wrangler r2 bucket create` and upload the initial signed screening snapshot plus `SCREENING_SIGNING_PUBKEY_HEX` before deploying), then generate and fund the hot payer and upload secrets:
 
 ```bash
 # 1. Verify tests and deploy the Worker so Cloudflare registers the service
@@ -73,11 +73,11 @@ Choose your operator policy in `wrangler.jsonc` (or gitignored `wrangler.prod.js
   - `onchain` — Collect self-paying flat tolls, percentage bps (including `EXEC_FLAG_FEE_ON_OUTPUT` swap tolls), and dynamic `costMultiplierBps` floors directly on-chain (`FEE_SCHEDULE_JSON`, `SELF_PAY_MARGIN_BPS`, optional cold `FEE_OWNER_PUBKEY`).
   - `hybrid` — Self-paying on-chain fees with optional bounded onboarding (`ALLOW_PUBLIC_ONBOARDING_SUBSIDY`) and micro-transaction (`ALLOW_MICRO_SUBSIDY`) sponsorship.
 - **4 Built-In Opt-In Middlewares (`cloudflare/src/hooks/`):**
-  - `geo.ts` — `BLOCKED_COUNTRIES`, `BLOCKED_US_STATES`, `BLOCK_TOR_EXIT`, `GEO_FAIL_CLOSED`.
-  - `auth.ts` — `AUTH_MODE` (`none | apikey | jwt | either`), `API_KEYS_JSON`, `JWT_JWKS_URL`, `JWT_ISSUER`, `JWT_AUDIENCE`, `JWT_REQUIRED_CLAIMS_JSON`, `JWT_ALLOWED_ALGS`.
+  - `geo.ts` — `BLOCKED_COUNTRIES`, `BLOCKED_US_STATES`, `BLOCK_TOR_EXIT`, `GEO_FAIL_CLOSED`, `GEO_BLOCK_INFO`.
+  - `auth.ts` — `AUTH_MODE` (`none | apikey | jwt | either`), `AUTH_REQUIRED`, `REQUIRE_AUTH_ON_INFO`, `API_KEYS_JSON`, `JWT_JWKS_URL`, `JWT_ISSUER`, `JWT_AUDIENCE`, `JWT_REQUIRED_CLAIMS_JSON`, `JWT_ALLOWED_ALGS`, `JWT_RATE_LIMIT_PER_MIN`.
     - **JWT algorithm hardening:** `auth.ts` unconditionally rejects `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `HS256`, and `none`, and allows only `EdDSA`, `ES256`, and `RS256`. Configure your IdP to sign tokens with **`EdDSA`** or **`ES256`** and pin `JWT_ALLOWED_ALGS="EdDSA,ES256"` so the gateway rejects all six RFC 7518 RSA JWS algorithms (`RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`) even if your IdP publishes RSA keys in its JWKS — or prefer SHA-256 hashed `API_KEYS_JSON` (`AUTH_MODE=apikey`) to eliminate asymmetric JWT verification entirely.
-  - `screen.ts` — Ed25519-verified Layer 1 address screening (`audren-gateway-screen-v1`) over post-simulation decoded SPL/Token-2022 `owner`, `delegate`, and `closeAuthority` pubkeys (returns opaque `403 POLICY_DENIED`, fails closed `503 SCREENING_UNAVAILABLE` on missing/stale snapshots). Publish signed OFAC + multi-feed snapshots with `tools/screening-publisher/`.
-  - `audit.ts` — Zero-PII async R2 / webhook archival (`onAfterSubmit` in `ctx.waitUntil()`, zero IP or nullifier fields).
+  - `screen.ts` — Ed25519-verified Layer 1 address screening (`audren-gateway-screen-v1`, configured via `SCREENING_ENABLED`, `SCREENING_LIST_URL`, `SCREENING_SIGNING_PUBKEY_HEX`, `SCREENING_MAX_AGE_SEC`) over public-boundary `tx.involvedAddresses` (direct recipients, target programs, router accounts, plus pre-/post-simulation decoded SPL/Token-2022 `owner`, `delegate`, and `closeAuthority` pubkeys; purely shielded private transfers have zero public counterparty addresses). Returns opaque `403 POLICY_DENIED` on match and fails closed `503 SCREENING_UNAVAILABLE` on missing/stale snapshots. Publish signed OFAC + multi-feed snapshots with `npx --yes @audren-xyz/gateway-screening-publisher` (`tools/screening-publisher/`) and schedule refreshes within `SCREENING_MAX_AGE_SEC`.
+  - `audit.ts` — Zero-PII async R2 / webhook archival (`onAfterSubmit` in `ctx.waitUntil()`, zero IP or nullifier fields; records `country` only on authenticated requests).
 - **5 Drop-In Operator Recipes (`cloudflare/src/hooks/examples/`):**
   - `tiered-toll.ts` (partner router `0 bps` discounts & caller tiers), `x402-micropayment.ts` (HTTP `402` per-request micropayments), `kyc-attestation.ts` (KYC tiers & public withdrawal caps), `realtime-risk-api.ts` (fail-closed external risk API), and `poi-verifier.ts` (Layer 2 Proof-of-Innocence hook consuming `tx.innocenceProof`).
 

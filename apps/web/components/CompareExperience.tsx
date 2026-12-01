@@ -159,7 +159,7 @@ const MODE_META: Record<
         senderRecipient: { text: 'Pool proof hides the funding note · shared escrow signs (or Bᵢ session) · fresh stealth note', state: 'partial' },
         token: { text: 'Public external DeFi mints', state: 'public' },
         amount: { text: 'Public external DeFi amounts (optional hidden change)', state: 'public' },
-        assets: 'Live on Mainnet in 1 tx across 5 DEX aggregators via AudrenSwapRouter (Jupiter, DFlow, OKX, Titan, Bedrock) plus JitoSOL, JLP, Kamino Lending & Kamino Vaults (~165k–238k CU base + route) + zero-dust Bᵢ sessions',
+        assets: 'Live on Mainnet in 1 tx (Jupiter, DFlow, JitoSOL, JLP, Kamino Lending & Kamino Vaults; OKX, Titan & Bedrock supported via AudrenSwapRouter) (~165k–238k CU base + route) + zero-dust Bᵢ sessions',
       },
     ],
   },
@@ -193,7 +193,7 @@ const PEER_COMPARISONS: readonly PeerComparison[] = [
       },
       {
         label: 'Fees, instant spendability & exits',
-        text: 'Helius Privacy Rings charges a default 5,000-lamport fee per state tree updated and its pause_tree halts withdrawals. Audren charges zero protocol fee, pays live Solana SysvarRent for permanent nullifier and page storage (~0.0007–0.0036 SOL/tx at current rent), updates GlobalRootHistory inline for instant spendability on ~150ms Alpenglow finality with zero cranks (auto-prepended OpenPage), and keeps full 100% exits (including atomic WSOL unwrap) executable even during SetPaused.',
+        text: 'Helius Privacy Rings charges a default 5,000-lamport fee per state tree updated and its pause_tree halts withdrawals. Audren charges zero protocol fee, pays live Solana SysvarRent for permanent nullifier and page storage (~0.0007–0.0036 SOL/tx at current rent), updates GlobalRootHistory inline for instant spendability upon confirmation (target ~150ms under Alpenglow) with zero cranks (auto-prepended OpenPage), and keeps full 100% exits (including atomic WSOL unwrap) executable even during SetPaused.',
       },
       {
         label: 'Review & maturity',
@@ -607,10 +607,12 @@ export function CompareExperience() {
                 <h3>Live DeFi &amp; pause-immune exits</h3>
                 <p className={styles.cellLead}>
                   Send uniformly padded private transfers, batch up to 4 parallel 2 → 1 private{' '}
-                  <code>Transact</code> merges per Solana Transaction v1, execute DEX swaps, Kamino
-                  Lending, and Kamino Yield Vault calls atomically via <code>ExecViaEscrow</code>{' '}
-                  (~165k–238k CU base + route), fund zero-dust deterministic session wallets, or
-                  exit 100% (including atomic WSOL unwrap) even during <code>SetPaused</code>.
+                  <code>Transact</code> merges per Solana Transaction v1 (via direct Transaction v1
+                  self-pay or on Gateways with FVK, free, or offchain batch-private support),
+                  execute DEX swaps, Kamino Lending, and Kamino Yield Vault calls atomically via{' '}
+                  <code>ExecViaEscrow</code> (~165k–238k CU base + route), fund zero-dust
+                  deterministic session wallets, or exit 100% (including atomic WSOL unwrap) even
+                  during <code>SetPaused</code>.
                 </p>
               </div>
               <div className={styles.ledgerCell}>
@@ -619,8 +621,10 @@ export function CompareExperience() {
                 <p className={styles.cellLead}>
                   Call the Apache-2.0 on-chain program directly from its published Codama and
                   Anchor IDLs with any client, drop in our optional Rust/TS/Swift/Kotlin SDKs for
-                  convenience, or submit directly, fund a one-time burner wallet, or self-host an
-                  open-source Gateway from <code>audren-xyz/gateway</code> without an Audren account.
+                  convenience, or submit directly, use a funded one-time burner wallet (funded
+                  externally or via a one-time funding tx) for subsequent zero-gateway spends, or
+                  self-host an open-source Gateway from <code>audren-xyz/gateway</code> without an
+                  Audren account.
                 </p>
               </div>
               <div className={styles.ledgerCell}>

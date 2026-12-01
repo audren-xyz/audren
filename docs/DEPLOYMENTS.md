@@ -49,7 +49,7 @@ Mainnet releases use deterministic Linux/Docker builds via the Solana Foundation
 
 ## Empirically Verified Mainnet & Devnet Transactions (`v1.5.0`)
 
-The latest deterministic `sBPFv3` binary (`047c3141288bdbc11d1d2e9fd586e443046cd7ab`, `175,008 B`, adding protocol-neutral `ExecViaEscrow` flags for lossless leftover refunds `AUD1RFD1`, native same-mint DeFi, 0-output repayments/burns, Native SOL in/out, and separated Token-2022 `TransferHook` accounts) was deployed at Mainnet slot `475,987,752` (verified via OtterSec `verify.osec.io` and 17/17 LiteSVM E2E suites against the exact compiled ELF). Pool #0 bootstrap (`InitPool`, `InitRootHistory`) and the empirical DeFi, lending, vault, transfer, withdrawal, and session-wallet transactions below are recorded in `apps/web/lib/protocol.ts` (sharing the same frozen verifying key and `PROTOCOL_VERSION = 1` wire format):
+The latest deterministic `sBPFv3` binary (`047c3141288bdbc11d1d2e9fd586e443046cd7ab`, `175,008 B`, adding protocol-neutral `ExecViaEscrow` flags for lossless leftover refunds `AUD1RFD1`, native same-mint DeFi, 0-output repayments/burns, Native SOL in/out, and separated Token-2022 `TransferHook` accounts) was deployed at Mainnet slot `475,987,752` (verified via OtterSec `verify.osec.io` and 17/17 LiteSVM E2E suites against the exact compiled ELF). Pool #0 bootstrap (`InitPool`, `InitRootHistory`) and the 15 historical `v1.3.0` Mainnet verification flow transactions below (slots `473,479,958–473,481,303`, sharing the same Pool #0 PDA, frozen Groth16 verifying key, and `PROTOCOL_VERSION = 1` wire format) are recorded in `apps/web/lib/protocol.ts`:
 
 | Flow | Instruction & Mode | Mainnet Slot | CU | Transaction Signature |
 |---|---|---|---|---|
@@ -86,14 +86,14 @@ The latest deterministic `sBPFv3` binary (`047c3141288bdbc11d1d2e9fd586e443046cd
 ### Prerequisites & Credential Boundaries
 
 - **Pinned operator tools:** Docker, Rust `1.97.1`, Python `>= 3.11`, Node `22+`, `pnpm 10`, `solana` CLI `4.3.0`, `solana-verify` `v0.5.2` (`cargo install solana-verify --git https://github.com/solana-foundation/solana-verifiable-build --tag v0.5.2 --locked`), `gh` CLI (for GitHub Release creation), and `npx` (invokes `@solana-program/program-metadata@0.11.0`).
-- **Solana cluster credentials (local gitignored):** Configure `MAINNET_RPC_URL`, `DEVNET_RPC_URL`, and `AUDREN_KEYPAIR_PATH` (default: `.credentials/funder.json`) via environment variables or gitignored `.credentials/operator.env`. See [`scripts/README.md`](../scripts/README.md) for all 9 `upgrade-program.sh` subcommands and 14 environment variables.
+- **Solana cluster credentials (local gitignored):** Configure `MAINNET_RPC_URL`, `DEVNET_RPC_URL`, and `AUDREN_KEYPAIR_PATH` (default: `.credentials/funder.json`) via environment variables or gitignored `.credentials/operator.env`. See [`scripts/README.md`](../scripts/README.md) for all 9 `upgrade-program.sh` subcommands and 15 environment variables.
 - **Cloudflare Worker credentials (separate boundary):** Local operator production deploys read gitignored `apps/web/wrangler.prod.jsonc` and `apps/relay/wrangler.prod.jsonc` (`pnpm deploy:prod`). Automated GitHub Actions CD (`.github/workflows/deploy.yml`) reads the `main`-locked GitHub **`production` environment** secrets (`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `WRANGLER_WEB_PROD_CONFIG`, `WRANGLER_RELAY_PROD_CONFIG`).
 - **Immutable release tags:** GitHub tag ruleset `"Protect release tags"` (`id: 28192228`) locks `refs/tags/v*` with zero bypass actors. Verify Commit 1 thoroughly before cutting a release tag.
 
 ### Exact 2-Commit Mainnet Release Sequence
 
 ```bash
-# --- Commit 1: Code + 12 version manifests + README release badge + e2e-full-audit version ---
+# --- Commit 1: Code + 12 version manifests + RELAY_VERSION + protocol.ts version/releaseTag/githubRelease + README release badge + e2e-full-audit version ---
 # 1. Regenerate & verify all cross-repo parity invariants and build @audren-xyz/sdk (required by upgrade-program.sh)
 python3 idl/generate-idl.py && python3 idl/verify-idl.py
 pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk build
@@ -121,10 +121,11 @@ pnpm --dir apps/web check && pnpm --dir apps/web e2e:audit
 
 ## Public Reference Infrastructure (Optional)
 
-Audren is permissionless and gateway-agnostic — you may use direct self-pay transactions, the reference endpoints below, or deploy your own independent Gateway ([`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) · [`docs/DEPLOY_YOUR_OWN_RELAY.md`](DEPLOY_YOUR_OWN_RELAY.md) · [`https://audren.xyz/gateways/`](https://audren.xyz/gateways/)). Continuous live verification runs every 6 hours and after every `main` CI pass via `.github/workflows/verify-production.yml`.
+Audren is permissionless and gateway-agnostic — you may use direct self-pay transactions, the reference endpoints below, or deploy your own independent Gateway ([`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) · [`docs/DEPLOY_YOUR_OWN_RELAY.md`](DEPLOY_YOUR_OWN_RELAY.md) · [`https://audren.xyz/gateways/`](https://audren.xyz/gateways/)). Continuous live verification runs every 6 hours and after every successful `main` `CD (Deploy Production)` run via `.github/workflows/verify-production.yml`.
 
 | Service | Endpoint | Public Signer Address |
 |---|---|---|
 | **Reference Web App** | `https://audren.xyz` | — (holds no Mainnet fee-payer key) |
-| **Reference Gateway (Mainnet)** | `https://relay.audren.xyz` *(alias `https://gateway.audren.xyz`)* | `H2JcTKgrP5Hqj7v2hTuz5u6Tt1VB8yrznotT62hhp3vY` |
-| **Reference Gateway (Devnet)** | `https://devnet-relay.audren.xyz` | `G3tGgntjaDAcamZX2Jcgn616PrjArKYdGXv5C13MzMP` |
+| **Reference Gateway (Mainnet, `audren-gateway/v1`)** | `https://gateway.audren.xyz` *(standalone `audren-xyz/gateway`, GeoIP + signed OFAC screening)* | `H2JcTKgrP5Hqj7v2hTuz5u6Tt1VB8yrznotT62hhp3vY` |
+| **Bundled Multi-Cluster Relayer (Mainnet & Devnet)** | `https://relay.audren.xyz` *(`apps/relay/`, legacy swap proxy routes)* | Mainnet `H2JcTKgrP5Hqj7v2hTuz5u6Tt1VB8yrznotT62hhp3vY` · Devnet `G3tGgntjaDAcamZX2Jcgn616PrjArKYdGXv5C13MzMP` |
+| **Reference Gateway (Devnet, `audren-gateway/v1`)** | `https://devnet-relay.audren.xyz` *(standalone `audren-xyz/gateway`, GeoIP + signed OFAC screening)* | `G3tGgntjaDAcamZX2Jcgn616PrjArKYdGXv5C13MzMP` |

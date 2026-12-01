@@ -162,6 +162,7 @@ const DEVNET_POOL0_ALT_ENTRIES = [
 
 export const AUDREN = {
   version: '1.5.0',
+  sdkVersion: '1.5.1',
   protocolVersion: 1,
   releaseTag: 'v1.5.0',
   // The release actually running on Mainnet (the build verifiedCommit / executableHash / elfSha256 describe).
@@ -465,14 +466,14 @@ export const MEASURED_CU_ROWS = [
     cu: 17_169,
     maxCu: 41_755,
     budgetCu: 75_000,
-    note: 'One-shot GlobalRootHistory (AUD1RT01, 10,216 B) setup across 4 to 16 active lanes (17,169 CU at 4 lanes, 41,755 CU at 16 lanes) · dual ring (64–128 active slots / ~13.8s–27.5s recent + 2,848 active slots / ~9.5–10.5 min estimated at ~200–215 ms slots stable) updated inline on every deposit and spend',
+    note: 'One-shot GlobalRootHistory (AUD1RT01, 10,216 B) setup across 4 to 16 active lanes (17,169 CU at 4 lanes, 41,755 CU at 16 lanes) · dual ring (64–128 active slots / ~13.8s–27.5s recent + 2,816–2,848 active slots / ~9.4–10.2 min at ~200–215 ms target slots or ~18.8–19.0 min at 400 ms slots stable) updated inline on every deposit and spend',
   },
   {
     ix: 'Deposit · SOL & SPL / Token-2022 (Tag 3)',
     cu: 53_971,
     maxCu: 55_590,
     budgetCu: 75_000,
-    note: 'Unified native SOL (SyncNative WSOL) and SPL / Token-2022 net delta solvency + inline GlobalRootHistory update (~160–222 deposits/slot, ~744–1,033 TPS at ~215ms Alpenglow slots under 12M CU/slot lock inside 100M CU blocks) · Token-2022 Fee+Hook 67,117 CU (140k budget) · 0 ZK proof',
+    note: 'Unified native SOL (SyncNative WSOL) and SPL / Token-2022 net delta solvency + inline GlobalRootHistory update (~160–222 deposits/slot, estimated ~744–1,033 TPS at ~215ms target Alpenglow slots under 12M CU/slot lock inside 100M CU blocks) · Token-2022 Fee+Hook 67,117 CU (140k budget) · 0 ZK proof',
   },
   {
     ix: 'Transact Full Exit · RO roots (Tag 5)',
@@ -493,7 +494,7 @@ export const MEASURED_CU_ROWS = [
     cu: 204_906,
     maxCu: 204_906,
     budgetCu: 235_000,
-    note: 'Global 4^20 MASP (1.099T note capacity) · 2-in/3-out hidden asset, hidden amount + inline GlobalRootHistory update · ~51–58 private transfers/slot (~237–270 TPS at ~215ms Alpenglow slots under Solana 12M CU/slot write-lock cap inside 100M CU blocks)',
+    note: 'Global 4^20 MASP (1.099T note capacity) · 2-in/3-out hidden asset, hidden amount + inline GlobalRootHistory update · ~51–58 private transfers/slot (estimated ~237–270 TPS at ~215ms target Alpenglow slots under Solana 12M CU/slot write-lock cap inside 100M CU blocks)',
   },
   {
     ix: 'ExecViaEscrow + Fee-on-Output (Tag 6)',

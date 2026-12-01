@@ -33,19 +33,19 @@ const INSTRUCTIONS = [
     tag: '0x03',
     name: 'Deposit',
     summary:
-      'Unified entry for Native SOL (atomic SyncNative wrap into canonical WSOL vault ATA with optional DEPOSIT_FLAG_FEE_FROM_AMOUNT zero-dust sweep), Classic SPL, and Token-2022 (53,971–55,590 CU measured, 75k budget; Token-2022 Fee+Hook 67,117 CU / 140k budget; 0 ZK proof). Commits measured net vault balance delta, updates the lane 4-ary frontier and write-locked inline GlobalRootHistory super_root (~160–222 deposits/slot, ~744–1,033 TPS at ~215ms Alpenglow slots under Solana’s 12M CU/slot writable-account cap inside 100M CU blocks; ~150ms Alpenglow finality), and appends a 106 B SoA memo.',
+      'Unified entry for Native SOL (atomic SyncNative wrap into canonical WSOL vault ATA with optional DEPOSIT_FLAG_FEE_FROM_AMOUNT zero-dust sweep), Classic SPL, and Token-2022 (53,971–55,590 CU measured, 75k budget; Token-2022 Fee+Hook 67,117 CU / 140k budget; 0 ZK proof). Commits measured net vault balance delta, updates the lane 4-ary frontier and write-locked inline GlobalRootHistory super_root (~160–222 deposits/slot, estimated ~744–1,033 TPS at ~215ms target Alpenglow slots under Solana’s 12M CU/slot writable-account cap inside 100M CU blocks; immediate spendability upon confirmation, target ~150ms under Alpenglow), and appends a 106 B SoA memo.',
   },
   {
     tag: '0x04',
     name: 'InitRootHistory',
     summary:
-      'One-shot initializer creating canonical GlobalRootHistory (AUD1RT01, 10,216 B PDA, 249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7) across all active lanes (17,169 CU measured for 4 lanes, 41,755 CU for 16 lanes, 75k budget). Its dual ring (128-entry recent slot_ring holding 64–128 active slots / ~13.8s–27.5s under saturation + 89-entry stable epoch_ring holding 2,848 active slots / ~9.5–10.5 min estimated at ~200–215 ms slots with zero idle wall-clock expiry) updates inline on every note-appending deposit and spend with zero external cranks.',
+      'One-shot initializer creating canonical GlobalRootHistory (AUD1RT01, 10,216 B PDA, 249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7) across all active lanes (17,169 CU measured for 4 lanes, 41,755 CU for 16 lanes, 75k budget). Its dual ring (128-entry recent slot_ring holding 64–128 active slots / ~13.8s–27.5s under saturation + 89-entry stable epoch_ring holding 2,816–2,848 active slots / ~9.4–10.2 min at ~200–215 ms target slots or ~18.8–19.0 min at 400 ms slots with zero idle wall-clock expiry) updates inline on every note-appending deposit and spend with zero external cranks.',
   },
   {
     tag: '0x05',
     name: 'Transact',
     summary:
-      '192 B BN254 Groth16 2-in/3-out spend across the global 4^20 MASP proving against GlobalRootHistory. Pause-immune full exits (output_mask == 0, read-only roots, zero global write-lock contention across Solana’s 100M CU blocks) take 115,691–121,091 CU (165k budget); SPL / WSOL unwrap withdrawals take 144,813–217,442 CU (255k budget; Token-2022 + Hook 2in/3out 231,828 CU / 295k budget); private 2-in/3-out transfers with inline GlobalRootHistory write-lock updates take 204,906 CU (235k budget, sustaining ~51–58 private transfers/slot or ~237–270 TPS at ~215ms Alpenglow slots under Solana’s 12M CU/slot per-writable-account ceiling).',
+      '192 B BN254 Groth16 2-in/3-out spend across the global 4^20 MASP proving against GlobalRootHistory. Pause-immune full exits (output_mask == 0, read-only roots, zero global write-lock contention across Solana’s 100M CU blocks) take 115,691–121,091 CU (165k budget); SPL / WSOL unwrap withdrawals take 144,813–217,442 CU (255k budget; Token-2022 + Hook 2in/3out 231,828 CU / 295k budget); private 2-in/3-out transfers with inline GlobalRootHistory write-lock updates take 204,906 CU (235k budget, sustaining ~51–58 private transfers/slot or estimated ~237–270 TPS at ~215ms target Alpenglow slots under Solana’s 12M CU/slot per-writable-account ceiling).',
   },
   {
     tag: '0x06',
@@ -392,10 +392,11 @@ export function ArchitectureExperience() {
               <h2>Nine instructions and the frozen JoinSplit4AryCircuit</h2>
             </div>
             <p>
-              Every instruction settles in one transaction with no multi-tx upload buffers: relays
-              submit Solana Transaction v1 (<code>0x81</code>, 4,096 B), and direct wallet
-              submission uses v0 (1,232 B), where very large swap routes or merge batches need a
-              relay. One frozen <code>vk_id = 0</code> circuit (3.93 MB
+              Every instruction settles in one transaction with no multi-tx upload buffers: Gateways
+              and Transaction v1 direct clients submit Solana Transaction v1 (<code>0x81</code>,
+              4,096 B), while direct browser-wallet submission uses v0 (1,232 B), where very large
+              swap routes or merge batches need a Gateway or a Transaction v1 direct client. One
+              frozen <code>vk_id = 0</code> circuit (3.93 MB
               compressed proving key, 2<sup>15</sup> FFT domain) covers private transfers, public
               exits, atomic WSOL unwrap, and protocol-agnostic DeFi CPIs while scaling monotonically
               across 4 → 8 → 16 append lanes.
@@ -474,7 +475,9 @@ export function ArchitectureExperience() {
                     Private transfers default to uniform padded shape (2 nullifiers,{' '}
                     <code>output_mask = 0b111</code>, randomized append lane, automatic 2-input
                     coin selection, and up to 4 parallel 2 → 1 private <code>Transact</code> merges
-                    per Solana Transaction v1); opt-in <code>omit_nf1 = true</code> economy mode
+                    per Solana Transaction v1 via direct Transaction v1 self-pay or on Gateways with
+                    FVK, free, or offchain batch-private support); opt-in{' '}
+                    <code>omit_nf1 = true</code> economy mode
                     saves 1 permanent <code>NullifierPDA</code> rent while exposing 1-input arity.
                   </li>
                   <li>
@@ -545,9 +548,9 @@ export function ArchitectureExperience() {
                     outputs, and <code>ExecViaEscrow</code>) write-locks the single{' '}
                     <code>GlobalRootHistory</code> PDA (<code>accounts[2]</code>) for instant inline
                     root updates (bounded by Solana’s 12M CU/slot per-writable-account ceiling
-                    inside 100M CU blocks: ~51–58 private transfers/slot or ~237–270 TPS, and
-                    ~160–222 deposits/slot or ~744–1,033 TPS at ~215ms Alpenglow slots). Pools
-                    launch with 4 active lanes and expand
+                    inside 100M CU blocks: ~51–58 private transfers/slot or estimated ~237–270 TPS,
+                    and ~160–222 deposits/slot or estimated ~744–1,033 TPS at ~215ms target
+                    Alpenglow slots). Pools launch with 4 active lanes and expand
                     monotonically to 8 or 16 lanes via <code>InitLane</code> with zero circuit
                     changes and zero migration of existing notes, scaling global tree capacity to
                     4<sup>20</sup> (1.099T notes), isolating per-lane page rollovers (enabling
@@ -575,8 +578,9 @@ export function ArchitectureExperience() {
                 <ul className={styles.dashList}>
                   <li>
                     Using any Gateway is strictly optional: submit directly through your own Solana
-                    RPC, withdraw a small SOL float into a one-time burner wallet (
-                    <code>WITHDRAW_FLAG_UNWRAP_WSOL</code>), or route through any{' '}
+                    RPC, fund a one-time burner wallet (from an external SOL source or a one-time{' '}
+                    <code>WITHDRAW_FLAG_UNWRAP_WSOL</code> withdrawal paid by an already-funded
+                    wallet or Gateway) for subsequent zero-gateway spends, or route through any{' '}
                     <code>audren-gateway/v1</code> operator (clone and self-host from{' '}
                     <code>audren-xyz/gateway</code>) with multi-key fee-payer pools and cold{' '}
                     <code>FEE_OWNER_PUBKEY</code> routing.
@@ -599,7 +603,10 @@ export function ArchitectureExperience() {
                     zero external cranks, while Gateways and direct wallets auto-prepend idempotent{' '}
                     <code>OpenPage</code> instructions funded by <code>LaneRentVault</code>. Rate
                     limits use an ephemeral daily IP-hash salt held strictly in Durable Object RAM
-                    (zero IP-nullifier linkage), and Gateways hold zero spend keys and cannot alter{' '}
+                    (zero IP data in <code>inflight_nullifiers</code>; ambiguous HTTP 202
+                    confirmation timeouts temporarily store <code>(signature, ip_hash)</code> in{' '}
+                    <code>pending_broadcasts</code> until cron cleanup within 5 minutes), and
+                    Gateways hold zero spend keys and cannot alter{' '}
                     <code>ctx_hash</code>-bound outputs or router accounts.
                   </li>
                 </ul>

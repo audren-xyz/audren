@@ -63,7 +63,7 @@ const STEPS = [
     label: 'Transactions',
     focus: 'infra',
     caption:
-      'A finished transaction travels through your RPC, a one-time burner wallet, or an optional Audren Gateway to Solana. A Gateway pays Solana fees and rent so your public wallet stays off-chain.',
+      'A finished transaction is submitted directly via your RPC (paid by your wallet or a pre-funded one-time burner wallet) or through an optional Audren Gateway to Solana. A Gateway pays Solana fees and rent so your public wallet stays off-chain.',
   },
   {
     label: 'Public record',

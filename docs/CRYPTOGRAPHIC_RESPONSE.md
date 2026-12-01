@@ -102,7 +102,7 @@ Because full-exit `Transact` intentionally remains open under `SetPaused(true)`,
 2. **`T+2min`: Deploy an emergency freeze ELF using the pre-warmed offline sBPFv3 toolchain:**
    - **Capacities & rent (empirically verified on Mainnet):**
      - On-chain `ProgramData` (`Gj4hW4KuMTNR9YTPmixRPsNcMNwRvYTXdksxLgoGRiVM`) allocated length: **`295,312 B`** (`0x48190`) — ample headroom for any freeze or upgraded ELF without `solana program extend`.
-     - Current `v1.5.0` ELF headroom: on-chain `ProgramData` (`295,312 B`) comfortably covers the `~175 KB` binary (`solana rent 175000` ≈ `0.89 SOL`; keep `>= 1.5 SOL` on the upgrade authority to cover buffer rent + priority fees comfortably; buffer rent is refunded upon deploy).
+     - Current `v1.5.0` ELF headroom: on-chain `ProgramData` (`295,312 B`) comfortably covers the `175,008 B` binary (`solana rent 175045` ≈ `1.22 SOL` for the `175,008 B` ELF + `37 B` buffer header; keep `>= 1.5 SOL` on the upgrade authority to cover buffer rent + priority fees comfortably; buffer rent is refunded upon deploy).
    - **Pre-warmed local offline build check (non-mutating, verified in `/tmp`):**
      ```bash
      TMP_OUT="$(mktemp -d /tmp/audren-offline-check.XXXXXX)"
@@ -174,7 +174,7 @@ To rotate `SCREENING_SIGNING_PUBKEY_HEX` (`audren-gateway/v1` and `apps/web`) wi
 ### 4.3 `DefiSessionKeypair` & Local Wallet Seed Notes
 
 - **Deterministic DeFi sessions (`deriveDefiSessionKeypair`):** Each session wallet is an on-chain Ed25519 keypair. Under `T3`, sweep all active DeFi positions and native SOL back via zero-dust `Deposit` (`DEPOSIT_FLAG_NATIVE_SOL | DEPOSIT_FLAG_FEE_FROM_AMOUNT`) and avoid reusing exposed session pubkeys.
-- **RFC 8032 wallet-seed derivation:** Standard Solana wallet signatures use Ed25519; `audren/v1/root` HKDF isolation ensures a compromised `DefiSessionKeypair` seed never reveals the master `seed32`, `spendSk`, or `nk`.
+- **RFC 8032 wallet-seed derivation:** Standard Solana wallet signatures use Ed25519; domain-separated HKDF-SHA256 isolation (`audren/v1/defi_session` vs `audren/v1/root`) ensures a compromised `DefiSessionKeypair` seed never reveals the master `seed32`, `spendSk`, or `nk`.
 - **Quantifying live shielded note volume (`LaneTreeState.next_leaf`) via RPC:**
   Each `LaneTreeState` (`AUD1LN01`) stores `next_leaf` as little-endian `u64` at byte offset **`16..24`** (`LN_OFF_NEXT_LEAF = 16`, with spent `nf_count` at **`24..32`**, `LN_OFF_NF_COUNT = 24`). Operators can inspect exact live Pool #0 note counts across all 4 active lanes without any indexer:
   ```bash
@@ -186,7 +186,7 @@ To rotate `SCREENING_SIGNING_PUBKEY_HEX` (`audren-gateway/v1` and `apps/web`) wi
 ## 5. Pre-Approved User Communication Templates
 
 ### T1 — RSA-2048 Advisory (No Protocol Impact)
-> **Audren Security Update (T1 — RSA-2048):** Audren's on-chain Solana protocol uses BN254 Groth16, Poseidon, X25519, and Ed25519 — **zero RSA**. Funds and on-chain proofs are unaffected. As a precaution, we have disabled TLS 1.2 `kRSA` / RSA edge certificates on `audren.xyz`, `relay.audren.xyz`, and `gateway.audren.xyz` (enforcing TLS 1.3 + `X25519MLKEM768` + ECDSA) and recommend self-hosted gateway operators set `JWT_ALLOWED_ALGS="EdDSA,ES256"` or use `AUTH_MODE=apikey`.
+> **Audren Security Update (T1 — RSA-2048):** Audren's on-chain Solana protocol uses BN254 Groth16, Poseidon, X25519, and Ed25519 — **zero RSA**. Funds and on-chain proofs are unaffected. As a precaution, we have disabled TLS 1.2 `kRSA` / RSA edge certificates on `audren.xyz`, `www.audren.xyz`, `relay.audren.xyz`, `gateway.audren.xyz`, and `devnet-relay.audren.xyz` (enforcing TLS 1.3 + `X25519MLKEM768` + ECDSA) and recommend self-hosted gateway operators set `JWT_ALLOWED_ALGS="EdDSA,ES256"` or use `AUTH_MODE=apikey`.
 
 ### T2 — BN254 Soundness Emergency Freeze
 > **URGENT — Audren Pool #0 Emergency Freeze (T2 — BN254):** Following a verified primary-source break affecting BN254 Groth16 soundness, we paused Pool #0 (`SetPaused`) and deployed an emergency freeze upgrade to `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3` to protect all vaulted assets (`3aMtBvVMatfBvoBWQaTxCPwQ2SWyW5ejceVgLFTtk2WF`). Do **not** deposit into Pool #0. All vault balances and Merkle state at the freeze slot are preserved intact; verified recovery instructions will be published at `https://audren.xyz` and `https://github.com/audren-xyz/audren`.

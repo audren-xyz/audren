@@ -70,7 +70,7 @@ gradle -p packages/kotlin test --rerun-tasks      # JDK 21 + Gradle 9.7.1 (no wr
   ./scripts/build-mobile-sdks.sh bindings   # Regenerates Swift & Kotlin bindings + re-applies <REDACTED> overrides
   python3 idl/verify-idl.py
   ```
-- **WASM prover (`crates/audren-circuits`):** Follow the exact `--remap-path-prefix` deterministic rebuild and 6-file hash/cache-buster checklist in [`AGENTS.md`](AGENTS.md#5-deterministic-wasm-prover-rebuild--6-file-pin-checklist).
+- **WASM prover (`crates/audren-circuits`):** Follow the exact `--remap-path-prefix` deterministic rebuild and hash/cache-buster pin checklist in [`AGENTS.md`](AGENTS.md#5-deterministic-wasm-prover-rebuild--pin-checklist).
 - **On-chain program (`program/`, `tests/mock-router/`, `tests/mock-hook/`):** Build deterministic sBPFv3 ELFs and run both LiteSVM suites (with `packages/sdk` already built above):
   ```bash
   python3 scripts/build-sbf.py --manifest-path program/Cargo.toml --sbf-out-dir target/deploy

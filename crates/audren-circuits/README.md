@@ -31,7 +31,7 @@ cp target/wasm32-unknown-unknown/release/audren_circuits.wasm apps/web/public/wa
 sha256sum packages/sdk/wasm/audren_circuits.wasm
 ```
 
-Whenever the compiled WASM digest changes, update `CANONICAL_WASM_BYTES`, `CANONICAL_WASM_SHA256`, and `?v=<first-8-hex>` across all 6 pin sites (`packages/sdk/src/constants.ts`, `apps/web/public/wasm/prover-worker.js`, `apps/web/lib/prover-worker-client.ts`, `apps/web/lib/audren-prover.ts`, `apps/web/scripts/e2e-full-audit.ts`, `apps/web/scripts/e2e-web-ui.ts`), rebuild `packages/sdk`, and run `python3 idl/verify-idl.py`.
+Whenever the compiled WASM digest changes, update `CANONICAL_WASM_BYTES`, `CANONICAL_WASM_SHA256`, and the WASM `?v=<wasm-sha256-8>` query pins across the 5 WASM pin sites (`packages/sdk/src/constants.ts`, `apps/web/public/wasm/prover-worker.js`, `apps/web/lib/audren-prover.ts`, `apps/web/scripts/e2e-full-audit.ts`, `apps/web/scripts/e2e-web-ui.ts`) plus `apps/web/public/llms-full.txt`, then recompute the first 8 hex chars of `SHA-256(apps/web/public/wasm/prover-worker.js)` and update `PROVER_WORKER_URL` `?v=` in `apps/web/lib/prover-worker-client.ts`, rebuild `packages/sdk`, and run `python3 idl/verify-idl.py`.
 
 ## Verification
 

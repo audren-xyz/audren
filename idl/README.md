@@ -11,7 +11,7 @@ Complete, machine-verified Interface Definition Languages (IDLs), canonical on-c
 | [`security.json`](./security.json) | **Solana Program Metadata (`security`)** | `audren` (`program/`) | `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3` |
 | [`audren-mock-router.codama.json`](./audren-mock-router.codama.json) | **Codama v1.8.0** | `audren-mock-router` (`tests/mock-router/`) | Test-only (ephemeral LiteSVM ID) |
 
-Running `python3 idl/generate-idl.py` deterministically updates all of the following from `crates/audren-core/src/{lib.rs,instruction.rs,layout.rs}` and `program/Cargo.toml`:
+Running `python3 idl/generate-idl.py` deterministically updates all of the following from `crates/audren-core/src/{lib.rs,instruction.rs,layout.rs}`, `program/Cargo.toml`, and `tests/mock-router/Cargo.toml`:
 - `idl/audren.codama.json`, `idl/audren.anchor.json`, `idl/audren-mock-router.codama.json`
 - `packages/sdk/idl/audren.codama.json`, `packages/sdk/idl/audren.anchor.json`
 - `packages/sdk/src/idl.ts` (`AUDREN_CODAMA_IDL`, `AUDREN_ANCHOR_IDL` — never edit by hand)
@@ -36,7 +36,7 @@ python3 idl/verify-idl.py
 3. Unified release version alignment across all 12 Rust, TypeScript, and Kotlin manifests + `idl/security.json` + embedded `.security.txt` in `program/src/lib.rs` and `tests/mock-router/src/lib.rs`.
 4. Verifiable build toolchain pins (`rust-toolchain.toml`, `scripts/build-sbf.py`, `scripts/upgrade-program.sh`, `program/Cargo.toml`, `tests/mock-{router,hook}/Cargo.toml`, `.github/workflows/ci.yml`).
 5. Cross-layer wire constant, `JUPITER_CPI_EXCLUDED_DEXES` (4 layers), `DEFAULT_RELAY_URL`, and thin-wrapper byte-ceiling checks (`apps/web/lib/audren-prover.ts < 2,500 B`, `apps/web/lib/audren-crypto.ts < 3,000 B`).
-6. Byte-identical WASM prover & ceremony ProvingKey parity across Rust, SDK, Web, `ceremony/transcript.json`, `program/src/vk_generated.rs`, and all 6 WASM/worker `?v=<8-hex>` cache-buster pins.
+6. Byte-identical WASM prover & ceremony ProvingKey parity across Rust, SDK, Web, `ceremony/transcript.json`, `program/src/vk_generated.rs`, and all 7 WASM/PK/worker `?v=<8-hex>` cache-buster pins (across 5 files).
 7. `apps/web/lib/protocol.ts` & `docs/DEPLOYMENTS.md` register parity, Apache-2.0 license & `og-image.png` brand parity, relative markdown link resolution, forbidden/stale token scanning, clean public `wrangler.jsonc` hygiene, `spec/test-vectors.json`, `apps/web/public/llms.txt` / `llms-full.txt` source parity, and all 64 UniFFI Swift/Kotlin export + `<REDACTED>` redaction checks.
 
 ## On-Chain Solana Program Metadata (`ProgM6JCCvbYkfKqJYHePx4xxSUSqJp7rh8Lyv7nk7S`)

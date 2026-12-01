@@ -21,7 +21,7 @@ python3 scripts/build-sbf.py --manifest-path tests/mock-hook/Cargo.toml --sbf-ou
 # Audit an existing ELF64 sBPFv3 binary
 python3 scripts/build-sbf.py --check-elf target/deploy/audren.so
 
-# Other flags: --offline, --jobs <N>, --version, --check
+# Other flags: --offline, --jobs <N>, --version, --check <ELF>
 ```
 
 ---
@@ -30,7 +30,7 @@ python3 scripts/build-sbf.py --check-elf target/deploy/audren.so
 
 Single authoritative entrypoint for building verifiable Mainnet binaries, upgrading Devnet/Mainnet, running idempotent `[1c]` Pool #0 `InitRootHistory`, syncing on-chain Solana Program Metadata (`idl` + `security`), submitting & polling OtterSec Verified Builds (`verify.osec.io`), cutting immutable `v<version>` GitHub Releases, and auditing live clusters.
 
-- **Hard prerequisite:** `packages/sdk/dist/` must be built first (`pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk build`) because `upgrade-program.sh` runs a preflight check on `@audren-xyz/sdk` + `@noble/curves` before deploying.
+- **Prerequisite for `devnet`/`mainnet` (unless `SKIP_INIT_ROOT_HISTORY=1`):** `packages/sdk/dist/` must be built first (`pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk build`) because `upgrade-program.sh` runs a preflight check on `@audren-xyz/sdk` + `@noble/curves` before executing step `[1c]` `InitRootHistory`.
 - **Credentials:** Sources gitignored `.credentials/operator.env` automatically if present. Never prints secrets.
 
 ### Subcommands (All 9)
@@ -39,15 +39,15 @@ Single authoritative entrypoint for building verifiable Mainnet binaries, upgrad
 |---|---|
 | `build-verifiable` | Runs digest-pinned `solanafoundation/solana-verifiable-build` Docker container (`Agave 4.3.0`, `v1.57`, `sBPFv3`) -> writes `program/target/deploy/audren.so` and stamps `audren.verifiable.json` with `head_commit`, `elf_sha256`, `program_tree`, `core_tree`, `version`, `worktree_clean` |
 | `devnet` | Runs `idl/verify-idl.py`, deploys `audren.so` to Devnet, runs `[1c]` `InitRootHistory` on Pool #0, publishes & round-trip verifies on-chain `security` & `idl` Program Metadata |
-| `mainnet [--commit <sha>]` | Requires clean, pushed commit + matching `audren.verifiable.json`; two-step RPC buffer deploy -> `[1c]` `InitRootHistory` -> Program Metadata (`security` + `idl`) -> OtterSec Verify PDA + `verify.osec.io` remote poll -> annotated immutable `v<version>` tag + GitHub Release |
+| `mainnet [--commit <sha>]` | Requires clean, pushed commit + green GitHub Actions `CI` (`require_commit_ci_green`, overridable via `ALLOW_UNVERIFIED_CI=1`) + matching `audren.verifiable.json`; two-step RPC buffer deploy -> `[1c]` `InitRootHistory` -> Program Metadata (`security` + `idl`) -> OtterSec Verify PDA + `verify.osec.io` remote poll -> annotated immutable `v<version>` tag + GitHub Release |
 | `metadata <devnet\|mainnet>` | Publishes & round-trip verifies both `security` and `idl` Program Metadata accounts |
 | `idl <devnet\|mainnet>` | Publishes & round-trip verifies `idl` (`5QoLwK1C3NpUXjsHEV14RsQE65MaaiT9WxGvoTyxBPsn`) only |
 | `security <devnet\|mainnet>` | Publishes & round-trip verifies `security` (`GU7K3e7p8zUHoKQuQ1fidi9atxQc3UN1e3Q1Xomzs2Lj`) only |
 | `verify <mainnet\|devnet> [--commit <sha>]` | Updates Otter Verify PDA (`FUQpuou8R4iDA5iMVTZiCB6X8uMdWdhSXxgo85Viv4Qt`) and polls `verify.osec.io` |
-| `release [--commit <sha>]` | Cuts annotated `v<version>` tag and publishes GitHub Release with `audren.so`, `.sha256`, `audren_joinsplit.pk`, `transcript.json`, IDLs, and `security.json` |
+| `release [--commit <sha>]` | Requires green GitHub Actions `CI` (`require_commit_ci_green`); cuts annotated `v<version>` tag and publishes GitHub Release with `audren.so`, `.sha256`, `audren_joinsplit.pk`, `transcript.json`, IDLs, and `security.json` |
 | `check <devnet\|mainnet>` | Read-only audit: checks deployed executable hash, on-chain `idl` & `security` Program Metadata parity, OtterSec `is_verified: true`, `apps/web/lib/protocol.ts` / `docs/DEPLOYMENTS.md` parity, and (on Mainnet) GitHub Release `v<version>` 7-asset & `audren.so.sha256` parity + org/repo metadata |
 
-### Environment Variables (All 14)
+### Environment Variables (All 15)
 
 | Variable | Default / Purpose |
 |---|---|
@@ -61,7 +61,8 @@ Single authoritative entrypoint for building verifiable Mainnet binaries, upgrad
 | `SOLANA_DEPLOY_TWO_STEP` | Force two-step `write-buffer --use-rpc` + `deploy --buffer --use-rpc` (enabled by default on Mainnet) |
 | `SKIP_INIT_ROOT_HISTORY` | Set `1` to skip step `[1c]` idempotent Pool #0 `InitRootHistory` |
 | `ALLOW_UNVERIFIED_DEPLOY` | Set `1` to bypass clean-pushed Docker verification guard (Devnet/emergency only; never for Mainnet releases) |
-| `AUDREN_SUBMIT_REMOTE` | Controls automatic submission to `verify.osec.io` during `verify` / `mainnet` |
+| `ALLOW_UNVERIFIED_CI` | Set `1` to bypass `require_commit_ci_green` guard on `mainnet` / `release` (default `0`; never for standard releases) |
+| `AUDREN_SUBMIT_REMOTE` | Set `1` to also submit a remote `verify.osec.io` job on `devnet` (always submitted on `mainnet`; default `0`) |
 | `AUDREN_VERIFY_POLL_ATTEMPTS` | Max polling attempts waiting for OtterSec remote attestation |
 | `ALLOW_RELEASE_RETARGET` | Override existing tag guard during `release` (blocked on GitHub by zero-bypass tag ruleset `28192228`) |
 | `ALLOW_CROSS_COMMIT_RELEASE` | Allow cutting release from a commit different from current `HEAD` |

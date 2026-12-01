@@ -95,8 +95,8 @@ const FLOWS: FlowDefinition[] = [
         shortLabel: 'CompactWalletStore scans MemoPages and freezes siblings',
         packetLabel: '+500 USDC Private',
         detail:
-          'Your device scans MemoPage PDAs using ordinary Solana RPC getMultipleAccounts and checks each memo’s 2-byte view tag (one cheap key exchange per memo; about 65,535 of every 65,536 stranger memos are skipped without decryption). It verifies every decrypted note against SubtreePage to block forged memos, freezes 12 intra-subtree siblings on sealed pages, and discards raw pages. Because Deposit updates GlobalRootHistory inline on-chain, the note is spendable immediately upon confirmation (~150ms Alpenglow finality, zero external root-update wait, zero cranks, zero crank fees).',
-        cryptoTag: 'Ordinary Solana RPC · Zero indexer · ~150ms Alpenglow finality',
+          'Your device scans MemoPage PDAs using ordinary Solana RPC getMultipleAccounts and checks each memo’s 2-byte view tag (one cheap key exchange per memo; about 65,535 of every 65,536 stranger memos are skipped without decryption). It verifies every decrypted note against SubtreePage to block forged memos, freezes 12 intra-subtree siblings on sealed pages, and discards raw pages. Because Deposit updates GlobalRootHistory inline on-chain, the note is spendable immediately upon confirmation (target ~150ms under Alpenglow, zero external root-update wait, zero cranks, zero crank fees).',
+        cryptoTag: 'Ordinary Solana RPC · Zero indexer · Instant on confirmation',
       },
     ],
     solscan: [
@@ -144,7 +144,7 @@ const FLOWS: FlowDefinition[] = [
         shortLabel: 'BN254 Groth16 over 20-level 4-ary super_root',
         packetLabel: '192 B Groth16 Proof',
         detail:
-          'Your browser builds a 192-byte BN254 Groth16 proof (17,861 R1CS) locally in a dedicated WASM Web Worker against GlobalRootHistory (preferring the 89-entry stable epoch_ring covering 2,848 active slots / ~9.5–10.5 min estimated at ~200–215 ms slots under saturation, or the 128-entry recent slot_ring covering 64–128 active slots / ~13.8s–27.5s for instant spends, with zero idle wall-clock expiry): “I own 1 or 2 notes anywhere in the global 4^20 Multi-Asset Shielded Pool, and these are their correctly derived, key-separated nullifiers.” Solana then rejects the spend if either nullifier was already recorded.',
+          'Your browser builds a 192-byte BN254 Groth16 proof (17,861 R1CS) locally in a dedicated WASM Web Worker against GlobalRootHistory (preferring the 89-entry stable epoch_ring covering 2,816–2,848 active slots / ~9.4–10.2 min at ~200–215 ms target slots or ~18.8–19.0 min at 400 ms slots under saturation, or the 128-entry recent slot_ring covering 64–128 active slots / ~13.8s–27.5s for instant spends, with zero idle wall-clock expiry): “I own 1 or 2 notes anywhere in the global 4^20 Multi-Asset Shielded Pool, and these are their correctly derived, key-separated nullifiers.” Solana then rejects the spend if either nullifier was already recorded.',
         cryptoTag: 'Tag 5 Transact · 17,861 R1CS · Key-separated nk nullifiers',
       },
       {
@@ -162,7 +162,7 @@ const FLOWS: FlowDefinition[] = [
         shortLabel: '1 Solana v1 tx · Sponsored or private cm2 fee note',
         packetLabel: 'Relayed Solana v1 Tx',
         detail:
-          'Your browser sends the finished proof to relay.audren.xyz (or any self-hosted Audren Gateway). Operators choose their own fee model: sponsored onboarding, off-chain API subscription, or a private cm2 fee note checked with a read-only viewing key (learning only the fee token and amount, never the transfer amount sent to Bob). Any Gateway sees your IP; you can also bypass Gateways entirely via Direct Self-Pay or a one-time burner wallet. Your public wallet never signs.',
+          'Your browser sends the finished proof to relay.audren.xyz (or any self-hosted Audren Gateway). Operators choose their own fee model: sponsored onboarding, off-chain API subscription, or a private cm2 fee note checked with a read-only viewing key (learning only the fee token and amount, never the transfer amount sent to Bob). Any Gateway sees your IP; you can also bypass Gateways via Direct Self-Pay or a funded one-time burner wallet (funded externally or via a one-time funding tx). Your public wallet never signs.',
         cryptoTag: 'Solana Tx v1 (0x81) · ~205k CU (235k budget) · Zero user wallet signers',
       },
       {
@@ -171,7 +171,7 @@ const FLOWS: FlowDefinition[] = [
         shortLabel: 'Bob gets 500 USDC · You keep hidden change',
         packetLabel: 'Bob +500 · Your Change',
         detail:
-          'Solana verifies the 192 B Groth16 proof via native alt_bn128 pairing syscalls, locks NullifierPDA(s) and appends 16 B prefixes to NullifierPage, updates GlobalRootHistory inline (~150ms Alpenglow finality), and writes the new commitments and 106 B SoA memos to your chosen append lane (auto-prepending idempotent OpenPage when needed).',
+          'Solana verifies the 192 B Groth16 proof via native alt_bn128 pairing syscalls, locks NullifierPDA(s) and appends 16 B prefixes to NullifierPage, updates GlobalRootHistory inline (spendable immediately upon confirmation, target ~150ms under Alpenglow), and writes the new commitments and 106 B SoA memos to your chosen append lane (auto-prepending idempotent OpenPage when needed).',
         cryptoTag: 'alt_bn128 syscall verified · Inline root update · Auto-OpenPage',
       },
     ],
