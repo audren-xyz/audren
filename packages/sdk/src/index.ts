@@ -1,4 +1,5 @@
 export * from './constants.js';
+export * from './errors.js';
 export * from './poseidon.js';
 export * from './crypto.js';
 export * from './pda.js';

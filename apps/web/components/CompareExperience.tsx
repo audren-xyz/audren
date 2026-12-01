@@ -8,7 +8,7 @@ import { SiteFooter } from '@/components/SiteFooter'
 import styles from '@/components/SubpageShell.module.css'
 import m from '@/components/motion/motion.module.css'
 
-type ModeId = 'transfer' | 'entry-exit' | 'swap'
+type ModeId = 'transfer' | 'holdings' | 'entry-exit' | 'swap'
 
 interface ComparisonRow {
   method: string
@@ -56,12 +56,53 @@ const MODE_META: Record<
       },
       {
         method: 'Audren',
-        sub: 'Transact Private Transfer (Tag 5)',
+        sub: 'Private Transfer inside the shared pool',
         highlight: true,
         senderRecipient: { text: 'Spent note hidden among all pool notes · one-time stealth owner (sender hidden when relayed)', state: 'hidden' },
-        token: { text: 'Hidden inside Poseidon5 commitment', state: 'hidden' },
-        amount: { text: 'Hidden inside Poseidon5 commitment', state: 'hidden' },
+        token: { text: 'Hidden inside commitment', state: 'hidden' },
+        amount: { text: 'Hidden inside commitment', state: 'hidden' },
         assets: 'SOL, classic SPL, transferable Token-2022',
+      },
+    ],
+  },
+  holdings: {
+    label: 'Prove holdings & receipts',
+    headline: 'Proving you hold an asset or minimum balance (≥ X) without doxxing your wallet',
+    note: 'Mode 3 live zero-knowledge proofs of holdings let you prove hidden-asset ownership (≥ 1 unit) or a minimum balance (such as ≥ 20 SOL or ≥ 10,000 USDC) off-chain with zero Solana transaction fees and zero spending risk: verified in pure JS (~30 ms, no WASM) plus 1 Solana RPC check confirming the backing notes are still unspent. Privacy caveat: checking live unspentness shares the backing note spend marks (nullifiers) with the verifier, so rotating the note via a private self-transfer later isolates future spends.',
+    col5Header: 'Verification & capabilities',
+    rows: [
+      {
+        method: 'Ordinary Solana',
+        sub: 'Sign-in with Solana / public wallet lookup',
+        senderRecipient: { text: 'Full wallet address & history exposed', state: 'public' },
+        token: { text: 'All portfolio tokens exposed', state: 'public' },
+        amount: { text: 'Exact balance exposed', state: 'public' },
+        assets: 'Public RPC balance check; exposes entire net worth & tx history',
+      },
+      {
+        method: 'Confidential Balances',
+        sub: 'Native Token-2022 extension',
+        senderRecipient: { text: 'Public wallet exposed', state: 'public' },
+        token: { text: 'Public mint', state: 'public' },
+        amount: { text: 'Encrypted (issuer auditor key decrypts exact amount)', state: 'partial' },
+        assets: 'No built-in user-driven ≥ X threshold proof for third-party apps or SOL/SPL',
+      },
+      {
+        method: 'Helius Privacy Rings',
+        sub: 'Helius (third-party protocol)',
+        senderRecipient: { text: 'Public in default ring', state: 'partial' },
+        token: { text: 'Requires custom app circuit', state: 'partial' },
+        amount: { text: 'Requires custom app circuit', state: 'partial' },
+        assets: 'No standardized off-chain threshold proof header across SOL/SPL/Token-2022',
+      },
+      {
+        method: 'Audren',
+        sub: 'Mode 3 Live ZK Holdings Proof + Mode 1 Receipts + Mode 2 Viewing Key',
+        highlight: true,
+        senderRecipient: { text: 'Wallet, deposit source & other tokens stay hidden (spend marks shared with verifier)', state: 'partial' },
+        token: { text: 'Only the 1 proven token shown', state: 'partial' },
+        amount: { text: 'Exact balance hidden (only ≥ 1 or ≥ X proven)', state: 'hidden' },
+        assets: 'Zero Solana tx fees · ~30 ms pure-JS verify + 1 RPC check · browsers, servers & Gateways',
       },
     ],
   },
@@ -406,7 +447,11 @@ export function CompareExperience() {
               onClick={() => setObserver((o) => !o)}
             >
               {observer ? <EyeOff size={14} aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />}
-              {observer ? 'Back to field details' : 'See it as a chain observer'}
+              {observer
+                ? 'Back to field details'
+                : mode === 'holdings'
+                  ? 'See it as a verifier'
+                  : 'See it as a chain observer'}
             </button>
             <span className={styles.observerLegend} aria-hidden="true">
               <i data-kind="solid" /> hidden
@@ -419,7 +464,7 @@ export function CompareExperience() {
               <thead>
                 <tr>
                   <th>Model</th>
-                  <th>Sender / recipient</th>
+                  <th>{mode === 'holdings' ? 'Wallet / holder' : 'Sender / recipient'}</th>
                   <th>Token</th>
                   <th>Amount</th>
                   <th>{active.col5Header}</th>

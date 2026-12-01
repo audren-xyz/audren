@@ -126,11 +126,11 @@ const SITE_JSON_LD = JSON.stringify({
 export const metadata: Metadata = {
   metadataBase: new URL('https://audren.xyz'),
   title: {
-    default: 'Audren · Solana Privacy Protocol for Payments & Shielded DeFi',
+    default: 'Audren · Private Payments, DeFi & Balance Proofs on Solana',
     template: '%s · Audren',
   },
   description:
-    'Open-source Apache-2.0 Solana Multi-Asset Shielded Pool for SOL, SPL, and Token-2022. Local Groth16 proofs, zero indexers, atomic DeFi swaps, and 4 SDKs.',
+    'Send SOL, USDC, and Solana tokens privately, use live Solana DeFi without exposing your wallet, and prove what you hold (>= X SOL or hidden assets) without revealing your exact balance.',
   keywords: [
     'Solana privacy protocol',
     'Solana shielded pool',
@@ -166,9 +166,9 @@ export const metadata: Metadata = {
   },
   alternates: pageAlternates('https://audren.xyz/'),
   openGraph: {
-    title: 'Audren · Solana Privacy Protocol for Payments & Shielded DeFi',
+    title: 'Audren · Private Payments, DeFi & Balance Proofs on Solana',
     description:
-      'Apache-2.0 Multi-Asset Shielded Pool on Solana for SOL, SPL, and Token-2022. Local Groth16 proofs, ordinary RPC sync, atomic DeFi swaps, and 4 SDKs.',
+      'Send SOL, USDC, and Solana tokens privately, swap and earn yield on live Solana DeFi, and prove holdings (>= X or hidden asset) without exposing your wallet.',
     url: 'https://audren.xyz/',
     siteName: 'Audren',
     type: 'website',
@@ -177,15 +177,15 @@ export const metadata: Metadata = {
         url: '/og-image.png',
         width: 1280,
         height: 640,
-        alt: 'Audren: Permissionless private payments and shielded DeFi on Solana in one shared pool.',
+        alt: 'Audren: Private payments, shielded DeFi, and zero-knowledge proofs of holdings on Solana.',
       },
     ],
   },
   twitter: {
     card: 'summary_large_image',
-    title: 'Audren · Solana Privacy Protocol for Payments & Shielded DeFi',
+    title: 'Audren · Private Payments, DeFi & Balance Proofs on Solana',
     description:
-      'Apache-2.0 Multi-Asset Shielded Pool on Solana. Local Groth16 proofs, zero indexers, 5-aggregator shielded swaps, optional Gateways, and 4 SDKs.',
+      'Private payments, live Solana DeFi, and zero-knowledge balance proofs (>= X SOL/USDC or hidden assets) with your existing Solana tokens.',
     images: ['/og-image.png'],
   },
 }

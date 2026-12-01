@@ -10,7 +10,7 @@ import styles from '@/components/SubpageShell.module.css'
 
 export function FaqExperience() {
   const [cat, setCat] = useState<CategoryId>('all')
-  const [openIds, setOpenIds] = useState<Set<string>>(() => new Set(['boundaries', 'tvl', 'pause-mpc']))
+  const [openIds, setOpenIds] = useState<Set<string>>(() => new Set(['boundaries', 'holdings-proof', 'pause-mpc']))
 
   const visible = cat === 'all' ? FAQS : FAQS.filter((f) => f.category === cat)
   const allOpen = visible.every((f) => openIds.has(f.id))
@@ -48,20 +48,20 @@ export function FaqExperience() {
 
           <div className={styles.heroMetaStrip}>
             <div className={styles.heroMetaCell}>
-              <span className={styles.heroMetaLabel}>Anonymity set</span>
-              <span className={styles.heroMetaValue}>Real pool notes, not 4²⁰ capacity or TVL</span>
+              <span className={styles.heroMetaLabel}>Real privacy set</span>
+              <span className={styles.heroMetaValue}>Grows with independent pool activity, not raw TVL</span>
             </div>
             <div className={styles.heroMetaCell}>
-              <span className={styles.heroMetaLabel}>Zero indexer</span>
-              <span className={styles.heroMetaValue}>Ordinary Solana RPC (~1.28 MB kept at 10M notes)</span>
+              <span className={styles.heroMetaLabel}>Self-custodial</span>
+              <span className={styles.heroMetaValue}>Spending keys never leave your browser or device</span>
             </div>
             <div className={styles.heroMetaCell}>
-              <span className={styles.heroMetaLabel}>Zero-crank &amp; instant</span>
-              <span className={styles.heroMetaValue}>Inline GlobalRootHistory (target ~150ms Alpenglow) and auto-OpenPage</span>
+              <span className={styles.heroMetaLabel}>Wallets &amp; sync</span>
+              <span className={styles.heroMetaValue}>Phantom, Solflare, Backpack · direct Solana RPC</span>
             </div>
             <div className={styles.heroMetaCell}>
-              <span className={styles.heroMetaLabel}>Ceremony &amp; audit</span>
-              <span className={styles.heroMetaValue}>Apache-2.0, Audren-only Phase 2 so far, pre-audit</span>
+              <span className={styles.heroMetaLabel}>Status</span>
+              <span className={styles.heroMetaValue}>Apache-2.0 open source · pre-audit release</span>
             </div>
           </div>
         </section>

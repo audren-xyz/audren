@@ -97,23 +97,23 @@ export default function HowItWorksPage() {
             <div className={styles.heroMetaCell}>
               <span className={styles.heroMetaLabel}>Receiving address</span>
               <span className={styles.heroMetaValue}>
-                BIP-350 Bech32m <code>aud1…</code> → 1-time stealth owners
+                One reusable <code>aud1…</code> address → private stealth payments
               </span>
             </div>
             <div className={styles.heroMetaCell}>
-              <span className={styles.heroMetaLabel}>Spend proof</span>
+              <span className={styles.heroMetaLabel}>Local proofs</span>
               <span className={styles.heroMetaValue}>
-                192 B BN254 Groth16 · 4<sup>20</sup> Global MASP
+                Built on your device in seconds; keys never leave
               </span>
             </div>
             <div className={styles.heroMetaCell}>
-              <span className={styles.heroMetaLabel}>Wallet discovery</span>
-              <span className={styles.heroMetaValue}>Ordinary Solana RPC · Zero indexer</span>
+              <span className={styles.heroMetaLabel}>Wallet sync</span>
+              <span className={styles.heroMetaValue}>Direct Solana RPC · Zero mandatory indexer</span>
             </div>
             <div className={styles.heroMetaCell}>
               <span className={styles.heroMetaLabel}>Public boundaries</span>
               <span className={styles.heroMetaValue}>
-                Deposits, DEX legs, withdrawals &amp; fee payer
+                Deposits, external DeFi legs, withdrawals &amp; fee payer
               </span>
             </div>
           </div>

@@ -1,7 +1,8 @@
 'use client'
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
+import { useSearchParams } from 'next/navigation'
 import {
   AlertCircle,
   ArrowLeft,
@@ -93,6 +94,7 @@ interface DevnetPoolSnapshot {
   rootsPda?: string
   relayerAvailable?: boolean
   relayerAddress?: string | null
+  faucetLamports?: number | null
   lanes?: Array<{ laneId: number; nextLeaf: string; nfCount: string } | null>
   rootHistory?: {
     slotCursor: number
@@ -175,7 +177,7 @@ function createDevnetBatchFetcher(
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ cluster: 'devnet', addresses: chunk, commitment }),
       })
-      const json = (await res.json()) as { accounts?: Array<string | null>; error?: string }
+      const json = (await res.json().catch(() => ({}))) as { accounts?: Array<string | null>; error?: string }
       if (!res.ok || !json.accounts) {
         throw new Error(json.error ?? `Devnet RPC batch fetch HTTP ${res.status}`)
       }
@@ -188,10 +190,34 @@ function createDevnetBatchFetcher(
   }
 }
 
+function DemoUrlSync({
+  onSync,
+}: {
+  onSync: (params: {
+    mode: string | null
+    cluster: string | null
+    sample: string | null
+  }) => void
+}) {
+  const searchParams = useSearchParams()
+  const urlMode = searchParams.get('mode')
+  const urlCluster = searchParams.get('cluster')
+  const urlSample = searchParams.get('sample')
+
+  useEffect(() => {
+    onSync({ mode: urlMode, cluster: urlCluster, sample: urlSample })
+  }, [urlMode, urlCluster, urlSample, onSync])
+
+  return null
+}
+
 export function DevnetDemoExperience() {
   const [mode, setMode] = useState<DemoMode>('wallet')
   const [verifyCluster, setVerifyCluster] = useState<'mainnet' | 'devnet'>('mainnet')
   const [verifyPreload, setVerifyPreload] = useState<string>('')
+  const [verifyPreloadNonce, setVerifyPreloadNonce] = useState<number>(0)
+  const [verifyPreloadIsOffline, setVerifyPreloadIsOffline] = useState<boolean>(false)
+  const [verifySampleId, setVerifySampleId] = useState<string | null>(null)
   const [keys, setKeys] = useState<AudrenKeys | null>(null)
   const [strangerView, setStrangerView] = useState(false)
   const [selectedAmount, setSelectedAmount] = useState<bigint>(PRESET_AMOUNTS[0].lamports)
@@ -213,6 +239,8 @@ export function DevnetDemoExperience() {
   const [fundingDevnet, setFundingDevnet] = useState(false)
   const [devnetRelayerAvailable, setDevnetRelayerAvailable] = useState(false)
   const [devnetRelayerAddress, setDevnetRelayerAddress] = useState<string | null>(null)
+  const [devnetPoolLoaded, setDevnetPoolLoaded] = useState(false)
+  const [devnetFaucetEmpty, setDevnetFaucetEmpty] = useState(false)
   const [devnetRootHistoryMigrating, setDevnetRootHistoryMigrating] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
@@ -257,6 +285,11 @@ export function DevnetDemoExperience() {
       ) {
         return
       }
+      if (next !== 'verify') {
+        setVerifyPreload('')
+        setVerifySampleId(null)
+        setVerifyPreloadIsOffline(false)
+      }
       setMode(next)
       if (next === 'sandbox' && !keys) {
         initSandboxKeys()
@@ -265,31 +298,39 @@ export function DevnetDemoExperience() {
     [mode, keys, initSandboxKeys],
   )
 
-  useEffect(() => {
-    if (typeof window === 'undefined') return
-    let active = true
-    const params = new URLSearchParams(window.location.search)
-    const q = params.get('mode')
-    const cl = params.get('cluster')
-    if (q === 'verify') {
-      void Promise.resolve().then(() => {
-        if (!active) return
-        if (cl === 'devnet' || cl === 'mainnet') {
-          setVerifyCluster(cl)
+  const handleUrlSync = useCallback(
+    ({
+      mode: urlModeParam,
+      cluster: urlClusterParam,
+      sample: urlSampleParam,
+    }: {
+      mode: string | null
+      cluster: string | null
+      sample: string | null
+    }) => {
+      if (urlModeParam === 'verify') {
+        if (urlClusterParam === 'devnet' || urlClusterParam === 'mainnet') {
+          setVerifyCluster(urlClusterParam)
+        }
+        if (urlSampleParam) {
+          setVerifyPreload('')
+          setVerifyPreloadIsOffline(true)
+          setVerifySampleId(urlSampleParam)
         }
         setMode('verify')
-      })
-    } else if (q === 'sandbox') {
-      void Promise.resolve().then(() => {
-        if (!active) return
+      } else if (urlModeParam === 'sandbox') {
+        setVerifyPreload('')
+        setVerifySampleId(null)
         setMode('sandbox')
         setKeys((prev) => prev ?? deriveKeysFromSeed(crypto.getRandomValues(new Uint8Array(32))))
-      })
-    }
-    return () => {
-      active = false
-    }
-  }, [])
+      } else {
+        setVerifyPreload('')
+        setVerifySampleId(null)
+        setMode('wallet')
+      }
+    },
+    [],
+  )
 
   useEffect(() => {
     if (mode !== 'sandbox') return
@@ -301,6 +342,10 @@ export function DevnetDemoExperience() {
         if (!active) return
         setDevnetRelayerAvailable(Boolean(d?.relayerAvailable))
         setDevnetRelayerAddress(d?.relayerAddress ?? null)
+        setDevnetFaucetEmpty(
+          typeof d?.faucetLamports === 'number' && d.faucetLamports < 6_000_000,
+        )
+        setDevnetPoolLoaded(true)
         setDevnetRootHistoryMigrating(Boolean(d?.initialized && !d?.rootHistory))
       })
       .catch(() => {
@@ -308,6 +353,7 @@ export function DevnetDemoExperience() {
         setDevnetRelayerAvailable(false)
         setDevnetRelayerAddress(null)
         setDevnetRootHistoryMigrating(false)
+        setDevnetPoolLoaded(true)
       })
     return () => {
       active = false
@@ -465,7 +511,7 @@ export function DevnetDemoExperience() {
           poolId: 0,
         }),
       })
-      const j = (await res.json()) as {
+      const j = (await res.json().catch(() => ({}))) as {
         signature?: string
         laneId?: number
         leafIndex?: string
@@ -479,7 +525,10 @@ export function DevnetDemoExperience() {
         if (j.error?.includes('GlobalRootHistory')) {
           setDevnetRootHistoryMigrating(true)
         }
-        throw new Error(j.error ?? `Devnet deposit HTTP ${res.status}`)
+        const sigNote = j.signature ? ` (tx ${shortHash(j.signature, 10, 8)} landed on Devnet)` : ''
+        throw new Error(
+          `${j.error ?? `Devnet faucet deposit failed (HTTP ${res.status})`}${sigNote}. You can also try the Offline Sandbox button while Devnet catches up.`,
+        )
       }
 
       const memo = fromBase64(j.memoB64)
@@ -735,7 +784,7 @@ export function DevnetDemoExperience() {
             }),
           }),
         })
-        const subJson = (await subRes.json()) as {
+        const subJson = (await subRes.json().catch(() => ({}))) as {
           signature?: string
           wireBytes?: number
           error?: string
@@ -749,6 +798,10 @@ export function DevnetDemoExperience() {
       }
 
       if (sandboxEpochRef.current !== startEpoch) return
+      if (transactDevnetSig) {
+        // Clear any pre-spend "Live unspent" badge so Step 4 prompts a fresh post-spend re-verify
+        setSandboxMode3Verdict(null)
+      }
       setProofArtifact({
         elapsedMs,
         proofHex: toHex(result.proof192),
@@ -1058,6 +1111,9 @@ export function DevnetDemoExperience() {
 
   return (
     <div className="page-shell demo-page">
+      <Suspense fallback={null}>
+        <DemoUrlSync onSync={handleUrlSync} />
+      </Suspense>
       <SiteHeader current="demo" />
 
       <main className="container">
@@ -1067,17 +1123,19 @@ export function DevnetDemoExperience() {
           </Link>
           <div className="demo-meta-tags mono">
             <span>Audren {AUDREN.deployedReleaseTag}</span>
-            <span>BN254 Groth16 · 192 B proof</span>
-            <span>4-ary Depth-20 MASP</span>
+            <span>Private transfers &amp; DeFi</span>
+            <span>Private balance proofs</span>
           </div>
         </div>
 
         <header className="demo-header">
           <div className="demo-header-row">
             <div className="demo-header-copy">
-              <h1>Audren Wallet &amp; Sandbox</h1>
+              <h1>Audren Wallet &amp; Playground</h1>
               <p>
-                Shield SOL, SPL, and Token-2022, run private sends, 5-aggregator swaps, Kamino DeFi, and Mode 3 ZK holdings proofs on Mainnet, test the no-wallet Devnet Sandbox, or verify any Mode 3 holdings proof live.
+                Connect Phantom, Solflare, or Backpack for private SOL/token transfers, swaps, and
+                yield, or try the free Devnet sandbox and real sample balance proofs with no wallet
+                needed.
               </p>
             </div>
 
@@ -1089,7 +1147,7 @@ export function DevnetDemoExperience() {
                 className={`lv-cluster-btn ${mode === 'wallet' ? 'is-active' : ''}`}
                 onClick={() => selectMode('wallet')}
               >
-                <Wallet size={14} /> Connect wallet (Mainnet / Devnet)
+                <Wallet size={14} /> Wallet (Mainnet / Devnet)
               </button>
               <button
                 type="button"
@@ -1098,7 +1156,7 @@ export function DevnetDemoExperience() {
                 className={`lv-cluster-btn ${mode === 'sandbox' ? 'is-active' : ''}`}
                 onClick={() => selectMode('sandbox')}
               >
-                <Cpu size={14} /> Free Devnet sandbox (no wallet)
+                <Cpu size={14} /> Free Devnet sandbox
               </button>
               <button
                 type="button"
@@ -1107,14 +1165,17 @@ export function DevnetDemoExperience() {
                 className={`lv-cluster-btn ${mode === 'verify' ? 'is-active' : ''}`}
                 onClick={() => selectMode('verify')}
               >
-                <ShieldCheck size={14} /> Verify holdings proof
+                <ShieldCheck size={14} /> Verify &amp; try sample proofs
               </button>
             </div>
           </div>
         </header>
 
         {mode === 'wallet' ? (
-          <LiveWalletVault onUnsavedEphemeralChange={handleUnsavedEphemeralChange} />
+          <LiveWalletVault
+            onUnsavedEphemeralChange={handleUnsavedEphemeralChange}
+            onOpenSandbox={() => selectMode('sandbox')}
+          />
         ) : mode === 'verify' ? (
           <div className="lv-shell">
             <Mode3HoldingsPanel
@@ -1122,6 +1183,9 @@ export function DevnetDemoExperience() {
               allowClusterSwitch={true}
               showProver={false}
               initialVerifyInput={verifyPreload}
+              initialVerifyNonce={verifyPreloadNonce}
+              initialVerifyIsOffline={verifyPreloadIsOffline}
+              initialSampleId={verifySampleId}
               onOpenSandbox={() => selectMode('sandbox')}
             />
           </div>
@@ -1130,14 +1194,10 @@ export function DevnetDemoExperience() {
             <div className="lv-topbar">
               <div className="lv-wallet-bar">
                 <span className="lv-wallet-pill mono">
-                  <Lock size={12} /> Web Worker prover
+                  <Lock size={12} /> Proves locally in your browser
                 </span>
-                <span className="lv-wallet-pill mono">
-                  <code>audren_circuits.wasm</code>
-                </span>
-                <span className="lv-wallet-pill mono">
-                  17,861 R1CS · 2^15 FFT · No indexer
-                </span>
+                <span className="lv-wallet-pill mono">No wallet or SOL needed</span>
+                <span className="lv-wallet-pill mono">Keys stay on device</span>
               </div>
               <div className="lv-wallet-bar">
                 <button
@@ -1187,6 +1247,16 @@ export function DevnetDemoExperience() {
               </div>
             )}
 
+            {devnetRelayerAvailable && devnetFaucetEmpty && !devnetRootHistoryMigrating && (
+              <div className="lv-notice-bar is-warn" role="status">
+                <AlertCircle size={15} />
+                <span style={{ flex: 1 }}>
+                  The shared Devnet test SOL faucet is temporarily low on funds. You can still run
+                  every zero-knowledge proof locally using Offline WASM mode right now.
+                </span>
+              </div>
+            )}
+
             {errorMsg && (
               <div className="lv-error-bar">
                 <AlertCircle size={14} />
@@ -1198,7 +1268,7 @@ export function DevnetDemoExperience() {
               <section className={`lv-card lv-private-card ${strangerView ? 'is-stranger' : ''}`}>
                 <div className="lv-card-head">
                   <span className="lv-ledger-kicker is-ok">
-                    {strangerView ? 'On-chain observer view' : 'Step 1 · Ephemeral identity'}
+                    {strangerView ? 'On-chain observer view' : 'Step 1 · Temporary sandbox wallet'}
                   </span>
                 </div>
 
@@ -1293,7 +1363,7 @@ export function DevnetDemoExperience() {
               <section className="lv-card lv-simple-action">
                 <div className="lv-simple-body">
                   <div className="lv-field-block">
-                    <span className="lv-label">Step 2 · Shield note into global 4-ary tree</span>
+                    <span className="lv-label">Step 2 · Shield free Devnet test SOL</span>
                     <div className="lv-quick-pills">
                       {PRESET_AMOUNTS.map((p) => (
                         <button
@@ -1307,9 +1377,32 @@ export function DevnetDemoExperience() {
                       ))}
                     </div>
                     <div className="lv-unlock-actions" style={{ marginTop: '0.75rem' }}>
+                      {(!devnetPoolLoaded || (devnetRelayerAvailable && !devnetRootHistoryMigrating && !devnetFaucetEmpty)) && (
+                        <button
+                          type="button"
+                          className="btn-primary lv-submit-btn"
+                          disabled={
+                            !devnetPoolLoaded ||
+                            !keys ||
+                            fundingDevnet ||
+                            proving ||
+                            verifyingReceipt ||
+                            sandboxMode3Proving ||
+                            sandboxMode3Verifying
+                          }
+                          onClick={() => handleShieldSandboxNote(true)}
+                        >
+                          {fundingDevnet || !devnetPoolLoaded ? (
+                            <Loader2 size={15} className="spin" />
+                          ) : (
+                            <ArrowUpRight size={15} />
+                          )}
+                          Broadcast live Devnet Deposit
+                        </button>
+                      )}
                       <button
                         type="button"
-                        className="btn-primary lv-submit-btn"
+                        className={`${!devnetPoolLoaded || (devnetRelayerAvailable && !devnetRootHistoryMigrating && !devnetFaucetEmpty) ? 'btn-secondary' : 'btn-primary'} lv-submit-btn`}
                         disabled={
                           !keys ||
                           fundingDevnet ||
@@ -1322,185 +1415,18 @@ export function DevnetDemoExperience() {
                       >
                         <KeyRound size={15} /> Shield note locally (offline WASM)
                       </button>
-                      {devnetRelayerAvailable && (
-                        <button
-                          type="button"
-                          className="btn-secondary lv-submit-btn"
-                          disabled={
-                            !keys ||
-                            fundingDevnet ||
-                            proving ||
-                            verifyingReceipt ||
-                            sandboxMode3Proving ||
-                            sandboxMode3Verifying ||
-                            devnetRootHistoryMigrating
-                          }
-                          onClick={() => handleShieldSandboxNote(true)}
-                        >
-                          {fundingDevnet ? <Loader2 size={15} className="spin" /> : <ArrowUpRight size={15} />}
-                          Broadcast live Devnet Deposit
-                        </button>
-                      )}
                     </div>
-                  </div>
-
-                  <div className="lv-field-block">
-                    <span className="lv-label">Step 3 · Prove 192 B BN254 Groth16 in Web Worker</span>
-                    <div className="lv-unlock-actions">
-                      <button
-                        type="button"
-                        className="btn-primary lv-submit-btn"
-                        disabled={
-                          !sandboxNote ||
-                          !sandboxNote.path ||
-                          fundingDevnet ||
-                          proving ||
-                          verifyingReceipt ||
-                          sandboxMode3Proving ||
-                          sandboxMode3Verifying
-                        }
-                        onClick={() => handleRunBrowserWasmProof(false)}
-                      >
-                        {proving ? <Loader2 size={15} className="spin" /> : <Cpu size={15} />}
-                        {proving
-                          ? 'Proving 17,861 R1CS in Web Worker…'
-                          : 'Prove 192 B Groth16 Transact locally'}
-                      </button>
-                      {sandboxNote?.isLiveDevnet && devnetRelayerAvailable && (
-                        <button
-                          type="button"
-                          className="btn-secondary lv-submit-btn"
-                          disabled={
-                            !sandboxNote.path ||
-                            fundingDevnet ||
-                            proving ||
-                            verifyingReceipt ||
-                            sandboxMode3Proving ||
-                            sandboxMode3Verifying ||
-                            devnetRootHistoryMigrating
-                          }
-                          onClick={() => handleRunBrowserWasmProof(true)}
-                        >
-                          {proving ? <Loader2 size={15} className="spin" /> : <ArrowUpRight size={15} />}
-                          Prove &amp; broadcast live Devnet Transact
-                        </button>
-                      )}
-                    </div>
-
-                    {proofArtifact && (
-                      <div className="lv-audit-card" style={{ marginTop: '0.85rem' }}>
-                        <div className="lv-audit-head">
-                          <h4>
-                            {proofArtifact.transactDevnetSig
-                              ? 'Live Devnet Transact (Tag 5) verified on-chain'
-                              : '192-byte BN254 Groth16 proof generated in Web Worker'}
-                          </h4>
-                          <span className="sb-confirmed-pill mono">{proofArtifact.elapsedMs} ms</span>
-                        </div>
-                        {proofArtifact.transactDevnetSig && (
-                          <p style={{ marginBottom: '0.6rem' }}>
-                            <a
-                              href={solscanTx(proofArtifact.transactDevnetSig, 'devnet')}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="lv-ledger-ext mono"
-                            >
-                              Solscan Devnet Transact {shortHash(proofArtifact.transactDevnetSig, 10, 8)}
-                              {proofArtifact.wireBytes ? ` (${proofArtifact.wireBytes} B Tx v1)` : ''}{' '}
-                              <ArrowUpRight size={12} />
-                            </a>
-                          </p>
-                        )}
-                        <div className="lv-balance-list">
-                          <div className="lv-balance-row">
-                            <div>
-                              <span className="lv-row-title">Proof wire bytes (pi_a || pi_b || pi_c)</span>
-                              <span className="mono">{proofArtifact.proofBytes} bytes · alt_bn128 pairing ready</span>
-                            </div>
-                            <code className="mono">{shortHash(proofArtifact.proofHex, 12, 10)}</code>
-                          </div>
-                          <div className="lv-balance-row">
-                            <div>
-                              <span className="lv-row-title">Nullifier nf0 (key-separated)</span>
-                              <span className="mono">Poseidon4(DOMAIN_NULLIFIER, nk, cm, (lane &lt;&lt; 36) | leaf_idx)</span>
-                            </div>
-                            <code className="mono">{shortHash(proofArtifact.nf0Hex, 10, 8)}</code>
-                          </div>
-                          <div className="lv-balance-row">
-                            <div>
-                              <span className="lv-row-title">Output commitments (cm0 / cm1 shown, cm2 padded)</span>
-                              <span className="mono">
-                                {(Number(proofArtifact.recipientAmountLamports) / 1e9).toFixed(4)} +{' '}
-                                {(Number(proofArtifact.changeAmountLamports) / 1e9).toFixed(4)} SOL (hidden on-chain)
-                              </span>
-                            </div>
-                            <code className="mono">{shortHash(proofArtifact.cm0Hex, 10, 8)}</code>
-                          </div>
-                          <div className="lv-balance-row">
-                            <div>
-                              <span className="lv-row-title">Bound Fiat-Shamir ctx_hash</span>
-                              <span className="mono">SHA-256 masked to 253-bit Fr (binds vk_id=0)</span>
-                            </div>
-                            <code className="mono">{shortHash(proofArtifact.ctxHashHex, 10, 8)}</code>
-                          </div>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="lv-field-block">
-                    <span className="lv-label">Step 4 · Mode 1 selective disclosure receipt check</span>
-                    <div className="lv-receipt-actions">
-                      <button
-                        type="button"
-                        className="lv-mini-btn"
-                        disabled={
-                          !sandboxNote ||
-                          fundingDevnet ||
-                          proving ||
-                          verifyingReceipt ||
-                          sandboxMode3Proving ||
-                          sandboxMode3Verifying
-                        }
-                        onClick={() => void handleCheckSelectiveDisclosure(false)}
-                      >
-                        {verifyingReceipt ? <Loader2 size={13} className="spin" /> : <ShieldCheck size={13} />}
-                        Verify genuine note receipt
-                      </button>
-                      <button
-                        type="button"
-                        className="lv-mini-btn"
-                        disabled={
-                          !sandboxNote ||
-                          fundingDevnet ||
-                          proving ||
-                          verifyingReceipt ||
-                          sandboxMode3Proving ||
-                          sandboxMode3Verifying
-                        }
-                        onClick={() => void handleCheckSelectiveDisclosure(true)}
-                      >
-                        <ShieldAlert size={13} /> Tamper amount (+1 lamport)
-                      </button>
-                    </div>
-                    {receiptValid !== null && (
-                      <div
-                        className={`lv-receipt-verdict ${receiptValid ? 'is-valid' : 'is-forged'}`}
-                        style={{ marginTop: '0.6rem' }}
-                      >
-                        {receiptValid
-                          ? `Valid · Poseidon5 commitment matches leaf (${receiptSourceNote ?? 'verified'})`
-                          : receiptTampered
-                            ? `Rejected · 1-lamport tamper broke Poseidon commitment binding (${receiptSourceNote ?? 'mismatch'})`
-                            : `Invalid · ${receiptSourceNote ?? 'Commitment mismatch'}`}
-                      </div>
-                    )}
                   </div>
 
                   <div className="lv-field-block">
                     <span className="lv-label">
-                      Step 5 · Mode 3 live ZK proof of holdings (zero on-chain tx)
+                      Step 3 · Prove what you hold (≥ 50% SOL or hidden asset · zero tx fees)
                     </span>
+                    {!sandboxNote && (
+                      <p className="lv-receipt-copy" style={{ marginBottom: '0.5rem' }}>
+                        Complete Step 2 above first to shield a test note, then prove holdings here.
+                      </p>
+                    )}
                     <div className="lv-receipt-actions">
                       <button
                         type="button"
@@ -1522,7 +1448,7 @@ export function DevnetDemoExperience() {
                           <ShieldCheck size={13} />
                         )}
                         {sandboxMode3Proving
-                          ? 'Proving Mode 3 in Web Worker…'
+                          ? 'Proving holdings in browser…'
                           : 'Prove >= 50% SOL holdings'}
                       </button>
                       <button
@@ -1539,7 +1465,7 @@ export function DevnetDemoExperience() {
                         }
                         onClick={() => void handleProveSandboxMode3('ownership')}
                       >
-                        <ShieldCheck size={13} /> Prove hidden SOL (&gt;= 1 lamport)
+                        <ShieldCheck size={13} /> Prove hidden SOL (amount secret)
                       </button>
                     </div>
 
@@ -1547,7 +1473,7 @@ export function DevnetDemoExperience() {
                       <div className="lv-audit-card" style={{ marginTop: '0.75rem' }}>
                         <div className="lv-audit-head">
                           <h4>
-                            Mode 3 proof ready ({sandboxMode3Artifact.header.length} B{' '}
+                            Holdings proof ready ({sandboxMode3Artifact.header.length} B{' '}
                             <code>{BALANCE_PROOF_HTTP_HEADER}</code>)
                           </h4>
                           <span className="sb-confirmed-pill mono">
@@ -1556,14 +1482,16 @@ export function DevnetDemoExperience() {
                         </div>
                         <p className="lv-receipt-copy" style={{ marginBottom: '0.6rem' }}>
                           {sandboxMode3Artifact.isLiveDevnet
-                            ? 'Verify live on Devnet while unspent, then run Step 3 to spend this note on Devnet and re-verify to see spent-note rejection.'
-                            : 'Offline local note proved; verify the pure-JS BN254 pairing below or fund a live Devnet note in Step 2 for live RPC root and unspentness checks.'}
+                            ? proofArtifact?.transactDevnetSig
+                              ? 'You spent this note in Step 4. Click "Verify live on Solana Devnet" again to watch Solana reject the spent proof.'
+                              : 'Verify live on Solana Devnet now while unspent, then run Step 4 below to spend this note and re-verify to watch spent-note rejection.'
+                            : 'Offline local note proved; verify the math below or shield a live Devnet note in Step 2 for live Solana RPC checks.'}
                         </p>
                         <div className="lv-receipt-actions">
                           {sandboxMode3Artifact.isLiveDevnet && (
                             <button
                               type="button"
-                              className="lv-mini-btn"
+                              className="lv-mini-btn is-active"
                               disabled={sandboxMode3Verifying}
                               onClick={() => void handleVerifySandboxMode3(true)}
                             >
@@ -1605,6 +1533,8 @@ export function DevnetDemoExperience() {
                                 sandboxMode3Artifact.isLiveDevnet ? 'devnet' : 'mainnet',
                               )
                               setVerifyPreload(sandboxMode3Artifact.header)
+                              setVerifyPreloadIsOffline(!sandboxMode3Artifact.isLiveDevnet)
+                              setVerifyPreloadNonce((n) => n + 1)
                               selectMode('verify')
                             }}
                           >
@@ -1621,6 +1551,197 @@ export function DevnetDemoExperience() {
                               : `Rejected · ${sandboxMode3Verdict.detail}`}
                           </div>
                         )}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="lv-field-block">
+                    <span className="lv-label">Step 4 · Spend privately on Devnet</span>
+                    <div className="lv-unlock-actions">
+                      {sandboxNote?.isLiveDevnet &&
+                        devnetRelayerAvailable &&
+                        !devnetRootHistoryMigrating &&
+                        !devnetFaucetEmpty && (
+                          <button
+                            type="button"
+                            className="btn-primary lv-submit-btn"
+                            disabled={
+                              !sandboxNote.path ||
+                              Boolean(proofArtifact?.transactDevnetSig) ||
+                              fundingDevnet ||
+                              proving ||
+                              verifyingReceipt ||
+                              sandboxMode3Proving ||
+                              sandboxMode3Verifying
+                            }
+                            onClick={() => handleRunBrowserWasmProof(true)}
+                          >
+                            {proving ? <Loader2 size={15} className="spin" /> : <ArrowUpRight size={15} />}
+                            {proofArtifact?.transactDevnetSig
+                              ? 'Already spent on Devnet'
+                              : 'Prove & broadcast live Devnet Transact'}
+                          </button>
+                        )}
+                      <button
+                        type="button"
+                        className={`${
+                          sandboxNote?.isLiveDevnet &&
+                          devnetRelayerAvailable &&
+                          !devnetRootHistoryMigrating &&
+                          !devnetFaucetEmpty
+                            ? 'btn-secondary'
+                            : 'btn-primary'
+                        } lv-submit-btn`}
+                        disabled={
+                          !sandboxNote ||
+                          !sandboxNote.path ||
+                          fundingDevnet ||
+                          proving ||
+                          verifyingReceipt ||
+                          sandboxMode3Proving ||
+                          sandboxMode3Verifying
+                        }
+                        onClick={() => handleRunBrowserWasmProof(false)}
+                      >
+                        {proving ? <Loader2 size={15} className="spin" /> : <Cpu size={15} />}
+                        {proving
+                          ? 'Building zero-knowledge proof in browser…'
+                          : 'Prove private transfer locally'}
+                      </button>
+                    </div>
+
+                    {proofArtifact && (
+                      <div className="lv-audit-card" style={{ marginTop: '0.85rem' }}>
+                        <div className="lv-audit-head">
+                          <h4>
+                            {proofArtifact.transactDevnetSig
+                              ? 'Live Devnet private transfer verified on-chain'
+                              : '192-byte zero-knowledge proof generated in browser'}
+                          </h4>
+                          <span className="sb-confirmed-pill mono">{proofArtifact.elapsedMs} ms</span>
+                        </div>
+                        {proofArtifact.transactDevnetSig && (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginBottom: '0.6rem' }}>
+                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
+                              <a
+                                href={solscanTx(proofArtifact.transactDevnetSig, 'devnet')}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="lv-ledger-ext mono"
+                              >
+                                Solscan Devnet Transact {shortHash(proofArtifact.transactDevnetSig, 10, 8)}
+                                {proofArtifact.wireBytes ? ` (${proofArtifact.wireBytes} B Tx v1)` : ''}{' '}
+                                <ArrowUpRight size={12} />
+                              </a>
+                              {sandboxMode3Artifact?.isLiveDevnet && (
+                                <button
+                                  type="button"
+                                  className="lv-mini-btn is-active"
+                                  disabled={sandboxMode3Verifying}
+                                  onClick={() => void handleVerifySandboxMode3(true)}
+                                >
+                                  {sandboxMode3Verifying ? (
+                                    <Loader2 size={12} className="spin" />
+                                  ) : (
+                                    <ShieldAlert size={12} />
+                                  )}
+                                  {sandboxMode3Verifying
+                                    ? 'Checking Solana…'
+                                    : 'Re-verify Step 3 proof (now spent)'}
+                                </button>
+                              )}
+                            </div>
+                            {sandboxMode3Artifact?.isLiveDevnet && sandboxMode3Verdict && (
+                              <div
+                                className={`lv-receipt-verdict ${sandboxMode3Verdict.kind === 'valid' ? 'is-valid' : 'is-forged'}`}
+                              >
+                                {sandboxMode3Verdict.kind === 'valid'
+                                  ? `Valid · ${sandboxMode3Verdict.detail}`
+                                  : `Rejected · ${sandboxMode3Verdict.detail}`}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                        <div className="lv-balance-list">
+                          <div className="lv-balance-row">
+                            <div>
+                              <span className="lv-row-title">Proof wire bytes (pi_a || pi_b || pi_c)</span>
+                              <span className="mono">{proofArtifact.proofBytes} bytes · alt_bn128 pairing ready</span>
+                            </div>
+                            <code className="mono">{shortHash(proofArtifact.proofHex, 12, 10)}</code>
+                          </div>
+                          <div className="lv-balance-row">
+                            <div>
+                              <span className="lv-row-title">Spend mark (nullifier nf0)</span>
+                              <span className="mono">Prevents double-spending without revealing which deposit</span>
+                            </div>
+                            <code className="mono">{shortHash(proofArtifact.nf0Hex, 10, 8)}</code>
+                          </div>
+                          <div className="lv-balance-row">
+                            <div>
+                              <span className="lv-row-title">Private output commitments</span>
+                              <span className="mono">
+                                {(Number(proofArtifact.recipientAmountLamports) / 1e9).toFixed(4)} +{' '}
+                                {(Number(proofArtifact.changeAmountLamports) / 1e9).toFixed(4)} SOL (hidden on-chain)
+                              </span>
+                            </div>
+                            <code className="mono">{shortHash(proofArtifact.cm0Hex, 10, 8)}</code>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="lv-field-block">
+                    <span className="lv-label">Step 5 · Single-payment receipt check</span>
+                    <p className="lv-receipt-copy" style={{ marginBottom: '0.5rem' }}>
+                      A single-payment receipt proves a specific deposit or transfer happened on-chain
+                      for accounting: unlike Step 3 live holdings proofs, historical receipts remain
+                      valid even after the note is spent.
+                    </p>
+                    <div className="lv-receipt-actions">
+                      <button
+                        type="button"
+                        className="lv-mini-btn"
+                        disabled={
+                          !sandboxNote ||
+                          fundingDevnet ||
+                          proving ||
+                          verifyingReceipt ||
+                          sandboxMode3Proving ||
+                          sandboxMode3Verifying
+                        }
+                        onClick={() => void handleCheckSelectiveDisclosure(false)}
+                      >
+                        {verifyingReceipt ? <Loader2 size={13} className="spin" /> : <ShieldCheck size={13} />}
+                        Verify genuine note receipt
+                      </button>
+                      <button
+                        type="button"
+                        className="lv-mini-btn"
+                        disabled={
+                          !sandboxNote ||
+                          fundingDevnet ||
+                          proving ||
+                          verifyingReceipt ||
+                          sandboxMode3Proving ||
+                          sandboxMode3Verifying
+                        }
+                        onClick={() => void handleCheckSelectiveDisclosure(true)}
+                      >
+                        <ShieldAlert size={13} /> Tamper amount (+1 lamport)
+                      </button>
+                    </div>
+                    {receiptValid !== null && (
+                      <div
+                        className={`lv-receipt-verdict ${receiptValid ? 'is-valid' : 'is-forged'}`}
+                        style={{ marginTop: '0.6rem' }}
+                      >
+                        {receiptValid
+                          ? `Valid · Receipt matches the on-chain commitment (${receiptSourceNote ?? 'verified'})`
+                          : receiptTampered
+                            ? `Rejected · Changing the amount by 1 lamport broke the receipt check (${receiptSourceNote ?? 'mismatch'})`
+                            : `Invalid · ${receiptSourceNote ?? 'Commitment mismatch'}`}
                       </div>
                     )}
                   </div>

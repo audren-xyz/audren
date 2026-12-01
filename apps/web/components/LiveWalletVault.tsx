@@ -71,6 +71,7 @@ import {
   computeToken2022NetAmount,
   computeTransactCtxHash,
   concatBytes,
+  decodeAudrenProgramError,
   decodePoolState,
   decodeSubtreePage,
   deriveAssetId,
@@ -144,6 +145,7 @@ import {
   compileKitV0Transaction,
   connectSolanaWallet,
   disconnectSolanaWallet,
+  extractWalletErrorMessage,
   sendAndConfirmSignedTransactions,
   signCompiledTransactionsWithWallet,
   signUtf8MessageWithWallet,
@@ -332,7 +334,7 @@ function formatUserActionError(err: unknown): string {
       const challengeSuffix = challenge
         ? ` Gateway challenge: ${challenge}.`
         : ''
-      return `This gateway requires a valid Mode 3 ZK holdings proof (X-Audren-Holdings-Proof). Generate one in the Proofs / Audit tab and paste it under "Use your own gateway", or switch to Direct Self-Pay.${challengeSuffix}`
+      return `${err.message || 'This gateway requires a valid Mode 3 ZK holdings proof (X-Audren-Holdings-Proof).'} Generate one in the Proofs / Audit tab and paste it under "Use your own gateway", or switch to Direct Self-Pay.${challengeSuffix}`
     }
     if (err.code === 'POLICY_DENIED' || err.status === 403) {
       return 'Request denied by gateway operator policy. You can choose another gateway or switch to Direct Self-Pay.'
@@ -346,9 +348,23 @@ function formatUserActionError(err: unknown): string {
     if (err.status === 429 && err.retryAfterSec) {
       return `Gateway rate limit reached. Retry in ${err.retryAfterSec}s or switch to Direct Self-Pay.`
     }
+    if (err.code === 'TIMEOUT' || err.code === 'NETWORK_ERROR') {
+      return `${err.message} You can retry or switch to Direct Self-Pay.`
+    }
     return err.message
   }
-  return err instanceof Error ? err.message : String(err)
+  const decoded = decodeAudrenProgramError(err, { requireProgramAttribution: true })
+  if (decoded) {
+    return `${decoded.message} ${decoded.hint}`
+  }
+  const raw = extractWalletErrorMessage(err)
+  if (/failed to fetch|networkerror|load failed/i.test(raw)) {
+    return 'Network error while reaching Solana RPC or gateway. Check your internet connection and retry.'
+  }
+  if (/http 429|rate.?limit|too many requests/i.test(raw)) {
+    return 'Rate limit reached on RPC or gateway. Wait a few seconds and retry.'
+  }
+  return raw || 'Transaction failed. Please try again.'
 }
 
 function shuffleWithCsprng<T>(items: T[]): T[] {
@@ -508,12 +524,21 @@ function formatUnitsExact(raw: bigint, decimals: number): string {
   return frac ? `${whole}.${frac}` : whole.toString()
 }
 
+const MAX_U64_UNITS = 0xffff_ffff_ffff_ffffn
+
 function parseUnits(input: string, decimals: number): bigint | null {
-  const clean = input.trim()
+  const raw = input.trim().replace(/,/g, '')
+  if (!raw || raw === '.') return null
+  const clean = raw.startsWith('.') ? `0${raw}` : raw.endsWith('.') ? raw.slice(0, -1) : raw
   if (!/^\d+(\.\d+)?$/.test(clean)) return null
   const [w, f = ''] = clean.split('.')
   if (f.length > decimals) return null
-  return BigInt(w) * 10n ** BigInt(decimals) + BigInt(f.padEnd(decimals, '0') || '0')
+  try {
+    const val = BigInt(w) * 10n ** BigInt(decimals) + BigInt(f.padEnd(decimals, '0') || '0')
+    return val <= MAX_U64_UNITS ? val : null
+  } catch {
+    return null
+  }
 }
 
 function isAllowedRelayUrl(raw: string): boolean {
@@ -590,7 +615,7 @@ async function resolveMintOnChain(
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ cluster, addresses: [mintStr] }),
   })
-  const json = (await res.json()) as {
+  const json = (await res.json().catch(() => ({}))) as {
     accounts?: Array<string | null>
     owners?: Array<string | null>
     error?: string
@@ -634,7 +659,7 @@ function createWorkerBatchFetcher(
           ...(dataSlice ? { dataSlice } : {}),
         }),
       })
-      const json = (await res.json()) as { accounts?: Array<string | null>; error?: string }
+      const json = (await res.json().catch(() => ({}))) as { accounts?: Array<string | null>; error?: string }
       if (!res.ok || !json.accounts) {
         throw new Error(json.error ?? `RPC batch fetch HTTP ${res.status}`)
       }
@@ -938,10 +963,16 @@ async function ensureLanePagesPreIxs(params: {
 
 export interface LiveWalletVaultProps {
   onUnsavedEphemeralChange?: (unsaved: boolean) => void
+  onOpenSandbox?: () => void
 }
 
-export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultProps = {}) {
+export function LiveWalletVault({
+  onUnsavedEphemeralChange,
+  onOpenSandbox,
+}: LiveWalletVaultProps = {}) {
   const [cluster, setCluster] = useState<SolanaCluster>('mainnet')
+  const [dismissedDevnetTip, setDismissedDevnetTip] = useState(false)
+  const [showReconnectPicker, setShowReconnectPicker] = useState(false)
   const clusterRef = useRef<SolanaCluster>(cluster)
   const [discovered, setDiscovered] = useState<DiscoveredSolanaWallet[]>([])
   const [connected, setConnected] = useState<ConnectedSolanaWallet | null>(null)
@@ -997,6 +1028,10 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
   const [poolInfo, setPoolInfo] = useState<PoolSummary | null>(null)
   const [pubSolLamports, setPubSolLamports] = useState<bigint>(0n)
   const [pubTokens, setPubTokens] = useState<PublicTokenBalance[]>([])
+  const pubSolLamportsRef = useRef<bigint>(0n)
+  const pubTokensRef = useRef<PublicTokenBalance[]>([])
+  const pubBalancesLoadedRef = useRef<boolean>(false)
+  const pubTokensPartialRef = useRef<boolean>(false)
   const [tokenMeta, setTokenMeta] = useState<Record<string, TokenMetaEntry>>(INITIAL_TOKEN_META)
   const [mintMetaHydratedScope, setMintMetaHydratedScope] = useState<string | null>(null)
   const tokenMetaRef = useRef<Record<string, TokenMetaEntry>>(INITIAL_TOKEN_META)
@@ -1109,7 +1144,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
 
   // Outcome-first asset selection (token-level by default; raw UTXO override tucked in Advanced)
   const [depositSource, setDepositSource] = useState<string>(DEPOSIT_NATIVE_SOL)
-  const [depositAmount, setDepositAmount] = useState<string>('0.05')
+  const [depositAmount, setDepositAmount] = useState<string>('')
   const [feeFromAmount, setFeeFromAmount] = useState<boolean>(false)
 
   const [selectedMintStr, setSelectedMintStr] = useState<string>(WSOL_MINT)
@@ -1144,6 +1179,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
   const [swapQuoteVenue, setSwapQuoteVenue] = useState<string | null>(null)
   const [swapQuoteRelayerPubkey, setSwapQuoteRelayerPubkey] = useState<string | null>(null)
   const [swapQuoteLoading, setSwapQuoteLoading] = useState(false)
+  const [swapQuoteError, setSwapQuoteError] = useState<string | null>(null)
   const [swapQuoteRaw, setSwapQuoteRaw] = useState<unknown>(null)
   const [swapQuoteKey, setSwapQuoteKey] = useState<string | null>(null)
   const [swapQuoteMintMeta, setSwapQuoteMintMeta] = useState<{
@@ -1274,7 +1310,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
   }, [unsavedEphemeralVault, onUnsavedEphemeralChange])
 
   useEffect(() => {
-    if (!unsavedEphemeralVault || typeof window === 'undefined') return
+    if ((!unsavedEphemeralVault && !busy) || typeof window === 'undefined') return
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
       e.preventDefault()
       e.returnValue = ''
@@ -1283,7 +1319,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     return () => {
       window.removeEventListener('beforeunload', handleBeforeUnload)
     }
-  }, [unsavedEphemeralVault])
+  }, [unsavedEphemeralVault, busy])
 
   useEffect(() => {
     clusterRef.current = cluster
@@ -1457,7 +1493,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       )
     } catch (err) {
       if (clusterRef.current === targetCluster && vaultEpochRef.current === startVaultEpoch) {
-        setErrorMsg(err instanceof Error ? err.message : String(err))
+        setErrorMsg(formatUserActionError(err))
       }
     } finally {
       setResolvingMintDecimals(false)
@@ -1760,57 +1796,76 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     async (targetCluster: SolanaCluster, ownerAddr: string | null) => {
       if (clusterRef.current !== targetCluster) return
       const seq = ++poolSeqRef.current
-      try {
-        const poolRes = await fetch(`/api/pool?cluster=${targetCluster}&poolId=0`)
-        if (poolSeqRef.current !== seq || clusterRef.current !== targetCluster) return
-        if (poolRes.ok) {
-          const pj = (await poolRes.json()) as PoolApiSnapshot
+      const poolTask = (async () => {
+        try {
+          const poolRes = await fetch(`/api/pool?cluster=${targetCluster}&poolId=0`)
           if (poolSeqRef.current !== seq || clusterRef.current !== targetCluster) return
-          setPoolInfo({
-            initialized: Boolean(pj.initialized),
-            hasRootHistory: Boolean(pj.rootHistory),
-            activeLanes: pj.activeLanes ?? 4,
-            paused: Boolean(pj.paused),
-            rootsPda: pj.rootsPda ?? AUDREN.rootsPda,
-            rootEpochInterval: BigInt(pj.rootEpochInterval ?? '32'),
-            currentSlot: BigInt(pj.currentSlot ?? '0'),
-            currentEpoch: BigInt(pj.currentEpoch ?? '0'),
-            totalNotes: pj.totalNotes ?? '0',
-            totalNullifiers: pj.totalNullifiers ?? '0',
-            wsolVaultLamports: BigInt(pj.wsolVaultLamports ?? '0'),
-            latestRootSlot: pj.rootHistory ? BigInt(pj.rootHistory.latestSlot) : null,
-            stableRootSlot: pj.rootHistory ? BigInt(pj.rootHistory.stableSlot) : null,
-            stableLaneCounts:
-              pj.rootHistory && Array.isArray(pj.rootHistory.stableLaneCounts)
-                ? pj.rootHistory.stableLaneCounts.map((c) => parseBigIntSafe(c) ?? 0n)
-                : null,
-          })
+          if (poolRes.ok) {
+            const pj = (await poolRes.json().catch(() => ({}))) as PoolApiSnapshot
+            if (poolSeqRef.current !== seq || clusterRef.current !== targetCluster) return
+            setPoolInfo({
+              initialized: Boolean(pj.initialized),
+              hasRootHistory: Boolean(pj.rootHistory),
+              activeLanes: pj.activeLanes ?? 4,
+              paused: Boolean(pj.paused),
+              rootsPda: pj.rootsPda ?? AUDREN.rootsPda,
+              rootEpochInterval: BigInt(pj.rootEpochInterval ?? '32'),
+              currentSlot: BigInt(pj.currentSlot ?? '0'),
+              currentEpoch: BigInt(pj.currentEpoch ?? '0'),
+              totalNotes: pj.totalNotes ?? '0',
+              totalNullifiers: pj.totalNullifiers ?? '0',
+              wsolVaultLamports: BigInt(pj.wsolVaultLamports ?? '0'),
+              latestRootSlot: pj.rootHistory ? BigInt(pj.rootHistory.latestSlot) : null,
+              stableRootSlot: pj.rootHistory ? BigInt(pj.rootHistory.stableSlot) : null,
+              stableLaneCounts:
+                pj.rootHistory && Array.isArray(pj.rootHistory.stableLaneCounts)
+                  ? pj.rootHistory.stableLaneCounts.map((c) => parseBigIntSafe(c) ?? 0n)
+                  : null,
+            })
+          }
+        } catch {
+          if (poolSeqRef.current !== seq || clusterRef.current !== targetCluster) return
+          setPoolInfo(null)
         }
-      } catch {
-        if (poolSeqRef.current !== seq || clusterRef.current !== targetCluster) return
-        setPoolInfo(null)
-      }
+      })()
 
-      if (poolSeqRef.current !== seq || clusterRef.current !== targetCluster) return
-      if (!ownerAddr) {
-        setPubSolLamports(0n)
-        setPubTokens([])
-        return
-      }
-      try {
-        const balRes = await fetch(
-          `/api/wallet/balances?cluster=${targetCluster}&owner=${encodeURIComponent(ownerAddr)}`,
-        )
-        if (poolSeqRef.current !== seq || clusterRef.current !== targetCluster) return
-        if (balRes.ok) {
-          const bj = (await balRes.json()) as { solLamports?: string; tokens?: PublicTokenBalance[] }
-          if (poolSeqRef.current !== seq || clusterRef.current !== targetCluster) return
-          setPubSolLamports(BigInt(bj.solLamports ?? '0'))
-          setPubTokens(Array.isArray(bj.tokens) ? bj.tokens : [])
+      const balTask = (async () => {
+        if (!ownerAddr) {
+          pubSolLamportsRef.current = 0n
+          pubTokensRef.current = []
+          pubBalancesLoadedRef.current = false
+          pubTokensPartialRef.current = false
+          setPubSolLamports(0n)
+          setPubTokens([])
+          return
         }
-      } catch {
-        // Worker RPC secret may not be configured in local static preview
-      }
+        try {
+          const balRes = await fetch(
+            `/api/wallet/balances?cluster=${targetCluster}&owner=${encodeURIComponent(ownerAddr)}`,
+          )
+          if (poolSeqRef.current !== seq || clusterRef.current !== targetCluster) return
+          if (balRes.ok) {
+            const bj = (await balRes.json().catch(() => ({}))) as {
+              solLamports?: string
+              tokens?: PublicTokenBalance[]
+              partialTokens?: boolean
+            }
+            if (poolSeqRef.current !== seq || clusterRef.current !== targetCluster) return
+            const sol = BigInt(bj.solLamports ?? '0')
+            const toks = Array.isArray(bj.tokens) ? bj.tokens : []
+            pubSolLamportsRef.current = sol
+            pubTokensRef.current = toks
+            pubBalancesLoadedRef.current = true
+            pubTokensPartialRef.current = Boolean(bj.partialTokens)
+            setPubSolLamports(sol)
+            setPubTokens(toks)
+          }
+        } catch {
+          // Worker RPC secret may not be configured in local static preview
+        }
+      })()
+
+      await Promise.all([poolTask, balTask])
     },
     [],
   )
@@ -1993,7 +2048,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
           await saveEncryptedCompactStore(activeKeys, targetCluster, 0, curStore, scope)
         } catch (syncErr) {
           if (!isCurrent()) return
-          syncWarning = syncErr instanceof Error ? syncErr.message : String(syncErr)
+          syncWarning = formatUserActionError(syncErr)
         }
         if (!isCurrent()) return
 
@@ -2077,11 +2132,17 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     }
     setSwapEscrowShard(pickRandomEscrowShard(NUM_ESCROW_SHARDS))
     setSwapOutMint(nextCluster === 'devnet' ? USDC_DEVNET_MINT : USDC_MAINNET_MINT)
+    pubSolLamportsRef.current = 0n
+    pubTokensRef.current = []
+    pubBalancesLoadedRef.current = false
+    pubTokensPartialRef.current = false
     setPubSolLamports(0n)
     setPubTokens([])
     setDepositSource(DEPOSIT_NATIVE_SOL)
     if (unlockSourceRef.current === 'wallet') {
-      lockWalletVaultState(null)
+      lockWalletVaultState(
+        `Switched to ${nextCluster === 'mainnet' ? 'Mainnet' : 'Devnet'}. Unlock your vault again: Mainnet and Devnet derive separate private addresses for safety.`,
+      )
     } else if (keys) {
       // Never carry the previous cluster's birthdaySlot across clusters (e.g. Devnet -> Mainnet).
       const nextClusterBirthday = birthdayByCluster[nextCluster]
@@ -2104,6 +2165,10 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       if (addrChanged) {
         poolSeqRef.current += 1
         resetTransientActionState()
+        pubSolLamportsRef.current = 0n
+        pubTokensRef.current = []
+        pubBalancesLoadedRef.current = false
+        pubTokensPartialRef.current = false
         setPubSolLamports(0n)
         setPubTokens([])
         setDepositSource(DEPOSIT_NATIVE_SOL)
@@ -2121,8 +2186,9 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       }
       connectedAddrRef.current = conn.address
       setConnected(conn)
+      setShowReconnectPicker(false)
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err))
+      setErrorMsg(formatUserActionError(err))
     } finally {
       setConnecting(false)
     }
@@ -2156,6 +2222,10 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       const prevAddr = connectedAddrRef.current ?? activeConnected?.address ?? null
       connectedAddrRef.current = null
       setConnected(null)
+      pubSolLamportsRef.current = 0n
+      pubTokensRef.current = []
+      pubBalancesLoadedRef.current = false
+      pubTokensPartialRef.current = false
       setPubSolLamports(0n)
       setPubTokens([])
       setDepositSource(DEPOSIT_NATIVE_SOL)
@@ -2276,7 +2346,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         connectedAddrRef.current === targetWallet &&
         sessionEpochRef.current === startSession
       ) {
-        setErrorMsg(err instanceof Error ? err.message : String(err))
+        setErrorMsg(formatUserActionError(err))
       }
     } finally {
       sig?.fill(0)
@@ -2329,7 +2399,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       )
     } catch (err) {
       if (clusterRef.current === targetCluster) {
-        setErrorMsg(err instanceof Error ? err.message : String(err))
+        setErrorMsg(formatUserActionError(err))
       }
     } finally {
       if (!transferredToVault) {
@@ -2382,7 +2452,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       )
     } catch (err) {
       if (clusterRef.current === targetCluster) {
-        setErrorMsg(err instanceof Error ? err.message : String(err))
+        setErrorMsg(formatUserActionError(err))
       }
     } finally {
       if (!transferredToVault) {
@@ -2853,9 +2923,10 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
             }
           }
         }
-      } catch {
+      } catch (err) {
         if (seq !== swapQuoteSeqRef.current || controller.signal.aborted) return
         clearSwapQuoteState()
+        setSwapQuoteError(formatUserActionError(err))
       } finally {
         if (seq === swapQuoteSeqRef.current) {
           setSwapQuoteLoading(false)
@@ -2872,7 +2943,10 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     // Immediately clear any stale quote whenever swap inputs change so the UI/submit
     // cannot act on a mismatched quote during the debounce or fetch window.
     void Promise.resolve().then(() => {
-      if (active) clearSwapQuoteState()
+      if (active) {
+        clearSwapQuoteState()
+        setSwapQuoteError(null)
+      }
     })
     if (
       tab !== 'swap' ||
@@ -3804,13 +3878,17 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     if (!connected || !isSessionStillValid()) return null
     const bhRes = await fetch(`/api/rpc/blockhash?cluster=${params.targetCluster}`)
     if (!isSessionStillValid()) return null
-    const bh = (await bhRes.json()) as { blockhash?: string; lastValidBlockHeight?: string; error?: string }
+    const bh = (await bhRes.json().catch(() => ({}))) as {
+      blockhash?: string
+      lastValidBlockHeight?: string
+      error?: string
+    }
     if (!isSessionStillValid()) return null
     if (!bhRes.ok || !bh.blockhash) throw new Error(bh.error ?? 'Failed to fetch recent blockhash')
 
     const mergedLookupTables: Record<string, string[]> = {
-      ...getPool0LookupTable(params.targetCluster),
       ...(params.lookupTables ?? {}),
+      ...getPool0LookupTable(params.targetCluster),
     }
     const openPages = params.openPagePreIxs ?? []
     const otherPre = params.otherPreIxs ?? []
@@ -3818,7 +3896,12 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     const combinedIxs = [...allPre, ...params.mainIxs]
     const lastValidBlockHeight = BigInt(bh.lastValidBlockHeight ?? '0')
 
-    let txsToSign: Uint8Array[] | null = null
+    // Reserve ~180 B headroom below Solana's 1,232 B UDP packet limit when setup instructions can
+    // be split into a separate Step 1 tx; when there are no setup pre-instructions, allow up to
+    // 1,200 B so valid single-tx Direct sends/swaps/Kamino calls are never falsely rejected.
+    const combinedWireCap = allPre.length > 0 ? 1_050 : 1_200
+
+    let combinedTxWire: Uint8Array | null = null
     if (countUniqueTransactionAccounts(connected.address, combinedIxs) <= 64) {
       try {
         const combinedWire = compileKitV0Transaction({
@@ -3829,15 +3912,35 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
           computeUnitLimit: params.combinedCuLimit,
           lookupTables: mergedLookupTables,
         })
-        if (combinedWire.byteLength <= 1232) {
-          txsToSign = [combinedWire]
+        if (combinedWire.byteLength <= combinedWireCap) {
+          combinedTxWire = combinedWire
         }
       } catch {
-        // Fall through to split fallback when idempotent pre-instructions are present
+        // Fall through to sequential split when idempotent setup instructions are present
       }
     }
 
-    if (!txsToSign && allPre.length > 0) {
+    if (combinedTxWire) {
+      if (!isSessionStillValid()) return null
+      const signed = await signCompiledTransactionsWithWallet(
+        connected,
+        params.targetCluster,
+        [combinedTxWire],
+        mergedLookupTables,
+      )
+      if (!isSessionStillValid()) return null
+      if (signed.length !== 1) throw new Error('Wallet did not sign the transaction')
+      params.onBroadcastStart?.()
+      const sent = await sendAndConfirmSignedTransactions(params.targetCluster, signed)
+      const last = sent[sent.length - 1]
+      if (!last) throw new Error('Broadcast returned no signature')
+      return { signature: last.signature, slot: last.slot, pending: last.pending }
+    }
+
+    if (allPre.length > 0) {
+      // Sign & confirm setup transaction (OpenPage / CreateATA) FIRST, then fetch a fresh
+      // blockhash and sign the main transaction so Phantom simulates against real created
+      // accounts instead of showing a false "Transaction reverted during simulation" warning.
       const otherPreCuLimit = params.otherPreCuLimit ?? otherPre.length * 45_000
       const preCuLimit = Math.min(
         1_400_000,
@@ -3849,7 +3952,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         countUniqueTransactionAccounts(connected.address, params.mainIxs) > 64
       ) {
         throw new Error(
-          'Direct v0 transaction exceeds the 64-account Solana packet limit even after splitting setup instructions. Enable Privacy Relayer (uses 4,096 B Solana Transaction v1 0x81) or switch to Economy mode (1-input) for compact 1-hop direct swaps.',
+          'Direct wallet transaction exceeds Solana’s 64-account limit even after splitting setup instructions. Switch on Gateway Relay (4,096 B Transaction v1) or Economy mode.',
         )
       }
       const preWire = compileKitV0Transaction({
@@ -3860,7 +3963,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         computeUnitLimit: preCuLimit,
         lookupTables: mergedLookupTables,
       })
-      const mainWire = compileKitV0Transaction({
+      const probeMainWire = compileKitV0Transaction({
         feePayer: connected.address,
         recentBlockhash: bh.blockhash,
         lastValidBlockHeight,
@@ -3868,42 +3971,96 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         computeUnitLimit: mainOnlyCuLimit,
         lookupTables: mergedLookupTables,
       })
-      if (preWire.byteLength > 1232 || mainWire.byteLength > 1232) {
-        const offending = Math.max(preWire.byteLength, mainWire.byteLength)
+      if (preWire.byteLength > 1200 || probeMainWire.byteLength > 1200) {
+        const offending = Math.max(preWire.byteLength, probeMainWire.byteLength)
         throw new Error(
-          `Direct v0 transaction is ${offending} B (> 1,232 B Solana packet limit) even after splitting setup instructions. Enable Privacy Relayer (uses 4,096 B Solana Transaction v1 0x81) or switch to Economy mode (1-input) for compact 1-hop direct swaps.`,
+          `Direct wallet transaction is ${offending} B (too large for Solana's 1,232 B v0 packet limit after wallet safety guards). Switch on Gateway Relay (supports 4,096 B Transaction v1) or try a simpler swap route.`,
         )
       }
-      txsToSign = [preWire, mainWire]
-    }
 
-    if (!txsToSign) {
-      let detail = 'exceeds 64 accounts'
-      if (countUniqueTransactionAccounts(connected.address, combinedIxs) <= 64) {
-        const wire = compileKitV0Transaction({
-          feePayer: connected.address,
-          recentBlockhash: bh.blockhash,
-          lastValidBlockHeight,
-          instructions: combinedIxs.map(audrenInstructionToSolana),
-          computeUnitLimit: params.combinedCuLimit,
-          lookupTables: mergedLookupTables,
-        })
-        detail = `is ${wire.byteLength} B (> 1,232 B Solana packet limit)`
-      }
-      throw new Error(
-        `Direct v0 transaction ${detail}. Enable Privacy Relayer (uses 4,096 B Solana Transaction v1 0x81) or switch to Economy mode (1-input) for compact 1-hop direct swaps.`,
+      if (!isSessionStillValid()) return null
+      setStatusMsg('Step 1 of 2: Approve pool/token account setup in your wallet…')
+      const signedPre = await signCompiledTransactionsWithWallet(
+        connected,
+        params.targetCluster,
+        [preWire],
+        mergedLookupTables,
       )
+      if (!isSessionStillValid()) return null
+      params.onBroadcastStart?.()
+      setStatusMsg('Step 1 of 2: Confirming setup transaction on Solana…')
+      const sentPre = await sendAndConfirmSignedTransactions(params.targetCluster, signedPre)
+      const preSig = sentPre[0]?.signature
+      if (sentPre[0]?.pending) {
+        kaminoAtaProbeCacheRef.current = {}
+        void refreshPoolAndBalances(params.targetCluster, connected.address)
+        throw new Error(
+          `Setup step 1 (${preSig ? shortHash(preSig, 8, 6) : 'broadcast'}) is still confirming on Solana. Wait a few seconds and retry; setup will not be charged again.`,
+        )
+      }
+
+      if (!isSessionStillValid()) return null
+      setStatusMsg('Step 2 of 2: Fetching fresh blockhash & awaiting main transaction approval…')
+      const bh2Res = await fetch(`/api/rpc/blockhash?cluster=${params.targetCluster}`)
+      const bh2 = (await bh2Res.json().catch(() => ({}))) as {
+        blockhash?: string
+        lastValidBlockHeight?: string
+        error?: string
+      }
+      if (!isSessionStillValid()) return null
+      if (!bh2Res.ok || !bh2.blockhash) {
+        kaminoAtaProbeCacheRef.current = {}
+        void refreshPoolAndBalances(params.targetCluster, connected.address)
+        throw new Error(
+          `Setup tx (${preSig ? shortHash(preSig, 8, 6) : 'confirmed'}) succeeded, but fetching a fresh blockhash for Step 2 failed: ${bh2.error ?? `HTTP ${bh2Res.status}`}. Click Retry; setup will not be charged again.`,
+        )
+      }
+      const mainWire = compileKitV0Transaction({
+        feePayer: connected.address,
+        recentBlockhash: bh2.blockhash,
+        lastValidBlockHeight: BigInt(bh2.lastValidBlockHeight ?? '0'),
+        instructions: params.mainIxs.map(audrenInstructionToSolana),
+        computeUnitLimit: mainOnlyCuLimit,
+        lookupTables: mergedLookupTables,
+      })
+      try {
+        const signedMain = await signCompiledTransactionsWithWallet(
+          connected,
+          params.targetCluster,
+          [mainWire],
+          mergedLookupTables,
+        )
+        if (!isSessionStillValid()) return null
+        setStatusMsg('Step 2 of 2: Broadcasting main transaction to Solana…')
+        const sentMain = await sendAndConfirmSignedTransactions(params.targetCluster, signedMain)
+        const last = sentMain[sentMain.length - 1]
+        if (!last) throw new Error('Broadcast returned no signature')
+        return { signature: last.signature, slot: last.slot, pending: last.pending }
+      } catch (step2Err) {
+        kaminoAtaProbeCacheRef.current = {}
+        void refreshPoolAndBalances(params.targetCluster, connected.address)
+        const msg = formatUserActionError(step2Err)
+        throw new Error(
+          `Setup step 1 already succeeded${preSig ? ` (${shortHash(preSig, 8, 6)})` : ''}, but step 2 did not complete: ${msg}`,
+        )
+      }
     }
 
-    if (!isSessionStillValid()) return null
-    const signed = await signCompiledTransactionsWithWallet(connected, params.targetCluster, txsToSign)
-    if (!isSessionStillValid()) return null
-    if (signed.length !== txsToSign.length) throw new Error('Wallet did not sign all transactions')
-    params.onBroadcastStart?.()
-    const sent = await sendAndConfirmSignedTransactions(params.targetCluster, signed)
-    const last = sent[sent.length - 1]
-    if (!last) throw new Error('Broadcast returned no signature')
-    return { signature: last.signature, slot: last.slot, pending: last.pending }
+    let detail = 'exceeds 64 accounts'
+    if (countUniqueTransactionAccounts(connected.address, combinedIxs) <= 64) {
+      const wire = compileKitV0Transaction({
+        feePayer: connected.address,
+        recentBlockhash: bh.blockhash,
+        lastValidBlockHeight,
+        instructions: combinedIxs.map(audrenInstructionToSolana),
+        computeUnitLimit: params.combinedCuLimit,
+        lookupTables: mergedLookupTables,
+      })
+      detail = `is ${wire.byteLength} B (too large for Solana's 1,232 B v0 limit after wallet safety guards)`
+    }
+    throw new Error(
+      `Direct wallet transaction ${detail}. Enable Gateway Relay (uses 4,096 B Solana Transaction v1) or switch to Economy mode.`,
+    )
   }
 
   const fetchRootSnapshotForNotes = async (
@@ -3996,6 +4153,96 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     try {
       const isNativeSol = depositSource === DEPOSIT_NATIVE_SOL
       const targetMint = isNativeSol ? WSOL_MINT : depositSource
+      const preDecimals = isNativeSol
+        ? 9
+        : (pubTokens.find((t) => t.mint === targetMint)?.decimals ?? getTokenMeta(targetMint).decimals)
+      const preParsed = parseUnits(depositAmount, preDecimals)
+      if (!preParsed || preParsed <= 0n) {
+        throw new Error(
+          `Enter a valid positive ${isNativeSol ? 'SOL' : getTokenMeta(targetMint).symbol} amount to shield.`,
+        )
+      }
+      let liveSol = pubSolLamportsRef.current
+      let liveTokens = pubTokensRef.current
+      let liveLoaded = pubBalancesLoadedRef.current
+      let livePartial = pubTokensPartialRef.current
+      const minFeeReserve = feeFromAmount ? 100_000n : 2_000_000n
+      const cachedTokBal = !isNativeSol ? liveTokens.find((t) => t.mint === targetMint) : undefined
+      const cachedTokRaw = cachedTokBal ? BigInt(cachedTokBal.amount) : 0n
+      const needsFreshBalanceCheck =
+        !liveLoaded ||
+        (isNativeSol
+          ? liveSol === 0n || preParsed > liveSol || liveSol - preParsed < minFeeReserve
+          : livePartial || preParsed > cachedTokRaw || liveSol < 2_000_000n)
+
+      if (needsFreshBalanceCheck) {
+        liveLoaded = false
+        try {
+          const freshBalRes = await fetch(
+            `/api/wallet/balances?cluster=${targetCluster}&owner=${encodeURIComponent(connected.address)}`,
+          )
+          if (!isSessionActive()) return
+          if (freshBalRes.ok) {
+            const bj = (await freshBalRes.json().catch(() => ({}))) as {
+              solLamports?: string
+              tokens?: PublicTokenBalance[]
+              partialTokens?: boolean
+            }
+            if (!isSessionActive()) return
+            if (typeof bj.solLamports === 'string' && /^\d+$/.test(bj.solLamports)) {
+              liveSol = BigInt(bj.solLamports)
+              liveTokens = Array.isArray(bj.tokens) ? bj.tokens : []
+              liveLoaded = true
+              livePartial = Boolean(bj.partialTokens)
+              pubSolLamportsRef.current = liveSol
+              pubTokensRef.current = liveTokens
+              pubBalancesLoadedRef.current = true
+              pubTokensPartialRef.current = livePartial
+              setPubSolLamports(liveSol)
+              setPubTokens(liveTokens)
+            }
+          }
+        } catch {
+          // Never false-block if balance RPC is temporarily unreachable; Solana preflight validates live.
+        }
+      }
+
+      if (liveLoaded) {
+        if (isNativeSol) {
+          if (liveSol === 0n) {
+            throw new Error(
+              targetCluster === 'devnet'
+                ? 'Your connected wallet has 0 Devnet SOL. Get free Devnet SOL at faucet.solana.com (or try the Free Devnet Sandbox tab with no wallet).'
+                : 'Your connected wallet has 0 SOL. Fund your wallet with SOL before shielding.',
+            )
+          }
+          if (preParsed > liveSol) {
+            throw new Error(
+              `Requested ${depositAmount} SOL exceeds your wallet balance (${formatUnits(liveSol, 9)} SOL). Click Max to leave room for Solana fees.`,
+            )
+          }
+          if (liveSol - preParsed < minFeeReserve) {
+            throw new Error(
+              `Leave at least ${feeFromAmount ? '~0.0001 SOL' : '~0.002 SOL'} in your wallet for Solana network & note rent fees (or click Max).`,
+            )
+          }
+        } else {
+          const tokBal = liveTokens.find((t) => t.mint === targetMint)
+          if (tokBal || !livePartial) {
+            const availRaw = tokBal ? BigInt(tokBal.amount) : 0n
+            if (preParsed > availRaw) {
+              throw new Error(
+                `Requested amount exceeds your wallet balance (${tokBal?.uiAmountString ?? '0'} ${getTokenMeta(targetMint).symbol}).`,
+              )
+            }
+          }
+          if (liveSol < 2_000_000n) {
+            throw new Error(
+              'Your wallet needs at least ~0.002 SOL to pay Solana transaction & note rent fees when shielding tokens.',
+            )
+          }
+        }
+      }
 
       const fetcher = createWorkerBatchFetcher(targetCluster)
       const [poolRaw] = await fetcher([AUDREN.pool0Pda])
@@ -4223,7 +4470,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       await refreshPoolAndBalances(targetCluster, connectedAddrRef.current)
     } catch (err) {
       if (broadcastStarted ? isVaultActive() : isSessionActive()) {
-        setErrorMsg(err instanceof Error ? err.message : String(err))
+        setErrorMsg(formatUserActionError(err))
       }
     } finally {
       setBusy(false)
@@ -5839,12 +6086,18 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         if (!connected) throw new Error('Connect a Solana wallet to sign direct merge transactions')
         const bhRes = await fetch(`/api/rpc/blockhash?cluster=${targetCluster}`)
         if (!isSessionActive()) return null
-        const bh = (await bhRes.json()) as { blockhash?: string; lastValidBlockHeight?: string; error?: string }
+        const bh = (await bhRes.json().catch(() => ({}))) as {
+          blockhash?: string
+          lastValidBlockHeight?: string
+          error?: string
+        }
         if (!isSessionActive()) return null
         if (!bhRes.ok || !bh.blockhash) throw new Error(bh.error ?? 'Failed to fetch recent blockhash')
-        const unsignedTxs: Uint8Array[] = []
         const pool0LookupTables = getPool0LookupTable(targetCluster)
         const lastValidBlockHeight = BigInt(bh.lastValidBlockHeight ?? '0')
+        const combinedSpecs: Array<{ ixs: AudrenInstruction[]; cuLimit: number; wire: Uint8Array }> = []
+        const splitPreTxs: Uint8Array[] = []
+        const splitMainSpecs: Array<{ ix: AudrenInstruction; cuLimit: number }> = []
         for (const m of builtMerges) {
           const openPagePreIxs = await ensureLanePagesPreIxs({
             cluster: targetCluster,
@@ -5877,6 +6130,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
             openPageCount: openPagePreIxs.length,
           })
           const combinedIxs = [...openPagePreIxs, m.ix]
+          const mergeWireCap = openPagePreIxs.length > 0 ? 1_050 : 1_200
           let combinedWire: Uint8Array | null = null
           if (countUniqueTransactionAccounts(connected.address, combinedIxs) <= 64) {
             try {
@@ -5888,13 +6142,13 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                 computeUnitLimit: combinedCu,
                 lookupTables: pool0LookupTables,
               })
-              if (w.byteLength <= 1232) combinedWire = w
+              if (w.byteLength <= mergeWireCap) combinedWire = w
             } catch {
               // Fall back to separate preceding OpenPage tx
             }
           }
           if (combinedWire) {
-            unsignedTxs.push(combinedWire)
+            combinedSpecs.push({ ixs: combinedIxs, cuLimit: combinedCu, wire: combinedWire })
           } else if (openPagePreIxs.length > 0) {
             const openWire = compileKitV0Transaction({
               feePayer: connected.address,
@@ -5904,7 +6158,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
               computeUnitLimit: Math.min(1_400_000, openPagePreIxs.length * CU_LIMIT_OPEN_PAGE),
               lookupTables: pool0LookupTables,
             })
-            const mainWire = compileKitV0Transaction({
+            const probeMainWire = compileKitV0Transaction({
               feePayer: connected.address,
               recentBlockhash: bh.blockhash,
               lastValidBlockHeight,
@@ -5912,12 +6166,13 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
               computeUnitLimit: baseCu,
               lookupTables: pool0LookupTables,
             })
-            if (openWire.byteLength > 1232 || mainWire.byteLength > 1232) {
+            if (openWire.byteLength > 1_200 || probeMainWire.byteLength > 1_200) {
               throw new Error(
-                `Direct v0 merge transaction is ${Math.max(openWire.byteLength, mainWire.byteLength)} B (> 1,232 B Solana packet limit). Enable Privacy Relayer (uses 4,096 B Solana Transaction v1 0x81) to execute this consolidation.`,
+                `Direct v0 merge transaction is ${Math.max(openWire.byteLength, probeMainWire.byteLength)} B (too large for Solana's 1,232 B v0 limit after wallet safety guards). Enable Gateway Relay (uses 4,096 B Transaction v1) to execute this consolidation.`,
               )
             }
-            unsignedTxs.push(openWire, mainWire)
+            splitPreTxs.push(openWire)
+            splitMainSpecs.push({ ix: m.ix, cuLimit: baseCu })
           } else {
             const w = compileKitV0Transaction({
               feePayer: connected.address,
@@ -5928,27 +6183,110 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
               lookupTables: pool0LookupTables,
             })
             throw new Error(
-              `Direct v0 merge transaction #${unsignedTxs.length + 1} is ${w.byteLength} B (> 1,232 B Solana packet limit). Enable Privacy Relayer (uses 4,096 B Solana Transaction v1 0x81) to execute this consolidation.`,
+              `Direct v0 merge transaction #${combinedSpecs.length + splitMainSpecs.length + 1} is ${w.byteLength} B (too large for Solana's 1,232 B v0 limit). Enable Gateway Relay (uses 4,096 B Transaction v1) to execute this consolidation.`,
             )
           }
         }
         if (!isSessionActive()) return null
-        setStatusMsg(`Waiting for wallet approval (${unsignedTxs.length} merge ${unsignedTxs.length === 1 ? 'tx' : 'txs'})…`)
-        const signed = await signCompiledTransactionsWithWallet(connected, targetCluster, unsignedTxs)
-        if (!isSessionActive()) return null
-        if (signed.length !== unsignedTxs.length) {
-          throw new Error('Wallet did not sign all merge transactions')
+        if (splitPreTxs.length > 0) {
+          setStatusMsg(
+            `Step 1 of 2: Approve pool page setup (${splitPreTxs.length} ${splitPreTxs.length === 1 ? 'tx' : 'txs'}) in your wallet…`,
+          )
+          const signedPre = await signCompiledTransactionsWithWallet(
+            connected,
+            targetCluster,
+            splitPreTxs,
+            pool0LookupTables,
+          )
+          if (!isSessionActive()) return null
+          broadcastStarted = true
+          setStatusMsg('Step 1 of 2: Confirming pool page setup on Solana…')
+          const sentPre = await sendAndConfirmSignedTransactions(targetCluster, signedPre)
+          if (sentPre.some((r) => r.pending)) {
+            throw new Error(
+              'Pool page setup was broadcast but is still confirming on Solana. Wait a few seconds and retry; setup will not be charged again.',
+            )
+          }
+          if (!isSessionActive()) return null
+          setStatusMsg('Step 2 of 2: Fetching fresh blockhash for merge transactions…')
+          const bh2Res = await fetch(`/api/rpc/blockhash?cluster=${targetCluster}`)
+          const bh2 = (await bh2Res.json().catch(() => ({}))) as {
+            blockhash?: string
+            lastValidBlockHeight?: string
+            error?: string
+          }
+          if (!isSessionActive()) return null
+          if (!bh2Res.ok || !bh2.blockhash) {
+            throw new Error(
+              `Pool page setup succeeded, but fetching a fresh blockhash for Step 2 failed: ${bh2.error ?? `HTTP ${bh2Res.status}`}. Click Retry; setup will not be charged again.`,
+            )
+          }
+          const bh2Height = BigInt(bh2.lastValidBlockHeight ?? '0')
+          const step2Txs = [
+            ...combinedSpecs.map((spec) =>
+              compileKitV0Transaction({
+                feePayer: connected.address,
+                recentBlockhash: bh2.blockhash!,
+                lastValidBlockHeight: bh2Height,
+                instructions: spec.ixs.map(audrenInstructionToSolana),
+                computeUnitLimit: spec.cuLimit,
+                lookupTables: pool0LookupTables,
+              }),
+            ),
+            ...splitMainSpecs.map((spec) =>
+              compileKitV0Transaction({
+                feePayer: connected.address,
+                recentBlockhash: bh2.blockhash!,
+                lastValidBlockHeight: bh2Height,
+                instructions: [spec.ix].map(audrenInstructionToSolana),
+                computeUnitLimit: spec.cuLimit,
+                lookupTables: pool0LookupTables,
+              }),
+            ),
+          ]
+          setStatusMsg(
+            `Step 2 of 2: Waiting for wallet approval (${step2Txs.length} merge ${step2Txs.length === 1 ? 'tx' : 'txs'})…`,
+          )
+          const signedMain = await signCompiledTransactionsWithWallet(
+            connected,
+            targetCluster,
+            step2Txs,
+            pool0LookupTables,
+          )
+          if (!isSessionActive()) return null
+          const sent = await sendAndConfirmSignedTransactions(targetCluster, signedMain, {
+            onProgress: () => {
+              confirmedDirectTxs += 1
+            },
+          })
+          const last = sent[sent.length - 1]
+          if (!last) throw new Error('Broadcast returned no signature')
+          signature = last.signature
+          mergePending = sent.some((r) => Boolean(r.pending))
+        } else {
+          const combinedTxs = combinedSpecs.map((s) => s.wire)
+          setStatusMsg(`Waiting for wallet approval (${combinedTxs.length} merge ${combinedTxs.length === 1 ? 'tx' : 'txs'})…`)
+          const signed = await signCompiledTransactionsWithWallet(
+            connected,
+            targetCluster,
+            combinedTxs,
+            pool0LookupTables,
+          )
+          if (!isSessionActive()) return null
+          if (signed.length !== combinedTxs.length) {
+            throw new Error('Wallet did not sign all merge transactions')
+          }
+          broadcastStarted = true
+          const sent = await sendAndConfirmSignedTransactions(targetCluster, signed, {
+            onProgress: () => {
+              confirmedDirectTxs += 1
+            },
+          })
+          const last = sent[sent.length - 1]
+          if (!last) throw new Error('Broadcast returned no signature')
+          signature = last.signature
+          mergePending = sent.some((r) => Boolean(r.pending))
         }
-        broadcastStarted = true
-        const sent = await sendAndConfirmSignedTransactions(targetCluster, signed, {
-          onProgress: () => {
-            confirmedDirectTxs += 1
-          },
-        })
-        const last = sent[sent.length - 1]
-        if (!last) throw new Error('Broadcast returned no signature')
-        signature = last.signature
-        mergePending = Boolean(last.pending)
       }
 
       if (!isVaultActive()) return null
@@ -7334,7 +7672,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         if (!active || controller.signal.aborted) return
         setKaminoQuote(null)
         setKaminoFeePreview(null)
-        setKaminoQuoteError(err instanceof Error ? err.message : 'Kamino quote failed')
+        setKaminoQuoteError(formatUserActionError(err))
       } finally {
         if (active) setKaminoQuoteLoading(false)
       }
@@ -8421,7 +8759,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         body: JSON.stringify({ cluster: targetCluster, addresses: [subtreePda] }),
       })
       if (!isCurrent()) return
-      const rpcJson = (await rpcRes.json()) as {
+      const rpcJson = (await rpcRes.json().catch(() => ({}))) as {
         accounts?: Array<string | null>
         owners?: Array<string | null>
         error?: string
@@ -8486,7 +8824,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     } catch (err) {
       if (!isCurrent()) return
       setReceiptVerdict('invalid')
-      setReceiptVerdictDetail(err instanceof Error ? err.message : 'Malformed receipt JSON')
+      setReceiptVerdictDetail(formatUserActionError(err))
     } finally {
       if (verifyReceiptSeqRef.current === mySeq) {
         setVerifyingReceipt(false)
@@ -8528,7 +8866,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       )
     } catch (err) {
       if (vaultEpochRef.current !== startVaultEpoch || clusterRef.current !== targetCluster) return
-      setBackupStatus(err instanceof Error ? err.message : String(err))
+      setBackupStatus(formatUserActionError(err))
     }
   }
 
@@ -8607,7 +8945,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         `Restored Audren vault on ${restored.cluster} (birthday slot #${effectiveBirthday.toString()})`,
       )
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
+      const msg = formatUserActionError(err)
       setBackupStatus(msg)
       setErrorMsg(msg)
     } finally {
@@ -8671,11 +9009,61 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                 Disconnect
               </button>
             </>
+          ) : discovered.length > 0 ? (
+            <button
+              type="button"
+              className="lv-mini-btn"
+              disabled={busy || connecting}
+              onClick={() => setShowReconnectPicker((v) => !v)}
+            >
+              <Wallet size={13} /> {showReconnectPicker ? 'Close wallet picker' : 'Connect wallet'}
+            </button>
           ) : (
-            <span className="lv-wallet-pill mono">Wallet disconnected</span>
+            <span className="lv-wallet-pill mono">No wallet extension</span>
           )}
         </div>
       </div>
+
+      {!connected && showReconnectPicker && discovered.length > 0 && (
+        <div className="lv-notice-bar" role="region" aria-label="Connect Solana wallet">
+          <span style={{ fontSize: '13px', fontWeight: 500 }}>Connect a wallet without locking your vault:</span>
+          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+            {discovered.map((w) => (
+              <button
+                key={w.id}
+                type="button"
+                className="lv-mini-btn"
+                disabled={connecting || busy}
+                onClick={() => void handleConnectWallet(w)}
+              >
+                {w.name}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {cluster === 'devnet' && !dismissedDevnetTip && (
+        <div className="lv-notice-bar" role="status">
+          <AlertCircle size={15} style={{ flexShrink: 0 }} />
+          <span style={{ flex: 1, fontSize: '13px' }}>
+            <span className="lv-strong">Using Phantom or Solflare on Devnet?</span> Enable{' '}
+            <span className="lv-strong">Settings → Developer Settings → Testnet Mode → Solana Devnet</span> in your
+            wallet extension so transactions simulate cleanly, or get free test SOL at{' '}
+            <a href="https://faucet.solana.com" target="_blank" rel="noreferrer" style={{ textDecoration: 'underline' }}>
+              faucet.solana.com
+            </a>
+            .
+          </span>
+          <button
+            type="button"
+            className="lv-mini-btn"
+            onClick={() => setDismissedDevnetTip(true)}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {pendingGatewayPrompt && (
         <div className="lv-notice-bar is-warn" role="alert" data-testid="gateway-switch-banner">
@@ -8793,31 +9181,31 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       {!keys ? (
         <div className="lv-connect-sheet">
           <div className="lv-connect-copy">
-            <h2>Non-custodial Audren vault.</h2>
+            <h2>Your private Solana vault.</h2>
             <p>
-              Derive your BN254 spend key, X25519 view key, and encrypted <code>CompactWalletStore</code>{' '}
-              strictly inside your browser. Zero indexer, zero server-side key custody.
+              Everything stays in your browser: keys are generated locally on your device, balances
+              sync directly from Solana, and no server ever has access to your funds.
             </p>
             <ul className="lv-connect-steps">
               <li>
                 <span className="lv-step-dot">1</span>
                 <div>
-                  <span className="lv-step-title">Connect any Wallet Standard extension</span>
-                  <p>Sign one deterministic message to unlock your Audren vault keys, create an ephemeral local vault, or restore an encrypted backup.</p>
+                  <span className="lv-step-title">Connect Phantom, Solflare, or Backpack</span>
+                  <p>Sign one message to unlock your private vault, create a local browser vault, or restore an encrypted backup file.</p>
                 </div>
               </li>
               <li>
                 <span className="lv-step-dot">2</span>
                 <div>
-                  <span className="lv-step-title">Sync via ordinary Solana RPC</span>
-                  <p>Reads <code>SubtreePage</code>, <code>MemoPage</code>, and <code>NullifierPage</code> PDAs in uniform batches; persists compact encrypted state in IndexedDB.</p>
+                  <span className="lv-step-title">Sync directly with Solana</span>
+                  <p>Scans the shared pool directly from Solana RPC and keeps your encrypted wallet state safely inside your browser.</p>
                 </div>
               </li>
               <li>
                 <span className="lv-step-dot">3</span>
                 <div>
-                  <span className="lv-step-title">Prove locally in a Web Worker</span>
-                  <p>Generates 192 B Groth16 proofs off the main UI thread via <code>/wasm/prover-worker.js</code> and submits via your chosen Audren Gateway or direct self-pay. Need to verify someone else&apos;s Mode 3 holdings proof? Use the Verify holdings proof tab above with no wallet needed.</p>
+                  <span className="lv-step-title">Send, swap, or prove holdings privately</span>
+                  <p>Builds zero-knowledge proofs locally in ~2–3 seconds while your keys never leave your device. Want to verify or try sample proofs with no wallet? Switch to <span className="lv-strong">Verify &amp; try sample proofs</span> above.</p>
                 </div>
               </li>
             </ul>
@@ -8842,8 +9230,43 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                   </button>
                 ))
               ) : (
-                <div className="lv-empty-action">
-                  <p>No Solana browser extension detected (Phantom, Solflare, Backpack). You can still launch a local vault, restore an encrypted backup, or run the no-wallet Sandbox.</p>
+                <div className="lv-empty-action" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                  <p style={{ margin: 0 }}>
+                    No Solana browser wallet extension detected in this browser. Install a wallet,
+                    open this page inside Phantom Mobile, create a local vault below, or try the
+                    free no-wallet Devnet Sandbox right away.
+                  </p>
+                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                    <a
+                      href="https://phantom.app/download"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="lv-mini-btn"
+                    >
+                      Get Phantom <ArrowUpRight size={12} />
+                    </a>
+                    <a
+                      href="https://solflare.com/download"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="lv-mini-btn"
+                    >
+                      Get Solflare <ArrowUpRight size={12} />
+                    </a>
+                    <a
+                      href="https://backpack.app"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="lv-mini-btn"
+                    >
+                      Get Backpack <ArrowUpRight size={12} />
+                    </a>
+                    {onOpenSandbox && (
+                      <button type="button" className="lv-mini-btn is-active" onClick={onOpenSandbox}>
+                        Try Free Devnet Sandbox (no wallet)
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
             </div>
@@ -8860,8 +9283,18 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                     {busy ? <Loader2 size={15} className="spin" /> : <KeyRound size={15} />}
                     Unlock vault with {connected.name}
                   </button>
+                  {discovered.find((w) => w.name === connected.name)?.supportsSignMessage === false && (
+                    <p className="lv-quote-loading" style={{ color: '#8a5a00' }}>
+                      {connected.name} does not advertise off-chain message signing (common with Ledger
+                      hardware wallets). Click &ldquo;Create ephemeral local vault&rdquo; and save an
+                      encrypted backup file instead. You can still use {connected.name} for deposits.
+                    </p>
+                  )}
                   <p className="lv-quote-loading">
-                    Signing this message derives your Audren vault spending authority from a deterministic Ed25519 signature over the cluster and wallet address (not the site origin). Never sign this prompt on untrusted sites, and export an encrypted backup right after unlocking so you can recover funds if your wallet changes signing behavior.
+                    Signing this message derives your private Audren keys locally on your device.
+                    Never sign this prompt on untrusted websites, and export an encrypted backup
+                    right after unlocking. (Hardware wallet / Ledger users: use a local vault with
+                    an encrypted backup file if message signing is unsupported.)
                   </p>
                 </>
               )}
@@ -9009,6 +9442,15 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                   className="lv-mini-btn"
                   disabled={busy || connecting}
                   onClick={() => {
+                    if (
+                      unsavedEphemeralVault &&
+                      typeof window !== 'undefined' &&
+                      !window.confirm(
+                        'Your ephemeral local vault has not been backed up yet. Locking will clear its secret seed from memory permanently. Continue?',
+                      )
+                    ) {
+                      return
+                    }
                     resetTransientActionState()
                     lockWalletVaultState('Vault locked and secret keys scrubbed from memory.')
                   }}
@@ -9585,30 +10027,64 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                     </select>
                   </div>
                   <div className="lv-field-block">
-                    <label className="lv-label">Amount</label>
+                    <div className="lv-receipt-head">
+                      <label className="lv-label">Amount</label>
+                      {connected && (
+                        <button
+                          type="button"
+                          className="lv-inline-link mono"
+                          onClick={() => {
+                            if (depositSource === DEPOSIT_NATIVE_SOL) {
+                              const reserve = feeFromAmount ? 500_000n : 5_000_000n
+                              const maxLamports =
+                                pubSolLamports > reserve ? pubSolLamports - reserve : 0n
+                              setDepositAmount(
+                                maxLamports > 0n ? formatUnitsExact(maxLamports, 9) : '',
+                              )
+                            } else {
+                              const tok = pubTokens.find((t) => t.mint === depositSource)
+                              if (tok) setDepositAmount(tok.uiAmountString)
+                            }
+                          }}
+                        >
+                          Max (leaves fee buffer)
+                        </button>
+                      )}
+                    </div>
                     <input
                       type="text"
                       inputMode="decimal"
                       className="lv-input lv-amount-big mono"
                       value={depositAmount}
                       onChange={(e) => setDepositAmount(e.target.value)}
-                      placeholder="e.g. 0.05"
+                      placeholder={depositSource === DEPOSIT_NATIVE_SOL ? 'e.g. 0.05 SOL' : 'Enter token amount'}
                     />
                   </div>
                   <button
                     type="button"
                     className="btn-primary lv-submit-btn"
-                    disabled={busy || !connected || mainnetEphemeralGateActive || rootHistoryMigrationInProgress}
-                    onClick={handleDeposit}
+                    disabled={
+                      busy ||
+                      (connected ? mainnetEphemeralGateActive || rootHistoryMigrationInProgress : discovered.length === 0)
+                    }
+                    onClick={() => {
+                      if (!connected) {
+                        setShowReconnectPicker(true)
+                        return
+                      }
+                      void handleDeposit()
+                    }}
                   >
                     {busy ? <Loader2 size={15} className="spin" /> : <ArrowDownToLine size={15} />}
                     {!connected
-                      ? 'Connect wallet to shield'
+                      ? discovered.length > 0
+                        ? 'Connect wallet to shield'
+                        : 'Install a Solana wallet to shield'
                       : mainnetEphemeralGateActive
                         ? 'Confirm seed backup above to enable Mainnet deposit'
                         : depositSource === DEPOSIT_NATIVE_SOL
-                          ? 'Shield SOL into global pool'
-                          : `Shield ${getTokenMeta(depositSource).symbol} into global pool`}
+                          ? 'Shield SOL into private pool'
+                          : `Shield ${getTokenMeta(depositSource).symbol} into private pool`}
                   </button>
                 </>
               )}
@@ -10004,14 +10480,19 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                             )
                           })()
                         ) : (
-                          <p className="lv-quote-loading">
+                          <p
+                            className="lv-quote-loading"
+                            style={swapQuoteError ? { color: '#9c2d19' } : undefined}
+                          >
                             {cluster !== 'mainnet'
                               ? 'Live DEX swap quotes are available on Mainnet only.'
                               : !slippageDraftSynced
                                 ? 'Enter a valid slippage tolerance (10 to 1500 bps) to quote.'
                                 : swapQuoteLoading
-                                  ? 'Fetching live PDA-safe route…'
-                                  : 'Enter an amount to fetch a live PDA-safe route.'}
+                                  ? 'Finding the best private swap route…'
+                                  : swapQuoteError
+                                    ? `Quote unavailable: ${swapQuoteError}`
+                                    : 'Enter an amount to fetch a live swap route.'}
                           </p>
                         )}
                         {swapQuoteMatches &&
@@ -10087,7 +10568,23 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                   {tab === 'withdraw' && (
                     <>
                       <div className="lv-field-block">
-                        <label className="lv-label">Public Solana recipient</label>
+                        <div className="lv-receipt-head">
+                          <label className="lv-label">Public Solana recipient</label>
+                          {connected && (
+                            <button
+                              type="button"
+                              className="lv-inline-link mono"
+                              onClick={() => {
+                                maxWithdrawSeqRef.current += 1
+                                setQuotingMaxWithdraw(false)
+                                lastQuotedMaxWithdrawRef.current = null
+                                setWithdrawRecipient(connected.address)
+                              }}
+                            >
+                              Use connected wallet (links to public wallet)
+                            </button>
+                          )}
+                        </div>
                         <input
                           type="text"
                           className="lv-input mono"
@@ -10098,8 +10595,24 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                             lastQuotedMaxWithdrawRef.current = null
                             setWithdrawRecipient(e.target.value)
                           }}
-                          placeholder="Solana public address"
+                          placeholder="Public Solana address (for example: 7xKX…)"
                         />
+                        {/^aud1[a-z0-9]{10,}$/i.test(withdrawRecipient.trim()) && (
+                          <p className="lv-quote-loading" style={{ color: '#9c2d19' }}>
+                            That is a private <code>aud1…</code> address. Switch to the{' '}
+                            <button
+                              type="button"
+                              className="lv-inline-link"
+                              onClick={() => {
+                                setSendRecipient(withdrawRecipient.trim())
+                                setTab('send')
+                              }}
+                            >
+                              Send tab
+                            </button>{' '}
+                            for private transfers, or paste a public Solana wallet address here.
+                          </p>
+                        )}
                       </div>
                       <div className="lv-field-block">
                         <div className="lv-receipt-head">
@@ -10764,6 +11277,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                     showProver={true}
                     keys={keys}
                     unspentNotes={unspentNotes}
+                    stableLaneCounts={stableLaneCounts ?? undefined}
                     getTokenMeta={getTokenMeta}
                     buildWitnesses={async (notesToProve) => {
                       const activeStore = store

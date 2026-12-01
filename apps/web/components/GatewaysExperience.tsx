@@ -6,6 +6,7 @@ import { useRouter } from 'next/navigation'
 import { ArrowLeft, ArrowRight, ArrowUpRight, Check, Copy, Download } from 'lucide-react'
 import { SiteHeader } from '@/components/SiteHeader'
 import { SiteFooter } from '@/components/SiteFooter'
+import { base58Decode } from '@/lib/audren-crypto'
 import { AUDREN } from '@/lib/protocol'
 import shell from '@/components/SubpageShell.module.css'
 import styles from '@/components/GatewaysExperience.module.css'
@@ -209,7 +210,9 @@ export function GatewaysExperience() {
   const [holdingsGateMode, setHoldingsGateMode] = useState<'sponsor_if_proven' | 'require_proof'>(
     'sponsor_if_proven',
   )
-  const [holdingsGateAsset, setHoldingsGateAsset] = useState<'SOL' | 'USDC'>('SOL')
+  const [holdingsGateAsset, setHoldingsGateAsset] = useState<'SOL' | 'USDC' | 'CUSTOM'>('SOL')
+  const [holdingsGateCustomMint, setHoldingsGateCustomMint] = useState('')
+  const [holdingsGateOwnershipOnly, setHoldingsGateOwnershipOnly] = useState(false)
   const [holdingsGateMin, setHoldingsGateMin] = useState('20')
   const [holdingsGateDomain, setHoldingsGateDomain] = useState('')
   const [enableR2Audit, setEnableR2Audit] = useState(false)
@@ -521,31 +524,123 @@ export function GatewaysExperience() {
     router.push(`/demo/?gateway=${encodeURIComponent(trimmed)}&cluster=${cluster}`)
   }
 
+  const holdingsGateMintError = useMemo(() => {
+    if (holdingsGateAsset !== 'CUSTOM') return null
+    const raw = holdingsGateCustomMint.trim()
+    if (!raw) return null
+    try {
+      const decoded = base58Decode(raw)
+      if (decoded.byteLength !== 32) {
+        return `Invalid Solana mint address (decoded ${decoded.byteLength} bytes; expected 32 bytes).`
+      }
+      return null
+    } catch {
+      return 'Invalid Base58 Solana mint address (check for typos or invalid characters like 0, O, I, l).'
+    }
+  }, [holdingsGateAsset, holdingsGateCustomMint])
+
+  const normalizeHoldingsDomain = (rawInput: string) =>
+    rawInput
+      .trim()
+      .replace(/^[a-z][a-z0-9+.-]*:\/\//i, '')
+      .replace(/[/?#].*$/, '')
+      .replace(/[^\x21-\x7e]/g, '')
+      .toLowerCase()
+
+  const holdingsGateDomainWarning = useMemo(() => {
+    const raw = holdingsGateDomain.trim()
+    if (!raw) return null
+    if (/:\/\/|[/?#]/.test(raw)) {
+      const stripped = normalizeHoldingsDomain(raw)
+      return `Normalized to bare hostname "${stripped || `${sanitizedWorkerName}.<your-subdomain>.workers.dev`}" (no scheme, path, query, or hash).`
+    }
+    if (/\s/.test(raw)) {
+      return 'Spaces removed: verifierDomain must be a bare ASCII hostname.'
+    }
+    return null
+  }, [holdingsGateDomain, sanitizedWorkerName])
+
+  const holdingsGateThresholdError = useMemo(() => {
+    if (holdingsGateOwnershipOnly) return null
+    const cleanMin = holdingsGateMin.trim().replace(/,/g, '')
+    if (!cleanMin) return 'Enter a positive threshold (or check "Asset ownership only" for >= 1 base unit).'
+    const decimals = holdingsGateAsset === 'SOL' ? 9 : holdingsGateAsset === 'USDC' ? 6 : 0
+    if (decimals === 0) {
+      if (!/^\d+$/.test(cleanMin)) return 'For a custom mint, enter a whole integer in base units (e.g. 1000000).'
+      const val = BigInt(cleanMin)
+      if (val < 1n || val > 0xffff_ffff_ffff_ffffn) return 'Base units must be between 1 and u64::MAX.'
+      return null
+    }
+    if (!/^\d*(?:\.\d+)?$/.test(cleanMin) || cleanMin === '.') {
+      return `Enter a positive number in ${holdingsGateAsset} (e.g. ${holdingsGateAsset === 'SOL' ? '20' : '300'}).`
+    }
+    const [wholePart = '0', fracPart = ''] = cleanMin.split('.')
+    if (fracPart.length > decimals) {
+      return `Maximum ${decimals} decimal places for ${holdingsGateAsset}.`
+    }
+    const val = BigInt(`${wholePart || '0'}${fracPart.padEnd(decimals, '0')}`)
+    if (val < 1n || val > 0xffff_ffff_ffff_ffffn) return 'Threshold must be greater than 0 and fit in u64.'
+    return null
+  }, [holdingsGateAsset, holdingsGateMin, holdingsGateOwnershipOnly])
+
   const dynamicHoldingsGateCode = useMemo(() => {
     const usdcMint =
       cluster === 'devnet'
         ? '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU'
         : 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
-    const decimals = holdingsGateAsset === 'SOL' ? 9 : 6
-    const defaultLabel = holdingsGateAsset === 'SOL' ? '20' : '300'
-    const cleanMin = holdingsGateMin.trim()
-    let baseUnitsStr = holdingsGateAsset === 'SOL' ? '20_000_000_000n' : '300_000_000n'
-    let effectiveMinLabel = defaultLabel
-    if (/^\d+(\.\d+)?$/.test(cleanMin)) {
-      const [wholePart, fracPart = ''] = cleanMin.split('.')
-      if (fracPart.length <= decimals) {
-        const val = BigInt(`${wholePart}${fracPart.padEnd(decimals, '0')}`)
+    const decimals = holdingsGateAsset === 'SOL' ? 9 : holdingsGateAsset === 'USDC' ? 6 : 0
+    const defaultLabel =
+      holdingsGateAsset === 'SOL'
+        ? '20 SOL (fallback: fix threshold input above)'
+        : holdingsGateAsset === 'USDC'
+          ? '300 USDC (fallback: fix threshold input above)'
+          : '1 base unit (fallback: fix threshold input above)'
+    const cleanMin = holdingsGateMin.trim().replace(/,/g, '')
+    let baseUnitsStr = holdingsGateOwnershipOnly
+      ? '1n'
+      : holdingsGateAsset === 'SOL'
+        ? '20_000_000_000n'
+        : holdingsGateAsset === 'USDC'
+          ? '300_000_000n'
+          : '1n'
+    let effectiveMinLabel = holdingsGateOwnershipOnly
+      ? '1 base unit (hidden asset ownership)'
+      : defaultLabel
+    if (!holdingsGateOwnershipOnly) {
+      if (decimals === 0 && /^\d+$/.test(cleanMin)) {
+        const val = BigInt(cleanMin)
         if (val > 0n && val <= 0xffff_ffff_ffff_ffffn) {
           baseUnitsStr = `${val.toString()}n`
-          effectiveMinLabel = cleanMin
+          effectiveMinLabel = `${cleanMin} base units`
+        }
+      } else if (decimals > 0 && /^\d*(?:\.\d+)?$/.test(cleanMin) && cleanMin !== '.') {
+        const [wholePart = '0', fracPart = ''] = cleanMin.split('.')
+        if (fracPart.length <= decimals) {
+          const val = BigInt(`${wholePart || '0'}${fracPart.padEnd(decimals, '0')}`)
+          if (val > 0n && val <= 0xffff_ffff_ffff_ffffn) {
+            baseUnitsStr = `${val.toString()}n`
+            effectiveMinLabel = `${cleanMin} ${holdingsGateAsset}`
+          }
         }
       }
     }
     const mintImport = holdingsGateAsset === 'SOL' ? `import { WSOL_MINT } from '@audren-xyz/sdk';\n` : ''
-    const mintExpr = holdingsGateAsset === 'SOL' ? 'WSOL_MINT' : `'${usdcMint}'`
-    const rawDomain = holdingsGateDomain.trim().replace(/[^\x21-\x7e]/g, '')
-    const cleanDomain = rawDomain || `${sanitizedWorkerName}.workers.dev`
-    const tierLabel = holdingsGateAsset === 'SOL' ? 'vip_sol' : 'vip_usdc'
+    const trimmedCustomMint = holdingsGateCustomMint.trim()
+    const customMintValid = Boolean(trimmedCustomMint) && !holdingsGateMintError
+    const mintExpr =
+      holdingsGateAsset === 'SOL'
+        ? 'WSOL_MINT'
+        : holdingsGateAsset === 'USDC'
+          ? `'${usdcMint}'`
+          : JSON.stringify(customMintValid ? trimmedCustomMint : '<YOUR_SPL_OR_TOKEN2022_MINT_BASE58>')
+    const rawDomain = normalizeHoldingsDomain(holdingsGateDomain)
+    const cleanDomain = rawDomain || `${sanitizedWorkerName}.<your-subdomain>.workers.dev`
+    const tierLabel =
+      holdingsGateAsset === 'SOL'
+        ? 'vip_sol'
+        : holdingsGateAsset === 'USDC'
+          ? 'vip_usdc'
+          : 'vip_token'
     const modeComment =
       holdingsGateMode === 'require_proof'
         ? 'gates /v1/relay/submit by default (pass protectedRoutes to also gate /v1/fee-quote)'
@@ -558,7 +653,7 @@ export function GatewaysExperience() {
 export const CUSTOM_HOOKS = [
   createHoldingsThresholdGateHook({
     mint: ${mintExpr},
-    minThreshold: ${baseUnitsStr}, // >= ${effectiveMinLabel} ${holdingsGateAsset} (use 1n for hidden-asset ownership)
+    minThreshold: ${baseUnitsStr}, // >= ${effectiveMinLabel}
     verifierDomain: ${JSON.stringify(cleanDomain)},
     mode: '${holdingsGateMode}', // ${modeComment}
     tierLabel: '${tierLabel}',
@@ -568,6 +663,9 @@ export const CUSTOM_HOOKS = [
   }, [
     cluster,
     holdingsGateAsset,
+    holdingsGateCustomMint,
+    holdingsGateMintError,
+    holdingsGateOwnershipOnly,
     holdingsGateMin,
     holdingsGateDomain,
     holdingsGateMode,
@@ -963,7 +1061,11 @@ export const CUSTOM_HOOKS = [
                       <input
                         type="checkbox"
                         checked={enableHoldingsGate}
-                        onChange={(e) => setEnableHoldingsGate(e.target.checked)}
+                        onChange={(e) => {
+                          const checked = e.target.checked
+                          setEnableHoldingsGate(checked)
+                          if (checked) setActiveHookTab('holdingsGate')
+                        }}
                       />
                       <span>
                         Enable Mode 3 ZK Holdings Gate (auto-adds x-audren-holdings-proof to CORS_EXTRA_ALLOW_HEADERS)
@@ -993,34 +1095,77 @@ export const CUSTOM_HOOKS = [
                             className={styles.select}
                             value={holdingsGateAsset}
                             onChange={(e) => {
-                              const nextAsset = e.target.value as 'SOL' | 'USDC'
+                              const nextAsset = e.target.value as 'SOL' | 'USDC' | 'CUSTOM'
                               setHoldingsGateAsset(nextAsset)
-                              setHoldingsGateMin(nextAsset === 'SOL' ? '20' : '300')
+                              setHoldingsGateMin(
+                                nextAsset === 'SOL' ? '20' : nextAsset === 'USDC' ? '300' : '1000000',
+                              )
                             }}
                           >
                             <option value="SOL">SOL (WSOL)</option>
                             <option value="USDC">USDC ({cluster})</option>
+                            <option value="CUSTOM">Custom SPL / Token-2022 mint</option>
                           </select>
                         </label>
-                        <label className={styles.field}>
-                          <span className={styles.fieldLabel}>
-                            Min {holdingsGateAsset} threshold
-                          </span>
+                        {holdingsGateAsset === 'CUSTOM' && (
+                          <label className={`${styles.field} ${styles.fieldFull}`}>
+                            <span className={styles.fieldLabel}>Custom token mint (Base58)</span>
+                            <input
+                              className={`${styles.input} mono`}
+                              value={holdingsGateCustomMint}
+                              onChange={(e) => setHoldingsGateCustomMint(e.target.value)}
+                              placeholder="e.g. J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn"
+                            />
+                            {holdingsGateMintError && (
+                              <span style={{ fontSize: 12, color: '#9c2d19' }}>
+                                {holdingsGateMintError}
+                              </span>
+                            )}
+                          </label>
+                        )}
+                        <label className={`${styles.checkRow} ${styles.fieldFull}`}>
                           <input
-                            className={`${styles.input} mono`}
-                            value={holdingsGateMin}
-                            onChange={(e) => setHoldingsGateMin(e.target.value)}
-                            placeholder={holdingsGateAsset === 'SOL' ? '20' : '300'}
+                            type="checkbox"
+                            checked={holdingsGateOwnershipOnly}
+                            onChange={(e) => setHoldingsGateOwnershipOnly(e.target.checked)}
                           />
+                          <span>
+                            Hidden asset ownership only (&gt;= 1 base unit: proves they hold the token without setting a minimum amount)
+                          </span>
                         </label>
+                        {!holdingsGateOwnershipOnly && (
+                          <label className={styles.field}>
+                            <span className={styles.fieldLabel}>
+                              Min {holdingsGateAsset === 'CUSTOM' ? 'base units' : `${holdingsGateAsset} threshold`}
+                            </span>
+                            <input
+                              className={`${styles.input} mono`}
+                              value={holdingsGateMin}
+                              onChange={(e) => setHoldingsGateMin(e.target.value)}
+                              placeholder={
+                                holdingsGateAsset === 'SOL' ? '20' : holdingsGateAsset === 'USDC' ? '300' : '1000000'
+                              }
+                            />
+                            {holdingsGateThresholdError && (
+                              <span style={{ fontSize: 12, color: '#9c2d19' }}>
+                                {holdingsGateThresholdError}
+                              </span>
+                            )}
+                          </label>
+                        )}
                         <label className={styles.field}>
-                          <span className={styles.fieldLabel}>Verifier domain</span>
+                          <span className={styles.fieldLabel}>Verifier domain (bare hostname)</span>
                           <input
                             className={`${styles.input} mono`}
                             value={holdingsGateDomain}
                             onChange={(e) => setHoldingsGateDomain(e.target.value)}
-                            placeholder={`${sanitizedWorkerName}.workers.dev`}
+                            placeholder={`${sanitizedWorkerName}.<your-subdomain>.workers.dev`}
                           />
+                          {holdingsGateDomainWarning && (
+                            <span style={{ fontSize: 12, color: '#8a5a00' }}>
+                              {holdingsGateDomainWarning}
+                            </span>
+                          )}
                         </label>
                       </>
                     )}

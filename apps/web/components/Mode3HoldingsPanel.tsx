@@ -2,16 +2,20 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  AlertTriangle,
   Check,
+  ChevronDown,
   Copy,
   Loader2,
   RefreshCw,
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
+  X,
 } from 'lucide-react'
 import {
   AUDREN_PROGRAM_ID,
+  AudrenBalanceProofError,
   BALANCE_PROOF_HTTP_HEADER,
   BALANCE_PROOF_SCHEMA,
   WSOL_MINT,
@@ -24,6 +28,7 @@ import {
   fromBase64,
   generateBalanceProofChallenge,
   planThresholdBalanceProof,
+  sanitizeBalanceProofInputString,
   toHex,
   verifyHoldings,
   verifyThresholdBalanceProofCrypto,
@@ -34,13 +39,8 @@ import {
   type VerifiedBalanceProofSummary,
 } from '@/lib/audren-crypto'
 import { proveJoinsplitInBrowser } from '@/lib/audren-prover'
+import { MODE3_OFFLINE_SAMPLES, type Mode3OfflineSample } from '@/lib/mode3-samples'
 import { WELL_KNOWN_TOKENS, shortHash } from '@/lib/protocol'
-
-// Real vk_id = 0 BN254 Groth16 Mode 3 proof from spec/test-vectors.json (1,000,000 lamports = 0.001 SOL).
-// Used solely by the "Load offline sample" crypto demo so visitors without a wallet can test
-// pure-JS @noble/curves/bn254 pairing verification and 1-bit tamper rejection directly in the browser.
-const SAMPLE_CANONICAL_PROOF_HEADER =
-  'eyJzY2hlbWEiOiJhdWRyZW4tYmFsYW5jZS1wcm9vZi92MSIsInByb2dyYW1JZCI6IkFVRFJCSzZrVmtRb0VHbTNFQjdzd2QzNFNVUHFySFplTkVrQjV2WldWU3YzIiwicG9vbElkIjowLCJ2a0lkIjowLCJtaW50IjoiU28xMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMiIsIm1pblRocmVzaG9sZCI6IjEwMDAwMDAiLCJ2ZXJpZmllckRvbWFpbiI6ImF1ZHJlbi54eXoiLCJjaGFsbGVuZ2VIZXgiOiJjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzIiwiZXhwaXJlc0F0VW5peCI6MjAwMDAwMDAwMCwicHJvb2ZzIjpbeyJzdWJUaHJlc2hvbGQiOiIxMDAwMDAwIiwic3VwZXJSb290SGV4IjoiMDVlMDkzNjZiMWI5NjYxOGRjNjEwNzMzNzdmYzQ0NDUzZmZlMWRhZjRhYTA3MTJkYWZlNjAwMzhhNGQ5NTNlZCIsInJvb3RSaW5nS2luZCI6MSwicm9vdFJpbmdJZHgiOjAsIm51bGxpZmllcnNIZXgiOlsiMmVmNWYzNmZhYmViYmU3YTY3ZGVhMGEwZDhiOWZkM2Y3ZGVmM2QzZDUxNmI3MDlmMzM1ZWExMDA5ODMyZmVkOSIsIjEzZGU4ZGUwOGE2MzJiMjk3YjJjYmNkNzk5MTE5OWZkNzJiM2UyNzliNGEwYTAwZDU5ZGZlZDA0Mjc2YzhhYzIiXSwib3V0Q29tbWl0bWVudHNIZXgiOlsiMGJmYzFhMWJjMDliYmZiZDkxMzIxMjczZmE4NjMyZTMzZDRhNjlmZDFhNmZiYjM5ZTc2OWRkN2RiZDMwODliOSIsIjFhODMyMTM1OGM5MGIwY2QwNGEwNzNjODA5MWRhNGEyY2ZmZGY3ODVlN2YzNThiZTg0NDk0ZDdmMmQxNGY5NDciLCIxOTU2YTkyZmNmZmRhYzNmZmY2MmFlNmZhZGY4Y2FiZGY2Y2MyNDMxZDNkMDA5MDY4NzJlNWQwOTA4MzE0ZDMyIl0sInByb29mSGV4IjoiOWE2M2NlZjZhMDViZGJiYzgzOTc4NDc1NWJiM2RkMDZjNDAxYWI5NmU1MTYwNjM1NWE0NTQxMDA5ZTdmZGY3NzBjMTliMzliYzRmOWU3YTlhODIzYjk2NzUzMjY5Njc3YzVhZWQ1NGVhNjAzZmI3M2RmYjE1YmU3ZDQxOWE1YmYwYzZlZmFjNDY3NzBhNDgxYTY5ZmM5MTg4OTBjOGY1YjllY2M0ZGFjZGIwZjBmYmIxNDY2OTM4YmYwOWNkMTYxMDAyYjFiYWY0N2FjZjE2OTE5NzE5ODAxOGM5N2YxMjJlMGZmYzEwMGQxMzMwYWFhODUwNGQ5NjhmNTM2MTY1YzI1MDFjOTkxZmU3Mzc4NzUwNzY3ZGJmMWY1OTIzNDA0NzJhZDEzMzkyZjU2ODZlOTczNzU4N2MxYjFlZTcwZTkwNDZlZGQ4YzA0M2Q0ZjAxN2ExYzFlNjI0MjM4NWRmZmQ5YWEyNTY3YmM3YWZhMTE0MDYwNzU2YWZhMmY1YjMyIn1dfQ'
 
 export interface Mode3TokenMeta {
   symbol: string
@@ -64,24 +64,57 @@ export interface Mode3HoldingsPanelProps {
   showProver?: boolean
   keys?: AudrenKeys | null
   unspentNotes?: readonly OwnedNote[]
+  /** Optional epoch-settled lane counts so the prover prioritizes durable epoch-ring roots. */
+  stableLaneCounts?: readonly bigint[]
   getTokenMeta?: (mintB58: string) => Mode3TokenMeta
   buildWitnesses?: (notes: readonly OwnedNote[]) => Promise<Mode3WitnessBatch>
   /** Optional proof JSON or compact header preloaded into the verifier. */
   initialVerifyInput?: string
+  /** Monotonic counter so re-opening the same proof from Sandbox always refreshes state. */
+  initialVerifyNonce?: number
+  /** Whether the preloaded proof uses an offline synthetic root (cannot verify live on RPC). */
+  initialVerifyIsOffline?: boolean
+  /** Optional preset sample ID from URL (`?mode=verify&sample=vip-sol`). */
+  initialSampleId?: string | null
   /** Optional jump handler to open the Free Devnet Sandbox for generating a live Devnet proof. */
   onOpenSandbox?: () => void
 }
 
 function defaultGetTokenMeta(mintB58: string): Mode3TokenMeta {
-  if (mintB58 === WSOL_MINT) return { symbol: 'SOL', decimals: 9 }
+  if (mintB58 === WSOL_MINT) return { symbol: 'SOL', decimals: 9, decimalsKnown: true }
   const wk = Object.prototype.hasOwnProperty.call(WELL_KNOWN_TOKENS, mintB58)
     ? WELL_KNOWN_TOKENS[mintB58]
     : undefined
-  if (wk) return { symbol: wk.symbol, decimals: wk.decimals }
-  return { symbol: shortHash(mintB58, 4, 4), decimals: 6 }
+  if (wk) return { symbol: wk.symbol, decimals: wk.decimals, decimalsKnown: true }
+  return { symbol: shortHash(mintB58, 4, 4), decimals: 0, decimalsKnown: false }
 }
 
 const U64_MAX = 0xffff_ffff_ffff_ffffn
+const USDC_MAINNET_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+const USDC_DEVNET_MINT = '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU'
+const CLASSIC_TOKEN_PROGRAM_ID = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'
+const TOKEN_2022_PROGRAM_ID = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb'
+
+function normalizeHostnameInput(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/\/.*$/, '')
+    .trim()
+}
+
+function validateDomainUi(domain: string): string | null {
+  const clean = normalizeHostnameInput(domain)
+  if (!clean) return 'Enter the website or app hostname asking for the proof (for example: audren.xyz).'
+  if (clean.length > 128) return 'Verifier domain must be 128 characters or fewer.'
+  for (let i = 0; i < clean.length; i++) {
+    const c = clean.charCodeAt(i)
+    if (c < 0x21 || c > 0x7e) {
+      return 'Verifier domain must contain only standard ASCII characters with no spaces.'
+    }
+  }
+  return null
+}
 
 function formatBaseUnits(amount: bigint, decimals: number): string {
   if (decimals <= 0) return amount.toString()
@@ -104,32 +137,133 @@ function formatExactBaseUnits(amount: bigint, decimals: number): string {
   return frac ? `${whole.toString()}.${frac}` : whole.toString()
 }
 
-function parseHumanToBaseUnits(raw: string, decimals: number): bigint | null {
+function formatThresholdLabel(amount: bigint, meta: Mode3TokenMeta): string {
+  if (amount === 1n) {
+    return `holds ${meta.symbol} (exact amount hidden)`
+  }
+  if (meta.decimalsKnown === false) {
+    return `>= ${amount.toString()} base units of ${meta.symbol} (token decimals unverified)`
+  }
+  return `>= ${formatBaseUnits(amount, meta.decimals)} ${meta.symbol}`
+}
+
+function parseHumanToBaseUnits(
+  raw: string,
+  decimals: number,
+): { value: bigint } | { error: string } {
   const s = raw.trim().replace(/,/g, '')
-  if (!/^\d+(\.\d+)?$/.test(s)) return null
-  const [wholePart, fracPart = ''] = s.split('.')
-  if (fracPart.length > decimals) return null
-  const paddedFrac = fracPart.padEnd(decimals, '0')
-  const combined = `${wholePart}${paddedFrac}`
+  if (!s) return { error: 'Enter a minimum amount.' }
+  if (s.startsWith('-')) return { error: 'Amount must be greater than 0.' }
+  if (s === '0' || /^0+\.?0*$/.test(s)) {
+    return {
+      error: 'Minimum must be greater than 0 (switch to "Hidden asset" mode to prove you hold any non-zero amount).',
+    }
+  }
+  const normalized = s.startsWith('.') ? `0${s}` : s.endsWith('.') ? s.slice(0, -1) : s
+  if (!/^\d+(\.\d+)?$/.test(normalized)) {
+    return { error: 'Enter a valid number (for example: 20 or 0.5).' }
+  }
+  const [wholePart = '0', fracPart = ''] = normalized.split('.')
+  if (fracPart.length > decimals) {
+    return { error: `Enter an amount with at most ${decimals} decimal places.` }
+  }
   try {
-    const val = BigInt(combined)
-    return val > 0n && val <= U64_MAX ? val : null
+    const val = BigInt(`${wholePart}${fracPart.padEnd(decimals, '0')}`)
+    if (val <= 0n) return { error: 'Amount must be greater than 0.' }
+    if (val > U64_MAX) return { error: 'Amount exceeds the maximum supported Solana token amount.' }
+    return { value: val }
   } catch {
-    return null
+    return { error: 'Enter a valid positive number.' }
   }
 }
 
-function parseProofInput(raw: string): ThresholdBalanceProof {
+function parseProofInputFriendly(raw: string): ThresholdBalanceProof {
   const trimmed = raw.trim()
-  if (!trimmed) throw new Error('Paste a Mode 3 proof JSON or X-Audren-Holdings-Proof header')
-  if (trimmed.startsWith('{')) {
-    const parsed = JSON.parse(trimmed) as ThresholdBalanceProof
-    if (!parsed || typeof parsed !== 'object' || parsed.schema !== BALANCE_PROOF_SCHEMA) {
-      throw new Error(`Expected schema "${BALANCE_PROOF_SCHEMA}"`)
-    }
-    return parsed
+  if (!trimmed) {
+    throw new Error('Paste a holdings proof token (or click one of the sample proofs above to try it out).')
   }
-  return decodeBalanceProofHeader(trimmed)
+  if (/^https?:\/\//i.test(trimmed)) {
+    throw new Error(
+      'That looks like a URL, not a holdings proof. Paste the X-Audren-Holdings-Proof token or JSON payload instead.',
+    )
+  }
+  if (/^aud1[a-z0-9]{20,}$/i.test(trimmed)) {
+    throw new Error(
+      'That is an Audren private receiving address (aud1…), not a holdings proof. Paste a Mode 3 proof token or try a sample above.',
+    )
+  }
+  if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(trimmed)) {
+    throw new Error(
+      'That looks like a Solana address, not a holdings proof. Mode 3 proofs are ~1,600-character tokens or JSON payloads (try a sample above to see one).',
+    )
+  }
+
+  const cleaned = sanitizeBalanceProofInputString(trimmed)
+  if (!cleaned) {
+    throw new Error('Paste a holdings proof token or JSON payload.')
+  }
+
+  if (cleaned.startsWith('{')) {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(cleaned)
+    } catch {
+      throw new Error(
+        'Incomplete or malformed JSON: make sure you copied the entire proof from the opening "{" to the closing "}".',
+      )
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Proof JSON must be a JSON object.')
+    }
+    const obj = parsed as Record<string, unknown>
+    if (
+      typeof obj.commitment === 'string' &&
+      typeof obj.stealthOwner === 'string' &&
+      obj.schema !== BALANCE_PROOF_SCHEMA
+    ) {
+      throw new Error(
+        'That looks like a Mode 1 single-payment receipt. Use the Single-Note Receipt verifier inside Wallet → Proofs / Audit instead.',
+      )
+    }
+    if (obj.schema !== BALANCE_PROOF_SCHEMA) {
+      throw new Error(
+        `Unrecognized proof format (expected "${BALANCE_PROOF_SCHEMA}", got "${String(obj.schema ?? 'none')}").`,
+      )
+    }
+    if (
+      typeof obj.programId !== 'string' ||
+      typeof obj.poolId !== 'number' ||
+      typeof obj.mint !== 'string' ||
+      typeof obj.minThreshold !== 'string' ||
+      typeof obj.verifierDomain !== 'string' ||
+      typeof obj.challengeHex !== 'string' ||
+      !Array.isArray(obj.proofs) ||
+      obj.proofs.length === 0
+    ) {
+      throw new Error(
+        'Incomplete holdings proof JSON: required fields (mint, minThreshold, verifierDomain, challengeHex, or proofs) are missing.',
+      )
+    }
+    return parsed as ThresholdBalanceProof
+  }
+
+  if (cleaned.length < 100) {
+    throw new Error(
+      'Could not decode that text as a Mode 3 proof token. Make sure you copied the full X-Audren-Holdings-Proof token (or click a sample proof above).',
+    )
+  }
+
+  try {
+    return decodeBalanceProofHeader(cleaned)
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : ''
+    if (/base64url|json payload|balance proof header/i.test(detail)) {
+      throw new Error(
+        'Could not decode that text as a Mode 3 proof token. Make sure you copied the full X-Audren-Holdings-Proof token (or click a sample proof above).',
+      )
+    }
+    throw err
+  }
 }
 
 const EMPTY_NOTES: readonly OwnedNote[] = []
@@ -148,26 +282,18 @@ export function Mode3HoldingsPanel({
   showProver = false,
   keys = null,
   unspentNotes = EMPTY_NOTES,
+  stableLaneCounts,
   getTokenMeta = defaultGetTokenMeta,
   buildWitnesses,
   initialVerifyInput = '',
+  initialVerifyNonce = 0,
+  initialVerifyIsOffline = false,
+  initialSampleId = null,
   onOpenSandbox,
 }: Mode3HoldingsPanelProps) {
   const [verifyCluster, setVerifyCluster] = useState<'mainnet' | 'devnet'>(initialCluster)
   const activeCluster = allowClusterSwitch ? verifyCluster : initialCluster
 
-  useEffect(() => {
-    let active = true
-    void Promise.resolve().then(() => {
-      if (!active) return
-      setVerifyCluster(initialCluster)
-    })
-    return () => {
-      active = false
-    }
-  }, [initialCluster])
-
-  // Group unspent notes by mint for the prover asset picker
   const mintGroups = useMemo(() => {
     const byMint = new Map<string, { mint: string; notes: OwnedNote[]; total: bigint }>()
     for (const n of unspentNotes) {
@@ -184,7 +310,7 @@ export function Mode3HoldingsPanel({
     return Array.from(byMint.values()).sort((a, b) => (b.total > a.total ? 1 : -1))
   }, [unspentNotes])
 
-  // Prover state (challenge initialized on client mount to avoid SSR hydration mismatch)
+  // Prover state
   const [selectedMint, setSelectedMint] = useState<string>('')
   const [proofKind, setProofKind] = useState<'ownership' | 'threshold'>('threshold')
   const [thresholdText, setThresholdText] = useState<string>('')
@@ -199,6 +325,8 @@ export function Mode3HoldingsPanel({
   const [generatedHeader, setGeneratedHeader] = useState<string>('')
   const [generatedElapsedMs, setGeneratedElapsedMs] = useState<number | null>(null)
   const [copiedKey, setCopiedKey] = useState<'json' | 'header' | null>(null)
+  const proveSeqRef = useRef(0)
+  const proveAbortRef = useRef<AbortController | null>(null)
 
   useEffect(() => {
     if (!showProver) return
@@ -212,44 +340,54 @@ export function Mode3HoldingsPanel({
     }
   }, [showProver])
 
+  useEffect(() => {
+    return () => {
+      proveAbortRef.current?.abort()
+    }
+  }, [])
+
   // Verifier state
   const [verifyInput, setVerifyInput] = useState<string>(initialVerifyInput)
+  const [showPolicyFields, setShowPolicyFields] = useState<boolean>(false)
   const [expectedDomain, setExpectedDomain] = useState<string>('')
   const [expectedChallenge, setExpectedChallenge] = useState<string>('')
   const [expectedMint, setExpectedMint] = useState<string>('')
   const [expectedThresholdInput, setExpectedThresholdInput] = useState<string>('')
   const [thresholdInputMode, setThresholdInputMode] = useState<'token' | 'base'>('token')
-  const [requireExpiry, setRequireExpiry] = useState<boolean>(true)
-  const [isOfflineSampleLoaded, setIsOfflineSampleLoaded] = useState<boolean>(false)
+  const [requireExpiry, setRequireExpiry] = useState<boolean>(false)
+  const [activeSample, setActiveSample] = useState<Mode3OfflineSample | null>(null)
+  const [isOfflineSynthetic, setIsOfflineSynthetic] = useState<boolean>(initialVerifyIsOffline)
   const [untamperedBackup, setUntamperedBackup] = useState<string | null>(null)
   const [verifying, setVerifying] = useState<boolean>(false)
-  const [verifyVerdict, setVerifyVerdict] = useState<'valid' | 'invalid' | null>(null)
+  const [verifyVerdict, setVerifyVerdict] = useState<'valid' | 'invalid' | 'error' | null>(null)
+  const [verifyErrorCode, setVerifyErrorCode] = useState<string | null>(null)
   const [verifyDetail, setVerifyDetail] = useState<string | null>(null)
   const [verifiedClaim, setVerifiedClaim] = useState<{
     summary: VerifiedBalanceProofSummary
     verifierDomain: string
     challengeHex: string
+    meta: Mode3TokenMeta
+    mode: 'live' | 'offline'
+    cluster: 'mainnet' | 'devnet'
   } | null>(null)
   const verifySeqRef = useRef(0)
 
   useEffect(() => {
-    if (!initialVerifyInput) return
     let active = true
     void Promise.resolve().then(() => {
       if (!active) return
       verifySeqRef.current += 1
       setVerifying(false)
-      setVerifyInput(initialVerifyInput)
-      setIsOfflineSampleLoaded(false)
-      setUntamperedBackup(null)
+      setVerifyCluster(initialCluster)
       setVerifyVerdict(null)
+      setVerifyErrorCode(null)
       setVerifyDetail(null)
       setVerifiedClaim(null)
     })
     return () => {
       active = false
     }
-  }, [initialVerifyInput])
+  }, [initialCluster])
 
   const activeGroup = useMemo(() => {
     return mintGroups.find((g) => g.mint === selectedMint) ?? mintGroups[0] ?? null
@@ -264,43 +402,47 @@ export function Mode3HoldingsPanel({
         .reduce((acc, n) => acc + n.amount, 0n)
     : 0n
 
+  const parsedThreshold = useMemo(() => {
+    if (!activeGroup || !activeMeta) return null
+    if (proofKind === 'ownership') return { value: 1n }
+    return thresholdText.trim() ? parseHumanToBaseUnits(thresholdText, activeMeta.decimals) : null
+  }, [activeGroup, activeMeta, proofKind, thresholdText])
+
   const plannedThresholdUnits =
-    !activeGroup || !activeMeta
-      ? null
-      : proofKind === 'ownership'
-        ? 1n
-        : thresholdText.trim()
-          ? parseHumanToBaseUnits(thresholdText, activeMeta.decimals)
-          : null
+    parsedThreshold && 'value' in parsedThreshold ? parsedThreshold.value : null
 
   const livePlan =
     activeGroup && plannedThresholdUnits
       ? planThresholdBalanceProof(
           filterNotesByMint(activeGroup.notes, activeGroup.mint),
           plannedThresholdUnits,
+          stableLaneCounts ? { stableLaneCounts } : undefined,
         )
       : null
+
+  const normalizedProverDomain = normalizeHostnameInput(verifierDomain)
+  const domainWasUrlNormalized =
+    verifierDomain.trim().length > 0 && normalizedProverDomain !== verifierDomain.trim()
 
   const proverDisabledReason = useMemo(() => {
     if (!activeGroup || !activeMeta) return null
     if (proofKind === 'threshold' && activeMeta.decimalsKnown === false) {
-      return `Token decimals for ${activeMeta.symbol} are not resolved yet. Resolve metadata on the balance card or switch to Hidden asset (>= 1).`
+      return `Token decimals for ${activeMeta.symbol} are unknown. Resolve metadata on the balance card or switch to "Hidden asset" mode.`
     }
     if (proofKind === 'threshold' && !thresholdText.trim()) {
-      return `Enter a minimum ${activeMeta.symbol} threshold or pick a preset above.`
+      return `Enter a minimum ${activeMeta.symbol} amount (or tap 25% / 50% / 100%).`
     }
-    if (proofKind === 'threshold' && !plannedThresholdUnits) {
-      return `Enter a positive amount within ${activeMeta.decimals} decimal places.`
+    if (proofKind === 'threshold' && parsedThreshold && 'error' in parsedThreshold) {
+      return parsedThreshold.error
     }
     if (!livePlan) {
-      return `Threshold exceeds max provable ${formatBaseUnits(maxProvableUnits, activeMeta.decimals)} ${activeMeta.symbol} (top 16 unspent notes).`
+      return `Threshold exceeds your max provable ${formatBaseUnits(maxProvableUnits, activeMeta.decimals)} ${activeMeta.symbol} (top 16 unspent notes).`
     }
-    if (!verifierDomain.trim()) {
-      return 'Enter a verifier domain (for example: audren.xyz).'
-    }
+    const domErr = validateDomainUi(verifierDomain)
+    if (domErr) return domErr
     const cleanChal = challengeHex.trim().replace(/^0x/i, '')
     if (!/^[0-9a-fA-F]{64}$/.test(cleanChal)) {
-      return 'Challenge must be 64 hex characters (32 bytes).'
+      return 'Challenge must be 64 hex characters (click "New challenge" to generate one).'
     }
     return null
   }, [
@@ -308,7 +450,7 @@ export function Mode3HoldingsPanel({
     activeMeta,
     proofKind,
     thresholdText,
-    plannedThresholdUnits,
+    parsedThreshold,
     livePlan,
     maxProvableUnits,
     verifierDomain,
@@ -318,7 +460,7 @@ export function Mode3HoldingsPanel({
   const verifierPreviewMint = useMemo(() => {
     if (expectedMint.trim()) return expectedMint.trim()
     try {
-      const parsedMint = verifyInput.trim() ? parseProofInput(verifyInput).mint : ''
+      const parsedMint = verifyInput.trim() ? parseProofInputFriendly(verifyInput).mint : ''
       return typeof parsedMint === 'string' && parsedMint.trim() ? parsedMint.trim() : WSOL_MINT
     } catch {
       return WSOL_MINT
@@ -326,6 +468,8 @@ export function Mode3HoldingsPanel({
   }, [expectedMint, verifyInput])
 
   const verifierPreviewMeta = getTokenMeta(verifierPreviewMint)
+  const effectiveThresholdInputMode: 'token' | 'base' =
+    verifierPreviewMeta.decimalsKnown === false ? 'base' : thresholdInputMode
 
   const copyText = useCallback((value: string, tag: 'json' | 'header') => {
     if (!value) return
@@ -338,18 +482,19 @@ export function Mode3HoldingsPanel({
   const handleGenerateProof = async () => {
     if (!keys || !activeGroup || !activeMeta || !buildWitnesses || proving) return
     setProveError(null)
-    const cleanDomain = verifierDomain.trim()
-    if (!cleanDomain) {
-      setProveError('Verifier domain is required (for example: audren.xyz).')
+    const domErr = validateDomainUi(verifierDomain)
+    if (domErr) {
+      setProveError(domErr)
       return
     }
+    const cleanDomain = normalizeHostnameInput(verifierDomain)
     const cleanChallenge = challengeHex.trim().replace(/^0x/i, '')
     if (!/^[0-9a-fA-F]{64}$/.test(cleanChallenge)) {
-      setProveError('Challenge must be a 64-character hex string (32 bytes).')
+      setProveError('Challenge must be 64 hex characters (click "New challenge").')
       return
     }
     if (!plannedThresholdUnits || plannedThresholdUnits < 1n) {
-      setProveError('Enter a positive threshold amount within token decimals.')
+      setProveError('Enter a positive threshold amount.')
       return
     }
     if (!livePlan) {
@@ -359,30 +504,35 @@ export function Mode3HoldingsPanel({
       return
     }
 
+    const mySeq = ++proveSeqRef.current
+    proveAbortRef.current?.abort()
+    const controller = new AbortController()
+    proveAbortRef.current = controller
+
     setProving(true)
-    setProveProgress('Reconstructing Merkle witnesses…')
+    setProveProgress('Syncing Merkle witness…')
     const t0 = nowMs()
     try {
-      const flatNotes = livePlan.chunks.flatMap((c) => c.notes)
+      const flatNotes = livePlan.chunks.flatMap((ch) => ch.notes)
       const witnessBatch = await buildWitnesses(flatNotes)
-      const subInputs = []
-      let offset = 0
-      for (const chunk of livePlan.chunks) {
-        const merklePaths = witnessBatch.paths.slice(offset, offset + chunk.notes.length)
-        offset += chunk.notes.length
-        subInputs.push({
+      if (proveSeqRef.current !== mySeq || controller.signal.aborted) return
+
+      let pathOffset = 0
+      const subInputs = livePlan.chunks.map((chunk) => {
+        const chunkPaths = witnessBatch.paths.slice(pathOffset, pathOffset + chunk.notes.length)
+        pathOffset += chunk.notes.length
+        return {
           notes: chunk.notes,
-          merklePaths,
+          merklePaths: chunkPaths,
           subThreshold: chunk.subThreshold,
           superRoot: witnessBatch.superRoot,
           rootRingKind: witnessBatch.rootRingKind,
           rootRingIdx: witnessBatch.rootRingIdx,
-        })
-      }
+        }
+      })
 
       const expiresAtUnix = expirySec > 0 ? nowUnixSec() + expirySec : 0
-
-      const prepared = buildThresholdBalanceWitnesses({
+      const bundle = buildThresholdBalanceWitnesses({
         keys,
         programId: AUDREN_PROGRAM_ID,
         poolId: 0,
@@ -395,28 +545,44 @@ export function Mode3HoldingsPanel({
         subInputs,
       })
 
-      const proved = []
-      for (let i = 0; i < prepared.subWitnesses.length; i++) {
+      const provedOutputs = []
+      for (let i = 0; i < bundle.subWitnesses.length; i++) {
+        if (proveSeqRef.current !== mySeq || controller.signal.aborted) return
         setProveProgress(
-          `Proving BN254 Groth16 sub-proof ${i + 1}/${prepared.subWitnesses.length} in Web Worker…`,
+          `Generating proof ${i + 1} of ${bundle.subWitnesses.length} on your device…`,
         )
-        const { result } = await proveJoinsplitInBrowser(prepared.subWitnesses[i]!.witness)
-        proved.push(result)
+        const sw = bundle.subWitnesses[i]!
+        const { result } = await proveJoinsplitInBrowser(sw.witness)
+        if (proveSeqRef.current !== mySeq || controller.signal.aborted) return
+        provedOutputs.push(result)
       }
+      if (proveSeqRef.current !== mySeq || controller.signal.aborted) return
 
-      const proof = assembleThresholdBalanceProof(prepared, proved)
-      const jsonStr = JSON.stringify(proof, null, 2)
-      const headerStr = encodeBalanceProofHeader(proof)
-      setGeneratedProofJson(jsonStr)
-      setGeneratedHeader(headerStr)
+      const proof = assembleThresholdBalanceProof(bundle, provedOutputs)
+      const header = encodeBalanceProofHeader(proof)
+      const prettyJson = JSON.stringify(proof, null, 2)
+      setGeneratedProofJson(prettyJson)
+      setGeneratedHeader(header)
       setGeneratedElapsedMs(Math.round(nowMs() - t0))
-      setProveProgress(null)
     } catch (err) {
-      setProveError(err instanceof Error ? err.message : 'Failed to generate Mode 3 holdings proof')
-      setProveProgress(null)
+      if (proveSeqRef.current !== mySeq || controller.signal.aborted) return
+      setProveError(
+        err instanceof Error ? err.message : 'Could not generate holdings proof. Try syncing first.',
+      )
     } finally {
-      setProving(false)
+      if (proveSeqRef.current === mySeq) {
+        setProving(false)
+        setProveProgress(null)
+      }
     }
+  }
+
+  const handleCancelProve = () => {
+    proveSeqRef.current += 1
+    proveAbortRef.current?.abort()
+    setProving(false)
+    setProveProgress(null)
+    setProveError('Proof generation cancelled.')
   }
 
   const runVerification = useCallback(
@@ -430,49 +596,52 @@ export function Mode3HoldingsPanel({
         thresholdStr?: string
         thresholdMode?: 'token' | 'base'
         requireExp?: boolean
+        clusterOverride?: 'mainnet' | 'devnet'
       },
     ) => {
       const mySeq = ++verifySeqRef.current
+      const targetCluster = overrides?.clusterOverride ?? activeCluster
       setVerifying(true)
       setVerifyVerdict(null)
+      setVerifyErrorCode(null)
       setVerifyDetail(null)
       setVerifiedClaim(null)
       const t0 = nowMs()
       try {
         const raw = overrides?.rawInput ?? verifyInput
-        const proof = parseProofInput(raw)
+        const proof = parseProofInputFriendly(raw)
         const rawDom = overrides?.domain ?? expectedDomain
         const rawChal = overrides?.challenge ?? expectedChallenge
         const rawMint = overrides?.mint ?? expectedMint
         const rawThr = overrides?.thresholdStr ?? expectedThresholdInput
-        const thrMode = overrides?.thresholdMode ?? thresholdInputMode
+        const thrMode = overrides?.thresholdMode ?? effectiveThresholdInputMode
         const reqExp = overrides?.requireExp ?? requireExpiry
 
-        const expDomain = rawDom.trim() || proof.verifierDomain
+        const expDomain = rawDom.trim() ? normalizeHostnameInput(rawDom) : proof.verifierDomain
         const expChallenge = (rawChal.trim() || proof.challengeHex).replace(/^0x/i, '')
         const expMint = rawMint.trim() || proof.mint
-        const meta = getTokenMeta(expMint)
+        let meta: Mode3TokenMeta = getTokenMeta(expMint)
 
         let expThresholdBase: string
         if (!rawThr.trim()) {
           expThresholdBase = proof.minThreshold
-        } else if (thrMode === 'base') {
-          if (!/^\d+$/.test(rawThr.trim())) {
-            throw new Error('Expected minimum threshold must be a positive decimal integer in base units')
-          }
-          expThresholdBase = rawThr.trim()
-        } else {
-          const parsedUnits = parseHumanToBaseUnits(rawThr, meta.decimals)
-          if (!parsedUnits) {
+        } else if (thrMode === 'base' || meta.decimalsKnown === false) {
+          const cleanInt = rawThr.trim().replace(/,/g, '')
+          if (!/^\d+$/.test(cleanInt) || BigInt(cleanInt) < 1n || BigInt(cleanInt) > U64_MAX) {
             throw new Error(
-              `Expected minimum ${meta.symbol} must be a positive number within ${meta.decimals} decimals`,
+              meta.decimalsKnown === false
+                ? `Token decimals for ${meta.symbol} are unknown. Enter a whole integer in base units.`
+                : 'Expected minimum threshold must be a positive whole number in base units.',
             )
           }
-          expThresholdBase = parsedUnits.toString()
+          expThresholdBase = cleanInt
+        } else {
+          const parsedUnits = parseHumanToBaseUnits(rawThr, meta.decimals)
+          if ('error' in parsedUnits) {
+            throw new Error(parsedUnits.error)
+          }
+          expThresholdBase = parsedUnits.value.toString()
         }
-
-        const inspectedDirectly =
-          !rawDom.trim() || !rawChal.trim() || !rawMint.trim() || !rawThr.trim()
 
         const expectation = {
           programId: AUDREN_PROGRAM_ID,
@@ -489,29 +658,34 @@ export function Mode3HoldingsPanel({
           const summary = verifyThresholdBalanceProofCrypto(proof, expectation)
           if (verifySeqRef.current !== mySeq) return
           const elapsed = Math.round(nowMs() - t0)
-          const thresholdDisp =
-            summary.provenThreshold === 1n
-              ? `hidden ${meta.symbol} ownership (>= 1 base unit)`
-              : `>= ${formatBaseUnits(summary.provenThreshold, meta.decimals)} ${meta.symbol}`
-          const noExpiryNote =
-            summary.expiresAtUnix === 0n ? ' · no expiry set (expiresAtUnix = 0)' : ''
+          const thresholdDisp = formatThresholdLabel(summary.provenThreshold, meta)
           setVerifyVerdict('valid')
-          setVerifiedClaim({ summary, verifierDomain: expDomain, challengeHex: expChallenge })
+          setVerifiedClaim({
+            summary,
+            verifierDomain: expDomain,
+            challengeHex: expChallenge,
+            meta,
+            mode: 'offline',
+            cluster: targetCluster,
+          })
           setVerifyDetail(
-            `Groth16 pairing valid (${elapsed} ms, offline crypto only · live Solana root and unspentness not queried) · ${thresholdDisp} · ${summary.subProofCount} sub-proof${summary.subProofCount === 1 ? '' : 's'} · ${summary.uniqueNullifiers.length} nullifiers${noExpiryNote}${inspectedDirectly ? ' · confirm domain, challenge, mint, and threshold match your own expectation' : ''}`,
+            `Cryptographic proof valid (${elapsed} ms, offline check only; live Solana unspentness not queried) · ${thresholdDisp}`,
           )
           return
         }
 
+        let resolvedOnChainDecimals: number | null = null
         const summary = await verifyHoldings(proof, expectation, {
           commitment: 'confirmed',
           fetchMultipleAccountsWithOwner: async (addresses, commitment) => {
+            const needMintDecimals = meta.decimalsKnown === false
+            const queryAddrs = needMintDecimals ? [...addresses, expMint] : [...addresses]
             const res = await fetch('/api/rpc/accounts', {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
               body: JSON.stringify({
-                cluster: activeCluster,
-                addresses,
+                cluster: targetCluster,
+                addresses: queryAddrs,
                 commitment,
               }),
             })
@@ -524,11 +698,29 @@ export function Mode3HoldingsPanel({
               !res.ok ||
               !Array.isArray(json.accounts) ||
               !Array.isArray(json.owners) ||
-              json.owners.length !== json.accounts.length
+              json.owners.length !== json.accounts.length ||
+              json.accounts.length !== queryAddrs.length
             ) {
-              throw new Error(json.error ?? `RPC accounts proxy failed (HTTP ${res.status})`)
+              throw new AudrenBalanceProofError(
+                'RPC_ERROR',
+                json.error ?? `Solana RPC proxy returned HTTP ${res.status}`,
+              )
             }
-            return json.accounts.map((rawB64, idx) => {
+            if (needMintDecimals) {
+              const mintB64 = json.accounts[queryAddrs.length - 1]
+              const mintOwner = json.owners[queryAddrs.length - 1]
+              if (
+                typeof mintB64 === 'string' &&
+                mintB64.length > 0 &&
+                (mintOwner === CLASSIC_TOKEN_PROGRAM_ID || mintOwner === TOKEN_2022_PROGRAM_ID)
+              ) {
+                const mintBytes = fromBase64(mintB64)
+                if (mintBytes.byteLength >= 82 && mintBytes[45] === 1 && mintBytes[44]! <= 18) {
+                  resolvedOnChainDecimals = mintBytes[44]!
+                }
+              }
+            }
+            return json.accounts.slice(0, addresses.length).map((rawB64, idx) => {
               const owner = json.owners![idx]
               const hasData = rawB64 !== null && rawB64 !== undefined
               const hasOwner = typeof owner === 'string' && owner.length > 0
@@ -536,7 +728,10 @@ export function Mode3HoldingsPanel({
                 return null
               }
               if (!hasData || !hasOwner || typeof rawB64 !== 'string') {
-                throw new Error('RPC accounts proxy returned malformed account entry')
+                throw new AudrenBalanceProofError(
+                  'RPC_ERROR',
+                  'Solana RPC proxy returned a malformed account entry.',
+                )
               }
               return {
                 owner,
@@ -547,23 +742,40 @@ export function Mode3HoldingsPanel({
         })
 
         if (verifySeqRef.current !== mySeq) return
+        if (resolvedOnChainDecimals !== null) {
+          meta = { ...meta, decimals: resolvedOnChainDecimals, decimalsKnown: true }
+        }
         const elapsed = Math.round(nowMs() - t0)
-        const thresholdDisp =
-          summary.provenThreshold === 1n
-            ? `hidden ${meta.symbol} ownership (>= 1 base unit)`
-            : `>= ${formatBaseUnits(summary.provenThreshold, meta.decimals)} ${meta.symbol}`
-        const noExpiryNote =
-          summary.expiresAtUnix === 0n ? ' · no expiry set (expiresAtUnix = 0)' : ''
+        const thresholdDisp = formatThresholdLabel(summary.provenThreshold, meta)
         setVerifyVerdict('valid')
-        setVerifiedClaim({ summary, verifierDomain: expDomain, challengeHex: expChallenge })
+        setVerifiedClaim({
+          summary,
+          verifierDomain: expDomain,
+          challengeHex: expChallenge,
+          meta,
+          mode: 'live',
+          cluster: targetCluster,
+        })
         setVerifyDetail(
-          `Live unspent on ${activeCluster} (${elapsed} ms, pure-JS BN254 pairing + 1 RPC batch) · ${thresholdDisp} · ${summary.subProofCount} sub-proof${summary.subProofCount === 1 ? '' : 's'} · ${summary.uniqueNullifiers.length} unspent nullifiers · GlobalRootHistory verified${noExpiryNote}${inspectedDirectly ? ' · confirm domain, challenge, mint, and threshold match your own expectation' : ''}`,
+          `Confirmed live & unspent on Solana ${targetCluster === 'mainnet' ? 'Mainnet' : 'Devnet'} (${elapsed} ms · 1 RPC check) · ${thresholdDisp}`,
         )
       } catch (err) {
         if (verifySeqRef.current !== mySeq) return
-        setVerifyVerdict('invalid')
         setVerifiedClaim(null)
-        setVerifyDetail(err instanceof Error ? err.message : 'Mode 3 proof verification failed')
+        const isRpcOutage =
+          (err instanceof AudrenBalanceProofError && err.code === 'RPC_ERROR') ||
+          (err instanceof TypeError && /failed to fetch|networkerror|load failed/i.test(err.message))
+        if (isRpcOutage) {
+          setVerifyVerdict('error')
+          setVerifyErrorCode('RPC_ERROR')
+          setVerifyDetail(
+            `${err instanceof Error ? err.message : 'Could not reach Solana RPC'}. Check your internet connection or click "Verify crypto (offline)" to inspect the math without RPC.`,
+          )
+          return
+        }
+        setVerifyVerdict('invalid')
+        setVerifyErrorCode(err instanceof AudrenBalanceProofError ? err.code : null)
+        setVerifyDetail(err instanceof Error ? err.message : 'Holdings proof verification failed.')
       } finally {
         if (verifySeqRef.current === mySeq) {
           setVerifying(false)
@@ -576,80 +788,123 @@ export function Mode3HoldingsPanel({
       expectedChallenge,
       expectedMint,
       expectedThresholdInput,
-      thresholdInputMode,
+      effectiveThresholdInputMode,
       requireExpiry,
       getTokenMeta,
       activeCluster,
     ],
   )
 
-  const handleLoadGeneratedIntoVerifier = (autoVerifyLive: boolean) => {
-    if (!generatedProofJson) return
-    try {
-      const parsed = parseProofInput(generatedProofJson)
-      const meta = getTokenMeta(parsed.mint)
-      const thresholdFormatted =
-        thresholdInputMode === 'base'
-          ? parsed.minThreshold
-          : formatExactBaseUnits(BigInt(parsed.minThreshold), meta.decimals)
-      const reqExp = Number(parsed.expiresAtUnix) > 0
+  const handleLoadOfflineSample = useCallback(
+    (sample: Mode3OfflineSample) => {
       verifySeqRef.current += 1
       setVerifying(false)
-      setVerifyInput(generatedProofJson)
-      setExpectedDomain(parsed.verifierDomain)
-      setExpectedChallenge(parsed.challengeHex)
-      setExpectedMint(parsed.mint)
-      setExpectedThresholdInput(thresholdFormatted)
-      setRequireExpiry(reqExp)
-      setIsOfflineSampleLoaded(false)
+      setVerifyInput(sample.header)
+      setExpectedDomain('')
+      setExpectedChallenge('')
+      setExpectedMint('')
+      setExpectedThresholdInput('')
+      setRequireExpiry(false)
+      setActiveSample(sample)
+      setIsOfflineSynthetic(true)
+      setUntamperedBackup(null)
+      void runVerification('offline', {
+        rawInput: sample.header,
+        domain: '',
+        challenge: '',
+        mint: '',
+        thresholdStr: '',
+        requireExp: false,
+      })
+    },
+    [runVerification],
+  )
+
+  // Handle Sandbox -> Verifier handoff (including repeat clicks via nonce)
+  useEffect(() => {
+    if (!initialVerifyInput) return
+    let active = true
+    void Promise.resolve().then(() => {
+      if (!active) return
+      verifySeqRef.current += 1
+      setVerifying(false)
+      setVerifyInput(initialVerifyInput)
+      setActiveSample(null)
+      setIsOfflineSynthetic(initialVerifyIsOffline)
+      setExpectedDomain('')
+      setExpectedChallenge('')
+      setExpectedMint('')
+      setExpectedThresholdInput('')
+      setRequireExpiry(false)
       setUntamperedBackup(null)
       setVerifyVerdict(null)
+      setVerifyErrorCode(null)
       setVerifyDetail(null)
       setVerifiedClaim(null)
-      if (autoVerifyLive) {
-        void runVerification('live', {
-          rawInput: generatedProofJson,
-          domain: parsed.verifierDomain,
-          challenge: parsed.challengeHex,
-          mint: parsed.mint,
-          thresholdStr: thresholdFormatted,
-          thresholdMode: thresholdInputMode,
-          requireExp: reqExp,
-        })
-      }
-    } catch {
-      // ignore if generated JSON somehow unparseable
+    })
+    return () => {
+      active = false
+    }
+  }, [initialVerifyInput, initialVerifyNonce, initialVerifyIsOffline])
+
+  // Auto-load requested preset sample from landing page deep-link (?mode=verify&sample=vip-sol)
+  const loadedInitialSampleRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (!initialSampleId || initialVerifyInput || loadedInitialSampleRef.current === initialSampleId) {
+      return
+    }
+    const found = MODE3_OFFLINE_SAMPLES.find((s) => s.id === initialSampleId)
+    if (!found) return
+    loadedInitialSampleRef.current = initialSampleId
+    let active = true
+    void Promise.resolve().then(() => {
+      if (!active) return
+      handleLoadOfflineSample(found)
+    })
+    return () => {
+      active = false
+    }
+  }, [initialSampleId, initialVerifyInput, handleLoadOfflineSample])
+
+  const handleLoadGeneratedIntoVerifier = (autoVerifyLive: boolean) => {
+    if (!generatedHeader) return
+    verifySeqRef.current += 1
+    setVerifying(false)
+    setVerifyInput(generatedHeader)
+    setActiveSample(null)
+    setIsOfflineSynthetic(false)
+    setExpectedDomain('')
+    setExpectedChallenge('')
+    setExpectedMint('')
+    setExpectedThresholdInput('')
+    setRequireExpiry(expirySec > 0)
+    setUntamperedBackup(null)
+    setVerifyVerdict(null)
+    setVerifyErrorCode(null)
+    setVerifyDetail(null)
+    setVerifiedClaim(null)
+    if (autoVerifyLive) {
+      void runVerification('live', {
+        rawInput: generatedHeader,
+        domain: '',
+        challenge: '',
+        mint: '',
+        thresholdStr: '',
+        requireExp: expirySec > 0,
+      })
     }
   }
 
-  const handleLoadSampleProof = () => {
-    verifySeqRef.current += 1
-    setVerifying(false)
-    const sample = decodeBalanceProofHeader(SAMPLE_CANONICAL_PROOF_HEADER)
-    const meta = getTokenMeta(sample.mint)
-    const formatted =
-      thresholdInputMode === 'base'
-        ? sample.minThreshold
-        : formatExactBaseUnits(BigInt(sample.minThreshold), meta.decimals)
-    setVerifyInput(JSON.stringify(sample, null, 2))
-    setExpectedDomain(sample.verifierDomain)
-    setExpectedChallenge(sample.challengeHex)
-    setExpectedMint(sample.mint)
-    setExpectedThresholdInput(formatted)
-    setRequireExpiry(true)
-    setIsOfflineSampleLoaded(true)
-    setUntamperedBackup(null)
-    setVerifyVerdict(null)
-    setVerifyDetail(null)
-    setVerifiedClaim(null)
-  }
-
   const handleTamperOneBit = () => {
-    if (!verifyInput.trim()) return
+    if (!verifyInput.trim() || untamperedBackup !== null) return
     try {
-      const parsed = parseProofInput(verifyInput)
-      if (!parsed.proofs?.[0]?.proofHex) return
-      const backup = untamperedBackup ?? verifyInput
+      const parsed = parseProofInputFriendly(verifyInput)
+      if (!parsed.proofs?.[0]?.proofHex) {
+        setVerifyVerdict('invalid')
+        setVerifyDetail('This proof does not contain a Groth16 proof hex payload to tamper with.')
+        return
+      }
+      const backup = verifyInput
       const hex = parsed.proofs[0].proofHex
       const flippedChar = hex[0] === '0' ? '1' : '0'
       const mutated: ThresholdBalanceProof = {
@@ -658,41 +913,47 @@ export function Mode3HoldingsPanel({
           idx === 0 ? { ...p, proofHex: flippedChar + hex.slice(1) } : p,
         ),
       }
-      const mutatedStr = JSON.stringify(mutated, null, 2)
+      const mutatedStr = encodeBalanceProofHeader(mutated)
       setUntamperedBackup(backup)
       setVerifyInput(mutatedStr)
       void runVerification('offline', { rawInput: mutatedStr })
-    } catch {
-      // ignore malformed paste
+    } catch (err) {
+      setVerifyVerdict('invalid')
+      setVerifiedClaim(null)
+      setVerifyDetail(
+        err instanceof Error ? err.message : 'Paste a valid proof before testing 1-bit tamper.',
+      )
     }
   }
 
   const handleRestoreUntampered = () => {
     if (!untamperedBackup) return
-    verifySeqRef.current += 1
-    setVerifying(false)
-    setVerifyInput(untamperedBackup)
+    const restored = untamperedBackup
+    setVerifyInput(restored)
     setUntamperedBackup(null)
-    setVerifyVerdict(null)
-    setVerifyDetail(null)
-    setVerifiedClaim(null)
+    void runVerification(isOfflineSynthetic ? 'offline' : 'live', { rawInput: restored })
   }
+
+  const otherCluster: 'mainnet' | 'devnet' = activeCluster === 'mainnet' ? 'devnet' : 'mainnet'
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
       {showProver && (
         <div className="lv-receipt-drawer">
           <div className="lv-receipt-head">
-            <span className="lv-box-title">Mode 3 · Live ZK proof of holdings (&gt;= X or hidden asset)</span>
-            <span className="lv-wallet-pill mono">audren-balance-proof/v1 · 0 on-chain tx</span>
+            <span className="lv-box-title">Prove your holdings (zero transaction fees, exact balance hidden)</span>
+            <span className="lv-wallet-pill mono">Zero on-chain tx</span>
           </div>
           <p className="lv-receipt-copy">
-            Prove you currently hold a shielded asset (exact balance hidden) or at least a chosen threshold across 1 to 8 disjoint Groth16 sub-proofs (up to 16 fragmented notes, no consolidation needed). Uses domain separator <code>audren/v1/balance_proof</code> so the proof is cryptographically unspendable on Solana.
+            Prove you hold a shielded token (or at least a minimum amount like ≥ 20 SOL or ≥ 300
+            USDC) without revealing your exact balance, wallet address, or other tokens. Proofs
+            cannot spend your funds.
           </p>
 
           {!activeGroup || !activeMeta ? (
             <p className="lv-receipt-copy">
-              Shield an asset first to generate a live Mode 3 holdings proof from your unspent notes.
+              Shield SOL or a token first to create a live zero-knowledge holdings proof from your
+              private balance.
             </p>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
@@ -700,6 +961,7 @@ export function Mode3HoldingsPanel({
                 <select
                   className="lv-select mono"
                   style={{ flex: '1 1 200px' }}
+                  disabled={proving}
                   value={activeGroup.mint}
                   onChange={(e) => {
                     setSelectedMint(e.target.value)
@@ -709,9 +971,13 @@ export function Mode3HoldingsPanel({
                 >
                   {mintGroups.map((g) => {
                     const meta = getTokenMeta(g.mint)
+                    const amountStr =
+                      meta.decimalsKnown === false
+                        ? `${g.total.toString()} base units`
+                        : formatBaseUnits(g.total, meta.decimals)
                     return (
                       <option key={g.mint} value={g.mint}>
-                        {meta.symbol} · {formatBaseUnits(g.total, meta.decimals)} ({g.notes.length}{' '}
+                        {meta.symbol} · {amountStr} ({g.notes.length}{' '}
                         {g.notes.length === 1 ? 'note' : 'notes'})
                       </option>
                     )
@@ -720,16 +986,18 @@ export function Mode3HoldingsPanel({
                 <div className="lv-priority-btns">
                   <button
                     type="button"
+                    disabled={proving}
                     className={`lv-mini-btn ${proofKind === 'ownership' ? 'is-active' : ''}`}
                     onClick={() => {
                       setProofKind('ownership')
                       setProveError(null)
                     }}
                   >
-                    Hidden asset (&gt;= 1)
+                    Hidden asset (amount secret)
                   </button>
                   <button
                     type="button"
+                    disabled={proving}
                     className={`lv-mini-btn ${proofKind === 'threshold' ? 'is-active' : ''}`}
                     onClick={() => {
                       setProofKind('threshold')
@@ -746,6 +1014,7 @@ export function Mode3HoldingsPanel({
                   <input
                     type="text"
                     inputMode="decimal"
+                    disabled={proving}
                     className="lv-input mono"
                     style={{ flex: '1 1 180px' }}
                     value={thresholdText}
@@ -759,6 +1028,7 @@ export function Mode3HoldingsPanel({
                     <button
                       key={pct}
                       type="button"
+                      disabled={proving}
                       className="lv-mini-btn"
                       onClick={() => {
                         const units = (maxProvableUnits * BigInt(pct)) / 100n
@@ -774,17 +1044,25 @@ export function Mode3HoldingsPanel({
                 </div>
               )}
 
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '8px' }}>
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
+                  gap: '8px',
+                }}
+              >
                 <input
                   type="text"
+                  disabled={proving}
                   className="lv-input mono"
                   value={verifierDomain}
                   onChange={(e) => setVerifierDomain(e.target.value)}
-                  placeholder="Verifier domain (e.g. audren.xyz)"
+                  placeholder="App or website domain (e.g. audren.xyz)"
                   aria-label="Verifier domain"
                 />
                 <select
                   className="lv-select mono"
+                  disabled={proving}
                   value={String(expirySec)}
                   onChange={(e) => setExpirySec(Number(e.target.value))}
                   aria-label="Proof expiry"
@@ -792,22 +1070,29 @@ export function Mode3HoldingsPanel({
                   <option value="900">Expires in 15 min</option>
                   <option value="3600">Expires in 1 hour</option>
                   <option value="86400">Expires in 24 hours</option>
-                  <option value="0">No expiry (0)</option>
+                  <option value="0">No expiration</option>
                 </select>
               </div>
+              {domainWasUrlNormalized && (
+                <span style={{ fontSize: '12px', color: '#8a5a00' }}>
+                  Will bind to bare hostname <code>{normalizedProverDomain}</code> (stripped protocol/path).
+                </span>
+              )}
 
               <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
                 <input
                   type="text"
+                  disabled={proving}
                   className="lv-input mono"
                   style={{ flex: '1 1 260px' }}
                   value={challengeHex}
                   onChange={(e) => setChallengeHex(e.target.value)}
-                  placeholder="32-byte verifier challenge (64 hex chars)"
+                  placeholder="Verifier challenge (64 hex chars)"
                   aria-label="Verifier challenge hex"
                 />
                 <button
                   type="button"
+                  disabled={proving}
                   className="lv-mini-btn"
                   onClick={() => setChallengeHex(toHex(generateBalanceProofChallenge()))}
                 >
@@ -821,41 +1106,46 @@ export function Mode3HoldingsPanel({
                   alignItems: 'center',
                   gap: '8px',
                   fontSize: '13px',
-                  color: 'var(--ink-2)',
+                  color: 'var(--ink-secondary)',
                   cursor: 'pointer',
                 }}
               >
                 <input
                   type="checkbox"
+                  disabled={proving}
                   checked={hideArity}
                   onChange={(e) => setHideArity(e.target.checked)}
                 />
-                <span>Hide 1-note vs 2-note count (padded 2-nullifier mode)</span>
+                <span>Hide whether 1 or 2 notes are used (recommended for extra privacy)</span>
               </label>
 
               {plannedThresholdUnits && livePlan ? (
-                <div className="mono" style={{ fontSize: '12px', color: 'var(--ink-2)' }}>
-                  Plan ready: {livePlan.chunks.reduce((a, c) => a + c.notes.length, 0)} note
-                  {livePlan.chunks.reduce((a, c) => a + c.notes.length, 0) === 1 ? '' : 's'} across{' '}
-                  {livePlan.chunks.length} disjoint sub-proof{livePlan.chunks.length === 1 ? '' : 's'} · exact balance stays hidden
+                <div style={{ fontSize: '12.5px', color: 'var(--ink-secondary)' }}>
+                  Ready: uses {livePlan.chunks.reduce((a, c) => a + c.notes.length, 0)} private{' '}
+                  {livePlan.chunks.reduce((a, c) => a + c.notes.length, 0) === 1 ? 'note' : 'notes'}{' '}
+                  ({livePlan.chunks.length} {livePlan.chunks.length === 1 ? 'proof' : 'sub-proofs'}) ·
+                  your exact balance stays hidden.
                 </div>
               ) : proverDisabledReason ? (
-                <div className="mono" style={{ fontSize: '12px', color: 'var(--ink-2)' }}>
-                  {proverDisabledReason}
-                </div>
+                <div style={{ fontSize: '12.5px', color: '#8a5a00' }}>{proverDisabledReason}</div>
               ) : null}
 
               <div className="lv-receipt-actions">
                 <button
                   type="button"
-                  className="lv-mini-btn"
+                  className="lv-mini-btn is-active"
                   disabled={proving || Boolean(proverDisabledReason)}
                   onClick={() => void handleGenerateProof()}
                 >
                   {proving ? <Loader2 size={13} className="spin" /> : <ShieldCheck size={13} />}
-                  {proving ? (proveProgress ?? 'Proving…') : 'Generate ZK holdings proof'}
+                  {proving ? (proveProgress ?? 'Proving…') : 'Create holdings proof'}
                 </button>
-                {generatedProofJson && (
+                {proving && (
+                  <button type="button" className="lv-mini-btn" onClick={handleCancelProve}>
+                    <X size={12} /> Cancel
+                  </button>
+                )}
+                {generatedHeader && !proving && (
                   <>
                     <button
                       type="button"
@@ -867,53 +1157,47 @@ export function Mode3HoldingsPanel({
                     <button
                       type="button"
                       className="lv-mini-btn"
+                      onClick={() => copyText(generatedHeader, 'header')}
+                    >
+                      {copiedKey === 'header' ? <Check size={12} /> : <Copy size={12} />}
+                      {copiedKey === 'header'
+                        ? 'Copied proof token'
+                        : `Copy proof token (${generatedHeader.length} B)`}
+                    </button>
+                    <button
+                      type="button"
+                      className="lv-mini-btn"
                       onClick={() => copyText(generatedProofJson, 'json')}
                     >
                       {copiedKey === 'json' ? <Check size={12} /> : <Copy size={12} />}
                       {copiedKey === 'json' ? 'Copied JSON' : 'Copy JSON'}
                     </button>
-                    <button
-                      type="button"
-                      className="lv-mini-btn"
-                      onClick={() => copyText(generatedHeader, 'header')}
-                    >
-                      {copiedKey === 'header' ? <Check size={12} /> : <Copy size={12} />}
-                      {copiedKey === 'header'
-                        ? 'Copied header'
-                        : `Copy ${BALANCE_PROOF_HTTP_HEADER} (${generatedHeader.length} B)`}
-                    </button>
-                    <button
-                      type="button"
-                      className="lv-mini-btn"
-                      onClick={() => handleLoadGeneratedIntoVerifier(false)}
-                    >
-                      Load into verifier
-                    </button>
                   </>
                 )}
               </div>
 
-              {proveError && (
-                <span className="lv-receipt-verdict is-forged">{proveError}</span>
-              )}
+              {proveError && <span className="lv-receipt-verdict is-forged">{proveError}</span>}
 
-              {generatedProofJson && (
+              {generatedHeader && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                  <span className="mono" style={{ fontSize: '12px', color: 'var(--ink-2)' }}>
-                    Generated in {generatedElapsedMs ?? 0} ms · local WASM Groth16 · zero keys shared
+                  <span style={{ fontSize: '12.5px', color: 'var(--ink-secondary)' }}>
+                    Created locally in {generatedElapsedMs ?? 0} ms · ready to share or send as{' '}
+                    <code>{BALANCE_PROOF_HTTP_HEADER}</code>.
                   </span>
                   <textarea
                     className="lv-input mono"
-                    rows={4}
+                    rows={3}
                     readOnly
-                    value={generatedProofJson}
-                    aria-label="Generated Mode 3 proof JSON"
+                    value={generatedHeader}
+                    aria-label="Generated Mode 3 proof token"
                   />
                 </div>
               )}
 
               <p className="lv-receipt-copy" style={{ marginBottom: 0 }}>
-                Privacy boundary: live unspentness checks each backing note&apos;s nullifier PDA on Solana, so the verifier learns those nullifier(s) and can observe when that specific note is later spent on-chain (or correlate proofs from the same unspent note across colluding verifiers). Rotate the note via a private self-transfer to isolate future spends.
+                Privacy tip: to confirm your balance has not already been spent, the verifier checks
+                your note&apos;s spend mark on Solana. Make a quick private transfer to yourself
+                afterward if you don&apos;t want them noticing when you spend that note later.
               </p>
             </div>
           )}
@@ -922,214 +1206,329 @@ export function Mode3HoldingsPanel({
 
       <div className="lv-receipt-drawer">
         <div className="lv-receipt-head">
-          <span className="lv-box-title">
-            Mode 3 · Verify ZK holdings proof (pure JS · zero WASM · no wallet needed)
-          </span>
-          <div className="lv-priority-btns">
-            {allowClusterSwitch && (
-              <>
-                <button
-                  type="button"
-                  className={`lv-mini-btn ${verifyCluster === 'mainnet' ? 'is-active' : ''}`}
-                  onClick={() => {
+          <span className="lv-box-title">Verify a holdings proof (instant · no wallet needed)</span>
+          {allowClusterSwitch && (
+            <div className="lv-priority-btns">
+              <button
+                type="button"
+                className={`lv-mini-btn ${verifyCluster === 'mainnet' ? 'is-active' : ''}`}
+                onClick={() => {
+                  setVerifyCluster('mainnet')
+                  if (!isOfflineSynthetic) {
                     verifySeqRef.current += 1
                     setVerifying(false)
-                    setVerifyCluster('mainnet')
                     setVerifyVerdict(null)
+                    setVerifyErrorCode(null)
                     setVerifyDetail(null)
-                  }}
-                >
-                  Mainnet
-                </button>
-                <button
-                  type="button"
-                  className={`lv-mini-btn ${verifyCluster === 'devnet' ? 'is-active' : ''}`}
-                  onClick={() => {
+                    setVerifiedClaim(null)
+                  }
+                }}
+              >
+                Mainnet
+              </button>
+              <button
+                type="button"
+                className={`lv-mini-btn ${verifyCluster === 'devnet' ? 'is-active' : ''}`}
+                onClick={() => {
+                  setVerifyCluster('devnet')
+                  if (!isOfflineSynthetic) {
                     verifySeqRef.current += 1
                     setVerifying(false)
-                    setVerifyCluster('devnet')
                     setVerifyVerdict(null)
+                    setVerifyErrorCode(null)
                     setVerifyDetail(null)
-                  }}
-                >
-                  Devnet
-                </button>
-              </>
-            )}
-            <button type="button" className="lv-mini-btn" onClick={handleLoadSampleProof}>
-              Load offline sample
-            </button>
-          </div>
+                    setVerifiedClaim(null)
+                  }
+                }}
+              >
+                Devnet
+              </button>
+            </div>
+          )}
         </div>
         <p className="lv-receipt-copy">
-          Paste either an <code>audren-balance-proof/v1</code> JSON payload or a compact{' '}
-          <code>{BALANCE_PROOF_HTTP_HEADER}</code> base64url header. Verifies BN254 Groth16 pairings in pure JavaScript (<code>@noble/curves/bn254</code>, ~30 ms, no 3.93 MB proving key) and queries <code>GlobalRootHistory</code> plus all <code>NullifierPDA</code>s in one batched Solana RPC call.
+          Paste any holdings proof token or JSON below to check its zero-knowledge math right in
+          your browser and confirm on Solana that the funds are still unspent, with zero wallet
+          required.
         </p>
 
-        {isOfflineSampleLoaded && (
-          <div className="lv-notice-bar" role="status" style={{ marginBottom: '10px' }}>
-            <span style={{ flex: 1, fontSize: '13px' }}>
-              Offline canonical test vector loaded (0.001 SOL, synthetic Merkle root from{' '}
-              <code>spec/test-vectors.json</code>). Click Verify crypto (offline) or Test 1-bit tamper to inspect pairing checks
-              {onOpenSandbox ? ', or generate a live on-chain Devnet proof in Free Devnet Sandbox.' : '.'}
+        {/* Interactive real Groth16 sample proofs */}
+        <div
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '8px',
+            padding: '12px 14px',
+            borderRadius: '10px',
+            background: 'rgba(22, 22, 20, 0.035)',
+            border: '1px solid rgba(22, 22, 20, 0.1)',
+            marginBottom: '10px',
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            <span style={{ fontSize: '12.5px', fontWeight: 500, color: 'var(--ink)' }}>
+              Don&apos;t have a proof handy? Click a real zero-knowledge sample:
             </span>
             {onOpenSandbox && (
               <button type="button" className="lv-mini-btn" onClick={onOpenSandbox}>
-                Try live Devnet sandbox
+                Or create a live Devnet proof →
               </button>
             )}
+          </div>
+          <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+            {MODE3_OFFLINE_SAMPLES.map((sample) => (
+              <button
+                key={sample.id}
+                type="button"
+                className={`lv-mini-btn ${activeSample?.id === sample.id ? 'is-active' : ''}`}
+                onClick={() => handleLoadOfflineSample(sample)}
+              >
+                {sample.label}
+              </button>
+            ))}
+          </div>
+          {activeSample && (
+            <div style={{ fontSize: '12.5px', color: 'var(--ink-secondary)', lineHeight: 1.5 }}>
+              <span className="lv-strong">Scenario:</span> {activeSample.story}{' '}
+              <span style={{ color: 'var(--ink)' }}>
+                ({activeSample.hiddenBalanceLabel} · offline demo root
+                {activeSample.id === 'expired'
+                  ? '; timestamp intentionally expired so you can watch expiry enforcement reject it'
+                  : (
+                    <>
+                      ; try <span className="lv-strong">Test 1-bit tamper</span> below to watch forged math fail
+                    </>
+                  )}
+                )
+              </span>
+            </div>
+          )}
+        </div>
+
+        {isOfflineSynthetic && !activeSample && (
+          <div className="lv-notice-bar" role="status" style={{ marginBottom: '10px' }}>
+            <span style={{ flex: 1, fontSize: '13px' }}>
+              This proof was generated in Offline Sandbox mode (synthetic Merkle root), so live
+              Solana RPC verification does not apply. Use <span className="lv-strong">Verify crypto (offline)</span>{' '}
+              or <span className="lv-strong">Test 1-bit tamper</span>.
+            </span>
           </div>
         )}
 
         <textarea
           className="lv-input mono"
-          rows={5}
+          rows={4}
           value={verifyInput}
           onChange={(e) => {
             verifySeqRef.current += 1
             setVerifying(false)
             setVerifyInput(e.target.value)
-            if (isOfflineSampleLoaded) {
-              setExpectedDomain('')
-              setExpectedChallenge('')
-              setExpectedMint('')
-              setExpectedThresholdInput('')
-            }
-            setIsOfflineSampleLoaded(false)
+            setActiveSample(null)
+            setIsOfflineSynthetic(false)
             setUntamperedBackup(null)
             setVerifyVerdict(null)
+            setVerifyErrorCode(null)
             setVerifyDetail(null)
             setVerifiedClaim(null)
           }}
-          placeholder="Paste audren-balance-proof/v1 JSON or X-Audren-Holdings-Proof base64url header…"
+          placeholder="Paste a holdings proof token (X-Audren-Holdings-Proof) or JSON payload…"
           aria-label="Mode 3 holdings proof input"
         />
 
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
-            gap: '8px',
-            marginTop: '8px',
-          }}
-        >
-          <input
-            type="text"
-            className="lv-input mono"
-            value={expectedDomain}
-            onChange={(e) => setExpectedDomain(e.target.value)}
-            placeholder="Expected domain (optional)"
-            aria-label="Expected verifier domain"
-          />
-          <input
-            type="text"
-            className="lv-input mono"
-            value={expectedChallenge}
-            onChange={(e) => setExpectedChallenge(e.target.value)}
-            placeholder="Expected 64-hex challenge (optional)"
-            aria-label="Expected challenge hex"
-          />
-          <input
-            type="text"
-            className="lv-input mono"
-            value={expectedMint}
-            onChange={(e) => setExpectedMint(e.target.value)}
-            placeholder="Expected mint Base58 (optional)"
-            aria-label="Expected mint Base58"
-          />
-          <input
-            type="text"
-            className="lv-input mono"
-            value={expectedThresholdInput}
-            onChange={(e) => setExpectedThresholdInput(e.target.value)}
-            placeholder={
-              thresholdInputMode === 'base'
-                ? 'Expected min base units (optional)'
-                : `Expected min ${verifierPreviewMeta.symbol} (e.g. 0.001)`
-            }
-            aria-label={
-              thresholdInputMode === 'base'
-                ? 'Expected minimum threshold in base units'
-                : `Expected minimum threshold in ${verifierPreviewMeta.symbol}`
-            }
-          />
-        </div>
-
-        <div
-          style={{
-            display: 'flex',
-            gap: '12px',
-            flexWrap: 'wrap',
-            alignItems: 'center',
-            marginTop: '8px',
-          }}
-        >
-          <div className="lv-priority-btns">
-            <button
-              type="button"
-              className={`lv-mini-btn ${thresholdInputMode === 'token' ? 'is-active' : ''}`}
-              onClick={() => {
-                if (thresholdInputMode === 'token') return
-                if (/^\d+$/.test(expectedThresholdInput.trim())) {
-                  setExpectedThresholdInput(
-                    formatExactBaseUnits(BigInt(expectedThresholdInput.trim()), verifierPreviewMeta.decimals),
-                  )
-                }
-                setThresholdInputMode('token')
-              }}
-            >
-              {verifierPreviewMeta.symbol} units
-            </button>
-            <button
-              type="button"
-              className={`lv-mini-btn ${thresholdInputMode === 'base' ? 'is-active' : ''}`}
-              onClick={() => {
-                if (thresholdInputMode === 'base') return
-                const parsedUnits = parseHumanToBaseUnits(
-                  expectedThresholdInput,
-                  verifierPreviewMeta.decimals,
-                )
-                if (parsedUnits) {
-                  setExpectedThresholdInput(parsedUnits.toString())
-                }
-                setThresholdInputMode('base')
-              }}
-            >
-              Base units
-            </button>
-          </div>
-          <label
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '6px',
-              fontSize: '13px',
-              color: 'var(--ink-2)',
-              cursor: 'pointer',
-            }}
+        {/* Collapsible optional verifier rules so normal users aren't hit by 4 hex fields */}
+        <div style={{ marginTop: '8px' }}>
+          <button
+            type="button"
+            className="lv-mini-btn"
+            aria-expanded={showPolicyFields}
+            onClick={() => setShowPolicyFields((v) => !v)}
           >
-            <input
-              type="checkbox"
-              checked={requireExpiry}
-              onChange={(e) => setRequireExpiry(e.target.checked)}
+            <ChevronDown
+              size={13}
+              style={{
+                transform: showPolicyFields ? 'rotate(180deg)' : 'none',
+                transition: 'transform 140ms ease',
+              }}
             />
-            <span>Require non-zero expiry</span>
-          </label>
+            {showPolicyFields
+              ? 'Hide custom verifier rules'
+              : 'Optional: Enforce custom rules (domain, challenge, token, minimum)'}
+          </button>
+
+          {showPolicyFields && (
+            <div
+              style={{
+                marginTop: '8px',
+                padding: '10px 12px',
+                borderRadius: '8px',
+                border: '1px solid rgba(22, 22, 20, 0.1)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '8px',
+              }}
+            >
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
+                  gap: '8px',
+                }}
+              >
+                <input
+                  type="text"
+                  className="lv-input mono"
+                  value={expectedDomain}
+                  onChange={(e) => setExpectedDomain(e.target.value)}
+                  placeholder="Expected domain (e.g. vip.audren.xyz)"
+                  aria-label="Expected verifier domain"
+                />
+                <input
+                  type="text"
+                  className="lv-input mono"
+                  value={expectedChallenge}
+                  onChange={(e) => setExpectedChallenge(e.target.value)}
+                  placeholder="Expected 64-hex challenge (optional)"
+                  aria-label="Expected challenge hex"
+                />
+                <select
+                  className="lv-select mono"
+                  value={
+                    expectedMint === ''
+                      ? ''
+                      : expectedMint === WSOL_MINT
+                        ? WSOL_MINT
+                        : expectedMint === USDC_MAINNET_MINT
+                          ? USDC_MAINNET_MINT
+                          : expectedMint === USDC_DEVNET_MINT
+                            ? USDC_DEVNET_MINT
+                            : '__custom__'
+                  }
+                  onChange={(e) => {
+                    const v = e.target.value
+                    if (v === '__custom__') return
+                    setExpectedMint(v)
+                  }}
+                  aria-label="Expected token preset"
+                >
+                  <option value="">Any token in proof</option>
+                  <option value={WSOL_MINT}>Require SOL (WSOL)</option>
+                  <option value={USDC_MAINNET_MINT}>Require USDC (Mainnet)</option>
+                  <option value={USDC_DEVNET_MINT}>Require USDC (Devnet)</option>
+                  {expectedMint &&
+                    expectedMint !== WSOL_MINT &&
+                    expectedMint !== USDC_MAINNET_MINT &&
+                    expectedMint !== USDC_DEVNET_MINT && (
+                      <option value="__custom__">Custom mint ({shortHash(expectedMint, 4, 4)})</option>
+                    )}
+                </select>
+                <input
+                  type="text"
+                  className="lv-input mono"
+                  value={expectedThresholdInput}
+                  onChange={(e) => setExpectedThresholdInput(e.target.value)}
+                  placeholder={
+                    effectiveThresholdInputMode === 'base'
+                      ? 'Min base units (optional)'
+                      : `Min ${verifierPreviewMeta.symbol} (e.g. 20)`
+                  }
+                  aria-label={
+                    effectiveThresholdInputMode === 'base'
+                      ? 'Expected minimum threshold in base units'
+                      : `Expected minimum threshold in ${verifierPreviewMeta.symbol}`
+                  }
+                />
+              </div>
+
+              <input
+                type="text"
+                className="lv-input mono"
+                value={expectedMint}
+                onChange={(e) => setExpectedMint(e.target.value)}
+                placeholder="Or paste any custom SPL / Token-2022 mint address (optional)"
+                aria-label="Expected mint Base58"
+              />
+
+              <div
+                style={{
+                  display: 'flex',
+                  gap: '12px',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                }}
+              >
+                <div className="lv-priority-btns">
+                  <button
+                    type="button"
+                    className={`lv-mini-btn ${effectiveThresholdInputMode === 'token' ? 'is-active' : ''}`}
+                    disabled={verifierPreviewMeta.decimalsKnown === false}
+                    onClick={() => {
+                      if (effectiveThresholdInputMode === 'token') return
+                      const clean = expectedThresholdInput.trim().replace(/,/g, '')
+                      if (/^\d+$/.test(clean)) {
+                        setExpectedThresholdInput(
+                          formatExactBaseUnits(BigInt(clean), verifierPreviewMeta.decimals),
+                        )
+                      }
+                      setThresholdInputMode('token')
+                    }}
+                  >
+                    {verifierPreviewMeta.symbol} units
+                  </button>
+                  <button
+                    type="button"
+                    className={`lv-mini-btn ${effectiveThresholdInputMode === 'base' ? 'is-active' : ''}`}
+                    onClick={() => {
+                      if (effectiveThresholdInputMode === 'base') return
+                      const parsed = parseHumanToBaseUnits(
+                        expectedThresholdInput,
+                        verifierPreviewMeta.decimals,
+                      )
+                      if ('value' in parsed) {
+                        setExpectedThresholdInput(parsed.value.toString())
+                      }
+                      setThresholdInputMode('base')
+                    }}
+                  >
+                    Base units
+                  </button>
+                </div>
+                <label
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                    fontSize: '13px',
+                    color: 'var(--ink-secondary)',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={requireExpiry}
+                    onChange={(e) => setRequireExpiry(e.target.checked)}
+                  />
+                  <span>Proof must have an expiration time</span>
+                </label>
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="lv-receipt-actions" style={{ marginTop: '10px' }}>
+          {!isOfflineSynthetic && (
+            <button
+              type="button"
+              className="lv-mini-btn is-active"
+              disabled={verifying || !verifyInput.trim()}
+              onClick={() => void runVerification('live')}
+            >
+              {verifying ? <Loader2 size={13} className="spin" /> : <ShieldCheck size={13} />}
+              {verifying ? 'Checking Solana…' : `Verify live (${activeCluster})`}
+            </button>
+          )}
           <button
             type="button"
-            className="lv-mini-btn"
-            disabled={verifying || !verifyInput.trim()}
-            onClick={() => void runVerification('live')}
-          >
-            {verifying ? <Loader2 size={13} className="spin" /> : <ShieldCheck size={13} />}
-            {verifying ? 'Verifying…' : `Verify live (${activeCluster})`}
-          </button>
-          <button
-            type="button"
-            className="lv-mini-btn"
+            className={`lv-mini-btn ${isOfflineSynthetic ? 'is-active' : ''}`}
             disabled={verifying || !verifyInput.trim()}
             onClick={() => void runVerification('offline')}
           >
@@ -1138,10 +1537,10 @@ export function Mode3HoldingsPanel({
           <button
             type="button"
             className="lv-mini-btn"
-            disabled={verifying || !verifyInput.trim()}
+            disabled={verifying || !verifyInput.trim() || untamperedBackup !== null}
             onClick={handleTamperOneBit}
           >
-            <ShieldAlert size={13} /> Test 1-bit tamper
+            <ShieldAlert size={13} /> {untamperedBackup ? 'Tampered (1 bit flipped)' : 'Test 1-bit tamper'}
           </button>
           {untamperedBackup && (
             <button
@@ -1156,36 +1555,76 @@ export function Mode3HoldingsPanel({
         </div>
 
         {verifyVerdict && (
-          <div style={{ marginTop: '8px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
-            <span className={`lv-receipt-verdict ${verifyVerdict === 'valid' ? 'is-valid' : 'is-forged'}`}>
-              {verifyVerdict === 'valid'
-                ? `Valid · ${verifyDetail ?? 'Proof verified'}`
-                : `Invalid · ${verifyDetail ?? 'Verification failed'}`}
-            </span>
+          <div style={{ marginTop: '10px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+            {verifyVerdict === 'error' ? (
+              <div
+                className="lv-notice-bar"
+                role="alert"
+                style={{ borderColor: 'rgba(180, 115, 0, 0.35)', background: 'rgba(245, 190, 50, 0.1)' }}
+              >
+                <AlertTriangle size={15} style={{ flexShrink: 0, color: '#8a5a00' }} />
+                <span style={{ flex: 1, fontSize: '13px' }}>
+                  <span className="lv-strong">RPC unavailable ·</span> {verifyDetail}
+                </span>
+              </div>
+            ) : (
+              <span
+                className={`lv-receipt-verdict ${verifyVerdict === 'valid' ? 'is-valid' : 'is-forged'}`}
+              >
+                {verifyVerdict === 'valid'
+                  ? `Valid · ${verifyDetail ?? 'Proof verified'}`
+                  : `Invalid · ${verifyDetail ?? 'Verification failed'}`}
+              </span>
+            )}
+
+            {verifyVerdict === 'invalid' && verifyErrorCode === 'ROOT_MISMATCH' && allowClusterSwitch && (
+              <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="lv-mini-btn"
+                  onClick={() => {
+                    setVerifyCluster(otherCluster)
+                    void runVerification('live', { clusterOverride: otherCluster })
+                  }}
+                >
+                  Switch to {otherCluster === 'mainnet' ? 'Mainnet' : 'Devnet'} &amp; retry
+                </button>
+                <button
+                  type="button"
+                  className="lv-mini-btn"
+                  onClick={() => void runVerification('offline')}
+                >
+                  Check offline math only
+                </button>
+              </div>
+            )}
+
             {verifyVerdict === 'valid' && verifiedClaim && (
               <div className="lv-balance-list">
                 <div className="lv-balance-row">
                   <div>
-                    <span className="lv-row-title">Verified claims</span>
+                    <span className="lv-row-title">Proven claim (exact balance hidden)</span>
                     <span className="mono">
-                      Domain: {verifiedClaim.verifierDomain} · Challenge:{' '}
-                      {shortHash(verifiedClaim.challengeHex, 10, 8)}
+                      Bound to: {verifiedClaim.verifierDomain} ·{' '}
+                      {verifiedClaim.mode === 'live'
+                        ? `Live unspent on ${verifiedClaim.cluster}`
+                        : 'Offline math check (synthetic or unqueried root)'}
                     </span>
                   </div>
-                  <span className="mono">
-                    {verifiedClaim.summary.provenThreshold === 1n
-                      ? `>= 1 unit (${getTokenMeta(verifiedClaim.summary.mint).symbol})`
-                      : `>= ${formatBaseUnits(verifiedClaim.summary.provenThreshold, getTokenMeta(verifiedClaim.summary.mint).decimals)} ${getTokenMeta(verifiedClaim.summary.mint).symbol}`}
+                  <span className="mono" style={{ fontWeight: 500 }}>
+                    {formatThresholdLabel(verifiedClaim.summary.provenThreshold, verifiedClaim.meta)}
                   </span>
                 </div>
                 <div className="lv-balance-row">
                   <div>
-                    <span className="lv-row-title">Binding &amp; expiry</span>
+                    <span className="lv-row-title">Cryptographic details</span>
                     <span className="mono">
-                      Mint: {shortHash(verifiedClaim.summary.mint, 8, 6)} ·{' '}
-                      {verifiedClaim.summary.subProofCount} sub-proof
-                      {verifiedClaim.summary.subProofCount === 1 ? '' : 's'} ·{' '}
-                      {verifiedClaim.summary.uniqueNullifiers.length} nullifiers
+                      Token: {shortHash(verifiedClaim.summary.mint, 8, 6)} · Challenge:{' '}
+                      {shortHash(verifiedClaim.challengeHex, 8, 6)} ·{' '}
+                      {verifiedClaim.summary.subProofCount}{' '}
+                      {verifiedClaim.summary.subProofCount === 1 ? 'proof' : 'sub-proofs'} ·{' '}
+                      {verifiedClaim.summary.uniqueNullifiers.length}{' '}
+                      {verifiedClaim.summary.uniqueNullifiers.length === 1 ? 'spend mark' : 'spend marks'}
                     </span>
                   </div>
                   <span className="mono">
@@ -1196,17 +1635,13 @@ export function Mode3HoldingsPanel({
                             ? `Exp ${d.toISOString().replace('.000Z', 'Z')}`
                             : `Exp unix ${verifiedClaim.summary.expiresAtUnix.toString()}`
                         })()
-                      : 'No expiry (0)'}
+                      : 'No expiry set'}
                   </span>
                 </div>
               </div>
             )}
           </div>
         )}
-
-        <p className="lv-receipt-copy" style={{ marginTop: '10px', marginBottom: 0 }}>
-          Privacy boundary: live unspentness checks each backing note&apos;s 0-byte <code>NullifierPDA</code> on Solana, so a verifier learns those nullifier(s) and can observe when that specific note is later spent on-chain (or correlate proofs from the same unspent note across colluding verifiers). Provers can rotate a note via a private self-transfer to isolate future spends.
-        </p>
       </div>
     </div>
   )

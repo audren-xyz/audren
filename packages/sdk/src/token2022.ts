@@ -112,6 +112,169 @@ export function computeToken2022NetAmount(
   return grossAmount > capped ? grossAmount - capped : 0n;
 }
 
+export interface Token2022SelfPaySafetyResult {
+  /** `true` when safe for relayer self-pay fee settlement; `false` when unsafe/malformed. */
+  safe: boolean;
+  /** Human-readable reason explaining why the mint was rejected (omitted when `safe === true`). */
+  reason?: string;
+  /** Disallowed or malformed extension names detected on the mint. */
+  extensions: string[];
+}
+
+/**
+ * Inspect a Token-2022 mint for extensions unsafe for relayer self-pay fee settlement, returning
+ * both a boolean verdict and a human-readable explanation of which extension failed.
+ */
+export function inspectToken2022SelfPaySafety(
+  mintData: Uint8Array | null | undefined,
+): Token2022SelfPaySafetyResult {
+  if (mintData == null) return { safe: true, extensions: [] };
+  if (!(mintData instanceof Uint8Array)) {
+    return { safe: false, reason: 'Mint account data is malformed.', extensions: ['MalformedMint'] };
+  }
+  if (mintData.byteLength === 82) return { safe: true, extensions: [] };
+  if (
+    mintData.byteLength < TOKEN_2022_TLV_START ||
+    mintData[TOKEN_2022_ACCOUNT_TYPE_OFFSET] !== TOKEN_2022_ACCOUNT_TYPE_MINT
+  ) {
+    return {
+      safe: false,
+      reason: 'Token-2022 mint header is truncated or has an invalid account type.',
+      extensions: ['MalformedMint'],
+    };
+  }
+  for (let i = 82; i < TOKEN_2022_ACCOUNT_TYPE_OFFSET; i++) {
+    if (mintData[i] !== 0) {
+      return {
+        safe: false,
+        reason: 'Token-2022 mint has non-zero reserved padding bytes.',
+        extensions: ['MalformedMint'],
+      };
+    }
+  }
+  const dv = new DataView(mintData.buffer, mintData.byteOffset, mintData.byteLength);
+  let pos = TOKEN_2022_TLV_START;
+  while (pos < mintData.byteLength) {
+    if (pos + 4 > mintData.byteLength) {
+      return {
+        safe: false,
+        reason: 'Token-2022 TLV extension header is truncated.',
+        extensions: ['MalformedTlv'],
+      };
+    }
+    const extType = dv.getUint16(pos, true);
+    if (extType === 0) break;
+    const extLen = dv.getUint16(pos + 2, true);
+    const valStart = pos + 4;
+    const valEnd = valStart + extLen;
+    if (valEnd > mintData.byteLength) {
+      return {
+        safe: false,
+        reason: 'Token-2022 TLV extension payload is truncated.',
+        extensions: ['MalformedTlv'],
+      };
+    }
+    if (extType === EXT_NON_TRANSFERABLE) {
+      return {
+        safe: false,
+        reason: 'Mint has the Token-2022 NonTransferable extension and cannot settle self-pay fees.',
+        extensions: ['NonTransferable'],
+      };
+    }
+    if (extType === EXT_INTEREST_BEARING_CONFIG) {
+      return {
+        safe: false,
+        reason: 'Mint has the Token-2022 InterestBearingConfig extension.',
+        extensions: ['InterestBearingConfig'],
+      };
+    }
+    if (extType === EXT_PERMANENT_DELEGATE) {
+      return {
+        safe: false,
+        reason: 'Mint has a Token-2022 PermanentDelegate authority that can claw back fee balances.',
+        extensions: ['PermanentDelegate'],
+      };
+    }
+    if (extType === EXT_SCALED_UI_AMOUNT) {
+      return {
+        safe: false,
+        reason: 'Mint has the Token-2022 ScaledUiAmount extension.',
+        extensions: ['ScaledUiAmount'],
+      };
+    }
+    if (extType === EXT_PAUSABLE) {
+      return {
+        safe: false,
+        reason: 'Mint has the Token-2022 Pausable extension.',
+        extensions: ['Pausable'],
+      };
+    }
+    if (extType === EXT_DEFAULT_ACCOUNT_STATE) {
+      if (extLen < 1) {
+        return {
+          safe: false,
+          reason: 'Mint has a malformed Token-2022 DefaultAccountState extension.',
+          extensions: ['MalformedTlv'],
+        };
+      }
+      if (mintData[valStart] === 2) {
+        return {
+          safe: false,
+          reason: 'Mint sets DefaultAccountState=Frozen (new token accounts start frozen).',
+          extensions: ['DefaultAccountStateFrozen'],
+        };
+      }
+    }
+    if (extType === EXT_TRANSFER_HOOK) {
+      if (extLen < 64) {
+        return {
+          safe: false,
+          reason: 'Mint has a malformed Token-2022 TransferHook extension.',
+          extensions: ['TransferHook'],
+        };
+      }
+      for (let i = 0; i < 64; i++) {
+        if (mintData[valStart + i] !== 0) {
+          return {
+            safe: false,
+            reason: 'Mint has an active Token-2022 TransferHook program or authority.',
+            extensions: ['TransferHook'],
+          };
+        }
+      }
+    }
+    if (extType === EXT_TRANSFER_FEE_CONFIG) {
+      if (extLen < 108) {
+        return {
+          safe: false,
+          reason: 'Mint has a malformed Token-2022 TransferFeeConfig extension.',
+          extensions: ['TransferFeeConfig'],
+        };
+      }
+      for (let i = 0; i < 32; i++) {
+        if (mintData[valStart + i] !== 0) {
+          return {
+            safe: false,
+            reason: 'Mint has a mutable Token-2022 TransferFeeConfig authority.',
+            extensions: ['MutableTransferFeeConfig'],
+          };
+        }
+      }
+      const olderBps = dv.getUint16(valStart + 88, true);
+      const newerBps = dv.getUint16(valStart + 106, true);
+      if (olderBps > MAX_SELF_PAY_TRANSFER_FEE_BPS || newerBps > MAX_SELF_PAY_TRANSFER_FEE_BPS) {
+        return {
+          safe: false,
+          reason: `Mint has a Token-2022 transfer fee above ${MAX_SELF_PAY_TRANSFER_FEE_BPS} bps (5%).`,
+          extensions: ['HighTransferFee'],
+        };
+      }
+    }
+    pos = valEnd;
+  }
+  return { safe: true, extensions: [] };
+}
+
 /**
  * Return `true` if a Token-2022 mint carries extensions unsafe for relayer self-pay fee settlement:
  * - Malformed length (`!== 82` and `< 166`), non-zero padding in `[82..165]`, non-Mint account
@@ -123,62 +286,7 @@ export function computeToken2022NetAmount(
  *   `transfer_fee_config_authority` (`[0..32]`), or either older or newer fee > 500 bps (5%)
  */
 export function inspectToken2022UnsafeSelfPay(mintData: Uint8Array | null | undefined): boolean {
-  if (mintData == null) return false;
-  if (!(mintData instanceof Uint8Array)) return true;
-  if (mintData.byteLength === 82) return false;
-  if (
-    mintData.byteLength < TOKEN_2022_TLV_START ||
-    mintData[TOKEN_2022_ACCOUNT_TYPE_OFFSET] !== TOKEN_2022_ACCOUNT_TYPE_MINT
-  ) {
-    return true;
-  }
-  for (let i = 82; i < TOKEN_2022_ACCOUNT_TYPE_OFFSET; i++) {
-    if (mintData[i] !== 0) return true;
-  }
-  const dv = new DataView(mintData.buffer, mintData.byteOffset, mintData.byteLength);
-  let pos = TOKEN_2022_TLV_START;
-  while (pos < mintData.byteLength) {
-    if (pos + 4 > mintData.byteLength) return true;
-    const extType = dv.getUint16(pos, true);
-    if (extType === 0) break;
-    const extLen = dv.getUint16(pos + 2, true);
-    const valStart = pos + 4;
-    const valEnd = valStart + extLen;
-    if (valEnd > mintData.byteLength) return true;
-    if (
-      extType === EXT_NON_TRANSFERABLE ||
-      extType === EXT_INTEREST_BEARING_CONFIG ||
-      extType === EXT_PERMANENT_DELEGATE ||
-      extType === EXT_SCALED_UI_AMOUNT ||
-      extType === EXT_PAUSABLE
-    ) {
-      return true;
-    }
-    if (extType === EXT_DEFAULT_ACCOUNT_STATE) {
-      // DefaultAccountState: 1 byte AccountState (0=Uninitialized, 1=Initialized, 2=Frozen)
-      if (extLen < 1 || mintData[valStart] === 2) return true;
-    }
-    if (extType === EXT_TRANSFER_HOOK) {
-      if (extLen < 64) return true;
-      for (let i = 0; i < 64; i++) {
-        if (mintData[valStart + i] !== 0) return true;
-      }
-    }
-    if (extType === EXT_TRANSFER_FEE_CONFIG) {
-      if (extLen < 108) return true;
-      // Bytes [0..32] = OptionalNonZeroPubkey transfer_fee_config_authority (reject if mutable)
-      for (let i = 0; i < 32; i++) {
-        if (mintData[valStart + i] !== 0) return true;
-      }
-      const olderBps = dv.getUint16(valStart + 88, true);
-      const newerBps = dv.getUint16(valStart + 106, true);
-      if (olderBps > MAX_SELF_PAY_TRANSFER_FEE_BPS || newerBps > MAX_SELF_PAY_TRANSFER_FEE_BPS) {
-        return true;
-      }
-    }
-    pos = valEnd;
-  }
-  return false;
+  return !inspectToken2022SelfPaySafety(mintData).safe;
 }
 
 /**

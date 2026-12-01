@@ -8,6 +8,7 @@ import {
   AUDREN_PROGRAM_ID,
   AudrenBalanceProofError,
   AudrenGatewayClient,
+  AudrenRelayError,
   BALANCE_PROOF_CHALLENGE_HTTP_HEADER,
   BALANCE_PROOF_HTTP_HEADER,
   BALANCE_PROOF_SCHEMA,
@@ -23,6 +24,8 @@ import {
   computeRealNullifier,
   computeSubtree256Root,
   computeSuperRoot4Ary,
+  createSolanaRpcBatchFetcher,
+  decodeAudrenProgramError,
   decodeBalanceProofHeader,
   decodeGlobalRootHistory,
   deriveAssetId,
@@ -33,7 +36,9 @@ import {
   frFromBeBytesStrict,
   frToBeBytes,
   getBalanceProofRpcAccounts,
+  inspectToken2022SelfPaySafety,
   planThresholdBalanceProof,
+  prepareHoldingsProof,
   poseidon4,
   verifyGroth16Proof192,
   verifyHoldings,
@@ -629,6 +634,144 @@ test('Mode 3 end-to-end WASM proveAssetOwnership (>= 1) & 4-note >= 20 SOL bundl
       () => getBalanceProofRpcAccounts({ ...oneCall.proof, poolId: -1 }),
       (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_FORMAT',
     );
+
+    // Ergonomics v1.5.6: pasted `X-Audren-Holdings-Proof:` prefix, quotes & wrapped lines decode safely
+    const wrappedPrefixed = `X-Audren-Holdings-Proof: "${oneCall.header.slice(0, 64)}\n  ${oneCall.header.slice(64)}"`;
+    const wrappedVerified = verifyThresholdBalanceProofCrypto(wrappedPrefixed, {
+      mint: ` ${WSOL_MINT} `,
+      minThreshold: '20000000000',
+      verifierDomain: 'relay.audren.xyz',
+      challenge: gwChallenge,
+      nowUnix: null,
+    });
+    assert.equal(wrappedVerified.provenThreshold, 20_000_000_000n);
+
+    // Ergonomics v1.5.6: domain mismatch with https:// reports actual vs expected + hostname hint
+    assert.throws(
+      () =>
+        verifyThresholdBalanceProofCrypto(oneCall.header, {
+          mint: WSOL_MINT,
+          minThreshold: 20_000_000_000n,
+          verifierDomain: 'https://relay.audren.xyz/',
+          challenge: gwChallenge,
+          nowUnix: null,
+        }),
+      (err) =>
+        err instanceof AudrenBalanceProofError &&
+        err.code === 'INVALID_PROOF' &&
+        err.message.includes('relay.audren.xyz') &&
+        err.message.includes('without https://'),
+    );
+
+    // Safety guard v1.5.6: createSolanaRpcBatchFetcher is rejected if passed to fetchMultipleAccounts
+    const unsafeBatch = createSolanaRpcBatchFetcher('https://rpc.example.invalid');
+    await assert.rejects(
+      () =>
+        verifyHoldings(
+          oneCall.header,
+          {
+            mint: WSOL_MINT,
+            minThreshold: 20_000_000_000n,
+            verifierDomain: 'relay.audren.xyz',
+            challenge: gwChallenge,
+            nowUnix: null,
+          },
+          { fetchMultipleAccounts: unsafeBatch },
+        ),
+      (err) =>
+        err instanceof AudrenBalanceProofError &&
+        err.code === 'INVALID_FORMAT' &&
+        err.message.includes('createSolanaRpcBatchFetcher'),
+    );
+
+    // Ergonomics v1.5.6: AudrenGatewayClient strips header prefix + newlines & wraps network failures in AudrenRelayError
+    let capturedHeader = null;
+    const gwNorm = new AudrenGatewayClient('https://relay.example', {
+      holdingsProof: wrappedPrefixed,
+      fetch: async (_url, init) => {
+        capturedHeader = new Headers(init?.headers).get(BALANCE_PROOF_HTTP_HEADER);
+        throw new TypeError('Failed to fetch');
+      },
+    });
+    await assert.rejects(
+      () => gwNorm.getHealth(),
+      (err) =>
+        err instanceof AudrenRelayError &&
+        err.code === 'NETWORK_ERROR' &&
+        err.message.includes('CORS_EXTRA_ALLOW_HEADERS'),
+    );
+    assert.equal(capturedHeader, oneCall.header);
+
+    // Ergonomics v1.5.7: quoted header wrapper + maxSubProofs NaN guard + attributed decodeAudrenProgramError
+    const outerQuotedHeader = `"X-Audren-Holdings-Proof: ${oneCall.header}"`;
+    const outerQuotedVerified = verifyThresholdBalanceProofCrypto(outerQuotedHeader, {
+      mint: WSOL_MINT,
+      minThreshold: 20_000_000_000n,
+      verifierDomain: 'relay.audren.xyz',
+      challenge: gwChallenge,
+      nowUnix: null,
+    });
+    assert.equal(outerQuotedVerified.provenThreshold, 20_000_000_000n);
+
+    await assert.rejects(
+      () =>
+        prepareHoldingsProof({
+          store,
+          mint: WSOL_MINT,
+          minThreshold: 1n,
+          verifierDomain: 'relay.audren.xyz',
+          challenge: gwChallenge,
+          maxSubProofs: Number.NaN,
+        }),
+      (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_FORMAT' && err.message.includes('maxSubProofs'),
+    );
+
+    const slip = decodeAudrenProgramError({ InstructionError: [2, { Custom: 6014 }] });
+    assert.equal(slip?.code, 6014);
+    assert.equal(slip?.name, 'SlippageExceeded');
+    assert.match(slip?.hint ?? '', /slippage/i);
+    assert.equal(decodeAudrenProgramError('custom program error: 0x177c')?.name, 'NullifierAlreadyUsed');
+    assert.equal(decodeAudrenProgramError('Blockhash not found')?.name, 'BlockhashExpired');
+    assert.equal(decodeAudrenProgramError('BlockhashNotFound')?.name, 'BlockhashExpired');
+    // Attribution guard: Jupiter CPI Anchor Custom(6001) must NOT misdecode as Audren InvalidPda
+    assert.equal(
+      decodeAudrenProgramError(
+        { InstructionError: [0, { Custom: 6001 }] },
+        {
+          logs: [
+            'Program AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3 invoke [1]',
+            'Program JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4 invoke [2]',
+            'Program JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4 failed: custom program error: 0x1771',
+            'Program AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3 failed: custom program error: 0x1771',
+          ],
+        },
+      ),
+      null,
+    );
+    // Attribution guard: direct Audren failure decodes cleanly
+    assert.equal(
+      decodeAudrenProgramError(
+        { InstructionError: [0, { Custom: 6012 }] },
+        {
+          logs: [
+            'Program AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3 invoke [1]',
+            'Program AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3 failed: custom program error: 0x177c',
+          ],
+          requireProgramAttribution: true,
+        },
+      )?.name,
+      'NullifierAlreadyUsed',
+    );
+    // Generic bare words like HTTP 401 Unauthorized must NOT false-positive as Audren 6000
+    assert.equal(decodeAudrenProgramError('HTTP 401 Unauthorized'), null);
+
+    const badMint = new Uint8Array(170);
+    badMint[165] = 1; // Mint
+    badMint[166] = 12; // PermanentDelegate (u16 le)
+    const t22 = inspectToken2022SelfPaySafety(badMint);
+    assert.equal(t22.safe, false);
+    assert.deepEqual(t22.extensions, ['PermanentDelegate']);
+    assert.match(t22.reason ?? '', /PermanentDelegate/);
   } finally {
     prover.dispose();
   }

@@ -40,9 +40,12 @@ export function SiteFooter({ current }: { current?: NavSection }) {
           <Link href="/demo" aria-current={current === 'demo' ? 'page' : undefined}>
             Wallet &amp; Sandbox App
           </Link>
-          <Link href="/#use-cases">Use Cases</Link>
+          <Link href="/demo?mode=verify">Verify a Holdings Proof</Link>
           <Link href="/how-it-works">How It Works</Link>
           <Link href="/compare">Compare</Link>
+          <Link href="/faq" aria-current={current === 'faq' ? 'page' : undefined}>
+            FAQ
+          </Link>
         </div>
 
         <div className="footer-links-group">
@@ -63,9 +66,6 @@ export function SiteFooter({ current }: { current?: NavSection }) {
           <a href={AUDREN.githubExamples} target="_blank" rel="noreferrer">
             SDK Examples <ArrowUpRight size={12} />
           </a>
-          <Link href="/faq" aria-current={current === 'faq' ? 'page' : undefined}>
-            FAQ
-          </Link>
           <a href="/llms.txt">llms.txt (AI Agents)</a>
         </div>
 

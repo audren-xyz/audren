@@ -12,8 +12,19 @@ import type { RouterAccountMeta, RouterSwapInstruction } from './swap.js';
 import {
   BALANCE_PROOF_HTTP_HEADER,
   encodeBalanceProofHeader,
+  sanitizeBalanceProofInputString,
   type ThresholdBalanceProof,
 } from './balance-proof.js';
+
+function normalizeHoldingsProofHeaderInput(raw: string): string {
+  const cleaned = sanitizeBalanceProofInputString(raw);
+  if (!cleaned) return '';
+  if (cleaned.startsWith('{')) {
+    const parsed = JSON.parse(cleaned) as ThresholdBalanceProof;
+    return encodeBalanceProofHeader(parsed);
+  }
+  return cleaned;
+}
 
 export type RelayCluster = 'mainnet' | 'devnet';
 export type RelayAggregatorId = 'jupiter' | 'bedrock' | 'dflow' | 'titan' | 'okx';
@@ -358,9 +369,10 @@ export class AudrenRelayError extends Error {
       signature?: string;
       details?: Record<string, unknown>;
       headers?: Record<string, string>;
+      cause?: unknown;
     },
   ) {
-    super(message);
+    super(message, opts.cause !== undefined ? { cause: opts.cause } : undefined);
     this.name = 'AudrenRelayError';
     this.status = opts.status;
     this.code = opts.code;
@@ -429,7 +441,7 @@ export class AudrenRelayClient {
     if (options?.holdingsProof) {
       const encoded =
         typeof options.holdingsProof === 'string'
-          ? options.holdingsProof.trim()
+          ? normalizeHoldingsProofHeaderInput(options.holdingsProof)
           : encodeBalanceProofHeader(options.holdingsProof);
       if (encoded) {
         merged.set(BALANCE_PROOF_HTTP_HEADER, encoded);
@@ -475,9 +487,13 @@ export class AudrenRelayClient {
 
   private async requestJson<T>(path: string, init?: RequestInit): Promise<T> {
     const controller = new AbortController();
+    let timedOut = false;
     const timer =
       this.timeoutMs > 0
-        ? setTimeout(() => controller.abort(new Error(`Relay request timed out after ${this.timeoutMs} ms`)), this.timeoutMs)
+        ? setTimeout(() => {
+            timedOut = true;
+            controller.abort(new Error(`Relay request timed out after ${this.timeoutMs} ms`));
+          }, this.timeoutMs)
         : null;
     const onCallerAbort = () => controller.abort(init?.signal?.reason);
     if (init?.signal) {
@@ -512,6 +528,33 @@ export class AudrenRelayClient {
         );
       }
       text = await res.text();
+    } catch (err) {
+      if (err instanceof AudrenRelayError) throw err;
+      if (timedOut) {
+        throw new AudrenRelayError(`Relay request timed out after ${this.timeoutMs} ms`, {
+          status: 0,
+          code: 'TIMEOUT',
+        });
+      }
+      if (init?.signal?.aborted) {
+        throw err;
+      }
+      const rawMsg =
+        err instanceof Error
+          ? err.message
+          : typeof err === 'object' && err !== null && 'message' in err && typeof (err as { message?: unknown }).message === 'string'
+            ? (err as { message: string }).message
+            : String(err);
+      const sentHoldingsHeader = Boolean(headers?.has(BALANCE_PROOF_HTTP_HEADER));
+      const corsHint =
+        sentHoldingsHeader && /failed to fetch|load failed|networkerror/i.test(rawMsg)
+          ? ' (if calling from a browser, verify the gateway includes "x-audren-holdings-proof" in CORS_EXTRA_ALLOW_HEADERS)'
+          : '';
+      throw new AudrenRelayError(`Could not reach gateway: ${rawMsg}${corsHint}`, {
+        status: 0,
+        code: 'NETWORK_ERROR',
+        cause: err,
+      });
     } finally {
       if (timer !== null) clearTimeout(timer);
       init?.signal?.removeEventListener('abort', onCallerAbort);
@@ -528,8 +571,13 @@ export class AudrenRelayClient {
         parsed && typeof parsed === 'object' && !Array.isArray(parsed)
           ? (parsed as Record<string, unknown>)
           : undefined;
+      const rawErr = obj && 'error' in obj ? obj.error : undefined;
       const msg =
-        obj && 'error' in obj ? String(obj.error) : `Relay HTTP ${res.status}`;
+        typeof rawErr === 'string' && rawErr.trim().length > 0
+          ? rawErr.trim()
+          : rawErr !== undefined && rawErr !== null && typeof rawErr === 'object'
+            ? JSON.stringify(rawErr)
+            : `Relay HTTP ${res.status}${res.status >= 500 ? ' (gateway temporarily unavailable; retry shortly)' : ''}`;
       const code =
         obj && typeof obj.code === 'string' ? obj.code : undefined;
       const retryHeader = res.headers?.get?.('retry-after');
@@ -575,7 +623,7 @@ export class AudrenRelayClient {
     if (options?.holdingsProof) {
       const encoded =
         typeof options.holdingsProof === 'string'
-          ? options.holdingsProof.trim()
+          ? normalizeHoldingsProofHeaderInput(options.holdingsProof)
           : encodeBalanceProofHeader(options.holdingsProof);
       if (encoded) {
         headers.set(BALANCE_PROOF_HTTP_HEADER, encoded);

@@ -664,6 +664,9 @@ function base64ToBytes(b64: string): Uint8Array {
   return out;
 }
 
+/** Internal marker tagging unowned `AccountBatchFetcher` functions that strip `owner` and map 0-byte accounts to `null`. */
+export const AUDREN_UNOWNED_BATCH_FETCHER = Symbol.for('audren.unownedBatchFetcher');
+
 /** Ordinary Solana JSON-RPC `getMultipleAccounts` batch fetcher (chunks by 100 accounts, supports `dataSlice` and timeouts/abort signals). */
 export function createSolanaRpcBatchFetcher(
   rpcUrl: string,
@@ -678,7 +681,10 @@ export function createSolanaRpcBatchFetcher(
   const timeoutMs = options?.timeoutMs ?? 30_000;
   const customFetch = options?.fetch;
   const extraHeaders = options?.headers;
-  return async (addresses: readonly string[], fetchOptions?: AccountBatchFetchOptions) => {
+  const fetcher: AccountBatchFetcher = async (
+    addresses: readonly string[],
+    fetchOptions?: AccountBatchFetchOptions,
+  ) => {
     const fetchFn = customFetch ?? globalThis.fetch;
     const out: (Uint8Array | null)[] = new Array(addresses.length).fill(null);
     const rpcCfg: Record<string, unknown> = { encoding: 'base64', commitment };
@@ -690,28 +696,59 @@ export function createSolanaRpcBatchFetcher(
     }
     for (let off = 0; off < addresses.length; off += RPC_BATCH_CHUNK) {
       const chunk = addresses.slice(off, off + RPC_BATCH_CHUNK);
-      const signal =
-        options?.signal ??
-        (typeof AbortSignal !== 'undefined' &&
-        typeof AbortSignal.timeout === 'function' &&
-        timeoutMs > 0
-          ? AbortSignal.timeout(timeoutMs)
-          : undefined);
-      const res = await fetchFn(rpcUrl, {
-        method: 'POST',
-        headers: {
-          ...extraHeaders,
-          'content-type': 'application/json',
-        },
-        redirect: 'manual',
-        ...(signal ? { signal } : {}),
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: 1,
-          method: 'getMultipleAccounts',
-          params: [chunk, rpcCfg],
-        }),
-      });
+      let res!: Response;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const signal =
+          options?.signal ??
+          (typeof AbortSignal !== 'undefined' &&
+          typeof AbortSignal.timeout === 'function' &&
+          timeoutMs > 0
+            ? AbortSignal.timeout(timeoutMs)
+            : undefined);
+        res = await fetchFn(rpcUrl, {
+          method: 'POST',
+          headers: {
+            ...extraHeaders,
+            'content-type': 'application/json',
+          },
+          redirect: 'manual',
+          ...(signal ? { signal } : {}),
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'getMultipleAccounts',
+            params: [chunk, rpcCfg],
+          }),
+        });
+        if (
+          attempt === 0 &&
+          (res.status === 429 || res.status === 502 || res.status === 503) &&
+          !options?.signal?.aborted
+        ) {
+          await res.body?.cancel?.().catch(() => {});
+          await new Promise<void>((resolve, reject) => {
+            const sig = options?.signal;
+            if (sig?.aborted) {
+              reject(sig.reason ?? new DOMException('Aborted', 'AbortError'));
+              return;
+            }
+            const onAbort = () => {
+              clearTimeout(timer);
+              reject(sig?.reason ?? new DOMException('Aborted', 'AbortError'));
+            };
+            const timer = setTimeout(() => {
+              sig?.removeEventListener('abort', onAbort);
+              resolve();
+            }, 350);
+            sig?.addEventListener('abort', onAbort, { once: true });
+          });
+          if (options?.signal?.aborted) {
+            throw options.signal.reason ?? new DOMException('Aborted', 'AbortError');
+          }
+          continue;
+        }
+        break;
+      }
       if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
         await res.body?.cancel?.().catch(() => {});
         throw new Error(
@@ -720,7 +757,13 @@ export function createSolanaRpcBatchFetcher(
       }
       if (!res.ok) {
         await res.body?.cancel?.().catch(() => {});
-        throw new Error(`Solana RPC getMultipleAccounts HTTP ${res.status}`);
+        const hint =
+          res.status === 429
+            ? ' (rate-limited by RPC provider; retry shortly or use a dedicated RPC endpoint)'
+            : res.status >= 500
+              ? ' (Solana RPC upstream error; retry shortly)'
+              : '';
+        throw new Error(`Solana RPC getMultipleAccounts HTTP ${res.status}${hint}`);
       }
       const json: unknown = await res.json();
       if (!json || typeof json !== 'object' || Array.isArray(json)) {
@@ -766,6 +809,11 @@ export function createSolanaRpcBatchFetcher(
     }
     return out;
   };
+  Object.defineProperty(fetcher, AUDREN_UNOWNED_BATCH_FETCHER, {
+    value: true,
+    enumerable: false,
+  });
+  return fetcher;
 }
 
 /**

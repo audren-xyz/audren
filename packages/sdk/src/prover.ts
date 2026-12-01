@@ -371,7 +371,7 @@ export class AudrenWasmProver {
     if (options.verifyWasmHash !== false) {
       if (bytes.byteLength !== CANONICAL_WASM_BYTES) {
         throw new Error(
-          `Audren WASM prover size/SHA-256 mismatch: got ${bytes.byteLength} B, expected ${CANONICAL_WASM_BYTES} B`,
+          `Audren WASM prover size/SHA-256 mismatch: got ${bytes.byteLength} B, expected ${CANONICAL_WASM_BYTES} B (ensure the URL serves the raw .wasm binary rather than an HTML fallback and matches this @audren-xyz/sdk version)`,
         );
       }
       const wasmDigest = sha256Hex(bytes);
@@ -418,7 +418,7 @@ export class AudrenWasmProver {
     if (!options?.allowCustomPk) {
       if (pkCompressed.byteLength !== CANONICAL_PK_BYTES) {
         throw new Error(
-          `Audren proving key size/SHA-256 mismatch: got ${pkCompressed.byteLength} B, expected ${CANONICAL_PK_BYTES} B`,
+          `Audren proving key size/SHA-256 mismatch: got ${pkCompressed.byteLength} B, expected ${CANONICAL_PK_BYTES} B (ensure the URL serves the raw audren_joinsplit.pk binary rather than an HTML fallback and matches this @audren-xyz/sdk version)`,
         );
       }
       const digest = bytesToHex(sha256(pkCompressed));
@@ -559,10 +559,24 @@ export class AudrenWasmProver {
       new Uint8Array(exp.memory.buffer, sPtr, 32).set(seed);
       const rc = exp.wasm_prove_joinsplit(wPtr, WITNESS_TOTAL_BYTES, sPtr, oPtr);
       if (rc === -6) {
-        throw new Error('Groth16 witness failed off-chain R1CS verification (rc=-6)');
+        throw new Error(
+          'Groth16 witness failed off-chain R1CS verification (rc=-6) — check that your Merkle root, note balances, amounts, and spending key match the synced pool state',
+        );
       }
       if (rc !== 0) {
-        throw new Error(`wasm_prove_joinsplit failed with code ${rc}`);
+        const rcHint =
+          rc === -1
+            ? ' (proving key not loaded)'
+            : rc === -2
+              ? ' (invalid witness byte length or WASM pointer range)'
+              : rc === -3
+                ? ' (invalid field scalar, boolean flag, or Merkle position in witness)'
+                : rc === -4
+                  ? ' (Groth16 proof generation error)'
+                  : rc === -5
+                    ? ' (proving key validation failed)'
+                    : '';
+        throw new Error(`wasm_prove_joinsplit failed with code ${rc}${rcHint}`);
       }
       const raw = new Uint8Array(exp.memory.buffer, oPtr, PROVE_OUTPUT_BYTES).slice();
       return {

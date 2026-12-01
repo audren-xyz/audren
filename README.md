@@ -16,9 +16,41 @@
   <a href="https://audren.xyz"><img src="https://img.shields.io/badge/app-audren.xyz-C83E2B" alt="audren.xyz" /></a>
 </p>
 
-**Private money on Solana. Existing tokens. One global multi-asset shielded pool.**
+**Private payments, live shielded DeFi, and zero-knowledge proofs of holdings on Solana.**
 
-Audren is an open-source, self-custodial, zero-crank privacy protocol on Solana (`sBPFv3`, `pinocchio 0.11.1`, `#![no_std]`, `PROTOCOL_VERSION = 1`, Program ID `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`). Native SOL (canonically unified as WSOL via atomic `SyncNative`), Classic SPL tokens, and transferable Token-2022 mints share one open global 4-ary Depth-20 Multi-Asset Shielded Pool (Pool #0 PDA `5Bvt5f5QMfsVb9TyX8bzkRMvAX6JSWwRtnymGveF9U3G`, capacity $4^{20} \approx 1.099 \times 10^{12}$ notes) verified on-chain via `192 B` BN254 Groth16 proofs (`17,861` R1CS constraints, `alt_bn128` syscall) against an inline dual-ring `GlobalRootHistory` PDA (`249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7`, `10,216 B`) delivering instant spendability on confirmation (targeting `~150ms` Alpenglow finality) with zero cranks. Shield assets without wrapper tokens using BIP-350 Bech32m `aud1...` stealth addresses, send private 2-in/3-out `Transact` (`Tag 5`) transfers with hidden asset, amount, recipient, sender (when relayed), and encrypted `14 B` `payment_id`, compose with arbitrary Solana DeFi via isolated `ExecViaEscrow` CPIs (`Tag 6`), fund pseudonymous `DefiSessionKeypair`s with atomic WSOL unwrapping (`WITHDRAW_FLAG_UNWRAP_WSOL`) and zero-dust SOL sweeps (`DEPOSIT_FLAG_NATIVE_SOL | DEPOSIT_FLAG_FEE_FROM_AMOUNT`), and sync wallets directly over ordinary Solana RPC with zero mandatory indexer.
+Audren is an open-source, self-custodial, zero-indexer privacy protocol on Solana (`Program ID: AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`). Native SOL, Classic SPL tokens, and transferable Token-2022 mints share one unified Multi-Asset Shielded Pool with no wrapper tokens, no protocol fee, and instant spendability on confirmation (zero background cranks).
+
+- **Private Payments:** Send SOL, USDC, or any Solana token to reusable `aud1...` stealth addresses with hidden sender (when relayed), recipient, token, amount, and encrypted `14 B` payment ID.
+- **Live Composable Solana DeFi:** Run 1-transaction swaps (Jupiter, DFlow, OKX, Titan, Bedrock via `AudrenSwapRouter`), Kamino Lending, Kamino Yield Vaults, JitoSOL, and JLP through isolated `ExecViaEscrow` (`Tag 6`) PDAs, or fund zero-dust session wallets for stateful borrowing and perps.
+- **Mode 3 Live ZK Proofs of Holdings (`>= X` or Hidden Asset):** Prove live, currently-unspent ownership of a hidden asset (`>= 1`) or minimum threshold (`>= 20 SOL`, `>= 300 USDC`, or multi-asset portfolios by composing per-mint proofs under one challenge) with zero on-chain tx, zero Solana transaction fees, and **pure-JS verification (~30 ms, zero WASM)** + 1 batched Solana RPC call.
+- **Self-Custodial & Zero Lock-In:** Local `192 B` BN254 Groth16 proofs (`17,861` R1CS, inline `GlobalRootHistory` `AUD1RT01`), ordinary Solana RPC sync (`CompactWalletStore`), and strictly optional [`audren-gateway/v1`](https://github.com/audren-xyz/gateway) fee payers.
+
+## Mode 3: Live ZK Proof of Holdings (`audren-balance-proof/v1`)
+
+Prove you hold an asset or meet a minimum threshold (for VIP/fee-exempt gateways, OTC/credit checks, token-gated communities, or proof of reserves) without revealing your wallet, exact balance, deposit history, or other assets:
+
+```ts
+import { AudrenGatewayClient, WSOL_MINT, generateBalanceProofChallenge, verifyHoldings } from '@audren-xyz/sdk';
+import { proveHoldings } from '@audren-xyz/sdk/prover';
+
+const challenge = generateBalanceProofChallenge();
+
+// 1. Prover (browser/mobile/CLI): prove >= 20 SOL (or omit minThreshold for hidden-asset ownership >= 1)
+const { header } = await proveHoldings(prover, {
+  keys, store, rpcUrl: process.env.SOLANA_RPC_URL!,
+  mint: WSOL_MINT, minThreshold: 20_000_000_000n, verifierDomain: 'myapp.example', challenge,
+});
+
+// 2. Verifier (server/browser/Cloudflare Worker — zero WASM, 1 Solana RPC call)
+const verified = await verifyHoldings(
+  header,
+  { mint: WSOL_MINT, minThreshold: 20_000_000_000n, verifierDomain: 'myapp.example', challenge, requireExpiry: true },
+  { rpcUrl: process.env.SOLANA_RPC_URL! },
+);
+
+// 3. Optional: pass directly to any Mode 3-gated Audren Gateway
+const gateway = new AudrenGatewayClient('https://relay.myapp.com', { holdingsProof: header });
+```
 
 ## Privacy, ceremony, and accounting boundaries
 

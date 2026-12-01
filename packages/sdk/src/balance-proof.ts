@@ -47,6 +47,7 @@ import {
   maskToFrBe,
 } from './poseidon.js';
 import {
+  AUDREN_UNOWNED_BATCH_FETCHER,
   createSolanaRpcBatchFetcher,
   fetchGlobalRootHistory,
   reconstructWitnessesForNotes,
@@ -304,12 +305,13 @@ function parseChallengeInput(v: Uint8Array | string, label: string): Uint8Array 
 }
 
 function parsePubkeyStrict(v: Uint8Array | string, label: string): Uint8Array {
+  const normalized = typeof v === 'string' ? v.trim() : v;
   try {
-    return toPubkeyBytes(v);
+    return toPubkeyBytes(normalized);
   } catch (err) {
     throw new AudrenBalanceProofError(
       'INVALID_FORMAT',
-      `${label} must be 32 bytes or base58 pubkey`,
+      `${label} must be a 32-byte Uint8Array or valid Solana base58 pubkey`,
       { cause: err },
     );
   }
@@ -324,8 +326,8 @@ function parseU64(v: bigint | number | string, label: string): bigint {
       throw new AudrenBalanceProofError('INVALID_FORMAT', `${label} must be a non-negative safe integer`);
     }
     n = BigInt(v);
-  } else if (typeof v === 'string' && /^\d+$/.test(v)) {
-    n = BigInt(v);
+  } else if (typeof v === 'string' && /^\d+$/.test(v.trim())) {
+    n = BigInt(v.trim());
   } else {
     throw new AudrenBalanceProofError('INVALID_FORMAT', `${label} must be a non-negative u64`);
   }
@@ -1099,6 +1101,17 @@ export async function prepareHoldingsProof(
   }
   validateVerifierDomain(params.verifierDomain);
   parseChallengeInput(params.challenge, 'challenge');
+  if (
+    params.maxSubProofs !== undefined &&
+    (!Number.isInteger(params.maxSubProofs) ||
+      params.maxSubProofs < 1 ||
+      params.maxSubProofs > MAX_BALANCE_PROOF_SUB_PROOFS)
+  ) {
+    throw new AudrenBalanceProofError(
+      'INVALID_FORMAT',
+      `maxSubProofs must be an integer in 1..=${MAX_BALANCE_PROOF_SUB_PROOFS}`,
+    );
+  }
 
   const sourceNotes = params.notes ?? params.store?.notes;
   if (!sourceNotes) {
@@ -1142,9 +1155,29 @@ export async function prepareHoldingsProof(
     stableLaneCounts: rootHistory.stableLaneCounts,
   });
   if (!plan) {
+    const cap = params.maxSubProofs ?? MAX_BALANCE_PROOF_SUB_PROOFS;
+    const maxNotes = cap * 2;
+    const seenKeys = new Set<string>();
+    const deduped = sameMintNotes.filter((n) => {
+      const k = `${n.poolId}:${n.laneId}:${n.leafIndex.toString()}`;
+      if (seenKeys.has(k)) return false;
+      seenKeys.add(k);
+      return true;
+    });
+    const sorted = [...deduped].sort((a, b) =>
+      b.amount > a.amount ? 1 : b.amount < a.amount ? -1 : 0,
+    );
+    const totalAvailable = sorted.reduce((acc, n) => acc + n.amount, 0n);
+    const topCapAvailable = sorted.slice(0, maxNotes).reduce((acc, n) => acc + n.amount, 0n);
+    if (totalAvailable >= minThreshold && topCapAvailable < minThreshold) {
+      throw new AudrenBalanceProofError(
+        'INVALID_PROOF',
+        `Your balance (${totalAvailable.toString()} base units) meets the threshold (${minThreshold.toString()}), but is split across more than ${maxNotes} notes (top ${maxNotes} notes total ${topCapAvailable.toString()}). Consolidate notes first via planConsolidationPairs or batch merge.`,
+      );
+    }
     throw new AudrenBalanceProofError(
       'INVALID_PROOF',
-      'Insufficient unspent notes to satisfy minThreshold',
+      `Insufficient unspent notes to satisfy minThreshold (available ${totalAvailable.toString()} < required ${minThreshold.toString()} base units)`,
     );
   }
 
@@ -1303,18 +1336,53 @@ export function assembleThresholdBalanceProof(
   return proof;
 }
 
+/**
+ * Clean pasted `X-Audren-Holdings-Proof` user/CLI inputs without weakening any wire check:
+ * strips optional matching outer quotes (`"..."` / `'...'`), optional leading
+ * `X-Audren-Holdings-Proof:` and/or `Bearer ` prefixes (in either order), and internal
+ * line-wraps/whitespace on compact base64url header tokens (enforcing a `2 * MAX_BALANCE_PROOF_HEADER_BYTES`
+ * pre-strip cap and keeping `decodeBalanceProofHeader`'s strict `MAX_BALANCE_PROOF_HEADER_BYTES` check).
+ */
+export function sanitizeBalanceProofInputString(input: string): string {
+  if (typeof input !== 'string') {
+    throw new AudrenBalanceProofError('INVALID_FORMAT', 'balance proof input must be a string');
+  }
+  const trimmed = input.trim();
+  if (!trimmed) return '';
+  if (trimmed.length > MAX_BALANCE_PROOF_HEADER_BYTES * 2) {
+    throw new AudrenBalanceProofError(
+      'INVALID_FORMAT',
+      `balance proof input exceeds maximum allowed size (${MAX_BALANCE_PROOF_HEADER_BYTES} B header)`,
+    );
+  }
+  const stripOuterQuotes = (s: string): string =>
+    (s.startsWith('"') && s.endsWith('"') && s.length >= 2) ||
+    (s.startsWith("'") && s.endsWith("'") && s.length >= 2)
+      ? s.slice(1, -1).trim()
+      : s;
+  let cleaned = stripOuterQuotes(trimmed);
+  cleaned = cleaned.replace(/^x-audren-holdings-proof\s*:\s*/i, '').trim();
+  cleaned = stripOuterQuotes(cleaned);
+  cleaned = cleaned.replace(/^bearer\s+/i, '').trim();
+  cleaned = stripOuterQuotes(cleaned);
+  if (cleaned.startsWith('{')) {
+    return cleaned;
+  }
+  return cleaned.replace(/\s+/g, '');
+}
+
 function resolveBalanceProofInput(
   input: ThresholdBalanceProof | string,
 ): ThresholdBalanceProof {
   if (typeof input === 'string') {
-    const trimmed = input.trim();
-    if (!trimmed) {
+    const cleaned = sanitizeBalanceProofInputString(input);
+    if (!cleaned) {
       throw new AudrenBalanceProofError('INVALID_FORMAT', 'balance proof string is empty');
     }
-    if (trimmed.startsWith('{')) {
+    if (cleaned.startsWith('{')) {
       let parsed: unknown;
       try {
-        parsed = JSON.parse(trimmed);
+        parsed = JSON.parse(cleaned);
       } catch (err) {
         throw new AudrenBalanceProofError('INVALID_FORMAT', 'invalid balance proof JSON payload', {
           cause: err,
@@ -1322,7 +1390,7 @@ function resolveBalanceProofInput(
       }
       return validateDecodedProofShape(parsed);
     }
-    return decodeBalanceProofHeader(trimmed);
+    return decodeBalanceProofHeader(cleaned);
   }
   return validateDecodedProofShape(input);
 }
@@ -1383,20 +1451,42 @@ export function verifyThresholdBalanceProofCrypto(
   );
   const proofProgramBytes = parsePubkeyStrict(proof.programId, 'proof.programId');
   if (!bytesEqual(proofProgramBytes, expectedProgramBytes)) {
-    throw new AudrenBalanceProofError('INVALID_PROOF', 'balance proof programId mismatch');
+    throw new AudrenBalanceProofError(
+      'INVALID_PROOF',
+      `balance proof programId mismatch (proof has "${proof.programId}", verifier expected "${base58Encode(expectedProgramBytes)}")`,
+    );
   }
   const expectedPoolId = expected.poolId ?? 0;
   if (proof.poolId !== expectedPoolId) {
-    throw new AudrenBalanceProofError('INVALID_PROOF', 'balance proof poolId mismatch');
+    throw new AudrenBalanceProofError(
+      'INVALID_PROOF',
+      `balance proof poolId mismatch (proof is for Pool #${proof.poolId}, verifier expected Pool #${expectedPoolId})`,
+    );
   }
   const expectedMintBytes = parsePubkeyStrict(expected.mint, 'expected.mint');
   const proofMintBytes = parsePubkeyStrict(proof.mint, 'proof.mint');
   if (!bytesEqual(proofMintBytes, expectedMintBytes)) {
-    throw new AudrenBalanceProofError('INVALID_PROOF', 'balance proof mint mismatch');
+    throw new AudrenBalanceProofError(
+      'INVALID_PROOF',
+      `balance proof mint mismatch (proof is for mint "${proof.mint}", verifier expected "${base58Encode(expectedMintBytes)}")`,
+    );
   }
   validateVerifierDomain(proof.verifierDomain);
+  if (typeof expected.verifierDomain !== 'string') {
+    throw new AudrenBalanceProofError('INVALID_FORMAT', 'expected.verifierDomain must be a string');
+  }
   if (proof.verifierDomain !== expected.verifierDomain) {
-    throw new AudrenBalanceProofError('INVALID_PROOF', 'balance proof verifierDomain mismatch');
+    const looksLikeUrlOrCase =
+      /:\/\/|\/|\s/.test(proof.verifierDomain) ||
+      /:\/\/|\/|\s/.test(expected.verifierDomain) ||
+      proof.verifierDomain.toLowerCase() === expected.verifierDomain.trim().toLowerCase();
+    const hint = looksLikeUrlOrCase
+      ? ' — use a bare lowercase hostname without https:// or trailing slash (e.g. "audren.xyz")'
+      : '';
+    throw new AudrenBalanceProofError(
+      'INVALID_PROOF',
+      `balance proof verifierDomain mismatch (proof bound to "${proof.verifierDomain}", verifier expected "${expected.verifierDomain}"${hint})`,
+    );
   }
 
   const expectedChallengesRaw = Array.isArray(expected.challenge)
@@ -1414,14 +1504,17 @@ export function verifyThresholdBalanceProofCrypto(
   // Wire challengeHex is strictly 64 hex chars (no 0x prefix), matching Rust serde/hex parity.
   const proofChallenge = parseHexExact(proof.challengeHex, 32, 'proof.challengeHex');
   if (!expectedChallenges.some((c) => bytesEqual(proofChallenge, c))) {
-    throw new AudrenBalanceProofError('INVALID_PROOF', 'balance proof challenge mismatch');
+    throw new AudrenBalanceProofError(
+      'INVALID_PROOF',
+      'balance proof challenge mismatch (proof was bound to a different verifier challenge nonce)',
+    );
   }
 
   const expiresAtUnix = parseProofExpiresAtUnix(proof.expiresAtUnix);
   if (expected.requireExpiry && expiresAtUnix === 0n) {
     throw new AudrenBalanceProofError(
       'EXPIRED',
-      'balance proof expiresAtUnix is required by verifier',
+      'Proof has no expiry set (expiresAtUnix = 0), but this verifier requires an expiring proof',
     );
   }
   if (expected.nowUnix !== null) {
@@ -1430,7 +1523,11 @@ export function verifyThresholdBalanceProofCrypto(
         ? BigInt(Math.floor(Date.now() / 1000))
         : parseU64(expected.nowUnix, 'expected.nowUnix');
     if (expiresAtUnix !== 0n && nowUnix > expiresAtUnix) {
-      throw new AudrenBalanceProofError('EXPIRED', 'balance proof has expired');
+      const agoSec = nowUnix - expiresAtUnix;
+      throw new AudrenBalanceProofError(
+        'EXPIRED',
+        `balance proof has expired (${agoSec.toString()}s ago at Unix ${expiresAtUnix.toString()}; generate a fresh proof)`,
+      );
     }
   }
 
@@ -1442,7 +1539,7 @@ export function verifyThresholdBalanceProofCrypto(
   if (proofMinThreshold < expectedMinThreshold) {
     throw new AudrenBalanceProofError(
       'INVALID_PROOF',
-      'balance proof minThreshold is below verifier requirement',
+      `balance proof minThreshold is below verifier requirement (proof proves >= ${proofMinThreshold.toString()}, verifier requires >= ${expectedMinThreshold.toString()} base units)`,
     );
   }
 
@@ -1942,6 +2039,16 @@ export async function verifyThresholdBalanceProofOnChain(
         );
       }
     } else if (options.fetchMultipleAccounts) {
+      if (
+        (options.fetchMultipleAccounts as unknown as Record<symbol, unknown>)[
+          AUDREN_UNOWNED_BATCH_FETCHER
+        ] === true
+      ) {
+        throw new AudrenBalanceProofError(
+          'INVALID_FORMAT',
+          'Do not pass createSolanaRpcBatchFetcher to fetchMultipleAccounts — it drops account owners and treats 0-byte spent NullifierPDAs as null. Pass { rpcUrl } or { fetchMultipleAccountsWithOwner } instead.',
+        );
+      }
       try {
         accounts = await options.fetchMultipleAccounts(rpcAccs.allAddresses, commitment);
       } catch (err) {
@@ -1972,7 +2079,10 @@ export async function verifyThresholdBalanceProofOnChain(
       throw new AudrenBalanceProofError('RPC_ERROR', 'getMultipleAccounts returned mismatched length');
     }
     if (!accounts[0]) {
-      throw new AudrenBalanceProofError('ROOT_MISMATCH', 'GlobalRootHistory account not found on-chain');
+      throw new AudrenBalanceProofError(
+        'ROOT_MISMATCH',
+        `GlobalRootHistory account not found on-chain for Pool #${summary.poolId} — verify that you selected the right Solana cluster (Mainnet vs Devnet) and programId`,
+      );
     }
     rootHistoryBytes = accounts[0];
     // On-chain spent NullifierPDAs are 0-byte accounts owned by `programId`, so any non-null
@@ -2012,15 +2122,19 @@ export async function verifyThresholdBalanceProofOnChain(
       entry = rh.epochRing[sr.rootRingIdx];
     }
     if (!entry || isAllZero32(entry.superRoot) || !bytesEqual(entry.superRoot, sr.superRoot)) {
+      const ringName = sr.rootRingKind === ROOT_RING_EPOCH ? 'epoch_ring' : 'slot_ring';
       throw new AudrenBalanceProofError(
         'ROOT_MISMATCH',
-        'superRoot not found at ring index in on-chain GlobalRootHistory',
+        `superRoot not found at ${ringName}[${sr.rootRingIdx}] in on-chain GlobalRootHistory — check that you selected the same Solana cluster (Mainnet vs Devnet) where the proof was created, or regenerate from a settled note`,
       );
     }
     if (maxAge !== null) {
       const age = rh.latestSlot > entry.slot ? rh.latestSlot - entry.slot : 0n;
       if (age > maxAge) {
-        throw new AudrenBalanceProofError('ROOT_MISMATCH', 'superRoot exceeds maxRootAgeSlots');
+        throw new AudrenBalanceProofError(
+          'ROOT_MISMATCH',
+          `superRoot exceeds maxRootAgeSlots (age ${age.toString()} slots > max ${maxAge.toString()} slots; generate a fresher proof)`,
+        );
       }
     }
   }
@@ -2028,7 +2142,7 @@ export async function verifyThresholdBalanceProofOnChain(
   if (nfExists.some(Boolean)) {
     throw new AudrenBalanceProofError(
       'NOTE_SPENT',
-      'one or more backing notes are already spent on-chain',
+      'one or more backing notes are already spent on-chain — re-sync your wallet and generate a fresh proof from current unspent notes',
     );
   }
 

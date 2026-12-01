@@ -22,54 +22,56 @@ export const RAIL_FLOWS: readonly RailFlow[] = [
   {
     id: 'dex',
     tab: 'DEX swap',
-    stops: ['Escrow shard', 'DEX route'],
-    stopNotes: ['1 of 16, signs the CPI', 'Jupiter, DFlow, OKX, Titan, Bedrock'],
-    chips: ['sealed note', '100 USDC', 'SOL ≥ min out', 'sealed note'],
+    stops: ['Shared escrow', 'DEX route'],
+    stopNotes: ['Executes the trade', 'Jupiter, DFlow, OKX, Titan, Bedrock'],
+    chips: ['private note', '100 USDC', 'SOL ≥ min out', 'private note'],
     caption:
-      'Your note funds a shared escrow shard, the escrow trades through any public AMM, CLOB, or aggregator route (including lossless refund notes for partial fills and native SOL or Token-2022 legs), and the measured net output is swept into the unified vault and sealed as a fresh recipient note commitment in the same transaction.',
+      'Your private balance funds a shared escrow that runs the swap through live Solana liquidity, enforces your minimum output, and immediately shields what comes back in the same transaction.',
   },
   {
     id: 'lend',
     tab: 'Lending',
-    stops: ['Escrow shard', 'Lending reserve'],
-    stopNotes: ['1 of 16, signs the CPI', 'Kamino Lending USDC'],
-    chips: ['sealed note', '100 USDC', 'cUSDC', 'sealed note'],
+    stops: ['Shared escrow', 'Kamino Lending'],
+    stopNotes: ['Executes the supply', 'Kamino Lending USDC'],
+    chips: ['private note', '100 USDC', 'cUSDC', 'private note'],
     caption:
-      'Live on Mainnet via Tag 6 ExecViaEscrow: supply USDC to Kamino Lending in one escrow-signed call, keep interest-bearing cUSDC as a private note, and redeem back the same way.',
+      'Live on Mainnet: supply shielded USDC to Kamino Lending in one transaction, hold interest-bearing cUSDC privately, and redeem back the same way.',
   },
   {
     id: 'vault',
     tab: 'Yield vault',
-    stops: ['Escrow shard', 'Yield vault'],
-    stopNotes: ['1 of 16, signs the CPI', 'Kamino Prime USDC'],
-    chips: ['sealed note', '100 USDC', 'vault shares', 'sealed note'],
+    stops: ['Shared escrow', 'Yield vault'],
+    stopNotes: ['Executes the deposit', 'Kamino Prime USDC'],
+    chips: ['private note', '100 USDC', 'vault shares', 'private note'],
     caption:
-      'Live on Mainnet via Tag 6 ExecViaEscrow: enter a single-call yield vault such as Kamino Prime USDC, hold the minted shares privately, and withdraw back to shielded USDC the same way.',
+      'Live on Mainnet: deposit shielded USDC into a single-call yield vault such as Kamino Prime USDC, hold your vault shares privately, and withdraw back to USDC anytime.',
   },
   {
     id: 'stake',
     tab: 'Liquid staking',
-    stops: ['Escrow shard', 'LST route'],
-    stopNotes: ['1 of 16, signs the CPI', 'Swaps WSOL for JitoSOL'],
-    chips: ['sealed note', '2 WSOL', 'JitoSOL', 'sealed note'],
-    caption: 'Swap shielded SOL into a liquid staking token through an aggregator route, without a wallet linked to you ever holding it.',
+    stops: ['Shared escrow', 'LST route'],
+    stopNotes: ['Executes the trade', 'Swaps SOL for JitoSOL'],
+    chips: ['private note', '2 SOL', 'JitoSOL', 'private note'],
+    caption:
+      'Swap shielded SOL into a liquid staking token like JitoSOL in one step, without any wallet linked to you ever holding it.',
   },
   {
     id: 'lp',
     tab: 'Perp LP',
-    stops: ['Escrow shard', 'JLP route'],
-    stopNotes: ['1 of 16, signs the CPI', 'Buys or sells JLP'],
-    chips: ['sealed note', '100 USDC', 'JLP', 'sealed note'],
-    caption: 'Buy or sell perp liquidity tokens such as JLP through an aggregator route and hold them as a private note.',
+    stops: ['Shared escrow', 'JLP route'],
+    stopNotes: ['Executes the trade', 'Buys or sells JLP'],
+    chips: ['private note', '100 USDC', 'JLP', 'private note'],
+    caption:
+      'Buy or sell pooled liquidity tokens such as Jupiter JLP in one transaction and hold them privately.',
   },
   {
     id: 'session',
     tab: 'Sessions',
-    stops: ['Exit + unwrap', 'Session wallet B₀'],
-    stopNotes: ['Pays its own fee', 'Borrow or trade perps'],
-    chips: ['sealed note', '2 SOL', 'positions public', 'swept back'],
+    stops: ['Fresh wallet', 'Borrow or perps'],
+    stopNotes: ['Funded with zero prior SOL', 'Stateful Solana DeFi'],
+    chips: ['private note', '2 SOL', 'positions public', 'swept back'],
     caption:
-      'Stateful protocols use a fresh session wallet: fund it from the pool with zero prior SOL, trade in public, then sweep the rest back with a public deposit. The exit, the positions and the sweep are linked through that wallet.',
+      'For protocols that keep an open position (like borrowing or perps), fund a fresh session wallet straight from the pool with zero prior SOL, trade normally, and sweep everything back when you finish.',
   },
 ]
 
@@ -132,7 +134,7 @@ export function EscrowRail() {
             { title: flow.stops[1], note: flow.stopNotes[1] },
             {
               title: 'Shared pool',
-              note: flow.id === 'session' ? 'Public deposit → new note' : 'Escrow ATA → sealed note',
+              note: flow.id === 'session' ? 'Public deposit → private note' : 'Reshielded as private note',
             },
           ].map((node, idx) => (
             <div

@@ -73,11 +73,11 @@ const FLOWS: FlowDefinition[] = [
       },
       {
         actor: 'One-time stealth box',
-        title: 'Fresh Poseidon stealth owner and 106 B memo',
-        shortLabel: 'stealth = Poseidon3(2, spend_pk, tweak)',
-        packetLabel: 'Note cm + 106 B Memo',
+        title: 'Fresh one-time stealth owner & encrypted memo',
+        shortLabel: 'One-time stealth key derived for this payment only',
+        packetLabel: 'Sealed note + encrypted memo',
         detail:
-          'Alice’s wallet performs X25519 ECDH with your view public key (rejecting low-order points), derives a deterministic tweak and blinding scalar, computes stealth_owner = Poseidon3(DOMAIN_STEALTH, spend_pk, tweak), and encrypts (amount, mint, version, 14 B payment_id) into a 72-byte ChaCha20-Poly1305 AEAD ciphertext with (view_tag || epk) bound as AAD (106 B SoA entry).',
+          'Alice’s wallet uses your public viewing key to generate a brand-new, one-time stealth owner that nobody else can link to your aud1… address. It encrypts the token, amount, and optional payment ID into a compact memo that only your viewing key can unlock.',
         cryptoTag: 'X25519 ECDH · 2-byte view_tag · ChaCha20-Poly1305 AEAD (72 B ct / 106 B SoA)',
       },
       {

@@ -844,7 +844,7 @@ async function main() {
     { pubkey: escrowOut, isSigner: false, isWritable: true },
   ]
   const origSwapFetch = globalThis.fetch
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const u = String(input)
     if (u.startsWith('https://api.jup.ag/swap/v1/quote')) {
       return Response.json({ inputMint: wsolMint, outputMint: usdcMint, inAmount: '10000000', outAmount: '704000', routePlan: [{ swapInfo: { label: 'Raydium' }, percent: 100 }] })
@@ -874,10 +874,18 @@ async function main() {
       throw new Error('upstream fetch failed at https://secret-bedrock.example.com/key=123')
     }
     if (u === swapEnv.MAINNET_RPC_URL) {
+      const rpcBody =
+        typeof init?.body === 'string'
+          ? (JSON.parse(init.body) as { method?: string; params?: unknown[] })
+          : null
+      const addrsLen =
+        rpcBody?.method === 'getMultipleAccounts' && Array.isArray(rpcBody.params?.[0])
+          ? rpcBody.params[0].length
+          : 4
       return Response.json({
         jsonrpc: '2.0',
         id: 1,
-        result: { value: [null, null, null, null, null, null] },
+        result: { value: Array.from({ length: addrsLen }, () => null) },
       })
     }
     throw new Error(`Unexpected fetch during /api/swap test: ${u}`)
@@ -1413,7 +1421,7 @@ async function main() {
     const lighthouseIx = {
       programId: base58Decode('L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95'),
       accounts: [{ pubkey: base58Decode(testFeePayer), isSigner: false, isWritable: false }],
-      data: new Uint8Array([0, 1, 2, 3]),
+      data: new Uint8Array([2, 1, 2, 3]),
     }
     const phantomAdjustedWire = compileKitV0Transaction({
       feePayer: testFeePayer,

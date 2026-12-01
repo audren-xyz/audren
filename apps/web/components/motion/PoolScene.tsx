@@ -93,7 +93,7 @@ const SCENES: Record<PoolCaseId, readonly [StepDef, StepDef, StepDef]> = {
   swap: [
     {
       caption:
-        'A proof spends your note into one of 16 shared escrow accounts. Sent through a relayer, your own wallet never signs.',
+        'A proof moves your note into a shared escrow account. Sent through an optional gateway, your own wallet never signs.',
       packets: [
         {
           id: 'tok',
@@ -106,8 +106,8 @@ const SCENES: Record<PoolCaseId, readonly [StepDef, StepDef, StepDef]> = {
       ],
       pulse: true,
       spend: 2,
-      device: { note: '1 SOL note', detail: 'Proof sent via relayer' },
-      outA: { title: 'Escrow shard 7 of 16', body: 'Shared by every user', tone: 'public' },
+      device: { note: '1 SOL note', detail: 'Proof sent via gateway' },
+      outA: { title: 'Shared escrow', body: 'Shared by every user', tone: 'public' },
       outB: { title: 'DeFi program', body: 'Aggregator swap', tone: 'public' },
     },
     {
@@ -124,7 +124,7 @@ const SCENES: Record<PoolCaseId, readonly [StepDef, StepDef, StepDef]> = {
         },
       ],
       device: { note: '1 SOL note', detail: 'Spent' },
-      outA: { title: 'Escrow shard 7 of 16', body: 'Shared by every user', tone: 'public' },
+      outA: { title: 'Shared escrow', body: 'Shared by every user', tone: 'public' },
       outB: { title: 'DeFi program', body: 'Running the trade…', settled: 'Output ≥ your minimum', tone: 'public' },
     },
     {
@@ -142,7 +142,7 @@ const SCENES: Record<PoolCaseId, readonly [StepDef, StepDef, StepDef]> = {
       ],
       append: 2,
       device: { note: 'JitoSOL note', detail: 'Hidden on-chain' },
-      outA: { title: 'Escrow shard 7 of 16', body: 'Emptied again', tone: 'public' },
+      outA: { title: 'Shared escrow', body: 'Emptied again', tone: 'public' },
       outB: { title: 'DeFi program', body: 'Trade settled', tone: 'public' },
     },
   ],
@@ -154,12 +154,12 @@ const SCENES: Record<PoolCaseId, readonly [StepDef, StepDef, StepDef]> = {
       pulse: true,
       spend: 2,
       device: { note: '1.254 SOL note', detail: 'Proving locally…' },
-      outA: { title: 'Relayer', body: 'Pays the network fee', tone: 'public' },
+      outA: { title: 'Gateway', body: 'Pays the network fee', tone: 'public' },
       outB: { title: 'Fresh wallet', body: '0 SOL, never used', tone: 'public' },
     },
     {
       caption:
-        'In the same instruction, wrapped SOL becomes native SOL and the relayer’s fee comes out of the withdrawal itself.',
+        'In the same instruction, wrapped SOL becomes native SOL and the gateway’s fee comes out of the withdrawal itself.',
       packets: [
         {
           id: 'sol',
@@ -172,7 +172,7 @@ const SCENES: Record<PoolCaseId, readonly [StepDef, StepDef, StepDef]> = {
         { id: 'fee', from: 'poolR', to: 'outA', label: '0.004 SOL fee', tone: 'fee' },
       ],
       device: { note: '1.254 SOL note', detail: 'Spent' },
-      outA: { title: 'Relayer', body: 'Pays the network fee', settled: 'Reimbursed from payout', tone: 'public' },
+      outA: { title: 'Gateway', body: 'Pays the network fee', settled: 'Reimbursed from payout', tone: 'public' },
       outB: { title: 'Fresh wallet', body: '0 SOL, never used', tone: 'public' },
     },
     {
@@ -184,32 +184,32 @@ const SCENES: Record<PoolCaseId, readonly [StepDef, StepDef, StepDef]> = {
       ],
       append: 1,
       device: { note: 'Nothing left', detail: 'Full exit, padded' },
-      outA: { title: 'Relayer', body: 'Reimbursed from payout', tone: 'public' },
+      outA: { title: 'Gateway', body: 'Reimbursed from payout', tone: 'public' },
       outB: { title: 'Fresh wallet', body: 'Receiving…', settled: '+1.25 SOL, publicly', tone: 'public' },
     },
   ],
   receipt: [
     {
       caption:
-        'Your device proves live shielded holdings (>= 20 SOL or hidden asset) in a local BN254 Groth16 proof with zero on-chain transaction, bound to the verifier domain and challenge.',
-      packets: [{ id: 'rcpt', from: 'device', to: 'outB', label: 'ZK >= 20 SOL', tone: 'proof' }],
-      device: { note: '42 SOL shielded', detail: 'Proving >= 20 SOL' },
-      outB: { title: 'Verifier', body: 'Waiting for proof', settled: 'Header received', tone: 'private' },
+        'Your device creates a free zero-knowledge proof showing you hold at least 20 SOL (or own a specific token) right now, locked to the app asking for it, with zero on-chain transaction.',
+      packets: [{ id: 'rcpt', from: 'device', to: 'outB', label: 'Proof ≥ 20 SOL', tone: 'proof' }],
+      device: { note: '42 SOL shielded', detail: 'Proving ≥ 20 SOL' },
+      outB: { title: 'VIP app / OTC desk', body: 'Waiting for proof', settled: 'Proof received', tone: 'private' },
     },
     {
       caption:
-        'The verifier checks the BN254 pairing in pure JavaScript (~30 ms, zero WASM) and queries GlobalRootHistory plus 0-byte NullifierPDAs in one batched Solana RPC call to confirm the backing notes are still unspent.',
-      packets: [{ id: 'hash', from: 'outB', to: 'pool', label: '1 RPC batch', tone: 'proof' }],
-      match: true,
-      device: { note: '42 SOL shielded', detail: 'Domain-bound proof' },
-      outB: { title: 'Verifier', body: 'Checking pairing + RPC…', settled: 'Live unspent >= 20 SOL', tone: 'private' },
+        'The app verifies the proof in milliseconds right in its browser or server and checks Solana once to confirm your backing funds are still unspent.',
+      packets: [{ id: 'hash', from: 'outB', to: 'pool', label: 'Checks Solana', tone: 'proof' }],
+      pulse: true,
+      device: { note: '42 SOL shielded', detail: 'Exact balance hidden' },
+      outB: { title: 'VIP app / OTC desk', body: 'Checking live on Solana…', settled: 'Confirmed live ≥ 20 SOL', tone: 'private' },
     },
     {
       caption:
-        'The verifier confirms live unspent >= 20 SOL (or a single-note receipt) without learning your exact balance, deposit transaction, other assets, or spending key. Rotate the note via a self-transfer to isolate future spends.',
+        'Verified: they know you currently hold at least 20 SOL, without learning your exact balance (42 SOL), wallet address, other tokens, or deposit history, and with zero ability to spend your funds.',
       packets: [],
       device: { note: '42 SOL shielded', detail: 'Exact balance hidden', keyNote: 'never shared' },
-      outB: { title: 'Verifier', body: 'Verified >= 20 SOL · 0 spend rights', tone: 'private' },
+      outB: { title: 'VIP app / OTC desk', body: 'Verified ≥ 20 SOL · 0 spend rights', tone: 'private' },
     },
   ],
 }

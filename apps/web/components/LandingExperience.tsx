@@ -2,7 +2,17 @@
 
 import { useState, type CSSProperties, type KeyboardEvent } from 'react'
 import Link from 'next/link'
-import { ArrowRight, ArrowUpRight, Check, KeyRound, Lock, Pause, Play, RotateCcw } from 'lucide-react'
+import {
+  ArrowRight,
+  ArrowUpRight,
+  Check,
+  KeyRound,
+  Lock,
+  Pause,
+  Play,
+  RotateCcw,
+  ShieldCheck,
+} from 'lucide-react'
 import { SiteHeader } from '@/components/SiteHeader'
 import { SiteFooter } from '@/components/SiteFooter'
 import { EscrowRail } from '@/components/motion/EscrowRail'
@@ -36,133 +46,216 @@ interface PoolCase {
   tone: 'pool' | 'exit' | 'receipt'
 }
 
+interface HoldingsScenario {
+  id: string
+  chip: string
+  useCase: string
+  vaultTitle: string
+  vaultSummary: string
+  vaultBalance: string
+  vaultExtra: string
+  provenHeadline: string
+  provenSub: string
+  provenClaim: string
+  hiddenItems: string
+  demoHref: string
+  demoCta: string
+}
+
+const HOLDINGS_SCENARIOS: readonly HoldingsScenario[] = [
+  {
+    id: 'vip-sol',
+    chip: 'VIP access · ≥ 20 SOL',
+    useCase: 'Unlock token-gated communities, lower fees, or launchpad tiers',
+    vaultTitle: 'Private inside your vault',
+    vaultSummary: 'You hold 42.8 SOL, 18,400 USDC, and 120 JLP across your private balance.',
+    vaultBalance: '42.8 SOL (exact amount stays private)',
+    vaultExtra: 'Main wallet, other tokens & deposit history',
+    provenHeadline: 'Verified live: holds at least 20 SOL',
+    provenSub:
+      'The app confirms you currently control ≥ 20 SOL on Solana, never whether you hold 20.1 SOL or 5,000 SOL.',
+    provenClaim: 'Live unspent ≥ 20 SOL · Expires in 15 min',
+    hiddenItems: 'Exact balance, wallet address, other holdings & spending rights',
+    demoHref: '/demo?mode=verify&sample=vip-sol',
+    demoCta: 'Try verifying a real ≥ 20 SOL sample proof',
+  },
+  {
+    id: 'otc-usdc',
+    chip: 'OTC / Credit · ≥ 10,000 USDC',
+    useCase: 'Prove liquidity to an OTC desk, landlord, DAO, or counterparty',
+    vaultTitle: 'Private inside your vault',
+    vaultSummary: 'You hold 18,400 USDC privately without exposing your treasury or trading wallet.',
+    vaultBalance: '18,400 USDC (exact amount stays private)',
+    vaultExtra: 'Full portfolio, counterparties & transaction history',
+    provenHeadline: 'Verified live: holds at least 10,000 USDC',
+    provenSub:
+      'No fakeable screenshots and no doxxing your public address. The counterparty checks Solana directly and knows the funds have not already been spent.',
+    provenClaim: 'Live unspent ≥ 10,000 USDC · Bound to counterparty',
+    hiddenItems: 'Exact treasury size, wallet address, deposit source & spending rights',
+    demoHref: '/demo?mode=verify&sample=otc-usdc',
+    demoCta: 'Try verifying a real USDC threshold sample proof',
+  },
+  {
+    id: 'asset-only',
+    chip: 'Holder gate · Owns token (amount hidden)',
+    useCase: 'Prove you hold a specific Solana asset without revealing how much',
+    vaultTitle: 'Private inside your vault',
+    vaultSummary: 'You hold 120 JLP (or any SOL, USDC, or SPL token) in your private balance.',
+    vaultBalance: '120 JLP (completely hidden)',
+    vaultExtra: 'Whether you hold $5 or $500,000 stays secret',
+    provenHeadline: 'Verified live: holds this token right now',
+    provenSub:
+      'Ideal for holder polls, token-gated chats, or perks where you only need to prove membership, never size.',
+    provenClaim: 'Live asset ownership (≥ 1 unit) · Zero Solana tx fees',
+    hiddenItems: 'Balance size, wallet address, other assets & spending rights',
+    demoHref: '/demo?mode=verify&sample=asset-only',
+    demoCta: 'Try verifying a real hidden-amount sample proof',
+  },
+  {
+    id: 'receipt',
+    chip: 'Single receipt · 1 payment',
+    useCase: 'Prove one specific transfer to a merchant, employer, or accountant',
+    vaultTitle: 'Private inside your vault',
+    vaultSummary: 'You paid 420 USDC for an invoice out of a much larger private vault.',
+    vaultBalance: 'Rest of your vault stays invisible',
+    vaultExtra: 'Every other payment, swap & balance stays hidden',
+    provenHeadline: 'Verified: one specific payment of 420 USDC',
+    provenSub:
+      'Export a cryptographic receipt for a single payment (Mode 1), or share a read-only viewing key with your accountant when you need full history with zero spending ability.',
+    provenClaim: 'Single-payment receipt matched on Solana',
+    hiddenItems: 'All other payments, total balance & spending key',
+    demoHref: '/demo?mode=sandbox',
+    demoCta: 'Generate a live receipt in the free Devnet Sandbox',
+  },
+]
+
 const POOL_CASES: readonly PoolCase[] = [
   {
     id: 'pay',
     tab: 'Pay someone',
-    stageMeta: 'Global MASP · Transact (Tag 5)',
-    title: 'Pay privately with existing tokens.',
+    stageMeta: 'Private transfer',
+    title: 'Send SOL, USDC, or any token without exposing your wallet.',
     detail:
-      'Pay any reusable Bech32m aud1… address with native SOL, Classic SPL, or transferable Token-2022 inside one shared 4-ary Depth-20 Multi-Asset Shielded Pool (1.099T-note capacity across 16 lanes; 4 active today). Every relayed transfer hides which pool notes you spent, creates fresh one-time stealth outputs, and conceals token and amount inside opaque 32-byte Poseidon5 commitments with instant spendability on confirmation (target ~150ms under Alpenglow).',
+      'Share one reusable private aud1… address and receive native SOL or Solana tokens inside a single shared pool. When sent through an optional fee-paying gateway, observers cannot see which balance you spent, who received it, which token moved, or how much, and funds are ready to spend as soon as the transaction confirms.',
     steps: [
       {
-        phase: 'Input',
-        headline: 'Pool #0 note',
-        detail: 'Any historical leaf in the 4^20 tree',
+        phase: 'Your balance',
+        headline: 'Private note in the pool',
+        detail: 'Sits among everyone else’s shielded funds',
       },
       {
-        phase: 'Verification',
-        headline: '192 B Groth16 proof',
-        detail: 'NullifierPDA and value conservation',
+        phase: 'Proof on device',
+        headline: 'Zero-knowledge proof',
+        detail: 'Proves ownership without pointing at your note',
       },
       {
         phase: 'Settlement',
-        headline: 'Fresh stealth note',
-        detail: 'Stealth owner, token, and amount hidden',
+        headline: 'Private payment lands',
+        detail: 'Recipient, token, and amount stay hidden',
       },
     ],
     resultText:
-      'Private Transact settles in ~200k–205k CU (235k budget) with inline GlobalRootHistory update (target ~150ms under Alpenglow), hidden inputs, stealth recipient, hidden asset, and hidden amount.',
-    hiddenLabel: 'Which pool note was spent, recipient, token, and amount',
-    publicLabel: 'GlobalRootHistory ring index, lane append slot, timing, and fee payer',
+      'Settles in one Solana transaction with hidden sender, hidden recipient, hidden token, and hidden amount.',
+    hiddenLabel: 'Which deposit paid for it, recipient, token, and amount (plus sender when using a gateway)',
+    publicLabel: 'Transaction timing, pool update, and whoever paid the Solana network fee',
     txHref: solscanTx(AUDREN.mainnet.transferTx),
-    txLabel: 'Inspect a relayed Mainnet private send (uniform 2-in/3-out shape)',
+    txLabel: 'Inspect a real Mainnet private transfer on Solscan',
     tone: 'pool',
   },
   {
     id: 'swap',
-    tab: 'Shielded DeFi',
-    stageMeta: 'Isolated escrow CPI · ExecViaEscrow (Tag 6)',
+    tab: 'Swap & earn privately',
+    stageMeta: 'Live Solana DeFi',
     title: 'Swap, lend, and earn yield from private balances in one transaction.',
     detail:
-      'ExecViaEscrow spends a private note through an isolated sharded escrow PDA into any compatible Token A → Token B Solana program call and reshields the exact net output in the same transaction. Plug-and-play multi-aggregator routing via AudrenSwapRouter abstracts Jupiter, DFlow, OKX, Titan, and Bedrock (plus custom adapters) with automatic best-price racing, alongside verified Mainnet txs on JitoSOL, JLP, Kamino Lending (USDC ⇄ cUSDC), and Kamino Prime USDC Yield Vault. Any wallet or client can call Tag 6 directly from the open on-chain IDL, or try swaps, Kamino Lending, and Kamino Yield Vaults live in the Web Vault (/demo/). Gateway fees settle from input or output tokens (EXEC_FLAG_FEE_ON_OUTPUT); the external DeFi call, its mints, amounts, and output note remain public.',
+      'Spend straight from your private balance into live Solana liquidity (DEX swaps across Jupiter, DFlow, OKX, Titan, and Bedrock, Kamino Lending from USDC to cUSDC, Kamino Yield Vaults, JitoSOL, or JLP) and shield the output right back in the same transaction. Your main wallet never signs the trade.',
     steps: [
       {
-        phase: 'Escrow out',
-        headline: 'Sharded escrow PDA',
-        detail: 'Pool spends input note via isolated shard',
+        phase: 'Enter escrow',
+        headline: 'Shared temporary escrow',
+        detail: 'Breaks the link to your personal wallet',
       },
       {
-        phase: 'External CPI',
-        headline: 'One external program call',
-        detail: 'Any compatible DEX, lending, or vault program',
+        phase: 'Live DeFi',
+        headline: 'Trade or supply on Solana',
+        detail: 'Runs through unmodified Solana liquidity',
       },
       {
         phase: 'Reshield',
-        headline: 'Measured net delta',
-        detail: 'Output reshielded; unspent input stays as change',
+        headline: 'Output sealed back in',
+        detail: 'Only you can see or spend what came back',
       },
     ],
     resultText:
-      'Output token or yield receipt settles straight into a fresh pool note (~165k–238k CU base / 285k budget, leaving >1.11M CU for DeFi).',
-    hiddenLabel: 'Spent pool notes and primary user wallet',
-    publicLabel: 'External DeFi program, mints, routed amounts, output slot, and fee payer',
+      'Swap output or yield shares land directly in a fresh private balance in one atomic transaction.',
+    hiddenLabel: 'Which private balance funded the trade and your main wallet',
+    publicLabel: 'The DeFi app used, token pair, traded amounts, timing, and network fee payer',
     txHref: solscanTx(AUDREN.mainnet.swapTx),
-    txLabel: 'Inspect ExecViaEscrow tx',
+    txLabel: 'Inspect a real Mainnet private swap on Solscan',
     tone: 'pool',
   },
   {
     id: 'withdraw',
-    tab: 'Pay or fund wallet',
-    stageMeta: 'Self-paying exit · Transact with atomic WSOL unwrap (Tag 5)',
-    title: 'Pay any address, or fund a fresh session wallet with zero SOL.',
+    tab: 'Withdraw or fund wallet',
+    stageMeta: 'Public exit & fresh wallets',
+    title: 'Withdraw to any address, or fund a brand-new wallet with zero SOL.',
     detail:
-      'Exit SOL or SPL tokens from the global pool to any wallet, exchange, or deterministic Private DeFi Session keypair (B₀, B₁…) for stateful borrow or perp protocols. Pay the relayer directly from the withdrawn note, unwrap WSOL atomically to Native SOL in the same instruction (WITHDRAW_FLAG_UNWRAP_WSOL; full exits still go through while the pool is paused), and later sweep remaining SOL back with a zero-dust Deposit (DEPOSIT_FLAG_NATIVE_SOL | DEPOSIT_FLAG_FEE_FROM_AMOUNT). The exit, the session wallet’s positions, and the sweep are public and linked through that wallet.',
+      'Send SOL or tokens from your private balance out to any regular Solana wallet, exchange, or brand-new wallet that holds 0 SOL. Network and gateway fees are taken directly out of the withdrawal, and full exits remain open even if deposits are ever paused.',
     steps: [
       {
-        phase: 'Pool spend',
-        headline: 'Shielded SOL or SPL',
-        detail: 'Groth16 proof conceals historical funding note',
+        phase: 'Prove ownership',
+        headline: 'Spend from the pool',
+        detail: 'Hides which earlier deposit funded it',
       },
       {
-        phase: 'Unwrap & fee',
-        headline: 'Atomic WSOL unwrap',
-        detail: 'Relayer fee settled directly from payout',
+        phase: 'Self-paying fee',
+        headline: 'Zero prior SOL needed',
+        detail: 'Fee comes directly out of the payout',
       },
       {
-        phase: 'Public exit',
-        headline: 'Wallet or Session Bᵢ',
-        detail: 'No prior SOL needed for SOL exits',
+        phase: 'Public arrival',
+        headline: 'Arrives in any wallet',
+        detail: 'Ready to trade, borrow, or send anywhere',
       },
     ],
     resultText:
-      'Public payout or 0-SOL DeFi session funded in one transaction (~116k–121k CU full exit with read-only roots / 165k budget; ~145k–217k CU withdraw / 255k budget); the proof conceals which pool note paid for it.',
-    hiddenLabel: 'Which historical pool note funded the payout or session wallet',
-    publicLabel: 'Destination wallet, token, payout amount, fee payer, and any DeFi positions opened',
+      'Public payout or brand-new 0-SOL wallet funded in a single transaction, without linking back to your funding wallet.',
+    hiddenLabel: 'Which earlier deposit funded the withdrawal',
+    publicLabel: 'Destination wallet, token, payout amount, fee payer, and anything that wallet does next',
     txHref: solscanTx(AUDREN.mainnet.withdrawTx),
-    txLabel: 'Inspect a relayed self-paying full withdrawal',
+    txLabel: 'Inspect a real Mainnet withdrawal on Solscan',
     tone: 'exit',
   },
   {
     id: 'receipt',
-    tab: 'Prove holdings & receipts',
-    stageMeta: 'Mode 1 · Mode 2 · Mode 3 ZK holdings proof',
-    title: 'Prove holdings (>= X) or share a single receipt without revealing your wallet.',
+    tab: 'Prove what you hold',
+    stageMeta: 'Private balance & asset proofs',
+    title: 'Prove you hold at least X (or own a token) without revealing your wallet.',
     detail:
-      'Generate a Mode 3 live ZK proof of holdings (audren-balance-proof/v1) using the frozen vk_id = 0 Groth16 circuit to prove you hold a hidden asset (>= 1) or at least X (such as >= 20 SOL or >= 300 USDC) across 1 to 8 disjoint sub-proofs, verified in pure JS with zero WASM. Or export a Mode 1 SelectiveDisclosureProof (1 Poseidon5 check) or read-only Mode 2 FullViewingKey.',
+      'Create a free, unforgeable zero-knowledge proof directly in your browser showing you hold a hidden token or at least a chosen amount (like ≥ 20 SOL or ≥ 300 USDC) right now. Anyone can verify it live against Solana in milliseconds with zero Solana transaction fees, zero wallet connect, and zero risk to your funds, or export a single-payment receipt for accounting.',
     steps: [
       {
-        phase: 'Prove',
-        headline: 'Hidden asset or >= X',
-        detail: 'Mode 3 Groth16 proof (unspendable on Solana)',
+        phase: 'Prove locally',
+        headline: 'Pick a threshold or asset',
+        detail: 'Free proof built on your device; no on-chain tx',
       },
       {
-        phase: 'Verify',
-        headline: 'Pure JS + 1 RPC batch',
-        detail: 'Checks GlobalRootHistory & unspent NullifierPDAs',
+        phase: 'Verify live',
+        headline: 'Instant check on Solana',
+        detail: 'Confirms funds are real and still unspent',
       },
       {
-        phase: 'Scope',
+        phase: 'Stay private',
         headline: 'Exact balance hidden',
-        detail: 'Zero spend_sk shared; rotate note to isolate spends',
+        detail: 'Your wallet, other tokens, and keys stay secret',
       },
     ],
     resultText:
-      'Live unspent holdings (>= X or hidden asset) or single-note receipt verified directly against Solana; exact balance, deposit history, and spend_sk stay hidden.',
-    hiddenLabel: 'Exact balance, spend_sk, deposit history, aud1… address, and other assets',
-    publicLabel: 'Chosen threshold (>= 1 or >= X), verifier domain/challenge, and backing note nullifiers (rotate note to isolate future spends)',
-    txHref: '/demo/?mode=verify',
-    txLabel: 'Verify a Mode 3 holdings proof now',
+      'Live proof of holdings (≥ X or asset ownership) verified against Solana in milliseconds while exact balance and wallet stay hidden.',
+    hiddenLabel: 'Exact balance, wallet address, deposit history, other tokens, and spending key',
+    publicLabel: 'Chosen threshold (e.g. ≥ 20 SOL), verifier domain, and note spend mark (make a quick self-transfer afterward to isolate future spends)',
+    txHref: '/demo?mode=verify',
+    txLabel: 'Try verifying a holdings proof (no wallet needed)',
     tone: 'receipt',
   },
 ]
@@ -188,12 +281,12 @@ function PrivacyComparisonCard() {
       ref={ref}
       className={styles.comparison}
       data-play={!hydrated ? 'static' : started ? 'on' : 'off'}
-      aria-label="Public visibility comparison: ordinary Solana transfer, Token-2022 Confidential Balances on eligible mints or third-party Helius Privacy Rings, and Audren shielded pool transfer"
+      aria-label="Public visibility comparison: ordinary Solana transfer, amount-only privacy tools, and Audren private transfer"
     >
       <figcaption className={styles.figureHeader}>
         <div>
           <h3>What Solscan shows on a transfer</h3>
-          <span className={styles.figureSub}>A 420-unit payment, three ways</span>
+          <span className={styles.figureSub}>The same 420 USDC payment, three ways</span>
         </div>
         <button
           type="button"
@@ -217,7 +310,7 @@ function PrivacyComparisonCard() {
         <div className={styles.comparisonRow} style={at(0.2)}>
           <div className={styles.rowName}>
             <span className={styles.rowTitle}>Ordinary Solana</span>
-            <span className={styles.rowMeta}>All 4 fields public</span>
+            <span className={styles.rowMeta}>Everything public</span>
           </div>
           <div className={styles.people}>
             <span>Wallet A</span>
@@ -232,8 +325,8 @@ function PrivacyComparisonCard() {
 
         <div className={styles.comparisonRow} style={at(0.7)}>
           <div className={styles.rowName}>
-            <span className={styles.rowTitle}>Token&#8209;2022 CB / Helius Rings</span>
-            <span className={styles.rowMeta}>Wallets public · Token&#8209;2022 mints only (CB) or Helius default ring</span>
+            <span className={styles.rowTitle}>Amount-only privacy tools</span>
+            <span className={styles.rowMeta}>Wallets still visible on-chain</span>
           </div>
           <div className={styles.people}>
             <span>Wallet A</span>
@@ -248,27 +341,27 @@ function PrivacyComparisonCard() {
               420.00
             </span>
             <span className={styles.visuallyHidden}>
-              Amount hidden; sender and recipient wallets stay public; Token-2022 Confidential Balances requires eligible Token-2022 mints (not classic SPL USDC) with a public mint, while third-party Helius default ring encrypts token and amount with public wallets
+              Amount hidden, but sender and recipient wallets remain public on Solana
             </span>
           </div>
         </div>
 
         <div className={`${styles.comparisonRow} ${styles.audrenRow}`} style={at(1.3)}>
           <div className={styles.rowName}>
-            <span className={styles.rowTitle}>Audren Global MASP</span>
-            <span className={styles.rowMeta}>Relayed · SOL, SPL, Token&#8209;2022</span>
+            <span className={styles.rowTitle}>Audren Private Transfer</span>
+            <span className={styles.rowMeta}>SOL, USDC, or any token</span>
           </div>
           <div className={styles.people}>
             <span className={styles.swap} style={at(1.9)} aria-hidden="true">
               <span className={styles.swapFrom}>Wallet A</span>
-              <span className={styles.swapTo}>Hidden input</span>
+              <span className={styles.swapTo}>Hidden sender</span>
             </span>
             <ArrowRight size={13} className={styles.rowArrow} aria-hidden="true" />
             <span className={styles.swap} style={at(2.1)} aria-hidden="true">
               <span className={styles.swapFrom}>Wallet B</span>
-              <span className={styles.swapTo}>Stealth note</span>
+              <span className={styles.swapTo}>Hidden recipient</span>
             </span>
-            <span className={styles.visuallyHidden}>Hidden input to a one-time stealth note</span>
+            <span className={styles.visuallyHidden}>Hidden sender to a hidden recipient</span>
           </div>
           <div className={styles.value}>
             <span className={`${styles.valueUnit} ${styles.inkBar}`} style={at(2.35)} aria-hidden="true">
@@ -287,17 +380,17 @@ function PrivacyComparisonCard() {
           <i className={styles.legendSolid} /> hidden from observers
         </span>
         <span>
-          <i className={styles.legendHatch} /> depends on the mode
+          <i className={styles.legendHatch} /> depends on the tool
         </span>
       </div>
 
       <p className={styles.hiddenSummary}>
-        Concealed in relayed private transfers: sender, recipient, token, and amount.
+        Hidden on private transfers: sender (via gateway), recipient, token, and amount.
       </p>
 
       <p className={styles.figureNote}>
-        Deposits, public withdrawals, and external DeFi CPI legs keep public token and amount
-        boundaries. <Link href="/compare">Compare all models</Link>.
+        Deposits, public withdrawals, and external DeFi trades still show token and amount on-chain.{' '}
+        <Link href="/compare">Compare all privacy tools</Link>.
       </p>
     </figure>
   )
@@ -377,11 +470,11 @@ function ProtocolTracePanel({ activeCase }: { activeCase: PoolCase }) {
         <p className={styles.traceResult}>{activeCase.resultText}</p>
         <dl className={styles.boundaryLedger}>
           <div>
-            <dt>Concealed</dt>
+            <dt>Stays private</dt>
             <dd>{activeCase.hiddenLabel}</dd>
           </div>
           <div>
-            <dt>Public on Solana</dt>
+            <dt>Visible on Solana</dt>
             <dd>{activeCase.publicLabel}</dd>
           </div>
         </dl>
@@ -393,12 +486,12 @@ function ProtocolTracePanel({ activeCase }: { activeCase: PoolCase }) {
 const HANDOFF_STEPS = ['Prove', 'Send', 'Membership', 'Conservation', 'Nullifier', 'Accepted'] as const
 const HANDOFF_MS = [1700, 1300, 950, 950, 950, 3200] as const
 const CHAIN_CHECKS = [
-  'Global 4-ary Depth-20 Merkle membership against inline GlobalRootHistory',
-  'BN254 Groth16 value conservation and 64-bit range checks (17,861 R1CS)',
-  'Pool-wide nullifier PDAs reject repeated spends',
+  'Confirms the balance belongs to a real deposit in the shared pool',
+  'Verifies exact value is conserved so no tokens are created out of thin air',
+  'Marks the note spent so it can never be double-spent',
 ] as const
 
-/** Device → 192 B proof → Solana checks, with the spending key pinned to the device. */
+/** Device → compact zero-knowledge proof → Solana checks, with the spending key pinned to the device. */
 function ProofHandoff() {
   const [ref, inView] = useInView<HTMLDivElement>()
   const stepper = useAutoStepper({ count: HANDOFF_STEPS.length, durations: HANDOFF_MS, active: inView })
@@ -409,9 +502,9 @@ function ProofHandoff() {
       <article className={styles.device}>
         <h3>On your device</h3>
         <p>
-          Syncs state through ordinary Solana RPC (2-pass CompactWalletStore) and generates
-          192-byte BN254 Groth16 proofs locally in a dedicated Web Worker from one 3.93 MB
-          proving key. Spending keys never leave your device.
+          Your browser scans Solana directly and builds a tiny zero-knowledge proof in seconds.
+          Your spending key never leaves your phone or laptop: no server, custodian, or gateway ever
+          sees it.
         </p>
         <div className={styles.deviceWork} aria-hidden="true">
           <span className={`${m.chip} ${styles.deviceKey}`} data-tone="key">
@@ -426,11 +519,11 @@ function ProofHandoff() {
           </span>
           <span className={styles.proveLabel}>{step === 0 ? 'Proving…' : 'Proof ready · key stays'}</span>
         </div>
-        <span className={styles.deviceMeta}>Local key custody · CompactWalletStore</span>
+        <span className={styles.deviceMeta}>100% self-custodial · Works directly with Phantom, Solflare &amp; Backpack</span>
       </article>
 
       <div className={styles.proofLink} aria-hidden="true">
-        <span className={styles.proofLinkLabel}>192 B proof</span>
+        <span className={styles.proofLinkLabel}>ZK proof</span>
         <span className={styles.proofTrack}>
           <span
             key={step === 1 ? `send-${stepper.cycle}` : 'rest'}
@@ -457,7 +550,7 @@ function ProofHandoff() {
         <div className={styles.chainVerdict}>
           {step >= 5 ? (
             <span className={`${m.stamp} ${m.stampOk}`} aria-hidden="true">
-              Spend accepted
+              Verified on-chain
             </span>
           ) : (
             <span className={styles.chainWaiting} aria-hidden="true">
@@ -479,11 +572,11 @@ function ProofHandoff() {
             target="_blank"
             rel="noreferrer"
           >
-            Inspect Vault Authority (WSOL &amp; SPL) <ArrowUpRight size={13} />
+            Inspect public pool vault on Solscan <ArrowUpRight size={13} />
           </a>
-          <a href={solscanAddress(AUDREN.pool0Pda)} target="_blank" rel="noreferrer">
-            Inspect Pool #0 state <ArrowUpRight size={13} />
-          </a>
+          <Link href="/architecture">
+            Read the full technical spec <ArrowRight size={13} />
+          </Link>
         </div>
       </article>
     </div>
@@ -492,7 +585,9 @@ function ProofHandoff() {
 
 export function LandingExperience() {
   const [activeIdx, setActiveIdx] = useState(0)
+  const [scenarioIdx, setScenarioIdx] = useState(0)
   const current = POOL_CASES[activeIdx]
+  const scenario = HOLDINGS_SCENARIOS[scenarioIdx]
 
   const handleTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
     if (e.key === 'ArrowRight') {
@@ -504,6 +599,16 @@ export function LandingExperience() {
     }
   }
 
+  const handleScenarioKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    if (e.key === 'ArrowRight') {
+      e.preventDefault()
+      setScenarioIdx((idx + 1) % HOLDINGS_SCENARIOS.length)
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault()
+      setScenarioIdx((idx - 1 + HOLDINGS_SCENARIOS.length) % HOLDINGS_SCENARIOS.length)
+    }
+  }
+
   return (
     <div className={`page-shell ${styles.page}`}>
       <SiteHeader current="home" />
@@ -511,14 +616,12 @@ export function LandingExperience() {
         {/* HERO */}
         <section className={`container ${styles.hero}`}>
           <div className={styles.heroCopy}>
-            <h1>Private payments and shielded DeFi on Solana, with your existing tokens.</h1>
+            <h1>Private payments, private DeFi, and private balance proofs on Solana.</h1>
             <p>
-              Shield native SOL, Classic SPL, and transferable Token-2022 inside one global pool
-              with no wrapper token and no protocol fee. Hide spent notes, recipient, token, and
-              amount by default (and your sender wallet when relayed), spend immediately upon
-              confirmation (target ~150ms under Alpenglow) with zero indexers or cranks, and run
-              1-transaction Mainnet swaps, lending, and yield vaults while spending keys stay
-              strictly on your device.
+              Use your existing SOL, USDC, and Solana tokens without broadcasting your wallet
+              history to the world. Send privately, swap and earn yield on live Solana DeFi, or
+              prove you hold at least 20 SOL or own a token without ever revealing your wallet or
+              exact balance.
             </p>
             <div className={styles.actions}>
               <Link href="/demo" className="btn-ink">
@@ -527,16 +630,18 @@ export function LandingExperience() {
               <Link href="/demo?mode=sandbox" className={styles.textLink}>
                 Try free with Devnet test SOL
               </Link>
+              <Link href="/demo?mode=verify" className={styles.textLink}>
+                Try sample balance proofs
+              </Link>
             </div>
           </div>
 
           <PrivacyComparisonCard />
 
           <p className={styles.heroBoundary}>
-            Relayed private transfers conceal which note was spent, the recipient, token, amount,
-            and sender wallet. Deposits, external DeFi CPI legs, public withdrawals, stateful
-            session-wallet positions, and the fee payer remain public; timing and outside
-            information can still create links.{' '}
+            Private transfers hide who sent (via a gateway), who received, which token, and how
+            much. Deposits, withdrawals, and external DeFi trades still show token and amount
+            on-chain, and timing can still create clues.{' '}
             <Link href="/faq">Read the privacy model</Link>.
           </p>
         </section>
@@ -545,37 +650,35 @@ export function LandingExperience() {
         <section className={styles.assetBand} aria-label="Supported Solana assets">
           <div className={`container ${styles.assetBandInner}`}>
             <div className={styles.assetLead}>
-              <p className={styles.assetHeading}>No wrapper token. No mint allowlist. No protocol fee.</p>
+              <p className={styles.assetHeading}>Your real Solana tokens. No wrapped IOUs. No protocol fee.</p>
               <p className={styles.assetNote}>
-                Native Solana assets enter one unified global pool without bridging or minting
-                wrapped IOUs. Token issuer mint controls still apply.
+                Shield native SOL, USDC, and standard Solana tokens directly inside one shared pool.
+                Transactions pay only Solana network fees and permanent account rent (~0.0007 to 0.0036 SOL),
+                and token issuers keep their normal mint controls (such as USDC freeze authority).
               </p>
             </div>
             <div className={styles.assetTypes}>
               <span>Native SOL</span>
-              <span>Classic SPL tokens</span>
-              <span>Transferable Token-2022</span>
+              <span>USDC &amp; SPL tokens</span>
+              <span>Token-2022</span>
             </div>
           </div>
         </section>
 
-        {/* SHARED VAULT & GLOBAL MASP */}
+        {/* FOUR THINGS YOU CAN DO */}
         <section className={`container ${styles.lifeSection}`} id="use-cases">
           <div className={styles.sectionIntro}>
-            <h2>Deposit once. Pay privately, use live DeFi, or exit anytime.</h2>
+            <h2>Shield once. Pay privately, trade DeFi, or prove what you hold.</h2>
             <p>
-              Every deposit, private send, and DeFi settlement updates inline{' '}
-              <code>GlobalRootHistory</code> in the same transaction for instant spendability on
-              confirmation with zero background cranks. Public vaults hold the pooled tokens while
-              client-side Groth16 proofs authorize spends; public entry/exit amounts and timing
-              still matter.
+              Everything happens inside one shared pool on Solana: no accounts to sign up for, no
+              waiting periods, and your funds are ready to use the moment a transaction confirms.
             </p>
           </div>
 
           <div
             className={styles.usecaseNav}
             role="tablist"
-            aria-label="What you can do inside the global shielded pool"
+            aria-label="What you can do with Audren"
           >
             {POOL_CASES.map((item, idx) => (
               <button
@@ -626,29 +729,139 @@ export function LandingExperience() {
           </div>
 
           <p className={styles.editorialNote}>
-            <span className={styles.noteLead}>
-              More TVL does not automatically mean more privacy.
-            </span>{' '}
-            Pool #0 is early, so its effective anonymity set grows with independently owned,
-            plausible activity rather than raw dollar TVL alone. Timing, public entry/exit amounts,
-            and input-count selection still matter.
+            <span className={styles.noteLead}>Good privacy takes real activity, not just big numbers.</span>{' '}
+            The pool is still early, so privacy gets stronger as more independent people use it.
+            Matching deposit and withdrawal amounts close together in time can still create clues.
           </p>
         </section>
 
-        {/* UNIVERSAL SOLANA DEFI RAIL */}
+        {/* PROVE WHAT YOU HOLD SPOTLIGHT */}
+        <section className={styles.holdingsSection} id="prove-holdings">
+          <div className="container">
+            <div className={styles.sectionIntro}>
+              <h2>Prove what you hold without showing your wallet.</h2>
+              <p>
+                Today, connecting your wallet to a gated app or sharing a screenshot either exposes
+                your entire financial history or proves nothing. With Audren, you can prove you hold
+                an asset (or at least a minimum balance) live on Solana with zero Solana transaction
+                fees and zero risk to your funds.
+              </p>
+            </div>
+
+            <div
+              className={styles.holdingsPresets}
+              role="tablist"
+              aria-label="Private proof of holdings examples"
+            >
+              {HOLDINGS_SCENARIOS.map((item, idx) => (
+                <button
+                  key={item.id}
+                  id={`holdings-tab-${item.id}`}
+                  type="button"
+                  role="tab"
+                  aria-selected={scenarioIdx === idx}
+                  aria-controls="holdings-tabpanel"
+                  tabIndex={scenarioIdx === idx ? 0 : -1}
+                  className={styles.holdingsPresetBtn}
+                  onClick={() => setScenarioIdx(idx)}
+                  onKeyDown={(e) => handleScenarioKeyDown(e, idx)}
+                >
+                  {item.chip}
+                </button>
+              ))}
+            </div>
+
+            <div
+              id="holdings-tabpanel"
+              role="tabpanel"
+              aria-labelledby={`holdings-tab-${scenario.id}`}
+              className={styles.holdingsSplit}
+            >
+              <article className={styles.holdingsCardPrivate}>
+                <span className={styles.holdingsBadge}>
+                  <Lock size={13} aria-hidden="true" /> Only visible to you
+                </span>
+                <h3>{scenario.vaultTitle}</h3>
+                <p className={styles.holdingsDesc}>{scenario.vaultSummary}</p>
+                <div className={styles.holdingsRows}>
+                  <div className={styles.holdingsRow}>
+                    <span className={styles.holdingsRowLabel}>Real balance</span>
+                    <span className={styles.holdingsRowVal}>{scenario.vaultBalance}</span>
+                  </div>
+                  <div className={styles.holdingsRow}>
+                    <span className={styles.holdingsRowLabel}>Kept private</span>
+                    <span className={styles.holdingsRowVal}>{scenario.vaultExtra}</span>
+                  </div>
+                  <div className={styles.holdingsRow}>
+                    <span className={styles.holdingsRowLabel}>Use case</span>
+                    <span className={styles.holdingsRowVal}>{scenario.useCase}</span>
+                  </div>
+                </div>
+              </article>
+
+              <article className={styles.holdingsCardPublic}>
+                <span className={`${styles.holdingsBadge} ${styles.holdingsBadgeVerified}`}>
+                  <ShieldCheck size={14} aria-hidden="true" /> What the app or counterparty sees
+                </span>
+                <h3>{scenario.provenHeadline}</h3>
+                <p className={styles.holdingsDesc}>{scenario.provenSub}</p>
+                <div className={styles.holdingsRows}>
+                  <div className={styles.holdingsRow}>
+                    <span className={styles.holdingsRowLabel}>Verified claim</span>
+                    <span className={styles.holdingsRowVal}>{scenario.provenClaim}</span>
+                  </div>
+                  <div className={styles.holdingsRow}>
+                    <span className={styles.holdingsRowLabel}>Hidden from verifier</span>
+                    <span className={styles.holdingsRowHidden}>{scenario.hiddenItems}</span>
+                  </div>
+                  <div className={styles.holdingsRow}>
+                    <span className={styles.holdingsRowLabel}>Cost &amp; verification</span>
+                    <span className={styles.holdingsRowVal}>
+                      {scenario.id === 'receipt'
+                        ? 'Free · Mode 1 receipt matched against Solana'
+                        : 'Free · ~30 ms in browser or server + 1 Solana RPC check'}
+                    </span>
+                  </div>
+                </div>
+              </article>
+            </div>
+
+            <div className={styles.holdingsActions}>
+              <Link href={scenario.demoHref} className="btn-ink">
+                {scenario.demoCta} <ArrowRight size={15} />
+              </Link>
+              {scenario.id === 'receipt' ? (
+                <Link href="/demo?mode=verify" className={styles.textLink}>
+                  Or try verifying a holdings sample proof (no wallet)
+                </Link>
+              ) : (
+                <Link href="/demo?mode=sandbox" className={styles.textLink}>
+                  Create a live Devnet proof yourself (free, no wallet)
+                </Link>
+              )}
+            </div>
+
+            <p className={styles.editorialNote}>
+              <span className={styles.noteLead}>Honest note on how live verification works:</span>{' '}
+              Holdings proofs cover one shielded token at a time (bundle multiple proofs to prove a
+              multi-asset portfolio), while single-payment receipts verify one specific transfer.
+              To confirm a holdings proof has not already been spent, the verifier checks that
+              note&rsquo;s spend mark on Solana; make a quick private transfer to yourself afterward
+              if you don&rsquo;t want them noticing when you spend it later.
+            </p>
+          </div>
+        </section>
+
+        {/* LIVE SOLANA DEFI */}
         <section className={styles.defiSection} id="defi-primitives">
           <div className="container">
             <div className={styles.sectionIntro}>
-              <h2>One permissionless escrow primitive for composable Solana DeFi.</h2>
+              <h2>Use live Solana DeFi without linking your main wallet.</h2>
               <p>
-                <code>ExecViaEscrow</code> (Tag 6) runs any compatible Native SOL, SPL, or
-                Token-2022 Solana program call through 16 isolated escrow PDAs and reshields the
-                exact net output on-chain (~165k–238k CU base / 285k budget, leaving &gt;1.11M CU
-                for DeFi), with lossless <code>AUD1RFD1</code> partial-fill refunds and optional
-                zero-output settlement. No per-protocol circuits and no SDK lock-in: any wallet,
-                frontend, or raw client can build Tag 6 directly from the open binary wire spec and
-                Groth16 circuit, or use our optional SDKs for faster integration. Stateful protocols
-                use self-funded, zero-dust session wallets.
+                Trade, lend, stake, and earn yield directly from your private balance in one
+                transaction. A shared temporary escrow interacts with unmodified Solana protocols
+                and seals what comes back straight into a fresh private balance so your main wallet
+                stays off the trade.
               </p>
             </div>
 
@@ -656,302 +869,145 @@ export function LandingExperience() {
 
             <div className={styles.defiGrid}>
               <article className={styles.defiCell} data-flow="dex">
-                <h3>DEX aggregators</h3>
+                <h3>Token swaps</h3>
                 <p>
-                  Plug-and-play <code>AudrenSwapRouter</code> abstracts Jupiter, DFlow, OKX, Titan,
-                  and Bedrock (plus custom adapters) behind one uniform API with automatic
-                  best-price racing and PDA-CPI excluded venue filtering, reaching AMMs such as
-                  Raydium, Orca, and Meteora. Every call cryptographically binds{' '}
-                  <code>router_accounts</code>, <code>min_amount_out</code>, and relayer fee into{' '}
-                  <code>ctx_hash</code>, with input-leg or output-leg fees via{' '}
-                  <code>EXEC_FLAG_FEE_ON_OUTPUT</code>.
+                  Swap SOL, USDC, and Solana tokens directly from your private balance through top
+                  Solana liquidity aggregators (Jupiter, DFlow, OKX, Titan, and Bedrock), with
+                  on-chain minimum-output protection and automatic reshielding.
                 </p>
                 <span className={styles.defiFlowTag}>
-                  Tag 6 · SOL, SPL, or T22 → Any output → Shielded note
+                  Private balance → Best DEX route → Private output
                 </span>
               </article>
 
               <article className={styles.defiCell} data-flow="lend">
-                <h3>Lending supply</h3>
+                <h3>Lending yield</h3>
                 <p>
-                  Live and verified on Mainnet with Kamino Lending (<code>KLend2g3c…</code>):
-                  supply shielded USDC in one escrow-signed call (with zero-signer{' '}
-                  <code>refreshReserve</code>), hold interest-bearing <code>cUSDC</code> privately,
-                  and redeem back via <code>EXEC_FLAG_FEE_ON_OUTPUT</code>. Try it live in the Web
-                  Vault&rsquo;s <code>DeFi (Kamino)</code> tab, or call Tag 6 directly from the
-                  on-chain IDL or SDKs.
+                  Live on Mainnet with Kamino Lending: supply shielded USDC in one step, hold
+                  interest-bearing cUSDC privately in your vault, and redeem back to USDC whenever
+                  you want from the Web Wallet or SDKs.
                 </p>
                 <span className={styles.defiFlowTag}>
-                  Tag 6 · USDC → Kamino Lending → cUSDC note
+                  Private USDC → Kamino Lending → Private cUSDC
                 </span>
               </article>
 
               <article className={styles.defiCell} data-flow="vault">
-                <h3>Yield and compounding vaults</h3>
+                <h3>Yield vaults</h3>
                 <p>
-                  Live and verified on Mainnet with Kamino Prime USDC Vault (<code>KvauGMsp…</code>
-                  ): enter or exit single-call share vaults directly from a shielded note, sweeping
-                  exact minted shares into a fresh stealth note and withdrawing back via{' '}
-                  <code>EXEC_FLAG_FEE_ON_OUTPUT</code>. Call directly on-chain or via the optional
-                  SDKs; vaults with withdrawal queues or cooldowns do not fit.
+                  Live on Mainnet with Kamino Prime USDC Vault: enter or exit single-call yield
+                  vaults straight from your private balance and keep your vault shares hidden until
+                  you withdraw.
                 </p>
                 <span className={styles.defiFlowTag}>
-                  Tag 6 · USDC → Kamino Vault → Share token note
+                  Private USDC → Kamino Vault → Private shares
                 </span>
               </article>
 
               <article className={styles.defiCell} data-flow="stake">
-                <h3>Liquid staking tokens</h3>
+                <h3>Liquid staking</h3>
                 <p>
-                  Verified live on Mainnet via aggregator routes (<code>WSOL ⇄ JitoSOL</code> or{' '}
-                  <code>mSOL</code>), with native-SOL escrow unwrap/wrap flags (
-                  <code>EXEC_FLAG_NATIVE_SOL_IN</code>, <code>EXEC_EXT_FLAG_NATIVE_SOL_OUT</code>,
-                  and <code>EXEC_FLAG_FEE_ON_OUTPUT</code>) deployed on-chain for direct native-SOL
-                  stake-pool CPIs (verified in LiteSVM against the deployed ELF).
+                  Convert private SOL into liquid staking tokens like JitoSOL or mSOL in one
+                  transaction so you can earn staking rewards without holding them on your public
+                  wallet.
                 </p>
                 <span className={styles.defiFlowTag}>
-                  Tag 6 · SOL / WSOL → Direct stake pool or DEX → LST note
+                  Private SOL → Liquid staking → Private JitoSOL
                 </span>
               </article>
 
               <article className={styles.defiCell} data-flow="lp">
                 <h3>Perp LP tokens</h3>
                 <p>
-                  Live and verified on Mainnet: buy or sell pooled liquidity tokens such as Jupiter{' '}
-                  <code>JLP</code> in one atomic transaction and hold them privately inside Pool #0.
-                  Tokenized funds fit whenever minting is permissionless and settles in one call;
-                  most RWA tokens restrict who may hold them.
+                  Buy or sell pooled liquidity tokens like Jupiter JLP in one atomic transaction
+                  and keep your position private inside your vault.
                 </p>
                 <span className={styles.defiFlowTag}>
-                  Tag 6 · USDC → Aggregator route → JLP note
+                  Private USDC → Aggregator route → Private JLP
                 </span>
               </article>
 
               <article className={`${styles.defiCell} ${styles.defiCellSession}`} data-flow="session">
-                <h3>Borrowing and perps via session wallets</h3>
+                <h3>Borrowing &amp; perps via fresh sessions</h3>
                 <p>
-                  Live and verified on Mainnet: fund deterministic session wallets (
-                  <code>B₀, B₁…</code>) from zero prior SOL via relayed{' '}
-                  <code>Transact(WITHDRAW_FLAG_UNWRAP_WSOL)</code>, trade or borrow on stateful
-                  protocols, then sweep every remaining lamport back with zero-dust{' '}
-                  <code>Deposit(DEPOSIT_FLAG_NATIVE_SOL | DEPOSIT_FLAG_FEE_FROM_AMOUNT)</code>{' '}
-                  leaving 0 lamports behind. The exit, positions opened by <code>Bᵢ</code>, and
-                  sweep remain public and linked through <code>Bᵢ</code>.
+                  Want to borrow or trade perps on apps that require a persistent wallet? Fund a
+                  brand-new 0-SOL session wallet directly from your private balance, trade normally,
+                  and sweep all remaining SOL back when you close out.
                 </p>
                 <span className={styles.defiFlowTag}>
-                  Tag 5 + Tag 3 · Unwrap exit → Session Bᵢ → 0-dust sweep
+                  Private exit → Fresh 0-SOL session → Sweep back
                 </span>
               </article>
             </div>
 
             <p className={styles.editorialNote}>
-              <span className={styles.noteLead}>Clear DeFi privacy boundary.</span> External CPI
-              legs expose the target program, mints, routed amounts, and output slot; stateful
-              positions opened by a session wallet <code>Bᵢ</code> (collateral, debt, margin,
-              liquidations) remain public on that protocol. Audren hides which pool note funded the
-              call and, when a relayer submits it, keeps your primary wallet out of the
-              transaction; timing and public amounts can still link activity.
+              <span className={styles.noteLead}>Clear DeFi privacy boundary.</span> External swaps,
+              lending calls, and session-wallet positions are public on Solana (anyone can see the
+              protocol, tokens, and amounts traded). Audren hides which earlier private balance
+              funded the trade and keeps your main wallet out of the transaction when using a
+              gateway.
             </p>
           </div>
         </section>
 
-        {/* COMPARISON */}
+        {/* WHY AUDREN */}
         <section className={`container ${styles.cardsSection}`} id="why-audren">
           <div className={styles.sectionIntro}>
-            <h2>Why Audren: default 4-field privacy, zero indexers, and live Solana DeFi.</h2>
+            <h2>Why everyday users and builders pick Audren.</h2>
             <p>
-              Other approaches leave wallets public by default, split tokens into isolated pools,
-              gate liveness behind indexers, Foresters, enclaves, or MPC committees, or trap assets
-              on separate chains. Compare Audren directly against every major privacy architecture.
+              Other tools either leave your wallets exposed, lock tokens into tiny single-asset
+              pools, depend on centralized operators, or force you off Solana. Audren keeps the
+              experience simple while staying fully self-custodial.
             </p>
-          </div>
-
-          <p className={styles.matrixScrollHint}>
-            Swipe horizontally to compare all five criteria →
-          </p>
-          <div
-            className={styles.landingMatrixWrap}
-            role="region"
-            aria-label="Head-to-head privacy architecture comparison"
-            tabIndex={0}
-          >
-            <table className={styles.landingMatrix}>
-              <thead>
-                <tr>
-                  <th scope="col">Protocol / model</th>
-                  <th scope="col">Default transfer privacy</th>
-                  <th scope="col">Asset scope</th>
-                  <th scope="col">Infrastructure &amp; cost</th>
-                  <th scope="col">Live DeFi &amp; exits</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr className={styles.landingMatrixAudren}>
-                  <th scope="row">
-                    <span className={styles.matrixModel}>Audren Global MASP</span>
-                    <span className={styles.matrixSub}>Permissionless Solana L1 program</span>
-                  </th>
-                  <td>
-                    <span className={styles.matrixGood}>All 4 fields hidden by default</span>{' '}
-                    (spent note, stealth recipient, token, amount; sender hidden when relayed)
-                  </td>
-                  <td>
-                    <span className={styles.matrixGood}>One shared 4²⁰ pool</span> across native
-                    SOL, Classic SPL, and transferable Token-2022 (no wrapper token)
-                  </td>
-                  <td>
-                    <span className={styles.matrixGood}>Ordinary Solana RPC only</span> · zero
-                    indexer, zero Forester, zero cranks, 3.93 MB local key · 0 protocol fee
-                    (permanent SysvarRent ~0.0007–0.0036 SOL/tx)
-                  </td>
-                  <td>
-                    <span className={styles.matrixGood}>Live on Mainnet in 1 tx</span> (Jupiter,
-                    DFlow, JitoSOL, JLP, Kamino Lending &amp; Vaults; OKX, Titan &amp; Bedrock
-                    supported via <code>AudrenSwapRouter</code>) · full exits bypass pause
-                  </td>
-                </tr>
-                <tr>
-                  <th scope="row">
-                    <span className={styles.matrixModel}>Confidential Balances</span>
-                    <span className={styles.matrixSub}>Native Solana Token-2022 extension</span>
-                  </th>
-                  <td>
-                    <span className={styles.matrixGap}>Amount only</span> · sender wallet,
-                    recipient wallet, and mint stay public
-                  </td>
-                  <td>Configured Token-2022 mints only (no native SOL, no Classic SPL)</td>
-                  <td>Native token extension; optional issuer auditor key can decrypt amounts</td>
-                  <td>Must withdraw to public balance before using Solana DeFi</td>
-                </tr>
-                <tr>
-                  <th scope="row">
-                    <span className={styles.matrixModel}>Helius Privacy Rings</span>
-                    <span className={styles.matrixSub}>Third-party Helius protocol (not native Solana)</span>
-                  </th>
-                  <td>
-                    <span className={styles.matrixGap}>Wallets stay public</span> in the live
-                    default ring (anonymous Custom Rings still in audit)
-                  </td>
-                  <td>SOL, Classic SPL, and Token-2022</td>
-                  <td>
-                    Requires Photon indexer, permissioned Forester tree operator, and 5,000-lamport
-                    fee per tree updated
-                  </td>
-                  <td>
-                    Requires per-app custom ZK circuits for private CPI (no built-in sharded-escrow
-                    measured-delta CPI) · <code>pause_tree</code> halts exits
-                  </td>
-                </tr>
-                <tr>
-                  <th scope="row">
-                    <span className={styles.matrixModel}>Privacy Cash</span>
-                    <span className={styles.matrixSub}>Per-asset Merkle pools</span>
-                  </th>
-                  <td>
-                    <span className={styles.matrixGap}>Token mint exposed by pool</span> · separate
-                    Merkle tree per supported asset
-                  </td>
-                  <td>Supported tokens split across isolated single-asset trees</td>
-                  <td>Local Groth16 proofs over fragmented per-asset pools</td>
-                  <td>Multi-tx withdraw → ephemeral wallet → Jupiter → reshield</td>
-                </tr>
-                <tr>
-                  <th scope="row">
-                    <span className={styles.matrixModel}>Nimbus &amp; Arcium</span>
-                    <span className={styles.matrixSub}>Hardware enclaves / MPC committees</span>
-                  </th>
-                  <td>
-                    <span className={styles.matrixGap}>Hardware or committee boundary</span> ·
-                    privacy/liveness tied to attesters or MPC nodes
-                  </td>
-                  <td>Solana pool via enclave attesters (Nimbus) or MXE encrypted compute (Arcium)</td>
-                  <td>
-                    Relies on enclave attesters (Nimbus) or all-node liveness in detect-and-abort
-                    MPC (Arcium)
-                  </td>
-                  <td>
-                    Liveness depends on enclave/committee availability (Nimbus exits via a 48-hour
-                    delayed escape hatch)
-                  </td>
-                </tr>
-                <tr>
-                  <th scope="row">
-                    <span className={styles.matrixModel}>Monero &amp; Zcash</span>
-                    <span className={styles.matrixSub}>Dedicated privacy L1 chains</span>
-                  </th>
-                  <td>Strong native L1 privacy on their own separate networks</td>
-                  <td>
-                    <span className={styles.matrixGap}>No native Solana assets</span> · cannot
-                    shield SOL, USDC, or SPL without bridges
-                  </td>
-                  <td>Separate wallet, chain, and bridge trust assumptions</td>
-                  <td>No direct atomic access to Solana DEX, lending, or yield liquidity</td>
-                </tr>
-              </tbody>
-            </table>
           </div>
 
           <div className={styles.compareGrid}>
             <article className={`${styles.compareCol} ${styles.compareColAudren}`}>
-              <h3>All 4 fields hidden today</h3>
+              <h3>Full transfer privacy by default</h3>
               <p className={styles.colLead}>
-                No waiting for anonymous modes and no asset-fragmented pools. One shared 4
-                <sup>20</sup> global tree mixes SOL, Classic SPL, and transferable Token-2022 under
-                uniform padded 2-in/3-out proofs by default.
+                One shared pool mixes SOL, USDC, and Solana tokens together, with no waiting for
+                &ldquo;anonymous modes&rdquo; and no isolated per-token pools.
               </p>
               <ul className={styles.colList}>
-                <li>Hides spent notes, one-time stealth recipient, token mint, and amount</li>
-                <li>Zero protocol fee and zero on-chain recipient registration</li>
-                <li>Mode 1 receipts, Mode 2 FullViewingKey, and Mode 3 live ZK proofs of holdings (&gt;= X or hidden asset)</li>
+                <li>Hides sender (via gateway), recipient, token, and amount</li>
+                <li>Zero protocol fee and zero account registration</li>
+                <li>Prove holdings (≥ X or hidden asset) or export single-payment receipts anytime</li>
               </ul>
             </article>
 
             <article className={`${styles.compareCol} ${styles.compareColAudren}`}>
-              <h3>Zero indexer. Zero Forester. Zero cranks.</h3>
+              <h3>No mandatory middlemen or lock-in</h3>
               <p className={styles.colLead}>
-                Every note-appending instruction updates inline <code>GlobalRootHistory</code>{' '}
-                (128-entry recent <code>slot_ring</code> + 89-entry stable <code>epoch_ring</code>)
-                for instant spendability upon confirmation (target ~150ms under Alpenglow).
+                Works over ordinary Solana RPC with no centralized indexers, no trusted hardware
+                servers, and no signing committees standing between you and your funds.
               </p>
               <ul className={styles.colList}>
-                <li>Syncs over ordinary Solana RPC (~1.28 MB kept at 10M notes)</li>
-                <li>Auto-prepended idempotent OpenPage eliminates crank operators</li>
-                <li>100% full exits (including atomic WSOL unwrap) always bypass pause</li>
+                <li>Spending keys stay strictly on your device</li>
+                <li>Pay Solana fees yourself or pick any open third-party Gateway</li>
+                <li>Full withdrawals always remain open, even if deposits are paused</li>
               </ul>
             </article>
 
             <article className={`${styles.compareCol} ${styles.compareColAudren}`}>
-              <h3>Live Mainnet DeFi, no SDK required</h3>
+              <h3>Live Solana DeFi &amp; open SDKs</h3>
               <p className={styles.colLead}>
-                One permissionless <code>ExecViaEscrow</code> instruction composes atomically in 1
-                transaction with unmodified Mainnet liquidity (~165k–238k CU base + route).
+                Use the Web Wallet directly with Phantom, Solflare, or Backpack, or integrate privacy
+                and proof-of-holdings into any app with clean 1-call SDKs.
               </p>
               <ul className={styles.colList}>
-                <li>
-                  Verified Mainnet txs across Jupiter, DFlow, JitoSOL, JLP, Kamino Lending, and
-                  Kamino Prime USDC Vault (<code>AudrenSwapRouter</code> also supports OKX, Titan,
-                  Bedrock &amp; custom adapters)
-                </li>
-                  <li>
-                    Call the program directly via the on-chain Codama/Anchor IDL (deposits, page
-                    openings, and admin) and open binary wire spec (Groth16 spends), or use our
-                    optional Rust, TypeScript, Swift, and Kotlin SDKs
-                  </li>
-                <li>
-                  Zero protocol fee; spends pay permanent nullifier and page rent (~0.0007–0.0036
-                  SOL at current <code>SysvarRent</code>), dropping automatically whenever Solana
-                  lowers rent
-                </li>
+                <li>Live Mainnet swaps, Kamino Lending, and Kamino Yield Vaults in 1 transaction</li>
+                <li>Open-source Rust, TypeScript, Swift (iOS), and Kotlin (Android) SDKs</li>
+                <li>Verify live balance proofs in ~30 ms + 1 Solana RPC check (pure JS, no WASM)</li>
               </ul>
             </article>
           </div>
 
           <div className={styles.cardsFoot}>
             <Link className={styles.textLink} href="/compare">
-              Read the full sourced comparison <ArrowRight size={15} />
+              Compare Audren against other Solana privacy tools <ArrowRight size={15} />
             </Link>
             <Link className={styles.textLink} href="/how-it-works">
-              Walk through the cryptography <ArrowRight size={15} />
+              See how Audren works step by step <ArrowRight size={15} />
             </Link>
           </div>
         </section>
@@ -960,31 +1016,40 @@ export function LandingExperience() {
         <section className={styles.mechanismSection} id="how-it-works">
           <div className="container">
             <div className={styles.sectionIntro}>
-              <h2>Public vault balances on Solana, with spending keys on your device.</h2>
+              <h2>Your keys stay on your device. Solana verifies the math.</h2>
               <p>
-                Anyone can inspect the unified WSOL and SPL token accounts held by the pool vault
-                authority on Solscan. Public assets offer useful transparency, though they do not
-                independently reveal or verify all private liabilities. The program checks spending
-                proofs, range proofs, and value conservation; its implementation still needs
-                independent review.
+                Anyone can inspect the pooled SOL and tokens held by the Audren program on Solscan.
+                Your device creates the zero-knowledge proof locally and sends only the proof, never
+                your private key.
               </p>
             </div>
 
             <ProofHandoff />
+
+            <div className={styles.gatewayBanner}>
+              <div>
+                <h3>No middleman lock-in: self-pay or run your own Gateway.</h3>
+                <p>
+                  Because Solana requires a fee payer on every transaction, optional Gateways let
+                  someone else pay the network fee so your public wallet never appears on-chain.
+                  Self-pay anytime, or deploy your own Gateway with custom fee, compliance, or
+                  holder-VIP rules.
+                </p>
+              </div>
+              <Link href="/gateways" className={styles.textLink}>
+                Explore or deploy a Gateway <ArrowRight size={15} />
+              </Link>
+            </div>
           </div>
         </section>
 
         {/* ON-CHAIN TRANSACTIONS & PRE-AUDIT NOTICE */}
         <section className={`container ${styles.proofSection}`} id="security">
           <div>
-            <h2>Inspect settled Mainnet transactions directly.</h2>
+            <h2>Verify real Mainnet transactions yourself.</h2>
             <p>
-              Open settled Mainnet transactions on Solscan: a Native SOL deposit plus relayed (0
-              user signers) private transfer, DEX swap, Kamino Lending supply, Kamino Yield Vault
-              deposit, and self-paying full withdrawal (historical <code>v1.3.0</code> verification
-              txs sharing Pool #0, the frozen VK, and <code>PROTOCOL_VERSION = 1</code>; current
-              deployed build is <code>v1.5.0</code> at slot 475,987,752). Or inspect the program
-              account{' '}
+              Don&rsquo;t take our word for it: open real settled Mainnet transactions directly on
+              Solscan, inspect the verified open-source build, or review the on-chain program{' '}
               <code>
                 {AUDREN.programId.slice(0, 8)}…{AUDREN.programId.slice(-6)}
               </code>
@@ -993,7 +1058,7 @@ export function LandingExperience() {
 
             <div className={styles.linkGroups}>
               <div className={styles.linkGroup}>
-                <span className={styles.linkGroupLabel}>Mainnet transactions</span>
+                <span className={styles.linkGroupLabel}>Real Mainnet transactions</span>
                 <div className={styles.proofLinks}>
                   {(
                     [
@@ -1019,7 +1084,7 @@ export function LandingExperience() {
               </div>
 
               <div className={styles.linkGroup}>
-                <span className={styles.linkGroupLabel}>Program verification</span>
+                <span className={styles.linkGroupLabel}>Open-source &amp; build verification</span>
                 <div className={styles.proofLinks}>
                   <a
                     href={explorerAddress(AUDREN.programId, 'verified-build')}
@@ -1040,10 +1105,7 @@ export function LandingExperience() {
                     target="_blank"
                     rel="noreferrer"
                   >
-                    Program security.txt <ArrowUpRight size={13} />
-                  </a>
-                  <a href="/.well-known/security.txt" target="_blank" rel="noreferrer">
-                    Web security.txt <ArrowUpRight size={13} />
+                    Security metadata <ArrowUpRight size={13} />
                   </a>
                   <a href={solscanAddress(AUDREN.programId)} target="_blank" rel="noreferrer">
                     Program account <ArrowUpRight size={13} />
@@ -1054,110 +1116,30 @@ export function LandingExperience() {
           </div>
 
           <aside className={styles.trustAside}>
-            <h3>Pre-audit and trust boundaries</h3>
+            <h3>Early pre-audit release: know the real risks</h3>
             <p>
-              Audren is Apache-2.0 open source and currently in pre-audit release: its Phase-2
-              BGM17 ceremony has only Audren’s own contributions so far, and both the BPF upgrade
-              authority and pool authority remain held by one operator key (not a multisig). An
-              audit does not automatically remove that authority. Token issuers retain their own
-              mint controls (such as freeze authority). Public vault balances show held assets;
-              they do not independently prove all private liabilities.
+              Audren is Apache-2.0 open source and currently pre-audit: no independent security
+              audit has been published yet, one operator key can still upgrade the program, and the
+              cryptographic setup currently includes only Audren&rsquo;s own contribution (community
+              ceremony participation is open). Token issuers (like Circle for USDC) keep their
+              normal freeze controls. Start with small amounts you&rsquo;re comfortable testing, or
+              try everything free on Devnet first.
             </p>
             <Link href="/architecture">
-              Read the security model and specification <ArrowRight size={14} />
+              Read the full security model &amp; technical spec <ArrowRight size={14} />
             </Link>
           </aside>
-        </section>
-
-        {/* OPEN GATEWAY ECOSYSTEM */}
-        <section className={styles.mechanismSection} id="gateways">
-          <div className="container">
-            <div className={styles.sectionIntro}>
-              <h2>Open Gateways on your own rules, or transact with zero gateway.</h2>
-              <p>
-                On Solana, every transaction needs a fee payer to fund base transaction fees,
-                priority fees, and account rent. An Audren Gateway is strictly an open HTTP spec (
-                <code>audren-gateway/v1</code>) for an optional third-party fee payer and signer so
-                your public wallet stays off-chain. Nobody is ever required to use a gateway: submit
-                directly from your wallet, use a one-time burner wallet (funded from an external SOL
-                source or a one-time <code>WITHDRAW_FLAG_UNWRAP_WSOL</code> withdrawal paid by an
-                already-funded wallet or Gateway) for subsequent zero-gateway spends, or deploy your
-                own Gateway in a few clicks.
-              </p>
-            </div>
-
-            <div className={styles.compareGrid}>
-              <article className={`${styles.compareCol} ${styles.compareColAudren}`}>
-                <h3>Deploy your own Gateway</h3>
-                <p className={styles.colLead}>
-                  Like Yellowstone Geyser for Solana data streaming, Audren keeps the on-chain
-                  protocol neutral while any RPC provider, wallet, fintech, or independent operator
-                  runs their own Gateway in Cloudflare Workers, Rust, Go, Node.js, or Bun with
-                  complete control over commercial and compliance rules.
-                </p>
-                <ul className={styles.colList}>
-                  <li>Four typed hooks (onRequest, onQuoteFee, onBeforeBroadcast, onAfterSubmit)</li>
-                  <li>Choose free sponsorship, swap bps, flat tolls, Mode 3 ZK holdings gates, API keys, JWT/KYC, or x402</li>
-                  <li>Opt-in signed US Treasury OFAC screening, GeoIP/Tor blocking, and R2 audit logs</li>
-                </ul>
-              </article>
-
-              <article className={styles.compareCol}>
-                <h3>Clone or 1-click deploy the reference repo</h3>
-                <p className={styles.colLead}>
-                  The standalone <code>audren-xyz/gateway</code> repository ships the complete
-                  Cloudflare Workers reference implementation, OpenAPI 3.1 schema, signed OFAC
-                  screening publisher, and 24-check conformance CLI ready to fork, customize, or
-                  deploy in one click.
-                </p>
-                <ul className={styles.colList}>
-                  <li>100% standalone Apache-2.0 repository at github.com/audren-xyz/gateway</li>
-                  <li>Visual /gateways/ policy builder exports ready-to-deploy wrangler.prod.jsonc</li>
-                  <li>Decoupled from DEX routing: swap API keys stay off the Gateway</li>
-                </ul>
-              </article>
-
-              <article className={styles.compareCol}>
-                <h3>Just an open spec, never required</h3>
-                <p className={styles.colLead}>
-                  Every note-appending Audren instruction updates GlobalRootHistory inline (while whole-note full exits lock it read-only) with zero background
-                  protocol cranks and zero gateway lock-in. Users always choose how Solana
-                  transaction fees, priority fees, and account rent are paid.
-                </p>
-                <ul className={styles.colList}>
-                  <li>Direct Self-Pay from your connected public wallet with zero gateway involvement</li>
-                  <li>One-time burner wallet (funded externally or via a one-time WITHDRAW_FLAG_UNWRAP_WSOL tx) for ongoing zero-gateway spends</li>
-                  <li>Any operator Gateway passing the 24-check audren-gateway/v1 conformance CLI</li>
-                </ul>
-              </article>
-            </div>
-
-            <div className={styles.cardsFoot}>
-              <Link className={styles.textLink} href="/gateways">
-                Configure and deploy a Gateway <ArrowRight size={15} />
-              </Link>
-              <a
-                className={styles.textLink}
-                href={AUDREN.githubGateway}
-                target="_blank"
-                rel="noreferrer"
-              >
-                Inspect audren-xyz/gateway <ArrowUpRight size={15} />
-              </a>
-            </div>
-          </div>
         </section>
 
         {/* CLOSING BAND */}
         <section className={styles.closing}>
           <div className={`container ${styles.closingInner}`}>
             <div>
-              <h2>Use Audren directly, or build permissionlessly on-chain.</h2>
+              <h2>Try Audren free in your browser, or build with our SDKs.</h2>
               <p>
-                Run private transfers, shielded DeFi via ExecViaEscrow, and self-paying WSOL
-                withdrawals in your browser, call the on-chain program directly through its open
-                Codama and Anchor IDLs, or use the optional Rust, TypeScript, Swift (iOS), and
-                Kotlin (Android) SDKs when you want faster integration.
+                Test private transfers and live zero-knowledge proofs of holdings on Devnet with no
+                wallet required, connect Phantom on Mainnet, or integrate Audren into your own app
+                with our Rust, TypeScript, Swift, and Kotlin SDKs.
               </p>
             </div>
             <div className={styles.actions}>
@@ -1165,7 +1147,7 @@ export function LandingExperience() {
                 Open wallet app
               </Link>
               <Link href="/developers" className={styles.buildLink}>
-                Developer documentation <ArrowRight size={15} />
+                Developer docs &amp; SDKs <ArrowRight size={15} />
               </Link>
             </div>
           </div>

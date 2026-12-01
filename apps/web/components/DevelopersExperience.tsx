@@ -90,13 +90,13 @@ const gateway = new AudrenGatewayClient(AUDREN_DEFAULT_RELAY_URL, {
 } from '@audren-xyz/sdk';
 import { proveHoldings } from '@audren-xyz/sdk/prover';
 
-// 1. Prover (client-side, 1 call): plan 1..=8 disjoint chunks (up to 16 notes, no consolidation)
-//    & prove live unspent >= 20 SOL (use minThreshold: 1n for hidden-asset ownership)
+// 1. Prover (client-side, 1 call using keys/store/prover from Tab 1):
+//    Prove live unspent >= 20 SOL (omit minThreshold or pass 1n for hidden-asset ownership)
 const challenge = generateBalanceProofChallenge(); // or verifier / Gateway 32-byte challenge
 const { proof, header } = await proveHoldings(prover, {
   keys,
   store,
-  fetchBatch,
+  rpcUrl: process.env.SOLANA_RPC_URL!,
   mint: WSOL_MINT,
   minThreshold: 20_000_000_000n,
   verifierDomain: 'myapp.example',
@@ -481,10 +481,11 @@ export function DevelopersExperience() {
             </div>
             <p>
               TypeScript and Rust run the full flow: keys → PDAs → ordinary-RPC{' '}
-              <code>CompactWalletStore</code> sync → Mode 1 receipt → local Groth16 prover. Swift
-              and Kotlin expose keys, PDAs, memo decryption, receipt verification, instruction
-              builders, and native proving from a witness; wallet sync and witness building are not
-              yet exported over FFI.
+              <code>CompactWalletStore</code> sync → Mode 1/2/3 disclosure &amp; holdings proofs →
+              local Groth16 prover. Swift and Kotlin expose 74 zero-panic UniFFI exports including
+              keys, PDAs, memo decryption, Mode 1 receipt verification, native 1-call Mode 3
+              holdings proving &amp; verification, instruction builders, and native proving from a
+              prepared witness; RPC sync stays in your app or embedded Rust layer.
             </p>
           </div>
 

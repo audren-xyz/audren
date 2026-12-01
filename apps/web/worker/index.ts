@@ -54,6 +54,7 @@ import {
   computeNoteCommitment,
   computePageRollovers,
   computeToken2022NetAmount,
+  decodeAudrenProgramError,
   decodeGlobalRootHistory,
   decodeLaneHeader,
   decodePoolState,
@@ -119,8 +120,10 @@ interface Env {
   TOKEN_GATEWAY_ORIGIN?: string
   CANONICAL_HOST?: string
   DEVNET_RPC_URL?: string
+  DEVNET_RPC_FALLBACK_URL?: string
   DEVNET_DEMO_SECRET_B64?: string
   MAINNET_RPC_URL?: string
+  MAINNET_RPC_FALLBACK_URL?: string
   JUPITER_API_URL?: string
   JUPITER_API_KEY?: string
   DFLOW_API_URL?: string
@@ -307,6 +310,7 @@ interface ParsedAddressTableLookup {
 interface ParsedWireTransaction {
   signers: string[]
   staticKeys: string[]
+  writableAccountIndices: ReadonlySet<number>
   addressTableLookups: ParsedAddressTableLookup[]
   instructions: ParsedWireInstruction[]
 }
@@ -401,9 +405,18 @@ function extractTransactionDetails(wire: Uint8Array): ParsedWireTransaction {
     if (off + numReqSigs * 64 !== wire.byteLength) {
       throw new Error('Malformed v1 transaction payload or signature length')
     }
+    const writableAccountIndices = new Set<number>()
+    const writableSignerEnd = numReqSigs - numRoSigned
+    const writableNonSignerEnd = numAddresses - numRoUnsigned
+    for (let i = 0; i < numAddresses; i++) {
+      if (i < numReqSigs ? i < writableSignerEnd : i < writableNonSignerEnd) {
+        writableAccountIndices.add(i)
+      }
+    }
     return {
       signers: keys.slice(0, numReqSigs),
       staticKeys: keys,
+      writableAccountIndices,
       addressTableLookups: [],
       instructions,
     }
@@ -433,13 +446,21 @@ function extractTransactionDetails(wire: Uint8Array): ParsedWireTransaction {
     throw new Error('Truncated message header')
   }
   const numReqSigs = wire[off]!
+  const numRoSigned = wire[off + 1]!
+  const numRoUnsigned = wire[off + 2]!
   if (numReqSigs !== numSigs) {
     throw new Error('Transaction signature count does not match message header')
   }
   off += 3
   const [numStaticKeys, afterKeysLen] = readShortVec(wire, off)
   off = afterKeysLen
-  if (numStaticKeys === 0 || numReqSigs > numStaticKeys || off + numStaticKeys * 32 + 32 > wire.byteLength) {
+  if (
+    numStaticKeys === 0 ||
+    numReqSigs > numStaticKeys ||
+    numRoSigned > numReqSigs ||
+    numReqSigs + numRoUnsigned > numStaticKeys ||
+    off + numStaticKeys * 32 + 32 > wire.byteLength
+  ) {
     throw new Error('Truncated transaction static account keys')
   }
   const staticKeys: string[] = []
@@ -513,7 +534,27 @@ function extractTransactionDetails(wire: Uint8Array): ParsedWireTransaction {
   if (off !== wire.byteLength) {
     throw new Error('Unexpected trailing bytes in serialized transaction')
   }
-  return { signers: staticKeys.slice(0, numReqSigs), staticKeys, addressTableLookups, instructions }
+  const writableAccountIndices = new Set<number>()
+  const writableSignerEnd = numReqSigs - numRoSigned
+  const writableNonSignerEnd = numStaticKeys - numRoUnsigned
+  for (let i = 0; i < numStaticKeys; i++) {
+    if (i < numReqSigs ? i < writableSignerEnd : i < writableNonSignerEnd) {
+      writableAccountIndices.add(i)
+    }
+  }
+  let altWritableIdx = numStaticKeys
+  for (const lookup of addressTableLookups) {
+    for (let k = 0; k < lookup.writableIndexes.length; k++) {
+      writableAccountIndices.add(altWritableIdx++)
+    }
+  }
+  return {
+    signers: staticKeys.slice(0, numReqSigs),
+    staticKeys,
+    writableAccountIndices,
+    addressTableLookups,
+    instructions,
+  }
 }
 
 const SCREENING_SCHEMA = 'audren-gateway-screen-v1'
@@ -1038,9 +1079,11 @@ function enforceRateLimit(
 ): Response | null {
   const rl = checkRateLimit(getClientIp(request), bucket, maxRequests, windowMs)
   if (!rl.allowed) {
-    return jsonResponse({ error: errorMessage }, 429, {
-      'retry-after': String(rl.retryAfterSec),
-    })
+    return jsonResponse(
+      { error: errorMessage, code: 'RATE_LIMITED', retryAfterSec: rl.retryAfterSec },
+      429,
+      { 'retry-after': String(rl.retryAfterSec) },
+    )
   }
   return null
 }
@@ -1049,41 +1092,146 @@ function parseCluster(raw: string | null | undefined): Cluster {
   return raw === 'devnet' ? 'devnet' : 'mainnet'
 }
 
-function getRpcUrl(env: Env, cluster: Cluster): string {
-  const url = cluster === 'devnet' ? env.DEVNET_RPC_URL?.trim() : env.MAINNET_RPC_URL?.trim()
-  if (!url) {
-    throw new Error(
+class WorkerHttpError extends Error {
+  status: number
+  code?: string
+  constructor(status: number, message: string, code?: string) {
+    super(message)
+    this.name = 'WorkerHttpError'
+    this.status = status
+    this.code = code
+  }
+}
+
+function getRpcUrls(env: Env, cluster: Cluster): string[] {
+  const primary = cluster === 'devnet' ? env.DEVNET_RPC_URL?.trim() : env.MAINNET_RPC_URL?.trim()
+  const fallback =
+    cluster === 'devnet' ? env.DEVNET_RPC_FALLBACK_URL?.trim() : env.MAINNET_RPC_FALLBACK_URL?.trim()
+  const urls = [primary, fallback].filter((u): u is string => Boolean(u))
+  if (urls.length === 0) {
+    throw new WorkerHttpError(
+      503,
       cluster === 'devnet'
         ? 'DEVNET_RPC_URL secret is not configured on this Worker'
         : 'MAINNET_RPC_URL secret is not configured on this Worker',
+      'RPC_UNCONFIGURED',
     )
   }
-  return url
+  return urls
 }
 
+const IDEMPOTENT_RPC_METHODS = new Set([
+  'getMultipleAccounts',
+  'getAccountInfo',
+  'getBalance',
+  'getTokenAccountsByOwner',
+  'getLatestBlockhash',
+  'getEpochInfo',
+  'getSlot',
+  'getSignatureStatuses',
+  'getTransaction',
+  'getMinimumBalanceForRentExemption',
+  'getTokenSupply',
+  'simulateTransaction',
+])
+
 async function solanaRpc<T>(env: Env, cluster: Cluster, method: string, params: unknown[]): Promise<T> {
-  const rpcUrl = getRpcUrl(env, cluster)
-  let res: Response
-  try {
-    res = await fetch(rpcUrl, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
-      redirect: 'manual',
-      signal: AbortSignal.timeout(15_000),
-    })
-  } catch {
-    throw new Error(`Solana RPC ${method} transport error`)
+  const rpcUrls = getRpcUrls(env, cluster)
+  const canRetry = IDEMPOTENT_RPC_METHODS.has(method)
+  let lastErr: Error | null = null
+
+  for (let uIdx = 0; uIdx < rpcUrls.length; uIdx++) {
+    const rpcUrl = rpcUrls[uIdx]!
+    const attempts = canRetry ? 2 : 1
+    let allowFallbackForNonIdempotent = false
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      let res: Response
+      try {
+        res = await fetch(rpcUrl, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+          redirect: 'manual',
+          signal: AbortSignal.timeout(15_000),
+        })
+      } catch {
+        lastErr = new WorkerHttpError(503, `Solana RPC ${method} transport error; retry shortly`, 'RPC_UNAVAILABLE')
+        if (attempt + 1 < attempts) {
+          await new Promise((r) => setTimeout(r, 250))
+          continue
+        }
+        break
+      }
+      if (!res.ok) {
+        await res.body?.cancel?.().catch(() => {})
+        if (res.status === 429) {
+          allowFallbackForNonIdempotent = true
+          lastErr = new WorkerHttpError(429, `Solana RPC ${method} rate-limited (HTTP 429); retry shortly`, 'RPC_RATE_LIMITED')
+        } else {
+          lastErr = new WorkerHttpError(
+            res.status >= 500 ? 503 : 502,
+            `Solana RPC ${method} HTTP ${res.status}`,
+            'RPC_UNAVAILABLE',
+          )
+        }
+        if ((res.status === 429 || res.status >= 500) && attempt + 1 < attempts) {
+          await new Promise((r) => setTimeout(r, 250))
+          continue
+        }
+        break
+      }
+      let json: { result?: T; error?: { code?: number; message?: string; data?: unknown } }
+      try {
+        json = (await res.json()) as { result?: T; error?: { code?: number; message?: string; data?: unknown } }
+      } catch {
+        lastErr = new WorkerHttpError(502, `Solana RPC ${method} invalid JSON response`, 'RPC_UNAVAILABLE')
+        break
+      }
+      if (json.error) {
+        const rawErr = json.error.message ?? 'unknown error'
+        const rpcCode = json.error.code
+        const isJsonRpcRateLimit =
+          rpcCode === -32005 ||
+          rpcCode === 429 ||
+          /too many requests|rate limit/i.test(rawErr)
+        if (isJsonRpcRateLimit) {
+          allowFallbackForNonIdempotent = true
+          lastErr = new WorkerHttpError(429, `Solana RPC ${method} rate-limited; retry shortly`, 'RPC_RATE_LIMITED')
+          if (attempt + 1 < attempts) {
+            await new Promise((r) => setTimeout(r, 250))
+            continue
+          }
+          break
+        }
+        const errData =
+          json.error.data && typeof json.error.data === 'object'
+            ? (json.error.data as { logs?: unknown })
+            : undefined
+        const logs =
+          Array.isArray(errData?.logs) && errData.logs.every((l) => typeof l === 'string')
+            ? (errData.logs as string[])
+            : undefined
+        const decoded = decodeAudrenProgramError(json.error.data ?? rawErr, {
+          logs,
+          requireProgramAttribution: true,
+        })
+        if (decoded) {
+          throw new WorkerHttpError(422, `${decoded.message} ${decoded.hint}`, decoded.name ?? 'SIMULATION_FAILED')
+        }
+        if (method === 'sendTransaction' || /simulation failed|blockhash not found|insufficient/i.test(rawErr)) {
+          throw new WorkerHttpError(422, `Solana RPC ${method}: ${rawErr}`, 'SIMULATION_FAILED')
+        }
+        throw new Error(`Solana RPC ${method}: ${rawErr}`)
+      }
+      return json.result as T
+    }
+    // Never fail over non-idempotent broadcast calls (`sendTransaction`) after an ambiguous timeout,
+    // 504, or parse error — only allow fallback when the primary RPC cleanly rejected with 429.
+    if (!canRetry && !allowFallbackForNonIdempotent) {
+      break
+    }
   }
-  if (!res.ok) throw new Error(`Solana RPC ${method} HTTP ${res.status}`)
-  let json: { result?: T; error?: { message?: string } }
-  try {
-    json = (await res.json()) as { result?: T; error?: { message?: string } }
-  } catch {
-    throw new Error(`Solana RPC ${method} invalid JSON response`)
-  }
-  if (json.error) throw new Error(`Solana RPC ${method}: ${json.error.message ?? 'unknown error'}`)
-  return json.result as T
+  throw lastErr ?? new WorkerHttpError(503, `Solana RPC ${method} unavailable`, 'RPC_UNAVAILABLE')
 }
 
 function decodeDemoKeypair(env: Env): { secretSeed: Uint8Array; pubkeyBytes: Uint8Array; pubkeyStr: string } | null {
@@ -1346,8 +1494,11 @@ async function handleRpcAccounts(request: Request, env: Env): Promise<Response> 
     dataSlice: effectiveDataSlice,
   }
   const res = await solanaRpc<{
-    value: Array<{ data: [string, string]; owner?: string; lamports?: number } | null>
+    value?: Array<{ data: [string, string]; owner?: string; lamports?: number } | null>
   }>(env, cluster, 'getMultipleAccounts', [addresses, rpcCfg])
+  if (!Array.isArray(res?.value) || res.value.length !== addresses.length) {
+    throw new WorkerHttpError(502, 'Solana RPC getMultipleAccounts returned unexpected response', 'RPC_UNAVAILABLE')
+  }
   for (let i = 0; i < addresses.length; i++) {
     const b64 = res.value[i]?.data?.[0] ?? null
     if (b64) {
@@ -1374,32 +1525,32 @@ async function handleWalletBalances(url: URL, env: Env): Promise<Response> {
     return jsonResponse({ error: 'Invalid owner Solana pubkey' }, 400)
   }
 
-  const [balRes, splRes, t22Res] = await Promise.all([
+  type TokenAcctRow = {
+    pubkey: string
+    account: { data: { parsed: { info: { mint: string; tokenAmount: { amount: string; decimals: number; uiAmountString: string } } } } }
+  }
+  const [balRes, splSettled, t22Settled] = await Promise.all([
     solanaRpc<{ value: number }>(env, cluster, 'getBalance', [owner, { commitment: 'confirmed' }]),
-    solanaRpc<{
-      value: Array<{
-        pubkey: string
-        account: { data: { parsed: { info: { mint: string; tokenAmount: { amount: string; decimals: number; uiAmountString: string } } } } }
-      }>
-    }>(env, cluster, 'getTokenAccountsByOwner', [
+    solanaRpc<{ value: TokenAcctRow[] }>(env, cluster, 'getTokenAccountsByOwner', [
       owner,
       { programId: CLASSIC_TOKEN_PROGRAM_ID },
       { encoding: 'jsonParsed', commitment: 'confirmed' },
-    ]),
-    solanaRpc<{
-      value: Array<{
-        pubkey: string
-        account: { data: { parsed: { info: { mint: string; tokenAmount: { amount: string; decimals: number; uiAmountString: string } } } } }
-      }>
-    }>(env, cluster, 'getTokenAccountsByOwner', [
+    ]).then(
+      (v) => ({ ok: true as const, rows: Array.isArray(v?.value) ? v.value : [] }),
+      () => ({ ok: false as const, rows: [] as TokenAcctRow[] }),
+    ),
+    solanaRpc<{ value: TokenAcctRow[] }>(env, cluster, 'getTokenAccountsByOwner', [
       owner,
       { programId: TOKEN_2022_PROGRAM_ID },
       { encoding: 'jsonParsed', commitment: 'confirmed' },
-    ]),
+    ]).then(
+      (v) => ({ ok: true as const, rows: Array.isArray(v?.value) ? v.value : [] }),
+      () => ({ ok: false as const, rows: [] as TokenAcctRow[] }),
+    ),
   ])
 
   const tokens = [
-    ...splRes.value.map((row) => ({
+    ...splSettled.rows.map((row) => ({
       ata: row.pubkey,
       mint: row.account.data.parsed.info.mint,
       amount: row.account.data.parsed.info.tokenAmount.amount,
@@ -1407,7 +1558,7 @@ async function handleWalletBalances(url: URL, env: Env): Promise<Response> {
       uiAmountString: row.account.data.parsed.info.tokenAmount.uiAmountString,
       tokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
     })),
-    ...t22Res.value.map((row) => ({
+    ...t22Settled.rows.map((row) => ({
       ata: row.pubkey,
       mint: row.account.data.parsed.info.mint,
       amount: row.account.data.parsed.info.tokenAmount.amount,
@@ -1422,6 +1573,7 @@ async function handleWalletBalances(url: URL, env: Env): Promise<Response> {
     owner,
     solLamports: String(balRes.value ?? 0),
     tokens,
+    partialTokens: !splSettled.ok || !t22Settled.ok,
   })
 }
 
@@ -1631,11 +1783,20 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
       400,
     )
   }
-  const { signers, instructions } = parsedTx
+  const { signers, instructions, writableAccountIndices } = parsedTx
+  const coreReferencedAccountIndices = new Set<number>()
+  for (const ix of instructions) {
+    if (ix.programId !== LIGHTHOUSE_PROGRAM_ID) {
+      for (const accIdx of ix.accountIndices) {
+        coreReferencedAccountIndices.add(accIdx)
+      }
+    }
+  }
   let audrenCount = 0
   let ataCreateIdempotentCount = 0
   let lighthouseCount = 0
   let klendRefreshCount = 0
+  let hasExecViaEscrowTx = false
   for (const ix of instructions) {
     if (!RPC_SEND_ALLOWED_COMPANION_PROGRAMS.has(ix.programId)) {
       return jsonResponse(
@@ -1645,11 +1806,27 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
     }
     if (ix.programId === LIGHTHOUSE_PROGRAM_ID) {
       lighthouseCount += 1
-      if (lighthouseCount > MAX_RPC_SEND_LIGHTHOUSE_IXS || ix.data.byteLength === 0) {
+      if (
+        lighthouseCount > MAX_RPC_SEND_LIGHTHOUSE_IXS ||
+        ix.data.byteLength === 0 ||
+        ix.data[0]! < 2
+      ) {
         return jsonResponse(
-          { error: 'Invalid Lighthouse guard instruction in RPC broadcast proxy' },
+          { error: 'Invalid or stateful Lighthouse instruction in RPC broadcast proxy' },
           403,
         )
+      }
+      for (const accIdx of ix.accountIndices) {
+        if (
+          accIdx !== 0 &&
+          writableAccountIndices.has(accIdx) &&
+          !coreReferencedAccountIndices.has(accIdx)
+        ) {
+          return jsonResponse(
+            { error: 'Lighthouse guard instruction may not add new writable accounts' },
+            403,
+          )
+        }
       }
     } else if (ix.programId === KLEND_PROGRAM_ID) {
       klendRefreshCount += 1
@@ -1674,6 +1851,9 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
       const audrenErr = validateRpcSendAudrenInstruction(ix.data)
       if (audrenErr) {
         return jsonResponse({ error: audrenErr }, 403)
+      }
+      if (ix.data[0] === TAG_EXEC_VIA_ESCROW) {
+        hasExecViaEscrowTx = true
       }
       audrenCount += 1
     }
@@ -1793,7 +1973,11 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
       const resolvedKeys = ix.accountIndices.map((idx) =>
         idx < fullAccountList.length ? (fullAccountList[idx] ?? null) : null,
       )
-      if (ix.programId === ASSOCIATED_TOKEN_PROGRAM_ID) {
+      if (ix.programId === LIGHTHOUSE_PROGRAM_ID) {
+        for (let k = 0; k < resolvedKeys.length; k++) {
+          screenSlot(resolvedKeys, k, false)
+        }
+      } else if (ix.programId === ASSOCIATED_TOKEN_PROGRAM_ID) {
         screenSlot(resolvedKeys, 1, false) // ata
         screenSlot(resolvedKeys, 2, false) // owner
         screenSlot(resolvedKeys, 3, false) // mint
@@ -1992,7 +2176,15 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
       continue
     }
     const cur = st.value?.[0]
-    if (cur?.err) return jsonResponse({ error: `On-chain error: ${JSON.stringify(cur.err)}`, signature }, 400)
+    if (cur?.err) {
+      const decoded = decodeAudrenProgramError(cur.err, {
+        requireProgramAttribution: hasExecViaEscrowTx,
+      })
+      const errMsg = decoded
+        ? `${decoded.message} ${decoded.hint}`
+        : `On-chain error: ${JSON.stringify(cur.err)}`
+      return jsonResponse({ error: errMsg, signature }, 422)
+    }
     if (cur?.confirmationStatus === 'confirmed' || cur?.confirmationStatus === 'finalized') {
       slot = cur.slot ?? 0
       confirmed = true
@@ -2298,7 +2490,7 @@ async function handleSwapQuote(
       }
       if (inputNetZero) {
         return jsonResponse(
-          { error: 'Net swap input after Token-2022 TransferFeeConfig must be > 0' },
+          { error: 'Swap amount is too small after this Token-2022 token transfer fee; increase the amount.' },
           400,
           {
             ...(inputDecimals !== null ? { 'x-audren-input-decimals': String(inputDecimals) } : {}),
@@ -2314,7 +2506,10 @@ async function handleSwapQuote(
           },
         )
       }
-    } catch {
+    } catch (err) {
+      if (!(err instanceof WorkerHttpError && err.code === 'RPC_UNCONFIGURED')) {
+        throw err
+      }
       // Proceed with requested amount if RPC secret is unconfigured in local preview
     }
   }
@@ -2560,20 +2755,23 @@ async function handleSwapInstructions(
   try {
     const batchAddrs = [...uniqueAtaCandidates.map((c) => c.ata), ...altAddresses]
     const batchRes = await solanaRpc<{
-      value: Array<{ owner?: string; data: [string, string] } | null>
+      value?: Array<{ owner?: string; data: [string, string] } | null>
     }>(env, cluster, 'getMultipleAccounts', [
       batchAddrs,
       { encoding: 'base64', commitment: 'confirmed', dataSlice: { offset: 0, length: 8_248 } },
     ])
+    if (!Array.isArray(batchRes?.value) || batchRes.value.length !== batchAddrs.length) {
+      throw new WorkerHttpError(502, 'Solana RPC returned unexpected account batch for swap setup', 'RPC_UNAVAILABLE')
+    }
     uniqueAtaCandidates.forEach((cand, idx) => {
-      const acc = batchRes.value[idx]
+      const acc = batchRes.value![idx]
       const isInitializedAta = Boolean(acc && acc.owner === cand.tokenProgram && acc.data?.[0])
       if (!isInitializedAta) {
         missingAtas.push(cand)
       }
     })
     altAddresses.forEach((altAddr, idx) => {
-      const acc = batchRes.value[uniqueAtaCandidates.length + idx]
+      const acc = batchRes.value![uniqueAtaCandidates.length + idx]
       if (!acc || acc.owner !== ALT_PROGRAM_ID || !acc.data?.[0]) return
       const bytes = fromBase64(acc.data[0])
       if (bytes.byteLength < 56 || (bytes.byteLength - 56) % 32 !== 0) return
@@ -2583,8 +2781,11 @@ async function handleSwapInstructions(
       }
       if (addrs.length > 0) lookupTables[altAddr] = addrs
     })
-  } catch {
-    // Proceed without resolved ALTs / ATA presence if RPC lookup fails
+  } catch (err) {
+    if (!(err instanceof WorkerHttpError && err.code === 'RPC_UNCONFIGURED')) {
+      throw err
+    }
+    // Proceed without resolved ALTs / ATA presence if RPC secret is unconfigured in local preview
   }
 
   return jsonResponse({
@@ -2788,13 +2989,27 @@ async function handleDevnetDeposit(request: Request, env: Env): Promise<Response
   }
 
   const laneRentVaultPda = deriveLaneRentVaultPdaSync(poolId, laneId, AUDREN_PROGRAM_ID).address
-  const reqAccounts = [...pageCandidates.map((c) => c.pda), wsolVaultAta, laneRentVaultPda]
-  const pageCheck = await solanaRpc<{ value: Array<{ lamports?: number } | null> }>(
+  const reqAccounts = [...pageCandidates.map((c) => c.pda), wsolVaultAta, laneRentVaultPda, demo.pubkeyStr]
+  const pageCheck = await solanaRpc<{ value?: Array<{ lamports?: number } | null> }>(
     env,
     'devnet',
     'getMultipleAccounts',
     [reqAccounts, { encoding: 'base64', commitment: 'confirmed' }],
   )
+  if (!Array.isArray(pageCheck?.value) || pageCheck.value.length !== reqAccounts.length) {
+    throw new WorkerHttpError(502, 'Solana RPC returned unexpected Devnet page check response', 'RPC_UNAVAILABLE')
+  }
+  const demoLamports = BigInt(pageCheck.value[pageCandidates.length + 2]?.lamports ?? 0)
+  if (demoLamports < amount + 5_000_000n) {
+    return jsonResponse(
+      {
+        error:
+          'The shared Devnet test SOL faucet is temporarily empty. Switch to Offline WASM Sandbox mode or deposit using your own Devnet wallet.',
+        code: 'FAUCET_EMPTY',
+      },
+      503,
+    )
+  }
   const rawVaultLamports = BigInt(pageCheck.value[pageCandidates.length + 1]?.lamports ?? 0)
   let vaultAvail =
     rawVaultLamports > LANE_RENT_VAULT_RESERVE_FLOOR
@@ -3134,12 +3349,26 @@ async function handleDevnetRelaySubmit(request: Request, env: Env): Promise<Resp
     }
   }
   const spentNullifiers = hasNf1 ? 2 : 1
-  const laneRes = await solanaRpc<{ value: Array<{ data: [string, string] } | null> }>(
+  const laneRes = await solanaRpc<{ value?: Array<{ lamports?: number; data?: [string, string] } | null> }>(
     env,
     'devnet',
     'getMultipleAccounts',
-    [[expectedLanePda], { encoding: 'base64', commitment: 'confirmed' }],
+    [[expectedLanePda, demo.pubkeyStr], { encoding: 'base64', commitment: 'confirmed' }],
   )
+  if (!Array.isArray(laneRes?.value) || laneRes.value.length !== 2) {
+    throw new WorkerHttpError(502, 'Solana RPC returned unexpected Devnet lane state response', 'RPC_UNAVAILABLE')
+  }
+  const demoRelayerLamports = BigInt(laneRes.value[1]?.lamports ?? 0)
+  if (demoRelayerLamports < 5_000_000n) {
+    return jsonResponse(
+      {
+        error:
+          'The shared Devnet sandbox relayer is temporarily out of test SOL. Use Offline WASM Sandbox mode or submit directly with your own Devnet wallet.',
+        code: 'FAUCET_EMPTY',
+      },
+      503,
+    )
+  }
   const laneRaw = laneRes.value[0]?.data?.[0]
   if (laneRaw) {
     const hdr = decodeLaneHeader(fromBase64(laneRaw))
@@ -3483,7 +3712,9 @@ const worker = {
         const cluster = parseCluster(url.searchParams.get('cluster'))
         const poolId = Number(url.searchParams.get('poolId') ?? '0')
         const safePoolId = Number.isInteger(poolId) && poolId >= 0 && poolId <= 0xffff_ffff ? poolId : 0
-        return jsonResponse(await fetchPoolSnapshot(env, cluster, safePoolId))
+        return jsonResponse(await fetchPoolSnapshot(env, cluster, safePoolId), 200, {
+          'access-control-allow-origin': '*',
+        })
       }
 
       if (url.pathname === '/api/devnet/pool' && request.method === 'GET') {
@@ -3498,7 +3729,7 @@ const worker = {
         const demo = decodeDemoKeypair(env)
         const snap = await fetchPoolSnapshot(env, 'devnet', 0)
         let faucetLamports: number | null = null
-        if (demo && env.DEVNET_RPC_URL?.trim()) {
+        if (demo && (env.DEVNET_RPC_URL?.trim() || env.DEVNET_RPC_FALLBACK_URL?.trim())) {
           const bal = await solanaRpc<{ value: number }>(env, 'devnet', 'getBalance', [
             demo.pubkeyStr,
             { commitment: 'confirmed' },
@@ -3532,10 +3763,10 @@ const worker = {
       if (url.pathname === '/api/wallet/balances' && request.method === 'GET') {
         const rlRes = enforceRateLimit(
           request,
-          'api_read',
+          'api_tx_prep',
           RATE_MAX_READ_PER_MIN,
           RATE_WINDOW_SHORT_MS,
-          'API read rate limit exceeded; retry shortly',
+          'Wallet balance rate limit exceeded; retry shortly',
         )
         if (rlRes) return rlRes
         return await handleWalletBalances(url, env)
@@ -3544,10 +3775,10 @@ const worker = {
       if (url.pathname === '/api/rpc/blockhash' && request.method === 'GET') {
         const rlRes = enforceRateLimit(
           request,
-          'api_read',
+          'api_tx_prep',
           RATE_MAX_READ_PER_MIN,
           RATE_WINDOW_SHORT_MS,
-          'API read rate limit exceeded; retry shortly',
+          'Blockhash rate limit exceeded; retry shortly',
         )
         if (rlRes) return rlRes
         return await handleRpcBlockhash(url, env)
@@ -3649,6 +3880,10 @@ const worker = {
     } catch (err) {
       if (err instanceof PayloadTooLargeError) {
         return jsonResponse({ error: err.message }, 413)
+      }
+      if (err instanceof WorkerHttpError) {
+        const msg = err.message.replace(/https?:\/\/\S+/gi, '[redacted-url]')
+        return jsonResponse({ error: msg, ...(err.code ? { code: err.code } : {}) }, err.status)
       }
       if (err instanceof TxConfirmationTimeoutError) {
         return jsonResponse(

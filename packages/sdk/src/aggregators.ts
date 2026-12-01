@@ -758,6 +758,99 @@ async function cancelBodyQuietly(res: Response): Promise<void> {
   }
 }
 
+async function readBoundedText(res: Response, maxBytes = 4_096): Promise<string> {
+  const reader = res.body?.getReader?.();
+  if (!reader) {
+    return (await res.text()).slice(0, maxBytes);
+  }
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        const remaining = maxBytes - total;
+        const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+        chunks.push(slice);
+        total += slice.byteLength;
+        if (value.byteLength >= remaining) {
+          await reader.cancel().catch(() => {});
+          break;
+        }
+      }
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // already released
+    }
+  }
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(combined);
+}
+
+async function readSafeErrorSnippet(res: Response): Promise<string> {
+  try {
+    const raw = (await readBoundedText(res, 4_096)).trim();
+    if (!raw) return '';
+    let detail = '';
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object') {
+        const candidate = parsed.error ?? parsed.message ?? parsed.errorCode ?? parsed.msg;
+        if (typeof candidate === 'string' && candidate.trim()) {
+          detail = candidate.trim();
+        }
+      }
+    } catch {
+      if (!raw.startsWith('<')) detail = raw.slice(0, 512);
+    }
+    return detail
+      .replace(/https?:\/\/\S+/gi, '[redacted-url]')
+      .replace(/\s+/g, ' ')
+      .slice(0, 180);
+  } catch {
+    await cancelBodyQuietly(res);
+    return '';
+  }
+}
+
+function swapHttpHint(status: number): string {
+  if (status === 400 || status === 404) {
+    return 'no compatible swap route available for this pair or amount';
+  }
+  if (status === 409) {
+    return 'quote expired because market price moved beyond slippage; re-quote and retry';
+  }
+  if (status === 429) {
+    return 'aggregator rate-limited; retry shortly';
+  }
+  if (status >= 500) {
+    return 'aggregator temporarily unavailable; retry shortly';
+  }
+  return '';
+}
+
+async function formatSwapHttpError(
+  providerLabel: string,
+  endpoint: 'quote' | 'swap-instructions',
+  res: Response,
+): Promise<string> {
+  const snippet = await readSafeErrorSnippet(res);
+  const hint = swapHttpHint(res.status);
+  const detail = snippet || hint;
+  return detail
+    ? `${providerLabel} ${endpoint} HTTP ${res.status}: ${detail}`
+    : `${providerLabel} ${endpoint} HTTP ${res.status}`;
+}
+
 function validatePrebuiltEscrowInstructionBounds(
   ixs: readonly RouterSwapInstruction[],
   escrowPubkey: string,
@@ -942,7 +1035,9 @@ export function createJupiterSwapAdapter(config: JupiterAdapterConfig = {}): Swa
       }
       const t0 = Date.now();
       const excluded = req.excludeDexes ?? JUPITER_CPI_EXCLUDED_DEXES;
-      const doFetch = async (directOnly: boolean): Promise<{ ok: true; data: JupQuoteRaw } | { ok: false; status: number }> => {
+      const doFetch = async (
+        directOnly: boolean,
+      ): Promise<{ ok: true; data: JupQuoteRaw } | { ok: false; status: number; detail: string }> => {
         const safeMaxAccounts =
           typeof req.maxAccounts === 'number' &&
           Number.isFinite(req.maxAccounts) &&
@@ -968,8 +1063,8 @@ export function createJupiterSwapAdapter(config: JupiterAdapterConfig = {}): Swa
           timeoutMs: req.timeoutMs,
         });
         if (!res.ok) {
-          await res.body?.cancel?.().catch(() => {});
-          return { ok: false, status: res.status };
+          const detail = await readSafeErrorSnippet(res);
+          return { ok: false, status: res.status, detail };
         }
         const json = await res.json();
         if (!isPlainObject(json)) throw new Error('Jupiter returned non-object quote JSON');
@@ -987,7 +1082,12 @@ export function createJupiterSwapAdapter(config: JupiterAdapterConfig = {}): Swa
       ) {
         first = await doFetch(false);
       }
-      if (!first.ok) throw new Error(`Jupiter quote HTTP ${first.status}`);
+      if (!first.ok) {
+        const detail = first.detail || swapHttpHint(first.status);
+        throw new Error(
+          detail ? `Jupiter quote HTTP ${first.status}: ${detail}` : `Jupiter quote HTTP ${first.status}`,
+        );
+      }
       const raw = first.data;
       const outBi = parsePositiveUintString(raw.outAmount);
       if (outBi === null) throw new Error('Jupiter returned invalid or zero outAmount');
@@ -1052,8 +1152,7 @@ export function createJupiterSwapAdapter(config: JupiterAdapterConfig = {}): Swa
         timeoutMs: req.timeoutMs,
       });
       if (!res.ok) {
-        await cancelBodyQuietly(res);
-        throw new Error(`Jupiter swap-instructions HTTP ${res.status}`);
+        throw new Error(await formatSwapHttpError('Jupiter', 'swap-instructions', res));
       }
       const payloadRaw = await res.json();
       if (!isPlainObject(payloadRaw)) throw new Error('Jupiter returned non-object swap-instructions JSON');
@@ -1172,8 +1271,7 @@ export function createDFlowSwapAdapter(config: DFlowAdapterConfig = {}): SwapAgg
         'DFlow',
       );
       if (!res.ok) {
-        await cancelBodyQuietly(res);
-        throw new Error(`DFlow quote HTTP ${res.status}`);
+        throw new Error(await formatSwapHttpError('DFlow', 'quote', res));
       }
       const rawJson = await res.json();
       if (!isPlainObject(rawJson)) throw new Error('DFlow returned non-object quote JSON');
@@ -1252,8 +1350,7 @@ export function createDFlowSwapAdapter(config: DFlowAdapterConfig = {}): SwapAgg
         'DFlow',
       );
       if (!res.ok) {
-        await cancelBodyQuietly(res);
-        throw new Error(`DFlow swap-instructions HTTP ${res.status}`);
+        throw new Error(await formatSwapHttpError('DFlow', 'swap-instructions', res));
       }
       const payloadRaw = await res.json();
       if (!isPlainObject(payloadRaw)) throw new Error('DFlow returned non-object swap-instructions JSON');
@@ -1406,8 +1503,7 @@ export function createOkxSwapAdapter(config: OkxAdapterConfig = {}): SwapAggrega
           'OKX',
         );
         if (!res.ok) {
-          await cancelBodyQuietly(res);
-          throw new Error(`OKX swap-instruction HTTP ${res.status}`);
+          throw new Error(await formatSwapHttpError('OKX', 'swap-instructions', res));
         }
         const bodyRaw = await res.json();
         if (!isPlainObject(bodyRaw)) throw new Error('OKX returned non-object response JSON');
@@ -1759,8 +1855,7 @@ export function createTitanSwapAdapter(config: TitanAdapterConfig = {}): SwapAgg
           'Titan',
         );
         if (!res.ok) {
-          await cancelBodyQuietly(res);
-          throw new Error(`Titan quote HTTP ${res.status}`);
+          throw new Error(await formatSwapHttpError('Titan', 'quote', res));
         }
         const decodedRaw = await res.json();
         if (!isPlainObject(decodedRaw)) throw new Error('Titan returned non-object quote JSON');
@@ -2089,8 +2184,7 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
         'Bedrock',
       );
       if (!res.ok) {
-        await cancelBodyQuietly(res);
-        throw new Error(`Bedrock quote HTTP ${res.status}`);
+        throw new Error(await formatSwapHttpError('Bedrock', 'quote', res));
       }
       const rawJson = await res.json();
       if (!isPlainObject(rawJson)) throw new Error('Bedrock returned non-object quote JSON');
@@ -2229,12 +2323,13 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
           activeQuote = freshQuote;
           res = await postSwapIx(activeQuote);
         } else {
-          throw new Error('Bedrock swap-instructions HTTP 409');
+          throw new Error(
+            'Bedrock swap-instructions HTTP 409: quote expired because market price moved beyond slippage; re-quote and retry',
+          );
         }
       }
       if (!res.ok) {
-        await cancelBodyQuietly(res);
-        throw new Error(`Bedrock swap-instructions HTTP ${res.status}`);
+        throw new Error(await formatSwapHttpError('Bedrock', 'swap-instructions', res));
       }
       const payloadRaw = await res.json();
       if (!isPlainObject(payloadRaw)) throw new Error('Bedrock returned non-object swap-instructions JSON');
