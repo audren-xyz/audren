@@ -350,7 +350,7 @@ require_commit_ci_green() {
     echo "Error: unable to query GitHub check-runs for ${REPO_OWNER_NAME}@${commit}. Authenticate gh CLI or wait for GitHub API availability." >&2
     exit 1
   }
-  printf '%s' "$runs_json" | python3 - "$commit" <<'PY'
+  python3 -c '
 import json, sys
 
 data = json.load(sys.stdin)
@@ -374,9 +374,9 @@ for name in required:
     if not r:
         problems.append(f"  - {name}: MISSING (CI has not reported yet)")
     elif r.get("status") != "completed" or r.get("conclusion") != "success":
-        problems.append(
-            f"  - {name}: status={r.get('status')} conclusion={r.get('conclusion')}"
-        )
+        st = r.get("status")
+        conc = r.get("conclusion")
+        problems.append(f"  - {name}: status={st} conclusion={conc}")
 
 if problems:
     sys.exit(
@@ -385,7 +385,7 @@ if problems:
         + "\nWait for CI to finish green (set ALLOW_UNVERIFIED_CI=1 only for explicit emergency overrides)."
     )
 print(f"Verified all 4 required GitHub Actions CI jobs succeeded on {commit[:12]}.")
-PY
+' "$commit" <<<"$runs_json"
 }
 
 resolve_verified_commit() {

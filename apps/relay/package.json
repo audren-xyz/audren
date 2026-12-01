@@ -14,7 +14,7 @@
     "e2e": "tsx scripts/e2e-relay.ts"
   },
   "dependencies": {
-    "@audren-xyz/sdk": "^1.4.1",
+    "@audren-xyz/sdk": "^1.5.0",
     "@noble/curves": "^2.4.0",
     "@noble/hashes": "^2.4.0"
   },

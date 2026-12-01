@@ -178,8 +178,7 @@ async function main() {
       `public/wasm/audren_circuits.wasm SHA-256 mismatch: got ${actualWasmSha}, expected ${workerShaMatch[1]}`,
     )
   }
-  // Explicit SHA-256 verification above matches repo's pinned WASM even during pre-publish Commit-1 CI.
-  const prover = await AudrenWasmProver.init({ wasmBytes, pkCompressed, verifyWasmHash: false })
+  const prover = await AudrenWasmProver.init({ wasmBytes, pkCompressed })
   const ctxHash = computeTransactCtxHash({
     poolId: 0,
     vkId: VK_ID_DEFAULT,
@@ -715,7 +714,7 @@ async function main() {
     outNfSeq: 0n,
     escrowShard: 0,
     changeMask: 0,
-    feeOnOutput: true,
+    feeOnOutput: false,
     proof192: new Uint8Array(192).fill(1),
     nf0: new Uint8Array(32).fill(3),
     nf1: new Uint8Array(32),

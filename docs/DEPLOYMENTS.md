@@ -2,7 +2,7 @@
 
 All addresses below are public on-chain Solana accounts. No private keys or RPC credentials are stored in this repository.
 
-## On-Chain Program (`audren` v1.4.0)
+## On-Chain Program (`audren` v1.5.0)
 
 | Field | Value |
 |---|---|
@@ -19,7 +19,7 @@ All addresses below are public on-chain Solana accounts. No private keys or RPC 
 | **ZK Proof Verification** | `192 B` BN254 Groth16 (`17,861` R1CS, 4-ary Depth-20 global MASP) via `alt_bn128` syscall (`groth16-solana`) |
 | **Verifying Key Provenance** | Phase 1: Hermez Perpetual Powers of Tau (`powersOfTau28_hez_final_15.ptau`, 54 contributions plus a beacon) · Phase 2: Audren BGM17 ceremony (drand Quicknet `#34194203` + Solana Mainnet slot `472705896`, [`ceremony/transcript.json`](../ceremony/transcript.json)) · Pre-audit |
 | **Proving Key (`audren_joinsplit.pk`)** | `3,927,280 B` · SHA-256 `2b22603e466c79b6710e01898dc8b458b09a3ee905b25db996f0c59e76187ee4` |
-| **Compiled sBPFv3 ELF** | `159,024 B` · SHA-256 `0e1522207b688905111bd0eabdf2f5ac630baf4f4919998b4fa3a40c57e76fcb` · `solana-verify` `2194bbf1b09c60686a44694bda0d7c0b7512c7a15afbe422d3b99dd4035b0087` |
+| **Compiled sBPFv3 ELF** | `175,008 B` · SHA-256 `2ef89b1a2bfa7c96e171e4cceff54051f908ae05e7ec63bd4f646d7fc8d91177` · `solana-verify` `f22a1bf25c801d36966dceeecac5bd03b03004632c16d0565a01975798481d35` |
 | **Published IDLs** | [`idl/audren.codama.json`](../idl/audren.codama.json) (Codama v1.8.0) · [`idl/audren.anchor.json`](../idl/audren.anchor.json) (Anchor v0.30+) |
 | **Security Policy & Metadata** | [`SECURITY.md`](../SECURITY.md) · [`idl/security.json`](../idl/security.json) (`security@audren.xyz`) · [`https://audren.xyz/.well-known/security.txt`](https://audren.xyz/.well-known/security.txt) |
 
@@ -42,18 +42,19 @@ Mainnet releases use deterministic Linux/Docker builds via the Solana Foundation
 | **Target Architecture** | `sBPFv3` (`--arch v3 --cargo-build-sbf-args="--tools-version v1.57"`) |
 | **Workspace / Library** | `--workspace-path program --library-name audren` |
 | **Otter Verify PDA (Mainnet)** | `FUQpuou8R4iDA5iMVTZiCB6X8uMdWdhSXxgo85Viv4Qt` |
-| **Verified Source Commit** | `53ee689665bcf6e62d9fbff4e27f1819b22fa0cb` |
+| **Verified Source Commit** | `047c3141288bdbc11d1d2e9fd586e443046cd7ab` |
 | **Source Repository** | `https://github.com/audren-xyz/audren` |
-| **GitHub Release** | [`v1.4.0`](https://github.com/audren-xyz/audren/releases/tag/v1.4.0) |
+| **GitHub Release** | [`v1.5.0`](https://github.com/audren-xyz/audren/releases/tag/v1.5.0) |
 | **Explorer / OtterSec Status** | [Mainnet Verified Build](https://explorer.solana.com/address/AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3/verified-build) · [`verify.osec.io`](https://verify.osec.io/status/AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3) |
 
-## Empirically Verified Mainnet & Devnet Transactions (`v1.4.0`)
+## Empirically Verified Mainnet & Devnet Transactions (`v1.5.0`)
 
-The latest deterministic `sBPFv3` binary (`53ee689665bcf6e62d9fbff4e27f1819b22fa0cb`, `159,024 B`, adding atomic `ExecViaEscrow` discrete-lot CLOB rounding dust sweep so Manifest, OpenBook V2, and Phoenix settle natively on-chain) was deployed at Mainnet slot `475,916,829` (verified via OtterSec `verify.osec.io` and 15/15 LiteSVM E2E suites against the exact compiled ELF). Pool #0 bootstrap (`InitPool`, `InitRootHistory`) and the empirical DeFi, lending, vault, transfer, withdrawal, and session-wallet transactions below are recorded in `apps/web/lib/protocol.ts` (sharing the same frozen verifying key and `PROTOCOL_VERSION = 1` wire format):
+The latest deterministic `sBPFv3` binary (`047c3141288bdbc11d1d2e9fd586e443046cd7ab`, `175,008 B`, adding protocol-neutral `ExecViaEscrow` flags for lossless leftover refunds `AUD1RFD1`, native same-mint DeFi, 0-output repayments/burns, Native SOL in/out, and separated Token-2022 `TransferHook` accounts) was deployed at Mainnet slot `475,987,752` (verified via OtterSec `verify.osec.io` and 17/17 LiteSVM E2E suites against the exact compiled ELF). Pool #0 bootstrap (`InitPool`, `InitRootHistory`) and the empirical DeFi, lending, vault, transfer, withdrawal, and session-wallet transactions below are recorded in `apps/web/lib/protocol.ts` (sharing the same frozen verifying key and `PROTOCOL_VERSION = 1` wire format):
 
 | Flow | Instruction & Mode | Mainnet Slot | CU | Transaction Signature |
 |---|---|---|---|---|
-| **Program Upgrade (`v1.4.0`, current `53ee689`)** | `BPFLoaderUpgradeable` deterministic ELF (`159,024 B`, CLOB dust sweep) | `475,916,829` | — | `3XwjoDTeUqqXUa7cGjfQQoX86EwpkcupZtSExEwwjtWe94mAdTzBZWTxkUm1koc9aHKTWw2aD5xxg4XoJ7hRCLcr` |
+| **Program Upgrade (`v1.5.0`, current `047c314`)** | `BPFLoaderUpgradeable` deterministic ELF (`175,008 B`, protocol-neutral `ExecViaEscrow`) | `475,987,752` | — | `4yfEnJ4BYwJYQ1MA9attiw98NuvuVqLkSzZq7A3D692Y27PLMmFj6ARRstVRcdx7mJMdwCeGGVrKae9mgYq7QfGM` |
+| **Prior Program Upgrade (`v1.4.0`, `53ee689`)** | `BPFLoaderUpgradeable` deterministic ELF (`159,024 B`, CLOB dust sweep) | `475,916,829` | — | `3XwjoDTeUqqXUa7cGjfQQoX86EwpkcupZtSExEwwjtWe94mAdTzBZWTxkUm1koc9aHKTWw2aD5xxg4XoJ7hRCLcr` |
 | **Prior Program Upgrade (`v1.3.0`, `385d032`)** | `BPFLoaderUpgradeable` deterministic ELF (`158,056 B`) | `474,171,894` | — | `Rs8FmnsumQqg1RJbHXuscrKyKxr78SpuaenW3EjKFNu2pCkbXyQTzBD1mFn9Dm74ZN9M3K2m8DaJuL8JCVxLmfN` |
 | **Prior Program Upgrade (`v1.3.0`, `842ada9`)** | `BPFLoaderUpgradeable` deterministic ELF (`157,008 B`) | `473,476,583` | — | `cLnyzjJyqs4nPqsFaA4xPV9hd3SSwyVCryVHsaBd6AxujPU2DGhQP6XYjfKe5KMHJ9PR1AUsmFKt4s67tWPLodv` |
 | **Pool #0 Init (`InitPool`)** | Tag 0 `InitPool` (Pool #0) | — | — | `5PXHvSPRzMhXYHzidnoafHe6VVR5GN3ATXBT5Vxw7fovfnzvYnqEPiW1qgRRYXZkwr9L2QT7t1o1qDGKUhv4BJKt` |
@@ -74,8 +75,8 @@ The latest deterministic `sBPFv3` binary (`53ee689665bcf6e62d9fbff4e27f1819b22fa
 | **Session Wallet `B_0` Zero-SOL Fund** | Tag 5 `Transact` (`WITHDRAW_FLAG_UNWRAP_WSOL`, relayed, 0 user signers) | `473,481,297` | `152,960` | `5M9PcjyJjQR8RBk13YhSqZkFoKtRXiVn9E5bGUaAm23QRPmribb3KoVuCQAehF4TKn44YQUULAERXd8oWnYTrZ5v` |
 | **Session Wallet `B_0` Zero-Dust Sweep** | Tag 3 `Deposit` (`DEPOSIT_FLAG_NATIVE_SOL \| DEPOSIT_FLAG_FEE_FROM_AMOUNT`, `0` lamports left) | `473,481,303` | `52,964` | `SQgWxMmLYHbDGAk2hcTWcHNhQBXxXLUaZ2qjo3P3SyNdFMNfZV1URu2omgCLUmnxf4AJc4aLGsA4HryBkX1Z5Ns` |
 
-**Devnet reference transactions (`slot 528,083,349`, matching `apps/web/lib/protocol.ts`):**
-- Program deploy (`v1.4.0`): `5X8mD9yA1ayz2WEQZb2QHRV7Ak7gsAk9ZWoPRpVsLeG7x3rQ3BiDtJhZSFKHxBq3j7BWFwc8Ww19FrrpXNKGUF2f`
+**Devnet reference transactions (`slot 528,146,538`, matching `apps/web/lib/protocol.ts`):**
+- Program deploy (`v1.5.0`): `3yfFfLR5nKASrJMnj9U7RSfD2KmqRqprZiYwjrjQwSAcE7L1UxgYpR1w4akwGezseu7aR5SfbrpsN9JTgTfHafDD`
 - `InitRootHistory`: `4omckSRcLCfjoW3WXr9sfDwvdcxsVAPtzpXgPQJDfqdnn1bnCMTNeJfwNJmeUfzfeCVn6CwSngidwczPa686Dwzz`
 - Relayed Private Transfer: `3JN8JSiaSdkGkanL8Zv9pmVvpCRNHTjVCuCJTjRsJhXLZMjks6TzPLcKBsy6vumNjQVry1vjoNZZpAq6uStzTYyw`
 - Relayed Full Exit Withdraw: `3f9sdXe5GvTkXJAJ9bbZ4pJM4NsxnNQnxDZxsXmztCS9qxh76SmTGiCP9Q81SifCy9i759sTpqCZgcNgXbvWTtFu`

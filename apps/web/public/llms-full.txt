@@ -88,11 +88,11 @@ All addresses below are identical on Solana Mainnet and Devnet unless labeled ot
 - **On-Chain Program Metadata Security PDA:** `GU7K3e7p8zUHoKQuQ1fidi9atxQc3UN1e3Q1Xomzs2Lj`
 - **OtterSec Verify PDA (`verifycLy8mB96wd9wqq3WDXQwM4oU6r42Th37Db9fC`):** `FUQpuou8R4iDA5iMVTZiCB6X8uMdWdhSXxgo85Viv4Qt`
 - **Current Operator Authority (single key holding both Program Upgrade & Pool #0 authority during pre-audit):** `3WzAUVNX5tm9gJWS2Y2Vg3wMnAtTm23fFX2jHaYy67bV`
-- **Deployed Mainnet Binary (`v1.4.0`, sBPFv3, `159,024 B`):**
-  - ELF SHA-256: `0e1522207b688905111bd0eabdf2f5ac630baf4f4919998b4fa3a40c57e76fcb`
-  - `solana-verify` Executable Hash: `2194bbf1b09c60686a44694bda0d7c0b7512c7a15afbe422d3b99dd4035b0087`
-  - OtterSec Verified Git Commit: `53ee689665bcf6e62d9fbff4e27f1819b22fa0cb`
-  - Mainnet Deploy Slot: `475,916,829`
+- **Deployed Mainnet Binary (`v1.5.0`, sBPFv3, `175,008 B`):**
+  - ELF SHA-256: `2ef89b1a2bfa7c96e171e4cceff54051f908ae05e7ec63bd4f646d7fc8d91177`
+  - `solana-verify` Executable Hash: `f22a1bf25c801d36966dceeecac5bd03b03004632c16d0565a01975798481d35`
+  - OtterSec Verified Git Commit: `047c3141288bdbc11d1d2e9fd586e443046cd7ab`
+  - Mainnet Deploy Slot: `475,987,752`
 - **Frozen Proving Artifacts:**
   - Proving Key (`audren_joinsplit.pk`, `3,927,280 B`): SHA-256 `2b22603e466c79b6710e01898dc8b458b09a3ee905b25db996f0c59e76187ee4`
   - WASM Prover (`audren_circuits.wasm`, `2,440,431 B`): SHA-256 `70e4e1ce723d8d94b20f7c06d043ad534fe4089370776d1d2456c61ec5ea088e`
