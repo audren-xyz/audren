@@ -485,7 +485,7 @@ export function ArchitectureExperience() {
                     <code>NullifierPDA</code> plus amortized page rent
                     (~0.0007–0.0036 SOL/tx at current rent) instead of relying on a permissioned
                     Forester; on-chain{' '}
-                    <code>rent_minimum_balance</code> reads <code>SysvarRent</code> dynamically so
+                    <code>compute_rent_minimum_balance</code> reads <code>SysvarRent</code> dynamically so
                     cost scales down automatically if Solana lowers rent.
                   </li>
                   <li>
