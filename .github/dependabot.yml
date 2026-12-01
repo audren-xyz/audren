@@ -14,7 +14,7 @@ updates:
       - dependency-name: '*'
         update-types:
           - version-update:semver-major
-      # Exact-pinned to Agave 4.3.0 / sBPFv3 test runtime.
+      # Exact-pinned to Agave 4.3.2 / sBPFv3 test runtime.
       - dependency-name: litesvm
       - dependency-name: agave-feature-set
   - package-ecosystem: npm

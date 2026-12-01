@@ -90,7 +90,7 @@ use crate::{
 };
 
 #[cfg(not(feature = "no-entrypoint"))]
-pinocchio::program_entrypoint!(process, 96);
+pinocchio::program_entrypoint_with_r2!(process);
 #[cfg(not(feature = "no-entrypoint"))]
 pinocchio::no_allocator!();
 #[cfg(not(feature = "no-entrypoint"))]
@@ -696,10 +696,13 @@ fn parse_token_account_security(
 }
 
 fn token_account_security(account: &AccountView) -> Option<TokenSecuritySnapshot> {
-    let owner_prog = account.owner();
-    if !is_supported_token_program(owner_prog) {
+    let owner_prog = if account.owned_by(&SPL_TOKEN_ID) {
+        &SPL_TOKEN_ID
+    } else if account.owned_by(&TOKEN_2022_ID) {
+        &TOKEN_2022_ID
+    } else {
         return None;
-    }
+    };
     let data = account.try_borrow().ok()?;
     parse_token_account_security(owner_prog, &data)
 }

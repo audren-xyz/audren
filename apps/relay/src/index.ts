@@ -123,7 +123,7 @@ import type {
 
 export { RelayGuard }
 
-export const RELAY_VERSION = '1.5.0'
+export const RELAY_VERSION = '1.5.1'
 export const DEFAULT_EXEC_ROUTER_CU_HEADROOM = 350_000
 export const CU_LIMIT_EXEC_TOKEN_2022_EXTRA = 25_000
 export const CU_LIMIT_SETUP_ATA_CLASSIC = 30_000

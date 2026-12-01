@@ -1,6 +1,6 @@
 [package]
 name = "audren-mock-router"
-version = "1.5.0"
+version = "1.5.1"
 edition = "2021"
 license = "Apache-2.0"
 publish = false
@@ -11,8 +11,8 @@ name = "audren_mock_router"
 crate-type = ["cdylib", "lib"]
 
 [dependencies]
-pinocchio = { version = "=0.11.1", default-features = false, features = ["copy", "cpi", "sha2"] }
-pinocchio-system = "=0.6.1"
+pinocchio = { version = "=0.12.0", default-features = false, features = ["copy", "cpi", "sha2"] }
+pinocchio-system = "=0.7.1"
 
 [target.'cfg(not(any(target_os = "solana", target_arch = "bpf")))'.dependencies]
 solana-address = { version = "2", features = ["curve25519"] }

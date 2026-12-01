@@ -27,9 +27,9 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 zeroize = { version = "1.9", features = ["derive"] }
 
 [dev-dependencies]
-agave-feature-set = "=4.3.0"
+agave-feature-set = "=4.3.2"
 base64 = "0.23.1"
-litesvm = "=0.18.0"
+litesvm = "=0.18.3"
 solana-account = "4.5.0"
 solana-instruction = "3.5.0"
 solana-keypair = "3.1.2"

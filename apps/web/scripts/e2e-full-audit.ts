@@ -256,10 +256,10 @@ async function main() {
   )
   if (forgedAmountOk) throw new Error('SelectiveDisclosureProof failed to reject amount > u64::MAX')
 
-  // Verify v1.5.0 register, canonical rootsPda, GlobalRootHistory decoder + selector,
+  // Verify v1.5.1 register, canonical rootsPda, GlobalRootHistory decoder + selector,
   // frozen Pool #0 ALTs (73 entries each), prover-worker.js, tight CU limits, & v0 ALT compression <= 1,232 B
-  if (AUDREN.version !== '1.5.0' || AUDREN.releaseTag !== 'v1.5.0') {
-    throw new Error(`Expected AUDREN version 1.5.0 / v1.5.0, got ${AUDREN.version} / ${AUDREN.releaseTag}`)
+  if (AUDREN.version !== '1.5.1' || AUDREN.releaseTag !== 'v1.5.1') {
+    throw new Error(`Expected AUDREN version 1.5.1 / v1.5.1, got ${AUDREN.version} / ${AUDREN.releaseTag}`)
   }
   const derivedRoots = deriveRootsPdaSync(0, AUDREN_PROGRAM_ID)
   if (derivedRoots.address !== AUDREN.rootsPda || derivedRoots.bump !== 254) {
@@ -397,7 +397,7 @@ async function main() {
     recommendedTransactCuLimit({ assetMode: ASSET_MODE_PRIVATE, outputMask: 0b111 }) !==
       CU_LIMIT_TRANSACT_PRIVATE
   ) {
-    throw new Error('Calibrated CU limit helpers drifted from canonical v1.5.0 budgets')
+    throw new Error('Calibrated CU limit helpers drifted from canonical v1.5.1 budgets')
   }
 
   const v0Wire = compileKitV0Transaction({
@@ -1707,7 +1707,7 @@ async function main() {
   }
 
   console.log(
-    `Audren v1.5.0 full crypto + GlobalRootHistory + Bech32m + Pool #0 ALT (${v0Wire.byteLength} B v0) + Worker CSRF/headers/OpenPage23/Layer1-Screening/Lighthouse/Kamino-DeFi/5-Aggregator-Router + VaultStorage-nkV2 + WASM prover audit PASSED (192 B Groth16 in ${ms} ms)`,
+    `Audren v1.5.1 full crypto + GlobalRootHistory + Bech32m + Pool #0 ALT (${v0Wire.byteLength} B v0) + Worker CSRF/headers/OpenPage23/Layer1-Screening/Lighthouse/Kamino-DeFi/5-Aggregator-Router + VaultStorage-nkV2 + WASM prover audit PASSED (192 B Groth16 in ${ms} ms)`,
   )
 }
 

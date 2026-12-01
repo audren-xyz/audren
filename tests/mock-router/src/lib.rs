@@ -21,7 +21,7 @@ use pinocchio::{
 };
 use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer};
 
-pinocchio::program_entrypoint!(process, 64);
+pinocchio::program_entrypoint_with_r2!(process);
 pinocchio::no_allocator!();
 pinocchio::nostd_panic_handler!();
 

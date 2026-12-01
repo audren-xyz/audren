@@ -2,7 +2,7 @@
 //! (sBPFv3 + BN254 Groth16 + Transaction v1 `0x81`).
 //!
 //! Executes real compiled `audren.so`, `audren_mock_router.so`, and `audren_mock_hook.so`
-//! sBPFv3 binaries inside LiteSVM (`agave-feature-set 4.3.0`) over real Solana Transaction v1
+//! sBPFv3 binaries inside LiteSVM (`agave-feature-set 4.3.2`) over real Solana Transaction v1
 //! (`0x81`, `4,096 B`) wire messages.
 
 use std::collections::BTreeSet;
