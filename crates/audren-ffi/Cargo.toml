@@ -23,7 +23,7 @@ bindgen-cli = ["uniffi/cli"]
 audren-circuits = { path = "../audren-circuits" }
 audren-client = { path = "../client" }
 audren-core = { path = "../audren-core" }
-solana-address = { version = "~2.7.0", features = ["copy", "curve25519", "std"] }
+solana-address = { version = "~2.8.0", features = ["copy", "curve25519", "std"] }
 thiserror = "2"
 uniffi = "0.32.2"
 zeroize = "1.9"
