@@ -18,7 +18,13 @@ import {
   DEFAULT_ROOT_EPOCH_INTERVAL,
   DYN_MEMO_HEAD_LEN,
   EPOCH_RING_LEN,
+  EXEC_EXT_FLAG_NATIVE_SOL_OUT,
+  EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS,
+  EXEC_FLAG_EXTENDED,
   EXEC_FLAG_FEE_ON_OUTPUT,
+  EXEC_FLAG_NATIVE_SOL_IN,
+  EXEC_FLAG_REFUND_LEFTOVER,
+  EXEC_FLAG_ZERO_OUTPUT,
   MAX_ROOT_EPOCH_INTERVAL,
   MEMO_CT_LEN,
   MEMO_ENTRY_WIRE_LEN,
@@ -121,7 +127,7 @@ import {
 import type { SolanaAccountMeta, SolanaInstruction } from '../types'
 
 // ============================================================================
-// Audren v1.3.0 Protocol Constants, PDAs & Wire Parsers
+// Audren v1.5.0 Protocol Constants, PDAs & Wire Parsers
 // Verified byte-for-byte against `crates/audren-core` and `program/src/lib.rs`
 // ============================================================================
 
@@ -144,7 +150,13 @@ export {
   DEFAULT_ROOT_EPOCH_INTERVAL,
   DYN_MEMO_HEAD_LEN,
   EPOCH_RING_LEN,
+  EXEC_EXT_FLAG_NATIVE_SOL_OUT,
+  EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS,
+  EXEC_FLAG_EXTENDED,
   EXEC_FLAG_FEE_ON_OUTPUT,
+  EXEC_FLAG_NATIVE_SOL_IN,
+  EXEC_FLAG_REFUND_LEFTOVER,
+  EXEC_FLAG_ZERO_OUTPUT,
   MAX_ROOT_EPOCH_INTERVAL,
   MEMO_CT_LEN,
   MEMO_ENTRY_WIRE_LEN,
@@ -204,14 +216,6 @@ export {
   type RootSnapshotChoice,
 }
 
-// v1.5.0 protocol-neutral ExecViaEscrow flags & ElGamal Registry ID (mirrored locally from
-// crates/audren-core so Commit 1 builds cleanly against both @audren-xyz/sdk@1.4.1 and @1.5.0)
-export const EXEC_FLAG_REFUND_LEFTOVER = 1 << 4
-export const EXEC_FLAG_ZERO_OUTPUT = 1 << 5
-export const EXEC_FLAG_NATIVE_SOL_IN = 1 << 6
-export const EXEC_FLAG_EXTENDED = 1 << 7
-export const EXEC_EXT_FLAG_NATIVE_SOL_OUT = 1 << 0
-export const EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS = 1 << 1
 export const ELGAMAL_REGISTRY_ID_STR = 'regVYJW7tcT8zipN5YiBvHsvR5jXW1uLFxaHSbugABg'
 export const ELGAMAL_REGISTRY_ID = base58Decode(ELGAMAL_REGISTRY_ID_STR)
 

@@ -59,7 +59,7 @@ const HOW_IT_WORKS_JSON_LD = jsonLdScript({
           '@type': 'HowToStep',
           position: 3,
           name: 'Run single-transaction shielded DeFi via ExecViaEscrow',
-          text: 'Route SPL or Token-2022 liquidity through unmodified Solana routers (Jupiter, DFlow, OKX, Titan, Bedrock, Kamino) inside one Transaction v1 and reshield the measured net output.',
+          text: 'Route Native SOL, SPL, or Token-2022 liquidity through unmodified Solana programs (Jupiter, DFlow, OKX, Titan, Bedrock, CLOBs with lossless AUD1RFD1 partial-fill refunds, stake pools, Kamino) inside one Transaction v1 and reshield the measured net output.',
         },
         {
           '@type': 'HowToStep',

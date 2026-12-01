@@ -116,7 +116,7 @@
   transition: background 0.16s ease, color 0.16s ease;
 }
 
-.lensBtn:hover {
+.lensBtn:hover:not([aria-selected='true']) {
   background: rgba(250, 248, 243, 0.72);
   color: var(--ink, #121210);
 }
@@ -130,7 +130,7 @@
   color: rgba(244, 241, 234, 0.74);
 }
 
-.lensCard[data-lens='chain'] .lensBtn:hover {
+.lensCard[data-lens='chain'] .lensBtn:hover:not([aria-selected='true']) {
   background: rgba(244, 241, 234, 0.12);
   color: var(--paper, #f4f1ea);
 }
@@ -974,7 +974,7 @@
   transition: background 0.14s ease, color 0.14s ease;
 }
 
-.defiActionBtn:hover {
+.defiActionBtn:hover:not([aria-pressed='true']) {
   background: #e5dfd1;
 }
 

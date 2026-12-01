@@ -500,6 +500,6 @@ export const MEASURED_CU_ROWS = [
     cu: 164_563,
     maxCu: 237_889,
     budgetCu: 285_000,
-    note: 'Protocol-agnostic SPL / Token-2022 CPI via 16 sharded escrows + inline root update + 72 B AUD1DYN1 dynamic memo (164,563 1in/0chg mock up to 237,889 2in/2chg+fee 30-acc mock) · 285k base + router CPI (>1.11M CU for DeFi)',
+    note: 'Protocol-neutral Native SOL / SPL / Token-2022 CPI via 16 sharded escrows + inline root update (RO when zero-output emits no notes) + 72 B AUD1DYN1 output & AUD1RFD1 partial-fill refund memos (164,563 1in/0chg mock up to 237,889 2in/2chg+fee 30-acc mock) · 285k base + router CPI (>1.11M CU for DeFi)',
   },
 ] as const

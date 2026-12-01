@@ -375,7 +375,7 @@ export function DevelopersExperience() {
                 </p>
                 <ul className={styles.dashList}>
                   <li>Native local BN254 Groth16 proving on Apple Silicon &amp; iPhone ARM64</li>
-                  <li>Keys, FVK, 12 PDAs, 106 B memo decryption, Mode 1 receipt verification &amp; 9 ix builders</li>
+                  <li>64 zero-panic UniFFI exports (50 fallible + 14 infallible): keys, FVK, 12 PDAs, 106 B memo &amp; <code>AUD1RFD1</code> decryption, coin-selection / <code>planMultiNoteSpendFfi</code>, Token-2022 helpers, Mode 1 receipt verification &amp; 9 ix builders</li>
                   <li>Build the <code>XCFramework</code> locally with <code>scripts/build-mobile-sdks.sh ios</code>; no remote SwiftPM release yet</li>
                   <li>Verified in CI via <code>swift test</code> against <code>spec/test-vectors.json</code></li>
                 </ul>
@@ -400,7 +400,7 @@ export function DevelopersExperience() {
                 </p>
                 <ul className={styles.dashList}>
                   <li>Native local BN254 Groth16 proving on Android ARM64 / x86_64 &amp; JVM 21+</li>
-                  <li>Same FFI surface as Swift: keys, PDAs, memo decryption, receipt verification &amp; 9 ix builders</li>
+                  <li>Same 64-export FFI surface as Swift: keys, PDAs, memo &amp; <code>AUD1RFD1</code> decryption, coin-selection / <code>planMultiNoteSpendFfi</code>, Token-2022 helpers, receipt verification &amp; 9 ix builders</li>
                   <li>Build Android <code>jniLibs</code> locally with <code>scripts/build-mobile-sdks.sh android</code>; no Maven artifact yet</li>
                   <li>Verified in CI via <code>gradle test</code> against <code>spec/test-vectors.json</code></li>
                 </ul>
@@ -440,9 +440,11 @@ export function DevelopersExperience() {
               return (
                 <button
                   key={id}
+                  id={`sdk-tab-${id}`}
                   type="button"
                   role="tab"
                   aria-selected={tab === id}
+                  aria-controls={`sdk-panel-${id}`}
                   onClick={() => {
                     setTab(id)
                     setCopied(false)
@@ -455,7 +457,12 @@ export function DevelopersExperience() {
             })}
           </div>
 
-          <div className={styles.codePanel}>
+          <div
+            id={`sdk-panel-${tab}`}
+            role="tabpanel"
+            aria-labelledby={`sdk-tab-${tab}`}
+            className={styles.codePanel}
+          >
             <div className={styles.codeBar}>
               <span>{snippet.file}</span>
               <button type="button" className={styles.copyBtn} onClick={copyCode}>
@@ -485,7 +492,7 @@ export function DevelopersExperience() {
                   Mainnet/Devnet submission examples in Rust and TypeScript.
                 </p>
                 <ul className={styles.dashList}>
-                  <li><code>ExecViaEscrow</code> (Tag 6) supports any compatible PDA-signing SPL or Token-2022 Token A → Token B CPI with input or output gateway fees (<code>EXEC_FLAG_FEE_ON_OUTPUT</code>) and strict pre/post escrow integrity checks.</li>
+                  <li><code>ExecViaEscrow</code> (Tag 6) supports any compatible PDA-signing Native SOL, SPL, or Token-2022 Solana program CPI (including lossless partial-fill <code>AUD1RFD1</code> refunds via <code>EXEC_FLAG_REFUND_LEFTOVER</code>, zero-output actions via <code>EXEC_FLAG_ZERO_OUTPUT</code>, direct native SOL legs via <code>EXEC_FLAG_NATIVE_SOL_IN</code> / <code>EXEC_EXT_FLAG_NATIVE_SOL_OUT</code>, separate <code>TransferHook</code> accounts via <code>EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS</code>, and input/output gateway fees via <code>EXEC_FLAG_FEE_ON_OUTPUT</code>) with strict pre/post escrow integrity checks.</li>
                   <li>Self-paying <code>Transact</code> (Tag 5) supports atomic <code>WITHDRAW_FLAG_UNWRAP_WSOL</code> to fund 0-SOL wallets or session keypairs (plus up to 4 parallel 2 → 1 merges per Solana Transaction v1), paired with unified zero-dust <code>Deposit(DEPOSIT_FLAG_NATIVE_SOL | DEPOSIT_FLAG_FEE_FROM_AMOUNT)</code> sweeps.</li>
                   <li>All four example suites import the official SDKs directly with zero duplicated cryptography.</li>
                 </ul>

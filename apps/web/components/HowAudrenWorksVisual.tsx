@@ -208,7 +208,7 @@ const FLOWS: FlowDefinition[] = [
     tabSub: 'ExecViaEscrow: private-balance DeFi in 1 tx',
     exampleHeadline: 'Swap, lend, or enter yield vaults from your Private Balance in 1 tx',
     exampleNote:
-      'Tag 6 ExecViaEscrow is a permissionless on-chain instruction that calls any compatible Token A → Token B Solana program. Swap routing is decoupled from Gateways via AudrenSwapRouter (/api/swap/* in the web app) across five DEX aggregators: Jupiter, DFlow, OKX, Titan, and Bedrock (plus custom adapters), with automatic best-price racing reaching Raydium, Orca, Meteora, LSTs such as JitoSOL, and JLP. Kamino Lending supply/redeem (USDC ⇄ cUSDC) and Kamino Yield Vault deposit/withdraw (Prime USDC shares) are also live and verified on Mainnet via Tag 6. Any wallet or raw client can build Tag 6 directly from the open on-chain IDL, or try swaps, Kamino Lending, and Kamino Yield Vaults live in the Web Vault (/demo/). The DeFi call, its mints, amounts, and resulting note remain public.',
+      'Tag 6 ExecViaEscrow is a permissionless, protocol-neutral on-chain instruction that calls any compatible Native SOL, SPL, or Token-2022 Solana program (including same-mint flows, zero-output repayments/burns, lossless AUD1RFD1 partial-fill refunds on CLOBs, and direct native SOL legs). Swap routing is decoupled from Gateways via AudrenSwapRouter (/api/swap/* in the web app) across five DEX aggregators: Jupiter, DFlow, OKX, Titan, and Bedrock (plus custom adapters), with automatic best-price racing reaching Raydium, Orca, Meteora, CLOBs, LSTs such as JitoSOL, and JLP. Kamino Lending supply/redeem (USDC ⇄ cUSDC) and Kamino Yield Vault deposit/withdraw (Prime USDC shares) are also live and verified on Mainnet via Tag 6. Any wallet or raw client can build Tag 6 directly from the open on-chain IDL, or try swaps, Kamino Lending, and Kamino Yield Vaults live in the Web Vault (/demo/). The DeFi call, its mints, amounts, and resulting note remain public.',
     txHref: solscanTx(AUDREN.mainnet.swapTx, 'mainnet'),
     txLabel: 'Inspect a relayed ExecViaEscrow swap (0 user signers)',
     demoHref: '/demo',
@@ -233,13 +233,13 @@ const FLOWS: FlowDefinition[] = [
         cryptoTag: 'Sharded audren_escrow PDA (0..15) · WatchedEscrowBuf firewall',
       },
       {
-        actor: 'Protocol-agnostic DeFi CPI',
-        title: 'Execute one compatible Token A → Token B program call',
-        shortLabel: 'DEX swaps, lending, or vaults via Tag 6 CPI',
+        actor: 'Protocol-neutral DeFi CPI',
+        title: 'Execute one compatible Solana program call',
+        shortLabel: 'DEX swaps, CLOBs, stake pools, lending, or vaults via Tag 6 CPI',
         packetLabel: 'DeFi Fill ≥ min_out',
         detail:
-          'Inside the same Solana Transaction v1, Audren invokes the target Solana program via PDA CPI, leaving >1.11M CU for multi-hop aggregator routes or other single-call programs. If net output falls below min_amount_out, the entire transaction reverts cleanly.',
-        cryptoTag: 'Any stateless Token A → Token B CPI · min_amount_out enforced',
+          'Inside the same Solana Transaction v1, Audren invokes the target Solana program via PDA CPI, leaving >1.11M CU for multi-hop aggregator routes, native SOL legs, or single-call DeFi programs. If net output falls below min_amount_out, the entire transaction reverts cleanly.',
+        cryptoTag: 'Native SOL / SPL / T22 CPI · min_amount_out enforced · zero-output optional',
       },
       {
         actor: 'Auto-reshielded on-chain',
@@ -247,8 +247,8 @@ const FLOWS: FlowDefinition[] = [
         shortLabel: 'Measured net vault delta committed on-chain',
         packetLabel: 'Private Token B Note',
         detail:
-          'Audren measures the exact vault balance delta received, settles any EXEC_FLAG_FEE_ON_OUTPUT relayer fee, sweeps every remaining atom into the canonical vault ATA, and writes the output note to your fresh one-time owner key with a 72 B AUD1DYN1 memo so your wallet can find it. That note’s token and amount are public; its link to your aud1… address and its later spend stay private.',
-        cryptoTag: 'Measured net delta · Token-2022 safe · 72 B AUD1DYN1 dynamic memo',
+          'Audren measures the exact vault balance delta received, settles any EXEC_FLAG_FEE_ON_OUTPUT relayer fee, sweeps every remaining atom into the canonical vault ATA (or emits a lossless AUD1RFD1 shielded refund note when EXEC_FLAG_REFUND_LEFTOVER is enabled on partial fills), and writes the output note to your fresh one-time owner key with a 72 B AUD1DYN1 memo so your wallet can find it. That note’s token and amount are public; its link to your aud1… address and its later spend stay private.',
+        cryptoTag: 'Measured net delta · Token-2022 safe · 72 B AUD1DYN1 / AUD1RFD1 memos',
       },
     ],
     solscan: [

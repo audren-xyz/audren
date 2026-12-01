@@ -70,8 +70,8 @@ async function main() {
     `Expected /v1/info rootsPda=${expectedRootsPda}, got ${String(infoMainnet.body.rootsPda)}`,
   )
   assert(
-    infoMainnet.body.version === '1.3.0',
-    `Expected /v1/info version=1.3.0, got ${String(infoMainnet.body.version)}`,
+    infoMainnet.body.version === '1.5.0',
+    `Expected /v1/info version=1.5.0, got ${String(infoMainnet.body.version)}`,
   )
   assert(
     !('checkpointSupport' in infoMainnet.body),

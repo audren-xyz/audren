@@ -25,7 +25,7 @@ Core design properties that distinguish Audren's architecture on Solana:
    - Wallets and Gateways auto-prepend idempotent `LaneRentVault`-subsidized `OpenPage` (`Tag 2`) instructions at rollover or >= 90% fill (`LaneRentVault` is funded by per-note and per-nullifier `SysvarRent` deposits collected on each `Deposit`/`Transact`/`ExecViaEscrow`, with caller-bounded `maxPayerDeficit` fallback if ever short).
    - `CompactWalletStore` discovers balances and reconstructs witnesses directly via ordinary Solana RPC `getMultipleAccounts` over fixed `<= 10,240 B` pages. Retained local tree state stays ~1.28 MB at 10M notes (cold sync bandwidth still scales linearly with total pool pages: ~1.06 GB of memos at 10M notes unless pruned by a `birthdaySlot`). In default `strict` mode, full `MemoPage`s and full `NullifierPage`s are streamed unconditionally (clients NEVER query individual `NullifierPDA`s for their own notes), and witness/catch-up `SubtreePage` fetches use deterministic wallet-keyed Rendezvous (HRW) decoy batches of 16 pages sorted canonically by 32-byte PDA address.
 5. **Zero protocol fee & pause-immune 100% full exits:** Audren charges `0 bps` protocol fee. Users pay Solana base transaction fees, priority fees, and live Solana `SysvarRent` for permanent nullifier and page storage (~0.0007 SOL for a 1-nullifier full exit up to ~0.0036 SOL for a default 2-nullifier, 3-output private transfer at current Mainnet rent, tracking live `SysvarRent` under bounded authority-configurable fee caps), plus any optional Gateway operator toll or Token-2022 issuer transfer fee. Whole-note full exits (`Transact` with `output_mask == 0`, including atomic WSOL-to-SOL unwrap via `WITHDRAW_FLAG_UNWRAP_WSOL`) lock `GlobalRootHistory` read-only (zero global write-lock contention) and bypass `SetPaused`.
-6. **Single-transaction, protocol-agnostic DeFi composability (`ExecViaEscrow`, Tag 6):** Executes arbitrary external SPL/Token-2022 DeFi CPIs atomically inside one Solana Transaction v1 (`0x81`, `4,096 B`) through 16 sharded escrow PDAs (~165k-238k CU base / 285k budget, leaving >1.11M CU for the external route). The Groth16 `ctx_hash` binds the router program, normalized router accounts, instruction bytes, `min_amount_out`, relayer fee, and dynamic output memo keystream; the program enforces post-CPI custody invariants and reshields the measured net output delta. Swap routing is decoupled from Gateways via `AudrenSwapRouter` across 5 DEX aggregators (Jupiter, DFlow, OKX, Titan, Bedrock, plus custom adapters) with `'auto'` best-price racing, and Tag 6 is also empirically verified on Mainnet with Kamino Lending (`USDC <-> cUSDC`) and Kamino Yield Vaults. Stateful DeFi protocols (borrowing, perps) use deterministic `B_i` session wallets (`HKDF-SHA256("audren/v1/defi_session")`) funded via atomic WSOL unwrap and swept back with zero dust.
+6. **Single-transaction, protocol-neutral DeFi composability (`ExecViaEscrow`, Tag 6):** Executes arbitrary external Native SOL, SPL, or Token-2022 DeFi CPIs atomically inside one Solana Transaction v1 (`0x81`, `4,096 B`) through 16 sharded escrow PDAs (~165k-238k CU base / 285k budget, leaving >1.11M CU for the external route). Supports lossless partial-fill refund notes (`EXEC_FLAG_REFUND_LEFTOVER` / `AUD1RFD1`, eliminating CLOB dust reverts), zero-output repayments/burns (`EXEC_FLAG_ZERO_OUTPUT`, read-only `GlobalRootHistory` when no notes are emitted), direct native SOL input/output legs (`EXEC_FLAG_NATIVE_SOL_IN` / `EXEC_EXT_FLAG_NATIVE_SOL_OUT`), separate Token-2022 `TransferHook` accounts (`EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS`), and same-mint flows. The Groth16 `ctx_hash` binds the router program, normalized router accounts, instruction bytes, `min_amount_out`, relayer fee, v1.5.0 flags, and dynamic output memo keystream; the program enforces post-CPI custody invariants and reshields the measured net output delta. Swap routing is decoupled from Gateways via `AudrenSwapRouter` across 5 DEX aggregators (Jupiter, DFlow, OKX, Titan, Bedrock, plus custom adapters) with `'auto'` best-price racing, and Tag 6 is also empirically verified on Mainnet with Kamino Lending (`USDC <-> cUSDC`) and Kamino Yield Vaults. Stateful DeFi protocols (borrowing, perps) use deterministic `B_i` session wallets (`HKDF-SHA256("audren/v1/defi_session")`) funded via atomic WSOL unwrap and swept back with zero dust.
 7. **Credibly neutral, 100% optional Gateways (`audren-gateway/v1`):** No user or app ever needs an Audren account, API key, or hosted relayer. Users have **two zero-gateway submission paths** plus **any optional Gateway operator**:
    - **Zero-Gateway Path 1 — Direct Self-Pay:** Your own wallet signs as fee payer (Solana v0 `<= 1,232 B` using the 73-entry Pool #0 ALT, or Solana Transaction v1 `0x81` `<= 4,096 B` inline with up to 64 accounts and no ALTs). Your wallet appears as fee payer on-chain.
    - **Zero-Gateway Path 2 — Funded One-Time Burner Wallet:** Fund a fresh disposable wallet or `DefiSessionKeypair` via `Tag 5 WITHDRAW_FLAG_UNWRAP_WSOL` (note: because Solana charges the fee payer before instruction execution, the initial funding withdrawal itself requires an already-funded fee payer — e.g. a one-time Direct Self-Pay, an external SOL source, or a Gateway — after which the funded burner signs and pays Solana transaction fees, priority fees, and rent directly via RPC with zero Gateway involvement).
@@ -96,7 +96,7 @@ All addresses below are identical on Solana Mainnet and Devnet unless labeled ot
 - **Frozen Proving Artifacts:**
   - Proving Key (`audren_joinsplit.pk`, `3,927,280 B`): SHA-256 `2b22603e466c79b6710e01898dc8b458b09a3ee905b25db996f0c59e76187ee4`
   - WASM Prover (`audren_circuits.wasm`, `2,440,431 B`): SHA-256 `70e4e1ce723d8d94b20f7c06d043ad534fe4089370776d1d2456c61ec5ea088e`
-- **Empirical Mainnet Transaction Register (note: swap/DeFi txs executed on `v1.3.0` commit `842ada95` sharing identical wire format & VK prior to the `385d0321` build deploy at slot `474,171,894`; see `docs/DEPLOYMENTS.md` for full slot/revision provenance):**
+- **Empirical Mainnet Transaction Register (note: transactions below are historical Mainnet verification evidence executed on `v1.3.0` sharing identical Pool #0 PDA, Groth16 VK, and core wire format; current deployed Mainnet program is `v1.5.0`, commit `047c3141`, slot `475,987,752`; see `docs/DEPLOYMENTS.md` for full slot/revision provenance):**
   - Deposit: `2sxVUPJL4V5EUeXg66jV7Spg4ASMwLE5TCS3Mzyzt37sHuiTFn41B1EwfMevMy9EFVNhgWeeMbdDjYzPTuvnSWPY`
   - Private Transfer: `2tYSzyMcSTJpgYXGiWe1uZJLxjZagQobSsVjcnzm4cy86Mty359VHUKJdHaqG6d5FTqRSYS7qZCECfistrzKtXV3`
   - ExecViaEscrow Jupiter Swap: `2NDZwvx1uNxhCSYJSZQiodXSWEcaVY6NxPkBDZreDdrcdPtxSXks9PRfSPsKXZFPPHnPNxTMHMrdkkpng2cHj9y6`
@@ -121,7 +121,7 @@ The program (`program/src/**`) is `#![no_std]` Pinocchio `0.11.1` sBPFv3 with ze
 | `3` | `Deposit` | `53,971-55,590` (T22 Hook `67,117`) | `75,000` (`CU_LIMIT_DEPOSIT`) / `140,000` (`CU_LIMIT_DEPOSIT_HOOK`) | Unified native SOL (`DEPOSIT_FLAG_NATIVE_SOL` via `SyncNative`) and SPL/Token-2022 net-delta deposit + inline `GlobalRootHistory` update. Zero ZK proof. Always submitted by depositor directly. |
 | `4` | `InitRootHistory` | `17,169-41,755` | `75,000` (`CU_LIMIT_INIT_ROOT_HISTORY`) | Authority-gated one-shot `GlobalRootHistory` migration for pre-existing pools across `4..16` lanes. |
 | `5` | `Transact` | Full Exit `115,691-121,091`; Withdraw `144,813-217,442` (T22 Hook `231,828`); Private `204,906` | Full Exit `165,000` (`CU_LIMIT_TRANSACT_FULL_EXIT`); Withdraw `255,000` (`CU_LIMIT_TRANSACT_WITHDRAW`) / `295,000` (`CU_LIMIT_TRANSACT_WITHDRAW_HOOK`); Private `235,000` (`CU_LIMIT_TRANSACT_PRIVATE`) | 2-in/3-out BN254 Groth16 (`192 B`). `ASSET_MODE_PRIVATE` hides asset/amount/recipient; `ASSET_MODE_PUBLIC` withdraws SPL/T22 or atomically unwraps WSOL (`WITHDRAW_FLAG_UNWRAP_WSOL`). Full exits (`output_mask == 0`) lock `GlobalRootHistory` read-only and bypass `SetPaused`. |
-| `6` | `ExecViaEscrow` | `164,563-237,889` base | `285,000` (`CU_LIMIT_EXEC_VIA_ESCROW_BASE`) + router CPI | Protocol-agnostic external DeFi CPI via 16 sharded escrow PDAs (`audren_escrow`). Binds router program, normalized router accounts, `min_amount_out`, `relayer_fee`, `EXEC_FLAG_FEE_ON_OUTPUT`, and `AUD1DYN1` output memo keystream inside `ctx_hash`. |
+| `6` | `ExecViaEscrow` | `164,563-237,889` base | `285,000` (`CU_LIMIT_EXEC_VIA_ESCROW_BASE`) + router CPI | Protocol-neutral external Native SOL / SPL / Token-2022 DeFi CPI via 16 sharded escrow PDAs (`audren_escrow`). Binds router program, normalized router accounts, `min_amount_out`, `relayer_fee`, `EXEC_FLAG_FEE_ON_OUTPUT`, `EXEC_FLAG_REFUND_LEFTOVER` (`AUD1RFD1`), `EXEC_FLAG_ZERO_OUTPUT`, `EXEC_FLAG_NATIVE_SOL_IN`, `EXEC_FLAG_EXTENDED` (`EXEC_EXT_FLAG_NATIVE_SOL_OUT` / `EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS`), and `AUD1DYN1` output memo keystream inside `ctx_hash`. |
 | `7` | `SetPaused` | ~8k | `25,000` | Pauses deposits, private transfers, partial withdrawals, and `ExecViaEscrow`. Never blocks `OpenPage` or whole-note full exits (`output_mask == 0`). |
 | `8` | `UpdatePool` | ~10k | `25,000` | Updates bounded `note_rent_fee`/`nf_rent_fee` caps, 2-step authority transfer, or permanent authority renouncement (forbidden while paused). `root_epoch_interval` is immutable after init. |
 
@@ -148,7 +148,7 @@ Package entry points:
   - Keys & compliance: `deriveKeysFromSeed`, `deriveSubaccountKeys`, `exportFullViewingKey`, `deriveDefiSessionKeypair`, `exportSelectiveDisclosureProof`, `verifySelectiveDisclosureProof`, `parseAudrenAddress`, `formatAudrenAddress` (secret fields `spendSk`, `spendSkBytes`, `nk`, `nkBytes`, `viewSk`, `secretSeed` are non-enumerable and redacted in `toJSON` / `util.inspect`).
   - PDAs & decoders: `derivePoolPdaSync`, `deriveRootsPdaSync`, `deriveVaultAuthPdaSync`, `deriveLanePdaSync`, `deriveSubtreePdaSync`, `deriveMemoPdaSync`, `deriveNfPagePdaSync`, `deriveNullifierPdaSync`, `deriveEscrowPdaSync`, `deriveUnwrapPdaSync`, `decodePoolState`, `decodeGlobalRootHistory`, `decodeSubtreePage`.
   - Zero-indexer store & scanner: `CompactWalletStore` (`.toJSON()` / `CompactWalletStore.fromJSON()`, `.unspentNotes(mintHex?)`, lane-local `leafIndex`), `createSolanaRpcBatchFetcher`, `fetchPoolAndLanes`, `syncCompactStoreWithRpc`, `fetchGlobalRootHistory`, `reconstructWitnessesForNotes`, `reconstructWitness`.
-  - Instruction builders & Tx v1: `computePageRollovers`, `planAutoOpenPages`, `buildAutoOpenPageInstructions`, `buildOpenPageInstruction`, `buildDepositInstruction`, `buildTransactInstruction`, `buildExecViaEscrowInstruction`, `computeTransactCtxHash`, `computeExecCtxHash`, `compileV1Message`, `serializeV1Transaction`, `recommendedDepositCuLimit`, `recommendedTransactCuLimit`, `recommendedExecViaEscrowCuLimit`.
+  - Instruction builders, planners & Tx v1: `selectInputNotes`, `planConsolidationPairs`, `planMultiNoteSpend`, `prepareExecViaEscrowAction`, `parseToken2022TransferFeeConfig`, `parseToken2022TransferHook`, `deriveExtraAccountMetaListPda`, `DYN_REFUND_MAGIC`, `EXEC_FLAG_REFUND_LEFTOVER`, `EXEC_FLAG_ZERO_OUTPUT`, `EXEC_FLAG_NATIVE_SOL_IN`, `EXEC_FLAG_EXTENDED`, `EXEC_EXT_FLAG_NATIVE_SOL_OUT`, `EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS`, `computePageRollovers`, `planAutoOpenPages`, `buildAutoOpenPageInstructions`, `buildOpenPageInstruction`, `buildDepositInstruction`, `buildTransactInstruction`, `buildExecViaEscrowInstruction`, `computeTransactCtxHash`, `computeExecCtxHash`, `toV1Instruction`, `compileV1Message`, `serializeV1Transaction`, `recommendedDepositCuLimit`, `recommendedTransactCuLimit`, `recommendedExecViaEscrowCuLimit`.
   - Gateway client (`audren-gateway/v1`): `AudrenGatewayClient` (alias `AudrenRelayClient`), `AudrenGatewayError`, `AUDREN_DEFAULT_RELAY_URL` (`https://relay.audren.xyz`), `AUDREN_DEFAULT_DEVNET_RELAY_URL` (`https://devnet-relay.audren.xyz`). Methods: `.getHealth()`, `.getInfo(cluster?)`, `.getFeeQuote(params)`, `.submitRelayedInstruction(params)`.
   - Server-side multi-aggregator router: `AudrenSwapRouter`, `AudrenSwapRouter.fromEnv(env)`, `JUPITER_CPI_EXCLUDED_DEXES` (8 venues), `AUDREN_AUDITED_SWAP_ROUTERS`, `.listProviders()`, `.quote(req)`, `.buildSwapInstructions(req)`, `.planPrivateSwap(req)`.
 - **`@audren-xyz/sdk/idl`** — Embedded `AUDREN_CODAMA_IDL` (Codama v1.8.0) and `AUDREN_ANCHOR_IDL` (Anchor v0.30+).
@@ -175,21 +175,8 @@ import {
   pickRandomLaneId,
   recommendedDepositCuLimit,
   serializeV1Transaction,
-  type AudrenInstruction,
-  type V1Instruction,
+  toV1Instruction,
 } from '@audren-xyz/sdk';
-
-function toV1Instruction(ix: AudrenInstruction): V1Instruction {
-  return {
-    programId: base58Decode(ix.programId),
-    accounts: ix.accounts.map((a) => ({
-      pubkey: base58Decode(a.pubkey),
-      isSigner: a.isSigner,
-      isWritable: a.isWritable,
-    })),
-    data: ix.data,
-  };
-}
 
 export async function shieldNativeSol(params: {
   rpcUrl: string;
@@ -381,13 +368,19 @@ export async function sendPrivateTransfer(params: {
   const outLane = lanes[outLaneId];
   if (!outLane) throw new Error(`Lane ${outLaneId} not initialized`);
   const rec = parseAudrenAddress(params.recipientAudrenAddress);
-  const feeTarget = feeQuote?.feeShieldedAddress
-    ? parseAudrenAddress(feeQuote.feeShieldedAddress)
-    : parseAudrenAddress(keys.address);
+  const feeTarget =
+    cm2Fee > 0n && feeQuote?.feeShieldedAddress
+      ? parseAudrenAddress(feeQuote.feeShieldedAddress)
+      : null;
+  // When cm2 is a zero-value dummy padding output, seal m2 to an ephemeral throwaway view key
+  // (never to `keys.viewPk` or the recipient's view key) so it never triggers spurious view-tag hits.
+  const m2ViewPk = feeTarget
+    ? feeTarget.viewPk
+    : deriveKeysFromSeed(crypto.getRandomValues(new Uint8Array(32))).viewPk;
 
   const m0 = encryptNoteMemo(rec.viewPk, crypto.getRandomValues(new Uint8Array(32)), params.sendAmount, mintBytes);
   const m1 = encryptNoteMemo(keys.viewPk, crypto.getRandomValues(new Uint8Array(32)), changeAmount, mintBytes);
-  const m2 = encryptNoteMemo(feeTarget.viewPk, crypto.getRandomValues(new Uint8Array(32)), cm2Fee, mintBytes);
+  const m2 = encryptNoteMemo(m2ViewPk, crypto.getRandomValues(new Uint8Array(32)), cm2Fee, mintBytes);
   const memosBytes = new Uint8Array(m0.memo.byteLength + m1.memo.byteLength + m2.memo.byteLength);
   memosBytes.set(m0.memo, 0);
   memosBytes.set(m1.memo, m0.memo.byteLength);
@@ -432,7 +425,7 @@ export async function sendPrivateTransfer(params: {
     outputs: [
       { stealthOwner: deriveStealthOwner(frFromBeBytesStrict(rec.spendPk), m0.tweak), assetId, amount: params.sendAmount, blinding: m0.blinding },
       { stealthOwner: deriveStealthOwner(keys.spendPk, m1.tweak), assetId, amount: changeAmount, blinding: m1.blinding },
-      cm2Fee > 0n
+      cm2Fee > 0n && feeTarget
         ? { stealthOwner: deriveStealthOwner(frFromBeBytesStrict(feeTarget.spendPk), m2.tweak), assetId, amount: cm2Fee, blinding: m2.blinding }
         : dummyOutputWitness(assetId, randomFr()),
     ],

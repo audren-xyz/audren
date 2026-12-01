@@ -30,7 +30,7 @@ The homepage, FAQ, and protocol specification distinguish public entry/exit by d
   Browser (Web UI)
     │  • Client-side BN254 Poseidon + ChaCha20-Poly1305 (`@audren-xyz/sdk`) & WASM Groth16 prover (`@audren-xyz/sdk/prover` + `/wasm/audren_circuits.wasm` + `/wasm/audren_joinsplit.pk` + `/wasm/prover-worker.js`, SHA-256 verified)
     │  • Pure `@solana/kit` Wallet Standard connection (`lib/solana-wallet.ts`: Phantom, Solflare, Backpack)
-    │  • Encrypted local IndexedDB vault & mint cache (`lib/vault-storage.ts`, AES-256-GCM) + 24 local `WELL_KNOWN_TOKENS` (`lib/protocol.ts`)
+    │  • Encrypted local IndexedDB vault & mint cache (`lib/vault-storage.ts`, AES-256-GCM) + 25 local `WELL_KNOWN_TOKENS` (`lib/protocol.ts`)
     │
     ├──► audren-web Worker (`worker/index.ts`, same-origin `/api/*`, POST CSRF + JSON enforced)
     │      • Ordinary Solana Mainnet & Devnet RPC reads (`/api/pool`, `/api/rpc/accounts`, `/api/wallet/balances`, `/api/rpc/blockhash`, firewalled Direct Self-Pay `/api/rpc/send` with opt-in Layer 1 Ed25519 signed-snapshot screening & v0 ALT resolution)
@@ -56,6 +56,7 @@ All `POST /api/*` routes enforce `Content-Type: application/json`, same-origin `
 | `POST` | `/api/tokens/resolve` | Dynamic token symbol, program, and on-chain `decimals` resolution (`logoUrl` is always `null`) |
 | `GET` / `POST` | `/api/rpc/blockhash`, `/api/rpc/send` | Fresh blockhash and firewalled Direct Self-Pay legacy/v0 transaction submission + confirmation (rejects v1 `0x81` and non-allowlisted programs/tags; supports opt-in Layer 1 signed-snapshot screening via `SCREENING_ENABLED`) |
 | `GET` / `POST` | `/api/swap/aggregators`, `/api/swap/quote`, `/api/swap/instructions` (plus `/api/jupiter/*` aliases) | Plug-and-play multi-aggregator routing (`AudrenSwapRouter`: Jupiter, DFlow, OKX, Titan, Bedrock + `'auto'` best-price racing) + ALT resolution + batched `missingAtas` + Token-2022 output transfer fee headers powering both **Direct Self-Pay** and **Gateway v1** shielded swaps |
+| `GET` | `/api/defi/kamino-quote` | Live Mainnet Kamino Lending (`USDC <-> cUSDC`) and Kamino Prime USDC Vault (`USDC <-> kPrimeUSDC`) on-chain exchange rate, APY/TVL, and disinvest-withdraw preview |
 | `POST` | `/api/devnet/deposit`, `/api/relay/submit` | Free Devnet Sandbox faucet deposit (`0.0001..0.005 SOL`, `0.25 SOL/day` cap) and Devnet-only private `Tag 5` sandbox relay (`DEVNET_DEMO_SECRET_B64`) |
 
 ## Self-hosting, local development, secrets & deployment

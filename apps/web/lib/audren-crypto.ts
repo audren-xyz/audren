@@ -10,6 +10,7 @@ export {
   computeToken2022NetAmount,
   computeTransactCtxHash,
   parseToken2022TransferFeeConfig,
+  parseToken2022TransferHook,
   pickRandomEscrowShard,
   pickRandomLaneId,
   tryDecryptAndVerifyMemo,

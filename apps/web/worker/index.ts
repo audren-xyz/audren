@@ -10,7 +10,13 @@ import {
   CU_LIMIT_TRANSACT_FULL_EXIT,
   DEPOSIT_FLAG_NATIVE_SOL,
   EPOCH_RING_LEN,
+  EXEC_EXT_FLAG_NATIVE_SOL_OUT,
+  EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS,
+  EXEC_FLAG_EXTENDED,
   EXEC_FLAG_FEE_ON_OUTPUT,
+  EXEC_FLAG_NATIVE_SOL_IN,
+  EXEC_FLAG_REFUND_LEFTOVER,
+  EXEC_FLAG_ZERO_OUTPUT,
   MEMO_ENTRY_WIRE_LEN,
   MEMO_NOTES_PER_PAGE,
   MEMO_PAGE_LEN,
@@ -94,15 +100,6 @@ import {
   USDC_MAINNET_MINT,
 } from '../lib/kamino-defi'
 import { getPool0LookupTable } from '../lib/protocol'
-
-// Local v1.5.0 ExecViaEscrow flag definitions (matched byte-for-byte with crates/audren-core;
-// keeps Commit 1 building cleanly prior to @audren-xyz/sdk@1.5.0 npm publication).
-const EXEC_FLAG_REFUND_LEFTOVER = 1 << 4
-const EXEC_FLAG_ZERO_OUTPUT = 1 << 5
-const EXEC_FLAG_NATIVE_SOL_IN = 1 << 6
-const EXEC_FLAG_EXTENDED = 1 << 7
-const EXEC_EXT_FLAG_NATIVE_SOL_OUT = 1 << 0
-const EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS = 1 << 1
 
 interface ServiceBinding {
   fetch(input: Request | URL | string, init?: RequestInit): Promise<Response>

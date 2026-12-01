@@ -659,7 +659,7 @@ export function checkMemoPayloadForScan(
  * Decrypt or unmask a `106 B` `MemoPage` entry (`viewTag[2]`, `epk[32]`, `ct72[72]`) AND
  * mandatorily verify `computeNoteCommitment(stealthOwner, deriveAssetId(mint), amount, blinding) == onchainCmBe`.
  * Rejects low-order X25519 ephemeral keys, tampered AEAD AAD, non-v1 static memo versions,
- * and non-zero trailing padding bytes on `AUD1DYN1` dynamic swap memos.
+ * and non-zero trailing padding bytes on `AUD1DYN1` dynamic output / `AUD1RFD1` lossless refund memos.
  */
 export function tryDecryptAndVerifyMemoEntry(
   fvk: MemoVerificationFvk,

@@ -45,6 +45,7 @@ interface DemoPrivacyLensProps {
   walletAddress: string | null
   walletLabel?: string
   audrenAddress: string
+  addressLocked?: boolean
   gatewayHost: string
   useRelayer: boolean
   activeLanes?: number
@@ -63,6 +64,7 @@ export function DemoPrivacyLens({
   walletAddress,
   walletLabel = 'connected wallet',
   audrenAddress,
+  addressLocked = false,
   gatewayHost,
   useRelayer,
   activeLanes = 4,
@@ -74,7 +76,7 @@ export function DemoPrivacyLens({
   const [ownerExpanded, setOwnerExpanded] = useState(false)
   const isExpanded = lens !== 'owner' || ownerExpanded
   const shortWallet = walletAddress ? shortHash(walletAddress, 5, 4) : 'Ephemeral local vault'
-  const shortAud1 = shortHash(audrenAddress, 10, 6)
+  const shortAud1 = addressLocked ? 'Back up ephemeral seed first' : shortHash(audrenAddress, 10, 6)
   const displayWallet = walletLabel.trim() || 'connected wallet'
 
   const handleSelectLens = (next: PerspectiveLens) => {

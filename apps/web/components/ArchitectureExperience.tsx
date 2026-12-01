@@ -51,7 +51,7 @@ const INSTRUCTIONS = [
     tag: '0x06',
     name: 'ExecViaEscrow',
     summary:
-      'Protocol-agnostic 1-tx SPL & Token-2022 shielded DeFi CPI (164,563–237,889 CU across 1in/0chg to 2in/2chg+fee 30-acc mocks, 285k base budget + router CPI, leaving >1.11M CU for DeFi) through 16 sharded audren_escrow PDAs with inline GlobalRootHistory update, canonical ATA enforcement, WatchedEscrowBuf firewall, ctx_hash-bound router_accounts, input or output relayer fees (EXEC_FLAG_FEE_ON_OUTPUT), and 72 B XOR-masked AUD1DYN1 dynamic output memos.',
+      'Protocol-neutral 1-tx Native SOL, SPL, and Token-2022 shielded DeFi CPI (164,563–237,889 CU across 1in/0chg to 2in/2chg+fee 30-acc mocks, 285k base budget + router CPI, leaving >1.11M CU for DeFi) through 16 sharded audren_escrow PDAs with inline GlobalRootHistory update (read-only when zero-output emits no notes), canonical ATA enforcement, WatchedEscrowBuf firewall, ctx_hash-bound router_accounts, input or output relayer fees (EXEC_FLAG_FEE_ON_OUTPUT), lossless partial-fill refunds (EXEC_FLAG_REFUND_LEFTOVER / AUD1RFD1), zero-output mode (EXEC_FLAG_ZERO_OUTPUT), native SOL legs (EXEC_FLAG_NATIVE_SOL_IN / EXEC_EXT_FLAG_NATIVE_SOL_OUT), separate Token-2022 TransferHook accounts (EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS), and 72 B XOR-masked AUD1DYN1 dynamic output memos.',
   },
   {
     tag: '0x07',
@@ -148,7 +148,7 @@ const MEMO_PAGE_MAP = [
     inScan: false,
     bg: '#e8efe8',
     color: '#1b2b22',
-    desc: 'ChaCha20-Poly1305 AEAD ciphertext over 56 B versioned plaintext (amount_u64 || mint_32 || ver || flags || payment_id_14) + 16 B tag with 34 B AAD (or 72 B XOR-masked AUD1DYN1 swap memo). Fetched in full in default strict mode; deferred until view-tag hit only in opt-in fast mode (> 25 pages) over self-hosted or trusted RPCs.',
+    desc: 'ChaCha20-Poly1305 AEAD ciphertext over 56 B versioned plaintext (amount_u64 || mint_32 || ver || flags || payment_id_14) + 16 B tag with 34 B AAD (or 72 B XOR-masked AUD1DYN1 output / AUD1RFD1 refund dynamic memos). Fetched in full in default strict mode; deferred until view-tag hit only in opt-in fast mode (> 25 pages) over self-hosted or trusted RPCs.',
   },
 ] as const
 
@@ -209,7 +209,13 @@ export function ArchitectureExperience() {
             <div className={styles.heroMetaCell}>
               <span>Compiled ELF ({AUDREN.releaseTag})</span>
               <span className={`${styles.heroMetaValue} mono`}>
-                {AUDREN.sourceElfBytes.toLocaleString()} B · sBPFv3
+                <a
+                  href={`${AUDREN.githubCore}/commit/${AUDREN.verifiedCommit}`}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  {AUDREN.sourceElfBytes.toLocaleString()} B · {AUDREN.verifiedCommit.slice(0, 7)} <ArrowUpRight size={11} />
+                </a>
               </span>
             </div>
             <div className={styles.heroMetaCell}>
@@ -621,8 +627,8 @@ export function ArchitectureExperience() {
               <p>
                 Call the permissionless program directly via its published Codama and Anchor IDLs,
                 or use our optional Rust, TypeScript (+ WASM prover), Swift (iOS), or Kotlin
-                (Android) SDK, all four verified byte-for-byte against{' '}
-                <code>spec/test-vectors.json</code>.
+                (Android) SDK (64 zero-panic UniFFI exports: 50 fallible + 14 infallible), all four
+                verified byte-for-byte against <code>spec/test-vectors.json</code>.
               </p>
             </div>
             <div className={styles.closingActions}>

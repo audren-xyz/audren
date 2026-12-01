@@ -397,7 +397,7 @@ async function main() {
     recommendedTransactCuLimit({ assetMode: ASSET_MODE_PRIVATE, outputMask: 0b111 }) !==
       CU_LIMIT_TRANSACT_PRIVATE
   ) {
-    throw new Error('Calibrated CU limit helpers drifted from canonical v1.3.0 budgets')
+    throw new Error('Calibrated CU limit helpers drifted from canonical v1.5.0 budgets')
   }
 
   const v0Wire = compileKitV0Transaction({

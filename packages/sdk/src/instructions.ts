@@ -858,7 +858,7 @@ export function computeRouterAccountsHash(routerAccounts: readonly RouterAccount
 
 /**
  * Exact `ExecViaEscrow` (`Tag 6`) `ctx_hash` matching `program/src/lib.rs` bit-for-bit
- * (binds `vkId`, SPL/Token-2022 only, `72 B` `dynMemoMask`).
+ * (binds `vkId`, protocol-neutral Native SOL / SPL / Token-2022 `v1.5.0` flags, `72 B` `dynMemoMask`).
  *
  * Applies Solana's transaction-wide writability promotion across `escrowPda`,
  * `relayerFeeRecipient`, `extraWritablePubkeys`, and duplicate writable `routerAccounts`

@@ -640,13 +640,14 @@ export function LandingExperience() {
             <div className={styles.sectionIntro}>
               <h2>One permissionless escrow primitive for composable Solana DeFi.</h2>
               <p>
-                <code>ExecViaEscrow</code> (Tag 6) runs any compatible SPL or Token-2022{' '}
-                <code>Token A → Token B</code> Solana program call through 16 isolated escrow PDAs
-                and reshields the exact net output on-chain (~165k–238k CU base / 285k budget,
-                leaving &gt;1.11M CU for DeFi). No per-protocol circuits and no SDK lock-in: any
-                wallet, frontend, or raw client can build Tag 6 directly from the open binary wire
-                spec and Groth16 circuit, or use our optional SDKs for faster integration. Stateful
-                protocols use self-funded, zero-dust session wallets.
+                <code>ExecViaEscrow</code> (Tag 6) runs any compatible Native SOL, SPL, or
+                Token-2022 Solana program call through 16 isolated escrow PDAs and reshields the
+                exact net output on-chain (~165k–238k CU base / 285k budget, leaving &gt;1.11M CU
+                for DeFi), with lossless <code>AUD1RFD1</code> partial-fill refunds and optional
+                zero-output settlement. No per-protocol circuits and no SDK lock-in: any wallet,
+                frontend, or raw client can build Tag 6 directly from the open binary wire spec and
+                Groth16 circuit, or use our optional SDKs for faster integration. Stateful protocols
+                use self-funded, zero-dust session wallets.
               </p>
             </div>
 
@@ -665,7 +666,7 @@ export function LandingExperience() {
                   <code>EXEC_FLAG_FEE_ON_OUTPUT</code>.
                 </p>
                 <span className={styles.defiFlowTag}>
-                  Tag 6 · WSOL or SPL → Any SPL → Shielded note
+                  Tag 6 · SOL, SPL, or T22 → Any output → Shielded note
                 </span>
               </article>
 
@@ -701,14 +702,14 @@ export function LandingExperience() {
               <article className={styles.defiCell} data-flow="stake">
                 <h3>Liquid staking tokens</h3>
                 <p>
-                  Live and verified on Mainnet: swap shielded SOL (held as WSOL) into liquid
-                  staking tokens such as <code>JitoSOL</code> or <code>mSOL</code> through an
-                  aggregator route, and hold or unwind them back into shielded SOL with{' '}
-                  <code>EXEC_FLAG_FEE_ON_OUTPUT</code>. Direct stake-pool deposits need native SOL
-                  from a signer, so they go through aggregator routes instead.
+                  Live and verified on Mainnet: swap shielded SOL into liquid staking tokens such as{' '}
+                  <code>JitoSOL</code> or <code>mSOL</code> through an aggregator route, or pass
+                  raw native SOL directly into stake pools via <code>EXEC_FLAG_NATIVE_SOL_IN</code>{' '}
+                  and unwind back with <code>EXEC_EXT_FLAG_NATIVE_SOL_OUT</code> and{' '}
+                  <code>EXEC_FLAG_FEE_ON_OUTPUT</code>.
                 </p>
                 <span className={styles.defiFlowTag}>
-                  Tag 6 · WSOL → Aggregator LST route → LST note
+                  Tag 6 · SOL / WSOL → Direct stake pool or DEX → LST note
                 </span>
               </article>
 
@@ -764,6 +765,9 @@ export function LandingExperience() {
             </p>
           </div>
 
+          <p className={styles.matrixScrollHint}>
+            Swipe horizontally to compare all five criteria →
+          </p>
           <div
             className={styles.landingMatrixWrap}
             role="region"

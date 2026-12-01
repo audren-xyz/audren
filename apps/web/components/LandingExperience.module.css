@@ -626,6 +626,13 @@
   align-items: stretch;
 }
 
+.matrixScrollHint {
+  display: none;
+  margin: 0 0 8px;
+  font-size: var(--text-meta);
+  color: var(--ink-subtle);
+}
+
 .landingMatrixWrap {
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
@@ -1716,6 +1723,34 @@
     gap: 10px;
   }
 
+  .matrixScrollHint {
+    display: block;
+  }
+
+  .landingMatrix {
+    min-width: 680px;
+  }
+
+  .landingMatrix thead th:first-child,
+  .landingMatrix tbody th:first-child {
+    position: sticky;
+    left: 0;
+    z-index: 2;
+    max-width: 148px;
+    border-right: 1px solid var(--divider);
+  }
+
+  .landingMatrix thead th:first-child {
+    background: var(--surface-alt);
+  }
+
+  .landingMatrix tbody th:first-child {
+    background: var(--surface);
+  }
+
+  .landingMatrix tbody tr.landingMatrixAudren th:first-child {
+    background: var(--green-wash);
+  }
 }
 
 /* Before scripts run (static HTML, crawlers, link previews, no-JS), show

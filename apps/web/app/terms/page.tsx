@@ -205,6 +205,15 @@ export default function TermsPage() {
                     </td>
                   </tr>
                   <tr>
+                    <td><span className={styles.tableLead}>OtterSec Verified Git Commit ({AUDREN.deployedReleaseTag})</span></td>
+                    <td><code>{AUDREN.verifiedCommit}</code></td>
+                    <td>
+                      <a href={`${AUDREN.githubCore}/commit/${AUDREN.verifiedCommit}`} target="_blank" rel="noreferrer" className={styles.textLink}>
+                        GitHub Commit <ArrowUpRight size={12} />
+                      </a>
+                    </td>
+                  </tr>
+                  <tr>
                     <td><span className={styles.tableLead}>Deployed ELF SHA-256 ({AUDREN.elfBytes.toLocaleString()}&nbsp;B)</span></td>
                     <td><code>{AUDREN.elfSha256}</code></td>
                     <td>

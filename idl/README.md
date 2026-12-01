@@ -1,6 +1,6 @@
 # Audren Program IDLs, Metadata & Zero-Drift Verifier
 
-Complete, machine-verified Interface Definition Languages (IDLs), canonical on-chain security metadata, and the repo-wide 18-category zero-drift verifier for Audren.
+Complete, machine-verified Interface Definition Languages (IDLs), canonical on-chain security metadata, and the repo-wide 19-category zero-drift verifier for Audren.
 
 ## Published & Generated Files
 
@@ -23,7 +23,7 @@ import { AUDREN_CODAMA_IDL, AUDREN_ANCHOR_IDL } from "@audren-xyz/sdk/idl";
 
 > **Direct IDL vs. Prover/Raw Framing Scope:** `Deposit` (`Tag 3`), `OpenPage` (`Tag 2`), and pool/lane admin instructions are directly callable from the published IDLs alone. Shielded spends (`Tag 5 Transact`) and atomic DeFi CPIs (`Tag 6 ExecViaEscrow`) additionally require local BN254 Groth16 proof generation (`audren_joinsplit.pk`) and raw (un-length-prefixed) binary trailing framing plus conditional rollover/token/router accounts defined in [`program/src/lib.rs`](../program/src/lib.rs) and [`crates/client/src/instructions.rs`](../crates/client/src/instructions.rs) (with tags/flags/domains in [`crates/audren-core/src/instruction.rs`](../crates/audren-core/src/instruction.rs)) and implemented in the optional open-source SDK builders (`audren-client`, `@audren-xyz/sdk`, Swift, Kotlin). Anchor's default Borsh serializer prefixes `bytes` fields with a `u32` length, which the on-chain program rejects on `Transact`, `ExecViaEscrow`, and `UpdatePool`.
 
-## Regenerating & Running the 18-Category Zero-Drift Verifier
+## Regenerating & Running the 19-Category Zero-Drift Verifier
 
 ```bash
 python3 idl/generate-idl.py
@@ -37,7 +37,7 @@ python3 idl/verify-idl.py
 4. Verifiable build toolchain pins (`rust-toolchain.toml`, `scripts/build-sbf.py`, `scripts/upgrade-program.sh`, `program/Cargo.toml`, `tests/mock-{router,hook}/Cargo.toml`, `.github/workflows/ci.yml`).
 5. Cross-layer wire constant, `JUPITER_CPI_EXCLUDED_DEXES` (4 layers), `DEFAULT_RELAY_URL`, and thin-wrapper byte-ceiling checks (`apps/web/lib/audren-prover.ts < 2,500 B`, `apps/web/lib/audren-crypto.ts < 3,000 B`).
 6. Byte-identical WASM prover & ceremony ProvingKey parity across Rust, SDK, Web, `ceremony/transcript.json`, `program/src/vk_generated.rs`, and all 6 WASM/worker `?v=<8-hex>` cache-buster pins.
-7. `apps/web/lib/protocol.ts` & `docs/DEPLOYMENTS.md` register parity, Apache-2.0 license & `og-image.png` brand parity, relative markdown link resolution, forbidden/stale token scanning, clean public `wrangler.jsonc` hygiene, `spec/test-vectors.json`, and all 52 UniFFI Swift/Kotlin export + `<REDACTED>` redaction checks.
+7. `apps/web/lib/protocol.ts` & `docs/DEPLOYMENTS.md` register parity, Apache-2.0 license & `og-image.png` brand parity, relative markdown link resolution, forbidden/stale token scanning, clean public `wrangler.jsonc` hygiene, `spec/test-vectors.json`, `apps/web/public/llms.txt` / `llms-full.txt` source parity, and all 64 UniFFI Swift/Kotlin export + `<REDACTED>` redaction checks.
 
 ## On-Chain Solana Program Metadata (`ProgM6JCCvbYkfKqJYHePx4xxSUSqJp7rh8Lyv7nk7S`)
 

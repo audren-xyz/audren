@@ -95,6 +95,7 @@ import {
   fromHex,
   parseAudrenAddress,
   parseToken2022TransferFeeConfig,
+  parseToken2022TransferHook,
   pickRandomEscrowShard,
   pickRandomLaneId,
   planAutoOpenPages,
@@ -552,27 +553,6 @@ function isValidSolanaPubkey(raw: string): boolean {
   }
 }
 
-function hasToken2022TransferHook(mintData: Uint8Array | null): boolean {
-  if (!mintData || mintData.byteLength <= 166 || mintData[165] !== 1) return false
-  const dv = new DataView(mintData.buffer, mintData.byteOffset, mintData.byteLength)
-  let pos = 166
-  while (pos + 4 <= mintData.byteLength) {
-    const extType = dv.getUint16(pos, true)
-    if (extType === 0) break
-    const extLen = dv.getUint16(pos + 2, true)
-    const valStart = pos + 4
-    const valEnd = valStart + extLen
-    if (valEnd > mintData.byteLength) break
-    if (extType === 14 && extLen >= 64) {
-      for (let i = 32; i < 64; i++) {
-        if (mintData[valStart + i] !== 0) return true
-      }
-    }
-    pos = valEnd
-  }
-  return false
-}
-
 async function resolveMintOnChain(
   cluster: SolanaCluster,
   mintStr: string,
@@ -582,6 +562,7 @@ async function resolveMintOnChain(
   isToken2022: boolean
   decimals: number | null
   transferFee: Token2022TransferFee | null
+  transferHookProgram: string | null
   hasTransferHook: boolean
 }> {
   const wellKnown = WELL_KNOWN_TOKENS[mintStr]
@@ -591,6 +572,7 @@ async function resolveMintOnChain(
       isToken2022: false,
       decimals: wellKnown.decimals,
       transferFee: null,
+      transferHookProgram: null,
       hasTransferHook: false,
     }
   }
@@ -613,13 +595,14 @@ async function resolveMintOnChain(
   const data = isValidMintOwner && json.accounts[0] ? fromBase64(json.accounts[0]) : null
   const decimals = data && data.byteLength >= 45 ? (parseValidDecimals(data[44]) ?? null) : null
   const transferFee = isToken2022 ? parseToken2022TransferFeeConfig(data, currentEpoch) : null
-  const hasTransferHook = isToken2022 ? hasToken2022TransferHook(data) : false
+  const transferHookProgram = isToken2022 ? parseToken2022TransferHook(data) : null
   return {
     tokenProgram: isToken2022 ? TOKEN_2022_PROGRAM_ID : CLASSIC_TOKEN_PROGRAM_ID,
     isToken2022,
     decimals,
     transferFee,
-    hasTransferHook,
+    transferHookProgram,
+    hasTransferHook: Boolean(transferHookProgram),
   }
 }
 
@@ -2824,8 +2807,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       tab !== 'swap' ||
       cluster !== 'mainnet' ||
       !swapAmount.trim() ||
-      swapEscrowShard === null ||
-      activeMintNotes.length === 0
+      swapEscrowShard === null
     ) {
       return () => {
         active = false
@@ -2857,7 +2839,6 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     tab,
     activeMintStr,
     activeMintDecimals,
-    activeMintNotes.length,
     swapOutMint,
     swapAmount,
     swapSlippageBps,
@@ -3989,6 +3970,11 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       const tok = isNativeSol ? undefined : pubTokens.find((t) => t.mint === targetMint)
       const mintInfo = await resolveMintOnChain(targetCluster, targetMint, currentEpoch)
       if (!isSessionActive()) return
+      if (!isNativeSol && mintInfo.transferHookProgram) {
+        throw new Error(
+          `This Token-2022 mint enforces an active TransferHook program (${shortHash(mintInfo.transferHookProgram, 6, 4)}). Automatic ExtraAccountMetaList resolution is not built into the browser vault yet; deposit this mint via @audren-xyz/sdk or audren-client with explicit hookAccounts.`,
+        )
+      }
       const decimals = mintInfo.decimals ?? tok?.decimals ?? getTokenMeta(targetMint).decimals
       const amount = parseUnits(depositAmount, decimals)
       if (!amount || amount <= 0n) throw new Error('Enter a valid positive amount')
@@ -4252,9 +4238,15 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                 (wellKnownMint?.tokenProgram ?? localMeta.tokenProgram) === TOKEN_2022_PROGRAM_ID,
               decimals: wellKnownMint?.decimals ?? localMeta.decimals,
               transferFee: null,
+              transferHookProgram: null as string | null,
               hasTransferHook: false,
             }
       if (!isPreSubmitActive()) return
+      if (mode === 'withdraw' && mintInfo.transferHookProgram) {
+        throw new Error(
+          `This Token-2022 mint enforces an active TransferHook program (${shortHash(mintInfo.transferHookProgram, 6, 4)}). Automatic ExtraAccountMetaList resolution is not built into the browser vault yet; withdraw this mint via @audren-xyz/sdk or audren-client with explicit hookAccounts.`,
+        )
+      }
       if (mode === 'withdraw' && !useRelayer && mintInfo.decimals !== null) {
         hydrateMintMeta(mintStr, mintInfo.decimals, mintInfo.tokenProgram, { trusted: true })
         if (!localMeta.decimalsKnown || mintInfo.decimals !== localMeta.decimals) {
@@ -6070,6 +6062,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                   ? localInMeta.decimals
                   : (swapQuoteMintMeta?.inputDecimals ?? localInMeta.decimals)),
               transferFee: null as Token2022TransferFee | null,
+              transferHookProgram: null as string | null,
               hasTransferHook: false,
             },
             {
@@ -6093,6 +6086,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                   swapQuoteMintMeta?.outputTokenProgram) === TOKEN_2022_PROGRAM_ID
                   ? (swapQuoteMintMeta?.outputTransferFee ?? null)
                   : null,
+              transferHookProgram: null as string | null,
               hasTransferHook: false,
             },
           ]
@@ -6101,6 +6095,12 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
             resolveMintOnChain(targetCluster, swapOutMint, currentEpoch),
           ])
       if (!isPreSubmitActive()) return
+      const activeSwapHook = inMintInfo.transferHookProgram ?? outMintInfo.transferHookProgram
+      if (activeSwapHook) {
+        throw new Error(
+          `This Token-2022 swap mint enforces an active TransferHook program (${shortHash(activeSwapHook, 6, 4)}). Automatic ExtraAccountMetaList resolution is not built into the browser vault yet; execute this swap via @audren-xyz/sdk or audren-client with explicit hookAccounts.`,
+        )
+      }
       let inTokenProgram = inMintInfo.tokenProgram
       let outTokenProgram = outMintInfo.tokenProgram
       const resolvedInDec = parseValidDecimals(inMintInfo.decimals)
@@ -7069,6 +7069,12 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       }
       let curNotes: readonly OwnedNote[] = params.initialNotes
       for (let round = 0; round < 3; round++) {
+        const curTotal = curNotes.reduce((s, n) => s + n.amount, 0n)
+        if (curTotal < params.targetAmount) {
+          throw new Error(
+            `Insufficient shielded balance after consolidation fees for ${params.actionLabel}. Re-enter a lower amount or click Max.`,
+          )
+        }
         const covered = selectInputNotesForMint(curNotes, params.targetAmount, {
           economyMode,
           preferredNote: manualPreferredNote,
@@ -7090,6 +7096,12 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
           return
         }
         curNotes = nextNotes
+      }
+      const finalTotal = curNotes.reduce((s, n) => s + n.amount, 0n)
+      if (finalTotal < params.targetAmount) {
+        throw new Error(
+          `Insufficient shielded balance after consolidation fees for ${params.actionLabel}. Re-enter a lower amount or click Max.`,
+        )
       }
       const finalCheck = selectInputNotesForMint(curNotes, params.targetAmount, {
         economyMode,
@@ -7114,6 +7126,8 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     }
   }
 
+  // Effect 1: Live Kamino on-chain exchange rate & APY/TVL quote (decoupled from relayer/economy state
+  // so vault sync updates or gateway setting toggles never abort or double-fetch `/api/defi/kamino-quote`).
   useEffect(() => {
     if (tab !== 'defi' || cluster !== 'mainnet') return
     const rawUnits = parseUnits(kaminoAmount.trim() || '1', 6)
@@ -7139,102 +7153,6 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
           return
         }
         setKaminoQuote(json)
-
-        if (useRelayer && kaminoAmount.trim() && rawUnits && rawUnits > 0n) {
-          try {
-            const info = await getCachedRelayInfo('mainnet', relayUrl)
-            if (!active || !info?.relayerPubkey) {
-              if (active) setKaminoFeePreview(null)
-              return
-            }
-            const rc = createRelayClient(relayUrl)
-            const relayScope = `mainnet|${relayUrl}`
-            const activePool =
-              Array.isArray(info.relayerPubkeys) && info.relayerPubkeys.length > 0
-                ? info.relayerPubkeys
-                : [info.relayerPubkey]
-            const pinned =
-              pinnedRelayerRef.current?.scope === relayScope &&
-              activePool.includes(pinnedRelayerRef.current.pubkey)
-                ? pinnedRelayerRef.current.pubkey
-                : info.relayerPubkey
-            const feeOnOutput = kaminoAction === 'klend_redeem' || kaminoAction === 'kvault_withdraw'
-            const feeMint = feeOnOutput ? kaminoOutMint : kaminoInMint
-            const feeAmt = feeOnOutput ? parsedExpectedOut : rawUnits
-            const targetProgramId = kaminoAction.startsWith('klend_') ? KLEND_PROGRAM_ID : KVAULT_PROGRAM_ID
-            const previewOmitNf1 = kaminoPreviewOmitNf1
-            const ataProbeKey = `${kaminoAction}|${kaminoEscrowShard}`
-            let probedAtas = kaminoAtaProbeCacheRef.current[ataProbeKey]
-            if (!probedAtas) {
-              const vaultAuth = deriveVaultAuthPdaSync(0).address
-              const escrowPda = deriveEscrowPdaSync(0, kaminoEscrowShard).address
-              const outVaultAta = deriveAssociatedTokenAddressSync(
-                vaultAuth,
-                kaminoOutMint,
-                CLASSIC_TOKEN_PROGRAM_ID,
-              ).address
-              const outEscrowAta = deriveAssociatedTokenAddressSync(
-                escrowPda,
-                kaminoOutMint,
-                CLASSIC_TOKEN_PROGRAM_ID,
-              ).address
-              const inEscrowAta = deriveAssociatedTokenAddressSync(
-                escrowPda,
-                kaminoInMint,
-                CLASSIC_TOKEN_PROGRAM_ID,
-              ).address
-              const fetcher = createWorkerBatchFetcher('mainnet')
-              const ataRes = await fetcher([outVaultAta, outEscrowAta, inEscrowAta]).catch(() => [
-                true,
-                true,
-                true,
-              ])
-              if (!active) return
-              const extraMints: string[] = []
-              if (!ataRes[0]) extraMints.push(kaminoOutMint)
-              if (!ataRes[1]) extraMints.push(kaminoOutMint)
-              if (!ataRes[2]) extraMints.push(kaminoInMint)
-              probedAtas = { missingCount: extraMints.length, extraAtaMints: extraMints }
-              kaminoAtaProbeCacheRef.current[ataProbeKey] = probedAtas
-            }
-            const fq = await rc.getFeeQuote({
-              cluster: 'mainnet',
-              op: 'exec_escrow',
-              mint: feeMint,
-              amount: feeAmt.toString(),
-              feeOnOutput,
-              outputCount: 2,
-              omitNf1: previewOmitNf1,
-              missingAtaCount: probedAtas.missingCount,
-              extraAtaMints: probedAtas.extraAtaMints,
-              targetProgramId,
-              relayerPubkey: pinned,
-            })
-            if (!active) return
-            if (typeof fq.relayerPubkey === 'string' && fq.relayerPubkey) {
-              pinnedRelayerRef.current = { scope: relayScope, pubkey: fq.relayerPubkey }
-            }
-            const parsedFee = parseBigIntSafe(fq.relayerFee || '0')
-            if (parsedFee === null || parsedFee < 0n) {
-              setKaminoFeePreview(null)
-              return
-            }
-            setKaminoFeePreview({
-              key: `${kaminoAction}|${rawUnits.toString()}|${kaminoEscrowShard}|${relayUrl}|${gatewayAuthEpoch}|${economyMode}`,
-              relayerFee: parsedFee,
-              feeMint: fq.feeMint || feeMint,
-              feeDecimals: 6,
-              feeOnOutput,
-              feeRecipient: fq.feeRecipient ?? null,
-              billingMode: fq.billingMode,
-              reason: fq.reason,
-            })
-          } catch {
-            if (active) setKaminoFeePreview(null)
-          }
-        } else {
-          setKaminoFeePreview(null)
-        }
       } catch (err) {
         if (!active || controller.signal.aborted) return
         setKaminoQuote(null)
@@ -7249,11 +7167,127 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       window.clearTimeout(timer)
       controller.abort()
     }
+  }, [tab, cluster, kaminoAction, kaminoAmount])
+
+  // Effect 2: Gateway fee preview for Kamino ExecViaEscrow (runs only once the matching Kamino quote
+  // is ready and the user entered an explicit positive amount).
+  useEffect(() => {
+    if (tab !== 'defi' || cluster !== 'mainnet') return
+    const rawUnits = parseUnits(kaminoAmount.trim(), 6)
+    const parsedExpectedOut = kaminoQuoteMatches && kaminoQuote ? parseBigIntSafe(kaminoQuote.expectedOut) : null
+    if (!useRelayer || !kaminoAmount.trim() || !rawUnits || rawUnits <= 0n || !parsedExpectedOut || parsedExpectedOut <= 0n) {
+      let active = true
+      void Promise.resolve().then(() => {
+        if (active) setKaminoFeePreview(null)
+      })
+      return () => {
+        active = false
+      }
+    }
+    let active = true
+    void (async () => {
+      try {
+        const info = await getCachedRelayInfo('mainnet', relayUrl)
+        if (!active || !info?.relayerPubkey) {
+          if (active) setKaminoFeePreview(null)
+          return
+        }
+        const rc = createRelayClient(relayUrl)
+        const relayScope = `mainnet|${relayUrl}`
+        const activePool =
+          Array.isArray(info.relayerPubkeys) && info.relayerPubkeys.length > 0
+            ? info.relayerPubkeys
+            : [info.relayerPubkey]
+        const pinned =
+          pinnedRelayerRef.current?.scope === relayScope &&
+          activePool.includes(pinnedRelayerRef.current.pubkey)
+            ? pinnedRelayerRef.current.pubkey
+            : info.relayerPubkey
+        const feeOnOutput = kaminoAction === 'klend_redeem' || kaminoAction === 'kvault_withdraw'
+        const feeMint = feeOnOutput ? kaminoOutMint : kaminoInMint
+        const feeAmt = feeOnOutput ? parsedExpectedOut : rawUnits
+        const targetProgramId = kaminoAction.startsWith('klend_') ? KLEND_PROGRAM_ID : KVAULT_PROGRAM_ID
+        const previewOmitNf1 = kaminoPreviewOmitNf1
+        const ataProbeKey = `${kaminoAction}|${kaminoEscrowShard}`
+        let probedAtas = kaminoAtaProbeCacheRef.current[ataProbeKey]
+        if (!probedAtas) {
+          const vaultAuth = deriveVaultAuthPdaSync(0).address
+          const escrowPda = deriveEscrowPdaSync(0, kaminoEscrowShard).address
+          const outVaultAta = deriveAssociatedTokenAddressSync(
+            vaultAuth,
+            kaminoOutMint,
+            CLASSIC_TOKEN_PROGRAM_ID,
+          ).address
+          const outEscrowAta = deriveAssociatedTokenAddressSync(
+            escrowPda,
+            kaminoOutMint,
+            CLASSIC_TOKEN_PROGRAM_ID,
+          ).address
+          const inEscrowAta = deriveAssociatedTokenAddressSync(
+            escrowPda,
+            kaminoInMint,
+            CLASSIC_TOKEN_PROGRAM_ID,
+          ).address
+          const fetcher = createWorkerBatchFetcher('mainnet')
+          const ataRes = await fetcher([outVaultAta, outEscrowAta, inEscrowAta]).catch(() => [
+            true,
+            true,
+            true,
+          ])
+          if (!active) return
+          const extraMints: string[] = []
+          if (!ataRes[0]) extraMints.push(kaminoOutMint)
+          if (!ataRes[1]) extraMints.push(kaminoOutMint)
+          if (!ataRes[2]) extraMints.push(kaminoInMint)
+          probedAtas = { missingCount: extraMints.length, extraAtaMints: extraMints }
+          kaminoAtaProbeCacheRef.current[ataProbeKey] = probedAtas
+        }
+        const fq = await rc.getFeeQuote({
+          cluster: 'mainnet',
+          op: 'exec_escrow',
+          mint: feeMint,
+          amount: feeAmt.toString(),
+          feeOnOutput,
+          outputCount: 2,
+          omitNf1: previewOmitNf1,
+          missingAtaCount: probedAtas.missingCount,
+          extraAtaMints: probedAtas.extraAtaMints,
+          targetProgramId,
+          relayerPubkey: pinned,
+        })
+        if (!active) return
+        if (typeof fq.relayerPubkey === 'string' && fq.relayerPubkey) {
+          pinnedRelayerRef.current = { scope: relayScope, pubkey: fq.relayerPubkey }
+        }
+        const parsedFee = parseBigIntSafe(fq.relayerFee || '0')
+        if (parsedFee === null || parsedFee < 0n) {
+          setKaminoFeePreview(null)
+          return
+        }
+        setKaminoFeePreview({
+          key: `${kaminoAction}|${rawUnits.toString()}|${kaminoEscrowShard}|${relayUrl}|${gatewayAuthEpoch}|${economyMode}`,
+          relayerFee: parsedFee,
+          feeMint: fq.feeMint || feeMint,
+          feeDecimals: 6,
+          feeOnOutput,
+          feeRecipient: fq.feeRecipient ?? null,
+          billingMode: fq.billingMode,
+          reason: fq.reason,
+        })
+      } catch {
+        if (active) setKaminoFeePreview(null)
+      }
+    })()
+    return () => {
+      active = false
+    }
   }, [
     tab,
     cluster,
     kaminoAction,
     kaminoAmount,
+    kaminoQuote,
+    kaminoQuoteMatches,
     kaminoEscrowShard,
     useRelayer,
     relayUrl,
@@ -7342,8 +7376,27 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         ...(pinned ? { relayerPubkey: pinned } : {}),
       })
       if (!isCurrent()) return
-      const fee = parseBigIntSafe(fq.relayerFee || '0') ?? 0n
-      const netMax = grossMax > fee ? grossMax - fee : 0n
+      let totalFee = parseBigIntSafe(fq.relayerFee || '0') ?? 0n
+      // Account for shielded consolidation fees when > 2 notes must be merged on a paid gateway
+      if (kaminoNotes.length > 2 && info?.relayerShieldedAddress) {
+        try {
+          const mergeFq = await rc.getFeeQuote({
+            cluster: 'mainnet',
+            op: 'transfer',
+            mint: kaminoInMint,
+            outputCount: 3,
+            omitNf1: false,
+            ...(pinned ? { relayerPubkey: pinned } : {}),
+          })
+          if (!isCurrent()) return
+          const perMergeFee =
+            mergeFq.billingMode === 'self_paying' ? (parseBigIntSafe(mergeFq.relayerFee || '0') ?? 0n) : 0n
+          totalFee += perMergeFee * BigInt(kaminoNotes.length - 2)
+        } catch {
+          // ignore optional merge fee preview failure
+        }
+      }
+      const netMax = grossMax > totalFee ? grossMax - totalFee : 0n
       setKaminoAmount(formatUnitsExact(netMax, 6))
     } catch {
       if (!isCurrent()) return
@@ -8749,6 +8802,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
             walletAddress={connectedAddress}
             walletLabel={connected?.name ?? 'connected wallet'}
             audrenAddress={keys.address}
+            addressLocked={mainnetEphemeralGateActive}
             gatewayHost={(() => {
               try {
                 return new URL(relayUrl).host
@@ -9599,7 +9653,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                       </div>
                       <div className="lv-field-block">
                         <div className="lv-receipt-head">
-                          <label className="lv-label">Swap amount ({activeMintMeta.symbol})</label>
+                          <label htmlFor="lv-swap-amount" className="lv-label">Swap amount ({activeMintMeta.symbol})</label>
                           {activeMintNotes.length > 0 && (
                             <button
                               type="button"
@@ -9614,6 +9668,8 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                           )}
                         </div>
                         <input
+                          id="lv-swap-amount"
+                          name="swapAmount"
                           type="text"
                           inputMode="decimal"
                           className="lv-input lv-amount-big mono"
@@ -9762,6 +9818,21 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                             </p>
                           )}
                       </div>
+                      {activeMintNotes.length === 0 && cluster === 'mainnet' && (
+                        <div className="lv-notice-bar is-warn">
+                          <AlertCircle size={14} />
+                          <span style={{ flex: 1 }}>
+                            You have 0 shielded {activeMintMeta.symbol}. Shield {activeMintMeta.symbol} first to execute this swap privately.
+                          </span>
+                          <button
+                            type="button"
+                            className="lv-mini-btn"
+                            onClick={() => setTab('deposit')}
+                          >
+                            Shield {activeMintMeta.symbol}
+                          </button>
+                        </div>
+                      )}
                       <button
                         type="button"
                         className="btn-primary lv-submit-btn"
@@ -9919,6 +9990,11 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                               preflightCheck: useRelayer
                                 ? async () => {
                                     const client = createRelayClient(relayUrl)
+                                    const relayScope = `${cluster}|${relayUrl}`
+                                    const pinned =
+                                      pinnedRelayerRef.current?.scope === relayScope
+                                        ? pinnedRelayerRef.current.pubkey
+                                        : undefined
                                     await client.getFeeQuote({
                                       cluster,
                                       op: 'withdraw',
@@ -9926,7 +10002,9 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                                       amount: rawWithdrawAmt.toString(),
                                       outputCount: 1,
                                       omitNf1: false,
+                                      unwrapWsol: activeMintStr === WSOL_MINT && unwrapWsol,
                                       missingAtaCount: effectiveRelayedMissingAta,
+                                      ...(pinned ? { relayerPubkey: pinned } : {}),
                                     })
                                   }
                                 : undefined,
@@ -9978,10 +10056,10 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                         </h4>
                       </div>
                       <span className={lensStyles.defiMetaPill}>
-                        {kaminoQuote?.apyPct !== null && kaminoQuote?.apyPct !== undefined
+                        {kaminoQuoteMatches && kaminoQuote?.apyPct !== null && kaminoQuote?.apyPct !== undefined
                           ? `${kaminoQuote.apyPct.toFixed(2)}% live APY`
                           : 'Live Mainnet CPI'}
-                        {kaminoQuote?.tvlUsd && kaminoQuote.tvlUsd >= 10_000
+                        {kaminoQuoteMatches && kaminoQuote?.tvlUsd && kaminoQuote.tvlUsd >= 10_000
                           ? ` · $${kaminoQuote.tvlUsd >= 1_000_000 ? `${(kaminoQuote.tvlUsd / 1_000_000).toFixed(1)}M` : kaminoQuote.tvlUsd.toLocaleString()}`
                           : ' · Mainnet verified'}
                       </span>
@@ -10004,6 +10082,8 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                           onClick={() => {
                             setKaminoAction(actId)
                             setKaminoAmount('')
+                            setKaminoQuote(null)
+                            setKaminoQuoteError(null)
                             setKaminoFeePreview(null)
                             setErrorMsg(null)
                           }}
@@ -10120,6 +10200,8 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                             } else {
                               setKaminoAction(kaminoAction === 'klend_redeem' ? 'klend_supply' : 'kvault_deposit')
                               setKaminoAmount('')
+                              setKaminoQuote(null)
+                              setKaminoQuoteError(null)
                               setKaminoFeePreview(null)
                               setErrorMsg(null)
                             }
