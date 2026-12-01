@@ -6255,7 +6255,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
           tokenProgramOut: outTokenProgram,
         }),
       })
-      const builtRoute = (await routeRes.json()) as {
+      let builtRoute = (await routeRes.json()) as {
         provider?: RelayAggregatorId
         swapInstruction?: {
           programId: string
@@ -6279,7 +6279,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       if (!routeRes.ok || !builtRoute.swapInstruction) {
         throw new Error(builtRoute.error ?? 'Failed to build swap route')
       }
-      const routerProg = builtRoute.swapInstruction.programId
+      let routerProg = builtRoute.swapInstruction.programId
       if (!AUDREN_AUDITED_SWAP_ROUTERS.includes(routerProg)) {
         throw new Error(
           `Blocked unapproved swap router program ${routerProg} (not in AUDREN_AUDITED_SWAP_ROUTERS).`,
@@ -6304,8 +6304,8 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       }
       hydrateMintMeta(inMintStr, undefined, inTokenProgram)
       hydrateMintMeta(swapOutMint, undefined, outTokenProgram)
-      const rawRouterAccounts = builtRoute.swapInstruction.accounts
-      const routerIxData = fromBase64(builtRoute.swapInstruction.data)
+      let rawRouterAccounts = builtRoute.swapInstruction.accounts
+      let routerIxData = fromBase64(builtRoute.swapInstruction.data)
       const t22CuBonus =
         inTokenProgram === TOKEN_2022_PROGRAM_ID || outTokenProgram === TOKEN_2022_PROGRAM_ID
           ? 25_000
@@ -6357,8 +6357,10 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
           tokenProgram: m.tokenProgram,
         }))
 
-        const baseMissingAtaCount = relaySetupAtas.length
-        const baseExtraAtaMints = relaySetupAtas.map((a) => a.mint)
+        let baseMissingAtaCount = relaySetupAtas.length
+        let baseExtraAtaMints = relaySetupAtas.map((a) => a.mint)
+        const hasIntermediateSetupAta = (atas: readonly RelaySetupAta[]) =>
+          atas.some((a) => a.mint !== inMintStr && a.mint !== swapOutMint)
         let needsSwapFeeAtaSetup = false
         const computeSwapOutputCount = (curTotalIn: bigint, curInFee: bigint) => {
           const inputFee = swapFeeOnOutput ? 0n : curInFee
@@ -6421,6 +6423,104 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
 
         let quotedOutputCount = computeSwapOutputCount(totalIn, 0n)
         applyExecFee(await quoteExecFee(omitNf1, quotedOutputCount))
+
+        // Gateways enforce a hard anti-griefing rule forbidding 0-fee sponsored micro-swaps from
+        // paying rent for uninitialized intermediate-hop escrow ATAs. If a multi-hop route won
+        // while the relay quoted a 0-fee micro-swap, seamlessly fall back to a direct 1-hop route
+        // (verified within the user's slippage floor) before spending time generating a Groth16 proof.
+        if (relayerFeeAmount === 0n && hasIntermediateSetupAta(relaySetupAtas)) {
+          setStatusMsg('Re-routing via direct 1-hop pool for sponsored micro-swap…')
+          const directQuoteRes = await fetch('/api/swap/quote', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              cluster: targetCluster,
+              provider: swapProviderChoice,
+              poolId: 0,
+              shardId: escrowShard,
+              inputMint: inMintStr,
+              outputMint: swapOutMint,
+              amount: amountIn.toString(),
+              slippageBps: safeSlippageBps,
+              onlyDirectRoutes: true,
+            }),
+          })
+          const directQuote = (await directQuoteRes.json().catch(() => ({}))) as Record<string, unknown>
+          if (!isPreSubmitActive()) return
+          if (directQuoteRes.ok && typeof directQuote.outAmount === 'string') {
+            const prevOut = parseBigIntSafe(activeQuoteOut)
+            const nextOut = parseBigIntSafe(directQuote.outAmount)
+            const minAcceptable =
+              prevOut !== null ? (prevOut * BigInt(10_000 - safeSlippageBps)) / 10_000n : 0n
+            if (nextOut !== null && nextOut >= minAcceptable) {
+              const directProvider: RelayAggregatorId =
+                directQuote.provider === 'jupiter' ||
+                directQuote.provider === 'dflow' ||
+                directQuote.provider === 'okx' ||
+                directQuote.provider === 'titan' ||
+                directQuote.provider === 'bedrock'
+                  ? directQuote.provider
+                  : winningProvider
+              const directRaw =
+                directQuote.rawQuote &&
+                typeof directQuote.rawQuote === 'object' &&
+                !Array.isArray(directQuote.rawQuote)
+                  ? directQuote.rawQuote
+                  : directQuote
+              const directIxRes = await fetch('/api/swap/instructions', {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({
+                  cluster: targetCluster,
+                  provider: directProvider,
+                  quoteResponse: directRaw,
+                  poolId: 0,
+                  shardId: escrowShard,
+                  inputMint: inMintStr,
+                  outputMint: swapOutMint,
+                  tokenProgramIn: inTokenProgram,
+                  tokenProgramOut: outTokenProgram,
+                }),
+              })
+              const directBuilt = (await directIxRes.json().catch(() => ({}))) as typeof builtRoute
+              if (!isPreSubmitActive()) return
+              if (
+                directIxRes.ok &&
+                directBuilt.swapInstruction &&
+                AUDREN_AUDITED_SWAP_ROUTERS.includes(directBuilt.swapInstruction.programId)
+              ) {
+                const directSetupAtas: RelaySetupAta[] = (directBuilt.missingAtas ?? []).map((m) => ({
+                  owner: m.owner,
+                  mint: m.mint,
+                  tokenProgram: m.tokenProgram,
+                }))
+                if (!hasIntermediateSetupAta(directSetupAtas)) {
+                  activeQuoteRaw = directRaw
+                  activeQuoteOut = directQuote.outAmount
+                  winningProvider = directBuilt.provider ?? directProvider
+                  builtRoute = directBuilt
+                  routerProg = directBuilt.swapInstruction.programId
+                  rawRouterAccounts = directBuilt.swapInstruction.accounts
+                  routerIxData = fromBase64(directBuilt.swapInstruction.data)
+                  const directBuiltCu =
+                    typeof directBuilt.computeUnitLimit === 'number' &&
+                    Number.isInteger(directBuilt.computeUnitLimit) &&
+                    directBuilt.computeUnitLimit > 0
+                      ? directBuilt.computeUnitLimit + t22CuBonus
+                      : 0
+                  swapCuLimit = Math.min(
+                    1_400_000,
+                    Math.max(computeExecBaseCu(inTokenProgram, outTokenProgram) + 350_000, directBuiltCu),
+                  )
+                  relaySetupAtas = directSetupAtas
+                  baseMissingAtaCount = relaySetupAtas.length
+                  baseExtraAtaMints = relaySetupAtas.map((a) => a.mint)
+                  applyExecFee(await quoteExecFee(omitNf1, quotedOutputCount))
+                }
+              }
+            }
+          }
+        }
 
         // Economy-mode reconciliation for input-side fee: if quoting 2 outputs (before knowing fee)
         // leaves zero change once fee is deducted, speculatively check 1 output without entering a dead-zone.
@@ -6511,6 +6611,12 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
               `Insufficient note balance for swap + input fee (${formatUnits(relayerFeeAmount, inDec)} ${inSym})`,
             )
           }
+        }
+
+        if (relayerFeeAmount === 0n && hasIntermediateSetupAta(relaySetupAtas)) {
+          throw new Error(
+            'This multi-hop swap requires creating an intermediate escrow token account (~0.00204 SOL rent), which gateways cannot sponsor on 0-fee micro-swaps. Increase the swap amount so the relay fee covers setup, pick an aggregator with a direct pool, or switch to Direct Self-Pay.',
+          )
         }
 
         if (relayerFeeAmount > 0n) {
