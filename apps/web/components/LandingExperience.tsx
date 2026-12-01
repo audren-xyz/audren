@@ -703,11 +703,10 @@ export function LandingExperience() {
               <article className={styles.defiCell} data-flow="stake">
                 <h3>Liquid staking tokens</h3>
                 <p>
-                  Verified on Mainnet via aggregator routes (<code>WSOL ⇄ JitoSOL</code> or{' '}
-                  <code>mSOL</code>); <code>v1.5.0</code> also deploys{' '}
-                  <code>EXEC_FLAG_NATIVE_SOL_IN</code> and{' '}
-                  <code>EXEC_EXT_FLAG_NATIVE_SOL_OUT</code> (with{' '}
-                  <code>EXEC_FLAG_FEE_ON_OUTPUT</code>) on Mainnet for direct native-SOL
+                  Verified live on Mainnet via aggregator routes (<code>WSOL ⇄ JitoSOL</code> or{' '}
+                  <code>mSOL</code>), with native-SOL escrow unwrap/wrap flags (
+                  <code>EXEC_FLAG_NATIVE_SOL_IN</code>, <code>EXEC_EXT_FLAG_NATIVE_SOL_OUT</code>,
+                  and <code>EXEC_FLAG_FEE_ON_OUTPUT</code>) deployed on-chain for direct native-SOL
                   stake-pool CPIs (verified in LiteSVM against the deployed ELF).
                 </p>
                 <span className={styles.defiFlowTag}>
@@ -1098,7 +1097,7 @@ export function LandingExperience() {
                 </p>
                 <ul className={styles.colList}>
                   <li>Four typed hooks (onRequest, onQuoteFee, onBeforeBroadcast, onAfterSubmit)</li>
-                  <li>Choose free sponsorship, swap bps, flat tolls, API keys, JWT/KYC, or x402</li>
+                  <li>Choose free sponsorship, swap bps, flat tolls, Mode 3 ZK holdings gates, API keys, JWT/KYC, or x402</li>
                   <li>Opt-in signed US Treasury OFAC screening, GeoIP/Tor blocking, and R2 audit logs</li>
                 </ul>
               </article>

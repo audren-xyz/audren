@@ -257,6 +257,7 @@ const getRelayStorageKey = (targetCluster: SolanaCluster) => `${RELAY_STORAGE_KE
 const GATEWAY_AUTH_MODE_SESSION_KEY = 'audren_gateway_auth_mode'
 const GATEWAY_AUTH_TOKEN_SESSION_KEY = 'audren_gateway_auth_token'
 const GATEWAY_AUTH_ORIGIN_SESSION_KEY = 'audren_gateway_auth_origin'
+const GATEWAY_HOLDINGS_PROOF_SESSION_KEY = 'audren_gateway_holdings_proof'
 const MAX_PARALLEL_MERGE_IXS = 4
 
 function normalizeRelayUrlForCompare(raw: string): string {
@@ -325,6 +326,13 @@ function formatUserActionError(err: unknown): string {
   if (err instanceof AudrenRelayError) {
     if (err.code === 'AUTH_REQUIRED' || err.status === 401) {
       return 'This gateway requires authentication. Open "Use your own gateway" to configure an x-api-key or Bearer JWT, or switch to Direct Self-Pay.'
+    }
+    if (err.code === 'HOLDINGS_PROOF_REQUIRED' || err.code === 'INVALID_HOLDINGS_PROOF') {
+      const challenge = err.headers?.['x-audren-holdings-challenge']
+      const challengeSuffix = challenge
+        ? ` Gateway challenge: ${challenge}.`
+        : ''
+      return `This gateway requires a valid Mode 3 ZK holdings proof (X-Audren-Holdings-Proof). Generate one in the Proofs / Audit tab and paste it under "Use your own gateway", or switch to Direct Self-Pay.${challengeSuffix}`
     }
     if (err.code === 'POLICY_DENIED' || err.status === 403) {
       return 'Request denied by gateway operator policy. You can choose another gateway or switch to Direct Self-Pay.'
@@ -1017,13 +1025,21 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
   const [relayDraft, setRelayDraft] = useState<string>(defaultMainnetRelay)
   const [gatewayAuthMode, setGatewayAuthMode] = useState<'none' | 'apikey' | 'bearer'>('none')
   const [gatewayAuthToken, setGatewayAuthToken] = useState<string>('')
+  const [gatewayHoldingsProof, setGatewayHoldingsProof] = useState<string>('')
   const [gatewayAuthModeDraft, setGatewayAuthModeDraft] = useState<'none' | 'apikey' | 'bearer'>('none')
   const [gatewayAuthTokenDraft, setGatewayAuthTokenDraft] = useState<string>('')
+  const [gatewayHoldingsProofDraft, setGatewayHoldingsProofDraft] = useState<string>('')
   const [gatewayAuthDraftDirty, setGatewayAuthDraftDirty] = useState<boolean>(false)
   const [gatewayAuthEpoch, setGatewayAuthEpoch] = useState<number>(0)
-  const gatewayAuthRef = useRef<{ mode: 'none' | 'apikey' | 'bearer'; token: string; origin: string }>({
+  const gatewayAuthRef = useRef<{
+    mode: 'none' | 'apikey' | 'bearer'
+    token: string
+    holdingsProof: string
+    origin: string
+  }>({
     mode: 'none',
     token: '',
+    holdingsProof: '',
     origin: '',
   })
   const [showRelayConfig, setShowRelayConfig] = useState(false)
@@ -1033,13 +1049,15 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
   const createRelayClient = useCallback((targetRelayUrl: string) => {
     const auth = gatewayAuthRef.current
     const tok = auth.token.trim()
+    const proofHdr = auth.holdingsProof.trim()
     const targetOrigin = getUrlOriginSafe(targetRelayUrl)
-    if (tok && auth.origin && targetOrigin === auth.origin) {
-      if (auth.mode === 'apikey') {
-        return new AudrenRelayClient(targetRelayUrl, { apiKey: tok })
-      }
-      if (auth.mode === 'bearer') {
-        return new AudrenRelayClient(targetRelayUrl, { bearerToken: tok })
+    if (auth.origin && targetOrigin === auth.origin) {
+      const opts: { apiKey?: string; bearerToken?: string; holdingsProof?: string } = {}
+      if (tok && auth.mode === 'apikey') opts.apiKey = tok
+      if (tok && auth.mode === 'bearer') opts.bearerToken = tok
+      if (proofHdr) opts.holdingsProof = proofHdr
+      if (opts.apiKey || opts.bearerToken || opts.holdingsProof) {
+        return new AudrenRelayClient(targetRelayUrl, opts)
       }
     }
     return new AudrenRelayClient(targetRelayUrl)
@@ -1057,11 +1075,15 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     > => {
       const base = resolveGatewayPrivateTransferMode(info)
       if (base.kind !== 'unsupported') return base
-      // Authenticated callers (e.g. partner API key with `feeExempt: true`) may be fee-exempt
-      // even when the gateway has no FVK configured. Probe `/v1/fee-quote?op=transfer` WITHOUT
-      // `mint` so the hidden shielded mint is never transmitted.
+      // Authenticated or Mode 3 holdings-proven callers (e.g. partner API key with `feeExempt: true`
+      // or Mode 3 `sponsor_if_proven` VIP gate) may be fee-exempt even when the gateway has no FVK
+      // configured. Probe `/v1/fee-quote?op=transfer` WITHOUT `mint` so hidden mints stay private.
       const auth = gatewayAuthRef.current
-      if (auth.token.trim() && auth.origin && auth.origin === getUrlOriginSafe(targetRelayUrl)) {
+      if (
+        (auth.token.trim() || auth.holdingsProof.trim()) &&
+        auth.origin &&
+        auth.origin === getUrlOriginSafe(targetRelayUrl)
+      ) {
         try {
           const probeClient = createRelayClient(targetRelayUrl)
           const probe = await probeClient.getFeeQuote({
@@ -1167,7 +1189,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
 
   const getCachedRelayInfo = useCallback(
     async (targetCluster: SolanaCluster, targetRelayUrl: string): Promise<RelayInfoResponse | null> => {
-      const scope = `${targetCluster}|${targetRelayUrl}|${gatewayAuthRef.current.mode}|${gatewayAuthEpoch}`
+      const scope = `${targetCluster}|${targetRelayUrl}|${gatewayAuthRef.current.mode}|${gatewayAuthRef.current.holdingsProof ? 'p1' : 'p0'}|${gatewayAuthEpoch}`
       const cached = relayInfoCacheRef.current
       if (cached && cached.scope === scope && Date.now() - cached.fetchedAt < 60_000) {
         return cached.info
@@ -1326,7 +1348,9 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
 
   const getTokenMeta = useCallback(
     (mintStr: string): TokenMetaEntry => {
-      const cached = tokenMeta[mintStr]
+      const cached = Object.prototype.hasOwnProperty.call(tokenMeta, mintStr)
+        ? tokenMeta[mintStr]
+        : undefined
       if (cached) return cached
       const pub = pubTokens.find((t) => t.mint === mintStr)
       if (pub) {
@@ -1483,10 +1507,50 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     setKaminoFeePreview(null)
   }, [clearSwapQuoteState])
 
+  const clearGatewayAuthState = useCallback((opts?: { holdingsOnly?: boolean }) => {
+    const holdingsOnly = opts?.holdingsOnly === true
+    setGatewayHoldingsProof('')
+    setGatewayHoldingsProofDraft('')
+    setGatewayAuthDraftDirty(false)
+    if (holdingsOnly) {
+      const prev = gatewayAuthRef.current
+      const hasToken = prev.mode !== 'none' && Boolean(prev.token.trim())
+      gatewayAuthRef.current = {
+        mode: prev.mode,
+        token: prev.token,
+        holdingsProof: '',
+        origin: hasToken ? prev.origin : '',
+      }
+      if (typeof window !== 'undefined') {
+        window.sessionStorage.removeItem(GATEWAY_HOLDINGS_PROOF_SESSION_KEY)
+        if (!hasToken) {
+          window.sessionStorage.removeItem(GATEWAY_AUTH_ORIGIN_SESSION_KEY)
+        }
+      }
+    } else {
+      setGatewayAuthMode('none')
+      setGatewayAuthToken('')
+      setGatewayAuthModeDraft('none')
+      setGatewayAuthTokenDraft('')
+      gatewayAuthRef.current = { mode: 'none', token: '', holdingsProof: '', origin: '' }
+      if (typeof window !== 'undefined') {
+        window.sessionStorage.removeItem(GATEWAY_AUTH_MODE_SESSION_KEY)
+        window.sessionStorage.removeItem(GATEWAY_AUTH_TOKEN_SESSION_KEY)
+        window.sessionStorage.removeItem(GATEWAY_HOLDINGS_PROOF_SESSION_KEY)
+        window.sessionStorage.removeItem(GATEWAY_AUTH_ORIGIN_SESSION_KEY)
+      }
+    }
+    relayInfoCacheRef.current = null
+    pinnedRelayerRef.current = null
+    lastQuotedMaxWithdrawRef.current = null
+    setGatewayAuthEpoch((v) => v + 1)
+  }, [])
+
   const lockWalletVaultState = useCallback((nextStatusMsg: string | null) => {
     sessionEpochRef.current += 1
     vaultEpochRef.current += 1
     unlockSourceRef.current = null
+    clearGatewayAuthState()
     if (seedBytesRef.current) {
       seedBytesRef.current.fill(0)
       seedBytesRef.current = null
@@ -1525,7 +1589,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     setErrorMsg(null)
     setSyncError(null)
     setStatusMsg(nextStatusMsg)
-  }, [])
+  }, [clearGatewayAuthState])
 
   useEffect(() => {
     let active = true
@@ -1540,6 +1604,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       const defaultForInitial = initialCluster === 'mainnet' ? defaultMainnetRelay : defaultDevnetRelay
       const sessModeRaw = window.sessionStorage.getItem(GATEWAY_AUTH_MODE_SESSION_KEY)
       const sessTok = window.sessionStorage.getItem(GATEWAY_AUTH_TOKEN_SESSION_KEY) ?? ''
+      const sessProof = window.sessionStorage.getItem(GATEWAY_HOLDINGS_PROOF_SESSION_KEY) ?? ''
       const sessOrigin = window.sessionStorage.getItem(GATEWAY_AUTH_ORIGIN_SESSION_KEY) ?? ''
       const sessMode: 'none' | 'apikey' | 'bearer' =
         sessModeRaw === 'apikey' || sessModeRaw === 'bearer' ? sessModeRaw : 'none'
@@ -1566,16 +1631,24 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         setRelayDraft(effectiveInitialUrl)
         // Restore sessionStorage credentials strictly when origin matches the active (confirmed) gateway
         if (
-          sessMode !== 'none' &&
-          sessTok &&
+          ((sessMode !== 'none' && sessTok) || sessProof) &&
           sessOrigin &&
           sessOrigin === getUrlOriginSafe(effectiveInitialUrl)
         ) {
-          gatewayAuthRef.current = { mode: sessMode, token: sessTok, origin: sessOrigin }
-          setGatewayAuthMode(sessMode)
-          setGatewayAuthToken(sessTok)
-          setGatewayAuthModeDraft(sessMode)
-          setGatewayAuthTokenDraft(sessTok)
+          const restoredMode = sessTok ? sessMode : 'none'
+          const restoredTok = restoredMode === 'none' ? '' : sessTok
+          gatewayAuthRef.current = {
+            mode: restoredMode,
+            token: restoredTok,
+            holdingsProof: sessProof,
+            origin: sessOrigin,
+          }
+          setGatewayAuthMode(restoredMode)
+          setGatewayAuthToken(restoredTok)
+          setGatewayHoldingsProof(sessProof)
+          setGatewayAuthModeDraft(restoredMode)
+          setGatewayAuthTokenDraft(restoredTok)
+          setGatewayHoldingsProofDraft(sessProof)
           setGatewayAuthDraftDirty(false)
           setGatewayAuthEpoch((e) => e + 1)
         }
@@ -1629,6 +1702,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
           setErrorMsg(null)
           setStatusMsg('Browser wallet disconnected. Your local shielded vault remains unlocked.')
         } else {
+          clearGatewayAuthState()
           setErrorMsg(null)
           setStatusMsg(null)
         }
@@ -1657,12 +1731,14 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
           setWithdrawRecipient((r) => (r === prevAddr ? '' : r))
           if (unlockSourceRef.current === 'local' || unlockSourceRef.current === 'backup') {
             setStatusMsg('Connected wallet account changed. Your local shielded vault remains unlocked.')
+          } else {
+            clearGatewayAuthState()
           }
         }
       }
       setConnected(next)
     })
-  }, [connectedWalletName, discovered, lockWalletVaultState, resetTransientActionState])
+  }, [connectedWalletName, discovered, lockWalletVaultState, resetTransientActionState, clearGatewayAuthState])
 
   const copyText = useCallback(async (label: string, text: string): Promise<boolean> => {
     if (typeof navigator === 'undefined' || !navigator.clipboard) {
@@ -1992,26 +2068,12 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
     const nextOrigin = getUrlOriginSafe(nextEffectiveRelay)
     setRelayDraft(nextEffectiveRelay)
     if (prevOrigin !== nextOrigin) {
-      setGatewayAuthMode('none')
-      setGatewayAuthToken('')
-      setGatewayAuthModeDraft('none')
-      setGatewayAuthTokenDraft('')
-      setGatewayAuthDraftDirty(false)
-      gatewayAuthRef.current = { mode: 'none', token: '', origin: '' }
-      if (typeof window !== 'undefined') {
-        window.sessionStorage.removeItem(GATEWAY_AUTH_MODE_SESSION_KEY)
-        window.sessionStorage.removeItem(GATEWAY_AUTH_TOKEN_SESSION_KEY)
-        window.sessionStorage.removeItem(GATEWAY_AUTH_ORIGIN_SESSION_KEY)
-      }
-      relayInfoCacheRef.current = null
-      pinnedRelayerRef.current = null
-      lastQuotedMaxWithdrawRef.current = null
-      setGatewayAuthEpoch((v) => v + 1)
+      clearGatewayAuthState()
     } else {
-      // Discard any unsaved cross-origin draft credentials when cluster switches within the same origin
+      // Discard any unsaved cross-origin draft credentials and clear cluster-bound Mode 3 holdings proof
       setGatewayAuthModeDraft(gatewayAuthMode)
       setGatewayAuthTokenDraft(gatewayAuthToken)
-      setGatewayAuthDraftDirty(false)
+      clearGatewayAuthState({ holdingsOnly: true })
     }
     setSwapEscrowShard(pickRandomEscrowShard(NUM_ESCROW_SHARDS))
     setSwapOutMint(nextCluster === 'devnet' ? USDC_DEVNET_MINT : USDC_MAINNET_MINT)
@@ -2052,6 +2114,9 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
           setWithdrawRecipient((prev) => (prev === prevAddr ? '' : prev))
         } else {
           setWithdrawRecipient((prev) => (prev === prevAddr ? '' : prev))
+          if (prevAddr !== null && unlockSourceRef.current === null) {
+            clearGatewayAuthState()
+          }
         }
       }
       connectedAddrRef.current = conn.address
@@ -2101,6 +2166,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         setErrorMsg(null)
         setStatusMsg('Browser wallet disconnected. Your local shielded vault remains unlocked.')
       } else {
+        clearGatewayAuthState()
         setErrorMsg(null)
         setStatusMsg(null)
       }
@@ -2134,6 +2200,10 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
       setTokenMeta(INITIAL_TOKEN_META)
       tokenMetaRef.current = INITIAL_TOKEN_META
       const derived = deriveKeysFromSeed(seed)
+      if (keysRef.current && keysRef.current.address !== derived.address) {
+        // Switching to a different shielded vault identity: scrub previous gateway credentials & Mode 3 proof
+        clearGatewayAuthState()
+      }
       if (seedBytesRef.current && seedBytesRef.current !== seed) {
         seedBytesRef.current.fill(0)
       }
@@ -2162,7 +2232,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         ? unlockedVaultEpoch
         : null
     },
-    [syncVault],
+    [syncVault, clearGatewayAuthState],
   )
 
   const handleUnlockWithWalletSignature = async () => {
@@ -4908,7 +4978,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
 
         // Uniform outputMask = 0b111: always emit 3 indistinguishable versioned 106 B memos
         // and CSPRNG-shuffle output positions so recipient/change/pad slots are not fixed.
-        // Mode 1 shielded relayer fee notes remain in slot 2 (`cm2`) for FVK verification.
+        // Shielded cm2 relayer fee notes remain in slot 2 (`cm2`) for FVK verification.
         const mRec = encryptNoteMemo(rec.viewPk, crypto.getRandomValues(new Uint8Array(32)), amount, mintBytes)
         const recOwner = deriveStealthOwner(frFromBeBytesStrict(rec.spendPk), mRec.tweak)
         const recSlot = {
@@ -8513,25 +8583,11 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
         const nextEffectiveRelay = customRelayByCluster[restored.cluster] ?? nextDefaultRelay
         setRelayDraft(nextEffectiveRelay)
         if (getUrlOriginSafe(relayUrl) !== getUrlOriginSafe(nextEffectiveRelay)) {
-          setGatewayAuthMode('none')
-          setGatewayAuthToken('')
-          setGatewayAuthModeDraft('none')
-          setGatewayAuthTokenDraft('')
-          setGatewayAuthDraftDirty(false)
-          gatewayAuthRef.current = { mode: 'none', token: '', origin: '' }
-          if (typeof window !== 'undefined') {
-            window.sessionStorage.removeItem(GATEWAY_AUTH_MODE_SESSION_KEY)
-            window.sessionStorage.removeItem(GATEWAY_AUTH_TOKEN_SESSION_KEY)
-            window.sessionStorage.removeItem(GATEWAY_AUTH_ORIGIN_SESSION_KEY)
-          }
-          relayInfoCacheRef.current = null
-          pinnedRelayerRef.current = null
-          lastQuotedMaxWithdrawRef.current = null
-          setGatewayAuthEpoch((v) => v + 1)
+          clearGatewayAuthState()
         } else {
           setGatewayAuthModeDraft(gatewayAuthMode)
           setGatewayAuthTokenDraft(gatewayAuthToken)
-          setGatewayAuthDraftDirty(false)
+          clearGatewayAuthState({ holdingsOnly: true })
         }
       }
       clusterRef.current = restored.cluster
@@ -8655,13 +8711,16 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
               setMergeFeeApproval(null)
               setGatewayAuthMode('none')
               setGatewayAuthToken('')
+              setGatewayHoldingsProof('')
               setGatewayAuthModeDraft('none')
               setGatewayAuthTokenDraft('')
+              setGatewayHoldingsProofDraft('')
               setGatewayAuthDraftDirty(false)
-              gatewayAuthRef.current = { mode: 'none', token: '', origin: '' }
+              gatewayAuthRef.current = { mode: 'none', token: '', holdingsProof: '', origin: '' }
               if (typeof window !== 'undefined') {
                 window.sessionStorage.removeItem(GATEWAY_AUTH_MODE_SESSION_KEY)
                 window.sessionStorage.removeItem(GATEWAY_AUTH_TOKEN_SESSION_KEY)
+                window.sessionStorage.removeItem(GATEWAY_HOLDINGS_PROOF_SESSION_KEY)
                 window.sessionStorage.removeItem(GATEWAY_AUTH_ORIGIN_SESSION_KEY)
                 if (isDefaultForCluster) {
                   window.localStorage.removeItem(getRelayStorageKey(cluster))
@@ -8758,7 +8817,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                 <span className="lv-step-dot">3</span>
                 <div>
                   <span className="lv-step-title">Prove locally in a Web Worker</span>
-                  <p>Generates 192 B Groth16 proofs off the main UI thread via <code>/wasm/prover-worker.js</code> and submits via your chosen Privacy Relayer or direct self-pay.</p>
+                  <p>Generates 192 B Groth16 proofs off the main UI thread via <code>/wasm/prover-worker.js</code> and submits via your chosen Audren Gateway or direct self-pay. Need to verify someone else&apos;s Mode 3 holdings proof? Use the Verify holdings proof tab above with no wallet needed.</p>
                 </div>
               </li>
             </ul>
@@ -9152,6 +9211,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                         setRelayDraft(relayUrl)
                         setGatewayAuthModeDraft(gatewayAuthMode)
                         setGatewayAuthTokenDraft(gatewayAuthToken)
+                        setGatewayHoldingsProofDraft(gatewayHoldingsProof)
                         setGatewayAuthDraftDirty(false)
                       }
                       setShowRelayConfig((v) => !v)
@@ -9176,6 +9236,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                         if (nextDraftOrigin !== prevDraftOrigin) {
                           setGatewayAuthModeDraft('none')
                           setGatewayAuthTokenDraft('')
+                          setGatewayHoldingsProofDraft('')
                           setGatewayAuthDraftDirty(false)
                         }
                       }}
@@ -9217,6 +9278,18 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                         autoComplete="off"
                       />
                     )}
+                    <input
+                      type="text"
+                      className="lv-input mono"
+                      value={gatewayHoldingsProofDraft}
+                      onChange={(e) => {
+                        setGatewayHoldingsProofDraft(e.target.value)
+                        setGatewayAuthDraftDirty(true)
+                      }}
+                      placeholder="Optional X-Audren-Holdings-Proof header (Mode 3 VIP / gated gateway)"
+                      aria-label="Gateway Mode 3 holdings proof header"
+                      autoComplete="off"
+                    />
                     <button
                       type="button"
                       className="lv-mini-btn"
@@ -9232,8 +9305,14 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                             originChanged && !gatewayAuthDraftDirty ? 'none' : gatewayAuthModeDraft
                           const commitAuthToken =
                             commitAuthMode === 'none' ? '' : gatewayAuthTokenDraft
-                          const commitAuthOrigin =
-                            commitAuthMode !== 'none' && commitAuthToken.trim() ? nextOrigin : ''
+                          const commitHoldingsProof =
+                            originChanged && !gatewayAuthDraftDirty
+                              ? ''
+                              : gatewayHoldingsProofDraft.trim()
+                          const hasAnyCred =
+                            (commitAuthMode !== 'none' && Boolean(commitAuthToken.trim())) ||
+                            Boolean(commitHoldingsProof)
+                          const commitAuthOrigin = hasAnyCred ? nextOrigin : ''
 
                           maxSendSeqRef.current += 1
                           maxWithdrawSeqRef.current += 1
@@ -9250,21 +9329,38 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
 
                           setGatewayAuthMode(commitAuthMode)
                           setGatewayAuthToken(commitAuthToken)
+                          setGatewayHoldingsProof(commitHoldingsProof)
                           setGatewayAuthModeDraft(commitAuthMode)
                           setGatewayAuthTokenDraft(commitAuthToken)
+                          setGatewayHoldingsProofDraft(commitHoldingsProof)
                           setGatewayAuthDraftDirty(false)
                           gatewayAuthRef.current = {
                             mode: commitAuthMode,
                             token: commitAuthToken,
+                            holdingsProof: commitHoldingsProof,
                             origin: commitAuthOrigin,
                           }
-                          if (commitAuthOrigin && commitAuthToken.trim()) {
-                            window.sessionStorage.setItem(GATEWAY_AUTH_MODE_SESSION_KEY, commitAuthMode)
-                            window.sessionStorage.setItem(GATEWAY_AUTH_TOKEN_SESSION_KEY, commitAuthToken)
+                          if (commitAuthOrigin) {
                             window.sessionStorage.setItem(GATEWAY_AUTH_ORIGIN_SESSION_KEY, commitAuthOrigin)
+                            if (commitAuthMode !== 'none' && commitAuthToken.trim()) {
+                              window.sessionStorage.setItem(GATEWAY_AUTH_MODE_SESSION_KEY, commitAuthMode)
+                              window.sessionStorage.setItem(GATEWAY_AUTH_TOKEN_SESSION_KEY, commitAuthToken)
+                            } else {
+                              window.sessionStorage.removeItem(GATEWAY_AUTH_MODE_SESSION_KEY)
+                              window.sessionStorage.removeItem(GATEWAY_AUTH_TOKEN_SESSION_KEY)
+                            }
+                            if (commitHoldingsProof) {
+                              window.sessionStorage.setItem(
+                                GATEWAY_HOLDINGS_PROOF_SESSION_KEY,
+                                commitHoldingsProof,
+                              )
+                            } else {
+                              window.sessionStorage.removeItem(GATEWAY_HOLDINGS_PROOF_SESSION_KEY)
+                            }
                           } else {
                             window.sessionStorage.removeItem(GATEWAY_AUTH_MODE_SESSION_KEY)
                             window.sessionStorage.removeItem(GATEWAY_AUTH_TOKEN_SESSION_KEY)
+                            window.sessionStorage.removeItem(GATEWAY_HOLDINGS_PROOF_SESSION_KEY)
                             window.sessionStorage.removeItem(GATEWAY_AUTH_ORIGIN_SESSION_KEY)
                           }
                           const isDefaultForCluster =
@@ -9313,14 +9409,17 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                           setRelayDraft(activeDefaultRelay)
                           setGatewayAuthMode('none')
                           setGatewayAuthToken('')
+                          setGatewayHoldingsProof('')
                           setGatewayAuthModeDraft('none')
                           setGatewayAuthTokenDraft('')
+                          setGatewayHoldingsProofDraft('')
                           setGatewayAuthDraftDirty(false)
-                          gatewayAuthRef.current = { mode: 'none', token: '', origin: '' }
+                          gatewayAuthRef.current = { mode: 'none', token: '', holdingsProof: '', origin: '' }
                           window.localStorage.removeItem(getRelayStorageKey(cluster))
                           window.localStorage.removeItem(RELAY_STORAGE_KEY)
                           window.sessionStorage.removeItem(GATEWAY_AUTH_MODE_SESSION_KEY)
                           window.sessionStorage.removeItem(GATEWAY_AUTH_TOKEN_SESSION_KEY)
+                          window.sessionStorage.removeItem(GATEWAY_HOLDINGS_PROOF_SESSION_KEY)
                           window.sessionStorage.removeItem(GATEWAY_AUTH_ORIGIN_SESSION_KEY)
                           setGatewayAuthEpoch((v) => v + 1)
                           setPendingGatewayPrompt(null)
@@ -9349,7 +9448,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
                   ['swap', 'Swap', '5 routers', ArrowLeftRight],
                   ['defi', 'DeFi', 'Kamino', Landmark],
                   ['withdraw', 'Withdraw', 'Exit', ArrowUpFromLine],
-                  ['compliance', 'Receipts', 'Audit', FileKey2],
+                  ['compliance', 'Proofs', 'Audit', FileKey2],
                 ] as const
               ).map(([id, title, sub, Icon]) => (
                 <button
@@ -10660,6 +10759,7 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
               {tab === 'compliance' && (
                 <>
                   <Mode3HoldingsPanel
+                    key={`${cluster}-${keys.address}`}
                     cluster={cluster}
                     showProver={true}
                     keys={keys}

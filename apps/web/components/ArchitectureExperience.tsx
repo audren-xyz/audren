@@ -648,7 +648,7 @@ export function ArchitectureExperience() {
               <p>
                 Call the permissionless program directly via its published Codama and Anchor IDLs,
                 or use our optional Rust, TypeScript (+ WASM prover), Swift (iOS), or Kotlin
-                (Android) SDK (72 zero-panic UniFFI exports: 58 fallible + 14 infallible), all four
+                (Android) SDK (74 zero-panic UniFFI exports: 60 fallible + 14 infallible), all four
                 verified byte-for-byte against <code>spec/test-vectors.json</code>.
               </p>
             </div>

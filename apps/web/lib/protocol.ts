@@ -162,7 +162,7 @@ const DEVNET_POOL0_ALT_ENTRIES = [
 
 export const AUDREN = {
   version: '1.5.0',
-  sdkVersion: '1.5.3',
+  sdkVersion: '1.5.5',
   protocolVersion: 1,
   releaseTag: 'v1.5.0',
   // The release actually running on Mainnet (the build verifiedCommit / executableHash / elfSha256 describe).

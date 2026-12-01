@@ -1,11 +1,12 @@
 'use client'
 
-import { useCallback, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Check,
   Copy,
   Loader2,
   RefreshCw,
+  RotateCcw,
   ShieldAlert,
   ShieldCheck,
 } from 'lucide-react'
@@ -24,18 +25,19 @@ import {
   generateBalanceProofChallenge,
   planThresholdBalanceProof,
   toHex,
+  verifyHoldings,
   verifyThresholdBalanceProofCrypto,
-  verifyThresholdBalanceProofOnChain,
   type AudrenKeys,
   type MerklePath4Ary,
   type OwnedNote,
   type ThresholdBalanceProof,
+  type VerifiedBalanceProofSummary,
 } from '@/lib/audren-crypto'
 import { proveJoinsplitInBrowser } from '@/lib/audren-prover'
 import { WELL_KNOWN_TOKENS, shortHash } from '@/lib/protocol'
 
 // Real vk_id = 0 BN254 Groth16 Mode 3 proof from spec/test-vectors.json (1,000,000 lamports = 0.001 SOL).
-// Used solely by the "Load sample proof" offline crypto demo so visitors without a wallet can test
+// Used solely by the "Load offline sample" crypto demo so visitors without a wallet can test
 // pure-JS @noble/curves/bn254 pairing verification and 1-bit tamper rejection directly in the browser.
 const SAMPLE_CANONICAL_PROOF_HEADER =
   'eyJzY2hlbWEiOiJhdWRyZW4tYmFsYW5jZS1wcm9vZi92MSIsInByb2dyYW1JZCI6IkFVRFJCSzZrVmtRb0VHbTNFQjdzd2QzNFNVUHFySFplTkVrQjV2WldWU3YzIiwicG9vbElkIjowLCJ2a0lkIjowLCJtaW50IjoiU28xMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMiIsIm1pblRocmVzaG9sZCI6IjEwMDAwMDAiLCJ2ZXJpZmllckRvbWFpbiI6ImF1ZHJlbi54eXoiLCJjaGFsbGVuZ2VIZXgiOiJjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzIiwiZXhwaXJlc0F0VW5peCI6MjAwMDAwMDAwMCwicHJvb2ZzIjpbeyJzdWJUaHJlc2hvbGQiOiIxMDAwMDAwIiwic3VwZXJSb290SGV4IjoiMDVlMDkzNjZiMWI5NjYxOGRjNjEwNzMzNzdmYzQ0NDUzZmZlMWRhZjRhYTA3MTJkYWZlNjAwMzhhNGQ5NTNlZCIsInJvb3RSaW5nS2luZCI6MSwicm9vdFJpbmdJZHgiOjAsIm51bGxpZmllcnNIZXgiOlsiMmVmNWYzNmZhYmViYmU3YTY3ZGVhMGEwZDhiOWZkM2Y3ZGVmM2QzZDUxNmI3MDlmMzM1ZWExMDA5ODMyZmVkOSIsIjEzZGU4ZGUwOGE2MzJiMjk3YjJjYmNkNzk5MTE5OWZkNzJiM2UyNzliNGEwYTAwZDU5ZGZlZDA0Mjc2YzhhYzIiXSwib3V0Q29tbWl0bWVudHNIZXgiOlsiMGJmYzFhMWJjMDliYmZiZDkxMzIxMjczZmE4NjMyZTMzZDRhNjlmZDFhNmZiYjM5ZTc2OWRkN2RiZDMwODliOSIsIjFhODMyMTM1OGM5MGIwY2QwNGEwNzNjODA5MWRhNGEyY2ZmZGY3ODVlN2YzNThiZTg0NDk0ZDdmMmQxNGY5NDciLCIxOTU2YTkyZmNmZmRhYzNmZmY2MmFlNmZhZGY4Y2FiZGY2Y2MyNDMxZDNkMDA5MDY4NzJlNWQwOTA4MzE0ZDMyIl0sInByb29mSGV4IjoiOWE2M2NlZjZhMDViZGJiYzgzOTc4NDc1NWJiM2RkMDZjNDAxYWI5NmU1MTYwNjM1NWE0NTQxMDA5ZTdmZGY3NzBjMTliMzliYzRmOWU3YTlhODIzYjk2NzUzMjY5Njc3YzVhZWQ1NGVhNjAzZmI3M2RmYjE1YmU3ZDQxOWE1YmYwYzZlZmFjNDY3NzBhNDgxYTY5ZmM5MTg4OTBjOGY1YjllY2M0ZGFjZGIwZjBmYmIxNDY2OTM4YmYwOWNkMTYxMDAyYjFiYWY0N2FjZjE2OTE5NzE5ODAxOGM5N2YxMjJlMGZmYzEwMGQxMzMwYWFhODUwNGQ5NjhmNTM2MTY1YzI1MDFjOTkxZmU3Mzc4NzUwNzY3ZGJmMWY1OTIzNDA0NzJhZDEzMzkyZjU2ODZlOTczNzU4N2MxYjFlZTcwZTkwNDZlZGQ4YzA0M2Q0ZjAxN2ExYzFlNjI0MjM4NWRmZmQ5YWEyNTY3YmM3YWZhMTE0MDYwNzU2YWZhMmY1YjMyIn1dfQ'
@@ -43,6 +45,7 @@ const SAMPLE_CANONICAL_PROOF_HEADER =
 export interface Mode3TokenMeta {
   symbol: string
   decimals: number
+  decimalsKnown?: boolean
 }
 
 export interface Mode3WitnessBatch {
@@ -63,11 +66,17 @@ export interface Mode3HoldingsPanelProps {
   unspentNotes?: readonly OwnedNote[]
   getTokenMeta?: (mintB58: string) => Mode3TokenMeta
   buildWitnesses?: (notes: readonly OwnedNote[]) => Promise<Mode3WitnessBatch>
+  /** Optional proof JSON or compact header preloaded into the verifier. */
+  initialVerifyInput?: string
+  /** Optional jump handler to open the Free Devnet Sandbox for generating a live Devnet proof. */
+  onOpenSandbox?: () => void
 }
 
 function defaultGetTokenMeta(mintB58: string): Mode3TokenMeta {
   if (mintB58 === WSOL_MINT) return { symbol: 'SOL', decimals: 9 }
-  const wk = WELL_KNOWN_TOKENS[mintB58]
+  const wk = Object.prototype.hasOwnProperty.call(WELL_KNOWN_TOKENS, mintB58)
+    ? WELL_KNOWN_TOKENS[mintB58]
+    : undefined
   if (wk) return { symbol: wk.symbol, decimals: wk.decimals }
   return { symbol: shortHash(mintB58, 4, 4), decimals: 6 }
 }
@@ -79,7 +88,12 @@ function formatBaseUnits(amount: bigint, decimals: number): string {
   const scale = 10n ** BigInt(decimals)
   const whole = amount / scale
   const frac = (amount % scale).toString().padStart(decimals, '0').replace(/0+$/, '')
-  return frac ? `${whole.toString()}.${frac.slice(0, Math.min(frac.length, 6))}` : whole.toString()
+  if (!frac) return whole.toString()
+  const truncated = frac.slice(0, Math.min(frac.length, 6))
+  if (whole === 0n && amount > 0n && /^0*$/.test(truncated)) {
+    return `${whole.toString()}.${frac}`
+  }
+  return `${whole.toString()}.${truncated}`
 }
 
 function formatExactBaseUnits(amount: bigint, decimals: number): string {
@@ -136,9 +150,22 @@ export function Mode3HoldingsPanel({
   unspentNotes = EMPTY_NOTES,
   getTokenMeta = defaultGetTokenMeta,
   buildWitnesses,
+  initialVerifyInput = '',
+  onOpenSandbox,
 }: Mode3HoldingsPanelProps) {
   const [verifyCluster, setVerifyCluster] = useState<'mainnet' | 'devnet'>(initialCluster)
   const activeCluster = allowClusterSwitch ? verifyCluster : initialCluster
+
+  useEffect(() => {
+    let active = true
+    void Promise.resolve().then(() => {
+      if (!active) return
+      setVerifyCluster(initialCluster)
+    })
+    return () => {
+      active = false
+    }
+  }, [initialCluster])
 
   // Group unspent notes by mint for the prover asset picker
   const mintGroups = useMemo(() => {
@@ -157,14 +184,12 @@ export function Mode3HoldingsPanel({
     return Array.from(byMint.values()).sort((a, b) => (b.total > a.total ? 1 : -1))
   }, [unspentNotes])
 
-  // Prover state
+  // Prover state (challenge initialized on client mount to avoid SSR hydration mismatch)
   const [selectedMint, setSelectedMint] = useState<string>('')
   const [proofKind, setProofKind] = useState<'ownership' | 'threshold'>('threshold')
   const [thresholdText, setThresholdText] = useState<string>('')
   const [verifierDomain, setVerifierDomain] = useState<string>('audren.xyz')
-  const [challengeHex, setChallengeHex] = useState<string>(() =>
-    toHex(generateBalanceProofChallenge()),
-  )
+  const [challengeHex, setChallengeHex] = useState<string>('')
   const [expirySec, setExpirySec] = useState<number>(900)
   const [hideArity, setHideArity] = useState<boolean>(true)
   const [proving, setProving] = useState<boolean>(false)
@@ -175,22 +200,69 @@ export function Mode3HoldingsPanel({
   const [generatedElapsedMs, setGeneratedElapsedMs] = useState<number | null>(null)
   const [copiedKey, setCopiedKey] = useState<'json' | 'header' | null>(null)
 
+  useEffect(() => {
+    if (!showProver) return
+    let active = true
+    void Promise.resolve().then(() => {
+      if (!active) return
+      setChallengeHex((cur) => cur || toHex(generateBalanceProofChallenge()))
+    })
+    return () => {
+      active = false
+    }
+  }, [showProver])
+
   // Verifier state
-  const [verifyInput, setVerifyInput] = useState<string>('')
+  const [verifyInput, setVerifyInput] = useState<string>(initialVerifyInput)
   const [expectedDomain, setExpectedDomain] = useState<string>('')
   const [expectedChallenge, setExpectedChallenge] = useState<string>('')
   const [expectedMint, setExpectedMint] = useState<string>('')
-  const [expectedThresholdUnits, setExpectedThresholdUnits] = useState<string>('')
+  const [expectedThresholdInput, setExpectedThresholdInput] = useState<string>('')
+  const [thresholdInputMode, setThresholdInputMode] = useState<'token' | 'base'>('token')
+  const [requireExpiry, setRequireExpiry] = useState<boolean>(true)
+  const [isOfflineSampleLoaded, setIsOfflineSampleLoaded] = useState<boolean>(false)
+  const [untamperedBackup, setUntamperedBackup] = useState<string | null>(null)
   const [verifying, setVerifying] = useState<boolean>(false)
   const [verifyVerdict, setVerifyVerdict] = useState<'valid' | 'invalid' | null>(null)
   const [verifyDetail, setVerifyDetail] = useState<string | null>(null)
+  const [verifiedClaim, setVerifiedClaim] = useState<{
+    summary: VerifiedBalanceProofSummary
+    verifierDomain: string
+    challengeHex: string
+  } | null>(null)
   const verifySeqRef = useRef(0)
+
+  useEffect(() => {
+    if (!initialVerifyInput) return
+    let active = true
+    void Promise.resolve().then(() => {
+      if (!active) return
+      verifySeqRef.current += 1
+      setVerifying(false)
+      setVerifyInput(initialVerifyInput)
+      setIsOfflineSampleLoaded(false)
+      setUntamperedBackup(null)
+      setVerifyVerdict(null)
+      setVerifyDetail(null)
+      setVerifiedClaim(null)
+    })
+    return () => {
+      active = false
+    }
+  }, [initialVerifyInput])
 
   const activeGroup = useMemo(() => {
     return mintGroups.find((g) => g.mint === selectedMint) ?? mintGroups[0] ?? null
   }, [mintGroups, selectedMint])
 
   const activeMeta = activeGroup ? getTokenMeta(activeGroup.mint) : null
+
+  const maxProvableUnits = activeGroup
+    ? [...activeGroup.notes]
+        .sort((a, b) => (b.amount > a.amount ? 1 : b.amount < a.amount ? -1 : 0))
+        .slice(0, 16)
+        .reduce((acc, n) => acc + n.amount, 0n)
+    : 0n
 
   const plannedThresholdUnits =
     !activeGroup || !activeMeta
@@ -208,6 +280,52 @@ export function Mode3HoldingsPanel({
           plannedThresholdUnits,
         )
       : null
+
+  const proverDisabledReason = useMemo(() => {
+    if (!activeGroup || !activeMeta) return null
+    if (proofKind === 'threshold' && activeMeta.decimalsKnown === false) {
+      return `Token decimals for ${activeMeta.symbol} are not resolved yet. Resolve metadata on the balance card or switch to Hidden asset (>= 1).`
+    }
+    if (proofKind === 'threshold' && !thresholdText.trim()) {
+      return `Enter a minimum ${activeMeta.symbol} threshold or pick a preset above.`
+    }
+    if (proofKind === 'threshold' && !plannedThresholdUnits) {
+      return `Enter a positive amount within ${activeMeta.decimals} decimal places.`
+    }
+    if (!livePlan) {
+      return `Threshold exceeds max provable ${formatBaseUnits(maxProvableUnits, activeMeta.decimals)} ${activeMeta.symbol} (top 16 unspent notes).`
+    }
+    if (!verifierDomain.trim()) {
+      return 'Enter a verifier domain (for example: audren.xyz).'
+    }
+    const cleanChal = challengeHex.trim().replace(/^0x/i, '')
+    if (!/^[0-9a-fA-F]{64}$/.test(cleanChal)) {
+      return 'Challenge must be 64 hex characters (32 bytes).'
+    }
+    return null
+  }, [
+    activeGroup,
+    activeMeta,
+    proofKind,
+    thresholdText,
+    plannedThresholdUnits,
+    livePlan,
+    maxProvableUnits,
+    verifierDomain,
+    challengeHex,
+  ])
+
+  const verifierPreviewMint = useMemo(() => {
+    if (expectedMint.trim()) return expectedMint.trim()
+    try {
+      const parsedMint = verifyInput.trim() ? parseProofInput(verifyInput).mint : ''
+      return typeof parsedMint === 'string' && parsedMint.trim() ? parsedMint.trim() : WSOL_MINT
+    } catch {
+      return WSOL_MINT
+    }
+  }, [expectedMint, verifyInput])
+
+  const verifierPreviewMeta = getTokenMeta(verifierPreviewMint)
 
   const copyText = useCallback((value: string, tag: 'json' | 'header') => {
     if (!value) return
@@ -236,7 +354,7 @@ export function Mode3HoldingsPanel({
     }
     if (!livePlan) {
       setProveError(
-        `Insufficient unspent ${activeMeta.symbol} notes (max ${formatBaseUnits(activeGroup.total, activeMeta.decimals)} ${activeMeta.symbol} across up to 16 notes).`,
+        `Insufficient unspent ${activeMeta.symbol} notes (max ${formatBaseUnits(maxProvableUnits, activeMeta.decimals)} ${activeMeta.symbol} across top 16 notes).`,
       )
       return
     }
@@ -301,96 +419,133 @@ export function Mode3HoldingsPanel({
     }
   }
 
-  const handleLoadGeneratedIntoVerifier = () => {
-    if (!generatedProofJson) return
-    try {
-      const parsed = parseProofInput(generatedProofJson)
-      verifySeqRef.current += 1
-      setVerifying(false)
-      setVerifyInput(generatedProofJson)
-      setExpectedDomain(parsed.verifierDomain)
-      setExpectedChallenge(parsed.challengeHex)
-      setExpectedMint(parsed.mint)
-      setExpectedThresholdUnits(parsed.minThreshold)
+  const runVerification = useCallback(
+    async (
+      mode: 'live' | 'offline',
+      overrides?: {
+        rawInput?: string
+        domain?: string
+        challenge?: string
+        mint?: string
+        thresholdStr?: string
+        thresholdMode?: 'token' | 'base'
+        requireExp?: boolean
+      },
+    ) => {
+      const mySeq = ++verifySeqRef.current
+      setVerifying(true)
       setVerifyVerdict(null)
       setVerifyDetail(null)
-    } catch {
-      // ignore if generated JSON somehow unparseable
-    }
-  }
+      setVerifiedClaim(null)
+      const t0 = nowMs()
+      try {
+        const raw = overrides?.rawInput ?? verifyInput
+        const proof = parseProofInput(raw)
+        const rawDom = overrides?.domain ?? expectedDomain
+        const rawChal = overrides?.challenge ?? expectedChallenge
+        const rawMint = overrides?.mint ?? expectedMint
+        const rawThr = overrides?.thresholdStr ?? expectedThresholdInput
+        const thrMode = overrides?.thresholdMode ?? thresholdInputMode
+        const reqExp = overrides?.requireExp ?? requireExpiry
 
-  const handleLoadSampleProof = () => {
-    verifySeqRef.current += 1
-    setVerifying(false)
-    const sample = decodeBalanceProofHeader(SAMPLE_CANONICAL_PROOF_HEADER)
-    setVerifyInput(JSON.stringify(sample, null, 2))
-    setExpectedDomain(sample.verifierDomain)
-    setExpectedChallenge(sample.challengeHex)
-    setExpectedMint(sample.mint)
-    setExpectedThresholdUnits(sample.minThreshold)
-    setVerifyVerdict(null)
-    setVerifyDetail(null)
-  }
+        const expDomain = rawDom.trim() || proof.verifierDomain
+        const expChallenge = (rawChal.trim() || proof.challengeHex).replace(/^0x/i, '')
+        const expMint = rawMint.trim() || proof.mint
+        const meta = getTokenMeta(expMint)
 
-  const handleTamperOneBit = () => {
-    if (!verifyInput.trim()) return
-    try {
-      const parsed = parseProofInput(verifyInput)
-      if (!parsed.proofs?.[0]?.proofHex) return
-      const hex = parsed.proofs[0].proofHex
-      const flippedChar = hex[0] === '0' ? '1' : '0'
-      const mutated: ThresholdBalanceProof = {
-        ...parsed,
-        proofs: parsed.proofs.map((p, idx) =>
-          idx === 0 ? { ...p, proofHex: flippedChar + hex.slice(1) } : p,
-        ),
-      }
-      verifySeqRef.current += 1
-      setVerifying(false)
-      setVerifyInput(JSON.stringify(mutated, null, 2))
-      setVerifyVerdict(null)
-      setVerifyDetail(null)
-    } catch {
-      // ignore malformed paste
-    }
-  }
+        let expThresholdBase: string
+        if (!rawThr.trim()) {
+          expThresholdBase = proof.minThreshold
+        } else if (thrMode === 'base') {
+          if (!/^\d+$/.test(rawThr.trim())) {
+            throw new Error('Expected minimum threshold must be a positive decimal integer in base units')
+          }
+          expThresholdBase = rawThr.trim()
+        } else {
+          const parsedUnits = parseHumanToBaseUnits(rawThr, meta.decimals)
+          if (!parsedUnits) {
+            throw new Error(
+              `Expected minimum ${meta.symbol} must be a positive number within ${meta.decimals} decimals`,
+            )
+          }
+          expThresholdBase = parsedUnits.toString()
+        }
 
-  const runVerification = async (mode: 'live' | 'offline') => {
-    const mySeq = ++verifySeqRef.current
-    setVerifying(true)
-    setVerifyVerdict(null)
-    setVerifyDetail(null)
-    const t0 = nowMs()
-    try {
-      const proof = parseProofInput(verifyInput)
-      const expDomain = expectedDomain.trim() || proof.verifierDomain
-      const expChallenge = (expectedChallenge.trim() || proof.challengeHex).replace(/^0x/i, '')
-      const expMint = expectedMint.trim() || proof.mint
-      const expThresholdStr = expectedThresholdUnits.trim() || proof.minThreshold
-      if (typeof expThresholdStr !== 'string' || !/^\d+$/.test(expThresholdStr)) {
-        throw new Error('Expected minimum threshold must be a positive decimal integer in base units')
-      }
-      const inspectedDirectly =
-        !expectedDomain.trim() ||
-        !expectedChallenge.trim() ||
-        !expectedMint.trim() ||
-        !expectedThresholdUnits.trim()
+        const inspectedDirectly =
+          !rawDom.trim() || !rawChal.trim() || !rawMint.trim() || !rawThr.trim()
 
-      const expectation = {
-        programId: AUDREN_PROGRAM_ID,
-        poolId: 0,
-        mint: expMint,
-        minThreshold: expThresholdStr,
-        verifierDomain: expDomain,
-        challenge: expChallenge,
-        nowUnix: nowUnixSec(),
-        requireExpiry: false,
-      }
+        const expectation = {
+          programId: AUDREN_PROGRAM_ID,
+          poolId: 0,
+          mint: expMint,
+          minThreshold: expThresholdBase,
+          verifierDomain: expDomain,
+          challenge: expChallenge,
+          nowUnix: nowUnixSec(),
+          requireExpiry: reqExp,
+        }
 
-      const meta = getTokenMeta(expMint)
+        if (mode === 'offline') {
+          const summary = verifyThresholdBalanceProofCrypto(proof, expectation)
+          if (verifySeqRef.current !== mySeq) return
+          const elapsed = Math.round(nowMs() - t0)
+          const thresholdDisp =
+            summary.provenThreshold === 1n
+              ? `hidden ${meta.symbol} ownership (>= 1 base unit)`
+              : `>= ${formatBaseUnits(summary.provenThreshold, meta.decimals)} ${meta.symbol}`
+          const noExpiryNote =
+            summary.expiresAtUnix === 0n ? ' · no expiry set (expiresAtUnix = 0)' : ''
+          setVerifyVerdict('valid')
+          setVerifiedClaim({ summary, verifierDomain: expDomain, challengeHex: expChallenge })
+          setVerifyDetail(
+            `Groth16 pairing valid (${elapsed} ms, offline crypto only · live Solana root and unspentness not queried) · ${thresholdDisp} · ${summary.subProofCount} sub-proof${summary.subProofCount === 1 ? '' : 's'} · ${summary.uniqueNullifiers.length} nullifiers${noExpiryNote}${inspectedDirectly ? ' · confirm domain, challenge, mint, and threshold match your own expectation' : ''}`,
+          )
+          return
+        }
 
-      if (mode === 'offline') {
-        const summary = verifyThresholdBalanceProofCrypto(proof, expectation)
+        const summary = await verifyHoldings(proof, expectation, {
+          commitment: 'confirmed',
+          fetchMultipleAccountsWithOwner: async (addresses, commitment) => {
+            const res = await fetch('/api/rpc/accounts', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                cluster: activeCluster,
+                addresses,
+                commitment,
+              }),
+            })
+            const json = (await res.json().catch(() => ({}))) as {
+              accounts?: Array<string | null>
+              owners?: Array<string | null>
+              error?: string
+            }
+            if (
+              !res.ok ||
+              !Array.isArray(json.accounts) ||
+              !Array.isArray(json.owners) ||
+              json.owners.length !== json.accounts.length
+            ) {
+              throw new Error(json.error ?? `RPC accounts proxy failed (HTTP ${res.status})`)
+            }
+            return json.accounts.map((rawB64, idx) => {
+              const owner = json.owners![idx]
+              const hasData = rawB64 !== null && rawB64 !== undefined
+              const hasOwner = typeof owner === 'string' && owner.length > 0
+              if (!hasData && (owner === null || owner === undefined)) {
+                return null
+              }
+              if (!hasData || !hasOwner || typeof rawB64 !== 'string') {
+                throw new Error('RPC accounts proxy returned malformed account entry')
+              }
+              return {
+                owner,
+                data: rawB64 === '' ? new Uint8Array(0) : fromBase64(rawB64),
+              }
+            })
+          },
+        })
+
         if (verifySeqRef.current !== mySeq) return
         const elapsed = Math.round(nowMs() - t0)
         const thresholdDisp =
@@ -400,65 +555,127 @@ export function Mode3HoldingsPanel({
         const noExpiryNote =
           summary.expiresAtUnix === 0n ? ' · no expiry set (expiresAtUnix = 0)' : ''
         setVerifyVerdict('valid')
+        setVerifiedClaim({ summary, verifierDomain: expDomain, challengeHex: expChallenge })
         setVerifyDetail(
-          `Groth16 pairing valid (${elapsed} ms, offline crypto only · live Solana root and unspentness not queried) · ${thresholdDisp} · ${summary.subProofCount} sub-proof${summary.subProofCount === 1 ? '' : 's'} · ${summary.uniqueNullifiers.length} nullifiers${noExpiryNote}${inspectedDirectly ? ' · verify domain, challenge, mint, and threshold against your own expected values' : ''}`,
+          `Live unspent on ${activeCluster} (${elapsed} ms, pure-JS BN254 pairing + 1 RPC batch) · ${thresholdDisp} · ${summary.subProofCount} sub-proof${summary.subProofCount === 1 ? '' : 's'} · ${summary.uniqueNullifiers.length} unspent nullifiers · GlobalRootHistory verified${noExpiryNote}${inspectedDirectly ? ' · confirm domain, challenge, mint, and threshold match your own expectation' : ''}`,
         )
-        return
+      } catch (err) {
+        if (verifySeqRef.current !== mySeq) return
+        setVerifyVerdict('invalid')
+        setVerifiedClaim(null)
+        setVerifyDetail(err instanceof Error ? err.message : 'Mode 3 proof verification failed')
+      } finally {
+        if (verifySeqRef.current === mySeq) {
+          setVerifying(false)
+        }
       }
+    },
+    [
+      verifyInput,
+      expectedDomain,
+      expectedChallenge,
+      expectedMint,
+      expectedThresholdInput,
+      thresholdInputMode,
+      requireExpiry,
+      getTokenMeta,
+      activeCluster,
+    ],
+  )
 
-      const summary = await verifyThresholdBalanceProofOnChain(proof, expectation, {
-        commitment: 'confirmed',
-        fetchMultipleAccounts: async (addresses, commitment) => {
-          const res = await fetch('/api/rpc/accounts', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({
-              cluster: activeCluster,
-              addresses,
-              commitment,
-            }),
-          })
-          const json = (await res.json().catch(() => ({}))) as {
-            accounts?: Array<string | null>
-            owners?: Array<string | null>
-            error?: string
-          }
-          if (!res.ok || !Array.isArray(json.accounts)) {
-            throw new Error(json.error ?? `RPC accounts proxy failed (HTTP ${res.status})`)
-          }
-          return json.accounts.map((rawB64, idx) => {
-            const owner = json.owners?.[idx] ?? null
-            // On Solana, spent NullifierPDAs have space = 0 (rawB64 === "") and owner === AUDREN_PROGRAM_ID,
-            // while 1-lamport SystemProgram dust has owner === SystemProgram (filtered to null).
-            if (rawB64 === null || rawB64 === undefined || owner !== AUDREN_PROGRAM_ID) {
-              return null
-            }
-            return rawB64 === '' ? new Uint8Array(0) : fromBase64(rawB64)
-          })
-        },
-      })
-
-      if (verifySeqRef.current !== mySeq) return
-      const elapsed = Math.round(nowMs() - t0)
-      const thresholdDisp =
-        summary.provenThreshold === 1n
-          ? `hidden ${meta.symbol} ownership (>= 1 base unit)`
-          : `>= ${formatBaseUnits(summary.provenThreshold, meta.decimals)} ${meta.symbol}`
-      const noExpiryNote =
-        summary.expiresAtUnix === 0n ? ' · no expiry set (expiresAtUnix = 0)' : ''
-      setVerifyVerdict('valid')
-      setVerifyDetail(
-        `Live unspent on ${activeCluster} (${elapsed} ms, pure-JS BN254 pairing + 1 RPC batch) · ${thresholdDisp} · ${summary.subProofCount} sub-proof${summary.subProofCount === 1 ? '' : 's'} · ${summary.uniqueNullifiers.length} unspent nullifiers · GlobalRootHistory verified${noExpiryNote}${inspectedDirectly ? ' · confirm domain, challenge, mint, and threshold match your own expectation' : ''}`,
-      )
-    } catch (err) {
-      if (verifySeqRef.current !== mySeq) return
-      setVerifyVerdict('invalid')
-      setVerifyDetail(err instanceof Error ? err.message : 'Mode 3 proof verification failed')
-    } finally {
-      if (verifySeqRef.current === mySeq) {
-        setVerifying(false)
+  const handleLoadGeneratedIntoVerifier = (autoVerifyLive: boolean) => {
+    if (!generatedProofJson) return
+    try {
+      const parsed = parseProofInput(generatedProofJson)
+      const meta = getTokenMeta(parsed.mint)
+      const thresholdFormatted =
+        thresholdInputMode === 'base'
+          ? parsed.minThreshold
+          : formatExactBaseUnits(BigInt(parsed.minThreshold), meta.decimals)
+      const reqExp = Number(parsed.expiresAtUnix) > 0
+      verifySeqRef.current += 1
+      setVerifying(false)
+      setVerifyInput(generatedProofJson)
+      setExpectedDomain(parsed.verifierDomain)
+      setExpectedChallenge(parsed.challengeHex)
+      setExpectedMint(parsed.mint)
+      setExpectedThresholdInput(thresholdFormatted)
+      setRequireExpiry(reqExp)
+      setIsOfflineSampleLoaded(false)
+      setUntamperedBackup(null)
+      setVerifyVerdict(null)
+      setVerifyDetail(null)
+      setVerifiedClaim(null)
+      if (autoVerifyLive) {
+        void runVerification('live', {
+          rawInput: generatedProofJson,
+          domain: parsed.verifierDomain,
+          challenge: parsed.challengeHex,
+          mint: parsed.mint,
+          thresholdStr: thresholdFormatted,
+          thresholdMode: thresholdInputMode,
+          requireExp: reqExp,
+        })
       }
+    } catch {
+      // ignore if generated JSON somehow unparseable
     }
+  }
+
+  const handleLoadSampleProof = () => {
+    verifySeqRef.current += 1
+    setVerifying(false)
+    const sample = decodeBalanceProofHeader(SAMPLE_CANONICAL_PROOF_HEADER)
+    const meta = getTokenMeta(sample.mint)
+    const formatted =
+      thresholdInputMode === 'base'
+        ? sample.minThreshold
+        : formatExactBaseUnits(BigInt(sample.minThreshold), meta.decimals)
+    setVerifyInput(JSON.stringify(sample, null, 2))
+    setExpectedDomain(sample.verifierDomain)
+    setExpectedChallenge(sample.challengeHex)
+    setExpectedMint(sample.mint)
+    setExpectedThresholdInput(formatted)
+    setRequireExpiry(true)
+    setIsOfflineSampleLoaded(true)
+    setUntamperedBackup(null)
+    setVerifyVerdict(null)
+    setVerifyDetail(null)
+    setVerifiedClaim(null)
+  }
+
+  const handleTamperOneBit = () => {
+    if (!verifyInput.trim()) return
+    try {
+      const parsed = parseProofInput(verifyInput)
+      if (!parsed.proofs?.[0]?.proofHex) return
+      const backup = untamperedBackup ?? verifyInput
+      const hex = parsed.proofs[0].proofHex
+      const flippedChar = hex[0] === '0' ? '1' : '0'
+      const mutated: ThresholdBalanceProof = {
+        ...parsed,
+        proofs: parsed.proofs.map((p, idx) =>
+          idx === 0 ? { ...p, proofHex: flippedChar + hex.slice(1) } : p,
+        ),
+      }
+      const mutatedStr = JSON.stringify(mutated, null, 2)
+      setUntamperedBackup(backup)
+      setVerifyInput(mutatedStr)
+      void runVerification('offline', { rawInput: mutatedStr })
+    } catch {
+      // ignore malformed paste
+    }
+  }
+
+  const handleRestoreUntampered = () => {
+    if (!untamperedBackup) return
+    verifySeqRef.current += 1
+    setVerifying(false)
+    setVerifyInput(untamperedBackup)
+    setUntamperedBackup(null)
+    setVerifyVerdict(null)
+    setVerifyDetail(null)
+    setVerifiedClaim(null)
   }
 
   return (
@@ -544,7 +761,7 @@ export function Mode3HoldingsPanel({
                       type="button"
                       className="lv-mini-btn"
                       onClick={() => {
-                        const units = (activeGroup.total * BigInt(pct)) / 100n
+                        const units = (maxProvableUnits * BigInt(pct)) / 100n
                         setThresholdText(
                           formatExactBaseUnits(units > 0n ? units : 1n, activeMeta.decimals),
                         )
@@ -616,28 +833,23 @@ export function Mode3HoldingsPanel({
                 <span>Hide 1-note vs 2-note count (padded 2-nullifier mode)</span>
               </label>
 
-              {plannedThresholdUnits && (
+              {plannedThresholdUnits && livePlan ? (
                 <div className="mono" style={{ fontSize: '12px', color: 'var(--ink-2)' }}>
-                  {livePlan ? (
-                    <>
-                      Plan ready: {livePlan.chunks.reduce((a, c) => a + c.notes.length, 0)} note
-                      {livePlan.chunks.reduce((a, c) => a + c.notes.length, 0) === 1 ? '' : 's'} across{' '}
-                      {livePlan.chunks.length} disjoint sub-proof{livePlan.chunks.length === 1 ? '' : 's'} · exact balance stays hidden
-                    </>
-                  ) : (
-                    <>
-                      Threshold exceeds available unspent {activeMeta.symbol} (max{' '}
-                      {formatBaseUnits(activeGroup.total, activeMeta.decimals)} {activeMeta.symbol})
-                    </>
-                  )}
+                  Plan ready: {livePlan.chunks.reduce((a, c) => a + c.notes.length, 0)} note
+                  {livePlan.chunks.reduce((a, c) => a + c.notes.length, 0) === 1 ? '' : 's'} across{' '}
+                  {livePlan.chunks.length} disjoint sub-proof{livePlan.chunks.length === 1 ? '' : 's'} · exact balance stays hidden
                 </div>
-              )}
+              ) : proverDisabledReason ? (
+                <div className="mono" style={{ fontSize: '12px', color: 'var(--ink-2)' }}>
+                  {proverDisabledReason}
+                </div>
+              ) : null}
 
               <div className="lv-receipt-actions">
                 <button
                   type="button"
                   className="lv-mini-btn"
-                  disabled={proving || !livePlan}
+                  disabled={proving || Boolean(proverDisabledReason)}
                   onClick={() => void handleGenerateProof()}
                 >
                   {proving ? <Loader2 size={13} className="spin" /> : <ShieldCheck size={13} />}
@@ -645,6 +857,13 @@ export function Mode3HoldingsPanel({
                 </button>
                 {generatedProofJson && (
                   <>
+                    <button
+                      type="button"
+                      className="lv-mini-btn"
+                      onClick={() => handleLoadGeneratedIntoVerifier(true)}
+                    >
+                      <ShieldCheck size={12} /> Verify live now ({activeCluster})
+                    </button>
                     <button
                       type="button"
                       className="lv-mini-btn"
@@ -666,7 +885,7 @@ export function Mode3HoldingsPanel({
                     <button
                       type="button"
                       className="lv-mini-btn"
-                      onClick={handleLoadGeneratedIntoVerifier}
+                      onClick={() => handleLoadGeneratedIntoVerifier(false)}
                     >
                       Load into verifier
                     </button>
@@ -738,7 +957,7 @@ export function Mode3HoldingsPanel({
               </>
             )}
             <button type="button" className="lv-mini-btn" onClick={handleLoadSampleProof}>
-              Load sample proof
+              Load offline sample
             </button>
           </div>
         </div>
@@ -746,6 +965,21 @@ export function Mode3HoldingsPanel({
           Paste either an <code>audren-balance-proof/v1</code> JSON payload or a compact{' '}
           <code>{BALANCE_PROOF_HTTP_HEADER}</code> base64url header. Verifies BN254 Groth16 pairings in pure JavaScript (<code>@noble/curves/bn254</code>, ~30 ms, no 3.93 MB proving key) and queries <code>GlobalRootHistory</code> plus all <code>NullifierPDA</code>s in one batched Solana RPC call.
         </p>
+
+        {isOfflineSampleLoaded && (
+          <div className="lv-notice-bar" role="status" style={{ marginBottom: '10px' }}>
+            <span style={{ flex: 1, fontSize: '13px' }}>
+              Offline canonical test vector loaded (0.001 SOL, synthetic Merkle root from{' '}
+              <code>spec/test-vectors.json</code>). Click Verify crypto (offline) or Test 1-bit tamper to inspect pairing checks
+              {onOpenSandbox ? ', or generate a live on-chain Devnet proof in Free Devnet Sandbox.' : '.'}
+            </span>
+            {onOpenSandbox && (
+              <button type="button" className="lv-mini-btn" onClick={onOpenSandbox}>
+                Try live Devnet sandbox
+              </button>
+            )}
+          </div>
+        )}
 
         <textarea
           className="lv-input mono"
@@ -755,8 +989,17 @@ export function Mode3HoldingsPanel({
             verifySeqRef.current += 1
             setVerifying(false)
             setVerifyInput(e.target.value)
+            if (isOfflineSampleLoaded) {
+              setExpectedDomain('')
+              setExpectedChallenge('')
+              setExpectedMint('')
+              setExpectedThresholdInput('')
+            }
+            setIsOfflineSampleLoaded(false)
+            setUntamperedBackup(null)
             setVerifyVerdict(null)
             setVerifyDetail(null)
+            setVerifiedClaim(null)
           }}
           placeholder="Paste audren-balance-proof/v1 JSON or X-Audren-Holdings-Proof base64url header…"
           aria-label="Mode 3 holdings proof input"
@@ -797,11 +1040,81 @@ export function Mode3HoldingsPanel({
           <input
             type="text"
             className="lv-input mono"
-            value={expectedThresholdUnits}
-            onChange={(e) => setExpectedThresholdUnits(e.target.value)}
-            placeholder="Expected min base units (optional)"
-            aria-label="Expected minimum threshold in base units"
+            value={expectedThresholdInput}
+            onChange={(e) => setExpectedThresholdInput(e.target.value)}
+            placeholder={
+              thresholdInputMode === 'base'
+                ? 'Expected min base units (optional)'
+                : `Expected min ${verifierPreviewMeta.symbol} (e.g. 0.001)`
+            }
+            aria-label={
+              thresholdInputMode === 'base'
+                ? 'Expected minimum threshold in base units'
+                : `Expected minimum threshold in ${verifierPreviewMeta.symbol}`
+            }
           />
+        </div>
+
+        <div
+          style={{
+            display: 'flex',
+            gap: '12px',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            marginTop: '8px',
+          }}
+        >
+          <div className="lv-priority-btns">
+            <button
+              type="button"
+              className={`lv-mini-btn ${thresholdInputMode === 'token' ? 'is-active' : ''}`}
+              onClick={() => {
+                if (thresholdInputMode === 'token') return
+                if (/^\d+$/.test(expectedThresholdInput.trim())) {
+                  setExpectedThresholdInput(
+                    formatExactBaseUnits(BigInt(expectedThresholdInput.trim()), verifierPreviewMeta.decimals),
+                  )
+                }
+                setThresholdInputMode('token')
+              }}
+            >
+              {verifierPreviewMeta.symbol} units
+            </button>
+            <button
+              type="button"
+              className={`lv-mini-btn ${thresholdInputMode === 'base' ? 'is-active' : ''}`}
+              onClick={() => {
+                if (thresholdInputMode === 'base') return
+                const parsedUnits = parseHumanToBaseUnits(
+                  expectedThresholdInput,
+                  verifierPreviewMeta.decimals,
+                )
+                if (parsedUnits) {
+                  setExpectedThresholdInput(parsedUnits.toString())
+                }
+                setThresholdInputMode('base')
+              }}
+            >
+              Base units
+            </button>
+          </div>
+          <label
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '6px',
+              fontSize: '13px',
+              color: 'var(--ink-2)',
+              cursor: 'pointer',
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={requireExpiry}
+              onChange={(e) => setRequireExpiry(e.target.checked)}
+            />
+            <span>Require non-zero expiry</span>
+          </label>
         </div>
 
         <div className="lv-receipt-actions" style={{ marginTop: '10px' }}>
@@ -830,15 +1143,64 @@ export function Mode3HoldingsPanel({
           >
             <ShieldAlert size={13} /> Test 1-bit tamper
           </button>
+          {untamperedBackup && (
+            <button
+              type="button"
+              className="lv-mini-btn"
+              disabled={verifying}
+              onClick={handleRestoreUntampered}
+            >
+              <RotateCcw size={13} /> Restore untampered
+            </button>
+          )}
         </div>
 
         {verifyVerdict && (
-          <div style={{ marginTop: '8px' }}>
+          <div style={{ marginTop: '8px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
             <span className={`lv-receipt-verdict ${verifyVerdict === 'valid' ? 'is-valid' : 'is-forged'}`}>
               {verifyVerdict === 'valid'
                 ? `Valid · ${verifyDetail ?? 'Proof verified'}`
                 : `Invalid · ${verifyDetail ?? 'Verification failed'}`}
             </span>
+            {verifyVerdict === 'valid' && verifiedClaim && (
+              <div className="lv-balance-list">
+                <div className="lv-balance-row">
+                  <div>
+                    <span className="lv-row-title">Verified claims</span>
+                    <span className="mono">
+                      Domain: {verifiedClaim.verifierDomain} · Challenge:{' '}
+                      {shortHash(verifiedClaim.challengeHex, 10, 8)}
+                    </span>
+                  </div>
+                  <span className="mono">
+                    {verifiedClaim.summary.provenThreshold === 1n
+                      ? `>= 1 unit (${getTokenMeta(verifiedClaim.summary.mint).symbol})`
+                      : `>= ${formatBaseUnits(verifiedClaim.summary.provenThreshold, getTokenMeta(verifiedClaim.summary.mint).decimals)} ${getTokenMeta(verifiedClaim.summary.mint).symbol}`}
+                  </span>
+                </div>
+                <div className="lv-balance-row">
+                  <div>
+                    <span className="lv-row-title">Binding &amp; expiry</span>
+                    <span className="mono">
+                      Mint: {shortHash(verifiedClaim.summary.mint, 8, 6)} ·{' '}
+                      {verifiedClaim.summary.subProofCount} sub-proof
+                      {verifiedClaim.summary.subProofCount === 1 ? '' : 's'} ·{' '}
+                      {verifiedClaim.summary.uniqueNullifiers.length} nullifiers
+                    </span>
+                  </div>
+                  <span className="mono">
+                    {verifiedClaim.summary.expiresAtUnix > 0n
+                      ? (() => {
+                          const d = new Date(Number(verifiedClaim.summary.expiresAtUnix) * 1000)
+                          return Number.isFinite(d.getTime())
+                            ? `Exp ${d.toISOString().replace('.000Z', 'Z')}`
+                            : `Exp unix ${verifiedClaim.summary.expiresAtUnix.toString()}`
+                        })()
+                      : 'No expiry (0)'}
+                  </span>
+                </div>
+              </div>
+            )}
           </div>
         )}
 

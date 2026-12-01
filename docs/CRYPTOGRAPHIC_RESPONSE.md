@@ -159,7 +159,7 @@ Secret names differ by deployment:
 
 Safe rotation sequence (respects `REFILL_LOCK_TTL_MS = 120_000` / 120s in `refill_locks` and in-flight `ctx_hash`-bound transactions):
 1. Generate a fresh Ed25519 hot fee-payer keypair (`NEW`) funded with `0.15–0.25 SOL`; set `FEE_OWNER_PUBKEY` to a separate cold/hardware address so accumulated fee revenue never sits on the hot Worker key.
-2. Upload **`["<NEW_B64>","<OLD_B64>"]`** so in-flight transactions referencing `OLD` still settle cleanly. On standalone `audren-gateway/v1`, `/v1/info` and `/v1/fee-quote` deterministically advertise `NEW` (index `0`, once funded `>= 0.02 SOL`); on legacy `apps/relay/`, quotes select uniformly at random across the pool until Step 3 removes `OLD`. Wait **60 seconds**.
+2. Upload **`["<NEW_B64>","<OLD_B64>"]`** so in-flight transactions referencing `OLD` still settle cleanly. On standalone `audren-gateway/v1`, `/v1/info` and `/v1/fee-quote` deterministically advertise `NEW` (index `0`, once funded `>= 0.02 SOL`); on the bundled multi-cluster `apps/relay/`, quotes select uniformly at random across the pool until Step 3 removes `OLD`. Wait **60 seconds**.
 3. Upload **`["<NEW_B64>"]`** (removes `OLD` from active signing).
 4. Wait **120 seconds** so any active `refill_locks` lease expires cleanly (zero concurrent swap contention on `OLD`'s token ATAs).
 5. Sweep remaining SOL and fee token ATAs off `OLD` to cold storage and retire `OLD`.

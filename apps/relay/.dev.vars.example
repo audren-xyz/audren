@@ -19,7 +19,7 @@ DEVNET_RELAYER_SECRET_B64=""
 # MAINNET_RELAYER_SECRETS_JSON='["<base64-seed-1>","<base64-seed-2>"]'
 # DEVNET_RELAYER_SECRETS_JSON='["<base64-seed-1>"]'
 
-# --- Optional: Mode 1 read-only FullViewingKey for shielded cm2 private transfer fees ---
+# --- Optional: read-only Mode 2 FullViewingKey for shielded cm2 private transfer fees ---
 # MAINNET_RELAYER_FVK_JSON='{"spendPkHex":"<64-hex>","nkHex":"<64-hex>","viewSkHex":"<64-hex>","viewPkHex":"<64-hex>"}'
 # DEVNET_RELAYER_FVK_JSON='{"spendPkHex":"<64-hex>","nkHex":"<64-hex>","viewSkHex":"<64-hex>","viewPkHex":"<64-hex>"}'
 

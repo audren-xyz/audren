@@ -750,5 +750,80 @@ class ConformanceTest {
                 hexToBytes(bpG16.getString("public_input_hash_hex"))
             )
         )
+
+        // Native 1-call Mode 3 proving from CompactWalletStore + stateless Gateway challenge
+        val memo = v.getJSONObject("memo")
+        val gwChal = deriveGatewayHoldingsChallengeFfi("relay.audren.xyz", wsolMintB58, 42uL)
+        assertEquals(32, gwChal.size)
+        val lane2AliceJson =
+            """{"finalized_subroots":[],"frontier_sub_seq":0,"frontier_leaves":["$z32","$z32","$z32","$z32","$z32","${memo.getString("commitment_hex")}"],"next_memo_leaf":6,"next_nf_index":0}"""
+        val aliceLanesJson =
+            (listOf(emptyLaneJson, emptyLaneJson, lane2AliceJson) + List(13) { emptyLaneJson }).joinToString(",")
+        val globalLeaf25 = (2uL shl 36) or 5uL
+        val aliceStoreJson = """
+            {"pool_id":0,"birthday_slot":0,"lanes":[$aliceLanesJson],"notes":[
+              {"pool_id":0,"lane_id":2,"leaf_index":5,"global_leaf_index":$globalLeaf25,"mint":"$mintHex","amount":${memo.getLong("amount")},"tweak":"${bytesToHex(enc.tweak)}","blinding":"${bytesToHex(enc.blinding)}","stealth_owner":"${bytesToHex(enc.stealthOwner)}","commitment":"${memo.getString("commitment_hex")}","nullifier":"${bpG16.getString("nf0_hex")}","payment_id":"${memo.getString("payment_id_hex")}","is_dynamic":false,"spent":false}
+            ]}
+        """.trimIndent()
+        val nativeThreshold = (memo.getLong("amount") / 2L).toULong()
+        val nativeParams = FfiProveHoldingsParams(
+            spendSk = alice.spendSk,
+            storeJson = aliceStoreJson,
+            rootHistoryAccountData = rhRawBytes,
+            mint = wsolMintB58,
+            minThreshold = nativeThreshold,
+            verifierDomain = "relay.audren.xyz",
+            challenge = gwChal,
+            expiresAtUnix = 2_000_000_000uL
+        )
+        val paramsStr = nativeParams.toString()
+        assertTrue(paramsStr.contains("spendSk=<REDACTED>"))
+        assertTrue(paramsStr.contains("storeJson=<REDACTED>"))
+        assertFalse(paramsStr.contains(memo.getString("commitment_hex")))
+        val nativeProofJson = proveThresholdBalanceFromStoreFfi(nativeParams)
+        val nativeExp = FfiBalanceProofExpectation(
+            programId = pid,
+            mint = wsolMintB58,
+            minThreshold = nativeThreshold,
+            verifierDomain = "relay.audren.xyz",
+            challenge = gwChal,
+            nowUnix = 1_900_000_000uL,
+            requireExpiry = true
+        )
+        val nativeVerified = verifyThresholdBalanceProofOnChainFfi(
+            nativeProofJson,
+            nativeExp,
+            rhRawBytes,
+            listOf(false, false),
+            0uL
+        )
+        assertEquals(nativeThreshold, nativeVerified.provenThreshold)
+        assertEquals(1u, nativeVerified.subProofCount)
+
+        // Default nowUnix = null enforces wall-clock expiry fail-closed (expired proof MUST reject)
+        val expiredProofJson = proveThresholdBalanceFromStoreFfi(
+            FfiProveHoldingsParams(
+                spendSk = alice.spendSk,
+                storeJson = aliceStoreJson,
+                rootHistoryAccountData = rhRawBytes,
+                mint = wsolMintB58,
+                minThreshold = nativeThreshold,
+                verifierDomain = "relay.audren.xyz",
+                challenge = gwChal,
+                expiresAtUnix = 1uL
+            )
+        )
+        assertFailsWith<AudrenFfiException> {
+            verifyThresholdBalanceProofCryptoFfi(
+                expiredProofJson,
+                FfiBalanceProofExpectation(
+                    programId = pid,
+                    mint = wsolMintB58,
+                    minThreshold = nativeThreshold,
+                    verifierDomain = "relay.audren.xyz",
+                    challenge = gwChal
+                )
+            )
+        }
     }
 }

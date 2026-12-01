@@ -22,8 +22,8 @@ export function SiteFooter({ current }: { current?: NavSection }) {
             <span className="brand-name">Audren</span>
           </Link>
           <p className="footer-tagline">
-            Private transfers, private-balance swaps, and selective receipts on Solana.
-            Self-custodial, Apache-2.0 open source, pre-audit.
+            Private transfers, shielded DeFi swaps, selective receipts, and live ZK proofs of
+            holdings on Solana. Self-custodial, Apache-2.0 open source, pre-audit.
           </p>
           <a
             href={solscanAddress(AUDREN.programId, 'mainnet')}

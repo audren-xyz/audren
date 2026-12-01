@@ -957,5 +957,81 @@ final class ConformanceTests: XCTestCase {
             proof192: hexToData(v.groth16.proof_192_hex),
             publicInputHash: hexToData(v.groth16.public_input_hash_hex)
         ))
+
+        // Native 1-call Mode 3 proving from CompactWalletStore + stateless Gateway challenge
+        let gwChal = try deriveGatewayHoldingsChallengeFfi(
+            verifierDomain: "relay.audren.xyz",
+            mintB58: wsolMintB58,
+            bucketIndex: 42
+        )
+        XCTAssertEqual(gwChal.count, 32)
+        let lane2AliceJson = """
+        {"finalized_subroots":[],"frontier_sub_seq":0,"frontier_leaves":["\(z32)","\(z32)","\(z32)","\(z32)","\(z32)","\(v.memo.commitment_hex)"],"next_memo_leaf":6,"next_nf_index":0}
+        """
+        let aliceLanesJson = ([emptyLaneJson, emptyLaneJson, lane2AliceJson] + Array(repeating: emptyLaneJson, count: 13)).joined(separator: ",")
+        let globalLeaf2_5: UInt64 = (2 << 36) | 5
+        let aliceStoreJson = """
+        {"pool_id":0,"birthday_slot":0,"lanes":[\(aliceLanesJson)],"notes":[
+          {"pool_id":0,"lane_id":2,"leaf_index":5,"global_leaf_index":\(globalLeaf2_5),"mint":"\(mintHex)","amount":\(v.memo.amount),"tweak":"\(dataToHex(enc.tweak))","blinding":"\(dataToHex(enc.blinding))","stealth_owner":"\(dataToHex(enc.stealthOwner))","commitment":"\(v.memo.commitment_hex)","nullifier":"\(v.groth16.nf0_hex)","payment_id":"\(v.memo.payment_id_hex)","is_dynamic":false,"spent":false}
+        ]}
+        """
+        let nativeThreshold = v.memo.amount / 2
+        let nativeParams = FfiProveHoldingsParams(
+            spendSk: alice.spendSk,
+            storeJson: aliceStoreJson,
+            rootHistoryAccountData: rhRawData,
+            mint: wsolMintB58,
+            minThreshold: nativeThreshold,
+            verifierDomain: "relay.audren.xyz",
+            challenge: gwChal,
+            expiresAtUnix: 2_000_000_000
+        )
+        let paramsDesc = String(describing: nativeParams)
+        XCTAssertTrue(paramsDesc.contains("spendSk=<REDACTED>"))
+        XCTAssertTrue(paramsDesc.contains("storeJson=<REDACTED>"))
+        XCTAssertFalse(paramsDesc.contains(v.memo.commitment_hex))
+        let nativeProofJson = try proveThresholdBalanceFromStoreFfi(params: nativeParams)
+        let nativeExp = FfiBalanceProofExpectation(
+            programId: pid,
+            mint: wsolMintB58,
+            minThreshold: nativeThreshold,
+            verifierDomain: "relay.audren.xyz",
+            challenge: gwChal,
+            nowUnix: 1_900_000_000,
+            requireExpiry: true
+        )
+        let nativeVerified = try verifyThresholdBalanceProofOnChainFfi(
+            proofJson: nativeProofJson,
+            expected: nativeExp,
+            rootHistoryAccountData: rhRawData,
+            nullifierAccountExists: [false, false],
+            maxRootAgeSlots: 0
+        )
+        XCTAssertEqual(nativeVerified.provenThreshold, nativeThreshold)
+        XCTAssertEqual(nativeVerified.subProofCount, 1)
+
+        // Default nowUnix = nil enforces wall-clock expiry fail-closed (expired proof MUST reject)
+        let expiredProofJson = try proveThresholdBalanceFromStoreFfi(params: FfiProveHoldingsParams(
+            spendSk: alice.spendSk,
+            storeJson: aliceStoreJson,
+            rootHistoryAccountData: rhRawData,
+            mint: wsolMintB58,
+            minThreshold: nativeThreshold,
+            verifierDomain: "relay.audren.xyz",
+            challenge: gwChal,
+            expiresAtUnix: 1
+        ))
+        XCTAssertThrowsError(
+            try verifyThresholdBalanceProofCryptoFfi(
+                proofJson: expiredProofJson,
+                expected: FfiBalanceProofExpectation(
+                    programId: pid,
+                    mint: wsolMintB58,
+                    minThreshold: nativeThreshold,
+                    verifierDomain: "relay.audren.xyz",
+                    challenge: gwChal
+                )
+            )
+        )
     }
 }

@@ -2,10 +2,10 @@
 
 Zero-panic UniFFI `0.32.2` native FFI facade (`cdylib` + `staticlib` + `lib`) over `crates/client` + `crates/audren-circuits`, generating the official Swift (`packages/swift/`) and Kotlin (`packages/kotlin/`) mobile SDKs with zero cryptographic re-implementation drift.
 
-## Export Surface (`72` Zero-Panic Exports)
+## Export Surface (`74` Zero-Panic Exports)
 
-`src/lib.rs` exports **72** `#[uniffi::export]` functions (configured by `uniffi.toml` and verified 1:1 against Swift & Kotlin bindings by `python3 idl/verify-idl.py`):
-- **58 fallible exports** returning `Result<_, AudrenFfiError>` (`throws` in Swift / `@Throws(AudrenFfiException::class)` in Kotlin), including unopinionated coin selection & multi-note consolidation planning (`plan_multi_note_spend_ffi`), Mode 3 live ZK holdings proof planning/verification/header codecs (`compute_balance_proof_ctx_hash`, `plan_threshold_balance_proof_ffi`, `verify_groth16_proof_192_ffi`, `verify_threshold_balance_proof_crypto_ffi`, `balance_proof_rpc_accounts_ffi`, `verify_threshold_balance_proof_on_chain_ffi`, `encode_balance_proof_header_ffi`, `decode_balance_proof_header_ffi`), `v1.5.0` protocol-neutral `ExecViaEscrow` flags exposed as boolean fields (`refund_leftover`, `zero_output`, `native_sol_in`, `native_sol_out`, `separate_hook_accounts`, plus `hook_accounts`) on `FfiExecCtxHashParams` / `FfiExecViaEscrowParams`, and `AUD1RFD1` refund memo decryption.
+`src/lib.rs` exports **74** `#[uniffi::export]` functions (configured by `uniffi.toml` and verified 1:1 against Swift & Kotlin bindings by `python3 idl/verify-idl.py`):
+- **60 fallible exports** returning `Result<_, AudrenFfiError>` (`throws` in Swift / `@Throws(AudrenFfiException::class)` in Kotlin), including unopinionated coin selection & multi-note consolidation planning (`plan_multi_note_spend_ffi`), native 1-call Mode 3 live ZK holdings proving/planning/verification/challenge/header codecs (`derive_gateway_holdings_challenge_ffi`, `prove_threshold_balance_from_store_ffi`, `compute_balance_proof_ctx_hash`, `plan_threshold_balance_proof_ffi`, `verify_groth16_proof_192_ffi`, `verify_threshold_balance_proof_crypto_ffi`, `balance_proof_rpc_accounts_ffi`, `verify_threshold_balance_proof_on_chain_ffi`, `encode_balance_proof_header_ffi`, `decode_balance_proof_header_ffi`), protocol-neutral `ExecViaEscrow` flags exposed as boolean fields (`refund_leftover`, `zero_output`, `native_sol_in`, `native_sol_out`, `separate_hook_accounts`, plus `hook_accounts`) on `FfiExecCtxHashParams` / `FfiExecViaEscrowParams`, and `AUD1RFD1` refund memo decryption.
 - **14 pure infallible exports** returning values directly: `protocol_version`, `canonical_program_id`, `default_relay_url`, `default_devnet_relay_url`, `jupiter_cpi_excluded_dexes`, `deterministic_note_rent_fee_ffi`, `compute_page_rollovers_ffi`, `recommended_cu_limit_open_page`, `recommended_cu_limit_deposit`, `recommended_cu_limit_transact`, `recommended_cu_limit_exec_via_escrow`, `parse_token2022_transfer_hook_ffi`, `inspect_token2022_unsafe_self_pay_ffi`, `compute_exec_router_input_amount_ffi`.
 - **`OpenPage` fail-closed default:** `build_open_page_ix` defaults `max_payer_deficit: Option<u64>` = `None` to **`0`** (fail-closed) so mobile callers never unexpectedly pay unbounded `OpenPage` deficits unless an explicit cap is supplied.
 - **Secret redaction:** `FfiAudrenKeys`, `FfiDefiSessionKeypair`, and `FfiFullViewingKey` redact private key fields with `<redacted>` in Rust (`Debug`) and `<REDACTED>` in Kotlin (`toString()`) and Swift (`CustomStringConvertible` & `CustomDebugStringConvertible`).
@@ -16,7 +16,7 @@ Zero-panic UniFFI `0.32.2` native FFI facade (`cdylib` + `staticlib` + `lib`) ov
 - **After adding or modifying `#[uniffi::export]` signatures in `src/lib.rs`:**
   ```bash
   ./scripts/build-mobile-sdks.sh bindings   # Rebuilds release lib, runs uniffi-bindgen, and auto-applies Kotlin & Swift <REDACTED> overrides
-  python3 idl/verify-idl.py                 # Confirms all 72 exports + <REDACTED> parity across Swift & Kotlin
+  python3 idl/verify-idl.py                 # Confirms all 74 exports + <REDACTED> parity across Swift & Kotlin
   ```
 
 ## Verification (`conformance_ffi` & `cross_sdk_litesvm`)

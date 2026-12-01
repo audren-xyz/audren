@@ -90,6 +90,9 @@ export interface FetchSwapRouteOptions {
 }
 
 /**
+ * @deprecated Prefer `AudrenSwapRouter` from `@audren-xyz/sdk` for multi-aggregator routing
+ * across Jupiter, DFlow, OKX, Titan, and Bedrock.
+ *
  * Request a quote + `swap-instructions` payload from a Jupiter-compatible aggregator API
  * targeting Audren's shared sharded `escrow` PDA (e.g. `https://api.jup.ag/swap/v1`
  * or any self-hosted / custom aggregator endpoint).

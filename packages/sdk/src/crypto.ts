@@ -427,7 +427,7 @@ export function prepareDynamicNoteMemo(
 }
 
 /**
- * Backward-compatible alias for {@link prepareDynamicNoteMemo}.
+ * Alias for {@link prepareDynamicNoteMemo}.
  */
 export function prepareDynamicSwapMemo(
   recipientViewPk: Uint8Array,
@@ -534,7 +534,7 @@ function decryptMemoPayloadInternal(
           isDynamic: true,
         };
       } else {
-        // Check v1.5.0 lossless dynamic refund note (`AUD1RFD1`, `EXEC_FLAG_REFUND_LEFTOVER`)
+        // Check lossless dynamic refund note (`AUD1RFD1`, `EXEC_FLAG_REFUND_LEFTOVER`)
         const m0 = sha256Labeled(KDF_DOMAIN_REFUND_MASK_0, dynMask72);
         const m1 = sha256Labeled(KDF_DOMAIN_REFUND_MASK_1, dynMask72);
         const m2 = sha256Labeled(KDF_DOMAIN_REFUND_MASK_2, dynMask72);

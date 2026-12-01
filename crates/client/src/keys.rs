@@ -806,7 +806,7 @@ fn try_decrypt_memo_payload_with_dedup_tag(
                 is_dynamic: true,
             }
         } else {
-            // Check v1.5.0 lossless dynamic refund note (`AUD1RFD1`, `EXEC_FLAG_REFUND_LEFTOVER`)
+            // Check lossless dynamic refund note (`AUD1RFD1`, `EXEC_FLAG_REFUND_LEFTOVER`)
             let m0 = Zeroizing::new(sha256_labeled(KDF_DOMAIN_REFUND_MASK_0, &dyn_mask));
             let m1 = Zeroizing::new(sha256_labeled(KDF_DOMAIN_REFUND_MASK_1, &dyn_mask));
             let m2 = Zeroizing::new(sha256_labeled(KDF_DOMAIN_REFUND_MASK_2, &dyn_mask));

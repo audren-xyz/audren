@@ -161,7 +161,7 @@ export function estimateV1TxWireLen(
 }
 
 /**
- * Calibrated tight Compute Unit budget per Audren v1.3.0 instruction
+ * Calibrated tight Compute Unit budget per Audren v1 instruction
  * (matching empirical sBPFv3 LiteSVM measurements with safe worst-case rollover headroom).
  */
 export function computeAudrenInstructionCuLimit(

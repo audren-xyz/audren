@@ -58,7 +58,7 @@ use audren_core::{
     mask_to_fr_be, AUDREN_PROGRAM_ID, EPOCH_RING_LEN, ROOT_RING_EPOCH, ROOT_RING_SLOT,
     SLOT_RING_LEN,
 };
-use rand::{CryptoRng, RngCore};
+use rand::{rngs::OsRng, CryptoRng, RngCore};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use solana_address::Address;
@@ -68,7 +68,7 @@ use crate::{
     keys::AudrenKeys,
     pda::{derive_nullifier_pda, derive_roots_pda},
     prover::AudrenProver,
-    store::OwnedNote,
+    store::{CompactWalletStore, OwnedNote},
     ClientError,
 };
 
@@ -78,6 +78,9 @@ pub const BALANCE_PROOF_SCHEMA: &str = "audren-balance-proof/v1";
 /// Dedicated SHA-256 domain separator for Mode 3 `ctx_hash` (strictly disjoint from
 /// `"audren/v1/ctx"` and `"audren/v1/exec_ctx"` so proofs are unspendable on Solana).
 pub const BALANCE_PROOF_CTX_DOMAIN: &[u8] = b"audren/v1/balance_proof";
+
+/// Dedicated SHA-256 domain separator for stateless Gateway Mode 3 rotating challenges.
+pub const GATEWAY_HOLDINGS_CHALLENGE_DOMAIN: &[u8] = b"audren/v1/gateway_holdings_challenge";
 
 /// Maximum sub-proofs permitted in a single `ThresholdBalanceProof` bundle (up to 16 notes),
 /// bounding verifier pairing CPU and RPC batch size.
@@ -89,8 +92,11 @@ pub const MAX_VERIFIER_DOMAIN_BYTES: usize = 128;
 /// Maximum encoded HTTP header length (`X-Audren-Holdings-Proof`, base64url JSON).
 pub const MAX_BALANCE_PROOF_HEADER_BYTES: usize = 16_384;
 
-/// Default HTTP header name used by apps and Gateways carrying Mode 3 holdings proofs.
+/// Default HTTP request header carrying a compact Mode 3 holdings proof.
 pub const BALANCE_PROOF_HTTP_HEADER: &str = "X-Audren-Holdings-Proof";
+
+/// Default HTTP response header returning the active 64-hex stateless Mode 3 challenge.
+pub const BALANCE_PROOF_CHALLENGE_HTTP_HEADER: &str = "X-Audren-Holdings-Challenge";
 
 // Canonical `vk_id = 0` VerifyingKey constants copied verbatim from `program/src/vk_generated.rs`
 // (`576 B` total — zero proving key needed to verify `192 B` Groth16 proofs).
@@ -257,6 +263,28 @@ pub fn validate_verifier_domain(domain: &str) -> Result<(), ClientError> {
         ));
     }
     Ok(())
+}
+
+/// Derive a deterministic stateless 32-byte Mode 3 challenge for a Gateway
+/// `(verifier_domain, mint, bucket_index)` with zero server-side nonce state.
+///
+/// Preimage: `SHA-256("audren/v1/gateway_holdings_challenge" || 0x00 || verifier_domain || 0x00 || base58(mint) || u64_le(bucket_index))`.
+/// Matches TypeScript `deriveGatewayHoldingsChallenge`, Swift/Kotlin UniFFI, and Gateway v1 byte-for-byte.
+pub fn derive_gateway_holdings_challenge(
+    verifier_domain: &str,
+    mint: &[u8; 32],
+    bucket_index: u64,
+) -> Result<[u8; 32], ClientError> {
+    validate_verifier_domain(verifier_domain)?;
+    let mint_b58 = bs58::encode(mint).into_string();
+    let mut h = Sha256::new();
+    h.update(GATEWAY_HOLDINGS_CHALLENGE_DOMAIN);
+    h.update([0u8]);
+    h.update(verifier_domain.as_bytes());
+    h.update([0u8]);
+    h.update(mint_b58.as_bytes());
+    h.update(bucket_index.to_le_bytes());
+    Ok(h.finalize().into())
 }
 
 /// Compute the deterministic, prefix-free, Solana-unspendable Mode 3 `ctx_hash` scalar (32 B BE).
@@ -497,23 +525,20 @@ pub struct ThresholdProofPlan {
     pub chunks: Vec<ThresholdProofPlanChunk>,
 }
 
-/// Lightweight candidate note descriptor for generic / UniFFI planning (index + amount + epoch-settled flag).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ThresholdCandidateNote {
-    pub index: usize,
-    pub amount: u64,
-    pub epoch_settled: bool,
+struct ThresholdCandidateNote {
+    index: usize,
+    amount: u64,
+    epoch_settled: bool,
 }
 
-/// Planned generic chunk returned by `plan_threshold_balance_indices`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ThresholdIndexPlanChunk {
-    pub note_indices: Vec<usize>,
-    pub sub_threshold: u64,
+struct ThresholdIndexPlanChunk {
+    note_indices: Vec<usize>,
+    sub_threshold: u64,
 }
 
-/// Generic index-based planner shared by Rust `OwnedNote` planning and UniFFI mobile bindings.
-pub fn plan_threshold_balance_indices(
+fn plan_threshold_balance_indices(
     candidates: &[ThresholdCandidateNote],
     min_threshold: u64,
     max_sub_proofs: usize,
@@ -623,6 +648,9 @@ pub fn plan_threshold_balance_indices(
 
 /// Plan 1..=`max_sub_proofs` disjoint chunks of unspent same-mint `OwnedNote`s covering
 /// `min_threshold` (preferring epoch-settled notes and smallest qualifying single/pair notes).
+///
+/// Returns `None` if unspent non-zero notes mix multiple mints or pools, or if total provable
+/// balance across up to `2 * max_sub_proofs` notes is below `min_threshold`.
 pub fn plan_threshold_balance_proof(
     same_mint_notes: &[OwnedNote],
     min_threshold: u64,
@@ -632,13 +660,19 @@ pub fn plan_threshold_balance_proof(
     let mut seen = HashSet::new();
     let mut normalized: Vec<OwnedNote> = Vec::new();
     let mut expected_mint: Option<[u8; 32]> = None;
+    let mut expected_pool_id: Option<u32> = None;
     for n in same_mint_notes {
         if n.spent || n.amount == 0 {
             continue;
         }
         match expected_mint {
             None => expected_mint = Some(n.mint),
-            Some(m) if m != n.mint => continue,
+            Some(m) if m != n.mint => return None,
+            _ => {}
+        }
+        match expected_pool_id {
+            None => expected_pool_id = Some(n.pool_id),
+            Some(p) if p != n.pool_id => return None,
             _ => {}
         }
         if seen.insert((n.pool_id, n.lane_id, n.leaf_index)) {
@@ -741,18 +775,30 @@ pub fn prove_threshold_balance<R: RngCore + CryptoRng>(
     }
     validate_verifier_domain(verifier_domain)?;
 
-    let asset_id = derive_asset_id(mint);
-    let sub_count = sub_inputs.len() as u16;
-    let mut sum_sub_thresholds: u128 = 0;
-    let mut proofs = Vec::with_capacity(sub_inputs.len());
-
-    for (idx, sub) in sub_inputs.iter().enumerate() {
+    // Fail fast before running any Groth16 proving if any note coordinate is duplicated.
+    let mut seen_notes = HashSet::<(u8, u64)>::new();
+    for sub in sub_inputs {
         if sub.notes.is_empty() || sub.notes.len() > 2 || sub.notes.len() != sub.merkle_paths.len()
         {
             return Err(ClientError::InvalidProofInput(
                 "each sub-proof requires 1 or 2 notes with matching merkle_paths",
             ));
         }
+        for n in &sub.notes {
+            if !seen_notes.insert((n.lane_id, n.leaf_index)) {
+                return Err(ClientError::InvalidProofInput(
+                    "duplicate note across sub_inputs",
+                ));
+            }
+        }
+    }
+
+    let asset_id = derive_asset_id(mint);
+    let sub_count = sub_inputs.len() as u16;
+    let mut sum_sub_thresholds: u128 = 0;
+    let mut proofs = Vec::with_capacity(sub_inputs.len());
+
+    for (idx, sub) in sub_inputs.iter().enumerate() {
         if sub.sub_threshold == 0 {
             return Err(ClientError::InvalidProofInput(
                 "sub_threshold must be >= 1",
@@ -925,6 +971,140 @@ pub fn prove_threshold_balance<R: RngCore + CryptoRng>(
     };
     verify_threshold_balance_proof_crypto(&proof, &exp)?;
     Ok(proof)
+}
+
+/// Parameters for one-call Mode 3 proving directly from a synced `CompactWalletStore` +
+/// `GlobalRootHistory` (`prove_threshold_balance_from_store`).
+#[derive(Clone, Debug)]
+pub struct ProveHoldingsParams<'a> {
+    pub program_id: [u8; 32],
+    pub pool_id: u32,
+    pub mint: [u8; 32],
+    /// Minimum holdings threshold in atomic base units (`1` = hidden asset ownership).
+    pub min_threshold: u64,
+    pub verifier_domain: &'a str,
+    pub challenge: [u8; 32],
+    pub expires_at_unix: u64,
+    /// Defaults to `false` (padded 2-nullifier mode hiding 1-note vs 2-note arity).
+    pub omit_nf1: bool,
+    pub max_sub_proofs: usize,
+}
+
+impl<'a> ProveHoldingsParams<'a> {
+    pub fn new(
+        mint: [u8; 32],
+        min_threshold: u64,
+        verifier_domain: &'a str,
+        challenge: [u8; 32],
+        expires_at_unix: u64,
+    ) -> Self {
+        Self {
+            program_id: AUDREN_PROGRAM_ID,
+            pool_id: 0,
+            mint,
+            min_threshold,
+            verifier_domain,
+            challenge,
+            expires_at_unix,
+            omit_nf1: false,
+            max_sub_proofs: MAX_BALANCE_PROOF_SUB_PROOFS,
+        }
+    }
+}
+
+/// High-level one-call Mode 3 prover: plans epoch-settled notes from `store`, builds one shared
+/// offline witness batch against `root_history`, proves every sub-proof, and returns a
+/// self-verified portable `ThresholdBalanceProof`.
+pub fn prove_threshold_balance_from_store<R: RngCore + CryptoRng>(
+    prover: &AudrenProver,
+    keys: &AudrenKeys,
+    store: &CompactWalletStore,
+    root_history: &GlobalRootHistory,
+    params: &ProveHoldingsParams<'_>,
+    rng: &mut R,
+) -> Result<ThresholdBalanceProof, ClientError> {
+    if store.pool_id != params.pool_id {
+        return Err(ClientError::InvalidProofInput("store pool_id mismatch"));
+    }
+    if params.min_threshold == 0 {
+        return Err(ClientError::InvalidProofInput(
+            "min_threshold must be >= 1 (use 1 to prove hidden asset ownership)",
+        ));
+    }
+    validate_verifier_domain(params.verifier_domain)?;
+    crate::scanner::validate_global_root_history(root_history, params.pool_id)?;
+
+    let same_mint: Vec<OwnedNote> = store
+        .notes
+        .iter()
+        .filter(|n| !n.spent && n.pool_id == params.pool_id && n.mint == params.mint)
+        .cloned()
+        .collect();
+    let plan = plan_threshold_balance_proof(
+        &same_mint,
+        params.min_threshold,
+        params.max_sub_proofs,
+        Some(&root_history.stable_lane_counts),
+    )
+    .ok_or(ClientError::InvalidProofInput(
+        "insufficient unspent notes to satisfy min_threshold",
+    ))?;
+
+    let flat_notes: Vec<&OwnedNote> = plan
+        .chunks
+        .iter()
+        .flat_map(|ch| ch.notes.iter())
+        .collect();
+    let (snapshot, _super_root_fr, paths) =
+        store.build_witnesses_from_root_history(&flat_notes, root_history)?;
+
+    let mut path_iter = paths.into_iter();
+    let mut sub_inputs = Vec::with_capacity(plan.chunks.len());
+    for chunk in plan.chunks {
+        let mut chunk_paths = Vec::with_capacity(chunk.notes.len());
+        for _ in 0..chunk.notes.len() {
+            chunk_paths.push(
+                path_iter
+                    .next()
+                    .ok_or(ClientError::WitnessNotFound("missing reconstructed path"))?,
+            );
+        }
+        sub_inputs.push(ThresholdSubProofWitnessInput {
+            notes: chunk.notes,
+            merkle_paths: chunk_paths,
+            sub_threshold: chunk.sub_threshold,
+            super_root: snapshot.super_root,
+            root_ring_kind: snapshot.ring_kind,
+            root_ring_idx: snapshot.ring_idx as u16,
+        });
+    }
+
+    prove_threshold_balance(
+        prover,
+        keys,
+        &params.program_id,
+        params.pool_id,
+        &params.mint,
+        params.min_threshold,
+        params.verifier_domain,
+        params.challenge,
+        params.expires_at_unix,
+        params.omit_nf1,
+        &sub_inputs,
+        rng,
+    )
+}
+
+/// Convenience wrapper around `prove_threshold_balance_from_store` using OS CSPRNG (`OsRng`).
+pub fn prove_threshold_balance_from_store_os_rng(
+    prover: &AudrenProver,
+    keys: &AudrenKeys,
+    store: &CompactWalletStore,
+    root_history: &GlobalRootHistory,
+    params: &ProveHoldingsParams<'_>,
+) -> Result<ThresholdBalanceProof, ClientError> {
+    let mut rng = OsRng;
+    prove_threshold_balance_from_store(prover, keys, store, root_history, params, &mut rng)
 }
 
 fn validate_ring_bounds(root_ring_kind: u8, root_ring_idx: u16) -> Result<(), ClientError> {
@@ -1269,7 +1449,11 @@ fn b64url_val(c: u8) -> Option<u8> {
 }
 
 fn base64url_decode_nopad(s: &str) -> Result<Vec<u8>, ClientError> {
-    let s = s.trim_end_matches('=');
+    let pad = s.bytes().rev().take_while(|&b| b == b'=').count();
+    if pad > 2 || (pad > 0 && !s.len().is_multiple_of(4)) {
+        return Err(ClientError::InvalidEncoding("invalid base64url padding"));
+    }
+    let s = &s[..s.len() - pad];
     let b = s.as_bytes();
     if b.len() % 4 == 1 {
         return Err(ClientError::InvalidEncoding("invalid base64url length"));
@@ -1341,25 +1525,37 @@ pub fn decode_balance_proof_header(header: &str) -> Result<ThresholdBalanceProof
         ));
     }
     let raw = base64url_decode_nopad(trimmed)?;
-    serde_json::from_slice(&raw)
-        .map_err(|_| ClientError::InvalidEncoding("invalid balance proof JSON payload"))
+    let parsed: ThresholdBalanceProof = serde_json::from_slice(&raw)
+        .map_err(|_| ClientError::InvalidEncoding("invalid balance proof JSON payload"))?;
+    if parsed.schema != BALANCE_PROOF_SCHEMA {
+        return Err(ClientError::InvalidEncoding(
+            "unsupported balance proof schema",
+        ));
+    }
+    Ok(parsed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use audren_circuits::{
-        merkle::{build_historical_witness_4ary, compute_super_root_4ary, zero_hashes_4ary},
+        merkle::{
+            build_historical_witness_4ary, compute_subtree_256_root, compute_super_root_4ary,
+            zero_hashes_4ary,
+        },
         note::{compute_note_commitment, compute_real_nullifier, derive_stealth_owner},
+        poseidon::poseidon4,
     };
     use audren_core::{
         layout::{
             ROOTS_MAGIC, ROOT_HISTORY_LEN, RT_OFF_BUMP, RT_OFF_EPOCH_COUNT, RT_OFF_EPOCH_CURSOR,
-            RT_OFF_EPOCH_INTERVAL, RT_OFF_EPOCH_RING, RT_OFF_LATEST_SLOT, RT_OFF_LATEST_SUPER_ROOT,
-            RT_OFF_MAGIC, RT_OFF_POOL_ID, RT_OFF_SLOT_COUNT, RT_OFF_SLOT_CURSOR, RT_OFF_SLOT_RING,
-            RT_OFF_STABLE_SUPER_ROOT, RT_OFF_VERSION,
+            RT_OFF_EPOCH_INTERVAL, RT_OFF_EPOCH_RING, RT_OFF_LATEST_LANE_COUNTS,
+            RT_OFF_LATEST_LANE_ROOTS, RT_OFF_LATEST_SLOT, RT_OFF_LATEST_SUPER_ROOT, RT_OFF_MAGIC,
+            RT_OFF_POOL_ID, RT_OFF_SLOT_COUNT, RT_OFF_SLOT_CURSOR, RT_OFF_SLOT_RING,
+            RT_OFF_STABLE_EPOCH_ID, RT_OFF_STABLE_LANE_COUNTS, RT_OFF_STABLE_LANE_ROOTS,
+            RT_OFF_STABLE_SLOT, RT_OFF_STABLE_SUPER_ROOT, RT_OFF_VERSION,
         },
-        PROTOCOL_VERSION, WSOL_MINT,
+        NUM_LANES, PROTOCOL_VERSION, WSOL_MINT,
     };
     use rand::{rngs::StdRng, SeedableRng};
 
@@ -1432,7 +1628,6 @@ mod tests {
             assert_eq!(paths[i].compute_root(cms[i]), super_root_fr);
         }
         let super_root = fr_to_be_bytes(&super_root_fr);
-        let _ = compute_super_root_4ary(&lane_roots);
 
         // 1. Prove hidden asset ownership (>= 1 lamport) via 1-note padded proof
         let plan_asset = plan_threshold_balance_proof(&notes, 1, 8, None).unwrap();
@@ -1600,5 +1795,160 @@ mod tests {
         let mut exp_high = exp.clone();
         exp_high.min_threshold = 25_000_000_000;
         assert!(verify_threshold_balance_proof_crypto(&bundle_proof, &exp_high).is_err());
+
+        // Negative: mixed mints & mixed pools rejected by planner
+        let mut mixed_mint_notes = notes.clone();
+        mixed_mint_notes[1].mint = [0xABu8; 32];
+        assert!(plan_threshold_balance_proof(&mixed_mint_notes, 1, 8, None).is_none());
+        let mut mixed_pool_notes = notes.clone();
+        mixed_pool_notes[1].pool_id = 1;
+        assert!(plan_threshold_balance_proof(&mixed_pool_notes, 1, 8, None).is_none());
+
+        // Negative: duplicate note fails fast before proving
+        assert!(prove_threshold_balance(
+            &prover,
+            &keys,
+            &AUDREN_PROGRAM_ID,
+            0,
+            &WSOL_MINT,
+            6_000_000_000,
+            "audren.xyz",
+            challenge,
+            2_000_000_000,
+            false,
+            &[
+                ThresholdSubProofWitnessInput {
+                    notes: vec![notes[0].clone()],
+                    merkle_paths: vec![paths[0].clone()],
+                    sub_threshold: 3_000_000_000,
+                    super_root,
+                    root_ring_kind: ROOT_RING_EPOCH,
+                    root_ring_idx: 0,
+                },
+                ThresholdSubProofWitnessInput {
+                    notes: vec![notes[0].clone()],
+                    merkle_paths: vec![paths[0].clone()],
+                    sub_threshold: 3_000_000_000,
+                    super_root,
+                    root_ring_kind: ROOT_RING_EPOCH,
+                    root_ring_idx: 0,
+                },
+            ],
+            &mut rng,
+        )
+        .is_err());
+
+        // Negative: excessive base64url padding rejected
+        let padded_bad = format!("{hdr}===");
+        assert!(decode_balance_proof_header(&padded_bad).is_err());
+    }
+
+    #[test]
+    fn derive_gateway_challenge_and_prove_from_store_roundtrip() {
+        let prover = AudrenProver::from_canonical_pk();
+        let keys = AudrenKeys::from_seed(&[0x77u8; 32]);
+        let mut rng = StdRng::seed_from_u64(0xCAFE_BABE);
+
+        // Deterministic Gateway challenge check
+        let chal = derive_gateway_holdings_challenge("relay.audren.xyz", &WSOL_MINT, 42).unwrap();
+        let mut expected_h = Sha256::new();
+        expected_h.update(b"audren/v1/gateway_holdings_challenge");
+        expected_h.update([0u8]);
+        expected_h.update(b"relay.audren.xyz");
+        expected_h.update([0u8]);
+        expected_h.update(bs58::encode(&WSOL_MINT).into_string().as_bytes());
+        expected_h.update(42u64.to_le_bytes());
+        let expected_chal: [u8; 32] = expected_h.finalize().into();
+        assert_eq!(chal, expected_chal);
+        assert!(derive_gateway_holdings_challenge("bad domain", &WSOL_MINT, 1).is_err());
+
+        // Populate CompactWalletStore with 3 x 10 SOL notes on lane 0
+        let mut store = CompactWalletStore::new(0, 0);
+        let mut notes = Vec::new();
+        let mut cms_fr = Vec::new();
+        for i in 0..3 {
+            let n = dummy_owned_note(&keys, WSOL_MINT, 0, i as u64, 10_000_000_000, i as u8);
+            cms_fr.push(fr_from_be_bytes_strict(&n.commitment).unwrap());
+            store.lanes[0].frontier_leaves.push(n.commitment);
+            notes.push(n);
+        }
+        store.lanes[0].next_memo_leaf = 3;
+        store.notes = notes;
+
+        let zero_h = zero_hashes_4ary();
+        let mut lane_roots_fr = [zero_h[18]; NUM_LANES];
+        let mut cur = compute_subtree_256_root(&cms_fr, 3);
+        for &zh in &zero_h[4..18] {
+            cur = poseidon4(cur, zh, zh, zh);
+        }
+        lane_roots_fr[0] = cur;
+        let super_root_fr = compute_super_root_4ary(&lane_roots_fr);
+        let super_root = fr_to_be_bytes(&super_root_fr);
+
+        let mut rh_buf = vec![0u8; ROOT_HISTORY_LEN];
+        rh_buf[RT_OFF_MAGIC..RT_OFF_MAGIC + 8].copy_from_slice(&ROOTS_MAGIC);
+        rh_buf[RT_OFF_VERSION] = PROTOCOL_VERSION;
+        rh_buf[RT_OFF_BUMP] = 254;
+        rh_buf[RT_OFF_POOL_ID..RT_OFF_POOL_ID + 4].copy_from_slice(&0u32.to_le_bytes());
+        rh_buf[RT_OFF_SLOT_CURSOR..RT_OFF_SLOT_CURSOR + 2].copy_from_slice(&0u16.to_le_bytes());
+        rh_buf[RT_OFF_EPOCH_CURSOR..RT_OFF_EPOCH_CURSOR + 2].copy_from_slice(&0u16.to_le_bytes());
+        rh_buf[RT_OFF_SLOT_COUNT..RT_OFF_SLOT_COUNT + 2].copy_from_slice(&1u16.to_le_bytes());
+        rh_buf[RT_OFF_EPOCH_COUNT..RT_OFF_EPOCH_COUNT + 2].copy_from_slice(&1u16.to_le_bytes());
+        rh_buf[RT_OFF_LATEST_SLOT..RT_OFF_LATEST_SLOT + 8].copy_from_slice(&96u64.to_le_bytes());
+        rh_buf[RT_OFF_STABLE_SLOT..RT_OFF_STABLE_SLOT + 8].copy_from_slice(&96u64.to_le_bytes());
+        rh_buf[RT_OFF_STABLE_EPOCH_ID..RT_OFF_STABLE_EPOCH_ID + 8]
+            .copy_from_slice(&3u64.to_le_bytes());
+        rh_buf[RT_OFF_EPOCH_INTERVAL..RT_OFF_EPOCH_INTERVAL + 8]
+            .copy_from_slice(&32u64.to_le_bytes());
+        rh_buf[RT_OFF_LATEST_SUPER_ROOT..RT_OFF_LATEST_SUPER_ROOT + 32]
+            .copy_from_slice(&super_root);
+        rh_buf[RT_OFF_STABLE_SUPER_ROOT..RT_OFF_STABLE_SUPER_ROOT + 32]
+            .copy_from_slice(&super_root);
+        for l in 0..NUM_LANES {
+            let lr = fr_to_be_bytes(&lane_roots_fr[l]);
+            let cnt = if l == 0 { 3u64 } else { 0u64 };
+            rh_buf[RT_OFF_LATEST_LANE_ROOTS + l * 32..RT_OFF_LATEST_LANE_ROOTS + (l + 1) * 32]
+                .copy_from_slice(&lr);
+            rh_buf[RT_OFF_STABLE_LANE_ROOTS + l * 32..RT_OFF_STABLE_LANE_ROOTS + (l + 1) * 32]
+                .copy_from_slice(&lr);
+            rh_buf[RT_OFF_LATEST_LANE_COUNTS + l * 8..RT_OFF_LATEST_LANE_COUNTS + (l + 1) * 8]
+                .copy_from_slice(&cnt.to_le_bytes());
+            rh_buf[RT_OFF_STABLE_LANE_COUNTS + l * 8..RT_OFF_STABLE_LANE_COUNTS + (l + 1) * 8]
+                .copy_from_slice(&cnt.to_le_bytes());
+        }
+        rh_buf[RT_OFF_SLOT_RING..RT_OFF_SLOT_RING + 32].copy_from_slice(&super_root);
+        rh_buf[RT_OFF_SLOT_RING + 32..RT_OFF_SLOT_RING + 40].copy_from_slice(&96u64.to_le_bytes());
+        rh_buf[RT_OFF_EPOCH_RING..RT_OFF_EPOCH_RING + 32].copy_from_slice(&super_root);
+        rh_buf[RT_OFF_EPOCH_RING + 32..RT_OFF_EPOCH_RING + 40]
+            .copy_from_slice(&96u64.to_le_bytes());
+
+        let rh = GlobalRootHistory::decode_boxed(&rh_buf).unwrap();
+        let params = ProveHoldingsParams::new(
+            WSOL_MINT,
+            25_000_000_000,
+            "relay.audren.xyz",
+            chal,
+            2_000_000_000,
+        );
+        let proof =
+            prove_threshold_balance_from_store(&prover, &keys, &store, &rh, &params, &mut rng)
+                .expect("1-call store proof");
+        assert_eq!(proof.proofs.len(), 2);
+
+        let exp = BalanceProofVerifyExpectation::new(
+            WSOL_MINT,
+            25_000_000_000,
+            "relay.audren.xyz",
+            chal,
+        );
+        let summary = verify_threshold_balance_proof_on_chain(
+            &proof,
+            &exp,
+            &rh_buf,
+            &vec![false; balance_proof_rpc_accounts(&proof).unwrap().nullifier_pdas.len()],
+            Some(10),
+        )
+        .expect("on-chain verify");
+        assert_eq!(summary.proven_threshold, 25_000_000_000);
     }
 }

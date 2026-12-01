@@ -334,8 +334,8 @@ impl CompactWalletStore {
         serde_json::to_vec(self).map_err(|_| ClientError::InvalidEncoding("serialize store"))
     }
 
-    /// Restore compact store from persisted JSON bytes (backwards-compatible with legacy
-    /// snapshots containing `seen_nf_prefixes`, which are applied and immediately discarded).
+    /// Restore compact store from persisted JSON bytes (if `seen_nf_prefixes` is present in an
+    /// imported snapshot, prefixes are applied once and immediately discarded).
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, ClientError> {
         let mut wire: CompactWalletStoreWire = serde_json::from_slice(bytes)
             .map_err(|_| ClientError::InvalidEncoding("deserialize store"))?;

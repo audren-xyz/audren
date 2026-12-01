@@ -56,14 +56,14 @@ Audren is an open-source, self-custodial, zero-crank privacy protocol on Solana 
 
 ## Official SDKs (4 Languages, 1 Shared Conformance Spec)
 
-All four official Audren SDKs follow a **2-tier unopinionated architecture** — deterministic low-level protocol primitives (`keys & Bech32m aud1... addresses`, `12 PDAs & zero-copy decoders`, `GlobalRootHistory` snapshot selection, `auto-OpenPage` planning & tight CU helpers, `BN254 Groth16 prover & 9 instruction builders`, and `Mode 1 receipts, Mode 2 FVK & Mode 3 live ZK holdings proofs`) paired with opt-in wallet/DeFi planners (`selectInputNotes` / `planMultiNoteSpend` coin selection & multi-note consolidation, `AudrenSwapRouter` + `discoverIntermediateEscrowAtas`) without imposing a fixed wallet UX, RPC vendor, or gateway — and are verified byte-for-byte in CI against [`spec/test-vectors.json`](spec/test-vectors.json). Rust and TypeScript additionally ship the full batched ordinary-RPC `CompactWalletStore` sync engine & Rendezvous (HRW) decoy-padded Merkle witness builder; TypeScript (`@audren-xyz/sdk`) also ships the pure-JS `@noble/curves/bn254` Mode 3 holdings verifier (zero WASM), HTTP `AudrenGatewayClient` / `AudrenRelayClient`, and Solana Transaction v1 (`0x81`) compiler, while Swift and Kotlin expose `72` zero-panic UniFFI exports (`58` fallible + `14` infallible) proving natively from a prepared `4,611 B` witness:
+All four official Audren SDKs follow a **2-tier unopinionated architecture** — deterministic low-level protocol primitives (`keys & Bech32m aud1... addresses`, `12 PDAs & zero-copy decoders`, `GlobalRootHistory` snapshot selection, `auto-OpenPage` planning & tight CU helpers, `BN254 Groth16 prover & 9 instruction builders`, and `Mode 1 receipts, Mode 2 FVK & Mode 3 live ZK holdings proofs`) paired with opt-in wallet/DeFi planners (`selectInputNotes` / `planMultiNoteSpend` coin selection & multi-note consolidation, `AudrenSwapRouter` + `discoverIntermediateEscrowAtas`) without imposing a fixed wallet UX, RPC vendor, or gateway — and are verified byte-for-byte in CI against [`spec/test-vectors.json`](spec/test-vectors.json). Rust and TypeScript additionally ship the full batched ordinary-RPC `CompactWalletStore` sync engine & Rendezvous (HRW) decoy-padded Merkle witness builder; TypeScript (`@audren-xyz/sdk`) also ships the pure-JS `@noble/curves/bn254` Mode 3 holdings verifier (zero WASM), HTTP `AudrenGatewayClient` / `AudrenRelayClient`, and Solana Transaction v1 (`0x81`) compiler, while Swift and Kotlin expose `74` zero-panic UniFFI exports (`60` fallible + `14` infallible) proving natively from a prepared `4,611 B` witness and via 1-call Mode 3 store proving:
 
 | Language | Package Path | Engine | Target Runtime | Local Proof Speed (`17,861` R1CS) |
 |---|---|---|---|---|
 | **Rust** | [`crates/client/`](crates/client/README.md) | Native `audren-circuits` (`ark-groth16`) | Services, CLIs, bots, validators | ~90–140 ms |
 | **TypeScript** | [`packages/sdk/`](packages/sdk/README.md) (`@audren-xyz/sdk` + `@audren-xyz/sdk/prover`) | Zero-WASM pure-TS Poseidon core + `audren_circuits.wasm` (`2.4 MB`) | Browsers, Node 22+, Cloudflare Workers | ~2.0 s |
-| **Swift (iOS / macOS)** | [`packages/swift/`](packages/swift/README.md) (`AudrenSDK`) | UniFFI (`72` exports) over `crates/audren-ffi` (`audren-client`) | iOS 15+, macOS 13+ (`XCFramework` / SwiftPM) | ~120 ms |
-| **Kotlin (Android / JVM)** | [`packages/kotlin/`](packages/kotlin/README.md) (`xyz.audren.sdk`) | UniFFI + JNA (`72` exports) over `crates/audren-ffi` (`audren-client`) | Android API 24+ (`jniLibs`), JVM 21+ | ~120 ms |
+| **Swift (iOS / macOS)** | [`packages/swift/`](packages/swift/README.md) (`AudrenSDK`) | UniFFI (`74` exports) over `crates/audren-ffi` (`audren-client`) | iOS 15+, macOS 13+ (`XCFramework` / SwiftPM) | ~120 ms |
+| **Kotlin (Android / JVM)** | [`packages/kotlin/`](packages/kotlin/README.md) (`xyz.audren.sdk`) | UniFFI + JNA (`74` exports) over `crates/audren-ffi` (`audren-client`) | Android API 24+ (`jniLibs`), JVM 21+ | ~120 ms |
 
 Runnable examples for all 4 languages live in [`audren-xyz/examples`](https://github.com/audren-xyz/examples).
 
@@ -74,7 +74,7 @@ program/                On-chain sBPFv3 Solana program (#![no_std], pinocchio 0.
 crates/audren-core/     #![no_std] account layouts, 12 PDA seeds, 9 tags, tight CU budgets & 33 AudrenError codes
 crates/audren-circuits/ BN254 Groth16 JoinSplit4AryCircuit (17,861 R1CS), VK codegen, ceremony CLI & wasm32 prover
 crates/client/          Rust SDK (prover, CompactWalletStore, RPC scanner, Mode 3 holdings proofs, ExecViaEscrow, 18 LiteSVM E2E suites)
-crates/audren-ffi/      UniFFI native FFI layer (72 zero-panic exports) backing Swift & Kotlin + cross-SDK LiteSVM harness
+crates/audren-ffi/      UniFFI native FFI layer (74 zero-panic exports) backing Swift & Kotlin + cross-SDK LiteSVM harness
 packages/sdk/           TypeScript SDK (@audren-xyz/sdk zero-WASM core + @audren-xyz/sdk/idl + @audren-xyz/sdk/prover WASM prover; see packages/sdk/AGENTS.md)
 packages/swift/         Swift SDK (AudrenSDK SwiftPM package + iOS XCFramework; see packages/swift/AGENTS.md)
 packages/kotlin/        Kotlin SDK (xyz.audren.sdk Gradle/JVM + Android jniLibs; see packages/kotlin/AGENTS.md)

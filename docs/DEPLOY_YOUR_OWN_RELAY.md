@@ -23,7 +23,7 @@ Each deployment serves **one Solana cluster** (`CLUSTER="mainnet"` or `CLUSTER="
 
 ### Step 1 — Clone & Install
 
-Requires Node `>= 22` and `pnpm 10`:
+Requires Node `>= 22.13` and `pnpm 10`:
 
 ```bash
 git clone https://github.com/audren-xyz/gateway.git
@@ -50,8 +50,8 @@ solana airdrop 1 "$(solana-keygen pubkey hot-payer.json)" --url devnet
 HOT_SECRET_B64=$(node -e 'console.log(Buffer.from(JSON.parse(require("fs").readFileSync("hot-payer.json","utf8"))).toString("base64"))')
 
 # 3. Upload required secrets (never commit to git):
-echo "https://your-solana-rpc.example.com" | pnpm exec wrangler secret put RPC_URL
-echo "[\"${HOT_SECRET_B64}\"]" | pnpm exec wrangler secret put RELAYER_SECRETS_JSON
+printf '%s' "https://your-solana-rpc.example.com" | pnpm exec wrangler secret put RPC_URL
+printf '["%s"]' "$HOT_SECRET_B64" | pnpm exec wrangler secret put RELAYER_SECRETS_JSON
 
 # Optional secrets:
 # pnpm exec wrangler secret put SEND_RPC_URL          # Dedicated staked SWQoS / Jito / Sender landing RPC
@@ -61,7 +61,7 @@ echo "[\"${HOT_SECRET_B64}\"]" | pnpm exec wrangler secret put RELAYER_SECRETS_J
 # pnpm exec wrangler secret put ADMIN_TOKEN           # Enables GET /v1/stats and POST /v1/admin/refill
 ```
 
-For Mode 1 shielded `cm2` private transfer fees, keep your gateway's Audren master seed **offline** and export **only** its read-only `FullViewingKey` JSON (`{ "spendPkHex", "nkHex", "viewSkHex", "viewPkHex" }`) into the Worker secret `RELAYER_FVK_JSON`.
+For shielded `cm2` private transfer fees, keep your gateway's Audren master seed **offline** and export **only** its read-only Mode 2 `FullViewingKey` JSON (`{ "spendPkHex", "nkHex", "viewSkHex", "viewPkHex" }`) into the Worker secret `RELAYER_FVK_JSON`.
 
 ### Step 3 — Choose Your Operator Policy Rules
 
@@ -94,14 +94,14 @@ npx --yes @audren-xyz/gateway-conformance --url https://audren-gateway.<your-sub
 
 ## Step 5 — Connect Wallets & SDKs to Your Gateway
 
-- **In the Audren Web Vault (`/demo/`):** Click **Use your own gateway** (or open `https://audren.xyz/demo/?gateway=https://your-gateway.workers.dev&cluster=mainnet`), optionally add an origin-scoped session `x-api-key` or `Bearer` JWT, and save.
+- **In the Audren Web Vault (`/demo/`):** Click **Use your own gateway** (or open `https://audren.xyz/demo/?gateway=https://your-gateway.workers.dev&cluster=mainnet`), optionally add an origin-scoped session `x-api-key`, `Bearer` JWT, or `X-Audren-Holdings-Proof` Mode 3 header, and save.
 - **In `@audren-xyz/sdk`:**
 
 ```ts
 import { AudrenGatewayClient } from '@audren-xyz/sdk';
 
 const gateway = new AudrenGatewayClient('https://your-gateway.workers.dev', {
-  // Optional: apiKey: process.env.GATEWAY_API_KEY, or bearerToken: jwt
+  // Optional: apiKey, bearerToken, or Mode 3 holdingsProof (ThresholdBalanceProof | string)
 });
 const info = await gateway.getInfo('mainnet');
 console.log('Gateway spec:', info.spec);

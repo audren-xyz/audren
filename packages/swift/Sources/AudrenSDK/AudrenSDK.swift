@@ -750,13 +750,22 @@ public struct FfiBalanceProofExpectation: Equatable, Hashable {
     public var minThreshold: UInt64
     public var verifierDomain: String
     public var challenge: Data
+    /**
+     * Current Unix timestamp in seconds. When `None` (default), wall-clock `SystemTime::now()`
+     * is enforced fail-closed unless `disable_expiry_check` is explicitly set to `true`.
+     */
     public var nowUnix: UInt64?
+    public var disableExpiryCheck: Bool
     public var requireExpiry: Bool
     public var maxSubProofs: UInt32
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(programId: String, poolId: UInt32, mint: String, minThreshold: UInt64, verifierDomain: String, challenge: Data, nowUnix: UInt64?, requireExpiry: Bool, maxSubProofs: UInt32) {
+    public init(programId: String, poolId: UInt32 = UInt32(0), mint: String, minThreshold: UInt64, verifierDomain: String, challenge: Data, 
+        /**
+         * Current Unix timestamp in seconds. When `None` (default), wall-clock `SystemTime::now()`
+         * is enforced fail-closed unless `disable_expiry_check` is explicitly set to `true`.
+         */nowUnix: UInt64? = nil, disableExpiryCheck: Bool = false, requireExpiry: Bool = false, maxSubProofs: UInt32 = UInt32(8)) {
         self.programId = programId
         self.poolId = poolId
         self.mint = mint
@@ -764,6 +773,7 @@ public struct FfiBalanceProofExpectation: Equatable, Hashable {
         self.verifierDomain = verifierDomain
         self.challenge = challenge
         self.nowUnix = nowUnix
+        self.disableExpiryCheck = disableExpiryCheck
         self.requireExpiry = requireExpiry
         self.maxSubProofs = maxSubProofs
     }
@@ -791,6 +801,7 @@ public struct FfiConverterTypeFfiBalanceProofExpectation: FfiConverterRustBuffer
                 verifierDomain: FfiConverterString.read(from: &buf), 
                 challenge: FfiConverterData.read(from: &buf), 
                 nowUnix: FfiConverterOptionUInt64.read(from: &buf), 
+                disableExpiryCheck: FfiConverterBool.read(from: &buf), 
                 requireExpiry: FfiConverterBool.read(from: &buf), 
                 maxSubProofs: FfiConverterUInt32.read(from: &buf)
         )
@@ -804,6 +815,7 @@ public struct FfiConverterTypeFfiBalanceProofExpectation: FfiConverterRustBuffer
         FfiConverterString.write(value.verifierDomain, into: &buf)
         FfiConverterData.write(value.challenge, into: &buf)
         FfiConverterOptionUInt64.write(value.nowUnix, into: &buf)
+        FfiConverterBool.write(value.disableExpiryCheck, into: &buf)
         FfiConverterBool.write(value.requireExpiry, into: &buf)
         FfiConverterUInt32.write(value.maxSubProofs, into: &buf)
     }
@@ -2455,6 +2467,108 @@ public func FfiConverterTypeFfiPoolState_lower(_ value: FfiPoolState) -> RustBuf
 }
 
 
+public struct FfiProveHoldingsParams: Equatable, Hashable {
+    public var spendSk: Data
+    public var storeJson: String
+    public var rootHistoryAccountData: Data
+    public var programId: String?
+    public var poolId: UInt32
+    public var mint: String
+    public var minThreshold: UInt64
+    public var verifierDomain: String
+    public var challenge: Data
+    /**
+     * Proof expiry Unix timestamp in seconds. When `None` (default), defaults to `now + 900` (15 min);
+     * pass `Some(0)` to explicitly create a non-expiring proof.
+     */
+    public var expiresAtUnix: UInt64?
+    public var omitNf1: Bool
+    public var maxSubProofs: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(spendSk: Data, storeJson: String, rootHistoryAccountData: Data, programId: String? = nil, poolId: UInt32 = UInt32(0), mint: String, minThreshold: UInt64, verifierDomain: String, challenge: Data, 
+        /**
+         * Proof expiry Unix timestamp in seconds. When `None` (default), defaults to `now + 900` (15 min);
+         * pass `Some(0)` to explicitly create a non-expiring proof.
+         */expiresAtUnix: UInt64? = nil, omitNf1: Bool = false, maxSubProofs: UInt32 = UInt32(8)) {
+        self.spendSk = spendSk
+        self.storeJson = storeJson
+        self.rootHistoryAccountData = rootHistoryAccountData
+        self.programId = programId
+        self.poolId = poolId
+        self.mint = mint
+        self.minThreshold = minThreshold
+        self.verifierDomain = verifierDomain
+        self.challenge = challenge
+        self.expiresAtUnix = expiresAtUnix
+        self.omitNf1 = omitNf1
+        self.maxSubProofs = maxSubProofs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiProveHoldingsParams: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiProveHoldingsParams: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiProveHoldingsParams {
+        return
+            try FfiProveHoldingsParams(
+                spendSk: FfiConverterData.read(from: &buf), 
+                storeJson: FfiConverterString.read(from: &buf), 
+                rootHistoryAccountData: FfiConverterData.read(from: &buf), 
+                programId: FfiConverterOptionString.read(from: &buf), 
+                poolId: FfiConverterUInt32.read(from: &buf), 
+                mint: FfiConverterString.read(from: &buf), 
+                minThreshold: FfiConverterUInt64.read(from: &buf), 
+                verifierDomain: FfiConverterString.read(from: &buf), 
+                challenge: FfiConverterData.read(from: &buf), 
+                expiresAtUnix: FfiConverterOptionUInt64.read(from: &buf), 
+                omitNf1: FfiConverterBool.read(from: &buf), 
+                maxSubProofs: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiProveHoldingsParams, into buf: inout [UInt8]) {
+        FfiConverterData.write(value.spendSk, into: &buf)
+        FfiConverterString.write(value.storeJson, into: &buf)
+        FfiConverterData.write(value.rootHistoryAccountData, into: &buf)
+        FfiConverterOptionString.write(value.programId, into: &buf)
+        FfiConverterUInt32.write(value.poolId, into: &buf)
+        FfiConverterString.write(value.mint, into: &buf)
+        FfiConverterUInt64.write(value.minThreshold, into: &buf)
+        FfiConverterString.write(value.verifierDomain, into: &buf)
+        FfiConverterData.write(value.challenge, into: &buf)
+        FfiConverterOptionUInt64.write(value.expiresAtUnix, into: &buf)
+        FfiConverterBool.write(value.omitNf1, into: &buf)
+        FfiConverterUInt32.write(value.maxSubProofs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiProveHoldingsParams_lift(_ buf: RustBuffer) throws -> FfiProveHoldingsParams {
+    return try FfiConverterTypeFfiProveHoldingsParams.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiProveHoldingsParams_lower(_ value: FfiProveHoldingsParams) -> RustBuffer {
+    return FfiConverterTypeFfiProveHoldingsParams.lower(value)
+}
+
+
 public struct FfiRootSnapshotChoice: Equatable, Hashable {
     public var ringKind: UInt8
     public var ringIdx: UInt8
@@ -4085,6 +4199,16 @@ public func deriveExtraAccountMetaListPdaFfi(mint: String, hookProgramId: String
     )
 })
 }
+public func deriveGatewayHoldingsChallengeFfi(verifierDomain: String, mintB58: String, bucketIndex: UInt64)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_derive_gateway_holdings_challenge_ffi(
+        FfiConverterString.lower(verifierDomain),
+        FfiConverterString.lower(mintB58),
+        FfiConverterUInt64.lower(bucketIndex),uniffiCallStatus
+    )
+})
+}
 public func deriveKeysFromSeed(seed: Data)throws  -> FfiAudrenKeys  {
     return try  FfiConverterTypeFfiAudrenKeys_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
@@ -4388,6 +4512,14 @@ public func proveJoinsplitWitnessBytes(witness4611: Data, seed32: Data)throws  -
     )
 })
 }
+public func proveThresholdBalanceFromStoreFfi(params: FfiProveHoldingsParams)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_prove_threshold_balance_from_store_ffi(
+        FfiConverterTypeFfiProveHoldingsParams_lower(params),uniffiCallStatus
+    )
+})
+}
 public func recommendedCuLimitDeposit(hasTransferHook: Bool, openPageCount: UInt32, createAtaCount: UInt32, createToken2022AtaCount: UInt32, bumps: Data) -> UInt32  {
     return try!  FfiConverterUInt32.lift(try! rustCall() {
         uniffiCallStatus in
@@ -4606,6 +4738,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_derive_extra_account_meta_list_pda_ffi() != 6632) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_audren_ffi_checksum_func_derive_gateway_holdings_challenge_ffi() != 16006) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_audren_ffi_checksum_func_derive_keys_from_seed() != 16134) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4699,6 +4834,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_prove_joinsplit_witness_bytes() != 37274) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_audren_ffi_checksum_func_prove_threshold_balance_from_store_ffi() != 51046) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_audren_ffi_checksum_func_recommended_cu_limit_deposit() != 58170) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4764,6 +4902,13 @@ extension FfiDefiSessionKeypair: CustomStringConvertible, CustomDebugStringConve
 extension FfiFullViewingKey: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String {
         "FfiFullViewingKey(spendPk=<32B>, nk=<REDACTED>, viewSk=<REDACTED>, viewPk=<32B>)"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiProveHoldingsParams: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiProveHoldingsParams(spendSk=<REDACTED>, storeJson=<REDACTED>, rootHistoryAccountData=<\(rootHistoryAccountData.count)B>, programId=\(String(describing: programId)), poolId=\(poolId), mint=\(mint), minThreshold=\(minThreshold), verifierDomain=\(verifierDomain), expiresAtUnix=\(String(describing: expiresAtUnix)), omitNf1=\(omitNf1), maxSubProofs=\(maxSubProofs))"
     }
     public var debugDescription: String { description }
 }

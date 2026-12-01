@@ -6,17 +6,27 @@ import { fileURLToPath } from 'node:url';
 
 import {
   AUDREN_PROGRAM_ID,
+  AudrenBalanceProofError,
+  AudrenGatewayClient,
+  BALANCE_PROOF_CHALLENGE_HTTP_HEADER,
+  BALANCE_PROOF_HTTP_HEADER,
   BALANCE_PROOF_SCHEMA,
+  CompactWalletStore,
   ROOT_RING_EPOCH,
   WSOL_MINT,
   base58Decode,
   buildHistoricalWitness4Ary,
+  buildThresholdBalanceWitnesses,
   computeBalanceProofCtxHash,
   computeMerkleRoot4Ary,
   computeNoteCommitment,
   computeRealNullifier,
+  computeSubtree256Root,
+  computeSuperRoot4Ary,
   decodeBalanceProofHeader,
+  decodeGlobalRootHistory,
   deriveAssetId,
+  deriveGatewayHoldingsChallenge,
   deriveKeysFromSeed,
   deriveStealthOwner,
   encodeBalanceProofHeader,
@@ -24,7 +34,9 @@ import {
   frToBeBytes,
   getBalanceProofRpcAccounts,
   planThresholdBalanceProof,
+  poseidon4,
   verifyGroth16Proof192,
+  verifyHoldings,
   verifyThresholdBalanceProofCrypto,
   verifyThresholdBalanceProofOnChain,
   ZERO_HASHES_4ARY,
@@ -32,6 +44,7 @@ import {
 import {
   AudrenWasmProver,
   proveAssetOwnership,
+  proveHoldings,
   proveThresholdBalance,
 } from '../dist/prover-entry.js';
 
@@ -184,25 +197,103 @@ test('Mode 3 conformance: pure-JS @noble/curves/bn254 verifies spec/test-vectors
     /already spent/,
   );
 
-  // Expired, wrong domain, wrong challenge, higher threshold MUST fail
+  // Custom fetchMultipleAccountsWithOwner centralizes owner filtering inside the SDK:
+  // defeats 1-lamport SystemProgram dust AND catches 0-byte program-owned spent NullifierPDAs.
+  const ownerFilteredDust = await verifyHoldings(bp.header_b64url, {
+    ...expected,
+    minThreshold: undefined, // defaults to 1n
+    challenge: [`0x${'11'.repeat(32)}`, `0x${bp.challenge_hex}`], // candidate list + 0x prefix
+  }, {
+    fetchMultipleAccountsWithOwner: async () => [
+      { owner: vectors.program_id, data: rhBytes },
+      { owner: '11111111111111111111111111111111', data: new Uint8Array(0) },
+      null,
+    ],
+    maxRootAgeSlots: 0n,
+  });
+  assert.equal(ownerFilteredDust.provenThreshold, BigInt(bp.min_threshold));
+
+  await assert.rejects(
+    () =>
+      verifyHoldings(bp.header_b64url, expected, {
+        fetchMultipleAccountsWithOwner: async () => [
+          { owner: vectors.program_id, data: rhBytes },
+          { owner: vectors.program_id, data: new Uint8Array(0) },
+          null,
+        ],
+        maxRootAgeSlots: 0n,
+      }),
+    (err) => err instanceof AudrenBalanceProofError && err.code === 'NOTE_SPENT',
+  );
+
+  // HTTP 302 redirect on Solana RPC MUST reject with RPC_ERROR (redirect: 'manual')
+  await assert.rejects(
+    () =>
+      verifyHoldings(bp.proof, expected, {
+        rpcUrl: 'https://rpc.example.invalid',
+        fetchImpl: async () => ({
+          ok: false,
+          status: 302,
+          type: 'basic',
+          body: { cancel: async () => {} },
+        }),
+      }),
+    (err) => err instanceof AudrenBalanceProofError && err.code === 'RPC_ERROR',
+  );
+
+  // Default wall-clock expiry check is active when nowUnix is omitted (undefined),
+  // and disabled only when nowUnix: null is explicitly passed.
+  const expiredProof = { ...bp.proof, expiresAtUnix: 100 };
+  assert.throws(
+    () =>
+      verifyThresholdBalanceProofCrypto(expiredProof, {
+        ...expected,
+        nowUnix: undefined,
+      }),
+    (err) => err instanceof AudrenBalanceProofError && err.code === 'EXPIRED',
+  );
+
+  // String expiresAtUnix in JSON, NaN maxSubProofs, and excessive base64url padding MUST reject
+  assert.throws(
+    () =>
+      verifyThresholdBalanceProofCrypto(
+        { ...bp.proof, expiresAtUnix: String(bp.proof.expiresAtUnix) },
+        expected,
+      ),
+    (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_FORMAT',
+  );
+  assert.throws(
+    () =>
+      verifyThresholdBalanceProofCrypto(bp.proof, {
+        ...expected,
+        maxSubProofs: Number.NaN,
+      }),
+    (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_FORMAT',
+  );
+  assert.throws(
+    () => decodeBalanceProofHeader(`${bp.header_b64url}===`),
+    (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_FORMAT',
+  );
+
+  // Expired, wrong domain, wrong challenge, higher threshold MUST fail with typed codes
   assert.throws(
     () => verifyThresholdBalanceProofCrypto(bp.proof, { ...expected, nowUnix: 2_000_000_001 }),
-    /expired/,
+    (err) => err instanceof AudrenBalanceProofError && err.code === 'EXPIRED',
   );
   assert.throws(
     () => verifyThresholdBalanceProofCrypto(bp.proof, { ...expected, verifierDomain: 'evil.example' }),
-    /verifierDomain mismatch/,
+    (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_PROOF',
   );
   assert.throws(
     () => verifyThresholdBalanceProofCrypto(bp.proof, { ...expected, minThreshold: BigInt(bp.min_threshold) + 1n }),
-    /below verifier requirement/,
+    (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_PROOF',
   );
 });
 
 test('Mode 3 end-to-end WASM proveAssetOwnership (>= 1) & 4-note >= 20 SOL bundle + pure-JS verify', async () => {
   const prover = await AudrenWasmProver.init({
     wasmBytes: fs.readFileSync(path.join(repoRoot, 'packages/sdk/wasm/audren_circuits.wasm')),
-    pkBytes: fs.readFileSync(path.join(repoRoot, 'packages/sdk/wasm/audren_joinsplit.pk')),
+    pkCompressed: fs.readFileSync(path.join(repoRoot, 'packages/sdk/wasm/audren_joinsplit.pk')),
   });
   try {
     const keys = deriveKeysFromSeed(new Uint8Array(32).fill(0x55));
@@ -337,6 +428,7 @@ test('Mode 3 end-to-end WASM proveAssetOwnership (>= 1) & 4-note >= 20 SOL bundl
             minThreshold: 12_000_000_000n,
             verifierDomain: 'gateway.audren.xyz',
             challenge,
+            nowUnix: 1_900_000_000,
           },
         ),
       /pairing verification failed/,
@@ -352,9 +444,190 @@ test('Mode 3 end-to-end WASM proveAssetOwnership (>= 1) & 4-note >= 20 SOL bundl
             minThreshold: 20_000_000_000n,
             verifierDomain: 'gateway.audren.xyz',
             challenge,
+            nowUnix: 1_900_000_000,
           },
         ),
       /duplicate nullifier/,
+    );
+
+    // Negative: mixed mints / mixed pools rejected by planner; duplicate note fails fast in witness builder
+    const mixedMint = [...notes];
+    mixedMint[1] = { ...notes[1], mint: new Uint8Array(32).fill(0xcd) };
+    assert.equal(planThresholdBalanceProof(mixedMint, 1n), null);
+    const mixedPool = [...notes];
+    mixedPool[1] = { ...notes[1], poolId: 1 };
+    assert.equal(planThresholdBalanceProof(mixedPool, 1n), null);
+    assert.throws(
+      () =>
+        buildThresholdBalanceWitnesses({
+          keys,
+          mint: WSOL_MINT,
+          minThreshold: 6_000_000_000n,
+          verifierDomain: 'audren.xyz',
+          challenge,
+          subInputs: [
+            {
+              notes: [notes[0]],
+              merklePaths: [paths[0]],
+              subThreshold: 3_000_000_000n,
+              superRoot: superRootBytes,
+              rootRingKind: ROOT_RING_EPOCH,
+              rootRingIdx: 0,
+            },
+            {
+              notes: [notes[0]],
+              merklePaths: [paths[0]],
+              subThreshold: 3_000_000_000n,
+              superRoot: superRootBytes,
+              rootRingKind: ROOT_RING_EPOCH,
+              rootRingIdx: 0,
+            },
+          ],
+        }),
+      (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_PROOF',
+    );
+
+    // 3. Effortless 1-call proveHoldings(prover, { keys, store, rootHistory, ... }) + Gateway header
+    const store = new CompactWalletStore(0, 0n);
+    store.lanes[0].frontierLeaves = notes.map((n) => n.commitment);
+    store.lanes[0].nextMemoLeaf = 4n;
+    store.notes = notes;
+    let lane0Root = computeSubtree256Root(cms, 4);
+    for (let lvl = 4; lvl < 18; lvl++) {
+      lane0Root = poseidon4(lane0Root, ZERO_HASHES_4ARY[lvl], ZERO_HASHES_4ARY[lvl], ZERO_HASHES_4ARY[lvl]);
+    }
+    const allLaneRoots = Array.from({ length: 16 }, (_, l) => (l === 0 ? lane0Root : ZERO_HASHES_4ARY[18]));
+    const storeSuperRoot = frToBeBytes(computeSuperRoot4Ary(allLaneRoots));
+    const rhRaw = hexToBytes(vectors.root_history.raw_hex);
+    const decodedTemplate = decodeGlobalRootHistory(rhRaw);
+    const laneRootsBytes = allLaneRoots.map((r) => frToBeBytes(r));
+    const laneCounts = Array.from({ length: 16 }, (_, l) => (l === 0 ? 4n : 0n));
+    const storeRootHistory = {
+      ...decodedTemplate,
+      slotCursor: 0,
+      epochCursor: 0,
+      slotCount: 1,
+      epochCount: 1,
+      latestSlot: 96n,
+      stableSlot: 96n,
+      stableEpochId: 3n,
+      epochInterval: 32n,
+      latestSuperRoot: storeSuperRoot,
+      stableSuperRoot: storeSuperRoot,
+      latestLaneRoots: laneRootsBytes,
+      stableLaneRoots: laneRootsBytes,
+      latestLaneCounts: laneCounts,
+      stableLaneCounts: laneCounts,
+      slotRing: [{ superRoot: storeSuperRoot, slot: 96n }],
+      epochRing: [{ superRoot: storeSuperRoot, slot: 96n }],
+    };
+
+    const gwChallenge = deriveGatewayHoldingsChallenge('relay.audren.xyz', WSOL_MINT, 42n);
+    assert.equal(gwChallenge.byteLength, 32);
+    assert.throws(() => deriveGatewayHoldingsChallenge('relay.audren.xyz', WSOL_MINT, -1n));
+    assert.equal(BALANCE_PROOF_CHALLENGE_HTTP_HEADER, 'X-Audren-Holdings-Challenge');
+
+    const progressEvents = [];
+    const oneCall = await proveHoldings(prover, {
+      keys,
+      store,
+      rootHistory: storeRootHistory,
+      mint: WSOL_MINT,
+      minThreshold: 20_000_000_000n,
+      verifierDomain: 'relay.audren.xyz',
+      challenge: gwChallenge,
+      ttlSec: 900,
+      onProgress: (done, total) => progressEvents.push([done, total]),
+    });
+    assert.deepEqual(progressEvents, [[1, 2], [2, 2]]);
+    assert.equal(oneCall.proof.proofs.length, 2);
+    const verifiedOneCall = verifyThresholdBalanceProofCrypto(oneCall.header, {
+      mint: WSOL_MINT,
+      minThreshold: 20_000_000_000n,
+      verifierDomain: 'relay.audren.xyz',
+      challenge: gwChallenge,
+      requireExpiry: true,
+    });
+    assert.equal(verifiedOneCall.provenThreshold, 20_000_000_000n);
+
+    // AudrenGatewayClient automatically attaches X-Audren-Holdings-Proof on getFeeQuote & submit
+    let seenHeader = null;
+    const gwClient = new AudrenGatewayClient('https://relay.example.invalid', {
+      holdingsProof: oneCall.proof,
+      fetch: async (_url, init) => {
+        seenHeader = new Headers(init?.headers).get(BALANCE_PROOF_HTTP_HEADER);
+        return new Response(JSON.stringify({ ok: true, cluster: 'mainnet', op: 'transfer', billingMode: 'sponsored', feeSide: 'shielded_cm2', feeMint: WSOL_MINT, feeTokenProgram: null, feeRecipient: null, feeShieldedAddress: null, feeRecipientExists: false, needsFeeAtaSetup: false, relayerFee: '0', feeBps: 0, estimatedRelayCostLamports: '0', estimatedRelayCostUsd: 0, reason: 'vip' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
+    });
+    await gwClient.getFeeQuote({ op: 'transfer' });
+    assert.equal(seenHeader, oneCall.header);
+
+    // Regression A1: fail-closed on malformed RPC entries (missing owner, bad data encoding, null data on owned entry)
+    await assert.rejects(
+      () =>
+        verifyHoldings(
+          oneCall.header,
+          { mint: WSOL_MINT, minThreshold: 20_000_000_000n, verifierDomain: 'relay.audren.xyz', challenge: gwChallenge, nowUnix: null },
+          {
+            rpcUrl: 'https://rpc.example.invalid',
+            fetchImpl: async () =>
+              new Response(JSON.stringify(null), { status: 200, headers: { 'content-type': 'application/json' } }),
+          },
+        ),
+      (err) => err instanceof AudrenBalanceProofError && err.code === 'RPC_ERROR',
+    );
+    await assert.rejects(
+      () =>
+        verifyHoldings(
+          oneCall.header,
+          { mint: WSOL_MINT, minThreshold: 20_000_000_000n, verifierDomain: 'relay.audren.xyz', challenge: gwChallenge, nowUnix: null },
+          {
+            rpcUrl: 'https://rpc.example.invalid',
+            fetchImpl: async () =>
+              new Response(
+                JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: 1,
+                  result: {
+                    value: [
+                      { data: ['', 'base64'], owner: AUDREN_PROGRAM_ID },
+                      { data: ['', 'base64'] }, // missing owner MUST throw RPC_ERROR, never fail open as unspent!
+                      null,
+                      null,
+                      null,
+                    ],
+                  },
+                }),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+              ),
+          },
+        ),
+      (err) => err instanceof AudrenBalanceProofError && err.code === 'RPC_ERROR',
+    );
+    await assert.rejects(
+      () =>
+        verifyHoldings(
+          oneCall.header,
+          { mint: WSOL_MINT, minThreshold: 20_000_000_000n, verifierDomain: 'relay.audren.xyz', challenge: gwChallenge, nowUnix: null },
+          {
+            fetchMultipleAccountsWithOwner: async () => [
+              { owner: AUDREN_PROGRAM_ID, data: new Uint8Array(0) },
+              { owner: AUDREN_PROGRAM_ID, data: null }, // malformed null data MUST throw RPC_ERROR
+              null,
+              null,
+              null,
+            ],
+          },
+        ),
+      (err) => err instanceof AudrenBalanceProofError && err.code === 'RPC_ERROR',
+    );
+    // Regression A5: missing/invalid poolId rejected with typed INVALID_FORMAT before PDA derivation
+    assert.throws(
+      () => getBalanceProofRpcAccounts({ ...oneCall.proof, poolId: -1 }),
+      (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_FORMAT',
     );
   } finally {
     prover.dispose();

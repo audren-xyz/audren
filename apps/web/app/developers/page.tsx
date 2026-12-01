@@ -5,7 +5,7 @@ import { breadcrumbList, jsonLdScript, pageAlternates } from '@/lib/seo'
 export const metadata: Metadata = {
   title: 'Solana Privacy SDKs: TypeScript, Rust, Swift & Kotlin',
   description:
-    'Integrate private SOL, SPL, and Token-2022 transfers and shielded DeFi in minutes with @audren-xyz/sdk, Rust, Swift, Kotlin, WASM Groth16, and Codama IDLs.',
+    'Integrate private SOL, SPL, and Token-2022 transfers, shielded DeFi, and Mode 3 live ZK proofs of holdings with @audren-xyz/sdk, Rust, Swift, Kotlin, WASM Groth16, and Codama IDLs.',
   alternates: pageAlternates('https://audren.xyz/developers/'),
   openGraph: {
     title: 'Solana Privacy SDKs: TypeScript, Rust, Swift & Kotlin · Audren',

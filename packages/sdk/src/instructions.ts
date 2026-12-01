@@ -858,7 +858,7 @@ export function computeRouterAccountsHash(routerAccounts: readonly RouterAccount
 
 /**
  * Exact `ExecViaEscrow` (`Tag 6`) `ctx_hash` matching `program/src/lib.rs` bit-for-bit
- * (binds `vkId`, protocol-neutral Native SOL / SPL / Token-2022 `v1.5.0` flags, `72 B` `dynMemoMask`).
+ * (binds `vkId`, protocol-neutral Native SOL / SPL / Token-2022 execution flags, `72 B` `dynMemoMask`).
  *
  * Applies Solana's transaction-wide writability promotion across `escrowPda`,
  * `relayerFeeRecipient`, `extraWritablePubkeys`, and duplicate writable `routerAccounts`
@@ -872,15 +872,15 @@ export function computeExecCtxHash(params: {
   escrowShard: number;
   changeMask: number;
   feeOnOutput: boolean;
-  /** v1.5.0: mint a lossless `AUD1RFD1` shielded refund note for any unconsumed input leftover. */
+  /** Mint a lossless `AUD1RFD1` shielded refund note for any unconsumed input leftover. */
   refundLeftover?: boolean;
-  /** v1.5.0: pure-outflow action (`actual_out == 0`, e.g. loan repayment, margin top-up, burn). */
+  /** Pure-outflow action (`actual_out == 0`, e.g. loan repayment, margin top-up, burn). */
   zeroOutput?: boolean;
-  /** v1.5.0: unwrap WSOL via 1-shot `audren_unwrap` PDA so external CPI spends Native SOL from `escrow`. */
+  /** Unwrap WSOL via 1-shot `audren_unwrap` PDA so external CPI spends Native SOL from `escrow`. */
   nativeSolIn?: boolean;
-  /** v1.5.0: external CPI delivers Native SOL to `escrow`, wrapped atomically via `SyncNative` into `vault_wsol_ata`. */
+  /** External CPI delivers Native SOL to `escrow`, wrapped atomically via `SyncNative` into `vault_wsol_ata`. */
   nativeSolOut?: boolean;
-  /** v1.5.0: separate Token-2022 `TransferHook` accounts from `routerAccounts`. */
+  /** Separate Token-2022 `TransferHook` accounts from `routerAccounts`. */
   separateHookAccounts?: boolean;
   /** Optional `TransferHook` accounts (writable entries promoted onto `routerAccounts` matching Solana tx writability union). */
   hookAccounts?: readonly RouterAccountMeta[];

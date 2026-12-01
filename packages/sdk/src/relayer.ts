@@ -9,6 +9,11 @@
  */
 
 import type { RouterAccountMeta, RouterSwapInstruction } from './swap.js';
+import {
+  BALANCE_PROOF_HTTP_HEADER,
+  encodeBalanceProofHeader,
+  type ThresholdBalanceProof,
+} from './balance-proof.js';
 
 export type RelayCluster = 'mainnet' | 'devnet';
 export type RelayAggregatorId = 'jupiter' | 'bedrock' | 'dflow' | 'titan' | 'okx';
@@ -296,10 +301,21 @@ export interface AudrenRelayClientOptions {
   apiKey?: string;
   /** Sent as `Authorization: Bearer <token>` on every gateway request. */
   bearerToken?: string;
+  /** Sent as `X-Audren-Holdings-Proof` on every gateway request (accepts a `ThresholdBalanceProof` object or pre-encoded header string). */
+  holdingsProof?: ThresholdBalanceProof | string;
   /** Additional static headers merged into every gateway request (e.g., `payment-signature`, `x-kyc-token`). */
   headers?: Record<string, string>;
   /** Optional custom `fetch` implementation. Defaults dynamically to `globalThis.fetch`. */
   fetch?: typeof globalThis.fetch;
+}
+
+export interface RelayRequestOptions {
+  /** Optional per-request Mode 3 holdings proof sent as `X-Audren-Holdings-Proof` (overrides constructor `holdingsProof`). */
+  holdingsProof?: ThresholdBalanceProof | string;
+  /** Additional per-request headers. */
+  headers?: HeadersInit;
+  /** Optional per-request `AbortSignal`. */
+  signal?: AbortSignal;
 }
 
 /** Audited production swap aggregator router programs supported by Audren `ExecViaEscrow`. */
@@ -409,6 +425,15 @@ export class AudrenRelayClient {
     const bearerToken = options?.bearerToken?.trim();
     if (bearerToken) {
       merged.set('authorization', `Bearer ${bearerToken}`);
+    }
+    if (options?.holdingsProof) {
+      const encoded =
+        typeof options.holdingsProof === 'string'
+          ? options.holdingsProof.trim()
+          : encodeBalanceProofHeader(options.holdingsProof);
+      if (encoded) {
+        merged.set(BALANCE_PROOF_HTTP_HEADER, encoded);
+      }
     }
     const pairs: Array<readonly [string, string]> = [];
     merged.forEach((value, key) => {
@@ -535,13 +560,47 @@ export class AudrenRelayClient {
     return parsed as T;
   }
 
-  async getHealth(): Promise<RelayHealthResponse> {
-    return this.requestJson<RelayHealthResponse>('/health');
+  private mergeRequestOptions(
+    baseHeaders?: Record<string, string>,
+    options?: RelayRequestOptions,
+  ): RequestInit | undefined {
+    if (!baseHeaders && !options) return undefined;
+    const headers = new Headers(baseHeaders);
+    if (options?.headers) {
+      const extra = new Headers(options.headers);
+      extra.forEach((value, key) => {
+        headers.set(key, value);
+      });
+    }
+    if (options?.holdingsProof) {
+      const encoded =
+        typeof options.holdingsProof === 'string'
+          ? options.holdingsProof.trim()
+          : encodeBalanceProofHeader(options.holdingsProof);
+      if (encoded) {
+        headers.set(BALANCE_PROOF_HTTP_HEADER, encoded);
+      }
+    }
+    const hasHeaders = Array.from(headers.keys()).length > 0;
+    return {
+      ...(hasHeaders ? { headers } : {}),
+      ...(options?.signal ? { signal: options.signal } : {}),
+    };
   }
 
-  async getInfo(cluster?: RelayCluster): Promise<RelayInfoResponse> {
+  async getHealth(options?: RelayRequestOptions): Promise<RelayHealthResponse> {
+    return this.requestJson<RelayHealthResponse>(
+      '/health',
+      this.mergeRequestOptions(undefined, options),
+    );
+  }
+
+  async getInfo(cluster?: RelayCluster, options?: RelayRequestOptions): Promise<RelayInfoResponse> {
     const query = cluster ? `?cluster=${encodeURIComponent(cluster)}` : '';
-    return this.requestJson<RelayInfoResponse>(`/v1/info${query}`);
+    return this.requestJson<RelayInfoResponse>(
+      `/v1/info${query}`,
+      this.mergeRequestOptions(undefined, options),
+    );
   }
 
   /**
@@ -557,7 +616,10 @@ export class AudrenRelayClient {
     return this.requestJson<Record<string, unknown>>('/v1/stats');
   }
 
-  async getFeeQuote(params: RelayFeeQuoteRequest): Promise<RelayFeeQuoteResponse> {
+  async getFeeQuote(
+    params: RelayFeeQuoteRequest,
+    options?: RelayRequestOptions,
+  ): Promise<RelayFeeQuoteResponse> {
     const query: Record<string, string> = {
       op: params.op,
     };
@@ -586,7 +648,10 @@ export class AudrenRelayClient {
       query.targetProgramId = params.targetProgramId;
     }
     const qs = new URLSearchParams(query);
-    return this.requestJson<RelayFeeQuoteResponse>(`/v1/fee-quote?${qs.toString()}`);
+    return this.requestJson<RelayFeeQuoteResponse>(
+      `/v1/fee-quote?${qs.toString()}`,
+      this.mergeRequestOptions(undefined, options),
+    );
   }
 
   /**
@@ -645,7 +710,10 @@ export class AudrenRelayClient {
     return res;
   }
 
-  async submitRelayedInstruction(params: RelaySubmitRequest): Promise<RelaySubmitResponse> {
+  async submitRelayedInstruction(
+    params: RelaySubmitRequest,
+    options?: RelayRequestOptions,
+  ): Promise<RelaySubmitResponse> {
     const hasBatch = Array.isArray(params.instructions) && params.instructions.length > 0;
     const hasAnySingle = Boolean(params.instructionDataB64 !== undefined || params.accounts !== undefined);
     const hasSingle = Boolean(params.instructionDataB64 && params.accounts);
@@ -657,9 +725,10 @@ export class AudrenRelayClient {
     if (!hasBatch && !hasSingle) {
       throw new Error('RelaySubmitRequest requires either (instructionDataB64, accounts) or non-empty instructions');
     }
+    const reqInit = this.mergeRequestOptions({ 'content-type': 'application/json' }, options);
     return this.requestJson<RelaySubmitResponse>('/v1/relay/submit', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      ...reqInit,
       body: JSON.stringify(params),
     });
   }

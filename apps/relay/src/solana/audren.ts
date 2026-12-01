@@ -127,7 +127,7 @@ import {
 import type { SolanaAccountMeta, SolanaInstruction } from '../types'
 
 // ============================================================================
-// Audren v1.5.0 Protocol Constants, PDAs & Wire Parsers
+// Audren v1 Protocol Constants, PDAs & Wire Parsers
 // Verified byte-for-byte against `crates/audren-core` and `program/src/lib.rs`
 // ============================================================================
 
@@ -720,7 +720,7 @@ export interface ParsedTransactMeta extends ParsedPageAccounts {
 }
 
 /**
- * Parse Tag 5 (`Transact`) v1.3.0 wire payload & fixed/outflow/rollover account layout.
+ * Parse Tag 5 (`Transact`) wire payload & fixed/outflow/rollover account layout.
  * Wire (`380 + popcount(output_mask) * 106 B`):
  *   [0] tag(5), [1..5] pool_id, [5] vk_id, [6] out_lane_id, [7] output_mask,
  *   [8] asset_mode (0=PRIVATE, 1=PUBLIC), [9] flags (bits 0..2 rollover, bit 3 WITHDRAW_FLAG_UNWRAP_WSOL),
@@ -936,7 +936,7 @@ export interface ParsedExecEscrowMeta extends ParsedPageAccounts {
 }
 
 /**
- * Parse Tag 6 (`ExecViaEscrow`) v1.5.0 protocol-neutral SPL / Token-2022 / Native SOL wire payload & account layout.
+ * Parse Tag 6 (`ExecViaEscrow`) protocol-neutral SPL / Token-2022 / Native SOL wire payload & account layout.
  * Wire (`560 + (extended ? 1 : 0) + (separateHookAccounts ? 1 : 0) + router_ix_len + popcount(change_mask) * 106 B`):
  *   [0] tag(6), [1..5] pool_id, [5] vk_id, [6] out_lane_id, [7] escrow_shard,
  *   [8] change_mask, [9] flags (bits 0..2 rollover, bit 3 FEE_ON_OUTPUT, bit 4 REFUND_LEFTOVER,

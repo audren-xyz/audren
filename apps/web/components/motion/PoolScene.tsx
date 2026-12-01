@@ -191,25 +191,25 @@ const SCENES: Record<PoolCaseId, readonly [StepDef, StepDef, StepDef]> = {
   receipt: [
     {
       caption:
-        'You pick one note and export its opening: the token, the amount, its one-time owner key and the random blinding that sealed it.',
-      packets: [{ id: 'rcpt', from: 'device', to: 'outB', label: '1-note receipt', tone: 'key' }],
-      device: { note: '500 USDC · invoice 114', detail: 'Opening one note' },
-      outB: { title: 'Accountant', body: 'Waiting for a receipt', settled: 'Receipt received', tone: 'private' },
+        'Your device proves live shielded holdings (>= 20 SOL or hidden asset) in a local BN254 Groth16 proof with zero on-chain transaction, bound to the verifier domain and challenge.',
+      packets: [{ id: 'rcpt', from: 'device', to: 'outB', label: 'ZK >= 20 SOL', tone: 'proof' }],
+      device: { note: '42 SOL shielded', detail: 'Proving >= 20 SOL' },
+      outB: { title: 'Verifier', body: 'Waiting for proof', settled: 'Header received', tone: 'private' },
     },
     {
       caption:
-        'The accountant hashes it once and finds the identical commitment already on Solana. A match proves this exact note was created on-chain; it does not show whether it is still unspent or who holds it now.',
-      packets: [{ id: 'hash', from: 'outB', to: 'pool', label: 'Poseidon5 hash', tone: 'proof' }],
+        'The verifier checks the BN254 pairing in pure JavaScript (~30 ms, zero WASM) and queries GlobalRootHistory plus 0-byte NullifierPDAs in one batched Solana RPC call to confirm the backing notes are still unspent.',
+      packets: [{ id: 'hash', from: 'outB', to: 'pool', label: '1 RPC batch', tone: 'proof' }],
       match: true,
-      device: { note: '500 USDC · invoice 114', detail: 'Shared one note' },
-      outB: { title: 'Accountant', body: 'Hashing the receipt…', settled: 'Matches on-chain', tone: 'private' },
+      device: { note: '42 SOL shielded', detail: 'Domain-bound proof' },
+      outB: { title: 'Verifier', body: 'Checking pairing + RPC…', settled: 'Live unspent >= 20 SOL', tone: 'private' },
     },
     {
       caption:
-        'They also learn where the note sits in the pool, which points to the transaction that created it. Never your spending key, other notes or balance. A receipt cannot move funds.',
+        'The verifier confirms live unspent >= 20 SOL (or a single-note receipt) without learning your exact balance, deposit transaction, other assets, or spending key. Rotate the note via a self-transfer to isolate future spends.',
       packets: [],
-      device: { note: '500 USDC · invoice 114', detail: 'Other notes untouched', keyNote: 'never shared' },
-      outB: { title: 'Accountant', body: 'Sees 1 note · cannot spend', tone: 'private' },
+      device: { note: '42 SOL shielded', detail: 'Exact balance hidden', keyNote: 'never shared' },
+      outB: { title: 'Verifier', body: 'Verified >= 20 SOL · 0 spend rights', tone: 'private' },
     },
   ],
 }

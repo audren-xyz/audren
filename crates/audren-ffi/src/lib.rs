@@ -8,12 +8,17 @@
 //! 3. Zero-indexer `CompactWalletStore` & versioned `106 B` AEAD memo encryption/decryption
 //! 4. Local BN254 Groth16 proving (`17,861` R1CS) and all 9 v1 instruction builders (`0x00..=0x08`)
 //! 5. Mode 1 `SelectiveDisclosureProof` verification (1 Poseidon check, zero keys revealed)
-//! 6. Relayer & Jupiter CPI exclusion constants
+//! 6. Mode 3 `ThresholdBalanceProof` (`audren-balance-proof/v1`) planning, 1-call store proving,
+//!    offline/on-chain verification, stateless Gateway challenge derivation, and compact HTTP header codecs
+//! 7. Relayer & Jupiter CPI exclusion constants
 
 use std::{collections::BTreeSet, sync::OnceLock};
 
 use audren_circuits::{
-    note::{compute_note_commitment, derive_asset_id, derive_stealth_owner},
+    note::{
+        compute_note_commitment, derive_asset_id, derive_nullifier_key, derive_spend_pk,
+        derive_stealth_owner,
+    },
     poseidon::{fr_from_be_bytes_strict, fr_to_be_bytes, poseidon2, poseidon3, poseidon4},
 };
 use audren_client::{
@@ -21,12 +26,15 @@ use audren_client::{
         balance_proof_rpc_accounts as rust_balance_proof_rpc_accounts,
         compute_balance_proof_ctx_hash as rust_compute_balance_proof_ctx_hash,
         decode_balance_proof_header as rust_decode_balance_proof_header,
+        derive_gateway_holdings_challenge as rust_derive_gateway_holdings_challenge,
         encode_balance_proof_header as rust_encode_balance_proof_header,
         plan_threshold_balance_proof as rust_plan_threshold_balance_proof,
+        prove_threshold_balance_from_store_os_rng as rust_prove_threshold_balance_from_store_os_rng,
         verify_groth16_proof_192 as rust_verify_groth16_proof_192,
         verify_threshold_balance_proof_crypto as rust_verify_threshold_balance_proof_crypto,
         verify_threshold_balance_proof_on_chain as rust_verify_threshold_balance_proof_on_chain,
         BalanceProofVerifyExpectation as RustBalanceProofVerifyExpectation,
+        ProveHoldingsParams as RustProveHoldingsParams,
         ThresholdBalanceProof as RustThresholdBalanceProof,
     },
     instructions::{
@@ -1959,6 +1967,23 @@ pub enum FfiSpendPlan {
     },
 }
 
+fn load_unspent_same_mint_notes(
+    store_json: &str,
+    mint_b58: &str,
+) -> Result<Vec<audren_client::store::OwnedNote>, AudrenFfiError> {
+    let store = CompactWalletStore::from_json_bytes(store_json.as_bytes()).map_err(|e| {
+        AudrenFfiError::InvalidInput {
+            reason: format!("invalid CompactWalletStore JSON: {e}"),
+        }
+    })?;
+    let mint = parse_addr(mint_b58, "mint_b58")?.to_bytes();
+    Ok(store
+        .notes
+        .into_iter()
+        .filter(|n| !n.spent && n.mint == mint)
+        .collect())
+}
+
 #[uniffi::export(default(consolidation_fee_per_tx = 0))]
 pub fn plan_multi_note_spend_ffi(
     store_json: String,
@@ -1969,18 +1994,7 @@ pub fn plan_multi_note_spend_ffi(
     max_batch_pairs: u32,
     consolidation_fee_per_tx: u64,
 ) -> Result<FfiSpendPlan, AudrenFfiError> {
-    let store = CompactWalletStore::from_json_bytes(store_json.as_bytes()).map_err(|e| {
-        AudrenFfiError::InvalidInput {
-            reason: format!("invalid CompactWalletStore JSON: {e}"),
-        }
-    })?;
-    let mint = parse_addr(&mint_b58, "mint_b58")?.to_bytes();
-    let same_mint: Vec<_> = store
-        .notes
-        .iter()
-        .filter(|n| !n.spent && n.mint == mint)
-        .cloned()
-        .collect();
+    let same_mint = load_unspent_same_mint_notes(&store_json, &mint_b58)?;
     let rust_strategy = match strategy {
         FfiNoteSelectionStrategy::PrivacyConsolidate => {
             RustNoteSelectionStrategy::PrivacyConsolidate
@@ -2057,18 +2071,7 @@ pub fn select_input_notes_ffi(
     strategy: FfiNoteSelectionStrategy,
     stable_lane_counts: Option<Vec<u64>>,
 ) -> Result<Option<Vec<FfiNoteCoord>>, AudrenFfiError> {
-    let store = CompactWalletStore::from_json_bytes(store_json.as_bytes()).map_err(|e| {
-        AudrenFfiError::InvalidInput {
-            reason: format!("invalid CompactWalletStore JSON: {e}"),
-        }
-    })?;
-    let mint = parse_addr(&mint_b58, "mint_b58")?.to_bytes();
-    let same_mint: Vec<_> = store
-        .notes
-        .iter()
-        .filter(|n| !n.spent && n.mint == mint)
-        .cloned()
-        .collect();
+    let same_mint = load_unspent_same_mint_notes(&store_json, &mint_b58)?;
     let rust_strategy = match strategy {
         FfiNoteSelectionStrategy::PrivacyConsolidate => {
             RustNoteSelectionStrategy::PrivacyConsolidate
@@ -2100,18 +2103,7 @@ pub fn plan_consolidation_pairs_ffi(
     max_pairs: u32,
     stable_lane_counts: Option<Vec<u64>>,
 ) -> Result<Vec<FfiMergePair>, AudrenFfiError> {
-    let store = CompactWalletStore::from_json_bytes(store_json.as_bytes()).map_err(|e| {
-        AudrenFfiError::InvalidInput {
-            reason: format!("invalid CompactWalletStore JSON: {e}"),
-        }
-    })?;
-    let mint = parse_addr(&mint_b58, "mint_b58")?.to_bytes();
-    let same_mint: Vec<_> = store
-        .notes
-        .iter()
-        .filter(|n| !n.spent && n.mint == mint)
-        .cloned()
-        .collect();
+    let same_mint = load_unspent_same_mint_notes(&store_json, &mint_b58)?;
     Ok(
         rust_plan_consolidation_pairs(&same_mint, max_pairs as usize, stable_lane_counts.as_deref())
             .into_iter()
@@ -2184,14 +2176,71 @@ pub struct FfiThresholdProofPlan {
 #[derive(uniffi::Record, Clone, Debug)]
 pub struct FfiBalanceProofExpectation {
     pub program_id: String,
+    #[uniffi(default = 0)]
     pub pool_id: u32,
     pub mint: String,
     pub min_threshold: u64,
     pub verifier_domain: String,
     pub challenge: Vec<u8>,
+    /// Current Unix timestamp in seconds. When `None` (default), wall-clock `SystemTime::now()`
+    /// is enforced fail-closed unless `disable_expiry_check` is explicitly set to `true`.
+    #[uniffi(default = None)]
     pub now_unix: Option<u64>,
+    #[uniffi(default = false)]
+    pub disable_expiry_check: bool,
+    #[uniffi(default = false)]
     pub require_expiry: bool,
+    #[uniffi(default = 8)]
     pub max_sub_proofs: u32,
+}
+
+#[derive(uniffi::Record, Clone)]
+pub struct FfiProveHoldingsParams {
+    pub spend_sk: Vec<u8>,
+    pub store_json: String,
+    pub root_history_account_data: Vec<u8>,
+    #[uniffi(default = None)]
+    pub program_id: Option<String>,
+    #[uniffi(default = 0)]
+    pub pool_id: u32,
+    pub mint: String,
+    pub min_threshold: u64,
+    pub verifier_domain: String,
+    pub challenge: Vec<u8>,
+    /// Proof expiry Unix timestamp in seconds. When `None` (default), defaults to `now + 900` (15 min);
+    /// pass `Some(0)` to explicitly create a non-expiring proof.
+    #[uniffi(default = None)]
+    pub expires_at_unix: Option<u64>,
+    #[uniffi(default = false)]
+    pub omit_nf1: bool,
+    #[uniffi(default = 8)]
+    pub max_sub_proofs: u32,
+}
+
+impl std::fmt::Debug for FfiProveHoldingsParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FfiProveHoldingsParams")
+            .field("spend_sk", &"<redacted>")
+            .field("store_json", &"<redacted>")
+            .field("program_id", &self.program_id)
+            .field("pool_id", &self.pool_id)
+            .field("mint", &self.mint)
+            .field("min_threshold", &self.min_threshold)
+            .field("verifier_domain", &self.verifier_domain)
+            .field("expires_at_unix", &self.expires_at_unix)
+            .field("omit_nf1", &self.omit_nf1)
+            .field("max_sub_proofs", &self.max_sub_proofs)
+            .finish()
+    }
+}
+
+fn current_unix_secs_ffi() -> Result<u64, AudrenFfiError> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|_| AudrenFfiError::InvalidInput {
+            reason: "system clock is before UNIX_EPOCH; pass explicit Unix timestamp".into(),
+        })
 }
 
 #[derive(uniffi::Record, Clone, Debug)]
@@ -2218,6 +2267,14 @@ fn parse_ffi_balance_proof_expectation(
     let program_id = parse_addr(&expected.program_id, "program_id")?.to_bytes();
     let mint = parse_addr(&expected.mint, "mint")?.to_bytes();
     let challenge = to_arr::<32>(&expected.challenge, "challenge")?;
+    let now_unix = if expected.disable_expiry_check {
+        None
+    } else {
+        Some(match expected.now_unix {
+            Some(ts) => ts,
+            None => current_unix_secs_ffi()?,
+        })
+    };
     Ok(RustBalanceProofVerifyExpectation {
         program_id,
         pool_id: expected.pool_id,
@@ -2225,7 +2282,7 @@ fn parse_ffi_balance_proof_expectation(
         min_threshold: expected.min_threshold,
         verifier_domain: expected.verifier_domain,
         challenge,
-        now_unix: expected.now_unix,
+        now_unix,
         require_expiry: expected.require_expiry,
         max_sub_proofs: expected.max_sub_proofs as usize,
     })
@@ -2288,18 +2345,7 @@ pub fn plan_threshold_balance_proof_ffi(
     max_sub_proofs: u32,
     stable_lane_counts: Option<Vec<u64>>,
 ) -> Result<Option<FfiThresholdProofPlan>, AudrenFfiError> {
-    let store = CompactWalletStore::from_json_bytes(store_json.as_bytes()).map_err(|e| {
-        AudrenFfiError::InvalidInput {
-            reason: format!("invalid CompactWalletStore JSON: {e}"),
-        }
-    })?;
-    let mint = parse_addr(&mint_b58, "mint_b58")?.to_bytes();
-    let same_mint: Vec<_> = store
-        .notes
-        .iter()
-        .filter(|n| !n.spent && n.mint == mint)
-        .cloned()
-        .collect();
+    let same_mint = load_unspent_same_mint_notes(&store_json, &mint_b58)?;
     Ok(rust_plan_threshold_balance_proof(
         &same_mint,
         min_threshold,
@@ -2393,5 +2439,68 @@ pub fn encode_balance_proof_header_ffi(proof_json: String) -> Result<String, Aud
 #[uniffi::export]
 pub fn decode_balance_proof_header_ffi(header: String) -> Result<String, AudrenFfiError> {
     let proof = rust_decode_balance_proof_header(&header)?;
+    Ok(proof.to_json_string()?)
+}
+
+#[uniffi::export]
+pub fn derive_gateway_holdings_challenge_ffi(
+    verifier_domain: String,
+    mint_b58: String,
+    bucket_index: u64,
+) -> Result<Vec<u8>, AudrenFfiError> {
+    let mint = parse_addr(&mint_b58, "mint_b58")?.to_bytes();
+    let challenge = rust_derive_gateway_holdings_challenge(&verifier_domain, &mint, bucket_index)?;
+    Ok(challenge.to_vec())
+}
+
+#[uniffi::export]
+pub fn prove_threshold_balance_from_store_ffi(
+    params: FfiProveHoldingsParams,
+) -> Result<String, AudrenFfiError> {
+    let spend_sk_vec = Zeroizing::new(params.spend_sk);
+    let spend_sk_bytes = Zeroizing::new(to_arr::<32>(&spend_sk_vec, "spend_sk")?);
+    let spend_sk =
+        fr_from_be_bytes_strict(&spend_sk_bytes).ok_or(ClientError::InvalidFieldElement)?;
+    let keys = AudrenKeys {
+        spend_sk,
+        spend_pk: derive_spend_pk(spend_sk),
+        nk: derive_nullifier_key(spend_sk),
+        view_sk: [0u8; 32],
+        view_pk: [0u8; 32],
+    };
+    let store = CompactWalletStore::from_json_bytes(params.store_json.as_bytes()).map_err(|e| {
+        AudrenFfiError::InvalidInput {
+            reason: format!("invalid CompactWalletStore JSON: {e}"),
+        }
+    })?;
+    let root_history = decode_global_root_history_boxed(&params.root_history_account_data)?;
+    let program_id = match params.program_id.as_deref() {
+        Some(p) => parse_addr(p, "program_id")?.to_bytes(),
+        None => AUDREN_PROGRAM_ID,
+    };
+    let mint = parse_addr(&params.mint, "mint")?.to_bytes();
+    let challenge = to_arr::<32>(&params.challenge, "challenge")?;
+    let expires_at_unix = match params.expires_at_unix {
+        Some(ts) => ts,
+        None => current_unix_secs_ffi()?.saturating_add(900),
+    };
+    let rust_params = RustProveHoldingsParams {
+        program_id,
+        pool_id: params.pool_id,
+        mint,
+        min_threshold: params.min_threshold,
+        verifier_domain: &params.verifier_domain,
+        challenge,
+        expires_at_unix,
+        omit_nf1: params.omit_nf1,
+        max_sub_proofs: params.max_sub_proofs as usize,
+    };
+    let proof = rust_prove_threshold_balance_from_store_os_rng(
+        canonical_prover(),
+        &keys,
+        &store,
+        &root_history,
+        &rust_params,
+    )?;
     Ok(proof.to_json_string()?)
 }

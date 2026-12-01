@@ -20,7 +20,6 @@ const SNIPPETS: Record<SnippetId, { tab: string; file: string; code: string }> =
   AudrenGatewayClient,
   CompactWalletStore,
   WSOL_MINT,
-  base58Decode,
   createSolanaRpcBatchFetcher,
   deriveDefiSessionKeypair,
   deriveKeysFromSeed,
@@ -30,6 +29,7 @@ const SNIPPETS: Record<SnippetId, { tab: string; file: string; code: string }> =
   exportFullViewingKey,
   exportSelectiveDisclosureProof,
   fetchGlobalRootHistory,
+  filterNotesByMint,
   reconstructWitnessesForNotes,
   syncCompactStoreWithRpc,
 } from '@audren-xyz/sdk';
@@ -59,8 +59,7 @@ for (let i = 0; i < 10_000; i++) {
 if (!synced) throw new Error('Wallet sync incomplete; do not display balance or spend');
 
 // 4. Same-asset note selection + finalized-first GlobalRootHistory + decoy-padded Merkle witnesses
-const wsolHex = Array.from(base58Decode(WSOL_MINT), (b) => b.toString(16).padStart(2, '0')).join('');
-const notes = store.unspentNotes(wsolHex).slice(0, 2);
+const notes = filterNotesByMint(store.unspentNotes(), WSOL_MINT).slice(0, 2);
 const { history, snapshot } = await fetchGlobalRootHistory({ poolId: 0, rpcUrl, requiredNotes: notes });
 if (notes.length > 0) {
   const { paths, superRoot } = await reconstructWitnessesForNotes({
@@ -77,71 +76,52 @@ const prover = await AudrenWasmProver.init({
   pkUrl: '/wasm/audren_joinsplit.pk',
 });
 const gateway = new AudrenGatewayClient(AUDREN_DEFAULT_RELAY_URL, {
-  bearerToken: undefined, // optional JWT or apiKey for authenticated operator gateways
+  bearerToken: undefined, // optional JWT, apiKey, or Mode 3 holdingsProof for gated operator gateways
 });`,
   },
   holdings: {
     tab: 'Mode 3 Holdings (>= X)',
-    file: 'packages/sdk · @audren-xyz/sdk@1.5.3 (pure-JS @noble/curves/bn254 verifier, zero WASM) + @audren-xyz/sdk/prover',
+    file: `packages/sdk · @audren-xyz/sdk@${AUDREN.sdkVersion} (pure-JS @noble/curves/bn254 verifier, zero WASM) + @audren-xyz/sdk/prover`,
     code: `import {
+  AudrenGatewayClient,
   WSOL_MINT,
-  encodeBalanceProofHeader,
-  filterNotesByMint,
   generateBalanceProofChallenge,
-  planThresholdBalanceProof,
-  reconstructWitnessesForNotes,
-  verifyThresholdBalanceProofOnChain,
+  verifyHoldings,
 } from '@audren-xyz/sdk';
-import { proveThresholdBalance } from '@audren-xyz/sdk/prover';
+import { proveHoldings } from '@audren-xyz/sdk/prover';
 
-// 1. Prover (client-side): plan 1..=8 disjoint chunks (no consolidation needed) & prove >= 20 SOL
-const solNotes = filterNotesByMint(store.unspentNotes(), WSOL_MINT);
-const plan = planThresholdBalanceProof(solNotes, 20_000_000_000n)!; // or 1n for hidden-asset ownership
-const witnessBatch = await reconstructWitnessesForNotes({
-  fetchBatch,
-  poolId: 0,
-  notes: plan.chunks.flatMap((c) => c.notes),
-  viewSk: keys.viewSk,
-});
-
-const challenge = generateBalanceProofChallenge(); // verifier-issued 32 B nonce
-let offset = 0;
-const proof = await proveThresholdBalance(prover, {
+// 1. Prover (client-side, 1 call): plan 1..=8 disjoint chunks (up to 16 notes, no consolidation)
+//    & prove live unspent >= 20 SOL (use minThreshold: 1n for hidden-asset ownership)
+const challenge = generateBalanceProofChallenge(); // or verifier / Gateway 32-byte challenge
+const { proof, header } = await proveHoldings(prover, {
   keys,
+  store,
+  fetchBatch,
   mint: WSOL_MINT,
   minThreshold: 20_000_000_000n,
   verifierDomain: 'myapp.example',
   challenge,
   expiresAtUnix: Math.floor(Date.now() / 1000) + 900,
-  subInputs: plan.chunks.map((chunk) => {
-    const merklePaths = witnessBatch.paths.slice(offset, offset + chunk.notes.length);
-    offset += chunk.notes.length;
-    return {
-      notes: chunk.notes,
-      merklePaths,
-      subThreshold: chunk.subThreshold,
-      superRoot: witnessBatch.superRoot,
-      rootRingKind: witnessBatch.rootRingKind,
-      rootRingIdx: witnessBatch.rootRingIdx,
-    };
-  }),
 });
-const header = encodeBalanceProofHeader(proof); // X-Audren-Holdings-Proof compact base64url header
 
 // 2. Verifier (server / browser / Cloudflare Worker: zero WASM, 1 batched Solana RPC call):
-const verified = await verifyThresholdBalanceProofOnChain(
-  proof,
+const verified = await verifyHoldings(
+  header, // accepts compact X-Audren-Holdings-Proof header, JSON string, or ThresholdBalanceProof
   {
     mint: WSOL_MINT,
     minThreshold: 20_000_000_000n,
     verifierDomain: 'myapp.example',
     challenge,
-    nowUnix: Math.floor(Date.now() / 1000),
     requireExpiry: true,
   },
   { rpcUrl: process.env.SOLANA_RPC_URL! },
 );
-console.log('Verified live unspent >=', verified.provenThreshold, 'lamports');`,
+console.log('Verified live unspent >=', verified.provenThreshold, 'lamports');
+
+// 3. Optional VIP / token-gated Gateway submission (auto-attaches X-Audren-Holdings-Proof):
+const vipGateway = new AudrenGatewayClient('https://relay.myapp.example', {
+  holdingsProof: header,
+});`,
   },
   rust: {
     tab: 'Rust (Cargo)',
@@ -449,7 +429,7 @@ export function DevelopersExperience() {
                 </p>
                 <ul className={styles.dashList}>
                   <li>Native local BN254 Groth16 proving on Apple Silicon &amp; iPhone ARM64</li>
-                  <li>72 zero-panic UniFFI exports (58 fallible + 14 infallible): keys, FVK, 12 PDAs, 106 B memo &amp; <code>AUD1RFD1</code> decryption, coin-selection / <code>planMultiNoteSpendFfi</code>, Token-2022 helpers, Mode 1 receipt &amp; Mode 3 ZK holdings proof verification &amp; 9 ix builders</li>
+                  <li>74 zero-panic UniFFI exports (60 fallible + 14 infallible): keys, FVK, 12 PDAs, 106 B memo &amp; <code>AUD1RFD1</code> decryption, coin-selection / <code>planMultiNoteSpendFfi</code>, Token-2022 helpers, Mode 1 receipt, native 1-call Mode 3 ZK holdings proving &amp; verification (<code>proveThresholdBalanceFromStoreFfi</code>, <code>deriveGatewayHoldingsChallengeFfi</code>) &amp; 9 ix builders</li>
                   <li>Build the <code>XCFramework</code> locally with <code>scripts/build-mobile-sdks.sh ios</code>; no remote SwiftPM release yet</li>
                   <li>Verified in CI via <code>swift test</code> against <code>spec/test-vectors.json</code></li>
                 </ul>
@@ -474,7 +454,7 @@ export function DevelopersExperience() {
                 </p>
                 <ul className={styles.dashList}>
                   <li>Native local BN254 Groth16 proving on Android ARM64 / x86_64 &amp; JVM 21+</li>
-                  <li>Same 72-export FFI surface as Swift: keys, PDAs, memo &amp; <code>AUD1RFD1</code> decryption, coin-selection / <code>planMultiNoteSpendFfi</code>, Token-2022 helpers, Mode 1 receipt &amp; Mode 3 holdings verification &amp; 9 ix builders</li>
+                  <li>Same 74-export FFI surface as Swift: keys, PDAs, memo &amp; <code>AUD1RFD1</code> decryption, coin-selection / <code>planMultiNoteSpendFfi</code>, Token-2022 helpers, Mode 1 receipt, native 1-call Mode 3 ZK holdings proving &amp; verification &amp; 9 ix builders</li>
                   <li>Build Android <code>jniLibs</code> locally with <code>scripts/build-mobile-sdks.sh android</code>; no Maven artifact yet</li>
                   <li>Verified in CI via <code>gradle test</code> against <code>spec/test-vectors.json</code></li>
                 </ul>
@@ -560,9 +540,10 @@ export function DevelopersExperience() {
                 <p className={styles.cellLead}>
                   <code>audren-xyz/examples</code> mirrors the core Audren flows (keys,
                   sub-accounts, pseudonymous DeFi Sessions (<code>B₀, B₁…</code>), local
-                  WASM/native Groth16 proving, memo decryption, selective disclosure, and{' '}
-                  <code>ExecViaEscrow</code> instruction building) across Rust, TypeScript, Swift,
-                  and Kotlin, with full ordinary-RPC <code>CompactWalletStore</code> sync and
+                  WASM/native Groth16 proving, memo decryption, Mode 1/2/3 disclosure &amp; live ZK
+                  proofs of holdings (<code>holdings-proof</code>, <code>institutional-audit</code>),
+                  and <code>ExecViaEscrow</code> instruction building) across Rust, TypeScript,
+                  Swift, and Kotlin, with full ordinary-RPC <code>CompactWalletStore</code> sync and
                   Mainnet/Devnet submission examples in Rust and TypeScript.
                 </p>
                 <ul className={styles.dashList}>

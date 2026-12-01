@@ -94,7 +94,7 @@ interface JupQuoteRaw extends Record<string, unknown> {
 // - Quantum / BisonFi: allowlist top-level callers and reject wrapping programs (Custom(9) / Custom(53))
 // - BinaryFi / Obsidian: levy unlisted top-level caller penalty fees that diverge from top-level quotes
 // - VaultLiquidUnstake / Sanctum Prop S: require System-owned signer lamports or keeper-signed direct swaps
-// Note: Discrete-lot CLOBs (Manifest, OpenBook V2, Phoenix) are NOT excluded — Audren v1.4.0+
+// Note: Discrete-lot CLOBs (Manifest, OpenBook V2, Phoenix) are NOT excluded — Audren
 // ExecViaEscrow sweeps any unspent CLOB rounding dust atomically back into vault_in_ata.
 export const JUPITER_CPI_EXCLUDED_DEXES = [
   'Kipseli',

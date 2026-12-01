@@ -204,6 +204,14 @@ export function GatewaysExperience() {
 
   const [useSendRpc, setUseSendRpc] = useState(true)
   const [allowedTargets, setAllowedTargets] = useState('')
+  const [corsExtraHeaders, setCorsExtraHeaders] = useState('')
+  const [enableHoldingsGate, setEnableHoldingsGate] = useState(false)
+  const [holdingsGateMode, setHoldingsGateMode] = useState<'sponsor_if_proven' | 'require_proof'>(
+    'sponsor_if_proven',
+  )
+  const [holdingsGateAsset, setHoldingsGateAsset] = useState<'SOL' | 'USDC'>('SOL')
+  const [holdingsGateMin, setHoldingsGateMin] = useState('20')
+  const [holdingsGateDomain, setHoldingsGateDomain] = useState('')
   const [enableR2Audit, setEnableR2Audit] = useState(false)
   const [enableRefillCron, setEnableRefillCron] = useState(false)
   const [enableLookaheadCron, setEnableLookaheadCron] = useState(false)
@@ -283,6 +291,15 @@ export function GatewaysExperience() {
       (feeModel === 'onchain' || feeModel === 'hybrid') &&
       feeOwnerPubkey.trim().length === 0
 
+    const extraHeaderList = corsExtraHeaders
+      .split(',')
+      .map((h) => h.trim().toLowerCase())
+      .filter(Boolean)
+    if (enableHoldingsGate && !extraHeaderList.includes('x-audren-holdings-proof')) {
+      extraHeaderList.push('x-audren-holdings-proof')
+    }
+    const mergedCorsExtraHeaders = Array.from(new Set(extraHeaderList)).join(',')
+
     const vars: Record<string, string> = {
       CLUSTER: cluster,
       ENVIRONMENT: 'production',
@@ -317,6 +334,7 @@ export function GatewaysExperience() {
         : {}),
       ALLOWED_TARGET_PROGRAMS: allowedTargets.trim(),
       CORS_ORIGINS: '*',
+      ...(mergedCorsExtraHeaders ? { CORS_EXTRA_ALLOW_HEADERS: mergedCorsExtraHeaders } : {}),
       ENABLE_REFILL_CRON: effectiveEnableRefillCron ? 'true' : 'false',
       ENABLE_OPEN_PAGE_LOOKAHEAD_CRON: enableLookaheadCron ? 'true' : 'false',
     }
@@ -370,6 +388,8 @@ export function GatewaysExperience() {
     authRequired,
     jwtKycClaim,
     allowedTargets,
+    corsExtraHeaders,
+    enableHoldingsGate,
     enableR2Audit,
     enableRefillCron,
     enableLookaheadCron,
@@ -388,6 +408,9 @@ export function GatewaysExperience() {
     ]
     if (effectiveAuthMode === 'jwt' || effectiveAuthMode === 'either') {
       lines.push('# Before deploying: replace https://<your-idp> in JWT_JWKS_URL and JWT_ISSUER inside wrangler.prod.jsonc')
+    }
+    if (enableHoldingsGate) {
+      lines.push('# Mode 3 Holdings Gate enabled: register createHoldingsThresholdGateHook(...) in cloudflare/src/hooks/index.ts (copy snippet from the Mode 3 Holdings Gate tab below)')
     }
     if (enableScreening || enableR2Audit) {
       lines.push('')
@@ -462,6 +485,7 @@ export function GatewaysExperience() {
     authMode,
     authRequired,
     enableScreening,
+    enableHoldingsGate,
     enableR2Audit,
     sanitizedWorkerName,
     cluster,
@@ -497,7 +521,63 @@ export function GatewaysExperience() {
     router.push(`/demo/?gateway=${encodeURIComponent(trimmed)}&cluster=${cluster}`)
   }
 
-  const currentHook = HOOK_EXAMPLES[activeHookTab]
+  const dynamicHoldingsGateCode = useMemo(() => {
+    const usdcMint =
+      cluster === 'devnet'
+        ? '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU'
+        : 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+    const decimals = holdingsGateAsset === 'SOL' ? 9 : 6
+    const defaultLabel = holdingsGateAsset === 'SOL' ? '20' : '300'
+    const cleanMin = holdingsGateMin.trim()
+    let baseUnitsStr = holdingsGateAsset === 'SOL' ? '20_000_000_000n' : '300_000_000n'
+    let effectiveMinLabel = defaultLabel
+    if (/^\d+(\.\d+)?$/.test(cleanMin)) {
+      const [wholePart, fracPart = ''] = cleanMin.split('.')
+      if (fracPart.length <= decimals) {
+        const val = BigInt(`${wholePart}${fracPart.padEnd(decimals, '0')}`)
+        if (val > 0n && val <= 0xffff_ffff_ffff_ffffn) {
+          baseUnitsStr = `${val.toString()}n`
+          effectiveMinLabel = cleanMin
+        }
+      }
+    }
+    const mintImport = holdingsGateAsset === 'SOL' ? `import { WSOL_MINT } from '@audren-xyz/sdk';\n` : ''
+    const mintExpr = holdingsGateAsset === 'SOL' ? 'WSOL_MINT' : `'${usdcMint}'`
+    const rawDomain = holdingsGateDomain.trim().replace(/[^\x21-\x7e]/g, '')
+    const cleanDomain = rawDomain || `${sanitizedWorkerName}.workers.dev`
+    const tierLabel = holdingsGateAsset === 'SOL' ? 'vip_sol' : 'vip_usdc'
+    const modeComment =
+      holdingsGateMode === 'require_proof'
+        ? 'gates /v1/relay/submit by default (pass protectedRoutes to also gate /v1/fee-quote)'
+        : 'applies to /v1/fee-quote and /v1/relay/submit'
+    return `${mintImport}import { createHoldingsThresholdGateHook } from './examples/holdings-threshold-gate';
+
+// Register in cloudflare/src/hooks/index.ts (CUSTOM_HOOKS)
+// Add "x-audren-holdings-proof" to CORS_EXTRA_ALLOW_HEADERS in wrangler.prod.jsonc
+// (auto-included when Mode 3 Holdings Gate is checked in the Policy Builder above).
+export const CUSTOM_HOOKS = [
+  createHoldingsThresholdGateHook({
+    mint: ${mintExpr},
+    minThreshold: ${baseUnitsStr}, // >= ${effectiveMinLabel} ${holdingsGateAsset} (use 1n for hidden-asset ownership)
+    verifierDomain: ${JSON.stringify(cleanDomain)},
+    mode: '${holdingsGateMode}', // ${modeComment}
+    tierLabel: '${tierLabel}',
+    maxSimulatedCostLamports: 15_000_000n, // rent-arbitrage guard
+  }),
+];`
+  }, [
+    cluster,
+    holdingsGateAsset,
+    holdingsGateMin,
+    holdingsGateDomain,
+    holdingsGateMode,
+    sanitizedWorkerName,
+  ])
+
+  const currentHook =
+    activeHookTab === 'holdingsGate'
+      ? { ...HOOK_EXAMPLES.holdingsGate, code: dynamicHoldingsGateCode }
+      : HOOK_EXAMPLES[activeHookTab]
 
   return (
     <div className={`page-shell ${shell.page}`}>
@@ -639,7 +719,7 @@ export function GatewaysExperience() {
                       </select>
                     </label>
                     <label className={`${styles.field} ${styles.fieldFull}`}>
-                      <span className={styles.fieldLabel}>Audren Program ID (Pool #0 or isolated Layer 3)</span>
+                      <span className={styles.fieldLabel}>Audren Program ID (Pool #0 or custom deployment)</span>
                       <input
                         className={`${styles.input} mono`}
                         value={programId}
@@ -882,6 +962,88 @@ export function GatewaysExperience() {
                     <label className={`${styles.checkRow} ${styles.fieldFull}`}>
                       <input
                         type="checkbox"
+                        checked={enableHoldingsGate}
+                        onChange={(e) => setEnableHoldingsGate(e.target.checked)}
+                      />
+                      <span>
+                        Enable Mode 3 ZK Holdings Gate (auto-adds x-audren-holdings-proof to CORS_EXTRA_ALLOW_HEADERS)
+                      </span>
+                    </label>
+
+                    {enableHoldingsGate && (
+                      <>
+                        <label className={styles.field}>
+                          <span className={styles.fieldLabel}>Holdings gate mode</span>
+                          <select
+                            className={styles.select}
+                            value={holdingsGateMode}
+                            onChange={(e) =>
+                              setHoldingsGateMode(
+                                e.target.value as 'sponsor_if_proven' | 'require_proof',
+                              )
+                            }
+                          >
+                            <option value="sponsor_if_proven">sponsor_if_proven (VIP 0-fee)</option>
+                            <option value="require_proof">require_proof (403 gate)</option>
+                          </select>
+                        </label>
+                        <label className={styles.field}>
+                          <span className={styles.fieldLabel}>Proven asset</span>
+                          <select
+                            className={styles.select}
+                            value={holdingsGateAsset}
+                            onChange={(e) => {
+                              const nextAsset = e.target.value as 'SOL' | 'USDC'
+                              setHoldingsGateAsset(nextAsset)
+                              setHoldingsGateMin(nextAsset === 'SOL' ? '20' : '300')
+                            }}
+                          >
+                            <option value="SOL">SOL (WSOL)</option>
+                            <option value="USDC">USDC ({cluster})</option>
+                          </select>
+                        </label>
+                        <label className={styles.field}>
+                          <span className={styles.fieldLabel}>
+                            Min {holdingsGateAsset} threshold
+                          </span>
+                          <input
+                            className={`${styles.input} mono`}
+                            value={holdingsGateMin}
+                            onChange={(e) => setHoldingsGateMin(e.target.value)}
+                            placeholder={holdingsGateAsset === 'SOL' ? '20' : '300'}
+                          />
+                        </label>
+                        <label className={styles.field}>
+                          <span className={styles.fieldLabel}>Verifier domain</span>
+                          <input
+                            className={`${styles.input} mono`}
+                            value={holdingsGateDomain}
+                            onChange={(e) => setHoldingsGateDomain(e.target.value)}
+                            placeholder={`${sanitizedWorkerName}.workers.dev`}
+                          />
+                        </label>
+                      </>
+                    )}
+
+                    <label className={`${styles.field} ${styles.fieldFull}`}>
+                      <span className={styles.fieldLabel}>
+                        Extra CORS allowed request headers (CORS_EXTRA_ALLOW_HEADERS)
+                      </span>
+                      <input
+                        className={`${styles.input} mono`}
+                        value={corsExtraHeaders}
+                        onChange={(e) => setCorsExtraHeaders(e.target.value)}
+                        placeholder={
+                          enableHoldingsGate
+                            ? 'x-audren-holdings-proof (auto-added) + optional extras'
+                            : 'e.g. x-audren-holdings-proof, x-kyc-token'
+                        }
+                      />
+                    </label>
+
+                    <label className={`${styles.checkRow} ${styles.fieldFull}`}>
+                      <input
+                        type="checkbox"
                         checked={useSendRpc}
                         onChange={(e) => setUseSendRpc(e.target.checked)}
                       />
@@ -1041,7 +1203,7 @@ export function GatewaysExperience() {
         <section className={`container ${shell.section}`} id="hooks">
           <div className={shell.sectionIntro}>
             <div>
-              <h2>Four typed hooks. Fifteen non-overridable firewall invariants.</h2>
+              <h2>Four typed hooks + Mode 3 Holdings Gate. Fifteen non-overridable firewall invariants.</h2>
             </div>
             <p>
               Core enforces transaction wire validity, PDA bindings, calibrated Compute Unit caps,

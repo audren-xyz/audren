@@ -736,6 +736,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_audren_ffi_checksum_func_derive_extra_account_meta_list_pda_ffi(
     ): Int
+    external fun uniffi_audren_ffi_checksum_func_derive_gateway_holdings_challenge_ffi(
+    ): Int
     external fun uniffi_audren_ffi_checksum_func_derive_keys_from_seed(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_derive_lane_pda(
@@ -797,6 +799,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_audren_ffi_checksum_func_protocol_version(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_prove_joinsplit_witness_bytes(
+    ): Int
+    external fun uniffi_audren_ffi_checksum_func_prove_threshold_balance_from_store_ffi(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_recommended_cu_limit_deposit(
     ): Int
@@ -895,6 +899,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_derive_extra_account_meta_list_pda_ffi(`mint`: RustBuffer.ByValue,`hookProgramId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_derive_gateway_holdings_challenge_ffi(`verifierDomain`: RustBuffer.ByValue,`mintB58`: RustBuffer.ByValue,`bucketIndex`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_derive_keys_from_seed(`seed`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_derive_lane_pda(`programId`: RustBuffer.ByValue,`poolId`: Int,`laneId`: Byte,uniffi_out_err: UniffiRustCallStatus, 
@@ -956,6 +962,8 @@ internal object UniffiLib {
     external fun uniffi_audren_ffi_fn_func_protocol_version(uniffi_out_err: UniffiRustCallStatus, 
     ): Int
     external fun uniffi_audren_ffi_fn_func_prove_joinsplit_witness_bytes(`witness4611`: RustBuffer.ByValue,`seed32`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_prove_threshold_balance_from_store_ffi(`params`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_recommended_cu_limit_deposit(`hasTransferHook`: Byte,`openPageCount`: Int,`createAtaCount`: Int,`createToken2022AtaCount`: Int,`bumps`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Int
@@ -1189,6 +1197,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_audren_ffi_checksum_func_derive_extra_account_meta_list_pda_ffi() and 0xFFFF) != 6632) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_audren_ffi_checksum_func_derive_gateway_holdings_challenge_ffi() and 0xFFFF) != 16006) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_audren_ffi_checksum_func_derive_keys_from_seed() and 0xFFFF) != 16134) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1280,6 +1291,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_prove_joinsplit_witness_bytes() and 0xFFFF) != 37274) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_prove_threshold_balance_from_store_ffi() and 0xFFFF) != 51046) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_recommended_cu_limit_deposit() and 0xFFFF) != 58170) {
@@ -1708,7 +1722,7 @@ public object FfiConverterTypeFfiAudrenKeys: FfiConverterRustBuffer<FfiAudrenKey
 data class FfiBalanceProofExpectation (
     var `programId`: kotlin.String
     , 
-    var `poolId`: kotlin.UInt
+    var `poolId`: kotlin.UInt = 0u 
     , 
     var `mint`: kotlin.String
     , 
@@ -1718,11 +1732,17 @@ data class FfiBalanceProofExpectation (
     , 
     var `challenge`: kotlin.ByteArray
     , 
-    var `nowUnix`: kotlin.ULong?
+    /**
+     * Current Unix timestamp in seconds. When `None` (default), wall-clock `SystemTime::now()`
+     * is enforced fail-closed unless `disable_expiry_check` is explicitly set to `true`.
+     */
+    var `nowUnix`: kotlin.ULong? = null 
     , 
-    var `requireExpiry`: kotlin.Boolean
+    var `disableExpiryCheck`: kotlin.Boolean = false 
     , 
-    var `maxSubProofs`: kotlin.UInt
+    var `requireExpiry`: kotlin.Boolean = false 
+    , 
+    var `maxSubProofs`: kotlin.UInt = 8u 
     
 ){
     
@@ -1747,6 +1767,7 @@ public object FfiConverterTypeFfiBalanceProofExpectation: FfiConverterRustBuffer
             FfiConverterByteArray.read(buf),
             FfiConverterOptionalULong.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
             FfiConverterUInt.read(buf),
         )
     }
@@ -1759,6 +1780,7 @@ public object FfiConverterTypeFfiBalanceProofExpectation: FfiConverterRustBuffer
             FfiConverterString.allocationSize(value.`verifierDomain`) +
             FfiConverterByteArray.allocationSize(value.`challenge`) +
             FfiConverterOptionalULong.allocationSize(value.`nowUnix`) +
+            FfiConverterBoolean.allocationSize(value.`disableExpiryCheck`) +
             FfiConverterBoolean.allocationSize(value.`requireExpiry`) +
             FfiConverterUInt.allocationSize(value.`maxSubProofs`)
     )
@@ -1771,6 +1793,7 @@ public object FfiConverterTypeFfiBalanceProofExpectation: FfiConverterRustBuffer
             FfiConverterString.write(value.`verifierDomain`, buf)
             FfiConverterByteArray.write(value.`challenge`, buf)
             FfiConverterOptionalULong.write(value.`nowUnix`, buf)
+            FfiConverterBoolean.write(value.`disableExpiryCheck`, buf)
             FfiConverterBoolean.write(value.`requireExpiry`, buf)
             FfiConverterUInt.write(value.`maxSubProofs`, buf)
     }
@@ -3246,6 +3269,96 @@ public object FfiConverterTypeFfiPoolState: FfiConverterRustBuffer<FfiPoolState>
             FfiConverterULong.write(value.`noteRentFee`, buf)
             FfiConverterULong.write(value.`nfRentFee`, buf)
             FfiConverterString.write(value.`pendingAuthorityB58`, buf)
+    }
+}
+
+
+
+data class FfiProveHoldingsParams (
+    var `spendSk`: kotlin.ByteArray
+    , 
+    var `storeJson`: kotlin.String
+    , 
+    var `rootHistoryAccountData`: kotlin.ByteArray
+    , 
+    var `programId`: kotlin.String? = null 
+    , 
+    var `poolId`: kotlin.UInt = 0u 
+    , 
+    var `mint`: kotlin.String
+    , 
+    var `minThreshold`: kotlin.ULong
+    , 
+    var `verifierDomain`: kotlin.String
+    , 
+    var `challenge`: kotlin.ByteArray
+    , 
+    /**
+     * Proof expiry Unix timestamp in seconds. When `None` (default), defaults to `now + 900` (15 min);
+     * pass `Some(0)` to explicitly create a non-expiring proof.
+     */
+    var `expiresAtUnix`: kotlin.ULong? = null 
+    , 
+    var `omitNf1`: kotlin.Boolean = false 
+    , 
+    var `maxSubProofs`: kotlin.UInt = 8u 
+    
+){
+    override fun toString(): String =
+        "FfiProveHoldingsParams(spendSk=<REDACTED>, storeJson=<REDACTED>, rootHistoryAccountData=<${rootHistoryAccountData.size}B>, programId=$programId, poolId=$poolId, mint=$mint, minThreshold=$minThreshold, verifierDomain=$verifierDomain, expiresAtUnix=$expiresAtUnix, omitNf1=$omitNf1, maxSubProofs=$maxSubProofs)"
+
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiProveHoldingsParams: FfiConverterRustBuffer<FfiProveHoldingsParams> {
+    override fun read(buf: ByteBuffer): FfiProveHoldingsParams {
+        return FfiProveHoldingsParams(
+            FfiConverterByteArray.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterByteArray.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterByteArray.read(buf),
+            FfiConverterOptionalULong.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiProveHoldingsParams) = (
+            FfiConverterByteArray.allocationSize(value.`spendSk`) +
+            FfiConverterString.allocationSize(value.`storeJson`) +
+            FfiConverterByteArray.allocationSize(value.`rootHistoryAccountData`) +
+            FfiConverterOptionalString.allocationSize(value.`programId`) +
+            FfiConverterUInt.allocationSize(value.`poolId`) +
+            FfiConverterString.allocationSize(value.`mint`) +
+            FfiConverterULong.allocationSize(value.`minThreshold`) +
+            FfiConverterString.allocationSize(value.`verifierDomain`) +
+            FfiConverterByteArray.allocationSize(value.`challenge`) +
+            FfiConverterOptionalULong.allocationSize(value.`expiresAtUnix`) +
+            FfiConverterBoolean.allocationSize(value.`omitNf1`) +
+            FfiConverterUInt.allocationSize(value.`maxSubProofs`)
+    )
+
+    override fun write(value: FfiProveHoldingsParams, buf: ByteBuffer) {
+            FfiConverterByteArray.write(value.`spendSk`, buf)
+            FfiConverterString.write(value.`storeJson`, buf)
+            FfiConverterByteArray.write(value.`rootHistoryAccountData`, buf)
+            FfiConverterOptionalString.write(value.`programId`, buf)
+            FfiConverterUInt.write(value.`poolId`, buf)
+            FfiConverterString.write(value.`mint`, buf)
+            FfiConverterULong.write(value.`minThreshold`, buf)
+            FfiConverterString.write(value.`verifierDomain`, buf)
+            FfiConverterByteArray.write(value.`challenge`, buf)
+            FfiConverterOptionalULong.write(value.`expiresAtUnix`, buf)
+            FfiConverterBoolean.write(value.`omitNf1`, buf)
+            FfiConverterUInt.write(value.`maxSubProofs`, buf)
     }
 }
 
@@ -5062,6 +5175,20 @@ public object FfiConverterSequenceTypeFfiThresholdProofPlanChunk: FfiConverterRu
     }
     
 
+    @Throws(AudrenFfiException::class) fun `deriveGatewayHoldingsChallengeFfi`(`verifierDomain`: kotlin.String, `mintB58`: kotlin.String, `bucketIndex`: kotlin.ULong): kotlin.ByteArray {
+            return FfiConverterByteArray.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_derive_gateway_holdings_challenge_ffi(
+    
+        
+        FfiConverterString.lower(`verifierDomain`),
+        FfiConverterString.lower(`mintB58`),
+        FfiConverterULong.lower(`bucketIndex`),_status)
+}
+    )
+    }
+    
+
     @Throws(AudrenFfiException::class) fun `deriveKeysFromSeed`(`seed`: kotlin.ByteArray): FfiAudrenKeys {
             return FfiConverterTypeFfiAudrenKeys.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
@@ -5479,6 +5606,18 @@ public object FfiConverterSequenceTypeFfiThresholdProofPlanChunk: FfiConverterRu
         
         FfiConverterByteArray.lower(`witness4611`),
         FfiConverterByteArray.lower(`seed32`),_status)
+}
+    )
+    }
+    
+
+    @Throws(AudrenFfiException::class) fun `proveThresholdBalanceFromStoreFfi`(`params`: FfiProveHoldingsParams): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_prove_threshold_balance_from_store_ffi(
+    
+        
+        FfiConverterTypeFfiProveHoldingsParams.lower(`params`),_status)
 }
     )
     }

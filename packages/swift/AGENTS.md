@@ -13,8 +13,8 @@ Read the root [`AGENTS.md`](../../AGENTS.md) and [`crates/audren-ffi/README.md`]
 - **Whenever `crates/audren-ffi/src/lib.rs` changes:**
   ```bash
   ./scripts/build-mobile-sdks.sh bindings   # Regenerates Swift + Kotlin bindings and auto-reapplies <REDACTED> extensions
-  python3 idl/verify-idl.py                 # Verifies all 72 exports + CustomStringConvertible <REDACTED> parity
+  python3 idl/verify-idl.py                 # Verifies all 74 exports + CustomStringConvertible <REDACTED> parity
   ```
-- **72 zero-panic exports (`58` `throws` + `14` infallible):** Do not mark infallible helpers (`protocolVersion`, `canonicalProgramId`, `defaultRelayUrl`, `defaultDevnetRelayUrl`, `jupiterCpiExcludedDexes`, `deterministicNoteRentFeeFfi`, `computePageRolloversFfi`, `recommendedCuLimit*`, `parseToken2022TransferHookFfi`, `inspectToken2022UnsafeSelfPayFfi`, `computeExecRouterInputAmountFfi`) with `try`.
+- **74 zero-panic exports (`60` `throws` + `14` infallible):** Do not mark infallible helpers (`protocolVersion`, `canonicalProgramId`, `defaultRelayUrl`, `defaultDevnetRelayUrl`, `jupiterCpiExcludedDexes`, `deterministicNoteRentFeeFfi`, `computePageRolloversFfi`, `recommendedCuLimit*`, `parseToken2022TransferHookFfi`, `inspectToken2022UnsafeSelfPayFfi`, `computeExecRouterInputAmountFfi`) with `try`.
 - **Secret redaction:** `AudrenSDK.swift` appends `CustomStringConvertible` & `CustomDebugStringConvertible` `<REDACTED>` extensions on `FfiAudrenKeys`, `FfiDefiSessionKeypair`, and `FfiFullViewingKey` (re-applied automatically by `scripts/build-mobile-sdks.sh`, asserted in `Tests/AudrenSDKTests/ConformanceTests.swift` and `idl/verify-idl.py`).
 - **`OpenPage` fail-closed default:** `buildOpenPageIx` defaults `maxPayerDeficit = nil` to `0` (pass an explicit cap if the payer should fund a `LaneRentVault` shortfall).

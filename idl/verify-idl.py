@@ -766,7 +766,7 @@ def main() -> None:
 
     ffi_src = (ROOT / "crates" / "audren-ffi" / "src" / "lib.rs").read_text(encoding="utf-8")
     ffi_exports = re.findall(r"#\[uniffi::export(?:\([^\n]*\))?\](?:\s*#\[[^\]]+\])*\s*pub fn (\w+)\s*\(", ffi_src)
-    assert len(ffi_exports) >= 72, f"Expected >= 72 UniFFI exports, found {len(ffi_exports)}"
+    assert len(ffi_exports) >= 74, f"Expected >= 74 UniFFI exports, found {len(ffi_exports)}"
     swift_gen = (ROOT / "packages" / "swift" / "Sources" / "AudrenSDK" / "AudrenSDK.swift").read_text(encoding="utf-8")
     kotlin_gen = (ROOT / "packages" / "kotlin" / "src" / "main" / "kotlin" / "xyz" / "audren" / "sdk" / "audren_ffi.kt").read_text(encoding="utf-8")
     for fn_snake in ffi_exports:
@@ -778,7 +778,7 @@ def main() -> None:
         assert f"fun `{fn_camel}`(" in kotlin_gen or f"fun {fn_camel}(" in kotlin_gen, (
             f"Kotlin binding missing UniFFI export `{fn_snake}` -> `{fn_camel}` (run ./scripts/build-mobile-sdks.sh bindings)"
         )
-    for sensitive_type in ("FfiAudrenKeys", "FfiDefiSessionKeypair", "FfiFullViewingKey"):
+    for sensitive_type in ("FfiAudrenKeys", "FfiDefiSessionKeypair", "FfiFullViewingKey", "FfiProveHoldingsParams"):
         assert f'"{sensitive_type}(' in kotlin_gen and "<REDACTED>" in kotlin_gen, (
             f"Kotlin binding missing <REDACTED> toString() for {sensitive_type} (run ./scripts/build-mobile-sdks.sh bindings)"
         )

@@ -75,6 +75,11 @@ kt_patches = [
         '    override fun toString(): String =\n'
         '        "FfiFullViewingKey(spendPk=<32B>, nk=<REDACTED>, viewSk=<REDACTED>, viewPk=<32B>)"\n',
     ),
+    (
+        "FfiProveHoldingsParams",
+        '    override fun toString(): String =\n'
+        '        "FfiProveHoldingsParams(spendSk=<REDACTED>, storeJson=<REDACTED>, rootHistoryAccountData=<${rootHistoryAccountData.size}B>, programId=$programId, poolId=$poolId, mint=$mint, minThreshold=$minThreshold, verifierDomain=$verifierDomain, expiresAtUnix=$expiresAtUnix, omitNf1=$omitNf1, maxSubProofs=$maxSubProofs)"\n',
+    ),
 ]
 for cls, override_code in kt_patches:
     marker = f'"{cls}('
@@ -110,6 +115,13 @@ extension FfiDefiSessionKeypair: CustomStringConvertible, CustomDebugStringConve
 extension FfiFullViewingKey: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String {
         "FfiFullViewingKey(spendPk=<32B>, nk=<REDACTED>, viewSk=<REDACTED>, viewPk=<32B>)"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiProveHoldingsParams: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiProveHoldingsParams(spendSk=<REDACTED>, storeJson=<REDACTED>, rootHistoryAccountData=<\\(rootHistoryAccountData.count)B>, programId=\\(String(describing: programId)), poolId=\\(poolId), mint=\\(mint), minThreshold=\\(minThreshold), verifierDomain=\\(verifierDomain), expiresAtUnix=\\(String(describing: expiresAtUnix)), omitNf1=\\(omitNf1), maxSubProofs=\\(maxSubProofs))"
     }
     public var debugDescription: String { description }
 }

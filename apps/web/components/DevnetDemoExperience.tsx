@@ -26,17 +26,22 @@ import { Mode3HoldingsPanel } from '@/components/Mode3HoldingsPanel'
 import {
   ASSET_MODE_PRIVATE,
   AUDREN_PROGRAM_ID,
+  BALANCE_PROOF_HTTP_HEADER,
   NUM_LANES,
+  ROOT_RING_EPOCH,
   SUBTREE_LEAVES,
   VK_ID_DEFAULT,
   WSOL_MINT,
   ZERO_HASHES_4ARY,
+  assembleThresholdBalanceProof,
   base58Decode,
+  buildThresholdBalanceWitnesses,
   buildTransactInstruction,
   buildWitnessFromFrozenSubsiblings,
   bytes32ToFrMasked,
   computeMerkleRoot4Ary,
   computeNoteCommitment,
+  computeRealNullifier,
   computePageRollovers,
   computeSubtree256Root,
   computeTransactCtxHash,
@@ -45,6 +50,7 @@ import {
   deriveKeysFromSeed,
   deriveStealthOwner,
   deriveSubtreePdaSync,
+  encodeBalanceProofHeader,
   encryptNoteMemo,
   exportFullViewingKey,
   extractIntraSubtreeSiblings,
@@ -53,17 +59,22 @@ import {
   frToBeBytes,
   fromBase64,
   fromHex,
+  generateBalanceProofChallenge,
   pickRandomLaneId,
   recommendedTransactCuLimit,
   reconstructWitness,
   toBase64,
   toHex,
   tryDecryptAndVerifyMemo,
+  verifyHoldings,
   verifySelectiveDisclosureProof,
+  verifyThresholdBalanceProofCrypto,
   type AccountBatchFetcher,
   type AudrenKeys,
   type MerklePath4Ary,
+  type OwnedNote,
   type SelectiveDisclosureProof,
+  type ThresholdBalanceProof,
 } from '@/lib/audren-crypto'
 import {
   dummyInputWitness,
@@ -131,6 +142,15 @@ interface SandboxProofArtifact {
   wireBytes?: number
 }
 
+interface SandboxMode3Artifact {
+  proof: ThresholdBalanceProof
+  header: string
+  elapsedMs: number
+  challengeHex: string
+  thresholdLamports: bigint
+  isLiveDevnet: boolean
+}
+
 const PRESET_AMOUNTS = [
   { label: '0.001 SOL', lamports: 1_000_000n },
   { label: '0.002 SOL', lamports: 2_000_000n },
@@ -170,6 +190,8 @@ function createDevnetBatchFetcher(
 
 export function DevnetDemoExperience() {
   const [mode, setMode] = useState<DemoMode>('wallet')
+  const [verifyCluster, setVerifyCluster] = useState<'mainnet' | 'devnet'>('mainnet')
+  const [verifyPreload, setVerifyPreload] = useState<string>('')
   const [keys, setKeys] = useState<AudrenKeys | null>(null)
   const [strangerView, setStrangerView] = useState(false)
   const [selectedAmount, setSelectedAmount] = useState<bigint>(PRESET_AMOUNTS[0].lamports)
@@ -179,6 +201,14 @@ export function DevnetDemoExperience() {
   const [receiptValid, setReceiptValid] = useState<boolean | null>(null)
   const [receiptSourceNote, setReceiptSourceNote] = useState<string | null>(null)
   const [verifyingReceipt, setVerifyingReceipt] = useState(false)
+  const [sandboxMode3Proving, setSandboxMode3Proving] = useState(false)
+  const [sandboxMode3Verifying, setSandboxMode3Verifying] = useState(false)
+  const [sandboxMode3Artifact, setSandboxMode3Artifact] = useState<SandboxMode3Artifact | null>(null)
+  const [sandboxMode3Verdict, setSandboxMode3Verdict] = useState<{
+    kind: 'valid' | 'invalid'
+    detail: string
+  } | null>(null)
+  const [sandboxMode3Copied, setSandboxMode3Copied] = useState(false)
   const [proving, setProving] = useState(false)
   const [fundingDevnet, setFundingDevnet] = useState(false)
   const [devnetRelayerAvailable, setDevnetRelayerAvailable] = useState(false)
@@ -204,6 +234,10 @@ export function DevnetDemoExperience() {
     setReceiptValid(null)
     setReceiptSourceNote(null)
     setReceiptTampered(false)
+    setSandboxMode3Proving(false)
+    setSandboxMode3Verifying(false)
+    setSandboxMode3Artifact(null)
+    setSandboxMode3Verdict(null)
     setFundingDevnet(false)
     setProving(false)
     setVerifyingReceipt(false)
@@ -234,10 +268,15 @@ export function DevnetDemoExperience() {
   useEffect(() => {
     if (typeof window === 'undefined') return
     let active = true
-    const q = new URLSearchParams(window.location.search).get('mode')
+    const params = new URLSearchParams(window.location.search)
+    const q = params.get('mode')
+    const cl = params.get('cluster')
     if (q === 'verify') {
       void Promise.resolve().then(() => {
         if (!active) return
+        if (cl === 'devnet' || cl === 'mainnet') {
+          setVerifyCluster(cl)
+        }
         setMode('verify')
       })
     } else if (q === 'sandbox') {
@@ -317,17 +356,28 @@ export function DevnetDemoExperience() {
   }
 
   const handleShieldSandboxNote = async (broadcastDevnet: boolean) => {
-    if (!keys || fundingDevnet || proving || verifyingReceipt) return
+    if (
+      !keys ||
+      fundingDevnet ||
+      proving ||
+      verifyingReceipt ||
+      sandboxMode3Proving ||
+      sandboxMode3Verifying
+    ) {
+      return
+    }
     if (broadcastDevnet && devnetRootHistoryMigrating) {
       setErrorMsg('Pool #0 GlobalRootHistory is initializing; retry shortly')
       return
     }
-    const startEpoch = sandboxEpochRef.current
+    const startEpoch = ++sandboxEpochRef.current
     setErrorMsg(null)
     setProofArtifact(null)
     setReceiptValid(null)
     setReceiptSourceNote(null)
     setReceiptTampered(false)
+    setSandboxMode3Artifact(null)
+    setSandboxMode3Verdict(null)
 
     try {
       const mintBytes = WSOL_MINT_BYTES
@@ -480,7 +530,9 @@ export function DevnetDemoExperience() {
       sandboxNote.superRoot === null ||
       fundingDevnet ||
       proving ||
-      verifyingReceipt
+      verifyingReceipt ||
+      sandboxMode3Proving ||
+      sandboxMode3Verifying
     ) {
       return
     }
@@ -722,7 +774,16 @@ export function DevnetDemoExperience() {
   }
 
   const handleCheckSelectiveDisclosure = async (tamper: boolean) => {
-    if (!sandboxNote || fundingDevnet || proving || verifyingReceipt) return
+    if (
+      !sandboxNote ||
+      fundingDevnet ||
+      proving ||
+      verifyingReceipt ||
+      sandboxMode3Proving ||
+      sandboxMode3Verifying
+    ) {
+      return
+    }
     const startEpoch = sandboxEpochRef.current
     setReceiptTampered(tamper)
     setVerifyingReceipt(true)
@@ -806,6 +867,195 @@ export function DevnetDemoExperience() {
     }
   }
 
+  const handleProveSandboxMode3 = async (kind: 'ownership' | 'half') => {
+    if (
+      !keys ||
+      !sandboxNote ||
+      !sandboxNote.path ||
+      sandboxNote.superRoot === null ||
+      fundingDevnet ||
+      proving ||
+      verifyingReceipt ||
+      sandboxMode3Proving ||
+      sandboxMode3Verifying
+    ) {
+      return
+    }
+    const startEpoch = sandboxEpochRef.current
+    setErrorMsg(null)
+    setSandboxMode3Proving(true)
+    setSandboxMode3Verdict(null)
+    const t0 = performance.now()
+    try {
+      let activeNote = sandboxNote
+      if (activeNote.isLiveDevnet) {
+        // Refresh GlobalRootHistory witness (prefers durable ROOT_RING_EPOCH over short-lived slot ring)
+        // so subsequent live Devnet verification never races 128-slot ring eviction.
+        activeNote = await syncLiveDevnetWitness(activeNote)
+        if (sandboxEpochRef.current !== startEpoch) return
+        setSandboxNote(activeNote)
+      }
+      if (!activeNote.path || activeNote.superRoot === null) {
+        throw new Error('Sandbox note Merkle witness is missing')
+      }
+      const thresholdLamports =
+        kind === 'ownership' ? 1n : activeNote.amountLamports / 2n || 1n
+      const globalLeafIndex = (BigInt(activeNote.laneId) << 36n) | activeNote.leafIndex
+      const ownedNote: OwnedNote = {
+        poolId: 0,
+        laneId: activeNote.laneId,
+        leafIndex: activeNote.leafIndex,
+        globalLeafIndex,
+        mint: WSOL_MINT_BYTES,
+        amount: activeNote.amountLamports,
+        tweak: frToBeBytes(activeNote.tweak),
+        blinding: frToBeBytes(activeNote.blinding),
+        stealthOwner: frToBeBytes(activeNote.stealthOwner),
+        commitment: frToBeBytes(activeNote.commitment),
+        nullifier: frToBeBytes(computeRealNullifier(keys.nk, activeNote.commitment, globalLeafIndex)),
+        paymentId: new Uint8Array(14),
+        isDynamic: false,
+        spent: false,
+        frozenIntraSiblings: null,
+        frozenIntraPositions: null,
+      }
+      const challengeHex = toHex(generateBalanceProofChallenge())
+      const expiresAtUnix = Math.floor(Date.now() / 1000) + 900
+      const prepared = buildThresholdBalanceWitnesses({
+        keys,
+        programId: AUDREN_PROGRAM_ID,
+        poolId: 0,
+        mint: WSOL_MINT,
+        minThreshold: thresholdLamports,
+        verifierDomain: 'audren.xyz',
+        challenge: challengeHex,
+        expiresAtUnix,
+        omitNf1: false,
+        subInputs: [
+          {
+            notes: [ownedNote],
+            merklePaths: [activeNote.path],
+            subThreshold: thresholdLamports,
+            superRoot: activeNote.superRoot,
+            rootRingKind: activeNote.rootRingKind ?? ROOT_RING_EPOCH,
+            rootRingIdx: activeNote.rootRingIdx ?? 0,
+          },
+        ],
+      })
+      const { result } = await proveJoinsplitInBrowser(prepared.subWitnesses[0]!.witness)
+      if (sandboxEpochRef.current !== startEpoch) return
+      const proof = assembleThresholdBalanceProof(prepared, [result])
+      const header = encodeBalanceProofHeader(proof)
+      setSandboxMode3Artifact({
+        proof,
+        header,
+        elapsedMs: Math.round(performance.now() - t0),
+        challengeHex,
+        thresholdLamports,
+        isLiveDevnet: activeNote.isLiveDevnet,
+      })
+    } catch (err) {
+      if (sandboxEpochRef.current === startEpoch) {
+        setErrorMsg(err instanceof Error ? err.message : String(err))
+      }
+    } finally {
+      if (sandboxEpochRef.current === startEpoch) {
+        setSandboxMode3Proving(false)
+      }
+    }
+  }
+
+  const handleVerifySandboxMode3 = async (liveDevnet: boolean) => {
+    if (!sandboxMode3Artifact || sandboxMode3Proving || sandboxMode3Verifying) return
+    const startEpoch = sandboxEpochRef.current
+    setSandboxMode3Verifying(true)
+    setSandboxMode3Verdict(null)
+    const t0 = performance.now()
+    try {
+      const expectation = {
+        programId: AUDREN_PROGRAM_ID,
+        poolId: 0,
+        mint: WSOL_MINT,
+        minThreshold: sandboxMode3Artifact.thresholdLamports,
+        verifierDomain: 'audren.xyz',
+        challenge: sandboxMode3Artifact.challengeHex,
+        nowUnix: Math.floor(Date.now() / 1000),
+        requireExpiry: true,
+      }
+      const threshLabel =
+        sandboxMode3Artifact.thresholdLamports === 1n
+          ? 'hidden SOL (>= 1 lamport)'
+          : `>= ${(Number(sandboxMode3Artifact.thresholdLamports) / 1e9).toFixed(4)} SOL`
+
+      if (!liveDevnet) {
+        const summary = verifyThresholdBalanceProofCrypto(sandboxMode3Artifact.proof, expectation)
+        if (sandboxEpochRef.current !== startEpoch) return
+        setSandboxMode3Verdict({
+          kind: 'valid',
+          detail: `Offline BN254 Groth16 pairing valid (${Math.round(performance.now() - t0)} ms) · ${threshLabel} · ${summary.uniqueNullifiers.length} padded nullifiers`,
+        })
+        return
+      }
+
+      const summary = await verifyHoldings(sandboxMode3Artifact.proof, expectation, {
+        commitment: 'confirmed',
+        fetchMultipleAccountsWithOwner: async (addresses, commitment) => {
+          const res = await fetch('/api/rpc/accounts', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              cluster: 'devnet',
+              addresses,
+              commitment,
+            }),
+          })
+          const json = (await res.json().catch(() => ({}))) as {
+            accounts?: Array<string | null>
+            owners?: Array<string | null>
+            error?: string
+          }
+          if (
+            !res.ok ||
+            !Array.isArray(json.accounts) ||
+            !Array.isArray(json.owners) ||
+            json.owners.length !== json.accounts.length
+          ) {
+            throw new Error(json.error ?? `Devnet RPC accounts proxy HTTP ${res.status}`)
+          }
+          return json.accounts.map((rawB64, idx) => {
+            const owner = json.owners![idx]
+            const hasData = rawB64 !== null && rawB64 !== undefined
+            const hasOwner = typeof owner === 'string' && owner.length > 0
+            if (!hasData && (owner === null || owner === undefined)) return null
+            if (!hasData || !hasOwner || typeof rawB64 !== 'string') {
+              throw new Error('Devnet RPC accounts proxy returned malformed account entry')
+            }
+            return {
+              owner,
+              data: rawB64 === '' ? new Uint8Array(0) : fromBase64(rawB64),
+            }
+          })
+        },
+      })
+      if (sandboxEpochRef.current !== startEpoch) return
+      setSandboxMode3Verdict({
+        kind: 'valid',
+        detail: `Live unspent on Solana Devnet (${Math.round(performance.now() - t0)} ms, 1 RPC batch) · ${threshLabel} · GlobalRootHistory + ${summary.uniqueNullifiers.length} unspent NullifierPDAs verified`,
+      })
+    } catch (err) {
+      if (sandboxEpochRef.current === startEpoch) {
+        setSandboxMode3Verdict({
+          kind: 'invalid',
+          detail: err instanceof Error ? err.message : String(err),
+        })
+      }
+    } finally {
+      if (sandboxEpochRef.current === startEpoch) {
+        setSandboxMode3Verifying(false)
+      }
+    }
+  }
+
   return (
     <div className="page-shell demo-page">
       <SiteHeader current="demo" />
@@ -867,7 +1117,13 @@ export function DevnetDemoExperience() {
           <LiveWalletVault onUnsavedEphemeralChange={handleUnsavedEphemeralChange} />
         ) : mode === 'verify' ? (
           <div className="lv-shell">
-            <Mode3HoldingsPanel cluster="mainnet" allowClusterSwitch={true} showProver={false} />
+            <Mode3HoldingsPanel
+              cluster={verifyCluster}
+              allowClusterSwitch={true}
+              showProver={false}
+              initialVerifyInput={verifyPreload}
+              onOpenSandbox={() => selectMode('sandbox')}
+            />
           </div>
         ) : (
           <div className="lv-shell">
@@ -895,9 +1151,23 @@ export function DevnetDemoExperience() {
                 <button
                   type="button"
                   className="lv-mini-btn"
-                  disabled={fundingDevnet || proving || verifyingReceipt}
+                  disabled={
+                    fundingDevnet ||
+                    proving ||
+                    verifyingReceipt ||
+                    sandboxMode3Proving ||
+                    sandboxMode3Verifying
+                  }
                   onClick={() => {
-                    if (fundingDevnet || proving || verifyingReceipt) return
+                    if (
+                      fundingDevnet ||
+                      proving ||
+                      verifyingReceipt ||
+                      sandboxMode3Proving ||
+                      sandboxMode3Verifying
+                    ) {
+                      return
+                    }
                     initSandboxKeys()
                   }}
                 >
@@ -1040,7 +1310,14 @@ export function DevnetDemoExperience() {
                       <button
                         type="button"
                         className="btn-primary lv-submit-btn"
-                        disabled={!keys || fundingDevnet || proving || verifyingReceipt}
+                        disabled={
+                          !keys ||
+                          fundingDevnet ||
+                          proving ||
+                          verifyingReceipt ||
+                          sandboxMode3Proving ||
+                          sandboxMode3Verifying
+                        }
                         onClick={() => handleShieldSandboxNote(false)}
                       >
                         <KeyRound size={15} /> Shield note locally (offline WASM)
@@ -1054,6 +1331,8 @@ export function DevnetDemoExperience() {
                             fundingDevnet ||
                             proving ||
                             verifyingReceipt ||
+                            sandboxMode3Proving ||
+                            sandboxMode3Verifying ||
                             devnetRootHistoryMigrating
                           }
                           onClick={() => handleShieldSandboxNote(true)}
@@ -1071,7 +1350,15 @@ export function DevnetDemoExperience() {
                       <button
                         type="button"
                         className="btn-primary lv-submit-btn"
-                        disabled={!sandboxNote || !sandboxNote.path || fundingDevnet || proving || verifyingReceipt}
+                        disabled={
+                          !sandboxNote ||
+                          !sandboxNote.path ||
+                          fundingDevnet ||
+                          proving ||
+                          verifyingReceipt ||
+                          sandboxMode3Proving ||
+                          sandboxMode3Verifying
+                        }
                         onClick={() => handleRunBrowserWasmProof(false)}
                       >
                         {proving ? <Loader2 size={15} className="spin" /> : <Cpu size={15} />}
@@ -1088,6 +1375,8 @@ export function DevnetDemoExperience() {
                             fundingDevnet ||
                             proving ||
                             verifyingReceipt ||
+                            sandboxMode3Proving ||
+                            sandboxMode3Verifying ||
                             devnetRootHistoryMigrating
                           }
                           onClick={() => handleRunBrowserWasmProof(true)}
@@ -1165,7 +1454,14 @@ export function DevnetDemoExperience() {
                       <button
                         type="button"
                         className="lv-mini-btn"
-                        disabled={!sandboxNote || fundingDevnet || proving || verifyingReceipt}
+                        disabled={
+                          !sandboxNote ||
+                          fundingDevnet ||
+                          proving ||
+                          verifyingReceipt ||
+                          sandboxMode3Proving ||
+                          sandboxMode3Verifying
+                        }
                         onClick={() => void handleCheckSelectiveDisclosure(false)}
                       >
                         {verifyingReceipt ? <Loader2 size={13} className="spin" /> : <ShieldCheck size={13} />}
@@ -1174,7 +1470,14 @@ export function DevnetDemoExperience() {
                       <button
                         type="button"
                         className="lv-mini-btn"
-                        disabled={!sandboxNote || fundingDevnet || proving || verifyingReceipt}
+                        disabled={
+                          !sandboxNote ||
+                          fundingDevnet ||
+                          proving ||
+                          verifyingReceipt ||
+                          sandboxMode3Proving ||
+                          sandboxMode3Verifying
+                        }
                         onClick={() => void handleCheckSelectiveDisclosure(true)}
                       >
                         <ShieldAlert size={13} /> Tamper amount (+1 lamport)
@@ -1190,6 +1493,134 @@ export function DevnetDemoExperience() {
                           : receiptTampered
                             ? `Rejected · 1-lamport tamper broke Poseidon commitment binding (${receiptSourceNote ?? 'mismatch'})`
                             : `Invalid · ${receiptSourceNote ?? 'Commitment mismatch'}`}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="lv-field-block">
+                    <span className="lv-label">
+                      Step 5 · Mode 3 live ZK proof of holdings (zero on-chain tx)
+                    </span>
+                    <div className="lv-receipt-actions">
+                      <button
+                        type="button"
+                        className="lv-mini-btn"
+                        disabled={
+                          !sandboxNote ||
+                          !sandboxNote.path ||
+                          fundingDevnet ||
+                          proving ||
+                          verifyingReceipt ||
+                          sandboxMode3Proving ||
+                          sandboxMode3Verifying
+                        }
+                        onClick={() => void handleProveSandboxMode3('half')}
+                      >
+                        {sandboxMode3Proving ? (
+                          <Loader2 size={13} className="spin" />
+                        ) : (
+                          <ShieldCheck size={13} />
+                        )}
+                        {sandboxMode3Proving
+                          ? 'Proving Mode 3 in Web Worker…'
+                          : 'Prove >= 50% SOL holdings'}
+                      </button>
+                      <button
+                        type="button"
+                        className="lv-mini-btn"
+                        disabled={
+                          !sandboxNote ||
+                          !sandboxNote.path ||
+                          fundingDevnet ||
+                          proving ||
+                          verifyingReceipt ||
+                          sandboxMode3Proving ||
+                          sandboxMode3Verifying
+                        }
+                        onClick={() => void handleProveSandboxMode3('ownership')}
+                      >
+                        <ShieldCheck size={13} /> Prove hidden SOL (&gt;= 1 lamport)
+                      </button>
+                    </div>
+
+                    {sandboxMode3Artifact && (
+                      <div className="lv-audit-card" style={{ marginTop: '0.75rem' }}>
+                        <div className="lv-audit-head">
+                          <h4>
+                            Mode 3 proof ready ({sandboxMode3Artifact.header.length} B{' '}
+                            <code>{BALANCE_PROOF_HTTP_HEADER}</code>)
+                          </h4>
+                          <span className="sb-confirmed-pill mono">
+                            {sandboxMode3Artifact.elapsedMs} ms
+                          </span>
+                        </div>
+                        <p className="lv-receipt-copy" style={{ marginBottom: '0.6rem' }}>
+                          {sandboxMode3Artifact.isLiveDevnet
+                            ? 'Verify live on Devnet while unspent, then run Step 3 to spend this note on Devnet and re-verify to see spent-note rejection.'
+                            : 'Offline local note proved; verify the pure-JS BN254 pairing below or fund a live Devnet note in Step 2 for live RPC root and unspentness checks.'}
+                        </p>
+                        <div className="lv-receipt-actions">
+                          {sandboxMode3Artifact.isLiveDevnet && (
+                            <button
+                              type="button"
+                              className="lv-mini-btn"
+                              disabled={sandboxMode3Verifying}
+                              onClick={() => void handleVerifySandboxMode3(true)}
+                            >
+                              {sandboxMode3Verifying ? (
+                                <Loader2 size={13} className="spin" />
+                              ) : (
+                                <ShieldCheck size={13} />
+                              )}
+                              Verify live on Solana Devnet
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="lv-mini-btn"
+                            disabled={sandboxMode3Verifying}
+                            onClick={() => void handleVerifySandboxMode3(false)}
+                          >
+                            <ShieldCheck size={13} /> Verify crypto (offline)
+                          </button>
+                          <button
+                            type="button"
+                            className="lv-mini-btn"
+                            onClick={() => {
+                              navigator.clipboard
+                                ?.writeText(sandboxMode3Artifact.header)
+                                .catch(() => {})
+                              setSandboxMode3Copied(true)
+                              setTimeout(() => setSandboxMode3Copied(false), 1500)
+                            }}
+                          >
+                            {sandboxMode3Copied ? <Check size={12} /> : <Copy size={12} />}
+                            {sandboxMode3Copied ? 'Copied header' : 'Copy header'}
+                          </button>
+                          <button
+                            type="button"
+                            className="lv-mini-btn"
+                            onClick={() => {
+                              setVerifyCluster(
+                                sandboxMode3Artifact.isLiveDevnet ? 'devnet' : 'mainnet',
+                              )
+                              setVerifyPreload(sandboxMode3Artifact.header)
+                              selectMode('verify')
+                            }}
+                          >
+                            Open in Verifier tab
+                          </button>
+                        </div>
+                        {sandboxMode3Verdict && (
+                          <div
+                            className={`lv-receipt-verdict ${sandboxMode3Verdict.kind === 'valid' ? 'is-valid' : 'is-forged'}`}
+                            style={{ marginTop: '0.6rem' }}
+                          >
+                            {sandboxMode3Verdict.kind === 'valid'
+                              ? `Valid · ${sandboxMode3Verdict.detail}`
+                              : `Rejected · ${sandboxMode3Verdict.detail}`}
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>

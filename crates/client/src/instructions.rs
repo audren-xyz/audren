@@ -119,7 +119,7 @@ pub struct ExecCtxWritableAccounts {
     pub vault_out_ata: Option<Address>,
 }
 
-/// Protocol-neutral `ExecViaEscrow` (`Tag 6`) execution mode flags (`v1.5.0`, 100% backward-compatible).
+/// Protocol-neutral `ExecViaEscrow` (`Tag 6`) execution mode flags.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExecViaEscrowOptions {
     /// Deduct `relayer_fee_amount` from `asset_out` after CPI (`EXEC_FLAG_FEE_ON_OUTPUT`).
@@ -937,7 +937,7 @@ pub fn collect_exec_writable_pubkeys(
     out
 }
 
-/// Fallible exact `ExecViaEscrow` (`0x06`) `ctx_hash` supporting all `v1.5.0` protocol-neutral
+/// Fallible exact `ExecViaEscrow` (`0x06`) `ctx_hash` supporting all protocol-neutral
 /// execution options (`ExecViaEscrowOptions`) and full transaction-wide writability promotion.
 #[allow(clippy::too_many_arguments)]
 pub fn try_compute_exec_ctx_hash_v2(
@@ -1908,7 +1908,7 @@ pub fn build_transact(
     .expect("valid Transact parameters")
 }
 
-/// Fallible `ExecViaEscrow` (`0x06`) builder supporting all `v1.5.0` protocol-neutral options
+/// Fallible `ExecViaEscrow` (`0x06`) builder supporting all protocol-neutral options
 /// (`ExecViaEscrowOptions`) and optional separated Token-2022 `hook_accounts`.
 #[allow(clippy::too_many_arguments)]
 pub fn try_build_exec_via_escrow_v2(

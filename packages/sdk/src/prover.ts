@@ -18,42 +18,21 @@ import {
   WITNESS_TOTAL_BYTES,
 } from './constants.js';
 import { frToBeBytes } from './poseidon.js';
-import { emptyMerklePath4Ary, type MerklePath4Ary } from './store.js';
+import { emptyMerklePath4Ary } from './store.js';
 import {
   assembleThresholdBalanceProof,
   buildThresholdBalanceWitnesses,
+  encodeBalanceProofHeader,
+  prepareHoldingsProof,
   type BuildBalanceProofWitnessesParams,
+  type JoinSplitInputWitness,
+  type JoinSplitOutputWitness,
+  type JoinSplitWitness,
+  type PrepareHoldingsProofParams,
   type ThresholdBalanceProof,
 } from './balance-proof.js';
 
-export interface JoinSplitInputWitness {
-  spendSk: bigint;
-  tweak: bigint;
-  assetId: bigint;
-  amount: bigint;
-  blinding: bigint;
-  isDummy: boolean;
-  merklePath: MerklePath4Ary;
-}
-
-export interface JoinSplitOutputWitness {
-  stealthOwner: bigint;
-  assetId: bigint;
-  amount: bigint;
-  blinding: bigint;
-}
-
-export interface JoinSplitWitness {
-  superRoot: bigint;
-  txAssetId: bigint;
-  publicAssetId: bigint;
-  publicAmountOut: bigint;
-  relayerFeeAmount: bigint;
-  ctxHash: bigint;
-  omitNf1: boolean;
-  inputs: [JoinSplitInputWitness, JoinSplitInputWitness];
-  outputs: [JoinSplitOutputWitness, JoinSplitOutputWitness, JoinSplitOutputWitness];
-}
+export type { JoinSplitInputWitness, JoinSplitOutputWitness, JoinSplitWitness };
 
 export interface JoinSplitProofResult {
   proof192: Uint8Array;
@@ -673,4 +652,40 @@ export async function proveAssetOwnership(
     ...params,
     minThreshold: 1n,
   });
+}
+
+export interface ProveHoldingsOptions extends PrepareHoldingsProofParams {
+  /** Optional progress callback invoked after each sub-proof finishes. */
+  onProgress?: (completedSubProofs: number, totalSubProofs: number) => void;
+}
+
+export interface ProveHoldingsResult {
+  proof: ThresholdBalanceProof;
+  /** Compact base64url JSON ready for the `X-Audren-Holdings-Proof` HTTP header. */
+  header: string;
+}
+
+/**
+ * Effortless 1-call Mode 3 prover from a synced `CompactWalletStore` (or explicit `notes`):
+ * fetches `GlobalRootHistory` (if not supplied), plans optimal epoch-settled notes, builds
+ * Merkle witnesses (offline first with RPC fallback), proves every sub-proof, self-verifies,
+ * and returns `{ proof, header }`.
+ */
+export async function proveHoldings(
+  prover: ThresholdBalanceProverLike,
+  params: ProveHoldingsOptions,
+): Promise<ProveHoldingsResult> {
+  const prepared = await prepareHoldingsProof(params);
+  const total = prepared.subWitnesses.length;
+  const proved: JoinSplitProofResult[] = [];
+  for (let i = 0; i < total; i++) {
+    const sw = prepared.subWitnesses[i]!;
+    const seed = params.randomBytes ? params.randomBytes(32) : undefined;
+    const res = await prover.proveJoinsplit(sw.witness, seed);
+    proved.push(res);
+    params.onProgress?.(i + 1, total);
+  }
+  const proof = assembleThresholdBalanceProof(prepared, proved);
+  const header = encodeBalanceProofHeader(proof);
+  return { proof, header };
 }

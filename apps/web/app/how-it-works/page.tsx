@@ -64,8 +64,8 @@ const HOW_IT_WORKS_JSON_LD = jsonLdScript({
         {
           '@type': 'HowToStep',
           position: 4,
-          name: 'Withdraw with pause-immune full exits or export Mode 1 receipts',
-          text: 'Exit to any public wallet (including atomic WSOL unwrap to native SOL) or export a single-note Mode 1 SelectiveDisclosureProof without sharing viewing or spending keys.',
+          name: 'Withdraw with pause-immune full exits or prove live holdings and receipts',
+          text: 'Exit to any public wallet (including atomic WSOL unwrap to native SOL), export a Mode 1 SelectiveDisclosureProof, or generate a Mode 3 live ZK proof of holdings (>= X or hidden asset) verified in pure JS + 1 RPC batch without revealing exact balances or sharing spend_sk.',
         },
       ],
     },
