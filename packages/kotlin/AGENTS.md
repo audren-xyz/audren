@@ -15,8 +15,8 @@ Read the root [`AGENTS.md`](../../AGENTS.md) and [`crates/audren-ffi/README.md`]
 - **Whenever `crates/audren-ffi/src/lib.rs` changes:**
   ```bash
   ./scripts/build-mobile-sdks.sh bindings   # Regenerates Kotlin + Swift bindings AND automatically re-applies the 3 <REDACTED> toString() overrides
-  python3 idl/verify-idl.py                 # Verifies all 64 exports + <REDACTED> overrides
+  python3 idl/verify-idl.py                 # Verifies all 72 exports + <REDACTED> overrides
   (cd packages/kotlin && gradle test --rerun-tasks)
   ```
 - **Never run raw `uniffi-bindgen generate --language kotlin` directly** without the post-processor in `scripts/build-mobile-sdks.sh`, or the 3 `<REDACTED>` `toString()` overrides on `FfiAudrenKeys`, `FfiDefiSessionKeypair`, and `FfiFullViewingKey` will be wiped and `ConformanceTest.kt` + `idl/verify-idl.py` will fail.
-- **64 zero-panic exports (`50` `@Throws(AudrenFfiException::class)` + `14` infallible)** and **`buildOpenPageIx` fail-closed default** (`maxPayerDeficit = null` -> `0uL`).
+- **72 zero-panic exports (`58` `@Throws(AudrenFfiException::class)` + `14` infallible)** and **`buildOpenPageIx` fail-closed default** (`maxPayerDeficit = null` -> `0uL`).

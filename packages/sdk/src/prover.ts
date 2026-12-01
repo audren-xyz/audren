@@ -19,6 +19,12 @@ import {
 } from './constants.js';
 import { frToBeBytes } from './poseidon.js';
 import { emptyMerklePath4Ary, type MerklePath4Ary } from './store.js';
+import {
+  assembleThresholdBalanceProof,
+  buildThresholdBalanceWitnesses,
+  type BuildBalanceProofWitnessesParams,
+  type ThresholdBalanceProof,
+} from './balance-proof.js';
 
 export interface JoinSplitInputWitness {
   spendSk: bigint;
@@ -627,4 +633,44 @@ export class AudrenWasmProver {
       }
     }
   }
+}
+
+export interface ThresholdBalanceProverLike {
+  proveJoinsplit(
+    witness: JoinSplitWitness,
+    seed32?: Uint8Array,
+  ): JoinSplitProofResult | Promise<JoinSplitProofResult>;
+}
+
+/**
+ * High-level 1-call Mode 3 prover: prepares witnesses, proves every sub-proof via
+ * `AudrenWasmProver` (or a browser Web Worker prover), and returns a self-verified portable
+ * `ThresholdBalanceProof` (`audren-balance-proof/v1`).
+ */
+export async function proveThresholdBalance(
+  prover: ThresholdBalanceProverLike,
+  params: BuildBalanceProofWitnessesParams,
+): Promise<ThresholdBalanceProof> {
+  const prepared = buildThresholdBalanceWitnesses(params);
+  const proved: JoinSplitProofResult[] = [];
+  for (const sw of prepared.subWitnesses) {
+    const seed = params.randomBytes ? params.randomBytes(32) : undefined;
+    const res = await prover.proveJoinsplit(sw.witness, seed);
+    proved.push(res);
+  }
+  return assembleThresholdBalanceProof(prepared, proved);
+}
+
+/**
+ * Convenience wrapper proving *"I currently hold hidden asset `mint` (non-zero shielded balance),
+ * without revealing how much"* (`minThreshold = 1n`).
+ */
+export async function proveAssetOwnership(
+  prover: ThresholdBalanceProverLike,
+  params: Omit<BuildBalanceProofWitnessesParams, 'minThreshold'>,
+): Promise<ThresholdBalanceProof> {
+  return proveThresholdBalance(prover, {
+    ...params,
+    minThreshold: 1n,
+  });
 }

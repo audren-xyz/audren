@@ -143,6 +143,39 @@ private struct RootHistoryVector: Decodable {
     let lane2_leaf_count: UInt64
 }
 
+private struct BalanceProofSubVector: Codable {
+    let subThreshold: String
+    let superRootHex: String
+    let rootRingKind: UInt8
+    let rootRingIdx: UInt16
+    let nullifiersHex: [String]
+    let outCommitmentsHex: [String]
+    let proofHex: String
+}
+
+private struct BalanceProofObjVector: Codable {
+    let schema: String
+    let programId: String
+    let poolId: UInt32
+    let vkId: UInt8
+    let mint: String
+    let minThreshold: String
+    let verifierDomain: String
+    let challengeHex: String
+    let expiresAtUnix: UInt64
+    let proofs: [BalanceProofSubVector]
+}
+
+private struct BalanceProofVector: Decodable {
+    let ctx_hash_hex: String
+    let verifier_domain: String
+    let challenge_hex: String
+    let expires_at_unix: UInt64
+    let min_threshold: UInt64
+    let header_b64url: String
+    let proof: BalanceProofObjVector
+}
+
 private struct ConformanceVectors: Decodable {
     let protocol_version: UInt8
     let program_id: String
@@ -156,6 +189,7 @@ private struct ConformanceVectors: Decodable {
     let memo: MemoVector
     let low_order_x25519: LowOrderX25519Vectors
     let selective_disclosure: SelectiveDisclosureVector
+    let balance_proof: BalanceProofVector
     let ctx_hashes: CtxHashVectors
     let groth16: Groth16Vector
     let pool_state: PoolStateVector
@@ -851,5 +885,77 @@ final class ConformanceTests: XCTestCase {
         ))
         XCTAssertEqual(execIx.data[0], 6)
         XCTAssertFalse(execIx.accounts[2].isWritable) // zeroOutput && changeMask == 0 && !refundLeftover => read-only roots
+
+        // Mode 3: Live ZK Proof of Holdings (`audren-balance-proof/v1`) conformance
+        let bp = v.balance_proof
+        let bpChallenge = hexToData(bp.challenge_hex)
+        let bpCtx = try computeBalanceProofCtxHash(
+            programId: pid,
+            poolId: 0,
+            vkId: 0,
+            mint: bp.proof.mint,
+            minThreshold: bp.min_threshold,
+            subThreshold: bp.min_threshold,
+            subIndex: 0,
+            subCount: 1,
+            verifierDomain: bp.verifier_domain,
+            challenge: bpChallenge,
+            expiresAtUnix: bp.expires_at_unix
+        )
+        XCTAssertEqual(dataToHex(bpCtx), bp.ctx_hash_hex)
+
+        let bpProofJsonData = try JSONEncoder().encode(bp.proof)
+        let bpProofJson = String(data: bpProofJsonData, encoding: .utf8)!
+        let bpExp = FfiBalanceProofExpectation(
+            programId: pid,
+            poolId: 0,
+            mint: bp.proof.mint,
+            minThreshold: bp.min_threshold,
+            verifierDomain: bp.verifier_domain,
+            challenge: bpChallenge,
+            nowUnix: 1_900_000_000,
+            requireExpiry: true,
+            maxSubProofs: 8
+        )
+        let bpSummary = try verifyThresholdBalanceProofCryptoFfi(proofJson: bpProofJson, expected: bpExp)
+        XCTAssertEqual(bpSummary.provenThreshold, bp.min_threshold)
+        XCTAssertEqual(bpSummary.subProofCount, 1)
+        XCTAssertEqual(bpSummary.uniqueNullifiers.count, 2)
+
+        let bpRpc = try balanceProofRpcAccountsFfi(proofJson: bpProofJson)
+        XCTAssertEqual(bpRpc.rootsPda, v.pdas.roots.address)
+        XCTAssertEqual(bpRpc.nullifierPdas.count, 2)
+
+        let rhRawData = hexToData(v.root_history.raw_hex)
+        let bpLive = try verifyThresholdBalanceProofOnChainFfi(
+            proofJson: bpProofJson,
+            expected: bpExp,
+            rootHistoryAccountData: rhRawData,
+            nullifierAccountExists: [false, false],
+            maxRootAgeSlots: 0
+        )
+        XCTAssertEqual(bpLive.provenThreshold, bp.min_threshold)
+
+        // Spent nullifier MUST fail live verification
+        XCTAssertThrowsError(
+            try verifyThresholdBalanceProofOnChainFfi(
+                proofJson: bpProofJson,
+                expected: bpExp,
+                rootHistoryAccountData: rhRawData,
+                nullifierAccountExists: [true, false],
+                maxRootAgeSlots: 0
+            )
+        )
+
+        // Base64url HTTP header roundtrip
+        let bpDecodedJson = try decodeBalanceProofHeaderFfi(header: bp.header_b64url)
+        let bpReencoded = try encodeBalanceProofHeaderFfi(proofJson: bpDecodedJson)
+        XCTAssertEqual(bpReencoded, bp.header_b64url)
+
+        // Direct 192 B Groth16 verification against vk_id=0 without PK
+        XCTAssertTrue(try verifyGroth16Proof192Ffi(
+            proof192: hexToData(v.groth16.proof_192_hex),
+            publicInputHash: hexToData(v.groth16.public_input_hash_hex)
+        ))
     }
 }

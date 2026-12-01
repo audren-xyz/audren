@@ -541,7 +541,7 @@ export function ArchitectureExperience() {
 
               <article className={styles.ledgerCell}>
                 <span className={styles.cellIndex}>Scaling and disclosure</span>
-                <h3>Append lane scaling and two-mode compliance</h3>
+                <h3>Append lane scaling and three-mode disclosure</h3>
                 <ul className={styles.dashList}>
                   <li>
                     Every note-appending write (<code>Deposit</code>, <code>Transact</code> with
@@ -568,6 +568,20 @@ export function ArchitectureExperience() {
                     Mode 2 <code>FullViewingKey</code> (<code>spend_pk, nk, view_sk, view_pk</code>)
                     tracks both incoming notes and outgoing spent nullifiers with zero spend
                     authority.
+                  </li>
+                  <li>
+                    Mode 3 <code>ThresholdBalanceProof</code> (<code>audren-balance-proof/v1</code>)
+                    reuses the frozen <code>vk_id = 0</code> Groth16 circuit off-chain with
+                    domain separator <code>audren/v1/balance_proof</code> (cryptographically
+                    unspendable on Solana) to prove hidden-asset ownership (<code>&gt;= 1</code>)
+                    or threshold holdings (<code>&gt;= X</code>, across 1 to 8 disjoint sub-proofs
+                    covering up to 16 notes with zero consolidation). Verifiers check BN254
+                    pairings in pure JavaScript (<code>@noble/curves/bn254</code>, zero WASM) plus
+                    1 batched Solana RPC call confirming <code>GlobalRootHistory</code> membership
+                    and live <code>NullifierPDA</code> non-existence. Privacy boundary: live
+                    unspentness discloses backing note nullifier(s) to the verifier (who can
+                    observe when that note is later spent on-chain); rotating the note via a
+                    private self-transfer isolates future spends.
                   </li>
                 </ul>
               </article>
@@ -634,7 +648,7 @@ export function ArchitectureExperience() {
               <p>
                 Call the permissionless program directly via its published Codama and Anchor IDLs,
                 or use our optional Rust, TypeScript (+ WASM prover), Swift (iOS), or Kotlin
-                (Android) SDK (64 zero-panic UniFFI exports: 50 fallible + 14 infallible), all four
+                (Android) SDK (72 zero-panic UniFFI exports: 58 fallible + 14 infallible), all four
                 verified byte-for-byte against <code>spec/test-vectors.json</code>.
               </p>
             </div>

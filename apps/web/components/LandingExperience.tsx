@@ -135,34 +135,34 @@ const POOL_CASES: readonly PoolCase[] = [
   },
   {
     id: 'receipt',
-    tab: 'Share 1 receipt',
-    stageMeta: 'Selective disclosure · 1 Poseidon5 verification',
-    title: 'Verify a single note while keeping spending keys private.',
+    tab: 'Prove holdings & receipts',
+    stageMeta: 'Mode 1 · Mode 2 · Mode 3 ZK holdings proof',
+    title: 'Prove holdings (>= X) or share a single receipt without revealing your wallet.',
     detail:
-      'Export a Mode 1 SelectiveDisclosureProof for a single chosen note and let an accountant or counterparty verify it in one Poseidon5 hash directly against Solana’s SubtreePage commitment. Mode 2 FullViewingKey (spend_pk, nk, view_sk, view_pk) supports watch-only auditing of both incoming notes and spent nullifiers with zero spend authority.',
+      'Generate a Mode 3 live ZK proof of holdings (audren-balance-proof/v1) using the frozen vk_id = 0 Groth16 circuit to prove you hold a hidden asset (>= 1) or at least X (such as >= 20 SOL or >= 300 USDC) across 1 to 8 disjoint sub-proofs, verified in pure JS with zero WASM. Or export a Mode 1 SelectiveDisclosureProof (1 Poseidon5 check) or read-only Mode 2 FullViewingKey.',
     steps: [
       {
-        phase: 'Export',
-        headline: 'Single-note opening',
-        detail: 'Mode 1 receipt for one chosen commitment',
+        phase: 'Prove',
+        headline: 'Hidden asset or >= X',
+        detail: 'Mode 3 Groth16 proof (unspendable on Solana)',
       },
       {
-        phase: 'Check',
-        headline: '1 Poseidon5 hash',
-        detail: 'Verified directly against on-chain SubtreePage',
+        phase: 'Verify',
+        headline: 'Pure JS + 1 RPC batch',
+        detail: 'Checks GlobalRootHistory & unspent NullifierPDAs',
       },
       {
         phase: 'Scope',
-        headline: 'Read-only proof',
-        detail: 'Zero spend authority, other notes untouched',
+        headline: 'Exact balance hidden',
+        detail: 'Zero spend_sk shared; rotate note to isolate spends',
       },
     ],
     resultText:
-      'Selected note verified directly against Solana SubtreePage; zero spending keys or unrelated notes revealed.',
-    hiddenLabel: 'spend_sk and every other note in the wallet',
-    publicLabel: 'Commitment on-chain; asset, amount, owner key, and position shown only to the verifier',
-    txHref: null,
-    txLabel: 'Try receipt verification on Devnet',
+      'Live unspent holdings (>= X or hidden asset) or single-note receipt verified directly against Solana; exact balance, deposit history, and spend_sk stay hidden.',
+    hiddenLabel: 'Exact balance, spend_sk, deposit history, aud1… address, and other assets',
+    publicLabel: 'Chosen threshold (>= 1 or >= X), verifier domain/challenge, and backing note nullifiers (rotate note to isolate future spends)',
+    txHref: '/demo/?mode=verify',
+    txLabel: 'Verify a Mode 3 holdings proof now',
     tone: 'receipt',
   },
 ]
@@ -605,7 +605,7 @@ export function LandingExperience() {
               <h3>{current.title}</h3>
               <p>{current.detail}</p>
               <div className={styles.scenarioControls}>
-                {current.txHref ? (
+                {current.txHref && current.txHref.startsWith('http') ? (
                   <a
                     className={styles.txActionLink}
                     href={current.txHref}
@@ -615,7 +615,7 @@ export function LandingExperience() {
                     {current.txLabel} <ArrowUpRight size={14} />
                   </a>
                 ) : (
-                  <Link className={styles.txActionLink} href="/demo?mode=sandbox">
+                  <Link className={styles.txActionLink} href={current.txHref ?? '/demo?mode=sandbox'}>
                     {current.txLabel} <ArrowRight size={14} />
                   </Link>
                 )}
@@ -903,7 +903,7 @@ export function LandingExperience() {
               <ul className={styles.colList}>
                 <li>Hides spent notes, one-time stealth recipient, token mint, and amount</li>
                 <li>Zero protocol fee and zero on-chain recipient registration</li>
-                <li>Mode 1 single-note receipts and Mode 2 FullViewingKey when disclosure is needed</li>
+                <li>Mode 1 receipts, Mode 2 FullViewingKey, and Mode 3 live ZK proofs of holdings (&gt;= X or hidden asset)</li>
               </ul>
             </article>
 

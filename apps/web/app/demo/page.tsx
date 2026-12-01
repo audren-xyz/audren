@@ -6,7 +6,7 @@ import { breadcrumbList, jsonLdScript, pageAlternates } from '@/lib/seo'
 export const metadata: Metadata = {
   title: 'Private Solana Wallet & Free Devnet Sandbox (WASM)',
   description:
-    'Shield SOL, SPL, and Token-2022, send privately, run 5-aggregator shielded DeFi swaps, or test the free no-wallet Devnet Sandbox with local WASM proofs.',
+    'Shield SOL, SPL, and Token-2022, send privately, run 5-aggregator shielded DeFi swaps, generate or verify Mode 3 live ZK proofs of holdings, or test the free no-wallet Devnet Sandbox.',
   alternates: pageAlternates('https://audren.xyz/demo/'),
   openGraph: {
     title: 'Private Solana Wallet & Free Devnet Sandbox (WASM) · Audren',

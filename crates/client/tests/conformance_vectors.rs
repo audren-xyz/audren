@@ -45,6 +45,12 @@ use audren_client::{
         AudrenError, AUDREN_PROGRAM_ID, DEFAULT_ROOT_EPOCH_INTERVAL, EPOCH_RING_LEN, NUM_LANES,
         PROTOCOL_VERSION, ROOT_RING_EPOCH, SLOT_RING_LEN, WSOL_MINT,
     },
+    balance_proof::{
+        compute_balance_proof_ctx_hash, decode_balance_proof_header, encode_balance_proof_header,
+        prove_threshold_balance, verify_threshold_balance_proof_crypto,
+        verify_threshold_balance_proof_on_chain, BalanceProofVerifyExpectation,
+        ThresholdBalanceProof, ThresholdSubProofWitnessInput,
+    },
     instructions::{compute_exec_ctx_hash, compute_transact_ctx_hash, AudrenAccountMeta},
     keys::{
         check_memo_view_tag, encrypt_note_memo, encrypt_note_memo_with_payment_id,
@@ -57,7 +63,9 @@ use audren_client::{
         derive_subroot_pda, derive_subtree_pda, derive_unwrap_pda, derive_vault_auth_pda,
     },
     prover::AudrenProver,
+    store::OwnedNote,
 };
+use rand::{rngs::StdRng, SeedableRng};
 use serde::{Deserialize, Serialize};
 use solana_address::Address;
 
@@ -223,6 +231,17 @@ struct RootHistoryVector {
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+struct BalanceProofVector {
+    ctx_hash_hex: String,
+    verifier_domain: String,
+    challenge_hex: String,
+    expires_at_unix: u64,
+    min_threshold: u64,
+    header_b64url: String,
+    proof: ThresholdBalanceProof,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
 struct ConformanceVectors {
     protocol_version: u8,
     program_id: String,
@@ -237,6 +256,7 @@ struct ConformanceVectors {
     memo: MemoVector,
     low_order_x25519: LowOrderX25519Vectors,
     selective_disclosure: SelectiveDisclosureProof,
+    balance_proof: BalanceProofVector,
     ctx_hashes: CtxHashVectors,
     groth16: Groth16Vector,
     pool_state: PoolStateVector,
@@ -485,7 +505,7 @@ fn build_canonical_vectors() -> ConformanceVectors {
                 amount,
                 blinding: bl,
                 is_dummy: false,
-                merkle_path: path5,
+                merkle_path: path5.clone(),
             },
             JoinSplitInputWitness {
                 spend_sk: alice.spend_sk,
@@ -599,6 +619,77 @@ fn build_canonical_vectors() -> ConformanceVectors {
     assert_eq!(chosen.ring_idx, 0);
     assert_eq!(chosen.super_root, super_root_be);
 
+    // Mode 3: Live ZK Proof of Holdings (`audren-balance-proof/v1`) proving >= 1,000,000 lamports
+    // from Alice's 1,500,000-lamport note at (lane 2, leaf 5) against `rh_raw` epoch_ring[0].
+    let bp_domain = "audren.xyz";
+    let bp_challenge = [0xC3u8; 32];
+    let bp_expires = 2_000_000_000u64;
+    let bp_threshold = 1_000_000u64;
+    let bp_ctx_hash = compute_balance_proof_ctx_hash(
+        &AUDREN_PROGRAM_ID,
+        0,
+        VK_ID_DEFAULT,
+        &WSOL_MINT,
+        bp_threshold,
+        bp_threshold,
+        0,
+        1,
+        bp_domain,
+        &bp_challenge,
+        bp_expires,
+    )
+    .unwrap();
+    let alice_owned_note = OwnedNote {
+        pool_id: 0,
+        lane_id: 2,
+        leaf_index: 5,
+        global_leaf_index: (2u64 << 36) | 5,
+        mint: WSOL_MINT,
+        amount,
+        tweak: fr_to_be_bytes(&tw),
+        blinding: fr_to_be_bytes(&bl),
+        stealth_owner: fr_to_be_bytes(&stealth),
+        commitment: cm_be,
+        nullifier: fr_to_be_bytes(&compute_real_nullifier(alice.nk, cm, (2u64 << 36) | 5)),
+        payment_id,
+        is_dynamic: false,
+        spent: false,
+        frozen_intra_siblings: None,
+        frozen_intra_positions: None,
+    };
+    let mut bp_rng = StdRng::seed_from_u64(0x4155_4452_454E_0003);
+    let bp_proof = prove_threshold_balance(
+        &prover,
+        &alice,
+        &AUDREN_PROGRAM_ID,
+        0,
+        &WSOL_MINT,
+        bp_threshold,
+        bp_domain,
+        bp_challenge,
+        bp_expires,
+        false,
+        &[ThresholdSubProofWitnessInput {
+            notes: vec![alice_owned_note],
+            merkle_paths: vec![path5.clone()],
+            sub_threshold: bp_threshold,
+            super_root: super_root_be,
+            root_ring_kind: ROOT_RING_EPOCH,
+            root_ring_idx: 0,
+        }],
+        &mut bp_rng,
+    )
+    .expect("canonical Mode 3 balance proof");
+    let mut bp_exp =
+        BalanceProofVerifyExpectation::new(WSOL_MINT, bp_threshold, bp_domain, bp_challenge);
+    bp_exp.now_unix = Some(1_900_000_000);
+    bp_exp.require_expiry = true;
+    verify_threshold_balance_proof_crypto(&bp_proof, &bp_exp).unwrap();
+    verify_threshold_balance_proof_on_chain(&bp_proof, &bp_exp, &rh_raw, &[false, false], Some(0))
+        .unwrap();
+    let bp_header = encode_balance_proof_header(&bp_proof).unwrap();
+    assert_eq!(decode_balance_proof_header(&bp_header).unwrap(), bp_proof);
+
     ConformanceVectors {
         protocol_version: PROTOCOL_VERSION,
         program_id: program_id.to_string(),
@@ -665,6 +756,15 @@ fn build_canonical_vectors() -> ConformanceVectors {
             order_8_epk_hex: to_hex(&ORDER_8_EPK),
         },
         selective_disclosure: sd,
+        balance_proof: BalanceProofVector {
+            ctx_hash_hex: to_hex(&bp_ctx_hash),
+            verifier_domain: bp_domain.to_string(),
+            challenge_hex: to_hex(&bp_challenge),
+            expires_at_unix: bp_expires,
+            min_threshold: bp_threshold,
+            header_b64url: bp_header,
+            proof: bp_proof,
+        },
         ctx_hashes: CtxHashVectors {
             transact_private_ctx_hash_hex: to_hex(&fr_to_be_bytes(&ctx_priv)),
             transact_wsol_unwrap_ctx_hash_hex: to_hex(&fr_to_be_bytes(&ctx_wsol)),

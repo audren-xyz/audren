@@ -76,8 +76,15 @@ export const FAQS: readonly FaqItem[] = [
     id: 'compliance',
     category: 'custody',
     catLabel: 'Custody, setup & audits',
-    q: 'How do receipts (Mode 1) and full viewing keys (Mode 2) work?',
-    a: 'A Mode 1 SelectiveDisclosureProof opens one chosen note (token, amount, one-time owner key, blinding, and its position in the pool), and anyone can check it with one Poseidon5 hash against the commitment on-chain, with no keys shared. It proves that payment exists on-chain; it does not prove who holds the note now or that it is unspent, and the sender knows the same opening. A Mode 2 FullViewingKey (spend_pk, nk, view_sk, view_pk) lets a watch-only wallet, auditor, or relayer see every incoming note and spend of that key, past and future, with no ability to spend. It cannot be revoked once shared.',
+    q: 'How do receipts (Mode 1), full viewing keys (Mode 2), and ZK holdings proofs (Mode 3) work?',
+    a: 'A Mode 1 SelectiveDisclosureProof opens one chosen note (token, amount, one-time owner key, blinding, and its position in the pool), and anyone can check it with one Poseidon5 hash against the commitment on-chain, with no keys shared. It proves that payment exists on-chain; it does not prove who holds the note now or that it is unspent, and the sender knows the same opening. A Mode 2 FullViewingKey (spend_pk, nk, view_sk, view_pk) lets a watch-only wallet, auditor, or relayer see every incoming note and spend of that key, past and future, with no ability to spend. It cannot be revoked once shared. For proving current unspent solvency without exposing your balance or history, use Mode 3 below.',
+  },
+  {
+    id: 'holdings-proof',
+    category: 'custody',
+    catLabel: 'Custody, setup & audits',
+    q: 'Can I prove I hold a hidden asset or at least X amount (e.g. >= 20 SOL) without revealing my exact balance?',
+    a: 'Yes, using Mode 3 live ZK proofs of holdings (audren-balance-proof/v1). Mode 3 reuses Audren’s frozen vk_id = 0 Groth16 circuit completely off-chain with a dedicated domain separator ("audren/v1/balance_proof"), so no verifier can ever broadcast the proof on-chain to spend funds. Set minThreshold = 1 to prove you hold a hidden asset with your exact balance concealed, or set minThreshold = X (for example 20 SOL or 300 USDC) across 1 to 8 disjoint sub-proofs (up to 16 fragmented notes, no on-chain consolidation needed). Verifiers check BN254 Groth16 pairings in pure JavaScript (@noble/curves/bn254, ~30 ms, zero WASM, zero 3.93 MB proving key) plus one batched Solana getMultipleAccounts call confirming GlobalRootHistory membership and live NullifierPDA non-existence (ignoring 1-lamport SystemProgram 0-byte dust accounts). Privacy boundary: because live unspentness checks each backing note’s NullifierPDA on Solana, the verifier learns those nullifier(s) and can observe when that specific note is later spent on-chain (or correlate proofs for the same unspent note across colluding verifiers); rotating the note via a private self-transfer isolates future spends. You can generate and verify Mode 3 proofs directly in /demo/ (including zero-wallet verification at /demo/?mode=verify) or gate a Gateway with holdings-threshold-gate.ts.',
   },
   {
     id: 'dex',

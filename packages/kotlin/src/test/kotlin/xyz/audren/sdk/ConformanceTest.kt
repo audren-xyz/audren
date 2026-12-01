@@ -674,5 +674,81 @@ class ConformanceTest {
         )
         assertEquals(6.toByte(), execIx.data[0])
         assertFalse(execIx.accounts[2].isWritable)
+
+        // Mode 3: Live ZK Proof of Holdings (`audren-balance-proof/v1`) conformance
+        val bp = v.getJSONObject("balance_proof")
+        val bpProofObj = bp.getJSONObject("proof")
+        val bpProofJson = bpProofObj.toString()
+        val bpChallenge = hexToBytes(bp.getString("challenge_hex"))
+        val bpMinThreshold = bp.getLong("min_threshold").toULong()
+        val bpExpires = bp.getLong("expires_at_unix").toULong()
+        val bpDomain = bp.getString("verifier_domain")
+        val bpMint = bpProofObj.getString("mint")
+
+        val bpCtx = computeBalanceProofCtxHash(
+            programId = pid,
+            poolId = 0u,
+            vkId = 0u,
+            mint = bpMint,
+            minThreshold = bpMinThreshold,
+            subThreshold = bpMinThreshold,
+            subIndex = 0u,
+            subCount = 1u,
+            verifierDomain = bpDomain,
+            challenge = bpChallenge,
+            expiresAtUnix = bpExpires
+        )
+        assertEquals(bp.getString("ctx_hash_hex"), bytesToHex(bpCtx))
+
+        val bpExp = FfiBalanceProofExpectation(
+            programId = pid,
+            poolId = 0u,
+            mint = bpMint,
+            minThreshold = bpMinThreshold,
+            verifierDomain = bpDomain,
+            challenge = bpChallenge,
+            nowUnix = 1_900_000_000uL,
+            requireExpiry = true,
+            maxSubProofs = 8u
+        )
+        val bpSummary = verifyThresholdBalanceProofCryptoFfi(bpProofJson, bpExp)
+        assertEquals(bpMinThreshold, bpSummary.provenThreshold)
+        assertEquals(1u, bpSummary.subProofCount)
+        assertEquals(2, bpSummary.uniqueNullifiers.size)
+
+        val bpRpc = balanceProofRpcAccountsFfi(bpProofJson)
+        assertEquals(v.getJSONObject("pdas").getJSONObject("roots").getString("address"), bpRpc.rootsPda)
+        assertEquals(2, bpRpc.nullifierPdas.size)
+
+        val rhRawBytes = hexToBytes(v.getJSONObject("root_history").getString("raw_hex"))
+        val bpLive = verifyThresholdBalanceProofOnChainFfi(
+            bpProofJson,
+            bpExp,
+            rhRawBytes,
+            listOf(false, false),
+            0uL
+        )
+        assertEquals(bpMinThreshold, bpLive.provenThreshold)
+
+        assertFailsWith<AudrenFfiException> {
+            verifyThresholdBalanceProofOnChainFfi(
+                bpProofJson,
+                bpExp,
+                rhRawBytes,
+                listOf(true, false),
+                0uL
+            )
+        }
+
+        val bpDecoded = decodeBalanceProofHeaderFfi(bp.getString("header_b64url"))
+        assertEquals(bp.getString("header_b64url"), encodeBalanceProofHeaderFfi(bpDecoded))
+
+        val bpG16 = v.getJSONObject("groth16")
+        assertTrue(
+            verifyGroth16Proof192Ffi(
+                hexToBytes(bpG16.getString("proof_192_hex")),
+                hexToBytes(bpG16.getString("public_input_hash_hex"))
+            )
+        )
     }
 }

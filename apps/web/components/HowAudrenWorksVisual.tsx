@@ -290,7 +290,7 @@ const FLOWS: FlowDefinition[] = [
     tabSub: 'Selective disclosure, unwrap WSOL, or DeFi sessions',
     exampleHeadline: 'Prove one payment, self-pay an exit, or fund a 0-SOL DeFi session wallet',
     exampleNote:
-      'Export a Mode 1 SelectiveDisclosureProof (1 Poseidon5 check) or Mode 2 FullViewingKey, exit with self-paying native fees and atomic WSOL → SOL unwrap, or fund a deterministic session wallet (B_0, B_1…) for stateful borrow or perp protocols and sweep every remaining lamport back with zero dust.',
+      'Export a Mode 1 SelectiveDisclosureProof (1 Poseidon5 check), a read-only Mode 2 FullViewingKey, or a Mode 3 live ZK proof of holdings (>= X or hidden asset, verified in pure JS with zero WASM), exit with self-paying native fees and atomic WSOL → SOL unwrap, or fund a deterministic session wallet (B_0, B_1…) for stateful borrow or perp protocols and sweep every remaining lamport back with zero dust.',
     txHref: solscanTx(AUDREN.mainnet.withdrawTx, 'mainnet'),
     txLabel: 'Inspect a relayed self-paying Mainnet withdrawal',
     demoHref: '/demo?mode=sandbox',
@@ -306,13 +306,13 @@ const FLOWS: FlowDefinition[] = [
         cryptoTag: 'Poseidon5(DOMAIN_NOTE, stealth_owner, asset_id, amount, blinding)',
       },
       {
-        actor: 'Mode 1 receipt and Mode 2 FVK',
-        title: 'Prove 1 note or export read-only viewing access',
-        shortLabel: 'Mode 1 = 1 Poseidon hash · Mode 2 = FullViewingKey',
-        packetLabel: 'Receipt / FVK JSON',
+        actor: 'Mode 1 receipt, Mode 2 FVK, and Mode 3 holdings proof',
+        title: 'Prove 1 note, read-only viewing access, or live >= X holdings',
+        shortLabel: 'Mode 1 = 1 Poseidon hash · Mode 2 = FVK · Mode 3 = >= X Groth16',
+        packetLabel: 'Receipt / FVK / Mode 3 JSON',
         detail:
-          'Mode 1 SelectiveDisclosureProof opens one chosen note (mint, amount, blinding, one-time owner key, pool position) and is checked with one Poseidon5 hash against SubtreePage, with no keys shared. It proves that payment exists on-chain, not who holds it now: the sender knows the same opening. Mode 2 FullViewingKey (spend_pk, nk, view_sk, view_pk) shows incoming notes and spends with zero spend authority.',
-        cryptoTag: 'Zero spend_sk shared · Mode 1 single-note · Mode 2 key-separated nk',
+          'Mode 1 SelectiveDisclosureProof opens one chosen note against SubtreePage with one Poseidon5 hash. Mode 2 FullViewingKey (spend_pk, nk, view_sk, view_pk) tracks incoming notes and spends with zero spend authority. Mode 3 ThresholdBalanceProof (audren-balance-proof/v1) reuses the frozen Groth16 circuit off-chain (unspendable on Solana) to prove hidden-asset ownership (>= 1) or >= X holdings live against GlobalRootHistory and unspent 0-byte NullifierPDAs without revealing exact balance or deposit history (live unspentness shares backing note nullifiers with the verifier; rotate via a private self-transfer to isolate future spends).',
+        cryptoTag: 'Zero spend_sk shared · Mode 1 receipt · Mode 2 FVK · Mode 3 >= X ZK proof',
       },
       {
         actor: 'Self-paying exit and unwrap',

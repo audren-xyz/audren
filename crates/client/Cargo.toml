@@ -8,8 +8,10 @@ description = "Audren Rust SDK: BN254 Groth16 prover, CompactWalletStore ordinar
 
 [dependencies]
 ark-bn254 = { version = "=0.5.0", default-features = false, features = ["curve"] }
+ark-ec = { version = "=0.5.0", default-features = false }
 ark-ff = { version = "=0.5.0", default-features = false }
 ark-groth16 = { version = "=0.5.0", default-features = false, features = ["std"] }
+ark-serialize = { version = "=0.5.0", default-features = false, features = ["std"] }
 audren-circuits = { path = "../audren-circuits" }
 audren-core = { path = "../audren-core" }
 bs58 = "0.5"

@@ -13,3 +13,4 @@ export * from './relayer.js';
 export * from './instructions.js';
 export * from './token2022.js';
 export * from './tx-v1.js';
+export * from './balance-proof.js';

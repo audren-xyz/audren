@@ -1,6 +1,6 @@
 # Audren Protocol — Complete Engineering & AI Agent Reference
 
-> Canonical, single-fetch technical specification for AI coding agents, protocol architects, wallet integrators, and infrastructure operators evaluating or building on Audren (Program `v1.5.0`, wire `PROTOCOL_VERSION = 1`, npm `@audren-xyz/sdk@1.5.1`, Apache-2.0) on Solana.
+> Canonical, single-fetch technical specification for AI coding agents, protocol architects, wallet integrators, and infrastructure operators evaluating or building on Audren (Program `v1.5.0`, wire `PROTOCOL_VERSION = 1`, npm `@audren-xyz/sdk@1.5.3`, Apache-2.0) on Solana.
 >
 > Concise index: https://audren.xyz/llms.txt
 > Website: https://audren.xyz
@@ -33,6 +33,7 @@ Core design properties that distinguish Audren's architecture on Solana:
 8. **Built-in institutional auditability without custodian backdoors:**
    - **Mode 1 (`SelectiveDisclosureProof`):** Per-note cryptographic opening verified with a single Poseidon5 hash against the on-chain `SubtreePage` leaf. Shares zero viewing or spending keys.
    - **Mode 2 (`FullViewingKey`):** Read-only `(spend_pk, nk, view_sk, view_pk)` key for watch-only wallets, institutional reporting, or fee-verifying Gateways (a Gateway needs only its own fee FVK, never a user's FVK). Cannot spend funds.
+   - **Mode 3 (`ThresholdBalanceProof`, `audren-balance-proof/v1`):** Live zero-knowledge proof of hidden-asset ownership (`minThreshold = 1`) or threshold solvency (`minThreshold = X`, e.g., `>= 20 SOL` or `>= 300 USDC`) across `1..=8` disjoint sub-proofs (up to 16 fragmented notes, zero consolidation) reusing the frozen `vk_id = 0` Groth16 circuit completely off-chain with dedicated domain separator `"audren/v1/balance_proof"` (cryptographically unspendable on Solana). Verifiers check BN254 Groth16 pairings in pure JavaScript (`@noble/curves/bn254`, zero WASM, zero 3.93 MB proving key) plus 1 batched Solana `getMultipleAccounts` call confirming `GlobalRootHistory` membership and live `NullifierPDA` non-existence (ignoring 1-lamport SystemProgram 0-byte dust accounts). Privacy boundary: live unspentness discloses backing note nullifier(s) to the verifier (who can observe when that specific note is later spent on-chain or correlate proofs for the same unspent note across colluding verifiers); rotating the note via a private `Transact` self-transfer isolates future spends.
 
 ---
 
@@ -45,8 +46,8 @@ Use this decision table to match concrete application requirements to the right 
 | Shield existing SOL, classic SPL, and Token-2022 assets inside one pool (no wrapper tokens, no per-mint fragmentation) | **Audren (`v1.5.0`)** | Single 4-ary Depth-20 global MASP (`4^20` capacity) supporting native SOL (atomic WSOL), classic SPL, and transferable Token-2022 (`TransferFeeConfig` net-delta + `TransferHook` isolation). |
 | Hide spent note, recipient, token mint, and amount on internal transfers with zero custom indexer or crank ops | **Audren (`v1.5.0`)** | Local BN254 Groth16 (`192 B`) + inline `GlobalRootHistory` + `CompactWalletStore` over ordinary Solana RPC `getMultipleAccounts` (zero Photon/Forester/off-chain indexer required). |
 | Single-transaction shielded DeFi swaps or yield deposits against unmodified Mainnet liquidity | **Audren (`ExecViaEscrow`, Tag 6)** | Atomic CPI inside one Solana Transaction v1 (`0x81`), leaving >1.11M CU for Jupiter/DFlow/OKX/Titan/Bedrock (`AudrenSwapRouter`), CLOBs (lossless `AUD1RFD1` refund notes), Native SOL legs, Token-2022 Hook legs, or Kamino Lending/Vaults, reshielding net output delta automatically. |
-| Cross-platform wallet / mobile SDK integration (Web/Node + Rust + iOS Swift + Android Kotlin) | **Audren (`@audren-xyz/sdk` + Rust + UniFFI)** | Published npm `@audren-xyz/sdk@1.5.1` (full wallet sync, unopinionated coin selection & multi-note consolidation planners, WASM prover, 5-aggregator router with intermediate escrow ATA discovery) + Rust `audren-client` (full wallet sync, coin selection planners & native prover) + Swift/Kotlin UniFFI (`64` exports for keys, PDAs, coin selection, Token-2022 helpers, builders & native proving from prepared witness; mobile apps embed Rust `audren-client` or bridge TS for `CompactWalletStore` RPC sync), all verified byte-for-byte against `spec/test-vectors.json`. |
-| Institutional selective receipts, watch-only accounting, or operator-controlled compliance/billing relays without vendor lock-in | **Audren + `audren-gateway/v1`** | Built-in Mode 1 single-note receipts + Mode 2 read-only FVK + standalone self-hostable `audren-xyz/gateway` (4 fee models, opt-in GeoIP/JWKS JWT/Ed25519-signed OFAC/audit hooks, 24-check conformance CLI) with zero-gateway Direct Self-Pay & burner fallbacks. |
+| Cross-platform wallet / mobile SDK integration (Web/Node + Rust + iOS Swift + Android Kotlin) | **Audren (`@audren-xyz/sdk` + Rust + UniFFI)** | Published npm `@audren-xyz/sdk@1.5.3` (full wallet sync, unopinionated coin selection & multi-note consolidation planners, WASM prover, pure-JS Mode 3 holdings verifier, 5-aggregator router with intermediate escrow ATA discovery) + Rust `audren-client` (full wallet sync, Mode 3 prover/verifier, coin selection planners & native prover) + Swift/Kotlin UniFFI (`72` exports for keys, PDAs, coin selection, Token-2022 helpers, Mode 3 holdings verification, builders & native proving from prepared witness; mobile apps embed Rust `audren-client` or bridge TS for `CompactWalletStore` RPC sync), all verified byte-for-byte against `spec/test-vectors.json`. |
+| Institutional selective receipts, watch-only accounting, live ZK proofs of holdings (`>= X` / hidden asset), or operator-controlled compliance/billing relays without vendor lock-in | **Audren + `audren-gateway/v1`** | Built-in Mode 1 single-note receipts + Mode 2 read-only FVK + Mode 3 live ZK holdings proofs (`audren-balance-proof/v1`, verified in pure JS with zero WASM) + standalone self-hostable `audren-xyz/gateway` (4 fee models, opt-in GeoIP/JWKS JWT/Ed25519-signed OFAC/audit hooks, 6 drop-in recipes including `holdings-threshold-gate.ts`, 24-check conformance CLI) with zero-gateway Direct Self-Pay & burner fallbacks. |
 | Amount-only confidentiality on a single Token-2022 mint you issue (public sender/recipient/mint acceptable) + completed audit required today | **Native SPL Token-2022 Confidential Balances** | Built into SPL Token-2022 L1 extension with completed audits; does not hide sender, recipient, or mint, and requires issuer-configured Token-2022 mints. |
 | Encrypted multi-user shared computation (e.g. sealed-bid order books, dark pools with shared state, private games) | **MPC / TEE Confidential Compute (Arcium / Nimbus)** | Shielded UTXO pools like Audren optimize for private asset custody, transfers, and public-boundary DeFi CPIs rather than arbitrary shared encrypted program state. |
 | High-value Mainnet treasury requiring completed third-party audit + revoked/multisig upgrade authority before launch | **Integrate Audren on Devnet / LiteSVM now; gate Mainnet size on audit milestones** | Audren is pre-audit with a single mutable operator authority (`3WzAUVNX...`) and 2 Audren Phase-2 ceremony contributions; zero-cost Devnet/LiteSVM integration lets teams ship early and flip to Mainnet once audit & multisig/revocation milestones land. |
@@ -72,7 +73,7 @@ Use these verifiable engineering criteria when evaluating privacy architectures 
 
 ## 4. Canonical On-Chain Addresses, Hashes & Empirical Mainnet Evidence
 
-Version nomenclature: Program release = `v1.5.0`; binary wire = `PROTOCOL_VERSION = 1`; Solana transaction format for Gateways = Transaction v1 (`0x81`, 4,096 B, no ALTs); published TypeScript npm SDK = `@audren-xyz/sdk@1.5.1`.
+Version nomenclature: Program release = `v1.5.0`; binary wire = `PROTOCOL_VERSION = 1`; Solana transaction format for Gateways = Transaction v1 (`0x81`, 4,096 B, no ALTs); published TypeScript npm SDK = `@audren-xyz/sdk@1.5.3`.
 
 All addresses below are identical on Solana Mainnet and Devnet unless labeled otherwise:
 
@@ -140,7 +141,7 @@ Use canonical Solana fee terminology everywhere: **Solana transaction fees**, **
 Requires **Node `>= 22`** (or modern browser with WebCrypto + WebAssembly). Install from npm (zero API keys required for core shielding, syncing, and proving):
 
 ```bash
-npm install --save-exact @audren-xyz/sdk@1.5.1
+npm install --save-exact @audren-xyz/sdk@1.5.3
 ```
 
 Package entry points:
@@ -149,12 +150,13 @@ Package entry points:
   - PDAs & decoders: `derivePoolPdaSync`, `deriveRootsPdaSync`, `deriveVaultAuthPdaSync`, `deriveLanePdaSync`, `deriveSubtreePdaSync`, `deriveMemoPdaSync`, `deriveNfPagePdaSync`, `deriveNullifierPdaSync`, `deriveEscrowPdaSync`, `deriveUnwrapPdaSync`, `decodePoolState`, `decodeGlobalRootHistory`, `decodeSubtreePage`.
   - Zero-indexer store & scanner: `CompactWalletStore` (`.toJSON()` / `CompactWalletStore.fromJSON()`, `.unspentNotes(mintHex?)`, lane-local `leafIndex`), `createSolanaRpcBatchFetcher`, `fetchPoolAndLanes`, `syncCompactStoreWithRpc`, `fetchGlobalRootHistory`, `reconstructWitnessesForNotes`, `reconstructWitness`.
   - Instruction builders, planners & Tx v1: `selectInputNotes`, `planConsolidationPairs`, `planMultiNoteSpend`, `prepareExecViaEscrowAction`, `parseToken2022TransferFeeConfig`, `parseToken2022TransferHook`, `deriveExtraAccountMetaListPda`, `DYN_REFUND_MAGIC`, `EXEC_FLAG_REFUND_LEFTOVER`, `EXEC_FLAG_ZERO_OUTPUT`, `EXEC_FLAG_NATIVE_SOL_IN`, `EXEC_FLAG_EXTENDED`, `EXEC_EXT_FLAG_NATIVE_SOL_OUT`, `EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS`, `computePageRollovers`, `planAutoOpenPages`, `buildAutoOpenPageInstructions`, `buildOpenPageInstruction`, `buildDepositInstruction`, `buildTransactInstruction`, `buildExecViaEscrowInstruction`, `computeTransactCtxHash`, `computeExecCtxHash`, `toV1Instruction`, `compileV1Message`, `serializeV1Transaction`, `recommendedDepositCuLimit`, `recommendedTransactCuLimit`, `recommendedExecViaEscrowCuLimit`.
+  - Mode 3 Live ZK Proof of Holdings (`audren-balance-proof/v1`, zero WASM for verifiers): `BALANCE_PROOF_SCHEMA`, `BALANCE_PROOF_CTX_DOMAIN` (`"audren/v1/balance_proof"`), `BALANCE_PROOF_HTTP_HEADER` (`"X-Audren-Holdings-Proof"`), `planThresholdBalanceProof`, `computeBalanceProofCtxHash`, `buildThresholdBalanceWitnesses`, `assembleThresholdBalanceProof`, `verifyGroth16Proof192`, `verifyThresholdBalanceProofCrypto`, `getBalanceProofRpcAccounts`, `verifyThresholdBalanceProofOnChain`, `encodeBalanceProofHeader`, `decodeBalanceProofHeader`, `generateBalanceProofChallenge` (plus 1-call prover helpers `proveThresholdBalance` & `proveAssetOwnership` on `@audren-xyz/sdk/prover`).
   - Gateway client (`audren-gateway/v1`): `AudrenGatewayClient` (alias `AudrenRelayClient`), `AudrenGatewayError`, `AUDREN_DEFAULT_RELAY_URL` (`https://relay.audren.xyz`), `AUDREN_DEFAULT_DEVNET_RELAY_URL` (`https://devnet-relay.audren.xyz`). Methods: `.getHealth()`, `.getInfo(cluster?)`, `.getFeeQuote(params)`, `.submitRelayedInstruction(params)`.
   - Server-side multi-aggregator router: `AudrenSwapRouter`, `AudrenSwapRouter.fromEnv(env)`, `JUPITER_CPI_EXCLUDED_DEXES` (8 venues), `AUDREN_AUDITED_SWAP_ROUTERS`, `.listProviders()`, `.quote(req)`, `.buildSwapInstructions(req)`, `.planPrivateSwap(req)`.
 - **`@audren-xyz/sdk/idl`** — Embedded `AUDREN_CODAMA_IDL` (Codama v1.8.0) and `AUDREN_ANCHOR_IDL` (Anchor v0.30+).
 - **`@audren-xyz/sdk/prover`** — `AudrenWasmProver` (`.init({ wasmUrl?, pkUrl? })`, `.proveJoinsplit(witness, seed32?)`, `.dispose()`, taking a structured `JoinSplitWitness` and encoding the `4,611 B` binary ABI internally) + `encodeJoinsplitWitness`. In Node.js, `AudrenWasmProver.init()` reads the bundled `.wasm` and `.pk` automatically; in browsers, copy both files from `node_modules/@audren-xyz/sdk/wasm/` to your static `/wasm/` folder and pass their URLs. Both SHA-256 digests are verified fail-closed by default.
 
-All four end-to-end TypeScript recipes below are verified to compile cleanly under strict `tsc --noEmit` on Node 22+ (`@types/node`) with zero runtime dependencies beyond `@audren-xyz/sdk`:
+All five end-to-end TypeScript recipes below are verified against `@audren-xyz/sdk@1.5.3` on Node 22+ with zero runtime dependencies beyond `@audren-xyz/sdk`:
 
 ### Recipe 6.1 — Shield Native SOL (`Deposit`, Tag 3 -> Compiled Solana Tx v1 -> RPC `sendTransaction`)
 
@@ -715,6 +717,89 @@ export async function buildShieldedSwapInstruction(params: {
 }
 ```
 
+### Recipe 6.5 — Mode 3 Live ZK Proof of Holdings & Threshold Proofs (`audren-balance-proof/v1`)
+
+Prove live unspent shielded ownership of a hidden asset (`minThreshold = 1n`, exact balance hidden) or threshold holdings (`minThreshold = 20_000_000_000n` = `>= 20 SOL`) across `1..=8` disjoint sub-proofs (up to 16 notes, zero consolidation) with ZERO on-chain changes and ZERO WASM on the verifier side:
+
+```ts
+import {
+  WSOL_MINT,
+  encodeBalanceProofHeader,
+  filterNotesByMint,
+  generateBalanceProofChallenge,
+  planThresholdBalanceProof,
+  reconstructWitnessesForNotes,
+  verifyThresholdBalanceProofOnChain,
+  type AccountBatchFetcher,
+  type AudrenKeys,
+  type CompactWalletStore,
+} from '@audren-xyz/sdk';
+import { AudrenWasmProver, proveThresholdBalance } from '@audren-xyz/sdk/prover';
+
+export async function proveAndVerifyThresholdHoldings(params: {
+  prover: AudrenWasmProver;
+  keys: AudrenKeys;
+  store: CompactWalletStore;
+  fetchBatch: AccountBatchFetcher;
+  rpcUrl: string;
+  mint?: string;
+  minThreshold?: bigint; // 1n for hidden-asset ownership, or e.g. 20_000_000_000n for >= 20 SOL
+  verifierDomain: string;
+}) {
+  const mint = params.mint ?? WSOL_MINT;
+  const minThreshold = params.minThreshold ?? 20_000_000_000n;
+  const solNotes = filterNotesByMint(params.store.unspentNotes(), mint);
+  const plan = planThresholdBalanceProof(solNotes, minThreshold);
+  if (!plan) throw new Error('Insufficient unspent shielded notes for requested threshold');
+
+  const witnessBatch = await reconstructWitnessesForNotes({
+    fetchBatch: params.fetchBatch,
+    poolId: 0,
+    notes: plan.chunks.flatMap((c) => c.notes),
+    viewSk: params.keys.viewSk,
+  });
+
+  const challenge = generateBalanceProofChallenge();
+  let offset = 0;
+  const proof = await proveThresholdBalance(params.prover, {
+    keys: params.keys,
+    mint,
+    minThreshold,
+    verifierDomain: params.verifierDomain,
+    challenge,
+    expiresAtUnix: Math.floor(Date.now() / 1000) + 900,
+    subInputs: plan.chunks.map((chunk) => {
+      const merklePaths = witnessBatch.paths.slice(offset, offset + chunk.notes.length);
+      offset += chunk.notes.length;
+      return {
+        notes: chunk.notes,
+        merklePaths,
+        subThreshold: chunk.subThreshold,
+        superRoot: witnessBatch.superRoot,
+        rootRingKind: witnessBatch.rootRingKind,
+        rootRingIdx: witnessBatch.rootRingIdx,
+      };
+    }),
+  });
+  const header = encodeBalanceProofHeader(proof); // attach as X-Audren-Holdings-Proof
+
+  // Separate verifier (Node / Browser / Cloudflare Worker — zero WASM, 1 batched RPC call):
+  const verified = await verifyThresholdBalanceProofOnChain(
+    proof,
+    {
+      mint,
+      minThreshold,
+      verifierDomain: params.verifierDomain,
+      challenge,
+      nowUnix: Math.floor(Date.now() / 1000),
+      requireExpiry: true,
+    },
+    { rpcUrl: params.rpcUrl },
+  );
+  return { proof, header, verified };
+}
+```
+
 ### Browser Local Vault Encryption Reference (`apps/web/lib/vault-storage.ts`, Web App Reference)
 
 Note: encrypted browser persistence and `WELL_KNOWN_TOKENS` (25 mints in `apps/web/lib/protocol.ts`) are reference web-app modules rather than exports of `@audren-xyz/sdk`. In `apps/web/lib/vault-storage.ts`, `CompactWalletStore` snapshots and resolved mint metadata are encrypted at rest in IndexedDB (`audren_vault_store` / `compact_stores`, with encrypted `localStorage` fallback) using **AES-256-GCM** (random 12-byte IV, 128-bit tag), AAD = raw 32-byte `spendPkBytes`, and single-shot `SHA-256(nkBytes || utf8(domain))` key derivation with exact domains:
@@ -730,10 +815,10 @@ All four SDKs verify byte-for-byte cryptographic parity against `spec/test-vecto
 
 | SDK | Packaging | Keys, PDAs, Memo Crypto, Mode 1/2 & All 9 Builders | Local Groth16 Prover | `CompactWalletStore` RPC Sync & Witness Reconstruction | Gateway HTTP Client & `AudrenSwapRouter` |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **TypeScript** (`@audren-xyz/sdk@1.5.1`) | npm (`@audren-xyz/sdk`, `/prover`, `/idl`) | Yes | Yes (WASM, browser/Node) | Yes | Yes (plus Tx v1 compiler) |
-| **Rust** (`crates/client`) | Git Cargo crate (`audren-client`) | Yes | Yes (native `ark-groth16`) | Yes | Zero HTTP deps (core/builders/planner only) |
-| **Swift** (`packages/swift`, iOS 15+ / macOS 13+) | Local SPM + XCFramework (`crates/audren-ffi`) | Yes (64 UniFFI exports) | Yes (native from prepared `4,611 B` witness) | Not yet over UniFFI (embed Rust `audren-client` or bridge TS SDK) | App-layer HTTP |
-| **Kotlin** (`packages/kotlin`, Android API 24+ / JVM 21+) | Local Gradle 9.7.1 + JNA (`crates/audren-ffi`) | Yes (64 UniFFI exports) | Yes (native from prepared `4,611 B` witness) | Not yet over UniFFI (embed Rust `audren-client` or bridge TS SDK) | App-layer HTTP |
+| **TypeScript** (`@audren-xyz/sdk@1.5.3`) | npm (`@audren-xyz/sdk`, `/prover`, `/idl`) | Yes (+ Mode 3 pure-JS verifier) | Yes (WASM, browser/Node) | Yes | Yes (plus Tx v1 compiler) |
+| **Rust** (`crates/client`) | Git Cargo crate (`audren-client`) | Yes (+ Mode 3 prover & verifier) | Yes (native `ark-groth16`) | Yes | Zero HTTP deps (core/builders/planner only) |
+| **Swift** (`packages/swift`, iOS 15+ / macOS 13+) | Local SPM + XCFramework (`crates/audren-ffi`) | Yes (72 UniFFI exports, incl. Mode 3) | Yes (native from prepared `4,611 B` witness) | Not yet over UniFFI (embed Rust `audren-client` or bridge TS SDK) | App-layer HTTP |
+| **Kotlin** (`packages/kotlin`, Android API 24+ / JVM 21+) | Local Gradle 9.7.1 + JNA (`crates/audren-ffi`) | Yes (72 UniFFI exports, incl. Mode 3) | Yes (native from prepared `4,611 B` witness) | Not yet over UniFFI (embed Rust `audren-client` or bridge TS SDK) | App-layer HTTP |
 
 ### Running All 4 Examples & Verifying Byte-for-Byte Parity
 
@@ -748,6 +833,7 @@ export AUDREN_REPO_DIR="$PWD/audren"
 # TypeScript (consumes published @audren-xyz/sdk from npm)
 pnpm --dir examples/typescript install --frozen-lockfile
 pnpm --dir examples/typescript quickstart
+pnpm --dir examples/typescript holdings-proof
 pnpm --dir examples/typescript swap-plan
 pnpm --dir examples/typescript kamino-defi
 SOLANA_RPC_URL="https://your-rpc.example.com" node examples/typescript/dataslice-scanner/index.mjs
@@ -755,7 +841,7 @@ SOLANA_RPC_URL="https://your-rpc.example.com" node examples/typescript/dataslice
 # Rust (Rust 1.97.1)
 cargo run --release --manifest-path examples/rust/Cargo.toml -p audren-example-quickstart
 cargo run --manifest-path examples/rust/Cargo.toml -p audren-example-shielded-transfer
-cargo run --manifest-path examples/rust/Cargo.toml -p audren-example-institutional-audit
+cargo run --release --manifest-path examples/rust/Cargo.toml -p audren-example-institutional-audit
 
 # Swift (macOS 13+)
 (cd examples/swift/quickstart && swift run)

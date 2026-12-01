@@ -37,6 +37,11 @@ use audren_client::{
         DEFAULT_ROOT_EPOCH_INTERVAL, EPOCH_RING_LEN, NUM_LANES, PROTOCOL_VERSION, ROOT_RING_EPOCH,
         ROOT_RING_SLOT, SLOT_RING_LEN, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, WSOL_MINT,
     },
+    balance_proof::{
+        balance_proof_rpc_accounts, prove_threshold_balance,
+        verify_threshold_balance_proof_crypto, verify_threshold_balance_proof_on_chain,
+        BalanceProofVerifyExpectation, ThresholdSubProofWitnessInput,
+    },
     instructions::{
         build_auto_open_page_ixs, build_deposit, build_exec_via_escrow, build_init_lane,
         build_init_pool, build_init_root_history, build_open_page, build_set_paused,
@@ -11934,4 +11939,338 @@ fn test_v150_all_adversarial_firewall_and_hook_attacks() {
         "Adversarial TransferHook signer escalation MUST be rejected (Audren strips is_signer!)"
     );
     println!("  [TEST 17 ADVERSARIAL FIREWALL PASSED] All 10 remaining router attacks (Modes 2,3,4,5,6,8,9,10,11,12) + TransferHook signer escalation BLOCKED!");
+}
+
+#[test]
+fn test_v150_mode3_threshold_balance_proof_live_unspent_and_unspendable() {
+    use audren_circuits::note::{compute_note_commitment, compute_real_nullifier};
+    use audren_client::store::OwnedNote;
+    use rand::{rngs::StdRng, SeedableRng};
+
+    let program_id = Address::new_from_array(AUDREN_PROGRAM_ID);
+    let mut svm = new_svm(program_id, None, None);
+    let prover = AudrenProver::from_canonical_pk();
+    let payer = Keypair::new();
+    svm.airdrop(&payer.pubkey(), 100_000_000_000).unwrap();
+    svm.warp_to_slot(200);
+
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_init_pool(
+                program_id,
+                payer.pubkey(),
+                POOL_ID,
+                ROOT_EPOCH_INTERVAL,
+                2_000_000,
+                500_000,
+            ))],
+            300_000,
+        ),
+        "InitPool",
+    );
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_init_lane(program_id, payer.pubkey(), POOL_ID, 0))],
+            250_000,
+        ),
+        "InitLane 0",
+    );
+
+    let (va, _) = derive_vault_auth_pda(&program_id, POOL_ID);
+    let vault_wsol = create_canonical_ata(&mut svm, &payer, va, wsol_mint_id(), spl_token_id());
+
+    let alice = AudrenKeys::from_seed(&[0xB3u8; 32]);
+    let deposit_amount = 25_000_000_000u64; // 25 SOL
+    let (tw, bl, memo) =
+        encrypt_note_memo(&alice.view_pk, [0x44; 32], deposit_amount, &WSOL_MINT).unwrap();
+    let stealth = derive_stealth_owner(alice.spend_pk, tw);
+    let asset_id = asset_id_for_mint(None);
+    let cm = compute_note_commitment(stealth, asset_id, deposit_amount, bl);
+    let nf = compute_real_nullifier(alice.nk, cm, 0);
+
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_deposit(
+                program_id,
+                payer.pubkey(),
+                POOL_ID,
+                wsol_mint_id(),
+                payer.pubkey(),
+                vault_wsol,
+                spl_token_id(),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                true,
+                false,
+                deposit_amount,
+                stealth,
+                bl,
+                &memo,
+                &[],
+            ))],
+            200_000,
+        ),
+        "deposit 25 SOL",
+    );
+
+    let (path, ring_kind, ring_idx, super_root) = reconstruct_witness_with(
+        |a| svm.get_account(a).map(|x| x.data),
+        &program_id,
+        POOL_ID,
+        0,
+        0,
+        alice.view_sk,
+    )
+    .unwrap();
+
+    let owned = OwnedNote {
+        pool_id: POOL_ID,
+        lane_id: 0,
+        leaf_index: 0,
+        global_leaf_index: 0,
+        mint: WSOL_MINT,
+        amount: deposit_amount,
+        tweak: fr_to_be_bytes(&tw),
+        blinding: fr_to_be_bytes(&bl),
+        stealth_owner: fr_to_be_bytes(&stealth),
+        commitment: fr_to_be_bytes(&cm),
+        nullifier: fr_to_be_bytes(&nf),
+        payment_id: [0u8; 14],
+        is_dynamic: false,
+        spent: false,
+        frozen_intra_siblings: None,
+        frozen_intra_positions: None,
+    };
+
+    // 1. Alice proves >= 20 SOL live unspent (hiding actual 25 SOL balance)
+    let challenge = [0x77u8; 32];
+    let mut rng = StdRng::seed_from_u64(0xCAFE_BABE);
+    let super_root_be = fr_to_be_bytes(&super_root);
+    let bp = prove_threshold_balance(
+        &prover,
+        &alice,
+        &AUDREN_PROGRAM_ID,
+        POOL_ID,
+        &WSOL_MINT,
+        20_000_000_000,
+        "audren.xyz",
+        challenge,
+        2_000_000_000,
+        false,
+        &[ThresholdSubProofWitnessInput {
+            notes: vec![owned],
+            merkle_paths: vec![path.clone()],
+            sub_threshold: 20_000_000_000,
+            super_root: super_root_be,
+            root_ring_kind: ring_kind,
+            root_ring_idx: ring_idx as u16,
+        }],
+        &mut rng,
+    )
+    .expect("generate Mode 3 proof >= 20 SOL");
+
+    let mut exp = BalanceProofVerifyExpectation::new(
+        WSOL_MINT,
+        20_000_000_000,
+        "audren.xyz",
+        challenge,
+    );
+    exp.now_unix = Some(1_900_000_000);
+    exp.require_expiry = true;
+    verify_threshold_balance_proof_crypto(&bp, &exp).expect("offline crypto verify");
+
+    let rpc_accs = balance_proof_rpc_accounts(&bp).unwrap();
+    let rh_data = svm.get_account(&rpc_accs.roots_pda).unwrap().data;
+    let nf_exists: Vec<bool> = rpc_accs
+        .nullifier_pdas
+        .iter()
+        .map(|(_, pda)| {
+            svm.get_account(pda)
+                .is_some_and(|acc| acc.owner == program_id)
+        })
+        .collect();
+    verify_threshold_balance_proof_on_chain(&bp, &exp, &rh_data, &nf_exists, Some(10))
+        .expect("live unspent verification MUST pass while note is unspent");
+
+    // 2. Adversarial check: attacker steals Mode 3 proof and tries to broadcast it as a real
+    //    on-chain Tag 5 Transact withdrawal for 20 SOL -> MUST FAIL (domain-separated ctx_hash)!
+    let sub = &bp.proofs[0];
+    let hex_decode = |s: &str| -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    };
+    let proof_192: [u8; 192] = hex_decode(&sub.proof_hex).try_into().unwrap();
+    let nf0: [u8; 32] = hex_decode(&sub.nullifiers_hex[0]).try_into().unwrap();
+    let nf1: [u8; 32] = hex_decode(&sub.nullifiers_hex[1]).try_into().unwrap();
+    let cm0: [u8; 32] = hex_decode(&sub.out_commitments_hex[0]).try_into().unwrap();
+    let cm1: [u8; 32] = hex_decode(&sub.out_commitments_hex[1]).try_into().unwrap();
+    let cm2: [u8; 32] = hex_decode(&sub.out_commitments_hex[2]).try_into().unwrap();
+    let dummy_memo = [0u8; 106];
+
+    let steal_res = send_v1(
+        &mut svm,
+        &payer,
+        &[],
+        &[to_svm_ix(&build_transact(
+            program_id,
+            payer.pubkey(),
+            POOL_ID,
+            VK_ID_DEFAULT,
+            ring_kind,
+            ring_idx,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0b001,
+            ASSET_MODE_PUBLIC,
+            true,
+            Some((wsol_mint_id(), vault_wsol, spl_token_id())),
+            (None, None, None),
+            &proof_192,
+            &nf0,
+            &nf1,
+            &cm0,
+            &cm1,
+            &cm2,
+            20_000_000_000,
+            0,
+            payer.pubkey(),
+            payer.pubkey(),
+            &dummy_memo,
+            &[],
+        ))],
+        350_000,
+    );
+    assert!(
+        steal_res.is_err(),
+        "Mode 3 balance proof MUST NEVER be spendable as an on-chain Tag 5 Transact withdrawal"
+    );
+
+    // 3. Alice genuinely withdraws her 25 SOL full exit on-chain (creating NullifierPDA).
+    //    Immediately afterwards, the same Mode 3 proof MUST FAIL live unspentness verification!
+    let exit_ctx = compute_transact_ctx_hash(
+        &program_id,
+        POOL_ID,
+        VK_ID_DEFAULT,
+        0,
+        0,
+        ASSET_MODE_PUBLIC,
+        true,
+        Some(&payer.pubkey()),
+        None,
+        &asset_id_bytes_for_mint(None),
+        deposit_amount,
+        0,
+        &[],
+    );
+    let exit_bundle = prover.build_and_prove(
+        super_root,
+        asset_id,
+        asset_id,
+        deposit_amount,
+        0,
+        exit_ctx,
+        true,
+        [
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: tw,
+                asset_id,
+                amount: deposit_amount,
+                blinding: bl,
+                is_dummy: false,
+                merkle_path: path,
+            },
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: Fr::from(0u64),
+                asset_id,
+                amount: 0,
+                blinding: Fr::from(0x55u64),
+                is_dummy: true,
+                merkle_path: MerklePath4Ary::default(),
+            },
+        ],
+        [
+            JoinSplitOutputWitness::dummy(asset_id, Fr::from(1u64)),
+            JoinSplitOutputWitness::dummy(asset_id, Fr::from(2u64)),
+            JoinSplitOutputWitness::dummy(asset_id, Fr::from(3u64)),
+        ],
+        [0x88; 32],
+    );
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_transact(
+                program_id,
+                payer.pubkey(),
+                POOL_ID,
+                VK_ID_DEFAULT,
+                ring_kind,
+                ring_idx,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                ASSET_MODE_PUBLIC,
+                true,
+                Some((wsol_mint_id(), vault_wsol, spl_token_id())),
+                (None, None, None),
+                &exit_bundle.proof_192,
+                &exit_bundle.nf0,
+                &exit_bundle.nf1,
+                &exit_bundle.cm0,
+                &exit_bundle.cm1,
+                &exit_bundle.cm2,
+                deposit_amount,
+                0,
+                payer.pubkey(),
+                payer.pubkey(),
+                &[],
+                &[],
+            ))],
+            250_000,
+        ),
+        "Alice full exit 25 SOL",
+    );
+
+    let nf_exists_after: Vec<bool> = rpc_accs
+        .nullifier_pdas
+        .iter()
+        .map(|(_, pda)| {
+            svm.get_account(pda)
+                .is_some_and(|acc| acc.owner == program_id)
+        })
+        .collect();
+    assert!(
+        nf_exists_after[0],
+        "NullifierPDA must now exist on-chain after Alice spent her note"
+    );
+    assert!(
+        verify_threshold_balance_proof_on_chain(&bp, &exp, &rh_data, &nf_exists_after, Some(10))
+            .is_err(),
+        "Mode 3 balance proof MUST fail live unspentness immediately after note is spent"
+    );
+    println!("  [TEST 18 MODE 3 THRESHOLD PROOF PASSED] Live unspent verified, theft broadcast rejected on-chain, spent-note replay blocked!");
 }

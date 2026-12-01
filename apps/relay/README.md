@@ -1,6 +1,6 @@
 # `audren-relay`
 
-> **Standalone Gateway v1 (`audren-xyz/gateway`):** Independent operators should deploy the standalone, non-opinionated **[`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)** (`audren-gateway/v1`, single-cluster per deployment, 4 commercial fee models, 4 opt-in compliance/auth/audit middlewares, 5 operator hook recipes, 24-check `@audren-xyz/gateway-conformance` CLI, and interactive policy builder at [`https://audren.xyz/gateways/`](https://audren.xyz/gateways/)). See [`../../docs/DEPLOY_YOUR_OWN_RELAY.md`](../../docs/DEPLOY_YOUR_OWN_RELAY.md). `apps/relay` is the bundled multi-cluster worker in this repository.
+> **Standalone Gateway v1 (`audren-xyz/gateway`):** Independent operators should deploy the standalone, non-opinionated **[`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)** (`audren-gateway/v1`, single-cluster per deployment, 4 commercial fee models, 4 opt-in compliance/auth/audit middlewares, 6 operator hook recipes, 24-check `@audren-xyz/gateway-conformance` CLI, and interactive policy builder at [`https://audren.xyz/gateways/`](https://audren.xyz/gateways/)). See [`../../docs/DEPLOY_YOUR_OWN_RELAY.md`](../../docs/DEPLOY_YOUR_OWN_RELAY.md). `apps/relay` is the bundled multi-cluster worker in this repository.
 
 Bundled multi-cluster, open-source, router-agnostic Cloudflare Worker Privacy Relayer for the **Audren** shielded protocol (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`).
 

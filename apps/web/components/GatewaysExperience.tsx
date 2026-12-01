@@ -12,7 +12,7 @@ import styles from '@/components/GatewaysExperience.module.css'
 
 type FeeModel = 'free' | 'onchain' | 'offchain' | 'hybrid'
 type AuthMode = 'none' | 'apikey' | 'jwt' | 'either'
-type HookTab = 'onRequest' | 'onQuoteFee' | 'onBeforeBroadcast' | 'onAfterSubmit'
+type HookTab = 'onRequest' | 'holdingsGate' | 'onQuoteFee' | 'onBeforeBroadcast' | 'onAfterSubmit'
 
 const COUNTRY_PRESETS: ReadonlyArray<{ code: string; label: string }> = [
   { code: 'CU', label: 'CU (Cuba)' },
@@ -63,6 +63,27 @@ export const hooks: GatewayHooks = {
     return { allow: true };
   },
 };`,
+  },
+  holdingsGate: {
+    title: 'Mode 3 Holdings Gate: VIP / Token-Gated Relay (>= X SOL or USDC)',
+    file: 'Production drop-in recipe: cloudflare/src/hooks/examples/holdings-threshold-gate.ts',
+    summary:
+      'Verify a live audren-balance-proof/v1 proof from X-Audren-Holdings-Proof in pure JavaScript (@noble/curves/bn254, zero WASM, 1 batched Solana RPC call) to grant fee-exempt or gated relay without learning exact balances or addresses. Privacy boundary: live NullifierPDA unspentness shares backing note nullifiers with the Gateway; users can rotate the note via a private self-transfer to isolate future spends.',
+    code: `import { WSOL_MINT } from '@audren-xyz/sdk';
+import { createHoldingsThresholdGateHook } from './examples/holdings-threshold-gate';
+
+// Register in cloudflare/src/hooks/index.ts (CUSTOM_HOOKS)
+// Add "x-audren-holdings-proof" to CORS_EXTRA_ALLOW_HEADERS in wrangler.jsonc
+export const CUSTOM_HOOKS = [
+  createHoldingsThresholdGateHook({
+    mint: WSOL_MINT,
+    minThreshold: 20_000_000_000n, // >= 20 SOL (use 1n for hidden-asset ownership)
+    verifierDomain: 'relay.myapp.com',
+    mode: 'sponsor_if_proven', // or 'require_proof' for strict 403 gating
+    tierLabel: 'vip_sol',
+    maxSimulatedCostLamports: 15_000_000n, // rent-arbitrage guard
+  }),
+];`,
   },
   onQuoteFee: {
     title: 'onQuoteFee: Custom Swap Bps, Flat Tolls & Partner Discounts',
@@ -1030,7 +1051,7 @@ export function GatewaysExperience() {
           </div>
 
           <div className={shell.tabBar} role="tablist" aria-label="Gateway middleware hooks">
-            {(['onRequest', 'onQuoteFee', 'onBeforeBroadcast', 'onAfterSubmit'] as const).map(
+            {(['onRequest', 'holdingsGate', 'onQuoteFee', 'onBeforeBroadcast', 'onAfterSubmit'] as const).map(
               (hookKey) => (
                 <button
                   key={hookKey}
@@ -1040,7 +1061,9 @@ export function GatewaysExperience() {
                   className={`${shell.tabBtn} ${activeHookTab === hookKey ? shell.tabBtnActive : ''}`}
                   onClick={() => setActiveHookTab(hookKey)}
                 >
-                  <span className="mono">{hookKey}</span>
+                  <span className="mono">
+                    {hookKey === 'holdingsGate' ? 'Mode 3 Holdings Gate' : hookKey}
+                  </span>
                 </button>
               ),
             )}

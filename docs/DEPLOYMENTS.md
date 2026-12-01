@@ -49,7 +49,7 @@ Mainnet releases use deterministic Linux/Docker builds via the Solana Foundation
 
 ## Empirically Verified Mainnet & Devnet Transactions (`v1.5.0`)
 
-The latest deterministic `sBPFv3` binary (`047c3141288bdbc11d1d2e9fd586e443046cd7ab`, `175,008 B`, adding protocol-neutral `ExecViaEscrow` flags for lossless leftover refunds `AUD1RFD1`, native same-mint DeFi, 0-output repayments/burns, Native SOL in/out, and separated Token-2022 `TransferHook` accounts) was deployed at Mainnet slot `475,987,752` (verified via OtterSec `verify.osec.io` and 17/17 LiteSVM E2E suites against the exact compiled ELF). Pool #0 bootstrap (`InitPool`, `InitRootHistory`) and the 15 historical `v1.3.0` Mainnet verification flow transactions below (slots `473,479,958–473,481,303`, sharing the same Pool #0 PDA, frozen Groth16 verifying key, and `PROTOCOL_VERSION = 1` wire format) are recorded in `apps/web/lib/protocol.ts`:
+The latest deterministic `sBPFv3` binary (`047c3141288bdbc11d1d2e9fd586e443046cd7ab`, `175,008 B`, adding protocol-neutral `ExecViaEscrow` flags for lossless leftover refunds `AUD1RFD1`, native same-mint DeFi, 0-output repayments/burns, Native SOL in/out, and separated Token-2022 `TransferHook` accounts) was deployed at Mainnet slot `475,987,752` (verified via OtterSec `verify.osec.io` and 18/18 LiteSVM E2E suites against the exact compiled ELF). Pool #0 bootstrap (`InitPool`, `InitRootHistory`) and the 15 historical `v1.3.0` Mainnet verification flow transactions below (slots `473,479,958–473,481,303`, sharing the same Pool #0 PDA, frozen Groth16 verifying key, and `PROTOCOL_VERSION = 1` wire format) are recorded in `apps/web/lib/protocol.ts`:
 
 | Flow | Instruction & Mode | Mainnet Slot | CU | Transaction Signature |
 |---|---|---|---|---|

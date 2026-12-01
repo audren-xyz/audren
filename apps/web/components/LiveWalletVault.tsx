@@ -166,6 +166,7 @@ import {
   type PerspectiveLens,
   type StoryboardReceipt,
 } from '@/components/DemoPrivacyLens'
+import { Mode3HoldingsPanel } from '@/components/Mode3HoldingsPanel'
 import lensStyles from '@/components/DemoPrivacyLens.module.css'
 import {
   JITOSOL_MAINNET_MINT,
@@ -10658,6 +10659,31 @@ export function LiveWalletVault({ onUnsavedEphemeralChange }: LiveWalletVaultPro
 
               {tab === 'compliance' && (
                 <>
+                  <Mode3HoldingsPanel
+                    cluster={cluster}
+                    showProver={true}
+                    keys={keys}
+                    unspentNotes={unspentNotes}
+                    getTokenMeta={getTokenMeta}
+                    buildWitnesses={async (notesToProve) => {
+                      const activeStore = store
+                      if (!activeStore) {
+                        throw new Error('Vault store is not initialized yet. Sync RPC and try again.')
+                      }
+                      const { history, snapshot, witnessFetcher } = await fetchRootSnapshotForNotes(
+                        cluster,
+                        notesToProve,
+                      )
+                      return buildLocalOrRpcWitnesses({
+                        activeStore,
+                        fetcher: witnessFetcher,
+                        history,
+                        snapshot,
+                        inputNotes: notesToProve,
+                      })
+                    }}
+                  />
+
                   <div className="lv-receipt-drawer">
                     <div className="lv-receipt-head">
                       <span className="lv-box-title">Mode 1 · Single-note selective disclosure proof</span>

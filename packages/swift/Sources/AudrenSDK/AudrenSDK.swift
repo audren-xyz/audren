@@ -743,6 +743,142 @@ public func FfiConverterTypeFfiAudrenKeys_lower(_ value: FfiAudrenKeys) -> RustB
 }
 
 
+public struct FfiBalanceProofExpectation: Equatable, Hashable {
+    public var programId: String
+    public var poolId: UInt32
+    public var mint: String
+    public var minThreshold: UInt64
+    public var verifierDomain: String
+    public var challenge: Data
+    public var nowUnix: UInt64?
+    public var requireExpiry: Bool
+    public var maxSubProofs: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(programId: String, poolId: UInt32, mint: String, minThreshold: UInt64, verifierDomain: String, challenge: Data, nowUnix: UInt64?, requireExpiry: Bool, maxSubProofs: UInt32) {
+        self.programId = programId
+        self.poolId = poolId
+        self.mint = mint
+        self.minThreshold = minThreshold
+        self.verifierDomain = verifierDomain
+        self.challenge = challenge
+        self.nowUnix = nowUnix
+        self.requireExpiry = requireExpiry
+        self.maxSubProofs = maxSubProofs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiBalanceProofExpectation: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiBalanceProofExpectation: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiBalanceProofExpectation {
+        return
+            try FfiBalanceProofExpectation(
+                programId: FfiConverterString.read(from: &buf), 
+                poolId: FfiConverterUInt32.read(from: &buf), 
+                mint: FfiConverterString.read(from: &buf), 
+                minThreshold: FfiConverterUInt64.read(from: &buf), 
+                verifierDomain: FfiConverterString.read(from: &buf), 
+                challenge: FfiConverterData.read(from: &buf), 
+                nowUnix: FfiConverterOptionUInt64.read(from: &buf), 
+                requireExpiry: FfiConverterBool.read(from: &buf), 
+                maxSubProofs: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiBalanceProofExpectation, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.programId, into: &buf)
+        FfiConverterUInt32.write(value.poolId, into: &buf)
+        FfiConverterString.write(value.mint, into: &buf)
+        FfiConverterUInt64.write(value.minThreshold, into: &buf)
+        FfiConverterString.write(value.verifierDomain, into: &buf)
+        FfiConverterData.write(value.challenge, into: &buf)
+        FfiConverterOptionUInt64.write(value.nowUnix, into: &buf)
+        FfiConverterBool.write(value.requireExpiry, into: &buf)
+        FfiConverterUInt32.write(value.maxSubProofs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBalanceProofExpectation_lift(_ buf: RustBuffer) throws -> FfiBalanceProofExpectation {
+    return try FfiConverterTypeFfiBalanceProofExpectation.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBalanceProofExpectation_lower(_ value: FfiBalanceProofExpectation) -> RustBuffer {
+    return FfiConverterTypeFfiBalanceProofExpectation.lower(value)
+}
+
+
+public struct FfiBalanceProofRpcAccounts: Equatable, Hashable {
+    public var rootsPda: String
+    public var nullifierPdas: [String]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(rootsPda: String, nullifierPdas: [String]) {
+        self.rootsPda = rootsPda
+        self.nullifierPdas = nullifierPdas
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiBalanceProofRpcAccounts: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiBalanceProofRpcAccounts: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiBalanceProofRpcAccounts {
+        return
+            try FfiBalanceProofRpcAccounts(
+                rootsPda: FfiConverterString.read(from: &buf), 
+                nullifierPdas: FfiConverterSequenceString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiBalanceProofRpcAccounts, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.rootsPda, into: &buf)
+        FfiConverterSequenceString.write(value.nullifierPdas, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBalanceProofRpcAccounts_lift(_ buf: RustBuffer) throws -> FfiBalanceProofRpcAccounts {
+    return try FfiConverterTypeFfiBalanceProofRpcAccounts.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBalanceProofRpcAccounts_lower(_ value: FfiBalanceProofRpcAccounts) -> RustBuffer {
+    return FfiConverterTypeFfiBalanceProofRpcAccounts.lower(value)
+}
+
+
 public struct FfiDecryptedMemo: Equatable, Hashable {
     public var tweak: Data
     public var blinding: Data
@@ -2467,6 +2603,118 @@ public func FfiConverterTypeFfiSelectiveDisclosureProof_lower(_ value: FfiSelect
 }
 
 
+public struct FfiThresholdProofPlan: Equatable, Hashable {
+    public var minThreshold: UInt64
+    public var totalCoveredDec: String
+    public var chunks: [FfiThresholdProofPlanChunk]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(minThreshold: UInt64, totalCoveredDec: String, chunks: [FfiThresholdProofPlanChunk]) {
+        self.minThreshold = minThreshold
+        self.totalCoveredDec = totalCoveredDec
+        self.chunks = chunks
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiThresholdProofPlan: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiThresholdProofPlan: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiThresholdProofPlan {
+        return
+            try FfiThresholdProofPlan(
+                minThreshold: FfiConverterUInt64.read(from: &buf), 
+                totalCoveredDec: FfiConverterString.read(from: &buf), 
+                chunks: FfiConverterSequenceTypeFfiThresholdProofPlanChunk.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiThresholdProofPlan, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.minThreshold, into: &buf)
+        FfiConverterString.write(value.totalCoveredDec, into: &buf)
+        FfiConverterSequenceTypeFfiThresholdProofPlanChunk.write(value.chunks, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiThresholdProofPlan_lift(_ buf: RustBuffer) throws -> FfiThresholdProofPlan {
+    return try FfiConverterTypeFfiThresholdProofPlan.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiThresholdProofPlan_lower(_ value: FfiThresholdProofPlan) -> RustBuffer {
+    return FfiConverterTypeFfiThresholdProofPlan.lower(value)
+}
+
+
+public struct FfiThresholdProofPlanChunk: Equatable, Hashable {
+    public var notes: [FfiNoteCoord]
+    public var subThreshold: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(notes: [FfiNoteCoord], subThreshold: UInt64) {
+        self.notes = notes
+        self.subThreshold = subThreshold
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiThresholdProofPlanChunk: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiThresholdProofPlanChunk: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiThresholdProofPlanChunk {
+        return
+            try FfiThresholdProofPlanChunk(
+                notes: FfiConverterSequenceTypeFfiNoteCoord.read(from: &buf), 
+                subThreshold: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiThresholdProofPlanChunk, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeFfiNoteCoord.write(value.notes, into: &buf)
+        FfiConverterUInt64.write(value.subThreshold, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiThresholdProofPlanChunk_lift(_ buf: RustBuffer) throws -> FfiThresholdProofPlanChunk {
+    return try FfiConverterTypeFfiThresholdProofPlanChunk.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiThresholdProofPlanChunk_lower(_ value: FfiThresholdProofPlanChunk) -> RustBuffer {
+    return FfiConverterTypeFfiThresholdProofPlanChunk.lower(value)
+}
+
+
 public struct FfiTransactCtxHashParams: Equatable, Hashable {
     public var programId: String
     public var poolId: UInt32
@@ -2736,6 +2984,84 @@ public func FfiConverterTypeFfiTransactParams_lift(_ buf: RustBuffer) throws -> 
 #endif
 public func FfiConverterTypeFfiTransactParams_lower(_ value: FfiTransactParams) -> RustBuffer {
     return FfiConverterTypeFfiTransactParams.lower(value)
+}
+
+
+public struct FfiVerifiedBalanceProofSummary: Equatable, Hashable {
+    public var programId: String
+    public var poolId: UInt32
+    public var mint: String
+    public var provenThreshold: UInt64
+    public var sumSubThresholdsDec: String
+    public var subProofCount: UInt32
+    public var uniqueNullifiers: [Data]
+    public var expiresAtUnix: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(programId: String, poolId: UInt32, mint: String, provenThreshold: UInt64, sumSubThresholdsDec: String, subProofCount: UInt32, uniqueNullifiers: [Data], expiresAtUnix: UInt64) {
+        self.programId = programId
+        self.poolId = poolId
+        self.mint = mint
+        self.provenThreshold = provenThreshold
+        self.sumSubThresholdsDec = sumSubThresholdsDec
+        self.subProofCount = subProofCount
+        self.uniqueNullifiers = uniqueNullifiers
+        self.expiresAtUnix = expiresAtUnix
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiVerifiedBalanceProofSummary: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiVerifiedBalanceProofSummary: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiVerifiedBalanceProofSummary {
+        return
+            try FfiVerifiedBalanceProofSummary(
+                programId: FfiConverterString.read(from: &buf), 
+                poolId: FfiConverterUInt32.read(from: &buf), 
+                mint: FfiConverterString.read(from: &buf), 
+                provenThreshold: FfiConverterUInt64.read(from: &buf), 
+                sumSubThresholdsDec: FfiConverterString.read(from: &buf), 
+                subProofCount: FfiConverterUInt32.read(from: &buf), 
+                uniqueNullifiers: FfiConverterSequenceData.read(from: &buf), 
+                expiresAtUnix: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiVerifiedBalanceProofSummary, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.programId, into: &buf)
+        FfiConverterUInt32.write(value.poolId, into: &buf)
+        FfiConverterString.write(value.mint, into: &buf)
+        FfiConverterUInt64.write(value.provenThreshold, into: &buf)
+        FfiConverterString.write(value.sumSubThresholdsDec, into: &buf)
+        FfiConverterUInt32.write(value.subProofCount, into: &buf)
+        FfiConverterSequenceData.write(value.uniqueNullifiers, into: &buf)
+        FfiConverterUInt64.write(value.expiresAtUnix, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiVerifiedBalanceProofSummary_lift(_ buf: RustBuffer) throws -> FfiVerifiedBalanceProofSummary {
+    return try FfiConverterTypeFfiVerifiedBalanceProofSummary.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiVerifiedBalanceProofSummary_lower(_ value: FfiVerifiedBalanceProofSummary) -> RustBuffer {
+    return FfiConverterTypeFfiVerifiedBalanceProofSummary.lower(value)
 }
 
 
@@ -3171,6 +3497,30 @@ fileprivate struct FfiConverterOptionTypeFfiDecryptedMemo: FfiConverterRustBuffe
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiThresholdProofPlan: FfiConverterRustBuffer {
+    typealias SwiftType = FfiThresholdProofPlan?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiThresholdProofPlan.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiThresholdProofPlan.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionSequenceUInt64: FfiConverterRustBuffer {
     typealias SwiftType = [UInt64]?
 
@@ -3236,6 +3586,31 @@ fileprivate struct FfiConverterSequenceUInt64: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterUInt64.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceBool: FfiConverterRustBuffer {
+    typealias SwiftType = [Bool]
+
+    public static func write(_ value: [Bool], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterBool.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [Bool] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [Bool]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterBool.read(from: &buf))
         }
         return seq
     }
@@ -3390,6 +3765,39 @@ fileprivate struct FfiConverterSequenceTypeFfiOpenPageSpec: FfiConverterRustBuff
         return seq
     }
 }
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiThresholdProofPlanChunk: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiThresholdProofPlanChunk]
+
+    public static func write(_ value: [FfiThresholdProofPlanChunk], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiThresholdProofPlanChunk.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiThresholdProofPlanChunk] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiThresholdProofPlanChunk]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiThresholdProofPlanChunk.read(from: &buf))
+        }
+        return seq
+    }
+}
+public func balanceProofRpcAccountsFfi(proofJson: String)throws  -> FfiBalanceProofRpcAccounts  {
+    return try  FfiConverterTypeFfiBalanceProofRpcAccounts_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_balance_proof_rpc_accounts_ffi(
+        FfiConverterString.lower(proofJson),uniffiCallStatus
+    )
+})
+}
 public func buildDepositIx(params: FfiDepositParams)throws  -> FfiInstruction  {
     return try  FfiConverterTypeFfiInstruction_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
@@ -3512,6 +3920,24 @@ public func compactStoreNewJson(poolId: UInt32, birthdaySlot: UInt64)throws  -> 
     )
 })
 }
+public func computeBalanceProofCtxHash(programId: String, poolId: UInt32, vkId: UInt8, mint: String, minThreshold: UInt64, subThreshold: UInt64, subIndex: UInt16, subCount: UInt16, verifierDomain: String, challenge: Data, expiresAtUnix: UInt64)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_compute_balance_proof_ctx_hash(
+        FfiConverterString.lower(programId),
+        FfiConverterUInt32.lower(poolId),
+        FfiConverterUInt8.lower(vkId),
+        FfiConverterString.lower(mint),
+        FfiConverterUInt64.lower(minThreshold),
+        FfiConverterUInt64.lower(subThreshold),
+        FfiConverterUInt16.lower(subIndex),
+        FfiConverterUInt16.lower(subCount),
+        FfiConverterString.lower(verifierDomain),
+        FfiConverterData.lower(challenge),
+        FfiConverterUInt64.lower(expiresAtUnix),uniffiCallStatus
+    )
+})
+}
 public func computeExecCtxHashFfi(params: FfiExecCtxHashParams)throws  -> Data  {
     return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
@@ -3554,6 +3980,14 @@ public func decodeAudrenAddress(encoded: String)throws  -> [Data]  {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_decode_audren_address(
         FfiConverterString.lower(encoded),uniffiCallStatus
+    )
+})
+}
+public func decodeBalanceProofHeaderFfi(header: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_decode_balance_proof_header_ffi(
+        FfiConverterString.lower(header),uniffiCallStatus
     )
 })
 }
@@ -3799,6 +4233,14 @@ public func encodeAudrenAddress(spendPk: Data, viewPk: Data)throws  -> String  {
     )
 })
 }
+public func encodeBalanceProofHeaderFfi(proofJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_encode_balance_proof_header_ffi(
+        FfiConverterString.lower(proofJson),uniffiCallStatus
+    )
+})
+}
 public func encryptNoteMemo(recipientSpendPk: Data, recipientViewPk: Data, ephSecret: Data, amount: UInt64, mint: Data, paymentId: Data?)throws  -> FfiEncryptedMemo  {
     return try  FfiConverterTypeFfiEncryptedMemo_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
@@ -3889,6 +4331,18 @@ public func planMultiNoteSpendFfi(storeJson: String, mintB58: String, requiredAm
         FfiConverterOptionSequenceUInt64.lower(stableLaneCounts),
         FfiConverterUInt32.lower(maxBatchPairs),
         FfiConverterUInt64.lower(consolidationFeePerTx),uniffiCallStatus
+    )
+})
+}
+public func planThresholdBalanceProofFfi(storeJson: String, mintB58: String, minThreshold: UInt64, maxSubProofs: UInt32, stableLaneCounts: [UInt64]?)throws  -> FfiThresholdProofPlan?  {
+    return try  FfiConverterOptionTypeFfiThresholdProofPlan.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_plan_threshold_balance_proof_ffi(
+        FfiConverterString.lower(storeJson),
+        FfiConverterString.lower(mintB58),
+        FfiConverterUInt64.lower(minThreshold),
+        FfiConverterUInt32.lower(maxSubProofs),
+        FfiConverterOptionSequenceUInt64.lower(stableLaneCounts),uniffiCallStatus
     )
 })
 }
@@ -4004,12 +4458,42 @@ public func selectRootSnapshotForNotes(rootHistoryData: Data, expectedPoolId: UI
     )
 })
 }
+public func verifyGroth16Proof192Ffi(proof192: Data, publicInputHash: Data)throws  -> Bool  {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_verify_groth16_proof_192_ffi(
+        FfiConverterData.lower(proof192),
+        FfiConverterData.lower(publicInputHash),uniffiCallStatus
+    )
+})
+}
 public func verifySelectiveDisclosureProof(proof: FfiSelectiveDisclosureProof, onchainSubtreeLeaf: Data)throws  -> Bool  {
     return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_verify_selective_disclosure_proof(
         FfiConverterTypeFfiSelectiveDisclosureProof_lower(proof),
         FfiConverterData.lower(onchainSubtreeLeaf),uniffiCallStatus
+    )
+})
+}
+public func verifyThresholdBalanceProofCryptoFfi(proofJson: String, expected: FfiBalanceProofExpectation)throws  -> FfiVerifiedBalanceProofSummary  {
+    return try  FfiConverterTypeFfiVerifiedBalanceProofSummary_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_verify_threshold_balance_proof_crypto_ffi(
+        FfiConverterString.lower(proofJson),
+        FfiConverterTypeFfiBalanceProofExpectation_lower(expected),uniffiCallStatus
+    )
+})
+}
+public func verifyThresholdBalanceProofOnChainFfi(proofJson: String, expected: FfiBalanceProofExpectation, rootHistoryAccountData: Data, nullifierAccountExists: [Bool], maxRootAgeSlots: UInt64?)throws  -> FfiVerifiedBalanceProofSummary  {
+    return try  FfiConverterTypeFfiVerifiedBalanceProofSummary_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_verify_threshold_balance_proof_on_chain_ffi(
+        FfiConverterString.lower(proofJson),
+        FfiConverterTypeFfiBalanceProofExpectation_lower(expected),
+        FfiConverterData.lower(rootHistoryAccountData),
+        FfiConverterSequenceBool.lower(nullifierAccountExists),
+        FfiConverterOptionUInt64.lower(maxRootAgeSlots),uniffiCallStatus
     )
 })
 }
@@ -4028,6 +4512,9 @@ private let initializationResult: InitializationResult = {
     let scaffolding_contract_version = ffi_audren_ffi_uniffi_contract_version()
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_balance_proof_rpc_accounts_ffi() != 24810) {
+        return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_build_deposit_ix() != 57521) {
         return InitializationResult.apiChecksumMismatch
@@ -4065,6 +4552,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_compact_store_new_json() != 22887) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_audren_ffi_checksum_func_compute_balance_proof_ctx_hash() != 43986) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_audren_ffi_checksum_func_compute_exec_ctx_hash_ffi() != 53052) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4078,6 +4568,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_decode_audren_address() != 50185) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_decode_balance_proof_header_ffi() != 38156) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_decode_global_root_history_account() != 21068) {
@@ -4158,6 +4651,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_encode_audren_address() != 46254) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_audren_ffi_checksum_func_encode_balance_proof_header_ffi() != 34745) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_audren_ffi_checksum_func_encrypt_note_memo() != 63676) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4183,6 +4679,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_plan_multi_note_spend_ffi() != 49339) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_plan_threshold_balance_proof_ffi() != 26107) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_poseidon_hash() != 29247) {
@@ -4218,7 +4717,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_select_root_snapshot_for_notes() != 64955) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_audren_ffi_checksum_func_verify_groth16_proof_192_ffi() != 17739) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_audren_ffi_checksum_func_verify_selective_disclosure_proof() != 65119) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_verify_threshold_balance_proof_crypto_ffi() != 3612) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_verify_threshold_balance_proof_on_chain_ffi() != 28728) {
         return InitializationResult.apiChecksumMismatch
     }
 

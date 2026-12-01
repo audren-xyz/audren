@@ -5,6 +5,7 @@
 //! `FullViewingKey`, Mode 1 `SelectiveDisclosureProof`, deterministic `DefiSessionKeypair`),
 //! canonical PDA derivation, and builders for all 9 on-chain Audren instructions.
 
+pub mod balance_proof;
 pub mod instructions;
 pub mod keys;
 pub mod pda;

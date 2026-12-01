@@ -118,7 +118,7 @@ export function DemoPrivacyLens({
       shortHint: 'Recipients see only their note; auditors see only exported proofs',
       title: 'What a counterparty or auditor sees',
       summary:
-        'A payment recipient only decrypts the single note sent to their X25519 view_pk. An auditor only sees what you explicitly export: one single-note Mode 1 receipt or a read-only Mode 2 FullViewingKey.',
+        'A payment recipient only decrypts the single note sent to their X25519 view_pk. An auditor or counterparty only sees what you explicitly export: a Mode 1 single-note receipt, a read-only Mode 2 FullViewingKey, or a Mode 3 live ZK holdings proof (>= X or hidden asset).',
       activeNode: 1,
       meters: [
         { label: 'Your wallet', badge: useRelayer ? 'Absent' : 'Direct', state: (useRelayer ? 'sealed' : 'partial') as MeterState },
@@ -131,6 +131,7 @@ export function DemoPrivacyLens({
         ['Payment recipient', 'Only their incoming note (106 B memo)'],
         ['Mode 1 receipt (1 note)', 'Mint + amount + SubtreePage leaf match'],
         ['Mode 2 FullViewingKey', 'Read-only inbound & outbound ledger'],
+        ['Mode 3 ZK holdings proof', 'Live unspent >= X or hidden asset (>= 1), exact balance hidden'],
       ],
       hiddenTitle: 'Never exposed to recipients or auditors',
       hidden: [

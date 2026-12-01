@@ -9,7 +9,7 @@ import { AUDREN, explorerAddress } from '@/lib/protocol'
 import styles from '@/components/SubpageShell.module.css'
 import { IntegrationPipeline } from '@/components/motion/IntegrationPipeline'
 
-type SnippetId = 'ts' | 'rust' | 'swift' | 'kotlin'
+type SnippetId = 'ts' | 'holdings' | 'rust' | 'swift' | 'kotlin'
 
 const SNIPPETS: Record<SnippetId, { tab: string; file: string; code: string }> = {
   ts: {
@@ -79,6 +79,69 @@ const prover = await AudrenWasmProver.init({
 const gateway = new AudrenGatewayClient(AUDREN_DEFAULT_RELAY_URL, {
   bearerToken: undefined, // optional JWT or apiKey for authenticated operator gateways
 });`,
+  },
+  holdings: {
+    tab: 'Mode 3 Holdings (>= X)',
+    file: 'packages/sdk · @audren-xyz/sdk@1.5.3 (pure-JS @noble/curves/bn254 verifier, zero WASM) + @audren-xyz/sdk/prover',
+    code: `import {
+  WSOL_MINT,
+  encodeBalanceProofHeader,
+  filterNotesByMint,
+  generateBalanceProofChallenge,
+  planThresholdBalanceProof,
+  reconstructWitnessesForNotes,
+  verifyThresholdBalanceProofOnChain,
+} from '@audren-xyz/sdk';
+import { proveThresholdBalance } from '@audren-xyz/sdk/prover';
+
+// 1. Prover (client-side): plan 1..=8 disjoint chunks (no consolidation needed) & prove >= 20 SOL
+const solNotes = filterNotesByMint(store.unspentNotes(), WSOL_MINT);
+const plan = planThresholdBalanceProof(solNotes, 20_000_000_000n)!; // or 1n for hidden-asset ownership
+const witnessBatch = await reconstructWitnessesForNotes({
+  fetchBatch,
+  poolId: 0,
+  notes: plan.chunks.flatMap((c) => c.notes),
+  viewSk: keys.viewSk,
+});
+
+const challenge = generateBalanceProofChallenge(); // verifier-issued 32 B nonce
+let offset = 0;
+const proof = await proveThresholdBalance(prover, {
+  keys,
+  mint: WSOL_MINT,
+  minThreshold: 20_000_000_000n,
+  verifierDomain: 'myapp.example',
+  challenge,
+  expiresAtUnix: Math.floor(Date.now() / 1000) + 900,
+  subInputs: plan.chunks.map((chunk) => {
+    const merklePaths = witnessBatch.paths.slice(offset, offset + chunk.notes.length);
+    offset += chunk.notes.length;
+    return {
+      notes: chunk.notes,
+      merklePaths,
+      subThreshold: chunk.subThreshold,
+      superRoot: witnessBatch.superRoot,
+      rootRingKind: witnessBatch.rootRingKind,
+      rootRingIdx: witnessBatch.rootRingIdx,
+    };
+  }),
+});
+const header = encodeBalanceProofHeader(proof); // X-Audren-Holdings-Proof compact base64url header
+
+// 2. Verifier (server / browser / Cloudflare Worker: zero WASM, 1 batched Solana RPC call):
+const verified = await verifyThresholdBalanceProofOnChain(
+  proof,
+  {
+    mint: WSOL_MINT,
+    minThreshold: 20_000_000_000n,
+    verifierDomain: 'myapp.example',
+    challenge,
+    nowUnix: Math.floor(Date.now() / 1000),
+    requireExpiry: true,
+  },
+  { rpcUrl: process.env.SOLANA_RPC_URL! },
+);
+console.log('Verified live unspent >=', verified.provenThreshold, 'lamports');`,
   },
   rust: {
     tab: 'Rust (Cargo)',
@@ -213,7 +276,7 @@ const PIPELINE_STEPS = [
     tag: '4. Settle',
     title: 'Confirm and verify',
     line1: 'NullifierPage marks spends',
-    line2: 'Mode 1 receipt / Mode 2 FVK',
+    line2: 'Mode 1 receipt · Mode 2 FVK · Mode 3 holdings',
     foot: 'Encrypted seed backup',
   },
 ] as const
@@ -359,7 +422,7 @@ export function DevelopersExperience() {
                   with the exact Rust-compiled <code>audren_circuits.wasm</code> Groth16 prover.
                 </p>
                 <ul className={styles.dashList}>
-                  <li><code>@audren-xyz/sdk</code>: zero-WASM pure-TS BN254 Poseidon, ChaCha20-Poly1305 AEAD, BIP-350 Bech32m <code>aud1…</code>, 12 PDAs, <code>CompactWalletStore</code>, Transaction v1, <code>AudrenSwapRouter</code> (Jupiter, DFlow, OKX, Titan, Bedrock + auto best-price racing) &amp; optional <code>AudrenGatewayClient</code> (IDLs on <code>@audren-xyz/sdk/idl</code>)</li>
+                  <li><code>@audren-xyz/sdk</code>: zero-WASM pure-TS BN254 Poseidon, ChaCha20-Poly1305 AEAD, BIP-350 Bech32m <code>aud1…</code>, 12 PDAs, <code>CompactWalletStore</code>, Mode 3 live ZK holdings verifier (<code>@noble/curves/bn254</code>), Transaction v1, <code>AudrenSwapRouter</code> (Jupiter, DFlow, OKX, Titan, Bedrock + auto best-price racing) &amp; optional <code>AudrenGatewayClient</code> (IDLs on <code>@audren-xyz/sdk/idl</code>)</li>
                   <li><code>@audren-xyz/sdk/prover</code>: the Rust prover compiled to <code>audren_circuits.wasm</code>, producing the same 192 B proof as native Rust for the same witness and seed</li>
                   <li>Published on npm: install with <code>pnpm add @audren-xyz/sdk</code> (upgrade anytime via <code>pnpm update @audren-xyz/sdk --latest</code>)</li>
                   <li>Cross-SDK LiteSVM tests verify TS WASM proofs directly on sBPFv3 <code>audren.so</code></li>
@@ -386,7 +449,7 @@ export function DevelopersExperience() {
                 </p>
                 <ul className={styles.dashList}>
                   <li>Native local BN254 Groth16 proving on Apple Silicon &amp; iPhone ARM64</li>
-                  <li>64 zero-panic UniFFI exports (50 fallible + 14 infallible): keys, FVK, 12 PDAs, 106 B memo &amp; <code>AUD1RFD1</code> decryption, coin-selection / <code>planMultiNoteSpendFfi</code>, Token-2022 helpers, Mode 1 receipt verification &amp; 9 ix builders</li>
+                  <li>72 zero-panic UniFFI exports (58 fallible + 14 infallible): keys, FVK, 12 PDAs, 106 B memo &amp; <code>AUD1RFD1</code> decryption, coin-selection / <code>planMultiNoteSpendFfi</code>, Token-2022 helpers, Mode 1 receipt &amp; Mode 3 ZK holdings proof verification &amp; 9 ix builders</li>
                   <li>Build the <code>XCFramework</code> locally with <code>scripts/build-mobile-sdks.sh ios</code>; no remote SwiftPM release yet</li>
                   <li>Verified in CI via <code>swift test</code> against <code>spec/test-vectors.json</code></li>
                 </ul>
@@ -411,7 +474,7 @@ export function DevelopersExperience() {
                 </p>
                 <ul className={styles.dashList}>
                   <li>Native local BN254 Groth16 proving on Android ARM64 / x86_64 &amp; JVM 21+</li>
-                  <li>Same 64-export FFI surface as Swift: keys, PDAs, memo &amp; <code>AUD1RFD1</code> decryption, coin-selection / <code>planMultiNoteSpendFfi</code>, Token-2022 helpers, receipt verification &amp; 9 ix builders</li>
+                  <li>Same 72-export FFI surface as Swift: keys, PDAs, memo &amp; <code>AUD1RFD1</code> decryption, coin-selection / <code>planMultiNoteSpendFfi</code>, Token-2022 helpers, Mode 1 receipt &amp; Mode 3 holdings verification &amp; 9 ix builders</li>
                   <li>Build Android <code>jniLibs</code> locally with <code>scripts/build-mobile-sdks.sh android</code>; no Maven artifact yet</li>
                   <li>Verified in CI via <code>gradle test</code> against <code>spec/test-vectors.json</code></li>
                 </ul>

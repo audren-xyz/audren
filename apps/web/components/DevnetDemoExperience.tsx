@@ -22,6 +22,7 @@ import {
 import { SiteHeader } from '@/components/SiteHeader'
 import { SiteFooter } from '@/components/SiteFooter'
 import { LiveWalletVault } from '@/components/LiveWalletVault'
+import { Mode3HoldingsPanel } from '@/components/Mode3HoldingsPanel'
 import {
   ASSET_MODE_PRIVATE,
   AUDREN_PROGRAM_ID,
@@ -71,7 +72,7 @@ import {
 } from '@/lib/audren-prover'
 import { AUDREN, shortHash, solscanAddress, solscanTx } from '@/lib/protocol'
 
-type DemoMode = 'wallet' | 'sandbox'
+type DemoMode = 'wallet' | 'sandbox' | 'verify'
 
 interface DevnetPoolSnapshot {
   error?: string
@@ -212,11 +213,12 @@ export function DevnetDemoExperience() {
   const selectMode = useCallback(
     (next: DemoMode) => {
       if (
-        next === 'sandbox' &&
+        next !== 'wallet' &&
+        mode === 'wallet' &&
         unsavedEphemeralRef.current &&
         typeof window !== 'undefined' &&
         !window.confirm(
-          'Your ephemeral local vault seed has not been backed up. Switching to the Sandbox will clear it from memory. Continue?',
+          'Your ephemeral local vault seed has not been backed up. Switching tabs will clear it from memory. Continue?',
         )
       ) {
         return
@@ -226,14 +228,19 @@ export function DevnetDemoExperience() {
         initSandboxKeys()
       }
     },
-    [keys, initSandboxKeys],
+    [mode, keys, initSandboxKeys],
   )
 
   useEffect(() => {
     if (typeof window === 'undefined') return
     let active = true
     const q = new URLSearchParams(window.location.search).get('mode')
-    if (q === 'sandbox') {
+    if (q === 'verify') {
+      void Promise.resolve().then(() => {
+        if (!active) return
+        setMode('verify')
+      })
+    } else if (q === 'sandbox') {
       void Promise.resolve().then(() => {
         if (!active) return
         setMode('sandbox')
@@ -820,7 +827,7 @@ export function DevnetDemoExperience() {
             <div className="demo-header-copy">
               <h1>Audren Wallet &amp; Sandbox</h1>
               <p>
-                Shield SOL, SPL, and Token-2022, run private sends, 5-aggregator swaps, and Kamino DeFi on Mainnet, or test the no-wallet Devnet Sandbox with local 192 B Groth16 proofs.
+                Shield SOL, SPL, and Token-2022, run private sends, 5-aggregator swaps, Kamino DeFi, and Mode 3 ZK holdings proofs on Mainnet, test the no-wallet Devnet Sandbox, or verify any Mode 3 holdings proof live.
               </p>
             </div>
 
@@ -843,12 +850,25 @@ export function DevnetDemoExperience() {
               >
                 <Cpu size={14} /> Free Devnet sandbox (no wallet)
               </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === 'verify'}
+                className={`lv-cluster-btn ${mode === 'verify' ? 'is-active' : ''}`}
+                onClick={() => selectMode('verify')}
+              >
+                <ShieldCheck size={14} /> Verify holdings proof
+              </button>
             </div>
           </div>
         </header>
 
         {mode === 'wallet' ? (
           <LiveWalletVault onUnsavedEphemeralChange={handleUnsavedEphemeralChange} />
+        ) : mode === 'verify' ? (
+          <div className="lv-shell">
+            <Mode3HoldingsPanel cluster="mainnet" allowClusterSwitch={true} showProver={false} />
+          </div>
         ) : (
           <div className="lv-shell">
             <div className="lv-topbar">

@@ -243,6 +243,11 @@ typedef void (*UniffiForeignFutureCompleteVoid)(uint64_t, UniffiForeignFutureRes
     );
 
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_BALANCE_PROOF_RPC_ACCOUNTS_FFI
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_BALANCE_PROOF_RPC_ACCOUNTS_FFI
+RustBuffer uniffi_audren_ffi_fn_func_balance_proof_rpc_accounts_ffi(RustBuffer proof_json, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_BUILD_DEPOSIT_IX
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_BUILD_DEPOSIT_IX
 RustBuffer uniffi_audren_ffi_fn_func_build_deposit_ix(RustBuffer params, RustCallStatus *_Nonnull out_status
@@ -304,6 +309,11 @@ int8_t uniffi_audren_ffi_fn_func_check_memo_view_tag(RustBuffer fvk, RustBuffer 
 RustBuffer uniffi_audren_ffi_fn_func_compact_store_new_json(uint32_t pool_id, uint64_t birthday_slot, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_COMPUTE_BALANCE_PROOF_CTX_HASH
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_COMPUTE_BALANCE_PROOF_CTX_HASH
+RustBuffer uniffi_audren_ffi_fn_func_compute_balance_proof_ctx_hash(RustBuffer program_id, uint32_t pool_id, uint8_t vk_id, RustBuffer mint, uint64_t min_threshold, uint64_t sub_threshold, uint16_t sub_index, uint16_t sub_count, RustBuffer verifier_domain, RustBuffer challenge, uint64_t expires_at_unix, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_COMPUTE_EXEC_CTX_HASH_FFI
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_COMPUTE_EXEC_CTX_HASH_FFI
 RustBuffer uniffi_audren_ffi_fn_func_compute_exec_ctx_hash_ffi(RustBuffer params, RustCallStatus *_Nonnull out_status
@@ -327,6 +337,11 @@ RustBuffer uniffi_audren_ffi_fn_func_compute_transact_ctx_hash_ffi(RustBuffer pa
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_DECODE_AUDREN_ADDRESS
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_DECODE_AUDREN_ADDRESS
 RustBuffer uniffi_audren_ffi_fn_func_decode_audren_address(RustBuffer encoded, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_DECODE_BALANCE_PROOF_HEADER_FFI
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_DECODE_BALANCE_PROOF_HEADER_FFI
+RustBuffer uniffi_audren_ffi_fn_func_decode_balance_proof_header_ffi(RustBuffer header, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_DECODE_GLOBAL_ROOT_HISTORY_ACCOUNT
@@ -461,6 +476,11 @@ uint64_t uniffi_audren_ffi_fn_func_deterministic_note_rent_fee_ffi(uint64_t pool
 RustBuffer uniffi_audren_ffi_fn_func_encode_audren_address(RustBuffer spend_pk, RustBuffer view_pk, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_ENCODE_BALANCE_PROOF_HEADER_FFI
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_ENCODE_BALANCE_PROOF_HEADER_FFI
+RustBuffer uniffi_audren_ffi_fn_func_encode_balance_proof_header_ffi(RustBuffer proof_json, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_ENCRYPT_NOTE_MEMO
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_ENCRYPT_NOTE_MEMO
 RustBuffer uniffi_audren_ffi_fn_func_encrypt_note_memo(RustBuffer recipient_spend_pk, RustBuffer recipient_view_pk, RustBuffer eph_secret, uint64_t amount, RustBuffer mint, RustBuffer payment_id, RustCallStatus *_Nonnull out_status
@@ -505,6 +525,11 @@ RustBuffer uniffi_audren_ffi_fn_func_plan_consolidation_pairs_ffi(RustBuffer sto
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_PLAN_MULTI_NOTE_SPEND_FFI
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_PLAN_MULTI_NOTE_SPEND_FFI
 RustBuffer uniffi_audren_ffi_fn_func_plan_multi_note_spend_ffi(RustBuffer store_json, RustBuffer mint_b58, uint64_t required_amount, RustBuffer strategy, RustBuffer stable_lane_counts, uint32_t max_batch_pairs, uint64_t consolidation_fee_per_tx, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_PLAN_THRESHOLD_BALANCE_PROOF_FFI
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_PLAN_THRESHOLD_BALANCE_PROOF_FFI
+RustBuffer uniffi_audren_ffi_fn_func_plan_threshold_balance_proof_ffi(RustBuffer store_json, RustBuffer mint_b58, uint64_t min_threshold, uint32_t max_sub_proofs, RustBuffer stable_lane_counts, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_POSEIDON_HASH
@@ -563,9 +588,24 @@ RustBuffer uniffi_audren_ffi_fn_func_select_input_notes_ffi(RustBuffer store_jso
 RustBuffer uniffi_audren_ffi_fn_func_select_root_snapshot_for_notes(RustBuffer root_history_data, uint32_t expected_pool_id, RustBuffer notes, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_VERIFY_GROTH16_PROOF_192_FFI
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_VERIFY_GROTH16_PROOF_192_FFI
+int8_t uniffi_audren_ffi_fn_func_verify_groth16_proof_192_ffi(RustBuffer proof_192, RustBuffer public_input_hash, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_VERIFY_SELECTIVE_DISCLOSURE_PROOF
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_VERIFY_SELECTIVE_DISCLOSURE_PROOF
 int8_t uniffi_audren_ffi_fn_func_verify_selective_disclosure_proof(RustBuffer proof, RustBuffer onchain_subtree_leaf, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_VERIFY_THRESHOLD_BALANCE_PROOF_CRYPTO_FFI
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_VERIFY_THRESHOLD_BALANCE_PROOF_CRYPTO_FFI
+RustBuffer uniffi_audren_ffi_fn_func_verify_threshold_balance_proof_crypto_ffi(RustBuffer proof_json, RustBuffer expected, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_VERIFY_THRESHOLD_BALANCE_PROOF_ON_CHAIN_FFI
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_VERIFY_THRESHOLD_BALANCE_PROOF_ON_CHAIN_FFI
+RustBuffer uniffi_audren_ffi_fn_func_verify_threshold_balance_proof_on_chain_ffi(RustBuffer proof_json, RustBuffer expected, RustBuffer root_history_account_data, RustBuffer nullifier_account_exists, RustBuffer max_root_age_slots, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_FFI_AUDREN_FFI_RUSTBUFFER_ALLOC
@@ -828,6 +868,12 @@ void ffi_audren_ffi_rust_future_free_void(uint64_t handle
 void ffi_audren_ffi_rust_future_complete_void(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_BALANCE_PROOF_RPC_ACCOUNTS_FFI
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_BALANCE_PROOF_RPC_ACCOUNTS_FFI
+uint16_t uniffi_audren_ffi_checksum_func_balance_proof_rpc_accounts_ffi(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_BUILD_DEPOSIT_IX
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_BUILD_DEPOSIT_IX
 uint16_t uniffi_audren_ffi_checksum_func_build_deposit_ix(void
@@ -900,6 +946,12 @@ uint16_t uniffi_audren_ffi_checksum_func_compact_store_new_json(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_COMPUTE_BALANCE_PROOF_CTX_HASH
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_COMPUTE_BALANCE_PROOF_CTX_HASH
+uint16_t uniffi_audren_ffi_checksum_func_compute_balance_proof_ctx_hash(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_COMPUTE_EXEC_CTX_HASH_FFI
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_COMPUTE_EXEC_CTX_HASH_FFI
 uint16_t uniffi_audren_ffi_checksum_func_compute_exec_ctx_hash_ffi(void
@@ -927,6 +979,12 @@ uint16_t uniffi_audren_ffi_checksum_func_compute_transact_ctx_hash_ffi(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_DECODE_AUDREN_ADDRESS
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_DECODE_AUDREN_ADDRESS
 uint16_t uniffi_audren_ffi_checksum_func_decode_audren_address(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_DECODE_BALANCE_PROOF_HEADER_FFI
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_DECODE_BALANCE_PROOF_HEADER_FFI
+uint16_t uniffi_audren_ffi_checksum_func_decode_balance_proof_header_ffi(void
     
 );
 #endif
@@ -1086,6 +1144,12 @@ uint16_t uniffi_audren_ffi_checksum_func_encode_audren_address(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_ENCODE_BALANCE_PROOF_HEADER_FFI
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_ENCODE_BALANCE_PROOF_HEADER_FFI
+uint16_t uniffi_audren_ffi_checksum_func_encode_balance_proof_header_ffi(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_ENCRYPT_NOTE_MEMO
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_ENCRYPT_NOTE_MEMO
 uint16_t uniffi_audren_ffi_checksum_func_encrypt_note_memo(void
@@ -1137,6 +1201,12 @@ uint16_t uniffi_audren_ffi_checksum_func_plan_consolidation_pairs_ffi(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_PLAN_MULTI_NOTE_SPEND_FFI
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_PLAN_MULTI_NOTE_SPEND_FFI
 uint16_t uniffi_audren_ffi_checksum_func_plan_multi_note_spend_ffi(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_PLAN_THRESHOLD_BALANCE_PROOF_FFI
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_PLAN_THRESHOLD_BALANCE_PROOF_FFI
+uint16_t uniffi_audren_ffi_checksum_func_plan_threshold_balance_proof_ffi(void
     
 );
 #endif
@@ -1206,9 +1276,27 @@ uint16_t uniffi_audren_ffi_checksum_func_select_root_snapshot_for_notes(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_VERIFY_GROTH16_PROOF_192_FFI
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_VERIFY_GROTH16_PROOF_192_FFI
+uint16_t uniffi_audren_ffi_checksum_func_verify_groth16_proof_192_ffi(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_VERIFY_SELECTIVE_DISCLOSURE_PROOF
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_VERIFY_SELECTIVE_DISCLOSURE_PROOF
 uint16_t uniffi_audren_ffi_checksum_func_verify_selective_disclosure_proof(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_VERIFY_THRESHOLD_BALANCE_PROOF_CRYPTO_FFI
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_VERIFY_THRESHOLD_BALANCE_PROOF_CRYPTO_FFI
+uint16_t uniffi_audren_ffi_checksum_func_verify_threshold_balance_proof_crypto_ffi(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_VERIFY_THRESHOLD_BALANCE_PROOF_ON_CHAIN_FFI
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_VERIFY_THRESHOLD_BALANCE_PROOF_ON_CHAIN_FFI
+uint16_t uniffi_audren_ffi_checksum_func_verify_threshold_balance_proof_on_chain_ffi(void
     
 );
 #endif

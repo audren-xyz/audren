@@ -17,6 +17,18 @@ use audren_circuits::{
     poseidon::{fr_from_be_bytes_strict, fr_to_be_bytes, poseidon2, poseidon3, poseidon4},
 };
 use audren_client::{
+    balance_proof::{
+        balance_proof_rpc_accounts as rust_balance_proof_rpc_accounts,
+        compute_balance_proof_ctx_hash as rust_compute_balance_proof_ctx_hash,
+        decode_balance_proof_header as rust_decode_balance_proof_header,
+        encode_balance_proof_header as rust_encode_balance_proof_header,
+        plan_threshold_balance_proof as rust_plan_threshold_balance_proof,
+        verify_groth16_proof_192 as rust_verify_groth16_proof_192,
+        verify_threshold_balance_proof_crypto as rust_verify_threshold_balance_proof_crypto,
+        verify_threshold_balance_proof_on_chain as rust_verify_threshold_balance_proof_on_chain,
+        BalanceProofVerifyExpectation as RustBalanceProofVerifyExpectation,
+        ThresholdBalanceProof as RustThresholdBalanceProof,
+    },
     instructions::{
         build_set_paused, build_update_pool, compute_page_rollovers, deterministic_note_rent_fee,
         plan_auto_open_pages as rust_plan_auto_open_pages,
@@ -2150,4 +2162,236 @@ pub fn compute_exec_router_input_amount_ffi(
     current_epoch: u64,
 ) -> u64 {
     rust_compute_exec_router_input_amount(gross_amount_in, mint_data.as_deref(), current_epoch)
+}
+
+// ============================================================================
+// Mode 3: Live ZK Proof of Holdings & Threshold Proofs (`audren-balance-proof/v1`)
+// ============================================================================
+
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct FfiThresholdProofPlanChunk {
+    pub notes: Vec<FfiNoteCoord>,
+    pub sub_threshold: u64,
+}
+
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct FfiThresholdProofPlan {
+    pub min_threshold: u64,
+    pub total_covered_dec: String,
+    pub chunks: Vec<FfiThresholdProofPlanChunk>,
+}
+
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct FfiBalanceProofExpectation {
+    pub program_id: String,
+    pub pool_id: u32,
+    pub mint: String,
+    pub min_threshold: u64,
+    pub verifier_domain: String,
+    pub challenge: Vec<u8>,
+    pub now_unix: Option<u64>,
+    pub require_expiry: bool,
+    pub max_sub_proofs: u32,
+}
+
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct FfiVerifiedBalanceProofSummary {
+    pub program_id: String,
+    pub pool_id: u32,
+    pub mint: String,
+    pub proven_threshold: u64,
+    pub sum_sub_thresholds_dec: String,
+    pub sub_proof_count: u32,
+    pub unique_nullifiers: Vec<Vec<u8>>,
+    pub expires_at_unix: u64,
+}
+
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct FfiBalanceProofRpcAccounts {
+    pub roots_pda: String,
+    pub nullifier_pdas: Vec<String>,
+}
+
+fn parse_ffi_balance_proof_expectation(
+    expected: FfiBalanceProofExpectation,
+) -> Result<RustBalanceProofVerifyExpectation, AudrenFfiError> {
+    let program_id = parse_addr(&expected.program_id, "program_id")?.to_bytes();
+    let mint = parse_addr(&expected.mint, "mint")?.to_bytes();
+    let challenge = to_arr::<32>(&expected.challenge, "challenge")?;
+    Ok(RustBalanceProofVerifyExpectation {
+        program_id,
+        pool_id: expected.pool_id,
+        mint,
+        min_threshold: expected.min_threshold,
+        verifier_domain: expected.verifier_domain,
+        challenge,
+        now_unix: expected.now_unix,
+        require_expiry: expected.require_expiry,
+        max_sub_proofs: expected.max_sub_proofs as usize,
+    })
+}
+
+fn summary_to_ffi(
+    s: audren_client::balance_proof::VerifiedBalanceProofSummary,
+) -> FfiVerifiedBalanceProofSummary {
+    FfiVerifiedBalanceProofSummary {
+        program_id: Address::new_from_array(s.program_id).to_string(),
+        pool_id: s.pool_id,
+        mint: Address::new_from_array(s.mint).to_string(),
+        proven_threshold: s.proven_threshold,
+        sum_sub_thresholds_dec: s.sum_sub_thresholds.to_string(),
+        sub_proof_count: s.sub_proof_count as u32,
+        unique_nullifiers: s.unique_nullifiers.into_iter().map(|n| n.to_vec()).collect(),
+        expires_at_unix: s.expires_at_unix,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[uniffi::export]
+pub fn compute_balance_proof_ctx_hash(
+    program_id: String,
+    pool_id: u32,
+    vk_id: u8,
+    mint: String,
+    min_threshold: u64,
+    sub_threshold: u64,
+    sub_index: u16,
+    sub_count: u16,
+    verifier_domain: String,
+    challenge: Vec<u8>,
+    expires_at_unix: u64,
+) -> Result<Vec<u8>, AudrenFfiError> {
+    let prog = parse_addr(&program_id, "program_id")?.to_bytes();
+    let mint_bytes = parse_addr(&mint, "mint")?.to_bytes();
+    let chal = to_arr::<32>(&challenge, "challenge")?;
+    let hash = rust_compute_balance_proof_ctx_hash(
+        &prog,
+        pool_id,
+        vk_id,
+        &mint_bytes,
+        min_threshold,
+        sub_threshold,
+        sub_index,
+        sub_count,
+        &verifier_domain,
+        &chal,
+        expires_at_unix,
+    )?;
+    Ok(hash.to_vec())
+}
+
+#[uniffi::export]
+pub fn plan_threshold_balance_proof_ffi(
+    store_json: String,
+    mint_b58: String,
+    min_threshold: u64,
+    max_sub_proofs: u32,
+    stable_lane_counts: Option<Vec<u64>>,
+) -> Result<Option<FfiThresholdProofPlan>, AudrenFfiError> {
+    let store = CompactWalletStore::from_json_bytes(store_json.as_bytes()).map_err(|e| {
+        AudrenFfiError::InvalidInput {
+            reason: format!("invalid CompactWalletStore JSON: {e}"),
+        }
+    })?;
+    let mint = parse_addr(&mint_b58, "mint_b58")?.to_bytes();
+    let same_mint: Vec<_> = store
+        .notes
+        .iter()
+        .filter(|n| !n.spent && n.mint == mint)
+        .cloned()
+        .collect();
+    Ok(rust_plan_threshold_balance_proof(
+        &same_mint,
+        min_threshold,
+        max_sub_proofs as usize,
+        stable_lane_counts.as_deref(),
+    )
+    .map(|plan| FfiThresholdProofPlan {
+        min_threshold: plan.min_threshold,
+        total_covered_dec: plan.total_covered.to_string(),
+        chunks: plan
+            .chunks
+            .into_iter()
+            .map(|c| FfiThresholdProofPlanChunk {
+                notes: c
+                    .notes
+                    .into_iter()
+                    .map(|n| FfiNoteCoord {
+                        lane_id: n.lane_id,
+                        leaf_index: n.leaf_index,
+                    })
+                    .collect(),
+                sub_threshold: c.sub_threshold,
+            })
+            .collect(),
+    }))
+}
+
+#[uniffi::export]
+pub fn verify_groth16_proof_192_ffi(
+    proof_192: Vec<u8>,
+    public_input_hash: Vec<u8>,
+) -> Result<bool, AudrenFfiError> {
+    let proof_arr = to_arr::<192>(&proof_192, "proof_192")?;
+    let pub_hash = to_arr::<32>(&public_input_hash, "public_input_hash")?;
+    Ok(rust_verify_groth16_proof_192(&proof_arr, &pub_hash)?)
+}
+
+#[uniffi::export]
+pub fn verify_threshold_balance_proof_crypto_ffi(
+    proof_json: String,
+    expected: FfiBalanceProofExpectation,
+) -> Result<FfiVerifiedBalanceProofSummary, AudrenFfiError> {
+    let proof = RustThresholdBalanceProof::from_json_str(&proof_json)?;
+    let exp = parse_ffi_balance_proof_expectation(expected)?;
+    let summary = rust_verify_threshold_balance_proof_crypto(&proof, &exp)?;
+    Ok(summary_to_ffi(summary))
+}
+
+#[uniffi::export]
+pub fn balance_proof_rpc_accounts_ffi(
+    proof_json: String,
+) -> Result<FfiBalanceProofRpcAccounts, AudrenFfiError> {
+    let proof = RustThresholdBalanceProof::from_json_str(&proof_json)?;
+    let accs = rust_balance_proof_rpc_accounts(&proof)?;
+    Ok(FfiBalanceProofRpcAccounts {
+        roots_pda: accs.roots_pda.to_string(),
+        nullifier_pdas: accs
+            .nullifier_pdas
+            .into_iter()
+            .map(|(_, addr)| addr.to_string())
+            .collect(),
+    })
+}
+
+#[uniffi::export]
+pub fn verify_threshold_balance_proof_on_chain_ffi(
+    proof_json: String,
+    expected: FfiBalanceProofExpectation,
+    root_history_account_data: Vec<u8>,
+    nullifier_account_exists: Vec<bool>,
+    max_root_age_slots: Option<u64>,
+) -> Result<FfiVerifiedBalanceProofSummary, AudrenFfiError> {
+    let proof = RustThresholdBalanceProof::from_json_str(&proof_json)?;
+    let exp = parse_ffi_balance_proof_expectation(expected)?;
+    let summary = rust_verify_threshold_balance_proof_on_chain(
+        &proof,
+        &exp,
+        &root_history_account_data,
+        &nullifier_account_exists,
+        max_root_age_slots,
+    )?;
+    Ok(summary_to_ffi(summary))
+}
+
+#[uniffi::export]
+pub fn encode_balance_proof_header_ffi(proof_json: String) -> Result<String, AudrenFfiError> {
+    let proof = RustThresholdBalanceProof::from_json_str(&proof_json)?;
+    Ok(rust_encode_balance_proof_header(&proof)?)
+}
+
+#[uniffi::export]
+pub fn decode_balance_proof_header_ffi(header: String) -> Result<String, AudrenFfiError> {
+    let proof = rust_decode_balance_proof_header(&header)?;
+    Ok(proof.to_json_string()?)
 }
