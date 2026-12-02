@@ -1074,10 +1074,22 @@
     font-size: 13.5px;
   }
 
-  .table th,
-  .table td {
+  .table:not(.registerTable) {
+    min-width: 640px;
+  }
+
+  .table:not(.registerTable) th,
+  .table:not(.registerTable) td {
     padding: 11px 12px;
     font-size: 13.5px;
+  }
+
+  .table:not(.registerTable) td:first-child,
+  .table:not(.registerTable) td:first-child code,
+  .table:not(.registerTable) td:nth-child(2) code {
+    white-space: nowrap;
+    word-break: normal;
+    overflow-wrap: normal;
   }
 
   .registerTable thead {
@@ -1184,9 +1196,20 @@
     padding: 20px 18px;
   }
 
+  .faqControls {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+  }
+
   .faqControls > .tabBar {
     width: 100%;
-    flex: 1 1 100%;
+    flex: 1 1 auto;
+    margin-bottom: 0;
+  }
+
+  .faqToggleBtn {
+    align-self: flex-start;
   }
 
   .cuRow {

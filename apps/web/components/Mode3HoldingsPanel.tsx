@@ -339,6 +339,56 @@ function parseProofBundleFriendly(raw: string, showProver = false): ParsedProofI
 
 const EMPTY_NOTES: readonly OwnedNote[] = []
 
+function formatHumanRelativeAge(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return 'just now'
+  if (sec < 60) return `${Math.round(sec)}s ago`
+  if (sec < 3600) {
+    const m = Math.floor(sec / 60)
+    const s = Math.round(sec % 60)
+    return s > 0 ? `${m}m ${s}s ago` : `${m}m ago`
+  }
+  if (sec < 86_400) {
+    const h = Math.floor(sec / 3600)
+    const m = Math.floor((sec % 3600) / 60)
+    return m > 0 ? `${h}h ${m}m ago` : `${h}h ago`
+  }
+  const days = Math.floor(sec / 86_400)
+  if (days < 365) return `${days} ${days === 1 ? 'day' : 'days'} ago`
+  const years = Math.floor(days / 365)
+  return `${years} ${years === 1 ? 'year' : 'years'} ago`
+}
+
+function formatFriendlyVerificationError(err: unknown): string {
+  if (err instanceof AudrenBalanceProofError && err.code === 'EXPIRED') {
+    const unixMatch = /at Unix (\d+)/i.exec(err.message)
+    const agoMatch = /\((\d+)s ago/i.exec(err.message)
+    if (unixMatch) {
+      const expSec = Number(unixMatch[1])
+      const dateStr =
+        Number.isFinite(expSec) && expSec > 0
+          ? new Date(expSec * 1000).toLocaleString('en-US', {
+              year: 'numeric',
+              month: 'short',
+              day: 'numeric',
+              hour: '2-digit',
+              minute: '2-digit',
+              timeZone: 'UTC',
+              hour12: false,
+            }) + ' UTC'
+          : null
+      const ageStr = agoMatch ? formatHumanRelativeAge(Number(agoMatch[1])) : null
+      if (dateStr && ageStr) {
+        return `Proof expired on ${dateStr} (${ageStr}). Wall-clock replay protection rejected it; generate a fresh proof.`
+      }
+      if (dateStr) {
+        return `Proof expired on ${dateStr}. Generate a fresh proof.`
+      }
+    }
+    return 'This balance proof has expired. Generate a fresh proof.'
+  }
+  return err instanceof Error ? err.message : 'Holdings proof verification failed.'
+}
+
 function nowMs(): number {
   return performance.now()
 }
@@ -1109,7 +1159,7 @@ export function Mode3HoldingsPanel({
         }
         setVerifyVerdict('invalid')
         setVerifyErrorCode(err instanceof AudrenBalanceProofError ? err.code : null)
-        setVerifyDetail(err instanceof Error ? err.message : 'Holdings proof verification failed.')
+        setVerifyDetail(formatFriendlyVerificationError(err))
       } finally {
         if (verifySeqRef.current === mySeq) {
           setVerifying(false)
@@ -1155,7 +1205,7 @@ export function Mode3HoldingsPanel({
     [runVerification],
   )
 
-  // Handle Sandbox -> Verifier handoff (including repeat clicks via nonce)
+  // Handle Sandbox -> Verifier handoff (including repeat clicks via nonce) and auto-verify immediately
   useEffect(() => {
     if (!initialVerifyInput) return
     let active = true
@@ -1163,6 +1213,8 @@ export function Mode3HoldingsPanel({
       if (!active) return
       verifySeqRef.current += 1
       setVerifying(false)
+      setVerifyCluster(initialCluster)
+      setVerifyModeTab('mode3')
       setVerifyInput(initialVerifyInput)
       setActiveSample(null)
       setIsOfflineSynthetic(initialVerifyIsOffline)
@@ -1176,11 +1228,20 @@ export function Mode3HoldingsPanel({
       setVerifyErrorCode(null)
       setVerifyDetail(null)
       setVerifiedClaim(null)
+      void runVerification(initialVerifyIsOffline ? 'offline' : 'live', {
+        rawInput: initialVerifyInput,
+        domain: '',
+        challenge: '',
+        mint: '',
+        thresholdStr: '',
+        requireExp: false,
+        clusterOverride: initialCluster,
+      })
     })
     return () => {
       active = false
     }
-  }, [initialVerifyInput, initialVerifyNonce, initialVerifyIsOffline])
+  }, [initialVerifyInput, initialVerifyNonce, initialVerifyIsOffline, initialCluster, runVerification])
 
   // Auto-load requested preset sample from landing page deep-link (?mode=verify&sample=vip-sol)
   const loadedInitialSampleRef = useRef<string | null>(null)
@@ -1276,10 +1337,43 @@ export function Mode3HoldingsPanel({
     setMode1Verdict(null)
     setMode1Detail(null)
     try {
-      const parsed = JSON.parse(raw) as Record<string, unknown>
+      if (/^https?:\/\//i.test(raw)) {
+        throw new Error(
+          'That looks like a URL, not a Mode 1 payment receipt. Paste the SelectiveDisclosureProof JSON exported from an Audren wallet.',
+        )
+      }
+      if (/^aud1[a-z0-9]{20,}$/i.test(raw)) {
+        throw new Error(
+          'That is an Audren private receiving address (aud1…), not a Mode 1 payment receipt JSON.',
+        )
+      }
+      if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(raw)) {
+        throw new Error(
+          'That looks like a Solana address, not a Mode 1 payment receipt JSON.',
+        )
+      }
+      if (/^(?:x-audren-holdings-proof\s*:\s*)?(?:bearer\s+)?eyJ[A-Za-z0-9_-]{80,}$/i.test(raw)) {
+        throw new Error(
+          'That looks like a Mode 3 holdings proof token. Switch to the "Holdings & Portfolio Proofs (Mode 3)" tab above to verify it.',
+        )
+      }
+      let parsedRaw: unknown
+      try {
+        parsedRaw = JSON.parse(raw)
+      } catch {
+        throw new Error(
+          'Could not read that text as JSON. Paste a Mode 1 SelectiveDisclosureProof JSON exported from an Audren wallet (starting with "{").',
+        )
+      }
+      const parsed = parsedRaw as Record<string, unknown>
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         throw new Error(
-          'Paste a valid Mode 1 SelectiveDisclosureProof JSON exported from an Audren wallet.',
+          'Paste a valid Mode 1 SelectiveDisclosureProof JSON object exported from an Audren wallet.',
+        )
+      }
+      if (parsed.schema === BALANCE_PROOF_SCHEMA) {
+        throw new Error(
+          'That is a Mode 3 holdings proof JSON. Switch to the "Holdings & Portfolio Proofs (Mode 3)" tab above to verify it.',
         )
       }
       const poolId = parsed.poolId
@@ -2418,10 +2512,21 @@ export function Mode3HoldingsPanel({
           <button
             type="button"
             className="lv-mini-btn"
-            disabled={verifying || !verifyInput.trim() || untamperedBackup !== null}
+            disabled={
+              verifying ||
+              !verifyInput.trim() ||
+              untamperedBackup !== null ||
+              activeSample?.id === 'expired' ||
+              (verifyErrorCode === 'EXPIRED' && untamperedBackup === null)
+            }
             onClick={handleTamperOneBit}
           >
-            <ShieldAlert size={13} /> {untamperedBackup ? 'Tampered (1 bit flipped)' : 'Test 1-bit tamper'}
+            <ShieldAlert size={13} />{' '}
+            {untamperedBackup
+              ? 'Tampered (1 bit flipped)'
+              : activeSample?.id === 'expired' || verifyErrorCode === 'EXPIRED'
+                ? 'Expired (caught before math)'
+                : 'Test 1-bit tamper'}
           </button>
           {untamperedBackup && (
             <button
@@ -2447,6 +2552,22 @@ export function Mode3HoldingsPanel({
                 <span style={{ flex: 1, fontSize: '13px' }}>
                   <span className="lv-strong">RPC unavailable ·</span> {verifyDetail}
                 </span>
+              </div>
+            ) : activeSample?.id === 'expired' && verifyErrorCode === 'EXPIRED' ? (
+              <div
+                className="lv-notice-bar"
+                role="status"
+                style={{ borderColor: 'rgba(180, 115, 0, 0.35)', background: 'rgba(245, 190, 50, 0.1)' }}
+              >
+                <ShieldCheck size={15} style={{ flexShrink: 0, color: '#8a5a00' }} />
+                <span style={{ flex: 1, fontSize: '13px' }}>
+                  <span className="lv-strong">Expected rejection caught ·</span> {verifyDetail}
+                </span>
+                {onOpenSandbox && (
+                  <button type="button" className="lv-mini-btn" onClick={onOpenSandbox}>
+                    Create a fresh 15-min proof →
+                  </button>
+                )}
               </div>
             ) : (
               <span

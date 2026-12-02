@@ -1158,6 +1158,8 @@ export function LiveWalletVault({
     origin: '',
   })
   const [showRelayConfig, setShowRelayConfig] = useState(false)
+  const [gatewayConfigError, setGatewayConfigError] = useState<string | null>(null)
+  const [gatewayInfoError, setGatewayInfoError] = useState<string | null>(null)
   const [useRelayer, setUseRelayer] = useState(true)
   const [economyMode, setEconomyMode] = useState(false)
 
@@ -1320,6 +1322,7 @@ export function LiveWalletVault({
   const activeMintRef = useRef<string>(WSOL_MINT)
   const pinnedRelayerRef = useRef<{ scope: string; pubkey: string } | null>(null)
   const relayInfoCacheRef = useRef<{ scope: string; fetchedAt: number; info: RelayInfoResponse } | null>(null)
+  const relayInfoErrorCacheRef = useRef<{ scope: string; fetchedAt: number; message: string } | null>(null)
   const relayInfoSeqRef = useRef<number>(0)
   const relayUrlRef = useRef<string>(relayUrl)
   const useRelayerRef = useRef<boolean>(useRelayer)
@@ -1382,20 +1385,51 @@ export function LiveWalletVault({
       const cached = relayInfoCacheRef.current
       if (cached && cached.scope === scope && Date.now() - cached.fetchedAt < 60_000) {
         if (isCurrentTarget()) {
+          setGatewayInfoError(null)
           setGatewayHoldingsPolicy(validateGatewayHoldingsPolicy(cached.info.policy?.holdingsGate, targetRelayUrl))
         }
         return cached.info
+      }
+      const cachedErr = relayInfoErrorCacheRef.current
+      if (cachedErr && cachedErr.scope === scope && Date.now() - cachedErr.fetchedAt < 15_000) {
+        if (isCurrentTarget()) {
+          setGatewayHoldingsPolicy(null)
+          setGatewayInfoError(cachedErr.message)
+        }
+        return null
       }
       try {
         const client = createRelayClient(targetRelayUrl)
         const info = await client.getInfo(targetCluster)
         if (!isCurrentTarget()) return null
         relayInfoCacheRef.current = { scope, fetchedAt: Date.now(), info }
+        relayInfoErrorCacheRef.current = null
+        setGatewayInfoError(null)
         setGatewayHoldingsPolicy(validateGatewayHoldingsPolicy(info.policy?.holdingsGate, targetRelayUrl))
         return info
-      } catch {
+      } catch (err) {
         if (isCurrentTarget()) {
           setGatewayHoldingsPolicy(null)
+          let host = targetRelayUrl
+          try {
+            host = new URL(targetRelayUrl).host
+          } catch {
+            // keep raw URL
+          }
+          let errMsg: string | null = null
+          if (err instanceof AudrenRelayError) {
+            if (err.code === 'CLUSTER_MISMATCH') {
+              errMsg = `Gateway ${host} does not serve ${targetCluster}. Switch cluster, pick a ${targetCluster} gateway, or reset to default.`
+            } else if (err.code === 'AUTH_REQUIRED' || err.status === 401) {
+              errMsg = `Gateway ${host} requires authentication (x-api-key or Bearer JWT). Open gateway settings to add credentials.`
+            } else if (err.status === 403 || err.status === 400) {
+              errMsg = `Gateway ${host} rejected /v1/info (${err.code || `HTTP ${err.status}`}). Check gateway URL or reset to default.`
+            }
+          }
+          if (errMsg) {
+            relayInfoErrorCacheRef.current = { scope, fetchedAt: Date.now(), message: errMsg }
+            setGatewayInfoError(errMsg)
+          }
         }
         return null
       }
@@ -2436,6 +2470,14 @@ export function LiveWalletVault({
     setShowSessionSecret(false)
     setRevealedSessionKeyBase58(null)
     setGatewayHoldingsPolicy(null)
+    setGatewayConfigError(null)
+    setGatewayInfoError(null)
+    relayInfoErrorCacheRef.current = null
+    setShowInvoiceComposer(false)
+    setInvoiceTokenKind('SOL')
+    setInvoiceCustomMint('')
+    setInvoiceAmountText('')
+    setInvoiceMemoText('')
     setManualNoteKey('')
     setComplianceNoteKey('')
     setBackupStatus(null)
@@ -2630,6 +2672,8 @@ export function LiveWalletVault({
       setSubaccountIndex(0)
       setKeys(derived)
       setUnlockSource(source)
+      setErrorMsg(null)
+      setStatusMsg(null)
       setLastReceipt(null)
       setEphemeralBackedUp(source !== 'local')
       setEphemeralSeedRevealed(false)
@@ -2747,6 +2791,8 @@ export function LiveWalletVault({
       setSubaccountIndex(0)
       setKeys(watchKeys)
       setUnlockSource('watch')
+      setErrorMsg(null)
+      setStatusMsg(null)
       setEphemeralBackedUp(true)
       setWatchFvkInput('')
       setTab('compliance')
@@ -9203,6 +9249,23 @@ export function LiveWalletVault({
       return err instanceof Error ? err.message : 'Enter a valid aud1… receiving address.'
     }
   }, [showDepositCustomRecipient, depositCustomRecipient])
+  const depositAmountError = useMemo(() => {
+    const raw = depositAmount.trim().replace(/,/g, '')
+    if (!raw) return null
+    if (raw.startsWith('-')) return 'Deposit amount must be greater than 0.'
+    if (raw === '0' || /^0+\.?0*$/.test(raw)) return 'Deposit amount must be greater than 0.'
+    const decimals =
+      depositSource === DEPOSIT_NATIVE_SOL
+        ? 9
+        : (pubTokens.find((t) => t.mint === depositSource)?.decimals ??
+          getTokenMeta(depositSource).decimals ??
+          9)
+    const parsed = parseUnits(raw, decimals)
+    if (parsed === null || parsed <= 0n) {
+      return `Enter a valid positive number (up to ${decimals} decimal places).`
+    }
+    return null
+  }, [depositAmount, depositSource, pubTokens, getTokenMeta])
 
   // StrictMode-safe: keep ONLY public Session B_i fields in memoized state and zeroize secretSeed immediately.
   const defiSession = useMemo(() => {
@@ -10689,7 +10752,7 @@ export function LiveWalletVault({
                           className="lv-input mono"
                           value={invoiceMemoText}
                           onChange={(e) => setInvoiceMemoText(e.target.value)}
-                          placeholder="Invoice / memo (e.g. INV-1042)"
+                          placeholder="Memo (e.g. INV-42)"
                           aria-label="Invoice payment memo"
                         />
                         <input
@@ -10700,8 +10763,8 @@ export function LiveWalletVault({
                           onChange={(e) => setInvoiceAmountText(e.target.value)}
                           placeholder={
                             invoiceTokenKind === 'custom'
-                              ? 'Optional base units'
-                              : `Optional ${invoiceTokenKind} amount`
+                              ? 'Base units (opt.)'
+                              : `Amount (optional)`
                           }
                           aria-label="Invoice requested amount"
                         />
@@ -10830,6 +10893,7 @@ export function LiveWalletVault({
                         setUseRelayer(e.target.checked)
                         if (!e.target.checked) {
                           setGatewayHoldingsPolicy(null)
+                          setGatewayInfoError(null)
                         }
                       }}
                     />
@@ -10846,12 +10910,42 @@ export function LiveWalletVault({
                         setGatewayHoldingsProofDraft(gatewayHoldingsProof)
                         setGatewayAuthDraftDirty(false)
                       }
+                      setGatewayConfigError(null)
                       setShowRelayConfig((v) => !v)
                     }}
                   >
                     {showRelayConfig ? 'Hide gateway settings' : 'Use your own gateway'}
                   </button>
                 </div>
+                {useRelayer && gatewayInfoError && (
+                  <div className="lv-notice-bar is-warn" role="alert" style={{ marginTop: '8px' }}>
+                    <AlertCircle size={14} style={{ flexShrink: 0 }} />
+                    <span style={{ flex: 1, fontSize: '12.5px' }}>{gatewayInfoError}</span>
+                    {customRelayUrl !== null && (
+                      <button
+                        type="button"
+                        className="lv-mini-btn"
+                        onClick={() => {
+                          relayInfoSeqRef.current += 1
+                          relayInfoCacheRef.current = null
+                          relayInfoErrorCacheRef.current = null
+                          pinnedRelayerRef.current = null
+                          setGatewayInfoError(null)
+                          setGatewayConfigError(null)
+                          setGatewayHoldingsPolicy(null)
+                          setCustomRelayByCluster((prev) => ({ ...prev, [cluster]: null }))
+                          setRelayDraft(activeDefaultRelay)
+                          clearGatewayAuthState()
+                          window.localStorage.removeItem(getRelayStorageKey(cluster))
+                          window.localStorage.removeItem(RELAY_STORAGE_KEY)
+                          setShowRelayConfig(false)
+                        }}
+                      >
+                        Reset default
+                      </button>
+                    )}
+                  </div>
+                )}
                 {useRelayer && (gatewayHoldingsProof || gatewayAuthMode !== 'none') && (
                   <div
                     style={{
@@ -10949,6 +11043,7 @@ export function LiveWalletVault({
                         const prevDraftOrigin = getUrlOriginSafe(relayDraft.trim())
                         const nextDraftOrigin = getUrlOriginSafe(nextUrl.trim())
                         setRelayDraft(nextUrl)
+                        setGatewayConfigError(null)
                         // Always wipe draft credentials whenever the draft URL's origin changes
                         // (even if the user previously edited the auth draft for another origin).
                         if (nextDraftOrigin !== prevDraftOrigin) {
@@ -11003,11 +11098,17 @@ export function LiveWalletVault({
                       onChange={(e) => {
                         setGatewayHoldingsProofDraft(e.target.value)
                         setGatewayAuthDraftDirty(true)
+                        setGatewayConfigError(null)
                       }}
-                      placeholder="Optional X-Audren-Holdings-Proof header (Mode 3 VIP / gated gateway)"
+                      placeholder="Mode 3 holdings proof (optional)"
                       aria-label="Gateway Mode 3 holdings proof header"
                       autoComplete="off"
                     />
+                    {gatewayConfigError && (
+                      <span className="lv-receipt-verdict is-forged" role="alert">
+                        {gatewayConfigError}
+                      </span>
+                    )}
                     <button
                       type="button"
                       className="lv-mini-btn"
@@ -11032,7 +11133,7 @@ export function LiveWalletVault({
                             try {
                               commitHoldingsProof = normalizeGatewayHoldingsProof(rawCommitHoldingsProof)
                             } catch {
-                              setErrorMsg(
+                              setGatewayConfigError(
                                 'Holdings proof must be a valid Audren Mode 3 compact proof header or JSON proof.',
                               )
                               return
@@ -11052,8 +11153,11 @@ export function LiveWalletVault({
                           lastQuotedMaxWithdrawRef.current = null
                           relayInfoSeqRef.current += 1
                           relayInfoCacheRef.current = null
+                          relayInfoErrorCacheRef.current = null
                           pinnedRelayerRef.current = null
                           setGatewayHoldingsPolicy(null)
+                          setGatewayInfoError(null)
+                          setGatewayConfigError(null)
                           setSendFeePreview(null)
                           setWithdrawFeePreview(null)
                           setMergeFeeApproval(null)
@@ -11110,10 +11214,11 @@ export function LiveWalletVault({
                           }
                           setPendingGatewayPrompt(null)
                           stripGatewayQueryParam()
+                          setGatewayConfigError(null)
                           setErrorMsg(null)
                           setShowRelayConfig(false)
                         } else {
-                          setErrorMsg(
+                          setGatewayConfigError(
                             'Gateway URL must be https://, http://localhost, or http://127.0.0.1 (no query or hash)',
                           )
                         }
@@ -11135,8 +11240,11 @@ export function LiveWalletVault({
                           lastQuotedMaxWithdrawRef.current = null
                           relayInfoSeqRef.current += 1
                           relayInfoCacheRef.current = null
+                          relayInfoErrorCacheRef.current = null
                           pinnedRelayerRef.current = null
                           setGatewayHoldingsPolicy(null)
+                          setGatewayInfoError(null)
+                          setGatewayConfigError(null)
                           setSendFeePreview(null)
                           setWithdrawFeePreview(null)
                           setMergeFeeApproval(null)
@@ -11352,6 +11460,17 @@ export function LiveWalletVault({
                       onChange={(e) => setDepositAmount(e.target.value)}
                       placeholder={depositSource === DEPOSIT_NATIVE_SOL ? 'e.g. 0.05 SOL' : 'Enter token amount'}
                     />
+                    {depositAmountError && (
+                      <span className="lv-receipt-verdict is-forged">{depositAmountError}</span>
+                    )}
+                    {cluster === 'devnet' && !connected && unspentNotes.length === 0 && onOpenSandbox && (
+                      <div style={{ marginTop: '6px', fontSize: '12.5px', color: 'var(--ink-secondary)' }}>
+                        Need free Devnet test SOL without connecting an extension wallet?{' '}
+                        <button type="button" className="lv-inline-link" onClick={onOpenSandbox}>
+                          Try the Free Devnet sandbox →
+                        </button>
+                      </div>
+                    )}
                   </div>
                   <div className="lv-field-block">
                     <div className="lv-receipt-head">
@@ -11424,6 +11543,7 @@ export function LiveWalletVault({
                     className="btn-primary lv-submit-btn"
                     disabled={
                       busy ||
+                      Boolean(depositAmountError) ||
                       Boolean(depositMemoCheck.error) ||
                       Boolean(depositCustomRecipientError) ||
                       (connected ? mainnetEphemeralGateActive || rootHistoryMigrationInProgress : discovered.length === 0)
@@ -11452,7 +11572,26 @@ export function LiveWalletVault({
                 </>
               )}
 
-              {(tab === 'send' || tab === 'swap' || tab === 'withdraw') && (
+              {(tab === 'send' || tab === 'swap' || tab === 'withdraw') && isWatchOnly && (
+                <div className="lv-notice-bar" role="status">
+                  <Eye size={15} style={{ flexShrink: 0, color: 'var(--vault)' }} />
+                  <span style={{ flex: 1, fontSize: '13px' }}>
+                    <span className="lv-strong">Watch-only vault (Mode 2 Full Viewing Key):</span>{' '}
+                    this key can inspect incoming/outgoing notes, balances, and encrypted payment
+                    memos, but holds zero spend authority. Lock the vault and unlock with your
+                    Solana wallet or recovery seed to spend.
+                  </span>
+                  <button
+                    type="button"
+                    className="lv-mini-btn"
+                    onClick={() => setTab('compliance')}
+                  >
+                    Open Proofs
+                  </button>
+                </div>
+              )}
+
+              {(tab === 'send' || tab === 'swap' || tab === 'withdraw') && !isWatchOnly && (
                 <>
                   <div className="lv-field-block">
                     <label className="lv-label">Shielded asset</label>
@@ -12201,7 +12340,26 @@ export function LiveWalletVault({
                 </>
               )}
 
-              {tab === 'defi' && (
+              {tab === 'defi' && isWatchOnly && (
+                <div className="lv-notice-bar" role="status">
+                  <Eye size={15} style={{ flexShrink: 0, color: 'var(--vault)' }} />
+                  <span style={{ flex: 1, fontSize: '13px' }}>
+                    <span className="lv-strong">Watch-only vault (Mode 2 Full Viewing Key):</span>{' '}
+                    this key can inspect incoming/outgoing notes, balances, and encrypted payment
+                    memos, but holds zero spend authority. Lock the vault and unlock with your
+                    Solana wallet or recovery seed to execute private DeFi.
+                  </span>
+                  <button
+                    type="button"
+                    className="lv-mini-btn"
+                    onClick={() => setTab('compliance')}
+                  >
+                    Open Proofs
+                  </button>
+                </div>
+              )}
+
+              {tab === 'defi' && !isWatchOnly && (
                 <div className={lensStyles.defiStack}>
                   {cluster !== 'mainnet' && (
                     <div className="lv-notice-bar is-warn">
@@ -13007,7 +13165,7 @@ export function LiveWalletVault({
                         className="lv-input mono"
                         value={restoreBirthdayInput}
                         onChange={(e) => setRestoreBirthdayInput(e.target.value)}
-                        placeholder="Restore birthday slot (optional)"
+                        placeholder="Birthday slot (optional)"
                       />
                       {!isWatchOnly && seedBytes && (
                         <button

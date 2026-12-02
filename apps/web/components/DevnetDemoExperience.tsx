@@ -225,6 +225,31 @@ export function DevnetDemoExperience() {
   const [strangerView, setStrangerView] = useState(false)
   const [selectedAmount, setSelectedAmount] = useState<bigint>(PRESET_AMOUNTS[0].lamports)
   const [sandboxMemoText, setSandboxMemoText] = useState<string>('INV-1042')
+  const sandboxMemoCheck = (() => {
+    const trimmed = sandboxMemoText.trim()
+    if (!trimmed) return { label: '0 / 14 B', error: null as string | null }
+    try {
+      encodePaymentId(trimmed)
+      if (/^0x[0-9a-fA-F]+$/i.test(trimmed)) {
+        const hexBytes = (trimmed.length - 2) / 2
+        return { label: `${hexBytes} / 14 B hex`, error: null as string | null }
+      }
+      const bytes = new TextEncoder().encode(trimmed).byteLength
+      return { label: `${bytes} / 14 B`, error: null as string | null }
+    } catch {
+      if (/^0x/i.test(trimmed)) {
+        return {
+          label: 'Invalid hex',
+          error: 'Hex memo must be 0x followed by an even number of hex chars (up to 28 hex chars = 14 bytes).',
+        }
+      }
+      const bytes = new TextEncoder().encode(trimmed).byteLength
+      return {
+        label: `${bytes} / 14 B`,
+        error: `Encrypted memo is ${bytes} bytes (max 14 bytes). Shorten it to 14 UTF-8 bytes or enter 0x hex.`,
+      }
+    }
+  })()
   const [sandboxNote, setSandboxNote] = useState<SandboxNote | null>(null)
   const [proofArtifact, setProofArtifact] = useState<SandboxProofArtifact | null>(null)
   const [receiptTampered, setReceiptTampered] = useState(false)
@@ -1412,9 +1437,20 @@ export function DevnetDemoExperience() {
                       ))}
                     </div>
                     <div style={{ marginTop: '0.65rem', display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                      <label className="lv-label" htmlFor="sandbox-memo-input">
-                        Optional encrypted payment memo / invoice ref (≤ 14 bytes · private on-chain)
-                      </label>
+                      <div className="lv-receipt-head">
+                        <label className="lv-label" htmlFor="sandbox-memo-input">
+                          Optional encrypted payment memo / invoice ref (≤ 14 bytes · private on-chain)
+                        </label>
+                        <span
+                          className="mono"
+                          style={{
+                            fontSize: '12px',
+                            color: sandboxMemoCheck.error ? '#9c2d19' : 'var(--ink-secondary)',
+                          }}
+                        >
+                          {sandboxMemoCheck.label}
+                        </span>
+                      </div>
                       <input
                         id="sandbox-memo-input"
                         type="text"
@@ -1423,6 +1459,9 @@ export function DevnetDemoExperience() {
                         onChange={(e) => setSandboxMemoText(e.target.value)}
                         placeholder="e.g. INV-1042 or Split dinner"
                       />
+                      {sandboxMemoCheck.error && (
+                        <span className="lv-receipt-verdict is-forged">{sandboxMemoCheck.error}</span>
+                      )}
                     </div>
                     <div className="lv-unlock-actions" style={{ marginTop: '0.75rem' }}>
                       {(!devnetPoolLoaded || (devnetRelayerAvailable && !devnetRootHistoryMigrating && !devnetFaucetEmpty)) && (
@@ -1432,6 +1471,7 @@ export function DevnetDemoExperience() {
                           disabled={
                             !devnetPoolLoaded ||
                             !keys ||
+                            Boolean(sandboxMemoCheck.error) ||
                             fundingDevnet ||
                             proving ||
                             verifyingReceipt ||
@@ -1457,6 +1497,7 @@ export function DevnetDemoExperience() {
                         className={`${!devnetPoolLoaded || (devnetRelayerAvailable && !devnetRootHistoryMigrating && !devnetFaucetEmpty) ? 'btn-secondary' : 'btn-primary'} lv-submit-btn`}
                         disabled={
                           !keys ||
+                          Boolean(sandboxMemoCheck.error) ||
                           fundingDevnet ||
                           proving ||
                           verifyingReceipt ||

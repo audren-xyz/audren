@@ -433,14 +433,14 @@ pre,
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  font-size: 13px;
+  gap: 4px;
+  font-size: 12px;
   line-height: 1.5;
   word-break: break-all;
 }
 
 .aud-seg {
-  padding: 3px 8px;
+  padding: 3px 6px;
   border-radius: 4px;
 }
 
@@ -1421,8 +1421,8 @@ pre,
     -webkit-overflow-scrolling: touch;
     scrollbar-width: none;
     align-items: center;
-    justify-content: flex-start;
-    gap: 11px;
+    justify-content: space-between;
+    gap: 8px;
     padding-top: 8px;
     padding-bottom: 8px;
   }
@@ -1436,7 +1436,7 @@ pre,
     align-items: center;
     gap: 2px;
     white-space: nowrap;
-    font-size: 11.5px;
+    font-size: 11px;
     font-weight: 400;
     color: var(--ink-secondary);
     flex-shrink: 0;
@@ -3023,7 +3023,13 @@ pre,
 .aud-addr-card[data-focus='prefix'] .aud-legend-item:not([data-part='prefix']),
 .aud-addr-card[data-focus='spend'] .aud-legend-item:not([data-part='spend']),
 .aud-addr-card[data-focus='view'] .aud-legend-item:not([data-part='view']) {
-  opacity: 0.45;
+  opacity: 0.88;
+}
+
+.aud-addr-card[data-focus='prefix'] .aud-legend-item[data-part='prefix'],
+.aud-addr-card[data-focus='spend'] .aud-legend-item[data-part='spend'],
+.aud-addr-card[data-focus='view'] .aud-legend-item[data-part='view'] {
+  background: rgba(22, 22, 20, 0.035);
 }
 
 .flow-node > span:first-child {

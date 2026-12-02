@@ -65,7 +65,7 @@ interface HoldingsScenario {
 const HOLDINGS_SCENARIOS: readonly HoldingsScenario[] = [
   {
     id: 'vip-sol',
-    chip: 'VIP access · ≥ 20 SOL',
+    chip: 'VIP · ≥ 20 SOL',
     useCase: 'Unlock token-gated communities, lower fees, or launchpad tiers',
     vaultTitle: 'Private inside your vault',
     vaultSummary: 'You hold 42.8 SOL, 18,400 USDC, and 120 JLP across your private balance.',
@@ -81,7 +81,7 @@ const HOLDINGS_SCENARIOS: readonly HoldingsScenario[] = [
   },
   {
     id: 'otc-usdc',
-    chip: 'OTC / Credit · ≥ 10,000 USDC',
+    chip: 'OTC · ≥ 10,000 USDC',
     useCase: 'Prove liquidity to an OTC desk, landlord, DAO, or counterparty',
     vaultTitle: 'Private inside your vault',
     vaultSummary: 'You hold 18,400 USDC privately without exposing your treasury or trading wallet.',
@@ -97,7 +97,7 @@ const HOLDINGS_SCENARIOS: readonly HoldingsScenario[] = [
   },
   {
     id: 'asset-only',
-    chip: 'Holder gate · Owns token (amount hidden)',
+    chip: 'Holder gate · Amount hidden',
     useCase: 'Prove you hold a specific Solana asset without revealing how much',
     vaultTitle: 'Private inside your vault',
     vaultSummary: 'You hold 120 JLP (or any SOL, USDC, or SPL token) in your private balance.',
@@ -113,7 +113,7 @@ const HOLDINGS_SCENARIOS: readonly HoldingsScenario[] = [
   },
   {
     id: 'portfolio',
-    chip: 'Portfolio · SOL + USDC bundle',
+    chip: 'Portfolio · SOL + USDC',
     useCase: 'Prove multi-asset net worth or collateral tiers in one bundle',
     vaultTitle: 'Private inside your vault',
     vaultSummary: 'You hold 42.8 SOL, 18,400 USDC, and 120 JLP privately across multiple assets.',
@@ -129,7 +129,7 @@ const HOLDINGS_SCENARIOS: readonly HoldingsScenario[] = [
   },
   {
     id: 'receipt',
-    chip: 'Single receipt · 1 payment',
+    chip: 'Receipt · 1 payment',
     useCase: 'Prove one specific transfer to a merchant, employer, or accountant',
     vaultTitle: 'Private inside your vault',
     vaultSummary: 'You paid 420 USDC with an encrypted invoice note out of a much larger private vault.',
