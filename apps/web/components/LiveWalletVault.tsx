@@ -3416,7 +3416,7 @@ export function LiveWalletVault({
       setSwapQuoteLoading(true)
       try {
         // Audren Gateway v1 decouples DEX routing from the fee-payer gateway: both relayed and
-        // direct swaps fetch the route via `/api/swap/quote` (Jupiter, DFlow, OKX, Titan, Bedrock,
+        // direct swaps fetch the route via `/api/swap/quote` (Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute,
         // or 'auto' best-price racing via AudrenSwapRouter), then relayed swaps price fees
         // natively against the selected Gateway (`GET /v1/fee-quote?op=exec_escrow`).
         const res = await fetch('/api/swap/quote', {

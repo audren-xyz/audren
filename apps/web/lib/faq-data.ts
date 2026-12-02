@@ -105,7 +105,7 @@ export const FAQS: readonly FaqItem[] = [
     category: 'swaps',
     catLabel: 'DeFi & tokens',
     q: 'Which DeFi apps work privately with Audren?',
-    a: 'You can swap tokens and earn yield directly from your private balance in one transaction on live Solana DeFi. The Web Vault and SDKs automatically race five top Solana DEX aggregators (Jupiter, DFlow, OKX, Titan, and Bedrock) to reach Raydium, Orca, Meteora, JitoSOL, and JLP, and include native 1-click Kamino Lending (USDC ⇄ cUSDC) and Kamino Prime USDC Yield Vault support on Mainnet. Under the hood, Audren’s permissionless ExecViaEscrow instruction works with any compatible SOL, SPL, or Token-2022 Solana program (including lossless partial-fill refunds and zero-output repayments), checks escrow integrity before and after the call, enforces your minimum output floor, and reshields the exact net proceeds straight back into your private vault.',
+    a: 'You can swap tokens and earn yield directly from your private balance in one transaction on live Solana DeFi. The Web Vault and SDKs automatically race six top Solana DEX aggregators (Jupiter, DFlow, OKX, Titan, Bedrock, and bloXroute) to reach Raydium, Orca, Meteora, JitoSOL, and JLP, and include native 1-click Kamino Lending (USDC ⇄ cUSDC) and Kamino Prime USDC Yield Vault support on Mainnet. Under the hood, Audren’s permissionless ExecViaEscrow instruction works with any compatible SOL, SPL, or Token-2022 Solana program (including lossless partial-fill refunds and zero-output repayments), checks escrow integrity before and after the call, enforces your minimum output floor, and reshields the exact net proceeds straight back into your private vault.',
   },
   {
     id: 'defi-sessions',

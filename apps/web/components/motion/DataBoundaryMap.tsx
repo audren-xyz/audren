@@ -57,7 +57,7 @@ const STEPS = [
     label: 'Requests',
     focus: 'infra',
     caption:
-      'To sync and quote swaps, your browser talks to the web host (forwarding ordinary Rendezvous HRW RPC reads and 5-aggregator swap routes using shared escrow PDAs) and optionally a Gateway. They see connection metadata, never your keys.',
+      'To sync and quote swaps, your browser talks to the web host (forwarding ordinary Rendezvous HRW RPC reads and 6-aggregator swap routes using shared escrow PDAs) and optionally a Gateway. They see connection metadata, never your keys.',
   },
   {
     label: 'Transactions',
