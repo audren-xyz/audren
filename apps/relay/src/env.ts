@@ -46,6 +46,9 @@ export interface Env {
   OKX_API_KEY?: string
   OKX_SECRET_KEY?: string
   OKX_PASSPHRASE?: string
+  BLOXROUTE_API_URL?: string
+  BLOXROUTE_AUTH_HEADER?: string
+  BLOXROUTE_API_KEY?: string
 
   // Optional internal admin bearer token for manual treasury refill
   RELAY_ADMIN_TOKEN?: string
@@ -121,7 +124,7 @@ export interface RelayPolicyConfig {
   corsOrigins: string[]
 }
 
-const VALID_AGGREGATORS: readonly AggregatorId[] = ['jupiter', 'bedrock', 'dflow', 'titan', 'okx']
+const VALID_AGGREGATORS: readonly AggregatorId[] = ['jupiter', 'bedrock', 'dflow', 'titan', 'okx', 'bloxroute']
 
 /**
  * Default zero-signer DeFi refresh/oracle crank programs permitted in `preInstructions`
@@ -148,6 +151,7 @@ export const DEFAULT_ALLOWED_PRE_IX_PROGRAMS: readonly string[] = [
  *   - Titan Meta-Aggregator (`T1TANpTeScyeqVzzgNViGDNrkQ6qHz9KrSBS4aNXvGT`)
  *   - OKX DEX Aggregation Router V2/V6 (`proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u`)
  *   - Bedrock / Order OS Router (`BrqCvvZwUaJY2fxkByyahaDuvdbmTXiAghQnfQsHvJoc`)
+ *   - bloXroute Solana Aggregator (`BLXJD1miMgFTjCNR9B9KRPnhXMQZQaANvC7EGRVeTphD`)
  *
  * Unlisted `ExecViaEscrow` routers are classified as untrusted CPI targets on `/v1/relay/submit`
  * (priority-fee cap `5_000` vs `50_000` lamports, pre-sim/in-flight revert-burn cooldown
@@ -161,6 +165,7 @@ export const DEFAULT_AUDITED_SWAP_ROUTER_PROGRAMS: readonly string[] = [
   'T1TANpTeScyeqVzzgNViGDNrkQ6qHz9KrSBS4aNXvGT',
   'proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u',
   'BrqCvvZwUaJY2fxkByyahaDuvdbmTXiAghQnfQsHvJoc',
+  'BLXJD1miMgFTjCNR9B9KRPnhXMQZQaANvC7EGRVeTphD',
 ]
 
 /**
@@ -286,7 +291,7 @@ export function loadPolicyConfig(env: Env): RelayPolicyConfig {
     ? rawDefault
     : 'jupiter'
 
-  const rawEnabled = (env.ENABLED_AGGREGATORS ?? 'jupiter,bedrock,dflow,titan,okx')
+  const rawEnabled = (env.ENABLED_AGGREGATORS ?? 'jupiter,bedrock,dflow,titan,okx,bloxroute')
     .split(',')
     .map((s) => s.trim().toLowerCase())
     .filter((s): s is AggregatorId => VALID_AGGREGATORS.includes(s as AggregatorId))

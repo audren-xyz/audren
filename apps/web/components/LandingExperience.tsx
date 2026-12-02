@@ -184,7 +184,7 @@ const POOL_CASES: readonly PoolCase[] = [
     stageMeta: 'Live Solana DeFi',
     title: 'Swap, lend, and earn yield from private balances in one transaction.',
     detail:
-      'Spend straight from your private balance into live Solana liquidity (DEX swaps across Jupiter, DFlow, OKX, Titan, and Bedrock, Kamino Lending from USDC to cUSDC, Kamino Yield Vaults, JitoSOL, or JLP) and shield the output right back in the same transaction. Your main wallet never signs the trade.',
+      'Spend straight from your private balance into live Solana liquidity (DEX swaps across Jupiter, DFlow, OKX, Titan, Bedrock, and bloXroute, Kamino Lending from USDC to cUSDC, Kamino Yield Vaults, JitoSOL, or JLP) and shield the output right back in the same transaction. Your main wallet never signs the trade.',
     steps: [
       {
         phase: 'Enter escrow',
@@ -916,7 +916,7 @@ export function LandingExperience() {
                 <h3>Token swaps</h3>
                 <p>
                   Swap SOL, USDC, and Solana tokens directly from your private balance through top
-                  Solana liquidity aggregators (Jupiter, DFlow, OKX, Titan, and Bedrock), with
+                  Solana liquidity aggregators (Jupiter, DFlow, OKX, Titan, Bedrock, and bloXroute), with
                   on-chain minimum-output protection and automatic reshielding.
                 </p>
                 <span className={styles.defiFlowTag}>

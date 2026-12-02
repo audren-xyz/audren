@@ -19,7 +19,7 @@ For maintainer, npm publishing, and WASM rebuild rules, see [`packages/sdk/AGENT
 - **Zero-Indexer Sync & Coin Selection:** `CompactWalletStore` (Rust ↔ TS JSON compatible, with `.notesByPaymentId(paymentId, { includeSpent?, mint? })` invoice reconciliation), Rendezvous HRW privacy-first ordinary Solana RPC scanner (`syncCompactStoreWithRpc`), `finalized`-first / `confirmed`-fallback `fetchGlobalRootHistory`, batched witness reconstruction (`reconstructWitnessesForNotes`), and unopinionated planners (`filterNotesByMint`, `selectInputNotes`, `planConsolidationPairs`, `planMultiNoteSpend`).
 - **Instructions, CU Budgets & Error Decoding:** All 9 instruction builders (`InitPool`..`UpdatePool`), protocol-neutral `ExecViaEscrow` (`Tag 6`), zero-crank `planAutoOpenPages` / `buildAutoOpenPageInstructions`, calibrated `CU_LIMIT_*` helpers, Token-2022 helpers (`parseToken2022TransferFeeConfig`, `parseToken2022TransferHook`, `inspectToken2022SelfPaySafety`, `inspectToken2022UnsafeSelfPay`), Solana Transaction v1 (`0x81`), and `decodeAudrenProgramError` (`6000..=6032`).
 - **Mode 3 Live ZK Proof of Holdings (`audren-balance-proof/v1`):** `prepareHoldingsProof`, `verifyHoldings`, `verifyPortfolioHoldings`, `verifyThresholdBalanceProofCrypto`, `deriveGatewayHoldingsChallenge`, `encodeBalanceProofHeader` / `decodeBalanceProofHeader`, `AudrenBalanceProofError`, and `generateBalanceProofChallenge` (pure-JS verification with zero WASM and zero 3.93 MB PK).
-- **Shielded DeFi & Optional Gateways:** Plug-and-play `AudrenSwapRouter` (Jupiter, DFlow, OKX, Titan, Bedrock + custom adapters) and `AudrenGatewayClient` / `AudrenRelayClient` (`audren-gateway/v1`, supporting `apiKey`, `bearerToken`, `holdingsProof`, and custom `headers`).
+- **Shielded DeFi & Optional Gateways:** Plug-and-play `AudrenSwapRouter` (Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute + custom adapters) and `AudrenGatewayClient` / `AudrenRelayClient` (`audren-gateway/v1`, supporting `apiKey`, `bearerToken`, `holdingsProof`, and custom `headers`).
 
 > **Safety defaults to know:**
 > - `syncCompactStoreWithRpc` caps per-call scanning at `MAX_SYNC_PAGES_PER_CALL = 4_096` and returns `{ pool, lanes, discoveredNotes, incomplete }` — loop until `incomplete === false` on large catch-ups.
@@ -105,7 +105,7 @@ const prover = await AudrenWasmProver.init();
 
 ## Plug-and-Play Multi-Aggregator Private Swaps (`AudrenSwapRouter`)
 
-`AudrenSwapRouter` abstracts Jupiter, DFlow, OKX (WebCrypto HMAC-SHA256), Titan, Bedrock, and custom adapters behind one uniform server-side API for `ExecViaEscrow` (`Tag 6`), handling quote-time `escrow` PDA binding, ATA vs. owner-wallet fee accounts, wrapper-instruction stripping, PDA-CPI venue filtering, fail-closed `AUDREN_AUDITED_SWAP_ROUTERS` validation, and `'auto'` best-price racing. Pass any subset of provider credentials via `SwapRouterEnvLike` (`JUPITER_API_KEY`, `DFLOW_API_KEY`, `OKX_API_KEY` + `OKX_SECRET_KEY` + `OKX_PASSPHRASE`, `TITAN_API_KEY` / `TITAN_API_URL`, `BEDROCK_API_URL` + `BEDROCK_API_KEY` or `BEDROCK_SIGNING_KEY`), inspect active providers with `router.listProviders()`, and keep `excludeDexes` omitted (defaults to `JUPITER_CPI_EXCLUDED_DEXES`; passing `excludeDexes: []` disables PDA-CPI venue filtering):
+`AudrenSwapRouter` abstracts Jupiter, DFlow, OKX (WebCrypto HMAC-SHA256), Titan, Bedrock, bloXroute (`BLXJD1miMgFTjCNR9B9KRPnhXMQZQaANvC7EGRVeTphD`), and custom adapters behind one uniform server-side API for `ExecViaEscrow` (`Tag 6`), handling quote-time `escrow` PDA binding, ATA vs. owner-wallet fee accounts, wrapper-instruction stripping, PDA-CPI venue filtering, Solana Transaction v1 `heapSize` propagation, fail-closed `AUDREN_AUDITED_SWAP_ROUTERS` validation, and `'auto'` best-price racing. Pass any subset of provider credentials via `SwapRouterEnvLike` (`JUPITER_API_KEY`, `DFLOW_API_KEY`, `OKX_API_KEY` + `OKX_SECRET_KEY` + `OKX_PASSPHRASE`, `TITAN_API_KEY` / `TITAN_API_URL`, `BEDROCK_API_URL` + `BEDROCK_API_KEY` or `BEDROCK_SIGNING_KEY`, `BLOXROUTE_API_URL` / `BLOXROUTE_AUTH_HEADER`), inspect active providers with `router.listProviders()`, and keep `excludeDexes` omitted (defaults to `JUPITER_CPI_EXCLUDED_DEXES` / `BLOXROUTE_CPI_EXCLUDED_DEXES`; passing `excludeDexes: []` disables PDA-CPI venue filtering):
 
 ```ts
 import { AudrenSwapRouter, WSOL_MINT } from '@audren-xyz/sdk';
@@ -114,6 +114,7 @@ import { AudrenSwapRouter, WSOL_MINT } from '@audren-xyz/sdk';
 const router = AudrenSwapRouter.fromEnv({
   JUPITER_API_KEY: process.env.JUPITER_API_KEY,
   DFLOW_API_KEY: process.env.DFLOW_API_KEY,
+  BLOXROUTE_API_URL: process.env.BLOXROUTE_API_URL, // e.g. https://api-dev.blox.ag or https://api.blox.ag + BLOXROUTE_AUTH_HEADER
   // Optional: OKX_API_KEY/OKX_SECRET_KEY/OKX_PASSPHRASE, TITAN_API_KEY, BEDROCK_API_URL/...
 });
 console.log(router.listProviders());
@@ -121,14 +122,14 @@ console.log(router.listProviders());
 const plan = await router.planPrivateSwap({
   poolId: 0,
   shardId: 0,
-  provider: 'auto', // or 'jupiter' | 'dflow' | 'okx' | 'titan' | 'bedrock'
+  provider: 'auto', // or 'jupiter' | 'dflow' | 'okx' | 'titan' | 'bedrock' | 'bloxroute'
   inputMint: WSOL_MINT,
   outputMint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
   amount: '10000000',
   slippageBps: 50,
 });
 // Ready for buildExecViaEscrowInstruction():
-// plan.provider, plan.quote.outAmount, plan.instructions.swapInstruction, plan.prepared.accounts
+// plan.provider, plan.quote.outAmount, plan.instructions.swapInstruction, plan.instructions.heapSize, plan.prepared.accounts
 ```
 
 Gateways are strictly optional: submit your proven instruction directly via your own Solana wallet or a funded one-time burner wallet (funded from an external SOL source or a one-time `WITHDRAW_FLAG_UNWRAP_WSOL` withdrawal paid by an already-funded wallet or Gateway), or pass it to any [`audren-gateway/v1`](https://github.com/audren-xyz/gateway) operator ([configure & deploy at audren.xyz/gateways](https://audren.xyz/gateways/)) via `AudrenGatewayClient`.

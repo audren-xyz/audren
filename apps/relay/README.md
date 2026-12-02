@@ -45,7 +45,7 @@ src/policy/guard-do.ts        SQLite Durable Object (`RelayGuard`, 8 tables: eph
 src/solana/codec.ts           Base58, ATA builder, Solana Transaction v1 (`0x81`) serializer
 src/solana/audren.ts          Audren v1.5.1 PoolState / LaneTreeState / GlobalRootHistory / Page decoders, canonical ATA & mint safety checks, rollover/lookahead helpers (via `@audren-xyz/sdk`)
 src/solana/rpc.ts             Solana JSON-RPC client (`fetchMintMetasWithData`, `fetchLiveRentSchedule`, Token-2022 fee deduction, `simulateV1Transaction`)
-src/aggregators/              Pluggable DEX adapters: `jupiter.ts`, `bedrock.ts`, `dflow.ts`, `titan.ts`, `okx.ts`, `registry.ts`
+src/aggregators/              Pluggable DEX adapters: `jupiter.ts`, `bedrock.ts`, `dflow.ts`, `titan.ts`, `okx.ts`, `bloxroute.ts`, `registry.ts`
 src/cron/refill.ts            Treasury SOL auto-refill from collected fee tokens (run alongside `reconcilePendingBroadcasts` on `*/2 * * * *`)
 scripts/bootstrap-relayer.ts  Idempotent keypair creation, funding & common ATA pre-opening
 scripts/e2e-relay.ts          Live empirical E2E suite (health, info, multi-aggregator quotes, firewall rejections)
@@ -62,16 +62,17 @@ wrangler.jsonc                Self-hostable open-source Cloudflare Worker config
 | `GET` | `/v1/aggregators` | Configured DEX aggregators and per-adapter capabilities |
 | `GET` | `/v1/stats` | Admin-gated (`RELAY_ADMIN_TOKEN` Bearer or `x-admin-token`; `404` when unset) daily aggregate relay counts and remaining sponsor budget (zero PII) |
 | `GET` | `/v1/fee-quote` | Dynamic `relayer_fee` quote (default `omitNf1=false` across all ops, random `shardId` for `exec_escrow`): flat per-mint shielded `cm2` fee for `transfer` (`amount` omitted/ignored) and self-paying quotes for `withdraw` (`WITHDRAW_FLAG_UNWRAP_WSOL`) & `ExecViaEscrow` (`EXEC_FLAG_FEE_ON_OUTPUT`) |
-| `GET` / `POST` | `/v1/swap/quote` | Multi-aggregator swap quote (`jupiter`, `bedrock`, `dflow`, `titan`, `okx`, or `auto` parallel race; defaults `onlyDirectRoutes=true`, `includeFee=false`, random `shardId`) with Token-2022 `TransferFeeConfig` net input deduction + dynamic `SwapFeePlan` |
+| `GET` / `POST` | `/v1/swap/quote` | Multi-aggregator swap quote (`jupiter`, `bedrock`, `dflow`, `titan`, `okx`, `bloxroute`, or `auto` parallel race; defaults `onlyDirectRoutes=true`, `includeFee=false`, random `shardId`) with Token-2022 `TransferFeeConfig` net input deduction + dynamic `SwapFeePlan` |
 | `POST` | `/v1/swap/instructions` | Normalized `swapInstruction`, `missingAtas`, `lookupTables`, tight `computeUnitLimit`, and fee-account wiring for `ExecViaEscrow` |
 | `POST` | `/v1/relay/submit` | Firewall (single Tag 5 / 1..=4 private Tag 5 batch / Tag 6 + allowlisted zero-signer `preInstructions`, `<= 32 KiB` body) -> inline exact & `>= 90%` lookahead `OpenPage` prepending -> tight CU compilation -> `simulateV1Transaction` -> atomic `RelayGuard` reserve -> Solana Transaction v1 (`0x81`, `<= 4,096 B`) sign, send & confirm (`200` confirmed, `202` `sent_unconfirmed`, `422` `TRANSACTION_REVERTED`) |
 | `POST` | `/v1/admin/refill` | Admin-gated (`RELAY_ADMIN_TOKEN` Bearer or `x-admin-token`; `404` when unset) manual pending-broadcast reconciliation (`reconcilePendingBroadcasts`) + locked treasury auto-refill (`runLockedAutoRefill`) trigger |
 
 ## Pluggable aggregators & on-chain fee rails
 
-- **Multi-aggregator routing & Jupiter Price v3 oracle:** Select `provider` per request or pass `auto` to race all configured adapters in parallel (`findExcludedCpiVenue` enforces the 8 CPI-excluded venues across all 5 adapters). Exact credentials differ per adapter:
+- **Multi-aggregator routing & Jupiter Price v3 oracle:** Select `provider` per request or pass `auto` to race all configured adapters in parallel (`findExcludedCpiVenue` enforces CPI-excluded venues across all 6 adapters). Exact credentials differ per adapter:
   - `jupiter` / `dflow`: `*_API_KEY` or `*_API_URL` (`JUPITER_API_KEY` or `JUPITER_API_URL` also powers Jupiter Price API v3 `/price/v3` for non-WSOL USD fee pricing and treasury refill — without either, only WSOL self-prices 1:1 with SOL).
   - `bedrock` / `titan`: `*_API_URL` is **required** (`BEDROCK_SIGNING_KEY` / `ORDER_OS_SIGNING_KEY` for Order OS EdDSA JWT auth or `*_API_KEY` optional; Bedrock router `BrqCvvZwUaJY2fxkByyahaDuvdbmTXiAghQnfQsHvJoc` is included in `DEFAULT_AUDITED_SWAP_ROUTER_PROGRAMS`).
+  - `bloxroute`: `BLOXROUTE_API_URL` (e.g. keyless `https://api-dev.blox.ag`) or production `BLOXROUTE_AUTH_HEADER` / `BLOXROUTE_API_KEY` (defaults to `https://api.blox.ag` with raw `Authorization` header, no `Bearer` prefix; router `BLXJD1miMgFTjCNR9B9KRPnhXMQZQaANvC7EGRVeTphD` is in `DEFAULT_AUDITED_SWAP_ROUTER_PROGRAMS`, with `platformFeeBps`/`platformFeeAccount` and Transaction v1 `heapSize` passthrough).
   - `okx`: **all three** of `OKX_API_KEY`, `OKX_SECRET_KEY`, and `OKX_PASSPHRASE` are required (`OKX_API_URL` optional).
 - **Shielded `cm2` rail — Private transfer & merge batch fee (`Tag 5`, `ASSET_MODE_PRIVATE`):** When `MAINNET_RELAYER_FVK_JSON` / `DEVNET_RELAYER_FVK_JSON` is configured, the hot Worker decrypts `106 B` output memo `cm2` (across single or 1..=4 batched `2 -> 1` merge instructions) using its read-only `FullViewingKey` (zero spend key on the Worker) and verifies `cm2 == Poseidon5(owner, asset_id, fee_amount, blinding)` before relaying.
 - **Public withdraw rail — SPL / Token-2022 & atomic WSOL unwrap (`Tag 5`, `ASSET_MODE_PUBLIC`):** Reimburses the relayer via `relayer_fee` (quoted by `/v1/fee-quote`, covering 100% of live Solana transaction fees, priority fees, rent, and any ATA creation) or atomic `WITHDRAW_FLAG_UNWRAP_WSOL` when funding a 0-SOL wallet or DeFi session keypair. Full exits (`outputMask === 0`, non-Token-2022) lock `GlobalRootHistory` read-only (`165,000` CU budget; Token-2022/Hook withdraws use `295,000` CU).
@@ -86,7 +87,7 @@ See [`../../docs/DEPLOY_YOUR_OWN_RELAY.md`](../../docs/DEPLOY_YOUR_OWN_RELAY.md)
 - Required (Mainnet): `MAINNET_RPC_URL`, `MAINNET_RELAYER_SECRET_B64` (32-byte or 64-byte base64 Ed25519 key).
 - Optional (Devnet): `DEVNET_RPC_URL`, `DEVNET_RELAYER_SECRET_B64`.
 - Optional multi-payer pool & shielded `cm2` read-only FVK: `MAINNET_RELAYER_SECRETS_JSON` / `DEVNET_RELAYER_SECRETS_JSON` (overrides `*_SECRET_B64`), `MAINNET_RELAYER_FVK_JSON`, `DEVNET_RELAYER_FVK_JSON`.
-- DEX aggregators & price oracle: `JUPITER_API_KEY` (+ optional `JUPITER_API_URL`), `DFLOW_API_KEY` / `DFLOW_API_URL`, `BEDROCK_API_URL` (+ optional `BEDROCK_SIGNING_KEY` / `ORDER_OS_SIGNING_KEY` or `BEDROCK_API_KEY`), `TITAN_API_URL` (+ optional `TITAN_API_KEY`), `OKX_API_KEY` + `OKX_SECRET_KEY` + `OKX_PASSPHRASE` (+ optional `OKX_API_URL`).
+- DEX aggregators & price oracle: `JUPITER_API_KEY` (+ optional `JUPITER_API_URL`), `DFLOW_API_KEY` / `DFLOW_API_URL`, `BEDROCK_API_URL` (+ optional `BEDROCK_SIGNING_KEY` / `ORDER_OS_SIGNING_KEY` or `BEDROCK_API_KEY`), `TITAN_API_URL` (+ optional `TITAN_API_KEY`), `OKX_API_KEY` + `OKX_SECRET_KEY` + `OKX_PASSPHRASE` (+ optional `OKX_API_URL`), `BLOXROUTE_API_URL` / `BLOXROUTE_AUTH_HEADER` (or `BLOXROUTE_API_KEY`).
 - Optional admin token: `RELAY_ADMIN_TOKEN`.
 - Optional policy vars (`wrangler.jsonc` or gitignored `wrangler.prod.jsonc`): `SELF_PAY_FEE_MINTS`, `AUDITED_SWAP_ROUTER_PROGRAMS`, `ALLOWED_PRE_IX_PROGRAMS`, `ALLOWED_PRE_IX_RULES_JSON`, `MAX_DAILY_REVERT_BURN_SOL_MAINNET`, `MAX_DAILY_REVERT_BURN_SOL_DEVNET`, `CORS_ORIGINS`, `REFILL_MIN_SOL`, `REFILL_MIN_TOKEN_USD`.
 

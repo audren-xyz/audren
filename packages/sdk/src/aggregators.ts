@@ -18,11 +18,12 @@ import {
 /**
  * Plug-and-Play Multi-Aggregator Swap Router for Audren `ExecViaEscrow` (`Tag 6`).
  *
- * Abstracts away provider-specific authentication (API keys, Bearer tokens, OKX WebCrypto
- * HMAC-SHA256 signing), endpoint paths, quote-time vs. instruction-time `escrow` PDA binding,
- * fee account styles (ATA vs. owner wallet), wrapper-instruction stripping, PDA-CPI excluded
- * venue filtering, calibrated Compute Unit budgets, and `'auto'` parallel best-price racing
- * across Jupiter, DFlow, OKX, Titan, Bedrock, and custom operator adapters.
+ * Abstracts away provider-specific authentication (API keys, Bearer tokens, bloXroute auth headers,
+ * OKX WebCrypto HMAC-SHA256 signing, Bedrock EdDSA JWTs), endpoint paths, quote-time vs.
+ * instruction-time `escrow` PDA binding, fee account styles (ATA vs. owner wallet),
+ * wrapper-instruction stripping, PDA-CPI excluded venue filtering, calibrated Compute Unit
+ * budgets, and `'auto'` parallel best-price racing across Jupiter, DFlow, OKX, Titan, Bedrock,
+ * bloXroute, and custom operator adapters.
  *
  * Zero runtime dependencies; uses `redirect: 'manual'` everywhere for full Cloudflare Workers
  * (`workerd`), Node.js 22+, Bun, Deno, and browser compatibility.
@@ -54,11 +55,11 @@ const WRAPPER_PROGRAMS = new Set<string>([
 export interface SwapAggregatorCapabilities {
   supportsPlatformFeeBps: boolean;
   supportsSwapInstructions: boolean;
-  /** True when the provider binds `escrowPubkey` at quote time (Titan, OKX). */
+  /** True when the provider binds `escrowPubkey` at quote time (Titan, OKX, bloXroute). */
   quoteRequiresUserPubkey: boolean;
   /** Fee side charged by this aggregator in ExactIn mode. */
   feeSide: 'output' | 'input' | 'either';
-  /** Whether `feeAccount` expects the token ATA (Jupiter/DFlow/Titan) or owner wallet (OKX/Bedrock). */
+  /** Whether `feeAccount` expects the token ATA (Jupiter/DFlow/Titan/bloXroute) or owner wallet (OKX/Bedrock). */
   feeAccountStyle: 'ata' | 'owner_wallet';
 }
 
@@ -104,6 +105,8 @@ export interface NormalizedSwapInstructions {
   swapInstruction: RouterSwapInstruction;
   addressLookupTableAddresses: string[];
   computeUnitLimit: number;
+  /** Optional Solana Transaction v1 heap size in bytes (`32_768..=262_144`, multiple of `1024`), e.g. for bloXroute split routes. */
+  heapSize?: number;
   feeAccount: string | null;
   /**
    * Canonical `escrow`-owned intermediate-hop token accounts referenced as writable inside
@@ -166,6 +169,7 @@ function collectCandidateIntermediateMints(
     if (rec.route) walk(rec.route, depth + 1);
     if (rec.routerResult) walk(rec.routerResult, depth + 1);
     if (rec.steps) walk(rec.steps, depth + 1);
+    if (rec.routeSteps) walk(rec.routeSteps, depth + 1);
     if (rec.legs) walk(rec.legs, depth + 1);
     if (rec.dexRouterList) walk(rec.dexRouterList, depth + 1);
     if (rec.subRouterList) walk(rec.subRouterList, depth + 1);
@@ -415,12 +419,44 @@ export interface BedrockAdapterConfig {
   fetchImpl?: typeof fetch;
 }
 
+export interface BloxrouteAdapterConfig {
+  /**
+   * bloXroute Solana Aggregator API base URL.
+   * Defaults to `https://api.blox.ag` when `authHeader`/`apiKey` is provided,
+   * or `https://api-dev.blox.ag` when `usePublicTestingEndpoint: true`.
+   */
+  apiUrl?: string;
+  /**
+   * bloXroute `Authorization` header token (sent verbatim with NO `Bearer` prefix).
+   */
+  authHeader?: string;
+  /** Alias for `authHeader` (also sent verbatim as `Authorization: <key>`). */
+  apiKey?: string;
+  /**
+   * Explicitly opt into bloXroute's keyless public testing endpoint (`https://api-dev.blox.ag`)
+   * when neither `apiUrl` nor `authHeader` is configured.
+   */
+  usePublicTestingEndpoint?: boolean;
+  /** Fee side for `platformFeeBps`: `'outputMint'` (default) or `'inputMint'`. */
+  platformFeeMode?: 'outputMint' | 'inputMint';
+  /** Optional positive slippage capture share in bps (`0..=10000`). */
+  positiveSlippageBps?: number;
+  /** Optional positive slippage capture cap in bps (`0..=10000`). */
+  positiveSlippageCapBps?: number;
+  /** Optional token account receiving positive slippage proceeds (defaults to `feeAccountAta`). */
+  positiveSlippageAccount?: string;
+  /** Exclude venues incompatible with Jito bundles (`forJitoBundle=true`). */
+  forJitoBundle?: boolean;
+  fetchImpl?: typeof fetch;
+}
+
 export interface AudrenSwapRouterConfig {
   jupiter?: JupiterAdapterConfig;
   dflow?: DFlowAdapterConfig;
   okx?: OkxAdapterConfig;
   titan?: TitanAdapterConfig;
   bedrock?: BedrockAdapterConfig;
+  bloxroute?: BloxrouteAdapterConfig;
   customAdapters?: readonly SwapAggregatorAdapter[];
   /** Restrict active adapters to this allowlist (defaults to all registered adapters). */
   enabledProviders?: readonly string[];
@@ -2376,6 +2412,526 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
 }
 
 // ---------------------------------------------------------------------------
+// 6. bloXroute Solana Aggregator Adapter
+// ---------------------------------------------------------------------------
+
+/** Canonical bloXroute Solana Aggregator router program ID on Solana Mainnet. */
+export const BLOXROUTE_ROUTER_PROGRAM_ID = 'BLXJD1miMgFTjCNR9B9KRPnhXMQZQaANvC7EGRVeTphD';
+/** bloXroute production API base URL (requires `Authorization: <AUTH_HEADER>`, no `Bearer` prefix). */
+export const BLOXROUTE_PRODUCTION_API_URL = 'https://api.blox.ag';
+/** bloXroute keyless public testing API base URL (live Mainnet routing, no auth header required). */
+export const BLOXROUTE_PUBLIC_TESTING_API_URL = 'https://api-dev.blox.ag';
+
+/**
+ * Valid DEX names accepted by bloXroute's `excludeDexes` parameter (`/v1/dexes`).
+ * bloXroute rejects unknown DEX names with HTTP 400 `INVALID_PARAMETER`.
+ */
+export const BLOXROUTE_SUPPORTED_DEXES: readonly string[] = [
+  'RaydiumCpmm',
+  'RaydiumAmm',
+  'RaydiumClmm',
+  'RaydiumLaunchpad',
+  'MeteoraDamm',
+  'MeteoraDbc',
+  'MeteoraDlmm',
+  'PumpAmm',
+  'PumpBonding',
+  'SolFiV2',
+  'OrcaWhirlpool',
+  'PancakeClmm',
+  'Manifest',
+  'BisonFi',
+  'GoonFi',
+  'TesseraV',
+  'SanctumInfinity',
+  'SanctumRouter',
+  'MemeFun',
+  'Scorch',
+  'ByrealClmm',
+  'Kipseli',
+];
+
+/**
+ * bloXroute DEX venues that introspect `Sysvar1nstructions1111111111111111111111111` or reject
+ * PDA CPI callers under `ExecViaEscrow` (`Tag 6`), excluded by default.
+ */
+export const BLOXROUTE_CPI_EXCLUDED_DEXES: readonly string[] = [
+  'Kipseli',
+  'BisonFi',
+  'GoonFi',
+  'SolFiV2',
+  'Scorch',
+  'TesseraV',
+];
+
+const BLOXROUTE_DEX_BY_NORM = new Map<string, string>(
+  BLOXROUTE_SUPPORTED_DEXES.map((name) => [normalizeVenueName(name), name]),
+);
+
+const MIN_SOLANA_HEAP_SIZE = 32_768;
+const MAX_SOLANA_HEAP_SIZE = 262_144;
+
+function normalizeAggregatorHeapSize(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return undefined;
+  const n = Math.trunc(raw);
+  if (n <= MIN_SOLANA_HEAP_SIZE) return undefined;
+  if (n > MAX_SOLANA_HEAP_SIZE) return MAX_SOLANA_HEAP_SIZE;
+  return Math.ceil(n / 1_024) * 1_024;
+}
+
+/**
+ * Filter caller-supplied `excludeDexes` strictly against bloXroute's `/v1/dexes` registry
+ * so cross-aggregator lists (such as `JUPITER_CPI_EXCLUDED_DEXES`) never trigger HTTP 400.
+ */
+export function normalizeBloxrouteExcludeDexes(excludeDexes?: readonly string[]): string[] {
+  if (excludeDexes === undefined || excludeDexes === JUPITER_CPI_EXCLUDED_DEXES) {
+    return [...BLOXROUTE_CPI_EXCLUDED_DEXES];
+  }
+  if (excludeDexes.length === 0) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of excludeDexes) {
+    if (typeof raw !== 'string') continue;
+    const canonical = BLOXROUTE_DEX_BY_NORM.get(normalizeVenueName(raw));
+    if (canonical && !seen.has(canonical)) {
+      seen.add(canonical);
+      out.push(canonical);
+    }
+  }
+  return out;
+}
+
+/**
+ * bloXroute returns u64 token amounts as raw JSON integers that can exceed JS `Number.MAX_SAFE_INTEGER`
+ * (`2^53 - 1`, e.g. high-supply memecoins). Quote integer literals on known amount keys before `JSON.parse`
+ * to preserve exact 64-bit precision.
+ */
+function parseBloxrouteJsonPreserveU64(rawText: string): unknown {
+  const quoted = rawText.replace(
+    /("(?:inputAmount|outputAmount|outputAmountMin|amount)"\s*:\s*)(\d+)(?=[,\s}\]])/g,
+    '$1"$2"',
+  );
+  return JSON.parse(quoted);
+}
+
+interface BloxrouteRouteStepJson {
+  platform?: string;
+  platformId?: string;
+  inputMint?: string;
+  inputAmount?: string | number;
+  outputMint?: string;
+  outputAmount?: string | number;
+  percent?: number;
+}
+
+interface BloxroutePlatformFeeJson {
+  amount?: string | number;
+  bps?: number;
+  mint?: string;
+  mode?: string;
+}
+
+interface BloxrouteTransactionConfigJson {
+  computeUnitLimit?: number;
+  loadedAccountsDataSizeLimit?: number;
+  heapSize?: number;
+  priorityFee?: number;
+}
+
+interface BloxrouteSwapInstructionsResponseJson extends Record<string, unknown> {
+  inputMint?: string;
+  inputAmount?: string | number;
+  outputMint?: string;
+  outputAmount?: string | number;
+  outputAmountMin?: string | number;
+  priceImpact?: number | string | null;
+  effectivePriceImpact?: number | string | null;
+  platformFee?: BloxroutePlatformFeeJson | null;
+  routeSteps?: BloxrouteRouteStepJson[];
+  transactionConfig?: BloxrouteTransactionConfigJson | null;
+  setupInstructions?: unknown[];
+  swapInstruction?: unknown;
+}
+
+function assertOnlyEscrowSigns(
+  swapIx: RouterSwapInstruction,
+  escrowPubkey: string,
+  providerLabel: string,
+): void {
+  const unexpectedSigner = swapIx.accounts.find((a) => a.isSigner && a.pubkey !== escrowPubkey);
+  if (unexpectedSigner) {
+    throw new Error(
+      `${providerLabel} swapInstruction requires non-escrow signer ${unexpectedSigner.pubkey}`,
+    );
+  }
+}
+
+export function createBloxrouteSwapAdapter(config: BloxrouteAdapterConfig = {}): SwapAggregatorAdapter {
+  const fetchImpl = config.fetchImpl ?? defaultFetchImpl;
+  const authHeader = config.authHeader?.trim() || config.apiKey?.trim() || '';
+  const rawUrl = config.apiUrl?.trim() ?? '';
+  const usePublicTesting = config.usePublicTestingEndpoint === true;
+  const platformFeeMode: 'outputMint' | 'inputMint' =
+    config.platformFeeMode === 'inputMint' ? 'inputMint' : 'outputMint';
+
+  const resolveBase = (): string =>
+    validateAggregatorBaseUrl(
+      rawUrl || (authHeader ? BLOXROUTE_PRODUCTION_API_URL : BLOXROUTE_PUBLIC_TESTING_API_URL),
+      'bloXroute',
+    );
+
+  return {
+    id: 'bloxroute',
+    name: 'bloXroute Solana Aggregator',
+    capabilities: {
+      supportsPlatformFeeBps: true,
+      supportsSwapInstructions: true,
+      quoteRequiresUserPubkey: true,
+      feeSide: platformFeeMode === 'inputMint' ? 'input' : 'output',
+      feeAccountStyle: 'ata',
+    },
+
+    isConfigured(): boolean {
+      return Boolean(rawUrl || authHeader || usePublicTesting);
+    },
+
+    async quote(req: SwapAdapterQuoteRequest): Promise<NormalizedSwapQuote> {
+      validateQuoteParams(req);
+      if (!this.isConfigured()) {
+        throw new Error(
+          'bloXroute adapter not configured (set authHeader/apiKey, apiUrl, or usePublicTestingEndpoint: true)',
+        );
+      }
+      if (!req.escrowPubkey) {
+        throw new Error('bloXroute requires escrowPubkey at quote time');
+      }
+      if (
+        config.positiveSlippageBps !== undefined &&
+        (!Number.isInteger(config.positiveSlippageBps) ||
+          config.positiveSlippageBps < 0 ||
+          config.positiveSlippageBps > 10_000)
+      ) {
+        throw new RangeError('bloXroute positiveSlippageBps must be an integer between 0 and 10000');
+      }
+      if (
+        config.positiveSlippageCapBps !== undefined &&
+        (!Number.isInteger(config.positiveSlippageCapBps) ||
+          config.positiveSlippageCapBps < 0 ||
+          config.positiveSlippageCapBps > 10_000)
+      ) {
+        throw new RangeError('bloXroute positiveSlippageCapBps must be an integer between 0 and 10000');
+      }
+
+      const base = resolveBase();
+      const t0 = Date.now();
+      const escrowPubkey = req.escrowPubkey;
+      const rawMaxAccounts =
+        typeof req.maxAccounts === 'number' && Number.isFinite(req.maxAccounts)
+          ? Math.trunc(req.maxAccounts)
+          : 32;
+      const clampedMaxAccounts = Math.min(Math.max(rawMaxAccounts, 16), 36);
+      const initialMaxAccounts = req.onlyDirectRoutes
+        ? Math.min(clampedMaxAccounts, 24)
+        : clampedMaxAccounts;
+      const excludeDexes = normalizeBloxrouteExcludeDexes(req.excludeDexes);
+
+      const feeApplied = Boolean(req.platformFeeBps && req.platformFeeBps > 0 && req.feeAccountAta);
+      const posSlipAccount = config.positiveSlippageAccount?.trim() || req.feeAccountAta || '';
+      const posSlipApplied = Boolean(
+        config.positiveSlippageBps && config.positiveSlippageBps > 0 && posSlipAccount,
+      );
+
+      const fetchCandidate = async (
+        accountsLimit: number,
+      ): Promise<{
+        decoded: BloxrouteSwapInstructionsResponseJson;
+        inBi: bigint;
+        outBi: bigint;
+        minOutBi: bigint;
+        setupInstructions: RouterSwapInstruction[];
+        swapIx: RouterSwapInstruction;
+      }> => {
+        const qs = new URLSearchParams({
+          inputMint: req.inputMint,
+          outputMint: req.outputMint,
+          amount: req.amount,
+          payer: escrowPubkey,
+          slippageBps: String(req.slippageBps),
+          wrapUnwrapSol: 'false',
+          maxAccounts: String(accountsLimit),
+          ...(excludeDexes.length > 0 ? { excludeDexes: excludeDexes.join(',') } : {}),
+          ...(config.forJitoBundle === true ? { forJitoBundle: 'true' } : {}),
+          ...(feeApplied
+            ? {
+                platformFeeBps: String(req.platformFeeBps!),
+                platformFeeMode,
+                platformFeeAccount: req.feeAccountAta!,
+              }
+            : {}),
+          ...(posSlipApplied
+            ? {
+                positiveSlippageBps: String(config.positiveSlippageBps!),
+                positiveSlippageAccount: posSlipAccount,
+                ...(config.positiveSlippageCapBps !== undefined
+                  ? { positiveSlippageCapBps: String(config.positiveSlippageCapBps) }
+                  : {}),
+              }
+            : {}),
+        });
+
+        const res = await safeAggregatorFetch(
+          fetchImpl,
+          `${base}/v1/swap-instructions?${qs.toString()}`,
+          {
+            headers: {
+              accept: 'application/json',
+              // bloXroute requires the raw Authorization token with NO "Bearer " prefix.
+              ...(authHeader ? { authorization: authHeader } : {}),
+            },
+            signal: buildFetchSignal(req.signal, req.timeoutMs ?? 10_000),
+          },
+          'bloXroute',
+        );
+        if (!res.ok) {
+          throw new Error(await formatSwapHttpError('bloXroute', 'swap-instructions', res));
+        }
+        const rawText = await res.text();
+        let decodedRaw: unknown;
+        try {
+          decodedRaw = parseBloxrouteJsonPreserveU64(rawText);
+        } catch {
+          throw new Error('bloXroute returned invalid JSON');
+        }
+        if (!isPlainObject(decodedRaw)) {
+          throw new Error('bloXroute returned non-object swap-instructions JSON');
+        }
+        const decoded = decodedRaw as BloxrouteSwapInstructionsResponseJson;
+        if (decoded.inputMint && decoded.inputMint !== req.inputMint) {
+          throw new Error(`bloXroute returned mismatched inputMint ${decoded.inputMint}`);
+        }
+        if (decoded.outputMint && decoded.outputMint !== req.outputMint) {
+          throw new Error(`bloXroute returned mismatched outputMint ${decoded.outputMint}`);
+        }
+        const inBi = parsePositiveUintString(decoded.inputAmount ?? req.amount);
+        const outBi = parsePositiveUintString(decoded.outputAmount);
+        if (inBi === null || outBi === null) {
+          throw new Error('bloXroute returned invalid inputAmount or outputAmount');
+        }
+        const fallbackMinOut = (outBi * BigInt(10_000 - req.slippageBps)) / 10_000n;
+        const parsedMinOut = parsePositiveUintString(decoded.outputAmountMin);
+        const minOutBi = parsedMinOut !== null && parsedMinOut <= outBi ? parsedMinOut : fallbackMinOut;
+
+        if (!isValidRouterInstruction(decoded.swapInstruction)) {
+          throw new Error('bloXroute returned missing or malformed swapInstruction');
+        }
+        const rawSetups = decoded.setupInstructions ?? [];
+        if (!Array.isArray(rawSetups)) {
+          throw new Error('bloXroute returned malformed setupInstructions');
+        }
+        const setupInstructions: RouterSwapInstruction[] = [];
+        for (const rawIx of rawSetups) {
+          if (!isValidRouterInstruction(rawIx)) {
+            throw new Error('bloXroute returned a malformed setupInstruction');
+          }
+          setupInstructions.push(rawIx);
+        }
+        const { swapIx } = validatePrebuiltEscrowInstructionBounds(
+          [...setupInstructions, decoded.swapInstruction],
+          escrowPubkey,
+          'bloXroute',
+        );
+        assertOnlyEscrowSigns(swapIx, escrowPubkey, 'bloXroute');
+        return { decoded, inBi, outBi, minOutBi, setupInstructions, swapIx };
+      };
+
+      let candidate: Awaited<ReturnType<typeof fetchCandidate>>;
+      try {
+        candidate = await fetchCandidate(initialMaxAccounts);
+      } catch (err) {
+        if (
+          initialMaxAccounts > 24 &&
+          err instanceof PrebuiltRouteBoundsError &&
+          !req.signal?.aborted
+        ) {
+          candidate = await fetchCandidate(24);
+        } else {
+          throw err;
+        }
+      }
+
+      const { decoded, inBi, outBi, minOutBi, setupInstructions, swapIx } = candidate;
+      const outAmount = outBi.toString();
+      const rawSteps = Array.isArray(decoded.routeSteps)
+        ? decoded.routeSteps.filter((s): s is BloxrouteRouteStepJson => isPlainObject(s))
+        : [];
+      const routePlan =
+        rawSteps.length > 0
+          ? rawSteps.map((step) => {
+              const pct =
+                typeof step.percent === 'number' && Number.isFinite(step.percent)
+                  ? step.percent
+                  : undefined;
+              return {
+                swapInfo: {
+                  label:
+                    typeof step.platform === 'string' && step.platform.trim()
+                      ? step.platform.trim()
+                      : 'bloXroute',
+                  ...(typeof step.platformId === 'string' && step.platformId.trim()
+                    ? { ammKey: step.platformId.trim() }
+                    : {}),
+                  inputMint: step.inputMint ?? req.inputMint,
+                  outputMint: step.outputMint ?? req.outputMint,
+                  inAmount: String(step.inputAmount ?? inBi.toString()),
+                  outAmount: String(step.outputAmount ?? outAmount),
+                  ...(pct !== undefined ? { percent: pct } : {}),
+                },
+                ...(pct !== undefined ? { percent: pct } : {}),
+              };
+            })
+          : [
+              {
+                swapInfo: {
+                  label: 'bloXroute',
+                  inputMint: req.inputMint,
+                  outputMint: req.outputMint,
+                  inAmount: inBi.toString(),
+                  outAmount,
+                },
+                percent: 100,
+              },
+            ];
+
+      if (excludeDexes.length > 0) {
+        const badVenue = findExcludedCpiVenue({ routePlan }, excludeDexes);
+        if (badVenue) {
+          throw new Error(`Aggregator "bloxroute" routed via PDA-CPI-excluded venue "${badVenue}"`);
+        }
+      }
+
+      const rawPriceImpact = decoded.priceImpact ?? decoded.effectivePriceImpact;
+      const priceImpactPct =
+        typeof rawPriceImpact === 'number' && Number.isFinite(rawPriceImpact)
+          ? String(rawPriceImpact)
+          : typeof rawPriceImpact === 'string' && rawPriceImpact.trim()
+            ? rawPriceImpact.trim()
+            : null;
+
+      let platformFee: NormalizedSwapQuote['platformFee'] = null;
+      if (feeApplied) {
+        const feeAmt =
+          parsePositiveUintString(decoded.platformFee?.amount)?.toString() ??
+          ((outBi * BigInt(req.platformFeeBps!)) / 10_000n).toString();
+        platformFee = {
+          amount: feeAmt,
+          feeBps:
+            typeof decoded.platformFee?.bps === 'number' && Number.isFinite(decoded.platformFee.bps)
+              ? decoded.platformFee.bps
+              : req.platformFeeBps!,
+          mint:
+            typeof decoded.platformFee?.mint === 'string' && decoded.platformFee.mint.trim()
+              ? decoded.platformFee.mint.trim()
+              : platformFeeMode === 'inputMint'
+                ? req.inputMint
+                : req.outputMint,
+        };
+      }
+
+      return {
+        provider: 'bloxroute',
+        inputMint: req.inputMint,
+        outputMint: req.outputMint,
+        inAmount: inBi.toString(),
+        outAmount,
+        otherAmountThreshold: minOutBi.toString(),
+        slippageBps: req.slippageBps,
+        priceImpactPct,
+        platformFee,
+        routePlan,
+        contextSlot: null,
+        latencyMs: Date.now() - t0,
+        rawQuote: {
+          escrowPubkey,
+          routerProgramId: swapIx.programId,
+          setupInstructions,
+          swapInstruction: swapIx,
+          transactionConfig: isPlainObject(decoded.transactionConfig) ? decoded.transactionConfig : null,
+          routeSteps: rawSteps,
+          platformFee,
+        },
+      };
+    },
+
+    async swapInstructions(req: SwapAdapterInstructionsRequest): Promise<NormalizedSwapInstructions> {
+      if (!isPlainObject(req.quoteResponse)) {
+        throw new Error('Invalid bloXroute quoteResponse object');
+      }
+      const raw = req.quoteResponse as {
+        escrowPubkey?: unknown;
+        setupInstructions?: unknown;
+        swapInstruction?: unknown;
+        transactionConfig?: BloxrouteTransactionConfigJson | null;
+        routeSteps?: unknown;
+      };
+      if (raw.escrowPubkey !== undefined && raw.escrowPubkey !== req.escrowPubkey) {
+        throw new Error(
+          `bloXroute quote was built for ${String(raw.escrowPubkey)}, not ${req.escrowPubkey}`,
+        );
+      }
+      if (!isValidRouterInstruction(raw.swapInstruction)) {
+        throw new Error('bloXroute quoteResponse missing valid swapInstruction');
+      }
+      const rawSetups = raw.setupInstructions ?? [];
+      if (!Array.isArray(rawSetups)) {
+        throw new Error('bloXroute quoteResponse has malformed setupInstructions');
+      }
+      const setupInstructions: RouterSwapInstruction[] = [];
+      for (const rawIx of rawSetups) {
+        if (!isValidRouterInstruction(rawIx)) {
+          throw new Error('bloXroute quoteResponse contains a malformed setupInstruction');
+        }
+        setupInstructions.push(rawIx);
+      }
+      const { swapIx, strippedEscrowAtas } = validatePrebuiltEscrowInstructionBounds(
+        [...setupInstructions, raw.swapInstruction],
+        req.escrowPubkey,
+        'bloXroute',
+      );
+      assertOnlyEscrowSigns(swapIx, req.escrowPubkey, 'bloXroute');
+
+      const intermediateEscrowAtas = discoverIntermediateEscrowAtas({
+        escrowPubkey: req.escrowPubkey,
+        inputMint: req.inputMint,
+        outputMint: req.outputMint,
+        swapInstruction: swapIx,
+        quoteResponse: req.quoteResponse,
+        prebuiltEscrowAtas: strippedEscrowAtas,
+      });
+
+      const routeHopCount =
+        Array.isArray(raw.routeSteps) && raw.routeSteps.length > 0 ? raw.routeSteps.length : null;
+      const txCfg = isPlainObject(raw.transactionConfig)
+        ? (raw.transactionConfig as BloxrouteTransactionConfigJson)
+        : undefined;
+      const heapSize = normalizeAggregatorHeapSize(txCfg?.heapSize);
+
+      return {
+        provider: 'bloxroute',
+        swapInstruction: swapIx,
+        addressLookupTableAddresses: [],
+        computeUnitLimit: computeAggregatorExecCuLimit({
+          reportedRouterCu: txCfg?.computeUnitLimit,
+          routeHopCount,
+        }),
+        ...(heapSize !== undefined ? { heapSize } : {}),
+        feeAccount: req.feeAccountAta ?? null,
+        ...(intermediateEscrowAtas.length > 0 ? { intermediateEscrowAtas } : {}),
+      };
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Unified Plug-and-Play Multi-Aggregator Router
 // ---------------------------------------------------------------------------
 
@@ -2398,6 +2954,9 @@ export interface SwapRouterEnvLike {
   BEDROCK_JWT_ISS?: string;
   BEDROCK_JWT_AUD?: string;
   BEDROCK_JWT_SUB?: string;
+  BLOXROUTE_API_URL?: string;
+  BLOXROUTE_AUTH_HEADER?: string;
+  BLOXROUTE_API_KEY?: string;
   ENABLED_AGGREGATORS?: string;
   DEFAULT_AGGREGATOR?: string;
   /** Optional comma-separated list of approved swap router program IDs (defaults to `AUDREN_AUDITED_SWAP_ROUTERS`). */
@@ -2420,6 +2979,7 @@ export class AudrenSwapRouter {
       createOkxSwapAdapter({ ...config.okx, fetchImpl: config.okx?.fetchImpl ?? sharedFetch }),
       createTitanSwapAdapter({ ...config.titan, fetchImpl: config.titan?.fetchImpl ?? sharedFetch }),
       createBedrockSwapAdapter({ ...config.bedrock, fetchImpl: config.bedrock?.fetchImpl ?? sharedFetch }),
+      createBloxrouteSwapAdapter({ ...config.bloxroute, fetchImpl: config.bloxroute?.fetchImpl ?? sharedFetch }),
     ];
     for (const adapter of builtins) {
       this.register(adapter);
@@ -2474,6 +3034,11 @@ export class AudrenSwapRouter {
         jwtIssuer: env.BEDROCK_JWT_ISS,
         jwtAudience: env.BEDROCK_JWT_AUD,
         jwtSubject: env.BEDROCK_JWT_SUB,
+      },
+      bloxroute: {
+        apiUrl: env.BLOXROUTE_API_URL,
+        authHeader: env.BLOXROUTE_AUTH_HEADER,
+        apiKey: env.BLOXROUTE_API_KEY,
       },
       ...(enabledProviders && enabledProviders.length > 0 ? { enabledProviders } : {}),
       ...(defaultRaw ? { defaultProvider: defaultRaw as SwapAggregatorSelection } : {}),

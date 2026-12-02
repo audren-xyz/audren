@@ -1,6 +1,7 @@
 import type { Env, RelayPolicyConfig } from '../env'
 import type { AggregatorId, AggregatorSelection, NormalizedQuote } from '../types'
 import { bedrockAdapter } from './bedrock'
+import { bloxrouteAdapter } from './bloxroute'
 import { dflowAdapter } from './dflow'
 import { findExcludedCpiVenue, jupiterAdapter } from './jupiter'
 import { okxAdapter } from './okx'
@@ -15,6 +16,7 @@ const ALL_ADAPTERS: readonly AggregatorAdapter[] = [
   dflowAdapter,
   titanAdapter,
   okxAdapter,
+  bloxrouteAdapter,
 ]
 
 const ADAPTER_BY_ID = new Map<AggregatorId, AggregatorAdapter>(

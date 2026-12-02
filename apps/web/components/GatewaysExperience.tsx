@@ -2384,7 +2384,7 @@ ${optionLines.join('\n')}
                   Normative wire, firewall, error-code, and privacy-boundary contract for third-party
                   fee payers: GET /health, GET /v1/info, POST /v1/relay/submit, and optional GET
                   /v1/fee-quote. Swap routing (AudrenSwapRouter across Jupiter, DFlow, OKX, Titan,
-                  and Bedrock on your app backend) and DeFi actions (such as Kamino Lending &amp;
+                  Bedrock, and bloXroute on your app backend) and DeFi actions (such as Kamino Lending &amp;
                   Vaults via prepareExecViaEscrowAction) stay decoupled so Gateway operators never
                   need DEX aggregator keys or swap proxies.
                 </p>

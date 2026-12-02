@@ -213,7 +213,7 @@ const FLOWS: FlowDefinition[] = [
     tabSub: 'Swap, lend & earn in 1 tx',
     exampleHeadline: 'Swap tokens or supply to Kamino Lending straight from your private balance',
     exampleNote:
-      'One atomic transaction routes your shielded funds through a shared temporary escrow into live Solana DeFi (Jupiter, DFlow, OKX, Titan, Bedrock swaps, Kamino Lending, Kamino Yield Vaults, JitoSOL, or JLP) and seals what comes back into a fresh private balance. The DeFi trade itself (protocol, tokens, amounts) is public, while your main wallet stays off the trade.',
+      'One atomic transaction routes your shielded funds through a shared temporary escrow into live Solana DeFi (Jupiter, DFlow, OKX, Titan, Bedrock, and bloXroute swaps, Kamino Lending, Kamino Yield Vaults, JitoSOL, or JLP) and seals what comes back into a fresh private balance. The DeFi trade itself (protocol, tokens, amounts) is public, while your main wallet stays off the trade.',
     txHref: solscanTx(AUDREN.mainnet.swapTx, 'mainnet'),
     txLabel: 'Inspect a Mainnet private swap (0 user signers)',
     demoHref: '/demo',

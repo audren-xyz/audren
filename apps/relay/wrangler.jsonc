@@ -38,7 +38,8 @@
   },
   "vars": {
     "DEFAULT_AGGREGATOR": "jupiter",
-    "ENABLED_AGGREGATORS": "jupiter,bedrock,dflow,titan,okx",
+    "ENABLED_AGGREGATORS": "jupiter,bedrock,dflow,titan,okx,bloxroute",
+    "BLOXROUTE_API_URL": "https://api-dev.blox.ag",
     "BASE_SWAP_FEE_BPS": "25",
     "MAX_SELF_PAY_BPS": "450",
     "MICRO_SWAP_FEE_BPS": "50",

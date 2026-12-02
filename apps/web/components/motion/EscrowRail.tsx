@@ -23,7 +23,7 @@ export const RAIL_FLOWS: readonly RailFlow[] = [
     id: 'dex',
     tab: 'DEX swap',
     stops: ['Shared escrow', 'DEX route'],
-    stopNotes: ['Executes the trade', 'Jupiter, DFlow, OKX, Titan, Bedrock'],
+    stopNotes: ['Executes the trade', 'Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute'],
     chips: ['private note', '100 USDC', 'SOL ≥ min out', 'private note'],
     caption:
       'Your private balance funds a shared escrow that runs the swap through live Solana liquidity, enforces your minimum output, and immediately shields what comes back in the same transaction.',

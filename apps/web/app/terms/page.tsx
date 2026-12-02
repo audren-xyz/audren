@@ -87,7 +87,7 @@ export default function TermsPage() {
               <ul className={styles.dashList}>
                 <li>Nothing on this site constitutes financial, legal, tax, or investment advice.</li>
                 <li>Software and hosted web endpoints are provided as-is without warranty of merchantability, uptime, or fitness for a particular purpose.</li>
-                <li>Third-party DEX aggregators (Jupiter, DFlow, OKX, Titan, Bedrock), external Solana DeFi programs called through <code>ExecViaEscrow</code>, and independent <code>audren-gateway/v1</code> operators are separate services governed by their own policies, smart contracts, liquidity, and availability.</li>
+                <li>Third-party DEX aggregators (Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute), external Solana DeFi programs called through <code>ExecViaEscrow</code>, and independent <code>audren-gateway/v1</code> operators are separate services governed by their own policies, smart contracts, liquidity, and availability.</li>
               </ul>
             </article>
 

@@ -3504,7 +3504,8 @@ export function LiveWalletVault({
             quote.provider === 'dflow' ||
             quote.provider === 'okx' ||
             quote.provider === 'titan' ||
-            quote.provider === 'bedrock')
+            quote.provider === 'bedrock' ||
+            quote.provider === 'bloxroute')
             ? quote.provider
             : 'jupiter'
         ) as RelayAggregatorId
@@ -3530,6 +3531,7 @@ export function LiveWalletVault({
           okx: 'proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u',
           titan: 'T1TANpTeScyeqVzzgNViGDNrkQ6qHz9KrSBS4aNXvGT',
           bedrock: 'BrqCvvZwUaJY2fxkByyahaDuvdbmTXiAghQnfQsHvJoc',
+          bloxroute: 'BLXJD1miMgFTjCNR9B9KRPnhXMQZQaANvC7EGRVeTphD',
         }
         const quoteTargetProgramId = prebuiltRouterProg ?? KNOWN_ROUTER_BY_PROVIDER[resolvedProvider]
         setSwapQuoteOut(outAmt)
@@ -4107,6 +4109,7 @@ export function LiveWalletVault({
         okx: 'proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u',
         titan: 'T1TANpTeScyeqVzzgNViGDNrkQ6qHz9KrSBS4aNXvGT',
         bedrock: 'BrqCvvZwUaJY2fxkByyahaDuvdbmTXiAghQnfQsHvJoc',
+        bloxroute: 'BLXJD1miMgFTjCNR9B9KRPnhXMQZQaANvC7EGRVeTphD',
       }
       const maxTargetProgramId =
         swapProviderChoice === 'auto'
@@ -4575,6 +4578,7 @@ export function LiveWalletVault({
     mainOnlyCuLimit?: number
     baseCuLimit: number
     combinedCuLimit: number
+    heapSize?: number
     lookupTables?: Record<string, string[]>
     expectedSession: number
     targetCluster: SolanaCluster
@@ -4618,6 +4622,7 @@ export function LiveWalletVault({
           lastValidBlockHeight,
           instructions: combinedIxs.map(audrenInstructionToSolana),
           computeUnitLimit: params.combinedCuLimit,
+          ...(params.heapSize !== undefined ? { heapSize: params.heapSize } : {}),
           lookupTables: mergedLookupTables,
         })
         if (combinedWire.byteLength <= combinedWireCap) {
@@ -4677,6 +4682,7 @@ export function LiveWalletVault({
         lastValidBlockHeight,
         instructions: params.mainIxs.map(audrenInstructionToSolana),
         computeUnitLimit: mainOnlyCuLimit,
+        ...(params.heapSize !== undefined ? { heapSize: params.heapSize } : {}),
         lookupTables: mergedLookupTables,
       })
       if (preWire.byteLength > 1200 || probeMainWire.byteLength > 1200) {
@@ -4729,6 +4735,7 @@ export function LiveWalletVault({
         lastValidBlockHeight: BigInt(bh2.lastValidBlockHeight ?? '0'),
         instructions: params.mainIxs.map(audrenInstructionToSolana),
         computeUnitLimit: mainOnlyCuLimit,
+        ...(params.heapSize !== undefined ? { heapSize: params.heapSize } : {}),
         lookupTables: mergedLookupTables,
       })
       try {
@@ -7373,7 +7380,8 @@ export function LiveWalletVault({
             requoted.provider === 'dflow' ||
             requoted.provider === 'okx' ||
             requoted.provider === 'titan' ||
-            requoted.provider === 'bedrock'
+            requoted.provider === 'bedrock' ||
+            requoted.provider === 'bloxroute'
           ) {
             winningProvider = requoted.provider
           }
@@ -7390,8 +7398,13 @@ export function LiveWalletVault({
       let directLookupTables: Record<string, string[]> | undefined
       const routeHops = (() => {
         if (activeQuoteRaw && typeof activeQuoteRaw === 'object') {
-          const rec = activeQuoteRaw as { routePlan?: unknown; route?: { steps?: unknown } }
+          const rec = activeQuoteRaw as {
+            routePlan?: unknown
+            routeSteps?: unknown
+            route?: { steps?: unknown }
+          }
           if (Array.isArray(rec.routePlan) && rec.routePlan.length > 0) return rec.routePlan.length
+          if (Array.isArray(rec.routeSteps) && rec.routeSteps.length > 0) return rec.routeSteps.length
           if (Array.isArray(rec.route?.steps) && rec.route.steps.length > 0) return rec.route.steps.length
         }
         return winningProvider === 'okx' ? 2 : 0
@@ -7443,6 +7456,7 @@ export function LiveWalletVault({
         tokenProgramOut?: string
         lookupTables?: Record<string, string[]>
         computeUnitLimit?: number
+        heapSize?: number
         error?: string
       }
       if (!isPreSubmitActive()) return
@@ -7628,7 +7642,8 @@ export function LiveWalletVault({
                 directQuote.provider === 'dflow' ||
                 directQuote.provider === 'okx' ||
                 directQuote.provider === 'titan' ||
-                directQuote.provider === 'bedrock'
+                directQuote.provider === 'bedrock' ||
+                directQuote.provider === 'bloxroute'
                   ? directQuote.provider
                   : winningProvider
               const directRaw =
@@ -8087,6 +8102,14 @@ export function LiveWalletVault({
         relayerFeeRecipient: relayerFeeAmount > 0n ? relayerFeeRecipient : null,
       })
 
+      const swapHeapSize =
+        typeof builtRoute.heapSize === 'number' &&
+        Number.isInteger(builtRoute.heapSize) &&
+        builtRoute.heapSize > 32_768 &&
+        builtRoute.heapSize <= 262_144 &&
+        builtRoute.heapSize % 1_024 === 0
+          ? builtRoute.heapSize
+          : undefined
       let signature: string
       let swapPending = false
       if (useRelayer) {
@@ -8098,6 +8121,7 @@ export function LiveWalletVault({
           accounts: ix.accounts,
           ...(relaySetupAtas.length > 0 ? { setupAtas: relaySetupAtas } : {}),
           computeUnitLimit: swapCuLimit,
+          ...(swapHeapSize !== undefined ? { heapSize: swapHeapSize } : {}),
         })
         signature = sub.signature
         if (sub.status === 'sent_unconfirmed') {
@@ -8180,6 +8204,7 @@ export function LiveWalletVault({
           mainOnlyCuLimit: execMainCu,
           baseCuLimit,
           combinedCuLimit,
+          ...(swapHeapSize !== undefined ? { heapSize: swapHeapSize } : {}),
           lookupTables: directLookupTables,
           expectedSession: startSession,
           targetCluster,
@@ -11699,7 +11724,7 @@ export function LiveWalletVault({
                 [
                   ['deposit', 'Shield', 'Deposit', ArrowDownToLine],
                   ['send', 'Send', 'Private', Send],
-                  ['swap', 'Swap', '5 routers', ArrowLeftRight],
+                  ['swap', 'Swap', '6 routers', ArrowLeftRight],
                   ['defi', 'DeFi', 'Kamino', Landmark],
                   ['withdraw', 'Withdraw', 'Exit', ArrowUpFromLine],
                   ['compliance', 'Proofs', 'Holdings', FileKey2],
@@ -12387,6 +12412,7 @@ export function LiveWalletVault({
                                 { id: 'okx', label: 'OKX' },
                                 { id: 'titan', label: 'Titan' },
                                 { id: 'bedrock', label: 'Bedrock' },
+                                { id: 'bloxroute', label: 'bloXroute' },
                               ] as const
                             ).map((agg) => {
                               const status = swapAggregators.find((a) => a.id === agg.id)

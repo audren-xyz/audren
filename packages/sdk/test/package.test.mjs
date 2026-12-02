@@ -20,8 +20,12 @@ import {
   AudrenRelayClient,
   AudrenRelayError,
   AudrenSwapRouter,
+  BLOXROUTE_CPI_EXCLUDED_DEXES,
+  BLOXROUTE_ROUTER_PROGRAM_ID,
+  BLOXROUTE_SUPPORTED_DEXES,
   computeAggregatorExecCuLimit,
   createBedrockSwapAdapter,
+  createBloxrouteSwapAdapter,
   createDFlowSwapAdapter,
   createJupiterSwapAdapter,
   createOkxSwapAdapter,
@@ -29,6 +33,7 @@ import {
   discoverIntermediateEscrowAtas,
   filterNotesByMint,
   findExcludedCpiVenue,
+  normalizeBloxrouteExcludeDexes,
   parseToken2022TransferHook,
   deriveExtraAccountMetaListPda,
   computeExecRouterInputAmount,
@@ -11788,10 +11793,34 @@ test('AudrenSwapRouter abstracts Jupiter, DFlow, OKX (HMAC-SHA256), Titan, Bedro
         addressLookupTableAddresses: [],
       });
     }
+    if (u.startsWith('https://bloxroute.example.com/v1/swap-instructions')) {
+      return Response.json({
+        inputMint: WSOL_MINT,
+        inputAmount: 10000000,
+        outputMint: USDC_MINT,
+        outputAmount: 704100,
+        outputAmountMin: 700579,
+        priceImpact: -0.01,
+        platformFee: { amount: 1760, bps: 25, mint: USDC_MINT, mode: 'outputMint' },
+        routeSteps: [
+          {
+            platform: 'OrcaWhirlpool',
+            inputMint: WSOL_MINT,
+            inputAmount: 10000000,
+            outputMint: USDC_MINT,
+            outputAmount: 704100,
+            percent: 100,
+          },
+        ],
+        transactionConfig: { computeUnitLimit: 310000, heapSize: 262144 },
+        setupInstructions: [],
+        swapInstruction: { programId: BLOXROUTE_ROUTER_PROGRAM_ID, accounts: mkRouterAccs(), data: 'DQ4P' },
+      });
+    }
     throw new Error(`Unexpected mockFetch URL: ${u}`);
   };
 
-  // 1. Construct fromEnv with all 5 providers + custom Bedrock router program in AUDITED_SWAP_ROUTER_PROGRAMS
+  // 1. Construct fromEnv with all 6 providers + custom Bedrock router program in AUDITED_SWAP_ROUTER_PROGRAMS
   const router = AudrenSwapRouter.fromEnv(
     {
       JUPITER_API_KEY: 'jup-key',
@@ -11802,17 +11831,18 @@ test('AudrenSwapRouter abstracts Jupiter, DFlow, OKX (HMAC-SHA256), Titan, Bedro
       TITAN_API_KEY: 'titan-key',
       BEDROCK_API_URL: 'https://bedrock.example.com',
       BEDROCK_API_KEY: 'bedrock-key',
+      BLOXROUTE_API_URL: 'https://bloxroute.example.com',
       AUDITED_SWAP_ROUTER_PROGRAMS: [...AUDREN_AUDITED_SWAP_ROUTERS, 'BedrockRouter111111111111111111111111111111'].join(','),
     },
     { fetchImpl: mockFetch },
   );
 
   const providers = router.listProviders();
-  assert.equal(providers.length, 5);
-  assert.deepEqual(providers.map((p) => p.id), ['jupiter', 'dflow', 'okx', 'titan', 'bedrock']);
+  assert.equal(providers.length, 6);
+  assert.deepEqual(providers.map((p) => p.id), ['jupiter', 'dflow', 'okx', 'titan', 'bedrock', 'bloxroute']);
   assert.equal(providers.every((p) => p.enabled && p.configured), true);
 
-  // 2. 'auto' races all 5 providers in parallel: DFlow had highest outAmount (709999) but routed
+  // 2. 'auto' races all 6 providers in parallel: DFlow had highest outAmount (709999) but routed
   //    through excluded PDA-CPI venue Kipseli so it is rejected; OKX (705200) wins cleanly!
   const planned = await router.planPrivateSwap({
     poolId: 0,
@@ -11827,7 +11857,7 @@ test('AudrenSwapRouter abstracts Jupiter, DFlow, OKX (HMAC-SHA256), Titan, Bedro
   });
   assert.equal(planned.provider, 'okx');
   assert.equal(planned.quote.outAmount, '705200');
-  assert.equal(planned.candidates.length, 5);
+  assert.equal(planned.candidates.length, 6);
   const dflowCandidate = planned.candidates.find((c) => c.provider === 'dflow');
   assert.match(dflowCandidate.error, /Kipseli/);
   assert.equal(planned.instructions.swapInstruction.programId, AUDREN_AUDITED_SWAP_ROUTERS[4]);
@@ -12180,7 +12210,159 @@ test('AudrenSwapRouter abstracts Jupiter, DFlow, OKX (HMAC-SHA256), Titan, Bedro
     'proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u',
   ]);
   assert.equal(AUDREN_AUDITED_SWAP_ROUTERS[5], 'BrqCvvZwUaJY2fxkByyahaDuvdbmTXiAghQnfQsHvJoc');
+  assert.equal(AUDREN_AUDITED_SWAP_ROUTERS[6], 'BLXJD1miMgFTjCNR9B9KRPnhXMQZQaANvC7EGRVeTphD');
+  assert.equal(BLOXROUTE_ROUTER_PROGRAM_ID, 'BLXJD1miMgFTjCNR9B9KRPnhXMQZQaANvC7EGRVeTphD');
+  assert.equal(BLOXROUTE_SUPPORTED_DEXES.length, 22);
+  assert.deepEqual(normalizeBloxrouteExcludeDexes(undefined), [...BLOXROUTE_CPI_EXCLUDED_DEXES]);
+  assert.deepEqual(normalizeBloxrouteExcludeDexes(JUPITER_CPI_EXCLUDED_DEXES), [...BLOXROUTE_CPI_EXCLUDED_DEXES]);
+  assert.deepEqual(normalizeBloxrouteExcludeDexes([]), []);
+  assert.deepEqual(normalizeBloxrouteExcludeDexes(['solfi v2', 'Quantum', 'RaydiumClmm', 'Obsidian']), [
+    'SolFiV2',
+    'RaydiumClmm',
+  ]);
   assert.equal(JUPITER_CPI_EXCLUDED_DEXES.length, 8);
+
+  // 9. bloXroute Solana Aggregator adapter: raw Authorization header (NO Bearer), keyless api-dev,
+  //    wrapUnwrapSol=false, platformFeeBps/Mode/Account, u64 precision > 2^53-1, maxAccounts 32->24 retry,
+  //    heapSize propagation, multi-hop routeSteps intermediate ATA discovery, and non-escrow signer rejection
+  const bloxUnconfigured = createBloxrouteSwapAdapter();
+  assert.equal(bloxUnconfigured.isConfigured(), false);
+  const bloxSeen = [];
+  const bloxProdAdapter = createBloxrouteSwapAdapter({
+    authHeader: 'RAW_BLOX_AUTH_TOKEN_XYZ',
+    forJitoBundle: true,
+    fetchImpl: async (url, init) => {
+      const u = new URL(String(url));
+      const hdrs = new Headers(init?.headers);
+      bloxSeen.push({ url: u, auth: hdrs.get('authorization') });
+      const rawJson = `{"inputMint":"${WSOL_MINT}","inputAmount":18446744073709551610,"outputMint":"${USDC_MINT}","outputAmount":18446744073709551609,"outputAmountMin":18446744073709551000,"priceImpact":-0.012,"platformFee":{"amount":46116860184273879,"bps":25,"mint":"${USDC_MINT}","mode":"outputMint"},"routeSteps":[{"platform":"OrcaWhirlpool","platformId":"83v8iPyZihDEjDdY8RdZddyZNyUtXngz69Lgo9Kt5d6d","inputMint":"${WSOL_MINT}","inputAmount":18446744073709551610,"outputMint":"${USDC_MINT}","outputAmount":18446744073709551609,"percent":100}],"transactionConfig":{"computeUnitLimit":396000,"heapSize":262144},"setupInstructions":[],"swapInstruction":${JSON.stringify({ programId: BLOXROUTE_ROUTER_PROGRAM_ID, accounts: mkRouterAccs(), data: 'AQID' })}}`;
+      return new Response(rawJson, { status: 200, headers: { 'content-type': 'application/json' } });
+    },
+  });
+  assert.equal(bloxProdAdapter.isConfigured(), true);
+  const bloxQuote = await bloxProdAdapter.quote({
+    escrowPubkey: escrowPda,
+    inputMint: WSOL_MINT,
+    outputMint: USDC_MINT,
+    amount: '18446744073709551610',
+    slippageBps: 50,
+    platformFeeBps: 25,
+    feeAccountAta: FEE_ATA,
+  });
+  assert.equal(bloxSeen[0].url.origin, 'https://api.blox.ag');
+  assert.equal(bloxSeen[0].url.pathname, '/v1/swap-instructions');
+  assert.equal(bloxSeen[0].auth, 'RAW_BLOX_AUTH_TOKEN_XYZ', 'bloXroute must send raw Authorization header with NO Bearer prefix');
+  assert.equal(bloxSeen[0].url.searchParams.get('wrapUnwrapSol'), 'false');
+  assert.equal(bloxSeen[0].url.searchParams.get('maxAccounts'), '32');
+  assert.equal(bloxSeen[0].url.searchParams.get('platformFeeBps'), '25');
+  assert.equal(bloxSeen[0].url.searchParams.get('platformFeeMode'), 'outputMint');
+  assert.equal(bloxSeen[0].url.searchParams.get('platformFeeAccount'), FEE_ATA);
+  assert.equal(bloxSeen[0].url.searchParams.get('forJitoBundle'), 'true');
+  assert.equal(bloxSeen[0].url.searchParams.get('excludeDexes'), BLOXROUTE_CPI_EXCLUDED_DEXES.join(','));
+  assert.equal(bloxQuote.inAmount, '18446744073709551610', 'must preserve >2^53-1 u64 inputAmount');
+  assert.equal(bloxQuote.outAmount, '18446744073709551609', 'must preserve >2^53-1 u64 outputAmount');
+  assert.equal(bloxQuote.otherAmountThreshold, '18446744073709551000');
+  assert.equal(bloxQuote.platformFee?.amount, '46116860184273879');
+  const bloxIx = await bloxProdAdapter.swapInstructions({
+    quoteResponse: bloxQuote.rawQuote,
+    escrowPubkey: escrowPda,
+    inputMint: WSOL_MINT,
+    outputMint: USDC_MINT,
+    feeAccountAta: FEE_ATA,
+  });
+  assert.equal(bloxIx.swapInstruction.programId, BLOXROUTE_ROUTER_PROGRAM_ID);
+  assert.equal(bloxIx.heapSize, 262144);
+  assert.equal(bloxIx.computeUnitLimit, computeAggregatorExecCuLimit({ reportedRouterCu: 396000, routeHopCount: 1 }));
+
+  // bloXroute keyless public testing endpoint + maxAccounts 32 -> 24 retry on >64 accounts
+  const bloxRetrySeen = [];
+  const bloxRetryAdapter = createBloxrouteSwapAdapter({
+    usePublicTestingEndpoint: true,
+    fetchImpl: async (url, init) => {
+      const u = new URL(String(url));
+      bloxRetrySeen.push({ url: u, auth: new Headers(init?.headers).get('authorization') });
+      const lim = Number(u.searchParams.get('maxAccounts'));
+      const accs =
+        lim > 24
+          ? Array.from({ length: 70 }, (_, idx) => ({ pubkey: idx === 0 ? escrowPda : escrowInAta, isSigner: idx === 0, isWritable: true }))
+          : mkRouterAccs();
+      return Response.json({
+        inputMint: WSOL_MINT,
+        inputAmount: 10000000,
+        outputMint: USDC_MINT,
+        outputAmount: 704500,
+        outputAmountMin: 700977,
+        routeSteps: [{ platform: 'RaydiumClmm', inputMint: WSOL_MINT, outputMint: USDC_MINT, inputAmount: 10000000, outputAmount: 704500, percent: 100 }],
+        transactionConfig: { computeUnitLimit: 240000, heapSize: 32768 },
+        setupInstructions: [],
+        swapInstruction: { programId: BLOXROUTE_ROUTER_PROGRAM_ID, accounts: accs, data: 'AQID' },
+      });
+    },
+  });
+  const bloxRetried = await bloxRetryAdapter.quote({
+    escrowPubkey: escrowPda,
+    inputMint: WSOL_MINT,
+    outputMint: USDC_MINT,
+    amount: '10000000',
+    slippageBps: 50,
+  });
+  assert.equal(bloxRetrySeen.length, 2);
+  assert.equal(bloxRetrySeen[0].url.origin, 'https://api-dev.blox.ag');
+  assert.equal(bloxRetrySeen[0].auth, null);
+  assert.equal(bloxRetrySeen[0].url.searchParams.get('maxAccounts'), '32');
+  assert.equal(bloxRetrySeen[1].url.searchParams.get('maxAccounts'), '24');
+  const bloxRetriedIx = await bloxRetryAdapter.swapInstructions({
+    quoteResponse: bloxRetried.rawQuote,
+    escrowPubkey: escrowPda,
+    inputMint: WSOL_MINT,
+    outputMint: USDC_MINT,
+  });
+  assert.equal(bloxRetriedIx.heapSize, undefined, 'default 32 KiB heapSize should be omitted');
+
+  // bloXroute rejects non-escrow signer fail-closed
+  const extraSignerKey = base58Encode(new Uint8Array(32).fill(0x9a));
+  const bloxBadSigner = createBloxrouteSwapAdapter({
+    usePublicTestingEndpoint: true,
+    fetchImpl: async () =>
+      Response.json({
+        inputMint: WSOL_MINT,
+        inputAmount: 10000000,
+        outputMint: USDC_MINT,
+        outputAmount: 704500,
+        routeSteps: [{ platform: 'OrcaWhirlpool', inputMint: WSOL_MINT, outputMint: USDC_MINT, inputAmount: 10000000, outputAmount: 704500 }],
+        setupInstructions: [],
+        swapInstruction: {
+          programId: BLOXROUTE_ROUTER_PROGRAM_ID,
+          accounts: [...mkRouterAccs(), { pubkey: extraSignerKey, isSigner: true, isWritable: false }],
+          data: 'AQID',
+        },
+      }),
+  });
+  await assert.rejects(
+    () => bloxBadSigner.quote({ escrowPubkey: escrowPda, inputMint: WSOL_MINT, outputMint: USDC_MINT, amount: '10000000', slippageBps: 50 }),
+    /non-escrow signer/i,
+  );
+
+  // bloXroute multi-hop routeSteps intermediate escrow ATA discovery
+  const midMint = 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB';
+  const midAta = deriveAssociatedTokenAddressSync(escrowPda, midMint, CLASSIC_TOKEN_PROGRAM_ID).address;
+  const discoveredMid = discoverIntermediateEscrowAtas({
+    escrowPubkey: escrowPda,
+    inputMint: WSOL_MINT,
+    outputMint: USDC_MINT,
+    swapInstruction: {
+      programId: BLOXROUTE_ROUTER_PROGRAM_ID,
+      accounts: [...mkRouterAccs(), { pubkey: midAta, isSigner: false, isWritable: true }],
+      data: 'AQID',
+    },
+    quoteResponse: {
+      routeSteps: [
+        { platform: 'OrcaWhirlpool', inputMint: WSOL_MINT, outputMint: midMint },
+        { platform: 'RaydiumClmm', inputMint: midMint, outputMint: USDC_MINT },
+      ],
+    },
+  });
+  assert.equal(discoveredMid.some((a) => a.ata === midAta && a.mint === midMint), true);
 
   let seenTitanUrl = null;
   const titanSubFallback = createTitanSwapAdapter({

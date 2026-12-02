@@ -145,6 +145,7 @@ const U64_MAX = 0xffff_ffff_ffff_ffffn
 export function estimateV1TxWireLen(
   feePayerPubkey: Uint8Array,
   instructions: readonly SolanaInstruction[],
+  hasHeapSize = false,
 ): { wireLen: number; uniqueAccountCount: number } {
   const uniqueAccounts = new Set<string>([toHex(feePayerPubkey)])
   let ixBytes = 0
@@ -156,8 +157,8 @@ export function estimateV1TxWireLen(
     ixBytes += 4 + ix.accounts.length + ix.data.length
   }
   // 1 (prefix) + 3 (header) + 4 (configMask) + 32 (blockhash) + 2 (ixCount, accCount)
-  // + 16 (priorityFee 8 + cuLimit 4 + loadedDataSize 4) + 64 (ed25519 signature) = 122 B
-  const wireLen = 122 + uniqueAccounts.size * 32 + ixBytes
+  // + 16 (priorityFee 8 + cuLimit 4 + loadedDataSize 4) + optional 4 (heapSize) + 64 (ed25519 signature)
+  const wireLen = 122 + (hasHeapSize ? 4 : 0) + uniqueAccounts.size * 32 + ixBytes
   return { wireLen, uniqueAccountCount: uniqueAccounts.size }
 }
 
@@ -546,7 +547,8 @@ function parseProvider(raw: unknown): AggregatorSelection | undefined {
     v === 'bedrock' ||
     v === 'dflow' ||
     v === 'titan' ||
-    v === 'okx'
+    v === 'okx' ||
+    v === 'bloxroute'
   ) {
     return v
   }
@@ -1522,7 +1524,7 @@ async function handleSwapQuote(request: Request, env: Env): Promise<Response> {
       return json(
         request,
         cfg.corsOrigins,
-        { error: 'provider must be a string. Valid: jupiter, bedrock, dflow, titan, okx, auto' },
+        { error: 'provider must be a string. Valid: jupiter, bedrock, dflow, titan, okx, bloxroute, auto' },
         400,
       )
     }
@@ -1530,7 +1532,7 @@ async function handleSwapQuote(request: Request, env: Env): Promise<Response> {
       return json(
         request,
         cfg.corsOrigins,
-        { error: `Unknown provider "${params.provider}". Valid: jupiter, bedrock, dflow, titan, okx, auto` },
+        { error: `Unknown provider "${params.provider}". Valid: jupiter, bedrock, dflow, titan, okx, bloxroute, auto` },
         400,
       )
     }
@@ -1928,9 +1930,9 @@ async function handleSwapInstructions(request: Request, env: Env): Promise<Respo
 
   // Detect whether the quote carries a platformFeeBps > 0.
   // Default `includeFee = false` so swaps pay via atomic protocol-enforced `EXEC_FLAG_FEE_ON_OUTPUT` (`relayerFee > 0`).
-  const rawPlatformFee = body.quoteResponse.platformFee as { feeBps?: number } | null | undefined
+  const rawPlatformFee = body.quoteResponse.platformFee as { feeBps?: number; bps?: number } | null | undefined
   const rawBedrockFee = body.quoteResponse.fee as { feeBps?: number } | null | undefined
-  const rawQuotedFeeBps = Number(rawPlatformFee?.feeBps ?? rawBedrockFee?.feeBps ?? 0)
+  const rawQuotedFeeBps = Number(rawPlatformFee?.feeBps ?? rawPlatformFee?.bps ?? rawBedrockFee?.feeBps ?? 0)
   const quotedFeeBps = Number.isFinite(rawQuotedFeeBps) ? rawQuotedFeeBps : 0
   const collectFee = body.includeFee === true && quotedFeeBps > 0 && relayer !== null
 
@@ -2086,6 +2088,7 @@ async function handleSwapInstructions(request: Request, env: Env): Promise<Respo
       platformFeeBps: collectFee ? quotedFeeBps : 0,
       swapInstruction: built.swapInstruction,
       computeUnitLimit: swapComputeUnitLimit,
+      ...(built.heapSize !== undefined ? { heapSize: built.heapSize } : {}),
       addressLookupTableAddresses: built.addressLookupTableAddresses,
       lookupTables,
       missingAtas,
@@ -2203,6 +2206,26 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
   const rawCu = body.computeUnitLimit === undefined ? defaultCu : Number(body.computeUnitLimit)
   if (!Number.isFinite(rawCu) || rawCu < 0) {
     return json(request, cfg.corsOrigins, { error: 'computeUnitLimit must be a non-negative number' }, 400)
+  }
+  let requestedHeapSize: number | undefined
+  if (body.heapSize !== undefined && body.heapSize !== null) {
+    if (
+      typeof body.heapSize !== 'number' ||
+      !Number.isInteger(body.heapSize) ||
+      body.heapSize < 32_768 ||
+      body.heapSize > 262_144 ||
+      body.heapSize % 1_024 !== 0
+    ) {
+      return json(
+        request,
+        cfg.corsOrigins,
+        { error: 'heapSize must be an integer multiple of 1024 between 32768 and 262144' },
+        400,
+      )
+    }
+    if (body.heapSize > 32_768) {
+      requestedHeapSize = body.heapSize
+    }
   }
   const rawPriorityStr =
     body.priorityFeeLamports === undefined
@@ -2507,6 +2530,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
     const { wireLen: baseWireLen, uniqueAccountCount: baseUniqueAccountCount } = estimateV1TxWireLen(
       relayer.pubkey,
       baseInstructionsWithoutProactive,
+      requestedHeapSize !== undefined,
     )
     const baseCu = Math.min(maxAudrenCuCap, Math.max(Math.trunc(rawCu), minAudrenCuFloor))
     const exactOpenPagesCu = exactPlan.openPageIxs.reduce(
@@ -2680,6 +2704,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       const signed = buildAndSignV1Transaction(relayer.secret32, bhRes.value.blockhash, instructions, {
         computeUnitLimit: cuLimit,
         priorityFeeLamports: cappedPriority,
+        ...(requestedHeapSize !== undefined ? { heapSize: requestedHeapSize } : {}),
       })
       return {
         openPageIxs,

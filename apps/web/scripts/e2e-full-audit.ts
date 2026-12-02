@@ -826,6 +826,7 @@ async function main() {
     OKX_PASSPHRASE: 'test-okx-pass',
     TITAN_API_KEY: 'test-titan-key',
     BEDROCK_API_URL: 'https://bedrock.example.com',
+    BLOXROUTE_API_URL: 'https://api-dev.blox.ag',
   }
   const aggListRes = await webWorker.fetch(
     new Request('https://audren.xyz/api/swap/aggregators', { method: 'GET' }),
@@ -835,8 +836,8 @@ async function main() {
     throw new Error(`GET /api/swap/aggregators expected 200, got ${aggListRes.status}`)
   }
   const aggListJson = (await aggListRes.json()) as { aggregators: Array<{ id: string; enabled: boolean }> }
-  if (aggListJson.aggregators.length !== 5 || !aggListJson.aggregators.every((a) => a.enabled)) {
-    throw new Error(`Expected all 5 aggregators enabled on /api/swap/aggregators, got ${JSON.stringify(aggListJson.aggregators)}`)
+  if (aggListJson.aggregators.length !== 6 || !aggListJson.aggregators.every((a) => a.enabled)) {
+    throw new Error(`Expected all 6 aggregators enabled on /api/swap/aggregators, got ${JSON.stringify(aggListJson.aggregators)}`)
   }
   const mockRouterAccounts = [
     { pubkey: escrow0, isSigner: true, isWritable: false },
@@ -872,6 +873,20 @@ async function main() {
     }
     if (u.startsWith('https://bedrock.example.com/quote')) {
       throw new Error('upstream fetch failed at https://secret-bedrock.example.com/key=123')
+    }
+    if (u.startsWith('https://api-dev.blox.ag/v1/swap-instructions')) {
+      return Response.json({
+        inputMint: wsolMint,
+        inputAmount: 10000000,
+        outputMint: usdcMint,
+        outputAmount: 705100,
+        outputAmountMin: 701574,
+        priceImpact: -0.01,
+        routeSteps: [{ platform: 'OrcaWhirlpool', inputMint: wsolMint, inputAmount: 10000000, outputMint: usdcMint, outputAmount: 705100, percent: 100 }],
+        transactionConfig: { computeUnitLimit: 360000, heapSize: 262144 },
+        setupInstructions: [],
+        swapInstruction: { programId: auditedRouters[6], accounts: mockRouterAccounts, data: 'AQID' },
+      })
     }
     if (u === swapEnv.MAINNET_RPC_URL) {
       const rpcBody =
@@ -932,8 +947,43 @@ async function main() {
       rawQuote: Record<string, unknown>
       candidates: Array<{ provider: string; error?: string }>
     }
-    if (autoQuoteJson.provider !== 'okx' || autoQuoteJson.outAmount !== '705500' || autoQuoteJson.candidates.length !== 5) {
-      throw new Error(`Expected OKX to win 5-way auto race, got ${JSON.stringify(autoQuoteJson)}`)
+    if (autoQuoteJson.provider !== 'okx' || autoQuoteJson.outAmount !== '705500' || autoQuoteJson.candidates.length !== 6) {
+      throw new Error(`Expected OKX to win 6-way auto race, got ${JSON.stringify(autoQuoteJson)}`)
+    }
+    const bloxQuoteRes = await webWorker.fetch(
+      new Request('https://audren.xyz/api/swap/quote', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: 'https://audren.xyz', 'sec-fetch-site': 'same-origin' },
+        body: JSON.stringify({ cluster: 'mainnet', provider: 'bloxroute', poolId: 0, shardId: 2, inputMint: wsolMint, outputMint: usdcMint, amount: '10000000', slippageBps: 50 }),
+      }),
+      swapEnv,
+    )
+    if (bloxQuoteRes.status !== 200) {
+      throw new Error(`POST /api/swap/quote (bloxroute) expected 200, got ${bloxQuoteRes.status}: ${await bloxQuoteRes.text()}`)
+    }
+    const bloxQuoteJson = (await bloxQuoteRes.json()) as { provider: string; rawQuote: Record<string, unknown> }
+    const bloxIxRes = await webWorker.fetch(
+      new Request('https://audren.xyz/api/swap/instructions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: 'https://audren.xyz', 'sec-fetch-site': 'same-origin' },
+        body: JSON.stringify({
+          cluster: 'mainnet',
+          provider: 'bloxroute',
+          quoteResponse: bloxQuoteJson.rawQuote,
+          poolId: 0,
+          shardId: 2,
+          inputMint: wsolMint,
+          outputMint: usdcMint,
+        }),
+      }),
+      swapEnv,
+    )
+    if (bloxIxRes.status !== 200) {
+      throw new Error(`POST /api/swap/instructions (bloxroute) expected 200, got ${bloxIxRes.status}: ${await bloxIxRes.text()}`)
+    }
+    const bloxIxJson = (await bloxIxRes.json()) as { swapInstruction?: { programId?: string }; heapSize?: number }
+    if (bloxIxJson.swapInstruction?.programId !== auditedRouters[6] || bloxIxJson.heapSize !== 262144) {
+      throw new Error(`bloXroute /api/swap/instructions mismatch: ${JSON.stringify(bloxIxJson)}`)
     }
     const bedrockCand = autoQuoteJson.candidates.find((c) => c.provider === 'bedrock')
     if (!bedrockCand?.error || bedrockCand.error.includes('secret-bedrock') || !bedrockCand.error.includes('[redacted-url]')) {
@@ -1707,7 +1757,7 @@ async function main() {
   }
 
   console.log(
-    `Audren v1.5.1 full crypto + GlobalRootHistory + Bech32m + Pool #0 ALT (${v0Wire.byteLength} B v0) + Worker CSRF/headers/OpenPage23/Layer1-Screening/Lighthouse/Kamino-DeFi/5-Aggregator-Router + VaultStorage-nkV2 + WASM prover audit PASSED (192 B Groth16 in ${ms} ms)`,
+    `Audren v1.5.1 full crypto + GlobalRootHistory + Bech32m + Pool #0 ALT (${v0Wire.byteLength} B v0) + Worker CSRF/headers/OpenPage23/Layer1-Screening/Lighthouse/Kamino-DeFi/6-Aggregator-Router + VaultStorage-nkV2 + WASM prover audit PASSED (192 B Groth16 in ${ms} ms)`,
   )
 }
 

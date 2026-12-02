@@ -618,8 +618,8 @@ export function ArchitectureExperience() {
                     amount, plus up to 4 parallel 2 → 1 private <code>Transact</code> merges per
                     Transaction v1), public withdrawal fees, and <code>ExecViaEscrow</code>{' '}
                     input/output fees (<code>EXEC_FLAG_FEE_ON_OUTPUT</code>) decoupled from
-                    5-aggregator swap routing (<code>AudrenSwapRouter</code> across Jupiter, DFlow,
-                    OKX, Titan, and Bedrock).
+                    6-aggregator swap routing (<code>AudrenSwapRouter</code> across Jupiter, DFlow,
+                    OKX, Titan, Bedrock, and bloXroute).
                   </li>
                   <li>
                     Zero-crank architecture: inline <code>GlobalRootHistory</code> (

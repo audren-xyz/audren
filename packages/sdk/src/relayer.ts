@@ -54,7 +54,7 @@ function normalizeHoldingsProofHeaderInput(raw: string): string {
 }
 
 export type RelayCluster = 'mainnet' | 'devnet';
-export type RelayAggregatorId = 'jupiter' | 'bedrock' | 'dflow' | 'titan' | 'okx';
+export type RelayAggregatorId = 'jupiter' | 'bedrock' | 'dflow' | 'titan' | 'okx' | 'bloxroute';
 export type RelayAggregatorProvider = 'auto' | RelayAggregatorId;
 export type RelayOperation = 'transfer' | 'withdraw' | 'exec_escrow';
 
@@ -425,6 +425,8 @@ export interface RelaySwapInstructionsResponse {
   addressLookupTableAddresses?: string[];
   lookupTables?: Record<string, string[]>;
   computeUnitLimit?: number;
+  /** Optional Solana Transaction v1 heap size in bytes (`32_768..=262_144`, multiple of `1024`). */
+  heapSize?: number;
   escrowPda?: string;
   vaultAuth?: string;
   vaultInAta?: string;
@@ -470,6 +472,8 @@ export interface RelaySubmitRequest {
   /** Optional zero-signer crank pre-instructions allowlisted strictly for `ExecViaEscrow` (Tag 6). */
   preInstructions?: RouterSwapInstruction[];
   computeUnitLimit?: number;
+  /** Optional Solana Transaction v1 heap size in bytes (`32_768..=262_144`, multiple of `1024`), e.g. for bloXroute split routes. */
+  heapSize?: number;
   priorityFeeLamports?: string | bigint;
   /** @deprecated Legacy bundled-relayer field; ignored by standalone `audren-gateway/v1`. */
   vaultOutAta?: string;
@@ -543,6 +547,7 @@ export const AUDREN_AUDITED_SWAP_ROUTERS: readonly string[] = [
   'T1TANpTeScyeqVzzgNViGDNrkQ6qHz9KrSBS4aNXvGT', // Titan Meta-Aggregator
   'proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u', // OKX DEX Aggregation Router V2/V6
   'BrqCvvZwUaJY2fxkByyahaDuvdbmTXiAghQnfQsHvJoc', // Bedrock (Order OS)
+  'BLXJD1miMgFTjCNR9B9KRPnhXMQZQaANvC7EGRVeTphD', // bloXroute Solana Aggregator
 ];
 
 export interface RelayHealthResponse {

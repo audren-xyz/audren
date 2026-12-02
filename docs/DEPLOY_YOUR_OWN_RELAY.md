@@ -2,7 +2,7 @@
 
 Audren is **100% gateway-agnostic** and **zero-crank**. Users can submit transactions directly from self-paid wallets (or one-time burner wallets) with zero intermediaries, use a hosted reference gateway, or point any wallet or SDK at an independent operator's **Audren Gateway**.
 
-A Gateway acts purely as an optional **Solana fee payer / cosigner** (`accounts[0]`) for `Transact` (`Tag 5`) and `ExecViaEscrow` (`Tag 6`) transactions, separating the user's public wallet from the on-chain fee-payer field so users can transact with zero SOL. Gateways **never** receive user spending keys or user viewing keys, **never** take custody of user funds, and **never** require DEX aggregator API keys (application and wallet backends route Jupiter, DFlow, OKX, Titan, and Bedrock server-side via `AudrenSwapRouter` and compose DeFi CPIs like Kamino Lending & Vaults via `prepareExecViaEscrowAction`, then submit standard Audren instructions).
+A Gateway acts purely as an optional **Solana fee payer / cosigner** (`accounts[0]`) for `Transact` (`Tag 5`) and `ExecViaEscrow` (`Tag 6`) transactions, separating the user's public wallet from the on-chain fee-payer field so users can transact with zero SOL. Gateways **never** receive user spending keys or user viewing keys, **never** take custody of user funds, and **never** require DEX aggregator API keys (application and wallet backends route Jupiter, DFlow, OKX, Titan, Bedrock, and bloXroute server-side via `AudrenSwapRouter` and compose DeFi CPIs like Kamino Lending & Vaults via `prepareExecViaEscrowAction`, then submit standard Audren instructions).
 
 The standalone, non-opinionated Gateway v1 reference implementation, normative specification (`spec/gateway-v1.md` + `spec/openapi.yaml`), signed OFAC/multi-feed screening publisher (`@audren-xyz/gateway-screening-publisher`), and 24-check conformance CLI (`@audren-xyz/gateway-conformance`) live in **[`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)**.
 
@@ -199,10 +199,10 @@ All **15 Core Firewall invariants** (strict `Tag 5`/`Tag 6` allowlist, single fe
 
 ---
 
-## Connect Wallets & `@audren-xyz/sdk@1.5.14`
+## Connect Wallets & `@audren-xyz/sdk@1.5.15`
 
 - **Audren Web Vault (`/demo/`):** Click **Use your own gateway** (or open `https://audren.xyz/demo/?gateway=https://your-gateway.workers.dev&cluster=mainnet`), optionally attach a session `x-api-key`, `Bearer` JWT, or Mode 3 `X-Audren-Holdings-Proof` header, and save.
-- **TypeScript SDK (`npm install --save-exact @audren-xyz/sdk@1.5.14`):**
+- **TypeScript SDK (`npm install --save-exact @audren-xyz/sdk@1.5.15`):**
 
 ```ts
 import {

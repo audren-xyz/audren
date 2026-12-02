@@ -143,6 +143,9 @@ interface Env {
   BEDROCK_JWT_ISS?: string
   BEDROCK_JWT_AUD?: string
   BEDROCK_JWT_SUB?: string
+  BLOXROUTE_API_URL?: string
+  BLOXROUTE_AUTH_HEADER?: string
+  BLOXROUTE_API_KEY?: string
   ENABLED_AGGREGATORS?: string
   DEFAULT_AGGREGATOR?: string
   AUDITED_SWAP_ROUTER_PROGRAMS?: string
@@ -835,7 +838,7 @@ function resolveSafeJupiterBaseUrl(env: Env): string {
   return raw.replace(/\/+$/, '').replace(/\/swap\/v1$/, '')
 }
 
-const VALID_WEB_SWAP_PROVIDERS = new Set<string>(['jupiter', 'dflow', 'okx', 'titan', 'bedrock'])
+const VALID_WEB_SWAP_PROVIDERS = new Set<string>(['jupiter', 'dflow', 'okx', 'titan', 'bedrock', 'bloxroute'])
 
 function createWebSwapRouter(env: Env): AudrenSwapRouter {
   const urlChecks: Array<[string, string | undefined]> = [
@@ -844,6 +847,7 @@ function createWebSwapRouter(env: Env): AudrenSwapRouter {
     ['OKX_API_URL', env.OKX_API_URL],
     ['TITAN_API_URL', env.TITAN_API_URL],
     ['BEDROCK_API_URL', env.BEDROCK_API_URL],
+    ['BLOXROUTE_API_URL', env.BLOXROUTE_API_URL],
   ]
   for (const [label, raw] of urlChecks) {
     if (raw?.trim() && !isSafePublicHttpsUrl(raw.trim())) {
@@ -2414,7 +2418,7 @@ async function handleSwapQuote(
     .toLowerCase()
   if (requestedProviderRaw !== 'auto' && !VALID_WEB_SWAP_PROVIDERS.has(requestedProviderRaw)) {
     return jsonResponse(
-      { error: `Unknown swap aggregator "${requestedProviderRaw}". Valid: auto, jupiter, dflow, okx, titan, bedrock` },
+      { error: `Unknown swap aggregator "${requestedProviderRaw}". Valid: auto, jupiter, dflow, okx, titan, bedrock, bloxroute` },
       400,
     )
   }
@@ -2568,7 +2572,6 @@ async function handleSwapQuote(
       slippageBps: clampedSlippageBps,
       maxAccounts: clampedMaxAccounts,
       onlyDirectRoutes: typeof body.onlyDirectRoutes === 'boolean' ? body.onlyDirectRoutes : undefined,
-      excludeDexes: JUPITER_CPI_EXCLUDED_DEXES,
     })
     const { winner, candidates } = result
     const sanitizedCandidates = candidates.map((c) =>
@@ -2649,7 +2652,7 @@ async function handleSwapInstructions(
   const providerId = (forcedProvider ?? body.provider ?? 'jupiter').trim().toLowerCase()
   if (!VALID_WEB_SWAP_PROVIDERS.has(providerId)) {
     return jsonResponse(
-      { error: `Unknown swap aggregator "${providerId}". Valid: jupiter, dflow, okx, titan, bedrock` },
+      { error: `Unknown swap aggregator "${providerId}". Valid: jupiter, dflow, okx, titan, bedrock, bloxroute` },
       400,
     )
   }
@@ -2804,6 +2807,7 @@ async function handleSwapInstructions(
     addressLookupTableAddresses: built.addressLookupTableAddresses,
     lookupTables,
     computeUnitLimit: built.computeUnitLimit,
+    ...(built.heapSize !== undefined ? { heapSize: built.heapSize } : {}),
     excludedDexes: JUPITER_CPI_EXCLUDED_DEXES,
   })
 }

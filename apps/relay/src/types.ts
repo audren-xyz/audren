@@ -1,6 +1,6 @@
 export type Cluster = 'mainnet' | 'devnet'
 
-export type AggregatorId = 'jupiter' | 'bedrock' | 'dflow' | 'titan' | 'okx'
+export type AggregatorId = 'jupiter' | 'bedrock' | 'dflow' | 'titan' | 'okx' | 'bloxroute'
 export type AggregatorSelection = AggregatorId | 'auto'
 
 export type AudrenOpKind = 'transfer' | 'withdraw' | 'exec_escrow'
@@ -125,6 +125,7 @@ export interface NormalizedSwapInstructions {
   swapInstruction: EncodedRouterInstruction
   addressLookupTableAddresses: string[]
   computeUnitLimit: number
+  heapSize?: number
   feeAccount: string | null
 }
 
@@ -151,6 +152,7 @@ export interface RelaySubmitRequest {
    */
   preInstructions?: EncodedRouterInstruction[]
   computeUnitLimit?: number
+  heapSize?: number
   priorityFeeLamports?: string
   vaultOutAta?: string
   provider?: AggregatorId

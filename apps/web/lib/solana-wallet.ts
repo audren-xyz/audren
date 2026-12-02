@@ -763,6 +763,7 @@ function toKitInstruction(ix: SolanaInstruction): Instruction {
 function buildComputeBudgetIxs(
   computeUnitLimit: number,
   microLamportsPerCu: bigint,
+  heapSize?: number,
 ): SolanaInstruction[] {
   const ixs: SolanaInstruction[] = [
     {
@@ -776,6 +777,19 @@ function buildComputeBudgetIxs(
       programId: COMPUTE_BUDGET_PROGRAM_ID,
       accounts: [],
       data: concatBytes(new Uint8Array([3]), u64le(microLamportsPerCu)),
+    })
+  }
+  if (
+    typeof heapSize === 'number' &&
+    Number.isInteger(heapSize) &&
+    heapSize > 32_768 &&
+    heapSize <= 262_144 &&
+    heapSize % 1_024 === 0
+  ) {
+    ixs.push({
+      programId: COMPUTE_BUDGET_PROGRAM_ID,
+      accounts: [],
+      data: concatBytes(new Uint8Array([1]), u32le(heapSize)),
     })
   }
   return ixs
@@ -792,12 +806,17 @@ export function compileKitV0Transaction(params: {
   instructions: SolanaInstruction[]
   computeUnitLimit?: number
   priorityMicroLamportsPerCu?: bigint
+  heapSize?: number
   lookupTables?: Record<string, string[]>
 }): Uint8Array {
   const feePayerAddress: Address = address(params.feePayer)
   const budgetIxs =
     params.computeUnitLimit !== undefined
-      ? buildComputeBudgetIxs(params.computeUnitLimit, params.priorityMicroLamportsPerCu ?? 10_000n)
+      ? buildComputeBudgetIxs(
+          params.computeUnitLimit,
+          params.priorityMicroLamportsPerCu ?? 10_000n,
+          params.heapSize,
+        )
       : []
 
   const kitIxs = [...budgetIxs, ...params.instructions].map(toKitInstruction)
