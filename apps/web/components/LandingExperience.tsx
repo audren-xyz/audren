@@ -1176,11 +1176,12 @@ export function LandingExperience() {
             <h3>Early pre-audit release: know the real risks</h3>
             <p>
               Audren is Apache-2.0 open source and currently pre-audit: no independent security
-              audit has been published yet, one operator key can still upgrade the program, and the
-              cryptographic setup currently includes only Audren&rsquo;s own contribution (community
-              ceremony participation is open). Token issuers (like Circle for USDC) keep their
-              normal freeze controls. Start with small amounts you&rsquo;re comfortable testing, or
-              try everything free on Devnet first.
+              audit has been published yet, one operator key can still upgrade the program, and
+              while Phase 1 uses the public Hermez Perpetual Powers of Tau (54 contributions plus a
+              beacon), the circuit-specific Phase-2 setup currently includes only Audren&rsquo;s own
+              contributions (community Phase-2 participation is open). Token issuers (like Circle
+              for USDC) keep their normal freeze controls. Start with small amounts you&rsquo;re
+              comfortable testing, or try everything free on Devnet first.
             </p>
             <Link href="/architecture">
               Read the full security model &amp; technical spec <ArrowRight size={14} />

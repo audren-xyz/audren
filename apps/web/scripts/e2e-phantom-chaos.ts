@@ -373,61 +373,67 @@ assert.ok(!/Create local vault/i.test(ledgerTxErr.message))
 const slipDecoded = decodeAudrenProgramError('Transaction simulation failed: Error processing Instruction 2: custom program error: 0x177e')
 assert.equal(slipDecoded?.name, 'SlippageExceeded')
 
-// 5. All 4 real Groth16 MODE3_OFFLINE_SAMPLES verify cryptographically + reject tamper/expiry!
-assert.equal(MODE3_OFFLINE_SAMPLES.length, 4)
+// 5. All 5 real Groth16 MODE3_OFFLINE_SAMPLES (including multi-asset portfolio bundle) verify + reject tamper/expiry!
+assert.equal(MODE3_OFFLINE_SAMPLES.length, 5)
 for (const sample of MODE3_OFFLINE_SAMPLES) {
-  const proof = decodeBalanceProofHeader(sample.header)
-  if (sample.id === 'expired') {
-    assert.throws(
-      () =>
-        verifyThresholdBalanceProofCrypto(sample.header, {
-          mint: proof.mint,
-          minThreshold: proof.minThreshold,
-          verifierDomain: proof.verifierDomain,
-          challenge: proof.challengeHex,
-          nowUnix: Math.floor(Date.now() / 1000),
-        }),
-      (err) => err instanceof AudrenBalanceProofError && err.code === 'EXPIRED',
-      'Expired sample MUST fail wall-clock expiry',
-    )
-    // Underlying Groth16 math itself is still genuine when nowUnix: null!
-    verifyThresholdBalanceProofCrypto(sample.header, {
-      mint: proof.mint,
-      minThreshold: proof.minThreshold,
-      verifierDomain: proof.verifierDomain,
-      challenge: proof.challengeHex,
-      nowUnix: null,
-    })
-  } else {
-    const ok = verifyThresholdBalanceProofCrypto(sample.header, {
-      mint: proof.mint,
-      minThreshold: proof.minThreshold,
-      verifierDomain: proof.verifierDomain,
-      challenge: proof.challengeHex,
-      nowUnix: Math.floor(Date.now() / 1000),
-    })
-    assert.equal(ok.subProofCount, 1)
+  const headers: string[] = sample.header.trim().startsWith('[')
+    ? (JSON.parse(sample.header) as string[])
+    : [sample.header]
+  assert.ok(headers.length >= 1, `Sample ${sample.id} must have >= 1 header`)
+  for (const hdr of headers) {
+    const proof = decodeBalanceProofHeader(hdr)
+    if (sample.id === 'expired') {
+      assert.throws(
+        () =>
+          verifyThresholdBalanceProofCrypto(hdr, {
+            mint: proof.mint,
+            minThreshold: proof.minThreshold,
+            verifierDomain: proof.verifierDomain,
+            challenge: proof.challengeHex,
+            nowUnix: Math.floor(Date.now() / 1000),
+          }),
+        (err) => err instanceof AudrenBalanceProofError && err.code === 'EXPIRED',
+        'Expired sample MUST fail wall-clock expiry',
+      )
+      // Underlying Groth16 math itself is still genuine when nowUnix: null!
+      verifyThresholdBalanceProofCrypto(hdr, {
+        mint: proof.mint,
+        minThreshold: proof.minThreshold,
+        verifierDomain: proof.verifierDomain,
+        challenge: proof.challengeHex,
+        nowUnix: null,
+      })
+    } else {
+      const ok = verifyThresholdBalanceProofCrypto(hdr, {
+        mint: proof.mint,
+        minThreshold: proof.minThreshold,
+        verifierDomain: proof.verifierDomain,
+        challenge: proof.challengeHex,
+        nowUnix: Math.floor(Date.now() / 1000),
+      })
+      assert.equal(ok.subProofCount, 1)
 
-    // 1-bit tamper MUST fail Groth16 pairing!
-    const hex = proof.proofs[0]!.proofHex
-    const flipped = (hex[0] === '0' ? '1' : '0') + hex.slice(1)
-    const tamperedHeader = encodeBalanceProofHeader({
-      ...proof,
-      proofs: [{ ...proof.proofs[0]!, proofHex: flipped }],
-    })
-    assert.throws(
-      () =>
-        verifyThresholdBalanceProofCrypto(tamperedHeader, {
-          mint: proof.mint,
-          minThreshold: proof.minThreshold,
-          verifierDomain: proof.verifierDomain,
-          challenge: proof.challengeHex,
-          nowUnix: null,
-        }),
-      /pairing verification failed/,
-      `1-bit tampered sample ${sample.id} MUST fail pairing`,
-    )
+      // 1-bit tamper MUST fail Groth16 pairing!
+      const hex = proof.proofs[0]!.proofHex
+      const flipped = (hex[0] === '0' ? '1' : '0') + hex.slice(1)
+      const tamperedHeader = encodeBalanceProofHeader({
+        ...proof,
+        proofs: [{ ...proof.proofs[0]!, proofHex: flipped }],
+      })
+      assert.throws(
+        () =>
+          verifyThresholdBalanceProofCrypto(tamperedHeader, {
+            mint: proof.mint,
+            minThreshold: proof.minThreshold,
+            verifierDomain: proof.verifierDomain,
+            challenge: proof.challengeHex,
+            nowUnix: null,
+          }),
+        /pairing verification failed/,
+        `1-bit tampered sample ${sample.id} MUST fail pairing`,
+      )
+    }
   }
 }
 
-console.log('Mock-Phantom CU/Lighthouse/ALT/blockhash integrity + wallet error normalization + 4 real Groth16 Mode 3 samples PASSED!')
+console.log('Mock-Phantom CU/Lighthouse/ALT/blockhash integrity + wallet error normalization + 5 real Groth16 Mode 3 samples PASSED!')

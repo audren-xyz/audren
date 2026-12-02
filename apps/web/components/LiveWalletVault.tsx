@@ -387,7 +387,7 @@ function formatUserActionError(err: unknown): string {
         err.message || 'Sponsored gateway daily budget is currently exhausted.'
       return /direct self-pay/i.test(base)
         ? base
-        : `${base} Disable Gateway Relay to submit via Direct Self-Pay, or switch to another gateway.`
+        : `${base} Uncheck Use Audren Gateway to submit via Direct Self-Pay, or switch to another gateway.`
     }
     if (err.status === 429 && err.retryAfterSec) {
       return `Gateway rate limit reached. Retry in ${err.retryAfterSec}s or switch to Direct Self-Pay.`
@@ -585,18 +585,152 @@ function parseUnits(input: string, decimals: number): bigint | null {
   }
 }
 
+function safeStorageGet(storage: 'local' | 'session', key: string): string | null {
+  if (typeof window === 'undefined') return null
+  try {
+    return (storage === 'local' ? window.localStorage : window.sessionStorage).getItem(key)
+  } catch {
+    return null
+  }
+}
+
+function safeStorageSet(storage: 'local' | 'session', key: string, value: string): void {
+  if (typeof window === 'undefined') return
+  try {
+    ;(storage === 'local' ? window.localStorage : window.sessionStorage).setItem(key, value)
+  } catch {
+    // ignore storage quota / private-mode restrictions
+  }
+}
+
+function safeStorageRemove(storage: 'local' | 'session', key: string): void {
+  if (typeof window === 'undefined') return
+  try {
+    ;(storage === 'local' ? window.localStorage : window.sessionStorage).removeItem(key)
+  } catch {
+    // ignore storage access errors
+  }
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]' || hostname === '::1'
+}
+
 function isAllowedRelayUrl(raw: string): boolean {
   try {
     const u = new URL(raw)
     if (u.username || u.password || u.search || u.hash) return false
     if (u.protocol === 'https:') return true
-    if (u.protocol === 'http:' && (u.hostname === 'localhost' || u.hostname === '127.0.0.1')) {
+    if (u.protocol === 'http:' && isLoopbackHost(u.hostname)) {
       return true
     }
     return false
   } catch {
     return false
   }
+}
+
+const KNOWN_GATEWAY_ENDPOINT_RE =
+  /\/(?:v1(?:\/(?:info|fee-quote|relay\/submit|stats|admin\/refill))?|health)\/?$/i
+
+/**
+ * Normalize a user-pasted custom Gateway URL:
+ *  - Auto-prepends `https://` for bare hostnames (or `http://` for localhost/127.0.0.1/[::1])
+ *  - Strips accidentally copied `/v1/info`, `/v1/fee-quote`, `/v1/relay/submit`, `/health` suffixes
+ *  - Strips trailing slashes and validates scheme/host strictly
+ */
+function normalizeCustomGatewayUrl(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed || /\s/.test(trimmed)) return null
+  let candidate = trimmed
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(candidate)) {
+    if (/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/.*)?$/i.test(candidate)) {
+      candidate = `http://${candidate}`
+    } else if (/^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+(?::\d+)?(?:\/.*)?$/.test(candidate)) {
+      candidate = `https://${candidate}`
+    } else {
+      return null
+    }
+  }
+  try {
+    const u = new URL(candidate)
+    if (u.username || u.password) return null
+    if (u.protocol !== 'https:' && !(u.protocol === 'http:' && isLoopbackHost(u.hostname))) {
+      return null
+    }
+    const hadKnownEndpointPath = KNOWN_GATEWAY_ENDPOINT_RE.test(u.pathname)
+    if ((u.search || u.hash) && !hadKnownEndpointPath) {
+      return null
+    }
+    let cleanPath = u.pathname.replace(KNOWN_GATEWAY_ENDPOINT_RE, '').replace(/\/+$/, '')
+    if (cleanPath === '/') cleanPath = ''
+    return `${u.origin}${cleanPath}`
+  } catch {
+    return null
+  }
+}
+
+function describeGatewayInfoHealth(
+  targetRelayUrl: string,
+  targetCluster: SolanaCluster,
+  info: RelayInfoResponse,
+): string | null {
+  let host = targetRelayUrl
+  try {
+    host = new URL(targetRelayUrl).host
+  } catch {
+    // keep raw
+  }
+  const ext = info as RelayInfoResponse & { configured?: boolean; lowBalance?: boolean }
+  if (ext.configured === false || !info.relayerPubkey) {
+    return `Gateway ${host} is reachable on ${targetCluster}, but RELAYER_SECRETS_JSON is not configured yet (no fee-payer keypair). Add the secret in Cloudflare Settings -> Variables & Secrets.`
+  }
+  if (ext.lowBalance === true) {
+    return `Gateway ${host} fee payer (${shortHash(info.relayerPubkey, 6, 4)}) is low on SOL. Fund it with ~0.05–0.25 SOL on ${targetCluster} so it can pay Solana fees.`
+  }
+  return null
+}
+
+function formatGatewayInfoError(
+  targetRelayUrl: string,
+  targetCluster: SolanaCluster,
+  err: unknown,
+): string {
+  let host = targetRelayUrl
+  try {
+    host = new URL(targetRelayUrl).host
+  } catch {
+    // keep raw URL
+  }
+  const pageOrigin = typeof window !== 'undefined' ? window.location.origin : 'https://audren.xyz'
+  if (err instanceof AudrenRelayError) {
+    if (err.code === 'CLUSTER_MISMATCH') {
+      return `Gateway ${host} does not serve ${targetCluster}. Switch cluster, pick a ${targetCluster} gateway, or reset to default.`
+    }
+    if (err.code === 'AUTH_REQUIRED' || err.status === 401) {
+      return `Gateway ${host} requires authentication (x-api-key or Bearer JWT). Open gateway settings to add credentials.`
+    }
+    if (err.status === 403) {
+      return `Gateway ${host} rejected /v1/info (${err.code || 'HTTP 403'}). Check geo or auth policy, or reset to default.`
+    }
+    if (err.status === 404) {
+      return `Gateway ${host} returned 404 on /v1/info. Enter the Worker base URL (not a sub-path) and confirm audren-gateway/v1 is deployed.`
+    }
+    if (err.code === 'TIMEOUT') {
+      return `Gateway ${host} timed out on /v1/info. Confirm the Worker is reachable, or reset to default.`
+    }
+    if (err.code === 'NETWORK_ERROR') {
+      return `Could not reach ${host} (network error or CORS blocked). Confirm the Worker URL is live and CORS_ORIGINS allows ${pageOrigin}.`
+    }
+    if (err.status >= 500) {
+      return `Gateway ${host} returned HTTP ${err.status}${err.code ? ` (${err.code})` : ''}. Check Worker RPC_URL or configuration, or reset to default.`
+    }
+    return `Gateway ${host} rejected /v1/info (${err.code || `HTTP ${err.status}`}). Check gateway URL or reset to default.`
+  }
+  const detail = err instanceof Error ? err.message : ''
+  return detail
+    ? `Could not connect to ${host}: ${detail}`
+    : `Could not connect to ${host}. Confirm the Worker URL is live and CORS_ORIGINS allows ${pageOrigin}.`
 }
 
 function isAllowedQueryGatewayUrl(raw: string): boolean {
@@ -612,13 +746,13 @@ function isAllowedQueryGatewayUrl(raw: string): boolean {
 
 function loadSavedRelayForCluster(targetCluster: SolanaCluster, migrateLegacy: boolean): string | null {
   if (typeof window === 'undefined') return null
-  const scoped = window.localStorage.getItem(getRelayStorageKey(targetCluster))
+  const scoped = safeStorageGet('local', getRelayStorageKey(targetCluster))
   if (scoped && isAllowedRelayUrl(scoped)) return scoped
   if (migrateLegacy) {
-    const legacy = window.localStorage.getItem(RELAY_STORAGE_KEY)
+    const legacy = safeStorageGet('local', RELAY_STORAGE_KEY)
     if (legacy && isAllowedRelayUrl(legacy)) {
-      window.localStorage.setItem(getRelayStorageKey(targetCluster), legacy)
-      window.localStorage.removeItem(RELAY_STORAGE_KEY)
+      safeStorageSet('local', getRelayStorageKey(targetCluster), legacy)
+      safeStorageRemove('local', RELAY_STORAGE_KEY)
       return legacy
     }
   }
@@ -1186,6 +1320,12 @@ export function LiveWalletVault({
   const [showRelayConfig, setShowRelayConfig] = useState(false)
   const [gatewayConfigError, setGatewayConfigError] = useState<string | null>(null)
   const [gatewayInfoError, setGatewayInfoError] = useState<string | null>(null)
+  const [gatewayTestPending, setGatewayTestPending] = useState(false)
+  const [gatewayTestResult, setGatewayTestResult] = useState<{
+    ok: boolean
+    warn?: boolean
+    text: string
+  } | null>(null)
   const [useRelayer, setUseRelayer] = useState(true)
   const [economyMode, setEconomyMode] = useState(false)
 
@@ -1411,7 +1551,7 @@ export function LiveWalletVault({
       const cached = relayInfoCacheRef.current
       if (cached && cached.scope === scope && Date.now() - cached.fetchedAt < 60_000) {
         if (isCurrentTarget()) {
-          setGatewayInfoError(null)
+          setGatewayInfoError(describeGatewayInfoHealth(targetRelayUrl, targetCluster, cached.info))
           setGatewayHoldingsPolicy(validateGatewayHoldingsPolicy(cached.info.policy?.holdingsGate, targetRelayUrl))
         }
         return cached.info
@@ -1430,32 +1570,15 @@ export function LiveWalletVault({
         if (!isCurrentTarget()) return null
         relayInfoCacheRef.current = { scope, fetchedAt: Date.now(), info }
         relayInfoErrorCacheRef.current = null
-        setGatewayInfoError(null)
+        setGatewayInfoError(describeGatewayInfoHealth(targetRelayUrl, targetCluster, info))
         setGatewayHoldingsPolicy(validateGatewayHoldingsPolicy(info.policy?.holdingsGate, targetRelayUrl))
         return info
       } catch (err) {
         if (isCurrentTarget()) {
           setGatewayHoldingsPolicy(null)
-          let host = targetRelayUrl
-          try {
-            host = new URL(targetRelayUrl).host
-          } catch {
-            // keep raw URL
-          }
-          let errMsg: string | null = null
-          if (err instanceof AudrenRelayError) {
-            if (err.code === 'CLUSTER_MISMATCH') {
-              errMsg = `Gateway ${host} does not serve ${targetCluster}. Switch cluster, pick a ${targetCluster} gateway, or reset to default.`
-            } else if (err.code === 'AUTH_REQUIRED' || err.status === 401) {
-              errMsg = `Gateway ${host} requires authentication (x-api-key or Bearer JWT). Open gateway settings to add credentials.`
-            } else if (err.status === 403 || err.status === 400) {
-              errMsg = `Gateway ${host} rejected /v1/info (${err.code || `HTTP ${err.status}`}). Check gateway URL or reset to default.`
-            }
-          }
-          if (errMsg) {
-            relayInfoErrorCacheRef.current = { scope, fetchedAt: Date.now(), message: errMsg }
-            setGatewayInfoError(errMsg)
-          }
+          const errMsg = formatGatewayInfoError(targetRelayUrl, targetCluster, err)
+          relayInfoErrorCacheRef.current = { scope, fetchedAt: Date.now(), message: errMsg }
+          setGatewayInfoError(errMsg)
         }
         return null
       }
@@ -1792,9 +1915,9 @@ export function LiveWalletVault({
         origin: hasToken ? prev.origin : '',
       }
       if (typeof window !== 'undefined') {
-        window.sessionStorage.removeItem(GATEWAY_HOLDINGS_PROOF_SESSION_KEY)
+        safeStorageRemove('session', GATEWAY_HOLDINGS_PROOF_SESSION_KEY)
         if (!hasToken) {
-          window.sessionStorage.removeItem(GATEWAY_AUTH_ORIGIN_SESSION_KEY)
+          safeStorageRemove('session', GATEWAY_AUTH_ORIGIN_SESSION_KEY)
         }
       }
     } else {
@@ -1804,13 +1927,14 @@ export function LiveWalletVault({
       setGatewayAuthTokenDraft('')
       gatewayAuthRef.current = { mode: 'none', token: '', holdingsProof: '', origin: '' }
       if (typeof window !== 'undefined') {
-        window.sessionStorage.removeItem(GATEWAY_AUTH_MODE_SESSION_KEY)
-        window.sessionStorage.removeItem(GATEWAY_AUTH_TOKEN_SESSION_KEY)
-        window.sessionStorage.removeItem(GATEWAY_HOLDINGS_PROOF_SESSION_KEY)
-        window.sessionStorage.removeItem(GATEWAY_AUTH_ORIGIN_SESSION_KEY)
+        safeStorageRemove('session', GATEWAY_AUTH_MODE_SESSION_KEY)
+        safeStorageRemove('session', GATEWAY_AUTH_TOKEN_SESSION_KEY)
+        safeStorageRemove('session', GATEWAY_HOLDINGS_PROOF_SESSION_KEY)
+        safeStorageRemove('session', GATEWAY_AUTH_ORIGIN_SESSION_KEY)
       }
     }
     relayInfoCacheRef.current = null
+    relayInfoErrorCacheRef.current = null
     pinnedRelayerRef.current = null
     lastQuotedMaxWithdrawRef.current = null
     if (!holdingsOnly) {
@@ -5486,7 +5610,7 @@ export function LiveWalletVault({
         setStatusMsg('Querying Gateway fee quote…')
         const info = await relayClient.getInfo(targetCluster)
         if (!isVaultActive()) return
-        if (!info.relayerPubkey) throw new Error(`Relayer at ${relayUrl} has no fee payer for ${targetCluster}`)
+        if (!info.relayerPubkey) throw new Error(`Gateway at ${relayUrl} has no fee payer configured for ${targetCluster}`)
         if (mode === 'send') {
           const privateTransferMode = await resolvePrivateTransferAccess(targetCluster, relayUrl, info)
           if (!isVaultActive()) return
@@ -6298,7 +6422,7 @@ export function LiveWalletVault({
         const relayInfo = await relayClient.getInfo(targetCluster)
         if (!isVaultActive()) return null
         if (!relayInfo.relayerPubkey) {
-          throw new Error(`Relayer at ${relayUrl} has no fee payer for ${targetCluster}`)
+          throw new Error(`Gateway at ${relayUrl} has no fee payer configured for ${targetCluster}`)
         }
         // Respect `supportedOperations.transfer.maxBatchSize` & `capabilities` advertised by `/v1/info`
         // (up to 4 when shielded cm2 fees are enabled OR standalone `free`/`offchain` gateway advertises `batch-private`).
@@ -9952,6 +10076,227 @@ export function LiveWalletVault({
   const activePlannedNotes =
     tab === 'send' ? plannedSendNotes : tab === 'withdraw' ? plannedWithdrawNotes : tab === 'swap' ? plannedSwapNotes : null
 
+  const resetGatewayToDefault = () => {
+    maxSendSeqRef.current += 1
+    maxWithdrawSeqRef.current += 1
+    maxSwapSeqRef.current += 1
+    setQuotingMaxSend(false)
+    setQuotingMaxWithdraw(false)
+    setQuotingMaxSwap(false)
+    lastQuotedMaxWithdrawRef.current = null
+    relayInfoSeqRef.current += 1
+    relayInfoCacheRef.current = null
+    relayInfoErrorCacheRef.current = null
+    pinnedRelayerRef.current = null
+    setGatewayHoldingsPolicy(null)
+    setGatewayInfoError(null)
+    setGatewayConfigError(null)
+    setGatewayTestResult(null)
+    setSendFeePreview(null)
+    setWithdrawFeePreview(null)
+    setMergeFeeApproval(null)
+    setCustomRelayByCluster((prev) => ({ ...prev, [cluster]: null }))
+    setRelayDraft(activeDefaultRelay)
+    setGatewayAuthMode('none')
+    setGatewayAuthToken('')
+    setGatewayHoldingsProof('')
+    setGatewayAuthModeDraft('none')
+    setGatewayAuthTokenDraft('')
+    setGatewayHoldingsProofDraft('')
+    setGatewayAuthDraftDirty(false)
+    gatewayAuthRef.current = { mode: 'none', token: '', holdingsProof: '', origin: '' }
+    safeStorageRemove('local', getRelayStorageKey(cluster))
+    safeStorageRemove('local', RELAY_STORAGE_KEY)
+    safeStorageRemove('session', GATEWAY_AUTH_MODE_SESSION_KEY)
+    safeStorageRemove('session', GATEWAY_AUTH_TOKEN_SESSION_KEY)
+    safeStorageRemove('session', GATEWAY_HOLDINGS_PROOF_SESSION_KEY)
+    safeStorageRemove('session', GATEWAY_AUTH_ORIGIN_SESSION_KEY)
+    setGatewayAuthEpoch((v) => v + 1)
+    setPendingGatewayPrompt(null)
+    stripGatewayQueryParam()
+    setErrorMsg(null)
+    setStatusMsg(`Reset ${cluster} Gateway back to default.`)
+    setShowRelayConfig(false)
+  }
+
+  const handleTestGatewayConnection = async () => {
+    const normalized = normalizeCustomGatewayUrl(relayDraft)
+    if (!normalized) {
+      setGatewayTestResult(null)
+      setGatewayConfigError(
+        'Enter a valid https:// Gateway URL (or http://localhost / http://127.0.0.1 for local dev).',
+      )
+      return
+    }
+    if (normalized !== relayDraft.trim()) {
+      setRelayDraft(normalized)
+    }
+    const nextOrigin = getUrlOriginSafe(normalized)
+    const prevOrigin = getUrlOriginSafe(relayUrl)
+    const originChanged = nextOrigin !== prevOrigin
+    const testAuthMode: 'none' | 'apikey' | 'bearer' =
+      originChanged && !gatewayAuthDraftDirty ? 'none' : gatewayAuthModeDraft
+    const testAuthToken = testAuthMode === 'none' ? '' : gatewayAuthTokenDraft.trim()
+    const rawTestHoldings =
+      originChanged && !gatewayAuthDraftDirty ? '' : gatewayHoldingsProofDraft.trim()
+    let testHoldingsProof = ''
+    if (rawTestHoldings) {
+      try {
+        testHoldingsProof = normalizeGatewayHoldingsProof(rawTestHoldings)
+      } catch {
+        setGatewayTestResult(null)
+        setGatewayConfigError(
+          'Holdings proof must be a valid Audren Mode 3 compact proof header or JSON proof.',
+        )
+        return
+      }
+    }
+    setGatewayConfigError(null)
+    setGatewayTestPending(true)
+    setGatewayTestResult(null)
+    try {
+      const opts: { apiKey?: string; bearerToken?: string; holdingsProof?: string } = {}
+      if (testAuthToken && testAuthMode === 'apikey') opts.apiKey = testAuthToken
+      if (testAuthToken && testAuthMode === 'bearer') opts.bearerToken = testAuthToken
+      if (testHoldingsProof) opts.holdingsProof = testHoldingsProof
+      const probeClient = new AudrenRelayClient(
+        normalized,
+        Object.keys(opts).length > 0 ? opts : undefined,
+      )
+      const info = await probeClient.getInfo(cluster)
+      const healthWarn = describeGatewayInfoHealth(normalized, cluster, info)
+      if (healthWarn) {
+        setGatewayTestResult({ ok: true, warn: true, text: healthWarn })
+      } else {
+        const payerShort = info.relayerPubkey ? shortHash(info.relayerPubkey, 6, 4) : 'none'
+        const feeLabel = info.feeModel ? ` · ${info.feeModel} fees` : ''
+        setGatewayTestResult({
+          ok: true,
+          text: `Connected (${info.cluster ?? cluster}${feeLabel} · fee payer ${payerShort}). Click Save gateway to use it.`,
+        })
+      }
+    } catch (err) {
+      setGatewayTestResult({ ok: false, text: formatGatewayInfoError(normalized, cluster, err) })
+    } finally {
+      setGatewayTestPending(false)
+    }
+  }
+
+  const handleSaveGateway = () => {
+    const normalized = normalizeCustomGatewayUrl(relayDraft)
+    if (!normalized) {
+      setGatewayConfigError(
+        'Enter a valid https:// Gateway URL (or http://localhost / http://127.0.0.1 for local dev).',
+      )
+      return
+    }
+    const nextOrigin = getUrlOriginSafe(normalized)
+    const prevOrigin = getUrlOriginSafe(relayUrl)
+    const originChanged = nextOrigin !== prevOrigin
+    const commitAuthMode: 'none' | 'apikey' | 'bearer' =
+      originChanged && !gatewayAuthDraftDirty ? 'none' : gatewayAuthModeDraft
+    const commitAuthToken = commitAuthMode === 'none' ? '' : gatewayAuthTokenDraft
+    const rawCommitHoldingsProof =
+      originChanged && !gatewayAuthDraftDirty ? '' : gatewayHoldingsProofDraft.trim()
+    let commitHoldingsProof = ''
+    if (rawCommitHoldingsProof) {
+      try {
+        commitHoldingsProof = normalizeGatewayHoldingsProof(rawCommitHoldingsProof)
+      } catch {
+        setGatewayConfigError(
+          'Holdings proof must be a valid Audren Mode 3 compact proof header or JSON proof.',
+        )
+        return
+      }
+    }
+    const hasAnyCred =
+      (commitAuthMode !== 'none' && Boolean(commitAuthToken.trim())) || Boolean(commitHoldingsProof)
+    const commitAuthOrigin = hasAnyCred ? nextOrigin : ''
+
+    maxSendSeqRef.current += 1
+    maxWithdrawSeqRef.current += 1
+    maxSwapSeqRef.current += 1
+    setQuotingMaxSend(false)
+    setQuotingMaxWithdraw(false)
+    setQuotingMaxSwap(false)
+    lastQuotedMaxWithdrawRef.current = null
+    relayInfoSeqRef.current += 1
+    relayInfoCacheRef.current = null
+    relayInfoErrorCacheRef.current = null
+    pinnedRelayerRef.current = null
+    setGatewayHoldingsPolicy(null)
+    setGatewayInfoError(null)
+    setGatewayConfigError(null)
+    setGatewayTestResult(null)
+    setSendFeePreview(null)
+    setWithdrawFeePreview(null)
+    setMergeFeeApproval(null)
+
+    setGatewayAuthMode(commitAuthMode)
+    setGatewayAuthToken(commitAuthToken)
+    setGatewayHoldingsProof(commitHoldingsProof)
+    setGatewayAuthModeDraft(commitAuthMode)
+    setGatewayAuthTokenDraft(commitAuthToken)
+    setGatewayHoldingsProofDraft(commitHoldingsProof)
+    setGatewayAuthDraftDirty(false)
+    gatewayAuthRef.current = {
+      mode: commitAuthMode,
+      token: commitAuthToken,
+      holdingsProof: commitHoldingsProof,
+      origin: commitAuthOrigin,
+    }
+    if (commitAuthOrigin) {
+      safeStorageSet('session', GATEWAY_AUTH_ORIGIN_SESSION_KEY, commitAuthOrigin)
+      if (commitAuthMode !== 'none' && commitAuthToken.trim()) {
+        safeStorageSet('session', GATEWAY_AUTH_MODE_SESSION_KEY, commitAuthMode)
+        safeStorageSet('session', GATEWAY_AUTH_TOKEN_SESSION_KEY, commitAuthToken)
+      } else {
+        safeStorageRemove('session', GATEWAY_AUTH_MODE_SESSION_KEY)
+        safeStorageRemove('session', GATEWAY_AUTH_TOKEN_SESSION_KEY)
+      }
+      if (commitHoldingsProof) {
+        safeStorageSet('session', GATEWAY_HOLDINGS_PROOF_SESSION_KEY, commitHoldingsProof)
+      } else {
+        safeStorageRemove('session', GATEWAY_HOLDINGS_PROOF_SESSION_KEY)
+      }
+    } else {
+      safeStorageRemove('session', GATEWAY_AUTH_MODE_SESSION_KEY)
+      safeStorageRemove('session', GATEWAY_AUTH_TOKEN_SESSION_KEY)
+      safeStorageRemove('session', GATEWAY_HOLDINGS_PROOF_SESSION_KEY)
+      safeStorageRemove('session', GATEWAY_AUTH_ORIGIN_SESSION_KEY)
+    }
+    const isDefaultForCluster =
+      normalizeRelayUrlForCompare(normalized) === normalizeRelayUrlForCompare(activeDefaultRelay)
+    setUseRelayer(true)
+    setGatewayAuthEpoch((v) => v + 1)
+    setRelayDraft(isDefaultForCluster ? activeDefaultRelay : normalized)
+    setCustomRelayByCluster((prev) => ({
+      ...prev,
+      [cluster]: isDefaultForCluster ? null : normalized,
+    }))
+    if (isDefaultForCluster) {
+      safeStorageRemove('local', getRelayStorageKey(cluster))
+    } else {
+      safeStorageSet('local', getRelayStorageKey(cluster), normalized)
+    }
+    setPendingGatewayPrompt(null)
+    stripGatewayQueryParam()
+    setGatewayConfigError(null)
+    setErrorMsg(null)
+    let savedHost = normalized
+    try {
+      savedHost = new URL(normalized).host
+    } catch {
+      // keep raw
+    }
+    setStatusMsg(
+      isDefaultForCluster
+        ? `Using default ${cluster} Gateway (${savedHost}).`
+        : `Connected custom ${cluster} Gateway: ${savedHost}`,
+    )
+    setShowRelayConfig(false)
+  }
+
   return (
     <div className="lv-shell">
       <div className="lv-topbar">
@@ -10064,8 +10409,8 @@ export function LiveWalletVault({
             type="button"
             className="lv-mini-btn"
             onClick={() => {
-              const target = pendingGatewayPrompt.trim()
-              if (!isAllowedQueryGatewayUrl(target)) {
+              const target = normalizeCustomGatewayUrl(pendingGatewayPrompt)
+              if (!target || !isAllowedQueryGatewayUrl(target)) {
                 setPendingGatewayPrompt(null)
                 stripGatewayQueryParam()
                 return
@@ -10081,8 +10426,11 @@ export function LiveWalletVault({
               lastQuotedMaxWithdrawRef.current = null
               relayInfoSeqRef.current += 1
               relayInfoCacheRef.current = null
+              relayInfoErrorCacheRef.current = null
               pinnedRelayerRef.current = null
               setGatewayHoldingsPolicy(null)
+              setGatewayInfoError(null)
+              setGatewayTestResult(null)
               setSendFeePreview(null)
               setWithdrawFeePreview(null)
               setMergeFeeApproval(null)
@@ -10094,17 +10442,16 @@ export function LiveWalletVault({
               setGatewayHoldingsProofDraft('')
               setGatewayAuthDraftDirty(false)
               gatewayAuthRef.current = { mode: 'none', token: '', holdingsProof: '', origin: '' }
-              if (typeof window !== 'undefined') {
-                window.sessionStorage.removeItem(GATEWAY_AUTH_MODE_SESSION_KEY)
-                window.sessionStorage.removeItem(GATEWAY_AUTH_TOKEN_SESSION_KEY)
-                window.sessionStorage.removeItem(GATEWAY_HOLDINGS_PROOF_SESSION_KEY)
-                window.sessionStorage.removeItem(GATEWAY_AUTH_ORIGIN_SESSION_KEY)
-                if (isDefaultForCluster) {
-                  window.localStorage.removeItem(getRelayStorageKey(cluster))
-                } else {
-                  window.localStorage.setItem(getRelayStorageKey(cluster), target)
-                }
+              safeStorageRemove('session', GATEWAY_AUTH_MODE_SESSION_KEY)
+              safeStorageRemove('session', GATEWAY_AUTH_TOKEN_SESSION_KEY)
+              safeStorageRemove('session', GATEWAY_HOLDINGS_PROOF_SESSION_KEY)
+              safeStorageRemove('session', GATEWAY_AUTH_ORIGIN_SESSION_KEY)
+              if (isDefaultForCluster) {
+                safeStorageRemove('local', getRelayStorageKey(cluster))
+              } else {
+                safeStorageSet('local', getRelayStorageKey(cluster), target)
               }
+              setUseRelayer(true)
               setCustomRelayByCluster((prev) => ({
                 ...prev,
                 [cluster]: isDefaultForCluster ? null : target,
@@ -10113,6 +10460,13 @@ export function LiveWalletVault({
               setGatewayAuthEpoch((v) => v + 1)
               setPendingGatewayPrompt(null)
               setErrorMsg(null)
+              let switchedHost = target
+              try {
+                switchedHost = new URL(target).host
+              } catch {
+                // keep raw
+              }
+              setStatusMsg(`Switched ${cluster} Gateway to ${switchedHost}.`)
               setShowRelayConfig(false)
               stripGatewayQueryParam()
             }}
@@ -10128,6 +10482,19 @@ export function LiveWalletVault({
             }}
           >
             Dismiss
+          </button>
+        </div>
+      )}
+
+      {!keys && !pendingGatewayPrompt && customRelayUrl !== null && (
+        <div className="lv-notice-bar" role="status">
+          <ShieldCheck size={15} style={{ flexShrink: 0, color: 'var(--vault)' }} />
+          <span style={{ flex: 1, fontSize: '13px' }}>
+            Custom {cluster} Gateway active:{' '}
+            <code className="mono">{(() => { try { return new URL(customRelayUrl).host } catch { return customRelayUrl } })()}</code>. Unlock your vault below to relay quotes and transactions through it.
+          </span>
+          <button type="button" className="lv-mini-btn" onClick={resetGatewayToDefault}>
+            Reset default
           </button>
         </div>
       )}
@@ -11081,6 +11448,7 @@ export function LiveWalletVault({
                         setGatewayAuthDraftDirty(false)
                       }
                       setGatewayConfigError(null)
+                      setGatewayTestResult(null)
                       setShowRelayConfig((v) => !v)
                     }}
                   >
@@ -11095,21 +11463,7 @@ export function LiveWalletVault({
                       <button
                         type="button"
                         className="lv-mini-btn"
-                        onClick={() => {
-                          relayInfoSeqRef.current += 1
-                          relayInfoCacheRef.current = null
-                          relayInfoErrorCacheRef.current = null
-                          pinnedRelayerRef.current = null
-                          setGatewayInfoError(null)
-                          setGatewayConfigError(null)
-                          setGatewayHoldingsPolicy(null)
-                          setCustomRelayByCluster((prev) => ({ ...prev, [cluster]: null }))
-                          setRelayDraft(activeDefaultRelay)
-                          clearGatewayAuthState()
-                          window.localStorage.removeItem(getRelayStorageKey(cluster))
-                          window.localStorage.removeItem(RELAY_STORAGE_KEY)
-                          setShowRelayConfig(false)
-                        }}
+                        onClick={resetGatewayToDefault}
                       >
                         Reset default
                       </button>
@@ -11203,17 +11557,34 @@ export function LiveWalletVault({
                   </div>
                 )}
                 {showRelayConfig && (
-                  <div className="lv-custom-relay-form">
+                  <form
+                    className="lv-custom-relay-form"
+                    onSubmit={(e) => {
+                      e.preventDefault()
+                      handleSaveGateway()
+                    }}
+                  >
+                    {!useRelayer && (
+                      <span style={{ fontSize: '12px', color: 'var(--ink-secondary)' }}>
+                        Direct Self-Pay is currently active. Saving a Gateway below will automatically re-enable Gateway Relay.
+                      </span>
+                    )}
                     <input
-                      type="url"
+                      type="text"
+                      inputMode="url"
                       className="lv-input mono"
                       value={relayDraft}
                       onChange={(e) => {
                         const nextUrl = e.target.value
-                        const prevDraftOrigin = getUrlOriginSafe(relayDraft.trim())
-                        const nextDraftOrigin = getUrlOriginSafe(nextUrl.trim())
+                        const prevDraftOrigin = getUrlOriginSafe(
+                          normalizeCustomGatewayUrl(relayDraft) ?? relayDraft.trim(),
+                        )
+                        const nextDraftOrigin = getUrlOriginSafe(
+                          normalizeCustomGatewayUrl(nextUrl) ?? nextUrl.trim(),
+                        )
                         setRelayDraft(nextUrl)
                         setGatewayConfigError(null)
+                        setGatewayTestResult(null)
                         // Always wipe draft credentials whenever the draft URL's origin changes
                         // (even if the user previously edited the auth draft for another origin).
                         if (nextDraftOrigin !== prevDraftOrigin) {
@@ -11223,7 +11594,7 @@ export function LiveWalletVault({
                           setGatewayAuthDraftDirty(false)
                         }
                       }}
-                      placeholder={activeDefaultRelay}
+                      placeholder="https://your-gateway.workers.dev"
                       aria-label="Custom Audren Gateway URL"
                     />
                     <select
@@ -11237,6 +11608,7 @@ export function LiveWalletVault({
                         // never be carried over as a Bearer JWT (or re-bound across origins).
                         setGatewayAuthTokenDraft('')
                         setGatewayAuthDraftDirty(true)
+                        setGatewayTestResult(null)
                       }}
                     >
                       <option value="none">No auth header</option>
@@ -11251,6 +11623,7 @@ export function LiveWalletVault({
                         onChange={(e) => {
                           setGatewayAuthTokenDraft(e.target.value)
                           setGatewayAuthDraftDirty(true)
+                          setGatewayTestResult(null)
                         }}
                         placeholder={
                           gatewayAuthModeDraft === 'apikey'
@@ -11269,6 +11642,7 @@ export function LiveWalletVault({
                         setGatewayHoldingsProofDraft(e.target.value)
                         setGatewayAuthDraftDirty(true)
                         setGatewayConfigError(null)
+                        setGatewayTestResult(null)
                       }}
                       placeholder="Mode 3 holdings proof (optional)"
                       aria-label="Gateway Mode 3 holdings proof header"
@@ -11279,172 +11653,39 @@ export function LiveWalletVault({
                         {gatewayConfigError}
                       </span>
                     )}
-                    <button
-                      type="button"
-                      className="lv-mini-btn"
-                      onClick={() => {
-                        const trimmedRelay = relayDraft.trim()
-                        if (isAllowedRelayUrl(trimmedRelay)) {
-                          const nextOrigin = getUrlOriginSafe(trimmedRelay)
-                          const prevOrigin = getUrlOriginSafe(relayUrl)
-                          const originChanged = nextOrigin !== prevOrigin
-                          // Atomically bind committed auth strictly to `nextOrigin` (never leak on keystroke
-                          // and never carry previous-origin credentials onto a new origin).
-                          const commitAuthMode: 'none' | 'apikey' | 'bearer' =
-                            originChanged && !gatewayAuthDraftDirty ? 'none' : gatewayAuthModeDraft
-                          const commitAuthToken =
-                            commitAuthMode === 'none' ? '' : gatewayAuthTokenDraft
-                          const rawCommitHoldingsProof =
-                            originChanged && !gatewayAuthDraftDirty
-                              ? ''
-                              : gatewayHoldingsProofDraft.trim()
-                          let commitHoldingsProof = ''
-                          if (rawCommitHoldingsProof) {
-                            try {
-                              commitHoldingsProof = normalizeGatewayHoldingsProof(rawCommitHoldingsProof)
-                            } catch {
-                              setGatewayConfigError(
-                                'Holdings proof must be a valid Audren Mode 3 compact proof header or JSON proof.',
-                              )
-                              return
-                            }
-                          }
-                          const hasAnyCred =
-                            (commitAuthMode !== 'none' && Boolean(commitAuthToken.trim())) ||
-                            Boolean(commitHoldingsProof)
-                          const commitAuthOrigin = hasAnyCred ? nextOrigin : ''
-
-                          maxSendSeqRef.current += 1
-                          maxWithdrawSeqRef.current += 1
-                          maxSwapSeqRef.current += 1
-                          setQuotingMaxSend(false)
-                          setQuotingMaxWithdraw(false)
-                          setQuotingMaxSwap(false)
-                          lastQuotedMaxWithdrawRef.current = null
-                          relayInfoSeqRef.current += 1
-                          relayInfoCacheRef.current = null
-                          relayInfoErrorCacheRef.current = null
-                          pinnedRelayerRef.current = null
-                          setGatewayHoldingsPolicy(null)
-                          setGatewayInfoError(null)
-                          setGatewayConfigError(null)
-                          setSendFeePreview(null)
-                          setWithdrawFeePreview(null)
-                          setMergeFeeApproval(null)
-
-                          setGatewayAuthMode(commitAuthMode)
-                          setGatewayAuthToken(commitAuthToken)
-                          setGatewayHoldingsProof(commitHoldingsProof)
-                          setGatewayAuthModeDraft(commitAuthMode)
-                          setGatewayAuthTokenDraft(commitAuthToken)
-                          setGatewayHoldingsProofDraft(commitHoldingsProof)
-                          setGatewayAuthDraftDirty(false)
-                          gatewayAuthRef.current = {
-                            mode: commitAuthMode,
-                            token: commitAuthToken,
-                            holdingsProof: commitHoldingsProof,
-                            origin: commitAuthOrigin,
-                          }
-                          if (commitAuthOrigin) {
-                            window.sessionStorage.setItem(GATEWAY_AUTH_ORIGIN_SESSION_KEY, commitAuthOrigin)
-                            if (commitAuthMode !== 'none' && commitAuthToken.trim()) {
-                              window.sessionStorage.setItem(GATEWAY_AUTH_MODE_SESSION_KEY, commitAuthMode)
-                              window.sessionStorage.setItem(GATEWAY_AUTH_TOKEN_SESSION_KEY, commitAuthToken)
-                            } else {
-                              window.sessionStorage.removeItem(GATEWAY_AUTH_MODE_SESSION_KEY)
-                              window.sessionStorage.removeItem(GATEWAY_AUTH_TOKEN_SESSION_KEY)
-                            }
-                            if (commitHoldingsProof) {
-                              window.sessionStorage.setItem(
-                                GATEWAY_HOLDINGS_PROOF_SESSION_KEY,
-                                commitHoldingsProof,
-                              )
-                            } else {
-                              window.sessionStorage.removeItem(GATEWAY_HOLDINGS_PROOF_SESSION_KEY)
-                            }
-                          } else {
-                            window.sessionStorage.removeItem(GATEWAY_AUTH_MODE_SESSION_KEY)
-                            window.sessionStorage.removeItem(GATEWAY_AUTH_TOKEN_SESSION_KEY)
-                            window.sessionStorage.removeItem(GATEWAY_HOLDINGS_PROOF_SESSION_KEY)
-                            window.sessionStorage.removeItem(GATEWAY_AUTH_ORIGIN_SESSION_KEY)
-                          }
-                          const isDefaultForCluster =
-                            normalizeRelayUrlForCompare(trimmedRelay) ===
-                            normalizeRelayUrlForCompare(activeDefaultRelay)
-                          setGatewayAuthEpoch((v) => v + 1)
-                          setRelayDraft(isDefaultForCluster ? activeDefaultRelay : trimmedRelay)
-                          setCustomRelayByCluster((prev) => ({
-                            ...prev,
-                            [cluster]: isDefaultForCluster ? null : trimmedRelay,
-                          }))
-                          if (isDefaultForCluster) {
-                            window.localStorage.removeItem(getRelayStorageKey(cluster))
-                          } else {
-                            window.localStorage.setItem(getRelayStorageKey(cluster), trimmedRelay)
-                          }
-                          setPendingGatewayPrompt(null)
-                          stripGatewayQueryParam()
-                          setGatewayConfigError(null)
-                          setErrorMsg(null)
-                          setShowRelayConfig(false)
-                        } else {
-                          setGatewayConfigError(
-                            'Gateway URL must be https://, http://localhost, or http://127.0.0.1 (no query or hash)',
-                          )
-                        }
-                      }}
-                    >
-                      Save gateway
-                    </button>
-                    {customRelayUrl !== null && (
+                    {gatewayTestResult && (
+                      <span
+                        className={`lv-receipt-verdict ${
+                          gatewayTestResult.ok && !gatewayTestResult.warn ? 'is-valid' : 'is-forged'
+                        }`}
+                        role="status"
+                      >
+                        {gatewayTestResult.text}
+                      </span>
+                    )}
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
+                      <button type="submit" className="lv-mini-btn is-active">
+                        Save gateway
+                      </button>
                       <button
                         type="button"
                         className="lv-mini-btn"
-                        onClick={() => {
-                          maxSendSeqRef.current += 1
-                          maxWithdrawSeqRef.current += 1
-                          maxSwapSeqRef.current += 1
-                          setQuotingMaxSend(false)
-                          setQuotingMaxWithdraw(false)
-                          setQuotingMaxSwap(false)
-                          lastQuotedMaxWithdrawRef.current = null
-                          relayInfoSeqRef.current += 1
-                          relayInfoCacheRef.current = null
-                          relayInfoErrorCacheRef.current = null
-                          pinnedRelayerRef.current = null
-                          setGatewayHoldingsPolicy(null)
-                          setGatewayInfoError(null)
-                          setGatewayConfigError(null)
-                          setSendFeePreview(null)
-                          setWithdrawFeePreview(null)
-                          setMergeFeeApproval(null)
-                          setCustomRelayByCluster((prev) => ({ ...prev, [cluster]: null }))
-                          setRelayDraft(activeDefaultRelay)
-                          setGatewayAuthMode('none')
-                          setGatewayAuthToken('')
-                          setGatewayHoldingsProof('')
-                          setGatewayAuthModeDraft('none')
-                          setGatewayAuthTokenDraft('')
-                          setGatewayHoldingsProofDraft('')
-                          setGatewayAuthDraftDirty(false)
-                          gatewayAuthRef.current = { mode: 'none', token: '', holdingsProof: '', origin: '' }
-                          window.localStorage.removeItem(getRelayStorageKey(cluster))
-                          window.localStorage.removeItem(RELAY_STORAGE_KEY)
-                          window.sessionStorage.removeItem(GATEWAY_AUTH_MODE_SESSION_KEY)
-                          window.sessionStorage.removeItem(GATEWAY_AUTH_TOKEN_SESSION_KEY)
-                          window.sessionStorage.removeItem(GATEWAY_HOLDINGS_PROOF_SESSION_KEY)
-                          window.sessionStorage.removeItem(GATEWAY_AUTH_ORIGIN_SESSION_KEY)
-                          setGatewayAuthEpoch((v) => v + 1)
-                          setPendingGatewayPrompt(null)
-                          stripGatewayQueryParam()
-                          setErrorMsg(null)
-                          setShowRelayConfig(false)
-                        }}
+                        disabled={gatewayTestPending}
+                        onClick={() => void handleTestGatewayConnection()}
                       >
-                        Reset default
+                        {gatewayTestPending ? 'Testing…' : 'Test connection'}
                       </button>
-                    )}
-                  </div>
+                      {customRelayUrl !== null && (
+                        <button
+                          type="button"
+                          className="lv-mini-btn"
+                          onClick={resetGatewayToDefault}
+                        >
+                          Reset default
+                        </button>
+                      )}
+                    </div>
+                  </form>
                 )}
                   </div>
                 </>

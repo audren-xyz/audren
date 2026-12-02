@@ -1,6 +1,6 @@
 # Audren Protocol Architecture & Cryptographic Specification
 
-This specification documents the Audren v1 (`PROTOCOL_VERSION = 1`, release `1.5.0`) zero-crank on-chain state machine, account byte layouts, inline dual-ring `GlobalRootHistory`, BN254 Groth16 4-ary Depth-20 global MASP equations, protocol-neutral `ExecViaEscrow` custody isolation invariants, zero-indexer wallet synchronization, and sBPFv3 runtime engineering implemented by `program/` (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`).
+This specification documents the Audren v1 (`PROTOCOL_VERSION = 1`, release `1.5.1`) zero-crank on-chain state machine, account byte layouts, inline dual-ring `GlobalRootHistory`, BN254 Groth16 4-ary Depth-20 global MASP equations, protocol-neutral `ExecViaEscrow` custody isolation invariants, zero-indexer wallet synchronization, and sBPFv3 runtime engineering implemented by `program/` (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`).
 
 ---
 

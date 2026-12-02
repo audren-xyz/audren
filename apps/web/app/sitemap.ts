@@ -22,7 +22,7 @@ const ENTRIES: ReadonlyArray<{
 ]
 
 export default function sitemap(): MetadataRoute.Sitemap {
-  const lastModified = new Date('2026-11-30T00:00:00Z')
+  const lastModified = new Date('2026-12-02T00:00:00Z')
   return ENTRIES.map(({ path, changeFrequency, priority }) => ({
     url: `https://audren.xyz/${path}`,
     lastModified,

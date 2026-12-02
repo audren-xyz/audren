@@ -304,7 +304,17 @@ export function GatewaysExperience() {
 
   const applyPreset = (preset: 'starter' | 'vip' | 'devnet' | 'institutional') => {
     setActivePreset(preset)
-    // Reset all compliance/geo/auth/subsidy fields cleanly so no stale rules survive preset switches
+    // Reset ALL policy builder fields cleanly so no stale overrides survive preset switches
+    setProgramId(AUDREN.programId)
+    setAllowedPools('0')
+    setFeeOwnerPubkey('')
+    setSwapWithdrawBps('25')
+    setMaxFeeBps('450')
+    setCostMultiplierBps('11500')
+    setWsolMinLamports('2000000')
+    setUsdcMinUnits('250000')
+    setFlatTollLamports('0')
+    setEnablePriceFeed(false)
     setBlockedCountries([])
     setCustomCountries('')
     setBlockedUsStates([])
@@ -313,13 +323,52 @@ export function GatewaysExperience() {
     setGeoFailClosed(true)
     setGeoBlockInfo(false)
     setEnableScreening(false)
+    setScreeningPubkeyHex('')
     setAuthMode('none')
     setAuthRequired(false)
     setRequireAuthOnInfo(false)
+    setJwtJwksUrl('')
+    setJwtIssuer('')
+    setJwtAudience('')
     setJwtKycClaim(false)
+    setUseSendRpc(true)
+    setAllowedTargets('')
+    setCorsOrigins('*')
+    setCorsExtraHeaders('')
     setEnableHoldingsGate(false)
+    setHoldingsGateGrantExempt(true)
+    setHoldingsGateAsset('SOL')
+    setHoldingsGateCustomMint('')
+    setHoldingsGateOwnershipOnly(false)
+    setHoldingsGateMin('20')
+    setHoldingsGateDomain('')
+    setHoldingsGateBucketSec('300')
+    setHoldingsGateRequireExpiry(true)
+    setHoldingsGateMaxRootAgeSlots('500')
+    setHoldingsGateMaxSubProofs('4')
+    setHoldingsGateMaxProofAgeSec('600')
+    setHoldingsGateRateLimitPerMin('30')
+    setHoldingsGateVerifyPerIpPerMin('60')
     setAllowOnboardingSubsidy(false)
     setAllowMicroSubsidy(false)
+    setMaxDailySponsoredSol('')
+    setMaxDailyExemptSol('')
+    setMaxDailyRevertBurnSol('')
+    setSponsoredPerIpHour('')
+    setSponsoredPerIpDay('')
+    setSponsoredCooldownSec('')
+    setSelfPayPerIp10m('')
+    setJwtRateLimitPerMin('')
+    setSelfPayFeeMints('')
+    setAllowedPreIxRulesJson('')
+    setRefillMinSol('')
+    setTermsUrl('')
+    setPolicyUrl('')
+    setEnableAuditWebhook(false)
+    setEnableAdminToken(false)
+    setEnableR2Audit(false)
+    setEnableRefillCron(false)
+    setEnableLookaheadCron(false)
 
     if (preset === 'starter') {
       setWorkerName('audren-gateway')
@@ -2085,21 +2134,42 @@ ${optionLines.join('\n')}
                 </div>
 
                 <div className={styles.deployCard}>
-                  <h3>Deploy Mainnet Gateway in 1 click (~45s)</h3>
+                  <h3>
+                    {cluster === 'devnet'
+                      ? 'Deploy Gateway in 1 click (Mainnet default) or Devnet via CLI'
+                      : 'Deploy Mainnet Gateway in 1 click (~45s)'}
+                  </h3>
                   <p>
-                    Pre-configured for Solana Mainnet out of the gate (working public Mainnet RPC,
-                    hybrid self-paying fees, bounded onboarding sponsorship, zero blank optional
-                    fields). Only <code>RELAYER_SECRETS_JSON</code> is needed: paste a Phantom /
-                    Solflare Base58 key, a <code>solana-keygen</code> JSON file, or generate a fresh
-                    hot keypair locally below. Fund the address with ~0.05–0.25 SOL, and swap{' '}
-                    <code>RPC_URL</code> anytime for QuickNode, Helius, or Triton.
+                    {cluster === 'devnet' ? (
+                      <>
+                        The 1-click Cloudflare button deploys the Mainnet starter out of the gate;
+                        for a Devnet sandbox, either change <code>CLUSTER</code> to{' '}
+                        <code>devnet</code> and <code>RPC_URL</code> to a Solana Devnet RPC endpoint
+                        in your fork&rsquo;s <code>cloudflare/wrangler.jsonc</code>, or deploy the
+                        Devnet <code>wrangler.prod.jsonc</code> generated above. Only{' '}
+                        <code>RELAYER_SECRETS_JSON</code> is needed (generate a fresh hot keypair
+                        locally below and fund with Devnet SOL).
+                      </>
+                    ) : (
+                      <>
+                        Pre-configured for Solana Mainnet out of the gate (working public Mainnet
+                        RPC, hybrid self-paying fees, bounded onboarding sponsorship, zero blank
+                        optional fields). Only <code>RELAYER_SECRETS_JSON</code> is needed: paste a
+                        Phantom / Solflare 64-byte Base58 key, a <code>solana-keygen</code> JSON
+                        file, or generate a fresh hot keypair locally below. Fund the address with
+                        ~0.05–0.25 SOL, and swap <code>RPC_URL</code> anytime for QuickNode, Helius,
+                        or Triton.
+                      </>
+                    )}
                   </p>
 
                   {generatedHotKey ? (
                     <div className={styles.keygenBox}>
                       <div className={styles.keygenRow}>
                         <span className={styles.fieldLabel}>
-                          1. Solana address to fund (~0.05–0.25 SOL on Mainnet)
+                          {cluster === 'devnet'
+                            ? '1. Solana address to fund (Devnet SOL airdrop)'
+                            : '1. Solana address to fund (~0.05–0.25 SOL on Mainnet)'}
                         </span>
                         <div className={styles.keygenCodeRow}>
                           <code className="mono">{generatedHotKey.pubkeyB58}</code>

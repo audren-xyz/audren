@@ -3,7 +3,7 @@
   "version": "1.5.1",
   "private": true,
   "type": "module",
-  "description": "Standalone, protocol-agnostic Solana privacy relayer for Audren (relay.audren.xyz)",
+  "description": "Bundled multi-cluster Solana privacy relayer for Audren (relay.audren.xyz)",
   "scripts": {
     "dev": "wrangler dev --port 8788",
     "typecheck": "tsc --noEmit",

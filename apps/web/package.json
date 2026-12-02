@@ -15,6 +15,7 @@
     "deploy:prod": "pnpm check && wrangler deploy --config wrangler.prod.jsonc",
     "e2e:api": "npx tsx scripts/e2e-live.ts",
     "e2e:ui": "npx tsx scripts/e2e-web-ui.ts",
+    "e2e:chaos": "npx tsx scripts/e2e-phantom-chaos.ts",
     "e2e:audit": "npx tsx scripts/e2e-full-audit.ts"
   },
   "dependencies": {
