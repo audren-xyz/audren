@@ -4,7 +4,7 @@ Read the root [`AGENTS.md`](../../AGENTS.md) first. On-chain wire layouts are ow
 
 ## 1. Runtime Architecture & Boundaries
 
-- **Published `@audren-xyz/sdk` dependency:** `apps/web` consumes the published `"@audren-xyz/sdk": "^1.5.7"` package from npm (not `file:../../packages/sdk`). After publishing a new `@audren-xyz/sdk` release (see [`packages/sdk/AGENTS.md`](../../packages/sdk/AGENTS.md#3-publishing--upgrading-audren-xyzsdk-on-npm)), upgrade `apps/web` with `CI=1 npx --yes pnpm@10 --dir apps/web update @audren-xyz/sdk --latest` so `apps/web/pnpm-lock.yaml` stays pinned under CI's Node `22+` / **`pnpm 10`** requirement.
+- **Published `@audren-xyz/sdk` dependency:** `apps/web` consumes the published `"@audren-xyz/sdk": "^1.5.8"` package from npm (not `file:../../packages/sdk`). After publishing a new `@audren-xyz/sdk` release (see [`packages/sdk/AGENTS.md`](../../packages/sdk/AGENTS.md#3-publishing--upgrading-audren-xyzsdk-on-npm)), upgrade `apps/web` with `CI=1 npx --yes pnpm@10 --dir apps/web update @audren-xyz/sdk --latest` so `apps/web/pnpm-lock.yaml` stays pinned under CI's Node `22+` / **`pnpm 10`** requirement.
 - **Cloudflare Worker with Static Assets:** Next.js 16 exports static pages to `out/` (`output: 'export'`), served behind `worker/index.ts` (`run_worker_first: true`). Tracked `wrangler.jsonc` is 100% open-source and self-hostable (zero `account_id`, zero `routes`, zero private RPC hostnames — enforced by `idl/verify-idl.py`); operator production overrides (custom domains, `account_id`, optional private service bindings, `CANONICAL_HOST`, `TOKEN_GATEWAY_ORIGIN`) live strictly in gitignored `wrangler.prod.jsonc` (`pnpm deploy:prod`).
 - **`next dev` vs `wrangler dev`:** `pnpm dev` (`next dev --port 3040`) serves **only** static Next.js pages — `/api/*` endpoints do NOT exist on port `3040`. To test `/api/*` locally (including `pnpm e2e:api`, which defaults `BASE_URL=http://127.0.0.1:8787`), copy `.dev.vars.example` to gitignored `.dev.vars`, run `pnpm build`, and start `npx wrangler dev` (port `8787`).
 - **Clear separation between `apps/web` and Audren Gateways (`audren-xyz/gateway`):**
@@ -34,7 +34,7 @@ Read the root [`AGENTS.md`](../../AGENTS.md) first. On-chain wire layouts are ow
 
 ## 4. WASM Prover & Immutable `/wasm/*` Cache-Busting Checklist
 
-`public/_headers` serves `/wasm/*` with `Cache-Control: public, max-age=31536000, immutable`. `public/wasm/prover-worker.js` fails closed on byte-length or SHA-256 mismatch (`CANONICAL_WASM_BYTES = 2440431`, `CANONICAL_WASM_SHA256 = 70e4e1ce...`, `CANONICAL_PK_BYTES = 3927280`, `CANONICAL_PK_SHA256 = 2b22603e...`).
+`public/_headers` serves `/wasm/*` with `Cache-Control: public, max-age=31536000, immutable`. `public/wasm/prover-worker.js` fails closed on byte-length or SHA-256 mismatch (`CANONICAL_WASM_BYTES = 2440431`, `CANONICAL_WASM_SHA256 = 6e0e5ed2...`, `CANONICAL_PK_BYTES = 3927280`, `CANONICAL_PK_SHA256 = 2b22603e...`).
 
 Whenever `audren_circuits.wasm`, `audren_joinsplit.pk`, or `public/wasm/prover-worker.js` changes, you MUST update the `?v=<first-8-hex>` cache-busters & pins across ALL of these files (enforced by `idl/verify-idl.py`):
 1. `packages/sdk/wasm/audren_circuits.wasm` == `apps/web/public/wasm/audren_circuits.wasm`, `crates/audren-circuits/params/audren_joinsplit.pk` == `packages/sdk/wasm/audren_joinsplit.pk` == `apps/web/public/wasm/audren_joinsplit.pk`, and `packages/sdk/src/constants.ts` (`CANONICAL_WASM_*`, `CANONICAL_PK_*`)

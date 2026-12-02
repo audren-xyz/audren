@@ -97,7 +97,7 @@ async function main() {
   if (
     !workerJs.includes('wasm_prove_joinsplit') ||
     !workerJs.includes('wasm_load_pk_compressed') ||
-    !workerJs.includes('?v=70e4e1ce') ||
+    !workerJs.includes('?v=6e0e5ed2') ||
     !workerJs.includes('WebAssembly.RuntimeError')
   ) {
     throw new Error('Invalid or stale /wasm/prover-worker.js payload')
