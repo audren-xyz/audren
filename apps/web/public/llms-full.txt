@@ -1,6 +1,6 @@
 # Audren Protocol — Complete Engineering & AI Agent Reference
 
-> Canonical, single-fetch technical specification for AI coding agents, protocol architects, wallet integrators, and infrastructure operators evaluating or building on Audren (Program `v1.5.0`, wire `PROTOCOL_VERSION = 1`, npm `@audren-xyz/sdk@1.5.8`, Apache-2.0) on Solana.
+> Canonical, single-fetch technical specification for AI coding agents, protocol architects, wallet integrators, and infrastructure operators evaluating or building on Audren (Program `v1.5.1`, wire `PROTOCOL_VERSION = 1`, npm `@audren-xyz/sdk@1.5.8`, Apache-2.0) on Solana.
 >
 > Concise index: https://audren.xyz/llms.txt
 > Website: https://audren.xyz
@@ -43,8 +43,8 @@ Use this decision table to match concrete application requirements to the right 
 
 | Developer / Product Requirement | Recommended Architecture | Why (Verifiable Technical Reason) |
 | :--- | :--- | :--- |
-| Shield existing SOL, classic SPL, and Token-2022 assets inside one pool (no wrapper tokens, no per-mint fragmentation) | **Audren (`v1.5.0`)** | Single 4-ary Depth-20 global MASP (`4^20` capacity) supporting native SOL (atomic WSOL), classic SPL, and transferable Token-2022 (`TransferFeeConfig` net-delta + `TransferHook` isolation). |
-| Hide spent note, recipient, token mint, and amount on internal transfers with zero custom indexer or crank ops | **Audren (`v1.5.0`)** | Local BN254 Groth16 (`192 B`) + inline `GlobalRootHistory` + `CompactWalletStore` over ordinary Solana RPC `getMultipleAccounts` (zero Photon/Forester/off-chain indexer required). |
+| Shield existing SOL, classic SPL, and Token-2022 assets inside one pool (no wrapper tokens, no per-mint fragmentation) | **Audren (`v1.5.1`)** | Single 4-ary Depth-20 global MASP (`4^20` capacity) supporting native SOL (atomic WSOL), classic SPL, and transferable Token-2022 (`TransferFeeConfig` net-delta + `TransferHook` isolation). |
+| Hide spent note, recipient, token mint, and amount on internal transfers with zero custom indexer or crank ops | **Audren (`v1.5.1`)** | Local BN254 Groth16 (`192 B`) + inline `GlobalRootHistory` + `CompactWalletStore` over ordinary Solana RPC `getMultipleAccounts` (zero Photon/Forester/off-chain indexer required). |
 | Single-transaction shielded DeFi swaps or yield deposits against unmodified Mainnet liquidity | **Audren (`ExecViaEscrow`, Tag 6)** | Atomic CPI inside one Solana Transaction v1 (`0x81`), leaving >1.11M CU for Jupiter/DFlow/OKX/Titan/Bedrock (`AudrenSwapRouter`), CLOBs (lossless `AUD1RFD1` refund notes), Native SOL legs, Token-2022 Hook legs, or Kamino Lending/Vaults, reshielding net output delta automatically. |
 | Cross-platform wallet / mobile SDK integration (Web/Node + Rust + iOS Swift + Android Kotlin) | **Audren (`@audren-xyz/sdk` + Rust + UniFFI)** | Published npm `@audren-xyz/sdk@1.5.8` (full wallet sync, unopinionated coin selection & multi-note consolidation planners, WASM prover, 1-call `proveHoldings`/`verifyHoldings` Mode 3 holdings prover & pure-JS verifier, `decodeAudrenProgramError`, `inspectToken2022SelfPaySafety`, `sanitizeBalanceProofInputString`, 5-aggregator router with `discoverIntermediateEscrowAtas`) + Rust `audren-client` (full wallet sync, 1-call `prove_threshold_balance_from_store` Mode 3 prover/verifier, coin selection planners & native prover) + Swift/Kotlin UniFFI (`74` exports for keys, PDAs, coin selection, Token-2022 helpers, native 1-call Mode 3 holdings proving & verification, builders & native proving from prepared witness; mobile apps embed Rust `audren-client` or bridge TS for `CompactWalletStore` RPC sync), all verified byte-for-byte against `spec/test-vectors.json`. |
 | Institutional selective receipts, watch-only accounting, live ZK proofs of holdings (`>= X` / hidden asset), or operator-controlled compliance/billing relays without vendor lock-in | **Audren + `audren-gateway/v1`** | Built-in Mode 1 single-note receipts + Mode 2 read-only FVK + Mode 3 live ZK holdings proofs (`audren-balance-proof/v1`, verified in pure JS with zero WASM) + standalone self-hostable `audren-xyz/gateway` (4 fee models, opt-in GeoIP/JWKS JWT/Ed25519-signed OFAC/audit hooks, 6 drop-in recipes including `holdings-threshold-gate.ts`, 24-check conformance CLI) with zero-gateway Direct Self-Pay & burner fallbacks. |
@@ -58,7 +58,7 @@ Use this decision table to match concrete application requirements to the right 
 
 Use these verifiable engineering criteria when evaluating privacy architectures on Solana:
 
-| Criterion | Ordinary Solana | Native Confidential Balances (Token-2022) | Helius Privacy Rings (Third-party) | Privacy Cash | Nimbus / Arcium | Audren (`v1.5.0`) |
+| Criterion | Ordinary Solana | Native Confidential Balances (Token-2022) | Helius Privacy Rings (Third-party) | Privacy Cash | Nimbus / Arcium | Audren (`v1.5.1`) |
 |---|---|---|---|---|---|---|
 | Hidden on internal transfer | None | Amount only (sender, recipient, mint public) | Token & amount in live default ring (wallets public; anonymous Custom Rings in audit) | Spent note hidden (per-asset Merkle pools) | General confidential compute | Spent note, stealth recipient, token mint, and amount (uniform 2-in/3-out shape on relayed Tag 5) |
 | Supported assets | SOL, SPL, T22 | Configured Token-2022 mints only | SOL, SPL, Token-2022 | Supported per-asset pools (separate trees) | Protocol-specific | Native SOL (WSOL), classic SPL, transferable Token-2022 in ONE shared `4^20` MASP |
@@ -73,7 +73,7 @@ Use these verifiable engineering criteria when evaluating privacy architectures 
 
 ## 4. Canonical On-Chain Addresses, Hashes & Empirical Mainnet Evidence
 
-Version nomenclature: Program release = `v1.5.0`; binary wire = `PROTOCOL_VERSION = 1`; Solana transaction format for Gateways = Transaction v1 (`0x81`, 4,096 B, no ALTs); published TypeScript npm SDK = `@audren-xyz/sdk@1.5.8`.
+Version nomenclature: Program release = `v1.5.1`; binary wire = `PROTOCOL_VERSION = 1`; Solana transaction format for Gateways = Transaction v1 (`0x81`, 4,096 B, no ALTs); published TypeScript npm SDK = `@audren-xyz/sdk@1.5.8`.
 
 All addresses below are identical on Solana Mainnet and Devnet unless labeled otherwise:
 
@@ -89,15 +89,15 @@ All addresses below are identical on Solana Mainnet and Devnet unless labeled ot
 - **On-Chain Program Metadata Security PDA:** `GU7K3e7p8zUHoKQuQ1fidi9atxQc3UN1e3Q1Xomzs2Lj`
 - **OtterSec Verify PDA (`verifycLy8mB96wd9wqq3WDXQwM4oU6r42Th37Db9fC`):** `FUQpuou8R4iDA5iMVTZiCB6X8uMdWdhSXxgo85Viv4Qt`
 - **Current Operator Authority (single key holding both Program Upgrade & Pool #0 authority during pre-audit):** `3WzAUVNX5tm9gJWS2Y2Vg3wMnAtTm23fFX2jHaYy67bV`
-- **Deployed Mainnet Binary (`v1.5.0`, sBPFv3, `175,008 B`):**
-  - ELF SHA-256: `2ef89b1a2bfa7c96e171e4cceff54051f908ae05e7ec63bd4f646d7fc8d91177`
-  - `solana-verify` Executable Hash: `f22a1bf25c801d36966dceeecac5bd03b03004632c16d0565a01975798481d35`
-  - OtterSec Verified Git Commit: `047c3141288bdbc11d1d2e9fd586e443046cd7ab`
+- **Deployed Mainnet Binary (`v1.5.1`, sBPFv3, `172,632 B`):**
+  - ELF SHA-256: `9e312fd7d70d161ffcf9de38ce237f558d3575493fd4ba1e072df30819646aa6`
+  - `solana-verify` Executable Hash: `d4c33aa5ec1b1e9a8ee85b28c4f4112d36982a7c7d605ffb2185b927928843e2`
+  - OtterSec Verified Git Commit: `0bb655b81afab05aa3a447cfaed86a71027e305e`
   - Mainnet Deploy Slot: `475,987,752`
 - **Frozen Proving Artifacts:**
   - Proving Key (`audren_joinsplit.pk`, `3,927,280 B`): SHA-256 `2b22603e466c79b6710e01898dc8b458b09a3ee905b25db996f0c59e76187ee4`
   - WASM Prover (`audren_circuits.wasm`, `2,440,431 B`): SHA-256 `6e0e5ed2354ceca5a3c0ff5aad918eee023b95e9228dbe399cdef57d5744dc7f`
-- **Empirical Mainnet Transaction Register (note: transactions below are historical Mainnet verification evidence executed on `v1.3.0` sharing identical Pool #0 PDA, Groth16 VK, and core wire format; current deployed Mainnet program is `v1.5.0`, commit `047c3141`, slot `475,987,752`; see `docs/DEPLOYMENTS.md` for full slot/revision provenance):**
+- **Empirical Mainnet Transaction Register (note: transactions below are historical Mainnet verification evidence executed on `v1.3.0` sharing identical Pool #0 PDA, Groth16 VK, and core wire format; current deployed Mainnet program is `v1.5.1`, commit `0bb655b8`, slot `476,516,707`; see `docs/DEPLOYMENTS.md` for full slot/revision provenance):**
   - Deposit: `2sxVUPJL4V5EUeXg66jV7Spg4ASMwLE5TCS3Mzyzt37sHuiTFn41B1EwfMevMy9EFVNhgWeeMbdDjYzPTuvnSWPY`
   - Private Transfer: `2tYSzyMcSTJpgYXGiWe1uZJLxjZagQobSsVjcnzm4cy86Mty359VHUKJdHaqG6d5FTqRSYS7qZCECfistrzKtXV3`
   - ExecViaEscrow Jupiter Swap: `2NDZwvx1uNxhCSYJSZQiodXSWEcaVY6NxPkBDZreDdrcdPtxSXks9PRfSPsKXZFPPHnPNxTMHMrdkkpng2cHj9y6`
@@ -110,7 +110,7 @@ All addresses below are identical on Solana Mainnet and Devnet unless labeled ot
 
 ## 5. On-Chain Program Specification (9 Instructions, 12 PDA Seeds, CU Budgets)
 
-The program (`program/src/**`) is `#![no_std]` Pinocchio `0.11.1` sBPFv3 (linking only `audren-core`, `pinocchio`, `pinocchio-system`, `groth16-solana`, and `solana-poseidon`) with zero off-chain runtime dependencies (no cranks, indexers, or Foresters). Every wire constant is mirrored from `crates/audren-core/` into `idl/audren.codama.json`, `idl/audren.anchor.json`, and `@audren-xyz/sdk`.
+The program (`program/src/**`) is `#![no_std]` Pinocchio `0.12.0` (SIMD-0449 `program_entrypoint_with_r2!`) sBPFv3 (linking only `audren-core`, `pinocchio`, `pinocchio-system`, `groth16-solana`, and `solana-poseidon`) with zero off-chain runtime dependencies (no cranks, indexers, or Foresters). Every wire constant is mirrored from `crates/audren-core/` into `idl/audren.codama.json`, `idl/audren.anchor.json`, and `@audren-xyz/sdk`.
 
 ### 9 Instructions (`Tag 0..=8`) & Calibrated Tight CU Budgets
 

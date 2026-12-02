@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Live Cluster Pool #0 Initializer, v1.5.0 `GlobalRootHistory` Migrator & Full Empirical On-Chain E2E Suite.
+ * Live Cluster Pool #0 Initializer, v1.5.1 `GlobalRootHistory` Migrator & Full Empirical On-Chain E2E Suite.
  *
  * Uses `@audren-xyz/sdk` + `@audren-xyz/sdk/prover` (WASM) over real Solana Transaction v1 (`0x81`)
  * against Devnet or Mainnet:
@@ -604,7 +604,7 @@ async function main() {
   ).address;
   const bal = await rpc('getBalance', [payerStr, { commitment: 'confirmed' }]);
 
-  console.log(`\n=== Audren v1.5.0 Live Empirical E2E (${CLUSTER.toUpperCase()}) ===`);
+  console.log(`\n=== Audren v1.5.1 Live Empirical E2E (${CLUSTER.toUpperCase()}) ===`);
   console.log(`Program ID     : ${PROGRAM_ID}`);
   console.log(`Pool #0 PDA    : ${poolPda}`);
   console.log(`Roots PDA      : ${rootsPda}`);

@@ -1,10 +1,10 @@
 # `program/` — On-Chain Solana sBPFv3 Program Agent Rules
 
-Read the root [`AGENTS.md`](../AGENTS.md) first. This directory holds the isolated `#![no_std]` Solana sBPFv3 program (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`, `pinocchio 0.11.1`, `groth16-solana`).
+Read the root [`AGENTS.md`](../AGENTS.md) first. This directory holds the isolated `#![no_std]` Solana sBPFv3 program (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`, `pinocchio 0.12.0` SIMD-0449 `r2` entrypoint, `groth16-solana`).
 
 ## 1. Frozen Release & Isolated Workspace Boundaries
 
-- **Frozen on-chain binary:** Do **not** modify `program/src/lib.rs`, `program/Cargo.toml`, or `program/src/vk_generated.rs` unless executing a deliberate, audited protocol upgrade (see [`docs/DEPLOYMENTS.md`](../docs/DEPLOYMENTS.md)). The currently deployed Mainnet & Devnet binary is `175,008 B` (OtterSec verified commit `047c3141288bdbc11d1d2e9fd586e443046cd7ab`, `solana-verify` hash `f22a1bf25c801d36966dceeecac5bd03b03004632c16d0565a01975798481d35`).
+- **Frozen on-chain binary:** Do **not** modify `program/src/lib.rs`, `program/Cargo.toml`, or `program/src/vk_generated.rs` unless executing a deliberate, audited protocol upgrade (see [`docs/DEPLOYMENTS.md`](../docs/DEPLOYMENTS.md)). The currently deployed Mainnet & Devnet binary is `172,632 B` (OtterSec verified commit `0bb655b81afab05aa3a447cfaed86a71027e305e`, `solana-verify` hash `d4c33aa5ec1b1e9a8ee85b28c4f4112d36982a7c7d605ffb2185b927928843e2`).
 - **Frozen `vk_generated.rs` SHA-256 pin:** `ceremony/transcript.json` pins `vk_generated_rs_sha256` (`a93911a19ea782bf276f8325e9e97f21fd4004372919bf3ca2a38a9851e668e8`), enforced by `ceremony verify` and `idl/verify-idl.py`. Never regenerate `program/src/vk_generated.rs` with `gen_vk` or `ceremony export` unless adopting a brand-new ceremony.
 - **Excluded from root workspace:** `program/` has its own `Cargo.toml` and `Cargo.lock` (isolated from host `ark-groth16`/`litesvm` dependencies and intentionally excluded from `.github/dependabot.yml`). Always pass `--manifest-path program/Cargo.toml` when running `cargo check`, `cargo clippy`, or `cargo test`.
 - **Metadata pins checked by `idl/verify-idl.py`:** Keep `[lib] name = "audren"`, `[workspace.metadata.cli] solana = "4.3.0"`, and the embedded `.security.txt` (`link_section = ".security.txt"`, `email:security@audren.xyz`, `env!("CARGO_PKG_VERSION")`).

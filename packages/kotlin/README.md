@@ -1,6 +1,6 @@
 # `xyz.audren.sdk` — Audren Kotlin SDK (Android & JVM)
 
-Native Kotlin SDK (`xyz.audren:audren-sdk-kotlin:1.5.0`) for **Audren** (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`), targeting **Android (API 24+)** and **JVM 21+** (**Gradle `9.7.1`**, no `./gradlew` wrapper).
+Native Kotlin SDK (`xyz.audren:audren-sdk-kotlin:1.5.1`) for **Audren** (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`), targeting **Android (API 24+)** and **JVM 21+** (**Gradle `9.7.1`**, no `./gradlew` wrapper).
 
 Backed by the canonical Rust core (`crates/client` + `crates/audren-circuits` via `crates/audren-ffi` + UniFFI + JNA `5.15.0`) with **74 zero-panic exports** (**60 fallible** `@Throws(AudrenFfiException::class)` functions + **14 pure infallible** helpers, Bech32m low-order X25519 `view_pk` rejection, `<REDACTED>` `toString()` overrides on `FfiAudrenKeys` / `FfiDefiSessionKeypair` / `FfiFullViewingKey`, unopinionated coin selection & consolidation planning via `planMultiNoteSpendFfi`, native 1-call Mode 3 live ZK holdings proving/planning/verification/challenge/header codecs via `proveThresholdBalanceFromStoreFfi` & `deriveGatewayHoldingsChallengeFfi`, Token-2022 self-pay/hook helpers, and protocol-neutral `ExecViaEscrow` flags & `extraWritablePubkeys` on `FfiExecCtxHashParams` / `FfiExecViaEscrowParams`) so Android wallets and JVM backends run native local BN254 Groth16 proving (`17,861` R1CS, 4-ary Depth-20 global MASP, 16-lane-capable architecture) with zero cryptographic re-implementation drift. Verified byte-for-byte against [`spec/test-vectors.json`](../../spec/test-vectors.json) on every CI run.
 
@@ -32,7 +32,7 @@ cargo build -p audren-ffi --release
 
 ## Packaging for JVM & Android (`jniLibs`)
 
-`xyz.audren:audren-sdk-kotlin:1.5.0` is not yet published to Maven Central; include it via Gradle composite build in your `settings.gradle.kts`:
+`xyz.audren:audren-sdk-kotlin:1.5.1` is not yet published to Maven Central; include it via Gradle composite build in your `settings.gradle.kts`:
 
 ```kotlin
 includeBuild("/path/to/audren/packages/kotlin")
@@ -55,7 +55,7 @@ android {
 }
 
 dependencies {
-    implementation("xyz.audren:audren-sdk-kotlin:1.5.0") {
+    implementation("xyz.audren:audren-sdk-kotlin:1.5.1") {
         exclude(group = "net.java.dev.jna", module = "jna")
     }
     implementation("net.java.dev.jna:jna:5.15.0@aar")

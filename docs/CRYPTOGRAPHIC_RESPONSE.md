@@ -1,6 +1,6 @@
 # Audren Cryptographic Incident Response Runbook (Standby)
 
-**Protocol Target:** Audren `v1.5.0` (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`, `ProgramData` `Gj4hW4KuMTNR9YTPmixRPsNcMNwRvYTXdksxLgoGRiVM`)  
+**Protocol Target:** Audren `v1.5.1` (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`, `ProgramData` `Gj4hW4KuMTNR9YTPmixRPsNcMNwRvYTXdksxLgoGRiVM`)  
 **Scope:** Standby operator playbooks for cryptographic primitive breaks or severe security-level erosion. Do **not** execute destructive on-chain freeze steps during normal `T0` operations.
 
 See [`SECURITY.md`](../SECURITY.md) for disclosure contacts and [`docs/DEPLOYMENTS.md`](./DEPLOYMENTS.md) for canonical cluster addresses and upgrade prerequisites.
@@ -102,7 +102,7 @@ Because full-exit `Transact` intentionally remains open under `SetPaused(true)`,
 2. **`T+2min`: Deploy an emergency freeze ELF using the pre-warmed offline sBPFv3 toolchain:**
    - **Capacities & rent (empirically verified on Mainnet):**
      - On-chain `ProgramData` (`Gj4hW4KuMTNR9YTPmixRPsNcMNwRvYTXdksxLgoGRiVM`) allocated length: **`295,312 B`** (`0x48190`) — ample headroom for any freeze or upgraded ELF without `solana program extend`.
-     - Current `v1.5.0` ELF headroom: on-chain `ProgramData` (`295,312 B`) comfortably covers the `175,008 B` binary (`solana rent 175045` ≈ `1.22 SOL` for the `175,008 B` ELF + `37 B` buffer header; keep `>= 1.5 SOL` on the upgrade authority to cover buffer rent + priority fees comfortably; buffer rent is refunded upon deploy).
+     - Current `v1.5.1` ELF headroom: on-chain `ProgramData` (`295,312 B`) comfortably covers the `172,632 B` binary (`solana rent 172669` ≈ `1.20 SOL` for the `172,632 B` ELF + `37 B` buffer header; keep `>= 1.5 SOL` on the upgrade authority to cover buffer rent + priority fees comfortably; buffer rent is refunded upon deploy).
    - **Pre-warmed local offline build check (non-mutating, verified in `/tmp`):**
      ```bash
      TMP_OUT="$(mktemp -d /tmp/audren-offline-check.XXXXXX)"
