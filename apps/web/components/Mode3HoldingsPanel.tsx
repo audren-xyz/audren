@@ -358,33 +358,82 @@ function formatHumanRelativeAge(sec: number): string {
   return `${years} ${years === 1 ? 'year' : 'years'} ago`
 }
 
-function formatFriendlyVerificationError(err: unknown): string {
-  if (err instanceof AudrenBalanceProofError && err.code === 'EXPIRED') {
-    const unixMatch = /at Unix (\d+)/i.exec(err.message)
-    const agoMatch = /\((\d+)s ago/i.exec(err.message)
-    if (unixMatch) {
-      const expSec = Number(unixMatch[1])
-      const dateStr =
-        Number.isFinite(expSec) && expSec > 0
-          ? new Date(expSec * 1000).toLocaleString('en-US', {
-              year: 'numeric',
-              month: 'short',
-              day: 'numeric',
-              hour: '2-digit',
-              minute: '2-digit',
-              timeZone: 'UTC',
-              hour12: false,
-            }) + ' UTC'
-          : null
-      const ageStr = agoMatch ? formatHumanRelativeAge(Number(agoMatch[1])) : null
-      if (dateStr && ageStr) {
-        return `Proof expired on ${dateStr} (${ageStr}). Wall-clock replay protection rejected it; generate a fresh proof.`
+function formatFriendlyVerificationError(err: unknown, meta?: Mode3TokenMeta | null): string {
+  if (err instanceof AudrenBalanceProofError) {
+    const msg = err.message
+    switch (err.code) {
+      case 'EXPIRED': {
+        if (/no expiry|expiresAtUnix\s*=\s*0/i.test(msg)) {
+          return 'This proof has no expiration time, and "Require non-expired proof" is enabled.'
+        }
+        const unixMatch = /at Unix (\d+)/i.exec(msg)
+        const agoMatch = /\((\d+)s ago/i.exec(msg)
+        if (unixMatch) {
+          const expSec = Number(unixMatch[1])
+          const dateStr =
+            Number.isFinite(expSec) && expSec > 0
+              ? new Date(expSec * 1000).toLocaleString('en-US', {
+                  year: 'numeric',
+                  month: 'short',
+                  day: 'numeric',
+                  hour: '2-digit',
+                  minute: '2-digit',
+                  timeZone: 'UTC',
+                  hour12: false,
+                }) + ' UTC'
+              : null
+          const ageStr = agoMatch ? formatHumanRelativeAge(Number(agoMatch[1])) : null
+          if (dateStr && ageStr) {
+            return `Proof expired on ${dateStr} (${ageStr}). Wall-clock replay protection rejected it; generate a fresh proof.`
+          }
+          if (dateStr) {
+            return `Proof expired on ${dateStr}. Generate a fresh proof.`
+          }
+        }
+        return 'This balance proof has expired. Generate a fresh proof.'
       }
-      if (dateStr) {
-        return `Proof expired on ${dateStr}. Generate a fresh proof.`
+      case 'NOTE_SPENT':
+        return 'One or more notes backing this proof have already been spent on Solana, so the live balance claim is no longer active.'
+      case 'ROOT_MISMATCH':
+        return 'This proof references an older or unrecognized Solana pool state. Ask the prover to sync and generate a fresh proof.'
+      case 'INVALID_FORMAT':
+        if (/expiresAtUnix|requireExpiry/i.test(msg)) {
+          return 'This proof has no expiration time, and "Require non-expired proof" is enabled.'
+        }
+        if (/challenge/i.test(msg)) {
+          return 'Invalid challenge format. Enter a 64-character hex string or leave blank.'
+        }
+        if (/mint/i.test(msg)) {
+          return 'Invalid token mint address. Paste a valid Solana mint address or leave blank.'
+        }
+        return 'Could not read this proof. Make sure you pasted the complete proof token or JSON.'
+      case 'INVALID_PROOF': {
+        if (/verifierDomain|domain mismatch/i.test(msg)) {
+          return 'Verifier domain mismatch: this proof was generated for a different website or app.'
+        }
+        if (/challenge mismatch/i.test(msg)) {
+          return 'Challenge mismatch: this proof was generated for a different verification challenge.'
+        }
+        if (/mint mismatch|expected\.mint/i.test(msg)) {
+          return 'Token mismatch: this proof is for a different token than the one you required.'
+        }
+        const thrMatch =
+          /proof proves >=\s*(\d+),\s*verifier requires >=\s*(\d+)/i.exec(msg) ??
+          /proves (\d+) < required (\d+)/i.exec(msg)
+        if (thrMatch) {
+          if (meta && meta.decimalsKnown !== false) {
+            return `Proof only proves at least ${formatBaseUnits(BigInt(thrMatch[1]!), meta.decimals)} ${meta.symbol}, which is below your required ${formatBaseUnits(BigInt(thrMatch[2]!), meta.decimals)} ${meta.symbol}.`
+          }
+          return 'The proven balance is lower than your required minimum threshold.'
+        }
+        if (/minThreshold|threshold/i.test(msg)) {
+          return 'The proven balance does not meet your required minimum threshold.'
+        }
+        return 'Cryptographic verification failed: the zero-knowledge proof is invalid or was tampered with.'
       }
+      case 'RPC_ERROR':
+        return 'Could not reach Solana RPC to check live unspentness. Retry or use "Verify crypto (offline)".'
     }
-    return 'This balance proof has expired. Generate a fresh proof.'
   }
   return err instanceof Error ? err.message : 'Holdings proof verification failed.'
 }
@@ -564,7 +613,7 @@ export function Mode3HoldingsPanel({
   const proverDisabledReason = useMemo(() => {
     if (!activeGroup || !activeMeta) return null
     if (proofKind === 'threshold' && activeMeta.decimalsKnown === false) {
-      return `Token decimals for ${activeMeta.symbol} are unknown. Resolve metadata on the balance card or switch to "Hidden asset" mode.`
+      return `Token decimals for ${activeMeta.symbol} are unknown. Click "Resolve token decimals" on the balance card or switch to "Hidden asset (amount secret)" mode.`
     }
     if (proofKind === 'threshold' && !thresholdText.trim()) {
       return `Enter a minimum ${activeMeta.symbol} amount (or tap 25% / 50% / 100%).`
@@ -588,7 +637,7 @@ export function Mode3HoldingsPanel({
       }
       if (extra.kind === 'threshold') {
         if (em.decimalsKnown === false) {
-          return `Token decimals for ${em.symbol} are unknown. Switch that claim to "Hidden asset" mode.`
+          return `Token decimals for ${em.symbol} are unknown. Switch that claim to "Hidden asset (amount secret)" mode.`
         }
         if (!extra.thresholdText.trim()) {
           return `Enter a minimum ${em.symbol} amount for your extra portfolio claim.`
@@ -839,6 +888,7 @@ export function Mode3HoldingsPanel({
       setVerifyDetail(null)
       setVerifiedClaim(null)
       const t0 = nowMs()
+      let activeVerifyMeta: Mode3TokenMeta | null = verifierPreviewMeta
       try {
         const raw = overrides?.rawInput ?? verifyInput
         const parsedBundle = parseProofBundleFriendly(raw, showProver)
@@ -1064,8 +1114,23 @@ export function Mode3HoldingsPanel({
         const proof = parsedBundle.proof
         const expDomain = rawDom.trim() ? normalizeHostnameInput(rawDom) : proof.verifierDomain
         const expChallenge = (rawChal.trim() || proof.challengeHex).replace(/^0x/i, '')
+        if (rawChal.trim() && !/^[0-9a-fA-F]{64}$/.test(expChallenge)) {
+          throw new Error('Expected challenge must be a 64-character hex string (or leave blank to check the proof’s own challenge).')
+        }
         const expMint = rawMint.trim() || proof.mint
+        if (rawMint.trim()) {
+          let mintValid = false
+          try {
+            mintValid = base58Decode(expMint).byteLength === 32
+          } catch {
+            mintValid = false
+          }
+          if (!mintValid) {
+            throw new Error('Expected token mint is not a valid Solana address (or leave blank to accept any token).')
+          }
+        }
         let meta: Mode3TokenMeta = getTokenMeta(expMint)
+        activeVerifyMeta = meta
 
         let expThresholdBase: string
         if (!rawThr.trim()) {
@@ -1159,7 +1224,7 @@ export function Mode3HoldingsPanel({
         }
         setVerifyVerdict('invalid')
         setVerifyErrorCode(err instanceof AudrenBalanceProofError ? err.code : null)
-        setVerifyDetail(formatFriendlyVerificationError(err))
+        setVerifyDetail(formatFriendlyVerificationError(err, activeVerifyMeta))
       } finally {
         if (verifySeqRef.current === mySeq) {
           setVerifying(false)
@@ -1177,6 +1242,7 @@ export function Mode3HoldingsPanel({
       requireExpiry,
       getTokenMeta,
       activeCluster,
+      verifierPreviewMeta,
     ],
   )
 

@@ -1007,6 +1007,31 @@ async function ensureLanePagesPreIxs(params: {
   return ixs
 }
 
+function formatAudrenAddressError(rawInput: string, err?: unknown): string {
+  const trimmed = rawInput.trim()
+  if (!trimmed) return 'Enter a valid Audren private address starting with aud1…'
+  if (/^https?:\/\//i.test(trimmed)) {
+    return 'That looks like a URL. Paste an Audren private address starting with aud1…'
+  }
+  if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(trimmed)) {
+    try {
+      if (base58Decode(trimmed).byteLength === 32) {
+        return 'That looks like a public Solana wallet address, not an Audren private address (aud1…). To send to a public Solana wallet, use the Withdraw tab instead.'
+      }
+    } catch {
+      // fall through
+    }
+  }
+  if (!trimmed.toLowerCase().startsWith('aud1')) {
+    return 'Audren private addresses start with aud1… (for public Solana wallets, use the Withdraw tab).'
+  }
+  const detail = err instanceof Error ? err.message : ''
+  if (/checksum/i.test(detail)) {
+    return 'That aud1… address has a typo (checksum mismatch). Double-check or copy it again.'
+  }
+  return 'Invalid Audren private address. Make sure you copied the complete aud1… address.'
+}
+
 export interface LiveWalletVaultProps {
   onUnsavedEphemeralChange?: (unsaved: boolean) => void
   onOpenSandbox?: () => void
@@ -1029,6 +1054,7 @@ export function LiveWalletVault({
   const walletReconnectEpochRef = useRef<number>(0)
   const [connecting, setConnecting] = useState(false)
   const [showLockedRestore, setShowLockedRestore] = useState(false)
+  const [showSwitchWallets, setShowSwitchWallets] = useState(false)
 
   const [unlockSource, setUnlockSource] = useState<UnlockSource>(null)
   const unlockSourceRef = useRef<UnlockSource>(null)
@@ -2056,6 +2082,7 @@ export function LiveWalletVault({
         walletReconnectEpochRef.current += 1
         connectedAddrRef.current = null
         setConnected(null)
+        setShowSwitchWallets(false)
         try {
           window.localStorage.removeItem('audren_last_wallet_name_v1')
         } catch {
@@ -3062,14 +3089,7 @@ export function LiveWalletVault({
       parseAudrenAddress(trimmed)
       return { valid: true, error: null as string | null }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      if (/checksum/i.test(msg)) {
-        return {
-          valid: false,
-          error: 'Invalid Bech32m checksum in aud1 address: check for typos before sending.',
-        }
-      }
-      return { valid: false, error: msg }
+      return { valid: false, error: formatAudrenAddressError(trimmed, err) }
     }
   }, [sendRecipient])
 
@@ -4362,7 +4382,7 @@ export function LiveWalletVault({
           if (solved.exceedsMaxFeeBps) {
             setWithdrawFeePreview(null)
             setErrorMsg(
-              `Note balance fee ratio exceeds this gateway's maxFeeBps cap (${Number(effectiveMaxFeeBps ?? maxSelfPayBps)} bps). Switch to Direct Self-Pay or choose another gateway.`,
+              `Note balance fee ratio exceeds this gateway's maximum fee cap (${(Number(effectiveMaxFeeBps ?? maxSelfPayBps) / 100).toFixed(2)}%). Uncheck "Use Audren Gateway" for Direct Self-Pay or choose another gateway.`,
             )
             return
           }
@@ -4930,7 +4950,12 @@ export function LiveWalletVault({
       let targetViewPk = keys.viewPk
       let targetSpendPkFr = keys.spendPk
       if (showDepositCustomRecipient && depositCustomRecipient.trim()) {
-        const parsedRec = parseAudrenAddress(depositCustomRecipient.trim())
+        let parsedRec
+        try {
+          parsedRec = parseAudrenAddress(depositCustomRecipient.trim())
+        } catch (err) {
+          throw new Error(formatAudrenAddressError(depositCustomRecipient.trim(), err))
+        }
         targetViewPk = parsedRec.viewPk
         targetSpendPkFr = frFromBeBytesStrict(parsedRec.spendPk)
       }
@@ -5126,7 +5151,7 @@ export function LiveWalletVault({
       const localMeta = getTokenMeta(mintStr)
       if (!localMeta.decimalsKnown && !(mode === 'withdraw' && !useRelayer)) {
         throw new Error(
-          `On-chain decimals for ${localMeta.symbol} are not resolved yet. Click "Resolve mint decimals" before entering human token amounts.`,
+          `On-chain decimals for ${localMeta.symbol} are not resolved yet. Click "Resolve token decimals" before entering human token amounts.`,
         )
       }
       const wellKnownMint = WELL_KNOWN_TOKENS[mintStr]
@@ -5171,7 +5196,11 @@ export function LiveWalletVault({
       let amount = parsedAmount
 
       if (mode === 'send') {
-        parseAudrenAddress(sendRecipient.trim())
+        try {
+          parseAudrenAddress(sendRecipient.trim())
+        } catch (err) {
+          throw new Error(formatAudrenAddressError(sendRecipient.trim(), err))
+        }
       }
 
       const currentWithdrawMaxKey = buildMaxWithdrawKey({
@@ -5747,7 +5776,7 @@ export function LiveWalletVault({
 
       if (mode === 'withdraw' && poolPaused && totalIn - amount - relayerFeeAmount > 0n) {
         throw new Error(
-          'Pool #0 is paused: only full note exits (output_mask = 0) are allowed. Click "Max" to withdraw the full note balance.',
+          'Pool #0 is currently paused: only full withdrawals are allowed. Click "Max" to withdraw the full note balance.',
         )
       }
 
@@ -7053,7 +7082,7 @@ export function LiveWalletVault({
       const localOutMeta = getTokenMeta(swapOutMint)
       if (!localInMeta.decimalsKnown && !swapQuoteMintMeta?.inputDecimals) {
         throw new Error(
-          `On-chain decimals for ${localInMeta.symbol} are not resolved yet. Click "Resolve mint decimals" before swapping.`,
+          `On-chain decimals for ${localInMeta.symbol} are not resolved yet. Click "Resolve token decimals" before swapping.`,
         )
       }
 
@@ -7299,7 +7328,7 @@ export function LiveWalletVault({
       let routerProg = builtRoute.swapInstruction.programId
       if (!AUDREN_AUDITED_SWAP_ROUTERS.includes(routerProg)) {
         throw new Error(
-          `Blocked unapproved swap router program ${routerProg} (not in AUDREN_AUDITED_SWAP_ROUTERS).`,
+          `Blocked unapproved swap router program (${shortHash(routerProg, 6, 4)}) because it is not on Audren’s allowlist of audited swap routers.`,
         )
       }
       winningProvider = builtRoute.provider ?? winningProvider
@@ -9217,18 +9246,22 @@ export function LiveWalletVault({
         label: isZeroPaymentId(pid) ? '0/14 B' : `${byteLen}/14 B`,
         error: null,
       }
-    } catch (err) {
+    } catch {
       if (trimmed.startsWith('0x') || trimmed.startsWith('0X')) {
-        const cleanHexLen = Math.max(0, trimmed.length - 2)
+        const cleanHex = trimmed.slice(2)
+        const byteCount = Math.ceil(cleanHex.length / 2)
         return {
-          label: `${Math.ceil(cleanHexLen / 2)}/14 B hex`,
-          error: err instanceof Error ? err.message : 'Invalid hex memo (even hex up to 28 chars).',
+          label: `${byteCount}/14 B hex`,
+          error:
+            cleanHex.length > 28
+              ? 'Hex memo is too long (maximum 14 bytes / 28 hex characters after 0x).'
+              : 'Enter valid even-length hex after 0x (0–9, a–f, up to 28 characters).',
         }
       }
       const byteLen = new TextEncoder().encode(trimmed).byteLength
       return {
         label: `${byteLen}/14 B`,
-        error: err instanceof Error ? err.message : 'Memo exceeds 14 UTF-8 bytes.',
+        error: `Memo is too long (${byteLen} bytes; maximum is 14 UTF-8 bytes, roughly 14 standard characters).`,
       }
     }
   }, [])
@@ -9246,7 +9279,7 @@ export function LiveWalletVault({
       parseAudrenAddress(raw)
       return null
     } catch (err) {
-      return err instanceof Error ? err.message : 'Enter a valid aud1… receiving address.'
+      return formatAudrenAddressError(raw, err)
     }
   }, [showDepositCustomRecipient, depositCustomRecipient])
   const depositAmountError = useMemo(() => {
@@ -9416,7 +9449,7 @@ export function LiveWalletVault({
       const sweepAmount = sessionLamports - totalTxFee
       if (sweepAmount <= detNoteFee) {
         throw new Error(
-          `Session B_${targetIdx} balance (${formatUnits(sessionLamports, 9)} SOL) is too small to cover ${totalTxFee.toString()} lamport tx fee + ${formatUnits(detNoteFee, 9)} SOL note rent.`,
+          `Session B_${targetIdx} balance (${formatUnits(sessionLamports, 9)} SOL) is too small to cover the ${formatUnits(totalTxFee, 9)} SOL Solana fee + ${formatUnits(detNoteFee, 9)} SOL note rent.`,
         )
       }
 
@@ -9571,53 +9604,72 @@ export function LiveWalletVault({
     setReceiptVerdict(null)
     setReceiptVerdictDetail(null)
     try {
-      const parsed: unknown = JSON.parse(receiptJson)
+      const trimmedReceipt = receiptJson.trim()
+      if (!trimmedReceipt) {
+        throw new Error('Paste a single-payment receipt JSON payload before verifying.')
+      }
+      if (/^aud1[a-z0-9]{20,}$/i.test(trimmedReceipt)) {
+        throw new Error('That is an Audren private address (aud1…), not a payment receipt JSON.')
+      }
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(trimmedReceipt)
+      } catch {
+        throw new Error(
+          'Could not read that receipt JSON. Make sure you copied the full JSON object from "{" to "}".',
+        )
+      }
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new Error('Receipt must be a JSON object')
+        throw new Error('Receipt must be a JSON object starting with "{" and ending with "}".')
       }
       const p = parsed as Record<string, unknown>
+      if (p.schema === 'audren-balance-proof/v1') {
+        throw new Error(
+          'That looks like a Mode 3 balance proof, not a Mode 1 single-payment receipt. Paste it in the Mode 3 holdings proof verifier above.',
+        )
+      }
 
       const parseStrictInt = (raw: unknown, label: string, max: number): number => {
         if (typeof raw === 'number') {
           if (!Number.isInteger(raw) || raw < 0 || raw > max) {
-            throw new Error(`Invalid ${label}: must be an integer in 0..=${max}`)
+            throw new Error(`Invalid receipt field "${label}" (expected an integer between 0 and ${max}).`)
           }
           return raw
         }
         if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) {
           const n = Number(raw.trim())
           if (!Number.isSafeInteger(n) || n < 0 || n > max) {
-            throw new Error(`Invalid ${label}: out of range 0..=${max}`)
+            throw new Error(`Invalid receipt field "${label}" (out of valid range 0–${max}).`)
           }
           return n
         }
-        throw new Error(`Invalid ${label}: expected non-negative integer`)
+        throw new Error(`Missing or invalid receipt field "${label}".`)
       }
 
-      const parseStrictU64 = (raw: unknown, label: string): bigint => {
+      const parseStrictU64 = (raw: unknown, label: string, requirePositive = false): bigint => {
+        let v: bigint | null = null
         if (typeof raw === 'number') {
-          if (!Number.isSafeInteger(raw) || raw < 0) {
-            throw new Error(`Invalid ${label}: must be a non-negative integer <= u64::MAX`)
-          }
-          return BigInt(raw)
+          if (Number.isSafeInteger(raw) && raw >= 0) v = BigInt(raw)
+        } else if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) {
+          const parsedBig = BigInt(raw.trim())
+          if (parsedBig >= 0n && parsedBig <= U64_MAX) v = parsedBig
         }
-        if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) {
-          const v = BigInt(raw.trim())
-          if (v < 0n || v > U64_MAX) {
-            throw new Error(`Invalid ${label}: must be in [0, 2^64 - 1]`)
-          }
-          return v
+        if (v === null) {
+          throw new Error(`Missing or invalid receipt field "${label}".`)
         }
-        throw new Error(`Invalid ${label}: expected unsigned 64-bit integer string`)
+        if (requirePositive && v <= 0n) {
+          throw new Error('Receipt amount must be greater than 0.')
+        }
+        return v
       }
 
       const parseStrictHex32 = (raw: unknown, label: string): Uint8Array => {
         if (typeof raw !== 'string' || !STRICT_HEX_64_RE.test(raw.trim())) {
-          throw new Error(`Invalid ${label}: must be a 64-character hex string (32 bytes)`)
+          throw new Error(`Receipt field "${label}" must be a complete 64-character hex value.`)
         }
         const bytes = fromHex(raw.trim())
         if (bytes.byteLength !== 32) {
-          throw new Error(`Invalid ${label}: expected 32 bytes`)
+          throw new Error(`Receipt field "${label}" is incomplete or malformed.`)
         }
         return bytes
       }
@@ -9627,23 +9679,28 @@ export function LiveWalletVault({
           return parseStrictHex32(rawMintHex, 'mintHex')
         }
         if (typeof rawMint !== 'string' || !rawMint.trim()) {
-          throw new Error('Invalid mint: expected 64-char hex or 32-byte base58 pubkey')
+          throw new Error('Receipt is missing the token mint address.')
         }
         const trimmed = rawMint.trim()
         if (STRICT_HEX_64_RE.test(trimmed)) {
           return fromHex(trimmed)
         }
-        const decoded = base58Decode(trimmed)
+        let decoded: Uint8Array
+        try {
+          decoded = base58Decode(trimmed)
+        } catch {
+          throw new Error('Receipt token mint is not a valid Solana address.')
+        }
         if (decoded.byteLength !== 32) {
-          throw new Error('Invalid mint: must decode to 32 bytes')
+          throw new Error('Receipt token mint is not a valid Solana address.')
         }
         return decoded
       }
 
       const poolId = parseStrictInt(p.poolId, 'poolId', U32_MAX)
       const laneId = parseStrictInt(p.laneId, 'laneId', 15)
-      const leafIndex = parseStrictU64(p.leafIndex, 'leafIndex')
-      const amount = parseStrictU64(p.amount, 'amount')
+      const leafIndex = parseStrictU64(p.leafIndex, 'leafIndex', false)
+      const amount = parseStrictU64(p.amount, 'amount', true)
       const stealthOwner = parseStrictHex32(p.stealthOwnerHex ?? p.stealthOwner, 'stealthOwner')
       const blinding = parseStrictHex32(p.blindingHex ?? p.blinding, 'blinding')
       const commitment = parseStrictHex32(p.commitmentHex ?? p.commitment, 'commitment')
@@ -10106,7 +10163,7 @@ export function LiveWalletVault({
         <div className="lv-notice-bar is-warn">
           <AlertCircle size={15} />
           <span style={{ flex: 1 }}>
-            Partial RPC sync: not all pages finished loading on {cluster}. Click Sync RPC before spending so balances and nullifiers are complete.
+            Partial RPC sync: not all pages finished loading on {cluster}. Click Retry sync before spending so your private balances are complete.
           </span>
           <button
             type="button"
@@ -10122,24 +10179,33 @@ export function LiveWalletVault({
       {!keys ? (
         <div className="lv-connect-sheet">
           <div className="lv-connect-copy">
-            <h2>Your private Solana vault.</h2>
+            <h2>{connected ? `Unlock your vault with ${connected.name}.` : 'Your private Solana vault.'}</h2>
             <p>
-              Everything stays in your browser: keys are generated locally on your device, balances
-              sync directly from Solana, and no server ever has access to your funds.
+              {connected
+                ? `${connected.name} is connected. Sign one free off-chain message to derive your private Audren keys locally on your device (no Solana transaction is sent).`
+                : 'Everything stays in your browser: keys are generated locally on your device, balances sync directly from Solana, and no server ever has access to your funds.'}
             </p>
             <ul className="lv-connect-steps">
               <li>
-                <span className="lv-step-dot">1</span>
+                <span className={`lv-step-dot ${connected ? 'is-done' : 'is-current'}`}>
+                  {connected ? <Check size={13} /> : '1'}
+                </span>
                 <div>
-                  <span className="lv-step-title">Connect Phantom, Solflare, or Backpack</span>
-                  <p>Sign one message to unlock your private vault, create a local browser vault, or restore an encrypted backup file.</p>
+                  <span className="lv-step-title">
+                    {connected ? `Connected to ${connected.name}` : 'Connect Phantom, Solflare, or Backpack'}
+                  </span>
+                  <p>
+                    {connected
+                      ? `Public wallet ${shortHash(connected.address, 6, 4)} is ready. Next, sign one off-chain message to unlock your private vault.`
+                      : 'Connect your Solana wallet, create a local browser vault, or restore an encrypted backup file.'}
+                  </p>
                 </div>
               </li>
               <li>
-                <span className="lv-step-dot">2</span>
+                <span className={`lv-step-dot ${connected ? 'is-current' : ''}`}>2</span>
                 <div>
-                  <span className="lv-step-title">Sync directly with Solana</span>
-                  <p>Scans the shared pool directly from Solana RPC and keeps your encrypted wallet state safely inside your browser.</p>
+                  <span className="lv-step-title">Sign to unlock &amp; sync with Solana</span>
+                  <p>Derives your private keys locally, scans the shared pool directly from Solana RPC, and encrypts wallet state inside your browser.</p>
                 </div>
               </li>
               <li>
@@ -10153,101 +10219,190 @@ export function LiveWalletVault({
           </div>
 
           <div className="lv-connect-actions">
-            <div className="lv-wallet-grid">
-              {discovered.length > 0 ? (
-                discovered.map((w) => (
-                  <button
-                    key={w.id}
-                    type="button"
-                    className="lv-wallet-choice"
-                    disabled={connecting || busy}
-                    onClick={() => handleConnectWallet(w)}
-                  >
-                    {w.icon && <img src={w.icon} alt="" className="lv-wallet-icon" />}
-                    <span className="lv-wallet-choice-text">
-                      <span className="lv-wallet-choice-name">{w.name}</span>
-                      <span>{connected?.name === w.name ? 'Connected' : 'Wallet Standard'}</span>
-                    </span>
-                  </button>
-                ))
-              ) : (
-                <div className="lv-empty-action" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                  <p style={{ margin: 0 }}>
-                    No Solana browser wallet extension detected in this browser. Install a wallet,
-                    open this page inside Phantom Mobile, create a local vault below, or try the
-                    free no-wallet Devnet Sandbox right away.
-                  </p>
-                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                    <a
-                      href="https://phantom.app/download"
-                      target="_blank"
-                      rel="noreferrer"
-                      className="lv-mini-btn"
-                    >
-                      Get Phantom <ArrowUpRight size={12} />
-                    </a>
-                    <a
-                      href="https://solflare.com/download"
-                      target="_blank"
-                      rel="noreferrer"
-                      className="lv-mini-btn"
-                    >
-                      Get Solflare <ArrowUpRight size={12} />
-                    </a>
-                    <a
-                      href="https://backpack.app"
-                      target="_blank"
-                      rel="noreferrer"
-                      className="lv-mini-btn"
-                    >
-                      Get Backpack <ArrowUpRight size={12} />
-                    </a>
-                    {onOpenSandbox && (
-                      <button type="button" className="lv-mini-btn is-active" onClick={onOpenSandbox}>
-                        Try Free Devnet Sandbox (no wallet)
+            {connected ? (
+              <>
+                <div className="lv-connected-step-card">
+                  <div className="lv-connected-step-row">
+                    <div className="lv-connected-wallet-meta">
+                      {discovered.find((w) => w.name === connected.name)?.icon && (
+                        <img
+                          src={discovered.find((w) => w.name === connected.name)!.icon}
+                          alt=""
+                          className="lv-wallet-icon"
+                        />
+                      )}
+                      <div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                          <span className="lv-wallet-choice-name">{connected.name}</span>
+                          <span className="lv-connected-badge">
+                            <Check size={11} /> Step 1 complete
+                          </span>
+                        </div>
+                        <span className="mono" style={{ fontSize: '12px', color: 'var(--muted)' }}>
+                          {shortHash(connected.address, 6, 4)}
+                        </span>
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                      {discovered.length > 1 && (
+                        <button
+                          type="button"
+                          className="lv-inline-link"
+                          disabled={connecting || busy}
+                          onClick={() => setShowSwitchWallets((v) => !v)}
+                        >
+                          {showSwitchWallets ? 'Hide wallets' : 'Switch'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="lv-inline-link"
+                        disabled={connecting || busy}
+                        onClick={() => {
+                          setShowSwitchWallets(false)
+                          void handleDisconnect()
+                        }}
+                      >
+                        Disconnect
                       </button>
+                    </div>
+                  </div>
+
+                  {showSwitchWallets && discovered.length > 1 && (
+                    <div className="lv-wallet-grid">
+                      {discovered
+                        .filter((w) => w.name !== connected.name)
+                        .map((w) => (
+                          <button
+                            key={w.id}
+                            type="button"
+                            className="lv-wallet-choice"
+                            disabled={connecting || busy}
+                            onClick={() => {
+                              setShowSwitchWallets(false)
+                              void handleConnectWallet(w)
+                            }}
+                          >
+                            {w.icon && <img src={w.icon} alt="" className="lv-wallet-icon" />}
+                            <span className="lv-wallet-choice-text">
+                              <span className="lv-wallet-choice-name">Switch to {w.name}</span>
+                              <span>Wallet Standard</span>
+                            </span>
+                          </button>
+                        ))}
+                    </div>
+                  )}
+
+                  <div>
+                    <p className="lv-unlock-step-title">
+                      Step 2 · Sign 1 message in {connected.name} to unlock
+                    </p>
+                    <p className="lv-quote-loading" style={{ marginBottom: '12px' }}>
+                      Free off-chain signature (zero Solana transaction fees). Derives your private
+                      Audren keys locally on your device.
+                    </p>
+                    <button
+                      type="button"
+                      className="btn-primary lv-submit-btn"
+                      disabled={busy || connecting}
+                      onClick={handleUnlockWithWalletSignature}
+                    >
+                      {busy ? <Loader2 size={15} className="spin" /> : <KeyRound size={15} />}
+                      Unlock vault with {connected.name}
+                    </button>
+                    {discovered.find((w) => w.name === connected.name)?.supportsSignMessage === false && (
+                      <p className="lv-quote-loading" style={{ color: '#8a5a00', marginTop: '8px' }}>
+                        {connected.name} does not advertise off-chain message signing (common with Ledger
+                        hardware wallets). Click &ldquo;Create local vault&rdquo; below and save an
+                        encrypted backup file instead. You can still use {connected.name} for deposits.
+                      </p>
                     )}
                   </div>
                 </div>
-              )}
-            </div>
 
-            <div className="lv-unlock-actions">
-              {connected && (
-                <>
+                <div className="lv-alt-divider">Other options</div>
+                <button
+                  type="button"
+                  className="btn-secondary lv-submit-btn"
+                  disabled={busy || connecting}
+                  onClick={handleCreateLocalVault}
+                >
+                  <Lock size={15} /> Create local vault
+                </button>
+              </>
+            ) : (
+              <>
+                <div className="lv-wallet-grid">
+                  {discovered.length > 0 ? (
+                    discovered.map((w) => (
+                      <button
+                        key={w.id}
+                        type="button"
+                        className="lv-wallet-choice"
+                        disabled={connecting || busy}
+                        onClick={() => handleConnectWallet(w)}
+                      >
+                        {w.icon && <img src={w.icon} alt="" className="lv-wallet-icon" />}
+                        <span className="lv-wallet-choice-text">
+                          <span className="lv-wallet-choice-name">{w.name}</span>
+                          <span>Connect wallet</span>
+                        </span>
+                      </button>
+                    ))
+                  ) : (
+                    <div className="lv-empty-action" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                      <p style={{ margin: 0 }}>
+                        No Solana browser wallet extension detected in this browser. Install a wallet,
+                        open this page inside Phantom Mobile, create a local vault below, or try the
+                        free no-wallet Devnet Sandbox right away.
+                      </p>
+                      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                        <a
+                          href="https://phantom.app/download"
+                          target="_blank"
+                          rel="noreferrer"
+                          className="lv-mini-btn"
+                        >
+                          Get Phantom <ArrowUpRight size={12} />
+                        </a>
+                        <a
+                          href="https://solflare.com/download"
+                          target="_blank"
+                          rel="noreferrer"
+                          className="lv-mini-btn"
+                        >
+                          Get Solflare <ArrowUpRight size={12} />
+                        </a>
+                        <a
+                          href="https://backpack.app"
+                          target="_blank"
+                          rel="noreferrer"
+                          className="lv-mini-btn"
+                        >
+                          Get Backpack <ArrowUpRight size={12} />
+                        </a>
+                        {onOpenSandbox && (
+                          <button type="button" className="lv-mini-btn is-active" onClick={onOpenSandbox}>
+                            Try Free Devnet Sandbox (no wallet)
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div className="lv-unlock-actions">
                   <button
                     type="button"
-                    className="btn-primary lv-submit-btn"
+                    className="btn-secondary lv-submit-btn"
                     disabled={busy || connecting}
-                    onClick={handleUnlockWithWalletSignature}
+                    onClick={handleCreateLocalVault}
                   >
-                    {busy ? <Loader2 size={15} className="spin" /> : <KeyRound size={15} />}
-                    Unlock vault with {connected.name}
+                    <Lock size={15} /> Create local vault
                   </button>
-                  {discovered.find((w) => w.name === connected.name)?.supportsSignMessage === false && (
-                    <p className="lv-quote-loading" style={{ color: '#8a5a00' }}>
-                      {connected.name} does not advertise off-chain message signing (common with Ledger
-                      hardware wallets). Click &ldquo;Create ephemeral local vault&rdquo; and save an
-                      encrypted backup file instead. You can still use {connected.name} for deposits.
-                    </p>
-                  )}
-                  <p className="lv-quote-loading">
-                    Signing this message derives your private Audren keys locally on your device.
-                    Never sign this prompt on untrusted websites, and export an encrypted backup
-                    right after unlocking. (Hardware wallet / Ledger users: use a local vault with
-                    an encrypted backup file if message signing is unsupported.)
-                  </p>
-                </>
-              )}
-              <button
-                type="button"
-                className="btn-secondary lv-submit-btn"
-                disabled={busy || connecting}
-                onClick={handleCreateLocalVault}
-              >
-                <Lock size={15} /> Create ephemeral local vault
-              </button>
-            </div>
+                </div>
+              </>
+            )}
 
             <div className="lv-backup-box" style={{ marginTop: '0.5rem' }}>
               <button
@@ -10517,7 +10672,7 @@ export function LiveWalletVault({
                               disabled={resolvingMintDecimals || busy}
                               onClick={() => void handleResolveMintDecimals(m)}
                             >
-                              {resolvingMintDecimals ? 'Resolving…' : 'Resolve decimals'}
+                              {resolvingMintDecimals ? 'Resolving…' : 'Resolve token decimals'}
                             </button>
                           )}
                           {totalShieldedByMint.length > 1 && !isActive && (
@@ -10793,8 +10948,16 @@ export function LiveWalletVault({
                                   : USDC_MAINNET_MINT
                                 : invoiceCustomMint.trim()
                           if (invoiceTokenKind === 'custom') {
-                            if (!targetMint || base58Decode(targetMint).byteLength !== 32) {
-                              invErr = 'Enter a valid 32-byte Solana mint address.'
+                            let validCustomMint = false
+                            if (targetMint) {
+                              try {
+                                validCustomMint = base58Decode(targetMint).byteLength === 32
+                              } catch {
+                                validCustomMint = false
+                              }
+                            }
+                            if (!validCustomMint) {
+                              invErr = 'Enter a valid Solana token mint address.'
                             }
                           }
                           const decimals =
@@ -10815,12 +10978,19 @@ export function LiveWalletVault({
                             } else if (/^\d{1,20}$/.test(invoiceAmountText.trim())) {
                               const p = BigInt(invoiceAmountText.trim())
                               if (p <= 0n || p > 0xffff_ffff_ffff_ffffn) {
-                                invErr = 'Base-unit amount out of u64 range.'
+                                invErr = 'Base-unit amount exceeds Solana maximum token supply.'
                               } else {
                                 rawAmt = p
                               }
                             } else {
-                              invErr = 'Enter integer base units for custom mints or leave blank.'
+                              invErr = 'Enter whole base units for custom tokens or leave blank.'
+                            }
+                          }
+                          if (!invErr) {
+                            const memoTrimmed = invoiceMemoText.trim()
+                            const memoCheck = inspectMemoInput(memoTrimmed)
+                            if (memoCheck.error) {
+                              invErr = memoCheck.error
                             }
                           }
                           if (!invErr) {
@@ -10844,8 +11014,8 @@ export function LiveWalletVault({
                             if (rawAmt) qs.set('amount', rawAmt.toString())
                             webLinkOut = `https://audren.xyz/demo/?${qs.toString()}`
                           }
-                        } catch (err) {
-                          invErr = err instanceof Error ? err.message : 'Memo exceeds 14 UTF-8 bytes.'
+                        } catch {
+                          invErr = 'Could not build invoice link. Check memo length (max 14 bytes) and amount.'
                         }
                         if (invErr) {
                           return <span className="lv-receipt-verdict is-forged">{invErr}</span>
@@ -10897,7 +11067,7 @@ export function LiveWalletVault({
                         }
                       }}
                     />
-                    <span>Route spends through Audren Gateway (zero user signer on Solana)</span>
+                    <span>Use Audren Gateway (uncheck for Direct Self-Pay)</span>
                   </label>
                   <button
                     type="button"
@@ -11652,7 +11822,7 @@ export function LiveWalletVault({
                         disabled={resolvingMintDecimals || busy}
                         onClick={() => void handleResolveMintDecimals(activeMintStr)}
                       >
-                        {resolvingMintDecimals ? 'Resolving…' : 'Resolve mint decimals (queries RPC)'}
+                        {resolvingMintDecimals ? 'Resolving…' : 'Resolve token decimals'}
                       </button>
                     </div>
                   )}
@@ -13008,7 +13178,7 @@ export function LiveWalletVault({
 
                   <div className="lv-receipt-drawer">
                     <div className="lv-receipt-head">
-                      <span className="lv-box-title">Mode 1 · Single-note selective disclosure proof</span>
+                      <span className="lv-box-title">Single-Payment Receipt (Mode 1)</span>
                       <button
                         type="button"
                         className="lv-mini-btn"

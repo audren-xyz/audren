@@ -3,10 +3,11 @@
 import { useMemo, useState } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
-import { ArrowLeft, ArrowRight, ArrowUpRight, Check, Copy, Download } from 'lucide-react'
+import { ArrowLeft, ArrowRight, ArrowUpRight, Check, Copy, Download, KeyRound } from 'lucide-react'
+import { ed25519 } from '@noble/curves/ed25519.js'
 import { SiteHeader } from '@/components/SiteHeader'
 import { SiteFooter } from '@/components/SiteFooter'
-import { base58Decode } from '@/lib/audren-crypto'
+import { base58Decode, base58Encode, toBase64 } from '@/lib/audren-crypto'
 import { AUDREN } from '@/lib/protocol'
 import shell from '@/components/SubpageShell.module.css'
 import styles from '@/components/GatewaysExperience.module.css'
@@ -270,6 +271,96 @@ export function GatewaysExperience() {
   const [copiedId, setCopiedId] = useState<string | null>(null)
   const [testGatewayUrl, setTestGatewayUrl] = useState('')
   const [testGatewayError, setTestGatewayError] = useState<string | null>(null)
+  const [activePreset, setActivePreset] = useState<'starter' | 'vip' | 'devnet' | 'institutional' | null>(null)
+  const [generatedHotKey, setGeneratedHotKey] = useState<{
+    pubkeyB58: string
+    secretsJson: string
+    solanaKeygenJson: string
+  } | null>(null)
+
+  const handleGenerateHotKeypair = () => {
+    const seed32 = crypto.getRandomValues(new Uint8Array(32))
+    const pubkey = ed25519.getPublicKey(seed32)
+    const keypair64 = new Uint8Array(64)
+    keypair64.set(seed32, 0)
+    keypair64.set(pubkey, 32)
+    setGeneratedHotKey({
+      pubkeyB58: base58Encode(pubkey),
+      secretsJson: JSON.stringify([toBase64(seed32)]),
+      solanaKeygenJson: JSON.stringify(Array.from(keypair64)),
+    })
+  }
+
+  const handleDownloadHotKeypair = () => {
+    if (!generatedHotKey) return
+    const blob = new Blob([generatedHotKey.solanaKeygenJson + '\n'], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `audren-hot-payer-${generatedHotKey.pubkeyB58.slice(0, 6)}.json`
+    a.click()
+    URL.revokeObjectURL(url)
+  }
+
+  const applyPreset = (preset: 'starter' | 'vip' | 'devnet' | 'institutional') => {
+    setActivePreset(preset)
+    // Reset all compliance/geo/auth/subsidy fields cleanly so no stale rules survive preset switches
+    setBlockedCountries([])
+    setCustomCountries('')
+    setBlockedUsStates([])
+    setCustomUsStates('')
+    setBlockTorExit(false)
+    setGeoFailClosed(true)
+    setGeoBlockInfo(false)
+    setEnableScreening(false)
+    setAuthMode('none')
+    setAuthRequired(false)
+    setRequireAuthOnInfo(false)
+    setJwtKycClaim(false)
+    setEnableHoldingsGate(false)
+    setAllowOnboardingSubsidy(false)
+    setAllowMicroSubsidy(false)
+
+    if (preset === 'starter') {
+      setWorkerName('audren-gateway')
+      setCluster('mainnet')
+      setFeeModel('hybrid')
+      setAllowOnboardingSubsidy(true)
+      setAllowMicroSubsidy(true)
+      return
+    }
+    if (preset === 'vip') {
+      setWorkerName('audren-vip-gateway')
+      setCluster('mainnet')
+      setFeeModel('hybrid')
+      setAllowOnboardingSubsidy(true)
+      setAllowMicroSubsidy(true)
+      setEnableHoldingsGate(true)
+      setHoldingsGateMode('sponsor_if_proven')
+      setHoldingsGateAsset('SOL')
+      setHoldingsGateOwnershipOnly(false)
+      setHoldingsGateMin('20')
+      setActiveHookTab('holdingsGate')
+      return
+    }
+    if (preset === 'devnet') {
+      setWorkerName('audren-devnet-gateway')
+      setCluster('devnet')
+      setFeeModel('free')
+      return
+    }
+    // institutional
+    setWorkerName('audren-gateway-prod')
+    setCluster('mainnet')
+    setFeeModel('hybrid')
+    setAllowOnboardingSubsidy(true)
+    setAllowMicroSubsidy(true)
+    setBlockedCountries(['CU', 'IR', 'KP', 'SY'])
+    setEnableScreening(true)
+    setAuthMode('jwt')
+    setAuthRequired(true)
+    setJwtKycClaim(true)
+  }
 
   const toggleItem = (list: string[], code: string, setter: (next: string[]) => void) => {
     setter(list.includes(code) ? list.filter((c) => c !== code) : [...list, code])
@@ -326,9 +417,9 @@ export function GatewaysExperience() {
     const raw = allowedTargets.trim()
     if (!raw) return null
     const parts = raw.split(',').map((s) => s.trim()).filter(Boolean)
-    if (parts.length === 0) return 'Whitespace-only list would fail closed; clear the field for permissionless mode.'
+    if (parts.length === 0) return 'Remove stray commas or clear the field to allow all target programs.'
     const bad = parts.find((p) => !isValidBase58Pubkey(p))
-    return bad ? `Invalid Base58 target program "${bad}" (expected 32-byte Solana pubkeys).` : null
+    return bad ? `Invalid Solana program address "${bad}". Check for typos.` : null
   }, [allowedTargets])
 
   const screeningPubkeyError = useMemo(() => {
@@ -795,11 +886,11 @@ export function GatewaysExperience() {
     try {
       const decoded = base58Decode(raw)
       if (decoded.byteLength !== 32) {
-        return `Invalid Solana mint address (decoded ${decoded.byteLength} bytes; expected 32 bytes).`
+        return 'Invalid Solana token mint address. Paste a full Base58 mint address (32–44 characters).'
       }
       return null
     } catch {
-      return 'Invalid Base58 Solana mint address (check for typos or invalid characters like 0, O, I, l).'
+      return 'Invalid Solana token mint address (check for typos or invalid characters like 0, O, I, l).'
     }
   }, [holdingsGateAsset, holdingsGateCustomMint])
 
@@ -827,12 +918,12 @@ export function GatewaysExperience() {
   const holdingsGateThresholdError = useMemo(() => {
     if (holdingsGateOwnershipOnly) return null
     const cleanMin = holdingsGateMin.trim().replace(/,/g, '')
-    if (!cleanMin) return 'Enter a positive threshold (or check "Asset ownership only" for >= 1 base unit).'
+    if (!cleanMin) return 'Enter a positive threshold (or check "Hidden asset ownership only" for >= 1 base unit).'
     const decimals = holdingsGateAsset === 'SOL' ? 9 : holdingsGateAsset === 'USDC' ? 6 : 0
     if (decimals === 0) {
       if (!/^\d+$/.test(cleanMin)) return 'For a custom mint, enter a whole integer in base units (e.g. 1000000).'
       const val = BigInt(cleanMin)
-      if (val < 1n || val > 0xffff_ffff_ffff_ffffn) return 'Base units must be between 1 and u64::MAX.'
+      if (val < 1n || val > 0xffff_ffff_ffff_ffffn) return 'Base units must be at least 1 and within Solana maximum token supply.'
       return null
     }
     if (!/^\d*(?:\.\d+)?$/.test(cleanMin) || cleanMin === '.') {
@@ -843,7 +934,7 @@ export function GatewaysExperience() {
       return `Maximum ${decimals} decimal places for ${holdingsGateAsset}.`
     }
     const val = BigInt(`${wholePart || '0'}${fracPart.padEnd(decimals, '0')}`)
-    if (val < 1n || val > 0xffff_ffff_ffff_ffffn) return 'Threshold must be greater than 0 and fit in u64.'
+    if (val < 1n || val > 0xffff_ffff_ffff_ffffn) return 'Threshold must be greater than 0 and within Solana maximum token supply.'
     return null
   }, [holdingsGateAsset, holdingsGateMin, holdingsGateOwnershipOnly])
 
@@ -1127,6 +1218,26 @@ ${optionLines.join('\n')}
             <div className={styles.builderGrid}>
               {/* LEFT: CONTROLS */}
               <div className={styles.panel}>
+                <div className={styles.presetBar} role="group" aria-label="Quick policy presets">
+                  <span className={styles.presetLabel}>Quick presets:</span>
+                  {(
+                    [
+                      ['starter', 'Mainnet Starter (1-Click)'],
+                      ['vip', 'Mainnet VIP Mode 3 Gate'],
+                      ['devnet', 'Devnet Free Sandbox'],
+                      ['institutional', 'Institutional (GeoIP + OFAC + JWT)'],
+                    ] as const
+                  ).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      className={`${styles.chipBtn} ${activePreset === id ? styles.chipBtnActive : ''}`}
+                      onClick={() => applyPreset(id)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
                 <div className={styles.group}>
                   <h3 className={styles.groupTitle}>1. Network and pool scope</h3>
                   <div className={styles.fieldGrid}>
@@ -1629,8 +1740,8 @@ ${optionLines.join('\n')}
                         onChange={(e) => setCorsExtraHeaders(e.target.value)}
                         placeholder={
                           enableHoldingsGate
-                            ? 'x-audren-holdings-proof (auto-allowed by Gateway core) + optional extras'
-                            : 'e.g. x-audren-holdings-proof, payment-signature'
+                            ? 'x-audren-holdings-proof auto-included'
+                            : 'e.g. x-audren-holdings-proof'
                         }
                       />
                     </label>
@@ -1974,14 +2085,91 @@ ${optionLines.join('\n')}
                 </div>
 
                 <div className={styles.deployCard}>
-                  <h3>Deploy to Cloudflare Workers in a few clicks</h3>
+                  <h3>Deploy Mainnet Gateway in 1 click (~45s)</h3>
                   <p>
-                    Forks the standalone cloudflare/ directory into your own GitHub and Cloudflare
-                    account with the SQLite RelayGuard Durable Object pre-wired. Add RPC_URL and
-                    RELAYER_SECRETS_JSON (as a JSON array [&quot;&lt;base64&gt;&quot;]) secrets,
-                    provision R2 buckets first if enabling signed screening or R2 audit archival,
-                    paste the generated vars into your Wrangler config, and you are live.
+                    Pre-configured for Solana Mainnet out of the gate (working public Mainnet RPC,
+                    hybrid self-paying fees, bounded onboarding sponsorship, zero blank optional
+                    fields). Only <code>RELAYER_SECRETS_JSON</code> is needed: paste a Phantom /
+                    Solflare Base58 key, a <code>solana-keygen</code> JSON file, or generate a fresh
+                    hot keypair locally below. Fund the address with ~0.05–0.25 SOL, and swap{' '}
+                    <code>RPC_URL</code> anytime for QuickNode, Helius, or Triton.
                   </p>
+
+                  {generatedHotKey ? (
+                    <div className={styles.keygenBox}>
+                      <div className={styles.keygenRow}>
+                        <span className={styles.fieldLabel}>
+                          1. Solana address to fund (~0.05–0.25 SOL on Mainnet)
+                        </span>
+                        <div className={styles.keygenCodeRow}>
+                          <code className="mono">{generatedHotKey.pubkeyB58}</code>
+                          <button
+                            type="button"
+                            className={styles.secondaryBtn}
+                            onClick={() => copyText('hotPub', generatedHotKey.pubkeyB58)}
+                          >
+                            {copiedId === 'hotPub' ? <Check size={12} /> : <Copy size={12} />}
+                            {copiedId === 'hotPub' ? 'Copied' : 'Copy address'}
+                          </button>
+                        </div>
+                      </div>
+                      <div className={styles.keygenRow}>
+                        <span className={styles.fieldLabel}>
+                          2. Paste into Cloudflare RELAYER_SECRETS_JSON
+                        </span>
+                        <div className={styles.keygenCodeRow}>
+                          <code className="mono">{generatedHotKey.secretsJson}</code>
+                          <button
+                            type="button"
+                            className={styles.secondaryBtn}
+                            onClick={() => copyText('hotSecret', generatedHotKey.secretsJson)}
+                          >
+                            {copiedId === 'hotSecret' ? <Check size={12} /> : <Copy size={12} />}
+                            {copiedId === 'hotSecret' ? 'Copied' : 'Copy secret'}
+                          </button>
+                        </div>
+                      </div>
+                      <div className={styles.keygenActions}>
+                        <button
+                          type="button"
+                          className={styles.secondaryBtn}
+                          onClick={handleDownloadHotKeypair}
+                        >
+                          <Download size={12} /> Save hot-payer.json backup
+                        </button>
+                        <button
+                          type="button"
+                          className={styles.secondaryBtn}
+                          onClick={handleGenerateHotKeypair}
+                        >
+                          <KeyRound size={12} /> Regenerate
+                        </button>
+                        <button
+                          type="button"
+                          className={styles.secondaryBtn}
+                          onClick={() => setGeneratedHotKey(null)}
+                        >
+                          Clear
+                        </button>
+                      </div>
+                      <span className={styles.fieldHint}>
+                        Generated 100% locally in your browser via Web Crypto (never sent to any
+                        server). Save your backup file and keep only a small SOL working float in
+                        this hot fee-payer wallet.
+                      </span>
+                    </div>
+                  ) : (
+                    <div className={styles.keygenActions}>
+                      <button
+                        type="button"
+                        className={styles.secondaryBtn}
+                        onClick={handleGenerateHotKeypair}
+                      >
+                        <KeyRound size={14} /> Generate fresh fee-payer keypair (local)
+                      </button>
+                    </div>
+                  )}
+
                   <div className={styles.deployActions}>
                     <a
                       href={AUDREN.cloudflareDeployGatewayUrl}

@@ -35,6 +35,7 @@ import {
   WSOL_MINT,
   ZERO_HASHES_4ARY,
   assembleThresholdBalanceProof,
+  AudrenBalanceProofError,
   base58Decode,
   buildThresholdBalanceWitnesses,
   buildTransactInstruction,
@@ -662,13 +663,16 @@ export function DevnetDemoExperience() {
         if (sandboxEpochRef.current !== startEpoch) return
         if (poolRes.ok && pool.initialized && !pool.rootHistory) {
           setDevnetRootHistoryMigrating(true)
-          throw new Error('Pool #0 GlobalRootHistory is initializing; retry shortly')
+          throw new Error('Devnet Pool #0 is syncing; retry in a moment')
         }
         if (poolRes.ok && pool.rootHistory) {
           setDevnetRootHistoryMigrating(false)
         }
         if (!poolRes.ok || !pool.initialized || !pool.relayerAddress) {
-          throw new Error(pool.error ?? 'Devnet sandbox relayer is unavailable on this Worker')
+          throw new Error(
+            pool.error ??
+              'Live Devnet sandbox relayer is temporarily unavailable. You can still run proofs locally in Offline WASM mode.',
+          )
         }
         if (pool.paused) {
           throw new Error('Devnet Pool #0 is currently paused; private spends are temporarily disabled')
@@ -1149,9 +1153,17 @@ export function DevnetDemoExperience() {
       })
     } catch (err) {
       if (sandboxEpochRef.current === startEpoch) {
+        const detail =
+          err instanceof AudrenBalanceProofError && err.code === 'NOTE_SPENT'
+            ? 'This sandbox note has already been spent on Devnet, so the proof no longer passes a live unspent check (double-spend protection worked!). Shield a fresh test note in Step 2 to generate a new live proof.'
+            : err instanceof AudrenBalanceProofError && err.code === 'EXPIRED'
+              ? 'This sandbox balance proof expired. Click Prove again to generate a fresh one.'
+              : err instanceof Error
+                ? err.message
+                : String(err)
         setSandboxMode3Verdict({
           kind: 'invalid',
-          detail: err instanceof Error ? err.message : String(err),
+          detail,
         })
       }
     } finally {
@@ -1293,9 +1305,8 @@ export function DevnetDemoExperience() {
               <div className="lv-notice-bar is-warn" role="status">
                 <AlertCircle size={15} />
                 <span style={{ flex: 1 }}>
-                  Devnet Pool #0 GlobalRootHistory is initializing; live Devnet deposits and
-                  relayed spends are temporarily paused while offline WASM sandbox proving remains
-                  available.
+                  Devnet Pool #0 is syncing right now; live Devnet deposits and relayed spends are
+                  temporarily paused while Offline WASM sandbox proving remains available.
                 </span>
               </div>
             )}
@@ -1327,21 +1338,56 @@ export function DevnetDemoExperience() {
 
                 {keys && (
                   <div className="lv-simple-body">
-                    <div className="lv-addr-row">
-                      <span className="mono">aud1… Bech32m address</span>
-                      <code className="mono">{shortHash(keys.address, 14, 10)}</code>
-                      <button
-                        type="button"
-                        className="lv-copy-chip"
-                        onClick={() => {
-                          navigator.clipboard?.writeText(keys.address).catch(() => {})
-                          setCopied(true)
-                          setTimeout(() => setCopied(false), 1500)
+                    <div
+                      className="lv-addr-row"
+                      style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        alignItems: 'stretch',
+                        gap: '4px',
+                        width: '100%',
+                      }}
+                    >
+                      <span className="mono" style={{ fontSize: '12px', opacity: 0.78 }}>
+                        aud1… address
+                      </span>
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: '8px',
+                          flexWrap: 'nowrap',
+                          width: '100%',
+                          minWidth: 0,
                         }}
                       >
-                        {copied ? <Check size={12} /> : <Copy size={12} />}
-                        {copied ? 'Copied' : 'Copy'}
-                      </button>
+                        <code
+                          className="mono"
+                          style={{
+                            minWidth: 0,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                            wordBreak: 'normal',
+                          }}
+                        >
+                          {shortHash(keys.address, 10, 8)}
+                        </code>
+                        <button
+                          type="button"
+                          className="lv-copy-chip"
+                          style={{ flexShrink: 0 }}
+                          onClick={() => {
+                            navigator.clipboard?.writeText(keys.address).catch(() => {})
+                            setCopied(true)
+                            setTimeout(() => setCopied(false), 1500)
+                          }}
+                        >
+                          {copied ? <Check size={12} /> : <Copy size={12} />}
+                          {copied ? 'Copied' : 'Copy'}
+                        </button>
+                      </div>
                     </div>
 
                     <div className="lv-balance-list">

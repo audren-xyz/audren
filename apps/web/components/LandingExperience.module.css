@@ -235,11 +235,6 @@
   font-variant-numeric: tabular-nums;
 }
 
-.masked {
-  display: inline-block;
-  letter-spacing: 0.12em;
-}
-
 .audrenRow {
   background: var(--green);
   color: var(--surface);
@@ -626,92 +621,6 @@
   align-items: stretch;
 }
 
-.matrixScrollHint {
-  display: none;
-  margin: 0 0 8px;
-  font-size: var(--text-meta);
-  color: var(--ink-subtle);
-}
-
-.landingMatrixWrap {
-  overflow-x: auto;
-  -webkit-overflow-scrolling: touch;
-  border: 1px solid var(--divider);
-  border-radius: var(--radius-card);
-  background: var(--surface);
-  margin-bottom: 36px;
-}
-
-.landingMatrixWrap:focus-visible {
-  outline: 2px solid var(--green);
-  outline-offset: 2px;
-}
-
-.landingMatrix {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: var(--text-card);
-  line-height: 1.5;
-  color: var(--ink);
-  min-width: 760px;
-}
-
-.landingMatrix thead th {
-  text-align: left;
-  font-size: var(--text-meta);
-  font-weight: 500;
-  color: var(--ink-muted);
-  padding: 14px 18px;
-  border-bottom: 1px solid var(--divider);
-  background: var(--surface-alt);
-}
-
-.landingMatrix tbody th,
-.landingMatrix td {
-  text-align: left;
-  padding: 16px 18px;
-  vertical-align: top;
-  border-bottom: 1px solid var(--divider);
-  color: var(--ink-muted);
-  font-weight: 400;
-}
-
-.landingMatrix tbody tr:last-child th,
-.landingMatrix tbody tr:last-child td {
-  border-bottom: 0;
-}
-
-.landingMatrixAudren th,
-.landingMatrixAudren td {
-  background: var(--green-wash);
-  color: var(--ink);
-}
-
-.matrixModel {
-  display: block;
-  font-size: var(--text-body);
-  font-weight: 500;
-  color: var(--ink);
-  margin-bottom: 2px;
-}
-
-.matrixSub {
-  display: block;
-  font-size: var(--text-meta);
-  font-weight: 400;
-  color: var(--ink-subtle);
-}
-
-.matrixGood {
-  color: var(--green);
-  font-weight: 500;
-}
-
-.matrixGap {
-  color: var(--ink);
-  font-weight: 400;
-}
-
 .compareCol {
   background: transparent;
   border: 0;
@@ -1077,6 +986,14 @@
     gap: 36px;
   }
 
+  .hero h1 {
+    max-width: none;
+  }
+
+  .heroCopy > p {
+    max-width: 640px;
+  }
+
   .sectionIntro {
     grid-template-columns: 1fr;
     gap: 18px;
@@ -1092,9 +1009,18 @@
     gap: 32px;
   }
 
-  .defiGrid,
+  .defiGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 32px 28px;
+  }
+
   .compareGrid {
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 18px;
+  }
+
+  .compareColAudren {
+    padding: 20px;
   }
 
   .mechanism {
@@ -1114,6 +1040,13 @@
   .proofSection {
     grid-template-columns: 1fr;
     gap: 40px;
+  }
+}
+
+@media (max-width: 720px) {
+  .defiGrid,
+  .compareGrid {
+    grid-template-columns: 1fr;
   }
 }
 
@@ -1196,21 +1129,29 @@
   }
 
   .usecaseNav {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
     border-bottom: 0;
   }
 
   .usecaseNav button {
-    padding: 13px 10px;
-    justify-content: flex-start;
+    padding: 10px 14px;
+    min-height: 42px;
+    justify-content: center;
     margin-bottom: 0;
-    border-bottom: 1px solid var(--divider);
+    border: 1px solid var(--divider);
+    border-radius: 999px;
+    background: var(--surface);
+    color: var(--ink-muted);
+    font-size: 13.5px;
   }
 
-  .usecaseNav .selected {
-    border-bottom: 2px solid var(--green);
+  .usecaseNav .selected,
+  .usecaseNav button.selected:hover {
+    background: var(--green);
+    border-color: var(--green);
+    color: #f4f1ea;
   }
 
   .scenario {
@@ -1722,35 +1663,6 @@
     flex-direction: column;
     gap: 10px;
   }
-
-  .matrixScrollHint {
-    display: block;
-  }
-
-  .landingMatrix {
-    min-width: 680px;
-  }
-
-  .landingMatrix thead th:first-child,
-  .landingMatrix tbody th:first-child {
-    position: sticky;
-    left: 0;
-    z-index: 2;
-    max-width: 148px;
-    border-right: 1px solid var(--divider);
-  }
-
-  .landingMatrix thead th:first-child {
-    background: var(--surface-alt);
-  }
-
-  .landingMatrix tbody th:first-child {
-    background: var(--surface);
-  }
-
-  .landingMatrix tbody tr.landingMatrixAudren th:first-child {
-    background: var(--green-wash);
-  }
 }
 
 /* Before scripts run (static HTML, crawlers, link previews, no-JS), show
@@ -2082,10 +1994,34 @@
   line-height: 1.54;
 }
 
-@media (max-width: 900px) {
+.gatewayBannerActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px 20px;
+}
+
+@media (max-width: 720px) {
   .holdingsHowStrip,
   .holdingsSplit {
     grid-template-columns: 1fr;
+  }
+
+  .holdingsPresets {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    padding-bottom: 4px;
+  }
+
+  .holdingsPresets::-webkit-scrollbar {
+    display: none;
+  }
+
+  .holdingsPresetBtn {
+    flex-shrink: 0;
+    white-space: nowrap;
   }
 
   .holdingsSection {

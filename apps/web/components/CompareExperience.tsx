@@ -471,7 +471,10 @@ export function CompareExperience() {
           </div>
 
           <div className={styles.tableWrap}>
-            <table className={styles.table} data-observer={observer ? 'true' : 'false'}>
+            <table
+              className={`${styles.table} ${styles.compareMatrixTable}`}
+              data-observer={observer ? 'true' : 'false'}
+            >
               <thead>
                 <tr>
                   <th>Model</th>
@@ -494,16 +497,16 @@ export function CompareExperience() {
                       </span>
                       <span style={{ fontSize: 13, color: '#5d6056' }}>{row.sub}</span>
                     </td>
-                    <td>
+                    <td data-label={mode === 'holdings' ? 'Wallet / holder' : 'Sender / recipient'}>
                       <VisCell cell={row.senderRecipient} observer={observer} delayMs={rowIdx * 90} />
                     </td>
-                    <td>
+                    <td data-label="Token">
                       <VisCell cell={row.token} observer={observer} delayMs={rowIdx * 90 + 70} />
                     </td>
-                    <td>
+                    <td data-label="Amount">
                       <VisCell cell={row.amount} observer={observer} delayMs={rowIdx * 90 + 140} />
                     </td>
-                    <td>{row.assets}</td>
+                    <td data-label={active.col5Header}>{row.assets}</td>
                   </tr>
                 ))}
               </tbody>

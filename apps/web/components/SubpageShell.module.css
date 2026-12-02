@@ -609,6 +609,21 @@
   word-break: break-all;
 }
 
+.specTable th:nth-child(1),
+.specTable td:nth-child(1),
+.specTable th:nth-child(2),
+.specTable td:nth-child(2) {
+  width: 1%;
+  white-space: nowrap;
+}
+
+.specTable td:nth-child(1) code,
+.specTable td:nth-child(2) code {
+  white-space: nowrap;
+  word-break: normal;
+  overflow-wrap: normal;
+}
+
 /* Visibility status text inside matrices (flat, capped at weight 500) */
 .visHidden {
   color: var(--green);
@@ -1030,7 +1045,41 @@
     gap: 18px 24px;
   }
 
-  .ledger3,
+  .tabBar {
+    flex-wrap: wrap;
+    overflow-x: visible;
+    border-bottom: 0;
+    gap: 8px;
+    margin-bottom: 24px;
+  }
+
+  .tabBtn {
+    padding: 9px 14px;
+    min-height: 40px;
+    border: 1px solid var(--divider);
+    border-radius: 999px;
+    margin-bottom: 0;
+    background: var(--surface);
+    color: var(--ink-muted);
+    font-size: 13.5px;
+  }
+
+  .tabBtnActive,
+  .tabBtnActive:hover {
+    background: var(--green);
+    border-color: var(--green);
+    color: #f4f1ea;
+  }
+
+  .ledger3 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 16px;
+  }
+
+  .ledger3 > .ledgerCell {
+    padding: 20px 18px;
+  }
+
   .ledger4 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -1051,6 +1100,12 @@
   }
 }
 
+@media (max-width: 820px) {
+  .ledgerTop {
+    grid-template-columns: 1fr;
+  }
+}
+
 @media (max-width: 760px) {
   .page {
     --text-body: 15px;
@@ -1063,33 +1118,115 @@
   }
 
   .tabBar {
-    flex-wrap: wrap;
-    overflow-x: visible;
-    gap: 4px 10px;
-    margin-bottom: 24px;
+    gap: 6px;
+    margin-bottom: 20px;
   }
 
   .tabBtn {
-    padding: 9px 10px;
-    font-size: 13.5px;
+    padding: 8px 12px;
+    font-size: 13px;
   }
 
-  .table:not(.registerTable) {
+  .table:not(.registerTable):not(.specTable):not(.compareMatrixTable) {
     min-width: 640px;
   }
 
-  .table:not(.registerTable) th,
-  .table:not(.registerTable) td {
+  .table:not(.registerTable):not(.specTable):not(.compareMatrixTable) th,
+  .table:not(.registerTable):not(.specTable):not(.compareMatrixTable) td {
     padding: 11px 12px;
     font-size: 13.5px;
   }
 
-  .table:not(.registerTable) td:first-child,
-  .table:not(.registerTable) td:first-child code,
-  .table:not(.registerTable) td:nth-child(2) code {
+  .table:not(.registerTable):not(.specTable):not(.compareMatrixTable) td:first-child,
+  .table:not(.registerTable):not(.specTable):not(.compareMatrixTable) td:first-child code,
+  .table:not(.registerTable):not(.specTable):not(.compareMatrixTable) td:nth-child(2) code {
     white-space: nowrap;
     word-break: normal;
     overflow-wrap: normal;
+  }
+
+  .specTable thead,
+  .compareMatrixTable thead {
+    display: none;
+  }
+
+  .specTable tbody,
+  .specTable tr,
+  .compareMatrixTable tbody,
+  .compareMatrixTable tr {
+    display: block;
+    width: 100%;
+  }
+
+  .specTable tr,
+  .compareMatrixTable tr {
+    padding: 16px;
+    border-bottom: 1px solid var(--divider);
+  }
+
+  .specTable tr:last-child,
+  .compareMatrixTable tr:last-child {
+    border-bottom: 0;
+  }
+
+  .specTable td {
+    display: block;
+    width: 100% !important;
+    white-space: normal !important;
+    padding: 0;
+    border-bottom: 0;
+  }
+
+  .specTable td:nth-child(1),
+  .specTable td:nth-child(2) {
+    display: inline-block;
+    width: auto !important;
+    margin-right: 8px;
+    margin-bottom: 8px;
+  }
+
+  .specTable td:nth-child(3) {
+    font-size: 13.5px;
+    line-height: 1.55;
+    overflow-wrap: anywhere;
+  }
+
+  .specTable td:nth-child(3) code {
+    font-size: 12px;
+  }
+
+  .compareMatrixTable td {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 12px;
+    width: 100%;
+    padding: 6px 0;
+    border-bottom: 1px solid rgba(22, 22, 20, 0.06);
+    font-size: 13.5px;
+    text-align: right;
+  }
+
+  .compareMatrixTable td:first-child {
+    display: block;
+    text-align: left;
+    padding: 0 0 10px;
+    border-bottom: 1px solid var(--divider);
+    margin-bottom: 4px;
+  }
+
+  .compareMatrixTable td:last-child {
+    border-bottom: 0;
+    padding-bottom: 0;
+  }
+
+  .compareMatrixTable td[data-label]::before {
+    content: attr(data-label);
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--ink-subtle);
+    text-align: left;
+    flex-shrink: 0;
   }
 
   .registerTable thead {

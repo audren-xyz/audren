@@ -1074,17 +1074,27 @@ export function LandingExperience() {
 
             <div className={styles.gatewayBanner}>
               <div>
-                <h3>No middleman lock-in: self-pay or run your own Gateway.</h3>
+                <h3>No middleman lock-in: self-pay or deploy your own Gateway in 1 click.</h3>
                 <p>
                   Because Solana requires a fee payer on every transaction, optional Gateways let
                   someone else pay the network fee so your public wallet never appears on-chain.
-                  Self-pay anytime, or deploy your own Gateway with custom fee, compliance, or
-                  holder-VIP rules.
+                  Self-pay anytime, or deploy a Mainnet-ready Cloudflare Workers Gateway in ~45
+                  seconds with custom fees, compliance, or holder-VIP rules.
                 </p>
               </div>
-              <Link href="/gateways" className={styles.textLink}>
-                Explore or deploy a Gateway <ArrowRight size={15} />
-              </Link>
+              <div className={styles.gatewayBannerActions}>
+                <a
+                  href={AUDREN.cloudflareDeployGatewayUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="btn-ink"
+                >
+                  Deploy to Cloudflare Workers <ArrowUpRight size={15} />
+                </a>
+                <Link href="/gateways" className={styles.textLink}>
+                  Policy builder &amp; setup <ArrowRight size={15} />
+                </Link>
+              </div>
             </div>
           </div>
         </section>
@@ -1196,6 +1206,9 @@ export function LandingExperience() {
               </Link>
               <Link href="/developers" className={styles.buildLink}>
                 Developer docs &amp; SDKs <ArrowRight size={15} />
+              </Link>
+              <Link href="/gateways" className={styles.buildLink}>
+                Deploy a Gateway <ArrowRight size={15} />
               </Link>
             </div>
           </div>

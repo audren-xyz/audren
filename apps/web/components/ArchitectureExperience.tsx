@@ -409,7 +409,7 @@ export function ArchitectureExperience() {
           </div>
 
           <div className={styles.tableWrap} style={{ marginBottom: 32 }}>
-            <table className={styles.table}>
+            <table className={`${styles.table} ${styles.specTable}`}>
               <thead>
                 <tr>
                   <th>Tag</th>
@@ -430,7 +430,7 @@ export function ArchitectureExperience() {
           </div>
 
           <div className={styles.tableWrap}>
-            <table className={styles.table}>
+            <table className={`${styles.table} ${styles.specTable}`}>
               <thead>
                 <tr>
                   <th>Gadget</th>

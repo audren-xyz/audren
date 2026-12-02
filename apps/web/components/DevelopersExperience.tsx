@@ -16,7 +16,7 @@ const SNIPPETS: Record<SnippetId, { tab: string; file: string; code: string }> =
     tab: 'TypeScript (Web / Node)',
     file: `packages/sdk · @audren-xyz/sdk@${AUDREN.sdkVersion} (zero-WASM core) + @audren-xyz/sdk/prover (BN254 Groth16 WASM)`,
     code: `import {
-  AUDREN_DEFAULT_RELAY_URL,
+  AUDREN_DEFAULT_GATEWAY_URL,
   AudrenGatewayClient,
   CompactWalletStore,
   WSOL_MINT,
@@ -91,7 +91,7 @@ const prover = await AudrenWasmProver.init({
   wasmUrl: '/wasm/audren_circuits.wasm',
   pkUrl: '/wasm/audren_joinsplit.pk',
 });
-const gateway = new AudrenGatewayClient(AUDREN_DEFAULT_RELAY_URL, {
+const gateway = new AudrenGatewayClient(AUDREN_DEFAULT_GATEWAY_URL, {
   bearerToken: undefined, // optional JWT, apiKey, or Mode 3 holdingsProof for gated operator gateways
 });`,
   },
@@ -592,8 +592,78 @@ export function DevelopersExperience() {
           </div>
         </section>
 
+        {/* DEPLOY YOUR OWN GATEWAY */}
+        <section className={styles.sectionAlt} id="deploy-gateway">
+          <div className="container">
+            <div className={styles.sectionIntro}>
+              <div>
+                <h2>Deploy your own Audren Gateway in ~45 seconds.</h2>
+              </div>
+              <p>
+                Gateways are optional third-party Solana fee payers implementing the open{' '}
+                <code>audren-gateway/v1</code> HTTP spec and 15-invariant Core Firewall. Deploy the
+                standalone Mainnet Cloudflare Workers reference in one click or customize fee
+                models, compliance hooks, and Mode 3 VIP holder gating visually.
+              </p>
+            </div>
+
+            <div className={styles.ledger2}>
+              <article className={`${styles.ledgerCell} ${styles.ledgerCellHighlight}`}>
+                <span className={styles.cellIndex}>Zero-friction Mainnet starter</span>
+                <h3>One-click Cloudflare Workers deploy</h3>
+                <p className={styles.cellLead}>
+                  <code>audren-xyz/gateway/tree/main/cloudflare</code> ships pre-configured for
+                  Solana Mainnet (<code>CLUSTER=mainnet</code>, working public Mainnet RPC,{' '}
+                  <code>FEE_MODEL=hybrid</code>, bounded onboarding sponsorship, all compliance
+                  hooks off). Paste a single hot fee-payer private key into{' '}
+                  <code>RELAYER_SECRETS_JSON</code> (Phantom Base58, <code>solana-keygen</code>{' '}
+                  JSON, or base64 array), fund it with ~0.05–0.25 SOL, and your Gateway is live.
+                </p>
+                <div className={styles.cellFoot} style={{ alignItems: 'center' }}>
+                  <a
+                    href={AUDREN.cloudflareDeployGatewayUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="btn-ink"
+                  >
+                    Deploy to Cloudflare Workers <ArrowUpRight size={15} />
+                  </a>
+                  <Link href="/gateways" className={styles.textLink}>
+                    Open visual Policy Builder &amp; keygen <ArrowRight size={14} />
+                  </Link>
+                </div>
+              </article>
+
+              <article className={styles.ledgerCell}>
+                <span className={styles.cellIndex}>Spec &amp; 24-check verification</span>
+                <h3>Verify any Gateway implementation</h3>
+                <p className={styles.cellLead}>
+                  Run the open-source 24-check conformance CLI against your Cloudflare Worker or
+                  any custom Rust, Go, Node.js, or Bun implementation of{' '}
+                  <code>audren-gateway/v1</code>.
+                </p>
+                <div className={styles.codePanel} style={{ marginBottom: 16 }}>
+                  <pre className={styles.codePre} style={{ padding: '14px 16px' }}>
+                    <code>{`npx --yes @audren-xyz/gateway-conformance \\
+  --url https://your-gateway.workers.dev \\
+  --cluster mainnet`}</code>
+                  </pre>
+                </div>
+                <div className={styles.cellFoot}>
+                  <a href={AUDREN.githubGateway} target="_blank" rel="noreferrer" className={styles.textLink}>
+                    audren-xyz/gateway repository <ArrowUpRight size={13} />
+                  </a>
+                  <Link href="/gateways#hooks" className={styles.textLink}>
+                    Inspect 4 typed hooks + Mode 3 VIP gate <ArrowRight size={13} />
+                  </Link>
+                </div>
+              </article>
+            </div>
+          </div>
+        </section>
+
         {/* EXAMPLES & CHECKLIST */}
-        <section className={styles.sectionAlt}>
+        <section className={styles.section}>
           <div className="container">
             <div className={styles.ledger2}>
               <article className={styles.ledgerCell}>

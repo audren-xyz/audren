@@ -121,7 +121,7 @@ The program (`program/src/**`) is `#![no_std]` Pinocchio `0.12.0` (SIMD-0449 `pr
 | `1` | `InitLane` | `36,665` | `75,000` (`CU_LIMIT_INIT_LANE`) | Authority-signed sequential lane activation (`0 -> 4`, expandable `4 -> 8 -> 16` with zero circuit change). Creates `LaneTreeState` (`1,824 B`), `LaneRentVault`, and seq-0 pages. |
 | `2` | `OpenPage` | `13,514` | `40,000` (`CU_LIMIT_OPEN_PAGE`) | Idempotent `LaneRentVault`-subsidized page pre-allocation (`SubtreePage`, `SubtreeRootPage`, `MemoPage`, `NullifierPage`). Auto-prepended inline by wallets/relayers. |
 | `3` | `Deposit` | `53,971-55,590` (T22 Hook `67,117`) | `75,000` (`CU_LIMIT_DEPOSIT`) / `140,000` (`CU_LIMIT_DEPOSIT_HOOK`) | Unified native SOL (`DEPOSIT_FLAG_NATIVE_SOL` via `SyncNative`) and SPL/Token-2022 net-delta deposit + inline `GlobalRootHistory` update. Zero ZK proof. Always submitted by depositor directly. |
-| `4` | `InitRootHistory` | `17,169-41,755` | `75,000` (`CU_LIMIT_INIT_ROOT_HISTORY`) | Authority-gated one-shot `GlobalRootHistory` migration for pre-existing pools across `4..16` lanes. |
+| `4` | `InitRootHistory` | `17,169-41,755` | `75,000` (`CU_LIMIT_INIT_ROOT_HISTORY`) | Authority-gated one-shot `GlobalRootHistory` initialization from live active lane roots across `4..16` lanes. |
 | `5` | `Transact` | Full Exit `115,691-121,091`; Withdraw `144,813-217,442` (T22 Hook `231,828`); Private `204,906` | Full Exit `165,000` (`CU_LIMIT_TRANSACT_FULL_EXIT`); Withdraw `255,000` (`CU_LIMIT_TRANSACT_WITHDRAW`) / `295,000` (`CU_LIMIT_TRANSACT_WITHDRAW_HOOK`); Private `235,000` (`CU_LIMIT_TRANSACT_PRIVATE`) | 2-in/3-out BN254 Groth16 (`192 B`). `ASSET_MODE_PRIVATE` hides asset/amount/recipient; `ASSET_MODE_PUBLIC` withdraws SPL/T22 or atomically unwraps WSOL (`WITHDRAW_FLAG_UNWRAP_WSOL`). Full exits (`output_mask == 0`) lock `GlobalRootHistory` read-only and bypass `SetPaused`. |
 | `6` | `ExecViaEscrow` | `164,563-237,889` base | `285,000` (`CU_LIMIT_EXEC_VIA_ESCROW_BASE`) + router CPI | Protocol-neutral external Native SOL / SPL / Token-2022 DeFi CPI via 16 sharded escrow PDAs (`audren_escrow`). Binds router program, normalized router accounts, `min_amount_out`, `relayer_fee`, `EXEC_FLAG_FEE_ON_OUTPUT`, `EXEC_FLAG_REFUND_LEFTOVER` (`AUD1RFD1`), `EXEC_FLAG_ZERO_OUTPUT`, `EXEC_FLAG_NATIVE_SOL_IN`, `EXEC_FLAG_EXTENDED` (`EXEC_EXT_FLAG_NATIVE_SOL_OUT` / `EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS`), and `AUD1DYN1` output memo keystream inside `ctx_hash`. |
 | `7` | `SetPaused` | ~8k | `25,000` | Pauses deposits, private transfers, partial withdrawals, and `ExecViaEscrow`. Never blocks `OpenPage` or whole-note full exits (`output_mask == 0`). |
@@ -816,7 +816,7 @@ pnpm --dir examples/typescript merchant-invoicing
 pnpm --dir examples/typescript holdings-proof
 pnpm --dir examples/typescript swap-plan
 pnpm --dir examples/typescript kamino-defi
-SOLANA_RPC_URL="https://your-rpc.example.com" node examples/typescript/dataslice-scanner/index.mjs
+SOLANA_RPC_URL="https://your-rpc.example.com" pnpm --dir examples/typescript scan
 
 # Rust (Rust 1.97.1)
 cargo run --release --manifest-path examples/rust/Cargo.toml -p audren-example-quickstart
@@ -845,56 +845,59 @@ Gateways are strictly optional fee-payers and policy enforcement edges holding z
 
 ### Exact Mainnet Deployment Steps (Cloudflare Workers CLI or 1-Click Button)
 
-**1-Click Browser Deploy:**
+**1-Click Browser Deploy (Mainnet out of the gate):**
 `https://deploy.workers.cloudflare.com/?url=https://github.com/audren-xyz/gateway/tree/main/cloudflare`
-(Or generate a custom `wrangler.prod.jsonc` visually at `https://audren.xyz/gateways/`.)
+(`cloudflare/wrangler.jsonc` ships pre-configured for Mainnet with `CLUSTER="mainnet"`, Pocket Network public Mainnet RPC `https://solana.api.pocket.network`, `FEE_MODEL="hybrid"`, `ALLOW_PUBLIC_ONBOARDING_SUBSIDY="true"`, and zero blank optional fields — only `RELAYER_SECRETS_JSON` is required, accepting Phantom Base58, `solana-keygen` 64-byte JSON arrays, or `["<base64>"]`. Generate a local keypair or custom `wrangler.prod.jsonc` visually at `https://audren.xyz/gateways/`.)
 
-**CLI Production Deployment (CRITICAL ORDER: create R2 bucket + upload initial signed snapshot BEFORE deploy if screening via `r2://`, deploy Worker FIRST with `--config wrangler.prod.jsonc`, THEN attach secrets with `--config wrangler.prod.jsonc`, and fund `~0.25 SOL` working float above the `0.02 SOL` `LOW_BALANCE` cutoff):**
+**CLI Custom Production Deployment (CRITICAL ORDER: edit `wrangler.prod.jsonc` BEFORE provisioning R2 or deploying, create R2 bucket + upload initial signed snapshot BEFORE deploy if screening via `r2://`, deploy Worker FIRST with `--config wrangler.prod.jsonc`, THEN attach secrets with `--config wrangler.prod.jsonc`, and fund `~0.25 SOL` working float above the `0.02 SOL` `LOW_BALANCE` cutoff):**
 
 ```bash
 # 1. Clone, install, and verify locally (Node >= 22.13, pnpm 10)
 git clone https://github.com/audren-xyz/gateway.git
 cd gateway/cloudflare
 npx --yes pnpm@10 install --frozen-lockfile
-npx --yes pnpm@10 typecheck && npx --yes pnpm@10 test
+npx --yes pnpm@10 run typecheck && npx --yes pnpm@10 test
 npx --yes pnpm@10 exec wrangler login
-cp wrangler.jsonc wrangler.prod.jsonc  # gitignored; rename "name" so Mainnet never shares Devnet DO/secrets
+cp wrangler.jsonc wrangler.prod.jsonc  # gitignored; rename "name" so production never shares starter DO/secrets
 
-# 2. If enabling signed OFAC screening via R2: generate signing key (outside repo!), create bucket & upload snapshot BEFORE deploy
+# 2. If enabling signed OFAC screening via R2: generate signing key outside repo & build signed snapshot locally
 umask 077 && mkdir -p ~/.config/audren-gateway-mainnet
 npx --yes @audren-xyz/gateway-screening-publisher --generate-key > ~/.config/audren-gateway-mainnet/screening-key.json
-# Put signingPubkeyHex into wrangler.prod.jsonc SCREENING_SIGNING_PUBKEY_HEX (never upload signingKeySeedHex to the Worker!)
-npx --yes pnpm@10 exec wrangler r2 bucket create audren-mainnet-screening --config wrangler.prod.jsonc
 SCREENING_SIGNING_KEY_HEX=$(node -p 'JSON.parse(require("fs").readFileSync(process.env.HOME+"/.config/audren-gateway-mainnet/screening-key.json","utf8")).signingKeySeedHex') \
   npx --yes @audren-xyz/gateway-screening-publisher --out ~/.config/audren-gateway-mainnet/ofac-solana.json --min-addresses 1
+
+# 3. Edit wrangler.prod.jsonc BEFORE provisioning R2 or deploying:
+#    - "name": "audren-gateway-mainnet"
+#    - Remove "RPC_URL" from "vars" so you can attach a private QuickNode / Helius / Triton URL as a Wrangler secret
+#    - "r2_buckets": [{ "binding": "SCREENING_BUCKET", "bucket_name": "audren-mainnet-screening" }]
+#    - "vars":
+#        "CLUSTER": "mainnet", "ENVIRONMENT": "production", "FEE_MODEL": "hybrid" (or "onchain" | "offchain" | "free")
+#        (omitted MAX_DAILY_SPONSORED_SOL & SPONSORED_* automatically apply Mainnet defaults: 0.05 SOL/d, 6/h, 12/d, 15s)
+#        GeoIP: "BLOCKED_COUNTRIES": "CU,IR,KP,SY", "GEO_FAIL_CLOSED": "true", "GEO_BLOCK_INFO": "false"
+#        Screening: "SCREENING_ENABLED": "true", "SCREENING_LIST_URL": "r2://screening/ofac-solana.json",
+#                   "SCREENING_SIGNING_PUBKEY_HEX": "<signingPubkeyHex from step 2>", "SCREENING_MAX_AGE_SEC": "86400"
+#        Strict JWT: "AUTH_MODE": "jwt", "AUTH_REQUIRED": "true", "JWT_JWKS_URL": "https://idp.example.com/.well-known/jwks.json",
+#                    "JWT_ISSUER": "https://idp.example.com/", "JWT_AUDIENCE": "audren-gateway", "JWT_ALLOWED_ALGS": "EdDSA,ES256"
+#        (JWT_ISSUER uses exact string match against the JWT iss claim.)
+
+# 4. Provision R2 bucket & upload initial signed OFAC snapshot BEFORE deploy
+npx --yes pnpm@10 exec wrangler r2 bucket create audren-mainnet-screening --config wrangler.prod.jsonc
 npx --yes pnpm@10 exec wrangler r2 object put audren-mainnet-screening/screening/ofac-solana.json \
   --file ~/.config/audren-gateway-mainnet/ofac-solana.json --content-type application/json --remote --config wrangler.prod.jsonc
 
-# 3. Edit wrangler.prod.jsonc:
-#    - "name": "audren-gateway-mainnet"
-#    - "r2_buckets": [{ "binding": "SCREENING_BUCKET", "bucket_name": "audren-mainnet-screening" }]
-#    - "vars":
-#        "CLUSTER": "mainnet", "ENVIRONMENT": "production", "FEE_MODEL": "free" (or "onchain" | "offchain" | "hybrid")
-#        (blank MAX_DAILY_SPONSORED_SOL & SPONSORED_* automatically apply Mainnet defaults: 0.05 SOL/d, 6/h, 12/d, 15s)
-#        GeoIP: "BLOCKED_COUNTRIES": "CU,IR,KP,SY", "GEO_FAIL_CLOSED": "true", "GEO_BLOCK_INFO": "false"
-#        Screening: "SCREENING_ENABLED": "true", "SCREENING_LIST_URL": "r2://screening/ofac-solana.json",
-#                   "SCREENING_SIGNING_PUBKEY_HEX": "<64-hex>", "SCREENING_MAX_AGE_SEC": "86400"
-#        Strict JWT: "AUTH_MODE": "jwt", "AUTH_REQUIRED": "true", "JWT_JWKS_URL": "https://idp.example.com/.well-known/jwks.json",
-#                    "JWT_ISSUER": "https://idp.example.com/", "JWT_AUDIENCE": "audren-gateway", "JWT_ALLOWED_ALGS": "EdDSA,ES256"
-
-# 4. Dry-run (< 150 KiB gzip) & deploy Worker FIRST
+# 5. Dry-run (< 150 KiB gzip) & deploy Worker FIRST
 npx --yes pnpm@10 exec wrangler deploy --dry-run --config wrangler.prod.jsonc
 npx --yes pnpm@10 run deploy:prod
 
-# 5. Generate & fund dedicated hot fee-payer (~0.25 SOL recommended; 0.02 SOL is LOW_BALANCE cutoff) & attach secrets
+# 6. Generate & fund dedicated hot fee-payer (~0.25 SOL recommended; 0.02 SOL is LOW_BALANCE cutoff) & attach secrets
 solana-keygen new --no-bip39-passphrase -o ~/.config/audren-gateway-mainnet/hot-payer.json
-HOT_SECRET_B64=$(node -e 'console.log(Buffer.from(JSON.parse(require("fs").readFileSync(process.env.HOME+"/.config/audren-gateway-mainnet/hot-payer.json","utf8"))).toString("base64"))')
 printf '%s' "https://your-mainnet-rpc.example.com" | npx --yes pnpm@10 exec wrangler secret put RPC_URL --config wrangler.prod.jsonc
-printf '["%s"]' "$HOT_SECRET_B64" | npx --yes pnpm@10 exec wrangler secret put RELAYER_SECRETS_JSON --config wrangler.prod.jsonc
+npx --yes pnpm@10 exec wrangler secret put RELAYER_SECRETS_JSON --config wrangler.prod.jsonc < ~/.config/audren-gateway-mainnet/hot-payer.json
 # Optional Worker secrets: RELAYER_FVK_JSON (for shielded cm2 fees & 4-merge batches in onchain/hybrid modes), API_KEYS_JSON,
 #   SEND_RPC_URL, ADMIN_TOKEN, PRICE_FEED_API_KEY, AUDIT_WEBHOOK_URL, AUDIT_WEBHOOK_AUTH
 
-# 6. Verify all 24 audren-gateway/v1 conformance checks against your live URL
+# 7. Verify all 24 audren-gateway/v1 conformance checks against your live URL
+#    (include --bearer / --api-key when AUTH_REQUIRED="true", and --test-blocked-address when SCREENING_ENABLED="true")
 npx --yes @audren-xyz/gateway-conformance \
   --url https://audren-gateway-mainnet.<your-subdomain>.workers.dev \
   --cluster mainnet --bearer "$VALID_JWT" --test-blocked-address "<sanctioned-sol-pubkey>"

@@ -334,6 +334,78 @@
   margin-bottom: 12px;
 }
 
+.presetBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 18px;
+  margin-bottom: 18px;
+  border-bottom: 1px solid var(--divider);
+}
+
+.presetLabel {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink-subtle);
+  margin-right: 4px;
+}
+
+.keygenBox {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border-radius: 5px;
+  background: #faf8f3;
+  border: 1px solid rgba(24, 68, 51, 0.18);
+}
+
+.keygenRow {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.keygenCodeRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 4px;
+  background: #ebe7dc;
+  font-size: 12px;
+  color: var(--ink);
+  word-break: break-all;
+}
+
+.keygenActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.secondaryBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 13px;
+  border-radius: 4px;
+  border: 1px solid rgba(22, 22, 20, 0.2);
+  background: #faf8f3;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.secondaryBtn:hover {
+  background: #ebe7dc;
+}
+
 @media (max-width: 960px) {
   .builderGrid {
     grid-template-columns: minmax(0, 1fr);
