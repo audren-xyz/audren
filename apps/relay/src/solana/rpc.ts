@@ -1,6 +1,7 @@
 import {
   computeToken2022NetAmount,
   parseToken2022TransferFeeConfig,
+  type Token2022TransferFee,
 } from '@audren-xyz/sdk'
 import {
   CLASSIC_TOKEN_PROGRAM_ID_STR,
@@ -29,6 +30,7 @@ import {
   parseMintSafetyInfo,
   type MintSafetyInfo,
 } from './audren'
+import { getTrustedFreezeAuthorityMints } from '../env'
 import type { Cluster } from '../types'
 
 export {
@@ -311,7 +313,39 @@ export function computeSwapInputTransferFee(params: {
 }
 
 /**
- * Apply an active Token-2022 `TransferFeeConfig` haircut when valuing non-WSOL Token-2022
+ * Extract conservative worst-case Token-2022 `TransferFeeConfig` across current and upcoming
+ * epochs so `getEpochInfo` outages (`currentEpoch === null`) or imminent epoch transitions
+ * cannot under-collect Token-2022 transfer fee haircuts.
+ */
+export function parseWorstCaseToken2022TransferFee(
+  mintData: Uint8Array | null | undefined,
+  currentEpoch: bigint | number | null,
+): Token2022TransferFee | null {
+  if (!mintData || mintData.byteLength <= 166) return null
+  const older = parseToken2022TransferFeeConfig(mintData, 0n)
+  const newer = parseToken2022TransferFeeConfig(mintData, 0xffff_ffff_ffff_ffffn)
+  if (!older && !newer) return null
+  if (currentEpoch === null) {
+    if (!older) return newer
+    if (!newer) return older
+    return {
+      epoch: newer.epoch >= older.epoch ? newer.epoch : older.epoch,
+      bps: older.bps > newer.bps ? older.bps : newer.bps,
+      maxFee: older.maxFee > newer.maxFee ? older.maxFee : newer.maxFee,
+    }
+  }
+  const active = parseToken2022TransferFeeConfig(mintData, currentEpoch)
+  if (!active) return newer ?? older
+  if (!newer) return active
+  return {
+    epoch: newer.epoch >= active.epoch ? newer.epoch : active.epoch,
+    bps: active.bps > newer.bps ? active.bps : newer.bps,
+    maxFee: active.maxFee > newer.maxFee ? active.maxFee : newer.maxFee,
+  }
+}
+
+/**
+ * Apply an active/worst-case Token-2022 `TransferFeeConfig` haircut when valuing non-WSOL Token-2022
  * relayer fee receipts at submit time:
  *   - `hops = 2` (default, Mode 1 shielded `cm2`): gross pre-receipt note amount pays both
  *     receipt (withdrawal) and liquidation/swap transfer hops.
@@ -322,7 +356,7 @@ export function computeSwapInputTransferFee(params: {
 export function applyToken2022FeeHaircut(params: {
   tokenProgram: string
   mintData: Uint8Array | null | undefined
-  currentEpoch: bigint | number
+  currentEpoch: bigint | number | null
   grossAmount: bigint
   /** Number of Token-2022 transfer hops to deduct (`2` default for Mode 1, `1` for Mode 2/3). */
   hops?: 1 | 2
@@ -336,7 +370,7 @@ export function applyToken2022FeeHaircut(params: {
   ) {
     return { netAmount: grossAmount > 0n ? grossAmount : 0n, activeTransferFeeBps: 0, haircutAmount: 0n }
   }
-  const activeFee = parseToken2022TransferFeeConfig(mintData, currentEpoch)
+  const activeFee = parseWorstCaseToken2022TransferFee(mintData, currentEpoch)
   if (!activeFee || activeFee.bps <= 0n) {
     return { netAmount: grossAmount, activeTransferFeeBps: 0, haircutAmount: 0n }
   }
@@ -382,12 +416,15 @@ export async function resolveSwapInputTransferFee(
 export async function fetchMintMetasWithData(
   rpcUrl: string,
   mints: string[],
+  cluster?: Cluster,
 ): Promise<Record<string, OnChainMintMetaWithData>> {
   const now = Date.now()
   const out: Record<string, OnChainMintMetaWithData> = {}
   const missing: string[] = []
+  const clusterScope = cluster ?? 'mainnet'
+  const trustedFreezeMints = cluster ? getTrustedFreezeAuthorityMints(cluster) : undefined
   for (const m of mints) {
-    const cacheKey = `${rpcUrl}:${m}`
+    const cacheKey = `${rpcUrl}:${clusterScope}:${m}`
     const cached = MINT_META_CACHE.get(cacheKey)
     const fresh = cached && now - cached.fetchedAt < MINT_META_T22_TTL_MS
     if (fresh) {
@@ -422,7 +459,7 @@ export async function fetchMintMetasWithData(
       const tokenProgram = isT22 ? TOKEN_2022_PROGRAM_ID_STR : CLASSIC_TOKEN_PROGRAM_ID_STR
       const decimals = isValidMint ? bytes![44]! : 0
       const safety = isValidMint
-        ? parseMintSafetyInfo(mint, tokenProgram, bytes)
+        ? parseMintSafetyInfo(mint, tokenProgram, bytes, trustedFreezeMints)
         : {
             safeForSelfPay: false,
             hasFreezeAuthority: false,
@@ -445,7 +482,7 @@ export async function fetchMintMetasWithData(
       }
       const rawBytes = isValidMint ? bytes : null
       if (isValidMint) {
-        setBoundedMintMetaCache(`${rpcUrl}:${mint}`, { meta, rawBytes, fetchedAt: now }, now)
+        setBoundedMintMetaCache(`${rpcUrl}:${clusterScope}:${mint}`, { meta, rawBytes, fetchedAt: now }, now)
       }
       out[mint] = { meta, rawBytes }
     })
@@ -456,8 +493,9 @@ export async function fetchMintMetasWithData(
 export async function fetchMintMetas(
   rpcUrl: string,
   mints: string[],
+  cluster?: Cluster,
 ): Promise<Record<string, OnChainMintMeta>> {
-  const detailed = await fetchMintMetasWithData(rpcUrl, mints)
+  const detailed = await fetchMintMetasWithData(rpcUrl, mints, cluster)
   const out: Record<string, OnChainMintMeta> = {}
   for (const [k, v] of Object.entries(detailed)) {
     out[k] = v.meta
@@ -771,7 +809,7 @@ export async function waitForConfirmation(
         if (
           status.err !== null &&
           status.err !== undefined &&
-          status.confirmationStatus !== 'processed'
+          (status.confirmationStatus === 'confirmed' || status.confirmationStatus === 'finalized')
         ) {
           throw new TransactionFailedOnChainError(signature, status.err, status.slot)
         }

@@ -12,6 +12,7 @@ import type { RouterAccountMeta, RouterSwapInstruction } from './swap.js';
 import {
   AudrenBalanceProofError,
   BALANCE_PROOF_HTTP_HEADER,
+  MAX_VERIFIER_DOMAIN_BYTES,
   decodeBalanceProofHeader,
   encodeBalanceProofHeader,
   sanitizeBalanceProofInputString,
@@ -56,6 +57,99 @@ export type RelayCluster = 'mainnet' | 'devnet';
 export type RelayAggregatorId = 'jupiter' | 'bedrock' | 'dflow' | 'titan' | 'okx';
 export type RelayAggregatorProvider = 'auto' | RelayAggregatorId;
 export type RelayOperation = 'transfer' | 'withdraw' | 'exec_escrow';
+
+/** Canonical `audren-gateway/v1` machine-readable HTTP error codes. */
+export type AudrenGatewayErrorCode =
+  | 'INVALID_REQUEST'
+  | 'CLUSTER_MISMATCH'
+  | 'FIREWALL_REJECTED'
+  | 'DUPLICATE_NULLIFIER'
+  | 'INVALID_PAGE_PDA'
+  | 'AMOUNT_TOO_SMALL'
+  | 'COST_CEILING_EXCEEDED'
+  | 'TX_TOO_LARGE'
+  | 'AUTH_REQUIRED'
+  | 'FEE_REQUIRED'
+  | 'INSUFFICIENT_FEE'
+  | 'PAYMENT_REQUIRED'
+  | 'GEO_BLOCKED'
+  | 'HOLDINGS_PROOF_REQUIRED'
+  | 'INVALID_HOLDINGS_PROOF'
+  | 'POLICY_DENIED'
+  | 'NOT_FOUND'
+  | 'NULLIFIER_IN_FLIGHT'
+  | 'ENDPOINT_RETIRED'
+  | 'PAYLOAD_TOO_LARGE'
+  | 'SIMULATION_FAILED'
+  | 'SIMULATION_INCOMPLETE'
+  | 'TRANSACTION_REVERTED'
+  | 'RATE_LIMITED'
+  | 'REVERT_BURN_CIRCUIT_BREAKER'
+  | 'INTERNAL_ERROR'
+  | 'LANE_ROLLOVER_BUSY'
+  | 'RPC_UNAVAILABLE'
+  | 'SLOT_SKEW'
+  | 'SCREENING_UNAVAILABLE'
+  | 'PRICE_FEED_UNAVAILABLE'
+  | 'HOLDINGS_VERIFICATION_UNAVAILABLE'
+  | 'POLICY_ERROR'
+  | 'LOW_BALANCE';
+
+export interface RelayLimitsInfo {
+  maxBodyBytes?: number;
+  maxTxOutflowLamports?: string;
+  maxPriorityFeeLamports?: string;
+  sponsoredPerIpPerHour?: number;
+  sponsoredPerIpPerDay?: number;
+  sponsoredCooldownSec?: number;
+  selfPayPerIpPer10m?: number;
+  [key: string]: unknown;
+}
+
+export interface RelayAdminStatsSnapshot {
+  utcDay: string;
+  totalTxs: number;
+  sponsoredTxs: number;
+  selfPayingTxs: number;
+  exemptTxs: number;
+  sponsoredLamports: string;
+  dailyBudgetLamports: string;
+  burnedRevertLamports: string;
+  revertCount: number;
+  activeInflightNullifiers: number;
+  pendingBroadcasts: number;
+  [key: string]: unknown;
+}
+
+export interface RelayAdminStatsResponse {
+  ok: boolean;
+  cluster?: RelayCluster;
+  stats?: RelayAdminStatsSnapshot;
+  [key: string]: unknown;
+}
+
+export interface RelayAdminRefillEntry {
+  payerPubkey: string;
+  action:
+    | 'unwrapped'
+    | 'sent_unconfirmed'
+    | 'skipped_healthy'
+    | 'skipped_low_wsol'
+    | 'skipped_locked'
+    | 'failed'
+    | (string & {});
+  signature?: string;
+  netGainLamports?: string;
+  reason?: string;
+  [key: string]: unknown;
+}
+
+export interface RelayAdminRefillResponse {
+  ok: boolean;
+  cluster?: RelayCluster;
+  results?: RelayAdminRefillEntry[];
+  [key: string]: unknown;
+}
 
 export interface RelayRentSchedule {
   nullifierRentLamports: string;
@@ -138,7 +232,7 @@ export function isGatewayVerifierDomainAllowed(
     return false;
   }
   const domain = verifierDomain.trim().toLowerCase().replace(/\.$/, '');
-  if (!gwHost || !domain || domain.length > 253) return false;
+  if (!gwHost || !domain || domain.length > MAX_VERIFIER_DOMAIN_BYTES) return false;
   if (
     !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/.test(
       domain,
@@ -170,7 +264,7 @@ export interface RelayInfoResponse {
   acceptedFeeMints?: string[];
   capabilities?: string[];
   auth?: RelayAuthInfo;
-  limits?: Record<string, unknown>;
+  limits?: RelayLimitsInfo;
   supportedOperations?: {
     transfer?: {
       maxBatchSize?: number;
@@ -208,7 +302,7 @@ export interface RelayFeeQuoteRequest {
   op: RelayOperation;
   /** Required for `withdraw` / `exec_escrow` and priced self-pay transfers; omit on sponsored transfers to avoid revealing hidden shielded mints. */
   mint?: string;
-  amount?: string;
+  amount?: string | bigint;
   unwrapWsol?: boolean;
   feeOnOutput?: boolean;
   outputCount?: number;
@@ -376,8 +470,10 @@ export interface RelaySubmitRequest {
   /** Optional zero-signer crank pre-instructions allowlisted strictly for `ExecViaEscrow` (Tag 6). */
   preInstructions?: RouterSwapInstruction[];
   computeUnitLimit?: number;
-  priorityFeeLamports?: string;
+  priorityFeeLamports?: string | bigint;
+  /** @deprecated Legacy bundled-relayer field; ignored by standalone `audren-gateway/v1`. */
   vaultOutAta?: string;
+  /** @deprecated Legacy bundled-relayer field; ignored by standalone `audren-gateway/v1`. */
   provider?: RelayAggregatorId | (string & {});
   /** Optional forward-compatible Layer 2 Proof-of-Innocence attestation payload. */
   innocenceProof?: RelayInnocenceProof;
@@ -392,23 +488,28 @@ export interface RelaySubmitResponse {
   relayerPubkey: string;
   slot?: number;
   openedPagesCount?: number;
-  feeMode?: string;
+  feeMode?: 'self_paying' | 'sponsored' | 'exempt' | (string & {});
   warning?: string;
   [key: string]: unknown;
 }
 
 export const AUDREN_DEFAULT_RELAY_URL = 'https://relay.audren.xyz';
+export const AUDREN_DEFAULT_GATEWAY_URL = 'https://gateway.audren.xyz';
 export const DEFAULT_DEVNET_RELAY_URL = 'https://devnet-relay.audren.xyz';
 export const AUDREN_DEFAULT_DEVNET_RELAY_URL = DEFAULT_DEVNET_RELAY_URL;
 export const AUDREN_DEFAULT_RELAY_TIMEOUT_MS = 45_000;
 
 export interface AudrenRelayClientOptions {
   timeoutMs?: number;
-  /** Sent as `x-api-key` on every gateway request. */
+  /** Sent as `x-api-key` on authenticated gateway endpoints (`/v1/info`, `/v1/fee-quote`, `/v1/relay/submit`, `/v1/stats`, `/v1/admin/refill`; omitted on `GET /health`). */
   apiKey?: string;
-  /** Sent as `Authorization: Bearer <token>` on every gateway request. */
+  /** Sent as `Authorization: Bearer <token>` on authenticated gateway endpoints (omitted on `GET /health`). */
   bearerToken?: string;
-  /** Sent as `X-Audren-Holdings-Proof` on every gateway request (accepts a `ThresholdBalanceProof` object or pre-encoded header string). */
+  /**
+   * Sent as `X-Audren-Holdings-Proof` on `/v1/fee-quote` and `/v1/relay/submit`
+   * (automatically omitted on `GET /health` and `GET /v1/info` to avoid leaking nullifiers
+   * or triggering unnecessary CORS preflights during discovery).
+   */
   holdingsProof?: ThresholdBalanceProof | string;
   /** Additional static headers merged into every gateway request (e.g., `payment-signature`, `x-kyc-token`). */
   headers?: Record<string, string>;
@@ -417,11 +518,17 @@ export interface AudrenRelayClientOptions {
 }
 
 export interface RelayRequestOptions {
+  /** Optional per-request `x-api-key` header (overrides constructor `apiKey`). */
+  apiKey?: string;
+  /** Optional per-request `Authorization: Bearer <token>` header (overrides constructor `bearerToken`). */
+  bearerToken?: string;
   /**
    * Optional per-request Mode 3 holdings proof sent as `X-Audren-Holdings-Proof`
    * (overrides constructor `holdingsProof`; pass `null` to omit a constructor default).
    */
   holdingsProof?: ThresholdBalanceProof | string | null;
+  /** Optional per-request timeout in milliseconds (overrides constructor `timeoutMs`). */
+  timeoutMs?: number;
   /** Additional per-request headers. */
   headers?: HeadersInit;
   /** Optional per-request `AbortSignal`. */
@@ -452,18 +559,22 @@ export interface RelayHealthResponse {
 
 export class AudrenRelayError extends Error {
   readonly status: number;
-  readonly code?: string;
+  readonly code?: AudrenGatewayErrorCode | (string & {});
   readonly retryAfterSec?: number;
   readonly signature?: string;
   readonly details?: Record<string, unknown>;
-  /** Lowercased HTTP response headers (e.g. `payment-required`, `www-authenticate`, `retry-after`). */
+  /** Lowercased HTTP response headers (e.g. `payment-required`, `www-authenticate`, `retry-after`, `x-audren-holdings-challenge`). */
   readonly headers?: Record<string, string>;
+  /** 64-hex Mode 3 holdings challenge returned in `X-Audren-Holdings-Challenge` on `403 HOLDINGS_PROOF_REQUIRED` / `INVALID_HOLDINGS_PROOF`. */
+  readonly holdingsChallenge?: string;
+  /** Payment terms returned in `Payment-Required` on `402 PAYMENT_REQUIRED` (e.g., x402). */
+  readonly paymentRequired?: string;
 
   constructor(
     message: string,
     opts: {
       status: number;
-      code?: string;
+      code?: AudrenGatewayErrorCode | (string & {});
       retryAfterSec?: number;
       signature?: string;
       details?: Record<string, unknown>;
@@ -479,10 +590,21 @@ export class AudrenRelayError extends Error {
     this.signature = opts.signature;
     this.details = opts.details;
     this.headers = opts.headers;
+    this.holdingsChallenge = opts.headers?.['x-audren-holdings-challenge'];
+    this.paymentRequired = opts.headers?.['payment-required'];
   }
 }
 
 const RELAY_CLIENT_INSPECT = Symbol.for('nodejs.util.inspect.custom');
+const HOLDINGS_PROOF_HEADER_LOWER = BALANCE_PROOF_HTTP_HEADER.toLowerCase();
+const HEALTH_OMIT_DEFAULT_HEADERS: ReadonlySet<string> = new Set([
+  'authorization',
+  'x-api-key',
+  HOLDINGS_PROOF_HEADER_LOWER,
+]);
+const NON_PROOF_ROUTE_OMIT_DEFAULT_HEADERS: ReadonlySet<string> = new Set([
+  HOLDINGS_PROOF_HEADER_LOWER,
+]);
 
 export class AudrenRelayClient {
   readonly baseUrl: string;
@@ -568,13 +690,12 @@ export class AudrenRelayClient {
   private buildHeaders(
     requestHeaders?: HeadersInit,
     omitHeaders?: ReadonlySet<string>,
+    omitDefaultHeaders?: ReadonlySet<string>,
   ): Headers | undefined {
-    if (this.#defaultHeaders.length === 0 && !requestHeaders && !omitHeaders) {
-      return undefined;
-    }
     const headers = new Headers();
     for (const [key, value] of this.#defaultHeaders) {
-      if (omitHeaders?.has(key.toLowerCase())) continue;
+      const lower = key.toLowerCase();
+      if (omitHeaders?.has(lower) || omitDefaultHeaders?.has(lower)) continue;
       headers.set(key, value);
     }
     if (requestHeaders) {
@@ -584,21 +705,26 @@ export class AudrenRelayClient {
         headers.set(key, value);
       });
     }
-    return headers;
+    return Array.from(headers.keys()).length > 0 ? headers : undefined;
   }
 
   private async requestJson<T>(
     path: string,
-    init?: RequestInit & { omitHeaders?: ReadonlySet<string> },
+    init?: RequestInit & {
+      omitHeaders?: ReadonlySet<string>;
+      omitDefaultHeaders?: ReadonlySet<string>;
+      timeoutMs?: number;
+    },
   ): Promise<T> {
     const controller = new AbortController();
     let timedOut = false;
+    const effectiveTimeoutMs = normalizeTimeoutMs(init?.timeoutMs, this.timeoutMs);
     const timer =
-      this.timeoutMs > 0
+      effectiveTimeoutMs > 0
         ? setTimeout(() => {
             timedOut = true;
-            controller.abort(new Error(`Relay request timed out after ${this.timeoutMs} ms`));
-          }, this.timeoutMs)
+            controller.abort(new Error(`Relay request timed out after ${effectiveTimeoutMs} ms`));
+          }, effectiveTimeoutMs)
         : null;
     const onCallerAbort = () => controller.abort(init?.signal?.reason);
     if (init?.signal) {
@@ -610,8 +736,8 @@ export class AudrenRelayClient {
       }
     }
     const fetchFn = this.#customFetch ?? globalThis.fetch;
-    const { omitHeaders, ...fetchInit } = init ?? {};
-    const headers = this.buildHeaders(fetchInit.headers, omitHeaders);
+    const { omitHeaders, omitDefaultHeaders, timeoutMs: _ignoredTimeout, ...fetchInit } = init ?? {};
+    const headers = this.buildHeaders(fetchInit.headers, omitHeaders, omitDefaultHeaders);
     let res: Response;
     let text: string;
     try {
@@ -637,7 +763,7 @@ export class AudrenRelayClient {
     } catch (err) {
       if (err instanceof AudrenRelayError) throw err;
       if (timedOut) {
-        throw new AudrenRelayError(`Relay request timed out after ${this.timeoutMs} ms`, {
+        throw new AudrenRelayError(`Relay request timed out after ${effectiveTimeoutMs} ms`, {
           status: 0,
           code: 'TIMEOUT',
         });
@@ -654,7 +780,7 @@ export class AudrenRelayClient {
       const sentHoldingsHeader = Boolean(headers?.has(BALANCE_PROOF_HTTP_HEADER));
       const corsHint =
         sentHoldingsHeader && /failed to fetch|load failed|networkerror/i.test(rawMsg)
-          ? ' (if calling from a browser, verify the gateway includes "x-audren-holdings-proof" in CORS_EXTRA_ALLOW_HEADERS)'
+          ? ' (if calling from a browser, verify the gateway allows "x-audren-holdings-proof" in CORS Access-Control-Allow-Headers / CORS_EXTRA_ALLOW_HEADERS)'
           : '';
       throw new AudrenRelayError(`Could not reach gateway: ${rawMsg}${corsHint}`, {
         status: 0,
@@ -677,7 +803,12 @@ export class AudrenRelayClient {
         parsed && typeof parsed === 'object' && !Array.isArray(parsed)
           ? (parsed as Record<string, unknown>)
           : undefined;
-      const rawErr = obj && 'error' in obj ? obj.error : undefined;
+      const rawErr =
+        obj && 'error' in obj
+          ? obj.error
+          : obj && 'message' in obj
+            ? obj.message
+            : undefined;
       const msg =
         typeof rawErr === 'string' && rawErr.trim().length > 0
           ? rawErr.trim()
@@ -717,8 +848,15 @@ export class AudrenRelayClient {
   private mergeRequestOptions(
     baseHeaders?: Record<string, string>,
     options?: RelayRequestOptions,
-  ): (RequestInit & { omitHeaders?: ReadonlySet<string> }) | undefined {
-    if (!baseHeaders && !options) return undefined;
+    omitDefaultHeaders?: ReadonlySet<string>,
+  ):
+    | (RequestInit & {
+        omitHeaders?: ReadonlySet<string>;
+        omitDefaultHeaders?: ReadonlySet<string>;
+        timeoutMs?: number;
+      })
+    | undefined {
+    if (!baseHeaders && !options && !omitDefaultHeaders) return undefined;
     const headers = new Headers(baseHeaders);
     let omitHeaders: Set<string> | undefined;
     if (options?.headers) {
@@ -727,9 +865,17 @@ export class AudrenRelayClient {
         headers.set(key, value);
       });
     }
+    const apiKey = options?.apiKey?.trim();
+    if (apiKey) {
+      headers.set('x-api-key', apiKey);
+    }
+    const bearerToken = options?.bearerToken?.trim();
+    if (bearerToken) {
+      headers.set('authorization', `Bearer ${bearerToken}`);
+    }
     if (options?.holdingsProof === null) {
       headers.delete(BALANCE_PROOF_HTTP_HEADER);
-      omitHeaders = new Set([BALANCE_PROOF_HTTP_HEADER.toLowerCase()]);
+      omitHeaders = new Set([HOLDINGS_PROOF_HEADER_LOWER]);
     } else if (options?.holdingsProof !== undefined) {
       const encoded =
         typeof options.holdingsProof === 'string'
@@ -741,6 +887,8 @@ export class AudrenRelayClient {
     return {
       ...(hasHeaders ? { headers } : {}),
       ...(omitHeaders ? { omitHeaders } : {}),
+      ...(omitDefaultHeaders ? { omitDefaultHeaders } : {}),
+      ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
       ...(options?.signal ? { signal: options.signal } : {}),
     };
   }
@@ -748,7 +896,7 @@ export class AudrenRelayClient {
   async getHealth(options?: RelayRequestOptions): Promise<RelayHealthResponse> {
     return this.requestJson<RelayHealthResponse>(
       '/health',
-      this.mergeRequestOptions(undefined, options),
+      this.mergeRequestOptions(undefined, options, HEALTH_OMIT_DEFAULT_HEADERS),
     );
   }
 
@@ -756,7 +904,7 @@ export class AudrenRelayClient {
     const query = cluster ? `?cluster=${encodeURIComponent(cluster)}` : '';
     return this.requestJson<RelayInfoResponse>(
       `/v1/info${query}`,
-      this.mergeRequestOptions(undefined, options),
+      this.mergeRequestOptions(undefined, options, NON_PROOF_ROUTE_OMIT_DEFAULT_HEADERS),
     );
   }
 
@@ -768,15 +916,31 @@ export class AudrenRelayClient {
   async getAggregators(options?: RelayRequestOptions): Promise<Record<string, unknown>> {
     return this.requestJson<Record<string, unknown>>(
       '/v1/aggregators',
-      this.mergeRequestOptions(undefined, options),
+      this.mergeRequestOptions(undefined, options, NON_PROOF_ROUTE_OMIT_DEFAULT_HEADERS),
     );
   }
 
-  async getStats(options?: RelayRequestOptions): Promise<Record<string, unknown>> {
-    return this.requestJson<Record<string, unknown>>(
+  async getStats(options?: RelayRequestOptions): Promise<RelayAdminStatsResponse> {
+    return this.requestJson<RelayAdminStatsResponse>(
       '/v1/stats',
-      this.mergeRequestOptions(undefined, options),
+      this.mergeRequestOptions(undefined, options, NON_PROOF_ROUTE_OMIT_DEFAULT_HEADERS),
     );
+  }
+
+  /**
+   * Operator-private manual WSOL unwrap refill (`POST /v1/admin/refill`).
+   * Requires `Authorization: Bearer <ADMIN_TOKEN>` (`bearerToken` in client or per-request options).
+   */
+  async postAdminRefill(options?: RelayRequestOptions): Promise<RelayAdminRefillResponse> {
+    const reqInit = this.mergeRequestOptions(
+      undefined,
+      options,
+      NON_PROOF_ROUTE_OMIT_DEFAULT_HEADERS,
+    );
+    return this.requestJson<RelayAdminRefillResponse>('/v1/admin/refill', {
+      method: 'POST',
+      ...reqInit,
+    });
   }
 
   async getFeeQuote(
@@ -791,7 +955,7 @@ export class AudrenRelayClient {
     }
     // Privacy invariant: NEVER transmit private transfer amounts to the relayer.
     if (params.op !== 'transfer' && params.amount !== undefined) {
-      query.amount = params.amount;
+      query.amount = typeof params.amount === 'bigint' ? params.amount.toString() : params.amount;
     }
     if (params.cluster) query.cluster = params.cluster;
     if (params.unwrapWsol !== undefined) query.unwrapWsol = String(params.unwrapWsol);
@@ -843,7 +1007,7 @@ export class AudrenRelayClient {
     });
     return this.requestJson<RelaySwapQuoteResponse>(
       `/v1/swap/quote?${qs.toString()}`,
-      this.mergeRequestOptions(undefined, options),
+      this.mergeRequestOptions(undefined, options, NON_PROOF_ROUTE_OMIT_DEFAULT_HEADERS),
     );
   }
 
@@ -861,7 +1025,11 @@ export class AudrenRelayClient {
       allowUnverifiedRouter?: boolean;
     },
   ): Promise<RelaySwapInstructionsResponse> {
-    const reqInit = this.mergeRequestOptions({ 'content-type': 'application/json' }, options);
+    const reqInit = this.mergeRequestOptions(
+      { 'content-type': 'application/json' },
+      options,
+      NON_PROOF_ROUTE_OMIT_DEFAULT_HEADERS,
+    );
     const res = await this.requestJson<RelaySwapInstructionsResponse>('/v1/swap/instructions', {
       method: 'POST',
       ...reqInit,
@@ -895,11 +1063,15 @@ export class AudrenRelayClient {
     if (!hasBatch && !hasSingle) {
       throw new Error('RelaySubmitRequest requires either (instructionDataB64, accounts) or non-empty instructions');
     }
+    const wirePayload =
+      typeof params.priorityFeeLamports === 'bigint'
+        ? { ...params, priorityFeeLamports: params.priorityFeeLamports.toString() }
+        : params;
     const reqInit = this.mergeRequestOptions({ 'content-type': 'application/json' }, options);
     return this.requestJson<RelaySubmitResponse>('/v1/relay/submit', {
       method: 'POST',
       ...reqInit,
-      body: JSON.stringify(params),
+      body: JSON.stringify(wirePayload),
     });
   }
 }

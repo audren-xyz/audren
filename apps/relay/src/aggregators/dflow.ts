@@ -183,8 +183,22 @@ export const dflowAdapter: AggregatorAdapter = {
       addressLookupTableAddresses?: string[]
       computeUnitLimit?: number
     }
-    if (!payload.swapInstruction) {
-      throw new Error('DFlow did not return swapInstruction')
+    if (
+      !payload.swapInstruction ||
+      typeof payload.swapInstruction !== 'object' ||
+      typeof payload.swapInstruction.programId !== 'string' ||
+      typeof payload.swapInstruction.data !== 'string' ||
+      !Array.isArray(payload.swapInstruction.accounts) ||
+      !payload.swapInstruction.accounts.every(
+        (a) =>
+          a &&
+          typeof a === 'object' &&
+          typeof a.pubkey === 'string' &&
+          typeof a.isSigner === 'boolean' &&
+          typeof a.isWritable === 'boolean',
+      )
+    ) {
+      throw new Error('DFlow returned malformed swapInstruction')
     }
     const rawRoutePlan = (req.quoteResponse as DflowQuoteRaw | undefined)?.routePlan
     const routeHopCount =

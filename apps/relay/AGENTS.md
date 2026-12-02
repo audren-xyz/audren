@@ -41,27 +41,29 @@ Read the root [`AGENTS.md`](../../AGENTS.md) first. On-chain wire layouts and in
 - **Scheduled cron (`*/2 * * * *`) & `POST /v1/admin/refill` (`src/index.ts`, `src/cron/refill.ts`):**
   - Both run `Promise.all([reconcilePendingBroadcasts(env), runLockedAutoRefill(env, cfg)])` — zero protocol cranks!
   - `reconcilePendingBroadcasts` resolves ambiguous/confirmation-timed-out signatures stored in DO table `pending_broadcasts` (`getSignatureStatuses` + `getBlockHeight` -> `confirmed` / `failed` / `expired`).
-  - `runLockedAutoRefill` acquires DO `refill_locks` (`global-refill`, 120s TTL) and runs Mainnet-only `runAutoRefill` across all configured payers (95% oracle floor on 1x net T22 amount + slot-pinned simulation). `POST /v1/admin/refill` requires constant-time `x-admin-token` (`RELAY_ADMIN_TOKEN`) and returns `{ ok: true, reconcile, report }`.
+  - `runLockedAutoRefill` acquires DO `refill_locks` (`global-refill`, 120s TTL) and runs Mainnet-only `runAutoRefill` across all configured payers (95% oracle floor on 1x net T22 amount + slot-pinned simulation). Both `GET /v1/stats` and `POST /v1/admin/refill` return `404 NOT_FOUND` when `RELAY_ADMIN_TOKEN` is unset and `401 AUTH_REQUIRED` (`WWW-Authenticate: Bearer`) when unauthorized (accepting `Authorization: Bearer <token>` or legacy `x-admin-token`).
 
 ## 4. `RelayGuard` Durable Object (`src/policy/guard-do.ts`) & Isolate Caches
 
-- **8 SQLite tables:** `ip_events`, `daily_budgets`, `daily_revert_burns`, `inflight_nullifiers (nullifier, expires_at, owner_token)` (zero `ip_hash` linkage), `pending_reservations` (tracks `burn_risk_lamports`), `open_page_locks` (`60s` TTL), `pending_broadcasts`, and `refill_locks`.
-- **Ephemeral IP hashing:** Random 32-byte daily salt lives strictly in DO RAM (never written to SQLite; rotated/purged via UTC day rollover & UTC midnight DO `alarm()`, label `audren/relay/ip-salt`). Client IPs normalize IPv4-mapped IPv6 (`::ffff:a.b.c.d`) and mask IPv6 to `/64` (`normalizeClientIpForRateLimit`).
-- **Policy defaults vs `wrangler.jsonc`:** Code fallbacks in `src/env.ts` are `12/hr`, `25/day` (Mainnet) and hardcoded `40/hr`, `150/day`, `2s` cooldown (Devnet), whereas `wrangler.jsonc` sets Mainnet to `4/hr` and `8/day`. `MAX_DAILY_REVERT_BURN_SOL_*` defaults to `max(maxDailySponsored, 0.05)` Mainnet / `max(maxDailySponsored, 0.25)` Devnet.
+- **8 SQLite tables:** `ip_events`, `daily_budgets`, `daily_revert_burns`, `inflight_nullifiers (nullifier, expires_at, owner_token)` (zero `ip_hash` linkage), `pending_reservations` (tracks `burn_risk_lamports`), `open_page_locks` (`60s` TTL, strictly renewed via `renewOpenPageLock` before broadcast), `pending_broadcasts`, and `refill_locks`.
+- **Ephemeral IP hashing & telemetry:** Cloudflare `observability` is disabled (`{ "enabled": false }`). Client IPs are extracted strictly from `cf-connecting-ip` (ignoring spoofable `x-forwarded-for`), normalized (`::ffff:a.b.c.d` -> IPv4, IPv6 -> `/64`), and hashed inside DO RAM using a random 32-byte daily salt (never persisted to SQLite; rotated/purged via UTC day rollover & UTC midnight DO `alarm()`, label `audren/relay/ip-salt`). `GET /v1/info` redacts `balanceSol: null` publicly (exposing only `lowBalance`).
+- **Policy defaults vs `wrangler.jsonc`:** Code fallbacks in `src/env.ts` are `12/hr`, `25/day` (Mainnet) and hardcoded `40/hr`, `150/day`, `2s` cooldown (Devnet), whereas `wrangler.jsonc` sets Mainnet to `4/hr` and `8/day`. `MAX_DAILY_REVERT_BURN_SOL_*` defaults to `max(maxDailySponsored, 0.05)` Mainnet / `max(maxDailySponsored, 0.25)` Devnet. Optional `ALLOWED_PRE_IX_RULES_JSON` enforces per-program discriminator prefix + `maxDataLen` on `preInstructions`.
 - **In-memory isolate caches (for debugging stale values):** `BALANCE_CACHE` 15s, `STATS_CACHE` 15s, `RENT_CACHE` 5m, `MINT_META_CACHE` 60s (max 512), `EPOCH_CACHE` 60s, `PRICE_CACHE` 60s (max 512).
 
 ## 5. HTTP Error-Code Triage Matrix (`/v1/relay/submit` & Read Routes)
 
 | HTTP | `code` | Root Cause / Investigation |
 |---|---|---|
-| `202` | `sent_unconfirmed` (`status` field) | `waitForConfirmation` timed out after broadcast — returns `{ ok: true, status: 'sent_unconfirmed', signature, ... }`, persists a row in `pending_broadcasts` for cron reconciliation, extends the reservation `180s`, and holds a `10s` `open_page_locks` grace lease. |
-| `400` | `FIREWALL_REJECTED`, `INVALID_PAGE_PDA`, `DUPLICATE_NULLIFIER`, `TX_TOO_LARGE`, `SIMULATION_FAILED`, `COST_CEILING_EXCEEDED` | Invalid Audren wire/accounts/signer/rootsPda; spoofed or premature rollover page; intra-batch duplicate nullifier; `> 4,096 B` or `> 64` accounts; simulation error (inspect `logs` tail 8 + `unitsConsumed`); outflow `> 50M` lamports (`> 300M` self-pay OpenPage deficit). |
+| `202` | `sent_unconfirmed` (`status` field; `BROADCAST_AMBIGUOUS` on ambiguous `sendTransaction`) | `waitForConfirmation` timed out or `sendTransaction` returned an ambiguous error after broadcast — returns `{ ok: true, status: 'sent_unconfirmed', signature, ... }`, persists a row in `pending_broadcasts` for cron reconciliation, extends the reservation `180s`, and holds a `10s` `open_page_locks` grace lease. |
+| `400` | `FIREWALL_REJECTED`, `INVALID_PAGE_PDA`, `DUPLICATE_NULLIFIER`, `TX_TOO_LARGE`, `SIMULATION_FAILED`, `COST_CEILING_EXCEEDED` | Invalid Audren wire/accounts/signer/rootsPda, relayer/fee-ATA in router or trailing hook accounts, unwrapWsol recipient == relayer, spoofed or premature rollover page, intra-batch duplicate nullifier, `> 4,096 B` or `> 64` accounts, simulation error (inspect `logs` tail 8 + `unitsConsumed`), or outflow `> 50M` lamports (`> 300M` self-pay OpenPage deficit). |
+| `401` / `404` | `AUTH_REQUIRED` / `NOT_FOUND` | Admin routes (`GET /v1/stats`, `POST /v1/admin/refill`) return `404` when `RELAY_ADMIN_TOKEN` is unset and `401` (`WWW-Authenticate: Bearer`) on missing/invalid credentials. |
 | `402` | `FEE_REQUIRED` | (1) Sponsored (`!isSelfPaying`) request attempting to create `withdraw_recipient`, `intermediate_escrow`, or `relayer_fee` `setupAtas`, (2) multi-ix batch failing pre-sim verified `cm2` fee check or `!isSelfPaying`, or (3) `ExecViaEscrow` with `!isSelfPaying && !ALLOW_MICRO_SWAP_SUBSIDY`. |
 | `409` | `DUPLICATE_NULLIFIER` | Nullifier currently locked in `inflight_nullifiers` (`45s` TTL + `10s` post-commit grace). |
-| `413` | `PAYLOAD_TOO_LARGE` | Request body `> 64 KiB`. |
+| `413` | `PAYLOAD_TOO_LARGE` | Request body `> 32 KiB` on `/v1/relay/submit` (`> 64 KiB` on `/v1/swap/*`). |
+| `422` | `TRANSACTION_REVERTED` | Confirmed on-chain revert (`TransactionFailedOnChainError`, includes `signature`), charging burned fee against `daily_budgets` & `daily_revert_burns` and releasing `open_page_locks`. |
 | `429` | `RATE_LIMITED`, `TOO_MANY_FAILURES`, `SPONSOR_COOLDOWN`, `IP_HOURLY_SPONSOR_LIMIT`, `IP_DAILY_SPONSOR_LIMIT`, `SELF_PAY_BURST_LIMIT`, `DAILY_SPONSOR_BUDGET_REACHED`, `REVERT_BURN_CIRCUIT_BREAKER` | Per-isolate read bucket exceeded (`/v1/info` & `/v1/stats` 60/m, `/v1/fee-quote` 120/m, `/v1/swap/*` 60/m), `>= 30` failures/hr, per-IP sponsor/burst limit, daily sponsor cap, or global `daily_revert_burns` circuit breaker tripped. |
-| `502` | `SIMULATION_INCOMPLETE`, `BROADCAST_AMBIGUOUS`, or plain `{ error }` | RPC simulation incomplete; `BROADCAST_AMBIGUOUS` (with `signature`) on ambiguous `sendTransaction` errors (persisting `pending_broadcasts`, `180s` reservation extension, `10s` `open_page_locks` grace lease); or plain `502 { error }` on confirmed on-chain reverts (`TransactionFailedOnChainError`) or unexpected RPC/submission errors. |
-| `503` | `GUARD_UNAVAILABLE`, `LANE_ROLLOVER_BUSY`, `SLOT_SKEW` | DO unavailable (`Retry-After: 5`), mandatory exact rollover lane locked (`Retry-After: 2`), or `preCtx.slot`/`sim.slot` null/skewed across 3 attempts or `setupAtas` mutating across 3 convergence passes (`Retry-After: 1`). |
+| `502` | `SIMULATION_INCOMPLETE`, or plain `{ error }` | RPC simulation incomplete or unexpected RPC/submission error. |
+| `503` | `GUARD_UNAVAILABLE`, `LANE_ROLLOVER_BUSY`, `SLOT_SKEW` | DO unavailable (`Retry-After: 5`), mandatory exact rollover lane locked (dynamic `Retry-After` from lease TTL), or `preCtx.slot`/`sim.slot` null/skewed across 3 attempts or `setupAtas` mutating across 3 convergence passes (`Retry-After: 1`). |
 
 ## 6. Credentials, Verification & Deployment
 
@@ -70,7 +72,7 @@ Read the root [`AGENTS.md`](../../AGENTS.md) first. On-chain wire layouts and in
 Run from `audren/` repo root:
 
 ```bash
-# Install (pulls published @audren-xyz/sdk from npm — no local SDK pre-build required), typecheck, 83-test suite & Wrangler dry-run:
+# Install (pulls published @audren-xyz/sdk from npm — no local SDK pre-build required), typecheck, 84-test suite & Wrangler dry-run:
 pnpm --dir apps/relay install --frozen-lockfile
 pnpm --dir apps/relay typecheck && pnpm --dir apps/relay test
 pnpm --dir apps/relay exec wrangler deploy --dry-run --outdir /tmp/wrangler-relay-dry && rm -rf /tmp/wrangler-relay-dry

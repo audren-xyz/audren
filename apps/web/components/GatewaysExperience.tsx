@@ -29,13 +29,13 @@ const US_STATE_PRESETS: ReadonlyArray<{ code: string; label: string }> = [
   { code: 'TX', label: 'TX (Texas)' },
 ]
 
-const HOOK_EXAMPLES: Record<HookTab, { title: string; file: string; summary: string; code: string }> = {
+const HOOK_EXAMPLES: Record<Exclude<HookTab, 'holdingsGate'>, { title: string; file: string; summary: string; code: string }> = {
   onRequest: {
     title: 'onRequest: GeoIP, API Keys, JWT/KYC & x402',
     file: 'Conceptual snippet (full recipe: cloudflare/src/hooks/examples/x402-micropayment.ts)',
     summary:
       'Runs before any RPC call or simulation. Enforce regional access rules, API key or JWT/KYC claims, per-caller rate limits, or HTTP 402 micropayments.',
-    code: `import type { GatewayHooks } from '../../types';
+    code: `import type { GatewayHooks } from '../types';
 
 // Full production recipe: createX402MicropaymentHook(...) verifies PAYMENT-SIGNATURE
 // against a facilitator (add "payment-signature" to CORS_EXTRA_ALLOW_HEADERS).
@@ -65,59 +65,52 @@ export const hooks: GatewayHooks = {
   },
 };`,
   },
-  holdingsGate: {
-    title: 'Mode 3 Holdings Gate: VIP / Token-Gated Relay (>= X SOL or USDC)',
-    file: 'Production drop-in recipe: cloudflare/src/hooks/examples/holdings-threshold-gate.ts',
-    summary:
-      'Verify a live audren-balance-proof/v1 proof from X-Audren-Holdings-Proof in pure JavaScript (@noble/curves/bn254, zero WASM, 1 batched Solana RPC call) to grant fee-exempt or gated relay without learning exact balances or addresses. Wallets auto-discover policy.holdingsGate from /v1/info via proveHoldingsForGateway(). Privacy boundary: live NullifierPDA unspentness shares backing note nullifiers with the Gateway; users can rotate the note via a private self-transfer to isolate future spends.',
-    code: `import { WSOL_MINT } from '@audren-xyz/sdk';
-import { createHoldingsThresholdGateHook } from './examples/holdings-threshold-gate';
-
-// Register in cloudflare/src/hooks/index.ts (CUSTOM_HOOKS)
-// Add "x-audren-holdings-proof" to CORS_EXTRA_ALLOW_HEADERS in wrangler.jsonc
-export const CUSTOM_HOOKS = [
-  createHoldingsThresholdGateHook({
-    mint: WSOL_MINT,
-    minThreshold: 20_000_000_000n, // >= 20 SOL (use 1n for hidden-asset ownership)
-    verifierDomain: 'relay.myapp.com',
-    mode: 'sponsor_if_proven', // or 'require_proof' for strict 403 gating
-    tierLabel: 'vip_sol',
-    maxSimulatedCostLamports: 15_000_000n, // rent-arbitrage guard
-  }),
-];`,
-  },
   onQuoteFee: {
     title: 'onQuoteFee: Custom Swap Bps, Flat Tolls & Partner Discounts',
     file: 'Conceptual snippet (full recipe: cloudflare/src/hooks/examples/tiered-toll.ts)',
     summary:
       'Customize fee quotes per caller tier, token mint, or target DeFi program. Charge convenience bps on swaps, flat tolls on transfers, or waive fees on your partner router.',
-    code: `import type { GatewayHooks } from '../../types';
+    code: `import { WSOL_MINT } from '@audren-xyz/sdk';
+import type { GatewayHooks } from '../types';
 
 const PARTNER_ROUTER = 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4';
 
 export const hooks: GatewayHooks = {
   async onQuoteFee(ctx, draft) {
     if (draft.billingMode !== 'self_paying') return draft;
-    // 0 bps on a partner router (keeps underlying flat/cost floor); custom toll otherwise
+    // 0 bps on a partner router (keeps cost + flat floor intact)
     if (ctx.op === 'exec_escrow' && ctx.targetProgramId === PARTNER_ROUTER) {
-      return { ...draft, feeBps: 0, requiredNetUnits: draft.minFlatFeeUnits };
+      return {
+        ...draft,
+        feeBps: 0,
+        requiredNetUnits: draft.minFlatFeeUnits,
+      };
     }
-    return {
-      ...draft,
-      requiredNetUnits: draft.requiredNetUnits + 100_000n,
-    };
+    // Add a 0.0001 SOL flat toll only when quoting in WSOL (keep units consistent)
+    if (ctx.feeMint === WSOL_MINT) {
+      const extraToll = 100_000n;
+      return {
+        ...draft,
+        flatTollUnits: draft.flatTollUnits + extraToll,
+        minFlatFeeUnits: draft.minFlatFeeUnits + extraToll,
+        requiredNetUnits: draft.requiredNetUnits + extraToll,
+      };
+    }
+    return draft;
   },
 };`,
   },
   onBeforeBroadcast: {
-    title: 'onBeforeBroadcast: OFAC Screening, KYC Caps & Proof-of-Innocence',
-    file: 'Conceptual snippet (full recipe: cloudflare/src/hooks/examples/poi-verifier.ts)',
+    title: 'onBeforeBroadcast: OFAC Screening, Risk APIs, KYC Caps & Proof-of-Innocence',
+    file: 'Conceptual snippet (recipes: screen.ts, realtime-risk-api.ts, kyc-attestation.ts, poi-verifier.ts)',
     summary:
-      'Runs after slot-pinned simulation with all decoded public recipients, token account owners, and router targets. Core enforces opaque 403 POLICY_DENIED on every policy denial.',
-    code: `import type { GatewayHooks } from '../../types';
+      'Runs after slot-pinned simulation with all decoded public recipients, token account owners, delegates, close authorities, and router targets. Plug in signed OFAC snapshots, real-time vendor risk APIs (TRM, Chainalysis, Elliptic via realtime-risk-api.ts), KYC caps, or Proof-of-Innocence. Core enforces opaque 403 POLICY_DENIED on every denial.',
+    code: `import type { GatewayHooks } from '../types';
 
-// Full production recipe: createPoiVerifierHook(...) also checks aspId,
-// aspRootHex against accepted ASP roots, and verifies the cryptographic proof.
+// Full production recipes in cloudflare/src/hooks/examples/:
+//   - poi-verifier.ts: verifies tx.innocenceProof against accepted ASP roots
+//   - realtime-risk-api.ts: fail-closed TRM / Chainalysis / Elliptic screening
+//   - kyc-attestation.ts: per-tier public withdrawal and swap caps
 export const hooks: GatewayHooks = {
   async onBeforeBroadcast(ctx, tx) {
     // tx.involvedAddresses contains decoded SPL/Token-2022 owners,
@@ -135,7 +128,7 @@ export const hooks: GatewayHooks = {
     title: 'onAfterSubmit: Zero-PII Billing, SIEM & R2 Audit Archival',
     file: 'Conceptual snippet (full implementation: cloudflare/src/hooks/audit.ts)',
     summary:
-      'Executes asynchronously inside ctx.waitUntil() after the HTTP response is returned, adding zero latency to user confirmations. Never emits raw IPs or nullifier hashes.',
+      'Executes asynchronously inside ctx.waitUntil() after the HTTP response is returned, adding zero latency to user confirmations. Never emits raw IPs, IP hashes, or nullifier hashes.',
     code: `import { isSafePublicHttpsUrl } from '../config';
 import type { GatewayHooks } from '../types';
 
@@ -163,6 +156,23 @@ export const hooks: GatewayHooks = {
   },
 };`,
   },
+}
+
+const HOLDINGS_GATE_HOOK_META = {
+  title: 'Mode 3 Holdings Gate: VIP / Token-Gated Relay (>= X SOL or USDC)',
+  file: 'Production drop-in recipe: cloudflare/src/hooks/examples/holdings-threshold-gate.ts',
+  summary:
+    'Verify a live audren-balance-proof/v1 proof from X-Audren-Holdings-Proof in pure JavaScript (@noble/curves/bn254, zero WASM, 1 batched Solana RPC call) to grant fee-exempt or gated relay without learning exact balances or addresses. Core automatically adds x-audren-holdings-proof to CORS when this hook is registered, and wallets auto-discover policy.holdingsGate from /v1/info via proveHoldingsForGateway(). Privacy boundary: live NullifierPDA unspentness shares backing note nullifiers with the Gateway; users can rotate the note via a private self-transfer to isolate future spends.',
+}
+
+function isValidBase58Pubkey(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (!trimmed) return false
+  try {
+    return base58Decode(trimmed).byteLength === 32
+  } catch {
+    return false
+  }
 }
 
 function isValidTestGatewayUrl(raw: string): boolean {
@@ -196,30 +206,66 @@ export function GatewaysExperience() {
   const [allowOnboardingSubsidy, setAllowOnboardingSubsidy] = useState(true)
 
   const [blockedCountries, setBlockedCountries] = useState<string[]>(['CU', 'IR', 'KP', 'SY'])
+  const [customCountries, setCustomCountries] = useState('')
   const [blockedUsStates, setBlockedUsStates] = useState<string[]>([])
+  const [customUsStates, setCustomUsStates] = useState('')
   const [blockTorExit, setBlockTorExit] = useState(false)
+  const [geoFailClosed, setGeoFailClosed] = useState(true)
+  const [geoBlockInfo, setGeoBlockInfo] = useState(false)
   const [enableScreening, setEnableScreening] = useState(true)
+  const [screeningPubkeyHex, setScreeningPubkeyHex] = useState('')
   const [authMode, setAuthMode] = useState<AuthMode>('none')
   const [authRequired, setAuthRequired] = useState(false)
+  const [requireAuthOnInfo, setRequireAuthOnInfo] = useState(false)
+  const [jwtJwksUrl, setJwtJwksUrl] = useState('')
+  const [jwtIssuer, setJwtIssuer] = useState('')
+  const [jwtAudience, setJwtAudience] = useState('')
   const [jwtKycClaim, setJwtKycClaim] = useState(false)
 
   const [useSendRpc, setUseSendRpc] = useState(true)
   const [allowedTargets, setAllowedTargets] = useState('')
+  const [corsOrigins, setCorsOrigins] = useState('*')
   const [corsExtraHeaders, setCorsExtraHeaders] = useState('')
   const [enableHoldingsGate, setEnableHoldingsGate] = useState(false)
   const [holdingsGateMode, setHoldingsGateMode] = useState<'sponsor_if_proven' | 'require_proof'>(
     'sponsor_if_proven',
   )
+  const [holdingsGateGrantExempt, setHoldingsGateGrantExempt] = useState(true)
   const [holdingsGateAsset, setHoldingsGateAsset] = useState<'SOL' | 'USDC' | 'CUSTOM'>('SOL')
   const [holdingsGateCustomMint, setHoldingsGateCustomMint] = useState('')
   const [holdingsGateOwnershipOnly, setHoldingsGateOwnershipOnly] = useState(false)
   const [holdingsGateMin, setHoldingsGateMin] = useState('20')
   const [holdingsGateDomain, setHoldingsGateDomain] = useState('')
+  const [holdingsGateBucketSec, setHoldingsGateBucketSec] = useState('300')
+  const [holdingsGateRequireExpiry, setHoldingsGateRequireExpiry] = useState(true)
+  const [holdingsGateMaxRootAgeSlots, setHoldingsGateMaxRootAgeSlots] = useState('500')
+  const [holdingsGateMaxSubProofs, setHoldingsGateMaxSubProofs] = useState('4')
+  const [holdingsGateMaxProofAgeSec, setHoldingsGateMaxProofAgeSec] = useState('600')
+  const [holdingsGateRateLimitPerMin, setHoldingsGateRateLimitPerMin] = useState('30')
+  const [holdingsGateVerifyPerIpPerMin, setHoldingsGateVerifyPerIpPerMin] = useState('20')
+
+  // Advanced budgets, rate limits, webhooks & operator metadata
+  const [allowMicroSubsidy, setAllowMicroSubsidy] = useState(true)
+  const [maxDailySponsoredSol, setMaxDailySponsoredSol] = useState('')
+  const [maxDailyExemptSol, setMaxDailyExemptSol] = useState('')
+  const [maxDailyRevertBurnSol, setMaxDailyRevertBurnSol] = useState('')
+  const [sponsoredPerIpHour, setSponsoredPerIpHour] = useState('')
+  const [sponsoredPerIpDay, setSponsoredPerIpDay] = useState('')
+  const [sponsoredCooldownSec, setSponsoredCooldownSec] = useState('')
+  const [selfPayPerIp10m, setSelfPayPerIp10m] = useState('')
+  const [jwtRateLimitPerMin, setJwtRateLimitPerMin] = useState('')
+  const [selfPayFeeMints, setSelfPayFeeMints] = useState('')
+  const [allowedPreIxRulesJson, setAllowedPreIxRulesJson] = useState('')
+  const [refillMinSol, setRefillMinSol] = useState('')
+  const [termsUrl, setTermsUrl] = useState('')
+  const [policyUrl, setPolicyUrl] = useState('')
+  const [enableAuditWebhook, setEnableAuditWebhook] = useState(false)
+  const [enableAdminToken, setEnableAdminToken] = useState(false)
   const [enableR2Audit, setEnableR2Audit] = useState(false)
   const [enableRefillCron, setEnableRefillCron] = useState(false)
   const [enableLookaheadCron, setEnableLookaheadCron] = useState(false)
 
-  const [activeOutputTab, setActiveOutputTab] = useState<'wrangler' | 'commands'>('wrangler')
+  const [activeOutputTab, setActiveOutputTab] = useState<'wrangler' | 'commands' | 'devvars'>('wrangler')
   const [activeHookTab, setActiveHookTab] = useState<HookTab>('onRequest')
   const [copiedId, setCopiedId] = useState<string | null>(null)
   const [testGatewayUrl, setTestGatewayUrl] = useState('')
@@ -238,6 +284,95 @@ export function GatewaysExperience() {
       .replace(/^-+|-+$/g, '')
       .slice(0, 53)
       .replace(/-+$/g, '') || 'my-audren-gateway'
+
+  const mergedBlockedCountries = useMemo(() => {
+    const extra = customCountries
+      .split(',')
+      .map((c) => c.trim().toUpperCase())
+      .filter((c) => /^[A-Z]{2}$/.test(c))
+    return Array.from(new Set([...blockedCountries, ...extra]))
+  }, [blockedCountries, customCountries])
+
+  const mergedBlockedUsStates = useMemo(() => {
+    const extra = customUsStates
+      .split(',')
+      .map((s) => s.trim().toUpperCase())
+      .filter((s) => /^[A-Z]{2}$/.test(s))
+    return Array.from(new Set([...blockedUsStates, ...extra]))
+  }, [blockedUsStates, customUsStates])
+
+  const programIdError = useMemo(() => {
+    const raw = programId.trim()
+    if (!raw) return 'Enter a valid 32-byte Base58 Audren Program ID (or keep canonical Pool #0).'
+    return isValidBase58Pubkey(raw) ? null : 'Invalid Base58 Program ID (expected a 32-byte Solana pubkey).'
+  }, [programId])
+
+  const allowedPoolsError = useMemo(() => {
+    const raw = allowedPools.trim()
+    if (!raw) return 'Enter at least one pool ID (for example: 0).'
+    const parts = raw.split(',').map((s) => s.trim()).filter(Boolean)
+    if (parts.length === 0) return 'Enter at least one non-negative integer pool ID.'
+    const bad = parts.find((p) => !/^\d+$/.test(p) || Number(p) > 255)
+    return bad ? `Invalid pool ID "${bad}" (use comma-separated integers 0..255).` : null
+  }, [allowedPools])
+
+  const feeOwnerError = useMemo(() => {
+    const raw = feeOwnerPubkey.trim()
+    if (!raw) return null
+    return isValidBase58Pubkey(raw) ? null : 'Invalid Base58 Fee Owner pubkey (expected 32 bytes).'
+  }, [feeOwnerPubkey])
+
+  const allowedTargetsError = useMemo(() => {
+    const raw = allowedTargets.trim()
+    if (!raw) return null
+    const parts = raw.split(',').map((s) => s.trim()).filter(Boolean)
+    if (parts.length === 0) return 'Whitespace-only list would fail closed; clear the field for permissionless mode.'
+    const bad = parts.find((p) => !isValidBase58Pubkey(p))
+    return bad ? `Invalid Base58 target program "${bad}" (expected 32-byte Solana pubkeys).` : null
+  }, [allowedTargets])
+
+  const screeningPubkeyError = useMemo(() => {
+    if (!enableScreening) return null
+    const raw = screeningPubkeyHex.trim().replace(/^0x/i, '')
+    if (!raw) return null
+    return /^[0-9a-fA-F]{64}$/.test(raw)
+      ? null
+      : 'Expected a 64-character hex Ed25519 public key (output as signingPubkeyHex by gateway-screening-publisher).'
+  }, [enableScreening, screeningPubkeyHex])
+
+  const jwtConfigWarning = useMemo(() => {
+    const eff = feeModel === 'offchain' && authMode === 'none' ? 'apikey' : authMode
+    if (eff !== 'jwt' && eff !== 'either') return null
+    const jwks = jwtJwksUrl.trim()
+    const iss = jwtIssuer.trim()
+    if (jwks && !jwks.startsWith('https://')) return 'JWT_JWKS_URL must use https://.'
+    if (iss && !iss.startsWith('https://')) return 'JWT_ISSUER must use https://.'
+    if (!jwks || !iss) {
+      return 'Fill in JWT_JWKS_URL and JWT_ISSUER before deploying (placeholder URLs will fail startup validation with 503 POLICY_ERROR).'
+    }
+    return null
+  }, [feeModel, authMode, jwtJwksUrl, jwtIssuer])
+
+  const usdcFloorWarning = useMemo(() => {
+    if (feeModel !== 'onchain' && feeModel !== 'hybrid') return null
+    const effectivePriceFeed = cluster === 'mainnet' && enablePriceFeed
+    if (usdcMinUnits.trim() === '0' && !effectivePriceFeed) {
+      return 'USDC floor is 0 with live USD price feed disabled: USDC fees will not self-price. Set a positive floor (e.g. 250000 = 0.25 USDC) or enable the Mainnet price feed.'
+    }
+    return null
+  }, [feeModel, cluster, enablePriceFeed, usdcMinUnits])
+
+  const preIxRulesError = useMemo(() => {
+    const raw = allowedPreIxRulesJson.trim()
+    if (!raw) return null
+    try {
+      const parsed = JSON.parse(raw) as unknown
+      if (!Array.isArray(parsed)) return 'ALLOWED_PRE_IX_RULES_JSON must be a JSON array.'
+      return null
+    } catch {
+      return 'ALLOWED_PRE_IX_RULES_JSON must be valid JSON.'
+    }
+  }, [allowedPreIxRulesJson])
 
   const generatedWrangler = useMemo(() => {
     const bpsNum = Math.max(0, Math.min(2000, Number.parseInt(swapWithdrawBps || '0', 10) || 0))
@@ -302,6 +437,8 @@ export function GatewaysExperience() {
       extraHeaderList.push('x-audren-holdings-proof')
     }
     const mergedCorsExtraHeaders = Array.from(new Set(extraHeaderList)).join(',')
+    const cleanScreenPub = screeningPubkeyHex.trim().replace(/^0x/i, '').toLowerCase()
+    const cleanCorsOrigins = corsOrigins.trim() || '*'
 
     const vars: Record<string, string> = {
       CLUSTER: cluster,
@@ -315,30 +452,64 @@ export function GatewaysExperience() {
       PRICE_FEED_URL: effectiveEnablePriceFeed ? 'https://api.jup.ag/price/v3' : '',
       ALLOW_PUBLIC_ONBOARDING_SUBSIDY:
         feeModel === 'hybrid' && allowOnboardingSubsidy ? 'true' : 'false',
-      MAX_DAILY_SPONSORED_SOL: cluster === 'devnet' ? '1.0' : '0.05',
-      BLOCKED_COUNTRIES: blockedCountries.join(','),
-      BLOCKED_US_STATES: blockedUsStates.join(','),
+      ...(feeModel === 'hybrid' ? { ALLOW_MICRO_SUBSIDY: allowMicroSubsidy ? 'true' : 'false' } : {}),
+      MAX_DAILY_SPONSORED_SOL:
+        maxDailySponsoredSol.trim() || (cluster === 'devnet' ? '1.0' : '0.05'),
+      ...(maxDailyExemptSol.trim() ? { MAX_DAILY_EXEMPT_SOL: maxDailyExemptSol.trim() } : {}),
+      ...(maxDailyRevertBurnSol.trim()
+        ? { MAX_DAILY_REVERT_BURN_SOL: maxDailyRevertBurnSol.trim() }
+        : {}),
+      ...(sponsoredPerIpHour.trim()
+        ? { SPONSORED_PER_IP_PER_HOUR: sponsoredPerIpHour.trim() }
+        : {}),
+      ...(sponsoredPerIpDay.trim()
+        ? { SPONSORED_PER_IP_PER_DAY: sponsoredPerIpDay.trim() }
+        : {}),
+      ...(sponsoredCooldownSec.trim()
+        ? { SPONSORED_COOLDOWN_SEC: sponsoredCooldownSec.trim() }
+        : {}),
+      ...(selfPayPerIp10m.trim() ? { SELF_PAY_PER_IP_PER_10M: selfPayPerIp10m.trim() } : {}),
+      ...(selfPayFeeMints.trim() ? { SELF_PAY_FEE_MINTS: selfPayFeeMints.trim() } : {}),
+      BLOCKED_COUNTRIES: mergedBlockedCountries.join(','),
+      BLOCKED_US_STATES: mergedBlockedUsStates.join(','),
       BLOCK_TOR_EXIT: blockTorExit ? 'true' : 'false',
-      GEO_FAIL_CLOSED: 'true',
+      GEO_FAIL_CLOSED: geoFailClosed ? 'true' : 'false',
+      ...(geoBlockInfo ? { GEO_BLOCK_INFO: 'true' } : {}),
       SCREENING_ENABLED: enableScreening ? 'true' : 'false',
       SCREENING_LIST_URL: enableScreening ? 'r2://screening/ofac-solana.json' : '',
-      SCREENING_SIGNING_PUBKEY_HEX: enableScreening ? '<YOUR_ED25519_SIGNING_PUBKEY_HEX>' : '',
+      SCREENING_SIGNING_PUBKEY_HEX: enableScreening
+        ? cleanScreenPub || '<YOUR_ED25519_SIGNING_PUBKEY_HEX>'
+        : '',
       SCREENING_MAX_AGE_SEC: '86400',
       AUTH_MODE: effectiveAuthMode,
       AUTH_REQUIRED: effectiveAuthRequired ? 'true' : 'false',
+      ...(requireAuthOnInfo && effectiveAuthMode !== 'none'
+        ? { REQUIRE_AUTH_ON_INFO: 'true' }
+        : {}),
       ...(effectiveAuthMode === 'jwt' || effectiveAuthMode === 'either'
         ? {
-            JWT_JWKS_URL: 'https://<your-idp>/.well-known/jwks.json',
-            JWT_ISSUER: 'https://<your-idp>',
-            JWT_AUDIENCE: sanitizedWorkerName,
+            JWT_JWKS_URL: jwtJwksUrl.trim() || 'https://<your-idp>/.well-known/jwks.json',
+            JWT_ISSUER: jwtIssuer.trim() || 'https://<your-idp>',
+            JWT_AUDIENCE: jwtAudience.trim() || sanitizedWorkerName,
             JWT_ALLOWED_ALGS: 'EdDSA,ES256',
+            ...(jwtRateLimitPerMin.trim()
+              ? { JWT_RATE_LIMIT_PER_MIN: jwtRateLimitPerMin.trim() }
+              : {}),
             ...(jwtKycClaim ? { JWT_REQUIRED_CLAIMS_JSON: JSON.stringify({ kyc_verified: true }) } : {}),
           }
         : {}),
       ALLOWED_TARGET_PROGRAMS: allowedTargets.trim(),
-      CORS_ORIGINS: '*',
+      ...(allowedPreIxRulesJson.trim()
+        ? { ALLOWED_PRE_IX_RULES_JSON: allowedPreIxRulesJson.trim() }
+        : {}),
+      CORS_ORIGINS: cleanCorsOrigins,
       ...(mergedCorsExtraHeaders ? { CORS_EXTRA_ALLOW_HEADERS: mergedCorsExtraHeaders } : {}),
+      ...(termsUrl.trim() ? { TERMS_URL: termsUrl.trim() } : {}),
+      ...(policyUrl.trim() ? { POLICY_URL: policyUrl.trim() } : {}),
       ENABLE_REFILL_CRON: effectiveEnableRefillCron ? 'true' : 'false',
+      ...(effectiveEnableRefillCron && refillMinSol.trim()
+        ? { REFILL_MIN_SOL: refillMinSol.trim() }
+        : {}),
       ENABLE_OPEN_PAGE_LOOKAHEAD_CRON: enableLookaheadCron ? 'true' : 'false',
     }
 
@@ -367,7 +538,7 @@ export function GatewaysExperience() {
       vars,
     }
 
-    return `// Zero-secret Cloudflare Worker config\n// Save: gateway/cloudflare/wrangler.prod.jsonc\n// Secrets: wrangler secret put -c wrangler.prod.jsonc\n${JSON.stringify(cfg, null, 2)}\n`
+    return `// Zero-secret Cloudflare Worker config\n// Save: gateway/cloudflare/wrangler.prod.jsonc\n// Secrets: npx --yes pnpm@10 exec wrangler secret put <NAME> --config wrangler.prod.jsonc\n${JSON.stringify(cfg, null, 2)}\n`
   }, [
     sanitizedWorkerName,
     cluster,
@@ -383,61 +554,91 @@ export function GatewaysExperience() {
     flatTollLamports,
     enablePriceFeed,
     allowOnboardingSubsidy,
-    blockedCountries,
-    blockedUsStates,
+    allowMicroSubsidy,
+    maxDailySponsoredSol,
+    maxDailyExemptSol,
+    maxDailyRevertBurnSol,
+    sponsoredPerIpHour,
+    sponsoredPerIpDay,
+    sponsoredCooldownSec,
+    selfPayPerIp10m,
+    selfPayFeeMints,
+    mergedBlockedCountries,
+    mergedBlockedUsStates,
     blockTorExit,
+    geoFailClosed,
+    geoBlockInfo,
     enableScreening,
+    screeningPubkeyHex,
     authMode,
     authRequired,
+    requireAuthOnInfo,
+    jwtJwksUrl,
+    jwtIssuer,
+    jwtAudience,
+    jwtRateLimitPerMin,
     jwtKycClaim,
     allowedTargets,
+    allowedPreIxRulesJson,
+    corsOrigins,
     corsExtraHeaders,
+    termsUrl,
+    policyUrl,
     enableHoldingsGate,
     enableR2Audit,
     enableRefillCron,
+    refillMinSol,
     enableLookaheadCron,
   ])
 
   const generatedCommands = useMemo(() => {
     const cfgFlag = '--config wrangler.prod.jsonc'
+    const pn = 'npx --yes pnpm@10'
     const effectiveAuthMode = feeModel === 'offchain' && authMode === 'none' ? 'apikey' : authMode
     const effectiveAuthRequired =
       feeModel === 'offchain' ? true : effectiveAuthMode === 'none' ? false : authRequired
     const lines = [
-      '# 1. Clone the standalone Audren Gateway reference repository and install (Node >= 22.13, pnpm 10)',
+      '# 1. Clone standalone Audren Gateway, install (Node >= 22.13, pnpm 10), and sign in to Cloudflare',
       'git clone https://github.com/audren-xyz/gateway.git',
-      'cd gateway/cloudflare && npx --yes pnpm@10 install --frozen-lockfile',
+      `cd gateway/cloudflare && ${pn} install --frozen-lockfile`,
+      `${pn} run typecheck && ${pn} test`,
+      `${pn} exec wrangler login`,
       '# Download wrangler.prod.jsonc from the previous tab into gateway/cloudflare/wrangler.prod.jsonc (gitignored)',
     ]
-    if (effectiveAuthMode === 'jwt' || effectiveAuthMode === 'either') {
-      lines.push('# Before deploying: replace https://<your-idp> in JWT_JWKS_URL and JWT_ISSUER inside wrangler.prod.jsonc')
+    if ((effectiveAuthMode === 'jwt' || effectiveAuthMode === 'either') && (!jwtJwksUrl.trim() || !jwtIssuer.trim())) {
+      lines.push('# Before deploying: set real https:// JWT_JWKS_URL and JWT_ISSUER in wrangler.prod.jsonc')
     }
     if (enableHoldingsGate) {
       lines.push('# Mode 3 Holdings Gate enabled: register createHoldingsThresholdGateHook(...) in cloudflare/src/hooks/index.ts (copy snippet from the Mode 3 Holdings Gate tab below)')
     }
     if (enableScreening || enableR2Audit) {
       lines.push('')
-      lines.push('# 2. Provision required R2 buckets (and signed OFAC screening snapshot if enabled)')
+      lines.push('# 2. Provision required R2 buckets (and signed OFAC screening snapshot BEFORE deploy if enabled)')
     }
     if (enableScreening) {
-      lines.push(`pnpm exec wrangler r2 bucket create ${sanitizedWorkerName}-screening ${cfgFlag}`)
-      lines.push('npx --yes @audren-xyz/gateway-screening-publisher --generate-key  # paste signingPubkeyHex into SCREENING_SIGNING_PUBKEY_HEX inside wrangler.prod.jsonc before deploying')
-      lines.push('SCREENING_SIGNING_KEY_HEX=<YOUR_64_HEX_SEED> npx --yes @audren-xyz/gateway-screening-publisher --out /tmp/ofac-solana.json --min-addresses 1')
-      lines.push(`pnpm exec wrangler r2 object put ${sanitizedWorkerName}-screening/screening/ofac-solana.json --file /tmp/ofac-solana.json --content-type application/json --remote ${cfgFlag}`)
-      lines.push('# Schedule refreshes within SCREENING_MAX_AGE_SEC=86400 (e.g. .github/workflows/publish-screening.yml every 6h: configure GitHub production secrets SCREENING_SIGNING_KEY_HEX, SCREENING_R2_BUCKET, CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN)')
+      lines.push('umask 077 && mkdir -p ~/.config/audren-gateway')
+      lines.push(`${pn} exec wrangler r2 bucket create ${sanitizedWorkerName}-screening ${cfgFlag}`)
+      lines.push('npx --yes @audren-xyz/gateway-screening-publisher --generate-key > ~/.config/audren-gateway/screening-key.json')
+      lines.push('node -p \'JSON.parse(require("fs").readFileSync(process.env.HOME+"/.config/audren-gateway/screening-key.json","utf8")).signingPubkeyHex\'')
+      lines.push('# Paste that 64-hex signingPubkeyHex into SCREENING_SIGNING_PUBKEY_HEX inside wrangler.prod.jsonc (never upload signingKeySeedHex to the Worker)')
+      lines.push('SCREENING_SIGNING_KEY_HEX=$(node -p \'JSON.parse(require("fs").readFileSync(process.env.HOME+"/.config/audren-gateway/screening-key.json","utf8")).signingKeySeedHex\') \\')
+      lines.push('  npx --yes @audren-xyz/gateway-screening-publisher --out ~/.config/audren-gateway/ofac-solana.json --min-addresses 1')
+      lines.push(`${pn} exec wrangler r2 object put ${sanitizedWorkerName}-screening/screening/ofac-solana.json --file ~/.config/audren-gateway/ofac-solana.json --content-type application/json --remote ${cfgFlag}`)
+      lines.push('# Schedule refreshes within SCREENING_MAX_AGE_SEC=86400 (e.g. .github/workflows/publish-screening.yml every 6h)')
     }
     if (enableR2Audit) {
-      lines.push(`pnpm exec wrangler r2 bucket create ${sanitizedWorkerName}-audit ${cfgFlag}`)
+      lines.push(`${pn} exec wrangler r2 bucket create ${sanitizedWorkerName}-audit ${cfgFlag}`)
     }
     const deployStepNum = enableScreening || enableR2Audit ? 3 : 2
     lines.push('')
-    lines.push(`# ${deployStepNum}. Deploy the Worker first so Cloudflare creates the service before attaching secrets`)
-    lines.push(`pnpm exec wrangler deploy ${cfgFlag}`)
+    lines.push(`# ${deployStepNum}. Dry-run (< 150 KiB gzip) and deploy the Worker FIRST so Cloudflare registers the service`)
+    lines.push(`${pn} exec wrangler deploy --dry-run ${cfgFlag}`)
+    lines.push(`${pn} exec wrangler deploy ${cfgFlag}`)
     lines.push('')
     lines.push(
-      `# ${deployStepNum + 1}. Generate a dedicated hot fee-payer keypair outside the repo, fund it (>= 0.02 SOL; ~0.25 SOL recommended), and upload secrets`,
+      `# ${deployStepNum + 1}. Generate a dedicated hot fee-payer keypair outside the repo, fund it (~0.25 SOL; 0.02 SOL LOW_BALANCE cutoff), and attach secrets`,
     )
-    lines.push('mkdir -p ~/.config/audren-gateway && chmod 700 ~/.config/audren-gateway')
+    lines.push('umask 077 && mkdir -p ~/.config/audren-gateway')
     lines.push('solana-keygen new --no-bip39-passphrase -o ~/.config/audren-gateway/payer.json')
     if (cluster === 'devnet') {
       lines.push('solana airdrop 1 "$(solana-keygen pubkey ~/.config/audren-gateway/payer.json)" --url devnet')
@@ -445,40 +646,57 @@ export function GatewaysExperience() {
       lines.push('# Transfer ~0.25 SOL on Mainnet to: solana-keygen pubkey ~/.config/audren-gateway/payer.json')
     }
     lines.push('KEY_B64=$(node -e "const os=require(\'os\'),fs=require(\'fs\'); const a=JSON.parse(fs.readFileSync(os.homedir()+\'/.config/audren-gateway/payer.json\',\'utf8\')); console.log(Buffer.from(a).toString(\'base64\'))")')
-    lines.push(`printf '["%s"]\\n' "$KEY_B64" | pnpm exec wrangler secret put RELAYER_SECRETS_JSON ${cfgFlag}`)
-    lines.push(`pnpm exec wrangler secret put RPC_URL ${cfgFlag}`)
+    lines.push(`printf '["%s"]' "$KEY_B64" | ${pn} exec wrangler secret put RELAYER_SECRETS_JSON ${cfgFlag}`)
+    lines.push(`printf '%s' "https://your-solana-${cluster}-rpc.example.com" | ${pn} exec wrangler secret put RPC_URL ${cfgFlag}`)
     if (useSendRpc) {
       lines.push('# Optional staked SWQoS / Jito / Sender landing endpoint')
-      lines.push(`pnpm exec wrangler secret put SEND_RPC_URL ${cfgFlag}`)
+      lines.push(`printf '%s' "https://your-staked-send-rpc.example.com" | ${pn} exec wrangler secret put SEND_RPC_URL ${cfgFlag}`)
     }
     if (feeModel === 'onchain' || feeModel === 'hybrid') {
       lines.push(
         feeModel === 'onchain'
-          ? '# Required for private transfers in onchain mode: read-only Mode 2 FullViewingKey JSON {"spendPkHex":"...","nkHex":"...","viewSkHex":"...","viewPkHex":"..."}'
-          : '# Optional read-only Mode 2 FullViewingKey JSON {"spendPkHex":"...","nkHex":"...","viewSkHex":"...","viewPkHex":"..."} for shielded cm2 transfer fees',
+          ? '# Required for private transfers in onchain mode: export read-only Mode 2 FullViewingKey from an OFFLINE master seed (zero spend authority on the Worker)'
+          : '# Optional read-only Mode 2 FullViewingKey for shielded cm2 transfer fees (keep master seed strictly offline)',
       )
-      lines.push(`pnpm exec wrangler secret put RELAYER_FVK_JSON ${cfgFlag}`)
+      lines.push('# One-liner to derive RELAYER_FVK_JSON offline using @audren-xyz/sdk (uncomment both lines once ready):')
+      lines.push('# FVK_JSON=$(node --input-type=module -e "import { randomBytes } from \'node:crypto\'; import { deriveKeysFromSeed, exportFullViewingKey } from \'@audren-xyz/sdk\'; const seed = randomBytes(32); console.error(\'SAVE OFFLINE SEED HEX:\', seed.toString(\'hex\')); const fvk = exportFullViewingKey(deriveKeysFromSeed(seed)); console.log(JSON.stringify({ spendPkHex: Buffer.from(fvk.spendPk).toString(\'hex\'), nkHex: Buffer.from(fvk.nk).toString(\'hex\'), viewSkHex: Buffer.from(fvk.viewSk).toString(\'hex\'), viewPkHex: Buffer.from(fvk.viewPk).toString(\'hex\') }));")')
+      lines.push(`# printf '%s' "$FVK_JSON" | ${pn} exec wrangler secret put RELAYER_FVK_JSON ${cfgFlag}`)
     }
     const effectiveEnablePriceFeed =
       cluster === 'mainnet' && (feeModel === 'onchain' || feeModel === 'hybrid') && enablePriceFeed
     if (effectiveEnablePriceFeed) {
-      lines.push(`pnpm exec wrangler secret put PRICE_FEED_API_KEY ${cfgFlag}`)
+      lines.push(`printf '%s' "<YOUR_PRICE_FEED_API_KEY>" | ${pn} exec wrangler secret put PRICE_FEED_API_KEY ${cfgFlag}`)
     }
     if (effectiveAuthMode === 'apikey' || effectiveAuthMode === 'either') {
-      lines.push(
-        '# API_KEYS_JSON format: [{"keySha256Hex":"<sha256_hex_of_key>","callerId":"partner-a","rateLimitPerMin":120,"feeExempt":true}]',
-      )
-      lines.push(`pnpm exec wrangler secret put API_KEYS_JSON ${cfgFlag}`)
+      lines.push('# Hash a fresh API key with SHA-256 and store only the hash in API_KEYS_JSON:')
+      lines.push('RAW_KEY="aud_live_$(openssl rand -hex 24)" && echo "SAVE CLIENT KEY: $RAW_KEY"')
+      lines.push('API_KEYS_JSON=$(node -e "const c=require(\'crypto\'); const h=c.createHash(\'sha256\').update(process.argv[1]).digest(\'hex\'); console.log(JSON.stringify([{ keySha256Hex: h, callerId: \'partner-a\', rateLimitPerMin: 120, feeExempt: true }]))" "$RAW_KEY")')
+      lines.push(`printf '%s' "$API_KEYS_JSON" | ${pn} exec wrangler secret put API_KEYS_JSON ${cfgFlag}`)
+    }
+    if (enableAuditWebhook) {
+      lines.push(`printf '%s' "https://siem.example.com/audren-audit" | ${pn} exec wrangler secret put AUDIT_WEBHOOK_URL ${cfgFlag}`)
+      lines.push(`printf '%s' "Bearer <YOUR_WEBHOOK_SECRET>" | ${pn} exec wrangler secret put AUDIT_WEBHOOK_AUTH ${cfgFlag}`)
+    }
+    if (enableAdminToken) {
+      lines.push('# Enables GET /v1/stats and POST /v1/admin/refill (Bearer token)')
+      lines.push(`printf '%s' "$(openssl rand -hex 32)" | ${pn} exec wrangler secret put ADMIN_TOKEN ${cfgFlag}`)
     }
     lines.push('')
     lines.push(`# ${deployStepNum + 2}. Verify against the 24-check Gateway v1 conformance suite`)
-    const conformanceAuthArg = effectiveAuthRequired
-      ? effectiveAuthMode === 'jwt'
-        ? ' --bearer <YOUR_JWT>'
-        : ' --api-key <YOUR_API_KEY>'
-      : ''
+    const conformanceArgs: string[] = []
+    if (effectiveAuthRequired || requireAuthOnInfo) {
+      conformanceArgs.push(effectiveAuthMode === 'jwt' ? '--bearer "<YOUR_JWT>"' : '--api-key "$RAW_KEY"')
+    }
+    if (enableHoldingsGate && holdingsGateMode === 'require_proof') {
+      lines.push('# Generate <YOUR_MODE3_PROOF_HEADER> via proveHoldingsForGateway(prover, gateway, { rpcUrl, keys, store, cluster }) in @audren-xyz/sdk/prover')
+      conformanceArgs.push('--holdings-proof "<YOUR_MODE3_PROOF_HEADER>"')
+    }
+    if (enableScreening) {
+      conformanceArgs.push('--test-blocked-address "<SANCTIONED_SOL_PUBKEY>"')
+    }
+    const argSuffix = conformanceArgs.length > 0 ? ` ${conformanceArgs.join(' ')}` : ''
     lines.push(
-      `npx --yes @audren-xyz/gateway-conformance --url https://${sanitizedWorkerName}.<your-subdomain>.workers.dev --cluster ${cluster}${conformanceAuthArg}`,
+      `npx --yes @audren-xyz/gateway-conformance --url https://${sanitizedWorkerName}.<your-subdomain>.workers.dev --cluster ${cluster}${argSuffix}`,
     )
     return lines.join('\n')
   }, [
@@ -487,11 +705,57 @@ export function GatewaysExperience() {
     enablePriceFeed,
     authMode,
     authRequired,
+    requireAuthOnInfo,
+    jwtJwksUrl,
+    jwtIssuer,
     enableScreening,
     enableHoldingsGate,
+    holdingsGateMode,
     enableR2Audit,
+    enableAuditWebhook,
+    enableAdminToken,
     sanitizedWorkerName,
     cluster,
+  ])
+
+  const generatedDevVars = useMemo(() => {
+    const effectiveAuthMode = feeModel === 'offchain' && authMode === 'none' ? 'apikey' : authMode
+    const effectiveEnablePriceFeed =
+      cluster === 'mainnet' && (feeModel === 'onchain' || feeModel === 'hybrid') && enablePriceFeed
+    const lines = [
+      '# Local development secrets for `npx --yes pnpm@10 exec wrangler dev --config wrangler.prod.jsonc` (save as gateway/cloudflare/.dev.vars; gitignored)',
+      'ENVIRONMENT="local"',
+      `RPC_URL="https://your-solana-${cluster}-rpc.example.com"`,
+      'RELAYER_SECRETS_JSON=\'["<BASE64_32_OR_64_BYTE_ED25519_KEY>"]\'',
+    ]
+    if (useSendRpc) {
+      lines.push('SEND_RPC_URL="https://your-staked-send-rpc.example.com"')
+    }
+    if (feeModel === 'onchain' || feeModel === 'hybrid') {
+      lines.push('# RELAYER_FVK_JSON=\'{"spendPkHex":"...","nkHex":"...","viewSkHex":"...","viewPkHex":"..."}\'')
+    }
+    if (effectiveEnablePriceFeed) {
+      lines.push('PRICE_FEED_API_KEY="<YOUR_PRICE_FEED_API_KEY>"')
+    }
+    if (effectiveAuthMode === 'apikey' || effectiveAuthMode === 'either') {
+      lines.push('API_KEYS_JSON=\'[{"keySha256Hex":"<64_HEX_SHA256>","callerId":"local-dev","rateLimitPerMin":120,"feeExempt":true}]\'')
+    }
+    if (enableAuditWebhook) {
+      lines.push('AUDIT_WEBHOOK_URL="https://siem.example.com/audren-audit"')
+      lines.push('AUDIT_WEBHOOK_AUTH="Bearer <YOUR_WEBHOOK_SECRET>"')
+    }
+    if (enableAdminToken) {
+      lines.push('ADMIN_TOKEN="local-dev-admin-token"')
+    }
+    return `${lines.join('\n')}\n`
+  }, [
+    cluster,
+    useSendRpc,
+    feeModel,
+    enablePriceFeed,
+    authMode,
+    enableAuditWebhook,
+    enableAdminToken,
   ])
 
   const copyText = (id: string, text: string) => {
@@ -645,23 +909,73 @@ export function GatewaysExperience() {
       holdingsGateMode === 'require_proof'
         ? 'gates /v1/relay/submit by default (pass protectedRoutes to also gate /v1/fee-quote)'
         : 'applies to /v1/fee-quote and /v1/relay/submit'
+    const effGrantExempt = holdingsGateMode === 'sponsor_if_proven' ? true : holdingsGateGrantExempt
+    const bucketSecNum = Number.parseInt(holdingsGateBucketSec.trim(), 10)
+    const maxRootAgeNum = Number.parseInt(holdingsGateMaxRootAgeSlots.trim(), 10)
+    const maxSubProofsNum = Number.parseInt(holdingsGateMaxSubProofs.trim(), 10)
+    const maxProofAgeNum = Number.parseInt(holdingsGateMaxProofAgeSec.trim(), 10)
+    const rateLimitNum = Number.parseInt(holdingsGateRateLimitPerMin.trim(), 10)
+    const verifyPerIpNum = Number.parseInt(holdingsGateVerifyPerIpPerMin.trim(), 10)
+
+    const firstPoolId = (() => {
+      const firstToken = allowedPools
+        .split(',')
+        .map((s) => s.trim())
+        .find((s) => /^\d+$/.test(s))
+      const parsed = firstToken ? Number.parseInt(firstToken, 10) : 0
+      return Number.isSafeInteger(parsed) && parsed > 0 && parsed <= 0xffff_ffff ? parsed : 0
+    })()
+
+    const optionLines: string[] = [
+      `    mint: ${mintExpr},`,
+      `    minThreshold: ${baseUnitsStr}, // >= ${effectiveMinLabel}`,
+      `    verifierDomain: ${JSON.stringify(cleanDomain)},`,
+      `    mode: '${holdingsGateMode}', // ${modeComment}`,
+      `    grantFeeExempt: ${effGrantExempt ? 'true' : 'false'},`,
+      `    tierLabel: '${tierLabel}',`,
+    ]
+    if (firstPoolId > 0) {
+      optionLines.push(`    poolId: ${firstPoolId},`)
+    }
+    if (effGrantExempt) {
+      optionLines.push(`    maxSimulatedCostLamports: 15_000_000n, // rent-arbitrage guard`)
+    }
+    if (Number.isInteger(bucketSecNum) && bucketSecNum >= 60) {
+      optionLines.push(`    challengeBucketSec: ${bucketSecNum},`)
+    } else if (holdingsGateBucketSec.trim() === '0') {
+      optionLines.push(
+        `    // Omit challengeBucketSec and provide a custom per-request challenge callback:`,
+        `    // expectedChallenge: async (ctx) => '<64_HEX_CHALLENGE>',`,
+      )
+    }
+    optionLines.push(`    requireExpiry: ${holdingsGateRequireExpiry ? 'true' : 'false'},`)
+    if (Number.isInteger(maxRootAgeNum) && maxRootAgeNum > 0) {
+      optionLines.push(`    maxRootAgeSlots: ${maxRootAgeNum},`)
+    }
+    if (Number.isInteger(maxSubProofsNum) && maxSubProofsNum >= 1 && maxSubProofsNum <= 8) {
+      optionLines.push(`    maxSubProofs: ${maxSubProofsNum},`)
+    }
+    if (Number.isInteger(maxProofAgeNum) && maxProofAgeNum > 0) {
+      optionLines.push(`    maxProofAgeSec: ${maxProofAgeNum},`)
+    }
+    if (Number.isInteger(rateLimitNum) && rateLimitNum >= 1) {
+      optionLines.push(`    rateLimitPerMin: ${rateLimitNum},`)
+    }
+    if (Number.isInteger(verifyPerIpNum) && verifyPerIpNum >= 0) {
+      optionLines.push(`    maxVerifyAttemptsPerIpPerMin: ${verifyPerIpNum},`)
+    }
     return `${mintImport}import { createHoldingsThresholdGateHook } from './examples/holdings-threshold-gate';
 
-// Register in cloudflare/src/hooks/index.ts (CUSTOM_HOOKS)
-// Add "x-audren-holdings-proof" to CORS_EXTRA_ALLOW_HEADERS in wrangler.prod.jsonc
-// (auto-included when Mode 3 Holdings Gate is checked in the Policy Builder above).
+// Register in cloudflare/src/hooks/index.ts (CUSTOM_HOOKS).
+// Gateway core automatically allows x-audren-holdings-proof in CORS whenever this hook is registered.
 export const CUSTOM_HOOKS = [
   createHoldingsThresholdGateHook({
-    mint: ${mintExpr},
-    minThreshold: ${baseUnitsStr}, // >= ${effectiveMinLabel}
-    verifierDomain: ${JSON.stringify(cleanDomain)},
-    mode: '${holdingsGateMode}', // ${modeComment}
-    tierLabel: '${tierLabel}',
-    maxSimulatedCostLamports: 15_000_000n, // rent-arbitrage guard
+${optionLines.join('\n')}
   }),
 ];`
   }, [
     cluster,
+    allowedPools,
     holdingsGateAsset,
     holdingsGateCustomMint,
     holdingsGateMintError,
@@ -669,13 +983,28 @@ export const CUSTOM_HOOKS = [
     holdingsGateMin,
     holdingsGateDomain,
     holdingsGateMode,
+    holdingsGateGrantExempt,
+    holdingsGateBucketSec,
+    holdingsGateRequireExpiry,
+    holdingsGateMaxRootAgeSlots,
+    holdingsGateMaxSubProofs,
+    holdingsGateMaxProofAgeSec,
+    holdingsGateRateLimitPerMin,
+    holdingsGateVerifyPerIpPerMin,
     sanitizedWorkerName,
   ])
 
   const currentHook =
     activeHookTab === 'holdingsGate'
-      ? { ...HOOK_EXAMPLES.holdingsGate, code: dynamicHoldingsGateCode }
+      ? { ...HOLDINGS_GATE_HOOK_META, code: dynamicHoldingsGateCode }
       : HOOK_EXAMPLES[activeHookTab]
+
+  const activeOutputText =
+    activeOutputTab === 'wrangler'
+      ? generatedWrangler
+      : activeOutputTab === 'commands'
+        ? generatedCommands
+        : generatedDevVars
 
   return (
     <div className={`page-shell ${shell.page}`}>
@@ -827,6 +1156,7 @@ export const CUSTOM_HOOKS = [
                         value={programId}
                         onChange={(e) => setProgramId(e.target.value)}
                       />
+                      {programIdError && <span className={styles.errorNote}>{programIdError}</span>}
                     </label>
                     <label className={styles.field}>
                       <span className={styles.fieldLabel}>Allowed Pool IDs</span>
@@ -836,6 +1166,7 @@ export const CUSTOM_HOOKS = [
                         onChange={(e) => setAllowedPools(e.target.value)}
                         placeholder="0"
                       />
+                      {allowedPoolsError && <span className={styles.errorNote}>{allowedPoolsError}</span>}
                     </label>
                     <label className={styles.field}>
                       <span className={styles.fieldLabel}>Cold Fee Owner Pubkey (optional)</span>
@@ -845,6 +1176,7 @@ export const CUSTOM_HOOKS = [
                         onChange={(e) => setFeeOwnerPubkey(e.target.value)}
                         placeholder="Defaults to hot fee payer"
                       />
+                      {feeOwnerError && <span className={styles.errorNote}>{feeOwnerError}</span>}
                     </label>
                   </div>
                 </div>
@@ -915,6 +1247,11 @@ export const CUSTOM_HOOKS = [
                             onChange={(e) => setUsdcMinUnits(e.target.value)}
                           />
                         </label>
+                        {usdcFloorWarning && (
+                          <p className={`${styles.warnNote} ${styles.fieldFull}`}>
+                            {usdcFloorWarning}
+                          </p>
+                        )}
                         <label className={`${styles.checkRow} ${styles.fieldFull}`}>
                           <input
                             type="checkbox"
@@ -963,6 +1300,13 @@ export const CUSTOM_HOOKS = [
                           )
                         })}
                       </div>
+                      <input
+                        className={`${styles.input} mono`}
+                        value={customCountries}
+                        onChange={(e) => setCustomCountries(e.target.value)}
+                        placeholder="Additional 2-letter ISO codes (comma-separated, e.g. MM, VE)"
+                        aria-label="Additional blocked ISO country codes"
+                      />
                     </div>
 
                     <div className={`${styles.field} ${styles.fieldFull}`}>
@@ -983,6 +1327,13 @@ export const CUSTOM_HOOKS = [
                           )
                         })}
                       </div>
+                      <input
+                        className={`${styles.input} mono`}
+                        value={customUsStates}
+                        onChange={(e) => setCustomUsStates(e.target.value)}
+                        placeholder="Additional 2-letter US state codes (comma-separated, e.g. WA, HI)"
+                        aria-label="Additional blocked US state codes"
+                      />
                     </div>
 
                     <label className={`${styles.checkRow} ${styles.fieldFull}`}>
@@ -997,6 +1348,29 @@ export const CUSTOM_HOOKS = [
                     <label className={`${styles.checkRow} ${styles.fieldFull}`}>
                       <input
                         type="checkbox"
+                        checked={geoFailClosed}
+                        onChange={(e) => setGeoFailClosed(e.target.checked)}
+                      />
+                      <span>
+                        Fail closed when GeoIP metadata is missing (GEO_FAIL_CLOSED). When country
+                        or state blocking is active, Cloudflare Tor exits (T1) return 503 under
+                        fail-closed mode; uncheck to allow Tor, or enable BLOCK_TOR_EXIT for
+                        explicit 403 GEO_BLOCKED.
+                      </span>
+                    </label>
+
+                    <label className={`${styles.checkRow} ${styles.fieldFull}`}>
+                      <input
+                        type="checkbox"
+                        checked={geoBlockInfo}
+                        onChange={(e) => setGeoBlockInfo(e.target.checked)}
+                      />
+                      <span>Also enforce GeoIP blocks on GET /v1/info (GEO_BLOCK_INFO)</span>
+                    </label>
+
+                    <label className={`${styles.checkRow} ${styles.fieldFull}`}>
+                      <input
+                        type="checkbox"
                         checked={enableScreening}
                         onChange={(e) => setEnableScreening(e.target.checked)}
                       />
@@ -1004,6 +1378,23 @@ export const CUSTOM_HOOKS = [
                         Enable signed OFAC SDN / multi-feed address screening (screen.ts + R2 snapshot)
                       </span>
                     </label>
+
+                    {enableScreening && (
+                      <label className={`${styles.field} ${styles.fieldFull}`}>
+                        <span className={styles.fieldLabel}>
+                          Ed25519 Screening Signing Public Key (64-hex SCREENING_SIGNING_PUBKEY_HEX)
+                        </span>
+                        <input
+                          className={`${styles.input} mono`}
+                          value={screeningPubkeyHex}
+                          onChange={(e) => setScreeningPubkeyHex(e.target.value)}
+                          placeholder="Paste 64-hex signingPubkeyHex from gateway-screening-publisher --generate-key"
+                        />
+                        {screeningPubkeyError && (
+                          <span className={styles.errorNote}>{screeningPubkeyError}</span>
+                        )}
+                      </label>
+                    )}
 
                     <label className={styles.field}>
                       <span className={styles.fieldLabel}>Authentication mode</span>
@@ -1013,7 +1404,10 @@ export const CUSTOM_HOOKS = [
                         onChange={(e) => {
                           const next = e.target.value as AuthMode
                           setAuthMode(next)
-                          if (next === 'none') setAuthRequired(false)
+                          if (next === 'none') {
+                            setAuthRequired(false)
+                            setRequireAuthOnInfo(false)
+                          }
                         }}
                       >
                         <option value="none" disabled={feeModel === 'offchain'}>
@@ -1033,6 +1427,9 @@ export const CUSTOM_HOOKS = [
                         onChange={(e) => setAllowedTargets(e.target.value)}
                         placeholder="Empty = permissionless"
                       />
+                      {allowedTargetsError && (
+                        <span className={styles.errorNote}>{allowedTargetsError}</span>
+                      )}
                     </label>
 
                     {(feeModel === 'offchain' ||
@@ -1051,14 +1448,48 @@ export const CUSTOM_HOOKS = [
                     )}
 
                     {(authMode === 'jwt' || authMode === 'either') && (
-                      <label className={`${styles.checkRow} ${styles.fieldFull}`}>
-                        <input
-                          type="checkbox"
-                          checked={jwtKycClaim}
-                          onChange={(e) => setJwtKycClaim(e.target.checked)}
-                        />
-                        <span>Require JWT claim kyc_verified: true (zero-code KYC gating)</span>
-                      </label>
+                      <>
+                        <label className={`${styles.field} ${styles.fieldFull}`}>
+                          <span className={styles.fieldLabel}>JWT JWKS URL (JWT_JWKS_URL)</span>
+                          <input
+                            className={`${styles.input} mono`}
+                            value={jwtJwksUrl}
+                            onChange={(e) => setJwtJwksUrl(e.target.value)}
+                            placeholder="https://idp.example.com/.well-known/jwks.json"
+                          />
+                        </label>
+                        <label className={styles.field}>
+                          <span className={styles.fieldLabel}>JWT Issuer (JWT_ISSUER)</span>
+                          <input
+                            className={`${styles.input} mono`}
+                            value={jwtIssuer}
+                            onChange={(e) => setJwtIssuer(e.target.value)}
+                            placeholder="https://idp.example.com"
+                          />
+                        </label>
+                        <label className={styles.field}>
+                          <span className={styles.fieldLabel}>JWT Audience (JWT_AUDIENCE)</span>
+                          <input
+                            className={`${styles.input} mono`}
+                            value={jwtAudience}
+                            onChange={(e) => setJwtAudience(e.target.value)}
+                            placeholder={sanitizedWorkerName}
+                          />
+                        </label>
+                        {jwtConfigWarning && (
+                          <p className={`${styles.warnNote} ${styles.fieldFull}`}>
+                            {jwtConfigWarning}
+                          </p>
+                        )}
+                        <label className={`${styles.checkRow} ${styles.fieldFull}`}>
+                          <input
+                            type="checkbox"
+                            checked={jwtKycClaim}
+                            onChange={(e) => setJwtKycClaim(e.target.checked)}
+                          />
+                          <span>Require JWT claim kyc_verified: true (zero-code KYC gating)</span>
+                        </label>
+                      </>
                     )}
 
                     <label className={`${styles.checkRow} ${styles.fieldFull}`}>
@@ -1121,7 +1552,7 @@ export const CUSTOM_HOOKS = [
                               placeholder="e.g. J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn"
                             />
                             {holdingsGateMintError && (
-                              <span style={{ fontSize: 12, color: '#9c2d19' }}>
+                              <span className={styles.errorNote}>
                                 {holdingsGateMintError}
                               </span>
                             )}
@@ -1151,7 +1582,7 @@ export const CUSTOM_HOOKS = [
                               }
                             />
                             {holdingsGateThresholdError && (
-                              <span style={{ fontSize: 12, color: '#9c2d19' }}>
+                              <span className={styles.errorNote}>
                                 {holdingsGateThresholdError}
                               </span>
                             )}
@@ -1165,12 +1596,26 @@ export const CUSTOM_HOOKS = [
                             onChange={(e) => setHoldingsGateDomain(e.target.value)}
                             placeholder={`${sanitizedWorkerName}.<your-subdomain>.workers.dev`}
                           />
-                          {holdingsGateDomainWarning && (
-                            <span style={{ fontSize: 12, color: '#8a5a00' }}>
-                              {holdingsGateDomainWarning}
+                          {holdingsGateDomainWarning ? (
+                            <span className={styles.warnNote}>{holdingsGateDomainWarning}</span>
+                          ) : !holdingsGateDomain.trim() ? (
+                            <span className={styles.fieldHint}>
+                              Set your exact deployed hostname so browsers accept the proof binding.
                             </span>
-                          )}
+                          ) : null}
                         </label>
+                        {holdingsGateMode === 'require_proof' && (
+                          <label className={`${styles.checkRow} ${styles.fieldFull}`}>
+                            <input
+                              type="checkbox"
+                              checked={holdingsGateGrantExempt}
+                              onChange={(e) => setHoldingsGateGrantExempt(e.target.checked)}
+                            />
+                            <span>
+                              Grant fee-exempt sponsorship to proven holders (grantFeeExempt: true; uncheck to gate access while still collecting normal on-chain fees)
+                            </span>
+                          </label>
+                        )}
                       </>
                     )}
 
@@ -1184,8 +1629,8 @@ export const CUSTOM_HOOKS = [
                         onChange={(e) => setCorsExtraHeaders(e.target.value)}
                         placeholder={
                           enableHoldingsGate
-                            ? 'x-audren-holdings-proof (auto-added) + optional extras'
-                            : 'e.g. x-audren-holdings-proof, x-kyc-token'
+                            ? 'x-audren-holdings-proof (auto-allowed by Gateway core) + optional extras'
+                            : 'e.g. x-audren-holdings-proof, payment-signature'
                         }
                       />
                     </label>
@@ -1234,6 +1679,246 @@ export const CUSTOM_HOOKS = [
                       <span>Optional warm-path OpenPage pre-opener cron at 90% page occupancy</span>
                     </label>
                   </div>
+
+                  <details className={styles.advancedDrawer}>
+                    <summary className={styles.advancedSummary}>
+                      <span>Advanced budgets, rate limits, CORS &amp; webhooks</span>
+                      <span className={styles.fieldHint}>Optional overrides</span>
+                    </summary>
+                    <div className={styles.advancedBody}>
+                      {feeModel === 'hybrid' && (
+                        <label className={`${styles.checkRow} ${styles.fieldFull}`}>
+                          <input
+                            type="checkbox"
+                            checked={allowMicroSubsidy}
+                            onChange={(e) => setAllowMicroSubsidy(e.target.checked)}
+                          />
+                          <span>Sponsor micro transactions below self-pay fee floor (ALLOW_MICRO_SUBSIDY)</span>
+                        </label>
+                      )}
+                      <label className={styles.field}>
+                        <span className={styles.fieldLabel}>MAX_DAILY_SPONSORED_SOL</span>
+                        <input
+                          className={`${styles.input} mono`}
+                          value={maxDailySponsoredSol}
+                          onChange={(e) => setMaxDailySponsoredSol(e.target.value)}
+                          placeholder={cluster === 'devnet' ? '1.0' : '0.05'}
+                        />
+                      </label>
+                      <label className={styles.field}>
+                        <span className={styles.fieldLabel}>MAX_DAILY_EXEMPT_SOL</span>
+                        <input
+                          className={`${styles.input} mono`}
+                          value={maxDailyExemptSol}
+                          onChange={(e) => setMaxDailyExemptSol(e.target.value)}
+                          placeholder={cluster === 'devnet' ? '2.0' : '0.5'}
+                        />
+                      </label>
+                      <label className={styles.field}>
+                        <span className={styles.fieldLabel}>MAX_DAILY_REVERT_BURN_SOL</span>
+                        <input
+                          className={`${styles.input} mono`}
+                          value={maxDailyRevertBurnSol}
+                          onChange={(e) => setMaxDailyRevertBurnSol(e.target.value)}
+                          placeholder={cluster === 'devnet' ? '0.25' : '0.05'}
+                        />
+                      </label>
+                      <label className={styles.field}>
+                        <span className={styles.fieldLabel}>SPONSORED_PER_IP_PER_HOUR</span>
+                        <input
+                          className={`${styles.input} mono`}
+                          value={sponsoredPerIpHour}
+                          onChange={(e) => setSponsoredPerIpHour(e.target.value)}
+                          placeholder={cluster === 'devnet' ? '40' : '6'}
+                        />
+                      </label>
+                      <label className={styles.field}>
+                        <span className={styles.fieldLabel}>SPONSORED_PER_IP_PER_DAY</span>
+                        <input
+                          className={`${styles.input} mono`}
+                          value={sponsoredPerIpDay}
+                          onChange={(e) => setSponsoredPerIpDay(e.target.value)}
+                          placeholder={cluster === 'devnet' ? '150' : '12'}
+                        />
+                      </label>
+                      <label className={styles.field}>
+                        <span className={styles.fieldLabel}>SPONSORED_COOLDOWN_SEC</span>
+                        <input
+                          className={`${styles.input} mono`}
+                          value={sponsoredCooldownSec}
+                          onChange={(e) => setSponsoredCooldownSec(e.target.value)}
+                          placeholder={cluster === 'devnet' ? '2' : '15'}
+                        />
+                      </label>
+                      <label className={styles.field}>
+                        <span className={styles.fieldLabel}>SELF_PAY_PER_IP_PER_10M</span>
+                        <input
+                          className={`${styles.input} mono`}
+                          value={selfPayPerIp10m}
+                          onChange={(e) => setSelfPayPerIp10m(e.target.value)}
+                          placeholder="40"
+                        />
+                      </label>
+                      {(authMode === 'jwt' || authMode === 'either') && (
+                        <label className={styles.field}>
+                          <span className={styles.fieldLabel}>JWT_RATE_LIMIT_PER_MIN</span>
+                          <input
+                            className={`${styles.input} mono`}
+                            value={jwtRateLimitPerMin}
+                            onChange={(e) => setJwtRateLimitPerMin(e.target.value)}
+                            placeholder="60"
+                          />
+                        </label>
+                      )}
+                      <label className={`${styles.field} ${styles.fieldFull}`}>
+                        <span className={styles.fieldLabel}>CORS_ORIGINS (comma-separated origins or *)</span>
+                        <input
+                          className={`${styles.input} mono`}
+                          value={corsOrigins}
+                          onChange={(e) => setCorsOrigins(e.target.value)}
+                          placeholder="*"
+                        />
+                      </label>
+                      {(feeModel === 'offchain' || authMode !== 'none') && (
+                        <label className={`${styles.checkRow} ${styles.fieldFull}`}>
+                          <input
+                            type="checkbox"
+                            checked={requireAuthOnInfo}
+                            onChange={(e) => setRequireAuthOnInfo(e.target.checked)}
+                          />
+                          <span>Require authentication on GET /v1/info as well (REQUIRE_AUTH_ON_INFO)</span>
+                        </label>
+                      )}
+                      <label className={`${styles.field} ${styles.fieldFull}`}>
+                        <span className={styles.fieldLabel}>SELF_PAY_FEE_MINTS (optional mint CSV override)</span>
+                        <input
+                          className={`${styles.input} mono`}
+                          value={selfPayFeeMints}
+                          onChange={(e) => setSelfPayFeeMints(e.target.value)}
+                          placeholder="Empty = mints in FEE_SCHEDULE_JSON (default WSOL); non-WSOL mints need PRICE_FEED_URL or a non-zero floor"
+                        />
+                      </label>
+                      <label className={`${styles.field} ${styles.fieldFull}`}>
+                        <span className={styles.fieldLabel}>ALLOWED_PRE_IX_RULES_JSON (discriminator lock array)</span>
+                        <input
+                          className={`${styles.input} mono`}
+                          value={allowedPreIxRulesJson}
+                          onChange={(e) => setAllowedPreIxRulesJson(e.target.value)}
+                          placeholder='[{"programId":"...","discriminatorPrefixHex":"aabbccdd","maxDataLen":64}]'
+                        />
+                        {preIxRulesError && <span className={styles.errorNote}>{preIxRulesError}</span>}
+                      </label>
+                      <label className={styles.field}>
+                        <span className={styles.fieldLabel}>REFILL_MIN_SOL (when refill cron active)</span>
+                        <input
+                          className={`${styles.input} mono`}
+                          value={refillMinSol}
+                          onChange={(e) => setRefillMinSol(e.target.value)}
+                          placeholder="0.08"
+                        />
+                      </label>
+                      <label className={styles.field}>
+                        <span className={styles.fieldLabel}>TERMS_URL (advertised on /v1/info)</span>
+                        <input
+                          className={`${styles.input} mono`}
+                          value={termsUrl}
+                          onChange={(e) => setTermsUrl(e.target.value)}
+                          placeholder="https://example.com/terms"
+                        />
+                      </label>
+                      <label className={`${styles.field} ${styles.fieldFull}`}>
+                        <span className={styles.fieldLabel}>POLICY_URL (advertised on /v1/info)</span>
+                        <input
+                          className={`${styles.input} mono`}
+                          value={policyUrl}
+                          onChange={(e) => setPolicyUrl(e.target.value)}
+                          placeholder="https://example.com/privacy"
+                        />
+                      </label>
+                      <label className={`${styles.checkRow} ${styles.fieldFull}`}>
+                        <input
+                          type="checkbox"
+                          checked={enableAuditWebhook}
+                          onChange={(e) => setEnableAuditWebhook(e.target.checked)}
+                        />
+                        <span>Emit AUDIT_WEBHOOK_URL &amp; AUDIT_WEBHOOK_AUTH secrets for SIEM forwarding</span>
+                      </label>
+                      <label className={`${styles.checkRow} ${styles.fieldFull}`}>
+                        <input
+                          type="checkbox"
+                          checked={enableAdminToken}
+                          onChange={(e) => setEnableAdminToken(e.target.checked)}
+                        />
+                        <span>Emit ADMIN_TOKEN secret (enables GET /v1/stats and POST /v1/admin/refill)</span>
+                      </label>
+                      {enableHoldingsGate && (
+                        <>
+                          <label className={styles.field}>
+                            <span className={styles.fieldLabel}>Holdings challengeBucketSec (&gt;= 60; 0 = custom callback)</span>
+                            <input
+                              className={`${styles.input} mono`}
+                              value={holdingsGateBucketSec}
+                              onChange={(e) => setHoldingsGateBucketSec(e.target.value)}
+                              placeholder="300"
+                            />
+                          </label>
+                          <label className={styles.field}>
+                            <span className={styles.fieldLabel}>Holdings maxRootAgeSlots</span>
+                            <input
+                              className={`${styles.input} mono`}
+                              value={holdingsGateMaxRootAgeSlots}
+                              onChange={(e) => setHoldingsGateMaxRootAgeSlots(e.target.value)}
+                              placeholder="500"
+                            />
+                          </label>
+                          <label className={styles.field}>
+                            <span className={styles.fieldLabel}>Holdings maxSubProofs (1..8)</span>
+                            <input
+                              className={`${styles.input} mono`}
+                              value={holdingsGateMaxSubProofs}
+                              onChange={(e) => setHoldingsGateMaxSubProofs(e.target.value)}
+                              placeholder="4"
+                            />
+                          </label>
+                          <label className={styles.field}>
+                            <span className={styles.fieldLabel}>Holdings maxProofAgeSec</span>
+                            <input
+                              className={`${styles.input} mono`}
+                              value={holdingsGateMaxProofAgeSec}
+                              onChange={(e) => setHoldingsGateMaxProofAgeSec(e.target.value)}
+                              placeholder="600"
+                            />
+                          </label>
+                          <label className={styles.field}>
+                            <span className={styles.fieldLabel}>Holdings rateLimitPerMin (per proof)</span>
+                            <input
+                              className={`${styles.input} mono`}
+                              value={holdingsGateRateLimitPerMin}
+                              onChange={(e) => setHoldingsGateRateLimitPerMin(e.target.value)}
+                              placeholder="30"
+                            />
+                          </label>
+                          <label className={styles.field}>
+                            <span className={styles.fieldLabel}>Pre-pairing IP verify limit / min</span>
+                            <input
+                              className={`${styles.input} mono`}
+                              value={holdingsGateVerifyPerIpPerMin}
+                              onChange={(e) => setHoldingsGateVerifyPerIpPerMin(e.target.value)}
+                              placeholder="20"
+                            />
+                          </label>
+                          <label className={`${styles.checkRow} ${styles.fieldFull}`}>
+                            <input
+                              type="checkbox"
+                              checked={holdingsGateRequireExpiry}
+                              onChange={(e) => setHoldingsGateRequireExpiry(e.target.checked)}
+                            />
+                            <span>Require expiresAtUnix on Mode 3 holdings proofs (requireExpiry)</span>
+                          </label>
+                        </>
+                      )}
+                    </div>
+                  </details>
                 </div>
               </div>
 
@@ -1258,17 +1943,20 @@ export const CUSTOM_HOOKS = [
                       >
                         CLI setup &amp; verify
                       </button>
+                      <button
+                        type="button"
+                        className={styles.darkBtn}
+                        onClick={() => setActiveOutputTab('devvars')}
+                        aria-pressed={activeOutputTab === 'devvars'}
+                      >
+                        .dev.vars
+                      </button>
                     </div>
                     <div className={styles.outputActions}>
                       <button
                         type="button"
                         className={styles.darkBtn}
-                        onClick={() =>
-                          copyText(
-                            activeOutputTab,
-                            activeOutputTab === 'wrangler' ? generatedWrangler : generatedCommands,
-                          )
-                        }
+                        onClick={() => copyText(activeOutputTab, activeOutputText)}
                       >
                         {copiedId === activeOutputTab ? <Check size={12} /> : <Copy size={12} />}
                         {copiedId === activeOutputTab ? 'Copied' : 'Copy'}
@@ -1281,7 +1969,7 @@ export const CUSTOM_HOOKS = [
                     </div>
                   </div>
                   <pre className={styles.codeBox}>
-                    <code>{activeOutputTab === 'wrangler' ? generatedWrangler : generatedCommands}</code>
+                    <code>{activeOutputText}</code>
                   </pre>
                 </div>
 
@@ -1289,9 +1977,10 @@ export const CUSTOM_HOOKS = [
                   <h3>Deploy to Cloudflare Workers in a few clicks</h3>
                   <p>
                     Forks the standalone cloudflare/ directory into your own GitHub and Cloudflare
-                    account with the SQLite RelayGuard Durable Object pre-wired. Add your RPC_URL
-                    and RELAYER_SECRETS_JSON secrets, paste the generated vars into your Wrangler
-                    config, and you are live.
+                    account with the SQLite RelayGuard Durable Object pre-wired. Add RPC_URL and
+                    RELAYER_SECRETS_JSON (as a JSON array [&quot;&lt;base64&gt;&quot;]) secrets,
+                    provision R2 buckets first if enabling signed screening or R2 audit archival,
+                    paste the generated vars into your Wrangler config, and you are live.
                   </p>
                   <div className={styles.deployActions}>
                     <a
@@ -1437,8 +2126,9 @@ export const CUSTOM_HOOKS = [
                   Normative wire, firewall, error-code, and privacy-boundary contract for third-party
                   fee payers: GET /health, GET /v1/info, POST /v1/relay/submit, and optional GET
                   /v1/fee-quote. Swap routing (AudrenSwapRouter across Jupiter, DFlow, OKX, Titan,
-                  and Bedrock) stays decoupled on the client so Gateway operators never need DEX
-                  aggregator keys or swap proxies.
+                  and Bedrock on your app backend) and DeFi actions (such as Kamino Lending &amp;
+                  Vaults via prepareExecViaEscrowAction) stay decoupled so Gateway operators never
+                  need DEX aggregator keys or swap proxies.
                 </p>
                 <div className={shell.cellFoot}>
                   <a

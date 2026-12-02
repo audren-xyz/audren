@@ -77,10 +77,14 @@ async function main() {
     !('checkpointSupport' in infoMainnet.body),
     '/v1/info must not expose removed checkpointSupport field',
   )
+  assert(
+    infoMainnet.body.balanceSol === null,
+    `Expected /v1/info balanceSol=null (redacted), got ${String(infoMainnet.body.balanceSol)}`,
+  )
   const relayerPubkey = String(infoMainnet.body.relayerPubkey)
   assert(base58Decode(relayerPubkey).length === 32, 'invalid mainnet relayerPubkey')
   console.log(
-    `  [1/5] Mainnet /v1/info OK — v${String(infoMainnet.body.version)} rootsPda=${expectedRootsPda} relayer=${relayerPubkey} balance=${infoMainnet.body.balanceSol} SOL`,
+    `  [1/5] Mainnet /v1/info OK — v${String(infoMainnet.body.version)} rootsPda=${expectedRootsPda} relayer=${relayerPubkey}`,
   )
 
   const infoDevnet = await fetchJson(`${RELAY_BASE}/v1/info?cluster=devnet`)
@@ -89,15 +93,18 @@ async function main() {
     `/v1/info?cluster=devnet failed: ${JSON.stringify(infoDevnet.body)}`,
   )
   console.log(
-    `  [1/5] Devnet  /v1/info OK — relayer=${infoDevnet.body.relayerPubkey} balance=${infoDevnet.body.balanceSol} SOL`,
+    `  [1/5] Devnet  /v1/info OK — relayer=${infoDevnet.body.relayerPubkey}`,
   )
 
   const aggs = await fetchJson(`${RELAY_BASE}/v1/aggregators`)
   assert(aggs.status === 200 && aggs.body.ok === true, '/v1/aggregators failed')
 
   const stats = await fetchJson(`${RELAY_BASE}/v1/stats`)
-  assert(stats.status === 200 && stats.body.ok === true, '/v1/stats failed')
-  console.log(`  [2/5] /v1/aggregators & /v1/stats OK`)
+  assert(
+    stats.status === 401 || stats.status === 404,
+    `/v1/stats must be admin-gated (expected 401 or 404 without token, got ${stats.status})`,
+  )
+  console.log(`  [2/5] /v1/aggregators OK & /v1/stats admin-gated (${stats.status})`)
 
   // 2. Dynamic Fee Quotes
   for (const query of [

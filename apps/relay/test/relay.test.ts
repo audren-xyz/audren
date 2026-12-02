@@ -3082,8 +3082,8 @@ test('handleRelaySubmit auto-prepends OpenPage (Tag 2) at 96-note MemoPage rollo
       }
       assert.equal(jsonBody.ok, true)
       assert.equal(jsonBody.openedPagesCount, 2)
-      assert.equal(jsonBody.computeUnitLimit, 300_000 + 2 * CU_LIMIT_OPEN_PAGE)
-      assert.equal(jsonBody.computeUnitLimit, 380_000)
+      assert.equal(jsonBody.computeUnitLimit, 280_000 + 2 * CU_LIMIT_OPEN_PAGE)
+      assert.equal(jsonBody.computeUnitLimit, 360_000)
       assert.equal(getMultiCalls, 1)
       assert.ok(sentWire)
 
@@ -4004,11 +4004,32 @@ test('Finding #6 / R1-R1: zero-fee ExecViaEscrow (relayerFee === 0) NEVER earns 
     CLASSIC_TOKEN_PROGRAM_ID,
   ).address
 
-  // 1. Custom unaudited router with relayerFee === 0 and writable relayer ATA -> firewall does NOT watch ATA
-  const customIx = buildTestExecSwapIx({
+  // 1. Custom unaudited router & Jupiter v6 router attempting to slip relayerUsdcAta into router_accounts
+  //    MUST be rejected upfront at the firewall (defense-in-depth payer/fee-ATA isolation), while a clean
+  //    zero-fee ExecViaEscrow (ordinary router account, relayerFee === 0) NEVER watches relayer fee ATA.
+  const routerDummyAcc = base58Encode(new Uint8Array(32).fill(0x9b))
+  const relayerInRouterIx = buildTestExecSwapIx({
     payerB58: relayerB58,
     routerProg: customRouter,
     feeAta: relayerUsdcAta,
+    feeAtaWritable: true,
+    relayerFeeAmount: 0n,
+  })
+  assert.throws(
+    () =>
+      validateRelaySubmission(
+        { instructionDataB64: toBase64(relayerInRouterIx.data), accounts: relayerInRouterIx.accounts },
+        relayerPubkey,
+        allowedPre,
+        relayerFvk,
+      ),
+    /cannot reference relayer fee payer or fee ATAs/i,
+  )
+
+  const customIx = buildTestExecSwapIx({
+    payerB58: relayerB58,
+    routerProg: customRouter,
+    feeAta: routerDummyAcc,
     feeAtaWritable: true,
     relayerFeeAmount: 0n,
   })
@@ -4027,7 +4048,7 @@ test('Finding #6 / R1-R1: zero-fee ExecViaEscrow (relayerFee === 0) NEVER earns 
     buildTestExecSwapIx({
       payerB58: relayerB58,
       routerProg: JUPITER_V6_ROUTER,
-      feeAta: relayerUsdcAta,
+      feeAta: routerDummyAcc,
       feeAtaWritable: true,
       relayerFeeAmount: 0n,
     }),
@@ -4048,12 +4069,12 @@ test('Finding #6 / R1-R1: zero-fee ExecViaEscrow (relayerFee === 0) NEVER earns 
     )
   }
 
-  // 2. Audited router (Jupiter v6) with relayerFee === 0 and WRITABLE relayer ATA -> STILL NOT watched!
+  // 2. Audited router (Jupiter v6) with relayerFee === 0 -> STILL NOT watched!
   //    On-chain ExecViaEscrow enforces zero fee transfer when relayer_fee_amount == 0 (R1-R1).
   const jupWritableIx = buildTestExecSwapIx({
     payerB58: relayerB58,
     routerProg: JUPITER_V6_ROUTER,
-    feeAta: relayerUsdcAta,
+    feeAta: routerDummyAcc,
     feeAtaWritable: true,
     relayerFeeAmount: 0n,
   })
@@ -4562,7 +4583,7 @@ test('Finding #8 / R1-R1 / R1-R2: deterministic minExpectedCostLamports defeats 
   const jupZeroFeeIx = buildTestExecSwapIx({
     payerB58: relayerB58,
     routerProg: JUPITER_V6_ROUTER,
-    feeAta: relayerUsdcAta,
+    feeAta: base58Encode(new Uint8Array(32).fill(0x9c)),
     feeAtaWritable: true,
     relayerFeeAmount: 0n,
     nf0Seed: 0x73,
@@ -5731,7 +5752,7 @@ test('R1-R1: ExecViaEscrow relayerFee===0 never qualifies as self_paying (even w
   const jupZeroFeeIx = buildTestExecSwapIx({
     payerB58: relayerB58,
     routerProg: JUPITER_V6_ROUTER,
-    feeAta: relayerUsdcAta,
+    feeAta: base58Encode(new Uint8Array(32).fill(0x9d)),
     feeAtaWritable: true,
     relayerFeeAmount: 0n,
     nf0Seed: 0x81,
@@ -6508,8 +6529,10 @@ test('R1-R5: dust-prefunded setupAtas count exact deficit, SENTINEL_LEN (16 B) r
       const body = (await res.json()) as { code: string; simulatedCostLamports: string }
       assert.equal(body.code, 'FEE_REQUIRED')
       // Live noteRent = ceil(58_340_000/256) + ceil(68_140_000/76_800) + ceil(72_149_760/96) = 980_339 (< pool 1_000_000)
-      // Floor = 5_000 + 5_000 + 2*(890_880 + 113_567) + 1*980_339 + (2_039_280 - 1) + (2_039_280 - 5)
-      const expectedFloor = 5_000n + 5_000n + 2n * (890_880n + 113_567n) + 980_339n + 2_039_279n + 2_039_275n
+      // Uninitialized dust-prefunded setupAtas MUST count FULL ATA rent (zero dust-prefund credit)
+      // to defeat front-run CreateIdempotent + CloseAccount escrow/user ATA rent siphoning.
+      // Floor = 5_000 + 5_000 + 2*(890_880 + 113_567) + 1*980_339 + 2_039_280 + 2_039_280
+      const expectedFloor = 5_000n + 5_000n + 2n * (890_880n + 113_567n) + 980_339n + 2_039_280n + 2_039_280n
       assert.equal(BigInt(body.simulatedCostLamports), expectedFloor)
     },
   )
@@ -7659,9 +7682,11 @@ test('R2-R3: RelayGuard per-lane OpenPage lock blocks concurrent rollovers (503 
         env,
       )
       assert.equal(req2Busy.status, 503)
-      assert.equal(req2Busy.headers.get('retry-after'), '2')
-      const busyBody = (await req2Busy.json()) as { code: string }
+      const busyRetryAfter = Number(req2Busy.headers.get('retry-after'))
+      assert.ok(Number.isInteger(busyRetryAfter) && busyRetryAfter >= 1 && busyRetryAfter <= 15)
+      const busyBody = (await req2Busy.json()) as { code: string; retryAfterSec: number }
       assert.equal(busyBody.code, 'LANE_ROLLOVER_BUSY')
+      assert.equal(busyBody.retryAfterSec, busyRetryAfter)
       assert.equal(simCount, 1, 'Contended Req 2 must never run simulateTransaction')
 
       // Let Req 1 fail simulation -> MUST release lane 0 lock cleanly in finally!
@@ -11380,6 +11405,7 @@ test('v1.3.0 R1-F4: worst-case CU budgets for 2in/3out withdraw, Token-2022 Exec
   assert.deepEqual(indexMod.computeAudrenInstructionCuLimit(w3Verdict.audrenInstructions[0]!), {
     defaultCu: 255_000,
     minFloorCu: 255_000,
+    maxCapCu: 300_000,
   })
 
   // 2. `ExecViaEscrow` Classic SPL vs Token-2022 leg (`+25_000`)
@@ -11428,6 +11454,7 @@ test('v1.3.0 R1-F4: worst-case CU budgets for 2in/3out withdraw, Token-2022 Exec
   assert.deepEqual(indexMod.computeAudrenInstructionCuLimit(classicExecVerdict.audrenInstructions[0]!), {
     defaultCu: 285_000 + 350_000,
     minFloorCu: 285_000,
+    maxCapCu: 1_400_000,
   })
 
   const t22ExecIx = mkExec(t22Mint, vaultT22Ata, escrowT22Ata, TOKEN_2022_PROGRAM_ID, 0xe7)
@@ -11439,6 +11466,7 @@ test('v1.3.0 R1-F4: worst-case CU budgets for 2in/3out withdraw, Token-2022 Exec
   assert.deepEqual(indexMod.computeAudrenInstructionCuLimit(t22ExecVerdict.audrenInstructions[0]!), {
     defaultCu: 285_000 + 25_000 + 350_000,
     minFloorCu: 285_000 + 25_000,
+    maxCapCu: 1_400_000,
   })
 
   // 3. Aggregator CU helper & adapters (single-hop 350k vs multi-hop/OKX/unknown 550k, clamped at 1_400_000)
@@ -13089,7 +13117,10 @@ test('v1.3.0 Wave2 Item 8: confirmed on-chain revert charges burned fee to daily
         }),
         env,
       )
-      assert.equal(revRes.status, 502)
+      assert.equal(revRes.status, 422)
+      const revBody = (await revRes.json()) as { code?: string; signature?: string }
+      assert.equal(revBody.code, 'TRANSACTION_REVERTED')
+      assert.ok(revBody.signature)
       assert.equal(sentWires.length, 1)
       const decodedCustom = decodeV1Tx(sentWires[0]!)
       assert.equal(
@@ -17642,9 +17673,12 @@ test('Audit remediation regressions (H-1, H-2, H-6, M-2, M-5, M-6, M-7, L-3): Op
           } as Env,
         ),
     )
-    assert.equal(res.status, 502)
-    const body = (await res.json()) as { code?: string }
+    assert.equal(res.status, 202)
+    const body = (await res.json()) as { ok?: boolean; status?: string; code?: string; signature?: string }
+    assert.equal(body.ok, true)
+    assert.equal(body.status, 'sent_unconfirmed')
     assert.equal(body.code, 'BROADCAST_AMBIGUOUS')
+    assert.ok(body.signature)
     assert.equal(observedPreflight, 'processed', 'H-1: OpenPage tx MUST broadcast with preflightCommitment=processed')
     assert.equal(guard.relayReleaseCalls.length, 0, 'M-7: Ambiguous 504 sendTransaction MUST NOT release reservation/nullifier locks')
     assert.equal(guard.openPageReleaseCalls[0]?.graceTtlMs, 10_000, 'M-7: Ambiguous 504 MUST retain 10s grace lease on open_page_locks')
@@ -19378,4 +19412,289 @@ test('v1.5.0 Relayer Hardening: protocol-neutral ExecViaEscrow flags, S-1/S-3/S-
       assert.equal(prices[WSOL_MINT], undefined)
     },
   )
+})
+
+test('Gateway v1 parity & hardening: redacted balanceSol, admin-gated /v1/stats & /v1/admin/refill, security/CORS headers, 32 KiB submit cap, strict renewOpenPageLock, unwrapWsol self-recipient & ALLOWED_PRE_IX_RULES_JSON', async () => {
+  const worker = await getWorker()
+  const { decodeRelayerSecret } = await import('../src/solana/codec')
+  const { parseWorstCaseToken2022TransferFee } = await import('../src/solana/rpc')
+  const RelayGuard = await getRelayGuardClass()
+  const { getTrustedFreezeAuthorityMints } = await import('../src/env')
+
+  // 1. decodeRelayerSecret rejects all-zero seeds and mismatched 64-byte pubkey tails (returns null)
+  assert.equal(decodeRelayerSecret(toBase64(new Uint8Array(32))), null)
+  const bad64 = new Uint8Array(64)
+  bad64.set(relayerSecret.slice(0, 32), 0)
+  bad64.set(new Uint8Array(32).fill(0xaa), 32)
+  assert.equal(decodeRelayerSecret(toBase64(bad64)), null)
+
+  // 2. Cluster-aware FreezeAuthority trust set includes Devnet USDC only on devnet
+  assert.equal(
+    getTrustedFreezeAuthorityMints('mainnet').has('4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU'),
+    false,
+  )
+  assert.equal(
+    getTrustedFreezeAuthorityMints('devnet').has('4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU'),
+    true,
+  )
+
+  // 3. Health + CORS + security headers + /v1/info balanceSol redaction + /v1/stats & /v1/admin/refill gating
+  const harness = createSqliteDoHarness()
+  const realGuard = new RelayGuard(harness.ctx, {} as Env)
+  await harness.ready()
+  const realGuardNs = {
+    idFromName: () => ({} as DurableObjectId),
+    get: () => realGuard as unknown as DurableObjectStub<RelayGuard>,
+  } as unknown as DurableObjectNamespace<RelayGuard>
+  const baseEnv = {
+    RELAY_GUARD: realGuardNs,
+    MAINNET_RPC_URL: 'https://mock-rpc.local/hardening-info',
+    MAINNET_RELAYER_SECRET_B64: toBase64(relayerSecret),
+  } as Env
+
+  const healthRes = await worker.fetch(new Request('https://relay.audren.xyz/health'), baseEnv)
+  assert.equal(healthRes.status, 200)
+  assert.equal(healthRes.headers.get('x-content-type-options'), 'nosniff')
+  assert.equal(healthRes.headers.get('cache-control'), 'no-store')
+  assert.equal(healthRes.headers.get('referrer-policy'), 'no-referrer')
+  const healthBody = (await healthRes.json()) as { spec?: string; ok?: boolean }
+  assert.equal(healthBody.ok, true)
+  assert.equal(healthBody.spec, 'audren-gateway/v1')
+
+  const optRes = await worker.fetch(
+    new Request('https://relay.audren.xyz/v1/relay/submit', { method: 'OPTIONS' }),
+    baseEnv,
+  )
+  assert.equal(optRes.status, 204)
+  assert.match(optRes.headers.get('access-control-allow-headers') ?? '', /x-audren-holdings-proof/i)
+  assert.match(optRes.headers.get('access-control-allow-headers') ?? '', /x-api-key/i)
+  assert.match(optRes.headers.get('access-control-expose-headers') ?? '', /retry-after/i)
+
+  const infoRes = await withMockFetch(
+    async () => Response.json({ jsonrpc: '2.0', id: 1, result: { value: 500_000_000 } }),
+    () => worker.fetch(new Request('https://relay.audren.xyz/v1/info?cluster=mainnet'), baseEnv),
+  )
+  assert.equal(infoRes.status, 200)
+  const infoBody = (await infoRes.json()) as {
+    spec?: string
+    balanceSol?: unknown
+    clusters: { mainnet: { balanceSol: unknown } }
+    capabilities?: string[]
+  }
+  assert.equal(infoBody.spec, 'audren-gateway/v1')
+  assert.equal(infoBody.balanceSol, null)
+  assert.equal(infoBody.clusters.mainnet.balanceSol, null)
+  assert.ok(infoBody.capabilities?.includes('v1-tx'))
+
+  // /v1/stats and /v1/admin/refill return 404 when RELAY_ADMIN_TOKEN is unset, 401 + WWW-Authenticate on bad token, 200 with Bearer
+  const statsUnset = await worker.fetch(new Request('https://relay.audren.xyz/v1/stats'), baseEnv)
+  assert.equal(statsUnset.status, 404)
+  const refillUnset = await worker.fetch(
+    new Request('https://relay.audren.xyz/v1/admin/refill', { method: 'POST' }),
+    baseEnv,
+  )
+  assert.equal(refillUnset.status, 404)
+
+  const authedEnv = { ...baseEnv, RELAY_ADMIN_TOKEN: 'super-secret-admin-token-42' } as Env
+  const statsBad = await worker.fetch(
+    new Request('https://relay.audren.xyz/v1/stats', {
+      headers: { authorization: 'Bearer wrong' },
+    }),
+    authedEnv,
+  )
+  assert.equal(statsBad.status, 401)
+  assert.match(statsBad.headers.get('www-authenticate') ?? '', /Bearer/i)
+  const statsOk = await worker.fetch(
+    new Request('https://relay.audren.xyz/v1/stats', {
+      headers: { authorization: 'Bearer super-secret-admin-token-42' },
+    }),
+    authedEnv,
+  )
+  assert.equal(statsOk.status, 200)
+
+  // 4. 32 KiB submit body ceiling rejects oversized payloads with 413 PAYLOAD_TOO_LARGE
+  const oversizedSubmit = await worker.fetch(
+    new Request('https://relay.audren.xyz/v1/relay/submit', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ pad: 'a'.repeat(34_000) }),
+    }),
+    baseEnv,
+  )
+  assert.equal(oversizedSubmit.status, 413)
+  const oversizedBody = (await oversizedSubmit.json()) as { code?: string }
+  assert.equal(oversizedBody.code, 'PAYLOAD_TOO_LARGE')
+
+  // 5. unwrapWsol Transact rejects recipient === relayerPubkey
+  const selfUnwrapIx = buildTransactInstruction({
+    payer: relayerB58,
+    poolId: 0,
+    rootRingKind: ROOT_RING_EPOCH,
+    rootRingIdx: 0,
+    outLaneId: 0,
+    outSubSeq: 0n,
+    outRootSeq: 0n,
+    outMemoSeq: 0n,
+    outNfSeq: 0n,
+    outputMask: 0,
+    assetMode: ASSET_MODE_PUBLIC,
+    unwrapWsol: true,
+    proof192: dummyProof,
+    nf0: new Uint8Array(32).fill(0xfa),
+    nf1: new Uint8Array(32),
+    cm0: new Uint8Array(32),
+    cm1: new Uint8Array(32),
+    cm2: new Uint8Array(32),
+    publicAmountOut: 100_000_000n,
+    relayerFeeAmount: 5_000_000n,
+    recipient: relayerB58,
+    relayerFeeRecipient: relayerB58,
+    memosBytes: new Uint8Array(0),
+  })
+  assert.throws(
+    () =>
+      validateRelaySubmission(
+        { instructionDataB64: toBase64(selfUnwrapIx.data), accounts: selfUnwrapIx.accounts },
+        relayerPubkey,
+        allowedPre,
+      ),
+    /unwrapWsol recipient cannot equal relayer fee payer/i,
+  )
+
+  // 6. ALLOWED_PRE_IX_RULES_JSON enforces discriminator prefix & maxDataLen on preInstructions
+  const klendProg = DEFAULT_ALLOWED_PRE_IX_PROGRAMS[0]!
+  const cfgWithRules = loadPolicyConfig({
+    ALLOWED_PRE_IX_RULES_JSON: JSON.stringify([
+      { programId: klendProg, discriminatorPrefixHex: 'aabbccdd', maxDataLen: 8 },
+    ]),
+  } as Env)
+  const cleanExec = buildTestExecSwapIx({
+    payerB58: relayerB58,
+    routerProg: JUPITER_V6_ROUTER,
+    feeAta: base58Encode(new Uint8Array(32).fill(0x9e)),
+    feeAtaWritable: false,
+    relayerFeeAmount: 0n,
+  })
+  const okPreVerdict = validateRelaySubmission(
+    {
+      instructionDataB64: toBase64(cleanExec.data),
+      accounts: cleanExec.accounts,
+      preInstructions: [
+        { programId: klendProg, accounts: [], data: toBase64(new Uint8Array([0xaa, 0xbb, 0xcc, 0xdd, 0x01])) },
+      ],
+    },
+    relayerPubkey,
+    cfgWithRules.allowedPreIxPrograms,
+    null,
+    { allowedPreIxRules: cfgWithRules.allowedPreIxRules },
+  )
+  assert.equal(okPreVerdict.preInstructions.length, 1)
+  assert.throws(
+    () =>
+      validateRelaySubmission(
+        {
+          instructionDataB64: toBase64(cleanExec.data),
+          accounts: cleanExec.accounts,
+          preInstructions: [
+            { programId: klendProg, accounts: [], data: toBase64(new Uint8Array([0x11, 0x22, 0x33, 0x44])) },
+          ],
+        },
+        relayerPubkey,
+        cfgWithRules.allowedPreIxPrograms,
+        null,
+        { allowedPreIxRules: cfgWithRules.allowedPreIxRules },
+      ),
+    /ALLOWED_PRE_IX_RULES_JSON/i,
+  )
+  // 6b. Explicit empty ALLOWED_PRE_IX_RULES_JSON="[]" denies ALL preInstructions fail-closed,
+  //     and malformed JSON records configErrors and returns 503 POLICY_ERROR on /v1/relay/submit
+  const cfgDenyAllPre = loadPolicyConfig({ ALLOWED_PRE_IX_RULES_JSON: '[]' } as Env)
+  assert.equal(cfgDenyAllPre.configErrors.length, 0)
+  assert.deepEqual(cfgDenyAllPre.allowedPreIxRules, [])
+  assert.throws(
+    () =>
+      validateRelaySubmission(
+        {
+          instructionDataB64: toBase64(cleanExec.data),
+          accounts: cleanExec.accounts,
+          preInstructions: [
+            { programId: klendProg, accounts: [], data: toBase64(new Uint8Array([0xaa, 0xbb, 0xcc, 0xdd])) },
+          ],
+        },
+        relayerPubkey,
+        cfgDenyAllPre.allowedPreIxPrograms,
+        null,
+        { allowedPreIxRules: cfgDenyAllPre.allowedPreIxRules },
+      ),
+    /ALLOWED_PRE_IX_RULES_JSON/i,
+  )
+  const cfgBadPre = loadPolicyConfig({ ALLOWED_PRE_IX_RULES_JSON: '{not-valid-json' } as Env)
+  assert.ok(cfgBadPre.configErrors.length > 0, 'malformed ALLOWED_PRE_IX_RULES_JSON must record configErrors')
+  const badPreRes = await worker.fetch(
+    new Request('https://relay.audren.xyz/v1/relay/submit', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cluster: 'mainnet', instructionDataB64: toBase64(cleanExec.data), accounts: cleanExec.accounts }),
+    }),
+    { ...baseEnv, ALLOWED_PRE_IX_RULES_JSON: '{not-valid-json' } as Env,
+  )
+  assert.equal(badPreRes.status, 503)
+  assert.equal(((await badPreRes.json()) as { code?: string }).code, 'POLICY_ERROR')
+
+  // 7. Strict RelayGuard.renewOpenPageLock rejects unowned / expired lease
+  const missRenew = await realGuard.renewOpenPageLock({
+    cluster: 'mainnet',
+    poolId: 0,
+    laneIds: [0],
+    leaseId: 'lease-never-acquired',
+    ttlMs: 30_000,
+  })
+  assert.equal(missRenew.allowed, false)
+  const acq = await realGuard.acquireOpenPageLock({
+    cluster: 'mainnet',
+    poolId: 0,
+    laneIds: [0],
+    leaseId: 'lease-owner-1',
+    ttlMs: 30_000,
+  })
+  assert.equal(acq.allowed, true)
+  const okRenew = await realGuard.renewOpenPageLock({
+    cluster: 'mainnet',
+    poolId: 0,
+    laneIds: [0],
+    leaseId: 'lease-owner-1',
+    ttlMs: 30_000,
+  })
+  assert.equal(okRenew.allowed, true)
+  const stolenRenew = await realGuard.renewOpenPageLock({
+    cluster: 'mainnet',
+    poolId: 0,
+    laneIds: [0],
+    leaseId: 'lease-other',
+    ttlMs: 30_000,
+  })
+  assert.equal(stolenRenew.allowed, false)
+
+  // 8. parseWorstCaseToken2022TransferFee picks max(active, newer) and falls back cleanly on null epoch
+  const t22Buf = new Uint8Array(166 + 4 + 108)
+  t22Buf[45] = 1
+  t22Buf[165] = 1
+  const dv = new DataView(t22Buf.buffer)
+  dv.setUint16(166, 1, true) // TransferFeeConfig TLV type = 1
+  dv.setUint16(168, 108, true)
+  // Layout inside 108 B TransferFeeConfig:
+  //   [0..32] config_auth, [32..64] withdraw_auth, [64..72] withheld_amount,
+  //   [72..90] olderTransferFee (epoch: u64, maxFee: u64, bps: u16),
+  //   [90..108] newerTransferFee (epoch: u64, maxFee: u64, bps: u16)
+  dv.setBigUint64(170 + 72, 0n, true)
+  dv.setBigUint64(170 + 80, 1_000n, true)
+  dv.setUint16(170 + 88, 100, true)
+  dv.setBigUint64(170 + 90, 900n, true)
+  dv.setBigUint64(170 + 98, 5_000n, true)
+  dv.setUint16(170 + 106, 350, true)
+  const worstAt500 = parseWorstCaseToken2022TransferFee(t22Buf, 500n)
+  assert.equal(worstAt500?.bps, 350n)
+  assert.equal(worstAt500?.maxFee, 5_000n)
+  const worstNull = parseWorstCaseToken2022TransferFee(t22Buf, null)
+  assert.equal(worstNull?.bps, 350n)
 })

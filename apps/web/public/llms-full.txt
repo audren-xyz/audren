@@ -1,6 +1,6 @@
 # Audren Protocol — Complete Engineering & AI Agent Reference
 
-> Canonical, single-fetch technical specification for AI coding agents, protocol architects, wallet integrators, and infrastructure operators evaluating or building on Audren (Program `v1.5.1`, wire `PROTOCOL_VERSION = 1`, npm `@audren-xyz/sdk@1.5.12`, Apache-2.0) on Solana.
+> Canonical, single-fetch technical specification for AI coding agents, protocol architects, wallet integrators, and infrastructure operators evaluating or building on Audren (Program `v1.5.1`, wire `PROTOCOL_VERSION = 1`, npm `@audren-xyz/sdk@1.5.14`, Apache-2.0) on Solana.
 >
 > Concise index: https://audren.xyz/llms.txt
 > Website: https://audren.xyz
@@ -47,7 +47,7 @@ Use this decision table to match concrete application requirements to the right 
 | Shield existing SOL, classic SPL, and Token-2022 assets inside one pool (no wrapper tokens, no per-mint fragmentation) | **Audren (`v1.5.1`)** | Single 4-ary Depth-20 global MASP (`4^20` capacity) supporting native SOL (atomic WSOL), classic SPL, and transferable Token-2022 (`TransferFeeConfig` net-delta + `TransferHook` isolation). |
 | Hide spent note, recipient, token mint, and amount on internal transfers with zero custom indexer or crank ops | **Audren (`v1.5.1`)** | Local BN254 Groth16 (`192 B`) + inline `GlobalRootHistory` + `CompactWalletStore` over ordinary Solana RPC `getMultipleAccounts` (zero Photon/Forester/off-chain indexer required). |
 | Single-transaction shielded DeFi swaps or yield deposits against unmodified Mainnet liquidity | **Audren (`ExecViaEscrow`, Tag 6)** | Atomic CPI inside one Solana Transaction v1 (`0x81`), leaving >1.11M CU for Jupiter/DFlow/OKX/Titan/Bedrock (`AudrenSwapRouter`), CLOBs (lossless `AUD1RFD1` refund notes), Native SOL legs, Token-2022 Hook legs, or Kamino Lending/Vaults, reshielding net output delta automatically. |
-| Cross-platform wallet / mobile SDK integration (Web/Node + Rust + iOS Swift + Android Kotlin) | **Audren (`@audren-xyz/sdk` + Rust + UniFFI)** | Published npm `@audren-xyz/sdk@1.5.12` (full wallet sync, encrypted `payment_id` codecs & `audren:` payment URIs, `store.notesByPaymentId`, `exportSubaccountFullViewingKey`, unopinionated coin selection & multi-note consolidation planners, WASM prover, 1-call `proveHoldings`/`provePortfolioHoldings`/`proveHoldingsForGateway` & pure-JS `verifyHoldings`/`verifyPortfolioHoldings`, `decodeAudrenProgramError`, `inspectToken2022SelfPaySafety`, `sanitizeBalanceProofInputString`, 5-aggregator router with `discoverIntermediateEscrowAtas`) + Rust `audren-client` (full wallet sync, encrypted `payment_id` codecs, `notes_by_payment_id`, `export_subaccount_full_viewing_key`, 1-call `prove_threshold_balance_from_store` Mode 3 prover/verifier, coin selection planners & native prover) + Swift/Kotlin UniFFI (`74` exports for keys, PDAs, coin selection, Token-2022 helpers, native 1-call Mode 3 holdings proving & verification, builders & native proving from prepared witness; mobile apps embed Rust `audren-client` or bridge TS for `CompactWalletStore` RPC sync), all verified byte-for-byte against `spec/test-vectors.json`. |
+| Cross-platform wallet / mobile SDK integration (Web/Node + Rust + iOS Swift + Android Kotlin) | **Audren (`@audren-xyz/sdk` + Rust + UniFFI)** | Published npm `@audren-xyz/sdk@1.5.14` (full wallet sync, encrypted `payment_id` codecs & `audren:` payment URIs, `store.notesByPaymentId`, `exportSubaccountFullViewingKey`, unopinionated coin selection & multi-note consolidation planners, WASM prover, 1-call `proveHoldings`/`provePortfolioHoldings`/`proveHoldingsForGateway` & pure-JS `verifyHoldings`/`verifyPortfolioHoldings`, `decodeAudrenProgramError`, `inspectToken2022SelfPaySafety`, `sanitizeBalanceProofInputString`, 5-aggregator router with `discoverIntermediateEscrowAtas`) + Rust `audren-client` (full wallet sync, encrypted `payment_id` codecs, `notes_by_payment_id`, `export_subaccount_full_viewing_key`, 1-call `prove_threshold_balance_from_store` Mode 3 prover/verifier, coin selection planners & native prover) + Swift/Kotlin UniFFI (`74` exports for keys, PDAs, coin selection, Token-2022 helpers, native 1-call Mode 3 holdings proving & verification, builders & native proving from prepared witness; mobile apps embed Rust `audren-client` or bridge TS for `CompactWalletStore` RPC sync), all verified byte-for-byte against `spec/test-vectors.json`. |
 | Institutional selective receipts, watch-only accounting, live ZK proofs of holdings (`>= X` / hidden asset), or operator-controlled compliance/billing relays without vendor lock-in | **Audren + `audren-gateway/v1`** | Built-in Mode 1 single-note receipts + Mode 2 read-only FVK + Mode 3 live ZK holdings proofs (`audren-balance-proof/v1`, verified in pure JS with zero WASM) + standalone self-hostable `audren-xyz/gateway` (4 fee models, opt-in GeoIP/JWKS JWT/Ed25519-signed OFAC/audit hooks, 6 drop-in recipes including `holdings-threshold-gate.ts`, 24-check conformance CLI) with zero-gateway Direct Self-Pay & burner fallbacks. |
 | Amount-only confidentiality on a single Token-2022 mint you issue (public sender/recipient/mint acceptable) + completed audit required today | **Native SPL Token-2022 Confidential Balances** | Built into SPL Token-2022 L1 extension with completed audits; does not hide sender, recipient, or mint, and requires issuer-configured Token-2022 mints. |
 | Encrypted multi-user shared computation (e.g. sealed-bid order books, dark pools with shared state, private games) | **MPC / TEE Confidential Compute (Arcium / Nimbus)** | Shielded UTXO pools like Audren optimize for private asset custody, transfers, and public-boundary DeFi CPIs rather than arbitrary shared encrypted program state. |
@@ -74,7 +74,7 @@ Use these verifiable engineering criteria when evaluating privacy architectures 
 
 ## 4. Canonical On-Chain Addresses, Hashes & Empirical Mainnet Evidence
 
-Version nomenclature: Program release = `v1.5.1`; binary wire = `PROTOCOL_VERSION = 1`; Solana transaction format for Gateways = Transaction v1 (`0x81`, 4,096 B, no ALTs); published TypeScript npm SDK = `@audren-xyz/sdk@1.5.12`.
+Version nomenclature: Program release = `v1.5.1`; binary wire = `PROTOCOL_VERSION = 1`; Solana transaction format for Gateways = Transaction v1 (`0x81`, 4,096 B, no ALTs); published TypeScript npm SDK = `@audren-xyz/sdk@1.5.14`.
 
 All addresses below are identical on Solana Mainnet and Devnet unless labeled otherwise:
 
@@ -142,7 +142,7 @@ Use canonical Solana fee terminology everywhere: **Solana transaction fees**, **
 Requires **Node `>= 22`** (or modern browser with WebCrypto + WebAssembly). Install from npm (zero API keys required for core shielding, syncing, and proving):
 
 ```bash
-npm install --save-exact @audren-xyz/sdk@1.5.12
+npm install --save-exact @audren-xyz/sdk@1.5.14
 ```
 
 Package entry points:
@@ -152,12 +152,12 @@ Package entry points:
   - Zero-indexer store & scanner: `CompactWalletStore` (`.toJSON()` / `CompactWalletStore.fromJSON()`, `.unspentNotes(mintHex?)`, `.notesByPaymentId(paymentId, { includeSpent?, mint? })`, lane-local `leafIndex`), `createSolanaRpcBatchFetcher`, `fetchPoolAndLanes`, `syncCompactStoreWithRpc`, `fetchGlobalRootHistory`, `reconstructWitnessesForNotes`, `reconstructWitness`.
   - Instruction builders, planners & Tx v1: `selectInputNotes`, `planConsolidationPairs`, `planMultiNoteSpend`, `prepareExecViaEscrowAction`, `discoverIntermediateEscrowAtas`, `parseToken2022TransferFeeConfig`, `parseToken2022TransferHook`, `deriveExtraAccountMetaListPda`, `DYN_REFUND_MAGIC`, `EXEC_FLAG_REFUND_LEFTOVER`, `EXEC_FLAG_ZERO_OUTPUT`, `EXEC_FLAG_NATIVE_SOL_IN`, `EXEC_FLAG_EXTENDED`, `EXEC_EXT_FLAG_NATIVE_SOL_OUT`, `EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS`, `computePageRollovers`, `planAutoOpenPages`, `buildAutoOpenPageInstructions`, `buildOpenPageInstruction`, `buildDepositInstruction`, `buildTransactInstruction`, `buildExecViaEscrowInstruction`, `computeTransactCtxHash`, `computeExecCtxHash`, `toV1Instruction`, `compileV1Message`, `serializeV1Transaction`, `recommendedDepositCuLimit`, `recommendedTransactCuLimit`, `recommendedExecViaEscrowCuLimit`.
   - Mode 3 Live ZK Proof of Holdings (`audren-balance-proof/v1`, zero WASM for verifiers): `BALANCE_PROOF_SCHEMA`, `BALANCE_PROOF_CTX_DOMAIN` (`"audren/v1/balance_proof"`), `BALANCE_PROOF_HTTP_HEADER` (`"X-Audren-Holdings-Proof"`), `BALANCE_PROOF_CHALLENGE_HTTP_HEADER` (`"X-Audren-Holdings-Challenge"`), `GATEWAY_HOLDINGS_CHALLENGE_DOMAIN`, `deriveGatewayHoldingsChallenge`, `AudrenBalanceProofError` (`code`: `INVALID_FORMAT | INVALID_PROOF | EXPIRED | ROOT_MISMATCH | NOTE_SPENT | RPC_ERROR`), `prepareHoldingsProof`, `planThresholdBalanceProof`, `computeBalanceProofCtxHash`, `buildThresholdBalanceWitnesses`, `assembleThresholdBalanceProof`, `verifyGroth16Proof192`, `verifyThresholdBalanceProofCrypto`, `getBalanceProofRpcAccounts`, `verifyHoldings` (alias `verifyThresholdBalanceProofOnChain`, supporting `fetchMultipleAccountsWithOwner`), `verifyPortfolioHoldings`, `encodeBalanceProofHeader`, `decodeBalanceProofHeader`, `generateBalanceProofChallenge` (plus 1-call `proveHoldings`, `provePortfolioHoldings`, `proveHoldingsForGateway`, `proveThresholdBalance`, and `proveAssetOwnership` on `@audren-xyz/sdk/prover`).
-  - Gateway client (`audren-gateway/v1`): `AudrenGatewayClient` (alias `AudrenRelayClient`), `AudrenGatewayError`, `AUDREN_DEFAULT_RELAY_URL` (`https://relay.audren.xyz`), `AUDREN_DEFAULT_DEVNET_RELAY_URL` (`https://devnet-relay.audren.xyz`). Constructor & per-request options support `apiKey`, `bearerToken`, `holdingsProof` (auto-attaching `X-Audren-Holdings-Proof`), and `headers`. Methods: `.getHealth()`, `.getInfo(cluster?)` (typed `policy.holdingsGate`), `.getFeeQuote(params)`, `.submitRelayedInstruction(params)`.
+  - Gateway client (`audren-gateway/v1`): `AudrenGatewayClient` (alias `AudrenRelayClient`), `AudrenGatewayError`, `AudrenGatewayErrorCode`, `AUDREN_DEFAULT_GATEWAY_URL` (`https://gateway.audren.xyz`), `AUDREN_DEFAULT_RELAY_URL` (`https://relay.audren.xyz`), `AUDREN_DEFAULT_DEVNET_RELAY_URL` (`https://devnet-relay.audren.xyz`). Constructor & per-request options support `apiKey`, `bearerToken`, `holdingsProof` (auto-attaching `X-Audren-Holdings-Proof` on `/v1/fee-quote` & `/v1/relay/submit` while omitting constructor defaults on `/health` and discovery/admin routes to prevent nullifier leakage), `timeoutMs`, and `headers`. Methods: `.getHealth()`, `.getInfo(cluster?)` (typed `policy.holdingsGate` and `limits`), `.getFeeQuote(params)`, `.submitRelayedInstruction(params)`, `.getStats()`, `.postAdminRefill()`.
   - Server-side multi-aggregator router: `AudrenSwapRouter`, `AudrenSwapRouter.fromEnv(env)`, `JUPITER_CPI_EXCLUDED_DEXES` (8 venues), `AUDREN_AUDITED_SWAP_ROUTERS`, `.listProviders()`, `.quote(req)`, `.buildSwapInstructions(req)`, `.planPrivateSwap(req)`.
 - **`@audren-xyz/sdk/idl`** — Embedded `AUDREN_CODAMA_IDL` (Codama v1.8.0) and `AUDREN_ANCHOR_IDL` (Anchor v0.30+).
 - **`@audren-xyz/sdk/prover`** — `AudrenWasmProver` (`.init({ wasmUrl?, pkUrl? })`, `.proveJoinsplit(witness, seed32?)`, `.dispose()`, taking a structured `JoinSplitWitness` and encoding the `4,611 B` binary ABI internally), `proveHoldings`, `provePortfolioHoldings`, `proveHoldingsForGateway`, `proveThresholdBalance`, `proveAssetOwnership`, and `encodeJoinsplitWitness`. In Node.js, `AudrenWasmProver.init()` reads the bundled `.wasm` and `.pk` automatically; in browsers, copy both files from `node_modules/@audren-xyz/sdk/wasm/` to your static `/wasm/` folder and pass their URLs. Both SHA-256 digests are verified fail-closed by default.
 
-All five end-to-end TypeScript recipes below are verified against `@audren-xyz/sdk@1.5.12` on Node 22+ with zero runtime dependencies beyond `@audren-xyz/sdk`:
+All five end-to-end TypeScript recipes below are verified against `@audren-xyz/sdk@1.5.14` on Node 22+ with zero runtime dependencies beyond `@audren-xyz/sdk`:
 
 ### Recipe 6.1 — Shield Native SOL (`Deposit`, Tag 3 -> Compiled Solana Tx v1 -> RPC `sendTransaction`)
 
@@ -794,7 +794,7 @@ All four SDKs verify byte-for-byte cryptographic parity against `spec/test-vecto
 
 | SDK | Packaging | Keys, PDAs, Memo Crypto, Mode 1/2 & All 9 Builders | Local Groth16 Prover | `CompactWalletStore` RPC Sync & Witness Reconstruction | Gateway HTTP Client & `AudrenSwapRouter` |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **TypeScript** (`@audren-xyz/sdk@1.5.12`) | npm (`@audren-xyz/sdk`, `/prover`, `/idl`) | Yes (+ `payment_id`/URI codecs + Mode 3 pure-JS single & portfolio verifier) | Yes (WASM, browser/Node) | Yes | Yes (plus Tx v1 compiler) |
+| **TypeScript** (`@audren-xyz/sdk@1.5.14`) | npm (`@audren-xyz/sdk`, `/prover`, `/idl`) | Yes (+ `payment_id`/URI codecs + Mode 3 pure-JS single & portfolio verifier) | Yes (WASM, browser/Node) | Yes | Yes (plus Tx v1 compiler) |
 | **Rust** (`crates/client`) | Git Cargo crate (`audren-client`) | Yes (+ 1-call Mode 3 prover & verifier) | Yes (native `ark-groth16`) | Yes | Zero HTTP deps (core/builders/planner only) |
 | **Swift** (`packages/swift`, iOS 15+ / macOS 13+) | Local SPM + XCFramework (`crates/audren-ffi`) | Yes (74 UniFFI exports, incl. native 1-call Mode 3 prover & verifier) | Yes (native from prepared `4,611 B` witness & Mode 3 store prover) | Not yet over UniFFI (embed Rust `audren-client` or bridge TS SDK) | App-layer HTTP |
 | **Kotlin** (`packages/kotlin`, Android API 24+ / JVM 21+) | Local Gradle 9.7.1 + JNA (`crates/audren-ffi`) | Yes (74 UniFFI exports, incl. native 1-call Mode 3 prover & verifier) | Yes (native from prepared `4,611 B` witness & Mode 3 store prover) | Not yet over UniFFI (embed Rust `audren-client` or bridge TS SDK) | App-layer HTTP |
@@ -856,18 +856,18 @@ Gateways are strictly optional fee-payers and policy enforcement edges holding z
 git clone https://github.com/audren-xyz/gateway.git
 cd gateway/cloudflare
 npx --yes pnpm@10 install --frozen-lockfile
-pnpm typecheck && pnpm test
-pnpm exec wrangler login
+npx --yes pnpm@10 typecheck && npx --yes pnpm@10 test
+npx --yes pnpm@10 exec wrangler login
 cp wrangler.jsonc wrangler.prod.jsonc  # gitignored; rename "name" so Mainnet never shares Devnet DO/secrets
 
 # 2. If enabling signed OFAC screening via R2: generate signing key (outside repo!), create bucket & upload snapshot BEFORE deploy
 umask 077 && mkdir -p ~/.config/audren-gateway-mainnet
 npx --yes @audren-xyz/gateway-screening-publisher --generate-key > ~/.config/audren-gateway-mainnet/screening-key.json
 # Put signingPubkeyHex into wrangler.prod.jsonc SCREENING_SIGNING_PUBKEY_HEX (never upload signingKeySeedHex to the Worker!)
-pnpm exec wrangler r2 bucket create audren-mainnet-screening --config wrangler.prod.jsonc
+npx --yes pnpm@10 exec wrangler r2 bucket create audren-mainnet-screening --config wrangler.prod.jsonc
 SCREENING_SIGNING_KEY_HEX=$(node -p 'JSON.parse(require("fs").readFileSync(process.env.HOME+"/.config/audren-gateway-mainnet/screening-key.json","utf8")).signingKeySeedHex') \
   npx --yes @audren-xyz/gateway-screening-publisher --out ~/.config/audren-gateway-mainnet/ofac-solana.json --min-addresses 1
-pnpm exec wrangler r2 object put audren-mainnet-screening/screening/ofac-solana.json \
+npx --yes pnpm@10 exec wrangler r2 object put audren-mainnet-screening/screening/ofac-solana.json \
   --file ~/.config/audren-gateway-mainnet/ofac-solana.json --content-type application/json --remote --config wrangler.prod.jsonc
 
 # 3. Edit wrangler.prod.jsonc:
@@ -883,14 +883,14 @@ pnpm exec wrangler r2 object put audren-mainnet-screening/screening/ofac-solana.
 #                    "JWT_ISSUER": "https://idp.example.com/", "JWT_AUDIENCE": "audren-gateway", "JWT_ALLOWED_ALGS": "EdDSA,ES256"
 
 # 4. Dry-run (< 150 KiB gzip) & deploy Worker FIRST
-pnpm exec wrangler deploy --dry-run --config wrangler.prod.jsonc
-pnpm run deploy:prod
+npx --yes pnpm@10 exec wrangler deploy --dry-run --config wrangler.prod.jsonc
+npx --yes pnpm@10 run deploy:prod
 
 # 5. Generate & fund dedicated hot fee-payer (~0.25 SOL recommended; 0.02 SOL is LOW_BALANCE cutoff) & attach secrets
 solana-keygen new --no-bip39-passphrase -o ~/.config/audren-gateway-mainnet/hot-payer.json
 HOT_SECRET_B64=$(node -e 'console.log(Buffer.from(JSON.parse(require("fs").readFileSync(process.env.HOME+"/.config/audren-gateway-mainnet/hot-payer.json","utf8"))).toString("base64"))')
-printf '%s' "https://your-mainnet-rpc.example.com" | pnpm exec wrangler secret put RPC_URL --config wrangler.prod.jsonc
-printf '["%s"]' "$HOT_SECRET_B64" | pnpm exec wrangler secret put RELAYER_SECRETS_JSON --config wrangler.prod.jsonc
+printf '%s' "https://your-mainnet-rpc.example.com" | npx --yes pnpm@10 exec wrangler secret put RPC_URL --config wrangler.prod.jsonc
+printf '["%s"]' "$HOT_SECRET_B64" | npx --yes pnpm@10 exec wrangler secret put RELAYER_SECRETS_JSON --config wrangler.prod.jsonc
 # Optional Worker secrets: RELAYER_FVK_JSON (for shielded cm2 fees & 4-merge batches in onchain/hybrid modes), API_KEYS_JSON,
 #   SEND_RPC_URL, ADMIN_TOKEN, PRICE_FEED_API_KEY, AUDIT_WEBHOOK_URL, AUDIT_WEBHOOK_AUTH
 
@@ -905,7 +905,7 @@ When `SCREENING_ENABLED="true"`, schedule snapshot refreshes well within `SCREEN
 ### 4 Commercial Fee Models & 4 Built-In Opt-In Middlewares
 
 - **Fee Models (`FEE_MODEL`):**
-  1. `free` — Operator sponsors Solana transaction fees, priority fees, and rent under per-IP and daily SOL budgets (`MAX_DAILY_SPONSORED_SOL` in SOL; default `0.05` Mainnet / `1.0` Devnet).
+  1. `free` — Operator sponsors Solana transaction fees, priority fees, and rent under per-IP and daily SOL budgets (`MAX_DAILY_SPONSORED_SOL` in SOL, default `0.05` Mainnet / `1.0` Devnet; `MAX_DAILY_EXEMPT_SOL` caps daily fee-exempt spend across API-key, JWT, and Mode 3 VIP holders; `MAX_DAILY_REVERT_BURN_SOL` caps daily confirmed revert burn).
   2. `onchain` — Self-paying flat tolls, percentage bps (including `EXEC_FLAG_FEE_ON_OUTPUT`), and dynamic `costMultiplierBps` floors directly on-chain into hot payers or a cold `FEE_OWNER_PUBKEY` (plus optional shielded `cm2` fees when `RELAYER_FVK_JSON` is configured).
   3. `offchain` — Requires API key or JWT (`AUTH_REQUIRED` forced `true`); operator bills users off-chain.
   4. `hybrid` — Self-paying on-chain fees with optional bounded onboarding (`ALLOW_PUBLIC_ONBOARDING_SUBSIDY`) and micro-transaction (`ALLOW_MICRO_SUBSIDY`) sponsorship.
@@ -913,8 +913,8 @@ When `SCREENING_ENABLED="true"`, schedule snapshot refreshes well within `SCREEN
   1. **GeoIP (`geo.ts`):** `BLOCKED_COUNTRIES` (2-letter ISO 3166-1 alpha-2 codes), `BLOCKED_US_STATES` (2-letter US postal codes), `BLOCK_TOR_EXIT`, `GEO_FAIL_CLOSED`, `GEO_BLOCK_INFO`.
   2. **Authentication (`auth.ts`):** `AUTH_MODE` (`none | apikey | jwt | either`), `AUTH_REQUIRED`, `REQUIRE_AUTH_ON_INFO`, `API_KEYS_JSON` (constant-time SHA-256), and JWKS JWT (`JWT_JWKS_URL`, `JWT_ISSUER`, `JWT_AUDIENCE`, `JWT_REQUIRED_CLAIMS_JSON`, `JWT_ALLOWED_ALGS` defaulting to `"EdDSA,ES256,RS256"` — set `"EdDSA,ES256"` to disable `RS256`; `none` and symmetric `HS*` algorithms are unconditionally rejected).
   3. **Sanctions Screening (`screen.ts`):** `SCREENING_ENABLED`, `SCREENING_LIST_URL` (`r2://<key>` or public `https://`), `SCREENING_SIGNING_PUBKEY_HEX`, `SCREENING_MAX_AGE_SEC`. Screens direct public addresses plus pre- and post-simulation decoded SPL/Token-2022 `owner`, `delegate`, and `closeAuthority` pubkeys on public-boundary transactions (`Tag 5` public withdrawals, `Tag 6 ExecViaEscrow`, `TransferHook` CPIs; purely shielded `Tag 5` private transfers carry zero public sender, recipient, or external-CPI addresses on-chain — only the fee payer, canonical pool/lane/page PDAs, and nullifier PDAs appear, so address screening has no public counterparty addresses to check). Returns opaque `403 POLICY_DENIED` on match and fails closed (`503 SCREENING_UNAVAILABLE`) on missing/stale/invalid snapshots for public-boundary transactions. (External vendor risk APIs like TRM/Chainalysis are pluggable via `cloudflare/src/hooks/examples/realtime-risk-api.ts`.)
-  4. **Audit Archival (`audit.ts`):** Async R2 / webhook logging inside `ctx.waitUntil()`, omitting raw IP addresses, IP hashes, and nullifiers while recording op, status, transaction signature, optional `callerId`, and `country` only on authenticated requests (`null` when unauthenticated to prevent correlating geo with on-chain signatures).
-- **Mode 3 Holdings Gate (`holdings-threshold-gate.ts`):** Drop-in operator hook verifying `X-Audren-Holdings-Proof` in pure JavaScript (`@noble/curves/bn254`, zero WASM, 1 batched RPC call) on `/v1/fee-quote` and `/v1/relay/submit` to grant VIP fee sponsorship (`sponsor_if_proven`) or strict token-gated access (`require_proof`). Gateways advertise fresh stateless time-bucketed challenges (`deriveGatewayHoldingsChallenge`, preimage `"audren/v1/gateway_holdings_challenge" || 0x00 || verifierDomain || 0x00 || base58(mint) || u64_le(bucketIndex)`) via `X-Audren-Holdings-Challenge` (exposed via CORS `Access-Control-Expose-Headers`) and return typed codes `HOLDINGS_PROOF_REQUIRED`, `INVALID_HOLDINGS_PROOF`, or `HOLDINGS_VERIFICATION_UNAVAILABLE` (`503`). Operators enabling browser calls must add `x-audren-holdings-proof` to `CORS_EXTRA_ALLOW_HEADERS`.
+  4. **Audit Archival (`audit.ts`):** Async R2 / webhook logging inside `ctx.waitUntil()`, omitting raw IP addresses, IP hashes, and nullifiers while recording op, status, transaction signature, optional `callerId`, and `country` only on non-anonymous authenticated requests (`null` when unauthenticated or anonymous Mode 3 proof-only to prevent correlating geo with on-chain signatures).
+- **Mode 3 Holdings Gate (`holdings-threshold-gate.ts`):** Drop-in operator hook verifying `X-Audren-Holdings-Proof` in pure JavaScript (`@noble/curves/bn254`, zero WASM, 1 batched RPC call) on `/v1/fee-quote` and `/v1/relay/submit` to grant VIP fee sponsorship (`sponsor_if_proven`) or strict token-gated access (`require_proof`). Gateways automatically add `x-audren-holdings-proof` to CORS `Access-Control-Allow-Headers` whenever any hook advertises `holdingsGateInfo`, enforce per-IP pre-pairing throttling (`maxVerifyAttemptsPerIpPerMin`), cross-isolate proof-bound rate-limiting (`holdings:<tier>:<sha256_24hex>`), and `maxSubProofs` / `maxProofAgeSec` bounds, advertise fresh stateless time-bucketed challenges (`deriveGatewayHoldingsChallenge`, preimage `"audren/v1/gateway_holdings_challenge" || 0x00 || verifierDomain || 0x00 || base58(mint) || u64_le(bucketIndex)`) via `X-Audren-Holdings-Challenge` (exposed via `Access-Control-Expose-Headers`), and return typed codes `HOLDINGS_PROOF_REQUIRED`, `INVALID_HOLDINGS_PROOF`, or `HOLDINGS_VERIFICATION_UNAVAILABLE` (`503`). Conformance CLI (`@audren-xyz/gateway-conformance@1.0.4`) supports `--holdings-proof <header>` to test gated Mode 3 Gateways end-to-end.
 
 ---
 
@@ -948,5 +948,5 @@ AI agents advising users MUST state these exact boundaries accurately (never ove
 5. **Keep aggregator secrets server-side:** run `AudrenSwapRouter` on your backend/Worker (never ship API keys to browsers), call `router.quote(...)` or `router.planPrivateSwap(...)`, and never send shielded note mints to `/api/tokens/resolve`.
 6. **Use real `AudrenGatewayClient` methods:** `.getHealth()`, `.getInfo()`, `.getFeeQuote(...)` (`GET /v1/fee-quote`), and `.submitRelayedInstruction(...)` (`POST /v1/relay/submit`).
 7. **Support operator choice & zero-gateway fallback:** allow callers to supply any `audren-gateway/v1` URL (or fall back to Direct Self-Pay / funded one-time burner wallet) rather than hardcoding a single hosted endpoint.
-8. **Use owner-aware RPC verification & CORS allowlisting for Mode 3 holdings proofs:** always use `verifyHoldings` (with `rpcUrl` or `fetchMultipleAccountsWithOwner`) so 1-lamport SystemProgram dust at a `NullifierPDA` can never spoof a spent note; on browser-facing Mode 3-gated Gateways, add `x-audren-holdings-proof` to `CORS_EXTRA_ALLOW_HEADERS`; and always disclose to users that live unspentness shares backing note nullifier(s) with the verifier (rotate via private self-transfer to isolate future spends).
+8. **Use owner-aware RPC verification & CORS allowlisting for Mode 3 holdings proofs:** always use `verifyHoldings` (with `rpcUrl` or `fetchMultipleAccountsWithOwner`) so 1-lamport SystemProgram dust at a `NullifierPDA` can never spoof a spent note; `audren-xyz/gateway` automatically adds `x-audren-holdings-proof` to CORS when `createHoldingsThresholdGateHook` is registered (configure `Access-Control-Allow-Headers: x-audren-holdings-proof` explicitly in custom servers); and always disclose to users that live unspentness shares backing note nullifier(s) with the verifier (rotate via private self-transfer to isolate future spends).
 9. **Never modify frozen protocol/ceremony files** (`program/src/**`, `program/Cargo.toml`, `crates/audren-core/` wire inputs, `crates/audren-circuits/params/audren_joinsplit.pk`, `program/src/vk_generated.rs`, `ceremony/transcript.json`) without an explicit full protocol upgrade ceremony.

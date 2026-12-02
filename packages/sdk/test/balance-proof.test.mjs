@@ -694,7 +694,7 @@ test('Mode 3 end-to-end WASM proveAssetOwnership (>= 1) & 4-note >= 20 SOL bundl
       },
     });
     await assert.rejects(
-      () => gwNorm.getHealth(),
+      () => gwNorm.getFeeQuote({ op: 'transfer' }),
       (err) =>
         err instanceof AudrenRelayError &&
         err.code === 'NETWORK_ERROR' &&

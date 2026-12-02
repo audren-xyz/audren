@@ -21,6 +21,7 @@ import { frToBeBytes } from './poseidon.js';
 import { emptyMerklePath4Ary } from './store.js';
 import {
   AudrenBalanceProofError,
+  MAX_VERIFIER_DOMAIN_BYTES,
   assembleThresholdBalanceProof,
   buildThresholdBalanceWitnesses,
   deriveGatewayHoldingsChallenge,
@@ -40,6 +41,7 @@ import { base58Encode, toPubkeyBytes } from './pda.js';
 import {
   isGatewayVerifierDomainAllowed,
   type HoldingsGatePolicyInfo,
+  type RelayCluster,
   type RelayInfoResponse,
 } from './relayer.js';
 export { isGatewayVerifierDomainAllowed };
@@ -934,6 +936,8 @@ export interface ProveHoldingsForGatewayOptions
   > {
   /** Pre-fetched `/v1/info` response, or pass a gateway client implementing `getInfo()`. */
   gatewayInfo?: RelayInfoResponse;
+  /** Optional cluster forwarded to `gateway.getInfo(cluster)` when querying a multi-cluster relayer. */
+  cluster?: RelayCluster;
   /** Optional explicit Gateway base URL (auto-detected from `AudrenGatewayClient.baseUrl` when passed). */
   gatewayUrl?: string;
   /** Optional pinned verifier domain; rejects `/v1/info` if `policy.holdingsGate.verifierDomain` differs. */
@@ -961,7 +965,7 @@ export interface ProveHoldingsForGatewayResult extends ProveHoldingsResult {
  */
 export async function proveHoldingsForGateway(
   prover: ThresholdBalanceProverLike,
-  gateway: { getInfo(): Promise<RelayInfoResponse>; baseUrl?: string } | RelayInfoResponse,
+  gateway: { getInfo(cluster?: RelayCluster): Promise<RelayInfoResponse>; baseUrl?: string } | RelayInfoResponse,
   options: ProveHoldingsForGatewayOptions,
 ): Promise<ProveHoldingsForGatewayResult> {
   if (!options || typeof options !== 'object') {
@@ -976,7 +980,9 @@ export async function proveHoldingsForGateway(
   const info: RelayInfoResponse =
     options.gatewayInfo ??
     (typeof (gateway as { getInfo?: unknown }).getInfo === 'function'
-      ? await (gateway as { getInfo(): Promise<RelayInfoResponse> }).getInfo()
+      ? await (gateway as { getInfo(cluster?: RelayCluster): Promise<RelayInfoResponse> }).getInfo(
+          options.cluster,
+        )
       : (gateway as RelayInfoResponse));
 
   const gate = info?.policy?.holdingsGate;
@@ -993,7 +999,7 @@ export async function proveHoldingsForGateway(
     );
   }
   const verifierDomain = gate.verifierDomain.trim();
-  if (!verifierDomain || verifierDomain.length > 253) {
+  if (!verifierDomain || verifierDomain.length > MAX_VERIFIER_DOMAIN_BYTES) {
     throw new AudrenBalanceProofError(
       'INVALID_FORMAT',
       'Gateway policy.holdingsGate.verifierDomain is empty or too long',

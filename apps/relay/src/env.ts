@@ -54,6 +54,7 @@ export interface Env {
   DEFAULT_AGGREGATOR?: string
   ENABLED_AGGREGATORS?: string
   ALLOWED_PRE_IX_PROGRAMS?: string
+  ALLOWED_PRE_IX_RULES_JSON?: string
   AUDITED_SWAP_ROUTER_PROGRAMS?: string
   SELF_PAY_FEE_MINTS?: string
   BASE_SWAP_FEE_BPS?: string
@@ -74,11 +75,22 @@ export interface Env {
   CORS_ORIGINS?: string
 }
 
+export interface PreIxRule {
+  programId: string
+  discriminatorPrefixHex: string
+  discriminatorBytes: Uint8Array
+  maxDataLen: number
+}
+
 export interface RelayPolicyConfig {
   defaultAggregator: AggregatorId
   enabledAggregators: Set<AggregatorId>
   /** Strictly allowlisted zero-signer crank programs permitted in `preInstructions` before Tag 6. */
   allowedPreIxPrograms: Set<string>
+  /** Optional stricter per-instruction discriminator + max-length rules for `preInstructions` (`null` = unset; `[]` = deny all). */
+  allowedPreIxRules: PreIxRule[] | null
+  /** Non-empty when security-critical operator config failed validation (causes fail-closed 503 POLICY_ERROR). */
+  configErrors: string[]
   /**
    * Audited Solana DEX aggregator router programs governing BOTH automated treasury refill swaps
    * AND `/v1/relay/submit` `ExecViaEscrow` untrusted-CPI classification (unlisted routers are
@@ -182,6 +194,16 @@ export const TRUSTED_FREEZE_AUTHORITY_MINTS: ReadonlySet<string> = new Set([
   'HzwqbKZw8HxMN6bF2yFZNrht3c2iXXzpKcFu7uBEDKtr', // EURC
 ])
 
+/** Cluster-aware trusted FreezeAuthority mints including Circle Devnet USDC. */
+export const DEVNET_TRUSTED_FREEZE_AUTHORITY_MINTS: ReadonlySet<string> = new Set([
+  ...TRUSTED_FREEZE_AUTHORITY_MINTS,
+  '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU', // Circle Devnet USDC
+])
+
+export function getTrustedFreezeAuthorityMints(cluster: Cluster): ReadonlySet<string> {
+  return cluster === 'devnet' ? DEVNET_TRUSTED_FREEZE_AUTHORITY_MINTS : TRUSTED_FREEZE_AUTHORITY_MINTS
+}
+
 function parseNum(raw: string | undefined, fallback: number, min: number, max: number): number {
   if (raw === undefined || raw.trim() === '') return fallback
   const n = Number(raw)
@@ -194,7 +216,71 @@ function parseSolToLamports(raw: string | undefined, fallbackSol: number): bigin
   return BigInt(Math.round(sol * 1_000_000_000))
 }
 
+function parsePreIxRules(
+  raw: string | undefined,
+  configErrors: string[],
+): PreIxRule[] | null {
+  if (raw === undefined || raw.trim() === '') return null
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    configErrors.push('Malformed ALLOWED_PRE_IX_RULES_JSON')
+    return []
+  }
+  if (!Array.isArray(parsed)) {
+    configErrors.push('ALLOWED_PRE_IX_RULES_JSON must be a JSON array')
+    return []
+  }
+  const rules: PreIxRule[] = []
+  for (let i = 0; i < parsed.length; i++) {
+    const item = parsed[i]
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      configErrors.push(`ALLOWED_PRE_IX_RULES_JSON[${i}] must be a JSON object`)
+      continue
+    }
+    const obj = item as Record<string, unknown>
+    const programId = typeof obj.programId === 'string' ? obj.programId.trim() : ''
+    const discHex =
+      typeof obj.discriminatorPrefixHex === 'string'
+        ? obj.discriminatorPrefixHex.trim().replace(/^0x/i, '').toLowerCase()
+        : ''
+    const rawMaxLen = obj.maxDataLen
+    const maxDataLen =
+      typeof rawMaxLen === 'number' && Number.isInteger(rawMaxLen) && rawMaxLen >= 1 && rawMaxLen <= 512
+        ? rawMaxLen
+        : 0
+    if (
+      !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(programId) ||
+      !/^[0-9a-f]+$/.test(discHex) ||
+      discHex.length % 2 !== 0 ||
+      maxDataLen <= 0
+    ) {
+      configErrors.push(
+        `ALLOWED_PRE_IX_RULES_JSON[${i}] has invalid programId, discriminatorPrefixHex, or maxDataLen`,
+      )
+      continue
+    }
+    const discBytes = new Uint8Array(discHex.length / 2)
+    for (let j = 0; j < discBytes.length; j++) {
+      discBytes[j] = Number.parseInt(discHex.slice(j * 2, j * 2 + 2), 16)
+    }
+    if (discBytes.length === 0 || discBytes.length > maxDataLen) {
+      configErrors.push(`ALLOWED_PRE_IX_RULES_JSON[${i}] discriminator exceeds maxDataLen`)
+      continue
+    }
+    rules.push({
+      programId,
+      discriminatorPrefixHex: discHex,
+      discriminatorBytes: discBytes,
+      maxDataLen,
+    })
+  }
+  return rules
+}
+
 export function loadPolicyConfig(env: Env): RelayPolicyConfig {
+  const configErrors: string[] = []
   const rawDefault = (env.DEFAULT_AGGREGATOR ?? 'jupiter').trim().toLowerCase() as AggregatorId
   const defaultAggregator: AggregatorId = VALID_AGGREGATORS.includes(rawDefault)
     ? rawDefault
@@ -254,6 +340,8 @@ export function loadPolicyConfig(env: Env): RelayPolicyConfig {
     defaultAggregator,
     enabledAggregators: new Set(rawEnabled.length > 0 ? rawEnabled : ['jupiter']),
     allowedPreIxPrograms: new Set(rawPreIx),
+    allowedPreIxRules: parsePreIxRules(env.ALLOWED_PRE_IX_RULES_JSON, configErrors),
+    configErrors,
     auditedSwapRouterPrograms: new Set(rawAuditedRouters),
     selfPayFeeMints: new Set(rawSelfPayMints),
     baseSwapFeeBps: Math.trunc(parseNum(env.BASE_SWAP_FEE_BPS, 25, 0, 1000)),

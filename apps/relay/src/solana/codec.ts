@@ -1,7 +1,11 @@
-import { buildCreateAtaIdempotentInstruction } from '@audren-xyz/sdk'
+import {
+  buildCreateAtaIdempotentInstruction,
+  compileV1Message,
+  serializeV1Transaction,
+} from '@audren-xyz/sdk'
 import { ed25519 } from '@noble/curves/ed25519.js'
 import { sha256 } from '@noble/hashes/sha2.js'
-import type { SolanaAccountMeta, SolanaInstruction } from '../types'
+import type { SolanaInstruction } from '../types'
 
 // ============================================================================
 // Byte, Base58, Base64, Integer & Hex Helpers
@@ -278,11 +282,6 @@ export const SOLANA_TX_V1_MAX_SIZE = 4096
 export const SOLANA_TX_V1_MAX_ACCOUNTS = 64
 export const SOLANA_TX_V1_DEFAULT_LOADED_ACCOUNTS_DATA_SIZE = 64 * 1024 * 1024
 
-const CONFIG_MASK_PRIORITY_FEE = 0b11
-const CONFIG_MASK_COMPUTE_UNIT_LIMIT = 0b100
-const CONFIG_MASK_LOADED_ACCOUNTS_DATA_SIZE = 0b1000
-const CONFIG_MASK_HEAP_SIZE = 0b10000
-
 export interface SolanaV1TxConfig {
   computeUnitLimit: number
   loadedAccountsDataSizeLimit?: number
@@ -312,100 +311,58 @@ export function buildAndSignV1Transaction(
   if (instructions.length === 0 || instructions.length > 64) {
     throw new Error(`V1 transaction instruction count out of range: ${instructions.length}`)
   }
-
-  const map = new Map<string, SolanaAccountMeta>()
-  const addMeta = (m: SolanaAccountMeta) => {
-    const k = toHex(m.pubkey)
-    const prev = map.get(k)
-    if (!prev) {
-      map.set(k, { ...m })
-    } else {
-      prev.isSigner = prev.isSigner || m.isSigner
-      prev.isWritable = prev.isWritable || m.isWritable
-    }
+  if (
+    !Number.isInteger(config.computeUnitLimit) ||
+    config.computeUnitLimit < 1 ||
+    config.computeUnitLimit > 1_400_000
+  ) {
+    throw new Error(`Invalid V1 computeUnitLimit: ${String(config.computeUnitLimit)}`)
   }
-
-  addMeta({ pubkey: feePayerPubkey, isSigner: true, isWritable: true })
-  for (const ix of instructions) {
-    for (const acc of ix.accounts) addMeta(acc)
-    addMeta({ pubkey: ix.programId, isSigner: false, isWritable: false })
+  if (
+    config.priorityFeeLamports !== undefined &&
+    (config.priorityFeeLamports < 0n || config.priorityFeeLamports > 0xffff_ffff_ffff_ffffn)
+  ) {
+    throw new Error(`Invalid V1 priorityFeeLamports: ${config.priorityFeeLamports.toString()}`)
   }
-
-  const feeHex = toHex(feePayerPubkey)
-  const metas = Array.from(map.values()).sort((a, b) => {
-    const aIsFee = toHex(a.pubkey) === feeHex ? 0 : 1
-    const bIsFee = toHex(b.pubkey) === feeHex ? 0 : 1
-    if (aIsFee !== bIsFee) return aIsFee - bIsFee
-    const rank = (m: SolanaAccountMeta) => (m.isSigner ? 0 : 2) + (m.isWritable ? 0 : 1)
-    const diff = rank(a) - rank(b)
-    if (diff !== 0) return diff
-    return toHex(a.pubkey).localeCompare(toHex(b.pubkey))
-  })
-
-  if (metas.length > SOLANA_TX_V1_MAX_ACCOUNTS) {
-    throw new Error(
-      `V1 transaction address count ${metas.length} exceeds ${SOLANA_TX_V1_MAX_ACCOUNTS} (use direct routes)`,
-    )
-  }
-
-  const numRequiredSignatures = metas.filter((m) => m.isSigner).length
-  const numReadonlySigned = metas.filter((m) => m.isSigner && !m.isWritable).length
-  const numReadonlyUnsigned = metas.filter((m) => !m.isSigner && !m.isWritable).length
-  if (numRequiredSignatures !== 1) {
-    throw new Error(`Expected exactly 1 signer (relayer), got ${numRequiredSignatures}`)
-  }
-
-  const indexByHex = new Map<string, number>()
-  metas.forEach((m, idx) => indexByHex.set(toHex(m.pubkey), idx))
-
-  let configMask = 0
-  const configChunks: Uint8Array[] = []
-  if (config.priorityFeeLamports !== undefined) {
-    configMask |= CONFIG_MASK_PRIORITY_FEE
-    configChunks.push(u64le(config.priorityFeeLamports))
-  }
-  configMask |= CONFIG_MASK_COMPUTE_UNIT_LIMIT
-  configChunks.push(u32le(config.computeUnitLimit))
-
   const loadedLimit =
     config.loadedAccountsDataSizeLimit ?? SOLANA_TX_V1_DEFAULT_LOADED_ACCOUNTS_DATA_SIZE
-  configMask |= CONFIG_MASK_LOADED_ACCOUNTS_DATA_SIZE
-  configChunks.push(u32le(loadedLimit))
-
-  if (config.heapSize !== undefined) {
-    if (config.heapSize % 1024 !== 0 || config.heapSize < 32 * 1024 || config.heapSize > 256 * 1024) {
-      throw new Error(`Invalid V1 heapSize: ${config.heapSize}`)
-    }
-    configMask |= CONFIG_MASK_HEAP_SIZE
-    configChunks.push(u32le(config.heapSize))
+  if (!Number.isInteger(loadedLimit) || loadedLimit < 0 || loadedLimit > 0xffff_ffff) {
+    throw new Error(`Invalid V1 loadedAccountsDataSizeLimit: ${String(loadedLimit)}`)
+  }
+  if (
+    config.heapSize !== undefined &&
+    (!Number.isInteger(config.heapSize) ||
+      config.heapSize % 1024 !== 0 ||
+      config.heapSize < 32 * 1024 ||
+      config.heapSize > 256 * 1024)
+  ) {
+    throw new Error(`Invalid V1 heapSize: ${String(config.heapSize)}`)
   }
 
-  const ixHeaders: Uint8Array[] = []
-  const ixPayloads: Uint8Array[] = []
-  for (const ix of instructions) {
-    const programIdIndex = indexByHex.get(toHex(ix.programId))!
-    if (programIdIndex === 0) throw new Error('Program ID cannot be fee payer')
-    if (ix.accounts.length > 255) throw new Error(`Instruction account count ${ix.accounts.length} > 255`)
-    if (ix.data.length > 65535) throw new Error(`Instruction data length ${ix.data.length} > 65535`)
-    const accIndices = new Uint8Array(ix.accounts.map((a) => indexByHex.get(toHex(a.pubkey))!))
-    ixHeaders.push(concatBytes(new Uint8Array([programIdIndex, accIndices.length]), u16le(ix.data.length)))
-    ixPayloads.push(accIndices, ix.data)
-  }
-
-  const messageBytes = concatBytes(
-    new Uint8Array([SOLANA_TX_V1_PREFIX]),
-    new Uint8Array([numRequiredSignatures, numReadonlySigned, numReadonlyUnsigned]),
-    u32le(configMask),
+  const compiled = compileV1Message({
+    feePayer: feePayerPubkey,
     recentBlockhash,
-    new Uint8Array([instructions.length, metas.length]),
-    ...metas.map((m) => m.pubkey),
-    ...configChunks,
-    ...ixHeaders,
-    ...ixPayloads,
-  )
-
-  const signature = ed25519.sign(messageBytes, feePayerSecret32)
-  const wireBytes = concatBytes(messageBytes, signature)
+    instructions,
+    config: {
+      computeUnitLimit: config.computeUnitLimit,
+      ...(config.priorityFeeLamports !== undefined
+        ? { priorityFeeLamports: config.priorityFeeLamports }
+        : {}),
+      loadedAccountsDataSizeLimit: loadedLimit,
+      ...(config.heapSize !== undefined ? { heapSize: config.heapSize } : {}),
+    },
+  })
+  const accountCount = compiled.messageBytes[41] ?? 0
+  if (accountCount > SOLANA_TX_V1_MAX_ACCOUNTS) {
+    throw new Error(
+      `V1 transaction address count ${accountCount} exceeds ${SOLANA_TX_V1_MAX_ACCOUNTS} (use direct routes)`,
+    )
+  }
+  if ((compiled.messageBytes[1] ?? 0) !== 1) {
+    throw new Error(`Expected exactly 1 signer (relayer), got ${compiled.messageBytes[1] ?? 0}`)
+  }
+  const signature = ed25519.sign(compiled.messageBytes, feePayerSecret32)
+  const wireBytes = serializeV1Transaction(compiled, [signature])
   if (wireBytes.length > SOLANA_TX_V1_MAX_SIZE) {
     throw new Error(`V1 transaction size ${wireBytes.length} B exceeds ${SOLANA_TX_V1_MAX_SIZE} B limit`)
   }
@@ -414,7 +371,7 @@ export function buildAndSignV1Transaction(
     version: 1,
     wireBytes,
     wireLen: wireBytes.length,
-    accountCount: metas.length,
+    accountCount,
     signatureB58: base58Encode(signature),
     feePayerPubkey,
   }
@@ -424,9 +381,18 @@ export function decodeRelayerSecret(b64: string | null): Uint8Array | null {
   if (!b64) return null
   try {
     const raw = fromBase64(b64.trim())
-    if (raw.length === 32) return raw
-    if (raw.length === 64) return raw.subarray(0, 32)
-    return null
+    if (raw.length !== 32 && raw.length !== 64) return null
+    const seed = raw.length === 64 ? raw.subarray(0, 32) : raw
+    // Reject all-zero 32-byte placeholder seeds
+    if (seed.every((b) => b === 0)) return null
+    // Verify embedded public key matches seed on 64-byte Solana CLI keypairs
+    if (raw.length === 64) {
+      const derivedPub = ed25519.getPublicKey(seed)
+      for (let i = 0; i < 32; i++) {
+        if (derivedPub[i] !== raw[32 + i]) return null
+      }
+    }
+    return seed
   } catch {
     return null
   }

@@ -88,9 +88,13 @@ jobs:
           import json, sys
           d = json.load(sys.stdin)
           assert d.get('ok') is True and d.get('configured') is True, d
+          assert d.get('spec') == 'audren-gateway/v1', d
+          assert d.get('balanceSol') is None, 'Relay must not expose hot balanceSol publicly'
           assert d['clusters']['mainnet']['configured'] is True, d
           assert d['clusters']['devnet']['configured'] is True, d
-          print('Relay /v1/info OK: mainnet=', d['clusters']['mainnet']['balanceSol'], 'SOL, devnet=', d['clusters']['devnet']['balanceSol'], 'SOL')
+          assert d['clusters']['mainnet']['balanceSol'] is None, d
+          assert d['clusters']['devnet']['balanceSol'] is None, d
+          print('Relay /v1/info OK: mainnet=', d['clusters']['mainnet']['relayerPubkey'], 'devnet=', d['clusters']['devnet']['relayerPubkey'])
           "
       - name: Verify live standalone Gateways (gateway.audren.xyz & devnet-relay.audren.xyz)
         run: |

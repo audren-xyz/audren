@@ -57,15 +57,15 @@ wrangler.jsonc                Self-hostable open-source Cloudflare Worker config
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/` , `/health` | Service liveness check (`version`, `programId`, `rootsPda`; `/` also lists `endpoints`) |
-| `GET` | `/v1/info?cluster=mainnet\|devnet` | Service `version`, canonical Pool #0 `rootsPda` (`249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7`), rotated relayer pubkey + full `relayerPubkeys`, live SOL balance & `lowBalance`, live on-chain rent schedule, optional shielded fee address (`FullViewingKey`), `supportedOperations`, `allowedPreIxPrograms`, `auditedSwapRouterPrograms`, `selfPayFeeMints`, active aggregators, and policy limits |
+| `GET` | `/` , `/health` | Service liveness check (`spec: 'audren-gateway/v1'`, `version`, `programId`, `rootsPda`; `/` also lists `endpoints`) |
+| `GET` | `/v1/info?cluster=mainnet\|devnet` | Gateway v1 metadata (`spec`, `version`, canonical Pool #0 `rootsPda`, rotated `relayerPubkey` + `relayerPubkeys`, `lowBalance` with `balanceSol: null` redacted publicly, live rent schedule, optional shielded fee address, `capabilities`, `limits`, `auth`, `allowedPreIxPrograms`, `auditedSwapRouterPrograms`, `selfPayFeeMints`, and active aggregators) |
 | `GET` | `/v1/aggregators` | Configured DEX aggregators and per-adapter capabilities |
-| `GET` | `/v1/stats` | Daily aggregate relay counts and remaining sponsor budget (zero PII) |
+| `GET` | `/v1/stats` | Admin-gated (`RELAY_ADMIN_TOKEN` Bearer or `x-admin-token`; `404` when unset) daily aggregate relay counts and remaining sponsor budget (zero PII) |
 | `GET` | `/v1/fee-quote` | Dynamic `relayer_fee` quote (default `omitNf1=false` across all ops, random `shardId` for `exec_escrow`): flat per-mint shielded `cm2` fee for `transfer` (`amount` omitted/ignored) and self-paying quotes for `withdraw` (`WITHDRAW_FLAG_UNWRAP_WSOL`) & `ExecViaEscrow` (`EXEC_FLAG_FEE_ON_OUTPUT`) |
 | `GET` / `POST` | `/v1/swap/quote` | Multi-aggregator swap quote (`jupiter`, `bedrock`, `dflow`, `titan`, `okx`, or `auto` parallel race; defaults `onlyDirectRoutes=true`, `includeFee=false`, random `shardId`) with Token-2022 `TransferFeeConfig` net input deduction + dynamic `SwapFeePlan` |
 | `POST` | `/v1/swap/instructions` | Normalized `swapInstruction`, `missingAtas`, `lookupTables`, tight `computeUnitLimit`, and fee-account wiring for `ExecViaEscrow` |
-| `POST` | `/v1/relay/submit` | Firewall (single Tag 5 / 1..=4 private Tag 5 batch / Tag 6 + allowlisted zero-signer `preInstructions`) -> inline exact & `>= 90%` lookahead `OpenPage` prepending -> tight CU compilation -> `simulateV1Transaction` -> atomic `RelayGuard` reserve -> Solana Transaction v1 (`0x81`, `<= 4,096 B`) sign, send & confirm |
-| `POST` | `/v1/admin/refill` | Manual pending-broadcast reconciliation (`reconcilePendingBroadcasts`) + locked treasury auto-refill (`runLockedAutoRefill`) trigger (authenticated via constant-time `x-admin-token`) |
+| `POST` | `/v1/relay/submit` | Firewall (single Tag 5 / 1..=4 private Tag 5 batch / Tag 6 + allowlisted zero-signer `preInstructions`, `<= 32 KiB` body) -> inline exact & `>= 90%` lookahead `OpenPage` prepending -> tight CU compilation -> `simulateV1Transaction` -> atomic `RelayGuard` reserve -> Solana Transaction v1 (`0x81`, `<= 4,096 B`) sign, send & confirm (`200` confirmed, `202` `sent_unconfirmed`, `422` `TRANSACTION_REVERTED`) |
+| `POST` | `/v1/admin/refill` | Admin-gated (`RELAY_ADMIN_TOKEN` Bearer or `x-admin-token`; `404` when unset) manual pending-broadcast reconciliation (`reconcilePendingBroadcasts`) + locked treasury auto-refill (`runLockedAutoRefill`) trigger |
 
 ## Pluggable aggregators & on-chain fee rails
 
@@ -88,14 +88,14 @@ See [`../../docs/DEPLOY_YOUR_OWN_RELAY.md`](../../docs/DEPLOY_YOUR_OWN_RELAY.md)
 - Optional multi-payer pool & shielded `cm2` read-only FVK: `MAINNET_RELAYER_SECRETS_JSON` / `DEVNET_RELAYER_SECRETS_JSON` (overrides `*_SECRET_B64`), `MAINNET_RELAYER_FVK_JSON`, `DEVNET_RELAYER_FVK_JSON`.
 - DEX aggregators & price oracle: `JUPITER_API_KEY` (+ optional `JUPITER_API_URL`), `DFLOW_API_KEY` / `DFLOW_API_URL`, `BEDROCK_API_URL` (+ optional `BEDROCK_SIGNING_KEY` / `ORDER_OS_SIGNING_KEY` or `BEDROCK_API_KEY`), `TITAN_API_URL` (+ optional `TITAN_API_KEY`), `OKX_API_KEY` + `OKX_SECRET_KEY` + `OKX_PASSPHRASE` (+ optional `OKX_API_URL`).
 - Optional admin token: `RELAY_ADMIN_TOKEN`.
-- Optional policy vars (`wrangler.jsonc` or gitignored `wrangler.prod.jsonc`): `SELF_PAY_FEE_MINTS`, `AUDITED_SWAP_ROUTER_PROGRAMS`, `ALLOWED_PRE_IX_PROGRAMS`, `MAX_DAILY_REVERT_BURN_SOL_MAINNET`, `MAX_DAILY_REVERT_BURN_SOL_DEVNET`, `CORS_ORIGINS`, `REFILL_MIN_SOL`, `REFILL_MIN_TOKEN_USD`.
+- Optional policy vars (`wrangler.jsonc` or gitignored `wrangler.prod.jsonc`): `SELF_PAY_FEE_MINTS`, `AUDITED_SWAP_ROUTER_PROGRAMS`, `ALLOWED_PRE_IX_PROGRAMS`, `ALLOWED_PRE_IX_RULES_JSON`, `MAX_DAILY_REVERT_BURN_SOL_MAINNET`, `MAX_DAILY_REVERT_BURN_SOL_DEVNET`, `CORS_ORIGINS`, `REFILL_MIN_SOL`, `REFILL_MIN_TOKEN_USD`.
 
 **Commands (from `audren/` repo root):**
 
 ```bash
 pnpm --dir apps/relay install --frozen-lockfile
 pnpm --dir apps/relay typecheck                        # TypeScript strict check
-pnpm --dir apps/relay test                             # 83 tests (firewall, RelayGuard DO, all 3 fee rails, batch, TOCTOU, revert-burn) via tsx --test
+pnpm --dir apps/relay test                             # 84 tests (firewall, RelayGuard DO, all 3 fee rails, batch, TOCTOU, revert-burn) via tsx --test
 pnpm --dir apps/relay exec wrangler deploy --dry-run --outdir /tmp/wrangler-relay-dry && rm -rf /tmp/wrangler-relay-dry
 pnpm --dir apps/relay dev                              # Local Worker + SQLite DO at http://localhost:8788 (reads apps/relay/.dev.vars)
 pnpm --dir apps/relay run deploy                       # Deploy open-source wrangler.jsonc to your Cloudflare account

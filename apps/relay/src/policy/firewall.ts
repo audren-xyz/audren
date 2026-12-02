@@ -1,5 +1,5 @@
 import type { FullViewingKey } from '@audren-xyz/sdk'
-import { DEFAULT_SELF_PAY_FEE_MINTS } from '../env'
+import { DEFAULT_SELF_PAY_FEE_MINTS, type PreIxRule } from '../env'
 import {
   ASSET_MODE_PRIVATE,
   ASSET_MODE_PUBLIC,
@@ -94,6 +94,8 @@ export interface FirewallOptions {
   relayerPoolPubkeys?: readonly Uint8Array[]
   /** Vetted liquid fee-mint allowlist (defaults to `DEFAULT_SELF_PAY_FEE_MINTS`). */
   selfPayFeeMints?: ReadonlySet<string>
+  /** Optional stricter per-instruction discriminator + max-length rules for `preInstructions` (`null` = unset; `[]` = deny all). */
+  allowedPreIxRules?: readonly PreIxRule[] | null
   /** Defer expensive X25519 + ChaCha20 + Poseidon `cm2` verification until after `guard.begin()`. */
   deferCm2Verification?: boolean
 }
@@ -329,6 +331,12 @@ function validateSingleAudrenPayload(
         )
       }
     }
+    if (transactMeta.unwrapWsol && transactMeta.recipientAccount === relayerB58) {
+      throw new FirewallError(
+        `${labelPrefix}Transact unwrapWsol recipient cannot equal relayer fee payer`,
+        400,
+      )
+    }
     if (
       transactMeta.hasTrailingHookAccounts &&
       !(
@@ -341,6 +349,19 @@ function validateSingleAudrenPayload(
         `${labelPrefix}Transact trailing accounts are only permitted for Token-2022 public withdrawals`,
         400,
       )
+    }
+    if (transactMeta.hasTrailingHookAccounts) {
+      const vaultAuth0Pda = deriveVaultAuthPda(0).address
+      const forbiddenHookAccounts = [AUDREN_PROGRAM_ID, ELGAMAL_REGISTRY_ID, pool0Pda, roots0Pda, vaultAuth0Pda]
+      for (let i = 18; i < decodedAccounts.length; i++) {
+        const pk = decodedAccounts[i]!.pubkey
+        if (forbiddenHookAccounts.some((fk) => bytesEqual(pk, fk))) {
+          throw new FirewallError(
+            `${labelPrefix}Transact trailing hook accounts (accounts[${i}]) cannot reference Audren custody or forbidden program accounts`,
+            400,
+          )
+        }
+      }
     }
     if (requirePrivateTransact && transactMeta.assetMode !== ASSET_MODE_PRIVATE) {
       throw new FirewallError(
@@ -427,10 +448,10 @@ function validateSingleAudrenPayload(
           400,
         )
       }
-      if (i >= execMeta.routerAccountsStartIdx && i < execMeta.routerAccountsEndIdx) {
+      if (i >= execMeta.routerAccountsStartIdx) {
         if (forbiddenRouterAccounts.some((fk) => bytesEqual(pk, fk))) {
           throw new FirewallError(
-            `${labelPrefix}ExecViaEscrow router_accounts (accounts[${i}]) cannot reference Audren custody or forbidden program accounts`,
+            `${labelPrefix}ExecViaEscrow trailing accounts (accounts[${i}]) cannot reference Audren custody or forbidden program accounts`,
             400,
           )
         }
@@ -653,6 +674,54 @@ export function validateRelaySubmission(
       )
     : []
 
+  // Defense-in-depth relayer payer / fee-pool isolation across router_accounts & trailingHookAccounts
+  if (execMeta) {
+    for (let i = execMeta.routerAccountsStartIdx; i < single.decodedAccounts.length; i++) {
+      const pk = single.decodedAccounts[i]!.pubkey
+      if (
+        poolPubkeys.some((p) => bytesEqual(pk, p)) ||
+        relayerPoolWsolAtas.some((ata) => bytesEqual(pk, ata)) ||
+        relayerPoolExecInAtas.some((ata) => bytesEqual(pk, ata)) ||
+        relayerPoolExecOutAtas.some((ata) => bytesEqual(pk, ata))
+      ) {
+        throw new FirewallError(
+          `ExecViaEscrow trailing accounts (accounts[${i}]) cannot reference relayer fee payer or fee ATAs`,
+          400,
+        )
+      }
+    }
+  } else if (transactMeta?.hasTrailingHookAccounts) {
+    const relayerPoolWithdrawAtas =
+      transactMeta.mint && transactMeta.tokenProgram
+        ? poolPubkeys.map((pk) =>
+            deriveAta(
+              pk,
+              base58Decode(transactMeta.tokenProgram!),
+              base58Decode(transactMeta.mint!),
+            ),
+          )
+        : []
+    for (let i = 18; i < single.decodedAccounts.length; i++) {
+      const pk = single.decodedAccounts[i]!.pubkey
+      if (bytesEqual(pk, ELGAMAL_REGISTRY_ID)) {
+        throw new FirewallError(
+          `Transact trailing hook accounts (accounts[${i}]) cannot reference ElGamal Registry Program`,
+          400,
+        )
+      }
+      if (
+        poolPubkeys.some((p) => bytesEqual(pk, p)) ||
+        relayerPoolWsolAtas.some((ata) => bytesEqual(pk, ata)) ||
+        relayerPoolWithdrawAtas.some((ata) => bytesEqual(pk, ata))
+      ) {
+        throw new FirewallError(
+          `Transact trailing hook accounts (accounts[${i}]) cannot reference relayer fee payer or fee ATAs`,
+          400,
+        )
+      }
+    }
+  }
+
   const preInstructions: SolanaInstruction[] = []
   if (Array.isArray(body.preInstructions) && body.preInstructions.length > 0) {
     if (tag !== TAG_EXEC_VIA_ESCROW) {
@@ -691,6 +760,24 @@ export function validateRelaySubmission(
       }
       if (progBytes.length !== 32 || dataBytes.length === 0 || dataBytes.length > MAX_PRE_IX_DATA_BYTES) {
         throw new FirewallError(`Invalid programId or data length in preInstructions[${i}]`, 400)
+      }
+      if (options?.allowedPreIxRules !== undefined && options.allowedPreIxRules !== null) {
+        const matchedRule = options.allowedPreIxRules.some((rule) => {
+          if (rule.programId !== pre.programId) return false
+          if (dataBytes.length > rule.maxDataLen || dataBytes.length < rule.discriminatorBytes.length) {
+            return false
+          }
+          for (let k = 0; k < rule.discriminatorBytes.length; k++) {
+            if (dataBytes[k] !== rule.discriminatorBytes[k]) return false
+          }
+          return true
+        })
+        if (!matchedRule) {
+          throw new FirewallError(
+            `preInstructions[${i}] does not match any ALLOWED_PRE_IX_RULES_JSON discriminator rule for ${pre.programId}`,
+            400,
+          )
+        }
       }
       if (pre.accounts.length > MAX_PRE_IX_ACCOUNTS) {
         throw new FirewallError(`Too many accounts in preInstructions[${i}]`, 400)

@@ -1408,10 +1408,14 @@ export function sanitizeBalanceProofInputString(input: string): string {
       ? s.slice(1, -1).trim()
       : s;
   let cleaned = stripOuterQuotes(trimmed);
-  cleaned = cleaned.replace(/^x-audren-holdings-proof\s*:\s*/i, '').trim();
-  cleaned = stripOuterQuotes(cleaned);
-  cleaned = cleaned.replace(/^bearer\s+/i, '').trim();
-  cleaned = stripOuterQuotes(cleaned);
+  for (let i = 0; i < 4; i++) {
+    const prev = cleaned;
+    cleaned = cleaned.replace(/^x-audren-holdings-proof\s*:\s*/i, '').trim();
+    cleaned = stripOuterQuotes(cleaned);
+    cleaned = cleaned.replace(/^bearer\s+/i, '').trim();
+    cleaned = stripOuterQuotes(cleaned);
+    if (cleaned === prev) break;
+  }
   if (cleaned.startsWith('{')) {
     return cleaned;
   }
@@ -2657,7 +2661,8 @@ function base64urlDecodeNoPad(str: string): Uint8Array {
  * `X-Audren-Holdings-Proof` HTTP header (`<= 16 KiB`).
  */
 export function encodeBalanceProofHeader(proof: ThresholdBalanceProof): string {
-  const bytes = UTF8_ENCODER.encode(JSON.stringify(proof));
+  const validated = validateDecodedProofShape(proof);
+  const bytes = UTF8_ENCODER.encode(JSON.stringify(validated));
   const encoded = base64urlEncodeNoPad(bytes);
   if (encoded.length > MAX_BALANCE_PROOF_HEADER_BYTES) {
     throw new AudrenBalanceProofError(

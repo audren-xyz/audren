@@ -1511,9 +1511,13 @@ export function Mode3HoldingsPanel({
                 <span className="lv-strong">
                   {gatewayHoldingsPolicy.tierLabel || 'Active Gateway VIP gate'}:
                 </span>{' '}
-                {gatewayHoldingsPolicy.grantFeeExempt
-                  ? 'Free relayed fees when you prove '
-                  : 'Requires proving '}
+                {gatewayHoldingsPolicy.mode === 'require_proof'
+                  ? gatewayHoldingsPolicy.grantFeeExempt
+                    ? 'Required for relay access (fee-exempt) when you prove '
+                    : 'Required for relay access (standard fees still apply) when you prove '
+                  : gatewayHoldingsPolicy.grantFeeExempt
+                    ? 'Free relayed fees when you prove '
+                    : 'Optional VIP tier when you prove '}
                 {formatThresholdLabel(
                   safeParsePositiveBigInt(gatewayHoldingsPolicy.minThreshold, 1n),
                   getTokenMeta(gatewayHoldingsPolicy.mint),
@@ -1534,6 +1538,12 @@ export function Mode3HoldingsPanel({
                     return
                   }
                   const minU = safeParsePositiveBigInt(g.minThreshold, 1n)
+                  if (minU > 1n && meta.decimalsKnown === false) {
+                    setProveError(
+                      `Token decimals for ${meta.symbol} (${g.mint}) are not synced yet. Sync the vault to resolve mint decimals before filling the threshold.`,
+                    )
+                    return
+                  }
                   setSelectedMint(g.mint)
                   setExtraClaims([])
                   if (minU <= 1n) {
@@ -1541,11 +1551,7 @@ export function Mode3HoldingsPanel({
                     setThresholdText('')
                   } else {
                     setProofKind('threshold')
-                    setThresholdText(
-                      meta.decimalsKnown === false
-                        ? minU.toString()
-                        : formatExactBaseUnits(minU, meta.decimals),
-                    )
+                    setThresholdText(formatExactBaseUnits(minU, meta.decimals))
                   }
                   setVerifierDomain(g.verifierDomain)
                   if (
@@ -1557,9 +1563,15 @@ export function Mode3HoldingsPanel({
                     setChallengeHex(
                       toHex(deriveGatewayHoldingsChallenge(g.verifierDomain, g.mint, bucket)),
                     )
-                    setExpirySec(Math.max(60, Math.min(3600, g.challengeBucketSec)))
+                    setExpirySec(Math.min(600, Math.max(60, g.challengeBucketSec)))
+                    setProveError(null)
+                  } else {
+                    setChallengeHex('')
+                    setExpirySec(g.requireExpiry ? 600 : 0)
+                    setProveError(
+                      'This Gateway uses a custom per-request challenge instead of time buckets. Paste the 64-hex X-Audren-Holdings-Challenge header returned by the Gateway before generating your proof.',
+                    )
                   }
-                  setProveError(null)
                 }}
               >
                 Fill VIP claim

@@ -116,6 +116,7 @@ import {
   recommendedDepositCuLimit,
   recommendedTransactCuLimit,
   reconstructWitnessesForNotes,
+  sanitizeBalanceProofInputString,
   selectInputNotes,
   syncCompactStoreWithRpc,
   toBase64,
@@ -308,11 +309,15 @@ function getUrlOriginSafe(raw: string | null | undefined): string {
 }
 
 function normalizeGatewayHoldingsProof(raw: string | null | undefined): string {
-  const trimmed = (raw ?? '').trim()
+  const trimmed = typeof raw === 'string' ? raw.trim() : ''
   if (!trimmed) return ''
-  const candidate = trimmed.startsWith('{')
-    ? encodeBalanceProofHeader(JSON.parse(trimmed))
-    : trimmed
+  const cleaned = sanitizeBalanceProofInputString(trimmed)
+  if (!cleaned) {
+    throw new Error('Holdings proof header is empty after stripping prefix.')
+  }
+  const candidate = cleaned.startsWith('{')
+    ? encodeBalanceProofHeader(JSON.parse(cleaned))
+    : cleaned
   const decoded = decodeBalanceProofHeader(candidate)
   return encodeBalanceProofHeader(decoded)
 }
@@ -359,11 +364,14 @@ function formatUserActionError(err: unknown): string {
       return 'This gateway requires authentication. Open "Use your own gateway" to configure an x-api-key or Bearer JWT, or switch to Direct Self-Pay.'
     }
     if (err.code === 'HOLDINGS_PROOF_REQUIRED' || err.code === 'INVALID_HOLDINGS_PROOF') {
-      const challenge = err.headers?.['x-audren-holdings-challenge']
+      const challenge = err.holdingsChallenge || err.headers?.['x-audren-holdings-challenge']
       const challengeSuffix = challenge
         ? ` Gateway challenge: ${challenge}.`
         : ''
-      return `${err.message || 'This gateway requires a valid Mode 3 ZK holdings proof (X-Audren-Holdings-Proof).'} Generate one in the Proofs / Holdings tab and paste it under "Use your own gateway", or switch to Direct Self-Pay.${challengeSuffix}`
+      return `${err.message || 'This gateway requires a valid Mode 3 ZK holdings proof (X-Audren-Holdings-Proof).'} Generate one in the Proofs / Holdings tab and attach it to this gateway, or switch to Direct Self-Pay.${challengeSuffix}`
+    }
+    if (err.code === 'HOLDINGS_VERIFICATION_UNAVAILABLE') {
+      return 'Gateway Mode 3 holdings verification is temporarily unavailable (upstream RPC error). Retry shortly, choose another gateway, or switch to Direct Self-Pay.'
     }
     if (err.code === 'POLICY_DENIED' || err.status === 403) {
       return 'Request denied by gateway operator policy. You can choose another gateway or switch to Direct Self-Pay.'
@@ -371,8 +379,15 @@ function formatUserActionError(err: unknown): string {
     if (err.code === 'REVERT_BURN_CIRCUIT_BREAKER') {
       return 'Gateway temporary safety breaker is active after recent on-chain reverts. Retry shortly or switch to Direct Self-Pay.'
     }
-    if (err.code === 'DAILY_SPONSOR_BUDGET_REACHED') {
-      return 'Sponsored gateway daily budget is currently exhausted. Disable Gateway Relay to submit via Direct Self-Pay, or wait for the daily window reset.'
+    if (
+      err.code === 'DAILY_SPONSOR_BUDGET_REACHED' ||
+      (err.status === 429 && /daily.*budget|budget.*exhausted|exempt.*budget/i.test(err.message))
+    ) {
+      const base =
+        err.message || 'Sponsored gateway daily budget is currently exhausted.'
+      return /direct self-pay/i.test(base)
+        ? base
+        : `${base} Disable Gateway Relay to submit via Direct Self-Pay, or switch to another gateway.`
     }
     if (err.status === 429 && err.retryAfterSec) {
       return `Gateway rate limit reached. Retry in ${err.retryAfterSec}s or switch to Direct Self-Pay.`
@@ -575,7 +590,9 @@ function isAllowedRelayUrl(raw: string): boolean {
     const u = new URL(raw)
     if (u.username || u.password || u.search || u.hash) return false
     if (u.protocol === 'https:') return true
-    if (u.protocol === 'http:' && (u.hostname === 'localhost' || u.hostname === '127.0.0.1')) return true
+    if (u.protocol === 'http:' && (u.hostname === 'localhost' || u.hostname === '127.0.0.1')) {
+      return true
+    }
     return false
   } catch {
     return false
@@ -1202,7 +1219,15 @@ export function LiveWalletVault({
               reason: probe.reason || 'Authenticated caller is fee-exempt on this gateway.',
             }
           }
-        } catch {
+        } catch (err) {
+          if (
+            err instanceof AudrenRelayError &&
+            (err.code === 'HOLDINGS_PROOF_REQUIRED' ||
+              err.code === 'INVALID_HOLDINGS_PROOF' ||
+              err.code === 'HOLDINGS_VERIFICATION_UNAVAILABLE')
+          ) {
+            return { kind: 'unsupported', reason: formatUserActionError(err) }
+          }
           // Fall through to unsupported
         }
       }
@@ -1377,6 +1402,12 @@ export function LiveWalletVault({
     },
     [createRelayClient, gatewayAuthEpoch, validateGatewayHoldingsPolicy],
   )
+
+  // Eagerly discover active Gateway metadata & Mode 3 VIP policy whenever the gateway or cluster changes.
+  useEffect(() => {
+    if (!useRelayer || !keys) return
+    void getCachedRelayInfo(cluster, relayUrl)
+  }, [useRelayer, keys, cluster, relayUrl, gatewayAuthEpoch, getCachedRelayInfo])
 
   const [withdrawRecipient, setWithdrawRecipient] = useState<string>('')
   const [withdrawAmount, setWithdrawAmount] = useState<string>('')
@@ -1722,7 +1753,9 @@ export function LiveWalletVault({
     relayInfoCacheRef.current = null
     pinnedRelayerRef.current = null
     lastQuotedMaxWithdrawRef.current = null
-    setGatewayHoldingsPolicy(null)
+    if (!holdingsOnly) {
+      setGatewayHoldingsPolicy(null)
+    }
     setGatewayAuthEpoch((v) => v + 1)
   }, [])
 
@@ -3373,9 +3406,18 @@ export function LiveWalletVault({
                 reason: fq.reason,
               })
             }
-          } catch {
+          } catch (err) {
             if (seq === swapQuoteSeqRef.current && !controller.signal.aborted) {
               setSwapFeePreview(null)
+              if (
+                err instanceof AudrenRelayError &&
+                (err.code === 'HOLDINGS_PROOF_REQUIRED' ||
+                  err.code === 'INVALID_HOLDINGS_PROOF' ||
+                  err.code === 'HOLDINGS_VERIFICATION_UNAVAILABLE' ||
+                  err.code === 'AUTH_REQUIRED')
+              ) {
+                setSwapQuoteError(formatUserActionError(err))
+              }
             }
           }
         }
@@ -3565,8 +3607,15 @@ export function LiveWalletVault({
             reason: fq.reason,
             feeShieldedAddress: fq.feeShieldedAddress ?? null,
           })
-        } catch {
-          if (active) setSendFeePreview(null)
+        } catch (err) {
+          if (!active) return
+          setSendFeePreview(null)
+          if (
+            err instanceof AudrenRelayError &&
+            (err.code === 'HOLDINGS_PROOF_REQUIRED' || err.code === 'INVALID_HOLDINGS_PROOF')
+          ) {
+            setErrorMsg(formatUserActionError(err))
+          }
         }
       })()
     }, 350)
@@ -3707,8 +3756,15 @@ export function LiveWalletVault({
             feeRecipient: fq.feeRecipient ?? null,
           })
         })
-        .catch(() => {
-          if (active) setWithdrawFeePreview(null)
+        .catch((err) => {
+          if (!active) return
+          setWithdrawFeePreview(null)
+          if (
+            err instanceof AudrenRelayError &&
+            (err.code === 'HOLDINGS_PROOF_REQUIRED' || err.code === 'INVALID_HOLDINGS_PROOF')
+          ) {
+            setErrorMsg(formatUserActionError(err))
+          }
         })
     }, 450)
     return () => {
@@ -8295,8 +8351,19 @@ export function LiveWalletVault({
           billingMode: fq.billingMode,
           reason: fq.reason,
         })
-      } catch {
-        if (active) setKaminoFeePreview(null)
+      } catch (err) {
+        if (active) {
+          setKaminoFeePreview(null)
+          if (
+            err instanceof AudrenRelayError &&
+            (err.code === 'HOLDINGS_PROOF_REQUIRED' ||
+              err.code === 'INVALID_HOLDINGS_PROOF' ||
+              err.code === 'HOLDINGS_VERIFICATION_UNAVAILABLE' ||
+              err.code === 'AUTH_REQUIRED')
+          ) {
+            setKaminoQuoteError(formatUserActionError(err))
+          }
+        }
       }
     })()
     return () => {
@@ -10785,6 +10852,92 @@ export function LiveWalletVault({
                     {showRelayConfig ? 'Hide gateway settings' : 'Use your own gateway'}
                   </button>
                 </div>
+                {useRelayer && (gatewayHoldingsProof || gatewayAuthMode !== 'none') && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      gap: '8px',
+                      alignItems: 'center',
+                      marginTop: '6px',
+                      fontSize: '12px',
+                      color: 'var(--vault)',
+                    }}
+                  >
+                    {gatewayHoldingsProof && (
+                      <span
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '6px',
+                          padding: '2px 8px',
+                          borderRadius: '4px',
+                          background: 'rgba(26, 77, 46, 0.1)',
+                        }}
+                      >
+                        <ShieldCheck size={12} /> Mode 3 proof attached
+                        <button
+                          type="button"
+                          onClick={() => clearGatewayAuthState({ holdingsOnly: true })}
+                          style={{
+                            border: 'none',
+                            background: 'transparent',
+                            color: 'inherit',
+                            cursor: 'pointer',
+                            padding: '0 2px',
+                            fontSize: '11px',
+                            textDecoration: 'underline',
+                          }}
+                          aria-label="Clear attached Mode 3 holdings proof"
+                        >
+                          Clear
+                        </button>
+                      </span>
+                    )}
+                    {gatewayAuthMode !== 'none' && gatewayAuthToken && (
+                      <span
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '5px',
+                          padding: '2px 8px',
+                          borderRadius: '4px',
+                          background: 'rgba(26, 77, 46, 0.1)',
+                        }}
+                      >
+                        {gatewayAuthMode === 'apikey' ? 'x-api-key active' : 'Bearer JWT active'}
+                      </span>
+                    )}
+                  </div>
+                )}
+                {useRelayer && gatewayHoldingsPolicy && !gatewayHoldingsProof && (
+                  <div
+                    className="lv-notice-bar"
+                    style={{
+                      marginTop: '8px',
+                      borderColor: 'rgba(26, 77, 46, 0.28)',
+                      background: 'rgba(26, 77, 46, 0.06)',
+                    }}
+                  >
+                    <ShieldCheck size={14} style={{ flexShrink: 0, color: 'var(--vault)' }} />
+                    <span style={{ flex: 1, fontSize: '12.5px' }}>
+                      {gatewayHoldingsPolicy.mode === 'require_proof'
+                        ? gatewayHoldingsPolicy.grantFeeExempt
+                          ? `This gateway requires a Mode 3 ZK holdings proof (${gatewayHoldingsPolicy.tierLabel || 'holdings gate'}) for ${gatewayHoldingsPolicy.verifierDomain} (grants fee-exempt relay).`
+                          : `This gateway requires a Mode 3 ZK holdings proof (${gatewayHoldingsPolicy.tierLabel || 'holdings gate'}) for ${gatewayHoldingsPolicy.verifierDomain} (standard relay fees still apply).`
+                        : gatewayHoldingsPolicy.grantFeeExempt
+                          ? `VIP relay available: attach a Mode 3 ZK holdings proof (${gatewayHoldingsPolicy.tierLabel || 'holdings gate'}) for ${gatewayHoldingsPolicy.verifierDomain} for fee-exempt relay.`
+                          : `Optional VIP tier available: attach a Mode 3 ZK holdings proof (${gatewayHoldingsPolicy.tierLabel || 'holdings gate'}) for ${gatewayHoldingsPolicy.verifierDomain}.`}
+                    </span>
+                    <button
+                      type="button"
+                      className="lv-mini-btn is-active"
+                      onClick={() => setTab('compliance')}
+                    >
+                      Open Proofs tab
+                    </button>
+                  </div>
+                )}
                 {showRelayConfig && (
                   <div className="lv-custom-relay-form">
                     <input
@@ -10960,7 +11113,9 @@ export function LiveWalletVault({
                           setErrorMsg(null)
                           setShowRelayConfig(false)
                         } else {
-                          setErrorMsg('Gateway URL must be https:// or http://localhost (no query or hash)')
+                          setErrorMsg(
+                            'Gateway URL must be https://, http://localhost, or http://127.0.0.1 (no query or hash)',
+                          )
                         }
                       }}
                     >

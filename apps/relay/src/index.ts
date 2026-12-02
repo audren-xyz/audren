@@ -1,4 +1,4 @@
-import { discoverIntermediateEscrowAtas, parseToken2022TransferFeeConfig } from '@audren-xyz/sdk'
+import { discoverIntermediateEscrowAtas } from '@audren-xyz/sdk'
 import { ed25519 } from '@noble/curves/ed25519.js'
 import { sha256 } from '@noble/hashes/sha2.js'
 import {
@@ -103,6 +103,7 @@ import {
   fetchMultipleAccounts,
   fetchMultipleAccountsWithContext,
   getCachedLiveRentSchedule,
+  parseWorstCaseToken2022TransferFee,
   resolveLookupTables,
   resolveSwapInputTransferFee,
   resolveVaultOutDelta,
@@ -160,18 +161,24 @@ export function estimateV1TxWireLen(
   return { wireLen, uniqueAccountCount: uniqueAccounts.size }
 }
 
+const MAX_CU_SINGLE_PRIVATE = 280_000
+const MAX_CU_FULL_EXIT = 210_000
+const MAX_CU_WITHDRAW = 300_000
+const MAX_CU_WITHDRAW_T22_HOOK = 450_000
+
 /**
- * Calibrated tight Compute Unit budget per Audren v1 instruction
- * (matching empirical sBPFv3 LiteSVM measurements with safe worst-case rollover headroom).
+ * Calibrated tight Compute Unit budget & per-op upper ceiling per Audren v1 instruction
+ * (matching empirical sBPFv3 LiteSVM measurements and `audren-gateway/v1` CU caps).
  */
 export function computeAudrenInstructionCuLimit(
   entry: Pick<ValidatedAudrenInstruction, 'transactMeta' | 'execMeta'>,
-): { defaultCu: number; minFloorCu: number } {
+): { defaultCu: number; minFloorCu: number; maxCapCu: number } {
   if (entry.transactMeta) {
     if (entry.transactMeta.assetMode === ASSET_MODE_PRIVATE) {
       return {
         defaultCu: CU_LIMIT_TRANSACT_PRIVATE,
         minFloorCu: CU_LIMIT_TRANSACT_PRIVATE,
+        maxCapCu: MAX_CU_SINGLE_PRIVATE,
       }
     }
     const isHookOrToken2022 =
@@ -181,17 +188,20 @@ export function computeAudrenInstructionCuLimit(
       return {
         defaultCu: CU_LIMIT_TRANSACT_WITHDRAW_HOOK,
         minFloorCu: CU_LIMIT_TRANSACT_WITHDRAW_HOOK,
+        maxCapCu: MAX_CU_WITHDRAW_T22_HOOK,
       }
     }
     if (entry.transactMeta.outputMask === 0) {
       return {
         defaultCu: CU_LIMIT_TRANSACT_FULL_EXIT,
         minFloorCu: CU_LIMIT_TRANSACT_FULL_EXIT,
+        maxCapCu: MAX_CU_FULL_EXIT,
       }
     }
     return {
       defaultCu: CU_LIMIT_TRANSACT_WITHDRAW,
       minFloorCu: CU_LIMIT_TRANSACT_WITHDRAW,
+      maxCapCu: MAX_CU_WITHDRAW,
     }
   }
   const hasToken2022Leg = Boolean(
@@ -212,6 +222,7 @@ export function computeAudrenInstructionCuLimit(
   return {
     defaultCu: execBase + DEFAULT_EXEC_ROUTER_CU_HEADROOM,
     minFloorCu: execBase,
+    maxCapCu: MAX_RELAY_TX_CU_LIMIT,
   }
 }
 
@@ -444,6 +455,7 @@ export async function planRolloverOpenPages(params: {
 // ============================================================================
 
 export const MAX_POST_BODY_BYTES = 64 * 1024
+export const MAX_SUBMIT_BODY_BYTES = 32 * 1024
 
 type BoundedBodyResult =
   | { ok: true; text: string }
@@ -550,8 +562,14 @@ function corsHeaders(request: Request, allowedOrigins: string[]): Record<string,
   return {
     'access-control-allow-origin': allowOrigin,
     'access-control-allow-methods': 'GET, POST, OPTIONS',
-    'access-control-allow-headers': 'content-type, authorization, x-admin-token',
+    'access-control-allow-headers':
+      'content-type, authorization, x-api-key, x-audren-holdings-proof, x-admin-token',
+    'access-control-expose-headers':
+      'retry-after, www-authenticate, payment-required, x-audren-holdings-challenge',
     'access-control-max-age': '86400',
+    'x-content-type-options': 'nosniff',
+    'cache-control': 'no-store',
+    'referrer-policy': 'no-referrer',
     ...(allowOrigin !== '*' ? { vary: 'Origin' } : {}),
   }
 }
@@ -567,7 +585,6 @@ function json(
     status,
     headers: {
       'content-type': 'application/json; charset=utf-8',
-      'cache-control': 'no-store',
       ...corsHeaders(request, allowedOrigins),
       ...extraHeaders,
     },
@@ -580,11 +597,7 @@ function getGuardStub(env: Env): DurableObjectStub<RelayGuard> {
 }
 
 function extractClientIp(request: Request): string {
-  return (
-    request.headers.get('cf-connecting-ip') ??
-    request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ??
-    'unknown'
-  )
+  return request.headers.get('cf-connecting-ip')?.trim() || 'unknown'
 }
 
 function pickUniformIndex(length: number): number {
@@ -812,7 +825,7 @@ async function handleInfo(request: Request, env: Env): Promise<Response> {
       relayerPubkey: relayer.pubkeyB58,
       relayerPubkeys: pool.map((p) => p.pubkeyB58),
       relayerShieldedAddress: fvkInfo?.shieldedAddress ?? null,
-      balanceSol,
+      balanceSol: null as number | null,
       lowBalance: balanceSol !== null && balanceSol < cfg.refillMinSol,
     }
   }
@@ -826,20 +839,44 @@ async function handleInfo(request: Request, env: Env): Promise<Response> {
 
   const activeCluster = requestedCluster === 'devnet' ? devnet : mainnet
   const rootsPda = base58Encode(deriveRootsPda(0).address)
+  const capabilities = ['fee-quote', 'auto-open-page', 'v1-tx']
+  if (activeCluster.relayerShieldedAddress) {
+    capabilities.push('batch-private', 'shielded-cm2-fee')
+  }
   const infoPayload: Record<string, unknown> = {
     ok: true,
+    spec: 'audren-gateway/v1',
     version: RELAY_VERSION,
     protocolVersion: PROTOCOL_VERSION,
     service: 'audren-relay',
     domain: url.host,
     programId: AUDREN_PROGRAM_ID_STR,
+    allowedPoolIds: [0],
     rootsPda,
     cluster: requestedCluster,
     configured: activeCluster.configured,
     relayerPubkey: activeCluster.relayerPubkey,
     relayerPubkeys: activeCluster.relayerPubkeys,
+    feeOwner: activeCluster.relayerPubkey,
     relayerShieldedAddress: activeCluster.relayerShieldedAddress,
-    balanceSol: activeCluster.balanceSol,
+    feeModel: 'hybrid',
+    acceptedFeeMints: Array.from(cfg.selfPayFeeMints),
+    balanceSol: null,
+    auth: {
+      mode: 'none',
+      required: false,
+      infoRequiresAuth: false,
+    },
+    limits: {
+      maxBodyBytes: MAX_SUBMIT_BODY_BYTES,
+      maxTxOutflowLamports: '50000000',
+      maxPriorityFeeLamports: '50000',
+      sponsoredPerIpPerHour: cfg.sponsoredPerIpPerHour[requestedCluster],
+      sponsoredPerIpPerDay: cfg.sponsoredPerIpPerDay[requestedCluster],
+      sponsoredCooldownSec: cfg.sponsoredCooldownSec[requestedCluster],
+      selfPayPerIpPer10m: cfg.selfPayPerIpPer10m,
+    },
+    capabilities,
     clusters: { mainnet, devnet },
     supportedOperations: {
       transfer: {
@@ -889,6 +926,11 @@ async function handleInfo(request: Request, env: Env): Promise<Response> {
     selfPayFeeMints: Array.from(cfg.selfPayFeeMints),
     aggregators: listAggregators(env, cfg),
     policy: {
+      geoRestricted: false,
+      addressScreening: false,
+      allowPublicOnboardingSubsidy: true,
+      allowMicroSubsidy: cfg.allowMicroSwapSubsidy,
+      holdingsGate: null,
       defaultAggregator: cfg.defaultAggregator,
       baseSwapFeeBps: cfg.baseSwapFeeBps,
       maxSelfPayBps: cfg.maxSelfPayBps,
@@ -916,8 +958,31 @@ async function handleInfo(request: Request, env: Env): Promise<Response> {
   return json(request, cfg.corsOrigins, infoPayload)
 }
 
+function verifyAdminToken(request: Request, env: Env): 'disabled' | 'unauthorized' | 'ok' {
+  const expected = env.RELAY_ADMIN_TOKEN?.trim()
+  if (!expected) return 'disabled'
+  const rawAuthz = request.headers.get('authorization')?.trim() ?? ''
+  const bearerMatch = rawAuthz.match(/^Bearer\s+(.+)$/i)
+  const provided = bearerMatch?.[1]?.trim() || request.headers.get('x-admin-token')?.trim() || ''
+  if (!provided || !timingSafeEqualStrings(provided, expected)) return 'unauthorized'
+  return 'ok'
+}
+
 async function handleStats(request: Request, env: Env): Promise<Response> {
   const cfg = loadPolicyConfig(env)
+  const authStatus = verifyAdminToken(request, env)
+  if (authStatus === 'disabled') {
+    return json(request, cfg.corsOrigins, { error: 'Not found.', code: 'NOT_FOUND' }, 404)
+  }
+  if (authStatus === 'unauthorized') {
+    return json(
+      request,
+      cfg.corsOrigins,
+      { error: 'Valid admin Bearer token required.', code: 'AUTH_REQUIRED' },
+      401,
+      { 'www-authenticate': 'Bearer realm="audren-relay-admin"' },
+    )
+  }
   const rl = checkReadEndpointRateLimit(request, 'stats', 60)
   if (!rl.allowed) {
     return json(
@@ -1167,7 +1232,7 @@ async function handleFeeQuote(request: Request, env: Env): Promise<Response> {
     if (op === 'withdraw' && unwrapWsol) {
       const [extraMintMetas, rentSchedule, prices] = await Promise.all([
         extraAtaMints.length > 0
-          ? fetchMintMetasWithData(rpcUrl, extraAtaMints)
+          ? fetchMintMetasWithData(rpcUrl, extraAtaMints, cluster)
           : Promise.resolve({} as Awaited<ReturnType<typeof fetchMintMetasWithData>>),
         fetchLiveRentSchedule(rpcUrl),
         cluster === 'mainnet'
@@ -1207,7 +1272,7 @@ async function handleFeeQuote(request: Request, env: Env): Promise<Response> {
     if (op === 'transfer' && rawMint === WSOL_MINT_STR) {
       const [extraMintMetas, rentSchedule, prices] = await Promise.all([
         extraAtaMints.length > 0
-          ? fetchMintMetasWithData(rpcUrl, extraAtaMints)
+          ? fetchMintMetasWithData(rpcUrl, extraAtaMints, cluster)
           : Promise.resolve({} as Awaited<ReturnType<typeof fetchMintMetasWithData>>),
         fetchLiveRentSchedule(rpcUrl),
         cluster === 'mainnet'
@@ -1249,7 +1314,7 @@ async function handleFeeQuote(request: Request, env: Env): Promise<Response> {
 
     // Fetch on-chain mint metadata first so random invalid pubkeys never burn paid Jupiter Price v3 quota.
     const [mintMetasWithData, rentSchedule] = await Promise.all([
-      fetchMintMetasWithData(rpcUrl, [rawMint, ...extraAtaMints]),
+      fetchMintMetasWithData(rpcUrl, [rawMint, ...extraAtaMints], cluster),
       fetchLiveRentSchedule(rpcUrl),
     ])
     const entry = mintMetasWithData[rawMint]
@@ -1299,13 +1364,13 @@ async function handleFeeQuote(request: Request, env: Env): Promise<Response> {
       feeRecipient
         ? fetchMultipleAccounts(rpcUrl, [feeRecipient], { dataSlice: { offset: 0, length: 0 } })
         : Promise.resolve([]),
-      needsEpoch ? fetchCurrentEpoch(rpcUrl) : Promise.resolve(0n),
+      needsEpoch ? fetchCurrentEpoch(rpcUrl).catch(() => null) : Promise.resolve(0n),
     ])
     const feeRecipientExists =
       feeRecipient !== null && isInitializedAta(feeAccs[0], meta.tokenProgram)
     const transferFee =
       needsEpoch && entry?.rawBytes
-        ? parseToken2022TransferFeeConfig(entry.rawBytes, currentEpoch)
+        ? parseWorstCaseToken2022TransferFee(entry.rawBytes, currentEpoch)
         : null
     const quote = computeNativeFeeQuote({
       cluster,
@@ -1484,7 +1549,7 @@ async function handleSwapQuote(request: Request, env: Env): Promise<Response> {
     // Fetch on-chain mint metadata + live rent schedule first so invalid mints never trigger
     // paid Jupiter Price API v3 calls.
     const [mintMetasWithData, rentSchedule] = await Promise.all([
-      fetchMintMetasWithData(rpcUrl, [inputMint, outputMint]),
+      fetchMintMetasWithData(rpcUrl, [inputMint, outputMint], cluster),
       fetchLiveRentSchedule(rpcUrl),
     ])
 
@@ -1562,11 +1627,11 @@ async function handleSwapQuote(request: Request, env: Env): Promise<Response> {
       fetchMultipleAccounts(rpcUrl, ataCheckList, {
         dataSlice: { offset: 0, length: 0 },
       }),
-      needsOutEpoch ? fetchCurrentEpoch(rpcUrl) : Promise.resolve(0n),
+      needsOutEpoch ? fetchCurrentEpoch(rpcUrl).catch(() => null) : Promise.resolve(0n),
     ])
     const outputTransferFee =
       needsOutEpoch && outEntry?.rawBytes
-        ? parseToken2022TransferFeeConfig(outEntry.rawBytes, outEpoch)
+        ? parseWorstCaseToken2022TransferFee(outEntry.rawBytes, outEpoch)
         : null
     const vaultInExists = isInitializedAta(ataInfos[0], inMeta.tokenProgram)
     const vaultOutExists = isInitializedAta(ataInfos[1], outMeta.tokenProgram)
@@ -1870,7 +1935,7 @@ async function handleSwapInstructions(request: Request, env: Env): Promise<Respo
   const collectFee = body.includeFee === true && quotedFeeBps > 0 && relayer !== null
 
   try {
-    const mintMetas = await fetchMintMetas(rpcUrl, [inputMint, outputMint])
+    const mintMetas = await fetchMintMetas(rpcUrl, [inputMint, outputMint], cluster)
     const inMeta = mintMetas[inputMint]
     const outMeta = mintMetas[outputMint]
     if (!inMeta?.isValidMint || !outMeta?.isValidMint) {
@@ -2037,7 +2102,15 @@ async function handleSwapInstructions(request: Request, env: Env): Promise<Respo
 
 async function handleRelaySubmit(request: Request, env: Env): Promise<Response> {
   const cfg = loadPolicyConfig(env)
-  const parsed = await readBoundedJson<RelaySubmitRequest>(request)
+  if (cfg.configErrors.length > 0) {
+    return json(
+      request,
+      cfg.corsOrigins,
+      { error: 'Relay operator policy configuration is invalid.', code: 'POLICY_ERROR' },
+      503,
+    )
+  }
+  const parsed = await readBoundedJson<RelaySubmitRequest>(request, MAX_SUBMIT_BODY_BYTES)
   if (!parsed.ok) {
     return json(
       request,
@@ -2103,6 +2176,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       {
         relayerPoolPubkeys: relayerPool.map((r) => r.pubkey),
         selfPayFeeMints: cfg.selfPayFeeMints,
+        allowedPreIxRules: cfg.allowedPreIxRules,
         deferCm2Verification: true,
       },
     )
@@ -2120,6 +2194,10 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
   )
   const minAudrenCuFloor = Math.min(
     cuBudgets.reduce((sum, b) => sum + b.minFloorCu, 0),
+    MAX_RELAY_TX_CU_LIMIT,
+  )
+  const maxAudrenCuCap = Math.min(
+    cuBudgets.reduce((sum, b) => sum + b.maxCapCu, 0),
     MAX_RELAY_TX_CU_LIMIT,
   )
   const rawCu = body.computeUnitLimit === undefined ? defaultCu : Number(body.computeUnitLimit)
@@ -2430,7 +2508,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       relayer.pubkey,
       baseInstructionsWithoutProactive,
     )
-    const baseCu = Math.max(Math.trunc(rawCu), minAudrenCuFloor)
+    const baseCu = Math.min(maxAudrenCuCap, Math.max(Math.trunc(rawCu), minAudrenCuFloor))
     const exactOpenPagesCu = exactPlan.openPageIxs.reduce(
       (sum, ix) => sum + computeOpenPageIxCuLimit(ix),
       0,
@@ -2515,16 +2593,17 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
           recordFailure: false,
         })
         lockHeld = false
+        const exactRetryAfter = exactLock.retryAfterSec ?? 2
         return json(
           request,
           cfg.corsOrigins,
           {
             error: `Lane ${exactLock.busyLaneId ?? exactLaneIds[0]} page rollover is already in progress; please retry shortly`,
             code: 'LANE_ROLLOVER_BUSY',
-            retryAfterSec: 2,
+            retryAfterSec: exactRetryAfter,
           },
           503,
-          { 'retry-after': '2' },
+          { 'retry-after': String(exactRetryAfter) },
         )
       }
       exactOpenPageLockLease = { poolId: openPagePoolId, laneIds: exactLaneIds, leaseId: exactLeaseId }
@@ -2954,7 +3033,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       )
     }
 
-    if (sim.accounts[0] === null || sim.accounts[0] === undefined) {
+    if (!preAccounts[0] || sim.accounts[0] === null || sim.accounts[0] === undefined) {
       await guard.release({
         ipHash,
         cluster,
@@ -2967,7 +3046,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
         request,
         cfg.corsOrigins,
         {
-          error: 'Simulation failed to return post-execution relayer account state',
+          error: 'Simulation failed to return pre- or post-execution relayer account state',
           code: 'SIMULATION_INCOMPLETE',
         },
         502,
@@ -3038,33 +3117,24 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
 
     const totalOutputs = verdict.audrenInstructions.reduce((sum, ix) => sum + ix.outputCount, 0)
     // Count EVERY uninitialized setupAta (missing, System-owned / wrong owner, or 0-byte dust-prefunded)
-    // by its exact remaining rent deficit `max(0, ataRent - existingLamports)` using `estimateAtaRentLamports`
-    // (`165 B` classic SPL, `170 B+` Token-2022 with exact per-extension byte length) so dust
-    // pre-funding or same-slot SOL inflows cannot bypass the floor.
+    // at its FULL canonical rent (`165 B` classic SPL, `170 B+` Token-2022 with exact per-extension byte
+    // length). Never credit pre-funded lamports on ANY uninitialized ATA — both user-owned and
+    // escrow-owned uninitialized ATAs can be front-run via atomic `CreateIdempotent + CloseAccount`
+    // (direct Mode A `ExecViaEscrow` for escrow ATAs) after simulation, forcing the relayer to fund
+    // the full ATA rent on-chain.
     let setupAtaDeficitFloor = 0n
     for (const s of activeSetupAtas) {
       const ataB58 = base58Encode(s.ata)
       const tpB58 = base58Encode(s.tokenProgram)
       const acc = preAccountInfoMap.get(ataB58)
       if (!acc || acc.owner !== tpB58 || acc.bytes.length === 0) {
-        // Never credit pre-funded lamports on a user-owned uninitialized
-        // `isWithdrawRecipientAta` because the recipient owner can reclaim them via atomic
-        // `CreateIdempotent + CloseAccount` after simulation, forcing the relayer to fund
-        // the full ATA rent on-chain.
-        const isUserWithdrawRecipientAta =
-          verdict.hasWithdrawRecipientAta &&
-          verdict.transactMeta !== null &&
-          ataB58 === verdict.transactMeta.recipientAccount
-        const existingLamports = isUserWithdrawRecipientAta ? 0n : BigInt(acc?.lamports ?? 0)
         const mintAcc =
           tpB58 === TOKEN_2022_PROGRAM_ID_STR
             ? preAccountInfoMap.get(base58Encode(s.mint))
             : null
         const ataByteLen = computeToken2022AtaByteLen(tpB58, mintAcc?.bytes)
         const floorUnit = estimateAtaRentLamports(ataRentFloorUnit, tpB58, ataByteLen)
-        if (floorUnit > existingLamports) {
-          setupAtaDeficitFloor += floorUnit - existingLamports
-        }
+        setupAtaDeficitFloor += floorUnit
       }
     }
 
@@ -3179,7 +3249,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       )
       if (otherAllowedMints.length > 0 && cluster === 'mainnet') {
         const [mintMetasWithData, prices] = await Promise.all([
-          fetchMintMetasWithData(rpcUrl, otherAllowedMints),
+          fetchMintMetasWithData(rpcUrl, otherAllowedMints, cluster),
           fetchMintPricesUsd(env, [WSOL_MINT_STR, ...otherAllowedMints]),
         ])
         const solUsd = prices[WSOL_MINT_STR]
@@ -3192,7 +3262,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
               entry.rawBytes.byteLength > 166
             )
           })
-          const currentEpoch = needsEpoch ? await fetchCurrentEpoch(rpcUrl) : 0n
+          const currentEpoch = needsEpoch ? await fetchCurrentEpoch(rpcUrl).catch(() => null) : 0n
           for (const cm2Mint of otherAllowedMints) {
             const entry = mintMetasWithData[cm2Mint]
             const feeMeta = entry?.meta
@@ -3240,7 +3310,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
         feeEquivalentLamports = simulatedFeeUnits
       } else if (cluster === 'mainnet') {
         const [mintMetasWithData, prices] = await Promise.all([
-          fetchMintMetasWithData(rpcUrl, [verdict.watchedRelayerFeeMint]),
+          fetchMintMetasWithData(rpcUrl, [verdict.watchedRelayerFeeMint], cluster),
           fetchMintPricesUsd(env, [WSOL_MINT_STR, verdict.watchedRelayerFeeMint]),
         ])
         const entry = mintMetasWithData[verdict.watchedRelayerFeeMint]
@@ -3260,7 +3330,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
             feeMeta.tokenProgram === TOKEN_2022_PROGRAM_ID_STR &&
             entry?.rawBytes !== null &&
             entry.rawBytes.byteLength > 166
-          const currentEpoch = needsEpoch ? await fetchCurrentEpoch(rpcUrl) : 0n
+          const currentEpoch = needsEpoch ? await fetchCurrentEpoch(rpcUrl).catch(() => null) : 0n
           // `simulatedFeeUnits = postFeeUnits - preFeeUnits` is already net of 1x on-chain
           // Token-2022 receipt fee from `vault/escrow -> relayerFeeAta`; apply 1x liquidation haircut.
           const { netAmount } = applyToken2022FeeHaircut({
@@ -3302,7 +3372,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
 
     // Hard per-tx outflow safety ceiling (protects against runaway sponsored rent creation)
     const maxRawOutflowLamports =
-      isSelfPaying && activeOpenPageIxs.length > 0
+      isSelfPaying && exactOpenPageIxs.length > 0
         ? MAX_SELF_PAY_OPEN_PAGE_DEFICIT_LAMPORTS
         : MAX_TX_OUTFLOW_LAMPORTS
     if (
@@ -3458,9 +3528,13 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
     // `waitForConfirmation` (up to ~46s). If a mandatory exact rollover lease was lost to
     // another live request, release the reservation and return `503 LANE_ROLLOVER_BUSY`.
     let proactiveDroppedOnRenew = false
+    const renewOpenPage = (req: Parameters<typeof guard.acquireOpenPageLock>[0]) =>
+      typeof guard.renewOpenPageLock === 'function'
+        ? guard.renewOpenPageLock(req)
+        : guard.acquireOpenPageLock(req)
     if (exactOpenPageLockLease) {
       const exactLeaseSnapshot = exactOpenPageLockLease
-      const exactRenew = await guard.acquireOpenPageLock({
+      const exactRenew = await renewOpenPage({
         cluster,
         poolId: exactLeaseSnapshot.poolId,
         laneIds: exactLeaseSnapshot.laneIds,
@@ -3479,21 +3553,22 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
         })
         lockHeld = false
         reservationId = undefined
+        const renewRetryAfter = exactRenew.retryAfterSec ?? 2
         return json(
           request,
           cfg.corsOrigins,
           {
             error: `Lane ${exactRenew.busyLaneId ?? exactLeaseSnapshot.laneIds[0] ?? 0} page rollover is already in progress; please retry shortly`,
             code: 'LANE_ROLLOVER_BUSY',
-            retryAfterSec: 2,
+            retryAfterSec: renewRetryAfter,
           },
           503,
-          { 'retry-after': '2' },
+          { 'retry-after': String(renewRetryAfter) },
         )
       }
     }
     if (proactiveOpenPageLockLease) {
-      const proRenew = await guard.acquireOpenPageLock({
+      const proRenew = await renewOpenPage({
         cluster,
         poolId: proactiveOpenPageLockLease.poolId,
         laneIds: proactiveOpenPageLockLease.laneIds,
@@ -3574,14 +3649,33 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
           request,
           cfg.corsOrigins,
           {
-            error: sanitizeError(
+            ok: true,
+            status: 'sent_unconfirmed',
+            code: 'BROADCAST_AMBIGUOUS',
+            warning: sanitizeError(
               sendErr,
               'Privacy relay broadcast status unknown; reservation held pending reconciliation',
             ),
-            code: 'BROADCAST_AMBIGUOUS',
+            cluster,
+            opKind: verdict.opKind,
+            instructionCount: verdict.audrenInstructions.length,
+            billingMode: isSelfPaying ? 'self_paying' : 'sponsored',
+            feeMode: isSelfPaying ? 'self_paying' : 'sponsored',
+            txVersion: txAttempt.signed.version,
+            txWireBytes: txAttempt.signed.wireLen,
+            accountCount: txAttempt.signed.accountCount,
+            relayerPubkey: relayer.pubkeyB58,
+            priorityFeeLamports: cappedPriority.toString(),
+            computeUnitLimit: txAttempt.cuLimit,
+            openedPagesCount: activeOpenPageIxs.length,
+            simulatedUnitsConsumed: sim.unitsConsumed,
+            simulatedCostLamports: simulatedCostLamports.toString(),
+            netSponsoredLamports: netSponsoredLamports.toString(),
             signature: deterministicSig,
+            solscanUrl: solscanTxUrl(deterministicSig, cluster),
+            explorerUrl: explorerTxUrl(deterministicSig, cluster),
           },
-          502,
+          202,
         )
       }
       throw sendErr
@@ -3615,6 +3709,18 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
             recordFailure: true,
           })
           .catch(() => {})
+        lockHeld = false
+        reservationId = undefined
+        return json(
+          request,
+          cfg.corsOrigins,
+          {
+            error: sanitizeError(confErr, 'Transaction reverted on-chain'),
+            code: 'TRANSACTION_REVERTED',
+            signature: sentSig,
+          },
+          422,
+        )
       } else {
         // Transaction was broadcast and confirmation timed out transiently — persist it in
         // `pending_broadcasts` so the cron reconciles actual confirmed vs reverted vs expired
@@ -3649,6 +3755,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
             opKind: verdict.opKind,
             instructionCount: verdict.audrenInstructions.length,
             billingMode: isSelfPaying ? 'self_paying' : 'sponsored',
+            feeMode: isSelfPaying ? 'self_paying' : 'sponsored',
             txVersion: txAttempt.signed.version,
             txWireBytes: txAttempt.signed.wireLen,
             accountCount: txAttempt.signed.accountCount,
@@ -3666,9 +3773,6 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
           202,
         )
       }
-      lockHeld = false
-      reservationId = undefined
-      throw confErr
     }
 
     // 9. Commit EXACT simulated cost into SQLite Durable Object & clear pending reservation.
@@ -3742,10 +3846,12 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
 
     return json(request, cfg.corsOrigins, {
       ok: true,
+      status: 'confirmed',
       cluster,
       opKind: verdict.opKind,
       instructionCount: verdict.audrenInstructions.length,
       billingMode: isSelfPaying ? 'self_paying' : 'sponsored',
+      feeMode: isSelfPaying ? 'self_paying' : 'sponsored',
       txVersion: txAttempt.signed.version,
       txWireBytes: txAttempt.signed.wireLen,
       accountCount: txAttempt.signed.accountCount,
@@ -3871,7 +3977,7 @@ async function reconcilePendingBroadcasts(env: Env): Promise<{ checked: number; 
           st &&
           st.err !== null &&
           st.err !== undefined &&
-          st.confirmationStatus !== 'processed'
+          (st.confirmationStatus === 'confirmed' || st.confirmationStatus === 'finalized')
         ) {
           if (await guard.settlePendingBroadcast({ signature: item.signature, outcome: 'failed' })) {
             settled += 1
@@ -3886,8 +3992,9 @@ async function reconcilePendingBroadcasts(env: Env): Promise<{ checked: number; 
             settled += 1
           }
         } else if (
-          (!st && item.lastValidBlockHeight > 0 && blockHeight > item.lastValidBlockHeight + 8) ||
-          now - item.createdAt > 180_000
+          !st &&
+          ((item.lastValidBlockHeight > 0 && blockHeight > item.lastValidBlockHeight + 8) ||
+            now - item.createdAt > 180_000)
         ) {
           if (await guard.settlePendingBroadcast({ signature: item.signature, outcome: 'expired' })) {
             settled += 1
@@ -3917,10 +4024,18 @@ async function runLockedAutoRefill(env: Env, cfg: ReturnType<typeof loadPolicyCo
 
 async function handleAdminRefill(request: Request, env: Env): Promise<Response> {
   const cfg = loadPolicyConfig(env)
-  const expected = env.RELAY_ADMIN_TOKEN?.trim()
-  const provided = request.headers.get('x-admin-token')?.trim()
-  if (!expected || !provided || !timingSafeEqualStrings(provided, expected)) {
-    return json(request, cfg.corsOrigins, { error: 'Unauthorized' }, 401)
+  const authStatus = verifyAdminToken(request, env)
+  if (authStatus === 'disabled') {
+    return json(request, cfg.corsOrigins, { error: 'Not found.', code: 'NOT_FOUND' }, 404)
+  }
+  if (authStatus === 'unauthorized') {
+    return json(
+      request,
+      cfg.corsOrigins,
+      { error: 'Valid admin Bearer token required.', code: 'AUTH_REQUIRED' },
+      401,
+      { 'www-authenticate': 'Bearer realm="audren-relay-admin"' },
+    )
   }
   try {
     const [reconcile, report] = await Promise.all([
@@ -3964,14 +4079,16 @@ export default {
 
     if (request.method === 'POST') {
       const clHeader = request.headers.get('content-length')
+      const maxBodyBytes =
+        url.pathname === '/v1/relay/submit' ? MAX_SUBMIT_BODY_BYTES : MAX_POST_BODY_BYTES
       if (clHeader !== null) {
         const cl = Number(clHeader)
-        if (Number.isFinite(cl) && cl > MAX_POST_BODY_BYTES) {
+        if (Number.isFinite(cl) && cl > maxBodyBytes) {
           return json(
             request,
             cfg.corsOrigins,
             {
-              error: `Request body exceeds ${MAX_POST_BODY_BYTES} byte limit`,
+              error: `Request body exceeds ${maxBodyBytes} byte limit`,
               code: 'PAYLOAD_TOO_LARGE',
             },
             413,
@@ -3983,6 +4100,7 @@ export default {
     if ((url.pathname === '/' || url.pathname === '/health') && request.method === 'GET') {
       return json(request, cfg.corsOrigins, {
         ok: true,
+        spec: 'audren-gateway/v1',
         version: RELAY_VERSION,
         service: 'audren-relay',
         domain: url.host,

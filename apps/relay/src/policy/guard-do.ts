@@ -844,23 +844,29 @@ export class RelayGuard extends DurableObject<Env> {
       return decision
     }
 
-    // TOCTOU protection: if our pre-sim lock expired and another live request acquired any of
-    // these nullifiers under a different `owner_token`, reject with 409 before authorizing spend.
+    // TOCTOU protection: if our pre-sim lock expired (0 rows) or was acquired by another live
+    // request under a different `owner_token`, fail closed with 409 before authorizing spend.
     if (req.lockOwner) {
       for (const nf of req.nullifiers) {
         const rows = this.sql
           .exec('SELECT owner_token FROM inflight_nullifiers WHERE nullifier = ?', nf)
           .toArray()
-        if (rows.length > 0) {
-          const existingOwner = String(rows[0]?.owner_token ?? '')
-          if (existingOwner !== '' && existingOwner !== req.lockOwner) {
-            return deny({
-              allowed: false,
-              status: 409,
-              code: 'DUPLICATE_NULLIFIER',
-              reason: 'This private note nullifier is already being submitted to Solana.',
-            })
-          }
+        if (rows.length === 0) {
+          return deny({
+            allowed: false,
+            status: 409,
+            code: 'DUPLICATE_NULLIFIER',
+            reason: 'Nullifier lock expired before authorization; please retry.',
+          })
+        }
+        const existingOwner = String(rows[0]?.owner_token ?? '')
+        if (existingOwner !== '' && existingOwner !== req.lockOwner) {
+          return deny({
+            allowed: false,
+            status: 409,
+            code: 'DUPLICATE_NULLIFIER',
+            reason: 'This private note nullifier is already being submitted to Solana.',
+          })
         }
       }
     }
@@ -885,7 +891,7 @@ export class RelayGuard extends DurableObject<Env> {
         ? Math.trunc(req.maxRevertBurnLamports)
         : 0
 
-    if (req.selfPaying || req.sponsoredLamports <= 0) {
+    if (req.selfPaying) {
       const committedBurst = Number(
         this.sql
           .exec(
@@ -1458,6 +1464,54 @@ export class RelayGuard extends DurableObject<Env> {
         key,
         req.leaseId,
         expiresAt,
+      )
+    }
+    return { allowed: true }
+  }
+
+  /**
+   * Strictly renew an existing active `OpenPage` lease owned by `req.leaseId`.
+   * Unlike `acquireOpenPageLock`, fails closed (`allowed: false`) if the lease expired or was
+   * released/taken by another request during slow simulation, preventing stale deficit broadcasts.
+   */
+  async renewOpenPageLock(req: OpenPageLockAcquireRequest): Promise<OpenPageLockAcquireResult> {
+    const uniqueLanes = [
+      ...new Set(req.laneIds.map((l) => Math.trunc(l)).filter((l) => Number.isInteger(l) && l >= 0)),
+    ]
+    if (uniqueLanes.length === 0) return { allowed: true }
+
+    const now = Date.now()
+    this.sql.exec('DELETE FROM open_page_locks WHERE expires_at <= ?', now)
+
+    for (const laneId of uniqueLanes) {
+      const key = `${req.cluster}:${req.poolId}:${laneId}`
+      const rows = this.sql
+        .exec('SELECT lease_id, expires_at FROM open_page_locks WHERE lane_key = ?', key)
+        .toArray()
+      const row = rows[0]
+      if (!row || String(row.lease_id) !== req.leaseId || Number(row.expires_at ?? 0) <= now) {
+        const remainingMs = row && Number(row.expires_at ?? 0) > now ? Number(row.expires_at) - now : 2_000
+        return {
+          allowed: false,
+          busyLaneId: laneId,
+          retryAfterSec: Math.min(Math.max(Math.ceil(remainingMs / 1000), 1), 15),
+        }
+      }
+    }
+
+    const rawTtl =
+      typeof req.ttlMs === 'number' && Number.isFinite(req.ttlMs)
+        ? req.ttlMs
+        : OPEN_PAGE_LOCK_TTL_MS
+    const ttlMs = Math.min(Math.max(Math.trunc(rawTtl), 1), 60_000)
+    const expiresAt = now + ttlMs
+    for (const laneId of uniqueLanes) {
+      const key = `${req.cluster}:${req.poolId}:${laneId}`
+      this.sql.exec(
+        'UPDATE open_page_locks SET expires_at = ? WHERE lane_key = ? AND lease_id = ?',
+        expiresAt,
+        key,
+        req.leaseId,
       )
     }
     return { allowed: true }

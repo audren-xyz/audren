@@ -1,113 +1,236 @@
 # Deploy Your Own Audren Gateway (`audren-gateway/v1`)
 
-Audren is **100% gateway-agnostic** and **zero-crank**. Users can transact directly via self-paid wallets (or one-time session wallets) with zero intermediaries, use a hosted reference gateway, or point any wallet or SDK at an independent operator's **Audren Gateway**.
+Audren is **100% gateway-agnostic** and **zero-crank**. Users can submit transactions directly from self-paid wallets (or one-time burner wallets) with zero intermediaries, use a hosted reference gateway, or point any wallet or SDK at an independent operator's **Audren Gateway**.
 
-A Gateway acts purely as an optional **Solana fee payer / cosigner** (`accounts[0]`) for `Transact` (`Tag 5`) and `ExecViaEscrow` (`Tag 6`) transactions, separating the user's public wallet from the on-chain fee-payer field so users can transact with zero SOL. Gateways **never** receive user spending keys or viewing keys, **never** take custody of user funds, and **never** require DEX aggregator API keys (wallets route Jupiter, DFlow, OKX, Titan, Bedrock, or Kamino client-side via `AudrenSwapRouter` and submit standard Audren instructions).
+A Gateway acts purely as an optional **Solana fee payer / cosigner** (`accounts[0]`) for `Transact` (`Tag 5`) and `ExecViaEscrow` (`Tag 6`) transactions, separating the user's public wallet from the on-chain fee-payer field so users can transact with zero SOL. Gateways **never** receive user spending keys or user viewing keys, **never** take custody of user funds, and **never** require DEX aggregator API keys (application and wallet backends route Jupiter, DFlow, OKX, Titan, and Bedrock server-side via `AudrenSwapRouter` and compose DeFi CPIs like Kamino Lending & Vaults via `prepareExecViaEscrowAction`, then submit standard Audren instructions).
 
-The standalone, non-opinionated Gateway v1 reference implementation, normative specification, signed OFAC/multi-feed screening publisher, and 24-check conformance CLI live in **[`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)**.
+The standalone, non-opinionated Gateway v1 reference implementation, normative specification (`spec/gateway-v1.md` + `spec/openapi.yaml`), signed OFAC/multi-feed screening publisher (`@audren-xyz/gateway-screening-publisher`), and 24-check conformance CLI (`@audren-xyz/gateway-conformance`) live in **[`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)**.
 
 ---
 
-## Option A — Interactive Visual Policy Builder & One-Click Cloudflare Deploy
+## Standalone `audren-xyz/gateway` vs Bundled `apps/relay`
 
-Use the interactive policy builder at **[`https://audren.xyz/gateways/`](https://audren.xyz/gateways/)** to pick your cluster (`mainnet` or `devnet`), commercial fee model, optional compliance/auth middlewares, and target programs, download a ready-to-deploy `wrangler.prod.jsonc`, and test your live gateway directly in the Web Vault via `/demo/?gateway=<url>&cluster=<cluster>`.
+| Dimension | Standalone [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) (Recommended) | Bundled `apps/relay/` (in `audren-xyz/audren`) |
+|---|---|---|
+| Cluster scope | Single cluster per Worker (`CLUSTER="mainnet"` or `"devnet"`) | Multi-cluster (`?cluster=mainnet\|devnet`) |
+| Hosted references | `https://gateway.audren.xyz` (Mainnet), `https://devnet-relay.audren.xyz` (Devnet) | `https://relay.audren.xyz` (default `AUDREN_DEFAULT_RELAY_URL`) |
+| Commercial fee models | All 4 (`free`, `onchain`, `offchain`, `hybrid`) + cold `FEE_OWNER_PUBKEY` | Hybrid self-paying + bounded sponsorship |
+| Compliance & VIP hooks | Built-in opt-in GeoIP, API-Key/JWKS JWT, signed R2 OFAC screening, zero-PII R2/webhook audit, + 6 recipes (`holdings-threshold-gate`, `x402`, `kyc`, `realtime-risk-api`, `poi-verifier`, `tiered-toll`) | Core firewall & anti-abuse only |
+| Swap proxy routes | Zero swap API keys needed (pure `audren-gateway/v1`) | Includes `/v1/swap/*` proxy routes for `audren.xyz` |
+| Conformance target | 24/24 `@audren-xyz/gateway-conformance` | Core firewall, security headers, and error-code parity |
 
-You can also deploy the standalone `cloudflare/` package directly via Cloudflare's one-click button:
+Independent operators should always clone and deploy **[`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)**.
+
+---
+
+## Cryptographic Privacy & Encrypted-Memo Blindness
+
+- **Spending keys & shielded balances:** Never leave the user's device. The Gateway only receives unsigned `Transact` (`Tag 5`) or `ExecViaEscrow` (`Tag 6`) instructions plus optional `setupAtas` / allowlisted zero-signer `preInstructions`.
+- **Encrypted `106 B` memos & `14 B` `payment_id`:** Every shielded output memo (`34 B` header/AAD + `72 B` AEAD ciphertext) encrypts the note opening and optional `14 B` `payment_id` invoice/memo reference to the recipient's X25519 viewing key. Even when an operator configures a read-only `RELAYER_FVK_JSON` to accept shielded `cm2` fee notes, that key can **only** decrypt the operator's own `cm2` fee note — the user's recipient (`cm0`), change (`cm1`), and `14 B` `payment_id` stay cryptographically opaque.
+- **Public boundary:** Public withdrawals (`Tag 5`, `ASSET_MODE_PUBLIC`) and DeFi CPIs (`Tag 6`, `ExecViaEscrow`) expose their public destination/router accounts by design; Layer 1 address screening (`screen.ts`) operates strictly on those public accounts (plus pre-/post-simulation SPL/Token-2022 `owner`, `delegate`, and `closeAuthority` fields).
+- **Mode 3 Holdings Gate privacy boundary:** Verifying live `NullifierPDA` unspentness shares the backing note nullifier(s) with the Gateway (allowing it to observe if that specific note is later spent on-chain). Users can isolate future spends by rotating the note via a private `Transact` self-transfer. Audit logs (`audit.ts`) mark proof-only Mode 3 requests as `anonymousIdentity: true` so `country` is always redacted (`null`).
+- **Telemetry:** Cloudflare `observability` is disabled (`{ "enabled": false }`). Client IPs are read strictly from `cf-connecting-ip`, IPv6 is masked to `/64`, and IP hashes use an ephemeral per-UTC-day 32-byte random salt kept strictly in Durable Object RAM (never persisted to SQLite).
+
+---
+
+## Option A — Interactive Policy Builder & One-Click Cloudflare Deploy
+
+Use the interactive policy builder at **[`https://audren.xyz/gateways/`](https://audren.xyz/gateways/)** to configure your cluster (`mainnet` or `devnet`), commercial fee model, GeoIP, API-key/JWT auth, Ed25519-signed OFAC screening, Mode 3 ZK holdings gate, and advanced budgets/rate limits, download `wrangler.prod.jsonc` and `.dev.vars`, and test your deployed Gateway directly in the Web Vault (`/demo/?gateway=<url>&cluster=<cluster>`).
+
+One-click Cloudflare Workers deploy (forks `audren-xyz/gateway/cloudflare` with the SQLite `RelayGuard` Durable Object pre-wired):
 `https://deploy.workers.cloudflare.com/?url=https://github.com/audren-xyz/gateway/tree/main/cloudflare`
 
+> Add `RPC_URL` and `RELAYER_SECRETS_JSON` (as a JSON array `["<base64_32_or_64_byte_key>"]`) as Worker secrets, and create R2 buckets first if enabling signed screening or R2 audit archival.
+
 ---
 
-## Option B — CLI Deployment (`audren-xyz/gateway`)
+## Option B1 — Devnet Quickstart (`wrangler.jsonc`, < 5 Minutes)
 
-Each deployment serves **one Solana cluster** (`CLUSTER="mainnet"` or `CLUSTER="devnet"`), ships 100% neutral by default (all compliance/auth/audit hooks disabled), and stays under `150 KiB` gzipped on Cloudflare Workers + SQLite Durable Object (`RelayGuard`).
-
-### Step 1 — Clone & Install
-
-Requires Node `>= 22.13` and `pnpm 10`:
+Requires **Node `>= 22.13`**, **`pnpm 10`**, Solana CLI (`solana-keygen`, `solana`), and a Cloudflare account.
 
 ```bash
+# 1. Clone, install with pnpm 10, verify tests, and log in to Cloudflare
 git clone https://github.com/audren-xyz/gateway.git
 cd gateway/cloudflare
-pnpm install
-```
+npx --yes pnpm@10 install --frozen-lockfile
+npx --yes pnpm@10 run typecheck && npx --yes pnpm@10 test
+npx --yes pnpm@10 exec wrangler login
 
-### Step 2 — Deploy the Worker, Generate & Fund a Dedicated Hot Fee-Payer Keypair, and Set Secrets
+# 2. Deploy the default neutral Devnet Worker first so Cloudflare creates the service
+npx --yes pnpm@10 exec wrangler deploy --dry-run
+npx --yes pnpm@10 run deploy
 
-Never reuse a personal wallet as a hot fee payer. Keep only a small SOL fee float (`~0.25 SOL`, minimum `0.02 SOL` to stay above `LOW_BALANCE`) in your rotating hot fee payers (`RELAYER_SECRETS_JSON`) and optionally route all collected tolls to a separate hardware/multisig `FEE_OWNER_PUBKEY`.
+# 3. Generate a dedicated hot fee-payer outside the repo and airdrop Devnet SOL
+umask 077 && mkdir -p ~/.config/audren-gateway-devnet
+solana-keygen new --no-bip39-passphrase -o ~/.config/audren-gateway-devnet/hot-payer.json
+solana airdrop 2 "$(solana-keygen pubkey ~/.config/audren-gateway-devnet/hot-payer.json)" --url devnet
+HOT_SECRET_B64=$(node -e 'console.log(Buffer.from(JSON.parse(require("fs").readFileSync(process.env.HOME+"/.config/audren-gateway-devnet/hot-payer.json","utf8"))).toString("base64"))')
 
-First run `pnpm run deploy` so Cloudflare creates the Worker service (if your config enables R2 screening/audit buckets, create them first with `pnpm exec wrangler r2 bucket create` and upload the initial signed screening snapshot plus `SCREENING_SIGNING_PUBKEY_HEX` before deploying), then generate and fund the hot payer and upload secrets:
+# 4. Attach required secrets
+printf '%s' "https://your-devnet-rpc.example.com" | npx --yes pnpm@10 exec wrangler secret put RPC_URL
+printf '["%s"]' "$HOT_SECRET_B64" | npx --yes pnpm@10 exec wrangler secret put RELAYER_SECRETS_JSON
 
-```bash
-# 1. Verify tests and deploy the Worker so Cloudflare registers the service
-pnpm typecheck && pnpm test
-pnpm run deploy
-
-# 2. Generate and fund a dedicated hot fee-payer keypair (gitignored by .gitignore)
-solana-keygen new --no-bip39-passphrase -o hot-payer.json
-# Devnet:
-solana airdrop 1 "$(solana-keygen pubkey hot-payer.json)" --url devnet
-# Mainnet: transfer ~0.25 SOL to $(solana-keygen pubkey hot-payer.json)
-HOT_SECRET_B64=$(node -e 'console.log(Buffer.from(JSON.parse(require("fs").readFileSync("hot-payer.json","utf8"))).toString("base64"))')
-
-# 3. Upload required secrets (never commit to git):
-printf '%s' "https://your-solana-rpc.example.com" | pnpm exec wrangler secret put RPC_URL
-printf '["%s"]' "$HOT_SECRET_B64" | pnpm exec wrangler secret put RELAYER_SECRETS_JSON
-
-# Optional secrets:
-# pnpm exec wrangler secret put SEND_RPC_URL          # Dedicated staked SWQoS / Jito / Sender landing RPC
-# pnpm exec wrangler secret put RELAYER_FVK_JSON      # Read-only FVK for shielded cm2 transfer fees
-# pnpm exec wrangler secret put PRICE_FEED_API_KEY    # API key for live non-WSOL price oracle (PRICE_FEED_URL)
-# pnpm exec wrangler secret put API_KEYS_JSON         # SHA-256 hashed caller API keys + per-caller overrides
-# pnpm exec wrangler secret put ADMIN_TOKEN           # Enables GET /v1/stats and POST /v1/admin/refill
-```
-
-For shielded `cm2` private transfer fees, keep your gateway's Audren master seed **offline** and export **only** its read-only Mode 2 `FullViewingKey` JSON (`{ "spendPkHex", "nkHex", "viewSkHex", "viewPkHex" }`) into the Worker secret `RELAYER_FVK_JSON`.
-
-### Step 3 — Choose Your Operator Policy Rules
-
-Choose your operator policy in `wrangler.jsonc` (or gitignored `wrangler.prod.jsonc`):
-
-- **4 Commercial Fee Models (`FEE_MODEL`):**
-  - `free` — Sponsor Solana transaction fees, priority fees, and rent under per-IP and daily SOL budgets (`MAX_DAILY_SPONSORED_SOL`, `SPONSORED_PER_IP_PER_HOUR`, `SPONSORED_PER_IP_PER_DAY`, `SPONSORED_COOLDOWN_SEC`).
-  - `offchain` — Require API key or Bearer JWT (`AUTH_REQUIRED` forced `true`) and monetize via subscriptions, Stripe, or enterprise plans.
-  - `onchain` — Collect self-paying flat tolls, percentage bps (including `EXEC_FLAG_FEE_ON_OUTPUT` swap tolls), and dynamic `costMultiplierBps` floors directly on-chain (`FEE_SCHEDULE_JSON`, `SELF_PAY_MARGIN_BPS`, optional cold `FEE_OWNER_PUBKEY`).
-  - `hybrid` — Self-paying on-chain fees with optional bounded onboarding (`ALLOW_PUBLIC_ONBOARDING_SUBSIDY`) and micro-transaction (`ALLOW_MICRO_SUBSIDY`) sponsorship.
-- **4 Built-In Opt-In Middlewares (`cloudflare/src/hooks/`):**
-  - `geo.ts` — `BLOCKED_COUNTRIES`, `BLOCKED_US_STATES`, `BLOCK_TOR_EXIT`, `GEO_FAIL_CLOSED`, `GEO_BLOCK_INFO`.
-  - `auth.ts` — `AUTH_MODE` (`none | apikey | jwt | either`), `AUTH_REQUIRED`, `REQUIRE_AUTH_ON_INFO`, `API_KEYS_JSON`, `JWT_JWKS_URL`, `JWT_ISSUER`, `JWT_AUDIENCE`, `JWT_REQUIRED_CLAIMS_JSON`, `JWT_ALLOWED_ALGS`, `JWT_RATE_LIMIT_PER_MIN`.
-    - **JWT algorithm hardening:** `auth.ts` unconditionally rejects `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `HS256`, and `none`, and allows only `EdDSA`, `ES256`, and `RS256`. Configure your IdP to sign tokens with **`EdDSA`** or **`ES256`** and pin `JWT_ALLOWED_ALGS="EdDSA,ES256"` so the gateway rejects all six RFC 7518 RSA JWS algorithms (`RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`) even if your IdP publishes RSA keys in its JWKS — or prefer SHA-256 hashed `API_KEYS_JSON` (`AUTH_MODE=apikey`) to eliminate asymmetric JWT verification entirely.
-  - `screen.ts` — Ed25519-verified Layer 1 address screening (`audren-gateway-screen-v1`, configured via `SCREENING_ENABLED`, `SCREENING_LIST_URL`, `SCREENING_SIGNING_PUBKEY_HEX`, `SCREENING_MAX_AGE_SEC`) over public-boundary `tx.involvedAddresses` (direct recipients, target programs, router accounts, plus pre-/post-simulation decoded SPL/Token-2022 `owner`, `delegate`, and `closeAuthority` pubkeys; purely shielded private transfers have zero public counterparty addresses). Returns opaque `403 POLICY_DENIED` on match and fails closed `503 SCREENING_UNAVAILABLE` on missing/stale snapshots. Publish signed OFAC + multi-feed snapshots with `npx --yes @audren-xyz/gateway-screening-publisher` (`tools/screening-publisher/`) and schedule refreshes within `SCREENING_MAX_AGE_SEC`.
-  - `audit.ts` — Zero-PII async R2 / webhook archival (`onAfterSubmit` in `ctx.waitUntil()`, zero IP or nullifier fields; records `country` only on authenticated requests).
-- **6 Drop-In Operator Recipes (`cloudflare/src/hooks/examples/`):**
-  - `tiered-toll.ts` (partner router `0 bps` discounts & caller tiers), `x402-micropayment.ts` (HTTP `402` per-request micropayments), `kyc-attestation.ts` (KYC tiers & public withdrawal caps), `realtime-risk-api.ts` (fail-closed external risk API), `poi-verifier.ts` (Layer 2 Proof-of-Innocence hook consuming `tx.innocenceProof`), and `holdings-threshold-gate.ts` (Mode 3 live ZK proof of holdings `X-Audren-Holdings-Proof` gate verified in pure JS with zero WASM; note live unspentness shares backing note nullifier(s) with the gateway).
-
-All 15 Core Firewall invariants (strict `Tag 5` / `Tag 6` allowlist, single fee-payer signer isolation, canonical `GlobalRootHistory` `audren_roots` read-only full-exit check, ElGamal Registry ban, cold `FEE_OWNER_PUBKEY` enforcement, discriminator-locked `preInstructions`, slot-pinned simulation with exact `OpenPage` deficit tightening and `setupAtas` convergence, tight CU & unaudited-router priority-fee clamping, and global daily revert-burn circuit breaker) are enforced unconditionally in core and cannot be weakened by hooks.
-
-### Step 4 — Re-deploy After Policy Edits & Run the 24-Check Conformance Suite
-
-```bash
-pnpm run deploy        # or `pnpm run deploy:prod` if using gitignored wrangler.prod.jsonc (pass `--config wrangler.prod.jsonc` to `wrangler secret put` too)
-npx --yes @audren-xyz/gateway-conformance --url https://audren-gateway.<your-subdomain>.workers.dev --cluster devnet
+# 5. Verify all 24 audren-gateway/v1 conformance checks
+npx --yes @audren-xyz/gateway-conformance \
+  --url https://audren-gateway.<your-subdomain>.workers.dev \
+  --cluster devnet
 ```
 
 ---
 
-## Step 5 — Connect Wallets & SDKs to Your Gateway
+## Option B2 — Mainnet Production Runbook (`wrangler.prod.jsonc`)
 
-- **In the Audren Web Vault (`/demo/`):** Click **Use your own gateway** (or open `https://audren.xyz/demo/?gateway=https://your-gateway.workers.dev&cluster=mainnet`), optionally add an origin-scoped session `x-api-key`, `Bearer` JWT, or `X-Audren-Holdings-Proof` Mode 3 header, and save.
-- **In `@audren-xyz/sdk`:**
+Never reuse a Devnet Worker name, Durable Object namespace, or personal wallet on Mainnet. Always create R2 buckets and upload the initial signed screening snapshot **before** deploying when `SCREENING_ENABLED="true"`, deploy the Worker **before** attaching secrets, and pass `--config wrangler.prod.jsonc` to every `wrangler` command.
 
-```ts
-import { AudrenGatewayClient } from '@audren-xyz/sdk';
+```bash
+# 1. Clone, install, verify, and create gitignored wrangler.prod.jsonc
+git clone https://github.com/audren-xyz/gateway.git
+cd gateway/cloudflare
+npx --yes pnpm@10 install --frozen-lockfile
+npx --yes pnpm@10 run typecheck && npx --yes pnpm@10 test
+npx --yes pnpm@10 exec wrangler login
+cp wrangler.jsonc wrangler.prod.jsonc
+# Or download wrangler.prod.jsonc directly from https://audren.xyz/gateways/
 
-const gateway = new AudrenGatewayClient('https://your-gateway.workers.dev', {
-  // Optional: apiKey, bearerToken, or Mode 3 holdingsProof (ThresholdBalanceProof | string)
-});
-const info = await gateway.getInfo('mainnet');
-console.log('Gateway spec:', info.spec);
-console.log('Fee payer:', info.relayerPubkey);
-console.log('Fee owner:', info.feeOwner);
-console.log('GlobalRootHistory PDA:', info.rootsPda);
+# 2. (If SCREENING_ENABLED="true") Create R2 bucket, generate Ed25519 key outside repo, and upload snapshot
+umask 077 && mkdir -p ~/.config/audren-gateway-mainnet
+npx --yes @audren-xyz/gateway-screening-publisher --generate-key > ~/.config/audren-gateway-mainnet/screening-key.json
+node -p 'JSON.parse(require("fs").readFileSync(process.env.HOME+"/.config/audren-gateway-mainnet/screening-key.json","utf8")).signingPubkeyHex'
+# Paste that 64-hex signingPubkeyHex into SCREENING_SIGNING_PUBKEY_HEX in wrangler.prod.jsonc
+# (NEVER upload signingKeySeedHex to the Worker!)
+npx --yes pnpm@10 exec wrangler r2 bucket create audren-mainnet-screening --config wrangler.prod.jsonc
+SCREENING_SIGNING_KEY_HEX=$(node -p 'JSON.parse(require("fs").readFileSync(process.env.HOME+"/.config/audren-gateway-mainnet/screening-key.json","utf8")).signingKeySeedHex') \
+  npx --yes @audren-xyz/gateway-screening-publisher --out ~/.config/audren-gateway-mainnet/ofac-solana.json --min-addresses 1
+npx --yes pnpm@10 exec wrangler r2 object put audren-mainnet-screening/screening/ofac-solana.json \
+  --file ~/.config/audren-gateway-mainnet/ofac-solana.json --content-type application/json --remote --config wrangler.prod.jsonc
+
+# 3. Verify bundle size (< 150 KiB gzipped) and deploy Mainnet Worker FIRST
+npx --yes pnpm@10 exec wrangler deploy --dry-run --config wrangler.prod.jsonc
+npx --yes pnpm@10 run deploy:prod
+
+# 4. Generate & fund dedicated hot fee-payer (~0.25 SOL recommended; 0.02 SOL is LOW_BALANCE cutoff)
+solana-keygen new --no-bip39-passphrase -o ~/.config/audren-gateway-mainnet/hot-payer.json
+solana-keygen pubkey ~/.config/audren-gateway-mainnet/hot-payer.json
+# Transfer ~0.25 SOL on Mainnet to that pubkey (optionally add 2..4 keys to RELAYER_SECRETS_JSON for parallel lane isolation)
+HOT_SECRET_B64=$(node -e 'console.log(Buffer.from(JSON.parse(require("fs").readFileSync(process.env.HOME+"/.config/audren-gateway-mainnet/hot-payer.json","utf8"))).toString("base64"))')
+
+# 5. Attach required & optional Worker secrets (ALWAYS with --config wrangler.prod.jsonc)
+printf '%s' "https://your-mainnet-rpc.example.com" | npx --yes pnpm@10 exec wrangler secret put RPC_URL --config wrangler.prod.jsonc
+printf '["%s"]' "$HOT_SECRET_B64" | npx --yes pnpm@10 exec wrangler secret put RELAYER_SECRETS_JSON --config wrangler.prod.jsonc
+# Optional secrets:
+# printf '%s' "https://your-staked-send-rpc.example.com" | npx --yes pnpm@10 exec wrangler secret put SEND_RPC_URL --config wrangler.prod.jsonc
+# printf '%s' "$FVK_JSON"           | npx --yes pnpm@10 exec wrangler secret put RELAYER_FVK_JSON --config wrangler.prod.jsonc
+# printf '%s' "<api-key>"           | npx --yes pnpm@10 exec wrangler secret put PRICE_FEED_API_KEY --config wrangler.prod.jsonc
+# printf '%s' "$API_KEYS_JSON"      | npx --yes pnpm@10 exec wrangler secret put API_KEYS_JSON --config wrangler.prod.jsonc
+# printf '%s' "$ADMIN_BEARER"       | npx --yes pnpm@10 exec wrangler secret put ADMIN_TOKEN --config wrangler.prod.jsonc
+# printf '%s' "https://siem/hook"   | npx --yes pnpm@10 exec wrangler secret put AUDIT_WEBHOOK_URL --config wrangler.prod.jsonc
+# printf '%s' "Bearer <secret>"     | npx --yes pnpm@10 exec wrangler secret put AUDIT_WEBHOOK_AUTH --config wrangler.prod.jsonc
+
+# 6. Run the full 24-check conformance suite (pass --api-key / --bearer / --holdings-proof / --test-blocked-address as applicable)
+npx --yes @audren-xyz/gateway-conformance \
+  --url https://audren-gateway-mainnet.<your-subdomain>.workers.dev \
+  --cluster mainnet \
+  --test-blocked-address "<SANCTIONED_SOL_PUBKEY>"
 ```
 
-> **Bundled `apps/relay/` worker:** For documentation on the bundled multi-cluster worker in this repository, see [`apps/relay/README.md`](../apps/relay/README.md). Independent operators should always start from [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway).
+When `SCREENING_ENABLED="true"`, schedule snapshot refreshes well inside `SCREENING_MAX_AGE_SEC` (`86400` s default) so the Gateway never fails closed with `503 SCREENING_UNAVAILABLE` (see `.github/workflows/publish-screening.yml` in `audren-xyz/gateway`, running every 6 hours).
+
+---
+
+## Mode 3 ZK Holdings Gate (VIP / Token-Gated Relay)
+
+Operators can sponsor free VIP transactions (`mode: 'sponsor_if_proven'`) or enforce strict token-gated access (`mode: 'require_proof'`) using **`cloudflare/src/hooks/examples/holdings-threshold-gate.ts`** with zero WASM (`@noble/curves/bn254` pure JS + 1 batched Solana RPC call):
+
+```ts
+// cloudflare/src/hooks/index.ts
+import { WSOL_MINT } from '@audren-xyz/sdk';
+import { createHoldingsThresholdGateHook } from './examples/holdings-threshold-gate';
+
+export const CUSTOM_HOOKS = [
+  createHoldingsThresholdGateHook({
+    mint: WSOL_MINT,
+    minThreshold: 20_000_000_000n, // >= 20 SOL (or 1n for hidden-asset ownership)
+    verifierDomain: 'gateway.myapp.com',
+    mode: 'sponsor_if_proven', // or 'require_proof'
+    grantFeeExempt: true,
+    tierLabel: 'vip_sol',
+    maxSimulatedCostLamports: 15_000_000n, // rent-arbitrage guard when grantFeeExempt: true
+    challengeBucketSec: 300,
+    requireExpiry: true,
+    maxRootAgeSlots: 500,
+    maxSubProofs: 4,
+    maxProofAgeSec: 600,
+    rateLimitPerMin: 30, // cross-isolate proof-bound nullifier hash bucket
+    maxVerifyAttemptsPerIpPerMin: 20, // pre-pairing IP throttle
+  }),
+];
+```
+
+- **Auto-CORS:** Gateway core automatically appends `x-audren-holdings-proof` to `Access-Control-Allow-Headers` whenever any registered hook advertises `holdingsGateInfo` (no manual `CORS_EXTRA_ALLOW_HEADERS` edit needed).
+- **Automatic client discovery:** Wallets and `@audren-xyz/sdk/prover` read `policy.holdingsGate` from `GET /v1/info`, generate the time-bucketed proof in one call via `proveHoldingsForGateway()`, and attach `X-Audren-Holdings-Proof` on `/v1/fee-quote` and `/v1/relay/submit`.
+- **Conformance testing gated instances:** Pass `--holdings-proof <header>` to `npx --yes @audren-xyz/gateway-conformance` to verify all 24 checks against a `require_proof` Gateway.
+
+---
+
+## Complete Policy & Secret Reference
+
+### Non-Secret Wrangler Vars (`wrangler.prod.jsonc`)
+
+- **Network & Scope:** `CLUSTER` (`mainnet | devnet`), `ENVIRONMENT`, `PROGRAM_ID`, `ALLOWED_POOL_IDS`, `ALLOWED_TARGET_PROGRAMS`, `ALLOWED_PRE_IX_RULES_JSON` (discriminator + `maxDataLen` lock array for Tag 6 `preInstructions`), `TERMS_URL`, `POLICY_URL`.
+- **Commercial Fee Models (`FEE_MODEL`):** `free`, `onchain`, `offchain`, `hybrid`; `FEE_OWNER_PUBKEY` (optional cold hardware/multisig treasury), `FEE_SCHEDULE_JSON`, `SELF_PAY_MARGIN_BPS`, `SELF_PAY_FEE_MINTS`, `PRICE_FEED_URL`, `ALLOW_PUBLIC_ONBOARDING_SUBSIDY`, `ALLOW_MICRO_SUBSIDY`.
+- **Budgets & Anti-Abuse (`RelayGuard` SQLite DO):** `MAX_DAILY_SPONSORED_SOL` (default `0.05` Mainnet / `1.0` Devnet), `MAX_DAILY_EXEMPT_SOL` (caps daily fee-exempt spend across API-key, JWT, and Mode 3 VIP holders), `MAX_DAILY_REVERT_BURN_SOL` (global daily confirmed-revert circuit breaker), `SPONSORED_PER_IP_PER_HOUR`, `SPONSORED_PER_IP_PER_DAY`, `SPONSORED_COOLDOWN_SEC`, `SELF_PAY_PER_IP_PER_10M`, `JWT_RATE_LIMIT_PER_MIN`.
+- **GeoIP (`geo.ts`):** `BLOCKED_COUNTRIES` (2-letter ISO), `BLOCKED_US_STATES` (2-letter US postal), `BLOCK_TOR_EXIT`, `GEO_FAIL_CLOSED`, `GEO_BLOCK_INFO`.
+- **Authentication (`auth.ts`):** `AUTH_MODE` (`none | apikey | jwt | either`), `AUTH_REQUIRED`, `REQUIRE_AUTH_ON_INFO`, `JWT_JWKS_URL`, `JWT_ISSUER`, `JWT_AUDIENCE`, `JWT_REQUIRED_CLAIMS_JSON`, `JWT_ALLOWED_ALGS` (pin `"EdDSA,ES256"` to reject all RSA JWS algorithms; `none` and `HS*` are unconditionally rejected).
+- **Screening (`screen.ts`):** `SCREENING_ENABLED`, `SCREENING_LIST_URL` (`r2://...` or `https://...`), `SCREENING_SIGNING_PUBKEY_HEX`, `SCREENING_MAX_AGE_SEC`.
+- **CORS & Background Crons:** `CORS_ORIGINS`, `CORS_EXTRA_ALLOW_HEADERS`, `ENABLE_REFILL_CRON` (+ `REFILL_MIN_SOL` for hot payer WSOL auto-unwrap), `ENABLE_OPEN_PAGE_LOOKAHEAD_CRON` (warm-path `OpenPage` pre-opener at `>= 90%` occupancy).
+
+### Worker Secrets (`wrangler secret put`)
+
+- **Required:** `RPC_URL`, `RELAYER_SECRETS_JSON` (`["<base64_key>", ...]`).
+- **Optional:** `SEND_RPC_URL` (SWQoS / Jito / Sender landing), `RELAYER_FVK_JSON` (read-only Mode 2 FVK for shielded `cm2` fees & 4-merge batches), `PRICE_FEED_API_KEY`, `API_KEYS_JSON` (SHA-256 hashed keys), `ADMIN_TOKEN` (enables `GET /v1/stats` & `POST /v1/admin/refill` via Bearer auth), `AUDIT_WEBHOOK_URL`, `AUDIT_WEBHOOK_AUTH`.
+
+All **15 Core Firewall invariants** (strict `Tag 5`/`Tag 6` allowlist, single fee-payer signer isolation, canonical `GlobalRootHistory` `audren_roots` read-only full-exit check, ElGamal Registry ban, cold `FEE_OWNER_PUBKEY` enforcement, discriminator-locked `preInstructions`, slot-pinned simulation with deterministic `minExpectedCostLamports` & exact `OpenPage` deficit tightening, tight CU & unaudited-router priority-fee clamping, and global daily revert-burn circuit breaker) are enforced unconditionally in core and cannot be weakened by hooks.
+
+---
+
+## Connect Wallets & `@audren-xyz/sdk@1.5.14`
+
+- **Audren Web Vault (`/demo/`):** Click **Use your own gateway** (or open `https://audren.xyz/demo/?gateway=https://your-gateway.workers.dev&cluster=mainnet`), optionally attach a session `x-api-key`, `Bearer` JWT, or Mode 3 `X-Audren-Holdings-Proof` header, and save.
+- **TypeScript SDK (`npm install --save-exact @audren-xyz/sdk@1.5.14`):**
+
+```ts
+import {
+  AUDREN_DEFAULT_GATEWAY_URL,
+  AudrenGatewayClient,
+} from '@audren-xyz/sdk';
+import {
+  AudrenWasmProver,
+  proveHoldingsForGateway,
+} from '@audren-xyz/sdk/prover';
+
+// 1. Discover Gateway capabilities and optional Mode 3 VIP gate
+const gateway = new AudrenGatewayClient(AUDREN_DEFAULT_GATEWAY_URL);
+const info = await gateway.getInfo('mainnet');
+console.log(info.spec, info.feeModel, info.relayerPubkey, info.feeOwner, info.rootsPda);
+
+// 2. If the Gateway advertises policy.holdingsGate, prove holdings in 1 call (zero manual challenge wiring)
+if (info.policy?.holdingsGate) {
+  const prover = await AudrenWasmProver.init();
+  try {
+    const { header } = await proveHoldingsForGateway(prover, gateway, {
+      rpcUrl: 'https://your-solana-mainnet-rpc.example.com',
+      keys,
+      store,
+      cluster: 'mainnet',
+      gatewayInfo: info,
+    });
+    const vipGateway = new AudrenGatewayClient(AUDREN_DEFAULT_GATEWAY_URL, {
+      holdingsProof: header,
+    });
+    const quote = await vipGateway.getFeeQuote({ op: 'transfer', mint: info.policy.holdingsGate.mint });
+    console.log('VIP quote:', quote.billingMode, quote.relayerFee);
+  } finally {
+    prover.dispose();
+  }
+}
+```

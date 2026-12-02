@@ -7,6 +7,7 @@ import {
   ASSOCIATED_TOKEN_PROGRAM_ID,
   AUDREN_AUDITED_SWAP_ROUTERS,
   AUDREN_DEFAULT_DEVNET_RELAY_URL,
+  AUDREN_DEFAULT_GATEWAY_URL,
   AUDREN_DEFAULT_RELAY_URL,
   AUDREN_ERRORS,
   AUDREN_PROGRAM_ID,
@@ -13499,8 +13500,10 @@ test('SDK v1.5.11 hardening: relay attribution, payment_id codecs/URI, portfolio
     },
   });
   await hdrClient.getStats();
+  assert.equal(seenHeaders.get('x-audren-holdings-proof'), null, 'getStats must omit constructor holdingsProof');
+  await hdrClient.getFeeQuote({ op: 'transfer' });
   assert.equal(seenHeaders.get('x-audren-holdings-proof'), portfolio.headers[0]);
-  await hdrClient.getStats({ holdingsProof: null });
+  await hdrClient.getFeeQuote({ op: 'transfer' }, { holdingsProof: null });
   assert.equal(seenHeaders.get('x-audren-holdings-proof'), null, 'holdingsProof: null must clear constructor default');
 
   // v1.5.11: Encrypted 14 B paymentId codecs, merchant URI, store.notesByPaymentId, subaccount FVK, Mode 1 privacy boundary & proveHoldingsForGateway
@@ -13676,4 +13679,180 @@ test('SDK v1.5.11 hardening: relay attribution, payment_id codecs/URI, portfolio
   });
   assert.equal(sameApexRes.policy.mode, 'require_proof');
   assert.equal(sameApexRes.proof.verifierDomain, 'victim.xyz');
+
+  // proveHoldingsForGateway forwards options.cluster to gateway.getInfo(cluster)
+  let capturedCluster = null;
+  const mockClusterGw = {
+    baseUrl: 'https://relay.victim.xyz',
+    async getInfo(cluster) {
+      capturedCluster = cluster;
+      return sameApexInfo;
+    },
+  };
+  await proveHoldingsForGateway(prover, mockClusterGw, {
+    keys,
+    store,
+    rootHistory: decodedRh,
+    cluster: 'devnet',
+    nowUnixSec: 1_900_000_000,
+  });
+  assert.equal(capturedCluster, 'devnet');
+});
+
+test('AudrenGatewayClient privacy header isolation, proof validation, admin refill, bigint args & error getters', async () => {
+  const { AudrenBalanceProofError, encodeBalanceProofHeader } = await import('../dist/index.js');
+  assert.equal(AUDREN_DEFAULT_GATEWAY_URL, 'https://gateway.audren.xyz');
+
+  // encodeBalanceProofHeader & AudrenGatewayClient reject malformed JSON/object proofs fail-fast
+  assert.throws(
+    () => encodeBalanceProofHeader({}),
+    (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_FORMAT',
+  );
+  assert.throws(
+    () => new AudrenGatewayClient('https://gateway.example', { holdingsProof: '{"foo":"bar"}' }),
+    (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_FORMAT',
+  );
+  assert.throws(
+    () => new AudrenGatewayClient('https://gateway.example', { holdingsProof: {} }),
+    (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_FORMAT',
+  );
+
+  const sampleProofObj = {
+    schema: 'audren-balance-proof/v1',
+    programId: AUDREN_PROGRAM_ID,
+    poolId: 0,
+    vkId: 0,
+    mint: WSOL_MINT,
+    minThreshold: '1000',
+    verifierDomain: 'gateway.example',
+    challengeHex: '11'.repeat(32),
+    expiresAtUnix: 1_900_000_000,
+    proofs: [],
+  };
+  const validHeader = encodeBalanceProofHeader(sampleProofObj);
+
+  const calls = [];
+  const mockFetch = async (url, init) => {
+    const h = {};
+    if (init?.headers) {
+      new Headers(init.headers).forEach((v, k) => {
+        h[k.toLowerCase()] = v;
+      });
+    }
+    calls.push({ url: String(url), method: init?.method ?? 'GET', headers: h, body: init?.body });
+    if (String(url).includes('/v1/admin/refill')) {
+      return new Response(JSON.stringify({ ok: true, cluster: 'mainnet', results: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (String(url).includes('/v1/stats')) {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          cluster: 'mainnet',
+          stats: {
+            utcDay: '2026-12-02',
+            totalTxs: 1,
+            sponsoredTxs: 0,
+            selfPayingTxs: 1,
+            exemptTxs: 0,
+            sponsoredLamports: '0',
+            dailyBudgetLamports: '100000000',
+            burnedRevertLamports: '0',
+            revertCount: 0,
+            activeInflightNullifiers: 0,
+            pendingBroadcasts: 0,
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    if (String(url).includes('/v1/relay/submit')) {
+      return new Response(
+        JSON.stringify({ message: 'Holdings proof required', code: 'HOLDINGS_PROOF_REQUIRED' }),
+        {
+          status: 403,
+          headers: {
+            'content-type': 'application/json',
+            'x-audren-holdings-challenge': 'ab'.repeat(32),
+            'payment-required': 'x402-v1',
+          },
+        },
+      );
+    }
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+
+  const gw = new AudrenGatewayClient('https://gateway.example', {
+    apiKey: 'ak_secret',
+    bearerToken: 'tok_secret',
+    holdingsProof: sampleProofObj,
+    fetch: mockFetch,
+  });
+
+  // 1. getHealth() omits constructor apiKey, bearerToken, and holdingsProof
+  await gw.getHealth();
+  assert.equal(calls[0].headers['x-api-key'], undefined);
+  assert.equal(calls[0].headers['authorization'], undefined);
+  assert.equal(calls[0].headers['x-audren-holdings-proof'], undefined);
+
+  // Explicit per-request override still works on getHealth()
+  await gw.getHealth({ apiKey: 'explicit_key' });
+  assert.equal(calls[1].headers['x-api-key'], 'explicit_key');
+  assert.equal(calls[1].headers['x-audren-holdings-proof'], undefined);
+
+  // 2. getInfo() keeps apiKey/bearerToken (for REQUIRE_AUTH_ON_INFO), omits constructor holdingsProof
+  await gw.getInfo('mainnet');
+  assert.equal(calls[2].headers['x-api-key'], 'ak_secret');
+  assert.equal(calls[2].headers['authorization'], 'Bearer tok_secret');
+  assert.equal(calls[2].headers['x-audren-holdings-proof'], undefined);
+
+  // Explicit per-request holdingsProof is honored on getInfo()
+  await gw.getInfo('mainnet', { holdingsProof: validHeader });
+  assert.equal(calls[3].headers['x-audren-holdings-proof'], validHeader);
+
+  // 3. getStats() & postAdminRefill() omit constructor holdingsProof and send Bearer auth
+  const stats = await gw.getStats();
+  assert.equal(stats.ok, true);
+  assert.equal(calls[4].headers['authorization'], 'Bearer tok_secret');
+  assert.equal(calls[4].headers['x-audren-holdings-proof'], undefined);
+
+  const refill = await gw.postAdminRefill({ bearerToken: 'admin_tok' });
+  assert.equal(refill.ok, true);
+  assert.equal(calls[5].method, 'POST');
+  assert.equal(calls[5].headers['authorization'], 'Bearer admin_tok');
+  assert.equal(calls[5].headers['x-audren-holdings-proof'], undefined);
+
+  // 4. getFeeQuote() includes constructor holdingsProof & serializes bigint amount cleanly
+  await gw.getFeeQuote({ op: 'withdraw', mint: WSOL_MINT, amount: 500_000_000n });
+  assert.equal(calls[6].headers['x-audren-holdings-proof'], validHeader);
+  assert.match(calls[6].url, /amount=500000000/);
+
+  // 5. submitRelayedInstruction() serializes bigint priorityFeeLamports & exposes holdingsChallenge/paymentRequired + message fallback
+  await assert.rejects(
+    () =>
+      gw.submitRelayedInstruction(
+        {
+          instructionDataB64: 'AA==',
+          accounts: [],
+          priorityFeeLamports: 12_345n,
+        },
+        { holdingsProof: null },
+      ),
+    (err) => {
+      assert.ok(err instanceof AudrenGatewayError);
+      assert.equal(err.status, 403);
+      assert.equal(err.code, 'HOLDINGS_PROOF_REQUIRED');
+      assert.equal(err.message, 'Holdings proof required');
+      assert.equal(err.holdingsChallenge, 'ab'.repeat(32));
+      assert.equal(err.paymentRequired, 'x402-v1');
+      return true;
+    },
+  );
+  assert.equal(calls[7].headers['x-audren-holdings-proof'], undefined);
+  assert.equal(JSON.parse(calls[7].body).priorityFeeLamports, '12345');
 });
