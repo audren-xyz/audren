@@ -20,9 +20,9 @@
 
 Audren is an open-source, self-custodial, zero-indexer privacy protocol on Solana (`Program ID: AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`). Native SOL, Classic SPL tokens, and transferable Token-2022 mints share one unified Multi-Asset Shielded Pool with no wrapper tokens, no protocol fee, and instant spendability on confirmation (zero background cranks).
 
-- **Private Payments:** Send SOL, USDC, or any Solana token to reusable `aud1...` stealth addresses with hidden sender (when relayed), recipient, token, amount, and encrypted `14 B` payment ID.
+- **Private Payments & Encrypted Payment Memos (`14 B` `payment_id`):** Send SOL, USDC, or any Solana token to reusable `aud1...` stealth addresses (or isolated HD sub-accounts) with hidden sender (when relayed), recipient, token, amount, and an AEAD-encrypted `14 B` memo/invoice reference (`payment_id`). Publish one static `aud1...` address and `audren:` payment URI for private merchant checkout, P2P notes, or payroll reconciliation with a read-only Mode 2 `FullViewingKey` (`store.notesByPaymentId`), while Mode 1 `SelectiveDisclosureProof` receipts prove exact amount and mint against `SubtreePage` without exposing private memo text.
 - **Live Composable Solana DeFi:** Run 1-transaction swaps (Jupiter, DFlow, OKX, Titan, Bedrock via `AudrenSwapRouter`), Kamino Lending, Kamino Yield Vaults, JitoSOL, and JLP through isolated `ExecViaEscrow` (`Tag 6`) PDAs, or fund zero-dust session wallets for stateful borrowing and perps.
-- **Mode 3 Live ZK Proofs of Holdings (`>= X` or Hidden Asset):** Prove live, currently-unspent ownership of a hidden asset (`>= 1`) or minimum threshold (`>= 20 SOL`, `>= 300 USDC`, or multi-asset portfolios by composing per-mint proofs under one challenge) with zero on-chain tx, zero Solana transaction fees, and **pure-JS verification (~30 ms, zero WASM)** + 1 batched Solana RPC call.
+- **Mode 3 Live ZK Proofs of Holdings & Portfolios (`>= X` or Hidden Asset):** Prove live, currently-unspent ownership of a hidden asset (`>= 1`), a minimum threshold (`>= 20 SOL`, `>= 300 USDC`), or a multi-asset portfolio (`provePortfolioHoldings` / `verifyPortfolioHoldings`) under one challenge—plus 1-call `proveHoldingsForGateway` VIP auto-discovery—with zero on-chain tx, zero Solana transaction fees, and **pure-JS verification (~30 ms, zero WASM)** + 1 batched Solana RPC call.
 - **Self-Custodial & Zero Lock-In:** Local `192 B` BN254 Groth16 proofs (`17,861` R1CS, inline `GlobalRootHistory` `AUD1RT01`), ordinary Solana RPC sync (`CompactWalletStore`), and strictly optional [`audren-gateway/v1`](https://github.com/audren-xyz/gateway) fee payers.
 
 ## Mode 3: Live ZK Proof of Holdings (`audren-balance-proof/v1`)
@@ -79,7 +79,7 @@ const gateway = new AudrenGatewayClient('https://relay.myapp.com', { holdingsPro
     │  4b. Zero-Gateway (Direct Self-Pay or funded burner wallet): submits v0 (`<= 1,232 B` w/ ALT) or v1 directly via RPC
     ▼
   Audren sBPFv3 Program (`program/`, AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3)
-       • `#![no_std]` Pinocchio 0.11.1 zero-copy entrypoint & disjoint SBF heap arenas
+       • `#![no_std]` Pinocchio 0.12.0 (SIMD-0449 `program_entrypoint_with_r2!`) zero-copy entrypoint & disjoint SBF heap arenas
        • Verifies 192 B BN254 Groth16 via `groth16-solana` + `alt_bn128` syscall (`~116k–217k` CU; tight budgets `165k–255k` CU, `295k` T22 Hook)
        • Inline `GlobalRootHistory` (`AUD1RT01`, 10,216 B): 128-entry recent ring (64–128 active slots) + 89-entry stable epoch ring (instant spendability on confirmation, target `~150ms` under Alpenglow, 0 cranks)
        • 16-lane-capable 4-ary Poseidon Merkle tree (4 active lanes on Pool #0, expanding sequentially up to 16)
@@ -102,7 +102,7 @@ Runnable examples for all 4 languages live in [`audren-xyz/examples`](https://gi
 ## Repository layout
 
 ```text
-program/                On-chain sBPFv3 Solana program (#![no_std], pinocchio 0.11.1, groth16-solana; see program/AGENTS.md)
+program/                On-chain sBPFv3 Solana program (#![no_std], pinocchio 0.12.0, groth16-solana; see program/AGENTS.md)
 crates/audren-core/     #![no_std] account layouts, 12 PDA seeds, 9 tags, tight CU budgets & 33 AudrenError codes
 crates/audren-circuits/ BN254 Groth16 JoinSplit4AryCircuit (17,861 R1CS), VK codegen, ceremony CLI & wasm32 prover
 crates/client/          Rust SDK (prover, CompactWalletStore, RPC scanner, Mode 3 holdings proofs, ExecViaEscrow, 18 LiteSVM E2E suites)

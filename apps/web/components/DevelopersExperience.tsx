@@ -20,35 +20,47 @@ const SNIPPETS: Record<SnippetId, { tab: string; file: string; code: string }> =
   AudrenGatewayClient,
   CompactWalletStore,
   WSOL_MINT,
+  buildAudrenPaymentUri,
   createSolanaRpcBatchFetcher,
   deriveDefiSessionKeypair,
   deriveKeysFromSeed,
   derivePoolPdaSync,
   deriveRootsPdaSync,
   deriveSubaccountKeys,
+  encodePaymentId,
   exportFullViewingKey,
   exportSelectiveDisclosureProof,
+  exportSubaccountFullViewingKey,
   fetchGlobalRootHistory,
   filterNotesByMint,
+  parseAudrenPaymentUri,
   reconstructWitnessesForNotes,
   syncCompactStoreWithRpc,
 } from '@audren-xyz/sdk';
 import { AudrenWasmProver } from '@audren-xyz/sdk/prover';
 
-// 1. Keys: reusable aud1… address, sub-account, read-only viewing key, session wallet B_0
-const seed32  = crypto.getRandomValues(new Uint8Array(32)); // load from encrypted backup in production
-const rpcUrl  = 'https://your-solana-rpc.example.com';
-const alice   = deriveKeysFromSeed(seed32);
-const trading = deriveSubaccountKeys(seed32, 1);
-const fvk     = exportFullViewingKey(alice);
-const session = deriveDefiSessionKeypair(seed32, 0); // public when it touches external DeFi
-console.log(alice.address, trading.address);
+// 1. Keys: reusable aud1… address, isolated sub-account, read-only viewing keys, session B_0
+const seed32   = crypto.getRandomValues(new Uint8Array(32)); // load from encrypted backup in production
+const rpcUrl   = 'https://your-solana-rpc.example.com';
+const keys     = deriveKeysFromSeed(seed32);
+const merchant = deriveSubaccountKeys(seed32, 2); // isolated #2 Merchant sub-account
+const fvk      = exportFullViewingKey(keys);
+const merchFvk = exportSubaccountFullViewingKey(seed32, 2); // watch-only backend (auto-decrypts payment_id)
+const session  = deriveDefiSessionKeypair(seed32, 0); // public when it touches external DeFi
 
-// 2. Canonical PDAs (12 audren_* seeds: PoolState + inline GlobalRootHistory)
+// 2. Private checkout invoice URI + 14 B encrypted payment_id (stored inside 106 B AEAD memo)
+const invoiceUri = buildAudrenPaymentUri({
+  address: merchant.address,
+  paymentId: 'INV-2026-0042', // UTF-8 <= 14 B or 28-char hex
+});
+const parsed = parseAudrenPaymentUri(invoiceUri);
+const paymentId14 = parsed.paymentIdBytes ?? encodePaymentId('INV-2026-0042'); // pass to encryptNoteMemo(..., paymentId14)
+
+// 3. Canonical PDAs (12 audren_* seeds: PoolState + inline GlobalRootHistory)
 const poolPda  = derivePoolPdaSync(0).address;
 const rootsPda = deriveRootsPdaSync(0).address;
 
-// 3. Zero-indexer sync over ordinary Solana RPC (loop until !res.incomplete)
+// 4. Zero-indexer sync over ordinary Solana RPC (loop until !res.incomplete)
 const fetchBatch = createSolanaRpcBatchFetcher(rpcUrl);
 const store = new CompactWalletStore(0);
 let synced = false;
@@ -58,19 +70,23 @@ for (let i = 0; i < 10_000; i++) {
 }
 if (!synced) throw new Error('Wallet sync incomplete; do not display balance or spend');
 
-// 4. Same-asset note selection + finalized-first GlobalRootHistory + decoy-padded Merkle witnesses
+// Match paid invoices by encrypted payment_id using your read-only Mode 2 viewing key (or merchFvk on a merchant store)
+const paidNotes = store.notesByPaymentId(paymentId14, { includeSpent: true });
+console.log(keys.address, merchFvk.spendPk.length, poolPda, rootsPda, session.pubkeyBase58, paidNotes.length);
+
+// 5. Same-asset note selection + GlobalRootHistory + decoy-padded witnesses + Mode 1 receipt
 const notes = filterNotesByMint(store.unspentNotes(), WSOL_MINT).slice(0, 2);
 const { history, snapshot } = await fetchGlobalRootHistory({ poolId: 0, rpcUrl, requiredNotes: notes });
 if (notes.length > 0) {
   const { paths, superRoot } = await reconstructWitnessesForNotes({
     fetchBatch, poolId: 0, notes, rootHistory: history, rootSnapshot: snapshot, viewSk: fvk.viewSk,
   });
-  // Optional Mode 1 receipt (sent out-of-band; verifier checks SubtreePage on its own RPC)
+  // Mode 1 receipt proves exact token + amount against SubtreePage without exposing private payment_id
   const receipt = exportSelectiveDisclosureProof(notes[0]!);
   console.log(superRoot, paths.length, receipt.leafIndex);
 }
 
-// 5. Local Groth16 prover (browser: serve wasm & 3.93 MB PK; Node: omit URLs) + optional Gateway
+// 6. Local Groth16 prover (browser: serve wasm & 3.93 MB PK; Node: omit URLs) + optional Gateway
 const prover = await AudrenWasmProver.init({
   wasmUrl: '/wasm/audren_circuits.wasm',
   pkUrl: '/wasm/audren_joinsplit.pk',
@@ -80,20 +96,27 @@ const gateway = new AudrenGatewayClient(AUDREN_DEFAULT_RELAY_URL, {
 });`,
   },
   holdings: {
-    tab: 'Mode 3 Holdings (>= X)',
+    tab: 'Mode 3 Holdings & Portfolio',
     file: `packages/sdk · @audren-xyz/sdk@${AUDREN.sdkVersion} (pure-JS @noble/curves/bn254 verifier, zero WASM) + @audren-xyz/sdk/prover`,
     code: `import {
   AudrenGatewayClient,
   WSOL_MINT,
   generateBalanceProofChallenge,
   verifyHoldings,
+  verifyPortfolioHoldings,
 } from '@audren-xyz/sdk';
-import { proveHoldings } from '@audren-xyz/sdk/prover';
+import {
+  proveHoldings,
+  proveHoldingsForGateway,
+  provePortfolioHoldings,
+} from '@audren-xyz/sdk/prover';
 
-// 1. Prover (client-side, 1 call using keys/store/prover from Tab 1):
+const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+
+// 1. Single-asset proof (client-side, 1 call using keys/store/prover from Tab 1):
 //    Prove live unspent >= 20 SOL (omit minThreshold or pass 1n for hidden-asset ownership)
-const challenge = generateBalanceProofChallenge(); // or verifier / Gateway 32-byte challenge
-const { proof, header } = await proveHoldings(prover, {
+const challenge = generateBalanceProofChallenge(); // or verifier-issued 32-byte challenge
+const { header } = await proveHoldings(prover, {
   keys,
   store,
   rpcUrl: process.env.SOLANA_RPC_URL!,
@@ -118,9 +141,41 @@ const verified = await verifyHoldings(
 );
 console.log('Verified live unspent >=', verified.provenThreshold, 'lamports');
 
-// 3. Optional VIP / token-gated Gateway submission (auto-attaches X-Audren-Holdings-Proof):
-const vipGateway = new AudrenGatewayClient('https://relay.myapp.example', {
-  holdingsProof: header,
+// 3. Multi-asset portfolio proof under ONE challenge + ONE batched Solana RPC verification:
+const portfolio = await provePortfolioHoldings(prover, {
+  keys,
+  store,
+  rpcUrl: process.env.SOLANA_RPC_URL!,
+  verifierDomain: 'otc.example',
+  challenge,
+  claims: [
+    { mint: WSOL_MINT, minThreshold: 20_000_000_000n },  // >= 20 SOL
+    { mint: USDC_MINT, minThreshold: 10_000_000_000n },  // >= 10,000 USDC
+  ],
+});
+const portfolioVerified = await verifyPortfolioHoldings(
+  portfolio.proofs,
+  {
+    verifierDomain: 'otc.example',
+    challenge,
+    claims: [
+      { mint: WSOL_MINT, minThreshold: 20_000_000_000n },
+      { mint: USDC_MINT, minThreshold: 10_000_000_000n },
+    ],
+  },
+  { rpcUrl: process.env.SOLANA_RPC_URL! },
+);
+console.log('Verified portfolio assets:', portfolioVerified.claims.length);
+
+// 4. 1-call VIP Gateway auto-discovery (reads policy.holdingsGate from /v1/info & proves):
+const vipGateway = new AudrenGatewayClient('https://relay.myapp.example');
+const { header: vipHeader } = await proveHoldingsForGateway(prover, vipGateway, {
+  keys,
+  store,
+  rpcUrl: process.env.SOLANA_RPC_URL!,
+});
+const authedGateway = new AudrenGatewayClient('https://relay.myapp.example', {
+  holdingsProof: vipHeader,
 });`,
   },
   rust: {
@@ -546,12 +601,14 @@ export function DevelopersExperience() {
                 <h3>Runnable examples across all four languages</h3>
                 <p className={styles.cellLead}>
                   <code>audren-xyz/examples</code> mirrors the core Audren flows (keys,
-                  sub-accounts, pseudonymous DeFi Sessions (<code>B₀, B₁…</code>), local
-                  WASM/native Groth16 proving, memo decryption, Mode 1/2/3 disclosure &amp; live ZK
-                  proofs of holdings (<code>holdings-proof</code>, <code>institutional-audit</code>),
-                  and <code>ExecViaEscrow</code> instruction building) across Rust, TypeScript,
-                  Swift, and Kotlin, with full ordinary-RPC <code>CompactWalletStore</code> sync and
-                  Mainnet/Devnet submission examples in Rust and TypeScript.
+                  sub-accounts, encrypted 14 B payment memos &amp; merchant invoicing (
+                  <code>merchant-invoicing</code>), pseudonymous DeFi Sessions (<code>B₀, B₁…</code>
+                  ), local WASM/native Groth16 proving, Mode 1/2/3 disclosure &amp; live ZK single
+                  and portfolio holdings proofs (<code>holdings-proof</code>,{' '}
+                  <code>institutional-audit</code>), and <code>ExecViaEscrow</code> instruction
+                  building) across Rust, TypeScript, Swift, and Kotlin, with full ordinary-RPC{' '}
+                  <code>CompactWalletStore</code> sync and Mainnet/Devnet submission examples in
+                  Rust and TypeScript.
                 </p>
                 <ul className={styles.dashList}>
                   <li><code>ExecViaEscrow</code> (Tag 6) supports any compatible PDA-signing Native SOL, SPL, or Token-2022 Solana program CPI (including lossless partial-fill <code>AUD1RFD1</code> refunds via <code>EXEC_FLAG_REFUND_LEFTOVER</code>, zero-output actions via <code>EXEC_FLAG_ZERO_OUTPUT</code>, direct native SOL legs via <code>EXEC_FLAG_NATIVE_SOL_IN</code> / <code>EXEC_EXT_FLAG_NATIVE_SOL_OUT</code>, separate <code>TransferHook</code> accounts via <code>EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS</code>, and input/output gateway fees via <code>EXEC_FLAG_FEE_ON_OUTPUT</code>) with strict pre/post escrow integrity checks.</li>

@@ -68,6 +68,7 @@ import {
   deriveNfPagePdaSync,
   derivePoolPdaSync,
   deriveRootsPdaSync,
+  encodePaymentId,
   deriveStealthOwner,
   deriveSubrootPdaSync,
   deriveSubtreePdaSync,
@@ -2886,6 +2887,7 @@ async function handleDevnetDeposit(request: Request, env: Env): Promise<Response
     recipientAddress?: string
     amountLamports?: string
     poolId?: number
+    paymentId?: string
   }>(request)
   if (
     !body?.recipientAddress ||
@@ -2911,6 +2913,26 @@ async function handleDevnetDeposit(request: Request, env: Env): Promise<Response
 
   if (body.poolId !== undefined && body.poolId !== 0) {
     return jsonResponse({ error: 'Only Devnet Pool #0 is supported' }, 400)
+  }
+  let paymentIdBytes: Uint8Array | undefined
+  if (body.paymentId !== undefined && body.paymentId !== null) {
+    if (typeof body.paymentId !== 'string') {
+      return jsonResponse({ error: 'paymentId must be a string (max 14 UTF-8 bytes or 0x hex)' }, 400)
+    }
+    if (body.paymentId.length > 64) {
+      return jsonResponse({ error: 'paymentId exceeds maximum length (14 UTF-8 bytes or 28 hex chars)' }, 400)
+    }
+    const trimmedPid = body.paymentId.trim()
+    if (trimmedPid) {
+      try {
+        paymentIdBytes = encodePaymentId(trimmedPid)
+      } catch (err) {
+        return jsonResponse(
+          { error: err instanceof Error ? err.message : 'Invalid paymentId (max 14 UTF-8 bytes or 0x hex)' },
+          400,
+        )
+      }
+    }
   }
   const poolId = 0
   const snap = await fetchPoolSnapshot(env, 'devnet', poolId)
@@ -3074,6 +3096,7 @@ async function handleDevnetDeposit(request: Request, env: Env): Promise<Response
     crypto.getRandomValues(new Uint8Array(32)),
     amount,
     mintBytes,
+    paymentIdBytes,
   )
   const spendPkFr = frFromBeBytesStrict(parsedAddr.spendPk)
   const stealthOwner = deriveStealthOwner(spendPkFr, tweak)

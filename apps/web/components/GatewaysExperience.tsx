@@ -69,7 +69,7 @@ export const hooks: GatewayHooks = {
     title: 'Mode 3 Holdings Gate: VIP / Token-Gated Relay (>= X SOL or USDC)',
     file: 'Production drop-in recipe: cloudflare/src/hooks/examples/holdings-threshold-gate.ts',
     summary:
-      'Verify a live audren-balance-proof/v1 proof from X-Audren-Holdings-Proof in pure JavaScript (@noble/curves/bn254, zero WASM, 1 batched Solana RPC call) to grant fee-exempt or gated relay without learning exact balances or addresses. Privacy boundary: live NullifierPDA unspentness shares backing note nullifiers with the Gateway; users can rotate the note via a private self-transfer to isolate future spends.',
+      'Verify a live audren-balance-proof/v1 proof from X-Audren-Holdings-Proof in pure JavaScript (@noble/curves/bn254, zero WASM, 1 batched Solana RPC call) to grant fee-exempt or gated relay without learning exact balances or addresses. Wallets auto-discover policy.holdingsGate from /v1/info via proveHoldingsForGateway(). Privacy boundary: live NullifierPDA unspentness shares backing note nullifiers with the Gateway; users can rotate the note via a private self-transfer to isolate future spends.',
     code: `import { WSOL_MINT } from '@audren-xyz/sdk';
 import { createHoldingsThresholdGateHook } from './examples/holdings-threshold-gate';
 

@@ -24,7 +24,7 @@ import {
   TOTAL_DEPTH_4ARY,
   ZERO_HASHES_4ARY,
 } from './constants.js';
-import { tryDecryptAndVerifyMemoEntry, type DecryptedMemo } from './crypto.js';
+import { encodePaymentId, tryDecryptAndVerifyMemoEntry, type DecryptedMemo } from './crypto.js';
 import type { FullViewingKey, SelectiveDisclosureProof } from './keys.js';
 import { fvkRealNullifier, fvkStealthOwner } from './keys.js';
 import {
@@ -512,6 +512,43 @@ export class CompactWalletStore {
       targetHex = bytesToHex(decoded);
     }
     return this.notes.filter((n) => !n.spent && bytesToHex(n.mint) === targetHex);
+  }
+
+  /**
+   * Look up owned notes matching an encrypted 14-byte `paymentId` (accepts a UTF-8 label like
+   * `"INV-1042"`, `"0x..."` hex string, or `<= 14 B` `Uint8Array`).
+   * Defaults to `includeSpent: true` so merchant invoice & payroll reconciliation still finds
+   * paid invoices after treasury sweeps.
+   */
+  notesByPaymentId(
+    paymentId: Uint8Array | string,
+    options: { includeSpent?: boolean; mint?: string | Uint8Array } = {},
+  ): OwnedNote[] {
+    const targetHex = bytesToHex(encodePaymentId(paymentId));
+    const includeSpent = options.includeSpent ?? true;
+    let mintHex: string | null = null;
+    if (options.mint !== undefined) {
+      if (options.mint instanceof Uint8Array) {
+        if (options.mint.byteLength !== 32) {
+          throw new RangeError(`mint must be 32 bytes, got ${options.mint.byteLength}`);
+        }
+        mintHex = bytesToHex(options.mint);
+      } else if (/^[0-9a-fA-F]{64}$/.test(options.mint)) {
+        mintHex = options.mint.toLowerCase();
+      } else {
+        const decoded = base58Decode(options.mint);
+        if (decoded.byteLength !== 32) {
+          throw new RangeError(`mint must be a 64-char hex string or 32-byte base58 pubkey`);
+        }
+        mintHex = bytesToHex(decoded);
+      }
+    }
+    return this.notes.filter(
+      (n) =>
+        (includeSpent || !n.spent) &&
+        bytesToHex(n.paymentId) === targetHex &&
+        (mintHex === null || bytesToHex(n.mint) === mintHex),
+    );
   }
 
   balancesByMintHex(): Map<string, bigint> {

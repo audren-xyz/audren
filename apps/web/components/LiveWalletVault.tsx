@@ -1,6 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { ed25519, x25519 } from '@noble/curves/ed25519.js'
 import {
   AlertCircle,
   ArrowDownToLine,
@@ -58,6 +59,7 @@ import {
   audrenInstructionToSolana,
   base58Decode,
   base58Encode,
+  buildAudrenPaymentUri,
   buildCreateAtaIdempotentInstruction,
   buildDepositInstruction,
   buildExecViaEscrowInstruction,
@@ -84,19 +86,26 @@ import {
   deriveMemoPdaSync,
   deriveNfPagePdaSync,
   deriveStealthOwner,
+  deriveSubaccountKeys,
   deriveSubrootPdaSync,
   deriveSubtreePdaSync,
   deriveVaultAuthPdaSync,
   encodeBalanceProofHeader,
+  encodePaymentId,
   encryptNoteMemo,
   exportFullViewingKey,
   exportSelectiveDisclosureProof,
   fetchGlobalRootHistory,
+  formatAudrenAddress,
+  formatPaymentId,
   frFromBeBytesStrict,
   frToBeBytes,
   fromBase64,
   fromHex,
+  isGatewayVerifierDomainAllowed,
+  isZeroPaymentId,
   parseAudrenAddress,
+  parseAudrenPaymentUri,
   parseToken2022TransferFeeConfig,
   parseToken2022TransferHook,
   pickRandomEscrowShard,
@@ -116,6 +125,7 @@ import {
   type AudrenInstruction,
   type AudrenKeys,
   type DecodedGlobalRootHistory,
+  type HoldingsGatePolicyInfo,
   type MerklePath4Ary,
   type OwnedNote,
   type RelayAggregatorId,
@@ -185,7 +195,14 @@ import {
 } from '@/lib/kamino-defi'
 
 type VaultTab = 'deposit' | 'send' | 'swap' | 'defi' | 'withdraw' | 'compliance'
-type UnlockSource = 'wallet' | 'local' | 'backup' | null
+type UnlockSource = 'wallet' | 'local' | 'backup' | 'watch' | null
+
+const SUBACCOUNT_PRESETS = [
+  { index: 0, label: 'Main (#0)' },
+  { index: 1, label: 'Treasury (#1)' },
+  { index: 2, label: 'Merchant (#2)' },
+  { index: 3, label: 'Payroll (#3)' },
+] as const
 
 interface PublicTokenBalance {
   ata: string
@@ -998,6 +1015,9 @@ export function LiveWalletVault({
 
   const [unlockSource, setUnlockSource] = useState<UnlockSource>(null)
   const unlockSourceRef = useRef<UnlockSource>(null)
+  const isWatchOnly = unlockSource === 'watch'
+  const [subaccountIndex, setSubaccountIndex] = useState<number>(0)
+  const [watchFvkInput, setWatchFvkInput] = useState<string>('')
   const [seedBytes, setSeedBytes] = useState<Uint8Array | null>(null)
   const seedBytesRef = useRef<Uint8Array | null>(null)
   const [keys, setKeys] = useState<AudrenKeys | null>(null)
@@ -1008,6 +1028,32 @@ export function LiveWalletVault({
   })
   const vaultBirthdaySlot = birthdayByCluster[cluster]
   const [unspentNotes, setUnspentNotes] = useState<OwnedNote[]>([])
+  const [allNotes, setAllNotes] = useState<OwnedNote[]>([])
+  const [showNotesDrawer, setShowNotesDrawer] = useState<boolean>(false)
+  const [showInvoiceComposer, setShowInvoiceComposer] = useState<boolean>(false)
+  const [invoiceMemoText, setInvoiceMemoText] = useState<string>('')
+  const [invoiceAmountText, setInvoiceAmountText] = useState<string>('')
+  const [invoiceTokenKind, setInvoiceTokenKind] = useState<'SOL' | 'USDC' | 'custom'>('SOL')
+  const [invoiceCustomMint, setInvoiceCustomMint] = useState<string>('')
+  const [paymentRequestBanner, setPaymentRequestBanner] = useState<{
+    address: string
+    mint?: string
+    amountBase?: bigint
+    memo?: string
+    warning?: string | null
+  } | null>(null)
+  const paymentRequestRef = useRef<{
+    address: string
+    mint?: string
+    amountBase?: bigint
+    memo?: string
+  } | null>(null)
+  const [gatewayHoldingsPolicy, setGatewayHoldingsPolicy] = useState<HoldingsGatePolicyInfo | null>(null)
+  const [sessionBalance, setSessionBalance] = useState<{ scope: string; lamports: bigint } | null>(null)
+  const [loadingSessionBal, setLoadingSessionBal] = useState<boolean>(false)
+  const [showSessionSecret, setShowSessionSecret] = useState<boolean>(false)
+  const [revealedSessionKeyBase58, setRevealedSessionKeyBase58] = useState<string | null>(null)
+  const [sweepingSession, setSweepingSession] = useState<boolean>(false)
   const [syncing, setSyncing] = useState(false)
   const [syncIncomplete, setSyncIncomplete] = useState(false)
   const [perspectiveLens, setPerspectiveLens] = useState<PerspectiveLens>('owner')
@@ -1168,6 +1214,9 @@ export function LiveWalletVault({
   // Outcome-first asset selection (token-level by default; raw UTXO override tucked in Advanced)
   const [depositSource, setDepositSource] = useState<string>(DEPOSIT_NATIVE_SOL)
   const [depositAmount, setDepositAmount] = useState<string>('')
+  const [depositMemoText, setDepositMemoText] = useState<string>('')
+  const [showDepositCustomRecipient, setShowDepositCustomRecipient] = useState<boolean>(false)
+  const [depositCustomRecipient, setDepositCustomRecipient] = useState<string>('')
   const [feeFromAmount, setFeeFromAmount] = useState<boolean>(false)
 
   const [selectedMintStr, setSelectedMintStr] = useState<string>(WSOL_MINT)
@@ -1176,6 +1225,7 @@ export function LiveWalletVault({
 
   const [sendRecipient, setSendRecipient] = useState<string>('')
   const [sendAmount, setSendAmount] = useState<string>('')
+  const [sendMemoText, setSendMemoText] = useState<string>('')
   const [sendFeePreview, setSendFeePreview] = useState<{
     scope: string
     relayerFee: bigint
@@ -1245,24 +1295,87 @@ export function LiveWalletVault({
   const activeMintRef = useRef<string>(WSOL_MINT)
   const pinnedRelayerRef = useRef<{ scope: string; pubkey: string } | null>(null)
   const relayInfoCacheRef = useRef<{ scope: string; fetchedAt: number; info: RelayInfoResponse } | null>(null)
+  const relayInfoSeqRef = useRef<number>(0)
+  const relayUrlRef = useRef<string>(relayUrl)
+  const useRelayerRef = useRef<boolean>(useRelayer)
+  useEffect(() => {
+    relayUrlRef.current = relayUrl
+    useRelayerRef.current = useRelayer
+  }, [relayUrl, useRelayer])
+
+  const validateGatewayHoldingsPolicy = useCallback(
+    (rawGate: unknown, targetRelayUrl: string): HoldingsGatePolicyInfo | null => {
+      if (!rawGate || typeof rawGate !== 'object' || Array.isArray(rawGate)) return null
+      const g = rawGate as Record<string, unknown>
+      if (typeof g.mint !== 'string' || typeof g.verifierDomain !== 'string') return null
+      try {
+        if (base58Decode(g.mint.trim()).byteLength !== 32) return null
+      } catch {
+        return null
+      }
+      if (typeof g.minThreshold !== 'string' || !/^\d{1,20}$/.test(g.minThreshold.trim())) return null
+      const thr = BigInt(g.minThreshold.trim())
+      if (thr <= 0n || thr > 0xffff_ffff_ffff_ffffn) return null
+      const dom = g.verifierDomain.trim()
+      // Block cross-domain VIP proof harvesting from untrusted custom Gateways
+      if (!isGatewayVerifierDomainAllowed(targetRelayUrl, dom)) return null
+      const bucket = g.challengeBucketSec
+      if (
+        bucket !== null &&
+        bucket !== undefined &&
+        (typeof bucket !== 'number' || !Number.isSafeInteger(bucket) || bucket <= 0)
+      ) {
+        return null
+      }
+      const modeVal = g.mode === 'require_proof' ? 'require_proof' : 'sponsor_if_proven'
+      return {
+        mode: modeVal,
+        mint: g.mint.trim(),
+        minThreshold: g.minThreshold.trim(),
+        verifierDomain: dom,
+        poolId: typeof g.poolId === 'number' && Number.isInteger(g.poolId) && g.poolId >= 0 ? g.poolId : 0,
+        requireExpiry: Boolean(g.requireExpiry),
+        challengeBucketSec: typeof bucket === 'number' ? bucket : null,
+        grantFeeExempt: Boolean(g.grantFeeExempt),
+        ...(typeof g.tierLabel === 'string' && g.tierLabel.trim()
+          ? { tierLabel: g.tierLabel.trim().slice(0, 64) }
+          : {}),
+      }
+    },
+    [],
+  )
 
   const getCachedRelayInfo = useCallback(
     async (targetCluster: SolanaCluster, targetRelayUrl: string): Promise<RelayInfoResponse | null> => {
+      const seq = ++relayInfoSeqRef.current
+      const isCurrentTarget = () =>
+        relayInfoSeqRef.current === seq &&
+        clusterRef.current === targetCluster &&
+        relayUrlRef.current === targetRelayUrl &&
+        useRelayerRef.current
       const scope = `${targetCluster}|${targetRelayUrl}|${gatewayAuthRef.current.mode}|${gatewayAuthRef.current.holdingsProof ? 'p1' : 'p0'}|${gatewayAuthEpoch}`
       const cached = relayInfoCacheRef.current
       if (cached && cached.scope === scope && Date.now() - cached.fetchedAt < 60_000) {
+        if (isCurrentTarget()) {
+          setGatewayHoldingsPolicy(validateGatewayHoldingsPolicy(cached.info.policy?.holdingsGate, targetRelayUrl))
+        }
         return cached.info
       }
       try {
         const client = createRelayClient(targetRelayUrl)
         const info = await client.getInfo(targetCluster)
+        if (!isCurrentTarget()) return null
         relayInfoCacheRef.current = { scope, fetchedAt: Date.now(), info }
+        setGatewayHoldingsPolicy(validateGatewayHoldingsPolicy(info.policy?.holdingsGate, targetRelayUrl))
         return info
       } catch {
+        if (isCurrentTarget()) {
+          setGatewayHoldingsPolicy(null)
+        }
         return null
       }
     },
-    [createRelayClient, gatewayAuthEpoch],
+    [createRelayClient, gatewayAuthEpoch, validateGatewayHoldingsPolicy],
   )
 
   const [withdrawRecipient, setWithdrawRecipient] = useState<string>('')
@@ -1292,6 +1405,8 @@ export function LiveWalletVault({
   const updateSessionIndex = useCallback(
     (updater: (prev: number) => number) => {
       const target = clusterRef.current
+      setShowSessionSecret(false)
+      setRevealedSessionKeyBase58(null)
       setSessionIndexByCluster((prev) => {
         const next = Math.max(0, Math.min(10_000, updater(prev[target])))
         if (typeof window !== 'undefined') {
@@ -1319,7 +1434,12 @@ export function LiveWalletVault({
   const lockedFileInputRef = useRef<HTMLInputElement | null>(null)
 
   const connectedAddress = connected?.address ?? null
-  const walletScope = unlockSource === 'wallet' && connectedAddress ? connectedAddress : 'local'
+  const walletScope =
+    unlockSource === 'wallet' && connectedAddress
+      ? connectedAddress
+      : unlockSource === 'watch'
+        ? 'watch'
+        : 'local'
   const mainnetEphemeralGateActive =
     cluster === 'mainnet' && unlockSource === 'local' && !ephemeralBackedUp
   const unsavedEphemeralVault = Boolean(keys && unlockSource === 'local' && !ephemeralBackedUp)
@@ -1602,6 +1722,7 @@ export function LiveWalletVault({
     relayInfoCacheRef.current = null
     pinnedRelayerRef.current = null
     lastQuotedMaxWithdrawRef.current = null
+    setGatewayHoldingsPolicy(null)
     setGatewayAuthEpoch((v) => v + 1)
   }, [])
 
@@ -1623,7 +1744,25 @@ export function LiveWalletVault({
     setKeys(null)
     setSeedBytes(null)
     setUnlockSource(null)
+    setSubaccountIndex(0)
+    setWatchFvkInput('')
+    setSendMemoText('')
+    setDepositMemoText('')
+    setDepositCustomRecipient('')
+    setShowDepositCustomRecipient(false)
+    setInvoiceMemoText('')
+    setInvoiceAmountText('')
+    setInvoiceCustomMint('')
+    setPaymentRequestBanner(null)
+    paymentRequestRef.current = null
+    setGatewayHoldingsPolicy(null)
     setStore(null)
+    setAllNotes([])
+    setShowNotesDrawer(false)
+    setShowInvoiceComposer(false)
+    setSessionBalance(null)
+    setShowSessionSecret(false)
+    setRevealedSessionKeyBase58(null)
     setMintMetaHydratedScope(null)
     setTokenMeta(INITIAL_TOKEN_META)
     tokenMetaRef.current = INITIAL_TOKEN_META
@@ -1727,6 +1866,45 @@ export function LiveWalletVault({
         if (needsConfirmGw) {
           setPendingGatewayPrompt(gwParam)
         }
+        // Pre-fill Send tab from shielded invoice / payment deep-links (?to=aud1...&memo=...&amount=...&mint=...)
+        // Never silently coerce unknown decimals or apply a foreign-token amount onto SOL.
+        try {
+          const parsedLink = parseAudrenPaymentUri(window.location.href)
+          setSendRecipient(parsedLink.address)
+          setSendMemoText(parsedLink.paymentIdDisplay ?? '')
+          const reqMint = parsedLink.mint ?? WSOL_MINT
+          const knownMeta = WELL_KNOWN_TOKENS[reqMint]
+          let warning: string | null = null
+          if (parsedLink.mint) {
+            setSelectedMintStr(parsedLink.mint)
+          }
+          if (parsedLink.amount !== undefined) {
+            if (knownMeta) {
+              setSendAmount(formatUnitsExact(parsedLink.amount, knownMeta.decimals))
+            } else {
+              setSendAmount('')
+              warning = `Payment link requested ${parsedLink.amount.toString()} raw units of ${shortHash(reqMint, 6, 4)}. Resolve token decimals after unlocking before entering the amount.`
+            }
+          }
+          const effectiveReqMint =
+            parsedLink.mint ?? (parsedLink.amount !== undefined ? WSOL_MINT : undefined)
+          paymentRequestRef.current = {
+            address: parsedLink.address,
+            mint: effectiveReqMint,
+            amountBase: parsedLink.amount,
+            memo: parsedLink.paymentIdDisplay,
+          }
+          setPaymentRequestBanner({
+            address: parsedLink.address,
+            mint: effectiveReqMint,
+            amountBase: parsedLink.amount,
+            memo: parsedLink.paymentIdDisplay,
+            warning,
+          })
+          setTab('send')
+        } catch {
+          // No payment request params in URL
+        }
       })
     }
     const unsub = subscribeSolanaWallets(setDiscovered)
@@ -1783,10 +1961,11 @@ export function LiveWalletVault({
   }, [connected, connecting, discovered])
 
   // Proactively warm the dedicated Web Worker Groth16 prover in the background once unlocked
+  // (skipped for read-only Mode 2 watch vaults to save 6.4 MB bandwidth).
   useEffect(() => {
-    if (!keys) return
+    if (!keys || isWatchOnly) return
     void warmBrowserWasmProver().catch(() => {})
-  }, [keys])
+  }, [keys, isWatchOnly])
 
   // Reset wallet-derived vault session cleanly if the user switches accounts or disconnects
   // inside their browser wallet extension. Keep all side effects outside React state updaters.
@@ -2140,18 +2319,41 @@ export function LiveWalletVault({
         if (!isCurrent()) return
 
         const unspent = curStore.unspentNotes()
+        const everyNote = [...curStore.notes]
         setStore(curStore)
         setUnspentNotes(unspent)
+        setAllNotes(everyNote)
         setSyncIncomplete(incompleteSync)
         if (unspent.length > 0) {
           const mints = Array.from(new Set(unspent.map((n) => base58Encode(n.mint))))
+          const pendingReq = paymentRequestRef.current
+          if (pendingReq?.mint && !mints.includes(pendingReq.mint)) {
+            // Safety guard: never leave a foreign-token requested amount filled when falling back to SOL / another token
+            const reqMeta = WELL_KNOWN_TOKENS[pendingReq.mint]
+            const reqSym = reqMeta?.symbol ?? shortHash(pendingReq.mint, 6, 4)
+            const amtDesc =
+              pendingReq.amountBase !== undefined
+                ? reqMeta
+                  ? `${formatUnitsExact(pendingReq.amountBase, reqMeta.decimals)} ${reqSym}`
+                  : `${pendingReq.amountBase.toString()} raw units of ${reqSym}`
+                : reqSym
+            const fallbackSym = WELL_KNOWN_TOKENS[mints[0]!]?.symbol ?? shortHash(mints[0]!, 6, 4)
+            setSendAmount('')
+            setPaymentRequestBanner({
+              ...pendingReq,
+              warning: `This payment request asks for ${amtDesc}, which is not in your shielded vault yet. Amount was cleared so you do not send ${fallbackSym} by mistake. Shield ${reqSym} first or dismiss this request.`,
+            })
+          }
           setSelectedMintStr((prev) => (mints.includes(prev) ? prev : mints[0]!))
           setManualNoteKey((prev) => (prev && unspent.some((n) => noteKey(n) === prev) ? prev : ''))
-          setComplianceNoteKey((prev) =>
-            prev && unspent.some((n) => noteKey(n) === prev) ? prev : noteKey(unspent[0]!),
-          )
         } else {
           setManualNoteKey('')
+        }
+        if (everyNote.length > 0) {
+          setComplianceNoteKey((prev) =>
+            prev && everyNote.some((n) => noteKey(n) === prev) ? prev : noteKey(everyNote[0]!),
+          )
+        } else {
           setComplianceNoteKey('')
         }
         if (syncWarning) {
@@ -2197,6 +2399,10 @@ export function LiveWalletVault({
     setTokenMeta(INITIAL_TOKEN_META)
     tokenMetaRef.current = INITIAL_TOKEN_META
     setUnspentNotes([])
+    setAllNotes([])
+    setShowSessionSecret(false)
+    setRevealedSessionKeyBase58(null)
+    setGatewayHoldingsPolicy(null)
     setManualNoteKey('')
     setComplianceNoteKey('')
     setBackupStatus(null)
@@ -2233,7 +2439,8 @@ export function LiveWalletVault({
     } else if (keys) {
       // Never carry the previous cluster's birthdaySlot across clusters (e.g. Devnet -> Mainnet).
       const nextClusterBirthday = birthdayByCluster[nextCluster]
-      void syncVault(keys, nextCluster, null, 'local', {
+      const nextScope = unlockSourceRef.current === 'watch' ? 'watch' : 'local'
+      void syncVault(keys, nextCluster, null, nextScope, {
         birthdaySlot: nextClusterBirthday,
         source: unlockSourceRef.current,
       })
@@ -2387,6 +2594,7 @@ export function LiveWalletVault({
       keysRef.current = derived
       unlockSourceRef.current = source
       setSeedBytes(seed)
+      setSubaccountIndex(0)
       setKeys(derived)
       setUnlockSource(source)
       setLastReceipt(null)
@@ -2404,6 +2612,153 @@ export function LiveWalletVault({
         : null
     },
     [syncVault, clearGatewayAuthState],
+  )
+
+  const handleSwitchSubaccount = async (nextIndex: number) => {
+    if (!seedBytes || busy || syncing || connecting || isWatchOnly || nextIndex === subaccountIndex) return
+    const targetCluster = cluster
+    const scope = unlockSource === 'wallet' && connected ? connected.address : 'local'
+    sessionEpochRef.current += 1
+    vaultEpochRef.current += 1
+    resetTransientActionState()
+    const derived = deriveSubaccountKeys(seedBytes, nextIndex)
+    if (keysRef.current && keysRef.current !== derived) {
+      keysRef.current.spendSkBytes.fill(0)
+      keysRef.current.nkBytes.fill(0)
+      keysRef.current.viewSk.fill(0)
+    }
+    keysRef.current = derived
+    setSubaccountIndex(nextIndex)
+    setKeys(derived)
+    setStore(null)
+    setUnspentNotes([])
+    setAllNotes([])
+    setSyncIncomplete(false)
+    setLastReceipt(null)
+    clearGatewayAuthState()
+    await syncVault(derived, targetCluster, null, scope, { source: unlockSource })
+  }
+
+  const handleUnlockWatchOnlyFvk = async () => {
+    if (busy || connecting) return
+    setErrorMsg(null)
+    const raw = watchFvkInput.trim()
+    if (!raw) {
+      setErrorMsg('Paste a Mode 2 FullViewingKey JSON (spendPk, nk, viewSk, viewPk).')
+      return
+    }
+    let parsed: Record<string, unknown>
+    try {
+      const json = JSON.parse(raw) as unknown
+      if (!json || typeof json !== 'object' || Array.isArray(json)) {
+        throw new Error('FullViewingKey must be a JSON object.')
+      }
+      parsed = json as Record<string, unknown>
+    } catch {
+      setErrorMsg('Invalid JSON. Paste a Mode 2 FullViewingKey JSON exported from an Audren vault.')
+      return
+    }
+    try {
+      const spendPkHex = String(parsed.spendPk ?? parsed.spendPkHex ?? '').trim()
+      const nkHex = String(parsed.nk ?? parsed.nkHex ?? '').trim()
+      const viewSkHex = String(parsed.viewSk ?? parsed.viewSkHex ?? '').trim()
+      const viewPkHex = String(parsed.viewPk ?? parsed.viewPkHex ?? '').trim()
+      if (
+        !STRICT_HEX_64_RE.test(spendPkHex) ||
+        !STRICT_HEX_64_RE.test(nkHex) ||
+        !STRICT_HEX_64_RE.test(viewSkHex) ||
+        !STRICT_HEX_64_RE.test(viewPkHex)
+      ) {
+        throw new Error('FullViewingKey must include 64-char hex spendPk, nk, viewSk, and viewPk.')
+      }
+      const spendPkBytes = fromHex(spendPkHex)
+      const nkBytes = fromHex(nkHex)
+      const viewSk = fromHex(viewSkHex)
+      const viewPk = fromHex(viewPkHex)
+      const derivedViewPk = x25519.getPublicKey(viewSk)
+      if (!bytesEqual(derivedViewPk, viewPk)) {
+        throw new Error('Invalid FullViewingKey: viewSk does not derive the provided viewPk.')
+      }
+      const spendPk = frFromBeBytesStrict(spendPkBytes)
+      const nk = frFromBeBytesStrict(nkBytes)
+      const address = formatAudrenAddress(spendPkBytes, viewPk)
+      const watchKeys: AudrenKeys = {
+        spendSk: 0n,
+        spendSkBytes: new Uint8Array(32),
+        spendPk,
+        spendPkBytes,
+        nk,
+        nkBytes,
+        viewSk,
+        viewPk,
+        address,
+      }
+      const birthdayRaw = restoreBirthdayInput.trim()
+      const birthdaySlot = /^\d+$/.test(birthdayRaw) ? BigInt(birthdayRaw) : 0n
+      setBusy(true)
+      sessionEpochRef.current += 1
+      vaultEpochRef.current += 1
+      resetTransientActionState()
+      if (seedBytesRef.current) {
+        seedBytesRef.current.fill(0)
+        seedBytesRef.current = null
+      }
+      if (keysRef.current) {
+        keysRef.current.spendSkBytes.fill(0)
+        keysRef.current.nkBytes.fill(0)
+        keysRef.current.viewSk.fill(0)
+      }
+      keysRef.current = watchKeys
+      unlockSourceRef.current = 'watch'
+      setSeedBytes(null)
+      setSubaccountIndex(0)
+      setKeys(watchKeys)
+      setUnlockSource('watch')
+      setEphemeralBackedUp(true)
+      setWatchFvkInput('')
+      setTab('compliance')
+      await syncVault(watchKeys, cluster, null, 'watch', {
+        birthdaySlot,
+        source: 'watch',
+      })
+    } catch (err) {
+      setErrorMsg(formatUserActionError(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleAttachGatewayHoldingsProof = useCallback(
+    (rawHeader: string) => {
+      try {
+        const normalized = normalizeGatewayHoldingsProof(rawHeader)
+        const origin = getUrlOriginSafe(relayUrl)
+        if (!origin) return
+        const nextMode = gatewayAuthRef.current.origin === origin ? gatewayAuthRef.current.mode : 'none'
+        const nextTok = gatewayAuthRef.current.origin === origin ? gatewayAuthRef.current.token : ''
+        gatewayAuthRef.current = {
+          mode: nextMode,
+          token: nextTok,
+          holdingsProof: normalized,
+          origin,
+        }
+        setGatewayHoldingsProof(normalized)
+        setGatewayHoldingsProofDraft(normalized)
+        setGatewayAuthDraftDirty(false)
+        try {
+          window.sessionStorage.setItem(GATEWAY_AUTH_ORIGIN_SESSION_KEY, origin)
+          window.sessionStorage.setItem(GATEWAY_HOLDINGS_PROOF_SESSION_KEY, normalized)
+        } catch {
+          // Ignore storage unavailability
+        }
+        relayInfoCacheRef.current = null
+        setGatewayAuthEpoch((v) => v + 1)
+        setStatusMsg('Attached Mode 3 VIP holdings proof to active Gateway for this session.')
+      } catch (err) {
+        setErrorMsg(formatUserActionError(err))
+      }
+    },
+    [relayUrl],
   )
 
   const handleUnlockWithWalletSignature = async () => {
@@ -2609,8 +2964,8 @@ export function LiveWalletVault({
   const swapOutMeta = useMemo(() => getTokenMeta(swapOutMint), [getTokenMeta, swapOutMint])
 
   const complianceNote = useMemo(() => {
-    return unspentNotes.find((n) => noteKey(n) === complianceNoteKey) ?? unspentNotes[0] ?? null
-  }, [complianceNoteKey, unspentNotes])
+    return allNotes.find((n) => noteKey(n) === complianceNoteKey) ?? allNotes[0] ?? null
+  }, [complianceNoteKey, allNotes])
 
   const maxSpendableNotePair = useMemo(() => {
     if (activeMintNotesDesc.length === 0) return 0n
@@ -4466,13 +4821,26 @@ export function LiveWalletVault({
         )
       }
 
+      let depositPid: Uint8Array | undefined
+      if (depositMemoText.trim()) {
+        depositPid = encodePaymentId(depositMemoText.trim())
+      }
+      let targetViewPk = keys.viewPk
+      let targetSpendPkFr = keys.spendPk
+      if (showDepositCustomRecipient && depositCustomRecipient.trim()) {
+        const parsedRec = parseAudrenAddress(depositCustomRecipient.trim())
+        targetViewPk = parsedRec.viewPk
+        targetSpendPkFr = frFromBeBytesStrict(parsedRec.spendPk)
+      }
+
       const { tweak, blinding, memo } = encryptNoteMemo(
-        keys.viewPk,
+        targetViewPk,
         crypto.getRandomValues(new Uint8Array(32)),
         committedAmount,
         mintBytes,
+        depositPid,
       )
-      const stealthOwner = deriveStealthOwner(keys.spendPk, tweak)
+      const stealthOwner = deriveStealthOwner(targetSpendPkFr, tweak)
 
       const depositIx = isNativeSol
         ? buildDepositInstruction({
@@ -4548,6 +4916,7 @@ export function LiveWalletVault({
       })
 
       if (!res || !isVaultActive()) return
+      const customRecTrimmed = showDepositCustomRecipient ? depositCustomRecipient.trim() : ''
       const sym = getTokenMeta(targetMint).symbol
       setLastReceipt({
         kind: isNativeSol
@@ -4564,9 +4933,14 @@ export function LiveWalletVault({
         walletLabel: connected?.name ?? 'connected wallet',
         summary: res.pending
           ? `Submitted ${depositAmount} ${sym} deposit to Solana; confirmation timed out at the proxy. Check Solscan and click Sync RPC before retrying.`
-          : `Shielded ${depositAmount} ${sym}${mintInfo.isToken2022 ? ' (Token-2022)' : ''} into Pool #0 (instant spend ready)`,
+          : `Shielded ${depositAmount} ${sym}${mintInfo.isToken2022 ? ' (Token-2022)' : ''}${
+              customRecTrimmed ? ` to ${shortHash(customRecTrimmed, 10, 6)}` : ' into Pool #0 (instant spend ready)'
+            }`,
       })
       setDepositAmount('')
+      setDepositMemoText('')
+      setDepositCustomRecipient('')
+      setShowDepositCustomRecipient(false)
       setStatusMsg(
         res.pending
           ? 'Deposit broadcast submitted (confirmation pending). Syncing CompactWalletStore…'
@@ -4588,6 +4962,10 @@ export function LiveWalletVault({
     mode: 'send' | 'withdraw',
     opts?: { overrideNotes?: readonly OwnedNote[]; allowWhileBusy?: boolean },
   ) => {
+    if (isWatchOnly) {
+      setErrorMsg('Watch-only Mode 2 vault has zero spend authority and cannot sign transfers or withdrawals.')
+      return
+    }
     const workingNotes = opts?.overrideNotes ?? activeMintNotes
     if ((!opts?.allowWhileBusy && busy) || connecting || !keys || !store || workingNotes.length === 0) return
     const workingTotal = workingNotes.reduce((s, n) => s + n.amount, 0n)
@@ -5333,7 +5711,17 @@ export function LiveWalletVault({
         // Uniform outputMask = 0b111: always emit 3 indistinguishable versioned 106 B memos
         // and CSPRNG-shuffle output positions so recipient/change/pad slots are not fixed.
         // Shielded cm2 relayer fee notes remain in slot 2 (`cm2`) for FVK verification.
-        const mRec = encryptNoteMemo(rec.viewPk, crypto.getRandomValues(new Uint8Array(32)), amount, mintBytes)
+        let sendPid: Uint8Array | undefined
+        if (sendMemoText.trim()) {
+          sendPid = encodePaymentId(sendMemoText.trim())
+        }
+        const mRec = encryptNoteMemo(
+          rec.viewPk,
+          crypto.getRandomValues(new Uint8Array(32)),
+          amount,
+          mintBytes,
+          sendPid,
+        )
         const recOwner = deriveStealthOwner(frFromBeBytesStrict(rec.spendPk), mRec.tweak)
         const recSlot = {
           witness: { stealthOwner: recOwner, assetId, amount, blinding: mRec.blinding },
@@ -5651,7 +6039,10 @@ export function LiveWalletVault({
         lastQuotedMaxWithdrawRef.current = null
       } else {
         setSendAmount('')
+        setSendMemoText('')
         setSendFeePreview(null)
+        setPaymentRequestBanner(null)
+        paymentRequestRef.current = null
       }
       setStatusMsg(
         receiptPending
@@ -5707,6 +6098,10 @@ export function LiveWalletVault({
     mintStr: string,
     opts?: { allowWhileBusy?: boolean; keepBusyOnSuccess?: boolean; overrideNotes?: readonly OwnedNote[] },
   ): Promise<OwnedNote[] | null> => {
+    if (isWatchOnly) {
+      setErrorMsg('Watch-only Mode 2 vault has zero spend authority and cannot consolidate notes.')
+      return null
+    }
     if ((!opts?.allowWhileBusy && busy) || connecting || !keys || !store) return null
     const sourceNotes = opts?.overrideNotes ?? unspentNotes
     const candidates = sourceNotes
@@ -6473,6 +6868,10 @@ export function LiveWalletVault({
     overrideNotes?: readonly OwnedNote[]
     allowWhileBusy?: boolean
   }) => {
+    if (isWatchOnly) {
+      setErrorMsg('Watch-only Mode 2 vault has zero spend authority and cannot execute swaps.')
+      return
+    }
     const workingNotes = opts?.overrideNotes ?? activeMintNotes
     if (
       (!opts?.allowWhileBusy && busy) ||
@@ -8038,6 +8437,10 @@ export function LiveWalletVault({
     overrideNotes?: readonly OwnedNote[]
     allowWhileBusy?: boolean
   }) => {
+    if (isWatchOnly) {
+      setErrorMsg('Watch-only Mode 2 vault has zero spend authority and cannot execute DeFi actions.')
+      return
+    }
     const workingKaminoNotes = opts?.overrideNotes ?? kaminoNotes
     if ((!opts?.allowWhileBusy && busy) || !keys || !store) return
     if (cluster !== 'mainnet') {
@@ -8687,16 +9090,297 @@ export function LiveWalletVault({
     }
   }
 
+  const inspectMemoInput = useCallback((raw: string): { label: string; error: string | null } => {
+    const trimmed = raw.trim()
+    if (!trimmed) return { label: '0/14 B', error: null }
+    try {
+      const pid = encodePaymentId(trimmed)
+      if (trimmed.startsWith('0x') || trimmed.startsWith('0X')) {
+        const cleanHexLen = Math.max(0, trimmed.length - 2)
+        return { label: `${cleanHexLen / 2}/14 B hex`, error: null }
+      }
+      const byteLen = new TextEncoder().encode(trimmed).byteLength
+      return {
+        label: isZeroPaymentId(pid) ? '0/14 B' : `${byteLen}/14 B`,
+        error: null,
+      }
+    } catch (err) {
+      if (trimmed.startsWith('0x') || trimmed.startsWith('0X')) {
+        const cleanHexLen = Math.max(0, trimmed.length - 2)
+        return {
+          label: `${Math.ceil(cleanHexLen / 2)}/14 B hex`,
+          error: err instanceof Error ? err.message : 'Invalid hex memo (even hex up to 28 chars).',
+        }
+      }
+      const byteLen = new TextEncoder().encode(trimmed).byteLength
+      return {
+        label: `${byteLen}/14 B`,
+        error: err instanceof Error ? err.message : 'Memo exceeds 14 UTF-8 bytes.',
+      }
+    }
+  }, [])
+
+  const sendMemoCheck = useMemo(() => inspectMemoInput(sendMemoText), [inspectMemoInput, sendMemoText])
+  const depositMemoCheck = useMemo(
+    () => inspectMemoInput(depositMemoText),
+    [inspectMemoInput, depositMemoText],
+  )
+  const depositCustomRecipientError = useMemo(() => {
+    if (!showDepositCustomRecipient) return null
+    const raw = depositCustomRecipient.trim()
+    if (!raw) return null
+    try {
+      parseAudrenAddress(raw)
+      return null
+    } catch (err) {
+      return err instanceof Error ? err.message : 'Enter a valid aud1… receiving address.'
+    }
+  }, [showDepositCustomRecipient, depositCustomRecipient])
+
+  // StrictMode-safe: keep ONLY public Session B_i fields in memoized state and zeroize secretSeed immediately.
   const defiSession = useMemo(() => {
     if (!seedBytes) return null
-    return deriveDefiSessionKeypair(seedBytes, sessionIndex)
+    const kp = deriveDefiSessionKeypair(seedBytes, sessionIndex)
+    const pub = {
+      sessionIndex: kp.sessionIndex,
+      pubkey: new Uint8Array(kp.pubkey),
+      pubkeyBase58: kp.pubkeyBase58,
+    }
+    kp.secretSeed.fill(0)
+    return pub
   }, [seedBytes, sessionIndex])
 
-  useEffect(() => {
-    return () => {
-      defiSession?.secretSeed.fill(0)
+  const buildSessionSecretKeyBase58 = useCallback((): string | null => {
+    if (!seedBytes) return null
+    const kp = deriveDefiSessionKeypair(seedBytes, sessionIndex)
+    const key64 = concatBytes(kp.secretSeed, kp.pubkey)
+    try {
+      return base58Encode(key64)
+    } finally {
+      kp.secretSeed.fill(0)
+      key64.fill(0)
     }
-  }, [defiSession])
+  }, [seedBytes, sessionIndex])
+
+  const sessionScope = defiSession ? `${cluster}:${defiSession.pubkeyBase58}` : ''
+  const sessionBalanceLamports =
+    sessionBalance && sessionBalance.scope === sessionScope ? sessionBalance.lamports : null
+
+  useEffect(() => {
+    if (!keys || !useRelayer || tab !== 'compliance') return
+    let active = true
+    void Promise.resolve().then(() => {
+      if (active) void getCachedRelayInfo(cluster, relayUrl)
+    })
+    return () => {
+      active = false
+    }
+  }, [keys, useRelayer, tab, cluster, relayUrl, getCachedRelayInfo])
+
+  const handleRefreshSessionBalance = useCallback(async () => {
+    if (!defiSession) return
+    const targetScope = `${cluster}:${defiSession.pubkeyBase58}`
+    setLoadingSessionBal(true)
+    try {
+      const res = await fetch(
+        `/api/wallet/balances?cluster=${cluster}&owner=${encodeURIComponent(defiSession.pubkeyBase58)}`,
+      )
+      if (res.ok) {
+        const j = (await res.json().catch(() => ({}))) as { solLamports?: string }
+        setSessionBalance({ scope: targetScope, lamports: BigInt(j.solLamports ?? '0') })
+      }
+    } catch {
+      // ignore transient RPC errors
+    } finally {
+      setLoadingSessionBal(false)
+    }
+  }, [defiSession, cluster])
+
+  const handleSweepSessionToPool = async () => {
+    if (!seedBytes || !defiSession || !keys || isWatchOnly || busy || sweepingSession) return
+    const startSession = sessionEpochRef.current
+    const startVault = vaultEpochRef.current
+    const targetCluster = cluster
+    const targetIdx = sessionIndex
+    const targetSessionPubkey = defiSession.pubkeyBase58
+    const isStillActive = () =>
+      sessionEpochRef.current === startSession &&
+      vaultEpochRef.current === startVault &&
+      clusterRef.current === targetCluster
+    setBusy(true)
+    setSweepingSession(true)
+    setErrorMsg(null)
+    setStatusMsg(`Checking Session B_${targetIdx} balance for zero-dust sweep…`)
+    try {
+      const balRes = await fetch(
+        `/api/wallet/balances?cluster=${targetCluster}&owner=${encodeURIComponent(targetSessionPubkey)}`,
+      )
+      const balJson = (await balRes.json().catch(() => ({}))) as { solLamports?: string; error?: string }
+      if (!isStillActive()) return
+      if (!balRes.ok) throw new Error(balJson.error ?? 'Failed to fetch Session wallet balance')
+      const sessionLamports = BigInt(balJson.solLamports ?? '0')
+      const targetScope = `${targetCluster}:${targetSessionPubkey}`
+      setSessionBalance({ scope: targetScope, lamports: sessionLamports })
+
+      const poolSnapRes = await fetch(`/api/pool?cluster=${targetCluster}&poolId=0`)
+      const poolSnap = (await poolSnapRes.json().catch(() => ({}))) as PoolApiSnapshot
+      if (!isStillActive()) return
+      if (!poolSnapRes.ok || !poolSnap.initialized || !poolSnap.rootHistory) {
+        throw new Error(poolSnap.error ?? 'Pool #0 is unavailable right now')
+      }
+      if (poolSnap.paused) {
+        throw new Error('Pool #0 is currently paused; deposits are disabled')
+      }
+      if (!poolSnap.deterministicNoteRentFee || !/^\d+$/.test(poolSnap.deterministicNoteRentFee)) {
+        throw new Error('Pool #0 snapshot missing deterministic note rent fee; retry shortly')
+      }
+      const detNoteFee = BigInt(poolSnap.deterministicNoteRentFee)
+
+      const activeLanes = Math.max(1, poolSnap.activeLanes ?? 4)
+      const laneId = pickRandomLaneId(activeLanes)
+      const targetLane = poolSnap.lanes?.[laneId]
+      const nextLeaf = BigInt(targetLane?.nextLeaf ?? '0')
+      const nfCount = BigInt(targetLane?.nfCount ?? '0')
+      const roll = computePageRollovers({
+        leafCount: nextLeaf,
+        outputCount: 1,
+        nfCount,
+        spentNullifiers: 0,
+      })
+      const subPageSeq = BigInt(roll.outSubSeq)
+      const rootPageSeq = BigInt(roll.outRootSeq)
+      const memoPageSeq = BigInt(roll.outMemoSeq)
+      const fetcher = createWorkerBatchFetcher(targetCluster)
+      const openPagePreIxs = await ensureLanePagesPreIxs({
+        cluster: targetCluster,
+        fetcher,
+        payer: targetSessionPubkey,
+        laneId,
+        nextLeaf,
+        nfCount,
+        numOutputs: 1,
+        numNfs: 0,
+        subSeq: subPageSeq,
+        rootSeq: rootPageSeq,
+        memoSeq: memoPageSeq,
+        nfSeq: 0n,
+        includeOutputs: true,
+      })
+      if (!isStillActive()) return
+
+      // Compute exact Solana base fee + priority fee matching compileKitV0Transaction to the single lamport
+      const cuLimit = Math.min(
+        400_000,
+        recommendedDepositCuLimit({ hasTransferHook: false }) +
+          openPagePreIxs.length * CU_LIMIT_OPEN_PAGE,
+      )
+      const sweepPriorityMicroLamports = 10_000n
+      const priorityFeeLamports =
+        (BigInt(cuLimit) * sweepPriorityMicroLamports + 999_999n) / 1_000_000n
+      const totalTxFee = 5_000n + priorityFeeLamports
+      if (sessionLamports <= totalTxFee) {
+        throw new Error(
+          `Session B_${targetIdx} has no SOL left to sweep (${formatUnits(sessionLamports, 9)} SOL).`,
+        )
+      }
+      const sweepAmount = sessionLamports - totalTxFee
+      if (sweepAmount <= detNoteFee) {
+        throw new Error(
+          `Session B_${targetIdx} balance (${formatUnits(sessionLamports, 9)} SOL) is too small to cover ${totalTxFee.toString()} lamport tx fee + ${formatUnits(detNoteFee, 9)} SOL note rent.`,
+        )
+      }
+
+      const vaultAuth = deriveVaultAuthPdaSync(0, AUDREN_PROGRAM_ID).address
+      const vaultAta = deriveAssociatedTokenAddressSync(vaultAuth, WSOL_MINT, CLASSIC_TOKEN_PROGRAM_ID).address
+      const committedAmount = sweepAmount - detNoteFee
+      const mintBytes = base58Decode(WSOL_MINT)
+      const { tweak, blinding, memo } = encryptNoteMemo(
+        keys.viewPk,
+        crypto.getRandomValues(new Uint8Array(32)),
+        committedAmount,
+        mintBytes,
+        encodePaymentId(`SESS-B${targetIdx}`),
+      )
+      const stealthOwner = deriveStealthOwner(keys.spendPk, tweak)
+      const depositIx = buildDepositInstruction({
+        poolId: 0,
+        laneId,
+        subPageSeq,
+        rootPageSeq,
+        memoPageSeq,
+        depositor: targetSessionPubkey,
+        nativeSol: true,
+        feeFromAmount: true,
+        mint: WSOL_MINT,
+        vaultAta,
+        tokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
+        amount: sweepAmount,
+        stealthOwner,
+        blinding,
+        memo,
+      })
+
+      const bhRes = await fetch(`/api/rpc/blockhash?cluster=${targetCluster}`)
+      const bh = (await bhRes.json().catch(() => ({}))) as {
+        blockhash?: string
+        lastValidBlockHeight?: string
+        error?: string
+      }
+      if (!isStillActive()) return
+      if (!bhRes.ok || !bh.blockhash) {
+        throw new Error(bh.error ?? 'Failed to fetch recent blockhash')
+      }
+      const allIxs = [...openPagePreIxs, depositIx]
+      const unsignedWire = compileKitV0Transaction({
+        feePayer: targetSessionPubkey,
+        recentBlockhash: bh.blockhash,
+        lastValidBlockHeight: BigInt(bh.lastValidBlockHeight ?? '0'),
+        instructions: allIxs.map(audrenInstructionToSolana),
+        computeUnitLimit: cuLimit,
+        priorityMicroLamportsPerCu: sweepPriorityMicroLamports,
+        lookupTables: getPool0LookupTable(targetCluster),
+      })
+      if (unsignedWire[0] !== 1 || unsignedWire.byteLength <= 65) {
+        throw new Error('Unexpected compiled transaction layout for Session sweep')
+      }
+      const signedWire = new Uint8Array(unsignedWire)
+      const ephemeralKp = deriveDefiSessionKeypair(seedBytes, targetIdx)
+      try {
+        const sigBytes = ed25519.sign(unsignedWire.subarray(65), ephemeralKp.secretSeed)
+        signedWire.set(sigBytes, 1)
+      } finally {
+        ephemeralKp.secretSeed.fill(0)
+      }
+      setStatusMsg(`Sweeping ${formatUnits(committedAmount, 9)} SOL from Session B_${targetIdx} back into Pool #0…`)
+      const sent = await sendAndConfirmSignedTransactions(targetCluster, [signedWire])
+      if (!isStillActive()) return
+      const last = sent[sent.length - 1]
+      if (!last) throw new Error('Sweep broadcast returned no signature')
+      setSessionBalance({ scope: targetScope, lamports: 0n })
+      setStatusMsg(
+        `Swept Session B_${targetIdx} to 0 lamports (${formatUnits(committedAmount, 9)} SOL reshielded with memo SESS-B${targetIdx}).`,
+      )
+      setLastReceipt({
+        kind: 'Deposit · Zero-Dust Session Sweep (Tag 3)',
+        category: 'deposit',
+        cluster: targetCluster,
+        signature: last.signature,
+        relayed: false,
+        pending: last.pending,
+        walletAddress: targetSessionPubkey,
+        walletLabel: `Session B_${targetIdx}`,
+        summary: `Zero-dust sweep from Session B_${targetIdx}: +${formatUnits(committedAmount, 9)} SOL reshielded`,
+      })
+      void syncVault(keys, targetCluster, store, walletScope)
+    } catch (err) {
+      if (isStillActive()) {
+        setErrorMsg(formatUserActionError(err))
+      }
+    } finally {
+      setSweepingSession(false)
+      setBusy(false)
+    }
+  }
 
   const fvkExport = useMemo(() => {
     if (!keys) return null
@@ -8950,9 +9634,17 @@ export function LiveWalletVault({
         ...birthdayByCluster,
         [targetCluster]: effectiveBirthday,
       }
+      // Always record the master #0 address in encrypted seed backup metadata (even when viewing a sub-account)
+      const masterForMeta = subaccountIndex === 0 ? keys : deriveKeysFromSeed(seedBytes)
+      const backupAudrenAddress = masterForMeta.address
+      if (masterForMeta !== keys) {
+        masterForMeta.spendSkBytes.fill(0)
+        masterForMeta.nkBytes.fill(0)
+        masterForMeta.viewSk.fill(0)
+      }
       const file = await exportEncryptedVaultBackup({
         seed: seedBytes,
-        audrenAddress: keys.address,
+        audrenAddress: backupAudrenAddress,
         cluster: targetCluster,
         passphrase: backupPassphrase,
         birthdaySlot: effectiveBirthday,
@@ -9012,6 +9704,7 @@ export function LiveWalletVault({
       setTokenMeta(INITIAL_TOKEN_META)
       tokenMetaRef.current = INITIAL_TOKEN_META
       setUnspentNotes([])
+      setAllNotes([])
       setSelectedMintStr(WSOL_MINT)
       setManualNoteKey('')
       setComplianceNoteKey('')
@@ -9199,8 +9892,10 @@ export function LiveWalletVault({
               setQuotingMaxWithdraw(false)
               setQuotingMaxSwap(false)
               lastQuotedMaxWithdrawRef.current = null
+              relayInfoSeqRef.current += 1
               relayInfoCacheRef.current = null
               pinnedRelayerRef.current = null
+              setGatewayHoldingsPolicy(null)
               setSendFeePreview(null)
               setWithdrawFeePreview(null)
               setMergeFeeApproval(null)
@@ -9263,8 +9958,17 @@ export function LiveWalletVault({
         <div className="lv-notice-bar is-warn">
           <AlertCircle size={15} />
           <span style={{ flex: 1 }}>
-            Pool #0 is currently paused on {cluster}. New deposits, private sends, and swaps are disabled, while pause-immune full note withdrawals (output_mask = 0) remain open on the Withdraw tab.
+            Pool #0 is currently paused on {cluster}. New deposits, private sends, and swaps are disabled, while pause-immune full withdrawals always remain open on the Withdraw tab.
           </span>
+          {keys && !isWatchOnly && unspentNotes.length > 0 && (
+            <button
+              type="button"
+              className="lv-mini-btn is-active"
+              onClick={() => setTab('withdraw')}
+            >
+              Emergency full exit
+            </button>
+          )}
         </div>
       )}
 
@@ -9506,9 +10210,47 @@ export function LiveWalletVault({
                       </button>
                     </form>
                   </div>
+
+                  <div style={{ borderTop: '1px solid rgba(22, 22, 20, 0.08)', paddingTop: '12px' }}>
+                    <span className="lv-box-title">Open watch-only vault (Mode 2 FullViewingKey)</span>
+                    <p>
+                      Paste a read-only Mode 2 viewing key JSON to inspect balances, encrypted
+                      invoice memos (<code>payment_id</code>), and spent history with zero spend authority.
+                      (Uses the optional Birthday slot field above if provided.)
+                    </p>
+                    <textarea
+                      id="lv-locked-watch-fvk"
+                      aria-label="Mode 2 FullViewingKey JSON"
+                      className="lv-input mono"
+                      rows={3}
+                      value={watchFvkInput}
+                      onChange={(e) => setWatchFvkInput(e.target.value)}
+                      placeholder='{"spendPk":"…","nk":"…","viewSk":"…","viewPk":"…"}'
+                    />
+                    <div className="lv-receipt-actions" style={{ marginTop: '6px' }}>
+                      <button
+                        type="button"
+                        className="lv-mini-btn"
+                        disabled={busy || connecting || !watchFvkInput.trim()}
+                        onClick={() => void handleUnlockWatchOnlyFvk()}
+                      >
+                        <Eye size={13} /> Open watch-only vault
+                      </button>
+                    </div>
+                  </div>
                 </div>
               )}
             </div>
+
+            {paymentRequestBanner && (
+              <div className="lv-notice-bar" style={{ marginTop: '0.5rem' }}>
+                <ShieldCheck size={14} style={{ flexShrink: 0, color: 'var(--vault)' }} />
+                <span style={{ flex: 1, fontSize: '13px' }}>
+                  Payment request loaded for <code>{shortHash(paymentRequestBanner.address, 10, 6)}</code>
+                  {paymentRequestBanner.memo ? ` · Memo: "${paymentRequestBanner.memo}"` : ''}. Unlock your vault to review and send.
+                </span>
+              </div>
+            )}
 
             {errorMsg && (
               <div className="lv-error-bar" style={{ marginTop: '0.5rem' }}>
@@ -9545,10 +10287,29 @@ export function LiveWalletVault({
           <div className="lv-workspace">
           <section className={`lv-card lv-private-card ${strangerView ? 'is-stranger' : ''}`}>
             <div className="lv-card-head">
-              <div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                 <span className="lv-ledger-kicker is-ok">
                   {strangerView ? 'What Solana observers see' : 'Shielded balances'}
                 </span>
+                {isWatchOnly && (
+                  <span className="lv-wallet-pill mono">Watch-only · Mode 2 FVK</span>
+                )}
+                {!isWatchOnly && seedBytes && !strangerView && (
+                  <select
+                    aria-label="HD sub-account"
+                    className="lv-select mono"
+                    style={{ width: 'auto', padding: '4px 8px', fontSize: '12px' }}
+                    disabled={busy || syncing || connecting}
+                    value={String(subaccountIndex)}
+                    onChange={(e) => void handleSwitchSubaccount(Number(e.target.value))}
+                  >
+                    {SUBACCOUNT_PRESETS.map((p) => (
+                      <option key={p.index} value={String(p.index)}>
+                        {p.label}
+                      </option>
+                    ))}
+                  </select>
+                )}
               </div>
               <div className="lv-card-head-right">
                 <button
@@ -9654,11 +10415,11 @@ export function LiveWalletVault({
                               Select
                             </button>
                           )}
-                          {count >= 3 && (
+                          {count >= 3 && !isWatchOnly && (
                             <button
                               type="button"
                               className="lv-mini-btn"
-                              disabled={busy || rootHistoryMigrationInProgress}
+                              disabled={busy || isWatchOnly || rootHistoryMigrationInProgress}
                               onClick={() => handleBatchMergeNotes(m)}
                             >
                               <Layers size={12} /> Consolidate
@@ -9671,6 +10432,74 @@ export function LiveWalletVault({
                 })
               )}
             </div>
+
+            {!strangerView && allNotes.length > 0 && (
+              <div style={{ marginTop: '10px' }}>
+                <button
+                  type="button"
+                  className="lv-mini-btn"
+                  aria-expanded={showNotesDrawer}
+                  onClick={() => setShowNotesDrawer((v) => !v)}
+                >
+                  {showNotesDrawer ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                  Notes &amp; encrypted memos ({allNotes.length})
+                </button>
+                {showNotesDrawer && (
+                  <div
+                    className="lv-balance-list"
+                    style={{ marginTop: '8px', maxHeight: '240px', overflowY: 'auto' }}
+                  >
+                    {allNotes.length > 25 && (
+                      <div className="lv-quote-loading mono" style={{ padding: '4px 8px' }}>
+                        Showing latest 25 of {allNotes.length} notes
+                      </div>
+                    )}
+                    {[...allNotes]
+                      .sort((a, b) =>
+                        b.leafIndex > a.leafIndex
+                          ? 1
+                          : b.leafIndex < a.leafIndex
+                            ? -1
+                            : b.laneId - a.laneId,
+                      )
+                      .slice(0, 25)
+                      .map((n) => {
+                        const mStr = base58Encode(n.mint)
+                        const info = getTokenMeta(mStr)
+                        const memoStr = formatPaymentId(n.paymentId)
+                        const kindLabel = n.isDynamic
+                          ? 'DeFi / Refund output'
+                          : 'Transfer / Deposit'
+                        const k = noteKey(n)
+                        return (
+                          <div key={k} className="lv-balance-row">
+                            <div style={{ minWidth: 0 }}>
+                              <span className="lv-row-title">
+                                {formatMintBalance(n.amount, info)} · {kindLabel}
+                                {n.spent ? ' · Spent' : ''}
+                              </span>
+                              <span className="mono" style={{ fontSize: '12px' }}>
+                                Lane #{n.laneId} · Leaf #{n.leafIndex.toString()}
+                                {memoStr ? ` · Memo: ${memoStr}` : ''}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              className="lv-mini-btn"
+                              onClick={() => {
+                                setComplianceNoteKey(k)
+                                setTab('compliance')
+                              }}
+                            >
+                              Receipt
+                            </button>
+                          </div>
+                        )
+                      })}
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="lv-pub-strip">
               <div className="lv-pub-strip-top">
@@ -9746,9 +10575,174 @@ export function LiveWalletVault({
                           {copiedField === 'addr' ? <Check size={12} /> : <Copy size={12} />}
                           {copiedField === 'addr' ? 'Copied' : 'Copy'}
                         </button>
+                        <button
+                          type="button"
+                          className="lv-copy-chip"
+                          aria-expanded={showInvoiceComposer}
+                          onClick={() => setShowInvoiceComposer((v) => !v)}
+                        >
+                          {showInvoiceComposer ? 'Close invoice' : 'Request / Invoice'}
+                        </button>
                       </>
                     )}
                   </div>
+                  {showInvoiceComposer && !mainnetEphemeralGateActive && (
+                    <div
+                      style={{
+                        marginTop: '8px',
+                        padding: '10px 12px',
+                        borderRadius: '8px',
+                        border: '1px solid rgba(22, 22, 20, 0.1)',
+                        background: 'rgba(22, 22, 20, 0.025)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '8px',
+                      }}
+                    >
+                      <span className="lv-label">
+                        Private invoice / payment request (encrypted ≤ 14 B memo · 1 static aud1… address)
+                      </span>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '8px' }}>
+                        <select
+                          className="lv-select mono"
+                          value={invoiceTokenKind}
+                          onChange={(e) => {
+                            const next = e.target.value as 'SOL' | 'USDC' | 'custom'
+                            setInvoiceTokenKind(next)
+                            setInvoiceAmountText('')
+                          }}
+                          aria-label="Invoice token"
+                        >
+                          <option value="SOL">SOL</option>
+                          <option value="USDC">USDC ({cluster === 'devnet' ? 'Devnet' : 'Mainnet'})</option>
+                          <option value="custom">Custom SPL mint</option>
+                        </select>
+                        <input
+                          type="text"
+                          className="lv-input mono"
+                          value={invoiceMemoText}
+                          onChange={(e) => setInvoiceMemoText(e.target.value)}
+                          placeholder="Invoice / memo (e.g. INV-1042)"
+                          aria-label="Invoice payment memo"
+                        />
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          className="lv-input mono"
+                          value={invoiceAmountText}
+                          onChange={(e) => setInvoiceAmountText(e.target.value)}
+                          placeholder={
+                            invoiceTokenKind === 'custom'
+                              ? 'Optional base units'
+                              : `Optional ${invoiceTokenKind} amount`
+                          }
+                          aria-label="Invoice requested amount"
+                        />
+                      </div>
+                      {invoiceTokenKind === 'custom' && (
+                        <input
+                          type="text"
+                          className="lv-input mono"
+                          value={invoiceCustomMint}
+                          onChange={(e) => setInvoiceCustomMint(e.target.value)}
+                          placeholder="Custom Solana token mint address"
+                          aria-label="Invoice custom mint address"
+                        />
+                      )}
+                      {(() => {
+                        let uriOut: string | null = null
+                        let webLinkOut: string | null = null
+                        let invErr: string | null = null
+                        try {
+                          const targetMint =
+                            invoiceTokenKind === 'SOL'
+                              ? WSOL_MINT
+                              : invoiceTokenKind === 'USDC'
+                                ? cluster === 'devnet'
+                                  ? USDC_DEVNET_MINT
+                                  : USDC_MAINNET_MINT
+                                : invoiceCustomMint.trim()
+                          if (invoiceTokenKind === 'custom') {
+                            if (!targetMint || base58Decode(targetMint).byteLength !== 32) {
+                              invErr = 'Enter a valid 32-byte Solana mint address.'
+                            }
+                          }
+                          const decimals =
+                            invoiceTokenKind === 'SOL'
+                              ? 9
+                              : invoiceTokenKind === 'USDC'
+                                ? 6
+                                : null
+                          let rawAmt: bigint | undefined
+                          if (!invErr && invoiceAmountText.trim()) {
+                            if (decimals !== null) {
+                              const p = parseUnits(invoiceAmountText.trim(), decimals)
+                              if (!p || p <= 0n) {
+                                invErr = `Enter a valid positive ${invoiceTokenKind} amount or leave blank.`
+                              } else {
+                                rawAmt = p
+                              }
+                            } else if (/^\d{1,20}$/.test(invoiceAmountText.trim())) {
+                              const p = BigInt(invoiceAmountText.trim())
+                              if (p <= 0n || p > 0xffff_ffff_ffff_ffffn) {
+                                invErr = 'Base-unit amount out of u64 range.'
+                              } else {
+                                rawAmt = p
+                              }
+                            } else {
+                              invErr = 'Enter integer base units for custom mints or leave blank.'
+                            }
+                          }
+                          if (!invErr) {
+                            const memoTrimmed = invoiceMemoText.trim()
+                            const pidBytes = memoTrimmed ? encodePaymentId(memoTrimmed) : null
+                            const nonZeroPid = pidBytes && !isZeroPaymentId(pidBytes) ? pidBytes : null
+                            const includeMint = Boolean(rawAmt || invoiceTokenKind !== 'SOL')
+                            uriOut = buildAudrenPaymentUri({
+                              address: keys.address,
+                              ...(includeMint && targetMint ? { mint: targetMint } : {}),
+                              ...(rawAmt ? { amount: rawAmt } : {}),
+                              ...(nonZeroPid ? { paymentId: nonZeroPid } : {}),
+                            })
+                            const qs = new URLSearchParams({ to: keys.address })
+                            if (cluster === 'devnet') qs.set('cluster', 'devnet')
+                            if (nonZeroPid) {
+                              const canonicalMemo = formatPaymentId(nonZeroPid)
+                              if (canonicalMemo) qs.set('memo', canonicalMemo)
+                            }
+                            if (includeMint && targetMint) qs.set('mint', targetMint)
+                            if (rawAmt) qs.set('amount', rawAmt.toString())
+                            webLinkOut = `https://audren.xyz/demo/?${qs.toString()}`
+                          }
+                        } catch (err) {
+                          invErr = err instanceof Error ? err.message : 'Memo exceeds 14 UTF-8 bytes.'
+                        }
+                        if (invErr) {
+                          return <span className="lv-receipt-verdict is-forged">{invErr}</span>
+                        }
+                        return (
+                          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                            <button
+                              type="button"
+                              className="lv-mini-btn is-active"
+                              onClick={() => uriOut && copyText('invUri', uriOut)}
+                            >
+                              {copiedField === 'invUri' ? <Check size={12} /> : <Copy size={12} />}
+                              {copiedField === 'invUri' ? 'Copied audren: URI' : 'Copy audren: URI'}
+                            </button>
+                            <button
+                              type="button"
+                              className="lv-mini-btn"
+                              onClick={() => webLinkOut && copyText('invLink', webLinkOut)}
+                            >
+                              {copiedField === 'invLink' ? <Check size={12} /> : <Copy size={12} />}
+                              {copiedField === 'invLink' ? 'Copied web link' : 'Copy shareable link'}
+                            </button>
+                          </div>
+                        )
+                      })()}
+                    </div>
+                  )}
                   <div className="lv-custom-relay">
                 <div className="lv-custom-relay-head">
                   <label className="lv-toggle-row">
@@ -9767,6 +10761,9 @@ export function LiveWalletVault({
                         setWithdrawFeePreview(null)
                         setMergeFeeApproval(null)
                         setUseRelayer(e.target.checked)
+                        if (!e.target.checked) {
+                          setGatewayHoldingsPolicy(null)
+                        }
                       }}
                     />
                     <span>Route spends through Audren Gateway (zero user signer on Solana)</span>
@@ -9900,8 +10897,10 @@ export function LiveWalletVault({
                           setQuotingMaxWithdraw(false)
                           setQuotingMaxSwap(false)
                           lastQuotedMaxWithdrawRef.current = null
+                          relayInfoSeqRef.current += 1
                           relayInfoCacheRef.current = null
                           pinnedRelayerRef.current = null
+                          setGatewayHoldingsPolicy(null)
                           setSendFeePreview(null)
                           setWithdrawFeePreview(null)
                           setMergeFeeApproval(null)
@@ -9979,8 +10978,10 @@ export function LiveWalletVault({
                           setQuotingMaxWithdraw(false)
                           setQuotingMaxSwap(false)
                           lastQuotedMaxWithdrawRef.current = null
+                          relayInfoSeqRef.current += 1
                           relayInfoCacheRef.current = null
                           pinnedRelayerRef.current = null
+                          setGatewayHoldingsPolicy(null)
                           setSendFeePreview(null)
                           setWithdrawFeePreview(null)
                           setMergeFeeApproval(null)
@@ -10197,11 +11198,79 @@ export function LiveWalletVault({
                       placeholder={depositSource === DEPOSIT_NATIVE_SOL ? 'e.g. 0.05 SOL' : 'Enter token amount'}
                     />
                   </div>
+                  <div className="lv-field-block">
+                    <div className="lv-receipt-head">
+                      <label className="lv-label">Optional encrypted memo / invoice ref (≤ 14 B · private on-chain)</label>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                        <span
+                          className="mono"
+                          style={{
+                            fontSize: '12px',
+                            color: depositMemoCheck.error ? '#9c2d19' : 'var(--ink-secondary)',
+                          }}
+                        >
+                          {depositMemoCheck.label}
+                        </span>
+                        <button
+                          type="button"
+                          className="lv-inline-link mono"
+                          onClick={() =>
+                            setShowDepositCustomRecipient((v) => {
+                              if (v) setDepositCustomRecipient('')
+                              return !v
+                            })
+                          }
+                        >
+                          {showDepositCustomRecipient ? 'Shield to my own vault' : 'Shield to another aud1…'}
+                        </button>
+                      </div>
+                    </div>
+                    <input
+                      type="text"
+                      className="lv-input mono"
+                      value={depositMemoText}
+                      onChange={(e) => setDepositMemoText(e.target.value)}
+                      placeholder="e.g. INV-1042, Rent, or 0x… hex (optional)"
+                    />
+                    {depositMemoCheck.error && (
+                      <span className="lv-receipt-verdict is-forged">{depositMemoCheck.error}</span>
+                    )}
+                    {showDepositCustomRecipient && (
+                      <>
+                        <input
+                          type="text"
+                          className="lv-input mono"
+                          style={{ marginTop: '6px' }}
+                          value={depositCustomRecipient}
+                          onChange={(e) => {
+                            const val = e.target.value
+                            if (/^(?:audren:|https?:\/\/)/i.test(val.trim())) {
+                              try {
+                                const parsed = parseAudrenPaymentUri(val.trim())
+                                setDepositCustomRecipient(parsed.address)
+                                if (parsed.paymentIdDisplay) setDepositMemoText(parsed.paymentIdDisplay)
+                                return
+                              } catch {
+                                // fall through so inline validation reports malformed URI
+                              }
+                            }
+                            setDepositCustomRecipient(val)
+                          }}
+                          placeholder="Recipient aud1… address or audren: URI (leave blank for your own vault)"
+                        />
+                        {depositCustomRecipientError && (
+                          <span className="lv-receipt-verdict is-forged">{depositCustomRecipientError}</span>
+                        )}
+                      </>
+                    )}
+                  </div>
                   <button
                     type="button"
                     className="btn-primary lv-submit-btn"
                     disabled={
                       busy ||
+                      Boolean(depositMemoCheck.error) ||
+                      Boolean(depositCustomRecipientError) ||
                       (connected ? mainnetEphemeralGateActive || rootHistoryMigrationInProgress : discovered.length === 0)
                     }
                     onClick={() => {
@@ -10219,9 +11288,11 @@ export function LiveWalletVault({
                         : 'Install a Solana wallet to shield'
                       : mainnetEphemeralGateActive
                         ? 'Confirm seed backup above to enable Mainnet deposit'
-                        : depositSource === DEPOSIT_NATIVE_SOL
-                          ? 'Shield SOL into private pool'
-                          : `Shield ${getTokenMeta(depositSource).symbol} into private pool`}
+                        : showDepositCustomRecipient && depositCustomRecipient.trim()
+                          ? `Shield ${depositSource === DEPOSIT_NATIVE_SOL ? 'SOL' : getTokenMeta(depositSource).symbol} to ${shortHash(depositCustomRecipient.trim(), 8, 5)}`
+                          : depositSource === DEPOSIT_NATIVE_SOL
+                            ? 'Shield SOL into private pool'
+                            : `Shield ${getTokenMeta(depositSource).symbol} into private pool`}
                   </button>
                 </>
               )}
@@ -10303,7 +11374,7 @@ export function LiveWalletVault({
                       <button
                         type="button"
                         className="lv-mini-btn"
-                        disabled={busy || rootHistoryMigrationInProgress}
+                        disabled={busy || isWatchOnly || rootHistoryMigrationInProgress}
                         onClick={() => void handleBatchMergeNotes(activeMintStr)}
                       >
                         <Layers size={12} /> Consolidate only
@@ -10313,17 +11384,109 @@ export function LiveWalletVault({
 
                   {tab === 'send' && (
                     <>
+                      {paymentRequestBanner?.warning && (
+                        <div className="lv-notice-bar is-warn">
+                          <AlertCircle size={14} style={{ flexShrink: 0 }} />
+                          <span style={{ flex: 1, fontSize: '13px' }}>{paymentRequestBanner.warning}</span>
+                          <button
+                            type="button"
+                            className="lv-mini-btn"
+                            onClick={() => {
+                              setPaymentRequestBanner(null)
+                              paymentRequestRef.current = null
+                            }}
+                          >
+                            Dismiss
+                          </button>
+                        </div>
+                      )}
                       <div className="lv-field-block">
-                        <label className="lv-label">Recipient aud1… address (Bech32m)</label>
+                        <label className="lv-label">Recipient aud1… address or audren: payment link</label>
                         <input
                           type="text"
                           className="lv-input mono"
                           value={sendRecipient}
-                          onChange={(e) => setSendRecipient(e.target.value)}
-                          placeholder="aud1..."
+                          onChange={(e) => {
+                            const val = e.target.value
+                            if (/^(?:audren:|https?:\/\/)/i.test(val.trim())) {
+                              try {
+                                const parsed = parseAudrenPaymentUri(val.trim())
+                                setSendRecipient(parsed.address)
+                                // Always overwrite previous memo/amount so stale recipient fields never leak
+                                setSendMemoText(parsed.paymentIdDisplay ?? '')
+                                setSendAmount('')
+                                let warning: string | null = null
+                                const reqMint = parsed.mint ?? activeMintStr
+                                const hasMint = totalShieldedByMint.some(([m]) => m === reqMint)
+                                const meta = getTokenMeta(reqMint)
+                                if (parsed.mint && !hasMint && totalShieldedByMint.length > 0) {
+                                  const amtDesc =
+                                    parsed.amount !== undefined
+                                      ? meta.decimalsKnown
+                                        ? `${formatUnitsExact(parsed.amount, meta.decimals)} ${meta.symbol}`
+                                        : `${parsed.amount.toString()} raw units of ${meta.symbol}`
+                                      : meta.symbol
+                                  warning = `This payment URI requests ${amtDesc}, which is not in your shielded vault yet. Amount was cleared so you do not send ${activeMintMeta.symbol} by mistake.`
+                                } else {
+                                  if (parsed.mint) setSelectedMintStr(parsed.mint)
+                                  if (parsed.amount !== undefined) {
+                                    if (meta.decimalsKnown) {
+                                      setSendAmount(formatUnitsExact(parsed.amount, meta.decimals))
+                                    } else {
+                                      warning = `Payment URI requested ${parsed.amount.toString()} raw units of ${meta.symbol}. Resolve token decimals before entering the amount.`
+                                    }
+                                  }
+                                }
+                                paymentRequestRef.current = {
+                                  address: parsed.address,
+                                  mint: parsed.mint,
+                                  amountBase: parsed.amount,
+                                  memo: parsed.paymentIdDisplay,
+                                }
+                                setPaymentRequestBanner({
+                                  address: parsed.address,
+                                  mint: parsed.mint,
+                                  amountBase: parsed.amount,
+                                  memo: parsed.paymentIdDisplay,
+                                  warning,
+                                })
+                                return
+                              } catch {
+                                // Fall through to raw input so inline error explains invalid link
+                              }
+                            }
+                            setSendRecipient(val)
+                          }}
+                          placeholder="aud1… or paste audren: payment URI"
                         />
                         {sendRecipientCheck.error && (
                           <span className="lv-receipt-verdict is-forged">{sendRecipientCheck.error}</span>
+                        )}
+                      </div>
+                      <div className="lv-field-block">
+                        <div className="lv-receipt-head">
+                          <label className="lv-label">
+                            Optional encrypted memo / invoice ref (private on Solana)
+                          </label>
+                          <span
+                            className="mono"
+                            style={{
+                              fontSize: '12px',
+                              color: sendMemoCheck.error ? '#9c2d19' : 'var(--ink-secondary)',
+                            }}
+                          >
+                            {sendMemoCheck.label}
+                          </span>
+                        </div>
+                        <input
+                          type="text"
+                          className="lv-input mono"
+                          value={sendMemoText}
+                          onChange={(e) => setSendMemoText(e.target.value)}
+                          placeholder="e.g. INV-1042, Split dinner, or 0x… hex (optional)"
+                        />
+                        {sendMemoCheck.error && (
+                          <span className="lv-receipt-verdict is-forged">{sendMemoCheck.error}</span>
                         )}
                       </div>
                       <div className="lv-field-block">
@@ -10374,9 +11537,11 @@ export function LiveWalletVault({
                         className="btn-primary lv-submit-btn"
                         disabled={
                           busy ||
+                          isWatchOnly ||
                           activeMintNotes.length === 0 ||
                           !activeMintMeta.decimalsKnown ||
                           !sendRecipientCheck.valid ||
+                          Boolean(sendMemoCheck.error) ||
                           rootHistoryMigrationInProgress
                         }
                         onClick={() => {
@@ -10654,6 +11819,7 @@ export function LiveWalletVault({
                         className="btn-primary lv-submit-btn"
                         disabled={
                           busy ||
+                          isWatchOnly ||
                           cluster !== 'mainnet' ||
                           activeMintNotes.length === 0 ||
                           !activeMintMeta.decimalsKnown ||
@@ -10774,6 +11940,11 @@ export function LiveWalletVault({
                           }}
                           placeholder="e.g. 0.01"
                         />
+                        {activeMintStr === WSOL_MINT && unwrapWsol && (
+                          <span className="lv-quote-loading mono" style={{ color: 'var(--vault)' }}>
+                            Arrives as native SOL · works for brand-new 0-SOL wallets
+                          </span>
+                        )}
                       </div>
                       {useRelayer && !(activeMintStr === WSOL_MINT && unwrapWsol) && !knownSelfRecipientHasAta && (
                         <>
@@ -10819,6 +11990,7 @@ export function LiveWalletVault({
                         className="btn-primary lv-submit-btn"
                         disabled={
                           busy ||
+                          isWatchOnly ||
                           activeMintNotes.length === 0 ||
                           !activeMintMeta.decimalsKnown ||
                           !withdrawRecipient.trim() ||
@@ -11075,6 +12247,7 @@ export function LiveWalletVault({
                       className="btn-primary lv-submit-btn"
                       disabled={
                         busy ||
+                        isWatchOnly ||
                         cluster !== 'mainnet' ||
                         kaminoNotes.length === 0 ||
                         !kaminoAmount.trim() ||
@@ -11119,6 +12292,7 @@ export function LiveWalletVault({
                       <button
                         type="button"
                         className={lensStyles.defiQuickBtn}
+                        disabled={isWatchOnly}
                         onClick={() => {
                           setSelectedMintStr(WSOL_MINT)
                           setSwapOutMint(JITOSOL_MAINNET_MINT)
@@ -11132,6 +12306,7 @@ export function LiveWalletVault({
                       <button
                         type="button"
                         className={lensStyles.defiQuickBtn}
+                        disabled={isWatchOnly}
                         onClick={() => {
                           setSelectedMintStr(USDC_MAINNET_MINT)
                           setSwapOutMint(JLP_MAINNET_MINT)
@@ -11185,6 +12360,75 @@ export function LiveWalletVault({
                           {copiedField === 'sessionDefi' ? 'Copied' : 'Copy'}
                         </button>
                       </div>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap', marginTop: '6px' }}>
+                        <span className="mono" style={{ fontSize: '12.5px', color: 'var(--ink-secondary)' }}>
+                          Session B<sub>{sessionIndex}</sub> balance:{' '}
+                          {sessionBalanceLamports === null
+                            ? 'Not checked yet'
+                            : `${formatUnits(sessionBalanceLamports, 9)} SOL`}
+                        </span>
+                        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            className="lv-mini-btn"
+                            disabled={loadingSessionBal}
+                            onClick={() => void handleRefreshSessionBalance()}
+                          >
+                            <RefreshCw size={12} className={loadingSessionBal ? 'spin' : ''} />
+                            {loadingSessionBal ? 'Checking…' : 'Check balance'}
+                          </button>
+                          <button
+                            type="button"
+                            className="lv-mini-btn"
+                            onClick={() => {
+                              if (showSessionSecret) {
+                                setShowSessionSecret(false)
+                                setRevealedSessionKeyBase58(null)
+                              } else {
+                                const b58 = buildSessionSecretKeyBase58()
+                                if (b58) {
+                                  setRevealedSessionKeyBase58(b58)
+                                  setShowSessionSecret(true)
+                                }
+                              }
+                            }}
+                          >
+                            {showSessionSecret ? <EyeOff size={12} /> : <Eye size={12} />}
+                            {showSessionSecret ? 'Hide secret key' : 'Export keypair'}
+                          </button>
+                        </div>
+                      </div>
+                      {showSessionSecret && revealedSessionKeyBase58 && (
+                        <div
+                          style={{
+                            marginTop: '8px',
+                            padding: '8px 10px',
+                            borderRadius: '8px',
+                            border: '1px solid rgba(180, 115, 0, 0.35)',
+                            background: 'rgba(245, 190, 50, 0.08)',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: '6px',
+                          }}
+                        >
+                          <span style={{ fontSize: '12px', color: '#8a5a00' }}>
+                            Session B<sub>{sessionIndex}</sub> 64-byte Solana secret key (import into Phantom/Backpack for Drift or Kamino Borrow; never share):
+                          </span>
+                          <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
+                            <code className="mono" style={{ fontSize: '11.5px', wordBreak: 'break-all', flex: 1 }}>
+                              {revealedSessionKeyBase58}
+                            </code>
+                            <button
+                              type="button"
+                              className="lv-mini-btn"
+                              onClick={() => copyText('sessionSecret', revealedSessionKeyBase58)}
+                            >
+                              {copiedField === 'sessionSecret' ? <Check size={12} /> : <Copy size={12} />}
+                              {copiedField === 'sessionSecret' ? 'Copied' : 'Copy key'}
+                            </button>
+                          </div>
+                        </div>
+                      )}
                       <div className="lv-receipt-actions">
                         <button
                           type="button"
@@ -11195,6 +12439,21 @@ export function LiveWalletVault({
                           }}
                         >
                           <ArrowUpFromLine size={14} /> <span>Fund B<sub>{sessionIndex}</sub> via relayed Withdraw</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="lv-mini-btn is-active"
+                          disabled={busy || sweepingSession || isWatchOnly}
+                          onClick={() => void handleSweepSessionToPool()}
+                        >
+                          {sweepingSession ? <Loader2 size={13} className="spin" /> : <ArrowDownToLine size={13} />}
+                          {sweepingSession ? (
+                            'Sweeping…'
+                          ) : (
+                            <span>
+                              Sweep B<sub>{sessionIndex}</sub> to Pool #0 (0 dust)
+                            </span>
+                          )}
                         </button>
                         <a
                           href={solscanAddress(defiSession.pubkeyBase58, cluster)}
@@ -11355,12 +12614,12 @@ export function LiveWalletVault({
                             </div>
                           )}
 
-                          {tab !== 'defi' && activeMintNotes.length >= 2 && (
+                          {tab !== 'defi' && !isWatchOnly && activeMintNotes.length >= 2 && (
                             <div className="lv-receipt-actions">
                               <button
                                 type="button"
                                 className="lv-mini-btn"
-                                disabled={busy || rootHistoryMigrationInProgress}
+                                disabled={busy || isWatchOnly || rootHistoryMigrationInProgress}
                                 onClick={() => handleBatchMergeNotes(activeMintStr)}
                               >
                                 <Layers size={13} /> Consolidate up to 4 pairs ({activeMintNotes.length} {activeMintMeta.symbol} notes)
@@ -11408,11 +12667,13 @@ export function LiveWalletVault({
                   <Mode3HoldingsPanel
                     key={`${cluster}-${keys.address}`}
                     cluster={cluster}
-                    showProver={true}
+                    showProver={!isWatchOnly}
                     keys={keys}
                     unspentNotes={unspentNotes}
                     stableLaneCounts={stableLaneCounts ?? undefined}
                     getTokenMeta={getTokenMeta}
+                    gatewayHoldingsPolicy={gatewayHoldingsPolicy}
+                    onAttachGatewayProof={handleAttachGatewayHoldingsProof}
                     buildWitnesses={async (notesToProve) => {
                       const activeStore = store
                       if (!activeStore) {
@@ -11445,21 +12706,24 @@ export function LiveWalletVault({
                       </button>
                     </div>
                     <p className="lv-receipt-copy">
-                      Proves one note&apos;s commitment preimage opening (mint, amount, and Poseidon commitment) directly against its live on-chain <code>SubtreePage</code> leaf without revealing your viewing key, spend key, or any other note. Note: proves commitment opening only, not exclusive current ownership or unspent status (the sender knows the same opening).
+                      Proves one payment&apos;s exact token and amount against its live Solana <code>SubtreePage</code> leaf (works for both unspent and spent historical notes) without revealing your private encrypted memo text (<code>payment_id</code>), viewing key, or any other note.
                     </p>
-                    {unspentNotes.length > 0 && (
+                    {allNotes.length > 0 && (
                       <select
                         className="lv-select mono"
                         value={complianceNote ? noteKey(complianceNote) : ''}
                         onChange={(e) => setComplianceNoteKey(e.target.value)}
                       >
-                        {unspentNotes.map((n) => {
+                        {allNotes.map((n) => {
                           const mStr = base58Encode(n.mint)
                           const info = getTokenMeta(mStr)
                           const k = noteKey(n)
+                          const memoStr = formatPaymentId(n.paymentId)
                           return (
                             <option key={k} value={k}>
-                              Lane #{n.laneId} · Leaf #{n.leafIndex.toString()} · {formatUnits(n.amount, info.decimals)} {info.symbol}
+                              Lane #{n.laneId} · Leaf #{n.leafIndex.toString()} · {formatMintBalance(n.amount, info)}
+                              {memoStr ? ` · Memo: ${memoStr}` : ''}
+                              {n.spent ? ' [Spent]' : ''}
                             </option>
                           )
                         })}
@@ -11509,12 +12773,24 @@ export function LiveWalletVault({
                   <div className="lv-backup-box">
                     <div className="lv-receipt-head">
                       <span className="lv-box-title">Mode 2 · Read-only FullViewingKey</span>
-                      <button type="button" className="lv-mini-btn" onClick={() => setShowFvk((v) => !v)}>
-                        {showFvk ? 'Hide FVK' : 'Reveal FVK'}
-                      </button>
+                      <div style={{ display: 'flex', gap: '6px' }}>
+                        {fvkExport && (
+                          <button
+                            type="button"
+                            className="lv-mini-btn"
+                            onClick={() => copyText('fvk', fvkExport)}
+                          >
+                            {copiedField === 'fvk' ? <Check size={12} /> : <Copy size={12} />}
+                            {copiedField === 'fvk' ? 'Copied FVK' : 'Copy FVK'}
+                          </button>
+                        )}
+                        <button type="button" className="lv-mini-btn" onClick={() => setShowFvk((v) => !v)}>
+                          {showFvk ? 'Hide FVK' : 'Reveal FVK'}
+                        </button>
+                      </div>
                     </div>
                     <p>
-                      Grants read-only inbound &amp; outbound visibility (<code>spendPk, nk, viewSk, viewPk</code>) for treasury accounting without spend authority.
+                      Grants read-only visibility into incoming payments, encrypted <code>payment_id</code> invoice memos, and outgoing spends for merchant checkout, payroll, or treasury accounting with zero spend authority.
                     </p>
                     {showFvk && fvkExport && (
                       <pre className="mono" style={{ fontSize: '13px', overflowX: 'auto' }}>
@@ -11522,47 +12798,6 @@ export function LiveWalletVault({
                       </pre>
                     )}
                   </div>
-
-                  {defiSession && (
-                    <div className="lv-backup-box">
-                      <div className="lv-receipt-head">
-                        <span className="lv-box-title">
-                          Deterministic Session Wallet <span>B<sub>{sessionIndex}</sub></span>
-                        </span>
-                        <div className="lv-priority-btns">
-                          <button
-                            type="button"
-                            className="lv-mini-btn"
-                            onClick={() => updateSessionIndex((i) => Math.max(0, i - 1))}
-                          >
-                            −
-                          </button>
-                          <button
-                            type="button"
-                            className="lv-mini-btn"
-                            onClick={() => updateSessionIndex((i) => i + 1)}
-                          >
-                            +
-                          </button>
-                        </div>
-                      </div>
-                      <p>
-                        Deterministic Ed25519 keypair for stateful lending, perps, or CLMM positions.{' '}
-                        <span className="lv-strong">Boundary:</span> funding via relayed Withdraw removes the direct on-chain signer link to your main wallet, while timing/amount correlation and all external DeFi actions executed by this session wallet remain public on Solana.
-                      </p>
-                      <div className="lv-addr-row">
-                        <code className="mono">{defiSession.pubkeyBase58}</code>
-                        <button
-                          type="button"
-                          className="lv-copy-chip"
-                          onClick={() => copyText('session', defiSession.pubkeyBase58)}
-                        >
-                          {copiedField === 'session' ? <Check size={12} /> : <Copy size={12} />}
-                          {copiedField === 'session' ? 'Copied' : 'Copy'}
-                        </button>
-                      </div>
-                    </div>
-                  )}
 
                   <div className="lv-backup-box">
                     <span className="lv-box-title">Encrypted vault backup (PBKDF2-SHA256 + AES-256-GCM)</span>
@@ -11619,9 +12854,16 @@ export function LiveWalletVault({
                         onChange={(e) => setRestoreBirthdayInput(e.target.value)}
                         placeholder="Restore birthday slot (optional)"
                       />
-                      <button type="button" className="lv-mini-btn" onClick={handleExportBackup}>
-                        <Download size={13} /> Export
-                      </button>
+                      {!isWatchOnly && seedBytes && (
+                        <button
+                          type="button"
+                          className="lv-mini-btn"
+                          disabled={busy || connecting || backupPassphrase.length < 8}
+                          onClick={handleExportBackup}
+                        >
+                          <Download size={13} /> Export
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="lv-mini-btn"
@@ -11657,6 +12899,7 @@ export function LiveWalletVault({
                           setTokenMeta(INITIAL_TOKEN_META)
                           tokenMetaRef.current = INITIAL_TOKEN_META
                           setUnspentNotes([])
+                          setAllNotes([])
                           setSyncError(null)
                           setBackupStatus('Cleared local cache; rescanning from birthday slot...')
                           void syncVault(keys, targetCluster, null, walletScope, {
@@ -11694,6 +12937,7 @@ export function LiveWalletVault({
                       setTokenMeta(INITIAL_TOKEN_META)
                       tokenMetaRef.current = INITIAL_TOKEN_META
                       setUnspentNotes([])
+                      setAllNotes([])
                       setSyncError(null)
                       void syncVault(keys, targetCluster, null, walletScope, {
                         birthdaySlot: birthdayByCluster[targetCluster],

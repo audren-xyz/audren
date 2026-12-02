@@ -227,6 +227,12 @@ impl AudrenKeys {
         Self::from_seed(&child)
     }
 
+    /// Derive a read-only Mode 2 `FullViewingKey` scoped strictly to HD sub-account `account_index`
+    /// (e.g. `#2 Merchant` or `#3 Payroll`), zeroizing temporary spend key material on drop.
+    pub fn export_subaccount_full_viewing_key(seed: &[u8; 32], account_index: u32) -> FullViewingKey {
+        Self::from_seed_subaccount(seed, account_index).full_viewing_key()
+    }
+
     /// Generate a fresh random Audren keypair.
     pub fn random<R: RngCore + CryptoRng>(rng: &mut R) -> Self {
         let mut seed = Zeroizing::new([0u8; 32]);
@@ -594,6 +600,93 @@ fn derive_dynamic_memo_secrets(shared: &[u8; 32]) -> ([u8; 2], Fr, Fr, [u8; MEMO
     }
 
     (view_tag, dyn_tweak, dyn_blinding, dyn_mask)
+}
+
+/// Returns `true` when all 14 bytes of `payment_id` are zero (no encrypted memo attached).
+pub fn is_zero_payment_id(payment_id: &[u8; MEMO_PAYMENT_ID_LEN]) -> bool {
+    payment_id.iter().all(|&b| b == 0)
+}
+
+/// Encode a printable UTF-8 label or invoice reference (up to `14` UTF-8 bytes, no embedded NULs
+/// or ASCII control characters) into a canonical right-zero-padded 14-byte `payment_id` for
+/// `encrypt_note_memo_with_payment_id`.
+pub fn encode_payment_id_utf8(text: &str) -> Result<[u8; MEMO_PAYMENT_ID_LEN], ClientError> {
+    let bytes = text.as_bytes();
+    if bytes.len() > MEMO_PAYMENT_ID_LEN {
+        return Err(ClientError::InvalidEncoding(
+            "payment_id UTF-8 length exceeds 14 bytes",
+        ));
+    }
+    if bytes.iter().any(|&b| b < 0x20 || b == 0x7f) {
+        return Err(ClientError::InvalidEncoding(
+            "payment_id UTF-8 text cannot contain NUL or ASCII control characters",
+        ));
+    }
+    let mut out = [0u8; MEMO_PAYMENT_ID_LEN];
+    out[..bytes.len()].copy_from_slice(bytes);
+    Ok(out)
+}
+
+/// Encode a hex string (optional `0x` prefix, even length, up to 28 hex chars = 14 bytes) into a
+/// canonical right-zero-padded 14-byte `payment_id`.
+pub fn encode_payment_id_hex(hex_str: &str) -> Result<[u8; MEMO_PAYMENT_ID_LEN], ClientError> {
+    let trimmed = hex_str.trim();
+    let clean = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if !clean.len().is_multiple_of(2)
+        || clean.len() > MEMO_PAYMENT_ID_LEN * 2
+        || !clean.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(ClientError::InvalidEncoding(
+            "payment_id hex must be even-length ASCII hex of at most 28 chars",
+        ));
+    }
+    let mut out = [0u8; MEMO_PAYMENT_ID_LEN];
+    for (i, chunk) in clean.as_bytes().chunks_exact(2).enumerate() {
+        let s = core::str::from_utf8(chunk)
+            .map_err(|_| ClientError::InvalidEncoding("payment_id hex must be ASCII"))?;
+        out[i] = u8::from_str_radix(s, 16)
+            .map_err(|_| ClientError::InvalidEncoding("invalid hex byte in payment_id"))?;
+    }
+    Ok(out)
+}
+
+/// Decode a 14-byte `payment_id` as printable UTF-8 after trimming trailing `0x00` padding.
+/// Returns `None` if all-zero, contains ASCII control chars / embedded NUL, or is invalid UTF-8.
+pub fn decode_payment_id_utf8(payment_id: &[u8; MEMO_PAYMENT_ID_LEN]) -> Option<String> {
+    let mut end = MEMO_PAYMENT_ID_LEN;
+    while end > 0 && payment_id[end - 1] == 0 {
+        end -= 1;
+    }
+    if end == 0 {
+        return None;
+    }
+    if payment_id[..end].iter().any(|&b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    core::str::from_utf8(&payment_id[..end])
+        .ok()
+        .map(str::to_owned)
+}
+
+/// Format a 14-byte `payment_id` for wallet/merchant display (`None` if all-zero, UTF-8 string if
+/// printable UTF-8, otherwise `"0x..."` 28-char lowercase hex).
+pub fn format_payment_id(payment_id: &[u8; MEMO_PAYMENT_ID_LEN]) -> Option<String> {
+    if is_zero_payment_id(payment_id) {
+        return None;
+    }
+    if let Some(s) = decode_payment_id_utf8(payment_id) {
+        return Some(s);
+    }
+    let mut out = String::with_capacity(2 + MEMO_PAYMENT_ID_LEN * 2);
+    out.push_str("0x");
+    for &b in payment_id {
+        use core::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Some(out)
 }
 
 /// Encrypt a versioned `106 B` SoA note memo (`view_tag[2] || epk[32] || ct[72]`) with zero
@@ -1150,5 +1243,32 @@ mod tests {
         let dbg = format!("{rdec:?}");
         assert!(dbg.contains("<redacted>"));
         assert!(!dbg.contains(&format!("{rfd_blind:?}")));
+
+        // Ergonomic 14 B payment_id UTF-8 & hex codecs + sub-account Mode 2 FVK
+        let inv_id = encode_payment_id_utf8("INV-2026-0042").unwrap();
+        assert!(!is_zero_payment_id(&inv_id));
+        assert_eq!(decode_payment_id_utf8(&inv_id).as_deref(), Some("INV-2026-0042"));
+        assert_eq!(format_payment_id(&inv_id).as_deref(), Some("INV-2026-0042"));
+        assert!(encode_payment_id_utf8("0123456789abcde").is_err()); // 15 bytes
+        assert!(encode_payment_id_utf8("INV\0X").is_err());
+        assert!(encode_payment_id_utf8("INV\n1").is_err()); // ASCII control char rejected symmetrically with decode
+
+        let hex_id = encode_payment_id_hex("0xdeadbeef0102").unwrap();
+        assert_eq!(hex_id[0..6], [0xde, 0xad, 0xbe, 0xef, 0x01, 0x02]);
+        assert!(decode_payment_id_utf8(&hex_id).is_none());
+        assert_eq!(
+            format_payment_id(&hex_id).as_deref(),
+            Some("0xdeadbeef01020000000000000000")
+        );
+        assert!(encode_payment_id_hex("0x123").is_err());
+        assert!(encode_payment_id_hex("0x+1+a").is_err()); // non-hex sign char rejected symmetrically with TS
+        assert!(is_zero_payment_id(&[0u8; 14]));
+        assert_eq!(format_payment_id(&[0u8; 14]), None);
+
+        let sub2 = AudrenKeys::from_seed_subaccount(&[0x33u8; 32], 2);
+        let sub2_fvk = AudrenKeys::export_subaccount_full_viewing_key(&[0x33u8; 32], 2);
+        assert_eq!(sub2_fvk.spend_pk, sub2.full_viewing_key().spend_pk);
+        assert_eq!(sub2_fvk.nk, sub2.full_viewing_key().nk);
+        assert_eq!(sub2_fvk.view_pk, sub2.full_viewing_key().view_pk);
     }
 }

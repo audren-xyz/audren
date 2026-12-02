@@ -567,13 +567,17 @@ export function ArchitectureExperience() {
                   <li>
                     Mode 1 <code>SelectiveDisclosureProof</code> is a commitment preimage opening
                     checked against <code>SubtreePage</code> in 1 Poseidon5 hash with zero keys
-                    disclosed (proves note existence on-chain; does not prove current ownership or
-                    unspent status).
+                    disclosed. Because <code>payment_id</code> (14 B) is AEAD-encrypted inside the
+                    note memo outside <code>cm = Poseidon5(...)</code>, Mode 1 proves exact token
+                    and amount without exposing private invoice/P2P memo text (proves note existence
+                    on-chain; does not prove current ownership or unspent status).
                   </li>
                   <li>
                     Mode 2 <code>FullViewingKey</code> (<code>spend_pk, nk, view_sk, view_pk</code>)
-                    tracks both incoming notes and outgoing spent nullifiers with zero spend
-                    authority.
+                    tracks both incoming notes (automatically decrypting 14-byte{' '}
+                    <code>payment_id</code> invoice/payroll memos) and outgoing spent nullifiers
+                    with zero spend authority, and can be scoped to any isolated HD sub-account via{' '}
+                    <code>exportSubaccountFullViewingKey</code>.
                   </li>
                   <li>
                     Mode 3 <code>ThresholdBalanceProof</code> (<code>audren-balance-proof/v1</code>)

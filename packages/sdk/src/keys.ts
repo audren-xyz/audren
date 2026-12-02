@@ -9,7 +9,8 @@ import { hkdf } from '@noble/hashes/hkdf.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { NUM_LANES } from './constants.js';
 import { MAX_LEAVES_PER_LANE } from './layout.js';
-import { base58Encode, formatAudrenAddress } from './pda.js';
+import { base58Encode, formatAudrenAddress, parseAudrenAddress, toPubkeyBytes } from './pda.js';
+import { decodePaymentIdUtf8, encodePaymentId, formatPaymentId, isZeroPaymentId } from './crypto.js';
 import {
   bytes32ToFrMasked,
   computeNoteCommitment,
@@ -177,6 +178,196 @@ export function deriveSubaccountKeys(masterSeed32: Uint8Array, accountIndex: num
   } finally {
     child.fill(0);
   }
+}
+
+/**
+ * Derive a read-only Mode 2 `FullViewingKey` scoped strictly to HD sub-account `accountIndex`
+ * (e.g. `#2 Merchant` or `#3 Payroll`), keeping the master seed and spend keys strictly offline.
+ */
+export function exportSubaccountFullViewingKey(
+  masterSeed32: Uint8Array,
+  accountIndex: number,
+): FullViewingKey {
+  const keys = deriveSubaccountKeys(masterSeed32, accountIndex);
+  try {
+    return exportFullViewingKey(keys);
+  } finally {
+    keys.spendSkBytes.fill(0);
+    keys.nkBytes.fill(0);
+    keys.viewSk.fill(0);
+  }
+}
+
+export interface AudrenPaymentUriParams {
+  /** Recipient BIP-350 Bech32m `aud1...` stealth meta-address. */
+  address: string;
+  /** Optional SPL / Token-2022 / WSOL mint (Base58 or 32-byte pubkey). */
+  mint?: string | Uint8Array;
+  /** Optional requested amount in atomic base units (`1..=2^64-1`). */
+  amount?: bigint | number | string;
+  /** Optional encrypted payment memo / invoice reference (`<= 14` UTF-8 bytes, `0x...` hex, or `Uint8Array`). */
+  paymentId?: string | Uint8Array;
+  /** Optional short display label (`<= 64` chars, non-encrypted UI context only). */
+  label?: string;
+}
+
+export interface ParsedAudrenPaymentUri {
+  address: string;
+  mint?: string;
+  amount?: bigint;
+  /** Canonical 14-byte `payment_id` ready for `encryptNoteMemo(..., paymentId)`. */
+  paymentIdBytes?: Uint8Array;
+  /** Human-readable UTF-8 label or `0x...` hex representation of `paymentIdBytes`. */
+  paymentIdDisplay?: string;
+  label?: string;
+}
+
+function parseOptionalPositiveU64(raw: bigint | number | string): bigint {
+  let v: bigint;
+  if (typeof raw === 'bigint') {
+    v = raw;
+  } else if (typeof raw === 'number') {
+    if (!Number.isSafeInteger(raw)) {
+      throw new RangeError(`amount must be a safe integer, got ${String(raw)}`);
+    }
+    v = BigInt(raw);
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      throw new RangeError(`amount must be a non-negative base-unit integer, got ${trimmed}`);
+    }
+    const stripped = trimmed.replace(/^0+/, '');
+    if (stripped.length === 0 || stripped.length > 20) {
+      throw new RangeError(`amount must be in 1..=2^64-1, got ${trimmed}`);
+    }
+    v = BigInt(stripped);
+  } else {
+    throw new RangeError(`amount must be a non-negative base-unit integer, got ${String(raw)}`);
+  }
+  if (v <= 0n || v > U64_MAX) {
+    throw new RangeError(`amount must be in 1..=2^64-1, got ${v.toString()}`);
+  }
+  return v;
+}
+
+function bytesToHex28(bytes: Uint8Array): string {
+  let hex = '0x';
+  for (let i = 0; i < bytes.byteLength; i++) {
+    hex += bytes[i]!.toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+/**
+ * Build a canonical shielded payment request / invoice URI:
+ * `audren:<aud1...>?mint=...&amount=...&paymentId=...&label=...`
+ *
+ * Strictly validates the `aud1...` address checksum & curve points, optional mint pubkey,
+ * optional u64 base-unit amount, and optional `<= 14 B` encrypted `paymentId`.
+ */
+export function buildAudrenPaymentUri(params: AudrenPaymentUriParams): string {
+  if (!params || typeof params !== 'object') {
+    throw new RangeError('buildAudrenPaymentUri requires a params object');
+  }
+  const rawAddress = typeof params.address === 'string' ? params.address.trim() : '';
+  const parsedAddr = parseAudrenAddress(rawAddress);
+  const address = formatAudrenAddress(parsedAddr.spendPk, parsedAddr.viewPk);
+  const qs = new URLSearchParams();
+  if (params.mint !== undefined) {
+    qs.set('mint', base58Encode(toPubkeyBytes(params.mint)));
+  }
+  if (params.amount !== undefined) {
+    qs.set('amount', parseOptionalPositiveU64(params.amount).toString());
+  }
+  if (params.paymentId !== undefined) {
+    const pid = encodePaymentId(params.paymentId);
+    if (!isZeroPaymentId(pid)) {
+      const utf8 = decodePaymentIdUtf8(pid);
+      // Serialize UTF-8 memos that begin with 0x/0X or contain leading/trailing whitespace as
+      // canonical 0x hex so `parseAudrenPaymentUri(buildAudrenPaymentUri(x))` is always lossless.
+      const encodedParam =
+        utf8 !== null && !/^0x/i.test(utf8) && utf8 === utf8.trim()
+          ? utf8
+          : bytesToHex28(pid);
+      qs.set('paymentId', encodedParam);
+    }
+  }
+  if (params.label !== undefined) {
+    if (typeof params.label !== 'string') {
+      throw new RangeError('label must be a string');
+    }
+    const cleanLabel = params.label.trim();
+    if (cleanLabel.length > 64 || /[\x00-\x1f\x7f]/.test(cleanLabel)) {
+      throw new RangeError('label must be <= 64 printable characters');
+    }
+    if (cleanLabel.length > 0) {
+      qs.set('label', cleanLabel);
+    }
+  }
+  const query = qs.toString();
+  return query ? `audren:${address}?${query}` : `audren:${address}`;
+}
+
+/**
+ * Parse either a native `audren:<aud1...>?...` payment URI or a web deep-link
+ * (`https://audren.xyz/demo/?to=<aud1...>&memo=...&amount=...&mint=...`).
+ * Strictly validates the `aud1...` address, mint, amount, and 14-byte `paymentId`.
+ */
+export function parseAudrenPaymentUri(rawInput: string): ParsedAudrenPaymentUri {
+  if (typeof rawInput !== 'string' || !rawInput.trim()) {
+    throw new RangeError('Payment URI must be a non-empty string');
+  }
+  const trimmed = rawInput.trim();
+  let rawAddress = '';
+  let params: URLSearchParams;
+
+  if (/^audren:/i.test(trimmed)) {
+    const withoutFrag = trimmed.split('#', 1)[0]!;
+    const rest = withoutFrag.slice('audren:'.length).replace(/^\/\//, '');
+    const qIdx = rest.indexOf('?');
+    rawAddress = (qIdx >= 0 ? rest.slice(0, qIdx) : rest).trim();
+    params = new URLSearchParams(qIdx >= 0 ? rest.slice(qIdx + 1) : '');
+  } else if (/^https?:\/\//i.test(trimmed)) {
+    let u: URL;
+    try {
+      u = new URL(trimmed);
+    } catch {
+      throw new RangeError('Invalid payment link URL');
+    }
+    rawAddress = (u.searchParams.get('to') ?? u.searchParams.get('address') ?? '').trim();
+    params = u.searchParams;
+  } else {
+    throw new RangeError('Payment URI must start with audren: or https://');
+  }
+
+  const parsedAddr = parseAudrenAddress(rawAddress);
+  const address = formatAudrenAddress(parsedAddr.spendPk, parsedAddr.viewPk);
+  const out: ParsedAudrenPaymentUri = { address };
+
+  const mintRaw = params.get('mint')?.trim();
+  if (mintRaw) {
+    out.mint = base58Encode(toPubkeyBytes(mintRaw));
+  }
+  const amountRaw = params.get('amount')?.trim();
+  if (amountRaw) {
+    out.amount = parseOptionalPositiveU64(amountRaw);
+  }
+  const pidParam = params.get('paymentId')?.trim() || params.get('memo')?.trim() || '';
+  if (pidParam) {
+    const pid = encodePaymentId(pidParam);
+    if (!isZeroPaymentId(pid)) {
+      out.paymentIdBytes = pid;
+      out.paymentIdDisplay = formatPaymentId(pid) ?? undefined;
+    }
+  }
+  const labelRaw = params.get('label')?.trim();
+  if (labelRaw) {
+    if (labelRaw.length > 64 || /[\x00-\x1f\x7f]/.test(labelRaw)) {
+      throw new RangeError('Payment URI label must be <= 64 printable characters');
+    }
+    out.label = labelRaw;
+  }
+  return out;
 }
 
 export function exportFullViewingKey(keys: AudrenKeys): FullViewingKey {

@@ -172,12 +172,12 @@ const FLOWS: FlowDefinition[] = [
       },
       {
         actor: 'Bob’s private balance',
-        title: 'Settles in one transaction on Solana',
-        shortLabel: 'Bob receives 500 USDC · You keep private change',
-        packetLabel: 'Bob +500 · Hidden Change',
+        title: 'Settles in one transaction with optional encrypted memo',
+        shortLabel: 'Bob receives 500 USDC + private invoice ref or P2P note (≤ 14 B)',
+        packetLabel: 'Bob +500 · Encrypted Memo',
         detail:
-          'Solana verifies the proof in a single transaction, records permanent spend marks to block double-spending, updates the pool root inline, and delivers sealed encrypted balances to Bob and your change address.',
-        cryptoTag: 'Verified on Solana · Instant spendability · 1 transaction',
+          'Solana verifies the proof in a single transaction, blocks double-spending, updates the pool root immediately, and delivers sealed balances to Bob and your change address. Any optional private note or order ID (like "INV-1042" or "Split dinner", up to 14 bytes) stays end-to-end encrypted inside the payment so only Bob (or a merchant’s read-only accounting key) can read it.',
+        cryptoTag: 'Verified on Solana · Private encrypted note · Instant spendability',
       },
     ],
     solscan: [
@@ -185,7 +185,7 @@ const FLOWS: FlowDefinition[] = [
         label: 'Sender wallet',
         visibility: 'hidden',
         badge: 'Absent when relayed',
-        value: 'When using a Gateway, only the Gateway pays gas and your wallet never appears on-chain',
+        value: 'When using a Gateway, only the Gateway pays Solana fees and your wallet never appears on-chain',
       },
       {
         label: 'Recipient (Bob)',
@@ -194,10 +194,10 @@ const FLOWS: FlowDefinition[] = [
         value: 'Delivered to a fresh one-time key; Bob’s aud1… address and public wallet never appear',
       },
       {
-        label: 'Token and amount',
+        label: 'Token, amount & note',
         visibility: 'hidden',
         badge: 'Encrypted',
-        value: 'Which token moved and how much stay sealed inside cryptographic commitments',
+        value: 'Which token moved, how much, and any attached invoice reference or P2P note stay encrypted and unreadable on Solscan',
       },
       {
         label: 'Link to past deposits',
@@ -267,7 +267,7 @@ const FLOWS: FlowDefinition[] = [
         label: 'Your main wallet',
         visibility: 'hidden',
         badge: 'Absent',
-        value: 'The Gateway pays gas and the shared escrow executes the trade; your main wallet never signs',
+        value: 'The Gateway pays Solana fees and the shared escrow executes the trade; your main wallet never signs',
       },
       {
         label: 'Extra unshield step',
@@ -313,11 +313,11 @@ const FLOWS: FlowDefinition[] = [
       {
         actor: 'Prove locally (~2s)',
         title: 'Generate a free proof on your device',
-        shortLabel: 'Zero Solana gas · Your funds never move',
+        shortLabel: 'Zero Solana fees · Your funds never move',
         packetLabel: 'Portable Proof / Header',
         detail:
-          'Your browser builds an unforgeable zero-knowledge proof locally in ~2 seconds using the exact same audited cryptographic circuit, domain-separated off-chain so nobody can ever replay it as an on-chain spend. Your funds stay untouched in your vault.',
-        cryptoTag: 'Free off-chain proof · Unspendable on Solana · Zero gas',
+          'Your browser builds an unforgeable zero-knowledge proof locally in ~2 seconds using the exact same cryptographic circuit, domain-separated off-chain so nobody can ever replay it as an on-chain spend. Your funds stay untouched in your vault.',
+        cryptoTag: 'Free off-chain proof · Unspendable on Solana · Zero fees',
       },
       {
         actor: 'Live verification (~30ms)',
@@ -343,7 +343,7 @@ const FLOWS: FlowDefinition[] = [
         label: 'On-chain transaction',
         visibility: 'hidden',
         badge: 'None (off-chain)',
-        value: 'Zero Solana transaction is broadcast and zero gas or rent is paid',
+        value: 'Zero Solana transaction is broadcast and zero transaction fees or rent are paid',
       },
       {
         label: 'Exact balance & wallet',
@@ -379,21 +379,21 @@ const FLOWS: FlowDefinition[] = [
     steps: [
       {
         actor: 'Single-payment receipts',
-        title: 'Prove one specific transfer for accounting',
-        shortLabel: 'Open 1 chosen payment while the rest of your vault stays hidden',
+        title: 'Prove one payment without leaking your private note',
+        shortLabel: 'Verify 1 payment’s token & amount while private memo text & vault stay hidden',
         packetLabel: 'Mode 1 Receipt',
         detail:
-          'Need to prove to a merchant, employer, or accountant that a specific payment happened? Export a cryptographic receipt for that one transfer and match it directly against Solana while keeping every other balance and payment invisible.',
-        cryptoTag: 'Mode 1 Receipt · Zero keys shared · Rest of vault hidden',
+          'Need to prove to a merchant, employer, or accountant that a specific payment happened? Export a single-payment receipt (works even after the balance is spent) and verify it live against Solana with no wallet needed. It reveals only token and amount while keeping your private payment note and all other balances invisible.',
+        cryptoTag: 'Mode 1 Receipt · Hides private note · Zero keys shared',
       },
       {
         actor: 'Read-only viewing key',
-        title: 'Full audit trail with zero spending power',
-        shortLabel: 'Share watch-only history with an accountant or compliance team',
+        title: 'Private merchant checkout, payroll & audit reconciliation',
+        shortLabel: 'Auto-matches encrypted invoice IDs & spend history with zero spend keys',
         packetLabel: 'Mode 2 Viewing Key',
         detail:
-          'When an institution or tax tool needs complete visibility across incoming and outgoing notes, export a strictly read-only viewing key. It reveals history without ever exposing the spending key that moves funds.',
-        cryptoTag: 'Mode 2 FullViewingKey · Strictly read-only',
+          'Publish one static aud1… address (or isolate a dedicated Merchant or Payroll sub-account from your vault seed) and hand your backend or accountant a read-only viewing key. It automatically decrypts incoming amounts, private invoice references, and spend status with zero ability to move funds.',
+        cryptoTag: 'Mode 2 Viewing Key · Auto-matches invoice IDs · Sub-accounts',
       },
       {
         actor: 'Self-paying withdrawal',
@@ -406,12 +406,12 @@ const FLOWS: FlowDefinition[] = [
       },
       {
         actor: 'Fresh DeFi sessions',
-        title: 'Fund a disposable wallet for perps/borrowing & sweep back',
-        shortLabel: 'Use stateful DeFi normally, then sweep every lamport back cleanly',
+        title: 'Recoverable session wallets for perps/borrowing & 0-dust sweep',
+        shortLabel: 'Derived from your vault seed · Trade normally, then sweep 100% back',
         packetLabel: '0-Dust Session Sweep',
         detail:
-          'For lending borrows or perp margin accounts that need a persistent public signer, fund a fresh deterministic session wallet directly from your private balance, trade normally, and sweep 100% of remaining SOL back into the pool with zero dust left behind.',
-        cryptoTag: 'Deterministic session wallets · Zero-dust reshield sweep',
+          'For lending borrows or perp margin accounts that need a persistent public signer, derive a deterministic session wallet from your vault seed (so closing your browser never loses an open position), fund it from your private balance, and sweep 100% of remaining SOL back into the pool in 1 click with zero dust left behind.',
+        cryptoTag: 'Seed-recoverable sessions · 1-click zero-dust reshield',
       },
     ],
     solscan: [

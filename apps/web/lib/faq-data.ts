@@ -73,6 +73,13 @@ export const FAQS: readonly FaqItem[] = [
     a: 'Only on audren.xyz or a copy you host yourself. When you unlock with a browser wallet, the signature over the Audren Vault Key Derivation message becomes your Audren key. The message names the cluster and your wallet but not the website, so any site that gets you to sign the same text can derive the same keys and spend your private notes.',
   },
   {
+    id: 'payment-memos',
+    category: 'privacy',
+    catLabel: 'Privacy',
+    q: 'Can I attach private payment notes or merchant invoice references?',
+    a: 'Yes. Every shielded deposit or private transfer carries an optional 14-byte encrypted payment memo (payment_id, UTF-8 text like "INV-1042" or "Split dinner", or 28-char hex) encrypted end-to-end inside the note with zero extra on-chain cost. Ordinary Solana SPL Memo transactions publish every memo in plaintext on Solscan; Audren memos stay invisible to everyone except sender and receiver. Merchants can publish one static aud1… address (or isolate a dedicated Merchant HD sub-account from their seed), generate unique per-order payment links (audren:<aud1...>?paymentId=INV-1042), and reconcile paid orders automatically with a read-only Mode 2 FullViewingKey without exposing revenue or linking customers on-chain. Crucially, Mode 1 single-payment receipts prove the exact token and amount without exposing your private payment_id memo text.',
+  },
+  {
     id: 'recovery',
     category: 'custody',
     catLabel: 'Custody, setup & audits',

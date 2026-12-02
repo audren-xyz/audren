@@ -41,6 +41,7 @@ import {
 } from './poseidon.js';
 
 const utf8Encoder = new TextEncoder();
+const utf8DecoderStrict = new TextDecoder('utf-8', { fatal: true });
 const DYN_MAGIC_BYTES = utf8Encoder.encode(DYN_MEMO_MAGIC);
 const DYN_REFUND_MAGIC_BYTES = utf8Encoder.encode(DYN_REFUND_MAGIC);
 const DYN_MASK_LABEL_BYTES = utf8Encoder.encode(KDF_DOMAIN_DYN_MASK);
@@ -781,4 +782,141 @@ export function tryDecryptAndVerifyMemo(
     memo.subarray(34, MEMO_ENTRY_WIRE_LEN),
     onchainCmBe,
   );
+}
+
+// =============================================================================
+// Encrypted Payment Memo (`payment_id`, 14 B) Ergonomic Codecs
+// =============================================================================
+
+/**
+ * Returns `true` if `bytes` is a 14-byte all-zero `payment_id` (no memo attached).
+ */
+export function isZeroPaymentId(bytes: Uint8Array): boolean {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength !== MEMO_PAYMENT_ID_LEN) {
+    throw new RangeError(
+      `paymentId must be a ${MEMO_PAYMENT_ID_LEN}-byte Uint8Array, got ${bytes instanceof Uint8Array ? bytes.byteLength : String(bytes)}`,
+    );
+  }
+  let acc = 0;
+  for (let i = 0; i < MEMO_PAYMENT_ID_LEN; i++) acc |= bytes[i]!;
+  return acc === 0;
+}
+
+/**
+ * Encode a printable UTF-8 label or invoice reference (up to `14` UTF-8 bytes) into a canonical
+ * right-zero-padded 14-byte `paymentId` for {@link encryptNoteMemo}.
+ * Rejects embedded NUL (`0x00`), ASCII control characters (`0x01..0x1f`, `0x7f`), and inputs exceeding 14 UTF-8 bytes.
+ */
+export function encodePaymentIdUtf8(text: string): Uint8Array {
+  if (typeof text !== 'string') {
+    throw new RangeError('paymentId UTF-8 input must be a string');
+  }
+  if (text.length > MEMO_PAYMENT_ID_LEN) {
+    throw new RangeError(
+      `paymentId UTF-8 length exceeds maximum ${MEMO_PAYMENT_ID_LEN} bytes`,
+    );
+  }
+  const encoded = utf8Encoder.encode(text);
+  if (encoded.byteLength > MEMO_PAYMENT_ID_LEN) {
+    throw new RangeError(
+      `paymentId UTF-8 length (${encoded.byteLength} B) exceeds maximum ${MEMO_PAYMENT_ID_LEN} bytes`,
+    );
+  }
+  for (let i = 0; i < encoded.byteLength; i++) {
+    const b = encoded[i]!;
+    if (b < 0x20 || b === 0x7f) {
+      throw new RangeError('paymentId UTF-8 text cannot contain NUL or ASCII control characters');
+    }
+  }
+  const out = new Uint8Array(MEMO_PAYMENT_ID_LEN);
+  out.set(encoded, 0);
+  return out;
+}
+
+/**
+ * Encode a hexadecimal string (optional `0x` prefix, even length, up to 28 hex chars = 14 bytes)
+ * into a canonical right-zero-padded 14-byte `paymentId` for {@link encryptNoteMemo}.
+ */
+export function encodePaymentIdHex(hex: string): Uint8Array {
+  if (typeof hex !== 'string') {
+    throw new RangeError('paymentId hex input must be a string');
+  }
+  const trimmed = hex.trim();
+  const clean = trimmed.startsWith('0x') || trimmed.startsWith('0X') ? trimmed.slice(2) : trimmed;
+  if (clean.length % 2 !== 0 || clean.length > MEMO_PAYMENT_ID_LEN * 2 || !/^[0-9a-fA-F]*$/.test(clean)) {
+    throw new RangeError(
+      `paymentId hex must be an even-length hex string of at most ${MEMO_PAYMENT_ID_LEN * 2} chars (14 bytes)`,
+    );
+  }
+  const out = new Uint8Array(MEMO_PAYMENT_ID_LEN);
+  for (let i = 0; i < clean.length; i += 2) {
+    out[i / 2] = parseInt(clean.slice(i, i + 2), 16);
+  }
+  return out;
+}
+
+/**
+ * Ergonomic 1-call encoder for Audren's 14-byte AEAD-encrypted `payment_id` field:
+ * - `Uint8Array` (0..=14 bytes) -> right-zero-padded 14-byte `Uint8Array`
+ * - `0x...` hex string (0..=28 hex chars) -> decoded via {@link encodePaymentIdHex}
+ * - Any other string (0..=14 UTF-8 bytes, e.g. `"INV-1042"` or `"Split dinner"`) -> {@link encodePaymentIdUtf8}
+ */
+export function encodePaymentId(input: string | Uint8Array): Uint8Array {
+  if (input instanceof Uint8Array) {
+    if (input.byteLength > MEMO_PAYMENT_ID_LEN) {
+      throw new RangeError(
+        `paymentId byte length (${input.byteLength} B) exceeds maximum ${MEMO_PAYMENT_ID_LEN} bytes`,
+      );
+    }
+    const out = new Uint8Array(MEMO_PAYMENT_ID_LEN);
+    out.set(input, 0);
+    return out;
+  }
+  if (typeof input === 'string') {
+    if (input.startsWith('0x') || input.startsWith('0X')) {
+      return encodePaymentIdHex(input);
+    }
+    return encodePaymentIdUtf8(input);
+  }
+  throw new RangeError('paymentId must be a string or Uint8Array');
+}
+
+/**
+ * Decode a 14-byte `paymentId` as printable UTF-8 after stripping trailing `0x00` padding.
+ * Returns `null` if the ID is all-zero, contains embedded NUL or ASCII control characters, or is not valid UTF-8.
+ */
+export function decodePaymentIdUtf8(bytes: Uint8Array): string | null {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength !== MEMO_PAYMENT_ID_LEN) return null;
+  let end = MEMO_PAYMENT_ID_LEN;
+  while (end > 0 && bytes[end - 1] === 0) end--;
+  if (end === 0) return null;
+  for (let i = 0; i < end; i++) {
+    const b = bytes[i]!;
+    if (b < 0x20 || b === 0x7f) return null;
+  }
+  try {
+    return utf8DecoderStrict.decode(bytes.subarray(0, end));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Format a 14-byte `paymentId` for wallet/merchant display:
+ * - returns `null` when all-zero (no memo attached),
+ * - returns the decoded UTF-8 string when printable UTF-8 (e.g. `"INV-1042"`),
+ * - otherwise returns `"0x..."` 28-char lowercase hex.
+ */
+export function formatPaymentId(bytes: Uint8Array): string | null {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength !== MEMO_PAYMENT_ID_LEN) return null;
+  let acc = 0;
+  for (let i = 0; i < MEMO_PAYMENT_ID_LEN; i++) acc |= bytes[i]!;
+  if (acc === 0) return null;
+  const utf8 = decodePaymentIdUtf8(bytes);
+  if (utf8 !== null) return utf8;
+  let hex = '0x';
+  for (let i = 0; i < MEMO_PAYMENT_ID_LEN; i++) {
+    hex += bytes[i]!.toString(16).padStart(2, '0');
+  }
+  return hex;
 }

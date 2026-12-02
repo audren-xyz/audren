@@ -23,6 +23,7 @@ import {
   AudrenBalanceProofError,
   assembleThresholdBalanceProof,
   buildThresholdBalanceWitnesses,
+  deriveGatewayHoldingsChallenge,
   encodeBalanceProofHeader,
   planThresholdBalanceProof,
   prepareHoldingsProof,
@@ -36,6 +37,12 @@ import {
 } from './balance-proof.js';
 import { AUDREN_PROGRAM_ID } from './constants.js';
 import { base58Encode, toPubkeyBytes } from './pda.js';
+import {
+  isGatewayVerifierDomainAllowed,
+  type HoldingsGatePolicyInfo,
+  type RelayInfoResponse,
+} from './relayer.js';
+export { isGatewayVerifierDomainAllowed };
 import { fetchGlobalRootHistory } from './scanner.js';
 import { filterNotesByMint } from './wallet-planner.js';
 
@@ -918,4 +925,176 @@ export async function provePortfolioHoldings(
   }
 
   return { proofs, headers };
+}
+
+export interface ProveHoldingsForGatewayOptions
+  extends Omit<
+    ProveHoldingsOptions,
+    'mint' | 'minThreshold' | 'verifierDomain' | 'challenge' | 'poolId' | 'programId'
+  > {
+  /** Pre-fetched `/v1/info` response, or pass a gateway client implementing `getInfo()`. */
+  gatewayInfo?: RelayInfoResponse;
+  /** Optional explicit Gateway base URL (auto-detected from `AudrenGatewayClient.baseUrl` when passed). */
+  gatewayUrl?: string;
+  /** Optional pinned verifier domain; rejects `/v1/info` if `policy.holdingsGate.verifierDomain` differs. */
+  expectedVerifierDomain?: string;
+  /** Opt-in escape hatch allowing a Gateway to request proofs for a cross-origin `verifierDomain`. */
+  allowCrossDomainVerifier?: boolean;
+  /** Optional explicit challenge when the gateway uses a static/custom challenge (`challengeBucketSec === null`). */
+  challenge?: Uint8Array | string;
+  /** Optional override for current Unix seconds (defaults to `Math.floor(Date.now() / 1000)`). */
+  nowUnixSec?: number;
+}
+
+export interface ProveHoldingsForGatewayResult extends ProveHoldingsResult {
+  /** Exact Mode 3 holdings gate policy advertised by the Gateway's `/v1/info`. */
+  policy: HoldingsGatePolicyInfo;
+}
+
+/**
+ * Effortless 1-call Mode 3 VIP Gateway helper:
+ * reads the Gateway's `/v1/info` `policy.holdingsGate`, enforces origin binding between the
+ * Gateway URL and `verifierDomain` (blocking cross-domain proof harvesting), derives the active
+ * rotating challenge via {@link deriveGatewayHoldingsChallenge}, generates a locally self-verified
+ * Groth16 holdings proof in WASM, and returns `{ proof, header, policy }` ready for
+ * `X-Audren-Holdings-Proof`.
+ */
+export async function proveHoldingsForGateway(
+  prover: ThresholdBalanceProverLike,
+  gateway: { getInfo(): Promise<RelayInfoResponse>; baseUrl?: string } | RelayInfoResponse,
+  options: ProveHoldingsForGatewayOptions,
+): Promise<ProveHoldingsForGatewayResult> {
+  if (!options || typeof options !== 'object') {
+    throw new AudrenBalanceProofError('INVALID_FORMAT', 'options must be an object');
+  }
+  if (!options.gatewayInfo && (!gateway || typeof gateway !== 'object')) {
+    throw new AudrenBalanceProofError(
+      'INVALID_FORMAT',
+      'gateway client or options.gatewayInfo is required',
+    );
+  }
+  const info: RelayInfoResponse =
+    options.gatewayInfo ??
+    (typeof (gateway as { getInfo?: unknown }).getInfo === 'function'
+      ? await (gateway as { getInfo(): Promise<RelayInfoResponse> }).getInfo()
+      : (gateway as RelayInfoResponse));
+
+  const gate = info?.policy?.holdingsGate;
+  if (!gate || typeof gate !== 'object') {
+    throw new AudrenBalanceProofError(
+      'INVALID_FORMAT',
+      'Gateway /v1/info does not advertise policy.holdingsGate (Mode 3 holdings gate is not enabled on this gateway)',
+    );
+  }
+  if (typeof gate.mint !== 'string' || typeof gate.verifierDomain !== 'string') {
+    throw new AudrenBalanceProofError(
+      'INVALID_FORMAT',
+      'Gateway policy.holdingsGate is missing mint or verifierDomain',
+    );
+  }
+  const verifierDomain = gate.verifierDomain.trim();
+  if (!verifierDomain || verifierDomain.length > 253) {
+    throw new AudrenBalanceProofError(
+      'INVALID_FORMAT',
+      'Gateway policy.holdingsGate.verifierDomain is empty or too long',
+    );
+  }
+  if (options.expectedVerifierDomain !== undefined) {
+    if (verifierDomain.toLowerCase() !== options.expectedVerifierDomain.trim().toLowerCase()) {
+      throw new AudrenBalanceProofError(
+        'INVALID_FORMAT',
+        `Gateway advertised verifierDomain "${verifierDomain}", which does not match expected "${options.expectedVerifierDomain}"`,
+      );
+    }
+  } else {
+    const gwUrl =
+      options.gatewayUrl ??
+      (gateway && typeof gateway === 'object' && typeof (gateway as { baseUrl?: unknown }).baseUrl === 'string'
+        ? (gateway as { baseUrl: string }).baseUrl
+        : undefined);
+    if (gwUrl && !options.allowCrossDomainVerifier && !isGatewayVerifierDomainAllowed(gwUrl, verifierDomain)) {
+      throw new AudrenBalanceProofError(
+        'INVALID_FORMAT',
+        `Refusing cross-domain VIP holdings proof: Gateway "${gwUrl}" advertised unrelated verifierDomain "${verifierDomain}" (pass expectedVerifierDomain or allowCrossDomainVerifier to override)`,
+      );
+    }
+  }
+
+  if (typeof gate.minThreshold !== 'string' || !/^\d+$/.test(gate.minThreshold)) {
+    throw new AudrenBalanceProofError(
+      'INVALID_FORMAT',
+      `Gateway policy.holdingsGate.minThreshold must be a base-unit integer string, got ${String(gate.minThreshold)}`,
+    );
+  }
+  const strippedThreshold = gate.minThreshold.replace(/^0+/, '');
+  if (strippedThreshold.length === 0 || strippedThreshold.length > 20) {
+    throw new AudrenBalanceProofError(
+      'INVALID_FORMAT',
+      `Gateway policy.holdingsGate.minThreshold out of u64 range: ${gate.minThreshold}`,
+    );
+  }
+  const minThreshold = BigInt(strippedThreshold);
+  if (minThreshold <= 0n || minThreshold > U64_MAX) {
+    throw new AudrenBalanceProofError(
+      'INVALID_FORMAT',
+      `Gateway policy.holdingsGate.minThreshold out of u64 range: ${gate.minThreshold}`,
+    );
+  }
+
+  if (
+    options.nowUnixSec !== undefined &&
+    (!Number.isSafeInteger(options.nowUnixSec) || options.nowUnixSec < 0)
+  ) {
+    throw new AudrenBalanceProofError(
+      'INVALID_FORMAT',
+      `options.nowUnixSec must be a non-negative safe integer, got ${String(options.nowUnixSec)}`,
+    );
+  }
+  const hasValidBucket =
+    typeof gate.challengeBucketSec === 'number' &&
+    Number.isSafeInteger(gate.challengeBucketSec) &&
+    gate.challengeBucketSec > 0;
+  const effectiveNowSec = options.nowUnixSec ?? Math.floor(Date.now() / 1000);
+
+  let challenge: Uint8Array | string;
+  if (options.challenge !== undefined) {
+    challenge = options.challenge;
+  } else if (hasValidBucket) {
+    const bucket = BigInt(Math.floor(effectiveNowSec / (gate.challengeBucketSec as number)));
+    challenge = deriveGatewayHoldingsChallenge(verifierDomain, gate.mint, bucket);
+  } else {
+    throw new AudrenBalanceProofError(
+      'INVALID_FORMAT',
+      'Gateway uses a custom non-bucketed holdings challenge; pass options.challenge explicitly',
+    );
+  }
+
+  const defaultTtlSec = hasValidBucket
+    ? Math.max(60, Math.min(900, Math.floor(gate.challengeBucketSec as number)))
+    : 900;
+
+  let expiryOpts: { expiresAtUnix?: bigint; ttlSec?: number } = {};
+  if (options.expiresAtUnix === undefined) {
+    if (options.nowUnixSec !== undefined) {
+      const ttl =
+        options.ttlSec !== undefined && Number.isSafeInteger(options.ttlSec) && options.ttlSec > 0
+          ? options.ttlSec
+          : defaultTtlSec;
+      expiryOpts = { expiresAtUnix: BigInt(effectiveNowSec + ttl) };
+    } else if (options.ttlSec === undefined) {
+      expiryOpts = { ttlSec: defaultTtlSec };
+    }
+  }
+
+  const res = await proveHoldings(prover, {
+    ...options,
+    programId: info.programId ?? AUDREN_PROGRAM_ID,
+    poolId: gate.poolId ?? 0,
+    mint: gate.mint,
+    minThreshold,
+    verifierDomain,
+    challenge,
+    ...expiryOpts,
+  });
+  return { ...res, policy: gate };
 }

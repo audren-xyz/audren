@@ -196,6 +196,7 @@ import {
   base58Decode,
   base58Encode,
   buildAutoOpenPageInstructions,
+  buildAudrenPaymentUri,
   buildCreateAtaIdempotentInstruction,
   buildDepositInstruction,
   buildExecViaEscrowInstruction,
@@ -225,6 +226,7 @@ import {
   computeToken2022NetAmount,
   computeTransactCtxHash,
   decodeEpochRingEntry,
+  decodePaymentIdUtf8,
   createSolanaRpcBatchFetcher,
   decodeGlobalRootHistory,
   decodeLaneHeader,
@@ -256,21 +258,28 @@ import {
   deriveUnwrapPdaSync,
   deriveVaultAuthPdaSync,
   deterministicNoteRentFee,
+  encodePaymentId,
+  encodePaymentIdHex,
+  encodePaymentIdUtf8,
   encryptNoteMemo,
   exportFullViewingKey,
   exportSelectiveDisclosureProof,
+  exportSubaccountFullViewingKey,
   fetchGlobalRootHistory,
   fetchPoolAndLanes,
   findProgramAddressSync,
   formatAudrenAddress,
+  formatPaymentId,
   frFromBeBytesStrict,
   frToBeBytes,
   inspectToken2022UnsafeSelfPay,
   isCanonicalFr,
   isContributoryX25519Point,
   isOnEd25519Curve,
+  isZeroPaymentId,
   packPublicAmounts,
   parseAudrenAddress,
+  parseAudrenPaymentUri,
   parseToken2022TransferFeeConfig,
   pickRandomEscrowShard,
   pickRandomLaneId,
@@ -301,6 +310,7 @@ import {
   dummyInputWitness,
   dummyOutputWitness,
   encodeJoinsplitWitness,
+  proveHoldingsForGateway,
 } from '../dist/prover-entry.js';
 import { AUDREN_ANCHOR_IDL, AUDREN_CODAMA_IDL } from '../dist/idl.js';
 import * as rootBarrel from '../dist/index.js';
@@ -13070,7 +13080,7 @@ test('v1.5.0 SDK hardening: AUD1RFD1 refund memos, neutral ExecViaEscrow flags, 
   );
 });
 
-test('SDK v1.5.10 hardening: relay error log attribution, strict holdingsProof/timeoutMs/filterNotesByMint/ix checks & 1-call portfolio holdings', async () => {
+test('SDK v1.5.11 hardening: relay attribution, payment_id codecs/URI, portfolio holdings & VIP gateway helper', async () => {
   const {
     AudrenBalanceProofError,
     AudrenRelayError,
@@ -13492,4 +13502,178 @@ test('SDK v1.5.10 hardening: relay error log attribution, strict holdingsProof/t
   assert.equal(seenHeaders.get('x-audren-holdings-proof'), portfolio.headers[0]);
   await hdrClient.getStats({ holdingsProof: null });
   assert.equal(seenHeaders.get('x-audren-holdings-proof'), null, 'holdingsProof: null must clear constructor default');
+
+  // v1.5.11: Encrypted 14 B paymentId codecs, merchant URI, store.notesByPaymentId, subaccount FVK, Mode 1 privacy boundary & proveHoldingsForGateway
+  const invBytes = encodePaymentId('INV-2026-0042');
+  assert.equal(invBytes.byteLength, 14);
+  assert.equal(isZeroPaymentId(invBytes), false);
+  assert.equal(decodePaymentIdUtf8(invBytes), 'INV-2026-0042');
+  assert.equal(formatPaymentId(invBytes), 'INV-2026-0042');
+  assert.throws(() => encodePaymentIdUtf8('0123456789abcde'), RangeError); // 15 bytes
+  assert.throws(() => encodePaymentIdUtf8('INV\0BAD'), RangeError);
+  assert.throws(() => encodePaymentIdUtf8('INV\n1'), RangeError); // ASCII control chars rejected
+  assert.throws(() => encodePaymentIdUtf8('A'.repeat(1_000_000)), RangeError); // fast DoS guard
+  const hexPid = encodePaymentId('0xdeadbeef0102');
+  assert.equal(decodePaymentIdUtf8(hexPid), null);
+  assert.equal(formatPaymentId(hexPid), '0xdeadbeef01020000000000000000');
+  assert.throws(() => encodePaymentIdHex('0x123'), RangeError);
+  assert.equal(formatPaymentId(new Uint8Array(14)), null);
+
+  // Merchant sub-account #2 FVK + audren: URI + deep-link round-trip + lossless 0x/whitespace + fragment/memo fallback
+  const merchantSeed = new Uint8Array(32).fill(0x7c);
+  const merchantKeys = deriveSubaccountKeys(merchantSeed, 2);
+  const merchantFvk = exportSubaccountFullViewingKey(merchantSeed, 2);
+  assert.deepEqual(merchantFvk.spendPk, exportFullViewingKey(merchantKeys).spendPk);
+  assert.deepEqual(merchantFvk.nk, exportFullViewingKey(merchantKeys).nk);
+  const payUri = buildAudrenPaymentUri({
+    address: merchantKeys.address,
+    mint: WSOL_MINT,
+    amount: 500_000_000n,
+    paymentId: 'INV-2026-0042',
+    label: 'Acme Coffee',
+  });
+  assert.ok(payUri.startsWith(`audren:${merchantKeys.address}?`));
+  const parsedUri = parseAudrenPaymentUri(payUri);
+  assert.equal(parsedUri.address, merchantKeys.address);
+  assert.equal(parsedUri.mint, WSOL_MINT);
+  assert.equal(parsedUri.amount, 500_000_000n);
+  assert.equal(parsedUri.paymentIdDisplay, 'INV-2026-0042');
+  assert.equal(parsedUri.label, 'Acme Coffee');
+  // Lossless URI round-trip for UTF-8 memos starting with 0x or containing trailing spaces
+  for (const edgeText of ['0x1234', '0xAlice', 'INV-1 ']) {
+    const rawBytes = encodePaymentIdUtf8(edgeText);
+    const edgeUri = buildAudrenPaymentUri({ address: merchantKeys.address, paymentId: rawBytes });
+    const reparsed = parseAudrenPaymentUri(edgeUri);
+    assert.deepEqual(reparsed.paymentIdBytes, rawBytes);
+    assert.equal(reparsed.paymentIdDisplay, edgeText);
+  }
+  // Fragment stripping & empty paymentId falling back to memo
+  const fragParsed = parseAudrenPaymentUri(`audren:${merchantKeys.address.toUpperCase()}?paymentId=&memo=INV-FRAG#top`);
+  assert.equal(fragParsed.address, merchantKeys.address);
+  assert.equal(fragParsed.paymentIdDisplay, 'INV-FRAG');
+  assert.throws(() => buildAudrenPaymentUri({ address: merchantKeys.address, amount: '9'.repeat(100) }), RangeError);
+  const parsedWebLink = parseAudrenPaymentUri(
+    `https://audren.xyz/demo/?to=${merchantKeys.address}&memo=INV-2026-0042&amount=500000000&mint=${WSOL_MINT}`,
+  );
+  assert.equal(parsedWebLink.address, merchantKeys.address);
+  assert.equal(parsedWebLink.paymentIdDisplay, 'INV-2026-0042');
+  assert.throws(() => parseAudrenPaymentUri('audren:not-a-valid-address'), Error);
+
+  const encInv = encryptNoteMemo(
+    merchantKeys.viewPk,
+    new Uint8Array(32).fill(0x88),
+    500_000_000n,
+    WSOL_MINT_BYTES,
+    parsedUri.paymentIdBytes,
+  );
+  const invCm = computeNoteCommitment(
+    deriveStealthOwner(merchantKeys.spendPk, encInv.tweak),
+    deriveAssetId(WSOL_MINT_BYTES),
+    500_000_000n,
+    encInv.blinding,
+  );
+  const invCmBytes = frToBeBytes(invCm);
+  const merchStore = new CompactWalletStore(0, 0n);
+  const decInv = tryDecryptAndVerifyMemo(merchantFvk, encInv.memo, invCmBytes);
+  assert.ok(decInv);
+  assert.equal(formatPaymentId(decInv.paymentId), 'INV-2026-0042');
+  merchStore.recordVerifiedMemo({
+    fvk: merchantFvk,
+    laneId: 0,
+    leafIdx: 0n,
+    decrypted: decInv,
+    cmBe: invCmBytes,
+  });
+  assert.equal(merchStore.notesByPaymentId('INV-2026-0042').length, 1);
+  assert.equal(merchStore.notesByPaymentId('INV-OTHER').length, 0);
+  // Mode 1 SelectiveDisclosureProof proves amount/mint WITHOUT leaking paymentId
+  const mode1 = exportSelectiveDisclosureProof(merchStore.notes[0]);
+  assert.equal('paymentId' in mode1, false, 'Mode 1 receipt must NOT expose private paymentId');
+  assert.equal(verifySelectiveDisclosureProof(mode1, invCmBytes), true);
+
+  // 1-call proveHoldingsForGateway auto-discovers policy.holdingsGate and proves VIP header
+  const fakeGwInfo = {
+    ok: true,
+    cluster: 'mainnet',
+    programId: AUDREN_PROGRAM_ID,
+    relayerPubkey: validPayer,
+    balanceSol: null,
+    rentSchedule: null,
+    policy: {
+      holdingsGate: {
+        mode: 'sponsor_if_proven',
+        mint: WSOL_MINT,
+        minThreshold: '20000000000',
+        verifierDomain: 'vip.gateway.example',
+        poolId: 0,
+        requireExpiry: true,
+        challengeBucketSec: 300,
+        grantFeeExempt: true,
+        tierLabel: 'VIP ≥ 20 SOL',
+      },
+    },
+  };
+  const vipRes = await proveHoldingsForGateway(prover, fakeGwInfo, {
+    keys,
+    store,
+    rootHistory: decodedRh,
+    gatewayUrl: 'https://relay.gateway.example',
+    nowUnixSec: 1_900_000_000,
+    expectedVerifierDomain: 'vip.gateway.example',
+  });
+  assert.equal(vipRes.policy.tierLabel, 'VIP ≥ 20 SOL');
+  assert.equal(vipRes.proof.verifierDomain, 'vip.gateway.example');
+  assert.equal(vipRes.proof.expiresAtUnix, 1_900_000_300, 'nowUnixSec must align default proof expiry');
+  assert.ok(vipRes.header.length > 100);
+
+  // Cross-domain VIP proof harvesting defense + require_proof mode parity
+  const evilGwInfo = {
+    ...fakeGwInfo,
+    policy: {
+      holdingsGate: {
+        ...fakeGwInfo.policy.holdingsGate,
+        mode: 'require_proof',
+        verifierDomain: 'vip.victim.xyz',
+      },
+    },
+  };
+  await assert.rejects(
+    () =>
+      proveHoldingsForGateway(prover, evilGwInfo, {
+        keys,
+        store,
+        rootHistory: decodedRh,
+        gatewayUrl: 'https://evil.workers.dev',
+        nowUnixSec: 1_900_000_000,
+      }),
+    (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_FORMAT',
+  );
+  await assert.rejects(
+    () =>
+      proveHoldingsForGateway(prover, null, {
+        keys,
+        store,
+        rootHistory: decodedRh,
+      }),
+    (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_FORMAT',
+  );
+  // Same-apex Gateway URL (relay.victim.xyz -> victim.xyz) is allowed cleanly
+  const sameApexInfo = {
+    ...evilGwInfo,
+    policy: {
+      holdingsGate: {
+        ...evilGwInfo.policy.holdingsGate,
+        verifierDomain: 'victim.xyz',
+      },
+    },
+  };
+  const sameApexRes = await proveHoldingsForGateway(prover, sameApexInfo, {
+    keys,
+    store,
+    rootHistory: decodedRh,
+    gatewayUrl: 'https://relay.victim.xyz',
+    nowUnixSec: 1_900_000_000,
+  });
+  assert.equal(sameApexRes.policy.mode, 'require_proof');
+  assert.equal(sameApexRes.proof.verifierDomain, 'victim.xyz');
 });

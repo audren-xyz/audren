@@ -471,6 +471,25 @@ impl CompactWalletStore {
             .collect()
     }
 
+    /// Look up owned notes matching an encrypted 14-byte `payment_id` (optionally filtering by
+    /// `mint` and `include_spent`). Useful for merchant checkout and payroll reconciliation with a
+    /// read-only Mode 2 `FullViewingKey`.
+    pub fn notes_by_payment_id(
+        &self,
+        payment_id: &[u8; MEMO_PAYMENT_ID_LEN],
+        include_spent: bool,
+        mint: Option<&[u8; 32]>,
+    ) -> Vec<&OwnedNote> {
+        self.notes
+            .iter()
+            .filter(|n| {
+                (include_spent || !n.spent)
+                    && &n.payment_id == payment_id
+                    && mint.map(|m| &n.mint == m).unwrap_or(true)
+            })
+            .collect()
+    }
+
     /// Compute total unspent shielded balance per mint.
     pub fn balances(&self) -> BTreeMap<[u8; 32], u64> {
         let mut out = BTreeMap::new();

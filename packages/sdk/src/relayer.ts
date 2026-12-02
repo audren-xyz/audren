@@ -83,6 +83,74 @@ export interface RelayAuthInfo {
   [key: string]: unknown;
 }
 
+export interface HoldingsGatePolicyInfo {
+  mode: 'require_proof' | 'sponsor_if_proven';
+  mint: string;
+  minThreshold: string;
+  verifierDomain: string;
+  poolId: number;
+  requireExpiry: boolean;
+  challengeBucketSec: number | null;
+  grantFeeExempt: boolean;
+  tierLabel?: string;
+}
+
+const MULTI_TENANT_PUBLIC_SUFFIXES = new Set([
+  'workers.dev',
+  'pages.dev',
+  'vercel.app',
+  'netlify.app',
+  'herokuapp.com',
+  'onrender.com',
+  'fly.dev',
+  'github.io',
+  'appspot.com',
+  'cloudfront.net',
+  'amazonaws.com',
+  'co.uk',
+  'org.uk',
+  'gov.uk',
+  'ac.uk',
+  'com.br',
+  'com.au',
+  'co.jp',
+  'com.sg',
+  'co.nz',
+  'co.in',
+  'com.mx',
+]);
+
+/**
+ * Validates that an advertised Gateway `policy.holdingsGate.verifierDomain` belongs to the
+ * Gateway URL's own origin (exact hostname match or non-shared parent domain, e.g.
+ * `relay.audren.xyz` -> `audren.xyz`). Prevents malicious custom Gateways from harvesting
+ * stateless VIP proofs for unrelated victim verifier domains.
+ */
+export function isGatewayVerifierDomainAllowed(
+  gatewayUrl: string,
+  verifierDomain: string,
+): boolean {
+  if (typeof gatewayUrl !== 'string' || typeof verifierDomain !== 'string') return false;
+  let gwHost: string;
+  try {
+    gwHost = new URL(gatewayUrl.trim()).hostname.toLowerCase().replace(/\.$/, '');
+  } catch {
+    return false;
+  }
+  const domain = verifierDomain.trim().toLowerCase().replace(/\.$/, '');
+  if (!gwHost || !domain || domain.length > 253) return false;
+  if (
+    !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/.test(
+      domain,
+    )
+  ) {
+    return false;
+  }
+  if (gwHost === domain) return true;
+  if (!domain.includes('.') || MULTI_TENANT_PUBLIC_SUFFIXES.has(domain)) return false;
+  return gwHost.endsWith(`.${domain}`);
+}
+
 export interface RelayInfoResponse {
   spec?: string;
   configured?: boolean;
@@ -124,6 +192,8 @@ export interface RelayInfoResponse {
     allowMicroSubsidy?: boolean;
     customTargetAllowlist?: boolean;
     allowedTargetPrograms?: string[] | null;
+    /** Advertised Mode 3 ZK holdings gate / VIP fee-sponsorship policy (when enabled on the Gateway). */
+    holdingsGate?: HoldingsGatePolicyInfo | null;
     [key: string]: unknown;
   };
   termsUrl?: string | null;

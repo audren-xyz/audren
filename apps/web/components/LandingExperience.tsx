@@ -124,22 +124,22 @@ const HOLDINGS_SCENARIOS: readonly HoldingsScenario[] = [
       'Combine per-asset proofs into one portfolio package for accredited tiers, prime brokers, or multi-token DAO gates without revealing exact balances or your wallet.',
     provenClaim: 'Bundled live proofs (≥ 20 SOL + ≥ 10,000 USDC)',
     hiddenItems: 'Exact SOL/USDC amounts, other tokens, wallet address & spending rights',
-    demoHref: '/demo?mode=verify&sample=otc-usdc',
-    demoCta: 'Inspect & verify live sample proofs (no wallet)',
+    demoHref: '/demo?mode=verify&sample=portfolio-sol-usdc',
+    demoCta: 'Try verifying a real SOL + USDC portfolio proof',
   },
   {
     id: 'receipt',
     chip: 'Single receipt · 1 payment',
     useCase: 'Prove one specific transfer to a merchant, employer, or accountant',
     vaultTitle: 'Private inside your vault',
-    vaultSummary: 'You paid 420 USDC for an invoice out of a much larger private vault.',
-    vaultBalance: 'Rest of your vault stays invisible',
+    vaultSummary: 'You paid 420 USDC with an encrypted invoice note out of a much larger private vault.',
+    vaultBalance: 'Rest of your vault & private memo text stay invisible',
     vaultExtra: 'Every other payment, swap & balance stays hidden',
     provenHeadline: 'Verified: one specific payment of 420 USDC',
     provenSub:
-      'Export a cryptographic receipt for a single payment (Mode 1), or share a read-only viewing key with your accountant when you need full history with zero spending ability.',
+      'Export a cryptographic receipt (Mode 1) proving exact token and amount without exposing your private encrypted memo text, or share a read-only viewing key (Mode 2) so your accountant or merchant checkout automatically matches encrypted invoice references with zero spending power.',
     provenClaim: 'Single-payment receipt matched on Solana',
-    hiddenItems: 'All other payments, total balance & spending key',
+    hiddenItems: 'Private memo text, all other payments, total balance & spending key',
     demoHref: '/demo?mode=sandbox',
     demoCta: 'Generate a live receipt in the free Devnet Sandbox',
   },
@@ -149,10 +149,10 @@ const POOL_CASES: readonly PoolCase[] = [
   {
     id: 'pay',
     tab: 'Pay someone',
-    stageMeta: 'Private transfer',
-    title: 'Send SOL, USDC, or any token without exposing your wallet.',
+    stageMeta: 'Private transfer & encrypted memos',
+    title: 'Send SOL, USDC, or any token with private notes & invoice IDs.',
     detail:
-      'Share one reusable private aud1… address and receive native SOL or Solana tokens inside a single shared pool. When sent through an optional fee-paying gateway, observers cannot see which balance you spent, who received it, which token moved, or how much, and funds are ready to spend as soon as the transaction confirms.',
+      'Share one reusable private aud1… address or payment link with an attached private note or invoice number (like "Split dinner" or "INV-1042") that only you and the receiver can read. Sender (when relayed), recipient, token, amount, and note stay invisible on Solscan, and funds are spendable immediately on confirmation.',
     steps: [
       {
         phase: 'Your balance',
@@ -160,19 +160,19 @@ const POOL_CASES: readonly PoolCase[] = [
         detail: 'Sits among everyone else’s shielded funds',
       },
       {
-        phase: 'Proof on device',
-        headline: 'Zero-knowledge proof',
-        detail: 'Proves ownership without pointing at your note',
+        phase: 'Proof & note',
+        headline: 'Local ZK proof + private memo',
+        detail: 'Attach an optional order ID or P2P note (up to 14 bytes) only the receiver can read',
       },
       {
         phase: 'Settlement',
         headline: 'Private payment lands',
-        detail: 'Recipient, token, and amount stay hidden',
+        detail: 'Recipient, token, amount & memo stay hidden on-chain',
       },
     ],
     resultText:
-      'Settles in one Solana transaction with hidden sender, hidden recipient, hidden token, and hidden amount.',
-    hiddenLabel: 'Which deposit paid for it, recipient, token, and amount (plus sender when using a gateway)',
+      'Settles in one Solana transaction with hidden sender, hidden recipient, hidden token, hidden amount, and an encrypted private note for P2P payments, payroll, or single-address merchant checkout.',
+    hiddenLabel: 'Which deposit paid for it, recipient, token, amount, and encrypted memo (plus sender when using a gateway)',
     publicLabel: 'Transaction timing, pool update, and whoever paid the Solana network fee',
     txHref: solscanTx(AUDREN.mainnet.transferTx),
     txLabel: 'Inspect a real Mainnet private transfer on Solscan',
@@ -401,7 +401,7 @@ function PrivacyComparisonCard() {
       </div>
 
       <p className={styles.hiddenSummary}>
-        Hidden on private transfers: sender (via gateway), recipient, token, and amount.
+        Hidden on private transfers: sender (via gateway), recipient, token, amount, and private payment note.
       </p>
 
       <p className={styles.figureNote}>
@@ -656,9 +656,9 @@ export function LandingExperience() {
           <PrivacyComparisonCard />
 
           <p className={styles.heroBoundary}>
-            Private transfers hide who sent (via a gateway), who received, which token, and how
-            much. Deposits, withdrawals, and external DeFi trades still show token and amount
-            on-chain, and timing can still create clues.{' '}
+            Private transfers hide who sent (via a gateway), who received, which token, how much,
+            and your attached payment note. Deposits, withdrawals, and external DeFi trades still
+            show token and amount on-chain, and timing can still create clues.{' '}
             <Link href="/faq">Read the privacy model</Link>.
           </p>
           </div>
@@ -779,7 +779,8 @@ export function LandingExperience() {
                 <span className={styles.holdingsStepNum}>Step 2 · Prove free on your device</span>
                 <p>
                   Your browser builds an unforgeable zero-knowledge proof locally in ~2 seconds. No
-                  on-chain transaction, no gas fees, and your funds never move or leave your vault.
+                  on-chain transaction, no Solana transaction fees, and your funds never move or
+                  leave your vault.
                 </p>
               </div>
               <div className={styles.holdingsHowStep}>

@@ -52,10 +52,12 @@ import {
   deriveStealthOwner,
   deriveSubtreePdaSync,
   encodeBalanceProofHeader,
+  encodePaymentId,
   encryptNoteMemo,
   exportFullViewingKey,
   extractIntraSubtreeSiblings,
   fetchGlobalRootHistory,
+  formatPaymentId,
   frFromBeBytesStrict,
   frToBeBytes,
   fromBase64,
@@ -125,6 +127,7 @@ interface SandboxNote {
   assetId: bigint
   commitment: bigint
   memo: Uint8Array
+  paymentId: Uint8Array
   path: MerklePath4Ary | null
   superRoot: bigint | null
   devnetSig?: string
@@ -221,6 +224,7 @@ export function DevnetDemoExperience() {
   const [keys, setKeys] = useState<AudrenKeys | null>(null)
   const [strangerView, setStrangerView] = useState(false)
   const [selectedAmount, setSelectedAmount] = useState<bigint>(PRESET_AMOUNTS[0].lamports)
+  const [sandboxMemoText, setSandboxMemoText] = useState<string>('INV-1042')
   const [sandboxNote, setSandboxNote] = useState<SandboxNote | null>(null)
   const [proofArtifact, setProofArtifact] = useState<SandboxProofArtifact | null>(null)
   const [receiptTampered, setReceiptTampered] = useState(false)
@@ -443,12 +447,18 @@ export function DevnetDemoExperience() {
       const assetId = deriveAssetId(mintBytes)
       const fvk = exportFullViewingKey(keys)
 
+      let memoPaymentId: Uint8Array | undefined
+      if (sandboxMemoText.trim()) {
+        memoPaymentId = encodePaymentId(sandboxMemoText.trim())
+      }
+
       if (!broadcastDevnet) {
         const { tweak, blinding, memo } = encryptNoteMemo(
           keys.viewPk,
           crypto.getRandomValues(new Uint8Array(32)),
           selectedAmount,
           mintBytes,
+          memoPaymentId,
         )
         const stealthOwner = deriveStealthOwner(keys.spendPk, tweak)
         const commitment = computeNoteCommitment(stealthOwner, assetId, selectedAmount, blinding)
@@ -493,6 +503,7 @@ export function DevnetDemoExperience() {
           assetId,
           commitment,
           memo,
+          paymentId: dec.paymentId,
           path,
           superRoot,
         })
@@ -522,6 +533,7 @@ export function DevnetDemoExperience() {
           recipientAddress: keys.address,
           amountLamports: selectedAmount.toString(),
           poolId: 0,
+          ...(sandboxMemoText.trim() ? { paymentId: sandboxMemoText.trim() } : {}),
         }),
       })
       const j = (await res.json().catch(() => ({}))) as {
@@ -566,6 +578,7 @@ export function DevnetDemoExperience() {
         assetId,
         commitment,
         memo,
+        paymentId: dec.paymentId,
         path: null,
         superRoot: null,
         devnetSig: j.signature,
@@ -676,7 +689,8 @@ export function DevnetDemoExperience() {
       }
 
       const mintBytes = WSOL_MINT_BYTES
-      const m0 = encryptNoteMemo(recKeys.viewPk, crypto.getRandomValues(new Uint8Array(32)), sendAmt, mintBytes)
+      const transferPid = sandboxMemoText.trim() ? encodePaymentId(sandboxMemoText.trim()) : undefined
+      const m0 = encryptNoteMemo(recKeys.viewPk, crypto.getRandomValues(new Uint8Array(32)), sendAmt, mintBytes, transferPid)
       const recOwner = deriveStealthOwner(recKeys.spendPk, m0.tweak)
       const m1 = encryptNoteMemo(keys.viewPk, crypto.getRandomValues(new Uint8Array(32)), changeAmt, mintBytes)
       const chOwner = deriveStealthOwner(keys.spendPk, m1.tweak)
@@ -979,7 +993,7 @@ export function DevnetDemoExperience() {
         stealthOwner: frToBeBytes(activeNote.stealthOwner),
         commitment: frToBeBytes(activeNote.commitment),
         nullifier: frToBeBytes(computeRealNullifier(keys.nk, activeNote.commitment, globalLeafIndex)),
-        paymentId: new Uint8Array(14),
+        paymentId: activeNote.paymentId,
         isDynamic: false,
         spent: false,
         frozenIntraSiblings: null,
@@ -1338,8 +1352,15 @@ export function DevnetDemoExperience() {
                           </p>
                         ) : (
                           <p>
-                            Decrypted locally with X25519 <code>view_sk</code>:{' '}
+                            Decrypted locally with your view key:{' '}
                             <span className="lv-strong">{(Number(sandboxNote.amountLamports) / 1e9).toFixed(4)} SOL</span>
+                            {formatPaymentId(sandboxNote.paymentId) && (
+                              <>
+                                {' '}
+                                · Encrypted memo:{' '}
+                                <code className="mono">{formatPaymentId(sandboxNote.paymentId)}</code>
+                              </>
+                            )}
                             {sandboxNote.superRoot !== null && (
                               <>
                                 {' '}
@@ -1389,6 +1410,19 @@ export function DevnetDemoExperience() {
                           {p.label}
                         </button>
                       ))}
+                    </div>
+                    <div style={{ marginTop: '0.65rem', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                      <label className="lv-label" htmlFor="sandbox-memo-input">
+                        Optional encrypted payment memo / invoice ref (≤ 14 bytes · private on-chain)
+                      </label>
+                      <input
+                        id="sandbox-memo-input"
+                        type="text"
+                        className="lv-input mono"
+                        value={sandboxMemoText}
+                        onChange={(e) => setSandboxMemoText(e.target.value)}
+                        placeholder="e.g. INV-1042 or Split dinner"
+                      />
                     </div>
                     <div className="lv-unlock-actions" style={{ marginTop: '0.75rem' }}>
                       {(!devnetPoolLoaded || (devnetRelayerAvailable && !devnetRootHistoryMigrating && !devnetFaucetEmpty)) && (
@@ -1467,7 +1501,7 @@ export function DevnetDemoExperience() {
                         )}
                         {sandboxMode3Proving
                           ? 'Proving holdings in browser…'
-                          : 'Prove >= 50% SOL holdings'}
+                          : 'Prove ≥ 50% SOL holdings'}
                       </button>
                       <button
                         type="button"
@@ -1714,8 +1748,9 @@ export function DevnetDemoExperience() {
                     <span className="lv-label">Step 5 · Single-payment receipt check</span>
                     <p className="lv-receipt-copy" style={{ marginBottom: '0.5rem' }}>
                       A single-payment receipt proves a specific deposit or transfer happened on-chain
-                      for accounting: unlike Step 3 live holdings proofs, historical receipts remain
-                      valid even after the note is spent.
+                      without revealing your private encrypted payment note (<code>payment_id</code>)
+                      or any other vault balance. Unlike Step 3 live holdings proofs, a historical
+                      receipt stays valid for accounting even after the note is spent.
                     </p>
                     <div className="lv-receipt-actions">
                       <button
