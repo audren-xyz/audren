@@ -13069,3 +13069,427 @@ test('v1.5.0 SDK hardening: AUD1RFD1 refund memos, neutral ExecViaEscrow flags, 
     }),
   );
 });
+
+test('SDK v1.5.10 hardening: relay error log attribution, strict holdingsProof/timeoutMs/filterNotesByMint/ix checks & 1-call portfolio holdings', async () => {
+  const {
+    AudrenBalanceProofError,
+    AudrenRelayError,
+    decodeAudrenProgramError,
+    buildThresholdBalanceWitnesses,
+    prepareHoldingsProof,
+    verifyPortfolioHoldings,
+  } = rootBarrel;
+  const { provePortfolioHoldings } = await import('../dist/prover-entry.js');
+
+  // 1. P1-1: decodeAudrenProgramError inspects AudrenRelayError.details.logs to prevent Jupiter 6001 misattribution
+  const jupErr = new AudrenRelayError('Simulation failed: {"InstructionError":[0,{"Custom":6001}]}', {
+    status: 400,
+    code: 'SIMULATION_FAILED',
+    details: {
+      logs: [
+        'Program JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4 invoke [2]',
+        'Program JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4 failed: custom program error: 0x1771',
+        `Program ${AUDREN_PROGRAM_ID} failed: custom program error: 0x1771`,
+      ],
+    },
+  });
+  assert.equal(decodeAudrenProgramError(jupErr), null, 'Jupiter Custom(6001) must never decode as Audren 6001');
+
+  const audrenErr = new AudrenRelayError('Simulation failed: {"InstructionError":[0,{"Custom":6012}]}', {
+    status: 400,
+    code: 'SIMULATION_FAILED',
+    details: {
+      logs: [`Program ${AUDREN_PROGRAM_ID} failed: custom program error: 0x177c`],
+    },
+  });
+  assert.equal(decodeAudrenProgramError(audrenErr)?.code, 6012);
+
+  // 2. P1-6: AudrenRelayClient timeoutMs validation/clamping, strict holdingsProof validation, holdingsProof: null override & options on getStats
+  assert.throws(() => new AudrenRelayClient('https://relay.audren.xyz', { timeoutMs: -1 }), RangeError);
+  assert.throws(() => new AudrenRelayClient('https://relay.audren.xyz', { timeoutMs: Number.NaN }), RangeError);
+  const clampedClient = new AudrenRelayClient('https://relay.audren.xyz', { timeoutMs: 9_999_999_999 });
+  assert.equal(clampedClient.timeoutMs, 2_147_483_647);
+  assert.throws(
+    () => new AudrenRelayClient('https://relay.audren.xyz', { holdingsProof: 'not-a-valid-proof!!!' }),
+    AudrenBalanceProofError,
+  );
+  assert.throws(
+    () => new AudrenRelayClient('https://relay.audren.xyz', { holdingsProof: '   ' }),
+    AudrenBalanceProofError,
+  );
+
+  // Build real 2-asset portfolio proofs (SOL + USDC) with WASM prover and test both verifyPortfolioHoldings & holdingsProof: null override
+  const keys = deriveKeysFromSeed(new Uint8Array(32).fill(0x42));
+  const usdcMint = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+  const usdcBytes = base58Decode(usdcMint);
+  const store = new CompactWalletStore(0, 0n);
+  const tweak0 = frToBeBytes(101n);
+  const blind0 = frToBeBytes(201n);
+  const stealth0 = deriveStealthOwner(keys.spendPk, 101n);
+  const cm0 = computeNoteCommitment(stealth0, deriveAssetId(WSOL_MINT_BYTES), 30_000_000_000n, 201n);
+  const tweak1 = frToBeBytes(102n);
+  const blind1 = frToBeBytes(202n);
+  const stealth1 = deriveStealthOwner(keys.spendPk, 102n);
+  const cm1 = computeNoteCommitment(stealth1, deriveAssetId(usdcBytes), 15_000_000_000n, 202n);
+
+  store.notes.push(
+    {
+      poolId: 0,
+      laneId: 0,
+      leafIndex: 0n,
+      globalLeafIndex: 0n,
+      mint: WSOL_MINT_BYTES,
+      amount: 30_000_000_000n,
+      tweak: tweak0,
+      blinding: blind0,
+      stealthOwner: frToBeBytes(stealth0),
+      commitment: frToBeBytes(cm0),
+      nullifier: new Uint8Array(32),
+      paymentId: new Uint8Array(14),
+      isDynamic: false,
+      spent: false,
+    },
+    {
+      poolId: 0,
+      laneId: 0,
+      leafIndex: 1n,
+      globalLeafIndex: 1n,
+      mint: usdcBytes,
+      amount: 15_000_000_000n,
+      tweak: tweak1,
+      blinding: blind1,
+      stealthOwner: frToBeBytes(stealth1),
+      commitment: frToBeBytes(cm1),
+      nullifier: new Uint8Array(32),
+      paymentId: new Uint8Array(14),
+      isDynamic: false,
+      spent: false,
+    },
+  );
+  // Populate lane 0 frontier with leaves [cm0, cm1] and build matching GlobalRootHistory bytes
+  store.lanes[0].frontierLeaves = [frToBeBytes(cm0), frToBeBytes(cm1)];
+  store.lanes[0].nextMemoLeaf = 2n;
+  let laneRoot0 = computeSubtree256Root([cm0, cm1], 2);
+  for (let lvl = 4; lvl < 18; lvl++) {
+    laneRoot0 = rootBarrel.poseidon4(
+      laneRoot0,
+      ZERO_HASHES_4ARY[lvl],
+      ZERO_HASHES_4ARY[lvl],
+      ZERO_HASHES_4ARY[lvl],
+    );
+  }
+  const laneRoots = Array.from({ length: NUM_LANES }, (_, i) => (i === 0 ? laneRoot0 : ZERO_HASHES_4ARY[18]));
+  const superRoot = computeSuperRoot4Ary(laneRoots);
+  const superRootBytes = frToBeBytes(superRoot);
+  const rhBuf = new Uint8Array(ROOT_HISTORY_LEN);
+  rhBuf.set(enc.encode(ROOTS_MAGIC), RT_OFF_MAGIC);
+  rhBuf[RT_OFF_VERSION] = PROTOCOL_VERSION;
+  rhBuf[RT_OFF_BUMP] = 254;
+  const rhDv = new DataView(rhBuf.buffer);
+  rhDv.setUint32(RT_OFF_POOL_ID, 0, true);
+  rhDv.setUint16(RT_OFF_SLOT_COUNT, 1, true);
+  rhDv.setUint16(RT_OFF_EPOCH_COUNT, 1, true);
+  rhDv.setBigUint64(RT_OFF_LATEST_SLOT, 120n, true);
+  rhDv.setBigUint64(RT_OFF_STABLE_SLOT, 96n, true);
+  rhDv.setBigUint64(RT_OFF_STABLE_EPOCH_ID, 3n, true);
+  rhDv.setBigUint64(RT_OFF_EPOCH_INTERVAL, 32n, true);
+  rhBuf.set(superRootBytes, RT_OFF_LATEST_SUPER_ROOT);
+  rhBuf.set(superRootBytes, RT_OFF_STABLE_SUPER_ROOT);
+  for (let l = 0; l < NUM_LANES; l++) {
+    rhBuf.set(frToBeBytes(laneRoots[l]), RT_OFF_LATEST_LANE_ROOTS + l * 32);
+    rhBuf.set(frToBeBytes(laneRoots[l]), RT_OFF_STABLE_LANE_ROOTS + l * 32);
+    rhDv.setBigUint64(RT_OFF_LATEST_LANE_COUNTS + l * 8, l === 0 ? 2n : 0n, true);
+    rhDv.setBigUint64(RT_OFF_STABLE_LANE_COUNTS + l * 8, l === 0 ? 2n : 0n, true);
+  }
+  rhBuf.set(superRootBytes, RT_OFF_SLOT_RING);
+  rhDv.setBigUint64(RT_OFF_SLOT_RING + 32, 120n, true);
+  rhBuf.set(superRootBytes, RT_OFF_EPOCH_RING);
+  rhDv.setBigUint64(RT_OFF_EPOCH_RING + 32, 96n, true);
+  const decodedRh = decodeGlobalRootHistory(rhBuf);
+
+  // P1-7: filterNotesByMint accepts hex + throws RangeError on invalid mint
+  assert.equal(filterNotesByMint(store.notes, Buffer.from(WSOL_MINT_BYTES).toString('hex')).length, 1);
+  assert.throws(() => filterNotesByMint(store.notes, 'not-a-valid-mint!!!'), RangeError);
+
+  // P1-6: prepareHoldingsProof rejects ttlSec <= 0 & wraps RPC errors in AudrenBalanceProofError('RPC_ERROR')
+  const chal = new Uint8Array(32).fill(0x5a);
+  await assert.rejects(
+    () =>
+      prepareHoldingsProof({
+        keys,
+        store,
+        mint: WSOL_MINT,
+        minThreshold: 1n,
+        verifierDomain: 'portfolio.audren.xyz',
+        challenge: chal,
+        ttlSec: 0,
+        rootHistory: decodedRh,
+      }),
+    (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_FORMAT',
+  );
+  await assert.rejects(
+    () =>
+      prepareHoldingsProof({
+        keys,
+        store,
+        mint: WSOL_MINT,
+        minThreshold: 1n,
+        verifierDomain: 'portfolio.audren.xyz',
+        challenge: chal,
+        fetchBatch: async () => {
+          throw new Error('simulated RPC ECONNREFUSED');
+        },
+      }),
+    (err) => err instanceof AudrenBalanceProofError && err.code === 'RPC_ERROR',
+  );
+
+  // P1-7: low-level buildThresholdBalanceWitnesses rejects spent / 0-amount notes
+  const validPath = store.buildWitnessesForNotes([store.notes[0]], decodedRh).paths[0];
+  assert.throws(
+    () =>
+      buildThresholdBalanceWitnesses({
+        keys,
+        mint: WSOL_MINT,
+        minThreshold: 1n,
+        verifierDomain: 'portfolio.audren.xyz',
+        challenge: chal,
+        subInputs: [
+          {
+            notes: [{ ...store.notes[0], spent: true }],
+            merklePaths: [validPath],
+            subThreshold: 1n,
+            superRoot: superRootBytes,
+            rootRingKind: ROOT_RING_EPOCH,
+            rootRingIdx: 0,
+          },
+        ],
+      }),
+    (err) => err instanceof AudrenBalanceProofError && err.code === 'NOTE_SPENT',
+  );
+
+  // P1-7: buildDepositInstruction rejects amount === 0n; buildTransactInstruction rejects mismatched memosBytes length
+  const validPayer = base58Encode(new Uint8Array(32).fill(7));
+  assert.throws(
+    () =>
+      buildDepositInstruction({
+        depositor: validPayer,
+        poolId: 0,
+        laneId: 0,
+        subPageSeq: 0n,
+        rootPageSeq: 0n,
+        memoPageSeq: 0n,
+        nativeSol: true,
+        amount: 0n,
+        stealthOwner: 1n,
+        blinding: 2n,
+        memo: new Uint8Array(MEMO_ENTRY_WIRE_LEN),
+      }),
+    RangeError,
+  );
+  assert.throws(
+    () =>
+      buildTransactInstruction({
+        payer: validPayer,
+        poolId: 0,
+        rootRingKind: ROOT_RING_EPOCH,
+        rootRingIdx: 0,
+        outLaneId: 0,
+        outSubSeq: 0n,
+        outRootSeq: 0n,
+        outMemoSeq: 0n,
+        outNfSeq: 0n,
+        outputMask: 0b111,
+        assetMode: ASSET_MODE_PRIVATE,
+        proof192: new Uint8Array(GROTH16_PROOF_LEN),
+        nf0: new Uint8Array(32).fill(1),
+        nf1: new Uint8Array(32).fill(2),
+        cm0: new Uint8Array(32),
+        cm1: new Uint8Array(32),
+        cm2: new Uint8Array(32),
+        publicAmountOut: 0n,
+        relayerFeeAmount: 0n,
+        memosBytes: new Uint8Array(MEMO_ENTRY_WIRE_LEN), // expected 3 * 106 = 318
+      }),
+    RangeError,
+  );
+
+  // P2-2: 1-call provePortfolioHoldings + verifyPortfolioHoldings (single RPC batch for 2 distinct mints!)
+  const prover = await AudrenWasmProver.init();
+  const portfolio = await provePortfolioHoldings(prover, {
+    keys,
+    store,
+    rootHistory: decodedRh,
+    verifierDomain: 'portfolio.audren.xyz',
+    challenge: chal,
+    expiresAtUnix: 2_000_000_000n,
+    claims: [
+      { mint: WSOL_MINT, minThreshold: 20_000_000_000n },
+      { mint: usdcMint, minThreshold: 10_000_000_000n },
+    ],
+  });
+  assert.equal(portfolio.proofs.length, 2);
+  assert.equal(portfolio.headers.length, 2);
+  assert.equal(portfolio.proofs[0].expiresAtUnix, 2_000_000_000);
+  assert.equal(portfolio.proofs[1].expiresAtUnix, 2_000_000_000);
+
+  let portfolioRpcBatches = 0;
+  const verifiedPortfolio = await verifyPortfolioHoldings(
+    portfolio.headers,
+    {
+      verifierDomain: 'portfolio.audren.xyz',
+      challenge: chal,
+      nowUnix: 1_900_000_000n,
+      requireExpiry: true,
+      claims: [
+        { mint: WSOL_MINT, minThreshold: 20_000_000_000n },
+        { mint: usdcMint, minThreshold: 10_000_000_000n },
+      ],
+    },
+    {
+      fetchMultipleAccountsWithOwner: async (addrs) => {
+        portfolioRpcBatches += 1;
+        return addrs.map((_, idx) => (idx === 0 ? { owner: AUDREN_PROGRAM_ID, data: rhBuf } : null));
+      },
+    },
+  );
+  assert.equal(portfolioRpcBatches, 1, 'verifyPortfolioHoldings must batch roots + all nullifiers in 1 RPC call');
+  assert.equal(verifiedPortfolio.claims.length, 2);
+  assert.equal(verifiedPortfolio.claims[0].provenThreshold, 20_000_000_000n);
+  assert.equal(verifiedPortfolio.claims[1].provenThreshold, 10_000_000_000n);
+
+  // P1-1: verifyPortfolioHoldings MUST fail closed on malformed fetchMultipleAccountsWithOwner entries
+  await assert.rejects(
+    () =>
+      verifyPortfolioHoldings(
+        portfolio.headers,
+        {
+          verifierDomain: 'portfolio.audren.xyz',
+          challenge: chal,
+          nowUnix: 1_900_000_000n,
+          requireExpiry: true,
+          claims: [
+            { mint: WSOL_MINT, minThreshold: 20_000_000_000n },
+            { mint: usdcMint, minThreshold: 10_000_000_000n },
+          ],
+        },
+        {
+          fetchMultipleAccountsWithOwner: async (addrs) =>
+            addrs.map((_, idx) =>
+              idx === 0
+                ? { owner: AUDREN_PROGRAM_ID, data: rhBuf }
+                : { owner: AUDREN_PROGRAM_ID, data: null },
+            ),
+        },
+      ),
+    (err) => err instanceof AudrenBalanceProofError && err.code === 'RPC_ERROR',
+    'malformed null-data NullifierPDA entry must throw RPC_ERROR rather than silently passing as unspent',
+  );
+
+  // P1-2: provePortfolioHoldings rejects invalid poolId and programId with INVALID_FORMAT
+  await assert.rejects(
+    () =>
+      provePortfolioHoldings(prover, {
+        keys,
+        store,
+        poolId: -1,
+        rootHistory: decodedRh,
+        verifierDomain: 'portfolio.audren.xyz',
+        challenge: chal,
+        claims: [{ mint: WSOL_MINT, minThreshold: 1n }],
+      }),
+    (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_FORMAT',
+  );
+  await assert.rejects(
+    () =>
+      provePortfolioHoldings(prover, {
+        keys,
+        store,
+        programId: 'not-a-valid-program!!!',
+        rootHistory: decodedRh,
+        verifierDomain: 'portfolio.audren.xyz',
+        challenge: chal,
+        claims: [{ mint: WSOL_MINT, minThreshold: 1n }],
+      }),
+    (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_FORMAT',
+  );
+
+  // P1-2: provePortfolioHoldings falls back to `confirmed` GlobalRootHistory for freshly confirmed 0-slot notes
+  const emptyLaneRoots = Array.from({ length: NUM_LANES }, () => ZERO_HASHES_4ARY[18]);
+  const emptySuperRootBytes = frToBeBytes(computeSuperRoot4Ary(emptyLaneRoots));
+  const emptyRhBuf = new Uint8Array(rhBuf.length);
+  emptyRhBuf.set(rhBuf);
+  const emptyRhDv = new DataView(emptyRhBuf.buffer, emptyRhBuf.byteOffset, emptyRhBuf.byteLength);
+  emptyRhDv.setBigUint64(RT_OFF_LATEST_SLOT, 96n, true);
+  emptyRhDv.setBigUint64(RT_OFF_STABLE_SLOT, 96n, true);
+  emptyRhBuf.set(emptySuperRootBytes, RT_OFF_LATEST_SUPER_ROOT);
+  emptyRhBuf.set(emptySuperRootBytes, RT_OFF_STABLE_SUPER_ROOT);
+  emptyRhBuf.set(frToBeBytes(ZERO_HASHES_4ARY[18]), RT_OFF_LATEST_LANE_ROOTS);
+  emptyRhBuf.set(frToBeBytes(ZERO_HASHES_4ARY[18]), RT_OFF_STABLE_LANE_ROOTS);
+  emptyRhDv.setBigUint64(RT_OFF_LATEST_LANE_COUNTS, 0n, true);
+  emptyRhDv.setBigUint64(RT_OFF_STABLE_LANE_COUNTS, 0n, true);
+  emptyRhBuf.set(emptySuperRootBytes, RT_OFF_SLOT_RING);
+  emptyRhDv.setBigUint64(RT_OFF_SLOT_RING + 32, 96n, true);
+  emptyRhBuf.set(emptySuperRootBytes, RT_OFF_EPOCH_RING);
+  emptyRhDv.setBigUint64(RT_OFF_EPOCH_RING + 32, 96n, true);
+  const emptyRhB64 = Buffer.from(emptyRhBuf).toString('base64');
+  const fullRhB64 = Buffer.from(rhBuf).toString('base64');
+  const httpMod = await import('node:http');
+  const commitmentsSeen = [];
+  const mockRpc = httpMod.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => {
+      body += c;
+    });
+    req.on('end', () => {
+      const rpcReq = JSON.parse(body);
+      const commitment = rpcReq.params?.[1]?.commitment ?? 'finalized';
+      commitmentsSeen.push(commitment);
+      const b64 = commitment === 'confirmed' ? fullRhB64 : emptyRhB64;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: rpcReq.id ?? 1,
+          result: { value: [{ owner: AUDREN_PROGRAM_ID, data: [b64, 'base64'] }] },
+        }),
+      );
+    });
+  });
+  await new Promise((resolve) => mockRpc.listen(0, '127.0.0.1', resolve));
+  try {
+    const addr = mockRpc.address();
+    const freshPortfolio = await provePortfolioHoldings(prover, {
+      keys,
+      store,
+      rpcUrl: `http://127.0.0.1:${addr.port}`,
+      verifierDomain: 'portfolio.audren.xyz',
+      challenge: chal,
+      expiresAtUnix: 2_000_000_000n,
+      claims: [
+        { mint: WSOL_MINT, minThreshold: 20_000_000_000n },
+        { mint: usdcMint, minThreshold: 10_000_000_000n },
+      ],
+    });
+    assert.equal(freshPortfolio.proofs.length, 2);
+    assert.ok(
+      commitmentsSeen.includes('confirmed'),
+      'provePortfolioHoldings must fall back to confirmed GlobalRootHistory for freshly deposited notes',
+    );
+  } finally {
+    await new Promise((resolve) => mockRpc.close(resolve));
+  }
+
+  // P1-6: holdingsProof: null clears constructor default header on per-request call + getStats accepts options
+  let seenHeaders = null;
+  const hdrClient = new AudrenRelayClient('https://relay.audren.xyz', {
+    holdingsProof: portfolio.headers[0],
+    fetch: async (_url, init) => {
+      seenHeaders = new Headers(init?.headers);
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    },
+  });
+  await hdrClient.getStats();
+  assert.equal(seenHeaders.get('x-audren-holdings-proof'), portfolio.headers[0]);
+  await hdrClient.getStats({ holdingsProof: null });
+  assert.equal(seenHeaders.get('x-audren-holdings-proof'), null, 'holdingsProof: null must clear constructor default');
+});

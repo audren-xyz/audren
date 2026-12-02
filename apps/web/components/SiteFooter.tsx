@@ -38,11 +38,15 @@ export function SiteFooter({ current }: { current?: NavSection }) {
         <div className="footer-links-group">
           <h4>Product</h4>
           <Link href="/demo" aria-current={current === 'demo' ? 'page' : undefined}>
-            Wallet &amp; Sandbox App
+            Open App (Wallet &amp; Sandbox)
           </Link>
-          <Link href="/demo?mode=verify">Verify a Holdings Proof</Link>
-          <Link href="/how-it-works">How It Works</Link>
-          <Link href="/compare">Compare</Link>
+          <Link href="/demo?mode=verify">Verify holdings proof</Link>
+          <Link href="/how-it-works" aria-current={current === 'how-it-works' ? 'page' : undefined}>
+            How it works
+          </Link>
+          <Link href="/compare" aria-current={current === 'compare' ? 'page' : undefined}>
+            Compare
+          </Link>
           <Link href="/faq" aria-current={current === 'faq' ? 'page' : undefined}>
             FAQ
           </Link>
@@ -50,23 +54,25 @@ export function SiteFooter({ current }: { current?: NavSection }) {
 
         <div className="footer-links-group">
           <h4>Developers</h4>
-          <Link href="/developers">Start Building</Link>
+          <Link href="/developers" aria-current={current === 'developers' ? 'page' : undefined}>
+            Start building (SDKs)
+          </Link>
           <Link href="/gateways" aria-current={current === 'gateways' ? 'page' : undefined}>
             Operate a Gateway
           </Link>
           <Link href="/architecture" aria-current={current === 'architecture' ? 'page' : undefined}>
-            Protocol Specification
+            Protocol specification
           </Link>
           <a href={AUDREN.githubCore} target="_blank" rel="noreferrer">
-            Protocol Source <ArrowUpRight size={12} />
+            Protocol source <ArrowUpRight size={12} />
           </a>
           <a href={AUDREN.githubGateway} target="_blank" rel="noreferrer">
-            Gateway Reference <ArrowUpRight size={12} />
+            Gateway reference <ArrowUpRight size={12} />
           </a>
           <a href={AUDREN.githubExamples} target="_blank" rel="noreferrer">
-            SDK Examples <ArrowUpRight size={12} />
+            SDK examples <ArrowUpRight size={12} />
           </a>
-          <a href="/llms.txt">llms.txt (AI Agents)</a>
+          <a href="/llms.txt">llms.txt (AI agents)</a>
         </div>
 
         <div className="footer-links-group">
@@ -78,7 +84,7 @@ export function SiteFooter({ current }: { current?: NavSection }) {
             Program IDL <ArrowUpRight size={12} />
           </a>
           <a href={explorerAddress(AUDREN.programId, 'security')} target="_blank" rel="noreferrer">
-            Security Metadata <ArrowUpRight size={12} />
+            Security metadata <ArrowUpRight size={12} />
           </a>
           <a href={solscanAddress(AUDREN.pool0Pda, 'mainnet')} target="_blank" rel="noreferrer">
             Mainnet Pool #0 <ArrowUpRight size={12} />
@@ -89,9 +95,20 @@ export function SiteFooter({ current }: { current?: NavSection }) {
         </div>
 
         <div className="footer-links-group">
-          <h4>Legal</h4>
-          <Link href="/privacy">Privacy</Link>
-          <Link href="/terms">Terms</Link>
+          <h4>Trust &amp; Legal</h4>
+          <Link href="/privacy" aria-current={current === 'privacy' ? 'page' : undefined}>
+            Privacy
+          </Link>
+          <Link href="/terms" aria-current={current === 'terms' ? 'page' : undefined}>
+            Terms &amp; register
+          </Link>
+          <a href={`${AUDREN.githubCore}/blob/main/SECURITY.md`} target="_blank" rel="noreferrer">
+            Security policy <ArrowUpRight size={12} />
+          </a>
+          <a href={`${AUDREN.githubCore}/blob/main/ceremony/transcript.json`} target="_blank" rel="noreferrer">
+            Ceremony transcript <ArrowUpRight size={12} />
+          </a>
+          <a href="/.well-known/security.txt">security.txt</a>
         </div>
       </div>
 

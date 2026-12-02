@@ -57,7 +57,8 @@ export default function TermsPage() {
 
       <main>
         {/* HERO */}
-        <section className={`container ${styles.hero}`}>
+        <section className={styles.hero}>
+          <div className="container">
           <Link href="/" className={styles.backLink}>
             <ArrowLeft size={13} /> audren.xyz
           </Link>
@@ -68,10 +69,12 @@ export default function TermsPage() {
               and independent verification checklist for audren.xyz and the Audren Solana program.
             </p>
           </div>
+          </div>
         </section>
 
         {/* 3-PILLAR TERMS LEDGER */}
-        <section className={`container ${styles.section}`}>
+        <section className={styles.section}>
+          <div className="container">
           <div className={styles.ledger3}>
             <article className={styles.ledgerCell}>
               <span className={styles.cellIndex}>Scope</span>
@@ -124,6 +127,7 @@ export default function TermsPage() {
                 <li>Test full deposit-to-withdrawal flows on Solana Devnet or LiteSVM before Mainnet use.</li>
               </ul>
             </article>
+          </div>
           </div>
         </section>
 

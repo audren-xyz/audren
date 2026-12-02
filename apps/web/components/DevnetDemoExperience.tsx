@@ -291,6 +291,19 @@ export function DevnetDemoExperience() {
         setVerifyPreloadIsOffline(false)
       }
       setMode(next)
+      if (typeof window !== 'undefined') {
+        const nextUrl = new URL(window.location.href)
+        if (next === 'wallet') {
+          nextUrl.searchParams.delete('mode')
+          nextUrl.searchParams.delete('sample')
+        } else if (next === 'sandbox') {
+          nextUrl.searchParams.set('mode', 'sandbox')
+          nextUrl.searchParams.delete('sample')
+        } else {
+          nextUrl.searchParams.set('mode', 'verify')
+        }
+        window.history.replaceState(null, '', nextUrl.toString())
+      }
       if (next === 'sandbox' && !keys) {
         initSandboxKeys()
       }
@@ -1116,7 +1129,8 @@ export function DevnetDemoExperience() {
       </Suspense>
       <SiteHeader current="demo" />
 
-      <main className="container">
+      <main>
+        <div className="container">
         <div className="demo-topbar">
           <Link href="/" className="lv-inline-link">
             <ArrowLeft size={13} /> audren.xyz
@@ -1138,36 +1152,36 @@ export function DevnetDemoExperience() {
                 needed.
               </p>
             </div>
+          </div>
 
-            <div className="lv-cluster-switch" role="tablist" aria-label="App mode">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mode === 'wallet'}
-                className={`lv-cluster-btn ${mode === 'wallet' ? 'is-active' : ''}`}
-                onClick={() => selectMode('wallet')}
-              >
-                <Wallet size={14} /> Wallet (Mainnet / Devnet)
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mode === 'sandbox'}
-                className={`lv-cluster-btn ${mode === 'sandbox' ? 'is-active' : ''}`}
-                onClick={() => selectMode('sandbox')}
-              >
-                <Cpu size={14} /> Free Devnet sandbox
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mode === 'verify'}
-                className={`lv-cluster-btn ${mode === 'verify' ? 'is-active' : ''}`}
-                onClick={() => selectMode('verify')}
-              >
-                <ShieldCheck size={14} /> Verify &amp; try sample proofs
-              </button>
-            </div>
+          <div className="demo-mode-tabs" role="tablist" aria-label="App mode">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'wallet'}
+              className={`demo-mode-tab ${mode === 'wallet' ? 'is-active' : ''}`}
+              onClick={() => selectMode('wallet')}
+            >
+              <Wallet size={14} /> Wallet (Mainnet / Devnet)
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'sandbox'}
+              className={`demo-mode-tab ${mode === 'sandbox' ? 'is-active' : ''}`}
+              onClick={() => selectMode('sandbox')}
+            >
+              <Cpu size={14} /> Free Devnet sandbox
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'verify'}
+              className={`demo-mode-tab ${mode === 'verify' ? 'is-active' : ''}`}
+              onClick={() => selectMode('verify')}
+            >
+              <ShieldCheck size={14} /> Verify &amp; try sample proofs
+            </button>
           </div>
         </header>
 
@@ -1392,12 +1406,16 @@ export function DevnetDemoExperience() {
                           }
                           onClick={() => handleShieldSandboxNote(true)}
                         >
-                          {fundingDevnet || !devnetPoolLoaded ? (
+                          {fundingDevnet ? (
                             <Loader2 size={15} className="spin" />
                           ) : (
                             <ArrowUpRight size={15} />
                           )}
-                          Broadcast live Devnet Deposit
+                          {fundingDevnet
+                            ? 'Sending Devnet test SOL…'
+                            : !devnetPoolLoaded
+                              ? 'Checking Devnet pool…'
+                              : 'Broadcast live Devnet Deposit'}
                         </button>
                       )}
                       <button
@@ -1757,6 +1775,7 @@ export function DevnetDemoExperience() {
             </div>
           </div>
         )}
+        </div>
       </main>
 
       <SiteFooter current="demo" />

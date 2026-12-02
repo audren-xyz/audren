@@ -1202,6 +1202,10 @@ export function buildDepositInstruction(params: {
   assertU64(params.rootPageSeq, 'rootPageSeq');
   assertU64(params.memoPageSeq, 'memoPageSeq');
   assertU64(params.amount, 'amount');
+  if (params.amount === 0n) {
+    throw new RangeError('amount must be > 0');
+  }
+  toPubkeyBytes(params.depositor);
   const nativeSol = Boolean(params.nativeSol);
   const feeFromAmount = Boolean(params.feeFromAmount);
   if (feeFromAmount && !nativeSol) {
@@ -1209,6 +1213,7 @@ export function buildDepositInstruction(params: {
   }
 
   const programId = params.programId ?? AUDREN_PROGRAM_ID;
+  toPubkeyBytes(programId);
   const vaultAuth = deriveVaultAuthPdaSync(params.poolId, programId).address;
 
   let mint: string;
@@ -1235,11 +1240,15 @@ export function buildDepositInstruction(params: {
     mint = params.mint;
     sourceAccount = params.sourceAccount;
     tokenProgram = params.tokenProgram ?? CLASSIC_TOKEN_PROGRAM_ID;
+    toPubkeyBytes(mint);
+    toPubkeyBytes(sourceAccount);
+    toPubkeyBytes(tokenProgram);
   }
 
   const vaultAta =
     params.vaultAta ??
     deriveAssociatedTokenAddressSync(vaultAuth, mint, tokenProgram).address;
+  if (params.vaultAta) toPubkeyBytes(params.vaultAta);
 
   const nextSubSeq = params.rollover?.nextSubSeq ?? null;
   const nextMemoSeq = params.rollover?.nextMemoSeq ?? null;
@@ -1413,6 +1422,17 @@ export function buildTransactInstruction(params: {
   if (!Number.isInteger(params.outputMask) || params.outputMask < 0 || params.outputMask > 0b111) {
     throw new RangeError(`outputMask must be an integer in 0..=7, got ${params.outputMask}`);
   }
+  const expectedMemosLen =
+    ((params.outputMask & 1) + ((params.outputMask >> 1) & 1) + ((params.outputMask >> 2) & 1)) *
+    MEMO_ENTRY_WIRE_LEN;
+  if (params.memosBytes.byteLength !== expectedMemosLen) {
+    throw new RangeError(
+      `memosBytes length must equal popcount(outputMask) * ${MEMO_ENTRY_WIRE_LEN} (${expectedMemosLen}), got ${params.memosBytes.byteLength}`,
+    );
+  }
+  toPubkeyBytes(params.payer);
+  if (params.recipient) toPubkeyBytes(params.recipient);
+  if (params.relayerFeeRecipient) toPubkeyBytes(params.relayerFeeRecipient);
   if (params.assetMode !== ASSET_MODE_PRIVATE && params.assetMode !== ASSET_MODE_PUBLIC) {
     throw new RangeError(`Invalid assetMode ${params.assetMode} (expected 0=PRIVATE or 1=PUBLIC)`);
   }
@@ -1647,6 +1667,14 @@ export function buildExecViaEscrowInstruction(params: {
   const nativeSolOut = Boolean(params.nativeSolOut);
   const separateHookAccounts = Boolean(params.separateHookAccounts);
   assertU64(params.amountIn, 'amountIn');
+  if (params.amountIn === 0n) {
+    throw new RangeError('amountIn must be > 0');
+  }
+  toPubkeyBytes(params.payer);
+  toPubkeyBytes(params.routerProg);
+  toPubkeyBytes(params.inLeg.mint);
+  toPubkeyBytes(params.outLeg.mint);
+  if (params.relayerFeeRecipient) toPubkeyBytes(params.relayerFeeRecipient);
   assertU64(params.minAmountOut, 'minAmountOut');
   assertU64(params.relayerFeeAmount, 'relayerFeeAmount');
   assertU16(params.routerIxData.byteLength, 'routerIxData.byteLength');

@@ -92,25 +92,25 @@ export function DemoPrivacyLens({
       shortHint: 'Only your browser decrypts balances & memos',
       title: 'What you see (Vault Owner)',
       summary:
-        'Your spending key (spend_sk) and viewing key (view_sk) stay strictly in browser RAM. Your browser scans public pool pages locally and decrypts only the 72-byte memos addressed to you.',
+        'Your spending and viewing keys stay strictly in browser memory. Your device scans public pool pages locally and decrypts only the private notes addressed to you.',
       activeNode: 0,
       meters: [
         { label: 'Your wallet', badge: 'Local', state: 'open' as MeterState },
         { label: 'Token & amount', badge: 'Decrypted', state: 'open' as MeterState },
         { label: 'Spent note', badge: 'Known', state: 'open' as MeterState },
-        { label: 'Spend authority', badge: 'RAM only', state: 'sealed' as MeterState },
+        { label: 'Spend authority', badge: 'Device only', state: 'sealed' as MeterState },
       ],
       visibleTitle: 'Visible only on your device',
       visible: [
         ['Shielded balances', `${shieldedAssetCount} asset${shieldedAssetCount === 1 ? '' : 's'} · ${unspentNoteCount} note${unspentNoteCount === 1 ? '' : 's'}`],
         ['Reusable receive address', shortAud1],
-        ['Proving & note decryption', 'Local Web Worker (192 B Groth16)'],
+        ['Proving & note decryption', 'Local browser prover (~2s)'],
       ],
       hiddenTitle: 'Protected from every external party',
       hidden: [
-        ['Spending authority', 'Never leaves RAM'],
+        ['Spending authority', 'Never leaves your device'],
         ['Which note you spend', 'Zero-knowledge proof'],
-        ['IndexedDB cache at rest', 'nk-v2 AES-256-GCM'],
+        ['Local browser cache', 'Encrypted at rest'],
       ],
     },
     counterparty: {
@@ -181,9 +181,9 @@ export function DemoPrivacyLens({
           badge: useRelayer ? 'Absent (relayed)' : 'Fee payer (Direct)',
           state: (useRelayer ? 'sealed' : 'partial') as MeterState,
         },
-        { label: 'Private transfer', badge: '106 B cipher', state: 'sealed' as MeterState },
+        { label: 'Private transfer', badge: 'Encrypted', state: 'sealed' as MeterState },
         { label: 'Spent deposit link', badge: 'Unlinkable', state: 'sealed' as MeterState },
-        { label: 'Entry / exit / CPI', badge: 'Public leg', state: 'partial' as MeterState },
+        { label: 'Entry / exit / DeFi', badge: 'Public leg', state: 'partial' as MeterState },
       ],
       visibleTitle: 'Public on Solscan',
       visible: [
@@ -191,10 +191,10 @@ export function DemoPrivacyLens({
         [
           useRelayer ? 'Relayed private tx' : 'Direct Self-Pay private tx',
           useRelayer
-            ? '192 B proof · nullifiers · 106 B ciphertext'
-            : `${shortWallet} fee payer · 192 B proof · 106 B ciphertext`,
+            ? '192 B proof · spend marks · encrypted memos'
+            : `${shortWallet} fee payer · 192 B proof · encrypted memos`,
         ],
-        ['Public entry / exit / DeFi leg', 'Deposit, Withdraw, & Escrow CPI amounts'],
+        ['Public entry / exit / DeFi leg', 'Deposit, withdrawal & external DeFi amounts'],
       ],
       hiddenTitle: 'Redacted on Solscan',
       hidden: [
@@ -202,8 +202,8 @@ export function DemoPrivacyLens({
           useRelayer ? `Your ${displayWallet} on relayed spend` : 'Fee payer privacy',
           useRelayer ? shortWallet : 'Enable Gateway to hide fee payer',
         ],
-        ['Spent note & link to deposit', 'Unlinkable nullifier'],
-        ['Private transfer token & amount', 'Encrypted 106 B memo'],
+        ['Spent note & link to deposit', 'Hidden by ZK proof'],
+        ['Private transfer token & amount', 'Sealed encrypted memo'],
       ],
     },
   }[lens]

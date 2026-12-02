@@ -9,6 +9,11 @@
   min-width: 0;
 }
 
+.stickyOutput {
+  position: sticky;
+  top: 84px;
+}
+
 .panel {
   background: var(--surface);
   border-radius: var(--radius-card);
@@ -292,6 +297,9 @@
 @media (max-width: 960px) {
   .builderGrid {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .stickyOutput {
+    position: static;
   }
 }
 

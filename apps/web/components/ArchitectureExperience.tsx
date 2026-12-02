@@ -168,7 +168,8 @@ export function ArchitectureExperience() {
 
       <main>
         {/* HERO */}
-        <section className={`container ${styles.hero}`}>
+        <section className={styles.hero}>
+          <div className="container">
           <Link href="/" className={styles.backLink}>
             <ArrowLeft size={12} /> audren.xyz
           </Link>
@@ -227,10 +228,12 @@ export function ArchitectureExperience() {
               </span>
             </div>
           </div>
+          </div>
         </section>
 
         {/* INTERACTIVE MEMOPAGE SOA MEMORY MAP */}
-        <section className={`container ${styles.section}`}>
+        <section className={styles.section}>
+          <div className="container">
           <div className={styles.sectionIntro}>
             <div>
               <h2>Structure-of-Arrays MemoPage and CompactWalletStore</h2>
@@ -330,6 +333,7 @@ export function ArchitectureExperience() {
               </p>
             </article>
           </div>
+          </div>
         </section>
 
         {/* MEASURED COMPUTE UNITS BAR CHART */}
@@ -386,7 +390,8 @@ export function ArchitectureExperience() {
         </section>
 
         {/* 9 INSTRUCTIONS & FROZEN CIRCUIT SPEC */}
-        <section className={`container ${styles.section}`}>
+        <section className={styles.section}>
+          <div className="container">
           <div className={styles.sectionIntro}>
             <div>
               <h2>Nine instructions and the frozen JoinSplit4AryCircuit</h2>
@@ -443,6 +448,7 @@ export function ArchitectureExperience() {
                 ))}
               </tbody>
             </table>
+          </div>
           </div>
         </section>
 

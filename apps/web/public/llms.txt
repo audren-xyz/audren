@@ -20,7 +20,7 @@ For the complete single-fetch engineering & integration handbook (protocol selec
 
 ## 30-Second Quick Start (Zero API Keys Required for Core Shielding)
 
-- **TypeScript (Web / Node 22+):** `npm install --save-exact @audren-xyz/sdk@1.5.8` (`@audren-xyz/sdk` zero-WASM core + Mode 3 pure-JS verifier, `@audren-xyz/sdk/prover` WASM Groth16 prover, `@audren-xyz/sdk/idl` Codama/Anchor IDLs).
+- **TypeScript (Web / Node 22+):** `npm install --save-exact @audren-xyz/sdk@1.5.10` (`@audren-xyz/sdk` zero-WASM core + Mode 3 pure-JS single-asset & portfolio verifier, `@audren-xyz/sdk/prover` WASM Groth16 prover, `@audren-xyz/sdk/idl` Codama/Anchor IDLs).
 - **Rust / Swift (iOS/macOS) / Kotlin (Android/JVM):** Clone `audren-xyz/audren` + `audren-xyz/examples` (all 4 SDKs verified byte-for-byte against `spec/test-vectors.json`).
 - **Optional 1-Click Gateway Deploy (Cloudflare Workers):** `https://deploy.workers.cloudflare.com/?url=https://github.com/audren-xyz/gateway/tree/main/cloudflare` (or build a custom policy visually at `https://audren.xyz/gateways/`).
 

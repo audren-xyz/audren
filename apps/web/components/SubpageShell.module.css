@@ -175,7 +175,6 @@
   padding-top: 96px;
   padding-bottom: 96px;
   min-width: 0;
-  max-width: 100%;
 }
 
 .sectionAlt {
@@ -183,7 +182,6 @@
   padding-bottom: 96px;
   background: var(--surface-alt);
   min-width: 0;
-  max-width: 100%;
 }
 
 .sectionIntro {

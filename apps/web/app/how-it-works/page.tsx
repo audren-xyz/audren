@@ -81,16 +81,17 @@ export default function HowItWorksPage() {
       />
       <SiteHeader current="how-it-works" />
       <main>
-        <section className={`container ${styles.hero}`}>
+        <section className={styles.hero}>
+          <div className="container">
           <Link href="/" className={styles.backLink}>
             <ArrowLeft size={13} /> audren.xyz
           </Link>
           <div className={styles.heroSingle}>
             <h1>Public assets. Private ownership.</h1>
             <p className={styles.heroLead}>
-              The shared vault holds original Solana assets while your device holds the spending
-              key. Step through one reusable <code>aud1…</code> address, four real-world flows, and
-              the checks the Audren program runs before any spend settles.
+              The shared pool holds original Solana assets while your device holds the spending key.
+              Step through one reusable <code>aud1…</code> address, five real-world flows (including
+              live proofs of holdings), and the checks Solana enforces before any spend settles.
             </p>
           </div>
           <div className={styles.heroMetaStrip}>
@@ -103,7 +104,7 @@ export default function HowItWorksPage() {
             <div className={styles.heroMetaCell}>
               <span className={styles.heroMetaLabel}>Local proofs</span>
               <span className={styles.heroMetaValue}>
-                Built on your device in seconds; keys never leave
+                Built on your device in ~2s; keys never leave
               </span>
             </div>
             <div className={styles.heroMetaCell}>
@@ -116,6 +117,7 @@ export default function HowItWorksPage() {
                 Deposits, external DeFi legs, withdrawals &amp; fee payer
               </span>
             </div>
+          </div>
           </div>
         </section>
 

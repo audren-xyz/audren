@@ -17,7 +17,12 @@ import { StealthDemo } from '@/components/motion/StealthDemo'
 import { ViewTagScanner } from '@/components/motion/ViewTagScanner'
 import { useAutoStepper, useInView } from '@/components/motion/hooks'
 
-type FlowId = 'public-to-private' | 'private-to-private' | 'private-swap' | 'prove-or-exit'
+type FlowId =
+  | 'public-to-private'
+  | 'private-to-private'
+  | 'private-swap'
+  | 'prove-holdings'
+  | 'prove-or-exit'
 
 interface FlowStep {
   actor: string
@@ -53,50 +58,50 @@ const FLOWS: FlowDefinition[] = [
   {
     id: 'public-to-private',
     tabTitle: 'Public → Private',
-    tabSub: 'Anyone pays your aud1… in any token',
-    exampleHeadline: 'Alice pays your aud1… address 500 USDC, signing with her regular Phantom wallet',
+    tabSub: 'Shield SOL, USDC, or any token',
+    exampleHeadline: 'Alice shields 500 USDC into a private aud1… address from her regular Phantom wallet',
     exampleNote:
-      'Alice does not need an Audren account or a zero-knowledge proof: any wallet or client can build Tag 3 Deposit directly from the open on-chain IDL (or via our optional SDKs) and her wallet only signs it. (The Audren web app currently shields only into your own vault.) Works for native SOL, classic SPL tokens, and supported Token-2022 mints.',
+      'Deposits require zero proofs and no Audren account: just sign a normal Solana transaction with Phantom, Solflare, or Backpack. Works with native SOL, USDC, classic SPL tokens, and supported Token-2022 tokens.',
     txHref: solscanTx(AUDREN.mainnet.depositTx, 'mainnet'),
     txLabel: 'Inspect real Mainnet deposit',
     demoHref: '/demo',
-    demoLabel: 'Try Go Private live',
+    demoLabel: 'Shield in the Wallet App',
     steps: [
       {
-        actor: 'Alice’s public wallet',
+        actor: 'Public Solana wallet',
         title: 'Any Solana wallet, any token',
-        shortLabel: 'Alice picks 500 USDC and pastes your aud1…',
+        shortLabel: 'Pick 500 USDC and enter a private aud1… address',
         packetLabel: '500 USDC + aud1…',
         detail:
-          'Alice enters your reusable Bech32m aud1… private address and chooses 500 USDC, SOL, BONK, or a supported Token-2022 mint. No ZK proof is needed: she signs one Deposit (Tag 3) transaction and pays network fees plus a small per-note rent contribution (native SOL wraps atomically into WSOL via SyncNative).',
-        cryptoTag: 'Tag 3 Unified Deposit · 0 ZK proofs · 1 standard wallet signature',
+          'Choose SOL, USDC, or any supported Solana token and enter a reusable aud1… address. No zero-knowledge proof is needed to deposit: your wallet simply signs one standard Solana transaction and pays normal network fees plus small permanent storage rent.',
+        cryptoTag: '1 standard wallet signature · Zero ZK proof needed',
       },
       {
-        actor: 'One-time stealth box',
-        title: 'Fresh one-time stealth owner & encrypted memo',
-        shortLabel: 'One-time stealth key derived for this payment only',
+        actor: 'One-time stealth key',
+        title: 'Fresh private receiver & encrypted note',
+        shortLabel: 'Creates a one-time receiving key for this deposit only',
         packetLabel: 'Sealed note + encrypted memo',
         detail:
-          'Alice’s wallet uses your public viewing key to generate a brand-new, one-time stealth owner that nobody else can link to your aud1… address. It encrypts the token, amount, and optional payment ID into a compact memo that only your viewing key can unlock.',
-        cryptoTag: 'X25519 ECDH · 2-byte view_tag · ChaCha20-Poly1305 AEAD (72 B ct / 106 B SoA)',
+          'Using the recipient’s public viewing key, the deposit derives a brand-new, one-time stealth owner that nobody else can link back to the reusable aud1… address, and encrypts the token and amount into a tiny memo only the receiver can read.',
+        cryptoTag: 'Fresh one-time stealth address · End-to-end encrypted memo',
       },
       {
-        actor: 'Global 4-ary MASP Pool #0',
-        title: 'Tokens enter the unified vault; leaf appends to lane',
-        shortLabel: '500 USDC → Unified vault · cm → SubtreePage',
-        packetLabel: '4^20 Global Tree (4 of 16 lanes active)',
+        actor: 'Shared Solana pool',
+        title: 'Tokens enter the shared vault; ready immediately',
+        shortLabel: '500 USDC enters shared vault · pool updates inline',
+        packetLabel: 'Shared multi-asset pool',
         detail:
-          'Solana transfers 500 USDC into Audren’s canonical vault_auth ATA, computes cm = Poseidon5(DOMAIN_NOTE, stealth_owner, asset_id, net_received, blinding) on-chain, updates the active lane’s 4-ary Depth-18 frontier and inline GlobalRootHistory (AUD1RT01, 10,216 B) super-root (~54k–56k CU, 75k budget), and writes the 106 B SoA memo entry to MemoPage (10,240 B, 96 notes/page).',
-        cryptoTag: 'Unified Pool #0 · Inline GlobalRootHistory · 54k–56k CU (75k budget)',
+          'Solana moves the real tokens directly into the shared program vault (native SOL wraps automatically, with no Audren IOU token) and updates the pool’s live history right inside the same transaction so there is zero waiting period.',
+        cryptoTag: 'Real SOL & SPL tokens · Instant root update · Zero cranks',
       },
       {
         actor: 'Your private balance',
-        title: 'Discovered via ordinary RPC with instant spendability',
-        shortLabel: 'CompactWalletStore scans MemoPages and freezes siblings',
+        title: 'Found directly from Solana RPC with no indexer',
+        shortLabel: 'Your browser decrypts only notes addressed to you',
         packetLabel: '+500 USDC Private',
         detail:
-          'Your device scans MemoPage PDAs using ordinary Solana RPC getMultipleAccounts and checks each memo’s 2-byte view tag (one cheap key exchange per memo; about 65,535 of every 65,536 stranger memos are skipped without decryption). It verifies every decrypted note against SubtreePage to block forged memos, freezes 12 intra-subtree siblings on sealed pages, and discards raw pages. Because Deposit updates GlobalRootHistory inline on-chain, the note is spendable immediately upon confirmation (target ~150ms under Alpenglow, zero external root-update wait, zero cranks, zero crank fees).',
-        cryptoTag: 'Ordinary Solana RPC · Zero indexer · Instant on confirmation',
+          'Your device scans public pool pages directly from ordinary Solana RPC, skips stranger memos with a quick 2-byte tag check, and verifies every decrypted note against Solana so forged memos can never fake a balance. Your funds are spendable the moment the transaction confirms.',
+        cryptoTag: 'Ordinary Solana RPC · Zero indexer · Spendable immediately',
       },
     ],
     solscan: [
@@ -104,75 +109,75 @@ const FLOWS: FlowDefinition[] = [
         label: 'Sender (Alice)',
         visibility: 'visible',
         badge: 'Visible at entry',
-        value: '7mQ2…9xRa deposited 500 USDC into shared Pool #0',
+        value: '7mQ2…9xRa deposited 500 USDC into the shared Audren pool',
       },
       {
         label: 'Recipient (You)',
         visibility: 'hidden',
         badge: 'Not directly linked',
-        value: 'A fresh one-time owner key is published instead of your aud1… address. The deposit note itself (key, token, amount) is public; no on-chain field names your aud1… address, but matching amounts and timing can still link it',
+        value: 'A fresh one-time key is published instead of your aud1… address (note: deposit amount and timing are public)',
       },
       {
         label: 'Link to other payments',
         visibility: 'hidden',
         badge: 'Fresh key',
-        value: 'The one-time key does not directly identify the reusable recipient address',
+        value: 'Every payment uses a unique one-time key, never your reusable address',
       },
       {
         label: 'Later private transfers',
         visibility: 'hidden',
         badge: 'Hidden input',
-        value: 'The proof conceals its source note; timing and amount correlations can remain',
+        value: 'Future spends hide which deposit funded them; timing and matching amounts can still create clues',
       },
     ],
   },
   {
     id: 'private-to-private',
     tabTitle: 'Private → Private',
-    tabSub: 'Pay an aud1… with a separate fee payer',
-    exampleHeadline: 'You send 500 USDC from your Private Balance to Bob’s aud1… address',
+    tabSub: 'Send without showing your wallet',
+    exampleHeadline: 'You send 500 USDC privately to Bob’s aud1… address',
     exampleNote:
-      'This relayed private transfer hides which notes were spent, uses a fresh recipient key, and hides the token and amount from on-chain observers. The relay sees your IP and the token it quotes a fee for; the relay fee payer and transaction metadata are public.',
+      'When sent through an optional fee-paying Gateway, Solana observers cannot see which balance you spent, who sent it, who received it, which token moved, or how much. Gateways still see your IP and transaction timing (or you can self-pay directly).',
     txHref: solscanTx(AUDREN.mainnet.transferTx, 'mainnet'),
-    txLabel: 'Inspect a relayed Mainnet private send (0 user signers)',
+    txLabel: 'Inspect a Mainnet private send (0 user signers)',
     demoHref: '/demo',
     demoLabel: 'Try Private Send live',
     steps: [
       {
-        actor: 'Global 4^20 Merkle proof',
-        title: 'Prove ownership across the entire pool history',
-        shortLabel: 'BN254 Groth16 over 20-level 4-ary super_root',
-        packetLabel: '192 B Groth16 Proof',
+        actor: 'Proof built on your device',
+        title: 'Prove ownership without pointing to your deposit',
+        shortLabel: '192-byte proof built locally in ~2 seconds',
+        packetLabel: 'Local ZK Proof',
         detail:
-          'Your browser builds a 192-byte BN254 Groth16 proof (17,861 R1CS) locally in a dedicated WASM Web Worker against GlobalRootHistory (preferring the 89-entry stable epoch_ring covering 2,816–2,848 active slots / ~9.4–10.2 min at ~200–215 ms target slots or ~18.8–19.0 min at 400 ms slots under saturation, or the 128-entry recent slot_ring covering 64–128 active slots / ~13.8s–27.5s for instant spends, with zero idle wall-clock expiry): “I own 1 or 2 notes anywhere in the global 4^20 Multi-Asset Shielded Pool, and these are their correctly derived, key-separated nullifiers.” Solana then rejects the spend if either nullifier was already recorded.',
-        cryptoTag: 'Tag 5 Transact · 17,861 R1CS · Key-separated nk nullifiers',
+          'Your browser builds a tiny 192-byte zero-knowledge proof locally in ~2 seconds proving you own unspent funds somewhere in the shared pool without ever revealing which deposit they came from. Your spending key never leaves your device.',
+        cryptoTag: 'Local browser proving · ~2s · Keys stay on device',
       },
       {
-        actor: 'Hidden asset and amount',
-        title: 'Conservation and 64-bit range checks inside R1CS',
-        shortLabel: 'Poseidon5 note commitments and 64-bit bit-decomposition',
-        packetLabel: 'cm0, cm1, cm2 (Hidden)',
+        actor: 'Hidden token & amount',
+        title: 'Solana checks the math without seeing the numbers',
+        shortLabel: 'Proves inputs equal outputs with zero counterfeit coins',
+        packetLabel: 'Hidden Token & Amount',
         detail:
-          'The circuit enforces uniform hidden asset_id across all inputs and outputs, exact value conservation (Σin = Σout + public_out + relayer_fee), and 64-bit unsigned range checks on every output, hiding token mint and amounts completely on-chain.',
-        cryptoTag: 'Poseidon5(3, stealth, asset_id, amt, r) · 1 public_input_hash',
+          'The proof guarantees that the token type matches across inputs and outputs, no tokens are created out of thin air, and every output amount is non-negative, while keeping the token mint and exact amounts completely sealed.',
+        cryptoTag: 'Exact value conservation · Hidden token & amounts',
       },
       {
-        actor: 'Open Audren Gateway',
-        title: 'Gateway pays fees and rent while your wallet never signs',
-        shortLabel: '1 Solana v1 tx · Sponsored or private cm2 fee note',
-        packetLabel: 'Relayed Solana v1 Tx',
+        actor: 'Optional Audren Gateway',
+        title: 'Gateway pays network fees so your wallet never signs',
+        shortLabel: '1 Solana transaction · Zero user wallet signatures',
+        packetLabel: 'Relayed Solana Tx',
         detail:
-          'Your browser sends the finished proof to relay.audren.xyz (or any self-hosted Audren Gateway). Operators choose their own fee model: sponsored onboarding, off-chain API subscription, or a private cm2 fee note checked with a read-only viewing key (learning only the fee token and amount, never the transfer amount sent to Bob). Any Gateway sees your IP; you can also bypass Gateways via Direct Self-Pay or a funded one-time burner wallet (funded externally or via a one-time funding tx). Your public wallet never signs.',
-        cryptoTag: 'Solana Tx v1 (0x81) · ~205k CU (235k budget) · Zero user wallet signers',
+          'Send the finished proof through any open Audren Gateway (or self-pay with your own wallet or a burner wallet). Gateways cannot alter your recipient or amount, and can sponsor free transfers, accept subscriptions, or collect a small fee.',
+        cryptoTag: 'Optional Gateway · 0 user signers · Cannot alter outputs',
       },
       {
         actor: 'Bob’s private balance',
-        title: 'Opaque commitments and 106 B memos land on Solana',
-        shortLabel: 'Bob gets 500 USDC · You keep hidden change',
-        packetLabel: 'Bob +500 · Your Change',
+        title: 'Settles in one transaction on Solana',
+        shortLabel: 'Bob receives 500 USDC · You keep private change',
+        packetLabel: 'Bob +500 · Hidden Change',
         detail:
-          'Solana verifies the 192 B Groth16 proof via native alt_bn128 pairing syscalls, locks NullifierPDA(s) and appends 16 B prefixes to NullifierPage, updates GlobalRootHistory inline (spendable immediately upon confirmation, target ~150ms under Alpenglow), and writes the new commitments and 106 B SoA memos to your chosen append lane (auto-prepending idempotent OpenPage when needed).',
-        cryptoTag: 'alt_bn128 syscall verified · Inline root update · Auto-OpenPage',
+          'Solana verifies the proof in a single transaction, records permanent spend marks to block double-spending, updates the pool root inline, and delivers sealed encrypted balances to Bob and your change address.',
+        cryptoTag: 'Verified on Solana · Instant spendability · 1 transaction',
       },
     ],
     solscan: [
@@ -180,189 +185,265 @@ const FLOWS: FlowDefinition[] = [
         label: 'Sender wallet',
         visibility: 'hidden',
         badge: 'Absent when relayed',
-        value: 'When relayed, only the relayer signs and your wallet never appears; if you self-pay, your wallet is the fee payer',
+        value: 'When using a Gateway, only the Gateway pays gas and your wallet never appears on-chain',
       },
       {
         label: 'Recipient (Bob)',
         visibility: 'hidden',
         badge: 'Hidden',
-        value: 'One-time Poseidon stealth owner; Bob’s aud1… address and wallet never appear',
+        value: 'Delivered to a fresh one-time key; Bob’s aud1… address and public wallet never appear',
       },
       {
         label: 'Token and amount',
         visibility: 'hidden',
-        badge: 'Hidden in Poseidon5',
-        value: 'All asset IDs and amounts remain hidden inside opaque 32 B commitments',
+        badge: 'Encrypted',
+        value: 'Which token moved and how much stay sealed inside cryptographic commitments',
       },
       {
         label: 'Link to past deposits',
         visibility: 'hidden',
-        badge: 'Global 4^20 MASP',
-        value: 'Proof spans the entire historical pool; timing and outside metadata still matter',
+        badge: 'Shared pool',
+        value: 'Proof spans the whole pool history; timing and outside metadata still matter',
       },
     ],
   },
   {
     id: 'private-swap',
     tabTitle: 'Shielded DeFi',
-    tabSub: 'ExecViaEscrow: private-balance DeFi in 1 tx',
-    exampleHeadline: 'Swap, lend, or enter yield vaults from your Private Balance in 1 tx',
+    tabSub: 'Swap, lend & earn in 1 tx',
+    exampleHeadline: 'Swap tokens or supply to Kamino Lending straight from your private balance',
     exampleNote:
-      'Tag 6 ExecViaEscrow is a permissionless, protocol-neutral on-chain instruction that calls any compatible Native SOL, SPL, or Token-2022 Solana program (including same-mint flows, zero-output repayments/burns, lossless AUD1RFD1 partial-fill refunds on CLOBs, and direct native SOL legs). Swap routing is decoupled from Gateways via AudrenSwapRouter (/api/swap/* in the web app) across five DEX aggregators: Jupiter, DFlow, OKX, Titan, and Bedrock (plus custom adapters), with automatic best-price racing reaching Raydium, Orca, Meteora, CLOBs, LSTs such as JitoSOL, and JLP. Kamino Lending supply/redeem (USDC ⇄ cUSDC) and Kamino Yield Vault deposit/withdraw (Prime USDC shares) are also live and verified on Mainnet via Tag 6. Any wallet or raw client can build Tag 6 directly from the open on-chain IDL, or try swaps, Kamino Lending, and Kamino Yield Vaults live in the Web Vault (/demo/). The DeFi call, its mints, amounts, and resulting note remain public.',
+      'One atomic transaction routes your shielded funds through a shared temporary escrow into live Solana DeFi (Jupiter, DFlow, OKX, Titan, Bedrock swaps, Kamino Lending, Kamino Yield Vaults, JitoSOL, or JLP) and seals what comes back into a fresh private balance. The DeFi trade itself (protocol, tokens, amounts) is public, while your main wallet stays off the trade.',
     txHref: solscanTx(AUDREN.mainnet.swapTx, 'mainnet'),
-    txLabel: 'Inspect a relayed ExecViaEscrow swap (0 user signers)',
+    txLabel: 'Inspect a Mainnet private swap (0 user signers)',
     demoHref: '/demo',
     demoLabel: 'Try Shielded DeFi live',
     steps: [
       {
-        actor: 'Private note proof',
-        title: 'Spend 1–2 global pool notes with native relayer fee',
-        shortLabel: 'Prove input notes · Optional shielded change',
-        packetLabel: '192 B Groth16 Proof',
+        actor: 'Private proof',
+        title: 'Lock in your route, slippage floor & fee',
+        shortLabel: 'Your proof commits to the exact DeFi route & minimum output',
+        packetLabel: 'Route-Bound ZK Proof',
         detail:
-          'Your browser proves ownership of 1–2 global pool notes, binds router_program, every router account (pubkey + is_writable), min_amount_out, and relayer_fee inside ctx_hash, and optionally pays the relayer from the input or output leg (EXEC_FLAG_FEE_ON_OUTPUT).',
-        cryptoTag: 'Tag 6 ExecViaEscrow · ctx_hash-bound router_accounts · ~165k–238k CU base',
+          'Your browser proves you own the input funds and cryptographically locks in the exact DeFi program, accounts, minimum acceptable output, and any Gateway fee so nobody can redirect your trade or steal slippage.',
+        cryptoTag: 'Route-bound proof · Protected slippage floor',
       },
       {
-        actor: 'Shared escrow shard',
-        title: 'Program unlocks into isolated sharded PDA',
-        shortLabel: 'Unified vault ATA → Sharded audren_escrow (0..15)',
-        packetLabel: 'Token A → Escrow PDA',
+        actor: 'Shared temporary escrow',
+        title: 'Program moves funds into a neutral shared escrow',
+        shortLabel: 'Shared pool escrow signs the trade, never your wallet',
+        packetLabel: 'Token A → Shared Escrow',
         detail:
-          'Audren verifies the 192 B Groth16 proof, locks nullifiers, snapshots pre-CPI owners, delegates, and lamports in WatchedEscrowBuf, and moves exact amount_in into a randomly chosen shard among 16 sharded escrow PDAs. Only the escrow PDA signs the external CPI.',
-        cryptoTag: 'Sharded audren_escrow PDA (0..15) · WatchedEscrowBuf firewall',
+          'Solana verifies your proof, locks the spent note, and moves the exact trade amount into one of 16 shared temporary escrow accounts. Only the shared escrow interacts with the DeFi app; your main wallet never appears.',
+        cryptoTag: '16 shared escrow shards · Strict pre/post safety checks',
       },
       {
-        actor: 'Protocol-neutral DeFi CPI',
-        title: 'Execute one compatible Solana program call',
-        shortLabel: 'DEX swaps, CLOBs, stake pools, lending, or vaults via Tag 6 CPI',
-        packetLabel: 'DeFi Fill ≥ min_out',
+        actor: 'Live Solana DeFi',
+        title: 'Executes on unmodified Solana liquidity',
+        shortLabel: 'DEX swaps, Kamino Lending, yield vaults, or liquid staking',
+        packetLabel: 'Live Fill ≥ Minimum',
         detail:
-          'Inside the same Solana Transaction v1, Audren invokes the target Solana program via PDA CPI, leaving >1.11M CU for multi-hop aggregator routes, native SOL legs, or single-call DeFi programs. If net output falls below min_amount_out, the entire transaction reverts cleanly.',
-        cryptoTag: 'Native SOL / SPL / T22 CPI · min_amount_out enforced · zero-output optional',
+          'In the exact same transaction, the escrow executes the swap, lending supply, or vault deposit against real Mainnet liquidity. If the output falls below your minimum floor or the external app behaves unexpectedly, the entire transaction reverts safely.',
+        cryptoTag: 'Live Mainnet liquidity · All-or-nothing atomic safety',
       },
       {
-        actor: 'Auto-reshielded on-chain',
-        title: 'Exact output settles into a fresh note for you',
-        shortLabel: 'Measured net vault delta committed on-chain',
-        packetLabel: 'Private Token B Note',
+        actor: 'Reshielded automatically',
+        title: 'Net proceeds land straight back in a fresh private balance',
+        shortLabel: 'Exact received output sealed to your new one-time key',
+        packetLabel: 'Private Output Balance',
         detail:
-          'Audren measures the exact vault balance delta received, settles any EXEC_FLAG_FEE_ON_OUTPUT relayer fee, sweeps every remaining atom into the canonical vault ATA (or emits a lossless AUD1RFD1 shielded refund note when EXEC_FLAG_REFUND_LEFTOVER is enabled on partial fills), and writes the output note to your fresh one-time owner key with a 72 B AUD1DYN1 memo so your wallet can find it. That note’s token and amount are public; its link to your aud1… address and its later spend stay private.',
-        cryptoTag: 'Measured net delta · Token-2022 safe · 72 B AUD1DYN1 / AUD1RFD1 memos',
+          'Audren measures the exact net tokens received by the vault, handles any Gateway fee or partial-fill refund automatically, and seals the proceeds into a brand-new private note only your wallet can see and spend.',
+        cryptoTag: 'Exact measured output · Automatically reshielded',
       },
     ],
     solscan: [
       {
-        label: 'Target DeFi call and amounts',
+        label: 'DeFi app, tokens & amounts',
         visibility: 'visible',
         badge: 'Public',
-        value: 'External program, input and output mints, amount_in, and actual_out are visible',
+        value: 'The external DeFi program, token pair, input amount, and received output are visible on Solana',
       },
       {
-        label: 'Your public wallet',
+        label: 'Your main wallet',
         visibility: 'hidden',
         badge: 'Absent',
-        value: 'Gateway paid transaction fees, priority fees, and rent and was reimbursed from input or output via EXEC_FLAG_FEE_ON_OUTPUT; shared escrow PDA signed the DeFi CPI',
+        value: 'The Gateway pays gas and the shared escrow executes the trade; your main wallet never signs',
       },
       {
-        label: 'Public unshield step',
+        label: 'Extra unshield step',
         visibility: 'hidden',
         badge: 'None, 1 tx',
-        value: 'Escrow executes the DeFi call and sweeps Token B directly into a fresh pool note',
+        value: 'Spend, DeFi execution, and reshielding all settle atomically in one transaction',
       },
       {
-        label: 'Output amount integrity',
+        label: 'Output safety',
         visibility: 'verified',
-        badge: 'On-chain exact',
-        value: 'Program measures exact net vault delta and enforces min_amount_out',
+        badge: 'Enforced on-chain',
+        value: 'Solana verifies exact net output ≥ your minimum floor or reverts cleanly',
       },
       {
-        label: 'New token or yield receipt',
+        label: 'Who owns the new balance',
         visibility: 'hidden',
         badge: 'Owner private',
-        value: 'Lands in Pool #0 as an identifiable note under a fresh one-time key; who owns it and when it is spent stay private',
+        value: 'Output lands under a fresh one-time key; who owns it and how it is spent later stay private',
+      },
+    ],
+  },
+  {
+    id: 'prove-holdings',
+    tabTitle: 'Prove Holdings',
+    tabSub: 'Prove ≥ X or asset (no wallet)',
+    exampleHeadline: 'Prove you hold ≥ 20 SOL (or own a token) without showing your wallet or exact balance',
+    exampleNote:
+      'Zero-knowledge proofs of holdings run 100% off-chain with zero Solana transaction fees, zero wallet connect, and zero risk to your funds. Great for VIP tiers, OTC counterparties, DAOs, holder gates, or fee-free VIP Gateways. Try verifying real sample proofs right now with no wallet needed.',
+    txHref: '/demo?mode=verify&sample=vip-sol',
+    txLabel: 'Try verifying a ≥ 20 SOL sample proof',
+    demoHref: '/demo?mode=verify',
+    demoLabel: 'Open Proof Verifier (no wallet)',
+    steps: [
+      {
+        actor: 'Pick your claim',
+        title: 'Choose a minimum threshold or hidden asset',
+        shortLabel: 'e.g. ≥ 20 SOL, ≥ 10,000 USDC, or “owns token” (amount hidden)',
+        packetLabel: 'Threshold or Asset Claim',
+        detail:
+          'Pick the minimum amount you want to prove (like ≥ 20 SOL), prove you simply own a token without revealing whether you hold $5 or $500,000, or combine multiple tokens into a portfolio bundle. Bind the proof to the verifier’s domain and expiry window.',
+        cryptoTag: 'Domain-bound · Expiry window · Single token or portfolio',
+      },
+      {
+        actor: 'Prove locally (~2s)',
+        title: 'Generate a free proof on your device',
+        shortLabel: 'Zero Solana gas · Your funds never move',
+        packetLabel: 'Portable Proof / Header',
+        detail:
+          'Your browser builds an unforgeable zero-knowledge proof locally in ~2 seconds using the exact same audited cryptographic circuit, domain-separated off-chain so nobody can ever replay it as an on-chain spend. Your funds stay untouched in your vault.',
+        cryptoTag: 'Free off-chain proof · Unspendable on Solana · Zero gas',
+      },
+      {
+        actor: 'Live verification (~30ms)',
+        title: 'Anyone verifies live against Solana',
+        shortLabel: 'Pure JS math check + 1 Solana RPC call (no WASM)',
+        packetLabel: 'Live Unspent Verified',
+        detail:
+          'Any website, OTC desk, Discord bot, or Audren Gateway checks the proof in ~30 ms in pure JavaScript plus a single Solana RPC batch confirming the pool root is genuine and the backing funds have not already been spent.',
+        cryptoTag: '~30 ms pure JS verify · 1 Solana RPC check · Zero WASM',
+      },
+      {
+        actor: 'Exact balance stays secret',
+        title: 'Zero wallet doxxing & zero screenshots',
+        shortLabel: 'Hides exact balance, wallet address & deposit history',
+        packetLabel: 'Verified · Balance Hidden',
+        detail:
+          'The verifier knows for certain you currently control at least your claimed amount on Solana right now, without ever seeing your real balance, public wallet, or other holdings. (Tip: make a quick private transfer to yourself afterward if you don’t want the verifier noticing when you spend that note later.)',
+        cryptoTag: 'Exact amount hidden · Optional self-transfer rotation',
+      },
+    ],
+    solscan: [
+      {
+        label: 'On-chain transaction',
+        visibility: 'hidden',
+        badge: 'None (off-chain)',
+        value: 'Zero Solana transaction is broadcast and zero gas or rent is paid',
+      },
+      {
+        label: 'Exact balance & wallet',
+        visibility: 'hidden',
+        badge: 'Hidden from verifier',
+        value: 'Verifier sees only your chosen threshold (e.g. ≥ 20 SOL), never your real 42.8 SOL balance or public wallet',
+      },
+      {
+        label: 'Proven claim & freshness',
+        visibility: 'verified',
+        badge: 'Live on Solana',
+        value: 'Verifier confirms the proof is bound to their site, unexpired, and backed by live unspent pool notes',
+      },
+      {
+        label: 'Spend mark caveat',
+        visibility: 'visible',
+        badge: 'Shared with verifier',
+        value: 'Checking live unspentness shares the note spend mark with the verifier; self-transfer afterward to isolate future spends',
       },
     ],
   },
   {
     id: 'prove-or-exit',
-    tabTitle: 'Receipt / Exit & Sessions',
-    tabSub: 'Selective disclosure, unwrap WSOL, or DeFi sessions',
-    exampleHeadline: 'Prove one payment, self-pay an exit, or fund a 0-SOL DeFi session wallet',
+    tabTitle: 'Exit, Receipts & Sessions',
+    tabSub: 'Withdraw, audit receipts, or 0-SOL sessions',
+    exampleHeadline: 'Withdraw to any wallet (even 0-SOL), export a receipt, or fund a fresh DeFi session',
     exampleNote:
-      'Export a Mode 1 SelectiveDisclosureProof (1 Poseidon5 check), a read-only Mode 2 FullViewingKey, or a Mode 3 live ZK proof of holdings (>= X or hidden asset, verified in pure JS with zero WASM), exit with self-paying native fees and atomic WSOL → SOL unwrap, or fund a deterministic session wallet (B_0, B_1…) for stateful borrow or perp protocols and sweep every remaining lamport back with zero dust.',
+      'Exit straight to native SOL or any SPL token (paying fees out of the payout so brand-new 0-SOL wallets work in 1 step), export a single-payment receipt or read-only viewing key for accounting, or spin up disposable session wallets for borrowing and perps.',
     txHref: solscanTx(AUDREN.mainnet.withdrawTx, 'mainnet'),
-    txLabel: 'Inspect a relayed self-paying Mainnet withdrawal',
+    txLabel: 'Inspect a Mainnet self-paying withdrawal',
     demoHref: '/demo?mode=sandbox',
-    demoLabel: 'Test Receipts & Exit Flows',
+    demoLabel: 'Test Receipts & Exits Free',
     steps: [
       {
-        actor: 'Locked note on Solana',
-        title: 'Poseidon5 commitment on SubtreePage',
-        shortLabel: 'SubtreePage records cm = Poseidon5(3, stealth, asset, amt, r)',
-        packetLabel: 'On-Chain Leaf cm',
+        actor: 'Single-payment receipts',
+        title: 'Prove one specific transfer for accounting',
+        shortLabel: 'Open 1 chosen payment while the rest of your vault stays hidden',
+        packetLabel: 'Mode 1 Receipt',
         detail:
-          'Every Deposit, private Transact, and ExecViaEscrow settlement writes a canonical 32-byte Poseidon5 commitment into a fixed 8,256 B SubtreePage PDA. Confirmed leaf commitments are append-only; note the deployment remains upgradeable during pre-audit.',
-        cryptoTag: 'Poseidon5(DOMAIN_NOTE, stealth_owner, asset_id, amount, blinding)',
+          'Need to prove to a merchant, employer, or accountant that a specific payment happened? Export a cryptographic receipt for that one transfer and match it directly against Solana while keeping every other balance and payment invisible.',
+        cryptoTag: 'Mode 1 Receipt · Zero keys shared · Rest of vault hidden',
       },
       {
-        actor: 'Mode 1 receipt, Mode 2 FVK, and Mode 3 holdings proof',
-        title: 'Prove 1 note, read-only viewing access, or live >= X holdings',
-        shortLabel: 'Mode 1 = 1 Poseidon hash · Mode 2 = FVK · Mode 3 = >= X Groth16',
-        packetLabel: 'Receipt / FVK / Mode 3 JSON',
+        actor: 'Read-only viewing key',
+        title: 'Full audit trail with zero spending power',
+        shortLabel: 'Share watch-only history with an accountant or compliance team',
+        packetLabel: 'Mode 2 Viewing Key',
         detail:
-          'Mode 1 SelectiveDisclosureProof opens one chosen note against SubtreePage with one Poseidon5 hash. Mode 2 FullViewingKey (spend_pk, nk, view_sk, view_pk) tracks incoming notes and spends with zero spend authority. Mode 3 ThresholdBalanceProof (audren-balance-proof/v1) reuses the frozen Groth16 circuit off-chain (unspendable on Solana) to prove hidden-asset ownership (>= 1) or >= X holdings live against GlobalRootHistory and unspent 0-byte NullifierPDAs without revealing exact balance or deposit history (live unspentness shares backing note nullifiers with the verifier; rotate via a private self-transfer to isolate future spends).',
-        cryptoTag: 'Zero spend_sk shared · Mode 1 receipt · Mode 2 FVK · Mode 3 >= X ZK proof',
+          'When an institution or tax tool needs complete visibility across incoming and outgoing notes, export a strictly read-only viewing key. It reveals history without ever exposing the spending key that moves funds.',
+        cryptoTag: 'Mode 2 FullViewingKey · Strictly read-only',
       },
       {
-        actor: 'Self-paying exit and unwrap',
-        title: 'Native relayer fee plus atomic WSOL → Native SOL',
-        shortLabel: 'Tag 5 Transact · WITHDRAW_FLAG_UNWRAP_WSOL · Full exits pass pause',
+        actor: 'Self-paying withdrawal',
+        title: 'Withdraw native SOL to any wallet (even 0 SOL)',
+        shortLabel: 'Fees deducted from payout · Full exits bypass pool pause',
         packetLabel: 'Direct Native SOL',
         detail:
-          'Withdraw SOL or any SPL token to any wallet or deterministic DeFi Session keypair B_i with zero prior SOL for fees: pay relayer_fee natively from the withdrawn note and unwrap WSOL straight into Native SOL in one instruction via an ephemeral audren_unwrap PDA (full exit bypasses SetPaused).',
-        cryptoTag: 'Tag 5 Transact · WITHDRAW_FLAG_UNWRAP_WSOL · ~116k–121k CU full exit / ~145k–217k CU withdraw',
+          'Withdraw straight to any Solana address, exchange, or brand-new 0-SOL wallet: native SOL unwraps automatically, Gateway fees come right out of the withdrawal, and full 100% withdrawals always remain open even if deposits are paused.',
+        cryptoTag: 'Atomic WSOL → SOL unwrap · Pause-immune full exits',
       },
       {
-        actor: 'Zero-dust session sweep',
-        title: 'Return every lamport back to the pool',
-        shortLabel: 'Tag 3 Deposit(NATIVE_SOL | FEE_FROM_AMOUNT) → 0 lamports',
-        packetLabel: '0-Dust Reshield',
+        actor: 'Fresh DeFi sessions',
+        title: 'Fund a disposable wallet for perps/borrowing & sweep back',
+        shortLabel: 'Use stateful DeFi normally, then sweep every lamport back cleanly',
+        packetLabel: '0-Dust Session Sweep',
         detail:
-          'After closing a stateful borrow or perp position on a session wallet B_i, sweep 100% of remaining SOL back into the pool with unified Deposit (DEPOSIT_FLAG_NATIVE_SOL | DEPOSIT_FLAG_FEE_FROM_AMOUNT): the protocol deducts the deterministic LaneRentVault rent from the deposit itself, leaving 0 lamports behind once B_i has closed its token accounts. B_i’s funding exit, its DeFi positions, and this sweep are public and linked to each other through B_i.',
-        cryptoTag: 'Tag 3 Deposit · NATIVE_SOL + FEE_FROM_AMOUNT · 0-lamport sweep',
+          'For lending borrows or perp margin accounts that need a persistent public signer, fund a fresh deterministic session wallet directly from your private balance, trade normally, and sweep 100% of remaining SOL back into the pool with zero dust left behind.',
+        cryptoTag: 'Deterministic session wallets · Zero-dust reshield sweep',
       },
     ],
     solscan: [
       {
-        label: 'Exit recipient, token, and amount',
+        label: 'Exit recipient, token & amount',
         visibility: 'visible',
         badge: 'Public at exit',
-        value: 'The receiving wallet, token, withdrawn amount, and relayer fee are visible; which pool note paid for it is not',
+        value: 'The destination wallet, token, and payout amount are public; which earlier deposit funded it is hidden',
       },
       {
         label: 'Rest of your balance',
         visibility: 'hidden',
         badge: 'Hidden',
-        value: 'A receipt opens only the one payment you choose; your other notes stay private',
+        value: 'A single-payment receipt opens only the one payment you choose; your other notes stay private',
       },
       {
-        label: 'Self-paying exit and unwrap',
+        label: '0-SOL wallet bootstrap',
         visibility: 'verified',
-        badge: '1 tx, 0-SOL bootstrap',
-        value: 'A relay can take its fee in SOL from the withdrawal; WSOL unwraps atomically to Native SOL',
+        badge: '1 tx, self-paying',
+        value: 'A Gateway can take its fee from the withdrawal while delivering native SOL to an empty wallet',
       },
       {
-        label: 'Stateful DeFi session positions',
+        label: 'Session wallet positions',
         visibility: 'visible',
-        badge: 'Public on DeFi protocol',
-        value: 'Collateral, borrow, and perp positions opened by session wallet Bᵢ remain public on-chain',
+        badge: 'Public on DeFi app',
+        value: 'Borrow, collateral, and perp positions opened by a session wallet are public on that protocol',
       },
       {
-        label: 'Exit to any fresh wallet',
+        label: 'Permissionless exit',
         visibility: 'verified',
-        badge: 'Permissionless',
-        value: 'Full-note Withdraw (including unwrap_wsol) bypasses pool pause, with or without relay',
+        badge: 'Always open',
+        value: 'Full withdrawals (including native SOL unwrap) stay executable even if deposits are paused',
       },
     ],
   },
@@ -379,51 +460,51 @@ interface SoundnessItem {
 const SOUNDNESS_PILLARS: SoundnessItem[] = [
   {
     tag: 'Double-spend',
-    question: 'Can anyone spend the same private note twice?',
-    verdict: 'Rejected by Nullifier PDAs',
+    question: 'Can anyone spend the same private balance twice?',
+    verdict: 'Blocked permanently on Solana',
     answer:
-      'Every note derives one deterministic nullifier Poseidon4(4, nk, cm, global_leaf_index). The first spend initializes a permanent 0-byte Solana NullifierPDA and appends a 16-byte prefix to NullifierPage for zero-indexer wallet sync. A replay finds the PDA already exists, so the program rejects it (NullifierAlreadyUsed · 6012) and the whole transaction reverts.',
-    primitive: 'Key-separated nk = Poseidon2(10, spend_sk) · NullifierPDA + NullifierPage',
+      'Each private note produces one unique spend mark (nullifier) derived from your secret key. The first time you spend it, Solana creates a permanent on-chain record for that mark. Any replay attempt sees the record already exists and rejects the transaction immediately.',
+    primitive: 'Unique per-note spend marks · Verified on-chain by Solana',
   },
   {
     tag: 'Conservation',
-    question: 'Can anyone counterfeit tokens or use negative amounts?',
-    verdict: 'Enforced in frozen R1CS',
+    question: 'Can anyone mint fake tokens or spend negative amounts?',
+    verdict: 'Enforced by zero-knowledge math',
     answer:
-      'The single minimal BN254 Groth16 circuit (17,861 constraints) enforces uniform asset_id across all inputs and outputs, exact value conservation, and 64-bit unsigned bit-decomposition range checks on every output commitment and public leg.',
-    primitive: '17,861 R1CS · 64-bit range gadgets · alt_bn128 pairing syscall',
+      'Every spend must satisfy one minimal zero-knowledge circuit guaranteeing that total inputs exactly equal total outputs plus any public withdrawal or fee, the token type matches throughout, and no amount can ever wrap around below zero.',
+    primitive: '17,861-constraint BN254 Groth16 · Native Solana verification',
   },
   {
-    tag: 'Setup and ceremony',
-    question: 'What is the Groth16 trusted-setup provenance?',
-    verdict: 'Hermez PPoT (54 + beacon) · BGM17 · Pre-audit',
+    tag: 'Setup & audit',
+    question: 'What is the cryptographic setup and audit status?',
+    verdict: 'Open source · Pre-audit release',
     answer:
-      'Audren freezes one minimal 17,861-constraint JoinSplit4AryCircuit capable of scaling 4→8→16 lanes without re-running a ceremony for new lanes. Phase 1 uses the Hermez Perpetual Powers of Tau file powersOfTau28_hez_final_15.ptau (54 public contributions plus a beacon). Phase 2 currently has 2 verifiable BGM17 contributions generated by the Audren release environment, sealed with a public drand Quicknet and Solana Mainnet beacon (ceremony/transcript.json). Soundness assumes at least one Phase-2 contributor destroyed their secret, and today both are Audren. Independent contributions are open (adopted only through a program upgrade); no external audit has been published, and the upgrade authority stays mutable during pre-audit releases.',
-    primitive: 'BN254 Groth16 (vk_id = 0) · 192 B proof · 3.93 MB compressed PK',
+      'Audren uses one frozen Groth16 circuit built on the Hermez Perpetual Powers of Tau (54 public contributions plus a beacon) and Audren’s two-contribution Phase-2 setup. Until independent Phase-2 contributors join and an external audit is completed, soundness depends on Audren having destroyed its setup secrets and the program upgrade authority remains mutable. Full transcripts and verification tools are public on GitHub.',
+    primitive: 'Hermez PPoT + BGM17 Phase 2 · Reproducible OtterSec build',
   },
   {
-    tag: 'Stealth keys',
-    question: 'Can anyone link two payments sent to my aud1… address?',
-    verdict: 'Fresh Poseidon stealth owners',
+    tag: 'Stealth privacy',
+    question: 'Can anyone look up my balance from my aud1… address?',
+    verdict: 'Fresh one-time stealth keys',
     answer:
-      'Audren instructions never write your reusable 114-character Bech32m aud1… address on-chain. Each sender derives a unique X25519 shared secret (rejecting low-order points), computes stealth_owner = Poseidon3(2, spend_pk, tweak), and encrypts a versioned 72 B ChaCha20-Poly1305 AEAD memo (106 B SoA wire entry). Timing, public amounts, and external metadata can still correlate payments.',
-    primitive: 'X25519 ECDH · Poseidon3 stealth · 2-byte view tag · 72 B AEAD (106 B SoA)',
+      'Your reusable aud1… address is never written on Solana. Every incoming payment derives a brand-new one-time stealth key and an encrypted memo that only your device can detect. Note that public deposit/withdrawal amounts and timing can still create clues.',
+    primitive: 'One-time stealth keys · End-to-end encrypted memos',
   },
   {
-    tag: 'Custody',
-    question: 'Can Audren, a relayer, or a viewing-key holder steal or freeze funds?',
-    verdict: 'Full-note exit bypasses pause',
+    tag: 'Self-custody',
+    question: 'Can Audren, a Gateway, or a viewing-key holder take my funds?',
+    verdict: 'Keys stay on device · Full exits open',
     answer:
-      'Pool authority cannot spend shielded notes. Full withdrawals (output_mask == 0, including atomic WSOL unwrap, with read-only GlobalRootHistory) bypass SetPaused. Relayers cannot alter ctx_hash-bound outputs or router accounts. FullViewingKey (spend_pk, nk, view_sk, view_pk) is strictly read-only. GlobalRootHistory updates inline with zero idle wall-clock expiry and immutable root_epoch_interval, so no authority can delay or block full exits; token issuer controls and the mutable upgrade authority (one operator key today) remain separate risks.',
-    primitive: 'ctx_hash-bound outputs · Full exits pass pause · Inline GlobalRootHistory',
+      'Your spending key never leaves your device. Gateways can only submit the exact transaction you proved (never alter recipients, amounts, or DeFi slippage), viewing keys are strictly read-only, and full 100% withdrawals always remain open even if deposits are paused. Separate risks: token issuers keep normal mint controls (such as USDC freeze authority), and the program upgrade authority is currently mutable during pre-audit.',
+    primitive: 'Zero-custody Gateways · Pause-immune full withdrawals',
   },
   {
-    tag: 'Atomic escrow',
-    question: 'Can a shielded DeFi CPI hijack escrow accounts or steal slippage?',
-    verdict: 'Escrow firewall · Exact delta',
+    tag: 'DeFi safety',
+    question: 'Can an external DeFi app hijack the escrow or drain slippage?',
+    verdict: 'Atomic escrow firewall',
     answer:
-      'During ExecViaEscrow (Tag 6), Audren binds router_program, every router account (pubkey + is_writable), min_amount_out, and relayer_fee inside ctx_hash, snapshots pre/post owner, delegate, close_authority, and lamports on escrow and token accounts, supports EXEC_FLAG_FEE_ON_OUTPUT, and commits the exact measured vault delta on-chain.',
-    primitive: 'ExecViaEscrow (Tag 6) · WatchedEscrowBuf firewall · ~165k–238k CU base',
+      'Before calling any external Solana DeFi app, Audren snapshots every escrow account’s owner, permissions, and SOL balance, verifies nothing was tampered with afterward, enforces your minimum output floor, and measures the exact tokens that actually landed in the vault or reverts the entire transaction.',
+    primitive: 'Route-bound proof · Exact net output · All-or-nothing revert',
   },
 ]
 
@@ -617,16 +698,18 @@ export function HowAudrenWorksVisual() {
             className="flow-theater"
             aria-label="Animated step-by-step walkthrough of Audren privacy flows"
           >
-            {/* 4 Flow Tabs */}
+            {/* 5 Flow Tabs */}
             <div className="flow-tabs" role="tablist" aria-label="Choose a payment or swap flow">
               {FLOWS.map((item) => {
                 const isActive = item.id === flow.id
                 return (
                   <button
                     key={item.id}
+                    id={`flow-tab-${item.id}`}
                     type="button"
                     role="tab"
                     aria-selected={isActive}
+                    aria-controls="flow-theater-panel"
                     className={`flow-tab-btn ${isActive ? 'is-active' : ''}`}
                     onClick={() => selectFlow(item.id)}
                   >
@@ -637,6 +720,7 @@ export function HowAudrenWorksVisual() {
               })}
             </div>
 
+            <div id="flow-theater-panel" role="tabpanel" aria-labelledby={`flow-tab-${flow.id}`}>
             {/* Scenario Header + Playback Controls */}
             <div className="flow-bar">
               <div className="flow-bar-copy">
@@ -776,8 +860,14 @@ export function HowAudrenWorksVisual() {
 
               <div className="flow-solscan-pane">
                 <div className="flow-pane-head" style={{ letterSpacing: 0 }}>
-                  <span style={{ fontWeight: 500 }}>What an observer sees on Solscan</span>
-                  <span>Public ledger view</span>
+                  <span style={{ fontWeight: 500 }}>
+                    {flow.id === 'prove-holdings'
+                      ? 'What the verifier & Solana see'
+                      : 'What an observer sees on Solscan'}
+                  </span>
+                  <span>
+                    {flow.id === 'prove-holdings' ? 'Off-chain proof + 1 RPC check' : 'Public ledger view'}
+                  </span>
                 </div>
 
                 <div key={flow.id} className="flow-solscan-rows">
@@ -807,12 +897,19 @@ export function HowAudrenWorksVisual() {
 
             {/* Theater Footer */}
             <div className="flow-theater-footer">
-              <a href={flow.txHref} target="_blank" rel="noreferrer" className="slip-link">
-                {flow.txLabel} <ArrowUpRight size={13} />
-              </a>
+              {flow.txHref.startsWith('http') ? (
+                <a href={flow.txHref} target="_blank" rel="noreferrer" className="slip-link">
+                  {flow.txLabel} <ArrowUpRight size={13} />
+                </a>
+              ) : (
+                <Link href={flow.txHref} className="slip-link">
+                  {flow.txLabel} <ArrowRight size={13} />
+                </Link>
+              )}
               <Link href={flow.demoHref} className="slip-link is-strong" style={{ fontWeight: 500 }}>
                 {flow.demoLabel} <ArrowRight size={12} />
               </Link>
+            </div>
             </div>
           </div>
 

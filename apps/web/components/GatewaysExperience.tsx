@@ -683,17 +683,19 @@ export const CUSTOM_HOOKS = [
 
       <main>
         {/* HERO */}
-        <section className={`container ${shell.hero}`}>
+        <section className={shell.hero}>
+          <div className="container">
           <Link href="/" className={shell.backLink}>
             <ArrowLeft size={13} /> audren.xyz
           </Link>
           <div className={shell.heroSingle}>
             <h1>Run an Audren Gateway on your own rules, or transact with none.</h1>
             <p className={shell.heroLead}>
-              On Solana, every transaction needs a fee payer to fund base transaction fees,
-              priority fees, and account rent. An Audren Gateway acts strictly as that third-party
-              fee payer and transaction signer while your spending keys stay on your device.
-              Gateways are 100% optional, non-custodial, and open for any operator to deploy.
+              On Solana, every transaction needs a fee payer for network fees and account rent. An
+              Audren Gateway pays those fees on your behalf so your main public wallet stays off the
+              transaction while your spending keys never leave your device. Gateways are 100%
+              optional, non-custodial, and can even sponsor free transactions for VIP holders who
+              attach a zero-knowledge proof of holdings.
             </p>
           </div>
 
@@ -707,8 +709,8 @@ export const CUSTOM_HOOKS = [
               <span>3 core + 1 optional quote</span>
             </div>
             <div className={shell.heroMetaCell}>
-              <span>Background cranks</span>
-              <span>Zero (inline GlobalRootHistory)</span>
+              <span>VIP &amp; fee models</span>
+              <span>Free · On-chain · Subscriptions · Mode 3 VIP</span>
             </div>
             <div className={shell.heroMetaCell}>
               <span>Reference repository</span>
@@ -717,17 +719,19 @@ export const CUSTOM_HOOKS = [
               </a>
             </div>
           </div>
+          </div>
         </section>
 
         {/* SECTION 1: THREE PERMISSIONLESS SUBMISSION MODES */}
-        <section className={`container ${shell.section}`} id="modes">
+        <section className={shell.section} id="modes">
+          <div className="container">
           <div className={shell.sectionIntro}>
             <div>
               <h2>Three permissionless ways to submit. Zero gateway lock-in.</h2>
             </div>
             <p>
-              Audren updates GlobalRootHistory inline inside every transaction and auto-opens pages
-              permissionlessly. No user or wallet is ever forced to route through a hosted gateway.
+              Audren updates pool roots inline inside every transaction and opens new storage pages
+              automatically. No user or wallet is ever forced to route through a hosted gateway.
             </p>
           </div>
 
@@ -736,13 +740,13 @@ export const CUSTOM_HOOKS = [
               <span className={styles.modeTag}>Mode A · No gateway</span>
               <h3>Direct self-pay wallet</h3>
               <p className={shell.cellLead}>
-                Sign and submit directly from your connected public wallet using Solana v0 with
-                Pool #0 lookup tables or Transaction v1.
+                Sign and submit directly from Phantom, Solflare, or Backpack with no intermediary at
+                all.
               </p>
               <ul className={shell.dashList}>
                 <li>Zero third-party gateway and zero operator markup</li>
                 <li>Pays standard Solana transaction fees, priority fees, and rent directly</li>
-                <li>Trade-off: your connected public wallet appears on-chain as accounts[0]</li>
+                <li>Trade-off: your connected public wallet appears on-chain as the fee payer</li>
               </ul>
             </article>
 
@@ -750,14 +754,13 @@ export const CUSTOM_HOOKS = [
               <span className={styles.modeTag}>Mode B · No ongoing gateway</span>
               <h3>One-time burner wallet</h3>
               <p className={shell.cellLead}>
-                Fund a fresh disposable wallet or session keypair (from an external SOL source or a
-                one-time WITHDRAW_FLAG_UNWRAP_WSOL withdrawal paid by an already-funded wallet or
-                Gateway) to pay subsequent fees directly.
+                Fund a fresh disposable wallet once (from an external SOL source or a one-time
+                private SOL withdrawal) to pay all later fees yourself.
               </p>
               <ul className={shell.dashList}>
                 <li>Once funded, subsequent spends keep your main public wallet off-chain with zero gateway</li>
                 <li>Zero third-party IP or timing exposure outside your own RPC provider</li>
-                <li>Trade-off: user manages initial funding and a small local SOL float for fees and rent</li>
+                <li>Trade-off: you manage initial funding and a small local SOL float for fees and rent</li>
               </ul>
             </article>
 
@@ -765,15 +768,16 @@ export const CUSTOM_HOOKS = [
               <span className={styles.modeTag}>Mode C · User-chosen operator</span>
               <h3>Any Audren Gateway</h3>
               <p className={shell.cellLead}>
-                An operator acts as sole transaction signer (accounts[0]), delivering zero-SOL
-                confirmations in 4,096 B Solana Transaction v1 with auto-OpenPage.
+                An independent operator acts as the sole transaction fee payer, delivering zero-SOL
+                confirmations in one Solana Transaction v1.
               </p>
               <ul className={shell.dashList}>
-                <li>Hides who funded transaction fees, priority fees, and rent on-chain</li>
-                <li>Compensated via on-chain fees (shielded cm2 transfer fees, public withdraw fees, or ExecViaEscrow input/output bps &amp; tolls), API subscriptions, or sponsorship</li>
-                <li>Pick the hosted reference, an RPC provider, a wallet gateway, or your own</li>
+                <li>Hides your main wallet from the on-chain fee-payer field</li>
+                <li>Monetize via on-chain fees, API subscriptions, or sponsor free VIP transactions for holders proving ≥ X balance via Mode 3 ZK proofs</li>
+                <li>Pick the hosted reference, an RPC provider, a wallet gateway, or deploy your own</li>
               </ul>
             </article>
+          </div>
           </div>
         </section>
 
@@ -1234,7 +1238,7 @@ export const CUSTOM_HOOKS = [
               </div>
 
               {/* RIGHT: LIVE GENERATED OUTPUT + 1-CLICK DEPLOY + TEST IN VAULT */}
-              <div>
+              <div className={styles.stickyOutput}>
                 <div className={styles.panelDark}>
                   <div className={styles.outputHead}>
                     <div className={styles.outputActions}>
@@ -1345,7 +1349,8 @@ export const CUSTOM_HOOKS = [
         </section>
 
         {/* SECTION 3: 4-HOOK MIDDLEWARE SHOWCASE */}
-        <section className={`container ${shell.section}`} id="hooks">
+        <section className={shell.section} id="hooks">
+          <div className="container">
           <div className={shell.sectionIntro}>
             <div>
               <h2>Four typed hooks + Mode 3 Holdings Gate. Fifteen non-overridable firewall invariants.</h2>
@@ -1362,9 +1367,11 @@ export const CUSTOM_HOOKS = [
               (hookKey) => (
                 <button
                   key={hookKey}
+                  id={`gw-hook-tab-${hookKey}`}
                   type="button"
                   role="tab"
                   aria-selected={activeHookTab === hookKey}
+                  aria-controls={`gw-hook-panel-${hookKey}`}
                   className={`${shell.tabBtn} ${activeHookTab === hookKey ? shell.tabBtnActive : ''}`}
                   onClick={() => setActiveHookTab(hookKey)}
                 >
@@ -1376,7 +1383,12 @@ export const CUSTOM_HOOKS = [
             )}
           </div>
 
-          <div className={styles.panelDark}>
+          <div
+            id={`gw-hook-panel-${activeHookTab}`}
+            role="tabpanel"
+            aria-labelledby={`gw-hook-tab-${activeHookTab}`}
+            className={styles.panelDark}
+          >
             <div className={styles.outputHead}>
               <div>
                 <div className={styles.outputTitle}>{currentHook.title}</div>
@@ -1399,6 +1411,7 @@ export const CUSTOM_HOOKS = [
             <pre className={styles.codeBox}>
               <code>{currentHook.code}</code>
             </pre>
+          </div>
           </div>
         </section>
 

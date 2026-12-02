@@ -278,7 +278,8 @@ export function DevelopersExperience() {
 
       <main>
         {/* HERO */}
-        <section className={`container ${styles.hero}`}>
+        <section className={styles.hero}>
+          <div className="container">
           <Link href="/" className={styles.backLink}>
             <ArrowLeft size={12} /> audren.xyz
           </Link>
@@ -327,10 +328,12 @@ export function DevelopersExperience() {
               </span>
             </div>
           </div>
+          </div>
         </section>
 
         {/* INTEGRATION PIPELINE */}
-        <section className={`container ${styles.section}`}>
+        <section className={styles.section}>
+          <div className="container">
           <div className={styles.sectionIntro}>
             <div>
               <h2>Zero-indexer integration with explicit responsibilities.</h2>
@@ -348,6 +351,7 @@ export function DevelopersExperience() {
               <span>Ordinary Solana RPC · Local Groth16 proving · Optional relay</span>
             </div>
             <IntegrationPipeline steps={PIPELINE_STEPS} />
+          </div>
           </div>
         </section>
 
@@ -474,7 +478,8 @@ export function DevelopersExperience() {
         </section>
 
         {/* COPYABLE CODE WORKBENCH (ALL 4 LANGUAGES) */}
-        <section className={`container ${styles.section}`}>
+        <section className={styles.section}>
+          <div className="container">
           <div className={styles.sectionIntro}>
             <div>
               <h2>Same primitives in every language.</h2>
@@ -528,6 +533,7 @@ export function DevelopersExperience() {
             <pre className={styles.codePre}>
               <code>{snippet.code}</code>
             </pre>
+          </div>
           </div>
         </section>
 

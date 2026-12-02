@@ -20,17 +20,24 @@ import {
 import { frToBeBytes } from './poseidon.js';
 import { emptyMerklePath4Ary } from './store.js';
 import {
+  AudrenBalanceProofError,
   assembleThresholdBalanceProof,
   buildThresholdBalanceWitnesses,
   encodeBalanceProofHeader,
+  planThresholdBalanceProof,
   prepareHoldingsProof,
   type BuildBalanceProofWitnessesParams,
   type JoinSplitInputWitness,
   type JoinSplitOutputWitness,
   type JoinSplitWitness,
+  type PortfolioHoldingsClaim,
   type PrepareHoldingsProofParams,
   type ThresholdBalanceProof,
 } from './balance-proof.js';
+import { AUDREN_PROGRAM_ID } from './constants.js';
+import { base58Encode, toPubkeyBytes } from './pda.js';
+import { fetchGlobalRootHistory } from './scanner.js';
+import { filterNotesByMint } from './wallet-planner.js';
 
 export type { JoinSplitInputWitness, JoinSplitOutputWitness, JoinSplitWitness };
 
@@ -702,4 +709,213 @@ export async function proveHoldings(
   const proof = assembleThresholdBalanceProof(prepared, proved);
   const header = encodeBalanceProofHeader(proof);
   return { proof, header };
+}
+
+export interface ProvePortfolioHoldingsOptions
+  extends Omit<PrepareHoldingsProofParams, 'mint' | 'minThreshold'> {
+  /** Distinct per-asset claims to prove together (e.g. `>= 20 SOL` + `>= 10,000 USDC`). */
+  claims: readonly PortfolioHoldingsClaim[];
+  /** Optional progress callback invoked after each sub-proof finishes across all claims. */
+  onProgress?: (
+    completedSubProofs: number,
+    totalSubProofs: number,
+    claimIndex: number,
+  ) => void;
+}
+
+export interface ProvePortfolioHoldingsResult {
+  /** Self-verified portable `ThresholdBalanceProof`s aligned 1:1 with `params.claims`. */
+  proofs: ThresholdBalanceProof[];
+  /** Compact `X-Audren-Holdings-Proof` base64url strings aligned 1:1 with `params.claims`. */
+  headers: string[];
+}
+
+/**
+ * Effortless 1-call multi-asset Mode 3 portfolio prover (`>= 20 SOL AND >= 10,000 USDC`, etc.):
+ * fetches `GlobalRootHistory` once (when not supplied), shares a single expiry timestamp across
+ * every claim, proves all sub-proofs locally in WASM, self-verifies each proof, and returns
+ * `{ proofs, headers }` ready for {@link verifyPortfolioHoldings}.
+ */
+export async function provePortfolioHoldings(
+  prover: ThresholdBalanceProverLike,
+  params: ProvePortfolioHoldingsOptions,
+): Promise<ProvePortfolioHoldingsResult> {
+  if (!Array.isArray(params.claims) || params.claims.length === 0) {
+    throw new AudrenBalanceProofError(
+      'INVALID_FORMAT',
+      'claims must be a non-empty array of per-mint holdings claims',
+    );
+  }
+  const seenMints = new Set<string>();
+  for (let i = 0; i < params.claims.length; i++) {
+    let mintB58: string;
+    try {
+      mintB58 = base58Encode(toPubkeyBytes(params.claims[i]!.mint));
+    } catch (err) {
+      throw new AudrenBalanceProofError(
+        'INVALID_FORMAT',
+        `claims[${i}].mint must be a valid 32-byte Solana pubkey`,
+        { cause: err },
+      );
+    }
+    if (seenMints.has(mintB58)) {
+      throw new AudrenBalanceProofError(
+        'INVALID_FORMAT',
+        `duplicate mint in claims: ${mintB58}`,
+      );
+    }
+    seenMints.add(mintB58);
+  }
+
+  if (params.expiresAtUnix === undefined && params.ttlSec !== undefined) {
+    if (
+      typeof params.ttlSec !== 'number' ||
+      !Number.isFinite(params.ttlSec) ||
+      !Number.isInteger(params.ttlSec) ||
+      params.ttlSec < 1
+    ) {
+      throw new AudrenBalanceProofError(
+        'INVALID_FORMAT',
+        `ttlSec must be a positive integer >= 1, got ${String(params.ttlSec)}`,
+      );
+    }
+  }
+  const sharedExpiresAtUnix =
+    params.expiresAtUnix !== undefined
+      ? params.expiresAtUnix
+      : Math.floor(Date.now() / 1000) + (params.ttlSec ?? 900);
+
+  const poolId = params.poolId ?? params.store?.poolId ?? 0;
+  if (!Number.isInteger(poolId) || poolId < 0 || poolId > 0xffff_ffff) {
+    throw new AudrenBalanceProofError('INVALID_FORMAT', `poolId must be u32, got ${String(poolId)}`);
+  }
+  let programIdB58: string;
+  try {
+    programIdB58 =
+      params.programId === undefined
+        ? AUDREN_PROGRAM_ID
+        : base58Encode(toPubkeyBytes(params.programId));
+  } catch (err) {
+    throw new AudrenBalanceProofError(
+      'INVALID_FORMAT',
+      'programId must be a valid 32-byte Solana pubkey',
+      { cause: err },
+    );
+  }
+
+  let sharedRootHistory = params.rootHistory;
+  if (!sharedRootHistory && (params.rpcUrl || params.fetchBatch)) {
+    try {
+      const fetched = await fetchGlobalRootHistory({
+        poolId,
+        programId: programIdB58,
+        rpcUrl: params.rpcUrl,
+        ...(params.fetchBatch && !params.rpcUrl ? { fetchConfirmed: params.fetchBatch } : {}),
+      });
+      sharedRootHistory = fetched.history;
+    } catch (err) {
+      if (err instanceof AudrenBalanceProofError) throw err;
+      throw new AudrenBalanceProofError(
+        'RPC_ERROR',
+        `Failed to fetch GlobalRootHistory: ${err instanceof Error ? err.message : String(err)}`,
+        { cause: err },
+      );
+    }
+
+    // Mirror single-asset `prepareHoldingsProof`: if any planned claim relies on a freshly confirmed
+    // note newer than the finalized GlobalRootHistory snapshot, refresh ONCE with `requiredNotes` so
+    // `fetchGlobalRootHistory` falls back to `confirmed` for 0-slot proving.
+    if (params.rpcUrl && sharedRootHistory) {
+      const allCandidates = (params.notes ?? params.store?.unspentNotes() ?? []).filter(
+        (n) => !n.spent && n.amount > 0n && n.poolId === poolId,
+      );
+      const freshPlannedNotes = [];
+      for (const claim of params.claims) {
+        let claimMinThreshold: bigint;
+        try {
+          const raw = claim.minThreshold ?? 1n;
+          claimMinThreshold =
+            typeof raw === 'bigint'
+              ? raw
+              : typeof raw === 'number'
+                ? BigInt(Math.trunc(raw))
+                : BigInt(raw);
+        } catch {
+          continue;
+        }
+        if (claimMinThreshold <= 0n) continue;
+        const sameMint = filterNotesByMint(allCandidates, claim.mint);
+        let plan;
+        try {
+          plan = planThresholdBalanceProof(sameMint, claimMinThreshold, {
+            maxSubProofs: claim.maxSubProofs ?? params.maxSubProofs,
+            stableLaneCounts: sharedRootHistory.stableLaneCounts,
+          });
+        } catch {
+          continue;
+        }
+        if (!plan) continue;
+        for (const ch of plan.chunks) {
+          for (const n of ch.notes) {
+            if (n.leafIndex >= (sharedRootHistory.latestLaneCounts[n.laneId] ?? 0n)) {
+              freshPlannedNotes.push(n);
+            }
+          }
+        }
+      }
+      if (freshPlannedNotes.length > 0) {
+        try {
+          const refreshed = await fetchGlobalRootHistory({
+            poolId,
+            programId: programIdB58,
+            rpcUrl: params.rpcUrl,
+            requiredNotes: freshPlannedNotes,
+          });
+          sharedRootHistory = refreshed.history;
+        } catch (err) {
+          if (err instanceof AudrenBalanceProofError) throw err;
+          throw new AudrenBalanceProofError(
+            'RPC_ERROR',
+            `Failed to refresh GlobalRootHistory: ${err instanceof Error ? err.message : String(err)}`,
+            { cause: err },
+          );
+        }
+      }
+    }
+  }
+
+  const preparedBundles = [];
+  let totalSubProofs = 0;
+  for (const claim of params.claims) {
+    const prepared = await prepareHoldingsProof({
+      ...params,
+      mint: claim.mint,
+      minThreshold: claim.minThreshold ?? 1n,
+      maxSubProofs: claim.maxSubProofs ?? params.maxSubProofs,
+      expiresAtUnix: sharedExpiresAtUnix,
+      ...(sharedRootHistory ? { rootHistory: sharedRootHistory } : {}),
+    });
+    preparedBundles.push(prepared);
+    totalSubProofs += prepared.subWitnesses.length;
+  }
+
+  const proofs: ThresholdBalanceProof[] = [];
+  const headers: string[] = [];
+  let completed = 0;
+  for (let claimIdx = 0; claimIdx < preparedBundles.length; claimIdx++) {
+    const prepared = preparedBundles[claimIdx]!;
+    const proved: JoinSplitProofResult[] = [];
+    for (const sw of prepared.subWitnesses) {
+      const seed = params.randomBytes ? params.randomBytes(32) : undefined;
+      const res = await prover.proveJoinsplit(sw.witness, seed);
+      proved.push(res);
+      completed += 1;
+      params.onProgress?.(completed, totalSubProofs, claimIdx);
+    }
+    const proof = assembleThresholdBalanceProof(prepared, proved);
+    proofs.push(proof);
+    headers.push(encodeBalanceProofHeader(proof));
+  }
+
+  return { proofs, headers };
 }

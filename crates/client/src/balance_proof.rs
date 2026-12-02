@@ -467,12 +467,19 @@ pub struct BalanceProofVerifyExpectation {
 }
 
 impl BalanceProofVerifyExpectation {
+    /// Construct a verifier expectation defaulting `now_unix` to the current wall-clock Unix time
+    /// (fail-closed expiry check matching TypeScript & UniFFI). Call `.without_expiry_check()` only
+    /// for deterministic offline test vectors.
     pub fn new(
         mint: [u8; 32],
         min_threshold: u64,
         verifier_domain: impl Into<String>,
         challenge: [u8; 32],
     ) -> Self {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(u64::MAX);
         Self {
             program_id: AUDREN_PROGRAM_ID,
             pool_id: 0,
@@ -480,10 +487,22 @@ impl BalanceProofVerifyExpectation {
             min_threshold,
             verifier_domain: verifier_domain.into(),
             challenge,
-            now_unix: None,
+            now_unix: Some(now),
             require_expiry: false,
             max_sub_proofs: MAX_BALANCE_PROOF_SUB_PROOFS,
         }
+    }
+
+    /// Override the wall-clock Unix timestamp used for expiry validation.
+    pub fn with_now_unix(mut self, now_unix: u64) -> Self {
+        self.now_unix = Some(now_unix);
+        self
+    }
+
+    /// Explicitly disable wall-clock expiry validation (for deterministic offline test vectors only).
+    pub fn without_expiry_check(mut self) -> Self {
+        self.now_unix = None;
+        self
     }
 }
 
@@ -810,6 +829,16 @@ pub fn prove_threshold_balance<R: RngCore + CryptoRng>(
 
         let mut total_in: u128 = 0;
         for n in &sub.notes {
+            if n.spent {
+                return Err(ClientError::InvalidProofInput(
+                    "sub-proof input note is already marked spent",
+                ));
+            }
+            if n.amount == 0 {
+                return Err(ClientError::InvalidProofInput(
+                    "sub-proof input note amount must be > 0",
+                ));
+            }
             if n.mint != *mint {
                 return Err(ClientError::InvalidProofInput(
                     "sub-proof note mint mismatch",
@@ -1034,21 +1063,37 @@ pub fn prove_threshold_balance_from_store<R: RngCore + CryptoRng>(
     validate_verifier_domain(params.verifier_domain)?;
     crate::scanner::validate_global_root_history(root_history, params.pool_id)?;
 
+    if params.max_sub_proofs == 0 || params.max_sub_proofs > MAX_BALANCE_PROOF_SUB_PROOFS {
+        return Err(ClientError::InvalidProofInput(
+            "max_sub_proofs must be in 1..=MAX_BALANCE_PROOF_SUB_PROOFS",
+        ));
+    }
+
     let same_mint: Vec<OwnedNote> = store
         .notes
         .iter()
-        .filter(|n| !n.spent && n.pool_id == params.pool_id && n.mint == params.mint)
+        .filter(|n| !n.spent && n.amount > 0 && n.pool_id == params.pool_id && n.mint == params.mint)
         .cloned()
         .collect();
-    let plan = plan_threshold_balance_proof(
+    let plan = match plan_threshold_balance_proof(
         &same_mint,
         params.min_threshold,
         params.max_sub_proofs,
         Some(&root_history.stable_lane_counts),
-    )
-    .ok_or(ClientError::InvalidProofInput(
-        "insufficient unspent notes to satisfy min_threshold",
-    ))?;
+    ) {
+        Some(p) => p,
+        None => {
+            let total_avail: u128 = same_mint.iter().map(|n| n.amount as u128).sum();
+            if total_avail >= params.min_threshold as u128 {
+                return Err(ClientError::InvalidProofInput(
+                    "balance meets min_threshold but is fragmented across too many notes (consolidate notes first)",
+                ));
+            }
+            return Err(ClientError::InvalidProofInput(
+                "insufficient unspent notes to satisfy min_threshold",
+            ));
+        }
+    };
 
     let flat_notes: Vec<&OwnedNote> = plan
         .chunks
@@ -1348,7 +1393,9 @@ pub fn balance_proof_rpc_accounts(
 /// 1. Runs full offline `verify_threshold_balance_proof_crypto` first (fail-fast).
 /// 2. Decodes `root_history_account_data` (`GlobalRootHistory` `AUD1RT01`) and confirms every
 ///    sub-proof's `(root_ring_kind, root_ring_idx, super_root)` matches live on-chain history
-///    (plus optional `max_root_age_slots` freshness guard).
+///    (plus optional `max_root_age_slots` pool-activity guard: `rh.latest_slot - entry.slot <= max`;
+///    note `rh.latest_slot` advances on pool writes rather than live chain head, so pair with
+///    `require_expiry = true` for wall-clock freshness).
 /// 3. Confirms every entry in `nullifier_account_exists` (ordered identically to
 ///    `balance_proof_rpc_accounts(proof)?.nullifier_pdas`; on Solana, spent `NullifierPDA`s have
 ///    `space = 0` and `owner == program_id`, whereas 1-lamport dust-griefed unspent PDAs have
@@ -1941,6 +1988,8 @@ mod tests {
             "relay.audren.xyz",
             chal,
         );
+        // P0-2 regression: default `BalanceProofVerifyExpectation::new` enforces wall-clock expiry!
+        assert!(exp.now_unix.is_some());
         let summary = verify_threshold_balance_proof_on_chain(
             &proof,
             &exp,
@@ -1950,5 +1999,50 @@ mod tests {
         )
         .expect("on-chain verify");
         assert_eq!(summary.proven_threshold, 25_000_000_000);
+
+        // Expired proof MUST be rejected by default without caller manually setting `now_unix`,
+        // while `.without_expiry_check()` explicitly disables wall-clock expiry for offline vectors.
+        let expired_params = ProveHoldingsParams::new(
+            WSOL_MINT,
+            25_000_000_000,
+            "relay.audren.xyz",
+            chal,
+            1_700_000_000,
+        );
+        let expired_proof = prove_threshold_balance_from_store(
+            &prover,
+            &keys,
+            &store,
+            &rh,
+            &expired_params,
+            &mut rng,
+        )
+        .expect("expired proof builds");
+        assert!(
+            verify_threshold_balance_proof_crypto(&expired_proof, &exp).is_err(),
+            "default BalanceProofVerifyExpectation::new must reject expired proofs fail-closed"
+        );
+        assert!(
+            verify_threshold_balance_proof_crypto(
+                &expired_proof,
+                &exp.clone().without_expiry_check()
+            )
+            .is_ok(),
+            "without_expiry_check must opt out explicitly for offline test vectors"
+        );
+
+        // P1-7 regression: invalid max_sub_proofs & fragmented notes return distinct errors.
+        let mut bad_cap = params.clone();
+        bad_cap.max_sub_proofs = 0;
+        let err_cap = prove_threshold_balance_from_store(&prover, &keys, &store, &rh, &bad_cap, &mut rng)
+            .unwrap_err();
+        assert!(err_cap.to_string().contains("max_sub_proofs"));
+
+        let mut frag_params = params.clone();
+        frag_params.max_sub_proofs = 1; // 3 notes (10 + 10 + 10 = 30) need 2 sub-proofs for 25 SOL
+        let err_frag =
+            prove_threshold_balance_from_store(&prover, &keys, &store, &rh, &frag_params, &mut rng)
+                .unwrap_err();
+        assert!(err_frag.to_string().contains("fragmented"));
     }
 }

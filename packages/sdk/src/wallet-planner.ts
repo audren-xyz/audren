@@ -1,4 +1,4 @@
-import { base58Encode } from './pda.js';
+import { base58Encode, toPubkeyBytes } from './pda.js';
 import type { OwnedNote } from './store.js';
 
 /**
@@ -123,13 +123,41 @@ function cmpDesc(a: OwnedNote, b: OwnedNote): number {
 }
 
 /**
- * Filter unspent notes to a single base58 mint string (or 32-byte mint array).
+ * Filter unspent notes to a single mint (Base58 pubkey, 64-char hex, or 32-byte Uint8Array).
+ * Throws `RangeError` if `mint` is not a valid 32-byte Solana mint pubkey.
  */
 export function filterNotesByMint(
   notes: readonly OwnedNote[],
   mint: string | Uint8Array,
 ): OwnedNote[] {
-  const target = typeof mint === 'string' ? mint : base58Encode(mint);
+  let targetBytes: Uint8Array;
+  if (typeof mint === 'string') {
+    const trimmed = mint.trim();
+    const hexBody = trimmed.startsWith('0x') || trimmed.startsWith('0X') ? trimmed.slice(2) : trimmed;
+    if (/^[0-9a-fA-F]{64}$/.test(hexBody)) {
+      targetBytes = new Uint8Array(32);
+      for (let i = 0; i < 32; i++) {
+        targetBytes[i] = Number.parseInt(hexBody.slice(i * 2, i * 2 + 2), 16);
+      }
+    } else {
+      try {
+        targetBytes = toPubkeyBytes(trimmed);
+      } catch (err) {
+        throw new RangeError(
+          `Invalid mint pubkey "${trimmed}": ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+  } else {
+    try {
+      targetBytes = toPubkeyBytes(mint);
+    } catch (err) {
+      throw new RangeError(
+        `Invalid mint bytes: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+  const target = base58Encode(targetBytes);
   return notes.filter((n) => !n.spent && base58Encode(n.mint) === target);
 }
 

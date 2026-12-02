@@ -112,6 +112,22 @@ const HOLDINGS_SCENARIOS: readonly HoldingsScenario[] = [
     demoCta: 'Try verifying a real hidden-amount sample proof',
   },
   {
+    id: 'portfolio',
+    chip: 'Portfolio · SOL + USDC bundle',
+    useCase: 'Prove multi-asset net worth or collateral tiers in one bundle',
+    vaultTitle: 'Private inside your vault',
+    vaultSummary: 'You hold 42.8 SOL, 18,400 USDC, and 120 JLP privately across multiple assets.',
+    vaultBalance: '42.8 SOL + 18,400 USDC (exact balances stay private)',
+    vaultExtra: 'Total net worth, main wallet & rest of your portfolio',
+    provenHeadline: 'Verified live: holds ≥ 20 SOL AND ≥ 10,000 USDC',
+    provenSub:
+      'Combine per-asset proofs into one portfolio package for accredited tiers, prime brokers, or multi-token DAO gates without revealing exact balances or your wallet.',
+    provenClaim: 'Bundled live proofs (≥ 20 SOL + ≥ 10,000 USDC)',
+    hiddenItems: 'Exact SOL/USDC amounts, other tokens, wallet address & spending rights',
+    demoHref: '/demo?mode=verify&sample=otc-usdc',
+    demoCta: 'Inspect & verify live sample proofs (no wallet)',
+  },
+  {
     id: 'receipt',
     chip: 'Single receipt · 1 payment',
     useCase: 'Prove one specific transfer to a merchant, employer, or accountant',
@@ -614,7 +630,8 @@ export function LandingExperience() {
       <SiteHeader current="home" />
       <main>
         {/* HERO */}
-        <section className={`container ${styles.hero}`}>
+        <section>
+          <div className={`container ${styles.hero}`}>
           <div className={styles.heroCopy}>
             <h1>Private payments, private DeFi, and private balance proofs on Solana.</h1>
             <p>
@@ -625,7 +642,7 @@ export function LandingExperience() {
             </p>
             <div className={styles.actions}>
               <Link href="/demo" className="btn-ink">
-                Open wallet app
+                Open App
               </Link>
               <Link href="/demo?mode=sandbox" className={styles.textLink}>
                 Try free with Devnet test SOL
@@ -644,6 +661,7 @@ export function LandingExperience() {
             on-chain, and timing can still create clues.{' '}
             <Link href="/faq">Read the privacy model</Link>.
           </p>
+          </div>
         </section>
 
         {/* ASSET SUPPORT STRIP */}
@@ -666,7 +684,8 @@ export function LandingExperience() {
         </section>
 
         {/* FOUR THINGS YOU CAN DO */}
-        <section className={`container ${styles.lifeSection}`} id="use-cases">
+        <section id="use-cases">
+          <div className={`container ${styles.lifeSection}`}>
           <div className={styles.sectionIntro}>
             <h2>Shield once. Pay privately, trade DeFi, or prove what you hold.</h2>
             <p>
@@ -733,6 +752,7 @@ export function LandingExperience() {
             The pool is still early, so privacy gets stronger as more independent people use it.
             Matching deposit and withdrawal amounts close together in time can still create clues.
           </p>
+          </div>
         </section>
 
         {/* PROVE WHAT YOU HOLD SPOTLIGHT */}
@@ -741,11 +761,34 @@ export function LandingExperience() {
             <div className={styles.sectionIntro}>
               <h2>Prove what you hold without showing your wallet.</h2>
               <p>
-                Today, connecting your wallet to a gated app or sharing a screenshot either exposes
-                your entire financial history or proves nothing. With Audren, you can prove you hold
-                an asset (or at least a minimum balance) live on Solana with zero Solana transaction
-                fees and zero risk to your funds.
+                Connecting a public wallet exposes your entire financial history, and screenshots are
+                trivial to fake. With Audren, you prove you hold a hidden asset or at least a chosen
+                amount live on Solana with zero transaction fees and zero risk to your funds.
               </p>
+            </div>
+
+            <div className={styles.holdingsHowStrip} aria-label="How a private balance proof works">
+              <div className={styles.holdingsHowStep}>
+                <span className={styles.holdingsStepNum}>Step 1 · Choose your claim</span>
+                <p>
+                  Pick a minimum threshold (like ≥ 20 SOL or ≥ 10,000 USDC), prove you own a token
+                  without showing how much, or bundle multiple tokens into a portfolio proof.
+                </p>
+              </div>
+              <div className={styles.holdingsHowStep}>
+                <span className={styles.holdingsStepNum}>Step 2 · Prove free on your device</span>
+                <p>
+                  Your browser builds an unforgeable zero-knowledge proof locally in ~2 seconds. No
+                  on-chain transaction, no gas fees, and your funds never move or leave your vault.
+                </p>
+              </div>
+              <div className={styles.holdingsHowStep}>
+                <span className={styles.holdingsStepNum}>Step 3 · Anyone verifies live</span>
+                <p>
+                  An app, OTC desk, or VIP Gateway checks the math in ~30 ms plus one Solana RPC
+                  check confirming the funds are real and still unspent today.
+                </p>
+              </div>
             </div>
 
             <div
@@ -827,27 +870,27 @@ export function LandingExperience() {
             </div>
 
             <div className={styles.holdingsActions}>
-              <Link href={scenario.demoHref} className="btn-ink">
+              <Link href={scenario.demoHref} className="btn-paper">
                 {scenario.demoCta} <ArrowRight size={15} />
               </Link>
               {scenario.id === 'receipt' ? (
-                <Link href="/demo?mode=verify" className={styles.textLink}>
+                <Link href="/demo?mode=verify" className={styles.holdingsDarkLink}>
                   Or try verifying a holdings sample proof (no wallet)
                 </Link>
               ) : (
-                <Link href="/demo?mode=sandbox" className={styles.textLink}>
+                <Link href="/demo?mode=sandbox" className={styles.holdingsDarkLink}>
                   Create a live Devnet proof yourself (free, no wallet)
                 </Link>
               )}
             </div>
 
-            <p className={styles.editorialNote}>
-              <span className={styles.noteLead}>Honest note on how live verification works:</span>{' '}
-              Holdings proofs cover one shielded token at a time (bundle multiple proofs to prove a
-              multi-asset portfolio), while single-payment receipts verify one specific transfer.
-              To confirm a holdings proof has not already been spent, the verifier checks that
-              note&rsquo;s spend mark on Solana; make a quick private transfer to yourself afterward
-              if you don&rsquo;t want them noticing when you spend it later.
+            <p className={styles.holdingsNote}>
+              <span className={styles.holdingsNoteLead}>Honest note on how live verification works:</span>{' '}
+              Each proof covers one shielded token (combine multiple proofs for a multi-asset
+              portfolio), while single-payment receipts verify one specific transfer. To confirm
+              your funds have not already been spent, the verifier checks that note&rsquo;s spend
+              mark on Solana; make a quick private transfer to yourself afterward if you don&rsquo;t
+              want them noticing when you spend it later.
             </p>
           </div>
         </section>
@@ -951,7 +994,8 @@ export function LandingExperience() {
         </section>
 
         {/* WHY AUDREN */}
-        <section className={`container ${styles.cardsSection}`} id="why-audren">
+        <section id="why-audren">
+          <div className={`container ${styles.cardsSection}`}>
           <div className={styles.sectionIntro}>
             <h2>Why everyday users and builders pick Audren.</h2>
             <p>
@@ -1010,6 +1054,7 @@ export function LandingExperience() {
               See how Audren works step by step <ArrowRight size={15} />
             </Link>
           </div>
+          </div>
         </section>
 
         {/* PUBLIC VAULT ASSETS & LOCAL PROVING */}
@@ -1044,7 +1089,8 @@ export function LandingExperience() {
         </section>
 
         {/* ON-CHAIN TRANSACTIONS & PRE-AUDIT NOTICE */}
-        <section className={`container ${styles.proofSection}`} id="security">
+        <section id="security">
+          <div className={`container ${styles.proofSection}`}>
           <div>
             <h2>Verify real Mainnet transactions yourself.</h2>
             <p>
@@ -1129,6 +1175,7 @@ export function LandingExperience() {
               Read the full security model &amp; technical spec <ArrowRight size={14} />
             </Link>
           </aside>
+          </div>
         </section>
 
         {/* CLOSING BAND */}
@@ -1144,7 +1191,7 @@ export function LandingExperience() {
             </div>
             <div className={styles.actions}>
               <Link href="/demo" className="btn-paper">
-                Open wallet app
+                Open App
               </Link>
               <Link href="/developers" className={styles.buildLink}>
                 Developer docs &amp; SDKs <ArrowRight size={15} />

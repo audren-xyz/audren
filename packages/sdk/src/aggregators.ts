@@ -6,7 +6,7 @@ import {
   TOKEN_2022_PROGRAM_ID,
   WSOL_MINT,
 } from './constants.js';
-import { deriveAssociatedTokenAddressSync, deriveEscrowPda } from './pda.js';
+import { deriveAssociatedTokenAddressSync, deriveEscrowPda, toPubkeyBytes } from './pda.js';
 import { AUDREN_AUDITED_SWAP_ROUTERS, type RelayAggregatorId } from './relayer.js';
 import {
   JUPITER_CPI_EXCLUDED_DEXES,
@@ -702,7 +702,13 @@ function validateQuoteParams(req: SwapAdapterQuoteRequest): void {
   if (typeof req.inputMint !== 'string' || !req.inputMint.trim() || typeof req.outputMint !== 'string' || !req.outputMint.trim()) {
     throw new RangeError('inputMint and outputMint must be non-empty mint pubkey strings');
   }
-  if (req.inputMint === req.outputMint) {
+  try {
+    toPubkeyBytes(req.inputMint.trim());
+    toPubkeyBytes(req.outputMint.trim());
+  } catch {
+    throw new RangeError('inputMint and outputMint must be valid 32-byte Base58 Solana pubkeys');
+  }
+  if (req.inputMint.trim() === req.outputMint.trim()) {
     throw new RangeError('inputMint and outputMint must be distinct');
   }
   if (typeof req.amount !== 'string' || parsePositiveUintString(req.amount) === null) {

@@ -233,8 +233,12 @@ const PEER_COMPARISONS: readonly PeerComparison[] = [
         text: 'Helius Privacy Rings requires each DeFi app to add custom ZK proofs for private DeFi CPI (where trade amounts stay hidden), while public withdraw → swap → deposit flows lack a built-in sharded-escrow measured-delta CPI and the live default ring exposes wallets. Audren’s atomic ExecViaEscrow composes permissionlessly in one transaction with unmodified Mainnet liquidity across five DEX aggregators via AudrenSwapRouter (Jupiter, DFlow, OKX, Titan, and Bedrock) plus JitoSOL, JLP, Kamino Lending, and Kamino Prime USDC Vault (keeping the external DeFi leg public).',
       },
       {
+        label: 'Balance & holdings proofs',
+        text: 'Helius Privacy Rings has no standardized off-chain threshold proof across SOL, SPL, and Token-2022 without building a custom circuit. Audren ships built-in Mode 3 live zero-knowledge proofs of holdings (≥ X or hidden asset) verified in ~30 ms in pure JS plus one Solana RPC check, alongside Mode 1 receipts and Mode 2 read-only viewing keys.',
+      },
+      {
         label: 'Fees, instant spendability & exits',
-        text: 'Helius Privacy Rings charges a default 5,000-lamport fee per state tree updated and its pause_tree halts withdrawals. Audren charges zero protocol fee, pays live Solana SysvarRent for permanent nullifier and page storage (~0.0007–0.0036 SOL/tx at current rent), updates GlobalRootHistory inline for instant spendability upon confirmation (target ~150ms under Alpenglow) with zero cranks (auto-prepended OpenPage), and keeps full 100% exits (including atomic WSOL unwrap) executable even during SetPaused.',
+        text: 'Helius Privacy Rings charges a default 5,000-lamport fee per state tree updated and pausing a tree halts withdrawals. Audren charges zero protocol fee, pays standard Solana storage rent (~0.0007 to 0.0036 SOL/tx), updates pool roots inline so funds are spendable immediately on confirmation with zero background cranks, and keeps full 100% withdrawals open even while deposits are paused.',
       },
       {
         label: 'Review & maturity',
@@ -262,8 +266,12 @@ const PEER_COMPARISONS: readonly PeerComparison[] = [
         text: 'Privacy Cash withdraws to an ephemeral wallet, trades on Jupiter, and reshields across multiple transactions. Audren settles aggregator swaps, Kamino Lending supply/redeem, and Kamino Yield Vault deposit/withdraw atomically in one transaction via ExecViaEscrow (~165k–238k CU base / 285k budget plus the route), plus deterministic Bᵢ session wallets with zero-dust sweeps for stateful protocols.',
       },
       {
+        label: 'Balance & holdings proofs',
+        text: 'Privacy Cash focuses on shielded deposits and withdrawals without a built-in standardized threshold-balance proof protocol. Audren adds free off-chain Mode 3 live holdings proofs (≥ X or hidden asset, verified against live Solana state in ~30 ms) plus single-payment receipts and read-only viewing keys.',
+      },
+      {
         label: 'Sync & local state',
-        text: 'Audren syncs directly from ordinary Solana RPC getMultipleAccounts over fixed <= 10 KiB pages (CompactWalletStore keeps ~1.28 MB at 10M notes) without a dedicated indexer. A cold sync still downloads every memo and nullifier page, so bandwidth grows with the pool.',
+        text: 'Audren syncs directly from ordinary Solana RPC over fixed <= 10 KiB pages (keeping ~1.28 MB locally at 10M pool notes) with no dedicated indexer. A cold sync still downloads every memo and nullifier page, so sync bandwidth grows with the pool.',
       },
       {
         label: 'Review & maturity',
@@ -372,7 +380,8 @@ export function CompareExperience() {
 
       <main>
         {/* HERO */}
-        <section className={`container ${styles.hero}`}>
+        <section className={styles.hero}>
+          <div className="container">
           <Link href="/" className={styles.backLink}>
             <ArrowLeft size={12} /> audren.xyz
           </Link>
@@ -381,8 +390,8 @@ export function CompareExperience() {
               <h1>How Audren compares to other privacy models.</h1>
               <p className={styles.heroLead}>
                 Compare Audren side by side against Solana and dedicated-L1 privacy architectures
-                across on-chain visibility, native asset support, DeFi composability, proving
-                overhead, rent, and trust assumptions.
+                across on-chain visibility, private balance proofs, native asset support, DeFi
+                composability, proving overhead, rent, and trust assumptions.
               </p>
             </div>
             <div className={styles.diagramStagePaper}>
@@ -394,7 +403,7 @@ export function CompareExperience() {
                 Solana’s native Confidential Balances encrypt transfer amounts on configured
                 Token-2022 mints while leaving sender, recipient, and mint public. In relayed private
                 transfers, Audren hides all four fields across SOL, classic SPL, and transferable
-                Token-2022 inside one shared pool.
+                Token-2022 inside one shared pool, and adds free off-chain proofs of holdings.
               </p>
               <a
                 className={styles.textLink}
@@ -407,10 +416,12 @@ export function CompareExperience() {
               </a>
             </div>
           </div>
+          </div>
         </section>
 
         {/* INTERACTIVE VISIBILITY MATRIX */}
-        <section className={`container ${styles.section}`}>
+        <section className={styles.section}>
+          <div className="container">
           <div className={styles.sectionIntro}>
             <div>
               <h2>Compare by transaction type.</h2>
@@ -502,6 +513,7 @@ export function CompareExperience() {
           <p className={styles.editorialNote}>
             <span className={styles.noteLead}>{active.headline}.</span> {active.note}
           </p>
+          </div>
         </section>
 
         {/* HEAD-TO-HEAD COMPARISONS */}
@@ -552,7 +564,8 @@ export function CompareExperience() {
         </section>
 
         {/* DESIGNED BOUNDARIES VS MEASURED PRIVACY */}
-        <section className={`container ${styles.section}`}>
+        <section className={styles.section}>
+          <div className="container">
           <div className={styles.sectionIntro}>
             <div>
               <h2>Separate designed boundaries from measured privacy.</h2>
@@ -569,8 +582,9 @@ export function CompareExperience() {
               <span className={styles.cellIndex}>Anonymity set</span>
               <h3>Global tree ≠ automatic privacy</h3>
               <p className={styles.cellLead}>
-                One shared 4²⁰ Merkle tree avoids decoy-ring selection leaks, but timing, public entry/exit
-                amounts, and input-count modes (padded vs omit_nf1) still shape effective anonymity.
+                One shared multi-asset pool avoids decoy-ring selection leaks, but timing, public
+                entry/exit amounts, and choosing economy 1-input mode over default uniform padding
+                still shape effective anonymity.
               </p>
             </div>
             <div className={styles.ledgerCell}>
@@ -598,6 +612,7 @@ export function CompareExperience() {
                 community contributions remain open and an independent audit is pending.
               </p>
             </div>
+          </div>
           </div>
         </section>
 

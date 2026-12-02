@@ -170,10 +170,13 @@ function extractLogsFromInput(input: unknown): readonly string[] | null {
   if (Array.isArray(obj.logs) && obj.logs.every((l) => typeof l === 'string')) {
     return obj.logs as string[];
   }
-  if (obj.data && typeof obj.data === 'object') {
-    const data = obj.data as Record<string, unknown>;
-    if (Array.isArray(data.logs) && data.logs.every((l) => typeof l === 'string')) {
-      return data.logs as string[];
+  for (const key of ['data', 'details'] as const) {
+    const nested = obj[key];
+    if (nested && typeof nested === 'object') {
+      const rec = nested as Record<string, unknown>;
+      if (Array.isArray(rec.logs) && rec.logs.every((l) => typeof l === 'string')) {
+        return rec.logs as string[];
+      }
     }
   }
   return null;
@@ -234,6 +237,10 @@ function extractSolanaInstructionCustomCode(input: unknown, depth = 0): number |
   }
   if ('data' in obj) {
     const found = extractSolanaInstructionCustomCode(obj.data, depth + 1);
+    if (found !== null) return found;
+  }
+  if ('details' in obj) {
+    const found = extractSolanaInstructionCustomCode(obj.details, depth + 1);
     if (found !== null) return found;
   }
   return null;

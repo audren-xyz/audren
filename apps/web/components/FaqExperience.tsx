@@ -34,15 +34,16 @@ export function FaqExperience() {
       <SiteHeader current="faq" />
 
       <main>
-        <section className={`container ${styles.hero}`}>
+        <section className={styles.hero}>
+          <div className="container">
           <Link href="/" className={styles.backLink}>
             <ArrowLeft size={13} /> audren.xyz
           </Link>
           <div className={styles.heroSingle}>
             <h1>Frequently asked questions</h1>
             <p className={styles.heroLead}>
-              Straight answers on what Audren hides and what it does not, how proofs and wallet sync
-              work, DeFi through the escrow, recovery, authorities, and audit status.
+              Straight answers on what Audren hides and what it does not, how private balance proofs
+              and wallet sync work, DeFi through the escrow, recovery, authorities, and audit status.
             </p>
           </div>
 
@@ -64,9 +65,11 @@ export function FaqExperience() {
               <span className={styles.heroMetaValue}>Apache-2.0 open source · pre-audit release</span>
             </div>
           </div>
+          </div>
         </section>
 
-        <section className={`container ${styles.section}`}>
+        <section className={styles.section}>
+          <div className="container">
           <div className={styles.faqControls}>
             <div className={styles.tabBar} style={{ marginBottom: 0, flex: 1 }} role="tablist" aria-label="FAQ categories">
               {CATEGORIES.map((c) => (
@@ -122,6 +125,7 @@ export function FaqExperience() {
                 </div>
               )
             })}
+          </div>
           </div>
         </section>
 

@@ -72,6 +72,7 @@ import {
   computeTransactCtxHash,
   concatBytes,
   decodeAudrenProgramError,
+  decodeBalanceProofHeader,
   decodePoolState,
   decodeSubtreePage,
   deriveAssetId,
@@ -86,6 +87,7 @@ import {
   deriveSubrootPdaSync,
   deriveSubtreePdaSync,
   deriveVaultAuthPdaSync,
+  encodeBalanceProofHeader,
   encryptNoteMemo,
   exportFullViewingKey,
   exportSelectiveDisclosureProof,
@@ -288,6 +290,16 @@ function getUrlOriginSafe(raw: string | null | undefined): string {
   }
 }
 
+function normalizeGatewayHoldingsProof(raw: string | null | undefined): string {
+  const trimmed = (raw ?? '').trim()
+  if (!trimmed) return ''
+  const candidate = trimmed.startsWith('{')
+    ? encodeBalanceProofHeader(JSON.parse(trimmed))
+    : trimmed
+  const decoded = decodeBalanceProofHeader(candidate)
+  return encodeBalanceProofHeader(decoded)
+}
+
 const U32_MAX = 0xffff_ffff
 const U64_MAX = 0xffff_ffff_ffff_ffffn
 const STRICT_HEX_64_RE = /^(?:0x)?[0-9a-fA-F]{64}$/
@@ -334,7 +346,7 @@ function formatUserActionError(err: unknown): string {
       const challengeSuffix = challenge
         ? ` Gateway challenge: ${challenge}.`
         : ''
-      return `${err.message || 'This gateway requires a valid Mode 3 ZK holdings proof (X-Audren-Holdings-Proof).'} Generate one in the Proofs / Audit tab and paste it under "Use your own gateway", or switch to Direct Self-Pay.${challengeSuffix}`
+      return `${err.message || 'This gateway requires a valid Mode 3 ZK holdings proof (X-Audren-Holdings-Proof).'} Generate one in the Proofs / Holdings tab and paste it under "Use your own gateway", or switch to Direct Self-Pay.${challengeSuffix}`
     }
     if (err.code === 'POLICY_DENIED' || err.status === 403) {
       return 'Request denied by gateway operator policy. You can choose another gateway or switch to Direct Self-Pay.'
@@ -977,7 +989,12 @@ export function LiveWalletVault({
   const [discovered, setDiscovered] = useState<DiscoveredSolanaWallet[]>([])
   const [connected, setConnected] = useState<ConnectedSolanaWallet | null>(null)
   const connectedAddrRef = useRef<string | null>(null)
+  const silentReconnectWalletRef = useRef<string | null>(null)
+  const mountedRef = useRef<boolean>(true)
+  const connectingRef = useRef<boolean>(false)
+  const walletReconnectEpochRef = useRef<number>(0)
   const [connecting, setConnecting] = useState(false)
+  const [showLockedRestore, setShowLockedRestore] = useState(false)
 
   const [unlockSource, setUnlockSource] = useState<UnlockSource>(null)
   const unlockSourceRef = useRef<UnlockSource>(null)
@@ -1090,7 +1107,13 @@ export function LiveWalletVault({
       const opts: { apiKey?: string; bearerToken?: string; holdingsProof?: string } = {}
       if (tok && auth.mode === 'apikey') opts.apiKey = tok
       if (tok && auth.mode === 'bearer') opts.bearerToken = tok
-      if (proofHdr) opts.holdingsProof = proofHdr
+      if (proofHdr) {
+        try {
+          opts.holdingsProof = normalizeGatewayHoldingsProof(proofHdr)
+        } catch {
+          // Drop malformed cached proof rather than throwing synchronously in background effects
+        }
+      }
       if (opts.apiKey || opts.bearerToken || opts.holdingsProof) {
         return new AudrenRelayClient(targetRelayUrl, opts)
       }
@@ -1666,8 +1689,20 @@ export function LiveWalletVault({
         })
         setRelayDraft(effectiveInitialUrl)
         // Restore sessionStorage credentials strictly when origin matches the active (confirmed) gateway
+        let validatedSessProof = ''
+        if (sessProof) {
+          try {
+            validatedSessProof = normalizeGatewayHoldingsProof(sessProof)
+          } catch {
+            try {
+              window.sessionStorage.removeItem(GATEWAY_HOLDINGS_PROOF_SESSION_KEY)
+            } catch {
+              // Ignore storage unavailability
+            }
+          }
+        }
         if (
-          ((sessMode !== 'none' && sessTok) || sessProof) &&
+          ((sessMode !== 'none' && sessTok) || validatedSessProof) &&
           sessOrigin &&
           sessOrigin === getUrlOriginSafe(effectiveInitialUrl)
         ) {
@@ -1676,15 +1711,15 @@ export function LiveWalletVault({
           gatewayAuthRef.current = {
             mode: restoredMode,
             token: restoredTok,
-            holdingsProof: sessProof,
+            holdingsProof: validatedSessProof,
             origin: sessOrigin,
           }
           setGatewayAuthMode(restoredMode)
           setGatewayAuthToken(restoredTok)
-          setGatewayHoldingsProof(sessProof)
+          setGatewayHoldingsProof(validatedSessProof)
           setGatewayAuthModeDraft(restoredMode)
           setGatewayAuthTokenDraft(restoredTok)
-          setGatewayHoldingsProofDraft(sessProof)
+          setGatewayHoldingsProofDraft(validatedSessProof)
           setGatewayAuthDraftDirty(false)
           setGatewayAuthEpoch((e) => e + 1)
         }
@@ -1700,6 +1735,52 @@ export function LiveWalletVault({
       unsub()
     }
   }, [defaultDevnetRelay, defaultMainnetRelay])
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    connectingRef.current = connecting
+  }, [connecting])
+
+  // Silently reconnect the user's last-connected trusted browser wallet (e.g. Phantom onlyIfTrusted)
+  // on page reload so returning users land straight on "Unlock vault with Phantom" without extra clicks.
+  // Uses mountedRef + walletReconnectEpochRef instead of effect-local cancellation so additional
+  // Wallet Standard extensions registering mid-flight (or React StrictMode) cannot abort the reconnect.
+  useEffect(() => {
+    if (connected || connecting || discovered.length === 0 || typeof window === 'undefined') return
+    let savedName: string | null = null
+    try {
+      savedName = window.localStorage.getItem('audren_last_wallet_name_v1')
+    } catch {
+      return
+    }
+    if (!savedName || silentReconnectWalletRef.current === savedName) return
+    const match = discovered.find((d) => d.name === savedName)
+    if (!match) return
+    silentReconnectWalletRef.current = savedName
+    const attemptEpoch = walletReconnectEpochRef.current
+    void connectSolanaWallet(match, { silent: true })
+      .then((conn) => {
+        if (
+          !mountedRef.current ||
+          walletReconnectEpochRef.current !== attemptEpoch ||
+          connectedAddrRef.current !== null ||
+          connectingRef.current
+        ) {
+          return
+        }
+        connectedAddrRef.current = conn.address
+        setConnected(conn)
+      })
+      .catch(() => {
+        // Silent auto-connect not permitted yet; user can click Connect explicitly.
+      })
+  }, [connected, connecting, discovered])
 
   // Proactively warm the dedicated Web Worker Groth16 prover in the background once unlocked
   useEffect(() => {
@@ -1726,8 +1807,14 @@ export function LiveWalletVault({
           setSyncing(false)
         }
         resetTransientActionState()
+        walletReconnectEpochRef.current += 1
         connectedAddrRef.current = null
         setConnected(null)
+        try {
+          window.localStorage.removeItem('audren_last_wallet_name_v1')
+        } catch {
+          // Ignore storage unavailability
+        }
         setPubSolLamports(0n)
         setPubTokens([])
         setDepositSource(DEPOSIT_NATIVE_SOL)
@@ -2155,6 +2242,8 @@ export function LiveWalletVault({
 
   const handleConnectWallet = async (wallet: DiscoveredSolanaWallet) => {
     if (busy || connecting) return
+    walletReconnectEpochRef.current += 1
+    connectingRef.current = true
     setConnecting(true)
     setErrorMsg(null)
     try {
@@ -2187,6 +2276,12 @@ export function LiveWalletVault({
       connectedAddrRef.current = conn.address
       setConnected(conn)
       setShowReconnectPicker(false)
+      try {
+        window.localStorage.setItem('audren_last_wallet_name_v1', conn.name)
+        silentReconnectWalletRef.current = conn.name
+      } catch {
+        // Ignore storage unavailability
+      }
     } catch (err) {
       setErrorMsg(formatUserActionError(err))
     } finally {
@@ -2219,9 +2314,15 @@ export function LiveWalletVault({
         poolSeqRef.current += 1
       }
       resetTransientActionState()
+      walletReconnectEpochRef.current += 1
       const prevAddr = connectedAddrRef.current ?? activeConnected?.address ?? null
       connectedAddrRef.current = null
       setConnected(null)
+      try {
+        window.localStorage.removeItem('audren_last_wallet_name_v1')
+      } catch {
+        // Ignore storage unavailability
+      }
       pubSolLamportsRef.current = 0n
       pubTokensRef.current = []
       pubBalancesLoadedRef.current = false
@@ -2872,12 +2973,12 @@ export function LiveWalletVault({
         })
         setSwapQuoteKey(quoteKey)
         if (relayed && outAmt && parseBigIntSafe(outAmt) !== null) {
-          const client = createRelayClient(activeRelay)
           const relayScope = `${targetCluster}|${activeRelay}`
           const pinnedRelayer =
             pinnedRelayerRef.current?.scope === relayScope ? pinnedRelayerRef.current.pubkey : undefined
           const feeMint = feeOnOutput ? outMint : inMint
           try {
+            const client = createRelayClient(activeRelay)
             const fq = await client.getFeeQuote({
               cluster: targetCluster,
               op: 'exec_escrow',
@@ -3063,11 +3164,11 @@ export function LiveWalletVault({
           setErrorMsg(transferMode.reason)
           return
         }
-        const client = createRelayClient(relayUrl)
         const relayScope = `${cluster}|${relayUrl}`
         const pinnedRelayer =
           pinnedRelayerRef.current?.scope === relayScope ? pinnedRelayerRef.current.pubkey : undefined
         try {
+          const client = createRelayClient(relayUrl)
           const fq = await client.getFeeQuote({
             cluster,
             op: 'transfer',
@@ -3190,7 +3291,13 @@ export function LiveWalletVault({
       poolPaused: poolPausedFlag,
     })
     const timer = setTimeout(() => {
-      const client = createRelayClient(relayUrl)
+      let client: AudrenRelayClient
+      try {
+        client = createRelayClient(relayUrl)
+      } catch {
+        if (active) setWithdrawFeePreview(null)
+        return
+      }
       const omitNf1 = economyMode && quoteWithdrawInputCount <= 1
       const unwrapFlag = unwrapWsol && activeMintStr === WSOL_MINT
       const relayScope = `${cluster}|${relayUrl}`
@@ -4867,7 +4974,7 @@ export function LiveWalletVault({
       let activeQuote: QuotedRelayerFee | null = null
       if (useRelayer) {
         if (!isVaultActive()) return
-        setStatusMsg('Querying Privacy Relayer fee quote…')
+        setStatusMsg('Querying Gateway fee quote…')
         const info = await relayClient.getInfo(targetCluster)
         if (!isVaultActive()) return
         if (!info.relayerPubkey) throw new Error(`Relayer at ${relayUrl} has no fee payer for ${targetCluster}`)
@@ -5038,7 +5145,7 @@ export function LiveWalletVault({
           }
         }
       } else if (!connected) {
-        throw new Error('Enable Privacy Relayer or connect a Solana wallet for Direct Self-Pay')
+        throw new Error('Enable Gateway or connect a Solana wallet for Direct Self-Pay')
       }
 
       const recipientPubkey =
@@ -5661,7 +5768,7 @@ export function LiveWalletVault({
 
       if (useRelayer) {
         if (!isVaultActive()) return null
-        setStatusMsg('Querying Privacy Relayer fee quote…')
+        setStatusMsg('Querying Gateway fee quote…')
         const relayInfo = await relayClient.getInfo(targetCluster)
         if (!isVaultActive()) return null
         if (!relayInfo.relayerPubkey) {
@@ -5731,7 +5838,7 @@ export function LiveWalletVault({
           feeShieldedAddr = null
         }
       } else if (!connected) {
-        throw new Error('Enable Privacy Relayer or connect a Solana wallet to consolidate notes')
+        throw new Error('Enable Gateway or connect a Solana wallet to consolidate notes')
       }
 
       // Dust-safe greedy pairing: if the two smallest notes cannot cover `feePerIx`,
@@ -6057,7 +6164,7 @@ export function LiveWalletVault({
           accounts: m.ix.accounts,
         }))
         setStatusMsg(
-          `Submitting ${payloads.length} parallel ${payloads.length === 1 ? 'merge' : 'merges'} in 1 Solana Transaction v1 to Privacy Relayer…`,
+          `Submitting ${payloads.length} parallel ${payloads.length === 1 ? 'merge' : 'merges'} in 1 Solana Transaction v1 to Gateway…`,
         )
         const singleMergeCu = recommendedTransactCuLimit({
           assetMode: ASSET_MODE_PRIVATE,
@@ -9309,79 +9416,98 @@ export function LiveWalletVault({
             </div>
 
             <div className="lv-backup-box" style={{ marginTop: '0.5rem' }}>
-              <span className="lv-box-title">Restore encrypted backup</span>
-              <p>Enter your backup passphrase and select an <code>audren-backup-*.json</code> file. Birthday slot is read automatically from the backup or can be overridden below.</p>
-              <form className="lv-backup-row" onSubmit={(e) => e.preventDefault()}>
-                <input
-                  id="lv-locked-backup-passphrase"
-                  name="backupPassphrase"
-                  aria-label="Backup passphrase"
-                  autoComplete="off"
-                  type="password"
-                  className="lv-input"
-                  value={backupPassphrase}
-                  onChange={(e) => setBackupPassphrase(e.target.value)}
-                  placeholder="Backup passphrase"
-                />
-                <input
-                  id="lv-locked-birthday-slot"
-                  name="restoreBirthdaySlot"
-                  aria-label="Birthday slot (optional)"
-                  type="text"
-                  inputMode="numeric"
-                  className="lv-input mono"
-                  value={restoreBirthdayInput}
-                  onChange={(e) => setRestoreBirthdayInput(e.target.value)}
-                  placeholder="Birthday slot (opt.)"
-                />
-                <button
-                  type="button"
-                  className="lv-mini-btn"
-                  disabled={busy || connecting || backupPassphrase.length < 8}
-                  onClick={() => lockedFileInputRef.current?.click()}
-                >
-                  <Upload size={13} /> Restore file
-                </button>
-                <input
-                  ref={lockedFileInputRef}
-                  type="file"
-                  accept="application/json"
-                  style={{ display: 'none' }}
-                  onChange={(e) => {
-                    const f = e.target.files?.[0]
-                    e.target.value = ''
-                    if (f) void handleImportBackup(f)
-                  }}
-                />
-              </form>
-              {backupStatus && <p className="lv-backup-status mono">{backupStatus}</p>}
-            </div>
+              <button
+                type="button"
+                className="lv-inline-link"
+                style={{ justifyContent: 'space-between', width: '100%', textDecoration: 'none' }}
+                aria-expanded={showLockedRestore}
+                onClick={() => setShowLockedRestore((v) => !v)}
+              >
+                <span className="lv-row-title">
+                  <Upload size={13} /> Restore from backup file or recovery seed
+                </span>
+                {showLockedRestore ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+              </button>
 
-            <div className="lv-backup-box" style={{ marginTop: '0.5rem' }}>
-              <span className="lv-box-title">Restore from 64-hex recovery seed</span>
-              <p>Paste a raw 32-byte recovery seed (64 hex characters) saved from an ephemeral vault. Uses the optional birthday slot above if entered.</p>
-              <form className="lv-backup-row" onSubmit={(e) => e.preventDefault()}>
-                <input
-                  id="lv-locked-recovery-seed"
-                  name="recoverySeedHex"
-                  aria-label="64-character hex recovery seed"
-                  type="password"
-                  autoComplete="off"
-                  spellCheck={false}
-                  className="lv-input mono"
-                  value={restoreSeedInput}
-                  onChange={(e) => setRestoreSeedInput(e.target.value)}
-                  placeholder="64-character hex seed"
-                />
-                <button
-                  type="button"
-                  className="lv-mini-btn"
-                  disabled={busy || connecting || !STRICT_HEX_64_RE.test(restoreSeedInput.trim())}
-                  onClick={() => void handleRestoreFromHexSeed()}
-                >
-                  <KeyRound size={13} /> Restore seed
-                </button>
-              </form>
+              {showLockedRestore && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '14px', paddingTop: '10px' }}>
+                  <div>
+                    <span className="lv-box-title">Restore encrypted backup file</span>
+                    <p>Enter your backup passphrase and select an <code>audren-backup-*.json</code> file. Birthday slot is read automatically from the backup or can be overridden below.</p>
+                    <form className="lv-backup-row" onSubmit={(e) => e.preventDefault()}>
+                      <input
+                        id="lv-locked-backup-passphrase"
+                        name="backupPassphrase"
+                        aria-label="Backup passphrase"
+                        autoComplete="off"
+                        type="password"
+                        className="lv-input"
+                        value={backupPassphrase}
+                        onChange={(e) => setBackupPassphrase(e.target.value)}
+                        placeholder="Backup passphrase"
+                      />
+                      <input
+                        id="lv-locked-birthday-slot"
+                        name="restoreBirthdaySlot"
+                        aria-label="Birthday slot (optional)"
+                        type="text"
+                        inputMode="numeric"
+                        className="lv-input mono"
+                        value={restoreBirthdayInput}
+                        onChange={(e) => setRestoreBirthdayInput(e.target.value)}
+                        placeholder="Birthday slot (opt.)"
+                      />
+                      <button
+                        type="button"
+                        className="lv-mini-btn"
+                        disabled={busy || connecting || backupPassphrase.length < 8}
+                        onClick={() => lockedFileInputRef.current?.click()}
+                      >
+                        <Upload size={13} /> Restore file
+                      </button>
+                      <input
+                        ref={lockedFileInputRef}
+                        type="file"
+                        accept="application/json"
+                        style={{ display: 'none' }}
+                        onChange={(e) => {
+                          const f = e.target.files?.[0]
+                          e.target.value = ''
+                          if (f) void handleImportBackup(f)
+                        }}
+                      />
+                    </form>
+                    {backupStatus && <p className="lv-backup-status mono">{backupStatus}</p>}
+                  </div>
+
+                  <div style={{ borderTop: '1px solid rgba(22, 22, 20, 0.08)', paddingTop: '12px' }}>
+                    <span className="lv-box-title">Restore from 64-hex recovery seed</span>
+                    <p>Paste a raw 32-byte recovery seed (64 hex characters) saved from an ephemeral vault. Uses the optional birthday slot above if entered.</p>
+                    <form className="lv-backup-row" onSubmit={(e) => e.preventDefault()}>
+                      <input
+                        id="lv-locked-recovery-seed"
+                        name="recoverySeedHex"
+                        aria-label="64-character hex recovery seed"
+                        type="password"
+                        autoComplete="off"
+                        spellCheck={false}
+                        className="lv-input mono"
+                        value={restoreSeedInput}
+                        onChange={(e) => setRestoreSeedInput(e.target.value)}
+                        placeholder="64-character hex seed"
+                      />
+                      <button
+                        type="button"
+                        className="lv-mini-btn"
+                        disabled={busy || connecting || !STRICT_HEX_64_RE.test(restoreSeedInput.trim())}
+                        onClick={() => void handleRestoreFromHexSeed()}
+                      >
+                        <KeyRound size={13} /> Restore seed
+                      </button>
+                    </form>
+                  </div>
+                </div>
+              )}
             </div>
 
             {errorMsg && (
@@ -9747,10 +9873,21 @@ export function LiveWalletVault({
                             originChanged && !gatewayAuthDraftDirty ? 'none' : gatewayAuthModeDraft
                           const commitAuthToken =
                             commitAuthMode === 'none' ? '' : gatewayAuthTokenDraft
-                          const commitHoldingsProof =
+                          const rawCommitHoldingsProof =
                             originChanged && !gatewayAuthDraftDirty
                               ? ''
                               : gatewayHoldingsProofDraft.trim()
+                          let commitHoldingsProof = ''
+                          if (rawCommitHoldingsProof) {
+                            try {
+                              commitHoldingsProof = normalizeGatewayHoldingsProof(rawCommitHoldingsProof)
+                            } catch {
+                              setErrorMsg(
+                                'Holdings proof must be a valid Audren Mode 3 compact proof header or JSON proof.',
+                              )
+                              return
+                            }
+                          }
                           const hasAnyCred =
                             (commitAuthMode !== 'none' && Boolean(commitAuthToken.trim())) ||
                             Boolean(commitHoldingsProof)
@@ -9890,7 +10027,7 @@ export function LiveWalletVault({
                   ['swap', 'Swap', '5 routers', ArrowLeftRight],
                   ['defi', 'DeFi', 'Kamino', Landmark],
                   ['withdraw', 'Withdraw', 'Exit', ArrowUpFromLine],
-                  ['compliance', 'Proofs', 'Audit', FileKey2],
+                  ['compliance', 'Proofs', 'Holdings', FileKey2],
                 ] as const
               ).map(([id, title, sub, Icon]) => (
                 <button
@@ -10075,7 +10212,7 @@ export function LiveWalletVault({
                       void handleDeposit()
                     }}
                   >
-                    {busy ? <Loader2 size={15} className="spin" /> : <ArrowDownToLine size={15} />}
+                    {busy && connected ? <Loader2 size={15} className="spin" /> : <ArrowDownToLine size={15} />}
                     {!connected
                       ? discovered.length > 0
                         ? 'Connect wallet to shield'
@@ -10153,14 +10290,6 @@ export function LiveWalletVault({
                         {resolvingMintDecimals ? 'Resolving…' : 'Resolve mint decimals (queries RPC)'}
                       </button>
                     </div>
-                  )}
-
-                  {activePlannedNotes && activePlannedNotes.length > 0 && stableLaneCounts && (
-                    <p className="lv-quote-loading mono">
-                      {activePlannedNotes.every((n) => isNoteEpochSettled(n, stableLaneCounts))
-                        ? 'Witness root: stable epoch ring (ROOT_RING_EPOCH · full anonymity window)'
-                        : 'Witness root: fast slot ring (ROOT_RING_SLOT · includes a recent deposit; epoch ring activates after 32 slots, ~7s–13s depending on slot time)'}
-                    </p>
                   )}
 
                   {needsBatchConsolidation && (
@@ -10296,7 +10425,7 @@ export function LiveWalletVault({
                         <div className="lv-notice-bar is-warn">
                           <AlertCircle size={14} />
                           <span style={{ flex: 1 }}>
-                            Direct wallet submission uses 1,232 B Solana v0 packets: padded 2-nullifier or multi-hop swaps require Privacy Relayer (4,096 B Transaction v1 0x81), or switch to Economy mode (1-input) in Advanced controls for compact 1-hop direct swaps.
+                            Direct wallet submission uses 1,232 B Solana v0 packets: padded 2-nullifier or multi-hop swaps require a Gateway (4,096 B Transaction v1), or switch to Economy mode (1-input) in Advanced controls for compact 1-hop direct swaps.
                           </span>
                         </div>
                       )}
@@ -10767,7 +10896,7 @@ export function LiveWalletVault({
                   <div className={lensStyles.defiCard}>
                     <div className={lensStyles.defiCardHead}>
                       <div>
-                        <span className="lv-label">Atomic 1-tx ExecViaEscrow (Tag 6)</span>
+                        <span className="lv-label">1-transaction private DeFi</span>
                         <h4 className={lensStyles.defiCardTitle}>
                           {kaminoAction.startsWith('klend_')
                             ? 'Kamino Lending · Main Market USDC'
@@ -10890,7 +11019,7 @@ export function LiveWalletVault({
                               <p className="lv-quote-loading mono">
                                 {activeKaminoFeePreview
                                   ? activeKaminoFeePreview.relayerFee > 0n
-                                    ? `Gateway fee (${activeKaminoFeePreview.feeOnOutput ? 'EXEC_FLAG_FEE_ON_OUTPUT from USDC' : 'from input USDC'}): ${formatUnits(activeKaminoFeePreview.relayerFee, 6)} USDC`
+                                    ? `Gateway fee (${activeKaminoFeePreview.feeOnOutput ? 'from received USDC' : 'from input USDC'}): ${formatUnits(activeKaminoFeePreview.relayerFee, 6)} USDC`
                                     : 'Gateway fee: 0 (sponsored micro-tx)'
                                   : 'Gateway fee quoted automatically on submit.'}
                               </p>
@@ -11168,8 +11297,8 @@ export function LiveWalletVault({
                               }}
                             />
                             <div>
-                              <span className="lv-checkbox-title">Pay relayer from swap output (EXEC_FLAG_FEE_ON_OUTPUT)</span>
-                              <span>Atomic post-CPI deduction from received output tokens when relayed with a non-zero fee.</span>
+                              <span className="lv-checkbox-title">Pay gateway fee from swap output</span>
+                              <span>Deducts the gateway fee automatically from the tokens you receive instead of your input balance.</span>
                             </div>
                           </label>
                         </>
@@ -11216,6 +11345,11 @@ export function LiveWalletVault({
                                         `Lane #${n.laneId} Leaf #${n.leafIndex.toString()} (${formatUnits(n.amount, activeMintDecimals)} ${activeMintMeta.symbol})`,
                                     )
                                     .join(' + ')}
+                                  {stableLaneCounts
+                                    ? activePlannedNotes.every((n) => isNoteEpochSettled(n, stableLaneCounts))
+                                      ? ' · Witness root: stable epoch ring (ROOT_RING_EPOCH)'
+                                      : ' · Witness root: fast slot ring (ROOT_RING_SLOT)'
+                                    : ''}
                                 </span>
                               )}
                             </div>

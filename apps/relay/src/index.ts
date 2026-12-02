@@ -977,12 +977,24 @@ async function handleFeeQuote(request: Request, env: Env): Promise<Response> {
   const rawOp = (u.searchParams.get('op') ?? u.searchParams.get('action') ?? 'withdraw')
     .trim()
     .toLowerCase()
-  const op: AudrenOpKind =
-    rawOp === 'exec' || rawOp === 'exec_escrow' || rawOp === 'swap'
-      ? 'exec_escrow'
-      : rawOp === 'transfer'
-        ? 'transfer'
-        : 'withdraw'
+  let op: AudrenOpKind
+  if (rawOp === 'exec' || rawOp === 'exec_escrow' || rawOp === 'swap') {
+    op = 'exec_escrow'
+  } else if (rawOp === 'transfer') {
+    op = 'transfer'
+  } else if (rawOp === 'withdraw') {
+    op = 'withdraw'
+  } else {
+    return json(
+      request,
+      cfg.corsOrigins,
+      {
+        error: `Invalid op "${rawOp}". Expected "transfer", "withdraw", or "exec_escrow".`,
+        code: 'INVALID_REQUEST',
+      },
+      400,
+    )
+  }
   const rawMintParam = (u.searchParams.get('mint') ?? '').trim()
   const mintOmitted = rawMintParam === ''
   const rawMint = mintOmitted ? WSOL_MINT_STR : rawMintParam
@@ -2894,13 +2906,20 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
         recordFailure: true,
       })
       lockHeld = false
+      // Preserve the innermost `Program <id> failed:` attribution line even when CPI unwind logs exceed 8 lines.
+      const tailLogs = sim.logs.slice(-8)
+      const firstFailIdx = sim.logs.findIndex((l) => /^Program [1-9A-HJ-NP-Za-km-z]{32,44} failed:/.test(l))
+      const attributedLogs =
+        firstFailIdx >= 0 && firstFailIdx < sim.logs.length - 8
+          ? [sim.logs[firstFailIdx]!, ...tailLogs]
+          : tailLogs
       return json(
         request,
         cfg.corsOrigins,
         {
           error: `Transaction simulation failed: ${JSON.stringify(sim.err)}`,
           code: 'SIMULATION_FAILED',
-          logs: sim.logs.slice(-8),
+          logs: attributedLogs,
           unitsConsumed: sim.unitsConsumed,
         },
         400,

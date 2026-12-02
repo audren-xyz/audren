@@ -10,19 +10,45 @@
 
 import type { RouterAccountMeta, RouterSwapInstruction } from './swap.js';
 import {
+  AudrenBalanceProofError,
   BALANCE_PROOF_HTTP_HEADER,
+  decodeBalanceProofHeader,
   encodeBalanceProofHeader,
   sanitizeBalanceProofInputString,
   type ThresholdBalanceProof,
 } from './balance-proof.js';
 
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+function normalizeTimeoutMs(raw: number | undefined, fallback: number): number {
+  if (raw === undefined) return fallback;
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) {
+    throw new RangeError(`timeoutMs must be a non-negative finite number, got ${String(raw)}`);
+  }
+  return Math.min(MAX_TIMEOUT_MS, Math.trunc(raw));
+}
+
 function normalizeHoldingsProofHeaderInput(raw: string): string {
   const cleaned = sanitizeBalanceProofInputString(raw);
-  if (!cleaned) return '';
+  if (!cleaned) {
+    throw new AudrenBalanceProofError(
+      'INVALID_FORMAT',
+      'holdingsProof header string must not be empty',
+    );
+  }
   if (cleaned.startsWith('{')) {
-    const parsed = JSON.parse(cleaned) as ThresholdBalanceProof;
+    let parsed: ThresholdBalanceProof;
+    try {
+      parsed = JSON.parse(cleaned) as ThresholdBalanceProof;
+    } catch (err) {
+      throw new AudrenBalanceProofError('INVALID_FORMAT', 'invalid holdingsProof JSON string', {
+        cause: err,
+      });
+    }
     return encodeBalanceProofHeader(parsed);
   }
+  // Validate compact base64url header strictly so malformed inputs fail fast client-side.
+  decodeBalanceProofHeader(cleaned);
   return cleaned;
 }
 
@@ -321,8 +347,11 @@ export interface AudrenRelayClientOptions {
 }
 
 export interface RelayRequestOptions {
-  /** Optional per-request Mode 3 holdings proof sent as `X-Audren-Holdings-Proof` (overrides constructor `holdingsProof`). */
-  holdingsProof?: ThresholdBalanceProof | string;
+  /**
+   * Optional per-request Mode 3 holdings proof sent as `X-Audren-Holdings-Proof`
+   * (overrides constructor `holdingsProof`; pass `null` to omit a constructor default).
+   */
+  holdingsProof?: ThresholdBalanceProof | string | null;
   /** Additional per-request headers. */
   headers?: HeadersInit;
   /** Optional per-request `AbortSignal`. */
@@ -419,7 +448,7 @@ export class AudrenRelayClient {
       );
     }
     this.baseUrl = `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
-    this.timeoutMs = options?.timeoutMs ?? AUDREN_DEFAULT_RELAY_TIMEOUT_MS;
+    this.timeoutMs = normalizeTimeoutMs(options?.timeoutMs, AUDREN_DEFAULT_RELAY_TIMEOUT_MS);
     this.#customFetch = options?.fetch;
 
     const merged = new Headers();
@@ -438,14 +467,12 @@ export class AudrenRelayClient {
     if (bearerToken) {
       merged.set('authorization', `Bearer ${bearerToken}`);
     }
-    if (options?.holdingsProof) {
+    if (options?.holdingsProof !== undefined) {
       const encoded =
         typeof options.holdingsProof === 'string'
           ? normalizeHoldingsProofHeaderInput(options.holdingsProof)
           : encodeBalanceProofHeader(options.holdingsProof);
-      if (encoded) {
-        merged.set(BALANCE_PROOF_HTTP_HEADER, encoded);
-      }
+      merged.set(BALANCE_PROOF_HTTP_HEADER, encoded);
     }
     const pairs: Array<readonly [string, string]> = [];
     merged.forEach((value, key) => {
@@ -468,24 +495,32 @@ export class AudrenRelayClient {
     return `AudrenRelayClient ${JSON.stringify(this.toJSON())}`;
   }
 
-  private buildHeaders(requestHeaders?: HeadersInit): Headers | undefined {
-    if (this.#defaultHeaders.length === 0 && !requestHeaders) {
+  private buildHeaders(
+    requestHeaders?: HeadersInit,
+    omitHeaders?: ReadonlySet<string>,
+  ): Headers | undefined {
+    if (this.#defaultHeaders.length === 0 && !requestHeaders && !omitHeaders) {
       return undefined;
     }
     const headers = new Headers();
     for (const [key, value] of this.#defaultHeaders) {
+      if (omitHeaders?.has(key.toLowerCase())) continue;
       headers.set(key, value);
     }
     if (requestHeaders) {
       const extra = new Headers(requestHeaders);
       extra.forEach((value, key) => {
+        if (omitHeaders?.has(key.toLowerCase())) return;
         headers.set(key, value);
       });
     }
     return headers;
   }
 
-  private async requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  private async requestJson<T>(
+    path: string,
+    init?: RequestInit & { omitHeaders?: ReadonlySet<string> },
+  ): Promise<T> {
     const controller = new AbortController();
     let timedOut = false;
     const timer =
@@ -505,12 +540,13 @@ export class AudrenRelayClient {
       }
     }
     const fetchFn = this.#customFetch ?? globalThis.fetch;
-    const headers = this.buildHeaders(init?.headers);
+    const { omitHeaders, ...fetchInit } = init ?? {};
+    const headers = this.buildHeaders(fetchInit.headers, omitHeaders);
     let res: Response;
     let text: string;
     try {
       res = await fetchFn(`${this.baseUrl}${path}`, {
-        ...init,
+        ...fetchInit,
         ...(headers ? { headers } : {}),
         redirect: 'manual',
         signal: controller.signal,
@@ -611,27 +647,30 @@ export class AudrenRelayClient {
   private mergeRequestOptions(
     baseHeaders?: Record<string, string>,
     options?: RelayRequestOptions,
-  ): RequestInit | undefined {
+  ): (RequestInit & { omitHeaders?: ReadonlySet<string> }) | undefined {
     if (!baseHeaders && !options) return undefined;
     const headers = new Headers(baseHeaders);
+    let omitHeaders: Set<string> | undefined;
     if (options?.headers) {
       const extra = new Headers(options.headers);
       extra.forEach((value, key) => {
         headers.set(key, value);
       });
     }
-    if (options?.holdingsProof) {
+    if (options?.holdingsProof === null) {
+      headers.delete(BALANCE_PROOF_HTTP_HEADER);
+      omitHeaders = new Set([BALANCE_PROOF_HTTP_HEADER.toLowerCase()]);
+    } else if (options?.holdingsProof !== undefined) {
       const encoded =
         typeof options.holdingsProof === 'string'
           ? normalizeHoldingsProofHeaderInput(options.holdingsProof)
           : encodeBalanceProofHeader(options.holdingsProof);
-      if (encoded) {
-        headers.set(BALANCE_PROOF_HTTP_HEADER, encoded);
-      }
+      headers.set(BALANCE_PROOF_HTTP_HEADER, encoded);
     }
     const hasHeaders = Array.from(headers.keys()).length > 0;
     return {
       ...(hasHeaders ? { headers } : {}),
+      ...(omitHeaders ? { omitHeaders } : {}),
       ...(options?.signal ? { signal: options.signal } : {}),
     };
   }
@@ -656,12 +695,18 @@ export class AudrenRelayClient {
    * gateway. Fetch swap routes directly from your chosen DEX aggregator (or app backend) and submit
    * `Tag 6 ExecViaEscrow` through `getFeeQuote` + `submitRelayedInstruction`.
    */
-  async getAggregators(): Promise<Record<string, unknown>> {
-    return this.requestJson<Record<string, unknown>>('/v1/aggregators');
+  async getAggregators(options?: RelayRequestOptions): Promise<Record<string, unknown>> {
+    return this.requestJson<Record<string, unknown>>(
+      '/v1/aggregators',
+      this.mergeRequestOptions(undefined, options),
+    );
   }
 
-  async getStats(): Promise<Record<string, unknown>> {
-    return this.requestJson<Record<string, unknown>>('/v1/stats');
+  async getStats(options?: RelayRequestOptions): Promise<Record<string, unknown>> {
+    return this.requestJson<Record<string, unknown>>(
+      '/v1/stats',
+      this.mergeRequestOptions(undefined, options),
+    );
   }
 
   async getFeeQuote(
@@ -707,7 +752,10 @@ export class AudrenRelayClient {
    * Quote swaps directly via your DEX aggregator (e.g., Jupiter `/swap/v1/quote`) and price fees
    * via `getFeeQuote({ op: 'exec_escrow', ... })`.
    */
-  async quoteSwap(params: RelaySwapQuoteRequest): Promise<RelaySwapQuoteResponse> {
+  async quoteSwap(
+    params: RelaySwapQuoteRequest,
+    options?: RelayRequestOptions,
+  ): Promise<RelaySwapQuoteResponse> {
     const qs = new URLSearchParams({
       inputMint: params.inputMint,
       outputMint: params.outputMint,
@@ -723,7 +771,10 @@ export class AudrenRelayClient {
       ...(params.includeFee !== undefined ? { includeFee: String(params.includeFee) } : {}),
       ...(params.relayerPubkey ? { relayerPubkey: params.relayerPubkey } : {}),
     });
-    return this.requestJson<RelaySwapQuoteResponse>(`/v1/swap/quote?${qs.toString()}`);
+    return this.requestJson<RelaySwapQuoteResponse>(
+      `/v1/swap/quote?${qs.toString()}`,
+      this.mergeRequestOptions(undefined, options),
+    );
   }
 
   /**
@@ -733,16 +784,17 @@ export class AudrenRelayClient {
    */
   async buildSwapInstructions(
     params: RelaySwapInstructionsRequest,
-    options?: {
+    options?: RelayRequestOptions & {
       /** Approved router program IDs (defaults to `AUDREN_AUDITED_SWAP_ROUTERS` fail-closed). */
       allowedRouterPrograms?: readonly string[];
       /** Explicitly opt out of router program allowlist validation (use with caution). */
       allowUnverifiedRouter?: boolean;
     },
   ): Promise<RelaySwapInstructionsResponse> {
+    const reqInit = this.mergeRequestOptions({ 'content-type': 'application/json' }, options);
     const res = await this.requestJson<RelaySwapInstructionsResponse>('/v1/swap/instructions', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      ...reqInit,
       body: JSON.stringify(params),
     });
     if (!options?.allowUnverifiedRouter) {

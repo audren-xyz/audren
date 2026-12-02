@@ -12,7 +12,8 @@ export function PrivacyExperience() {
 
       <main>
         {/* HERO */}
-        <section className={`container ${styles.hero}`}>
+        <section className={styles.hero}>
+          <div className="container">
           <Link href="/" className={styles.backLink}>
             <ArrowLeft size={13} /> audren.xyz
           </Link>
@@ -24,10 +25,12 @@ export function PrivacyExperience() {
               service providers can observe, and what lands on Solana.
             </p>
           </div>
+          </div>
         </section>
 
         {/* VISUAL 3-ZONE DATA BOUNDARY MAP */}
-        <section className={`container ${styles.section}`}>
+        <section className={styles.section}>
+          <div className="container">
           <div className={styles.sectionIntro}>
             <div>
               <h2>Three separate visibility zones.</h2>
@@ -47,6 +50,7 @@ export function PrivacyExperience() {
               <span className={styles.stageMeta}>Spending keys never leave your device</span>
             </div>
             <DataBoundaryMap />
+          </div>
           </div>
         </section>
 
