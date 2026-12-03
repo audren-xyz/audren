@@ -46,12 +46,16 @@ pub const SUBROOT_MAGIC: [u8; 8] = *b"AUD1SR01";
 pub const MEMO_MAGIC: [u8; 8] = *b"AUD1MM01";
 pub const NF_PAGE_MAGIC: [u8; 8] = *b"AUD1NF01";
 pub const ROOTS_MAGIC: [u8; 8] = *b"AUD1RT01";
+pub const GUARDIAN_MAGIC: [u8; 8] = *b"AUD1GD01";
+pub const VAULT_GUARD_MAGIC: [u8; 8] = *b"AUD1VG01";
 pub const DYN_MEMO_MAGIC: [u8; 8] = *b"AUD1DYN1";
 pub const DYN_REFUND_MAGIC: [u8; 8] = *b"AUD1RFD1";
 
 /// Fixed account byte lengths (all `<= 10,240 B`, zero `realloc`).
 pub const POOL_STATE_LEN: usize = 128;
 pub const SENTINEL_LEN: usize = 16;
+pub const GUARDIAN_LEN: usize = 64;
+pub const VAULT_GUARD_LEN: usize = 96;
 pub const LANE_STATE_LEN: usize = 64 + 32 + (LANE_DEPTH_4ARY * 3 * 32); // 1,824 B
 pub const SUBTREE_PAGE_LEN: usize = 64 + (SUBTREE_LEAVES * 32); // 8,256 B
 pub const SUBROOT_PAGE_LEN: usize = 64 + (SUBROOTS_PER_PAGE * 32); // 9,664 B
@@ -64,6 +68,8 @@ pub const ROOT_HISTORY_LEN: usize = 192
     + (EPOCH_RING_LEN * ROOT_ENTRY_LEN); // 10,216 B
 
 const _: () = assert!(POOL_STATE_LEN == 128);
+const _: () = assert!(GUARDIAN_LEN == 64 && GUARDIAN_LEN <= MAX_CPI_ACCOUNT_ALLOC);
+const _: () = assert!(VAULT_GUARD_LEN == 96 && VAULT_GUARD_LEN <= MAX_CPI_ACCOUNT_ALLOC);
 const _: () = assert!(LANE_STATE_LEN == 1_824);
 const _: () = assert!(SUBTREE_PAGE_LEN == 8_256 && SUBTREE_PAGE_LEN <= MAX_CPI_ACCOUNT_ALLOC);
 const _: () = assert!(SUBROOT_PAGE_LEN == 9_664 && SUBROOT_PAGE_LEN <= MAX_CPI_ACCOUNT_ALLOC);
@@ -85,7 +91,29 @@ pub const PL_OFF_AUTHORITY: usize = 32; // 32
 pub const PL_OFF_VAULT_AUTH_BUMP: usize = 64; // 1 (65..72 reserved [0; 7])
 pub const PL_OFF_NOTE_RENT_FEE: usize = 72; // 8 (u64)
 pub const PL_OFF_NF_RENT_FEE: usize = 80; // 8 (u64)
-pub const PL_OFF_PENDING_AUTHORITY: usize = 88; // 32 (120..128 reserved [0; 8])
+pub const PL_OFF_PENDING_AUTHORITY: usize = 88; // 32
+pub const PL_OFF_AUTHORITY_EPOCH: usize = 120; // 4 (u32, incremented on AcceptAuthority; 124..128 reserved [0; 4])
+
+// --- PoolGuardian offsets (64 B) ---
+pub const GD_OFF_MAGIC: usize = 0; // 8 ("AUD1GD01")
+pub const GD_OFF_VERSION: usize = 8; // 1
+pub const GD_OFF_BUMP: usize = 9; // 1 (10..12 pad)
+pub const GD_OFF_POOL_ID: usize = 12; // 4 (u32)
+pub const GD_OFF_GUARDIAN: usize = 16; // 32 ([0; 32] = disabled)
+pub const GD_OFF_AUTHORITY_EPOCH: usize = 48; // 4 (u32, must match PoolState.authority_epoch; 52..64 reserved [0; 12])
+
+// --- VaultGuard offsets (96 B) ---
+pub const VG_OFF_MAGIC: usize = 0; // 8 ("AUD1VG01")
+pub const VG_OFF_VERSION: usize = 8; // 1
+pub const VG_OFF_BUMP: usize = 9; // 1
+pub const VG_OFF_ENABLED: usize = 10; // 1 (0 | 1; 11 pad)
+pub const VG_OFF_POOL_ID: usize = 12; // 4 (u32)
+pub const VG_OFF_MINT: usize = 16; // 32
+pub const VG_OFF_MAX_OUTFLOW: usize = 48; // 8 (u64)
+pub const VG_OFF_WINDOW_SLOTS: usize = 56; // 8 (u64)
+pub const VG_OFF_USED_OUTFLOW: usize = 64; // 8 (u64)
+pub const VG_OFF_LAST_SLOT: usize = 72; // 8 (u64)
+pub const VG_OFF_MAX_SINGLE_TX: usize = 80; // 8 (u64; 0 = unlimited up to max_outflow; 88..96 reserved)
 
 // --- LaneRentVault sentinel offsets (16 B) ---
 pub const SN_OFF_MAGIC: usize = 0; // 8
@@ -225,7 +253,8 @@ pub fn read_32(b: &[u8], off: usize) -> Bytes32 {
 pub struct PoolState {
     pub version: u8,
     pub bump: u8,
-    pub paused: bool,
+    /// Operational pause level: `0` (`PAUSE_OPEN`), `1` (`PAUSE_SOFT`), or `2` (`PAUSE_HARD_FREEZE`).
+    pub paused: u8,
     pub active_lanes: u8,
     pub pool_id: u32,
     pub root_epoch_interval: u64,
@@ -234,6 +263,7 @@ pub struct PoolState {
     pub note_rent_fee: u64,
     pub nf_rent_fee: u64,
     pub pending_authority: Bytes32,
+    pub authority_epoch: u32,
 }
 
 impl PoolState {
@@ -242,11 +272,11 @@ impl PoolState {
             return None;
         }
         let version = data[PL_OFF_VERSION];
-        let paused_raw = data[PL_OFF_PAUSED];
+        let paused = data[PL_OFF_PAUSED];
         let active_lanes = data[PL_OFF_ACTIVE_LANES];
         let root_epoch_interval = read_u64(data, PL_OFF_ROOT_EPOCH_INTERVAL);
         if version != PROTOCOL_VERSION
-            || paused_raw > 1
+            || paused > crate::instruction::PAUSE_HARD_FREEZE
             || (active_lanes as usize) > NUM_LANES
             || !(1..=MAX_ROOT_EPOCH_INTERVAL).contains(&root_epoch_interval)
         {
@@ -255,7 +285,7 @@ impl PoolState {
         Some(Self {
             version,
             bump: data[PL_OFF_BUMP],
-            paused: paused_raw != 0,
+            paused,
             active_lanes,
             pool_id: read_u32(data, PL_OFF_POOL_ID),
             root_epoch_interval,
@@ -264,7 +294,162 @@ impl PoolState {
             note_rent_fee: read_u64(data, PL_OFF_NOTE_RENT_FEE),
             nf_rent_fee: read_u64(data, PL_OFF_NF_RENT_FEE),
             pending_authority: read_32(data, PL_OFF_PENDING_AUTHORITY),
+            authority_epoch: read_u32(data, PL_OFF_AUTHORITY_EPOCH),
         })
+    }
+
+    #[inline(always)]
+    pub const fn is_paused(&self) -> bool {
+        self.paused != crate::instruction::PAUSE_OPEN
+    }
+
+    #[inline(always)]
+    pub const fn is_hard_frozen(&self) -> bool {
+        self.paused == crate::instruction::PAUSE_HARD_FREEZE
+    }
+}
+
+/// Decoded `PoolGuardian` (`64 B`) — pause-escalation-only emergency responder PDA.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolGuardian {
+    pub version: u8,
+    pub bump: u8,
+    pub pool_id: u32,
+    pub guardian: Bytes32,
+    pub authority_epoch: u32,
+}
+
+impl PoolGuardian {
+    pub fn decode(data: &[u8]) -> Option<Self> {
+        if data.len() != GUARDIAN_LEN || data[GD_OFF_MAGIC..GD_OFF_MAGIC + 8] != GUARDIAN_MAGIC {
+            return None;
+        }
+        let version = data[GD_OFF_VERSION];
+        if version != PROTOCOL_VERSION {
+            return None;
+        }
+        Some(Self {
+            version,
+            bump: data[GD_OFF_BUMP],
+            pool_id: read_u32(data, GD_OFF_POOL_ID),
+            guardian: read_32(data, GD_OFF_GUARDIAN),
+            authority_epoch: read_u32(data, GD_OFF_AUTHORITY_EPOCH),
+        })
+    }
+}
+
+/// Decoded `VaultGuard` (`96 B`) — per-mint rolling gross-outflow token-bucket circuit breaker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VaultGuard {
+    pub version: u8,
+    pub bump: u8,
+    pub enabled: bool,
+    pub pool_id: u32,
+    pub mint: Bytes32,
+    pub max_outflow: u64,
+    pub window_slots: u64,
+    pub used_outflow: u64,
+    pub last_slot: u64,
+    pub max_single_tx: u64,
+}
+
+impl VaultGuard {
+    pub fn decode(data: &[u8]) -> Option<Self> {
+        if data.len() != VAULT_GUARD_LEN
+            || data[VG_OFF_MAGIC..VG_OFF_MAGIC + 8] != VAULT_GUARD_MAGIC
+        {
+            return None;
+        }
+        let version = data[VG_OFF_VERSION];
+        let enabled_raw = data[VG_OFF_ENABLED];
+        if version != PROTOCOL_VERSION || enabled_raw > 1 {
+            return None;
+        }
+        Some(Self {
+            version,
+            bump: data[VG_OFF_BUMP],
+            enabled: enabled_raw == 1,
+            pool_id: read_u32(data, VG_OFF_POOL_ID),
+            mint: read_32(data, VG_OFF_MINT),
+            max_outflow: read_u64(data, VG_OFF_MAX_OUTFLOW),
+            window_slots: read_u64(data, VG_OFF_WINDOW_SLOTS),
+            used_outflow: read_u64(data, VG_OFF_USED_OUTFLOW),
+            last_slot: read_u64(data, VG_OFF_LAST_SLOT),
+            max_single_tx: read_u64(data, VG_OFF_MAX_SINGLE_TX),
+        })
+    }
+
+    /// Compute decayed `used_outflow` at `now_slot` under this guard's current parameters
+    /// (used when materializing prior debt before reconfiguring `VaultGuard`).
+    #[inline]
+    pub fn decayed_used(&self, now_slot: u64) -> u64 {
+        if !self.enabled
+            || self.max_outflow == 0
+            || self.window_slots == 0
+            || self.window_slots > crate::MAX_VAULT_GUARD_WINDOW_SLOTS
+        {
+            return self.used_outflow;
+        }
+        let elapsed = now_slot.saturating_sub(self.last_slot);
+        if elapsed >= self.window_slots {
+            0
+        } else {
+            let recovered = ((self.max_outflow as u128) * (elapsed as u128)
+                / (self.window_slots as u128)) as u64;
+            self.used_outflow.saturating_sub(recovered)
+        }
+    }
+
+    /// Evaluate a gross public outflow of `amount` at `now_slot` against this `VaultGuard`.
+    ///
+    /// Returns `Some((next_used_outflow, next_last_slot))` if permitted, or `None` if the
+    /// cap or configuration invariants are violated (`AudrenError::OutflowCapExceeded`).
+    /// Uses pure integer `u128` arithmetic with zero sub-slot rounding starvation: `last_slot`
+    /// only advances by the integer slots actually consumed by `recovered` tokens (preserving
+    /// fractional elapsed slots for future transactions).
+    #[inline]
+    pub fn evaluate_outflow(&self, amount: u64, now_slot: u64) -> Option<(u64, u64)> {
+        if !self.enabled {
+            return Some((self.used_outflow, self.last_slot));
+        }
+        if self.max_outflow == 0
+            || self.window_slots == 0
+            || self.window_slots > crate::MAX_VAULT_GUARD_WINDOW_SLOTS
+        {
+            return None;
+        }
+        if self.max_single_tx > 0 && amount > self.max_single_tx {
+            return None;
+        }
+        let elapsed = now_slot.saturating_sub(self.last_slot);
+        let (current_used, new_last_slot) = if elapsed >= self.window_slots {
+            (0u64, now_slot.max(self.last_slot))
+        } else {
+            let recovered = ((self.max_outflow as u128) * (elapsed as u128)
+                / (self.window_slots as u128)) as u64;
+            if recovered >= self.used_outflow {
+                (0u64, now_slot.max(self.last_slot))
+            } else if recovered > 0 {
+                // `div_ceil` guarantees `1 <= consumed_slots <= elapsed` (never exceeds `now_slot`
+                // and never rounds down to 0 when `max_outflow > window_slots`, making same-slot
+                // multi-tx recovery replay impossible while bounding cumulative recovery <= M*dt/W).
+                let consumed_slots = ((recovered as u128) * (self.window_slots as u128))
+                    .div_ceil(self.max_outflow as u128) as u64;
+                (
+                    self.used_outflow - recovered,
+                    self.last_slot.saturating_add(consumed_slots),
+                )
+            } else {
+                // `recovered == 0 && recovered < self.used_outflow` implies `self.used_outflow > 0`,
+                // so preserve `self.last_slot` to retain sub-unit elapsed slots.
+                (self.used_outflow, self.last_slot)
+            }
+        };
+        let next_used = current_used.checked_add(amount)?;
+        if next_used > self.max_outflow {
+            return None;
+        }
+        Some((next_used, new_last_slot))
     }
 }
 
@@ -689,7 +874,7 @@ mod tests {
 
     #[test]
     fn decoders_enforce_strict_protocol_bounds() {
-        // PoolState: strict version, paused (0|1), active_lanes <= 16, and root_epoch_interval (1..=256)
+        // PoolState: strict version, paused (0..=2), active_lanes <= 16, and root_epoch_interval (1..=256)
         let mut pool = [0u8; POOL_STATE_LEN];
         pool[0..8].copy_from_slice(&POOL_MAGIC);
         pool[PL_OFF_VERSION] = PROTOCOL_VERSION;
@@ -704,7 +889,7 @@ mod tests {
         assert!(PoolState::decode(&bad_pool).is_none());
 
         let mut bad_pool = pool;
-        bad_pool[PL_OFF_PAUSED] = 2;
+        bad_pool[PL_OFF_PAUSED] = 3;
         assert!(PoolState::decode(&bad_pool).is_none());
 
         let mut bad_pool = pool;
@@ -878,5 +1063,179 @@ mod tests {
         assert!(decode_epoch_ring_entry(&zero_buf, 0).is_none());
         assert!(decode_slot_ring_entry(&base, 0).is_some());
         assert!(decode_epoch_ring_entry(&base, 0).is_some());
+    }
+
+    #[test]
+    fn pool_state_pause_levels_and_guardian_decode() {
+        let mut raw = [0u8; POOL_STATE_LEN];
+        raw[PL_OFF_MAGIC..PL_OFF_MAGIC + 8].copy_from_slice(&POOL_MAGIC);
+        raw[PL_OFF_VERSION] = PROTOCOL_VERSION;
+        raw[PL_OFF_BUMP] = 250;
+        raw[PL_OFF_ACTIVE_LANES] = 4;
+        raw[PL_OFF_ROOT_EPOCH_INTERVAL..PL_OFF_ROOT_EPOCH_INTERVAL + 8]
+            .copy_from_slice(&32u64.to_le_bytes());
+
+        for lvl in 0..=2u8 {
+            raw[PL_OFF_PAUSED] = lvl;
+            let ps = PoolState::decode(&raw).expect("valid pause level");
+            assert_eq!(ps.paused, lvl);
+            assert_eq!(ps.is_paused(), lvl != 0);
+            assert_eq!(ps.is_hard_frozen(), lvl == 2);
+        }
+        raw[PL_OFF_PAUSED] = 3;
+        assert!(PoolState::decode(&raw).is_none());
+
+        let mut gd = [0u8; GUARDIAN_LEN];
+        gd[GD_OFF_MAGIC..GD_OFF_MAGIC + 8].copy_from_slice(&GUARDIAN_MAGIC);
+        gd[GD_OFF_VERSION] = PROTOCOL_VERSION;
+        gd[GD_OFF_BUMP] = 251;
+        gd[GD_OFF_POOL_ID..GD_OFF_POOL_ID + 4].copy_from_slice(&7u32.to_le_bytes());
+        gd[GD_OFF_GUARDIAN..GD_OFF_GUARDIAN + 32].copy_from_slice(&[0x42u8; 32]);
+        let decoded = PoolGuardian::decode(&gd).expect("valid guardian");
+        assert_eq!(decoded.pool_id, 7);
+        assert_eq!(decoded.guardian, [0x42u8; 32]);
+        gd[GD_OFF_VERSION] = 2;
+        assert!(PoolGuardian::decode(&gd).is_none());
+    }
+
+    #[test]
+    fn vault_guard_token_bucket_soundness_and_edge_cases() {
+        // 1. Disabled guard always passes without mutating state
+        let disabled = VaultGuard {
+            version: PROTOCOL_VERSION,
+            bump: 255,
+            enabled: false,
+            pool_id: 0,
+            mint: [1u8; 32],
+            max_outflow: 0,
+            window_slots: 0,
+            used_outflow: 50,
+            last_slot: 100,
+            max_single_tx: 0,
+        };
+        assert_eq!(disabled.evaluate_outflow(u64::MAX, 200), Some((50, 100)));
+
+        // 2. Non-divisible high-rate bucket (max_outflow = 1000, window_slots = 3):
+        //    proves same-slot replay CANNOT drain tokens past rate limit!
+        let mut vg = VaultGuard {
+            version: PROTOCOL_VERSION,
+            bump: 255,
+            enabled: true,
+            pool_id: 0,
+            mint: [2u8; 32],
+            max_outflow: 1_000,
+            window_slots: 3,
+            used_outflow: 1_000,
+            last_slot: 100,
+            max_single_tx: 500,
+        };
+        // Exceeds per-tx cap
+        assert!(vg.evaluate_outflow(501, 103).is_none());
+        // Slot 101: recovers floor(1000 * 1 / 3) = 333, advances last_slot by ceil(333*3/1000) = 1
+        let (used1, slot1) = vg.evaluate_outflow(333, 101).expect("333 fits");
+        assert_eq!(used1, 1_000);
+        assert_eq!(slot1, 101);
+        vg.used_outflow = used1;
+        vg.last_slot = slot1;
+        // Second tx in SAME slot 101 must fail even for 1 token!
+        assert!(vg.evaluate_outflow(1, 101).is_none());
+        // After full window (>= 3 slots), bucket resets cleanly to 0
+        let (used2, slot2) = vg.evaluate_outflow(500, 104).expect("full window reset");
+        assert_eq!(used2, 500);
+        assert_eq!(slot2, 104);
+
+        // 3. Low-rate bucket (max_outflow = 100, window_slots = 1000):
+        //    proves sub-slot ticks do NOT starve recovery!
+        let mut slow = VaultGuard {
+            version: PROTOCOL_VERSION,
+            bump: 255,
+            enabled: true,
+            pool_id: 0,
+            mint: [3u8; 32],
+            max_outflow: 100,
+            window_slots: 1_000,
+            used_outflow: 50,
+            last_slot: 0,
+            max_single_tx: 0,
+        };
+        // At slot 5: recovered = 0, last_slot MUST remain 0 so progress isn't lost
+        let (u5, s5) = slow.evaluate_outflow(10, 5).expect("10 fits");
+        assert_eq!(u5, 60);
+        assert_eq!(s5, 0);
+        slow.used_outflow = u5;
+        slow.last_slot = s5;
+        // At slot 15: elapsed = 15, recovers 1, consumed_slots = 10 -> last_slot = 10 (keeps 5 fractional slots)
+        let (u15, s15) = slow.evaluate_outflow(0, 15).expect("0 fits");
+        assert_eq!(u15, 59);
+        assert_eq!(s15, 10);
+
+        // 4. u64::MAX extreme values with MAX_VAULT_GUARD_WINDOW_SLOTS never overflow u128,
+        //    and window_slots > MAX_VAULT_GUARD_WINDOW_SLOTS fails closed.
+        let extreme = VaultGuard {
+            version: PROTOCOL_VERSION,
+            bump: 255,
+            enabled: true,
+            pool_id: 0,
+            mint: [4u8; 32],
+            max_outflow: u64::MAX,
+            window_slots: crate::MAX_VAULT_GUARD_WINDOW_SLOTS,
+            used_outflow: u64::MAX,
+            last_slot: 0,
+            max_single_tx: 0,
+        };
+        let expected_rec =
+            ((u64::MAX as u128) * 10u128 / (crate::MAX_VAULT_GUARD_WINDOW_SLOTS as u128)) as u64;
+        let (ue, se) = extreme.evaluate_outflow(expected_rec, 10).expect("no u128 overflow");
+        assert_eq!(ue, u64::MAX);
+        assert_eq!(se, 10);
+        assert!(extreme.evaluate_outflow(expected_rec + 1, 10).is_none());
+
+        let mut bad_win = extreme;
+        bad_win.window_slots = crate::MAX_VAULT_GUARD_WINDOW_SLOTS + 1;
+        assert!(bad_win.evaluate_outflow(1, 10).is_none());
+        assert_eq!(bad_win.decayed_used(10), bad_win.used_outflow);
+        bad_win.window_slots = u64::MAX;
+        assert!(bad_win.evaluate_outflow(1, 10).is_none());
+        assert_eq!(bad_win.decayed_used(10), bad_win.used_outflow);
+
+        // 4b. Lagging off-chain now_slot < last_slot NEVER regresses last_slot backwards
+        let idle = VaultGuard {
+            version: PROTOCOL_VERSION,
+            bump: 255,
+            enabled: true,
+            pool_id: 0,
+            mint: [5u8; 32],
+            max_outflow: 1_000,
+            window_slots: 100,
+            used_outflow: 0,
+            last_slot: 500,
+            max_single_tx: 0,
+        };
+        let (u_lag, s_lag) = idle.evaluate_outflow(10, 490).expect("idle lag ok");
+        assert_eq!(u_lag, 10);
+        assert_eq!(s_lag, 500, "last_slot must stay monotonic when now_slot < last_slot");
+
+        // 5. Decode validation
+        let mut raw = [0u8; VAULT_GUARD_LEN];
+        raw[VG_OFF_MAGIC..VG_OFF_MAGIC + 8].copy_from_slice(&VAULT_GUARD_MAGIC);
+        raw[VG_OFF_VERSION] = PROTOCOL_VERSION;
+        raw[VG_OFF_BUMP] = 252;
+        raw[VG_OFF_ENABLED] = 1;
+        raw[VG_OFF_POOL_ID..VG_OFF_POOL_ID + 4].copy_from_slice(&0u32.to_le_bytes());
+        raw[VG_OFF_MINT..VG_OFF_MINT + 32].copy_from_slice(&[9u8; 32]);
+        raw[VG_OFF_MAX_OUTFLOW..VG_OFF_MAX_OUTFLOW + 8].copy_from_slice(&1_000u64.to_le_bytes());
+        raw[VG_OFF_WINDOW_SLOTS..VG_OFF_WINDOW_SLOTS + 8].copy_from_slice(&3_600u64.to_le_bytes());
+        raw[VG_OFF_USED_OUTFLOW..VG_OFF_USED_OUTFLOW + 8].copy_from_slice(&250u64.to_le_bytes());
+        raw[VG_OFF_LAST_SLOT..VG_OFF_LAST_SLOT + 8].copy_from_slice(&999u64.to_le_bytes());
+        raw[VG_OFF_MAX_SINGLE_TX..VG_OFF_MAX_SINGLE_TX + 8].copy_from_slice(&500u64.to_le_bytes());
+        let decoded = VaultGuard::decode(&raw).expect("valid vault guard");
+        assert!(decoded.enabled);
+        assert_eq!(decoded.max_outflow, 1_000);
+        assert_eq!(decoded.window_slots, 3_600);
+        assert_eq!(decoded.used_outflow, 250);
+        assert_eq!(decoded.last_slot, 999);
+        assert_eq!(decoded.max_single_tx, 500);
+        raw[VG_OFF_ENABLED] = 2;
+        assert!(VaultGuard::decode(&raw).is_none());
     }
 }

@@ -12,9 +12,11 @@ import {
   TAG_INIT_ROOT_HISTORY,
   TAG_TRANSACT,
   VK_ID_DEFAULT,
+  deriveGuardianPda,
   derivePoolPda,
   deriveRootsPda,
   deriveVaultAuthPda,
+  deriveVaultGuardPda,
   extractNullifierPdas,
   parseExecEscrowMeta,
   parseTransactMeta,
@@ -352,8 +354,34 @@ function validateSingleAudrenPayload(
     }
     if (transactMeta.hasTrailingHookAccounts) {
       const vaultAuth0Pda = deriveVaultAuthPda(0).address
-      const forbiddenHookAccounts = [AUDREN_PROGRAM_ID, ELGAMAL_REGISTRY_ID, pool0Pda, roots0Pda, vaultAuth0Pda]
-      for (let i = 18; i < decodedAccounts.length; i++) {
+      const guardian0Pda = deriveGuardianPda(0).address
+      const forbiddenHookAccounts: Uint8Array[] = [
+        AUDREN_PROGRAM_ID,
+        ELGAMAL_REGISTRY_ID,
+        pool0Pda,
+        roots0Pda,
+        vaultAuth0Pda,
+        guardian0Pda,
+      ]
+      if (transactMeta.vaultAta) {
+        forbiddenHookAccounts.push(base58Decode(transactMeta.vaultAta))
+      }
+      if (transactMeta.relayerFee > 0n && transactMeta.feeRecipient) {
+        forbiddenHookAccounts.push(base58Decode(transactMeta.feeRecipient))
+      }
+      if (transactMeta.vaultGuard) {
+        forbiddenHookAccounts.push(base58Decode(transactMeta.vaultGuard))
+      }
+      if (transactMeta.nextSub) forbiddenHookAccounts.push(base58Decode(transactMeta.nextSub))
+      if (transactMeta.nextMemo) forbiddenHookAccounts.push(base58Decode(transactMeta.nextMemo))
+      if (transactMeta.nextNf) forbiddenHookAccounts.push(base58Decode(transactMeta.nextNf))
+      for (let k = 3; k <= 10; k++) {
+        const corePk = decodedAccounts[k]?.pubkey
+        if (!corePk) continue
+        if (k === 4 && bytesEqual(corePk, SYSTEM_PROGRAM_ID)) continue
+        forbiddenHookAccounts.push(corePk)
+      }
+      for (let i = transactMeta.trailingHookAccountsStartIdx; i < decodedAccounts.length; i++) {
         const pk = decodedAccounts[i]!.pubkey
         if (forbiddenHookAccounts.some((fk) => bytesEqual(pk, fk))) {
           throw new FirewallError(
@@ -414,12 +442,18 @@ function validateSingleAudrenPayload(
       )
     }
     const vaultAuth0Pda = deriveVaultAuthPda(0).address
+    const guardian0Pda = deriveGuardianPda(0).address
+    const vaultGuardInBytes = base58Decode(execMeta.vaultGuardIn)
+    const vaultGuardOutBytes = deriveVaultGuardPda(0, base58Decode(execMeta.mintOut)).address
     const vaultInBytes = base58Decode(execMeta.vaultIn)
     const vaultOutBytes = base58Decode(execMeta.vaultOut)
     const forbiddenRouterAccounts: Uint8Array[] = [
       AUDREN_PROGRAM_ID,
       ELGAMAL_REGISTRY_ID,
       pool0Pda,
+      guardian0Pda,
+      vaultGuardInBytes,
+      vaultGuardOutBytes,
       vaultAuth0Pda,
       vaultInBytes,
       vaultOutBytes,
@@ -430,6 +464,9 @@ function validateSingleAudrenPayload(
     if (execMeta.relayerFee > 0n && execMeta.feeRecipient) {
       forbiddenRouterAccounts.push(base58Decode(execMeta.feeRecipient))
     }
+    if (execMeta.nextSub) forbiddenRouterAccounts.push(base58Decode(execMeta.nextSub))
+    if (execMeta.nextMemo) forbiddenRouterAccounts.push(base58Decode(execMeta.nextMemo))
+    if (execMeta.nextNf) forbiddenRouterAccounts.push(base58Decode(execMeta.nextNf))
     for (let k = 3; k <= 10; k++) {
       const corePk = decodedAccounts[k]!.pubkey
       // Skip SYSTEM_PROGRAM_ID placeholder at accounts[4] in economy 1-input mode.
@@ -544,6 +581,7 @@ export function validateRelaySubmission(
 
   const pool0Pda = derivePoolPda(0).address
   const roots0Pda = deriveRootsPda(0).address
+  const guardian0Pda = deriveGuardianPda(0).address
   const vaultAuthPda = deriveVaultAuthPda(0).address
   const vaultAuthB58 = base58Encode(vaultAuthPda)
   const relayerPoolWsolAtas = poolPubkeys.map((pk) =>
@@ -663,6 +701,13 @@ export function validateRelaySubmission(
   const FORBIDDEN_PRE_IX_PROGRAMS = FORBIDDEN_CPI_TARGET_PROGRAMS
   const execVaultInBytes = execMeta ? base58Decode(execMeta.vaultIn) : null
   const execVaultOutBytes = execMeta ? base58Decode(execMeta.vaultOut) : null
+  const execVaultGuardInBytes = execMeta ? base58Decode(execMeta.vaultGuardIn) : null
+  const execVaultGuardOutBytes = execMeta
+    ? deriveVaultGuardPda(0, base58Decode(execMeta.mintOut)).address
+    : null
+  const withdrawVaultGuardBytes = transactMeta?.vaultGuard
+    ? base58Decode(transactMeta.vaultGuard)
+    : null
   const relayerPoolExecInAtas = execMeta
     ? poolPubkeys.map((pk) =>
         deriveAta(pk, base58Decode(execMeta.tokenProgIn), base58Decode(execMeta.mintIn)),
@@ -701,7 +746,7 @@ export function validateRelaySubmission(
             ),
           )
         : []
-    for (let i = 18; i < single.decodedAccounts.length; i++) {
+    for (let i = transactMeta.trailingHookAccountsStartIdx; i < single.decodedAccounts.length; i++) {
       const pk = single.decodedAccounts[i]!.pubkey
       if (bytesEqual(pk, ELGAMAL_REGISTRY_ID)) {
         throw new FirewallError(
@@ -808,9 +853,12 @@ export function validateRelaySubmission(
           poolPubkeys.some((p) => bytesEqual(pk, p)) ||
           bytesEqual(pk, pool0Pda) ||
           bytesEqual(pk, roots0Pda) ||
+          bytesEqual(pk, guardian0Pda) ||
           bytesEqual(pk, vaultAuthPda) ||
           (execVaultInBytes !== null && bytesEqual(pk, execVaultInBytes)) ||
           (execVaultOutBytes !== null && bytesEqual(pk, execVaultOutBytes)) ||
+          (execVaultGuardInBytes !== null && bytesEqual(pk, execVaultGuardInBytes)) ||
+          (execVaultGuardOutBytes !== null && bytesEqual(pk, execVaultGuardOutBytes)) ||
           relayerPoolWsolAtas.some((ata) => bytesEqual(pk, ata)) ||
           relayerPoolExecInAtas.some((ata) => bytesEqual(pk, ata)) ||
           relayerPoolExecOutAtas.some((ata) => bytesEqual(pk, ata))
@@ -881,10 +929,25 @@ export function validateRelaySubmission(
       if (
         bytesEqual(ownerBytes, roots0Pda) ||
         bytesEqual(mintBytes, roots0Pda) ||
-        bytesEqual(ata, roots0Pda)
+        bytesEqual(ata, roots0Pda) ||
+        bytesEqual(ownerBytes, guardian0Pda) ||
+        bytesEqual(mintBytes, guardian0Pda) ||
+        bytesEqual(ata, guardian0Pda) ||
+        (execVaultGuardInBytes !== null &&
+          (bytesEqual(ownerBytes, execVaultGuardInBytes) ||
+            bytesEqual(mintBytes, execVaultGuardInBytes) ||
+            bytesEqual(ata, execVaultGuardInBytes))) ||
+        (execVaultGuardOutBytes !== null &&
+          (bytesEqual(ownerBytes, execVaultGuardOutBytes) ||
+            bytesEqual(mintBytes, execVaultGuardOutBytes) ||
+            bytesEqual(ata, execVaultGuardOutBytes))) ||
+        (withdrawVaultGuardBytes !== null &&
+          (bytesEqual(ownerBytes, withdrawVaultGuardBytes) ||
+            bytesEqual(mintBytes, withdrawVaultGuardBytes) ||
+            bytesEqual(ata, withdrawVaultGuardBytes)))
       ) {
         throw new FirewallError(
-          'setupAtas cannot reference Audren GlobalRootHistory (audren_roots)',
+          'setupAtas cannot reference Audren GlobalRootHistory, PoolGuardian, or VaultGuard PDAs',
           400,
         )
       }

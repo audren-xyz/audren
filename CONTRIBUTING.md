@@ -15,7 +15,7 @@ Thank you for your interest in contributing to Audren. Every pull request is ver
 Requires Rust `1.97.1` (`rust-toolchain.toml`), Python `>= 3.11`, Node `22+`, and `pnpm 10` (plus JDK `21` + Gradle `9.7.1` for Kotlin, and macOS 13+ / Swift `5.10` for Swift).
 
 ```bash
-# 1. Zero-drift verification (IDLs, 4 SDKs, 74 UniFFI exports + redaction, WASM/PK/worker pins, docs, manifests)
+# 1. Zero-drift verification (IDLs, 4 SDKs, 86 UniFFI exports + redaction, WASM/PK/worker pins, docs, manifests)
 python3 idl/verify-idl.py
 for s in scripts/upgrade-program.sh scripts/build-mobile-sdks.sh; do bash -n "$s"; done
 python3 -m py_compile scripts/build-sbf.py idl/generate-idl.py idl/verify-idl.py

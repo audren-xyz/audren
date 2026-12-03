@@ -174,7 +174,7 @@ checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "audren"
-version = "1.5.1"
+version = "1.6.0"
 dependencies = [
  "audren-core",
  "groth16-solana",
@@ -187,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "audren-core"
-version = "1.5.1"
+version = "1.6.0"
 
 [[package]]
 name = "autocfg"

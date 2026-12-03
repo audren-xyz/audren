@@ -1,6 +1,6 @@
 {
   "name": "audren-web",
-  "version": "1.5.1",
+  "version": "1.6.0",
   "private": true,
   "engines": {
     "node": ">=22.0.0"
@@ -19,7 +19,7 @@
     "e2e:audit": "npx tsx scripts/e2e-full-audit.ts"
   },
   "dependencies": {
-    "@audren-xyz/sdk": "^1.5.15",
+    "@audren-xyz/sdk": "^1.6.0",
     "@noble/curves": "^2.4.0",
     "@noble/hashes": "^2.4.0",
     "@solana/kit": "^8.6.0",

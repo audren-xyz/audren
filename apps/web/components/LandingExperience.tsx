@@ -216,7 +216,7 @@ const POOL_CASES: readonly PoolCase[] = [
     stageMeta: 'Public exit & fresh wallets',
     title: 'Withdraw to any address, or fund a brand-new wallet with zero SOL.',
     detail:
-      'Send SOL or tokens from your private balance out to any regular Solana wallet, exchange, or brand-new wallet that holds 0 SOL. Network and gateway fees are taken directly out of the withdrawal, and full exits remain open even if deposits are ever paused.',
+      'Send SOL or tokens from your private balance out to any regular Solana wallet, exchange, or brand-new wallet that holds 0 SOL. Network and gateway fees are taken directly out of the withdrawal, and 100% full exits remain open during soft pauses (while hard-freeze and VaultGuard caps guard against cryptographic emergencies).',
     steps: [
       {
         phase: 'Prove ownership',
@@ -1029,7 +1029,7 @@ export function LandingExperience() {
               <ul className={styles.colList}>
                 <li>Spending keys stay strictly on your device</li>
                 <li>Pay Solana fees yourself or pick any open third-party Gateway</li>
-                <li>Full withdrawals always remain open, even if deposits are paused</li>
+                <li>Full withdrawals remain open during soft pauses, with on-chain VaultGuard outflow caps and a permissionless soundness canary for cryptographic emergencies</li>
               </ul>
             </article>
 

@@ -1,5 +1,5 @@
 /**
- * Builders for all 9 Audren v1 instructions (`0x00..=0x08`) and exact SHA-256 `ctx_hash`
+ * Builders for all 10 Audren v1 instructions (`0x00..=0x09`) and exact SHA-256 `ctx_hash`
  * transcripts matching `crates/client/src/instructions.rs` and `program/src/lib.rs` bit-for-bit.
  */
 
@@ -22,6 +22,7 @@ import {
   CU_LIMIT_TRANSACT_PRIVATE,
   CU_LIMIT_TRANSACT_WITHDRAW,
   CU_LIMIT_TRANSACT_WITHDRAW_HOOK,
+  CU_LIMIT_TRIP_SOUNDNESS_CANARY,
   DEFAULT_ROOT_EPOCH_INTERVAL,
   DEPOSIT_FLAG_FEE_FROM_AMOUNT,
   DEPOSIT_FLAG_NATIVE_SOL,
@@ -36,6 +37,7 @@ import {
   EXEC_FLAG_ZERO_OUTPUT,
   GROTH16_PROOF_LEN,
   MAX_ROOT_EPOCH_INTERVAL,
+  MAX_VAULT_GUARD_WINDOW_SLOTS,
   MAX_TX_CU_LIMIT,
   MEMO_CT_LEN,
   MEMO_ENTRY_WIRE_LEN,
@@ -47,9 +49,11 @@ import {
   OPEN_PAGE_KIND_NULLIFIER,
   OPEN_PAGE_KIND_SUBROOT,
   OPEN_PAGE_KIND_SUBTREE,
+  PAUSE_HARD_FREEZE,
   ROOT_RING_EPOCH,
   ROOT_RING_SLOT,
   SLOT_RING_LEN,
+  SOUNDNESS_CANARY_DOMAIN,
   SUBROOTS_PER_PAGE,
   SUBTREE_LEAVES,
   SYSTEM_PROGRAM_ID,
@@ -61,11 +65,14 @@ import {
   TAG_OPEN_PAGE,
   TAG_SET_PAUSED,
   TAG_TRANSACT,
+  TAG_TRIP_SOUNDNESS_CANARY,
   TAG_UPDATE_POOL,
   UPDATE_POOL_ACCEPT_AUTHORITY,
   UPDATE_POOL_PARAMS,
   UPDATE_POOL_PROPOSE_AUTHORITY,
   UPDATE_POOL_RENOUNCE_AUTHORITY,
+  UPDATE_POOL_SET_GUARDIAN,
+  UPDATE_POOL_SET_VAULT_GUARD,
   VK_ID_DEFAULT,
   WITHDRAW_FLAG_UNWRAP_WSOL,
   WSOL_MINT,
@@ -75,6 +82,7 @@ import {
   base58Encode,
   deriveAssociatedTokenAddressSync,
   deriveEscrowPdaSync,
+  deriveGuardianPdaSync,
   deriveLanePdaSync,
   deriveLaneRentVaultPdaSync,
   deriveMemoPdaSync,
@@ -86,9 +94,10 @@ import {
   deriveSubtreePdaSync,
   deriveUnwrapPdaSync,
   deriveVaultAuthPdaSync,
+  deriveVaultGuardPdaSync,
   toPubkeyBytes,
 } from './pda.js';
-import { bytes32ToFrMasked, frToBeBytes, isCanonicalFr } from './poseidon.js';
+import { bytes32ToFrMasked, frToBeBytes, isCanonicalFr, maskToFrBe } from './poseidon.js';
 import { prepareEscrowAccountsForAudren, type RouterAccountMeta } from './swap.js';
 
 const utf8Encoder = new TextEncoder();
@@ -121,6 +130,20 @@ export type UpdatePoolAction =
     }
   | {
       kind: 'renounceAuthority';
+    }
+  | {
+      kind: 'setGuardian';
+      /** 32-byte guardian pubkey (`SYSTEM_PROGRAM_ID` / all-zero disables the guardian). */
+      guardian: string | Uint8Array;
+    }
+  | {
+      kind: 'setVaultGuard';
+      mint: string | Uint8Array;
+      enabled: boolean;
+      maxOutflow: bigint;
+      windowSlots: bigint;
+      maxSingleTx: bigint;
+      resetUsed?: boolean;
     };
 
 function concat(...parts: Uint8Array[]): Uint8Array {
@@ -1045,7 +1068,7 @@ export function computeExecCtxHash(params: {
 }
 
 // =============================================================================
-// 9 Canonical Audren v1 Instruction Builders (0x00..=0x08)
+// 10 Canonical Audren v1 Instruction Builders (0x00..=0x09)
 // =============================================================================
 
 /** Tag 0: `InitPool` (4 accounts including `GlobalRootHistory`, 29 B). */
@@ -1542,6 +1565,11 @@ export function buildTransactInstruction(params: {
     accounts.push({ pubkey: tokenProgram, isSigner: false, isWritable: false });
     accounts.push({ pubkey: rec, isSigner: false, isWritable: true });
     accounts.push({ pubkey: feeRec, isSigner: false, isWritable: params.relayerFeeAmount > 0n });
+    accounts.push({
+      pubkey: deriveVaultGuardPdaSync(params.poolId, outflow.mint, programId).address,
+      isSigner: false,
+      isWritable: true,
+    });
     if (unwrapWsol) {
       accounts.push({
         pubkey: deriveUnwrapPdaSync(params.poolId, params.nf0, programId).address,
@@ -1828,6 +1856,11 @@ export function buildExecViaEscrowInstruction(params: {
     { pubkey: inVaultAta, isSigner: false, isWritable: true },
     { pubkey: inEscrowAta, isSigner: false, isWritable: true },
     { pubkey: inTokenProg, isSigner: false, isWritable: false },
+    {
+      pubkey: deriveVaultGuardPdaSync(params.poolId, params.inLeg.mint, programId).address,
+      isSigner: false,
+      isWritable: true,
+    },
   ];
 
   if (params.relayerFeeAmount > 0n && !feeOnOutput) {
@@ -1895,33 +1928,57 @@ export function buildExecViaEscrowInstruction(params: {
   return { programId, accounts, data };
 }
 
-/** Tag 7: `SetPaused` (2 accounts, 6 B). */
+/**
+ * Tag 7: `SetPaused` (2 or 3 accounts, 6 B).
+ * `pauseLevel`: `0` (`PAUSE_OPEN`), `1` (`PAUSE_SOFT`), or `2` (`PAUSE_HARD_FREEZE`).
+ * Set `useGuardianPda: true` when signing with the pool's escalation-only `PoolGuardian`.
+ */
 export function buildSetPausedInstruction(params: {
   programId?: string;
-  authority: string;
+  signer: string;
   poolId: number;
-  paused: boolean;
+  pauseLevel: number;
+  useGuardianPda?: boolean;
 }): AudrenInstruction {
+  if (!Number.isInteger(params.pauseLevel) || params.pauseLevel < 0 || params.pauseLevel > PAUSE_HARD_FREEZE) {
+    throw new RangeError(
+      `pauseLevel must be 0 (PAUSE_OPEN), 1 (PAUSE_SOFT), or 2 (PAUSE_HARD_FREEZE), got ${String(params.pauseLevel)}`,
+    );
+  }
   const programId = params.programId ?? AUDREN_PROGRAM_ID;
+  toPubkeyBytes(programId);
+  toPubkeyBytes(params.signer);
   const data = concat(
     new Uint8Array([TAG_SET_PAUSED]),
-    u32le(params.poolId),
-    new Uint8Array([params.paused ? 1 : 0]),
+    u32le(params.poolId, 'poolId'),
+    new Uint8Array([params.pauseLevel]),
   );
+  const accounts: RouterAccountMeta[] = [
+    { pubkey: params.signer, isSigner: true, isWritable: false },
+    { pubkey: derivePoolPdaSync(params.poolId, programId).address, isSigner: false, isWritable: true },
+  ];
+  if (params.useGuardianPda !== undefined && typeof params.useGuardianPda !== 'boolean') {
+    throw new RangeError(`useGuardianPda must be a boolean, got ${String(params.useGuardianPda)}`);
+  }
+  if (params.useGuardianPda) {
+    accounts.push({
+      pubkey: deriveGuardianPdaSync(params.poolId, programId).address,
+      isSigner: false,
+      isWritable: false,
+    });
+  }
   return {
     programId,
-    accounts: [
-      { pubkey: params.authority, isSigner: true, isWritable: false },
-      { pubkey: derivePoolPdaSync(params.poolId, programId).address, isSigner: false, isWritable: true },
-    ],
+    accounts,
     data,
   };
 }
 
 /**
- * Tag 8: `UpdatePool` (2 accounts: `signer(s)`, `pool(w)`).
- * Sub-actions: `params` (22 B: `noteRentFee` + `nfRentFee`), `proposeAuthority` (38 B),
- * `acceptAuthority` (6 B), `renounceAuthority` (6 B, requires `!paused`).
+ * Tag 8: `UpdatePool`.
+ * Sub-actions: `params` (22 B, 2 accounts), `proposeAuthority` (38 B, 2 accounts),
+ * `acceptAuthority` (6 B, 2 accounts), `renounceAuthority` (6 B, 2 accounts, requires `paused == 0`),
+ * `setGuardian` (38 B, 4 accounts), `setVaultGuard` (32 B, 5 accounts).
  */
 export function buildUpdatePoolInstruction(params: {
   programId?: string;
@@ -1932,8 +1989,11 @@ export function buildUpdatePoolInstruction(params: {
   if (!params || typeof params !== 'object' || !params.action || typeof params.action !== 'object') {
     throw new RangeError('buildUpdatePoolInstruction requires a valid action object');
   }
+  const signer = base58Encode(toPubkeyBytes(params.signer));
   const programId = params.programId ?? AUDREN_PROGRAM_ID;
+  const poolPda = derivePoolPdaSync(params.poolId, programId).address;
   let data: Uint8Array;
+  let accounts: RouterAccountMeta[];
   switch (params.action.kind) {
     case 'params':
       data = concat(
@@ -1943,6 +2003,10 @@ export function buildUpdatePoolInstruction(params: {
         u64le(params.action.noteRentFee, 'noteRentFee'),
         u64le(params.action.nfRentFee, 'nfRentFee'),
       );
+      accounts = [
+        { pubkey: signer, isSigner: true, isWritable: false },
+        { pubkey: poolPda, isSigner: false, isWritable: true },
+      ];
       break;
     case 'proposeAuthority':
       data = concat(
@@ -1951,6 +2015,10 @@ export function buildUpdatePoolInstruction(params: {
         new Uint8Array([UPDATE_POOL_PROPOSE_AUTHORITY]),
         toPubkeyBytes(params.action.pendingAuthority),
       );
+      accounts = [
+        { pubkey: signer, isSigner: true, isWritable: false },
+        { pubkey: poolPda, isSigner: false, isWritable: true },
+      ];
       break;
     case 'acceptAuthority':
       data = concat(
@@ -1958,6 +2026,10 @@ export function buildUpdatePoolInstruction(params: {
         u32le(params.poolId, 'poolId'),
         new Uint8Array([UPDATE_POOL_ACCEPT_AUTHORITY]),
       );
+      accounts = [
+        { pubkey: signer, isSigner: true, isWritable: false },
+        { pubkey: poolPda, isSigner: false, isWritable: true },
+      ];
       break;
     case 'renounceAuthority':
       data = concat(
@@ -1965,7 +2037,64 @@ export function buildUpdatePoolInstruction(params: {
         u32le(params.poolId, 'poolId'),
         new Uint8Array([UPDATE_POOL_RENOUNCE_AUTHORITY]),
       );
+      accounts = [
+        { pubkey: signer, isSigner: true, isWritable: false },
+        { pubkey: poolPda, isSigner: false, isWritable: true },
+      ];
       break;
+    case 'setGuardian':
+      data = concat(
+        new Uint8Array([TAG_UPDATE_POOL]),
+        u32le(params.poolId, 'poolId'),
+        new Uint8Array([UPDATE_POOL_SET_GUARDIAN]),
+        toPubkeyBytes(params.action.guardian),
+      );
+      accounts = [
+        { pubkey: signer, isSigner: true, isWritable: true },
+        { pubkey: poolPda, isSigner: false, isWritable: false },
+        { pubkey: deriveGuardianPdaSync(params.poolId, programId).address, isSigner: false, isWritable: true },
+        { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+      ];
+      break;
+    case 'setVaultGuard': {
+      const { mint, enabled, maxOutflow, windowSlots, maxSingleTx, resetUsed = false } = params.action;
+      if (typeof enabled !== 'boolean') {
+        throw new RangeError(`setVaultGuard.enabled must be a boolean, got ${String(enabled)}`);
+      }
+      if (typeof resetUsed !== 'boolean') {
+        throw new RangeError(`setVaultGuard.resetUsed must be a boolean, got ${String(resetUsed)}`);
+      }
+      const mintBytes = toPubkeyBytes(mint);
+      if (
+        enabled &&
+        (maxOutflow <= 0n ||
+          windowSlots <= 0n ||
+          windowSlots > MAX_VAULT_GUARD_WINDOW_SLOTS ||
+          (maxSingleTx > 0n && maxSingleTx > maxOutflow))
+      ) {
+        throw new RangeError(
+          'enabled VaultGuard requires maxOutflow > 0, 0 < windowSlots <= MAX_VAULT_GUARD_WINDOW_SLOTS, and maxSingleTx <= maxOutflow',
+        );
+      }
+      data = concat(
+        new Uint8Array([TAG_UPDATE_POOL]),
+        u32le(params.poolId, 'poolId'),
+        new Uint8Array([UPDATE_POOL_SET_VAULT_GUARD]),
+        new Uint8Array([enabled ? 1 : 0]),
+        u64le(maxOutflow, 'maxOutflow'),
+        u64le(windowSlots, 'windowSlots'),
+        u64le(maxSingleTx, 'maxSingleTx'),
+        new Uint8Array([resetUsed ? 1 : 0]),
+      );
+      accounts = [
+        { pubkey: signer, isSigner: true, isWritable: true },
+        { pubkey: poolPda, isSigner: false, isWritable: false },
+        { pubkey: deriveVaultGuardPdaSync(params.poolId, mintBytes, programId).address, isSigner: false, isWritable: true },
+        { pubkey: base58Encode(mintBytes), isSigner: false, isWritable: false },
+        { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+      ];
+      break;
+    }
     default:
       throw new RangeError(
         `Unknown UpdatePool action kind: ${String((params.action as { kind?: unknown }).kind)}`,
@@ -1973,12 +2102,68 @@ export function buildUpdatePoolInstruction(params: {
   }
   return {
     programId,
+    accounts,
+    data,
+  };
+}
+
+/**
+ * Compute the canonical BN254 Fr public input for `TripSoundnessCanary` (`TAG_TRIP_SOUNDNESS_CANARY = 0x09`):
+ * `maskToFrBe(SHA-256("audren/v1/soundness_canary" || programId || poolId_le4 || vkId))`.
+ */
+export function computeSoundnessCanaryPublicInput(
+  programId: string | Uint8Array,
+  poolId: number,
+  vkId = VK_ID_DEFAULT,
+): Uint8Array {
+  assertU8(vkId, 'vkId');
+  const preimage = concat(
+    utf8Encoder.encode(SOUNDNESS_CANARY_DOMAIN),
+    toPubkeyBytes(programId),
+    u32le(poolId, 'poolId'),
+    new Uint8Array([vkId]),
+  );
+  return maskToFrBe(sha256(preimage));
+}
+
+/**
+ * Tag 9: `TripSoundnessCanary` (1 account: `pool(w)`, `198 B`).
+ * Permissionless cryptographic circuit breaker: anyone presenting a valid Groth16 proof for
+ * `computeSoundnessCanaryPublicInput(programId, poolId, vkId)` immediately sets
+ * `PoolState.paused = PAUSE_HARD_FREEZE` (`2`).
+ */
+export function buildTripSoundnessCanaryInstruction(params: {
+  programId?: string;
+  poolId: number;
+  vkId?: number;
+  proof192: Uint8Array;
+}): AudrenInstruction {
+  const programId = params.programId ?? AUDREN_PROGRAM_ID;
+  const vkId = params.vkId ?? VK_ID_DEFAULT;
+  assertU8(vkId, 'vkId');
+  if (!(params.proof192 instanceof Uint8Array) || params.proof192.byteLength !== GROTH16_PROOF_LEN) {
+    throw new RangeError(
+      `proof192 must be a ${GROTH16_PROOF_LEN}-byte Uint8Array, got ${params.proof192 instanceof Uint8Array ? params.proof192.byteLength : String(params.proof192)}`,
+    );
+  }
+  const data = concat(
+    new Uint8Array([TAG_TRIP_SOUNDNESS_CANARY]),
+    u32le(params.poolId, 'poolId'),
+    new Uint8Array([vkId]),
+    params.proof192,
+  );
+  return {
+    programId,
     accounts: [
-      { pubkey: params.signer, isSigner: true, isWritable: false },
       { pubkey: derivePoolPdaSync(params.poolId, programId).address, isSigner: false, isWritable: true },
     ],
     data,
   };
+}
+
+/** Recommended Compute Unit limit for `TripSoundnessCanary` (`TAG_TRIP_SOUNDNESS_CANARY = 0x09`). */
+export function recommendedCuLimitTripSoundnessCanary(): number {
+  return CU_LIMIT_TRIP_SOUNDNESS_CANARY;
 }
 
 /** Tag 8 convenience builder for `UPDATE_POOL_PARAMS` (`22 B`: `noteRentFee`, `nfRentFee`). */

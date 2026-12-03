@@ -1,7 +1,13 @@
-import { AUDREN_ERRORS, AUDREN_PROGRAM_ID } from './constants.js';
+import {
+  AUDREN_ERRORS,
+  AUDREN_PROGRAM_ID,
+  CLASSIC_TOKEN_PROGRAM_ID,
+  SYSTEM_PROGRAM_ID,
+  TOKEN_2022_PROGRAM_ID,
+} from './constants.js';
 
 export interface DecodedAudrenError {
-  /** Custom Audren program error code (`6000..=6032`), or `null` for non-custom Solana errors. */
+  /** Custom Audren program error code (`6000..=6033`), or `null` for non-custom Solana errors. */
   code: number | null;
   /** Canonical Audren error name (e.g. `SlippageExceeded`), or `null` for generic Solana errors. */
   name: string | null;
@@ -12,12 +18,12 @@ export interface DecodedAudrenError {
 }
 
 export interface DecodeAudrenErrorOptions {
-  /** Optional Solana simulation / transaction logs used to attribute `Custom(6000..=6032)` to Audren. */
+  /** Optional Solana simulation / transaction logs used to attribute `Custom(6000..=6033)` to Audren. */
   logs?: readonly string[] | null;
   /** Expected Audren program ID (defaults to canonical `AUDREN_PROGRAM_ID`). */
   programId?: string;
   /**
-   * When `true`, `Custom(6000..=6032)` codes are decoded ONLY if `logs` explicitly attribute the
+   * When `true`, `Custom(6000..=6033)` codes are decoded ONLY if `logs` explicitly attribute the
    * innermost failure to `programId` (preventing false positives from Anchor DEX / Kamino CPIs
    * that also number custom errors starting at `6000`).
    */
@@ -139,12 +145,12 @@ const AUDREN_ERROR_DETAILS: Record<number, { message: string; hint: string }> = 
     hint: 'Re-sync your wallet and retry.',
   },
   6027: {
-    message: 'This Audren pool is currently paused for deposits and transfers.',
-    hint: 'Full whole-note withdrawals remain enabled and bypass pause.',
+    message: 'This Audren pool is currently paused or hard-frozen.',
+    hint: 'Under a soft pause (level 1), full whole-note exits remain enabled; under a hard freeze (level 2), all spends are halted until governance investigates.',
   },
   6028: {
-    message: 'Caller is not authorized for this admin action.',
-    hint: 'Verify the pool authority signer.',
+    message: 'Caller is not authorized for this admin or guardian action.',
+    hint: 'Verify the pool authority or active PoolGuardian signer.',
   },
   6029: {
     message: 'Requested page sequence is out of range.',
@@ -161,6 +167,10 @@ const AUDREN_ERROR_DETAILS: Record<number, { message: string; hint: string }> = 
   6032: {
     message: 'External DeFi router left the escrow account in an invalid state.',
     hint: 'Aborted safely on-chain; re-quote or pick a different route.',
+  },
+  6033: {
+    message: 'Pool vault outflow circuit breaker cap exceeded for this mint.',
+    hint: 'Wait for the rolling slot window to replenish or withdraw a smaller amount.',
   },
 };
 
@@ -247,12 +257,12 @@ function extractSolanaInstructionCustomCode(input: unknown, depth = 0): number |
 }
 
 /**
- * Decode an Audren custom on-chain error (`6000..=6032` / `0x1770..=0x1790`) or common Solana
+ * Decode an Audren custom on-chain error (`6000..=6033` / `0x1770..=0x1791`) or common Solana
  * execution error (`BlockhashNotFound`, SPL insufficient funds) into plain-English copy with an
  * actionable hint.
  *
  * When Solana logs are available (`options.logs` or `input.logs` / `input.data.logs`), `Custom`
- * codes in `6000..=6032` are ONLY attributed to Audren if the innermost failing program matches
+ * codes in `6000..=6033` are ONLY attributed to Audren if the innermost failing program matches
  * `options.programId` (default `AUDREN_PROGRAM_ID`), preventing false positives from Anchor DEX or
  * lending CPI errors that also start at `6000` (such as Jupiter `6001 SlippageToleranceExceeded`).
  */
@@ -265,7 +275,7 @@ export function decodeAudrenProgramError(
   const logs = options?.logs ?? extractLogsFromInput(input);
   const failingProgram = logs ? findInnermostFailingProgram(logs) : null;
 
-  // Determine whether `Custom(6000..=6032)` can safely be attributed to Audren:
+  // Determine whether `Custom(6000..=6033)` can safely be attributed to Audren:
   // - If logs attribute failure to a DIFFERENT program (e.g. Jupiter/Kamino CPI), NEVER decode as Audren!
   // - If `requireProgramAttribution` is true, require positive attribution to `expectedProgramId`.
   const canDecodeAudrenCustom =
@@ -289,6 +299,19 @@ export function decodeAudrenProgramError(
   const combined = logText ? `${text}\n${logText}` : text;
   if (!combined) return null;
 
+  const isInsufficientSolHint =
+    /attempt to debit an account but found no record of a prior credit|insufficient lamports|insufficient funds for rent|insufficientfundsforfee|insufficientfundsforrent/i.test(
+      combined,
+    );
+  const canDecodeSplTokenInsufficientFunds =
+    includeGeneric &&
+    !isInsufficientSolHint &&
+    (failingProgram !== null
+      ? failingProgram === CLASSIC_TOKEN_PROGRAM_ID || failingProgram === TOKEN_2022_PROGRAM_ID
+      : !options?.requireProgramAttribution &&
+        /token|spl|insufficient/i.test(combined) &&
+        !combined.includes(SYSTEM_PROGRAM_ID));
+
   // Match hex custom program error (e.g. `custom program error: 0x177e`)
   const hexMatch = combined.match(/custom program error:\s*0x([0-9a-fA-F]+)/i);
   if (hexMatch?.[1]) {
@@ -302,7 +325,7 @@ export function decodeAudrenProgramError(
         hint: detail.hint,
       };
     }
-    if (includeGeneric && code === 1 && /token|spl|insufficient/i.test(combined)) {
+    if (code === 1 && canDecodeSplTokenInsufficientFunds) {
       return {
         code: null,
         name: 'InsufficientFunds',
@@ -325,7 +348,7 @@ export function decodeAudrenProgramError(
         hint: detail.hint,
       };
     }
-    if (includeGeneric && code === 1 && /token|spl|insufficient/i.test(combined)) {
+    if (code === 1 && canDecodeSplTokenInsufficientFunds) {
       return {
         code: null,
         name: 'InsufficientFunds',

@@ -41,6 +41,8 @@ private struct PdaVectors: Decodable {
     let nullifier: PdaEntry
     let escrow: PdaEntry
     let unwrap: PdaEntry
+    let guardian: PdaEntry
+    let vault_guard_wsol: PdaEntry
 }
 
 private struct AssetIdVectors: Decodable {
@@ -113,8 +115,58 @@ private struct PoolStateVector: Decodable {
     let root_epoch_interval: UInt64
     let note_rent_fee: UInt64
     let nf_rent_fee: UInt64
-    let paused: Bool
+    let paused: UInt8
     let pending_authority_b58: String
+    let authority_epoch: UInt32
+}
+
+private struct SelfMemoVector: Decodable {
+    let self_memo_key_hex: String
+    let decoy_key_hex: String
+    let ephemeral_seed_hex: String
+    let amount: UInt64
+    let mint_hex: String
+    let payment_id_hex: String
+    let tweak_hex: String
+    let blinding_hex: String
+    let stealth_owner_hex: String
+    let commitment_hex: String
+    let memo_106_hex: String
+    let dyn_ephemeral_seed_hex: String
+    let dyn_tweak_hex: String
+    let dyn_blinding_hex: String
+    let dyn_head_34_hex: String
+    let dyn_mask_72_hex: String
+    let dyn_amount: UInt64
+    let dyn_mint_hex: String
+    let dyn_commitment_hex: String
+    let dyn_stamped_memo_106_hex: String
+}
+
+private struct BlastRadiusVector: Decodable {
+    let pause_open: UInt8
+    let pause_soft: UInt8
+    let pause_hard_freeze: UInt8
+    let tag_trip_soundness_canary: UInt8
+    let err_outflow_cap_exceeded: UInt32
+    let soundness_canary_public_input_hex: String
+    let guardian_raw_hex: String
+    let guardian_b58: String
+    let guardian_bump: UInt8
+    let guardian_authority_epoch: UInt32
+    let vault_guard_raw_hex: String
+    let vault_guard_bump: UInt8
+    let vault_guard_enabled: Bool
+    let vault_guard_max_outflow: UInt64
+    let vault_guard_window_slots: UInt64
+    let vault_guard_used_outflow: UInt64
+    let vault_guard_last_slot: UInt64
+    let vault_guard_max_single_tx: UInt64
+    let vault_guard_eval_slot: UInt64
+    let vault_guard_eval_amount: UInt64
+    let vault_guard_expected_decayed_used: UInt64
+    let vault_guard_expected_new_used: UInt64
+    let vault_guard_expected_new_slot: UInt64
 }
 
 private struct RootHistoryVector: Decodable {
@@ -187,12 +239,14 @@ private struct ConformanceVectors: Decodable {
     let asset_ids: AssetIdVectors
     let pdas: PdaVectors
     let memo: MemoVector
+    let self_memo: SelfMemoVector
     let low_order_x25519: LowOrderX25519Vectors
     let selective_disclosure: SelectiveDisclosureVector
     let balance_proof: BalanceProofVector
     let ctx_hashes: CtxHashVectors
     let groth16: Groth16Vector
     let pool_state: PoolStateVector
+    let blast_radius: BlastRadiusVector
     let root_history: RootHistoryVector
 }
 
@@ -294,6 +348,11 @@ final class ConformanceTests: XCTestCase {
         XCTAssertEqual(try deriveNullifierPda(programId: pid, poolId: v.pdas.pool_id, nullifier: nf).address, v.pdas.nullifier.address)
         XCTAssertEqual(try deriveEscrowPda(programId: pid, poolId: v.pdas.pool_id, shardId: v.pdas.shard_id).address, v.pdas.escrow.address)
         XCTAssertEqual(try deriveUnwrapPda(programId: pid, poolId: v.pdas.pool_id, nf0: nf).address, v.pdas.unwrap.address)
+        XCTAssertEqual(try deriveGuardianPda(programId: pid, poolId: v.pdas.pool_id).address, v.pdas.guardian.address)
+        XCTAssertEqual(
+            try deriveVaultGuardPda(programId: pid, poolId: v.pdas.pool_id, mint: "So11111111111111111111111111111111111111112").address,
+            v.pdas.vault_guard_wsol.address
+        )
 
         // 3. Versioned 106 B Memo Crypto + FVK Commitment Verify + Low-Order X25519 + Mode 1 Selective Disclosure
         let paymentId = hexToData(v.memo.payment_id_hex)
@@ -316,12 +375,77 @@ final class ConformanceTests: XCTestCase {
         XCTAssertFalse(try checkMemoViewTag(fvk: fvk, viewTag: Data([0, 0]), epk: hexToData(v.low_order_x25519.all_zero_epk_hex)))
         XCTAssertFalse(try checkMemoViewTag(fvk: fvk, viewTag: Data([0, 0]), epk: hexToData(v.low_order_x25519.order_8_epk_hex)))
 
-        let dynM = try prepareDynamicSwapMemo(
+        let dynM = try prepareDynamicNoteMemo(
             recipientViewPk: hexToData(v.bob.view_pk_hex),
             ephSecret: hexToData(v.memo.dyn_eph_secret_hex)
         )
         XCTAssertEqual(dataToHex(dynM.dynHead34), v.memo.dyn_head_34_hex)
         XCTAssertEqual(dataToHex(dynM.dynMask72), v.memo.dyn_mask_72_hex)
+
+        // Track 2: PQ symmetric self-memos & nk-rooted decoy key
+        XCTAssertEqual(dataToHex(try deriveSelfMemoKey(nk: alice.nk)), v.self_memo.self_memo_key_hex)
+        XCTAssertEqual(dataToHex(try deriveDecoyKey(nk: alice.nk)), v.self_memo.decoy_key_hex)
+        let selfEnc = try encryptSelfNoteMemo(
+            spendPk: alice.spendPk,
+            nk: alice.nk,
+            ephemeralSeed: hexToData(v.self_memo.ephemeral_seed_hex),
+            amount: v.self_memo.amount,
+            mint: hexToData(v.self_memo.mint_hex),
+            paymentId: hexToData(v.self_memo.payment_id_hex)
+        )
+        XCTAssertEqual(dataToHex(selfEnc.memo106), v.self_memo.memo_106_hex)
+        XCTAssertEqual(dataToHex(selfEnc.commitment), v.self_memo.commitment_hex)
+        let selfDec = try decryptAndVerifyMemoEntry(fvk: fvk, memo106: selfEnc.memo106, onchainCommitment: selfEnc.commitment)
+        XCTAssertEqual(selfDec?.amount, v.self_memo.amount)
+        let selfDyn = try prepareDynamicSelfNoteMemo(
+            nk: alice.nk,
+            ephemeralSeed: hexToData(v.self_memo.dyn_ephemeral_seed_hex)
+        )
+        XCTAssertEqual(dataToHex(selfDyn.dynHead34), v.self_memo.dyn_head_34_hex)
+        XCTAssertEqual(dataToHex(selfDyn.dynMask72), v.self_memo.dyn_mask_72_hex)
+        let selfDynDec = try decryptAndVerifyMemoEntry(
+            fvk: fvk,
+            memo106: hexToData(v.self_memo.dyn_stamped_memo_106_hex),
+            onchainCommitment: hexToData(v.self_memo.dyn_commitment_hex)
+        )
+        XCTAssertEqual(selfDynDec?.isDynamic, true)
+        XCTAssertEqual(selfDynDec?.amount, v.self_memo.dyn_amount)
+
+        // Round-3 Audit regression: non-canonical bit-255 epk rejection + fail-closed invalid FVK
+        var badEpkSelfMemo = hexToData(v.self_memo.memo_106_hex)
+        badEpkSelfMemo[33] |= 0x80
+        XCTAssertNil(try decryptAndVerifyMemoEntry(
+            fvk: fvk,
+            memo106: badEpkSelfMemo,
+            onchainCommitment: hexToData(v.self_memo.commitment_hex)
+        ))
+        XCTAssertFalse(try checkMemoViewTag(
+            fvk: fvk,
+            viewTag: Data(badEpkSelfMemo[0..<2]),
+            epk: Data(badEpkSelfMemo[2..<34])
+        ))
+        let zeroNkFvk = FfiFullViewingKey(spendPk: fvk.spendPk, nk: Data(repeating: 0, count: 32), viewSk: fvk.viewSk, viewPk: fvk.viewPk)
+        XCTAssertThrowsError(try checkMemoViewTag(
+            fvk: zeroNkFvk,
+            viewTag: Data(selfEnc.memo106[0..<2]),
+            epk: Data(selfEnc.memo106[2..<34])
+        ))
+        XCTAssertThrowsError(try decryptAndVerifyMemoEntry(
+            fvk: zeroNkFvk,
+            memo106: selfEnc.memo106,
+            onchainCommitment: selfEnc.commitment
+        ))
+        let badPkFvk = FfiFullViewingKey(
+            spendPk: hexToData("30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001"),
+            nk: fvk.nk,
+            viewSk: fvk.viewSk,
+            viewPk: fvk.viewPk
+        )
+        XCTAssertThrowsError(try decryptAndVerifyMemoEntry(
+            fvk: badPkFvk,
+            memo106: selfEnc.memo106,
+            onchainCommitment: selfEnc.commitment
+        ))
 
         let sd = FfiSelectiveDisclosureProof(
             poolId: v.selective_disclosure.pool_id,
@@ -355,8 +479,130 @@ final class ConformanceTests: XCTestCase {
 
         let ps = try decodePoolStateAccount(data: hexToData(v.pool_state.raw_hex))
         XCTAssertEqual(ps.activeLanes, v.pool_state.active_lanes)
+        XCTAssertEqual(ps.paused, v.pool_state.paused)
         XCTAssertEqual(ps.rootEpochInterval, v.pool_state.root_epoch_interval)
         XCTAssertEqual(ps.pendingAuthorityB58, v.pool_state.pending_authority_b58)
+        XCTAssertEqual(ps.authorityEpoch, v.pool_state.authority_epoch)
+
+        // Track 1: PoolGuardian, VaultGuard, SetPaused, UpdatePool, TripSoundnessCanary, & Redaction
+        let gd = try decodePoolGuardianAccount(data: hexToData(v.blast_radius.guardian_raw_hex))
+        XCTAssertEqual(gd.guardianB58, v.blast_radius.guardian_b58)
+        XCTAssertEqual(gd.authorityEpoch, v.blast_radius.guardian_authority_epoch)
+        let vg = try decodeVaultGuardAccount(data: hexToData(v.blast_radius.vault_guard_raw_hex))
+        XCTAssertEqual(vg.maxOutflow, v.blast_radius.vault_guard_max_outflow)
+        XCTAssertEqual(vg.maxSingleTx, v.blast_radius.vault_guard_max_single_tx)
+        XCTAssertEqual(
+            try decayedVaultGuardUsed(guard: vg, nowSlot: v.blast_radius.vault_guard_eval_slot),
+            v.blast_radius.vault_guard_expected_decayed_used
+        )
+        let vgEval = try evaluateVaultGuardOutflow(
+            guard: vg,
+            amount: v.blast_radius.vault_guard_eval_amount,
+            nowSlot: v.blast_radius.vault_guard_eval_slot
+        )
+        XCTAssertTrue(vgEval.allowed)
+        XCTAssertEqual(vgEval.newUsedOutflow, v.blast_radius.vault_guard_expected_new_used)
+        XCTAssertEqual(vgEval.newLastSlot, v.blast_radius.vault_guard_expected_new_slot)
+        XCTAssertFalse(try evaluateVaultGuardOutflow(guard: vg, amount: vg.maxSingleTx + 1, nowSlot: v.blast_radius.vault_guard_eval_slot).allowed)
+        let vgHighUsed = FfiVaultGuard(
+            version: vg.version,
+            bump: vg.bump,
+            enabled: true,
+            poolId: vg.poolId,
+            mintB58: vg.mintB58,
+            maxOutflow: vg.maxOutflow,
+            windowSlots: vg.windowSlots,
+            usedOutflow: vg.maxOutflow - vg.maxSingleTx + 1,
+            lastSlot: vg.lastSlot,
+            maxSingleTx: vg.maxSingleTx
+        )
+        XCTAssertFalse(try evaluateVaultGuardOutflow(guard: vgHighUsed, amount: vg.maxSingleTx, nowSlot: vg.lastSlot).allowed)
+        let vgLag = FfiVaultGuard(
+            version: vg.version,
+            bump: vg.bump,
+            enabled: true,
+            poolId: vg.poolId,
+            mintB58: vg.mintB58,
+            maxOutflow: vg.maxOutflow,
+            windowSlots: vg.windowSlots,
+            usedOutflow: 0,
+            lastSlot: 500,
+            maxSingleTx: 0
+        )
+        let vgLagRes = try evaluateVaultGuardOutflow(guard: vgLag, amount: 10, nowSlot: 490)
+        XCTAssertTrue(vgLagRes.allowed)
+        XCTAssertEqual(vgLagRes.newUsedOutflow, 10)
+        XCTAssertEqual(vgLagRes.newLastSlot, 500)
+        let vgDis = FfiVaultGuard(
+            version: vg.version,
+            bump: vg.bump,
+            enabled: false,
+            poolId: vg.poolId,
+            mintB58: vg.mintB58,
+            maxOutflow: vg.maxOutflow,
+            windowSlots: vg.windowSlots,
+            usedOutflow: vg.usedOutflow,
+            lastSlot: vg.lastSlot,
+            maxSingleTx: vg.maxSingleTx
+        )
+        XCTAssertTrue(try evaluateVaultGuardOutflow(guard: vgDis, amount: UInt64.max, nowSlot: vg.lastSlot).allowed)
+        let vgBadWin = FfiVaultGuard(
+            version: vg.version,
+            bump: vg.bump,
+            enabled: true,
+            poolId: vg.poolId,
+            mintB58: vg.mintB58,
+            maxOutflow: vg.maxOutflow,
+            windowSlots: 3_024_001,
+            usedOutflow: vg.usedOutflow,
+            lastSlot: vg.lastSlot,
+            maxSingleTx: vg.maxSingleTx
+        )
+        XCTAssertFalse(try evaluateVaultGuardOutflow(guard: vgBadWin, amount: 1, nowSlot: vg.lastSlot + 1000).allowed)
+        let setGdIx = try buildUpdatePoolIx(
+            programId: pid,
+            signer: sess0.pubkeyB58,
+            poolId: 0,
+            action: .setGuardian(guardian: sess3.pubkeyB58)
+        )
+        XCTAssertEqual(setGdIx.data.count, 38)
+        XCTAssertEqual(setGdIx.data[5], 4)
+        XCTAssertEqual(setGdIx.accounts.count, 4)
+        XCTAssertEqual(setGdIx.accounts[2].pubkeyB58, try deriveGuardianPda(programId: pid, poolId: 0).address)
+        XCTAssertEqual(
+            dataToHex(try computeSoundnessCanaryPublicInput(programId: pid, poolId: 0, vkId: 0)),
+            v.blast_radius.soundness_canary_public_input_hex
+        )
+        XCTAssertEqual(recommendedCuLimitTripSoundnessCanary(), 165_000)
+        let spIx = try buildSetPausedIx(programId: pid, signer: sess3.pubkeyB58, poolId: 0, pauseLevel: 2, useGuardianPda: true)
+        XCTAssertEqual(spIx.accounts.count, 3)
+        XCTAssertEqual(spIx.data, Data([7, 0, 0, 0, 0, 2]))
+        let updVgIx = try buildUpdatePoolIx(
+            programId: pid,
+            signer: sess0.pubkeyB58,
+            poolId: 0,
+            action: .setVaultGuard(
+                mint: "So11111111111111111111111111111111111111112",
+                maxOutflow: 10_000_000_000,
+                windowSlots: 150,
+                maxSingleTx: 6_000_000_000,
+                enabled: true,
+                resetUsed: false
+            )
+        )
+        XCTAssertEqual(updVgIx.accounts.count, 5)
+        XCTAssertEqual(updVgIx.accounts[2].pubkeyB58, try deriveVaultGuardPda(programId: pid, poolId: 0, mint: "So11111111111111111111111111111111111111112").address)
+        XCTAssertEqual(updVgIx.accounts[3].pubkeyB58, "So11111111111111111111111111111111111111112")
+        let canaryIx = try buildTripSoundnessCanaryIx(programId: pid, poolId: 0, vkId: 0, proof192: Data(repeating: 0, count: 192))
+        XCTAssertEqual(canaryIx.data.count, 198)
+        XCTAssertThrowsError(try deriveSelfMemoKey(nk: Data(repeating: 0, count: 32)))
+        XCTAssertThrowsError(try deriveDecoyKey(nk: Data(repeating: 0, count: 32)))
+        XCTAssertTrue(String(describing: enc).contains("<REDACTED>"))
+        XCTAssertTrue(String(describing: dynM).contains("<REDACTED>"))
+        XCTAssertTrue(String(describing: dec!).contains("<REDACTED>"))
+        XCTAssertTrue(String(describing: selfEnc).contains("<REDACTED>"))
+        XCTAssertTrue(String(describing: selfDyn).contains("<REDACTED>"))
+        XCTAssertTrue(String(describing: selfDec!).contains("<REDACTED>"))
 
         let rhRaw = hexToData(v.root_history.raw_hex)
         XCTAssertEqual(rhRaw.count, v.root_history.account_len)

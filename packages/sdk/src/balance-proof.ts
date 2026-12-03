@@ -23,6 +23,7 @@ import { bn254 } from '@noble/curves/bn254.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import {
   AUDREN_PROGRAM_ID,
+  BN254_FR_MODULUS,
   EPOCH_RING_LEN,
   GROTH16_PROOF_LEN,
   ROOT_RING_EPOCH,
@@ -30,6 +31,7 @@ import {
   SLOT_RING_LEN,
   VK_ID_DEFAULT,
 } from './constants.js';
+import { deriveSelfMemoKey } from './crypto.js';
 import { type AudrenKeys } from './keys.js';
 import { decodeGlobalRootHistory, type DecodedGlobalRootHistory } from './layout.js';
 import {
@@ -42,6 +44,8 @@ import {
   bytesToBigIntBe,
   computePublicInputHash,
   deriveAssetId,
+  deriveNullifierKey,
+  deriveSpendPk,
   frFromBeBytesStrict,
   frToBeBytes,
   maskToFrBe,
@@ -748,7 +752,8 @@ export interface ThresholdSubProofWitnessInput {
 }
 
 export interface BuildBalanceProofWitnessesParams {
-  keys: Pick<AudrenKeys, 'spendSk'>;
+  keys: Pick<AudrenKeys, 'spendSk'> &
+    Partial<Pick<AudrenKeys, 'nk' | 'nkBytes' | 'spendPk' | 'spendPkBytes'>>;
   programId?: Uint8Array | string;
   poolId?: number;
   mint: Uint8Array | string;
@@ -840,6 +845,107 @@ function parseFrStrictFormat(bytes: Uint8Array, label: string): bigint {
   }
 }
 
+function validateBalanceProofKeys(
+  keys: Pick<AudrenKeys, 'spendSk'> &
+    Partial<Pick<AudrenKeys, 'nk' | 'nkBytes' | 'spendPk' | 'spendPkBytes'>>,
+): void {
+  if (!keys || typeof keys !== 'object') {
+    throw new AudrenBalanceProofError('INVALID_FORMAT', 'keys must be a valid AudrenKeys object');
+  }
+  if (typeof keys.spendSk !== 'bigint' || keys.spendSk < 0n || keys.spendSk >= BN254_FR_MODULUS) {
+    throw new AudrenBalanceProofError(
+      'INVALID_FORMAT',
+      'keys.spendSk must be a canonical BN254 Fr scalar (0 <= spendSk < BN254_FR_MODULUS)',
+    );
+  }
+  const expectedNk = deriveNullifierKey(keys.spendSk);
+  const nkBytes = frToBeBytes(expectedNk);
+  const expectedSpendPk = deriveSpendPk(keys.spendSk);
+  const expectedSpendPkBytes = frToBeBytes(expectedSpendPk);
+  let selfMemoKey: Uint8Array | null = null;
+  let providedSmk: Uint8Array | null = null;
+  try {
+    selfMemoKey = deriveSelfMemoKey(nkBytes);
+    if (keys.nk !== undefined) {
+      if (typeof keys.nk !== 'bigint' || keys.nk <= 0n || keys.nk >= BN254_FR_MODULUS) {
+        throw new AudrenBalanceProofError(
+          'INVALID_FORMAT',
+          'keys.nk must be a valid non-zero BN254 Fr bigint scalar',
+        );
+      }
+      if (keys.nk !== expectedNk) {
+        throw new AudrenBalanceProofError(
+          'INVALID_FORMAT',
+          'keys.nk does not match deriveNullifierKey(keys.spendSk)',
+        );
+      }
+    }
+    if (keys.nkBytes !== undefined) {
+      providedSmk = deriveSelfMemoKey(keys.nkBytes);
+      let diff = 0;
+      for (let i = 0; i < 32; i++) {
+        diff |= nkBytes[i]! ^ keys.nkBytes[i]!;
+      }
+      if (diff !== 0) {
+        throw new AudrenBalanceProofError(
+          'INVALID_FORMAT',
+          'keys.nkBytes does not match deriveNullifierKey(keys.spendSk)',
+        );
+      }
+    }
+    if (keys.spendPk !== undefined) {
+      if (
+        typeof keys.spendPk !== 'bigint' ||
+        keys.spendPk < 0n ||
+        keys.spendPk >= BN254_FR_MODULUS
+      ) {
+        throw new AudrenBalanceProofError(
+          'INVALID_FORMAT',
+          'keys.spendPk must be a canonical BN254 Fr bigint scalar',
+        );
+      }
+      if (keys.spendPk !== expectedSpendPk) {
+        throw new AudrenBalanceProofError(
+          'INVALID_FORMAT',
+          'keys.spendPk does not match deriveSpendPk(keys.spendSk)',
+        );
+      }
+    }
+    if (keys.spendPkBytes !== undefined) {
+      if (!(keys.spendPkBytes instanceof Uint8Array) || keys.spendPkBytes.byteLength !== 32) {
+        throw new AudrenBalanceProofError(
+          'INVALID_FORMAT',
+          'keys.spendPkBytes must be a 32-byte Uint8Array',
+        );
+      }
+      let diff = 0;
+      for (let i = 0; i < 32; i++) {
+        diff |= expectedSpendPkBytes[i]! ^ keys.spendPkBytes[i]!;
+      }
+      if (diff !== 0) {
+        throw new AudrenBalanceProofError(
+          'INVALID_FORMAT',
+          'keys.spendPkBytes does not match deriveSpendPk(keys.spendSk)',
+        );
+      }
+    }
+  } catch (err) {
+    if (err instanceof AudrenBalanceProofError) throw err;
+    throw new AudrenBalanceProofError(
+      'INVALID_FORMAT',
+      keys.nkBytes !== undefined && selfMemoKey !== null
+        ? 'keys.nkBytes must be a valid non-zero 32-byte BN254 Fr scalar'
+        : 'keys.spendSk produces an invalid nullifier key',
+      { cause: err },
+    );
+  } finally {
+    nkBytes.fill(0);
+    expectedSpendPkBytes.fill(0);
+    selfMemoKey?.fill(0);
+    providedSmk?.fill(0);
+  }
+}
+
 /**
  * Prepare zero-WASM `JoinSplitWitness` payloads for every sub-proof in a Mode 3 holdings proof
  * bundle. Feed each `sub.witness` into `AudrenWasmProver.proveJoinsplit` or a Web Worker prover,
@@ -848,6 +954,7 @@ function parseFrStrictFormat(bytes: Uint8Array, label: string): bigint {
 export function buildThresholdBalanceWitnesses(
   params: BuildBalanceProofWitnessesParams,
 ): PreparedThresholdBalanceBundle {
+  validateBalanceProofKeys(params.keys);
   const programIdBytes = parsePubkeyStrict(params.programId ?? AUDREN_PROGRAM_ID, 'programId');
   const poolId = params.poolId ?? 0;
   if (!Number.isInteger(poolId) || poolId < 0 || poolId > U32_MAX) {
@@ -1047,7 +1154,8 @@ export function buildThresholdBalanceWitnesses(
 }
 
 export interface PrepareHoldingsProofParams {
-  keys: Pick<AudrenKeys, 'spendSk'> & { viewSk?: Uint8Array };
+  keys: Pick<AudrenKeys, 'spendSk'> &
+    Partial<Pick<AudrenKeys, 'nk' | 'nkBytes' | 'spendPk' | 'spendPkBytes'>>;
   /** Synced `CompactWalletStore` (used for offline zero-RPC witness construction first, and note source if `notes` omitted). */
   store?: CompactWalletStore;
   /** Optional explicit note list (defaults to unspent matching notes from `store.notes`). */
@@ -1118,6 +1226,7 @@ export async function prepareHoldingsProof(
       `maxSubProofs must be an integer in 1..=${MAX_BALANCE_PROOF_SUB_PROOFS}`,
     );
   }
+  validateBalanceProofKeys(params.keys);
 
   const sourceNotes = params.notes ?? params.store?.notes;
   if (!sourceNotes) {
@@ -1267,6 +1376,7 @@ export async function prepareHoldingsProof(
         'Unable to build witnesses offline; provide `store` or `rpcUrl`/`fetchBatch`',
       );
     }
+    const nkBytes = frToBeBytes(deriveNullifierKey(params.keys.spendSk));
     try {
       witnessResult = await reconstructWitnessesForNotes({
         fetchBatch: effectiveFetchBatch,
@@ -1274,8 +1384,8 @@ export async function prepareHoldingsProof(
         notes: flatNotes,
         rootHistory,
         programId: programIdB58,
-        privacyMode: params.keys.viewSk ? 'strict' : 'fast',
-        viewSk: params.keys.viewSk,
+        privacyMode: 'strict',
+        nk: nkBytes,
       });
     } catch (err) {
       if (err instanceof AudrenBalanceProofError) throw err;
@@ -1284,6 +1394,8 @@ export async function prepareHoldingsProof(
         `Failed to reconstruct Merkle witnesses via RPC: ${err instanceof Error ? err.message : String(err)}`,
         { cause: err },
       );
+    } finally {
+      nkBytes.fill(0);
     }
   }
 

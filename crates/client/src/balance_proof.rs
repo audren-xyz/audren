@@ -767,6 +767,24 @@ fn random_fr<R: RngCore + CryptoRng>(rng: &mut R) -> Fr {
 ///   `nf1`, hiding 1-note vs 2-note arity from the verifier.
 /// - Dummy output commitments use fresh random `stealth_owner` and `blinding` scalars completely
 ///   independent of `keys`.
+fn validate_balance_proof_keys(keys: &AudrenKeys) -> Result<(), ClientError> {
+    let expected_nk = audren_circuits::note::derive_nullifier_key(keys.spend_sk);
+    let expected_nk_bytes = zeroize::Zeroizing::new(fr_to_be_bytes(&expected_nk));
+    crate::keys::validate_nk(&expected_nk_bytes)?;
+    if keys.nk != expected_nk {
+        return Err(ClientError::InvalidProofInput(
+            "keys.nk does not match derive_nullifier_key(keys.spend_sk)",
+        ));
+    }
+    let expected_spend_pk = audren_circuits::note::derive_spend_pk(keys.spend_sk);
+    if keys.spend_pk != expected_spend_pk {
+        return Err(ClientError::InvalidProofInput(
+            "keys.spend_pk does not match derive_spend_pk(keys.spend_sk)",
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn prove_threshold_balance<R: RngCore + CryptoRng>(
     prover: &AudrenProver,
@@ -782,6 +800,7 @@ pub fn prove_threshold_balance<R: RngCore + CryptoRng>(
     sub_inputs: &[ThresholdSubProofWitnessInput],
     rng: &mut R,
 ) -> Result<ThresholdBalanceProof, ClientError> {
+    validate_balance_proof_keys(keys)?;
     if min_threshold == 0 {
         return Err(ClientError::InvalidProofInput(
             "min_threshold must be >= 1 (use 1 to prove hidden asset ownership)",
@@ -1052,6 +1071,7 @@ pub fn prove_threshold_balance_from_store<R: RngCore + CryptoRng>(
     params: &ProveHoldingsParams<'_>,
     rng: &mut R,
 ) -> Result<ThresholdBalanceProof, ClientError> {
+    validate_balance_proof_keys(keys)?;
     if store.pool_id != params.pool_id {
         return Err(ClientError::InvalidProofInput("store pool_id mismatch"));
     }
@@ -2044,5 +2064,28 @@ mod tests {
             prove_threshold_balance_from_store(&prover, &keys, &store, &rh, &frag_params, &mut rng)
                 .unwrap_err();
         assert!(err_frag.to_string().contains("fragmented"));
+
+        // Round-3 Audit regression: mismatched keys.nk or keys.spend_pk MUST fail closed upfront!
+        let mut bad_nk_keys = keys.clone();
+        bad_nk_keys.nk = Fr::from(999u64);
+        assert!(
+            prove_threshold_balance_from_store(&prover, &bad_nk_keys, &store, &rh, &params, &mut rng)
+                .is_err(),
+            "mismatched keys.nk must be rejected upfront"
+        );
+        let mut zero_nk_keys = keys.clone();
+        zero_nk_keys.nk = Fr::from(0u64);
+        assert!(
+            prove_threshold_balance_from_store(&prover, &zero_nk_keys, &store, &rh, &params, &mut rng)
+                .is_err(),
+            "zero keys.nk must be rejected upfront"
+        );
+        let mut bad_pk_keys = keys.clone();
+        bad_pk_keys.spend_pk = Fr::from(777u64);
+        assert!(
+            prove_threshold_balance_from_store(&prover, &bad_pk_keys, &store, &rh, &params, &mut rng)
+                .is_err(),
+            "mismatched keys.spend_pk must be rejected upfront"
+        );
     }
 }

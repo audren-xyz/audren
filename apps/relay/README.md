@@ -39,11 +39,11 @@ The service sees connection metadata and public instruction/quote parameters. `s
 src/index.ts                  HTTP router, relayer rotation, inline auto-OpenPage, tight CU compilation, simulation accounting, broadcast & cron coordinator
 src/env.ts                    Environment & Wrangler var parser (`RelayPolicyConfig`, multi-payer, FVK & circuit-breaker config)
 src/types.ts                  Wire & internal request/response types
-src/policy/firewall.ts        Zero-trust Audren v1.5.1 Tag 5 / Tag 6 / batch, GlobalRootHistory & allowlisted preInstruction firewall
+src/policy/firewall.ts        Zero-trust Audren v1.6.0 Tag 5 / Tag 6 / batch, GlobalRootHistory, VaultGuard/PoolGuardian & allowlisted preInstruction firewall
 src/policy/pricing.ts         Dynamic SwapFeePlan, Jupiter Price API v3 oracle & native fee-quote calculation from live rent (default omitNf1=false)
 src/policy/guard-do.ts        SQLite Durable Object (`RelayGuard`, 8 tables: ephemeral daily IP salt, IP-unlinked nullifier locks, open_page_locks, daily_revert_burns, pending_broadcasts, refill_locks)
 src/solana/codec.ts           Base58, ATA builder, Solana Transaction v1 (`0x81`) serializer
-src/solana/audren.ts          Audren v1.5.1 PoolState / LaneTreeState / GlobalRootHistory / Page decoders, canonical ATA & mint safety checks, rollover/lookahead helpers (via `@audren-xyz/sdk`)
+src/solana/audren.ts          Audren v1.6.0 PoolState / PoolGuardian / VaultGuard / LaneTreeState / GlobalRootHistory / Page decoders, canonical ATA & mint safety checks, rollover/lookahead helpers (via `@audren-xyz/sdk`)
 src/solana/rpc.ts             Solana JSON-RPC client (`fetchMintMetasWithData`, `fetchLiveRentSchedule`, Token-2022 fee deduction, `simulateV1Transaction`)
 src/aggregators/              Pluggable DEX adapters: `jupiter.ts`, `bedrock.ts`, `dflow.ts`, `titan.ts`, `okx.ts`, `bloxroute.ts`, `registry.ts`
 src/cron/refill.ts            Treasury SOL auto-refill from collected fee tokens (run alongside `reconcilePendingBroadcasts` on `*/2 * * * *`)
@@ -96,7 +96,7 @@ See [`../../docs/DEPLOY_YOUR_OWN_RELAY.md`](../../docs/DEPLOY_YOUR_OWN_RELAY.md)
 ```bash
 pnpm --dir apps/relay install --frozen-lockfile
 pnpm --dir apps/relay typecheck                        # TypeScript strict check
-pnpm --dir apps/relay test                             # 84 tests (firewall, RelayGuard DO, all 3 fee rails, batch, TOCTOU, revert-burn) via tsx --test
+pnpm --dir apps/relay test                             # 86 tests (firewall, RelayGuard DO, all 3 fee rails, batch, TOCTOU, revert-burn) via tsx --test
 pnpm --dir apps/relay exec wrangler deploy --dry-run --outdir /tmp/wrangler-relay-dry && rm -rf /tmp/wrangler-relay-dry
 pnpm --dir apps/relay dev                              # Local Worker + SQLite DO at http://localhost:8788 (reads apps/relay/.dev.vars)
 pnpm --dir apps/relay run deploy                       # Deploy open-source wrangler.jsonc to your Cloudflare account

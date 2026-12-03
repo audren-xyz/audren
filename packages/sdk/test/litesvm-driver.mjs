@@ -25,6 +25,7 @@ import {
   deriveKeysFromSeed,
   deriveStealthOwner,
   encryptNoteMemo,
+  encryptSelfNoteMemo,
   exportFullViewingKey,
   frFromBeBytesStrict,
   frToBeBytes,
@@ -108,8 +109,8 @@ if (req.action === 'deposit_sol') {
     sendAmt,
     WSOL_MINT_BYTES,
   );
-  const out1 = encryptNoteMemo(
-    sender.viewPk,
+  const out1 = encryptSelfNoteMemo(
+    sender.nkBytes,
     fromHex(req.eph1_hex),
     changeAmt,
     WSOL_MINT_BYTES,

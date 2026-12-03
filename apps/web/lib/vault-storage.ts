@@ -26,15 +26,6 @@ const IDB_NAME = 'audren_vault_store'
 const IDB_STORE = 'compact_stores'
 const IDB_VERSION = 1
 
-function legacyStoreKey(
-  cluster: string,
-  poolId: number,
-  spendPkBytes: Uint8Array,
-  walletScope = 'local',
-): string {
-  return `audren_store:${cluster}:${poolId}:${walletScope}:${base58Encode(spendPkBytes)}`
-}
-
 async function hashedStoreKey(
   cluster: string,
   poolId: number,
@@ -182,9 +173,9 @@ async function idbDelete(key: string): Promise<void> {
 
 const COMPACT_STORE_KDF_V2 = 'nk-v2' as const
 
-export type VaultStorageWriteKeys = Pick<AudrenKeys, 'spendPkBytes' | 'nkBytes'>
-export type VaultStorageReadKeys = Pick<AudrenKeys, 'spendPkBytes' | 'nkBytes'> &
-  Partial<Pick<AudrenKeys, 'viewSk'>>
+export type VaultStorageKeys = Pick<AudrenKeys, 'spendPkBytes' | 'nkBytes'>
+export type VaultStorageWriteKeys = VaultStorageKeys
+export type VaultStorageReadKeys = VaultStorageKeys
 
 function assertKeyBytes32(bytes: unknown, label: string): asserts bytes is Uint8Array {
   if (!(bytes instanceof Uint8Array) || bytes.byteLength !== 32) {
@@ -210,17 +201,6 @@ async function deriveStoreAesKeyRaw(
     preimage.fill(0)
     digest?.fill(0)
   }
-}
-
-/** Legacy v1 key derived from `viewSk` — used strictly for read-only migration of pre-v2 envelopes. */
-async function deriveStoreAesKeyLegacyV1(
-  viewSk: Uint8Array,
-  cluster: string,
-  poolId: number,
-): Promise<CryptoKey> {
-  return deriveStoreAesKeyRaw(viewSk, `audren/v1/compact-store-key:${cluster}:${poolId}`, [
-    'decrypt',
-  ])
 }
 
 /**
@@ -281,7 +261,7 @@ export async function decryptCompactStoreEnvelope(
   cluster: string,
   poolId: number,
   raw: string,
-): Promise<{ store: CompactWalletStore; plainJson: string; migratedFromV1: boolean }> {
+): Promise<{ store: CompactWalletStore; plainJson: string }> {
   assertKeyBytes32(keys.spendPkBytes, 'spendPkBytes')
   assertKeyBytes32(keys.nkBytes, 'nkBytes')
   const parsed = JSON.parse(raw) as unknown
@@ -298,20 +278,12 @@ export async function decryptCompactStoreEnvelope(
   }
   const ctBytes = fromBase64(env.ct)
 
-  let aesKey: CryptoKey
-  let migratedFromV1: boolean
-  if (env.kdf === COMPACT_STORE_KDF_V2) {
-    aesKey = await deriveStoreAesKeyV2(keys.nkBytes, cluster, poolId, 'compact-store-key', [
-      'decrypt',
-    ])
-    migratedFromV1 = false
-  } else if (env.kdf === undefined) {
-    assertKeyBytes32(keys.viewSk, 'viewSk')
-    aesKey = await deriveStoreAesKeyLegacyV1(keys.viewSk, cluster, poolId)
-    migratedFromV1 = true
-  } else {
+  if (env.kdf !== COMPACT_STORE_KDF_V2) {
     throw new Error(`Unsupported compact store KDF version: ${String(env.kdf)}`)
   }
+  const aesKey = await deriveStoreAesKeyV2(keys.nkBytes, cluster, poolId, 'compact-store-key', [
+    'decrypt',
+  ])
 
   const ivSrc = asBufferSource(ivBytes)
   const ctSrc = asBufferSource(ctBytes)
@@ -336,7 +308,7 @@ export async function decryptCompactStoreEnvelope(
   try {
     const plainJson = decoder.decode(plainBytes)
     const store = CompactWalletStore.fromJSON(plainJson)
-    return { store, plainJson, migratedFromV1 }
+    return { store, plainJson }
   } finally {
     plainBytes.fill(0)
   }
@@ -351,33 +323,9 @@ export async function loadEncryptedCompactStore(
   if (typeof window === 'undefined') return null
   try {
     const hashedKey = await hashedStoreKey(cluster, poolId, keys.spendPkBytes, walletScope)
-    let raw = await idbGet(hashedKey)
-    let migratedFromLegacyKey = false
-    const legKey = legacyStoreKey(cluster, poolId, keys.spendPkBytes, walletScope)
-    if (!raw) {
-      raw = await idbGet(legKey)
-      migratedFromLegacyKey = Boolean(raw)
-    }
+    const raw = await idbGet(hashedKey)
     if (!raw) return null
-    const { store, plainJson, migratedFromV1 } = await decryptCompactStoreEnvelope(
-      keys,
-      cluster,
-      poolId,
-      raw,
-    )
-    if (migratedFromV1 || migratedFromLegacyKey) {
-      try {
-        const upgraded = migratedFromV1
-          ? await encryptCompactStoreEnvelope(keys, cluster, poolId, plainJson)
-          : raw
-        await idbSet(hashedKey, upgraded)
-        if (migratedFromLegacyKey) {
-          await idbDelete(legKey)
-        }
-      } catch {
-        // Keep existing stored entry intact if writing the migrated envelope failed
-      }
-    }
+    const { store } = await decryptCompactStoreEnvelope(keys, cluster, poolId, raw)
     return store
   } catch {
     return null
@@ -472,7 +420,7 @@ export async function decryptMintMetaEnvelope(
   cluster: string,
   poolId: number,
   raw: string,
-): Promise<{ meta: Record<string, PersistedMintMeta>; migratedFromV1: boolean }> {
+): Promise<{ meta: Record<string, PersistedMintMeta> }> {
   assertKeyBytes32(keys.spendPkBytes, 'spendPkBytes')
   assertKeyBytes32(keys.nkBytes, 'nkBytes')
   const parsed = JSON.parse(raw) as unknown
@@ -489,18 +437,10 @@ export async function decryptMintMetaEnvelope(
   }
   const ctBytes = fromBase64(env.ct)
 
-  let aesKey: CryptoKey
-  let migratedFromV1: boolean
-  if (env.v === 2 && env.kdf === COMPACT_STORE_KDF_V2) {
-    aesKey = await deriveStoreAesKeyV2(keys.nkBytes, cluster, poolId, 'mint-meta-key', ['decrypt'])
-    migratedFromV1 = false
-  } else if (env.v === 1 && env.kdf === undefined) {
-    assertKeyBytes32(keys.viewSk, 'viewSk')
-    aesKey = await deriveStoreAesKeyLegacyV1(keys.viewSk, cluster, poolId)
-    migratedFromV1 = true
-  } else {
+  if (env.v !== 2 || env.kdf !== COMPACT_STORE_KDF_V2) {
     throw new Error(`Unsupported mint meta envelope version: ${String(env.v)}`)
   }
+  const aesKey = await deriveStoreAesKeyV2(keys.nkBytes, cluster, poolId, 'mint-meta-key', ['decrypt'])
 
   const ivSrc = asBufferSource(ivBytes)
   const ctSrc = asBufferSource(ctBytes)
@@ -524,7 +464,7 @@ export async function decryptMintMetaEnvelope(
   const plainBytes = new Uint8Array(plain)
   try {
     const decoded = JSON.parse(decoder.decode(plainBytes)) as unknown
-    return { meta: sanitizePersistedMintMeta(decoded), migratedFromV1 }
+    return { meta: sanitizePersistedMintMeta(decoded) }
   } finally {
     plainBytes.fill(0)
   }
@@ -541,15 +481,7 @@ export async function loadEncryptedMintMeta(
     const key = await mintMetaKey(keys.spendPkBytes, cluster, poolId, walletScope)
     const raw = await idbGet(key)
     if (!raw) return {}
-    const { meta, migratedFromV1 } = await decryptMintMetaEnvelope(keys, cluster, poolId, raw)
-    if (migratedFromV1) {
-      try {
-        const upgraded = await encryptMintMetaEnvelope(keys, cluster, poolId, meta)
-        await idbSet(key, upgraded)
-      } catch {
-        // Keep legacy v1 entry intact if writing the upgraded v2 envelope failed
-      }
-    }
+    const { meta } = await decryptMintMetaEnvelope(keys, cluster, poolId, raw)
     return meta
   } catch {
     return {}
@@ -598,11 +530,9 @@ export async function clearEncryptedCompactStore(
 ): Promise<void> {
   if (typeof window === 'undefined') return
   const hashedKey = await hashedStoreKey(cluster, poolId, spendPkBytes, walletScope)
-  const legKey = legacyStoreKey(cluster, poolId, spendPkBytes, walletScope)
   await Promise.all([
     idbDelete(hashedKey),
     idbDelete(`${hashedKey}:mints`),
-    idbDelete(legKey),
   ])
 }
 
@@ -670,10 +600,21 @@ export async function exportEncryptedVaultBackup(params: {
   const salt = crypto.getRandomValues(new Uint8Array(16))
   const iv = crypto.getRandomValues(new Uint8Array(12))
   const aesKey = await deriveBackupAesKey(params.passphrase, salt, BACKUP_PBKDF2_ITERATIONS)
-  const birthdaySlotStr = (params.birthdaySlot ?? params.birthdaySlots?.[params.cluster] ?? 0n).toString()
+  const pickSlot = (clusterKey: 'devnet' | 'mainnet'): bigint => {
+    const mapSlot = params.birthdaySlots?.[clusterKey]
+    const directSlot = params.cluster === clusterKey ? params.birthdaySlot : undefined
+    if (mapSlot !== undefined && mapSlot > 0n) return mapSlot
+    if (directSlot !== undefined && directSlot > 0n) return directSlot
+    if (mapSlot !== undefined && mapSlot >= 0n) return mapSlot
+    if (directSlot !== undefined && directSlot >= 0n) return directSlot
+    return 0n
+  }
+  const devnetSlot = pickSlot('devnet')
+  const mainnetSlot = pickSlot('mainnet')
+  const birthdaySlotStr = (params.cluster === 'devnet' ? devnetSlot : mainnetSlot).toString()
   const serializedSlots: Partial<Record<'devnet' | 'mainnet', string>> = {
-    devnet: (params.birthdaySlots?.devnet ?? (params.cluster === 'devnet' ? params.birthdaySlot ?? 0n : 0n)).toString(),
-    mainnet: (params.birthdaySlots?.mainnet ?? (params.cluster === 'mainnet' ? params.birthdaySlot ?? 0n : 0n)).toString(),
+    devnet: devnetSlot.toString(),
+    mainnet: mainnetSlot.toString(),
   }
   const payload = {
     version: 1,
@@ -758,7 +699,11 @@ export async function importEncryptedVaultBackup(
   if (ivBytes.byteLength !== 12) {
     throw new Error('Invalid vault backup IV length (expected 12 bytes)')
   }
-  const iterations = Math.max(100_000, Math.min(2_000_000, Number(backup.iterations) || 600_000))
+  const parsedIterations = Number(backup.iterations)
+  const iterations = Math.max(
+    100_000,
+    Math.min(2_000_000, Number.isFinite(parsedIterations) ? Math.trunc(parsedIterations) : 600_000),
+  )
   const aesKey = await deriveBackupAesKey(passphrase, saltBytes, iterations)
   const aad = encoder.encode(`audren-vault-backup-v1:${backup.cluster}:${backup.audrenAddress}`)
   const aadSrc = asBufferSource(aad)
@@ -806,9 +751,10 @@ export async function importEncryptedVaultBackup(
   const seed = fromBase64(parsed.seedB64)
   if (seed.byteLength !== 32) throw new Error('Invalid vault seed length in backup')
   const parseSlot = (v: unknown): bigint => (typeof v === 'string' && /^\d+$/.test(v) ? BigInt(v) : 0n)
-  const rawSlot = parsed.birthdaySlot ?? backup.birthdaySlot ?? '0'
-  const birthdaySlot = parseSlot(rawSlot)
-  const rawMap = parsed.birthdaySlots ?? backup.birthdaySlots
+  // Trust ONLY AES-GCM-authenticated inner `parsed` birthday slots; NEVER allow unauthenticated
+  // outer JSON metadata to fast-forward `birthdaySlot` past historical notes.
+  const birthdaySlot = parseSlot(parsed.birthdaySlot ?? '0')
+  const rawMap = parsed.birthdaySlots
   const birthdaySlots: Record<'devnet' | 'mainnet', bigint> = {
     devnet: rawMap?.devnet !== undefined ? parseSlot(rawMap.devnet) : parsed.cluster === 'devnet' ? birthdaySlot : 0n,
     mainnet: rawMap?.mainnet !== undefined ? parseSlot(rawMap.mainnet) : parsed.cluster === 'mainnet' ? birthdaySlot : 0n,

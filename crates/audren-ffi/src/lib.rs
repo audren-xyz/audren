@@ -4,9 +4,12 @@
 //! and `audren-client` with zero duplicated cryptography and zero transcript drift:
 //! 1. Keys, BIP-350 Bech32m `aud1...` stealth addresses, Mode 2 `FullViewingKey`,
 //!    and deterministic `DefiSessionKeypair`
-//! 2. Canonical 12 `audren_*` PDAs, ATA derivation, and zero-copy account decoders
-//! 3. Zero-indexer `CompactWalletStore` & versioned `106 B` AEAD memo encryption/decryption
-//! 4. Local BN254 Groth16 proving (`17,861` R1CS) and all 9 v1 instruction builders (`0x00..=0x08`)
+//! 2. Canonical 14 `audren_*` PDAs, ATA derivation, and zero-copy account decoders (including
+//!    `PoolGuardian` & `VaultGuard` rolling outflow cap evaluation)
+//! 3. Zero-indexer `CompactWalletStore`, PQ symmetric self-memos (`HKDF(nk)`), and versioned
+//!    `106 B` AEAD memo encryption/decryption
+//! 4. Local BN254 Groth16 proving (`17,861` R1CS) and all 10 v1 instruction builders (`0x00..=0x09`,
+//!    including permissionless `TripSoundnessCanary`)
 //! 5. Mode 1 `SelectiveDisclosureProof` verification (1 Poseidon check, zero keys revealed)
 //! 6. Mode 3 `ThresholdBalanceProof` (`audren-balance-proof/v1`) planning, 1-call store proving,
 //!    offline/on-chain verification, stateless Gateway challenge derivation, and compact HTTP header codecs
@@ -38,33 +41,41 @@ use audren_client::{
         ThresholdBalanceProof as RustThresholdBalanceProof,
     },
     instructions::{
-        build_set_paused, build_update_pool, compute_page_rollovers, deterministic_note_rent_fee,
-        plan_auto_open_pages as rust_plan_auto_open_pages,
+        compute_page_rollovers,
+        compute_soundness_canary_public_input as rust_compute_soundness_canary_public_input,
+        deterministic_note_rent_fee, plan_auto_open_pages as rust_plan_auto_open_pages,
         recommended_cu_limit_deposit_with_bumps as rust_recommended_cu_limit_deposit_with_bumps,
         recommended_cu_limit_exec_via_escrow_with_bumps as rust_recommended_cu_limit_exec_via_escrow_with_bumps,
         recommended_cu_limit_open_page_with_bumps as rust_recommended_cu_limit_open_page_with_bumps,
         recommended_cu_limit_transact_with_bumps as rust_recommended_cu_limit_transact_with_bumps,
+        recommended_cu_limit_trip_soundness_canary as rust_recommended_cu_limit_trip_soundness_canary,
         try_build_deposit, try_build_exec_via_escrow_v2, try_build_init_lane, try_build_init_pool,
-        try_build_init_root_history, try_build_open_page, try_build_transact,
-        try_compute_exec_ctx_hash_v2, try_compute_transact_ctx_hash, AudrenAccountMeta,
-        AudrenInstruction, ExecCtxWritableAccounts, ExecViaEscrowOptions, UpdatePoolAction,
+        try_build_init_root_history, try_build_open_page, try_build_set_paused, try_build_transact,
+        try_build_trip_soundness_canary, try_build_update_pool, try_compute_exec_ctx_hash_v2,
+        try_compute_transact_ctx_hash, AudrenAccountMeta, AudrenInstruction,
+        ExecCtxWritableAccounts, ExecViaEscrowOptions, UpdatePoolAction,
     },
     keys::{
-        check_memo_view_tag as rust_check_view_tag,
+        check_memo_view_tag as rust_check_view_tag, derive_decoy_key as rust_derive_decoy_key,
+        derive_self_memo_key as rust_derive_self_memo_key,
         encrypt_note_memo_with_payment_id as rust_encrypt_memo_with_pid,
+        encrypt_self_note_memo_with_payment_id as rust_encrypt_self_memo_with_pid,
         prepare_dynamic_note_memo as rust_prepare_dyn_memo,
+        prepare_dynamic_self_note_memo as rust_prepare_dyn_self_memo,
         try_decrypt_and_verify_memo_entry as rust_decrypt_memo, AudrenAddress, AudrenKeys,
         FullViewingKey, SelectiveDisclosureProof,
     },
     pda::{
         derive_ata as rust_derive_ata, derive_escrow_pda as rust_derive_escrow_pda,
-        derive_lane_pda as rust_derive_lane_pda, derive_lane_rent_pda as rust_derive_lane_rent_pda,
-        derive_memo_pda as rust_derive_memo_pda, derive_nf_page_pda as rust_derive_nf_page_pda,
+        derive_guardian_pda as rust_derive_guardian_pda, derive_lane_pda as rust_derive_lane_pda,
+        derive_lane_rent_pda as rust_derive_lane_rent_pda, derive_memo_pda as rust_derive_memo_pda,
+        derive_nf_page_pda as rust_derive_nf_page_pda,
         derive_nullifier_pda as rust_derive_nullifier_pda,
         derive_pool_pda as rust_derive_pool_pda, derive_roots_pda as rust_derive_roots_pda,
         derive_subroot_pda as rust_derive_subroot_pda,
         derive_subtree_pda as rust_derive_subtree_pda, derive_unwrap_pda as rust_derive_unwrap_pda,
         derive_vault_auth_pda as rust_derive_vault_auth_pda,
+        derive_vault_guard_pda as rust_derive_vault_guard_pda,
     },
     prover::AudrenProver,
     router::{
@@ -91,7 +102,10 @@ use audren_core::{
         OPEN_PAGE_KIND_MEMO, OPEN_PAGE_KIND_NULLIFIER, OPEN_PAGE_KIND_SUBROOT,
         OPEN_PAGE_KIND_SUBTREE,
     },
-    layout::{DYN_MEMO_HEAD_LEN, MEMO_CT_LEN, MEMO_ENTRY_WIRE_LEN, MEMO_PAYMENT_ID_LEN},
+    layout::{
+        PoolGuardian, VaultGuard, DYN_MEMO_HEAD_LEN, MEMO_CT_LEN, MEMO_ENTRY_WIRE_LEN,
+        MEMO_PAYMENT_ID_LEN,
+    },
     AUDREN_PROGRAM_ID, NUM_ESCROW_SHARDS, NUM_LANES, PROTOCOL_VERSION,
 };
 use solana_address::Address;
@@ -238,7 +252,7 @@ pub struct FfiPdaResult {
 pub struct FfiPoolState {
     pub version: u8,
     pub bump: u8,
-    pub paused: bool,
+    pub paused: u8,
     pub active_lanes: u8,
     pub pool_id: u32,
     pub root_epoch_interval: u64,
@@ -247,6 +261,37 @@ pub struct FfiPoolState {
     pub note_rent_fee: u64,
     pub nf_rent_fee: u64,
     pub pending_authority_b58: String,
+    pub authority_epoch: u32,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct FfiPoolGuardian {
+    pub version: u8,
+    pub bump: u8,
+    pub pool_id: u32,
+    pub guardian_b58: String,
+    pub authority_epoch: u32,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct FfiVaultGuard {
+    pub version: u8,
+    pub bump: u8,
+    pub enabled: bool,
+    pub pool_id: u32,
+    pub mint_b58: String,
+    pub max_outflow: u64,
+    pub window_slots: u64,
+    pub used_outflow: u64,
+    pub last_slot: u64,
+    pub max_single_tx: u64,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct FfiVaultGuardEval {
+    pub allowed: bool,
+    pub new_used_outflow: u64,
+    pub new_last_slot: u64,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -434,6 +479,17 @@ pub enum FfiUpdatePoolAction {
     },
     AcceptAuthority,
     RenounceAuthority,
+    SetGuardian {
+        guardian: String,
+    },
+    SetVaultGuard {
+        mint: String,
+        max_outflow: u64,
+        window_slots: u64,
+        max_single_tx: u64,
+        enabled: bool,
+        reset_used: bool,
+    },
 }
 
 fn from_audren_ix(ix: AudrenInstruction) -> FfiInstruction {
@@ -496,12 +552,21 @@ impl Drop for FfiFvkInputGuard {
 }
 
 fn fvk_from_ffi(fvk: &FfiFullViewingKey) -> Result<FvkGuard, AudrenFfiError> {
-    Ok(FvkGuard(FullViewingKey {
-        spend_pk: to_arr::<32>(&fvk.spend_pk, "fvk.spend_pk")?,
-        nk: to_arr::<32>(&fvk.nk, "fvk.nk")?,
-        view_sk: to_arr::<32>(&fvk.view_sk, "fvk.view_sk")?,
-        view_pk: to_arr::<32>(&fvk.view_pk, "fvk.view_pk")?,
-    }))
+    let spend_pk = to_arr::<32>(&fvk.spend_pk, "fvk.spend_pk")?;
+    let nk = Zeroizing::new(to_arr::<32>(&fvk.nk, "fvk.nk")?);
+    let view_sk = Zeroizing::new(to_arr::<32>(&fvk.view_sk, "fvk.view_sk")?);
+    let view_pk = to_arr::<32>(&fvk.view_pk, "fvk.view_pk")?;
+    let guard = FvkGuard(FullViewingKey {
+        spend_pk,
+        nk: *nk,
+        view_sk: *view_sk,
+        view_pk,
+    });
+    // Fail CLOSED on non-canonical spend_pk or zero/non-canonical nk so mobile callers
+    // receive an explicit error rather than silent `Ok(false)` / `Ok(None)` scan misses.
+    guard.0.spend_pk_fr()?;
+    guard.0.nk_fr()?;
+    Ok(guard)
 }
 
 #[uniffi::export]
@@ -827,6 +892,35 @@ pub fn derive_unwrap_pda(
 }
 
 #[uniffi::export]
+pub fn derive_guardian_pda(
+    program_id: String,
+    pool_id: u32,
+) -> Result<FfiPdaResult, AudrenFfiError> {
+    let (a, b) = rust_derive_guardian_pda(&parse_addr(&program_id, "program_id")?, pool_id);
+    Ok(FfiPdaResult {
+        address: a.to_string(),
+        bump: b,
+    })
+}
+
+#[uniffi::export]
+pub fn derive_vault_guard_pda(
+    program_id: String,
+    pool_id: u32,
+    mint: String,
+) -> Result<FfiPdaResult, AudrenFfiError> {
+    let (a, b) = rust_derive_vault_guard_pda(
+        &parse_addr(&program_id, "program_id")?,
+        pool_id,
+        &parse_addr(&mint, "mint")?,
+    );
+    Ok(FfiPdaResult {
+        address: a.to_string(),
+        bump: b,
+    })
+}
+
+#[uniffi::export]
 pub fn derive_ata(
     owner: String,
     token_program: String,
@@ -855,7 +949,91 @@ pub fn decode_pool_state_account(data: Vec<u8>) -> Result<FfiPoolState, AudrenFf
         note_rent_fee: p.note_rent_fee,
         nf_rent_fee: p.nf_rent_fee,
         pending_authority_b58: Address::new_from_array(p.pending_authority).to_string(),
+        authority_epoch: p.authority_epoch,
     })
+}
+
+#[uniffi::export]
+pub fn decode_pool_guardian_account(data: Vec<u8>) -> Result<FfiPoolGuardian, AudrenFfiError> {
+    let g = PoolGuardian::decode(&data)
+        .ok_or(ClientError::InvalidEncoding("invalid PoolGuardian account"))?;
+    Ok(FfiPoolGuardian {
+        version: g.version,
+        bump: g.bump,
+        pool_id: g.pool_id,
+        guardian_b58: Address::new_from_array(g.guardian).to_string(),
+        authority_epoch: g.authority_epoch,
+    })
+}
+
+#[uniffi::export]
+pub fn decode_vault_guard_account(data: Vec<u8>) -> Result<FfiVaultGuard, AudrenFfiError> {
+    let vg = VaultGuard::decode(&data)
+        .ok_or(ClientError::InvalidEncoding("invalid VaultGuard account"))?;
+    Ok(FfiVaultGuard {
+        version: vg.version,
+        bump: vg.bump,
+        enabled: vg.enabled,
+        pool_id: vg.pool_id,
+        mint_b58: Address::new_from_array(vg.mint).to_string(),
+        max_outflow: vg.max_outflow,
+        window_slots: vg.window_slots,
+        used_outflow: vg.used_outflow,
+        last_slot: vg.last_slot,
+        max_single_tx: vg.max_single_tx,
+    })
+}
+
+#[uniffi::export]
+pub fn decayed_vault_guard_used(
+    guard: FfiVaultGuard,
+    now_slot: u64,
+) -> Result<u64, AudrenFfiError> {
+    let vg = VaultGuard {
+        version: guard.version,
+        bump: guard.bump,
+        enabled: guard.enabled,
+        pool_id: guard.pool_id,
+        mint: parse_addr(&guard.mint_b58, "mint_b58")?.to_bytes(),
+        max_outflow: guard.max_outflow,
+        window_slots: guard.window_slots,
+        used_outflow: guard.used_outflow,
+        last_slot: guard.last_slot,
+        max_single_tx: guard.max_single_tx,
+    };
+    Ok(vg.decayed_used(now_slot))
+}
+
+#[uniffi::export]
+pub fn evaluate_vault_guard_outflow(
+    guard: FfiVaultGuard,
+    amount: u64,
+    now_slot: u64,
+) -> Result<FfiVaultGuardEval, AudrenFfiError> {
+    let vg = VaultGuard {
+        version: guard.version,
+        bump: guard.bump,
+        enabled: guard.enabled,
+        pool_id: guard.pool_id,
+        mint: parse_addr(&guard.mint_b58, "mint_b58")?.to_bytes(),
+        max_outflow: guard.max_outflow,
+        window_slots: guard.window_slots,
+        used_outflow: guard.used_outflow,
+        last_slot: guard.last_slot,
+        max_single_tx: guard.max_single_tx,
+    };
+    match vg.evaluate_outflow(amount, now_slot) {
+        Some((new_used_outflow, new_last_slot)) => Ok(FfiVaultGuardEval {
+            allowed: true,
+            new_used_outflow,
+            new_last_slot,
+        }),
+        None => Ok(FfiVaultGuardEval {
+            allowed: false,
+            new_used_outflow: vg.used_outflow,
+            new_last_slot: vg.last_slot,
+        }),
+    }
 }
 
 #[uniffi::export]
@@ -941,6 +1119,7 @@ pub fn prepare_dynamic_note_memo(
     let vpk = to_arr::<32>(&recipient_view_pk, "recipient_view_pk")?;
     let eph = Zeroizing::new(to_arr::<32>(&eph_secret, "eph_secret")?);
     let (tw, bl, head, mask) = rust_prepare_dyn_memo(&vpk, *eph)?;
+    let mask = Zeroizing::new(mask);
     Ok(FfiDynamicMemoPrep {
         tweak: fr_to_be_bytes(&tw).to_vec(),
         blinding: fr_to_be_bytes(&bl).to_vec(),
@@ -950,11 +1129,70 @@ pub fn prepare_dynamic_note_memo(
 }
 
 #[uniffi::export]
-pub fn prepare_dynamic_swap_memo(
-    recipient_view_pk: Vec<u8>,
-    eph_secret: Vec<u8>,
+pub fn derive_self_memo_key(nk: Vec<u8>) -> Result<Vec<u8>, AudrenFfiError> {
+    let nk_vec = Zeroizing::new(nk);
+    let nk_arr = Zeroizing::new(to_arr::<32>(&nk_vec, "nk")?);
+    let key = rust_derive_self_memo_key(&nk_arr)?;
+    Ok(key.to_vec())
+}
+
+#[uniffi::export]
+pub fn derive_decoy_key(nk: Vec<u8>) -> Result<Vec<u8>, AudrenFfiError> {
+    let nk_vec = Zeroizing::new(nk);
+    let nk_arr = Zeroizing::new(to_arr::<32>(&nk_vec, "nk")?);
+    let key = rust_derive_decoy_key(&nk_arr)?;
+    Ok(key.to_vec())
+}
+
+#[uniffi::export]
+pub fn encrypt_self_note_memo(
+    spend_pk: Vec<u8>,
+    nk: Vec<u8>,
+    ephemeral_seed: Vec<u8>,
+    amount: u64,
+    mint: Vec<u8>,
+    payment_id: Option<Vec<u8>>,
+) -> Result<FfiEncryptedMemo, AudrenFfiError> {
+    let nk_vec = Zeroizing::new(nk);
+    let seed_vec = Zeroizing::new(ephemeral_seed);
+    let spk_b = to_arr::<32>(&spend_pk, "spend_pk")?;
+    let spk = fr_from_be_bytes_strict(&spk_b).ok_or(ClientError::InvalidFieldElement)?;
+    let nk_arr = Zeroizing::new(to_arr::<32>(&nk_vec, "nk")?);
+    let seed = Zeroizing::new(to_arr::<32>(&seed_vec, "ephemeral_seed")?);
+    let m = to_arr::<32>(&mint, "mint")?;
+    let pid = match payment_id {
+        Some(b) => to_arr::<MEMO_PAYMENT_ID_LEN>(&b, "payment_id")?,
+        None => [0u8; MEMO_PAYMENT_ID_LEN],
+    };
+    let (tw, bl, memo) = rust_encrypt_self_memo_with_pid(&nk_arr, *seed, amount, &m, pid)?;
+    let stealth = derive_stealth_owner(spk, tw);
+    let cm = compute_note_commitment(stealth, derive_asset_id(&m), amount, bl);
+    Ok(FfiEncryptedMemo {
+        tweak: fr_to_be_bytes(&tw).to_vec(),
+        blinding: fr_to_be_bytes(&bl).to_vec(),
+        stealth_owner: fr_to_be_bytes(&stealth).to_vec(),
+        commitment: fr_to_be_bytes(&cm).to_vec(),
+        memo_106: memo.to_vec(),
+    })
+}
+
+#[uniffi::export]
+pub fn prepare_dynamic_self_note_memo(
+    nk: Vec<u8>,
+    ephemeral_seed: Vec<u8>,
 ) -> Result<FfiDynamicMemoPrep, AudrenFfiError> {
-    prepare_dynamic_note_memo(recipient_view_pk, eph_secret)
+    let nk_vec = Zeroizing::new(nk);
+    let seed_vec = Zeroizing::new(ephemeral_seed);
+    let nk_arr = Zeroizing::new(to_arr::<32>(&nk_vec, "nk")?);
+    let seed = Zeroizing::new(to_arr::<32>(&seed_vec, "ephemeral_seed")?);
+    let (tw, bl, head, mask) = rust_prepare_dyn_self_memo(&nk_arr, *seed)?;
+    let mask = Zeroizing::new(mask);
+    Ok(FfiDynamicMemoPrep {
+        tweak: fr_to_be_bytes(&tw).to_vec(),
+        blinding: fr_to_be_bytes(&bl).to_vec(),
+        dyn_head_34: head.to_vec(),
+        dyn_mask_72: mask.to_vec(),
+    })
 }
 
 #[uniffi::export]
@@ -1192,6 +1430,8 @@ impl std::fmt::Debug for FfiExecCtxHashParams {
 pub fn compute_exec_ctx_hash_ffi(
     params: FfiExecCtxHashParams,
 ) -> Result<Vec<u8>, AudrenFfiError> {
+    let out_blinding_vec = Zeroizing::new(params.out_blinding);
+    let dyn_mask_vec = Zeroizing::new(params.dyn_mask_72);
     let pid = parse_addr(&params.program_id, "program_id")?;
     let rprog = parse_addr(&params.router_prog, "router_prog")?;
     let fee_r = params
@@ -1256,6 +1496,8 @@ pub fn compute_exec_ctx_hash_ffi(
         native_sol_out: params.native_sol_out,
         separate_hook_accounts: params.separate_hook_accounts,
     };
+    let out_blinding_arr = Zeroizing::new(to_arr::<32>(&out_blinding_vec, "out_blinding")?);
+    let dyn_mask_arr = Zeroizing::new(to_arr::<MEMO_CT_LEN>(&dyn_mask_vec, "dyn_mask_72")?);
     let h = try_compute_exec_ctx_hash_v2(
         &pid,
         params.pool_id,
@@ -1275,9 +1517,9 @@ pub fn compute_exec_ctx_hash_ffi(
         Some(&writable_ctx),
         &extra_writable,
         &to_arr::<32>(&params.out_stealth_owner, "out_stealth_owner")?,
-        &to_arr::<32>(&params.out_blinding, "out_blinding")?,
+        &out_blinding_arr,
         &to_arr::<DYN_MEMO_HEAD_LEN>(&params.dyn_memo_head, "dyn_memo_head")?,
-        &to_arr::<MEMO_CT_LEN>(&params.dyn_mask_72, "dyn_mask_72")?,
+        &dyn_mask_arr,
         &params.router_ix_data,
         &params.change_memos,
     )?;
@@ -1418,9 +1660,11 @@ impl std::fmt::Debug for FfiDepositParams {
 
 #[uniffi::export]
 pub fn build_deposit_ix(params: FfiDepositParams) -> Result<FfiInstruction, AudrenFfiError> {
+    let blinding_vec = Zeroizing::new(params.blinding);
+    let blinding_arr = Zeroizing::new(to_arr::<32>(&blinding_vec, "blinding")?);
     let st = fr_from_be_bytes_strict(&to_arr::<32>(&params.stealth_owner, "stealth_owner")?)
         .ok_or(ClientError::InvalidFieldElement)?;
-    let bl = fr_from_be_bytes_strict(&to_arr::<32>(&params.blinding, "blinding")?)
+    let bl = fr_from_be_bytes_strict(&blinding_arr)
         .ok_or(ClientError::InvalidFieldElement)?;
     let m = to_arr::<MEMO_ENTRY_WIRE_LEN>(&params.memo_106, "memo_106")?;
     let hooks = to_audren_metas(&params.transfer_hook_accounts)?;
@@ -1656,6 +1900,8 @@ impl std::fmt::Debug for FfiExecViaEscrowParams {
 pub fn build_exec_via_escrow_ix(
     params: FfiExecViaEscrowParams,
 ) -> Result<FfiInstruction, AudrenFfiError> {
+    let out_blinding_vec = Zeroizing::new(params.out_blinding);
+    let dyn_mask_vec = Zeroizing::new(params.dyn_mask_72);
     let parse_leg =
         |a: Vec<String>, label: &str| -> Result<(Address, Address, Address, Address), AudrenFfiError> {
             if a.len() != 4 {
@@ -1689,6 +1935,8 @@ pub fn build_exec_via_escrow_ix(
         native_sol_out: params.native_sol_out,
         separate_hook_accounts: params.separate_hook_accounts,
     };
+    let out_blinding_arr = Zeroizing::new(to_arr::<32>(&out_blinding_vec, "out_blinding")?);
+    let dyn_mask_arr = Zeroizing::new(to_arr::<MEMO_CT_LEN>(&dyn_mask_vec, "dyn_mask_72")?);
     Ok(from_audren_ix(try_build_exec_via_escrow_v2(
         parse_addr(&params.program_id, "program_id")?,
         parse_addr(&params.payer, "payer")?,
@@ -1718,9 +1966,9 @@ pub fn build_exec_via_escrow_ix(
         params.amount_in,
         params.min_amount_out,
         &to_arr::<32>(&params.out_stealth_owner, "out_stealth_owner")?,
-        &to_arr::<32>(&params.out_blinding, "out_blinding")?,
+        &out_blinding_arr,
         &to_arr::<DYN_MEMO_HEAD_LEN>(&params.dyn_memo_head, "dyn_memo_head")?,
-        &to_arr::<MEMO_CT_LEN>(&params.dyn_mask_72, "dyn_mask_72")?,
+        &dyn_mask_arr,
         parse_addr(&params.router_prog, "router_prog")?,
         &params.router_ix_data,
         to_audren_metas(&params.router_accounts)?,
@@ -1733,16 +1981,18 @@ pub fn build_exec_via_escrow_ix(
 #[uniffi::export]
 pub fn build_set_paused_ix(
     program_id: String,
-    authority: String,
+    signer: String,
     pool_id: u32,
-    paused: bool,
+    pause_level: u8,
+    use_guardian_pda: bool,
 ) -> Result<FfiInstruction, AudrenFfiError> {
-    Ok(from_audren_ix(build_set_paused(
+    Ok(from_audren_ix(try_build_set_paused(
         parse_addr(&program_id, "program_id")?,
-        parse_addr(&authority, "authority")?,
+        parse_addr(&signer, "signer")?,
         pool_id,
-        paused,
-    )))
+        pause_level,
+        use_guardian_pda,
+    )?))
 }
 
 #[uniffi::export]
@@ -1767,13 +2017,66 @@ pub fn build_update_pool_ix(
         }
         FfiUpdatePoolAction::AcceptAuthority => UpdatePoolAction::AcceptAuthority,
         FfiUpdatePoolAction::RenounceAuthority => UpdatePoolAction::RenounceAuthority,
+        FfiUpdatePoolAction::SetGuardian { guardian } => UpdatePoolAction::SetGuardian {
+            guardian: parse_addr(&guardian, "guardian")?,
+        },
+        FfiUpdatePoolAction::SetVaultGuard {
+            mint,
+            max_outflow,
+            window_slots,
+            max_single_tx,
+            enabled,
+            reset_used,
+        } => UpdatePoolAction::SetVaultGuard {
+            mint: parse_addr(&mint, "mint")?,
+            max_outflow,
+            window_slots,
+            max_single_tx,
+            enabled,
+            reset_used,
+        },
     };
-    Ok(from_audren_ix(build_update_pool(
+    Ok(from_audren_ix(try_build_update_pool(
         parse_addr(&program_id, "program_id")?,
         parse_addr(&signer, "signer")?,
         pool_id,
         rust_action,
-    )))
+    )?))
+}
+
+#[uniffi::export]
+pub fn compute_soundness_canary_public_input(
+    program_id: String,
+    pool_id: u32,
+    vk_id: u8,
+) -> Result<Vec<u8>, AudrenFfiError> {
+    let pi = rust_compute_soundness_canary_public_input(
+        &parse_addr(&program_id, "program_id")?,
+        pool_id,
+        vk_id,
+    );
+    Ok(pi.to_vec())
+}
+
+#[uniffi::export]
+pub fn build_trip_soundness_canary_ix(
+    program_id: String,
+    pool_id: u32,
+    vk_id: u8,
+    proof_192: Vec<u8>,
+) -> Result<FfiInstruction, AudrenFfiError> {
+    let p192 = to_arr::<192>(&proof_192, "proof_192")?;
+    Ok(from_audren_ix(try_build_trip_soundness_canary(
+        parse_addr(&program_id, "program_id")?,
+        pool_id,
+        vk_id,
+        &p192,
+    )?))
+}
+
+#[uniffi::export]
+pub fn recommended_cu_limit_trip_soundness_canary() -> u32 {
+    rust_recommended_cu_limit_trip_soundness_canary()
 }
 
 #[uniffi::export]
@@ -1994,6 +2297,7 @@ pub fn plan_multi_note_spend_ffi(
     max_batch_pairs: u32,
     consolidation_fee_per_tx: u64,
 ) -> Result<FfiSpendPlan, AudrenFfiError> {
+    let store_json = Zeroizing::new(store_json);
     let same_mint = load_unspent_same_mint_notes(&store_json, &mint_b58)?;
     let rust_strategy = match strategy {
         FfiNoteSelectionStrategy::PrivacyConsolidate => {
@@ -2071,6 +2375,7 @@ pub fn select_input_notes_ffi(
     strategy: FfiNoteSelectionStrategy,
     stable_lane_counts: Option<Vec<u64>>,
 ) -> Result<Option<Vec<FfiNoteCoord>>, AudrenFfiError> {
+    let store_json = Zeroizing::new(store_json);
     let same_mint = load_unspent_same_mint_notes(&store_json, &mint_b58)?;
     let rust_strategy = match strategy {
         FfiNoteSelectionStrategy::PrivacyConsolidate => {
@@ -2103,6 +2408,7 @@ pub fn plan_consolidation_pairs_ffi(
     max_pairs: u32,
     stable_lane_counts: Option<Vec<u64>>,
 ) -> Result<Vec<FfiMergePair>, AudrenFfiError> {
+    let store_json = Zeroizing::new(store_json);
     let same_mint = load_unspent_same_mint_notes(&store_json, &mint_b58)?;
     Ok(
         rust_plan_consolidation_pairs(&same_mint, max_pairs as usize, stable_lane_counts.as_deref())
@@ -2345,6 +2651,7 @@ pub fn plan_threshold_balance_proof_ffi(
     max_sub_proofs: u32,
     stable_lane_counts: Option<Vec<u64>>,
 ) -> Result<Option<FfiThresholdProofPlan>, AudrenFfiError> {
+    let store_json = Zeroizing::new(store_json);
     let same_mint = load_unspent_same_mint_notes(&store_json, &mint_b58)?;
     Ok(rust_plan_threshold_balance_proof(
         &same_mint,
@@ -2458,6 +2765,7 @@ pub fn prove_threshold_balance_from_store_ffi(
     params: FfiProveHoldingsParams,
 ) -> Result<String, AudrenFfiError> {
     let spend_sk_vec = Zeroizing::new(params.spend_sk);
+    let store_json = Zeroizing::new(params.store_json);
     let spend_sk_bytes = Zeroizing::new(to_arr::<32>(&spend_sk_vec, "spend_sk")?);
     let spend_sk =
         fr_from_be_bytes_strict(&spend_sk_bytes).ok_or(ClientError::InvalidFieldElement)?;
@@ -2468,7 +2776,7 @@ pub fn prove_threshold_balance_from_store_ffi(
         view_sk: [0u8; 32],
         view_pk: [0u8; 32],
     };
-    let store = CompactWalletStore::from_json_bytes(params.store_json.as_bytes()).map_err(|e| {
+    let store = CompactWalletStore::from_json_bytes(store_json.as_bytes()).map_err(|e| {
         AudrenFfiError::InvalidInput {
             reason: format!("invalid CompactWalletStore JSON: {e}"),
         }

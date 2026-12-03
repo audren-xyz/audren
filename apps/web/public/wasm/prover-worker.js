@@ -9,12 +9,12 @@
 const CANONICAL_PK_BYTES = 3927280
 const CANONICAL_PK_SHA256 =
   '2b22603e466c79b6710e01898dc8b458b09a3ee905b25db996f0c59e76187ee4'
-const CANONICAL_WASM_BYTES = 2440431
+const CANONICAL_WASM_BYTES = 2440214
 const CANONICAL_WASM_SHA256 =
-  '6e0e5ed2354ceca5a3c0ff5aad918eee023b95e9228dbe399cdef57d5744dc7f'
+  '9cc72b4c18998cea520024515684451a19c1fa04bd98eb2df4de962d1b726d0e'
 const WITNESS_TOTAL_BYTES = 4611
 const PROVE_OUTPUT_BYTES = 384
-const DEFAULT_WASM_URL = '/wasm/audren_circuits.wasm?v=6e0e5ed2'
+const DEFAULT_WASM_URL = '/wasm/audren_circuits.wasm?v=9cc72b4c'
 const DEFAULT_PK_URL = '/wasm/audren_joinsplit.pk?v=2b22603e'
 
 let readyPromise = null

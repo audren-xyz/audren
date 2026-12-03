@@ -20,20 +20,20 @@ use audren_client::{
     audren_core::{
         instruction::{
             ASSET_MODE_PRIVATE, ASSET_MODE_PUBLIC, OPEN_PAGE_KIND_MEMO, OPEN_PAGE_KIND_SUBROOT,
-            OPEN_PAGE_KIND_SUBTREE, VK_ID_DEFAULT,
+            OPEN_PAGE_KIND_SUBTREE, PAUSE_HARD_FREEZE, PAUSE_OPEN, PAUSE_SOFT, VK_ID_DEFAULT,
         },
         layout::{
-            read_32, read_u16, read_u64, GlobalRootHistory, LaneTreeHeader, PoolState,
-            LN_OFF_NEXT_LEAF, MEMO_CT_LEN, MEMO_NOTES_PER_PAGE, MEMO_PAGE_LEN, MM_OFF_CIPHERTEXTS,
-            MM_OFF_COUNT, MM_OFF_EPHEMERAL_PKS, MM_OFF_VIEW_TAGS, PL_OFF_PENDING_AUTHORITY,
-            PL_OFF_RESERVED_24, ROOT_HISTORY_LEN, SB_OFF_LEAVES, SUBROOT_PAGE_LEN, SUBTREE_LEAVES,
-            SUBTREE_PAGE_LEN,
+            read_32, read_u16, read_u64, GlobalRootHistory, LaneTreeHeader, PoolGuardian,
+            PoolState, VaultGuard, LN_OFF_NEXT_LEAF, MEMO_CT_LEN, MEMO_NOTES_PER_PAGE,
+            MEMO_PAGE_LEN, MM_OFF_CIPHERTEXTS, MM_OFF_COUNT, MM_OFF_EPHEMERAL_PKS,
+            MM_OFF_VIEW_TAGS, PL_OFF_PENDING_AUTHORITY, PL_OFF_RESERVED_24, ROOT_HISTORY_LEN,
+            SB_OFF_LEAVES, SUBROOT_PAGE_LEN, SUBTREE_LEAVES, SUBTREE_PAGE_LEN,
         },
         ASSOCIATED_TOKEN_PROGRAM_ID, AUDREN_PROGRAM_ID, CLASSIC_TOKEN_PROGRAM_ID, CU_LIMIT_DEPOSIT,
         CU_LIMIT_DEPOSIT_HOOK, CU_LIMIT_EXEC_VIA_ESCROW_BASE, CU_LIMIT_INIT_LANE,
         CU_LIMIT_INIT_POOL, CU_LIMIT_INIT_ROOT_HISTORY, CU_LIMIT_OPEN_PAGE,
         CU_LIMIT_TRANSACT_FULL_EXIT, CU_LIMIT_TRANSACT_PRIVATE, CU_LIMIT_TRANSACT_WITHDRAW,
-        CU_LIMIT_TRANSACT_WITHDRAW_HOOK,
+        CU_LIMIT_TRANSACT_WITHDRAW_HOOK, CU_LIMIT_TRIP_SOUNDNESS_CANARY,
         DEFAULT_ROOT_EPOCH_INTERVAL, EPOCH_RING_LEN, NUM_LANES, PROTOCOL_VERSION, ROOT_RING_EPOCH,
         ROOT_RING_SLOT, SLOT_RING_LEN, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, WSOL_MINT,
     },
@@ -45,23 +45,27 @@ use audren_client::{
     instructions::{
         build_auto_open_page_ixs, build_deposit, build_exec_via_escrow, build_init_lane,
         build_init_pool, build_init_root_history, build_open_page, build_set_paused,
-        build_transact, build_update_pool, build_update_pool_params, compute_exec_ctx_hash,
-        compute_page_rollovers, compute_transact_ctx_hash, deterministic_note_rent_fee,
-        plan_auto_open_pages, recommended_cu_limit_deposit, recommended_cu_limit_exec_via_escrow,
+        build_transact, build_trip_soundness_canary, build_update_pool, build_update_pool_params,
+        compute_exec_ctx_hash, compute_page_rollovers, compute_soundness_canary_public_input,
+        compute_transact_ctx_hash, deterministic_note_rent_fee, plan_auto_open_pages,
+        recommended_cu_limit_deposit, recommended_cu_limit_exec_via_escrow,
         recommended_cu_limit_init_lane, recommended_cu_limit_init_pool,
         recommended_cu_limit_init_root_history, recommended_cu_limit_open_page,
-        recommended_cu_limit_transact, try_build_exec_via_escrow_v2, try_compute_exec_ctx_hash_v2,
-        AudrenAccountMeta, AudrenInstruction, ExecViaEscrowOptions, UpdatePoolAction,
+        recommended_cu_limit_transact, recommended_cu_limit_trip_soundness_canary,
+        try_build_exec_via_escrow_v2, try_compute_exec_ctx_hash_v2, AudrenAccountMeta,
+        AudrenInstruction, ExecViaEscrowOptions, UpdatePoolAction,
     },
     keys::{
         check_memo_view_tag, encrypt_note_memo, encrypt_note_memo_with_payment_id,
-        prepare_dynamic_note_memo, prepare_dynamic_swap_memo, try_decrypt_and_verify_memo_entry,
-        AudrenAddress, AudrenKeys,
+        encrypt_self_note_memo_with_payment_id, prepare_dynamic_note_memo,
+        prepare_dynamic_self_note_memo, try_decrypt_and_verify_memo_entry, AudrenAddress,
+        AudrenKeys,
     },
     pda::{
-        derive_ata, derive_escrow_pda, derive_lane_pda, derive_lane_rent_pda, derive_memo_pda,
-        derive_nf_page_pda, derive_nullifier_pda, derive_pool_pda, derive_roots_pda,
-        derive_subtree_pda, derive_unwrap_pda, derive_vault_auth_pda,
+        derive_ata, derive_escrow_pda, derive_guardian_pda, derive_lane_pda, derive_lane_rent_pda,
+        derive_memo_pda, derive_nf_page_pda, derive_nullifier_pda, derive_pool_pda,
+        derive_roots_pda, derive_subtree_pda, derive_unwrap_pda, derive_vault_auth_pda,
+        derive_vault_guard_pda,
     },
     prover::{asset_id_bytes_for_mint, asset_id_for_mint, AudrenProver},
     router::prepare_escrow_accounts_for_audren,
@@ -733,7 +737,7 @@ fn test_dynamic_lanes_expansion_and_compact_wallet_store() {
             POOL_ID,
             expanded_lane,
             0,
-            alice.view_sk,
+            alice.full_viewing_key().nk,
         )
         .unwrap();
         let (tw_eo, bl_eo, memo_eo) =
@@ -1185,7 +1189,7 @@ fn test_zero_dust_sweep_wsol_unwrap_and_pause_escape() {
         POOL_ID,
         1,
         0,
-        alice.view_sk,
+        alice.full_viewing_key().nk,
     )
     .unwrap();
     let (tw_chg, bl_chg, memo_chg) =
@@ -1340,7 +1344,7 @@ fn test_zero_dust_sweep_wsol_unwrap_and_pause_escape() {
             &mut svm,
             &payer,
             &[],
-            &[to_svm_ix(&build_set_paused(program_id, payer.pubkey(), POOL_ID, true))],
+            &[to_svm_ix(&build_set_paused(program_id, payer.pubkey(), POOL_ID, PAUSE_SOFT, false))],
             100_000,
         ),
         "SetPaused(true)",
@@ -1353,7 +1357,7 @@ fn test_zero_dust_sweep_wsol_unwrap_and_pause_escape() {
         POOL_ID,
         1,
         1,
-        alice.view_sk,
+        alice.full_viewing_key().nk,
     )
     .unwrap();
     let ctx_full = compute_transact_ctx_hash(
@@ -1649,14 +1653,14 @@ fn test_t22_hook_exec_firewall_and_fee_on_output() {
         POOL_ID,
         2,
         0,
-        alice.view_sk,
+        alice.full_viewing_key().nk,
     )
     .unwrap();
     let asset_wsol = asset_id_for_mint(None);
     let asset_usdc = asset_id_for_mint(Some(&usdc_mint));
     let asset_t22 = asset_id_for_mint(Some(&t22_mint));
 
-    let (dtw, dbl, dhead, dmask) = prepare_dynamic_swap_memo(&alice.view_pk, [0x45; 32]).unwrap();
+    let (dtw, dbl, dhead, dmask) = prepare_dynamic_note_memo(&alice.view_pk, [0x45; 32]).unwrap();
     let ost = fr_to_be_bytes(&derive_stealth_owner(alice.spend_pk, dtw));
     let obl = fr_to_be_bytes(&dbl);
     let hijack_data = dex_swap_spl_to_spl_data(1, 50_000_000, 50_000_000, 6, 6);
@@ -1924,10 +1928,10 @@ fn test_t22_hook_exec_firewall_and_fee_on_output() {
         POOL_ID,
         1,
         0,
-        alice.view_sk,
+        alice.full_viewing_key().nk,
     )
     .unwrap();
-    let (dtw2, dbl2, dhead2, dmask2) = prepare_dynamic_swap_memo(&alice.view_pk, [0x49; 32]).unwrap();
+    let (dtw2, dbl2, dhead2, dmask2) = prepare_dynamic_note_memo(&alice.view_pk, [0x49; 32]).unwrap();
     let ost2 = fr_to_be_bytes(&derive_stealth_owner(alice.spend_pk, dtw2));
     let obl2 = fr_to_be_bytes(&dbl2);
     let w2t_data = dex_swap_spl_to_spl_data(0, 100_000_000, 100_000_000, 9, 6);
@@ -2264,7 +2268,7 @@ fn test_regression_a_non_canonical_ata_rejected_across_all_instructions() {
         POOL_ID,
         0,
         0,
-        alice.view_sk,
+        alice.full_viewing_key().nk,
     )
     .unwrap();
     let asset_usdc = asset_id_for_mint(Some(&usdc_mint));
@@ -2360,7 +2364,7 @@ fn test_regression_a_non_canonical_ata_rejected_across_all_instructions() {
     );
 
     // 4. ExecViaEscrow with ANY non-canonical vault or escrow ATA -> ALL 4 MUST fail with 6020!
-    let (dtw, dbl, dhead, dmask) = prepare_dynamic_swap_memo(&alice.view_pk, [0x82; 32]).unwrap();
+    let (dtw, dbl, dhead, dmask) = prepare_dynamic_note_memo(&alice.view_pk, [0x82; 32]).unwrap();
     let ost = fr_to_be_bytes(&derive_stealth_owner(alice.spend_pk, dtw));
     let obl = fr_to_be_bytes(&dbl);
     let dummy_router_accs = vec![AudrenAccountMeta::writable(esc0, false)];
@@ -2607,7 +2611,7 @@ fn test_regression_b_sysvar_rent_fractional_and_zero_thresholds() {
                 POOL_ID,
                 0,
                 0,
-                alice.view_sk,
+                alice.full_viewing_key().nk,
             )
             .unwrap();
             let asset_wsol = asset_id_for_mint(None);
@@ -3095,7 +3099,7 @@ fn test_regression_d_update_pool_governance_and_renounce_while_paused_blocked() 
             &mut svm,
             &auth1,
             &[],
-            &[to_svm_ix(&build_set_paused(program_id, auth1.pubkey(), POOL_ID, true))],
+            &[to_svm_ix(&build_set_paused(program_id, auth1.pubkey(), POOL_ID, PAUSE_SOFT, false))],
             100_000,
         ),
         6028,
@@ -3108,7 +3112,7 @@ fn test_regression_d_update_pool_governance_and_renounce_while_paused_blocked() 
             &mut svm,
             &auth2,
             &[],
-            &[to_svm_ix(&build_set_paused(program_id, auth2.pubkey(), POOL_ID, true))],
+            &[to_svm_ix(&build_set_paused(program_id, auth2.pubkey(), POOL_ID, PAUSE_SOFT, false))],
             100_000,
         ),
         "auth2 SetPaused(true)",
@@ -3136,7 +3140,7 @@ fn test_regression_d_update_pool_governance_and_renounce_while_paused_blocked() 
             &mut svm,
             &auth2,
             &[],
-            &[to_svm_ix(&build_set_paused(program_id, auth2.pubkey(), POOL_ID, false))],
+            &[to_svm_ix(&build_set_paused(program_id, auth2.pubkey(), POOL_ID, PAUSE_OPEN, false))],
             100_000,
         ),
         "auth2 SetPaused(false)",
@@ -3165,7 +3169,7 @@ fn test_regression_d_update_pool_governance_and_renounce_while_paused_blocked() 
             &mut svm,
             &auth2,
             &[],
-            &[to_svm_ix(&build_set_paused(program_id, auth2.pubkey(), POOL_ID, true))],
+            &[to_svm_ix(&build_set_paused(program_id, auth2.pubkey(), POOL_ID, PAUSE_SOFT, false))],
             100_000,
         ),
         6028,
@@ -3262,7 +3266,7 @@ fn test_regression_e_f_low_order_x25519_bech32m_and_96_note_memo_rollover() {
     ];
     for low_epk in [&zero_epk, &order_8_epk] {
         assert!(encrypt_note_memo(low_epk, [0xE2; 32], 1_000, &WSOL_MINT).is_err());
-        assert!(prepare_dynamic_swap_memo(low_epk, [0xE2; 32]).is_err());
+        assert!(prepare_dynamic_note_memo(low_epk, [0xE2; 32]).is_err());
         assert!(!check_memo_view_tag(&fvk, [0, 0], low_epk));
         assert!(try_decrypt_and_verify_memo_entry(
             &fvk,
@@ -3400,7 +3404,7 @@ fn test_regression_e_f_low_order_x25519_bech32m_and_96_note_memo_rollover() {
         POOL_ID,
         0,
         0,
-        alice.view_sk,
+        alice.full_viewing_key().nk,
     )
     .unwrap();
     let asset_wsol = asset_id_for_mint(None);
@@ -3773,7 +3777,7 @@ fn test_regression_g_v121_security_hardening() {
         POOL_ID,
         0,
         0,
-        alice.view_sk,
+        alice.full_viewing_key().nk,
     )
     .unwrap();
     let asset_hk = asset_id_for_mint(Some(&hook_mint));
@@ -3893,7 +3897,7 @@ fn test_regression_g_v121_security_hardening() {
         POOL_ID,
         0,
         1,
-        alice.view_sk,
+        alice.full_viewing_key().nk,
     )
     .unwrap();
     let ctx_hk_fe = compute_transact_ctx_hash(
@@ -4000,7 +4004,7 @@ fn test_regression_g_v121_security_hardening() {
         POOL_ID,
         1,
         0,
-        alice.view_sk,
+        alice.full_viewing_key().nk,
     )
     .unwrap();
     let asset_wsol = asset_id_for_mint(None);
@@ -4141,7 +4145,7 @@ fn test_regression_g_v121_security_hardening() {
         POOL_ID,
         2,
         0,
-        alice.view_sk,
+        alice.full_viewing_key().nk,
     )
     .unwrap();
     let asset_usdc = asset_id_for_mint(Some(&usdc_mint));
@@ -4250,7 +4254,7 @@ fn test_regression_g_v121_security_hardening() {
         POOL_ID,
         3,
         0,
-        alice.view_sk,
+        alice.full_viewing_key().nk,
     )
     .unwrap();
     let asset_t22 = asset_id_for_mint(Some(&t22_fee_mint));
@@ -4440,7 +4444,7 @@ fn litesvm_r1_frozen_escrow_ata_and_confidential_transfer_ext_blocked() {
         POOL_ID,
         0,
         0,
-        alice.view_sk,
+        alice.full_viewing_key().nk,
     )
     .unwrap();
     let asset_usdc = asset_id_for_mint(Some(&usdc_mint));
@@ -4513,7 +4517,7 @@ fn litesvm_r1_frozen_escrow_ata_and_confidential_transfer_ext_blocked() {
     let frozen_rent_before = svm.get_account(&esc0_frozen).unwrap().lamports;
 
     // R1-P1a: Mode 7 CloseAccount rent theft on frozen unrelated `escrow`-owned ATA -> Custom(6032)!
-    let (dtw1, dbl1, dhead1, dmask1) = prepare_dynamic_swap_memo(&alice.view_pk, [0x62; 32]).unwrap();
+    let (dtw1, dbl1, dhead1, dmask1) = prepare_dynamic_note_memo(&alice.view_pk, [0x62; 32]).unwrap();
     let ost1 = fr_to_be_bytes(&derive_stealth_owner(alice.spend_pk, dtw1));
     let obl1 = fr_to_be_bytes(&dbl1);
     let close_frozen_data = dex_swap_spl_to_spl_data(7, 50_000_000, 50_000_000, 6, 6);
@@ -5853,7 +5857,7 @@ fn test_v130_slot_ring_wrap_epoch_ring_survival_and_zero_idle_expiry() {
         POOL_ID,
         0,
         0,
-        alice.view_sk,
+        alice.full_viewing_key().nk,
     )
     .unwrap();
     let (tw_chg, bl_chg, memo_chg) =
@@ -5960,7 +5964,7 @@ fn test_v130_slot_ring_wrap_epoch_ring_survival_and_zero_idle_expiry() {
         POOL_ID,
         0,
         1,
-        alice.view_sk,
+        alice.full_viewing_key().nk,
     )
     .unwrap();
     let (tw_c2, bl_c2, memo_c2) =
@@ -6108,7 +6112,7 @@ fn test_v130_slot_ring_wrap_epoch_ring_survival_and_zero_idle_expiry() {
         POOL_ID,
         0,
         leaf_a,
-        alice.view_sk,
+        alice.full_viewing_key().nk,
     )
     .unwrap();
     assert_eq!(rk_a, ROOT_RING_EPOCH);
@@ -6473,7 +6477,7 @@ fn test_v130_slot_ring_wrap_epoch_ring_survival_and_zero_idle_expiry() {
         POOL_ID,
         0,
         leaf_b,
-        alice.view_sk,
+        alice.full_viewing_key().nk,
     )
     .unwrap();
     assert_eq!(rk_b, ROOT_RING_EPOCH, "Note B should select stable epoch_ring");
@@ -6484,7 +6488,7 @@ fn test_v130_slot_ring_wrap_epoch_ring_survival_and_zero_idle_expiry() {
         POOL_ID,
         0,
         leaf_c,
-        alice.view_sk,
+        alice.full_viewing_key().nk,
     )
     .unwrap();
     assert_eq!(rk_cc, ROOT_RING_SLOT, "Note C must fall back to latest slot_ring");
@@ -6708,7 +6712,7 @@ fn test_v130_same_slot_batched_4_transacts_and_multi_note_witness() {
         &[(0, 0), (0, 1), (0, 2), (0, 3)],
         audren_client::scanner::WitnessOptions {
             privacy_mode: audren_client::scanner::SyncPrivacyMode::Strict,
-            view_sk: Some(alice.view_sk),
+            nk: Some(alice.full_viewing_key().nk),
             decoy_epoch_bucket: None,
         },
     )
@@ -6895,7 +6899,7 @@ fn test_v130_same_slot_batched_4_transacts_and_multi_note_witness() {
         &[(2, 0), (3, 0)],
         audren_client::scanner::WitnessOptions {
             privacy_mode: audren_client::scanner::SyncPrivacyMode::Strict,
-            view_sk: Some(alice.view_sk),
+            nk: Some(alice.full_viewing_key().nk),
             decoy_epoch_bucket: None,
         },
     )
@@ -7188,7 +7192,7 @@ fn test_v130_init_root_history_legacy_pool_migration() {
             POOL_ID,
             lane,
             0,
-            alice.view_sk,
+            alice.full_viewing_key().nk,
         )
         .unwrap();
         let ctx = compute_transact_ctx_hash(
@@ -7737,7 +7741,7 @@ fn test_v130_auto_open_page_lookahead_and_empirical_cu_budgets() {
         &[(0, 0), (0, 1)],
         audren_client::scanner::WitnessOptions {
             privacy_mode: audren_client::scanner::SyncPrivacyMode::Strict,
-            view_sk: Some(alice.view_sk),
+            nk: Some(alice.full_viewing_key().nk),
             decoy_epoch_bucket: None,
         },
     )
@@ -7864,7 +7868,7 @@ fn test_v130_auto_open_page_lookahead_and_empirical_cu_budgets() {
         POOL_ID,
         1,
         0,
-        alice.view_sk,
+        alice.full_viewing_key().nk,
     )
     .unwrap();
     let asset_usdc = asset_id_for_mint(Some(&usdc_mint));
@@ -7972,7 +7976,7 @@ fn test_v130_auto_open_page_lookahead_and_empirical_cu_budgets() {
         POOL_ID,
         3,
         0,
-        alice.view_sk,
+        alice.full_viewing_key().nk,
     )
     .unwrap();
     let (tw_uwc, bl_uwc, memo_uwc) =
@@ -8079,7 +8083,7 @@ fn test_v130_auto_open_page_lookahead_and_empirical_cu_budgets() {
         POOL_ID,
         3,
         1,
-        alice.view_sk,
+        alice.full_viewing_key().nk,
     )
     .unwrap();
     let ctx_fe = compute_transact_ctx_hash(
@@ -8179,7 +8183,7 @@ fn test_v130_auto_open_page_lookahead_and_empirical_cu_budgets() {
         POOL_ID,
         2,
         0,
-        alice.view_sk,
+        alice.full_viewing_key().nk,
     )
     .unwrap();
     let asset_fh = asset_id_for_mint(Some(&fh_mint));
@@ -8297,10 +8301,10 @@ fn test_v130_auto_open_page_lookahead_and_empirical_cu_budgets() {
         POOL_ID,
         3,
         2,
-        alice.view_sk,
+        alice.full_viewing_key().nk,
     )
     .unwrap();
-    let (dtw, dbl, dhead, dmask) = prepare_dynamic_swap_memo(&alice.view_pk, [0xAB; 32]).unwrap();
+    let (dtw, dbl, dhead, dmask) = prepare_dynamic_note_memo(&alice.view_pk, [0xAB; 32]).unwrap();
     let ost = fr_to_be_bytes(&derive_stealth_owner(alice.spend_pk, dtw));
     let obl = fr_to_be_bytes(&dbl);
     let swap_data = dex_swap_spl_to_spl_data(0, 1_000_000, 1_000_000, 9, 6);
@@ -8544,7 +8548,7 @@ fn test_v130_auto_open_page_lookahead_and_empirical_cu_budgets() {
         &[(0, la_idx), (0, lb_idx)],
         audren_client::scanner::WitnessOptions {
             privacy_mode: audren_client::scanner::SyncPrivacyMode::Strict,
-            view_sk: Some(alice.view_sk),
+            nk: Some(alice.full_viewing_key().nk),
             decoy_epoch_bucket: None,
         },
     )
@@ -8670,7 +8674,7 @@ fn test_v130_auto_open_page_lookahead_and_empirical_cu_budgets() {
         &[(0, lc_idx), (0, ld_idx)],
         audren_client::scanner::WitnessOptions {
             privacy_mode: audren_client::scanner::SyncPrivacyMode::Strict,
-            view_sk: Some(alice.view_sk),
+            nk: Some(alice.full_viewing_key().nk),
             decoy_epoch_bucket: None,
         },
     )
@@ -8810,7 +8814,7 @@ fn test_v130_auto_open_page_lookahead_and_empirical_cu_budgets() {
         &[(0, li_idx), (0, lj_idx)],
         audren_client::scanner::WitnessOptions {
             privacy_mode: audren_client::scanner::SyncPrivacyMode::Strict,
-            view_sk: Some(alice.view_sk),
+            nk: Some(alice.full_viewing_key().nk),
             decoy_epoch_bucket: None,
         },
     )
@@ -8968,7 +8972,7 @@ fn test_v130_auto_open_page_lookahead_and_empirical_cu_budgets() {
         &[(1, t22f_idx0), (1, t22f_idx0 + 1)],
         audren_client::scanner::WitnessOptions {
             privacy_mode: audren_client::scanner::SyncPrivacyMode::Strict,
-            view_sk: Some(alice.view_sk),
+            nk: Some(alice.full_viewing_key().nk),
             decoy_epoch_bucket: None,
         },
     )
@@ -9110,7 +9114,7 @@ fn test_v130_auto_open_page_lookahead_and_empirical_cu_budgets() {
         &[(2, 1), (2, 2)],
         audren_client::scanner::WitnessOptions {
             privacy_mode: audren_client::scanner::SyncPrivacyMode::Strict,
-            view_sk: Some(alice.view_sk),
+            nk: Some(alice.full_viewing_key().nk),
             decoy_epoch_bucket: None,
         },
     )
@@ -9269,7 +9273,7 @@ fn test_v130_auto_open_page_lookahead_and_empirical_cu_budgets() {
         &[(2, fh3_idx0), (2, fh3_idx0 + 1)],
         audren_client::scanner::WitnessOptions {
             privacy_mode: audren_client::scanner::SyncPrivacyMode::Strict,
-            view_sk: Some(alice.view_sk),
+            nk: Some(alice.full_viewing_key().nk),
             decoy_epoch_bucket: None,
         },
     )
@@ -9399,7 +9403,7 @@ fn test_v130_auto_open_page_lookahead_and_empirical_cu_budgets() {
         &[(0, le_idx), (0, lf_idx)],
         audren_client::scanner::WitnessOptions {
             privacy_mode: audren_client::scanner::SyncPrivacyMode::Strict,
-            view_sk: Some(alice.view_sk),
+            nk: Some(alice.full_viewing_key().nk),
             decoy_epoch_bucket: None,
         },
     )
@@ -9412,7 +9416,7 @@ fn test_v130_auto_open_page_lookahead_and_empirical_cu_budgets() {
     chg_memos_2.extend_from_slice(&memo_ec0);
     chg_memos_2.extend_from_slice(&memo_ec1);
     let (dtw_ex2, dbl_ex2, dhead_ex2, dmask_ex2) =
-        prepare_dynamic_swap_memo(&alice.view_pk, [0xED; 32]).unwrap();
+        prepare_dynamic_note_memo(&alice.view_pk, [0xED; 32]).unwrap();
     let ost_ex2 = fr_to_be_bytes(&derive_stealth_owner(alice.spend_pk, dtw_ex2));
     let obl_ex2 = fr_to_be_bytes(&dbl_ex2);
     let swap_data_ex2 = dex_swap_spl_to_spl_data(0, 2_000_000, 2_000_000, 9, 6);
@@ -9559,7 +9563,7 @@ fn test_v130_auto_open_page_lookahead_and_empirical_cu_budgets() {
         &[(0, lg_idx), (0, lh_idx)],
         audren_client::scanner::WitnessOptions {
             privacy_mode: audren_client::scanner::SyncPrivacyMode::Strict,
-            view_sk: Some(alice.view_sk),
+            nk: Some(alice.full_viewing_key().nk),
             decoy_epoch_bucket: None,
         },
     )
@@ -9572,7 +9576,7 @@ fn test_v130_auto_open_page_lookahead_and_empirical_cu_budgets() {
     chg_memos_3.extend_from_slice(&memo_ec2);
     chg_memos_3.extend_from_slice(&memo_ec3);
     let (dtw_ex3, dbl_ex3, dhead_ex3, dmask_ex3) =
-        prepare_dynamic_swap_memo(&alice.view_pk, [0xF3; 32]).unwrap();
+        prepare_dynamic_note_memo(&alice.view_pk, [0xF3; 32]).unwrap();
     let ost_ex3 = fr_to_be_bytes(&derive_stealth_owner(alice.spend_pk, dtw_ex3));
     let obl_ex3 = fr_to_be_bytes(&dbl_ex3);
     let mut swap_accs_ex3 = swap_accs_ex2;
@@ -9910,7 +9914,7 @@ fn test_v140_exec_via_escrow_clob_leftover_dust_sweep_and_zero_spend_reject() {
         POOL_ID,
         0,
         0,
-        alice.view_sk,
+        alice.full_viewing_key().nk,
     )
     .unwrap();
     let asset_in = asset_id_for_mint(Some(&mint_in));
@@ -9928,7 +9932,7 @@ fn test_v140_exec_via_escrow_clob_leftover_dust_sweep_and_zero_spend_reject() {
         AudrenAccountMeta::readonly(spl_token_id(), false),
     ];
 
-    let (dtw, dbl, dhead, dmask) = prepare_dynamic_swap_memo(&alice.view_pk, [0xC3; 32]).unwrap();
+    let (dtw, dbl, dhead, dmask) = prepare_dynamic_note_memo(&alice.view_pk, [0xC3; 32]).unwrap();
     let ost = fr_to_be_bytes(&derive_stealth_owner(alice.spend_pk, dtw));
     let obl = fr_to_be_bytes(&dbl);
 
@@ -10334,7 +10338,7 @@ fn test_v150_protocol_neutral_exec_via_escrow_suite() {
         POOL_ID,
         0,
         0,
-        alice.view_sk,
+        alice.full_viewing_key().nk,
     )
     .unwrap();
     let (dtw1, dbl1, dhead1, dmask1) = prepare_dynamic_note_memo(&alice.view_pk, [0xE1; 32]).unwrap();
@@ -10603,7 +10607,7 @@ fn test_v150_protocol_neutral_exec_via_escrow_suite() {
         POOL_ID,
         1,
         0,
-        alice.view_sk,
+        alice.full_viewing_key().nk,
     )
     .unwrap();
     let ctx_spend_rfd = compute_transact_ctx_hash(
@@ -10704,7 +10708,7 @@ fn test_v150_protocol_neutral_exec_via_escrow_suite() {
         POOL_ID,
         0,
         1,
-        alice.view_sk,
+        alice.full_viewing_key().nk,
     )
     .unwrap();
     let router_same = vec![
@@ -10844,7 +10848,7 @@ fn test_v150_protocol_neutral_exec_via_escrow_suite() {
         POOL_ID,
         0,
         2,
-        alice.view_sk,
+        alice.full_viewing_key().nk,
     )
     .unwrap();
     let repay_data = dex_swap_spl_to_spl_data(0, 100_000_000, 0, 6, 6);
@@ -10977,7 +10981,7 @@ fn test_v150_protocol_neutral_exec_via_escrow_suite() {
         POOL_ID,
         0,
         3,
-        alice.view_sk,
+        alice.full_viewing_key().nk,
     )
     .unwrap();
     let (dtw_si, dbl_si, dhead_si, dmask_si) =
@@ -11142,7 +11146,7 @@ fn test_v150_protocol_neutral_exec_via_escrow_suite() {
         POOL_ID,
         1,
         1,
-        alice.view_sk,
+        alice.full_viewing_key().nk,
     )
     .unwrap();
     // TAG_SWAP_SPL_TO_SOL (3): amount_in=79_000_000 USDT, dec=6 -> pays 79_000_000 native SOL to esc0!
@@ -11376,7 +11380,7 @@ fn test_v150_protocol_neutral_exec_via_escrow_suite() {
         POOL_ID,
         0,
         4,
-        alice.view_sk,
+        alice.full_viewing_key().nk,
     )
     .unwrap();
     let asset_hk = asset_id_for_mint(Some(&hook_mint));
@@ -11633,7 +11637,7 @@ fn test_v150_all_adversarial_firewall_and_hook_attacks() {
         POOL_ID,
         0,
         0,
-        alice.view_sk,
+        alice.full_viewing_key().nk,
     )
     .unwrap();
     let asset_in = asset_id_for_mint(Some(&mint_in));
@@ -12032,7 +12036,7 @@ fn test_v150_mode3_threshold_balance_proof_live_unspent_and_unspendable() {
         POOL_ID,
         0,
         0,
-        alice.view_sk,
+        alice.full_viewing_key().nk,
     )
     .unwrap();
 
@@ -12273,4 +12277,1827 @@ fn test_v150_mode3_threshold_balance_proof_live_unspent_and_unspendable() {
         "Mode 3 balance proof MUST fail live unspentness immediately after note is spent"
     );
     println!("  [TEST 18 MODE 3 THRESHOLD PROOF PASSED] Live unspent verified, theft broadcast rejected on-chain, spent-note replay blocked!");
+}
+
+// =========================================================================
+// TEST 19 (Track 1): Blast-Radius Protection — PAUSE_HARD_FREEZE (2),
+//                    Escalation-Only PoolGuardian, Per-Mint VaultGuard
+//                    Rolling Outflow Cap, and Permissionless TripSoundnessCanary!
+// =========================================================================
+#[test]
+fn test_19_track1_blast_radius_hard_freeze_guardian_vault_guard_canary() {
+    let program_id = Address::new_from_array(AUDREN_PROGRAM_ID);
+    let router_id = Address::new_from_array([0xDD; 32]);
+    let mut svm = new_svm(program_id, Some(router_id), None);
+    let payer = Keypair::new();
+    let guardian = Keypair::new();
+    let intruder = Keypair::new();
+    svm.airdrop(&payer.pubkey(), 200_000_000_000).unwrap();
+    svm.airdrop(&guardian.pubkey(), 2_000_000_000).unwrap();
+    svm.airdrop(&intruder.pubkey(), 2_000_000_000).unwrap();
+
+    let (pool_pda, _) = derive_pool_pda(&program_id, POOL_ID);
+    let (vault_auth, _) = derive_vault_auth_pda(&program_id, POOL_ID);
+    let (guardian_pda, _) = derive_guardian_pda(&program_id, POOL_ID);
+    let (vg_wsol_pda, _) = derive_vault_guard_pda(&program_id, POOL_ID, &wsol_mint_id());
+
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_init_pool(
+                program_id,
+                payer.pubkey(),
+                POOL_ID,
+                DEFAULT_ROOT_EPOCH_INTERVAL,
+                0,
+                0,
+            ))],
+            recommended_cu_limit_init_pool(),
+        ),
+        "InitPool",
+    );
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_init_lane(program_id, payer.pubkey(), POOL_ID, 0))],
+            recommended_cu_limit_init_lane(),
+        ),
+        "InitLane(0)",
+    );
+
+    // Initialize mock router pool + canonical WSOL vault + long-tail SPL mint vault (no VaultGuard initialized)
+    let dex_pool = dex_pool_pda(&router_id);
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[dex_init_ix(router_id, payer.pubkey(), 10_000, 1_000_000_000)],
+            200_000,
+        ),
+        "dex_init_ix",
+    );
+    let vault_wsol = create_canonical_ata(&mut svm, &payer, vault_auth, wsol_mint_id(), spl_token_id());
+    let longtail_mint = create_spl_mint(&mut svm, &payer, 6);
+    let vault_lt = create_canonical_ata(&mut svm, &payer, vault_auth, longtail_mint, spl_token_id());
+    let payer_lt = create_canonical_ata(&mut svm, &payer, payer.pubkey(), longtail_mint, spl_token_id());
+    let dex_lt = create_canonical_ata(&mut svm, &payer, dex_pool, longtail_mint, spl_token_id());
+    let dex_wsol = create_canonical_ata(&mut svm, &payer, dex_pool, wsol_mint_id(), spl_token_id());
+    mint_to(&mut svm, &payer, spl_token_id(), longtail_mint, payer_lt, 10_000_000);
+    mint_to(&mut svm, &payer, spl_token_id(), longtail_mint, dex_lt, 10_000_000);
+
+    let (escrow_pda, _) = derive_escrow_pda(&program_id, POOL_ID, 0);
+    let escrow_wsol = create_canonical_ata(&mut svm, &payer, escrow_pda, wsol_mint_id(), spl_token_id());
+    let escrow_lt = create_canonical_ata(&mut svm, &payer, escrow_pda, longtail_mint, spl_token_id());
+
+    let alice = AudrenKeys::from_seed(&[0xA1; 32]);
+    let alice_nk = alice.full_viewing_key().nk;
+    let prover = AudrenProver::from_canonical_pk();
+    let wsol_asset = asset_id_for_mint(Some(&wsol_mint_id()));
+    let wsol_asset_be = asset_id_bytes_for_mint(Some(&wsol_mint_id()));
+    let lt_asset = asset_id_for_mint(Some(&longtail_mint));
+    let lt_asset_be = asset_id_bytes_for_mint(Some(&longtail_mint));
+
+    // Deposit 5 SOL (WSOL) and 5_000_000 long-tail SPL into lane 0
+    let (tw_sol, bl_sol, memo_sol) =
+        encrypt_self_note_memo_with_payment_id(&alice_nk, [0x11; 32], 5_000_000_000, &WSOL_MINT, [0; 14])
+            .unwrap();
+    let st_sol = derive_stealth_owner(alice.spend_pk, tw_sol);
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_deposit(
+                program_id,
+                payer.pubkey(),
+                POOL_ID,
+                wsol_mint_id(),
+                payer.pubkey(),
+                vault_wsol,
+                spl_token_id(),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                true,
+                false,
+                5_000_000_000,
+                st_sol,
+                bl_sol,
+                &memo_sol,
+                &[],
+            ))],
+            recommended_cu_limit_deposit(false, 0),
+        ),
+        "Deposit 5 SOL",
+    );
+
+    let (tw_lt, bl_lt, memo_lt) =
+        encrypt_self_note_memo_with_payment_id(&alice_nk, [0x12; 32], 5_000_000, &longtail_mint.to_bytes(), [0; 14])
+            .unwrap();
+    let st_lt = derive_stealth_owner(alice.spend_pk, tw_lt);
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_deposit(
+                program_id,
+                payer.pubkey(),
+                POOL_ID,
+                longtail_mint,
+                payer_lt,
+                vault_lt,
+                spl_token_id(),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                false,
+                false,
+                5_000_000,
+                st_lt,
+                bl_lt,
+                &memo_lt,
+                &[],
+            ))],
+            recommended_cu_limit_deposit(false, 0),
+        ),
+        "Deposit 5M long-tail SPL",
+    );
+
+    // --- 1. Escalation-Only PoolGuardian ---
+    // Non-authority rejected
+    expect_err_code(
+        send_v1(
+            &mut svm,
+            &intruder,
+            &[],
+            &[to_svm_ix(&build_update_pool(
+                program_id,
+                intruder.pubkey(),
+                POOL_ID,
+                UpdatePoolAction::SetGuardian {
+                    guardian: guardian.pubkey(),
+                },
+            ))],
+            100_000,
+        ),
+        6028,
+        "intruder SetGuardian rejected",
+    );
+    // Authority sets guardian
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_update_pool(
+                program_id,
+                payer.pubkey(),
+                POOL_ID,
+                UpdatePoolAction::SetGuardian {
+                    guardian: guardian.pubkey(),
+                },
+            ))],
+            100_000,
+        ),
+        "SetGuardian",
+    );
+    let gd = PoolGuardian::decode(&svm.get_account(&guardian_pda).unwrap().data).unwrap();
+    assert_eq!(gd.guardian, guardian.pubkey().to_bytes());
+
+    // Wrong guardian rejected
+    expect_err_code(
+        send_v1(
+            &mut svm,
+            &intruder,
+            &[],
+            &[to_svm_ix(&build_set_paused(
+                program_id,
+                intruder.pubkey(),
+                POOL_ID,
+                PAUSE_SOFT,
+                true,
+            ))],
+            100_000,
+        ),
+        6028,
+        "intruder guardian SetPaused rejected",
+    );
+    // Guardian escalates 0 -> 1 (PAUSE_SOFT) -> 2 (PAUSE_HARD_FREEZE)
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &guardian,
+            &[],
+            &[to_svm_ix(&build_set_paused(
+                program_id,
+                guardian.pubkey(),
+                POOL_ID,
+                PAUSE_SOFT,
+                true,
+            ))],
+            100_000,
+        ),
+        "guardian escalate 0 -> 1",
+    );
+    assert_eq!(
+        PoolState::decode(&svm.get_account(&pool_pda).unwrap().data).unwrap().paused,
+        PAUSE_SOFT
+    );
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &guardian,
+            &[],
+            &[to_svm_ix(&build_set_paused(
+                program_id,
+                guardian.pubkey(),
+                POOL_ID,
+                PAUSE_HARD_FREEZE,
+                true,
+            ))],
+            100_000,
+        ),
+        "guardian escalate 1 -> 2",
+    );
+    assert_eq!(
+        PoolState::decode(&svm.get_account(&pool_pda).unwrap().data).unwrap().paused,
+        PAUSE_HARD_FREEZE
+    );
+    // Guardian CANNOT downgrade (2 -> 1 or 2 -> 0) OR set equal (2 -> 2)
+    for bad_lvl in [PAUSE_OPEN, PAUSE_SOFT, PAUSE_HARD_FREEZE] {
+        expect_err_code(
+            send_v1(
+                &mut svm,
+                &guardian,
+                &[],
+                &[to_svm_ix(&build_set_paused(
+                    program_id,
+                    guardian.pubkey(),
+                    POOL_ID,
+                    bad_lvl,
+                    true,
+                ))],
+                100_000,
+            ),
+            6028,
+            "guardian non-escalation rejected",
+        );
+    }
+
+    // --- 2. PAUSE_HARD_FREEZE (2) blocks ALL Transact INCLUDING full exit (output_mask == 0)! ---
+    let (path_lt, rk_lt, ri_lt, sr_lt) = reconstruct_witness_with(
+        |a| svm.get_account(a).map(|x| x.data),
+        &program_id,
+        POOL_ID,
+        0,
+        1,
+        alice_nk,
+    )
+    .unwrap();
+    let ctx_lt_exit = compute_transact_ctx_hash(
+        &program_id,
+        POOL_ID,
+        VK_ID_DEFAULT,
+        0,
+        0,
+        ASSET_MODE_PUBLIC,
+        false,
+        Some(&payer_lt),
+        None,
+        &lt_asset_be,
+        5_000_000,
+        0,
+        &[],
+    );
+    let b_lt_exit = prover.build_and_prove(
+        sr_lt,
+        lt_asset,
+        lt_asset,
+        5_000_000,
+        0,
+        ctx_lt_exit,
+        true,
+        [
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: tw_lt,
+                asset_id: lt_asset,
+                amount: 5_000_000,
+                blinding: bl_lt,
+                is_dummy: false,
+                merkle_path: path_lt,
+            },
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: Fr::from(0u64),
+                asset_id: lt_asset,
+                amount: 0,
+                blinding: Fr::from(91u64),
+                is_dummy: true,
+                merkle_path: MerklePath4Ary::default(),
+            },
+        ],
+        [
+            JoinSplitOutputWitness::dummy(lt_asset, Fr::from(92u64)),
+            JoinSplitOutputWitness::dummy(lt_asset, Fr::from(93u64)),
+            JoinSplitOutputWitness::dummy(lt_asset, Fr::from(94u64)),
+        ],
+        [0x51; 32],
+    );
+    let lt_exit_ix = to_svm_ix(&build_transact(
+        program_id,
+        payer.pubkey(),
+        POOL_ID,
+        VK_ID_DEFAULT,
+        rk_lt,
+        ri_lt,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        ASSET_MODE_PUBLIC,
+        false,
+        Some((longtail_mint, vault_lt, spl_token_id())),
+        (None, None, None),
+        &b_lt_exit.proof_192,
+        &b_lt_exit.nf0,
+        &b_lt_exit.nf1,
+        &b_lt_exit.cm0,
+        &b_lt_exit.cm1,
+        &b_lt_exit.cm2,
+        5_000_000,
+        0,
+        payer_lt,
+        payer.pubkey(),
+        &[],
+        &[],
+    ));
+    expect_err_code(
+        send_v1(&mut svm, &payer, &[], std::slice::from_ref(&lt_exit_ix), 250_000),
+        6027,
+        "PAUSE_HARD_FREEZE blocks full exit (output_mask == 0)",
+    );
+
+    // Authority downgrades 2 -> 1 (PAUSE_SOFT): full exit on long-tail mint (NO VaultGuard!) succeeds!
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_set_paused(
+                program_id,
+                payer.pubkey(),
+                POOL_ID,
+                PAUSE_SOFT,
+                false,
+            ))],
+            100_000,
+        ),
+        "authority downgrade 2 -> 1",
+    );
+    expect_ok(
+        send_v1(&mut svm, &payer, &[], &[lt_exit_ix], 250_000),
+        "PAUSE_SOFT allows full exit on permissionless unguarded long-tail mint",
+    );
+
+    // Authority re-opens pool (1 -> 0)
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_set_paused(
+                program_id,
+                payer.pubkey(),
+                POOL_ID,
+                PAUSE_OPEN,
+                false,
+            ))],
+            100_000,
+        ),
+        "authority re-open 1 -> 0",
+    );
+
+    // --- 3. Per-Mint VaultGuard Rolling Outflow Cap on Transact & ExecViaEscrow ---
+    // Invalid enabled guard with zero cap or zero window rejected client-side AND on-chain (6000)
+    assert!(audren_client::instructions::try_build_update_pool(
+        program_id,
+        payer.pubkey(),
+        POOL_ID,
+        UpdatePoolAction::SetVaultGuard {
+            mint: wsol_mint_id(),
+            max_outflow: 0,
+            window_slots: 100,
+            max_single_tx: 0,
+            enabled: true,
+            reset_used: false,
+        },
+    )
+    .is_err());
+    let mut bad_vg_cfg = to_svm_ix(&build_update_pool(
+        program_id,
+        payer.pubkey(),
+        POOL_ID,
+        UpdatePoolAction::SetVaultGuard {
+            mint: wsol_mint_id(),
+            max_outflow: 1,
+            window_slots: 100,
+            max_single_tx: 0,
+            enabled: true,
+            reset_used: false,
+        },
+    ));
+    bad_vg_cfg.data[2..10].fill(0); // zero out max_outflow on wire while enabled=1
+    expect_err_code(
+        send_v1(&mut svm, &payer, &[], &[bad_vg_cfg], 100_000),
+        6000,
+        "SetVaultGuard enabled with max_outflow=0 rejected on-chain",
+    );
+    // Configure WSOL VaultGuard: max 2 SOL per 100 slots, max_single_tx = 1.6 SOL
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_update_pool(
+                program_id,
+                payer.pubkey(),
+                POOL_ID,
+                UpdatePoolAction::SetVaultGuard {
+                    mint: wsol_mint_id(),
+                    max_outflow: 2_000_000_000,
+                    window_slots: 100,
+                    max_single_tx: 1_600_000_000,
+                    enabled: true,
+                    reset_used: false,
+                },
+            ))],
+            100_000,
+        ),
+        "SetVaultGuard WSOL 2 SOL / 100 slots (max_single_tx=1.6 SOL)",
+    );
+    let vg = VaultGuard::decode(&svm.get_account(&vg_wsol_pda).unwrap().data).unwrap();
+    assert!(vg.enabled);
+    assert_eq!(vg.max_outflow, 2_000_000_000);
+    assert_eq!(vg.window_slots, 100);
+    assert_eq!(vg.max_single_tx, 1_600_000_000);
+    assert_eq!(vg.used_outflow, 0);
+
+    // First Transact withdraw: 1.5 SOL + 3.5 SOL shielded change (within 2 SOL cap and 1.6 SOL single-tx cap!)
+    let (path_s1, rk_s1, ri_s1, sr_s1) = reconstruct_witness_with(
+        |a| svm.get_account(a).map(|x| x.data),
+        &program_id,
+        POOL_ID,
+        0,
+        0,
+        alice_nk,
+    )
+    .unwrap();
+    let (tw_c1, bl_c1, memo_c1) = encrypt_self_note_memo_with_payment_id(
+        &alice_nk,
+        [0x13; 32],
+        3_500_000_000,
+        &WSOL_MINT,
+        [0; 14],
+    )
+    .unwrap();
+    let st_c1 = derive_stealth_owner(alice.spend_pk, tw_c1);
+    let ctx_s1 = compute_transact_ctx_hash(
+        &program_id,
+        POOL_ID,
+        VK_ID_DEFAULT,
+        0,
+        0b001,
+        ASSET_MODE_PUBLIC,
+        true,
+        Some(&payer.pubkey()),
+        None,
+        &wsol_asset_be,
+        1_500_000_000,
+        0,
+        &memo_c1,
+    );
+    let b_s1 = prover.build_and_prove(
+        sr_s1,
+        wsol_asset,
+        wsol_asset,
+        1_500_000_000,
+        0,
+        ctx_s1,
+        true,
+        [
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: tw_sol,
+                asset_id: wsol_asset,
+                amount: 5_000_000_000,
+                blinding: bl_sol,
+                is_dummy: false,
+                merkle_path: path_s1,
+            },
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: Fr::from(0u64),
+                asset_id: wsol_asset,
+                amount: 0,
+                blinding: Fr::from(95u64),
+                is_dummy: true,
+                merkle_path: MerklePath4Ary::default(),
+            },
+        ],
+        [
+            JoinSplitOutputWitness {
+                stealth_owner: st_c1,
+                asset_id: wsol_asset,
+                amount: 3_500_000_000,
+                blinding: bl_c1,
+            },
+            JoinSplitOutputWitness::dummy(wsol_asset, Fr::from(96u64)),
+            JoinSplitOutputWitness::dummy(wsol_asset, Fr::from(97u64)),
+        ],
+        [0x52; 32],
+    );
+
+    // Wrong vault_guard_pda substituted into Transact MUST reject with InvalidAccount (6003)!
+    let mut bad_vg_ix = to_svm_ix(&build_transact(
+        program_id,
+        payer.pubkey(),
+        POOL_ID,
+        VK_ID_DEFAULT,
+        rk_s1,
+        ri_s1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0b001,
+        ASSET_MODE_PUBLIC,
+        true,
+        Some((wsol_mint_id(), vault_wsol, spl_token_id())),
+        (None, None, None),
+        &b_s1.proof_192,
+        &b_s1.nf0,
+        &b_s1.nf1,
+        &b_s1.cm0,
+        &b_s1.cm1,
+        &b_s1.cm2,
+        1_500_000_000,
+        0,
+        payer.pubkey(),
+        payer.pubkey(),
+        &memo_c1,
+        &[],
+    ));
+    let vg_idx = bad_vg_ix
+        .accounts
+        .iter()
+        .position(|m| m.pubkey == vg_wsol_pda)
+        .expect("vault_guard_pda in Transact accounts");
+    let (wrong_vg_pda, _) = derive_vault_guard_pda(&program_id, POOL_ID, &longtail_mint);
+    bad_vg_ix.accounts[vg_idx] = AccountMeta::new(wrong_vg_pda, false);
+    expect_err_code(
+        send_v1(&mut svm, &payer, &[], &[bad_vg_ix], 280_000),
+        6001,
+        "wrong vault_guard_pda rejected on Transact",
+    );
+
+    // Valid Transact 1.5 SOL succeeds and updates VaultGuard.used_outflow == 1.5 SOL
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_transact(
+                program_id,
+                payer.pubkey(),
+                POOL_ID,
+                VK_ID_DEFAULT,
+                rk_s1,
+                ri_s1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0b001,
+                ASSET_MODE_PUBLIC,
+                true,
+                Some((wsol_mint_id(), vault_wsol, spl_token_id())),
+                (None, None, None),
+                &b_s1.proof_192,
+                &b_s1.nf0,
+                &b_s1.nf1,
+                &b_s1.cm0,
+                &b_s1.cm1,
+                &b_s1.cm2,
+                1_500_000_000,
+                0,
+                payer.pubkey(),
+                payer.pubkey(),
+                &memo_c1,
+                &[],
+            ))],
+            280_000,
+        ),
+        "Transact 1.5 SOL within VaultGuard cap",
+    );
+    let vg_after1 = VaultGuard::decode(&svm.get_account(&vg_wsol_pda).unwrap().data).unwrap();
+    assert_eq!(vg_after1.used_outflow, 1_500_000_000);
+
+    // Same-slot ExecViaEscrow spending 1.0 SOL (1.5 + 1.0 = 2.5 > 2.0 SOL cap) MUST revert with OutflowCapExceeded (6033)!
+    let (path_c1, rk_c1, ri_c1, sr_c1) = reconstruct_witness_with(
+        |a| svm.get_account(a).map(|x| x.data),
+        &program_id,
+        POOL_ID,
+        0,
+        2,
+        alice_nk,
+    )
+    .unwrap();
+    let (tw_c2, bl_c2, memo_c2) = encrypt_self_note_memo_with_payment_id(
+        &alice_nk,
+        [0x14; 32],
+        2_500_000_000,
+        &WSOL_MINT,
+        [0; 14],
+    )
+    .unwrap();
+    let st_c2 = derive_stealth_owner(alice.spend_pk, tw_c2);
+    let (dtw, dbl, dhead, dmask) = prepare_dynamic_self_note_memo(&alice_nk, [0x15; 32]).unwrap();
+    let dst = derive_stealth_owner(alice.spend_pk, dtw);
+
+    let swap_ix_data = dex_swap_spl_to_spl_data(0, 1_000_000_000, 1_000_000, 9, 6);
+    let router_metas_raw = vec![
+        AudrenAccountMeta::writable(escrow_pda, true),
+        AudrenAccountMeta::writable(escrow_wsol, false),
+        AudrenAccountMeta::writable(dex_wsol, false),
+        AudrenAccountMeta::writable(dex_pool, false),
+        AudrenAccountMeta::writable(dex_lt, false),
+        AudrenAccountMeta::writable(escrow_lt, false),
+        AudrenAccountMeta::readonly(wsol_mint_id(), false),
+        AudrenAccountMeta::readonly(longtail_mint, false),
+        AudrenAccountMeta::readonly(spl_token_id(), false),
+        AudrenAccountMeta::readonly(spl_token_id(), false),
+    ];
+    let router_metas = prepare_escrow_accounts_for_audren(
+        &router_metas_raw,
+        &escrow_pda,
+        &[payer.pubkey(), escrow_wsol, escrow_lt, vault_wsol, vault_lt],
+    );
+    let ctx_ex = compute_exec_ctx_hash(
+        &program_id,
+        POOL_ID,
+        VK_ID_DEFAULT,
+        0,
+        0,
+        0b01,
+        false,
+        &wsol_asset_be,
+        1_000_000_000,
+        0,
+        None,
+        &lt_asset_be,
+        1_000_000,
+        &router_id,
+        &router_metas,
+        &[],
+        &fr_to_be_bytes(&dst),
+        &fr_to_be_bytes(&dbl),
+        &dhead,
+        &dmask,
+        &swap_ix_data,
+        &memo_c2,
+    );
+    let b_ex = prover.build_and_prove(
+        sr_c1,
+        wsol_asset,
+        wsol_asset,
+        1_000_000_000,
+        0,
+        ctx_ex,
+        true,
+        [
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: tw_c1,
+                asset_id: wsol_asset,
+                amount: 3_500_000_000,
+                blinding: bl_c1,
+                is_dummy: false,
+                merkle_path: path_c1,
+            },
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: Fr::from(0u64),
+                asset_id: wsol_asset,
+                amount: 0,
+                blinding: Fr::from(98u64),
+                is_dummy: true,
+                merkle_path: MerklePath4Ary::default(),
+            },
+        ],
+        [
+            JoinSplitOutputWitness {
+                stealth_owner: st_c2,
+                asset_id: wsol_asset,
+                amount: 2_500_000_000,
+                blinding: bl_c2,
+            },
+            JoinSplitOutputWitness::dummy(wsol_asset, Fr::from(99u64)),
+            JoinSplitOutputWitness::dummy(wsol_asset, Fr::from(100u64)),
+        ],
+        [0x53; 32],
+    );
+    let ex_ix = to_svm_ix(&build_exec_via_escrow(
+        program_id,
+        payer.pubkey(),
+        POOL_ID,
+        VK_ID_DEFAULT,
+        rk_c1,
+        ri_c1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0b01,
+        false,
+        (wsol_mint_id(), vault_wsol, escrow_wsol, spl_token_id()),
+        (longtail_mint, vault_lt, escrow_lt, spl_token_id()),
+        0,
+        None,
+        (None, None, None),
+        &b_ex.proof_192,
+        &b_ex.nf0,
+        &b_ex.nf1,
+        &b_ex.cm0,
+        &b_ex.cm1,
+        &b_ex.cm2,
+        1_000_000_000,
+        1_000_000,
+        &fr_to_be_bytes(&dst),
+        &fr_to_be_bytes(&dbl),
+        &dhead,
+        &dmask,
+        router_id,
+        &swap_ix_data,
+        router_metas,
+        &[],
+        &memo_c2,
+    ));
+    expect_err_code(
+        send_v1(&mut svm, &payer, &[], std::slice::from_ref(&ex_ix), 400_000),
+        6033,
+        "ExecViaEscrow exceeding same-slot VaultGuard cap MUST revert with OutflowCapExceeded (6033)",
+    );
+
+    // Advance slot by +50 slots -> 50% of 2 SOL = 1.0 SOL recovered -> used drops 1.5 -> 0.5 SOL -> +1.0 SOL ExecViaEscrow succeeds!
+    svm.warp_to_slot(vg_after1.last_slot + 50);
+    expect_ok(
+        send_v1(&mut svm, &payer, &[], &[ex_ix], 400_000),
+        "ExecViaEscrow succeeds after rolling window recovery",
+    );
+    let vg_after2 = VaultGuard::decode(&svm.get_account(&vg_wsol_pda).unwrap().data).unwrap();
+    assert_eq!(vg_after2.used_outflow, 1_500_000_000);
+
+    // --- 4. Permissionless TripSoundnessCanary (Tag 9) ---
+    let canary_pi = compute_soundness_canary_public_input(&program_id, POOL_ID, VK_ID_DEFAULT);
+    assert_ne!(canary_pi, [0u8; 32]);
+    // Bogus proof MUST reject with Groth16InvalidProof (6010) and leave pool open!
+    expect_err_code(
+        send_v1(
+            &mut svm,
+            &intruder,
+            &[],
+            &[to_svm_ix(&build_trip_soundness_canary(
+                program_id,
+                POOL_ID,
+                VK_ID_DEFAULT,
+                &[0u8; 192],
+            ))],
+            recommended_cu_limit_trip_soundness_canary(),
+        ),
+        6010,
+        "TripSoundnessCanary rejects bogus zero proof",
+    );
+    assert_eq!(
+        PoolState::decode(&svm.get_account(&pool_pda).unwrap().data).unwrap().paused,
+        PAUSE_OPEN
+    );
+    // Unknown vk_id != 0 rejected with UnknownVkId (6011)
+    expect_err_code(
+        send_v1(
+            &mut svm,
+            &intruder,
+            &[],
+            &[to_svm_ix(&build_trip_soundness_canary(
+                program_id,
+                POOL_ID,
+                1,
+                &[0u8; 192],
+            ))],
+            recommended_cu_limit_trip_soundness_canary(),
+        ),
+        6011,
+        "TripSoundnessCanary rejects unknown vk_id",
+    );
+
+    // --- 5. Post-Renounce Authority Lock: guardian & authority permanently disabled, canary still permissionless ---
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_update_pool(
+                program_id,
+                payer.pubkey(),
+                POOL_ID,
+                UpdatePoolAction::RenounceAuthority,
+            ))],
+            100_000,
+        ),
+        "RenounceAuthority",
+    );
+    expect_err_code(
+        send_v1(
+            &mut svm,
+            &guardian,
+            &[],
+            &[to_svm_ix(&build_set_paused(
+                program_id,
+                guardian.pubkey(),
+                POOL_ID,
+                PAUSE_SOFT,
+                true,
+            ))],
+            100_000,
+        ),
+        6028,
+        "Guardian permanently disabled once authority is renounced",
+    );
+    // TripSoundnessCanary still reaches Groth16 verification (Groth16InvalidProof 6010, NOT Unauthorized 6028!)
+    expect_err_code(
+        send_v1(
+            &mut svm,
+            &intruder,
+            &[],
+            &[to_svm_ix(&build_trip_soundness_canary(
+                program_id,
+                POOL_ID,
+                VK_ID_DEFAULT,
+                &[0u8; 192],
+            ))],
+            recommended_cu_limit_trip_soundness_canary(),
+        ),
+        6010,
+        "TripSoundnessCanary remains permissionless after RenounceAuthority",
+    );
+    assert_eq!(recommended_cu_limit_trip_soundness_canary(), CU_LIMIT_TRIP_SOUNDNESS_CANARY);
+    println!("  [TEST 19 TRACK 1 BLAST-RADIUS PASSED] Hard Freeze (2), Escalation-Only PoolGuardian, VaultGuard rolling cap + recovery, and Permissionless TripSoundnessCanary verified!");
+}
+
+// =========================================================================
+// TEST 20 (Track 2): Clean-Room PQ Symmetric Self-Memos + nk-Rooted HRW
+//                    Scanner End-to-End (Static, Dynamic Swap, & Refund + Mixed X25519)
+// =========================================================================
+#[test]
+fn test_20_track2_pq_symmetric_self_memos_and_nk_scanner_e2e() {
+    let program_id = Address::new_from_array(AUDREN_PROGRAM_ID);
+    let mut svm = new_svm(program_id, None, None);
+    let payer = Keypair::new();
+    svm.airdrop(&payer.pubkey(), 100_000_000_000).unwrap();
+    let (vault_auth, _) = derive_vault_auth_pda(&program_id, POOL_ID);
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_init_pool(
+                program_id,
+                payer.pubkey(),
+                POOL_ID,
+                DEFAULT_ROOT_EPOCH_INTERVAL,
+                0,
+                0,
+            ))],
+            recommended_cu_limit_init_pool(),
+        ),
+        "InitPool",
+    );
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_init_lane(program_id, payer.pubkey(), POOL_ID, 0))],
+            recommended_cu_limit_init_lane(),
+        ),
+        "InitLane(0)",
+    );
+    let vault_wsol = create_canonical_ata(&mut svm, &payer, vault_auth, wsol_mint_id(), spl_token_id());
+
+    let alice = AudrenKeys::from_seed(&[0xB1; 32]);
+    let alice_fvk = alice.full_viewing_key();
+
+    // 1. Alice deposits 3 SOL to herself using PQ symmetric self-memo with payment_id
+    let pid = audren_client::keys::encode_payment_id_utf8("SELF-PQ-DEPO").unwrap();
+    let (tw1, bl1, memo1) = encrypt_self_note_memo_with_payment_id(
+        &alice_fvk.nk,
+        [0x71; 32],
+        3_000_000_000,
+        &WSOL_MINT,
+        pid,
+    )
+    .unwrap();
+    let st1 = derive_stealth_owner(alice.spend_pk, tw1);
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_deposit(
+                program_id,
+                payer.pubkey(),
+                POOL_ID,
+                wsol_mint_id(),
+                payer.pubkey(),
+                vault_wsol,
+                spl_token_id(),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                true,
+                false,
+                3_000_000_000,
+                st1,
+                bl1,
+                &memo1,
+                &[],
+            ))],
+            recommended_cu_limit_deposit(false, 0),
+        ),
+        "Alice PQ symmetric self-deposit",
+    );
+
+    // 2. Bob sends Alice 1.25 SOL via 3rd-party X25519 memo into the same lane
+    let (tw2, bl2, memo2) = encrypt_note_memo_with_payment_id(
+        &alice.view_pk,
+        [0x72; 32],
+        1_250_000_000,
+        &WSOL_MINT,
+        [0; 14],
+    )
+    .unwrap();
+    let st2 = derive_stealth_owner(alice.spend_pk, tw2);
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_deposit(
+                program_id,
+                payer.pubkey(),
+                POOL_ID,
+                wsol_mint_id(),
+                payer.pubkey(),
+                vault_wsol,
+                spl_token_id(),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                true,
+                false,
+                1_250_000_000,
+                st2,
+                bl2,
+                &memo2,
+                &[],
+            ))],
+            recommended_cu_limit_deposit(false, 0),
+        ),
+        "Bob X25519 deposit to Alice",
+    );
+
+    // 3. Full CompactWalletStore sync discovers BOTH notes (self-memo + X25519) identically!
+    let mut store = CompactWalletStore::new(POOL_ID, 0);
+    let (_, _, discovered) = audren_client::scanner::sync_compact_store_with_batch(
+        &mut store,
+        &alice_fvk,
+        |addrs, _| addrs.iter().map(|a| svm.get_account(a).map(|x| x.data)).collect(),
+        &program_id,
+        audren_client::scanner::SyncOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(discovered, 2);
+    assert_eq!(store.notes.len(), 2);
+    assert_eq!(store.notes[0].amount, 3_000_000_000);
+    assert_eq!(store.notes[0].payment_id, pid);
+    assert_eq!(store.notes[1].amount, 1_250_000_000);
+
+    // 4. Even with view_sk completely corrupted (zeroed), sync still recovers Alice's PQ self-memo!
+    let mut pq_only_fvk = alice_fvk.clone();
+    pq_only_fvk.view_sk = [0xAA; 32];
+    let mut pq_store = CompactWalletStore::new(POOL_ID, 0);
+    let (_, _, pq_discovered) = audren_client::scanner::sync_compact_store_with_batch(
+        &mut pq_store,
+        &pq_only_fvk,
+        |addrs, _| addrs.iter().map(|a| svm.get_account(a).map(|x| x.data)).collect(),
+        &program_id,
+        audren_client::scanner::SyncOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(pq_discovered, 1, "PQ self-memo MUST decrypt without valid view_sk");
+    assert_eq!(pq_store.notes[0].amount, 3_000_000_000);
+    println!("  [TEST 20 TRACK 2 PQ SELF-MEMOS PASSED] Mixed symmetric self-memo + X25519 receive sync & view_sk-independent self-recovery verified!");
+}
+
+/// Round 1 security-audit regression suite:
+/// 1. `MAX_VAULT_GUARD_WINDOW_SLOTS` cap enforced client-side & on-chain (prevents permanent lockup across `RenounceAuthority`).
+/// 2. `SetVaultGuard` with `reset_used = false` materializes accrued decay under old params and advances `last_slot = now`
+///    before writing new params (blocks cap-tightening immediate recovery bypass).
+/// 3. `AcceptAuthority` increments `PoolState.authority_epoch` and auto-invalidates any superseded authority's `PoolGuardian`
+///    until re-configured by the new authority.
+/// 4. `ExecViaEscrow` with `EXEC_FLAG_REFUND_LEFTOVER` atomically credits back swept `leftover_in` to `VaultGuard.used_outflow`.
+/// 5. `CompactWalletStore::ingest_lane_pages` fails CLOSED on all-zero `fvk.nk` without advancing `next_memo_leaf`.
+#[test]
+fn test_21_round1_audit_security_hardening() {
+    use audren_core::layout::{PoolGuardian, PoolState, VaultGuard};
+    use audren_core::MAX_VAULT_GUARD_WINDOW_SLOTS;
+
+    let program_id = Address::new_from_array(AUDREN_PROGRAM_ID);
+    let router_id = Address::new_from_array([0xDD; 32]);
+    let mut svm = new_svm(program_id, Some(router_id), None);
+    let payer = Keypair::new();
+    let authority_b = Keypair::new();
+    let guardian = Keypair::new();
+    svm.airdrop(&payer.pubkey(), 200_000_000_000).unwrap();
+    svm.airdrop(&authority_b.pubkey(), 20_000_000_000).unwrap();
+    svm.airdrop(&guardian.pubkey(), 5_000_000_000).unwrap();
+
+    let (pool_pda, _) = derive_pool_pda(&program_id, POOL_ID);
+    let (vault_auth, _) = derive_vault_auth_pda(&program_id, POOL_ID);
+    let (guardian_pda, _) = derive_guardian_pda(&program_id, POOL_ID);
+    let (vg_wsol_pda, _) = derive_vault_guard_pda(&program_id, POOL_ID, &wsol_mint_id());
+    let (escrow_pda, _) = derive_escrow_pda(&program_id, POOL_ID, 0);
+
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_init_pool(
+                program_id,
+                payer.pubkey(),
+                POOL_ID,
+                DEFAULT_ROOT_EPOCH_INTERVAL,
+                0,
+                0,
+            ))],
+            recommended_cu_limit_init_pool(),
+        ),
+        "InitPool",
+    );
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_init_lane(program_id, payer.pubkey(), POOL_ID, 0))],
+            recommended_cu_limit_init_lane(),
+        ),
+        "InitLane(0)",
+    );
+
+    let dex_pool = dex_pool_pda(&router_id);
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[dex_init_ix(router_id, payer.pubkey(), 10_000, 1_000_000_000)],
+            200_000,
+        ),
+        "dex_init_ix",
+    );
+    let vault_wsol = create_canonical_ata(&mut svm, &payer, vault_auth, wsol_mint_id(), spl_token_id());
+    let escrow_wsol = create_canonical_ata(&mut svm, &payer, escrow_pda, wsol_mint_id(), spl_token_id());
+    let out_mint = create_spl_mint(&mut svm, &payer, 6);
+    let vault_out = create_canonical_ata(&mut svm, &payer, vault_auth, out_mint, spl_token_id());
+    let escrow_out = create_canonical_ata(&mut svm, &payer, escrow_pda, out_mint, spl_token_id());
+    let dex_wsol = create_canonical_ata(&mut svm, &payer, dex_pool, wsol_mint_id(), spl_token_id());
+    let dex_out = create_canonical_ata(&mut svm, &payer, dex_pool, out_mint, spl_token_id());
+    mint_to(&mut svm, &payer, spl_token_id(), out_mint, dex_out, 100_000_000_000);
+    let prover = AudrenProver::from_canonical_pk();
+
+    // 1. MAX_VAULT_GUARD_WINDOW_SLOTS rejected client-side AND on-chain (6000)
+    assert!(audren_client::instructions::try_build_update_pool(
+        program_id,
+        payer.pubkey(),
+        POOL_ID,
+        UpdatePoolAction::SetVaultGuard {
+            mint: wsol_mint_id(),
+            enabled: true,
+            max_outflow: 1_000_000_000,
+            window_slots: MAX_VAULT_GUARD_WINDOW_SLOTS + 1,
+            max_single_tx: 0,
+            reset_used: false,
+        },
+    )
+    .is_err());
+    let mut over_win_ix = to_svm_ix(&build_update_pool(
+        program_id,
+        payer.pubkey(),
+        POOL_ID,
+        UpdatePoolAction::SetVaultGuard {
+            mint: wsol_mint_id(),
+            enabled: true,
+            max_outflow: 1_000_000_000,
+            window_slots: MAX_VAULT_GUARD_WINDOW_SLOTS,
+            max_single_tx: 0,
+            reset_used: false,
+        },
+    ));
+    over_win_ix.data[15..23].copy_from_slice(&(MAX_VAULT_GUARD_WINDOW_SLOTS + 1).to_le_bytes());
+    expect_err_code(
+        send_v1(&mut svm, &payer, &[], &[over_win_ix], 100_000),
+        6000,
+        "window_slots > MAX_VAULT_GUARD_WINDOW_SLOTS must revert with InvalidInstruction (6000)",
+    );
+
+    // 2. AcceptAuthority invalidates old PoolGuardian via PoolState.authority_epoch!
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_update_pool(
+                program_id,
+                payer.pubkey(),
+                POOL_ID,
+                UpdatePoolAction::SetGuardian {
+                    guardian: guardian.pubkey(),
+                },
+            ))],
+            100_000,
+        ),
+        "Authority A configures Guardian (epoch 0)",
+    );
+    let gd0 = PoolGuardian::decode(&svm.get_account(&guardian_pda).unwrap().data).unwrap();
+    assert_eq!(gd0.authority_epoch, 0);
+
+    // Transfer authority A -> B
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_update_pool(
+                program_id,
+                payer.pubkey(),
+                POOL_ID,
+                UpdatePoolAction::ProposeAuthority {
+                    pending_authority: authority_b.pubkey(),
+                },
+            ))],
+            100_000,
+        ),
+        "Authority A proposes Authority B",
+    );
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &authority_b,
+            &[],
+            &[to_svm_ix(&build_update_pool(
+                program_id,
+                authority_b.pubkey(),
+                POOL_ID,
+                UpdatePoolAction::AcceptAuthority,
+            ))],
+            100_000,
+        ),
+        "Authority B accepts authority (bumps authority_epoch -> 1)",
+    );
+    let pool_after_xfer = PoolState::decode(&svm.get_account(&pool_pda).unwrap().data).unwrap();
+    assert_eq!(pool_after_xfer.authority_epoch, 1);
+
+    // Old epoch-0 Guardian MUST fail with Unauthorized (6028)!
+    expect_err_code(
+        send_v1(
+            &mut svm,
+            &guardian,
+            &[],
+            &[to_svm_ix(&build_set_paused(
+                program_id,
+                guardian.pubkey(),
+                POOL_ID,
+                PAUSE_SOFT,
+                true,
+            ))],
+            100_000,
+        ),
+        6028,
+        "Superseded epoch-0 guardian MUST fail after AcceptAuthority",
+    );
+
+    // Authority B re-confirms guardian (stamps authority_epoch = 1) -> now authorized!
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &authority_b,
+            &[],
+            &[to_svm_ix(&build_update_pool(
+                program_id,
+                authority_b.pubkey(),
+                POOL_ID,
+                UpdatePoolAction::SetGuardian {
+                    guardian: guardian.pubkey(),
+                },
+            ))],
+            100_000,
+        ),
+        "Authority B re-authorizes Guardian at epoch 1",
+    );
+    assert_eq!(
+        PoolGuardian::decode(&svm.get_account(&guardian_pda).unwrap().data)
+            .unwrap()
+            .authority_epoch,
+        1
+    );
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &guardian,
+            &[],
+            &[to_svm_ix(&build_set_paused(
+                program_id,
+                guardian.pubkey(),
+                POOL_ID,
+                PAUSE_SOFT,
+                true,
+            ))],
+            100_000,
+        ),
+        "Epoch-1 guardian can engage PAUSE_SOFT",
+    );
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &authority_b,
+            &[],
+            &[to_svm_ix(&build_set_paused(
+                program_id,
+                authority_b.pubkey(),
+                POOL_ID,
+                PAUSE_OPEN,
+                false,
+            ))],
+            100_000,
+        ),
+        "Authority B re-opens pool",
+    );
+
+    // 3. Deposit 5 SOL for Alice, configure VaultGuard(max=1_000_000_000, window=100), withdraw 800_000_000
+    let alice = AudrenKeys::from_seed(&[0x91; 32]);
+    let alice_fvk = alice.full_viewing_key();
+    let alice_nk = alice_fvk.nk;
+    let wsol_asset = asset_id_for_mint(Some(&wsol_mint_id()));
+    let wsol_asset_be = asset_id_bytes_for_mint(Some(&wsol_mint_id()));
+    let out_asset_be = asset_id_bytes_for_mint(Some(&out_mint));
+
+    let (tw0, bl0, memo0) =
+        encrypt_self_note_memo_with_payment_id(&alice_nk, [0x11; 32], 5_000_000_000, &WSOL_MINT, [0; 14])
+            .unwrap();
+    let st0 = derive_stealth_owner(alice.spend_pk, tw0);
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_deposit(
+                program_id,
+                payer.pubkey(),
+                POOL_ID,
+                wsol_mint_id(),
+                payer.pubkey(),
+                vault_wsol,
+                spl_token_id(),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                true,
+                false,
+                5_000_000_000,
+                st0,
+                bl0,
+                &memo0,
+                &[],
+            ))],
+            recommended_cu_limit_deposit(false, 0),
+        ),
+        "Deposit 5 SOL",
+    );
+
+    // 5. Verify CompactWalletStore::ingest_lane_pages fails CLOSED on zero nk without advancing next_memo_leaf!
+    {
+        let mut bad_store = CompactWalletStore::new(POOL_ID, 0);
+        let mut zero_nk_fvk = alice_fvk.clone();
+        zero_nk_fvk.nk = [0u8; 32];
+        let sub_data = svm.get_account(&derive_subtree_pda(&program_id, POOL_ID, 0, 0).0).unwrap().data;
+        let memo_data = svm.get_account(&derive_memo_pda(&program_id, POOL_ID, 0, 0).0).unwrap().data;
+        let res = bad_store.ingest_lane_pages(
+            &zero_nk_fvk,
+            0,
+            &[(0, sub_data.as_slice())],
+            &[],
+            &[(0, memo_data.as_slice())],
+        );
+        assert!(res.is_err(), "zero fvk.nk MUST fail CLOSED in ingest_lane_pages");
+        assert_eq!(
+            bad_store.lanes[0].next_memo_leaf, 0,
+            "failed ingest_lane_pages MUST NOT advance next_memo_leaf"
+        );
+    }
+
+    // Configure VaultGuard: max_outflow = 1.0 SOL, window = 100 slots
+    let (roots_pda, _) = derive_roots_pda(&program_id, POOL_ID);
+    let s_t0 = GlobalRootHistory::decode(&svm.get_account(&roots_pda).unwrap().data)
+        .unwrap()
+        .latest_slot
+        + 1_000;
+    svm.warp_to_slot(s_t0);
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &authority_b,
+            &[],
+            &[to_svm_ix(&build_update_pool(
+                program_id,
+                authority_b.pubkey(),
+                POOL_ID,
+                UpdatePoolAction::SetVaultGuard {
+                    mint: wsol_mint_id(),
+                    enabled: true,
+                    max_outflow: 1_000_000_000,
+                    window_slots: 100,
+                    max_single_tx: 0,
+                    reset_used: true,
+                },
+            ))],
+            100_000,
+        ),
+        "SetVaultGuard(max=1.0 SOL, window=100)",
+    );
+
+    let (path1, rk1, ri1, sr1) = reconstruct_witness_with(
+        |a| svm.get_account(a).map(|x| x.data),
+        &program_id,
+        POOL_ID,
+        0,
+        0,
+        alice_nk,
+    )
+    .unwrap();
+    let (tw1, bl1, memo1) =
+        encrypt_self_note_memo_with_payment_id(&alice_nk, [0x22; 32], 4_200_000_000, &WSOL_MINT, [0; 14])
+            .unwrap();
+    let st1 = derive_stealth_owner(alice.spend_pk, tw1);
+    let ctx1 = compute_transact_ctx_hash(
+        &program_id,
+        POOL_ID,
+        VK_ID_DEFAULT,
+        0,
+        0b001,
+        ASSET_MODE_PUBLIC,
+        true,
+        Some(&payer.pubkey()),
+        None,
+        &wsol_asset_be,
+        800_000_000,
+        0,
+        &memo1,
+    );
+    let b1 = prover.build_and_prove(
+        sr1,
+        wsol_asset,
+        wsol_asset,
+        800_000_000,
+        0,
+        ctx1,
+        true,
+        [
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: tw0,
+                asset_id: wsol_asset,
+                amount: 5_000_000_000,
+                blinding: bl0,
+                is_dummy: false,
+                merkle_path: path1,
+            },
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: Fr::from(0u64),
+                asset_id: wsol_asset,
+                amount: 0,
+                blinding: Fr::from(1u64),
+                is_dummy: true,
+                merkle_path: MerklePath4Ary::default(),
+            },
+        ],
+        [
+            JoinSplitOutputWitness {
+                stealth_owner: st1,
+                asset_id: wsol_asset,
+                amount: 4_200_000_000,
+                blinding: bl1,
+            },
+            JoinSplitOutputWitness::dummy(wsol_asset, Fr::from(2u64)),
+            JoinSplitOutputWitness::dummy(wsol_asset, Fr::from(3u64)),
+        ],
+        [0x61; 32],
+    );
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_transact(
+                program_id,
+                payer.pubkey(),
+                POOL_ID,
+                VK_ID_DEFAULT,
+                rk1,
+                ri1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0b001,
+                ASSET_MODE_PUBLIC,
+                true,
+                Some((wsol_mint_id(), vault_wsol, spl_token_id())),
+                (None, None, None),
+                &b1.proof_192,
+                &b1.nf0,
+                &b1.nf1,
+                &b1.cm0,
+                &b1.cm1,
+                &b1.cm2,
+                800_000_000,
+                0,
+                payer.pubkey(),
+                payer.pubkey(),
+                &memo1,
+                &[],
+            ))],
+            recommended_cu_limit_transact(true, 0b001, false, 0, 0),
+        ),
+        "Withdraw 0.8 SOL at slot 1000",
+    );
+    let vg_s1 = VaultGuard::decode(&svm.get_account(&vg_wsol_pda).unwrap().data).unwrap();
+    assert_eq!(vg_s1.used_outflow, 800_000_000);
+    assert_eq!(vg_s1.last_slot, s_t0);
+
+    // Advance 25 slots -> accrued recovery under old (1.0 SOL / 100 slots) is 0.25 SOL -> settled used = 0.55 SOL.
+    // Tighten guard to (max = 0.60 SOL, window = 100) with reset_used = false:
+    // MUST materialize settled used = 550_000_000 and advance last_slot = s_t0 + 25!
+    let s_t1 = s_t0 + 25;
+    svm.warp_to_slot(s_t1);
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &authority_b,
+            &[],
+            &[to_svm_ix(&build_update_pool(
+                program_id,
+                authority_b.pubkey(),
+                POOL_ID,
+                UpdatePoolAction::SetVaultGuard {
+                    mint: wsol_mint_id(),
+                    enabled: true,
+                    max_outflow: 600_000_000,
+                    window_slots: 100,
+                    max_single_tx: 0,
+                    reset_used: false,
+                },
+            ))],
+            100_000,
+        ),
+        "Tighten VaultGuard without reset_used at slot s_t1",
+    );
+    let vg_tight = VaultGuard::decode(&svm.get_account(&vg_wsol_pda).unwrap().data).unwrap();
+    assert_eq!(vg_tight.used_outflow, 550_000_000);
+    assert_eq!(vg_tight.last_slot, s_t1);
+
+    // Immediately at slot 1025, withdrawing 100_000_000 MUST fail (550M + 100M = 650M > 600M)!
+    let (path2, rk2, ri2, sr2) = reconstruct_witness_with(
+        |a| svm.get_account(a).map(|x| x.data),
+        &program_id,
+        POOL_ID,
+        0,
+        1,
+        alice_nk,
+    )
+    .unwrap();
+    let (tw2, bl2, memo2) =
+        encrypt_self_note_memo_with_payment_id(&alice_nk, [0x33; 32], 4_100_000_000, &WSOL_MINT, [0; 14])
+            .unwrap();
+    let st2 = derive_stealth_owner(alice.spend_pk, tw2);
+    let ctx2 = compute_transact_ctx_hash(
+        &program_id,
+        POOL_ID,
+        VK_ID_DEFAULT,
+        0,
+        0b001,
+        ASSET_MODE_PUBLIC,
+        true,
+        Some(&payer.pubkey()),
+        None,
+        &wsol_asset_be,
+        100_000_000,
+        0,
+        &memo2,
+    );
+    let b2 = prover.build_and_prove(
+        sr2,
+        wsol_asset,
+        wsol_asset,
+        100_000_000,
+        0,
+        ctx2,
+        true,
+        [
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: tw1,
+                asset_id: wsol_asset,
+                amount: 4_200_000_000,
+                blinding: bl1,
+                is_dummy: false,
+                merkle_path: path2.clone(),
+            },
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: Fr::from(0u64),
+                asset_id: wsol_asset,
+                amount: 0,
+                blinding: Fr::from(4u64),
+                is_dummy: true,
+                merkle_path: MerklePath4Ary::default(),
+            },
+        ],
+        [
+            JoinSplitOutputWitness {
+                stealth_owner: st2,
+                asset_id: wsol_asset,
+                amount: 4_100_000_000,
+                blinding: bl2,
+            },
+            JoinSplitOutputWitness::dummy(wsol_asset, Fr::from(5u64)),
+            JoinSplitOutputWitness::dummy(wsol_asset, Fr::from(6u64)),
+        ],
+        [0x62; 32],
+    );
+    expect_err_code(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_transact(
+                program_id,
+                payer.pubkey(),
+                POOL_ID,
+                VK_ID_DEFAULT,
+                rk2,
+                ri2,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0b001,
+                ASSET_MODE_PUBLIC,
+                true,
+                Some((wsol_mint_id(), vault_wsol, spl_token_id())),
+                (None, None, None),
+                &b2.proof_192,
+                &b2.nf0,
+                &b2.nf1,
+                &b2.cm0,
+                &b2.cm1,
+                &b2.cm2,
+                100_000_000,
+                0,
+                payer.pubkey(),
+                payer.pubkey(),
+                &memo2,
+                &[],
+            ))],
+            recommended_cu_limit_transact(true, 0b001, false, 0, 0),
+        ),
+        6033,
+        "Tightened VaultGuard MUST NOT leak stale-last_slot recovery (550M + 100M > 600M)",
+    );
+
+    // 4. ExecViaEscrow with EXEC_FLAG_REFUND_LEFTOVER credits back swept leftover_in to VaultGuard!
+    svm.warp_to_slot(s_t0 + 1_000);
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &authority_b,
+            &[],
+            &[to_svm_ix(&build_update_pool(
+                program_id,
+                authority_b.pubkey(),
+                POOL_ID,
+                UpdatePoolAction::SetVaultGuard {
+                    mint: wsol_mint_id(),
+                    enabled: true,
+                    max_outflow: 1_000_000_000,
+                    window_slots: 10_000,
+                    max_single_tx: 0,
+                    reset_used: true,
+                },
+            ))],
+            100_000,
+        ),
+        "Reset VaultGuard for ExecViaEscrow partial-fill credit test",
+    );
+    let (dtw, dbl, dhead, dmask) = prepare_dynamic_self_note_memo(&alice_nk, [0x44; 32]).unwrap();
+    let dst = derive_stealth_owner(alice.spend_pk, dtw);
+    let (tw_ch, bl_ch, memo_ch) =
+        encrypt_self_note_memo_with_payment_id(&alice_nk, [0x45; 32], 3_400_000_000, &WSOL_MINT, [0; 14])
+            .unwrap();
+    let st_ch = derive_stealth_owner(alice.spend_pk, tw_ch);
+    // Spend only 200M of 800M funded -> 600M swept atomically back into vault_wsol!
+    let partial_ix_data = dex_swap_spl_to_spl_data(0, 200_000_000, 1_000_000, 9, 6);
+    let router_metas_raw = vec![
+        AudrenAccountMeta::writable(escrow_pda, true),
+        AudrenAccountMeta::writable(escrow_wsol, false),
+        AudrenAccountMeta::writable(dex_wsol, false),
+        AudrenAccountMeta::writable(dex_pool, false),
+        AudrenAccountMeta::writable(dex_out, false),
+        AudrenAccountMeta::writable(escrow_out, false),
+        AudrenAccountMeta::readonly(wsol_mint_id(), false),
+        AudrenAccountMeta::readonly(out_mint, false),
+        AudrenAccountMeta::readonly(spl_token_id(), false),
+        AudrenAccountMeta::readonly(spl_token_id(), false),
+    ];
+    let router_metas = prepare_escrow_accounts_for_audren(
+        &router_metas_raw,
+        &escrow_pda,
+        &[payer.pubkey(), escrow_wsol, escrow_out, vault_wsol, vault_out],
+    );
+    let opt_rfd = ExecViaEscrowOptions {
+        refund_leftover: true,
+        ..Default::default()
+    };
+    let ctx_ex = try_compute_exec_ctx_hash_v2(
+        &program_id,
+        POOL_ID,
+        VK_ID_DEFAULT,
+        0,
+        0,
+        0b01,
+        opt_rfd,
+        &wsol_asset_be,
+        800_000_000,
+        0,
+        None,
+        &out_asset_be,
+        1_000_000,
+        &router_id,
+        &router_metas,
+        None,
+        &[],
+        &fr_to_be_bytes(&dst),
+        &fr_to_be_bytes(&dbl),
+        &dhead,
+        &dmask,
+        &partial_ix_data,
+        &memo_ch,
+    )
+    .unwrap();
+    let b_ex = prover.build_and_prove(
+        sr2,
+        wsol_asset,
+        wsol_asset,
+        800_000_000,
+        0,
+        ctx_ex,
+        true,
+        [
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: tw1,
+                asset_id: wsol_asset,
+                amount: 4_200_000_000,
+                blinding: bl1,
+                is_dummy: false,
+                merkle_path: path2,
+            },
+            JoinSplitInputWitness {
+                spend_sk: alice.spend_sk,
+                tweak: Fr::from(0u64),
+                asset_id: wsol_asset,
+                amount: 0,
+                blinding: Fr::from(7u64),
+                is_dummy: true,
+                merkle_path: MerklePath4Ary::default(),
+            },
+        ],
+        [
+            JoinSplitOutputWitness {
+                stealth_owner: st_ch,
+                asset_id: wsol_asset,
+                amount: 3_400_000_000,
+                blinding: bl_ch,
+            },
+            JoinSplitOutputWitness::dummy(wsol_asset, Fr::from(8u64)),
+            JoinSplitOutputWitness::dummy(wsol_asset, Fr::from(9u64)),
+        ],
+        [0x63; 32],
+    );
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&try_build_exec_via_escrow_v2(
+                program_id,
+                payer.pubkey(),
+                POOL_ID,
+                VK_ID_DEFAULT,
+                rk2,
+                ri2,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0b01,
+                opt_rfd,
+                (wsol_mint_id(), vault_wsol, escrow_wsol, spl_token_id()),
+                (out_mint, vault_out, escrow_out, spl_token_id()),
+                0,
+                None,
+                (None, None, None),
+                &b_ex.proof_192,
+                &b_ex.nf0,
+                &b_ex.nf1,
+                &b_ex.cm0,
+                &b_ex.cm1,
+                &b_ex.cm2,
+                800_000_000,
+                1_000_000,
+                &fr_to_be_bytes(&dst),
+                &fr_to_be_bytes(&dbl),
+                &dhead,
+                &dmask,
+                router_id,
+                &partial_ix_data,
+                router_metas,
+                &[],
+                &[],
+                &memo_ch,
+            )
+            .unwrap())],
+            450_000,
+        ),
+        "ExecViaEscrow 25% partial fill with EXEC_FLAG_REFUND_LEFTOVER",
+    );
+    let vg_after_rfd = VaultGuard::decode(&svm.get_account(&vg_wsol_pda).unwrap().data).unwrap();
+    assert_eq!(
+        vg_after_rfd.used_outflow, 200_000_000,
+        "Atomic 600M leftover sweep MUST credit back VaultGuard.used_outflow to net 200M"
+    );
+    println!("  [TEST 21 ROUND 1 AUDIT HARDENING PASSED] window cap + SetVaultGuard decay + authority_epoch guardian invalidation + ExecViaEscrow refund credit + zero-nk fail-closed verified!");
 }

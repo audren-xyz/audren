@@ -67,7 +67,7 @@ const SITE_JSON_LD = JSON.stringify({
       name: 'Audren Protocol',
       version: AUDREN.version,
       description:
-        'Permissionless BN254 Groth16 Multi-Asset Shielded Pool (4^20 capacity) on Solana supporting native SOL (WSOL), classic SPL, and transferable Token-2022 assets with zero mandatory indexers, inline GlobalRootHistory spendability, pause-immune full exits, and atomic ExecViaEscrow DeFi CPIs.',
+        'Permissionless BN254 Groth16 Multi-Asset Shielded Pool (4^20 capacity) on Solana supporting native SOL (WSOL), classic SPL, and transferable Token-2022 assets with zero mandatory indexers, inline GlobalRootHistory spendability, soft-pause full exits with on-chain VaultGuard rate caps and permissionless soundness canary, and atomic ExecViaEscrow DeFi CPIs.',
       codeRepository: AUDREN.githubCore,
       license: 'https://www.apache.org/licenses/LICENSE-2.0',
       programmingLanguage: ['Rust', 'TypeScript', 'Swift', 'Kotlin'],

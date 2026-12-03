@@ -25,6 +25,7 @@ export const EPOCH_RING_LEN = 89;
 export const ROOT_ENTRY_LEN = 40;
 export const DEFAULT_ROOT_EPOCH_INTERVAL = 32n;
 export const MAX_ROOT_EPOCH_INTERVAL = 256n;
+export const MAX_VAULT_GUARD_WINDOW_SLOTS = 3_024_000n;
 export const ROOT_RING_SLOT = 0;
 export const ROOT_RING_EPOCH = 1;
 
@@ -41,9 +42,10 @@ export const CU_LIMIT_TRANSACT_FULL_EXIT = 165_000;
 export const CU_LIMIT_TRANSACT_WITHDRAW = 255_000;
 export const CU_LIMIT_TRANSACT_WITHDRAW_HOOK = 295_000;
 export const CU_LIMIT_EXEC_VIA_ESCROW_BASE = 285_000;
+export const CU_LIMIT_TRIP_SOUNDNESS_CANARY = 165_000;
 export const MAX_TX_CU_LIMIT = 1_400_000;
 
-// Canonical 12 PDA seed prefixes (`audren_*`)
+// Canonical 14 PDA seed prefixes (`audren_*`)
 export const POOL_SEED = 'audren_pool';
 export const VAULT_AUTH_SEED = 'audren_vault_auth';
 export const LANE_SEED = 'audren_lane';
@@ -56,8 +58,10 @@ export const NULLIFIER_SEED = 'audren_nf';
 export const ROOTS_SEED = 'audren_roots';
 export const ESCROW_SEED = 'audren_escrow';
 export const UNWRAP_SEED = 'audren_unwrap';
+export const GUARDIAN_SEED = 'audren_guardian';
+export const VAULT_GUARD_SEED = 'audren_guard';
 
-// Instruction discriminators (0x00..=0x08; 9 instructions total)
+// Instruction discriminators (0x00..=0x09; 10 instructions total)
 export const TAG_INIT_POOL = 0x00;
 export const TAG_INIT_LANE = 0x01;
 export const TAG_OPEN_PAGE = 0x02;
@@ -67,16 +71,17 @@ export const TAG_TRANSACT = 0x05;
 export const TAG_EXEC_VIA_ESCROW = 0x06;
 export const TAG_SET_PAUSED = 0x07;
 export const TAG_UPDATE_POOL = 0x08;
-export const INSTRUCTION_COUNT = 9;
+export const TAG_TRIP_SOUNDNESS_CANARY = 0x09;
+export const INSTRUCTION_COUNT = 10;
 
 export const GROTH16_PROOF_LEN = 192;
 export const VK_ID_DEFAULT = 0;
 export const CANONICAL_PK_BYTES = 3_927_280;
 export const CANONICAL_PK_SHA256 =
   '2b22603e466c79b6710e01898dc8b458b09a3ee905b25db996f0c59e76187ee4';
-export const CANONICAL_WASM_BYTES = 2_440_431;
+export const CANONICAL_WASM_BYTES = 2_440_214;
 export const CANONICAL_WASM_SHA256 =
-  '6e0e5ed2354ceca5a3c0ff5aad918eee023b95e9228dbe399cdef57d5744dc7f';
+  '9cc72b4c18998cea520024515684451a19c1fa04bd98eb2df4de962d1b726d0e';
 
 export const OPEN_PAGE_KIND_SUBTREE = 0;
 export const OPEN_PAGE_KIND_SUBROOT = 1;
@@ -106,16 +111,23 @@ export const EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS = 1 << 1;
 export const EXEC_MAX_DUST_SWEEP_BPS = 10n;
 export const EXEC_MAX_DUST_SWEEP_ABS = 100n;
 
+export const PAUSE_OPEN = 0;
+export const PAUSE_SOFT = 1;
+export const PAUSE_HARD_FREEZE = 2;
+
 export const UPDATE_POOL_PARAMS = 0;
 export const UPDATE_POOL_PROPOSE_AUTHORITY = 1;
 export const UPDATE_POOL_ACCEPT_AUTHORITY = 2;
 export const UPDATE_POOL_RENOUNCE_AUTHORITY = 3;
+export const UPDATE_POOL_SET_GUARDIAN = 4;
+export const UPDATE_POOL_SET_VAULT_GUARD = 5;
 
-// Canonical `audren/v1/*` domain tags (asset_id, ctx_hash, and ECDH/memo KDFs)
+// Canonical `audren/v1/*` domain tags (asset_id, ctx_hash, canary, and ECDH/memo KDFs)
 export const ASSET_ID_DOMAIN = 'audren/v1/asset';
 export const CTX_DOMAIN_TRANSACT = 'audren/v1/ctx';
 export const CTX_DOMAIN_EXEC_VIA_ESCROW = 'audren/v1/exec_ctx';
 export const CTX_DOMAIN_ROUTER_ACCOUNTS = 'audren/v1/router_accs';
+export const SOUNDNESS_CANARY_DOMAIN = 'audren/v1/soundness_canary';
 export const KDF_DOMAIN_VIEW_TAG = 'audren/v1/vt';
 export const KDF_DOMAIN_MEMO_KEY = 'audren/v1/key';
 export const KDF_DOMAIN_MEMO_NONCE = 'audren/v1/nonce';
@@ -162,6 +174,8 @@ export const SUBROOT_MAGIC = 'AUD1SR01';
 export const MEMO_MAGIC = 'AUD1MM01';
 export const NF_PAGE_MAGIC = 'AUD1NF01';
 export const ROOTS_MAGIC = 'AUD1RT01';
+export const GUARDIAN_MAGIC = 'AUD1GD01';
+export const VAULT_GUARD_MAGIC = 'AUD1VG01';
 export const DYN_MEMO_MAGIC = 'AUD1DYN1';
 export const DYN_REFUND_MAGIC = 'AUD1RFD1';
 
@@ -174,6 +188,8 @@ export const MEMO_PAGE_LEN = 10_240;
 export const NF_PAGE_LEN = 9_664;
 export const ROOT_SNAPSHOT_LEN = 672;
 export const ROOT_HISTORY_LEN = 10_216;
+export const GUARDIAN_LEN = 64;
+export const VAULT_GUARD_LEN = 96;
 
 // Sentinel (LaneRentVault / NullifierPDA) offsets (16 B)
 export const SN_OFF_MAGIC = 0;
@@ -195,6 +211,7 @@ export const PL_OFF_VAULT_AUTH_BUMP = 64;
 export const PL_OFF_NOTE_RENT_FEE = 72;
 export const PL_OFF_NF_RENT_FEE = 80;
 export const PL_OFF_PENDING_AUTHORITY = 88;
+export const PL_OFF_AUTHORITY_EPOCH = 120;
 
 // LaneTreeState offsets (1,824 B)
 export const LN_OFF_MAGIC = 0;
@@ -277,6 +294,27 @@ export const RT_OFF_STABLE_LANE_COUNTS = 1_408;
 export const RT_OFF_SLOT_RING = 1_536;
 export const RT_OFF_EPOCH_RING = 6_656;
 
+// PoolGuardian offsets (64 B)
+export const GD_OFF_MAGIC = 0;
+export const GD_OFF_VERSION = 8;
+export const GD_OFF_BUMP = 9;
+export const GD_OFF_POOL_ID = 12;
+export const GD_OFF_GUARDIAN = 16;
+export const GD_OFF_AUTHORITY_EPOCH = 48;
+
+// VaultGuard offsets (96 B)
+export const VG_OFF_MAGIC = 0;
+export const VG_OFF_VERSION = 8;
+export const VG_OFF_BUMP = 9;
+export const VG_OFF_ENABLED = 10;
+export const VG_OFF_POOL_ID = 12;
+export const VG_OFF_MINT = 16;
+export const VG_OFF_MAX_OUTFLOW = 48;
+export const VG_OFF_WINDOW_SLOTS = 56;
+export const VG_OFF_USED_OUTFLOW = 64;
+export const VG_OFF_LAST_SLOT = 72;
+export const VG_OFF_MAX_SINGLE_TX = 80;
+
 /** BN254 scalar field modulus r */
 export const BN254_FR_MODULUS =
   0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001n;
@@ -339,6 +377,7 @@ export const AUDREN_ERRORS: Record<number, string> = {
   6030: 'InvalidTargetProgram',
   6031: 'EscrowAuthorityAltered',
   6032: 'EscrowAccountAltered',
+  6033: 'OutflowCapExceeded',
 };
 
 export const WITNESS_INPUT_BYTES = 2_077;

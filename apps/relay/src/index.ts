@@ -48,6 +48,9 @@ import {
   OPEN_PAGE_KIND_MEMO,
   OPEN_PAGE_KIND_SUBROOT,
   OPEN_PAGE_KIND_SUBTREE,
+  PAUSE_HARD_FREEZE,
+  PAUSE_OPEN,
+  PAUSE_SOFT,
   PROTOCOL_VERSION,
   TAG_DEPOSIT,
   TAG_EXEC_VIA_ESCROW,
@@ -55,6 +58,7 @@ import {
   buildOpenPageSolanaIx,
   computeOpenPageIxCuLimit,
   computeToken2022AtaByteLen,
+  decodeAudrenProgramError,
   decodePoolState,
   deriveEscrowPda,
   deriveLanePda,
@@ -124,7 +128,7 @@ import type {
 
 export { RelayGuard }
 
-export const RELAY_VERSION = '1.5.1'
+export const RELAY_VERSION = '1.6.0'
 export const DEFAULT_EXEC_ROUTER_CU_HEADROOM = 350_000
 export const CU_LIMIT_EXEC_TOKEN_2022_EXTRA = 25_000
 export const CU_LIMIT_SETUP_ATA_CLASSIC = 30_000
@@ -2439,6 +2443,75 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
     }
     syncPreAccountsFromCtx(preCtx)
 
+    // Enforce on-chain PoolState.paused immediately after pre-fetch (before OpenPage planning,
+    // simulation, or any relayer spend):
+    // - PAUSE_HARD_FREEZE (2): reject ALL submissions (`503 POOL_HARD_FROZEN`, no strike).
+    // - PAUSE_SOFT (1): permit ONLY single whole-note full-exit `Transact`
+    //   (`ASSET_MODE_PUBLIC && outputMask === 0 && publicAmountOut > 0n`); reject all others
+    //   (`503 POOL_PAUSED`, no strike).
+    const prePoolAcc = preAccountInfoMap.get(pool0PdaB58)
+    if (prePoolAcc && prePoolAcc.owner === AUDREN_PROGRAM_ID_STR && prePoolAcc.bytes.length > 0) {
+      let decodedPrePool: ReturnType<typeof decodePoolState> | null = null
+      try {
+        decodedPrePool = decodePoolState(prePoolAcc.bytes)
+      } catch {
+        // Ignore malformed mock pool bytes in unit tests
+      }
+      if (decodedPrePool && decodedPrePool.paused >= PAUSE_HARD_FREEZE) {
+        await guard.release({
+          ipHash,
+          cluster,
+          lockOwner,
+          nullifiers: verdict.nullifiers,
+          recordFailure: false,
+        })
+        lockHeld = false
+        return json(
+          request,
+          cfg.corsOrigins,
+          {
+            error:
+              'Pool #0 is cryptographically hard-frozen (PAUSE_HARD_FREEZE); all spends and withdrawals are halted.',
+            code: 'POOL_HARD_FROZEN',
+          },
+          503,
+        )
+      }
+      if (decodedPrePool && decodedPrePool.paused === PAUSE_SOFT) {
+        const singleIx =
+          !verdict.isBatch && verdict.audrenInstructions.length === 1
+            ? verdict.audrenInstructions[0]!
+            : null
+        const isSoftPauseAllowedFullExit =
+          singleIx !== null &&
+          singleIx.tag === TAG_TRANSACT &&
+          singleIx.transactMeta !== null &&
+          singleIx.transactMeta.assetMode === ASSET_MODE_PUBLIC &&
+          singleIx.transactMeta.outputMask === 0 &&
+          singleIx.transactMeta.publicAmountOut > 0n
+        if (!isSoftPauseAllowedFullExit) {
+          await guard.release({
+            ipHash,
+            cluster,
+            lockOwner,
+            nullifiers: verdict.nullifiers,
+            recordFailure: false,
+          })
+          lockHeld = false
+          return json(
+            request,
+            cfg.corsOrigins,
+            {
+              error:
+                'Pool #0 is currently soft-paused (PAUSE_SOFT); only whole-note full exits (output_mask == 0) remain enabled.',
+              code: 'POOL_PAUSED',
+            },
+            503,
+          )
+        }
+      }
+    }
+
     const rentSchedule = liveRentSchedule ?? getCachedLiveRentSchedule(rpcUrl)
     const nullifierRentFloorUnit = rentSchedule?.nullifierRentLamports ?? 890_880n
     const laneRentVaultReserveFloor = rentSchedule?.laneRentVaultReserveLamports ?? 1_002_240n
@@ -3002,12 +3075,20 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
     const hasNonProactiveSlotSensitiveState = getHasNonProactiveSlotSensitiveState()
 
     if (sim.err) {
+      const decodedSimErr = decodeAudrenProgramError(sim.err, {
+        logs: sim.logs,
+        requireProgramAttribution: true,
+        includeGenericSolanaErrors: false,
+      })
+      const isOutflowCap = decodedSimErr?.code === 6033
+      const isPoolPaused = decodedSimErr?.code === 6027
+      const isProtocolPolicyThrottle = isOutflowCap || isPoolPaused
       await guard.release({
         ipHash,
         cluster,
         lockOwner,
         nullifiers: verdict.nullifiers,
-        recordFailure: true,
+        recordFailure: !isProtocolPolicyThrottle,
       })
       lockHeld = false
       // Preserve the innermost `Program <id> failed:` attribution line even when CPI unwind logs exceed 8 lines.
@@ -3017,6 +3098,36 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
         firstFailIdx >= 0 && firstFailIdx < sim.logs.length - 8
           ? [sim.logs[firstFailIdx]!, ...tailLogs]
           : tailLogs
+      if (isOutflowCap) {
+        return json(
+          request,
+          cfg.corsOrigins,
+          {
+            error:
+              decodedSimErr.message ||
+              'Per-mint rolling outflow cap (VaultGuard) temporarily exceeded; retry shortly or split into a smaller amount.',
+            code: 'OUTFLOW_CAP_EXCEEDED',
+            retryAfterSec: 15,
+            logs: attributedLogs,
+            unitsConsumed: sim.unitsConsumed,
+          },
+          429,
+          { 'retry-after': '15' },
+        )
+      }
+      if (isPoolPaused) {
+        return json(
+          request,
+          cfg.corsOrigins,
+          {
+            error: decodedSimErr.message || 'Shielded pool is currently paused.',
+            code: 'POOL_PAUSED',
+            logs: attributedLogs,
+            unitsConsumed: sim.unitsConsumed,
+          },
+          503,
+        )
+      }
       return json(
         request,
         cfg.corsOrigins,
@@ -3129,12 +3240,19 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       try {
         const decodedPool = decodePoolState(poolAcc.bytes)
         poolDecodedOk = true
-        poolNoteRentUnit =
-          decodedPool.noteRentFee > 0n
-            ? deterministicNoteRentFee(decodedPool.noteRentFee, subRentFloor, srRentFloor, memoRentFloor)
-            : 0n
-        const livePerNf = divCeil(nfPageRentFloor, BigInt(NF_PER_PAGE))
-        poolNfRentUnit = decodedPool.nfRentFee < livePerNf ? decodedPool.nfRentFee : livePerNf
+        if (decodedPool.paused !== PAUSE_OPEN) {
+          // On-chain `ix_transact` skips note/nullifier rent-fee transfers whenever `paused != PAUSE_OPEN`
+          // so `PAUSE_SOFT` emergency full exits remain unencumbered even when rent vaults are drained.
+          poolNoteRentUnit = 0n
+          poolNfRentUnit = 0n
+        } else {
+          poolNoteRentUnit =
+            decodedPool.noteRentFee > 0n
+              ? deterministicNoteRentFee(decodedPool.noteRentFee, subRentFloor, srRentFloor, memoRentFloor)
+              : 0n
+          const livePerNf = divCeil(nfPageRentFloor, BigInt(NF_PER_PAGE))
+          poolNfRentUnit = decodedPool.nfRentFee < livePerNf ? decodedPool.nfRentFee : livePerNf
+        }
       } catch {
         // Ignore malformed mock pool bytes; cached rent defaults remain active
       }

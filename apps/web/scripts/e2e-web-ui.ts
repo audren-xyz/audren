@@ -97,13 +97,13 @@ async function main() {
   if (
     !workerJs.includes('wasm_prove_joinsplit') ||
     !workerJs.includes('wasm_load_pk_compressed') ||
-    !workerJs.includes('?v=6e0e5ed2') ||
+    !workerJs.includes('?v=9cc72b4c') ||
     !workerJs.includes('WebAssembly.RuntimeError')
   ) {
     throw new Error('Invalid or stale /wasm/prover-worker.js payload')
   }
   console.log(
-    `Audren v1.5.1 Web UI route, SEO/llms.txt/JSON-LD, WASM (${wasmBytes.byteLength} B), & Web Worker check PASSED (${ROUTES.length} routes + 4 discovery endpoints)`,
+    `Audren v1.6.0 Web UI route, SEO/llms.txt/JSON-LD, WASM (${wasmBytes.byteLength} B), & Web Worker check PASSED (${ROUTES.length} routes + 4 discovery endpoints)`,
   )
 }
 

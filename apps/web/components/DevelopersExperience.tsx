@@ -56,7 +56,7 @@ const invoiceUri = buildAudrenPaymentUri({
 const parsed = parseAudrenPaymentUri(invoiceUri);
 const paymentId14 = parsed.paymentIdBytes ?? encodePaymentId('INV-2026-0042'); // pass to encryptNoteMemo(..., paymentId14)
 
-// 3. Canonical PDAs (12 audren_* seeds: PoolState + inline GlobalRootHistory)
+// 3. Canonical PDAs (14 audren_* seeds: PoolState + inline GlobalRootHistory + VaultGuard/PoolGuardian)
 const poolPda  = derivePoolPdaSync(0).address;
 const rootsPda = deriveRootsPdaSync(0).address;
 
@@ -79,7 +79,7 @@ const notes = filterNotesByMint(store.unspentNotes(), WSOL_MINT).slice(0, 2);
 const { history, snapshot } = await fetchGlobalRootHistory({ poolId: 0, rpcUrl, requiredNotes: notes });
 if (notes.length > 0) {
   const { paths, superRoot } = await reconstructWitnessesForNotes({
-    fetchBatch, poolId: 0, notes, rootHistory: history, rootSnapshot: snapshot, viewSk: fvk.viewSk,
+    fetchBatch, poolId: 0, notes, rootHistory: history, rootSnapshot: snapshot, nk: fvk.nk,
   });
   // Mode 1 receipt proves exact token + amount against SubtreePage without exposing private payment_id
   const receipt = exportSelectiveDisclosureProof(notes[0]!);
@@ -199,7 +199,7 @@ let fvk     = alice.full_viewing_key();
 let session = AudrenKeys::derive_defi_session_keypair(&seed_32, 0); // public on external DeFi
 println!("{}", alice.address().encode()?);
 
-// 2. Canonical PDAs (12 audren_* seeds: PoolState + inline GlobalRootHistory)
+// 2. Canonical PDAs (14 audren_* seeds: PoolState + inline GlobalRootHistory)
 let pid = Address::new_from_array(AUDREN_PROGRAM_ID);
 let (pool_pda, _)  = derive_pool_pda(&pid, 0);
 let (roots_pda, _) = derive_roots_pda(&pid, 0);
@@ -243,7 +243,7 @@ let fvk     = try exportFullViewingKey(seed: seed32)
 let session = try deriveDefiSessionKeypair(seed: seed32, sessionIndex: 0)
 print(alice.address)
 
-// 2. Canonical PDAs (12 audren_* seeds: PoolState + GlobalRootHistory)
+// 2. Canonical PDAs (14 audren_* seeds: PoolState + GlobalRootHistory)
 let pool  = try derivePoolPda(programId: canonicalProgramId(), poolId: 0)
 let roots = try deriveRootsPda(programId: canonicalProgramId(), poolId: 0)
 
@@ -270,7 +270,7 @@ val fvk     = exportFullViewingKey(seed32)
 val session = deriveDefiSessionKeypair(seed32, 0u)
 println(alice.address)
 
-// 2. Canonical PDAs (12 audren_* seeds: PoolState + GlobalRootHistory)
+// 2. Canonical PDAs (14 audren_* seeds: PoolState + GlobalRootHistory)
 val pool  = derivePoolPda(canonicalProgramId(), 0u)
 val roots = deriveRootsPda(canonicalProgramId(), 0u)
 
@@ -421,7 +421,7 @@ export function DevelopersExperience() {
                 Rust, TypeScript (+ WASM), Swift, and Kotlin share the exact same Circom BN254
                 Poseidon parameters, 17,861-R1CS Groth16 circuit, versioned 72 B ChaCha20-Poly1305
                 AEAD memos (106 B SoA wire entries), BIP-350 Bech32m <code>aud1…</code> addresses,
-                and 12 canonical <code>audren_*</code> PDAs, verified byte-for-byte in CI against{' '}
+                and 14 canonical <code>audren_*</code> PDAs, verified byte-for-byte in CI against{' '}
                 <code>spec/test-vectors.json</code>.
               </p>
             </div>
@@ -437,7 +437,7 @@ export function DevelopersExperience() {
                 <ul className={styles.dashList}>
                   <li>HKDF-SHA256 spend and view keys (Poseidon <code>spend_pk</code> and <code>nk</code>, X25519 view key), sub-accounts &amp; read-only FVK</li>
                   <li>Native BN254 Groth16 proving over the 4-ary depth-20 global pool</li>
-                  <li>All 9 instruction builders + exact <code>ctx_hash</code> transcripts</li>
+                  <li>All 10 instruction builders + exact <code>ctx_hash</code> transcripts</li>
                   <li>Full LiteSVM &amp; adversarial DeFi regression test suite included</li>
                   <li>Not on crates.io yet: add <code>audren-client</code> as a git dependency pinned to a release tag, plus <code>solana-address</code></li>
                 </ul>
@@ -461,7 +461,7 @@ export function DevelopersExperience() {
                   with the exact Rust-compiled <code>audren_circuits.wasm</code> Groth16 prover.
                 </p>
                 <ul className={styles.dashList}>
-                  <li><code>@audren-xyz/sdk</code>: zero-WASM pure-TS BN254 Poseidon, ChaCha20-Poly1305 AEAD, BIP-350 Bech32m <code>aud1…</code>, 12 PDAs, <code>CompactWalletStore</code>, Mode 3 live ZK holdings verifier (<code>@noble/curves/bn254</code>), Transaction v1, <code>AudrenSwapRouter</code> (Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute + auto best-price racing) &amp; optional <code>AudrenGatewayClient</code> (IDLs on <code>@audren-xyz/sdk/idl</code>)</li>
+                  <li><code>@audren-xyz/sdk</code>: zero-WASM pure-TS BN254 Poseidon, ChaCha20-Poly1305 AEAD (+ PQ self-memos), BIP-350 Bech32m <code>aud1…</code>, 14 PDAs, <code>CompactWalletStore</code>, Mode 3 live ZK holdings verifier (<code>@noble/curves/bn254</code>), Transaction v1, <code>AudrenSwapRouter</code> (Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute + auto best-price racing) &amp; optional <code>AudrenGatewayClient</code> (IDLs on <code>@audren-xyz/sdk/idl</code>)</li>
                   <li><code>@audren-xyz/sdk/prover</code>: the Rust prover compiled to <code>audren_circuits.wasm</code>, producing the same 192 B proof as native Rust for the same witness and seed</li>
                   <li>Published on npm: install with <code>pnpm add @audren-xyz/sdk@{AUDREN.sdkVersion}</code> (upgrade anytime via <code>pnpm update @audren-xyz/sdk --latest</code>)</li>
                   <li>Cross-SDK LiteSVM tests verify TS WASM proofs directly on sBPFv3 <code>audren.so</code></li>
@@ -488,7 +488,7 @@ export function DevelopersExperience() {
                 </p>
                 <ul className={styles.dashList}>
                   <li>Native local BN254 Groth16 proving on Apple Silicon &amp; iPhone ARM64</li>
-                  <li>74 zero-panic UniFFI exports (60 fallible + 14 infallible): keys, FVK, 12 PDAs, 106 B memo &amp; <code>AUD1RFD1</code> decryption, coin-selection / <code>planMultiNoteSpendFfi</code>, Token-2022 helpers, Mode 1 receipt, native 1-call Mode 3 ZK holdings proving &amp; verification (<code>proveThresholdBalanceFromStoreFfi</code>, <code>deriveGatewayHoldingsChallengeFfi</code>) &amp; 9 ix builders</li>
+                  <li>86 zero-panic UniFFI exports (71 fallible + 15 infallible): keys, FVK, 14 PDAs, 106 B X25519 + PQ self-memo &amp; <code>AUD1RFD1</code> decryption, coin-selection / <code>planMultiNoteSpendFfi</code>, Token-2022 helpers, Mode 1 receipt, native 1-call Mode 3 ZK holdings proving &amp; verification (<code>proveThresholdBalanceFromStoreFfi</code>, <code>deriveGatewayHoldingsChallengeFfi</code>) &amp; 10 ix builders</li>
                   <li>Build the <code>XCFramework</code> locally with <code>scripts/build-mobile-sdks.sh ios</code>; no remote SwiftPM release yet</li>
                   <li>Verified in CI via <code>swift test</code> against <code>spec/test-vectors.json</code></li>
                 </ul>
@@ -513,7 +513,7 @@ export function DevelopersExperience() {
                 </p>
                 <ul className={styles.dashList}>
                   <li>Native local BN254 Groth16 proving on Android ARM64 / x86_64 &amp; JVM 21+</li>
-                  <li>Same 74-export FFI surface as Swift: keys, PDAs, memo &amp; <code>AUD1RFD1</code> decryption, coin-selection / <code>planMultiNoteSpendFfi</code>, Token-2022 helpers, Mode 1 receipt, native 1-call Mode 3 ZK holdings proving &amp; verification &amp; 9 ix builders</li>
+                  <li>Same 86-export FFI surface as Swift: keys, 14 PDAs, X25519 + PQ self-memo &amp; <code>AUD1RFD1</code> decryption, coin-selection / <code>planMultiNoteSpendFfi</code>, Token-2022 helpers, Mode 1 receipt, native 1-call Mode 3 ZK holdings proving &amp; verification &amp; 10 ix builders</li>
                   <li>Build Android <code>jniLibs</code> locally with <code>scripts/build-mobile-sdks.sh android</code>; no Maven artifact yet</li>
                   <li>Verified in CI via <code>gradle test</code> against <code>spec/test-vectors.json</code></li>
                 </ul>
@@ -542,7 +542,7 @@ export function DevelopersExperience() {
             <p>
               TypeScript and Rust run the full flow: keys → PDAs → ordinary-RPC{' '}
               <code>CompactWalletStore</code> sync → Mode 1/2/3 disclosure &amp; holdings proofs →
-              local Groth16 prover. Swift and Kotlin expose 74 zero-panic UniFFI exports including
+              local Groth16 prover. Swift and Kotlin expose 86 zero-panic UniFFI exports including
               keys, PDAs, memo decryption, Mode 1 receipt verification, native 1-call Mode 3
               holdings proving &amp; verification, instruction builders, and native proving from a
               prepared witness; RPC sync stays in your app or embedded Rust layer.

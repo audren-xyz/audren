@@ -1,16 +1,17 @@
 //! Audren On-Chain Solana Program (Pinocchio `#![no_std]`, sBPFv3).
 //!
-//! 9 clean instructions (`PROTOCOL_VERSION = 1`):
-//!   0: InitPool        — PoolState (128 B) + empty GlobalRootHistory (10,216 B)
-//!   1: InitLane        — LaneTreeState + `LaneRentVault` sentinel (16 B) + page 0s (sub0/sr0/memo0/nf0)
-//!   2: OpenPage        — Unified, idempotent, sequence-bounded, `LaneRentVault`-subsidized page opener
-//!   3: Deposit         — Unified Native SOL (`SyncNative` -> WSOL ATA) & SPL / Token-2022 deposit into canonical `vault_auth` ATA + inline `GlobalRootHistory` update
-//!   4: InitRootHistory — Authority-gated one-shot initializer creating `GlobalRootHistory` (10,216 B) from existing active lanes
-//!   5: Transact        — Private transfer (shielded `cm2` fees, economy 1-in `nf1==0` or padded) / Public withdraw (incl. atomic WSOL unwrap & pause-exempt full exit) with `GlobalRootHistory` verification & inline update
-//!   6: ExecViaEscrow   — SPL / Token-2022 DeFi CPI behind `WatchedEscrowBuf` firewall,
-//!                        `router_accounts` bound in `ctx_hash`, Token-2022 TLV checks, XOR-masked 72 B `MemoPage`, and inline `GlobalRootHistory` update
-//!   7: SetPaused       — Authority-only pause/unpause (never locks full withdrawals or `OpenPage`)
-//!   8: UpdatePool      — Governance parameter updates (`note_rent_fee`, `nf_rent_fee`; `root_epoch_interval` immutable after `InitPool` / `InitRootHistory`) and two-step authority transfer / renounce (`!paused`)
+//! 10 clean instructions (`PROTOCOL_VERSION = 1`):
+//!   0: InitPool           — PoolState (128 B) + empty GlobalRootHistory (10,216 B)
+//!   1: InitLane           — LaneTreeState + `LaneRentVault` sentinel (16 B) + page 0s (sub0/sr0/memo0/nf0)
+//!   2: OpenPage           — Unified, idempotent, sequence-bounded, `LaneRentVault`-subsidized page opener
+//!   3: Deposit            — Unified Native SOL (`SyncNative` -> WSOL ATA) & SPL / Token-2022 deposit into canonical `vault_auth` ATA + inline `GlobalRootHistory` update
+//!   4: InitRootHistory    — Authority-gated one-shot initializer creating `GlobalRootHistory` (10,216 B) from existing active lanes
+//!   5: Transact           — Private transfer (shielded `cm2` fees, economy 1-in `nf1==0` or padded) / Public withdraw (incl. atomic WSOL unwrap, mandatory `VaultGuard` outflow cap & pause-exempt full exit under `PAUSE_SOFT`) with `GlobalRootHistory` verification & inline update
+//!   6: ExecViaEscrow      — SPL / Token-2022 DeFi CPI behind `WatchedEscrowBuf` firewall,
+//!                           `router_accounts` bound in `ctx_hash`, mandatory input `VaultGuard` outflow cap, Token-2022 TLV checks, XOR-masked 72 B `MemoPage`, and inline `GlobalRootHistory` update
+//!   7: SetPaused          — Authority pause/freeze/unpause (`0=open, 1=soft, 2=hard_freeze`) or escalation-only `PoolGuardian` (`pause_level > current`)
+//!   8: UpdatePool         — Governance parameter updates (`note_rent_fee`, `nf_rent_fee`; `root_epoch_interval` immutable), two-step authority transfer / renounce (`paused == 0`), `PoolGuardian` config (`action=4`), and per-mint `VaultGuard` outflow cap config (`action=5`)
+//!   9: TripSoundnessCanary — Permissionless cryptographic circuit breaker: anyone submitting a valid Groth16 proof for the unprovable `audren/v1/soundness_canary` statement immediately sets `paused = PAUSE_HARD_FREEZE` (`2`)
 
 #![no_std]
 #![allow(unexpected_cfgs)]
@@ -39,52 +40,61 @@ use crate::{
         ensure_canonical_fr, mask_to_fr_be, poseidon4,
     },
     state::{
-        check_owned_and_magic, ensure, err, escrow_pda, expected_ata, is_supported_token_program,
-        lane_pda, lane_rent_pda, memo_pda, nf_page_pda, nullifier_pda, pool_pda, read_32, read_u16,
-        read_u32, read_u64, roots_pda, subroot_pda, subtree_pda, unwrap_pda, vault_auth_pda,
-        AudrenError, ASSET_ID_DOMAIN, ASSET_MODE_PRIVATE, ASSET_MODE_PUBLIC, ATA_PROGRAM_ID,
-        CTX_DOMAIN_EXEC_VIA_ESCROW, CTX_DOMAIN_ROUTER_ACCOUNTS, CTX_DOMAIN_TRANSACT,
-        DEPOSIT_FLAG_FEE_FROM_AMOUNT, DEPOSIT_FLAG_NATIVE_SOL, DYN_MEMO_HEAD_LEN, DYN_MEMO_MAGIC,
-        DYN_REFUND_MAGIC, ELGAMAL_REGISTRY_ID, EPOCH_RING_LEN, ESCROW_SEED,
-        EXEC_EXT_FLAG_NATIVE_SOL_OUT, EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS,
-        EXEC_FLAG_EXTENDED, EXEC_FLAG_FEE_ON_OUTPUT, EXEC_FLAG_NATIVE_SOL_IN,
-        EXEC_FLAG_REFUND_LEFTOVER, EXEC_FLAG_ZERO_OUTPUT, EXEC_MAX_DUST_SWEEP_ABS,
-        EXEC_MAX_DUST_SWEEP_BPS, GROTH16_PROOF_LEN, KDF_DOMAIN_REFUND_BLIND,
-        KDF_DOMAIN_REFUND_MASK_0, KDF_DOMAIN_REFUND_MASK_1, KDF_DOMAIN_REFUND_MASK_2, LANE_MAGIC, LANE_RENT_MAGIC, LANE_RENT_SEED, LANE_SEED, LANE_STATE_LEN,
-        LN_OFF_BUMP, LN_OFF_CURRENT_ROOT, LN_OFF_LANE_ID, LN_OFF_MAGIC, LN_OFF_NEXT_LEAF,
-        LN_OFF_NF_COUNT, LN_OFF_POOL_ID, LN_OFF_RENT_BUMP, LN_OFF_VERSION, MAX_CPI_ACCOUNT_ALLOC,
-        MAX_ROOT_EPOCH_INTERVAL, MEMO_CT_LEN, MEMO_ENTRY_WIRE_LEN, MEMO_MAGIC, MEMO_NOTES_PER_PAGE,
-        MEMO_PAGE_LEN, MEMO_SEED, MM_OFF_BUMP, MM_OFF_CIPHERTEXTS, MM_OFF_CLOSED_SLOT,
-        MM_OFF_COUNT, MM_OFF_CREATED_SLOT, MM_OFF_EPHEMERAL_PKS, MM_OFF_LANE_ID, MM_OFF_MAGIC,
-        MM_OFF_PAGE_SEQ, MM_OFF_POOL_ID, MM_OFF_VIEW_TAGS, NF_OFF_BUMP, NF_OFF_CLOSED_SLOT,
-        NF_OFF_COUNT, NF_OFF_CREATED_SLOT, NF_OFF_LANE_ID, NF_OFF_MAGIC, NF_OFF_PAGE_SEQ,
-        NF_OFF_POOL_ID, NF_OFF_PREFIXES, NF_PAGE_LEN, NF_PAGE_MAGIC, NF_PAGE_SEED, NF_PER_PAGE,
-        NF_PREFIX_LEN, NULLIFIER_SEED, NUM_ESCROW_SHARDS, NUM_LANES,
-        OPEN_PAGE_DATA_LEN, OPEN_PAGE_KIND_MEMO as PAGE_KIND_MEMO,
-        OPEN_PAGE_KIND_NULLIFIER as PAGE_KIND_NF, OPEN_PAGE_KIND_SUBROOT as PAGE_KIND_SUBROOT,
-        OPEN_PAGE_KIND_SUBTREE as PAGE_KIND_SUBTREE, OPEN_PAGE_MEMO_LOOKAHEAD_SLOT,
-        OPEN_PAGE_NF_LOOKAHEAD_SLOT, OPEN_PAGE_SUBROOT_LOOKAHEAD_SLOT,
-        OPEN_PAGE_SUBTREE_LOOKAHEAD_SLOT,
-        PL_OFF_ACTIVE_LANES, PL_OFF_AUTHORITY, PL_OFF_BUMP, PL_OFF_MAGIC, PL_OFF_NF_RENT_FEE,
-        PL_OFF_NOTE_RENT_FEE, PL_OFF_PAUSED, PL_OFF_PENDING_AUTHORITY, PL_OFF_POOL_ID,
-        PL_OFF_RESERVED_24, PL_OFF_ROOT_EPOCH_INTERVAL, PL_OFF_VAULT_AUTH_BUMP, PL_OFF_VERSION,
-        POOL_MAGIC, POOL_SEED, POOL_STATE_LEN, PROTOCOL_VERSION, ROOTS_MAGIC, ROOTS_SEED,
-        ROOT_ENTRY_LEN, ROOT_HISTORY_LEN, ROOT_RING_EPOCH, ROOT_RING_SLOT, ROOT_SNAPSHOT_LEN,
-        RT_OFF_BUMP, RT_OFF_EPOCH_COUNT, RT_OFF_EPOCH_CURSOR, RT_OFF_EPOCH_INTERVAL,
-        RT_OFF_EPOCH_RING, RT_OFF_GROUP_ROOTS, RT_OFF_LATEST_LANE_COUNTS, RT_OFF_LATEST_LANE_ROOTS,
-        RT_OFF_LATEST_SLOT, RT_OFF_LATEST_SUPER_ROOT, RT_OFF_MAGIC, RT_OFF_POOL_ID,
-        RT_OFF_SAME_SLOT_BUMPED, RT_OFF_SLOT_COUNT, RT_OFF_SLOT_CURSOR, RT_OFF_SLOT_RING,
-        RT_OFF_STABLE_EPOCH_ID, RT_OFF_STABLE_SLOT, RT_OFF_STABLE_SUPER_ROOT, RT_OFF_VERSION,
-        SB_OFF_BUMP, SB_OFF_COUNT, SB_OFF_LANE_ID, SB_OFF_LEAVES, SB_OFF_MAGIC, SB_OFF_PAGE_SEQ,
-        SB_OFF_POOL_ID, SENTINEL_LEN, SLOT_RING_LEN, SN_OFF_BUMP, SN_OFF_LANE_ID, SN_OFF_MAGIC,
-        SN_OFF_POOL_ID, SPL_TOKEN_ID, SR_OFF_BUMP, SR_OFF_COUNT, SR_OFF_LANE_ID, SR_OFF_MAGIC,
-        SR_OFF_POOL_ID, SR_OFF_ROOTS, SR_OFF_ROOT_PAGE_SEQ, SUBROOTS_PER_PAGE, SUBROOT_MAGIC,
-        SUBROOT_PAGE_LEN, SUBROOT_SEED, SUBTREE_LEAVES, SUBTREE_MAGIC, SUBTREE_PAGE_LEN,
-        SUBTREE_SEED, SYSTEM_PROGRAM_ID, TAG_DEPOSIT, TAG_EXEC_VIA_ESCROW, TAG_INIT_LANE,
-        TAG_INIT_POOL, TAG_INIT_ROOT_HISTORY, TAG_OPEN_PAGE, TAG_SET_PAUSED, TAG_TRANSACT,
-        TAG_UPDATE_POOL, TOKEN_2022_ID, UNWRAP_SEED, UPDATE_POOL_ACCEPT_AUTHORITY,
-        UPDATE_POOL_PARAMS, UPDATE_POOL_PROPOSE_AUTHORITY, UPDATE_POOL_RENOUNCE_AUTHORITY,
-        VAULT_AUTH_SEED, WITHDRAW_FLAG_UNWRAP_WSOL, WSOL_MINT, ZERO_HASHES_4ARY,
+        check_owned_and_magic, ensure, err, escrow_pda, expected_ata, guardian_pda,
+        is_supported_token_program, lane_pda, lane_rent_pda, memo_pda, nf_page_pda, nullifier_pda,
+        pool_pda, read_32, read_u16, read_u32, read_u64, roots_pda, subroot_pda, subtree_pda,
+        unwrap_pda, vault_auth_pda, vault_guard_pda, AudrenError, VaultGuard, ASSET_ID_DOMAIN,
+        ASSET_MODE_PRIVATE, ASSET_MODE_PUBLIC, ATA_PROGRAM_ID, CTX_DOMAIN_EXEC_VIA_ESCROW,
+        CTX_DOMAIN_ROUTER_ACCOUNTS, CTX_DOMAIN_TRANSACT, DEPOSIT_FLAG_FEE_FROM_AMOUNT,
+        DEPOSIT_FLAG_NATIVE_SOL, DYN_MEMO_HEAD_LEN, DYN_MEMO_MAGIC, DYN_REFUND_MAGIC,
+        ELGAMAL_REGISTRY_ID, EPOCH_RING_LEN, ESCROW_SEED, EXEC_EXT_FLAG_NATIVE_SOL_OUT,
+        EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS, EXEC_FLAG_EXTENDED, EXEC_FLAG_FEE_ON_OUTPUT,
+        EXEC_FLAG_NATIVE_SOL_IN, EXEC_FLAG_REFUND_LEFTOVER, EXEC_FLAG_ZERO_OUTPUT,
+        EXEC_MAX_DUST_SWEEP_ABS, EXEC_MAX_DUST_SWEEP_BPS, GD_OFF_AUTHORITY_EPOCH, GD_OFF_BUMP,
+        GD_OFF_GUARDIAN, GD_OFF_MAGIC, GD_OFF_POOL_ID, GD_OFF_VERSION, GROTH16_PROOF_LEN,
+        GUARDIAN_LEN, GUARDIAN_MAGIC, GUARDIAN_SEED, KDF_DOMAIN_REFUND_BLIND,
+        KDF_DOMAIN_REFUND_MASK_0, KDF_DOMAIN_REFUND_MASK_1, KDF_DOMAIN_REFUND_MASK_2, LANE_MAGIC,
+        LANE_RENT_MAGIC, LANE_RENT_SEED, LANE_SEED, LANE_STATE_LEN, LN_OFF_BUMP,
+        LN_OFF_CURRENT_ROOT, LN_OFF_LANE_ID, LN_OFF_MAGIC, LN_OFF_NEXT_LEAF, LN_OFF_NF_COUNT,
+        LN_OFF_POOL_ID, LN_OFF_RENT_BUMP, LN_OFF_VERSION, MAX_CPI_ACCOUNT_ALLOC,
+        MAX_ROOT_EPOCH_INTERVAL, MAX_VAULT_GUARD_WINDOW_SLOTS,
+        MEMO_CT_LEN, MEMO_ENTRY_WIRE_LEN, MEMO_MAGIC, MEMO_NOTES_PER_PAGE, MEMO_PAGE_LEN,
+        MEMO_SEED, MM_OFF_BUMP, MM_OFF_CIPHERTEXTS, MM_OFF_CLOSED_SLOT, MM_OFF_COUNT,
+        MM_OFF_CREATED_SLOT, MM_OFF_EPHEMERAL_PKS, MM_OFF_LANE_ID, MM_OFF_MAGIC, MM_OFF_PAGE_SEQ,
+        MM_OFF_POOL_ID, MM_OFF_VIEW_TAGS, NF_OFF_BUMP, NF_OFF_CLOSED_SLOT, NF_OFF_COUNT,
+        NF_OFF_CREATED_SLOT, NF_OFF_LANE_ID, NF_OFF_MAGIC, NF_OFF_PAGE_SEQ, NF_OFF_POOL_ID,
+        NF_OFF_PREFIXES, NF_PAGE_LEN, NF_PAGE_MAGIC, NF_PAGE_SEED, NF_PER_PAGE, NF_PREFIX_LEN,
+        NULLIFIER_SEED, NUM_ESCROW_SHARDS, NUM_LANES, OPEN_PAGE_DATA_LEN,
+        OPEN_PAGE_KIND_MEMO as PAGE_KIND_MEMO, OPEN_PAGE_KIND_NULLIFIER as PAGE_KIND_NF,
+        OPEN_PAGE_KIND_SUBROOT as PAGE_KIND_SUBROOT, OPEN_PAGE_KIND_SUBTREE as PAGE_KIND_SUBTREE,
+        OPEN_PAGE_MEMO_LOOKAHEAD_SLOT, OPEN_PAGE_NF_LOOKAHEAD_SLOT,
+        OPEN_PAGE_SUBROOT_LOOKAHEAD_SLOT, OPEN_PAGE_SUBTREE_LOOKAHEAD_SLOT, PAUSE_HARD_FREEZE,
+        PAUSE_OPEN, PAUSE_SOFT, PL_OFF_ACTIVE_LANES, PL_OFF_AUTHORITY, PL_OFF_AUTHORITY_EPOCH,
+        PL_OFF_BUMP, PL_OFF_MAGIC,
+        PL_OFF_NF_RENT_FEE, PL_OFF_NOTE_RENT_FEE, PL_OFF_PAUSED, PL_OFF_PENDING_AUTHORITY,
+        PL_OFF_POOL_ID, PL_OFF_RESERVED_24, PL_OFF_ROOT_EPOCH_INTERVAL, PL_OFF_VAULT_AUTH_BUMP,
+        PL_OFF_VERSION, POOL_MAGIC, POOL_SEED, POOL_STATE_LEN, PROTOCOL_VERSION, ROOTS_MAGIC,
+        ROOTS_SEED, ROOT_ENTRY_LEN, ROOT_HISTORY_LEN, ROOT_RING_EPOCH, ROOT_RING_SLOT,
+        ROOT_SNAPSHOT_LEN, RT_OFF_BUMP, RT_OFF_EPOCH_COUNT, RT_OFF_EPOCH_CURSOR,
+        RT_OFF_EPOCH_INTERVAL, RT_OFF_EPOCH_RING, RT_OFF_GROUP_ROOTS, RT_OFF_LATEST_LANE_COUNTS,
+        RT_OFF_LATEST_LANE_ROOTS, RT_OFF_LATEST_SLOT, RT_OFF_LATEST_SUPER_ROOT, RT_OFF_MAGIC,
+        RT_OFF_POOL_ID, RT_OFF_SAME_SLOT_BUMPED, RT_OFF_SLOT_COUNT, RT_OFF_SLOT_CURSOR,
+        RT_OFF_SLOT_RING, RT_OFF_STABLE_EPOCH_ID, RT_OFF_STABLE_SLOT, RT_OFF_STABLE_SUPER_ROOT,
+        RT_OFF_VERSION, SB_OFF_BUMP, SB_OFF_COUNT, SB_OFF_LANE_ID, SB_OFF_LEAVES, SB_OFF_MAGIC,
+        SB_OFF_PAGE_SEQ, SB_OFF_POOL_ID, SENTINEL_LEN, SLOT_RING_LEN, SN_OFF_BUMP, SN_OFF_LANE_ID,
+        SN_OFF_MAGIC, SN_OFF_POOL_ID, SOUNDNESS_CANARY_DOMAIN, SPL_TOKEN_ID, SR_OFF_BUMP,
+        SR_OFF_COUNT, SR_OFF_LANE_ID, SR_OFF_MAGIC, SR_OFF_POOL_ID, SR_OFF_ROOTS,
+        SR_OFF_ROOT_PAGE_SEQ, SUBROOTS_PER_PAGE, SUBROOT_MAGIC, SUBROOT_PAGE_LEN, SUBROOT_SEED,
+        SUBTREE_LEAVES, SUBTREE_MAGIC, SUBTREE_PAGE_LEN, SUBTREE_SEED, SYSTEM_PROGRAM_ID,
+        TAG_DEPOSIT, TAG_EXEC_VIA_ESCROW, TAG_INIT_LANE, TAG_INIT_POOL, TAG_INIT_ROOT_HISTORY,
+        TAG_OPEN_PAGE, TAG_SET_PAUSED, TAG_TRANSACT, TAG_TRIP_SOUNDNESS_CANARY, TAG_UPDATE_POOL,
+        TOKEN_2022_ID, UNWRAP_SEED, UPDATE_POOL_ACCEPT_AUTHORITY, UPDATE_POOL_PARAMS,
+        UPDATE_POOL_PROPOSE_AUTHORITY, UPDATE_POOL_RENOUNCE_AUTHORITY, UPDATE_POOL_SET_GUARDIAN,
+        UPDATE_POOL_SET_VAULT_GUARD, VAULT_AUTH_SEED, VAULT_GUARD_LEN, VAULT_GUARD_MAGIC,
+        VAULT_GUARD_SEED, VG_OFF_BUMP, VG_OFF_ENABLED, VG_OFF_LAST_SLOT, VG_OFF_MAGIC,
+        VG_OFF_MAX_OUTFLOW, VG_OFF_MAX_SINGLE_TX, VG_OFF_MINT, VG_OFF_POOL_ID, VG_OFF_USED_OUTFLOW,
+        VG_OFF_VERSION, VG_OFF_WINDOW_SLOTS, WITHDRAW_FLAG_UNWRAP_WSOL, WSOL_MINT,
+        ZERO_HASHES_4ARY,
     },
     verifier::verify_joinsplit_proof_192,
 };
@@ -926,10 +936,11 @@ fn invoke_token_transfer_checked<'a>(
 // =============================================================================
 
 struct PoolConfig {
-    paused: bool,
+    paused: u8,
     active_lanes: u8,
     authority: Address,
     pending_authority: Address,
+    authority_epoch: u32,
     vault_auth_bump: u8,
     note_rent_fee: u64,
     nf_rent_fee: u64,
@@ -942,8 +953,11 @@ fn load_and_verify_pool(
 ) -> Result<PoolConfig, ProgramError> {
     check_owned_and_magic(pool_acc, program_id, POOL_STATE_LEN, &POOL_MAGIC)?;
     let pd = pool_acc.try_borrow()?;
+    let paused = pd[PL_OFF_PAUSED];
     ensure(
-        pd[PL_OFF_VERSION] == PROTOCOL_VERSION && read_u32(&pd, PL_OFF_POOL_ID) == pool_id,
+        pd[PL_OFF_VERSION] == PROTOCOL_VERSION
+            && read_u32(&pd, PL_OFF_POOL_ID) == pool_id
+            && paused <= PAUSE_HARD_FREEZE,
         AudrenError::InvalidAccount,
     )?;
     let pool_le = pool_id.to_le_bytes();
@@ -952,14 +966,92 @@ fn load_and_verify_pool(
         .map_err(|_| err(AudrenError::InvalidPda))?;
     ensure(pool_acc.address() == &exp, AudrenError::InvalidPda)?;
     Ok(PoolConfig {
-        paused: pd[PL_OFF_PAUSED] != 0,
+        paused,
         active_lanes: pd[PL_OFF_ACTIVE_LANES],
         authority: Address::new_from_array(read_32(&pd, PL_OFF_AUTHORITY)),
         pending_authority: Address::new_from_array(read_32(&pd, PL_OFF_PENDING_AUTHORITY)),
+        authority_epoch: read_u32(&pd, PL_OFF_AUTHORITY_EPOCH),
         vault_auth_bump: pd[PL_OFF_VAULT_AUTH_BUMP],
         note_rent_fee: read_u64(&pd, PL_OFF_NOTE_RENT_FEE),
         nf_rent_fee: read_u64(&pd, PL_OFF_NF_RENT_FEE),
     })
+}
+
+/// Mandatory gross-outflow token-bucket guard enforced on every `Transact(ASSET_MODE_PUBLIC)`
+/// withdrawal and `ExecViaEscrow` input leg.
+///
+/// Uninitialized `VaultGuard` PDAs (empty System-owned accounts matching `vault_guard_pda`)
+/// pass through uncapped so permissionless long-tail SPL / Token-2022 mints work with zero
+/// onboarding friction. Initialized enabled guards MUST be passed writable and are atomically
+/// debited by the gross public outflow (`amount`); any cap violation reverts with
+/// `AudrenError::OutflowCapExceeded (6033)`.
+#[inline(never)]
+fn check_and_record_vault_guard(
+    program_id: &Address,
+    pool_id: u32,
+    mint: &Address,
+    guard_acc: &mut AccountView,
+    amount: u64,
+    now_slot: u64,
+) -> ProgramResult {
+    if guard_acc.owned_by(&SYSTEM_PROGRAM_ID) && guard_acc.is_data_empty() {
+        let (exp_guard, _) = vault_guard_pda(program_id, pool_id, mint);
+        ensure(guard_acc.address() == &exp_guard, AudrenError::InvalidPda)?;
+        return Ok(());
+    }
+    check_owned_and_magic(guard_acc, program_id, VAULT_GUARD_LEN, &VAULT_GUARD_MAGIC)?;
+    let vg = {
+        let gd = guard_acc.try_borrow()?;
+        let vg = VaultGuard::decode(&gd).ok_or_else(|| err(AudrenError::InvalidAccount))?;
+        ensure(
+            vg.pool_id == pool_id && vg.mint == *mint.as_ref(),
+            AudrenError::InvalidAccount,
+        )?;
+        let pool_le = pool_id.to_le_bytes();
+        let exp = Address::create_program_address(
+            &[VAULT_GUARD_SEED, &pool_le, mint.as_ref(), &[vg.bump]],
+            program_id,
+        )
+        .map_err(|_| err(AudrenError::InvalidPda))?;
+        ensure(guard_acc.address() == &exp, AudrenError::InvalidPda)?;
+        vg
+    };
+    if !vg.enabled {
+        return Ok(());
+    }
+    ensure(guard_acc.is_writable(), AudrenError::InvalidAccount)?;
+    let (next_used, next_last_slot) = vg
+        .evaluate_outflow(amount, now_slot)
+        .ok_or_else(|| err(AudrenError::OutflowCapExceeded))?;
+    let mut gd = guard_acc.try_borrow_mut()?;
+    gd[VG_OFF_USED_OUTFLOW..VG_OFF_USED_OUTFLOW + 8].copy_from_slice(&next_used.to_le_bytes());
+    gd[VG_OFF_LAST_SLOT..VG_OFF_LAST_SLOT + 8].copy_from_slice(&next_last_slot.to_le_bytes());
+    Ok(())
+}
+
+/// Credit back tokens atomically swept back from `escrow_in` into `vault_in_ata` within the same
+/// `ExecViaEscrow` instruction (`EXEC_FLAG_REFUND_LEFTOVER` or CLOB dust sweep). Since these exact
+/// tokens never left custody in the transaction, crediting `credit <= total_in_outflow` prevents
+/// partial-fill griefing and honest partial-fill over-debiting with zero security downside.
+#[inline(never)]
+fn credit_vault_guard_atomic_refund(
+    program_id: &Address,
+    guard_acc: &mut AccountView,
+    credit: u64,
+) -> ProgramResult {
+    if credit == 0 || !guard_acc.is_writable() || !guard_acc.owned_by(program_id) {
+        return Ok(());
+    }
+    let mut gd = guard_acc.try_borrow_mut()?;
+    if gd.len() == VAULT_GUARD_LEN
+        && gd[VG_OFF_MAGIC..VG_OFF_MAGIC + 8] == VAULT_GUARD_MAGIC
+        && gd[VG_OFF_ENABLED] == 1
+    {
+        let cur_used = read_u64(&gd, VG_OFF_USED_OUTFLOW);
+        let next_used = cur_used.saturating_sub(credit);
+        gd[VG_OFF_USED_OUTFLOW..VG_OFF_USED_OUTFLOW + 8].copy_from_slice(&next_used.to_le_bytes());
+    }
+    Ok(())
 }
 
 fn verify_lane_pda(
@@ -2074,6 +2166,7 @@ pub fn process(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) 
         TAG_EXEC_VIA_ESCROW => ix_exec_via_escrow(program_id, accounts, &data[1..]),
         TAG_SET_PAUSED => ix_set_paused(program_id, accounts, &data[1..]),
         TAG_UPDATE_POOL => ix_update_pool(program_id, accounts, &data[1..]),
+        TAG_TRIP_SOUNDNESS_CANARY => ix_trip_soundness_canary(program_id, accounts, &data[1..]),
         _ => Err(err(AudrenError::InvalidInstruction)),
     }
 }
@@ -2605,7 +2698,7 @@ fn ix_deposit(
     ensure_canonical_fr(&blinding)?;
 
     let cfg = load_and_verify_pool(program_id, pool_id, pool_acc)?;
-    ensure(!cfg.paused, AudrenError::PoolPaused)?;
+    ensure(cfg.paused == PAUSE_OPEN, AudrenError::PoolPaused)?;
     ensure(lane_id < cfg.active_lanes, AudrenError::InvalidLane)?;
     ensure(roots_acc.is_writable(), AudrenError::InvalidAccount)?;
     verify_roots_pda(program_id, pool_id, roots_acc)?;
@@ -2914,10 +3007,14 @@ fn ix_transact(
     ensure(out_lane_id < cfg.active_lanes, AudrenError::InvalidLane)?;
 
     // Non-custodial escape hatch: full withdrawals (`output_mask == 0 && public_amount_out > 0`)
-    // ALWAYS succeed even when `pool.paused == true` (including `WITHDRAW_FLAG_UNWRAP_WSOL`)!
+    // succeed during `PAUSE_SOFT` (1) (including `WITHDRAW_FLAG_UNWRAP_WSOL`), while
+    // `PAUSE_HARD_FREEZE` (2) halts all spends including full exits during a cryptographic crisis.
     let is_full_exit =
         output_mask == 0 && public_amount_out > 0 && asset_mode == ASSET_MODE_PUBLIC;
-    if cfg.paused {
+    if cfg.paused == PAUSE_HARD_FREEZE {
+        return Err(err(AudrenError::PoolPaused));
+    }
+    if cfg.paused == PAUSE_SOFT {
         ensure(is_full_exit, AudrenError::PoolPaused)?;
     }
 
@@ -2941,9 +3038,9 @@ fn ix_transact(
         ASSET_MODE_PRIVATE => 0usize,
         ASSET_MODE_PUBLIC => {
             if unwrap_wsol {
-                7usize
+                8usize
             } else {
-                6usize
+                7usize
             }
         }
         _ => return Err(err(AudrenError::InvalidInstruction)),
@@ -2998,29 +3095,46 @@ fn ix_transact(
         ASSET_MODE_PUBLIC => {
             // Public outflow mode requires `public_amount_out > 0`.
             ensure(public_amount_out > 0, AudrenError::InvalidInstruction)?;
+            let (mint_key, bal, mi) = {
+                let vault_auth = &outflow_tail[0];
+                let mint_acc = &outflow_tail[1];
+                let vault_ata = &outflow_tail[2];
+                let token_prog = &outflow_tail[3];
+                let exp_va = Address::create_program_address(
+                    &[VAULT_AUTH_SEED, &pool_le, &[cfg.vault_auth_bump]],
+                    program_id,
+                )
+                .map_err(|_| err(AudrenError::InvalidPda))?;
+                ensure(vault_auth.address() == &exp_va, AudrenError::InvalidPda)?;
+                let mi = load_mint_info(mint_acc, token_prog.address())?;
+                let bal = validate_canonical_ata(
+                    vault_ata,
+                    token_prog.address(),
+                    mint_acc.address(),
+                    vault_auth.address(),
+                )?;
+                ensure(bal >= total_outflow, AudrenError::InsufficientVaultBalance)?;
+                (*mint_acc.address(), bal, mi)
+            };
+            check_and_record_vault_guard(
+                program_id,
+                pool_id,
+                &mint_key,
+                &mut outflow_tail[6],
+                total_outflow,
+                now,
+            )?;
             let vault_auth = &outflow_tail[0];
             let mint_acc = &outflow_tail[1];
             let vault_ata = &outflow_tail[2];
             let token_prog = &outflow_tail[3];
             let recipient_acc = &outflow_tail[4];
             let relayer_fee_acc = &outflow_tail[5];
-            let exp_va = Address::create_program_address(
-                &[VAULT_AUTH_SEED, &pool_le, &[cfg.vault_auth_bump]],
-                program_id,
-            )
-            .map_err(|_| err(AudrenError::InvalidPda))?;
-            ensure(vault_auth.address() == &exp_va, AudrenError::InvalidPda)?;
-            let mi = load_mint_info(mint_acc, token_prog.address())?;
-            let bal = validate_canonical_ata(
-                vault_ata,
-                token_prog.address(),
-                mint_acc.address(),
-                vault_auth.address(),
-            )?;
-            ensure(bal >= total_outflow, AudrenError::InsufficientVaultBalance)?;
+            let vault_guard_acc = &outflow_tail[6];
             ensure(
                 recipient_acc.address() != vault_ata.address()
                     && recipient_acc.address() != vault_auth.address()
+                    && recipient_acc.address() != vault_guard_acc.address()
                     && recipient_acc.address() != nf0_acc.address()
                     && (!has_nf1 || recipient_acc.address() != nf1_acc.address())
                     && recipient_acc.address() != program_id
@@ -3032,7 +3146,7 @@ fn ix_transact(
                     mint_acc.address() == &WSOL_MINT && token_prog.address() == &SPL_TOKEN_ID,
                     AudrenError::InvalidTokenAccount,
                 )?;
-                let unwrap_acc = &outflow_tail[6];
+                let unwrap_acc = &outflow_tail[7];
                 let (exp_unwrap, bump) = unwrap_pda(program_id, pool_id, &nf0);
                 ensure(unwrap_acc.address() == &exp_unwrap, AudrenError::InvalidPda)?;
                 ensure(
@@ -3057,6 +3171,7 @@ fn ix_transact(
                             && relayer_fee_acc.address() != unwrap_acc.address()
                             && relayer_fee_acc.address() != vault_auth.address()
                             && relayer_fee_acc.address() != vault_ata.address()
+                            && relayer_fee_acc.address() != vault_guard_acc.address()
                             && relayer_fee_acc.address() != nf0_acc.address()
                             && (!has_nf1 || relayer_fee_acc.address() != nf1_acc.address())
                             && relayer_fee_acc.address() != program_id
@@ -3086,6 +3201,7 @@ fn ix_transact(
                     ensure(
                         relayer_fee_acc.address() != vault_ata.address()
                             && relayer_fee_acc.address() != vault_auth.address()
+                            && relayer_fee_acc.address() != vault_guard_acc.address()
                             && relayer_fee_acc.address() != nf0_acc.address()
                             && (!has_nf1 || relayer_fee_acc.address() != nf1_acc.address())
                             && relayer_fee_acc.address() != program_id
@@ -3229,7 +3345,7 @@ fn ix_transact(
         )?;
     }
 
-    if !cfg.paused {
+    if cfg.paused == PAUSE_OPEN {
         let num_nfs = if has_nf1 { 2u64 } else { 1u64 };
         collect_lane_rent_fee(payer, lane_rent_vault, &cfg, num_outputs as u64, num_nfs)?;
     }
@@ -3241,10 +3357,11 @@ fn ix_transact(
         let token_prog = &outflow_tail[3];
         let recipient_acc = &outflow_tail[4];
         let relayer_fee_acc = &outflow_tail[5];
+        let vault_guard_acc = &outflow_tail[6];
         let vab = [cfg.vault_auth_bump];
         let va_seeds = [Seed::from(VAULT_AUTH_SEED), Seed::from(&pool_le), Seed::from(&vab)];
         if unwrap_wsol {
-            let unwrap_acc = &outflow_tail[6];
+            let unwrap_acc = &outflow_tail[7];
             let unwrap_bump = unwrap_bump.ok_or_else(|| err(AudrenError::InvalidPda))?;
             unwrap_wsol_and_payout(
                 pool_id,
@@ -3278,6 +3395,7 @@ fn ix_transact(
                 if num_outputs > 0 { memo_acc.address() } else { pool_acc.address() },
                 nf_page_acc.address(),
                 vault_auth.address(),
+                vault_guard_acc.address(),
             ];
             invoke_token_transfer_checked(
                 program_id,
@@ -3447,7 +3565,7 @@ fn ix_exec_via_escrow(
     let change_memos = &data[payload_off + router_ix_len..];
 
     let cfg = load_and_verify_pool(program_id, pool_id, pool_acc)?;
-    ensure(!cfg.paused, AudrenError::PoolPaused)?;
+    ensure(cfg.paused == PAUSE_OPEN, AudrenError::PoolPaused)?;
     ensure(out_lane_id < cfg.active_lanes, AudrenError::InvalidLane)?;
     let needs_root_write = !(zero_output && change_mask == 0 && !refund_leftover);
     if needs_root_write {
@@ -3497,7 +3615,7 @@ fn ix_exec_via_escrow(
     let has_fee = relayer_fee_amount > 0;
     let has_in_fee = has_fee && !fee_on_output;
     let has_out_fee = has_fee && fee_on_output;
-    let in_cnt = 5 + usize::from(has_in_fee);
+    let in_cnt = 6 + usize::from(has_in_fee);
     let out_cnt = 5 + usize::from(has_out_fee);
     let has_next_sub = (rollover_flags & 1) != 0;
     let has_next_memo = (rollover_flags & 2) != 0;
@@ -3532,13 +3650,13 @@ fn ix_exec_via_escrow(
     // Economy mode: `nf1 == [0;32]` is ONLY provable when `is_dummy[1] == true && amount[1] == 0`.
     let has_nf1 = nf1 != [0u8; 32];
 
-    let mut forbidden_keys: [Address; 5] = [ZERO_ADDRESS; 5];
+    let mut forbidden_keys: [Address; 6] = [ZERO_ADDRESS; 6];
     let mut forbidden_len = 0usize;
     forbidden_keys[forbidden_len] = exp_va;
     forbidden_len += 1;
 
     // Validate input leg (canonical vault ATA + canonical escrow ATA OR 1-shot `audren_unwrap` PDA
-    // when `EXEC_FLAG_NATIVE_SOL_IN`) and derive `asset_in`
+    // when `EXEC_FLAG_NATIVE_SOL_IN` + mandatory `VaultGuard` PDA) and derive `asset_in`
     let mut relayer_fee_key = [0u8; 32];
     let (
         asset_in,
@@ -3549,20 +3667,35 @@ fn ix_exec_via_escrow(
         pre_escrow_in_lamports,
         unwrap_in_bump,
     ) = {
-        let va_in = &in_leg[0];
+        let (mi, v_bal, mint_in_addr) = {
+            let va_in = &in_leg[0];
+            let mint_in = &in_leg[1];
+            let vault_in_ata = &in_leg[2];
+            let token_prog_in = &in_leg[4];
+            ensure(va_in.address() == &exp_va, AudrenError::InvalidPda)?;
+            let mi = load_mint_info(mint_in, token_prog_in.address())?;
+            let v_bal = validate_canonical_ata(
+                vault_in_ata,
+                token_prog_in.address(),
+                mint_in.address(),
+                va_in.address(),
+            )?;
+            ensure(v_bal >= total_in_outflow, AudrenError::InsufficientVaultBalance)?;
+            (mi, v_bal, *mint_in.address())
+        };
+        check_and_record_vault_guard(
+            program_id,
+            pool_id,
+            &mint_in_addr,
+            &mut in_leg[5],
+            total_in_outflow,
+            now,
+        )?;
         let mint_in = &in_leg[1];
         let vault_in_ata = &in_leg[2];
         let escrow_in_slot = &in_leg[3];
         let token_prog_in = &in_leg[4];
-        ensure(va_in.address() == &exp_va, AudrenError::InvalidPda)?;
-        let mi = load_mint_info(mint_in, token_prog_in.address())?;
-        let v_bal = validate_canonical_ata(
-            vault_in_ata,
-            token_prog_in.address(),
-            mint_in.address(),
-            va_in.address(),
-        )?;
-        ensure(v_bal >= total_in_outflow, AudrenError::InsufficientVaultBalance)?;
+        let vault_guard_in_acc = &in_leg[5];
         let (e_bal, e_lamports, u_bump) = if native_sol_in {
             ensure(
                 mint_in.address() == &WSOL_MINT && token_prog_in.address() == &SPL_TOKEN_ID,
@@ -3590,11 +3723,14 @@ fn ix_exec_via_escrow(
         };
         forbidden_keys[forbidden_len] = *vault_in_ata.address();
         forbidden_len += 1;
+        forbidden_keys[forbidden_len] = *vault_guard_in_acc.address();
+        forbidden_len += 1;
         if has_in_fee {
-            let fee_ata = &in_leg[5];
+            let fee_ata = &in_leg[6];
             ensure(
                 fee_ata.address() != vault_in_ata.address()
                     && fee_ata.address() != escrow_in_slot.address()
+                    && fee_ata.address() != vault_guard_in_acc.address()
                     && fee_ata.address() != &exp_va
                     && fee_ata.address() != &exp_escrow
                     && fee_ata.address() != nf0_acc.address()
@@ -3674,6 +3810,7 @@ fn ix_exec_via_escrow(
                     && fee_ata.address() != in_leg[2].address()
                     && fee_ata.address() != escrow_out_slot.address()
                     && fee_ata.address() != in_leg[3].address()
+                    && fee_ata.address() != in_leg[5].address()
                     && fee_ata.address() != &exp_va
                     && fee_ata.address() != &exp_escrow
                     && fee_ata.address() != nf0_acc.address()
@@ -3852,6 +3989,9 @@ fn ix_exec_via_escrow(
     ];
     let vab = [cfg.vault_auth_bump];
     let va_seeds = [Seed::from(VAULT_AUTH_SEED), Seed::from(&pool_le), Seed::from(&vab)];
+    let escrow_in_key = *in_leg[3].address();
+    let in_guard_key = *in_leg[5].address();
+    let escrow_out_key = *out_leg[3].address();
     let blocked_hook = [
         payer.address(),
         pool_acc.address(),
@@ -3865,11 +4005,10 @@ fn ix_exec_via_escrow(
         if needs_root_write { memo_acc.address() } else { pool_acc.address() },
         nf_page_acc.address(),
         &exp_va,
-        if native_sol_in { in_leg[3].address() } else { nf0_acc.address() },
+        &in_guard_key,
+        if native_sol_in { &escrow_in_key } else { nf0_acc.address() },
     ];
 
-    let escrow_in_key = *in_leg[3].address();
-    let escrow_out_key = *out_leg[3].address();
     let escrow_sol_baseline = escrow_acc.lamports();
     let mut funded_in_delta: u64 = 0;
     WatchedEscrowBuf::with_buf(|watched_escrow_accs| -> ProgramResult {
@@ -3934,7 +4073,7 @@ fn ix_exec_via_escrow(
                 escrow_in_slot,
                 token_prog_in,
                 escrow_acc,
-                if has_in_fee { Some(&in_leg[5]) } else { None },
+                if has_in_fee { Some(&in_leg[6]) } else { None },
                 amount_in,
                 relayer_fee_amount,
                 &[Signer::from(&va_seeds)],
@@ -3962,7 +4101,7 @@ fn ix_exec_via_escrow(
                     token_prog_in,
                     vault_in_ata,
                     mint_in,
-                    &in_leg[5],
+                    &in_leg[6],
                     va_in,
                     relayer_fee_amount,
                     in_mint_info,
@@ -4173,6 +4312,14 @@ fn ix_exec_via_escrow(
                 )?;
                 vault_after.saturating_sub(vault_before)
             };
+
+            if net_refund > 0 {
+                credit_vault_guard_atomic_refund(
+                    program_id,
+                    &mut in_leg[5],
+                    net_refund.min(total_in_outflow),
+                )?;
+            }
 
             if refund_leftover {
                 refund_net_amount = net_refund;
@@ -4427,7 +4574,7 @@ fn ix_exec_via_escrow(
 }
 
 // =============================================================================
-// 7. SetPaused (authority-only emergency pause; full exits & OpenPage always remain open)
+// 7. SetPaused (authority pause/freeze/unpause, or escalation-only PoolGuardian)
 // =============================================================================
 
 #[inline(never)]
@@ -4436,30 +4583,240 @@ fn ix_set_paused(
     accounts: &mut [AccountView],
     data: &[u8],
 ) -> ProgramResult {
-    // pool_id(4) + paused(1: 0 or 1) = 5 B
+    // pool_id(4) + pause_level(1: 0=open, 1=soft, 2=hard_freeze) = 5 B
     ensure(data.len() == 5, AudrenError::InvalidInstruction)?;
-    let [authority, pool_acc, ..] = accounts else {
+    let [signer, pool_acc, rest @ ..] = accounts else {
         return Err(err(AudrenError::InvalidInstruction));
     };
-    ensure(authority.is_signer(), AudrenError::Unauthorized)?;
+    ensure(signer.is_signer(), AudrenError::Unauthorized)?;
     ensure(pool_acc.is_writable(), AudrenError::InvalidAccount)?;
     let pool_id = read_u32(data, 0);
-    let paused = data[4];
-    ensure(paused <= 1, AudrenError::InvalidInstruction)?;
+    let pause_level = data[4];
+    ensure(pause_level <= PAUSE_HARD_FREEZE, AudrenError::InvalidInstruction)?;
 
     let cfg = load_and_verify_pool(program_id, pool_id, pool_acc)?;
-    ensure(
-        cfg.authority != ZERO_ADDRESS && authority.address() == &cfg.authority,
-        AudrenError::Unauthorized,
-    )?;
+    // Once pool authority is permanently renounced, neither authority nor a forgotten
+    // guardian may alter pause state (only permissionless `TripSoundnessCanary` can freeze).
+    ensure(cfg.authority != ZERO_ADDRESS, AudrenError::Unauthorized)?;
+
+    if signer.address() != &cfg.authority {
+        let [guardian_acc, ..] = rest else {
+            return Err(err(AudrenError::Unauthorized));
+        };
+        check_owned_and_magic(guardian_acc, program_id, GUARDIAN_LEN, &GUARDIAN_MAGIC)?;
+        let gd = guardian_acc.try_borrow()?;
+        ensure(
+            gd[GD_OFF_VERSION] == PROTOCOL_VERSION && read_u32(&gd, GD_OFF_POOL_ID) == pool_id,
+            AudrenError::InvalidAccount,
+        )?;
+        let pool_le = pool_id.to_le_bytes();
+        let gb = gd[GD_OFF_BUMP];
+        let exp_gd = Address::create_program_address(&[GUARDIAN_SEED, &pool_le, &[gb]], program_id)
+            .map_err(|_| err(AudrenError::InvalidPda))?;
+        ensure(guardian_acc.address() == &exp_gd, AudrenError::InvalidPda)?;
+        let guardian = Address::new_from_array(read_32(&gd, GD_OFF_GUARDIAN));
+        ensure(
+            guardian != ZERO_ADDRESS
+                && signer.address() == &guardian
+                && read_u32(&gd, GD_OFF_AUTHORITY_EPOCH) == cfg.authority_epoch,
+            AudrenError::Unauthorized,
+        )?;
+        // Guardian is strictly escalation-only (0 -> 1, 0 -> 2, 1 -> 2); only pool authority can lower/unpause.
+        ensure(pause_level > cfg.paused, AudrenError::Unauthorized)?;
+    }
+
     let mut pd = pool_acc.try_borrow_mut()?;
-    pd[PL_OFF_PAUSED] = paused;
+    pd[PL_OFF_PAUSED] = pause_level;
     Ok(())
 }
 
 // =============================================================================
-// 8. UpdatePool (params, two-step authority transfer, and renounce when !paused)
+// 8. UpdatePool (params, 2-step authority, renounce when open, PoolGuardian, VaultGuard)
 // =============================================================================
+
+#[inline(never)]
+fn ix_update_pool_set_guardian(
+    program_id: &Address,
+    pool_id: u32,
+    cfg: &PoolConfig,
+    accounts: &mut [AccountView],
+    data: &[u8],
+) -> ProgramResult {
+    // pool_id(4) + action(1) + guardian(32) = 37 B
+    ensure(data.len() == 37, AudrenError::InvalidInstruction)?;
+    let [authority, _pool_acc, guardian_acc, sys_prog, ..] = accounts else {
+        return Err(err(AudrenError::InvalidInstruction));
+    };
+    ensure(
+        cfg.authority != ZERO_ADDRESS && authority.address() == &cfg.authority,
+        AudrenError::Unauthorized,
+    )?;
+    ensure(
+        authority.is_writable()
+            && guardian_acc.is_writable()
+            && sys_prog.address() == &SYSTEM_PROGRAM_ID,
+        AudrenError::InvalidAccount,
+    )?;
+
+    let (exp_gd, gd_bump) = guardian_pda(program_id, pool_id);
+    ensure(guardian_acc.address() == &exp_gd, AudrenError::InvalidPda)?;
+    let pool_le = pool_id.to_le_bytes();
+
+    if guardian_acc.owned_by(&SYSTEM_PROGRAM_ID) && guardian_acc.is_data_empty() {
+        let gb = [gd_bump];
+        create_pda_safe(
+            authority,
+            guardian_acc,
+            sys_prog,
+            GUARDIAN_LEN,
+            program_id,
+            &[Seed::from(GUARDIAN_SEED), Seed::from(&pool_le), Seed::from(&gb)],
+        )?;
+        let mut gd = guardian_acc.try_borrow_mut()?;
+        gd[GD_OFF_MAGIC..GD_OFF_MAGIC + 8].copy_from_slice(&GUARDIAN_MAGIC);
+        gd[GD_OFF_VERSION] = PROTOCOL_VERSION;
+        gd[GD_OFF_BUMP] = gd_bump;
+        gd[GD_OFF_POOL_ID..GD_OFF_POOL_ID + 4].copy_from_slice(&pool_le);
+        gd[GD_OFF_GUARDIAN..GD_OFF_GUARDIAN + 32].copy_from_slice(&data[5..37]);
+        gd[GD_OFF_AUTHORITY_EPOCH..GD_OFF_AUTHORITY_EPOCH + 4]
+            .copy_from_slice(&cfg.authority_epoch.to_le_bytes());
+        Ok(())
+    } else {
+        check_owned_and_magic(guardian_acc, program_id, GUARDIAN_LEN, &GUARDIAN_MAGIC)?;
+        let mut gd = guardian_acc.try_borrow_mut()?;
+        ensure(
+            gd[GD_OFF_VERSION] == PROTOCOL_VERSION && read_u32(&gd, GD_OFF_POOL_ID) == pool_id,
+            AudrenError::InvalidAccount,
+        )?;
+        gd[GD_OFF_GUARDIAN..GD_OFF_GUARDIAN + 32].copy_from_slice(&data[5..37]);
+        gd[GD_OFF_AUTHORITY_EPOCH..GD_OFF_AUTHORITY_EPOCH + 4]
+            .copy_from_slice(&cfg.authority_epoch.to_le_bytes());
+        Ok(())
+    }
+}
+
+#[inline(never)]
+fn ix_update_pool_set_vault_guard(
+    program_id: &Address,
+    pool_id: u32,
+    cfg: &PoolConfig,
+    accounts: &mut [AccountView],
+    data: &[u8],
+) -> ProgramResult {
+    // pool_id(4) + action(1) + enabled(1) + max_outflow(8) + window_slots(8)
+    // + max_single_tx(8) + reset_used(1) = 31 B
+    ensure(data.len() == 31, AudrenError::InvalidInstruction)?;
+    let [authority, _pool_acc, guard_acc, mint_acc, sys_prog, ..] = accounts else {
+        return Err(err(AudrenError::InvalidInstruction));
+    };
+    ensure(
+        cfg.authority != ZERO_ADDRESS && authority.address() == &cfg.authority,
+        AudrenError::Unauthorized,
+    )?;
+    ensure(
+        authority.is_writable()
+            && guard_acc.is_writable()
+            && sys_prog.address() == &SYSTEM_PROGRAM_ID,
+        AudrenError::InvalidAccount,
+    )?;
+    let mint_owner = if mint_acc.owned_by(&SPL_TOKEN_ID) {
+        &SPL_TOKEN_ID
+    } else if mint_acc.owned_by(&TOKEN_2022_ID) {
+        &TOKEN_2022_ID
+    } else {
+        return Err(err(AudrenError::InvalidTokenAccount));
+    };
+    let _ = load_mint_info(mint_acc, mint_owner)?;
+
+    let enabled = data[5];
+    let max_outflow = read_u64(data, 6);
+    let window_slots = read_u64(data, 14);
+    let max_single_tx = read_u64(data, 22);
+    let reset_used = data[30];
+    ensure(enabled <= 1 && reset_used <= 1, AudrenError::InvalidInstruction)?;
+    if enabled == 1 {
+        ensure(
+            max_outflow > 0
+                && window_slots > 0
+                && window_slots <= MAX_VAULT_GUARD_WINDOW_SLOTS
+                && (max_single_tx == 0 || max_single_tx <= max_outflow),
+            AudrenError::InvalidInstruction,
+        )?;
+    }
+
+    let (exp_guard, vg_bump) = vault_guard_pda(program_id, pool_id, mint_acc.address());
+    ensure(guard_acc.address() == &exp_guard, AudrenError::InvalidPda)?;
+    let pool_le = pool_id.to_le_bytes();
+    let now = Clock::get()?.slot;
+
+    let newly_created = if guard_acc.owned_by(&SYSTEM_PROGRAM_ID) && guard_acc.is_data_empty() {
+        let vb = [vg_bump];
+        create_pda_safe(
+            authority,
+            guard_acc,
+            sys_prog,
+            VAULT_GUARD_LEN,
+            program_id,
+            &[
+                Seed::from(VAULT_GUARD_SEED),
+                Seed::from(&pool_le),
+                Seed::from(mint_acc.address().as_ref()),
+                Seed::from(&vb),
+            ],
+        )?;
+        true
+    } else {
+        check_owned_and_magic(guard_acc, program_id, VAULT_GUARD_LEN, &VAULT_GUARD_MAGIC)?;
+        let gd = guard_acc.try_borrow()?;
+        ensure(
+            gd[VG_OFF_VERSION] == PROTOCOL_VERSION
+                && read_u32(&gd, VG_OFF_POOL_ID) == pool_id
+                && read_32(&gd, VG_OFF_MINT) == *mint_acc.address().as_ref(),
+            AudrenError::InvalidAccount,
+        )?;
+        false
+    };
+
+    let mut gd = guard_acc.try_borrow_mut()?;
+    let old_vg = if newly_created {
+        gd[VG_OFF_MAGIC..VG_OFF_MAGIC + 8].copy_from_slice(&VAULT_GUARD_MAGIC);
+        gd[VG_OFF_VERSION] = PROTOCOL_VERSION;
+        gd[VG_OFF_BUMP] = vg_bump;
+        gd[VG_OFF_POOL_ID..VG_OFF_POOL_ID + 4].copy_from_slice(&pool_le);
+        gd[VG_OFF_MINT..VG_OFF_MINT + 32].copy_from_slice(mint_acc.address().as_ref());
+        None
+    } else {
+        Some(VaultGuard::decode(&gd).ok_or_else(|| err(AudrenError::InvalidAccount))?)
+    };
+
+    // Materialize accrued decay under the previous `(max_outflow, window_slots)` BEFORE writing
+    // new parameters and ALWAYS advance `last_slot = now` so tightening `max_outflow`/`window_slots`
+    // cannot leak immediate recovery from a stale `last_slot`, and widening cannot erase prior decay.
+    // Note: disabling a `VaultGuard` (`enabled = 0, reset_used = 0`) intentionally freezes
+    // `used_outflow` (fail-closed) across the disabled period until `reset_used = 1` is explicitly
+    // passed on disable or re-enable, so an accidental toggle cannot silently wipe recorded debt.
+    let next_used = if newly_created || reset_used == 1 {
+        0u64
+    } else if let Some(prev) = old_vg {
+        let settled = prev.decayed_used(now);
+        if enabled == 1 {
+            settled.min(max_outflow)
+        } else {
+            settled
+        }
+    } else {
+        0u64
+    };
+
+    gd[VG_OFF_ENABLED] = enabled;
+    gd[VG_OFF_MAX_OUTFLOW..VG_OFF_MAX_OUTFLOW + 8].copy_from_slice(&max_outflow.to_le_bytes());
+    gd[VG_OFF_WINDOW_SLOTS..VG_OFF_WINDOW_SLOTS + 8].copy_from_slice(&window_slots.to_le_bytes());
+    gd[VG_OFF_MAX_SINGLE_TX..VG_OFF_MAX_SINGLE_TX + 8]
+        .copy_from_slice(&max_single_tx.to_le_bytes());
+    gd[VG_OFF_USED_OUTFLOW..VG_OFF_USED_OUTFLOW + 8].copy_from_slice(&next_used.to_le_bytes());
+    gd[VG_OFF_LAST_SLOT..VG_OFF_LAST_SLOT + 8].copy_from_slice(&now.to_le_bytes());
+    Ok(())
+}
 
 #[inline(never)]
 fn ix_update_pool(
@@ -4473,7 +4830,6 @@ fn ix_update_pool(
         return Err(err(AudrenError::InvalidInstruction));
     };
     ensure(signer.is_signer(), AudrenError::Unauthorized)?;
-    ensure(pool_acc.is_writable(), AudrenError::InvalidAccount)?;
 
     let pool_id = read_u32(data, 0);
     let action = data[4];
@@ -4483,6 +4839,7 @@ fn ix_update_pool(
         UPDATE_POOL_PARAMS => {
             // pool_id(4) + action(1) + note_rent_fee(8) + nf_rent_fee(8) = 21 B
             ensure(data.len() == 21, AudrenError::InvalidInstruction)?;
+            ensure(pool_acc.is_writable(), AudrenError::InvalidAccount)?;
             ensure(
                 cfg.authority != ZERO_ADDRESS && signer.address() == &cfg.authority,
                 AudrenError::Unauthorized,
@@ -4499,6 +4856,7 @@ fn ix_update_pool(
         UPDATE_POOL_PROPOSE_AUTHORITY => {
             // pool_id(4) + action(1) + pending_authority(32) = 37 B
             ensure(data.len() == 37, AudrenError::InvalidInstruction)?;
+            ensure(pool_acc.is_writable(), AudrenError::InvalidAccount)?;
             ensure(
                 cfg.authority != ZERO_ADDRESS && signer.address() == &cfg.authority,
                 AudrenError::Unauthorized,
@@ -4511,33 +4869,87 @@ fn ix_update_pool(
         UPDATE_POOL_ACCEPT_AUTHORITY => {
             // pool_id(4) + action(1) = 5 B
             ensure(data.len() == 5, AudrenError::InvalidInstruction)?;
+            ensure(pool_acc.is_writable(), AudrenError::InvalidAccount)?;
             ensure(
                 cfg.authority != ZERO_ADDRESS
                     && cfg.pending_authority != ZERO_ADDRESS
                     && signer.address() == &cfg.pending_authority,
                 AudrenError::Unauthorized,
             )?;
+            let next_epoch = cfg
+                .authority_epoch
+                .checked_add(1)
+                .ok_or_else(|| err(AudrenError::Overflow))?;
             let mut pd = pool_acc.try_borrow_mut()?;
             pd[PL_OFF_AUTHORITY..PL_OFF_AUTHORITY + 32]
                 .copy_from_slice(cfg.pending_authority.as_ref());
             pd[PL_OFF_PENDING_AUTHORITY..PL_OFF_PENDING_AUTHORITY + 32].fill(0);
+            pd[PL_OFF_AUTHORITY_EPOCH..PL_OFF_AUTHORITY_EPOCH + 4]
+                .copy_from_slice(&next_epoch.to_le_bytes());
             Ok(())
         }
         UPDATE_POOL_RENOUNCE_AUTHORITY => {
             // pool_id(4) + action(1) = 5 B
             ensure(data.len() == 5, AudrenError::InvalidInstruction)?;
+            ensure(pool_acc.is_writable(), AudrenError::InvalidAccount)?;
             ensure(
                 cfg.authority != ZERO_ADDRESS && signer.address() == &cfg.authority,
                 AudrenError::Unauthorized,
             )?;
-            ensure(!cfg.paused, AudrenError::PoolPaused)?;
+            ensure(cfg.paused == PAUSE_OPEN, AudrenError::PoolPaused)?;
             let mut pd = pool_acc.try_borrow_mut()?;
             pd[PL_OFF_AUTHORITY..PL_OFF_AUTHORITY + 32].fill(0);
             pd[PL_OFF_PENDING_AUTHORITY..PL_OFF_PENDING_AUTHORITY + 32].fill(0);
             Ok(())
         }
+        UPDATE_POOL_SET_GUARDIAN => {
+            ix_update_pool_set_guardian(program_id, pool_id, &cfg, accounts, data)
+        }
+        UPDATE_POOL_SET_VAULT_GUARD => {
+            ix_update_pool_set_vault_guard(program_id, pool_id, &cfg, accounts, data)
+        }
         _ => Err(err(AudrenError::InvalidInstruction)),
     }
+}
+
+// =============================================================================
+// 9. TripSoundnessCanary (permissionless cryptographic BN254 hard-freeze circuit breaker)
+// =============================================================================
+
+#[inline(never)]
+fn ix_trip_soundness_canary(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    data: &[u8],
+) -> ProgramResult {
+    // pool_id(4) + vk_id(1) + proof_192(192) = 197 B
+    ensure(data.len() == 5 + GROTH16_PROOF_LEN, AudrenError::InvalidInstruction)?;
+    let [pool_acc, ..] = accounts else {
+        return Err(err(AudrenError::InvalidInstruction));
+    };
+    ensure(pool_acc.is_writable(), AudrenError::InvalidAccount)?;
+
+    let pool_id = read_u32(data, 0);
+    let vk_id = data[4];
+    let proof_192: &[u8; GROTH16_PROOF_LEN] = data[5..5 + GROTH16_PROOF_LEN]
+        .try_into()
+        .map_err(|_| err(AudrenError::InvalidInstruction))?;
+
+    let cfg = load_and_verify_pool(program_id, pool_id, pool_acc)?;
+    ensure(cfg.paused < PAUSE_HARD_FREEZE, AudrenError::PoolPaused)?;
+
+    let pool_le = pool_id.to_le_bytes();
+    let canary_pub = mask_to_fr_be(&sha256_v(&[
+        SOUNDNESS_CANARY_DOMAIN,
+        program_id.as_ref(),
+        &pool_le,
+        &[vk_id],
+    ]));
+    verify_joinsplit_proof_192(vk_id, proof_192, canary_pub)?;
+
+    let mut pd = pool_acc.try_borrow_mut()?;
+    pd[PL_OFF_PAUSED] = PAUSE_HARD_FREEZE;
+    Ok(())
 }
 
 #[cfg(test)]

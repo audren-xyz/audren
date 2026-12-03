@@ -10,7 +10,7 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { NUM_LANES } from './constants.js';
 import { MAX_LEAVES_PER_LANE } from './layout.js';
 import { base58Encode, formatAudrenAddress, parseAudrenAddress, toPubkeyBytes } from './pda.js';
-import { decodePaymentIdUtf8, encodePaymentId, formatPaymentId, isZeroPaymentId } from './crypto.js';
+import { decodePaymentIdUtf8, encodePaymentId, formatPaymentId, isZeroPaymentId, validateNk } from './crypto.js';
 import {
   bytes32ToFrMasked,
   computeNoteCommitment,
@@ -385,6 +385,7 @@ export function exportFullViewingKey(keys: AudrenKeys): FullViewingKey {
   ) {
     throw new RangeError('keys must provide 32-byte Uint8Array spendPkBytes, nkBytes, viewSk, and viewPk');
   }
+  validateNk(keys.nkBytes);
   const address = formatAudrenAddress(keys.spendPkBytes, keys.viewPk);
   return attachSecretRedaction(
     {
@@ -448,6 +449,7 @@ export function fvkRealNullifier(
   if (!fvk || typeof fvk !== 'object') {
     throw new RangeError('fvk must be an object');
   }
+  validateNk(fvk.nk);
   return frToBeBytes(computeRealNullifier(frFromBeBytesStrict(fvk.nk), noteCm, globalLeafIndex));
 }
 

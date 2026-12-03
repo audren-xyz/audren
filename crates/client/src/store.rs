@@ -8,6 +8,7 @@
 //!   until a newer `GlobalRootHistory` stable snapshot crosses it)
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use zeroize::Zeroize;
 
 use ark_bn254::Fr;
 use audren_circuits::{
@@ -157,14 +158,15 @@ fn deserialize_opt_frozen_sibs_flex<'de, D: Deserializer<'de>>(
 
 use crate::{
     keys::{
-        try_decrypt_and_verify_memo_entry, DecryptedMemo, FullViewingKey,
+        derive_self_memo_key, try_decrypt_and_verify_memo_entry_with_key, DecryptedMemo,
+        FullViewingKey,
         SelectiveDisclosureProof,
     },
     ClientError,
 };
 
 /// An owned shielded note tracked by `CompactWalletStore`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnedNote {
     #[serde(alias = "poolId")]
     pub pool_id: u32,
@@ -207,6 +209,35 @@ pub struct OwnedNote {
     pub frozen_intra_siblings: Option<[[[u8; 32]; 3]; SUBTREE_LEVELS_4ARY]>,
     #[serde(default, alias = "frozenIntraPositions")]
     pub frozen_intra_positions: Option<[u8; SUBTREE_LEVELS_4ARY]>,
+}
+
+impl Drop for OwnedNote {
+    fn drop(&mut self) {
+        self.tweak.zeroize();
+        self.blinding.zeroize();
+    }
+}
+
+impl std::fmt::Debug for OwnedNote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnedNote")
+            .field("pool_id", &self.pool_id)
+            .field("lane_id", &self.lane_id)
+            .field("leaf_index", &self.leaf_index)
+            .field("global_leaf_index", &self.global_leaf_index)
+            .field("mint", &self.mint)
+            .field("amount", &self.amount)
+            .field("tweak", &"<redacted>")
+            .field("blinding", &"<redacted>")
+            .field("stealth_owner", &self.stealth_owner)
+            .field("commitment", &self.commitment)
+            .field("nullifier", &self.nullifier)
+            .field("payment_id", &self.payment_id)
+            .field("is_dynamic", &self.is_dynamic)
+            .field("spent", &self.spent)
+            .field("has_frozen_siblings", &self.frozen_intra_siblings.is_some())
+            .finish()
+    }
 }
 
 impl OwnedNote {
@@ -1141,62 +1172,72 @@ impl CompactWalletStore {
         // Pre-validate ALL NullifierPages (headers, counts, contiguity) BEFORE any mutation
         let validated_nf_pages = self.validate_nullifier_pages(lane_id, nf_pages, None)?;
 
-        // Pre-validate FVK field elements when memos will be scanned
-        if !memo_map.is_empty() {
-            fvk.spend_pk_fr()?;
-            fvk.nk_fr()?;
-        }
+        // Pre-validate FVK field elements unconditionally (even when `memo_pages` is empty)
+        // before any state mutation so malformed/all-zero `fvk.nk` or non-canonical `fvk.spend_pk`
+        // fails CLOSED instead of mutating lane/note state, and derive `self_memo_key` ONCE.
+        fvk.spend_pk_fr()?;
+        fvk.nk_fr()?;
+        let self_memo_key = if !memo_map.is_empty() {
+            Some(derive_self_memo_key(&fvk.nk)?)
+        } else {
+            None
+        };
 
         // 2. Scan MemoPages sequentially from `next_memo_leaf`, verifying every hit vs SubtreePage leaf
         let mut discovered = 0usize;
-        loop {
-            let leaf_idx = self.lanes[l].next_memo_leaf;
-            if leaf_idx >= MAX_LEAVES_PER_LANE {
-                break;
-            }
-            let m_seq = leaf_idx / MEMO_NOTES_PER_PAGE as u64;
-            let m_slot = (leaf_idx % MEMO_NOTES_PER_PAGE as u64) as usize;
-            let Some(&m_raw) = memo_map.get(&m_seq) else {
-                break;
-            };
-            let m_count = read_u16(m_raw, MM_OFF_COUNT) as usize;
-            if m_slot >= m_count {
-                break;
-            }
-
-            let s_seq = leaf_idx / SUBTREE_LEAVES as u64;
-            let s_slot = (leaf_idx % SUBTREE_LEAVES as u64) as usize;
-            let supplied = page_leaves_map.get(&s_seq).map(|(v, _)| v.as_slice());
-            let best_leaves = if s_seq == self.lanes[l].frontier_sub_seq {
-                let held = self.lanes[l].frontier_leaves.as_slice();
-                match supplied {
-                    Some(leaves) if leaves.len() > held.len() => Some(leaves),
-                    _ => Some(held),
+        if let Some(ref smk) = self_memo_key {
+            loop {
+                let leaf_idx = self.lanes[l].next_memo_leaf;
+                if leaf_idx >= MAX_LEAVES_PER_LANE {
+                    break;
                 }
-            } else {
-                supplied
-            };
-            let cm_be = match best_leaves {
-                Some(leaves) if s_slot < leaves.len() => leaves[s_slot],
-                _ => break,
-            };
-
-            let vt = [
-                m_raw[MM_OFF_VIEW_TAGS + m_slot * 2],
-                m_raw[MM_OFF_VIEW_TAGS + m_slot * 2 + 1],
-            ];
-            let epk = read_32(m_raw, MM_OFF_EPHEMERAL_PKS + m_slot * 32);
-            let ct_off = MM_OFF_CIPHERTEXTS + m_slot * MEMO_CT_LEN;
-            let ct72: [u8; MEMO_CT_LEN] = m_raw[ct_off..ct_off + MEMO_CT_LEN].try_into().unwrap();
-
-            if let Some(dec) = try_decrypt_and_verify_memo_entry(fvk, vt, &epk, &ct72, &cm_be) {
-                if self.record_verified_memo(fvk, lane_id, leaf_idx, &dec, cm_be)? {
-                    discovered += 1;
+                let m_seq = leaf_idx / MEMO_NOTES_PER_PAGE as u64;
+                let m_slot = (leaf_idx % MEMO_NOTES_PER_PAGE as u64) as usize;
+                let Some(&m_raw) = memo_map.get(&m_seq) else {
+                    break;
+                };
+                let m_count = read_u16(m_raw, MM_OFF_COUNT) as usize;
+                if m_slot >= m_count {
+                    break;
                 }
+
+                let s_seq = leaf_idx / SUBTREE_LEAVES as u64;
+                let s_slot = (leaf_idx % SUBTREE_LEAVES as u64) as usize;
+                let supplied = page_leaves_map.get(&s_seq).map(|(v, _)| v.as_slice());
+                let best_leaves = if s_seq == self.lanes[l].frontier_sub_seq {
+                    let held = self.lanes[l].frontier_leaves.as_slice();
+                    match supplied {
+                        Some(leaves) if leaves.len() > held.len() => Some(leaves),
+                        _ => Some(held),
+                    }
+                } else {
+                    supplied
+                };
+                let cm_be = match best_leaves {
+                    Some(leaves) if s_slot < leaves.len() => leaves[s_slot],
+                    _ => break,
+                };
+
+                let vt = [
+                    m_raw[MM_OFF_VIEW_TAGS + m_slot * 2],
+                    m_raw[MM_OFF_VIEW_TAGS + m_slot * 2 + 1],
+                ];
+                let epk = read_32(m_raw, MM_OFF_EPHEMERAL_PKS + m_slot * 32);
+                let ct_off = MM_OFF_CIPHERTEXTS + m_slot * MEMO_CT_LEN;
+                let ct72: [u8; MEMO_CT_LEN] =
+                    m_raw[ct_off..ct_off + MEMO_CT_LEN].try_into().unwrap();
+
+                if let Some(dec) =
+                    try_decrypt_and_verify_memo_entry_with_key(fvk, smk, vt, &epk, &ct72, &cm_be)
+                {
+                    if self.record_verified_memo(fvk, lane_id, leaf_idx, &dec, cm_be)? {
+                        discovered += 1;
+                    }
+                }
+                self.lanes[l].next_memo_leaf = leaf_idx
+                    .checked_add(1)
+                    .ok_or(ClientError::InvalidEncoding("next_memo_leaf overflow"))?;
             }
-            self.lanes[l].next_memo_leaf = leaf_idx
-                .checked_add(1)
-                .ok_or(ClientError::InvalidEncoding("next_memo_leaf overflow"))?;
         }
 
         // 3. Advance finalized subroots & freeze intra-subtree siblings for owned notes in sealed pages.
@@ -3065,6 +3106,22 @@ mod tests {
         assert!(atomic_store.notes.is_empty());
         assert!(atomic_store.lanes[0].finalized_subroots.is_empty());
         assert_eq!(atomic_store.lanes[0].next_nf_index, 0);
+
+        // Round-3 Audit regression: zero or non-canonical fvk.nk MUST fail closed even when
+        // memo_pages is empty AND inside record_verified_memo / FullViewingKey::nk_fr().
+        let mut bad_zero_nk_fvk = fvk.clone();
+        bad_zero_nk_fvk.nk = [0u8; 32];
+        assert!(bad_zero_nk_fvk.nk_fr().is_err());
+        assert!(atomic_store
+            .ingest_lane_pages(&bad_zero_nk_fvk, 0, &[(0, &sealed0)], &[], &[])
+            .is_err());
+        assert!(atomic_store.lanes[0].finalized_subroots.is_empty());
+        let mut bad_pk_fvk = fvk.clone();
+        bad_pk_fvk.spend_pk = audren_core::BN254_FR_MODULUS_BE;
+        assert!(atomic_store
+            .ingest_lane_pages(&bad_pk_fvk, 0, &[(0, &sealed0)], &[], &[])
+            .is_err());
+        assert!(atomic_store.lanes[0].finalized_subroots.is_empty());
 
         // 5. Duplicate root_page_seq in ingest_subroot_pages: consistent shorter prefix keeps
         //    fuller copy, while conflicting duplicate entry MUST be rejected atomically!

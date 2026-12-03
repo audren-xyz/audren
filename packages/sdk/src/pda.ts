@@ -1,6 +1,6 @@
 /**
  * Solana Base58 codec, BIP-350 Bech32m `aud1...` stealth address codec (HRP `"aud"`,
- * version `0x01`, 65-byte payload, 114 chars), and canonical 12 Audren v1 PDA derivations
+ * version `0x01`, 65-byte payload, 114 chars), and canonical 14 Audren v1 PDA derivations
  * (`audren_*`) matching `crates/client/src/pda.rs` byte-for-byte.
  */
 
@@ -11,6 +11,7 @@ import {
   AUDREN_PROGRAM_ID,
   CLASSIC_TOKEN_PROGRAM_ID,
   ESCROW_SEED,
+  GUARDIAN_SEED,
   LANE_RENT_SEED,
   LANE_SEED,
   MEMO_SEED,
@@ -24,6 +25,7 @@ import {
   SUBTREE_SEED,
   UNWRAP_SEED,
   VAULT_AUTH_SEED,
+  VAULT_GUARD_SEED,
 } from './constants.js';
 import { isCanonicalFr } from './poseidon.js';
 
@@ -713,6 +715,39 @@ export async function deriveUnwrapPda(
   programId: string | Uint8Array = AUDREN_PROGRAM_ID,
 ): Promise<DerivedPda> {
   return deriveUnwrapPdaSync(poolId, nf0, programId);
+}
+
+export function deriveGuardianPdaSync(
+  poolId = 0,
+  programId: string | Uint8Array = AUDREN_PROGRAM_ID,
+): DerivedPda {
+  return findProgramAddressSync([utf8Encoder.encode(GUARDIAN_SEED), u32le(poolId)], programId);
+}
+
+export async function deriveGuardianPda(
+  poolId = 0,
+  programId: string | Uint8Array = AUDREN_PROGRAM_ID,
+): Promise<DerivedPda> {
+  return deriveGuardianPdaSync(poolId, programId);
+}
+
+export function deriveVaultGuardPdaSync(
+  poolId: number,
+  mint: string | Uint8Array,
+  programId: string | Uint8Array = AUDREN_PROGRAM_ID,
+): DerivedPda {
+  return findProgramAddressSync(
+    [utf8Encoder.encode(VAULT_GUARD_SEED), u32le(poolId), toPubkeyBytes(mint)],
+    programId,
+  );
+}
+
+export async function deriveVaultGuardPda(
+  poolId: number,
+  mint: string | Uint8Array,
+  programId: string | Uint8Array = AUDREN_PROGRAM_ID,
+): Promise<DerivedPda> {
+  return deriveVaultGuardPdaSync(poolId, mint, programId);
 }
 
 export function deriveAssociatedTokenAddressSync(

@@ -83,6 +83,11 @@ class ConformanceTest {
         assertEquals(p.getJSONObject("nullifier").getString("address"), deriveNullifierPda(pid, poolId, nf).address)
         assertEquals(p.getJSONObject("escrow").getString("address"), deriveEscrowPda(pid, poolId, shardId).address)
         assertEquals(p.getJSONObject("unwrap").getString("address"), deriveUnwrapPda(pid, poolId, nf).address)
+        assertEquals(p.getJSONObject("guardian").getString("address"), deriveGuardianPda(pid, poolId).address)
+        assertEquals(
+            p.getJSONObject("vault_guard_wsol").getString("address"),
+            deriveVaultGuardPda(pid, poolId, "So11111111111111111111111111111111111111112").address
+        )
 
         // 3. Versioned 106 B Memo Crypto + FVK Verify + Low-Order X25519 + Selective Disclosure
         val paymentId = hexToBytes(memoVec.getString("payment_id_hex"))
@@ -107,9 +112,80 @@ class ConformanceTest {
         assertFalse(checkMemoViewTag(fvk, ByteArray(2), hexToBytes(lowVec.getString("order_8_epk_hex"))))
 
         val bobVpk = hexToBytes(v.getJSONObject("bob").getString("view_pk_hex"))
-        val dynM = prepareDynamicSwapMemo(bobVpk, hexToBytes(memoVec.getString("dyn_eph_secret_hex")))
+        val dynM = prepareDynamicNoteMemo(bobVpk, hexToBytes(memoVec.getString("dyn_eph_secret_hex")))
         assertEquals(memoVec.getString("dyn_head_34_hex"), bytesToHex(dynM.dynHead34))
         assertEquals(memoVec.getString("dyn_mask_72_hex"), bytesToHex(dynM.dynMask72))
+
+        // Track 2: PQ symmetric self-memos & nk-rooted decoy key
+        val smVec = v.getJSONObject("self_memo")
+        assertEquals(smVec.getString("self_memo_key_hex"), bytesToHex(deriveSelfMemoKey(alice.nk)))
+        assertEquals(smVec.getString("decoy_key_hex"), bytesToHex(deriveDecoyKey(alice.nk)))
+        val selfEnc = encryptSelfNoteMemo(
+            alice.spendPk,
+            alice.nk,
+            hexToBytes(smVec.getString("ephemeral_seed_hex")),
+            smVec.getLong("amount").toULong(),
+            hexToBytes(smVec.getString("mint_hex")),
+            hexToBytes(smVec.getString("payment_id_hex"))
+        )
+        assertEquals(smVec.getString("memo_106_hex"), bytesToHex(selfEnc.memo106))
+        assertEquals(smVec.getString("commitment_hex"), bytesToHex(selfEnc.commitment))
+        val selfDec = decryptAndVerifyMemoEntry(fvk, selfEnc.memo106, selfEnc.commitment)
+        assertNotNull(selfDec)
+        assertEquals(smVec.getLong("amount").toULong(), selfDec.amount)
+        val selfDyn = prepareDynamicSelfNoteMemo(
+            alice.nk,
+            hexToBytes(smVec.getString("dyn_ephemeral_seed_hex"))
+        )
+        assertEquals(smVec.getString("dyn_head_34_hex"), bytesToHex(selfDyn.dynHead34))
+        assertEquals(smVec.getString("dyn_mask_72_hex"), bytesToHex(selfDyn.dynMask72))
+        val selfDynDec = decryptAndVerifyMemoEntry(
+            fvk,
+            hexToBytes(smVec.getString("dyn_stamped_memo_106_hex")),
+            hexToBytes(smVec.getString("dyn_commitment_hex"))
+        )
+        assertNotNull(selfDynDec)
+        assertTrue(selfDynDec.isDynamic)
+        assertEquals(smVec.getLong("dyn_amount").toULong(), selfDynDec.amount)
+
+        // Round-3 Audit regression: non-canonical bit-255 epk rejection + fail-closed invalid FVK
+        val badEpkSelfMemo = hexToBytes(smVec.getString("memo_106_hex")).copyOf()
+        badEpkSelfMemo[33] = (badEpkSelfMemo[33].toInt() or 0x80).toByte()
+        assertEquals(
+            null,
+            decryptAndVerifyMemoEntry(
+                fvk,
+                badEpkSelfMemo,
+                hexToBytes(smVec.getString("commitment_hex"))
+            )
+        )
+        assertFalse(
+            checkMemoViewTag(
+                fvk,
+                badEpkSelfMemo.copyOfRange(0, 2),
+                badEpkSelfMemo.copyOfRange(2, 34)
+            )
+        )
+        val zeroNkFvk = FfiFullViewingKey(fvk.spendPk, ByteArray(32), fvk.viewSk, fvk.viewPk)
+        assertFailsWith<AudrenFfiException> {
+            checkMemoViewTag(
+                zeroNkFvk,
+                selfEnc.memo106.copyOfRange(0, 2),
+                selfEnc.memo106.copyOfRange(2, 34)
+            )
+        }
+        assertFailsWith<AudrenFfiException> {
+            decryptAndVerifyMemoEntry(zeroNkFvk, selfEnc.memo106, selfEnc.commitment)
+        }
+        val badPkFvk = FfiFullViewingKey(
+            hexToBytes("30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001"),
+            fvk.nk,
+            fvk.viewSk,
+            fvk.viewPk
+        )
+        assertFailsWith<AudrenFfiException> {
+            decryptAndVerifyMemoEntry(badPkFvk, selfEnc.memo106, selfEnc.commitment)
+        }
 
         val sdVec = v.getJSONObject("selective_disclosure")
         val sd = FfiSelectiveDisclosureProof(
@@ -150,8 +226,103 @@ class ConformanceTest {
         val psVec = v.getJSONObject("pool_state")
         val ps = decodePoolStateAccount(hexToBytes(psVec.getString("raw_hex")))
         assertEquals(psVec.getInt("active_lanes").toUByte(), ps.activeLanes)
+        assertEquals(psVec.getInt("paused").toUByte(), ps.paused)
         assertEquals(psVec.getLong("root_epoch_interval").toULong(), ps.rootEpochInterval)
         assertEquals(psVec.getString("pending_authority_b58"), ps.pendingAuthorityB58)
+        assertEquals(psVec.getLong("authority_epoch").toUInt(), ps.authorityEpoch)
+
+        // Track 1: PoolGuardian, VaultGuard, SetPaused, UpdatePool, TripSoundnessCanary, & Redaction
+        val brVec = v.getJSONObject("blast_radius")
+        val gd = decodePoolGuardianAccount(hexToBytes(brVec.getString("guardian_raw_hex")))
+        assertEquals(brVec.getString("guardian_b58"), gd.guardianB58)
+        assertEquals(brVec.getLong("guardian_authority_epoch").toUInt(), gd.authorityEpoch)
+        val vg = decodeVaultGuardAccount(hexToBytes(brVec.getString("vault_guard_raw_hex")))
+        assertEquals(brVec.getLong("vault_guard_max_outflow").toULong(), vg.maxOutflow)
+        assertEquals(brVec.getLong("vault_guard_max_single_tx").toULong(), vg.maxSingleTx)
+        assertEquals(
+            brVec.getLong("vault_guard_expected_decayed_used").toULong(),
+            decayedVaultGuardUsed(vg, brVec.getLong("vault_guard_eval_slot").toULong())
+        )
+        val vgEval = evaluateVaultGuardOutflow(
+            vg,
+            brVec.getLong("vault_guard_eval_amount").toULong(),
+            brVec.getLong("vault_guard_eval_slot").toULong()
+        )
+        assertTrue(vgEval.allowed)
+        assertEquals(brVec.getLong("vault_guard_expected_new_used").toULong(), vgEval.newUsedOutflow)
+        assertEquals(brVec.getLong("vault_guard_expected_new_slot").toULong(), vgEval.newLastSlot)
+        assertFalse(
+            evaluateVaultGuardOutflow(
+                vg,
+                vg.maxSingleTx + 1uL,
+                brVec.getLong("vault_guard_eval_slot").toULong()
+            ).allowed
+        )
+        assertFalse(
+            evaluateVaultGuardOutflow(
+                vg.copy(usedOutflow = vg.maxOutflow - vg.maxSingleTx + 1uL),
+                vg.maxSingleTx,
+                vg.lastSlot
+            ).allowed
+        )
+        val vgLag = vg.copy(enabled = true, usedOutflow = 0uL, lastSlot = 500uL, maxSingleTx = 0uL)
+        val vgLagRes = evaluateVaultGuardOutflow(vgLag, 10uL, 490uL)
+        assertTrue(vgLagRes.allowed)
+        assertEquals(10uL, vgLagRes.newUsedOutflow)
+        assertEquals(500uL, vgLagRes.newLastSlot)
+        assertTrue(evaluateVaultGuardOutflow(vg.copy(enabled = false), ULong.MAX_VALUE, vg.lastSlot).allowed)
+        assertFalse(
+            evaluateVaultGuardOutflow(
+                vg.copy(windowSlots = 3_024_001uL),
+                1uL,
+                vg.lastSlot + 1000uL
+            ).allowed
+        )
+        val setGdIx = buildUpdatePoolIx(
+            pid,
+            s0.pubkeyB58,
+            0u,
+            FfiUpdatePoolAction.SetGuardian(s3.pubkeyB58)
+        )
+        assertEquals(38, setGdIx.data.size)
+        assertEquals(4.toByte(), setGdIx.data[5])
+        assertEquals(4, setGdIx.accounts.size)
+        assertEquals(deriveGuardianPda(pid, 0u).address, setGdIx.accounts[2].pubkeyB58)
+        assertEquals(
+            brVec.getString("soundness_canary_public_input_hex"),
+            bytesToHex(computeSoundnessCanaryPublicInput(pid, 0u, 0u))
+        )
+        assertEquals(165_000u, recommendedCuLimitTripSoundnessCanary())
+        val spIx = buildSetPausedIx(pid, s3.pubkeyB58, 0u, 2u, true)
+        assertEquals(3, spIx.accounts.size)
+        assertTrue(spIx.data.contentEquals(byteArrayOf(7, 0, 0, 0, 0, 2)))
+        val wsolMintB58Init = "So11111111111111111111111111111111111111112"
+        val updVgIx = buildUpdatePoolIx(
+            pid,
+            s0.pubkeyB58,
+            0u,
+            FfiUpdatePoolAction.SetVaultGuard(
+                mint = wsolMintB58Init,
+                maxOutflow = 10_000_000_000uL,
+                windowSlots = 150uL,
+                maxSingleTx = 6_000_000_000uL,
+                enabled = true,
+                resetUsed = false
+            )
+        )
+        assertEquals(5, updVgIx.accounts.size)
+        assertEquals(deriveVaultGuardPda(pid, 0u, wsolMintB58Init).address, updVgIx.accounts[2].pubkeyB58)
+        assertEquals(wsolMintB58Init, updVgIx.accounts[3].pubkeyB58)
+        val canaryIx = buildTripSoundnessCanaryIx(pid, 0u, 0u, ByteArray(192))
+        assertEquals(198, canaryIx.data.size)
+        assertFailsWith<AudrenFfiException> { deriveSelfMemoKey(ByteArray(32)) }
+        assertFailsWith<AudrenFfiException> { deriveDecoyKey(ByteArray(32)) }
+        assertTrue(enc.toString().contains("<REDACTED>"))
+        assertTrue(dynM.toString().contains("<REDACTED>"))
+        assertTrue(dec.toString().contains("<REDACTED>"))
+        assertTrue(selfEnc.toString().contains("<REDACTED>"))
+        assertTrue(selfDyn.toString().contains("<REDACTED>"))
+        assertTrue(selfDec.toString().contains("<REDACTED>"))
 
         val rhVec = v.getJSONObject("root_history")
         val rhRaw = hexToBytes(rhVec.getString("raw_hex"))
@@ -589,7 +760,7 @@ class ConformanceTest {
         assertEquals(1, pairs.size)
         val plan = planMultiNoteSpendFfi(storeJson, wsolMintB58, 550uL, FfiNoteSelectionStrategy.PRIVACY_CONSOLIDATE, null, 4u, 10uL)
         assertTrue(plan is FfiSpendPlan.NeedsConsolidation)
-        assertEquals(1, (plan as FfiSpendPlan.NeedsConsolidation).mergePairs.size)
+        assertEquals(1, plan.mergePairs.size)
         assertEquals(1u, plan.roundsNeeded)
         assertEquals(600uL, plan.totalAvailable)
 

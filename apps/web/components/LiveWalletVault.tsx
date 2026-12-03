@@ -47,6 +47,8 @@ import {
   OPEN_PAGE_KIND_NULLIFIER,
   OPEN_PAGE_KIND_SUBROOT,
   OPEN_PAGE_KIND_SUBTREE,
+  PAUSE_HARD_FREEZE,
+  PAUSE_SOFT,
   PROTOCOL_VERSION,
   ROOT_RING_EPOCH,
   SUBROOTS_PER_PAGE,
@@ -93,6 +95,7 @@ import {
   encodeBalanceProofHeader,
   encodePaymentId,
   encryptNoteMemo,
+  encryptSelfNoteMemo,
   exportFullViewingKey,
   exportSelectiveDisclosureProof,
   fetchGlobalRootHistory,
@@ -111,7 +114,7 @@ import {
   pickRandomEscrowShard,
   pickRandomLaneId,
   planAutoOpenPages,
-  prepareDynamicSwapMemo,
+  prepareDynamicSelfNoteMemo,
   prepareEscrowAccountsForAudren,
   recommendedDepositCuLimit,
   recommendedTransactCuLimit,
@@ -121,6 +124,7 @@ import {
   syncCompactStoreWithRpc,
   toBase64,
   toHex,
+  validateNk,
   verifySelectiveDisclosureProof,
   type AccountBatchFetcher,
   type AudrenInstruction,
@@ -225,7 +229,7 @@ interface PoolApiSnapshot {
   error?: string
   initialized?: boolean
   activeLanes?: number
-  paused?: boolean
+  paused?: number | boolean
   rootsPda?: string
   rootEpochInterval?: string
   noteRentFee?: string
@@ -256,7 +260,7 @@ interface PoolSummary {
   initialized: boolean
   hasRootHistory: boolean
   activeLanes: number
-  paused: boolean
+  paused: number
   rootsPda: string
   rootEpochInterval: bigint
   currentSlot: bigint
@@ -277,6 +281,24 @@ const USDC_DEVNET_MINT = '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU'
 const RELAY_STORAGE_KEY = 'audren_custom_relay_url'
 const getRelayStorageKey = (targetCluster: SolanaCluster) => `${RELAY_STORAGE_KEY}:${targetCluster}`
 const GATEWAY_AUTH_MODE_SESSION_KEY = 'audren_gateway_auth_mode'
+
+function normalizePauseLevel(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 0) {
+    return raw >= PAUSE_HARD_FREEZE ? PAUSE_HARD_FREEZE : raw
+  }
+  if (typeof raw === 'boolean') {
+    return raw ? PAUSE_SOFT : 0
+  }
+  return raw ? PAUSE_HARD_FREEZE : 0
+}
+
+async function hashedLocalFlagKey(prefix: string, cluster: SolanaCluster, material: string): Promise<string> {
+  const bytes = new TextEncoder().encode(`audren/v1/${prefix}:${cluster}:${material}`)
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))
+  let hex = ''
+  for (let i = 0; i < digest.byteLength; i++) hex += digest[i]!.toString(16).padStart(2, '0')
+  return `audren_${prefix}_v1:${cluster}:${hex.slice(0, 32)}`
+}
 const GATEWAY_AUTH_TOKEN_SESSION_KEY = 'audren_gateway_auth_token'
 const GATEWAY_AUTH_ORIGIN_SESSION_KEY = 'audren_gateway_auth_origin'
 const GATEWAY_HOLDINGS_PROOF_SESSION_KEY = 'audren_gateway_holdings_proof'
@@ -388,6 +410,28 @@ function formatUserActionError(err: unknown): string {
       return /direct self-pay/i.test(base)
         ? base
         : `${base} Uncheck Use Audren Gateway to submit via Direct Self-Pay, or switch to another gateway.`
+    }
+    if (err.code === 'OUTFLOW_CAP_EXCEEDED') {
+      const waitHint = err.retryAfterSec ? ` Retry in ~${err.retryAfterSec}s` : ' Retry shortly'
+      return `${err.message || 'Per-mint VaultGuard rolling outflow cap temporarily reached.'}${waitHint} or withdraw a smaller amount.`
+    }
+    if (err.code === 'POOL_HARD_FROZEN') {
+      return err.message || 'Pool #0 is cryptographically hard-frozen (PAUSE_HARD_FREEZE). All outflows are frozen.'
+    }
+    if (err.code === 'POOL_PAUSED') {
+      return err.message || 'Pool #0 is soft-paused (PAUSE_SOFT). Only full-exit withdrawals are permitted.'
+    }
+    if (err.code === 'SIMULATION_FAILED' || err.code === 'TRANSACTION_REVERTED') {
+      const relayLogs = Array.isArray(err.details?.logs)
+        ? err.details.logs.filter((l): l is string => typeof l === 'string')
+        : undefined
+      const decodedRelay = decodeAudrenProgramError(err, {
+        logs: relayLogs,
+        requireProgramAttribution: true,
+      })
+      if (decodedRelay) {
+        return `${decodedRelay.message} ${decodedRelay.hint}`
+      }
     }
     if (err.status === 429 && err.retryAfterSec) {
       return `Gateway rate limit reached. Retry in ${err.retryAfterSec}s or switch to Direct Self-Pay.`
@@ -1194,6 +1238,7 @@ export function LiveWalletVault({
   const unlockSourceRef = useRef<UnlockSource>(null)
   const isWatchOnly = unlockSource === 'watch'
   const [subaccountIndex, setSubaccountIndex] = useState<number>(0)
+  const subaccountIndexRef = useRef<number>(0)
   const [watchFvkInput, setWatchFvkInput] = useState<string>('')
   const [seedBytes, setSeedBytes] = useState<Uint8Array | null>(null)
   const seedBytesRef = useRef<Uint8Array | null>(null)
@@ -1641,11 +1686,46 @@ export function LiveWalletVault({
   const [verifyingReceipt, setVerifyingReceipt] = useState(false)
   const [showFvk, setShowFvk] = useState(false)
   const [backupPassphrase, setBackupPassphrase] = useState('')
+  const [backupPassphraseConfirm, setBackupPassphraseConfirm] = useState('')
+  const [exportingBackup, setExportingBackup] = useState(false)
+  const [showTopBackupPanel, setShowTopBackupPanel] = useState(false)
+  const [walletBackedUp, setWalletBackedUp] = useState(false)
+  const [walletBackupNudgeDismissed, setWalletBackupNudgeDismissed] = useState(false)
   const [restoreSeedInput, setRestoreSeedInput] = useState('')
   const [restoreBirthdayInput, setRestoreBirthdayInput] = useState('')
   const [backupStatus, setBackupStatus] = useState<string | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const lockedFileInputRef = useRef<HTMLInputElement | null>(null)
+
+  useEffect(() => {
+    let active = true
+    if (!keys || !seedBytes || unlockSource !== 'wallet' || typeof window === 'undefined') {
+      void Promise.resolve().then(() => {
+        if (active) setWalletBackedUp(false)
+      })
+      return () => {
+        active = false
+      }
+    }
+    const masterForFlag = subaccountIndex === 0 ? keys : deriveKeysFromSeed(seedBytes)
+    const masterAddressForFlag = masterForFlag.address
+    if (masterForFlag !== keys) {
+      masterForFlag.spendSkBytes.fill(0)
+      masterForFlag.nkBytes.fill(0)
+      masterForFlag.viewSk.fill(0)
+    }
+    void hashedLocalFlagKey('backup_done', cluster, masterAddressForFlag).then((flagKey) => {
+      if (!active) return
+      try {
+        setWalletBackedUp(window.localStorage.getItem(flagKey) === '1')
+      } catch {
+        setWalletBackedUp(false)
+      }
+    })
+    return () => {
+      active = false
+    }
+  }, [keys, seedBytes, subaccountIndex, cluster, unlockSource])
 
   const connectedAddress = connected?.address ?? null
   const walletScope =
@@ -1961,6 +2041,7 @@ export function LiveWalletVault({
     setKeys(null)
     setSeedBytes(null)
     setUnlockSource(null)
+    subaccountIndexRef.current = 0
     setSubaccountIndex(0)
     setWatchFvkInput('')
     setSendMemoText('')
@@ -1992,6 +2073,10 @@ export function LiveWalletVault({
     setRestoreBirthdayInput('')
     setRestoreSeedInput('')
     setBackupPassphrase('')
+    setBackupPassphraseConfirm('')
+    setShowTopBackupPanel(false)
+    setWalletBackedUp(false)
+    setWalletBackupNudgeDismissed(false)
     setShowBackupRawSeed(false)
     setMergeFeeApproval(null)
     setSwapFeePreview(null)
@@ -2291,7 +2376,7 @@ export function LiveWalletVault({
               initialized: Boolean(pj.initialized),
               hasRootHistory: Boolean(pj.rootHistory),
               activeLanes: pj.activeLanes ?? 4,
-              paused: Boolean(pj.paused),
+              paused: normalizePauseLevel(pj.paused),
               rootsPda: pj.rootsPda ?? AUDREN.rootsPda,
               rootEpochInterval: BigInt(pj.rootEpochInterval ?? '32'),
               currentSlot: BigInt(pj.currentSlot ?? '0'),
@@ -2464,9 +2549,10 @@ export function LiveWalletVault({
           curStore.birthdaySlot = options.birthdaySlot
         }
 
-        // Clamp birthdaySlot against target cluster's live slot so future or cross-cluster slots
-        // (e.g. Devnet ~525M vs Mainnet ~472M) never skip valid memo pages.
-        let liveCurrentSlot = 0n
+        const isMasterSubaccount = subaccountIndexRef.current === 0
+        // Clamp birthdaySlot against target cluster's live slot captured BEFORE scanning so future
+        // or cross-cluster slots (e.g. Devnet vs Mainnet) never skip valid memo pages.
+        let preScanSlot = 0n
         try {
           const snapRes = await fetch(`/api/pool?cluster=${targetCluster}&poolId=0`)
           if (!isCurrent()) return
@@ -2474,19 +2560,21 @@ export function LiveWalletVault({
             const snapJson = (await snapRes.json()) as PoolApiSnapshot
             if (!isCurrent()) return
             if (snapJson.currentSlot && /^\d+$/.test(snapJson.currentSlot)) {
-              liveCurrentSlot = BigInt(snapJson.currentSlot)
+              preScanSlot = BigInt(snapJson.currentSlot)
             }
           }
         } catch {
           // Offline preview fallback: skip clamping when pool API is unreachable
         }
         if (!isCurrent()) return
-        const effectiveBirthdaySlot =
-          liveCurrentSlot > 0n && curStore.birthdaySlot > liveCurrentSlot ? 0n : curStore.birthdaySlot
+        let effectiveBirthdaySlot =
+          preScanSlot > 0n && curStore.birthdaySlot > preScanSlot ? 0n : curStore.birthdaySlot
         if (effectiveBirthdaySlot !== curStore.birthdaySlot) {
           curStore.birthdaySlot = effectiveBirthdaySlot
         }
-        setBirthdayByCluster((prev) => ({ ...prev, [targetCluster]: effectiveBirthdaySlot }))
+        if (isMasterSubaccount) {
+          setBirthdayByCluster((prev) => ({ ...prev, [targetCluster]: effectiveBirthdaySlot }))
+        }
 
         const savedMintMeta = await loadEncryptedMintMeta(activeKeys, targetCluster, 0, scope)
         if (!isCurrent()) return
@@ -2529,6 +2617,21 @@ export function LiveWalletVault({
           })
           if (!isCurrent()) return
           incompleteSync = Boolean(syncRes.incomplete)
+          // For brand-new Master #0 wallets whose full initial scan confirms zero historical notes,
+          // pin and persist the pre-scan on-chain slot as birthdaySlot so future rescans and
+          // exported backups carry an accurate non-zero birthday slot without ever hiding
+          // deposits confirmed during the scan or existing notes on a fresh browser.
+          if (
+            isMasterSubaccount &&
+            !incompleteSync &&
+            curStore.birthdaySlot === 0n &&
+            curStore.notes.length === 0 &&
+            preScanSlot > 0n
+          ) {
+            curStore.birthdaySlot = preScanSlot
+            effectiveBirthdaySlot = preScanSlot
+            setBirthdayByCluster((prev) => ({ ...prev, [targetCluster]: preScanSlot }))
+          }
           await saveEncryptedCompactStore(activeKeys, targetCluster, 0, curStore, scope)
         } catch (syncErr) {
           if (!isCurrent()) return
@@ -2663,8 +2766,9 @@ export function LiveWalletVault({
         `Switched to ${nextCluster === 'mainnet' ? 'Mainnet' : 'Devnet'}. Unlock your vault again: Mainnet and Devnet derive separate private addresses for safety.`,
       )
     } else if (keys) {
-      // Never carry the previous cluster's birthdaySlot across clusters (e.g. Devnet -> Mainnet).
-      const nextClusterBirthday = birthdayByCluster[nextCluster]
+      // Never carry the previous cluster's birthdaySlot across clusters (e.g. Devnet -> Mainnet),
+      // and never apply subaccount #0's birthdaySlot when viewing a derived subaccount (#1+).
+      const nextClusterBirthday = subaccountIndexRef.current === 0 ? birthdayByCluster[nextCluster] : 0n
       const nextScope = unlockSourceRef.current === 'watch' ? 'watch' : 'local'
       void syncVault(keys, nextCluster, null, nextScope, {
         birthdaySlot: nextClusterBirthday,
@@ -2820,6 +2924,7 @@ export function LiveWalletVault({
       keysRef.current = derived
       unlockSourceRef.current = source
       setSeedBytes(seed)
+      subaccountIndexRef.current = 0
       setSubaccountIndex(0)
       setKeys(derived)
       setUnlockSource(source)
@@ -2856,6 +2961,7 @@ export function LiveWalletVault({
       keysRef.current.viewSk.fill(0)
     }
     keysRef.current = derived
+    subaccountIndexRef.current = nextIndex
     setSubaccountIndex(nextIndex)
     setKeys(derived)
     setStore(null)
@@ -2908,6 +3014,7 @@ export function LiveWalletVault({
         throw new Error('Invalid FullViewingKey: viewSk does not derive the provided viewPk.')
       }
       const spendPk = frFromBeBytesStrict(spendPkBytes)
+      validateNk(nkBytes)
       const nk = frFromBeBytesStrict(nkBytes)
       const address = formatAudrenAddress(spendPkBytes, viewPk)
       const watchKeys: AudrenKeys = {
@@ -2939,6 +3046,7 @@ export function LiveWalletVault({
       keysRef.current = watchKeys
       unlockSourceRef.current = 'watch'
       setSeedBytes(null)
+      subaccountIndexRef.current = 0
       setSubaccountIndex(0)
       setKeys(watchKeys)
       setUnlockSource('watch')
@@ -2999,6 +3107,7 @@ export function LiveWalletVault({
     setBusy(true)
     setErrorMsg(null)
     let sig: Uint8Array | null = null
+    let sigVerify: Uint8Array | null = null
     let bufView: Uint8Array | null = null
     let digest: Uint8Array | null = null
     let transferredToVault = false
@@ -3012,6 +3121,56 @@ export function LiveWalletVault({
       ) {
         return
       }
+      // First-unlock determinism check: verify the connected wallet returns identical Ed25519
+      // signatures for the exact same message before deriving a vault seed from it.
+      const detFlagKey = await hashedLocalFlagKey(
+        'sig_det',
+        targetCluster,
+        `${connected.name}:${targetWallet}`,
+      )
+      let alreadyVerifiedDet = false
+      if (typeof window !== 'undefined') {
+        try {
+          alreadyVerifiedDet = window.localStorage.getItem(detFlagKey) === '1'
+        } catch {
+          alreadyVerifiedDet = false
+        }
+      }
+      if (!alreadyVerifiedDet) {
+        setStatusMsg(
+          `First-time check: approve the identical signature prompt in ${connected.name} once more to confirm deterministic key derivation.`,
+        )
+        try {
+          sigVerify = await signUtf8MessageWithWallet(connected, msg)
+          if (
+            clusterRef.current !== targetCluster ||
+            connectedAddrRef.current !== targetWallet ||
+            sessionEpochRef.current !== startSession
+          ) {
+            return
+          }
+          if (!bytesEqual(sig, sigVerify)) {
+            throw new Error(
+              `${connected.name} produced two different signatures for the exact same message (non-deterministic signing). Do not use wallet-signature derivation with this wallet; use "Create local vault" and download an encrypted backup file instead so your funds stay recoverable.`,
+            )
+          }
+          if (typeof window !== 'undefined') {
+            try {
+              window.localStorage.setItem(detFlagKey, '1')
+            } catch {
+              // Non-fatal if storage is unavailable
+            }
+          }
+        } finally {
+          if (
+            clusterRef.current === targetCluster &&
+            connectedAddrRef.current === targetWallet &&
+            sessionEpochRef.current === startSession
+          ) {
+            setStatusMsg(null)
+          }
+        }
+      }
       const buf = new ArrayBuffer(sig.byteLength)
       bufView = new Uint8Array(buf)
       bufView.set(sig)
@@ -3024,6 +3183,7 @@ export function LiveWalletVault({
         return
       }
       setBirthdayByCluster({ devnet: 0n, mainnet: 0n })
+      setWalletBackupNudgeDismissed(false)
       const unlockedEpoch = await unlockFromSeed(digest, targetCluster, 'wallet', targetWallet)
       transferredToVault = unlockedEpoch !== null
     } catch (err) {
@@ -3036,6 +3196,7 @@ export function LiveWalletVault({
       }
     } finally {
       sig?.fill(0)
+      sigVerify?.fill(0)
       bufView?.fill(0)
       if (!transferredToVault) {
         digest?.fill(0)
@@ -3705,7 +3866,10 @@ export function LiveWalletVault({
   const quoteWithdrawTotalStr = withdrawInputNotesBase
     ? withdrawInputNotesBase.reduce((s, n) => s + n.amount, 0n).toString()
     : maxSpendableNotePairStr
-  const poolPausedFlag = Boolean(poolInfo?.paused)
+  const poolPauseLevel = poolInfo?.paused ?? 0
+  const poolPausedFlag = poolPauseLevel > 0
+  const poolSoftOrHardPaused = poolPauseLevel >= PAUSE_SOFT
+  const poolHardFrozen = poolPauseLevel >= PAUSE_HARD_FREEZE
 
   // Send tab relayer fee preview (separated cleanly from Withdraw tab state)
   useEffect(() => {
@@ -3838,7 +4002,7 @@ export function LiveWalletVault({
       return
     }
     let active = true
-    if (!withdrawAmount.trim()) {
+    if (poolHardFrozen || !withdrawAmount.trim()) {
       void Promise.resolve().then(() => {
         if (active) setWithdrawFeePreview(null)
       })
@@ -3973,6 +4137,7 @@ export function LiveWalletVault({
     unwrapWsol,
     economyMode,
     poolPausedFlag,
+    poolHardFrozen,
     effectiveRelayedMissingAta,
     quoteWithdrawInputCount,
     quoteWithdrawTotalStr,
@@ -4838,7 +5003,7 @@ export function LiveWalletVault({
       notes: inputNotes.map((n) => ({ laneId: n.laneId, leafIndex: n.leafIndex })),
       rootHistory: history,
       rootSnapshot: snapshot,
-      viewSk: keys?.viewSk,
+      nk: keys?.nkBytes,
     })
     return {
       rootRingKind: res.rootRingKind,
@@ -4964,7 +5129,11 @@ export function LiveWalletVault({
       if (!poolRaw) throw new Error(`Pool #0 is not initialized on ${targetCluster} yet`)
       const pool = decodePoolState(poolRaw)
       if (pool.paused) {
-        throw new Error('Pool #0 is currently paused; deposits are disabled')
+        throw new Error(
+          pool.paused === PAUSE_HARD_FREEZE
+            ? 'Pool #0 is cryptographically hard-frozen (PAUSE_HARD_FREEZE); deposits are disabled'
+            : 'Pool #0 is currently paused; deposits are disabled',
+        )
       }
       if (pool.activeLanes === 0) {
         throw new Error(`Pool #0 has no active lanes on ${targetCluster} yet`)
@@ -4982,8 +5151,13 @@ export function LiveWalletVault({
       if (!poolSnap.rootHistory) {
         throw new Error('Pool #0 GlobalRootHistory is initializing; retry shortly')
       }
-      if (poolSnap.paused) {
-        throw new Error('Pool #0 is currently paused; deposits are disabled')
+      const poolSnapPause = normalizePauseLevel(poolSnap.paused)
+      if (poolSnapPause !== 0) {
+        throw new Error(
+          poolSnapPause === PAUSE_HARD_FREEZE
+            ? 'Pool #0 is hard-frozen (PAUSE_HARD_FREEZE); deposits are disabled'
+            : 'Pool #0 is currently paused; deposits are disabled',
+        )
       }
       if (
         isNativeSol &&
@@ -5078,9 +5252,10 @@ export function LiveWalletVault({
       if (depositMemoText.trim()) {
         depositPid = encodePaymentId(depositMemoText.trim())
       }
+      const isCustomRecipient = Boolean(showDepositCustomRecipient && depositCustomRecipient.trim())
       let targetViewPk = keys.viewPk
       let targetSpendPkFr = keys.spendPk
-      if (showDepositCustomRecipient && depositCustomRecipient.trim()) {
+      if (isCustomRecipient) {
         let parsedRec
         try {
           parsedRec = parseAudrenAddress(depositCustomRecipient.trim())
@@ -5091,13 +5266,21 @@ export function LiveWalletVault({
         targetSpendPkFr = frFromBeBytesStrict(parsedRec.spendPk)
       }
 
-      const { tweak, blinding, memo } = encryptNoteMemo(
-        targetViewPk,
-        crypto.getRandomValues(new Uint8Array(32)),
-        committedAmount,
-        mintBytes,
-        depositPid,
-      )
+      const { tweak, blinding, memo } = isCustomRecipient
+        ? encryptNoteMemo(
+            targetViewPk,
+            crypto.getRandomValues(new Uint8Array(32)),
+            committedAmount,
+            mintBytes,
+            depositPid,
+          )
+        : encryptSelfNoteMemo(
+            keys.nkBytes,
+            crypto.getRandomValues(new Uint8Array(32)),
+            committedAmount,
+            mintBytes,
+            depositPid,
+          )
       const stealthOwner = deriveStealthOwner(targetSpendPkFr, tweak)
 
       const depositIx = isNativeSol
@@ -5262,7 +5445,13 @@ export function LiveWalletVault({
       if (!snap.rootHistory) {
         throw new Error('Pool #0 GlobalRootHistory is initializing; retry shortly')
       }
-      const poolPaused = Boolean(snap.paused)
+      const pauseLevel = normalizePauseLevel(snap.paused)
+      const poolPaused = pauseLevel > 0
+      if (pauseLevel === PAUSE_HARD_FREEZE) {
+        throw new Error(
+          'Pool #0 is cryptographically hard-frozen (PAUSE_HARD_FREEZE); all spends and withdrawals are disabled.',
+        )
+      }
       if (mode === 'send' && poolPaused) {
         throw new Error('Pool #0 is currently paused; private sends are disabled. Full exits remain open.')
       }
@@ -5992,7 +6181,7 @@ export function LiveWalletVault({
 
         let changeSlot: { witness: JoinSplitOutputWitness; memo: Uint8Array }
         if (changeAmt > 0n) {
-          const mCh = encryptNoteMemo(keys.viewPk, crypto.getRandomValues(new Uint8Array(32)), changeAmt, mintBytes)
+          const mCh = encryptSelfNoteMemo(keys.nkBytes, crypto.getRandomValues(new Uint8Array(32)), changeAmt, mintBytes)
           const chOwner = deriveStealthOwner(keys.spendPk, mCh.tweak)
           changeSlot = {
             witness: { stealthOwner: chOwner, assetId, amount: changeAmt, blinding: mCh.blinding },
@@ -6037,7 +6226,7 @@ export function LiveWalletVault({
           )
         }
         if (changeAmt > 0n) {
-          const mCh = encryptNoteMemo(keys.viewPk, crypto.getRandomValues(new Uint8Array(32)), changeAmt, mintBytes)
+          const mCh = encryptSelfNoteMemo(keys.nkBytes, crypto.getRandomValues(new Uint8Array(32)), changeAmt, mintBytes)
           const chOwner = deriveStealthOwner(keys.spendPk, mCh.tweak)
           outputs[0] = { stealthOwner: chOwner, assetId, amount: changeAmt, blinding: mCh.blinding }
           outputMask = 1
@@ -6401,8 +6590,13 @@ export function LiveWalletVault({
       if (!snap.rootHistory) {
         throw new Error('Pool #0 GlobalRootHistory is initializing; retry shortly')
       }
-      if (snap.paused) {
-        throw new Error('Pool #0 is currently paused; note consolidation is disabled')
+      const mergePause = normalizePauseLevel(snap.paused)
+      if (mergePause !== 0) {
+        throw new Error(
+          mergePause === PAUSE_HARD_FREEZE
+            ? 'Pool #0 is hard-frozen (PAUSE_HARD_FREEZE); note consolidation is disabled'
+            : 'Pool #0 is currently paused; note consolidation is disabled',
+        )
       }
       const activeLanes = snap.activeLanes ?? 0
       if (!Number.isInteger(activeLanes) || activeLanes <= 0) {
@@ -6679,8 +6873,8 @@ export function LiveWalletVault({
         const mergedAmount = noteA.amount + noteB.amount - effectiveShieldedFee
         totalMergedOut += mergedAmount
 
-        const mSelf = encryptNoteMemo(
-          keys.viewPk,
+        const mSelf = encryptSelfNoteMemo(
+          keys.nkBytes,
           crypto.getRandomValues(new Uint8Array(32)),
           mergedAmount,
           mintBytes,
@@ -7195,8 +7389,13 @@ export function LiveWalletVault({
       if (!snap.rootHistory) {
         throw new Error('Pool #0 GlobalRootHistory is initializing; retry shortly')
       }
-      if (snap.paused) {
-        throw new Error('Pool #0 is currently paused; shielded swaps are disabled')
+      const swapPause = normalizePauseLevel(snap.paused)
+      if (swapPause !== 0) {
+        throw new Error(
+          swapPause === PAUSE_HARD_FREEZE
+            ? 'Pool #0 is hard-frozen (PAUSE_HARD_FREEZE); shielded swaps are disabled'
+            : 'Pool #0 is currently paused; shielded swaps are disabled',
+        )
       }
       const activeLanes = snap.activeLanes ?? 0
       if (!Number.isInteger(activeLanes) || activeLanes <= 0) {
@@ -7964,7 +8163,7 @@ export function LiveWalletVault({
       let changeMemos: Uint8Array = new Uint8Array(0)
       let changeMask = 0
       if (changeAmt > 0n) {
-        const mCh = encryptNoteMemo(keys.viewPk, crypto.getRandomValues(new Uint8Array(32)), changeAmt, inMintBytes)
+        const mCh = encryptSelfNoteMemo(keys.nkBytes, crypto.getRandomValues(new Uint8Array(32)), changeAmt, inMintBytes)
         const chOwner = deriveStealthOwner(keys.spendPk, mCh.tweak)
         outputs[0] = { stealthOwner: chOwner, assetId: assetIn, amount: changeAmt, blinding: mCh.blinding }
         changeMask = 1
@@ -7991,7 +8190,7 @@ export function LiveWalletVault({
       const nextMemoSeq = roll.nextMemoSeq !== undefined ? BigInt(roll.nextMemoSeq) : null
       const nextNfSeq = roll.nextNfSeq !== undefined ? BigInt(roll.nextNfSeq) : null
 
-      const dyn = prepareDynamicSwapMemo(keys.viewPk, crypto.getRandomValues(new Uint8Array(32)))
+      const dyn = prepareDynamicSelfNoteMemo(keys.nkBytes, crypto.getRandomValues(new Uint8Array(32)))
       const outStealthOwner = deriveStealthOwner(keys.spendPk, dyn.tweak)
 
       const ctxHash = computeExecCtxHash({
@@ -8797,7 +8996,14 @@ export function LiveWalletVault({
       if (!snap.rootHistory) {
         throw new Error('Pool #0 GlobalRootHistory is initializing; retry shortly')
       }
-      if (snap.paused) throw new Error('Pool #0 is currently paused; only full exits are allowed.')
+      const kaminoPause = normalizePauseLevel(snap.paused)
+      if (kaminoPause !== 0) {
+        throw new Error(
+          kaminoPause === PAUSE_HARD_FREEZE
+            ? 'Pool #0 is hard-frozen (PAUSE_HARD_FREEZE); all transactions are disabled.'
+            : 'Pool #0 is currently paused; only full exits are allowed.',
+        )
+      }
       const activeLanes = Math.max(1, snap.activeLanes ?? 4)
 
       const escrowShard = kaminoEscrowShard
@@ -9092,7 +9298,7 @@ export function LiveWalletVault({
       let changeMemos: Uint8Array = new Uint8Array(0)
       let changeMask = 0
       if (changeAmt > 0n) {
-        const mCh = encryptNoteMemo(keys.viewPk, crypto.getRandomValues(new Uint8Array(32)), changeAmt, inMintBytes)
+        const mCh = encryptSelfNoteMemo(keys.nkBytes, crypto.getRandomValues(new Uint8Array(32)), changeAmt, inMintBytes)
         const chOwner = deriveStealthOwner(keys.spendPk, mCh.tweak)
         outputs[0] = { stealthOwner: chOwner, assetId: assetIn, amount: changeAmt, blinding: mCh.blinding }
         changeMask = 1
@@ -9110,7 +9316,7 @@ export function LiveWalletVault({
         nfCount: outNfCount,
         spentNullifiers: omitNf1 ? 1 : 2,
       })
-      const dyn = prepareDynamicSwapMemo(keys.viewPk, crypto.getRandomValues(new Uint8Array(32)))
+      const dyn = prepareDynamicSelfNoteMemo(keys.nkBytes, crypto.getRandomValues(new Uint8Array(32)))
       const outStealthOwner = deriveStealthOwner(keys.spendPk, dyn.tweak)
 
       const ctxHash = computeExecCtxHash({
@@ -9540,8 +9746,13 @@ export function LiveWalletVault({
       if (!poolSnapRes.ok || !poolSnap.initialized || !poolSnap.rootHistory) {
         throw new Error(poolSnap.error ?? 'Pool #0 is unavailable right now')
       }
-      if (poolSnap.paused) {
-        throw new Error('Pool #0 is currently paused; deposits are disabled')
+      const poolSnapPause = normalizePauseLevel(poolSnap.paused)
+      if (poolSnapPause !== 0) {
+        throw new Error(
+          poolSnapPause === PAUSE_HARD_FREEZE
+            ? 'Pool #0 is hard-frozen (PAUSE_HARD_FREEZE); deposits are disabled'
+            : 'Pool #0 is currently paused; deposits are disabled',
+        )
       }
       if (!poolSnap.deterministicNoteRentFee || !/^\d+$/.test(poolSnap.deterministicNoteRentFee)) {
         throw new Error('Pool #0 snapshot missing deterministic note rent fee; retry shortly')
@@ -9606,8 +9817,8 @@ export function LiveWalletVault({
       const vaultAta = deriveAssociatedTokenAddressSync(vaultAuth, WSOL_MINT, CLASSIC_TOKEN_PROGRAM_ID).address
       const committedAmount = sweepAmount - detNoteFee
       const mintBytes = base58Decode(WSOL_MINT)
-      const { tweak, blinding, memo } = encryptNoteMemo(
-        keys.viewPk,
+      const { tweak, blinding, memo } = encryptSelfNoteMemo(
+        keys.nkBytes,
         crypto.getRandomValues(new Uint8Array(32)),
         committedAmount,
         mintBytes,
@@ -9960,26 +10171,55 @@ export function LiveWalletVault({
   }
 
   const handleExportBackup = async () => {
-    if (!seedBytes || !keys) return
+    if (!seedBytes || !keys || exportingBackup) return
+    if (backupPassphrase.length < 8) {
+      setBackupStatus('Backup passphrase must be at least 8 characters.')
+      return
+    }
+    if (backupPassphrase !== backupPassphraseConfirm) {
+      setBackupStatus('Passphrases do not match. Re-enter both fields identically before exporting.')
+      return
+    }
+    if (syncing) {
+      setBackupStatus('Wait for wallet sync to finish before exporting an encrypted backup.')
+      return
+    }
     const targetCluster = cluster
     const startVaultEpoch = vaultEpochRef.current
+    setExportingBackup(true)
     setBackupStatus(null)
+    const seedCopy = seedBytes.slice()
     try {
-      const effectiveBirthday = store?.birthdaySlot ?? vaultBirthdaySlot
+      // Always record the master #0 address and master #0 birthday slot in encrypted seed backup
+      // metadata (even when viewing a sub-account); NEVER fabricate a live tip slot during export.
+      const masterForMeta = subaccountIndex === 0 ? keys : deriveKeysFromSeed(seedCopy)
+      const backupAudrenAddress = masterForMeta.address
+      let effectiveBirthday = 0n
+      try {
+        if (subaccountIndex === 0) {
+          effectiveBirthday = store?.birthdaySlot ?? vaultBirthdaySlot
+        } else {
+          const masterStore = await loadEncryptedCompactStore(
+            masterForMeta,
+            targetCluster,
+            0,
+            walletScope,
+          )
+          effectiveBirthday = masterStore?.birthdaySlot ?? birthdayByCluster[targetCluster] ?? 0n
+        }
+      } finally {
+        if (masterForMeta !== keys) {
+          masterForMeta.spendSkBytes.fill(0)
+          masterForMeta.nkBytes.fill(0)
+          masterForMeta.viewSk.fill(0)
+        }
+      }
       const nextSlots: Record<SolanaCluster, bigint> = {
         ...birthdayByCluster,
         [targetCluster]: effectiveBirthday,
       }
-      // Always record the master #0 address in encrypted seed backup metadata (even when viewing a sub-account)
-      const masterForMeta = subaccountIndex === 0 ? keys : deriveKeysFromSeed(seedBytes)
-      const backupAudrenAddress = masterForMeta.address
-      if (masterForMeta !== keys) {
-        masterForMeta.spendSkBytes.fill(0)
-        masterForMeta.nkBytes.fill(0)
-        masterForMeta.viewSk.fill(0)
-      }
       const file = await exportEncryptedVaultBackup({
-        seed: seedBytes,
+        seed: seedCopy,
         audrenAddress: backupAudrenAddress,
         cluster: targetCluster,
         passphrase: backupPassphrase,
@@ -9990,18 +10230,33 @@ export function LiveWalletVault({
       const blob = new Blob([JSON.stringify(file, null, 2)], { type: 'application/json' })
       const url = URL.createObjectURL(blob)
       const a = document.createElement('a')
+      const addrTag = backupAudrenAddress.replace(/^aud1/, '').slice(0, 8)
+      const day = new Date().toISOString().slice(0, 10)
       a.href = url
-      a.download = `audren-backup-${targetCluster}.json`
+      a.download = `audren-backup-${targetCluster}-${addrTag}-${day}.json`
       a.click()
       window.setTimeout(() => URL.revokeObjectURL(url), 1_000)
       setEphemeralBackupDownloaded(true)
+      setWalletBackedUp(true)
+      if (typeof window !== 'undefined') {
+        try {
+          const flagKey = await hashedLocalFlagKey('backup_done', targetCluster, backupAudrenAddress)
+          window.localStorage.setItem(flagKey, '1')
+        } catch {
+          // Non-fatal
+        }
+      }
       setBackupPassphrase('')
+      setBackupPassphraseConfirm('')
       setBackupStatus(
-        `Encrypted backup triggered for download (birthday slot #${effectiveBirthday.toString()} · PBKDF2-SHA256 600k + AES-256-GCM). Verify the file saved on disk before confirming Mainnet deposits.`,
+        `Encrypted backup downloaded as audren-backup-${targetCluster}-${addrTag}-${day}.json (birthday slot #${effectiveBirthday.toString()} · PBKDF2-SHA256 600k + AES-256-GCM). Verify the file saved on disk before confirming Mainnet deposits.`,
       )
     } catch (err) {
       if (vaultEpochRef.current !== startVaultEpoch || clusterRef.current !== targetCluster) return
       setBackupStatus(formatUserActionError(err))
+    } finally {
+      seedCopy.fill(0)
+      setExportingBackup(false)
     }
   }
 
@@ -10076,7 +10331,9 @@ export function LiveWalletVault({
       transferredToVault = unlockedEpoch !== null
       if (unlockedEpoch === null) return
       setBackupPassphrase('')
+      setBackupPassphraseConfirm('')
       setRestoreBirthdayInput('')
+      setShowTopBackupPanel(false)
       setBackupStatus(
         `Restored Audren vault on ${restored.cluster} (birthday slot #${effectiveBirthday.toString()})`,
       )
@@ -10533,11 +10790,20 @@ export function LiveWalletVault({
         </div>
       )}
 
-      {poolInfo?.paused && (
+      {poolInfo && poolInfo.paused === PAUSE_HARD_FREEZE && (
         <div className="lv-notice-bar is-warn">
           <AlertCircle size={15} />
           <span style={{ flex: 1 }}>
-            Pool #0 is currently paused on {cluster}. New deposits, private sends, and swaps are disabled, while pause-immune full withdrawals always remain open on the Withdraw tab.
+            Pool #0 is cryptographically hard-frozen (PAUSE_HARD_FREEZE) on {cluster}. All deposits, private sends, swaps, and withdrawals are frozen by the BN254 soundness circuit breaker.
+          </span>
+        </div>
+      )}
+
+      {poolInfo && poolInfo.paused === PAUSE_SOFT && (
+        <div className="lv-notice-bar is-warn">
+          <AlertCircle size={15} />
+          <span style={{ flex: 1 }}>
+            Pool #0 is soft-paused on {cluster}. New deposits, private sends, and swaps are disabled, while full withdrawals remain open on the Withdraw tab.
           </span>
           {keys && !isWatchOnly && unspentNotes.length > 0 && (
             <button
@@ -10961,6 +11227,94 @@ export function LiveWalletVault({
             poolTotalNotes={poolInfo?.totalNotes ?? '0'}
             lastReceipt={lastReceipt}
           />
+          {unlockSource === 'wallet' && !walletBackedUp && !walletBackupNudgeDismissed && !isWatchOnly && seedBytes && (
+            <div className="lv-notice-bar is-warn" style={{ marginBottom: '12px' }}>
+              <ShieldCheck size={15} style={{ flexShrink: 0 }} />
+              <span style={{ flex: 1 }}>
+                Save an encrypted vault backup file so you can always recover your private funds independently even if you switch wallets or wallet signing behavior changes.
+              </span>
+              <button
+                type="button"
+                className="lv-mini-btn is-active"
+                onClick={() => setShowTopBackupPanel(true)}
+              >
+                <Download size={12} /> Back up now
+              </button>
+              <button
+                type="button"
+                className="lv-mini-btn"
+                onClick={() => setWalletBackupNudgeDismissed(true)}
+              >
+                Later
+              </button>
+            </div>
+          )}
+          {showTopBackupPanel && !isWatchOnly && seedBytes && (
+            <div className="lv-backup-box" style={{ marginBottom: '14px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                <span className="lv-box-title">Encrypted vault backup (PBKDF2-SHA256 + AES-256-GCM)</span>
+                <button
+                  type="button"
+                  className="lv-mini-btn"
+                  onClick={() => {
+                    setShowTopBackupPanel(false)
+                    setBackupPassphrase('')
+                    setBackupPassphraseConfirm('')
+                  }}
+                >
+                  Close
+                </button>
+              </div>
+              <p>
+                Download a passphrase-encrypted backup of your Audren master seed with recorded birthday slot (#{vaultBirthdaySlot.toString()}). Enter your passphrase twice to prevent typos.
+              </p>
+              <form className="lv-backup-row" onSubmit={(e) => e.preventDefault()}>
+                <input
+                  id="lv-top-backup-passphrase"
+                  name="backupPassphraseTop"
+                  aria-label="Backup passphrase"
+                  autoComplete="new-password"
+                  type="password"
+                  className="lv-input"
+                  value={backupPassphrase}
+                  onChange={(e) => setBackupPassphrase(e.target.value)}
+                  placeholder="Passphrase (min 8 chars)"
+                />
+                <input
+                  id="lv-top-backup-passphrase-confirm"
+                  name="backupPassphraseTopConfirm"
+                  aria-label="Confirm backup passphrase"
+                  autoComplete="new-password"
+                  type="password"
+                  className="lv-input"
+                  value={backupPassphraseConfirm}
+                  onChange={(e) => setBackupPassphraseConfirm(e.target.value)}
+                  placeholder="Confirm passphrase"
+                />
+                <button
+                  type="button"
+                  className="lv-mini-btn is-active"
+                  disabled={
+                    busy ||
+                    exportingBackup ||
+                    syncing ||
+                    connecting ||
+                    backupPassphrase.length < 8 ||
+                    backupPassphrase !== backupPassphraseConfirm
+                  }
+                  onClick={handleExportBackup}
+                >
+                  <Download size={13} /> Download encrypted backup
+                </button>
+              </form>
+              {backupPassphraseConfirm.length > 0 && backupPassphrase !== backupPassphraseConfirm && (
+                <p className="lv-backup-status" style={{ color: 'var(--danger, #b42318)' }}>
+                  Passphrases do not match.
+                </p>
+              )}
+              {backupStatus && <p className="lv-backup-status mono">{backupStatus}</p>}
+            </div>
+          )}
           <div className="lv-workspace">
           <section className={`lv-card lv-private-card ${strangerView ? 'is-stranger' : ''}`}>
             <div className="lv-card-head">
@@ -10989,6 +11343,24 @@ export function LiveWalletVault({
                 )}
               </div>
               <div className="lv-card-head-right">
+                {!isWatchOnly && seedBytes && (
+                  <button
+                    type="button"
+                    className={`lv-mini-btn ${showTopBackupPanel ? 'is-active' : ''}`}
+                    disabled={busy || connecting}
+                    onClick={() => {
+                      setShowTopBackupPanel((v) => {
+                        if (v) {
+                          setBackupPassphrase('')
+                          setBackupPassphraseConfirm('')
+                        }
+                        return !v
+                      })
+                    }}
+                  >
+                    <Download size={12} /> Backup
+                  </button>
+                )}
                 <button
                   type="button"
                   className="lv-mini-btn"
@@ -11096,7 +11468,7 @@ export function LiveWalletVault({
                             <button
                               type="button"
                               className="lv-mini-btn"
-                              disabled={busy || isWatchOnly || rootHistoryMigrationInProgress}
+                              disabled={busy || poolSoftOrHardPaused || isWatchOnly || rootHistoryMigrationInProgress}
                               onClick={() => handleBatchMergeNotes(m)}
                             >
                               <Layers size={12} /> Consolidate
@@ -11793,7 +12165,7 @@ export function LiveWalletVault({
                         <button
                           type="button"
                           className="lv-mini-btn"
-                          onClick={() => setTab('compliance')}
+                          onClick={() => setShowTopBackupPanel(true)}
                         >
                           <Download size={13} /> Export encrypted backup
                         </button>
@@ -11979,6 +12351,7 @@ export function LiveWalletVault({
                     className="btn-primary lv-submit-btn"
                     disabled={
                       busy ||
+                      poolSoftOrHardPaused ||
                       Boolean(depositAmountError) ||
                       Boolean(depositMemoCheck.error) ||
                       Boolean(depositCustomRecipientError) ||
@@ -12099,12 +12472,17 @@ export function LiveWalletVault({
                       <span style={{ flex: 1 }}>
                         This amount spans {activeMintNotes.length} shielded {activeMintMeta.symbol} notes (largest 2-note spend is{' '}
                         {formatUnits(maxSpendableNotePair, activeMintDecimals)} of{' '}
-                        {formatUnits(activeMintTotal, activeMintDecimals)} {activeMintMeta.symbol}). Submitting below automatically batch-consolidates your notes first, then executes in sequence.
+                        {formatUnits(activeMintTotal, activeMintDecimals)} {activeMintMeta.symbol}).{' '}
+                        {poolHardFrozen
+                          ? 'All outflows and note consolidation are frozen while Pool #0 is hard-frozen (PAUSE_HARD_FREEZE).'
+                          : poolSoftOrHardPaused
+                            ? 'Note consolidation is disabled while Pool #0 is soft-paused. Withdraw up to the largest 2-note full exit instead.'
+                            : 'Submitting below automatically batch-consolidates your notes first, then executes in sequence.'}
                       </span>
                       <button
                         type="button"
                         className="lv-mini-btn"
-                        disabled={busy || isWatchOnly || rootHistoryMigrationInProgress}
+                        disabled={busy || poolSoftOrHardPaused || isWatchOnly || rootHistoryMigrationInProgress}
                         onClick={() => void handleBatchMergeNotes(activeMintStr)}
                       >
                         <Layers size={12} /> Consolidate only
@@ -12267,6 +12645,7 @@ export function LiveWalletVault({
                         className="btn-primary lv-submit-btn"
                         disabled={
                           busy ||
+                          poolSoftOrHardPaused ||
                           isWatchOnly ||
                           activeMintNotes.length === 0 ||
                           !activeMintMeta.decimalsKnown ||
@@ -12550,6 +12929,7 @@ export function LiveWalletVault({
                         className="btn-primary lv-submit-btn"
                         disabled={
                           busy ||
+                          poolSoftOrHardPaused ||
                           isWatchOnly ||
                           cluster !== 'mainnet' ||
                           activeMintNotes.length === 0 ||
@@ -12721,6 +13101,8 @@ export function LiveWalletVault({
                         className="btn-primary lv-submit-btn"
                         disabled={
                           busy ||
+                          poolHardFrozen ||
+                          (needsBatchConsolidation && poolSoftOrHardPaused) ||
                           isWatchOnly ||
                           activeMintNotes.length === 0 ||
                           !activeMintMeta.decimalsKnown ||
@@ -12997,6 +13379,7 @@ export function LiveWalletVault({
                       className="btn-primary lv-submit-btn"
                       disabled={
                         busy ||
+                        poolSoftOrHardPaused ||
                         isWatchOnly ||
                         cluster !== 'mainnet' ||
                         kaminoNotes.length === 0 ||
@@ -13193,7 +13576,7 @@ export function LiveWalletVault({
                         <button
                           type="button"
                           className="lv-mini-btn is-active"
-                          disabled={busy || sweepingSession || isWatchOnly}
+                          disabled={busy || poolSoftOrHardPaused || sweepingSession || isWatchOnly}
                           onClick={() => void handleSweepSessionToPool()}
                         >
                           {sweepingSession ? <Loader2 size={13} className="spin" /> : <ArrowDownToLine size={13} />}
@@ -13264,7 +13647,7 @@ export function LiveWalletVault({
                           />
                           <div>
                             <span className="lv-checkbox-title">Unwrap WSOL to native SOL atomically (WITHDRAW_FLAG_UNWRAP_WSOL)</span>
-                            <span>Enabled by default via a 1-shot <code>audren_unwrap</code> PDA and works even when the pool is paused. Uncheck to withdraw raw SPL WSOL.</span>
+                            <span>Enabled by default via a 1-shot <code>audren_unwrap</code> PDA and works during operational soft pauses (halted only under cryptographic hard freeze). Uncheck to withdraw raw SPL WSOL.</span>
                           </div>
                         </label>
                       )}
@@ -13369,7 +13752,7 @@ export function LiveWalletVault({
                               <button
                                 type="button"
                                 className="lv-mini-btn"
-                                disabled={busy || isWatchOnly || rootHistoryMigrationInProgress}
+                                disabled={busy || poolSoftOrHardPaused || isWatchOnly || rootHistoryMigrationInProgress}
                                 onClick={() => handleBatchMergeNotes(activeMintStr)}
                               >
                                 <Layers size={13} /> Consolidate up to 4 pairs ({activeMintNotes.length} {activeMintMeta.symbol} notes)
@@ -13593,6 +13976,19 @@ export function LiveWalletVault({
                         onChange={(e) => setBackupPassphrase(e.target.value)}
                         placeholder="Passphrase (min 8 chars)"
                       />
+                      {!isWatchOnly && seedBytes && (
+                        <input
+                          id="lv-unlocked-backup-passphrase-confirm"
+                          name="backupPassphraseUnlockedConfirm"
+                          aria-label="Confirm backup passphrase"
+                          autoComplete="off"
+                          type="password"
+                          className="lv-input"
+                          value={backupPassphraseConfirm}
+                          onChange={(e) => setBackupPassphraseConfirm(e.target.value)}
+                          placeholder="Confirm passphrase (for export)"
+                        />
+                      )}
                       <input
                         id="lv-unlocked-birthday-slot"
                         name="restoreBirthdaySlotUnlocked"
@@ -13608,7 +14004,14 @@ export function LiveWalletVault({
                         <button
                           type="button"
                           className="lv-mini-btn"
-                          disabled={busy || connecting || backupPassphrase.length < 8}
+                          disabled={
+                            busy ||
+                            exportingBackup ||
+                            syncing ||
+                            connecting ||
+                            backupPassphrase.length < 8 ||
+                            backupPassphrase !== backupPassphraseConfirm
+                          }
                           onClick={handleExportBackup}
                         >
                           <Download size={13} /> Export
@@ -13653,7 +14056,7 @@ export function LiveWalletVault({
                           setSyncError(null)
                           setBackupStatus('Cleared local cache; rescanning from birthday slot...')
                           void syncVault(keys, targetCluster, null, walletScope, {
-                            birthdaySlot: birthdayByCluster[targetCluster],
+                            birthdaySlot: subaccountIndex === 0 ? birthdayByCluster[targetCluster] : 0n,
                             resetStore: true,
                             source: unlockSourceRef.current,
                           })
@@ -13662,6 +14065,11 @@ export function LiveWalletVault({
                         Clear cache
                       </button>
                     </form>
+                    {backupPassphraseConfirm.length > 0 && backupPassphrase !== backupPassphraseConfirm && (
+                      <p className="lv-backup-status" style={{ color: 'var(--danger, #b42318)' }}>
+                        Passphrases do not match.
+                      </p>
+                    )}
                     {backupStatus && <p className="lv-backup-status mono">{backupStatus}</p>}
                   </div>
                 </>
@@ -13690,7 +14098,7 @@ export function LiveWalletVault({
                       setAllNotes([])
                       setSyncError(null)
                       void syncVault(keys, targetCluster, null, walletScope, {
-                        birthdaySlot: birthdayByCluster[targetCluster],
+                        birthdaySlot: subaccountIndex === 0 ? birthdayByCluster[targetCluster] : 0n,
                         resetStore: true,
                         source: unlockSourceRef.current,
                       })

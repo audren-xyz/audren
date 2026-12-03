@@ -1,7 +1,7 @@
 import type { AggregatorId, Cluster } from './types'
 import type { RelayGuard } from './policy/guard-do'
 import type { FullViewingKey } from '@audren-xyz/sdk'
-import { formatAudrenAddress } from '@audren-xyz/sdk'
+import { formatAudrenAddress, validateNk } from '@audren-xyz/sdk'
 
 export interface Env {
   RELAY_GUARD: DurableObjectNamespace<RelayGuard>
@@ -425,6 +425,7 @@ export function getRelayerFvk(
     const viewSk = hexToBytes32(obj.viewSkHex ?? obj.viewSk)
     const viewPk = hexToBytes32(obj.viewPkHex ?? obj.viewPk)
     if (!spendPk || !nk || !viewSk || !viewPk) return null
+    validateNk(nk)
     const fvk: FullViewingKey = { spendPk, nk, viewSk, viewPk }
     return { fvk, shieldedAddress: formatAudrenAddress(spendPk, viewPk) }
   } catch {

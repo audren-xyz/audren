@@ -6,7 +6,7 @@ import { breadcrumbList, jsonLdScript, pageAlternates } from '@/lib/seo'
 export const metadata: Metadata = {
   title: 'Solana MASP Specification: BN254 Groth16 & sBPFv3',
   description:
-    `Formal Audren ${AUDREN.releaseTag} specification: 4-ary Depth-20 MASP, 17,861-R1CS BN254 Groth16 circuit, inline GlobalRootHistory, 9 instruction tags, and CU limits.`,
+    `Formal Audren ${AUDREN.releaseTag} specification: 4-ary Depth-20 MASP, 17,861-R1CS BN254 Groth16 circuit, inline GlobalRootHistory, 10 instruction tags, and CU limits.`,
   alternates: pageAlternates('https://audren.xyz/architecture/'),
   openGraph: {
     title: 'Solana MASP Specification: BN254 Groth16 & sBPFv3 · Audren',
@@ -21,7 +21,7 @@ export const metadata: Metadata = {
     card: 'summary_large_image',
     title: 'Solana MASP Specification: BN254 Groth16 & sBPFv3 · Audren',
     description:
-      'Formal binary layout, 17,861-R1CS BN254 Groth16 circuit, inline GlobalRootHistory, 9 instruction tags, and security invariants on Solana.',
+      'Formal binary layout, 17,861-R1CS BN254 Groth16 circuit, inline GlobalRootHistory, 10 instruction tags, and security invariants on Solana.',
     images: ['/og-image.png'],
   },
 }

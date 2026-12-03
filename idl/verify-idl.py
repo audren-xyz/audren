@@ -105,13 +105,13 @@ def main() -> None:
     prog = expected_codama["program"]
     defined = {dt["name"]: dt for dt in prog["definedTypes"]}
 
-    # 2. Verify all 9 instruction tags 0..=8
+    # 2. Verify all 10 instruction tags 0..=9
     ix_tags = sorted(ix["discriminators"][0]["constant"]["value"]["number"] for ix in prog["instructions"])
     assert ix_tags == list(range(len(core["tags"]))), f"Instruction tag gap: {ix_tags}"
-    assert len(ix_tags) == 9, f"Expected 9 instructions, found {len(ix_tags)}"
+    assert len(ix_tags) == 10, f"Expected 10 instructions, found {len(ix_tags)}"
     assert len(expected_anchor["instructions"]) == len(core["tags"])
 
-    # 3. Verify all 33 error codes 6000..=6032
+    # 3. Verify all 34 error codes 6000..=6033
     codama_errs = [(e["code"], e["name"].lower()) for e in prog["errors"]]
     core_errs = [(code, name.lower()) for name, code in core["errors"]]
     assert codama_errs == core_errs, "Codama errors do not match AudrenError"
@@ -128,6 +128,8 @@ def main() -> None:
         "memoPage": core["lengths"]["MEMO_PAGE_LEN"],
         "nullifierPage": core["lengths"]["NF_PAGE_LEN"],
         "globalRootHistory": core["lengths"]["ROOT_HISTORY_LEN"],
+        "poolGuardian": core["lengths"]["GUARDIAN_LEN"],
+        "vaultGuard": core["lengths"]["VAULT_GUARD_LEN"],
     }
     actual_account_names = {acc["name"] for acc in prog["accounts"]}
     assert actual_account_names == set(expected_sizes.keys()), (
@@ -183,12 +185,12 @@ def main() -> None:
             f"Anchor account {a_name} size {disc_len}+{body_len} != layout.rs {expected_sizes[codama_name]}"
         )
 
-    # 5. Verify all 12 PDA constant seeds match crates/audren-core/src/lib.rs
+    # 5. Verify all 14 PDA constant seeds match crates/audren-core/src/lib.rs
     pda_names = {p["name"] for p in prog["pdas"]}
     pda_prefixes = {p["seeds"][0]["value"]["data"] for p in prog["pdas"]}
     core_seeds = set(core["seeds"].values())
     assert pda_prefixes == core_seeds, f"PDA seeds mismatch: {pda_prefixes ^ core_seeds}"
-    assert len(pda_prefixes) == 12, f"Expected 12 PDA seeds, found {len(pda_prefixes)}"
+    assert len(pda_prefixes) == 14, f"Expected 14 PDA seeds, found {len(pda_prefixes)}"
 
     # 6. Verify instruction pdaValueNode links reference valid PDAs and have no duplicate Explorer rows
     seen_acc_to_pda: dict[str, str] = {}
@@ -336,6 +338,8 @@ def main() -> None:
     for len_key in (
         "POOL_STATE_LEN",
         "SENTINEL_LEN",
+        "GUARDIAN_LEN",
+        "VAULT_GUARD_LEN",
         "LANE_STATE_LEN",
         "SUBTREE_PAGE_LEN",
         "SUBROOT_PAGE_LEN",
@@ -373,7 +377,7 @@ def main() -> None:
             f"SDK constants.ts {dom_name} drifted from crates/audren-core ({dom_val}n)"
         )
     for ctx_name, ctx_val in re.findall(
-        r'pub const ((?:ASSET_ID|CTX|KDF)_DOMAIN[A-Z0-9_]*):\s*&\[u8\]\s*=\s*b"([^"]+)";', core_ix_src
+        r'pub const ((?:ASSET_ID|CTX|KDF|SOUNDNESS_CANARY)_DOMAIN[A-Z0-9_]*):\s*&\[u8\]\s*=\s*b"([^"]+)";', core_ix_src
     ):
         assert f"export const {ctx_name} = '{ctx_val}';" in sdk_consts, (
             f"SDK constants.ts {ctx_name} drifted from crates/audren-core ('{ctx_val}')"
@@ -418,6 +422,11 @@ def main() -> None:
         "UPDATE_POOL_PROPOSE_AUTHORITY",
         "UPDATE_POOL_ACCEPT_AUTHORITY",
         "UPDATE_POOL_RENOUNCE_AUTHORITY",
+        "UPDATE_POOL_SET_GUARDIAN",
+        "UPDATE_POOL_SET_VAULT_GUARD",
+        "PAUSE_OPEN",
+        "PAUSE_SOFT",
+        "PAUSE_HARD_FREEZE",
         "GROTH16_PROOF_LEN",
         "MEMO_NOTES_PER_PAGE",
         "MEMO_PLAINTEXT_LEN",
@@ -429,6 +438,7 @@ def main() -> None:
         "ROOT_ENTRY_LEN",
         "DEFAULT_ROOT_EPOCH_INTERVAL",
         "MAX_ROOT_EPOCH_INTERVAL",
+        "MAX_VAULT_GUARD_WINDOW_SLOTS",
         "ROOT_RING_SLOT",
         "ROOT_RING_EPOCH",
         "CU_LIMIT_INIT_POOL",
@@ -442,10 +452,12 @@ def main() -> None:
         "CU_LIMIT_TRANSACT_WITHDRAW",
         "CU_LIMIT_TRANSACT_WITHDRAW_HOOK",
         "CU_LIMIT_EXEC_VIA_ESCROW_BASE",
+        "CU_LIMIT_TRIP_SOUNDNESS_CANARY",
         "PL_OFF_ROOT_EPOCH_INTERVAL",
         "PL_OFF_RESERVED_24",
         "PL_OFF_VAULT_AUTH_BUMP",
         "PL_OFF_PENDING_AUTHORITY",
+        "PL_OFF_AUTHORITY_EPOCH",
         "RT_OFF_MAGIC",
         "RT_OFF_VERSION",
         "RT_OFF_BUMP",
@@ -473,7 +485,7 @@ def main() -> None:
         sv = parse_const_val(sdk_consts, sym, "ts")
         assert rv == sv, f"Wire constant {sym} drifted: rust={rv}, sdk={sv}"
     for dynamic_sym in sorted(
-        set(re.findall(r"pub const ((?:CU_LIMIT|RT_OFF)_[A-Z0-9_]+):", core_ix_src))
+        set(re.findall(r"pub const ((?:CU_LIMIT|RT_OFF|GD_OFF|VG_OFF)_[A-Z0-9_]+):", core_ix_src))
     ):
         rv = parse_const_val(core_ix_src, dynamic_sym, "rust")
         sv = parse_const_val(sdk_consts, dynamic_sym, "ts")
@@ -484,6 +496,24 @@ def main() -> None:
     assert parse_const_val(sdk_consts, "MEMO_ENTRY_WIRE_LEN", "ts") == 106, (
         "SDK constants.ts MEMO_ENTRY_WIRE_LEN drifted from 106"
     )
+
+    # 12b. Cross-check polymorphic UpdatePool (actions 4 & 5) account order between program/src/lib.rs and Codama IDL
+    prog_lib_src = (ROOT / "program" / "src" / "lib.rs").read_text(encoding="utf-8")
+    assert "let [authority, _pool_acc, guardian_acc, sys_prog, ..] = accounts" in prog_lib_src, (
+        "program/src/lib.rs ix_update_pool_set_guardian account order drifted from Codama IDL"
+    )
+    assert "let [authority, _pool_acc, guard_acc, mint_acc, sys_prog, ..] = accounts" in prog_lib_src, (
+        "program/src/lib.rs ix_update_pool_set_vault_guard account order drifted from Codama IDL"
+    )
+    upd_ix = next(ix for ix in prog["instructions"] if ix["name"] == "updatePool")
+    upd_acc_names = [a["name"] for a in upd_ix["accounts"]]
+    assert upd_acc_names == [
+        "signer",
+        "poolState",
+        "guardianOrGuard",
+        "mintOrSystemProgram",
+        "systemProgram",
+    ], f"Codama updatePool account list drifted: {upd_acc_names}"
 
     relay_audren = (ROOT / "apps" / "relay" / "src" / "solana" / "audren.ts").read_text()
     assert "@audren-xyz/sdk" in relay_audren, "apps/relay/src/solana/audren.ts must import canonical helpers from @audren-xyz/sdk"
@@ -766,7 +796,7 @@ def main() -> None:
 
     ffi_src = (ROOT / "crates" / "audren-ffi" / "src" / "lib.rs").read_text(encoding="utf-8")
     ffi_exports = re.findall(r"#\[uniffi::export(?:\([^\n]*\))?\](?:\s*#\[[^\]]+\])*\s*pub fn (\w+)\s*\(", ffi_src)
-    assert len(ffi_exports) >= 74, f"Expected >= 74 UniFFI exports, found {len(ffi_exports)}"
+    assert len(ffi_exports) >= 86, f"Expected >= 86 UniFFI exports, found {len(ffi_exports)}"
     swift_gen = (ROOT / "packages" / "swift" / "Sources" / "AudrenSDK" / "AudrenSDK.swift").read_text(encoding="utf-8")
     kotlin_gen = (ROOT / "packages" / "kotlin" / "src" / "main" / "kotlin" / "xyz" / "audren" / "sdk" / "audren_ffi.kt").read_text(encoding="utf-8")
     for fn_snake in ffi_exports:
@@ -778,7 +808,18 @@ def main() -> None:
         assert f"fun `{fn_camel}`(" in kotlin_gen or f"fun {fn_camel}(" in kotlin_gen, (
             f"Kotlin binding missing UniFFI export `{fn_snake}` -> `{fn_camel}` (run ./scripts/build-mobile-sdks.sh bindings)"
         )
-    for sensitive_type in ("FfiAudrenKeys", "FfiDefiSessionKeypair", "FfiFullViewingKey", "FfiProveHoldingsParams"):
+    for sensitive_type in (
+        "FfiAudrenKeys",
+        "FfiDefiSessionKeypair",
+        "FfiFullViewingKey",
+        "FfiProveHoldingsParams",
+        "FfiEncryptedMemo",
+        "FfiDynamicMemoPrep",
+        "FfiDecryptedMemo",
+        "FfiDepositParams",
+        "FfiExecCtxHashParams",
+        "FfiExecViaEscrowParams",
+    ):
         assert f'"{sensitive_type}(' in kotlin_gen and "<REDACTED>" in kotlin_gen, (
             f"Kotlin binding missing <REDACTED> toString() for {sensitive_type} (run ./scripts/build-mobile-sdks.sh bindings)"
         )
@@ -786,10 +827,18 @@ def main() -> None:
             f"Swift binding missing <REDACTED> CustomStringConvertible for {sensitive_type} (run ./scripts/build-mobile-sdks.sh bindings)"
         )
 
-    dead_api_re = re.compile(r"\b(fetchRelayerInfo|submitToRelayer)\b")
-    for md in md_files:
-        m_dead = dead_api_re.search(md.read_text(encoding="utf-8"))
-        assert not m_dead, f"Stale/non-existent SDK symbol `{m_dead.group(0)}` in {md.relative_to(ROOT)}"
+    dead_api_re = re.compile(
+        r"\b(fetchRelayerInfo|submitToRelayer|MemoVerificationFvk|prepareDynamicSwapMemo|prepare_dynamic_swap_memo|audren_vault_guard)\b"
+    )
+    for path in ROOT.rglob("*"):
+        if not path.is_file() or path.suffix not in {".rs", ".ts", ".tsx", ".mjs", ".swift", ".kt", ".md", ".txt"}:
+            continue
+        if any(part in skip_dirs for part in path.parts):
+            continue
+        if path == Path(__file__).resolve():
+            continue
+        m_dead = dead_api_re.search(path.read_text(encoding="utf-8", errors="ignore"))
+        assert not m_dead, f"Deleted/non-existent SDK symbol `{m_dead.group(0)}` in {path.relative_to(ROOT)}"
 
     dev_tsx = (ROOT / "apps" / "web" / "components" / "DevelopersExperience.tsx").read_text(encoding="utf-8")
     for tab_id in ("ts:", "rust:", "swift:", "kotlin:"):

@@ -24,7 +24,12 @@ import {
   TOTAL_DEPTH_4ARY,
   ZERO_HASHES_4ARY,
 } from './constants.js';
-import { encodePaymentId, tryDecryptAndVerifyMemoEntry, type DecryptedMemo } from './crypto.js';
+import {
+  deriveSelfMemoKey,
+  encodePaymentId,
+  tryDecryptAndVerifyMemoEntryWithKey,
+  type DecryptedMemo,
+} from './crypto.js';
 import type { FullViewingKey, SelectiveDisclosureProof } from './keys.js';
 import { fvkRealNullifier, fvkStealthOwner } from './keys.js';
 import {
@@ -1151,55 +1156,80 @@ export class CompactWalletStore {
       ? lane.frontierLeaves.map((b) => frFromBeBytesStrict(b))
       : null;
 
+    // Validate FVK unconditionally (even when `memoPages` is empty) in Phase 1 before any
+    // state mutation so malformed/all-zero `fvk.nk`, non-canonical `spendPk`, or bad `viewSk`
+    // fails CLOSED instead of mutating lane/note state.
+    if (
+      !fvk ||
+      typeof fvk !== 'object' ||
+      !(fvk.viewSk instanceof Uint8Array) ||
+      fvk.viewSk.byteLength !== 32
+    ) {
+      throw new RangeError('ingestLanePages requires fvk.viewSk as a 32-byte Uint8Array');
+    }
+    frFromBeBytesStrict(fvk.spendPk);
+    frFromBeBytesStrict(fvk.nk);
+    let selfMemoKey: Uint8Array | null = null;
     if (memoMap.size > 0) {
-      frFromBeBytesStrict(fvk.spendPk);
-      frFromBeBytesStrict(fvk.nk);
+      // Derive `selfMemoKey` ONCE in Phase 1 (also validates non-zero canonical `fvk.nk`).
+      selfMemoKey = deriveSelfMemoKey(fvk.nk);
+    } else {
+      // Still validate non-zero canonical `fvk.nk` upfront even when zero MemoPages were passed.
+      const probeSmk = deriveSelfMemoKey(fvk.nk);
+      probeSmk.fill(0);
     }
 
     // Phase 2: All inputs validated cleanly — commit memos, subroots, freezes, frontiers, & NFs.
     let discovered = 0;
-    for (;;) {
-      const leafIdx = lane.nextMemoLeaf;
-      if (leafIdx >= MAX_LEAVES_PER_LANE) break;
-      const mSeq = leafIdx / BigInt(MEMO_NOTES_PER_PAGE);
-      const mSlot = Number(leafIdx % BigInt(MEMO_NOTES_PER_PAGE));
-      const mPage = memoMap.get(mSeq);
-      if (!mPage || mSlot >= mPage.count) break;
+    try {
+      if (selfMemoKey !== null) {
+        for (;;) {
+          const leafIdx = lane.nextMemoLeaf;
+          if (leafIdx >= MAX_LEAVES_PER_LANE) break;
+          const mSeq = leafIdx / BigInt(MEMO_NOTES_PER_PAGE);
+          const mSlot = Number(leafIdx % BigInt(MEMO_NOTES_PER_PAGE));
+          const mPage = memoMap.get(mSeq);
+          if (!mPage || mSlot >= mPage.count) break;
 
-      const sSeq = leafIdx / BigInt(SUBTREE_LEAVES);
-      const sSlot = Number(leafIdx % BigInt(SUBTREE_LEAVES));
-      const supplied = pageLeavesMap.get(sSeq)?.leaves;
-      const bestLeaves =
-        sSeq === lane.frontierSubSeq
-          ? supplied && supplied.length > lane.frontierLeaves.length
-            ? supplied
-            : lane.frontierLeaves
-          : supplied;
-      if (!bestLeaves || sSlot >= bestLeaves.length) break;
-      const cmBe = bestLeaves[sSlot]!;
+          const sSeq = leafIdx / BigInt(SUBTREE_LEAVES);
+          const sSlot = Number(leafIdx % BigInt(SUBTREE_LEAVES));
+          const supplied = pageLeavesMap.get(sSeq)?.leaves;
+          const bestLeaves =
+            sSeq === lane.frontierSubSeq
+              ? supplied && supplied.length > lane.frontierLeaves.length
+                ? supplied
+                : lane.frontierLeaves
+              : supplied;
+          if (!bestLeaves || sSlot >= bestLeaves.length) break;
+          const cmBe = bestLeaves[sSlot]!;
 
-      const entry = mPage.entries[mSlot]!;
-      const dec = tryDecryptAndVerifyMemoEntry(
-        fvk,
-        entry.viewTag,
-        entry.ephemeralPk,
-        entry.ciphertext,
-        cmBe!,
-      );
-      if (dec) {
-        if (
-          this.recordVerifiedMemo({
+          const entry = mPage.entries[mSlot]!;
+          const dec = tryDecryptAndVerifyMemoEntryWithKey(
             fvk,
-            laneId,
-            leafIdx,
-            decrypted: dec,
-            cmBe: cmBe!,
-          })
-        ) {
-          discovered++;
+            selfMemoKey,
+            entry.viewTag,
+            entry.ephemeralPk,
+            entry.ciphertext,
+            cmBe!,
+          );
+          if (dec) {
+            if (
+              this.recordVerifiedMemo({
+                fvk,
+                laneId,
+                leafIdx,
+                decrypted: dec,
+                cmBe: cmBe!,
+              })
+            ) {
+              discovered++;
+            }
+          }
+          lane.nextMemoLeaf = leafIdx + 1n;
         }
       }
-      lane.nextMemoLeaf = leafIdx + 1n;
+    } finally {
+      selfMemoKey?.fill(0);
     }
 
     const freezeNotesInPage = (

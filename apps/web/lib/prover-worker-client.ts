@@ -16,7 +16,7 @@ interface PendingJob {
   cleanupAbort?: () => void
 }
 
-export const PROVER_WORKER_URL = '/wasm/prover-worker.js?v=a0965dd0'
+export const PROVER_WORKER_URL = '/wasm/prover-worker.js?v=5ebc76a1'
 export const PROVER_WARM_TIMEOUT_MS = 30_000
 export const PROVER_PROVE_TIMEOUT_MS = 45_000
 

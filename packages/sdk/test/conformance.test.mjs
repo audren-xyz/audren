@@ -13,12 +13,16 @@ import {
   EPOCH_RING_LEN,
   MEMO_VERSION_V1,
   NUM_LANES,
+  PAUSE_HARD_FREEZE,
+  PAUSE_OPEN,
+  PAUSE_SOFT,
   PROTOCOL_VERSION,
   ROOTS_MAGIC,
   ROOT_HISTORY_LEN,
   ROOT_RING_EPOCH,
   SLOT_RING_LEN,
   TAG_INIT_ROOT_HISTORY,
+  TAG_TRIP_SOUNDNESS_CANARY,
   WSOL_MINT,
   ZERO_HASHES_4ARY,
   base58Decode,
@@ -30,15 +34,21 @@ import {
   computeNoteCommitment,
   computePublicInputHash,
   computeRealNullifier,
+  computeSoundnessCanaryPublicInput,
   computeSubtree256Root,
   computeSuperRoot4Ary,
   computeTransactCtxHash,
   decodeGlobalRootHistory,
+  decodePoolGuardian,
   decodePoolState,
+  decodeVaultGuard,
+  decayedVaultGuardUsed,
   deriveAssetId,
   deriveAssetIdBytes,
+  deriveDecoyKey,
   deriveDefiSessionKeypair,
   deriveEscrowPdaSync,
+  deriveGuardianPdaSync,
   deriveKeysFromSeed,
   deriveLanePdaSync,
   deriveLaneRentVaultPdaSync,
@@ -47,19 +57,24 @@ import {
   deriveNullifierPdaSync,
   derivePoolPdaSync,
   deriveRootsPdaSync,
+  deriveSelfMemoKey,
   deriveStealthOwner,
   deriveSubaccountKeys,
   deriveSubrootPdaSync,
   deriveSubtreePdaSync,
   deriveUnwrapPdaSync,
   deriveVaultAuthPdaSync,
+  deriveVaultGuardPdaSync,
   encryptNoteMemo,
+  encryptSelfNoteMemo,
+  evaluateVaultGuardOutflow,
   exportFullViewingKey,
   frToBeBytes,
   parseAudrenAddress,
   poseidon2,
   poseidon4,
-  prepareDynamicSwapMemo,
+  prepareDynamicNoteMemo,
+  prepareDynamicSelfNoteMemo,
   selectRootSnapshotForNotes,
   tryDecryptAndVerifyMemo,
   verifySelectiveDisclosureProof,
@@ -158,8 +173,8 @@ test('TypeScript @audren-xyz/sdk & @audren-xyz/sdk/prover WASM match spec/test-v
   badCm[31] ^= 1;
   assert.equal(tryDecryptAndVerifyMemo(fvk, memo, badCm), null);
 
-  // Domain-separated 72 B dynamic swap memo
-  const dyn = prepareDynamicSwapMemo(bob.viewPk, fromHex(vectors.memo.dyn_eph_secret_hex));
+  // Domain-separated 72 B dynamic note memo (X25519)
+  const dyn = prepareDynamicNoteMemo(bob.viewPk, fromHex(vectors.memo.dyn_eph_secret_hex));
   assert.equal(toHex(frToBeBytes(dyn.tweak)), vectors.memo.dyn_tweak_hex);
   assert.equal(toHex(frToBeBytes(dyn.blinding)), vectors.memo.dyn_blinding_hex);
   assert.equal(toHex(dyn.dynHead34), vectors.memo.dyn_head_34_hex);
@@ -175,13 +190,58 @@ test('TypeScript @audren-xyz/sdk & @audren-xyz/sdk/prover WASM match spec/test-v
   assert.equal(dynDec.amount, BigInt(vectors.memo.dyn_amount));
   assert.equal(toHex(dynDec.mint), vectors.memo.dyn_mint_hex);
 
+  // Track 2: Post-quantum symmetric nk-rooted self-memos & decoy key parity
+  const sm = vectors.self_memo;
+  assert.equal(toHex(deriveSelfMemoKey(alice.nkBytes)), sm.self_memo_key_hex);
+  assert.equal(toHex(deriveDecoyKey(alice.nkBytes)), sm.decoy_key_hex);
+  const selfEnc = encryptSelfNoteMemo(
+    alice.nkBytes,
+    fromHex(sm.ephemeral_seed_hex),
+    BigInt(sm.amount),
+    fromHex(sm.mint_hex),
+    fromHex(sm.payment_id_hex),
+  );
+  const selfStealth = deriveStealthOwner(alice.spendPk, selfEnc.tweak);
+  const selfCmBe = frToBeBytes(
+    computeNoteCommitment(selfStealth, deriveAssetId(fromHex(sm.mint_hex)), BigInt(sm.amount), selfEnc.blinding),
+  );
+  assert.equal(toHex(frToBeBytes(selfEnc.tweak)), sm.tweak_hex);
+  assert.equal(toHex(frToBeBytes(selfEnc.blinding)), sm.blinding_hex);
+  assert.equal(toHex(frToBeBytes(selfStealth)), sm.stealth_owner_hex);
+  assert.equal(toHex(selfCmBe), sm.commitment_hex);
+  assert.equal(toHex(selfEnc.memo), sm.memo_106_hex);
+  assert.equal(checkMemoViewTag(fvk, selfEnc.memo.subarray(0, 2), selfEnc.memo.subarray(2, 34)), true);
+  const selfDec = tryDecryptAndVerifyMemo(fvk, selfEnc.memo, selfCmBe);
+  assert.ok(selfDec);
+  assert.equal(selfDec.amount, BigInt(sm.amount));
+  assert.equal(toHex(selfDec.mint), sm.mint_hex);
+  assert.equal(toHex(selfDec.paymentId), sm.payment_id_hex);
+  assert.equal(selfDec.isDynamic, false);
+  // Bob cannot decrypt Alice's self-memo
+  assert.equal(tryDecryptAndVerifyMemo(bobFvk, selfEnc.memo, selfCmBe), null);
+
+  const selfDyn = prepareDynamicSelfNoteMemo(alice.nkBytes, fromHex(sm.dyn_ephemeral_seed_hex));
+  assert.equal(toHex(frToBeBytes(selfDyn.tweak)), sm.dyn_tweak_hex);
+  assert.equal(toHex(frToBeBytes(selfDyn.blinding)), sm.dyn_blinding_hex);
+  assert.equal(toHex(selfDyn.dynHead34), sm.dyn_head_34_hex);
+  assert.equal(toHex(selfDyn.dynMask72), sm.dyn_mask_72_hex);
+  const selfDynDec = tryDecryptAndVerifyMemo(
+    fvk,
+    fromHex(sm.dyn_stamped_memo_106_hex),
+    fromHex(sm.dyn_commitment_hex),
+  );
+  assert.ok(selfDynDec);
+  assert.equal(selfDynDec.isDynamic, true);
+  assert.equal(selfDynDec.amount, BigInt(sm.dyn_amount));
+  assert.equal(toHex(selfDynDec.mint), sm.dyn_mint_hex);
+
   // Low-order X25519 points MUST be rejected
   if (vectors.low_order_x25519) {
     for (const badHex of [vectors.low_order_x25519.all_zero_epk_hex, vectors.low_order_x25519.order_8_epk_hex]) {
       const badEpk = fromHex(badHex);
-      assert.equal(checkMemoViewTag(alice.viewSk, new Uint8Array(2), badEpk), false);
+      assert.equal(checkMemoViewTag(fvk, new Uint8Array(2), badEpk), false);
       assert.throws(() => encryptNoteMemo(badEpk, ephSec, 1n, wsolMintBytes));
-      assert.throws(() => prepareDynamicSwapMemo(badEpk, ephSec));
+      assert.throws(() => prepareDynamicNoteMemo(badEpk, ephSec));
     }
   }
 
@@ -199,7 +259,7 @@ test('TypeScript @audren-xyz/sdk & @audren-xyz/sdk/prover WASM match spec/test-v
   assert.equal(verifySelectiveDisclosureProof(sd, cmBe), true);
   assert.equal(verifySelectiveDisclosureProof(sd, badCm), false);
 
-  // 6. All 12 canonical v1 PDAs (`audren_*`)
+  // 6. All 14 canonical v1 PDAs (`audren_*`)
   const nfSample = frToBeBytes(computeRealNullifier(alice.nk, cm, (2n << 36n) | 5n));
   assert.equal(toHex(nfSample), vectors.pdas.nullifier_hex);
   const checkPda = (got, exp) => {
@@ -218,6 +278,8 @@ test('TypeScript @audren-xyz/sdk & @audren-xyz/sdk/prover WASM match spec/test-v
   checkPda(deriveNullifierPdaSync(0, nfSample), vectors.pdas.nullifier);
   checkPda(deriveEscrowPdaSync(0, 5), vectors.pdas.escrow);
   checkPda(deriveUnwrapPdaSync(0, nfSample), vectors.pdas.unwrap);
+  checkPda(deriveGuardianPdaSync(0), vectors.pdas.guardian);
+  checkPda(deriveVaultGuardPdaSync(0, WSOL_MINT), vectors.pdas.vault_guard_wsol);
 
   // 7. All 3 v1 ctx_hash transcripts (with vkId bound!)
   const ctxPriv = computeTransactCtxHash({
@@ -286,9 +348,46 @@ test('TypeScript @audren-xyz/sdk & @audren-xyz/sdk/prover WASM match spec/test-v
   assert.equal(decodedPool.noteRentFee, BigInt(vectors.pool_state.note_rent_fee));
   assert.equal(decodedPool.nfRentFee, BigInt(vectors.pool_state.nf_rent_fee));
   assert.equal(decodedPool.paused, vectors.pool_state.paused);
+  assert.equal(decodedPool.authorityEpoch, vectors.pool_state.authority_epoch);
   if (vectors.pool_state.pending_authority_b58) {
     assert.equal(base58Encode(decodedPool.pendingAuthority), vectors.pool_state.pending_authority_b58);
   }
+
+  // 8b. Track 1 Blast-Radius Protection (PoolGuardian, VaultGuard, Soundness Canary)
+  const br = vectors.blast_radius;
+  assert.equal(PAUSE_OPEN, br.pause_open);
+  assert.equal(PAUSE_SOFT, br.pause_soft);
+  assert.equal(PAUSE_HARD_FREEZE, br.pause_hard_freeze);
+  assert.equal(TAG_TRIP_SOUNDNESS_CANARY, br.tag_trip_soundness_canary);
+  assert.equal(AUDREN_ERRORS[br.err_outflow_cap_exceeded], 'OutflowCapExceeded');
+  assert.equal(
+    toHex(computeSoundnessCanaryPublicInput(AUDREN_PROGRAM_ID, 0, 0)),
+    br.soundness_canary_public_input_hex,
+  );
+  const decodedGuardian = decodePoolGuardian(fromHex(br.guardian_raw_hex));
+  assert.equal(decodedGuardian.bump, br.guardian_bump);
+  assert.equal(decodedGuardian.guardian, br.guardian_b58);
+  assert.equal(decodedGuardian.authorityEpoch, br.guardian_authority_epoch);
+  const decodedGuard = decodeVaultGuard(fromHex(br.vault_guard_raw_hex));
+  assert.equal(decodedGuard.bump, br.vault_guard_bump);
+  assert.equal(decodedGuard.enabled, br.vault_guard_enabled);
+  assert.equal(decodedGuard.maxOutflow, BigInt(br.vault_guard_max_outflow));
+  assert.equal(decodedGuard.windowSlots, BigInt(br.vault_guard_window_slots));
+  assert.equal(decodedGuard.usedOutflow, BigInt(br.vault_guard_used_outflow));
+  assert.equal(decodedGuard.lastSlot, BigInt(br.vault_guard_last_slot));
+  assert.equal(decodedGuard.maxSingleTx, BigInt(br.vault_guard_max_single_tx));
+  assert.equal(
+    decayedVaultGuardUsed(decodedGuard, BigInt(br.vault_guard_eval_slot)),
+    BigInt(br.vault_guard_expected_decayed_used),
+  );
+  const evalRes = evaluateVaultGuardOutflow(
+    decodedGuard,
+    BigInt(br.vault_guard_eval_amount),
+    BigInt(br.vault_guard_eval_slot),
+  );
+  assert.ok(evalRes);
+  assert.equal(evalRes.usedOutflow, BigInt(br.vault_guard_expected_new_used));
+  assert.equal(evalRes.lastSlot, BigInt(br.vault_guard_expected_new_slot));
 
   const rhVec = vectors.root_history;
   assert.equal(ROOT_HISTORY_LEN, rhVec.account_len);

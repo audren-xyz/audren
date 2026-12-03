@@ -35,6 +35,7 @@ import {
   PL_OFF_ACTIVE_LANES,
   PL_OFF_NF_RENT_FEE,
   PL_OFF_NOTE_RENT_FEE,
+  PL_OFF_PAUSED,
   PL_OFF_POOL_ID,
   PL_OFF_ROOT_EPOCH_INTERVAL,
   PL_OFF_VERSION,
@@ -933,6 +934,7 @@ function writeAscii(buf: Uint8Array, offset: number, text: string): void {
 
 function makePoolStateBytes(params: {
   poolId?: number
+  paused?: number
   activeLanes?: number
   rootEpochInterval?: bigint
   noteRentFee?: bigint
@@ -942,6 +944,7 @@ function makePoolStateBytes(params: {
   const dv = new DataView(buf.buffer)
   writeAscii(buf, 0, POOL_MAGIC)
   buf[PL_OFF_VERSION] = PROTOCOL_VERSION
+  buf[PL_OFF_PAUSED] = params.paused ?? 0
   buf[PL_OFF_ACTIVE_LANES] = params.activeLanes ?? 4
   dv.setUint32(PL_OFF_POOL_ID, params.poolId ?? 0, true)
   dv.setBigUint64(PL_OFF_ROOT_EPOCH_INTERVAL, params.rootEpochInterval ?? 32n, true)
@@ -11690,8 +11693,8 @@ test('v1.3.0 R1-F5: firewall allows 63..96-entry ExecViaEscrow (<= 64 unique tx 
   const escrowOutAta = deriveAssociatedTokenAddressSync(escrow1, USDC_MINT, CLASSIC_TOKEN_PROGRAM_ID).address
 
   // Build 48 router accounts where 18 duplicate escrow/mint/tokenProgram accounts + 30 distinct AMM accounts:
-  // Total payload.accounts = 24 Audren prefix + 48 router = 72 entries (in 63..96),
-  // while unique Solana v1 accounts = ~50 <= 64!
+  // Total payload.accounts = 25 Audren prefix (14 fixed + 6 input w/ vaultGuardIn + 5 output) + 48 router = 73 entries (in 63..96),
+  // while unique Solana v1 accounts = ~51 <= 64!
   const routerAccounts = [
     ...Array.from({ length: 18 }, (_, i) => ({
       pubkey:
@@ -11709,7 +11712,7 @@ test('v1.3.0 R1-F5: firewall allows 63..96-entry ExecViaEscrow (<= 64 unique tx 
       isWritable: i < 10,
     })),
   ]
-  const exec72 = buildExecViaEscrowInstruction({
+  const exec73 = buildExecViaEscrowInstruction({
     payer: relayerB58,
     poolId: 0,
     rootRingKind: ROOT_RING_EPOCH,
@@ -11741,34 +11744,34 @@ test('v1.3.0 R1-F5: firewall allows 63..96-entry ExecViaEscrow (<= 64 unique tx 
     routerAccounts,
     changeMemos: new Uint8Array(0),
   })
-  assert.equal(exec72.accounts.length, 72)
+  assert.equal(exec73.accounts.length, 73)
 
-  const verdict72 = validateRelaySubmission(
-    { instructionDataB64: toBase64(exec72.data), accounts: exec72.accounts },
+  const verdict73 = validateRelaySubmission(
+    { instructionDataB64: toBase64(exec73.data), accounts: exec73.accounts },
     relayerPubkey,
     allowedPre,
   )
-  assert.equal(verdict72.decodedAccounts.length, 72)
+  assert.equal(verdict73.decodedAccounts.length, 73)
 
   // Verify Solana Transaction v1 compiles cleanly with <= 64 unique accounts!
-  const signed72 = buildAndSignV1Transaction(
+  const signed73 = buildAndSignV1Transaction(
     relayerSecret,
     base58Encode(new Uint8Array(32).fill(0x7b)),
     [
       {
         programId: base58Decode(AUDREN_PROGRAM_ID),
-        accounts: verdict72.decodedAccounts,
-        data: verdict72.ixData,
+        accounts: verdict73.decodedAccounts,
+        data: verdict73.ixData,
       },
     ],
     { computeUnitLimit: 815_000, priorityFeeLamports: 5_000n },
   )
-  assert.ok(signed72.accountCount <= 64, `Expected <= 64 unique tx accounts, got ${signed72.accountCount}`)
+  assert.ok(signed73.accountCount <= 64, `Expected <= 64 unique tx accounts, got ${signed73.accountCount}`)
 
   // > 96 accounts MUST be rejected by firewall!
   const accounts97 = [
-    ...exec72.accounts,
-    ...Array.from({ length: 97 - exec72.accounts.length }, () => ({
+    ...exec73.accounts,
+    ...Array.from({ length: 97 - exec73.accounts.length }, () => ({
       pubkey: CLASSIC_TOKEN_PROGRAM_ID,
       isSigner: false,
       isWritable: false,
@@ -11778,7 +11781,7 @@ test('v1.3.0 R1-F5: firewall allows 63..96-entry ExecViaEscrow (<= 64 unique tx 
   assert.throws(
     () =>
       validateRelaySubmission(
-        { instructionDataB64: toBase64(exec72.data), accounts: accounts97 },
+        { instructionDataB64: toBase64(exec73.data), accounts: accounts97 },
         relayerPubkey,
         allowedPre,
       ),
@@ -13989,8 +13992,8 @@ test('v1.3.0 Wave2 Item 10D: ExecViaEscrow firewall rejects duplicate GlobalRoot
     (err: unknown) => err instanceof FirewallError && err.message.includes('GlobalRootHistory') && err.message.includes('accounts[12]'),
   )
 
-  // 2. `roots0Pda` placed in rollover slot `accounts[24]` (`nextMemo`, BEFORE `routerAccountsStartIdx = 25`) MUST be rejected!
-  const rootsInRollover = buildBaseExec(base58Encode(new Uint8Array(32).fill(0x55)), 24)
+  // 2. `roots0Pda` placed in rollover slot `accounts[25]` (`nextMemo`, BEFORE `routerAccountsStartIdx = 26`) MUST be rejected!
+  const rootsInRollover = buildBaseExec(base58Encode(new Uint8Array(32).fill(0x55)), 25)
   assert.throws(
     () =>
       validateRelaySubmission(
@@ -13998,7 +14001,7 @@ test('v1.3.0 Wave2 Item 10D: ExecViaEscrow firewall rejects duplicate GlobalRoot
         relayerPubkey,
         allowedPre,
       ),
-    (err: unknown) => err instanceof FirewallError && err.message.includes('GlobalRootHistory') && err.message.includes('accounts[24]'),
+    (err: unknown) => err instanceof FirewallError && err.message.includes('GlobalRootHistory') && err.message.includes('accounts[25]'),
   )
 })
 
@@ -19138,6 +19141,7 @@ test('v1.5.0 Relayer Hardening: protocol-neutral ExecViaEscrow flags, S-1/S-3/S-
     deriveSubrootPda,
     deriveSubtreePda,
     deriveUnwrapPda,
+    deriveVaultGuardPda,
   } = await import('../src/solana/audren')
 
   const relayerSecret = new Uint8Array(32).fill(0x5a)
@@ -19215,12 +19219,17 @@ test('v1.5.0 Relayer Hardening: protocol-neutral ExecViaEscrow flags, S-1/S-3/S-
       { pubkey: escrowPda, isSigner: false, isWritable: true },
       { pubkey: opts.targetProg ?? routerProg, isSigner: false, isWritable: false },
       { pubkey: '11111111111111111111111111111111', isSigner: false, isWritable: false },
-      // Input leg
+      // Input leg (6 accounts incl. mandatory writable vaultGuardIn)
       { pubkey: vaultAuth, isSigner: false, isWritable: false },
       { pubkey: opts.inMint ?? WSOL_MINT, isSigner: false, isWritable: false },
       { pubkey: opts.inVault ?? vaultWsol, isSigner: false, isWritable: true },
       { pubkey: opts.inEscrow ?? escrowWsol, isSigner: false, isWritable: true },
       { pubkey: CLASSIC_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+      {
+        pubkey: base58Encode(deriveVaultGuardPda(0, base58Decode(opts.inMint ?? WSOL_MINT)).address),
+        isSigner: false,
+        isWritable: true,
+      },
       // Output leg
       { pubkey: vaultAuth, isSigner: false, isWritable: false },
       { pubkey: opts.outMint ?? WSOL_MINT, isSigner: false, isWritable: false },
@@ -19697,4 +19706,740 @@ test('Gateway v1 parity & hardening: redacted balanceSol, admin-gated /v1/stats 
   assert.equal(worstAt500?.maxFee, 5_000n)
   const worstNull = parseWorstCaseToken2022TransferFee(t22Buf, null)
   assert.equal(worstNull?.bps, 350n)
+})
+
+test('v1.6.0 Track 1+2: VaultGuard mandatory writable accounts, Guardian/VaultGuard firewall isolation, Tag 9 rejection, & cm2 X25519 vs PQ self-memo rejection', async () => {
+  const {
+    TAG_TRIP_SOUNDNESS_CANARY,
+    deriveGuardianPda,
+    deriveVaultGuardPda,
+    verifyShieldedCm2RelayerFee,
+  } = await import('../src/solana/audren')
+  const {
+    TOKEN_2022_PROGRAM_ID,
+    computeNoteCommitment,
+    deriveStealthOwner,
+    deriveAssetId,
+    deriveKeysFromSeed,
+    encryptNoteMemo,
+    encryptSelfNoteMemo,
+    prepareDynamicNoteMemo,
+    exportFullViewingKey,
+    frToBeBytes,
+    buildTripSoundnessCanaryInstruction,
+  } = await import('@audren-xyz/sdk')
+
+  const guardian0B58 = base58Encode(deriveGuardianPda(0).address)
+  const wsolGuardB58 = base58Encode(deriveVaultGuardPda(0, base58Decode(WSOL_MINT)).address)
+  const usdcGuardB58 = base58Encode(deriveVaultGuardPda(0, base58Decode(USDC_MINT)).address)
+  const vaultAuth = deriveVaultAuthPdaSync(0).address
+  const recipientOwner = base58Encode(new Uint8Array(32).fill(0x41))
+  const recipientWsolAta = deriveAssociatedTokenAddressSync(
+    recipientOwner,
+    WSOL_MINT,
+    CLASSIC_TOKEN_PROGRAM_ID,
+  ).address
+  const relayerWsolAta = deriveAssociatedTokenAddressSync(
+    relayerB58,
+    WSOL_MINT,
+    CLASSIC_TOKEN_PROGRAM_ID,
+  ).address
+
+  // 1. Transact(PUBLIC) classic SPL withdraw: accounts[18] MUST be writable VaultGuard PDA
+  const validSplWithdraw = buildTransactInstruction({
+    payer: relayerB58,
+    poolId: 0,
+    rootRingKind: ROOT_RING_EPOCH,
+    rootRingIdx: 0,
+    outLaneId: 0,
+    outSubSeq: 0n,
+    outRootSeq: 0n,
+    outMemoSeq: 0n,
+    outNfSeq: 0n,
+    outputMask: 0,
+    assetMode: ASSET_MODE_PUBLIC,
+    proof192: dummyProof,
+    nf0: new Uint8Array(32).fill(0xa1),
+    nf1: new Uint8Array(32),
+    cm0: new Uint8Array(32),
+    cm1: new Uint8Array(32),
+    cm2: new Uint8Array(32),
+    publicAmountOut: 50_000_000n,
+    relayerFeeAmount: 5_000_000n,
+    recipient: recipientWsolAta,
+    relayerFeeRecipient: relayerWsolAta,
+    publicOutflow: {
+      mint: WSOL_MINT,
+      vaultAta: deriveAssociatedTokenAddressSync(vaultAuth, WSOL_MINT, CLASSIC_TOKEN_PROGRAM_ID).address,
+      tokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
+    },
+    memosBytes: new Uint8Array(0),
+  })
+  assert.equal(validSplWithdraw.accounts.length, 19)
+  assert.equal(validSplWithdraw.accounts[18]!.pubkey, wsolGuardB58)
+  assert.equal(validSplWithdraw.accounts[18]!.isWritable, true)
+  const withdrawVerdict = validateRelaySubmission(
+    { instructionDataB64: toBase64(validSplWithdraw.data), accounts: validSplWithdraw.accounts },
+    relayerPubkey,
+    allowedPre,
+  )
+  assert.equal(withdrawVerdict.transactMeta?.vaultGuard, wsolGuardB58)
+  assert.equal(withdrawVerdict.transactMeta?.trailingHookAccountsStartIdx, 19)
+
+  // Missing / read-only / wrong-mint VaultGuard on Transact(PUBLIC) MUST fail closed
+  assert.throws(
+    () =>
+      validateRelaySubmission(
+        {
+          instructionDataB64: toBase64(validSplWithdraw.data),
+          accounts: validSplWithdraw.accounts.slice(0, 18),
+        },
+        relayerPubkey,
+        allowedPre,
+      ),
+    FirewallError,
+  )
+  assert.throws(
+    () =>
+      validateRelaySubmission(
+        {
+          instructionDataB64: toBase64(validSplWithdraw.data),
+          accounts: validSplWithdraw.accounts.map((a, i) => (i === 18 ? { ...a, isWritable: false } : a)),
+        },
+        relayerPubkey,
+        allowedPre,
+      ),
+    FirewallError,
+  )
+  assert.throws(
+    () =>
+      validateRelaySubmission(
+        {
+          instructionDataB64: toBase64(validSplWithdraw.data),
+          accounts: validSplWithdraw.accounts.map((a, i) => (i === 18 ? { ...a, pubkey: usdcGuardB58 } : a)),
+        },
+        relayerPubkey,
+        allowedPre,
+      ),
+    FirewallError,
+  )
+
+  // Trailing Token-2022 hook accounts on Transact(PUBLIC) MUST reject guardianPda and vaultGuard
+  const t22Mint = base58Encode(new Uint8Array(32).fill(0x52))
+  const t22GuardB58 = base58Encode(deriveVaultGuardPda(0, base58Decode(t22Mint)).address)
+  const validT22Withdraw = buildTransactInstruction({
+    payer: relayerB58,
+    poolId: 0,
+    rootRingKind: ROOT_RING_EPOCH,
+    rootRingIdx: 0,
+    outLaneId: 0,
+    outSubSeq: 0n,
+    outRootSeq: 0n,
+    outMemoSeq: 0n,
+    outNfSeq: 0n,
+    outputMask: 0,
+    assetMode: ASSET_MODE_PUBLIC,
+    proof192: dummyProof,
+    nf0: new Uint8Array(32).fill(0xa2),
+    nf1: new Uint8Array(32),
+    cm0: new Uint8Array(32),
+    cm1: new Uint8Array(32),
+    cm2: new Uint8Array(32),
+    publicAmountOut: 50_000_000n,
+    relayerFeeAmount: 5_000_000n,
+    recipient: deriveAssociatedTokenAddressSync(recipientOwner, t22Mint, TOKEN_2022_PROGRAM_ID).address,
+    relayerFeeRecipient: deriveAssociatedTokenAddressSync(relayerB58, t22Mint, TOKEN_2022_PROGRAM_ID).address,
+    publicOutflow: {
+      mint: t22Mint,
+      vaultAta: deriveAssociatedTokenAddressSync(vaultAuth, t22Mint, TOKEN_2022_PROGRAM_ID).address,
+      tokenProgram: TOKEN_2022_PROGRAM_ID,
+    },
+    memosBytes: new Uint8Array(0),
+  })
+  for (const forbidden of [guardian0B58, t22GuardB58]) {
+    assert.throws(
+      () =>
+        validateRelaySubmission(
+          {
+            instructionDataB64: toBase64(validT22Withdraw.data),
+            accounts: [
+              ...validT22Withdraw.accounts,
+              { pubkey: forbidden, isSigner: false, isWritable: false },
+            ],
+          },
+          relayerPubkey,
+          allowedPre,
+        ),
+      /trailing hook accounts/i,
+    )
+  }
+
+  // 2. ExecViaEscrow: mandatory writable vaultGuardIn & guardian/vaultGuard forbidden in router, preIx, setupAtas
+  const baseExec = buildTestExecSwapIx({
+    payerB58: relayerB58,
+    routerProg: JUPITER_V6_ROUTER,
+    feeAta: base58Encode(new Uint8Array(32).fill(0x9e)),
+    feeAtaWritable: false,
+    relayerFeeAmount: 0n,
+  })
+  const baseExecVerdict = validateRelaySubmission(
+    { instructionDataB64: toBase64(baseExec.data), accounts: baseExec.accounts },
+    relayerPubkey,
+    allowedPre,
+  )
+  assert.equal(baseExecVerdict.execMeta?.vaultGuardIn, wsolGuardB58)
+
+  // Read-only or wrong vaultGuardIn (index 19 = 14 fixed + 5 input) MUST fail
+  assert.throws(
+    () =>
+      validateRelaySubmission(
+        {
+          instructionDataB64: toBase64(baseExec.data),
+          accounts: baseExec.accounts.map((a, i) => (i === 19 ? { ...a, isWritable: false } : a)),
+        },
+        relayerPubkey,
+        allowedPre,
+      ),
+    FirewallError,
+  )
+  assert.throws(
+    () =>
+      validateRelaySubmission(
+        {
+          instructionDataB64: toBase64(baseExec.data),
+          accounts: baseExec.accounts.map((a, i) => (i === 19 ? { ...a, pubkey: usdcGuardB58 } : a)),
+        },
+        relayerPubkey,
+        allowedPre,
+      ),
+    FirewallError,
+  )
+  // Guardian / VaultGuard in router_accounts MUST fail
+  for (const forbidden of [guardian0B58, wsolGuardB58, usdcGuardB58]) {
+    assert.throws(
+      () =>
+        validateRelaySubmission(
+          {
+            instructionDataB64: toBase64(baseExec.data),
+            accounts: [...baseExec.accounts, { pubkey: forbidden, isSigner: false, isWritable: true }],
+          },
+          relayerPubkey,
+          allowedPre,
+        ),
+      /cannot reference Audren custody/i,
+    )
+  }
+  // Guardian / VaultGuard in preInstructions MUST fail
+  const klendProg = DEFAULT_ALLOWED_PRE_IX_PROGRAMS[0]!
+  for (const forbidden of [guardian0B58, wsolGuardB58, usdcGuardB58]) {
+    assert.throws(
+      () =>
+        validateRelaySubmission(
+          {
+            instructionDataB64: toBase64(baseExec.data),
+            accounts: baseExec.accounts,
+            preInstructions: [
+              {
+                programId: klendProg,
+                accounts: [{ pubkey: forbidden, isSigner: false, isWritable: true }],
+                data: toBase64(new Uint8Array([1, 2, 3, 4])),
+              },
+            ],
+          },
+          relayerPubkey,
+          allowedPre,
+        ),
+      /preInstructions\[\d+\] cannot reference/,
+    )
+  }
+
+  // 3. Tag 9 (TripSoundnessCanary) is permissionless on-chain and MUST be rejected by relayer firewall
+  const canaryIx = buildTripSoundnessCanaryInstruction({
+    poolId: 0,
+    proof192: dummyProof,
+  })
+  assert.equal(canaryIx.data[0], TAG_TRIP_SOUNDNESS_CANARY)
+  assert.throws(
+    () =>
+      validateRelaySubmission(
+        { instructionDataB64: toBase64(canaryIx.data), accounts: canaryIx.accounts },
+        relayerPubkey,
+        allowedPre,
+      ),
+    FirewallError,
+  )
+
+  // 4. getRelayerFvk rejects all-zero nk (fail-closed Track 2 validation)
+  const relayerKeys = deriveKeysFromSeed(new Uint8Array(32).fill(0x77))
+  const relayerFvk = exportFullViewingKey(relayerKeys)
+  const zeroNkEnv = {
+    MAINNET_RELAYER_FVK_JSON: JSON.stringify({
+      spendPkHex: toHex(relayerFvk.spendPk),
+      viewSkHex: toHex(relayerFvk.viewSk),
+      viewPkHex: toHex(relayerFvk.viewPk),
+      nkHex: '00'.repeat(32),
+    }),
+  } as Env
+  assert.equal(getRelayerFvk(zeroNkEnv, 'mainnet'), null, 'zero nk MUST fail closed to null')
+
+  // 5. verifyShieldedCm2RelayerFee accepts X25519 relayer-addressed fee memo and REJECTS Track 2 third-party PQ self-memo
+  const userKeys = deriveKeysFromSeed(new Uint8Array(32).fill(0x88))
+  const wsolMintBytes = base58Decode(WSOL_MINT)
+  const assetId = deriveAssetId(wsolMintBytes)
+  const feeAmount = 10_000_000n
+  const x25519Enc = encryptNoteMemo(
+    relayerKeys.viewPk,
+    new Uint8Array(32).fill(0x19),
+    feeAmount,
+    wsolMintBytes,
+  )
+  const cm2X25519 = frToBeBytes(
+    computeNoteCommitment(
+      deriveStealthOwner(relayerKeys.spendPk, x25519Enc.tweak),
+      assetId,
+      feeAmount,
+      x25519Enc.blinding,
+    ),
+  )
+  const okTx = buildTransactInstruction({
+    payer: relayerB58,
+    poolId: 0,
+    rootRingKind: ROOT_RING_EPOCH,
+    rootRingIdx: 0,
+    outLaneId: 0,
+    outSubSeq: 0n,
+    outRootSeq: 0n,
+    outMemoSeq: 0n,
+    outNfSeq: 0n,
+    outputMask: 0x04,
+    assetMode: ASSET_MODE_PRIVATE,
+    proof192: dummyProof,
+    nf0: new Uint8Array(32).fill(0xb1),
+    nf1: new Uint8Array(32),
+    cm0: new Uint8Array(32),
+    cm1: new Uint8Array(32),
+    cm2: cm2X25519,
+    publicAmountOut: 0n,
+    relayerFeeAmount: 0n,
+    memosBytes: x25519Enc.memo,
+  })
+  const okMeta = parseTransactMeta(
+    okTx.data,
+    okTx.accounts.map((a) => ({ pubkey: base58Decode(a.pubkey), isSigner: a.isSigner, isWritable: a.isWritable })),
+  )!
+  const verifiedFee = verifyShieldedCm2RelayerFee(relayerFvk, okMeta)
+  assert.ok(verifiedFee !== null)
+  assert.equal(verifiedFee.amount, feeAmount)
+  assert.equal(verifiedFee.mint, WSOL_MINT)
+
+  // Round 2 Audit: verifyShieldedCm2RelayerFee MUST reject Track 2 symmetric self-memo even when
+  // encrypted under relayerKeys.nkBytes (the relayer's OWN nk!) AND MUST reject X25519 dynamic XOR memos!
+  const ownSelfEnc = encryptSelfNoteMemo(
+    relayerKeys.nkBytes,
+    new Uint8Array(32).fill(0x29),
+    feeAmount,
+    wsolMintBytes,
+  )
+  const cm2OwnSelf = frToBeBytes(
+    computeNoteCommitment(
+      deriveStealthOwner(relayerKeys.spendPk, ownSelfEnc.tweak),
+      assetId,
+      feeAmount,
+      ownSelfEnc.blinding,
+    ),
+  )
+  const spoofOwnSelfTx = buildTransactInstruction({
+    payer: relayerB58,
+    poolId: 0,
+    rootRingKind: ROOT_RING_EPOCH,
+    rootRingIdx: 0,
+    outLaneId: 0,
+    outSubSeq: 0n,
+    outRootSeq: 0n,
+    outMemoSeq: 0n,
+    outNfSeq: 0n,
+    outputMask: 0x04,
+    assetMode: ASSET_MODE_PRIVATE,
+    proof192: dummyProof,
+    nf0: new Uint8Array(32).fill(0xb2),
+    nf1: new Uint8Array(32),
+    cm0: new Uint8Array(32),
+    cm1: new Uint8Array(32),
+    cm2: cm2OwnSelf,
+    publicAmountOut: 0n,
+    relayerFeeAmount: 0n,
+    memosBytes: ownSelfEnc.memo,
+  })
+  const spoofOwnSelfMeta = parseTransactMeta(
+    spoofOwnSelfTx.data,
+    spoofOwnSelfTx.accounts.map((a) => ({ pubkey: base58Decode(a.pubkey), isSigner: a.isSigner, isWritable: a.isWritable })),
+  )!
+  assert.equal(
+    verifyShieldedCm2RelayerFee(relayerFvk, spoofOwnSelfMeta),
+    null,
+    'Track 2 self-memo (even under relayer own nk) MUST NOT verify as a relayer cm2 fee note',
+  )
+
+  const dynPrep = prepareDynamicNoteMemo(relayerKeys.viewPk, new Uint8Array(32).fill(0x2a))
+  const dynPlain = new Uint8Array(72)
+  dynPlain.set(new TextEncoder().encode('AUD1DYN1'), 0)
+  new DataView(dynPlain.buffer).setBigUint64(8, feeAmount, true)
+  dynPlain.set(wsolMintBytes, 16)
+  const dynStamped = new Uint8Array(106)
+  dynStamped.set(dynPrep.dynHead34, 0)
+  for (let i = 0; i < 72; i++) dynStamped[34 + i] = dynPlain[i]! ^ dynPrep.dynMask72[i]!
+  const cm2Dyn = frToBeBytes(
+    computeNoteCommitment(
+      deriveStealthOwner(relayerKeys.spendPk, dynPrep.tweak),
+      assetId,
+      feeAmount,
+      dynPrep.blinding,
+    ),
+  )
+  const spoofDynTx = buildTransactInstruction({
+    payer: relayerB58,
+    poolId: 0,
+    rootRingKind: ROOT_RING_EPOCH,
+    rootRingIdx: 0,
+    outLaneId: 0,
+    outSubSeq: 0n,
+    outRootSeq: 0n,
+    outMemoSeq: 0n,
+    outNfSeq: 0n,
+    outputMask: 0x04,
+    assetMode: ASSET_MODE_PRIVATE,
+    proof192: dummyProof,
+    nf0: new Uint8Array(32).fill(0xb3),
+    nf1: new Uint8Array(32),
+    cm0: new Uint8Array(32),
+    cm1: new Uint8Array(32),
+    cm2: cm2Dyn,
+    publicAmountOut: 0n,
+    relayerFeeAmount: 0n,
+    memosBytes: dynStamped,
+  })
+  const spoofDynMeta = parseTransactMeta(
+    spoofDynTx.data,
+    spoofDynTx.accounts.map((a) => ({ pubkey: base58Decode(a.pubkey), isSigner: a.isSigner, isWritable: a.isWritable })),
+  )!
+  assert.equal(
+    verifyShieldedCm2RelayerFee(relayerFvk, spoofDynMeta),
+    null,
+    'X25519 dynamic XOR memo MUST NOT verify as a relayer cm2 fee note',
+  )
+
+  // 6. Round 1 Audit: Transact trailing hook accounts MUST reject vaultAta, feeRecipient, and nf0
+  const hookT22Mint = base58Encode(new Uint8Array(32).fill(0x55))
+  const t22VaultAta = deriveAssociatedTokenAddressSync(
+    deriveVaultAuthPdaSync(0).address,
+    hookT22Mint,
+    TOKEN_2022_PROGRAM_ID,
+  ).address
+  const t22RecipAta = deriveAssociatedTokenAddressSync(
+    base58Encode(new Uint8Array(32).fill(0x56)),
+    hookT22Mint,
+    TOKEN_2022_PROGRAM_ID,
+  ).address
+  const t22RelayerAta = deriveAssociatedTokenAddressSync(
+    relayerB58,
+    hookT22Mint,
+    TOKEN_2022_PROGRAM_ID,
+  ).address
+  const baseHookTx = buildTransactInstruction({
+    payer: relayerB58,
+    poolId: 0,
+    rootRingKind: ROOT_RING_EPOCH,
+    rootRingIdx: 0,
+    outLaneId: 0,
+    outSubSeq: 0n,
+    outRootSeq: 0n,
+    outMemoSeq: 0n,
+    outNfSeq: 0n,
+    outputMask: 0,
+    assetMode: ASSET_MODE_PUBLIC,
+    unwrapWsol: false,
+    publicOutflow: { mint: hookT22Mint, vaultAta: t22VaultAta, tokenProgram: TOKEN_2022_PROGRAM_ID },
+    recipient: t22RecipAta,
+    relayerFeeRecipient: t22RelayerAta,
+    proof192: dummyProof,
+    nf0: new Uint8Array(32).fill(0xc1),
+    nf1: new Uint8Array(32),
+    cm0: new Uint8Array(32),
+    cm1: new Uint8Array(32),
+    cm2: new Uint8Array(32),
+    publicAmountOut: 100_000n,
+    relayerFeeAmount: 5_000n,
+    memosBytes: new Uint8Array(0),
+    hookAccounts: [{ pubkey: t22VaultAta, isSigner: false, isWritable: false }],
+  })
+  for (const badHook of [t22VaultAta, t22RelayerAta, baseHookTx.accounts[3]!.pubkey]) {
+    const badAccs = [...baseHookTx.accounts.slice(0, -1), { pubkey: badHook, isSigner: false, isWritable: false }]
+    assert.throws(
+      () =>
+        validateRelaySubmission(
+          { instructionDataB64: toBase64(baseHookTx.data), accounts: badAccs },
+          relayerPubkey,
+          allowedPre,
+        ),
+      /Transact trailing hook accounts/,
+    )
+  }
+
+  // Round 2 Audit: Sponsored (relayerFeeAmount === 0n) Token-2022 TransferHook withdrawal where
+  // feeRecipient == SYSTEM_PROGRAM_ID MUST allow SYSTEM_PROGRAM_ID in trailing hook accounts,
+  // while STILL blocking rollover page PDAs (nextSub / nextMemo / nextNf)!
+  const sponsoredHookTx = buildTransactInstruction({
+    payer: relayerB58,
+    poolId: 0,
+    rootRingKind: ROOT_RING_EPOCH,
+    rootRingIdx: 0,
+    outLaneId: 0,
+    outSubSeq: 0n,
+    outRootSeq: 0n,
+    outMemoSeq: 0n,
+    outNfSeq: 0n,
+    rollover: { nextNfSeq: 1n },
+    outputMask: 0,
+    assetMode: ASSET_MODE_PUBLIC,
+    unwrapWsol: false,
+    publicOutflow: { mint: hookT22Mint, vaultAta: t22VaultAta, tokenProgram: TOKEN_2022_PROGRAM_ID },
+    recipient: t22RecipAta,
+    relayerFeeRecipient: SYSTEM_PROGRAM_ID,
+    proof192: dummyProof,
+    nf0: new Uint8Array(32).fill(0xc2),
+    nf1: new Uint8Array(32),
+    cm0: new Uint8Array(32),
+    cm1: new Uint8Array(32),
+    cm2: new Uint8Array(32),
+    publicAmountOut: 100_000n,
+    relayerFeeAmount: 0n,
+    memosBytes: new Uint8Array(0),
+    hookAccounts: [{ pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false }],
+  })
+  assert.doesNotThrow(() =>
+    validateRelaySubmission(
+      { instructionDataB64: toBase64(sponsoredHookTx.data), accounts: sponsoredHookTx.accounts },
+      relayerPubkey,
+      allowedPre,
+    ),
+  )
+  const nextNf1Pda = deriveNfPagePdaSync(0, 0, 1n).address
+  const badRolloverHookAccs = [
+    ...sponsoredHookTx.accounts.slice(0, -1),
+    { pubkey: nextNf1Pda, isSigner: false, isWritable: false },
+  ]
+  assert.throws(
+    () =>
+      validateRelaySubmission(
+        { instructionDataB64: toBase64(sponsoredHookTx.data), accounts: badRolloverHookAccs },
+        relayerPubkey,
+        allowedPre,
+      ),
+    /Transact trailing hook accounts/,
+  )
+
+  // 7. Round 1 Audit: handleRelaySubmit MUST enforce PoolState.paused (PAUSE_HARD_FREEZE & PAUSE_SOFT)
+  const relayerSecret = new Uint8Array(32).fill(0x41)
+  const submitRelayerPk = ed25519.getPublicKey(relayerSecret)
+  const submitRelayerB58 = base58Encode(submitRelayerPk)
+  const submitRelayerWsol = deriveAssociatedTokenAddressSync(
+    submitRelayerB58,
+    WSOL_MINT,
+    CLASSIC_TOKEN_PROGRAM_ID,
+  ).address
+  const submitVaultWsol = deriveAssociatedTokenAddressSync(
+    deriveVaultAuthPdaSync(0).address,
+    WSOL_MINT,
+    CLASSIC_TOKEN_PROGRAM_ID,
+  ).address
+  const submitRecipWsol = deriveAssociatedTokenAddressSync(
+    base58Encode(new Uint8Array(32).fill(0x57)),
+    WSOL_MINT,
+    CLASSIC_TOKEN_PROGRAM_ID,
+  ).address
+  const poolPdaB58 = derivePoolPdaSync(0).address
+  const lane0PdaB58 = deriveLanePdaSync(0, 0).address
+  const lane0RentB58 = deriveLaneRentVaultPdaSync(0, 0).address
+  const dummyPageBytes = new Uint8Array(64)
+
+  const runPauseCase = async (
+    pausedLevel: number,
+    ix: { data: Uint8Array; accounts: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }> },
+    extraEnv?: Partial<Env>,
+    simOverride?: { err: unknown; logs: string[] },
+  ) => {
+    const accMap = new Map<string, { bytes: Uint8Array; lamports: number; owner: string }>([
+      [submitRelayerB58, { bytes: new Uint8Array(0), lamports: 500_000_000, owner: SYSTEM_PROGRAM_ID }],
+      [submitRelayerWsol, { bytes: makeTokenAccountBytes(WSOL_MINT, submitRelayerB58, 0n), lamports: 2_039_280, owner: CLASSIC_TOKEN_PROGRAM_ID }],
+      [submitRecipWsol, { bytes: makeTokenAccountBytes(WSOL_MINT, base58Encode(new Uint8Array(32).fill(0x57)), 0n), lamports: 2_039_280, owner: CLASSIC_TOKEN_PROGRAM_ID }],
+      [poolPdaB58, { bytes: makePoolStateBytes({ paused: pausedLevel, noteRentFee: 1_000_000n, nfRentFee: 113_567n }), lamports: 2_000_000, owner: AUDREN_PROGRAM_ID }],
+      [lane0PdaB58, { bytes: makeLaneStateBytes({ laneId: 0, nextLeaf: 10n, nfCount: 10n }), lamports: 15_000_000, owner: AUDREN_PROGRAM_ID }],
+      [lane0RentB58, { bytes: new Uint8Array(16), lamports: 200_000_000, owner: AUDREN_PROGRAM_ID }],
+      [deriveSubtreePdaSync(0, 0, 0n).address, { bytes: dummyPageBytes, lamports: 58_352_640, owner: AUDREN_PROGRAM_ID }],
+      [deriveSubrootPdaSync(0, 0, 0n).address, { bytes: dummyPageBytes, lamports: 68_152_320, owner: AUDREN_PROGRAM_ID }],
+      [deriveMemoPdaSync(0, 0, 0n).address, { bytes: dummyPageBytes, lamports: 72_161_280, owner: AUDREN_PROGRAM_ID }],
+      [deriveNfPagePdaSync(0, 0, 0n).address, { bytes: dummyPageBytes, lamports: 68_152_320, owner: AUDREN_PROGRAM_ID }],
+    ])
+    let simCalled = false
+    const worker = await getWorker()
+    const RelayGuard = await getRelayGuardClass()
+    const harness = createSqliteDoHarness()
+    const realGuard = new RelayGuard(harness.ctx, {} as Env)
+    await harness.ready()
+    const realGuardNs = {
+      idFromName: () => ({} as DurableObjectId),
+      get: () => realGuard as unknown as DurableObjectStub<RelayGuard>,
+    } as unknown as DurableObjectNamespace<RelayGuard>
+    const env = {
+      RELAY_GUARD: realGuardNs,
+      MAINNET_RPC_URL: 'https://rpc.example.test',
+      MAINNET_RELAYER_SECRET_B64: toBase64(relayerSecret),
+      ...extraEnv,
+    } as Env
+    const res = await withMockFetch(
+      async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { method: string; params: unknown[] }
+        if (body.method === 'getMinimumBalanceForRentExemption') {
+          const sz = Number(body.params[0])
+          return Response.json({ jsonrpc: '2.0', id: 1, result: 6_960 * (sz + 128) })
+        }
+        if (body.method === 'getLatestBlockhash') {
+          return Response.json({ jsonrpc: '2.0', id: 1, result: { value: { blockhash: base58Encode(new Uint8Array(32).fill(0xd1)) } } })
+        }
+        if (body.method === 'getMultipleAccounts') {
+          const addrs = body.params[0] as string[]
+          return Response.json({
+            jsonrpc: '2.0',
+            id: 1,
+            result: {
+              context: { slot: 99_600 },
+              value: addrs.map((a) => {
+                const hit = accMap.get(a)
+                return hit ? { data: [toBase64(hit.bytes), 'base64'], lamports: hit.lamports, owner: hit.owner } : null
+              }),
+            },
+          })
+        }
+        if (body.method === 'simulateTransaction') {
+          simCalled = true
+          return Response.json({
+            jsonrpc: '2.0',
+            id: 1,
+            result: {
+              context: { slot: 99_600 },
+              value: simOverride ?? { err: { Custom: 6000 }, logs: [] },
+            },
+          })
+        }
+        throw new Error(`unexpected rpc ${body.method}`)
+      },
+      () =>
+        worker.fetch(
+          new Request('https://relay.audren.xyz/v1/relay/submit', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.99' },
+            body: JSON.stringify({
+              cluster: 'mainnet',
+              instructionDataB64: toBase64(ix.data),
+              accounts: ix.accounts,
+            }),
+          }),
+          env,
+        ),
+    )
+    return { status: res.status, body: (await res.json()) as { code?: string; error?: string }, simCalled }
+  }
+
+  const fullExitIx = buildTransactInstruction({
+    payer: submitRelayerB58,
+    poolId: 0,
+    rootRingKind: ROOT_RING_EPOCH,
+    rootRingIdx: 0,
+    outLaneId: 0,
+    outSubSeq: 0n,
+    outRootSeq: 0n,
+    outMemoSeq: 0n,
+    outNfSeq: 0n,
+    outputMask: 0,
+    assetMode: ASSET_MODE_PUBLIC,
+    unwrapWsol: false,
+    publicOutflow: { mint: WSOL_MINT, vaultAta: submitVaultWsol, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID },
+    recipient: submitRecipWsol,
+    relayerFeeRecipient: submitRelayerWsol,
+    proof192: dummyProof,
+    nf0: new Uint8Array(32).fill(0xd2),
+    nf1: new Uint8Array(32),
+    cm0: new Uint8Array(32),
+    cm1: new Uint8Array(32),
+    cm2: new Uint8Array(32),
+    publicAmountOut: 100_000_000n,
+    relayerFeeAmount: 5_000_000n,
+    memosBytes: new Uint8Array(0),
+  })
+  // PAUSE_HARD_FREEZE (2) MUST reject even a full exit with 503 POOL_HARD_FROZEN BEFORE simulateTransaction!
+  const hardFrozen = await runPauseCase(2, fullExitIx)
+  assert.equal(hardFrozen.status, 503)
+  assert.equal(hardFrozen.body.code, 'POOL_HARD_FROZEN')
+  assert.equal(hardFrozen.simCalled, false, 'PAUSE_HARD_FREEZE must reject before simulation')
+
+  // PAUSE_SOFT (1) MUST reject private Transact with 503 POOL_PAUSED BEFORE simulateTransaction!
+  const privatePausedIx = buildTransactInstruction({
+    payer: submitRelayerB58,
+    poolId: 0,
+    rootRingKind: ROOT_RING_EPOCH,
+    rootRingIdx: 0,
+    outLaneId: 0,
+    outSubSeq: 0n,
+    outRootSeq: 0n,
+    outMemoSeq: 0n,
+    outNfSeq: 0n,
+    outputMask: 0x04,
+    assetMode: ASSET_MODE_PRIVATE,
+    proof192: dummyProof,
+    nf0: new Uint8Array(32).fill(0xd3),
+    nf1: new Uint8Array(32),
+    cm0: new Uint8Array(32),
+    cm1: new Uint8Array(32),
+    cm2: cm2X25519,
+    publicAmountOut: 0n,
+    relayerFeeAmount: 0n,
+    memosBytes: x25519Enc.memo,
+  })
+  const softPrivate = await runPauseCase(1, privatePausedIx, {
+    MAINNET_RELAYER_FVK_JSON: JSON.stringify({
+      spendPkHex: toHex(relayerFvk.spendPk),
+      viewSkHex: toHex(relayerFvk.viewSk),
+      viewPkHex: toHex(relayerFvk.viewPk),
+      nkHex: toHex(relayerFvk.nk),
+    }),
+  })
+  assert.equal(softPrivate.status, 503)
+  assert.equal(softPrivate.body.code, 'POOL_PAUSED')
+  assert.equal(softPrivate.simCalled, false, 'PAUSE_SOFT must reject private Transact before simulation')
+
+  // PAUSE_SOFT (1) MUST allow full exit past the pause gate (reaches simulation)!
+  const softFullExit = await runPauseCase(1, fullExitIx)
+  assert.equal(softFullExit.simCalled, true, 'PAUSE_SOFT must permit full-exit Transact past pause gate')
+
+  // Round 2 Audit: sim.err Custom:6033 (OutflowCapExceeded) -> 429 OUTFLOW_CAP_EXCEEDED,
+  // and Custom:6027 (PoolPaused race) -> 503 POOL_PAUSED (both attributed to Audren program).
+  const capRes = await runPauseCase(0, fullExitIx, undefined, {
+    err: { InstructionError: [0, { Custom: 6033 }] },
+    logs: [
+      `Program ${AUDREN_PROGRAM_ID} invoke [1]`,
+      `Program ${AUDREN_PROGRAM_ID} failed: custom program error: 0x1791`,
+    ],
+  })
+  assert.equal(capRes.status, 429)
+  assert.equal(capRes.body.code, 'OUTFLOW_CAP_EXCEEDED')
+
+  const racePauseRes = await runPauseCase(0, fullExitIx, undefined, {
+    err: { InstructionError: [0, { Custom: 6027 }] },
+    logs: [
+      `Program ${AUDREN_PROGRAM_ID} invoke [1]`,
+      `Program ${AUDREN_PROGRAM_ID} failed: custom program error: 0x178b`,
+    ],
+  })
+  assert.equal(racePauseRes.status, 503)
+  assert.equal(racePauseRes.body.code, 'POOL_PAUSED')
 })

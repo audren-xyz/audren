@@ -1,6 +1,6 @@
 {
   "name": "audren-relay",
-  "version": "1.5.1",
+  "version": "1.6.0",
   "private": true,
   "type": "module",
   "description": "Bundled multi-cluster Solana privacy relayer for Audren (relay.audren.xyz)",
@@ -14,7 +14,7 @@
     "e2e": "tsx scripts/e2e-relay.ts"
   },
   "dependencies": {
-    "@audren-xyz/sdk": "^1.5.15",
+    "@audren-xyz/sdk": "^1.6.0",
     "@noble/curves": "^2.4.0",
     "@noble/hashes": "^2.4.0"
   },

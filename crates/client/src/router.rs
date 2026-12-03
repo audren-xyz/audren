@@ -12,7 +12,10 @@ use solana_address::Address;
 
 use crate::{
     instructions::AudrenAccountMeta,
-    pda::{derive_ata, derive_escrow_pda, derive_pool_pda, derive_roots_pda, derive_vault_auth_pda},
+    pda::{
+        derive_ata, derive_escrow_pda, derive_guardian_pda, derive_pool_pda, derive_roots_pda,
+        derive_vault_auth_pda, derive_vault_guard_pda,
+    },
     ClientError,
 };
 
@@ -212,19 +215,25 @@ pub fn prepare_exec_via_escrow_action(
 
     let (pool_pda, _) = derive_pool_pda(program_id, pool_id);
     let (roots_pda, _) = derive_roots_pda(program_id, pool_id);
+    let (guardian_pda, _) = derive_guardian_pda(program_id, pool_id);
     let (vault_auth, _) = derive_vault_auth_pda(program_id, pool_id);
+    let (vault_guard_in, _) = derive_vault_guard_pda(program_id, pool_id, input_mint);
+    let (vault_guard_out, _) = derive_vault_guard_pda(program_id, pool_id, output_mint);
     let (escrow_pda, _) = derive_escrow_pda(program_id, pool_id, shard_id);
     let vault_in_ata = derive_ata(&vault_auth, input_token_program, input_mint);
     let vault_out_ata = derive_ata(&vault_auth, output_token_program, output_mint);
     let escrow_in_ata = derive_ata(&escrow_pda, input_token_program, input_mint);
     let escrow_out_ata = derive_ata(&escrow_pda, output_token_program, output_mint);
 
-    let forbidden: [[u8; 32]; 7] = [
+    let forbidden: [[u8; 32]; 10] = [
         program_id.to_bytes(),
         ELGAMAL_REGISTRY_PROGRAM_ID,
         pool_pda.to_bytes(),
         roots_pda.to_bytes(),
+        guardian_pda.to_bytes(),
         vault_auth.to_bytes(),
+        vault_guard_in.to_bytes(),
+        vault_guard_out.to_bytes(),
         vault_in_ata.to_bytes(),
         vault_out_ata.to_bytes(),
     ];

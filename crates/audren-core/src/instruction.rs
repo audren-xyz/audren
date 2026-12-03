@@ -1,9 +1,9 @@
-//! Audren instruction tags (`0x00..=0x08`), flags, modes, domain separators, and wire lengths.
+//! Audren instruction tags (`0x00..=0x09`), flags, modes, domain separators, and wire lengths.
 //!
 //! Single source of truth consumed by `program/`, `crates/client`, `crates/audren-ffi`,
 //! `idl/generate-idl.py`, `idl/verify-idl.py`, `packages/sdk`, `apps/relay`, and `apps/web`.
 
-/// 1-byte instruction discriminators (`0x00..=0x08`, 9 instructions total).
+/// 1-byte instruction discriminators (`0x00..=0x09`, 10 instructions total).
 pub const TAG_INIT_POOL: u8 = 0x00;
 pub const TAG_INIT_LANE: u8 = 0x01;
 pub const TAG_OPEN_PAGE: u8 = 0x02;
@@ -13,9 +13,20 @@ pub const TAG_TRANSACT: u8 = 0x05;
 pub const TAG_EXEC_VIA_ESCROW: u8 = 0x06;
 pub const TAG_SET_PAUSED: u8 = 0x07;
 pub const TAG_UPDATE_POOL: u8 = 0x08;
+pub const TAG_TRIP_SOUNDNESS_CANARY: u8 = 0x09;
 
 /// Total number of on-chain instructions.
-pub const INSTRUCTION_COUNT: usize = 9;
+pub const INSTRUCTION_COUNT: usize = 10;
+
+/// `PoolState.paused` operational levels (`0..=2`).
+/// - `PAUSE_OPEN` (0): normal operation.
+/// - `PAUSE_SOFT` (1): blocks `Deposit`, `ExecViaEscrow`, and private/partial `Transact`;
+///   full exits (`output_mask == 0 && public_amount_out > 0 && ASSET_MODE_PUBLIC`) remain open.
+/// - `PAUSE_HARD_FREEZE` (2): cryptographic hard freeze blocking all `Deposit`, `ExecViaEscrow`,
+///   and `Transact` including full exits (`OpenPage` remains open).
+pub const PAUSE_OPEN: u8 = 0;
+pub const PAUSE_SOFT: u8 = 1;
+pub const PAUSE_HARD_FREEZE: u8 = 2;
 
 /// Compressed BN254 Groth16 proof length: `(-A)_compressed[32] || B_be[128] || C_compressed[32]`.
 pub const GROTH16_PROOF_LEN: usize = 192;
@@ -103,12 +114,15 @@ pub const UPDATE_POOL_PARAMS: u8 = 0;
 pub const UPDATE_POOL_PROPOSE_AUTHORITY: u8 = 1;
 pub const UPDATE_POOL_ACCEPT_AUTHORITY: u8 = 2;
 pub const UPDATE_POOL_RENOUNCE_AUTHORITY: u8 = 3;
+pub const UPDATE_POOL_SET_GUARDIAN: u8 = 4;
+pub const UPDATE_POOL_SET_VAULT_GUARD: u8 = 5;
 
-/// Canonical `audren/v1/*` domain tags for `asset_id`, `ctx_hash`, and ECDH/HKDF memo KDFs.
+/// Canonical `audren/v1/*` domain tags for `asset_id`, `ctx_hash`, soundness canary, and memo KDFs.
 pub const ASSET_ID_DOMAIN: &[u8] = b"audren/v1/asset";
 pub const CTX_DOMAIN_TRANSACT: &[u8] = b"audren/v1/ctx";
 pub const CTX_DOMAIN_EXEC_VIA_ESCROW: &[u8] = b"audren/v1/exec_ctx";
 pub const CTX_DOMAIN_ROUTER_ACCOUNTS: &[u8] = b"audren/v1/router_accs";
+pub const SOUNDNESS_CANARY_DOMAIN: &[u8] = b"audren/v1/soundness_canary";
 pub const KDF_DOMAIN_VIEW_TAG: &[u8] = b"audren/v1/vt";
 pub const KDF_DOMAIN_MEMO_KEY: &[u8] = b"audren/v1/key";
 pub const KDF_DOMAIN_MEMO_NONCE: &[u8] = b"audren/v1/nonce";

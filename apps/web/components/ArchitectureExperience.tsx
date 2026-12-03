@@ -45,7 +45,7 @@ const INSTRUCTIONS = [
     tag: '0x05',
     name: 'Transact',
     summary:
-      '192 B BN254 Groth16 2-in/3-out spend across the global 4^20 MASP proving against GlobalRootHistory. Pause-immune full exits (output_mask == 0, read-only roots, zero global write-lock contention across Solana’s 100M CU blocks) take 115,691–121,091 CU (165k budget); SPL / WSOL unwrap withdrawals take 144,813–217,442 CU (255k budget; Token-2022 + Hook 2in/3out 231,828 CU / 295k budget); private 2-in/3-out transfers with inline GlobalRootHistory write-lock updates take 204,906 CU (235k budget, sustaining ~51–58 private transfers/slot or estimated ~237–270 TPS at ~215ms target Alpenglow slots under Solana’s 12M CU/slot per-writable-account ceiling).',
+      '192 B BN254 Groth16 2-in/3-out spend across the global 4^20 MASP proving against GlobalRootHistory. Full exits (output_mask == 0, read-only roots, zero global write-lock contention across Solana’s 100M CU blocks; open during PAUSE_SOFT and halted only under PAUSE_HARD_FREEZE) take 115,691–121,091 CU (165k budget); SPL / WSOL unwrap withdrawals take 144,813–217,442 CU (255k budget; Token-2022 + Hook 2in/3out 231,828 CU / 295k budget); private 2-in/3-out transfers with inline GlobalRootHistory write-lock updates take 204,906 CU (235k budget, sustaining ~51–58 private transfers/slot or estimated ~237–270 TPS at ~215ms target Alpenglow slots under Solana’s 12M CU/slot per-writable-account ceiling).',
   },
   {
     tag: '0x06',
@@ -57,13 +57,19 @@ const INSTRUCTIONS = [
     tag: '0x07',
     name: 'SetPaused',
     summary:
-      'Emergency authority circuit breaker halting deposits, private transfers, DeFi CPIs, and partial exits while preserving permissionless full withdrawals (output_mask == 0, read-only GlobalRootHistory, including atomic WSOL unwrap).',
+      'Emergency circuit breaker supporting PAUSE_OPEN (0), PAUSE_SOFT (1: halts deposits, private sends, DeFi CPIs, and partial exits while keeping 100% full exits open), and PAUSE_HARD_FREEZE (2: freezes all outflows including full exits on cryptographic emergency; pool authority or delegated PoolGuardian can engage soft/hard pause, only pool authority can unpause).',
   },
   {
     tag: '0x08',
     name: 'UpdatePool',
     summary:
-      'Authority-signed governance instruction supporting rent-fee cap updates (note_rent_fee, nf_rent_fee; root_epoch_interval stays immutable after initialization), 2-step authority transfer via pending_authority, and permanent authority renouncement (forbidden while paused).',
+      'Authority-signed governance instruction supporting rent-fee cap updates (note_rent_fee, nf_rent_fee; root_epoch_interval stays immutable), 2-step authority transfer via pending_authority, permanent authority renouncement (forbidden while paused), delegated PoolGuardian configuration (action 4), and per-mint VaultGuard token-bucket outflow rate limits (action 5).',
+  },
+  {
+    tag: '0x09',
+    name: 'TripSoundnessCanary',
+    summary:
+      'Permissionless BN254 soundness canary (81,345 CU measured, 165k budget). Anyone holding a valid Groth16 proof over the synthetic sentinel public input (mask_to_fr_be(SHA-256("audren/v1/soundness_canary" || program_id || pool_id_le4 || vk_id)), unprovable under sound BN254) can trip PAUSE_HARD_FREEZE = 2 immediately in a single transaction, halting all vault outflows before a soundness break can drain the pool.',
   },
 ] as const
 
@@ -177,7 +183,7 @@ export function ArchitectureExperience() {
             <h1>Audren cryptographic and on-chain specification</h1>
             <p className={styles.heroLead}>
               Minimal frozen BN254 Groth16 circuit ({AUDREN.circuitConstraints.toLocaleString()}{' '}
-              R1CS, 3.93 MB proving key, 4-ary Depth-20 global MASP), 9 instructions, fixed ≤10
+              R1CS, 3.93 MB proving key, 4-ary Depth-20 global MASP), 10 instructions, fixed ≤10
               KiB zero-realloc accounts, 2-pass ordinary-RPC <code>CompactWalletStore</code>, and
               measured sBPFv3 Compute Units in{' '}
               <a
@@ -389,12 +395,12 @@ export function ArchitectureExperience() {
           </div>
         </section>
 
-        {/* 9 INSTRUCTIONS & FROZEN CIRCUIT SPEC */}
+        {/* 10 INSTRUCTIONS & FROZEN CIRCUIT SPEC */}
         <section className={styles.section}>
           <div className="container">
           <div className={styles.sectionIntro}>
             <div>
-              <h2>Nine instructions and the frozen JoinSplit4AryCircuit</h2>
+              <h2>Ten instructions and the frozen JoinSplit4AryCircuit</h2>
             </div>
             <p>
               Every instruction settles in one transaction with no multi-tx upload buffers: Gateways
@@ -514,9 +520,7 @@ export function ArchitectureExperience() {
                     <span style={{ fontWeight: 500, color: '#161614' }}>
                       Non-custodial pause bypass:
                     </span>{' '}
-                    <code>SetPaused</code> halts new deposits, private transfers, DeFi CPIs, and
-                    partial exits, while full 100% withdrawals (<code>output_mask == 0</code>,
-                    including WSOL unwrap) bypass the pause check.
+                    <code>SetPaused</code> supports soft pause (<code>PAUSE_SOFT = 1</code>: halts new deposits, private transfers, DeFi CPIs, and partial exits while keeping 100% full withdrawals with <code>output_mask == 0</code>, including WSOL unwrap, open) and cryptographic hard freeze (<code>PAUSE_HARD_FREEZE = 2</code>: halts all outflows on BN254 emergency via authority, delegated <code>PoolGuardian</code>, or permissionless <code>TripSoundnessCanary</code>).
                   </li>
                   <li>
                     <span style={{ fontWeight: 500, color: '#161614' }}>
@@ -658,7 +662,7 @@ export function ArchitectureExperience() {
               <p>
                 Call the permissionless program directly via its published Codama and Anchor IDLs,
                 or use our optional Rust, TypeScript (+ WASM prover), Swift (iOS), or Kotlin
-                (Android) SDK (74 zero-panic UniFFI exports: 60 fallible + 14 infallible), all four
+                (Android) SDK (86 zero-panic UniFFI exports: 71 fallible + 15 infallible), all four
                 verified byte-for-byte against <code>spec/test-vectors.json</code>.
               </p>
             </div>

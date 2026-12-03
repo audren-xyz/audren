@@ -80,6 +80,36 @@ kt_patches = [
         '    override fun toString(): String =\n'
         '        "FfiProveHoldingsParams(spendSk=<REDACTED>, storeJson=<REDACTED>, rootHistoryAccountData=<${rootHistoryAccountData.size}B>, programId=$programId, poolId=$poolId, mint=$mint, minThreshold=$minThreshold, verifierDomain=$verifierDomain, expiresAtUnix=$expiresAtUnix, omitNf1=$omitNf1, maxSubProofs=$maxSubProofs)"\n',
     ),
+    (
+        "FfiEncryptedMemo",
+        '    override fun toString(): String =\n'
+        '        "FfiEncryptedMemo(tweak=<REDACTED>, blinding=<REDACTED>, stealthOwner=<${stealthOwner.size}B>, commitment=<${commitment.size}B>, memo106=<${memo106.size}B>)"\n',
+    ),
+    (
+        "FfiDynamicMemoPrep",
+        '    override fun toString(): String =\n'
+        '        "FfiDynamicMemoPrep(tweak=<REDACTED>, blinding=<REDACTED>, dynHead34=<${dynHead34.size}B>, dynMask72=<REDACTED>)"\n',
+    ),
+    (
+        "FfiDecryptedMemo",
+        '    override fun toString(): String =\n'
+        '        "FfiDecryptedMemo(tweak=<REDACTED>, blinding=<REDACTED>, amount=$amount, mint=<${mint.size}B>, memoVersion=$memoVersion, memoFlags=$memoFlags, isDynamic=$isDynamic)"\n',
+    ),
+    (
+        "FfiDepositParams",
+        '    override fun toString(): String =\n'
+        '        "FfiDepositParams(programId=$programId, depositor=$depositor, poolId=$poolId, mint=$mint, laneId=$laneId, amount=$amount, blinding=<REDACTED>, memo106=<${memo106.size}B>)"\n',
+    ),
+    (
+        "FfiExecCtxHashParams",
+        '    override fun toString(): String =\n'
+        '        "FfiExecCtxHashParams(programId=$programId, poolId=$poolId, outLaneId=$outLaneId, escrowShard=$escrowShard, amountIn=$amountIn, minAmountOut=$minAmountOut, outBlinding=<REDACTED>, dynMask72=<REDACTED>, routerProg=$routerProg)"\n',
+    ),
+    (
+        "FfiExecViaEscrowParams",
+        '    override fun toString(): String =\n'
+        '        "FfiExecViaEscrowParams(programId=$programId, payer=$payer, poolId=$poolId, outLaneId=$outLaneId, escrowShard=$escrowShard, amountIn=$amountIn, minAmountOut=$minAmountOut, outBlinding=<REDACTED>, dynMask72=<REDACTED>, routerProg=$routerProg)"\n',
+    ),
 ]
 for cls, override_code in kt_patches:
     marker = f'"{cls}('
@@ -122,6 +152,48 @@ extension FfiFullViewingKey: CustomStringConvertible, CustomDebugStringConvertib
 extension FfiProveHoldingsParams: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String {
         "FfiProveHoldingsParams(spendSk=<REDACTED>, storeJson=<REDACTED>, rootHistoryAccountData=<\\(rootHistoryAccountData.count)B>, programId=\\(String(describing: programId)), poolId=\\(poolId), mint=\\(mint), minThreshold=\\(minThreshold), verifierDomain=\\(verifierDomain), expiresAtUnix=\\(String(describing: expiresAtUnix)), omitNf1=\\(omitNf1), maxSubProofs=\\(maxSubProofs))"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiEncryptedMemo: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiEncryptedMemo(tweak=<REDACTED>, blinding=<REDACTED>, stealthOwner=<\\(stealthOwner.count)B>, commitment=<\\(commitment.count)B>, memo106=<\\(memo106.count)B>)"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiDynamicMemoPrep: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiDynamicMemoPrep(tweak=<REDACTED>, blinding=<REDACTED>, dynHead34=<\\(dynHead34.count)B>, dynMask72=<REDACTED>)"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiDecryptedMemo: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiDecryptedMemo(tweak=<REDACTED>, blinding=<REDACTED>, amount=\\(amount), mint=<\\(mint.count)B>, memoVersion=\\(memoVersion), memoFlags=\\(memoFlags), isDynamic=\\(isDynamic))"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiDepositParams: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiDepositParams(programId=\\(programId), depositor=\\(depositor), poolId=\\(poolId), mint=\\(mint), laneId=\\(laneId), amount=\\(amount), blinding=<REDACTED>, memo106=<\\(memo106.count)B>)"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiExecCtxHashParams: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiExecCtxHashParams(programId=\\(programId), poolId=\\(poolId), outLaneId=\\(outLaneId), escrowShard=\\(escrowShard), amountIn=\\(amountIn), minAmountOut=\\(minAmountOut), outBlinding=<REDACTED>, dynMask72=<REDACTED>, routerProg=\\(routerProg))"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiExecViaEscrowParams: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiExecViaEscrowParams(programId=\\(programId), payer=\\(payer), poolId=\\(poolId), outLaneId=\\(outLaneId), escrowShard=\\(escrowShard), amountIn=\\(amountIn), minAmountOut=\\(minAmountOut), outBlinding=<REDACTED>, dynMask72=<REDACTED>, routerProg=\\(routerProg))"
     }
     public var debugDescription: String { description }
 }

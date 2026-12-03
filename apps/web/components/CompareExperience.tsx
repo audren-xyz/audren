@@ -109,7 +109,7 @@ const MODE_META: Record<
   'entry-exit': {
     label: 'Deposit & withdraw',
     headline: 'Public entry and exit boundaries, nullifier cost, and pause behavior',
-    note: 'Deposits and withdrawals touch ordinary Solana accounts by design. Concealing the spent note on withdrawal does not prevent timing, public amounts, or outside information from creating links. Helius Privacy Rings charges a default 5,000-lamport fee per state tree an instruction updates, and its pause_tree halts withdrawals; Audren charges zero protocol fee, pays permanent nullifier and page rent on-chain (~0.0007–0.0036 SOL/tx at current rent, tracking SysvarRent), and keeps full 100% withdrawals (including atomic WSOL unwrap) available during SetPaused.',
+    note: 'Deposits and withdrawals touch ordinary Solana accounts by design. Concealing the spent note on withdrawal does not prevent timing, public amounts, or outside information from creating links. Helius Privacy Rings charges a default 5,000-lamport fee per state tree an instruction updates, and its pause_tree halts withdrawals; Audren charges zero protocol fee, pays permanent nullifier and page rent on-chain (~0.0007–0.0036 SOL/tx at current rent, tracking SysvarRent), and keeps full 100% withdrawals (including atomic WSOL unwrap) available during operational PAUSE_SOFT (halted only under cryptographic PAUSE_HARD_FREEZE).',
     col5Header: 'Assets, rent & pause',
     rows: [
       {
@@ -151,7 +151,7 @@ const MODE_META: Record<
         senderRecipient: { text: 'Depositor wallet and exit recipient public; the exit proof hides which note was spent', state: 'partial' },
         token: { text: 'Public at entry & exit', state: 'public' },
         amount: { text: 'Public at entry & exit (change hidden)', state: 'public' },
-        assets: 'SOL (WSOL), classic SPL, Token-2022 · zero protocol fee · issuer freeze / delegate controls apply to the shared vault · permanent rent ~0.0007–0.0036 SOL/tx · full exits incl. atomic WSOL unwrap bypass SetPaused',
+        assets: 'SOL (WSOL), classic SPL, Token-2022 · zero protocol fee · issuer freeze / delegate controls apply to the shared vault · permanent rent ~0.0007–0.0036 SOL/tx · full exits incl. atomic WSOL unwrap stay open during PAUSE_SOFT (halted only under PAUSE_HARD_FREEZE)',
       },
     ],
   },
@@ -218,7 +218,7 @@ const PEER_COMPARISONS: readonly PeerComparison[] = [
   {
     tag: 'Third-party ring protocol',
     name: 'Audren vs. Helius Privacy Rings',
-    lead: 'Helius Privacy Rings is a third-party Helius protocol (not native Solana). Both shield existing SOL, SPL, and Token-2022 assets, while diverging sharply on default privacy, infrastructure dependencies, DeFi composability, and pause-immune exits.',
+    lead: 'Helius Privacy Rings is a third-party Helius protocol (not native Solana). Both shield existing SOL, SPL, and Token-2022 assets, while diverging sharply on default privacy, infrastructure dependencies, DeFi composability, and soft-pause full exits.',
     comparisons: [
       {
         label: 'Default visibility',
@@ -238,7 +238,7 @@ const PEER_COMPARISONS: readonly PeerComparison[] = [
       },
       {
         label: 'Fees, instant spendability & exits',
-        text: 'Helius Privacy Rings charges a default 5,000-lamport fee per state tree updated and pausing a tree halts withdrawals. Audren charges zero protocol fee, pays standard Solana storage rent (~0.0007 to 0.0036 SOL/tx), updates pool roots inline so funds are spendable immediately on confirmation with zero background cranks, and keeps full 100% withdrawals open even while deposits are paused.',
+        text: 'Helius Privacy Rings charges a default 5,000-lamport fee per state tree updated and pausing a tree halts withdrawals. Audren charges zero protocol fee, pays standard Solana storage rent (~0.0007 to 0.0036 SOL/tx), updates pool roots inline so funds are spendable immediately on confirmation with zero background cranks, and keeps full 100% withdrawals open during operational PAUSE_SOFT (halted only under cryptographic PAUSE_HARD_FREEZE).',
       },
       {
         label: 'Review & maturity',
@@ -326,7 +326,7 @@ const PEER_COMPARISONS: readonly PeerComparison[] = [
       },
       {
         label: 'Liveness & emergency exits',
-        text: 'Enclave and MPC execution depends on attester or committee availability and separate emergency-exit mechanisms. Audren syncs over ordinary Solana RPC and keeps full 100% withdrawals (including atomic WSOL unwrap) directly executable on Solana even during SetPaused.',
+        text: 'Enclave and MPC execution depends on attester or committee availability and separate emergency-exit mechanisms. Audren syncs over ordinary Solana RPC and keeps full 100% withdrawals (including atomic WSOL unwrap) directly executable on Solana during operational PAUSE_SOFT (halted only under cryptographic PAUSE_HARD_FREEZE).',
       },
     ],
     sources: [
@@ -667,7 +667,7 @@ export function CompareExperience() {
               </div>
               <div className={styles.ledgerCell}>
                 <span className={styles.cellIndex}>DeFi and exits</span>
-                <h3>Live DeFi &amp; pause-immune exits</h3>
+                <h3>Live DeFi &amp; soft-pause full exits</h3>
                 <p className={styles.cellLead}>
                   Send uniformly padded private transfers, batch up to 4 parallel 2 → 1 private{' '}
                   <code>Transact</code> merges per Solana Transaction v1 (via direct Transaction v1
@@ -675,7 +675,8 @@ export function CompareExperience() {
                   execute DEX swaps, Kamino Lending, and Kamino Yield Vault calls atomically via{' '}
                   <code>ExecViaEscrow</code> (~165k–238k CU base + route), fund zero-dust
                   deterministic session wallets, or exit 100% (including atomic WSOL unwrap) even
-                  during <code>SetPaused</code>.
+                  during <code>PAUSE_SOFT</code> (while <code>PAUSE_HARD_FREEZE</code> and{' '}
+                  <code>VaultGuard</code> rate caps protect the pool in a cryptographic emergency).
                 </p>
               </div>
               <div className={styles.ledgerCell}>

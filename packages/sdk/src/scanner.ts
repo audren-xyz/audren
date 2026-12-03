@@ -7,7 +7,7 @@
  *      (never revealing view-tag hits via `dataSlice` -> single-page re-fetch), fetches
  *      `SubtreePage`s covering newly synced leaves uniformly on incremental syncs (`<= 25` pages /
  *      `<= 25` subtrees), and uses deterministic wallet-keyed decoy selection
- *      (`SHA256(viewSk || "audren/v1/decoy" || epochBucket)`) with a fixed uniform batch count
+ *      (`SHA256(decoyKey || "audren/v1/decoy" || epochBucket)` where `decoyKey = HKDF(nk)`) with a fixed uniform batch count
  *      independent of hit count on large catch-ups (`> 25` pages) so repeated syncs cannot be
  *      intersected.
  *   3. Opt-in `'fast'` mode (for bandwidth-constrained cold recovery over self-hosted/trusted RPCs)
@@ -51,9 +51,11 @@ import {
 } from './constants.js';
 import {
   canonicalizePublicEpk,
-  checkMemoPayloadForScan,
-  checkMemoViewTag,
-  tryDecryptAndVerifyMemoEntry,
+  checkMemoViewTagWithKey,
+  computeMemoScanDedupTagWithKey,
+  deriveDecoyKey,
+  deriveSelfMemoKey,
+  tryDecryptAndVerifyMemoEntryWithKey,
   type DecryptedMemo,
 } from './crypto.js';
 import type { FullViewingKey } from './keys.js';
@@ -261,13 +263,13 @@ const DEC_UINT_RE = /^\d+$/;
  * Deterministic Rendezvous (Highest Random Weight) sealed `SubtreePage` decoy selection matching
  * `crates/client/src/scanner.rs::try_select_hrw_sealed_decoys_in_ranges` bit-for-bit:
  *
- *   `score = SHA256(viewSk[32] || "audren/v1/decoy" || scope || epochBucket_le8 || laneId || pageSeq_le8)`
+ *   `score = SHA256(decoyKey[32] || "audren/v1/decoy" || scope || epochBucket_le8 || laneId || pageSeq_le8)`
  *
  * Supports optional `startSeq` per lane (default `0n`) so Pass 1D catch-up syncs restrict decoys
  * strictly to the RPC-visible scanned window `[startSeq .. sealedCount)`.
  */
 export function selectHrwSealedDecoys(params: {
-  viewSk: Uint8Array;
+  decoyKey: Uint8Array;
   scope: Uint8Array;
   epochBucket: bigint;
   sealedByLane: ReadonlyArray<{ laneId: number; startSeq?: bigint; sealedCount: bigint }>;
@@ -277,10 +279,10 @@ export function selectHrwSealedDecoys(params: {
   if (!params || typeof params !== 'object') {
     throw new RangeError('selectHrwSealedDecoys params must be an object');
   }
-  const { viewSk, scope, epochBucket, sealedByLane, alreadySelected, targetSealed } = params;
-  if (!(viewSk instanceof Uint8Array) || viewSk.byteLength !== 32) {
+  const { decoyKey, scope, epochBucket, sealedByLane, alreadySelected, targetSealed } = params;
+  if (!(decoyKey instanceof Uint8Array) || decoyKey.byteLength !== 32) {
     throw new RangeError(
-      `viewSk must be a 32-byte Uint8Array, got ${viewSk instanceof Uint8Array ? viewSk.byteLength : String(viewSk)}`,
+      `decoyKey must be a 32-byte Uint8Array, got ${decoyKey instanceof Uint8Array ? decoyKey.byteLength : String(decoyKey)}`,
     );
   }
   if (!(scope instanceof Uint8Array)) {
@@ -366,7 +368,7 @@ export function selectHrwSealedDecoys(params: {
   const preimage = new Uint8Array(preimageLen);
   const dv = new DataView(preimage.buffer);
   let off = 0;
-  preimage.set(viewSk, off);
+  preimage.set(decoyKey, off);
   off += 32;
   preimage.set(DECOY_DOMAIN_BYTES, off);
   off += DECOY_DOMAIN_BYTES.byteLength;
@@ -392,27 +394,29 @@ export function selectHrwSealedDecoys(params: {
     return seqA < b.pageSeq;
   };
 
-  for (const { laneId, startSeq, endSeq } of normalizedRanges) {
-    preimage[laneOff] = laneId & 0xff;
-    for (let s = startSeq; s < endSeq; s++) {
-      if (alreadySelected.has(`${laneId}:${s.toString()}`)) continue;
-      dv.setBigUint64(seqOff, s, true);
-      const score = sha256(preimage);
-      if (top.length === need && !beats(score, laneId, s, top[need - 1]!)) {
-        continue;
-      }
-      let insertAt = top.length;
-      while (insertAt > 0 && beats(score, laneId, s, top[insertAt - 1]!)) {
-        insertAt--;
-      }
-      top.splice(insertAt, 0, { score, laneId, pageSeq: s });
-      if (top.length > need) {
-        top.pop();
+  try {
+    for (const { laneId, startSeq, endSeq } of normalizedRanges) {
+      preimage[laneOff] = laneId & 0xff;
+      for (let s = startSeq; s < endSeq; s++) {
+        if (alreadySelected.has(`${laneId}:${s.toString()}`)) continue;
+        dv.setBigUint64(seqOff, s, true);
+        const score = sha256(preimage);
+        if (top.length === need && !beats(score, laneId, s, top[need - 1]!)) {
+          continue;
+        }
+        let insertAt = top.length;
+        while (insertAt > 0 && beats(score, laneId, s, top[insertAt - 1]!)) {
+          insertAt--;
+        }
+        top.splice(insertAt, 0, { score, laneId, pageSeq: s });
+        if (top.length > need) {
+          top.pop();
+        }
       }
     }
+  } finally {
+    preimage.fill(0);
   }
-
-  preimage.fill(0);
   return top.map(({ laneId, pageSeq }) => ({ laneId, pageSeq }));
 }
 
@@ -423,7 +427,7 @@ export function selectHrwSealedDecoys(params: {
  * Matches `crates/client/src/scanner.rs::select_large_pool_hrw_sealed_decoys` bit-for-bit.
  */
 export function selectLargePoolHrwSealedDecoys(params: {
-  viewSk: Uint8Array;
+  decoyKey: Uint8Array;
   scope: Uint8Array;
   epochBucket: bigint;
   sealedByLane: ReadonlyArray<{ laneId: number; sealedCount: bigint }>;
@@ -433,10 +437,10 @@ export function selectLargePoolHrwSealedDecoys(params: {
   if (!params || typeof params !== 'object') {
     throw new RangeError('selectLargePoolHrwSealedDecoys params must be an object');
   }
-  const { viewSk, scope, epochBucket, sealedByLane, alreadySelected, targetSealed } = params;
-  if (!(viewSk instanceof Uint8Array) || viewSk.byteLength !== 32) {
+  const { decoyKey, scope, epochBucket, sealedByLane, alreadySelected, targetSealed } = params;
+  if (!(decoyKey instanceof Uint8Array) || decoyKey.byteLength !== 32) {
     throw new RangeError(
-      `viewSk must be a 32-byte Uint8Array, got ${viewSk instanceof Uint8Array ? viewSk.byteLength : String(viewSk)}`,
+      `decoyKey must be a 32-byte Uint8Array, got ${decoyKey instanceof Uint8Array ? decoyKey.byteLength : String(decoyKey)}`,
     );
   }
   if (!(scope instanceof Uint8Array)) {
@@ -581,7 +585,7 @@ export function selectLargePoolHrwSealedDecoys(params: {
   let off = 0;
   preimage.set(DECOY_LARGE_DOMAIN_BYTES, off);
   off += DECOY_LARGE_DOMAIN_BYTES.byteLength;
-  preimage.set(viewSk, off);
+  preimage.set(decoyKey, off);
   off += 32;
   dv.setUint32(off, scope.byteLength, true);
   off += 4;
@@ -917,6 +921,8 @@ export async function syncCompactStoreWithRpc(params: {
       'syncCompactStoreWithRpc requires fvk with 32-byte Uint8Array viewSk, spendPk, and nk',
     );
   }
+  // Fail closed BEFORE any RPC if `fvk.spendPk` is non-canonical (>= BN254 Fr modulus).
+  frFromBeBytesStrict(params.fvk.spendPk);
   const programId = params.programId ?? AUDREN_PROGRAM_ID;
   const poolId = params.store.poolId;
   const privacyMode: SyncPrivacyMode =
@@ -957,6 +963,16 @@ export async function syncCompactStoreWithRpc(params: {
       validateRootSnapshotChoice(params.latestRootHistory);
     }
   }
+  const selfMemoKey = deriveSelfMemoKey(params.fvk.nk);
+  let decoyKey: Uint8Array;
+  try {
+    decoyKey = deriveDecoyKey(params.fvk.nk);
+  } catch (err) {
+    selfMemoKey.fill(0);
+    throw err;
+  }
+
+  try {
   const { pool, lanes } = await fetchPoolAndLanes(params.fetchBatch, poolId, programId);
 
   const subSize = BigInt(SUBTREE_LEAVES);
@@ -1353,14 +1369,14 @@ export async function syncCompactStoreWithRpc(params: {
             }
           }
         }
-        if (checkMemoViewTag(params.fvk.viewSk, vt, epk)) {
+        if (checkMemoViewTagWithKey(params.fvk.viewSk, selfMemoKey, vt, epk)) {
           // When the full `10,240 B` `MemoPage` is already fetched (`'strict'` mode and
           // incremental `'fast'` mode), verify AEAD / `AUD1DYN1` immediately to reject
-          // `1/65536` false positives and single-copy `(vt, epk, junkCt)` probes.
+          // false positives and single-copy `(vt, epk, junkCt)` probes.
           if (scan.hasCiphertexts && raw.byteLength === MEMO_PAGE_LEN) {
             const ctOff = MM_OFF_CIPHERTEXTS + slot * MEMO_CT_LEN;
             const ct72 = raw.subarray(ctOff, ctOff + MEMO_CT_LEN);
-            if (!checkMemoPayloadForScan(params.fvk.viewSk, vt, epk, ct72)) {
+            if (!computeMemoScanDedupTagWithKey(params.fvk.viewSk, selfMemoKey, vt, epk, ct72)) {
               continue;
             }
           }
@@ -1750,7 +1766,7 @@ export async function syncCompactStoreWithRpc(params: {
           );
         }
         const decoys = selectHrwSealedDecoys({
-          viewSk: params.fvk.viewSk,
+          decoyKey,
           scope: syncScope,
           epochBucket,
           sealedByLane: windowedRangesByLane,
@@ -1789,7 +1805,7 @@ export async function syncCompactStoreWithRpc(params: {
             }
           }
           const decoys = selectHrwSealedDecoys({
-            viewSk: params.fvk.viewSk,
+            decoyKey,
             scope: syncScope,
             epochBucket,
             sealedByLane: tailRanges,
@@ -1819,7 +1835,7 @@ export async function syncCompactStoreWithRpc(params: {
             }
           }
           const decoys = selectHrwSealedDecoys({
-            viewSk: params.fvk.viewSk,
+            decoyKey,
             scope: syncScope,
             epochBucket,
             sealedByLane: upRanges,
@@ -1894,7 +1910,7 @@ export async function syncCompactStoreWithRpc(params: {
           const decoys =
             localFinalizedTotal <= BigInt(MAX_HRW_SEALED_SUBTREES)
               ? selectHrwSealedDecoys({
-                  viewSk: params.fvk.viewSk,
+                  decoyKey,
                   scope: syncScope,
                   epochBucket,
                   sealedByLane: localFinalizedRanges,
@@ -1902,7 +1918,7 @@ export async function syncCompactStoreWithRpc(params: {
                   targetSealed: localTarget,
                 })
               : selectLargePoolHrwSealedDecoys({
-                  viewSk: params.fvk.viewSk,
+                  decoyKey,
                   scope: syncScope,
                   epochBucket,
                   sealedByLane: lanes.map((h) => ({
@@ -1961,7 +1977,7 @@ export async function syncCompactStoreWithRpc(params: {
             }
           }
           const decoys = selectHrwSealedDecoys({
-            viewSk: params.fvk.viewSk,
+            decoyKey,
             scope: syncScope,
             epochBucket,
             sealedByLane: upRanges,
@@ -1977,7 +1993,7 @@ export async function syncCompactStoreWithRpc(params: {
         if (remainingLegacy > 0) {
           const sealedAfterUp = Number(countAllSealedNeeded());
           const decoys = selectLargePoolHrwSealedDecoys({
-            viewSk: params.fvk.viewSk,
+            decoyKey,
             scope: syncScope,
             epochBucket,
             sealedByLane: lanes.map((h) => ({
@@ -1997,7 +2013,7 @@ export async function syncCompactStoreWithRpc(params: {
 
   const fetchedSubtrees = new Map<string, { leaves: Uint8Array[]; frLeaves: bigint[] }>();
   // Canonical public 32-byte PDA order (matching Rust `scanner.rs` bit-for-bit): reveals 0 bits of
-  // insertion order (hits vs decoys vs frontiers) and 0 bits of `viewSk` wallet identity.
+  // insertion order (hits vs decoys vs frontiers) and 0 bits of `nk` / `decoyKey` wallet identity.
   const subListWithKeys = [...neededSubtrees.entries()]
     .map(([key, req]) => ({ key, req }))
     .sort((a, b) => compareBytes32(a.req.addrBytes, b.req.addrBytes));
@@ -2242,8 +2258,9 @@ export async function syncCompactStoreWithRpc(params: {
       }
       const entry = memoPage.entries[hit.slot]!;
       const cmBe = subLeaves[subSlot]!;
-      const dec = tryDecryptAndVerifyMemoEntry(
+      const dec = tryDecryptAndVerifyMemoEntryWithKey(
         params.fvk,
+        selfMemoKey,
         entry.viewTag,
         entry.ephemeralPk,
         entry.ciphertext,
@@ -2767,6 +2784,10 @@ export async function syncCompactStoreWithRpc(params: {
     discoveredNotes,
     incomplete: pass1Incomplete || !allLanesCaughtUp || !allNullifiersCaughtUp,
   };
+  } finally {
+    selfMemoKey.fill(0);
+    decoyKey.fill(0);
+  }
 }
 
 const U32_MAX = 0xffff_ffff;
@@ -3238,7 +3259,7 @@ export interface ReconstructedWitnessesBatchResult {
  * same `(rootRingKind, rootRingIdx, superRoot)`.
  *
  * In default `'strict'` mode, eliminates `laneId`, input-count, and pinpoint-spend correlation:
- * - Requires a 32-byte `viewSk` (preventing fresh-key retry intersection).
+ * - Requires a 32-byte `decoyKey` derived from `nk` (preventing fresh-key retry intersection).
  * - Fetches ALL active lanes' `SubtreeRootPage`s uniformly (never capped by `neededSrPages`).
  * - Fetches ALL active lanes' unsealed frontier `SubtreePage`s uniformly across all active lanes.
  * - Fetches `min(16 * buckets, totalSealed)` sealed `SubtreePage`s via Rendezvous (HRW) hashing
@@ -3257,7 +3278,7 @@ export async function reconstructWitnessesForNotes(params: {
   rootHistory?: DecodedGlobalRootHistory;
   programId?: string;
   privacyMode?: SyncPrivacyMode;
-  viewSk?: Uint8Array;
+  nk?: Uint8Array;
   decoyEpochBucket?: bigint;
 }): Promise<ReconstructedWitnessesBatchResult> {
   if (!params || typeof params !== 'object') {
@@ -3299,13 +3320,6 @@ export async function reconstructWitnessesForNotes(params: {
   if (params.rootSnapshot !== undefined) {
     validateRootSnapshotChoice(params.rootSnapshot);
   }
-  if (privacyMode === 'strict') {
-    if (!(params.viewSk instanceof Uint8Array) || params.viewSk.byteLength !== 32) {
-      throw new RangeError(
-        "reconstructWitness requires a 32-byte Uint8Array viewSk in 'strict' mode (use privacyMode: 'fast' for trusted/local RPCs)",
-      );
-    }
-  }
   if (
     params.decoyEpochBucket !== undefined &&
     (typeof params.decoyEpochBucket !== 'bigint' ||
@@ -3314,7 +3328,17 @@ export async function reconstructWitnessesForNotes(params: {
   ) {
     throw new RangeError(`Invalid decoyEpochBucket: ${String(params.decoyEpochBucket)}`);
   }
+  let decoyKey: Uint8Array | null = null;
+  if (privacyMode === 'strict') {
+    if (!(params.nk instanceof Uint8Array) || params.nk.byteLength !== 32) {
+      throw new RangeError(
+        "reconstructWitness requires a 32-byte Uint8Array nk in 'strict' mode (use privacyMode: 'fast' for trusted/local RPCs)",
+      );
+    }
+    decoyKey = deriveDecoyKey(params.nk);
+  }
 
+  try {
   const subSize = BigInt(SUBTREE_LEAVES);
   const srSize = BigInt(SUBROOTS_PER_PAGE);
 
@@ -3513,7 +3537,7 @@ export async function reconstructWitnessesForNotes(params: {
       const decoys =
         totalSealed <= BigInt(MAX_HRW_SEALED_SUBTREES)
           ? selectHrwSealedDecoys({
-              viewSk: params.viewSk!,
+              decoyKey: decoyKey!,
               scope: witnessScope,
               epochBucket,
               sealedByLane,
@@ -3521,7 +3545,7 @@ export async function reconstructWitnessesForNotes(params: {
               targetSealed,
             })
           : selectLargePoolHrwSealedDecoys({
-              viewSk: params.viewSk!,
+              decoyKey: decoyKey!,
               scope: witnessScope,
               epochBucket,
               sealedByLane,
@@ -3542,7 +3566,7 @@ export async function reconstructWitnessesForNotes(params: {
   }
 
   // Canonical public 32-byte PDA order: reveals 0 bits of target vs decoy vs frontier roles
-  // and 0 bits of `viewSk`, while staying 100% deterministic across retries.
+  // and 0 bits of `nk` / `decoyKey`, while staying 100% deterministic across retries.
   const addrsWithBytes = [...srExpected.keys(), ...subExpected.keys()]
     .map((addr) => ({ addr, bytes: base58Decode(addr) }))
     .sort((a, b) => compareBytes32(a.bytes, b.bytes));
@@ -3727,6 +3751,9 @@ export async function reconstructWitnessesForNotes(params: {
     laneCounts: chosen.laneCounts,
     paths,
   };
+  } finally {
+    decoyKey?.fill(0);
+  }
 }
 
 /**
@@ -3744,7 +3771,7 @@ export async function reconstructWitness(params: {
   rootHistory?: DecodedGlobalRootHistory;
   programId?: string;
   privacyMode?: SyncPrivacyMode;
-  viewSk?: Uint8Array;
+  nk?: Uint8Array;
   decoyEpochBucket?: bigint;
 }): Promise<ReconstructedWitnessResult> {
   if (!params || typeof params !== 'object') {
@@ -3759,7 +3786,7 @@ export async function reconstructWitness(params: {
     rootHistory: params.rootHistory,
     programId: params.programId,
     privacyMode: params.privacyMode,
-    viewSk: params.viewSk,
+    nk: params.nk,
     decoyEpochBucket: params.decoyEpochBucket,
   });
   return {

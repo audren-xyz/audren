@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate deterministic Codama (v1.8.0) and Anchor-compatible (v0.30+) IDLs for Audren.
 
-Reads authoritative constants (program ID, error codes 6000..=6032, instruction tags 0..=8,
+Reads authoritative constants (program ID, error codes 6000..=6033, instruction tags 0..=9,
 PDA seeds, account magics, and fixed byte lengths) directly from `crates/audren-core/src/`
 so published IDLs can never drift from the on-chain sBPFv3 Pinocchio program.
 """
@@ -84,6 +84,8 @@ def parse_core_constants() -> dict:
     required_lengths = (
         "POOL_STATE_LEN",
         "SENTINEL_LEN",
+        "GUARDIAN_LEN",
+        "VAULT_GUARD_LEN",
         "LANE_STATE_LEN",
         "SUBTREE_PAGE_LEN",
         "SUBROOT_PAGE_LEN",
@@ -133,12 +135,13 @@ ERROR_DOCS: dict[str, str] = {
     "NullifierPageMismatch": "Provided NullifierPage sequence does not match active lane nf_count.",
     "InvalidEscrowShard": "Escrow shard index must be in 0..16.",
     "InvalidFieldElement": "32-byte input is not a canonical BN254 scalar (< Fr modulus).",
-    "PoolPaused": "Pool is paused by authority (full exits and OpenPage remain open).",
-    "Unauthorized": "Required authority signer is missing, renounced, or mismatched.",
+    "PoolPaused": "Pool is paused (PAUSE_SOFT allows full exits & OpenPage) or cryptographically hard-frozen (PAUSE_HARD_FREEZE blocks all spends including full exits).",
+    "Unauthorized": "Required authority or guardian signer is missing, renounced, or mismatched.",
     "PageSeqOutOfRange": "OpenPage sequence exceeds allowed lookahead bound (cur_seq, or cur_seq + 1 only at >= 90% occupancy: Subtree >= 230/256, Subroot >= 280/300, Memo >= 86/96, Nullifier >= 540/600; cur_seq + 2 rejected).",
     "InvalidTargetProgram": "Target program must be executable and cannot be Audren, System, Token, Token-2022, ATA, or ElGamal Registry.",
     "EscrowAuthorityAltered": "Target CPI altered swap_escrow owner, data length, or drained lamports.",
     "EscrowAccountAltered": "Target CPI altered an escrow token account owner, delegate, close_authority, TLV, or size.",
+    "OutflowCapExceeded": "Public withdrawal or ExecViaEscrow input outflow exceeded the mint's active VaultGuard rolling token-bucket cap or per-transaction cap.",
 }
 
 
@@ -292,6 +295,8 @@ def build_audren_codama(core: dict) -> dict:
         pda_node("nullifier", [const_seed(seeds["NULLIFIER_SEED"]), var_seed("poolId", num_t("u32")), var_seed("nullifier", fixed_bytes_t(32))], ["Canonical 0-byte global spent-nullifier replay guard PDA."]),
         pda_node("swapEscrow", [const_seed(seeds["ESCROW_SEED"]), var_seed("poolId", num_t("u32")), var_seed("shardId", num_t("u8"))], ["Isolated DeFi CPI signer shard PDA (0..16)."]),
         pda_node("unwrapAccount", [const_seed(seeds["UNWRAP_SEED"]), var_seed("poolId", num_t("u32")), var_seed("nf0", fixed_bytes_t(32))], ["Ephemeral 1-shot WSOL unwrap token account PDA."]),
+        pda_node("poolGuardian", [const_seed(seeds["GUARDIAN_SEED"]), var_seed("poolId", num_t("u32"))], ["Optional pause-escalation-only emergency guardian PDA (64 B)."]),
+        pda_node("vaultGuard", [const_seed(seeds["VAULT_GUARD_SEED"]), var_seed("poolId", num_t("u32")), var_seed("mint", pubkey_t())], ["Per-mint rolling gross-outflow token-bucket circuit breaker PDA (96 B)."]),
     ]
 
     accounts = [
@@ -314,7 +319,8 @@ def build_audren_codama(core: dict) -> dict:
                 field("noteRentFee", num_t("u64")),
                 field("nfRentFee", num_t("u64")),
                 field("pendingAuthority", pubkey_t()),
-                field("reserved2", fixed_bytes_t(8)),
+                field("authorityEpoch", num_t("u32")),
+                field("reserved2", fixed_bytes_t(4)),
             ],
             ["Global pool configuration (128 B; read-only on all deposits, spends, and DeFi swaps)."],
         ),
@@ -452,6 +458,43 @@ def build_audren_codama(core: dict) -> dict:
             ],
             ["Protocol-automated dual-ring global super_root history (10,216 B <= 10 KiB CPI cap; 128-entry slot ring + 89-entry epoch ring, updated atomically inline on every note commitment)."],
         ),
+        account_node(
+            "poolGuardian",
+            magics["GUARDIAN_MAGIC"],
+            64,
+            [
+                field("magic", fixed_bytes_t(8)),
+                field("version", num_t("u8")),
+                field("bump", num_t("u8")),
+                field("pad", fixed_bytes_t(2)),
+                field("poolId", num_t("u32")),
+                field("guardian", pubkey_t()),
+                field("authorityEpoch", num_t("u32")),
+                field("reserved", fixed_bytes_t(12)),
+            ],
+            ["Optional pause-escalation-only emergency responder PDA (64 B; can only escalate paused level 0->1, 0->2, 1->2 while authority is non-zero and guardian.authority_epoch == pool.authority_epoch)."],
+        ),
+        account_node(
+            "vaultGuard",
+            magics["VAULT_GUARD_MAGIC"],
+            96,
+            [
+                field("magic", fixed_bytes_t(8)),
+                field("version", num_t("u8")),
+                field("bump", num_t("u8")),
+                field("enabled", num_t("u8")),
+                field("pad", fixed_bytes_t(1)),
+                field("poolId", num_t("u32")),
+                field("mint", pubkey_t()),
+                field("maxOutflow", num_t("u64")),
+                field("windowSlots", num_t("u64")),
+                field("usedOutflow", num_t("u64")),
+                field("lastSlot", num_t("u64")),
+                field("maxSingleTx", num_t("u64")),
+                field("reserved", fixed_bytes_t(8)),
+            ],
+            ["Per-mint rolling gross-outflow token-bucket circuit breaker (96 B; mandatory on Transact public withdrawals and ExecViaEscrow input legs)."],
+        ),
     ]
 
     defined_types: list[dict] = [
@@ -577,7 +620,7 @@ def build_audren_codama(core: dict) -> dict:
         ix_node(
             "transact",
             tags["TAG_TRANSACT"],
-            ["Unified 2-in -> 3-out BN254 Groth16 private transfer (shielded cm2 fee) or public withdraw from canonical vault_auth ATA (incl. atomic WSOL unwrap & pause-exempt full exit) with GlobalRootHistory verification and inline root update."],
+            ["Unified 2-in -> 3-out BN254 Groth16 private transfer (shielded cm2 fee) or public withdraw from canonical vault_auth ATA (incl. atomic WSOL unwrap, mandatory per-mint VaultGuard outflow check, soft-pause-exempt full exit, and PAUSE_HARD_FREEZE halt) with GlobalRootHistory verification and inline root update."],
             [
                 ix_acc("payer", True, True, ["Transaction fee & nullifier rent payer (relayer or user)."]),
                 ix_acc("poolState", False, False, ["PoolState PDA (read-only)."]),
@@ -615,7 +658,7 @@ def build_audren_codama(core: dict) -> dict:
         ix_node(
             "execViaEscrow",
             tags["TAG_EXEC_VIA_ESCROW"],
-            ["Protocol-neutral atomic SPL / Token-2022 / Native SOL DeFi CPI behind WatchedEscrowBuf firewall supporting swaps, same-mint lending/vaults, zero-output actions, lossless AUD1RFD1 leftover refunds, explicit hook account separation, EXEC_FLAG_FEE_ON_OUTPUT, XOR-masked 72 B dynamic memos, and inline GlobalRootHistory update."],
+            ["Protocol-neutral atomic SPL / Token-2022 / Native SOL DeFi CPI behind WatchedEscrowBuf firewall with mandatory per-mint VaultGuard outflow check on the input leg (plus atomic refund credit on leftover sweep), supporting swaps, same-mint lending/vaults, zero-output actions, lossless AUD1RFD1 leftover refunds, explicit hook account separation, EXEC_FLAG_FEE_ON_OUTPUT, XOR-masked 72 B dynamic memos, and inline GlobalRootHistory update."],
             [
                 ix_acc("payer", True, True, ["Transaction fee & nullifier rent payer (never signs router CPI)."]),
                 ix_acc("poolState", False, False, ["PoolState PDA (read-only)."]),
@@ -660,28 +703,45 @@ def build_audren_codama(core: dict) -> dict:
         ix_node(
             "setPaused",
             tags["TAG_SET_PAUSED"],
-            ["Authority-only emergency pause toggle (full withdrawals and OpenPage remain permanently open)."],
+            ["Set pool pause level (0=open, 1=soft pause with full exits open, 2=cryptographic hard freeze halting all spends). Pool authority can set any level; configured PoolGuardian can only escalate (pause_level > current). Disabled once authority is renounced."],
             [
-                ix_acc("authority", False, True, ["Pool authority signer."]),
+                ix_acc("signer", False, True, ["Pool authority or configured PoolGuardian signer."]),
                 ix_acc("poolState", True, False, ["PoolState PDA."]),
+                ix_acc("poolGuardian", False, False, ["Optional PoolGuardian PDA (required when signed by guardian rather than authority)."], is_optional=True),
             ],
             [
                 ix_arg("poolId", num_t("u32")),
-                ix_arg("paused", num_t("u8")),
+                ix_arg("pauseLevel", num_t("u8"), ["0=PAUSE_OPEN, 1=PAUSE_SOFT, 2=PAUSE_HARD_FREEZE."]),
             ],
         ),
         ix_node(
             "updatePool",
             tags["TAG_UPDATE_POOL"],
-            ["Update pool governance parameters (note_rent_fee, nf_rent_fee; root_epoch_interval is immutable after InitPool / InitRootHistory) or execute two-step authority transfer / renounce (renounce requires !paused)."],
+            ["Update pool governance parameters (note_rent_fee, nf_rent_fee), execute two-step authority transfer / renounce (renounce requires paused == 0), configure pause-only PoolGuardian (action=4), or configure per-mint VaultGuard outflow cap (action=5)."],
             [
-                ix_acc("signer", False, True, ["Pool authority (or pending_authority for AcceptAuthority)."]),
-                ix_acc("poolState", True, False, ["PoolState PDA."]),
+                ix_acc("signer", True, True, ["Pool authority (or pending_authority for AcceptAuthority; writable signer and rent payer for actions 4..=5)."]),
+                ix_acc("poolState", True, False, ["PoolState PDA (writable for actions 0..=3; read-only for actions 4..=5)."]),
+                ix_acc("guardianOrGuard", True, False, ["Optional writable PoolGuardian PDA (action=4 SetGuardian) or VaultGuard PDA (action=5 SetVaultGuard)."], is_optional=True),
+                ix_acc("mintOrSystemProgram", False, False, ["Optional read-only System Program (unconditionally required for action=4 SetGuardian on both create and update) or SPL/Token-2022 mint (required for action=5 SetVaultGuard)."], is_optional=True),
+                ix_acc("systemProgram", False, False, ["Optional read-only System Program (unconditionally required for action=5 SetVaultGuard on both create and update)."], is_optional=True),
             ],
             [
                 ix_arg("poolId", num_t("u32")),
-                ix_arg("action", num_t("u8"), ["0=UpdateParams, 1=ProposeAuthority, 2=AcceptAuthority, 3=RenounceAuthority."]),
-                ix_arg("payload", bytes_t(), ["UpdateParams: note_rent_fee(8)|nf_rent_fee(8); ProposeAuthority: pending_authority(32); AcceptAuthority/RenounceAuthority: empty."]),
+                ix_arg("action", num_t("u8"), ["0=UpdateParams, 1=ProposeAuthority, 2=AcceptAuthority, 3=RenounceAuthority, 4=SetGuardian, 5=SetVaultGuard."]),
+                ix_arg("payload", bytes_t(), ["UpdateParams: note_rent_fee(8)|nf_rent_fee(8); ProposeAuthority: pending_authority(32); Accept/Renounce: empty; SetGuardian: guardian(32); SetVaultGuard: enabled(1)|max_outflow(8)|window_slots(8)|max_single_tx(8)|reset_used(1) (disabling freezes used_outflow until reset_used=1 is passed)."]),
+            ],
+        ),
+        ix_node(
+            "tripSoundnessCanary",
+            tags["TAG_TRIP_SOUNDNESS_CANARY"],
+            ["Permissionless cryptographic BN254 circuit breaker: anyone presenting a valid Groth16 proof for the unprovable `audren/v1/soundness_canary` public input immediately sets `PoolState.paused = PAUSE_HARD_FREEZE (2)` (works even if authority was renounced)."],
+            [
+                ix_acc("poolState", True, False, ["PoolState PDA (writable, zero signer required)."]),
+            ],
+            [
+                ix_arg("poolId", num_t("u32")),
+                ix_arg("vkId", num_t("u8")),
+                ix_arg("proof192", fixed_bytes_t(192)),
             ],
         ),
     ]

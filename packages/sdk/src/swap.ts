@@ -12,9 +12,11 @@ import {
   deriveAssociatedTokenAddressSync,
   deriveEscrowPda,
   deriveEscrowPdaSync,
+  deriveGuardianPdaSync,
   derivePoolPdaSync,
   deriveRootsPdaSync,
   deriveVaultAuthPdaSync,
+  deriveVaultGuardPdaSync,
 } from './pda.js';
 import { AUDREN_AUDITED_SWAP_ROUTERS } from './relayer.js';
 
@@ -414,6 +416,9 @@ export function prepareExecViaEscrowAction(params: {
   const outputTp = params.outputTokenProgram ?? CLASSIC_TOKEN_PROGRAM_ID;
   const { address: poolPda } = derivePoolPdaSync(params.poolId, programId);
   const { address: rootsPda } = deriveRootsPdaSync(params.poolId, programId);
+  const { address: guardianPda } = deriveGuardianPdaSync(params.poolId, programId);
+  const { address: vaultGuardIn } = deriveVaultGuardPdaSync(params.poolId, params.inputMint, programId);
+  const { address: vaultGuardOut } = deriveVaultGuardPdaSync(params.poolId, params.outputMint, programId);
   const { address: vaultAuth } = deriveVaultAuthPdaSync(params.poolId, programId);
   const { address: escrowPda } = deriveEscrowPdaSync(params.poolId, params.shardId, programId);
   const { address: vaultInAta } = deriveAssociatedTokenAddressSync(vaultAuth, params.inputMint, inputTp);
@@ -426,6 +431,9 @@ export function prepareExecViaEscrowAction(params: {
     ELGAMAL_REGISTRY_PROGRAM_ID,
     poolPda,
     rootsPda,
+    guardianPda,
+    vaultGuardIn,
+    vaultGuardOut,
     vaultAuth,
     vaultInAta,
     vaultOutAta,

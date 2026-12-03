@@ -34,6 +34,7 @@ import {
   SUBROOT_PAGE_LEN,
   SUBTREE_LEAVES,
   SUBTREE_PAGE_LEN,
+  SYSTEM_PROGRAM_ID,
   TAG_DEPOSIT,
   TAG_EXEC_VIA_ESCROW,
   OPEN_PAGE_WIRE_LEN,
@@ -62,6 +63,7 @@ import {
   deriveAssetId,
   deriveAssociatedTokenAddressSync,
   deriveEscrowPdaSync,
+  deriveGuardianPdaSync,
   deriveLanePdaSync,
   deriveLaneRentVaultPdaSync,
   deriveMemoPdaSync,
@@ -936,7 +938,7 @@ interface InitializedPoolSnapshot {
   vaultAuthPda: string
   wsolVaultAta: string
   wsolVaultLamports: string
-  paused: boolean
+  paused: number
   activeLanes: number
   rootEpochInterval: string
   noteRentFee: string
@@ -1801,7 +1803,7 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
   let ataCreateIdempotentCount = 0
   let lighthouseCount = 0
   let klendRefreshCount = 0
-  let hasExecViaEscrowTx = false
+  let hasExternalCpiTx = false
   for (const ix of instructions) {
     if (!RPC_SEND_ALLOWED_COMPANION_PROGRAMS.has(ix.programId)) {
       return jsonResponse(
@@ -1857,8 +1859,25 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
       if (audrenErr) {
         return jsonResponse({ error: audrenErr }, 403)
       }
-      if (ix.data[0] === TAG_EXEC_VIA_ESCROW) {
-        hasExecViaEscrowTx = true
+      const tag = ix.data[0]
+      if (tag === TAG_EXEC_VIA_ESCROW) {
+        hasExternalCpiTx = true
+      } else if (tag === TAG_DEPOSIT) {
+        const flags = ix.data[6] ?? 0
+        const hookStart = 14 + popcountMask(flags & 0x03)
+        if (ix.accountIndices.length > hookStart) {
+          hasExternalCpiTx = true
+        }
+      } else if (tag === TAG_TRANSACT) {
+        const assetMode = ix.data[8] ?? 0
+        if (assetMode === ASSET_MODE_PUBLIC) {
+          const flags = ix.data[9] ?? 0
+          const unwrap = (flags & WITHDRAW_FLAG_UNWRAP_WSOL) !== 0
+          const hookStart = (unwrap ? 20 : 19) + popcountMask(flags & 0x07)
+          if (ix.accountIndices.length > hookStart) {
+            hasExternalCpiTx = true
+          }
+        }
       }
       audrenCount += 1
     }
@@ -1978,7 +1997,7 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
       const resolvedKeys = ix.accountIndices.map((idx) =>
         idx < fullAccountList.length ? (fullAccountList[idx] ?? null) : null,
       )
-      if (ix.programId === LIGHTHOUSE_PROGRAM_ID) {
+      if (ix.programId === LIGHTHOUSE_PROGRAM_ID || ix.programId === KLEND_PROGRAM_ID) {
         for (let k = 0; k < resolvedKeys.length; k++) {
           screenSlot(resolvedKeys, k, false)
         }
@@ -2013,7 +2032,8 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
             if (relayerFee > 0n) {
               screenSlot(resolvedKeys, 17, true) // relayer_fee_acc
             }
-            const hookStart = (unwrap ? 19 : 18) + popcountMask(flags & 0x07)
+            // accounts[18] is mandatory VaultGuard PDA; unwrap_pda is accounts[19] when unwrap is set
+            const hookStart = (unwrap ? 20 : 19) + popcountMask(flags & 0x07)
             for (let k = hookStart; k < resolvedKeys.length; k++) {
               hasTrailingHookAccounts = true
               screenSlot(resolvedKeys, k, true, true) // trailing TransferHook accounts (post-sim screened)
@@ -2034,10 +2054,11 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
           const hasOutFee = relayerFee > 0n && feeOnOutput
           screenSlot(resolvedKeys, 12, false) // routerProg
           screenSlot(resolvedKeys, 15, false) // mint_in
+          // accounts[19] is mandatory input-leg VaultGuard PDA
           if (hasInFee) {
-            screenSlot(resolvedKeys, 19, true, true) // input-leg fee_ata
+            screenSlot(resolvedKeys, 20, true, true) // input-leg fee_ata
           }
-          const outLegStart = hasInFee ? 20 : 19
+          const outLegStart = hasInFee ? 21 : 20
           screenSlot(resolvedKeys, outLegStart + 1, false) // mint_out
           if (hasOutFee) {
             screenSlot(resolvedKeys, outLegStart + 5, true, true) // output-leg fee_ata
@@ -2109,6 +2130,7 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
       let simRes: {
         value?: {
           err?: unknown
+          logs?: string[] | null
           accounts?: Array<{ owner?: string; data?: [string, string] } | null>
         }
       }
@@ -2133,6 +2155,23 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
         )
       }
       if (simRes?.value?.err) {
+        const logs =
+          Array.isArray(simRes.value.logs) && simRes.value.logs.every((l) => typeof l === 'string')
+            ? simRes.value.logs
+            : undefined
+        const decoded = decodeAudrenProgramError(simRes.value.err, {
+          logs,
+          requireProgramAttribution: true,
+        })
+        if (decoded) {
+          return jsonResponse(
+            {
+              error: `${decoded.message} ${decoded.hint}`,
+              code: decoded.name ?? 'SIMULATION_FAILED',
+            },
+            422,
+          )
+        }
         return jsonResponse(
           { error: 'Transaction simulation failed', code: 'SIMULATION_FAILED' },
           422,
@@ -2181,16 +2220,50 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
       continue
     }
     const cur = st.value?.[0]
-    if (cur?.err) {
+    const isConfirmed =
+      cur?.confirmationStatus === 'confirmed' || cur?.confirmationStatus === 'finalized'
+    if (isConfirmed && cur?.err) {
+      let txLogs: string[] | undefined
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (attempt > 0) {
+          await new Promise((r) => setTimeout(r, 400))
+        }
+        try {
+          const txDetail = await solanaRpc<{
+            meta?: { logMessages?: string[] | null } | null
+          } | null>(env, cluster, 'getTransaction', [
+            signature,
+            { encoding: 'json', commitment: 'confirmed', maxSupportedTransactionVersion: 1 },
+          ])
+          const rawLogs = txDetail?.meta?.logMessages
+          if (Array.isArray(rawLogs) && rawLogs.every((l) => typeof l === 'string')) {
+            txLogs = rawLogs
+            break
+          }
+        } catch {
+          // Best-effort log lookup; retry once for indexing lag then fall back to CPI attribution guard.
+        }
+      }
+      const errObj = cur.err as { InstructionError?: unknown }
+      const failingIxIdx =
+        Array.isArray(errObj?.InstructionError) && typeof errObj.InstructionError[0] === 'number'
+          ? errObj.InstructionError[0]
+          : null
+      const failingIxProgramId =
+        failingIxIdx !== null && failingIxIdx >= 0 && failingIxIdx < instructions.length
+          ? instructions[failingIxIdx]?.programId
+          : undefined
       const decoded = decodeAudrenProgramError(cur.err, {
-        requireProgramAttribution: hasExecViaEscrowTx,
+        logs: txLogs,
+        requireProgramAttribution:
+          Boolean(txLogs) || failingIxProgramId !== AUDREN_PROGRAM_ID || hasExternalCpiTx,
       })
       const errMsg = decoded
         ? `${decoded.message} ${decoded.hint}`
         : `On-chain error: ${JSON.stringify(cur.err)}`
       return jsonResponse({ error: errMsg, signature }, 422)
     }
-    if (cur?.confirmationStatus === 'confirmed' || cur?.confirmationStatus === 'finalized') {
+    if (isConfirmed) {
       slot = cur.slot ?? 0
       confirmed = true
       break
@@ -2950,7 +3023,15 @@ async function handleDevnetDeposit(request: Request, env: Env): Promise<Response
     )
   }
   if (snap.paused) {
-    return jsonResponse({ error: 'Devnet Pool #0 is currently paused' }, 503)
+    return jsonResponse(
+      {
+        error:
+          snap.paused === 2
+            ? 'Devnet Pool #0 is cryptographically hard-frozen (PAUSE_HARD_FREEZE)'
+            : 'Devnet Pool #0 is currently paused',
+      },
+      503,
+    )
   }
   if (!Number.isInteger(snap.activeLanes) || snap.activeLanes <= 0 || snap.activeLanes > NUM_LANES) {
     return jsonResponse({ error: 'Devnet Pool #0 has no active lanes yet' }, 503)
@@ -3273,6 +3354,14 @@ async function handleDevnetRelaySubmit(request: Request, env: Env): Promise<Resp
       400,
     )
   }
+  const publicAmountOut = readU64Le(ixData, 364)
+  const relayerFeeAmount = readU64Le(ixData, 372)
+  if (publicAmountOut !== 0n || relayerFeeAmount !== 0n) {
+    return jsonResponse(
+      { error: 'Private Devnet Transact requires publicAmountOut == 0 and relayerFeeAmount == 0' },
+      400,
+    )
+  }
   const rolloverCount =
     ((flagsByte & 1) !== 0 ? 1 : 0) +
     ((flagsByte & 2) !== 0 ? 1 : 0) +
@@ -3283,6 +3372,9 @@ async function handleDevnetRelaySubmit(request: Request, env: Env): Promise<Resp
       { error: `Private Transact requires exactly ${expectedAccounts} accounts (got ${body.accounts.length})` },
       400,
     )
+  }
+  if (body.accounts[11]?.pubkey !== SYSTEM_PROGRAM_ID) {
+    return jsonResponse({ error: `accounts[11] must be System Program (${SYSTEM_PROGRAM_ID})` }, 400)
   }
 
   const payerAcc = body.accounts[0]
@@ -3324,7 +3416,12 @@ async function handleDevnetRelaySubmit(request: Request, env: Env): Promise<Resp
   }
   if (snap.paused) {
     return jsonResponse(
-      { error: 'Devnet Pool #0 is currently paused; private sends are temporarily disabled' },
+      {
+        error:
+          snap.paused === 2
+            ? 'Devnet Pool #0 is cryptographically hard-frozen (PAUSE_HARD_FREEZE); spends are disabled'
+            : 'Devnet Pool #0 is currently paused; private sends are temporarily disabled',
+      },
       503,
     )
   }
@@ -3342,6 +3439,8 @@ async function handleDevnetRelaySubmit(request: Request, env: Env): Promise<Resp
     )
   }
 
+  const guardian0Pda = deriveGuardianPdaSync(0, AUDREN_PROGRAM_ID).address
+  const vaultAuth0Pda = deriveVaultAuthPdaSync(0, AUDREN_PROGRAM_ID).address
   const decodedAccounts: V1Instruction['accounts'] = []
   for (let i = 0; i < body.accounts.length; i++) {
     const a = body.accounts[i]
@@ -3354,6 +3453,18 @@ async function handleDevnetRelaySubmit(request: Request, env: Env): Promise<Resp
     if (i !== 2 && a.pubkey === rootsPda) {
       return jsonResponse(
         { error: `GlobalRootHistory (${rootsPda}) is only permitted at accounts[2] (duplicate at accounts[${i}])` },
+        400,
+      )
+    }
+    if (
+      i >= 12 &&
+      (a.pubkey === pool0Pda ||
+        a.pubkey === guardian0Pda ||
+        a.pubkey === vaultAuth0Pda ||
+        a.pubkey === AUDREN_PROGRAM_ID)
+    ) {
+      return jsonResponse(
+        { error: `Rollover account slot accounts[${i}] cannot reference Audren pool/guardian/vault custody accounts` },
         400,
       )
     }

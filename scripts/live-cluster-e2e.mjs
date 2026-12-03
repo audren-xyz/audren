@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Live Cluster Pool #0 Initializer, v1.5.1 `GlobalRootHistory` Migrator & Full Empirical On-Chain E2E Suite.
+ * Live Cluster Pool #0 Initializer, v1.6.0 `GlobalRootHistory` Migrator & Full Empirical On-Chain E2E Suite.
  *
  * Uses `@audren-xyz/sdk` + `@audren-xyz/sdk/prover` (WASM) over real Solana Transaction v1 (`0x81`)
  * against Devnet or Mainnet:
@@ -84,13 +84,14 @@ import {
   deriveSubrootPdaSync,
   deriveVaultAuthPdaSync,
   encryptNoteMemo,
+  encryptSelfNoteMemo,
   exportFullViewingKey,
   fetchGlobalRootHistory,
   findProgramAddressSync,
   frFromBeBytesStrict,
   frToBeBytes,
   planAutoOpenPages,
-  prepareDynamicSwapMemo,
+  prepareDynamicSelfNoteMemo,
   recommendedDepositCuLimit,
   recommendedExecViaEscrowCuLimit,
   recommendedTransactCuLimit,
@@ -604,7 +605,7 @@ async function main() {
   ).address;
   const bal = await rpc('getBalance', [payerStr, { commitment: 'confirmed' }]);
 
-  console.log(`\n=== Audren v1.5.1 Live Empirical E2E (${CLUSTER.toUpperCase()}) ===`);
+  console.log(`\n=== Audren v1.6.0 Live Empirical E2E (${CLUSTER.toUpperCase()}) ===`);
   console.log(`Program ID     : ${PROGRAM_ID}`);
   console.log(`Pool #0 PDA    : ${poolPda}`);
   console.log(`Roots PDA      : ${rootsPda}`);
@@ -855,8 +856,8 @@ async function main() {
   const lane0 = decodeLaneHeader(lane0Raw);
   const depPages = await planLanePages(poolId, depositLane, lane0.nextLeaf, lane0.nfCount, 1, 0);
   const depPaymentId = new Uint8Array(randomBytes(14));
-  const depMemo = encryptNoteMemo(
-    alice.viewPk,
+  const depMemo = encryptSelfNoteMemo(
+    alice.nkBytes,
     new Uint8Array(randomBytes(32)),
     depositAmount,
     wsolMintBytes,
@@ -981,7 +982,7 @@ async function main() {
     rootSnapshot: root1.snapshot,
     laneId: note0.laneId,
     leafIdx: note0.leafIndex,
-    viewSk: alice.viewSk,
+    nk: alice.nkBytes,
   });
   const transferLane = 1;
   const [lane1Raw] = await fetchBatch([deriveLanePdaSync(poolId, transferLane, PROGRAM_ID).address]);
@@ -1000,7 +1001,7 @@ async function main() {
     bobPaymentId,
   );
   const bobOwner = deriveStealthOwner(bob.spendPk, mBob.tweak);
-  const mCh = encryptNoteMemo(alice.viewPk, new Uint8Array(randomBytes(32)), changeAmt, wsolMintBytes);
+  const mCh = encryptSelfNoteMemo(alice.nkBytes, new Uint8Array(randomBytes(32)), changeAmt, wsolMintBytes);
   const chOwner = deriveStealthOwner(alice.spendPk, mCh.tweak);
   const trMemos = new Uint8Array(mBob.memo.byteLength + mCh.memo.byteLength);
   trMemos.set(mBob.memo, 0);
@@ -1141,7 +1142,7 @@ async function main() {
     rootSnapshot: root2.snapshot,
     laneId: noteChange.laneId,
     leafIdx: noteChange.leafIndex,
-    viewSk: alice.viewSk,
+    nk: alice.nkBytes,
   });
   const withdrawLane = 2;
   const [lane2Raw] = await fetchBatch([deriveLanePdaSync(poolId, withdrawLane, PROGRAM_ID).address]);
@@ -1261,7 +1262,7 @@ async function main() {
       rootSnapshot: root3.snapshot,
       laneId: bobNote.laneId,
       leafIdx: bobNote.leafIndex,
-      viewSk: bob.viewSk,
+      nk: bob.nkBytes,
     });
     const [lane3Raw] = await fetchBatch([deriveLanePdaSync(poolId, swapLane, PROGRAM_ID).address]);
     const lane3 = decodeLaneHeader(lane3Raw);
@@ -1277,7 +1278,7 @@ async function main() {
     const minAmountOut = (BigInt(quote.otherAmountThreshold || quote.outAmount) * 95n) / 100n;
     const outMintBytes = base58Decode(swapOutMint);
     const assetOut = deriveAssetId(outMintBytes);
-    const dyn = prepareDynamicSwapMemo(bob.viewPk, new Uint8Array(randomBytes(32)));
+    const dyn = prepareDynamicSelfNoteMemo(bob.nkBytes, new Uint8Array(randomBytes(32)));
     const swapOutOwner = frToBeBytes(deriveStealthOwner(bob.spendPk, dyn.tweak));
     const swapOutBlinding = frToBeBytes(dyn.blinding);
     const routerIxData = fromBase64(swap.swapInstruction.data);

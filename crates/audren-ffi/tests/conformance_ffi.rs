@@ -4,18 +4,23 @@ use std::path::PathBuf;
 
 use audren_ffi::{
     build_exec_via_escrow_ix, build_init_pool_ix, build_init_root_history_ix, build_open_page_ix,
-    build_transact_ix, build_update_pool_ix, canonical_program_id, check_memo_view_tag,
-    compute_exec_ctx_hash_ffi, compute_page_rollovers_ffi, compute_transact_ctx_hash_ffi,
-    decode_audren_address, decode_global_root_history_account, decode_pool_state_account,
-    decrypt_and_verify_memo_entry, derive_asset_id_bytes, derive_defi_session_keypair,
-    derive_escrow_pda, derive_keys_from_seed, derive_lane_pda, derive_lane_rent_pda,
-    derive_memo_pda, derive_nf_page_pda, derive_nullifier_pda, derive_pool_pda, derive_roots_pda,
+    build_set_paused_ix, build_transact_ix, build_trip_soundness_canary_ix, build_update_pool_ix,
+    canonical_program_id, check_memo_view_tag, compute_exec_ctx_hash_ffi,
+    compute_page_rollovers_ffi, compute_soundness_canary_public_input,
+    compute_transact_ctx_hash_ffi, decode_audren_address, decode_global_root_history_account,
+    decode_pool_guardian_account, decode_pool_state_account, decode_vault_guard_account,
+    decayed_vault_guard_used, decrypt_and_verify_memo_entry, derive_asset_id_bytes, derive_decoy_key,
+    derive_defi_session_keypair, derive_escrow_pda, derive_guardian_pda, derive_keys_from_seed,
+    derive_lane_pda, derive_lane_rent_pda, derive_memo_pda, derive_nf_page_pda,
+    derive_nullifier_pda, derive_pool_pda, derive_roots_pda, derive_self_memo_key,
     derive_subaccount_keys, derive_subroot_pda, derive_subtree_pda, derive_unwrap_pda,
-    derive_vault_auth_pda, deterministic_note_rent_fee_ffi, encrypt_note_memo,
-    export_full_viewing_key, plan_auto_open_pages,
-    prepare_dynamic_swap_memo, protocol_version, prove_joinsplit_witness_bytes,
+    derive_vault_auth_pda, derive_vault_guard_pda, deterministic_note_rent_fee_ffi,
+    encrypt_note_memo, encrypt_self_note_memo, evaluate_vault_guard_outflow,
+    export_full_viewing_key, plan_auto_open_pages, prepare_dynamic_note_memo,
+    prepare_dynamic_self_note_memo, protocol_version, prove_joinsplit_witness_bytes,
     recommended_cu_limit_deposit, recommended_cu_limit_exec_via_escrow,
-    recommended_cu_limit_open_page, recommended_cu_limit_transact, select_root_snapshot_for_notes,
+    recommended_cu_limit_open_page, recommended_cu_limit_transact,
+    recommended_cu_limit_trip_soundness_canary, select_root_snapshot_for_notes,
     verify_selective_disclosure_proof, FfiAccountMeta, FfiExecCtxHashParams,
     FfiExecViaEscrowParams, FfiNoteCoord, FfiOpenPageSpec, FfiSelectiveDisclosureProof,
     FfiTransactCtxHashParams, FfiTransactParams, FfiUpdatePoolAction,
@@ -88,7 +93,7 @@ fn ffi_conformance_matches_spec_vectors() {
         v["asset_ids"]["usdc_asset_id_hex"]
     );
 
-    // 3. All 12 canonical v1 PDAs
+    // 3. All 14 canonical v1 PDAs
     let p = &v["pdas"];
     let pool_id = p["pool_id"].as_u64().unwrap() as u32;
     let lane_id = p["lane_id"].as_u64().unwrap() as u8;
@@ -110,6 +115,17 @@ fn ffi_conformance_matches_spec_vectors() {
     assert_eq!(derive_nullifier_pda(pid.clone(), pool_id, nf.clone()).unwrap().address, p["nullifier"]["address"].as_str().unwrap());
     assert_eq!(derive_escrow_pda(pid.clone(), pool_id, shard_id).unwrap().address, p["escrow"]["address"].as_str().unwrap());
     assert_eq!(derive_unwrap_pda(pid.clone(), pool_id, nf).unwrap().address, p["unwrap"]["address"].as_str().unwrap());
+    let g_pda = derive_guardian_pda(pid.clone(), pool_id).unwrap();
+    assert_eq!(g_pda.address, p["guardian"]["address"].as_str().unwrap());
+    assert_eq!(g_pda.bump, p["guardian"]["bump"].as_u64().unwrap() as u8);
+    let vg_pda = derive_vault_guard_pda(
+        pid.clone(),
+        pool_id,
+        "So11111111111111111111111111111111111111112".to_string(),
+    )
+    .unwrap();
+    assert_eq!(vg_pda.address, p["vault_guard_wsol"]["address"].as_str().unwrap());
+    assert_eq!(vg_pda.bump, p["vault_guard_wsol"]["bump"].as_u64().unwrap() as u8);
 
     // 4. Versioned 106 B Memo encrypt + decrypt + payment_id + AAD + dynamic swap memo + low-order X25519
     let payment_id = from_hex(v["memo"]["payment_id_hex"].as_str().unwrap());
@@ -139,14 +155,14 @@ fn ffi_conformance_matches_spec_vectors() {
     for key_field in ["all_zero_epk_hex", "order_8_epk_hex"] {
         let low_pk = from_hex(v["low_order_x25519"][key_field].as_str().unwrap());
         assert!(encrypt_note_memo(alice.spend_pk.clone(), low_pk.clone(), vec![0x33u8; 32], 1_000, wsol_bytes.clone(), None).is_err());
-        assert!(prepare_dynamic_swap_memo(low_pk.clone(), vec![0x33u8; 32]).is_err());
+        assert!(prepare_dynamic_note_memo(low_pk.clone(), vec![0x33u8; 32]).is_err());
         assert!(!check_memo_view_tag(fvk.clone(), vec![0, 0], low_pk).unwrap());
     }
 
     let bob_seed = from_hex(v["bob"]["seed_hex"].as_str().unwrap());
     let bob_fvk = export_full_viewing_key(bob_seed).unwrap();
     let bob_vpk = from_hex(v["bob"]["view_pk_hex"].as_str().unwrap());
-    let dyn_m = prepare_dynamic_swap_memo(bob_vpk, from_hex(v["memo"]["dyn_eph_secret_hex"].as_str().unwrap())).unwrap();
+    let dyn_m = prepare_dynamic_note_memo(bob_vpk, from_hex(v["memo"]["dyn_eph_secret_hex"].as_str().unwrap())).unwrap();
     assert_eq!(to_hex(&dyn_m.tweak), v["memo"]["dyn_tweak_hex"]);
     assert_eq!(to_hex(&dyn_m.blinding), v["memo"]["dyn_blinding_hex"]);
     assert_eq!(to_hex(&dyn_m.dyn_head_34), v["memo"]["dyn_head_34_hex"]);
@@ -157,9 +173,98 @@ fn ffi_conformance_matches_spec_vectors() {
         from_hex(v["memo"]["dyn_commitment_hex"].as_str().unwrap()),
     )
     .unwrap()
-    .expect("decrypt dynamic swap memo");
+    .expect("decrypt dynamic note memo");
     assert!(dyn_dec.is_dynamic);
     assert_eq!(dyn_dec.amount, v["memo"]["dyn_amount"].as_u64().unwrap());
+
+    // 4b. Track 2: PQ symmetric self-memos & nk-rooted HRW decoy key
+    let sm = &v["self_memo"];
+    assert_eq!(to_hex(&derive_self_memo_key(alice.nk.clone()).unwrap()), sm["self_memo_key_hex"]);
+    assert_eq!(to_hex(&derive_decoy_key(alice.nk.clone()).unwrap()), sm["decoy_key_hex"]);
+    assert!(derive_self_memo_key(vec![0u8; 32]).is_err());
+    assert!(derive_decoy_key(vec![0u8; 32]).is_err());
+    let self_enc = encrypt_self_note_memo(
+        alice.spend_pk.clone(),
+        alice.nk.clone(),
+        from_hex(sm["ephemeral_seed_hex"].as_str().unwrap()),
+        sm["amount"].as_u64().unwrap(),
+        from_hex(sm["mint_hex"].as_str().unwrap()),
+        Some(from_hex(sm["payment_id_hex"].as_str().unwrap())),
+    )
+    .unwrap();
+    assert_eq!(to_hex(&self_enc.memo_106), sm["memo_106_hex"]);
+    assert_eq!(to_hex(&self_enc.commitment), sm["commitment_hex"]);
+    assert!(check_memo_view_tag(fvk.clone(), self_enc.memo_106[0..2].to_vec(), self_enc.memo_106[2..34].to_vec()).unwrap());
+    let self_dec = decrypt_and_verify_memo_entry(fvk.clone(), self_enc.memo_106, self_enc.commitment)
+        .unwrap()
+        .expect("decrypt symmetric self memo");
+    assert_eq!(self_dec.amount, sm["amount"].as_u64().unwrap());
+    assert!(!self_dec.is_dynamic);
+
+    let self_dyn = prepare_dynamic_self_note_memo(
+        alice.nk.clone(),
+        from_hex(sm["dyn_ephemeral_seed_hex"].as_str().unwrap()),
+    )
+    .unwrap();
+    assert_eq!(to_hex(&self_dyn.tweak), sm["dyn_tweak_hex"]);
+    assert_eq!(to_hex(&self_dyn.blinding), sm["dyn_blinding_hex"]);
+    assert_eq!(to_hex(&self_dyn.dyn_head_34), sm["dyn_head_34_hex"]);
+    assert_eq!(to_hex(&self_dyn.dyn_mask_72), sm["dyn_mask_72_hex"]);
+    let self_dyn_dec = decrypt_and_verify_memo_entry(
+        fvk.clone(),
+        from_hex(sm["dyn_stamped_memo_106_hex"].as_str().unwrap()),
+        from_hex(sm["dyn_commitment_hex"].as_str().unwrap()),
+    )
+    .unwrap()
+    .expect("decrypt dynamic self memo");
+    assert!(self_dyn_dec.is_dynamic);
+    assert_eq!(self_dyn_dec.amount, sm["dyn_amount"].as_u64().unwrap());
+
+    // Round-3 Audit regression: non-canonical bit-255 epk MUST be rejected on symmetric self-memo
+    // branch, AND zero/non-canonical fvk.nk or non-canonical fvk.spend_pk MUST fail closed with Err!
+    let mut bad_epk_memo = from_hex(sm["memo_106_hex"].as_str().unwrap());
+    bad_epk_memo[33] |= 0x80;
+    assert!(decrypt_and_verify_memo_entry(
+        fvk.clone(),
+        bad_epk_memo.clone(),
+        from_hex(sm["commitment_hex"].as_str().unwrap()),
+    )
+    .unwrap()
+    .is_none());
+    assert!(!check_memo_view_tag(
+        fvk.clone(),
+        bad_epk_memo[0..2].to_vec(),
+        bad_epk_memo[2..34].to_vec(),
+    )
+    .unwrap());
+    let mut zero_nk_fvk = fvk.clone();
+    zero_nk_fvk.nk = vec![0u8; 32];
+    assert!(check_memo_view_tag(
+        zero_nk_fvk.clone(),
+        from_hex(sm["memo_106_hex"].as_str().unwrap())[0..2].to_vec(),
+        from_hex(sm["memo_106_hex"].as_str().unwrap())[2..34].to_vec(),
+    )
+    .is_err());
+    assert!(decrypt_and_verify_memo_entry(
+        zero_nk_fvk,
+        from_hex(sm["memo_106_hex"].as_str().unwrap()),
+        from_hex(sm["commitment_hex"].as_str().unwrap()),
+    )
+    .is_err());
+    let mut bad_pk_fvk = fvk.clone();
+    bad_pk_fvk.spend_pk = audren_core::BN254_FR_MODULUS_BE.to_vec();
+    assert!(check_memo_view_tag(
+        bad_pk_fvk.clone(),
+        from_hex(sm["memo_106_hex"].as_str().unwrap())[0..2].to_vec(),
+        from_hex(sm["memo_106_hex"].as_str().unwrap())[2..34].to_vec(),
+    )
+    .is_err());
+    assert!(decrypt_and_verify_memo_entry(
+        bad_pk_fvk,
+        from_hex(sm["memo_106_hex"].as_str().unwrap()),
+        from_hex(sm["commitment_hex"].as_str().unwrap()),
+    )
+    .is_err());
 
     // 5. Mode 1 SelectiveDisclosureProof
     let sd = &v["selective_disclosure"];
@@ -291,6 +396,99 @@ fn ffi_conformance_matches_spec_vectors() {
     assert_eq!(up_params_ix.data.len(), 22);
     let up_ix = build_update_pool_ix(pid.clone(), s0.pubkey_b58.clone(), 0, FfiUpdatePoolAction::RenounceAuthority).unwrap();
     assert_eq!(up_ix.data, vec![8, 0, 0, 0, 0, 3]);
+
+    // 7b. Track 1: PoolGuardian, VaultGuard, SetPaused (0/1/2 + guardian), & TripSoundnessCanary
+    let br = &v["blast_radius"];
+    assert_eq!(ps.paused, v["pool_state"]["paused"].as_u64().unwrap() as u8);
+    assert_eq!(ps.authority_epoch, v["pool_state"]["authority_epoch"].as_u64().unwrap() as u32);
+    let gd = decode_pool_guardian_account(from_hex(br["guardian_raw_hex"].as_str().unwrap())).unwrap();
+    assert_eq!(gd.guardian_b58, br["guardian_b58"].as_str().unwrap());
+    assert_eq!(gd.bump, br["guardian_bump"].as_u64().unwrap() as u8);
+    assert_eq!(gd.authority_epoch, br["guardian_authority_epoch"].as_u64().unwrap() as u32);
+    let vg = decode_vault_guard_account(from_hex(br["vault_guard_raw_hex"].as_str().unwrap())).unwrap();
+    assert_eq!(vg.max_outflow, br["vault_guard_max_outflow"].as_u64().unwrap());
+    assert_eq!(vg.window_slots, br["vault_guard_window_slots"].as_u64().unwrap());
+    assert_eq!(vg.max_single_tx, br["vault_guard_max_single_tx"].as_u64().unwrap());
+    assert_eq!(
+        decayed_vault_guard_used(vg.clone(), br["vault_guard_eval_slot"].as_u64().unwrap()).unwrap(),
+        br["vault_guard_expected_decayed_used"].as_u64().unwrap(),
+    );
+    let vg_eval = evaluate_vault_guard_outflow(
+        vg.clone(),
+        br["vault_guard_eval_amount"].as_u64().unwrap(),
+        br["vault_guard_eval_slot"].as_u64().unwrap(),
+    )
+    .unwrap();
+    assert!(vg_eval.allowed);
+    assert_eq!(vg_eval.new_used_outflow, br["vault_guard_expected_new_used"].as_u64().unwrap());
+    assert_eq!(vg_eval.new_last_slot, br["vault_guard_expected_new_slot"].as_u64().unwrap());
+
+    // Round-3 Audit regression: VaultGuard rejection (maxSingleTx, rolling cap, windowSlots > max),
+    // disabled passthrough, lagging-slot monotonicity, and UpdatePool SetGuardian action 4!
+    let vg_over_single = evaluate_vault_guard_outflow(
+        vg.clone(),
+        vg.max_single_tx + 1,
+        br["vault_guard_eval_slot"].as_u64().unwrap(),
+    )
+    .unwrap();
+    assert!(!vg_over_single.allowed);
+    let mut vg_high_used = vg.clone();
+    vg_high_used.used_outflow = vg.max_outflow - vg.max_single_tx + 1;
+    let vg_over_cap = evaluate_vault_guard_outflow(
+        vg_high_used,
+        vg.max_single_tx,
+        vg.last_slot, // zero decay: used_outflow + max_single_tx == max_outflow + 1 > max_outflow
+    )
+    .unwrap();
+    assert!(!vg_over_cap.allowed);
+    let mut vg_lag = vg.clone();
+    vg_lag.used_outflow = 0;
+    vg_lag.last_slot = 500;
+    let vg_lag_res = evaluate_vault_guard_outflow(vg_lag, 10, 490).unwrap();
+    assert!(vg_lag_res.allowed);
+    assert_eq!(vg_lag_res.new_used_outflow, 10);
+    assert_eq!(vg_lag_res.new_last_slot, 500);
+    let mut vg_disabled = vg.clone();
+    vg_disabled.enabled = false;
+    let vg_dis_res = evaluate_vault_guard_outflow(vg_disabled, u64::MAX, vg.last_slot).unwrap();
+    assert!(vg_dis_res.allowed);
+    let mut vg_bad_win = vg;
+    vg_bad_win.window_slots = audren_core::MAX_VAULT_GUARD_WINDOW_SLOTS + 1;
+    assert!(!evaluate_vault_guard_outflow(vg_bad_win.clone(), 1, 1000).unwrap().allowed);
+    assert_eq!(
+        decayed_vault_guard_used(vg_bad_win.clone(), vg_bad_win.last_slot + 1000).unwrap(),
+        vg_bad_win.used_outflow
+    );
+
+    let set_gd_ix = build_update_pool_ix(
+        pid.clone(),
+        s0.pubkey_b58.clone(),
+        0,
+        audren_ffi::FfiUpdatePoolAction::SetGuardian {
+            guardian: s3.pubkey_b58.clone(),
+        },
+    )
+    .unwrap();
+    assert_eq!(set_gd_ix.data.len(), 38);
+    assert_eq!(set_gd_ix.data[0], 8);
+    assert_eq!(set_gd_ix.data[5], 4);
+    assert_eq!(set_gd_ix.accounts.len(), 4);
+    assert_eq!(
+        set_gd_ix.accounts[2].pubkey_b58,
+        audren_ffi::derive_guardian_pda(pid.clone(), 0).unwrap().address
+    );
+    assert_eq!(
+        to_hex(&compute_soundness_canary_public_input(pid.clone(), 0, 0).unwrap()),
+        br["soundness_canary_public_input_hex"]
+    );
+    let canary_ix = build_trip_soundness_canary_ix(pid.clone(), 0, 0, vec![0u8; 192]).unwrap();
+    assert_eq!(canary_ix.data[0], 9);
+    assert_eq!(canary_ix.data.len(), 198);
+    assert_eq!(recommended_cu_limit_trip_soundness_canary(), 165_000);
+    let sp_ix = build_set_paused_ix(pid.clone(), s3.pubkey_b58.clone(), 0, 2, true).unwrap();
+    assert_eq!(sp_ix.accounts.len(), 3);
+    assert_eq!(sp_ix.data, vec![7, 0, 0, 0, 0, 2]);
+    assert!(build_set_paused_ix(pid.clone(), s3.pubkey_b58.clone(), 0, 3, false).is_err());
 
     // 8. Live BN254 Groth16 proving via `prove_joinsplit_witness_bytes`
     let zero_hashes = [

@@ -52,6 +52,7 @@ import {
   buildDepositInstruction,
   buildExecViaEscrowInstruction,
   buildTransactInstruction,
+  buildTripSoundnessCanaryInstruction,
   buildWitnessFromFrozenSubsiblings,
   computeMerkleRoot4Ary,
   computeNoteCommitment,
@@ -63,12 +64,15 @@ import {
   deriveKeysFromSeed,
   deriveRootsPdaSync,
   deriveStealthOwner,
+  deriveVaultGuardPdaSync,
   encryptNoteMemo,
+  encryptSelfNoteMemo,
   exportFullViewingKey,
   extractIntraSubtreeSiblings,
   formatAudrenAddress,
   frToBeBytes,
   parseAudrenAddress,
+  prepareDynamicSelfNoteMemo,
   recommendedDepositCuLimit,
   recommendedTransactCuLimit,
   selectRootSnapshotForNotes,
@@ -256,10 +260,10 @@ async function main() {
   )
   if (forgedAmountOk) throw new Error('SelectiveDisclosureProof failed to reject amount > u64::MAX')
 
-  // Verify v1.5.1 register, canonical rootsPda, GlobalRootHistory decoder + selector,
+  // Verify v1.6.0 register, canonical rootsPda, GlobalRootHistory decoder + selector,
   // frozen Pool #0 ALTs (73 entries each), prover-worker.js, tight CU limits, & v0 ALT compression <= 1,232 B
-  if (AUDREN.version !== '1.5.1' || AUDREN.releaseTag !== 'v1.5.1') {
-    throw new Error(`Expected AUDREN version 1.5.1 / v1.5.1, got ${AUDREN.version} / ${AUDREN.releaseTag}`)
+  if (AUDREN.version !== '1.6.0' || AUDREN.releaseTag !== 'v1.6.0') {
+    throw new Error(`Expected AUDREN version 1.6.0 / v1.6.0, got ${AUDREN.version} / ${AUDREN.releaseTag}`)
   }
   const derivedRoots = deriveRootsPdaSync(0, AUDREN_PROGRAM_ID)
   if (derivedRoots.address !== AUDREN.rootsPda || derivedRoots.bump !== 254) {
@@ -320,14 +324,14 @@ async function main() {
   }
   const workerSrc = await readFile(resolve(process.cwd(), 'public/wasm/prover-worker.js'), 'utf8')
   if (
-    !workerSrc.includes('?v=6e0e5ed2') ||
+    !workerSrc.includes('?v=9cc72b4c') ||
     !workerSrc.includes('CANONICAL_WASM_BYTES') ||
     !workerSrc.includes('WebAssembly.RuntimeError') ||
     !workerSrc.includes('CANONICAL_WASM_SHA256') ||
     !workerSrc.includes('pkPtr, pkBytes.byteLength).fill(0)') ||
     !workerSrc.includes('oPtr, PROVE_OUTPUT_BYTES).fill(0)')
   ) {
-    throw new Error('prover-worker.js missing 6e0e5ed2 cache-buster, byte-length check, RuntimeError reset, WASM SHA-256 pin, or pkPtr/oPtr scrub')
+    throw new Error('prover-worker.js missing 9cc72b4c cache-buster, byte-length check, RuntimeError reset, WASM SHA-256 pin, or pkPtr/oPtr scrub')
   }
   const sampleMemos = new Uint8Array(MEMO_ENTRY_WIRE_LEN * 3)
   sampleMemos.set(memo, 0)
@@ -388,6 +392,41 @@ async function main() {
   if (fullExitIx.accounts[2]?.pubkey !== AUDREN.rootsPda || fullExitIx.accounts[2].isWritable) {
     throw new Error('Full-exit Transact (outputMask=0) accounts[2] must be read-only rootsPda')
   }
+  const expectedWsolGuard = deriveVaultGuardPdaSync(0, WSOL_MINT, AUDREN_PROGRAM_ID).address
+  if (fullExitIx.accounts[18]?.pubkey !== expectedWsolGuard || !fullExitIx.accounts[18].isWritable) {
+    throw new Error('Public Transact accounts[18] must be writable VaultGuard PDA')
+  }
+  // Verify Track 1 TripSoundnessCanary (Tag 9) builder + Track 2 PQ self-memos
+  const canaryIx = buildTripSoundnessCanaryInstruction({
+    poolId: 0,
+    vkId: VK_ID_DEFAULT,
+    proof192: new Uint8Array(192),
+  })
+  if (canaryIx.data[0] !== 9 || canaryIx.data.byteLength !== 198 || canaryIx.accounts.length !== 1) {
+    throw new Error(`Invalid TripSoundnessCanary instruction shape (tag=${canaryIx.data[0]}, len=${canaryIx.data.byteLength}, accs=${canaryIx.accounts.length})`)
+  }
+  const selfMemo = encryptSelfNoteMemo(keys.nkBytes, new Uint8Array(32).fill(0x21), amount, base58Decode(WSOL_MINT))
+  const selfOwner = deriveStealthOwner(keys.spendPk, selfMemo.tweak)
+  const selfCm = computeNoteCommitment(selfOwner, deriveAssetId(base58Decode(WSOL_MINT)), amount, selfMemo.blinding)
+  const decSelf = tryDecryptAndVerifyMemo(fvk, selfMemo.memo, frToBeBytes(selfCm))
+  if (!decSelf || decSelf.amount !== amount) {
+    throw new Error('Track 2 PQ self-memo round-trip verification failed')
+  }
+  const dynSelf = prepareDynamicSelfNoteMemo(keys.nkBytes, new Uint8Array(32).fill(0x31))
+  const dynMaskPayload = new Uint8Array(72)
+  dynMaskPayload.set(new TextEncoder().encode('AUD1DYN1'), 0)
+  new DataView(dynMaskPayload.buffer).setBigUint64(8, amount, true)
+  dynMaskPayload.set(base58Decode(WSOL_MINT), 16)
+  for (let i = 0; i < 72; i++) dynMaskPayload[i] = dynMaskPayload[i]! ^ dynSelf.dynMask72[i]!
+  const dynWire = new Uint8Array(106)
+  dynWire.set(dynSelf.dynHead34, 0)
+  dynWire.set(dynMaskPayload, 34)
+  const dynOwner = deriveStealthOwner(keys.spendPk, dynSelf.tweak)
+  const dynCm = computeNoteCommitment(dynOwner, deriveAssetId(base58Decode(WSOL_MINT)), amount, dynSelf.blinding)
+  const decDyn = tryDecryptAndVerifyMemo(fvk, dynWire, frToBeBytes(dynCm))
+  if (!decDyn || decDyn.amount !== amount) {
+    throw new Error('Track 2 PQ dynamic self-memo round-trip verification failed')
+  }
   if (
     recommendedDepositCuLimit() !== CU_LIMIT_DEPOSIT ||
     recommendedTransactCuLimit({ assetMode: ASSET_MODE_PUBLIC, outputMask: 0 }) !==
@@ -397,7 +436,7 @@ async function main() {
     recommendedTransactCuLimit({ assetMode: ASSET_MODE_PRIVATE, outputMask: 0b111 }) !==
       CU_LIMIT_TRANSACT_PRIVATE
   ) {
-    throw new Error('Calibrated CU limit helpers drifted from canonical v1.5.1 budgets')
+    throw new Error('Calibrated CU limit helpers drifted from canonical v1.6.0 budgets')
   }
 
   const v0Wire = compileKitV0Transaction({
@@ -1081,8 +1120,8 @@ async function main() {
     globalThis.fetch = origSwapFetch
   }
 
-  // Verify Web Vault IndexedDB AES-256-GCM v2 `nkBytes` KDF, domain separation, tamper checks,
-  // and lossless transparent v1 (`viewSk`) -> v2 (`nkBytes`) auto-migration on read.
+  // Verify Web Vault IndexedDB AES-256-GCM nk-v2 KDF, domain separation, tamper checks,
+  // and strict fail-closed rejection of deleted legacy v1 (`viewSk`) envelopes.
   {
     const storeV2 = new CompactWalletStore(0)
     const v2Json = storeV2.toJSON()
@@ -1099,7 +1138,7 @@ async function main() {
       0,
       v2Raw,
     )
-    if (decOk.migratedFromV1 || decOk.plainJson !== v2Json) {
+    if (decOk.plainJson !== v2Json) {
       throw new Error('v2 CompactWalletStore envelope round-trip failed')
     }
 
@@ -1107,7 +1146,7 @@ async function main() {
     let viewSkFailed = false
     try {
       await decryptCompactStoreEnvelope(
-        { spendPkBytes: keys.spendPkBytes, nkBytes: keys.viewSk, viewSk: keys.viewSk },
+        { spendPkBytes: keys.spendPkBytes, nkBytes: keys.viewSk },
         'mainnet',
         0,
         v2Raw,
@@ -1158,7 +1197,7 @@ async function main() {
         label: 'tampered AAD',
         run: () =>
           decryptCompactStoreEnvelope(
-            { spendPkBytes: wrongSpendPk, nkBytes: keys.nkBytes, viewSk: keys.viewSk },
+            { spendPkBytes: wrongSpendPk, nkBytes: keys.nkBytes },
             'mainnet',
             0,
             v2Raw,
@@ -1267,6 +1306,24 @@ async function main() {
     if (restoredBackup.cluster !== 'mainnet' || restoredBackup.birthdaySlot !== 1234n || restoredBackup.seed.byteLength !== 32) {
       throw new Error('Valid vault backup round-trip failed')
     }
+    // Round 1 audit: explicit non-zero birthdaySlot must NOT be clobbered when birthdaySlots[cluster] is 0n
+    const nonClobberBackup = await exportEncryptedVaultBackup({
+      seed: new Uint8Array(32).fill(9),
+      audrenAddress: keys.address,
+      cluster: 'mainnet',
+      passphrase: 'strong-passphrase-123',
+      birthdaySlot: 480_123_456n,
+      birthdaySlots: { mainnet: 0n, devnet: 0n },
+    })
+    const nonClobberRestored = await importEncryptedVaultBackup(nonClobberBackup, 'strong-passphrase-123')
+    if (
+      nonClobberRestored.birthdaySlot !== 480_123_456n ||
+      nonClobberRestored.birthdaySlots?.mainnet !== 480_123_456n
+    ) {
+      throw new Error(
+        `Non-zero birthdaySlot clobbered by 0n map entry: got ${String(nonClobberRestored.birthdaySlot)}`,
+      )
+    }
     const backupFailCases: Array<{ label: string; run: () => Promise<unknown> }> = [
       {
         label: 'export invalid seed length',
@@ -1317,7 +1374,7 @@ async function main() {
       if (!threw) throw new Error(`Vault backup check MUST fail closed on ${bfc.label}`)
     }
 
-    // 5. Lossless transparent migration: real legacy v1 (`viewSk`) envelopes in storage auto-upgrade to v2 (`nkBytes`)
+    // 5. Legacy v1 (`viewSk`) envelopes are strictly rejected (zero-legacy nk-v2 only); direct v2 save/load works cleanly
     const enc = new TextEncoder()
     const v1Info = enc.encode('audren/v1/compact-store-key:mainnet:0')
     const v1Pre = new Uint8Array(keys.viewSk.byteLength + v1Info.byteLength)
@@ -1366,65 +1423,30 @@ async function main() {
       },
     }
     try {
-      const legStoreKey = `audren_store:mainnet:0:local:${base58Encode(keys.spendPkBytes)}`
       const hashPre = enc.encode(`audren/v1/store-key:mainnet:0:local:${base58Encode(keys.spendPkBytes)}`)
       const hashHex = Buffer.from(await crypto.subtle.digest('SHA-256', hashPre)).toString('hex')
       const hashedKey = `audren_store_v2:mainnet:0:${hashHex}`
       const metaKey = `${hashedKey}:mints`
 
-      memStorage.set(legStoreKey, legacyStorePayload)
+      memStorage.set(hashedKey, legacyStorePayload)
       memStorage.set(metaKey, legacyMetaPayload)
 
-      const loadedStore = await loadEncryptedCompactStore(keys, 'mainnet', 0, 'local')
-      if (!loadedStore || loadedStore.toJSON() !== v2Json) {
-        throw new Error('Legacy v1 CompactWalletStore transparent migration failed')
+      const loadedLegacyStore = await loadEncryptedCompactStore(keys, 'mainnet', 0, 'local')
+      if (loadedLegacyStore !== null) {
+        throw new Error('Legacy v1 CompactWalletStore MUST be rejected (no v1 fallback)')
       }
-      if (memStorage.has(legStoreKey)) {
-        throw new Error('Legacy unhashed store key should be removed after transparent migration')
-      }
-      const upgradedStoreRaw = memStorage.get(hashedKey)
-      if (!upgradedStoreRaw) throw new Error('Expected upgraded v2 compact store under hashedKey')
-      const upgradedStoreEnv = JSON.parse(upgradedStoreRaw) as { kdf?: string; iv: string }
-      if (upgradedStoreEnv.kdf !== 'nk-v2' || upgradedStoreEnv.iv === Buffer.from(v1Iv1).toString('base64')) {
-        throw new Error('CompactWalletStore MUST transparently re-encrypt with nk-v2 and fresh IV')
+      const loadedLegacyMeta = await loadEncryptedMintMeta(keys, 'mainnet', 0, 'local')
+      if (Object.keys(loadedLegacyMeta).length !== 0) {
+        throw new Error('Legacy v1 PersistedMintMeta MUST be rejected (no v1 fallback)')
       }
 
-      const loadedMeta = await loadEncryptedMintMeta(keys, 'mainnet', 0, 'local')
-      if (loadedMeta.EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v?.symbol !== 'USDC') {
-        throw new Error('Legacy v1 PersistedMintMeta transparent migration failed')
-      }
-      const upgradedMetaRaw = memStorage.get(metaKey)
-      if (!upgradedMetaRaw) throw new Error('Expected upgraded v2 mint meta under metaKey')
-      const upgradedMetaEnv = JSON.parse(upgradedMetaRaw) as { v?: number; kdf?: string; iv: string }
-      if (
-        upgradedMetaEnv.v !== 2 ||
-        upgradedMetaEnv.kdf !== 'nk-v2' ||
-        upgradedMetaEnv.iv === Buffer.from(v1Iv2).toString('base64')
-      ) {
-        throw new Error('PersistedMintMeta MUST transparently re-encrypt with v=2/nk-v2 and fresh IV')
-      }
-
-      // Direct v2 save -> load roundtrip works without viewSk
-      await saveEncryptedCompactStore({ spendPkBytes: keys.spendPkBytes, nkBytes: keys.nkBytes }, 'mainnet', 0, loadedStore, 'local')
+      // Direct v2 save -> load roundtrip works with nkBytes alone
+      await saveEncryptedCompactStore({ spendPkBytes: keys.spendPkBytes, nkBytes: keys.nkBytes }, 'mainnet', 0, storeV2, 'local')
       await saveEncryptedMintMeta({ spendPkBytes: keys.spendPkBytes, nkBytes: keys.nkBytes }, 'mainnet', 0, sampleMeta, 'local')
       const reloadNoView = await loadEncryptedCompactStore({ spendPkBytes: keys.spendPkBytes, nkBytes: keys.nkBytes }, 'mainnet', 0, 'local')
       const reloadMetaNoView = await loadEncryptedMintMeta({ spendPkBytes: keys.spendPkBytes, nkBytes: keys.nkBytes }, 'mainnet', 0, 'local')
-      if (!reloadNoView || reloadMetaNoView.EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v?.decimals !== 6) {
+      if (!reloadNoView || reloadNoView.toJSON() !== v2Json || reloadMetaNoView.EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v?.decimals !== 6) {
         throw new Error('v2 save/load without viewSk failed')
-      }
-
-      // Partial migration write failure preserves legacy key & still returns decrypted store
-      memStorage.clear()
-      memStorage.set(legStoreKey, legacyStorePayload)
-      ;(globalThis as { window?: { localStorage: { setItem: (k: string, v: string) => void } } }).window!.localStorage.setItem = () => {
-        throw new Error('QuotaExceededError')
-      }
-      const loadedOnQuotaFail = await loadEncryptedCompactStore(keys, 'mainnet', 0, 'local')
-      if (!loadedOnQuotaFail || loadedOnQuotaFail.toJSON() !== v2Json) {
-        throw new Error('Partial migration write failure should still return decrypted store')
-      }
-      if (!memStorage.has(legStoreKey)) {
-        throw new Error('Partial migration write failure MUST preserve legacy key intact')
       }
     } finally {
       if (origWindow === undefined) {
@@ -1757,7 +1779,7 @@ async function main() {
   }
 
   console.log(
-    `Audren v1.5.1 full crypto + GlobalRootHistory + Bech32m + Pool #0 ALT (${v0Wire.byteLength} B v0) + Worker CSRF/headers/OpenPage23/Layer1-Screening/Lighthouse/Kamino-DeFi/6-Aggregator-Router + VaultStorage-nkV2 + WASM prover audit PASSED (192 B Groth16 in ${ms} ms)`,
+    `Audren v1.6.0 full crypto + GlobalRootHistory + Bech32m + Pool #0 ALT (${v0Wire.byteLength} B v0) + Worker CSRF/headers/OpenPage23/Layer1-Screening/Lighthouse/Kamino-DeFi/6-Aggregator-Router + VaultStorage-nkV2 + WASM prover audit PASSED (192 B Groth16 in ${ms} ms)`,
   )
 }
 

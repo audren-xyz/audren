@@ -26,7 +26,7 @@ const ZONES = [
     title: 'Web host, DEXs & Gateway',
     items: [
       'Worker: IP, page reads & isolate-RAM limits',
-      '5 DEX aggregators: mints, amount & escrow PDA',
+      '6 DEX aggregators: mints, amount & escrow PDA',
       'Gateway (optional): daily-salted RAM IP limits',
       'Zero user spend keys, view keys, or seeds',
     ],

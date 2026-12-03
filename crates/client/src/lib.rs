@@ -4,8 +4,7 @@
 //! BN254 Groth16 proving (`AudrenProver`), canonical key hierarchy (`AudrenKeys`,
 //! Mode 1 `SelectiveDisclosureProof`, Mode 2 `FullViewingKey`, Mode 3
 //! `ThresholdBalanceProof` live ZK proofs of holdings & threshold proofs,
-//! deterministic `DefiSessionKeypair`), canonical PDA derivation, and builders
-//! for all 9 on-chain Audren instructions.
+//! canonical PDA derivation, and builders for all 10 on-chain Audren instructions.
 
 pub mod balance_proof;
 pub mod instructions;

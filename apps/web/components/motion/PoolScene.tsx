@@ -177,7 +177,7 @@ const SCENES: Record<PoolCaseId, readonly [StepDef, StepDef, StepDef]> = {
     },
     {
       caption:
-        '1.25 SOL lands publicly in a fresh wallet that needed no SOL beforehand. A zero-value pad note makes a full exit look like a partial one (the app drops the pad while the pool is paused so the exit can still settle); amount and timing can still hint at a link.',
+        '1.25 SOL lands publicly in a fresh wallet that needed no SOL beforehand. A zero-value pad note makes a full exit look like a partial one (the app drops the pad while the pool is soft-paused so the exit can still settle); amount and timing can still hint at a link.',
       packets: [
         { id: 'fee', from: 'outA', to: 'outA', label: '0.004 SOL fee', tone: 'fee' },
         { id: 'sol', from: 'pool', to: 'outB', label: '1.25 SOL', tone: 'public' },

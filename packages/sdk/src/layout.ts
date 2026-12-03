@@ -4,6 +4,13 @@
 
 import {
   EPOCH_RING_LEN,
+  GD_OFF_AUTHORITY_EPOCH,
+  GD_OFF_BUMP,
+  GD_OFF_GUARDIAN,
+  GD_OFF_POOL_ID,
+  GD_OFF_VERSION,
+  GUARDIAN_LEN,
+  GUARDIAN_MAGIC,
   LANE_DEPTH_4ARY,
   LANE_MAGIC,
   LANE_STATE_LEN,
@@ -16,6 +23,7 @@ import {
   LN_OFF_RENT_BUMP,
   LN_OFF_VERSION,
   MAX_ROOT_EPOCH_INTERVAL,
+  MAX_VAULT_GUARD_WINDOW_SLOTS,
   MEMO_CT_LEN,
   MEMO_MAGIC,
   MEMO_NOTES_PER_PAGE,
@@ -46,6 +54,7 @@ import {
   NF_PER_PAGE,
   NF_PREFIX_LEN,
   NUM_LANES,
+  PAUSE_HARD_FREEZE,
   PL_OFF_ACTIVE_LANES,
   PL_OFF_AUTHORITY,
   PL_OFF_BUMP,
@@ -53,6 +62,7 @@ import {
   PL_OFF_NOTE_RENT_FEE,
   PL_OFF_PAUSED,
   PL_OFF_PENDING_AUTHORITY,
+  PL_OFF_AUTHORITY_EPOCH,
   PL_OFF_POOL_ID,
   PL_OFF_ROOT_EPOCH_INTERVAL,
   PL_OFF_VAULT_AUTH_BUMP,
@@ -105,6 +115,18 @@ import {
   SUBTREE_LEAVES,
   SUBTREE_MAGIC,
   SUBTREE_PAGE_LEN,
+  VAULT_GUARD_LEN,
+  VAULT_GUARD_MAGIC,
+  VG_OFF_BUMP,
+  VG_OFF_ENABLED,
+  VG_OFF_LAST_SLOT,
+  VG_OFF_MAX_OUTFLOW,
+  VG_OFF_MAX_SINGLE_TX,
+  VG_OFF_MINT,
+  VG_OFF_POOL_ID,
+  VG_OFF_USED_OUTFLOW,
+  VG_OFF_VERSION,
+  VG_OFF_WINDOW_SLOTS,
   ZERO_HASHES_4ARY,
 } from './constants.js';
 import { base58Encode } from './pda.js';
@@ -136,7 +158,8 @@ function checkMagic(data: Uint8Array, expected: string): boolean {
 export interface DecodedPoolState {
   version: number;
   bump: number;
-  paused: boolean;
+  /** `0 = PAUSE_OPEN`, `1 = PAUSE_SOFT`, `2 = PAUSE_HARD_FREEZE`. */
+  paused: number;
   activeLanes: number;
   poolId: number;
   rootEpochInterval: bigint;
@@ -146,6 +169,35 @@ export interface DecodedPoolState {
   noteRentFee: bigint;
   nfRentFee: bigint;
   pendingAuthority: Uint8Array;
+  authorityEpoch: number;
+}
+
+export interface DecodedPoolGuardian {
+  version: number;
+  bump: number;
+  poolId: number;
+  guardian: string;
+  guardianBytes: Uint8Array;
+  authorityEpoch: number;
+}
+
+export interface DecodedVaultGuard {
+  version: number;
+  bump: number;
+  enabled: boolean;
+  poolId: number;
+  mint: string;
+  mintBytes: Uint8Array;
+  maxOutflow: bigint;
+  windowSlots: bigint;
+  usedOutflow: bigint;
+  lastSlot: bigint;
+  maxSingleTx: bigint;
+}
+
+export interface VaultGuardEvaluation {
+  usedOutflow: bigint;
+  lastSlot: bigint;
 }
 
 export interface DecodedLaneHeader {
@@ -278,8 +330,8 @@ export function decodePoolState(data: Uint8Array): DecodedPoolState {
     throw new Error(`Invalid PoolState version=${version} (expected ${PROTOCOL_VERSION})`);
   }
   const pausedRaw = data[PL_OFF_PAUSED]!;
-  if (pausedRaw > 1) {
-    throw new Error(`Invalid PoolState paused=${pausedRaw} (expected 0 or 1)`);
+  if (pausedRaw > PAUSE_HARD_FREEZE) {
+    throw new Error(`Invalid PoolState paused=${pausedRaw} (expected 0..=${PAUSE_HARD_FREEZE})`);
   }
   const activeLanes = data[PL_OFF_ACTIVE_LANES]!;
   if (activeLanes > NUM_LANES) {
@@ -296,7 +348,7 @@ export function decodePoolState(data: Uint8Array): DecodedPoolState {
   return {
     version,
     bump: data[PL_OFF_BUMP]!,
-    paused: pausedRaw !== 0,
+    paused: pausedRaw,
     activeLanes,
     poolId: dv.getUint32(PL_OFF_POOL_ID, true),
     rootEpochInterval,
@@ -306,6 +358,7 @@ export function decodePoolState(data: Uint8Array): DecodedPoolState {
     noteRentFee: dv.getBigUint64(PL_OFF_NOTE_RENT_FEE, true),
     nfRentFee: dv.getBigUint64(PL_OFF_NF_RENT_FEE, true),
     pendingAuthority: data.slice(PL_OFF_PENDING_AUTHORITY, PL_OFF_PENDING_AUTHORITY + 32),
+    authorityEpoch: dv.getUint32(PL_OFF_AUTHORITY_EPOCH, true),
   };
 }
 
@@ -840,4 +893,158 @@ export function decodeNullifierPage(data: Uint8Array): DecodedNullifierPage {
     closedSlot: dv.getBigUint64(NF_OFF_CLOSED_SLOT, true),
     prefixes,
   };
+}
+
+export function decodePoolGuardian(data: Uint8Array): DecodedPoolGuardian {
+  if (!(data instanceof Uint8Array) || data.byteLength !== GUARDIAN_LEN || !checkMagic(data, GUARDIAN_MAGIC)) {
+    throw new Error(`Invalid PoolGuardian account (len=${data instanceof Uint8Array ? data.byteLength : String(data)})`);
+  }
+  const version = data[GD_OFF_VERSION]!;
+  if (version !== PROTOCOL_VERSION) {
+    throw new Error(`Invalid PoolGuardian version=${version} (expected ${PROTOCOL_VERSION})`);
+  }
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const guardianBytes = data.slice(GD_OFF_GUARDIAN, GD_OFF_GUARDIAN + 32);
+  return {
+    version,
+    bump: data[GD_OFF_BUMP]!,
+    poolId: dv.getUint32(GD_OFF_POOL_ID, true),
+    guardian: base58Encode(guardianBytes),
+    guardianBytes,
+    authorityEpoch: dv.getUint32(GD_OFF_AUTHORITY_EPOCH, true),
+  };
+}
+
+export function decodeVaultGuard(data: Uint8Array): DecodedVaultGuard {
+  if (!(data instanceof Uint8Array) || data.byteLength !== VAULT_GUARD_LEN || !checkMagic(data, VAULT_GUARD_MAGIC)) {
+    throw new Error(`Invalid VaultGuard account (len=${data instanceof Uint8Array ? data.byteLength : String(data)})`);
+  }
+  const version = data[VG_OFF_VERSION]!;
+  if (version !== PROTOCOL_VERSION) {
+    throw new Error(`Invalid VaultGuard version=${version} (expected ${PROTOCOL_VERSION})`);
+  }
+  const enabledRaw = data[VG_OFF_ENABLED]!;
+  if (enabledRaw > 1) {
+    throw new Error(`Invalid VaultGuard enabled=${enabledRaw} (expected 0 or 1)`);
+  }
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const mintBytes = data.slice(VG_OFF_MINT, VG_OFF_MINT + 32);
+  return {
+    version,
+    bump: data[VG_OFF_BUMP]!,
+    enabled: enabledRaw !== 0,
+    poolId: dv.getUint32(VG_OFF_POOL_ID, true),
+    mint: base58Encode(mintBytes),
+    mintBytes,
+    maxOutflow: dv.getBigUint64(VG_OFF_MAX_OUTFLOW, true),
+    windowSlots: dv.getBigUint64(VG_OFF_WINDOW_SLOTS, true),
+    usedOutflow: dv.getBigUint64(VG_OFF_USED_OUTFLOW, true),
+    lastSlot: dv.getBigUint64(VG_OFF_LAST_SLOT, true),
+    maxSingleTx: dv.getBigUint64(VG_OFF_MAX_SINGLE_TX, true),
+  };
+}
+
+/**
+ * Pure mirror of `audren_core::layout::VaultGuard::decayed_used`:
+ * returns the decayed `usedOutflow` at `nowSlot` under the guard's current parameters.
+ */
+export function decayedVaultGuardUsed(
+  guard: Pick<DecodedVaultGuard, 'enabled' | 'maxOutflow' | 'windowSlots' | 'usedOutflow' | 'lastSlot'>,
+  nowSlot: bigint,
+): bigint {
+  if (!guard || typeof guard !== 'object' || typeof guard.enabled !== 'boolean') {
+    throw new RangeError('guard must be a valid VaultGuard object with boolean enabled');
+  }
+  const checkU64 = (v: bigint, label: string) => {
+    if (typeof v !== 'bigint' || v < 0n || v > U64_MAX) {
+      throw new RangeError(`${label} must be a u64 bigint in 0..=2^64-1, got ${String(v)}`);
+    }
+  };
+  checkU64(nowSlot, 'nowSlot');
+  checkU64(guard.maxOutflow, 'guard.maxOutflow');
+  checkU64(guard.windowSlots, 'guard.windowSlots');
+  checkU64(guard.usedOutflow, 'guard.usedOutflow');
+  checkU64(guard.lastSlot, 'guard.lastSlot');
+  if (
+    !guard.enabled ||
+    guard.maxOutflow === 0n ||
+    guard.windowSlots === 0n ||
+    guard.windowSlots > MAX_VAULT_GUARD_WINDOW_SLOTS
+  ) {
+    return guard.usedOutflow;
+  }
+  const elapsed = nowSlot > guard.lastSlot ? nowSlot - guard.lastSlot : 0n;
+  if (elapsed >= guard.windowSlots) {
+    return 0n;
+  }
+  const recovered = (guard.maxOutflow * elapsed) / guard.windowSlots;
+  return recovered >= guard.usedOutflow ? 0n : guard.usedOutflow - recovered;
+}
+
+/**
+ * Pure mirror of `audren_core::layout::VaultGuard::evaluate_outflow`:
+ * evaluates the rolling token-bucket outflow cap for an outflow of `amount` at `nowSlot`.
+ *
+ * Returns `null` if the cap or configuration invariants are violated (`AudrenError::OutflowCapExceeded`).
+ */
+export function evaluateVaultGuardOutflow(
+  guard: Pick<DecodedVaultGuard, 'enabled' | 'maxOutflow' | 'windowSlots' | 'usedOutflow' | 'lastSlot' | 'maxSingleTx'>,
+  amount: bigint,
+  nowSlot: bigint,
+): VaultGuardEvaluation | null {
+  if (!guard || typeof guard !== 'object' || typeof guard.enabled !== 'boolean') {
+    throw new RangeError('guard must be a valid VaultGuard object with boolean enabled');
+  }
+  const checkU64 = (v: bigint, label: string) => {
+    if (typeof v !== 'bigint' || v < 0n || v > U64_MAX) {
+      throw new RangeError(`${label} must be a u64 bigint in 0..=2^64-1, got ${String(v)}`);
+    }
+  };
+  checkU64(amount, 'amount');
+  checkU64(nowSlot, 'nowSlot');
+  checkU64(guard.maxOutflow, 'guard.maxOutflow');
+  checkU64(guard.windowSlots, 'guard.windowSlots');
+  checkU64(guard.usedOutflow, 'guard.usedOutflow');
+  checkU64(guard.lastSlot, 'guard.lastSlot');
+  checkU64(guard.maxSingleTx, 'guard.maxSingleTx');
+  if (!guard.enabled) {
+    return { usedOutflow: guard.usedOutflow, lastSlot: guard.lastSlot };
+  }
+  if (
+    guard.maxOutflow === 0n ||
+    guard.windowSlots === 0n ||
+    guard.windowSlots > MAX_VAULT_GUARD_WINDOW_SLOTS
+  ) {
+    return null;
+  }
+  if (guard.maxSingleTx > 0n && amount > guard.maxSingleTx) {
+    return null;
+  }
+  const elapsed = nowSlot > guard.lastSlot ? nowSlot - guard.lastSlot : 0n;
+  const monotonicNow = nowSlot > guard.lastSlot ? nowSlot : guard.lastSlot;
+  let currentUsed: bigint;
+  let newLastSlot: bigint;
+  if (elapsed >= guard.windowSlots) {
+    currentUsed = 0n;
+    newLastSlot = monotonicNow;
+  } else {
+    const recovered = (guard.maxOutflow * elapsed) / guard.windowSlots;
+    if (recovered >= guard.usedOutflow) {
+      currentUsed = 0n;
+      newLastSlot = monotonicNow;
+    } else if (recovered > 0n) {
+      const consumedSlots = (recovered * guard.windowSlots + guard.maxOutflow - 1n) / guard.maxOutflow;
+      currentUsed = guard.usedOutflow - recovered;
+      const advanced = guard.lastSlot + consumedSlots;
+      newLastSlot = advanced > U64_MAX ? U64_MAX : advanced;
+    } else {
+      currentUsed = guard.usedOutflow;
+      newLastSlot = guard.lastSlot;
+    }
+  }
+  const nextUsed = currentUsed + amount;
+  if (nextUsed > U64_MAX || nextUsed > guard.maxOutflow) {
+    return null;
+  }
+  return { usedOutflow: nextUsed, lastSlot: newLastSlot };
 }

@@ -161,10 +161,10 @@ const DEVNET_POOL0_ALT_ENTRIES = [
 ] as const
 
 export const AUDREN = {
-  version: '1.5.1',
-  sdkVersion: '1.5.15',
+  version: '1.6.0',
+  sdkVersion: '1.6.0',
   protocolVersion: 1,
-  releaseTag: 'v1.5.1',
+  releaseTag: 'v1.6.0',
   // The release actually running on Mainnet (the build verifiedCommit / executableHash / elfSha256 describe).
   // It can trail `version` while a newer source release awaits its deploy ceremony.
   deployedReleaseTag: 'v1.5.1',
@@ -201,7 +201,7 @@ export const AUDREN = {
   githubGateway: 'https://github.com/audren-xyz/gateway',
   cloudflareDeployGatewayUrl:
     'https://deploy.workers.cloudflare.com/?url=https://github.com/audren-xyz/gateway/tree/main/cloudflare',
-  githubRelease: 'https://github.com/audren-xyz/audren/releases/tag/v1.5.1',
+  githubRelease: 'https://github.com/audren-xyz/audren/releases/tag/v1.6.0',
   githubExamples: 'https://github.com/audren-xyz/examples',
   osecVerifyStatusUrl: 'https://verify.osec.io/status/AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3',
   relayUrl: 'https://relay.audren.xyz',
@@ -480,7 +480,7 @@ export const MEASURED_CU_ROWS = [
     cu: 115_691,
     maxCu: 121_091,
     budgetCu: 165_000,
-    note: '0-output full exit with read-only GlobalRootHistory (zero global write-lock contention across Solana 100M CU blocks) · 192 B BN254 Groth16 · atomic WSOL unwrap · bypasses pool pause',
+    note: '0-output full exit with read-only GlobalRootHistory (zero global write-lock contention across Solana 100M CU blocks) · 192 B BN254 Groth16 · atomic WSOL unwrap · bypasses PAUSE_SOFT (halted under PAUSE_HARD_FREEZE)',
   },
   {
     ix: 'Transact Withdraw / Unwrap (Tag 5)',
@@ -501,6 +501,13 @@ export const MEASURED_CU_ROWS = [
     cu: 164_563,
     maxCu: 237_889,
     budgetCu: 285_000,
-    note: 'Protocol-neutral Native SOL / SPL / Token-2022 CPI via 16 sharded escrows + inline root update (RO when zero-output emits no notes) + 72 B AUD1DYN1 output & AUD1RFD1 partial-fill refund memos (164,563 1in/0chg mock up to 237,889 2in/2chg+fee 30-acc mock) · 285k base + router CPI (>1.11M CU for DeFi)',
+    note: 'Protocol-neutral Native SOL / SPL / Token-2022 CPI via 16 sharded escrows + inline root update (RO when zero-output emits no notes) + per-mint VaultGuard outflow cap + 72 B AUD1DYN1 output & AUD1RFD1 partial-fill refund memos (164,563 1in/0chg mock up to 237,889 2in/2chg+fee 30-acc mock) · 285k base + router CPI (>1.11M CU for DeFi)',
+  },
+  {
+    ix: 'TripSoundnessCanary (Tag 9)',
+    cu: 81_345,
+    maxCu: 81_345,
+    budgetCu: 165_000,
+    note: 'Permissionless cryptographic BN254 circuit breaker · anyone presenting a valid Groth16 proof for the unprovable audren/v1/soundness_canary public input immediately sets PoolState.paused = PAUSE_HARD_FREEZE (2) even if authority was renounced',
   },
 ] as const

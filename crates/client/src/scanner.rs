@@ -5,8 +5,9 @@
 //! - Fetches full `10,240 B` `MemoPage`s in uniform 100-account batches (zero `dataSlice`
 //!   hit-correlated second round-trip).
 //! - Fetches newly synced `SubtreePage`s uniformly on incremental syncs (`<= 25` pages /
-//!   `<= 25` subtrees) and uses deterministic wallet-keyed decoy padding (`SHA256(view_sk ||
-//!   "audren/v1/decoy" || epoch_bucket)`) with fixed uniform batch count on large catch-ups
+//!   `<= 25` subtrees) and uses deterministic `nk`-keyed decoy padding (`SHA256(decoy_key ||
+//!   "audren/v1/decoy" || epoch_bucket)` where `decoy_key = HKDF-SHA256(nk)`) with fixed uniform
+//!   batch count on large catch-ups
 //!   (`> 25` pages) so repeated syncs cannot be intersected and hit count is hidden.
 //! - Streams all new `NullifierPage`s to `lane_hdr.nf_count` in Pass 2 unconditionally
 //!   (even if Pass 1D hits a transient `SubtreePage` miss) with zero early-exit.
@@ -44,8 +45,9 @@ use zeroize::Zeroizing;
 use crate::{
     instructions::validate_root_ring,
     keys::{
-        canonicalize_public_epk, check_memo_view_tag, compute_memo_scan_dedup_tag,
-        try_decrypt_and_verify_memo_entry, DecryptedMemo, FullViewingKey,
+        canonicalize_public_epk, check_memo_view_tag_with_key,
+        compute_memo_scan_dedup_tag_with_key, derive_decoy_key, derive_self_memo_key,
+        try_decrypt_and_verify_memo_entry_with_key, DecryptedMemo, FullViewingKey,
     },
     pda::{
         derive_lane_pda, derive_memo_pda, derive_nf_page_pda, derive_pool_pda, derive_roots_pda,
@@ -162,10 +164,10 @@ pub struct SyncOptions {
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct WitnessOptions {
     pub privacy_mode: SyncPrivacyMode,
-    /// Required 32-byte `view_sk` in `SyncPrivacyMode::Strict` for deterministic Rendezvous (HRW)
-    /// decoy selection scoped to `(lane_id, target_page_seq, epoch_bucket)`. Ignored in
-    /// `SyncPrivacyMode::Fast`.
-    pub view_sk: Option<[u8; 32]>,
+    /// Required 32-byte canonical non-zero BN254 `nk` in `SyncPrivacyMode::Strict` for
+    /// deterministic `HKDF(nk)`-keyed Rendezvous (HRW) decoy selection scoped to
+    /// `(lane_id, target_page_seq, epoch_bucket)`. Ignored in `SyncPrivacyMode::Fast`.
+    pub nk: Option<[u8; 32]>,
     /// Optional explicit epoch bucket override (defaults to `0`, letting Rendezvous HRW naturally
     /// preserve overlapping decoys across monotonic pool growth with zero cliff rotation).
     pub decoy_epoch_bucket: Option<u64>,
@@ -175,7 +177,7 @@ impl std::fmt::Debug for WitnessOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WitnessOptions")
             .field("privacy_mode", &self.privacy_mode)
-            .field("view_sk", &self.view_sk.as_ref().map(|_| "<redacted>"))
+            .field("nk", &self.nk.as_ref().map(|_| "<redacted>"))
             .field("decoy_epoch_bucket", &self.decoy_epoch_bucket)
             .finish()
     }
@@ -235,7 +237,7 @@ fn make_witness_decoy_scope_for_notes(notes: &[(u8, u64)], sub_size: u64) -> Vec
 /// over explicit per-lane half-open ranges `[(lane_id, start_seq, end_seq)]`, enforcing
 /// [`MAX_HRW_SEALED_SUBTREES`] before iterating so untrusted RPC headers cannot spin CPU.
 pub fn try_select_hrw_sealed_decoys_in_ranges(
-    view_sk: &[u8; 32],
+    decoy_key: &[u8; 32],
     scope: &[u8],
     epoch_bucket: u64,
     ranges_by_lane: &[(u8, u64, u64)],
@@ -293,7 +295,7 @@ pub fn try_select_hrw_sealed_decoys_in_ranges(
     let mut preimage = Zeroizing::new(Vec::with_capacity(
         32 + DECOY_DOMAIN.len() + scope.len() + 8 + 1 + 8,
     ));
-    preimage.extend_from_slice(view_sk);
+    preimage.extend_from_slice(decoy_key);
     preimage.extend_from_slice(DECOY_DOMAIN);
     preimage.extend_from_slice(scope);
     preimage.extend_from_slice(&epoch_bucket.to_le_bytes());
@@ -361,7 +363,7 @@ fn exp1_q32(raw: u64) -> u128 {
 /// across ALL sealed subtrees `[0 .. fc_l)` on ALL active lanes when `total_sealed > MAX_HRW_SEALED_SUBTREES`.
 ///
 /// Uses a pure-integer fixed-height (`H = 62`) dyadic Poisson-process splitting tree over
-/// `SHA256("audren/v1/hrw_large_dyadic" || view_sk[32] || (scope.len() as u32)_le4 || scope || epoch_bucket_le8 || lane_id[1] || level[1] || node_idx_le8)`
+/// `SHA256("audren/v1/hrw_large_dyadic" || decoy_key[32] || (scope.len() as u32)_le4 || scope || epoch_bucket_le8 || lane_id[1] || level[1] || node_idx_le8)`
 /// matching `packages/sdk/src/scanner.ts::selectLargePoolHrwSealedDecoys` bit-for-bit:
 /// - Every leaf `(lane_id, sub_seq)` across all 16 lanes receives a fixed, range-independent i.i.d.
 ///   `Exp(1)` HRW priority (zero dependency on `fc_l` or `total_sealed`).
@@ -369,7 +371,7 @@ fn exp1_q32(raw: u64) -> u128 {
 ///   multi-lane index shift, zero power-of-2 mask cliff).
 /// - Deterministic bounded work with zero rejection loop and zero hit-coordinate inspection.
 pub fn select_large_pool_hrw_sealed_decoys(
-    view_sk: &[u8; 32],
+    decoy_key: &[u8; 32],
     scope: &[u8],
     epoch_bucket: u64,
     sealed_by_lane: &[(u8, u64)],
@@ -420,7 +422,7 @@ pub fn select_large_pool_hrw_sealed_decoys(
         DECOY_LARGE_DOMAIN.len() + 32 + 4 + scope.len() + 8 + 1 + 1 + 8,
     ));
     preimage.extend_from_slice(DECOY_LARGE_DOMAIN);
-    preimage.extend_from_slice(view_sk);
+    preimage.extend_from_slice(decoy_key);
     preimage.extend_from_slice(&scope_len_u32.to_le_bytes());
     preimage.extend_from_slice(scope);
     preimage.extend_from_slice(&epoch_bucket.to_le_bytes());
@@ -483,7 +485,7 @@ pub fn select_large_pool_hrw_sealed_decoys(
 /// Fallible deterministic Rendezvous (Highest Random Weight) sealed `SubtreePage` decoy selection
 /// enforcing [`MAX_HRW_SEALED_SUBTREES`] before iterating so untrusted RPC headers cannot spin CPU.
 pub fn try_select_hrw_sealed_decoys(
-    view_sk: &[u8; 32],
+    decoy_key: &[u8; 32],
     scope: &[u8],
     epoch_bucket: u64,
     sealed_by_lane: &[(u8, u64)],
@@ -495,7 +497,7 @@ pub fn try_select_hrw_sealed_decoys(
         .map(|&(lane_id, sealed_count)| (lane_id, 0, sealed_count))
         .collect();
     try_select_hrw_sealed_decoys_in_ranges(
-        view_sk,
+        decoy_key,
         scope,
         epoch_bucket,
         &ranges,
@@ -507,13 +509,13 @@ pub fn try_select_hrw_sealed_decoys(
 /// Deterministic Rendezvous (Highest Random Weight) sealed `SubtreePage` decoy selection matching
 /// `packages/sdk/src/scanner.ts::selectHrwSealedDecoys` bit-for-bit:
 ///
-/// `score = SHA256(view_sk[32] || "audren/v1/decoy" || scope || epoch_bucket_le8 || lane_id || page_seq_le8)`
+/// `score = SHA256(decoy_key[32] || "audren/v1/decoy" || scope || epoch_bucket_le8 || lane_id || page_seq_le8)`
 ///
 /// Selects the top-`K` highest-scoring candidates not in `already_selected` so `+1` sealed subtree
 /// growth within an epoch bucket preserves `~(K - 1) / K` (typically `K / K`) of decoys instead
 /// of scrambling modulo indices.
 pub fn select_hrw_sealed_decoys(
-    view_sk: &[u8; 32],
+    decoy_key: &[u8; 32],
     scope: &[u8],
     epoch_bucket: u64,
     sealed_by_lane: &[(u8, u64)],
@@ -521,7 +523,7 @@ pub fn select_hrw_sealed_decoys(
     target_sealed: usize,
 ) -> Vec<(u8, u64)> {
     try_select_hrw_sealed_decoys(
-        view_sk,
+        decoy_key,
         scope,
         epoch_bucket,
         sealed_by_lane,
@@ -827,7 +829,7 @@ where
 
 /// Reconstruct an exact historical 4-ary Depth-20 `MerklePath4Ary` witness for `(lane_id, leaf_idx)`
 /// against `GlobalRootHistory` using default `SyncPrivacyMode::Strict` padding over a single-account
-/// fetcher closure with a mandatory wallet `view_sk` (preventing retry intersection).
+/// fetcher closure with a mandatory wallet `nk` (preventing retry intersection).
 ///
 /// Returns `(witness, root_ring_kind, root_ring_idx, super_root)`.
 pub fn reconstruct_witness_with<F>(
@@ -836,7 +838,7 @@ pub fn reconstruct_witness_with<F>(
     pool_id: u32,
     lane_id: u8,
     leaf_idx: u64,
-    view_sk: [u8; 32],
+    nk: [u8; 32],
 ) -> Result<(MerklePath4Ary, u8, u8, Fr), ClientError>
 where
     F: FnMut(&Address) -> Option<Vec<u8>>,
@@ -849,7 +851,7 @@ where
         leaf_idx,
         WitnessOptions {
             privacy_mode: SyncPrivacyMode::Strict,
-            view_sk: Some(view_sk),
+            nk: Some(nk),
             decoy_epoch_bucket: None,
         },
     )
@@ -886,7 +888,7 @@ pub fn reconstruct_witness_strict<F>(
     pool_id: u32,
     lane_id: u8,
     leaf_idx: u64,
-    view_sk: [u8; 32],
+    nk: [u8; 32],
 ) -> Result<(MerklePath4Ary, u8, u8, Fr), ClientError>
 where
     F: FnMut(&[Address], Option<AccountDataSlice>) -> Vec<Option<Vec<u8>>>,
@@ -899,7 +901,7 @@ where
         leaf_idx,
         WitnessOptions {
             privacy_mode: SyncPrivacyMode::Strict,
-            view_sk: Some(view_sk),
+            nk: Some(nk),
             decoy_epoch_bucket: None,
         },
     )
@@ -979,10 +981,11 @@ where
             return Err(ClientError::InvalidEncoding("lane_id out of range"));
         }
     }
-    if options.privacy_mode == SyncPrivacyMode::Strict && options.view_sk.is_none() {
-        return Err(ClientError::InvalidEncoding(
-            "view_sk is required in SyncPrivacyMode::Strict",
-        ));
+    if options.privacy_mode == SyncPrivacyMode::Strict {
+        let nk = options.nk.ok_or(ClientError::InvalidEncoding(
+            "nk is required in SyncPrivacyMode::Strict",
+        ))?;
+        let _ = derive_decoy_key(&nk)?;
     }
 
     let (roots_pda, _) = derive_roots_pda(program_id, pool_id);
@@ -1012,12 +1015,12 @@ where
 /// Core stateless witness reconstruction against an already-fetched & validated [`RootSnapshotChoice`].
 ///
 /// In default `SyncPrivacyMode::Strict` mode:
-/// - Requires a 32-byte `view_sk` (preventing fresh-key retry intersection).
+/// - Requires a 32-byte canonical non-zero BN254 `nk` (preventing fresh-key retry intersection).
 /// - Fetches ALL active lanes' `SubtreeRootPage`s uniformly (never capped by `needed_sr_pages`).
 /// - Fetches ALL active lanes' unsealed frontier `SubtreePage`s uniformly (zero `lane_id` leak).
 /// - Fetches `min(16 * buckets, total_sealed)` sealed `SubtreePage`s via Rendezvous (HRW) hashing
-///   scoped to `("witness" || lane_id || target_page_seq_le8, epoch_bucket=0)` matching TypeScript
-///   `reconstructWitness` bit-for-bit.
+///   keyed by `derive_decoy_key(&nk)` scoped to `("witness" || lane_id || target_page_seq_le8,
+///   epoch_bucket=0)` matching TypeScript `reconstructWitness` bit-for-bit.
 /// - Canonically sorts the combined batch by 32-byte PDA address, fetches in `RPC_BATCH_CHUNK` (100) chunks, and uniformly
 ///   validates EVERY fetched page (both target and decoy/non-target lanes) for presence, header,
 ///   count, strict canonical BN254 `Fr` on ALL `0..cnt` entries, sealed subtree root parity, and
@@ -1043,10 +1046,11 @@ where
             return Err(ClientError::InvalidEncoding("lane_id out of range"));
         }
     }
-    let strict_view_sk = if options.privacy_mode == SyncPrivacyMode::Strict {
-        Some(options.view_sk.ok_or(ClientError::InvalidEncoding(
-            "view_sk is required in SyncPrivacyMode::Strict",
-        ))?)
+    let strict_decoy_key = if options.privacy_mode == SyncPrivacyMode::Strict {
+        let nk = options.nk.ok_or(ClientError::InvalidEncoding(
+            "nk is required in SyncPrivacyMode::Strict",
+        ))?;
+        Some(derive_decoy_key(&nk)?)
     } else {
         None
     };
@@ -1074,7 +1078,7 @@ where
     let sub_size = SUBTREE_LEAVES as u64;
     let sr_size = SUBROOTS_PER_PAGE as u64;
 
-    if strict_view_sk.is_some() {
+    if strict_decoy_key.is_some() {
         let mut total_sr_pages = 0u64;
         for &cnt in &snapshot.lane_counts {
             let lane_sealed = cnt / sub_size;
@@ -1135,7 +1139,7 @@ where
         }
     }
 
-    if let Some(key) = strict_view_sk {
+    if let Some(ref key) = strict_decoy_key {
         let mut sealed_by_lane = Vec::with_capacity(NUM_LANES);
         let mut already_sealed: BTreeSet<(u8, u64)> = BTreeSet::new();
         for &(lane_id, leaf_idx) in notes {
@@ -1184,7 +1188,7 @@ where
             let scope = make_witness_decoy_scope_for_notes(notes, sub_size);
             let decoys = if total_sealed <= MAX_HRW_SEALED_SUBTREES {
                 try_select_hrw_sealed_decoys(
-                    &key,
+                    key,
                     &scope,
                     epoch_bucket,
                     &sealed_by_lane,
@@ -1193,7 +1197,7 @@ where
                 )?
             } else {
                 select_large_pool_hrw_sealed_decoys(
-                    &key,
+                    key,
                     &scope,
                     epoch_bucket,
                     &sealed_by_lane,
@@ -1215,7 +1219,7 @@ where
         .chain(sub_expected.keys().copied())
         .collect();
     // Sort canonically by public 32-byte PDA address so request order leaks 0 bits of
-    // target vs decoy vs frontier roles and 0 bits of `view_sk`, while remaining deterministic.
+    // target vs decoy vs frontier roles and 0 bits of `decoy_key`, while remaining deterministic.
     addrs.sort_by(|a, b| a.as_ref().cmp(b.as_ref()));
 
     let mut raw_by_addr: BTreeMap<Address, Vec<u8>> = BTreeMap::new();
@@ -1297,7 +1301,7 @@ where
         }
     }
 
-    if strict_view_sk.is_some() {
+    if strict_decoy_key.is_some() {
         // (b) Verify EVERY fetched sealed SubtreePage (target AND decoy) against its SubtreeRootPage entry.
         for &(exp_lane, exp_seq, _) in sub_expected.values() {
             let lane_sealed = snapshot.lane_counts[exp_lane as usize] / sub_size;
@@ -1659,6 +1663,9 @@ where
             "store lanes length must equal NUM_LANES",
         ));
     }
+    let _spend_pk_fr = fvk.spend_pk_fr()?;
+    let self_memo_key = derive_self_memo_key(&fvk.nk)?;
+    let decoy_key = derive_decoy_key(&fvk.nk)?;
 
     // Phase 0: PoolState + all NUM_LANES (16) LaneTreeState headers in ONE atomic 17-account
     // `getMultipleAccounts` batch (eliminates `InitLane` expansion snapshot skew and saves 1 RPC
@@ -2148,7 +2155,7 @@ where
                         }
                     }
                 }
-                if check_memo_view_tag(fvk, vt, &epk) {
+                if check_memo_view_tag_with_key(fvk, &self_memo_key, vt, &epk) {
                     // When the full `10,240 B` `MemoPage` is already fetched (`Strict` mode and
                     // incremental `Fast` mode), verify AEAD / `AUD1DYN1` immediately to reject
                     // `1/65536` false positives and single-copy `(vt, epk, junk_ct)` probes.
@@ -2156,7 +2163,9 @@ where
                         let ct_off = MM_OFF_CIPHERTEXTS + slot * MEMO_CT_LEN;
                         let ct72: [u8; MEMO_CT_LEN] =
                             mraw[ct_off..ct_off + MEMO_CT_LEN].try_into().unwrap();
-                        if compute_memo_scan_dedup_tag(fvk, vt, &epk, &ct72).is_none() {
+                        if compute_memo_scan_dedup_tag_with_key(fvk, &self_memo_key, vt, &epk, &ct72)
+                            .is_none()
+                        {
                             continue;
                         }
                     }
@@ -2536,7 +2545,7 @@ where
                 }
                 let already_selected: BTreeSet<(u8, u64)> = needed.keys().copied().collect();
                 let decoys = try_select_hrw_sealed_decoys_in_ranges(
-                    &fvk.view_sk,
+                    &decoy_key,
                     &sync_scope,
                     epoch_bucket,
                     &windowed_ranges_by_lane,
@@ -2580,7 +2589,7 @@ where
                         .count();
                     let already_selected: BTreeSet<(u8, u64)> = needed.keys().copied().collect();
                     let decoys = try_select_hrw_sealed_decoys_in_ranges(
-                        &fvk.view_sk,
+                        &decoy_key,
                         &sync_scope,
                         epoch_bucket,
                         &tail_ranges,
@@ -2614,7 +2623,7 @@ where
                         .count();
                     let already_selected: BTreeSet<(u8, u64)> = needed.keys().copied().collect();
                     let decoys = try_select_hrw_sealed_decoys_in_ranges(
-                        &fvk.view_sk,
+                        &decoy_key,
                         &sync_scope,
                         epoch_bucket,
                         &up_ranges,
@@ -2694,7 +2703,7 @@ where
                         needed_subtrees.keys().copied().collect();
                     let decoys = if local_finalized_total <= MAX_HRW_SEALED_SUBTREES {
                         try_select_hrw_sealed_decoys_in_ranges(
-                            &fvk.view_sk,
+                            &decoy_key,
                             &sync_scope,
                             epoch_bucket,
                             &local_finalized_ranges,
@@ -2707,7 +2716,7 @@ where
                             .map(|h| (h.lane_id, *local_fc_by_lane.get(&h.lane_id).unwrap_or(&0)))
                             .collect();
                         select_large_pool_hrw_sealed_decoys(
-                            &fvk.view_sk,
+                            &decoy_key,
                             &sync_scope,
                             epoch_bucket,
                             &local_sealed_by_lane,
@@ -2767,7 +2776,7 @@ where
                     let already_selected: BTreeSet<(u8, u64)> =
                         needed_subtrees.keys().copied().collect();
                     let decoys = try_select_hrw_sealed_decoys_in_ranges(
-                        &fvk.view_sk,
+                        &decoy_key,
                         &sync_scope,
                         epoch_bucket,
                         &up_ranges,
@@ -2792,7 +2801,7 @@ where
                     let already_selected: BTreeSet<(u8, u64)> =
                         needed_subtrees.keys().copied().collect();
                     let decoys = select_large_pool_hrw_sealed_decoys(
-                        &fvk.view_sk,
+                        &decoy_key,
                         &sync_scope,
                         epoch_bucket,
                         &sealed_by_lane_vec,
@@ -2810,7 +2819,7 @@ where
     let mut sub_list: Vec<((u8, u64), Address)> =
         needed_subtrees.iter().map(|(&k, &v)| (k, v)).collect();
     // Canonical public 32-byte PDA order (matching TS `scanner.ts` bit-for-bit): reveals 0 bits of
-    // insertion order (hits vs decoys vs frontiers) and 0 bits of `view_sk` wallet identity.
+    // insertion order (hits vs decoys vs frontiers) and 0 bits of `decoy_key` wallet identity.
     sub_list.sort_by(|(_, a), (_, b)| a.as_ref().cmp(b.as_ref()));
 
     // Privacy & integrity invariant: uniformly validate EVERY fetched SubtreePage (both
@@ -3082,9 +3091,14 @@ where
                 let ct72: [u8; MEMO_CT_LEN] =
                     mraw[ct_off..ct_off + MEMO_CT_LEN].try_into().unwrap();
                 let cm_be = leaves[sub_slot];
-                if let Some(dec) =
-                    try_decrypt_and_verify_memo_entry(fvk, vt, &epk, &ct72, &cm_be)
-                {
+                if let Some(dec) = try_decrypt_and_verify_memo_entry_with_key(
+                    fvk,
+                    &self_memo_key,
+                    vt,
+                    &epk,
+                    &ct72,
+                    &cm_be,
+                ) {
                     pending_verified_memos.push((lane_id, hit.leaf_idx, dec, cm_be));
                 }
             }
@@ -4640,7 +4654,8 @@ mod tests {
         };
 
         let program_id = Address::new_from_array(AUDREN_PROGRAM_ID);
-        let view_sk = [0x42u8; 32];
+        let nk = [0x11u8; 32];
+        let decoy_key = derive_decoy_key(&nk).unwrap();
 
         // 1. Rendezvous (HRW) stability across +1 sealed subtree growth within epoch_bucket = 0:
         //    growing from 32 -> 33 sealed subtrees preserves >= 15/16 of decoys!
@@ -4648,11 +4663,11 @@ mod tests {
         let sealed_33 = vec![(0u8, 9u64), (1, 8), (2, 8), (3, 8)];
         let empty = BTreeSet::new();
         let d32: BTreeSet<(u8, u64)> =
-            select_hrw_sealed_decoys(&view_sk, DECOY_SCOPE_SYNC, 0, &sealed_32, &empty, 16)
+            select_hrw_sealed_decoys(&decoy_key, DECOY_SCOPE_SYNC, 0, &sealed_32, &empty, 16)
                 .into_iter()
                 .collect();
         let d33: BTreeSet<(u8, u64)> =
-            select_hrw_sealed_decoys(&view_sk, DECOY_SCOPE_SYNC, 0, &sealed_33, &empty, 16)
+            select_hrw_sealed_decoys(&decoy_key, DECOY_SCOPE_SYNC, 0, &sealed_33, &empty, 16)
                 .into_iter()
                 .collect();
         assert_eq!(d32.len(), 16);
@@ -4743,7 +4758,7 @@ mod tests {
                 leaf,
                 WitnessOptions {
                     privacy_mode: mode,
-                    view_sk: Some(view_sk),
+                    nk: Some(nk),
                     decoy_epoch_bucket: None,
                 },
             )
@@ -4791,7 +4806,7 @@ mod tests {
         assert_eq!(fast_l2.intersection(&all_sealed_addrs).count(), 0);
         assert_eq!(fast_l2.intersection(&all_frontier_addrs).count(), 1);
 
-        // --- R1-C1: Strict mode rejects missing view_sk, dropped decoy SubtreePage, dropped
+        // --- R1-C1: Strict mode rejects missing/invalid nk, dropped decoy SubtreePage, dropped
         //            non-target lane SubtreeRootPage, truncated decoy, header mismatch, & bad root! ---
         assert!(
             reconstruct_witness_with_batch(
@@ -4802,13 +4817,36 @@ mod tests {
                 300,
                 WitnessOptions {
                     privacy_mode: SyncPrivacyMode::Strict,
-                    view_sk: None,
+                    nk: None,
                     decoy_epoch_bucket: None,
                 },
             )
             .is_err(),
-            "R1-C1: Strict reconstruct_witness must reject missing view_sk"
+            "R1-C1: Strict reconstruct_witness must reject missing nk"
         );
+        // Zero and non-canonical nk MUST be rejected BEFORE any RPC call!
+        for bad_nk in [[0u8; 32], audren_core::BN254_FR_MODULUS_BE] {
+            let mut rpc_called = false;
+            assert!(
+                reconstruct_witness_with_batch(
+                    |_, _| {
+                        rpc_called = true;
+                        vec![]
+                    },
+                    &program_id,
+                    0,
+                    0,
+                    300,
+                    WitnessOptions {
+                        privacy_mode: SyncPrivacyMode::Strict,
+                        nk: Some(bad_nk),
+                        decoy_epoch_bucket: None,
+                    },
+                )
+                .is_err()
+            );
+            assert!(!rpc_called, "invalid nk must fail BEFORE any RPC call");
+        }
 
         let target_sub_l0_p1 = derive_subtree_pda(&program_id, 0, 0, 1).0;
         let decoy_sub_to_drop = *f_lane0_p1
@@ -4827,7 +4865,7 @@ mod tests {
                 0,
                 0,
                 300,
-                view_sk,
+                nk,
             )
             .is_err(),
             "R1-C1: Strict reconstruct_witness must fail uniformly when a DECOY SubtreePage is dropped"
@@ -4847,7 +4885,7 @@ mod tests {
                 0,
                 0,
                 300,
-                view_sk,
+                nk,
             )
             .is_err(),
             "R1-C1: Strict reconstruct_witness must fail uniformly when a non-target lane SubtreeRootPage is dropped"
@@ -4874,7 +4912,7 @@ mod tests {
                 0,
                 0,
                 300,
-                view_sk,
+                nk,
             )
             .is_err(),
             "R1-C1: Strict reconstruct_witness must fail when a decoy SubtreePage is truncated"
@@ -4905,7 +4943,7 @@ mod tests {
                 0,
                 0,
                 300,
-                view_sk,
+                nk,
             )
             .is_err(),
             "R1-C1: reconstruct_witness must reject mismatched GlobalRootHistory super_root"
@@ -4934,7 +4972,7 @@ mod tests {
                 300,
                 WitnessOptions {
                     privacy_mode: SyncPrivacyMode::Fast,
-                    view_sk: None,
+                    nk: None,
                     decoy_epoch_bucket: None,
                 },
             )
@@ -4961,7 +4999,7 @@ mod tests {
                 0,
                 WitnessOptions {
                     privacy_mode: SyncPrivacyMode::Fast,
-                    view_sk: None,
+                    nk: None,
                     decoy_epoch_bucket: None,
                 },
             )
@@ -5287,7 +5325,7 @@ mod tests {
             0,
             2,
             alice_leaf_idx,
-            alice.view_sk,
+            fvk.nk,
         )
         .unwrap();
         let wit_decoy = *wit_fetched_sealed.iter().find(|&&a| a != hit_sub_addr).unwrap();
@@ -5333,7 +5371,7 @@ mod tests {
                 0,
                 2,
                 alice_leaf_idx,
-                alice.view_sk,
+                fvk.nk,
             );
             assert!(res.is_err(), "R2-C2 ({label}): strict reconstruct_witness must reject");
         }
@@ -5495,7 +5533,7 @@ mod tests {
                 0,
                 WitnessOptions {
                     privacy_mode: mode,
-                    view_sk: Some(alice.view_sk),
+                    nk: Some(fvk.nk),
                     decoy_epoch_bucket: None,
                 },
             );
@@ -5505,7 +5543,7 @@ mod tests {
             );
         }
         assert!(try_select_hrw_sealed_decoys(
-            &alice.view_sk,
+            &fvk.nk,
             b"sync",
             0,
             &[(0, MAX_HRW_SEALED_SUBTREES + 1)],
@@ -6809,7 +6847,7 @@ mod tests {
         };
 
         let program_id = Address::new_from_array(AUDREN_PROGRAM_ID);
-        let view_sk = [0x42u8; 32];
+        let nk = [0x11u8; 32];
         let leaf0 = Fr::from(777u64);
         let leaf1 = Fr::from(888u64);
         let lane0_sub0_stable = make_subtree(0, 0, &[leaf0]);
@@ -6869,7 +6907,7 @@ mod tests {
                     0,
                     WitnessOptions {
                         privacy_mode: mode,
-                        view_sk: (mode == SyncPrivacyMode::Strict).then_some(view_sk),
+                        nk: (mode == SyncPrivacyMode::Strict).then_some(nk),
                         decoy_epoch_bucket: None,
                     },
                 )
@@ -6901,7 +6939,7 @@ mod tests {
             0,
             0,
             0,
-            view_sk,
+            nk,
         )
         .expect("note 0 should prove against stable epoch_ring");
         assert_eq!(rk0, ROOT_RING_EPOCH);
@@ -6931,7 +6969,7 @@ mod tests {
             &[(0, 0), (0, 1)],
             WitnessOptions {
                 privacy_mode: SyncPrivacyMode::Strict,
-                view_sk: Some(view_sk),
+                nk: Some(nk),
                 decoy_epoch_bucket: None,
             },
         )
@@ -6991,7 +7029,7 @@ mod tests {
             &[(0, 0)],
             WitnessOptions {
                 privacy_mode: SyncPrivacyMode::Strict,
-                view_sk: Some(view_sk),
+                nk: Some(nk),
                 decoy_epoch_bucket: None,
             },
         )
@@ -7163,7 +7201,7 @@ mod tests {
                 &[(0, 0)],
                 WitnessOptions {
                     privacy_mode: SyncPrivacyMode::Fast,
-                    view_sk: None,
+                    nk: None,
                     decoy_epoch_bucket: None,
                 },
             );
@@ -7316,7 +7354,7 @@ mod tests {
                     &[(0, 0)],
                     WitnessOptions {
                         privacy_mode,
-                        view_sk: (privacy_mode == SyncPrivacyMode::Strict).then_some(view_sk),
+                        nk: (privacy_mode == SyncPrivacyMode::Strict).then_some(nk),
                         decoy_epoch_bucket: None,
                     },
                 );
@@ -8632,12 +8670,12 @@ mod tests {
         // 1. WitnessOptions & AudrenKeys Debug must redact secrets
         let opts = WitnessOptions {
             privacy_mode: SyncPrivacyMode::Strict,
-            view_sk: Some([0xABu8; 32]),
+            nk: Some([0x11u8; 32]),
             decoy_epoch_bucket: Some(7),
         };
         let opts_dbg = format!("{opts:?}");
         assert!(opts_dbg.contains("<redacted>"));
-        assert!(!opts_dbg.contains("171")); // 0xAB == 171
+        assert!(!opts_dbg.contains("17")); // 0x11 == 17
         let keys_dbg = format!("{keys:?}");
         assert!(keys_dbg.contains("<redacted>"));
 
@@ -9671,7 +9709,7 @@ mod tests {
             //     `AUD1DYN1` dynamic swap memo MUST collapse to 1 shared-secret dedup tag in Pass 1D!
             {
                 let (_, _, dyn_head, dyn_mask) =
-                    crate::keys::prepare_dynamic_swap_memo(&keys.view_pk, [0x95u8; 32]).unwrap();
+                    crate::keys::prepare_dynamic_note_memo(&keys.view_pk, [0x95u8; 32]).unwrap();
                 let mut plain72 = [0u8; MEMO_CT_LEN];
                 plain72[0..8].copy_from_slice(b"AUD1DYN1");
                 plain72[8..16].copy_from_slice(&123_456u64.to_le_bytes());
@@ -9712,8 +9750,8 @@ mod tests {
                 let mut variant_memos: Vec<[u8; MEMO_ENTRY_WIRE_LEN]> = Vec::with_capacity(16);
                 for hex_epk in torsion_epks_hex {
                     let epk = parse_hex32(hex_epk);
-                    assert!(check_memo_view_tag(&fvk, vt, &epk));
-                    let tag = compute_memo_scan_dedup_tag(&fvk, vt, &epk, &ct72)
+                    assert!(crate::keys::check_memo_view_tag(&fvk, vt, &epk));
+                    let tag = crate::keys::compute_memo_scan_dedup_tag(&fvk, vt, &epk, &ct72)
                         .expect("all 16 torsion variants must pass AUD1DYN1 scan pre-filter");
                     distinct_tags.insert(*tag);
                     let canon = canonicalize_public_epk(&epk)
@@ -11846,6 +11884,26 @@ mod tests {
                     "SDK-H1: missing Pass 2 NullifierPage MUST surface incomplete == true"
                 );
                 assert_eq!(st_nf_miss.lanes[0].next_nf_index, 0);
+
+                // Round-2 Audit HIGH-1: non-canonical fvk.spend_pk (>= BN254 Fr modulus) MUST fail CLOSED
+                // BEFORE issuing any RPC and MUST NOT advance next_memo_leaf!
+                let mut st_bad_pk = CompactWalletStore::new(0, 0);
+                let mut bad_pk_fvk = fvk.clone();
+                bad_pk_fvk.spend_pk = audren_core::BN254_FR_MODULUS_BE;
+                let mut bad_pk_rpc_called = false;
+                let res_bad_pk = sync_compact_store_with_batch_status(
+                    &mut st_bad_pk,
+                    &bad_pk_fvk,
+                    |_, _| {
+                        bad_pk_rpc_called = true;
+                        vec![]
+                    },
+                    &program_id,
+                    SyncOptions::default(),
+                );
+                assert!(res_bad_pk.is_err(), "non-canonical fvk.spend_pk MUST fail closed");
+                assert!(!bad_pk_rpc_called, "non-canonical fvk.spend_pk MUST fail BEFORE RPC");
+                assert_eq!(st_bad_pk.lanes[0].next_memo_leaf, 0);
             }
         }
     }

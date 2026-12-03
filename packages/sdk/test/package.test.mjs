@@ -63,6 +63,28 @@ import {
   CU_LIMIT_INIT_POOL,
   CU_LIMIT_INIT_ROOT_HISTORY,
   CU_LIMIT_OPEN_PAGE,
+  CU_LIMIT_TRIP_SOUNDNESS_CANARY,
+  INSTRUCTION_COUNT,
+  PAUSE_HARD_FREEZE,
+  PAUSE_OPEN,
+  PAUSE_SOFT,
+  TAG_TRIP_SOUNDNESS_CANARY,
+  UPDATE_POOL_SET_GUARDIAN,
+  UPDATE_POOL_SET_VAULT_GUARD,
+  buildTripSoundnessCanaryInstruction,
+  computeSoundnessCanaryPublicInput,
+  decodeAudrenProgramError,
+  decodePoolGuardian,
+  decodeVaultGuard,
+  decayedVaultGuardUsed,
+  deriveDecoyKey,
+  deriveGuardianPdaSync,
+  deriveSelfMemoKey,
+  deriveVaultGuardPdaSync,
+  encryptSelfNoteMemo,
+  evaluateVaultGuardOutflow,
+  tryDecryptAndVerifyX25519StaticMemo,
+  validateNk,
   CU_LIMIT_TRANSACT_FULL_EXIT,
   CU_LIMIT_TRANSACT_PRIVATE,
   CU_LIMIT_TRANSACT_WITHDRAW,
@@ -215,6 +237,7 @@ import {
   buildUpdatePoolInstruction,
   buildUpdatePoolParamsInstruction,
   bytes32ToFrMasked,
+  fvkRealNullifier,
   bytesToBigIntBe,
   canonicalizePublicEpk,
   chacha20Poly1305Decrypt,
@@ -291,7 +314,8 @@ import {
   pickRandomLaneId,
   planAutoOpenPages,
   poseidon4,
-  prepareDynamicSwapMemo,
+  prepareDynamicSelfNoteMemo,
+  recommendedCuLimitTripSoundnessCanary,
   prepareEscrowAccounts,
   prepareEscrowAccountsForAudren,
   recommendedDepositCuLimit,
@@ -557,11 +581,11 @@ test('X25519 low-order points (all-zero & order-8) are rejected across all memo 
   const fakeCm = new Uint8Array(32);
 
   for (const badPk of lowOrderPoints) {
-    assert.equal(checkMemoViewTag(alice.viewSk, new Uint8Array(2), badPk), false);
+    assert.equal(checkMemoViewTag(fvk, new Uint8Array(2), badPk), false);
     fakeMemo.set(badPk, 2);
     assert.equal(tryDecryptAndVerifyMemo(fvk, fakeMemo, fakeCm), null);
     assert.throws(() => encryptNoteMemo(badPk, ephSec, 100n, WSOL_MINT_BYTES), /Low-order X25519/);
-    assert.throws(() => prepareDynamicSwapMemo(badPk, ephSec), /Low-order X25519/);
+    assert.throws(() => prepareDynamicNoteMemo(badPk, ephSec), /Low-order X25519/);
   }
 });
 
@@ -612,7 +636,7 @@ test('Versioned 72 B memo + 34 B AEAD AAD + paymentId roundtrip & 72 B AUD1DYN1 
   assert.equal(tryDecryptAndVerifyMemo(fvk, tamperedCt, cmBe), null);
 
   // 2. Dynamic 72 B AUD1DYN1 swap memo: domain separation + zero-padding tamper rejection
-  const dynPrep = prepareDynamicSwapMemo(alice.viewPk, ephSec);
+  const dynPrep = prepareDynamicNoteMemo(alice.viewPk, ephSec);
   assert.notEqual(dynPrep.tweak, staticEnc.tweak, 'dyn_tweak must be domain-separated from static tweak');
   assert.notEqual(dynPrep.blinding, staticEnc.blinding, 'dyn_blind must be domain-separated from static blinding');
   assert.equal(dynPrep.dynHead34.byteLength, 34);
@@ -658,8 +682,8 @@ test('Versioned 72 B memo + 34 B AEAD AAD + paymentId roundtrip & 72 B AUD1DYN1 
 
 test('Package exports, IDLs, Transaction v1 compiler, and CompactWalletStore sealing/freezing (96 memos/page)', () => {
   assert.equal(AUDREN_CODAMA_IDL.program.publicKey, AUDREN_PROGRAM_ID);
-  assert.equal(AUDREN_CODAMA_IDL.program.instructions.length, 9);
-  assert.equal(AUDREN_ANCHOR_IDL.instructions.length, 9);
+  assert.equal(AUDREN_CODAMA_IDL.program.instructions.length, 10);
+  assert.equal(AUDREN_ANCHOR_IDL.instructions.length, 10);
   assert.equal(JUPITER_CPI_EXCLUDED_DEXES.length, 8);
   assert.equal(MEMO_NOTES_PER_PAGE, 96);
   assert.equal(MEMO_PAGE_LEN, 10_240);
@@ -1096,8 +1120,10 @@ test('All 9 v1 instruction builders, ctx_hash vkId binding, and ExecViaEscrow wr
   assert.equal(transactUnwrap.data[11], 7);
   assert.equal(transactUnwrap.accounts[2].pubkey, deriveRootsPdaSync(0).address);
   assert.equal(transactUnwrap.accounts[2].isWritable, false, 'full exit (outputMask=0) keeps roots READ-ONLY');
-  assert.equal(transactUnwrap.accounts.length, 19); // 12 head + 7 public w/ unwrap PDA
-  assert.equal(transactUnwrap.accounts[18].pubkey, deriveUnwrapPdaSync(0, nf0Bytes).address);
+  assert.equal(transactUnwrap.accounts.length, 20); // 12 head + 7 public w/ vaultGuard + unwrap PDA
+  assert.equal(transactUnwrap.accounts[18].pubkey, deriveVaultGuardPdaSync(0, WSOL_MINT).address);
+  assert.equal(transactUnwrap.accounts[18].isWritable, true);
+  assert.equal(transactUnwrap.accounts[19].pubkey, deriveUnwrapPdaSync(0, nf0Bytes).address);
 
   const transactPrivate = buildTransactInstruction({
     payer,
@@ -1253,9 +1279,20 @@ test('All 9 v1 instruction builders, ctx_hash vkId binding, and ExecViaEscrow wr
   assert.equal(trailing[3].isWritable, true);
 
   // Tag 7: SetPaused (6 B)
-  const setPaused = buildSetPausedInstruction({ authority: payer, poolId: 0, paused: true });
+  const setPaused = buildSetPausedInstruction({ signer: payer, poolId: 0, pauseLevel: 1 });
   assert.equal(setPaused.data[0], TAG_SET_PAUSED);
   assert.equal(setPaused.data.byteLength, 6);
+  assert.equal(setPaused.data[5], 1);
+  assert.equal(setPaused.accounts.length, 2);
+
+  const setHardFreezeGuard = buildSetPausedInstruction({
+    signer: payer,
+    poolId: 0,
+    pauseLevel: 2,
+    useGuardianPda: true,
+  });
+  assert.equal(setHardFreezeGuard.data[5], 2);
+  assert.equal(setHardFreezeGuard.accounts.length, 3);
 
   // Tag 8: UpdatePool (all 4 sub-actions + buildUpdatePoolParamsInstruction)
   const updParams = buildUpdatePoolInstruction({
@@ -2253,7 +2290,7 @@ test('Deterministic wallet-keyed decoy selection in strict large catch-up, decoy
     poolId: 0,
     laneId: 2,
     leafIdx: aliceLeafIdx,
-    viewSk: alice.viewSk,
+    nk: alice.nkBytes,
   });
   assert.equal(rwStrict.superRoot, fix20.superRoot);
   assert.equal(rwStrict.rootRingKind, ROOT_RING_EPOCH);
@@ -2280,14 +2317,14 @@ test('Deterministic wallet-keyed decoy selection in strict large catch-up, decoy
     );
   }
 
-  // Repeat reconstructWitness with same viewSk fetches the exact same SubtreePage set (intersection-resistant)
+  // Repeat reconstructWitness with same nk fetches the exact same SubtreePage set (intersection-resistant)
   const rwStrictLog2 = [];
   await reconstructWitness({
     fetchBatch: makeSliceFetcher(fix20.accounts, rwStrictLog2),
     poolId: 0,
     laneId: 2,
     leafIdx: aliceLeafIdx,
-    viewSk: alice.viewSk,
+    nk: alice.nkBytes,
   });
   const rwFetchedSubs2 = new Set(rwStrictLog2.flatMap((e) => e.addrs).filter((a) => fix20.allSubAddrs.has(a)));
   const rwFetchedSubs = new Set([...rwFetchedAll].filter((a) => fix20.allSubAddrs.has(a)));
@@ -2300,7 +2337,7 @@ test('Deterministic wallet-keyed decoy selection in strict large catch-up, decoy
     poolId: 0,
     laneId: 0,
     leafIdx: 3n * BigInt(SUBTREE_LEAVES) + 10n,
-    viewSk: alice.viewSk,
+    nk: alice.nkBytes,
   });
   const rwOtherSealed = new Set(rwOtherLog.flatMap((e) => e.addrs).filter((a) => fix20.sealedSubAddrs.has(a)));
   assert.equal(rwOtherSealed.size, 16);
@@ -2403,7 +2440,7 @@ test('Deterministic wallet-keyed decoy selection in strict large catch-up, decoy
 
   // A3d: Rendezvous (HRW) stability across +1 sealed subtree growth within epochBucket = 0
   const hrw32 = selectHrwSealedDecoys({
-    viewSk: new Uint8Array(32).fill(0x42),
+    decoyKey: new Uint8Array(32).fill(0x42),
     scope: new TextEncoder().encode('sync'),
     epochBucket: 0n,
     sealedByLane: [
@@ -2416,7 +2453,7 @@ test('Deterministic wallet-keyed decoy selection in strict large catch-up, decoy
     targetSealed: 16,
   });
   const hrw33 = selectHrwSealedDecoys({
-    viewSk: new Uint8Array(32).fill(0x42),
+    decoyKey: new Uint8Array(32).fill(0x42),
     scope: new TextEncoder().encode('sync'),
     epochBucket: 0n,
     sealedByLane: [
@@ -2802,7 +2839,7 @@ test('R1-C1/C2/C4: strict reconstructWitness drop/truncation oracle, untrusted-R
     return addrs.map((a) => accounts.get(a) ?? null);
   };
 
-  // R1-C1a: Missing viewSk in 'strict' mode MUST throw
+  // R1-C1a: Missing nk in 'strict' mode MUST throw
   await assert.rejects(
     () =>
       reconstructWitness({
@@ -2811,16 +2848,16 @@ test('R1-C1/C2/C4: strict reconstructWitness drop/truncation oracle, untrusted-R
         laneId: 2,
         leafIdx: 300n,
       }),
-    /viewSk/,
+    /\bnk\b/,
   );
 
-  // Baseline succeeds with viewSk
+  // Baseline succeeds with nk
   const okRes = await reconstructWitness({
     fetchBatch: baseFetch,
     poolId: 0,
     laneId: 2,
     leafIdx: 300n,
-    viewSk: alice.viewSk,
+    nk: alice.nkBytes,
   });
   assert.equal(okRes.superRoot, superRoot);
 
@@ -2836,7 +2873,7 @@ test('R1-C1/C2/C4: strict reconstructWitness drop/truncation oracle, untrusted-R
         poolId: 0,
         laneId: 2,
         leafIdx: 300n,
-        viewSk: alice.viewSk,
+        nk: alice.nkBytes,
       }),
     /SubtreePage missing/,
   );
@@ -2850,7 +2887,7 @@ test('R1-C1/C2/C4: strict reconstructWitness drop/truncation oracle, untrusted-R
         poolId: 0,
         laneId: 2,
         leafIdx: 300n,
-        viewSk: alice.viewSk,
+        nk: alice.nkBytes,
       }),
     /SubtreeRootPage missing/,
   );
@@ -2866,7 +2903,7 @@ test('R1-C1/C2/C4: strict reconstructWitness drop/truncation oracle, untrusted-R
         poolId: 0,
         laneId: 2,
         leafIdx: 300n,
-        viewSk: alice.viewSk,
+        nk: alice.nkBytes,
       }),
     /SubtreePage truncated/,
   );
@@ -2883,7 +2920,7 @@ test('R1-C1/C2/C4: strict reconstructWitness drop/truncation oracle, untrusted-R
         poolId: 0,
         laneId: 2,
         leafIdx: 300n,
-        viewSk: alice.viewSk,
+        nk: alice.nkBytes,
       }),
     /Merkle root mismatch/,
   );
@@ -3509,7 +3546,7 @@ test('R2-C1/C2/C3/C4: Pass 1D & strict reconstructWitness content/Fr verificatio
     poolId: 0,
     laneId: 2,
     leafIdx: aliceLeafIdx,
-    viewSk: alice.viewSk,
+    nk: alice.nkBytes,
   });
   const witDecoy = witFetchedSealed.find((a) => a !== hitSubAddr);
   const nonTargetSr = deriveSubrootPdaSync(0, 0, 0n).address;
@@ -3544,7 +3581,7 @@ test('R2-C1/C2/C3/C4: Pass 1D & strict reconstructWitness content/Fr verificatio
           poolId: 0,
           laneId: 2,
           leafIdx: aliceLeafIdx,
-          viewSk: alice.viewSk,
+          nk: alice.nkBytes,
         }),
       /.+/,
       `R2-C2 (${label}): strict reconstructWitness must reject`,
@@ -3648,7 +3685,7 @@ test('R2-C1/C2/C3/C4: Pass 1D & strict reconstructWitness content/Fr verificatio
           laneId: 0,
           leafIdx: 0n,
           privacyMode,
-          viewSk: alice.viewSk,
+          nk: alice.nkBytes,
         }),
       /exceeds witness bound|exceeds safe bound|exceeds max/,
       `R2-C3: reconstructWitness (${privacyMode}) must reject MAX_LEAVES_PER_LANE before OOM/spin`,
@@ -3657,7 +3694,7 @@ test('R2-C1/C2/C3/C4: Pass 1D & strict reconstructWitness content/Fr verificatio
   assert.throws(
     () =>
       selectHrwSealedDecoys({
-        viewSk: alice.viewSk,
+        decoyKey: alice.viewSk,
         scope: enc.encode('sync'),
         epochBucket: 0n,
         sealedByLane: [{ laneId: 0, sealedCount: BigInt(MAX_HRW_SEALED_SUBTREES) + 1n }],
@@ -4954,7 +4991,7 @@ test('v1.3.0 GlobalRootHistory: PDA derivation, strict bounds, multi-note snapsh
   assert.equal(selectRootSnapshotForNotes(dualRoots, [{ laneId: 0, leafIndex: -1n }]), null);
 
   // 5. reconstructWitness header/ring tamper rejection + multi-note shared snapshot parity
-  const viewSk = new Uint8Array(32).fill(0x42);
+  const testNk = new Uint8Array(32).fill(0x11);
   const sub0Addr = deriveSubtreePdaSync(0, 0, 0n).address;
   const sub0TwoLeaves = makeSubtreePage(0, 0n, [leaf0, leaf1]);
 
@@ -4981,7 +5018,7 @@ test('v1.3.0 GlobalRootHistory: PDA derivation, strict bounds, multi-note snapsh
             laneId: 0,
             leafIdx: 0n,
             privacyMode,
-            viewSk: privacyMode === 'strict' ? viewSk : undefined,
+            nk: privacyMode === 'strict' ? testNk : undefined,
           }),
         pattern,
         `reconstructWitness (${label}, ${privacyMode}) must reject`,
@@ -5006,7 +5043,7 @@ test('v1.3.0 GlobalRootHistory: PDA derivation, strict bounds, multi-note snapsh
     laneId: 0,
     leafIdx: 0n,
     allInputNotes: sharedInputs,
-    viewSk,
+    nk: testNk,
   });
   const w1 = await reconstructWitness({
     fetchBatch: fetchDual,
@@ -5015,7 +5052,7 @@ test('v1.3.0 GlobalRootHistory: PDA derivation, strict bounds, multi-note snapsh
     leafIdx: 1n,
     rootHistory: w0.roots,
     rootSnapshot: w0.snapshot,
-    viewSk,
+    nk: testNk,
   });
   assert.equal(w0.rootRingKind, ROOT_RING_SLOT);
   assert.equal(w0.rootRingIdx, 5);
@@ -5032,7 +5069,7 @@ test('v1.3.0 GlobalRootHistory: PDA derivation, strict bounds, multi-note snapsh
     poolId: 0,
     laneId: 0,
     leafIdx: 0n,
-    viewSk,
+    nk: testNk,
   });
   assert.equal(wStable.rootRingKind, ROOT_RING_EPOCH);
   assert.equal(wStable.rootRingIdx, 2);
@@ -5849,6 +5886,7 @@ test('v1.3.0 Round-3 audit regressions: GlobalRootHistory full invariants, safe 
       `fetchGlobalRootHistory (${label}) must NOT silently fall back to confirmed`,
     );
 
+    const testNk = new Uint8Array(32).fill(0x11);
     for (const privacyMode of ['strict', 'fast']) {
       await assert.rejects(
         () =>
@@ -5863,7 +5901,7 @@ test('v1.3.0 Round-3 audit regressions: GlobalRootHistory full invariants, safe 
             laneId: 0,
             leafIdx: 0n,
             privacyMode,
-            viewSk: privacyMode === 'strict' ? viewSk : undefined,
+            nk: privacyMode === 'strict' ? testNk : undefined,
           }),
         Error,
         `reconstructWitness (${label}, ${privacyMode}) must reject`,
@@ -6599,7 +6637,7 @@ test('v1.3.0 Audit Round 7 regressions: strict Uint8Array byte boundaries, u64 c
     );
   }
 
-  // 3. crypto.ts: encryptNoteMemo & prepareDynamicSwapMemo
+  // 3. crypto.ts: encryptNoteMemo & prepareDynamicSelfNoteMemo
   const validEphSk = new Uint8Array(32).fill(0x5a);
   for (const [label, bad32] of makeBadBytes(32)) {
     assert.throws(
@@ -6618,14 +6656,14 @@ test('v1.3.0 Audit Round 7 regressions: strict Uint8Array byte boundaries, u64 c
       `encryptNoteMemo mint32 (${label}) must throw RangeError`,
     );
     assert.throws(
-      () => prepareDynamicSwapMemo(bad32, validEphSk),
+      () => prepareDynamicNoteMemo(bad32, validEphSk),
       RangeError,
-      `prepareDynamicSwapMemo recipientViewPk (${label}) must throw RangeError`,
+      `prepareDynamicNoteMemo recipientViewPk (${label}) must throw RangeError`,
     );
     assert.throws(
-      () => prepareDynamicSwapMemo(keys.viewPk, bad32),
+      () => prepareDynamicNoteMemo(keys.viewPk, bad32),
       RangeError,
-      `prepareDynamicSwapMemo ephSecret32 (${label}) must throw RangeError`,
+      `prepareDynamicNoteMemo ephSecret32 (${label}) must throw RangeError`,
     );
   }
   for (const [label, badPayId] of makeBadBytes(MEMO_PAYMENT_ID_LEN)) {
@@ -6742,7 +6780,7 @@ test('v1.3.0 Audit Round 7 regressions: strict Uint8Array byte boundaries, u64 c
     assert.throws(
       () =>
         selectHrwSealedDecoys({
-          viewSk: bad32,
+          decoyKey: bad32,
           scope: validScope,
           epochBucket: 0n,
           sealedByLane: [{ laneId: 0, sealedCount: 32n }],
@@ -6750,12 +6788,12 @@ test('v1.3.0 Audit Round 7 regressions: strict Uint8Array byte boundaries, u64 c
           targetSealed: 16,
         }),
       RangeError,
-      `selectHrwSealedDecoys viewSk (${label}) must throw RangeError`,
+      `selectHrwSealedDecoys decoyKey (${label}) must throw RangeError`,
     );
     assert.throws(
       () =>
         selectHrwSealedDecoys({
-          viewSk: keys.viewSk,
+          decoyKey: keys.viewSk,
           scope: bad32,
           epochBucket: 0n,
           sealedByLane: [{ laneId: 0, sealedCount: 32n }],
@@ -6773,10 +6811,10 @@ test('v1.3.0 Audit Round 7 regressions: strict Uint8Array byte boundaries, u64 c
           laneId: 0,
           leafIdx: 0n,
           privacyMode: 'strict',
-          viewSk: bad32,
+          nk: bad32,
         }),
       RangeError,
-      `reconstructWitness viewSk (${label}) must reject with RangeError`,
+      `reconstructWitness nk (${label}) must reject with RangeError`,
     );
     await assert.rejects(
       () =>
@@ -8540,7 +8578,7 @@ test('Audit remediation regressions: OpenPage maxPayerDeficit, windowed HRW, bat
   const vsk = new Uint8Array(32).fill(0x42);
   const scope = new TextEncoder().encode('sync-window-test');
   const winDecoys = selectHrwSealedDecoys({
-    viewSk: vsk,
+    decoyKey: vsk,
     scope,
     epochBucket: 0n,
     sealedByLane: [
@@ -8557,7 +8595,7 @@ test('Audit remediation regressions: OpenPage maxPayerDeficit, windowed HRW, bat
   assert.throws(
     () =>
       selectHrwSealedDecoys({
-        viewSk: vsk,
+        decoyKey: vsk,
         scope,
         epochBucket: 0n,
         sealedByLane: [
@@ -8573,7 +8611,7 @@ test('Audit remediation regressions: OpenPage maxPayerDeficit, windowed HRW, bat
   assert.throws(
     () =>
       selectHrwSealedDecoys({
-        viewSk: vsk,
+        decoyKey: vsk,
         scope,
         epochBucket: 0n,
         sealedByLane: [{ laneId: 0, startSeq: 1n << 64n, sealedCount: (1n << 64n) + 1n }],
@@ -8585,7 +8623,7 @@ test('Audit remediation regressions: OpenPage maxPayerDeficit, windowed HRW, bat
   assert.throws(
     () =>
       selectHrwSealedDecoys({
-        viewSk: vsk,
+        decoyKey: vsk,
         scope,
         epochBucket: 0n,
         sealedByLane: [{ laneId: 0, startSeq: 0n, sealedCount: 1n << 64n }],
@@ -9040,7 +9078,7 @@ test('security audit hardening: store contiguity/JSON, strict privacy oracle, pa
     { laneId: 1, sealedCount: 200_000n },
   ];
   const dA = selectLargePoolHrwSealedDecoys({
-    viewSk: fvk.viewSk,
+    decoyKey: fvk.viewSk,
     scope,
     epochBucket: 0n,
     sealedByLane: sealedLarge,
@@ -9048,7 +9086,7 @@ test('security audit hardening: store contiguity/JSON, strict privacy oracle, pa
     targetSealed: 16,
   });
   const dB = selectLargePoolHrwSealedDecoys({
-    viewSk: fvk.viewSk,
+    decoyKey: fvk.viewSk,
     scope,
     epochBucket: 0n,
     sealedByLane: sealedLarge,
@@ -9192,7 +9230,7 @@ test('security audit hardening: store contiguity/JSON, strict privacy oracle, pa
   assert.throws(
     () =>
       selectLargePoolHrwSealedDecoys({
-        viewSk: fvk.viewSk,
+        decoyKey: fvk.viewSk,
         scope,
         epochBucket: 0n,
         sealedByLane: [
@@ -9754,7 +9792,7 @@ test('Round-2 audit regressions: strict returning-wallet hold, subtree-atomic Pa
     // Round-3 Issue #3: All 16 Curve25519 torsion + bit-255 `epk` variants of a single `AUD1DYN1`
     // dynamic swap memo MUST collapse to 1 shared-secret dedupTag in Pass 1D!
     {
-      const dyn = prepareDynamicSwapMemo(keys.viewPk, new Uint8Array(32).fill(0x95));
+      const dyn = prepareDynamicNoteMemo(keys.viewPk, new Uint8Array(32).fill(0x95));
       const plain72 = new Uint8Array(72);
       plain72.set(enc.encode('AUD1DYN1'), 0);
       new DataView(plain72.buffer).setBigUint64(8, 123_456n, true);
@@ -9785,8 +9823,8 @@ test('Round-2 audit regressions: strict returning-wallet hold, subtree-atomic Pa
       const variantMemos = [];
       for (const h of torsionHex) {
         const epk = Uint8Array.from(Buffer.from(h, 'hex'));
-        assert.equal(checkMemoViewTag(fvk.viewSk, vt, epk), true);
-        const tag = computeMemoScanDedupTag(fvk.viewSk, vt, epk, ct72);
+        assert.equal(checkMemoViewTag(fvk, vt, epk), true);
+        const tag = computeMemoScanDedupTag(fvk, vt, epk, ct72);
         assert.ok(tag);
         tags.add(Buffer.from(tag).toString('hex'));
         const canon = canonicalizePublicEpk(epk);
@@ -10022,7 +10060,7 @@ test('Round-2 audit regressions: strict returning-wallet hold, subtree-atomic Pa
       1, 0, 0, 0, 0, 0, 0, 0, 0,
     ]);
     const dBase = selectLargePoolHrwSealedDecoys({
-      viewSk: fvk.viewSk,
+      decoyKey: fvk.viewSk,
       scope,
       epochBucket: 0n,
       sealedByLane: [
@@ -10033,7 +10071,7 @@ test('Round-2 audit regressions: strict returning-wallet hold, subtree-atomic Pa
       targetSealed: 16,
     });
     const dPlus1 = selectLargePoolHrwSealedDecoys({
-      viewSk: fvk.viewSk,
+      decoyKey: fvk.viewSk,
       scope,
       epochBucket: 0n,
       sealedByLane: [
@@ -10073,7 +10111,7 @@ test('Round-2 audit regressions: strict returning-wallet hold, subtree-atomic Pa
     assert.ok(overlap1 >= 15, `TS Finding #3: +1 growth must preserve >=15/16 decoys, got ${overlap1}`);
 
     const dPow2 = selectLargePoolHrwSealedDecoys({
-      viewSk: fvk.viewSk,
+      decoyKey: fvk.viewSk,
       scope,
       epochBucket: 0n,
       sealedByLane: [{ laneId: 0, sealedCount: 262_144n }],
@@ -10081,7 +10119,7 @@ test('Round-2 audit regressions: strict returning-wallet hold, subtree-atomic Pa
       targetSealed: 16,
     });
     const dPow2Plus1 = selectLargePoolHrwSealedDecoys({
-      viewSk: fvk.viewSk,
+      decoyKey: fvk.viewSk,
       scope,
       epochBucket: 0n,
       sealedByLane: [{ laneId: 0, sealedCount: 262_145n }],
@@ -10570,8 +10608,12 @@ test('Round-2 audit regressions: strict returning-wallet hold, subtree-atomic Pa
         badVerPool[PL_OFF_VERSION] = 2;
         assert.throws(() => decodePoolState(badVerPool), /version/);
 
+        const hardFreezePool = makePoolState(1);
+        hardFreezePool[PL_OFF_PAUSED] = PAUSE_HARD_FREEZE;
+        assert.equal(decodePoolState(hardFreezePool).paused, PAUSE_HARD_FREEZE);
+
         const badPausedPool = makePoolState(1);
-        badPausedPool[PL_OFF_PAUSED] = 2;
+        badPausedPool[PL_OFF_PAUSED] = 3;
         assert.throws(() => decodePoolState(badPausedPool), /paused/);
 
         const zeroEpochPool = makePoolState(1);
@@ -11561,7 +11603,7 @@ test('Audren Gateway v1 SDK readiness: @audren-xyz/sdk/idl split, auth headers, 
   assert.equal('AUDREN_CODAMA_IDL' in rootBarrel, false, 'Root barrel must not export AUDREN_CODAMA_IDL');
   assert.equal('AUDREN_ANCHOR_IDL' in rootBarrel, false, 'Root barrel must not export AUDREN_ANCHOR_IDL');
   assert.equal(AUDREN_CODAMA_IDL.program.publicKey, AUDREN_PROGRAM_ID);
-  assert.equal(AUDREN_ANCHOR_IDL.instructions.length, 9);
+  assert.equal(AUDREN_ANCHOR_IDL.instructions.length, 10);
 
   // 2. Canonical URLs and Gateway aliases
   assert.equal(AUDREN_DEFAULT_RELAY_URL, 'https://relay.audren.xyz');
@@ -13040,8 +13082,8 @@ test('v1.5.0 SDK hardening: AUD1RFD1 refund memos, neutral ExecViaEscrow flags, 
   assert.ok(decOut && decOut.isDynamic && decOut.amount === 79_000_000n && decOut.memoFlags === 0);
   assert.ok(decRfd && decRfd.isDynamic && decRfd.amount === 20_000_000n && decRfd.memoFlags === 1);
   assert.equal(decRfd.blinding, rfdBlind);
-  const tagOut = computeMemoScanDedupTag(fvk.viewSk, vt, epk, dCt);
-  const tagRfd = computeMemoScanDedupTag(fvk.viewSk, vt, epk, rCt);
+  const tagOut = computeMemoScanDedupTag(fvk, vt, epk, dCt);
+  const tagRfd = computeMemoScanDedupTag(fvk, vt, epk, rCt);
   assert.ok(tagOut && tagRfd && Buffer.compare(tagOut, tagRfd) !== 0);
 
   // 2. Protocol-neutral v1.5.0 ExecViaEscrow flags & read-only GlobalRootHistory on zeroOutput
@@ -14037,4 +14079,657 @@ test('AudrenGatewayClient privacy header isolation, proof validation, admin refi
   );
   assert.equal(calls[7].headers['x-audren-holdings-proof'], undefined);
   assert.equal(JSON.parse(calls[7].body).priorityFeeLamports, '12345');
+});
+
+test('v1.6.0 Track 1 (Blast-Radius Protection) & Track 2 (PQ Self-Memos & nk-rooted HRW) end-to-end', async () => {
+  // 1. Track 1 constants, error decoding, UpdatePool actions 4 & 5, Tag 9 TripSoundnessCanary, & VaultGuard math
+  assert.equal(INSTRUCTION_COUNT, 10);
+  assert.equal(PAUSE_OPEN, 0);
+  assert.equal(PAUSE_SOFT, 1);
+  assert.equal(PAUSE_HARD_FREEZE, 2);
+  assert.equal(TAG_TRIP_SOUNDNESS_CANARY, 9);
+  assert.equal(recommendedCuLimitTripSoundnessCanary(), CU_LIMIT_TRIP_SOUNDNESS_CANARY);
+  assert.equal(AUDREN_ERRORS[6033], 'OutflowCapExceeded');
+  const err6033 = decodeAudrenProgramError({ InstructionError: [0, { Custom: 6033 }] });
+  assert.equal(err6033?.code, 6033);
+  assert.equal(err6033?.name, 'OutflowCapExceeded');
+
+  const signer = base58Encode(new Uint8Array(32).fill(0x21));
+  const guardian = base58Encode(new Uint8Array(32).fill(0x22));
+  const updGuardian = buildUpdatePoolInstruction({
+    signer,
+    poolId: 0,
+    action: { kind: 'setGuardian', guardian },
+  });
+  assert.equal(updGuardian.data[0], TAG_UPDATE_POOL);
+  assert.equal(updGuardian.data[5], UPDATE_POOL_SET_GUARDIAN);
+  assert.equal(updGuardian.data.byteLength, 38);
+  assert.equal(updGuardian.accounts.length, 4);
+  assert.equal(updGuardian.accounts[2].pubkey, deriveGuardianPdaSync(0).address);
+
+  const updGuard = buildUpdatePoolInstruction({
+    signer,
+    poolId: 0,
+    action: {
+      kind: 'setVaultGuard',
+      mint: WSOL_MINT,
+      enabled: true,
+      maxOutflow: 10_000_000_000n,
+      windowSlots: 150n,
+      maxSingleTx: 5_000_000_000n,
+      resetUsed: true,
+    },
+  });
+  assert.equal(updGuard.data[5], UPDATE_POOL_SET_VAULT_GUARD);
+  assert.equal(updGuard.data.byteLength, 32);
+  assert.equal(updGuard.accounts.length, 5);
+  assert.equal(updGuard.accounts[2].pubkey, deriveVaultGuardPdaSync(0, WSOL_MINT).address);
+  assert.equal(updGuard.accounts[2].isWritable, true);
+  assert.equal(updGuard.accounts[3].pubkey, WSOL_MINT);
+  assert.equal(updGuard.accounts[3].isWritable, false);
+  assert.throws(
+    () =>
+      buildUpdatePoolInstruction({
+        signer: 'not-a-valid-base58-pubkey',
+        poolId: 0,
+        action: { kind: 'acceptAuthority' },
+      }),
+    /Invalid base58/i,
+  );
+  // Uint8Array mint accepted symmetrically with setGuardian.guardian
+  const updGuardBytes = buildUpdatePoolInstruction({
+    signer,
+    poolId: 0,
+    action: {
+      kind: 'setVaultGuard',
+      mint: base58Decode(WSOL_MINT),
+      enabled: true,
+      maxOutflow: 10_000_000_000n,
+      windowSlots: 150n,
+      maxSingleTx: 5_000_000_000n,
+      resetUsed: true,
+    },
+  });
+  assert.equal(updGuardBytes.accounts[2].pubkey, updGuard.accounts[2].pubkey);
+  assert.equal(updGuardBytes.accounts[3].pubkey, WSOL_MINT);
+
+  assert.throws(
+    () =>
+      buildUpdatePoolInstruction({
+        signer,
+        poolId: 0,
+        action: {
+          kind: 'setVaultGuard',
+          mint: WSOL_MINT,
+          enabled: true,
+          maxOutflow: 1_000n,
+          windowSlots: 100n,
+          maxSingleTx: 1_001n,
+        },
+      }),
+    RangeError,
+  );
+
+  // VaultGuard rolling bucket math: exact div_ceil anti-replay when maxOutflow > windowSlots
+  const fastGuard = {
+    enabled: true,
+    maxOutflow: 10_000n,
+    windowSlots: 100n,
+    usedOutflow: 5_000n,
+    lastSlot: 1_000n,
+    maxSingleTx: 4_000n,
+  };
+  assert.equal(evaluateVaultGuardOutflow(fastGuard, 4_001n, 1_001n), null); // exceeds maxSingleTx
+  const step1 = evaluateVaultGuardOutflow(fastGuard, 100n, 1_001n);
+  assert.deepEqual(step1, { usedOutflow: 5_000n, lastSlot: 1_001n }); // recovered 100, consumed 1 slot
+  const step2 = evaluateVaultGuardOutflow(
+    { ...fastGuard, usedOutflow: step1.usedOutflow, lastSlot: step1.lastSlot },
+    100n,
+    1_001n,
+  );
+  assert.deepEqual(step2, { usedOutflow: 5_100n, lastSlot: 1_001n }); // same slot recovers 0 (no replay!)
+
+  // Tag 9 TripSoundnessCanary builder & public input
+  const canaryPi = computeSoundnessCanaryPublicInput(AUDREN_PROGRAM_ID, 0, 0);
+  assert.equal(canaryPi.byteLength, 32);
+  assert.equal(isCanonicalFr(canaryPi), true);
+  const canaryIx = buildTripSoundnessCanaryInstruction({
+    poolId: 0,
+    vkId: 0,
+    proof192: new Uint8Array(192).fill(0x5a),
+  });
+  assert.equal(canaryIx.data[0], TAG_TRIP_SOUNDNESS_CANARY);
+  assert.equal(canaryIx.data.byteLength, 198);
+  assert.equal(canaryIx.accounts.length, 1);
+  assert.equal(canaryIx.accounts[0].pubkey, derivePoolPdaSync(0).address);
+  assert.equal(canaryIx.accounts[0].isWritable, true);
+
+  // prepareExecViaEscrowAction forbids guardianPda, vaultGuardIn, and vaultGuardOut
+  const routerProg = base58Encode(new Uint8Array(32).fill(0x77));
+  const usdcMint = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+  for (const forbiddenAcc of [
+    deriveGuardianPdaSync(0).address,
+    deriveVaultGuardPdaSync(0, WSOL_MINT).address,
+    deriveVaultGuardPdaSync(0, usdcMint).address,
+  ]) {
+    assert.throws(
+      () =>
+        prepareExecViaEscrowAction({
+          poolId: 0,
+          shardId: 0,
+          targetProgram: routerProg,
+          inputMint: WSOL_MINT,
+          outputMint: usdcMint,
+          actionAccounts: [{ pubkey: forbiddenAcc, isSigner: false, isWritable: false }],
+        }),
+      /forbidden Audren/,
+    );
+  }
+
+  // 2. Track 2: PQ symmetric self-memos, non-canonical u >= p rejection on symmetric branch,
+  //    low-order rejection, invalid/zero nk rejection, and upfront zero-RPC validation
+  const alice = deriveKeysFromSeed(new Uint8Array(32).fill(0x71));
+  const bob = deriveKeysFromSeed(new Uint8Array(32).fill(0x72));
+  const aliceFvk = exportFullViewingKey(alice);
+  const bobFvk = exportFullViewingKey(bob);
+
+  assert.throws(() => validateNk(new Uint8Array(32)), RangeError);
+  assert.throws(() => validateNk(new Uint8Array(32).fill(0xff)), RangeError);
+  assert.throws(() => deriveSelfMemoKey(new Uint8Array(32)), RangeError);
+  assert.throws(() => deriveDecoyKey(new Uint8Array(32)), RangeError);
+
+  const pid = encodePaymentId('SELF-01');
+  const sEnc = encryptSelfNoteMemo(
+    alice.nkBytes,
+    new Uint8Array(32).fill(0x33),
+    777_000n,
+    WSOL_MINT_BYTES,
+    pid,
+  );
+  const sCm = frToBeBytes(
+    computeNoteCommitment(
+      deriveStealthOwner(alice.spendPk, sEnc.tweak),
+      deriveAssetId(WSOL_MINT_BYTES),
+      777_000n,
+      sEnc.blinding,
+    ),
+  );
+  assert.equal(checkMemoViewTag(aliceFvk, sEnc.memo.subarray(0, 2), sEnc.memo.subarray(2, 34)), true);
+  assert.ok(
+    computeMemoScanDedupTag(
+      aliceFvk,
+      sEnc.memo.subarray(0, 2),
+      sEnc.memo.subarray(2, 34),
+      sEnc.memo.subarray(34),
+    ),
+  );
+  const sDec = tryDecryptAndVerifyMemo(aliceFvk, sEnc.memo, sCm);
+  assert.ok(sDec && sDec.amount === 777_000n && formatPaymentId(sDec.paymentId) === 'SELF-01');
+  assert.equal(tryDecryptAndVerifyMemo(bobFvk, sEnc.memo, sCm), null);
+
+  // Bit-255 set on epk makes u >= 2^255 - 19 -> symmetric branch MUST reject it!
+  const bit255Memo = sEnc.memo.slice();
+  bit255Memo[2 + 31] |= 0x80;
+  assert.equal(tryDecryptAndVerifyMemo(aliceFvk, bit255Memo, sCm), null);
+
+  // Zero nk in FVK MUST fail closed (false / null) on all memo helpers & reject before any RPC
+  const zeroNkFvk = { ...aliceFvk, nk: new Uint8Array(32) };
+  assert.equal(checkMemoViewTag(zeroNkFvk, sEnc.memo.subarray(0, 2), sEnc.memo.subarray(2, 34)), false);
+  assert.equal(tryDecryptAndVerifyMemo(zeroNkFvk, sEnc.memo, sCm), null);
+  let rpcCalled = false;
+  await assert.rejects(
+    () =>
+      syncCompactStoreWithRpc({
+        store: new CompactWalletStore(0, 0n),
+        fvk: zeroNkFvk,
+        fetchBatch: async () => {
+          rpcCalled = true;
+          return [];
+        },
+      }),
+    RangeError,
+  );
+  assert.equal(rpcCalled, false, 'invalid nk must fail BEFORE issuing any RPC');
+  await assert.rejects(
+    () =>
+      reconstructWitness({
+        fetchBatch: async () => {
+          rpcCalled = true;
+          return [];
+        },
+        poolId: 0,
+        laneId: 0,
+        leafIdx: 0n,
+        privacyMode: 'strict',
+        nk: new Uint8Array(32),
+      }),
+    RangeError,
+  );
+  assert.equal(rpcCalled, false, 'invalid nk in reconstructWitness must fail BEFORE issuing any RPC');
+
+  // Dynamic self-memo roundtrip (AUD1DYN1)
+  const sDyn = prepareDynamicSelfNoteMemo(alice.nkBytes, new Uint8Array(32).fill(0x44));
+  const dPlain = new Uint8Array(MEMO_CT_LEN);
+  dPlain.set(new TextEncoder().encode(DYN_MEMO_MAGIC), 0);
+  new DataView(dPlain.buffer).setBigUint64(8, 99_000n, true);
+  dPlain.set(WSOL_MINT_BYTES, 16);
+  const dCt = new Uint8Array(MEMO_CT_LEN);
+  for (let i = 0; i < MEMO_CT_LEN; i++) dCt[i] = dPlain[i] ^ sDyn.dynMask72[i];
+  const dMemo = new Uint8Array(MEMO_ENTRY_WIRE_LEN);
+  dMemo.set(sDyn.dynHead34, 0);
+  dMemo.set(dCt, 34);
+  const dCm = frToBeBytes(
+    computeNoteCommitment(
+      deriveStealthOwner(alice.spendPk, sDyn.tweak),
+      deriveAssetId(WSOL_MINT_BYTES),
+      99_000n,
+      sDyn.blinding,
+    ),
+  );
+  const dDec = tryDecryptAndVerifyMemo(aliceFvk, dMemo, dCm);
+  assert.ok(dDec && dDec.isDynamic && dDec.amount === 99_000n);
+
+  // 3. Round 1 Audit Regression Checks
+  // 3a. MAX_VAULT_GUARD_WINDOW_SLOTS enforced in builder and evaluateVaultGuardOutflow + strict runtime checks
+  const {
+    MAX_VAULT_GUARD_WINDOW_SLOTS,
+    PL_OFF_AUTHORITY_EPOCH,
+    GD_OFF_AUTHORITY_EPOCH,
+    AudrenBalanceProofError,
+    BN254_FR_MODULUS,
+    prepareHoldingsProof,
+    buildThresholdBalanceWitnesses,
+  } = await import('../dist/index.js');
+  assert.equal(MAX_VAULT_GUARD_WINDOW_SLOTS, 3_024_000n);
+  assert.throws(
+    () =>
+      buildUpdatePoolInstruction({
+        signer,
+        poolId: 0,
+        action: {
+          kind: 'setVaultGuard',
+          mint: WSOL_MINT,
+          enabled: true,
+          maxOutflow: 1_000n,
+          windowSlots: MAX_VAULT_GUARD_WINDOW_SLOTS + 1n,
+          maxSingleTx: 0n,
+        },
+      }),
+    RangeError,
+  );
+  assert.equal(
+    evaluateVaultGuardOutflow(
+      { ...fastGuard, windowSlots: MAX_VAULT_GUARD_WINDOW_SLOTS + 1n },
+      1n,
+      1_001n,
+    ),
+    null,
+  );
+  assert.throws(() => evaluateVaultGuardOutflow({ ...fastGuard, enabled: 1 }, 1n, 1_001n), RangeError);
+  assert.throws(() => evaluateVaultGuardOutflow({ ...fastGuard, maxOutflow: 100 }, 1n, 1_001n), RangeError);
+
+  // 3b. PoolState & PoolGuardian authorityEpoch decoding
+  const poolBuf = new Uint8Array(128);
+  poolBuf.set(new TextEncoder().encode('AUD1PL01'), 0);
+  poolBuf[8] = 1;
+  new DataView(poolBuf.buffer).setBigUint64(16, 32n, true);
+  new DataView(poolBuf.buffer).setUint32(PL_OFF_AUTHORITY_EPOCH, 7, true);
+  assert.equal(decodePoolState(poolBuf).authorityEpoch, 7);
+  const gdBuf = new Uint8Array(64);
+  gdBuf.set(new TextEncoder().encode('AUD1GD01'), 0);
+  gdBuf[8] = 1;
+  new DataView(gdBuf.buffer).setUint32(GD_OFF_AUTHORITY_EPOCH, 7, true);
+  assert.equal(decodePoolGuardian(gdBuf).authorityEpoch, 7);
+
+  // 3c. Secret redaction (toJSON + nodejs.util.inspect.custom) on memo encrypt/prep/decrypt outputs
+  const inspectSym = Symbol.for('nodejs.util.inspect.custom');
+  for (const [label, obj] of [
+    ['encryptNoteMemo', encryptNoteMemo(alice.viewPk, new Uint8Array(32).fill(0x31), 10n, WSOL_MINT_BYTES)],
+    ['encryptSelfNoteMemo', sEnc],
+    ['prepareDynamicNoteMemo', prepareDynamicNoteMemo(alice.viewPk, new Uint8Array(32).fill(0x32))],
+    ['prepareDynamicSelfNoteMemo', sDyn],
+    ['DecryptedMemo', sDec],
+  ]) {
+    const asJson = JSON.stringify(obj);
+    assert.ok(asJson.includes('<REDACTED>'), `${label}.toJSON must redact secret fields`);
+    assert.equal(typeof obj[inspectSym], 'function', `${label} must define nodejs.util.inspect.custom`);
+    assert.ok(obj[inspectSym]().includes('<REDACTED>'), `${label}[inspect] must redact secret fields`);
+  }
+
+  // 3d. CompactWalletStore.ingestLanePages & syncCompactStoreWithRpc fail CLOSED on invalid keys
+  assert.ok(!Object.keys(sEnc).includes('tweak') && !Object.keys(sEnc).includes('blinding'));
+  assert.ok(!Object.keys(sDyn).includes('tweak') && !Object.keys(sDyn).includes('dynMask72'));
+  const validSubPage0 = makeSubtreePage(0, 0n, [
+    computeNoteCommitment(
+      deriveStealthOwner(alice.spendPk, sEnc.tweak),
+      deriveAssetId(WSOL_MINT_BYTES),
+      777_000n,
+      sEnc.blinding,
+    ),
+  ]);
+  const validMemoPage0 = makeMemoPageWithMeta(0, 0n, 1);
+  validMemoPage0.set(sEnc.memo.subarray(0, 2), 64);
+  validMemoPage0.set(sEnc.memo.subarray(2, 34), 256);
+  validMemoPage0.set(sEnc.memo.subarray(34), 3_328);
+
+  // Positive control: valid aliceFvk discovers the Track 2 self-memo and advances nextMemoLeaf -> 1n
+  const okStore = new CompactWalletStore(0, 0n);
+  const okDiscovered = okStore.ingestLanePages({
+    fvk: aliceFvk,
+    laneId: 0,
+    subtreePages: [{ pageSeq: 0n, raw: validSubPage0 }],
+    memoPages: [{ pageSeq: 0n, raw: validMemoPage0 }],
+    nfPages: [],
+  });
+  assert.equal(okDiscovered, 1);
+  assert.equal(okStore.lanes[0].nextMemoLeaf, 1n);
+
+  // Zero fvk.nk fails CLOSED without mutating nextMemoLeaf
+  const badStore = new CompactWalletStore(0, 0n);
+  assert.throws(
+    () =>
+      badStore.ingestLanePages({
+        fvk: { spendPk: aliceFvk.spendPk, viewPk: aliceFvk.viewPk, viewSk: aliceFvk.viewSk, nk: new Uint8Array(32) },
+        laneId: 0,
+        subtreePages: [{ pageSeq: 0n, raw: validSubPage0 }],
+        memoPages: [{ pageSeq: 0n, raw: validMemoPage0 }],
+        nfPages: [],
+      }),
+    /nk|non-zero/i,
+  );
+  assert.equal(badStore.lanes[0].nextMemoLeaf, 0n, 'failed ingestLanePages MUST NOT advance nextMemoLeaf');
+
+  // Missing/malformed fvk.viewSk fails CLOSED without mutating nextMemoLeaf
+  const badViewStore = new CompactWalletStore(0, 0n);
+  assert.throws(
+    () =>
+      badViewStore.ingestLanePages({
+        fvk: { spendPk: aliceFvk.spendPk, viewPk: aliceFvk.viewPk, viewSk: new Uint8Array(16), nk: aliceFvk.nk },
+        laneId: 0,
+        subtreePages: [{ pageSeq: 0n, raw: validSubPage0 }],
+        memoPages: [{ pageSeq: 0n, raw: validMemoPage0 }],
+        nfPages: [],
+      }),
+    /viewSk/i,
+  );
+  assert.equal(badViewStore.lanes[0].nextMemoLeaf, 0n);
+
+  // Non-canonical fvk.spendPk (>= BN254_FR_MODULUS) fails CLOSED in syncCompactStoreWithRpc BEFORE any RPC
+  let badSpendRpcCalled = false;
+  await assert.rejects(
+    () =>
+      syncCompactStoreWithRpc({
+        store: new CompactWalletStore(0, 0n),
+        fvk: {
+          spendPk: frToBeBytes(0n).map((_, i) => Number((BN254_FR_MODULUS >> BigInt((31 - i) * 8)) & 0xffn)),
+          viewPk: aliceFvk.viewPk,
+          viewSk: aliceFvk.viewSk,
+          nk: aliceFvk.nk,
+        },
+        fetchBatch: async () => {
+          badSpendRpcCalled = true;
+          return [];
+        },
+      }),
+    RangeError,
+  );
+  assert.equal(badSpendRpcCalled, false, 'non-canonical fvk.spendPk MUST fail BEFORE RPC');
+
+  // 3d-ii. tryDecryptAndVerifyX25519StaticMemo accepts X25519 static, rejects own-nk self-memo & dynamic XOR
+  const xEnc = encryptNoteMemo(alice.viewPk, new Uint8Array(32).fill(0x52), 777n, WSOL_MINT_BYTES);
+  const xCm = frToBeBytes(computeNoteCommitment(deriveStealthOwner(alice.spendPk, xEnc.tweak), deriveAssetId(WSOL_MINT_BYTES), 777n, xEnc.blinding));
+  const xDec = tryDecryptAndVerifyX25519StaticMemo(aliceFvk, xEnc.memo, xCm);
+  assert.equal(xDec?.amount, 777n);
+  assert.equal(
+    tryDecryptAndVerifyX25519StaticMemo(aliceFvk, sEnc.memo, sCm),
+    null,
+    'tryDecryptAndVerifyX25519StaticMemo MUST reject Track 2 symmetric self-memo even under own nk',
+  );
+  const xDyn = prepareDynamicNoteMemo(alice.viewPk, new Uint8Array(32).fill(0x53));
+  const xDynPlain = new Uint8Array(72);
+  xDynPlain.set(new TextEncoder().encode('AUD1DYN1'), 0);
+  new DataView(xDynPlain.buffer).setBigUint64(8, 500n, true);
+  xDynPlain.set(WSOL_MINT_BYTES, 16);
+  const xDynStamped = new Uint8Array(106);
+  xDynStamped.set(xDyn.dynHead34, 0);
+  for (let i = 0; i < 72; i++) xDynStamped[34 + i] = xDynPlain[i] ^ xDyn.dynMask72[i];
+  const xDynCm = frToBeBytes(computeNoteCommitment(deriveStealthOwner(alice.spendPk, xDyn.tweak), deriveAssetId(WSOL_MINT_BYTES), 500n, xDyn.blinding));
+  assert.equal(
+    tryDecryptAndVerifyX25519StaticMemo(aliceFvk, xDynStamped, xDynCm),
+    null,
+    'tryDecryptAndVerifyX25519StaticMemo MUST reject dynamic XOR memos',
+  );
+
+  // 3d-iii. decayedVaultGuardUsed & lagging-slot monotonicity in evaluateVaultGuardOutflow
+  const lagGuard = {
+    enabled: true,
+    maxOutflow: 1_000n,
+    windowSlots: 100n,
+    usedOutflow: 0n,
+    lastSlot: 500n,
+    maxSingleTx: 0n,
+  };
+  assert.deepEqual(evaluateVaultGuardOutflow(lagGuard, 10n, 490n), { usedOutflow: 10n, lastSlot: 500n });
+  assert.equal(
+    decayedVaultGuardUsed({ ...lagGuard, usedOutflow: 800n }, 525n),
+    550n,
+  );
+  assert.equal(
+    decayedVaultGuardUsed({ ...lagGuard, usedOutflow: 800n, windowSlots: 3_024_001n }, 600n),
+    800n,
+  );
+
+  // 3e. Mode 3 prepareHoldingsProof & buildThresholdBalanceWitnesses fail fast on invalid/mismatched spendSk/nk before RPC
+  const bobKeys = deriveKeysFromSeed(new Uint8Array(32).fill(0x54));
+  let m3RpcCalled = false;
+  await assert.rejects(
+    () =>
+      prepareHoldingsProof({
+        keys: { ...alice, spendSk: BN254_FR_MODULUS },
+        store: new CompactWalletStore(0, 0n),
+        mint: WSOL_MINT,
+        minThreshold: 1n,
+        verifierDomain: 'example.com',
+        challenge: new Uint8Array(32).fill(1),
+        fetchBatch: async () => {
+          m3RpcCalled = true;
+          return [];
+        },
+      }),
+    (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_FORMAT',
+  );
+  assert.equal(m3RpcCalled, false, 'invalid spendSk MUST fail BEFORE issuing RPC');
+  assert.throws(
+    () =>
+      buildThresholdBalanceWitnesses({
+        keys: { ...alice, nkBytes: new Uint8Array(32) },
+        mint: WSOL_MINT,
+        minThreshold: 1n,
+        verifierDomain: 'example.com',
+        challenge: new Uint8Array(32).fill(1),
+        rootRingKind: 0,
+        rootRingIdx: 0,
+        rootSlot: 1n,
+        superRootBe: new Uint8Array(32),
+        subInputs: [],
+      }),
+    (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_FORMAT',
+  );
+  assert.throws(
+    () =>
+      buildThresholdBalanceWitnesses({
+        keys: { ...alice, nkBytes: bobKeys.nkBytes },
+        mint: WSOL_MINT,
+        minThreshold: 1n,
+        verifierDomain: 'example.com',
+        challenge: new Uint8Array(32).fill(1),
+        rootRingKind: 0,
+        rootRingIdx: 0,
+        rootSlot: 1n,
+        superRootBe: new Uint8Array(32),
+        subInputs: [],
+      }),
+    (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_FORMAT',
+  );
+
+  // 3f. Round-3 Audit regressions:
+  //   - keys.nk bigint mismatch/zero rejected by validateBalanceProofKeys
+  //   - fvkRealNullifier rejects all-zero fvk.nk
+  //   - ingestLanePages validates fvk unconditionally even when memoPages is empty
+  //   - buildSetPausedInstruction / buildUpdatePoolInstruction reject non-boolean flags
+  assert.throws(
+    () =>
+      buildThresholdBalanceWitnesses({
+        keys: { spendSk: alice.spendSk, nk: bobKeys.nk },
+        mint: WSOL_MINT,
+        minThreshold: 1n,
+        verifierDomain: 'example.com',
+        challenge: new Uint8Array(32).fill(1),
+        rootRingKind: 0,
+        rootRingIdx: 0,
+        rootSlot: 1n,
+        superRootBe: new Uint8Array(32),
+        subInputs: [],
+      }),
+    (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_FORMAT',
+  );
+  assert.throws(
+    () =>
+      buildThresholdBalanceWitnesses({
+        keys: { spendSk: alice.spendSk, nk: 0n },
+        mint: WSOL_MINT,
+        minThreshold: 1n,
+        verifierDomain: 'example.com',
+        challenge: new Uint8Array(32).fill(1),
+        rootRingKind: 0,
+        rootRingIdx: 0,
+        rootSlot: 1n,
+        superRootBe: new Uint8Array(32),
+        subInputs: [],
+      }),
+    (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_FORMAT',
+  );
+  assert.throws(
+    () =>
+      buildThresholdBalanceWitnesses({
+        keys: { spendSk: alice.spendSk, spendPk: bobKeys.spendPk },
+        mint: WSOL_MINT,
+        minThreshold: 1n,
+        verifierDomain: 'example.com',
+        challenge: new Uint8Array(32).fill(1),
+        rootRingKind: 0,
+        rootRingIdx: 0,
+        rootSlot: 1n,
+        superRootBe: new Uint8Array(32),
+        subInputs: [],
+      }),
+    (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_FORMAT',
+  );
+  assert.throws(
+    () =>
+      buildThresholdBalanceWitnesses({
+        keys: { spendSk: alice.spendSk, spendPkBytes: bobKeys.spendPkBytes },
+        mint: WSOL_MINT,
+        minThreshold: 1n,
+        verifierDomain: 'example.com',
+        challenge: new Uint8Array(32).fill(1),
+        rootRingKind: 0,
+        rootRingIdx: 0,
+        rootSlot: 1n,
+        superRootBe: new Uint8Array(32),
+        subInputs: [],
+      }),
+    (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_FORMAT',
+  );
+  const r3ZeroNkFvk = { ...aliceFvk, nk: new Uint8Array(32) };
+  assert.throws(
+    () => fvkRealNullifier(r3ZeroNkFvk, 1n, 0n),
+    RangeError,
+    'fvkRealNullifier MUST reject all-zero fvk.nk',
+  );
+  const emptyMemoStore = new CompactWalletStore(0, 0n);
+  assert.throws(
+    () => emptyMemoStore.ingestLanePages({ fvk: r3ZeroNkFvk, laneId: 0, subtreePages: [], memoPages: [], nfPages: [] }),
+    RangeError,
+    'ingestLanePages MUST fail closed on all-zero fvk.nk even when memoPages is empty',
+  );
+  assert.throws(
+    () => buildSetPausedInstruction({ signer: WSOL_MINT, poolId: 0, pauseLevel: 1, useGuardianPda: 'yes' }),
+    RangeError,
+    'buildSetPausedInstruction MUST reject non-boolean useGuardianPda',
+  );
+  assert.throws(
+    () =>
+      buildUpdatePoolInstruction({
+        signer: WSOL_MINT,
+        poolId: 0,
+        action: {
+          kind: 'setVaultGuard',
+          mint: WSOL_MINT,
+          maxOutflow: 1000n,
+          windowSlots: 100n,
+          maxSingleTx: 500n,
+          enabled: 'true',
+          resetUsed: false,
+        },
+      }),
+    RangeError,
+    'buildUpdatePoolInstruction setVaultGuard MUST reject non-boolean enabled',
+  );
+  assert.throws(
+    () =>
+      buildUpdatePoolInstruction({
+        signer: WSOL_MINT,
+        poolId: 0,
+        action: {
+          kind: 'setVaultGuard',
+          mint: WSOL_MINT,
+          maxOutflow: 1000n,
+          windowSlots: 100n,
+          maxSingleTx: 500n,
+          enabled: true,
+          resetUsed: 1,
+        },
+      }),
+    RangeError,
+    'buildUpdatePoolInstruction setVaultGuard MUST reject non-boolean resetUsed',
+  );
+  // Round-6: Custom(1) / 0x1 must attribute strictly (SystemProgram -> InsufficientSol, non-Token -> null, Tokenkeg/Tokenz -> InsufficientFunds)
+  const sysLamportsDecoded = decodeAudrenProgramError(
+    { InstructionError: [2, { Custom: 1 }] },
+    {
+      logs: [
+        'Program 11111111111111111111111111111111 invoke [1]',
+        'Transfer: insufficient lamports 100000, need 10000000',
+        'Program 11111111111111111111111111111111 failed: custom program error: 0x1',
+      ],
+      requireProgramAttribution: true,
+    },
+  );
+  assert.equal(sysLamportsDecoded?.name, 'InsufficientSol', 'SystemProgram 0x1 insufficient lamports must decode as InsufficientSol');
+  const lighthouseCustom1 = decodeAudrenProgramError(
+    { InstructionError: [1, { Custom: 1 }] },
+    {
+      logs: [
+        'Program TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA invoke [1]',
+        'Program TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA success',
+        'Program L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95 invoke [1]',
+        'Program L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95 failed: custom program error: 0x1',
+      ],
+      requireProgramAttribution: true,
+    },
+  );
+  assert.equal(lighthouseCustom1, null, 'non-Token Custom(1) alongside Tokenkeg logs must not misattribute to SPL InsufficientFunds');
+  const splTokenCustom1 = decodeAudrenProgramError(
+    { InstructionError: [1, { Custom: 1 }] },
+    {
+      logs: [
+        'Program TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA invoke [1]',
+        'Program log: Error: insufficient funds',
+        'Program TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA failed: custom program error: 0x1',
+      ],
+      requireProgramAttribution: true,
+    },
+  );
+  assert.equal(splTokenCustom1?.name, 'InsufficientFunds', 'genuine SPL Token Custom(1) must still decode as InsufficientFunds');
 });

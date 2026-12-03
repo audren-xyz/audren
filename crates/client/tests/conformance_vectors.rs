@@ -27,20 +27,28 @@ use audren_client::{
         poseidon::{fr_to_be_bytes, poseidon2, poseidon4, poseidon5},
     },
     audren_core::{
-        instruction::{ASSET_MODE_PRIVATE, ASSET_MODE_PUBLIC, TAG_INIT_ROOT_HISTORY, VK_ID_DEFAULT},
+        instruction::{
+            ASSET_MODE_PRIVATE, ASSET_MODE_PUBLIC, PAUSE_HARD_FREEZE, PAUSE_OPEN, PAUSE_SOFT,
+            TAG_INIT_ROOT_HISTORY, TAG_TRIP_SOUNDNESS_CANARY, VK_ID_DEFAULT,
+        },
         layout::{
-            GlobalRootHistory, PoolState, DYN_MEMO_HEAD_LEN, DYN_MEMO_MAGIC, MEMO_CT_LEN,
+            GlobalRootHistory, PoolGuardian, PoolState, VaultGuard, DYN_MEMO_HEAD_LEN,
+            DYN_MEMO_MAGIC, GD_OFF_AUTHORITY_EPOCH, GD_OFF_BUMP, GD_OFF_GUARDIAN, GD_OFF_MAGIC,
+            GD_OFF_POOL_ID, GD_OFF_VERSION, GUARDIAN_LEN, GUARDIAN_MAGIC, MEMO_CT_LEN,
             MEMO_ENTRY_WIRE_LEN, MEMO_VERSION_V1, PL_OFF_ACTIVE_LANES, PL_OFF_AUTHORITY,
-            PL_OFF_BUMP, PL_OFF_MAGIC, PL_OFF_NF_RENT_FEE, PL_OFF_NOTE_RENT_FEE, PL_OFF_PAUSED,
-            PL_OFF_PENDING_AUTHORITY, PL_OFF_POOL_ID, PL_OFF_RESERVED_24,
-            PL_OFF_ROOT_EPOCH_INTERVAL, PL_OFF_VAULT_AUTH_BUMP, PL_OFF_VERSION, POOL_MAGIC,
-            POOL_STATE_LEN, ROOTS_MAGIC, ROOT_HISTORY_LEN, RT_OFF_BUMP, RT_OFF_EPOCH_COUNT,
-            RT_OFF_EPOCH_CURSOR, RT_OFF_EPOCH_INTERVAL, RT_OFF_EPOCH_RING, RT_OFF_GROUP_ROOTS,
-            RT_OFF_LATEST_LANE_COUNTS, RT_OFF_LATEST_LANE_ROOTS, RT_OFF_LATEST_SLOT,
-            RT_OFF_LATEST_SUPER_ROOT, RT_OFF_MAGIC, RT_OFF_POOL_ID, RT_OFF_SAME_SLOT_BUMPED,
-            RT_OFF_SLOT_COUNT, RT_OFF_SLOT_CURSOR, RT_OFF_SLOT_RING, RT_OFF_STABLE_EPOCH_ID,
-            RT_OFF_STABLE_LANE_COUNTS, RT_OFF_STABLE_LANE_ROOTS, RT_OFF_STABLE_SLOT,
-            RT_OFF_STABLE_SUPER_ROOT, RT_OFF_VERSION,
+            PL_OFF_AUTHORITY_EPOCH, PL_OFF_BUMP, PL_OFF_MAGIC, PL_OFF_NF_RENT_FEE,
+            PL_OFF_NOTE_RENT_FEE, PL_OFF_PAUSED, PL_OFF_PENDING_AUTHORITY, PL_OFF_POOL_ID,
+            PL_OFF_RESERVED_24, PL_OFF_ROOT_EPOCH_INTERVAL, PL_OFF_VAULT_AUTH_BUMP, PL_OFF_VERSION,
+            POOL_MAGIC, POOL_STATE_LEN, ROOTS_MAGIC, ROOT_HISTORY_LEN, RT_OFF_BUMP,
+            RT_OFF_EPOCH_COUNT, RT_OFF_EPOCH_CURSOR, RT_OFF_EPOCH_INTERVAL, RT_OFF_EPOCH_RING,
+            RT_OFF_GROUP_ROOTS, RT_OFF_LATEST_LANE_COUNTS, RT_OFF_LATEST_LANE_ROOTS,
+            RT_OFF_LATEST_SLOT, RT_OFF_LATEST_SUPER_ROOT, RT_OFF_MAGIC, RT_OFF_POOL_ID,
+            RT_OFF_SAME_SLOT_BUMPED, RT_OFF_SLOT_COUNT, RT_OFF_SLOT_CURSOR, RT_OFF_SLOT_RING,
+            RT_OFF_STABLE_EPOCH_ID, RT_OFF_STABLE_LANE_COUNTS, RT_OFF_STABLE_LANE_ROOTS,
+            RT_OFF_STABLE_SLOT, RT_OFF_STABLE_SUPER_ROOT, RT_OFF_VERSION, VAULT_GUARD_LEN,
+            VAULT_GUARD_MAGIC, VG_OFF_BUMP, VG_OFF_ENABLED, VG_OFF_LAST_SLOT, VG_OFF_MAGIC,
+            VG_OFF_MAX_OUTFLOW, VG_OFF_MAX_SINGLE_TX, VG_OFF_MINT, VG_OFF_POOL_ID,
+            VG_OFF_USED_OUTFLOW, VG_OFF_VERSION, VG_OFF_WINDOW_SLOTS,
         },
         AudrenError, AUDREN_PROGRAM_ID, DEFAULT_ROOT_EPOCH_INTERVAL, EPOCH_RING_LEN, NUM_LANES,
         PROTOCOL_VERSION, ROOT_RING_EPOCH, SLOT_RING_LEN, WSOL_MINT,
@@ -51,16 +59,21 @@ use audren_client::{
         verify_threshold_balance_proof_on_chain, BalanceProofVerifyExpectation,
         ThresholdBalanceProof, ThresholdSubProofWitnessInput,
     },
-    instructions::{compute_exec_ctx_hash, compute_transact_ctx_hash, AudrenAccountMeta},
+    instructions::{
+        compute_exec_ctx_hash, compute_soundness_canary_public_input, compute_transact_ctx_hash,
+        AudrenAccountMeta,
+    },
     keys::{
-        check_memo_view_tag, encrypt_note_memo, encrypt_note_memo_with_payment_id,
-        prepare_dynamic_swap_memo, try_decrypt_and_verify_memo_entry, AudrenAddress, AudrenKeys,
-        SelectiveDisclosureProof,
+        check_memo_view_tag, derive_decoy_key, derive_self_memo_key, encrypt_note_memo,
+        encrypt_note_memo_with_payment_id, encrypt_self_note_memo_with_payment_id,
+        prepare_dynamic_note_memo, prepare_dynamic_self_note_memo,
+        try_decrypt_and_verify_memo_entry, AudrenAddress, AudrenKeys, SelectiveDisclosureProof,
     },
     pda::{
-        derive_escrow_pda, derive_lane_pda, derive_lane_rent_pda, derive_memo_pda,
-        derive_nf_page_pda, derive_nullifier_pda, derive_pool_pda, derive_roots_pda,
-        derive_subroot_pda, derive_subtree_pda, derive_unwrap_pda, derive_vault_auth_pda,
+        derive_escrow_pda, derive_guardian_pda, derive_lane_pda, derive_lane_rent_pda,
+        derive_memo_pda, derive_nf_page_pda, derive_nullifier_pda, derive_pool_pda,
+        derive_roots_pda, derive_subroot_pda, derive_subtree_pda, derive_unwrap_pda,
+        derive_vault_auth_pda, derive_vault_guard_pda,
     },
     prover::AudrenProver,
     store::OwnedNote,
@@ -122,6 +135,8 @@ struct PdaVectors {
     nullifier: PdaEntry,
     escrow: PdaEntry,
     unwrap: PdaEntry,
+    guardian: PdaEntry,
+    vault_guard_wsol: PdaEntry,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
@@ -199,8 +214,60 @@ struct PoolStateVector {
     root_epoch_interval: u64,
     note_rent_fee: u64,
     nf_rent_fee: u64,
-    paused: bool,
+    paused: u8,
     pending_authority_b58: String,
+    authority_epoch: u32,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+struct SelfMemoVector {
+    self_memo_key_hex: String,
+    decoy_key_hex: String,
+    ephemeral_seed_hex: String,
+    amount: u64,
+    mint_hex: String,
+    payment_id_hex: String,
+    tweak_hex: String,
+    blinding_hex: String,
+    stealth_owner_hex: String,
+    commitment_hex: String,
+    memo_106_hex: String,
+    dyn_ephemeral_seed_hex: String,
+    dyn_tweak_hex: String,
+    dyn_blinding_hex: String,
+    dyn_head_34_hex: String,
+    dyn_mask_72_hex: String,
+    dyn_amount: u64,
+    dyn_mint_hex: String,
+    dyn_commitment_hex: String,
+    dyn_stamped_memo_106_hex: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+struct BlastRadiusVector {
+    pause_open: u8,
+    pause_soft: u8,
+    pause_hard_freeze: u8,
+    tag_trip_soundness_canary: u8,
+    err_outflow_cap_exceeded: u32,
+    soundness_canary_public_input_hex: String,
+    guardian_raw_hex: String,
+    guardian_b58: String,
+    guardian_bump: u8,
+    guardian_authority_epoch: u32,
+    vault_guard_raw_hex: String,
+    vault_guard_bump: u8,
+    vault_guard_enabled: bool,
+    vault_guard_max_outflow: u64,
+    vault_guard_window_slots: u64,
+    vault_guard_used_outflow: u64,
+    vault_guard_last_slot: u64,
+    vault_guard_max_single_tx: u64,
+    vault_guard_eval_slot: u64,
+    vault_guard_eval_amount: u64,
+    vault_guard_expected_decayed_used: u64,
+    vault_guard_expected_new_used: u64,
+    vault_guard_expected_new_slot: u64,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
@@ -254,12 +321,14 @@ struct ConformanceVectors {
     asset_ids: AssetIdVectors,
     pdas: PdaVectors,
     memo: MemoVector,
+    self_memo: SelfMemoVector,
     low_order_x25519: LowOrderX25519Vectors,
     selective_disclosure: SelectiveDisclosureProof,
     balance_proof: BalanceProofVector,
     ctx_hashes: CtxHashVectors,
     groth16: Groth16Vector,
     pool_state: PoolStateVector,
+    blast_radius: BlastRadiusVector,
     root_history: RootHistoryVector,
 }
 
@@ -334,16 +403,16 @@ fn build_canonical_vectors() -> ConformanceVectors {
     let zero_epk = [0u8; 32];
     for low_epk in [&zero_epk, &ORDER_8_EPK] {
         assert!(encrypt_note_memo(low_epk, eph_secret, amount, &WSOL_MINT).is_err());
-        assert!(prepare_dynamic_swap_memo(low_epk, eph_secret).is_err());
+        assert!(prepare_dynamic_note_memo(low_epk, eph_secret).is_err());
         assert!(!check_memo_view_tag(&fvk, [0, 0], low_epk));
         assert!(try_decrypt_and_verify_memo_entry(&fvk, [0, 0], low_epk, &ct, &cm_be).is_none());
     }
 
-    // Domain-separated 72 B dynamic swap memo (`AUD1DYN1 || actual_out || mint || [0; 24]`)
+    // Domain-separated 72 B dynamic note memo (`AUD1DYN1 || actual_out || mint || [0; 24]`)
     let dyn_eph_secret = [0x44u8; 32];
     let dyn_amount = 425_000_000u64;
     let (dyn_tw, dyn_bl, dyn_head, dyn_mask) =
-        prepare_dynamic_swap_memo(&bob.view_pk, dyn_eph_secret).expect("valid bob view_pk");
+        prepare_dynamic_note_memo(&bob.view_pk, dyn_eph_secret).expect("valid bob view_pk");
     let dyn_stealth = derive_stealth_owner(bob.spend_pk, dyn_tw);
     let dyn_cm = compute_note_commitment(dyn_stealth, wsol_asset, dyn_amount, dyn_bl);
     let dyn_cm_be = fr_to_be_bytes(&dyn_cm);
@@ -366,6 +435,67 @@ fn build_canonical_vectors() -> ConformanceVectors {
     assert_eq!(ddec.amount, dyn_amount);
     assert_eq!(ddec.mint, WSOL_MINT);
 
+    // Track 2: Symmetric PQ-safe self-memos & nk-rooted HRW decoy key (Alice -> Alice)
+    let self_memo_key = derive_self_memo_key(&fvk.nk).expect("valid alice nk");
+    let decoy_key = derive_decoy_key(&fvk.nk).expect("valid alice nk");
+    let self_eph_seed = [0x61u8; 32];
+    let self_amount = 2_250_000u64;
+    let self_payment_id: [u8; 14] = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0, 0, 0, 0, 0, 0, 0];
+    let (self_tw, self_bl, self_memo_106) = encrypt_self_note_memo_with_payment_id(
+        &fvk.nk,
+        self_eph_seed,
+        self_amount,
+        &WSOL_MINT,
+        self_payment_id,
+    )
+    .expect("valid self memo");
+    let self_stealth = derive_stealth_owner(alice.spend_pk, self_tw);
+    let self_cm_be = fr_to_be_bytes(&compute_note_commitment(
+        self_stealth,
+        wsol_asset,
+        self_amount,
+        self_bl,
+    ));
+    let svt = [self_memo_106[0], self_memo_106[1]];
+    let sepk: [u8; 32] = self_memo_106[2..34].try_into().unwrap();
+    let sct: [u8; MEMO_CT_LEN] = self_memo_106[34..MEMO_ENTRY_WIRE_LEN].try_into().unwrap();
+    assert!(check_memo_view_tag(&fvk, svt, &sepk));
+    let sdec = try_decrypt_and_verify_memo_entry(&fvk, svt, &sepk, &sct, &self_cm_be)
+        .expect("Alice FVK symmetric self-memo decrypt + commitment verify");
+    assert_eq!(sdec.amount, self_amount);
+    assert_eq!(sdec.mint, WSOL_MINT);
+    assert_eq!(sdec.payment_id, self_payment_id);
+    assert!(!sdec.is_dynamic);
+
+    let self_dyn_eph_seed = [0x62u8; 32];
+    let self_dyn_amount = 510_000_000u64;
+    let (self_dyn_tw, self_dyn_bl, self_dyn_head, self_dyn_mask) =
+        prepare_dynamic_self_note_memo(&fvk.nk, self_dyn_eph_seed).expect("valid self dynamic");
+    let self_dyn_stealth = derive_stealth_owner(alice.spend_pk, self_dyn_tw);
+    let self_dyn_cm_be = fr_to_be_bytes(&compute_note_commitment(
+        self_dyn_stealth,
+        wsol_asset,
+        self_dyn_amount,
+        self_dyn_bl,
+    ));
+    let mut self_dyn_plain = [0u8; MEMO_CT_LEN];
+    self_dyn_plain[0..8].copy_from_slice(&DYN_MEMO_MAGIC);
+    self_dyn_plain[8..16].copy_from_slice(&self_dyn_amount.to_le_bytes());
+    self_dyn_plain[16..48].copy_from_slice(&WSOL_MINT);
+    let mut self_dyn_stamped = [0u8; MEMO_ENTRY_WIRE_LEN];
+    self_dyn_stamped[0..DYN_MEMO_HEAD_LEN].copy_from_slice(&self_dyn_head);
+    for i in 0..MEMO_CT_LEN {
+        self_dyn_stamped[DYN_MEMO_HEAD_LEN + i] = self_dyn_plain[i] ^ self_dyn_mask[i];
+    }
+    let sdvt = [self_dyn_stamped[0], self_dyn_stamped[1]];
+    let sdepk: [u8; 32] = self_dyn_stamped[2..34].try_into().unwrap();
+    let sdct: [u8; MEMO_CT_LEN] = self_dyn_stamped[34..MEMO_ENTRY_WIRE_LEN].try_into().unwrap();
+    let sddec = try_decrypt_and_verify_memo_entry(&fvk, sdvt, &sdepk, &sdct, &self_dyn_cm_be)
+        .expect("Alice FVK dynamic self-memo decrypt + commitment verify");
+    assert!(sddec.is_dynamic);
+    assert_eq!(sddec.amount, self_dyn_amount);
+    assert_eq!(sddec.mint, WSOL_MINT);
+
     // Selective disclosure proof
     let sd = SelectiveDisclosureProof {
         pool_id: 0,
@@ -379,7 +509,7 @@ fn build_canonical_vectors() -> ConformanceVectors {
     };
     assert!(sd.verify_against_leaf(&cm_be));
 
-    // All 12 canonical v1 PDAs
+    // All 14 canonical v1 PDAs
     let nf_sample = fr_to_be_bytes(&compute_real_nullifier(alice.nk, cm, (2u64 << 36) | 5));
     let mk_pda = |(a, b): (Address, u8)| PdaEntry {
         address: a.to_string(),
@@ -403,6 +533,12 @@ fn build_canonical_vectors() -> ConformanceVectors {
         nullifier: mk_pda(derive_nullifier_pda(&program_id, 0, &nf_sample)),
         escrow: mk_pda(derive_escrow_pda(&program_id, 0, 5)),
         unwrap: mk_pda(derive_unwrap_pda(&program_id, 0, &nf_sample)),
+        guardian: mk_pda(derive_guardian_pda(&program_id, 0)),
+        vault_guard_wsol: mk_pda(derive_vault_guard_pda(
+            &program_id,
+            0,
+            &Address::new_from_array(WSOL_MINT),
+        )),
     };
     assert_eq!(pdas.roots.address, "249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7");
     assert_eq!(pdas.roots.bump, 254);
@@ -556,10 +692,60 @@ fn build_canonical_vectors() -> ConformanceVectors {
         .copy_from_slice(&500_000u64.to_le_bytes());
     pool_raw[PL_OFF_PENDING_AUTHORITY..PL_OFF_PENDING_AUTHORITY + 32]
         .copy_from_slice(&sess3.pubkey);
+    let authority_epoch = 3u32;
+    pool_raw[PL_OFF_AUTHORITY_EPOCH..PL_OFF_AUTHORITY_EPOCH + 4]
+        .copy_from_slice(&authority_epoch.to_le_bytes());
     let decoded_pool = PoolState::decode(&pool_raw).unwrap();
     assert_eq!(decoded_pool.active_lanes, 4);
     assert_eq!(decoded_pool.root_epoch_interval, DEFAULT_ROOT_EPOCH_INTERVAL);
     assert_eq!(decoded_pool.pending_authority, sess3.pubkey);
+    assert_eq!(decoded_pool.authority_epoch, authority_epoch);
+
+    // Track 1: PoolGuardian (64 B), VaultGuard (96 B), and Soundness Canary public input
+    let (_, guardian_bump) = derive_guardian_pda(&program_id, 0);
+    let mut guardian_raw = [0u8; GUARDIAN_LEN];
+    guardian_raw[GD_OFF_MAGIC..GD_OFF_MAGIC + 8].copy_from_slice(&GUARDIAN_MAGIC);
+    guardian_raw[GD_OFF_VERSION] = PROTOCOL_VERSION;
+    guardian_raw[GD_OFF_BUMP] = guardian_bump;
+    guardian_raw[GD_OFF_POOL_ID..GD_OFF_POOL_ID + 4].copy_from_slice(&0u32.to_le_bytes());
+    guardian_raw[GD_OFF_GUARDIAN..GD_OFF_GUARDIAN + 32].copy_from_slice(&sess3.pubkey);
+    guardian_raw[GD_OFF_AUTHORITY_EPOCH..GD_OFF_AUTHORITY_EPOCH + 4]
+        .copy_from_slice(&authority_epoch.to_le_bytes());
+    let decoded_guardian = PoolGuardian::decode(&guardian_raw).expect("valid PoolGuardian");
+    assert_eq!(decoded_guardian.guardian, sess3.pubkey);
+    assert_eq!(decoded_guardian.authority_epoch, authority_epoch);
+
+    let (_, vg_bump) = derive_vault_guard_pda(&program_id, 0, &Address::new_from_array(WSOL_MINT));
+    let vg_max_outflow = 10_000_000_000u64;
+    let vg_window_slots = 150u64;
+    let vg_used_outflow = 4_000_000_000u64;
+    let vg_last_slot = 1_000u64;
+    let vg_max_single_tx = 6_000_000_000u64;
+    let mut vg_raw = [0u8; VAULT_GUARD_LEN];
+    vg_raw[VG_OFF_MAGIC..VG_OFF_MAGIC + 8].copy_from_slice(&VAULT_GUARD_MAGIC);
+    vg_raw[VG_OFF_VERSION] = PROTOCOL_VERSION;
+    vg_raw[VG_OFF_BUMP] = vg_bump;
+    vg_raw[VG_OFF_ENABLED] = 1;
+    vg_raw[VG_OFF_POOL_ID..VG_OFF_POOL_ID + 4].copy_from_slice(&0u32.to_le_bytes());
+    vg_raw[VG_OFF_MINT..VG_OFF_MINT + 32].copy_from_slice(&WSOL_MINT);
+    vg_raw[VG_OFF_MAX_OUTFLOW..VG_OFF_MAX_OUTFLOW + 8]
+        .copy_from_slice(&vg_max_outflow.to_le_bytes());
+    vg_raw[VG_OFF_WINDOW_SLOTS..VG_OFF_WINDOW_SLOTS + 8]
+        .copy_from_slice(&vg_window_slots.to_le_bytes());
+    vg_raw[VG_OFF_USED_OUTFLOW..VG_OFF_USED_OUTFLOW + 8]
+        .copy_from_slice(&vg_used_outflow.to_le_bytes());
+    vg_raw[VG_OFF_LAST_SLOT..VG_OFF_LAST_SLOT + 8].copy_from_slice(&vg_last_slot.to_le_bytes());
+    vg_raw[VG_OFF_MAX_SINGLE_TX..VG_OFF_MAX_SINGLE_TX + 8]
+        .copy_from_slice(&vg_max_single_tx.to_le_bytes());
+    let decoded_vg = VaultGuard::decode(&vg_raw).expect("valid VaultGuard");
+    assert_eq!(decoded_vg.max_single_tx, vg_max_single_tx);
+    let vg_eval_slot = 1_017u64;
+    let vg_eval_amount = 5_000_000_000u64;
+    let vg_decayed_used = decoded_vg.decayed_used(vg_eval_slot);
+    let (vg_new_used, vg_new_slot) = decoded_vg
+        .evaluate_outflow(vg_eval_amount, vg_eval_slot)
+        .expect("outflow within rolling window");
+    let canary_pi = compute_soundness_canary_public_input(&program_id, 0, VK_ID_DEFAULT);
 
     let (_, roots_bump) = derive_roots_pda(&program_id, 0);
     let snap_slot = 104u64;
@@ -751,6 +937,28 @@ fn build_canonical_vectors() -> ConformanceVectors {
             dyn_commitment_hex: to_hex(&dyn_cm_be),
             dyn_stamped_memo_106_hex: to_hex(&dyn_stamped),
         },
+        self_memo: SelfMemoVector {
+            self_memo_key_hex: to_hex(&*self_memo_key),
+            decoy_key_hex: to_hex(&*decoy_key),
+            ephemeral_seed_hex: to_hex(&self_eph_seed),
+            amount: self_amount,
+            mint_hex: to_hex(&WSOL_MINT),
+            payment_id_hex: to_hex(&self_payment_id),
+            tweak_hex: to_hex(&fr_to_be_bytes(&self_tw)),
+            blinding_hex: to_hex(&fr_to_be_bytes(&self_bl)),
+            stealth_owner_hex: to_hex(&fr_to_be_bytes(&self_stealth)),
+            commitment_hex: to_hex(&self_cm_be),
+            memo_106_hex: to_hex(&self_memo_106),
+            dyn_ephemeral_seed_hex: to_hex(&self_dyn_eph_seed),
+            dyn_tweak_hex: to_hex(&fr_to_be_bytes(&self_dyn_tw)),
+            dyn_blinding_hex: to_hex(&fr_to_be_bytes(&self_dyn_bl)),
+            dyn_head_34_hex: to_hex(&self_dyn_head),
+            dyn_mask_72_hex: to_hex(&self_dyn_mask),
+            dyn_amount: self_dyn_amount,
+            dyn_mint_hex: to_hex(&WSOL_MINT),
+            dyn_commitment_hex: to_hex(&self_dyn_cm_be),
+            dyn_stamped_memo_106_hex: to_hex(&self_dyn_stamped),
+        },
         low_order_x25519: LowOrderX25519Vectors {
             all_zero_epk_hex: to_hex(&zero_epk),
             order_8_epk_hex: to_hex(&ORDER_8_EPK),
@@ -790,8 +998,34 @@ fn build_canonical_vectors() -> ConformanceVectors {
             root_epoch_interval: DEFAULT_ROOT_EPOCH_INTERVAL,
             note_rent_fee: 1_500_000,
             nf_rent_fee: 500_000,
-            paused: false,
+            paused: PAUSE_OPEN,
             pending_authority_b58: Address::new_from_array(sess3.pubkey).to_string(),
+            authority_epoch,
+        },
+        blast_radius: BlastRadiusVector {
+            pause_open: PAUSE_OPEN,
+            pause_soft: PAUSE_SOFT,
+            pause_hard_freeze: PAUSE_HARD_FREEZE,
+            tag_trip_soundness_canary: TAG_TRIP_SOUNDNESS_CANARY,
+            err_outflow_cap_exceeded: AudrenError::OutflowCapExceeded as u32,
+            soundness_canary_public_input_hex: to_hex(&canary_pi),
+            guardian_raw_hex: to_hex(&guardian_raw),
+            guardian_b58: Address::new_from_array(sess3.pubkey).to_string(),
+            guardian_bump,
+            guardian_authority_epoch: authority_epoch,
+            vault_guard_raw_hex: to_hex(&vg_raw),
+            vault_guard_bump: vg_bump,
+            vault_guard_enabled: true,
+            vault_guard_max_outflow: vg_max_outflow,
+            vault_guard_window_slots: vg_window_slots,
+            vault_guard_used_outflow: vg_used_outflow,
+            vault_guard_last_slot: vg_last_slot,
+            vault_guard_max_single_tx: vg_max_single_tx,
+            vault_guard_eval_slot: vg_eval_slot,
+            vault_guard_eval_amount: vg_eval_amount,
+            vault_guard_expected_decayed_used: vg_decayed_used,
+            vault_guard_expected_new_used: vg_new_used,
+            vault_guard_expected_new_slot: vg_new_slot,
         },
         root_history: RootHistoryVector {
             raw_hex: to_hex(&rh_raw),

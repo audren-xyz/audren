@@ -9,7 +9,7 @@ export const AUDREN_CODAMA_IDL = {
     "kind": "programNode",
     "name": "audren",
     "publicKey": "AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3",
-    "version": "1.5.1",
+    "version": "1.6.0",
     "origin": "shank",
     "docs": [
       "Audren \u2014 Global Multi-Asset Shielded Pool (BN254 Groth16, 4-ary Depth-20 MASP) and Protocol-Agnostic DeFi Execution Program on Solana."
@@ -176,10 +176,19 @@ export const AUDREN_CODAMA_IDL = {
             },
             {
               "kind": "structFieldTypeNode",
+              "name": "authorityEpoch",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u32",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
               "name": "reserved2",
               "type": {
                 "kind": "fixedSizeTypeNode",
-                "size": 8,
+                "size": 4,
                 "type": {
                   "kind": "bytesTypeNode"
                 }
@@ -1277,6 +1286,271 @@ export const AUDREN_CODAMA_IDL = {
             }
           ]
         }
+      },
+      {
+        "kind": "accountNode",
+        "name": "poolGuardian",
+        "docs": [
+          "Optional pause-escalation-only emergency responder PDA (64 B; can only escalate paused level 0->1, 0->2, 1->2 while authority is non-zero and guardian.authority_epoch == pool.authority_epoch)."
+        ],
+        "size": 64,
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              },
+              "value": {
+                "kind": "bytesValueNode",
+                "encoding": "utf8",
+                "data": "AUD1GD01"
+              }
+            }
+          }
+        ],
+        "data": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "magic",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "version",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "bump",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "pad",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 2,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "poolId",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u32",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "guardian",
+              "type": {
+                "kind": "publicKeyTypeNode"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "authorityEpoch",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u32",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "reserved",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 12,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              }
+            }
+          ]
+        }
+      },
+      {
+        "kind": "accountNode",
+        "name": "vaultGuard",
+        "docs": [
+          "Per-mint rolling gross-outflow token-bucket circuit breaker (96 B; mandatory on Transact public withdrawals and ExecViaEscrow input legs)."
+        ],
+        "size": 96,
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              },
+              "value": {
+                "kind": "bytesValueNode",
+                "encoding": "utf8",
+                "data": "AUD1VG01"
+              }
+            }
+          }
+        ],
+        "data": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "magic",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "version",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "bump",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "enabled",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "pad",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 1,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "poolId",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u32",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "mint",
+              "type": {
+                "kind": "publicKeyTypeNode"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "maxOutflow",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "windowSlots",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "usedOutflow",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "lastSlot",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "maxSingleTx",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "reserved",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              }
+            }
+          ]
+        }
       }
     ],
     "instructions": [
@@ -2084,7 +2358,7 @@ export const AUDREN_CODAMA_IDL = {
         "kind": "instructionNode",
         "name": "transact",
         "docs": [
-          "Unified 2-in -> 3-out BN254 Groth16 private transfer (shielded cm2 fee) or public withdraw from canonical vault_auth ATA (incl. atomic WSOL unwrap & pause-exempt full exit) with GlobalRootHistory verification and inline root update."
+          "Unified 2-in -> 3-out BN254 Groth16 private transfer (shielded cm2 fee) or public withdraw from canonical vault_auth ATA (incl. atomic WSOL unwrap, mandatory per-mint VaultGuard outflow check, soft-pause-exempt full exit, and PAUSE_HARD_FREEZE halt) with GlobalRootHistory verification and inline root update."
         ],
         "discriminators": [
           {
@@ -2422,7 +2696,7 @@ export const AUDREN_CODAMA_IDL = {
         "kind": "instructionNode",
         "name": "execViaEscrow",
         "docs": [
-          "Protocol-neutral atomic SPL / Token-2022 / Native SOL DeFi CPI behind WatchedEscrowBuf firewall supporting swaps, same-mint lending/vaults, zero-output actions, lossless AUD1RFD1 leftover refunds, explicit hook account separation, EXEC_FLAG_FEE_ON_OUTPUT, XOR-masked 72 B dynamic memos, and inline GlobalRootHistory update."
+          "Protocol-neutral atomic SPL / Token-2022 / Native SOL DeFi CPI behind WatchedEscrowBuf firewall with mandatory per-mint VaultGuard outflow check on the input leg (plus atomic refund credit on leftover sweep), supporting swaps, same-mint lending/vaults, zero-output actions, lossless AUD1RFD1 leftover refunds, explicit hook account separation, EXEC_FLAG_FEE_ON_OUTPUT, XOR-masked 72 B dynamic memos, and inline GlobalRootHistory update."
         ],
         "discriminators": [
           {
@@ -2830,7 +3104,7 @@ export const AUDREN_CODAMA_IDL = {
         "kind": "instructionNode",
         "name": "setPaused",
         "docs": [
-          "Authority-only emergency pause toggle (full withdrawals and OpenPage remain permanently open)."
+          "Set pool pause level (0=open, 1=soft pause with full exits open, 2=cryptographic hard freeze halting all spends). Pool authority can set any level; configured PoolGuardian can only escalate (pause_level > current). Disabled once authority is renounced."
         ],
         "discriminators": [
           {
@@ -2853,12 +3127,12 @@ export const AUDREN_CODAMA_IDL = {
         "accounts": [
           {
             "kind": "instructionAccountNode",
-            "name": "authority",
+            "name": "signer",
             "isWritable": false,
             "isSigner": true,
             "isOptional": false,
             "docs": [
-              "Pool authority signer."
+              "Pool authority or configured PoolGuardian signer."
             ]
           },
           {
@@ -2869,6 +3143,16 @@ export const AUDREN_CODAMA_IDL = {
             "isOptional": false,
             "docs": [
               "PoolState PDA."
+            ]
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "poolGuardian",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": true,
+            "docs": [
+              "Optional PoolGuardian PDA (required when signed by guardian rather than authority)."
             ]
           }
         ],
@@ -2898,12 +3182,15 @@ export const AUDREN_CODAMA_IDL = {
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "paused",
+            "name": "pauseLevel",
             "type": {
               "kind": "numberTypeNode",
               "format": "u8",
               "endian": "le"
-            }
+            },
+            "docs": [
+              "0=PAUSE_OPEN, 1=PAUSE_SOFT, 2=PAUSE_HARD_FREEZE."
+            ]
           }
         ]
       },
@@ -2911,7 +3198,7 @@ export const AUDREN_CODAMA_IDL = {
         "kind": "instructionNode",
         "name": "updatePool",
         "docs": [
-          "Update pool governance parameters (note_rent_fee, nf_rent_fee; root_epoch_interval is immutable after InitPool / InitRootHistory) or execute two-step authority transfer / renounce (renounce requires !paused)."
+          "Update pool governance parameters (note_rent_fee, nf_rent_fee), execute two-step authority transfer / renounce (renounce requires paused == 0), configure pause-only PoolGuardian (action=4), or configure per-mint VaultGuard outflow cap (action=5)."
         ],
         "discriminators": [
           {
@@ -2935,11 +3222,11 @@ export const AUDREN_CODAMA_IDL = {
           {
             "kind": "instructionAccountNode",
             "name": "signer",
-            "isWritable": false,
+            "isWritable": true,
             "isSigner": true,
             "isOptional": false,
             "docs": [
-              "Pool authority (or pending_authority for AcceptAuthority)."
+              "Pool authority (or pending_authority for AcceptAuthority; writable signer and rent payer for actions 4..=5)."
             ]
           },
           {
@@ -2949,7 +3236,37 @@ export const AUDREN_CODAMA_IDL = {
             "isSigner": false,
             "isOptional": false,
             "docs": [
-              "PoolState PDA."
+              "PoolState PDA (writable for actions 0..=3; read-only for actions 4..=5)."
+            ]
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "guardianOrGuard",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": true,
+            "docs": [
+              "Optional writable PoolGuardian PDA (action=4 SetGuardian) or VaultGuard PDA (action=5 SetVaultGuard)."
+            ]
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "mintOrSystemProgram",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": true,
+            "docs": [
+              "Optional read-only System Program (unconditionally required for action=4 SetGuardian on both create and update) or SPL/Token-2022 mint (required for action=5 SetVaultGuard)."
+            ]
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "systemProgram",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": true,
+            "docs": [
+              "Optional read-only System Program (unconditionally required for action=5 SetVaultGuard on both create and update)."
             ]
           }
         ],
@@ -2986,7 +3303,7 @@ export const AUDREN_CODAMA_IDL = {
               "endian": "le"
             },
             "docs": [
-              "0=UpdateParams, 1=ProposeAuthority, 2=AcceptAuthority, 3=RenounceAuthority."
+              "0=UpdateParams, 1=ProposeAuthority, 2=AcceptAuthority, 3=RenounceAuthority, 4=SetGuardian, 5=SetVaultGuard."
             ]
           },
           {
@@ -2996,8 +3313,90 @@ export const AUDREN_CODAMA_IDL = {
               "kind": "bytesTypeNode"
             },
             "docs": [
-              "UpdateParams: note_rent_fee(8)|nf_rent_fee(8); ProposeAuthority: pending_authority(32); AcceptAuthority/RenounceAuthority: empty."
+              "UpdateParams: note_rent_fee(8)|nf_rent_fee(8); ProposeAuthority: pending_authority(32); Accept/Renounce: empty; SetGuardian: guardian(32); SetVaultGuard: enabled(1)|max_outflow(8)|window_slots(8)|max_single_tx(8)|reset_used(1) (disabling freezes used_outflow until reset_used=1 is passed)."
             ]
+          }
+        ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "tripSoundnessCanary",
+        "docs": [
+          "Permissionless cryptographic BN254 circuit breaker: anyone presenting a valid Groth16 proof for the unprovable `audren/v1/soundness_canary` public input immediately sets `PoolState.paused = PAUSE_HARD_FREEZE (2)` (works even if authority was renounced)."
+        ],
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "value": {
+                "kind": "numberValueNode",
+                "number": 9
+              }
+            }
+          }
+        ],
+        "accounts": [
+          {
+            "kind": "instructionAccountNode",
+            "name": "poolState",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false,
+            "docs": [
+              "PoolState PDA (writable, zero signer required)."
+            ]
+          }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "tag",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            },
+            "defaultValue": {
+              "kind": "numberValueNode",
+              "number": 9
+            },
+            "defaultValueStrategy": "omitted"
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "poolId",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "vkId",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "proof192",
+            "type": {
+              "kind": "fixedSizeTypeNode",
+              "size": 192,
+              "type": {
+                "kind": "bytesTypeNode"
+              }
+            }
           }
         ]
       }
@@ -3553,6 +3952,79 @@ export const AUDREN_CODAMA_IDL = {
             }
           }
         ]
+      },
+      {
+        "kind": "pdaNode",
+        "name": "poolGuardian",
+        "docs": [
+          "Optional pause-escalation-only emergency guardian PDA (64 B)."
+        ],
+        "seeds": [
+          {
+            "kind": "constantPdaSeedNode",
+            "type": {
+              "kind": "fixedSizeTypeNode",
+              "size": 15,
+              "type": {
+                "kind": "bytesTypeNode"
+              }
+            },
+            "value": {
+              "kind": "bytesValueNode",
+              "encoding": "utf8",
+              "data": "audren_guardian"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "poolId",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          }
+        ]
+      },
+      {
+        "kind": "pdaNode",
+        "name": "vaultGuard",
+        "docs": [
+          "Per-mint rolling gross-outflow token-bucket circuit breaker PDA (96 B)."
+        ],
+        "seeds": [
+          {
+            "kind": "constantPdaSeedNode",
+            "type": {
+              "kind": "fixedSizeTypeNode",
+              "size": 12,
+              "type": {
+                "kind": "bytesTypeNode"
+              }
+            },
+            "value": {
+              "kind": "bytesValueNode",
+              "encoding": "utf8",
+              "data": "audren_guard"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "poolId",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "mint",
+            "type": {
+              "kind": "publicKeyTypeNode"
+            }
+          }
+        ]
       }
     ],
     "errors": [
@@ -3803,18 +4275,18 @@ export const AUDREN_CODAMA_IDL = {
         "kind": "errorNode",
         "name": "poolPaused",
         "code": 6027,
-        "message": "Pool is paused by authority (full exits and OpenPage remain open).",
+        "message": "Pool is paused (PAUSE_SOFT allows full exits & OpenPage) or cryptographically hard-frozen (PAUSE_HARD_FREEZE blocks all spends including full exits).",
         "docs": [
-          "Pool is paused by authority (full exits and OpenPage remain open)."
+          "Pool is paused (PAUSE_SOFT allows full exits & OpenPage) or cryptographically hard-frozen (PAUSE_HARD_FREEZE blocks all spends including full exits)."
         ]
       },
       {
         "kind": "errorNode",
         "name": "unauthorized",
         "code": 6028,
-        "message": "Required authority signer is missing, renounced, or mismatched.",
+        "message": "Required authority or guardian signer is missing, renounced, or mismatched.",
         "docs": [
-          "Required authority signer is missing, renounced, or mismatched."
+          "Required authority or guardian signer is missing, renounced, or mismatched."
         ]
       },
       {
@@ -3852,6 +4324,15 @@ export const AUDREN_CODAMA_IDL = {
         "docs": [
           "Target CPI altered an escrow token account owner, delegate, close_authority, TLV, or size."
         ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "outflowCapExceeded",
+        "code": 6033,
+        "message": "Public withdrawal or ExecViaEscrow input outflow exceeded the mint's active VaultGuard rolling token-bucket cap or per-transaction cap.",
+        "docs": [
+          "Public withdrawal or ExecViaEscrow input outflow exceeded the mint's active VaultGuard rolling token-bucket cap or per-transaction cap."
+        ]
       }
     ]
   },
@@ -3862,7 +4343,7 @@ export const AUDREN_ANCHOR_IDL = {
   "address": "AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3",
   "metadata": {
     "name": "audren",
-    "version": "1.5.1",
+    "version": "1.6.0",
     "spec": "0.1.0",
     "description": "Audren \u2014 Global Multi-Asset Shielded Pool (BN254 Groth16) and Protocol-Agnostic DeFi Execution Program on Solana (Pinocchio + sBPFv3).",
     "repository": "https://github.com/audren-xyz/audren"
@@ -4228,7 +4709,7 @@ export const AUDREN_ANCHOR_IDL = {
     {
       "name": "transact",
       "docs": [
-        "Unified 2-in -> 3-out BN254 Groth16 private transfer (shielded cm2 fee) or public withdraw from canonical vault_auth ATA (incl. atomic WSOL unwrap & pause-exempt full exit) with GlobalRootHistory verification and inline root update.",
+        "Unified 2-in -> 3-out BN254 Groth16 private transfer (shielded cm2 fee) or public withdraw from canonical vault_auth ATA (incl. atomic WSOL unwrap, mandatory per-mint VaultGuard outflow check, soft-pause-exempt full exit, and PAUSE_HARD_FREEZE halt) with GlobalRootHistory verification and inline root update.",
         "Wire note (Pinocchio raw framing): trailing `bytes` argument is raw unprefixed bytes on-chain (NOT Borsh u32-length-prefixed); use @audren-xyz/sdk or audren-client builders to serialize instruction data."
       ],
       "discriminator": [
@@ -4400,7 +4881,7 @@ export const AUDREN_ANCHOR_IDL = {
     {
       "name": "exec_via_escrow",
       "docs": [
-        "Protocol-neutral atomic SPL / Token-2022 / Native SOL DeFi CPI behind WatchedEscrowBuf firewall supporting swaps, same-mint lending/vaults, zero-output actions, lossless AUD1RFD1 leftover refunds, explicit hook account separation, EXEC_FLAG_FEE_ON_OUTPUT, XOR-masked 72 B dynamic memos, and inline GlobalRootHistory update.",
+        "Protocol-neutral atomic SPL / Token-2022 / Native SOL DeFi CPI behind WatchedEscrowBuf firewall with mandatory per-mint VaultGuard outflow check on the input leg (plus atomic refund credit on leftover sweep), supporting swaps, same-mint lending/vaults, zero-output actions, lossless AUD1RFD1 leftover refunds, explicit hook account separation, EXEC_FLAG_FEE_ON_OUTPUT, XOR-masked 72 B dynamic memos, and inline GlobalRootHistory update.",
         "Wire note (Pinocchio raw framing): trailing `bytes` argument is raw unprefixed bytes on-chain (NOT Borsh u32-length-prefixed); use @audren-xyz/sdk or audren-client builders to serialize instruction data."
       ],
       "discriminator": [
@@ -4622,42 +5103,10 @@ export const AUDREN_ANCHOR_IDL = {
     {
       "name": "set_paused",
       "docs": [
-        "Authority-only emergency pause toggle (full withdrawals and OpenPage remain permanently open)."
+        "Set pool pause level (0=open, 1=soft pause with full exits open, 2=cryptographic hard freeze halting all spends). Pool authority can set any level; configured PoolGuardian can only escalate (pause_level > current). Disabled once authority is renounced."
       ],
       "discriminator": [
         7
-      ],
-      "accounts": [
-        {
-          "name": "authority",
-          "writable": false,
-          "signer": true
-        },
-        {
-          "name": "pool_state",
-          "writable": true,
-          "signer": false
-        }
-      ],
-      "args": [
-        {
-          "name": "pool_id",
-          "type": "u32"
-        },
-        {
-          "name": "paused",
-          "type": "u8"
-        }
-      ]
-    },
-    {
-      "name": "update_pool",
-      "docs": [
-        "Update pool governance parameters (note_rent_fee, nf_rent_fee; root_epoch_interval is immutable after InitPool / InitRootHistory) or execute two-step authority transfer / renounce (renounce requires !paused).",
-        "Wire note (Pinocchio raw framing): trailing `bytes` argument is raw unprefixed bytes on-chain (NOT Borsh u32-length-prefixed); use @audren-xyz/sdk or audren-client builders to serialize instruction data."
-      ],
-      "discriminator": [
-        8
       ],
       "accounts": [
         {
@@ -4669,6 +5118,62 @@ export const AUDREN_ANCHOR_IDL = {
           "name": "pool_state",
           "writable": true,
           "signer": false
+        },
+        {
+          "name": "pool_guardian",
+          "writable": false,
+          "signer": false,
+          "optional": true
+        }
+      ],
+      "args": [
+        {
+          "name": "pool_id",
+          "type": "u32"
+        },
+        {
+          "name": "pause_level",
+          "type": "u8"
+        }
+      ]
+    },
+    {
+      "name": "update_pool",
+      "docs": [
+        "Update pool governance parameters (note_rent_fee, nf_rent_fee), execute two-step authority transfer / renounce (renounce requires paused == 0), configure pause-only PoolGuardian (action=4), or configure per-mint VaultGuard outflow cap (action=5).",
+        "Wire note (Pinocchio raw framing): trailing `bytes` argument is raw unprefixed bytes on-chain (NOT Borsh u32-length-prefixed); use @audren-xyz/sdk or audren-client builders to serialize instruction data."
+      ],
+      "discriminator": [
+        8
+      ],
+      "accounts": [
+        {
+          "name": "signer",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "pool_state",
+          "writable": true,
+          "signer": false
+        },
+        {
+          "name": "guardian_or_guard",
+          "writable": true,
+          "signer": false,
+          "optional": true
+        },
+        {
+          "name": "mint_or_system_program",
+          "writable": false,
+          "signer": false,
+          "optional": true
+        },
+        {
+          "name": "system_program",
+          "writable": false,
+          "signer": false,
+          "optional": true
         }
       ],
       "args": [
@@ -4683,6 +5188,41 @@ export const AUDREN_ANCHOR_IDL = {
         {
           "name": "payload",
           "type": "bytes"
+        }
+      ]
+    },
+    {
+      "name": "trip_soundness_canary",
+      "docs": [
+        "Permissionless cryptographic BN254 circuit breaker: anyone presenting a valid Groth16 proof for the unprovable `audren/v1/soundness_canary` public input immediately sets `PoolState.paused = PAUSE_HARD_FREEZE (2)` (works even if authority was renounced)."
+      ],
+      "discriminator": [
+        9
+      ],
+      "accounts": [
+        {
+          "name": "pool_state",
+          "writable": true,
+          "signer": false
+        }
+      ],
+      "args": [
+        {
+          "name": "pool_id",
+          "type": "u32"
+        },
+        {
+          "name": "vk_id",
+          "type": "u8"
+        },
+        {
+          "name": "proof192",
+          "type": {
+            "array": [
+              "u8",
+              192
+            ]
+          }
         }
       ]
     }
@@ -4791,6 +5331,32 @@ export const AUDREN_ANCHOR_IDL = {
         48,
         49
       ]
+    },
+    {
+      "name": "PoolGuardian",
+      "discriminator": [
+        65,
+        85,
+        68,
+        49,
+        71,
+        68,
+        48,
+        49
+      ]
+    },
+    {
+      "name": "VaultGuard",
+      "discriminator": [
+        65,
+        85,
+        68,
+        49,
+        86,
+        71,
+        48,
+        49
+      ]
     }
   ],
   "types": [
@@ -4889,11 +5455,15 @@ export const AUDREN_ANCHOR_IDL = {
             "type": "pubkey"
           },
           {
+            "name": "authority_epoch",
+            "type": "u32"
+          },
+          {
             "name": "reserved2",
             "type": {
               "array": [
                 "u8",
-                8
+                4
               ]
             }
           }
@@ -5438,6 +6008,124 @@ export const AUDREN_ANCHOR_IDL = {
           }
         ]
       }
+    },
+    {
+      "name": "PoolGuardian",
+      "docs": [
+        "Optional pause-escalation-only emergency responder PDA (64 B; can only escalate paused level 0->1, 0->2, 1->2 while authority is non-zero and guardian.authority_epoch == pool.authority_epoch)."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "version",
+            "type": "u8"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          },
+          {
+            "name": "pad",
+            "type": {
+              "array": [
+                "u8",
+                2
+              ]
+            }
+          },
+          {
+            "name": "pool_id",
+            "type": "u32"
+          },
+          {
+            "name": "guardian",
+            "type": "pubkey"
+          },
+          {
+            "name": "authority_epoch",
+            "type": "u32"
+          },
+          {
+            "name": "reserved",
+            "type": {
+              "array": [
+                "u8",
+                12
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "VaultGuard",
+      "docs": [
+        "Per-mint rolling gross-outflow token-bucket circuit breaker (96 B; mandatory on Transact public withdrawals and ExecViaEscrow input legs)."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "version",
+            "type": "u8"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          },
+          {
+            "name": "enabled",
+            "type": "u8"
+          },
+          {
+            "name": "pad",
+            "type": {
+              "array": [
+                "u8",
+                1
+              ]
+            }
+          },
+          {
+            "name": "pool_id",
+            "type": "u32"
+          },
+          {
+            "name": "mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "max_outflow",
+            "type": "u64"
+          },
+          {
+            "name": "window_slots",
+            "type": "u64"
+          },
+          {
+            "name": "used_outflow",
+            "type": "u64"
+          },
+          {
+            "name": "last_slot",
+            "type": "u64"
+          },
+          {
+            "name": "max_single_tx",
+            "type": "u64"
+          },
+          {
+            "name": "reserved",
+            "type": {
+              "array": [
+                "u8",
+                8
+              ]
+            }
+          }
+        ]
+      }
     }
   ],
   "errors": [
@@ -5579,12 +6267,12 @@ export const AUDREN_ANCHOR_IDL = {
     {
       "code": 6027,
       "name": "PoolPaused",
-      "msg": "Pool is paused by authority (full exits and OpenPage remain open)."
+      "msg": "Pool is paused (PAUSE_SOFT allows full exits & OpenPage) or cryptographically hard-frozen (PAUSE_HARD_FREEZE blocks all spends including full exits)."
     },
     {
       "code": 6028,
       "name": "Unauthorized",
-      "msg": "Required authority signer is missing, renounced, or mismatched."
+      "msg": "Required authority or guardian signer is missing, renounced, or mismatched."
     },
     {
       "code": 6029,
@@ -5605,6 +6293,11 @@ export const AUDREN_ANCHOR_IDL = {
       "code": 6032,
       "name": "EscrowAccountAltered",
       "msg": "Target CPI altered an escrow token account owner, delegate, close_authority, TLV, or size."
+    },
+    {
+      "code": 6033,
+      "name": "OutflowCapExceeded",
+      "msg": "Public withdrawal or ExecViaEscrow input outflow exceeded the mint's active VaultGuard rolling token-bucket cap or per-transaction cap."
     }
   ]
 } as const;

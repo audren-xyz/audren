@@ -2,7 +2,7 @@
   "address": "AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3",
   "metadata": {
     "name": "audren",
-    "version": "1.5.1",
+    "version": "1.6.0",
     "spec": "0.1.0",
     "description": "Audren \u2014 Global Multi-Asset Shielded Pool (BN254 Groth16) and Protocol-Agnostic DeFi Execution Program on Solana (Pinocchio + sBPFv3).",
     "repository": "https://github.com/audren-xyz/audren"
@@ -368,7 +368,7 @@
     {
       "name": "transact",
       "docs": [
-        "Unified 2-in -> 3-out BN254 Groth16 private transfer (shielded cm2 fee) or public withdraw from canonical vault_auth ATA (incl. atomic WSOL unwrap & pause-exempt full exit) with GlobalRootHistory verification and inline root update.",
+        "Unified 2-in -> 3-out BN254 Groth16 private transfer (shielded cm2 fee) or public withdraw from canonical vault_auth ATA (incl. atomic WSOL unwrap, mandatory per-mint VaultGuard outflow check, soft-pause-exempt full exit, and PAUSE_HARD_FREEZE halt) with GlobalRootHistory verification and inline root update.",
         "Wire note (Pinocchio raw framing): trailing `bytes` argument is raw unprefixed bytes on-chain (NOT Borsh u32-length-prefixed); use @audren-xyz/sdk or audren-client builders to serialize instruction data."
       ],
       "discriminator": [
@@ -540,7 +540,7 @@
     {
       "name": "exec_via_escrow",
       "docs": [
-        "Protocol-neutral atomic SPL / Token-2022 / Native SOL DeFi CPI behind WatchedEscrowBuf firewall supporting swaps, same-mint lending/vaults, zero-output actions, lossless AUD1RFD1 leftover refunds, explicit hook account separation, EXEC_FLAG_FEE_ON_OUTPUT, XOR-masked 72 B dynamic memos, and inline GlobalRootHistory update.",
+        "Protocol-neutral atomic SPL / Token-2022 / Native SOL DeFi CPI behind WatchedEscrowBuf firewall with mandatory per-mint VaultGuard outflow check on the input leg (plus atomic refund credit on leftover sweep), supporting swaps, same-mint lending/vaults, zero-output actions, lossless AUD1RFD1 leftover refunds, explicit hook account separation, EXEC_FLAG_FEE_ON_OUTPUT, XOR-masked 72 B dynamic memos, and inline GlobalRootHistory update.",
         "Wire note (Pinocchio raw framing): trailing `bytes` argument is raw unprefixed bytes on-chain (NOT Borsh u32-length-prefixed); use @audren-xyz/sdk or audren-client builders to serialize instruction data."
       ],
       "discriminator": [
@@ -762,42 +762,10 @@
     {
       "name": "set_paused",
       "docs": [
-        "Authority-only emergency pause toggle (full withdrawals and OpenPage remain permanently open)."
+        "Set pool pause level (0=open, 1=soft pause with full exits open, 2=cryptographic hard freeze halting all spends). Pool authority can set any level; configured PoolGuardian can only escalate (pause_level > current). Disabled once authority is renounced."
       ],
       "discriminator": [
         7
-      ],
-      "accounts": [
-        {
-          "name": "authority",
-          "writable": false,
-          "signer": true
-        },
-        {
-          "name": "pool_state",
-          "writable": true,
-          "signer": false
-        }
-      ],
-      "args": [
-        {
-          "name": "pool_id",
-          "type": "u32"
-        },
-        {
-          "name": "paused",
-          "type": "u8"
-        }
-      ]
-    },
-    {
-      "name": "update_pool",
-      "docs": [
-        "Update pool governance parameters (note_rent_fee, nf_rent_fee; root_epoch_interval is immutable after InitPool / InitRootHistory) or execute two-step authority transfer / renounce (renounce requires !paused).",
-        "Wire note (Pinocchio raw framing): trailing `bytes` argument is raw unprefixed bytes on-chain (NOT Borsh u32-length-prefixed); use @audren-xyz/sdk or audren-client builders to serialize instruction data."
-      ],
-      "discriminator": [
-        8
       ],
       "accounts": [
         {
@@ -809,6 +777,62 @@
           "name": "pool_state",
           "writable": true,
           "signer": false
+        },
+        {
+          "name": "pool_guardian",
+          "writable": false,
+          "signer": false,
+          "optional": true
+        }
+      ],
+      "args": [
+        {
+          "name": "pool_id",
+          "type": "u32"
+        },
+        {
+          "name": "pause_level",
+          "type": "u8"
+        }
+      ]
+    },
+    {
+      "name": "update_pool",
+      "docs": [
+        "Update pool governance parameters (note_rent_fee, nf_rent_fee), execute two-step authority transfer / renounce (renounce requires paused == 0), configure pause-only PoolGuardian (action=4), or configure per-mint VaultGuard outflow cap (action=5).",
+        "Wire note (Pinocchio raw framing): trailing `bytes` argument is raw unprefixed bytes on-chain (NOT Borsh u32-length-prefixed); use @audren-xyz/sdk or audren-client builders to serialize instruction data."
+      ],
+      "discriminator": [
+        8
+      ],
+      "accounts": [
+        {
+          "name": "signer",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "pool_state",
+          "writable": true,
+          "signer": false
+        },
+        {
+          "name": "guardian_or_guard",
+          "writable": true,
+          "signer": false,
+          "optional": true
+        },
+        {
+          "name": "mint_or_system_program",
+          "writable": false,
+          "signer": false,
+          "optional": true
+        },
+        {
+          "name": "system_program",
+          "writable": false,
+          "signer": false,
+          "optional": true
         }
       ],
       "args": [
@@ -823,6 +847,41 @@
         {
           "name": "payload",
           "type": "bytes"
+        }
+      ]
+    },
+    {
+      "name": "trip_soundness_canary",
+      "docs": [
+        "Permissionless cryptographic BN254 circuit breaker: anyone presenting a valid Groth16 proof for the unprovable `audren/v1/soundness_canary` public input immediately sets `PoolState.paused = PAUSE_HARD_FREEZE (2)` (works even if authority was renounced)."
+      ],
+      "discriminator": [
+        9
+      ],
+      "accounts": [
+        {
+          "name": "pool_state",
+          "writable": true,
+          "signer": false
+        }
+      ],
+      "args": [
+        {
+          "name": "pool_id",
+          "type": "u32"
+        },
+        {
+          "name": "vk_id",
+          "type": "u8"
+        },
+        {
+          "name": "proof192",
+          "type": {
+            "array": [
+              "u8",
+              192
+            ]
+          }
         }
       ]
     }
@@ -931,6 +990,32 @@
         48,
         49
       ]
+    },
+    {
+      "name": "PoolGuardian",
+      "discriminator": [
+        65,
+        85,
+        68,
+        49,
+        71,
+        68,
+        48,
+        49
+      ]
+    },
+    {
+      "name": "VaultGuard",
+      "discriminator": [
+        65,
+        85,
+        68,
+        49,
+        86,
+        71,
+        48,
+        49
+      ]
     }
   ],
   "types": [
@@ -1029,11 +1114,15 @@
             "type": "pubkey"
           },
           {
+            "name": "authority_epoch",
+            "type": "u32"
+          },
+          {
             "name": "reserved2",
             "type": {
               "array": [
                 "u8",
-                8
+                4
               ]
             }
           }
@@ -1578,6 +1667,124 @@
           }
         ]
       }
+    },
+    {
+      "name": "PoolGuardian",
+      "docs": [
+        "Optional pause-escalation-only emergency responder PDA (64 B; can only escalate paused level 0->1, 0->2, 1->2 while authority is non-zero and guardian.authority_epoch == pool.authority_epoch)."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "version",
+            "type": "u8"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          },
+          {
+            "name": "pad",
+            "type": {
+              "array": [
+                "u8",
+                2
+              ]
+            }
+          },
+          {
+            "name": "pool_id",
+            "type": "u32"
+          },
+          {
+            "name": "guardian",
+            "type": "pubkey"
+          },
+          {
+            "name": "authority_epoch",
+            "type": "u32"
+          },
+          {
+            "name": "reserved",
+            "type": {
+              "array": [
+                "u8",
+                12
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "VaultGuard",
+      "docs": [
+        "Per-mint rolling gross-outflow token-bucket circuit breaker (96 B; mandatory on Transact public withdrawals and ExecViaEscrow input legs)."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "version",
+            "type": "u8"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          },
+          {
+            "name": "enabled",
+            "type": "u8"
+          },
+          {
+            "name": "pad",
+            "type": {
+              "array": [
+                "u8",
+                1
+              ]
+            }
+          },
+          {
+            "name": "pool_id",
+            "type": "u32"
+          },
+          {
+            "name": "mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "max_outflow",
+            "type": "u64"
+          },
+          {
+            "name": "window_slots",
+            "type": "u64"
+          },
+          {
+            "name": "used_outflow",
+            "type": "u64"
+          },
+          {
+            "name": "last_slot",
+            "type": "u64"
+          },
+          {
+            "name": "max_single_tx",
+            "type": "u64"
+          },
+          {
+            "name": "reserved",
+            "type": {
+              "array": [
+                "u8",
+                8
+              ]
+            }
+          }
+        ]
+      }
     }
   ],
   "errors": [
@@ -1719,12 +1926,12 @@
     {
       "code": 6027,
       "name": "PoolPaused",
-      "msg": "Pool is paused by authority (full exits and OpenPage remain open)."
+      "msg": "Pool is paused (PAUSE_SOFT allows full exits & OpenPage) or cryptographically hard-frozen (PAUSE_HARD_FREEZE blocks all spends including full exits)."
     },
     {
       "code": 6028,
       "name": "Unauthorized",
-      "msg": "Required authority signer is missing, renounced, or mismatched."
+      "msg": "Required authority or guardian signer is missing, renounced, or mismatched."
     },
     {
       "code": 6029,
@@ -1745,6 +1952,11 @@
       "code": 6032,
       "name": "EscrowAccountAltered",
       "msg": "Target CPI altered an escrow token account owner, delegate, close_authority, TLV, or size."
+    },
+    {
+      "code": 6033,
+      "name": "OutflowCapExceeded",
+      "msg": "Public withdrawal or ExecViaEscrow input outflow exceeded the mint's active VaultGuard rolling token-bucket cap or per-transaction cap."
     }
   ]
 }

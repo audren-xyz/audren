@@ -1,9 +1,9 @@
 //! Deterministic Audren v1 PDA derivation helpers matching `program/src/state.rs` bit-for-bit.
 
 use audren_core::{
-    ASSOCIATED_TOKEN_PROGRAM_ID, ESCROW_SEED, LANE_RENT_SEED, LANE_SEED, MEMO_SEED, NF_PAGE_SEED,
-    NULLIFIER_SEED, POOL_SEED, ROOTS_SEED, SUBROOT_SEED, SUBTREE_SEED, UNWRAP_SEED,
-    VAULT_AUTH_SEED,
+    ASSOCIATED_TOKEN_PROGRAM_ID, ESCROW_SEED, GUARDIAN_SEED, LANE_RENT_SEED, LANE_SEED, MEMO_SEED,
+    NF_PAGE_SEED, NULLIFIER_SEED, POOL_SEED, ROOTS_SEED, SUBROOT_SEED, SUBTREE_SEED, UNWRAP_SEED,
+    VAULT_AUTH_SEED, VAULT_GUARD_SEED,
 };
 use solana_address::Address;
 
@@ -111,6 +111,21 @@ pub fn derive_escrow_pda(program_id: &Address, pool_id: u32, shard_id: u8) -> (A
 
 pub fn derive_unwrap_pda(program_id: &Address, pool_id: u32, nf0: &[u8; 32]) -> (Address, u8) {
     Address::find_program_address(&[UNWRAP_SEED, &pool_id.to_le_bytes(), nf0], program_id)
+}
+
+pub fn derive_guardian_pda(program_id: &Address, pool_id: u32) -> (Address, u8) {
+    Address::find_program_address(&[GUARDIAN_SEED, &pool_id.to_le_bytes()], program_id)
+}
+
+pub fn derive_vault_guard_pda(
+    program_id: &Address,
+    pool_id: u32,
+    mint: &Address,
+) -> (Address, u8) {
+    Address::find_program_address(
+        &[VAULT_GUARD_SEED, &pool_id.to_le_bytes(), mint.as_ref()],
+        program_id,
+    )
 }
 
 pub fn derive_ata(owner: &Address, token_program: &Address, mint: &Address) -> Address {

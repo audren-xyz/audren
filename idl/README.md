@@ -32,12 +32,12 @@ python3 idl/verify-idl.py
 
 `idl/verify-idl.py` is not just an IDL diff — it is the authoritative cross-repository consistency gate run on every CI build (`Zero-Drift & Docs Verification`):
 1. Byte-for-byte freshness of all 5 IDL JSONs and `packages/sdk/src/idl.ts`.
-2. Exact 9 instruction tags (`0..=8`), 33 error codes (`6000..=6032`), 8 fixed account layouts (Codama & Anchor round-trip sizing), and 12 PDA seeds (`audren_*`).
+2. Exact 10 instruction tags (`0..=9`), 34 error codes (`6000..=6033`), 10 fixed account layouts (Codama & Anchor round-trip sizing), and 14 PDA seeds (`audren_*`).
 3. Unified release version alignment across all 12 Rust, TypeScript, and Kotlin manifests + `idl/security.json` + embedded `.security.txt` in `program/src/lib.rs` and `tests/mock-router/src/lib.rs`.
 4. Verifiable build toolchain pins (`rust-toolchain.toml`, `scripts/build-sbf.py`, `scripts/upgrade-program.sh`, `program/Cargo.toml`, `tests/mock-{router,hook}/Cargo.toml`, `.github/workflows/ci.yml`).
 5. Cross-layer wire constant, `JUPITER_CPI_EXCLUDED_DEXES` (4 layers), `DEFAULT_RELAY_URL`, and thin-wrapper byte-ceiling checks (`apps/web/lib/audren-prover.ts < 2,500 B`, `apps/web/lib/audren-crypto.ts < 3,000 B`).
 6. Byte-identical WASM prover & ceremony ProvingKey parity across Rust, SDK, Web, `ceremony/transcript.json`, `program/src/vk_generated.rs`, and all 7 WASM/PK/worker `?v=<8-hex>` cache-buster pins (across 5 files).
-7. `apps/web/lib/protocol.ts` & `docs/DEPLOYMENTS.md` register parity, Apache-2.0 license & `og-image.png` brand parity, relative markdown link resolution, forbidden/stale token scanning, clean public `wrangler.jsonc` hygiene, `spec/test-vectors.json`, `apps/web/public/llms.txt` / `llms-full.txt` source parity, and all 74 UniFFI Swift/Kotlin export + `<REDACTED>` redaction checks.
+7. `apps/web/lib/protocol.ts` & `docs/DEPLOYMENTS.md` register parity, Apache-2.0 license & `og-image.png` brand parity, relative markdown link resolution, forbidden/stale token scanning, clean public `wrangler.jsonc` hygiene, `spec/test-vectors.json`, `apps/web/public/llms.txt` / `llms-full.txt` source parity, and all 86 UniFFI Swift/Kotlin export + `<REDACTED>` redaction checks.
 
 ## On-Chain Solana Program Metadata (`ProgM6JCCvbYkfKqJYHePx4xxSUSqJp7rh8Lyv7nk7S`)
 

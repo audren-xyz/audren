@@ -11,8 +11,8 @@ Read the root [`AGENTS.md`](../AGENTS.md) first. This directory holds the isolat
 
 ## 2. Source Layout
 
-- `program/src/lib.rs` — Pinocchio entrypoint, instruction dispatcher (`0x00..=0x08`), PDA/ATA/Token-2022 TLV validation, `SysvarRent` pure-integer emulation, disjoint SBF heap arenas, `GlobalRootHistory` inline updater, `ExecViaEscrow` `WatchedEscrowBuf` firewall, atomic `audren_unwrap`, and `.security.txt`.
-- `program/src/state.rs` — Zero-copy byte-slice views over all 8 `AUD1*` accounts (`PoolState`, `LaneRentVault`, `LaneTreeState`, `SubtreePage`, `SubtreeRootPage`, `MemoPage`, `NullifierPage`, `GlobalRootHistory`).
+- `program/src/lib.rs` — Pinocchio entrypoint, instruction dispatcher (`0x00..=0x09`), PDA/ATA/Token-2022 TLV validation, `SysvarRent` pure-integer emulation, disjoint SBF heap arenas, `GlobalRootHistory` inline updater, `PoolGuardian` / `VaultGuard` / `TripSoundnessCanary` blast-radius protection, `ExecViaEscrow` `WatchedEscrowBuf` firewall, atomic `audren_unwrap`, and `.security.txt`.
+- `program/src/state.rs` — Zero-copy byte-slice views over all 10 `AUD1*` accounts (`PoolState`, `LaneRentVault`, `LaneTreeState`, `SubtreePage`, `SubtreeRootPage`, `MemoPage`, `NullifierPage`, `GlobalRootHistory`, `PoolGuardian`, `VaultGuard`).
 - `program/src/poseidon.rs` — On-chain Circom BN254 Poseidon wrapper over Solana's `sol_poseidon` syscall (plus host-test fallback).
 - `program/src/verifier.rs` — `192 B` BN254 Groth16 verification via `groth16-solana` + `alt_bn128` syscall.
 - `program/src/vk_generated.rs` — Frozen BGM17 verifying key constants (`vk_id = 0`).
@@ -44,7 +44,7 @@ python3 scripts/build-sbf.py --manifest-path program/Cargo.toml --sbf-out-dir ta
 python3 scripts/build-sbf.py --manifest-path tests/mock-router/Cargo.toml --sbf-out-dir target/deploy
 python3 scripts/build-sbf.py --manifest-path tests/mock-hook/Cargo.toml --sbf-out-dir target/deploy
 
-# Full LiteSVM E2E (18 suites) & cross-SDK LiteSVM (requires packages/sdk built first)
+# Full LiteSVM E2E (21 suites) & cross-SDK LiteSVM (requires packages/sdk built first)
 pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk build
 cargo test -p audren-client --release --test litesvm_e2e -- --nocapture
 cargo test -p audren-ffi --release --test cross_sdk_litesvm -- --nocapture

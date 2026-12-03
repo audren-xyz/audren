@@ -59,6 +59,77 @@ const HKDF_INFO_VIEW_SK: &[u8] = b"audren/v1/view_sk";
 const HKDF_SALT_SUBACCOUNT: &[u8] = b"audren/v1/subaccount";
 const HKDF_SALT_DEFI_SESSION: &[u8] = b"audren/v1/defi_session";
 
+/// Canonical HKDF salt & info for post-quantum symmetric self-note memos (`nk`-rooted).
+pub const HKDF_SALT_SELF_MEMO_ROOT: &[u8] = b"audren/v1/self_memo_root";
+pub const HKDF_INFO_SELF_MEMO_KEY: &[u8] = b"audren/v1/self_memo_key";
+/// Canonical HKDF salt & info for post-quantum Rendezvous HRW decoy selection (`nk`-rooted).
+pub const HKDF_SALT_DECOY_ROOT: &[u8] = b"audren/v1/decoy_root";
+pub const HKDF_INFO_DECOY_KEY: &[u8] = b"audren/v1/decoy_key";
+/// Canonical SHA-256 domain separator for symmetric self-memo shared secret derivation.
+pub const KDF_DOMAIN_SELF_SHARED: &[u8] = b"audren/v1/self_shared";
+const KDF_DOMAIN_HIT_DEDUP: &[u8] = b"audren/v1/hit_dedup";
+const KDF_DOMAIN_HIT_DEDUP_SELF: &[u8] = b"audren/v1/hit_dedup_self";
+
+/// Curve25519 field prime `p = 2^255 - 19` in 32-byte little-endian encoding.
+const CURVE25519_P_LE: [u8; 32] = [
+    0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+];
+
+/// Validate a 32-byte big-endian BN254 nullifier key `nk`: must be non-zero and strictly `< r`.
+pub fn validate_nk(nk: &[u8; 32]) -> Result<(), ClientError> {
+    if *nk == [0u8; 32] || !audren_core::is_canonical_fr(nk) {
+        return Err(ClientError::InvalidFieldElement);
+    }
+    Ok(())
+}
+
+/// Derive the 32-byte symmetric self-memo root key from `nk` via HKDF-SHA256:
+/// `HKDF-SHA256(ikm = nk, salt = "audren/v1/self_memo_root", info = "audren/v1/self_memo_key")`.
+pub fn derive_self_memo_key(nk: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, ClientError> {
+    validate_nk(nk)?;
+    let hk = Hkdf::<Sha256>::new(Some(HKDF_SALT_SELF_MEMO_ROOT), nk);
+    let mut out = Zeroizing::new([0u8; 32]);
+    hk.expand(HKDF_INFO_SELF_MEMO_KEY, &mut *out)
+        .map_err(|_| ClientError::Crypto("hkdf expand self_memo_key failed"))?;
+    Ok(out)
+}
+
+/// Derive the 32-byte Rendezvous HRW decoy key from `nk` via HKDF-SHA256:
+/// `HKDF-SHA256(ikm = nk, salt = "audren/v1/decoy_root", info = "audren/v1/decoy_key")`.
+pub fn derive_decoy_key(nk: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, ClientError> {
+    validate_nk(nk)?;
+    let hk = Hkdf::<Sha256>::new(Some(HKDF_SALT_DECOY_ROOT), nk);
+    let mut out = Zeroizing::new([0u8; 32]);
+    hk.expand(HKDF_INFO_DECOY_KEY, &mut *out)
+        .map_err(|_| ClientError::Crypto("hkdf expand decoy_key failed"))?;
+    Ok(out)
+}
+
+/// Returns `true` iff `u` (32-byte little-endian) is strictly `< 2^255 - 19` (canonical Curve25519
+/// u-coordinate, rejecting bit-255 == 1 and the 19 non-canonical `[2^255 - 19 .. 2^255 - 1]` encodings).
+#[inline]
+fn is_canonical_curve25519_u(u: &[u8; 32]) -> bool {
+    for i in (0..32).rev() {
+        if u[i] < CURVE25519_P_LE[i] {
+            return true;
+        }
+        if u[i] > CURVE25519_P_LE[i] {
+            return false;
+        }
+    }
+    false
+}
+
+#[inline]
+fn derive_self_shared(self_memo_key: &[u8; 32], epk: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    let mut h = Sha256::new();
+    h.update(KDF_DOMAIN_SELF_SHARED);
+    h.update(self_memo_key);
+    h.update(epk);
+    Zeroizing::new(h.finalize().into())
+}
+
 // =============================================================================
 // Canonical BIP-350 Bech32m (zero dependencies, up to 128 chars for 65 B payload)
 // =============================================================================
@@ -453,6 +524,7 @@ impl FullViewingKey {
     }
 
     pub fn nk_fr(&self) -> Result<Fr, ClientError> {
+        validate_nk(&self.nk)?;
         fr_from_be_bytes_strict(&self.nk).ok_or(ClientError::InvalidFieldElement)
     }
 
@@ -522,6 +594,13 @@ pub struct DecryptedMemo {
     pub memo_flags: u8,
     pub payment_id: [u8; MEMO_PAYMENT_ID_LEN],
     pub is_dynamic: bool,
+}
+
+impl Drop for DecryptedMemo {
+    fn drop(&mut self) {
+        self.tweak.zeroize();
+        self.blinding.zeroize();
+    }
 }
 
 impl std::fmt::Debug for DecryptedMemo {
@@ -755,9 +834,73 @@ pub fn encrypt_note_memo_with_payment_id(
     Ok((tweak, blinding, out))
 }
 
+/// Encrypt a versioned `106 B` SoA self-note memo (`view_tag[2] || epk[32] || ct[72]`) using the
+/// wallet's post-quantum symmetric `self_memo_key = HKDF(nk)` with zero `payment_id`.
+/// Indistinguishable on-chain from X25519 memos (`epk = X25519(rand_32, G)`).
+pub fn encrypt_self_note_memo(
+    nk: &[u8; 32],
+    rand_32: [u8; 32],
+    amount: u64,
+    mint_32: &[u8; 32],
+) -> Result<(Fr, Fr, [u8; MEMO_ENTRY_WIRE_LEN]), ClientError> {
+    encrypt_self_note_memo_with_payment_id(nk, rand_32, amount, mint_32, [0u8; MEMO_PAYMENT_ID_LEN])
+}
+
+/// Encrypt a versioned `106 B` SoA self-note memo (`view_tag[2] || epk[32] || ct[72]`) using the
+/// wallet's post-quantum symmetric `self_memo_key = HKDF(nk)` with an explicit 14-byte `payment_id`.
+/// Generates an indistinguishable Curve25519 ephemeral public point `epk = X25519(rand_32, G)`,
+/// zeroizes `rand_32`, and derives `shared_self = SHA256("audren/v1/self_shared" || self_memo_key || epk)`.
+pub fn encrypt_self_note_memo_with_payment_id(
+    nk: &[u8; 32],
+    mut rand_32: [u8; 32],
+    amount: u64,
+    mint_32: &[u8; 32],
+    payment_id: [u8; MEMO_PAYMENT_ID_LEN],
+) -> Result<(Fr, Fr, [u8; MEMO_ENTRY_WIRE_LEN]), ClientError> {
+    let self_memo_key = derive_self_memo_key(nk)?;
+    let eph_sec = X25519Sec::from(rand_32);
+    rand_32.zeroize();
+    let eph_pub = X25519Pub::from(&eph_sec);
+    let epk_bytes = eph_pub.as_bytes();
+    if *epk_bytes == [0u8; 32] {
+        return Err(ClientError::Crypto("degenerate ephemeral X25519 point"));
+    }
+    let shared = derive_self_shared(&self_memo_key, epk_bytes);
+    let (vt, key, nonce, tweak, blinding) = derive_static_memo_secrets(&shared);
+
+    let mut plain = Zeroizing::new([0u8; MEMO_PLAINTEXT_LEN]);
+    plain[0..8].copy_from_slice(&amount.to_le_bytes());
+    plain[8..40].copy_from_slice(mint_32);
+    plain[40] = MEMO_VERSION_V1;
+    plain[41] = 0; // memo_flags
+    plain[42..56].copy_from_slice(&payment_id);
+
+    let mut aad = [0u8; DYN_MEMO_HEAD_LEN];
+    aad[0..2].copy_from_slice(&vt);
+    aad[2..34].copy_from_slice(epk_bytes);
+
+    let cipher = ChaCha20Poly1305::new((&*key).into());
+    let ct = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: plain.as_slice(),
+                aad: aad.as_slice(),
+            },
+        )
+        .map_err(|_| ClientError::Crypto("chacha20poly1305 encrypt failed"))?;
+    debug_assert_eq!(ct.len(), MEMO_CT_LEN);
+
+    let mut out = [0u8; MEMO_ENTRY_WIRE_LEN];
+    out[0..34].copy_from_slice(&aad);
+    out[34..MEMO_ENTRY_WIRE_LEN].copy_from_slice(&ct);
+    Ok((tweak, blinding, out))
+}
+
 /// Prepare domain-separated XOR-masked `AUD1DYN1` (`72 B`) dynamic memo inputs for `ExecViaEscrow`
-/// (`0` plaintext markers at rest; uses `audren/v1/dyn_tweak`, `audren/v1/dyn_blind`, `audren/v1/dyn_mask`).
-pub fn prepare_dynamic_swap_memo(
+/// addressed to a third-party recipient via X25519 (`0` plaintext markers at rest; uses
+/// `audren/v1/dyn_tweak`, `audren/v1/dyn_blind`, `audren/v1/dyn_mask`).
+pub fn prepare_dynamic_note_memo(
     recipient_view_pk: &[u8; 32],
     mut eph_secret_32: [u8; 32],
 ) -> Result<(Fr, Fr, [u8; DYN_MEMO_HEAD_LEN], [u8; MEMO_CT_LEN]), ClientError> {
@@ -776,13 +919,29 @@ pub fn prepare_dynamic_swap_memo(
     Ok((dyn_tweak, dyn_blinding, head, dyn_mask))
 }
 
-/// Protocol-neutral alias for [`prepare_dynamic_swap_memo`] for arbitrary `ExecViaEscrow` DeFi actions.
-#[inline]
-pub fn prepare_dynamic_note_memo(
-    recipient_view_pk: &[u8; 32],
-    eph_secret_32: [u8; 32],
+/// Prepare domain-separated XOR-masked `AUD1DYN1` (`72 B`) dynamic self-note memo inputs for
+/// `ExecViaEscrow` using the wallet's post-quantum symmetric `self_memo_key = HKDF(nk)`
+/// (covers both `AUD1DYN1` outputs and `AUD1RFD1` leftover refunds; wire-indistinguishable from
+/// X25519 dynamic memos).
+pub fn prepare_dynamic_self_note_memo(
+    nk: &[u8; 32],
+    mut rand_32: [u8; 32],
 ) -> Result<(Fr, Fr, [u8; DYN_MEMO_HEAD_LEN], [u8; MEMO_CT_LEN]), ClientError> {
-    prepare_dynamic_swap_memo(recipient_view_pk, eph_secret_32)
+    let self_memo_key = derive_self_memo_key(nk)?;
+    let eph_sec = X25519Sec::from(rand_32);
+    rand_32.zeroize();
+    let eph_pub = X25519Pub::from(&eph_sec);
+    let epk_bytes = eph_pub.as_bytes();
+    if *epk_bytes == [0u8; 32] {
+        return Err(ClientError::Crypto("degenerate ephemeral X25519 point"));
+    }
+    let shared = derive_self_shared(&self_memo_key, epk_bytes);
+    let (vt, dyn_tweak, dyn_blinding, dyn_mask) = derive_dynamic_memo_secrets(&shared);
+
+    let mut head = [0u8; DYN_MEMO_HEAD_LEN];
+    head[0..2].copy_from_slice(&vt);
+    head[2..34].copy_from_slice(epk_bytes);
+    Ok((dyn_tweak, dyn_blinding, head, dyn_mask))
 }
 
 /// Public fixed RFC 7748 clamped Curve25519 scalar `8 * (2^251 + 1)` (`gcd(2^251 + 1, L) = 1`
@@ -810,11 +969,22 @@ pub fn canonicalize_public_epk(epk: &[u8; 32]) -> Option<[u8; 32]> {
     Some(*shared.as_bytes())
 }
 
-/// Fast X25519 + 2-byte view-tag prefilter for SoA `MemoPage` scanning (`1/65,536` false positives).
-/// Rejects low-order Curve25519 ephemeral public keys (`!shared.was_contributory()`).
-pub fn check_memo_view_tag(fvk: &FullViewingKey, view_tag: [u8; 2], epk: &[u8; 32]) -> bool {
+/// Cached-key dual-branch view-tag prefilter (symmetric `self_memo_key` fast path for canonical
+/// `epk < p`, falling back to X25519 for 3rd-party inbound notes and all RFC 7748 encodings).
+pub(crate) fn check_memo_view_tag_with_key(
+    fvk: &FullViewingKey,
+    self_memo_key: &[u8; 32],
+    view_tag: [u8; 2],
+    epk: &[u8; 32],
+) -> bool {
     if *epk == [0u8; 32] {
         return false;
+    }
+    if is_canonical_curve25519_u(epk) {
+        let shared_self = derive_self_shared(self_memo_key, epk);
+        if derive_view_tag(&shared_self) == view_tag {
+            return is_contributory_x25519_point(epk);
+        }
     }
     let vsec = X25519Sec::from(fvk.view_sk);
     let shared = vsec.diffie_hellman(&X25519Pub::from(*epk));
@@ -824,23 +994,23 @@ pub fn check_memo_view_tag(fvk: &FullViewingKey, view_tag: [u8; 2], epk: &[u8; 3
     derive_view_tag(shared.as_bytes()) == view_tag
 }
 
-const KDF_DOMAIN_HIT_DEDUP: &[u8] = b"audren/v1/hit_dedup";
+/// Fast dual-branch (symmetric `self_memo_key` + X25519) 2-byte view-tag prefilter for SoA
+/// `MemoPage` scanning. Rejects low-order Curve25519 ephemeral public keys and non-canonical `nk`.
+pub fn check_memo_view_tag(fvk: &FullViewingKey, view_tag: [u8; 2], epk: &[u8; 32]) -> bool {
+    let Ok(self_memo_key) = derive_self_memo_key(&fvk.nk) else {
+        return false;
+    };
+    check_memo_view_tag_with_key(fvk, &self_memo_key, view_tag, epk)
+}
 
-fn try_decrypt_memo_payload_with_dedup_tag(
-    fvk: &FullViewingKey,
+fn try_decrypt_memo_payload_for_shared(
+    shared: &[u8; 32],
     view_tag: [u8; 2],
     epk: &[u8; 32],
     ct72: &[u8; MEMO_CT_LEN],
+    dedup_domain: &[u8],
 ) -> Option<(DecryptedMemo, Zeroizing<[u8; 32]>)> {
-    if *epk == [0u8; 32] {
-        return None;
-    }
-    let vsec = X25519Sec::from(fvk.view_sk);
-    let shared = vsec.diffie_hellman(&X25519Pub::from(*epk));
-    if !shared.was_contributory() {
-        return None;
-    }
-    let (exp_vt, key, nonce, tweak, blinding) = derive_static_memo_secrets(shared.as_bytes());
+    let (exp_vt, key, nonce, tweak, blinding) = derive_static_memo_secrets(shared);
     if exp_vt != view_tag {
         return None;
     }
@@ -878,8 +1048,7 @@ fn try_decrypt_memo_payload_with_dedup_tag(
             is_dynamic: false,
         }
     } else {
-        let (_, dyn_tweak, dyn_blinding, mut dyn_mask) =
-            derive_dynamic_memo_secrets(shared.as_bytes());
+        let (_, dyn_tweak, dyn_blinding, mut dyn_mask) = derive_dynamic_memo_secrets(shared);
         let mut unmasked = Zeroizing::new([0u8; MEMO_CT_LEN]);
         for i in 0..MEMO_CT_LEN {
             unmasked[i] = ct72[i] ^ dyn_mask[i];
@@ -935,41 +1104,145 @@ fn try_decrypt_memo_payload_with_dedup_tag(
             }
         }
     };
-    // Key cross-subtree Pass 1D hit deduplication on the X25519 shared secret (domain-separated)
-    // so all 16 Curve25519 torsion + bit-255 + non-canonical `epk` equivalents collapse into one
-    // entry while keeping `AUD1DYN1` output notes and `AUD1RFD1` refund notes from the same
-    // `ExecViaEscrow` transaction distinct.
     let dedup_tag = if is_refund {
         let mut h = Sha256::new();
-        h.update(KDF_DOMAIN_HIT_DEDUP);
-        h.update(shared.as_bytes());
+        h.update(dedup_domain);
+        h.update(shared);
         h.update([2u8]);
         Zeroizing::new(<[u8; 32]>::from(h.finalize()))
     } else {
-        Zeroizing::new(sha256_labeled(KDF_DOMAIN_HIT_DEDUP, shared.as_bytes()))
+        Zeroizing::new(sha256_labeled(dedup_domain, shared))
     };
     Some((candidate, dedup_tag))
 }
 
-/// Internal Pass 1C pre-filter for full `MemoPage` scans (`Strict` mode / incremental `Fast`):
-/// verifies AEAD / `AUD1DYN1` payload and returns `SHA256("audren/v1/hit_dedup" || shared)`
-/// (collapsing Curve25519 torsion + bit-255 `epk` malleability) without exposing any unverified
-/// note plaintext.
+#[inline]
+fn verify_decrypted_memo_commitment(
+    fvk: &FullViewingKey,
+    candidate: &DecryptedMemo,
+    onchain_cm_be: &[u8; 32],
+) -> bool {
+    let Ok(stealth) = fvk.stealth_owner(candidate.tweak) else {
+        return false;
+    };
+    let asset_id = derive_asset_id(&candidate.mint);
+    let expected_cm =
+        compute_note_commitment(stealth, asset_id, candidate.amount, candidate.blinding);
+    fr_to_be_bytes(&expected_cm) == *onchain_cm_be
+}
+
+/// Cached-key Pass 1C pre-filter for full `MemoPage` scans (`Strict` mode / incremental `Fast`):
+/// checks symmetric `self_memo_key` (canonical `epk < p`) then falls back to X25519, returning a
+/// domain-separated dedup tag without exposing any unverified note plaintext.
+pub(crate) fn compute_memo_scan_dedup_tag_with_key(
+    fvk: &FullViewingKey,
+    self_memo_key: &[u8; 32],
+    view_tag: [u8; 2],
+    epk: &[u8; 32],
+    ct72: &[u8; MEMO_CT_LEN],
+) -> Option<Zeroizing<[u8; 32]>> {
+    if *epk == [0u8; 32] {
+        return None;
+    }
+    if is_canonical_curve25519_u(epk) {
+        let shared_self = derive_self_shared(self_memo_key, epk);
+        if derive_view_tag(&shared_self) == view_tag {
+            if !is_contributory_x25519_point(epk) {
+                return None;
+            }
+            if let Some((_, tag)) = try_decrypt_memo_payload_for_shared(
+                &shared_self,
+                view_tag,
+                epk,
+                ct72,
+                KDF_DOMAIN_HIT_DEDUP_SELF,
+            ) {
+                return Some(tag);
+            }
+        }
+    }
+    let vsec = X25519Sec::from(fvk.view_sk);
+    let shared = vsec.diffie_hellman(&X25519Pub::from(*epk));
+    if !shared.was_contributory() {
+        return None;
+    }
+    try_decrypt_memo_payload_for_shared(
+        shared.as_bytes(),
+        view_tag,
+        epk,
+        ct72,
+        KDF_DOMAIN_HIT_DEDUP,
+    )
+    .map(|(_, tag)| tag)
+}
+
+/// Internal Pass 1C pre-filter for full `MemoPage` scans (derives `self_memo_key` from `fvk.nk`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn compute_memo_scan_dedup_tag(
     fvk: &FullViewingKey,
     view_tag: [u8; 2],
     epk: &[u8; 32],
     ct72: &[u8; MEMO_CT_LEN],
 ) -> Option<Zeroizing<[u8; 32]>> {
-    try_decrypt_memo_payload_with_dedup_tag(fvk, view_tag, epk, ct72).map(|(_, tag)| tag)
+    let self_memo_key = derive_self_memo_key(&fvk.nk).ok()?;
+    compute_memo_scan_dedup_tag_with_key(fvk, &self_memo_key, view_tag, epk, ct72)
 }
 
-/// Decrypt or unmask a `106 B` `MemoPage` entry (`view_tag[2]`, `epk[32]`, `ct72[72]`) AND
-/// mandatorily verify
+/// Cached-key dual-branch memo decryption & mandatory `onchain_cm_be` commitment verification.
+/// Verifies `onchain_cm_be` per branch (symmetric `self_memo_key` first for canonical `epk < p`,
+/// then falling back to X25519) so a `1/65,536` view-tag collision or crafted AEAD payload under
+/// one branch can never shadow a valid note under the other branch.
+pub(crate) fn try_decrypt_and_verify_memo_entry_with_key(
+    fvk: &FullViewingKey,
+    self_memo_key: &[u8; 32],
+    view_tag: [u8; 2],
+    epk: &[u8; 32],
+    ct72: &[u8; MEMO_CT_LEN],
+    onchain_cm_be: &[u8; 32],
+) -> Option<DecryptedMemo> {
+    if *epk == [0u8; 32] {
+        return None;
+    }
+    if is_canonical_curve25519_u(epk) {
+        let shared_self = derive_self_shared(self_memo_key, epk);
+        if derive_view_tag(&shared_self) == view_tag {
+            if !is_contributory_x25519_point(epk) {
+                return None;
+            }
+            if let Some((candidate, _)) = try_decrypt_memo_payload_for_shared(
+                &shared_self,
+                view_tag,
+                epk,
+                ct72,
+                KDF_DOMAIN_HIT_DEDUP_SELF,
+            ) {
+                if verify_decrypted_memo_commitment(fvk, &candidate, onchain_cm_be) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    let vsec = X25519Sec::from(fvk.view_sk);
+    let shared = vsec.diffie_hellman(&X25519Pub::from(*epk));
+    if !shared.was_contributory() {
+        return None;
+    }
+    let (candidate, _) = try_decrypt_memo_payload_for_shared(
+        shared.as_bytes(),
+        view_tag,
+        epk,
+        ct72,
+        KDF_DOMAIN_HIT_DEDUP,
+    )?;
+    verify_decrypted_memo_commitment(fvk, &candidate, onchain_cm_be).then_some(candidate)
+}
+
+/// Decrypt or unmask a `106 B` `MemoPage` entry (`view_tag[2]`, `epk[32]`, `ct72[72]`) using
+/// dual-branch (symmetric `self_memo_key` + X25519) recovery AND mandatorily verify
 /// `compute_note_commitment(stealth_owner, derive_asset_id(mint), amount, blinding) == onchain_cm_be`
 /// (from the local `SubtreePage` leaf) to block forged-memo balance poisoning.
 /// Rejects low-order Curve25519 points (`!shared.was_contributory()`), tampered AAD headers,
-/// unsupported memo versions, and non-zero dynamic swap padding bytes.
+/// unsupported memo versions, non-zero dynamic swap padding bytes, and invalid `fvk.nk`.
 pub fn try_decrypt_and_verify_memo_entry(
     fvk: &FullViewingKey,
     view_tag: [u8; 2],
@@ -977,15 +1250,15 @@ pub fn try_decrypt_and_verify_memo_entry(
     ct72: &[u8; MEMO_CT_LEN],
     onchain_cm_be: &[u8; 32],
 ) -> Option<DecryptedMemo> {
-    let (candidate, _) = try_decrypt_memo_payload_with_dedup_tag(fvk, view_tag, epk, ct72)?;
-    let stealth = fvk.stealth_owner(candidate.tweak).ok()?;
-    let asset_id = derive_asset_id(&candidate.mint);
-    let expected_cm =
-        compute_note_commitment(stealth, asset_id, candidate.amount, candidate.blinding);
-    if fr_to_be_bytes(&expected_cm) != *onchain_cm_be {
-        return None;
-    }
-    Some(candidate)
+    let self_memo_key = derive_self_memo_key(&fvk.nk).ok()?;
+    try_decrypt_and_verify_memo_entry_with_key(
+        fvk,
+        &self_memo_key,
+        view_tag,
+        epk,
+        ct72,
+        onchain_cm_be,
+    )
 }
 
 #[cfg(test)]
@@ -1129,7 +1402,7 @@ mod tests {
 
         for bad_pk in [&zero_epk, &ORDER_8_POINT] {
             assert!(encrypt_note_memo(bad_pk, [0x33u8; 32], 1_000, &WSOL_MINT).is_err());
-            assert!(prepare_dynamic_swap_memo(bad_pk, [0x33u8; 32]).is_err());
+            assert!(prepare_dynamic_note_memo(bad_pk, [0x33u8; 32]).is_err());
             let forged_vt = derive_view_tag(&[0u8; 32]);
             assert!(!check_memo_view_tag(&fvk, forged_vt, bad_pk));
             assert!(try_decrypt_and_verify_memo_entry(
@@ -1165,8 +1438,8 @@ mod tests {
         assert_eq!(dec.payment_id, pid);
         assert!(!dec.is_dynamic);
 
-        // Dynamic swap memo uses domain-separated tweak/blind and enforces zero 24 B tail
-        let (dtw, dbl, dhead, dmask) = prepare_dynamic_swap_memo(&alice.view_pk, [0x44u8; 32]).unwrap();
+        // Dynamic note memo uses domain-separated tweak/blind and enforces zero 24 B tail
+        let (dtw, dbl, dhead, dmask) = prepare_dynamic_note_memo(&alice.view_pk, [0x44u8; 32]).unwrap();
         assert_ne!(dtw, tw, "dyn_tweak must be domain-separated from static tweak");
         assert_ne!(dbl, bl, "dyn_blind must be domain-separated from static blinding");
         let dcm = compute_note_commitment(
@@ -1195,10 +1468,8 @@ mod tests {
         bad_dct[48] ^= 0x01;
         assert!(try_decrypt_and_verify_memo_entry(&fvk, dvt, &depk, &bad_dct, &dcm_be).is_none());
 
-        // v1.5.0 lossless dynamic refund note (`AUD1RFD1`, `EXEC_FLAG_REFUND_LEFTOVER`):
+        // Lossless dynamic refund note (`AUD1RFD1`, `EXEC_FLAG_REFUND_LEFTOVER`):
         // decrypts cleanly with separate dedup tag from `AUD1DYN1` using the same `epk`!
-        let (dtw2, dbl2, dhead2, dmask2) = prepare_dynamic_note_memo(&alice.view_pk, [0x44u8; 32]).unwrap();
-        assert_eq!((dtw2, dbl2, dhead2, dmask2), (dtw, dbl, dhead, dmask));
         let m0 = sha256_labeled(KDF_DOMAIN_REFUND_MASK_0, &dmask);
         let m1 = sha256_labeled(KDF_DOMAIN_REFUND_MASK_1, &dmask);
         let m2 = sha256_labeled(KDF_DOMAIN_REFUND_MASK_2, &dmask);
@@ -1270,5 +1541,196 @@ mod tests {
         assert_eq!(sub2_fvk.spend_pk, sub2.full_viewing_key().spend_pk);
         assert_eq!(sub2_fvk.nk, sub2.full_viewing_key().nk);
         assert_eq!(sub2_fvk.view_pk, sub2.full_viewing_key().view_pk);
+    }
+
+    #[test]
+    fn pq_symmetric_self_memos_and_dual_branch_soundness() {
+        let alice = AudrenKeys::from_seed(&[0x55u8; 32]);
+        let fvk = alice.full_viewing_key();
+        let nk = fvk.nk;
+
+        // 1. Reject zero and non-canonical nk >= BN254_FR_MODULUS_BE
+        assert!(derive_self_memo_key(&[0u8; 32]).is_err());
+        assert!(derive_self_memo_key(&audren_core::BN254_FR_MODULUS_BE).is_err());
+        assert!(derive_decoy_key(&[0u8; 32]).is_err());
+        assert!(derive_decoy_key(&audren_core::BN254_FR_MODULUS_BE).is_err());
+        assert!(encrypt_self_note_memo(&[0u8; 32], [0x11u8; 32], 100, &WSOL_MINT).is_err());
+        assert!(prepare_dynamic_self_note_memo(&audren_core::BN254_FR_MODULUS_BE, [0x11u8; 32]).is_err());
+
+        // 2. Domain separation between self_memo_key and decoy_key
+        let smk = derive_self_memo_key(&nk).unwrap();
+        let dk = derive_decoy_key(&nk).unwrap();
+        assert_ne!(*smk, *dk);
+
+        // 3. Static self-note memo with payment_id decrypts even if view_sk were zeroed/different!
+        let pid = encode_payment_id_utf8("SELF-CHANGE-01").unwrap();
+        let (tw, bl, memo106) =
+            encrypt_self_note_memo_with_payment_id(&nk, [0x61u8; 32], 777_000, &WSOL_MINT, pid)
+                .unwrap();
+        let cm = compute_note_commitment(
+            derive_stealth_owner(alice.spend_pk, tw),
+            derive_asset_id(&WSOL_MINT),
+            777_000,
+            bl,
+        );
+        let cm_be = fr_to_be_bytes(&cm);
+        let vt = [memo106[0], memo106[1]];
+        let epk: [u8; 32] = memo106[2..34].try_into().unwrap();
+        let ct72: [u8; MEMO_CT_LEN] = memo106[34..106].try_into().unwrap();
+        assert!(is_canonical_curve25519_u(&epk));
+        assert!(is_contributory_x25519_point(&epk));
+        assert!(check_memo_view_tag(&fvk, vt, &epk));
+        let dec = try_decrypt_and_verify_memo_entry(&fvk, vt, &epk, &ct72, &cm_be).unwrap();
+        assert_eq!(dec.amount, 777_000);
+        assert_eq!(dec.mint, WSOL_MINT);
+        assert_eq!(dec.payment_id, pid);
+        assert!(!dec.is_dynamic);
+
+        // Corrupting view_sk still decrypts self-memo (purely nk-rooted symmetric!)
+        let mut fvk_other_view = fvk.clone();
+        fvk_other_view.view_sk[0] ^= 0xff;
+        assert!(try_decrypt_and_verify_memo_entry(&fvk_other_view, vt, &epk, &ct72, &cm_be).is_some());
+
+        // Non-canonical epk (bit 255 flipped) MUST NOT match symmetric branch!
+        let mut epk_bit255 = epk;
+        epk_bit255[31] |= 0x80;
+        assert!(!is_canonical_curve25519_u(&epk_bit255));
+        assert!(try_decrypt_and_verify_memo_entry(&fvk, vt, &epk_bit255, &ct72, &cm_be).is_none());
+
+        // Low-order ORDER_8_POINT with matching symmetric view_tag MUST be rejected!
+        let bad_self_shared = derive_self_shared(&smk, &ORDER_8_POINT);
+        let bad_self_vt = derive_view_tag(&bad_self_shared);
+        assert!(!check_memo_view_tag(&fvk, bad_self_vt, &ORDER_8_POINT));
+        assert!(
+            try_decrypt_and_verify_memo_entry(&fvk, bad_self_vt, &ORDER_8_POINT, &ct72, &cm_be)
+                .is_none()
+        );
+
+        // 4. Dynamic self-note memo (`AUD1DYN1` + `AUD1RFD1`) roundtrip
+        let (dtw, dbl, dhead, dmask) = prepare_dynamic_self_note_memo(&nk, [0x62u8; 32]).unwrap();
+        let dvt = [dhead[0], dhead[1]];
+        let depk: [u8; 32] = dhead[2..34].try_into().unwrap();
+        let dcm_be = fr_to_be_bytes(&compute_note_commitment(
+            derive_stealth_owner(alice.spend_pk, dtw),
+            derive_asset_id(&WSOL_MINT),
+            888_888,
+            dbl,
+        ));
+        let mut dplain = [0u8; MEMO_CT_LEN];
+        dplain[0..8].copy_from_slice(&DYN_MEMO_MAGIC);
+        dplain[8..16].copy_from_slice(&888_888u64.to_le_bytes());
+        dplain[16..48].copy_from_slice(&WSOL_MINT);
+        let mut dct = [0u8; MEMO_CT_LEN];
+        for i in 0..MEMO_CT_LEN {
+            dct[i] = dplain[i] ^ dmask[i];
+        }
+        let ddec = try_decrypt_and_verify_memo_entry(&fvk, dvt, &depk, &dct, &dcm_be).unwrap();
+        assert!(ddec.is_dynamic);
+        assert_eq!(ddec.memo_flags, 0);
+        assert_eq!(ddec.amount, 888_888);
+
+        // Refund note on dynamic self-note memo
+        let m0 = sha256_labeled(KDF_DOMAIN_REFUND_MASK_0, &dmask);
+        let m1 = sha256_labeled(KDF_DOMAIN_REFUND_MASK_1, &dmask);
+        let m2 = sha256_labeled(KDF_DOMAIN_REFUND_MASK_2, &dmask);
+        let rfd_blind = Fr::from_be_bytes_mod_order(&audren_core::mask_to_fr_be(sha256_labeled(
+            KDF_DOMAIN_REFUND_BLIND,
+            &fr_to_be_bytes(&dbl),
+        )));
+        let rfd_cm_be = fr_to_be_bytes(&compute_note_commitment(
+            derive_stealth_owner(alice.spend_pk, dtw),
+            derive_asset_id(&WSOL_MINT),
+            55_555,
+            rfd_blind,
+        ));
+        let mut rplain = [0u8; MEMO_CT_LEN];
+        rplain[0..8].copy_from_slice(&DYN_REFUND_MAGIC);
+        rplain[8..16].copy_from_slice(&55_555u64.to_le_bytes());
+        rplain[16..48].copy_from_slice(&WSOL_MINT);
+        let mut rct = [0u8; MEMO_CT_LEN];
+        for i in 0..32 {
+            rct[i] = rplain[i] ^ m0[i];
+            rct[32 + i] = rplain[32 + i] ^ m1[i];
+        }
+        for i in 0..8 {
+            rct[64 + i] = rplain[64 + i] ^ m2[i];
+        }
+        let rdec = try_decrypt_and_verify_memo_entry(&fvk, dvt, &depk, &rct, &rfd_cm_be).unwrap();
+        assert!(rdec.is_dynamic);
+        assert_eq!(rdec.memo_flags, 1);
+        assert_eq!(rdec.amount, 55_555);
+        assert_ne!(
+            *compute_memo_scan_dedup_tag(&fvk, dvt, &depk, &dct).unwrap(),
+            *compute_memo_scan_dedup_tag(&fvk, dvt, &depk, &rct).unwrap()
+        );
+
+        // 5. Mined vt_self == vt_x collision: X25519 memo MUST still decrypt via fallthrough!
+        let mut collision_eph = [0u8; 32];
+        let mut found = false;
+        for counter in 0u32..500_000 {
+            collision_eph[0..4].copy_from_slice(&counter.to_le_bytes());
+            collision_eph[4] = 0x7a;
+            let eph_sec = X25519Sec::from(collision_eph);
+            let eph_pub = X25519Pub::from(&eph_sec);
+            let epk_c = eph_pub.as_bytes();
+            let sh_x = eph_sec.diffie_hellman(&X25519Pub::from(alice.view_pk));
+            let sh_self = derive_self_shared(&smk, epk_c);
+            if derive_view_tag(sh_x.as_bytes()) == derive_view_tag(&sh_self) {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "failed to mine a 16-bit vt_self == vt_x collision");
+        let (ctw, cbl, cmemo) =
+            encrypt_note_memo(&alice.view_pk, collision_eph, 321_000, &WSOL_MINT).unwrap();
+        let ccm_be = fr_to_be_bytes(&compute_note_commitment(
+            derive_stealth_owner(alice.spend_pk, ctw),
+            derive_asset_id(&WSOL_MINT),
+            321_000,
+            cbl,
+        ));
+        let cvt = [cmemo[0], cmemo[1]];
+        let cepk: [u8; 32] = cmemo[2..34].try_into().unwrap();
+        let cct: [u8; MEMO_CT_LEN] = cmemo[34..106].try_into().unwrap();
+        assert!(check_memo_view_tag(&fvk, cvt, &cepk));
+        assert!(compute_memo_scan_dedup_tag(&fvk, cvt, &cepk, &cct).is_some());
+        let cdec = try_decrypt_and_verify_memo_entry(&fvk, cvt, &cepk, &cct, &ccm_be)
+            .expect("X25519 memo with colliding vt_self MUST fall through and verify!");
+        assert_eq!(cdec.amount, 321_000);
+
+        // 6. X25519 bit-255 non-canonical epk encoding still decrypts via X25519 branch
+        let xeph_sk = X25519Sec::from([0x77u8; 32]);
+        let mut xepk_b255 = *X25519Pub::from(&xeph_sk).as_bytes();
+        xepk_b255[31] |= 0x80; // explicitly set high bit 255!
+        let xshared = xeph_sk
+            .diffie_hellman(&X25519Pub::from(alice.view_pk))
+            .to_bytes();
+        let (xvt, xaead_key, xnonce, xtw, xbl) = derive_static_memo_secrets(&xshared);
+        let mut xpt = [0u8; MEMO_PLAINTEXT_LEN];
+        xpt[0..8].copy_from_slice(&42_000u64.to_le_bytes());
+        xpt[8..40].copy_from_slice(&WSOL_MINT);
+        xpt[40] = MEMO_VERSION_V1;
+        let mut xaad = [0u8; DYN_MEMO_HEAD_LEN];
+        xaad[0..2].copy_from_slice(&xvt);
+        xaad[2..34].copy_from_slice(&xepk_b255);
+        let xct_vec = ChaCha20Poly1305::new((&*xaead_key).into())
+            .encrypt(
+                Nonce::from_slice(&xnonce),
+                Payload {
+                    msg: &xpt,
+                    aad: &xaad,
+                },
+            )
+            .unwrap();
+        let xct: [u8; MEMO_CT_LEN] = xct_vec.try_into().unwrap();
+        let xcm_be = fr_to_be_bytes(&compute_note_commitment(
+            derive_stealth_owner(alice.spend_pk, xtw),
+            derive_asset_id(&WSOL_MINT),
+            42_000,
+            xbl,
+        ));
+        let xdec = try_decrypt_and_verify_memo_entry(&fvk, xvt, &xepk_b255, &xct, &xcm_be)
+            .expect("X25519 memo with non-canonical bit-255 epk MUST decrypt via X25519 branch");
+        assert_eq!(xdec.amount, 42_000);
     }
 }

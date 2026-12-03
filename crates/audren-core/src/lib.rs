@@ -83,6 +83,7 @@ pub const CU_LIMIT_TRANSACT_FULL_EXIT: u32 = 165_000;
 pub const CU_LIMIT_TRANSACT_WITHDRAW: u32 = 255_000;
 pub const CU_LIMIT_TRANSACT_WITHDRAW_HOOK: u32 = 295_000;
 pub const CU_LIMIT_EXEC_VIA_ESCROW_BASE: u32 = 285_000;
+pub const CU_LIMIT_TRIP_SOUNDNESS_CANARY: u32 = 165_000;
 
 /// Classic SPL Token program ID (`TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`).
 pub const CLASSIC_TOKEN_PROGRAM_ID: Bytes32 =
@@ -109,7 +110,11 @@ pub const SYSTEM_PROGRAM_ID: Bytes32 = [0u8; 32];
 /// Used as the canonical asset mint for both Native SOL and WSOL inside Audren v1.
 pub const WSOL_MINT: Bytes32 = decode_base58("So11111111111111111111111111111111111111112");
 
-/// Canonical 12 PDA seed prefixes on `AUDREN_PROGRAM_ID`.
+/// Maximum permitted `VaultGuard.window_slots` (`3,024,000` slots: ~7 days at 200ms / ~14 days at 400ms).
+/// Prevents permanent mint lockup via `window_slots = u64::MAX` prior to `RenounceAuthority`.
+pub const MAX_VAULT_GUARD_WINDOW_SLOTS: u64 = 3_024_000;
+
+/// Canonical 14 PDA seed prefixes on `AUDREN_PROGRAM_ID`.
 pub const POOL_SEED: &[u8] = b"audren_pool";
 pub const VAULT_AUTH_SEED: &[u8] = b"audren_vault_auth";
 pub const LANE_SEED: &[u8] = b"audren_lane";
@@ -122,6 +127,8 @@ pub const NULLIFIER_SEED: &[u8] = b"audren_nf";
 pub const ROOTS_SEED: &[u8] = b"audren_roots";
 pub const ESCROW_SEED: &[u8] = b"audren_escrow";
 pub const UNWRAP_SEED: &[u8] = b"audren_unwrap";
+pub const GUARDIAN_SEED: &[u8] = b"audren_guardian";
+pub const VAULT_GUARD_SEED: &[u8] = b"audren_guard";
 
 /// Canonical BN254 Poseidon domain separation tags (shared across circuit, on-chain, and all 4 SDKs).
 pub const DOMAIN_PK: u64 = 1;
@@ -168,7 +175,7 @@ pub const ZERO_HASHES_4ARY: [Bytes32; TOTAL_DEPTH_4ARY + 1] = [
     [44, 62, 59, 73, 160, 154, 241, 79, 193, 134, 167, 30, 160, 162, 151, 159, 5, 125, 179, 38, 59, 130, 201, 229, 89, 50, 36, 50, 120, 13, 83, 1],
 ];
 
-/// Custom on-chain error codes returned via `ProgramError::Custom(code)` (`6000..=6032`).
+/// Custom on-chain error codes returned via `ProgramError::Custom(code)` (`6000..=6033`).
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AudrenError {
@@ -205,6 +212,7 @@ pub enum AudrenError {
     InvalidTargetProgram = 6030,
     EscrowAuthorityAltered = 6031,
     EscrowAccountAltered = 6032,
+    OutflowCapExceeded = 6033,
 }
 
 /// Check whether a 32-byte big-endian integer is strictly `< BN254 Fr modulus`.

@@ -4,12 +4,13 @@ pub use audren_core::{
     instruction::*,
     layout::*,
     AudrenError, ASSOCIATED_TOKEN_PROGRAM_ID, CLASSIC_TOKEN_PROGRAM_ID,
-    ELGAMAL_REGISTRY_PROGRAM_ID, EPOCH_RING_LEN, ESCROW_SEED, LANE_DEPTH_4ARY, LANE_RENT_SEED,
-    LANE_SEED, MAX_ROOT_EPOCH_INTERVAL, MEMO_SEED, NF_PAGE_SEED, NULLIFIER_SEED, NUM_ESCROW_SHARDS,
-    NUM_LANES, POOL_SEED, PROTOCOL_VERSION, ROOTS_SEED, ROOT_ENTRY_LEN, ROOT_RING_EPOCH,
-    ROOT_RING_SLOT, SLOT_RING_LEN, SUBROOT_SEED, SUBTREE_SEED,
+    ELGAMAL_REGISTRY_PROGRAM_ID, EPOCH_RING_LEN, ESCROW_SEED, GUARDIAN_SEED, LANE_DEPTH_4ARY,
+    LANE_RENT_SEED, LANE_SEED, MAX_ROOT_EPOCH_INTERVAL, MAX_VAULT_GUARD_WINDOW_SLOTS, MEMO_SEED,
+    NF_PAGE_SEED, NULLIFIER_SEED,
+    NUM_ESCROW_SHARDS, NUM_LANES, POOL_SEED, PROTOCOL_VERSION, ROOTS_SEED, ROOT_ENTRY_LEN,
+    ROOT_RING_EPOCH, ROOT_RING_SLOT, SLOT_RING_LEN, SUBROOT_SEED, SUBTREE_SEED,
     SYSTEM_PROGRAM_ID as SYSTEM_PROGRAM_BYTES, TOKEN_2022_PROGRAM_ID, UNWRAP_SEED,
-    VAULT_AUTH_SEED, WSOL_MINT as WSOL_MINT_BYTES, ZERO_HASHES_4ARY,
+    VAULT_AUTH_SEED, VAULT_GUARD_SEED, WSOL_MINT as WSOL_MINT_BYTES, ZERO_HASHES_4ARY,
 };
 use pinocchio::{error::ProgramError, AccountView, Address};
 
@@ -158,6 +159,17 @@ pub fn escrow_pda(program_id: &Address, pool_id: u32, shard: u8) -> (Address, u8
 
 pub fn unwrap_pda(program_id: &Address, pool_id: u32, nf0: &[u8; 32]) -> (Address, u8) {
     Address::find_program_address(&[UNWRAP_SEED, &pool_id.to_le_bytes(), nf0], program_id)
+}
+
+pub fn guardian_pda(program_id: &Address, pool_id: u32) -> (Address, u8) {
+    Address::find_program_address(&[GUARDIAN_SEED, &pool_id.to_le_bytes()], program_id)
+}
+
+pub fn vault_guard_pda(program_id: &Address, pool_id: u32, mint: &Address) -> (Address, u8) {
+    Address::find_program_address(
+        &[VAULT_GUARD_SEED, &pool_id.to_le_bytes(), mint.as_ref()],
+        program_id,
+    )
 }
 
 pub fn expected_ata(owner: &Address, token_program: &Address, mint: &Address) -> Address {

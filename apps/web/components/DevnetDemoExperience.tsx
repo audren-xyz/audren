@@ -55,6 +55,7 @@ import {
   encodeBalanceProofHeader,
   encodePaymentId,
   encryptNoteMemo,
+  encryptSelfNoteMemo,
   exportFullViewingKey,
   extractIntraSubtreeSiblings,
   fetchGlobalRootHistory,
@@ -64,6 +65,7 @@ import {
   fromBase64,
   fromHex,
   generateBalanceProofChallenge,
+  PAUSE_HARD_FREEZE,
   pickRandomLaneId,
   recommendedTransactCuLimit,
   reconstructWitness,
@@ -92,7 +94,7 @@ type DemoMode = 'wallet' | 'sandbox' | 'verify'
 interface DevnetPoolSnapshot {
   error?: string
   initialized?: boolean
-  paused?: boolean
+  paused?: boolean | number
   activeLanes?: number
   rootsPda?: string
   relayerAvailable?: boolean
@@ -432,7 +434,7 @@ export function DevnetDemoExperience() {
       leafIdx: note.leafIndex,
       rootHistory: history,
       rootSnapshot: snapshot,
-      viewSk: keys?.viewSk,
+      nk: keys?.nkBytes,
     })
     return {
       ...note,
@@ -479,8 +481,8 @@ export function DevnetDemoExperience() {
       }
 
       if (!broadcastDevnet) {
-        const { tweak, blinding, memo } = encryptNoteMemo(
-          keys.viewPk,
+        const { tweak, blinding, memo } = encryptSelfNoteMemo(
+          keys.nkBytes,
           crypto.getRandomValues(new Uint8Array(32)),
           selectedAmount,
           mintBytes,
@@ -490,7 +492,7 @@ export function DevnetDemoExperience() {
         const commitment = computeNoteCommitment(stealthOwner, assetId, selectedAmount, blinding)
         const dec = tryDecryptAndVerifyMemo(fvk, memo, frToBeBytes(commitment))
         if (!dec || dec.amount !== selectedAmount) {
-          throw new Error('Local X25519 ChaCha20-Poly1305 memo verification failed')
+          throw new Error('Local symmetric ChaCha20-Poly1305 self-memo verification failed')
         }
 
         const laneId = 0
@@ -675,7 +677,11 @@ export function DevnetDemoExperience() {
           )
         }
         if (pool.paused) {
-          throw new Error('Devnet Pool #0 is currently paused; private spends are temporarily disabled')
+          throw new Error(
+            pool.paused === PAUSE_HARD_FREEZE
+              ? 'Devnet Pool #0 is hard-frozen (PAUSE_HARD_FREEZE); all live spends are frozen'
+              : 'Devnet Pool #0 is currently paused; private spends are temporarily disabled',
+          )
         }
         relayerPayer = pool.relayerAddress
         setDevnetRelayerAddress(pool.relayerAddress)
@@ -721,7 +727,7 @@ export function DevnetDemoExperience() {
       const transferPid = sandboxMemoText.trim() ? encodePaymentId(sandboxMemoText.trim()) : undefined
       const m0 = encryptNoteMemo(recKeys.viewPk, crypto.getRandomValues(new Uint8Array(32)), sendAmt, mintBytes, transferPid)
       const recOwner = deriveStealthOwner(recKeys.spendPk, m0.tweak)
-      const m1 = encryptNoteMemo(keys.viewPk, crypto.getRandomValues(new Uint8Array(32)), changeAmt, mintBytes)
+      const m1 = encryptSelfNoteMemo(keys.nkBytes, crypto.getRandomValues(new Uint8Array(32)), changeAmt, mintBytes)
       const chOwner = deriveStealthOwner(keys.spendPk, m1.tweak)
       const dummyKeys = deriveKeysFromSeed(crypto.getRandomValues(new Uint8Array(32)))
       const m2 = encryptNoteMemo(dummyKeys.viewPk, crypto.getRandomValues(new Uint8Array(32)), 0n, mintBytes)

@@ -1,4 +1,4 @@
-//! Builders for all 9 Audren v1 instructions (`0x00..=0x08`) and exact `ctx_hash` transcripts.
+//! Builders for all 10 Audren v1 instructions (`0x00..=0x09`) and exact `ctx_hash` transcripts.
 
 use std::collections::BTreeSet;
 
@@ -13,10 +13,12 @@ use audren_core::{
         EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS, EXEC_FLAG_EXTENDED, EXEC_FLAG_FEE_ON_OUTPUT,
         EXEC_FLAG_NATIVE_SOL_IN, EXEC_FLAG_REFUND_LEFTOVER, EXEC_FLAG_ZERO_OUTPUT,
         GROTH16_PROOF_LEN, OPEN_PAGE_KIND_MEMO, OPEN_PAGE_KIND_NULLIFIER, OPEN_PAGE_KIND_SUBROOT,
-        OPEN_PAGE_KIND_SUBTREE, OPEN_PAGE_WIRE_LEN, TAG_DEPOSIT, TAG_EXEC_VIA_ESCROW,
-        TAG_INIT_LANE, TAG_INIT_POOL, TAG_INIT_ROOT_HISTORY, TAG_OPEN_PAGE, TAG_SET_PAUSED,
-        TAG_TRANSACT, TAG_UPDATE_POOL, UPDATE_POOL_ACCEPT_AUTHORITY, UPDATE_POOL_PARAMS,
-        UPDATE_POOL_PROPOSE_AUTHORITY, UPDATE_POOL_RENOUNCE_AUTHORITY, WITHDRAW_FLAG_UNWRAP_WSOL,
+        OPEN_PAGE_KIND_SUBTREE, OPEN_PAGE_WIRE_LEN, PAUSE_HARD_FREEZE, SOUNDNESS_CANARY_DOMAIN,
+        TAG_DEPOSIT, TAG_EXEC_VIA_ESCROW, TAG_INIT_LANE, TAG_INIT_POOL, TAG_INIT_ROOT_HISTORY,
+        TAG_OPEN_PAGE, TAG_SET_PAUSED, TAG_TRANSACT, TAG_TRIP_SOUNDNESS_CANARY, TAG_UPDATE_POOL,
+        UPDATE_POOL_ACCEPT_AUTHORITY, UPDATE_POOL_PARAMS, UPDATE_POOL_PROPOSE_AUTHORITY,
+        UPDATE_POOL_RENOUNCE_AUTHORITY, UPDATE_POOL_SET_GUARDIAN, UPDATE_POOL_SET_VAULT_GUARD,
+        WITHDRAW_FLAG_UNWRAP_WSOL,
     },
     layout::{
         DYN_MEMO_HEAD_LEN, MAX_LEAVES_PER_LANE, MEMO_CT_LEN, MEMO_ENTRY_WIRE_LEN,
@@ -26,8 +28,9 @@ use audren_core::{
     CU_LIMIT_EXEC_VIA_ESCROW_BASE, CU_LIMIT_INIT_LANE, CU_LIMIT_INIT_POOL,
     CU_LIMIT_INIT_ROOT_HISTORY, CU_LIMIT_OPEN_PAGE, CU_LIMIT_TRANSACT_FULL_EXIT,
     CU_LIMIT_TRANSACT_PRIVATE, CU_LIMIT_TRANSACT_WITHDRAW, CU_LIMIT_TRANSACT_WITHDRAW_HOOK,
-    EPOCH_RING_LEN, MAX_ROOT_EPOCH_INTERVAL, NUM_ESCROW_SHARDS, NUM_LANES, ROOT_RING_EPOCH,
-    ROOT_RING_SLOT, SLOT_RING_LEN, SYSTEM_PROGRAM_ID, WSOL_MINT,
+    CU_LIMIT_TRIP_SOUNDNESS_CANARY, EPOCH_RING_LEN, MAX_ROOT_EPOCH_INTERVAL,
+    MAX_VAULT_GUARD_WINDOW_SLOTS, NUM_ESCROW_SHARDS,
+    NUM_LANES, ROOT_RING_EPOCH, ROOT_RING_SLOT, SLOT_RING_LEN, SYSTEM_PROGRAM_ID, WSOL_MINT,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -35,9 +38,10 @@ use solana_address::Address;
 
 use crate::{
     pda::{
-        derive_escrow_pda, derive_lane_pda, derive_lane_rent_pda, derive_memo_pda,
-        derive_nf_page_pda, derive_nullifier_pda, derive_pool_pda, derive_roots_pda,
-        derive_subroot_pda, derive_subtree_pda, derive_unwrap_pda, derive_vault_auth_pda,
+        derive_escrow_pda, derive_guardian_pda, derive_lane_pda, derive_lane_rent_pda,
+        derive_memo_pda, derive_nf_page_pda, derive_nullifier_pda, derive_pool_pda,
+        derive_roots_pda, derive_subroot_pda, derive_subtree_pda, derive_unwrap_pda,
+        derive_vault_auth_pda, derive_vault_guard_pda,
     },
     router::prepare_escrow_accounts_for_audren,
     ClientError,
@@ -87,6 +91,17 @@ pub enum UpdatePoolAction {
     },
     AcceptAuthority,
     RenounceAuthority,
+    SetGuardian {
+        guardian: Address,
+    },
+    SetVaultGuard {
+        mint: Address,
+        enabled: bool,
+        max_outflow: u64,
+        window_slots: u64,
+        max_single_tx: u64,
+        reset_used: bool,
+    },
 }
 
 /// Lookahead thresholds (`>= 90%` full) for zero-crank proactive `OpenPage` prepending.
@@ -1244,7 +1259,7 @@ pub fn compute_exec_ctx_hash(
 }
 
 // =============================================================================
-// 9 Canonical Audren v1 Instruction Builders (0x00..=0x08)
+// 10 Canonical Audren v1 Instruction Builders (0x00..=0x09)
 // =============================================================================
 
 pub fn try_build_init_pool(
@@ -1809,6 +1824,10 @@ pub fn try_build_transact(
         } else {
             AudrenAccountMeta::readonly(relayer_fee_recipient, false)
         });
+        accounts.push(AudrenAccountMeta::writable(
+            derive_vault_guard_pda(&program_id, pool_id, &mint).0,
+            false,
+        ));
         if unwrap_wsol {
             accounts.push(AudrenAccountMeta::writable(
                 derive_unwrap_pda(&program_id, pool_id, nf0).0,
@@ -2122,6 +2141,10 @@ pub fn try_build_exec_via_escrow_v2(
     accounts.push(AudrenAccountMeta::writable(v_in, false));
     accounts.push(AudrenAccountMeta::writable(e_in, false));
     accounts.push(AudrenAccountMeta::readonly(tp_in, false));
+    accounts.push(AudrenAccountMeta::writable(
+        derive_vault_guard_pda(&program_id, pool_id, &m_in).0,
+        false,
+    ));
     if !options.fee_on_output {
         if let Some(fee_r) = fee_recipient {
             accounts.push(AudrenAccountMeta::writable(fee_r, false));
@@ -2350,24 +2373,51 @@ pub fn build_exec_via_escrow(
     .expect("valid ExecViaEscrow parameters")
 }
 
-pub fn build_set_paused(
+/// Build `SetPaused` (`TAG_SET_PAUSED = 0x07`, `6 B`).
+/// `pause_level`: `0` (`PAUSE_OPEN`), `1` (`PAUSE_SOFT`), or `2` (`PAUSE_HARD_FREEZE`).
+/// Set `use_guardian_pda = true` when signing with the pool's escalation-only `PoolGuardian`.
+pub fn try_build_set_paused(
     program_id: Address,
-    authority: Address,
+    signer: Address,
     pool_id: u32,
-    paused: bool,
-) -> AudrenInstruction {
+    pause_level: u8,
+    use_guardian_pda: bool,
+) -> Result<AudrenInstruction, ClientError> {
+    if pause_level > PAUSE_HARD_FREEZE {
+        return Err(ClientError::InvalidEncoding(
+            "pause_level must be 0 (open), 1 (soft), or 2 (hard_freeze)",
+        ));
+    }
     let mut data = Vec::with_capacity(6);
     data.push(TAG_SET_PAUSED);
     data.extend_from_slice(&pool_id.to_le_bytes());
-    data.push(u8::from(paused));
-    AudrenInstruction {
-        program_id: program_id.to_bytes(),
-        accounts: vec![
-            AudrenAccountMeta::readonly(authority, true),
-            AudrenAccountMeta::writable(derive_pool_pda(&program_id, pool_id).0, false),
-        ],
-        data,
+    data.push(pause_level);
+    let mut accounts = vec![
+        AudrenAccountMeta::readonly(signer, true),
+        AudrenAccountMeta::writable(derive_pool_pda(&program_id, pool_id).0, false),
+    ];
+    if use_guardian_pda {
+        accounts.push(AudrenAccountMeta::readonly(
+            derive_guardian_pda(&program_id, pool_id).0,
+            false,
+        ));
     }
+    Ok(AudrenInstruction {
+        program_id: program_id.to_bytes(),
+        accounts,
+        data,
+    })
+}
+
+pub fn build_set_paused(
+    program_id: Address,
+    signer: Address,
+    pool_id: u32,
+    pause_level: u8,
+    use_guardian_pda: bool,
+) -> AudrenInstruction {
+    try_build_set_paused(program_id, signer, pool_id, pause_level, use_guardian_pda)
+        .expect("valid SetPaused parameters")
 }
 
 pub fn build_update_pool_params(
@@ -2388,16 +2438,17 @@ pub fn build_update_pool_params(
     )
 }
 
-pub fn build_update_pool(
+pub fn try_build_update_pool(
     program_id: Address,
     signer: Address,
     pool_id: u32,
     action: UpdatePoolAction,
-) -> AudrenInstruction {
+) -> Result<AudrenInstruction, ClientError> {
     let mut data = Vec::with_capacity(38);
     data.push(TAG_UPDATE_POOL);
     data.extend_from_slice(&pool_id.to_le_bytes());
-    match action {
+    let pool_pda = derive_pool_pda(&program_id, pool_id).0;
+    let accounts = match action {
         UpdatePoolAction::UpdateParams {
             note_rent_fee,
             nf_rent_fee,
@@ -2405,26 +2456,149 @@ pub fn build_update_pool(
             data.push(UPDATE_POOL_PARAMS);
             data.extend_from_slice(&note_rent_fee.to_le_bytes());
             data.extend_from_slice(&nf_rent_fee.to_le_bytes());
+            vec![
+                AudrenAccountMeta::readonly(signer, true),
+                AudrenAccountMeta::writable(pool_pda, false),
+            ]
         }
         UpdatePoolAction::ProposeAuthority { pending_authority } => {
             data.push(UPDATE_POOL_PROPOSE_AUTHORITY);
             data.extend_from_slice(pending_authority.as_ref());
+            vec![
+                AudrenAccountMeta::readonly(signer, true),
+                AudrenAccountMeta::writable(pool_pda, false),
+            ]
         }
         UpdatePoolAction::AcceptAuthority => {
             data.push(UPDATE_POOL_ACCEPT_AUTHORITY);
+            vec![
+                AudrenAccountMeta::readonly(signer, true),
+                AudrenAccountMeta::writable(pool_pda, false),
+            ]
         }
         UpdatePoolAction::RenounceAuthority => {
             data.push(UPDATE_POOL_RENOUNCE_AUTHORITY);
+            vec![
+                AudrenAccountMeta::readonly(signer, true),
+                AudrenAccountMeta::writable(pool_pda, false),
+            ]
         }
-    }
-    AudrenInstruction {
+        UpdatePoolAction::SetGuardian { guardian } => {
+            data.push(UPDATE_POOL_SET_GUARDIAN);
+            data.extend_from_slice(guardian.as_ref());
+            vec![
+                AudrenAccountMeta::writable(signer, true),
+                AudrenAccountMeta::readonly(pool_pda, false),
+                AudrenAccountMeta::writable(derive_guardian_pda(&program_id, pool_id).0, false),
+                AudrenAccountMeta::readonly(sys_id(), false),
+            ]
+        }
+        UpdatePoolAction::SetVaultGuard {
+            mint,
+            enabled,
+            max_outflow,
+            window_slots,
+            max_single_tx,
+            reset_used,
+        } => {
+            if enabled
+                && (max_outflow == 0
+                    || window_slots == 0
+                    || window_slots > MAX_VAULT_GUARD_WINDOW_SLOTS
+                    || (max_single_tx > 0 && max_single_tx > max_outflow))
+            {
+                return Err(ClientError::InvalidEncoding(
+                    "enabled VaultGuard requires max_outflow > 0, 0 < window_slots <= MAX_VAULT_GUARD_WINDOW_SLOTS, and max_single_tx <= max_outflow",
+                ));
+            }
+            data.push(UPDATE_POOL_SET_VAULT_GUARD);
+            data.push(u8::from(enabled));
+            data.extend_from_slice(&max_outflow.to_le_bytes());
+            data.extend_from_slice(&window_slots.to_le_bytes());
+            data.extend_from_slice(&max_single_tx.to_le_bytes());
+            data.push(u8::from(reset_used));
+            vec![
+                AudrenAccountMeta::writable(signer, true),
+                AudrenAccountMeta::readonly(pool_pda, false),
+                AudrenAccountMeta::writable(
+                    derive_vault_guard_pda(&program_id, pool_id, &mint).0,
+                    false,
+                ),
+                AudrenAccountMeta::readonly(mint, false),
+                AudrenAccountMeta::readonly(sys_id(), false),
+            ]
+        }
+    };
+    Ok(AudrenInstruction {
         program_id: program_id.to_bytes(),
-        accounts: vec![
-            AudrenAccountMeta::readonly(signer, true),
-            AudrenAccountMeta::writable(derive_pool_pda(&program_id, pool_id).0, false),
-        ],
+        accounts,
         data,
-    }
+    })
+}
+
+pub fn build_update_pool(
+    program_id: Address,
+    signer: Address,
+    pool_id: u32,
+    action: UpdatePoolAction,
+) -> AudrenInstruction {
+    try_build_update_pool(program_id, signer, pool_id, action)
+        .expect("valid UpdatePool parameters")
+}
+
+/// Compute the canonical BN254 Fr public input for `TripSoundnessCanary` (`TAG_TRIP_SOUNDNESS_CANARY = 0x09`):
+/// `mask_to_fr_be(SHA-256("audren/v1/soundness_canary" || program_id || pool_id_le4 || vk_id))`.
+pub fn compute_soundness_canary_public_input(
+    program_id: &Address,
+    pool_id: u32,
+    vk_id: u8,
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(SOUNDNESS_CANARY_DOMAIN);
+    h.update(program_id.as_ref());
+    h.update(pool_id.to_le_bytes());
+    h.update([vk_id]);
+    audren_core::mask_to_fr_be(h.finalize().into())
+}
+
+/// Build permissionless `TripSoundnessCanary` (`TAG_TRIP_SOUNDNESS_CANARY = 0x09`, `198 B`, 1 account).
+/// Anyone presenting a valid Groth16 proof for `compute_soundness_canary_public_input` immediately
+/// hard-freezes `PoolState.paused = PAUSE_HARD_FREEZE` (`2`).
+pub fn try_build_trip_soundness_canary(
+    program_id: Address,
+    pool_id: u32,
+    vk_id: u8,
+    proof_192: &[u8; GROTH16_PROOF_LEN],
+) -> Result<AudrenInstruction, ClientError> {
+    let mut data = Vec::with_capacity(6 + GROTH16_PROOF_LEN);
+    data.push(TAG_TRIP_SOUNDNESS_CANARY);
+    data.extend_from_slice(&pool_id.to_le_bytes());
+    data.push(vk_id);
+    data.extend_from_slice(proof_192);
+    Ok(AudrenInstruction {
+        program_id: program_id.to_bytes(),
+        accounts: vec![AudrenAccountMeta::writable(
+            derive_pool_pda(&program_id, pool_id).0,
+            false,
+        )],
+        data,
+    })
+}
+
+pub fn build_trip_soundness_canary(
+    program_id: Address,
+    pool_id: u32,
+    vk_id: u8,
+    proof_192: &[u8; GROTH16_PROOF_LEN],
+) -> AudrenInstruction {
+    try_build_trip_soundness_canary(program_id, pool_id, vk_id, proof_192)
+        .expect("valid TripSoundnessCanary parameters")
+}
+
+/// Recommended Compute Unit limit for `TripSoundnessCanary` (`TAG_TRIP_SOUNDNESS_CANARY = 0x09`).
+#[inline]
+pub const fn recommended_cu_limit_trip_soundness_canary() -> u32 {
+    CU_LIMIT_TRIP_SOUNDNESS_CANARY
 }
 
 #[cfg(test)]
