@@ -87,8 +87,11 @@ jobs:
           assert d.get('spec') == 'audren-gateway/v1' and d.get('configured') is True, d
           assert d.get('cluster') == '${cluster}' and d.get('feeModel') == '${model}', d
           assert d.get('balanceSol') is None, 'Gateway must never expose hot balance'
-          assert d.get('policy', {}).get('addressScreening') is True, d
+          assert d.get('policy', {}).get('screeningEnabled') is True, d
+          assert 'addressScreening' not in d.get('policy', {}), d
           assert d.get('policy', {}).get('geoRestricted') is True, d
+          assert d.get('rentSchedule', {}).get('noteRentPerLeafLamports'), d
+          assert 'pageRentPerNoteLamports' not in d.get('rentSchedule', {}), d
           print('Gateway /v1/info OK:', '${url}', d['feeModel'], d['relayerPubkey'])
           "
           done
