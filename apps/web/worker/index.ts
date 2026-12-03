@@ -3268,7 +3268,7 @@ async function handleDevnetRelaySubmit(request: Request, env: Env): Promise<Resp
     computeUnitLimit?: number
   }>(request)
   if (body?.cluster && body.cluster !== 'devnet') {
-    return jsonResponse({ error: 'apps/web only relays Devnet sandbox transactions; use relay.audren.xyz for Mainnet' }, 403)
+    return jsonResponse({ error: 'apps/web only relays Devnet sandbox transactions; use gateway.audren.xyz for Mainnet' }, 403)
   }
   if (
     !body?.instructionDataB64 ||

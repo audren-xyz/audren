@@ -784,14 +784,20 @@ def main() -> None:
     assert "@audren-xyz/sdk" in web_crypto_txt, "apps/web/lib/audren-crypto.ts must re-export from @audren-xyz/sdk"
     assert len(web_crypto_txt) < 3000, f"apps/web/lib/audren-crypto.ts looks duplicated ({len(web_crypto_txt)} B)"
 
-    # 18. Cross-SDK DEFAULT_RELAY_URL, UniFFI -> Swift/Kotlin binding parity & zero dead doc APIs
-    rust_relay_m = re.search(r'pub const DEFAULT_RELAY_URL:\s*&str\s*=\s*"([^"]+)"', rust_router)
-    assert rust_relay_m, "Missing DEFAULT_RELAY_URL in crates/client/src/router.rs"
+    # 18. Cross-SDK DEFAULT_GATEWAY_URL / DEFAULT_RELAY_URL, UniFFI -> Swift/Kotlin binding parity & zero dead doc APIs
+    rust_gw_m = re.search(r'pub const DEFAULT_GATEWAY_URL:\s*&str\s*=\s*"([^"]+)"', rust_router)
+    assert rust_gw_m, "Missing DEFAULT_GATEWAY_URL in crates/client/src/router.rs"
+    assert re.search(r'pub const DEFAULT_RELAY_URL:\s*&str\s*=\s*DEFAULT_GATEWAY_URL\s*;', rust_router), (
+        "DEFAULT_RELAY_URL in crates/client/src/router.rs must alias DEFAULT_GATEWAY_URL"
+    )
     ts_relayer = (ROOT / "packages" / "sdk" / "src" / "relayer.ts").read_text(encoding="utf-8")
-    ts_relay_m = re.search(r"export const AUDREN_DEFAULT_RELAY_URL = '([^']+)'", ts_relayer)
-    assert ts_relay_m, "Missing AUDREN_DEFAULT_RELAY_URL in packages/sdk/src/relayer.ts"
-    assert rust_relay_m.group(1) == ts_relay_m.group(1) == "https://relay.audren.xyz", (
-        f"Default relay URL drifted: rust={rust_relay_m.group(1)} ts={ts_relay_m.group(1)}"
+    ts_gw_m = re.search(r"export const AUDREN_DEFAULT_GATEWAY_URL = '([^']+)'", ts_relayer)
+    assert ts_gw_m, "Missing AUDREN_DEFAULT_GATEWAY_URL in packages/sdk/src/relayer.ts"
+    assert "export const AUDREN_DEFAULT_RELAY_URL = AUDREN_DEFAULT_GATEWAY_URL;" in ts_relayer, (
+        "AUDREN_DEFAULT_RELAY_URL in packages/sdk/src/relayer.ts must alias AUDREN_DEFAULT_GATEWAY_URL"
+    )
+    assert rust_gw_m.group(1) == ts_gw_m.group(1) == "https://gateway.audren.xyz", (
+        f"Default gateway URL drifted: rust={rust_gw_m.group(1)} ts={ts_gw_m.group(1)}"
     )
 
     ffi_src = (ROOT / "crates" / "audren-ffi" / "src" / "lib.rs").read_text(encoding="utf-8")

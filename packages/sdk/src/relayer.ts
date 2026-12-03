@@ -1,6 +1,6 @@
 /**
- * HTTP client for any Audren Gateway / Privacy Relayer (`https://relay.audren.xyz`,
- * `https://gateway.audren.xyz`, `https://devnet-relay.audren.xyz`, or self-hosted).
+ * HTTP client for any Audren Gateway (`https://gateway.audren.xyz`,
+ * `https://devnet-relay.audren.xyz`, or any self-hosted `audren-gateway/v1` endpoint).
  *
  * Supports all three on-chain fee settlement modes:
  * 1. `transfer` (`ASSET_MODE_PRIVATE`): shielded `cm2` fee note verified via gateway read-only FVK.
@@ -220,7 +220,7 @@ const MULTI_TENANT_PUBLIC_SUFFIXES = new Set([
 /**
  * Validates that an advertised Gateway `policy.holdingsGate.verifierDomain` belongs to the
  * Gateway URL's own origin (exact hostname match or non-shared parent domain, e.g.
- * `relay.audren.xyz` -> `audren.xyz`). Prevents malicious custom Gateways from harvesting
+ * `gateway.audren.xyz` -> `audren.xyz`). Prevents malicious custom Gateways from harvesting
  * stateless VIP proofs for unrelated victim verifier domains.
  */
 export function isGatewayVerifierDomainAllowed(
@@ -500,8 +500,9 @@ export interface RelaySubmitResponse {
   [key: string]: unknown;
 }
 
-export const AUDREN_DEFAULT_RELAY_URL = 'https://relay.audren.xyz';
 export const AUDREN_DEFAULT_GATEWAY_URL = 'https://gateway.audren.xyz';
+/** Backwards-compatible alias for {@link AUDREN_DEFAULT_GATEWAY_URL}. */
+export const AUDREN_DEFAULT_RELAY_URL = AUDREN_DEFAULT_GATEWAY_URL;
 export const DEFAULT_DEVNET_RELAY_URL = 'https://devnet-relay.audren.xyz';
 export const AUDREN_DEFAULT_DEVNET_RELAY_URL = DEFAULT_DEVNET_RELAY_URL;
 export const AUDREN_DEFAULT_RELAY_TIMEOUT_MS = 45_000;
@@ -621,7 +622,7 @@ export class AudrenRelayClient {
   #customFetch?: typeof globalThis.fetch;
 
   constructor(
-    baseUrl: string = AUDREN_DEFAULT_RELAY_URL,
+    baseUrl: string = AUDREN_DEFAULT_GATEWAY_URL,
     options?: AudrenRelayClientOptions,
   ) {
     const trimmed = typeof baseUrl === 'string' ? baseUrl.trim() : '';

@@ -20,7 +20,7 @@ For the complete single-fetch engineering & integration handbook (protocol selec
 
 ## 30-Second Quick Start (Zero API Keys Required for Core Shielding)
 
-- **TypeScript (Web / Node 22+):** `npm install --save-exact @audren-xyz/sdk@1.6.2` (`@audren-xyz/sdk` zero-WASM core + encrypted `payment_id`/URI codecs + Mode 3 pure-JS single-asset & portfolio verifier, `@audren-xyz/sdk/prover` WASM Groth16 prover + `proveHoldings`/`provePortfolioHoldings`/`proveHoldingsForGateway`, `@audren-xyz/sdk/idl` Codama/Anchor IDLs).
+- **TypeScript (Web / Node 22+):** `npm install --save-exact @audren-xyz/sdk@1.6.3` (`@audren-xyz/sdk` zero-WASM core + encrypted `payment_id`/URI codecs + Mode 3 pure-JS single-asset & portfolio verifier, `@audren-xyz/sdk/prover` WASM Groth16 prover + `proveHoldings`/`provePortfolioHoldings`/`proveHoldingsForGateway`, `@audren-xyz/sdk/idl` Codama/Anchor IDLs).
 - **Rust / Swift (iOS/macOS) / Kotlin (Android/JVM):** Clone `audren-xyz/audren` + `audren-xyz/examples` (all 4 SDKs verified byte-for-byte against `spec/test-vectors.json`).
 - **Optional 1-Click Gateway Deploy (Cloudflare Workers):** `https://deploy.workers.cloudflare.com/?url=https://github.com/audren-xyz/gateway/tree/main/cloudflare` (or build a custom policy visually at `https://audren.xyz/gateways/`).
 
@@ -35,7 +35,7 @@ For the complete single-fetch engineering & integration handbook (protocol selec
 - Program Metadata Security PDA: `GU7K3e7p8zUHoKQuQ1fidi9atxQc3UN1e3Q1Xomzs2Lj`
 - OtterSec Verified Build PDA: `FUQpuou8R4iDA5iMVTZiCB6X8uMdWdhSXxgo85Viv4Qt` (`https://verify.osec.io/status/AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`)
 - Mainnet Deployed ELF (`v1.6.0`, 194,496 B): SHA-256 `82a6b1250c7087b1abe64dfd44c9426e00908e642ed5473d5b3ae0502d1aed96`, `solana-verify` hash `6dd997851e9b9b7331405c8f82816458eb00f1d9f3358038c1d56b32527f8d99`, verified commit `ae01c9b67cff9e58e99866b6652665e070bd4318`
-- Mainnet Reference Gateways (optional, replaceable): `https://gateway.audren.xyz` (standalone single-cluster `audren-gateway/v1`), `https://relay.audren.xyz` (hosted multi-cluster endpoint, current `AUDREN_DEFAULT_RELAY_URL`)
+- Mainnet Reference Gateway (optional, replaceable): `https://gateway.audren.xyz` (standalone single-cluster `audren-gateway/v1`, default `AUDREN_DEFAULT_GATEWAY_URL` / `AUDREN_DEFAULT_RELAY_URL`)
 - Devnet Reference Gateway (optional, replaceable): `https://devnet-relay.audren.xyz`
 
 ## Web Documentation & Live Tools

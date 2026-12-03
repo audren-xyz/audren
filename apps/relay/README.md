@@ -106,7 +106,7 @@ pnpm --dir apps/relay deploy:prod                      # Deploy operator gitigno
 ## Empirical end-to-end testing
 
 ```bash
-RELAY_BASE="https://relay.audren.xyz" pnpm --dir apps/relay e2e
+RELAY_BASE="http://localhost:8788" pnpm --dir apps/relay e2e
 ```
 
-Production deployments are also validated automatically via `.github/workflows/deploy.yml` and `.github/workflows/verify-production.yml`.
+Audren's hosted Mainnet and Devnet gateways run standalone [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) (`https://gateway.audren.xyz` and `https://devnet-relay.audren.xyz`, validated automatically via `.github/workflows/verify-production.yml`). Legacy `relay.audren.xyz` has been retired.

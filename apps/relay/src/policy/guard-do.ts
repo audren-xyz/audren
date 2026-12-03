@@ -267,7 +267,7 @@ export function normalizeClientIpForRateLimit(rawIp: string): string {
 }
 
 /**
- * Strongly consistent SQLite Durable Object protecting `relay.audren.xyz`
+ * Strongly consistent SQLite Durable Object protecting `apps/relay`
  * against rent-drain / ping-pong / simulation-spam abuse:
  *   - Ephemeral per-day random 32-byte secret IP-hash salt held STRICTLY in DO memory
  *     (never written to SQLite disk; auto-purged on UTC day rollover and via UTC midnight `alarm()`)

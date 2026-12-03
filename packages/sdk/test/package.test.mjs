@@ -11606,7 +11606,8 @@ test('Audren Gateway v1 SDK readiness: @audren-xyz/sdk/idl split, auth headers, 
   assert.equal(AUDREN_ANCHOR_IDL.instructions.length, 10);
 
   // 2. Canonical URLs and Gateway aliases
-  assert.equal(AUDREN_DEFAULT_RELAY_URL, 'https://relay.audren.xyz');
+  assert.equal(AUDREN_DEFAULT_GATEWAY_URL, 'https://gateway.audren.xyz');
+  assert.equal(AUDREN_DEFAULT_RELAY_URL, 'https://gateway.audren.xyz');
   assert.equal(DEFAULT_DEVNET_RELAY_URL, 'https://devnet-relay.audren.xyz');
   assert.equal(AUDREN_DEFAULT_DEVNET_RELAY_URL, DEFAULT_DEVNET_RELAY_URL);
   assert.equal(AudrenGatewayClient, AudrenRelayClient);
@@ -13272,9 +13273,9 @@ test('v1.5.0 SDK hardening: AUD1RFD1 refund memos, neutral ExecViaEscrow flags, 
 
   // 5. AudrenRelayClient baseUrl validation & ambiguous submit rejection + store.unspentNotes base58
   assert.throws(() => new AudrenRelayClient('http://evil.example.com'));
-  assert.throws(() => new AudrenRelayClient('https://user:pass@relay.audren.xyz'));
+  assert.throws(() => new AudrenRelayClient('https://user:pass@gateway.audren.xyz'));
   assert.doesNotThrow(() => new AudrenRelayClient('http://localhost:8787'));
-  const rc = new AudrenRelayClient('https://relay.audren.xyz');
+  const rc = new AudrenRelayClient('https://gateway.audren.xyz');
   await assert.rejects(() =>
     rc.submitRelayedInstruction({
       instructionDataB64: 'AQID',
@@ -13341,16 +13342,16 @@ test('SDK v1.5.11 hardening: relay attribution, payment_id codecs/URI, portfolio
   assert.equal(decodeAudrenProgramError(audrenErr)?.code, 6012);
 
   // 2. P1-6: AudrenRelayClient timeoutMs validation/clamping, strict holdingsProof validation, holdingsProof: null override & options on getStats
-  assert.throws(() => new AudrenRelayClient('https://relay.audren.xyz', { timeoutMs: -1 }), RangeError);
-  assert.throws(() => new AudrenRelayClient('https://relay.audren.xyz', { timeoutMs: Number.NaN }), RangeError);
-  const clampedClient = new AudrenRelayClient('https://relay.audren.xyz', { timeoutMs: 9_999_999_999 });
+  assert.throws(() => new AudrenRelayClient('https://gateway.audren.xyz', { timeoutMs: -1 }), RangeError);
+  assert.throws(() => new AudrenRelayClient('https://gateway.audren.xyz', { timeoutMs: Number.NaN }), RangeError);
+  const clampedClient = new AudrenRelayClient('https://gateway.audren.xyz', { timeoutMs: 9_999_999_999 });
   assert.equal(clampedClient.timeoutMs, 2_147_483_647);
   assert.throws(
-    () => new AudrenRelayClient('https://relay.audren.xyz', { holdingsProof: 'not-a-valid-proof!!!' }),
+    () => new AudrenRelayClient('https://gateway.audren.xyz', { holdingsProof: 'not-a-valid-proof!!!' }),
     AudrenBalanceProofError,
   );
   assert.throws(
-    () => new AudrenRelayClient('https://relay.audren.xyz', { holdingsProof: '   ' }),
+    () => new AudrenRelayClient('https://gateway.audren.xyz', { holdingsProof: '   ' }),
     AudrenBalanceProofError,
   );
 
@@ -13717,7 +13718,7 @@ test('SDK v1.5.11 hardening: relay attribution, payment_id codecs/URI, portfolio
 
   // P1-6: holdingsProof: null clears constructor default header on per-request call + getStats accepts options
   let seenHeaders = null;
-  const hdrClient = new AudrenRelayClient('https://relay.audren.xyz', {
+  const hdrClient = new AudrenRelayClient('https://gateway.audren.xyz', {
     holdingsProof: portfolio.headers[0],
     fetch: async (_url, init) => {
       seenHeaders = new Headers(init?.headers);

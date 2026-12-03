@@ -1,5 +1,5 @@
 /**
- * Live Empirical E2E Verifier for `audren-relay` (`https://relay.audren.xyz`).
+ * Live Empirical E2E Verifier for a self-hosted `apps/relay` multi-cluster worker.
  *
  * Verifies every production relayer surface empirically against live RPC & aggregators:
  *   1. `/health`, `/v1/info?cluster=mainnet`, `/v1/info?cluster=devnet`, `/v1/aggregators`, `/v1/stats`
@@ -34,7 +34,7 @@ import { USDC_MAINNET_MINT_STR, toBase64 } from '../src/solana/codec'
 
 const WSOL_MINT_STR = WSOL_MINT
 
-const RELAY_BASE = (process.env.RELAY_BASE ?? 'https://relay.audren.xyz').replace(/\/+$/, '')
+const RELAY_BASE = (process.env.RELAY_BASE ?? 'http://localhost:8788').replace(/\/+$/, '')
 
 function assert(cond: unknown, msg: string): asserts cond {
   if (!cond) throw new Error(`ASSERTION FAILED: ${msg}`)

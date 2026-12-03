@@ -19,12 +19,15 @@ use crate::{
     ClientError,
 };
 
-/// Default public reference Mainnet Audren Gateway / Privacy Relayer endpoint (optional — Audren
-/// is permissionless and supports direct self-pay, ephemeral one-time wallets, or any self-hosted
-/// Gateway implementing `audren-gateway/v1`).
-pub const DEFAULT_RELAY_URL: &str = "https://relay.audren.xyz";
+/// Default public reference Mainnet Audren Gateway endpoint (optional — Audren is permissionless
+/// and supports direct self-pay, ephemeral one-time wallets, or any self-hosted Gateway implementing
+/// `audren-gateway/v1`).
+pub const DEFAULT_GATEWAY_URL: &str = "https://gateway.audren.xyz";
 
-/// Default isolated Devnet Audren Gateway / Privacy Relayer endpoint.
+/// Backwards-compatible alias for [`DEFAULT_GATEWAY_URL`].
+pub const DEFAULT_RELAY_URL: &str = DEFAULT_GATEWAY_URL;
+
+/// Default isolated Devnet Audren Gateway endpoint.
 pub const DEFAULT_DEVNET_RELAY_URL: &str = "https://devnet-relay.audren.xyz";
 
 /// DEX venues excluded from Jupiter CPI routes executed via PDA `invoke_signed` in `ExecViaEscrow`
@@ -584,7 +587,8 @@ mod tests {
 
     #[test]
     fn default_gateway_urls_match_canonical_endpoints() {
-        assert_eq!(DEFAULT_RELAY_URL, "https://relay.audren.xyz");
+        assert_eq!(DEFAULT_GATEWAY_URL, "https://gateway.audren.xyz");
+        assert_eq!(DEFAULT_RELAY_URL, "https://gateway.audren.xyz");
         assert_eq!(DEFAULT_DEVNET_RELAY_URL, "https://devnet-relay.audren.xyz");
     }
 

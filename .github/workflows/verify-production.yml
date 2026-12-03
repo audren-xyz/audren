@@ -22,7 +22,7 @@ defaults:
 
 jobs:
   verify-live:
-    name: Live Web, Relayer, WASM & On-Chain Verification
+    name: Live Web, Gateways, WASM & On-Chain Verification
     if: >-
       github.event_name != 'workflow_run' ||
       github.event.workflow_run.conclusion == 'success'
@@ -67,35 +67,6 @@ jobs:
           REPO_PW=$(sha256sum apps/web/public/wasm/prover-worker.js | awk '{print $1}')
           echo "Prover Worker SHA-256: live=$LIVE_PW repo=$REPO_PW"
           test "$LIVE_PW" = "$REPO_PW"
-      - name: Verify live relay.audren.xyz health, version, info & cluster liquidity
-        run: |
-          set -euo pipefail
-          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors https://relay.audren.xyz/health | python3 -c "
-          import json, re, sys
-          d = json.load(sys.stdin)
-          proto = open('apps/web/lib/protocol.ts', encoding='utf-8').read()
-          m_dep = re.search(r\"deployedReleaseTag:\s*'v([0-9]+\.[0-9]+\.[0-9]+)'\", proto)
-          assert m_dep, 'deployedReleaseTag not found in protocol.ts'
-          relay_ver = json.load(open('apps/relay/package.json', encoding='utf-8'))['version']
-          expected_versions = {m_dep.group(1), relay_ver}
-          assert d.get('ok') is True, d
-          assert d.get('version') in expected_versions, (d.get('version'), sorted(expected_versions))
-          assert d.get('programId') == 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', d
-          assert d.get('rootsPda') == '249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7', d
-          print('Relay health OK:', d['version'], d['domain'])
-          "
-          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "https://relay.audren.xyz/v1/info?cluster=mainnet" | python3 -c "
-          import json, sys
-          d = json.load(sys.stdin)
-          assert d.get('ok') is True and d.get('configured') is True, d
-          assert d.get('spec') == 'audren-gateway/v1', d
-          assert d.get('balanceSol') is None, 'Relay must not expose hot balanceSol publicly'
-          assert d['clusters']['mainnet']['configured'] is True, d
-          assert d['clusters']['devnet']['configured'] is True, d
-          assert d['clusters']['mainnet']['balanceSol'] is None, d
-          assert d['clusters']['devnet']['balanceSol'] is None, d
-          print('Relay /v1/info OK: mainnet=', d['clusters']['mainnet']['relayerPubkey'], 'devnet=', d['clusters']['devnet']['relayerPubkey'])
-          "
       - name: Verify live standalone Gateways (gateway.audren.xyz & devnet-relay.audren.xyz)
         run: |
           set -euo pipefail

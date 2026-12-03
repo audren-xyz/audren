@@ -13,12 +13,10 @@ on:
       target:
         description: 'Workers to deploy'
         required: true
-        default: 'all'
+        default: 'web'
         type: choice
         options:
-          - all
           - web
-          - relay
 
 concurrency:
   group: deploy-production
@@ -38,7 +36,6 @@ jobs:
     timeout-minutes: 5
     environment: production
     outputs:
-      deploy_relay: ${{ steps.check.outputs.deploy_relay }}
       deploy_web: ${{ steps.check.outputs.deploy_web }}
     steps:
       - name: Validate Cloudflare CI/CD secrets
@@ -47,21 +44,13 @@ jobs:
           HAS_CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
           HAS_CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
           HAS_WEB_CFG: ${{ secrets.WRANGLER_WEB_PROD_CONFIG != '' }}
-          HAS_RELAY_CFG: ${{ secrets.WRANGLER_RELAY_PROD_CONFIG != '' }}
-          TARGET: ${{ github.event.inputs.target || 'all' }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          WANT_RELAY=false
-          WANT_WEB=false
-          if [[ "$TARGET" == "all" || "$TARGET" == "relay" ]]; then WANT_RELAY=true; fi
-          if [[ "$TARGET" == "all" || "$TARGET" == "web" ]]; then WANT_WEB=true; fi
-
           MISSING=()
           [[ "$HAS_CF_TOKEN" != "true" ]] && MISSING+=("CLOUDFLARE_API_TOKEN")
           [[ "$HAS_CF_ACCOUNT" != "true" ]] && MISSING+=("CLOUDFLARE_ACCOUNT_ID")
-          [[ "$WANT_WEB" == "true" && "$HAS_WEB_CFG" != "true" ]] && MISSING+=("WRANGLER_WEB_PROD_CONFIG")
-          [[ "$WANT_RELAY" == "true" && "$HAS_RELAY_CFG" != "true" ]] && MISSING+=("WRANGLER_RELAY_PROD_CONFIG")
+          [[ "$HAS_WEB_CFG" != "true" ]] && MISSING+=("WRANGLER_WEB_PROD_CONFIG")
 
           if [[ ${#MISSING[@]} -gt 0 ]]; then
             echo "### Production CD Skipped (Missing GitHub \`production\` Environment Secrets)" >> "$GITHUB_STEP_SUMMARY"
@@ -74,56 +63,11 @@ jobs:
               exit 1
             fi
             echo "::warning::Production CD skipped on workflow_run because secret(s) are unset: ${MISSING[*]}"
-            echo "deploy_relay=false" >> "$GITHUB_OUTPUT"
             echo "deploy_web=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          echo "deploy_relay=$WANT_RELAY" >> "$GITHUB_OUTPUT"
-          echo "deploy_web=$WANT_WEB" >> "$GITHUB_OUTPUT"
-
-  deploy-relay:
-    name: Deploy relay.audren.xyz
-    needs: preflight
-    if: needs.preflight.outputs.deploy_relay == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    environment:
-      name: production
-      url: https://relay.audren.xyz
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
-      - uses: pnpm/action-setup@v6
-        with:
-          version: 10
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '22'
-      - name: Install, verify & deploy audren-relay
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          WRANGLER_RELAY_PROD_CONFIG: ${{ secrets.WRANGLER_RELAY_PROD_CONFIG }}
-        run: |
-          set -euo pipefail
-          pnpm --dir apps/relay install --frozen-lockfile
-          pnpm --dir apps/relay typecheck
-          pnpm --dir apps/relay test
-          umask 077
-          printf '%s\n' "$WRANGLER_RELAY_PROD_CONFIG" > apps/relay/wrangler.prod.jsonc
-          trap 'rm -f apps/relay/wrangler.prod.jsonc' EXIT
-          (cd apps/relay && CI=1 pnpm exec wrangler deploy --config wrangler.prod.jsonc)
-      - name: Post-deploy live relay verification
-        run: |
-          set -euo pipefail
-          sleep 5
-          EXPECTED_VER=$(node -p "require('./apps/relay/package.json').version")
-          HEALTH=$(curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors https://relay.audren.xyz/health)
-          echo "$HEALTH" | grep -q '"ok":true'
-          echo "$HEALTH" | grep -q "\"version\":\"${EXPECTED_VER}\""
-          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "https://relay.audren.xyz/v1/info?cluster=mainnet" | grep -q '"configured":true'
+          echo "deploy_web=true" >> "$GITHUB_OUTPUT"
 
   deploy-web:
     name: Deploy audren.xyz

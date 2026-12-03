@@ -78,9 +78,9 @@ pnpm --dir apps/relay install --frozen-lockfile
 pnpm --dir apps/relay typecheck && pnpm --dir apps/relay test
 pnpm --dir apps/relay exec wrangler deploy --dry-run --outdir /tmp/wrangler-relay-dry && rm -rf /tmp/wrangler-relay-dry
 
-# Production deploy (gitignored wrangler.prod.jsonc) & live smoke checks:
+# Self-hosted deploy (gitignored wrangler.prod.jsonc) & live smoke checks:
 pnpm --dir apps/relay deploy:prod
-RELAY_BASE="https://relay.audren.xyz" pnpm --dir apps/relay e2e
+RELAY_BASE="http://localhost:8788" pnpm --dir apps/relay e2e
 ```
 
-Automated CD (`.github/workflows/deploy.yml`) and 6-hourly live verification (`.github/workflows/verify-production.yml`) also validate `relay.audren.xyz/health` and `/v1/info` after every green `main` CI run.
+Audren's hosted production Gateways run standalone [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) at `https://gateway.audren.xyz` (Mainnet) and `https://devnet-relay.audren.xyz` (Devnet), validated automatically by `.github/workflows/verify-production.yml`; legacy `relay.audren.xyz` has been retired.

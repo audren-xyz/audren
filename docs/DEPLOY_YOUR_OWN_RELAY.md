@@ -13,7 +13,7 @@ The standalone, non-opinionated Gateway v1 reference implementation, normative s
 | Dimension | Standalone [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) (Recommended) | Bundled `apps/relay/` (in `audren-xyz/audren`) |
 |---|---|---|
 | Cluster scope | Single cluster per Worker (`CLUSTER="mainnet"` or `"devnet"`) | Multi-cluster (`?cluster=mainnet\|devnet`) |
-| Hosted references | `https://gateway.audren.xyz` (Mainnet), `https://devnet-relay.audren.xyz` (Devnet) | `https://relay.audren.xyz` (default `AUDREN_DEFAULT_RELAY_URL`) |
+| Hosted references | `https://gateway.audren.xyz` (Mainnet, default `AUDREN_DEFAULT_GATEWAY_URL` / `AUDREN_DEFAULT_RELAY_URL`), `https://devnet-relay.audren.xyz` (Devnet) | Un-deployed open-source multi-cluster template (`relay.audren.xyz` retired in favor of `gateway.audren.xyz`) |
 | Commercial fee models | All 4 (`free`, `onchain`, `offchain`, `hybrid`) + cold `FEE_OWNER_PUBKEY` | Hybrid self-paying + bounded sponsorship |
 | Compliance & VIP hooks | Built-in opt-in GeoIP, API-Key/JWKS JWT, signed R2 OFAC screening, zero-PII R2/webhook audit, + 6 recipes (`holdings-threshold-gate`, `x402`, `kyc`, `realtime-risk-api`, `poi-verifier`, `tiered-toll`) | Core firewall & anti-abuse only |
 | Swap proxy routes | Zero swap API keys needed (pure `audren-gateway/v1`) | Includes `/v1/swap/*` proxy routes for `audren.xyz` |
@@ -199,10 +199,10 @@ All **15 Core Firewall invariants** (strict `Tag 5`/`Tag 6` allowlist, single fe
 
 ---
 
-## Connect Wallets & `@audren-xyz/sdk@1.6.2`
+## Connect Wallets & `@audren-xyz/sdk@1.6.3`
 
 - **Audren Web Vault (`/demo/`):** Click **Use your own gateway** (or open `https://audren.xyz/demo/?gateway=https://your-gateway.workers.dev&cluster=mainnet`), optionally attach a session `x-api-key`, `Bearer` JWT, or Mode 3 `X-Audren-Holdings-Proof` header, and save.
-- **TypeScript SDK (`npm install --save-exact @audren-xyz/sdk@1.6.2`):**
+- **TypeScript SDK (`npm install --save-exact @audren-xyz/sdk@1.6.3`):**
 
 ```ts
 import {

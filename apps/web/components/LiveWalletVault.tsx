@@ -33,7 +33,7 @@ import {
   ASSET_MODE_PRIVATE,
   ASSET_MODE_PUBLIC,
   AUDREN_AUDITED_SWAP_ROUTERS,
-  AUDREN_DEFAULT_RELAY_URL,
+  AUDREN_DEFAULT_GATEWAY_URL,
   AUDREN_PROGRAM_ID,
   CLASSIC_TOKEN_PROGRAM_ID,
   CU_LIMIT_EXEC_VIA_ESCROW_BASE,
@@ -788,16 +788,32 @@ function isAllowedQueryGatewayUrl(raw: string): boolean {
   }
 }
 
+function isRetiredRelayUrl(raw: string): boolean {
+  try {
+    return new URL(raw.trim()).hostname.toLowerCase() === 'relay.audren.xyz'
+  } catch {
+    return false
+  }
+}
+
 function loadSavedRelayForCluster(targetCluster: SolanaCluster, migrateLegacy: boolean): string | null {
   if (typeof window === 'undefined') return null
   const scoped = safeStorageGet('local', getRelayStorageKey(targetCluster))
-  if (scoped && isAllowedRelayUrl(scoped)) return scoped
+  if (scoped) {
+    if (isRetiredRelayUrl(scoped)) {
+      safeStorageRemove('local', getRelayStorageKey(targetCluster))
+    } else if (isAllowedRelayUrl(scoped)) {
+      return scoped
+    }
+  }
   if (migrateLegacy) {
     const legacy = safeStorageGet('local', RELAY_STORAGE_KEY)
-    if (legacy && isAllowedRelayUrl(legacy)) {
-      safeStorageSet('local', getRelayStorageKey(targetCluster), legacy)
+    if (legacy) {
       safeStorageRemove('local', RELAY_STORAGE_KEY)
-      return legacy
+      if (!isRetiredRelayUrl(legacy) && isAllowedRelayUrl(legacy)) {
+        safeStorageSet('local', getRelayStorageKey(targetCluster), legacy)
+        return legacy
+      }
     }
   }
   return null
@@ -1331,7 +1347,7 @@ export function LiveWalletVault({
   const [copiedField, setCopiedField] = useState<string | null>(null)
 
   const defaultMainnetRelay =
-    process.env.NEXT_PUBLIC_AUDREN_RELAY_URL?.trim() || AUDREN_DEFAULT_RELAY_URL
+    process.env.NEXT_PUBLIC_AUDREN_RELAY_URL?.trim() || AUDREN_DEFAULT_GATEWAY_URL
   const defaultDevnetRelay =
     process.env.NEXT_PUBLIC_AUDREN_DEVNET_RELAY_URL?.trim() || DEFAULT_DEVNET_RELAY_URL
   const activeDefaultRelay = cluster === 'devnet' ? defaultDevnetRelay : defaultMainnetRelay
