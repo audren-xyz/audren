@@ -6,6 +6,7 @@ import {
   ASSET_MODE_PUBLIC,
   ASSOCIATED_TOKEN_PROGRAM_ID,
   AUDREN_AUDITED_SWAP_ROUTERS,
+  AUDREN_DEFAULT_DEVNET_GATEWAY_URL,
   AUDREN_DEFAULT_DEVNET_RELAY_URL,
   AUDREN_DEFAULT_GATEWAY_URL,
   AUDREN_DEFAULT_RELAY_URL,
@@ -11608,8 +11609,9 @@ test('Audren Gateway v1 SDK readiness: @audren-xyz/sdk/idl split, auth headers, 
   // 2. Canonical URLs and Gateway aliases
   assert.equal(AUDREN_DEFAULT_GATEWAY_URL, 'https://gateway.audren.xyz');
   assert.equal(AUDREN_DEFAULT_RELAY_URL, 'https://gateway.audren.xyz');
-  assert.equal(DEFAULT_DEVNET_RELAY_URL, 'https://devnet-relay.audren.xyz');
-  assert.equal(AUDREN_DEFAULT_DEVNET_RELAY_URL, DEFAULT_DEVNET_RELAY_URL);
+  assert.equal(AUDREN_DEFAULT_DEVNET_GATEWAY_URL, 'https://devnet-gateway.audren.xyz');
+  assert.equal(DEFAULT_DEVNET_RELAY_URL, 'https://devnet-gateway.audren.xyz');
+  assert.equal(AUDREN_DEFAULT_DEVNET_RELAY_URL, AUDREN_DEFAULT_DEVNET_GATEWAY_URL);
   assert.equal(AudrenGatewayClient, AudrenRelayClient);
   assert.equal(AudrenGatewayError, AudrenRelayError);
 

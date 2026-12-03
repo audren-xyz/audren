@@ -33,6 +33,7 @@ import {
   ASSET_MODE_PRIVATE,
   ASSET_MODE_PUBLIC,
   AUDREN_AUDITED_SWAP_ROUTERS,
+  AUDREN_DEFAULT_DEVNET_GATEWAY_URL,
   AUDREN_DEFAULT_GATEWAY_URL,
   AUDREN_PROGRAM_ID,
   CLASSIC_TOKEN_PROGRAM_ID,
@@ -40,7 +41,6 @@ import {
   CU_LIMIT_OPEN_PAGE,
   CU_LIMIT_TRANSACT_PRIVATE,
   CompactWalletStore,
-  DEFAULT_DEVNET_RELAY_URL,
   MEMO_NOTES_PER_PAGE,
   NUM_ESCROW_SHARDS,
   OPEN_PAGE_KIND_MEMO,
@@ -790,7 +790,8 @@ function isAllowedQueryGatewayUrl(raw: string): boolean {
 
 function isRetiredRelayUrl(raw: string): boolean {
   try {
-    return new URL(raw.trim()).hostname.toLowerCase() === 'relay.audren.xyz'
+    const host = new URL(raw.trim()).hostname.toLowerCase()
+    return host === 'relay.audren.xyz' || host === 'devnet-relay.audren.xyz'
   } catch {
     return false
   }
@@ -1349,7 +1350,7 @@ export function LiveWalletVault({
   const defaultMainnetRelay =
     process.env.NEXT_PUBLIC_AUDREN_RELAY_URL?.trim() || AUDREN_DEFAULT_GATEWAY_URL
   const defaultDevnetRelay =
-    process.env.NEXT_PUBLIC_AUDREN_DEVNET_RELAY_URL?.trim() || DEFAULT_DEVNET_RELAY_URL
+    process.env.NEXT_PUBLIC_AUDREN_DEVNET_RELAY_URL?.trim() || AUDREN_DEFAULT_DEVNET_GATEWAY_URL
   const activeDefaultRelay = cluster === 'devnet' ? defaultDevnetRelay : defaultMainnetRelay
   const [customRelayByCluster, setCustomRelayByCluster] = useState<Record<SolanaCluster, string | null>>({
     devnet: null,
@@ -12646,13 +12647,13 @@ export function LiveWalletVault({
                         <div className="lv-quote-card">
                           <div className="lv-quote-head">
                             <span>
-                              Relayer fee ·{' '}
+                              Gateway fee ·{' '}
                               {activeSendFeePreview.billingMode === 'self_paying' ? 'Self-paying' : 'Sponsored'}
                             </span>
                           </div>
                           <p className="lv-quote-loading mono">
                             Flat fee: {formatUnits(activeSendFeePreview.relayerFee, activeMintDecimals)}{' '}
-                            {activeMintMeta.symbol} · private amount never sent to relayer
+                            {activeMintMeta.symbol} · private amount never sent to gateway
                           </p>
                         </div>
                       )}
@@ -12876,7 +12877,7 @@ export function LiveWalletVault({
                                   <div>
                                     <span>
                                       Minimum guaranteed ({(safeSlip / 100).toFixed(2)}% max slippage
-                                      {outputFeeDeduction > 0n ? ' · net of relay fee' : ''}
+                                      {outputFeeDeduction > 0n ? ' · net of gateway fee' : ''}
                                       {activeOutputTransferFee && activeOutputTransferFee.bps > 0n
                                         ? ` · ${(Number(activeOutputTransferFee.bps) / 100).toFixed(2)}% T22 fee`
                                         : ''}
@@ -12891,9 +12892,9 @@ export function LiveWalletVault({
                                   <p className="lv-quote-loading mono">
                                     {matchingSwapFee
                                       ? matchingSwapFee.relayerFee > 0n
-                                        ? `Relayer fee (${swapFeeOnOutput ? 'deducted from output' : 'deducted from input'}): ${formatUnits(matchingSwapFee.relayerFee, matchingSwapFee.feeDecimals)} ${swapFeeOnOutput ? swapOutMeta.symbol : activeMintMeta.symbol}`
-                                        : 'Relayer fee: 0 (sponsored micro-swap)'
-                                      : 'Relayer fee preview unavailable; submit will require explicit confirmation if non-zero.'}
+                                        ? `Gateway fee (${swapFeeOnOutput ? 'deducted from output' : 'deducted from input'}): ${formatUnits(matchingSwapFee.relayerFee, matchingSwapFee.feeDecimals)} ${swapFeeOnOutput ? swapOutMeta.symbol : activeMintMeta.symbol}`
+                                        : 'Gateway fee: 0 (sponsored micro-swap)'
+                                      : 'Gateway fee preview unavailable; submit will require explicit confirmation if non-zero.'}
                                   </p>
                                 )}
                               </>
@@ -13102,7 +13103,7 @@ export function LiveWalletVault({
                         <div className="lv-quote-card">
                           <div className="lv-quote-head">
                             <span>
-                              Relayer fee ·{' '}
+                              Gateway fee ·{' '}
                               {activeWithdrawFeePreview.billingMode === 'self_paying' ? 'Self-paying' : 'Sponsored'}
                             </span>
                           </div>

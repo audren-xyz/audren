@@ -130,4 +130,4 @@ Audren is permissionless and gateway-agnostic — you may use direct self-pay tr
 |---|---|---|
 | **Reference Web App** | `https://audren.xyz` | — (holds no Mainnet fee-payer key) |
 | **Reference Gateway (Mainnet, `audren-gateway/v1`)** | `https://gateway.audren.xyz` *(standalone `audren-xyz/gateway`, GeoIP + signed OFAC screening, default `AUDREN_DEFAULT_GATEWAY_URL` / `AUDREN_DEFAULT_RELAY_URL`)* | `H2JcTKgrP5Hqj7v2hTuz5u6Tt1VB8yrznotT62hhp3vY` |
-| **Reference Gateway (Devnet, `audren-gateway/v1`)** | `https://devnet-relay.audren.xyz` *(standalone `audren-xyz/gateway`, GeoIP + signed OFAC screening)* | `G3tGgntjaDAcamZX2Jcgn616PrjArKYdGXv5C13MzMP` |
+| **Reference Gateway (Devnet, `audren-gateway/v1`)** | `https://devnet-gateway.audren.xyz` *(standalone `audren-xyz/gateway`, GeoIP + signed OFAC screening)* | `G3tGgntjaDAcamZX2Jcgn616PrjArKYdGXv5C13MzMP` |

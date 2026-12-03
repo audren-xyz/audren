@@ -27,7 +27,7 @@ Activate an incident playbook **only** on primary-source verification (published
 
 ### 2.1 Cloudflare Edge TLS Hardening Across All 4 Custom-Domain Hostnames
 
-Scope: `audren.xyz`, `www.audren.xyz`, `gateway.audren.xyz`, `devnet-relay.audren.xyz` (all configured as Workers Custom Domains; legacy `relay.audren.xyz` has been retired in favor of `gateway.audren.xyz`).
+Scope: `audren.xyz`, `www.audren.xyz`, `gateway.audren.xyz`, `devnet-gateway.audren.xyz` (all configured as Workers Custom Domains; legacy `relay.audren.xyz` has been retired in favor of `gateway.audren.xyz`).
 
 - **Baseline (All levels — `T0`, `T1`, `T3` — `$0` immediate hardening):**
   1. In Cloudflare Dashboard (`SSL/TLS -> Edge Certificates`), set **Minimum TLS Version = `1.3`** (closes TLS 1.2 `kRSA` non-PFS key exchange) and confirm hybrid post-quantum key exchange **`X25519MLKEM768`** (RFC 10024) is active across all 4 hostnames.
@@ -52,7 +52,7 @@ Scope: `audren.xyz`, `www.audren.xyz`, `gateway.audren.xyz`, `devnet-relay.audre
     ```bash
     pnpm --dir apps/web install --frozen-lockfile
     NEXT_PUBLIC_AUDREN_RELAY_URL="https://gateway.audren.xyz" \
-      NEXT_PUBLIC_AUDREN_DEVNET_RELAY_URL="https://devnet-relay.audren.xyz" \
+      NEXT_PUBLIC_AUDREN_DEVNET_RELAY_URL="https://devnet-gateway.audren.xyz" \
       pnpm --dir apps/web build
     cp apps/web/.dev.vars.example apps/web/.dev.vars
     # Populate MAINNET_RPC_URL (and optional aggregator keys) in gitignored apps/web/.dev.vars
@@ -65,7 +65,7 @@ Scope: `audren.xyz`, `www.audren.xyz`, `gateway.audren.xyz`, `devnet-relay.audre
 
 ```bash
 OSSL="$(command -v /opt/homebrew/opt/openssl@3/bin/openssl || command -v openssl)"
-for h in audren.xyz www.audren.xyz gateway.audren.xyz devnet-relay.audren.xyz; do
+for h in audren.xyz www.audren.xyz gateway.audren.xyz devnet-gateway.audren.xyz; do
   echo "=== $h ==="
   # Must FAIL on Baseline & T1 Tier 2 (TLS 1.2 kRSA rejected):
   echo | "$OSSL" s_client -connect "$h:443" -servername "$h" -tls1_2 -cipher 'kRSA' 2>&1 | grep -E 'Cipher is|alert|error'
@@ -166,7 +166,7 @@ With `v1.6.0`, halting ALL vault outflows (including full exits) during a **BN25
 ### 4.1 Hot Relayer / Gateway Key Rotation (Zero-Downtime, Refill-Cron-Safe)
 
 Secret names differ by deployment:
-- **Standalone `audren-gateway/v1` (`gateway.audren.xyz` / `devnet-relay.audren.xyz`):** secret **`RELAYER_SECRETS_JSON`** + non-secret var **`FEE_OWNER_PUBKEY`** (cold/hardware revenue destination).
+- **Standalone `audren-gateway/v1` (`gateway.audren.xyz` / `devnet-gateway.audren.xyz`):** secret **`RELAYER_SECRETS_JSON`** + non-secret var **`FEE_OWNER_PUBKEY`** (cold/hardware revenue destination).
 - **Self-hosted multi-cluster `apps/relay/` template (if deployed independently):** secrets **`MAINNET_RELAYER_SECRETS_JSON`** / **`DEVNET_RELAYER_SECRETS_JSON`**.
 
 Safe rotation sequence (respects `REFILL_LOCK_TTL_MS = 120_000` / 120s in `refill_locks` and in-flight `ctx_hash`-bound transactions):
@@ -207,7 +207,7 @@ To rotate `SCREENING_SIGNING_PUBKEY_HEX` (`audren-gateway/v1` and `apps/web`) wi
 ## 5. Pre-Approved User Communication Templates
 
 ### T1 — RSA-2048 Advisory (No Protocol Impact)
-> **Audren Security Update (T1 — RSA-2048):** Audren's on-chain Solana protocol uses BN254 Groth16, Poseidon, X25519, and Ed25519 — **zero RSA**. Funds and on-chain proofs are unaffected. As a precaution, we have disabled TLS 1.2 `kRSA` / RSA edge certificates on `audren.xyz`, `www.audren.xyz`, `gateway.audren.xyz`, and `devnet-relay.audren.xyz` (enforcing TLS 1.3 + `X25519MLKEM768` + ECDSA) and recommend self-hosted gateway operators set `JWT_ALLOWED_ALGS="EdDSA,ES256"` or use `AUTH_MODE=apikey`.
+> **Audren Security Update (T1 — RSA-2048):** Audren's on-chain Solana protocol uses BN254 Groth16, Poseidon, X25519, and Ed25519 — **zero RSA**. Funds and on-chain proofs are unaffected. As a precaution, we have disabled TLS 1.2 `kRSA` / RSA edge certificates on `audren.xyz`, `www.audren.xyz`, `gateway.audren.xyz`, and `devnet-gateway.audren.xyz` (enforcing TLS 1.3 + `X25519MLKEM768` + ECDSA) and recommend self-hosted gateway operators set `JWT_ALLOWED_ALGS="EdDSA,ES256"` or use `AUTH_MODE=apikey`.
 
 ### T2 — BN254 Soundness Emergency Freeze
 > **URGENT — Audren Pool #0 Emergency Freeze (T2 — BN254):** Following a verified primary-source break affecting BN254 Groth16 soundness, Pool #0 has been placed into cryptographic hard freeze (`PAUSE_HARD_FREEZE = 2`, halting all vault outflows including full exits via `SetPaused` / permissionless `TripSoundnessCanary`, backed by per-mint `VaultGuard` outflow rate caps), and Mode 3 holdings-proof gating has been disabled across `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3` to protect all vaulted assets (`3aMtBvVMatfBvoBWQaTxCPwQ2SWyW5ejceVgLFTtk2WF`). Do **not** deposit into Pool #0. Past Groth16 proofs remain zero-knowledge and all note ownership (`Poseidon`) and vault balances at the freeze slot are preserved intact; verified recovery instructions will be published at `https://audren.xyz` and `https://github.com/audren-xyz/audren`.

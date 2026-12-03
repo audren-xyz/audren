@@ -55,7 +55,7 @@ const ATTEMPTS: readonly Attempt[] = [
   },
   {
     id: 'tamper',
-    tab: 'Relayer swaps in its own recipient',
+    tab: 'Gateway swaps in its own recipient',
     failAt: 1,
     skip: [3],
     error: 'ProofVerificationFailed · 6010',

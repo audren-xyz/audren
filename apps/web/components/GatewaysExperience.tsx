@@ -2438,7 +2438,7 @@ ${optionLines.join('\n')}
                     rel="noreferrer"
                     className={shell.textLink}
                   >
-                    devnet-relay.audren.xyz <ArrowUpRight size={13} />
+                    devnet-gateway.audren.xyz <ArrowUpRight size={13} />
                   </a>
                 </div>
               </article>

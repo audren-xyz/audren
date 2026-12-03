@@ -944,7 +944,7 @@ final class ConformanceTests: XCTestCase {
         XCTAssertEqual(deterministicNoteRentFeeFfi(poolNoteRentFeeCap: 0, subRent: 0, srRent: 0, memoRent: 0), 0)
 
         // 8. v1.5.0 Protocol-neutral exports, ctx_hash vectors, wallet planners & Token-2022 helpers
-        XCTAssertEqual(defaultDevnetRelayUrl(), "https://devnet-relay.audren.xyz")
+        XCTAssertEqual(defaultDevnetRelayUrl(), "https://devnet-gateway.audren.xyz")
         let sub1Fvk = try exportSubaccountFullViewingKey(seed: aliceSeed, accountIndex: 1)
         XCTAssertEqual(dataToHex(sub1Fvk.nk), v.alice_sub1.nk_hex)
         XCTAssertEqual(try encodeAudrenAddress(spendPk: alice.spendPk, viewPk: alice.viewPk), alice.address)

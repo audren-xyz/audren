@@ -83,4 +83,4 @@ pnpm --dir apps/relay deploy:prod
 RELAY_BASE="http://localhost:8788" pnpm --dir apps/relay e2e
 ```
 
-Audren's hosted production Gateways run standalone [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) at `https://gateway.audren.xyz` (Mainnet) and `https://devnet-relay.audren.xyz` (Devnet), validated automatically by `.github/workflows/verify-production.yml`; legacy `relay.audren.xyz` has been retired.
+Audren's hosted production Gateways run standalone [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) at `https://gateway.audren.xyz` (Mainnet) and `https://devnet-gateway.audren.xyz` (Devnet), validated automatically by `.github/workflows/verify-production.yml`; legacy `relay.audren.xyz` has been retired.

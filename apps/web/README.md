@@ -38,7 +38,7 @@ The homepage, FAQ, and protocol specification distinguish public entry/exit by d
     │      • Plug-and-play multi-aggregator swap routing (`/api/swap/aggregators`, `/api/swap/quote`, `/api/swap/instructions`, plus backwards-compatible `/api/jupiter/*`) powered by `@audren-xyz/sdk`'s `AudrenSwapRouter` across Jupiter, DFlow, OKX, Titan, Bedrock, and bloXroute with `'auto'` best-price racing, Token-2022 transfer fee headers, ALT resolution & batched `missingAtas` (powers both Direct Self-Pay and Gateway v1 swaps)
     │      • Optional no-wallet Devnet Sandbox (`/api/devnet/pool`, `/api/devnet/deposit`, Devnet-only private `Tag 5` `/api/relay/submit`)
     │
-    └──► Pluggable Audren Gateway v1 (`audren-gateway/v1`, configurable via `NEXT_PUBLIC_AUDREN_RELAY_URL` / `NEXT_PUBLIC_AUDREN_DEVNET_RELAY_URL`, defaults `https://gateway.audren.xyz` Mainnet & `https://devnet-relay.audren.xyz` Devnet, or user-supplied HTTPS/localhost URL + optional `x-api-key` / `Bearer` JWT / `X-Audren-Holdings-Proof`)
+    └──► Pluggable Audren Gateway v1 (`audren-gateway/v1`, configurable via `NEXT_PUBLIC_AUDREN_RELAY_URL` / `NEXT_PUBLIC_AUDREN_DEVNET_RELAY_URL`, defaults `https://gateway.audren.xyz` Mainnet & `https://devnet-gateway.audren.xyz` Devnet, or user-supplied HTTPS/localhost URL + optional `x-api-key` / `Bearer` JWT / `X-Audren-Holdings-Proof`)
            • `/health`, `/v1/info`, `/v1/fee-quote`, `/v1/relay/submit` (no swap proxy required on gateways)
            • Auto-prepends idempotent `OpenPage` if needed & signs/submits single Solana Transaction v1 (`0x81`, `<= 4,096 B`) with 0 user wallet signers
 ```
@@ -69,7 +69,7 @@ Requires Node `22+` and `pnpm 10`. `apps/web` installs [`@audren-xyz/sdk`](https
   - Required: `MAINNET_RPC_URL`
   - Shielded swap aggregators (configure any subset; `'auto'` races all active providers via `AudrenSwapRouter`): `JUPITER_API_KEY` (optional `JUPITER_API_URL`), `DFLOW_API_KEY` (optional `DFLOW_API_URL`), `OKX_API_KEY` + `OKX_SECRET_KEY` + `OKX_PASSPHRASE` (optional `OKX_API_URL`), `TITAN_API_KEY` / `TITAN_API_URL`, `BEDROCK_API_URL` (with optional `BEDROCK_SIGNING_KEY` EdDSA JWT or `BEDROCK_API_KEY`), `BLOXROUTE_API_URL` (e.g. keyless `https://api-dev.blox.ag` or `https://api.blox.ag` with `BLOXROUTE_AUTH_HEADER`), plus optional `ENABLED_AGGREGATORS`, `DEFAULT_AGGREGATOR`, `AUDITED_SWAP_ROUTER_PROGRAMS`
   - Optional: `DEVNET_RPC_URL`, `DEVNET_DEMO_SECRET_B64`, and opt-in Layer 1 broadcast screening (`SCREENING_ENABLED="true"`, `SCREENING_LIST_URL`, `SCREENING_SIGNING_PUBKEY_HEX`, `SCREENING_MAX_AGE_SEC`, `SCREENING_BUCKET` R2 binding)
-- **Build-time gateway defaults:** Set `NEXT_PUBLIC_AUDREN_RELAY_URL` (Mainnet, default `https://gateway.audren.xyz`) and `NEXT_PUBLIC_AUDREN_DEVNET_RELAY_URL` (Devnet, default `https://devnet-relay.audren.xyz`) before `pnpm build` to point the UI at your own gateways by default.
+- **Build-time gateway defaults:** Set `NEXT_PUBLIC_AUDREN_RELAY_URL` (Mainnet, default `https://gateway.audren.xyz`) and `NEXT_PUBLIC_AUDREN_DEVNET_RELAY_URL` (Devnet, default `https://devnet-gateway.audren.xyz`) before `pnpm build` to point the UI at your own gateways by default.
 - **Operator custom domain / private service bindings:** Copy `wrangler.jsonc` to gitignored `wrangler.prod.jsonc` and deploy with `pnpm deploy:prod` (or via `.github/workflows/deploy.yml` using the GitHub `production` environment secrets).
 
 ```bash

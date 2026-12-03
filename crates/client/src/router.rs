@@ -28,7 +28,10 @@ pub const DEFAULT_GATEWAY_URL: &str = "https://gateway.audren.xyz";
 pub const DEFAULT_RELAY_URL: &str = DEFAULT_GATEWAY_URL;
 
 /// Default isolated Devnet Audren Gateway endpoint.
-pub const DEFAULT_DEVNET_RELAY_URL: &str = "https://devnet-relay.audren.xyz";
+pub const DEFAULT_DEVNET_GATEWAY_URL: &str = "https://devnet-gateway.audren.xyz";
+
+/// Backwards-compatible alias for [`DEFAULT_DEVNET_GATEWAY_URL`].
+pub const DEFAULT_DEVNET_RELAY_URL: &str = DEFAULT_DEVNET_GATEWAY_URL;
 
 /// DEX venues excluded from Jupiter CPI routes executed via PDA `invoke_signed` in `ExecViaEscrow`
 /// (venues requiring non-PDA Ed25519 signers, incompatible account counts, or non-CPI-safe hooks).
@@ -589,7 +592,8 @@ mod tests {
     fn default_gateway_urls_match_canonical_endpoints() {
         assert_eq!(DEFAULT_GATEWAY_URL, "https://gateway.audren.xyz");
         assert_eq!(DEFAULT_RELAY_URL, "https://gateway.audren.xyz");
-        assert_eq!(DEFAULT_DEVNET_RELAY_URL, "https://devnet-relay.audren.xyz");
+        assert_eq!(DEFAULT_DEVNET_GATEWAY_URL, "https://devnet-gateway.audren.xyz");
+        assert_eq!(DEFAULT_DEVNET_RELAY_URL, "https://devnet-gateway.audren.xyz");
     }
 
     #[test]

@@ -67,10 +67,10 @@ jobs:
           REPO_PW=$(sha256sum apps/web/public/wasm/prover-worker.js | awk '{print $1}')
           echo "Prover Worker SHA-256: live=$LIVE_PW repo=$REPO_PW"
           test "$LIVE_PW" = "$REPO_PW"
-      - name: Verify live standalone Gateways (gateway.audren.xyz & devnet-relay.audren.xyz)
+      - name: Verify live standalone Gateways (gateway.audren.xyz & devnet-gateway.audren.xyz)
         run: |
           set -euo pipefail
-          for pair in "https://gateway.audren.xyz|mainnet|hybrid" "https://devnet-relay.audren.xyz|devnet|free"; do
+          for pair in "https://gateway.audren.xyz|mainnet|hybrid" "https://devnet-gateway.audren.xyz|devnet|free"; do
             IFS='|' read -r url cluster model <<< "$pair"
             curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "${url}/health" | python3 -c "
           import json, sys

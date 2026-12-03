@@ -69,7 +69,7 @@ const SCENES: Record<PoolCaseId, readonly [StepDef, StepDef, StepDef]> = {
     },
     {
       caption:
-        'Solana accepts the proof, records the spend, and adds three sealed notes: Bob’s 420 USDC, your change (380 USDC, less any relay fee), and a zero-value pad or the relay’s fee note. Only Bob can spend his.',
+        'Solana accepts the proof, records the spend, and adds three sealed notes: Bob’s 420 USDC, your change (380 USDC, less any gateway fee), and a zero-value pad or the gateway’s fee note. Only Bob can spend his.',
       packets: [
         {
           id: 'memo',

@@ -162,7 +162,7 @@ const DEVNET_POOL0_ALT_ENTRIES = [
 
 export const AUDREN = {
   version: '1.6.0',
-  sdkVersion: '1.6.3',
+  sdkVersion: '1.6.4',
   protocolVersion: 1,
   releaseTag: 'v1.6.0',
   // The release actually running on Mainnet (the build verifiedCommit / executableHash / elfSha256 describe).
@@ -206,7 +206,7 @@ export const AUDREN = {
   osecVerifyStatusUrl: 'https://verify.osec.io/status/AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3',
   relayUrl: 'https://gateway.audren.xyz',
   gatewayUrl: 'https://gateway.audren.xyz',
-  devnetRelayUrl: 'https://devnet-relay.audren.xyz',
+  devnetRelayUrl: 'https://devnet-gateway.audren.xyz',
   mainnetRelayer: 'H2JcTKgrP5Hqj7v2hTuz5u6Tt1VB8yrznotT62hhp3vY',
   devnetRelayer: 'G3tGgntjaDAcamZX2Jcgn616PrjArKYdGXv5C13MzMP',
   mainnet: {

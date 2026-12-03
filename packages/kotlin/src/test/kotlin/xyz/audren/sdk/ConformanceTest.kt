@@ -660,7 +660,7 @@ class ConformanceTest {
         assertEquals(0uL, deterministicNoteRentFeeFfi(0uL, 0uL, 0uL, 0uL))
 
         // 8. v1.5.0 Protocol-neutral exports, ctx_hash vectors, wallet planners & Token-2022 helpers
-        assertEquals("https://devnet-relay.audren.xyz", defaultDevnetRelayUrl())
+        assertEquals("https://devnet-gateway.audren.xyz", defaultDevnetRelayUrl())
         val sub1Fvk = exportSubaccountFullViewingKey(aliceSeed, 1u)
         assertEquals(v.getJSONObject("alice_sub1").getString("nk_hex"), bytesToHex(sub1Fvk.nk))
         assertEquals(alice.address, encodeAudrenAddress(alice.spendPk, alice.viewPk))
