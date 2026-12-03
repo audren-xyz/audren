@@ -621,7 +621,7 @@ final class ConformanceTests: XCTestCase {
         XCTAssertEqual(dataToHex(rh.stableSuperRoot), v.root_history.stable_super_root_hex)
         XCTAssertEqual(rh.latestLaneCounts[2], v.root_history.lane2_leaf_count)
         XCTAssertEqual(rh.stableLaneCounts[2], v.root_history.lane2_leaf_count)
-        XCTAssertEqual(defaultRelayUrl(), "https://relay.audren.xyz")
+        XCTAssertEqual(defaultRelayUrl(), "https://gateway.audren.xyz")
         XCTAssertFalse(jupiterCpiExcludedDexes().isEmpty)
 
         // 5. Native BN254 Groth16 proving via `proveJoinsplitWitnessBytes`

@@ -342,7 +342,7 @@ class ConformanceTest {
         assertEquals(rhVec.getString("stable_super_root_hex"), bytesToHex(rh.stableSuperRoot))
         assertEquals(rhVec.getLong("lane2_leaf_count").toULong(), rh.latestLaneCounts[2])
         assertEquals(rhVec.getLong("lane2_leaf_count").toULong(), rh.stableLaneCounts[2])
-        assertEquals("https://relay.audren.xyz", defaultRelayUrl())
+        assertEquals("https://gateway.audren.xyz", defaultRelayUrl())
         assertTrue(jupiterCpiExcludedDexes().isNotEmpty())
 
         // 5. Native BN254 Groth16 proving via `proveJoinsplitWitnessBytes`
