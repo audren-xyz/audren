@@ -26,7 +26,11 @@ JUPITER_API_KEY=""
 # BEDROCK_API_URL=""
 # BEDROCK_API_KEY=""
 # BEDROCK_SIGNING_KEY=""
-# ENABLED_AGGREGATORS="jupiter,dflow,okx,titan,bedrock"
+# bloXroute: start on keyless public testing (https://api-dev.blox.ag); once API-whitelisted by bloXroute,
+# set BLOXROUTE_AUTH_HEADER (raw header value, no "Bearer " prefix) and switch to https://api.blox.ag.
+# BLOXROUTE_API_URL="https://api-dev.blox.ag"
+# BLOXROUTE_AUTH_HEADER=""
+# ENABLED_AGGREGATORS="jupiter,dflow,okx,titan,bedrock,bloxroute"
 # DEFAULT_AGGREGATOR="auto"
 # AUDITED_SWAP_ROUTER_PROGRAMS=""
 

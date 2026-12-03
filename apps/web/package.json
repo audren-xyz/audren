@@ -41,5 +41,11 @@
     "tailwindcss": "^4.3.3",
     "typescript": "^5.9.3",
     "wrangler": "4.169.0"
+  },
+  "pnpm": {
+    "overrides": {
+      "cross-spawn": ">=7.1.0",
+      "ws": ">=8.23.0"
+    }
   }
 }

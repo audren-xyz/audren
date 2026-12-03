@@ -534,7 +534,7 @@ Swap routing is decoupled from Gateways so Gateway operators never need DEX aggr
 - **OKX** (`OKX_API_KEY`, `OKX_SECRET_KEY`, `OKX_PASSPHRASE`, optional `OKX_API_URL`)
 - **Titan** (`TITAN_API_KEY` or `TITAN_API_URL`)
 - **Bedrock** (`BEDROCK_API_URL` + `BEDROCK_API_KEY` or Ed25519 JWT via `BEDROCK_SIGNING_KEY`/`ORDER_OS_SIGNING_KEY`, where 64-byte Solana Ed25519 keypairs have their embedded 32-byte public key verified against the seed before signing)
-- **bloXroute** (`BLOXROUTE_API_URL` e.g. keyless `https://api-dev.blox.ag`, or production `https://api.blox.ag` with raw `BLOXROUTE_AUTH_HEADER` / `BLOXROUTE_API_KEY` sent verbatim with no `Bearer` prefix; supports `platformFeeBps`/`platformFeeMode`/`platformFeeAccount` and Transaction v1 `heapSize` passthrough)
+- **bloXroute** (public templates start on bloXroute's free keyless public testing endpoint `BLOXROUTE_API_URL=https://api-dev.blox.ag`; once API-whitelisted by bloXroute, migrate to production `https://api.blox.ag` with raw `BLOXROUTE_AUTH_HEADER` / `BLOXROUTE_API_KEY` sent verbatim with no `Bearer` prefix; supports `platformFeeBps`/`platformFeeMode`/`platformFeeAccount` and Transaction v1 `heapSize` passthrough)
 - Plus custom `SwapAggregatorAdapter` plugins via `router.register(adapter)`.
 
 ```ts

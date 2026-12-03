@@ -114,7 +114,7 @@ import { AudrenSwapRouter, WSOL_MINT } from '@audren-xyz/sdk';
 const router = AudrenSwapRouter.fromEnv({
   JUPITER_API_KEY: process.env.JUPITER_API_KEY,
   DFLOW_API_KEY: process.env.DFLOW_API_KEY,
-  BLOXROUTE_API_URL: process.env.BLOXROUTE_API_URL, // e.g. https://api-dev.blox.ag or https://api.blox.ag + BLOXROUTE_AUTH_HEADER
+  BLOXROUTE_API_URL: process.env.BLOXROUTE_API_URL, // start on keyless https://api-dev.blox.ag, migrate to https://api.blox.ag + BLOXROUTE_AUTH_HEADER once whitelisted
   // Optional: OKX_API_KEY/OKX_SECRET_KEY/OKX_PASSPHRASE, TITAN_API_KEY, BEDROCK_API_URL/...
 });
 console.log(router.listProviders());

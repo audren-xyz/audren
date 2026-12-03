@@ -39,6 +39,9 @@
   "vars": {
     "DEFAULT_AGGREGATOR": "jupiter",
     "ENABLED_AGGREGATORS": "jupiter,bedrock,dflow,titan,okx,bloxroute",
+    // bloXroute free, rate-limited public testing endpoint (no auth header required for self-hosters).
+    // Once whitelisted by bloXroute, run `wrangler secret put BLOXROUTE_AUTH_HEADER` (no "Bearer " prefix)
+    // and switch BLOXROUTE_API_URL to "https://api.blox.ag" (or remove this var so @audren-xyz/sdk defaults to prod).
     "BLOXROUTE_API_URL": "https://api-dev.blox.ag",
     "BASE_SWAP_FEE_BPS": "25",
     "MAX_SELF_PAY_BPS": "450",

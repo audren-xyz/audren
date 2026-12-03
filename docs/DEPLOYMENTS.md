@@ -21,7 +21,7 @@ All addresses below are public on-chain Solana accounts. No private keys or RPC 
 | **Proving Key (`audren_joinsplit.pk`)** | `3,927,280 B` · SHA-256 `2b22603e466c79b6710e01898dc8b458b09a3ee905b25db996f0c59e76187ee4` |
 | **Compiled sBPFv3 ELF** | `194,496 B` · SHA-256 `82a6b1250c7087b1abe64dfd44c9426e00908e642ed5473d5b3ae0502d1aed96` · `solana-verify` `6dd997851e9b9b7331405c8f82816458eb00f1d9f3358038c1d56b32527f8d99` |
 | **Published IDLs** | [`idl/audren.codama.json`](../idl/audren.codama.json) (Codama v1.8.0) · [`idl/audren.anchor.json`](../idl/audren.anchor.json) (Anchor v0.30+) |
-| **Security Policy & Metadata** | [`SECURITY.md`](../SECURITY.md) · [`idl/security.json`](../idl/security.json) (`security@audren.xyz`) · [`https://audren.xyz/.well-known/security.txt`](https://audren.xyz/.well-known/security.txt) |
+| **Security Policy & Incident Runbook** | [`SECURITY.md`](../SECURITY.md) · [`docs/CRYPTOGRAPHIC_RESPONSE.md`](CRYPTOGRAPHIC_RESPONSE.md) · [`idl/security.json`](../idl/security.json) (`security@audren.xyz`) · [`https://audren.xyz/.well-known/security.txt`](https://audren.xyz/.well-known/security.txt) |
 
 ## On-Chain Program Metadata (`ProgM6JCCvbYkfKqJYHePx4xxSUSqJp7rh8Lyv7nk7S`)
 
@@ -90,7 +90,7 @@ The latest deterministic `sBPFv3` binary (`ae01c9b67cff9e58e99866b6652665e070bd4
 
 - **Pinned operator tools:** Docker, Rust `1.97.1`, Python `>= 3.11`, Node `22+`, `pnpm 10`, `solana` CLI `4.3.0`, `solana-verify` `v0.5.2` (`cargo install solana-verify --git https://github.com/solana-foundation/solana-verifiable-build --tag v0.5.2 --locked`), `gh` CLI (for GitHub Release creation), and `npx` (invokes `@solana-program/program-metadata@0.11.0`).
 - **Solana cluster credentials (local gitignored):** Configure `MAINNET_RPC_URL`, `DEVNET_RPC_URL`, and `AUDREN_KEYPAIR_PATH` (default: `.credentials/funder.json`) via environment variables or gitignored `.credentials/operator.env`. See [`scripts/README.md`](../scripts/README.md) for all 9 `upgrade-program.sh` subcommands and 15 environment variables.
-- **Cloudflare Worker credentials (separate boundary):** Local operator production deploys read gitignored `apps/web/wrangler.prod.jsonc` and `apps/relay/wrangler.prod.jsonc` (`pnpm deploy:prod`). Automated GitHub Actions CD (`.github/workflows/deploy.yml`) reads the `main`-locked GitHub **`production` environment** secrets (`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `WRANGLER_WEB_PROD_CONFIG`, `WRANGLER_RELAY_PROD_CONFIG`).
+- **Cloudflare Worker credentials (separate boundary):** Local operator production deploys read gitignored `apps/web/wrangler.prod.jsonc` (`pnpm --dir apps/web deploy:prod`; standalone production Gateways deploy from [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)). Automated GitHub Actions CD (`.github/workflows/deploy.yml`) reads the `main`-locked GitHub **`production` environment** secrets (`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `WRANGLER_WEB_PROD_CONFIG`).
 - **Immutable release tags:** GitHub tag ruleset `"Protect release tags"` (`id: 28192228`) locks `refs/tags/v*` with zero bypass actors. Verify Commit 1 thoroughly before cutting a release tag.
 
 ### Exact 2-Commit Mainnet Release Sequence
@@ -118,13 +118,14 @@ pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk bui
 python3 idl/verify-idl.py
 pnpm --dir apps/web install --frozen-lockfile
 pnpm --dir apps/web check && pnpm --dir apps/web e2e:audit
-# Deploy apps/web & apps/relay (via `pnpm deploy:prod` or GitHub Actions CD), then audit live Mainnet compliance:
+# Deploy apps/web (via `pnpm --dir apps/web deploy:prod` or GitHub Actions CD) and standalone `audren-xyz/gateway`
+# Mainnet/Devnet workers if changed, then audit live Mainnet compliance:
 ./scripts/upgrade-program.sh check mainnet
 ```
 
 ## Public Reference Infrastructure (Optional)
 
-Audren is permissionless and gateway-agnostic — you may use direct self-pay transactions, the reference endpoints below, or deploy your own independent Gateway ([`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) · [`docs/DEPLOY_YOUR_OWN_RELAY.md`](DEPLOY_YOUR_OWN_RELAY.md) · [`https://audren.xyz/gateways/`](https://audren.xyz/gateways/)). Continuous live verification runs every 6 hours and after every successful `main` `CD (Deploy Production)` run via `.github/workflows/verify-production.yml`.
+Audren is permissionless and gateway-agnostic — you may use direct self-pay transactions, the reference endpoints below, or deploy your own independent Gateway ([`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) · [`docs/DEPLOY_YOUR_OWN_RELAY.md`](DEPLOY_YOUR_OWN_RELAY.md) · [`https://audren.xyz/gateways/`](https://audren.xyz/gateways/)). All hosted domains (`audren.xyz`, `www.audren.xyz`, `gateway.audren.xyz`, `devnet-gateway.audren.xyz`) enforce Minimum TLS Version `1.3` with hybrid post-quantum `X25519MLKEM768` (TLS 1.2 `kRSA` disabled). Continuous live verification runs every 6 hours and after every successful `main` `CD (Deploy Production)` run via `.github/workflows/verify-production.yml`.
 
 | Service | Endpoint | Public Signer Address |
 |---|---|---|

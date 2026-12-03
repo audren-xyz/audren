@@ -5,8 +5,12 @@
   //   1. wrangler login
   //   2. wrangler secret put MAINNET_RPC_URL
   //   3. (Optional) wrangler secret put DEVNET_RPC_URL / DEVNET_DEMO_SECRET_B64 / JUPITER_API_KEY
-  //   4. (Optional) NEXT_PUBLIC_AUDREN_RELAY_URL="https://your-relay.workers.dev" pnpm build
-  //   5. pnpm run deploy
+  //   4. (Optional) Once whitelisted by bloXroute for production, run
+  //      `wrangler secret put BLOXROUTE_AUTH_HEADER` (raw value, no "Bearer " prefix) and switch
+  //      BLOXROUTE_API_URL below to "https://api.blox.ag" (or remove BLOXROUTE_API_URL, since
+  //      @audren-xyz/sdk automatically defaults to https://api.blox.ag when BLOXROUTE_AUTH_HEADER is set).
+  //   5. (Optional) NEXT_PUBLIC_AUDREN_RELAY_URL="https://your-gateway.workers.dev" pnpm build
+  //   6. pnpm run deploy
   //
   // To attach a custom domain or private service bindings, copy this file to
   // `wrangler.prod.jsonc` (gitignored) and deploy with `pnpm deploy:prod`.
@@ -22,6 +26,8 @@
     "run_worker_first": true
   },
   "vars": {
+    // bloXroute free, rate-limited public testing endpoint (no auth header required for self-hosters).
+    // Migrate to "https://api.blox.ag" + `wrangler secret put BLOXROUTE_AUTH_HEADER` once API-whitelisted.
     "BLOXROUTE_API_URL": "https://api-dev.blox.ag"
   }
 }

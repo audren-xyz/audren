@@ -29,6 +29,8 @@ DEVNET_RELAYER_SECRET_B64=""
 #   - jupiter / dflow: *_API_KEY or *_API_URL
 #   - bedrock / titan: *_API_URL is REQUIRED (BEDROCK_SIGNING_KEY / ORDER_OS_SIGNING_KEY or *_API_KEY optional)
 #   - okx: ALL THREE of OKX_API_KEY, OKX_SECRET_KEY, and OKX_PASSPHRASE are REQUIRED (*_API_URL optional)
+#   - bloxroute: start on keyless public testing (BLOXROUTE_API_URL="https://api-dev.blox.ag");
+#     once whitelisted by bloXroute, set BLOXROUTE_AUTH_HEADER (raw value, no "Bearer " prefix) and switch to https://api.blox.ag
 JUPITER_API_KEY=""
 # JUPITER_API_URL="https://api.jup.ag"
 # BEDROCK_API_URL=""
@@ -42,6 +44,8 @@ JUPITER_API_KEY=""
 # OKX_API_KEY=""
 # OKX_SECRET_KEY=""
 # OKX_PASSPHRASE=""
+# BLOXROUTE_API_URL="https://api-dev.blox.ag"
+# BLOXROUTE_AUTH_HEADER=""
 
 # --- Optional: bearer token for POST /v1/admin/refill ---
 # RELAY_ADMIN_TOKEN=""
