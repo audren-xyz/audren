@@ -55,7 +55,7 @@ class ConformanceTest {
         val s3 = deriveDefiSessionKeypair(aliceSeed, 3u)
         assertEquals(v.getJSONObject("defi_session_3").getString("pubkey_b58"), s3.pubkeyB58)
 
-        // 2. Asset ID & 12 Canonical v1 PDAs
+        // 2. Asset ID & 14 Canonical v1 PDAs
         val memoVec = v.getJSONObject("memo")
         val wsolMint = hexToBytes(memoVec.getString("mint_hex"))
         assertEquals(

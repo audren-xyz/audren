@@ -90,15 +90,15 @@ All addresses below are identical on Solana Mainnet and Devnet unless labeled ot
 - **On-Chain Program Metadata Security PDA:** `GU7K3e7p8zUHoKQuQ1fidi9atxQc3UN1e3Q1Xomzs2Lj`
 - **OtterSec Verify PDA (`verifycLy8mB96wd9wqq3WDXQwM4oU6r42Th37Db9fC`):** `FUQpuou8R4iDA5iMVTZiCB6X8uMdWdhSXxgo85Viv4Qt`
 - **Current Operator Authority (single key holding both Program Upgrade & Pool #0 authority during pre-audit):** `3WzAUVNX5tm9gJWS2Y2Vg3wMnAtTm23fFX2jHaYy67bV`
-- **Deployed Mainnet Binary (`v1.5.1`, sBPFv3, `172,632 B`):**
-  - ELF SHA-256: `9e312fd7d70d161ffcf9de38ce237f558d3575493fd4ba1e072df30819646aa6`
-  - `solana-verify` Executable Hash: `d4c33aa5ec1b1e9a8ee85b28c4f4112d36982a7c7d605ffb2185b927928843e2`
-  - OtterSec Verified Git Commit: `0bb655b81afab05aa3a447cfaed86a71027e305e`
-  - Mainnet Deploy Slot: `476,516,707`
+- **Deployed Mainnet Binary (`v1.6.0`, sBPFv3, `194,496 B`):**
+  - ELF SHA-256: `82a6b1250c7087b1abe64dfd44c9426e00908e642ed5473d5b3ae0502d1aed96`
+  - `solana-verify` Executable Hash: `6dd997851e9b9b7331405c8f82816458eb00f1d9f3358038c1d56b32527f8d99`
+  - OtterSec Verified Git Commit: `ae01c9b67cff9e58e99866b6652665e070bd4318`
+  - Mainnet Deploy Slot: `477,052,804`
 - **Frozen Proving Artifacts:**
   - Proving Key (`audren_joinsplit.pk`, `3,927,280 B`): SHA-256 `2b22603e466c79b6710e01898dc8b458b09a3ee905b25db996f0c59e76187ee4`
   - WASM Prover (`audren_circuits.wasm`, `2,440,431 B`): SHA-256 `744997b6c4a7786cb11a38d6cecbe3084198260434391d8fc4580a14df3c65e5`
-- **Empirical Mainnet Transaction Register (note: transactions below are historical Mainnet verification evidence executed on `v1.3.0` sharing identical Pool #0 PDA, Groth16 VK, and core wire format; current deployed Mainnet program is `v1.5.1`, commit `0bb655b8`, slot `476,516,707`; see `docs/DEPLOYMENTS.md` for full slot/revision provenance):**
+- **Empirical Mainnet Transaction Register (note: transactions below are historical Mainnet verification evidence executed on `v1.3.0` sharing identical Pool #0 PDA, Groth16 VK, and core wire format; current deployed Mainnet program is `v1.6.0`, commit `ae01c9b6`, slot `477,052,804`; see `docs/DEPLOYMENTS.md` for full slot/revision provenance):**
   - Deposit: `2sxVUPJL4V5EUeXg66jV7Spg4ASMwLE5TCS3Mzyzt37sHuiTFn41B1EwfMevMy9EFVNhgWeeMbdDjYzPTuvnSWPY`
   - Private Transfer: `2tYSzyMcSTJpgYXGiWe1uZJLxjZagQobSsVjcnzm4cy86Mty359VHUKJdHaqG6d5FTqRSYS7qZCECfistrzKtXV3`
   - ExecViaEscrow Jupiter Swap: `2NDZwvx1uNxhCSYJSZQiodXSWEcaVY6NxPkBDZreDdrcdPtxSXks9PRfSPsKXZFPPHnPNxTMHMrdkkpng2cHj9y6`

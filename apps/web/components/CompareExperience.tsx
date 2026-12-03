@@ -628,7 +628,7 @@ export function CompareExperience() {
               </div>
               <p>
                 One minimal frozen Groth16 circuit, ordinary Solana RPC discovery with zero
-                mandatory indexer, and 9 single-transaction v1 instructions. These choices minimize
+                mandatory indexer, and 10 single-transaction v1 instructions. These choices minimize
                 infrastructure without claiming unconditional anonymity.
               </p>
             </div>

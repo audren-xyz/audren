@@ -913,7 +913,7 @@ test('CompactWalletStore holds sealed SubtreePage until lagged MemoPages arrive 
   assert.equal(store.lanes[0].frontierLeaves.length, 0);
 });
 
-test('All 9 v1 instruction builders, ctx_hash vkId binding, and ExecViaEscrow writability promotion', async () => {
+test('Tags 0..=8 v1 instruction builders, ctx_hash vkId binding, and ExecViaEscrow writability promotion', async () => {
   const usdcMint = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
   const payer = base58Encode(new Uint8Array(32).fill(0x11));
   const extraPool = base58Encode(new Uint8Array(32).fill(0x22));
@@ -1180,7 +1180,7 @@ test('All 9 v1 instruction builders, ctx_hash vkId binding, and ExecViaEscrow wr
     /recipient is required/,
   );
 
-  // Tag 6: ExecViaEscrow (SPL/T22 only, 560 B header, 72 B dynMemoMask, vkId binding & writability promotion)
+  // Tag 6: ExecViaEscrow (SPL/T22 path, 560 B header, 72 B dynMemoMask, vkId binding & writability promotion)
   const rawRouterAccs = [
     { pubkey: escrowPda, isSigner: true, isWritable: false },
     { pubkey: escrowInAta, isSigner: false, isWritable: false },
@@ -1294,7 +1294,7 @@ test('All 9 v1 instruction builders, ctx_hash vkId binding, and ExecViaEscrow wr
   assert.equal(setHardFreezeGuard.data[5], 2);
   assert.equal(setHardFreezeGuard.accounts.length, 3);
 
-  // Tag 8: UpdatePool (all 4 sub-actions + buildUpdatePoolParamsInstruction)
+  // Tag 8: UpdatePool (actions 0..=3 + buildUpdatePoolParamsInstruction; actions 4..=5 tested in v1.6.0 suite)
   const updParams = buildUpdatePoolInstruction({
     signer: payer,
     poolId: 0,

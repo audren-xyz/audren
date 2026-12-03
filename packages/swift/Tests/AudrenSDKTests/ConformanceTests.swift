@@ -326,7 +326,7 @@ final class ConformanceTests: XCTestCase {
         XCTAssertFalse(String(reflecting: fvk).contains(v.alice.nk_hex))
         XCTAssertFalse(String(reflecting: sess0).contains(dataToHex(sess0.secretSeed)))
 
-        // 2. Asset ID & 12 Canonical v1 PDAs
+        // 2. Asset ID & 14 Canonical v1 PDAs
         let wsolMint = hexToData(v.memo.mint_hex)
         XCTAssertEqual(
             dataToHex(try deriveAssetIdBytes(mintBytes: wsolMint)),

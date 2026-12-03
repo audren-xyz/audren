@@ -112,7 +112,7 @@ With `v1.6.0`, halting ALL vault outflows (including full exits) during a **BN25
 2. **Optional Fallback (`T+2min`): Emergency raw Agave `4.3.0` ELF upgrade** (if governance ever needs to replace on-chain logic beyond `PAUSE_HARD_FREEZE`):
    - **Capacities & rent (empirically verified on Mainnet):**
      - On-chain `ProgramData` (`Gj4hW4KuMTNR9YTPmixRPsNcMNwRvYTXdksxLgoGRiVM`) allocated length: **`295,312 B`** (`0x48190`) — ample headroom for any freeze or upgraded ELF without `solana program extend`.
-     - Current `v1.5.1` ELF headroom: on-chain `ProgramData` (`295,312 B`) comfortably covers the `172,632 B` binary (`solana rent 172669` ≈ `1.20 SOL` for the `172,632 B` ELF + `37 B` buffer header; keep `>= 1.5 SOL` on the upgrade authority to cover buffer rent + priority fees comfortably; buffer rent is refunded upon deploy).
+     - Current `v1.6.0` ELF headroom: on-chain `ProgramData` (`295,312 B`) comfortably covers the `194,496 B` binary (`solana rent 194533` ≈ `0.99 SOL` for the `194,496 B` ELF + `37 B` buffer header; keep `>= 1.5 SOL` on the upgrade authority to cover buffer rent + priority fees comfortably; buffer rent is refunded upon deploy).
    - **Pre-warmed local offline build check (non-mutating, verified in `/tmp`):**
      ```bash
      TMP_OUT="$(mktemp -d /tmp/audren-offline-check.XXXXXX)"
@@ -122,7 +122,7 @@ With `v1.6.0`, halting ALL vault outflows (including full exits) during a **BN25
      ```
    - **Emergency raw Agave `4.3.0` two-step RPC deploy** (bypasses `upgrade-program.sh` Docker wait, immutable `v*` release tag ruleset `id: 28192228`, and `main` branch `litesvm_e2e` gate during an active drain; explicitly resolves Agave `>= 3.x` because `solana < 3.x` cannot deploy sBPFv3 ELFs):
      ```bash
-     # From an isolated emergency branch (e.g. emergency/v1.5.1-freeze) with a minimal freeze entrypoint
+     # From an isolated emergency branch (e.g. emergency/v1.6.0-freeze) with a minimal freeze entrypoint
      # that rejects Tag 3, Tag 5, and Tag 6 unconditionally while preserving PoolState/vault accounts:
      source .credentials/operator.env
      SOLANA_BIN="${AUDREN_SOLANA_BIN:-$( (ls -1d "$HOME"/.local/share/solana/install/releases/4.*/solana-release/bin/solana) 2>/dev/null | sort -V | tail -n1 )}"
@@ -155,7 +155,7 @@ With `v1.6.0`, halting ALL vault outflows (including full exits) during a **BN25
        --commitment confirmed --use-rpc --with-compute-unit-price 50000
      ```
 3. **Post-freeze transparency, governance guardrail & hash-based recovery basis:**
-   - Immediately push the `emergency/v1.5.1-freeze` branch, publish the SHA-256 of the deployed freeze ELF, and publish an incident notice explaining the freeze, exact snapshot slot, and Merkle-verified recovery plan for honest depositors.
+   - Immediately push the `emergency/v1.6.0-freeze` branch, publish the SHA-256 of the deployed freeze ELF, and publish an incident notice explaining the freeze, exact snapshot slot, and Merkle-verified recovery plan for honest depositors.
    - **Upgrade authority guardrail:** Do **not** permanently revoke (`--final`) the BPF upgrade authority while Pool #0 verifies BN254 Groth16 proofs, or this emergency freeze and any future post-quantum proof migration becomes impossible. Migrate `3WzAUVNX5tm9gJWS2Y2Vg3wMnAtTm23fFX2jHaYy67bV` to a multisig and register Solana Q1 2027 PQ Recovery Keys as soon as available.
    - **Why Pool #0 funds stay trustlessly recoverable:** Every note's ownership (`spend_pk = Poseidon2(DOMAIN_PK, spend_sk)`), stealth owner (`Poseidon3`), commitment (`Poseidon5`), nullifier (`Poseidon4`), and Depth-20 Merkle tree are 100% hash-based (zero ECC spend keys), and past Groth16 proofs are perfect zero-knowledge. Honest depositors can therefore prove ownership of unspent leaves in the frozen Pool #0 Merkle snapshot under a post-quantum proof system (e.g., STARK) to migrate into Audren v2.
 

@@ -34,7 +34,7 @@ For the complete single-fetch engineering & integration handbook (protocol selec
 - Program Metadata IDL PDA: `5QoLwK1C3NpUXjsHEV14RsQE65MaaiT9WxGvoTyxBPsn`
 - Program Metadata Security PDA: `GU7K3e7p8zUHoKQuQ1fidi9atxQc3UN1e3Q1Xomzs2Lj`
 - OtterSec Verified Build PDA: `FUQpuou8R4iDA5iMVTZiCB6X8uMdWdhSXxgo85Viv4Qt` (`https://verify.osec.io/status/AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`)
-- Mainnet Deployed ELF (`v1.5.1`, 172,632 B): SHA-256 `9e312fd7d70d161ffcf9de38ce237f558d3575493fd4ba1e072df30819646aa6`, `solana-verify` hash `d4c33aa5ec1b1e9a8ee85b28c4f4112d36982a7c7d605ffb2185b927928843e2`, verified commit `0bb655b81afab05aa3a447cfaed86a71027e305e`
+- Mainnet Deployed ELF (`v1.6.0`, 194,496 B): SHA-256 `82a6b1250c7087b1abe64dfd44c9426e00908e642ed5473d5b3ae0502d1aed96`, `solana-verify` hash `6dd997851e9b9b7331405c8f82816458eb00f1d9f3358038c1d56b32527f8d99`, verified commit `ae01c9b67cff9e58e99866b6652665e070bd4318`
 - Mainnet Reference Gateways (optional, replaceable): `https://gateway.audren.xyz` (standalone single-cluster `audren-gateway/v1`), `https://relay.audren.xyz` (hosted multi-cluster endpoint, current `AUDREN_DEFAULT_RELAY_URL`)
 - Devnet Reference Gateway (optional, replaceable): `https://devnet-relay.audren.xyz`
 
