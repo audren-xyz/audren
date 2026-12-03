@@ -45,6 +45,7 @@ const ARCHITECTURE_JSON_LD = jsonLdScript({
         '4-ary Depth-20 Merkle tree',
         'GlobalRootHistory',
         'ExecViaEscrow DeFi CPI',
+        'Post-quantum cryptographic resilience',
       ],
     },
   ],

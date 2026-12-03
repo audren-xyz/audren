@@ -290,6 +290,14 @@
   margin: 0;
 }
 
+.helperNote {
+  font-size: 12.5px;
+  font-weight: 400;
+  color: var(--ink-muted);
+  line-height: 1.5;
+  margin: 0;
+}
+
 .advancedDrawer {
   margin-top: 14px;
   padding: 14px 16px;

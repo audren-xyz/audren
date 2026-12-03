@@ -1167,26 +1167,54 @@ export function LandingExperience() {
                   <a href={solscanAddress(AUDREN.programId)} target="_blank" rel="noreferrer">
                     Program account <ArrowUpRight size={13} />
                   </a>
+                  <a href={AUDREN.cryptoResponseUrl} target="_blank" rel="noreferrer">
+                    Quantum &amp; incident runbook <ArrowUpRight size={13} />
+                  </a>
                 </div>
               </div>
             </div>
           </div>
 
-          <aside className={styles.trustAside}>
-            <h3>Early pre-audit release: know the real risks</h3>
-            <p>
-              Audren is Apache-2.0 open source and currently pre-audit: no independent security
-              audit has been published yet, one operator key can still upgrade the program, and
-              while Phase 1 uses the public Hermez Perpetual Powers of Tau (54 contributions plus a
-              beacon), the circuit-specific Phase-2 setup currently includes only Audren&rsquo;s own
-              contributions (community Phase-2 participation is open). Token issuers (like Circle
-              for USDC) keep their normal freeze controls. Start with small amounts you&rsquo;re
-              comfortable testing, or try everything free on Devnet first.
-            </p>
-            <Link href="/architecture">
-              Read the full security model &amp; technical spec <ArrowRight size={14} />
-            </Link>
-          </aside>
+          <div className={styles.asideStack}>
+            <aside className={styles.trustAside}>
+              <h3>Early pre-audit release: know the real risks</h3>
+              <p>
+                Audren is Apache-2.0 open source and currently pre-audit: no independent security
+                audit has been published yet, one operator key can still upgrade the program, and
+                while Phase 1 uses the public Hermez Perpetual Powers of Tau (54 contributions plus
+                a beacon), the circuit-specific Phase-2 setup currently includes only Audren&rsquo;s
+                own contributions (community Phase-2 participation is open). Token issuers (like
+                Circle for USDC) keep their normal freeze controls. Start with small amounts
+                you&rsquo;re comfortable testing, or try everything free on Devnet first.
+              </p>
+              <Link href="/architecture">
+                Read the full security model &amp; technical spec <ArrowRight size={14} />
+              </Link>
+            </aside>
+
+            <aside className={styles.trustAside}>
+              <h3>Quantum readiness: what is protected today</h3>
+              <p>
+                Note ownership, commitments, nullifiers, and the Depth-20 Merkle tree are already
+                100% hash-based (zero ECC spend keys), self-owned memos use v1.6.0 symmetric
+                nk-keyed encryption, past Groth16 proofs are perfect zero-knowledge (leaking zero
+                secrets), and all hosted endpoints enforce hybrid post-quantum TLS 1.3
+                (X25519MLKEM768). Classical boundaries remain on BN254 proof soundness, third-party
+                X25519 recipient memos, and Solana L1 Ed25519 signatures, guarded on-chain by
+                VaultGuard outflow caps, PoolGuardian hard-freeze, and a permissionless
+                TripSoundnessCanary so honest notes stay trustlessly recoverable into a future
+                post-quantum v2.
+              </p>
+              <div className={styles.trustAsideLinks}>
+                <Link href="/architecture#quantum-readiness">
+                  Primitive readiness matrix <ArrowRight size={14} />
+                </Link>
+                <Link href="/faq">
+                  Quantum FAQ <ArrowRight size={14} />
+                </Link>
+              </div>
+            </aside>
+          </div>
           </div>
         </section>
 

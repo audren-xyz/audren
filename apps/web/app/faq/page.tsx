@@ -4,14 +4,14 @@ import { FAQS } from '@/lib/faq-data'
 import { breadcrumbList, jsonLdScript, pageAlternates } from '@/lib/seo'
 
 export const metadata: Metadata = {
-  title: 'Solana Privacy FAQ: Pools, DeFi CPIs, Fees & Audits',
+  title: 'Solana Privacy FAQ: Pools, DeFi, Quantum Readiness & Audits',
   description:
-    'Direct technical answers on Solana shielded pool anonymity sets, zero-indexer RPC sync, ExecViaEscrow DeFi CPIs, SysvarRent costs, viewing keys, and audits.',
+    'Direct technical answers on Solana shielded pool anonymity sets, zero-indexer RPC sync, ExecViaEscrow DeFi CPIs, post-quantum readiness, viewing keys, and audits.',
   alternates: pageAlternates('https://audren.xyz/faq/'),
   openGraph: {
-    title: 'Solana Privacy FAQ: Pools, DeFi CPIs, Fees & Audits · Audren',
+    title: 'Solana Privacy FAQ: Pools, DeFi, Quantum Readiness & Audits · Audren',
     description:
-      'Technical and institutional answers on Audren shielded pools, ExecViaEscrow DeFi CPIs, zero-indexer RPC scanning, selective disclosure, and audit status.',
+      'Technical and institutional answers on Audren shielded pools, ExecViaEscrow DeFi CPIs, post-quantum readiness, zero-indexer RPC scanning, selective disclosure, and audit status.',
     url: 'https://audren.xyz/faq/',
     siteName: 'Audren',
     type: 'website',
@@ -19,9 +19,9 @@ export const metadata: Metadata = {
   },
   twitter: {
     card: 'summary_large_image',
-    title: 'Solana Privacy FAQ: Pools, DeFi CPIs, Fees & Audits · Audren',
+    title: 'Solana Privacy FAQ: Pools, DeFi, Quantum Readiness & Audits · Audren',
     description:
-      'Direct technical answers on Audren shielded pools, ExecViaEscrow DeFi CPIs, RPC scanning, viewing keys, and pre-audit disclosures.',
+      'Direct technical answers on Audren shielded pools, ExecViaEscrow DeFi CPIs, post-quantum readiness, RPC scanning, viewing keys, and pre-audit disclosures.',
     images: ['/og-image.png'],
   },
 }

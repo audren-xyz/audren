@@ -706,7 +706,8 @@ export function DevelopersExperience() {
                 </p>
                 <ul className={styles.dashList}>
                   <li>Persist <code>CompactWalletStore</code> locally (IndexedDB / mobile disk) with an optional birthday slot so recovery skips pages closed before the wallet existed.</li>
-                  <li>Back up the encrypted 32-byte master seed; lost spend keys cannot be recovered by any operator.</li>
+                  <li>Back up the encrypted 32-byte master seed (PBKDF2-SHA256 600k + AES-256-GCM); lost spend keys cannot be recovered by any operator, and portable backups preserve access across future Solana PQ wallet migrations.</li>
+                  <li>Use v1.6.0 post-quantum symmetric self-memos (<code>encryptSelfNoteMemo</code> / <code>prepareDynamicSelfNoteMemo</code>) for all self-owned deposits, change, swap outputs, and refunds, keep default <code>strict</code> <code>nk</code>-keyed HRW decoys enabled, and wire <code>VaultGuard</code> / <code>PoolGuardian</code> / <code>TripSoundnessCanary</code> handling per <code>docs/CRYPTOGRAPHIC_RESPONSE.md</code>.</li>
                   <li>Surface clear UX notices that deposits, withdrawals, DeFi CPI legs, and session wallet positions remain public on Solana.</li>
                   <li>Fetch <code>GlobalRootHistory</code> via <code>fetchGlobalRootHistory({'{'} poolId: 0, rpcUrl, requiredNotes: notes {'}'})</code> (finalized-first with confirmed fallback for instant spendability upon confirmation, target ~150ms under Alpenglow; or call <code>selectRootSnapshotForNotes</code> on decoded history), and prepend <code>buildAutoOpenPageInstructions</code> on direct transactions with calibrated tight CU limits.</li>
                   <li>Gateways (<code>audren-gateway/v1</code>) are strictly optional: submit via Direct Self-Pay, fund a one-time burner wallet (from an external SOL source or a one-time <code>WITHDRAW_FLAG_UNWRAP_WSOL</code> withdrawal paid by an already-funded wallet or Gateway) for subsequent zero-gateway spends, or deploy your own Gateway with custom monetization and compliance hooks.</li>
@@ -718,6 +719,12 @@ export function DevelopersExperience() {
                   <Link href="/architecture" className={styles.textLink}>
                     Protocol specification <ArrowRight size={13} />
                   </Link>
+                  <Link href="/architecture#quantum-readiness" className={styles.textLink}>
+                    Quantum readiness <ArrowRight size={13} />
+                  </Link>
+                  <a href={AUDREN.cryptoResponseUrl} target="_blank" rel="noreferrer" className={styles.textLink}>
+                    Incident runbook <ArrowUpRight size={13} />
+                  </a>
                   <Link href="/compare" className={styles.textLink}>
                     Privacy comparison <ArrowRight size={13} />
                   </Link>

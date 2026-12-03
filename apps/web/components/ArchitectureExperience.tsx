@@ -158,6 +158,65 @@ const MEMO_PAGE_MAP = [
   },
 ] as const
 
+const QUANTUM_MATRIX = [
+  {
+    surface: 'Note ownership & Merkle tree',
+    primitives: 'HKDF-SHA256 · Poseidon2/3/4/5 · 4-ary Depth-20 tree',
+    status: 'Hash-based / PQ-safe today',
+    tone: 'safe',
+    detail:
+      'spend_sk, spend_pk, nk, stealth_owner, commitments, nullifiers, and all Merkle leaves use zero elliptic-curve spend keys. Honest depositors can prove ownership of unspent leaves in a frozen Pool #0 snapshot under a future post-quantum proof system (e.g. STARKs).',
+  },
+  {
+    surface: 'Self-owned memos, decoys & local cache',
+    primitives: 'nk-keyed ChaCha20-Poly1305 · nk HRW decoys · nk-v2 AES-256-GCM · PBKDF2-SHA256',
+    status: 'Symmetric / PQ-safe today (v1.6.0)',
+    tone: 'safe',
+    detail:
+      'Deposits, change, dynamic swap outputs, and partial-fill refunds use encryptSelfNoteMemo / prepareDynamicSelfNoteMemo (wire-indistinguishable from X25519 memos, zero X25519 HNDL exposure). Strict HRW decoys, IndexedDB cache (nk-v2), and portable backups are purely hash/symmetric.',
+  },
+  {
+    surface: 'Edge transport (Web & Gateways)',
+    primitives: 'TLS 1.3 + X25519MLKEM768 (RFC 10024) · TLS 1.2 kRSA disabled',
+    status: 'Hybrid PQ live today',
+    tone: 'safe',
+    detail:
+      'Enforced across audren.xyz, www.audren.xyz, gateway.audren.xyz, and devnet-gateway.audren.xyz, closing harvest-now-decrypt-later eavesdropping on Web Vault, RPC proxy, and Gateway traffic.',
+  },
+  {
+    surface: 'Past Groth16 proof privacy',
+    primitives: '192 B BN254 Groth16 zero-knowledge property',
+    status: 'Information-theoretic / Perfect ZK',
+    tone: 'safe',
+    detail:
+      'Groth16 is perfect zero-knowledge: past 192 B proofs on Solana reveal zero information about your spend key, spent note, asset, or amount even to an unbounded quantum computer.',
+  },
+  {
+    surface: 'Groth16 proof soundness',
+    primitives: 'BN254 pairings (Transact, ExecViaEscrow, Mode 3)',
+    status: 'Classical today · v1.6.0 circuit breakers',
+    tone: 'classical',
+    detail:
+      'Soundness relies on BN254 hardness. Protected live by per-mint VaultGuard rolling outflow caps (OutflowCapExceeded = 6033), escalation-only PoolGuardian, 1-tx PAUSE_HARD_FREEZE = 2, permissionless TripSoundnessCanary (Tag 9), and mutable upgrade authority until PQ v2.',
+  },
+  {
+    surface: 'Third-party recipient memos',
+    primitives: '106 B X25519 ECDH + ChaCha20-Poly1305 in MemoPage',
+    status: 'Classical HNDL boundary',
+    tone: 'classical',
+    detail:
+      'Breaking X25519 exposes only third-party recipient memo plaintexts (amount, mint, payment_id, tweak, blinding). It never recovers spend_sk, nk, note spend authority, v1.6.0 self-memos, HRW decoy sets, or nk-v2 IndexedDB caches.',
+  },
+  {
+    surface: 'Solana L1 & Gateway signatures',
+    primitives: 'Ed25519 wallets, DefiSessionKeypair, hot fee-payers & OFAC snapshots',
+    status: 'Classical Solana L1 boundary',
+    tone: 'classical',
+    detail:
+      'Follows Solana’s L1 PQ roadmap (Recovery Keys program with Falcon-512 / ML-DSA-44 / SLH-DSA-128s targeted Q1 2027, Quantumglow consensus end of 2027). Mitigated today by portable encrypted vault backups, cold FEE_OWNER_PUBKEY, zero-downtime key rotation, and AUTH_MODE="apikey" (SHA-256).',
+  },
+] as const
+
 const MAX_TX_CU = 1_400_000
 
 export function ArchitectureExperience() {
@@ -648,6 +707,117 @@ export function ArchitectureExperience() {
                   <a href={`${AUDREN.gatewayUrl}/v1/info`} target="_blank" rel="noreferrer" className={styles.textLink}>
                     Live /v1/info <ArrowUpRight size={13} />
                   </a>
+                </div>
+              </article>
+            </div>
+          </div>
+        </section>
+
+        {/* POST-QUANTUM READINESS & MIGRATION MATRIX */}
+        <section className={styles.section} id="quantum-readiness">
+          <div className="container">
+            <div className={styles.sectionIntro}>
+              <div>
+                <h2>Post-quantum readiness, boundaries, and migration path.</h2>
+              </div>
+              <p>
+                Audren is honest about its cryptographic posture: hash-based note ownership,
+                v1.6.0 symmetric self-memos, and hybrid PQ edge TLS are live today, while BN254
+                soundness, third-party X25519 memos, and Solana L1 Ed25519 remain classical and are
+                guarded by active on-chain blast-radius controls and a trustless hash-based recovery
+                path.
+              </p>
+            </div>
+
+            <div className={styles.tableWrap} style={{ marginBottom: 28 }}>
+              <table className={`${styles.table} ${styles.quantumTable}`}>
+                <thead>
+                  <tr>
+                    <th>Surface</th>
+                    <th>Primitives</th>
+                    <th>Posture</th>
+                    <th>Exact boundary &amp; mitigation</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {QUANTUM_MATRIX.map((row) => (
+                    <tr key={row.surface}>
+                      <td><span className={styles.tableLead}>{row.surface}</span></td>
+                      <td>{row.primitives}</td>
+                      <td>
+                        <span className={row.tone === 'safe' ? styles.visHidden : styles.visPublic}>
+                          {row.status}
+                        </span>
+                      </td>
+                      <td>{row.detail}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className={styles.ledger2}>
+              <article className={`${styles.ledgerCell} ${styles.ledgerCellHighlight}`}>
+                <span className={styles.cellIndex}>Active v1.6.0 defenses</span>
+                <h3>Blast-radius caps &amp; permissionless soundness canary</h3>
+                <ul className={styles.dashList}>
+                  <li>
+                    Per-mint <code>VaultGuard</code> (<code>AUD1VG01</code>, 96 B PDA) enforces
+                    rolling token-bucket outflow caps and per-tx ceilings on every{' '}
+                    <code>Transact(PUBLIC)</code> and <code>ExecViaEscrow</code> (
+                    <code>OutflowCapExceeded = 6033</code>), bounding worst-case drain before any
+                    freeze lands.
+                  </li>
+                  <li>
+                    <code>SetPaused</code> supports 1-transaction cryptographic hard freeze (
+                    <code>PAUSE_HARD_FREEZE = 2</code>, halting all vault outflows including full
+                    exits) callable by pool authority or delegated <code>PoolGuardian</code> (
+                    <code>AUD1GD01</code>, escalation-only, auto-revoked on authority change).
+                  </li>
+                  <li>
+                    <code>TripSoundnessCanary</code> (Tag 9, 81,345 CU) lets any unprivileged party
+                    presenting a forged BN254 Groth16 proof over{' '}
+                    <code>audren/v1/soundness_canary</code> freeze Pool #0 immediately, even if pool
+                    authority were renounced.
+                  </li>
+                </ul>
+              </article>
+
+              <article className={styles.ledgerCell}>
+                <span className={styles.cellIndex}>Migration &amp; runbook</span>
+                <h3>Trustless hash-based recovery &amp; standby playbook</h3>
+                <ul className={styles.dashList}>
+                  <li>
+                    Because every note&rsquo;s ownership (<code>spend_pk = Poseidon2</code>,{' '}
+                    <code>nk</code>), commitment (<code>Poseidon5</code>), nullifier (
+                    <code>Poseidon4</code>), and Depth-20 Merkle tree are 100% hash-based and past
+                    Groth16 proofs are perfect zero-knowledge, honest depositors can prove ownership
+                    of unspent leaves in a frozen Pool #0 snapshot under a future post-quantum proof
+                    system (such as STARKs) to migrate into Audren v2.
+                  </li>
+                  <li>
+                    The BPF upgrade authority stays intentionally mutable while Pool #0 verifies
+                    BN254 Groth16 (planned for multisig plus Solana Q1 2027 PQ Recovery Keys
+                    registration) so emergency freeze and PQ migration remain possible.
+                  </li>
+                  <li>
+                    Full T1 to T5 trigger matrix, OpenSSL 3 verification commands, offline Agave
+                    4.3.0 emergency ELF freeze procedure, and zero-downtime key-rotation steps are
+                    published openly in the standby incident runbook.
+                  </li>
+                </ul>
+                <div className={styles.cellFoot}>
+                  <a
+                    href={AUDREN.cryptoResponseUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className={styles.textLink}
+                  >
+                    Read docs/CRYPTOGRAPHIC_RESPONSE.md <ArrowUpRight size={13} />
+                  </a>
+                  <Link href="/faq" className={styles.textLink}>
+                    Quantum readiness FAQ <ArrowRight size={13} />
+                  </Link>
                 </div>
               </article>
             </div>

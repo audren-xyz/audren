@@ -1573,7 +1573,7 @@ ${optionLines.join('\n')}
                         <option value="none" disabled={feeModel === 'offchain'}>
                           none (public)
                         </option>
-                        <option value="apikey">apikey (x-api-key)</option>
+                        <option value="apikey">apikey (x-api-key · SHA-256, zero ECC)</option>
                         <option value="jwt">jwt (Bearer JWKS)</option>
                         <option value="either">either (API key or JWT)</option>
                       </select>
@@ -1649,6 +1649,12 @@ ${optionLines.join('\n')}
                           />
                           <span>Require JWT claim kyc_verified: true (zero-code KYC gating)</span>
                         </label>
+                        <p className={`${styles.helperNote} ${styles.fieldFull}`}>
+                          Generated config pins JWT_ALLOWED_ALGS=&quot;EdDSA,ES256&quot; to block
+                          RSA-2048 JWS (T1). Under a 256-bit ECC / CNSA 2.0 advisory (T3), prefer
+                          AUTH_MODE=&quot;apikey&quot; (constant-time SHA-256, zero ECC) or RSA-3072+
+                          RS256 rather than pinning EdDSA/ES256.
+                        </p>
                       </>
                     )}
 
@@ -2443,6 +2449,52 @@ ${optionLines.join('\n')}
                 </div>
               </article>
             </div>
+
+            <article className={`${shell.ledgerCell} ${shell.ledgerFull}`}>
+              <span className={shell.cellIndex}>Post-quantum &amp; cryptographic hardening</span>
+              <h3>Edge TLS 1.3 (X25519MLKEM768), VaultGuard pre-flight &amp; key rotation</h3>
+              <ul className={`${shell.dashList} ${shell.dashListTwoCol}`}>
+                <li>
+                  Hosted reference Gateways (<code>gateway.audren.xyz</code> and{' '}
+                  <code>devnet-gateway.audren.xyz</code>) enforce Minimum TLS Version 1.3 with
+                  hybrid post-quantum <code>X25519MLKEM768</code> key exchange (TLS 1.2{' '}
+                  <code>kRSA</code> disabled), protecting submitted transactions and fee quotes
+                  against harvest-now-decrypt-later eavesdropping.
+                </li>
+                <li>
+                  Core firewall enforces v1.6.0 per-mint <code>VaultGuard</code> PDA bindings on
+                  every public exit and <code>ExecViaEscrow</code>, pre-flighting rolling outflow
+                  caps before simulation (returning <code>429 OUTFLOW_CAP_EXCEEDED</code> without
+                  wasting RPC CU) while blocking <code>PoolGuardian</code>, <code>VaultGuard</code>,
+                  and permissionless <code>Tag 9 TripSoundnessCanary</code> from relayed traffic.
+                </li>
+                <li>
+                  Keep accumulated revenue in a cold hardware/multisig{' '}
+                  <code>FEE_OWNER_PUBKEY</code> separate from hot Worker keys, rotate{' '}
+                  <code>RELAYER_SECRETS_JSON</code> with zero downtime via dual-key overlap, and
+                  select <code>AUTH_MODE=&quot;apikey&quot;</code> (constant-time SHA-256) whenever
+                  zero-ECC inbound auth is required.
+                </li>
+                <li>
+                  Because hot fee-payers and OFAC snapshot signing use Solana Ed25519 today,
+                  operators can plan to register Solana native PQ Recovery Keys (targeted Q1 2027)
+                  for cold treasuries and follow the standby T1 to T5 cryptographic incident runbook.
+                </li>
+              </ul>
+              <div className={shell.cellFoot}>
+                <a
+                  href={AUDREN.cryptoResponseUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className={shell.textLink}
+                >
+                  Read cryptographic incident runbook <ArrowUpRight size={13} />
+                </a>
+                <Link href="/architecture#quantum-readiness" className={shell.textLink}>
+                  Protocol quantum readiness matrix <ArrowRight size={13} />
+                </Link>
+              </div>
+            </article>
           </div>
         </section>
 

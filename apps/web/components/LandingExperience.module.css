@@ -887,11 +887,23 @@
   text-decoration-color: var(--green);
 }
 
+.asideStack {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
 .trustAside {
   background: var(--surface);
   border: 0;
   border-radius: var(--radius-card);
   padding: 28px;
+}
+
+.trustAsideLinks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 20px;
 }
 
 .trustAside h3 {

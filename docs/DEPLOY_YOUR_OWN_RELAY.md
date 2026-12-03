@@ -31,6 +31,13 @@ Independent operators should always clone and deploy **[`audren-xyz/gateway`](ht
 - **Mode 3 Holdings Gate privacy boundary:** Verifying live `NullifierPDA` unspentness shares the backing note nullifier(s) with the Gateway (allowing it to observe if that specific note is later spent on-chain). Users can isolate future spends by rotating the note via a private `Transact` self-transfer. Audit logs (`audit.ts`) mark proof-only Mode 3 requests as `anonymousIdentity: true` so `country` is always redacted (`null`).
 - **Telemetry:** Cloudflare `observability` is disabled (`{ "enabled": false }`). Client IPs are read strictly from `cf-connecting-ip`, IPv6 is masked to `/64`, and IP hashes use an ephemeral per-UTC-day 32-byte random salt kept strictly in Durable Object RAM (never persisted to SQLite).
 
+## Post-Quantum & Cryptographic Hardening for Gateway Operators
+
+- **Hybrid PQ edge transport (`TLS 1.3 + X25519MLKEM768`):** Enforce **Minimum TLS Version = `1.3`** on your Cloudflare custom domain (closing TLS 1.2 `kRSA`) and confirm hybrid post-quantum `X25519MLKEM768` negotiates on all Gateway endpoints (verified live on `gateway.audren.xyz` and `devnet-gateway.audren.xyz`; see OpenSSL 3 verification commands in [`docs/CRYPTOGRAPHIC_RESPONSE.md`](./CRYPTOGRAPHIC_RESPONSE.md)).
+- **`v1.6.0` `VaultGuard` pre-flight & `Tag 9` isolation:** The Core Firewall requires canonical writable `VaultGuard` PDAs on every public withdrawal and `ExecViaEscrow`, pre-flights per-mint rolling outflow caps before simulation (fast-rejecting with `429 OUTFLOW_CAP_EXCEEDED` and zero abuse strike), and rejects `PoolGuardian`, `VaultGuard`, and permissionless `Tag 9 TripSoundnessCanary` from relayed traffic.
+- **Auth algorithm policy (`T1` vs. `T3`):** Use `JWT_ALLOWED_ALGS="EdDSA,ES256"` to disable RSA-2048 under an RSA-only (`T1`) advisory. Under a 256-bit ECC / CNSA 2.0 (`T3`) advisory, switch inbound auth to **`AUTH_MODE="apikey"`** (constant-time SHA-256, zero ECC) or RSA-3072+ `RS256` rather than pinning `EdDSA`/`ES256`.
+- **Cold revenue & zero-downtime key rotation:** Route accumulated on-chain fees straight to a separate cold/hardware `FEE_OWNER_PUBKEY`, rotate hot `RELAYER_SECRETS_JSON` fee-payer keys via dual-key overlap (`["<NEW>","<OLD>"]` -> wait 60s -> `["<NEW>"]` -> wait 120s for `refill_locks` expiry), roll `SCREENING_SIGNING_PUBKEY_HEX` via versioned R2 object keys, and register Solana PQ Recovery Keys (targeted Q1 2027) on `FEE_OWNER_PUBKEY` once live. Full `T1`–`T5` playbooks: [`docs/CRYPTOGRAPHIC_RESPONSE.md`](./CRYPTOGRAPHIC_RESPONSE.md).
+
 ---
 
 ## Option A — Interactive Policy Builder & One-Click Cloudflare Deploy

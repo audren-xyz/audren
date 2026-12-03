@@ -695,14 +695,20 @@ export function CompareExperience() {
                 <span className={styles.cellIndex}>Tradeoffs</span>
                 <h3>Pre-audit &amp; permanent rent</h3>
                 <p className={styles.cellLead}>
-                  Audren remains pre-audit with a mutable upgrade authority, pays permanent nullifier
-                  and page rent (~0.0007–0.0036 SOL/tx at current rent, tracking{' '}
-                  <code>SysvarRent</code>), and shares one vault per token, so issuer freeze or
-                  delegate controls reach every holder of that token.
+                  Audren remains pre-audit with a mutable upgrade authority (intentionally kept
+                  mutable while Pool #0 verifies classical BN254 Groth16 so emergency freeze and
+                  post-quantum v2 migration stay possible; note ownership, self-memos, local caches,
+                  and edge TLS 1.3 X25519MLKEM768 are already hash/symmetric/PQ-hardened). Each
+                  spend pays permanent nullifier and page rent (~0.0007–0.0036 SOL/tx at current
+                  rent, tracking <code>SysvarRent</code>), and shared per-token vaults mean issuer
+                  freeze or delegate controls reach every holder of that token.
                 </p>
                 <div className={styles.cellFoot}>
                   <Link href="/faq" className={styles.textLink}>
                     Read the FAQ <ArrowRight size={13} />
+                  </Link>
+                  <Link href="/architecture#quantum-readiness" className={styles.textLink}>
+                    Quantum readiness <ArrowRight size={13} />
                   </Link>
                 </div>
               </div>

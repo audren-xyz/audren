@@ -11248,7 +11248,7 @@ export function LiveWalletVault({
             <div className="lv-notice-bar is-warn" style={{ marginBottom: '12px' }}>
               <ShieldCheck size={15} style={{ flexShrink: 0 }} />
               <span style={{ flex: 1 }}>
-                Save an encrypted vault backup file so you can always recover your private funds independently even if you switch wallets or wallet signing behavior changes.
+                Save an encrypted vault backup file (PBKDF2-SHA256 + AES-256-GCM) so you can always recover your private funds independently even if you switch wallets or Solana wallets migrate to post-quantum signing.
               </span>
               <button
                 type="button"

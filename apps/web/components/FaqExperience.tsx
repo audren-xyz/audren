@@ -10,7 +10,9 @@ import styles from '@/components/SubpageShell.module.css'
 
 export function FaqExperience() {
   const [cat, setCat] = useState<CategoryId>('all')
-  const [openIds, setOpenIds] = useState<Set<string>>(() => new Set(['boundaries', 'holdings-proof', 'pause-mpc']))
+  const [openIds, setOpenIds] = useState<Set<string>>(
+    () => new Set(['boundaries', 'holdings-proof', 'pause-mpc', 'quantum-readiness']),
+  )
 
   const visible = cat === 'all' ? FAQS : FAQS.filter((f) => f.category === cat)
   const allOpen = visible.every((f) => openIds.has(f.id))
@@ -43,7 +45,8 @@ export function FaqExperience() {
             <h1>Frequently asked questions</h1>
             <p className={styles.heroLead}>
               Straight answers on what Audren hides and what it does not, how private balance proofs
-              and wallet sync work, DeFi through the escrow, recovery, authorities, and audit status.
+              and wallet sync work, DeFi through the escrow, quantum readiness, recovery,
+              authorities, and audit status.
             </p>
           </div>
 

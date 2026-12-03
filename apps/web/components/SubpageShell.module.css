@@ -624,6 +624,44 @@
   overflow-wrap: normal;
 }
 
+.quantumTable {
+  table-layout: fixed;
+  width: 100%;
+}
+
+.quantumTable th:nth-child(1),
+.quantumTable td:nth-child(1) {
+  width: 19%;
+}
+
+.quantumTable th:nth-child(2),
+.quantumTable td:nth-child(2) {
+  width: 22%;
+}
+
+.quantumTable th:nth-child(3),
+.quantumTable td:nth-child(3) {
+  width: 15%;
+}
+
+.quantumTable th:nth-child(4),
+.quantumTable td:nth-child(4) {
+  width: 44%;
+}
+
+.quantumTable td {
+  vertical-align: top;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.quantumTable td:nth-child(2) {
+  font-family: var(--font-mono), monospace;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ink-muted);
+}
+
 /* Visibility status text inside matrices (flat, capped at weight 500) */
 .visHidden {
   color: var(--green);
@@ -1127,46 +1165,81 @@
     font-size: 13px;
   }
 
-  .table:not(.registerTable):not(.specTable):not(.compareMatrixTable) {
+  .table:not(.registerTable):not(.specTable):not(.compareMatrixTable):not(.quantumTable) {
     min-width: 640px;
   }
 
-  .table:not(.registerTable):not(.specTable):not(.compareMatrixTable) th,
-  .table:not(.registerTable):not(.specTable):not(.compareMatrixTable) td {
+  .table:not(.registerTable):not(.specTable):not(.compareMatrixTable):not(.quantumTable) th,
+  .table:not(.registerTable):not(.specTable):not(.compareMatrixTable):not(.quantumTable) td {
     padding: 11px 12px;
     font-size: 13.5px;
   }
 
-  .table:not(.registerTable):not(.specTable):not(.compareMatrixTable) td:first-child,
-  .table:not(.registerTable):not(.specTable):not(.compareMatrixTable) td:first-child code,
-  .table:not(.registerTable):not(.specTable):not(.compareMatrixTable) td:nth-child(2) code {
+  .table:not(.registerTable):not(.specTable):not(.compareMatrixTable):not(.quantumTable) td:first-child,
+  .table:not(.registerTable):not(.specTable):not(.compareMatrixTable):not(.quantumTable) td:first-child code,
+  .table:not(.registerTable):not(.specTable):not(.compareMatrixTable):not(.quantumTable) td:nth-child(2) code {
     white-space: nowrap;
     word-break: normal;
     overflow-wrap: normal;
   }
 
   .specTable thead,
-  .compareMatrixTable thead {
+  .compareMatrixTable thead,
+  .quantumTable thead {
     display: none;
   }
 
   .specTable tbody,
   .specTable tr,
   .compareMatrixTable tbody,
-  .compareMatrixTable tr {
+  .compareMatrixTable tr,
+  .quantumTable tbody,
+  .quantumTable tr {
     display: block;
     width: 100%;
   }
 
   .specTable tr,
-  .compareMatrixTable tr {
+  .compareMatrixTable tr,
+  .quantumTable tr {
     padding: 16px;
     border-bottom: 1px solid var(--divider);
   }
 
   .specTable tr:last-child,
-  .compareMatrixTable tr:last-child {
+  .compareMatrixTable tr:last-child,
+  .quantumTable tr:last-child {
     border-bottom: 0;
+  }
+
+  .quantumTable {
+    table-layout: auto;
+  }
+
+  .quantumTable td {
+    display: block;
+    width: 100% !important;
+    padding: 0;
+    border-bottom: 0;
+  }
+
+  .quantumTable td:nth-child(1) {
+    margin-bottom: 4px;
+  }
+
+  .quantumTable td:nth-child(2) {
+    margin-bottom: 6px;
+    font-size: 12px;
+  }
+
+  .quantumTable td:nth-child(3) {
+    margin-bottom: 8px;
+    font-size: 13px;
+  }
+
+  .quantumTable td:nth-child(4) {
+    font-size: 13.5px;
+    line-height: 1.55;
   }
 
   .specTable td {

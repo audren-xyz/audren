@@ -203,6 +203,7 @@ export const AUDREN = {
     'https://deploy.workers.cloudflare.com/?url=https://github.com/audren-xyz/gateway/tree/main/cloudflare',
   githubRelease: 'https://github.com/audren-xyz/audren/releases/tag/v1.6.0',
   githubExamples: 'https://github.com/audren-xyz/examples',
+  cryptoResponseUrl: 'https://github.com/audren-xyz/audren/blob/main/docs/CRYPTOGRAPHIC_RESPONSE.md',
   osecVerifyStatusUrl: 'https://verify.osec.io/status/AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3',
   relayUrl: 'https://gateway.audren.xyz',
   gatewayUrl: 'https://gateway.audren.xyz',

@@ -506,6 +506,22 @@ const SOUNDNESS_PILLARS: SoundnessItem[] = [
       'Before calling any external Solana DeFi app, Audren snapshots every escrow account’s owner, permissions, and SOL balance, verifies nothing was tampered with afterward, enforces your minimum output floor, and measures the exact tokens that actually landed in the vault or reverts the entire transaction.',
     primitive: 'Route-bound proof · Exact net output · All-or-nothing revert',
   },
+  {
+    tag: 'Quantum readiness',
+    question: 'What is already quantum-safe today, and what remains classical?',
+    verdict: 'Hash-based ownership · PQ self-memos & TLS',
+    answer:
+      'All note ownership (spend_pk, nk), commitments, nullifiers, and the Depth-20 Merkle tree are 100% hash-based (zero ECC spend keys); v1.6.0 self-owned deposit, change, swap, and refund memos use symmetric nk-keyed ChaCha20-Poly1305; local caches use nk-v2 AES-256-GCM; past 192 B Groth16 proofs are perfect zero-knowledge (leaking zero secrets); and all hosted endpoints enforce hybrid PQ TLS 1.3 (X25519MLKEM768). BN254 proof soundness, third-party X25519 recipient memos (confidentiality only, never spend authority), and Solana L1 Ed25519 signatures remain classical today.',
+    primitive: 'Poseidon & HKDF-SHA256 · nk self-memos · TLS 1.3 X25519MLKEM768',
+  },
+  {
+    tag: 'Soundness break',
+    question: 'What protects funds if BN254 pairings are ever broken?',
+    verdict: 'VaultGuard caps · Permissionless canary · PQ recovery',
+    answer:
+      'Per-mint VaultGuard token-bucket outflow caps bound single-window drain on every public withdrawal and DeFi CPI; PoolGuardian or pool authority can engage PAUSE_HARD_FREEZE (halting all outflows) in one transaction; and anyone holding a forged BN254 proof can permissionlessly trigger TripSoundnessCanary (Tag 9) to freeze the pool immediately. Because note ownership and Merkle leaves are 100% hash-based, honest depositors stay trustlessly recoverable into a future post-quantum proof system.',
+    primitive: 'VaultGuard · PoolGuardian · TripSoundnessCanary (Tag 9)',
+  },
 ]
 
 const STEP_DURATION_MS = 4800
