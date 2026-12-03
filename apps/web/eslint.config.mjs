@@ -7,7 +7,7 @@ export default defineConfig([
   ...nextTypescript,
   {
     rules: {
-      // Static Next.js export behind Cloudflare Worker: wallet data-URI icons and dynamic Worker-served token logos render unoptimized via <img>.
+      // Static Next.js export behind Cloudflare Worker: wallet data-URI icons render unoptimized via <img>.
       '@next/next/no-img-element': 'off',
     },
   },

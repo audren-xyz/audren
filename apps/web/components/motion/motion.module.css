@@ -200,7 +200,7 @@
    --------------------------------------------------------------------------- */
 
 .redact {
-  --redact-fill: linear-gradient(var(--redact-ink, var(--carbon)), var(--redact-ink, var(--carbon)));
+  --redact-fill: linear-gradient(var(--carbon), var(--carbon));
   padding: 0 0.16em;
   margin: 0 -0.16em;
   border-radius: 1px;
@@ -226,7 +226,7 @@
 .redact[data-partial='true'] {
   --redact-fill: repeating-linear-gradient(
     -45deg,
-    var(--redact-ink, var(--carbon)) 0 3px,
+    var(--carbon) 0 3px,
     transparent 3px 6px
   );
 }

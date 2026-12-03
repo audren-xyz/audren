@@ -243,7 +243,7 @@ export function GatewaysExperience() {
   const [holdingsGateMaxSubProofs, setHoldingsGateMaxSubProofs] = useState('4')
   const [holdingsGateMaxProofAgeSec, setHoldingsGateMaxProofAgeSec] = useState('600')
   const [holdingsGateRateLimitPerMin, setHoldingsGateRateLimitPerMin] = useState('30')
-  const [holdingsGateVerifyPerIpPerMin, setHoldingsGateVerifyPerIpPerMin] = useState('20')
+  const [holdingsGateVerifyPerIpPerMin, setHoldingsGateVerifyPerIpPerMin] = useState('60')
 
   // Advanced budgets, rate limits, webhooks & operator metadata
   const [allowMicroSubsidy, setAllowMicroSubsidy] = useState(true)
@@ -2070,7 +2070,7 @@ ${optionLines.join('\n')}
                               className={`${styles.input} mono`}
                               value={holdingsGateVerifyPerIpPerMin}
                               onChange={(e) => setHoldingsGateVerifyPerIpPerMin(e.target.value)}
-                              placeholder="20"
+                              placeholder="60"
                             />
                           </label>
                           <label className={`${styles.checkRow} ${styles.fieldFull}`}>
@@ -2439,7 +2439,7 @@ ${optionLines.join('\n')}
                     gateway.audren.xyz <ArrowUpRight size={13} />
                   </a>
                   <a
-                    href={`${AUDREN.devnetRelayUrl}/v1/info`}
+                    href={`${AUDREN.devnetGatewayUrl}/v1/info`}
                     target="_blank"
                     rel="noreferrer"
                     className={shell.textLink}

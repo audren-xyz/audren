@@ -1,7 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readdirSync, readFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
+import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { fileURLToPath } from 'node:url'
 import { ed25519 } from '@noble/curves/ed25519.js'
 import { sha256 } from '@noble/hashes/sha2.js'
 import {
@@ -74,6 +77,7 @@ import {
   buildTransactInstruction,
   computeNoteCommitment,
   computeToken2022NetAmount,
+  decodeGlobalRootHistory,
   deriveAssetId,
   deriveAssociatedTokenAddressSync,
   deriveEscrowPdaSync,
@@ -88,6 +92,7 @@ import {
   deriveSubrootPdaSync,
   deriveSubtreePdaSync,
   deriveVaultAuthPdaSync,
+  deriveVaultGuardPdaSync,
   encryptNoteMemo,
   exportFullViewingKey,
   frToBeBytes,
@@ -129,7 +134,6 @@ import {
   computeOpenPageCuLimitForBump,
   computeOpenPageIxCuLimit,
   computeToken2022AtaByteLen,
-  decodeGlobalRootHistoryHeader,
   deriveOpenPageBumpFromIx,
   deterministicNoteRentFee,
   parseExecEscrowMeta,
@@ -141,6 +145,7 @@ import {
   BASE58_DEFAULT_MAX_LEN,
   base58Decode,
   buildAndSignV1Transaction,
+  deriveAta,
   fromBase64,
   isValidBase58PubkeyLen,
   isValidPubkey,
@@ -752,7 +757,7 @@ test('3-mode dynamic pricing computes self_paying shielded_cm2, withdraw, and ex
   const rentSchedule = {
     nullifierRentLamports: 890_880n,
     nfPageRentPerNfLamports: 113_567n,
-    pageRentPerNoteLamports: 1_500_000n,
+    noteRentPerLeafLamports: 1_500_000n,
     ataRentLamports: 2_039_280n,
     baseTxFeeLamports: 5_000n,
     swapBaselineLamports: 2n * (890_880n + 113_567n) + 2n * 1_500_000n + 20_000n,
@@ -842,7 +847,7 @@ test('3-mode dynamic pricing computes self_paying shielded_cm2, withdraw, and ex
   assert.equal(unsafePlan.feeAccount, null)
 })
 
-test('getRelayerFvk accepts both *Hex and short field names', () => {
+test('getRelayerFvk accepts canonical *Hex fields and rejects legacy short names or mismatched x25519 viewPk', () => {
   const canonicalJson = JSON.stringify({
     spendPkHex: toHex(relayerFvk.spendPk),
     nkHex: toHex(relayerFvk.nk),
@@ -855,12 +860,21 @@ test('getRelayerFvk accepts both *Hex and short field names', () => {
     viewSk: toHex(relayerFvk.viewSk),
     viewPk: toHex(relayerFvk.viewPk),
   })
+  const badViewPk = new Uint8Array(relayerFvk.viewPk)
+  badViewPk[0] ^= 0xff
+  const mismatchedJson = JSON.stringify({
+    spendPkHex: toHex(relayerFvk.spendPk),
+    nkHex: toHex(relayerFvk.nk),
+    viewSkHex: toHex(relayerFvk.viewSk),
+    viewPkHex: toHex(badViewPk),
+  })
   const parsedCanonical = getRelayerFvk({ MAINNET_RELAYER_FVK_JSON: canonicalJson } as never, 'mainnet')
   const parsedShort = getRelayerFvk({ MAINNET_RELAYER_FVK_JSON: shortJson } as never, 'mainnet')
+  const parsedMismatch = getRelayerFvk({ MAINNET_RELAYER_FVK_JSON: mismatchedJson } as never, 'mainnet')
   assert.ok(parsedCanonical)
-  assert.ok(parsedShort)
   assert.equal(parsedCanonical.shieldedAddress, relayerShieldedKeys.address)
-  assert.equal(parsedShort.shieldedAddress, relayerShieldedKeys.address)
+  assert.equal(parsedShort, null, 'legacy short FVK field names must be rejected')
+  assert.equal(parsedMismatch, null, 'mismatched viewSk/viewPk x25519 pair must be rejected')
 })
 
 test('OKX and Titan swapInstructions skip SPL Token / Token-2022 wrapper instructions', async () => {
@@ -1044,6 +1058,7 @@ function createMockGuard(overrides?: Partial<{
   const relayAuthorizeCalls: Array<Record<string, unknown>> = []
   const relayCommitCalls: Array<Record<string, unknown>> = []
   const openPageAcquireCalls: Array<Record<string, unknown>> = []
+  const openPageRenewCalls: Array<Record<string, unknown>> = []
   const openPageReleaseCalls: Array<Record<string, unknown>> = []
   const openPageLocks = new Map<string, { leaseId: string; expiresAt: number }>()
   const stub = {
@@ -1088,6 +1103,29 @@ function createMockGuard(overrides?: Partial<{
       }
       return { allowed: true }
     },
+    async renewOpenPageLock(req: {
+      cluster: string
+      poolId: number
+      laneIds: number[]
+      leaseId: string
+      ttlMs?: number
+    }) {
+      openPageRenewCalls.push(req)
+      const now = Date.now()
+      for (const laneId of [...new Set(req.laneIds)]) {
+        const key = `${req.cluster}:${req.poolId}:${laneId}`
+        const cur = openPageLocks.get(key)
+        if (!cur || cur.leaseId !== req.leaseId || cur.expiresAt <= now) {
+          return { allowed: false, busyLaneId: laneId, retryAfterSec: 2 }
+        }
+      }
+      const expiresAt = now + (req.ttlMs ?? 60_000)
+      for (const laneId of [...new Set(req.laneIds)]) {
+        openPageLocks.set(`${req.cluster}:${req.poolId}:${laneId}`, { leaseId: req.leaseId, expiresAt })
+      }
+      return { allowed: true }
+    },
+    async recordPendingBroadcast(_req: Record<string, unknown>) {},
     async releaseOpenPageLock(req: {
       cluster: string
       poolId: number
@@ -1119,6 +1157,7 @@ function createMockGuard(overrides?: Partial<{
     relayAuthorizeCalls,
     relayCommitCalls,
     openPageAcquireCalls,
+    openPageRenewCalls,
     openPageReleaseCalls,
     openPageLocks,
   }
@@ -1144,43 +1183,16 @@ async function withMockFetch<T>(
 // 1. RelayGuard DO Privacy Hardening (ephemeral daily salt + zero ip_hash on nullifiers)
 // ============================================================================
 
-test('RelayGuard DO: strictly in-memory ephemeral daily IP salt (zero SQLite salt), drops legacy checkpoint tables, UTC midnight alarm, and ZERO ip_hash on inflight_nullifiers', async () => {
+test('RelayGuard DO: strictly in-memory ephemeral daily IP salt (zero SQLite salt), clean schema, UTC midnight alarm, and ZERO ip_hash on inflight_nullifiers', async () => {
   const RelayGuard = await getRelayGuardClass()
 
-  // Test fresh DO + legacy migrations (pre-populated `daily_ip_salts`, `checkpoint_locks`, `checkpoint_ip_hits`, AND `inflight_nullifiers.ip_hash`!)
-  const harness = createSqliteDoHarness(`
-    CREATE TABLE daily_ip_salts (
-      day TEXT PRIMARY KEY,
-      salt_hex TEXT NOT NULL
-    );
-    INSERT INTO daily_ip_salts (day, salt_hex) VALUES ('2026-11-22', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
-    CREATE TABLE checkpoint_locks (
-      cluster_pool TEXT PRIMARY KEY,
-      locked_until INTEGER NOT NULL DEFAULT 0
-    );
-    CREATE TABLE checkpoint_ip_hits (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      ip_hash TEXT NOT NULL
-    );
-    CREATE TABLE inflight_nullifiers (
-      nullifier TEXT PRIMARY KEY,
-      ip_hash TEXT NOT NULL,
-      expires_at INTEGER NOT NULL
-    );
-  `)
+  const harness = createSqliteDoHarness()
   const guard = new RelayGuard(harness.ctx, {} as Env)
   await harness.ready()
 
-  // 1. Verify legacy `daily_ip_salts`, `checkpoint_locks`, and `checkpoint_ip_hits` tables were scrubbed!
-  const scrubbedTables = harness.db
-    .prepare(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('daily_ip_salts', 'checkpoint_locks', 'checkpoint_ip_hits')",
-    )
-    .all()
-  assert.equal(scrubbedTables.length, 0, 'legacy salt and checkpoint tables must NOT exist in DO SQLite storage')
   assert.ok(harness.scheduledAlarms.length >= 1, 'UTC midnight alarm must be scheduled on init')
 
-  // 2. Verify `inflight_nullifiers` schema has ZERO `ip_hash` column after constructor migration
+  // 1. Verify `inflight_nullifiers` schema has ZERO `ip_hash` column
   const cols = harness.db
     .prepare('PRAGMA table_info(inflight_nullifiers)')
     .all() as Array<{ name: string }>
@@ -1304,7 +1316,7 @@ test('computeNativeFeeQuote: op=transfer ignores amount, prices omitNf1, and ALL
   const rentSchedule = {
     nullifierRentLamports: 890_880n,
     nfPageRentPerNfLamports: 113_567n,
-    pageRentPerNoteLamports: 1_500_000n,
+    noteRentPerLeafLamports: 1_500_000n,
     ataRentLamports: 2_039_280n,
     baseTxFeeLamports: 5_000n,
     swapBaselineLamports: 2n * (890_880n + 113_567n) + 2n * 1_500_000n + 20_000n,
@@ -1477,7 +1489,7 @@ test('HTTP /v1/fee-quote defaults omitNf1=false across ALL ops, randomizes omitt
     async () => {
       // 1. op=transfer with WSOL mint & NO amount param (default 2 nullifiers)
       const res2 = await worker.fetch(
-        new Request(`https://relay.audren.xyz/v1/fee-quote?cluster=mainnet&op=transfer&mint=${WSOL_MINT}`),
+        new Request(`https://gateway.audren.xyz/v1/fee-quote?cluster=mainnet&op=transfer&mint=${WSOL_MINT}`),
         env,
       )
       assert.equal(res2.status, 200)
@@ -1493,7 +1505,7 @@ test('HTTP /v1/fee-quote defaults omitNf1=false across ALL ops, randomizes omitt
 
       // 2. op=transfer with omitNf1=true (1 nullifier)
       const res1 = await worker.fetch(
-        new Request(`https://relay.audren.xyz/v1/fee-quote?cluster=mainnet&op=transfer&mint=${WSOL_MINT}&omitNf1=true`),
+        new Request(`https://gateway.audren.xyz/v1/fee-quote?cluster=mainnet&op=transfer&mint=${WSOL_MINT}&omitNf1=true`),
         env,
       )
       assert.equal(res1.status, 200)
@@ -1507,7 +1519,7 @@ test('HTTP /v1/fee-quote defaults omitNf1=false across ALL ops, randomizes omitt
 
       // 3. op=transfer ignores any legacy amount param
       const resLegacy = await worker.fetch(
-        new Request(`https://relay.audren.xyz/v1/fee-quote?cluster=mainnet&op=transfer&mint=${WSOL_MINT}&amount=999999999`),
+        new Request(`https://gateway.audren.xyz/v1/fee-quote?cluster=mainnet&op=transfer&mint=${WSOL_MINT}&amount=999999999`),
         env,
       )
       assert.equal(resLegacy.status, 200)
@@ -1516,7 +1528,7 @@ test('HTTP /v1/fee-quote defaults omitNf1=false across ALL ops, randomizes omitt
 
       // 4. op=withdraw and op=exec_escrow default to omitNf1=false (nullifierCount === 2)!
       const resWithdraw = await worker.fetch(
-        new Request(`https://relay.audren.xyz/v1/fee-quote?cluster=mainnet&op=withdraw&mint=${WSOL_MINT}&unwrapWsol=true&amount=500000000`),
+        new Request(`https://gateway.audren.xyz/v1/fee-quote?cluster=mainnet&op=withdraw&mint=${WSOL_MINT}&unwrapWsol=true&amount=500000000`),
         env,
       )
       assert.equal(resWithdraw.status, 200)
@@ -1527,7 +1539,7 @@ test('HTTP /v1/fee-quote defaults omitNf1=false across ALL ops, randomizes omitt
       const seenShards = new Set<number>()
       for (let i = 0; i < 24; i++) {
         const resExec = await worker.fetch(
-          new Request(`https://relay.audren.xyz/v1/fee-quote?cluster=mainnet&op=exec_escrow&mint=${WSOL_MINT}&amount=500000000`),
+          new Request(`https://gateway.audren.xyz/v1/fee-quote?cluster=mainnet&op=exec_escrow&mint=${WSOL_MINT}&amount=500000000`),
           env,
         )
         assert.equal(resExec.status, 200)
@@ -1562,7 +1574,7 @@ test('HTTP /v1/fee-quote defaults omitNf1=false across ALL ops, randomizes omitt
       } | null = null
       for (let i = 0; i < 24; i++) {
         const infoRes = await worker.fetch(
-          new Request('https://relay.audren.xyz/v1/info?cluster=mainnet'),
+          new Request('https://gateway.audren.xyz/v1/info?cluster=mainnet'),
           env,
         )
         assert.equal(infoRes.status, 200)
@@ -1590,13 +1602,13 @@ test('HTTP /v1/fee-quote defaults omitNf1=false across ALL ops, randomizes omitt
       assert.deepEqual(lastInfo!.supportedOperations.deposit.tags, [TAG_DEPOSIT])
 
       // 7. Root index omits removed POST /v1/checkpoint and POST /v1/checkpoint returns HTTP 404
-      const rootRes = await worker.fetch(new Request('https://relay.audren.xyz/'), env)
+      const rootRes = await worker.fetch(new Request('https://gateway.audren.xyz/'), env)
       const rootJson = (await rootRes.json()) as { version: string; rootsPda: string; endpoints: string[] }
       assert.equal(rootJson.version, RELAY_VERSION)
       assert.equal(rootJson.rootsPda, '249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7')
       assert.equal(rootJson.endpoints.some((e) => e.includes('checkpoint')), false)
       const removedCkptRes = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/checkpoint', {
+        new Request('https://gateway.audren.xyz/v1/checkpoint', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ cluster: 'mainnet' }),
@@ -1623,7 +1635,7 @@ test('v1.3.0 GlobalRootHistory: header decoder, dual-ring bounds, accounts[2] wr
   const escrowOutAta = deriveAssociatedTokenAddressSync(escrow, USDC_MINT, CLASSIC_TOKEN_PROGRAM_ID).address
   const recipient = base58Encode(new Uint8Array(32).fill(0x33))
 
-  // 1. decodeGlobalRootHistoryHeader parses valid 64 B header and rejects malformed magic/counters
+  // 1. SDK decodeGlobalRootHistory parses valid 10,216 B account and rejects malformed magic
   const hdrBytes = makeRootHistoryHeaderBytes({
     slotCursor: 5,
     epochCursor: 2,
@@ -1634,7 +1646,9 @@ test('v1.3.0 GlobalRootHistory: header decoder, dual-ring bounds, accounts[2] wr
     stableSlot: 480n,
     epochInterval: 32n,
   })
-  const decodedHdr = decodeGlobalRootHistoryHeader(hdrBytes)
+  const fullRootsBytes = new Uint8Array(ROOT_HISTORY_LEN)
+  fullRootsBytes.set(hdrBytes, 0)
+  const decodedHdr = decodeGlobalRootHistory(fullRootsBytes)
   assert.equal(decodedHdr.slotCursor, 5)
   assert.equal(decodedHdr.epochCursor, 2)
   assert.equal(decodedHdr.slotCount, 10)
@@ -1643,9 +1657,9 @@ test('v1.3.0 GlobalRootHistory: header decoder, dual-ring bounds, accounts[2] wr
   assert.equal(decodedHdr.stableEpochId, 15n)
   assert.equal(decodedHdr.stableSlot, 480n)
   assert.equal(decodedHdr.epochInterval, 32n)
-  const badMagic = new Uint8Array(hdrBytes)
+  const badMagic = new Uint8Array(fullRootsBytes)
   badMagic[0] = 0x00
-  assert.throws(() => decodeGlobalRootHistoryHeader(badMagic))
+  assert.throws(() => decodeGlobalRootHistory(badMagic))
 
   // 2. Tag 4 (InitRootHistory) is rejected by the relay firewall
   const fullExitIx = buildTransactInstruction({
@@ -2077,7 +2091,7 @@ test('v1.3.0 Auto-OpenPage (>= 90% lookahead when LaneRentVault funded, 0 defici
       },
       async () =>
         worker.fetch(
-          new Request('https://relay.audren.xyz/v1/relay/submit', {
+          new Request('https://gateway.audren.xyz/v1/relay/submit', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
@@ -2478,7 +2492,7 @@ test('v1.3.0 Auto-OpenPage (>= 90% lookahead when LaneRentVault funded, 0 defici
     },
     async () => {
       const res = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -2659,7 +2673,7 @@ test('HTTP GET /v1/swap/quote deducts Token-2022 transfer fee and picks uniforml
       // 1. Token-2022 input mint with active 250 bps TransferFeeConfig
       const t22Res = await worker.fetch(
         new Request(
-          `https://relay.audren.xyz/v1/swap/quote?cluster=mainnet&provider=jupiter&inputMint=${t22Mint}&outputMint=${USDC_MINT}&amount=1000000`,
+          `https://gateway.audren.xyz/v1/swap/quote?cluster=mainnet&provider=jupiter&inputMint=${t22Mint}&outputMint=${USDC_MINT}&amount=1000000`,
         ),
         env,
       )
@@ -2686,7 +2700,7 @@ test('HTTP GET /v1/swap/quote deducts Token-2022 transfer fee and picks uniforml
       for (let i = 0; i < 16; i++) {
         const wsolRes = await worker.fetch(
           new Request(
-            `https://relay.audren.xyz/v1/swap/quote?cluster=mainnet&provider=jupiter&inputMint=${WSOL_MINT}&outputMint=${USDC_MINT}&amount=1000000000`,
+            `https://gateway.audren.xyz/v1/swap/quote?cluster=mainnet&provider=jupiter&inputMint=${WSOL_MINT}&outputMint=${USDC_MINT}&amount=1000000000`,
           ),
           env,
         )
@@ -3065,7 +3079,7 @@ test('handleRelaySubmit auto-prepends OpenPage (Tag 2) at 96-note MemoPage rollo
     },
     async () => {
       const res = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -3148,7 +3162,7 @@ test('handleRelaySubmit auto-prepends OpenPage (Tag 2) at 96-note MemoPage rollo
     },
     async () => {
       const res = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -3259,7 +3273,7 @@ test('handleRelaySubmit auto-prepends OpenPage (Tag 2) at 96-note MemoPage rollo
     },
     async () => {
       const res = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -3326,7 +3340,7 @@ test('Live rent schedule (10,240 B / 96 notes MemoPage) & 2-nullifier WSOL-unwra
     async () => {
       const sched = await fetchLiveRentSchedule(mockRpc)
       assert.equal(sched.nfPageRentPerNfLamports, expectedLivePerNf)
-      assert.equal(sched.pageRentPerNoteLamports, expectedLivePerNote)
+      assert.equal(sched.noteRentPerLeafLamports, expectedLivePerNote)
       assert.equal(sched.swapBaselineLamports, expectedSwapBaseline)
 
       const schedCapped = await fetchLiveRentSchedule(mockRpcCapped)
@@ -3426,7 +3440,7 @@ test('Live rent schedule (10,240 B / 96 notes MemoPage) & 2-nullifier WSOL-unwra
       // Quote default (omitNf1 omitted => 2 nullifiers!) full WSOL-unwrap withdrawal
       const quoteRes = await worker.fetch(
         new Request(
-          `https://relay.audren.xyz/v1/fee-quote?cluster=mainnet&op=withdraw&mint=${WSOL_MINT}&unwrapWsol=true&amount=500000000&outputCount=0`,
+          `https://gateway.audren.xyz/v1/fee-quote?cluster=mainnet&op=withdraw&mint=${WSOL_MINT}&unwrapWsol=true&amount=500000000&outputCount=0`,
         ),
         env,
       )
@@ -3469,7 +3483,7 @@ test('Live rent schedule (10,240 B / 96 notes MemoPage) & 2-nullifier WSOL-unwra
         memosBytes: new Uint8Array(0),
       })
       const submitRes = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -3656,7 +3670,7 @@ test('POST /v1/relay/submit supports up to 4 parallel 2 -> 1 private Transact me
     },
     async () => {
       const res = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -3757,7 +3771,7 @@ test('POST /v1/relay/submit supports up to 4 parallel 2 -> 1 private Transact me
     },
     async () => {
       const res = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ cluster: 'mainnet', instructions: underpaidBatch2 }),
@@ -4176,7 +4190,7 @@ test('Finding #6 / R1-R1: zero-fee ExecViaEscrow (relayerFee === 0) NEVER earns 
     },
     async () => {
       const res = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -4252,7 +4266,7 @@ test('Finding #7: unvetted junk fee-mints never earn self_paying credit, parseMi
   const rentSchedule = {
     nullifierRentLamports: 890_880n,
     nfPageRentPerNfLamports: 113_567n,
-    pageRentPerNoteLamports: 1_500_000n,
+    noteRentPerLeafLamports: 1_500_000n,
     ataRentLamports: 2_039_280n,
     baseTxFeeLamports: 5_000n,
     swapBaselineLamports: 2n * (890_880n + 113_567n) + 2n * 1_500_000n + 20_000n,
@@ -4390,7 +4404,7 @@ test('Finding #7: unvetted junk fee-mints never earn self_paying credit, parseMi
     },
     async () => {
       const res = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -4528,7 +4542,7 @@ test('Finding #8 / R1-R1 / R1-R2: deterministic minExpectedCostLamports defeats 
     async () => {
       // A1: Sponsored recipient ATA setup on allowlisted USDC MUST be rejected 402 FEE_REQUIRED (R1-R2)
       const resRejected = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -4547,13 +4561,14 @@ test('Finding #8 / R1-R1 / R1-R2: deterministic minExpectedCostLamports defeats 
         feeEquivalentLamports: string
       }
       assert.equal(errBody.code, 'FEE_REQUIRED')
-      // minExpectedCostLamports = 5_000 + 5_000 + 2*(890_880 + 113_567) + 1*2_039_280 = 4_058_174
-      assert.equal(BigInt(errBody.simulatedCostLamports), 4_058_174n)
+      // minExpectedCostLamports (5,080 lamports/byte cold-isolate fallback) =
+      //   5_000 + 5_000 + 2*(650_240 + 82_906) + 1*1_488_440 = 2_964_732
+      assert.equal(BigInt(errBody.simulatedCostLamports), 2_964_732n)
       assert.equal(guardA.relayReleaseCalls[0]?.recordFailure, true)
 
       // A2: Without recipient setupAta, sponsored withdraw succeeds with exact floor & capped relayerFee
       const res = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -4571,12 +4586,13 @@ test('Finding #8 / R1-R1 / R1-R2: deterministic minExpectedCostLamports defeats 
         simulatedFeeUnits: string
         netSponsoredLamports: string
       }
-      // minExpectedCostLamports = 5_000 + 5_000 + 2*(890_880 + 113_567) = 2_018_894
-      assert.equal(BigInt(body.simulatedCostLamports), 2_018_894n)
+      // minExpectedCostLamports (5,080 lamports/byte cold-isolate fallback) =
+      //   5_000 + 5_000 + 2*(650_240 + 82_906) = 1_476_292
+      assert.equal(BigInt(body.simulatedCostLamports), 1_476_292n)
       // Credited fee units MUST be capped at parsed relayerFee = 100_000 (NEVER inflated to 50_000_000!)
       assert.equal(body.simulatedFeeUnits, '100000')
       assert.equal(body.billingMode, 'sponsored')
-      assert.ok(BigInt(body.netSponsoredLamports) > 1_000_000n)
+      assert.ok(BigInt(body.netSponsoredLamports) > 800_000n)
     },
   )
 
@@ -4667,7 +4683,7 @@ test('Finding #8 / R1-R1 / R1-R2: deterministic minExpectedCostLamports defeats 
       },
       async () => {
         const res = await worker.fetch(
-          new Request('https://relay.audren.xyz/v1/relay/submit', {
+          new Request('https://gateway.audren.xyz/v1/relay/submit', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
@@ -4804,7 +4820,7 @@ test('Finding #10: premature rollover OpenPage (flags=0x07 at nextLeaf=0, nfCoun
     },
     async () => {
       const res = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -4981,7 +4997,7 @@ test('Finding #11: multi-payer relayerPool pinning on quote endpoints + cross-pa
     async () => {
       // Pinning relayerPubkey=p2 on /v1/fee-quote returns p2 deterministically
       const fqRes = await worker.fetch(
-        new Request(`https://relay.audren.xyz/v1/fee-quote?cluster=mainnet&op=withdraw&mint=${WSOL_MINT}&unwrapWsol=true&amount=500000000&relayerPubkey=${p2}`),
+        new Request(`https://gateway.audren.xyz/v1/fee-quote?cluster=mainnet&op=withdraw&mint=${WSOL_MINT}&unwrapWsol=true&amount=500000000&relayerPubkey=${p2}`),
         env,
       )
       assert.equal(fqRes.status, 200)
@@ -4991,7 +5007,7 @@ test('Finding #11: multi-payer relayerPool pinning on quote endpoints + cross-pa
 
       // Submitting cross-payer withdraw signs with p1 and settles self_paying via p2's SOL inflow
       const subRes = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -5025,7 +5041,7 @@ test('Finding #11: multi-payer relayerPool pinning on quote endpoints + cross-pa
       // Unknown accounts[0] NOT in relayerPool MUST be rejected with 400 FIREWALL_REJECTED
       const badAccs = crossUnwrapIx.accounts.map((a, i) => (i === 0 ? { ...a, pubkey: recipient } : a))
       const badRes = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -5143,7 +5159,7 @@ test('Finding #12: multi-ix batch unconditionally requires isSelfPaying=true eve
     },
     async () => {
       const res = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -5295,7 +5311,7 @@ test('Finding #13: submit-time margin + 2x Token-2022 TransferFee haircut, missi
     },
     async () => {
       const res = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -5308,9 +5324,12 @@ test('Finding #13: submit-time margin + 2x Token-2022 TransferFee haircut, missi
       )
       assert.equal(res.status, 200)
       const body = (await res.json()) as { billingMode: string; netSponsoredLamports: string }
-      // Gross 1.70 USDC covers 100% of $1.50 cost, but after 2x 4% T22 haircut ($1.564) < 1.1x margin ($1.65) -> NOT self_paying!
+      // Gross 1.70 USDC covers 100% of $1.50 cost, but after 2x 4% T22 haircut ($1.564) < 1.1x margin ($1.65) -> NOT self_paying,
+      // and zero phantom margin shortfall is charged (`netSponsoredLamports === '0'`)!
       assert.equal(body.billingMode, 'sponsored')
-      assert.ok(BigInt(body.netSponsoredLamports) > 0n)
+      assert.equal(body.netSponsoredLamports, '0')
+      assert.equal(guardHaircut.relayAuthorizeCalls[0]?.selfPaying, false)
+      assert.equal(guardHaircut.relayAuthorizeCalls[0]?.sponsoredLamports, 0)
     },
   )
 
@@ -5363,7 +5382,7 @@ test('Finding #13: submit-time margin + 2x Token-2022 TransferFee haircut, missi
     },
     async () => {
       const res = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -5421,7 +5440,7 @@ test('Finding #13: submit-time margin + 2x Token-2022 TransferFee haircut, missi
     },
     async () => {
       const res = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -5515,7 +5534,7 @@ test('Finding #13: submit-time margin + 2x Token-2022 TransferFee haircut, missi
     },
     async () => {
       const res = await worker.fetch(
-        new Request(`https://relay.audren.xyz/v1/swap/quote?cluster=mainnet&provider=jupiter&inputMint=${WSOL_MINT}&outputMint=${USDC_MINT}&amount=5000000000&shardId=0`),
+        new Request(`https://gateway.audren.xyz/v1/swap/quote?cluster=mainnet&provider=jupiter&inputMint=${WSOL_MINT}&outputMint=${USDC_MINT}&amount=5000000000&shardId=0`),
         envSwap,
       )
       assert.equal(res.status, 200)
@@ -5719,7 +5738,7 @@ test('R1-R1: ExecViaEscrow relayerFee===0 never qualifies as self_paying (even w
     async () => {
       // Default /v1/swap/quote (no includeFee param) MUST NOT pass platformFeeBps to Jupiter
       const qRes = await worker.fetch(
-        new Request(`https://relay.audren.xyz/v1/swap/quote?cluster=mainnet&provider=jupiter&inputMint=${WSOL_MINT}&outputMint=${USDC_MINT}&amount=5000000000&shardId=1`),
+        new Request(`https://gateway.audren.xyz/v1/swap/quote?cluster=mainnet&provider=jupiter&inputMint=${WSOL_MINT}&outputMint=${USDC_MINT}&amount=5000000000&shardId=1`),
         envSwap,
       )
       assert.equal(qRes.status, 200)
@@ -5727,7 +5746,7 @@ test('R1-R1: ExecViaEscrow relayerFee===0 never qualifies as self_paying (even w
 
       // Default /v1/swap/instructions (no includeFee param) MUST NOT inject feeAccount even if quoteResponse has platformFee
       const ixRes = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/swap/instructions', {
+        new Request('https://gateway.audren.xyz/v1/swap/instructions', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -5826,7 +5845,7 @@ test('R1-R1: ExecViaEscrow relayerFee===0 never qualifies as self_paying (even w
     },
     async () => {
       const res = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -5990,7 +6009,7 @@ test('R1-R2: sponsored Withdraw recipient ATA setup is unconditionally rejected 
     async () => {
       // Sponsored WSOL recipient ATA setup MUST reject 402 FEE_REQUIRED + recordFailure=true
       const drainRes = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -6009,7 +6028,7 @@ test('R1-R2: sponsored Withdraw recipient ATA setup is unconditionally rejected 
 
       // Self-paying WSOL recipient ATA setup succeeds
       const okRes = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -6260,7 +6279,7 @@ test('R1-R4: 64 KB POST body cap (413), O(1) base58Decode length guard, preInstr
   const oversizedPayload = JSON.stringify({ pad: 'a'.repeat(70_000) })
   for (const path of ['/v1/relay/submit', '/v1/swap/quote', '/v1/swap/instructions']) {
     const resCl = await worker.fetch(
-      new Request(`https://relay.audren.xyz${path}`, {
+      new Request(`https://gateway.audren.xyz${path}`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'content-length': String(oversizedPayload.length) },
         body: oversizedPayload,
@@ -6278,7 +6297,7 @@ test('R1-R4: 64 KB POST body cap (413), O(1) base58Decode length guard, preInstr
       },
     })
     const resStream = await worker.fetch(
-      new Request(`https://relay.audren.xyz${path}`, {
+      new Request(`https://gateway.audren.xyz${path}`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: stream,
@@ -6296,7 +6315,7 @@ test('R1-R4: 64 KB POST body cap (413), O(1) base58Decode length guard, preInstr
   assert.equal(isValidPubkey(hugeBase58), false)
   assert.throws(() => base58Decode(hugeBase58), new RegExp(`exceeds limit ${BASE58_DEFAULT_MAX_LEN}`))
   const fqBadMint = await worker.fetch(
-    new Request(`https://relay.audren.xyz/v1/fee-quote?cluster=mainnet&op=withdraw&mint=${'z'.repeat(5_000)}`),
+    new Request(`https://gateway.audren.xyz/v1/fee-quote?cluster=mainnet&op=withdraw&mint=${'z'.repeat(5_000)}`),
     env,
   )
   assert.equal(fqBadMint.status, 400)
@@ -6513,7 +6532,7 @@ test('R1-R5: dust-prefunded setupAtas count exact deficit, SENTINEL_LEN (16 B) r
     },
     async () => {
       const res = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -6631,7 +6650,7 @@ test('R1-R5: dust-prefunded setupAtas count exact deficit, SENTINEL_LEN (16 B) r
     },
     async () => {
       const res = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -6732,7 +6751,7 @@ test('R1-R5: dust-prefunded setupAtas count exact deficit, SENTINEL_LEN (16 B) r
     },
     async () => {
       const res = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -6849,8 +6868,8 @@ test('R2-R1: refillSinglePayer ignores permissionlessly planted non-ATA WSOL & f
       const body = JSON.parse(String(init?.body ?? '{}')) as { method: string; params: unknown[] }
       if (body.method === 'getBalance') {
         getBalCalls1++
-        // First two calls (initial balance + pre-unwrap balance): 0.02 SOL; post-unwrap: 0.11 SOL (>= 0.08)
-        return Response.json({ jsonrpc: '2.0', id: 1, result: { value: getBalCalls1 <= 2 ? 20_000_000 : 110_000_000 } })
+        // First call (initial balance): 0.02 SOL; second call (post-unwrap, since pre-unwrap uses slot-pinned getMultipleAccounts): 0.11 SOL (>= 0.08)
+        return Response.json({ jsonrpc: '2.0', id: 1, result: { value: getBalCalls1 <= 1 ? 20_000_000 : 110_000_000 } })
       }
       if (body.method === 'getTokenAccountsByOwner') {
         const filter = body.params[1] as { programId: string }
@@ -6878,6 +6897,16 @@ test('R2-R1: refillSinglePayer ignores permissionlessly planted non-ATA WSOL & f
       }
       if (body.method === 'getLatestBlockhash') {
         return Response.json({ jsonrpc: '2.0', id: 1, result: { value: { blockhash: base58Encode(new Uint8Array(32).fill(0x61)) } } })
+      }
+      if (body.method === 'getMultipleAccounts') {
+        return Response.json({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            context: { slot: 2100 },
+            value: [{ lamports: 20_000_000, owner: SYSTEM_PROGRAM_ID, data: ['', 'base64'] }],
+          },
+        })
       }
       if (body.method === 'simulateTransaction') {
         return Response.json({
@@ -7210,7 +7239,7 @@ test('R2-R2: handleRelaySubmit watches LaneRentVault, retries slot skew to pin p
     async () => {
       const ix = makeRolloverIx(0x91)
       const res = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ cluster: 'mainnet', instructionDataB64: toBase64(ix.data), accounts: ix.accounts }),
@@ -7303,7 +7332,7 @@ test('R2-R2: handleRelaySubmit watches LaneRentVault, retries slot skew to pin p
     async () => {
       const ix = makeRolloverIx(0x92)
       const res = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ cluster: 'mainnet', instructionDataB64: toBase64(ix.data), accounts: ix.accounts }),
@@ -7413,7 +7442,7 @@ test('R2-R2: handleRelaySubmit watches LaneRentVault, retries slot skew to pin p
     },
     async () => {
       const res = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -7666,7 +7695,7 @@ test('R2-R3: RelayGuard per-lane OpenPage lock blocks concurrent rollovers (503 
 
       // Launch Req 1 (acquires lane 0 lock and pauses inside simulateTransaction)
       const req1Promise = worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.10' },
           body: JSON.stringify({ cluster: 'mainnet', instructionDataB64: toBase64(ix1.data), accounts: ix1.accounts }),
@@ -7677,7 +7706,7 @@ test('R2-R3: RelayGuard per-lane OpenPage lock blocks concurrent rollovers (503 
 
       // While Req 1 holds lane 0's lock, Req 2 MUST fail fast with 503 LANE_ROLLOVER_BUSY + Retry-After: 2!
       const req2Busy = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.11' },
           body: JSON.stringify({ cluster: 'mainnet', instructionDataB64: toBase64(ix2.data), accounts: ix2.accounts }),
@@ -7699,7 +7728,7 @@ test('R2-R3: RelayGuard per-lane OpenPage lock blocks concurrent rollovers (503 
 
       // Retrying Req 2 with the exact same nullifiers MUST now acquire lane 0 lock and succeed (200)!
       const req2Ok = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.11' },
           body: JSON.stringify({ cluster: 'mainnet', instructionDataB64: toBase64(ix2.data), accounts: ix2.accounts }),
@@ -7712,7 +7741,7 @@ test('R2-R3: RelayGuard per-lane OpenPage lock blocks concurrent rollovers (503 
       // Confirmed Req 2 released lane 0 lock; now test unconfirmed broadcast grace lease on Req 3!
       failConfirm = true
       const req3Unconfirmed = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.12' },
           body: JSON.stringify({ cluster: 'mainnet', instructionDataB64: toBase64(ix3.data), accounts: ix3.accounts }),
@@ -7856,7 +7885,7 @@ test('R3-R1: pre-funded System-owned ATA griefing is detected as missing in /v1/
       // 1. /v1/fee-quote: dust-prefunded System-owned feeRecipient ATA MUST be treated as missing!
       ataResponseMode = 'system_dust'
       const fqDustRes = await worker.fetch(
-        new Request(`https://relay.audren.xyz/v1/fee-quote?cluster=mainnet&op=withdraw&mint=${USDC_MINT}&amount=100000000`),
+        new Request(`https://gateway.audren.xyz/v1/fee-quote?cluster=mainnet&op=withdraw&mint=${USDC_MINT}&amount=100000000`),
         env,
       )
       assert.equal(fqDustRes.status, 200)
@@ -7872,7 +7901,7 @@ test('R3-R1: pre-funded System-owned ATA griefing is detected as missing in /v1/
 
       // 2. /v1/swap/quote: all 4 vault/escrow + fee ATAs dust-prefunded with SystemProgram owner MUST be priced as missing!
       const sqDustRes = await worker.fetch(
-        new Request(`https://relay.audren.xyz/v1/swap/quote?cluster=mainnet&provider=jupiter&inputMint=${WSOL_MINT}&outputMint=${USDC_MINT}&amount=5000000000&shardId=0`),
+        new Request(`https://gateway.audren.xyz/v1/swap/quote?cluster=mainnet&provider=jupiter&inputMint=${WSOL_MINT}&outputMint=${USDC_MINT}&amount=5000000000&shardId=0`),
         env,
       )
       assert.equal(sqDustRes.status, 200)
@@ -7895,7 +7924,7 @@ test('R3-R1: pre-funded System-owned ATA griefing is detected as missing in /v1/
 
       // 3. /v1/swap/instructions: all 5 System-owned dust ATAs MUST appear in `missingAtas`!
       const siDustRes = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/swap/instructions', {
+        new Request('https://gateway.audren.xyz/v1/swap/instructions', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -7920,7 +7949,7 @@ test('R3-R1: pre-funded System-owned ATA griefing is detected as missing in /v1/
       // 4. Control: genuinely SPL-owned ATAs are treated as existing across all 3 endpoints!
       ataResponseMode = 'initialized'
       const fqInitRes = await worker.fetch(
-        new Request(`https://relay.audren.xyz/v1/fee-quote?cluster=mainnet&op=withdraw&mint=${USDC_MINT}&amount=100000000`),
+        new Request(`https://gateway.audren.xyz/v1/fee-quote?cluster=mainnet&op=withdraw&mint=${USDC_MINT}&amount=100000000`),
         env,
       )
       const fqInit = (await fqInitRes.json()) as { feeRecipientExists: boolean; needsFeeAtaSetup: boolean }
@@ -7928,7 +7957,7 @@ test('R3-R1: pre-funded System-owned ATA griefing is detected as missing in /v1/
       assert.equal(fqInit.needsFeeAtaSetup, false)
 
       const siInitRes = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/swap/instructions', {
+        new Request('https://gateway.audren.xyz/v1/swap/instructions', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -8103,7 +8132,7 @@ test('R3-R2: openPageLock uses 60s TTL and guards NaN/Infinity TTL inputs safely
     },
     async () => {
       const res = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ cluster: 'mainnet', instructionDataB64: toBase64(rolloverIx.data), accounts: rolloverIx.accounts }),
@@ -8111,10 +8140,11 @@ test('R3-R2: openPageLock uses 60s TTL and guards NaN/Infinity TTL inputs safely
         env,
       )
       assert.equal(res.status, 200)
-      assert.equal(mockGuard.openPageAcquireCalls.length, 2)
+      assert.equal(mockGuard.openPageAcquireCalls.length, 1)
+      assert.equal(mockGuard.openPageRenewCalls.length, 1)
       assert.equal(mockGuard.openPageAcquireCalls[0]?.ttlMs, 60_000)
-      assert.equal(mockGuard.openPageAcquireCalls[1]?.ttlMs, 60_000)
-      assert.equal(mockGuard.openPageAcquireCalls[0]?.leaseId, mockGuard.openPageAcquireCalls[1]?.leaseId)
+      assert.equal(mockGuard.openPageRenewCalls[0]?.ttlMs, 60_000)
+      assert.equal(mockGuard.openPageAcquireCalls[0]?.leaseId, mockGuard.openPageRenewCalls[0]?.leaseId)
     },
   )
 })
@@ -8335,7 +8365,7 @@ test('R3-R3: Token-2022 ATA rent (170B / 182B) & TransferFeeConfig 2x quote gros
 
       // Case A: Bare Token-2022 (0 bps, no TransferFeeConfig) Mode 2 Withdraw with missing fee ATA -> exact 170 B ATA rent (2_074_080)
       const q0Res = await worker.fetch(
-        new Request(`https://relay.audren.xyz/v1/fee-quote?cluster=mainnet&op=withdraw&mint=${t22Mint0}&amount=50000000`),
+        new Request(`https://gateway.audren.xyz/v1/fee-quote?cluster=mainnet&op=withdraw&mint=${t22Mint0}&amount=50000000`),
         env,
       )
       assert.equal(q0Res.status, 200)
@@ -8381,7 +8411,7 @@ test('R3-R3: Token-2022 ATA rent (170B / 182B) & TransferFeeConfig 2x quote gros
       nextSimFeeAtaBalance = BigInt(q0.relayerFee) // 0 bps -> full receipt
       nextSimWatchCount = 2
       const sub0Res = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -8402,7 +8432,7 @@ test('R3-R3: Token-2022 ATA rent (170B / 182B) & TransferFeeConfig 2x quote gros
 
       // Case B: Token-2022 100-bps TransferFeeConfig — Mode 1 Private Transfer exact quote -> submit parity
       const q1Res = await worker.fetch(
-        new Request(`https://relay.audren.xyz/v1/fee-quote?cluster=mainnet&op=transfer&mint=${t22Mint100}`),
+        new Request(`https://gateway.audren.xyz/v1/fee-quote?cluster=mainnet&op=transfer&mint=${t22Mint100}`),
         env,
       )
       assert.equal(q1Res.status, 200)
@@ -8439,7 +8469,7 @@ test('R3-R3: Token-2022 ATA rent (170B / 182B) & TransferFeeConfig 2x quote gros
       nextSimRelayerLamports = 500_000_000 - Number(q1.estimatedRelayCostLamports)
       nextSimWatchCount = 1
       const sub1Res = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -8458,7 +8488,7 @@ test('R3-R3: Token-2022 ATA rent (170B / 182B) & TransferFeeConfig 2x quote gros
 
       // Case C: Token-2022 100-bps TransferFeeConfig — Mode 2 Public Withdraw w/ missing fee ATA (182 B = 2_157_600)
       const q2Res = await worker.fetch(
-        new Request(`https://relay.audren.xyz/v1/fee-quote?cluster=mainnet&op=withdraw&mint=${t22Mint100}&amount=50000000`),
+        new Request(`https://gateway.audren.xyz/v1/fee-quote?cluster=mainnet&op=withdraw&mint=${t22Mint100}&amount=50000000`),
         env,
       )
       assert.equal(q2Res.status, 200)
@@ -8510,7 +8540,7 @@ test('R3-R3: Token-2022 ATA rent (170B / 182B) & TransferFeeConfig 2x quote gros
       nextSimFeeAtaBalance = receivedAfterOnChainReceipt
       nextSimWatchCount = 2
       const sub2Res = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -8532,7 +8562,7 @@ test('R3-R3: Token-2022 ATA rent (170B / 182B) & TransferFeeConfig 2x quote gros
       // Case D: Token-2022 100-bps TransferFeeConfig — /v1/swap/quote per-ATA rent parity & Mode 3 ExecViaEscrow submit parity
       const sqRes = await worker.fetch(
         new Request(
-          `https://relay.audren.xyz/v1/swap/quote?cluster=mainnet&provider=jupiter&inputMint=${WSOL_MINT}&outputMint=${t22Mint100}&amount=5000000000&shardId=1`,
+          `https://gateway.audren.xyz/v1/swap/quote?cluster=mainnet&provider=jupiter&inputMint=${WSOL_MINT}&outputMint=${t22Mint100}&amount=5000000000&shardId=1`,
         ),
         env,
       )
@@ -8554,7 +8584,7 @@ test('R3-R3: Token-2022 ATA rent (170B / 182B) & TransferFeeConfig 2x quote gros
 
       const q3Res = await worker.fetch(
         new Request(
-          `https://relay.audren.xyz/v1/fee-quote?cluster=mainnet&op=exec_escrow&feeOnOutput=true&mint=${t22Mint100}&amount=50000000&outputCount=1&missingAtaCount=2`,
+          `https://gateway.audren.xyz/v1/fee-quote?cluster=mainnet&op=exec_escrow&feeOnOutput=true&mint=${t22Mint100}&amount=50000000&outputCount=1&missingAtaCount=2`,
         ),
         env,
       )
@@ -8580,7 +8610,7 @@ test('R3-R3: Token-2022 ATA rent (170B / 182B) & TransferFeeConfig 2x quote gros
       nextSimFeeAtaBalance = mode3Received
       nextSimWatchCount = 2
       const sub3Res = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -8738,7 +8768,7 @@ test('R3-R4: parallel small-watch slot pinning (up to 3 processed attempts, excl
     },
     async () => {
       const res = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ cluster: 'mainnet', instructionDataB64: toBase64(rolloverIx.data), accounts: rolloverIx.accounts }),
@@ -9101,7 +9131,7 @@ test('R4-R1: cold isolate fetches live 5,080 lamports/byte rent in handleRelaySu
     async () => {
       // Part A: Warm isolate quotes 2-output transfer at live 5,080 lamports/byte
       const quoteRes = await worker.fetch(
-        new Request(`https://relay.audren.xyz/v1/fee-quote?cluster=mainnet&op=transfer&mint=${WSOL_MINT}&outputCount=2`),
+        new Request(`https://gateway.audren.xyz/v1/fee-quote?cluster=mainnet&op=transfer&mint=${WSOL_MINT}&outputCount=2`),
         env,
       )
       assert.equal(quoteRes.status, 200)
@@ -9165,7 +9195,7 @@ test('R4-R1: cold isolate fetches live 5,080 lamports/byte rent in handleRelaySu
       const rentCallsBeforeColdSubmit = rentRpcCalls
 
       const coldSubRes = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -9216,7 +9246,7 @@ test('R4-R1: cold isolate fetches live 5,080 lamports/byte rent in handleRelaySu
         memosBytes: new Uint8Array([...new Uint8Array(MEMO_ENTRY_WIRE_LEN).fill(0x33), ...cm2c.memo]),
       })
       const concRes = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -9451,38 +9481,38 @@ test('R4-R2: /v1/fee-quote extraAtaMints (170B / 182B / 187B), Token-2022 non-fe
       const sched = await fetchLiveRentSchedule(mockRpc)
       const baseExec1Out =
         2n * (sched.nullifierRentLamports + sched.nfPageRentPerNfLamports) +
-        sched.pageRentPerNoteLamports +
+        sched.noteRentPerLeafLamports +
         20_000n
 
       // Validation errors -> 400
       const badInvalid = await worker.fetch(
-        new Request(`https://relay.audren.xyz/v1/fee-quote?cluster=mainnet&op=exec_escrow&mint=${WSOL_MINT}&amount=500000000&extraAtaMints=not-a-pubkey`),
+        new Request(`https://gateway.audren.xyz/v1/fee-quote?cluster=mainnet&op=exec_escrow&mint=${WSOL_MINT}&amount=500000000&extraAtaMints=not-a-pubkey`),
         env,
       )
       assert.equal(badInvalid.status, 400)
 
       const badTrailingComma = await worker.fetch(
-        new Request(`https://relay.audren.xyz/v1/fee-quote?cluster=mainnet&op=exec_escrow&mint=${WSOL_MINT}&amount=500000000&extraAtaMints=${mint170},`),
+        new Request(`https://gateway.audren.xyz/v1/fee-quote?cluster=mainnet&op=exec_escrow&mint=${WSOL_MINT}&amount=500000000&extraAtaMints=${mint170},`),
         env,
       )
       assert.equal(badTrailingComma.status, 400)
 
       const eightMints = Array(8).fill(WSOL_MINT).join(',')
       const badTooMany = await worker.fetch(
-        new Request(`https://relay.audren.xyz/v1/fee-quote?cluster=mainnet&op=exec_escrow&mint=${WSOL_MINT}&amount=500000000&extraAtaMints=${eightMints}`),
+        new Request(`https://gateway.audren.xyz/v1/fee-quote?cluster=mainnet&op=exec_escrow&mint=${WSOL_MINT}&amount=500000000&extraAtaMints=${eightMints}`),
         env,
       )
       assert.equal(badTooMany.status, 400)
 
       const badNonMint = await worker.fetch(
-        new Request(`https://relay.audren.xyz/v1/fee-quote?cluster=mainnet&op=exec_escrow&mint=${WSOL_MINT}&amount=500000000&extraAtaMints=${nonMintPubkey}`),
+        new Request(`https://gateway.audren.xyz/v1/fee-quote?cluster=mainnet&op=exec_escrow&mint=${WSOL_MINT}&amount=500000000&extraAtaMints=${nonMintPubkey}`),
         env,
       )
       assert.equal(badNonMint.status, 400)
 
       // 8-decimal mint returns `feeDecimals: 8`
       const dec8Res = await worker.fetch(
-        new Request(`https://relay.audren.xyz/v1/fee-quote?cluster=mainnet&op=withdraw&mint=${mint170}&amount=5000000000`),
+        new Request(`https://gateway.audren.xyz/v1/fee-quote?cluster=mainnet&op=withdraw&mint=${mint170}&amount=5000000000`),
         env,
       )
       assert.equal(dec8Res.status, 200)
@@ -9501,7 +9531,7 @@ test('R4-R2: /v1/fee-quote extraAtaMints (170B / 182B / 187B), Token-2022 non-fe
       for (const c of cases) {
         const res = await worker.fetch(
           new Request(
-            `https://relay.audren.xyz/v1/fee-quote?cluster=mainnet&op=exec_escrow&mint=${WSOL_MINT}&amount=500000000&outputCount=1&missingAtaCount=1&extraAtaMints=${c.mint}`,
+            `https://gateway.audren.xyz/v1/fee-quote?cluster=mainnet&op=exec_escrow&mint=${WSOL_MINT}&amount=500000000&outputCount=1&missingAtaCount=1&extraAtaMints=${c.mint}`,
           ),
           env,
         )
@@ -9528,7 +9558,7 @@ test('R4-R2: /v1/fee-quote extraAtaMints (170B / 182B / 187B), Token-2022 non-fe
       // missingAtaCount (2) > extraAtaMints.length (1) -> adds 1 * feeMint ATA rent (2_039_280n) for remainder
       const remRes = await worker.fetch(
         new Request(
-          `https://relay.audren.xyz/v1/fee-quote?cluster=mainnet&op=exec_escrow&mint=${WSOL_MINT}&amount=500000000&outputCount=1&missingAtaCount=2&extraAtaMints=${mint187}`,
+          `https://gateway.audren.xyz/v1/fee-quote?cluster=mainnet&op=exec_escrow&mint=${WSOL_MINT}&amount=500000000&outputCount=1&missingAtaCount=2&extraAtaMints=${mint187}`,
         ),
         env,
       )
@@ -9551,7 +9581,7 @@ test('R4-R2: /v1/fee-quote extraAtaMints (170B / 182B / 187B), Token-2022 non-fe
       })
       simFeeUnits = quote187Fee
       const subRes = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -9573,7 +9603,7 @@ test('R4-R2: /v1/fee-quote extraAtaMints (170B / 182B / 187B), Token-2022 non-fe
       // /v1/swap/quote uses exact per-mint 175 B ATA rent for PYUSD-like (PermanentDelegate + TransferHook) mint!
       const pyusdSwapRes = await worker.fetch(
         new Request(
-          `https://relay.audren.xyz/v1/swap/quote?cluster=mainnet&provider=jupiter&inputMint=${WSOL_MINT}&outputMint=${mintPyusd175}&amount=5000000000&shardId=1`,
+          `https://gateway.audren.xyz/v1/swap/quote?cluster=mainnet&provider=jupiter&inputMint=${WSOL_MINT}&outputMint=${mintPyusd175}&amount=5000000000&shardId=1`,
         ),
         env,
       )
@@ -9674,7 +9704,7 @@ test('R4-W1: /v1/swap/quote returns outputTransferFee ({ bps, maxFee } | null) f
       // 1. Token-2022 TransferFeeConfig output mint -> outputTransferFee: { bps: 250, maxFee: '7500000' }
       const outFeeRes = await worker.fetch(
         new Request(
-          `https://relay.audren.xyz/v1/swap/quote?cluster=mainnet&provider=jupiter&inputMint=${WSOL_MINT}&outputMint=${t22FeeMint}&amount=5000000000&shardId=1`,
+          `https://gateway.audren.xyz/v1/swap/quote?cluster=mainnet&provider=jupiter&inputMint=${WSOL_MINT}&outputMint=${t22FeeMint}&amount=5000000000&shardId=1`,
         ),
         env,
       )
@@ -9689,7 +9719,7 @@ test('R4-W1: /v1/swap/quote returns outputTransferFee ({ bps, maxFee } | null) f
       // 2. Classic SPL output mint (with T22 TransferFeeConfig input mint) -> outputTransferFee: null, inputTransferFee populated
       const classicOutRes = await worker.fetch(
         new Request(
-          `https://relay.audren.xyz/v1/swap/quote?cluster=mainnet&provider=jupiter&inputMint=${t22FeeMint}&outputMint=${USDC_MINT}&amount=50000000&shardId=1`,
+          `https://gateway.audren.xyz/v1/swap/quote?cluster=mainnet&provider=jupiter&inputMint=${t22FeeMint}&outputMint=${USDC_MINT}&amount=50000000&shardId=1`,
         ),
         env,
       )
@@ -9704,7 +9734,7 @@ test('R4-W1: /v1/swap/quote returns outputTransferFee ({ bps, maxFee } | null) f
       // 3. Bare Token-2022 output mint (no TransferFeeConfig) -> outputTransferFee: null
       const bareOutRes = await worker.fetch(
         new Request(
-          `https://relay.audren.xyz/v1/swap/quote?cluster=mainnet&provider=jupiter&inputMint=${WSOL_MINT}&outputMint=${t22BareMint}&amount=5000000000&shardId=1`,
+          `https://gateway.audren.xyz/v1/swap/quote?cluster=mainnet&provider=jupiter&inputMint=${WSOL_MINT}&outputMint=${t22BareMint}&amount=5000000000&shardId=1`,
         ),
         env,
       )
@@ -9945,20 +9975,20 @@ test('R5-R1: fetchLiveRentSchedule honors decodedPool.noteRentFee === 0n governa
         throw new Error(`Unexpected RPC call in R5-R1 test: ${body.method}`)
       },
       async () => {
-        // 1. Governance override noteRentFee === 0n MUST yield pageRentPerNoteLamports === 0n (NOT livePerNote!)
+        // 1. Governance override noteRentFee === 0n MUST yield noteRentPerLeafLamports === 0n (NOT livePerNote!)
         const schedZero = await fetchLiveRentSchedule(mockRpcZeroNote)
-        assert.equal(schedZero.pageRentPerNoteLamports, 0n)
+        assert.equal(schedZero.noteRentPerLeafLamports, 0n)
         assert.equal(schedZero.nfPageRentPerNfLamports, 0n)
         assert.equal(schedZero.swapBaselineLamports, 2n * 890_880n + 20_000n)
 
         // 2. Missing PoolState still falls back cleanly to livePerNote / livePerNf
         const schedMissing = await fetchLiveRentSchedule(mockRpcMissingPool)
-        assert.equal(schedMissing.pageRentPerNoteLamports, expectedLivePerNote)
+        assert.equal(schedMissing.noteRentPerLeafLamports, expectedLivePerNote)
         assert.equal(schedMissing.nfPageRentPerNfLamports, expectedLivePerNf)
 
         // 3. Positive noteRentFee < livePerNote uses deterministicNoteRentFee (min with livePerNote)
         const schedCapped = await fetchLiveRentSchedule(mockRpcCappedNote)
-        assert.equal(schedCapped.pageRentPerNoteLamports, 500_000n)
+        assert.equal(schedCapped.noteRentPerLeafLamports, 500_000n)
         assert.equal(schedCapped.nfPageRentPerNfLamports, 80_000n)
       },
     )
@@ -9980,7 +10010,7 @@ test('R5-R2: non-string JSON fields across POST /v1/swap/quote, /v1/swap/instruc
 
   const postJson = async (path: string, payload: Record<string, unknown>) => {
     const res = await worker.fetch(
-      new Request(`https://relay.audren.xyz${path}`, {
+      new Request(`https://gateway.audren.xyz${path}`, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
@@ -10306,7 +10336,7 @@ test('v1.3.0 R1-F1: opportunistic proactive OpenPage locking never 503s busy lan
   let sentWireA: Uint8Array | null = null
   const resA = await withMockFetch(mockRentRpc(accMapA, (w) => { sentWireA = w }), () =>
     worker.fetch(
-      new Request('https://relay.audren.xyz/v1/relay/submit', {
+      new Request('https://gateway.audren.xyz/v1/relay/submit', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -10349,7 +10379,7 @@ test('v1.3.0 R1-F1: opportunistic proactive OpenPage locking never 503s busy lan
   let sentWireB: Uint8Array | null = null
   const resB = await withMockFetch(mockRentRpc(accMapB, (w) => { sentWireB = w }, 492_000_000), () =>
     worker.fetch(
-      new Request('https://relay.audren.xyz/v1/relay/submit', {
+      new Request('https://gateway.audren.xyz/v1/relay/submit', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -10389,7 +10419,7 @@ test('v1.3.0 R1-F1: opportunistic proactive OpenPage locking never 503s busy lan
   const ixC = buildPrivIx(0, 0xb7, 0n, 1n) // crosses 96-note MemoPage boundary -> exact OpenPage(MEMO, 1)
   const resC = await withMockFetch(mockRentRpc(accMapC), () =>
     worker.fetch(
-      new Request('https://relay.audren.xyz/v1/relay/submit', {
+      new Request('https://gateway.audren.xyz/v1/relay/submit', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -10585,7 +10615,7 @@ test('v1.3.0 R1-F2: post-pin proactive deficit drops proactive without draining 
     () => {
       const ix = buildPrivIx(0xc1)
       return worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -10717,7 +10747,7 @@ test('v1.3.0 R1-F2: post-pin proactive deficit drops proactive without draining 
     () => {
       const ix = buildPrivIx(0xc3)
       return worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -10739,7 +10769,7 @@ test('v1.3.0 R1-F2: post-pin proactive deficit drops proactive without draining 
 
   // Case C: Cold isolate (`rentSchedule === null`):
   //   1. Skips proactive lookahead completely (`openedPagesCount === 0`) even when LaneRentVault has 100M.
-  //   2. Uses exact Mainnet fallback page rent (`72_161_280n`, NOT `72_149_760n`) for exact rollover deficit floor.
+  //   2. Uses exact 5,080 lamports/byte Mainnet fallback page rent (`52_669_440n` + `731_520n` sentinel) for exact rollover deficit floor.
   clearLiveRentScheduleCache()
   const guardColdPro = createMockGuard()
   const envColdPro = {
@@ -10815,7 +10845,7 @@ test('v1.3.0 R1-F2: post-pin proactive deficit drops proactive without draining 
   const resColdPro = await withMockFetch(coldMockFetch(accMapDrain), () => {
     const ix = buildPrivIx(0xc5)
     return worker.fetch(
-      new Request('https://relay.audren.xyz/v1/relay/submit', {
+      new Request('https://gateway.audren.xyz/v1/relay/submit', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -10831,8 +10861,8 @@ test('v1.3.0 R1-F2: post-pin proactive deficit drops proactive without draining 
   const bodyColdPro = (await resColdPro.json()) as { openedPagesCount: number }
   assert.equal(bodyColdPro.openedPagesCount, 0, 'Cold isolate (rentSchedule === null) MUST skip proactive lookahead')
 
-  // Exact rollover on cold isolate with vault = old underestimated fallback (72_149_760 + 1_002_240):
-  // Exact fallback 72_161_280n MUST detect exact 11_520n deficit!
+  // Exact rollover on cold isolate with vault 11_520 lamports short of 5,080 lamports/byte MemoPage + sentinel reserve
+  // (`52_669_440 + 731_520`): exact fallback MUST detect exact 11_520n deficit!
   const guardColdExact = createMockGuard()
   const envColdExact = {
     RELAY_GUARD: guardColdExact.namespace,
@@ -10848,13 +10878,13 @@ test('v1.3.0 R1-F2: post-pin proactive deficit drops proactive without draining 
   })
   accMapColdExact.set(lane0RentVault, {
     bytes: new Uint8Array(16),
-    lamports: 72_149_760 + 1_002_240, // 11_520 lamports short of exact 72_161_280 + 1_002_240!
+    lamports: 52_657_920 + 731_520, // 11_520 lamports short of exact 52_669_440 + 731_520!
     owner: AUDREN_PROGRAM_ID,
   })
   const resColdExact = await withMockFetch(coldMockFetch(accMapColdExact), () => {
     const ix = buildPrivIx(0xc7, 6_000_000n, 1n)
     return worker.fetch(
-      new Request('https://relay.audren.xyz/v1/relay/submit', {
+      new Request('https://gateway.audren.xyz/v1/relay/submit', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -10872,14 +10902,14 @@ test('v1.3.0 R1-F2: post-pin proactive deficit drops proactive without draining 
     simulatedCostLamports: string
   }
   assert.equal(bodyColdExact.openedPagesCount, 1)
-  // Expected floor: 5_000 (sig) + 5_000 (prio) + 2*(890_880 + 113_567) + 2*980_565 + 11_520 (exact MemoPage deficit)
-  // Compute exact expected deterministic noteRentFee under exact fallbacks:
-  // ceil(58_352_640/256) + ceil(68_152_320/76_800) + ceil(72_161_280/96) = 227_940 + 888 + 751_680 = 980_508
+  // Expected floor at 5,080 lamports/byte cold-isolate fallbacks:
+  //   nullifierRent = 650_240, nfPageRent = 49_743_360 -> ceil(49_743_360/600) = 82_906 (< pool nfRentFee 113_567)
+  //   ceil(42_590_720/256) + ceil(49_743_360/76_800) + ceil(52_669_440/96) = 166_370 + 648 + 548_640 = 715_658
   const expectedColdExactCost =
     5_000n +
     5_000n +
-    2n * (890_880n + 113_567n) +
-    2n * 980_508n +
+    2n * (650_240n + 82_906n) +
+    2n * 715_658n +
     11_520n
   assert.equal(BigInt(bodyColdExact.simulatedCostLamports), expectedColdExactCost)
 })
@@ -11071,7 +11101,7 @@ test('v1.3.0 R1-F3: proactive lookahead obeys Solana v1 4,096 B wire cap and 1,4
     },
     () =>
       worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -11234,7 +11264,7 @@ test('v1.3.0 R1-F3: proactive lookahead obeys Solana v1 4,096 B wire cap and 1,4
     },
     () =>
       worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -11661,7 +11691,7 @@ test('v1.3.0 R1-F4: worst-case CU budgets for 2in/3out withdraw, Token-2022 Exec
     },
     () =>
       worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -12188,7 +12218,7 @@ test('v1.3.0 R2-F1: proactiveOnlySlotSkew dropped-proactive retry simulates at p
     },
     () =>
       worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -12711,7 +12741,7 @@ test('v1.3.0 R2-F3: proactive pages require LaneRentVault alone to cover full pa
     },
     () =>
       worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -12868,7 +12898,7 @@ test('v1.3.0 R2-F3: proactive pages require LaneRentVault alone to cover full pa
     },
     () =>
       worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -13108,7 +13138,7 @@ test('v1.3.0 Wave2 Item 8: confirmed on-chain revert charges burned fee to daily
       // 2a. Unaudited router requesting 50_000 priority fee reverts on-chain
       confirmMode = 'revert'
       const revRes = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.8' },
           body: JSON.stringify({
@@ -13132,14 +13162,21 @@ test('v1.3.0 Wave2 Item 8: confirmed on-chain revert charges burned fee to daily
         'Unaudited ExecViaEscrow router MUST cap priorityFeeLamports at 5_000n',
       )
 
-      // Verify `daily_budgets` charged exact `5_000 + 5_000 = 10_000` lamports even though tx was `self_paying`!
+      // Verify reverted `self_paying` tx charges `daily_revert_burns` (10_000) & `ip_events`
+      // WITHOUT poisoning `daily_budgets.sponsored_lamports` or `sponsored_txs`!
       const budgetRow = harness.db
         .prepare('SELECT sponsored_lamports, sponsored_txs, self_paying_txs, total_txs FROM daily_budgets WHERE cluster = ?')
         .get('mainnet') as { sponsored_lamports: number; sponsored_txs: number; self_paying_txs: number; total_txs: number }
-      assert.equal(budgetRow.sponsored_lamports, 10_000)
-      assert.equal(budgetRow.sponsored_txs, 1)
+      assert.equal(budgetRow.sponsored_lamports, 0)
+      assert.equal(budgetRow.sponsored_txs, 0)
       assert.equal(budgetRow.self_paying_txs, 0)
       assert.equal(budgetRow.total_txs, 1)
+
+      const burnRow = harness.db
+        .prepare('SELECT burned_lamports, revert_count FROM daily_revert_burns WHERE cluster = ?')
+        .get('mainnet') as { burned_lamports: number; revert_count: number }
+      assert.equal(burnRow.burned_lamports, 10_000)
+      assert.equal(burnRow.revert_count, 1)
 
       // Verify failure strike (`failed = 1`) recorded in `ip_events`
       const failEvent = harness.db
@@ -13159,7 +13196,7 @@ test('v1.3.0 Wave2 Item 8: confirmed on-chain revert charges burned fee to daily
       confirmMode = 'ok'
       accMap.set(lane0Pda, { bytes: makeLaneStateBytes({ laneId: 0, nextLeaf: 10n, nfCount: 10n }), lamports: 15_000_000, owner: AUDREN_PROGRAM_ID })
       const okRes = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.9' },
           body: JSON.stringify({
@@ -13610,7 +13647,7 @@ test('v1.3.0 Wave2 Item 10A: preCtxCommitment preserves processed commitment on 
       },
       () =>
         worker.fetch(
-          new Request('https://relay.audren.xyz/v1/relay/submit', {
+          new Request('https://gateway.audren.xyz/v1/relay/submit', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
@@ -13735,7 +13772,7 @@ test('v1.3.0 Wave2 Item 10B: handleRelaySubmit (503 SLOT_SKEW) and refillSingleP
       },
       () =>
         worker.fetch(
-          new Request('https://relay.audren.xyz/v1/relay/submit', {
+          new Request('https://gateway.audren.xyz/v1/relay/submit', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
@@ -14283,7 +14320,7 @@ test('v1.3.0 Wave2 Item 4: bump-aware OpenPage CU padding keeps 40k for bump >= 
     },
     () =>
       worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -14888,7 +14925,7 @@ test('v1.3.0 SysAudit-R1 #2: Full Exits (outputCount === 0) skip outSub/outRoot/
     },
     () =>
       worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -15176,7 +15213,7 @@ test('v1.3.0 SysAudit-R1 #4: hasUntrustedCpiTarget caps priorityFeeLamports at 5
       },
       () =>
         worker.fetch(
-          new Request('https://relay.audren.xyz/v1/relay/submit', {
+          new Request('https://gateway.audren.xyz/v1/relay/submit', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
@@ -15339,17 +15376,17 @@ test('v1.3.0 SysAudit-R1 #5: fetchLiveRentSchedule clamps subRent/srRent/memoRen
         assert.equal(schedNoPool.subrootPageRentLamports, 1n)
         assert.equal(schedNoPool.memoPageRentLamports, 1n)
         assert.equal(schedNoPool.nfPageRentLamports, 1n)
-        assert.equal(schedNoPool.pageRentPerNoteLamports, 3n)
+        assert.equal(schedNoPool.noteRentPerLeafLamports, 3n)
         assert.equal(schedNoPool.nfPageRentPerNfLamports, 1n)
 
         // 2. PoolState with positive noteRentFee/nfRentFee caps at clamped live floor (3n / 1n, NOT 0n!)
         const schedFunded = await fetchLiveRentSchedule(rpcFundedPool)
-        assert.equal(schedFunded.pageRentPerNoteLamports, 3n)
+        assert.equal(schedFunded.noteRentPerLeafLamports, 3n)
         assert.equal(schedFunded.nfPageRentPerNfLamports, 1n)
 
         // 3. Governance zero override (noteRentFee=0, nfRentFee=0) still returns 0n / 0n!
         const schedGovZero = await fetchLiveRentSchedule(rpcZeroGovPool)
-        assert.equal(schedGovZero.pageRentPerNoteLamports, 0n)
+        assert.equal(schedGovZero.noteRentPerLeafLamports, 0n)
         assert.equal(schedGovZero.nfPageRentPerNfLamports, 0n)
       },
     )
@@ -15785,7 +15822,7 @@ test('v1.3.0 SysAudit-R2 #1: RelayGuard enforces confirmed revert burn limits & 
       },
       () =>
         worker.fetch(
-          new Request('https://relay.audren.xyz/v1/relay/submit', {
+          new Request('https://gateway.audren.xyz/v1/relay/submit', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
@@ -16298,7 +16335,7 @@ test('v1.3.0 Polish Medium #3: RelayGuard blocks concurrent selfPaying burn-risk
     },
     () =>
       worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json', 'cf-connecting-ip': blockedClientIp },
           body: JSON.stringify({
@@ -16400,7 +16437,7 @@ test('v1.3.0 Polish Medium #3: RelayGuard blocks concurrent selfPaying burn-risk
     },
     () =>
       worker.fetch(
-        new Request('https://relay.audren.xyz/v1/relay/submit', {
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json', 'cf-connecting-ip': honestClientIp },
           body: JSON.stringify({
@@ -16914,7 +16951,7 @@ test('v1.3.0 Final-R1 #1: proactiveOnlySlotSkew cross-slot concurrent relayer de
       },
       () =>
         worker.fetch(
-          new Request('https://relay.audren.xyz/v1/relay/submit', {
+          new Request('https://gateway.audren.xyz/v1/relay/submit', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify(reqPayload),
@@ -17339,7 +17376,7 @@ test('Audit remediation regressions (H-1, H-2, H-6, M-2, M-5, M-6, M-7, L-3): Op
     },
     async () => {
       const infoNoFvkRes = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/info?cluster=mainnet'),
+        new Request('https://gateway.audren.xyz/v1/info?cluster=mainnet'),
         { MAINNET_RPC_URL: 'https://mock-rpc.local/h6-no-fvk', MAINNET_RELAYER_SECRET_B64: toBase64(relayerSecret) } as Env,
       )
       assert.equal(infoNoFvkRes.status, 200)
@@ -17347,7 +17384,7 @@ test('Audit remediation regressions (H-1, H-2, H-6, M-2, M-5, M-6, M-7, L-3): Op
       assert.equal(infoNoFvk.supportedOperations.transfer.maxBatchSize, 1)
 
       const infoWithFvkRes = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/info?cluster=mainnet'),
+        new Request('https://gateway.audren.xyz/v1/info?cluster=mainnet'),
         {
           MAINNET_RPC_URL: 'https://mock-rpc.local/h6-with-fvk',
           MAINNET_RELAYER_SECRET_B64: toBase64(relayerSecret),
@@ -17375,7 +17412,7 @@ test('Audit remediation regressions (H-1, H-2, H-6, M-2, M-5, M-6, M-7, L-3): Op
     },
     async () => {
       const res = await worker.fetch(
-        new Request('https://relay.audren.xyz/v1/fee-quote?cluster=mainnet&op=transfer', {
+        new Request('https://gateway.audren.xyz/v1/fee-quote?cluster=mainnet&op=transfer', {
           headers: { 'cf-connecting-ip': '198.51.100.77' },
         }),
         { MAINNET_RPC_URL: 'https://mock-rpc.local/m2-no-mint', MAINNET_RELAYER_SECRET_B64: toBase64(relayerSecret) } as Env,
@@ -17393,14 +17430,14 @@ test('Audit remediation regressions (H-1, H-2, H-6, M-2, M-5, M-6, M-7, L-3): Op
   const hugeDecimal = '9'.repeat(25)
   const overU64 = '18446744073709551616'
   const badFeeRes = await worker.fetch(
-    new Request(`https://relay.audren.xyz/v1/fee-quote?cluster=mainnet&op=withdraw&mint=${WSOL_MINT}&amount=${overU64}`, {
+    new Request(`https://gateway.audren.xyz/v1/fee-quote?cluster=mainnet&op=withdraw&mint=${WSOL_MINT}&amount=${overU64}`, {
       headers: { 'cf-connecting-ip': '198.51.100.78' },
     }),
     { MAINNET_RPC_URL: 'https://mock-rpc.local/l3-bad-amount' } as Env,
   )
   assert.equal(badFeeRes.status, 400)
   const badSwapRes = await worker.fetch(
-    new Request(`https://relay.audren.xyz/v1/swap/quote?cluster=mainnet&inputMint=${WSOL_MINT}&outputMint=${USDC_MINT}&amount=${hugeDecimal}`, {
+    new Request(`https://gateway.audren.xyz/v1/swap/quote?cluster=mainnet&inputMint=${WSOL_MINT}&outputMint=${USDC_MINT}&amount=${hugeDecimal}`, {
       headers: { 'cf-connecting-ip': '198.51.100.78' },
     }),
     { MAINNET_RPC_URL: 'https://mock-rpc.local/l3-bad-swap' } as Env,
@@ -17411,7 +17448,7 @@ test('Audit remediation regressions (H-1, H-2, H-6, M-2, M-5, M-6, M-7, L-3): Op
   resetReadRateLimits()
   for (let i = 0; i < 60; i++) {
     const r = await worker.fetch(
-      new Request(`https://relay.audren.xyz/v1/swap/quote?cluster=mainnet&inputMint=invalid`, {
+      new Request(`https://gateway.audren.xyz/v1/swap/quote?cluster=mainnet&inputMint=invalid`, {
         headers: { 'cf-connecting-ip': `2001:db8:feed:cafe::${(i + 1).toString(16)}` },
       }),
       { MAINNET_RPC_URL: 'https://mock-rpc.local/m6-rl' } as Env,
@@ -17419,7 +17456,7 @@ test('Audit remediation regressions (H-1, H-2, H-6, M-2, M-5, M-6, M-7, L-3): Op
     assert.equal(r.status, 400, `Request ${i + 1}/60 should pass rate limiter`)
   }
   const r61 = await worker.fetch(
-    new Request(`https://relay.audren.xyz/v1/swap/quote?cluster=mainnet&inputMint=invalid`, {
+    new Request(`https://gateway.audren.xyz/v1/swap/quote?cluster=mainnet&inputMint=invalid`, {
       headers: { 'cf-connecting-ip': '2001:db8:feed:cafe:9999::ffff' },
     }),
     { MAINNET_RPC_URL: 'https://mock-rpc.local/m6-rl' } as Env,
@@ -17573,7 +17610,7 @@ test('Audit remediation regressions (H-1, H-2, H-6, M-2, M-5, M-6, M-7, L-3): Op
       },
       () =>
         worker.fetch(
-          new Request('https://relay.audren.xyz/v1/relay/submit', {
+          new Request('https://gateway.audren.xyz/v1/relay/submit', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
@@ -17660,7 +17697,7 @@ test('Audit remediation regressions (H-1, H-2, H-6, M-2, M-5, M-6, M-7, L-3): Op
       },
       () =>
         worker.fetch(
-          new Request('https://relay.audren.xyz/v1/relay/submit', {
+          new Request('https://gateway.audren.xyz/v1/relay/submit', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
@@ -17752,7 +17789,7 @@ test('Audit remediation regressions (H-1, H-2, H-6, M-2, M-5, M-6, M-7, L-3): Op
       },
       () =>
         worker.fetch(
-          new Request('https://relay.audren.xyz/v1/relay/submit', {
+          new Request('https://gateway.audren.xyz/v1/relay/submit', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
@@ -17808,7 +17845,6 @@ test('Round-1 review fixes: exact OpenPage deficit tightening, multi-pass setupA
     const rent = {
       nullifierRentLamports: 890_880n,
       nfPageRentPerNfLamports: 113_588n,
-      pageRentPerNoteLamports: 1_000_000n,
       noteRentPerLeafLamports: 1_000_000n,
       ataRentLamports: 2_039_280n,
       laneRentVaultReserveLamports: 1_002_240n,
@@ -18137,7 +18173,7 @@ test('Round-1 review fixes: exact OpenPage deficit tightening, multi-pass setupA
       },
       () =>
         worker.fetch(
-          new Request('https://relay.audren.xyz/v1/relay/submit', {
+          new Request('https://gateway.audren.xyz/v1/relay/submit', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
@@ -18285,7 +18321,7 @@ test('Round-1 review fixes: exact OpenPage deficit tightening, multi-pass setupA
       },
       () =>
         worker.fetch(
-          new Request('https://relay.audren.xyz/v1/relay/submit', {
+          new Request('https://gateway.audren.xyz/v1/relay/submit', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
@@ -18411,7 +18447,7 @@ test('Round-1 review fixes: exact OpenPage deficit tightening, multi-pass setupA
       },
       () =>
         worker.fetch(
-          new Request('https://relay.audren.xyz/v1/relay/submit', {
+          new Request('https://gateway.audren.xyz/v1/relay/submit', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
@@ -18566,9 +18602,9 @@ test('Fresh-eyes hardening: DO lockOwner isolation, pending-broadcast TTL extens
       },
       () =>
         worker.fetch(
-          new Request('https://relay.audren.xyz/v1/admin/refill', {
+          new Request('https://gateway.audren.xyz/v1/admin/refill', {
             method: 'POST',
-            headers: { 'x-admin-token': 'test-admin-secret-token' },
+            headers: { authorization: 'Bearer test-admin-secret-token' },
           }),
           {
             RELAY_GUARD: guardNamespace,
@@ -18756,9 +18792,9 @@ test('Fresh-eyes hardening: DO lockOwner isolation, pending-broadcast TTL extens
       },
       () =>
         worker.fetch(
-          new Request('https://relay.audren.xyz/v1/admin/refill', {
+          new Request('https://gateway.audren.xyz/v1/admin/refill', {
             method: 'POST',
-            headers: { 'x-admin-token': 'test-admin-secret-token' },
+            headers: { authorization: 'Bearer test-admin-secret-token' },
           }),
           {
             RELAY_GUARD: guardNs2,
@@ -18805,7 +18841,7 @@ test('Bedrock & Titan relay adapters enforce secret-safe JWT parsing, strict 409
     },
   )
 
-  // 2. Empty BEDROCK_SIGNING_KEY="" falls back to ORDER_OS_SIGNING_KEY and emits EdDSA JWT
+  // 2. Canonical BEDROCK_SIGNING_KEY emits EdDSA JWT (no legacy fallback alias)
   let capturedAuth = ''
   await withMockFetch(
     async (_url, init) => {
@@ -18822,8 +18858,7 @@ test('Bedrock & Titan relay adapters enforce secret-safe JWT parsing, strict 409
       bedrockAdapter.quote(
         {
           BEDROCK_API_URL: 'https://mock-bed.local',
-          BEDROCK_SIGNING_KEY: '   ',
-          ORDER_OS_SIGNING_KEY: '11'.repeat(32),
+          BEDROCK_SIGNING_KEY: '11'.repeat(32),
         } as Env,
         { inputMint: WSOL_MINT, outputMint: USDC_MINT, amount: '1000000', slippageBps: 50 },
       ),
@@ -19153,13 +19188,15 @@ test('v1.4.0 Firewall permits writable intermediate-hop escrow setupAtas (<=2) a
 
 test('v1.5.0 Relayer Hardening: protocol-neutral ExecViaEscrow flags, S-1/S-3/S-5 firewall & redirect guards', async () => {
   const {
-    ELGAMAL_REGISTRY_ID_STR,
     EXEC_EXT_FLAG_NATIVE_SOL_OUT,
     EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS,
     EXEC_FLAG_EXTENDED,
     EXEC_FLAG_NATIVE_SOL_IN,
     EXEC_FLAG_REFUND_LEFTOVER,
     EXEC_FLAG_ZERO_OUTPUT,
+  } = await import('@audren-xyz/sdk')
+  const {
+    ELGAMAL_REGISTRY_ID_STR,
     deriveLanePda,
     deriveLaneRentVaultPda,
     deriveMemoPda,
@@ -19488,7 +19525,7 @@ test('Gateway v1 parity & hardening: redacted balanceSol, admin-gated /v1/stats 
     MAINNET_RELAYER_SECRET_B64: toBase64(relayerSecret),
   } as Env
 
-  const healthRes = await worker.fetch(new Request('https://relay.audren.xyz/health'), baseEnv)
+  const healthRes = await worker.fetch(new Request('https://gateway.audren.xyz/health'), baseEnv)
   assert.equal(healthRes.status, 200)
   assert.equal(healthRes.headers.get('x-content-type-options'), 'nosniff')
   assert.equal(healthRes.headers.get('cache-control'), 'no-store')
@@ -19498,17 +19535,16 @@ test('Gateway v1 parity & hardening: redacted balanceSol, admin-gated /v1/stats 
   assert.equal(healthBody.spec, 'audren-gateway/v1')
 
   const optRes = await worker.fetch(
-    new Request('https://relay.audren.xyz/v1/relay/submit', { method: 'OPTIONS' }),
+    new Request('https://gateway.audren.xyz/v1/relay/submit', { method: 'OPTIONS' }),
     baseEnv,
   )
   assert.equal(optRes.status, 204)
-  assert.match(optRes.headers.get('access-control-allow-headers') ?? '', /x-audren-holdings-proof/i)
-  assert.match(optRes.headers.get('access-control-allow-headers') ?? '', /x-api-key/i)
-  assert.match(optRes.headers.get('access-control-expose-headers') ?? '', /retry-after/i)
+  assert.equal(optRes.headers.get('access-control-allow-headers'), 'content-type, authorization')
+  assert.equal(optRes.headers.get('access-control-expose-headers'), 'retry-after, www-authenticate')
 
   const infoRes = await withMockFetch(
     async () => Response.json({ jsonrpc: '2.0', id: 1, result: { value: 500_000_000 } }),
-    () => worker.fetch(new Request('https://relay.audren.xyz/v1/info?cluster=mainnet'), baseEnv),
+    () => worker.fetch(new Request('https://gateway.audren.xyz/v1/info?cluster=mainnet'), baseEnv),
   )
   assert.equal(infoRes.status, 200)
   const infoBody = (await infoRes.json()) as {
@@ -19523,17 +19559,17 @@ test('Gateway v1 parity & hardening: redacted balanceSol, admin-gated /v1/stats 
   assert.ok(infoBody.capabilities?.includes('v1-tx'))
 
   // /v1/stats and /v1/admin/refill return 404 when RELAY_ADMIN_TOKEN is unset, 401 + WWW-Authenticate on bad token, 200 with Bearer
-  const statsUnset = await worker.fetch(new Request('https://relay.audren.xyz/v1/stats'), baseEnv)
+  const statsUnset = await worker.fetch(new Request('https://gateway.audren.xyz/v1/stats'), baseEnv)
   assert.equal(statsUnset.status, 404)
   const refillUnset = await worker.fetch(
-    new Request('https://relay.audren.xyz/v1/admin/refill', { method: 'POST' }),
+    new Request('https://gateway.audren.xyz/v1/admin/refill', { method: 'POST' }),
     baseEnv,
   )
   assert.equal(refillUnset.status, 404)
 
   const authedEnv = { ...baseEnv, RELAY_ADMIN_TOKEN: 'super-secret-admin-token-42' } as Env
   const statsBad = await worker.fetch(
-    new Request('https://relay.audren.xyz/v1/stats', {
+    new Request('https://gateway.audren.xyz/v1/stats', {
       headers: { authorization: 'Bearer wrong' },
     }),
     authedEnv,
@@ -19541,7 +19577,7 @@ test('Gateway v1 parity & hardening: redacted balanceSol, admin-gated /v1/stats 
   assert.equal(statsBad.status, 401)
   assert.match(statsBad.headers.get('www-authenticate') ?? '', /Bearer/i)
   const statsOk = await worker.fetch(
-    new Request('https://relay.audren.xyz/v1/stats', {
+    new Request('https://gateway.audren.xyz/v1/stats', {
       headers: { authorization: 'Bearer super-secret-admin-token-42' },
     }),
     authedEnv,
@@ -19550,7 +19586,7 @@ test('Gateway v1 parity & hardening: redacted balanceSol, admin-gated /v1/stats 
 
   // 4. 32 KiB submit body ceiling rejects oversized payloads with 413 PAYLOAD_TOO_LARGE
   const oversizedSubmit = await worker.fetch(
-    new Request('https://relay.audren.xyz/v1/relay/submit', {
+    new Request('https://gateway.audren.xyz/v1/relay/submit', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ pad: 'a'.repeat(34_000) }),
@@ -19667,7 +19703,7 @@ test('Gateway v1 parity & hardening: redacted balanceSol, admin-gated /v1/stats 
   const cfgBadPre = loadPolicyConfig({ ALLOWED_PRE_IX_RULES_JSON: '{not-valid-json' } as Env)
   assert.ok(cfgBadPre.configErrors.length > 0, 'malformed ALLOWED_PRE_IX_RULES_JSON must record configErrors')
   const badPreRes = await worker.fetch(
-    new Request('https://relay.audren.xyz/v1/relay/submit', {
+    new Request('https://gateway.audren.xyz/v1/relay/submit', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ cluster: 'mainnet', instructionDataB64: toBase64(cleanExec.data), accounts: cleanExec.accounts }),
@@ -19737,12 +19773,12 @@ test('Gateway v1 parity & hardening: redacted balanceSol, admin-gated /v1/stats 
 
 test('v1.6.0 Track 1+2: VaultGuard mandatory writable accounts, Guardian/VaultGuard firewall isolation, Tag 9 rejection, & cm2 X25519 vs PQ self-memo rejection', async () => {
   const {
-    TAG_TRIP_SOUNDNESS_CANARY,
     deriveGuardianPda,
     deriveVaultGuardPda,
     verifyShieldedCm2RelayerFee,
   } = await import('../src/solana/audren')
   const {
+    TAG_TRIP_SOUNDNESS_CANARY,
     TOKEN_2022_PROGRAM_ID,
     computeNoteCommitment,
     deriveStealthOwner,
@@ -20362,7 +20398,7 @@ test('v1.6.0 Track 1+2: VaultGuard mandatory writable accounts, Guardian/VaultGu
       },
       () =>
         worker.fetch(
-          new Request('https://relay.audren.xyz/v1/relay/submit', {
+          new Request('https://gateway.audren.xyz/v1/relay/submit', {
             method: 'POST',
             headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.99' },
             body: JSON.stringify({
@@ -20460,13 +20496,815 @@ test('v1.6.0 Track 1+2: VaultGuard mandatory writable accounts, Guardian/VaultGu
   assert.equal(capRes.status, 429)
   assert.equal(capRes.body.code, 'OUTFLOW_CAP_EXCEEDED')
 
-  const racePauseRes = await runPauseCase(0, fullExitIx, undefined, {
+  const raceHardFreezeRes = await runPauseCase(0, fullExitIx, undefined, {
     err: { InstructionError: [0, { Custom: 6027 }] },
     logs: [
       `Program ${AUDREN_PROGRAM_ID} invoke [1]`,
       `Program ${AUDREN_PROGRAM_ID} failed: custom program error: 0x178b`,
     ],
   })
-  assert.equal(racePauseRes.status, 503)
-  assert.equal(racePauseRes.body.code, 'POOL_PAUSED')
+  assert.equal(raceHardFreezeRes.status, 503)
+  assert.equal(raceHardFreezeRes.body.code, 'POOL_HARD_FROZEN')
+
+  const raceSoftPauseRes = await runPauseCase(
+    0,
+    privatePausedIx,
+    {
+      MAINNET_RELAYER_FVK_JSON: JSON.stringify({
+        spendPkHex: toHex(relayerFvk.spendPk),
+        viewSkHex: toHex(relayerFvk.viewSk),
+        viewPkHex: toHex(relayerFvk.viewPk),
+        nkHex: toHex(relayerFvk.nk),
+      }),
+    },
+    {
+      err: { InstructionError: [0, { Custom: 6027 }] },
+      logs: [
+        `Program ${AUDREN_PROGRAM_ID} invoke [1]`,
+        `Program ${AUDREN_PROGRAM_ID} failed: custom program error: 0x178b`,
+      ],
+    },
+  )
+  assert.equal(raceSoftPauseRes.status, 503)
+  assert.equal(raceSoftPauseRes.body.code, 'POOL_PAUSED')
+})
+
+test('Pass 2C Hardening: pre-flight VaultGuard, policy_throttle_1m, unwrapPda writability, 230/540 OpenPage thresholds, fetchLiveRentSchedule pause zeroing, env fail-closed, swap inputMint/same-mint, refill grace lock & removed legacy shims', async () => {
+  const worker = await getWorker()
+  const RelayGuard = await getRelayGuardClass()
+
+  // 1. Pre-flight VaultGuard rejects outflow exceeding cap BEFORE simulateTransaction (429 + Retry-After: 15 + recordPolicyThrottle: true)
+  const submitSecret = new Uint8Array(32).fill(0x9b)
+  const submitRelayerB58 = base58Encode(ed25519.getPublicKey(submitSecret))
+  const poolPda = derivePoolPdaSync(0).address
+  const lane0Pda = deriveLanePdaSync(0, 0).address
+  const lane0RentPda = deriveLaneRentVaultPdaSync(0, 0).address
+  const sub0 = deriveSubtreePdaSync(0, 0, 0n).address
+  const sr0 = deriveSubrootPdaSync(0, 0, 0n).address
+  const memo0 = deriveMemoPdaSync(0, 0, 0n).address
+  const nfPage0 = deriveNfPagePdaSync(0, 0, 0n).address
+  const vaultAuth = deriveVaultAuthPdaSync(0).address
+  const vaultWsol = deriveAssociatedTokenAddressSync(vaultAuth, WSOL_MINT, CLASSIC_TOKEN_PROGRAM_ID).address
+  const recipWsol = deriveAssociatedTokenAddressSync(base58Encode(new Uint8Array(32).fill(0x52)), WSOL_MINT, CLASSIC_TOKEN_PROGRAM_ID).address
+  const relayerWsol = deriveAssociatedTokenAddressSync(submitRelayerB58, WSOL_MINT, CLASSIC_TOKEN_PROGRAM_ID).address
+  const wsolVg = deriveVaultGuardPdaSync(0, WSOL_MINT)
+
+  const vgBytes = new Uint8Array(96)
+  vgBytes.set(utf8('AUD1VG01'), 0)
+  vgBytes[8] = PROTOCOL_VERSION
+  vgBytes[9] = wsolVg.bump
+  vgBytes[10] = 1 // enabled
+  const vgDv = new DataView(vgBytes.buffer)
+  vgDv.setUint32(12, 0, true)
+  vgBytes.set(base58Decode(WSOL_MINT), 16)
+  vgDv.setBigUint64(48, 500_000_000_000n, true) // 500 SOL window
+  vgDv.setBigUint64(56, 216_000n, true) // window_slots
+  vgDv.setBigUint64(64, 499_950_000_000n, true) // 499.95 SOL already used
+  vgDv.setBigUint64(72, 10_000n, true) // last_slot = 10_000
+  vgDv.setBigUint64(80, 100_000_000_000n, true) // 100 SOL single-tx
+
+  const cappedExitIx = buildTransactInstruction({
+    payer: submitRelayerB58,
+    poolId: 0,
+    rootRingKind: ROOT_RING_EPOCH,
+    rootRingIdx: 0,
+    outLaneId: 0,
+    outSubSeq: 0n,
+    outRootSeq: 0n,
+    outMemoSeq: 0n,
+    outNfSeq: 0n,
+    outputMask: 0,
+    assetMode: ASSET_MODE_PUBLIC,
+    unwrapWsol: false,
+    publicOutflow: { mint: WSOL_MINT, vaultAta: vaultWsol, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID },
+    recipient: recipWsol,
+    relayerFeeRecipient: relayerWsol,
+    proof192: dummyProof,
+    nf0: new Uint8Array(32).fill(0xe1),
+    nf1: new Uint8Array(32),
+    cm0: new Uint8Array(32),
+    cm1: new Uint8Array(32),
+    cm2: new Uint8Array(32),
+    publicAmountOut: 100_000_000n, // 0.1 SOL > remaining ~0.05 SOL
+    relayerFeeAmount: 5_000_000n,
+    memosBytes: new Uint8Array(0),
+  })
+  const vgGuard = createMockGuard()
+  let vgSimCalled = false
+  const vgRes = await withMockFetch(
+    async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { method: string; params: unknown[] }
+      if (body.method === 'getLatestBlockhash') {
+        return Response.json({ jsonrpc: '2.0', id: 1, result: { value: { blockhash: base58Encode(new Uint8Array(32).fill(0x55)), lastValidBlockHeight: 1000 } } })
+      }
+      if (body.method === 'getMinimumBalanceForRentExemption') {
+        return Response.json({ jsonrpc: '2.0', id: 1, result: 2_039_280 })
+      }
+      if (body.method === 'getAccountInfo') {
+        return Response.json({ jsonrpc: '2.0', id: 1, result: { value: { data: [toBase64(makePoolStateBytes({ paused: 0 })), 'base64'], lamports: 2_000_000, owner: AUDREN_PROGRAM_ID } } })
+      }
+      if (body.method === 'getMultipleAccounts') {
+        const addrs = body.params[0] as string[]
+        const dummyPage = new Uint8Array(64).fill(0x5a)
+        const accMap = new Map<string, { bytes: Uint8Array; lamports: number; owner: string }>([
+          [submitRelayerB58, { bytes: new Uint8Array(0), lamports: 500_000_000, owner: SYSTEM_PROGRAM_ID }],
+          [poolPda, { bytes: makePoolStateBytes({ paused: 0 }), lamports: 2_000_000, owner: AUDREN_PROGRAM_ID }],
+          [wsolVg.address, { bytes: vgBytes, lamports: 2_000_000, owner: AUDREN_PROGRAM_ID }],
+          [lane0Pda, { bytes: makeLaneStateBytes({ laneId: 0, nextLeaf: 1n, nfCount: 1n }), lamports: 15_000_000, owner: AUDREN_PROGRAM_ID }],
+          [lane0RentPda, { bytes: new Uint8Array(16), lamports: 300_000_000, owner: AUDREN_PROGRAM_ID }],
+          [sub0, { bytes: dummyPage, lamports: 58_340_000, owner: AUDREN_PROGRAM_ID }],
+          [sr0, { bytes: dummyPage, lamports: 68_140_000, owner: AUDREN_PROGRAM_ID }],
+          [memo0, { bytes: dummyPage, lamports: 72_149_760, owner: AUDREN_PROGRAM_ID }],
+          [nfPage0, { bytes: dummyPage, lamports: 68_140_000, owner: AUDREN_PROGRAM_ID }],
+        ])
+        return Response.json({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            context: { slot: 10_000 },
+            value: addrs.map((a) => {
+              const hit = accMap.get(a)
+              return hit ? { data: [toBase64(hit.bytes), 'base64'], lamports: hit.lamports, owner: hit.owner } : null
+            }),
+          },
+        })
+      }
+      if (body.method === 'simulateTransaction') {
+        vgSimCalled = true
+        return Response.json({ jsonrpc: '2.0', id: 1, result: { context: { slot: 10_000 }, value: { err: null, logs: [], unitsConsumed: 100_000, accounts: [] } } })
+      }
+      throw new Error(`Unexpected RPC in pre-flight VaultGuard test: ${body.method}`)
+    },
+    () =>
+      worker.fetch(
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            cluster: 'mainnet',
+            instructionDataB64: toBase64(cappedExitIx.data),
+            accounts: cappedExitIx.accounts,
+          }),
+        }),
+        {
+          RELAY_GUARD: vgGuard.namespace,
+          MAINNET_RPC_URL: 'https://mock-rpc.local/pass2c-vaultguard',
+          MAINNET_RELAYER_SECRET_B64: toBase64(submitSecret),
+        } as Env,
+      ),
+  )
+  assert.equal(vgRes.status, 429)
+  assert.equal(vgRes.headers.get('retry-after'), '15')
+  assert.equal(((await vgRes.json()) as { code?: string }).code, 'OUTFLOW_CAP_EXCEEDED')
+  assert.equal(vgSimCalled, false, 'Pre-flight VaultGuard MUST reject BEFORE simulateTransaction')
+  assert.equal(vgGuard.relayReleaseCalls[0]?.recordFailure, false)
+  assert.equal(vgGuard.relayReleaseCalls[0]?.recordPolicyThrottle, true)
+
+  // 2. policy_throttle_1m rate limiter (20/min) denies 21st attempt with 429 RATE_LIMITED without tripping TOO_MANY_FAILURES
+  const ptHarness = createSqliteDoHarness()
+  const ptGuard = new RelayGuard(ptHarness.ctx, {} as Env)
+  await ptHarness.ready()
+  const ptIp = '198.51.100.88'
+  for (let i = 0; i < 20; i++) {
+    const b = await ptGuard.begin({ clientIp: ptIp, nullifiers: [`nf-pt-${i}`] })
+    assert.equal(b.allowed, true)
+    await ptGuard.release({
+      ipHash: b.ipHash!,
+      lockOwner: b.lockOwner,
+      cluster: 'mainnet',
+      nullifiers: [`nf-pt-${i}`],
+      recordFailure: false,
+      recordPolicyThrottle: true,
+    })
+  }
+  const ptDenied = await ptGuard.begin({ clientIp: ptIp, nullifiers: ['nf-pt-20'] })
+  assert.equal(ptDenied.allowed, false)
+  assert.equal(ptDenied.status, 429)
+  assert.equal(ptDenied.code, 'RATE_LIMITED')
+
+  // 3. releaseRefillLock({ graceTtlMs }) preserves grace lock against another leaseId
+  assert.equal(await ptGuard.acquireRefillLock({ lockKey: 'global-refill', leaseId: 'lease-1' }), true)
+  await ptGuard.releaseRefillLock({ lockKey: 'global-refill', leaseId: 'lease-1', graceTtlMs: 30_000 })
+  assert.equal(
+    await ptGuard.acquireRefillLock({ lockKey: 'global-refill', leaseId: 'lease-2' }),
+    false,
+    'Grace TTL on refill lock must keep lock held against competing leases',
+  )
+
+  // 4. parseTransactMeta & firewall reject non-writable unwrapPda at accounts[19]
+  const unwrapIx = buildTransactInstruction({
+    payer: submitRelayerB58,
+    poolId: 0,
+    rootRingKind: ROOT_RING_EPOCH,
+    rootRingIdx: 0,
+    outLaneId: 0,
+    outSubSeq: 0n,
+    outRootSeq: 0n,
+    outMemoSeq: 0n,
+    outNfSeq: 0n,
+    outputMask: 0,
+    assetMode: ASSET_MODE_PUBLIC,
+    unwrapWsol: true,
+    publicOutflow: { mint: WSOL_MINT, vaultAta: vaultWsol, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID },
+    recipient: base58Encode(new Uint8Array(32).fill(0x63)),
+    relayerFeeRecipient: submitRelayerB58,
+    proof192: dummyProof,
+    nf0: new Uint8Array(32).fill(0xe2),
+    nf1: new Uint8Array(32),
+    cm0: new Uint8Array(32),
+    cm1: new Uint8Array(32),
+    cm2: new Uint8Array(32),
+    publicAmountOut: 100_000_000n,
+    relayerFeeAmount: 5_000_000n,
+    memosBytes: new Uint8Array(0),
+  })
+  const readonlyUnwrapAccounts = unwrapIx.accounts.map((a, idx) =>
+    idx === 19 ? { ...a, isWritable: false } : a,
+  )
+  assert.equal(
+    parseTransactMeta(
+      unwrapIx.data,
+      readonlyUnwrapAccounts.map((a) => ({ pubkey: base58Decode(a.pubkey), isSigner: a.isSigner, isWritable: a.isWritable })),
+    ),
+    null,
+    'parseTransactMeta MUST reject readonly unwrapPda at accounts[19]',
+  )
+  assert.throws(
+    () =>
+      validateRelaySubmission(
+        { instructionDataB64: toBase64(unwrapIx.data), accounts: readonlyUnwrapAccounts },
+        ed25519.getPublicKey(submitSecret),
+        new Set(),
+      ),
+    FirewallError,
+  )
+
+  // 5. OpenPage rollover thresholds align exactly with 230/256 (subtree) and 540/600 (nullifier)
+  const sub1 = deriveSubtreePdaSync(0, 0, 1n).address
+  const nf1Page = deriveNfPagePdaSync(0, 0, 1n).address
+  const dummyPg = new Uint8Array(64).fill(0x5a)
+  const makeRollPlan = (nextLeaf: bigint, nfCount: bigint) =>
+    planMissingOpenPageIxs({
+      payerB58: submitRelayerB58,
+      poolId: 0,
+      outLaneId: 0,
+      laneAcc: { bytes: makeLaneStateBytes({ laneId: 0, nextLeaf, nfCount }), owner: AUDREN_PROGRAM_ID },
+      pages: { outSub: sub0, outRoot: sr0, outMemo: memo0, nfPage: nfPage0, nextSub: sub1, nextMemo: null, nextNf: nf1Page },
+      pageSlots: [
+        { slot: 'outSub', pda: sub0 },
+        { slot: 'outRoot', pda: sr0 },
+        { slot: 'outMemo', pda: memo0 },
+        { slot: 'nfPage', pda: nfPage0 },
+        { slot: 'nextSub', pda: sub1 },
+        { slot: 'nextNf', pda: nf1Page },
+      ],
+      pageAccs: [
+        { bytes: dummyPg, owner: AUDREN_PROGRAM_ID },
+        { bytes: dummyPg, owner: AUDREN_PROGRAM_ID },
+        { bytes: dummyPg, owner: AUDREN_PROGRAM_ID },
+        { bytes: dummyPg, owner: AUDREN_PROGRAM_ID },
+        null,
+        null,
+      ],
+      outputCount: 1,
+      nullifierCount: 1,
+    })
+  assert.equal(makeRollPlan(229n, 540n).ok, false, 'nextSub at 229/256 must be rejected')
+  assert.equal(makeRollPlan(230n, 539n).ok, false, 'nextNf at 539/600 must be rejected')
+  assert.equal(makeRollPlan(230n, 540n).ok, true, 'nextSub at 230/256 and nextNf at 540/600 must be accepted')
+
+  // 6. fetchLiveRentSchedule zeros noteRentPerLeafLamports & nfPageRentPerNfLamports when PoolState.paused != 0
+  clearLiveRentScheduleCache()
+  const pausedRent = await withMockFetch(
+    async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { method: string }
+      if (body.method === 'getMinimumBalanceForRentExemption') {
+        return Response.json({ jsonrpc: '2.0', id: 1, result: 10_000_000 })
+      }
+      if (body.method === 'getAccountInfo') {
+        return Response.json({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            value: {
+              data: [toBase64(makePoolStateBytes({ paused: 1, noteRentFee: 1_500_000n, nfRentFee: 200_000n })), 'base64'],
+              lamports: 2_000_000,
+              owner: AUDREN_PROGRAM_ID,
+            },
+          },
+        })
+      }
+      throw new Error(`Unexpected RPC in paused rent test: ${body.method}`)
+    },
+    () => fetchLiveRentSchedule('https://mock-rpc.local/pass2c-paused-rent'),
+  )
+  assert.equal(pausedRent.noteRentPerLeafLamports, 0n)
+  assert.equal(pausedRent.nfPageRentPerNfLamports, 0n)
+
+  // 7. env.ts fail-closed configErrors validation
+  const badEnvCfg = loadPolicyConfig({
+    DEFAULT_AGGREGATOR: 'unknown-agg',
+    ENABLED_AGGREGATORS: 'jupiter,bogus',
+    ALLOW_MICRO_SWAP_SUBSIDY: 'maybe',
+    SELF_PAY_FEE_MINTS: 'not-a-valid-pubkey',
+    MAINNET_RELAYER_SECRETS_JSON: '{bad-json',
+    MAINNET_RELAYER_FVK_JSON: '{"spendPk":"00"}',
+  } as Env)
+  assert.ok(badEnvCfg.configErrors.length >= 6, `Expected >= 6 fail-closed configErrors, got ${badEnvCfg.configErrors.length}`)
+
+  // 8. handleSwapQuote fetches inputMint price for USDC->WSOL & handleSwapInstructions rejects inputMint === outputMint
+  let capturedPriceIds = ''
+  const swapEnv = {
+    RELAY_GUARD: createMockGuard().namespace,
+    MAINNET_RPC_URL: 'https://mock-rpc.local/pass2c-swap-input',
+    MAINNET_RELAYER_SECRET_B64: toBase64(submitSecret),
+    JUPITER_API_URL: 'https://mock-jup-pass2c.local',
+    JUPITER_API_KEY: 'test-key',
+  } as Env
+  const swapQuoteRes = await withMockFetch(
+    async (url, init) => {
+      if (url.startsWith('https://mock-jup-pass2c.local/price/v3')) {
+        capturedPriceIds = new URL(url).searchParams.get('ids') ?? ''
+        return Response.json({ [WSOL_MINT]: { usdPrice: 150 }, [USDC_MINT]: { usdPrice: 1 } })
+      }
+      if (url.startsWith('https://mock-jup-pass2c.local/swap/v1/quote')) {
+        return Response.json({
+          inputMint: USDC_MINT,
+          outputMint: WSOL_MINT,
+          inAmount: '150000000',
+          outAmount: '1000000000',
+          otherAmountThreshold: '990000000',
+          slippageBps: 100,
+          routePlan: [{ swapInfo: { label: 'Raydium CLMM', inputMint: USDC_MINT, outputMint: WSOL_MINT, inAmount: '150000000', outAmount: '1000000000' }, percent: 100 }],
+        })
+      }
+      const body = JSON.parse(String(init?.body ?? '{}')) as { method: string; params: unknown[] }
+      if (body.method === 'getMinimumBalanceForRentExemption') {
+        return Response.json({ jsonrpc: '2.0', id: 1, result: 2_039_280 })
+      }
+      if (body.method === 'getAccountInfo') {
+        return Response.json({ jsonrpc: '2.0', id: 1, result: { value: { data: [toBase64(makePoolStateBytes({})), 'base64'], lamports: 2_000_000, owner: AUDREN_PROGRAM_ID } } })
+      }
+      if (body.method === 'getMultipleAccounts') {
+        const addrs = body.params[0] as string[]
+        const mintBytes = new Uint8Array(82)
+        mintBytes[44] = 6
+        mintBytes[45] = 1
+        return Response.json({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            context: { slot: 100 },
+            value: addrs.map((a) =>
+              a === USDC_MINT || a === WSOL_MINT
+                ? { data: [toBase64(mintBytes), 'base64'], lamports: 1_461_600, owner: CLASSIC_TOKEN_PROGRAM_ID }
+                : { data: [toBase64(makeTokenAccountBytes(WSOL_MINT, vaultAuth, 0n)), 'base64'], lamports: 2_039_280, owner: CLASSIC_TOKEN_PROGRAM_ID },
+            ),
+          },
+        })
+      }
+      throw new Error(`Unexpected RPC in inputMint swap quote test: ${url} ${body.method}`)
+    },
+    () =>
+      worker.fetch(
+        new Request(`https://gateway.audren.xyz/v1/swap/quote?cluster=mainnet&provider=jupiter&inputMint=${USDC_MINT}&outputMint=${WSOL_MINT}&amount=150000000`),
+        swapEnv,
+      ),
+  )
+  assert.equal(swapQuoteRes.status, 200)
+  assert.ok(capturedPriceIds.includes(USDC_MINT), `Expected inputMint USDC in /price/v3 ids, got "${capturedPriceIds}"`)
+
+  const sameMintRes = await worker.fetch(
+    new Request('https://gateway.audren.xyz/v1/swap/instructions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        cluster: 'mainnet',
+        provider: 'jupiter',
+        quoteResponse: { inputMint: WSOL_MINT, outputMint: WSOL_MINT },
+        inputMint: WSOL_MINT,
+        outputMint: WSOL_MINT,
+      }),
+    }),
+    swapEnv,
+  )
+  assert.equal(sameMintRes.status, 400)
+  assert.match(String(((await sameMintRes.json()) as { error?: string }).error), /must differ/i)
+
+  // 9. Removed legacy shims: x-admin-token rejected, op=exec / op=swap / ?action= rejected, duplicate /v1/info fields absent
+  const legacyAdminRes = await worker.fetch(
+    new Request('https://gateway.audren.xyz/v1/stats', {
+      headers: { 'x-admin-token': 'secret-123' },
+    }),
+    { ...swapEnv, RELAY_ADMIN_TOKEN: 'secret-123' } as Env,
+  )
+  assert.equal(legacyAdminRes.status, 401, 'Legacy x-admin-token header MUST be rejected')
+
+  for (const legacyOp of ['op=exec', 'op=swap']) {
+    const fqRes = await worker.fetch(
+      new Request(`https://gateway.audren.xyz/v1/fee-quote?cluster=mainnet&${legacyOp}&mint=${WSOL_MINT}`),
+      swapEnv,
+    )
+    assert.equal(fqRes.status, 400, `Legacy ${legacyOp} alias MUST be rejected`)
+  }
+  const infoCheckRes = await withMockFetch(
+    async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { method: string }
+      if (body.method === 'getBalance') return Response.json({ jsonrpc: '2.0', id: 1, result: { value: 500_000_000 } })
+      if (body.method === 'getMinimumBalanceForRentExemption') return Response.json({ jsonrpc: '2.0', id: 1, result: 2_039_280 })
+      return Response.json({ jsonrpc: '2.0', id: 1, result: { value: null } })
+    },
+    () => worker.fetch(new Request('https://gateway.audren.xyz/v1/info?cluster=mainnet'), swapEnv),
+  )
+  assert.equal(infoCheckRes.status, 200)
+  const infoCheckBody = (await infoCheckRes.json()) as Record<string, unknown>
+  assert.equal('selfPayFeeMints' in infoCheckBody, false, 'Duplicate selfPayFeeMints must be removed from /v1/info')
+  assert.ok(Array.isArray(infoCheckBody.acceptedFeeMints), 'Canonical acceptedFeeMints must remain on /v1/info')
+  const infoPolicy = infoCheckBody.policy as Record<string, unknown>
+  assert.equal('screeningEnabled' in infoPolicy, true, '/v1/info policy must include screeningEnabled')
+  assert.equal(infoPolicy.screeningEnabled, false)
+  assert.equal('addressScreening' in infoPolicy, false, 'Legacy addressScreening must be removed from /v1/info policy')
+  const infoRent = infoCheckBody.rentSchedule as Record<string, unknown>
+  assert.equal('pageRentPerNoteLamports' in infoRent, false, 'Duplicate pageRentPerNoteLamports must be removed from /v1/info rentSchedule')
+  assert.ok(typeof infoRent.noteRentPerLeafLamports === 'string', 'Canonical noteRentPerLeafLamports must remain on /v1/info rentSchedule')
+})
+
+test('Pass-3B audit regressions: redirect:manual scan, /v1/info screeningEnabled, fail-closed configErrors across all routes + scheduled(), untrusted_risk on !selfPaying reservations, and refill sendTransaction grace lock', async () => {
+  const worker = await getWorker()
+  const RelayGuard = await getRelayGuardClass()
+
+  // 1. Source scan: forbid `redirect: 'error'` (Cloudflare workerd throws synchronously!) across apps/relay/src/**/*.ts
+  const srcRoot = fileURLToPath(new URL('../src', import.meta.url))
+  const tsFiles: string[] = []
+  const walkTs = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) walkTs(full)
+      else if (entry.isFile() && entry.name.endsWith('.ts')) tsFiles.push(full)
+    }
+  }
+  walkTs(srcRoot)
+  assert.ok(tsFiles.length >= 7, `Expected >= 7 TS source files under apps/relay/src, got ${tsFiles.length}`)
+  let manualRedirectCount = 0
+  for (const file of tsFiles) {
+    const text = readFileSync(file, 'utf8')
+    assert.equal(
+      /redirect\s*:\s*['"]error['"]/.test(text),
+      false,
+      `Forbidden redirect: 'error' found in ${file} (workerd throws synchronously; use redirect: 'manual' + explicit 3xx/opaqueredirect rejection)`,
+    )
+    const matches = text.match(/redirect\s*:\s*['"]manual['"]/g)
+    if (matches) manualRedirectCount += matches.length
+  }
+  assert.ok(manualRedirectCount >= 9, `Expected >= 9 redirect: 'manual' fetch guards across apps/relay/src, found ${manualRedirectCount}`)
+
+  // 2. Fail-closed `cfg.configErrors.length > 0` across ALL routes + scheduled()
+  let acquireRefillLockCalls = 0
+  let listPendingBroadcastsCalls = 0
+  const spyGuardNs = {
+    idFromName: () => ({} as DurableObjectId),
+    get: () => ({
+      acquireRefillLock: async () => {
+        acquireRefillLockCalls++
+        return true
+      },
+      releaseRefillLock: async () => {},
+      listPendingBroadcasts: async () => {
+        listPendingBroadcastsCalls++
+        return []
+      },
+    }),
+  } as unknown as Env['RELAY_GUARD']
+
+  const badPolicyEnv = {
+    RELAY_GUARD: spyGuardNs,
+    MAINNET_RPC_URL: 'https://mock-rpc.local/pass3b-bad-policy',
+    MAINNET_RELAYER_SECRET_B64: toBase64(relayerSecret),
+    RELAY_ADMIN_TOKEN: 'pass3b-admin-secret',
+    DEFAULT_AGGREGATOR: 'definitely-not-a-valid-aggregator',
+  } as Env
+
+  const healthBadRes = await worker.fetch(new Request('https://gateway.audren.xyz/health'), badPolicyEnv)
+  assert.equal(healthBadRes.status, 503)
+  const healthBadBody = (await healthBadRes.json()) as { ok: boolean; code?: string }
+  assert.equal(healthBadBody.ok, false)
+  assert.equal(healthBadBody.code, 'POLICY_ERROR')
+
+  const rootBadRes = await worker.fetch(new Request('https://gateway.audren.xyz/'), badPolicyEnv)
+  assert.equal(rootBadRes.status, 503)
+  assert.equal(((await rootBadRes.json()) as { ok: boolean }).ok, false)
+
+  const failClosedRequests = [
+    new Request('https://gateway.audren.xyz/v1/info?cluster=mainnet'),
+    new Request('https://gateway.audren.xyz/v1/aggregators'),
+    new Request(`https://gateway.audren.xyz/v1/fee-quote?cluster=mainnet&op=transfer&mint=${WSOL_MINT}`),
+    new Request(`https://gateway.audren.xyz/v1/swap/quote?cluster=mainnet&inputMint=${WSOL_MINT}&outputMint=${USDC_MINT}&amount=100000000`),
+    new Request('https://gateway.audren.xyz/v1/swap/instructions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cluster: 'mainnet', provider: 'jupiter', inputMint: WSOL_MINT, outputMint: USDC_MINT, quoteResponse: {} }),
+    }),
+    new Request('https://gateway.audren.xyz/v1/relay/submit', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cluster: 'mainnet' }),
+    }),
+    new Request('https://gateway.audren.xyz/v1/admin/refill', {
+      method: 'POST',
+      headers: { authorization: 'Bearer pass3b-admin-secret' },
+    }),
+  ]
+  for (const req of failClosedRequests) {
+    const res = await worker.fetch(req, badPolicyEnv)
+    assert.equal(res.status, 503, `Expected 503 POLICY_ERROR on ${req.method} ${new URL(req.url).pathname}`)
+    const body = (await res.json()) as { code?: string }
+    assert.equal(body.code, 'POLICY_ERROR', `Expected code POLICY_ERROR on ${req.method} ${new URL(req.url).pathname}`)
+  }
+
+  // Admin auth still gates before POLICY_ERROR on /v1/admin/refill
+  const unauthRefillRes = await worker.fetch(
+    new Request('https://gateway.audren.xyz/v1/admin/refill', { method: 'POST' }),
+    badPolicyEnv,
+  )
+  assert.equal(unauthRefillRes.status, 401)
+
+  // scheduled() must skip runLockedAutoRefill when cfg.configErrors.length > 0 while still reconciling broadcasts
+  const waitPromises: Promise<unknown>[] = []
+  await worker.scheduled(
+    {} as ScheduledController,
+    badPolicyEnv,
+    { waitUntil: (p: Promise<unknown>) => waitPromises.push(p) } as unknown as ExecutionContext,
+  )
+  await Promise.all(waitPromises)
+  assert.equal(listPendingBroadcastsCalls, 2, 'scheduled() should still reconcile pending broadcasts for mainnet + devnet')
+  assert.equal(acquireRefillLockCalls, 0, 'scheduled() MUST skip runLockedAutoRefill when cfg.configErrors.length > 0')
+
+  // 3. Guard DO: `!req.selfPaying` INSERT INTO pending_reservations populates `untrusted_risk`
+  const harness = createSqliteDoHarness()
+  const realGuard = new RelayGuard(harness.ctx, {} as Env)
+  await harness.ready()
+  const baseLimits = {
+    maxDailySponsoredLamports: 1_000_000_000,
+    maxDailyRevertBurnLamports: 1_000_000_000,
+    ipMaxSponsoredPerHour: 10,
+    ipMaxSponsoredPerDay: 20,
+    ipCooldownSec: 0,
+    selfPayPerIpPer10m: 30,
+  }
+  const untrustedSponsored = await realGuard.authorizeSpend({
+    ipHash: 'pass3b-ip-untrusted',
+    cluster: 'mainnet',
+    nullifiers: ['pass3b-nf-untrusted'],
+    selfPaying: false,
+    sponsoredLamports: 1_000_000,
+    maxRevertBurnLamports: 10_000,
+    hasUntrustedCpiTarget: true,
+    limits: baseLimits,
+  })
+  assert.equal(untrustedSponsored.allowed, true)
+  const untrustedRow = harness.db
+    .prepare('SELECT untrusted_risk, self_paying FROM pending_reservations WHERE id = ?')
+    .get(untrustedSponsored.reservationId!) as { untrusted_risk: number; self_paying: number }
+  assert.equal(untrustedRow.self_paying, 0)
+  assert.equal(untrustedRow.untrusted_risk, 1, '!req.selfPaying with hasUntrustedCpiTarget=true must persist untrusted_risk=1')
+
+  const trustedSponsored = await realGuard.authorizeSpend({
+    ipHash: 'pass3b-ip-trusted',
+    cluster: 'mainnet',
+    nullifiers: ['pass3b-nf-trusted'],
+    selfPaying: false,
+    sponsoredLamports: 1_000_000,
+    maxRevertBurnLamports: 10_000,
+    hasUntrustedCpiTarget: false,
+    limits: baseLimits,
+  })
+  assert.equal(trustedSponsored.allowed, true)
+  const trustedRow = harness.db
+    .prepare('SELECT untrusted_risk, self_paying FROM pending_reservations WHERE id = ?')
+    .get(trustedSponsored.reservationId!) as { untrusted_risk: number; self_paying: number }
+  assert.equal(trustedRow.self_paying, 0)
+  assert.equal(trustedRow.untrusted_risk, 0, '!req.selfPaying with hasUntrustedCpiTarget=false must persist untrusted_risk=0')
+
+  // 4. Refill `sendTransaction` try/catch: ambiguous send errors set `hadUnconfirmedBroadcast: true`,
+  //    definitive preflight rejections (-32002/-32003/-32600/-32602) leave it unset (both WSOL unwrap & swap)
+  const wsolAta = base58Encode(
+    deriveAta(relayerPubkey, base58Decode(CLASSIC_TOKEN_PROGRAM_ID), base58Decode(WSOL_MINT)),
+  )
+  const usdcAta = base58Encode(
+    deriveAta(relayerPubkey, base58Decode(CLASSIC_TOKEN_PROGRAM_ID), base58Decode(USDC_MINT)),
+  )
+  const runUnwrapSendCase = async (sendResponse: () => Response | Promise<Response>) => {
+    let sendCalls = 0
+    const rpcUrl = 'https://mock-rpc.local/pass3b-unwrap-send'
+    const env = {
+      MAINNET_RPC_URL: rpcUrl,
+      MAINNET_RELAYER_SECRET_B64: toBase64(relayerSecret),
+      REFILL_MIN_SOL: '0.1',
+    } as Env
+    const cfg = loadPolicyConfig(env)
+    const report = await withMockFetch(
+      async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { method: string; params: unknown[] }
+        if (body.method === 'getBalance') return Response.json({ jsonrpc: '2.0', id: 1, result: { value: 20_000_000 } })
+        if (body.method === 'getTokenAccountsByOwner') {
+          const prog = (body.params[1] as { programId: string }).programId
+          if (prog === CLASSIC_TOKEN_PROGRAM_ID) {
+            return Response.json({
+              jsonrpc: '2.0',
+              id: 1,
+              result: {
+                value: [
+                  {
+                    pubkey: wsolAta,
+                    account: {
+                      owner: CLASSIC_TOKEN_PROGRAM_ID,
+                      data: [toBase64(makeTokenAccountBytes(WSOL_MINT, relayerB58, 50_000_000n)), 'base64'],
+                    },
+                  },
+                ],
+              },
+            })
+          }
+          return Response.json({ jsonrpc: '2.0', id: 1, result: { value: [] } })
+        }
+        if (body.method === 'getLatestBlockhash') {
+          return Response.json({ jsonrpc: '2.0', id: 1, result: { value: { blockhash: base58Encode(new Uint8Array(32).fill(0x55)) } } })
+        }
+        if (body.method === 'getMultipleAccounts') {
+          return Response.json({
+            jsonrpc: '2.0',
+            id: 1,
+            result: { context: { slot: 500 }, value: [{ lamports: 20_000_000, owner: SYSTEM_PROGRAM_ID, data: ['', 'base64'] }] },
+          })
+        }
+        if (body.method === 'simulateTransaction') {
+          return Response.json({
+            jsonrpc: '2.0',
+            id: 1,
+            result: {
+              context: { slot: 500 },
+              value: {
+                err: null,
+                logs: ['Unwrap OK'],
+                unitsConsumed: 15_000,
+                accounts: [{ lamports: 69_985_000, owner: SYSTEM_PROGRAM_ID, data: ['', 'base64'] }],
+              },
+            },
+          })
+        }
+        if (body.method === 'sendTransaction') {
+          sendCalls++
+          return sendResponse()
+        }
+        throw new Error(`Unexpected RPC in Pass-3B unwrap case: ${body.method}`)
+      },
+      () => runAutoRefill(env, cfg),
+    )
+    return { report, sendCalls }
+  }
+
+  const unwrapAmbiguous = await runUnwrapSendCase(() => new Response('Bad Gateway', { status: 502 }))
+  assert.equal(unwrapAmbiguous.sendCalls, 1)
+  assert.equal(unwrapAmbiguous.report.hadUnconfirmedBroadcast, true, 'Ambiguous WSOL unwrap sendTransaction error must set hadUnconfirmedBroadcast')
+
+  const unwrapDefinitive = await runUnwrapSendCase(() =>
+    Response.json({ jsonrpc: '2.0', id: 1, error: { code: -32002, message: 'Transaction simulation failed: Blockhash not found' } }),
+  )
+  assert.equal(unwrapDefinitive.sendCalls, 1)
+  assert.equal(unwrapDefinitive.report.hadUnconfirmedBroadcast, undefined, 'Definitive -32002 WSOL unwrap preflight rejection must NOT set hadUnconfirmedBroadcast')
+
+  const runSwapSendCase = async (sendResponse: () => Response | Promise<Response>) => {
+    clearPriceCache()
+    let sendCalls = 0
+    const rpcUrl = 'https://mock-rpc.local/pass3b-swap-send'
+    const jupUrl = 'https://mock-jup-pass3b.local'
+    const env = {
+      MAINNET_RPC_URL: rpcUrl,
+      MAINNET_RELAYER_SECRET_B64: toBase64(relayerSecret),
+      JUPITER_API_URL: jupUrl,
+      DEFAULT_AGGREGATOR: 'jupiter',
+      ENABLED_AGGREGATORS: 'jupiter',
+      REFILL_MIN_SOL: '0.1',
+      REFILL_MIN_TOKEN_USD: '5',
+    } as Env
+    const cfg = loadPolicyConfig(env)
+    const jupRouter = 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4'
+    const report = await withMockFetch(
+      async (url, init) => {
+        if (url.startsWith(`${jupUrl}/price/v3`)) {
+          return Response.json({ [WSOL_MINT]: { usdPrice: 150 }, [USDC_MINT]: { usdPrice: 1 } })
+        }
+        if (url.startsWith(`${jupUrl}/swap/v1/quote`)) {
+          return Response.json({
+            inputMint: USDC_MINT,
+            outputMint: WSOL_MINT,
+            inAmount: '15000000',
+            outAmount: '100000000',
+            otherAmountThreshold: '99000000',
+            slippageBps: 100,
+            routePlan: [{ swapInfo: { label: 'Whirlpool', inputMint: USDC_MINT, outputMint: WSOL_MINT, inAmount: '15000000', outAmount: '100000000' }, percent: 100 }],
+          })
+        }
+        if (url.startsWith(`${jupUrl}/swap/v1/swap-instructions`)) {
+          return Response.json({
+            swapInstruction: {
+              programId: jupRouter,
+              accounts: [
+                { pubkey: relayerB58, isSigner: true, isWritable: true },
+                { pubkey: usdcAta, isSigner: false, isWritable: true },
+                { pubkey: wsolAta, isSigner: false, isWritable: true },
+              ],
+              data: toBase64(new Uint8Array([1, 2, 3, 4])),
+            },
+            addressLookupTableAddresses: [],
+          })
+        }
+        const body = JSON.parse(String(init?.body ?? '{}')) as { method: string; params: unknown[] }
+        if (body.method === 'getBalance') return Response.json({ jsonrpc: '2.0', id: 1, result: { value: 20_000_000 } })
+        if (body.method === 'getTokenAccountsByOwner') {
+          const prog = (body.params[1] as { programId: string }).programId
+          if (prog === CLASSIC_TOKEN_PROGRAM_ID) {
+            return Response.json({
+              jsonrpc: '2.0',
+              id: 1,
+              result: {
+                value: [
+                  {
+                    pubkey: usdcAta,
+                    account: {
+                      owner: CLASSIC_TOKEN_PROGRAM_ID,
+                      data: [toBase64(makeTokenAccountBytes(USDC_MINT, relayerB58, 15_000_000n)), 'base64'],
+                    },
+                  },
+                ],
+              },
+            })
+          }
+          return Response.json({ jsonrpc: '2.0', id: 1, result: { value: [] } })
+        }
+        if (body.method === 'getLatestBlockhash') {
+          return Response.json({ jsonrpc: '2.0', id: 1, result: { value: { blockhash: base58Encode(new Uint8Array(32).fill(0x56)) } } })
+        }
+        if (body.method === 'getMultipleAccounts') {
+          const addrs = body.params[0] as string[]
+          const mintBytes = new Uint8Array(82)
+          mintBytes[44] = 6
+          mintBytes[45] = 1
+          return Response.json({
+            jsonrpc: '2.0',
+            id: 1,
+            result: {
+              context: { slot: 600 },
+              value: addrs.map((a) => {
+                if (a === USDC_MINT) return { data: [toBase64(mintBytes), 'base64'], lamports: 1_461_600, owner: CLASSIC_TOKEN_PROGRAM_ID }
+                if (a === relayerB58) return { data: ['', 'base64'], lamports: 20_000_000, owner: SYSTEM_PROGRAM_ID }
+                if (a === wsolAta) return { data: [toBase64(makeTokenAccountBytes(WSOL_MINT, relayerB58, 0n)), 'base64'], lamports: 1_488_440, owner: CLASSIC_TOKEN_PROGRAM_ID }
+                if (a === usdcAta) return { data: [toBase64(makeTokenAccountBytes(USDC_MINT, relayerB58, 15_000_000n)), 'base64'], lamports: 1_488_440, owner: CLASSIC_TOKEN_PROGRAM_ID }
+                return null
+              }),
+            },
+          })
+        }
+        if (body.method === 'simulateTransaction') {
+          const simOpts = body.params[1] as { accounts?: { addresses?: string[] } }
+          const watchAddrs = simOpts?.accounts?.addresses ?? []
+          return Response.json({
+            jsonrpc: '2.0',
+            id: 1,
+            result: {
+              context: { slot: 600 },
+              value: {
+                err: null,
+                logs: ['Swap OK'],
+                unitsConsumed: 180_000,
+                accounts: watchAddrs.map((a) => {
+                  if (a === relayerB58) return { lamports: 119_500_000, owner: SYSTEM_PROGRAM_ID, data: ['', 'base64'] }
+                  if (a === wsolAta) return { lamports: 1_488_440, owner: CLASSIC_TOKEN_PROGRAM_ID, data: [toBase64(makeTokenAccountBytes(WSOL_MINT, relayerB58, 0n)), 'base64'] }
+                  if (a === usdcAta) return { lamports: 1_488_440, owner: CLASSIC_TOKEN_PROGRAM_ID, data: [toBase64(makeTokenAccountBytes(USDC_MINT, relayerB58, 0n)), 'base64'] }
+                  return null
+                }),
+              },
+            },
+          })
+        }
+        if (body.method === 'sendTransaction') {
+          sendCalls++
+          return sendResponse()
+        }
+        throw new Error(`Unexpected RPC in Pass-3B swap case: ${url} ${body.method}`)
+      },
+      () => runAutoRefill(env, cfg),
+    )
+    return { report, sendCalls }
+  }
+
+  const swapAmbiguous = await runSwapSendCase(() => new Response('Service Unavailable', { status: 503 }))
+  assert.equal(swapAmbiguous.sendCalls, 1)
+  assert.equal(swapAmbiguous.report.hadUnconfirmedBroadcast, true, 'Ambiguous refill swap sendTransaction error must set hadUnconfirmedBroadcast')
+
+  const swapDefinitive = await runSwapSendCase(() =>
+    Response.json({ jsonrpc: '2.0', id: 1, error: { code: -32602, message: 'Invalid params' } }),
+  )
+  assert.equal(swapDefinitive.sendCalls, 1)
+  assert.equal(swapDefinitive.report.hadUnconfirmedBroadcast, undefined, 'Definitive -32602 refill swap preflight rejection must NOT set hadUnconfirmedBroadcast')
 })

@@ -25,8 +25,9 @@ use audren_circuits::{
 };
 use audren_core::{
     layout::{
-        read_32, read_u16, read_u32, read_u64, GlobalRootHistory, LaneTreeHeader, PoolState,
-        RootSnapshotChoice, MAX_LEAVES_PER_LANE, MEMO_CT_LEN, MEMO_MAGIC, MEMO_NOTES_PER_PAGE,
+        read_32, read_u16, read_u32, read_u64, GlobalRootHistory, LaneTreeHeader, PoolGuardian,
+        PoolState, RootSnapshotChoice, VaultGuard, MAX_LEAVES_PER_LANE, MEMO_CT_LEN, MEMO_MAGIC,
+        MEMO_NOTES_PER_PAGE,
         MEMO_PAGE_LEN, MM_OFF_CIPHERTEXTS, MM_OFF_CLOSED_SLOT, MM_OFF_COUNT, MM_OFF_EPHEMERAL_PKS,
         MM_OFF_LANE_ID, MM_OFF_PAGE_SEQ, MM_OFF_POOL_ID, MM_OFF_VIEW_TAGS, NF_OFF_CLOSED_SLOT,
         NF_OFF_COUNT, NF_OFF_LANE_ID, NF_OFF_PAGE_SEQ, NF_OFF_POOL_ID, NF_PAGE_LEN, NF_PAGE_MAGIC,
@@ -69,13 +70,11 @@ pub const STRICT_DECOY_SEALED_SUBTREE_TARGET: usize = 16;
 /// Overflowing lanes cap `actual_end_sub` & `verified_watermark` identically for 0-note and N-note wallets,
 /// guaranteeing bounded RPC cost, 0-bit privacy leakage, and 100% fund recovery against cross-lane griefing.
 pub const MAX_PUBLIC_DUP_SUBTREES: usize = 64;
-/// Sealed-subtree count divisor for deterministic decoy epoch buckets (synced with TypeScript SDK).
-pub const DECOY_EPOCH_BUCKET_SIZE: u64 = 64;
 /// Maximum pages fetched per pass in a single `sync_compact_store_with_batch` call (prevents untrusted-RPC OOM/hang).
 pub const MAX_SYNC_PAGES_PER_CALL: usize = 4_096;
 /// Maximum total `SubtreeRootPage`s fetched in a single `reconstruct_witness_with_batch` call (`4,096 * 300 = 1.22M` subtrees).
 pub const MAX_WITNESS_SR_PAGES: usize = 4_096;
-/// Maximum total sealed subtrees scanned by `select_hrw_sealed_decoys` (`262,144 * 256 = 67M` notes).
+/// Maximum total sealed subtrees scanned by `try_select_hrw_sealed_decoys` (`262,144 * 256 = 67M` notes).
 pub const MAX_HRW_SEALED_SUBTREES: u64 = 262_144;
 
 fn compute_lane_root_from_subroots_and_frontier(
@@ -506,35 +505,16 @@ pub fn try_select_hrw_sealed_decoys(
     )
 }
 
-/// Deterministic Rendezvous (Highest Random Weight) sealed `SubtreePage` decoy selection matching
-/// `packages/sdk/src/scanner.ts::selectHrwSealedDecoys` bit-for-bit:
-///
-/// `score = SHA256(decoy_key[32] || "audren/v1/decoy" || scope || epoch_bucket_le8 || lane_id || page_seq_le8)`
-///
-/// Selects the top-`K` highest-scoring candidates not in `already_selected` so `+1` sealed subtree
-/// growth within an epoch bucket preserves `~(K - 1) / K` (typically `K / K`) of decoys instead
-/// of scrambling modulo indices.
-pub fn select_hrw_sealed_decoys(
-    decoy_key: &[u8; 32],
-    scope: &[u8],
-    epoch_bucket: u64,
-    sealed_by_lane: &[(u8, u64)],
-    already_selected: &BTreeSet<(u8, u64)>,
-    target_sealed: usize,
-) -> Vec<(u8, u64)> {
-    try_select_hrw_sealed_decoys(
-        decoy_key,
-        scope,
-        epoch_bucket,
-        sealed_by_lane,
-        already_selected,
-        target_sealed,
-    )
-    .unwrap_or_default()
-}
-
 pub fn decode_pool_state(data: &[u8]) -> Result<PoolState, ClientError> {
     PoolState::decode(data).ok_or(ClientError::InvalidEncoding("invalid PoolState account"))
+}
+
+pub fn decode_pool_guardian(data: &[u8]) -> Result<PoolGuardian, ClientError> {
+    PoolGuardian::decode(data).ok_or(ClientError::InvalidEncoding("invalid PoolGuardian account"))
+}
+
+pub fn decode_vault_guard(data: &[u8]) -> Result<VaultGuard, ClientError> {
+    VaultGuard::decode(data).ok_or(ClientError::InvalidEncoding("invalid VaultGuard account"))
 }
 
 pub fn decode_lane_header(data: &[u8]) -> Result<LaneTreeHeader, ClientError> {
@@ -4663,11 +4643,13 @@ mod tests {
         let sealed_33 = vec![(0u8, 9u64), (1, 8), (2, 8), (3, 8)];
         let empty = BTreeSet::new();
         let d32: BTreeSet<(u8, u64)> =
-            select_hrw_sealed_decoys(&decoy_key, DECOY_SCOPE_SYNC, 0, &sealed_32, &empty, 16)
+            try_select_hrw_sealed_decoys(&decoy_key, DECOY_SCOPE_SYNC, 0, &sealed_32, &empty, 16)
+                .unwrap()
                 .into_iter()
                 .collect();
         let d33: BTreeSet<(u8, u64)> =
-            select_hrw_sealed_decoys(&decoy_key, DECOY_SCOPE_SYNC, 0, &sealed_33, &empty, 16)
+            try_select_hrw_sealed_decoys(&decoy_key, DECOY_SCOPE_SYNC, 0, &sealed_33, &empty, 16)
+                .unwrap()
                 .into_iter()
                 .collect();
         assert_eq!(d32.len(), 16);
@@ -8259,8 +8241,9 @@ mod tests {
     #[test]
     fn audit_remediation_scanner_privacy_and_client_invariants() {
         use crate::{
+            instructions::{AudrenAccountMeta, ExecViaEscrowOptions},
             keys::{AudrenKeys, DecryptedMemo, SelectiveDisclosureProof},
-            router::prepare_escrow_accounts,
+            router::prepare_exec_via_escrow_action,
             store::CompactWalletStore,
         };
 
@@ -8349,11 +8332,27 @@ mod tests {
         };
         assert!(!bad_sd.verify_against_leaf(&cm_be));
 
-        // L-5: prepare_escrow_accounts rejects shard_id >= 16
+        // L-5: prepare_exec_via_escrow_action rejects shard_id >= 16
         let pid = Address::new_from_array(audren_core::AUDREN_PROGRAM_ID);
+        let router = Address::new_from_array([0x11u8; 32]);
         let mint = Address::new_from_array(audren_core::WSOL_MINT);
         let tok = Address::new_from_array(audren_core::CLASSIC_TOKEN_PROGRAM_ID);
-        assert!(prepare_escrow_accounts(&pid, 0, 16, &mint, &mint, &tok, &tok, &[], &[]).is_err());
+        assert!(prepare_exec_via_escrow_action(
+            &pid,
+            0,
+            16,
+            &router,
+            &mint,
+            Some(&mint),
+            &tok,
+            Some(&tok),
+            ExecViaEscrowOptions::default(),
+            &[AudrenAccountMeta::readonly(Address::new_from_array([0x22u8; 32]), false)],
+            None,
+            None,
+            &[],
+        )
+        .is_err());
     }
 
     #[test]

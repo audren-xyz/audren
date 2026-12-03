@@ -6,9 +6,9 @@ import type { Cluster, NativeFeeQuote, SwapFeePlan } from '../types'
 
 /**
  * Estimate exact rent-exemption lamports for a canonical SPL or Token-2022 ATA:
- *   - Classic SPL (`165 B` -> `293` storage bytes): `ataRent` (`2_039_280` lamports at mainnet rent)
+ *   - Classic SPL (`165 B` -> `293` storage bytes): `ataRent` (`1_488_440` lamports at 5,080 lamports/byte mainnet rent)
  *   - Token-2022 base (`165 + 1 + 4 = 170 B` `ImmutableOwner` -> `298` storage bytes):
- *     `ceil(ataRent * 298 / 293)` (`2_074_080` lamports)
+ *     `ceil(ataRent * 298 / 293)` (`1_513_840` lamports)
  *   - Token-2022 with required account extensions (e.g. `TransferFeeAmount` `182 B`,
  *     `TransferHookAccount` `175 B`, `TransferFeeAmount + TransferHookAccount` `187 B`,
  *     `PausableAccount` / `NonTransferableAccount` `+4 B`):
@@ -291,7 +291,7 @@ export function computeSwapFeePlan(params: {
       ? BigInt(omitNf1 ? 1 : 2) *
           (rentSchedule.nullifierRentLamports + rentSchedule.nfPageRentPerNfLamports) +
         BigInt(Math.max(0, Math.min(4, Math.trunc(outputCount ?? 2)))) *
-          rentSchedule.pageRentPerNoteLamports +
+          rentSchedule.noteRentPerLeafLamports +
         20_000n
       : rentSchedule.swapBaselineLamports) + extraAtaLamports
   const totalLamportsIfCreatingAta = baseSwapLamports + feeAtaRentLamports
@@ -544,7 +544,7 @@ export function computeNativeFeeQuote(params: {
   )
   const nullifierRent =
     nullifierCount * (rentSchedule.nullifierRentLamports + rentSchedule.nfPageRentPerNfLamports)
-  const noteRent = clampedOutputs * rentSchedule.pageRentPerNoteLamports
+  const noteRent = clampedOutputs * rentSchedule.noteRentPerLeafLamports
   const effectiveAtaRent = estimateAtaRentLamports(
     rentSchedule.ataRentLamports,
     feeTokenProgram,

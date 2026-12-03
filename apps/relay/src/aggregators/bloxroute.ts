@@ -22,7 +22,7 @@ import type {
 function buildSdkAdapter(env: Env) {
   const cfg: BloxrouteAdapterConfig = {
     apiUrl: env.BLOXROUTE_API_URL?.trim() || undefined,
-    authHeader: env.BLOXROUTE_AUTH_HEADER?.trim() || env.BLOXROUTE_API_KEY?.trim() || undefined,
+    authHeader: env.BLOXROUTE_AUTH_HEADER?.trim() || undefined,
   }
   return createBloxrouteSwapAdapter(cfg)
 }

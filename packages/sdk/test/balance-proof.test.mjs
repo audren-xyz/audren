@@ -8,7 +8,7 @@ import {
   AUDREN_PROGRAM_ID,
   AudrenBalanceProofError,
   AudrenGatewayClient,
-  AudrenRelayError,
+  AudrenGatewayError,
   BALANCE_PROOF_CHALLENGE_HTTP_HEADER,
   BALANCE_PROOF_HTTP_HEADER,
   BALANCE_PROOF_SCHEMA,
@@ -527,9 +527,9 @@ test('Mode 3 end-to-end WASM proveAssetOwnership (>= 1) & 4-note >= 20 SOL bundl
       epochRing: [{ superRoot: storeSuperRoot, slot: 96n }],
     };
 
-    const gwChallenge = deriveGatewayHoldingsChallenge('relay.audren.xyz', WSOL_MINT, 42n);
+    const gwChallenge = deriveGatewayHoldingsChallenge('gateway.audren.xyz', WSOL_MINT, 42n);
     assert.equal(gwChallenge.byteLength, 32);
-    assert.throws(() => deriveGatewayHoldingsChallenge('relay.audren.xyz', WSOL_MINT, -1n));
+    assert.throws(() => deriveGatewayHoldingsChallenge('gateway.audren.xyz', WSOL_MINT, -1n));
     assert.equal(BALANCE_PROOF_CHALLENGE_HTTP_HEADER, 'X-Audren-Holdings-Challenge');
 
     const progressEvents = [];
@@ -539,7 +539,7 @@ test('Mode 3 end-to-end WASM proveAssetOwnership (>= 1) & 4-note >= 20 SOL bundl
       rootHistory: storeRootHistory,
       mint: WSOL_MINT,
       minThreshold: 20_000_000_000n,
-      verifierDomain: 'relay.audren.xyz',
+      verifierDomain: 'gateway.audren.xyz',
       challenge: gwChallenge,
       ttlSec: 900,
       onProgress: (done, total) => progressEvents.push([done, total]),
@@ -549,7 +549,7 @@ test('Mode 3 end-to-end WASM proveAssetOwnership (>= 1) & 4-note >= 20 SOL bundl
     const verifiedOneCall = verifyThresholdBalanceProofCrypto(oneCall.header, {
       mint: WSOL_MINT,
       minThreshold: 20_000_000_000n,
-      verifierDomain: 'relay.audren.xyz',
+      verifierDomain: 'gateway.audren.xyz',
       challenge: gwChallenge,
       requireExpiry: true,
     });
@@ -557,7 +557,7 @@ test('Mode 3 end-to-end WASM proveAssetOwnership (>= 1) & 4-note >= 20 SOL bundl
 
     // AudrenGatewayClient automatically attaches X-Audren-Holdings-Proof on getFeeQuote & submit
     let seenHeader = null;
-    const gwClient = new AudrenGatewayClient('https://relay.example.invalid', {
+    const gwClient = new AudrenGatewayClient('https://gateway.example.invalid', {
       holdingsProof: oneCall.proof,
       fetch: async (_url, init) => {
         seenHeader = new Headers(init?.headers).get(BALANCE_PROOF_HTTP_HEADER);
@@ -575,7 +575,7 @@ test('Mode 3 end-to-end WASM proveAssetOwnership (>= 1) & 4-note >= 20 SOL bundl
       () =>
         verifyHoldings(
           oneCall.header,
-          { mint: WSOL_MINT, minThreshold: 20_000_000_000n, verifierDomain: 'relay.audren.xyz', challenge: gwChallenge, nowUnix: null },
+          { mint: WSOL_MINT, minThreshold: 20_000_000_000n, verifierDomain: 'gateway.audren.xyz', challenge: gwChallenge, nowUnix: null },
           {
             rpcUrl: 'https://rpc.example.invalid',
             fetchImpl: async () =>
@@ -588,7 +588,7 @@ test('Mode 3 end-to-end WASM proveAssetOwnership (>= 1) & 4-note >= 20 SOL bundl
       () =>
         verifyHoldings(
           oneCall.header,
-          { mint: WSOL_MINT, minThreshold: 20_000_000_000n, verifierDomain: 'relay.audren.xyz', challenge: gwChallenge, nowUnix: null },
+          { mint: WSOL_MINT, minThreshold: 20_000_000_000n, verifierDomain: 'gateway.audren.xyz', challenge: gwChallenge, nowUnix: null },
           {
             rpcUrl: 'https://rpc.example.invalid',
             fetchImpl: async () =>
@@ -616,7 +616,7 @@ test('Mode 3 end-to-end WASM proveAssetOwnership (>= 1) & 4-note >= 20 SOL bundl
       () =>
         verifyHoldings(
           oneCall.header,
-          { mint: WSOL_MINT, minThreshold: 20_000_000_000n, verifierDomain: 'relay.audren.xyz', challenge: gwChallenge, nowUnix: null },
+          { mint: WSOL_MINT, minThreshold: 20_000_000_000n, verifierDomain: 'gateway.audren.xyz', challenge: gwChallenge, nowUnix: null },
           {
             fetchMultipleAccountsWithOwner: async () => [
               { owner: AUDREN_PROGRAM_ID, data: new Uint8Array(0) },
@@ -640,7 +640,7 @@ test('Mode 3 end-to-end WASM proveAssetOwnership (>= 1) & 4-note >= 20 SOL bundl
     const wrappedVerified = verifyThresholdBalanceProofCrypto(wrappedPrefixed, {
       mint: ` ${WSOL_MINT} `,
       minThreshold: '20000000000',
-      verifierDomain: 'relay.audren.xyz',
+      verifierDomain: 'gateway.audren.xyz',
       challenge: gwChallenge,
       nowUnix: null,
     });
@@ -652,14 +652,14 @@ test('Mode 3 end-to-end WASM proveAssetOwnership (>= 1) & 4-note >= 20 SOL bundl
         verifyThresholdBalanceProofCrypto(oneCall.header, {
           mint: WSOL_MINT,
           minThreshold: 20_000_000_000n,
-          verifierDomain: 'https://relay.audren.xyz/',
+          verifierDomain: 'https://gateway.audren.xyz/',
           challenge: gwChallenge,
           nowUnix: null,
         }),
       (err) =>
         err instanceof AudrenBalanceProofError &&
         err.code === 'INVALID_PROOF' &&
-        err.message.includes('relay.audren.xyz') &&
+        err.message.includes('gateway.audren.xyz') &&
         err.message.includes('without https://'),
     );
 
@@ -672,7 +672,7 @@ test('Mode 3 end-to-end WASM proveAssetOwnership (>= 1) & 4-note >= 20 SOL bundl
           {
             mint: WSOL_MINT,
             minThreshold: 20_000_000_000n,
-            verifierDomain: 'relay.audren.xyz',
+            verifierDomain: 'gateway.audren.xyz',
             challenge: gwChallenge,
             nowUnix: null,
           },
@@ -684,9 +684,9 @@ test('Mode 3 end-to-end WASM proveAssetOwnership (>= 1) & 4-note >= 20 SOL bundl
         err.message.includes('createSolanaRpcBatchFetcher'),
     );
 
-    // Ergonomics v1.5.6: AudrenGatewayClient strips header prefix + newlines & wraps network failures in AudrenRelayError
+    // Ergonomics v1.5.6: AudrenGatewayClient strips header prefix + newlines & wraps network failures in AudrenGatewayError
     let capturedHeader = null;
-    const gwNorm = new AudrenGatewayClient('https://relay.example', {
+    const gwNorm = new AudrenGatewayClient('https://gateway.example', {
       holdingsProof: wrappedPrefixed,
       fetch: async (_url, init) => {
         capturedHeader = new Headers(init?.headers).get(BALANCE_PROOF_HTTP_HEADER);
@@ -696,7 +696,7 @@ test('Mode 3 end-to-end WASM proveAssetOwnership (>= 1) & 4-note >= 20 SOL bundl
     await assert.rejects(
       () => gwNorm.getFeeQuote({ op: 'transfer' }),
       (err) =>
-        err instanceof AudrenRelayError &&
+        err instanceof AudrenGatewayError &&
         err.code === 'NETWORK_ERROR' &&
         err.message.includes('CORS_EXTRA_ALLOW_HEADERS'),
     );
@@ -707,7 +707,7 @@ test('Mode 3 end-to-end WASM proveAssetOwnership (>= 1) & 4-note >= 20 SOL bundl
     const outerQuotedVerified = verifyThresholdBalanceProofCrypto(outerQuotedHeader, {
       mint: WSOL_MINT,
       minThreshold: 20_000_000_000n,
-      verifierDomain: 'relay.audren.xyz',
+      verifierDomain: 'gateway.audren.xyz',
       challenge: gwChallenge,
       nowUnix: null,
     });
@@ -719,7 +719,7 @@ test('Mode 3 end-to-end WASM proveAssetOwnership (>= 1) & 4-note >= 20 SOL bundl
           store,
           mint: WSOL_MINT,
           minThreshold: 1n,
-          verifierDomain: 'relay.audren.xyz',
+          verifierDomain: 'gateway.audren.xyz',
           challenge: gwChallenge,
           maxSubProofs: Number.NaN,
         }),

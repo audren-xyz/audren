@@ -45,7 +45,7 @@ use audren_client::{
     instructions::{
         build_auto_open_page_ixs, build_deposit, build_exec_via_escrow, build_init_lane,
         build_init_pool, build_init_root_history, build_open_page, build_set_paused,
-        build_transact, build_trip_soundness_canary, build_update_pool, build_update_pool_params,
+        build_transact, build_trip_soundness_canary, build_update_pool,
         compute_exec_ctx_hash, compute_page_rollovers, compute_soundness_canary_public_input,
         compute_transact_ctx_hash, deterministic_note_rent_fee, plan_auto_open_pages,
         recommended_cu_limit_deposit, recommended_cu_limit_exec_via_escrow,
@@ -3017,12 +3017,14 @@ fn test_regression_d_update_pool_governance_and_renounce_while_paused_blocked() 
             &mut svm,
             &auth1,
             &[],
-            &[to_svm_ix(&build_update_pool_params(
+            &[to_svm_ix(&build_update_pool(
                 program_id,
                 auth1.pubkey(),
                 POOL_ID,
-                1_111_111,
-                222_222,
+                UpdatePoolAction::UpdateParams {
+                    note_rent_fee: 1_111_111,
+                    nf_rent_fee: 222_222,
+                },
             ))],
             100_000,
         ),

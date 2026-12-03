@@ -83,7 +83,7 @@ use audren_client::{
         derive_extra_account_meta_list_pda as rust_derive_extra_account_meta_list_pda,
         inspect_token2022_unsafe_self_pay as rust_inspect_token2022_unsafe_self_pay,
         parse_token2022_transfer_hook as rust_parse_token2022_transfer_hook,
-        DEFAULT_DEVNET_RELAY_URL, DEFAULT_RELAY_URL, JUPITER_CPI_EXCLUDED_DEXES,
+        DEFAULT_DEVNET_GATEWAY_URL, DEFAULT_GATEWAY_URL, JUPITER_CPI_EXCLUDED_DEXES,
     },
     scanner::{
         decode_global_root_history_boxed, decode_lane_header, decode_pool_state,
@@ -581,12 +581,12 @@ pub fn canonical_program_id() -> String {
 
 #[uniffi::export]
 pub fn default_relay_url() -> String {
-    DEFAULT_RELAY_URL.to_string()
+    DEFAULT_GATEWAY_URL.to_string()
 }
 
 #[uniffi::export]
 pub fn default_devnet_relay_url() -> String {
-    DEFAULT_DEVNET_RELAY_URL.to_string()
+    DEFAULT_DEVNET_GATEWAY_URL.to_string()
 }
 
 #[uniffi::export]

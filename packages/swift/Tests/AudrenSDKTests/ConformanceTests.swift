@@ -1206,7 +1206,7 @@ final class ConformanceTests: XCTestCase {
 
         // Native 1-call Mode 3 proving from CompactWalletStore + stateless Gateway challenge
         let gwChal = try deriveGatewayHoldingsChallengeFfi(
-            verifierDomain: "relay.audren.xyz",
+            verifierDomain: "gateway.audren.xyz",
             mintB58: wsolMintB58,
             bucketIndex: 42
         )
@@ -1228,7 +1228,7 @@ final class ConformanceTests: XCTestCase {
             rootHistoryAccountData: rhRawData,
             mint: wsolMintB58,
             minThreshold: nativeThreshold,
-            verifierDomain: "relay.audren.xyz",
+            verifierDomain: "gateway.audren.xyz",
             challenge: gwChal,
             expiresAtUnix: 2_000_000_000
         )
@@ -1241,7 +1241,7 @@ final class ConformanceTests: XCTestCase {
             programId: pid,
             mint: wsolMintB58,
             minThreshold: nativeThreshold,
-            verifierDomain: "relay.audren.xyz",
+            verifierDomain: "gateway.audren.xyz",
             challenge: gwChal,
             nowUnix: 1_900_000_000,
             requireExpiry: true
@@ -1263,7 +1263,7 @@ final class ConformanceTests: XCTestCase {
             rootHistoryAccountData: rhRawData,
             mint: wsolMintB58,
             minThreshold: nativeThreshold,
-            verifierDomain: "relay.audren.xyz",
+            verifierDomain: "gateway.audren.xyz",
             challenge: gwChal,
             expiresAtUnix: 1
         ))
@@ -1274,7 +1274,7 @@ final class ConformanceTests: XCTestCase {
                     programId: pid,
                     mint: wsolMintB58,
                     minThreshold: nativeThreshold,
-                    verifierDomain: "relay.audren.xyz",
+                    verifierDomain: "gateway.audren.xyz",
                     challenge: gwChal
                 )
             )

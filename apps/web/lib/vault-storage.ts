@@ -173,9 +173,7 @@ async function idbDelete(key: string): Promise<void> {
 
 const COMPACT_STORE_KDF_V2 = 'nk-v2' as const
 
-export type VaultStorageKeys = Pick<AudrenKeys, 'spendPkBytes' | 'nkBytes'>
-export type VaultStorageWriteKeys = VaultStorageKeys
-export type VaultStorageReadKeys = VaultStorageKeys
+type VaultStorageKeys = Pick<AudrenKeys, 'spendPkBytes' | 'nkBytes'>
 
 function assertKeyBytes32(bytes: unknown, label: string): asserts bytes is Uint8Array {
   if (!(bytes instanceof Uint8Array) || bytes.byteLength !== 32) {
@@ -219,7 +217,7 @@ async function deriveStoreAesKeyV2(
 }
 
 export async function encryptCompactStoreEnvelope(
-  keys: VaultStorageWriteKeys,
+  keys: VaultStorageKeys,
   cluster: string,
   poolId: number,
   storeJson: string,
@@ -257,7 +255,7 @@ export async function encryptCompactStoreEnvelope(
 }
 
 export async function decryptCompactStoreEnvelope(
-  keys: VaultStorageReadKeys,
+  keys: VaultStorageKeys,
   cluster: string,
   poolId: number,
   raw: string,
@@ -315,7 +313,7 @@ export async function decryptCompactStoreEnvelope(
 }
 
 export async function loadEncryptedCompactStore(
-  keys: VaultStorageReadKeys,
+  keys: VaultStorageKeys,
   cluster: string,
   poolId = 0,
   walletScope = 'local',
@@ -377,7 +375,7 @@ async function mintMetaKey(
 }
 
 export async function encryptMintMetaEnvelope(
-  keys: VaultStorageWriteKeys,
+  keys: VaultStorageKeys,
   cluster: string,
   poolId: number,
   meta: Record<string, PersistedMintMeta>,
@@ -416,7 +414,7 @@ export async function encryptMintMetaEnvelope(
 }
 
 export async function decryptMintMetaEnvelope(
-  keys: VaultStorageReadKeys,
+  keys: VaultStorageKeys,
   cluster: string,
   poolId: number,
   raw: string,
@@ -471,7 +469,7 @@ export async function decryptMintMetaEnvelope(
 }
 
 export async function loadEncryptedMintMeta(
-  keys: VaultStorageReadKeys,
+  keys: VaultStorageKeys,
   cluster: string,
   poolId: number,
   walletScope = 'local',
@@ -489,7 +487,7 @@ export async function loadEncryptedMintMeta(
 }
 
 export async function saveEncryptedMintMeta(
-  keys: VaultStorageWriteKeys,
+  keys: VaultStorageKeys,
   cluster: string,
   poolId: number,
   meta: Record<string, PersistedMintMeta>,
@@ -506,7 +504,7 @@ export async function saveEncryptedMintMeta(
 }
 
 export async function saveEncryptedCompactStore(
-  keys: VaultStorageWriteKeys,
+  keys: VaultStorageKeys,
   cluster: string,
   poolId: number,
   store: CompactWalletStore,
@@ -605,8 +603,6 @@ export async function exportEncryptedVaultBackup(params: {
     const directSlot = params.cluster === clusterKey ? params.birthdaySlot : undefined
     if (mapSlot !== undefined && mapSlot > 0n) return mapSlot
     if (directSlot !== undefined && directSlot > 0n) return directSlot
-    if (mapSlot !== undefined && mapSlot >= 0n) return mapSlot
-    if (directSlot !== undefined && directSlot >= 0n) return directSlot
     return 0n
   }
   const devnetSlot = pickSlot('devnet')

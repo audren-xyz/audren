@@ -27,7 +27,7 @@ Activate an incident playbook **only** on primary-source verification (published
 
 ### 2.1 Cloudflare Edge TLS Hardening Across All 4 Custom-Domain Hostnames
 
-Scope: `audren.xyz`, `www.audren.xyz`, `gateway.audren.xyz`, `devnet-gateway.audren.xyz` (all configured as Workers Custom Domains; legacy `relay.audren.xyz` has been retired in favor of `gateway.audren.xyz`).
+Scope: `audren.xyz`, `www.audren.xyz`, `gateway.audren.xyz`, `devnet-gateway.audren.xyz` (all configured as Workers Custom Domains).
 
 - **Baseline (All levels — `T0`, `T1`, `T3` — `$0` immediate hardening):**
   1. In Cloudflare Dashboard (`SSL/TLS -> Edge Certificates`), set **Minimum TLS Version = `1.3`** (closes TLS 1.2 `kRSA` non-PFS key exchange) and confirm hybrid post-quantum key exchange **`X25519MLKEM768`** (RFC 10024) is active across all 4 hostnames.
@@ -51,14 +51,14 @@ Scope: `audren.xyz`, `www.audren.xyz`, `gateway.audren.xyz`, `devnet-gateway.aud
   - Operators or users can run the static Next.js export + Cloudflare Worker locally with zero trust in any remote edge host:
     ```bash
     pnpm --dir apps/web install --frozen-lockfile
-    NEXT_PUBLIC_AUDREN_RELAY_URL="https://gateway.audren.xyz" \
-      NEXT_PUBLIC_AUDREN_DEVNET_RELAY_URL="https://devnet-gateway.audren.xyz" \
+    NEXT_PUBLIC_AUDREN_GATEWAY_URL="https://gateway.audren.xyz" \
+      NEXT_PUBLIC_AUDREN_DEVNET_GATEWAY_URL="https://devnet-gateway.audren.xyz" \
       pnpm --dir apps/web build
     cp apps/web/.dev.vars.example apps/web/.dev.vars
     # Populate MAINNET_RPC_URL (and optional aggregator keys) in gitignored apps/web/.dev.vars
     pnpm --dir apps/web exec wrangler dev --local-protocol https
     ```
-  - When standing up an official mirror origin, rebuild with `NEXT_PUBLIC_AUDREN_RELAY_URL` / `NEXT_PUBLIC_AUDREN_DEVNET_RELAY_URL`, upload Worker secrets, and add the mirror origin to `CORS_ORIGINS` on the target gateway.
+  - When standing up an official mirror origin, rebuild with `NEXT_PUBLIC_AUDREN_GATEWAY_URL` / `NEXT_PUBLIC_AUDREN_DEVNET_GATEWAY_URL`, upload Worker secrets, and add the mirror origin to `CORS_ORIGINS` on the target gateway.
   - **Anti-phishing rule:** Never instruct users to sign wallet-derivation messages (`Sign-In` / `signMessage`) on ad-hoc unverified third-party mirrors; direct users to either the verified primary origin (`https://audren.xyz`), local `wrangler dev --local-protocol https`, or the CLI/SDK directly.
 
 ### 2.2 Verification Gate (Requires OpenSSL 3; macOS `/usr/bin/openssl` is LibreSSL)
@@ -105,7 +105,7 @@ As of `v1.6.0`, `PoolState.paused` is a 3-state enum (`PAUSE_OPEN = 0`, `PAUSE_S
 With `v1.6.0`, halting ALL vault outflows (including full exits) during a **BN254 soundness break** no longer requires waiting 2 minutes for an emergency ELF upload:
 
 1. **`T+0` (milliseconds, 1 transaction): Engage `PAUSE_HARD_FREEZE = 2` immediately:**
-   - **Operator / Guardian path:** Submit `SetPaused(pool_id = 0, paused = PAUSE_HARD_FREEZE)` signed by either `cfg.authority` (`3WzAUVNX5tm9gJWS2Y2Vg3wMnAtTm23fFX2jHaYy67bV`) OR the delegated `PoolGuardian` (no upgrade key needed!).
+   - **Operator / Guardian path:** Submit `SetPaused(pool_id = 0, paused = PAUSE_HARD_FREEZE)` signed by either `cfg.authority` (`3WzAUVNX5tm9gJWS2Y2Vg3wMnAtTm23fFX2jHaYy67bV`) OR the delegated pause-only `PoolGuardian` signer (`LGTbuMZfJGmLxQ1bTKRhNQ2QzwqcKZgAqKEyhGAgtA2`, PDA `9i5Fpw4vd7YSdxfyEtnaLwPiHqrRfozkBXNo5m8cYLwV` — no upgrade key needed!).
    - **Permissionless Soundness Canary path (`Tag 9`):** ANY third party who can forge a BN254 Groth16 proof can submit `TripSoundnessCanary(pool_id = 0, vk_id = 0, forged_sentinel_proof)` without any privilege, atomically setting `PoolState.paused = PAUSE_HARD_FREEZE = 2`.
    - **Before hard-freeze lands:** Per-mint `VaultGuard` token-bucket rate caps (`OutflowCapExceeded = 6033`, enforced on every `Transact(PUBLIC)` and `ExecViaEscrow`) bound the maximum single-window drain across all outflows.
    - Disable off-chain Mode 3 `ThresholdBalanceProof` (`X-Audren-Holdings-Proof`, `audren-balance-proof/v1`) acceptance on any VIP/rate-limit-exempt Gateways, since forged BN254 Groth16 proofs bypass Mode 3 soundness.

@@ -1,6 +1,6 @@
 import type { JoinSplitProofResult } from '@audren-xyz/sdk/prover'
 
-export interface ProverWorkerReply {
+interface ProverWorkerReply {
   id: number
   ok: boolean
   result?: JoinSplitProofResult
@@ -16,7 +16,7 @@ interface PendingJob {
   cleanupAbort?: () => void
 }
 
-export const PROVER_WORKER_URL = '/wasm/prover-worker.js?v=6b27da46'
+const PROVER_WORKER_URL = '/wasm/prover-worker.js?v=6b27da46'
 export const PROVER_WARM_TIMEOUT_MS = 30_000
 export const PROVER_PROVE_TIMEOUT_MS = 45_000
 

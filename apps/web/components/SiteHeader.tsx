@@ -28,7 +28,7 @@ export function SiteHeader({ current = 'home' }: { current?: NavSection }) {
           <Link href="/gateways" aria-current={current === 'gateways' ? 'page' : undefined}>Gateways</Link>
           <Link href="/developers" aria-current={current === 'developers' ? 'page' : undefined}>Developers</Link>
           <Link href="/faq" aria-current={current === 'faq' ? 'page' : undefined}>FAQ</Link>
-          <Link href="/demo?mode=verify">Verify proof</Link>
+          <Link href="/demo/?mode=verify">Verify proof</Link>
         </nav>
 
         <div className="header-actions">
@@ -57,7 +57,7 @@ export function SiteHeader({ current = 'home' }: { current?: NavSection }) {
           <Link href="/gateways" aria-current={current === 'gateways' ? 'page' : undefined}>Gateways</Link>
           <Link href="/developers" aria-current={current === 'developers' ? 'page' : undefined}>Developers</Link>
           <Link href="/faq" aria-current={current === 'faq' ? 'page' : undefined}>FAQ</Link>
-          <Link href="/demo?mode=verify">Verify proof</Link>
+          <Link href="/demo/?mode=verify">Verify proof</Link>
         </div>
       </nav>
     </header>

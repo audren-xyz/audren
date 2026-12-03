@@ -162,7 +162,7 @@ const DEVNET_POOL0_ALT_ENTRIES = [
 
 export const AUDREN = {
   version: '1.6.0',
-  sdkVersion: '1.6.4',
+  sdkVersion: '1.6.5',
   protocolVersion: 1,
   releaseTag: 'v1.6.0',
   // The release actually running on Mainnet (the build verifiedCommit / executableHash / elfSha256 describe).
@@ -171,21 +171,17 @@ export const AUDREN = {
   deployedReleaseUrl: 'https://github.com/audren-xyz/audren/releases/tag/v1.6.0',
   // Holds both the program upgrade authority and the Pool #0 authority (a single key, not a multisig).
   operatorAuthority: '3WzAUVNX5tm9gJWS2Y2Vg3wMnAtTm23fFX2jHaYy67bV',
+  // Dedicated pause-only PoolGuardian signer (distinct from operatorAuthority; escalation 0 -> 1 -> 2 only).
+  guardianPubkey: 'LGTbuMZfJGmLxQ1bTKRhNQ2QzwqcKZgAqKEyhGAgtA2',
   verifiedCommit: 'ae01c9b67cff9e58e99866b6652665e070bd4318',
-  vkProvenance:
-    'Hermez Perpetual Powers of Tau (54 contributions + beacon) + Audren BGM17 Phase-2 Ceremony (2 contributions · drand #34194203 · Solana slot 472705896 · pre-audit)',
   circuitConstraints: 17_861,
-  circuitFftDomain: 32_768,
   proofBytes: 192,
-  merkleArity: 4,
-  merkleDepth: 20,
-  maxLanes: 16,
-  defaultActiveLanes: 4,
   programId: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3',
   programData: 'Gj4hW4KuMTNR9YTPmixRPsNcMNwRvYTXdksxLgoGRiVM',
   pool0Pda: '5Bvt5f5QMfsVb9TyX8bzkRMvAX6JSWwRtnymGveF9U3G',
   rootsPda: '249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7',
   vaultAuthPda: '3aMtBvVMatfBvoBWQaTxCPwQ2SWyW5ejceVgLFTtk2WF',
+  guardianPda: '9i5Fpw4vd7YSdxfyEtnaLwPiHqrRfozkBXNo5m8cYLwV',
   idlPda: '5QoLwK1C3NpUXjsHEV14RsQE65MaaiT9WxGvoTyxBPsn',
   securityPda: 'GU7K3e7p8zUHoKQuQ1fidi9atxQc3UN1e3Q1Xomzs2Lj',
   otterVerifyPda: 'FUQpuou8R4iDA5iMVTZiCB6X8uMdWdhSXxgo85Viv4Qt',
@@ -193,7 +189,6 @@ export const AUDREN = {
   sourceElfBytes: 194_496,
   elfSha256: '82a6b1250c7087b1abe64dfd44c9426e00908e642ed5473d5b3ae0502d1aed96',
   executableHash: '6dd997851e9b9b7331405c8f82816458eb00f1d9f3358038c1d56b32527f8d99',
-  pkCompressedBytes: 3_927_280,
   pkCompressedSha256: '2b22603e466c79b6710e01898dc8b458b09a3ee905b25db996f0c59e76187ee4',
   securityEmail: 'security@audren.xyz',
   githubOrg: 'https://github.com/audren-xyz',
@@ -205,16 +200,74 @@ export const AUDREN = {
   githubExamples: 'https://github.com/audren-xyz/examples',
   cryptoResponseUrl: 'https://github.com/audren-xyz/audren/blob/main/docs/CRYPTOGRAPHIC_RESPONSE.md',
   osecVerifyStatusUrl: 'https://verify.osec.io/status/AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3',
-  relayUrl: 'https://gateway.audren.xyz',
   gatewayUrl: 'https://gateway.audren.xyz',
-  devnetRelayUrl: 'https://devnet-gateway.audren.xyz',
+  devnetGatewayUrl: 'https://devnet-gateway.audren.xyz',
   mainnetRelayer: 'H2JcTKgrP5Hqj7v2hTuz5u6Tt1VB8yrznotT62hhp3vY',
-  devnetRelayer: 'G3tGgntjaDAcamZX2Jcgn616PrjArKYdGXv5C13MzMP',
   mainnet: {
     slot: '477,052,804',
     deployTx: '5nCtmLdkHihr2WM3ERmb77mFuRXRo7Cdo9F9Lukj8QsBrved4GdRVj6miaMgMnqutGwc9aJcPNdGEtkXpAZc3oBD',
     initPoolTx: '5PXHvSPRzMhXYHzidnoafHe6VVR5GN3ATXBT5Vxw7fovfnzvYnqEPiW1qgRRYXZkwr9L2QT7t1o1qDGKUhv4BJKt',
     initRootHistoryTx: '3JLHJn1Bb6CraQeSRKx7x92d2vZAC7qf23Mb39o7k4WLUXDNxu9LB9sgjy6G6UGGxQy1o3n5yYt7yh4XMadXemGE',
+    initGuardsSlot: '477,127,016',
+    initGuardsTx: '2iQCMsiYamEmZwia2ufKuJm6FGU1p5Nw4U1LdmnMEhfucSB56ASZ1ZFffYYKS9o51rY6jozrZjqnKvn5bXM8CTvp',
+    vaultGuards: [
+      {
+        symbol: 'SOL (WSOL)',
+        mint: WSOL_MINT,
+        pda: 'FDzK34ua5WzDsaRzQ94xje16eJ456KcAZU1MTew79c7p',
+        windowCap: '500 SOL',
+        singleTxCap: '100 SOL',
+        windowSlots: 216_000,
+      },
+      {
+        symbol: 'USDC',
+        mint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+        pda: 'Awx5fvqFvDKPhRV4pknamsWURAL3sHJf29F1SnLEotp3',
+        windowCap: '100,000 USDC',
+        singleTxCap: '25,000 USDC',
+        windowSlots: 216_000,
+      },
+      {
+        symbol: 'USDT',
+        mint: 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB',
+        pda: 'DkRZoJZYjMp2qGnrfryG2SEqbTFBprhnPhEJ5RdRm5NM',
+        windowCap: '100,000 USDT',
+        singleTxCap: '25,000 USDT',
+        windowSlots: 216_000,
+      },
+      {
+        symbol: 'PYUSD',
+        mint: '2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo',
+        pda: '8Q93QDK7QM7aEFitvT9EAFeAAEGJDUzgU8cCLH1oA6Md',
+        windowCap: '100,000 PYUSD',
+        singleTxCap: '25,000 PYUSD',
+        windowSlots: 216_000,
+      },
+      {
+        symbol: 'EURC',
+        mint: 'HzwqbKZw8HxMN6bF2yFZNrht3c2iXXzpKcFu7uBEDKtr',
+        pda: 'Gzu2qafUg4YetNhBmSCzHLwh36fkL2J4xBCYquB5uL71',
+        windowCap: '100,000 EURC',
+        singleTxCap: '25,000 EURC',
+        windowSlots: 216_000,
+      },
+      {
+        symbol: 'JitoSOL',
+        mint: 'J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn',
+        pda: 'AYuMYGggDzXSVJZEXZabkVGPJSPjWD4kZcPTDGxEvTAr',
+        windowCap: '500 JitoSOL',
+        singleTxCap: '100 JitoSOL',
+        windowSlots: 216_000,
+      },
+      {
+        symbol: 'JLP',
+        mint: '27G8MtK7VtTcCHkpASjSDdkWWYfoqT6ggEuKidVJidD4',
+        pda: 'EyHEkpntacXLEA33U9JiJXLo8FULSdwDkD85TmB3ZkVt',
+        windowCap: '25,000 JLP',
+        singleTxCap: '5,000 JLP',
+        windowSlots: 216_000,
+      },
+    ],
     depositTx: '2sxVUPJL4V5EUeXg66jV7Spg4ASMwLE5TCS3Mzyzt37sHuiTFn41B1EwfMevMy9EFVNhgWeeMbdDjYzPTuvnSWPY',
     transferTx: '2tYSzyMcSTJpgYXGiWe1uZJLxjZagQobSsVjcnzm4cy86Mty359VHUKJdHaqG6d5FTqRSYS7qZCECfistrzKtXV3',
     swapTx: '2NDZwvx1uNxhCSYJSZQiodXSWEcaVY6NxPkBDZreDdrcdPtxSXks9PRfSPsKXZFPPHnPNxTMHMrdkkpng2cHj9y6',
@@ -239,6 +292,26 @@ export const AUDREN = {
     slot: '529,076,776',
     deployTx: '2vwyActWqAoZYHn7mEoy9FabyRMEbD8Qx9SXVWPXDx71xSbA9RLmY3XVTLTArg5ejnFxhCS9QiHskgRMepzTZS19',
     initRootHistoryTx: '4omckSRcLCfjoW3WXr9sfDwvdcxsVAPtzpXgPQJDfqdnn1bnCMTNeJfwNJmeUfzfeCVn6CwSngidwczPa686Dwzz',
+    initGuardsSlot: '529,163,450',
+    initGuardsTx: '5mMH5aZWSwLyNbTK7VF3kigpzUWeBh1WQeMo2Ygxzyk6ns2NqVQrkSYZTDCunMGHHeAHS8z11FBCU6pQgN8Qasdd',
+    vaultGuards: [
+      {
+        symbol: 'SOL (WSOL)',
+        mint: WSOL_MINT,
+        pda: 'FDzK34ua5WzDsaRzQ94xje16eJ456KcAZU1MTew79c7p',
+        windowCap: '500 SOL',
+        singleTxCap: '100 SOL',
+        windowSlots: 216_000,
+      },
+      {
+        symbol: 'USDC (Devnet)',
+        mint: '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU',
+        pda: 'HsYoAY7k2z6mvrWumwsaYLtssaa7FajhRBBdk3NZ9E3s',
+        windowCap: '100,000 USDC',
+        singleTxCap: '25,000 USDC',
+        windowSlots: 216_000,
+      },
+    ],
     transferTx: '3dmivfUjaPfaL8UncUtBTcnQxkT7uFXpJrGrvDEggemvvxUKHPaHFB5Qv6bVFQxHtojZHeKSGnkkqkJQBoUZVsB3',
     withdrawTx: '3FuhiTsrSiLzcZPBVdYKwFd43CbntAtTkBNL6dEYXA8mvJLdEfTYDHKrhqq9Rp3xFmmoVLEE1mkZg5DfGrEEyoPX',
     pool0Alt: {
@@ -253,7 +326,7 @@ export function getPool0LookupTable(cluster: 'mainnet' | 'devnet'): Record<strin
   return { [alt.address]: [...alt.entries] }
 }
 
-export interface StaticTokenMeta {
+interface StaticTokenMeta {
   symbol: string
   name: string
   decimals: number

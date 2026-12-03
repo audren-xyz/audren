@@ -8,7 +8,7 @@
  * 3. Wallet recent blockhash refresh passes (P1-5 regression).
  * 4. Malicious instruction data edit, account swap, or rogue transfer instruction HARD-ABORTS.
  * 5. Plain-object `{ code: 4001 }` rejection & Ledger `signMessage` errors normalize cleanly (no `[object Object]`).
- * 6. All 4 real Groth16 `MODE3_OFFLINE_SAMPLES` verify cryptographically, reject 1-bit tamper, and reject expired.
+ * 6. All 5 real Groth16 `MODE3_OFFLINE_SAMPLES` verify cryptographically, reject 1-bit tamper, and reject expired.
  */
 
 import assert from 'node:assert/strict'

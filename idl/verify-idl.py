@@ -787,27 +787,28 @@ def main() -> None:
     # 18. Cross-SDK DEFAULT_GATEWAY_URL / DEFAULT_DEVNET_GATEWAY_URL, UniFFI -> Swift/Kotlin binding parity & zero dead doc APIs
     rust_gw_m = re.search(r'pub const DEFAULT_GATEWAY_URL:\s*&str\s*=\s*"([^"]+)"', rust_router)
     assert rust_gw_m, "Missing DEFAULT_GATEWAY_URL in crates/client/src/router.rs"
-    assert re.search(r'pub const DEFAULT_RELAY_URL:\s*&str\s*=\s*DEFAULT_GATEWAY_URL\s*;', rust_router), (
-        "DEFAULT_RELAY_URL in crates/client/src/router.rs must alias DEFAULT_GATEWAY_URL"
-    )
     rust_dev_gw_m = re.search(r'pub const DEFAULT_DEVNET_GATEWAY_URL:\s*&str\s*=\s*"([^"]+)"', rust_router)
     assert rust_dev_gw_m, "Missing DEFAULT_DEVNET_GATEWAY_URL in crates/client/src/router.rs"
-    assert re.search(r'pub const DEFAULT_DEVNET_RELAY_URL:\s*&str\s*=\s*DEFAULT_DEVNET_GATEWAY_URL\s*;', rust_router), (
-        "DEFAULT_DEVNET_RELAY_URL in crates/client/src/router.rs must alias DEFAULT_DEVNET_GATEWAY_URL"
-    )
     ts_relayer = (ROOT / "packages" / "sdk" / "src" / "relayer.ts").read_text(encoding="utf-8")
     ts_gw_m = re.search(r"export const AUDREN_DEFAULT_GATEWAY_URL = '([^']+)'", ts_relayer)
     assert ts_gw_m, "Missing AUDREN_DEFAULT_GATEWAY_URL in packages/sdk/src/relayer.ts"
-    assert "export const AUDREN_DEFAULT_RELAY_URL = AUDREN_DEFAULT_GATEWAY_URL;" in ts_relayer, (
-        "AUDREN_DEFAULT_RELAY_URL in packages/sdk/src/relayer.ts must alias AUDREN_DEFAULT_GATEWAY_URL"
-    )
     ts_dev_gw_m = re.search(r"export const AUDREN_DEFAULT_DEVNET_GATEWAY_URL = '([^']+)'", ts_relayer)
     assert ts_dev_gw_m, "Missing AUDREN_DEFAULT_DEVNET_GATEWAY_URL in packages/sdk/src/relayer.ts"
-    assert "export const DEFAULT_DEVNET_RELAY_URL = AUDREN_DEFAULT_DEVNET_GATEWAY_URL;" in ts_relayer, (
-        "DEFAULT_DEVNET_RELAY_URL in packages/sdk/src/relayer.ts must alias AUDREN_DEFAULT_DEVNET_GATEWAY_URL"
+    assert "export const AUDREN_DEFAULT_GATEWAY_TIMEOUT_MS =" in ts_relayer, (
+        "Missing AUDREN_DEFAULT_GATEWAY_TIMEOUT_MS in packages/sdk/src/relayer.ts"
     )
-    assert "export const AUDREN_DEFAULT_DEVNET_RELAY_URL = AUDREN_DEFAULT_DEVNET_GATEWAY_URL;" in ts_relayer, (
-        "AUDREN_DEFAULT_DEVNET_RELAY_URL in packages/sdk/src/relayer.ts must alias AUDREN_DEFAULT_DEVNET_GATEWAY_URL"
+    assert "export class AudrenGatewayClient" in ts_relayer, (
+        "Missing primary export class AudrenGatewayClient in packages/sdk/src/relayer.ts"
+    )
+    assert "export class AudrenGatewayError" in ts_relayer, (
+        "Missing primary export class AudrenGatewayError in packages/sdk/src/relayer.ts"
+    )
+    ts_layout = (ROOT / "packages" / "sdk" / "src" / "layout.ts").read_text(encoding="utf-8")
+    assert "export function tryDecodePoolGuardian(" in ts_layout, (
+        "Missing tryDecodePoolGuardian in packages/sdk/src/layout.ts"
+    )
+    assert "export function tryDecodeVaultGuard(" in ts_layout, (
+        "Missing tryDecodeVaultGuard in packages/sdk/src/layout.ts"
     )
     assert rust_gw_m.group(1) == ts_gw_m.group(1) == "https://gateway.audren.xyz", (
         f"Default gateway URL drifted: rust={rust_gw_m.group(1)} ts={ts_gw_m.group(1)}"
@@ -842,15 +843,32 @@ def main() -> None:
         "FfiExecCtxHashParams",
         "FfiExecViaEscrowParams",
     ):
-        assert f'"{sensitive_type}(' in kotlin_gen and "<REDACTED>" in kotlin_gen, (
-            f"Kotlin binding missing <REDACTED> toString() for {sensitive_type} (run ./scripts/build-mobile-sdks.sh bindings)"
+        kt_m = re.search(
+            rf'override fun toString\(\):\s*String\s*=\s*"({re.escape(sensitive_type)}\([^"\n]*)"',
+            kotlin_gen,
         )
-        assert f"extension {sensitive_type}: CustomStringConvertible, CustomDebugStringConvertible" in swift_gen and "<REDACTED>" in swift_gen, (
-            f"Swift binding missing <REDACTED> CustomStringConvertible for {sensitive_type} (run ./scripts/build-mobile-sdks.sh bindings)"
+        assert kt_m and "<REDACTED>" in kt_m.group(1), (
+            f"Kotlin binding missing per-type <REDACTED> toString() for {sensitive_type} (run ./scripts/build-mobile-sdks.sh bindings)"
+        )
+        sw_m = re.search(
+            rf"extension\s+{re.escape(sensitive_type)}:\s*CustomStringConvertible,\s*CustomDebugStringConvertible\s*\{{(.*?)\n\}}",
+            swift_gen,
+            re.S,
+        )
+        assert sw_m and "<REDACTED>" in sw_m.group(1), (
+            f"Swift binding missing per-type <REDACTED> CustomStringConvertible for {sensitive_type} (run ./scripts/build-mobile-sdks.sh bindings)"
         )
 
     dead_api_re = re.compile(
-        r"\b(fetchRelayerInfo|submitToRelayer|MemoVerificationFvk|prepareDynamicSwapMemo|prepare_dynamic_swap_memo|audren_vault_guard)\b"
+        r"\b("
+        r"fetchRelayerInfo|submitToRelayer|MemoVerificationFvk|prepareDynamicSwapMemo|prepare_dynamic_swap_memo|audren_vault_guard|"
+        r"AudrenRelayClient|AudrenRelayClientOptions|AudrenRelayError|AudrenRelayErrorCode|AUDREN_DEFAULT_RELAY_URL|"
+        r"AUDREN_DEFAULT_RELAY_TIMEOUT_MS|DEFAULT_DEVNET_RELAY_URL|AUDREN_DEFAULT_DEVNET_RELAY_URL|DEFAULT_RELAY_URL|RelayAggregatorId|"
+        r"BLOXROUTE_API_KEY|DECOY_EPOCH_BUCKET_SIZE|checkMemoPayloadForScan|computeDummyNullifier|"
+        r"BalanceProofWitnessInputSlot|BalanceProofWitnessOutputSlot|BalanceProofJoinSplitWitness|try_compute_exec_ctx_hash_with_writable|"
+        r"fetchAggregatorPrivateSwapRoute|prepareEscrowAccounts|prepare_escrow_accounts|ORDER_OS_SIGNING_KEY|"
+        r"LEGACY_RETIRED_ROUTES_410|buildUpdatePoolParamsInstruction|build_update_pool_params"
+        r")\b"
     )
     for path in ROOT.rglob("*"):
         if not path.is_file() or path.suffix not in {".rs", ".ts", ".tsx", ".mjs", ".swift", ".kt", ".md", ".txt"}:

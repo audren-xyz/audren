@@ -16,15 +16,12 @@
   --bone-deep: #dfd8c8;
 
   --carbon: #121210;
-  --carbon-raised: #1b1b18;
-  --carbon-rule: #2e2d28;
 
   --ink: #121210;
   --ink-secondary: #434039;
   --muted: #6f6a60;
 
   --rule: #d5cec0;
-  --rule-strong: #121210;
 
   --vault: #184433;
   --vault-tint: #e8f0eb;
@@ -32,7 +29,6 @@
 
   --vermilion: #b8332a;
   --vermilion-tint: #f8eae8;
-  --vermilion-rule: #deb3af;
 
   --radius: 2px;
   --container: 1220px;
@@ -397,17 +393,6 @@ pre,
   border-bottom: 1px solid rgba(22, 22, 20, 0.11);
 }
 
-.aud-addr-eyebrow {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 13px;
-  font-weight: 500;
-  letter-spacing: 0;
-  color: var(--vault);
-  margin-bottom: 6px;
-}
-
 .aud-addr-title-wrap h3 {
   margin: 0;
   font-family: var(--font-serif), Georgia, serif;
@@ -506,35 +491,6 @@ pre,
 
 .aud-legend-item:last-child {
   border-right: none;
-}
-
-.aud-legend-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  margin-top: 6px;
-  flex-shrink: 0;
-}
-
-.aud-legend-dot.is-prefix {
-  background: var(--carbon);
-}
-
-.aud-legend-dot.is-spend {
-  background: var(--vault);
-}
-
-.aud-legend-dot.is-view {
-  background: #9d7424;
-}
-
-.aud-legend-item strong {
-  display: block;
-  font-size: 13px;
-  font-weight: 500;
-  letter-spacing: 0;
-  color: var(--ink);
-  margin-bottom: 5px;
 }
 
 .aud-legend-item p {
@@ -724,16 +680,6 @@ pre,
   transform: translate(-50%, -50%) scale(1.25);
 }
 
-@keyframes audrenPacketPulse {
-  0%,
-  100% {
-    box-shadow: 0 0 0 0 rgba(24, 68, 51, 0.28);
-  }
-  50% {
-    box-shadow: 0 0 0 7px rgba(24, 68, 51, 0);
-  }
-}
-
 .flow-packet {
   position: absolute;
   top: -24px;
@@ -752,10 +698,6 @@ pre,
   white-space: nowrap;
   transition: left 0.55s cubic-bezier(0.22, 1, 0.36, 1);
   z-index: 2;
-}
-
-.flow-packet.is-pulsing {
-  animation: audrenPacketPulse 2.2s ease-in-out infinite;
 }
 
 .flow-nodes {
@@ -809,19 +751,6 @@ pre,
   background: #ebe7dc;
   color: var(--ink);
   flex-shrink: 0;
-}
-
-.flow-node-pip {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--muted);
-  transition: background 180ms ease, transform 180ms ease;
-}
-
-.flow-node.is-current .flow-node-pip {
-  background: var(--paper);
-  transform: scale(1.15);
 }
 
 .flow-node.is-done .flow-node-num,
@@ -1127,10 +1056,6 @@ pre,
   .flow-node {
     transition: none;
   }
-
-  .flow-packet.is-pulsing {
-    animation: none;
-  }
 }
 
 .ink-callout {
@@ -1175,18 +1100,6 @@ pre,
   gap: 10px;
   min-width: 230px;
 }
-
-/* ============================================================================
-   SECTION 4 — SWISS FINANCIAL COMPARISON TABLE
-   ============================================================================ */
-
-/* ============================================================================
-   SECTION 5 — DEVELOPERS CARBON BAND
-   ============================================================================ */
-
-/* ============================================================================
-   SECTION 6 — HAIRLINE FAQ + CLOSING BAND
-   ============================================================================ */
 
 /* ============================================================================
    INTERACTIVE /DEMO PAGE — WALLET VAULT & DEVNET SANDBOX
@@ -3023,23 +2936,6 @@ pre,
   color: var(--vault);
   font-size: 13px;
   font-weight: 500;
-}
-
-.lv-proof-badge {
-  display: inline-flex;
-  align-items: center;
-  width: fit-content;
-  max-width: 100%;
-  padding: 5px 10px;
-  border: 0;
-  border-radius: 4px;
-  font-size: 13px;
-  font-weight: 500;
-}
-
-.lv-proof-badge.is-hidden {
-  background: #e8efe8;
-  color: var(--vault);
 }
 
 /* Selective Disclosure Viewing Receipt Drawer */

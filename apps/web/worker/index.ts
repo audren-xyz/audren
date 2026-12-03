@@ -140,14 +140,12 @@ interface Env {
   BEDROCK_API_URL?: string
   BEDROCK_API_KEY?: string
   BEDROCK_SIGNING_KEY?: string
-  ORDER_OS_SIGNING_KEY?: string
   BEDROCK_JWT_KID?: string
   BEDROCK_JWT_ISS?: string
   BEDROCK_JWT_AUD?: string
   BEDROCK_JWT_SUB?: string
   BLOXROUTE_API_URL?: string
   BLOXROUTE_AUTH_HEADER?: string
-  BLOXROUTE_API_KEY?: string
   ENABLED_AGGREGATORS?: string
   DEFAULT_AGGREGATOR?: string
   AUDITED_SWAP_ROUTER_PROGRAMS?: string
@@ -166,17 +164,17 @@ const MIN_DEMO_DEPOSIT_LAMPORTS = 100_000n
 const DEVNET_DAILY_FAUCET_MAX_LAMPORTS = 250_000_000n
 const DEVNET_DAILY_FAUCET_MAX_REQUESTS = 100
 const U64_MAX = 0xffff_ffff_ffff_ffffn
-const LANE_RENT_VAULT_RESERVE_FLOOR = 1_002_240n
+const LANE_RENT_VAULT_RESERVE_FLOOR = 731_520n
 const PAGE_RENT_FALLBACK_BY_KIND: Record<number, bigint> = {
-  [OPEN_PAGE_KIND_SUBTREE]: 58_352_640n,
-  [OPEN_PAGE_KIND_SUBROOT]: 68_152_320n,
-  [OPEN_PAGE_KIND_MEMO]: 72_161_280n,
-  [OPEN_PAGE_KIND_NULLIFIER]: 68_152_320n,
+  [OPEN_PAGE_KIND_SUBTREE]: 42_590_720n,
+  [OPEN_PAGE_KIND_SUBROOT]: 49_743_360n,
+  [OPEN_PAGE_KIND_MEMO]: 52_669_440n,
+  [OPEN_PAGE_KIND_NULLIFIER]: 49_743_360n,
 }
 const MAX_JSON_BODY_BYTES = 65_536
 const RATE_WINDOW_SHORT_MS = 60 * 1000
 const RATE_MAX_READ_PER_MIN = 120
-const RATE_MAX_JUPITER_PER_MIN = 40
+const RATE_MAX_SWAP_PER_MIN = 40
 const RATE_MAX_RPC_SEND_PER_MIN = 30
 const RATE_WINDOW_MS = 10 * 60 * 1000
 const RATE_MAX_REQUESTS = 8
@@ -301,9 +299,6 @@ interface ParsedWireInstruction {
   programId: string
   /** Raw account indices into the transaction's static + ALT loaded key list. */
   accountIndices: number[]
-  /** Positional account keys (`null` indicates an unresolved v0 ALT-indexed account prior to lookup resolution). */
-  accountKeys: Array<string | null>
-  hasUnresolvedAltIndices: boolean
   data: Uint8Array
 }
 
@@ -322,116 +317,15 @@ interface ParsedWireTransaction {
 }
 
 /**
- * Decode a signed Solana legacy, v0 (`0x80`), or v1 (`0x81`) wire transaction and return
+ * Decode a signed Solana legacy or v0 (`0x80`) wire transaction and return
  * the static signer pubkeys plus the ordered list of top-level instructions.
  */
 function extractTransactionDetails(wire: Uint8Array): ParsedWireTransaction {
-  if (wire.byteLength < 42 || wire.byteLength > 4_096) {
-    throw new Error(`Invalid transaction byte length (${wire.byteLength})`)
-  }
-  const instructions: ParsedWireInstruction[] = []
-
-  // Solana Transaction v1 (SIMD-0385, `0x81`): messageBytes || signatures
-  if (wire[0] === 0x81) {
-    const numReqSigs = wire[1]!
-    const numRoSigned = wire[2]!
-    const numRoUnsigned = wire[3]!
-    if (numReqSigs === 0 || numReqSigs > 64) {
-      throw new Error('Invalid v1 transaction signature count')
-    }
-    const dv = new DataView(wire.buffer, wire.byteOffset, wire.byteLength)
-    const configMask = dv.getUint32(4, true)
-    const numInstructions = wire[40]!
-    const numAddresses = wire[41]!
-    if (
-      numInstructions === 0 ||
-      numInstructions > 64 ||
-      numAddresses === 0 ||
-      numAddresses > 64 ||
-      numRoSigned > numReqSigs ||
-      numReqSigs + numRoUnsigned > numAddresses
-    ) {
-      throw new Error('Invalid v1 transaction header counts')
-    }
-    let off = 42
-    if (off + numAddresses * 32 > wire.byteLength) {
-      throw new Error('Truncated v1 account keys')
-    }
-    const keys: string[] = []
-    for (let i = 0; i < numAddresses; i++) {
-      keys.push(base58Encode(wire.subarray(off, off + 32)))
-      off += 32
-    }
-    let mask = configMask >>> 0
-    let configSlots = 0
-    while (mask !== 0) {
-      configSlots += mask & 1
-      mask >>>= 1
-    }
-    off += configSlots * 4
-    if (off + numInstructions * 4 > wire.byteLength) {
-      throw new Error('Truncated v1 instruction headers')
-    }
-    const headers: Array<{ programId: string; numAccs: number; dataLen: number }> = []
-    for (let i = 0; i < numInstructions; i++) {
-      const programIdx = wire[off]!
-      const numAccs = wire[off + 1]!
-      const dataLen = dv.getUint16(off + 2, true)
-      if (programIdx === 0 || programIdx >= numAddresses) {
-        throw new Error('Invalid v1 instruction program index')
-      }
-      headers.push({ programId: keys[programIdx]!, numAccs, dataLen })
-      off += 4
-    }
-    for (const h of headers) {
-      if (off + h.numAccs + h.dataLen > wire.byteLength) {
-        throw new Error('Truncated v1 instruction payload')
-      }
-      const accountIndices: number[] = []
-      const accountKeys: string[] = []
-      for (let a = 0; a < h.numAccs; a++) {
-        const idx = wire[off + a]!
-        if (idx >= numAddresses) {
-          throw new Error('Invalid v1 instruction account index')
-        }
-        accountIndices.push(idx)
-        accountKeys.push(keys[idx]!)
-      }
-      off += h.numAccs
-      const data = wire.subarray(off, off + h.dataLen)
-      off += h.dataLen
-      instructions.push({
-        programId: h.programId,
-        accountIndices,
-        accountKeys,
-        hasUnresolvedAltIndices: false,
-        data,
-      })
-    }
-    if (off + numReqSigs * 64 !== wire.byteLength) {
-      throw new Error('Malformed v1 transaction payload or signature length')
-    }
-    const writableAccountIndices = new Set<number>()
-    const writableSignerEnd = numReqSigs - numRoSigned
-    const writableNonSignerEnd = numAddresses - numRoUnsigned
-    for (let i = 0; i < numAddresses; i++) {
-      if (i < numReqSigs ? i < writableSignerEnd : i < writableNonSignerEnd) {
-        writableAccountIndices.add(i)
-      }
-    }
-    return {
-      signers: keys.slice(0, numReqSigs),
-      staticKeys: keys,
-      writableAccountIndices,
-      addressTableLookups: [],
-      instructions,
-    }
-  }
-
   // Solana legacy or v0 (`0x80`) wire transaction: short_vec(sigs) || message
   if (wire.byteLength < 64 || wire.byteLength > 1_232) {
     throw new Error(`Invalid legacy/v0 transaction byte length (${wire.byteLength})`)
   }
+  const instructions: ParsedWireInstruction[] = []
   const [numSigs, afterSigsLen] = readShortVec(wire, 0)
   if (numSigs === 0 || numSigs > 64) {
     throw new Error('Invalid transaction signature count')
@@ -492,17 +386,8 @@ function extractTransactionDetails(wire: Uint8Array): ParsedWireTransaction {
     const [accLen, afterAccLen] = readShortVec(wire, off)
     if (afterAccLen + accLen > wire.byteLength) throw new Error('Truncated instruction account indices')
     const accountIndices: number[] = []
-    const accountKeys: Array<string | null> = []
-    let hasUnresolvedAltIndices = false
     for (let a = 0; a < accLen; a++) {
-      const accIdx = wire[afterAccLen + a]!
-      accountIndices.push(accIdx)
-      if (accIdx < numStaticKeys) {
-        accountKeys.push(staticKeys[accIdx]!)
-      } else {
-        accountKeys.push(null)
-        hasUnresolvedAltIndices = true
-      }
+      accountIndices.push(wire[afterAccLen + a]!)
     }
     off = afterAccLen + accLen
     const [dataLen, afterDataLen] = readShortVec(wire, off)
@@ -511,8 +396,6 @@ function extractTransactionDetails(wire: Uint8Array): ParsedWireTransaction {
     instructions.push({
       programId,
       accountIndices,
-      accountKeys,
-      hasUnresolvedAltIndices,
       data: wire.subarray(afterDataLen, off),
     })
   }
@@ -879,7 +762,6 @@ interface GatewayTokenCard {
   symbol: string | null
   name: string | null
   decimals: number | null
-  logo: string | null
   tokenProgram: 'spl-token' | 'token-2022' | null
   trust?: { tier: number | null; flags?: string[] | null }
   price?: { mid?: number } | null
@@ -903,7 +785,6 @@ interface JupiterTokenV2 {
   id: string
   name?: string | null
   symbol?: string | null
-  icon?: string | null
   decimals?: number | null
   tokenProgram?: string | null
   usdPrice?: number | null
@@ -2438,11 +2319,7 @@ function handleSwapAggregators(env: Env): Response {
   })
 }
 
-async function handleSwapQuote(
-  request: Request,
-  env: Env,
-  forcedProvider?: 'jupiter',
-): Promise<Response> {
+async function handleSwapQuote(request: Request, env: Env): Promise<Response> {
   const body = await readJsonBodyBounded<{
     cluster?: string
     provider?: string
@@ -2483,7 +2360,6 @@ async function handleSwapQuote(
     return jsonResponse({ error: 'provider must be a string' }, 400)
   }
   const requestedProviderRaw = (
-    forcedProvider ??
     body.provider ??
     (env.DEFAULT_AGGREGATOR?.trim() || 'auto')
   )
@@ -2650,9 +2526,6 @@ async function handleSwapQuote(
     const sanitizedCandidates = candidates.map((c) =>
       c.error ? { ...c, error: c.error.replace(/https?:\/\/\S+/gi, '[redacted-url]') } : c,
     )
-    if (forcedProvider === 'jupiter') {
-      return jsonResponse({ ...winner.rawQuote, provider: 'jupiter' }, 200, metaHeaders)
-    }
     return jsonResponse(
       {
         ok: true,
@@ -2686,15 +2559,7 @@ async function handleSwapQuote(
   }
 }
 
-async function handleJupiterQuote(request: Request, env: Env): Promise<Response> {
-  return handleSwapQuote(request, env, 'jupiter')
-}
-
-async function handleSwapInstructions(
-  request: Request,
-  env: Env,
-  forcedProvider?: 'jupiter',
-): Promise<Response> {
+async function handleSwapInstructions(request: Request, env: Env): Promise<Response> {
   const body = await readJsonBodyBounded<{
     cluster?: string
     provider?: string
@@ -2722,7 +2587,7 @@ async function handleSwapInstructions(
   if (body.provider !== undefined && typeof body.provider !== 'string') {
     return jsonResponse({ error: 'provider must be a string' }, 400)
   }
-  const providerId = (forcedProvider ?? body.provider ?? 'jupiter').trim().toLowerCase()
+  const providerId = (body.provider ?? 'jupiter').trim().toLowerCase()
   if (!VALID_WEB_SWAP_PROVIDERS.has(providerId)) {
     return jsonResponse(
       { error: `Unknown swap aggregator "${providerId}". Valid: jupiter, dflow, okx, titan, bedrock, bloxroute` },
@@ -2884,10 +2749,6 @@ async function handleSwapInstructions(
     ...(built.updatedQuote !== undefined ? { updatedQuote: built.updatedQuote } : {}),
     excludedDexes: JUPITER_CPI_EXCLUDED_DEXES,
   })
-}
-
-async function handleJupiterSwapInstructions(request: Request, env: Env): Promise<Response> {
-  return handleSwapInstructions(request, env, 'jupiter')
 }
 
 async function locateConfirmedDepositLeafIndex(
@@ -3130,7 +2991,7 @@ async function handleDevnetDeposit(request: Request, env: Env): Promise<Response
   for (let i = 0; i < pageCandidates.length; i++) {
     if (!pageCheck.value[i]) {
       const c = pageCandidates[i]!
-      const pageRent = PAGE_RENT_FALLBACK_BY_KIND[c.pageKind] ?? 72_161_280n
+      const pageRent = PAGE_RENT_FALLBACK_BY_KIND[c.pageKind] ?? 52_669_440n
       if (!c.mandatory) {
         if (vaultAvail < pageRent) continue
         vaultAvail -= pageRent
@@ -3315,8 +3176,8 @@ async function handleDevnetRelaySubmit(request: Request, env: Env): Promise<Resp
   if (poolId !== 0) {
     return jsonResponse({ error: `Only canonical Pool #0 is permitted (got pool_id=${poolId})` }, 400)
   }
-  if (ixData[5] !== 0) {
-    return jsonResponse({ error: `Unsupported vk_id (${ixData[5]}); only vk_id=0 is permitted` }, 400)
+  if (ixData[5] !== VK_ID_DEFAULT) {
+    return jsonResponse({ error: `Unsupported vk_id (${ixData[5]}); only vk_id=${VK_ID_DEFAULT} is permitted` }, 400)
   }
   const outLaneId = ixData[6]!
   const maskByte = ixData[7]!
@@ -3348,7 +3209,7 @@ async function handleDevnetRelaySubmit(request: Request, env: Env): Promise<Resp
   if ((flagsByte & ~0x0f) !== 0) {
     return jsonResponse({ error: `Invalid Transact flags byte (${flagsByte})` }, 400)
   }
-  const expectedLen = 380 + maskPopcount * 106
+  const expectedLen = 380 + maskPopcount * MEMO_ENTRY_WIRE_LEN
   if (ixData.byteLength !== expectedLen) {
     return jsonResponse(
       { error: `Invalid Transact instruction length (${ixData.byteLength} != ${expectedLen})` },
@@ -3592,7 +3453,7 @@ async function handleDevnetRelaySubmit(request: Request, env: Env): Promise<Resp
     for (let i = 0; i < neededPages.length; i++) {
       if (!pageCheck.value[i]) {
         const p = neededPages[i]!
-        const pageRent = PAGE_RENT_FALLBACK_BY_KIND[p.pageKind] ?? 72_161_280n
+        const pageRent = PAGE_RENT_FALLBACK_BY_KIND[p.pageKind] ?? 52_669_440n
         if (!p.mandatory) {
           if (vaultAvail < pageRent) continue
           vaultAvail -= pageRent
@@ -3966,8 +3827,8 @@ const worker = {
       if (url.pathname === '/api/swap/quote' && request.method === 'POST') {
         const rlRes = enforceRateLimit(
           request,
-          'api_jupiter',
-          RATE_MAX_JUPITER_PER_MIN,
+          'api_swap',
+          RATE_MAX_SWAP_PER_MIN,
           RATE_WINDOW_SHORT_MS,
           'Swap quote rate limit exceeded; retry shortly',
         )
@@ -3978,37 +3839,13 @@ const worker = {
       if (url.pathname === '/api/swap/instructions' && request.method === 'POST') {
         const rlRes = enforceRateLimit(
           request,
-          'api_jupiter',
-          RATE_MAX_JUPITER_PER_MIN,
+          'api_swap',
+          RATE_MAX_SWAP_PER_MIN,
           RATE_WINDOW_SHORT_MS,
           'Swap routing rate limit exceeded; retry shortly',
         )
         if (rlRes) return rlRes
         return await handleSwapInstructions(request, env)
-      }
-
-      if (url.pathname === '/api/jupiter/quote' && request.method === 'POST') {
-        const rlRes = enforceRateLimit(
-          request,
-          'api_jupiter',
-          RATE_MAX_JUPITER_PER_MIN,
-          RATE_WINDOW_SHORT_MS,
-          'Swap quote rate limit exceeded; retry shortly',
-        )
-        if (rlRes) return rlRes
-        return await handleJupiterQuote(request, env)
-      }
-
-      if (url.pathname === '/api/jupiter/swap-instructions' && request.method === 'POST') {
-        const rlRes = enforceRateLimit(
-          request,
-          'api_jupiter',
-          RATE_MAX_JUPITER_PER_MIN,
-          RATE_WINDOW_SHORT_MS,
-          'Swap routing rate limit exceeded; retry shortly',
-        )
-        if (rlRes) return rlRes
-        return await handleJupiterSwapInstructions(request, env)
       }
 
       if (url.pathname === '/api/relay/submit' && request.method === 'POST') {

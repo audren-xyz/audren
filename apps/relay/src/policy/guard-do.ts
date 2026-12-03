@@ -74,8 +74,9 @@ export interface GuardCommitRequest {
   sponsoredLamports: number
   selfPaying: boolean
   /**
-   * When true (confirmed on-chain revert), records `failed = 1` in `ip_events` alongside the
-   * burned fee debit in `daily_budgets` and clears `inflight_nullifiers` immediately.
+   * When true (confirmed on-chain revert), records `failed = 1` in `ip_events` and debits
+   * `daily_revert_burns` (and `daily_budgets` only when `!selfPaying`) while clearing
+   * `inflight_nullifiers` immediately.
    */
   recordFailure?: boolean
 }
@@ -87,6 +88,8 @@ export interface GuardReleaseRequest {
   cluster: Cluster
   nullifiers: string[]
   recordFailure?: boolean
+  /** When true, counts toward the per-IP 1-minute policy-throttle bucket without recording a hard failure strike. */
+  recordPolicyThrottle?: boolean
 }
 
 export interface PendingBroadcastRecord {
@@ -146,12 +149,14 @@ export interface GuardStatsResponse {
   activeInflightNullifiers: number
 }
 
+const MINUTE_MS = 60_000
 const TEN_MIN_MS = 600_000
 const HOUR_MS = 3_600_000
 const DAY_MS = 86_400_000
 const INFLIGHT_TTL_MS = 45_000
 const AUTHORIZED_RESERVATION_TTL_MS = 60_000
 const MAX_FAILED_ATTEMPTS_PER_HOUR = 30
+const POLICY_THROTTLE_PER_IP_PER_MIN = 20
 export const OPEN_PAGE_LOCK_TTL_MS = 60_000
 
 const IP_HASH_DOMAIN_SEP = 'audren/relay/ip-salt'
@@ -291,10 +296,6 @@ export class RelayGuard extends DurableObject<Env> {
     this.sql = ctx.storage.sql
     ctx.blockConcurrencyWhile(async () => {
       this.sql.exec(`
-        DROP TABLE IF EXISTS daily_ip_salts;
-        DROP TABLE IF EXISTS checkpoint_locks;
-        DROP TABLE IF EXISTS checkpoint_ip_hits;
-
         CREATE TABLE IF NOT EXISTS ip_events (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           ip_hash TEXT NOT NULL,
@@ -373,39 +374,6 @@ export class RelayGuard extends DurableObject<Env> {
           expires_at INTEGER NOT NULL
         );
       `)
-
-      // Privacy migration: drop & recreate legacy `inflight_nullifiers` if it carried `ip_hash`
-      // so nullifiers are NEVER linked to client IP hashes in DO storage.
-      const nfCols = this.sql.exec('PRAGMA table_info(inflight_nullifiers)').toArray()
-      if (nfCols.some((c) => String(c.name) === 'ip_hash')) {
-        this.sql.exec('DROP TABLE inflight_nullifiers')
-        this.sql.exec(`
-          CREATE TABLE inflight_nullifiers (
-            nullifier TEXT PRIMARY KEY,
-            expires_at INTEGER NOT NULL,
-            owner_token TEXT NOT NULL DEFAULT ''
-          );
-        `)
-      } else if (!nfCols.some((c) => String(c.name) === 'owner_token')) {
-        this.sql.exec(
-          "ALTER TABLE inflight_nullifiers ADD COLUMN owner_token TEXT NOT NULL DEFAULT ''",
-        )
-      }
-
-      // Schema migration: add `burn_risk_lamports` and `untrusted_risk` to existing
-      // `pending_reservations` tables so self-pay burn risk stays strictly decoupled from
-      // `daily_budgets` while remaining bounded by `daily_revert_burns` and per-IP burn limits.
-      const pendingCols = this.sql.exec('PRAGMA table_info(pending_reservations)').toArray()
-      if (!pendingCols.some((c) => String(c.name) === 'burn_risk_lamports')) {
-        this.sql.exec(
-          'ALTER TABLE pending_reservations ADD COLUMN burn_risk_lamports INTEGER NOT NULL DEFAULT 0',
-        )
-      }
-      if (!pendingCols.some((c) => String(c.name) === 'untrusted_risk')) {
-        this.sql.exec(
-          'ALTER TABLE pending_reservations ADD COLUMN untrusted_risk INTEGER NOT NULL DEFAULT 0',
-        )
-      }
 
       await this.scheduleNextUtcMidnightAlarm(Date.now())
     })
@@ -577,12 +545,12 @@ export class RelayGuard extends DurableObject<Env> {
   /**
    * Enforce per-IP confirmed on-chain revert burn limits (`ip_events` with
    * `failed = 1 AND self_paying = 0 AND sponsored_lamports > 0`), optionally combined with
-   * in-flight burn-risk self-pay reservations (`pending_reservations` with
-   * `self_paying = 1 AND sponsored_lamports > 0`).
+   * in-flight burn-risk reservations (`pending_reservations` with `untrusted_risk = 1`, plus
+   * `sponsored_lamports > 0` when the caller has untrusted CPI targets or prior revert burns).
    *
    * Pre-simulation rejections (`sponsored_lamports = 0`), honest sponsored txs (`failed = 0`),
-   * and honest audited in-flight self-pay swaps (`pending_reservations` with `sponsored_lamports = 0`)
-   * are strictly excluded.
+   * and honest audited in-flight self-pay swaps (`pending_reservations` with `sponsored_lamports = 0`
+   * and `untrusted_risk = 0`) are strictly excluded.
    */
   private checkPerIpRevertBurnLimits(params: {
     ipHash: string
@@ -627,7 +595,7 @@ export class RelayGuard extends DurableObject<Env> {
               .exec(
                 isBurnRiskCaller
                   ? 'SELECT MAX(created_at) AS last_ts FROM pending_reservations WHERE ip_hash = ? AND cluster = ? AND (sponsored_lamports > 0 OR untrusted_risk = 1)'
-                  : 'SELECT MAX(created_at) AS last_ts FROM pending_reservations WHERE ip_hash = ? AND cluster = ? AND self_paying = 1 AND untrusted_risk = 1',
+                  : 'SELECT MAX(created_at) AS last_ts FROM pending_reservations WHERE ip_hash = ? AND cluster = ? AND untrusted_risk = 1',
                 ipHash,
                 cluster,
               )
@@ -671,7 +639,7 @@ export class RelayGuard extends DurableObject<Env> {
             .exec(
               isBurnRiskCaller
                 ? 'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND cluster = ? AND (sponsored_lamports > 0 OR untrusted_risk = 1) AND created_at >= ?'
-                : 'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND cluster = ? AND self_paying = 1 AND untrusted_risk = 1 AND created_at >= ?',
+                : 'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND cluster = ? AND untrusted_risk = 1 AND created_at >= ?',
               ipHash,
               cluster,
               now - HOUR_MS,
@@ -699,7 +667,7 @@ export class RelayGuard extends DurableObject<Env> {
             .exec(
               isBurnRiskCaller
                 ? 'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND cluster = ? AND (sponsored_lamports > 0 OR untrusted_risk = 1) AND created_at >= ?'
-                : 'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND cluster = ? AND self_paying = 1 AND untrusted_risk = 1 AND created_at >= ?',
+                : 'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND cluster = ? AND untrusted_risk = 1 AND created_at >= ?',
               ipHash,
               cluster,
               now - DAY_MS,
@@ -776,6 +744,24 @@ export class RelayGuard extends DurableObject<Env> {
         code: 'TOO_MANY_FAILURES',
         reason: 'Too many invalid relay attempts from this IP. Please wait before retrying.',
         retryAfterSec: 300,
+      }
+    }
+
+    const policyThrottleRow = this.sql
+      .exec(
+        "SELECT COUNT(*) AS cnt FROM ip_events WHERE ip_hash = ? AND op_kind = 'policy_throttle' AND created_at >= ?",
+        ipHash,
+        now - MINUTE_MS,
+      )
+      .one()
+    if (Number(policyThrottleRow.cnt ?? 0) >= POLICY_THROTTLE_PER_IP_PER_MIN) {
+      return {
+        allowed: false,
+        ipHash,
+        status: 429,
+        code: 'RATE_LIMITED',
+        reason: 'Too many throttled relay attempts from this IP. Please retry shortly.',
+        retryAfterSec: 30,
       }
     }
 
@@ -921,12 +907,13 @@ export class RelayGuard extends DurableObject<Env> {
       }
 
       // Enforce confirmed on-chain revert burn limits (`failed = 1 AND self_paying = 0 AND sponsored_lamports > 0`)
-      // PLUS in-flight burn-risk reservations (`pending_reservations` with `self_paying = 1 AND sponsored_lamports > 0`)
-      // on `selfPaying: true` requests so concurrent or sequential reverting self-pay txs cannot bypass
-      // cooldown, hourly/daily limits, or the global daily sponsored SOL cap. Honest audited self-paying
-      // swaps (`revertBurnsDay === 0 && !hasUntrustedCpiTarget`) store `sponsored_lamports = 0` in
-      // `pending_reservations`, and pre-sim rejections (`sponsored_lamports = 0`) & honest sponsored txs
-      // (`failed = 0`) are excluded.
+      // PLUS in-flight burn-risk reservations (`pending_reservations` with `untrusted_risk = 1`, plus
+      // `sponsored_lamports > 0` for burn-risk callers) on `selfPaying: true` requests so concurrent or
+      // sequential reverting self-pay txs cannot bypass per-IP cooldown, hourly/daily limits, or the global
+      // `daily_revert_burns` circuit breaker (self-paying txs never hit `daily_budgets`). Honest audited
+      // self-paying swaps (`revertBurnsDay === 0 && !hasUntrustedCpiTarget`) store `sponsored_lamports = 0,
+      // untrusted_risk = 0` in `pending_reservations`, and pre-sim rejections (`sponsored_lamports = 0`) &
+      // honest sponsored txs (`failed = 0`) are excluded.
       const revertCheck = this.checkPerIpRevertBurnLimits({
         ipHash: req.ipHash,
         cluster: req.cluster,
@@ -974,158 +961,157 @@ export class RelayGuard extends DurableObject<Env> {
       return { allowed: true, reservationId }
     }
 
-    if (req.sponsoredLamports > 0) {
-      const budgetRows = this.sql
+    const budgetRows = this.sql
+      .exec(
+        'SELECT sponsored_lamports FROM daily_budgets WHERE day = ? AND cluster = ?',
+        day,
+        req.cluster,
+      )
+      .toArray()
+    const spentToday = Number(budgetRows[0]?.sponsored_lamports ?? 0)
+    const pendingToday = Number(
+      this.sql
         .exec(
-          'SELECT sponsored_lamports FROM daily_budgets WHERE day = ? AND cluster = ?',
+          'SELECT COALESCE(SUM(sponsored_lamports), 0) AS lamports FROM pending_reservations WHERE day = ? AND cluster = ?',
           day,
           req.cluster,
         )
-        .toArray()
-      const spentToday = Number(budgetRows[0]?.sponsored_lamports ?? 0)
-      const pendingToday = Number(
-        this.sql
-          .exec(
-            'SELECT COALESCE(SUM(sponsored_lamports), 0) AS lamports FROM pending_reservations WHERE day = ? AND cluster = ?',
-            day,
-            req.cluster,
-          )
-          .one().lamports ?? 0,
-      )
-      if (spentToday + pendingToday + req.sponsoredLamports > req.limits.maxDailySponsoredLamports) {
-        return deny({
-          allowed: false,
-          status: 429,
-          code: 'DAILY_SPONSOR_BUDGET_REACHED',
-          reason:
-            'Daily sponsored relay budget has been reached. Self-paying swaps remain available or try again after UTC midnight.',
-          retryAfterSec: 3600,
-        })
-      }
-
-      if (req.limits.ipCooldownSec > 0) {
-        const lastCommitted = Number(
-          this.sql
-            .exec(
-              'SELECT MAX(created_at) AS last_ts FROM ip_events WHERE ip_hash = ? AND cluster = ? AND self_paying = 0 AND sponsored_lamports > 0',
-              req.ipHash,
-              req.cluster,
-            )
-            .toArray()[0]?.last_ts ?? 0,
-        )
-        const lastPending = Number(
-          this.sql
-            .exec(
-              'SELECT MAX(created_at) AS last_ts FROM pending_reservations WHERE ip_hash = ? AND cluster = ? AND (sponsored_lamports > 0 OR untrusted_risk = 1)',
-              req.ipHash,
-              req.cluster,
-            )
-            .toArray()[0]?.last_ts ?? 0,
-        )
-        const lastTs = Math.max(lastCommitted, lastPending)
-        const elapsedMs = now - lastTs
-        const cooldownMs = req.limits.ipCooldownSec * 1000
-        if (lastTs > 0 && elapsedMs < cooldownMs) {
-          const waitSec = Math.max(1, Math.ceil((cooldownMs - elapsedMs) / 1000))
-          return deny({
-            allowed: false,
-            status: 429,
-            code: 'SPONSOR_COOLDOWN',
-            reason: `Please wait ${waitSec}s between sponsored private transactions.`,
-            retryAfterSec: waitSec,
-          })
-        }
-      }
-
-      const committedHour = Number(
-        this.sql
-          .exec(
-            'SELECT COUNT(*) AS cnt FROM ip_events WHERE ip_hash = ? AND cluster = ? AND self_paying = 0 AND sponsored_lamports > 0 AND created_at >= ?',
-            req.ipHash,
-            req.cluster,
-            now - HOUR_MS,
-          )
-          .one().cnt ?? 0,
-      )
-      const pendingHour = Number(
-        this.sql
-          .exec(
-            'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND cluster = ? AND (sponsored_lamports > 0 OR untrusted_risk = 1) AND created_at >= ?',
-            req.ipHash,
-            req.cluster,
-            now - HOUR_MS,
-          )
-          .one().cnt ?? 0,
-      )
-      if (committedHour + pendingHour >= req.limits.ipMaxSponsoredPerHour) {
-        return deny({
-          allowed: false,
-          status: 429,
-          code: 'IP_HOURLY_SPONSOR_LIMIT',
-          reason: `Hourly sponsored transaction limit (${req.limits.ipMaxSponsoredPerHour}/hr) reached for this IP. Self-paying swaps remain available.`,
-          retryAfterSec: 600,
-        })
-      }
-
-      const committedDay = Number(
-        this.sql
-          .exec(
-            'SELECT COUNT(*) AS cnt FROM ip_events WHERE ip_hash = ? AND cluster = ? AND self_paying = 0 AND sponsored_lamports > 0 AND created_at >= ?',
-            req.ipHash,
-            req.cluster,
-            now - DAY_MS,
-          )
-          .one().cnt ?? 0,
-      )
-      const pendingDay = Number(
-        this.sql
-          .exec(
-            'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND cluster = ? AND (sponsored_lamports > 0 OR untrusted_risk = 1) AND created_at >= ?',
-            req.ipHash,
-            req.cluster,
-            now - DAY_MS,
-          )
-          .one().cnt ?? 0,
-      )
-      if (committedDay + pendingDay >= req.limits.ipMaxSponsoredPerDay) {
-        return deny({
-          allowed: false,
-          status: 429,
-          code: 'IP_DAILY_SPONSOR_LIMIT',
-          reason: `Daily sponsored transaction limit (${req.limits.ipMaxSponsoredPerDay}/day) reached for this IP. Self-paying swaps remain available.`,
-          retryAfterSec: 3600,
-        })
-      }
-
-      const globalRevertCircuitBreaker = this.checkGlobalRevertBurnCircuitBreaker({
-        day,
-        cluster: req.cluster,
-        txBurnRiskLamports,
-        maxDailyRevertBurnLamports: req.limits.maxDailyRevertBurnLamports,
-        maxDailySponsoredLamports: req.limits.maxDailySponsoredLamports,
+        .one().lamports ?? 0,
+    )
+    if (
+      req.limits.maxDailySponsoredLamports <= 0 ||
+      spentToday + pendingToday + req.sponsoredLamports > req.limits.maxDailySponsoredLamports
+    ) {
+      return deny({
+        allowed: false,
+        status: 429,
+        code: 'DAILY_SPONSOR_BUDGET_REACHED',
+        reason:
+          'Daily sponsored relay budget has been reached. Self-paying swaps remain available or try again after UTC midnight.',
+        retryAfterSec: 3600,
       })
-      if (globalRevertCircuitBreaker) {
-        return deny(globalRevertCircuitBreaker)
-      }
-
-      const reservationId = crypto.randomUUID()
-      this.sql.exec(
-        'INSERT INTO pending_reservations (id, day, ip_hash, cluster, sponsored_lamports, burn_risk_lamports, self_paying, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)',
-        reservationId,
-        day,
-        req.ipHash,
-        req.cluster,
-        req.sponsoredLamports,
-        txBurnRiskLamports,
-        now,
-        now + AUTHORIZED_RESERVATION_TTL_MS,
-      )
-      refreshAuthorizedNullifiers()
-      return { allowed: true, reservationId }
     }
 
+    if (req.limits.ipCooldownSec > 0) {
+      const lastCommitted = Number(
+        this.sql
+          .exec(
+            "SELECT MAX(created_at) AS last_ts FROM ip_events WHERE ip_hash = ? AND cluster = ? AND self_paying = 0 AND op_kind != 'policy_throttle' AND (failed = 0 OR sponsored_lamports > 0)",
+            req.ipHash,
+            req.cluster,
+          )
+          .toArray()[0]?.last_ts ?? 0,
+      )
+      const lastPending = Number(
+        this.sql
+          .exec(
+            'SELECT MAX(created_at) AS last_ts FROM pending_reservations WHERE ip_hash = ? AND cluster = ? AND (self_paying = 0 OR untrusted_risk = 1)',
+            req.ipHash,
+            req.cluster,
+          )
+          .toArray()[0]?.last_ts ?? 0,
+      )
+      const lastTs = Math.max(lastCommitted, lastPending)
+      const elapsedMs = now - lastTs
+      const cooldownMs = req.limits.ipCooldownSec * 1000
+      if (lastTs > 0 && elapsedMs < cooldownMs) {
+        const waitSec = Math.max(1, Math.ceil((cooldownMs - elapsedMs) / 1000))
+        return deny({
+          allowed: false,
+          status: 429,
+          code: 'SPONSOR_COOLDOWN',
+          reason: `Please wait ${waitSec}s between sponsored private transactions.`,
+          retryAfterSec: waitSec,
+        })
+      }
+    }
+
+    const committedHour = Number(
+      this.sql
+        .exec(
+          "SELECT COUNT(*) AS cnt FROM ip_events WHERE ip_hash = ? AND cluster = ? AND self_paying = 0 AND op_kind != 'policy_throttle' AND (failed = 0 OR sponsored_lamports > 0) AND created_at >= ?",
+          req.ipHash,
+          req.cluster,
+          now - HOUR_MS,
+        )
+        .one().cnt ?? 0,
+    )
+    const pendingHour = Number(
+      this.sql
+        .exec(
+          'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND cluster = ? AND (self_paying = 0 OR untrusted_risk = 1) AND created_at >= ?',
+          req.ipHash,
+          req.cluster,
+          now - HOUR_MS,
+        )
+        .one().cnt ?? 0,
+    )
+    if (committedHour + pendingHour >= req.limits.ipMaxSponsoredPerHour) {
+      return deny({
+        allowed: false,
+        status: 429,
+        code: 'IP_HOURLY_SPONSOR_LIMIT',
+        reason: `Hourly sponsored transaction limit (${req.limits.ipMaxSponsoredPerHour}/hr) reached for this IP. Self-paying swaps remain available.`,
+        retryAfterSec: 600,
+      })
+    }
+
+    const committedDay = Number(
+      this.sql
+        .exec(
+          "SELECT COUNT(*) AS cnt FROM ip_events WHERE ip_hash = ? AND cluster = ? AND self_paying = 0 AND op_kind != 'policy_throttle' AND (failed = 0 OR sponsored_lamports > 0) AND created_at >= ?",
+          req.ipHash,
+          req.cluster,
+          now - DAY_MS,
+        )
+        .one().cnt ?? 0,
+    )
+    const pendingDay = Number(
+      this.sql
+        .exec(
+          'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND cluster = ? AND (self_paying = 0 OR untrusted_risk = 1) AND created_at >= ?',
+          req.ipHash,
+          req.cluster,
+          now - DAY_MS,
+        )
+        .one().cnt ?? 0,
+    )
+    if (committedDay + pendingDay >= req.limits.ipMaxSponsoredPerDay) {
+      return deny({
+        allowed: false,
+        status: 429,
+        code: 'IP_DAILY_SPONSOR_LIMIT',
+        reason: `Daily sponsored transaction limit (${req.limits.ipMaxSponsoredPerDay}/day) reached for this IP. Self-paying swaps remain available.`,
+        retryAfterSec: 3600,
+      })
+    }
+
+    const globalRevertCircuitBreaker = this.checkGlobalRevertBurnCircuitBreaker({
+      day,
+      cluster: req.cluster,
+      txBurnRiskLamports,
+      maxDailyRevertBurnLamports: req.limits.maxDailyRevertBurnLamports,
+      maxDailySponsoredLamports: req.limits.maxDailySponsoredLamports,
+    })
+    if (globalRevertCircuitBreaker) {
+      return deny(globalRevertCircuitBreaker)
+    }
+
+    const reservationId = crypto.randomUUID()
+    this.sql.exec(
+      'INSERT INTO pending_reservations (id, day, ip_hash, cluster, sponsored_lamports, burn_risk_lamports, untrusted_risk, self_paying, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)',
+      reservationId,
+      day,
+      req.ipHash,
+      req.cluster,
+      req.sponsoredLamports,
+      txBurnRiskLamports,
+      req.hasUntrustedCpiTarget ? 1 : 0,
+      now,
+      now + AUTHORIZED_RESERVATION_TTL_MS,
+    )
     refreshAuthorizedNullifiers()
-    return { allowed: true }
+    return { allowed: true, reservationId }
   }
 
   async commit(req: GuardCommitRequest): Promise<void> {
@@ -1133,8 +1119,13 @@ export class RelayGuard extends DurableObject<Env> {
     const day = utcDayKey(now)
     const isFailed = req.recordFailure === true ? 1 : 0
     const isSelf = !isFailed && req.selfPaying ? 1 : 0
-    const isSponsored = (!req.selfPaying || isFailed === 1) && req.sponsoredLamports > 0 ? 1 : 0
-    const lamports = isSponsored ? req.sponsoredLamports : 0
+    const burnedLamports = isFailed && req.sponsoredLamports > 0 ? req.sponsoredLamports : 0
+    // Reverted self-paying transactions charge `daily_revert_burns` & `ip_events` without
+    // poisoning `daily_budgets.sponsored_lamports` / `sponsored_txs`!
+    const budgetSponsoredLamports =
+      !req.selfPaying && req.sponsoredLamports > 0 ? req.sponsoredLamports : 0
+    const budgetSponsoredTx = !req.selfPaying && (!isFailed || budgetSponsoredLamports > 0) ? 1 : 0
+    const ipEventLamports = isFailed ? burnedLamports : budgetSponsoredLamports
 
     if (req.reservationId) {
       this.sql.exec('DELETE FROM pending_reservations WHERE id = ?', req.reservationId)
@@ -1145,7 +1136,7 @@ export class RelayGuard extends DurableObject<Env> {
       req.ipHash,
       req.cluster,
       req.opKind,
-      lamports,
+      ipEventLamports,
       isSelf,
       isFailed,
       now,
@@ -1161,13 +1152,13 @@ export class RelayGuard extends DurableObject<Env> {
          total_txs = total_txs + 1`,
       day,
       req.cluster,
-      lamports,
-      isSponsored,
+      budgetSponsoredLamports,
+      budgetSponsoredTx,
       isSelf,
     )
 
     if (isFailed) {
-      if (lamports > 0) {
+      if (burnedLamports > 0) {
         this.sql.exec(
           `INSERT INTO daily_revert_burns (day, cluster, burned_lamports, revert_count)
            VALUES (?, ?, ?, 1)
@@ -1176,7 +1167,7 @@ export class RelayGuard extends DurableObject<Env> {
              revert_count = revert_count + 1`,
           day,
           req.cluster,
-          lamports,
+          burnedLamports,
         )
       }
       for (const nf of req.nullifiers) {
@@ -1234,6 +1225,14 @@ export class RelayGuard extends DurableObject<Env> {
         req.ipHash,
         req.cluster,
         'rejected',
+        now,
+      )
+    } else if (req.recordPolicyThrottle) {
+      this.sql.exec(
+        'INSERT INTO ip_events (ip_hash, cluster, op_kind, sponsored_lamports, self_paying, failed, created_at) VALUES (?, ?, ?, 0, 0, 0, ?)',
+        req.ipHash,
+        req.cluster,
+        'policy_throttle',
         now,
       )
     }
@@ -1375,7 +1374,7 @@ export class RelayGuard extends DurableObject<Env> {
       opKind,
       nullifiers: [],
       sponsoredLamports: req.outcome === 'failed' ? burnedFeeLamports : sponsoredLamports,
-      selfPaying: req.outcome === 'failed' ? false : selfPaying,
+      selfPaying,
       recordFailure: req.outcome === 'failed',
     })
     return true
@@ -1409,7 +1408,24 @@ export class RelayGuard extends DurableObject<Env> {
     return true
   }
 
-  async releaseRefillLock(req: { lockKey: string; leaseId: string }): Promise<void> {
+  async releaseRefillLock(req: {
+    lockKey: string
+    leaseId: string
+    graceTtlMs?: number
+  }): Promise<void> {
+    const graceMs =
+      typeof req.graceTtlMs === 'number' && Number.isFinite(req.graceTtlMs) && req.graceTtlMs > 0
+        ? Math.min(Math.trunc(req.graceTtlMs), 120_000)
+        : 0
+    if (graceMs > 0) {
+      this.sql.exec(
+        'UPDATE refill_locks SET expires_at = ? WHERE lock_key = ? AND lease_id = ?',
+        Date.now() + graceMs,
+        req.lockKey,
+        req.leaseId,
+      )
+      return
+    }
     this.sql.exec(
       'DELETE FROM refill_locks WHERE lock_key = ? AND lease_id = ?',
       req.lockKey,

@@ -5,7 +5,7 @@ import Link from 'next/link'
 import { ArrowLeft, ArrowRight, ArrowUpRight } from 'lucide-react'
 import { SiteHeader } from '@/components/SiteHeader'
 import { SiteFooter } from '@/components/SiteFooter'
-import { AUDREN, MEASURED_CU_ROWS, explorerAddress, solscanAddress } from '@/lib/protocol'
+import { AUDREN, MEASURED_CU_ROWS, explorerAddress, shortHash, solscanAddress, solscanTx } from '@/lib/protocol'
 import styles from '@/components/SubpageShell.module.css'
 import { MemoFetchModes } from '@/components/motion/MemoFetchModes'
 import { useHydrated, useInView } from '@/components/motion/hooks'
@@ -197,7 +197,7 @@ const QUANTUM_MATRIX = [
     status: 'Classical today · v1.6.0 circuit breakers',
     tone: 'classical',
     detail:
-      'Soundness relies on BN254 hardness. Protected live by per-mint VaultGuard rolling outflow caps (OutflowCapExceeded = 6033), escalation-only PoolGuardian, 1-tx PAUSE_HARD_FREEZE = 2, permissionless TripSoundnessCanary (Tag 9), and mutable upgrade authority until PQ v2.',
+      'Soundness relies on BN254 hardness. Protected live on Mainnet Pool #0 by 7 active VaultGuard rolling outflow caps (WSOL 500/100, USDC/USDT/PYUSD/EURC 100k/25k, JitoSOL 500/100, JLP 25k/5k; OutflowCapExceeded = 6033), initialized escalation-only PoolGuardian (9i5Fpw…cYLwV), 1-tx PAUSE_HARD_FREEZE = 2, permissionless TripSoundnessCanary (Tag 9), and mutable upgrade authority until PQ v2.',
   },
   {
     surface: 'Third-party recipient memos',
@@ -762,17 +762,29 @@ export function ArchitectureExperience() {
                 <h3>Blast-radius caps &amp; permissionless soundness canary</h3>
                 <ul className={styles.dashList}>
                   <li>
-                    Per-mint <code>VaultGuard</code> (<code>AUD1VG01</code>, 96 B PDA) enforces
-                    rolling token-bucket outflow caps and per-tx ceilings on every{' '}
+                    7 live Mainnet <code>VaultGuard</code> PDAs (<code>AUD1VG01</code>, 96 B,
+                    216,000-slot rolling window) enforce per-mint outflow caps on every{' '}
                     <code>Transact(PUBLIC)</code> and <code>ExecViaEscrow</code> (
-                    <code>OutflowCapExceeded = 6033</code>), bounding worst-case drain before any
-                    freeze lands.
+                    <code>OutflowCapExceeded = 6033</code>): WSOL 500 / 100, USDC, USDT, PYUSD
+                    (Token-2022), and EURC 100,000 / 25,000, JitoSOL 500 / 100, and JLP 25,000 /
+                    5,000 (window / single-tx).
                   </li>
                   <li>
                     <code>SetPaused</code> supports 1-transaction cryptographic hard freeze (
                     <code>PAUSE_HARD_FREEZE = 2</code>, halting all vault outflows including full
-                    exits) callable by pool authority or delegated <code>PoolGuardian</code> (
-                    <code>AUD1GD01</code>, escalation-only, auto-revoked on authority change).
+                    exits), callable by pool authority or the live initialized{' '}
+                    <code>PoolGuardian</code> PDA (
+                    <a
+                      href={solscanAddress(AUDREN.guardianPda)}
+                      target="_blank"
+                      rel="noreferrer"
+                      className={styles.textLink}
+                    >
+                      <code>{shortHash(AUDREN.guardianPda, 6, 5)}</code>
+                    </a>
+                    , dedicated pause-only signer{' '}
+                    <code>{shortHash(AUDREN.guardianPubkey, 6, 5)}</code>, escalation 0 → 1 → 2
+                    only, auto-revoked on authority change).
                   </li>
                   <li>
                     <code>TripSoundnessCanary</code> (Tag 9, 81,345 CU) lets any unprivileged party
@@ -781,6 +793,25 @@ export function ArchitectureExperience() {
                     authority were renounced.
                   </li>
                 </ul>
+                <div className={styles.cellFoot}>
+                  <a
+                    href={solscanTx(AUDREN.mainnet.initGuardsTx)}
+                    target="_blank"
+                    rel="noreferrer"
+                    className={styles.textLink}
+                  >
+                    Verify Mainnet guards tx (slot {AUDREN.mainnet.initGuardsSlot}){' '}
+                    <ArrowUpRight size={13} />
+                  </a>
+                  <a
+                    href={solscanTx(AUDREN.devnet.initGuardsTx, 'devnet')}
+                    target="_blank"
+                    rel="noreferrer"
+                    className={styles.textLink}
+                  >
+                    Devnet guards tx <ArrowUpRight size={13} />
+                  </a>
+                </div>
               </article>
 
               <article className={styles.ledgerCell}>

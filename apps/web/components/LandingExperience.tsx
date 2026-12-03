@@ -76,7 +76,7 @@ const HOLDINGS_SCENARIOS: readonly HoldingsScenario[] = [
       'The app confirms you currently control ≥ 20 SOL on Solana, never whether you hold 20.1 SOL or 5,000 SOL.',
     provenClaim: 'Live unspent ≥ 20 SOL · Expires in 15 min',
     hiddenItems: 'Exact balance, wallet address, other holdings & spending rights',
-    demoHref: '/demo?mode=verify&sample=vip-sol',
+    demoHref: '/demo/?mode=verify&sample=vip-sol',
     demoCta: 'Try verifying a real ≥ 20 SOL sample proof',
   },
   {
@@ -92,7 +92,7 @@ const HOLDINGS_SCENARIOS: readonly HoldingsScenario[] = [
       'No fakeable screenshots and no doxxing your public address. The counterparty checks Solana directly and knows the funds have not already been spent.',
     provenClaim: 'Live unspent ≥ 10,000 USDC · Bound to counterparty',
     hiddenItems: 'Exact treasury size, wallet address, deposit source & spending rights',
-    demoHref: '/demo?mode=verify&sample=otc-usdc',
+    demoHref: '/demo/?mode=verify&sample=otc-usdc',
     demoCta: 'Try verifying a real USDC threshold sample proof',
   },
   {
@@ -108,7 +108,7 @@ const HOLDINGS_SCENARIOS: readonly HoldingsScenario[] = [
       'Ideal for holder polls, token-gated chats, or perks where you only need to prove membership, never size.',
     provenClaim: 'Live asset ownership (≥ 1 unit) · Zero Solana tx fees',
     hiddenItems: 'Balance size, wallet address, other assets & spending rights',
-    demoHref: '/demo?mode=verify&sample=asset-only',
+    demoHref: '/demo/?mode=verify&sample=asset-only',
     demoCta: 'Try verifying a real hidden-amount sample proof',
   },
   {
@@ -124,7 +124,7 @@ const HOLDINGS_SCENARIOS: readonly HoldingsScenario[] = [
       'Combine per-asset proofs into one portfolio package for accredited tiers, prime brokers, or multi-token DAO gates without revealing exact balances or your wallet.',
     provenClaim: 'Bundled live proofs (≥ 20 SOL + ≥ 10,000 USDC)',
     hiddenItems: 'Exact SOL/USDC amounts, other tokens, wallet address & spending rights',
-    demoHref: '/demo?mode=verify&sample=portfolio-sol-usdc',
+    demoHref: '/demo/?mode=verify&sample=portfolio-sol-usdc',
     demoCta: 'Try verifying a real SOL + USDC portfolio proof',
   },
   {
@@ -140,7 +140,7 @@ const HOLDINGS_SCENARIOS: readonly HoldingsScenario[] = [
       'Export a cryptographic receipt (Mode 1) proving exact token and amount without exposing your private encrypted memo text, or share a read-only viewing key (Mode 2) so your accountant or merchant checkout automatically matches encrypted invoice references with zero spending power.',
     provenClaim: 'Single-payment receipt matched on Solana',
     hiddenItems: 'Private memo text, all other payments, total balance & spending key',
-    demoHref: '/demo?mode=sandbox',
+    demoHref: '/demo/?mode=sandbox',
     demoCta: 'Generate a live receipt in the free Devnet Sandbox',
   },
 ]
@@ -270,7 +270,7 @@ const POOL_CASES: readonly PoolCase[] = [
       'Live proof of holdings (≥ X or asset ownership) verified against Solana in milliseconds while exact balance and wallet stay hidden.',
     hiddenLabel: 'Exact balance, wallet address, deposit history, other tokens, and spending key',
     publicLabel: 'Chosen threshold (e.g. ≥ 20 SOL), verifier domain, and note spend mark (make a quick self-transfer afterward to isolate future spends)',
-    txHref: '/demo?mode=verify',
+    txHref: '/demo/?mode=verify',
     txLabel: 'Try verifying a holdings proof (no wallet needed)',
     tone: 'receipt',
   },
@@ -393,10 +393,10 @@ function PrivacyComparisonCard() {
 
       <div className={styles.ledgerLegend} aria-hidden="true">
         <span>
-          <i className={styles.legendSolid} /> hidden from observers
+          <span aria-hidden="true" className={styles.legendSolid} /> hidden from observers
         </span>
         <span>
-          <i className={styles.legendHatch} /> depends on the tool
+          <span aria-hidden="true" className={styles.legendHatch} /> depends on the tool
         </span>
       </div>
 
@@ -644,10 +644,10 @@ export function LandingExperience() {
               <Link href="/demo" className="btn-ink">
                 Open App
               </Link>
-              <Link href="/demo?mode=sandbox" className={styles.textLink}>
+              <Link href="/demo/?mode=sandbox" className={styles.textLink}>
                 Try free with Devnet test SOL
               </Link>
-              <Link href="/demo?mode=verify" className={styles.textLink}>
+              <Link href="/demo/?mode=verify" className={styles.textLink}>
                 Try sample balance proofs
               </Link>
             </div>
@@ -737,7 +737,7 @@ export function LandingExperience() {
                     {current.txLabel} <ArrowUpRight size={14} />
                   </a>
                 ) : (
-                  <Link className={styles.txActionLink} href={current.txHref ?? '/demo?mode=sandbox'}>
+                  <Link className={styles.txActionLink} href={current.txHref ?? '/demo/?mode=sandbox'}>
                     {current.txLabel} <ArrowRight size={14} />
                   </Link>
                 )}
@@ -875,11 +875,11 @@ export function LandingExperience() {
                 {scenario.demoCta} <ArrowRight size={15} />
               </Link>
               {scenario.id === 'receipt' ? (
-                <Link href="/demo?mode=verify" className={styles.holdingsDarkLink}>
+                <Link href="/demo/?mode=verify" className={styles.holdingsDarkLink}>
                   Or try verifying a holdings sample proof (no wallet)
                 </Link>
               ) : (
-                <Link href="/demo?mode=sandbox" className={styles.holdingsDarkLink}>
+                <Link href="/demo/?mode=sandbox" className={styles.holdingsDarkLink}>
                   Create a live Devnet proof yourself (free, no wallet)
                 </Link>
               )}

@@ -19,7 +19,7 @@ function subscribeReducedMotion(onChange: () => void) {
   return () => mq.removeEventListener('change', onChange)
 }
 
-export function useReducedMotion(): boolean {
+function useReducedMotion(): boolean {
   return useSyncExternalStore(
     subscribeReducedMotion,
     () => window.matchMedia(REDUCED_QUERY).matches,
@@ -32,7 +32,7 @@ function subscribeVisibility(onChange: () => void) {
   return () => document.removeEventListener('visibilitychange', onChange)
 }
 
-export function usePageVisible(): boolean {
+function usePageVisible(): boolean {
   return useSyncExternalStore(
     subscribeVisibility,
     () => document.visibilityState === 'visible',

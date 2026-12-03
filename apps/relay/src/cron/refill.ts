@@ -21,6 +21,8 @@ import {
   toBase64,
 } from '../solana/codec'
 import {
+  SolanaRpcJsonError,
+  TransactionFailedOnChainError,
   applyToken2022FeeHaircut,
   fetchAllOwnedTokenAccounts,
   fetchBalance,
@@ -34,6 +36,29 @@ import {
 import type { SolanaInstruction } from '../types'
 import { fetchMintPricesUsd } from '../policy/pricing'
 
+function isDefinitiveRpcRejection(err: unknown): boolean {
+  if (!(err instanceof SolanaRpcJsonError)) return false
+  const msg = err.message.toLowerCase()
+  if (msg.includes('already been processed')) {
+    return false
+  }
+  if (
+    err.code === -32002 ||
+    err.code === -32003 ||
+    err.code === -32600 ||
+    err.code === -32602
+  ) {
+    return true
+  }
+  return (
+    msg.includes('transaction simulation failed') ||
+    msg.includes('blockhash not found') ||
+    msg.includes('invalid transaction') ||
+    msg.includes('transaction precompile verification failure') ||
+    msg.includes('signature verification failure')
+  )
+}
+
 export interface RefillReport {
   checkedAt: string
   relayerPubkey: string
@@ -43,6 +68,8 @@ export interface RefillReport {
   action: 'healthy' | 'unwrapped_wsol' | 'swapped_fees' | 'no_fees_to_swap' | 'skipped_unconfigured'
   signatures: string[]
   details: string[]
+  /** True when any refill transaction broadcast had an ambiguous send error or confirmation timeout (holds refill grace lock). */
+  hadUnconfirmedBroadcast?: boolean
   payers?: RefillReport[]
 }
 
@@ -73,6 +100,7 @@ async function refillSinglePayer(
 
   const signatures: string[] = []
   const details: string[] = []
+  let hadUnconfirmedBroadcast = false
   const wsolAta = deriveAta(relayerPubkey, CLASSIC_TOKEN_PROGRAM_ID, WSOL_MINT)
   const wsolAtaB58 = base58Encode(wsolAta)
 
@@ -82,7 +110,7 @@ async function refillSinglePayer(
 
   // Step 1: Unwrap existing canonical WSOL ATA balance if >= 0.005 SOL
   // Strictly restrict to canonical `wsolAtaB58` so permissionlessly planted non-ATA WSOL accounts
-  // cannot shadow or DoS WSOL unwrapping.
+  // cannot shadow or DoS WSOL unwrapping. Slot-pin pre-sim vs sim balance across up to 3 attempts.
   const wsolEntry = nonZero.find(
     (a) =>
       a.mint === WSOL_MINT_STR &&
@@ -91,12 +119,6 @@ async function refillSinglePayer(
   )
   if (wsolEntry && wsolEntry.amount >= 5_000_000n) {
     try {
-      const [bh, preLamports] = await Promise.all([
-        rpcCall<{ value: { blockhash: string } }>(rpcUrl, 'getLatestBlockhash', [
-          { commitment: 'confirmed' },
-        ]),
-        fetchBalance(rpcUrl, relayerB58),
-      ])
       const ixs: SolanaInstruction[] = [
         buildCloseTokenAccountIx({
           account: wsolAta,
@@ -111,26 +133,68 @@ async function refillSinglePayer(
           tokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
         }),
       ]
-      const signed = buildAndSignV1Transaction(secret32, bh.value.blockhash, ixs, {
-        computeUnitLimit: 100_000,
-        priorityFeeLamports: 10_000n,
-      })
-      const unwrapSim = await simulateV1Transaction(rpcUrl, signed.wireBytes, [relayerB58])
-      const postUnwrapLamports = unwrapSim.accounts[0]?.lamports ?? 0
-      if (unwrapSim.err || postUnwrapLamports <= preLamports) {
-        details.push(
-          `Skipped WSOL unwrap: pre-flight simulation did not increase SOL (${unwrapSim.err ? JSON.stringify(unwrapSim.err) : 'no net SOL gain'})`,
-        )
-      } else {
-        const sig = await rpcCall<string>(rpcUrl, 'sendTransaction', [
-          toBase64(signed.wireBytes),
-          { encoding: 'base64', preflightCommitment: 'confirmed', maxRetries: 3 },
+      let finalUnwrapTx: ReturnType<typeof buildAndSignV1Transaction> | null = null
+      let unwrapSkipReason = 'pre-flight simulation did not increase SOL'
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const bh = await rpcCall<{ value: { blockhash: string } }>(rpcUrl, 'getLatestBlockhash', [
+          { commitment: 'confirmed' },
         ])
-        await waitForConfirmation(rpcUrl, sig)
-        signatures.push(sig)
-        details.push(
-          `Unwrapped ${(Number(wsolEntry.amount) / 1e9).toFixed(4)} WSOL → native SOL (${sig})`,
-        )
+        const signed = buildAndSignV1Transaction(secret32, bh.value.blockhash, ixs, {
+          computeUnitLimit: 100_000,
+          priorityFeeLamports: 10_000n,
+        })
+        const [preCtx, unwrapSim] = await Promise.all([
+          fetchMultipleAccountsWithContext(rpcUrl, [relayerB58]),
+          simulateV1Transaction(rpcUrl, signed.wireBytes, [relayerB58]),
+        ])
+        if (unwrapSim.err) {
+          unwrapSkipReason = JSON.stringify(unwrapSim.err)
+          break
+        }
+        if (preCtx.slot === null || unwrapSim.slot === null || preCtx.slot !== unwrapSim.slot) {
+          unwrapSkipReason = 'pre-sim/sim slot skew'
+          continue
+        }
+        const preRelayerAcc = preCtx.accounts[0]
+        const postRelayerAcc = unwrapSim.accounts[0]
+        if (!preRelayerAcc || !postRelayerAcc) {
+          unwrapSkipReason = 'missing payer account state in simulation'
+          break
+        }
+        if (BigInt(postRelayerAcc.lamports) <= BigInt(preRelayerAcc.lamports)) {
+          unwrapSkipReason = 'no net SOL gain'
+          break
+        }
+        finalUnwrapTx = signed
+        break
+      }
+      if (!finalUnwrapTx) {
+        details.push(`Skipped WSOL unwrap: pre-flight simulation rejected (${unwrapSkipReason})`)
+      } else {
+        let sig: string
+        try {
+          sig = await rpcCall<string>(rpcUrl, 'sendTransaction', [
+            toBase64(finalUnwrapTx.wireBytes),
+            { encoding: 'base64', preflightCommitment: 'confirmed', maxRetries: 3 },
+          ])
+        } catch (sendErr) {
+          if (!isDefinitiveRpcRejection(sendErr)) {
+            hadUnconfirmedBroadcast = true
+          }
+          throw sendErr
+        }
+        try {
+          await waitForConfirmation(rpcUrl, sig)
+          signatures.push(sig)
+          details.push(
+            `Unwrapped ${(Number(wsolEntry.amount) / 1e9).toFixed(4)} WSOL → native SOL (${sig})`,
+          )
+        } catch (confErr) {
+          if (!(confErr instanceof TransactionFailedOnChainError)) {
+            hadUnconfirmedBroadcast = true
+          }
+          throw confErr
+        }
       }
     } catch (err) {
       const rawErr = err instanceof Error ? err.message : String(err)
@@ -150,6 +214,7 @@ async function refillSinglePayer(
       action: 'unwrapped_wsol',
       signatures,
       details,
+      ...(hadUnconfirmedBroadcast ? { hadUnconfirmedBroadcast: true } : {}),
     }
   }
 
@@ -625,11 +690,26 @@ async function refillSinglePayer(
             )
             continue
           }
-          const sig = await rpcCall<string>(rpcUrl, 'sendTransaction', [
-            toBase64(signed.wireBytes),
-            { encoding: 'base64', preflightCommitment: 'confirmed', maxRetries: 3 },
-          ])
-          await waitForConfirmation(rpcUrl, sig)
+          let sig: string
+          try {
+            sig = await rpcCall<string>(rpcUrl, 'sendTransaction', [
+              toBase64(signed.wireBytes),
+              { encoding: 'base64', preflightCommitment: 'confirmed', maxRetries: 3 },
+            ])
+          } catch (sendErr) {
+            if (!isDefinitiveRpcRejection(sendErr)) {
+              hadUnconfirmedBroadcast = true
+            }
+            throw sendErr
+          }
+          try {
+            await waitForConfirmation(rpcUrl, sig)
+          } catch (confErr) {
+            if (!(confErr instanceof TransactionFailedOnChainError)) {
+              hadUnconfirmedBroadcast = true
+            }
+            throw confErr
+          }
           signatures.push(sig)
           details.push(
             `Swapped $${usdVal.toFixed(2)} of ${acc.mint.slice(0, 6)}… via ${winner.provider} → native SOL (${sig})`,
@@ -653,6 +733,7 @@ async function refillSinglePayer(
     action: signatures.length > 0 ? 'swapped_fees' : 'no_fees_to_swap',
     signatures,
     details,
+    ...(hadUnconfirmedBroadcast ? { hadUnconfirmedBroadcast: true } : {}),
   }
 }
 
@@ -731,6 +812,7 @@ export async function runAutoRefill(env: Env, cfg: RelayPolicyConfig): Promise<R
     details: reports.flatMap((r) =>
       r.details.map((d) => `[${r.relayerPubkey.slice(0, 6)}] ${d}`),
     ),
+    ...(reports.some((r) => r.hadUnconfirmedBroadcast) ? { hadUnconfirmedBroadcast: true } : {}),
     payers: reports,
   }
 }

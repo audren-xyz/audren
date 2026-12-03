@@ -1176,8 +1176,8 @@ pub(crate) fn compute_memo_scan_dedup_tag_with_key(
     .map(|(_, tag)| tag)
 }
 
-/// Internal Pass 1C pre-filter for full `MemoPage` scans (derives `self_memo_key` from `fvk.nk`).
-#[cfg_attr(not(test), allow(dead_code))]
+/// Internal test helper for full `MemoPage` scans (derives `self_memo_key` from `fvk.nk`).
+#[cfg(test)]
 pub(crate) fn compute_memo_scan_dedup_tag(
     fvk: &FullViewingKey,
     view_tag: [u8; 2],

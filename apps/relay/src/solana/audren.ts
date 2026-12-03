@@ -2,22 +2,16 @@ import {
   ASSET_MODE_PRIVATE,
   ASSET_MODE_PUBLIC,
   AUDREN_PROGRAM_ID as AUDREN_PROGRAM_ID_STR,
-  AUTO_OPEN_MEMO_REM_THRESHOLD,
   AUTO_OPEN_NF_REM_THRESHOLD,
   AUTO_OPEN_SUBROOT_SLOT_THRESHOLD,
   AUTO_OPEN_SUBTREE_REM_THRESHOLD,
   CLASSIC_TOKEN_PROGRAM_ID as CLASSIC_TOKEN_PROGRAM_ID_STR,
-  CU_LIMIT_DEPOSIT,
-  CU_LIMIT_DEPOSIT_HOOK,
   CU_LIMIT_EXEC_VIA_ESCROW_BASE,
   CU_LIMIT_OPEN_PAGE,
   CU_LIMIT_TRANSACT_FULL_EXIT,
   CU_LIMIT_TRANSACT_PRIVATE,
   CU_LIMIT_TRANSACT_WITHDRAW,
   CU_LIMIT_TRANSACT_WITHDRAW_HOOK,
-  CU_LIMIT_TRIP_SOUNDNESS_CANARY,
-  DEFAULT_ROOT_EPOCH_INTERVAL,
-  DYN_MEMO_HEAD_LEN,
   EPOCH_RING_LEN,
   EXEC_EXT_FLAG_NATIVE_SOL_OUT,
   EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS,
@@ -26,12 +20,9 @@ import {
   EXEC_FLAG_NATIVE_SOL_IN,
   EXEC_FLAG_REFUND_LEFTOVER,
   EXEC_FLAG_ZERO_OUTPUT,
-  MAX_ROOT_EPOCH_INTERVAL,
-  MEMO_CT_LEN,
   MEMO_ENTRY_WIRE_LEN,
   MEMO_NOTES_PER_PAGE,
   MEMO_PAGE_LEN,
-  MEMO_PAGE_SCAN_SLICE_LEN,
   NF_PAGE_LEN,
   NF_PER_PAGE,
   NUM_ESCROW_SHARDS,
@@ -46,25 +37,8 @@ import {
   PAUSE_OPEN,
   PAUSE_SOFT,
   PROTOCOL_VERSION,
-  ROOTS_MAGIC,
-  ROOTS_SEED,
-  ROOT_ENTRY_LEN,
-  ROOT_HISTORY_LEN,
   ROOT_RING_EPOCH,
   ROOT_RING_SLOT,
-  ROOT_SNAPSHOT_LEN,
-  RT_OFF_BUMP,
-  RT_OFF_EPOCH_COUNT,
-  RT_OFF_EPOCH_CURSOR,
-  RT_OFF_EPOCH_INTERVAL,
-  RT_OFF_LATEST_SLOT,
-  RT_OFF_POOL_ID,
-  RT_OFF_SAME_SLOT_BUMPED,
-  RT_OFF_SLOT_COUNT,
-  RT_OFF_SLOT_CURSOR,
-  RT_OFF_STABLE_EPOCH_ID,
-  RT_OFF_STABLE_SLOT,
-  RT_OFF_VERSION,
   SLOT_RING_LEN,
   SUBROOTS_PER_PAGE,
   SUBROOT_PAGE_LEN,
@@ -72,28 +46,18 @@ import {
   SUBTREE_PAGE_LEN,
   TAG_DEPOSIT,
   TAG_EXEC_VIA_ESCROW,
-  TAG_INIT_LANE,
-  TAG_INIT_POOL,
   TAG_INIT_ROOT_HISTORY,
   TAG_OPEN_PAGE,
-  TAG_SET_PAUSED,
   TAG_TRANSACT,
-  TAG_TRIP_SOUNDNESS_CANARY,
-  TAG_UPDATE_POOL,
   TOKEN_2022_PROGRAM_ID as TOKEN_2022_PROGRAM_ID_STR,
   VK_ID_DEFAULT,
   WITHDRAW_FLAG_UNWRAP_WSOL,
   WSOL_MINT as WSOL_MINT_STR,
   buildOpenPageInstruction,
   decodeAudrenProgramError,
-  decodeEpochRingEntry,
-  decodeGlobalRootHistory,
   decodeLaneHeader,
-  decodePoolGuardian,
   decodePoolState,
-  decodeSlotRingEntry,
   decodeVaultGuard,
-  decayedVaultGuardUsed,
   deriveEscrowPdaSync,
   deriveGuardianPdaSync,
   deriveLanePdaSync,
@@ -113,17 +77,9 @@ import {
   inspectToken2022UnsafeSelfPay,
   pickRandomEscrowShard,
   planAutoOpenPages,
-  recommendedExecViaEscrowCuLimit,
-  recommendedTransactCuLimit,
-  selectRootSnapshotForNotes,
   tryDecryptAndVerifyX25519StaticMemo,
-  type AutoOpenPageTarget,
-  type DecodedGlobalRootHistory,
   type DecodedLaneHeader,
-  type DecodedPoolState,
   type FullViewingKey,
-  type RootEntry,
-  type RootSnapshotChoice,
 } from '@audren-xyz/sdk'
 import { TRUSTED_FREEZE_AUTHORITY_MINTS } from '../env'
 import {
@@ -147,95 +103,39 @@ export {
   ASSET_MODE_PRIVATE,
   ASSET_MODE_PUBLIC,
   AUDREN_PROGRAM_ID_STR,
-  AUTO_OPEN_MEMO_REM_THRESHOLD,
-  AUTO_OPEN_NF_REM_THRESHOLD,
-  AUTO_OPEN_SUBROOT_SLOT_THRESHOLD,
-  AUTO_OPEN_SUBTREE_REM_THRESHOLD,
-  CU_LIMIT_DEPOSIT,
-  CU_LIMIT_DEPOSIT_HOOK,
   CU_LIMIT_EXEC_VIA_ESCROW_BASE,
   CU_LIMIT_OPEN_PAGE,
   CU_LIMIT_TRANSACT_FULL_EXIT,
   CU_LIMIT_TRANSACT_PRIVATE,
   CU_LIMIT_TRANSACT_WITHDRAW,
   CU_LIMIT_TRANSACT_WITHDRAW_HOOK,
-  CU_LIMIT_TRIP_SOUNDNESS_CANARY,
-  DEFAULT_ROOT_EPOCH_INTERVAL,
-  DYN_MEMO_HEAD_LEN,
-  EPOCH_RING_LEN,
-  EXEC_EXT_FLAG_NATIVE_SOL_OUT,
-  EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS,
-  EXEC_FLAG_EXTENDED,
-  EXEC_FLAG_FEE_ON_OUTPUT,
-  EXEC_FLAG_NATIVE_SOL_IN,
-  EXEC_FLAG_REFUND_LEFTOVER,
-  EXEC_FLAG_ZERO_OUTPUT,
-  MAX_ROOT_EPOCH_INTERVAL,
-  MEMO_CT_LEN,
-  MEMO_ENTRY_WIRE_LEN,
   MEMO_NOTES_PER_PAGE,
   MEMO_PAGE_LEN,
-  MEMO_PAGE_SCAN_SLICE_LEN,
   NF_PAGE_LEN,
   NF_PER_PAGE,
   NUM_ESCROW_SHARDS,
-  NUM_LANES,
   OPEN_PAGE_KIND_MEMO,
-  OPEN_PAGE_KIND_NULLIFIER,
   OPEN_PAGE_KIND_SUBROOT,
   OPEN_PAGE_KIND_SUBTREE,
-  OPEN_PAGE_MEMO_LOOKAHEAD_SLOT,
-  OPEN_PAGE_WIRE_LEN,
   PAUSE_HARD_FREEZE,
   PAUSE_OPEN,
   PAUSE_SOFT,
   PROTOCOL_VERSION,
-  ROOTS_MAGIC,
-  ROOTS_SEED,
-  ROOT_ENTRY_LEN,
-  ROOT_HISTORY_LEN,
-  ROOT_RING_EPOCH,
-  ROOT_RING_SLOT,
-  ROOT_SNAPSHOT_LEN,
-  SLOT_RING_LEN,
   SUBROOTS_PER_PAGE,
   SUBROOT_PAGE_LEN,
   SUBTREE_LEAVES,
   SUBTREE_PAGE_LEN,
   TAG_DEPOSIT,
   TAG_EXEC_VIA_ESCROW,
-  TAG_INIT_LANE,
-  TAG_INIT_POOL,
   TAG_INIT_ROOT_HISTORY,
-  TAG_OPEN_PAGE,
-  TAG_SET_PAUSED,
   TAG_TRANSACT,
-  TAG_TRIP_SOUNDNESS_CANARY,
-  TAG_UPDATE_POOL,
   VK_ID_DEFAULT,
-  WITHDRAW_FLAG_UNWRAP_WSOL,
   decodeAudrenProgramError,
-  decodeEpochRingEntry,
-  decodeGlobalRootHistory,
-  decodeLaneHeader,
-  decodePoolGuardian,
   decodePoolState,
-  decodeSlotRingEntry,
   decodeVaultGuard,
-  decayedVaultGuardUsed,
   deterministicNoteRentFee,
   evaluateVaultGuardOutflow,
   pickRandomEscrowShard,
-  planAutoOpenPages,
-  recommendedExecViaEscrowCuLimit,
-  recommendedTransactCuLimit,
-  selectRootSnapshotForNotes,
-  type AutoOpenPageTarget,
-  type DecodedGlobalRootHistory,
-  type DecodedLaneHeader,
-  type DecodedPoolState,
-  type RootEntry,
-  type RootSnapshotChoice,
 }
 
 export const ELGAMAL_REGISTRY_ID_STR = 'regVYJW7tcT8zipN5YiBvHsvR5jXW1uLFxaHSbugABg'
@@ -273,71 +173,6 @@ export const deriveUnwrapPda = (poolId: number, nf0: Uint8Array) =>
 export const deriveGuardianPda = (poolId = 0) => toPdaBytes(deriveGuardianPdaSync(poolId))
 export const deriveVaultGuardPda = (poolId: number, mint: string | Uint8Array) =>
   toPdaBytes(deriveVaultGuardPdaSync(poolId, mint))
-
-export interface DecodedGlobalRootHistoryHeader {
-  version: number
-  bump: number
-  slotCursor: number
-  poolId: number
-  epochCursor: number
-  slotCount: number
-  epochCount: number
-  sameSlotBumped: boolean
-  latestSlot: bigint
-  stableEpochId: bigint
-  stableSlot: bigint
-  epochInterval: bigint
-}
-
-const ASCII_DECODER = new TextDecoder('ascii')
-
-/**
- * Decode the 64-byte header of a `GlobalRootHistory` (`AUD1RT01`, `10,216 B`) account
- * (works on both full account bytes and 64-byte `dataSlice` fetches).
- */
-export function decodeGlobalRootHistoryHeader(data: Uint8Array): DecodedGlobalRootHistoryHeader {
-  if (data.byteLength < 64 || ASCII_DECODER.decode(data.subarray(0, 8)) !== ROOTS_MAGIC) {
-    throw new Error(`Invalid GlobalRootHistory header (len=${data.byteLength})`)
-  }
-  const version = data[RT_OFF_VERSION]!
-  if (version !== PROTOCOL_VERSION) {
-    throw new Error(`Invalid GlobalRootHistory version=${version} (expected ${PROTOCOL_VERSION})`)
-  }
-  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength)
-  const slotCursor = dv.getUint16(RT_OFF_SLOT_CURSOR, true)
-  const epochCursor = dv.getUint16(RT_OFF_EPOCH_CURSOR, true)
-  const slotCount = dv.getUint16(RT_OFF_SLOT_COUNT, true)
-  const epochCount = dv.getUint16(RT_OFF_EPOCH_COUNT, true)
-  const sameSlotBumpedRaw = data[RT_OFF_SAME_SLOT_BUMPED]!
-  const epochInterval = dv.getBigUint64(RT_OFF_EPOCH_INTERVAL, true)
-  if (
-    slotCount < 1 ||
-    slotCount > SLOT_RING_LEN ||
-    slotCursor >= slotCount ||
-    epochCount < 1 ||
-    epochCount > EPOCH_RING_LEN ||
-    epochCursor >= epochCount ||
-    sameSlotBumpedRaw > 1 ||
-    epochInterval < 1n ||
-    epochInterval > MAX_ROOT_EPOCH_INTERVAL
-  ) {
-    throw new Error('Malformed GlobalRootHistory header counters')
-  }
-  return {
-    version: data[RT_OFF_VERSION]!,
-    bump: data[RT_OFF_BUMP]!,
-    slotCursor,
-    poolId: dv.getUint32(RT_OFF_POOL_ID, true),
-    epochCursor,
-    slotCount,
-    epochCount,
-    sameSlotBumped: sameSlotBumpedRaw !== 0,
-    latestSlot: dv.getBigUint64(RT_OFF_LATEST_SLOT, true),
-    stableEpochId: dv.getBigUint64(RT_OFF_STABLE_EPOCH_ID, true),
-    stableSlot: dv.getBigUint64(RT_OFF_STABLE_SLOT, true),
-    epochInterval,
-  }
-}
 
 function popcount3(mask: number): number {
   return (mask & 1) + ((mask >> 1) & 1) + ((mask >> 2) & 1)
@@ -859,7 +694,12 @@ export function parseTransactMeta(
     vaultGuard = base58Encode(expectedVaultGuard)
     if (unwrapWsol) {
       if (mint !== WSOL_MINT_STR || tokenProgram !== CLASSIC_TOKEN_PROGRAM_ID_STR) return null
-      if (!bytesEqual(accounts[19]!.pubkey, deriveUnwrapPda(poolId, nf0).address)) return null
+      if (
+        !bytesEqual(accounts[19]!.pubkey, deriveUnwrapPda(poolId, nf0).address) ||
+        !accounts[19]!.isWritable
+      ) {
+        return null
+      }
     }
     cursor = minAccs
   }
@@ -1309,7 +1149,6 @@ export function planMissingOpenPageIxs(params: {
     pageSlots,
     pageAccs,
     outputCount = 3,
-    nullifierCount = 2,
     laneCounters,
     alreadyScheduledPdas,
   } = params
@@ -1424,7 +1263,6 @@ export function planMissingOpenPageIxs(params: {
     // Gate `cur + 1` rollover opens strictly to lanes genuinely within rollover distance
     // so an attacker setting `flags = 0x07` at leaf 0 / nf 0 can never trigger premature OpenPage rent drain.
     const clampedOut = Math.max(0, Math.min(4, Math.trunc(outputCount)))
-    const clampedNf = Math.max(0, Math.min(2, Math.trunc(nullifierCount)))
     if (
       clampedOut === 0 &&
       (item.slot === 'outSub' ||
@@ -1438,7 +1276,7 @@ export function planMissingOpenPageIxs(params: {
     }
     if (item.slot === 'nextSub' && expectedSeq > curSub) {
       const subSlot = Number(nextLeaf % BigInt(SUBTREE_LEAVES))
-      if (subSlot + clampedOut < SUBTREE_LEAVES - 12) {
+      if (subSlot < SUBTREE_LEAVES - AUTO_OPEN_SUBTREE_REM_THRESHOLD) {
         return {
           ok: false,
           error: `Premature rollover OpenPage rejected for nextSub (lane ${outLaneId} leaf offset ${subSlot}/${SUBTREE_LEAVES})`,
@@ -1454,7 +1292,7 @@ export function planMissingOpenPageIxs(params: {
       }
     } else if (item.slot === 'nextNf' && expectedSeq > curNf) {
       const nfSlot = Number(nfCount % BigInt(NF_PER_PAGE))
-      if (nfSlot + clampedNf < NF_PER_PAGE - 8) {
+      if (nfSlot < NF_PER_PAGE - AUTO_OPEN_NF_REM_THRESHOLD) {
         return {
           ok: false,
           error: `Premature rollover OpenPage rejected for nextNf (lane ${outLaneId} nf offset ${nfSlot}/${NF_PER_PAGE})`,
@@ -1462,7 +1300,7 @@ export function planMissingOpenPageIxs(params: {
       }
     } else if (pageKind === OPEN_PAGE_KIND_SUBROOT && expectedSeq > curRoot) {
       const subrootSlot = Number(curSub % BigInt(SUBROOTS_PER_PAGE))
-      if (subrootSlot < 280) {
+      if (subrootSlot < AUTO_OPEN_SUBROOT_SLOT_THRESHOLD) {
         return {
           ok: false,
           error: `Premature OpenPage rejected for outRoot (lane ${outLaneId} subroot slot ${subrootSlot}/${SUBROOTS_PER_PAGE})`,

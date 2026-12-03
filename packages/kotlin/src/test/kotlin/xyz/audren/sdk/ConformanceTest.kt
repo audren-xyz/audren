@@ -924,7 +924,7 @@ class ConformanceTest {
 
         // Native 1-call Mode 3 proving from CompactWalletStore + stateless Gateway challenge
         val memo = v.getJSONObject("memo")
-        val gwChal = deriveGatewayHoldingsChallengeFfi("relay.audren.xyz", wsolMintB58, 42uL)
+        val gwChal = deriveGatewayHoldingsChallengeFfi("gateway.audren.xyz", wsolMintB58, 42uL)
         assertEquals(32, gwChal.size)
         val lane2AliceJson =
             """{"finalized_subroots":[],"frontier_sub_seq":0,"frontier_leaves":["$z32","$z32","$z32","$z32","$z32","${memo.getString("commitment_hex")}"],"next_memo_leaf":6,"next_nf_index":0}"""
@@ -943,7 +943,7 @@ class ConformanceTest {
             rootHistoryAccountData = rhRawBytes,
             mint = wsolMintB58,
             minThreshold = nativeThreshold,
-            verifierDomain = "relay.audren.xyz",
+            verifierDomain = "gateway.audren.xyz",
             challenge = gwChal,
             expiresAtUnix = 2_000_000_000uL
         )
@@ -956,7 +956,7 @@ class ConformanceTest {
             programId = pid,
             mint = wsolMintB58,
             minThreshold = nativeThreshold,
-            verifierDomain = "relay.audren.xyz",
+            verifierDomain = "gateway.audren.xyz",
             challenge = gwChal,
             nowUnix = 1_900_000_000uL,
             requireExpiry = true
@@ -979,7 +979,7 @@ class ConformanceTest {
                 rootHistoryAccountData = rhRawBytes,
                 mint = wsolMintB58,
                 minThreshold = nativeThreshold,
-                verifierDomain = "relay.audren.xyz",
+                verifierDomain = "gateway.audren.xyz",
                 challenge = gwChal,
                 expiresAtUnix = 1uL
             )
@@ -991,7 +991,7 @@ class ConformanceTest {
                     programId = pid,
                     mint = wsolMintB58,
                     minThreshold = nativeThreshold,
-                    verifierDomain = "relay.audren.xyz",
+                    verifierDomain = "gateway.audren.xyz",
                     challenge = gwChal
                 )
             )

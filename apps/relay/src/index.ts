@@ -60,6 +60,7 @@ import {
   computeToken2022AtaByteLen,
   decodeAudrenProgramError,
   decodePoolState,
+  decodeVaultGuard,
   deriveEscrowPda,
   deriveLanePda,
   deriveLaneRentVaultPda,
@@ -67,6 +68,7 @@ import {
   deriveRootsPda,
   deriveVaultAuthPda,
   deterministicNoteRentFee,
+  evaluateVaultGuardOutflow,
   listProactiveLookaheadCandidates,
   listReferencedPageSlots,
   pickRandomEscrowShard,
@@ -568,10 +570,8 @@ function corsHeaders(request: Request, allowedOrigins: string[]): Record<string,
   return {
     'access-control-allow-origin': allowOrigin,
     'access-control-allow-methods': 'GET, POST, OPTIONS',
-    'access-control-allow-headers':
-      'content-type, authorization, x-api-key, x-audren-holdings-proof, x-admin-token',
-    'access-control-expose-headers':
-      'retry-after, www-authenticate, payment-required, x-audren-holdings-challenge',
+    'access-control-allow-headers': 'content-type, authorization',
+    'access-control-expose-headers': 'retry-after, www-authenticate',
     'access-control-max-age': '86400',
     'x-content-type-options': 'nosniff',
     'cache-control': 'no-store',
@@ -643,16 +643,18 @@ function parseBoundedU64Decimal(raw: string): bigint | null {
 
 function isDefiniteSendPreflightRejection(err: unknown): boolean {
   if (!(err instanceof SolanaRpcJsonError)) return false
+  const msg = err.message.toLowerCase()
+  if (msg.includes('already been processed')) {
+    return false
+  }
   if (
     err.code === -32002 ||
     err.code === -32003 ||
     err.code === -32600 ||
-    err.code === -32602 ||
-    err.code === -32005
+    err.code === -32602
   ) {
     return true
   }
-  const msg = err.message.toLowerCase()
   return (
     msg.includes('transaction simulation failed') ||
     msg.includes('blockhash not found') ||
@@ -777,8 +779,23 @@ function getRelayerPubkeyForCluster(
 // Route Handlers
 // ============================================================================
 
+function policyConfigErrorResponse(
+  request: Request,
+  cfg: ReturnType<typeof loadPolicyConfig>,
+): Response | null {
+  if (cfg.configErrors.length === 0) return null
+  return json(
+    request,
+    cfg.corsOrigins,
+    { error: 'Relay operator policy configuration is invalid.', code: 'POLICY_ERROR' },
+    503,
+  )
+}
+
 async function handleInfo(request: Request, env: Env): Promise<Response> {
   const cfg = loadPolicyConfig(env)
+  const cfgErrRes = policyConfigErrorResponse(request, cfg)
+  if (cfgErrRes) return cfgErrRes
   const rl = checkReadEndpointRateLimit(request, 'info', 60)
   if (!rl.allowed) {
     return json(
@@ -929,11 +946,10 @@ async function handleInfo(request: Request, env: Env): Promise<Response> {
     },
     allowedPreIxPrograms: Array.from(cfg.allowedPreIxPrograms),
     auditedSwapRouterPrograms: Array.from(cfg.auditedSwapRouterPrograms),
-    selfPayFeeMints: Array.from(cfg.selfPayFeeMints),
     aggregators: listAggregators(env, cfg),
     policy: {
       geoRestricted: false,
-      addressScreening: false,
+      screeningEnabled: false,
       allowPublicOnboardingSubsidy: true,
       allowMicroSubsidy: cfg.allowMicroSwapSubsidy,
       holdingsGate: null,
@@ -954,8 +970,7 @@ async function handleInfo(request: Request, env: Env): Promise<Response> {
       ? {
           nullifierRentLamports: rentSchedule.nullifierRentLamports.toString(),
           nfPageRentPerNfLamports: rentSchedule.nfPageRentPerNfLamports.toString(),
-          noteRentPerLeafLamports: rentSchedule.pageRentPerNoteLamports.toString(),
-          pageRentPerNoteLamports: rentSchedule.pageRentPerNoteLamports.toString(),
+          noteRentPerLeafLamports: rentSchedule.noteRentPerLeafLamports.toString(),
           ataRentLamports: rentSchedule.ataRentLamports.toString(),
           swapBaselineLamports: rentSchedule.swapBaselineLamports.toString(),
         }
@@ -969,7 +984,7 @@ function verifyAdminToken(request: Request, env: Env): 'disabled' | 'unauthorize
   if (!expected) return 'disabled'
   const rawAuthz = request.headers.get('authorization')?.trim() ?? ''
   const bearerMatch = rawAuthz.match(/^Bearer\s+(.+)$/i)
-  const provided = bearerMatch?.[1]?.trim() || request.headers.get('x-admin-token')?.trim() || ''
+  const provided = bearerMatch?.[1]?.trim() || ''
   if (!provided || !timingSafeEqualStrings(provided, expected)) return 'unauthorized'
   return 'ok'
 }
@@ -1029,6 +1044,8 @@ async function handleStats(request: Request, env: Env): Promise<Response> {
 
 async function handleFeeQuote(request: Request, env: Env): Promise<Response> {
   const cfg = loadPolicyConfig(env)
+  const cfgErrRes = policyConfigErrorResponse(request, cfg)
+  if (cfgErrRes) return cfgErrRes
   const rl = checkReadEndpointRateLimit(request, 'fee-quote', 120)
   if (!rl.allowed) {
     return json(
@@ -1045,11 +1062,9 @@ async function handleFeeQuote(request: Request, env: Env): Promise<Response> {
   }
   const u = new URL(request.url)
   const cluster = parseCluster(u.searchParams.get('cluster'), 'mainnet')
-  const rawOp = (u.searchParams.get('op') ?? u.searchParams.get('action') ?? 'withdraw')
-    .trim()
-    .toLowerCase()
+  const rawOp = (u.searchParams.get('op') ?? 'withdraw').trim().toLowerCase()
   let op: AudrenOpKind
-  if (rawOp === 'exec' || rawOp === 'exec_escrow' || rawOp === 'swap') {
+  if (rawOp === 'exec_escrow') {
     op = 'exec_escrow'
   } else if (rawOp === 'transfer') {
     op = 'transfer'
@@ -1414,6 +1429,8 @@ async function handleFeeQuote(request: Request, env: Env): Promise<Response> {
 
 async function handleSwapQuote(request: Request, env: Env): Promise<Response> {
   const cfg = loadPolicyConfig(env)
+  const cfgErrRes = policyConfigErrorResponse(request, cfg)
+  if (cfgErrRes) return cfgErrRes
   const rl = checkReadEndpointRateLimit(request, 'swap-quote', 60)
   if (!rl.allowed) {
     return json(
@@ -1573,9 +1590,17 @@ async function handleSwapQuote(request: Request, env: Env): Promise<Response> {
     }
     const swapPriceMints =
       cluster === 'mainnet'
-        ? cfg.selfPayFeeMints.has(outputMint) && outputMint !== WSOL_MINT_STR
-          ? [WSOL_MINT_STR, outputMint]
-          : [WSOL_MINT_STR]
+        ? Array.from(
+            new Set([
+              WSOL_MINT_STR,
+              ...(cfg.selfPayFeeMints.has(inputMint) && inputMint !== WSOL_MINT_STR
+                ? [inputMint]
+                : []),
+              ...(cfg.selfPayFeeMints.has(outputMint) && outputMint !== WSOL_MINT_STR
+                ? [outputMint]
+                : []),
+            ]),
+          )
         : []
     const prices =
       swapPriceMints.length > 0
@@ -1840,6 +1865,8 @@ async function handleSwapQuote(request: Request, env: Env): Promise<Response> {
 
 async function handleSwapInstructions(request: Request, env: Env): Promise<Response> {
   const cfg = loadPolicyConfig(env)
+  const cfgErrRes = policyConfigErrorResponse(request, cfg)
+  if (cfgErrRes) return cfgErrRes
   const rl = checkReadEndpointRateLimit(request, 'swap-instructions', 60)
   if (!rl.allowed) {
     return json(
@@ -1914,6 +1941,9 @@ async function handleSwapInstructions(request: Request, env: Env): Promise<Respo
   const outputMint = typeof rawOutputMint === 'string' ? rawOutputMint.trim() : ''
   if (!isValidPubkey(inputMint) || !isValidPubkey(outputMint)) {
     return json(request, cfg.corsOrigins, { error: 'Invalid inputMint or outputMint' }, 400)
+  }
+  if (inputMint === outputMint) {
+    return json(request, cfg.corsOrigins, { error: 'inputMint and outputMint must differ' }, 400)
   }
 
   const resolvedShard = resolveShardId(body.shardId)
@@ -2110,14 +2140,8 @@ async function handleSwapInstructions(request: Request, env: Env): Promise<Respo
 
 async function handleRelaySubmit(request: Request, env: Env): Promise<Response> {
   const cfg = loadPolicyConfig(env)
-  if (cfg.configErrors.length > 0) {
-    return json(
-      request,
-      cfg.corsOrigins,
-      { error: 'Relay operator policy configuration is invalid.', code: 'POLICY_ERROR' },
-      503,
-    )
-  }
+  const cfgErrRes = policyConfigErrorResponse(request, cfg)
+  if (cfgErrRes) return cfgErrRes
   const parsed = await readBoundedJson<RelaySubmitRequest>(request, MAX_SUBMIT_BODY_BYTES)
   if (!parsed.ok) {
     return json(
@@ -2383,6 +2407,11 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
 
     const pool0PdaB58 = base58Encode(derivePoolPda(0).address)
     enqueueFetch(pool0PdaB58)
+    const activeVaultGuardB58 =
+      verdict.transactMeta?.vaultGuard ?? verdict.execMeta?.vaultGuardIn ?? null
+    if (activeVaultGuardB58) {
+      enqueueFetch(activeVaultGuardB58)
+    }
 
     for (const entry of verdict.audrenInstructions) {
       enqueueFetch(base58Encode(deriveLanePda(entry.poolId, entry.outLaneId).address))
@@ -2444,12 +2473,24 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
     }
     syncPreAccountsFromCtx(preCtx)
 
+    const singleIxForPause =
+      !verdict.isBatch && verdict.audrenInstructions.length === 1
+        ? verdict.audrenInstructions[0]!
+        : null
+    const isSoftPauseAllowedFullExit =
+      singleIxForPause !== null &&
+      singleIxForPause.tag === TAG_TRANSACT &&
+      singleIxForPause.transactMeta !== null &&
+      singleIxForPause.transactMeta.assetMode === ASSET_MODE_PUBLIC &&
+      singleIxForPause.transactMeta.outputMask === 0 &&
+      singleIxForPause.transactMeta.publicAmountOut > 0n
+
     // Enforce on-chain PoolState.paused immediately after pre-fetch (before OpenPage planning,
     // simulation, or any relayer spend):
-    // - PAUSE_HARD_FREEZE (2): reject ALL submissions (`503 POOL_HARD_FROZEN`, no strike).
+    // - PAUSE_HARD_FREEZE (2): reject ALL submissions (`503 POOL_HARD_FROZEN`, policy throttle only).
     // - PAUSE_SOFT (1): permit ONLY single whole-note full-exit `Transact`
     //   (`ASSET_MODE_PUBLIC && outputMask === 0 && publicAmountOut > 0n`); reject all others
-    //   (`503 POOL_PAUSED`, no strike).
+    //   (`503 POOL_PAUSED`, policy throttle only).
     const prePoolAcc = preAccountInfoMap.get(pool0PdaB58)
     if (prePoolAcc && prePoolAcc.owner === AUDREN_PROGRAM_ID_STR && prePoolAcc.bytes.length > 0) {
       let decodedPrePool: ReturnType<typeof decodePoolState> | null = null
@@ -2465,6 +2506,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
           lockOwner,
           nullifiers: verdict.nullifiers,
           recordFailure: false,
+          recordPolicyThrottle: true,
         })
         lockHeld = false
         return json(
@@ -2478,52 +2520,98 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
           503,
         )
       }
-      if (decodedPrePool && decodedPrePool.paused === PAUSE_SOFT) {
-        const singleIx =
-          !verdict.isBatch && verdict.audrenInstructions.length === 1
-            ? verdict.audrenInstructions[0]!
-            : null
-        const isSoftPauseAllowedFullExit =
-          singleIx !== null &&
-          singleIx.tag === TAG_TRANSACT &&
-          singleIx.transactMeta !== null &&
-          singleIx.transactMeta.assetMode === ASSET_MODE_PUBLIC &&
-          singleIx.transactMeta.outputMask === 0 &&
-          singleIx.transactMeta.publicAmountOut > 0n
-        if (!isSoftPauseAllowedFullExit) {
-          await guard.release({
-            ipHash,
-            cluster,
-            lockOwner,
-            nullifiers: verdict.nullifiers,
-            recordFailure: false,
-          })
-          lockHeld = false
-          return json(
-            request,
-            cfg.corsOrigins,
-            {
-              error:
-                'Pool #0 is currently soft-paused (PAUSE_SOFT); only whole-note full exits (output_mask == 0) remain enabled.',
-              code: 'POOL_PAUSED',
-            },
-            503,
-          )
+      if (decodedPrePool && decodedPrePool.paused === PAUSE_SOFT && !isSoftPauseAllowedFullExit) {
+        await guard.release({
+          ipHash,
+          cluster,
+          lockOwner,
+          nullifiers: verdict.nullifiers,
+          recordFailure: false,
+          recordPolicyThrottle: true,
+        })
+        lockHeld = false
+        return json(
+          request,
+          cfg.corsOrigins,
+          {
+            error:
+              'Pool #0 is currently soft-paused (PAUSE_SOFT); only whole-note full exits (output_mask == 0) remain enabled.',
+            code: 'POOL_PAUSED',
+          },
+          503,
+        )
+      }
+    }
+
+    // Pre-flight per-mint rolling outflow cap (`VaultGuard`) check BEFORE OpenPage planning
+    // or simulation so cap-exceeded submissions short-circuit with `429 OUTFLOW_CAP_EXCEEDED`
+    // and zero RPC simulation waste (with +4-slot grace for confirmation slot advancement).
+    if (
+      activeVaultGuardB58 &&
+      preCtx.slot !== null &&
+      Number.isSafeInteger(preCtx.slot) &&
+      preCtx.slot >= 0
+    ) {
+      const vgAcc = preAccountInfoMap.get(activeVaultGuardB58)
+      if (vgAcc && vgAcc.owner === AUDREN_PROGRAM_ID_STR && vgAcc.bytes.length > 0) {
+        let decodedVg: ReturnType<typeof decodeVaultGuard> | null = null
+        try {
+          decodedVg = decodeVaultGuard(vgAcc.bytes)
+        } catch {
+          // Malformed mock bytes fall through to simulation
+        }
+        if (decodedVg && decodedVg.enabled) {
+          const requestedOutflow = verdict.transactMeta
+            ? verdict.transactMeta.publicAmountOut + verdict.transactMeta.relayerFee
+            : verdict.execMeta
+              ? verdict.execMeta.amountIn +
+                (verdict.execMeta.feeOnOutput ? 0n : verdict.execMeta.relayerFee)
+              : 0n
+          if (requestedOutflow > 0n && requestedOutflow <= U64_MAX) {
+            const evalWithGrace = evaluateVaultGuardOutflow(
+              decodedVg,
+              requestedOutflow,
+              BigInt(preCtx.slot) + 4n,
+            )
+            if (evalWithGrace === null) {
+              await guard.release({
+                ipHash,
+                cluster,
+                lockOwner,
+                nullifiers: verdict.nullifiers,
+                recordFailure: false,
+                recordPolicyThrottle: true,
+              })
+              lockHeld = false
+              return json(
+                request,
+                cfg.corsOrigins,
+                {
+                  error:
+                    'Per-mint rolling outflow cap (VaultGuard) temporarily exceeded; retry shortly or split into a smaller amount.',
+                  code: 'OUTFLOW_CAP_EXCEEDED',
+                  retryAfterSec: 15,
+                },
+                429,
+                { 'retry-after': '15' },
+              )
+            }
+          }
         }
       }
     }
 
     const rentSchedule = liveRentSchedule ?? getCachedLiveRentSchedule(rpcUrl)
-    const nullifierRentFloorUnit = rentSchedule?.nullifierRentLamports ?? 890_880n
-    const laneRentVaultReserveFloor = rentSchedule?.laneRentVaultReserveLamports ?? 1_002_240n
-    const ataRentFloorUnit = rentSchedule?.ataRentLamports ?? 2_039_280n
-    // Exact Mainnet `6960 * (len + 128)` cold-isolate fallback page rents:
-    //   SubtreePage (8,256 B) = 58_352_640n, SubtreeRootPage (9,664 B) = 68_152_320n,
-    //   MemoPage (10,240 B)   = 72_161_280n, NullifierPage (9,664 B)   = 68_152_320n.
-    const subRentFloor = rentSchedule?.subtreePageRentLamports ?? 58_352_640n
-    const srRentFloor = rentSchedule?.subrootPageRentLamports ?? 68_152_320n
-    const memoRentFloor = rentSchedule?.memoPageRentLamports ?? 72_161_280n
-    const nfPageRentFloor = rentSchedule?.nfPageRentLamports ?? 68_152_320n
+    const nullifierRentFloorUnit = rentSchedule?.nullifierRentLamports ?? 650_240n
+    const laneRentVaultReserveFloor = rentSchedule?.laneRentVaultReserveLamports ?? 731_520n
+    const ataRentFloorUnit = rentSchedule?.ataRentLamports ?? 1_488_440n
+    // Exact Mainnet `5_080 * (len + 128)` cold-isolate fallback page rents:
+    //   SubtreePage (8,256 B) = 42_590_720n, SubtreeRootPage (9,664 B) = 49_743_360n,
+    //   MemoPage (10,240 B)   = 52_669_440n, NullifierPage (9,664 B)   = 49_743_360n.
+    const subRentFloor = rentSchedule?.subtreePageRentLamports ?? 42_590_720n
+    const srRentFloor = rentSchedule?.subrootPageRentLamports ?? 49_743_360n
+    const memoRentFloor = rentSchedule?.memoPageRentLamports ?? 52_669_440n
+    const nfPageRentFloor = rentSchedule?.nfPageRentLamports ?? 49_743_360n
 
     // Never compile `CreateIdempotent` for any `setupAtas` entry already proven to exist
     // in `preAccountInfoMap` (closes ATA close-after-simulation TOCTOU rent drain).
@@ -3090,6 +3178,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
         lockOwner,
         nullifiers: verdict.nullifiers,
         recordFailure: !isProtocolPolicyThrottle,
+        recordPolicyThrottle: isProtocolPolicyThrottle,
       })
       lockHeld = false
       // Preserve the innermost `Program <id> failed:` attribution line even when CPI unwind logs exceed 8 lines.
@@ -3117,12 +3206,15 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
         )
       }
       if (isPoolPaused) {
+        const pauseCode = isSoftPauseAllowedFullExit ? 'POOL_HARD_FROZEN' : 'POOL_PAUSED'
         return json(
           request,
           cfg.corsOrigins,
           {
-            error: decodedSimErr.message || 'Shielded pool is currently paused.',
-            code: 'POOL_PAUSED',
+            error: isSoftPauseAllowedFullExit
+              ? 'Pool #0 is cryptographically hard-frozen (PAUSE_HARD_FREEZE); all spends and withdrawals are halted.'
+              : decodedSimErr.message || 'Shielded pool is currently paused.',
+            code: pauseCode,
             logs: attributedLogs,
             unitsConsumed: sim.unitsConsumed,
           },
@@ -3234,7 +3326,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
     const divCeil = (a: bigint, b: bigint) => (a + b - 1n) / b
 
     const poolAcc = preAccountInfoMap.get(pool0PdaB58)
-    let poolNoteRentUnit = rentSchedule?.pageRentPerNoteLamports ?? 0n
+    let poolNoteRentUnit = rentSchedule?.noteRentPerLeafLamports ?? 0n
     let poolNfRentUnit = rentSchedule?.nfPageRentPerNfLamports ?? 0n
     let poolDecodedOk = false
     if (poolAcc && poolAcc.owner === AUDREN_PROGRAM_ID_STR && poolAcc.bytes.length > 0) {
@@ -3512,7 +3604,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       ? 0n
       : simulatedCostLamports > feeEquivalentLamports
         ? simulatedCostLamports - feeEquivalentLamports
-        : requiredSelfPayLamports - feeEquivalentLamports
+        : 0n
 
     // Hard per-tx outflow safety ceiling (protects against runaway sponsored rent creation)
     const maxRawOutflowLamports =
@@ -3672,13 +3764,9 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
     // `waitForConfirmation` (up to ~46s). If a mandatory exact rollover lease was lost to
     // another live request, release the reservation and return `503 LANE_ROLLOVER_BUSY`.
     let proactiveDroppedOnRenew = false
-    const renewOpenPage = (req: Parameters<typeof guard.acquireOpenPageLock>[0]) =>
-      typeof guard.renewOpenPageLock === 'function'
-        ? guard.renewOpenPageLock(req)
-        : guard.acquireOpenPageLock(req)
     if (exactOpenPageLockLease) {
       const exactLeaseSnapshot = exactOpenPageLockLease
-      const exactRenew = await renewOpenPage({
+      const exactRenew = await guard.renewOpenPageLock({
         cluster,
         poolId: exactLeaseSnapshot.poolId,
         laneIds: exactLeaseSnapshot.laneIds,
@@ -3712,7 +3800,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       }
     }
     if (proactiveOpenPageLockLease) {
-      const proRenew = await renewOpenPage({
+      const proRenew = await guard.renewOpenPageLock({
         cluster,
         poolId: proactiveOpenPageLockLease.poolId,
         laneIds: proactiveOpenPageLockLease.laneIds,
@@ -3769,24 +3857,22 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
         // Durable reconciliation: ambiguous broadcast error (timeout, HTTP 5xx, network reset):
         // persist signature + lastValidBlockHeight in RelayGuard so the 2-minute cron reconciles it
         // to exact confirmation, revert-burn, or expiry while holding the reservation & grace lease.
-        if (typeof guard.recordPendingBroadcast === 'function') {
-          await guard
-            .recordPendingBroadcast({
-              signature: deterministicSig,
-              cluster,
-              payerPubkey: relayer.pubkeyB58,
-              ipHash,
-              opKind: verdict.opKind,
-              selfPaying: isSelfPaying,
-              sponsoredLamports: Number(netSponsoredLamports),
-              burnedFeeLamports,
-              lastValidBlockHeight: bhRes.value.lastValidBlockHeight ?? 0,
-              reservationId,
-              nullifiers: verdict.nullifiers,
-              lockOwner,
-            })
-            .catch(() => {})
-        }
+        await guard
+          .recordPendingBroadcast({
+            signature: deterministicSig,
+            cluster,
+            payerPubkey: relayer.pubkeyB58,
+            ipHash,
+            opKind: verdict.opKind,
+            selfPaying: isSelfPaying,
+            sponsoredLamports: Number(netSponsoredLamports),
+            burnedFeeLamports,
+            lastValidBlockHeight: bhRes.value.lastValidBlockHeight ?? 0,
+            reservationId,
+            nullifiers: verdict.nullifiers,
+            lockOwner,
+          })
+          .catch(() => {})
         lockHeld = false
         openPageBroadcasted = true
         return json(
@@ -3804,7 +3890,6 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
             opKind: verdict.opKind,
             instructionCount: verdict.audrenInstructions.length,
             billingMode: isSelfPaying ? 'self_paying' : 'sponsored',
-            feeMode: isSelfPaying ? 'self_paying' : 'sponsored',
             txVersion: txAttempt.signed.version,
             txWireBytes: txAttempt.signed.wireLen,
             accountCount: txAttempt.signed.accountCount,
@@ -3836,8 +3921,9 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
     } catch (confErr) {
       if (confErr instanceof TransactionFailedOnChainError) {
         // Confirmed on-chain revert: relayer burned `5_000 + priorityFeeLamports` with zero fee
-        // return even when quoted `selfPaying: true`. Charge burned fee to `daily_budgets`, record
-        // a failure strike (`failed = 1`), and release `open_page_locks` immediately since no
+        // return. Record a failure strike (`failed = 1`) and debit `daily_revert_burns` (and
+        // `daily_budgets` only when `!isSelfPaying`, never poisoning honest sponsor budgets with
+        // reverted self-pay txs), and release `open_page_locks` immediately since no
         // `LaneRentVault` spend occurred.
         openPageFailedOnChain = true
         await guard
@@ -3849,7 +3935,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
             opKind: verdict.opKind,
             nullifiers: verdict.nullifiers,
             sponsoredLamports: burnedFeeLamports,
-            selfPaying: false,
+            selfPaying: isSelfPaying,
             recordFailure: true,
           })
           .catch(() => {})
@@ -3869,24 +3955,22 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
         // Transaction was broadcast and confirmation timed out transiently — persist it in
         // `pending_broadcasts` so the cron reconciles actual confirmed vs reverted vs expired
         // outcome, and return HTTP 202 with `signature` so the client can track finality directly.
-        if (typeof guard.recordPendingBroadcast === 'function') {
-          await guard
-            .recordPendingBroadcast({
-              signature: sentSig,
-              cluster,
-              payerPubkey: relayer.pubkeyB58,
-              ipHash,
-              opKind: verdict.opKind,
-              selfPaying: isSelfPaying,
-              sponsoredLamports: Number(netSponsoredLamports),
-              burnedFeeLamports,
-              lastValidBlockHeight: bhRes.value.lastValidBlockHeight ?? 0,
-              reservationId,
-              nullifiers: verdict.nullifiers,
-              lockOwner,
-            })
-            .catch(() => {})
-        }
+        await guard
+          .recordPendingBroadcast({
+            signature: sentSig,
+            cluster,
+            payerPubkey: relayer.pubkeyB58,
+            ipHash,
+            opKind: verdict.opKind,
+            selfPaying: isSelfPaying,
+            sponsoredLamports: Number(netSponsoredLamports),
+            burnedFeeLamports,
+            lastValidBlockHeight: bhRes.value.lastValidBlockHeight ?? 0,
+            reservationId,
+            nullifiers: verdict.nullifiers,
+            lockOwner,
+          })
+          .catch(() => {})
         lockHeld = false
         reservationId = undefined
         return json(
@@ -3899,7 +3983,6 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
             opKind: verdict.opKind,
             instructionCount: verdict.audrenInstructions.length,
             billingMode: isSelfPaying ? 'self_paying' : 'sponsored',
-            feeMode: isSelfPaying ? 'self_paying' : 'sponsored',
             txVersion: txAttempt.signed.version,
             txWireBytes: txAttempt.signed.wireLen,
             accountCount: txAttempt.signed.accountCount,
@@ -3939,24 +4022,22 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       try {
         await guard.commit(commitReq)
       } catch {
-        if (typeof guard.recordPendingBroadcast === 'function') {
-          await guard
-            .recordPendingBroadcast({
-              signature: sentSig,
-              cluster,
-              payerPubkey: relayer.pubkeyB58,
-              ipHash,
-              opKind: verdict.opKind,
-              selfPaying: isSelfPaying,
-              sponsoredLamports: Number(netSponsoredLamports),
-              burnedFeeLamports,
-              lastValidBlockHeight: bhRes.value.lastValidBlockHeight ?? 0,
-              reservationId,
-              nullifiers: verdict.nullifiers,
-              lockOwner,
-            })
-            .catch(() => {})
-        }
+        await guard
+          .recordPendingBroadcast({
+            signature: sentSig,
+            cluster,
+            payerPubkey: relayer.pubkeyB58,
+            ipHash,
+            opKind: verdict.opKind,
+            selfPaying: isSelfPaying,
+            sponsoredLamports: Number(netSponsoredLamports),
+            burnedFeeLamports,
+            lastValidBlockHeight: bhRes.value.lastValidBlockHeight ?? 0,
+            reservationId,
+            nullifiers: verdict.nullifiers,
+            lockOwner,
+          })
+          .catch(() => {})
       }
     }
     lockHeld = false
@@ -3995,7 +4076,6 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       opKind: verdict.opKind,
       instructionCount: verdict.audrenInstructions.length,
       billingMode: isSelfPaying ? 'self_paying' : 'sponsored',
-      feeMode: isSelfPaying ? 'self_paying' : 'sponsored',
       txVersion: txAttempt.signed.version,
       txWireBytes: txAttempt.signed.wireLen,
       accountCount: txAttempt.signed.accountCount,
@@ -4159,10 +4239,19 @@ async function runLockedAutoRefill(env: Env, cfg: ReturnType<typeof loadPolicyCo
   if (!acquired) {
     return { skipped: true, reason: 'Another refill run is currently in progress' }
   }
+  let keepGrace = false
   try {
-    return await runAutoRefill(env, cfg)
+    const report = await runAutoRefill(env, cfg)
+    keepGrace = report.hadUnconfirmedBroadcast === true
+    return report
   } finally {
-    await guard.releaseRefillLock({ lockKey: 'global-refill', leaseId }).catch(() => {})
+    await guard
+      .releaseRefillLock({
+        lockKey: 'global-refill',
+        leaseId,
+        ...(keepGrace ? { graceTtlMs: 30_000 } : {}),
+      })
+      .catch(() => {})
   }
 }
 
@@ -4181,6 +4270,8 @@ async function handleAdminRefill(request: Request, env: Env): Promise<Response> 
       { 'www-authenticate': 'Bearer realm="audren-relay-admin"' },
     )
   }
+  const cfgErrRes = policyConfigErrorResponse(request, cfg)
+  if (cfgErrRes) return cfgErrRes
   try {
     const [reconcile, report] = await Promise.all([
       reconcilePendingBroadcasts(env),
@@ -4242,17 +4333,26 @@ export default {
     }
 
     if ((url.pathname === '/' || url.pathname === '/health') && request.method === 'GET') {
-      return json(request, cfg.corsOrigins, {
-        ok: true,
-        spec: 'audren-gateway/v1',
-        version: RELAY_VERSION,
-        service: 'audren-relay',
-        domain: url.host,
-        programId: AUDREN_PROGRAM_ID_STR,
-        rootsPda: base58Encode(deriveRootsPda(0).address),
-        timestamp: new Date().toISOString(),
-        ...(url.pathname === '/' ? { endpoints: RELAY_ENDPOINTS } : {}),
-      })
+      const policyInvalid = cfg.configErrors.length > 0
+      return json(
+        request,
+        cfg.corsOrigins,
+        {
+          ok: !policyInvalid,
+          ...(policyInvalid
+            ? { error: 'Relay operator policy configuration is invalid.', code: 'POLICY_ERROR' }
+            : {}),
+          spec: 'audren-gateway/v1',
+          version: RELAY_VERSION,
+          service: 'audren-relay',
+          domain: url.host,
+          programId: AUDREN_PROGRAM_ID_STR,
+          rootsPda: base58Encode(deriveRootsPda(0).address),
+          timestamp: new Date().toISOString(),
+          ...(url.pathname === '/' ? { endpoints: RELAY_ENDPOINTS } : {}),
+        },
+        policyInvalid ? 503 : 200,
+      )
     }
 
     if (url.pathname === '/v1/info' && request.method === 'GET') {
@@ -4260,6 +4360,8 @@ export default {
     }
 
     if (url.pathname === '/v1/aggregators' && request.method === 'GET') {
+      const cfgErrRes = policyConfigErrorResponse(request, cfg)
+      if (cfgErrRes) return cfgErrRes
       return json(request, cfg.corsOrigins, {
         ok: true,
         defaultAggregator: cfg.defaultAggregator,
@@ -4307,8 +4409,15 @@ export default {
 
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     const cfg = loadPolicyConfig(env)
+    const refillTask =
+      cfg.configErrors.length > 0
+        ? Promise.resolve({
+            skipped: true,
+            reason: 'Relay operator policy configuration is invalid (POLICY_ERROR)',
+          })
+        : runLockedAutoRefill(env, cfg)
     ctx.waitUntil(
-      Promise.all([reconcilePendingBroadcasts(env), runLockedAutoRefill(env, cfg)])
+      Promise.all([reconcilePendingBroadcasts(env), refillTask])
         .then(([reconcile, report]) => {
           console.log('[audren-relay cron]', JSON.stringify({ reconcile, report }))
         })

@@ -6,12 +6,12 @@ import {
   TOKEN_2022_PROGRAM_ID,
   WSOL_MINT,
 } from './constants.js';
-import { deriveAssociatedTokenAddressSync, deriveEscrowPda, toPubkeyBytes } from './pda.js';
-import { AUDREN_AUDITED_SWAP_ROUTERS, type RelayAggregatorId } from './relayer.js';
+import { deriveAssociatedTokenAddressSync, deriveEscrowPdaSync, toPubkeyBytes } from './pda.js';
+import { AUDREN_AUDITED_SWAP_ROUTERS } from './relayer.js';
 import {
   JUPITER_CPI_EXCLUDED_DEXES,
-  prepareEscrowAccounts,
-  type PreparedEscrowAccounts,
+  prepareExecViaEscrowAction,
+  type PreparedExecAction,
   type RouterSwapInstruction,
 } from './swap.js';
 
@@ -29,7 +29,7 @@ import {
  * (`workerd`), Node.js 22+, Bun, Deno, and browser compatibility.
  */
 
-export type SwapAggregatorId = RelayAggregatorId;
+export type SwapAggregatorId = 'jupiter' | 'bedrock' | 'dflow' | 'titan' | 'okx' | 'bloxroute';
 export type SwapAggregatorSelection = SwapAggregatorId | 'auto' | (string & {});
 
 export const SINGLE_HOP_ROUTER_CU_HEADROOM = 350_000;
@@ -370,7 +370,7 @@ export interface AudrenPlannedPrivateSwap {
   quote: NormalizedSwapQuote;
   candidates: SwapQuoteCandidate[];
   instructions: NormalizedSwapInstructions;
-  prepared: PreparedEscrowAccounts;
+  prepared: PreparedExecAction;
 }
 
 export interface JupiterAdapterConfig {
@@ -422,7 +422,7 @@ export interface BedrockAdapterConfig {
 export interface BloxrouteAdapterConfig {
   /**
    * bloXroute Solana Aggregator API base URL.
-   * Defaults to `https://api.blox.ag` when `authHeader`/`apiKey` is provided,
+   * Defaults to `https://api.blox.ag` when `authHeader` is provided,
    * or `https://api-dev.blox.ag` when `usePublicTestingEndpoint: true`.
    */
   apiUrl?: string;
@@ -430,8 +430,6 @@ export interface BloxrouteAdapterConfig {
    * bloXroute `Authorization` header token (sent verbatim with NO `Bearer` prefix).
    */
   authHeader?: string;
-  /** Alias for `authHeader` (also sent verbatim as `Authorization: <key>`). */
-  apiKey?: string;
   /**
    * Explicitly opt into bloXroute's keyless public testing endpoint (`https://api-dev.blox.ag`)
    * when neither `apiUrl` nor `authHeader` is configured.
@@ -2693,7 +2691,7 @@ function assertOnlyEscrowSigns(
 
 export function createBloxrouteSwapAdapter(config: BloxrouteAdapterConfig = {}): SwapAggregatorAdapter {
   const fetchImpl = config.fetchImpl ?? defaultFetchImpl;
-  const authHeader = config.authHeader?.trim() || config.apiKey?.trim() || '';
+  const authHeader = config.authHeader?.trim() || '';
   const rawUrl = config.apiUrl?.trim() ?? '';
   const usePublicTesting = config.usePublicTestingEndpoint === true;
   const platformFeeMode: 'outputMint' | 'inputMint' =
@@ -2724,7 +2722,7 @@ export function createBloxrouteSwapAdapter(config: BloxrouteAdapterConfig = {}):
       validateQuoteParams(req);
       if (!this.isConfigured()) {
         throw new Error(
-          'bloXroute adapter not configured (set authHeader/apiKey, apiUrl, or usePublicTestingEndpoint: true)',
+          'bloXroute adapter not configured (set authHeader, apiUrl, or usePublicTestingEndpoint: true)',
         );
       }
       if (!req.escrowPubkey) {
@@ -3074,14 +3072,12 @@ export interface SwapRouterEnvLike {
   BEDROCK_API_URL?: string;
   BEDROCK_API_KEY?: string;
   BEDROCK_SIGNING_KEY?: string;
-  ORDER_OS_SIGNING_KEY?: string;
   BEDROCK_JWT_KID?: string;
   BEDROCK_JWT_ISS?: string;
   BEDROCK_JWT_AUD?: string;
   BEDROCK_JWT_SUB?: string;
   BLOXROUTE_API_URL?: string;
   BLOXROUTE_AUTH_HEADER?: string;
-  BLOXROUTE_API_KEY?: string;
   ENABLED_AGGREGATORS?: string;
   DEFAULT_AGGREGATOR?: string;
   /** Optional comma-separated list of approved swap router program IDs (defaults to `AUDREN_AUDITED_SWAP_ROUTERS`). */
@@ -3154,7 +3150,7 @@ export class AudrenSwapRouter {
       bedrock: {
         apiUrl: env.BEDROCK_API_URL,
         apiKey: env.BEDROCK_API_KEY,
-        signingKey: env.BEDROCK_SIGNING_KEY?.trim() || env.ORDER_OS_SIGNING_KEY?.trim(),
+        signingKey: env.BEDROCK_SIGNING_KEY?.trim(),
         jwtKeyId: env.BEDROCK_JWT_KID,
         jwtIssuer: env.BEDROCK_JWT_ISS,
         jwtAudience: env.BEDROCK_JWT_AUD,
@@ -3163,7 +3159,6 @@ export class AudrenSwapRouter {
       bloxroute: {
         apiUrl: env.BLOXROUTE_API_URL,
         authHeader: env.BLOXROUTE_AUTH_HEADER,
-        apiKey: env.BLOXROUTE_API_KEY,
       },
       ...(enabledProviders && enabledProviders.length > 0 ? { enabledProviders } : {}),
       ...(defaultRaw ? { defaultProvider: defaultRaw as SwapAggregatorSelection } : {}),
@@ -3246,7 +3241,7 @@ export class AudrenSwapRouter {
     validateQuoteParams(req);
     const escrowPubkey =
       req.escrowPubkey ??
-      (await deriveEscrowPda(req.poolId ?? 0, req.shardId ?? 0, req.programId ?? AUDREN_PROGRAM_ID))
+      deriveEscrowPdaSync(req.poolId ?? 0, req.shardId ?? 0, req.programId ?? AUDREN_PROGRAM_ID)
         .address;
     const adapterReq: SwapAdapterQuoteRequest = {
       ...req,
@@ -3490,9 +3485,10 @@ export class AudrenSwapRouter {
         }
       : winner;
 
-    const prepared = await prepareEscrowAccounts({
+    const prepared = prepareExecViaEscrowAction({
       poolId: req.poolId,
       shardId: req.shardId,
+      targetProgram: instructions.swapInstruction.programId,
       inputMint: req.inputMint,
       outputMint: req.outputMint,
       inputTokenProgram: req.inputTokenProgram,
@@ -3501,6 +3497,25 @@ export class AudrenSwapRouter {
       extraWritablePubkeys: req.extraWritablePubkeys,
       programId,
     });
+
+    if (prepared.escrowInAta === null || prepared.escrowOutAta === null) {
+      throw new Error(
+        `planPrivateSwap requires canonical escrowInAta and escrowOutAta (provider=${effectiveQuote.provider})`,
+      );
+    }
+    const routerAccountPubkeys = new Set(
+      instructions.swapInstruction.accounts.map((acc) => acc.pubkey),
+    );
+    if (!routerAccountPubkeys.has(prepared.escrowInAta)) {
+      throw new Error(
+        `${effectiveQuote.provider} swap instruction accounts missing canonical escrowInAta (${prepared.escrowInAta})`,
+      );
+    }
+    if (!routerAccountPubkeys.has(prepared.escrowOutAta)) {
+      throw new Error(
+        `${effectiveQuote.provider} swap instruction accounts missing canonical escrowOutAta (${prepared.escrowOutAta})`,
+      );
+    }
 
     return {
       provider: effectiveQuote.provider,

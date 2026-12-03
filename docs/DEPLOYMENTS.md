@@ -47,12 +47,44 @@ Mainnet releases use deterministic Linux/Docker builds via the Solana Foundation
 | **GitHub Release** | [`v1.6.0`](https://github.com/audren-xyz/audren/releases/tag/v1.6.0) |
 | **Explorer / OtterSec Status** | [Mainnet Verified Build](https://explorer.solana.com/address/AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3/verified-build) · [`verify.osec.io`](https://verify.osec.io/status/AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3) |
 
+## Active Pool #0 Blast-Radius Controls (`PoolGuardian` & `VaultGuard`)
+
+Both Mainnet and Devnet Pool #0 (`5Bvt5f5QMfsVb9TyX8bzkRMvAX6JSWwRtnymGveF9U3G`) run active on-chain `PoolGuardian` (`AUD1GD01`) and per-mint `VaultGuard` (`AUD1VG01`) rolling token-bucket outflow caps (verified finalized on-chain Dec 3, 2026):
+
+- **Dedicated pause-only `PoolGuardian` signer:** `LGTbuMZfJGmLxQ1bTKRhNQ2QzwqcKZgAqKEyhGAgtA2` (`authority_epoch = 0`, strictly distinct from pool authority `3WzAUVNX5tm9gJWS2Y2Vg3wMnAtTm23fFX2jHaYy67bV`; permitted ONLY to escalate `PAUSE_OPEN (0) -> PAUSE_SOFT (1) -> PAUSE_HARD_FREEZE (2)`; unpausing remains exclusive to pool authority).
+- **Canonical `PoolGuardian` PDA (Pool #0, Mainnet & Devnet):** `9i5Fpw4vd7YSdxfyEtnaLwPiHqrRfozkBXNo5m8cYLwV` (bump `254`).
+- **Rolling window:** `window_slots = 216,000` (`~24 h` at `400 ms` slots / `~12.9 h` at `215 ms` Alpenglow slots), enforced atomically on every `Transact(PUBLIC)` and `ExecViaEscrow` (`OutflowCapExceeded = 6033`).
+
+### Mainnet Pool #0 (`UpdatePool` actions 4 & 5 — Slot `477,127,016`)
+
+Finalized transaction: `2iQCMsiYamEmZwia2ufKuJm6FGU1p5Nw4U1LdmnMEhfucSB56ASZ1ZFffYYKS9o51rY6jozrZjqnKvn5bXM8CTvp`
+
+| Asset | Mint | `VaultGuard` PDA (`audren_guard`) | Bump | Rolling Window Cap (`216,000` slots) | Single-Tx Cap |
+|---|---|---|---|---|---|
+| **WSOL** | `So11111111111111111111111111111111111111112` | `FDzK34ua5WzDsaRzQ94xje16eJ456KcAZU1MTew79c7p` | `255` | `500 SOL` | `100 SOL` |
+| **USDC** | `EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v` | `Awx5fvqFvDKPhRV4pknamsWURAL3sHJf29F1SnLEotp3` | `255` | `100,000 USDC` | `25,000 USDC` |
+| **USDT** | `Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB` | `DkRZoJZYjMp2qGnrfryG2SEqbTFBprhnPhEJ5RdRm5NM` | `252` | `100,000 USDT` | `25,000 USDT` |
+| **PYUSD** *(Token-2022)* | `2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo` | `8Q93QDK7QM7aEFitvT9EAFeAAEGJDUzgU8cCLH1oA6Md` | `255` | `100,000 PYUSD` | `25,000 PYUSD` |
+| **EURC** | `HzwqbKZw8HxMN6bF2yFZNrht3c2iXXzpKcFu7uBEDKtr` | `Gzu2qafUg4YetNhBmSCzHLwh36fkL2J4xBCYquB5uL71` | `254` | `100,000 EURC` | `25,000 EURC` |
+| **JitoSOL** | `J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn` | `AYuMYGggDzXSVJZEXZabkVGPJSPjWD4kZcPTDGxEvTAr` | `255` | `500 JitoSOL` | `100 JitoSOL` |
+| **JLP** | `27G8MtK7VtTcCHkpASjSDdkWWYfoqT6ggEuKidVJidD4` | `EyHEkpntacXLEA33U9JiJXLo8FULSdwDkD85TmB3ZkVt` | `250` | `25,000 JLP` | `5,000 JLP` |
+
+### Devnet Pool #0 (`UpdatePool` actions 4 & 5 — Slot `529,163,450`)
+
+Finalized transaction: `5mMH5aZWSwLyNbTK7VF3kigpzUWeBh1WQeMo2Ygxzyk6ns2NqVQrkSYZTDCunMGHHeAHS8z11FBCU6pQgN8Qasdd`
+
+| Asset | Mint | `VaultGuard` PDA (`audren_guard`) | Bump | Rolling Window Cap (`216,000` slots) | Single-Tx Cap |
+|---|---|---|---|---|---|
+| **WSOL** | `So11111111111111111111111111111111111111112` | `FDzK34ua5WzDsaRzQ94xje16eJ456KcAZU1MTew79c7p` | `255` | `500 SOL` | `100 SOL` |
+| **USDC (Devnet)** | `4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU` | `HsYoAY7k2z6mvrWumwsaYLtssaa7FajhRBBdk3NZ9E3s` | `253` | `100,000 USDC` | `25,000 USDC` |
+
 ## Empirically Verified Mainnet & Devnet Transactions (`v1.6.0`)
 
 The latest deterministic `sBPFv3` binary (`ae01c9b67cff9e58e99866b6652665e070bd4318`, `194,496 B`, Pinocchio `0.12.0` SIMD-0449 `r2` with Track 1 on-chain BN254 blast-radius protection: `PoolGuardian`, per-mint `VaultGuard` outflow caps, tri-state `PAUSE_OPEN`/`PAUSE_SOFT`/`PAUSE_HARD_FREEZE`, and permissionless `TripSoundnessCanary`) was deployed at Mainnet slot `477,052,804` (verified via OtterSec `verify.osec.io` and 21/21 LiteSVM `0.18.3` E2E suites against the exact compiled ELF). Pool #0 bootstrap (`InitPool`, `InitRootHistory`) and the 15 historical `v1.3.0` Mainnet verification flow transactions below (slots `473,479,958–473,481,303`, sharing the same Pool #0 PDA, frozen Groth16 verifying key, and `PROTOCOL_VERSION = 1` wire format) are recorded in `apps/web/lib/protocol.ts`:
 
 | Flow | Instruction & Mode | Mainnet Slot | CU | Transaction Signature |
 |---|---|---|---|---|
+| **Pool #0 `PoolGuardian` + 7 `VaultGuard` Caps** | Tag 8 `UpdatePool` (actions 4 & 5: dedicated guardian + WSOL/USDC/USDT/PYUSD/EURC/JitoSOL/JLP caps) | `477,127,016` | — | `2iQCMsiYamEmZwia2ufKuJm6FGU1p5Nw4U1LdmnMEhfucSB56ASZ1ZFffYYKS9o51rY6jozrZjqnKvn5bXM8CTvp` |
 | **Program Upgrade (`v1.6.0`, current `ae01c9b`)** | `BPFLoaderUpgradeable` deterministic ELF (`194,496 B`, Track 1 `PoolGuardian`/`VaultGuard`/`TripSoundnessCanary`) | `477,052,804` | — | `5nCtmLdkHihr2WM3ERmb77mFuRXRo7Cdo9F9Lukj8QsBrved4GdRVj6miaMgMnqutGwc9aJcPNdGEtkXpAZc3oBD` |
 | **Prior Program Upgrade (`v1.5.1`, `0bb655b`)** | `BPFLoaderUpgradeable` deterministic ELF (`172,632 B`, Pinocchio `0.12.0` SIMD-0449 `r2`) | `476,516,707` | — | `5PzzSN7DdXDQFYEj3i6sFPgZjDekXAF4PJf8P42ofXFWTHZt5okBo24bASjrgstJ2mXZLrEY5TLeSxBeX9ab6J1V` |
 | **Prior Program Upgrade (`v1.5.0`, `047c314`)** | `BPFLoaderUpgradeable` deterministic ELF (`175,008 B`, protocol-neutral `ExecViaEscrow`) | `475,987,752` | — | `4yfEnJ4BYwJYQ1MA9attiw98NuvuVqLkSzZq7A3D692Y27PLMmFj6ARRstVRcdx7mJMdwCeGGVrKae9mgYq7QfGM` |
@@ -77,7 +109,8 @@ The latest deterministic `sBPFv3` binary (`ae01c9b67cff9e58e99866b6652665e070bd4
 | **Session Wallet `B_0` Zero-SOL Fund** | Tag 5 `Transact` (`WITHDRAW_FLAG_UNWRAP_WSOL`, relayed, 0 user signers) | `473,481,297` | `152,960` | `5M9PcjyJjQR8RBk13YhSqZkFoKtRXiVn9E5bGUaAm23QRPmribb3KoVuCQAehF4TKn44YQUULAERXd8oWnYTrZ5v` |
 | **Session Wallet `B_0` Zero-Dust Sweep** | Tag 3 `Deposit` (`DEPOSIT_FLAG_NATIVE_SOL \| DEPOSIT_FLAG_FEE_FROM_AMOUNT`, `0` lamports left) | `473,481,303` | `52,964` | `SQgWxMmLYHbDGAk2hcTWcHNhQBXxXLUaZ2qjo3P3SyNdFMNfZV1URu2omgCLUmnxf4AJc4aLGsA4HryBkX1Z5Ns` |
 
-**Devnet reference transactions (`slot 529,076,776`, matching `apps/web/lib/protocol.ts`):**
+**Devnet reference transactions (`slot 529,076,776` deploy, `slot 529,163,450` guardrails, matching `apps/web/lib/protocol.ts`):**
+- Pool #0 `PoolGuardian` + WSOL/USDC `VaultGuard` (`UpdatePool` actions 4 & 5, slot `529,163,450`): `5mMH5aZWSwLyNbTK7VF3kigpzUWeBh1WQeMo2Ygxzyk6ns2NqVQrkSYZTDCunMGHHeAHS8z11FBCU6pQgN8Qasdd`
 - Program deploy (`v1.6.0`): `2vwyActWqAoZYHn7mEoy9FabyRMEbD8Qx9SXVWPXDx71xSbA9RLmY3XVTLTArg5ejnFxhCS9QiHskgRMepzTZS19`
 - `InitRootHistory`: `4omckSRcLCfjoW3WXr9sfDwvdcxsVAPtzpXgPQJDfqdnn1bnCMTNeJfwNJmeUfzfeCVn6CwSngidwczPa686Dwzz`
 - Native SOL Deposit (`53,899 CU`): `61DKgFYnQTGQ6XTd7sZDZxA88AGTPi9178yNNjVQMqJypeMRwWy2oA9out1ufWuzjf2G8dUssb6CTnUPiEX5HShw`
@@ -130,5 +163,5 @@ Audren is permissionless and gateway-agnostic — you may use direct self-pay tr
 | Service | Endpoint | Public Signer Address |
 |---|---|---|
 | **Reference Web App** | `https://audren.xyz` | — (holds no Mainnet fee-payer key) |
-| **Reference Gateway (Mainnet, `audren-gateway/v1`)** | `https://gateway.audren.xyz` *(standalone `audren-xyz/gateway`, GeoIP + signed OFAC screening, default `AUDREN_DEFAULT_GATEWAY_URL` / `AUDREN_DEFAULT_RELAY_URL`)* | `H2JcTKgrP5Hqj7v2hTuz5u6Tt1VB8yrznotT62hhp3vY` |
+| **Reference Gateway (Mainnet, `audren-gateway/v1`)** | `https://gateway.audren.xyz` *(standalone `audren-xyz/gateway`, GeoIP + signed OFAC screening, default `AUDREN_DEFAULT_GATEWAY_URL`)* | `H2JcTKgrP5Hqj7v2hTuz5u6Tt1VB8yrznotT62hhp3vY` |
 | **Reference Gateway (Devnet, `audren-gateway/v1`)** | `https://devnet-gateway.audren.xyz` *(standalone `audren-xyz/gateway`, GeoIP + signed OFAC screening)* | `G3tGgntjaDAcamZX2Jcgn616PrjArKYdGXv5C13MzMP` |

@@ -156,12 +156,6 @@
   animation-delay: calc((var(--i) - 15) * 110ms);
 }
 
-.cell[data-match='true'] {
-  background: var(--vault);
-  border-color: var(--vault);
-  box-shadow: 0 0 0 2px var(--vault-tint), 0 0 0 3.5px var(--vault);
-}
-
 .noteGrid[data-pulse='on'] .cell[data-filled='true'] {
   animation: cellPulse 1.25s ease-in-out both;
   animation-delay: calc(var(--i) * 38ms);

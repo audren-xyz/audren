@@ -230,7 +230,7 @@
   gap: 6px;
 }
 
-.scanLegend i {
+.scanLegend span {
   display: inline-block;
   width: 10px;
   height: 10px;
@@ -238,12 +238,12 @@
   margin-left: 6px;
 }
 
-.scanLegend i[data-kind='skip'] {
+.scanLegend span[data-kind='skip'] {
   background: var(--bone);
   border: 1px solid var(--rule);
 }
 
-.scanLegend i[data-kind='hit'] {
+.scanLegend span[data-kind='hit'] {
   background: var(--vault);
 }
 
@@ -484,9 +484,6 @@
   padding: 24px;
   background: var(--carbon);
   color: var(--paper);
-}
-
-.attackPicker {
   --c-ink: var(--paper);
   --c-track: rgba(244, 241, 234, 0.3);
 }
@@ -601,11 +598,6 @@
   color: var(--muted);
   text-decoration: line-through;
   text-decoration-color: var(--rule);
-}
-
-.check em {
-  font-style: normal;
-  color: var(--muted);
 }
 
 .checkIcon {

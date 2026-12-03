@@ -827,6 +827,29 @@ export function computeTransactCtxHash(params: {
   }
   assertU64(params.publicAmountOut, 'publicAmountOut');
   assertU64(params.relayerFeeAmount, 'relayerFeeAmount');
+  if (params.assetMode === ASSET_MODE_PUBLIC && params.publicAmountOut === 0n) {
+    throw new RangeError('ASSET_MODE_PUBLIC requires publicAmountOut > 0');
+  }
+  if (
+    params.assetMode === ASSET_MODE_PRIVATE &&
+    (params.publicAmountOut > 0n || params.relayerFeeAmount > 0n)
+  ) {
+    throw new RangeError('ASSET_MODE_PRIVATE requires publicAmountOut === 0n and relayerFeeAmount === 0n');
+  }
+  const expectedMemosLen =
+    ((params.outputMask & 1) + ((params.outputMask >> 1) & 1) + ((params.outputMask >> 2) & 1)) *
+    MEMO_ENTRY_WIRE_LEN;
+  // Exact equality is enforced in `buildTransactInstruction`; here we require whole 106-byte memo
+  // entries bounded by `popcount(outputMask) * 106` (preserving compatibility with frozen
+  // `spec/test-vectors.json` `transact_private_ctx_hash_hex` & `groth16.proof_192_hex`).
+  if (
+    params.memosBytes.byteLength % MEMO_ENTRY_WIRE_LEN !== 0 ||
+    params.memosBytes.byteLength > expectedMemosLen
+  ) {
+    throw new RangeError(
+      `memosBytes length must be a multiple of ${MEMO_ENTRY_WIRE_LEN} and <= popcount(outputMask) * ${MEMO_ENTRY_WIRE_LEN} (${expectedMemosLen}), got ${params.memosBytes.byteLength}`,
+    );
+  }
   const programBytes = toPubkeyBytes(params.programId ?? AUDREN_PROGRAM_ID);
   if (params.publicAmountOut > 0n && !params.recipient) {
     throw new Error('recipient is required when publicAmountOut > 0');
@@ -1428,6 +1451,9 @@ export function buildTransactInstruction(params: {
 }): AudrenInstruction {
   assertLen(params.proof192, GROTH16_PROOF_LEN, 'proof192');
   assertLen(params.nf0, 32, 'nf0');
+  if (isAllZero32(params.nf0)) {
+    throw new RangeError('nf0 must not be all-zero');
+  }
   assertLen(params.nf1, 32, 'nf1');
   assertLen(params.cm0, 32, 'cm0');
   assertLen(params.cm1, 32, 'cm1');
@@ -1465,6 +1491,15 @@ export function buildTransactInstruction(params: {
   }
   assertU64(params.publicAmountOut, 'publicAmountOut');
   assertU64(params.relayerFeeAmount, 'relayerFeeAmount');
+  if (params.assetMode === ASSET_MODE_PUBLIC && params.publicAmountOut === 0n) {
+    throw new RangeError('ASSET_MODE_PUBLIC requires publicAmountOut > 0');
+  }
+  if (
+    params.assetMode === ASSET_MODE_PRIVATE &&
+    (params.publicAmountOut > 0n || params.relayerFeeAmount > 0n)
+  ) {
+    throw new RangeError('ASSET_MODE_PRIVATE requires publicAmountOut === 0n and relayerFeeAmount === 0n');
+  }
   if (params.publicAmountOut > 0n && !params.recipient) {
     throw new Error('recipient is required when publicAmountOut > 0');
   }
@@ -1656,6 +1691,9 @@ export function buildExecViaEscrowInstruction(params: {
 }): AudrenInstruction {
   assertLen(params.proof192, GROTH16_PROOF_LEN, 'proof192');
   assertLen(params.nf0, 32, 'nf0');
+  if (isAllZero32(params.nf0)) {
+    throw new RangeError('nf0 must not be all-zero');
+  }
   assertLen(params.nf1, 32, 'nf1');
   assertLen(params.cm0, 32, 'cm0');
   assertLen(params.cm1, 32, 'cm1');
@@ -2164,24 +2202,4 @@ export function buildTripSoundnessCanaryInstruction(params: {
 /** Recommended Compute Unit limit for `TripSoundnessCanary` (`TAG_TRIP_SOUNDNESS_CANARY = 0x09`). */
 export function recommendedCuLimitTripSoundnessCanary(): number {
   return CU_LIMIT_TRIP_SOUNDNESS_CANARY;
-}
-
-/** Tag 8 convenience builder for `UPDATE_POOL_PARAMS` (`22 B`: `noteRentFee`, `nfRentFee`). */
-export function buildUpdatePoolParamsInstruction(params: {
-  programId?: string;
-  authority: string;
-  poolId: number;
-  noteRentFee: bigint;
-  nfRentFee: bigint;
-}): AudrenInstruction {
-  return buildUpdatePoolInstruction({
-    programId: params.programId,
-    signer: params.authority,
-    poolId: params.poolId,
-    action: {
-      kind: 'params',
-      noteRentFee: params.noteRentFee,
-      nfRentFee: params.nfRentFee,
-    },
-  });
 }

@@ -1,11 +1,11 @@
 'use client'
 
-import { Check, KeyRound, Lock } from 'lucide-react'
+import { KeyRound, Lock } from 'lucide-react'
 import m from './motion.module.css'
 import s from './PoolScene.module.css'
 import { dockStyle, useDocks, usePhase } from './useDocks'
 
-export type PoolCaseId = 'pay' | 'swap' | 'withdraw' | 'receipt'
+type PoolCaseId = 'pay' | 'swap' | 'withdraw' | 'receipt'
 
 type Dock = 'device' | 'pool' | 'poolL' | 'poolR' | 'outA' | 'outB'
 type Tone = 'sealed' | 'proof' | 'public' | 'fee' | 'key'
@@ -37,8 +37,6 @@ interface StepDef {
   spend?: number
   /** Fresh sealed notes appended when this step settles. */
   append?: number
-  /** A single on-chain commitment is matched (receipt check). */
-  match?: boolean
   device: { note: string; detail?: string; keyNote?: string }
   outA?: BoxCopy
   outB: BoxCopy
@@ -47,7 +45,6 @@ interface StepDef {
 const POOL_NOTES = 15
 const POOL_SLOTS = 18
 const BASE_SPENT = 5
-const MATCH_CELL = 6
 
 const SCENES: Record<PoolCaseId, readonly [StepDef, StepDef, StepDef]> = {
   pay: [
@@ -246,7 +243,6 @@ export function PoolScene({
     }
   })
   const newSpentFrom = BASE_SPENT + steps.slice(0, step).reduce((n, st) => n + (st.spend ?? 0), 0)
-  const matched = def.match && settled
   const twoBoxes = Boolean(def.outA)
 
   return (
@@ -285,18 +281,14 @@ export function PoolScene({
             {Array.from({ length: POOL_SLOTS }, (_, idx) => {
               const filled = idx < POOL_NOTES + appended
               const fresh = idx >= POOL_NOTES && filled
-              const isMatch = matched && idx === MATCH_CELL
               return (
                 <span
                   key={idx}
                   className={s.cell}
                   data-filled={filled ? 'true' : 'false'}
                   data-fresh={fresh ? 'true' : 'false'}
-                  data-match={isMatch ? 'true' : 'false'}
                   style={{ '--i': idx } as React.CSSProperties}
-                >
-                  {isMatch ? <Check size={11} /> : null}
-                </span>
+                />
               )
             })}
           </div>

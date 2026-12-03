@@ -7,7 +7,7 @@ import m from './motion.module.css'
 import r from './EscrowRail.module.css'
 import { dockStyle, useDocks, usePhase } from './useDocks'
 
-export interface RailFlow {
+interface RailFlow {
   id: string
   tab: string
   /** The two public middle stops. */
@@ -18,7 +18,7 @@ export interface RailFlow {
   caption: string
 }
 
-export const RAIL_FLOWS: readonly RailFlow[] = [
+const RAIL_FLOWS: readonly RailFlow[] = [
   {
     id: 'dex',
     tab: 'DEX swap',

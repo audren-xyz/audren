@@ -35,7 +35,8 @@ async function signOkxHeaders(
 ): Promise<Record<string, string>> {
   const timestamp = new Date().toISOString().replace(/\.\d{3}Z$/, '.000Z')
   const prehash = `${timestamp}${method.toUpperCase()}${requestPath}${queryString}`
-  const keyBytes = new Uint8Array(utf8(env.OKX_SECRET_KEY ?? ''))
+  const secretKey = (env.OKX_SECRET_KEY ?? '').trim()
+  const keyBytes = new Uint8Array(utf8(secretKey))
   const prehashBytes = new Uint8Array(utf8(prehash))
   const key = await crypto.subtle.importKey(
     'raw',
@@ -46,10 +47,10 @@ async function signOkxHeaders(
   )
   const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, prehashBytes))
   return {
-    'OK-ACCESS-KEY': env.OKX_API_KEY ?? '',
+    'OK-ACCESS-KEY': (env.OKX_API_KEY ?? '').trim(),
     'OK-ACCESS-SIGN': toBase64(sig),
     'OK-ACCESS-TIMESTAMP': timestamp,
-    'OK-ACCESS-PASSPHRASE': env.OKX_PASSPHRASE ?? '',
+    'OK-ACCESS-PASSPHRASE': (env.OKX_PASSPHRASE ?? '').trim(),
     accept: 'application/json',
   }
 }
@@ -168,7 +169,7 @@ export const okxAdapter: AggregatorAdapter = {
         redirect: 'manual',
         signal: AbortSignal.timeout(10_000),
       })
-      if (res.status >= 300 && res.status < 400) {
+      if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
         await res.body?.cancel?.().catch(() => {})
         throw new Error(`OKX swap-instruction unexpected HTTP ${res.status} redirect`)
       }

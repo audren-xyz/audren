@@ -41,5 +41,5 @@ JUPITER_API_KEY=""
 # SCREENING_MAX_AGE_SEC="86400"
 
 # Optional build-time Next.js variables (set in shell or `.env.local`) to point the UI at your own Audren Gateway v1:
-# NEXT_PUBLIC_AUDREN_RELAY_URL="https://your-mainnet-gateway.workers.dev"
-# NEXT_PUBLIC_AUDREN_DEVNET_RELAY_URL="https://your-devnet-gateway.workers.dev"
+# NEXT_PUBLIC_AUDREN_GATEWAY_URL="https://your-mainnet-gateway.workers.dev"
+# NEXT_PUBLIC_AUDREN_DEVNET_GATEWAY_URL="https://your-devnet-gateway.workers.dev"

@@ -49,7 +49,7 @@ const verified = await verifyHoldings(
 );
 
 // 3. Optional: pass directly to any Mode 3-gated Audren Gateway
-const gateway = new AudrenGatewayClient('https://relay.myapp.com', { holdingsProof: header });
+const gateway = new AudrenGatewayClient('https://gateway.myapp.com', { holdingsProof: header });
 ```
 
 ## Privacy, ceremony, and accounting boundaries
@@ -89,7 +89,7 @@ const gateway = new AudrenGatewayClient('https://relay.myapp.com', { holdingsPro
 
 ## Official SDKs (4 Languages, 1 Shared Conformance Spec)
 
-All four official Audren SDKs follow a **2-tier unopinionated architecture** — deterministic low-level protocol primitives (`keys & Bech32m aud1... addresses`, `14 PDAs & zero-copy decoders`, `GlobalRootHistory` snapshot selection, `auto-OpenPage` planning & tight CU helpers, `BN254 Groth16 prover & 10 instruction builders`, and `Mode 1 receipts, Mode 2 FVK & Mode 3 live ZK holdings proofs`) paired with opt-in wallet/DeFi planners (`selectInputNotes` / `planMultiNoteSpend` coin selection & multi-note consolidation, `AudrenSwapRouter` + `discoverIntermediateEscrowAtas`) without imposing a fixed wallet UX, RPC vendor, or gateway — and are verified byte-for-byte in CI against [`spec/test-vectors.json`](spec/test-vectors.json). Rust and TypeScript additionally ship the full batched ordinary-RPC `CompactWalletStore` sync engine & `nk`-rooted Rendezvous (HRW) decoy-padded Merkle witness builder; TypeScript (`@audren-xyz/sdk`) also ships the pure-JS `@noble/curves/bn254` Mode 3 holdings verifier (zero WASM), HTTP `AudrenGatewayClient` / `AudrenRelayClient`, and Solana Transaction v1 (`0x81`) compiler, while Swift and Kotlin expose `86` zero-panic UniFFI exports (`71` fallible + `15` infallible) proving natively from a prepared `4,611 B` witness and via 1-call Mode 3 store proving:
+All four official Audren SDKs follow a **2-tier unopinionated architecture** — deterministic low-level protocol primitives (`keys & Bech32m aud1... addresses`, `14 PDAs & zero-copy decoders`, `GlobalRootHistory` snapshot selection, `auto-OpenPage` planning & tight CU helpers, `BN254 Groth16 prover & 10 instruction builders`, and `Mode 1 receipts, Mode 2 FVK & Mode 3 live ZK holdings proofs`) paired with opt-in wallet/DeFi planners (`selectInputNotes` / `planMultiNoteSpend` coin selection & multi-note consolidation, `AudrenSwapRouter` + `discoverIntermediateEscrowAtas`) without imposing a fixed wallet UX, RPC vendor, or gateway — and are verified byte-for-byte in CI against [`spec/test-vectors.json`](spec/test-vectors.json). Rust and TypeScript additionally ship the full batched ordinary-RPC `CompactWalletStore` sync engine & `nk`-rooted Rendezvous (HRW) decoy-padded Merkle witness builder; TypeScript (`@audren-xyz/sdk`) also ships the pure-JS `@noble/curves/bn254` Mode 3 holdings verifier (zero WASM), HTTP `AudrenGatewayClient`, and Solana Transaction v1 (`0x81`) compiler, while Swift and Kotlin expose `86` zero-panic UniFFI exports (`71` fallible + `15` infallible) proving natively from a prepared `4,611 B` witness and via 1-call Mode 3 store proving:
 
 | Language | Package Path | Engine | Target Runtime | Local Proof Speed (`17,861` R1CS) |
 |---|---|---|---|---|

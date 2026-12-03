@@ -142,8 +142,6 @@ interface SandboxProofArtifact {
   proofBytes: number
   nf0Hex: string
   cm0Hex: string
-  cm1Hex: string
-  ctxHashHex: string
   recipientAmountLamports: bigint
   changeAmountLamports: bigint
   transactDevnetSig?: string
@@ -870,8 +868,6 @@ export function DevnetDemoExperience() {
         proofBytes: result.proof192.byteLength,
         nf0Hex: toHex(result.nf0),
         cm0Hex: toHex(result.cm0),
-        cm1Hex: toHex(result.cm1),
-        ctxHashHex: toHex(frToBeBytes(ctxHash)),
         recipientAmountLamports: sendAmt,
         changeAmountLamports: changeAmt,
         transactDevnetSig,
@@ -1429,7 +1425,7 @@ export function DevnetDemoExperience() {
                           </p>
                         ) : (
                           <p>
-                            Decrypted locally with your view key:{' '}
+                            Decrypted locally via PQ symmetric <code>nk</code> self-memo:{' '}
                             <span className="lv-strong">{(Number(sandboxNote.amountLamports) / 1e9).toFixed(4)} SOL</span>
                             {formatPaymentId(sandboxNote.paymentId) && (
                               <>

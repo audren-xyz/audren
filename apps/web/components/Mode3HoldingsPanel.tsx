@@ -57,20 +57,20 @@ import { proveJoinsplitInBrowser } from '@/lib/audren-prover'
 import { MODE3_OFFLINE_SAMPLES, type Mode3OfflineSample } from '@/lib/mode3-samples'
 import { WELL_KNOWN_TOKENS, shortHash } from '@/lib/protocol'
 
-export interface Mode3TokenMeta {
+interface Mode3TokenMeta {
   symbol: string
   decimals: number
   decimalsKnown?: boolean
 }
 
-export interface Mode3WitnessBatch {
+interface Mode3WitnessBatch {
   rootRingKind: number
   rootRingIdx: number
   superRoot: bigint
   paths: MerklePath4Ary[]
 }
 
-export interface Mode3HoldingsPanelProps {
+interface Mode3HoldingsPanelProps {
   /** Active Solana cluster for live RPC verification. */
   cluster: 'mainnet' | 'devnet'
   /** Allow switching clusters directly inside the panel (used on standalone no-wallet Verify tab). */
@@ -1360,7 +1360,7 @@ export function Mode3HoldingsPanel({
   const handleTamperOneBit = () => {
     if (!verifyInput.trim() || untamperedBackup !== null) return
     try {
-      const parsed = parseProofBundleFriendly(verifyInput)
+      const parsed = parseProofBundleFriendly(verifyInput, showProver)
       const firstProof = parsed.kind === 'single' ? parsed.proof : parsed.proofs[0]!
       if (!firstProof.proofs?.[0]?.proofHex) {
         setVerifyVerdict('invalid')

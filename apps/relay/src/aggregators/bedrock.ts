@@ -169,7 +169,7 @@ function bedrockHeaders(env: Env): Record<string, string> {
     accept: 'application/json',
     'content-type': 'application/json',
   }
-  const signingKey = env.BEDROCK_SIGNING_KEY?.trim() || env.ORDER_OS_SIGNING_KEY?.trim()
+  const signingKey = env.BEDROCK_SIGNING_KEY?.trim()
   if (signingKey) {
     const seed32 = parseBedrockSeed32(signingKey)
     const now = Math.floor(Date.now() / 1000)
@@ -247,7 +247,7 @@ export const bedrockAdapter: AggregatorAdapter = {
       redirect: 'manual',
       signal: AbortSignal.timeout(10_000),
     })
-    if (res.status >= 300 && res.status < 400) {
+    if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
       await res.body?.cancel?.().catch(() => {})
       throw new Error(`Bedrock quote unexpected HTTP ${res.status} redirect`)
     }
@@ -390,13 +390,13 @@ export const bedrockAdapter: AggregatorAdapter = {
       body: JSON.stringify(swapBody),
       signal: AbortSignal.timeout(10_000),
     })
+    if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+      await res.body?.cancel?.().catch(() => {})
+      throw new Error(`Bedrock swap-instructions unexpected HTTP ${res.status} redirect`)
+    }
     if (res.status === 409) {
       await res.body?.cancel?.().catch(() => {})
       throw new Error('Bedrock swap-instructions HTTP 409')
-    }
-    if (res.status >= 300 && res.status < 400) {
-      await res.body?.cancel?.().catch(() => {})
-      throw new Error(`Bedrock swap-instructions unexpected HTTP ${res.status} redirect`)
     }
     if (!res.ok) {
       await res.body?.cancel?.().catch(() => {})

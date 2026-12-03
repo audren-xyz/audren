@@ -465,8 +465,8 @@ export function CompareExperience() {
                   : 'See it as a chain observer'}
             </button>
             <span className={styles.observerLegend} aria-hidden="true">
-              <i data-kind="solid" /> hidden
-              <i data-kind="hatch" /> partly hidden
+              <span aria-hidden="true" data-kind="solid" /> hidden
+              <span aria-hidden="true" data-kind="hatch" /> partly hidden
             </span>
           </div>
 

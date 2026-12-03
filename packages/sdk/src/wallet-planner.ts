@@ -24,8 +24,6 @@ export interface SelectInputNotesOptions {
    * - `'largest_first'`: prioritizes the largest available notes first.
    */
   strategy?: NoteSelectionStrategy;
-  /** Shorthand alias: `economyMode: true` maps to `strategy: 'economy'` when `strategy` is omitted. */
-  economyMode?: boolean;
   /** Optional caller-pinned primary note (must exist in `sameMintNotes`). */
   preferredNote?: OwnedNote | null;
   /** Optional `GlobalRootHistory.stableLaneCounts` to prefer epoch-settled notes over fresh slot-ring notes. */
@@ -176,8 +174,7 @@ export function selectInputNotes(
   }
   const normalized = normalizeSameMintNotes(sameMintNotes);
   if (normalized.length === 0) return null;
-  const strategy: NoteSelectionStrategy =
-    options.strategy ?? (options.economyMode ? 'economy' : 'privacy_consolidate');
+  const strategy: NoteSelectionStrategy = options.strategy ?? 'privacy_consolidate';
 
   const asc = [...normalized].sort(cmpAsc);
   const desc = [...normalized].sort(cmpDesc);
@@ -347,8 +344,7 @@ export function planMultiNoteSpend(
   const selected = selectInputNotes(normalized, requiredAmount, options);
   if (selected) {
     const totalInput = selected.reduce((sum, n) => sum + n.amount, 0n);
-    const strategy: NoteSelectionStrategy =
-      options.strategy ?? (options.economyMode ? 'economy' : 'privacy_consolidate');
+    const strategy: NoteSelectionStrategy = options.strategy ?? 'privacy_consolidate';
     return {
       status: 'ready',
       inputs: selected,

@@ -217,7 +217,7 @@ export function DemoPrivacyLens({
     {
       tag: '2 · ZK Envelope',
       title: '192 B Groth16 + memo',
-      detail: '106 B X25519 sealed cipher',
+      detail: '106 B AEAD sealed memo (PQ nk self-memo / X25519 recipient)',
     },
     {
       tag: '3 · Gateway / Pool',
@@ -435,8 +435,8 @@ export function LiveReceiptStoryboard({
           },
           {
             step: '3 · Sealed note',
-            title: '106 B encrypted memo',
-            desc: 'Only your X25519 view_sk decrypts ownership; ready to spend now.',
+            title: '106 B PQ self-memo',
+            desc: 'Encrypted with PQ symmetric nk-keyed ChaCha20-Poly1305; only your viewing key decrypts it, ready to spend now.',
             tone: 'sealed' as const,
           },
         ],

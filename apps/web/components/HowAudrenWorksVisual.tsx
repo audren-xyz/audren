@@ -296,9 +296,9 @@ const FLOWS: FlowDefinition[] = [
     exampleHeadline: 'Prove you hold ≥ 20 SOL (or own a token) without showing your wallet or exact balance',
     exampleNote:
       'Zero-knowledge proofs of holdings run 100% off-chain with zero Solana transaction fees, zero wallet connect, and zero risk to your funds. Great for VIP tiers, OTC counterparties, DAOs, holder gates, or fee-free VIP Gateways. Try verifying real sample proofs right now with no wallet needed.',
-    txHref: '/demo?mode=verify&sample=vip-sol',
+    txHref: '/demo/?mode=verify&sample=vip-sol',
     txLabel: 'Try verifying a ≥ 20 SOL sample proof',
-    demoHref: '/demo?mode=verify',
+    demoHref: '/demo/?mode=verify',
     demoLabel: 'Open Proof Verifier (no wallet)',
     steps: [
       {
@@ -374,7 +374,7 @@ const FLOWS: FlowDefinition[] = [
       'Exit straight to native SOL or any SPL token (paying fees out of the payout so brand-new 0-SOL wallets work in 1 step), export a single-payment receipt or read-only viewing key for accounting, or spin up disposable session wallets for borrowing and perps.',
     txHref: solscanTx(AUDREN.mainnet.withdrawTx, 'mainnet'),
     txLabel: 'Inspect a Mainnet self-paying withdrawal',
-    demoHref: '/demo?mode=sandbox',
+    demoHref: '/demo/?mode=sandbox',
     demoLabel: 'Test Receipts & Exits Free',
     steps: [
       {

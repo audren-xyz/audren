@@ -25,21 +25,21 @@ const SYSVAR_INSTRUCTIONS = 'Sysvar1nstructions1111111111111111111111111'
 // Kamino Lending Main Market — USDC Reserve ($160M+ TVL)
 export const KLEND_PROGRAM_ID = 'KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD'
 export const KLEND_MAIN_MARKET = '7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF'
-export const KLEND_MAIN_MARKET_AUTH = '9DrvZvyWh1HuAoZxvYWMvkf2XCzryCpGgHqrMjyDWpmo'
-export const KLEND_SCOPE_PRICES = '3t4JZcueEzTbVP6kLxXrL3VpWx45jDer4eqysweBchNH'
+const KLEND_MAIN_MARKET_AUTH = '9DrvZvyWh1HuAoZxvYWMvkf2XCzryCpGgHqrMjyDWpmo'
+const KLEND_SCOPE_PRICES = '3t4JZcueEzTbVP6kLxXrL3VpWx45jDer4eqysweBchNH'
 export const KLEND_USDC_RESERVE = 'D6q6wuQSrifJKZYpR1M8R4YawnLDtDsMmWM1NbBmgJ59'
-export const KLEND_USDC_SUPPLY_VAULT = 'Bgq7trRgVMeq33yt235zM2onQ4bRDBsY5EWiTetF4qw6'
+const KLEND_USDC_SUPPLY_VAULT = 'Bgq7trRgVMeq33yt235zM2onQ4bRDBsY5EWiTetF4qw6'
 export const KLEND_CUSDC_MINT = 'B8V6WVjPxW1UGwVDfxH2d2r8SyT4cqn7dQRK6XneVa7D'
 
 // Kamino Vaults — Prime USDC Vault (single-reserve allocation into KLEND_USDC_RESERVE)
 export const KVAULT_PROGRAM_ID = 'KvauGMspG5k6rtzrqqn7WNn3oZdyKqLKwK2XWQ8FLjd'
 export const KVAULT_PRIME_USDC_STATE = '8AMY55aBV8JboErk4H4hzCsiApnxKxnFtpKi9t8qMTH'
-export const KVAULT_PRIME_USDC_TOKEN_VAULT = 'GnxZi2MeZ4Kp8icDGMje1SVMcT7H6q93N4nS7PRs6cj7'
-export const KVAULT_PRIME_USDC_AUTH = 'EYM1yuKbwvfDCEfqUTW4a9rJrpEEFg4dqtCd4mrs5kuj'
+const KVAULT_PRIME_USDC_TOKEN_VAULT = 'GnxZi2MeZ4Kp8icDGMje1SVMcT7H6q93N4nS7PRs6cj7'
+const KVAULT_PRIME_USDC_AUTH = 'EYM1yuKbwvfDCEfqUTW4a9rJrpEEFg4dqtCd4mrs5kuj'
 export const KVAULT_PRIME_USDC_SHARES_MINT = 'FFC3xZPuie63y2iq7WFz8JQg9Dxa5E1kn8FDQpE3GJ31'
-export const KVAULT_PRIME_USDC_CTOKEN_VAULT = 'Gg5R7HB4WbHp7dS8Su1ozPr1XwMcUCvY6NSvyixwd32J'
-export const KVAULT_GLOBAL_CONFIG = 'BKyTcUe6daNG8HbgBix2ugdRHbykG2dK9hPBBqhUyoEX'
-export const KVAULT_EVENT_AUTH = '24tHwQyJJ9akVXxnvkekGfAoeUJXXS7mE6kQNioNySsK'
+const KVAULT_PRIME_USDC_CTOKEN_VAULT = 'Gg5R7HB4WbHp7dS8Su1ozPr1XwMcUCvY6NSvyixwd32J'
+const KVAULT_GLOBAL_CONFIG = 'BKyTcUe6daNG8HbgBix2ugdRHbykG2dK9hPBBqhUyoEX'
+const KVAULT_EVENT_AUTH = '24tHwQyJJ9akVXxnvkekGfAoeUJXXS7mE6kQNioNySsK'
 
 // Verified Anchor discriminators (`sha256("global:<ix>")[0..8]`)
 export const DISC_KLEND_REFRESH_RESERVE = Uint8Array.from([2, 218, 138, 235, 79, 201, 25, 102])
@@ -72,7 +72,7 @@ export interface KaminoQuoteResponse {
   useDisinvestWithdraw: boolean
 }
 
-export interface KaminoExecPlan {
+interface KaminoExecPlan {
   action: KaminoActionId
   protocolLabel: string
   inMint: string

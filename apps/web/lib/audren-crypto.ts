@@ -2,19 +2,6 @@
 import { base58Decode, type AudrenInstruction } from '@audren-xyz/sdk'
 
 export * from '@audren-xyz/sdk'
-export {
-  buildDepositInstruction,
-  buildTransactInstruction,
-  buildUpdatePoolInstruction,
-  computePageRollovers,
-  computeToken2022NetAmount,
-  computeTransactCtxHash,
-  parseToken2022TransferFeeConfig,
-  parseToken2022TransferHook,
-  pickRandomEscrowShard,
-  pickRandomLaneId,
-  tryDecryptAndVerifyMemo,
-} from '@audren-xyz/sdk'
 
 const utf8Encoder = new TextEncoder()
 

@@ -1082,18 +1082,6 @@ export function computeMemoScanDedupTag(
 }
 
 /**
- * Boolean-only AEAD / `AUD1DYN1` / `AUD1RFD1` pre-filter for full `MemoPage` scans.
- */
-export function checkMemoPayloadForScan(
-  fvk: Pick<FullViewingKey, 'viewSk' | 'nk'>,
-  viewTag: Uint8Array,
-  epk: Uint8Array,
-  ct72: Uint8Array,
-): boolean {
-  return computeMemoScanDedupTag(fvk, viewTag, epk, ct72) !== null;
-}
-
-/**
  * Cached-key dual-branch memo decryption & mandatory `onchainCmBe` commitment verification.
  * Verifies `onchainCmBe` per branch (symmetric `selfMemoKey` first for canonical `epk < p`, then
  * X25519 fallback) so a view-tag collision or forged payload under one branch never shadows the other.

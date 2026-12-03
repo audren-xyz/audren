@@ -255,17 +255,18 @@ export const titanAdapter: AggregatorAdapter = {
           : {}),
       })
 
+      const titanKey = env.TITAN_API_KEY?.trim()
       const res = await fetch(`${base}/quote/swap?${qs.toString()}`, {
         headers: {
           accept: 'application/json',
-          ...(env.TITAN_API_KEY
-            ? { authorization: `Bearer ${env.TITAN_API_KEY}`, 'x-api-key': env.TITAN_API_KEY }
+          ...(titanKey
+            ? { authorization: `Bearer ${titanKey}`, 'x-api-key': titanKey }
             : {}),
         },
         redirect: 'manual',
         signal: AbortSignal.timeout(10_000),
       })
-      if (res.status >= 300 && res.status < 400) {
+      if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
         await res.body?.cancel?.().catch(() => {})
         throw new Error(`Titan quote unexpected HTTP ${res.status} redirect`)
       }

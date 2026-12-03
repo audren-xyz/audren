@@ -40,7 +40,7 @@ export function SiteFooter({ current }: { current?: NavSection }) {
           <Link href="/demo" aria-current={current === 'demo' ? 'page' : undefined}>
             Open App (Wallet &amp; Sandbox)
           </Link>
-          <Link href="/demo?mode=verify">Verify holdings proof</Link>
+          <Link href="/demo/?mode=verify">Verify holdings proof</Link>
           <Link href="/how-it-works" aria-current={current === 'how-it-works' ? 'page' : undefined}>
             How it works
           </Link>

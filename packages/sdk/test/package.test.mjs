@@ -7,9 +7,8 @@ import {
   ASSOCIATED_TOKEN_PROGRAM_ID,
   AUDREN_AUDITED_SWAP_ROUTERS,
   AUDREN_DEFAULT_DEVNET_GATEWAY_URL,
-  AUDREN_DEFAULT_DEVNET_RELAY_URL,
+  AUDREN_DEFAULT_GATEWAY_TIMEOUT_MS,
   AUDREN_DEFAULT_GATEWAY_URL,
-  AUDREN_DEFAULT_RELAY_URL,
   AUDREN_ERRORS,
   AUDREN_PROGRAM_ID,
   AUTO_OPEN_MEMO_REM_THRESHOLD,
@@ -18,8 +17,6 @@ import {
   AUTO_OPEN_SUBTREE_REM_THRESHOLD,
   AudrenGatewayClient,
   AudrenGatewayError,
-  AudrenRelayClient,
-  AudrenRelayError,
   AudrenSwapRouter,
   BLOXROUTE_CPI_EXCLUDED_DEXES,
   BLOXROUTE_ROUTER_PROGRAM_ID,
@@ -91,7 +88,6 @@ import {
   CU_LIMIT_TRANSACT_WITHDRAW,
   CU_LIMIT_TRANSACT_WITHDRAW_HOOK,
   CompactWalletStore,
-  DEFAULT_DEVNET_RELAY_URL,
   DEFAULT_ROOT_EPOCH_INTERVAL,
   DEPOSIT_FLAG_FEE_FROM_AMOUNT,
   DEPOSIT_FLAG_NATIVE_SOL,
@@ -99,6 +95,8 @@ import {
   DYN_MEMO_MAGIC,
   EPOCH_RING_LEN,
   GROTH16_PROOF_LEN,
+  GUARDIAN_LEN,
+  GUARDIAN_MAGIC,
   JUPITER_CPI_EXCLUDED_DEXES,
   LANE_MAGIC,
   LANE_STATE_LEN,
@@ -236,7 +234,6 @@ import {
   buildSetPausedInstruction,
   buildTransactInstruction,
   buildUpdatePoolInstruction,
-  buildUpdatePoolParamsInstruction,
   bytes32ToFrMasked,
   fvkRealNullifier,
   bytesToBigIntBe,
@@ -297,6 +294,8 @@ import {
   exportSubaccountFullViewingKey,
   fetchGlobalRootHistory,
   fetchPoolAndLanes,
+  fetchPoolGuardian,
+  fetchVaultGuard,
   findProgramAddressSync,
   formatAudrenAddress,
   formatPaymentId,
@@ -317,7 +316,6 @@ import {
   poseidon4,
   prepareDynamicSelfNoteMemo,
   recommendedCuLimitTripSoundnessCanary,
-  prepareEscrowAccounts,
   prepareEscrowAccountsForAudren,
   recommendedDepositCuLimit,
   recommendedExecViaEscrowCuLimit,
@@ -330,8 +328,12 @@ import {
   serializeV1Transaction,
   syncCompactStoreWithRpc,
   toPubkeyBytes,
+  tryDecodePoolGuardian,
+  tryDecodeVaultGuard,
   tryDecryptAndVerifyMemo,
   tryDecryptAndVerifyMemoEntry,
+  VAULT_GUARD_LEN,
+  VAULT_GUARD_MAGIC,
   validateGlobalRootHistory,
   validateRootSnapshotChoice,
   verifySelectiveDisclosureProof,
@@ -1197,9 +1199,10 @@ test('Tags 0..=8 v1 instruction builders, ctx_hash vkId binding, and ExecViaEscr
   assert.equal(normalized[3].isWritable, true);
   assert.equal(normalized[5].isWritable, false);
 
-  const prepared = await prepareEscrowAccounts({
+  const prepared = prepareExecViaEscrowAction({
     poolId: 0,
     shardId: 0,
+    targetProgram: routerProg,
     inputMint: usdcMint,
     outputMint: WSOL_MINT,
     actionAccounts: rawRouterAccs,
@@ -1228,8 +1231,8 @@ test('Tags 0..=8 v1 instruction builders, ctx_hash vkId binding, and ExecViaEscr
     changeMemos: new Uint8Array(0),
   };
   const hRaw = computeExecCtxHash({ ...execCtxBase, routerAccounts: rawRouterAccs });
-  const hNorm = computeExecCtxHash({ ...execCtxBase, routerAccounts: prepared.accounts });
-  const hVk1 = computeExecCtxHash({ ...execCtxBase, vkId: 1, routerAccounts: prepared.accounts });
+  const hNorm = computeExecCtxHash({ ...execCtxBase, routerAccounts: prepared.routerAccounts });
+  const hVk1 = computeExecCtxHash({ ...execCtxBase, vkId: 1, routerAccounts: prepared.routerAccounts });
   assert.equal(hRaw, hNorm, 'computeExecCtxHash must normalize Solana tx-wide writability');
   assert.notEqual(hRaw, hVk1, 'computeExecCtxHash must cryptographically bind vkId');
 
@@ -1295,7 +1298,7 @@ test('Tags 0..=8 v1 instruction builders, ctx_hash vkId binding, and ExecViaEscr
   assert.equal(setHardFreezeGuard.data[5], 2);
   assert.equal(setHardFreezeGuard.accounts.length, 3);
 
-  // Tag 8: UpdatePool (actions 0..=3 + buildUpdatePoolParamsInstruction; actions 4..=5 tested in v1.6.0 suite)
+  // Tag 8: UpdatePool (actions 0..=3; actions 4..=5 tested in v1.6.0 suite)
   const updParams = buildUpdatePoolInstruction({
     signer: payer,
     poolId: 0,
@@ -1305,14 +1308,6 @@ test('Tags 0..=8 v1 instruction builders, ctx_hash vkId binding, and ExecViaEscr
   assert.equal(updParams.data[5], UPDATE_POOL_PARAMS);
   assert.equal(updParams.data.byteLength, 22);
   assert.equal(updParams.accounts.length, 2);
-
-  const updParamsHelper = buildUpdatePoolParamsInstruction({
-    authority: payer,
-    poolId: 0,
-    noteRentFee: 200n,
-    nfRentFee: 100n,
-  });
-  assert.deepEqual(updParamsHelper, updParams);
 
   const updProp = buildUpdatePoolInstruction({
     signer: payer,
@@ -1614,7 +1609,7 @@ function makeSingleLaneRootHistory(laneId, laneRoot, laneCount) {
   return makeSyntheticRootHistory({ laneRoots, laneCounts });
 }
 
-test('2-pass cross-lane nullifier sync discards stranger prefixes & loads legacy seenNfPrefixes JSON', async () => {
+test('2-pass cross-lane nullifier sync discards stranger prefixes cleanly', async () => {
   const alice = deriveKeysFromSeed(new Uint8Array(32).fill(0x21));
   const fvk = exportFullViewingKey(alice);
   const wsolAsset = deriveAssetId(WSOL_MINT_BYTES);
@@ -1680,16 +1675,6 @@ test('2-pass cross-lane nullifier sync discards stranger prefixes & loads legacy
   const parsed = JSON.parse(serialized);
   assert.equal('seenNfPrefixes' in parsed, false);
   assert.equal(serialized.includes('aa00000000'), false);
-
-  const legacyObj = JSON.parse(probeStore.toJSON());
-  assert.equal(legacyObj.notes[0].spent, false);
-  legacyObj.seenNfPrefixes = [
-    'deadbeefdeadbeefdeadbeefdeadbeef',
-    Array.from(ownNfPrefix, (b) => b.toString(16).padStart(2, '0')).join(''),
-  ];
-  const migrated = CompactWalletStore.fromJSON(JSON.stringify(legacyObj));
-  assert.equal(migrated.notes[0].spent, true);
-  assert.equal('seenNfPrefixes' in JSON.parse(migrated.toJSON()), false);
 });
 
 test('Pass 1D -> Pass 2 oracle regression: transient SubtreePage miss STILL executes Pass 2 unconditionally', async () => {
@@ -2615,7 +2600,7 @@ test('pickRandomLaneId and pickRandomEscrowShard sample uniformly within valid b
   assert.throws(() => pickRandomEscrowShard(17), RangeError);
 });
 
-test('AudrenRelayClient supports transfer privacy, zero-crank info, and multi-ix submitRelayedInstruction', async () => {
+test('AudrenGatewayClient supports transfer privacy, zero-crank info, and multi-ix submitRelayedInstruction', async () => {
   const calls = [];
   const origFetch = globalThis.fetch;
   globalThis.fetch = async (url, init) => {
@@ -2653,20 +2638,6 @@ test('AudrenRelayClient supports transfer privacy, zero-crank info, and multi-ix
         { status: 200, headers: { 'content-type': 'application/json' } },
       );
     }
-    if (String(url).includes('/v1/swap/instructions')) {
-      return new Response(
-        JSON.stringify({
-          ok: true,
-          provider: 'jupiter',
-          swapInstruction: {
-            programId: AUDREN_AUDITED_SWAP_ROUTERS[0],
-            accounts: [],
-            data: '',
-          },
-        }),
-        { status: 200, headers: { 'content-type': 'application/json' } },
-      );
-    }
     if (String(url).includes('/v1/relay/submit')) {
       return new Response(
         JSON.stringify({ signature: 'batchSig999', cluster: 'mainnet', relayerPubkey: SYSTEM_PROGRAM_ID }),
@@ -2697,8 +2668,9 @@ test('AudrenRelayClient supports transfer privacy, zero-crank info, and multi-ix
   };
 
   try {
-    const client = new AudrenRelayClient('https://relay.example.test');
-    assert.equal('requestCheckpoint' in client, false, 'v1.3.0 relayer client has no checkpoint crank method');
+    const client = new AudrenGatewayClient('https://gateway.example.test');
+    assert.equal('requestCheckpoint' in client, false, 'Gateway v1 client has no checkpoint crank method');
+    assert.equal('quoteSwap' in client, false, 'Gateway v1 client delegates swaps to AudrenSwapRouter');
     await client.getFeeQuote({
       cluster: 'mainnet',
       op: 'transfer',
@@ -2709,6 +2681,8 @@ test('AudrenRelayClient supports transfer privacy, zero-crank info, and multi-ix
     });
     const transferUrl = new URL(calls[0].url);
     assert.equal(transferUrl.pathname, '/v1/fee-quote');
+    assert.equal(transferUrl.searchParams.get('op'), 'transfer');
+    assert.equal(transferUrl.searchParams.has('action'), false);
     assert.equal(transferUrl.searchParams.has('amount'), false, 'transfer fee-quote must NEVER send amount');
 
     await client.getFeeQuote({
@@ -2726,37 +2700,13 @@ test('AudrenRelayClient supports transfer privacy, zero-crank info, and multi-ix
       'PinnedRelayer1111111111111111111111111111111',
     );
 
-    await client.quoteSwap({
-      inputMint: WSOL_MINT,
-      outputMint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
-      amount: '1000000',
-      relayerPubkey: 'PinnedRelayer1111111111111111111111111111111',
-    });
-    const swapQuoteUrl = new URL(calls[2].url);
-    assert.equal(
-      swapQuoteUrl.searchParams.get('relayerPubkey'),
-      'PinnedRelayer1111111111111111111111111111111',
-    );
-
-    await client.buildSwapInstructions({
-      provider: 'jupiter',
-      quoteResponse: { route: [] },
-      inputMint: WSOL_MINT,
-      outputMint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
-      relayerPubkey: 'PinnedRelayer1111111111111111111111111111111',
-    });
-    assert.equal(
-      JSON.parse(calls[3].init.body).relayerPubkey,
-      'PinnedRelayer1111111111111111111111111111111',
-    );
-
     const info = await client.getInfo('mainnet');
     assert.equal(info.rootsPda, deriveRootsPdaSync(0).address);
     assert.equal(info.rootHistory?.slotCount, 12);
 
     // Zero-arg getInfo() omits ?cluster= so standalone devnet/mainnet Gateways never 400 CLUSTER_MISMATCH
     await client.getInfo();
-    const zeroArgInfoUrl = new URL(calls[5].url);
+    const zeroArgInfoUrl = new URL(calls[3].url);
     assert.equal(zeroArgInfoUrl.pathname, '/v1/info');
     assert.equal(zeroArgInfoUrl.search, '');
 
@@ -2765,10 +2715,11 @@ test('AudrenRelayClient supports transfer privacy, zero-crank info, and multi-ix
     assert.equal(health.ok, true);
     assert.equal(health.spec, 'audren-gateway/v1');
 
-    // AudrenRelayError exposes lowercased response headers (payment-required, www-authenticate)
+    // AudrenGatewayError exposes lowercased response headers (payment-required, www-authenticate)
     await assert.rejects(
       () => client.getStats(),
       (err) =>
+        err instanceof AudrenGatewayError &&
         err?.status === 402 &&
         err?.code === 'PAYMENT_REQUIRED' &&
         err?.headers?.['payment-required'] === 'x402-usdc-v1' &&
@@ -4806,7 +4757,7 @@ test('R4-C2/C3/C4 & relayer.ts: deriveSubaccountKeys 32B check, freeze commitmen
     );
   };
   try {
-    const client = new AudrenRelayClient('https://relay.example.test');
+    const client = new AudrenGatewayClient('https://gateway.example.test');
     const fq = await client.getFeeQuote({
       cluster: 'mainnet',
       op: 'exec_escrow',
@@ -4830,16 +4781,6 @@ test('R4-C2/C3/C4 & relayer.ts: deriveSubaccountKeys 32B check, freeze commitmen
     });
     const fqEmptyUrl = new URL(relayCalls[1].url);
     assert.equal(fqEmptyUrl.searchParams.has('extraAtaMints'), false);
-
-    // quoteSwap preserves outputTransferFee
-    const sq = await client.quoteSwap({
-      cluster: 'mainnet',
-      inputMint: usdcMint,
-      outputMint: pyusdMint,
-      amount: '10000000',
-    });
-    assert.deepEqual(sq.outputTransferFee, { bps: 250, maxFee: '5000000' });
-    assert.equal(sq.quote?.outAmount, '9750000');
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -5757,11 +5698,10 @@ test('v1.3.0 GlobalRootHistory: PDA derivation, strict bounds, multi-note snapsh
   assert.equal(initRhIx.accounts[2].pubkey, rootsPda0.address);
   assert.equal(initRhIx.accounts[2].isWritable, true);
 
-  const updParamsIx = buildUpdatePoolParamsInstruction({
-    authority: payerPubkey,
+  const updParamsIx = buildUpdatePoolInstruction({
+    signer: payerPubkey,
     poolId: 0,
-    noteRentFee: 1_500_000n,
-    nfRentFee: 500_000n,
+    action: { kind: 'params', noteRentFee: 1_500_000n, nfRentFee: 500_000n },
   });
   assert.equal(updParamsIx.data.byteLength, 22);
   assert.equal(updParamsIx.data[0], TAG_UPDATE_POOL);
@@ -8479,7 +8419,7 @@ test('v1.3.0 audit fixes #1-#6: lane currentRoot verification, RPC batch strictn
     }
   }
 
-  // === Fix #6: syncCompactStoreWithRpc requires fvk.nk upfront & AudrenRelayClient throws on HTTP 200 invalid JSON ===
+  // === Fix #6: syncCompactStoreWithRpc requires fvk.nk upfront & AudrenGatewayClient throws on HTTP 200 invalid JSON ===
   {
     const keys = deriveKeysFromSeed(new Uint8Array(32).fill(0xab));
     const fvk = exportFullViewingKey(keys);
@@ -8504,20 +8444,20 @@ test('v1.3.0 audit fixes #1-#6: lane currentRoot verification, RPC batch strictn
 
     const origFetch = globalThis.fetch;
     try {
-      const relay = new AudrenRelayClient('https://relay.example.invalid');
+      const gw = new AudrenGatewayClient('https://gateway.example.invalid');
       globalThis.fetch = async () => new Response('<html>captive portal</html>', { status: 200 });
       await assert.rejects(
-        () => relay.getInfo('mainnet'),
-        /Relay returned invalid JSON/,
-        'HTTP 200 non-JSON relay body must throw instead of returning null',
+        () => gw.getInfo('mainnet'),
+        /Gateway returned invalid JSON/,
+        'HTTP 200 non-JSON gateway body must throw instead of returning null',
       );
 
       globalThis.fetch = async () => new Response('<html>bad gateway</html>', { status: 502 });
-      await assert.rejects(() => relay.getInfo('mainnet'), /Relay HTTP 502/);
+      await assert.rejects(() => gw.getInfo('mainnet'), /Gateway HTTP 502/);
 
       globalThis.fetch = async () =>
         new Response(JSON.stringify({ error: 'rate limited' }), { status: 429 });
-      await assert.rejects(() => relay.getInfo('mainnet'), /rate limited/);
+      await assert.rejects(() => gw.getInfo('mainnet'), /rate limited/);
     } finally {
       globalThis.fetch = origFetch;
     }
@@ -11339,7 +11279,7 @@ test('CompactWalletStore bidirectional Rust snake_case/byte-array/u64>2^53 JSON 
   assert.equal(roundTripped.notes[0].frozenIntraSiblings[3][2][0], 12);
 });
 
-test('AudrenRelayClient typed AudrenRelayError + allowedRouterPrograms guard', async () => {
+test('AudrenGatewayClient typed AudrenGatewayError', async () => {
   const origFetch = globalThis.fetch;
   try {
     globalThis.fetch = async () =>
@@ -11351,53 +11291,21 @@ test('AudrenRelayClient typed AudrenRelayError + allowedRouterPrograms guard', a
         }),
         { status: 504, headers: { 'content-type': 'application/json', 'retry-after': '12' } },
       );
-    const relayErrClient = new AudrenRelayClient('https://relay.example.test');
+    const gwErrClient = new AudrenGatewayClient('https://gateway.example.test');
     await assert.rejects(
       () =>
-        relayErrClient.submitRelayedInstruction({
+        gwErrClient.submitRelayedInstruction({
           cluster: 'mainnet',
           instructionDataB64: 'AA==',
           accounts: [],
         }),
       (err) => {
-        assert.ok(err instanceof AudrenRelayError);
+        assert.ok(err instanceof AudrenGatewayError);
+        assert.equal(err.name, 'AudrenGatewayError');
         assert.equal(err.status, 504);
         assert.equal(err.code, 'BROADCAST_AMBIGUOUS');
         assert.equal(err.signature, '5abc123Sig');
         assert.equal(err.retryAfterSec, 12);
-        return true;
-      },
-    );
-
-    // Rogue router program rejection in buildSwapInstructions
-    globalThis.fetch = async () =>
-      new Response(
-        JSON.stringify({
-          provider: 'jupiter',
-          swapInstruction: {
-            programId: '11111111111111111111111111111111',
-            accounts: [],
-            data: '',
-          },
-          missingAtas: [],
-        }),
-        { status: 200, headers: { 'content-type': 'application/json' } },
-      );
-    const rogueClient = new AudrenRelayClient('https://relay.example.test');
-    await assert.rejects(
-      () =>
-        rogueClient.buildSwapInstructions(
-          {
-            provider: 'jupiter',
-            quoteResponse: {},
-            inputMint: WSOL_MINT,
-            outputMint: WSOL_MINT,
-          },
-          { allowedRouterPrograms: AUDREN_AUDITED_SWAP_ROUTERS },
-        ),
-      (err) => {
-        assert.ok(err instanceof AudrenRelayError);
-        assert.equal(err.code, 'UNAPPROVED_SWAP_ROUTER');
         return true;
       },
     );
@@ -11498,69 +11406,7 @@ test('Fresh-audit regressions: Pass 2 incomplete, OpenPage fail-closed, srMandat
   assert.equal(stReset.lanes[0].nextNfIndex, 0n);
   assert.equal(stReset.notes.length, 0);
 
-  // 8. SDK-M3: buildSwapInstructions rejects rogue router fail-closed by default (no options passed)
-  const origFetch = globalThis.fetch;
-  globalThis.fetch = async () =>
-    new Response(
-      JSON.stringify({
-        provider: 'jupiter',
-        swapInstruction: {
-          programId: '11111111111111111111111111111111',
-          accounts: [],
-          data: '',
-        },
-        missingAtas: [],
-      }),
-      { status: 200, headers: { 'content-type': 'application/json' } },
-    );
-  try {
-    const rogueClient = new AudrenRelayClient('https://relay.example.test');
-    await assert.rejects(
-      () =>
-        rogueClient.buildSwapInstructions({
-          provider: 'jupiter',
-          quoteResponse: {},
-          inputMint: WSOL_MINT,
-          outputMint: WSOL_MINT,
-        }),
-      (err) => err instanceof AudrenRelayError && err.code === 'UNAPPROVED_SWAP_ROUTER',
-    );
-  } finally {
-    globalThis.fetch = origFetch;
-  }
-
-  // 9. SDK-H1 + R1-SDK-M2/M3: Pass 2 NullifierPage truncation returns incomplete: true,
-  //    explicit empty allowedRouterPrograms: [] fails closed, & birthdaySlot is NOT mutated on incomplete Pass 1.
-  const origFetch2 = globalThis.fetch;
-  try {
-    globalThis.fetch = async () =>
-      new Response(
-        JSON.stringify({
-          provider: 'jupiter',
-          swapInstruction: { programId: AUDREN_AUDITED_SWAP_ROUTERS[0], data: 'AA==', accounts: [] },
-          addressLookupTableAddresses: [],
-        }),
-        { status: 200, headers: { 'content-type': 'application/json' } },
-      );
-    const strictClient = new AudrenRelayClient('https://relay.example.com');
-    await assert.rejects(
-      () =>
-        strictClient.buildSwapInstructions(
-          {
-            provider: 'jupiter',
-            quoteResponse: {},
-            inputMint: WSOL_MINT,
-            outputMint: WSOL_MINT,
-          },
-          { allowedRouterPrograms: [] },
-        ),
-      (err) => err instanceof AudrenRelayError && err.code === 'UNAPPROVED_SWAP_ROUTER',
-      'Explicit empty allowedRouterPrograms: [] MUST fail closed (0 routers allowed)',
-    );
-  } finally {
-    globalThis.fetch = origFetch2;
-  }
-
+  // 8. SDK-H1 + R1-SDK-M3: Pass 2 NullifierPage truncation returns incomplete: true & birthdaySlot is NOT mutated on incomplete Pass 1.
   const poolPda = derivePoolPdaSync(0).address;
   const lane0Pda = deriveLanePdaSync(0, 0).address;
   const poolRaw = makePoolState(1);
@@ -11606,14 +11452,10 @@ test('Audren Gateway v1 SDK readiness: @audren-xyz/sdk/idl split, auth headers, 
   assert.equal(AUDREN_CODAMA_IDL.program.publicKey, AUDREN_PROGRAM_ID);
   assert.equal(AUDREN_ANCHOR_IDL.instructions.length, 10);
 
-  // 2. Canonical URLs and Gateway aliases
+  // 2. Canonical Gateway URLs & timeout constant
   assert.equal(AUDREN_DEFAULT_GATEWAY_URL, 'https://gateway.audren.xyz');
-  assert.equal(AUDREN_DEFAULT_RELAY_URL, 'https://gateway.audren.xyz');
   assert.equal(AUDREN_DEFAULT_DEVNET_GATEWAY_URL, 'https://devnet-gateway.audren.xyz');
-  assert.equal(DEFAULT_DEVNET_RELAY_URL, 'https://devnet-gateway.audren.xyz');
-  assert.equal(AUDREN_DEFAULT_DEVNET_RELAY_URL, AUDREN_DEFAULT_DEVNET_GATEWAY_URL);
-  assert.equal(AudrenGatewayClient, AudrenRelayClient);
-  assert.equal(AudrenGatewayError, AudrenRelayError);
+  assert.equal(AUDREN_DEFAULT_GATEWAY_TIMEOUT_MS, 45_000);
 
   // 3. Auth headers, custom headers, custom fetch, targetProgramId, transfer amount privacy, 202 & innocenceProof
   const seen = [];
@@ -11908,9 +11750,8 @@ test('AudrenSwapRouter abstracts Jupiter, DFlow, OKX (HMAC-SHA256), Titan, Bedro
   assert.equal(planned.instructions.swapInstruction.programId, AUDREN_AUDITED_SWAP_ROUTERS[4]);
   assert.equal(planned.instructions.swapInstruction.programId, 'proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u');
   assert.equal(planned.prepared.escrowPda, escrowPda);
-  assert.equal(planned.prepared.escrowIdx, 0);
-  assert.equal(planned.prepared.accounts[0].isSigner, false, 'escrow external signer bit must be stripped');
-  assert.equal(planned.prepared.accounts[0].isWritable, true, 'escrow must be promoted writable');
+  assert.equal(planned.prepared.routerAccounts[0].isSigner, false, 'escrow external signer bit must be stripped');
+  assert.equal(planned.prepared.routerAccounts[0].isWritable, true, 'escrow must be promoted writable');
 
   // 3. Individual adapters: Jupiter, Titan (compact p/a/d JSON), and Bedrock (owner_wallet fee)
   const titanPlan = await router.planPrivateSwap({
@@ -12693,7 +12534,7 @@ test('AudrenSwapRouter abstracts Jupiter, DFlow, OKX (HMAC-SHA256), Titan, Bedro
     () => createJupiterSwapAdapter({ apiUrl: 'https://api.jup.ag?' }).quote({ inputMint: WSOL_MINT, outputMint: USDC_MINT, amount: '1000', slippageBps: 50 }),
     /must not contain credentials, query, or hash/i,
   );
-  // AudrenRelayClient rejects 3xx redirects without following auth headers AND redacts credentials on JSON/inspect
+  // AudrenGatewayClient rejects 3xx redirects without following auth headers AND redacts credentials on JSON/inspect
   const redirGw = new AudrenGatewayClient('https://gateway.example.com', {
     apiKey: 'secret-key-do-not-leak',
     bearerToken: 'secret-jwt-do-not-leak',
@@ -12701,8 +12542,8 @@ test('AudrenSwapRouter abstracts Jupiter, DFlow, OKX (HMAC-SHA256), Titan, Bedro
   });
   await assert.rejects(() => redirGw.getHealth(), /unexpected HTTP 302 redirect/i);
   const serializedGw = JSON.stringify(redirGw);
-  assert.ok(!serializedGw.includes('secret-key-do-not-leak'), 'AudrenRelayClient toJSON leaked apiKey!');
-  assert.ok(!serializedGw.includes('secret-jwt-do-not-leak'), 'AudrenRelayClient toJSON leaked bearerToken!');
+  assert.ok(!serializedGw.includes('secret-key-do-not-leak'), 'AudrenGatewayClient toJSON leaked apiKey!');
+  assert.ok(!serializedGw.includes('secret-jwt-do-not-leak'), 'AudrenGatewayClient toJSON leaked bearerToken!');
   assert.equal(Object.keys(redirGw).includes('defaultHeaders'), false, 'defaultHeaders must be private');
   const inspectFn = redirGw[Symbol.for('nodejs.util.inspect.custom')];
   assert.equal(typeof inspectFn, 'function');
@@ -12881,12 +12722,12 @@ test('SDK hardening: non-enumerable secrets, custom adapter outAmount, OKX fail-
     /malformed instruction in instructionLists/,
   );
 
-  // 4. Browser opaqueredirect response preserves UNEXPECTED_REDIRECT code on AudrenRelayClient
+  // 4. Browser opaqueredirect response preserves UNEXPECTED_REDIRECT code on AudrenGatewayClient
   const opaqueResp = { type: 'opaqueredirect', status: 0, ok: false, body: { cancel: async () => {} } };
-  const relayClient = new AudrenRelayClient('https://gateway.example.invalid', { fetch: async () => opaqueResp });
+  const gwClient = new AudrenGatewayClient('https://gateway.example.invalid', { fetch: async () => opaqueResp });
   await assert.rejects(
-    () => relayClient.getHealth(),
-    (err) => err instanceof AudrenRelayError && err.code === 'UNEXPECTED_REDIRECT',
+    () => gwClient.getHealth(),
+    (err) => err instanceof AudrenGatewayError && err.code === 'UNEXPECTED_REDIRECT',
   );
 
   // 5. Canonical BN254 Fr scalar check on buildDepositInstruction & WSOL unwrap check on buildTransactInstruction
@@ -13273,11 +13114,11 @@ test('v1.5.0 SDK hardening: AUD1RFD1 refund memos, neutral ExecViaEscrow flags, 
   assert.ok(deriveExtraAccountMetaListPda(mintB, hookProg).address.length >= 32);
   assert.equal(computeExecRouterInputAmount(100_000n, null, 100n), 100_000n);
 
-  // 5. AudrenRelayClient baseUrl validation & ambiguous submit rejection + store.unspentNotes base58
-  assert.throws(() => new AudrenRelayClient('http://evil.example.com'));
-  assert.throws(() => new AudrenRelayClient('https://user:pass@gateway.audren.xyz'));
-  assert.doesNotThrow(() => new AudrenRelayClient('http://localhost:8787'));
-  const rc = new AudrenRelayClient('https://gateway.audren.xyz');
+  // 5. AudrenGatewayClient baseUrl validation & ambiguous submit rejection + store.unspentNotes base58
+  assert.throws(() => new AudrenGatewayClient('http://evil.example.com'));
+  assert.throws(() => new AudrenGatewayClient('https://user:pass@gateway.audren.xyz'));
+  assert.doesNotThrow(() => new AudrenGatewayClient('http://localhost:8787'));
+  const rc = new AudrenGatewayClient('https://gateway.audren.xyz');
   await assert.rejects(() =>
     rc.submitRelayedInstruction({
       instructionDataB64: 'AQID',
@@ -13312,7 +13153,7 @@ test('v1.5.0 SDK hardening: AUD1RFD1 refund memos, neutral ExecViaEscrow flags, 
 test('SDK v1.5.11 hardening: relay attribution, payment_id codecs/URI, portfolio holdings & VIP gateway helper', async () => {
   const {
     AudrenBalanceProofError,
-    AudrenRelayError,
+    AudrenGatewayError,
     decodeAudrenProgramError,
     buildThresholdBalanceWitnesses,
     prepareHoldingsProof,
@@ -13320,8 +13161,8 @@ test('SDK v1.5.11 hardening: relay attribution, payment_id codecs/URI, portfolio
   } = rootBarrel;
   const { provePortfolioHoldings } = await import('../dist/prover-entry.js');
 
-  // 1. P1-1: decodeAudrenProgramError inspects AudrenRelayError.details.logs to prevent Jupiter 6001 misattribution
-  const jupErr = new AudrenRelayError('Simulation failed: {"InstructionError":[0,{"Custom":6001}]}', {
+  // 1. P1-1: decodeAudrenProgramError inspects AudrenGatewayError.details.logs to prevent Jupiter 6001 misattribution
+  const jupErr = new AudrenGatewayError('Simulation failed: {"InstructionError":[0,{"Custom":6001}]}', {
     status: 400,
     code: 'SIMULATION_FAILED',
     details: {
@@ -13334,7 +13175,7 @@ test('SDK v1.5.11 hardening: relay attribution, payment_id codecs/URI, portfolio
   });
   assert.equal(decodeAudrenProgramError(jupErr), null, 'Jupiter Custom(6001) must never decode as Audren 6001');
 
-  const audrenErr = new AudrenRelayError('Simulation failed: {"InstructionError":[0,{"Custom":6012}]}', {
+  const audrenErr = new AudrenGatewayError('Simulation failed: {"InstructionError":[0,{"Custom":6012}]}', {
     status: 400,
     code: 'SIMULATION_FAILED',
     details: {
@@ -13343,17 +13184,17 @@ test('SDK v1.5.11 hardening: relay attribution, payment_id codecs/URI, portfolio
   });
   assert.equal(decodeAudrenProgramError(audrenErr)?.code, 6012);
 
-  // 2. P1-6: AudrenRelayClient timeoutMs validation/clamping, strict holdingsProof validation, holdingsProof: null override & options on getStats
-  assert.throws(() => new AudrenRelayClient('https://gateway.audren.xyz', { timeoutMs: -1 }), RangeError);
-  assert.throws(() => new AudrenRelayClient('https://gateway.audren.xyz', { timeoutMs: Number.NaN }), RangeError);
-  const clampedClient = new AudrenRelayClient('https://gateway.audren.xyz', { timeoutMs: 9_999_999_999 });
+  // 2. P1-6: AudrenGatewayClient timeoutMs validation/clamping, strict holdingsProof validation, holdingsProof: null override & options on getStats
+  assert.throws(() => new AudrenGatewayClient('https://gateway.audren.xyz', { timeoutMs: -1 }), RangeError);
+  assert.throws(() => new AudrenGatewayClient('https://gateway.audren.xyz', { timeoutMs: Number.NaN }), RangeError);
+  const clampedClient = new AudrenGatewayClient('https://gateway.audren.xyz', { timeoutMs: 9_999_999_999 });
   assert.equal(clampedClient.timeoutMs, 2_147_483_647);
   assert.throws(
-    () => new AudrenRelayClient('https://gateway.audren.xyz', { holdingsProof: 'not-a-valid-proof!!!' }),
+    () => new AudrenGatewayClient('https://gateway.audren.xyz', { holdingsProof: 'not-a-valid-proof!!!' }),
     AudrenBalanceProofError,
   );
   assert.throws(
-    () => new AudrenRelayClient('https://gateway.audren.xyz', { holdingsProof: '   ' }),
+    () => new AudrenGatewayClient('https://gateway.audren.xyz', { holdingsProof: '   ' }),
     AudrenBalanceProofError,
   );
 
@@ -13720,7 +13561,7 @@ test('SDK v1.5.11 hardening: relay attribution, payment_id codecs/URI, portfolio
 
   // P1-6: holdingsProof: null clears constructor default header on per-request call + getStats accepts options
   let seenHeaders = null;
-  const hdrClient = new AudrenRelayClient('https://gateway.audren.xyz', {
+  const hdrClient = new AudrenGatewayClient('https://gateway.audren.xyz', {
     holdingsProof: portfolio.headers[0],
     fetch: async (_url, init) => {
       seenHeaders = new Headers(init?.headers);
@@ -14736,4 +14577,529 @@ test('v1.6.0 Track 1 (Blast-Radius Protection) & Track 2 (PQ Self-Memos & nk-roo
     },
   );
   assert.equal(splTokenCustom1?.name, 'InsufficientFunds', 'genuine SPL Token Custom(1) must still decode as InsufficientFunds');
+});
+
+test('SDK v1.6.5 hardening: transact validation, tryDecode/fetch guards, ExecViaEscrow flags & priorityFeeLamports', async () => {
+  const payer = SYSTEM_PROGRAM_ID;
+  const usdcMint = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+  const routerProg = AUDREN_AUDITED_SWAP_ROUTERS[0];
+  const validNf0 = new Uint8Array(32).fill(7);
+
+  // 1. computeTransactCtxHash, buildTransactInstruction & buildExecViaEscrowInstruction validation invariants
+  const baseCtx = {
+    poolId: 0,
+    vkId: 0,
+    outLaneId: 0,
+    outputMask: 0,
+    assetMode: ASSET_MODE_PUBLIC,
+    unwrapWsol: false,
+    publicAssetId: new Uint8Array(32),
+    publicAmountOut: 1_000n,
+    relayerFeeAmount: 0n,
+    recipient: payer,
+    relayerFeeRecipient: payer,
+    memosBytes: new Uint8Array(0),
+  };
+  const baselineCtxHash = computeTransactCtxHash(baseCtx);
+  assert.equal(typeof baselineCtxHash, 'bigint');
+  assert.ok(baselineCtxHash >= 0n && baselineCtxHash < BN254_FR_MODULUS);
+
+  assert.throws(
+    () => computeTransactCtxHash({ ...baseCtx, assetMode: ASSET_MODE_PUBLIC, publicAmountOut: 0n }),
+    { name: 'RangeError', message: /ASSET_MODE_PUBLIC requires publicAmountOut > 0/ },
+    'computeTransactCtxHash must reject ASSET_MODE_PUBLIC with publicAmountOut === 0n',
+  );
+  assert.throws(
+    () => computeTransactCtxHash({ ...baseCtx, assetMode: ASSET_MODE_PRIVATE, publicAmountOut: 1n }),
+    { name: 'RangeError', message: /ASSET_MODE_PRIVATE requires publicAmountOut === 0n and relayerFeeAmount === 0n/ },
+    'computeTransactCtxHash must reject ASSET_MODE_PRIVATE with publicAmountOut > 0n',
+  );
+  assert.throws(
+    () => computeTransactCtxHash({ ...baseCtx, assetMode: ASSET_MODE_PRIVATE, publicAmountOut: 0n, relayerFeeAmount: 1n }),
+    { name: 'RangeError', message: /ASSET_MODE_PRIVATE requires publicAmountOut === 0n and relayerFeeAmount === 0n/ },
+    'computeTransactCtxHash must reject ASSET_MODE_PRIVATE with relayerFeeAmount > 0n',
+  );
+  assert.throws(
+    () => computeTransactCtxHash({ ...baseCtx, outputMask: 0b01, memosBytes: new Uint8Array(105) }),
+    { name: 'RangeError', message: /memosBytes length must be a multiple of 106 and <= popcount\(outputMask\) \* 106 \(106\), got 105/ },
+    'computeTransactCtxHash must reject non-multiple-of-106 memosBytes',
+  );
+  assert.throws(
+    () => computeTransactCtxHash({ ...baseCtx, outputMask: 0b01, memosBytes: new Uint8Array(2 * MEMO_ENTRY_WIRE_LEN) }),
+    { name: 'RangeError', message: /memosBytes length must be a multiple of 106 and <= popcount\(outputMask\) \* 106 \(106\), got 212/ },
+    'computeTransactCtxHash must reject memosBytes exceeding popcount(outputMask) * 106',
+  );
+
+  const baseTx = {
+    poolId: 0,
+    rootRingKind: 0,
+    rootRingIdx: 0,
+    outLaneId: 0,
+    outputMask: 0,
+    assetMode: ASSET_MODE_PUBLIC,
+    publicOutflow: { mint: usdcMint, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID },
+    payer,
+    proof192: new Uint8Array(192),
+    nf0: validNf0,
+    nf1: new Uint8Array(32),
+    cm0: new Uint8Array(32),
+    cm1: new Uint8Array(32),
+    cm2: new Uint8Array(32),
+    publicAmountOut: 1_000n,
+    recipient: payer,
+    relayerFeeAmount: 0n,
+    memosBytes: new Uint8Array(0),
+    outSubSeq: 0n,
+    outRootSeq: 0n,
+    outMemoSeq: 0n,
+    outNfSeq: 0n,
+  };
+  const baselineTx = buildTransactInstruction(baseTx);
+  assert.equal(baselineTx.data[0], TAG_TRANSACT);
+
+  assert.throws(
+    () => buildTransactInstruction({ ...baseTx, publicAmountOut: 0n }),
+    { name: 'RangeError', message: /ASSET_MODE_PUBLIC requires publicAmountOut > 0/ },
+    'buildTransactInstruction must reject ASSET_MODE_PUBLIC with publicAmountOut === 0n',
+  );
+  assert.throws(
+    () => buildTransactInstruction({ ...baseTx, assetMode: ASSET_MODE_PRIVATE, outputMask: 0b01, publicOutflow: null, publicAmountOut: 1n, memosBytes: new Uint8Array(MEMO_ENTRY_WIRE_LEN) }),
+    { name: 'RangeError', message: /ASSET_MODE_PRIVATE requires publicAmountOut === 0n and relayerFeeAmount === 0n/ },
+    'buildTransactInstruction must reject ASSET_MODE_PRIVATE with publicAmountOut > 0n',
+  );
+  assert.throws(
+    () => buildTransactInstruction({ ...baseTx, assetMode: ASSET_MODE_PRIVATE, outputMask: 0b01, publicOutflow: null, publicAmountOut: 0n, relayerFeeAmount: 1n, memosBytes: new Uint8Array(MEMO_ENTRY_WIRE_LEN) }),
+    { name: 'RangeError', message: /ASSET_MODE_PRIVATE requires publicAmountOut === 0n and relayerFeeAmount === 0n/ },
+    'buildTransactInstruction must reject ASSET_MODE_PRIVATE with relayerFeeAmount > 0n',
+  );
+  assert.throws(
+    () => buildTransactInstruction({ ...baseTx, outputMask: 0b11, memosBytes: new Uint8Array(MEMO_ENTRY_WIRE_LEN) }),
+    { name: 'RangeError', message: /memosBytes length must equal popcount\(outputMask\) \* 106 \(212\), got 106/ },
+    'buildTransactInstruction must enforce memosBytes.length === popcount(outputMask) * 106',
+  );
+  assert.throws(
+    () => buildTransactInstruction({ ...baseTx, nf0: new Uint8Array(32) }),
+    { name: 'RangeError', message: /nf0 must not be all-zero/ },
+    'buildTransactInstruction must reject all-zero nf0',
+  );
+
+  // buildExecViaEscrowInstruction rejects all-zero nf0
+  const escrowPda = deriveEscrowPdaSync(0, 0).address;
+  const baseExec = {
+    payer,
+    poolId: 0,
+    rootRingKind: ROOT_RING_EPOCH,
+    rootRingIdx: 0,
+    outLaneId: 0,
+    outSubSeq: 0n,
+    outRootSeq: 0n,
+    outMemoSeq: 0n,
+    outNfSeq: 0n,
+    escrowShard: 0,
+    changeMask: 0,
+    inLeg: { mint: WSOL_MINT, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID },
+    outLeg: { mint: usdcMint, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID },
+    relayerFeeAmount: 0n,
+    proof192: new Uint8Array(GROTH16_PROOF_LEN),
+    nf0: validNf0,
+    nf1: new Uint8Array(32),
+    cm0: new Uint8Array(32),
+    cm1: new Uint8Array(32),
+    cm2: new Uint8Array(32),
+    amountIn: 1_000n,
+    minAmountOut: 1n,
+    outStealthOwner: new Uint8Array(32).fill(3),
+    outBlinding: new Uint8Array(32).fill(4),
+    dynMemoHead: new Uint8Array(DYN_MEMO_HEAD_LEN).fill(5),
+    dynMemoMask: new Uint8Array(MEMO_CT_LEN).fill(6),
+    routerProg,
+    routerIxData: new Uint8Array([1, 2]),
+    routerAccounts: [{ pubkey: escrowPda, isSigner: false, isWritable: true }],
+    changeMemos: new Uint8Array(0),
+  };
+  assert.equal(buildExecViaEscrowInstruction(baseExec).data[0], TAG_EXEC_VIA_ESCROW);
+  assert.throws(
+    () => buildExecViaEscrowInstruction({ ...baseExec, nf0: new Uint8Array(32) }),
+    { name: 'RangeError', message: /nf0 must not be all-zero/ },
+    'buildExecViaEscrowInstruction must reject all-zero nf0',
+  );
+
+  // 2. tryDecodePoolGuardian / tryDecodeVaultGuard & fetchPoolGuardian / fetchVaultGuard
+  assert.equal(tryDecodePoolGuardian(null), null);
+  assert.equal(tryDecodePoolGuardian(undefined), null);
+  assert.equal(tryDecodePoolGuardian(new Uint8Array(0)), null);
+  assert.equal(tryDecodePoolGuardian(new Uint8Array(GUARDIAN_LEN)), null);
+  assert.equal(tryDecodeVaultGuard(null), null);
+  assert.equal(tryDecodeVaultGuard(undefined), null);
+  assert.equal(tryDecodeVaultGuard(new Uint8Array(10)), null);
+  assert.equal(tryDecodeVaultGuard(new Uint8Array(VAULT_GUARD_LEN)), null);
+
+  const enc = new TextEncoder();
+  const guardianRaw = new Uint8Array(GUARDIAN_LEN);
+  guardianRaw.set(enc.encode(GUARDIAN_MAGIC), 0);
+  const gdv = new DataView(guardianRaw.buffer);
+  guardianRaw[8] = 1; // version
+  guardianRaw[9] = 254; // bump
+  gdv.setUint32(12, 0, true); // poolId
+  guardianRaw.set(base58Decode(usdcMint), 16); // guardian pubkey
+  gdv.setUint32(48, 2, true); // authorityEpoch
+  const decodedGuard = tryDecodePoolGuardian(guardianRaw);
+  assert.ok(decodedGuard);
+  assert.equal(decodedGuard.poolId, 0);
+  assert.equal(decodedGuard.guardian, usdcMint);
+  assert.equal(decodedGuard.authorityEpoch, 2);
+
+  const vgRaw = new Uint8Array(VAULT_GUARD_LEN);
+  vgRaw.set(enc.encode(VAULT_GUARD_MAGIC), 0);
+  const vdv = new DataView(vgRaw.buffer);
+  vgRaw[8] = 1; // version
+  vgRaw[9] = 253; // bump
+  vgRaw[10] = 1; // enabled
+  vdv.setUint32(12, 0, true); // poolId
+  vgRaw.set(WSOL_MINT_BYTES, 16); // mint
+  vdv.setBigUint64(48, 50_000_000_000n, true); // maxOutflow
+  vdv.setBigUint64(56, 9_000n, true); // windowSlots
+  vdv.setBigUint64(64, 1_000_000_000n, true); // usedOutflow
+  vdv.setBigUint64(72, 123_456n, true); // lastSlot
+  vdv.setBigUint64(80, 10_000_000_000n, true); // maxSingleTx
+  const decodedVg = tryDecodeVaultGuard(vgRaw);
+  assert.ok(decodedVg);
+  assert.equal(decodedVg.poolId, 0);
+  assert.equal(decodedVg.mint, WSOL_MINT);
+  assert.equal(decodedVg.maxOutflow, 50_000_000_000n);
+  assert.equal(decodedVg.usedOutflow, 1_000_000_000n);
+  assert.equal(decodedVg.maxSingleTx, 10_000_000_000n);
+  assert.equal(decodedVg.enabled, true);
+
+  const guardianPda = deriveGuardianPdaSync(0).address;
+  const wsolVgPda = deriveVaultGuardPdaSync(0, WSOL_MINT).address;
+  const mockGuardFetcher = async (addrs) =>
+    addrs.map((a) => {
+      if (a === guardianPda) return guardianRaw;
+      if (a === wsolVgPda) return vgRaw;
+      return null;
+    });
+  const fetchedGuardian = await fetchPoolGuardian(mockGuardFetcher, 0);
+  assert.equal(fetchedGuardian?.guardian, usdcMint);
+  const fetchedVg = await fetchVaultGuard(mockGuardFetcher, 0, WSOL_MINT);
+  assert.equal(fetchedVg?.maxOutflow, 50_000_000_000n);
+  assert.equal(await fetchVaultGuard(mockGuardFetcher, 0, usdcMint), null);
+  // Empty 0-byte account returns null, while non-empty corrupted bytes fail closed (throw)
+  const emptyGuardFetcher = async (addrs) => addrs.map(() => new Uint8Array(0));
+  assert.equal(await fetchPoolGuardian(emptyGuardFetcher, 0), null);
+  assert.equal(await fetchVaultGuard(emptyGuardFetcher, 0, WSOL_MINT), null);
+  const corruptGuardFetcher = async (addrs) =>
+    addrs.map((a) => (a === guardianPda ? new Uint8Array(GUARDIAN_LEN) : new Uint8Array(VAULT_GUARD_LEN)));
+  await assert.rejects(
+    () => fetchPoolGuardian(corruptGuardFetcher, 0),
+    /Invalid PoolGuardian account/,
+    'fetchPoolGuardian must fail closed on non-empty corrupt bytes',
+  );
+  await assert.rejects(
+    () => fetchVaultGuard(corruptGuardFetcher, 0, WSOL_MINT),
+    /Invalid VaultGuard account/,
+    'fetchVaultGuard must fail closed on non-empty corrupt bytes',
+  );
+  const truncatedGuardFetcher = async (addrs) => addrs.map(() => new Uint8Array(10));
+  await assert.rejects(() => fetchPoolGuardian(truncatedGuardFetcher, 0), /Invalid PoolGuardian account/);
+  await assert.rejects(() => fetchVaultGuard(truncatedGuardFetcher, 0, WSOL_MINT), /Invalid VaultGuard account/);
+
+  // 3. prepareExecViaEscrowAction: nativeSolIn, nativeSolOut, zeroOutput & canonicalization
+  const sampleAccs = [{ pubkey: escrowPda, isSigner: true, isWritable: false }];
+  const nativeIn = prepareExecViaEscrowAction({
+    poolId: 0,
+    shardId: 0,
+    targetProgram: routerProg,
+    inputMint: WSOL_MINT,
+    outputMint: usdcMint,
+    nativeSolIn: true,
+    actionAccounts: sampleAccs,
+  });
+  assert.equal(nativeIn.escrowInAta, null);
+  assert.ok(nativeIn.escrowOutAta);
+  assert.ok(nativeIn.vaultOutAta);
+  assert.equal(nativeIn.routerAccounts[0].isSigner, false);
+  assert.equal(nativeIn.routerAccounts[0].isWritable, true);
+
+  const nativeOut = prepareExecViaEscrowAction({
+    poolId: 0,
+    shardId: 0,
+    targetProgram: routerProg,
+    inputMint: usdcMint,
+    outputMint: WSOL_MINT,
+    nativeSolOut: true,
+    actionAccounts: sampleAccs,
+  });
+  assert.ok(nativeOut.escrowInAta);
+  assert.equal(nativeOut.escrowOutAta, null);
+  assert.ok(nativeOut.vaultOutAta);
+
+  // zeroOutput with SPL input (outputMint omitted -> defaults to inputMint)
+  const zeroOut = prepareExecViaEscrowAction({
+    poolId: 0,
+    shardId: 0,
+    targetProgram: routerProg,
+    inputMint: usdcMint,
+    zeroOutput: true,
+    actionAccounts: sampleAccs,
+  });
+  assert.ok(zeroOut.escrowInAta);
+  assert.equal(zeroOut.escrowOutAta, zeroOut.escrowInAta);
+  assert.equal(zeroOut.vaultOutAta, zeroOut.vaultInAta);
+
+  // zeroOutput + nativeSolIn with same mint skips escrowOutAta (matching program/src/lib.rs)
+  const zeroOutNativeSame = prepareExecViaEscrowAction({
+    poolId: 0,
+    shardId: 0,
+    targetProgram: routerProg,
+    inputMint: WSOL_MINT,
+    nativeSolIn: true,
+    zeroOutput: true,
+    actionAccounts: sampleAccs,
+  });
+  assert.equal(zeroOutNativeSame.escrowInAta, null);
+  assert.equal(zeroOutNativeSame.escrowOutAta, null);
+  assert.equal(zeroOutNativeSame.vaultOutAta, zeroOutNativeSame.vaultInAta);
+
+  // zeroOutput with outputMint !== inputMint still forbids vaultOutAta/vaultGuardOut and promotes escrowOutAta
+  const expectedUsdcEscOut = deriveAssociatedTokenAddressSync(
+    escrowPda,
+    usdcMint,
+    CLASSIC_TOKEN_PROGRAM_ID,
+  ).address;
+  const expectedUsdcVaultOut = deriveAssociatedTokenAddressSync(
+    zeroOutNativeSame.vaultAuth,
+    usdcMint,
+    CLASSIC_TOKEN_PROGRAM_ID,
+  ).address;
+  const expectedUsdcVgOut = deriveVaultGuardPdaSync(0, usdcMint).address;
+  const zeroOutDiffMint = prepareExecViaEscrowAction({
+    poolId: 0,
+    shardId: 0,
+    targetProgram: routerProg,
+    inputMint: WSOL_MINT,
+    outputMint: usdcMint,
+    nativeSolIn: true,
+    zeroOutput: true,
+    actionAccounts: [
+      { pubkey: escrowPda, isSigner: true, isWritable: false },
+      { pubkey: expectedUsdcEscOut, isSigner: false, isWritable: false },
+    ],
+  });
+  assert.equal(zeroOutDiffMint.escrowInAta, null);
+  assert.equal(zeroOutDiffMint.escrowOutAta, expectedUsdcEscOut);
+  assert.equal(zeroOutDiffMint.vaultOutAta, expectedUsdcVaultOut);
+  assert.equal(
+    zeroOutDiffMint.routerAccounts[1].isWritable,
+    true,
+    'escrowOutAta must be promoted writable when zeroOutput has outputMint !== inputMint',
+  );
+  for (const forbiddenOut of [expectedUsdcVaultOut, expectedUsdcVgOut]) {
+    assert.throws(
+      () =>
+        prepareExecViaEscrowAction({
+          poolId: 0,
+          shardId: 0,
+          targetProgram: routerProg,
+          inputMint: WSOL_MINT,
+          outputMint: usdcMint,
+          nativeSolIn: true,
+          zeroOutput: true,
+          actionAccounts: [{ pubkey: forbiddenOut, isSigner: false, isWritable: false }],
+        }),
+      /forbidden Audren/,
+      `zeroOutput with distinct outputMint must forbid ${forbiddenOut}`,
+    );
+  }
+
+  // Empty outputMint is rejected explicitly even when zeroOutput is true
+  assert.throws(
+    () =>
+      prepareExecViaEscrowAction({
+        poolId: 0,
+        shardId: 0,
+        targetProgram: routerProg,
+        inputMint: WSOL_MINT,
+        outputMint: '',
+        zeroOutput: true,
+        actionAccounts: sampleAccs,
+      }),
+    { name: 'RangeError', message: /outputMint must not be empty/ },
+  );
+
+  // Whitespace-padded and invalid targetProgram values are rejected before denylist/forbidden checks
+  for (const badTarget of [
+    ` ${AUDREN_PROGRAM_ID}`,
+    `${AUDREN_PROGRAM_ID} `,
+    ` ${routerProg}`,
+    'not-a-valid-pubkey',
+    '',
+  ]) {
+    assert.throws(
+      () =>
+        prepareExecViaEscrowAction({
+          poolId: 0,
+          shardId: 0,
+          targetProgram: badTarget,
+          inputMint: WSOL_MINT,
+          outputMint: usdcMint,
+          actionAccounts: sampleAccs,
+        }),
+      Error,
+      `prepareExecViaEscrowAction must reject malformed targetProgram ${JSON.stringify(badTarget)}`,
+    );
+  }
+
+  assert.throws(
+    () =>
+      prepareExecViaEscrowAction({
+        poolId: 0,
+        shardId: 0,
+        targetProgram: routerProg,
+        inputMint: usdcMint,
+        outputMint: WSOL_MINT,
+        nativeSolIn: true,
+        actionAccounts: sampleAccs,
+      }),
+    /nativeSolIn requires WSOL_MINT/,
+  );
+  assert.throws(
+    () =>
+      prepareExecViaEscrowAction({
+        poolId: 0,
+        shardId: 0,
+        targetProgram: routerProg,
+        inputMint: WSOL_MINT,
+        outputMint: WSOL_MINT,
+        zeroOutput: true,
+        nativeSolOut: true,
+        actionAccounts: sampleAccs,
+      }),
+    /zeroOutput cannot be combined with nativeSolOut/,
+  );
+
+  // planPrivateSwap verifies canonical escrowInAta and escrowOutAta appear in swapInstruction.accounts
+  const escInAta0 = deriveAssociatedTokenAddressSync(escrowPda, WSOL_MINT, CLASSIC_TOKEN_PROGRAM_ID).address;
+  const escOutAta0 = deriveAssociatedTokenAddressSync(escrowPda, usdcMint, CLASSIC_TOKEN_PROGRAM_ID).address;
+  for (const [label, accounts, expectedRe] of [
+    [
+      'missing escrowInAta',
+      [
+        { pubkey: escrowPda, isSigner: true, isWritable: false },
+        { pubkey: escOutAta0, isSigner: false, isWritable: true },
+      ],
+      /missing canonical escrowInAta/,
+    ],
+    [
+      'missing escrowOutAta',
+      [
+        { pubkey: escrowPda, isSigner: true, isWritable: false },
+        { pubkey: escInAta0, isSigner: false, isWritable: true },
+      ],
+      /missing canonical escrowOutAta/,
+    ],
+  ]) {
+    const missingAtaRouter = new AudrenSwapRouter({ defaultProvider: 'custom-missing' });
+    missingAtaRouter.register({
+      id: 'custom-missing',
+      name: 'Custom Missing ATA',
+      capabilities: {
+        supportsPlatformFeeBps: false,
+        supportsSwapInstructions: true,
+        quoteRequiresUserPubkey: false,
+        feeSide: 'output',
+        feeAccountStyle: 'ata',
+      },
+      isConfigured: () => true,
+      quote: async () => ({
+        provider: 'custom-missing',
+        inputMint: WSOL_MINT,
+        outputMint: usdcMint,
+        inAmount: '10000000',
+        outAmount: '700000',
+        otherAmountThreshold: '696500',
+        slippageBps: 50,
+        routePlan: [],
+        latencyMs: 1,
+        rawQuote: {},
+      }),
+      swapInstructions: async () => ({
+        provider: 'custom-missing',
+        swapInstruction: { programId: routerProg, accounts, data: 'AQID' },
+        addressLookupTableAddresses: [],
+        computeUnitLimit: 300_000,
+        feeAccount: null,
+      }),
+    });
+    await assert.rejects(
+      () =>
+        missingAtaRouter.planPrivateSwap({
+          provider: 'custom-missing',
+          poolId: 0,
+          shardId: 0,
+          inputMint: WSOL_MINT,
+          outputMint: usdcMint,
+          amount: '10000000',
+          slippageBps: 50,
+        }),
+      expectedRe,
+      `planPrivateSwap must reject swapInstruction ${label}`,
+    );
+  }
+
+  // 4. RelaySubmitRequest.priorityFeeLamports accepts number, bigint, and canonicalized string cleanly
+  const seenBodies = [];
+  const prioClient = new AudrenGatewayClient('https://gateway.example.test', {
+    fetch: async (_url, init) => {
+      seenBodies.push(JSON.parse(String(init?.body)));
+      return new Response(
+        JSON.stringify({ signature: 'sigPrio', cluster: 'mainnet', relayerPubkey: payer }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    },
+  });
+  await prioClient.submitRelayedInstruction({ instructionDataB64: 'AQ==', accounts: [], priorityFeeLamports: 25_000 });
+  await prioClient.submitRelayedInstruction({ instructionDataB64: 'AQ==', accounts: [], priorityFeeLamports: 50_000n });
+  await prioClient.submitRelayedInstruction({ instructionDataB64: 'AQ==', accounts: [], priorityFeeLamports: '75000' });
+  await prioClient.submitRelayedInstruction({ instructionDataB64: 'AQ==', accounts: [], priorityFeeLamports: '00075000' });
+  await prioClient.submitRelayedInstruction({ instructionDataB64: 'AQ==', accounts: [], priorityFeeLamports: ' 000 ' });
+  await prioClient.submitRelayedInstruction({
+    instructionDataB64: 'AQ==',
+    accounts: [],
+    priorityFeeLamports: '18446744073709551615',
+  });
+  assert.deepEqual(
+    seenBodies.map((b) => b.priorityFeeLamports),
+    ['25000', '50000', '75000', '75000', '0', '18446744073709551615'],
+  );
+  for (const invalidFee of [
+    NaN,
+    Infinity,
+    -Infinity,
+    Number.MAX_SAFE_INTEGER + 1,
+    -1,
+    1.5,
+    -1n,
+    1n << 64n,
+    '',
+    '   ',
+    '-1',
+    '1.5',
+    'NaN',
+    'Infinity',
+    '0x10',
+    '18446744073709551616',
+    '999999999999999999999',
+  ]) {
+    await assert.rejects(
+      () =>
+        prioClient.submitRelayedInstruction({
+          instructionDataB64: 'AQ==',
+          accounts: [],
+          priorityFeeLamports: invalidFee,
+        }),
+      RangeError,
+      `priorityFeeLamports must reject ${String(invalidFee)}`,
+    );
+  }
 });

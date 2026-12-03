@@ -915,6 +915,20 @@ export function decodePoolGuardian(data: Uint8Array): DecodedPoolGuardian {
   };
 }
 
+/**
+ * Non-throwing `PoolGuardian` decoder: returns `null` when the account is missing, empty,
+ * uninitialized (magic mismatch), or wrong length/version.
+ */
+export function tryDecodePoolGuardian(bytes: Uint8Array | null | undefined): DecodedPoolGuardian | null {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength !== GUARDIAN_LEN || !checkMagic(bytes, GUARDIAN_MAGIC)) {
+    return null;
+  }
+  if (bytes[GD_OFF_VERSION] !== PROTOCOL_VERSION) {
+    return null;
+  }
+  return decodePoolGuardian(bytes);
+}
+
 export function decodeVaultGuard(data: Uint8Array): DecodedVaultGuard {
   if (!(data instanceof Uint8Array) || data.byteLength !== VAULT_GUARD_LEN || !checkMagic(data, VAULT_GUARD_MAGIC)) {
     throw new Error(`Invalid VaultGuard account (len=${data instanceof Uint8Array ? data.byteLength : String(data)})`);
@@ -942,6 +956,20 @@ export function decodeVaultGuard(data: Uint8Array): DecodedVaultGuard {
     lastSlot: dv.getBigUint64(VG_OFF_LAST_SLOT, true),
     maxSingleTx: dv.getBigUint64(VG_OFF_MAX_SINGLE_TX, true),
   };
+}
+
+/**
+ * Non-throwing `VaultGuard` decoder: returns `null` when the account is missing, empty,
+ * uninitialized (magic mismatch), or wrong length/version/flag.
+ */
+export function tryDecodeVaultGuard(bytes: Uint8Array | null | undefined): DecodedVaultGuard | null {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength !== VAULT_GUARD_LEN || !checkMagic(bytes, VAULT_GUARD_MAGIC)) {
+    return null;
+  }
+  if (bytes[VG_OFF_VERSION] !== PROTOCOL_VERSION || bytes[VG_OFF_ENABLED]! > 1) {
+    return null;
+  }
+  return decodeVaultGuard(bytes);
 }
 
 /**

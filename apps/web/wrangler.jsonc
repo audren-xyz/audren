@@ -9,7 +9,7 @@
   //      `wrangler secret put BLOXROUTE_AUTH_HEADER` (raw value, no "Bearer " prefix) and switch
   //      BLOXROUTE_API_URL below to "https://api.blox.ag" (or remove BLOXROUTE_API_URL, since
   //      @audren-xyz/sdk automatically defaults to https://api.blox.ag when BLOXROUTE_AUTH_HEADER is set).
-  //   5. (Optional) NEXT_PUBLIC_AUDREN_RELAY_URL="https://your-gateway.workers.dev" pnpm build
+  //   5. (Optional) NEXT_PUBLIC_AUDREN_GATEWAY_URL="https://your-gateway.workers.dev" pnpm build
   //   6. pnpm run deploy
   //
   // To attach a custom domain or private service bindings, copy this file to

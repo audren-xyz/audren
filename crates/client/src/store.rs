@@ -328,12 +328,6 @@ struct CompactWalletStoreWire {
     birthday_slot: u64,
     lanes: Vec<CompactLaneState>,
     notes: Vec<OwnedNote>,
-    #[serde(
-        default,
-        alias = "seenNfPrefixes",
-        deserialize_with = "deserialize_vec_bytes_flex"
-    )]
-    seen_nf_prefixes: Vec<[u8; NF_PREFIX_LEN]>,
 }
 
 struct ValidatedNullifierPage<'a> {
@@ -365,10 +359,9 @@ impl CompactWalletStore {
         serde_json::to_vec(self).map_err(|_| ClientError::InvalidEncoding("serialize store"))
     }
 
-    /// Restore compact store from persisted JSON bytes (if `seen_nf_prefixes` is present in an
-    /// imported snapshot, prefixes are applied once and immediately discarded).
+    /// Restore compact store from persisted JSON bytes.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, ClientError> {
-        let mut wire: CompactWalletStoreWire = serde_json::from_slice(bytes)
+        let wire: CompactWalletStoreWire = serde_json::from_slice(bytes)
             .map_err(|_| ClientError::InvalidEncoding("deserialize store"))?;
         if wire.lanes.len() != NUM_LANES {
             return Err(ClientError::InvalidEncoding(
@@ -472,17 +465,6 @@ impl CompactWalletStore {
                     return Err(ClientError::InvalidEncoding(
                         "store note frozen_intra_positions out of range",
                     ));
-                }
-            }
-        }
-        if !wire.seen_nf_prefixes.is_empty() {
-            let legacy: HashSet<[u8; NF_PREFIX_LEN]> = wire.seen_nf_prefixes.into_iter().collect();
-            for note in &mut wire.notes {
-                if !note.spent {
-                    let pref: [u8; NF_PREFIX_LEN] = note.nullifier[0..NF_PREFIX_LEN].try_into().unwrap();
-                    if legacy.contains(&pref) {
-                        note.spent = true;
-                    }
                 }
             }
         }
@@ -1735,46 +1717,6 @@ mod tests {
         let (sr256, path256) = reloaded.build_witness_for_note(&note, &post_snap).unwrap();
         assert_eq!(sr256, post_super);
         assert_eq!(path256.compute_root(leaves_fr[200]), post_super);
-    }
-
-    #[test]
-    fn from_json_bytes_migrates_legacy_seen_nf_prefixes_and_discards_strangers() {
-        let alice = AudrenKeys::from_seed(&[0x33u8; 32]);
-        let fvk = alice.full_viewing_key();
-        let sol_asset = derive_asset_id(&WSOL_MINT);
-
-        let (tw, bl, memo_106) =
-            encrypt_note_memo(&alice.view_pk, [0x34u8; 32], 1_000_000, &WSOL_MINT).unwrap();
-        let cm = compute_note_commitment(
-            derive_stealth_owner(alice.spend_pk, tw),
-            sol_asset,
-            1_000_000,
-            bl,
-        );
-        let mut sub_raw = vec![0u8; SUBTREE_PAGE_LEN];
-        sub_raw[0..8].copy_from_slice(&SUBTREE_MAGIC);
-        sub_raw[SB_OFF_COUNT..SB_OFF_COUNT + 2].copy_from_slice(&1u16.to_le_bytes());
-        sub_raw[SB_OFF_LEAVES..SB_OFF_LEAVES + 32].copy_from_slice(&fr_to_be_bytes(&cm));
-        let mut memo0 = make_memo_page(0, 0, 1);
-        write_memo_slot(&mut memo0, 0, &memo_106);
-
-        let mut store = CompactWalletStore::new(0, 0);
-        store
-            .ingest_lane_pages(&fvk, 0, &[(0, &sub_raw)], &[(0, &memo0)], &[])
-            .unwrap();
-        assert_eq!(store.unspent_notes(None).len(), 1);
-        let own_pref: [u8; NF_PREFIX_LEN] = store.notes[0].nullifier[0..NF_PREFIX_LEN].try_into().unwrap();
-
-        let mut val: serde_json::Value =
-            serde_json::from_slice(&store.to_json_bytes().unwrap()).unwrap();
-        let stranger = [0xdeu8; NF_PREFIX_LEN];
-        val["seen_nf_prefixes"] = serde_json::json!([stranger, own_pref]);
-        let legacy_bytes = serde_json::to_vec(&val).unwrap();
-
-        let migrated = CompactWalletStore::from_json_bytes(&legacy_bytes).unwrap();
-        assert_eq!(migrated.unspent_notes(None).len(), 0);
-        let re_json = String::from_utf8(migrated.to_json_bytes().unwrap()).unwrap();
-        assert!(!re_json.contains("seen_nf_prefixes"));
     }
 
     #[test]

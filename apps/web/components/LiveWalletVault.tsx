@@ -56,8 +56,8 @@ import {
   TOKEN_2022_PROGRAM_ID,
   VK_ID_DEFAULT,
   WSOL_MINT,
-  AudrenRelayClient,
-  AudrenRelayError,
+  AudrenGatewayClient,
+  AudrenGatewayError,
   audrenInstructionToSolana,
   base58Decode,
   base58Encode,
@@ -133,12 +133,12 @@ import {
   type HoldingsGatePolicyInfo,
   type MerklePath4Ary,
   type OwnedNote,
-  type RelayAggregatorId,
   type RelayInfoResponse,
   type RelayInstructionPayload,
   type RelaySetupAta,
   type RootSnapshotChoice,
   type SelectiveDisclosureProof,
+  type SwapAggregatorId,
   type Token2022TransferFee,
 } from '@/lib/audren-crypto'
 import {
@@ -194,6 +194,7 @@ import {
   KLEND_PROGRAM_ID,
   KVAULT_PRIME_USDC_SHARES_MINT,
   KVAULT_PROGRAM_ID,
+  USDC_MAINNET_MINT,
   buildKaminoExecPlan,
   type KaminoActionId,
   type KaminoQuoteResponse,
@@ -276,10 +277,16 @@ interface PoolSummary {
 type ActionReceipt = StoryboardReceipt
 
 const DEPOSIT_NATIVE_SOL = 'native_sol'
-const USDC_MAINNET_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
 const USDC_DEVNET_MINT = '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU'
-const RELAY_STORAGE_KEY = 'audren_custom_relay_url'
-const getRelayStorageKey = (targetCluster: SolanaCluster) => `${RELAY_STORAGE_KEY}:${targetCluster}`
+const KNOWN_ROUTER_BY_PROVIDER: Partial<Record<SwapAggregatorId, string>> = {
+  jupiter: 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4',
+  dflow: 'DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH',
+  okx: 'proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u',
+  titan: 'T1TANpTeScyeqVzzgNViGDNrkQ6qHz9KrSBS4aNXvGT',
+  bedrock: 'BrqCvvZwUaJY2fxkByyahaDuvdbmTXiAghQnfQsHvJoc',
+  bloxroute: 'BLXJD1miMgFTjCNR9B9KRPnhXMQZQaANvC7EGRVeTphD',
+}
+const getRelayStorageKey = (targetCluster: SolanaCluster) => `audren_custom_relay_url:${targetCluster}`
 const GATEWAY_AUTH_MODE_SESSION_KEY = 'audren_gateway_auth_mode'
 
 function normalizePauseLevel(raw: unknown): number {
@@ -381,7 +388,7 @@ function parseBigIntSafe(raw: string | null | undefined): bigint | null {
 }
 
 function formatUserActionError(err: unknown): string {
-  if (err instanceof AudrenRelayError) {
+  if (err instanceof AudrenGatewayError) {
     if (err.code === 'AUTH_REQUIRED' || err.status === 401) {
       return 'This gateway requires authentication. Open "Use your own gateway" to configure an x-api-key or Bearer JWT, or switch to Direct Self-Pay.'
     }
@@ -533,10 +540,7 @@ function resolveGatewayPrivateTransferMode(info: RelayInfoResponse):
   if (info.relayerShieldedAddress) {
     return { kind: 'fvk_quote' }
   }
-  if (
-    !info.feeModel ||
-    (info.feeModel === 'hybrid' && info.policy?.allowPublicOnboardingSubsidy !== false)
-  ) {
+  if (info.feeModel === 'hybrid' && info.policy?.allowPublicOnboardingSubsidy !== false) {
     return {
       kind: 'zero_fee',
       reason: 'Gateway sponsors private transfers under rate limits.',
@@ -747,7 +751,7 @@ function formatGatewayInfoError(
     // keep raw URL
   }
   const pageOrigin = typeof window !== 'undefined' ? window.location.origin : 'https://audren.xyz'
-  if (err instanceof AudrenRelayError) {
+  if (err instanceof AudrenGatewayError) {
     if (err.code === 'CLUSTER_MISMATCH') {
       return `Gateway ${host} does not serve ${targetCluster}. Switch cluster, pick a ${targetCluster} gateway, or reset to default.`
     }
@@ -788,34 +792,11 @@ function isAllowedQueryGatewayUrl(raw: string): boolean {
   }
 }
 
-function isRetiredRelayUrl(raw: string): boolean {
-  try {
-    const host = new URL(raw.trim()).hostname.toLowerCase()
-    return host === 'relay.audren.xyz' || host === 'devnet-relay.audren.xyz'
-  } catch {
-    return false
-  }
-}
-
-function loadSavedRelayForCluster(targetCluster: SolanaCluster, migrateLegacy: boolean): string | null {
+function loadSavedRelayForCluster(targetCluster: SolanaCluster): string | null {
   if (typeof window === 'undefined') return null
   const scoped = safeStorageGet('local', getRelayStorageKey(targetCluster))
-  if (scoped) {
-    if (isRetiredRelayUrl(scoped)) {
-      safeStorageRemove('local', getRelayStorageKey(targetCluster))
-    } else if (isAllowedRelayUrl(scoped)) {
-      return scoped
-    }
-  }
-  if (migrateLegacy) {
-    const legacy = safeStorageGet('local', RELAY_STORAGE_KEY)
-    if (legacy) {
-      safeStorageRemove('local', RELAY_STORAGE_KEY)
-      if (!isRetiredRelayUrl(legacy) && isAllowedRelayUrl(legacy)) {
-        safeStorageSet('local', getRelayStorageKey(targetCluster), legacy)
-        return legacy
-      }
-    }
+  if (scoped && isAllowedRelayUrl(scoped)) {
+    return scoped
   }
   return null
 }
@@ -995,12 +976,12 @@ function countUniqueTransactionAccounts(
   return unique.size
 }
 
-const LANE_RENT_VAULT_RESERVE_FLOOR = 1_002_240n
+const LANE_RENT_VAULT_RESERVE_FLOOR = 731_520n
 const PAGE_RENT_FALLBACK_BY_KIND: Record<number, bigint> = {
-  [OPEN_PAGE_KIND_SUBTREE]: 58_352_640n,
-  [OPEN_PAGE_KIND_SUBROOT]: 68_152_320n,
-  [OPEN_PAGE_KIND_MEMO]: 72_161_280n,
-  [OPEN_PAGE_KIND_NULLIFIER]: 68_152_320n,
+  [OPEN_PAGE_KIND_SUBTREE]: 42_590_720n,
+  [OPEN_PAGE_KIND_SUBROOT]: 49_743_360n,
+  [OPEN_PAGE_KIND_MEMO]: 52_669_440n,
+  [OPEN_PAGE_KIND_NULLIFIER]: 49_743_360n,
 }
 
 async function ensureLanePagesPreIxs(params: {
@@ -1021,6 +1002,7 @@ async function ensureLanePagesPreIxs(params: {
   nextMemoSeq?: bigint | null
   nextNfSeq?: bigint | null
   includeOutputs: boolean
+  maxMandatoryPayerDeficit?: bigint
 }): Promise<AudrenInstruction[]> {
   const {
     cluster,
@@ -1040,6 +1022,7 @@ async function ensureLanePagesPreIxs(params: {
     nextMemoSeq,
     nextNfSeq,
     includeOutputs,
+    maxMandatoryPayerDeficit = MAX_DIRECT_OPEN_PAGE_DEFICIT,
   } = params
   const effectiveOutputs = includeOutputs ? Math.max(1, numOutputs) : 0
   const candidates: Array<{ pageKind: number; pageSeq: bigint; pda: string; mandatory: boolean }> = []
@@ -1127,11 +1110,13 @@ async function ensureLanePagesPreIxs(params: {
 
   if (candidates.length === 0) return []
   const laneRentVaultPda = deriveLaneRentVaultPdaSync(0, laneId, AUDREN_PROGRAM_ID).address
-  const hasOptionalProactive = candidates.some((c) => !c.mandatory)
+  const needsVaultBalanceCheck =
+    candidates.some((c) => !c.mandatory) || maxMandatoryPayerDeficit < MAX_DIRECT_OPEN_PAGE_DEFICIT
   const existingPages = new Set<string>()
   let vaultAvail = 0n
+  let vaultBalanceKnown = false
 
-  if (hasOptionalProactive) {
+  if (needsVaultBalanceCheck) {
     try {
       const resp = await fetch('/api/rpc/accounts', {
         method: 'POST',
@@ -1156,6 +1141,7 @@ async function ensureLanePagesPreIxs(params: {
           rawVaultLamports > LANE_RENT_VAULT_RESERVE_FLOOR
             ? rawVaultLamports - LANE_RENT_VAULT_RESERVE_FLOOR
             : 0n
+        vaultBalanceKnown = true
       } else {
         const res = await fetcher(candidates.map((c) => c.pda))
         for (let i = 0; i < candidates.length; i++) {
@@ -1179,12 +1165,17 @@ async function ensureLanePagesPreIxs(params: {
   const ixs: AudrenInstruction[] = []
   for (const c of candidates) {
     if (existingPages.has(c.pda) || emittedPdas.has(c.pda)) continue
-    const pageRent = PAGE_RENT_FALLBACK_BY_KIND[c.pageKind] ?? 72_161_280n
+    const pageRent = PAGE_RENT_FALLBACK_BY_KIND[c.pageKind] ?? 52_669_440n
     if (!c.mandatory) {
       // Optional >= 90% lookahead: prepend ONLY when LaneRentVault covers full rent (0 payer deficit).
       if (vaultAvail < pageRent) continue
       vaultAvail -= pageRent
     } else {
+      if (vaultBalanceKnown && vaultAvail + maxMandatoryPayerDeficit < pageRent) {
+        throw new Error(
+          `Lane ${laneId} requires opening a mandatory rollover page (${formatUnits(pageRent, 9)} SOL), which exceeds the lane rent vault balance. Retry to select another active lane.`,
+        )
+      }
       vaultAvail = vaultAvail > pageRent ? vaultAvail - pageRent : 0n
     }
     emittedPdas.add(c.pda)
@@ -1195,7 +1186,7 @@ async function ensureLanePagesPreIxs(params: {
         pageKind: c.pageKind,
         pageSeq: c.pageSeq,
         payer,
-        maxPayerDeficit: c.mandatory ? MAX_DIRECT_OPEN_PAGE_DEFICIT : 0n,
+        maxPayerDeficit: c.mandatory ? maxMandatoryPayerDeficit : 0n,
       }),
     )
   }
@@ -1227,7 +1218,7 @@ function formatAudrenAddressError(rawInput: string, err?: unknown): string {
   return 'Invalid Audren private address. Make sure you copied the complete aud1… address.'
 }
 
-export interface LiveWalletVaultProps {
+interface LiveWalletVaultProps {
   onUnsavedEphemeralChange?: (unsaved: boolean) => void
   onOpenSandbox?: () => void
 }
@@ -1348,9 +1339,9 @@ export function LiveWalletVault({
   const [copiedField, setCopiedField] = useState<string | null>(null)
 
   const defaultMainnetRelay =
-    process.env.NEXT_PUBLIC_AUDREN_RELAY_URL?.trim() || AUDREN_DEFAULT_GATEWAY_URL
+    process.env.NEXT_PUBLIC_AUDREN_GATEWAY_URL?.trim() || AUDREN_DEFAULT_GATEWAY_URL
   const defaultDevnetRelay =
-    process.env.NEXT_PUBLIC_AUDREN_DEVNET_RELAY_URL?.trim() || AUDREN_DEFAULT_DEVNET_GATEWAY_URL
+    process.env.NEXT_PUBLIC_AUDREN_DEVNET_GATEWAY_URL?.trim() || AUDREN_DEFAULT_DEVNET_GATEWAY_URL
   const activeDefaultRelay = cluster === 'devnet' ? defaultDevnetRelay : defaultMainnetRelay
   const [customRelayByCluster, setCustomRelayByCluster] = useState<Record<SolanaCluster, string | null>>({
     devnet: null,
@@ -1408,10 +1399,10 @@ export function LiveWalletVault({
         }
       }
       if (opts.apiKey || opts.bearerToken || opts.holdingsProof) {
-        return new AudrenRelayClient(targetRelayUrl, opts)
+        return new AudrenGatewayClient(targetRelayUrl, opts)
       }
     }
-    return new AudrenRelayClient(targetRelayUrl)
+    return new AudrenGatewayClient(targetRelayUrl)
   }, [])
 
   const resolvePrivateTransferAccess = useCallback(
@@ -1451,7 +1442,7 @@ export function LiveWalletVault({
           }
         } catch (err) {
           if (
-            err instanceof AudrenRelayError &&
+            err instanceof AudrenGatewayError &&
             (err.code === 'HOLDINGS_PROOF_REQUIRED' ||
               err.code === 'INVALID_HOLDINGS_PROOF' ||
               err.code === 'HOLDINGS_VERIFICATION_UNAVAILABLE')
@@ -1499,11 +1490,11 @@ export function LiveWalletVault({
   const [swapQuoteNetIn, setSwapQuoteNetIn] = useState<string | null>(null)
   const [swapInputFeeBps, setSwapInputFeeBps] = useState<number>(0)
   const [swapQuoteOut, setSwapQuoteOut] = useState<string | null>(null)
-  const [swapProviderChoice, setSwapProviderChoice] = useState<'auto' | RelayAggregatorId>('auto')
+  const [swapProviderChoice, setSwapProviderChoice] = useState<'auto' | SwapAggregatorId>('auto')
   const [swapAggregators, setSwapAggregators] = useState<
     Array<{ id: string; name: string; enabled: boolean; configured: boolean }>
   >([])
-  const [swapQuoteProvider, setSwapQuoteProvider] = useState<RelayAggregatorId | null>(null)
+  const [swapQuoteProvider, setSwapQuoteProvider] = useState<SwapAggregatorId | null>(null)
   const [swapQuoteVenue, setSwapQuoteVenue] = useState<string | null>(null)
   const [swapQuoteRelayerPubkey, setSwapQuoteRelayerPubkey] = useState<string | null>(null)
   const [swapQuoteLoading, setSwapQuoteLoading] = useState(false)
@@ -2115,8 +2106,8 @@ export function LiveWalletVault({
       const gwParam = params.get('gateway')?.trim() ?? ''
       const clusterParam = params.get('cluster')?.trim().toLowerCase() ?? ''
       const initialCluster: SolanaCluster = clusterParam === 'devnet' ? 'devnet' : 'mainnet'
-      const savedDevnet = loadSavedRelayForCluster('devnet', initialCluster === 'devnet')
-      const savedMainnet = loadSavedRelayForCluster('mainnet', initialCluster === 'mainnet')
+      const savedDevnet = loadSavedRelayForCluster('devnet')
+      const savedMainnet = loadSavedRelayForCluster('mainnet')
       const savedForInitial = initialCluster === 'mainnet' ? savedMainnet : savedDevnet
       const defaultForInitial = initialCluster === 'mainnet' ? defaultMainnetRelay : defaultDevnetRelay
       const sessModeRaw = window.sessionStorage.getItem(GATEWAY_AUTH_MODE_SESSION_KEY)
@@ -3010,10 +3001,10 @@ export function LiveWalletVault({
       return
     }
     try {
-      const spendPkHex = String(parsed.spendPk ?? parsed.spendPkHex ?? '').trim()
-      const nkHex = String(parsed.nk ?? parsed.nkHex ?? '').trim()
-      const viewSkHex = String(parsed.viewSk ?? parsed.viewSkHex ?? '').trim()
-      const viewPkHex = String(parsed.viewPk ?? parsed.viewPkHex ?? '').trim()
+      const spendPkHex = String(parsed.spendPk ?? '').trim()
+      const nkHex = String(parsed.nk ?? '').trim()
+      const viewSkHex = String(parsed.viewSk ?? '').trim()
+      const viewPkHex = String(parsed.viewPk ?? '').trim()
       if (
         !STRICT_HEX_64_RE.test(spendPkHex) ||
         !STRICT_HEX_64_RE.test(nkHex) ||
@@ -3570,7 +3561,7 @@ export function LiveWalletVault({
       relayed: boolean,
       shardId: number,
       feeOnOutput: boolean,
-      providerChoice: 'auto' | RelayAggregatorId,
+      providerChoice: 'auto' | SwapAggregatorId,
       quoteKey: string,
     ) => {
       swapQuoteAbortRef.current?.abort()
@@ -3686,7 +3677,7 @@ export function LiveWalletVault({
             quote.provider === 'bloxroute')
             ? quote.provider
             : 'jupiter'
-        ) as RelayAggregatorId
+        ) as SwapAggregatorId
         const rawPlan = Array.isArray(quote.routePlan) ? quote.routePlan : []
         const firstVenue =
           rawPlan.length > 0 &&
@@ -3703,14 +3694,6 @@ export function LiveWalletVault({
           typeof payloadQuote.routerProgramId === 'string' && payloadQuote.routerProgramId.length > 0
             ? payloadQuote.routerProgramId
             : undefined
-        const KNOWN_ROUTER_BY_PROVIDER: Partial<Record<RelayAggregatorId, string>> = {
-          jupiter: 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4',
-          dflow: 'DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH',
-          okx: 'proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u',
-          titan: 'T1TANpTeScyeqVzzgNViGDNrkQ6qHz9KrSBS4aNXvGT',
-          bedrock: 'BrqCvvZwUaJY2fxkByyahaDuvdbmTXiAghQnfQsHvJoc',
-          bloxroute: 'BLXJD1miMgFTjCNR9B9KRPnhXMQZQaANvC7EGRVeTphD',
-        }
         const quoteTargetProgramId = prebuiltRouterProg ?? KNOWN_ROUTER_BY_PROVIDER[resolvedProvider]
         setSwapQuoteOut(outAmt)
         setSwapQuoteProvider(resolvedProvider)
@@ -3780,7 +3763,7 @@ export function LiveWalletVault({
             if (seq === swapQuoteSeqRef.current && !controller.signal.aborted) {
               setSwapFeePreview(null)
               if (
-                err instanceof AudrenRelayError &&
+                err instanceof AudrenGatewayError &&
                 (err.code === 'HOLDINGS_PROOF_REQUIRED' ||
                   err.code === 'INVALID_HOLDINGS_PROOF' ||
                   err.code === 'HOLDINGS_VERIFICATION_UNAVAILABLE' ||
@@ -3984,7 +3967,7 @@ export function LiveWalletVault({
           if (!active) return
           setSendFeePreview(null)
           if (
-            err instanceof AudrenRelayError &&
+            err instanceof AudrenGatewayError &&
             (err.code === 'HOLDINGS_PROOF_REQUIRED' || err.code === 'INVALID_HOLDINGS_PROOF')
           ) {
             setErrorMsg(formatUserActionError(err))
@@ -4068,7 +4051,7 @@ export function LiveWalletVault({
       poolPaused: poolPausedFlag,
     })
     const timer = setTimeout(() => {
-      let client: AudrenRelayClient
+      let client: AudrenGatewayClient
       try {
         client = createRelayClient(relayUrl)
       } catch {
@@ -4133,7 +4116,7 @@ export function LiveWalletVault({
           if (!active) return
           setWithdrawFeePreview(null)
           if (
-            err instanceof AudrenRelayError &&
+            err instanceof AudrenGatewayError &&
             (err.code === 'HOLDINGS_PROOF_REQUIRED' || err.code === 'INVALID_HOLDINGS_PROOF')
           ) {
             setErrorMsg(formatUserActionError(err))
@@ -4285,18 +4268,10 @@ export function LiveWalletVault({
       const relayScope = `${targetCluster}|${relayUrl}`
       const pinnedRelayer =
         pinnedRelayerRef.current?.scope === relayScope ? pinnedRelayerRef.current.pubkey : undefined
-      const maxTargetByChoice: Partial<Record<RelayAggregatorId, string>> = {
-        jupiter: 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4',
-        dflow: 'DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH',
-        okx: 'proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u',
-        titan: 'T1TANpTeScyeqVzzgNViGDNrkQ6qHz9KrSBS4aNXvGT',
-        bedrock: 'BrqCvvZwUaJY2fxkByyahaDuvdbmTXiAghQnfQsHvJoc',
-        bloxroute: 'BLXJD1miMgFTjCNR9B9KRPnhXMQZQaANvC7EGRVeTphD',
-      }
       const maxTargetProgramId =
         swapProviderChoice === 'auto'
-          ? maxTargetByChoice[swapQuoteProvider ?? 'jupiter']
-          : maxTargetByChoice[swapProviderChoice]
+          ? KNOWN_ROUTER_BY_PROVIDER[swapQuoteProvider ?? 'jupiter']
+          : KNOWN_ROUTER_BY_PROVIDER[swapProviderChoice]
       const fq = await client.getFeeQuote({
         cluster: targetCluster,
         op: 'exec_escrow',
@@ -4377,21 +4352,19 @@ export function LiveWalletVault({
       // Gateway v1 `onchain` and `hybrid` with `allowMicroSubsidy: false` NEVER fall back to
       // `sponsored` when a small withdrawal's fee ratio exceeds `maxSelfPayBps`.
       const allowSponsoredMicroFallback =
-        !info?.feeModel ||
-        info.feeModel === 'free' ||
-        info.feeModel === 'offchain' ||
-        (info.feeModel === 'hybrid' && info.policy?.allowMicroSubsidy !== false)
+        info?.feeModel === 'free' ||
+        info?.feeModel === 'offchain' ||
+        (info?.feeModel === 'hybrid' && info.policy?.allowMicroSubsidy !== false)
 
       // Solve Max Withdraw fixed-point locally WITHOUT transmitting exact pre-fee
-      // `maxSpendableNotePair` to `/v1/fee-quote`!
-      //   - For legacy relays with WSOL unwrap (`unwrapFlag`), compute exact fee directly from `/v1/info` rentSchedule + policy.
-      //   - For Gateway v1 (`onchain`/`hybrid`) and SPL/Token-2022 mints, query `/v1/fee-quote` with a fixed public reference probe
-      //     (1e15 base units) to read exact `minFlatFeeUnits`, `feeBps`, inferred `flatToll`, and decimals, then solve
-      //     `netMax + fee(netMax) <= maxSpendableNotePair` strictly locally using ceiling bps division matching Gateway v1 `pricing.ts`.
+      // `maxSpendableNotePair` to `/v1/fee-quote`: query `/v1/fee-quote` with a fixed public
+      // reference probe (1e15 base units) to read exact `minFlatFeeUnits`, `feeBps`, inferred
+      // `flatToll`, and decimals, then solve `netMax + fee(netMax) <= maxSpendableNotePair`
+      // strictly locally using ceiling bps division matching Gateway v1 `pricing.ts`.
       let resolvedDecimals = activeMintDecimals
       let finalFee = 0n
       let finalBillingMode: 'self_paying' | 'sponsored' = 'sponsored'
-      let finalReason = 'Small or unpriced withdrawal sponsored under relay rate limits.'
+      let finalReason = 'Small or unpriced withdrawal sponsored under gateway rate limits.'
       let finalFeeRecipient: string | null = null
       let netMax = maxSpendableNotePair
 
@@ -4418,15 +4391,12 @@ export function LiveWalletVault({
         const withinMaxFeeBps = (fee: bigint, basis: bigint) => {
           if (effectiveMaxFeeBps === null) return true
           if (basis <= 0n) return false
-          return info?.feeModel
-            ? fee <= (basis * effectiveMaxFeeBps) / 10_000n
-            : (fee * 10_000n) / basis <= effectiveMaxFeeBps
+          return fee <= (basis * effectiveMaxFeeBps) / 10_000n
         }
 
         // Gateway v1 `pricing.ts` only triggers micro-subsidy when `maxFeeBps !== null`.
         // When `effectiveMaxFeeBps === null` on a `hybrid` gateway, micro-subsidy never fires.
-        const canMicroSubsidize =
-          allowSponsoredMicroFallback && (!info?.feeModel || effectiveMaxFeeBps !== null)
+        const canMicroSubsidize = allowSponsoredMicroFallback && effectiveMaxFeeBps !== null
 
         // 1. O(1) percentage-fee regime (`ceilBps(net) >= baseFloor`):
         //    `net + ceilBps(net) + safeToll <= total` -> `net <= (total - safeToll) * 10000 / (10000 + bps)`
@@ -4488,9 +4458,6 @@ export function LiveWalletVault({
         return { net: maxSpendableNotePair, fee: 0n, selfPaying: false }
       }
 
-      const hasLegacyLocalPolicy =
-        info?.policy?.baseSwapFeeBps !== undefined && info?.policy?.maxSelfPayBps !== undefined
-
       if (info?.feeModel === 'free' || info?.feeModel === 'offchain') {
         netMax = maxSpendableNotePair
         finalFee = 0n
@@ -4500,45 +4467,6 @@ export function LiveWalletVault({
             ? 'Transaction fees and rent covered via off-chain gateway billing.'
             : 'Gateway sponsors transaction fees, priority fees, and rent under rate limits.'
         finalFeeRecipient = null
-      } else if (unwrapFlag && info?.rentSchedule && hasLegacyLocalPolicy) {
-        const rs = info.rentSchedule
-        const nfCount = omitNf1 ? 1n : 2n
-        const nfRent = BigInt(rs.nullifierRentLamports) + BigInt(rs.nfPageRentPerNfLamports ?? '0')
-        const noteRent = BigInt(rs.pageRentPerNoteLamports ?? rs.noteRentPerLeafLamports ?? '0')
-        const ataRent = BigInt(rs.ataRentLamports)
-        const txBase =
-          nfCount * nfRent +
-          BigInt(outputCount) * noteRent +
-          BigInt(effectiveRelayedMissingAta) * ataRent +
-          20_000n
-        const neededLamports = (txBase * selfPayMarginBps + 9_999n) / 10_000n
-        const solved = solveLocalFixedPoint(neededLamports)
-        netMax = solved.net
-        finalFee = solved.fee
-        finalBillingMode = solved.selfPaying ? 'self_paying' : 'sponsored'
-        finalReason = solved.selfPaying
-          ? 'Self-paying atomic WSOL-unwrap fee covers nullifier rent, transaction fees, and priority fees (computed locally from gateway schedule).'
-          : 'Small action sponsored under gateway rate limits.'
-        const activePool =
-          Array.isArray(info.relayerPubkeys) && info.relayerPubkeys.length > 0
-            ? info.relayerPubkeys
-            : info.relayerPubkey
-              ? [info.relayerPubkey]
-              : []
-        const selectedRelayer =
-          pinnedRelayer && activePool.includes(pinnedRelayer)
-            ? pinnedRelayer
-            : (info.relayerPubkey ?? null)
-        if (selectedRelayer) {
-          pinnedRelayerRef.current = { scope: relayScope, pubkey: selectedRelayer }
-        }
-        const infoFeeOwnerIsCold =
-          typeof info.feeOwner === 'string' &&
-          isValidSolanaPubkey(info.feeOwner) &&
-          info.feeOwner !== info.relayerPubkey
-        finalFeeRecipient = solved.selfPaying
-          ? (infoFeeOwnerIsCold ? info.feeOwner! : selectedRelayer)
-          : null
       } else {
         // Fixed public probe amount (10^15 base units, independent of user balance) to read
         // exact `minFlatFeeUnits`, decimals, and allowlist eligibility without leaking note size.
@@ -4579,83 +4507,6 @@ export function LiveWalletVault({
           } else if (targetMint === WSOL_MINT && fq.estimatedRelayCostLamports) {
             flatFloorUnits =
               (BigInt(fq.estimatedRelayCostLamports) * selfPayMarginBps + 9_999n) / 10_000n
-          } else if (BigInt(fq.relayerFee || '0') > 0n) {
-            const probeFee = BigInt(fq.relayerFee || '0')
-            const probePctFee = (probeAmount * baseSwapFeeBps) / 10_000n
-            if (probeFee > probePctFee) {
-              flatFloorUnits = probeFee
-            } else {
-              // Fallback for older/third-party relays omitting `minFlatFeeUnits`: step down fixed
-              // public buckets independent of user balance; if a step crosses directly into
-              // `sponsored` (e.g. narrow `maxSelfPayBps / baseSwapFeeBps <= 10` policy), binary-search
-              // `(stepAmt, prevAmt)` to recover the exact flat floor.
-              let prevAmt = probeAmount
-              let prevFee = probeFee
-              let stepAmt = probeAmount / 10n
-              let crossedSponsored = false
-              for (let step = 0; step < 15 && stepAmt > 0n; step++) {
-                const fqStep = await client.getFeeQuote({
-                  cluster: targetCluster,
-                  op: 'withdraw',
-                  mint: targetMint,
-                  amount: stepAmt.toString(),
-                  unwrapWsol: unwrapFlag,
-                  outputCount,
-                  missingAtaCount: effectiveRelayedMissingAta,
-                  omitNf1,
-                  ...(activeRelayer ? { relayerPubkey: activeRelayer } : {}),
-                })
-                if (!isCurrent()) return
-                if (fqStep.billingMode !== 'self_paying') {
-                  crossedSponsored = true
-                  let lo = stepAmt
-                  let hi = prevAmt
-                  for (let b = 0; b < 8 && hi - lo > 1n; b++) {
-                    const mid = lo + (hi - lo) / 2n
-                    const fqMid = await client.getFeeQuote({
-                      cluster: targetCluster,
-                      op: 'withdraw',
-                      mint: targetMint,
-                      amount: mid.toString(),
-                      unwrapWsol: unwrapFlag,
-                      outputCount,
-                      missingAtaCount: effectiveRelayedMissingAta,
-                      omitNf1,
-                      ...(activeRelayer ? { relayerPubkey: activeRelayer } : {}),
-                    })
-                    if (!isCurrent()) return
-                    if (fqMid.billingMode === 'self_paying') {
-                      const midFee = BigInt(fqMid.relayerFee || '0')
-                      const midPct = (mid * baseSwapFeeBps) / 10_000n
-                      if (midFee > midPct) {
-                        flatFloorUnits = midFee
-                        break
-                      }
-                      hi = mid
-                      prevFee = midFee
-                    } else {
-                      lo = mid
-                    }
-                  }
-                  if (flatFloorUnits === 0n) {
-                    flatFloorUnits = prevFee
-                  }
-                  break
-                }
-                const stepFee = BigInt(fqStep.relayerFee || '0')
-                const stepPct = (stepAmt * baseSwapFeeBps) / 10_000n
-                if (stepFee > stepPct) {
-                  flatFloorUnits = stepFee
-                  break
-                }
-                prevAmt = stepAmt
-                prevFee = stepFee
-                stepAmt /= 10n
-              }
-              if (flatFloorUnits === 0n && !crossedSponsored) {
-                flatFloorUnits = 1n
-              }
-            }
           }
         }
 
@@ -5474,7 +5325,7 @@ export function LiveWalletVault({
       }
       const activeLanes = snap.activeLanes ?? 0
       if (!Number.isInteger(activeLanes) || activeLanes <= 0) {
-        throw new Error(`Pool #0 has no active lanes on ${cluster} yet`)
+        throw new Error(`Pool #0 has no active lanes on ${targetCluster} yet`)
       }
       if (
         mode === 'withdraw' &&
@@ -5541,7 +5392,7 @@ export function LiveWalletVault({
       }
 
       const currentWithdrawMaxKey = buildMaxWithdrawKey({
-        cluster,
+        cluster: targetCluster,
         relayUrl,
         authEpoch: gatewayAuthEpoch,
         mint: mintStr,
@@ -5553,7 +5404,7 @@ export function LiveWalletVault({
         missingAtaCount: effectiveRelayedMissingAta,
       })
       const currentWithdrawMaxKeyLive = buildMaxWithdrawKey({
-        cluster,
+        cluster: targetCluster,
         relayUrl,
         authEpoch: gatewayAuthEpoch,
         mint: mintStr,
@@ -5701,7 +5552,7 @@ export function LiveWalletVault({
         const fq =
           mode === 'send'
             ? await relayClient.getFeeQuote({
-                cluster,
+                cluster: targetCluster,
                 op: 'transfer',
                 mint: mintStr,
                 outputCount: 3,
@@ -5709,7 +5560,7 @@ export function LiveWalletVault({
                 relayerPubkey: payerPubkey,
               })
             : await relayClient.getFeeQuote({
-                cluster,
+                cluster: targetCluster,
                 op: 'withdraw',
                 mint: mintStr,
                 amount: amount.toString(),
@@ -5720,7 +5571,7 @@ export function LiveWalletVault({
                 relayerPubkey: payerPubkey,
               })
         if (fq.feeMint && fq.feeMint !== mintStr) {
-          throw new Error('Relayer returned a fee quote for an unexpected mint.')
+          throw new Error('Gateway returned a fee quote for an unexpected mint.')
         }
         if (
           mode === 'withdraw' &&
@@ -5836,7 +5687,7 @@ export function LiveWalletVault({
           Array.isArray(info.relayerPubkeys) && info.relayerPubkeys.length > 0
             ? info.relayerPubkeys
             : [info.relayerPubkey]
-        const relayScope = `${cluster}|${relayUrl}`
+        const relayScope = `${targetCluster}|${relayUrl}`
         const pinnedPubkey =
           pinnedRelayerRef.current?.scope === relayScope ? pinnedRelayerRef.current.pubkey : null
         payerPubkey =
@@ -5888,8 +5739,8 @@ export function LiveWalletVault({
             if (!expanded) {
               throw new Error(
                 mode === 'withdraw'
-                  ? `Insufficient note balance to cover withdrawal + relayer fee (${formatUnits(relayerFeeAmount, decimals)} ${symbol}). Click "Max" to auto-fit.`
-                  : `Insufficient note balance to cover send + relayer fee (${formatUnits(feeShieldedAddr ? relayerFeeAmount : 0n, decimals)} ${symbol}). Use "Max" to auto-fit.`,
+                  ? `Insufficient note balance to cover withdrawal + gateway fee (${formatUnits(relayerFeeAmount, decimals)} ${symbol}). Click "Max" to auto-fit.`
+                  : `Insufficient note balance to cover send + gateway fee (${formatUnits(feeShieldedAddr ? relayerFeeAmount : 0n, decimals)} ${symbol}). Use "Max" to auto-fit.`,
               )
             }
             inputNotes = expanded
@@ -5938,8 +5789,8 @@ export function LiveWalletVault({
         if (totalIn < getRequiredWithFee()) {
           throw new Error(
             mode === 'withdraw'
-              ? `Insufficient note balance to cover withdrawal + relayer fee (${formatUnits(relayerFeeAmount, decimals)} ${symbol}). Click "Max" to auto-fit.`
-              : `Insufficient note balance to cover send + relayer fee (${formatUnits(feeShieldedAddr ? relayerFeeAmount : 0n, decimals)} ${symbol}). Use "Max" to auto-fit.`,
+              ? `Insufficient note balance to cover withdrawal + gateway fee (${formatUnits(relayerFeeAmount, decimals)} ${symbol}). Click "Max" to auto-fit.`
+              : `Insufficient note balance to cover send + gateway fee (${formatUnits(feeShieldedAddr ? relayerFeeAmount : 0n, decimals)} ${symbol}). Use "Max" to auto-fit.`,
           )
         }
 
@@ -5958,7 +5809,7 @@ export function LiveWalletVault({
               feeShieldedAddress: feeShieldedAddr,
             })
             throw new Error(
-              `Relayer fee preview was unavailable before submit (${formatUnits(relayerFeeAmount, decimals)} ${symbol}). Review the updated fee and click Send again to confirm.`,
+              `Gateway fee preview was unavailable before submit (${formatUnits(relayerFeeAmount, decimals)} ${symbol}). Review the updated fee and click Send again to confirm.`,
             )
           }
           if (
@@ -5973,7 +5824,7 @@ export function LiveWalletVault({
               feeShieldedAddress: feeShieldedAddr,
             })
             throw new Error(
-              'Relayer shielded fee address changed since the preview. Review the updated quote and submit again.',
+              'Gateway shielded fee address changed since the preview. Review the updated quote and submit again.',
             )
           }
           const maxAllowedSendFee = computeMaxAllowedRelayerFee(matchingSendPreview.relayerFee, decimals)
@@ -5982,11 +5833,11 @@ export function LiveWalletVault({
               scope: expectedSendScope,
               relayerFee: relayerFeeAmount,
               billingMode: activeQuote.billingMode,
-              reason: 'Relayer fee increased; review and re-submit.',
+              reason: 'Gateway fee increased; review and re-submit.',
               feeShieldedAddress: feeShieldedAddr,
             })
             throw new Error(
-              `Relayer fee increased from ${formatUnits(matchingSendPreview.relayerFee, decimals)} to ${formatUnits(relayerFeeAmount, decimals)} ${symbol}. Review the updated quote and submit again.`,
+              `Gateway fee increased from ${formatUnits(matchingSendPreview.relayerFee, decimals)} to ${formatUnits(relayerFeeAmount, decimals)} ${symbol}. Review the updated quote and submit again.`,
             )
           }
         }
@@ -6078,7 +5929,7 @@ export function LiveWalletVault({
             feeRecipient: relayerFeeRecipient,
           })
           throw new Error(
-            `Relayer fee preview was unavailable before submit (${formatUnits(relayerFeeAmount, decimals)} ${symbol}). Review the updated fee and click Withdraw again to confirm.`,
+            `Gateway fee preview was unavailable before submit (${formatUnits(relayerFeeAmount, decimals)} ${symbol}). Review the updated fee and click Withdraw again to confirm.`,
           )
         }
         if (
@@ -6093,7 +5944,7 @@ export function LiveWalletVault({
             feeRecipient: relayerFeeRecipient,
           })
           throw new Error(
-            'Relayer fee recipient changed since the fee preview. Review the updated quote and submit again.',
+            'Gateway fee recipient changed since the fee preview. Review the updated quote and submit again.',
           )
         }
         const maxAllowedFee = computeMaxAllowedRelayerFee(matchingWithdrawPreview.relayerFee, decimals)
@@ -6102,11 +5953,11 @@ export function LiveWalletVault({
             scope: expectedWithdrawScope,
             relayerFee: relayerFeeAmount,
             billingMode: billingModeForPreview,
-            reason: 'Relayer fee increased; review and re-submit.',
+            reason: 'Gateway fee increased; review and re-submit.',
             feeRecipient: relayerFeeRecipient,
           })
           throw new Error(
-            `Relayer fee increased from ${formatUnits(matchingWithdrawPreview.relayerFee, decimals)} to ${formatUnits(relayerFeeAmount, decimals)} ${symbol}. Review the updated quote and submit again.`,
+            `Gateway fee increased from ${formatUnits(matchingWithdrawPreview.relayerFee, decimals)} to ${formatUnits(relayerFeeAmount, decimals)} ${symbol}. Review the updated quote and submit again.`,
           )
         }
       }
@@ -6172,7 +6023,7 @@ export function LiveWalletVault({
         const changeAmt = totalIn - amount - effectiveShieldedFee
         if (changeAmt < 0n) {
           throw new Error(
-            `Insufficient note balance to cover send + relayer fee (${formatUnits(effectiveShieldedFee, decimals)} ${symbol}). Use "Max" to auto-fit.`,
+            `Insufficient note balance to cover send + gateway fee (${formatUnits(effectiveShieldedFee, decimals)} ${symbol}). Use "Max" to auto-fit.`,
           )
         }
 
@@ -6239,7 +6090,7 @@ export function LiveWalletVault({
         const changeAmt = totalIn - amount - relayerFeeAmount
         if (changeAmt < 0n) {
           throw new Error(
-            `Insufficient note balance to cover withdrawal + relayer fee (${formatUnits(relayerFeeAmount, decimals)} ${symbol}). Click "Max" to auto-fit.`,
+            `Insufficient note balance to cover withdrawal + gateway fee (${formatUnits(relayerFeeAmount, decimals)} ${symbol}). Click "Max" to auto-fit.`,
           )
         }
         if (changeAmt > 0n) {
@@ -6522,7 +6373,7 @@ export function LiveWalletVault({
       await refreshPoolAndBalances(targetCluster, connectedAddrRef.current)
     } catch (err) {
       if (useRelayer || broadcastStarted ? isVaultActive() : isSessionActive()) {
-        if (err instanceof AudrenRelayError && err.code === 'BROADCAST_AMBIGUOUS' && err.signature) {
+        if (err instanceof AudrenGatewayError && err.code === 'BROADCAST_AMBIGUOUS' && err.signature) {
           setLastReceipt({
             kind: mode === 'send' ? 'Transact Private Transfer (Tag 5)' : 'Transact Withdraw (Tag 5)',
             category: mode === 'send' ? 'send' : 'withdraw',
@@ -6533,7 +6384,7 @@ export function LiveWalletVault({
             walletAddress: connectedAddrRef.current,
             walletLabel: connected?.name ?? 'connected wallet',
             summary:
-              'Relayer broadcast outcome is pending confirmation on Solana. Check Solscan and click Sync RPC before retrying so you do not resubmit the same spend.',
+              'Gateway broadcast outcome is pending confirmation on Solana. Check Solscan and click Sync RPC before retrying so you do not resubmit the same spend.',
           })
           setStatusMsg('Relayed broadcast is pending confirmation. Syncing CompactWalletStore…')
           void syncVault(keys, targetCluster, store, walletScope).catch(() => {})
@@ -6617,7 +6468,7 @@ export function LiveWalletVault({
       }
       const activeLanes = snap.activeLanes ?? 0
       if (!Number.isInteger(activeLanes) || activeLanes <= 0) {
-        throw new Error(`Pool #0 has no active lanes on ${cluster} yet`)
+        throw new Error(`Pool #0 has no active lanes on ${targetCluster} yet`)
       }
       let decimals = info.decimals
 
@@ -6662,7 +6513,7 @@ export function LiveWalletVault({
           initialQuotedOutputs = candidateMaxBatch > 1 ? 2 : 3
           if (relayMaxBatch === 1) {
             singleMergeFallbackNote =
-              'Relayer advertises single-merge mode (maxBatchSize = 1); running one 2-to-1 merge.'
+              'Gateway advertises single-merge mode (maxBatchSize = 1); running one 2-to-1 merge.'
           }
         }
         const activePool =
@@ -6693,7 +6544,7 @@ export function LiveWalletVault({
           })
           if (!isVaultActive()) return null
           if (fq.feeMint && fq.feeMint !== mintStr) {
-            throw new Error('Relayer returned a consolidation fee quote for an unexpected mint.')
+            throw new Error('Gateway returned a consolidation fee quote for an unexpected mint.')
           }
           hydrateMintMeta(fq.feeMint || mintStr, fq.feeDecimals, fq.feeTokenProgram)
           decimals =
@@ -6744,7 +6595,7 @@ export function LiveWalletVault({
       let validPairs = buildValidPairs(effectiveShieldedFee, maxBatch)
       if (validPairs.length === 0) {
         throw new Error(
-          `No ${info.symbol} note pair exceeds the relayer fee (${formatUnits(effectiveShieldedFee, decimals)} ${info.symbol}).`,
+          `No ${info.symbol} note pair exceeds the gateway fee (${formatUnits(effectiveShieldedFee, decimals)} ${info.symbol}).`,
         )
       }
 
@@ -6762,7 +6613,7 @@ export function LiveWalletVault({
         })
         if (!isVaultActive()) return null
         if (fq3.feeMint && fq3.feeMint !== mintStr) {
-          throw new Error('Relayer returned a consolidation fee quote for an unexpected mint.')
+          throw new Error('Gateway returned a consolidation fee quote for an unexpected mint.')
         }
         relayerFeePerIx = BigInt(fq3.relayerFee || '0')
         feeShieldedAddr = fq3.feeShieldedAddress
@@ -6770,7 +6621,7 @@ export function LiveWalletVault({
         validPairs = buildValidPairs(effectiveShieldedFee, 1)
         if (validPairs.length === 0) {
           throw new Error(
-            `No ${info.symbol} note pair exceeds the relayer fee (${formatUnits(effectiveShieldedFee, decimals)} ${info.symbol}).`,
+            `No ${info.symbol} note pair exceeds the gateway fee (${formatUnits(effectiveShieldedFee, decimals)} ${info.symbol}).`,
           )
         }
       }
@@ -6782,7 +6633,7 @@ export function LiveWalletVault({
         const totalMergeFee = effectiveShieldedFee * BigInt(validPairs.length)
         if (totalMergeFee * 2n >= totalMergedInput) {
           throw new Error(
-            `Relayer consolidation fee (${formatUnits(totalMergeFee, decimals)} ${info.symbol}) reaches or exceeds 50% of merged notes; switch to Direct Self-Pay or another relayer.`,
+            `Gateway consolidation fee (${formatUnits(totalMergeFee, decimals)} ${info.symbol}) reaches or exceeds 50% of merged notes; switch to Direct Self-Pay or another gateway.`,
           )
         }
         const approvalScope = `${targetCluster}|${relayUrl}|${mintStr}|${validPairs.length}|${feeShieldedAddr}`
@@ -6803,7 +6654,7 @@ export function LiveWalletVault({
             mint: mintStr,
           })
           setStatusMsg(
-            `Relayer quotes ${formatUnits(effectiveShieldedFee, decimals)} ${info.symbol} per merge (${formatUnits(totalMergeFee, decimals)} ${info.symbol} total across ${validPairs.length} pair${validPairs.length === 1 ? '' : 's'}, ${feePct}% of merged value). Click Consolidate again to confirm and sign.`,
+            `Gateway quotes ${formatUnits(effectiveShieldedFee, decimals)} ${info.symbol} per merge (${formatUnits(totalMergeFee, decimals)} ${info.symbol} total across ${validPairs.length} pair${validPairs.length === 1 ? '' : 's'}, ${feePct}% of merged value). Click Consolidate again to confirm and sign.`,
           )
           return null
         }
@@ -7310,7 +7161,7 @@ export function LiveWalletVault({
         }
       }
       if (useRelayer || broadcastStarted ? isVaultActive() : isSessionActive()) {
-        if (err instanceof AudrenRelayError && err.code === 'BROADCAST_AMBIGUOUS' && err.signature) {
+        if (err instanceof AudrenGatewayError && err.code === 'BROADCAST_AMBIGUOUS' && err.signature) {
           setLastReceipt({
             kind: 'Transact Note Merge (Tag 5)',
             category: 'merge',
@@ -7321,7 +7172,7 @@ export function LiveWalletVault({
             walletAddress: connectedAddrRef.current,
             walletLabel: connected?.name ?? 'connected wallet',
             summary:
-              'Relayer merge broadcast outcome is pending confirmation on Solana. Check Solscan and click Sync RPC before retrying.',
+              'Gateway merge broadcast outcome is pending confirmation on Solana. Check Solscan and click Sync RPC before retrying.',
           })
           setStatusMsg('Relayed consolidation is pending confirmation. Syncing CompactWalletStore…')
           void syncVault(keys, targetCluster, store, walletScope).catch(() => {})
@@ -7543,7 +7394,7 @@ export function LiveWalletVault({
 
       let activeQuoteRaw: unknown = swapQuoteRaw
       let activeQuoteOut: string = swapQuoteOut
-      let winningProvider: RelayAggregatorId = swapQuoteProvider ?? 'jupiter'
+      let winningProvider: SwapAggregatorId = swapQuoteProvider ?? 'jupiter'
 
       if (!useRelayer) {
         const expectedNetIn = inMintInfo.transferFee
@@ -7655,7 +7506,7 @@ export function LiveWalletVault({
         }),
       })
       let builtRoute = (await routeRes.json()) as {
-        provider?: RelayAggregatorId
+        provider?: SwapAggregatorId
         swapInstruction?: {
           programId: string
           accounts: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>
@@ -7783,7 +7634,7 @@ export function LiveWalletVault({
             relayerPubkey: payerPubkey,
           })
           if (fq.feeMint && fq.feeMint !== feeMint) {
-            throw new Error('Relayer returned a swap fee quote for an unexpected mint.')
+            throw new Error('Gateway returned a swap fee quote for an unexpected mint.')
           }
           const validFeeDec = parseValidDecimals(fq.feeDecimals)
           if (isVaultActive()) {
@@ -7853,7 +7704,7 @@ export function LiveWalletVault({
             const minAcceptable =
               prevOut !== null ? (prevOut * BigInt(10_000 - safeSlippageBps)) / 10_000n : 0n
             if (nextOut !== null && nextOut >= minAcceptable) {
-              const directProvider: RelayAggregatorId =
+              const directProvider: SwapAggregatorId =
                 directQuote.provider === 'jupiter' ||
                 directQuote.provider === 'dflow' ||
                 directQuote.provider === 'okx' ||
@@ -8016,7 +7867,7 @@ export function LiveWalletVault({
 
         if (relayerFeeAmount === 0n && hasIntermediateSetupAta(relaySetupAtas)) {
           throw new Error(
-            'This multi-hop swap requires creating an intermediate escrow token account (~0.00204 SOL rent), which gateways cannot sponsor on 0-fee micro-swaps. Increase the swap amount so the relay fee covers setup, pick an aggregator with a direct pool, or switch to Direct Self-Pay.',
+            'This multi-hop swap requires creating an intermediate escrow token account (~0.00149 SOL rent), which gateways cannot sponsor on 0-fee micro-swaps. Increase the swap amount so the gateway fee covers setup, pick an aggregator with a direct pool, or switch to Direct Self-Pay.',
           )
         }
 
@@ -8087,7 +7938,7 @@ export function LiveWalletVault({
         throw new Error('Swap output after slippage is too small to settle')
       }
       if (effectiveFeeOnOutput && grossMinOut <= relayerFeeAmount) {
-        throw new Error('Swap output after slippage is too small to cover the relayer fee')
+        throw new Error('Swap output after slippage is too small to cover the gateway fee')
       }
       if (useRelayer && relayerFeeAmount > 0n) {
         const feeDenom = effectiveFeeOnOutput ? grossMinOut : amountIn
@@ -8096,7 +7947,7 @@ export function LiveWalletVault({
         // Hard absolute ceiling (15%) blocks extreme custom-relayer swap drains even after confirmation.
         if (relayerFeeAmount * 100n > feeDenom * 15n) {
           throw new Error(
-            `Relayer swap fee (${formatUnits(relayerFeeAmount, feeDec)} ${feeSym}) exceeds 15% of this swap; try a larger amount or switch to Direct Self-Pay.`,
+            `Gateway swap fee (${formatUnits(relayerFeeAmount, feeDec)} ${feeSym}) exceeds 15% of this swap; try a larger amount or switch to Direct Self-Pay.`,
           )
         }
         // Fail-closed preview verification (Web-H2): never silently pay an unpreviewed or jumped swap fee.
@@ -8122,19 +7973,19 @@ export function LiveWalletVault({
             feeOnOutput: effectiveFeeOnOutput,
             feeRecipient: relayerFeeRecipient,
             billingMode: 'self_paying',
-            reason: 'Updated submit-time relayer fee; review and re-submit.',
+            reason: 'Updated submit-time gateway fee; review and re-submit.',
           })
           throw new Error(
             matchingPreview
-              ? `Relayer swap fee changed from ${formatUnits(matchingPreview.relayerFee, feeDec)} to ${formatUnits(relayerFeeAmount, feeDec)} ${feeSym}. Review the updated minimum output and click Swap again to confirm.`
-              : `Relayer swap fee preview was unavailable (${formatUnits(relayerFeeAmount, feeDec)} ${feeSym}). Review the updated fee and minimum output, then click Swap again to confirm.`,
+              ? `Gateway swap fee changed from ${formatUnits(matchingPreview.relayerFee, feeDec)} to ${formatUnits(relayerFeeAmount, feeDec)} ${feeSym}. Review the updated minimum output and click Swap again to confirm.`
+              : `Gateway swap fee preview was unavailable (${formatUnits(relayerFeeAmount, feeDec)} ${feeSym}). Review the updated fee and minimum output, then click Swap again to confirm.`,
           )
         }
       }
       const afterRelayerFee = effectiveFeeOnOutput ? grossMinOut - relayerFeeAmount : grossMinOut
       const netMinOut = computeToken2022NetAmount(afterRelayerFee, outMintInfo.transferFee)
       if (netMinOut <= 0n) {
-        throw new Error('Swap output after slippage is too small to cover the relayer fee')
+        throw new Error('Swap output after slippage is too small to cover the gateway fee')
       }
       const minOut = netMinOut
 
@@ -8476,7 +8327,7 @@ export function LiveWalletVault({
       await refreshPoolAndBalances(targetCluster, connectedAddrRef.current)
     } catch (err) {
       if (useRelayer || broadcastStarted ? isVaultActive() : isSessionActive()) {
-        if (err instanceof AudrenRelayError && err.code === 'BROADCAST_AMBIGUOUS' && err.signature) {
+        if (err instanceof AudrenGatewayError && err.code === 'BROADCAST_AMBIGUOUS' && err.signature) {
           setLastReceipt({
             kind: 'ExecViaEscrow Shielded Swap (Tag 6)',
             category: 'swap',
@@ -8487,7 +8338,7 @@ export function LiveWalletVault({
             walletAddress: connectedAddrRef.current,
             walletLabel: connected?.name ?? 'connected wallet',
             summary:
-              'Relayer swap broadcast outcome is pending confirmation on Solana. Check Solscan and click Sync RPC before retrying.',
+              'Gateway swap broadcast outcome is pending confirmation on Solana. Check Solscan and click Sync RPC before retrying.',
           })
           setStatusMsg('Relayed swap is pending confirmation. Syncing CompactWalletStore…')
           void syncVault(keys, targetCluster, store, walletScope).catch(() => {})
@@ -8795,7 +8646,7 @@ export function LiveWalletVault({
         if (active) {
           setKaminoFeePreview(null)
           if (
-            err instanceof AudrenRelayError &&
+            err instanceof AudrenGatewayError &&
             (err.code === 'HOLDINGS_PROOF_REQUIRED' ||
               err.code === 'INVALID_HOLDINGS_PROOF' ||
               err.code === 'HOLDINGS_VERIFICATION_UNAVAILABLE' ||
@@ -9565,7 +9416,7 @@ export function LiveWalletVault({
       await refreshPoolAndBalances('mainnet', connectedAddrRef.current)
     } catch (err) {
       if (useRelayer || broadcastStarted ? isVaultActive() : isSessionActive()) {
-        if (err instanceof AudrenRelayError && err.code === 'BROADCAST_AMBIGUOUS' && err.signature) {
+        if (err instanceof AudrenGatewayError && err.code === 'BROADCAST_AMBIGUOUS' && err.signature) {
           setLastReceipt({
             kind: 'Kamino DeFi (Tag 6)',
             category: 'defi',
@@ -9576,7 +9427,7 @@ export function LiveWalletVault({
             walletAddress: connectedAddrRef.current,
             walletLabel: connected?.name ?? 'connected wallet',
             summary:
-              'Relayer Kamino DeFi broadcast outcome is pending confirmation on Solana. Check Solscan and click Sync RPC before retrying.',
+              'Gateway Kamino DeFi broadcast outcome is pending confirmation on Solana. Check Solscan and click Sync RPC before retrying.',
           })
           setStatusMsg('Relayed Kamino DeFi is pending confirmation. Syncing CompactWalletStore…')
           void syncVault(keys, 'mainnet', store, walletScope).catch(() => {})
@@ -9805,6 +9656,7 @@ export function LiveWalletVault({
         memoSeq: memoPageSeq,
         nfSeq: 0n,
         includeOutputs: true,
+        maxMandatoryPayerDeficit: 0n,
       })
       if (!isStillActive()) return
 
@@ -10405,7 +10257,6 @@ export function LiveWalletVault({
     setGatewayAuthDraftDirty(false)
     gatewayAuthRef.current = { mode: 'none', token: '', holdingsProof: '', origin: '' }
     safeStorageRemove('local', getRelayStorageKey(cluster))
-    safeStorageRemove('local', RELAY_STORAGE_KEY)
     safeStorageRemove('session', GATEWAY_AUTH_MODE_SESSION_KEY)
     safeStorageRemove('session', GATEWAY_AUTH_TOKEN_SESSION_KEY)
     safeStorageRemove('session', GATEWAY_HOLDINGS_PROOF_SESSION_KEY)
@@ -10458,7 +10309,7 @@ export function LiveWalletVault({
       if (testAuthToken && testAuthMode === 'apikey') opts.apiKey = testAuthToken
       if (testAuthToken && testAuthMode === 'bearer') opts.bearerToken = testAuthToken
       if (testHoldingsProof) opts.holdingsProof = testHoldingsProof
-      const probeClient = new AudrenRelayClient(
+      const probeClient = new AudrenGatewayClient(
         normalized,
         Object.keys(opts).length > 0 ? opts : undefined,
       )
@@ -11325,7 +11176,7 @@ export function LiveWalletVault({
                 </button>
               </form>
               {backupPassphraseConfirm.length > 0 && backupPassphrase !== backupPassphraseConfirm && (
-                <p className="lv-backup-status" style={{ color: 'var(--danger, #b42318)' }}>
+                <p className="lv-backup-status" style={{ color: 'var(--vermilion)' }}>
                   Passphrases do not match.
                 </p>
               )}
@@ -13695,21 +13546,23 @@ export function LiveWalletVault({
                               }}
                             />
                           </div>
-                          <label className="lv-checkbox-card">
-                            <input
-                              type="checkbox"
-                              checked={swapFeeOnOutput}
-                              onChange={(e) => {
-                                maxSwapSeqRef.current += 1
-                                setQuotingMaxSwap(false)
-                                setSwapFeeOnOutput(e.target.checked)
-                              }}
-                            />
-                            <div>
-                              <span className="lv-checkbox-title">Pay gateway fee from swap output</span>
-                              <span>Deducts the gateway fee automatically from the tokens you receive instead of your input balance.</span>
-                            </div>
-                          </label>
+                          {useRelayer && (
+                            <label className="lv-checkbox-card">
+                              <input
+                                type="checkbox"
+                                checked={swapFeeOnOutput}
+                                onChange={(e) => {
+                                  maxSwapSeqRef.current += 1
+                                  setQuotingMaxSwap(false)
+                                  setSwapFeeOnOutput(e.target.checked)
+                                }}
+                              />
+                              <div>
+                                <span className="lv-checkbox-title">Pay gateway fee from swap output</span>
+                                <span>Deducts the gateway fee automatically from the tokens you receive instead of your input balance.</span>
+                              </div>
+                            </label>
+                          )}
                         </>
                       )}
 
@@ -14083,7 +13936,7 @@ export function LiveWalletVault({
                       </button>
                     </form>
                     {backupPassphraseConfirm.length > 0 && backupPassphrase !== backupPassphraseConfirm && (
-                      <p className="lv-backup-status" style={{ color: 'var(--danger, #b42318)' }}>
+                      <p className="lv-backup-status" style={{ color: 'var(--vermilion)' }}>
                         Passphrases do not match.
                       </p>
                     )}

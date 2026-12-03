@@ -103,7 +103,7 @@ export function extractWalletErrorMessage(err: unknown): string {
   return String(err ?? 'Unknown wallet error')
 }
 
-export type WalletErrorContext = 'connect' | 'signMessage' | 'signTransaction'
+type WalletErrorContext = 'connect' | 'signMessage' | 'signTransaction'
 
 export function normalizeWalletError(
   err: unknown,

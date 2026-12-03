@@ -1,6 +1,6 @@
 export type CategoryId = 'all' | 'privacy' | 'swaps' | 'crypto' | 'custody'
 
-export interface FaqItem {
+interface FaqItem {
   id: string
   category: Exclude<CategoryId, 'all'>
   catLabel: string

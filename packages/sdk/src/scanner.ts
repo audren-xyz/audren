@@ -67,18 +67,24 @@ import {
   decodeMemoPageHeader,
   decodeMemoPageScanSlice,
   decodeNullifierPageHeader,
+  decodePoolGuardian,
   decodePoolState,
   decodeSubtreePage,
   decodeSubtreeRootPage,
+  decodeVaultGuard,
   selectRootSnapshotForNotes,
   type DecodedGlobalRootHistory,
   type DecodedLaneHeader,
   type DecodedMemoPage,
+  type DecodedPoolGuardian,
   type DecodedPoolState,
+  type DecodedVaultGuard,
   type RootSnapshotChoice,
 } from './layout.js';
 import {
   base58Decode,
+  base58Encode,
+  deriveGuardianPdaSync,
   deriveLanePdaSync,
   deriveMemoPdaSync,
   deriveNfPagePdaSync,
@@ -86,6 +92,8 @@ import {
   deriveRootsPdaSync,
   deriveSubrootPdaSync,
   deriveSubtreePdaSync,
+  deriveVaultGuardPdaSync,
+  toPubkeyBytes,
 } from './pda.js';
 import {
   computeSubtree256Root,
@@ -119,8 +127,6 @@ export const INCREMENTAL_UNIFORM_SUBTREE_THRESHOLD = 25;
 export const STRICT_DECOY_SEALED_SUBTREE_TARGET = 16;
 /** Maximum publicly-duplicated `canonEpk` sealed `SubtreePage`s resolved per sync call in `'strict'` mode. */
 export const MAX_PUBLIC_DUP_SUBTREES = 64;
-/** Sealed-subtree count divisor for deterministic decoy epoch buckets (synced with Rust SDK). */
-export const DECOY_EPOCH_BUCKET_SIZE = 64;
 /** Maximum pages fetched per pass in a single `syncCompactStoreWithRpc` call (prevents untrusted-RPC OOM/hang). */
 export const MAX_SYNC_PAGES_PER_CALL = 4_096;
 /** Maximum total `SubtreeRootPage`s fetched in a single `reconstructWitness` call (`4,096 * 300 = 1.22M` subtrees). */
@@ -862,6 +868,70 @@ export async function fetchPoolAndLanes(
     lanes.push(hdr);
   }
   return { pool, lanes };
+}
+
+/**
+ * Fetch and decode a pool's optional `PoolGuardian` PDA (`AUD1GD01`, `64 B`).
+ * Returns `null` when the guardian account is not initialized on-chain.
+ */
+export async function fetchPoolGuardian(
+  rpcUrl: string | AccountBatchFetcher,
+  poolId = 0,
+  programId = AUDREN_PROGRAM_ID,
+): Promise<DecodedPoolGuardian | null> {
+  if (!Number.isInteger(poolId) || poolId < 0 || poolId > U32_MAX) {
+    throw new RangeError(`Invalid poolId ${poolId}`);
+  }
+  const fetchBatch =
+    typeof rpcUrl === 'function' ? rpcUrl : createSolanaRpcBatchFetcher(rpcUrl, 'confirmed');
+  const guardianPda = deriveGuardianPdaSync(poolId, programId).address;
+  const raws = await fetchBatch([guardianPda]);
+  if (raws.length !== 1) {
+    throw new Error(`PoolGuardian batch response length mismatch (expected 1, got ${raws.length})`);
+  }
+  const raw = raws[0];
+  if (!raw || raw.byteLength === 0) {
+    return null;
+  }
+  const decoded = decodePoolGuardian(raw);
+  if (decoded.poolId !== poolId) {
+    throw new Error(`PoolGuardian poolId mismatch (expected ${poolId}, got ${decoded.poolId})`);
+  }
+  return decoded;
+}
+
+/**
+ * Fetch and decode a per-mint `VaultGuard` PDA (`AUD1VG01`, `96 B`).
+ * Returns `null` when no guard has been configured for `(poolId, mint)` on-chain.
+ */
+export async function fetchVaultGuard(
+  rpcUrl: string | AccountBatchFetcher,
+  poolId: number,
+  mint: string | Uint8Array,
+  programId = AUDREN_PROGRAM_ID,
+): Promise<DecodedVaultGuard | null> {
+  if (!Number.isInteger(poolId) || poolId < 0 || poolId > U32_MAX) {
+    throw new RangeError(`Invalid poolId ${poolId}`);
+  }
+  const mintB58 = base58Encode(toPubkeyBytes(mint));
+  const fetchBatch =
+    typeof rpcUrl === 'function' ? rpcUrl : createSolanaRpcBatchFetcher(rpcUrl, 'confirmed');
+  const guardPda = deriveVaultGuardPdaSync(poolId, mintB58, programId).address;
+  const raws = await fetchBatch([guardPda]);
+  if (raws.length !== 1) {
+    throw new Error(`VaultGuard batch response length mismatch (expected 1, got ${raws.length})`);
+  }
+  const raw = raws[0];
+  if (!raw || raw.byteLength === 0) {
+    return null;
+  }
+  const decoded = decodeVaultGuard(raw);
+  if (decoded.poolId !== poolId || decoded.mint !== mintB58) {
+    throw new Error(
+      `VaultGuard metadata mismatch (expected pool=${poolId} mint=${mintB58}, got pool=${decoded.poolId} mint=${decoded.mint})`,
+    );
+  }
+  return decoded;
 }
 
 function bytes32Hex(b: Uint8Array): string {

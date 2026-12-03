@@ -39,10 +39,11 @@ interface DflowQuoteRaw extends Record<string, unknown> {
 }
 
 function dflowHeaders(env: Env): Record<string, string> {
+  const apiKey = env.DFLOW_API_KEY?.trim()
   return {
     accept: 'application/json',
     'content-type': 'application/json',
-    ...(env.DFLOW_API_KEY ? { 'x-api-key': env.DFLOW_API_KEY } : {}),
+    ...(apiKey ? { 'x-api-key': apiKey } : {}),
   }
 }
 
@@ -82,7 +83,7 @@ export const dflowAdapter: AggregatorAdapter = {
       redirect: 'manual',
       signal: AbortSignal.timeout(10_000),
     })
-    if (res.status >= 300 && res.status < 400) {
+    if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
       await res.body?.cancel?.().catch(() => {})
       throw new Error(`DFlow quote unexpected HTTP ${res.status} redirect`)
     }
@@ -166,7 +167,7 @@ export const dflowAdapter: AggregatorAdapter = {
       }),
       signal: AbortSignal.timeout(10_000),
     })
-    if (res.status >= 300 && res.status < 400) {
+    if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
       await res.body?.cancel?.().catch(() => {})
       throw new Error(`DFlow swap-instructions unexpected HTTP ${res.status} redirect`)
     }

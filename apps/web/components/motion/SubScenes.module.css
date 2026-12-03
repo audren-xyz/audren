@@ -457,9 +457,6 @@
 .zoneKey {
   align-self: flex-start;
   margin-top: 4px;
-}
-
-.zoneKey {
   transition: border-color 0.3s ease, background 0.3s ease, color 0.3s ease;
 }
 
@@ -603,12 +600,12 @@
 
   .fetchTag[data-hit='true'],
   .fetchLog li[data-shown='true'],
-  .pipeWire[data-live='true'] svg,
-  .pipeProveFill[data-state='active'] {
+  .pipeWire[data-live='true'] svg {
     animation: none;
   }
 
   .pipeProveFill[data-state='active'] {
+    animation: none;
     transform: scaleX(1);
   }
 

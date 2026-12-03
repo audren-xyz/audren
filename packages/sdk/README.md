@@ -19,7 +19,7 @@ For maintainer, npm publishing, and WASM rebuild rules, see [`packages/sdk/AGENT
 - **Zero-Indexer Sync & Coin Selection:** `CompactWalletStore` (Rust ↔ TS JSON compatible, with `.notesByPaymentId(paymentId, { includeSpent?, mint? })` invoice reconciliation), Rendezvous HRW privacy-first ordinary Solana RPC scanner (`syncCompactStoreWithRpc`), `finalized`-first / `confirmed`-fallback `fetchGlobalRootHistory`, batched witness reconstruction (`reconstructWitnessesForNotes`), and unopinionated planners (`filterNotesByMint`, `selectInputNotes`, `planConsolidationPairs`, `planMultiNoteSpend`).
 - **Instructions, CU Budgets & Error Decoding:** All 10 instruction builders (`InitPool`..`TripSoundnessCanary`), protocol-neutral `ExecViaEscrow` (`Tag 6`), zero-crank `planAutoOpenPages` / `buildAutoOpenPageInstructions`, calibrated `CU_LIMIT_*` helpers, Token-2022 helpers (`parseToken2022TransferFeeConfig`, `parseToken2022TransferHook`, `inspectToken2022SelfPaySafety`, `inspectToken2022UnsafeSelfPay`), Solana Transaction v1 (`0x81`), and `decodeAudrenProgramError` (`6000..=6033`).
 - **Mode 3 Live ZK Proof of Holdings (`audren-balance-proof/v1`):** `prepareHoldingsProof`, `verifyHoldings`, `verifyPortfolioHoldings`, `verifyThresholdBalanceProofCrypto`, `deriveGatewayHoldingsChallenge`, `encodeBalanceProofHeader` / `decodeBalanceProofHeader`, `AudrenBalanceProofError`, and `generateBalanceProofChallenge` (pure-JS verification with zero WASM and zero 3.93 MB PK).
-- **Shielded DeFi & Optional Gateways:** Plug-and-play `AudrenSwapRouter` (Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute + custom adapters) and `AudrenGatewayClient` / `AudrenRelayClient` (`audren-gateway/v1`, supporting `apiKey`, `bearerToken`, `holdingsProof`, and custom `headers`).
+- **Shielded DeFi & Optional Gateways:** Plug-and-play `AudrenSwapRouter` (Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute + custom adapters) and `AudrenGatewayClient` (`audren-gateway/v1`, supporting `apiKey`, `bearerToken`, `holdingsProof`, and custom `headers`).
 
 > **Safety defaults to know:**
 > - `syncCompactStoreWithRpc` caps per-call scanning at `MAX_SYNC_PAGES_PER_CALL = 4_096` and returns `{ pool, lanes, discoveredNotes, incomplete }` — loop until `incomplete === false` on large catch-ups.
@@ -129,7 +129,7 @@ const plan = await router.planPrivateSwap({
   slippageBps: 50,
 });
 // Ready for buildExecViaEscrowInstruction():
-// plan.provider, plan.quote.outAmount, plan.instructions.swapInstruction, plan.instructions.heapSize, plan.prepared.accounts
+// plan.provider, plan.quote.outAmount, plan.instructions.swapInstruction, plan.instructions.heapSize, plan.prepared.routerAccounts
 ```
 
 Gateways are strictly optional: submit your proven instruction directly via your own Solana wallet or a funded one-time burner wallet (funded from an external SOL source or a one-time `WITHDRAW_FLAG_UNWRAP_WSOL` withdrawal paid by an already-funded wallet or Gateway), or pass it to any [`audren-gateway/v1`](https://github.com/audren-xyz/gateway) operator ([configure & deploy at audren.xyz/gateways](https://audren.xyz/gateways/)) via `AudrenGatewayClient`.
@@ -177,7 +177,7 @@ const verified = await verifyHoldings(
 console.log('Verified live unspent >=', verified.provenThreshold, 'lamports');
 
 // 3. Optional: attach directly to any Audren Gateway client (constructor or per-request)
-const gateway = new AudrenGatewayClient('https://relay.myapp.com', { holdingsProof: header });
+const gateway = new AudrenGatewayClient('https://gateway.myapp.com', { holdingsProof: header });
 
 // 4. Hidden-asset ownership (`>= 1` base unit, amount hidden) & multi-asset portfolio proofs:
 //    Bind multiple per-mint proofs (e.g. SOL + USDC + JLP) to the same verifierDomain + challenge.

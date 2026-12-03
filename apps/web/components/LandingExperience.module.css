@@ -1380,7 +1380,8 @@
   gap: 7px;
 }
 
-.ledgerLegend i {
+.legendSolid,
+.legendHatch {
   display: inline-block;
   width: 18px;
   height: 9px;

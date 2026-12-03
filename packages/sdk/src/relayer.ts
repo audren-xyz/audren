@@ -54,8 +54,6 @@ function normalizeHoldingsProofHeaderInput(raw: string): string {
 }
 
 export type RelayCluster = 'mainnet' | 'devnet';
-export type RelayAggregatorId = 'jupiter' | 'bedrock' | 'dflow' | 'titan' | 'okx' | 'bloxroute';
-export type RelayAggregatorProvider = 'auto' | RelayAggregatorId;
 export type RelayOperation = 'transfer' | 'withdraw' | 'exec_escrow';
 
 /** Canonical `audren-gateway/v1` machine-readable HTTP error codes. */
@@ -158,7 +156,6 @@ export interface RelayRentSchedule {
   nullifierRentLamports: string;
   nfPageRentPerNfLamports?: string;
   noteRentPerLeafLamports?: string;
-  pageRentPerNoteLamports?: string;
   ataRentLamports: string;
   swapBaselineLamports: string;
 }
@@ -283,7 +280,6 @@ export interface RelayInfoResponse {
     selfPayMarginBps?: number;
     geoBlocking?: boolean;
     geoRestricted?: boolean;
-    addressScreening?: boolean;
     screeningEnabled?: boolean;
     allowPublicOnboardingSubsidy?: boolean;
     allowMicroSubsidy?: boolean;
@@ -345,104 +341,6 @@ export interface RelayFeeQuoteResponse {
   [key: string]: unknown;
 }
 
-export interface RelayTransferFee {
-  bps: number;
-  maxFee: string;
-}
-
-export interface RelaySwapQuoteMintMeta {
-  mint?: string;
-  decimals?: number | null;
-  tokenProgram?: string | null;
-  hasUnsafeSelfPayExt?: boolean;
-  [key: string]: unknown;
-}
-
-export interface RelaySwapQuoteResponse {
-  ok?: boolean;
-  cluster?: RelayCluster;
-  provider?: RelayAggregatorId | string;
-  quote?: {
-    provider?: RelayAggregatorId | string;
-    inAmount?: string;
-    outAmount?: string;
-    rawQuote?: unknown;
-    [key: string]: unknown;
-  };
-  outAmount?: string;
-  candidates?: unknown[];
-  feePlan?: Record<string, unknown>;
-  relayerPubkey?: string | null;
-  escrowPda?: string;
-  shardId?: number;
-  grossInputAmount?: string;
-  netInputAmount?: string;
-  inputTransferFeeBps?: number;
-  inputTransferFee?: RelayTransferFee | null;
-  outputTransferFee?: RelayTransferFee | null;
-  mints?: {
-    input?: RelaySwapQuoteMintMeta | null;
-    output?: RelaySwapQuoteMintMeta | null;
-  };
-  [key: string]: unknown;
-}
-
-export interface RelaySwapQuoteRequest {
-  inputMint: string;
-  outputMint: string;
-  amount: string;
-  slippageBps?: number;
-  provider?: RelayAggregatorProvider;
-  cluster?: RelayCluster;
-  shardId?: number;
-  onlyDirectRoutes?: boolean;
-  maxAccounts?: number;
-  includeFee?: boolean;
-  relayerPubkey?: string;
-}
-
-export interface RelaySwapInstructionsRequest {
-  provider: RelayAggregatorId | (string & {});
-  quoteResponse: unknown;
-  inputMint: string;
-  outputMint: string;
-  cluster?: RelayCluster;
-  shardId?: number;
-  includeFee?: boolean;
-  relayerPubkey?: string;
-}
-
-export interface RelayMissingAtaPlan {
-  label: string;
-  ata: string;
-  owner: string;
-  mint: string;
-  tokenProgram: string;
-}
-
-export interface RelaySwapInstructionsResponse {
-  provider: RelayAggregatorId;
-  relayerPubkey?: string | null;
-  swapInstruction: RouterSwapInstruction;
-  missingAtas: RelayMissingAtaPlan[];
-  addressLookupTableAddresses?: string[];
-  lookupTables?: Record<string, string[]>;
-  computeUnitLimit?: number;
-  /** Optional Solana Transaction v1 heap size in bytes (`32_768..=262_144`, multiple of `1024`). */
-  heapSize?: number;
-  escrowPda?: string;
-  vaultAuth?: string;
-  vaultInAta?: string;
-  vaultOutAta?: string;
-  escrowInAta?: string;
-  escrowOutAta?: string;
-  tokenProgramIn?: string;
-  tokenProgramOut?: string;
-  relayerFeeAta?: string | null;
-  platformFeeBps?: number;
-  [key: string]: unknown;
-}
-
 export interface RelaySetupAta {
   owner: string;
   mint: string;
@@ -477,11 +375,7 @@ export interface RelaySubmitRequest {
   computeUnitLimit?: number;
   /** Optional Solana Transaction v1 heap size in bytes (`32_768..=262_144`, multiple of `1024`), e.g. for bloXroute split routes. */
   heapSize?: number;
-  priorityFeeLamports?: string | bigint;
-  /** @deprecated Legacy bundled-relayer field; ignored by standalone `audren-gateway/v1`. */
-  vaultOutAta?: string;
-  /** @deprecated Legacy bundled-relayer field; ignored by standalone `audren-gateway/v1`. */
-  provider?: RelayAggregatorId | (string & {});
+  priorityFeeLamports?: string | bigint | number;
   /** Optional forward-compatible Layer 2 Proof-of-Innocence attestation payload. */
   innocenceProof?: RelayInnocenceProof;
 }
@@ -501,15 +395,10 @@ export interface RelaySubmitResponse {
 }
 
 export const AUDREN_DEFAULT_GATEWAY_URL = 'https://gateway.audren.xyz';
-/** Backwards-compatible alias for {@link AUDREN_DEFAULT_GATEWAY_URL}. */
-export const AUDREN_DEFAULT_RELAY_URL = AUDREN_DEFAULT_GATEWAY_URL;
 export const AUDREN_DEFAULT_DEVNET_GATEWAY_URL = 'https://devnet-gateway.audren.xyz';
-/** Backwards-compatible aliases for {@link AUDREN_DEFAULT_DEVNET_GATEWAY_URL}. */
-export const DEFAULT_DEVNET_RELAY_URL = AUDREN_DEFAULT_DEVNET_GATEWAY_URL;
-export const AUDREN_DEFAULT_DEVNET_RELAY_URL = AUDREN_DEFAULT_DEVNET_GATEWAY_URL;
-export const AUDREN_DEFAULT_RELAY_TIMEOUT_MS = 45_000;
+export const AUDREN_DEFAULT_GATEWAY_TIMEOUT_MS = 45_000;
 
-export interface AudrenRelayClientOptions {
+export interface AudrenGatewayClientOptions {
   timeoutMs?: number;
   /** Sent as `x-api-key` on authenticated gateway endpoints (`/v1/info`, `/v1/fee-quote`, `/v1/relay/submit`, `/v1/stats`, `/v1/admin/refill`; omitted on `GET /health`). */
   apiKey?: string;
@@ -568,7 +457,7 @@ export interface RelayHealthResponse {
   [key: string]: unknown;
 }
 
-export class AudrenRelayError extends Error {
+export class AudrenGatewayError extends Error {
   readonly status: number;
   readonly code?: AudrenGatewayErrorCode | (string & {});
   readonly retryAfterSec?: number;
@@ -594,7 +483,7 @@ export class AudrenRelayError extends Error {
     },
   ) {
     super(message, opts.cause !== undefined ? { cause: opts.cause } : undefined);
-    this.name = 'AudrenRelayError';
+    this.name = 'AudrenGatewayError';
     this.status = opts.status;
     this.code = opts.code;
     this.retryAfterSec = opts.retryAfterSec;
@@ -606,7 +495,8 @@ export class AudrenRelayError extends Error {
   }
 }
 
-const RELAY_CLIENT_INSPECT = Symbol.for('nodejs.util.inspect.custom');
+const GATEWAY_CLIENT_INSPECT = Symbol.for('nodejs.util.inspect.custom');
+const U64_MAX = 0xffff_ffff_ffff_ffffn;
 const HOLDINGS_PROOF_HEADER_LOWER = BALANCE_PROOF_HTTP_HEADER.toLowerCase();
 const HEALTH_OMIT_DEFAULT_HEADERS: ReadonlySet<string> = new Set([
   'authorization',
@@ -617,7 +507,7 @@ const NON_PROOF_ROUTE_OMIT_DEFAULT_HEADERS: ReadonlySet<string> = new Set([
   HOLDINGS_PROOF_HEADER_LOWER,
 ]);
 
-export class AudrenRelayClient {
+export class AudrenGatewayClient {
   readonly baseUrl: string;
   readonly timeoutMs: number;
   #defaultHeaders: ReadonlyArray<readonly [string, string]>;
@@ -625,14 +515,14 @@ export class AudrenRelayClient {
 
   constructor(
     baseUrl: string = AUDREN_DEFAULT_GATEWAY_URL,
-    options?: AudrenRelayClientOptions,
+    options?: AudrenGatewayClientOptions,
   ) {
     const trimmed = typeof baseUrl === 'string' ? baseUrl.trim() : '';
     let parsed: URL;
     try {
       parsed = new URL(trimmed);
     } catch {
-      throw new RangeError(`AudrenRelayClient baseUrl is not a valid URL: ${String(baseUrl)}`);
+      throw new RangeError(`AudrenGatewayClient baseUrl is not a valid URL: ${String(baseUrl)}`);
     }
     const isHttps = parsed.protocol === 'https:';
     const isLoopbackHttp =
@@ -642,16 +532,16 @@ export class AudrenRelayClient {
         parsed.hostname === '[::1]');
     if (!isHttps && !isLoopbackHttp) {
       throw new RangeError(
-        'AudrenRelayClient baseUrl must use https:// (or http://localhost for local dev)',
+        'AudrenGatewayClient baseUrl must use https:// (or http://localhost for local dev)',
       );
     }
     if (parsed.username || parsed.password || parsed.search || parsed.hash) {
       throw new RangeError(
-        'AudrenRelayClient baseUrl must not include credentials, query parameters, or hash',
+        'AudrenGatewayClient baseUrl must not include credentials, query parameters, or hash',
       );
     }
     this.baseUrl = `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
-    this.timeoutMs = normalizeTimeoutMs(options?.timeoutMs, AUDREN_DEFAULT_RELAY_TIMEOUT_MS);
+    this.timeoutMs = normalizeTimeoutMs(options?.timeoutMs, AUDREN_DEFAULT_GATEWAY_TIMEOUT_MS);
     this.#customFetch = options?.fetch;
 
     const merged = new Headers();
@@ -694,8 +584,8 @@ export class AudrenRelayClient {
     };
   }
 
-  [RELAY_CLIENT_INSPECT](): string {
-    return `AudrenRelayClient ${JSON.stringify(this.toJSON())}`;
+  [GATEWAY_CLIENT_INSPECT](): string {
+    return `AudrenGatewayClient ${JSON.stringify(this.toJSON())}`;
   }
 
   private buildHeaders(
@@ -734,7 +624,7 @@ export class AudrenRelayClient {
       effectiveTimeoutMs > 0
         ? setTimeout(() => {
             timedOut = true;
-            controller.abort(new Error(`Relay request timed out after ${effectiveTimeoutMs} ms`));
+            controller.abort(new Error(`Gateway request timed out after ${effectiveTimeoutMs} ms`));
           }, effectiveTimeoutMs)
         : null;
     const onCallerAbort = () => controller.abort(init?.signal?.reason);
@@ -760,10 +650,10 @@ export class AudrenRelayClient {
       });
       if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
         await res.body?.cancel?.().catch(() => {});
-        throw new AudrenRelayError(
+        throw new AudrenGatewayError(
           res.type === 'opaqueredirect'
-            ? 'Relay returned unexpected opaque HTTP redirect'
-            : `Relay returned unexpected HTTP ${res.status} redirect`,
+            ? 'Gateway returned unexpected opaque HTTP redirect'
+            : `Gateway returned unexpected HTTP ${res.status} redirect`,
           {
             status: res.status || 302,
             code: 'UNEXPECTED_REDIRECT',
@@ -772,9 +662,9 @@ export class AudrenRelayClient {
       }
       text = await res.text();
     } catch (err) {
-      if (err instanceof AudrenRelayError) throw err;
+      if (err instanceof AudrenGatewayError) throw err;
       if (timedOut) {
-        throw new AudrenRelayError(`Relay request timed out after ${effectiveTimeoutMs} ms`, {
+        throw new AudrenGatewayError(`Gateway request timed out after ${effectiveTimeoutMs} ms`, {
           status: 0,
           code: 'TIMEOUT',
         });
@@ -793,7 +683,7 @@ export class AudrenRelayClient {
         sentHoldingsHeader && /failed to fetch|load failed|networkerror/i.test(rawMsg)
           ? ' (if calling from a browser, verify the gateway allows "x-audren-holdings-proof" in CORS Access-Control-Allow-Headers / CORS_EXTRA_ALLOW_HEADERS)'
           : '';
-      throw new AudrenRelayError(`Could not reach gateway: ${rawMsg}${corsHint}`, {
+      throw new AudrenGatewayError(`Could not reach gateway: ${rawMsg}${corsHint}`, {
         status: 0,
         code: 'NETWORK_ERROR',
         cause: err,
@@ -825,7 +715,7 @@ export class AudrenRelayClient {
           ? rawErr.trim()
           : rawErr !== undefined && rawErr !== null && typeof rawErr === 'object'
             ? JSON.stringify(rawErr)
-            : `Relay HTTP ${res.status}${res.status >= 500 ? ' (gateway temporarily unavailable; retry shortly)' : ''}`;
+            : `Gateway HTTP ${res.status}${res.status >= 500 ? ' (gateway temporarily unavailable; retry shortly)' : ''}`;
       const code =
         obj && typeof obj.code === 'string' ? obj.code : undefined;
       const retryHeader = res.headers?.get?.('retry-after');
@@ -841,7 +731,7 @@ export class AudrenRelayClient {
       res.headers?.forEach?.((value, key) => {
         responseHeaders[key.toLowerCase()] = value;
       });
-      throw new AudrenRelayError(msg, {
+      throw new AudrenGatewayError(msg, {
         status: res.status,
         code,
         retryAfterSec,
@@ -851,7 +741,7 @@ export class AudrenRelayClient {
       });
     }
     if (parseFailed) {
-      throw new AudrenRelayError('Relay returned invalid JSON', { status: res.status });
+      throw new AudrenGatewayError('Gateway returned invalid JSON', { status: res.status });
     }
     return parsed as T;
   }
@@ -919,18 +809,6 @@ export class AudrenRelayClient {
     );
   }
 
-  /**
-   * @deprecated Audren Gateway v1 (`audren-gateway/v1`) decouples DEX aggregation from the fee-payer
-   * gateway. Fetch swap routes directly from your chosen DEX aggregator (or app backend) and submit
-   * `Tag 6 ExecViaEscrow` through `getFeeQuote` + `submitRelayedInstruction`.
-   */
-  async getAggregators(options?: RelayRequestOptions): Promise<Record<string, unknown>> {
-    return this.requestJson<Record<string, unknown>>(
-      '/v1/aggregators',
-      this.mergeRequestOptions(undefined, options, NON_PROOF_ROUTE_OMIT_DEFAULT_HEADERS),
-    );
-  }
-
   async getStats(options?: RelayRequestOptions): Promise<RelayAdminStatsResponse> {
     return this.requestJson<RelayAdminStatsResponse>(
       '/v1/stats',
@@ -992,73 +870,6 @@ export class AudrenRelayClient {
     );
   }
 
-  /**
-   * @deprecated Audren Gateway v1 (`audren-gateway/v1`) removes built-in DEX swap proxying.
-   * Quote swaps directly via your DEX aggregator (e.g., Jupiter `/swap/v1/quote`) and price fees
-   * via `getFeeQuote({ op: 'exec_escrow', ... })`.
-   */
-  async quoteSwap(
-    params: RelaySwapQuoteRequest,
-    options?: RelayRequestOptions,
-  ): Promise<RelaySwapQuoteResponse> {
-    const qs = new URLSearchParams({
-      inputMint: params.inputMint,
-      outputMint: params.outputMint,
-      amount: params.amount,
-      ...(params.slippageBps !== undefined ? { slippageBps: String(params.slippageBps) } : {}),
-      ...(params.provider ? { provider: params.provider } : {}),
-      ...(params.cluster ? { cluster: params.cluster } : {}),
-      ...(params.shardId !== undefined ? { shardId: String(params.shardId) } : {}),
-      ...(params.onlyDirectRoutes !== undefined
-        ? { onlyDirectRoutes: String(params.onlyDirectRoutes) }
-        : {}),
-      ...(params.maxAccounts !== undefined ? { maxAccounts: String(params.maxAccounts) } : {}),
-      ...(params.includeFee !== undefined ? { includeFee: String(params.includeFee) } : {}),
-      ...(params.relayerPubkey ? { relayerPubkey: params.relayerPubkey } : {}),
-    });
-    return this.requestJson<RelaySwapQuoteResponse>(
-      `/v1/swap/quote?${qs.toString()}`,
-      this.mergeRequestOptions(undefined, options, NON_PROOF_ROUTE_OMIT_DEFAULT_HEADERS),
-    );
-  }
-
-  /**
-   * @deprecated Audren Gateway v1 (`audren-gateway/v1`) removes built-in DEX swap proxying.
-   * Build swap instructions directly via your DEX aggregator (targeting `escrowPda`) and submit
-   * `Tag 6 ExecViaEscrow` via `submitRelayedInstruction`.
-   */
-  async buildSwapInstructions(
-    params: RelaySwapInstructionsRequest,
-    options?: RelayRequestOptions & {
-      /** Approved router program IDs (defaults to `AUDREN_AUDITED_SWAP_ROUTERS` fail-closed). */
-      allowedRouterPrograms?: readonly string[];
-      /** Explicitly opt out of router program allowlist validation (use with caution). */
-      allowUnverifiedRouter?: boolean;
-    },
-  ): Promise<RelaySwapInstructionsResponse> {
-    const reqInit = this.mergeRequestOptions(
-      { 'content-type': 'application/json' },
-      options,
-      NON_PROOF_ROUTE_OMIT_DEFAULT_HEADERS,
-    );
-    const res = await this.requestJson<RelaySwapInstructionsResponse>('/v1/swap/instructions', {
-      method: 'POST',
-      ...reqInit,
-      body: JSON.stringify(params),
-    });
-    if (!options?.allowUnverifiedRouter) {
-      const allowed = options?.allowedRouterPrograms ?? AUDREN_AUDITED_SWAP_ROUTERS;
-      const routerProg = res?.swapInstruction?.programId;
-      if (typeof routerProg !== 'string' || !allowed.includes(routerProg)) {
-        throw new AudrenRelayError(
-          `Relay returned unapproved swap router program: ${String(routerProg)}`,
-          { status: 422, code: 'UNAPPROVED_SWAP_ROUTER' },
-        );
-      }
-    }
-    return res;
-  }
-
   async submitRelayedInstruction(
     params: RelaySubmitRequest,
     options?: RelayRequestOptions,
@@ -1074,9 +885,51 @@ export class AudrenRelayClient {
     if (!hasBatch && !hasSingle) {
       throw new Error('RelaySubmitRequest requires either (instructionDataB64, accounts) or non-empty instructions');
     }
+    let serializedPriorityFee: string | undefined;
+    if (params.priorityFeeLamports !== undefined) {
+      if (typeof params.priorityFeeLamports === 'bigint') {
+        if (params.priorityFeeLamports < 0n || params.priorityFeeLamports > U64_MAX) {
+          throw new RangeError(
+            `priorityFeeLamports bigint must be in 0..=2^64-1, got ${params.priorityFeeLamports.toString()}`,
+          );
+        }
+        serializedPriorityFee = params.priorityFeeLamports.toString();
+      } else if (typeof params.priorityFeeLamports === 'number') {
+        if (!Number.isSafeInteger(params.priorityFeeLamports) || params.priorityFeeLamports < 0) {
+          throw new RangeError(
+            `priorityFeeLamports number must be a non-negative safe integer, got ${String(params.priorityFeeLamports)}`,
+          );
+        }
+        serializedPriorityFee = String(params.priorityFeeLamports);
+      } else if (typeof params.priorityFeeLamports === 'string') {
+        const trimmed = params.priorityFeeLamports.trim();
+        if (!/^\d+$/.test(trimmed)) {
+          throw new RangeError(
+            `priorityFeeLamports string must be an unsigned base-10 integer in 0..=2^64-1, got ${JSON.stringify(params.priorityFeeLamports)}`,
+          );
+        }
+        const stripped = trimmed.replace(/^0+(?=\d)/, '');
+        if (stripped.length > 20) {
+          throw new RangeError(
+            `priorityFeeLamports string must be in 0..=2^64-1, got ${JSON.stringify(params.priorityFeeLamports)}`,
+          );
+        }
+        const parsed = BigInt(stripped);
+        if (parsed > U64_MAX) {
+          throw new RangeError(
+            `priorityFeeLamports string must be in 0..=2^64-1, got ${JSON.stringify(params.priorityFeeLamports)}`,
+          );
+        }
+        serializedPriorityFee = parsed.toString();
+      } else {
+        throw new RangeError(
+          'priorityFeeLamports must be a string, bigint, or non-negative safe integer',
+        );
+      }
+    }
     const wirePayload =
-      typeof params.priorityFeeLamports === 'bigint'
-        ? { ...params, priorityFeeLamports: params.priorityFeeLamports.toString() }
+      serializedPriorityFee !== undefined
+        ? { ...params, priorityFeeLamports: serializedPriorityFee }
         : params;
     const reqInit = this.mergeRequestOptions({ 'content-type': 'application/json' }, options);
     return this.requestJson<RelaySubmitResponse>('/v1/relay/submit', {
@@ -1086,9 +939,3 @@ export class AudrenRelayClient {
     });
   }
 }
-
-export type AudrenGatewayClientOptions = AudrenRelayClientOptions;
-export const AudrenGatewayClient = AudrenRelayClient;
-export type AudrenGatewayClient = AudrenRelayClient;
-export const AudrenGatewayError = AudrenRelayError;
-export type AudrenGatewayError = AudrenRelayError;

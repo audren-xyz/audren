@@ -1,7 +1,8 @@
 import type { AggregatorId, Cluster } from './types'
 import type { RelayGuard } from './policy/guard-do'
 import type { FullViewingKey } from '@audren-xyz/sdk'
-import { formatAudrenAddress, validateNk } from '@audren-xyz/sdk'
+import { base58Decode, formatAudrenAddress, validateNk } from '@audren-xyz/sdk'
+import { x25519 } from '@noble/curves/ed25519.js'
 
 export interface Env {
   RELAY_GUARD: DurableObjectNamespace<RelayGuard>
@@ -20,7 +21,7 @@ export interface Env {
   DEVNET_RELAYER_SECRETS_JSON?: string
   /**
    * Optional read-only relayer `FullViewingKey` JSON
-   * (`{ spendPkHex, nkHex, viewSkHex, viewPkHex }` or `{ spendPk, nk, viewSk, viewPk }`)
+   * (`{ spendPkHex, nkHex, viewSkHex, viewPkHex }`)
    * with ZERO spend authority on the hot Worker, enabling Mode 1 shielded `cm2` fee verification
    * on private `Transact` transfers (`ASSET_MODE_PRIVATE`).
    */
@@ -33,7 +34,6 @@ export interface Env {
   BEDROCK_API_URL?: string
   BEDROCK_API_KEY?: string
   BEDROCK_SIGNING_KEY?: string
-  ORDER_OS_SIGNING_KEY?: string
   BEDROCK_JWT_KID?: string
   BEDROCK_JWT_ISS?: string
   BEDROCK_JWT_AUD?: string
@@ -48,7 +48,6 @@ export interface Env {
   OKX_PASSPHRASE?: string
   BLOXROUTE_API_URL?: string
   BLOXROUTE_AUTH_HEADER?: string
-  BLOXROUTE_API_KEY?: string
 
   // Optional internal admin bearer token for manual treasury refill
   RELAY_ADMIN_TOKEN?: string
@@ -209,16 +208,76 @@ export function getTrustedFreezeAuthorityMints(cluster: Cluster): ReadonlySet<st
   return cluster === 'devnet' ? DEVNET_TRUSTED_FREEZE_AUTHORITY_MINTS : TRUSTED_FREEZE_AUTHORITY_MINTS
 }
 
-function parseNum(raw: string | undefined, fallback: number, min: number, max: number): number {
-  if (raw === undefined || raw.trim() === '') return fallback
-  const n = Number(raw)
-  if (!Number.isFinite(n)) return fallback
-  return Math.min(Math.max(n, min), max)
+function isValidPubkey32(raw: string): boolean {
+  if (raw.length < 32 || raw.length > 44) return false
+  try {
+    return base58Decode(raw).byteLength === 32
+  } catch {
+    return false
+  }
 }
 
-function parseSolToLamports(raw: string | undefined, fallbackSol: number): bigint {
-  const sol = parseNum(raw, fallbackSol, 0, 100)
+function parseBoolStrict(
+  raw: string | undefined,
+  fallback: boolean,
+  name: string,
+  configErrors: string[],
+): boolean {
+  if (raw === undefined || raw.trim() === '') return fallback
+  const v = raw.trim().toLowerCase()
+  if (v === 'true' || v === '1' || v === 'yes') return true
+  if (v === 'false' || v === '0' || v === 'no') return false
+  configErrors.push(`Invalid boolean ${name} "${raw.trim()}" (expected "true" or "false")`)
+  return fallback
+}
+
+function parseNumStrict(
+  raw: string | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+  name: string,
+  configErrors: string[],
+): number {
+  if (raw === undefined || raw.trim() === '') return fallback
+  const n = Number(raw.trim())
+  if (!Number.isFinite(n) || n < min || n > max) {
+    configErrors.push(`Invalid numeric ${name} "${raw.trim()}" (expected ${min}..=${max})`)
+    return fallback
+  }
+  return n
+}
+
+function parseSolToLamportsStrict(
+  raw: string | undefined,
+  fallbackSol: number,
+  name: string,
+  configErrors: string[],
+): bigint {
+  const sol = parseNumStrict(raw, fallbackSol, 0, 100, name, configErrors)
   return BigInt(Math.round(sol * 1_000_000_000))
+}
+
+function parsePubkeyCsvStrict(
+  raw: string | undefined,
+  fallback: readonly string[],
+  name: string,
+  configErrors: string[],
+): Set<string> {
+  if (raw === undefined) return new Set(fallback)
+  const items = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const out = new Set<string>()
+  for (const item of items) {
+    if (!isValidPubkey32(item)) {
+      configErrors.push(`${name} contains invalid base58 pubkey "${item}"`)
+      continue
+    }
+    out.add(item)
+  }
+  return out
 }
 
 function parsePreIxRules(
@@ -286,46 +345,95 @@ function parsePreIxRules(
 
 export function loadPolicyConfig(env: Env): RelayPolicyConfig {
   const configErrors: string[] = []
-  const rawDefault = (env.DEFAULT_AGGREGATOR ?? 'jupiter').trim().toLowerCase() as AggregatorId
-  const defaultAggregator: AggregatorId = VALID_AGGREGATORS.includes(rawDefault)
-    ? rawDefault
-    : 'jupiter'
+  const rawDefaultStr = (env.DEFAULT_AGGREGATOR ?? 'jupiter').trim().toLowerCase()
+  let defaultAggregator: AggregatorId = 'jupiter'
+  if (VALID_AGGREGATORS.includes(rawDefaultStr as AggregatorId)) {
+    defaultAggregator = rawDefaultStr as AggregatorId
+  } else if (env.DEFAULT_AGGREGATOR !== undefined && env.DEFAULT_AGGREGATOR.trim() !== '') {
+    configErrors.push(`Invalid DEFAULT_AGGREGATOR "${env.DEFAULT_AGGREGATOR.trim()}"`)
+  }
 
-  const rawEnabled = (env.ENABLED_AGGREGATORS ?? 'jupiter,bedrock,dflow,titan,okx,bloxroute')
+  const rawEnabledTokens = (env.ENABLED_AGGREGATORS ?? 'jupiter,bedrock,dflow,titan,okx,bloxroute')
     .split(',')
     .map((s) => s.trim().toLowerCase())
-    .filter((s): s is AggregatorId => VALID_AGGREGATORS.includes(s as AggregatorId))
-
-  const rawPreIx = (env.ALLOWED_PRE_IX_PROGRAMS ?? DEFAULT_ALLOWED_PRE_IX_PROGRAMS.join(','))
-    .split(',')
-    .map((s) => s.trim())
     .filter(Boolean)
+  const rawEnabled: AggregatorId[] = []
+  for (const tok of rawEnabledTokens) {
+    if (VALID_AGGREGATORS.includes(tok as AggregatorId)) {
+      rawEnabled.push(tok as AggregatorId)
+    } else if (env.ENABLED_AGGREGATORS !== undefined) {
+      configErrors.push(`Invalid aggregator "${tok}" in ENABLED_AGGREGATORS`)
+    }
+  }
+  if (env.ENABLED_AGGREGATORS !== undefined && rawEnabled.length === 0) {
+    configErrors.push('ENABLED_AGGREGATORS must enable at least one valid aggregator')
+  }
 
-  const rawAuditedRouters = (
-    env.AUDITED_SWAP_ROUTER_PROGRAMS !== undefined
-      ? env.AUDITED_SWAP_ROUTER_PROGRAMS
-      : DEFAULT_AUDITED_SWAP_ROUTER_PROGRAMS.join(',')
+  const allowedPreIxPrograms = parsePubkeyCsvStrict(
+    env.ALLOWED_PRE_IX_PROGRAMS,
+    DEFAULT_ALLOWED_PRE_IX_PROGRAMS,
+    'ALLOWED_PRE_IX_PROGRAMS',
+    configErrors,
   )
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean)
-
-  const rawSelfPayMints = (
-    env.SELF_PAY_FEE_MINTS !== undefined
-      ? env.SELF_PAY_FEE_MINTS
-      : DEFAULT_SELF_PAY_FEE_MINTS.join(',')
+  const auditedSwapRouterPrograms = parsePubkeyCsvStrict(
+    env.AUDITED_SWAP_ROUTER_PROGRAMS,
+    DEFAULT_AUDITED_SWAP_ROUTER_PROGRAMS,
+    'AUDITED_SWAP_ROUTER_PROGRAMS',
+    configErrors,
   )
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean)
+  const selfPayFeeMints = parsePubkeyCsvStrict(
+    env.SELF_PAY_FEE_MINTS,
+    DEFAULT_SELF_PAY_FEE_MINTS,
+    'SELF_PAY_FEE_MINTS',
+    configErrors,
+  )
+
+  for (const [label, rawJson] of [
+    ['MAINNET_RELAYER_SECRETS_JSON', env.MAINNET_RELAYER_SECRETS_JSON],
+    ['DEVNET_RELAYER_SECRETS_JSON', env.DEVNET_RELAYER_SECRETS_JSON],
+  ] as const) {
+    if (rawJson !== undefined && rawJson.trim() !== '') {
+      try {
+        const parsed = JSON.parse(rawJson) as unknown
+        if (
+          !Array.isArray(parsed) ||
+          parsed.length === 0 ||
+          !parsed.every((s) => typeof s === 'string' && s.trim().length > 0)
+        ) {
+          configErrors.push(`${label} must be a non-empty JSON array of base64 secret strings`)
+        }
+      } catch {
+        configErrors.push(`Malformed ${label}`)
+      }
+    }
+  }
+
+  for (const [label, cluster, rawFvk] of [
+    ['MAINNET_RELAYER_FVK_JSON', 'mainnet', env.MAINNET_RELAYER_FVK_JSON],
+    ['DEVNET_RELAYER_FVK_JSON', 'devnet', env.DEVNET_RELAYER_FVK_JSON],
+  ] as const) {
+    if (rawFvk !== undefined && rawFvk.trim() !== '' && getRelayerFvk(env, cluster) === null) {
+      configErrors.push(`Invalid ${label}`)
+    }
+  }
 
   const corsOrigins = (env.CORS_ORIGINS ?? '*')
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean)
 
-  const maxDailySponsoredMainnet = parseSolToLamports(env.MAX_DAILY_SPONSORED_SOL_MAINNET, 0.05)
-  const maxDailySponsoredDevnet = parseSolToLamports(env.MAX_DAILY_SPONSORED_SOL_DEVNET, 1.0)
+  const maxDailySponsoredMainnet = parseSolToLamportsStrict(
+    env.MAX_DAILY_SPONSORED_SOL_MAINNET,
+    0.05,
+    'MAX_DAILY_SPONSORED_SOL_MAINNET',
+    configErrors,
+  )
+  const maxDailySponsoredDevnet = parseSolToLamportsStrict(
+    env.MAX_DAILY_SPONSORED_SOL_DEVNET,
+    1.0,
+    'MAX_DAILY_SPONSORED_SOL_DEVNET',
+    configErrors,
+  )
   const defaultRevertBurnMainnet =
     maxDailySponsoredMainnet > 50_000_000n ? maxDailySponsoredMainnet : 50_000_000n
   const defaultRevertBurnDevnet =
@@ -333,27 +441,57 @@ export function loadPolicyConfig(env: Env): RelayPolicyConfig {
   const maxDailyRevertBurnMainnet =
     env.MAX_DAILY_REVERT_BURN_SOL_MAINNET !== undefined &&
     env.MAX_DAILY_REVERT_BURN_SOL_MAINNET.trim() !== ''
-      ? parseSolToLamports(env.MAX_DAILY_REVERT_BURN_SOL_MAINNET, 0.05)
+      ? parseSolToLamportsStrict(
+          env.MAX_DAILY_REVERT_BURN_SOL_MAINNET,
+          0.05,
+          'MAX_DAILY_REVERT_BURN_SOL_MAINNET',
+          configErrors,
+        )
       : defaultRevertBurnMainnet
   const maxDailyRevertBurnDevnet =
     env.MAX_DAILY_REVERT_BURN_SOL_DEVNET !== undefined &&
     env.MAX_DAILY_REVERT_BURN_SOL_DEVNET.trim() !== ''
-      ? parseSolToLamports(env.MAX_DAILY_REVERT_BURN_SOL_DEVNET, 0.25)
+      ? parseSolToLamportsStrict(
+          env.MAX_DAILY_REVERT_BURN_SOL_DEVNET,
+          0.25,
+          'MAX_DAILY_REVERT_BURN_SOL_DEVNET',
+          configErrors,
+        )
       : defaultRevertBurnDevnet
 
   return {
     defaultAggregator,
     enabledAggregators: new Set(rawEnabled.length > 0 ? rawEnabled : ['jupiter']),
-    allowedPreIxPrograms: new Set(rawPreIx),
+    allowedPreIxPrograms,
     allowedPreIxRules: parsePreIxRules(env.ALLOWED_PRE_IX_RULES_JSON, configErrors),
     configErrors,
-    auditedSwapRouterPrograms: new Set(rawAuditedRouters),
-    selfPayFeeMints: new Set(rawSelfPayMints),
-    baseSwapFeeBps: Math.trunc(parseNum(env.BASE_SWAP_FEE_BPS, 25, 0, 1000)),
-    maxSelfPayBps: Math.trunc(parseNum(env.MAX_SELF_PAY_BPS, 450, 25, 2000)),
-    microSwapFeeBps: Math.trunc(parseNum(env.MICRO_SWAP_FEE_BPS, 50, 0, 1000)),
-    allowMicroSwapSubsidy: (env.ALLOW_MICRO_SWAP_SUBSIDY ?? 'true').toLowerCase() !== 'false',
-    selfPayMarginBps: Math.trunc(parseNum(env.SELF_PAY_MARGIN_BPS, 11_000, 10_000, 20_000)),
+    auditedSwapRouterPrograms,
+    selfPayFeeMints,
+    baseSwapFeeBps: Math.trunc(
+      parseNumStrict(env.BASE_SWAP_FEE_BPS, 25, 0, 1000, 'BASE_SWAP_FEE_BPS', configErrors),
+    ),
+    maxSelfPayBps: Math.trunc(
+      parseNumStrict(env.MAX_SELF_PAY_BPS, 450, 25, 2000, 'MAX_SELF_PAY_BPS', configErrors),
+    ),
+    microSwapFeeBps: Math.trunc(
+      parseNumStrict(env.MICRO_SWAP_FEE_BPS, 50, 0, 1000, 'MICRO_SWAP_FEE_BPS', configErrors),
+    ),
+    allowMicroSwapSubsidy: parseBoolStrict(
+      env.ALLOW_MICRO_SWAP_SUBSIDY,
+      true,
+      'ALLOW_MICRO_SWAP_SUBSIDY',
+      configErrors,
+    ),
+    selfPayMarginBps: Math.trunc(
+      parseNumStrict(
+        env.SELF_PAY_MARGIN_BPS,
+        11_000,
+        10_000,
+        20_000,
+        'SELF_PAY_MARGIN_BPS',
+        configErrors,
+      ),
+    ),
     maxDailySponsoredLamports: {
       mainnet: maxDailySponsoredMainnet,
       devnet: maxDailySponsoredDevnet,
@@ -363,20 +501,63 @@ export function loadPolicyConfig(env: Env): RelayPolicyConfig {
       devnet: maxDailyRevertBurnDevnet,
     },
     sponsoredPerIpPerHour: {
-      mainnet: Math.trunc(parseNum(env.SPONSORED_PER_IP_PER_HOUR_MAINNET, 12, 1, 500)),
+      mainnet: Math.trunc(
+        parseNumStrict(
+          env.SPONSORED_PER_IP_PER_HOUR_MAINNET,
+          12,
+          1,
+          500,
+          'SPONSORED_PER_IP_PER_HOUR_MAINNET',
+          configErrors,
+        ),
+      ),
       devnet: 40,
     },
     sponsoredPerIpPerDay: {
-      mainnet: Math.trunc(parseNum(env.SPONSORED_PER_IP_PER_DAY_MAINNET, 25, 1, 2000)),
+      mainnet: Math.trunc(
+        parseNumStrict(
+          env.SPONSORED_PER_IP_PER_DAY_MAINNET,
+          25,
+          1,
+          2000,
+          'SPONSORED_PER_IP_PER_DAY_MAINNET',
+          configErrors,
+        ),
+      ),
       devnet: 150,
     },
     sponsoredCooldownSec: {
-      mainnet: Math.trunc(parseNum(env.SPONSORED_COOLDOWN_SEC_MAINNET, 12, 0, 3600)),
+      mainnet: Math.trunc(
+        parseNumStrict(
+          env.SPONSORED_COOLDOWN_SEC_MAINNET,
+          12,
+          0,
+          3600,
+          'SPONSORED_COOLDOWN_SEC_MAINNET',
+          configErrors,
+        ),
+      ),
       devnet: 2,
     },
-    selfPayPerIpPer10m: Math.trunc(parseNum(env.SELF_PAY_PER_IP_PER_10M, 40, 1, 2000)),
-    refillMinSol: parseNum(env.REFILL_MIN_SOL, 0.08, 0.01, 50),
-    refillMinTokenUsd: parseNum(env.REFILL_MIN_TOKEN_USD, 5.0, 0.5, 10_000),
+    selfPayPerIpPer10m: Math.trunc(
+      parseNumStrict(
+        env.SELF_PAY_PER_IP_PER_10M,
+        40,
+        1,
+        2000,
+        'SELF_PAY_PER_IP_PER_10M',
+        configErrors,
+      ),
+    ),
+    refillMinSol: parseNumStrict(env.REFILL_MIN_SOL, 0.08, 0.01, 50, 'REFILL_MIN_SOL', configErrors),
+    refillMinTokenUsd: parseNumStrict(
+      env.REFILL_MIN_TOKEN_USD,
+      5.0,
+      0.5,
+      10_000,
+      'REFILL_MIN_TOKEN_USD',
+      configErrors,
+    ),
     corsOrigins,
   }
 }
@@ -420,12 +601,19 @@ export function getRelayerFvk(
   if (!raw?.trim()) return null
   try {
     const obj = JSON.parse(raw) as Record<string, unknown>
-    const spendPk = hexToBytes32(obj.spendPkHex ?? obj.spendPk)
-    const nk = hexToBytes32(obj.nkHex ?? obj.nk)
-    const viewSk = hexToBytes32(obj.viewSkHex ?? obj.viewSk)
-    const viewPk = hexToBytes32(obj.viewPkHex ?? obj.viewPk)
+    const spendPk = hexToBytes32(obj.spendPkHex)
+    const nk = hexToBytes32(obj.nkHex)
+    const viewSk = hexToBytes32(obj.viewSkHex)
+    const viewPk = hexToBytes32(obj.viewPkHex)
     if (!spendPk || !nk || !viewSk || !viewPk) return null
     validateNk(nk)
+    const derivedViewPk = x25519.getPublicKey(viewSk)
+    if (
+      derivedViewPk.byteLength !== viewPk.byteLength ||
+      derivedViewPk.some((b, i) => b !== viewPk[i])
+    ) {
+      return null
+    }
     const fvk: FullViewingKey = { spendPk, nk, viewSk, viewPk }
     return { fvk, shieldedAddress: formatAudrenAddress(spendPk, viewPk) }
   } catch {

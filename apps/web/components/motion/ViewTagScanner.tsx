@@ -56,7 +56,7 @@ export function ViewTagScanner() {
         <div className={h.scanGridHead}>
           <span>MemoPage · 96 memos · 10,240 B</span>
           <span className={h.scanLegend}>
-            <i data-kind="skip" /> skipped <i data-kind="hit" /> yours
+            <span aria-hidden="true" data-kind="skip" /> skipped <span aria-hidden="true" data-kind="hit" /> yours
           </span>
         </div>
         <div

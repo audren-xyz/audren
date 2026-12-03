@@ -117,12 +117,6 @@ export interface FirewallVerdict {
   outLaneId: number
   pages: ParsedPageAccounts
   setupAtas: ValidatedSetupAta[]
-  /** True when `setupAtas` includes a user-owned SPL/Token-2022 Withdraw recipient ATA. */
-  hasWithdrawRecipientAta: boolean
-  /** True when `setupAtas` includes an intermediate-hop escrow ATA. */
-  hasIntermediateEscrowAta: boolean
-  /** True when `setupAtas` includes a relayer fee ATA. */
-  hasRelayerFeeAta: boolean
   preInstructions: SolanaInstruction[]
   transactMeta: ParsedTransactMeta | null
   execMeta: ParsedExecEscrowMeta | null
@@ -665,9 +659,6 @@ export function validateRelaySubmission(
       outLaneId: first.outLaneId,
       pages: first.pages,
       setupAtas: [],
-      hasWithdrawRecipientAta: false,
-      hasIntermediateEscrowAta: false,
-      hasRelayerFeeAta: false,
       preInstructions: [],
       transactMeta: first.transactMeta,
       execMeta: null,
@@ -877,9 +868,6 @@ export function validateRelaySubmission(
   // Validate setupAtas strictly bound to active ExecViaEscrow or SPL/T22 Transact Withdraw accounts
   const setupAtas: ValidatedSetupAta[] = []
   const seenSetupAtas = new Set<string>()
-  let hasWithdrawRecipientAta = false
-  let hasIntermediateEscrowAta = false
-  let hasRelayerFeeAta = false
   if (Array.isArray(body.setupAtas) && body.setupAtas.length > 0) {
     if (body.setupAtas.length > MAX_SETUP_ATAS) {
       throw new FirewallError(`setupAtas supports at most ${MAX_SETUP_ATAS} entries`, 400)
@@ -1020,13 +1008,10 @@ export function validateRelaySubmission(
       }
       let role: SetupAtaRole = 'vault_or_escrow'
       if (isWithdrawRecipientAta) {
-        hasWithdrawRecipientAta = true
         role = 'withdraw_recipient'
       } else if (isIntermediateEscrowAta) {
-        hasIntermediateEscrowAta = true
         role = 'intermediate_escrow'
       } else if (isRelayerWithdrawFeeAta || isRelayerExecFeeAta) {
-        hasRelayerFeeAta = true
         role = 'relayer_fee'
       }
       seenSetupAtas.add(ataB58)
@@ -1103,9 +1088,6 @@ export function validateRelaySubmission(
     outLaneId: single.outLaneId,
     pages: single.pages,
     setupAtas,
-    hasWithdrawRecipientAta,
-    hasIntermediateEscrowAta,
-    hasRelayerFeeAta,
     preInstructions,
     transactMeta: single.transactMeta,
     execMeta: single.execMeta,

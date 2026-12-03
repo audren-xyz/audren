@@ -470,13 +470,6 @@ export function findProgramAddressSync(
   throw new Error('Unable to find viable PDA bump');
 }
 
-export async function findProgramAddress(
-  seeds: readonly Uint8Array[],
-  programId: string | Uint8Array = AUDREN_PROGRAM_ID,
-): Promise<DerivedPda> {
-  return findProgramAddressSync(seeds, programId);
-}
-
 export function derivePoolPdaSync(
   poolId = 0,
   programId: string | Uint8Array = AUDREN_PROGRAM_ID,
@@ -484,25 +477,11 @@ export function derivePoolPdaSync(
   return findProgramAddressSync([utf8Encoder.encode(POOL_SEED), u32le(poolId)], programId);
 }
 
-export async function derivePoolPda(
-  poolId = 0,
-  programId: string | Uint8Array = AUDREN_PROGRAM_ID,
-): Promise<DerivedPda> {
-  return derivePoolPdaSync(poolId, programId);
-}
-
 export function deriveVaultAuthPdaSync(
   poolId = 0,
   programId: string | Uint8Array = AUDREN_PROGRAM_ID,
 ): DerivedPda {
   return findProgramAddressSync([utf8Encoder.encode(VAULT_AUTH_SEED), u32le(poolId)], programId);
-}
-
-export async function deriveVaultAuthPda(
-  poolId = 0,
-  programId: string | Uint8Array = AUDREN_PROGRAM_ID,
-): Promise<DerivedPda> {
-  return deriveVaultAuthPdaSync(poolId, programId);
 }
 
 export function deriveLanePdaSync(
@@ -517,14 +496,6 @@ export function deriveLanePdaSync(
   );
 }
 
-export async function deriveLanePda(
-  poolId: number,
-  laneId: number,
-  programId: string | Uint8Array = AUDREN_PROGRAM_ID,
-): Promise<DerivedPda> {
-  return deriveLanePdaSync(poolId, laneId, programId);
-}
-
 export function deriveLaneRentVaultPdaSync(
   poolId: number,
   laneId: number,
@@ -535,14 +506,6 @@ export function deriveLaneRentVaultPdaSync(
     [utf8Encoder.encode(LANE_RENT_SEED), u32le(poolId), new Uint8Array([laneId])],
     programId,
   );
-}
-
-export async function deriveLaneRentVaultPda(
-  poolId: number,
-  laneId: number,
-  programId: string | Uint8Array = AUDREN_PROGRAM_ID,
-): Promise<DerivedPda> {
-  return deriveLaneRentVaultPdaSync(poolId, laneId, programId);
 }
 
 export function deriveSubtreePdaSync(
@@ -558,15 +521,6 @@ export function deriveSubtreePdaSync(
   );
 }
 
-export async function deriveSubtreePda(
-  poolId: number,
-  laneId: number,
-  pageSeq: bigint,
-  programId: string | Uint8Array = AUDREN_PROGRAM_ID,
-): Promise<DerivedPda> {
-  return deriveSubtreePdaSync(poolId, laneId, pageSeq, programId);
-}
-
 export function deriveSubrootPdaSync(
   poolId: number,
   laneId: number,
@@ -578,15 +532,6 @@ export function deriveSubrootPdaSync(
     [utf8Encoder.encode(SUBROOT_SEED), u32le(poolId), new Uint8Array([laneId]), u64le(rootPageSeq)],
     programId,
   );
-}
-
-export async function deriveSubrootPda(
-  poolId: number,
-  laneId: number,
-  rootPageSeq: bigint,
-  programId: string | Uint8Array = AUDREN_PROGRAM_ID,
-): Promise<DerivedPda> {
-  return deriveSubrootPdaSync(poolId, laneId, rootPageSeq, programId);
 }
 
 export function deriveMemoPdaSync(
@@ -602,15 +547,6 @@ export function deriveMemoPdaSync(
   );
 }
 
-export async function deriveMemoPda(
-  poolId: number,
-  laneId: number,
-  pageSeq: bigint,
-  programId: string | Uint8Array = AUDREN_PROGRAM_ID,
-): Promise<DerivedPda> {
-  return deriveMemoPdaSync(poolId, laneId, pageSeq, programId);
-}
-
 export function deriveNfPagePdaSync(
   poolId: number,
   laneId: number,
@@ -624,27 +560,11 @@ export function deriveNfPagePdaSync(
   );
 }
 
-export async function deriveNfPagePda(
-  poolId: number,
-  laneId: number,
-  pageSeq: bigint,
-  programId: string | Uint8Array = AUDREN_PROGRAM_ID,
-): Promise<DerivedPda> {
-  return deriveNfPagePdaSync(poolId, laneId, pageSeq, programId);
-}
-
 export function deriveRootsPdaSync(
   poolId = 0,
   programId: string | Uint8Array = AUDREN_PROGRAM_ID,
 ): DerivedPda {
   return findProgramAddressSync([utf8Encoder.encode(ROOTS_SEED), u32le(poolId)], programId);
-}
-
-export async function deriveRootsPda(
-  poolId = 0,
-  programId: string | Uint8Array = AUDREN_PROGRAM_ID,
-): Promise<DerivedPda> {
-  return deriveRootsPdaSync(poolId, programId);
 }
 
 export function deriveNullifierPdaSync(
@@ -663,14 +583,6 @@ export function deriveNullifierPdaSync(
   );
 }
 
-export async function deriveNullifierPda(
-  poolId: number,
-  nullifier: Uint8Array,
-  programId: string | Uint8Array = AUDREN_PROGRAM_ID,
-): Promise<DerivedPda> {
-  return deriveNullifierPdaSync(poolId, nullifier, programId);
-}
-
 export function deriveEscrowPdaSync(
   poolId = 0,
   shardId = 0,
@@ -683,14 +595,6 @@ export function deriveEscrowPdaSync(
     [utf8Encoder.encode(ESCROW_SEED), u32le(poolId), new Uint8Array([shardId])],
     programId,
   );
-}
-
-export async function deriveEscrowPda(
-  poolId = 0,
-  shardId = 0,
-  programId: string | Uint8Array = AUDREN_PROGRAM_ID,
-): Promise<DerivedPda> {
-  return deriveEscrowPdaSync(poolId, shardId, programId);
 }
 
 export function deriveUnwrapPdaSync(
@@ -709,26 +613,11 @@ export function deriveUnwrapPdaSync(
   );
 }
 
-export async function deriveUnwrapPda(
-  poolId: number,
-  nf0: Uint8Array,
-  programId: string | Uint8Array = AUDREN_PROGRAM_ID,
-): Promise<DerivedPda> {
-  return deriveUnwrapPdaSync(poolId, nf0, programId);
-}
-
 export function deriveGuardianPdaSync(
   poolId = 0,
   programId: string | Uint8Array = AUDREN_PROGRAM_ID,
 ): DerivedPda {
   return findProgramAddressSync([utf8Encoder.encode(GUARDIAN_SEED), u32le(poolId)], programId);
-}
-
-export async function deriveGuardianPda(
-  poolId = 0,
-  programId: string | Uint8Array = AUDREN_PROGRAM_ID,
-): Promise<DerivedPda> {
-  return deriveGuardianPdaSync(poolId, programId);
 }
 
 export function deriveVaultGuardPdaSync(
@@ -742,14 +631,6 @@ export function deriveVaultGuardPdaSync(
   );
 }
 
-export async function deriveVaultGuardPda(
-  poolId: number,
-  mint: string | Uint8Array,
-  programId: string | Uint8Array = AUDREN_PROGRAM_ID,
-): Promise<DerivedPda> {
-  return deriveVaultGuardPdaSync(poolId, mint, programId);
-}
-
 export function deriveAssociatedTokenAddressSync(
   owner: string | Uint8Array,
   mint: string | Uint8Array,
@@ -759,12 +640,4 @@ export function deriveAssociatedTokenAddressSync(
     [toPubkeyBytes(owner), toPubkeyBytes(tokenProgramId), toPubkeyBytes(mint)],
     ASSOCIATED_TOKEN_PROGRAM_ID,
   );
-}
-
-export async function deriveAssociatedTokenAddress(
-  owner: string | Uint8Array,
-  mint: string | Uint8Array,
-  tokenProgramId: string | Uint8Array = CLASSIC_TOKEN_PROGRAM_ID,
-): Promise<DerivedPda> {
-  return deriveAssociatedTokenAddressSync(owner, mint, tokenProgramId);
 }

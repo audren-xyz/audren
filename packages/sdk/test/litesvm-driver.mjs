@@ -4,7 +4,7 @@
  * Reads a JSON request from stdin describing on-chain `GlobalRootHistory` + `SubtreePage` + `MemoPage`
  * raw bytes from a live LiteSVM instance, ingests them via TypeScript `CompactWalletStore`,
  * builds a real BN254 Groth16 proof inside `@audren-xyz/sdk/prover` WASM, compiles a complete
- * Audren v1.3.0 instruction (`Deposit` / `Transact`), and writes the resulting instruction JSON
+ * Audren v1 instruction (`Deposit` / `Transact`), and writes the resulting instruction JSON
  * to stdout for Rust LiteSVM to execute on-chain against `audren.so`.
  */
 
@@ -94,7 +94,7 @@ if (req.action === 'deposit_sol') {
   const note = store.unspentNotes()[0];
   if (!note) throw new Error('TS CompactWalletStore found no unspent note');
 
-  const rootsRawHex = req.roots_raw_hex ?? req.root_history_raw_hex;
+  const rootsRawHex = req.roots_raw_hex;
   if (!rootsRawHex) throw new Error('Missing roots_raw_hex in transact_transfer request');
   const roots = decodeGlobalRootHistory(fromHex(rootsRawHex));
   const { superRoot, path, rootRingKind, rootRingIdx } = store.buildWitnessForNote(note, roots);
@@ -229,7 +229,7 @@ if (req.action === 'deposit_sol') {
   const note = store.unspentNotes()[0];
   if (!note) throw new Error('TS CompactWalletStore found no unspent note for withdraw');
 
-  const rootsRawHex = req.roots_raw_hex ?? req.root_history_raw_hex;
+  const rootsRawHex = req.roots_raw_hex;
   if (!rootsRawHex) throw new Error('Missing roots_raw_hex in transact_withdraw_sol request');
   const roots = decodeGlobalRootHistory(fromHex(rootsRawHex));
   const { superRoot, path, rootRingKind, rootRingIdx } = store.buildWitnessForNote(note, roots);

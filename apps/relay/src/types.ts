@@ -160,7 +160,7 @@ export interface RelaySubmitRequest {
   preInstructions?: EncodedRouterInstruction[]
   computeUnitLimit?: number
   heapSize?: number
-  priorityFeeLamports?: string
+  priorityFeeLamports?: string | number
   vaultOutAta?: string
   provider?: AggregatorId
 }

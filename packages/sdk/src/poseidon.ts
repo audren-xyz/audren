@@ -8,7 +8,6 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import {
   ASSET_ID_DOMAIN,
   BN254_FR_MODULUS,
-  DOMAIN_DUMMY_NF,
   DOMAIN_NK,
   DOMAIN_NOTE,
   DOMAIN_NULLIFIER,
@@ -216,10 +215,6 @@ export function computeNoteCommitment(
 
 export function computeRealNullifier(nk: bigint, noteCm: bigint, globalLeafIndex: bigint): bigint {
   return poseidon4(DOMAIN_NULLIFIER, nk, noteCm, globalLeafIndex);
-}
-
-export function computeDummyNullifier(nk: bigint, blinding: bigint): bigint {
-  return poseidon3(DOMAIN_DUMMY_NF, nk, blinding);
 }
 
 const U64_MAX = 0xffff_ffff_ffff_ffffn;

@@ -20,9 +20,11 @@
  *      `ASSET_MODE_PUBLIC`, `outputMask=0` with read-only `GlobalRootHistory` at account `[2]`,
  *      atomic 1-shot `audren_unwrap` PDA returning Native SOL to payer)
  *   8. Optional Mainnet `ExecViaEscrow` Jupiter Swap (Tag 6, when `--with-swap` / `AUDREN_E2E_SWAP=1`)
- *   9. Optional frozen `v1.5.0` Pool #0 ALT creation (`--create-pool0-alt`: 73 entries = 40 base +
+ *   9. Optional frozen `v1.6.0` Pool #0 ALT creation (`--create-pool0-alt`: 73 entries = 40 base +
  *      `GlobalRootHistory` + 16 escrow WSOL ATAs + 16 escrow USDC ATAs, extended in batches of `<= 25`
  *      and permanently frozen)
+ *  10. Optional `PoolGuardian` + WSOL/USDC `VaultGuard` configuration (`--init-guards`: `UpdatePool`
+ *      Tag 8 actions 4 & 5 via `toV1Instruction` + `compileV1Message`)
  *
  * Reads `DEVNET_RPC_URL` / `MAINNET_RPC_URL` and `AUDREN_KEYPAIR_PATH` from environment
  * (or gitignored `.credentials/operator.env` / `.credentials/funder.json`). Never logs secrets.
@@ -75,6 +77,7 @@ import {
   deriveAssetId,
   deriveAssociatedTokenAddressSync,
   deriveEscrowPdaSync,
+  deriveGuardianPdaSync,
   deriveKeysFromSeed,
   deriveLanePdaSync,
   deriveLaneRentVaultPdaSync,
@@ -83,6 +86,7 @@ import {
   deriveStealthOwner,
   deriveSubrootPdaSync,
   deriveVaultAuthPdaSync,
+  deriveVaultGuardPdaSync,
   encryptNoteMemo,
   encryptSelfNoteMemo,
   exportFullViewingKey,
@@ -99,6 +103,9 @@ import {
   selectRootSnapshotForNotes,
   serializeV1Transaction,
   syncCompactStoreWithRpc,
+  toV1Instruction,
+  tryDecodePoolGuardian,
+  tryDecodeVaultGuard,
 } from '../packages/sdk/dist/index.js';
 import {
   AudrenWasmProver,
@@ -143,10 +150,19 @@ function argValue(flag) {
 const CLUSTER = argValue('--cluster') ?? 'devnet';
 if (CLUSTER !== 'devnet' && CLUSTER !== 'mainnet') {
   throw new Error(
-    'Usage: node scripts/live-cluster-e2e.mjs --cluster <devnet|mainnet> [--init-root-history] [--create-pool0-alt] [--root-epoch-interval <u64>] [--init-only] [--with-swap] [--spl-mint <mint>] [--spl-amount <u64>]',
+    'Usage: node scripts/live-cluster-e2e.mjs --cluster <devnet|mainnet> [--init-root-history] [--init-guards] [--create-pool0-alt] [--root-epoch-interval <u64>] [--init-only] [--with-swap] [--spl-mint <mint>] [--spl-amount <u64>]',
   );
 }
 const INIT_ROOT_HISTORY = process.argv.includes('--init-root-history');
+const INIT_GUARDS = process.argv.includes('--init-guards');
+const GUARDIAN_ARG = argValue('--guardian');
+const GUARD_WINDOW_SLOTS = BigInt(argValue('--guard-window-slots') || '216000');
+const WSOL_MAX_OUTFLOW = BigInt(argValue('--wsol-max-outflow') || '500000000000');
+const WSOL_MAX_SINGLE_TX = BigInt(argValue('--wsol-max-single-tx') || '100000000000');
+const USDC_MAX_OUTFLOW = BigInt(argValue('--usdc-max-outflow') || '100000000000');
+const USDC_MAX_SINGLE_TX = BigInt(argValue('--usdc-max-single-tx') || '25000000000');
+const DISABLE_GUARDS = process.argv.includes('--disable-guards');
+const RESET_GUARD_USED = process.argv.includes('--reset-guard-used');
 const CREATE_POOL0_ALT = process.argv.includes('--create-pool0-alt');
 const ROOT_EPOCH_INTERVAL = BigInt(
   argValue('--root-epoch-interval') || DEFAULT_ROOT_EPOCH_INTERVAL.toString(),
@@ -229,18 +245,6 @@ const fetchBatchConfirmed = makeFetchBatch('confirmed');
 const fetchBatchFinalized = makeFetchBatch('finalized');
 const fetchBatch = fetchBatchConfirmed;
 
-function toV1Ix(ix) {
-  return {
-    programId: base58Decode(ix.programId),
-    accounts: ix.accounts.map((a) => ({
-      pubkey: base58Decode(a.pubkey),
-      isSigner: a.isSigner,
-      isWritable: a.isWritable,
-    })),
-    data: ix.data,
-  };
-}
-
 async function sendV1(
   ixs,
   computeUnitLimit = 235_000,
@@ -251,7 +255,7 @@ async function sendV1(
   const compiled = compileV1Message({
     feePayer: payerPubkey,
     recentBlockhash: base58Decode(bh.value.blockhash),
-    instructions: ixs.map(toV1Ix),
+    instructions: ixs.map(toV1Instruction),
     config: { computeUnitLimit, priorityFeeLamports },
   });
   const sigBytes = ed25519.sign(compiled.messageBytes, secret32);
@@ -294,7 +298,7 @@ async function sendV1(
 }
 
 /**
- * Build the canonical 73-entry `v1.5.0` Pool #0 Address Lookup Table entries:
+ * Build the canonical 73-entry `v1.6.0` Pool #0 Address Lookup Table entries:
  *   - 40 canonical base entries (program, pool, vault_auth, vault WSOL/USDC ATAs, core programs,
  *     WSOL/USDC mints, lanes 0..3 + LaneRentVault 0..3 + SubtreeRootPage(0) 0..3, escrows 0..15)
  *   - + 1 `GlobalRootHistory` PDA (`249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7`)
@@ -356,7 +360,7 @@ function buildPool0AltEntries(cluster) {
   }
   if (entries.length !== 73 || new Set(entries).size !== 73) {
     throw new Error(
-      `Expected 73 unique v1.5.0 Pool #0 ALT entries, got ${entries.length} (${new Set(entries).size} unique)`,
+      `Expected 73 unique v1.6.0 Pool #0 ALT entries, got ${entries.length} (${new Set(entries).size} unique)`,
     );
   }
   return entries;
@@ -623,7 +627,131 @@ async function main() {
     txs: {},
   };
 
-  // Dedicated v1.5.0 Pool #0 frozen ALT creator: `--create-pool0-alt`
+  // Dedicated v1.6.0 Pool #0 PoolGuardian + WSOL/USDC VaultGuard initializer: `--init-guards`
+  if (INIT_GUARDS) {
+    const usdcMint = CLUSTER === 'mainnet' ? MAINNET_USDC_MINT : DEVNET_USDC_MINT;
+    const guardianPubkey = GUARDIAN_ARG ? GUARDIAN_ARG.trim() : payerStr;
+    if (base58Decode(guardianPubkey).byteLength !== 32) {
+      throw new Error(`Invalid --guardian pubkey: ${guardianPubkey}`);
+    }
+    const enabled = !DISABLE_GUARDS;
+    const guardianPda = deriveGuardianPdaSync(poolId, PROGRAM_ID).address;
+    const wsolGuardPda = deriveVaultGuardPdaSync(poolId, WSOL_MINT, PROGRAM_ID).address;
+    const usdcGuardPda = deriveVaultGuardPdaSync(poolId, usdcMint, PROGRAM_ID).address;
+
+    console.log(`\n[InitGuards] Configuring Pool #0 PoolGuardian + VaultGuards on ${CLUSTER.toUpperCase()}...`);
+    console.log(`  PoolGuardian PDA : ${guardianPda} (guardian=${guardianPubkey})`);
+    console.log(
+      `  VaultGuard WSOL  : ${wsolGuardPda} (enabled=${enabled}, maxOutflow=${WSOL_MAX_OUTFLOW}, windowSlots=${GUARD_WINDOW_SLOTS}, maxSingleTx=${WSOL_MAX_SINGLE_TX})`,
+    );
+    console.log(
+      `  VaultGuard USDC  : ${usdcGuardPda} (enabled=${enabled}, maxOutflow=${USDC_MAX_OUTFLOW}, windowSlots=${GUARD_WINDOW_SLOTS}, maxSingleTx=${USDC_MAX_SINGLE_TX})`,
+    );
+
+    const guardIxs = [
+      buildUpdatePoolInstruction({
+        programId: PROGRAM_ID,
+        signer: payerStr,
+        poolId,
+        action: { kind: 'setGuardian', guardian: guardianPubkey },
+      }),
+      buildUpdatePoolInstruction({
+        programId: PROGRAM_ID,
+        signer: payerStr,
+        poolId,
+        action: {
+          kind: 'setVaultGuard',
+          mint: WSOL_MINT,
+          enabled,
+          maxOutflow: WSOL_MAX_OUTFLOW,
+          windowSlots: GUARD_WINDOW_SLOTS,
+          maxSingleTx: WSOL_MAX_SINGLE_TX,
+          resetUsed: RESET_GUARD_USED,
+        },
+      }),
+      buildUpdatePoolInstruction({
+        programId: PROGRAM_ID,
+        signer: payerStr,
+        poolId,
+        action: {
+          kind: 'setVaultGuard',
+          mint: usdcMint,
+          enabled,
+          maxOutflow: USDC_MAX_OUTFLOW,
+          windowSlots: GUARD_WINDOW_SLOTS,
+          maxSingleTx: USDC_MAX_SINGLE_TX,
+          resetUsed: RESET_GUARD_USED,
+        },
+      }),
+    ];
+    const guardTx = await sendV1(guardIxs, 120_000);
+    console.log(
+      `  UpdatePool(setGuardian + 2x setVaultGuard) confirmed: sig=${guardTx.signature} slot=${guardTx.slot} cu=${guardTx.cu} wire=${guardTx.wireBytes}B`,
+    );
+
+    let gDecoded = null;
+    let wsolDecoded = null;
+    let usdcDecoded = null;
+    const wsolGuardMatches = (vg) =>
+      vg !== null &&
+      vg.enabled === enabled &&
+      vg.maxOutflow === WSOL_MAX_OUTFLOW &&
+      vg.windowSlots === GUARD_WINDOW_SLOTS &&
+      vg.maxSingleTx === WSOL_MAX_SINGLE_TX &&
+      (!RESET_GUARD_USED || vg.usedOutflow === 0n);
+    const usdcGuardMatches = (vg) =>
+      vg !== null &&
+      vg.enabled === enabled &&
+      vg.maxOutflow === USDC_MAX_OUTFLOW &&
+      vg.windowSlots === GUARD_WINDOW_SLOTS &&
+      vg.maxSingleTx === USDC_MAX_SINGLE_TX &&
+      (!RESET_GUARD_USED || vg.usedOutflow === 0n);
+    for (let attempt = 1; attempt <= 6; attempt++) {
+      const [gRaw, wRaw, uRaw] = await fetchBatch([guardianPda, wsolGuardPda, usdcGuardPda]);
+      gDecoded = tryDecodePoolGuardian(gRaw);
+      wsolDecoded = tryDecodeVaultGuard(wRaw);
+      usdcDecoded = tryDecodeVaultGuard(uRaw);
+      if (
+        gDecoded?.guardian === guardianPubkey &&
+        wsolGuardMatches(wsolDecoded) &&
+        usdcGuardMatches(usdcDecoded)
+      ) {
+        break;
+      }
+      if (attempt < 6) await sleep(1_000);
+    }
+    if (!gDecoded || gDecoded.guardian !== guardianPubkey) {
+      throw new Error(`PoolGuardian round-trip verification failed at ${guardianPda}`);
+    }
+    if (!wsolGuardMatches(wsolDecoded)) {
+      throw new Error(`VaultGuard(WSOL) round-trip verification failed at ${wsolGuardPda}`);
+    }
+    if (!usdcGuardMatches(usdcDecoded)) {
+      throw new Error(`VaultGuard(USDC) round-trip verification failed at ${usdcGuardPda}`);
+    }
+    results.txs.initGuards = guardTx;
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          cluster: CLUSTER,
+          programId: PROGRAM_ID,
+          guardianPda,
+          guardian: gDecoded.guardian,
+          authorityEpoch: gDecoded.authorityEpoch,
+          wsolGuardPda,
+          usdcGuardPda,
+          enabled,
+          tx: guardTx,
+        },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
+
+  // Dedicated v1.6.0 Pool #0 frozen ALT creator: `--create-pool0-alt`
   if (CREATE_POOL0_ALT) {
     const entries = buildPool0AltEntries(CLUSTER);
     const recentSlot = BigInt(await rpc('getSlot', [{ commitment: 'finalized' }]));
@@ -633,7 +761,7 @@ async function main() {
       recentSlot,
     );
     console.log(
-      `\n[CreatePool0ALT] Creating frozen v1.5.0 Pool #0 ALT on ${CLUSTER.toUpperCase()} (${entries.length} entries, recentSlot=${recentSlot})...`,
+      `\n[CreatePool0ALT] Creating frozen v1.6.0 Pool #0 ALT on ${CLUSTER.toUpperCase()} (${entries.length} entries, recentSlot=${recentSlot})...`,
     );
     console.log(`  Derived ALT address : ${lookupTableAddress}`);
 
@@ -1304,7 +1432,6 @@ async function main() {
       escrowOutAta,
       vaultInAta,
       vaultOutAta,
-      extraWritablePubkeys: [payerStr, escrowInAta, escrowOutAta, vaultInAta, vaultOutAta],
       outStealthOwner: swapOutOwner,
       outBlinding: swapOutBlinding,
       dynMemoHead: dyn.dynHead34,

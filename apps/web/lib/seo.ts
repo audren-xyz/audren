@@ -1,6 +1,6 @@
 import type { Metadata } from 'next'
 
-export const LLMS_ALTERNATE_TYPES: NonNullable<NonNullable<Metadata['alternates']>['types']> = {
+const LLMS_ALTERNATE_TYPES: NonNullable<NonNullable<Metadata['alternates']>['types']> = {
   'text/plain': [
     { url: 'https://audren.xyz/llms.txt', title: 'Audren LLM & AI Agent Index' },
     { url: 'https://audren.xyz/llms-full.txt', title: 'Audren Complete AI Agent Reference' },

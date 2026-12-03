@@ -20,7 +20,7 @@ For the complete single-fetch engineering & integration handbook (protocol selec
 
 ## 30-Second Quick Start (Zero API Keys Required for Core Shielding)
 
-- **TypeScript (Web / Node 22+):** `npm install --save-exact @audren-xyz/sdk@1.6.4` (`@audren-xyz/sdk` zero-WASM core + encrypted `payment_id`/URI codecs + Mode 3 pure-JS single-asset & portfolio verifier, `@audren-xyz/sdk/prover` WASM Groth16 prover + `proveHoldings`/`provePortfolioHoldings`/`proveHoldingsForGateway`, `@audren-xyz/sdk/idl` Codama/Anchor IDLs).
+- **TypeScript (Web / Node 22+):** `npm install --save-exact @audren-xyz/sdk@1.6.5` (`@audren-xyz/sdk` zero-WASM core + encrypted `payment_id`/URI codecs + Mode 3 pure-JS single-asset & portfolio verifier, `@audren-xyz/sdk/prover` WASM Groth16 prover + `proveHoldings`/`provePortfolioHoldings`/`proveHoldingsForGateway`, `@audren-xyz/sdk/idl` Codama/Anchor IDLs).
 - **Rust / Swift (iOS/macOS) / Kotlin (Android/JVM):** Clone `audren-xyz/audren` + `audren-xyz/examples` (all 4 SDKs verified byte-for-byte against `spec/test-vectors.json`).
 - **Optional 1-Click Gateway Deploy (Cloudflare Workers):** `https://deploy.workers.cloudflare.com/?url=https://github.com/audren-xyz/gateway/tree/main/cloudflare` (or build a custom policy visually at `https://audren.xyz/gateways/`).
 
@@ -31,12 +31,15 @@ For the complete single-fetch engineering & integration handbook (protocol selec
 - Pool #0 PDA: `5Bvt5f5QMfsVb9TyX8bzkRMvAX6JSWwRtnymGveF9U3G`
 - GlobalRootHistory PDA (`AUD1RT01`, 10,216 B): `249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7`
 - Vault Authority PDA: `3aMtBvVMatfBvoBWQaTxCPwQ2SWyW5ejceVgLFTtk2WF`
+- PoolGuardian PDA (`AUD1GD01`, bump `254`, initialized on Mainnet & Devnet): `9i5Fpw4vd7YSdxfyEtnaLwPiHqrRfozkBXNo5m8cYLwV` (dedicated pause-only signer `LGTbuMZfJGmLxQ1bTKRhNQ2QzwqcKZgAqKEyhGAgtA2`, escalation `0 -> 1 -> 2` only, distinct from operator authority)
+- Live Mainnet VaultGuard PDAs (`AUD1VG01`, `windowSlots = 216,000`, finalized tx `2iQCMsiYamEmZwia2ufKuJm6FGU1p5Nw4U1LdmnMEhfucSB56ASZ1ZFffYYKS9o51rY6jozrZjqnKvn5bXM8CTvp`, slot `477,127,016`): WSOL `FDzK34ua5WzDsaRzQ94xje16eJ456KcAZU1MTew79c7p` (`500/100`), USDC `Awx5fvqFvDKPhRV4pknamsWURAL3sHJf29F1SnLEotp3` (`100k/25k`), USDT `DkRZoJZYjMp2qGnrfryG2SEqbTFBprhnPhEJ5RdRm5NM` (`100k/25k`), PYUSD `8Q93QDK7QM7aEFitvT9EAFeAAEGJDUzgU8cCLH1oA6Md` (`100k/25k`), EURC `Gzu2qafUg4YetNhBmSCzHLwh36fkL2J4xBCYquB5uL71` (`100k/25k`), JitoSOL `AYuMYGggDzXSVJZEXZabkVGPJSPjWD4kZcPTDGxEvTAr` (`500/100`), JLP `EyHEkpntacXLEA33U9JiJXLo8FULSdwDkD85TmB3ZkVt` (`25k/5k`)
+- Live Devnet VaultGuard PDAs (`windowSlots = 216,000`, finalized tx `5mMH5aZWSwLyNbTK7VF3kigpzUWeBh1WQeMo2Ygxzyk6ns2NqVQrkSYZTDCunMGHHeAHS8z11FBCU6pQgN8Qasdd`, slot `529,163,450`): WSOL `FDzK34ua5WzDsaRzQ94xje16eJ456KcAZU1MTew79c7p` (`500/100`), Devnet USDC `HsYoAY7k2z6mvrWumwsaYLtssaa7FajhRBBdk3NZ9E3s` (`100k/25k`)
 - Program Metadata IDL PDA: `5QoLwK1C3NpUXjsHEV14RsQE65MaaiT9WxGvoTyxBPsn`
 - Program Metadata Security PDA: `GU7K3e7p8zUHoKQuQ1fidi9atxQc3UN1e3Q1Xomzs2Lj`
 - OtterSec Verified Build PDA: `FUQpuou8R4iDA5iMVTZiCB6X8uMdWdhSXxgo85Viv4Qt` (`https://verify.osec.io/status/AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`)
 - Mainnet Deployed ELF (`v1.6.0`, 194,496 B): SHA-256 `82a6b1250c7087b1abe64dfd44c9426e00908e642ed5473d5b3ae0502d1aed96`, `solana-verify` hash `6dd997851e9b9b7331405c8f82816458eb00f1d9f3358038c1d56b32527f8d99`, verified commit `ae01c9b67cff9e58e99866b6652665e070bd4318`
-- Mainnet Reference Gateway (optional, replaceable): `https://gateway.audren.xyz` (standalone single-cluster `audren-gateway/v1`, default `AUDREN_DEFAULT_GATEWAY_URL` / `AUDREN_DEFAULT_RELAY_URL`)
-- Devnet Reference Gateway (optional, replaceable): `https://devnet-gateway.audren.xyz`
+- Mainnet Reference Gateway (optional, replaceable): `https://gateway.audren.xyz` (standalone single-cluster `audren-gateway/v1`, default `AUDREN_DEFAULT_GATEWAY_URL`)
+- Devnet Reference Gateway (optional, replaceable): `https://devnet-gateway.audren.xyz` (default `AUDREN_DEFAULT_DEVNET_GATEWAY_URL`)
 
 ## Web Documentation & Live Tools
 

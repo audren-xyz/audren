@@ -92,12 +92,6 @@ pub const MAX_VERIFIER_DOMAIN_BYTES: usize = 128;
 /// Maximum encoded HTTP header length (`X-Audren-Holdings-Proof`, base64url JSON).
 pub const MAX_BALANCE_PROOF_HEADER_BYTES: usize = 16_384;
 
-/// Default HTTP request header carrying a compact Mode 3 holdings proof.
-pub const BALANCE_PROOF_HTTP_HEADER: &str = "X-Audren-Holdings-Proof";
-
-/// Default HTTP response header returning the active 64-hex stateless Mode 3 challenge.
-pub const BALANCE_PROOF_CHALLENGE_HTTP_HEADER: &str = "X-Audren-Holdings-Challenge";
-
 // Canonical `vk_id = 0` VerifyingKey constants copied verbatim from `program/src/vk_generated.rs`
 // (`576 B` total — zero proving key needed to verify `192 B` Groth16 proofs).
 pub const VK_JOINSPLIT_DEFAULT_IC_0: [u8; 64] = [
@@ -1917,11 +1911,11 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(0xCAFE_BABE);
 
         // Deterministic Gateway challenge check
-        let chal = derive_gateway_holdings_challenge("relay.audren.xyz", &WSOL_MINT, 42).unwrap();
+        let chal = derive_gateway_holdings_challenge("gateway.audren.xyz", &WSOL_MINT, 42).unwrap();
         let mut expected_h = Sha256::new();
         expected_h.update(b"audren/v1/gateway_holdings_challenge");
         expected_h.update([0u8]);
-        expected_h.update(b"relay.audren.xyz");
+        expected_h.update(b"gateway.audren.xyz");
         expected_h.update([0u8]);
         expected_h.update(bs58::encode(&WSOL_MINT).into_string().as_bytes());
         expected_h.update(42u64.to_le_bytes());
@@ -1993,7 +1987,7 @@ mod tests {
         let params = ProveHoldingsParams::new(
             WSOL_MINT,
             25_000_000_000,
-            "relay.audren.xyz",
+            "gateway.audren.xyz",
             chal,
             2_000_000_000,
         );
@@ -2005,7 +1999,7 @@ mod tests {
         let exp = BalanceProofVerifyExpectation::new(
             WSOL_MINT,
             25_000_000_000,
-            "relay.audren.xyz",
+            "gateway.audren.xyz",
             chal,
         );
         // P0-2 regression: default `BalanceProofVerifyExpectation::new` enforces wall-clock expiry!
@@ -2025,7 +2019,7 @@ mod tests {
         let expired_params = ProveHoldingsParams::new(
             WSOL_MINT,
             25_000_000_000,
-            "relay.audren.xyz",
+            "gateway.audren.xyz",
             chal,
             1_700_000_000,
         );

@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use ark_bn254::Fr;
 use ark_ff::PrimeField;
-use audren_circuits::poseidon::fr_to_be_bytes;
+use audren_circuits::poseidon::{fr_from_be_bytes_strict, fr_to_be_bytes};
 use audren_core::{
     instruction::{
         ASSET_MODE_PRIVATE, ASSET_MODE_PUBLIC, CTX_DOMAIN_EXEC_VIA_ESCROW,
@@ -823,6 +823,22 @@ pub fn try_compute_transact_ctx_hash(
             "asset_mode must be 0 (PRIVATE) or 1 (PUBLIC)",
         ));
     }
+    if asset_mode == ASSET_MODE_PUBLIC && public_amount_out == 0 {
+        return Err(ClientError::InvalidEncoding(
+            "public_amount_out must be > 0 when asset_mode is ASSET_MODE_PUBLIC",
+        ));
+    }
+    if asset_mode == ASSET_MODE_PRIVATE && (public_amount_out > 0 || relayer_fee_amount > 0) {
+        return Err(ClientError::InvalidEncoding(
+            "public_amount_out and relayer_fee_amount must be 0 when asset_mode is ASSET_MODE_PRIVATE",
+        ));
+    }
+    let max_memos_len = (output_mask.count_ones() as usize) * MEMO_ENTRY_WIRE_LEN;
+    if !memos_bytes.len().is_multiple_of(MEMO_ENTRY_WIRE_LEN) || memos_bytes.len() > max_memos_len {
+        return Err(ClientError::InvalidEncoding(
+            "memos_bytes length must be a multiple of 106 and <= popcount(output_mask) * 106",
+        ));
+    }
     if unwrap_wsol && asset_mode != ASSET_MODE_PUBLIC {
         return Err(ClientError::InvalidEncoding(
             "unwrap_wsol requires ASSET_MODE_PUBLIC",
@@ -989,6 +1005,11 @@ pub fn try_compute_exec_ctx_hash_v2(
     if change_mask > 0b11 {
         return Err(ClientError::InvalidEncoding("change_mask must be 0..=3"));
     }
+    if fr_from_be_bytes_strict(out_stealth_owner).is_none()
+        || fr_from_be_bytes_strict(out_blinding).is_none()
+    {
+        return Err(ClientError::InvalidFieldElement);
+    }
     if options.fee_on_output && (relayer_fee_amount == 0 || options.zero_output) {
         return Err(ClientError::InvalidEncoding(
             "fee_on_output requires relayer_fee_amount > 0 and !zero_output",
@@ -1081,66 +1102,6 @@ pub fn try_compute_exec_ctx_hash_v2(
     Ok(mask_to_fr(&digest))
 }
 
-/// Fallible exact `ExecViaEscrow` (`0x06`) `ctx_hash` matching `program/src/lib.rs` bit-for-bit,
-/// with full writability-promotion parity against `build_exec_via_escrow` (covering `payer`,
-/// `escrow_pda`, `escrow_in_ata`, `escrow_out_ata`, `vault_in_ata`, `vault_out_ata`,
-/// `relayer_fee_recipient`, and `extra_writable_pubkeys`).
-#[allow(clippy::too_many_arguments)]
-pub fn try_compute_exec_ctx_hash_with_writable(
-    program_id: &Address,
-    pool_id: u32,
-    vk_id: u8,
-    out_lane_id: u8,
-    escrow_shard: u8,
-    change_mask: u8,
-    fee_on_output: bool,
-    asset_in: &[u8; 32],
-    amount_in: u64,
-    relayer_fee_amount: u64,
-    relayer_fee_recipient: Option<&Address>,
-    asset_out: &[u8; 32],
-    min_amount_out: u64,
-    router_prog: &Address,
-    router_accounts: &[AudrenAccountMeta],
-    writable_accounts: Option<&ExecCtxWritableAccounts>,
-    extra_writable_pubkeys: &[Address],
-    out_stealth_owner: &[u8; 32],
-    out_blinding: &[u8; 32],
-    dyn_memo_head: &[u8; DYN_MEMO_HEAD_LEN],
-    dyn_mask_72: &[u8; MEMO_CT_LEN],
-    router_ix_data: &[u8],
-    change_memos: &[u8],
-) -> Result<Fr, ClientError> {
-    try_compute_exec_ctx_hash_v2(
-        program_id,
-        pool_id,
-        vk_id,
-        out_lane_id,
-        escrow_shard,
-        change_mask,
-        ExecViaEscrowOptions {
-            fee_on_output,
-            ..ExecViaEscrowOptions::default()
-        },
-        asset_in,
-        amount_in,
-        relayer_fee_amount,
-        relayer_fee_recipient,
-        asset_out,
-        min_amount_out,
-        router_prog,
-        router_accounts,
-        writable_accounts,
-        extra_writable_pubkeys,
-        out_stealth_owner,
-        out_blinding,
-        dyn_memo_head,
-        dyn_mask_72,
-        router_ix_data,
-        change_memos,
-    )
-}
-
 /// Fallible exact `ExecViaEscrow` (`0x06`) `ctx_hash` matching `program/src/lib.rs` bit-for-bit.
 ///
 /// Applies Solana's transaction-wide writability promotion across `escrow_pda`,
@@ -1148,7 +1109,7 @@ pub fn try_compute_exec_ctx_hash_with_writable(
 /// before hashing `router_accounts` so on-chain `hash_router_accounts_arena` matches identically.
 /// For automatic promotion of `payer`, `escrow_in_ata`, `escrow_out_ata`, `vault_in_ata`, and
 /// `vault_out_ata` without manually listing them in `extra_writable_pubkeys`, use
-/// [`try_compute_exec_ctx_hash_with_writable`].
+/// [`try_compute_exec_ctx_hash_v2`].
 #[allow(clippy::too_many_arguments)]
 pub fn try_compute_exec_ctx_hash(
     program_id: &Address,
@@ -1174,14 +1135,17 @@ pub fn try_compute_exec_ctx_hash(
     router_ix_data: &[u8],
     change_memos: &[u8],
 ) -> Result<Fr, ClientError> {
-    try_compute_exec_ctx_hash_with_writable(
+    try_compute_exec_ctx_hash_v2(
         program_id,
         pool_id,
         vk_id,
         out_lane_id,
         escrow_shard,
         change_mask,
-        fee_on_output,
+        ExecViaEscrowOptions {
+            fee_on_output,
+            ..ExecViaEscrowOptions::default()
+        },
         asset_in,
         amount_in,
         relayer_fee_amount,
@@ -1712,6 +1676,25 @@ pub fn try_build_transact(
             "asset_mode must be 0 (PRIVATE) or 1 (PUBLIC)",
         ));
     }
+    if asset_mode == ASSET_MODE_PUBLIC && public_amount_out == 0 {
+        return Err(ClientError::InvalidEncoding(
+            "public_amount_out must be > 0 when asset_mode is ASSET_MODE_PUBLIC",
+        ));
+    }
+    if asset_mode == ASSET_MODE_PRIVATE && (public_amount_out > 0 || relayer_fee_amount > 0) {
+        return Err(ClientError::InvalidEncoding(
+            "public_amount_out and relayer_fee_amount must be 0 when asset_mode is ASSET_MODE_PRIVATE",
+        ));
+    }
+    if *nf0 == [0u8; 32] {
+        return Err(ClientError::InvalidEncoding("nf0 must not be all-zero"));
+    }
+    let expected_memos_len = (output_mask.count_ones() as usize) * MEMO_ENTRY_WIRE_LEN;
+    if memos_bytes.len() != expected_memos_len {
+        return Err(ClientError::InvalidEncoding(
+            "memos_bytes length must equal popcount(output_mask) * 106",
+        ));
+    }
     if unwrap_wsol && asset_mode != ASSET_MODE_PUBLIC {
         return Err(ClientError::InvalidEncoding(
             "unwrap_wsol requires ASSET_MODE_PUBLIC",
@@ -1978,6 +1961,17 @@ pub fn try_build_exec_via_escrow_v2(
     }
     if change_mask > 0b11 {
         return Err(ClientError::InvalidEncoding("change_mask must be 0..=3"));
+    }
+    if *nf0 == [0u8; 32] {
+        return Err(ClientError::InvalidEncoding("nf0 must not be all-zero"));
+    }
+    if amount_in == 0 {
+        return Err(ClientError::InvalidEncoding("amount_in must be > 0"));
+    }
+    if fr_from_be_bytes_strict(out_stealth_owner).is_none()
+        || fr_from_be_bytes_strict(out_blinding).is_none()
+    {
+        return Err(ClientError::InvalidFieldElement);
     }
     if options.fee_on_output && (relayer_fee_amount == 0 || options.zero_output) {
         return Err(ClientError::InvalidEncoding(
@@ -2420,24 +2414,6 @@ pub fn build_set_paused(
         .expect("valid SetPaused parameters")
 }
 
-pub fn build_update_pool_params(
-    program_id: Address,
-    authority: Address,
-    pool_id: u32,
-    note_rent_fee: u64,
-    nf_rent_fee: u64,
-) -> AudrenInstruction {
-    build_update_pool(
-        program_id,
-        authority,
-        pool_id,
-        UpdatePoolAction::UpdateParams {
-            note_rent_fee,
-            nf_rent_fee,
-        },
-    )
-}
-
 pub fn try_build_update_pool(
     program_id: Address,
     signer: Address,
@@ -2674,7 +2650,15 @@ mod tests {
         assert_eq!(init_rh_ix.data.len(), 13);
         assert_eq!(init_rh_ix.data[0], TAG_INIT_ROOT_HISTORY);
 
-        let up_ix = build_update_pool_params(pid, payer, 0, 1_500_000, 500_000);
+        let up_ix = build_update_pool(
+            pid,
+            payer,
+            0,
+            UpdatePoolAction::UpdateParams {
+                note_rent_fee: 1_500_000,
+                nf_rent_fee: 500_000,
+            },
+        );
         assert_eq!(up_ix.data.len(), 22);
 
         assert!(try_build_deposit(
@@ -2727,6 +2711,136 @@ mod tests {
         .is_err());
         assert!(try_compute_transact_ctx_hash(
             &pid, 0, 0, 0, 0, 0, true, None, None, &[0u8; 32], 0, 0, &[]
+        )
+        .is_err());
+        // ASSET_MODE_PUBLIC with public_amount_out == 0
+        assert!(try_compute_transact_ctx_hash(
+            &pid, 0, 0, 0, 0, ASSET_MODE_PUBLIC, false, Some(&payer), None, &[0u8; 32], 0, 0, &[]
+        )
+        .is_err());
+        // ASSET_MODE_PRIVATE with non-zero public_amount_out or relayer_fee_amount
+        assert!(try_compute_transact_ctx_hash(
+            &pid, 0, 0, 0, 0, ASSET_MODE_PRIVATE, false, Some(&payer), None, &[0u8; 32], 1, 0, &[]
+        )
+        .is_err());
+        assert!(try_compute_transact_ctx_hash(
+            &pid, 0, 0, 0, 0, ASSET_MODE_PRIVATE, false, None, Some(&payer), &[0u8; 32], 0, 1, &[]
+        )
+        .is_err());
+        // memos_bytes length validation
+        assert!(try_compute_transact_ctx_hash(
+            &pid, 0, 0, 0, 0b01, ASSET_MODE_PRIVATE, false, None, None, &[0u8; 32], 0, 0, &[0u8; 105]
+        )
+        .is_err());
+        assert!(try_compute_transact_ctx_hash(
+            &pid,
+            0,
+            0,
+            0,
+            0b01,
+            ASSET_MODE_PRIVATE,
+            false,
+            None,
+            None,
+            &[0u8; 32],
+            0,
+            0,
+            &[0u8; 2 * MEMO_ENTRY_WIRE_LEN],
+        )
+        .is_err());
+
+        // try_build_transact rejects zero nf0, zero public_amount_out in PUBLIC, non-zero amounts in PRIVATE, and mismatched memos_bytes
+        assert!(try_build_transact(
+            pid,
+            payer,
+            0,
+            0,
+            ROOT_RING_EPOCH,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            ASSET_MODE_PUBLIC,
+            false,
+            Some((leg_acc, leg_acc, leg_acc)),
+            (None, None, None),
+            &[0u8; GROTH16_PROOF_LEN],
+            &[0u8; 32], // all-zero nf0
+            &[0u8; 32],
+            &[0u8; 32],
+            &[0u8; 32],
+            &[0u8; 32],
+            1,
+            0,
+            payer,
+            payer,
+            &[],
+            &[],
+        )
+        .is_err());
+        assert!(try_build_transact(
+            pid,
+            payer,
+            0,
+            0,
+            ROOT_RING_EPOCH,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            ASSET_MODE_PUBLIC,
+            false,
+            Some((leg_acc, leg_acc, leg_acc)),
+            (None, None, None),
+            &[0u8; GROTH16_PROOF_LEN],
+            &[1u8; 32],
+            &[0u8; 32],
+            &[0u8; 32],
+            &[0u8; 32],
+            &[0u8; 32],
+            0, // public_amount_out == 0 in PUBLIC
+            0,
+            payer,
+            payer,
+            &[],
+            &[],
+        )
+        .is_err());
+        assert!(try_build_transact(
+            pid,
+            payer,
+            0,
+            0,
+            ROOT_RING_EPOCH,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0b11,
+            ASSET_MODE_PRIVATE,
+            false,
+            None,
+            (None, None, None),
+            &[0u8; GROTH16_PROOF_LEN],
+            &[1u8; 32],
+            &[0u8; 32],
+            &[0u8; 32],
+            &[0u8; 32],
+            &[0u8; 32],
+            0,
+            0,
+            payer,
+            payer,
+            &[0u8; MEMO_ENTRY_WIRE_LEN], // 1 memo for 2 outputs
+            &[],
         )
         .is_err());
 
@@ -2905,6 +3019,231 @@ mod tests {
             ix.accounts.last().unwrap().is_writable,
             "extra_writable_pubkeys must promote aliased readonly router account to writable"
         );
+
+        // try_compute_exec_ctx_hash_v2 rejects non-canonical BN254 Fr scalars
+        let non_canonical_fr = [0xffu8; 32];
+        assert!(matches!(
+            try_compute_exec_ctx_hash_v2(
+                &pid,
+                0,
+                0,
+                0,
+                0,
+                0,
+                ExecViaEscrowOptions::default(),
+                &[1u8; 32],
+                100,
+                0,
+                None,
+                &[2u8; 32],
+                50,
+                &rprog,
+                &router_accs_already_wr,
+                None,
+                &[],
+                &non_canonical_fr,
+                &[4u8; 32],
+                &[5u8; DYN_MEMO_HEAD_LEN],
+                &[6u8; MEMO_CT_LEN],
+                &[1, 2],
+                &[],
+            ),
+            Err(ClientError::InvalidFieldElement)
+        ));
+        assert!(matches!(
+            try_compute_exec_ctx_hash_v2(
+                &pid,
+                0,
+                0,
+                0,
+                0,
+                0,
+                ExecViaEscrowOptions::default(),
+                &[1u8; 32],
+                100,
+                0,
+                None,
+                &[2u8; 32],
+                50,
+                &rprog,
+                &router_accs_already_wr,
+                None,
+                &[],
+                &[3u8; 32],
+                &non_canonical_fr,
+                &[5u8; DYN_MEMO_HEAD_LEN],
+                &[6u8; MEMO_CT_LEN],
+                &[1, 2],
+                &[],
+            ),
+            Err(ClientError::InvalidFieldElement)
+        ));
+
+        // try_build_exec_via_escrow_v2 rejects all-zero nf0, amount_in == 0, and non-canonical Fr
+        assert!(try_build_exec_via_escrow_v2(
+            pid,
+            payer,
+            0,
+            0,
+            ROOT_RING_EPOCH,
+            3,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            ExecViaEscrowOptions::default(),
+            (leg_acc, leg_acc, leg_acc, leg_acc),
+            (leg_acc, leg_acc, leg_acc, leg_acc),
+            0,
+            None,
+            (None, None, None),
+            &[0u8; GROTH16_PROOF_LEN],
+            &[0u8; 32], // all-zero nf0
+            &[0u8; 32],
+            &[0u8; 32],
+            &[0u8; 32],
+            &[0u8; 32],
+            100,
+            50,
+            &[3u8; 32],
+            &[4u8; 32],
+            &[5u8; DYN_MEMO_HEAD_LEN],
+            &[6u8; MEMO_CT_LEN],
+            rprog,
+            &[1, 2],
+            router_accs_already_wr.clone(),
+            &[],
+            &[],
+            &[],
+        )
+        .is_err());
+        assert!(try_build_exec_via_escrow_v2(
+            pid,
+            payer,
+            0,
+            0,
+            ROOT_RING_EPOCH,
+            3,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            ExecViaEscrowOptions::default(),
+            (leg_acc, leg_acc, leg_acc, leg_acc),
+            (leg_acc, leg_acc, leg_acc, leg_acc),
+            0,
+            None,
+            (None, None, None),
+            &[0u8; GROTH16_PROOF_LEN],
+            &[1u8; 32],
+            &[0u8; 32],
+            &[0u8; 32],
+            &[0u8; 32],
+            &[0u8; 32],
+            0, // amount_in == 0
+            50,
+            &[3u8; 32],
+            &[4u8; 32],
+            &[5u8; DYN_MEMO_HEAD_LEN],
+            &[6u8; MEMO_CT_LEN],
+            rprog,
+            &[1, 2],
+            router_accs_already_wr.clone(),
+            &[],
+            &[],
+            &[],
+        )
+        .is_err());
+        assert!(matches!(
+            try_build_exec_via_escrow_v2(
+                pid,
+                payer,
+                0,
+                0,
+                ROOT_RING_EPOCH,
+                3,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                ExecViaEscrowOptions::default(),
+                (leg_acc, leg_acc, leg_acc, leg_acc),
+                (leg_acc, leg_acc, leg_acc, leg_acc),
+                0,
+                None,
+                (None, None, None),
+                &[0u8; GROTH16_PROOF_LEN],
+                &[1u8; 32],
+                &[0u8; 32],
+                &[0u8; 32],
+                &[0u8; 32],
+                &[0u8; 32],
+                100,
+                50,
+                &non_canonical_fr,
+                &[4u8; 32],
+                &[5u8; DYN_MEMO_HEAD_LEN],
+                &[6u8; MEMO_CT_LEN],
+                rprog,
+                &[1, 2],
+                router_accs_already_wr.clone(),
+                &[],
+                &[],
+                &[],
+            ),
+            Err(ClientError::InvalidFieldElement)
+        ));
+        assert!(matches!(
+            try_build_exec_via_escrow_v2(
+                pid,
+                payer,
+                0,
+                0,
+                ROOT_RING_EPOCH,
+                3,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                ExecViaEscrowOptions::default(),
+                (leg_acc, leg_acc, leg_acc, leg_acc),
+                (leg_acc, leg_acc, leg_acc, leg_acc),
+                0,
+                None,
+                (None, None, None),
+                &[0u8; GROTH16_PROOF_LEN],
+                &[1u8; 32],
+                &[0u8; 32],
+                &[0u8; 32],
+                &[0u8; 32],
+                &[0u8; 32],
+                100,
+                50,
+                &[3u8; 32],
+                &non_canonical_fr,
+                &[5u8; DYN_MEMO_HEAD_LEN],
+                &[6u8; MEMO_CT_LEN],
+                rprog,
+                &[1, 2],
+                router_accs_already_wr,
+                &[],
+                &[],
+                &[],
+            ),
+            Err(ClientError::InvalidFieldElement)
+        ));
     }
 
     #[test]

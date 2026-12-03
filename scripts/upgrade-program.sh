@@ -806,6 +806,173 @@ check_compliance() {
   verify_onchain_metadata security "$rpc_url" "$SECURITY_PATH"
   verify_onchain_metadata idl "$rpc_url" "$IDL_PATH"
 
+  echo "2b. Checking live on-chain Pool #0 state, GlobalRootHistory, PoolGuardian & WSOL/USDC VaultGuard PDAs (${cluster})..."
+  if [[ ! -f "$ROOT/packages/sdk/dist/index.js" ]]; then
+    echo "Error: Local SDK build missing at $ROOT/packages/sdk/dist/index.js — run: pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk build" >&2
+    exit 1
+  fi
+  if ! (
+    cd "$ROOT" && AUDREN_CHECK_CLUSTER="$cluster" AUDREN_CHECK_RPC_URL="$rpc_url" AUDREN_CHECK_PROGRAM_ID="$PROGRAM_ID" node --input-type=module <<'JS'
+import {
+  DEFAULT_INITIAL_LANES,
+  DEFAULT_ROOT_EPOCH_INTERVAL,
+  MAX_VAULT_GUARD_WINDOW_SLOTS,
+  PROTOCOL_VERSION,
+  SYSTEM_PROGRAM_ID,
+  WSOL_MINT,
+  decodeGlobalRootHistory,
+  decodePoolState,
+  deriveGuardianPdaSync,
+  derivePoolPdaSync,
+  deriveRootsPdaSync,
+  deriveVaultGuardPdaSync,
+  tryDecodePoolGuardian,
+  tryDecodeVaultGuard,
+} from './packages/sdk/dist/index.js';
+
+const cluster = process.env.AUDREN_CHECK_CLUSTER;
+const rpcUrl = process.env.AUDREN_CHECK_RPC_URL;
+const programId = process.env.AUDREN_CHECK_PROGRAM_ID;
+const usdcMint =
+  cluster === 'mainnet'
+    ? 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+    : '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU';
+
+const poolPda = derivePoolPdaSync(0, programId).address;
+const rootsPda = deriveRootsPdaSync(0, programId).address;
+const guardianPda = deriveGuardianPdaSync(0, programId).address;
+const wsolGuardPda = deriveVaultGuardPdaSync(0, WSOL_MINT, programId).address;
+const usdcGuardPda = deriveVaultGuardPdaSync(0, usdcMint, programId).address;
+
+const res = await fetch(rpcUrl, {
+  method: 'POST',
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'getMultipleAccounts',
+    params: [
+      [poolPda, rootsPda, guardianPda, wsolGuardPda, usdcGuardPda],
+      { encoding: 'base64', commitment: 'confirmed' },
+    ],
+  }),
+});
+if (!res.ok) {
+  throw new Error(`RPC getMultipleAccounts failed: HTTP ${res.status}`);
+}
+const payload = await res.json();
+if (payload.error) {
+  throw new Error(`RPC getMultipleAccounts error: ${JSON.stringify(payload.error)}`);
+}
+if (!Array.isArray(payload?.result?.value) || payload.result.value.length !== 5) {
+  throw new Error(
+    `RPC getMultipleAccounts returned unexpected result.value: ${JSON.stringify(payload?.result)}`,
+  );
+}
+const [poolAcc, rootsAcc, guardianAcc, wsolGuardAcc, usdcGuardAcc] = payload.result.value;
+
+const requireOwnedBytes = (acc, label, addr) => {
+  if (!acc || !acc.data?.[0]) {
+    throw new Error(`${label} (${addr}) is not initialized on ${cluster}`);
+  }
+  if (acc.owner !== programId) {
+    throw new Error(`${label} (${addr}) owner mismatch: expected ${programId}, got ${acc.owner}`);
+  }
+  return new Uint8Array(Buffer.from(acc.data[0], 'base64'));
+};
+
+const pool = decodePoolState(requireOwnedBytes(poolAcc, 'PoolState(0)', poolPda));
+if (pool.version !== PROTOCOL_VERSION || pool.poolId !== 0) {
+  throw new Error(`Unexpected PoolState(0) header: version=${pool.version}, poolId=${pool.poolId}`);
+}
+if (pool.activeLanes < DEFAULT_INITIAL_LANES || pool.rootEpochInterval !== DEFAULT_ROOT_EPOCH_INTERVAL) {
+  throw new Error(
+    `Unexpected PoolState(0) config: activeLanes=${pool.activeLanes}, rootEpochInterval=${pool.rootEpochInterval}`,
+  );
+}
+if (pool.paused > 2) {
+  throw new Error(`Unexpected PoolState(0) paused flag: ${pool.paused}`);
+}
+
+const roots = decodeGlobalRootHistory(requireOwnedBytes(rootsAcc, 'GlobalRootHistory(0)', rootsPda));
+if (roots.version !== PROTOCOL_VERSION || roots.poolId !== 0 || roots.epochInterval !== pool.rootEpochInterval) {
+  throw new Error(
+    `GlobalRootHistory(0) mismatch: version=${roots.version}, poolId=${roots.poolId}, epochInterval=${roots.epochInterval}`,
+  );
+}
+
+const requireGuards = cluster === 'mainnet';
+const checkGuardian = () => {
+  if (!guardianAcc || !guardianAcc.data?.[0]) {
+    if (requireGuards) {
+      throw new Error(`PoolGuardian(0) (${guardianPda}) is not initialized on mainnet`);
+    }
+    console.warn(`  [WARN] PoolGuardian(0) (${guardianPda}) not initialized on ${cluster} (run live-cluster-e2e.mjs --init-guards).`);
+    return null;
+  }
+  const raw = requireOwnedBytes(guardianAcc, 'PoolGuardian(0)', guardianPda);
+  const g = tryDecodePoolGuardian(raw);
+  if (!g || g.poolId !== 0) {
+    throw new Error(`PoolGuardian(0) (${guardianPda}) failed magic/layout validation`);
+  }
+  if (requireGuards && g.guardian === SYSTEM_PROGRAM_ID) {
+    throw new Error(`PoolGuardian(0) (${guardianPda}) guardian is disabled (all-zero) on mainnet`);
+  }
+  if (g.authorityEpoch !== pool.authorityEpoch) {
+    throw new Error(
+      `PoolGuardian(0) authorityEpoch (${g.authorityEpoch}) != PoolState.authorityEpoch (${pool.authorityEpoch})`,
+    );
+  }
+  return g;
+};
+
+const checkVaultGuard = (acc, label, addr, expectedMint) => {
+  if (!acc || !acc.data?.[0]) {
+    if (requireGuards) {
+      throw new Error(`${label} (${addr}) is not initialized on mainnet`);
+    }
+    console.warn(`  [WARN] ${label} (${addr}) not initialized on ${cluster} (run live-cluster-e2e.mjs --init-guards).`);
+    return null;
+  }
+  const raw = requireOwnedBytes(acc, label, addr);
+  const vg = tryDecodeVaultGuard(raw);
+  if (!vg || vg.poolId !== 0 || vg.mint !== expectedMint) {
+    throw new Error(`${label} (${addr}) failed magic/layout/mint validation`);
+  }
+  if (requireGuards && !vg.enabled) {
+    throw new Error(`${label} (${addr}) is disabled on mainnet`);
+  }
+  if (
+    vg.enabled &&
+    (vg.maxOutflow <= 0n ||
+      vg.windowSlots <= 0n ||
+      vg.windowSlots > MAX_VAULT_GUARD_WINDOW_SLOTS ||
+      (vg.maxSingleTx > 0n && vg.maxSingleTx > vg.maxOutflow))
+  ) {
+    throw new Error(
+      `${label} (${addr}) has invalid caps: maxOutflow=${vg.maxOutflow}, windowSlots=${vg.windowSlots} (max=${MAX_VAULT_GUARD_WINDOW_SLOTS}), maxSingleTx=${vg.maxSingleTx}`,
+    );
+  }
+  return vg;
+};
+
+const guardian = checkGuardian();
+const wsolGuard = checkVaultGuard(wsolGuardAcc, 'VaultGuard(WSOL)', wsolGuardPda, WSOL_MINT);
+const usdcGuard = checkVaultGuard(usdcGuardAcc, 'VaultGuard(USDC)', usdcGuardPda, usdcMint);
+
+console.log(
+  `Verified on-chain Pool #0 (${cluster}): PoolState(lanes=${pool.activeLanes}, paused=${pool.paused}, epoch=${pool.authorityEpoch}), ` +
+    `GlobalRootHistory(slots=${roots.slotCount}, epochs=${roots.epochCount}), ` +
+    `PoolGuardian(${guardian ? guardian.guardian : 'uninitialized'}), ` +
+    `VaultGuard[WSOL=${wsolGuard ? `${wsolGuard.enabled ? 'on' : 'off'}:${wsolGuard.maxOutflow}/${wsolGuard.windowSlots} slots` : 'uninitialized'}, ` +
+    `USDC=${usdcGuard ? `${usdcGuard.enabled ? 'on' : 'off'}:${usdcGuard.maxOutflow}/${usdcGuard.windowSlots} slots` : 'uninitialized'}].`,
+);
+JS
+  ); then
+    echo "Error: Live on-chain Pool #0 PDA compliance check failed on ${cluster}." >&2
+    exit 1
+  fi
+
   if [[ "$cluster" == "mainnet" ]]; then
     local version tag
     version="$(read_program_version)"
@@ -1279,8 +1446,8 @@ JS
       publish_github_release "$COMMIT_SHA"
       echo ""
       echo "Next (Commit 2): update apps/web/lib/protocol.ts, docs/DEPLOYMENTS.md, AGENTS.md, and apps/web/public/llms*.txt with the v${EXPECTED_VERSION} commit & ELF SHA-256,"
-      echo "publish @audren-xyz/sdk@${EXPECTED_VERSION} if changed, bump apps/{web,relay}, audren-xyz/gateway, and audren-xyz/examples under pnpm 10,"
-      echo "run 'python3 idl/verify-idl.py', deploy apps/web + apps/relay + gateway, run './scripts/upgrade-program.sh check mainnet', and verify 100% green GitHub Actions CI/CD across all 3 repos."
+      echo "publish @audren-xyz/sdk@${EXPECTED_VERSION} if changed, bump apps/web, audren-xyz/gateway, and audren-xyz/examples under pnpm 10,"
+      echo "run 'python3 idl/verify-idl.py', deploy apps/web + gateway, run './scripts/upgrade-program.sh check mainnet', and verify 100% green GitHub Actions CI/CD across all 3 repos."
     elif [[ "$CLUSTER" == "mainnet" ]]; then
       echo "WARNING: ALLOW_UNVERIFIED_DEPLOY=1 skipped Verified Build attestation and GitHub Release. Run './scripts/upgrade-program.sh verify mainnet --commit <sha>' and './scripts/upgrade-program.sh release --commit <sha>' to restore compliance." >&2
     else

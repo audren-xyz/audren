@@ -13,11 +13,13 @@ import {
   toBase64,
 } from './codec'
 import {
+  AUDREN_PROGRAM_ID_STR,
   CLASSIC_SPL_ATA_LEN,
   MEMO_NOTES_PER_PAGE,
   MEMO_PAGE_LEN,
   NF_PAGE_LEN,
   NF_PER_PAGE,
+  PAUSE_OPEN,
   SUBROOTS_PER_PAGE,
   SUBROOT_PAGE_LEN,
   SUBTREE_LEAVES,
@@ -512,7 +514,7 @@ export interface LiveRentSchedule {
   /** Minimum rent-exempt reserve for 16-byte `LaneRentVault` sentinel PDA (`SENTINEL_LEN = 16`). */
   laneRentVaultReserveLamports?: bigint
   nfPageRentPerNfLamports: bigint
-  pageRentPerNoteLamports: bigint
+  noteRentPerLeafLamports: bigint
   ataRentLamports: bigint
   baseTxFeeLamports: bigint
   /** Full rent-exemption lamports for each Audren on-chain page type (populated by live RPC fetch). */
@@ -576,13 +578,25 @@ export async function fetchLiveRentSchedule(rpcUrl: string): Promise<LiveRentSch
     divCeil(srRentBig, BigInt(SUBTREE_LEAVES * SUBROOTS_PER_PAGE)) +
     divCeil(memoRentBig, BigInt(MEMO_NOTES_PER_PAGE))
   const livePerNf = divCeil(nfRentBig, BigInt(NF_PER_PAGE))
-  const decodedPool = poolAcc ? decodePoolState(poolAcc.bytes) : null
-  const pageRentPerNoteLamports = decodedPool
-    ? decodedPool.noteRentFee > 0n
-      ? deterministicNoteRentFee(decodedPool.noteRentFee, subRentBig, srRentBig, memoRentBig)
-      : 0n
-    : livePerNote
-  const poolNfFee = decodedPool ? decodedPool.nfRentFee : livePerNf
+  let decodedPool: ReturnType<typeof decodePoolState> | null = null
+  if (poolAcc && poolAcc.owner === AUDREN_PROGRAM_ID_STR && poolAcc.bytes.length > 0) {
+    try {
+      decodedPool = decodePoolState(poolAcc.bytes)
+    } catch {
+      decodedPool = null
+    }
+  }
+  // On-chain `ix_transact` skips note/nullifier rent-fee transfers whenever `paused != PAUSE_OPEN`
+  // so `PAUSE_SOFT` emergency full exits remain unencumbered.
+  const poolPaused = decodedPool !== null && decodedPool.paused !== PAUSE_OPEN
+  const noteRentPerLeafLamports = poolPaused
+    ? 0n
+    : decodedPool
+      ? decodedPool.noteRentFee > 0n
+        ? deterministicNoteRentFee(decodedPool.noteRentFee, subRentBig, srRentBig, memoRentBig)
+        : 0n
+      : livePerNote
+  const poolNfFee = poolPaused ? 0n : decodedPool ? decodedPool.nfRentFee : livePerNf
   const nfPageRentPerNfLamports = poolNfFee < livePerNf ? poolNfFee : livePerNf
   const baseTxFeeLamports = 5_000n
 
@@ -590,7 +604,7 @@ export async function fetchLiveRentSchedule(rpcUrl: string): Promise<LiveRentSch
     nullifierRentLamports: nullifierLamports,
     laneRentVaultReserveLamports: sentinelLamports,
     nfPageRentPerNfLamports,
-    pageRentPerNoteLamports,
+    noteRentPerLeafLamports,
     ataRentLamports: ataLamports,
     baseTxFeeLamports,
     subtreePageRentLamports: subRentBig,
@@ -599,7 +613,7 @@ export async function fetchLiveRentSchedule(rpcUrl: string): Promise<LiveRentSch
     nfPageRentLamports: nfRentBig,
     swapBaselineLamports:
       2n * (nullifierLamports + nfPageRentPerNfLamports) +
-      2n * pageRentPerNoteLamports +
+      2n * noteRentPerLeafLamports +
       20_000n,
     fetchedAt: now,
   }

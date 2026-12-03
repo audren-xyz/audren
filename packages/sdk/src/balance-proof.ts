@@ -797,10 +797,6 @@ export interface JoinSplitWitness {
   outputs: [JoinSplitOutputWitness, JoinSplitOutputWitness, JoinSplitOutputWitness];
 }
 
-export type BalanceProofWitnessInputSlot = JoinSplitInputWitness;
-export type BalanceProofWitnessOutputSlot = JoinSplitOutputWitness;
-export type BalanceProofJoinSplitWitness = JoinSplitWitness;
-
 export interface PreparedThresholdSubWitness {
   subIndex: number;
   subThreshold: bigint;
@@ -1069,7 +1065,7 @@ export function buildThresholdBalanceWitnesses(
     });
     const ctxHashFr = parseFrStrictFormat(ctxHashBytes, 'ctxHash');
 
-    const makeReal = (n: OwnedNote, path: MerklePath4Ary): BalanceProofWitnessInputSlot => ({
+    const makeReal = (n: OwnedNote, path: MerklePath4Ary): JoinSplitInputWitness => ({
       spendSk: params.keys.spendSk,
       tweak: parseFrStrictFormat(n.tweak, 'note.tweak'),
       assetId,
@@ -1081,7 +1077,7 @@ export function buildThresholdBalanceWitnesses(
 
     const in0 = makeReal(sub.notes[0]!, sub.merklePaths[0]!);
     const isSingle = sub.notes.length === 1;
-    const in1: BalanceProofWitnessInputSlot = isSingle
+    const in1: JoinSplitInputWitness = isSingle
       ? {
           spendSk: params.keys.spendSk,
           tweak: 0n,
@@ -1093,7 +1089,7 @@ export function buildThresholdBalanceWitnesses(
         }
       : makeReal(sub.notes[1]!, sub.merklePaths[1]!);
 
-    const witness: BalanceProofJoinSplitWitness = {
+    const witness: JoinSplitWitness = {
       superRoot: superRootFr,
       txAssetId: assetId,
       publicAssetId: assetId,
@@ -1164,7 +1160,7 @@ export interface PrepareHoldingsProofParams {
   mint: Uint8Array | string;
   /** Minimum holdings threshold in atomic base units (defaults to `1n` = hidden asset ownership). */
   minThreshold?: bigint | number | string;
-  /** Exact verifier domain bound into `ctx_hash` (e.g. `"relay.myapp.com"`). */
+  /** Exact verifier domain bound into `ctx_hash` (e.g. `"gateway.myapp.com"`). */
   verifierDomain: string;
   /** Verifier challenge nonce (32 bytes or 64-char hex, optional `0x` prefix). */
   challenge: Uint8Array | string;

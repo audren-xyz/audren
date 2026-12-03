@@ -1886,30 +1886,6 @@ export class CompactWalletStore {
         frozenIntraPositions,
       };
     });
-    // Backwards-compatible migration: honor any legacy `seenNfPrefixes` / `seen_nf_prefixes`
-    // against owned notes, then discard stranger prefixes permanently so RAM & disk stay bounded.
-    const rawSeenNfPrefixes =
-      raw.seenNfPrefixes !== undefined ? raw.seenNfPrefixes : raw.seen_nf_prefixes;
-    if (Array.isArray(rawSeenNfPrefixes) && rawSeenNfPrefixes.length > 0) {
-      const legacySet = new Set<string>();
-      for (const p of rawSeenNfPrefixes) {
-        if (typeof p === 'string' && p.length === NF_PREFIX_LEN * 2 && HEX_RE.test(p)) {
-          legacySet.add(p.toLowerCase());
-        } else if (Array.isArray(p) && p.length === NF_PREFIX_LEN) {
-          try {
-            legacySet.add(bytesToHex(hexOrBytesExact(p, NF_PREFIX_LEN, 'seenNfPrefixes')));
-          } catch {
-            // ignore malformed legacy entry
-          }
-        }
-      }
-      for (const note of store.notes) {
-        if (!note.spent) {
-          const prefHex = bytesToHex(note.nullifier.subarray(0, NF_PREFIX_LEN));
-          if (legacySet.has(prefHex)) note.spent = true;
-        }
-      }
-    }
     return store;
   }
 }

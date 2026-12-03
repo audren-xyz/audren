@@ -4,14 +4,11 @@
   --ink-muted: #4f5148;
   --ink-subtle: #696b61;
   --green: #184433;
-  --green-soft: #e8efe8;
   --green-wash: #e8efe8;
   --sand-wash: #f0ebe0;
   --surface: #faf8f3;
   --surface-alt: #ebe7dc;
   --divider: rgba(22, 22, 20, 0.11);
-  --line: rgba(22, 22, 20, 0.11);
-  --line-dark: #161614;
   --accent: #b8332a;
   --amber: #6e4928;
   --radius-card: 6px;
@@ -45,11 +42,6 @@
 
 .page :global(.ink-callout) h3 {
   color: #f4f1ea;
-}
-
-.page strong,
-.page b {
-  font-weight: 500;
 }
 
 .page code {
@@ -139,7 +131,6 @@
 }
 
 .heroMetaValue,
-.heroMetaCell > strong,
 .heroMetaCell > span:nth-child(2) {
   display: block;
   font-size: var(--text-card-action);
@@ -500,7 +491,6 @@
 }
 
 .stageTitle,
-.stageHead > strong,
 .stageHead > h3,
 .stageHead > h4,
 .stageHead > span:first-child {
@@ -531,8 +521,7 @@
   max-width: 820px;
 }
 
-.noteLead,
-.editorialNote strong {
+.noteLead {
   color: var(--ink);
   font-weight: 500;
 }
@@ -1513,7 +1502,7 @@
   color: var(--ink-subtle);
 }
 
-.observerLegend i {
+.observerLegend span {
   display: inline-block;
   width: 18px;
   height: 9px;
@@ -1521,11 +1510,11 @@
   background: var(--carbon, #161614);
 }
 
-.observerLegend i + i {
+.observerLegend span + span {
   margin-left: 10px;
 }
 
-.observerLegend i[data-kind='hatch'] {
+.observerLegend span[data-kind='hatch'] {
   background: repeating-linear-gradient(-45deg, var(--carbon, #161614) 0 3px, transparent 3px 6px);
 }
 

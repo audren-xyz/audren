@@ -5,13 +5,13 @@ use std::collections::HashSet;
 
 use audren_core::{
     ASSOCIATED_TOKEN_PROGRAM_ID, CLASSIC_TOKEN_PROGRAM_ID, ELGAMAL_REGISTRY_PROGRAM_ID,
-    NUM_ESCROW_SHARDS, NUM_LANES, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID,
+    NUM_ESCROW_SHARDS, NUM_LANES, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, WSOL_MINT,
 };
 use rand::{rngs::OsRng, Rng};
 use solana_address::Address;
 
 use crate::{
-    instructions::AudrenAccountMeta,
+    instructions::{AudrenAccountMeta, ExecViaEscrowOptions},
     pda::{
         derive_ata, derive_escrow_pda, derive_guardian_pda, derive_pool_pda, derive_roots_pda,
         derive_vault_auth_pda, derive_vault_guard_pda,
@@ -24,14 +24,8 @@ use crate::{
 /// `audren-gateway/v1`).
 pub const DEFAULT_GATEWAY_URL: &str = "https://gateway.audren.xyz";
 
-/// Backwards-compatible alias for [`DEFAULT_GATEWAY_URL`].
-pub const DEFAULT_RELAY_URL: &str = DEFAULT_GATEWAY_URL;
-
 /// Default isolated Devnet Audren Gateway endpoint.
 pub const DEFAULT_DEVNET_GATEWAY_URL: &str = "https://devnet-gateway.audren.xyz";
-
-/// Backwards-compatible alias for [`DEFAULT_DEVNET_GATEWAY_URL`].
-pub const DEFAULT_DEVNET_RELAY_URL: &str = DEFAULT_DEVNET_GATEWAY_URL;
 
 /// DEX venues excluded from Jupiter CPI routes executed via PDA `invoke_signed` in `ExecViaEscrow`
 /// (venues requiring non-PDA Ed25519 signers, incompatible account counts, or non-CPI-safe hooks).
@@ -90,81 +84,6 @@ pub fn prepare_escrow_accounts_for_audren(
         .collect()
 }
 
-/// Prepared `ExecViaEscrow` router account bundle with resolved escrow indices and normalized
-/// signer/writability flags.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PreparedEscrowAccounts {
-    pub escrow_pda: Address,
-    pub escrow_in_ata: Address,
-    pub escrow_out_ata: Address,
-    pub escrow_idx: usize,
-    pub escrow_in_idx: usize,
-    pub escrow_out_idx: usize,
-    pub accounts: Vec<AudrenAccountMeta>,
-}
-
-/// Derive the sharded `escrow` PDA and its input/output ATAs, verify all three appear in
-/// `action_accounts`, strip the external signer bit on `escrow`, and apply Solana's
-/// transaction-wide writability promotion across `escrow`, escrow ATAs, and `extra_writable`.
-#[allow(clippy::too_many_arguments)]
-pub fn prepare_escrow_accounts(
-    program_id: &Address,
-    pool_id: u32,
-    shard_id: u8,
-    input_mint: &Address,
-    output_mint: &Address,
-    input_token_program: &Address,
-    output_token_program: &Address,
-    action_accounts: &[AudrenAccountMeta],
-    extra_writable: &[Address],
-) -> Result<PreparedEscrowAccounts, ClientError> {
-    if (shard_id as usize) >= audren_core::NUM_ESCROW_SHARDS {
-        return Err(ClientError::InvalidEncoding("shard_id out of range"));
-    }
-    let (escrow_pda, _) = derive_escrow_pda(program_id, pool_id, shard_id);
-    let escrow_in_ata = derive_ata(&escrow_pda, input_token_program, input_mint);
-    let escrow_out_ata = derive_ata(&escrow_pda, output_token_program, output_mint);
-
-    let escrow_b = escrow_pda.to_bytes();
-    let in_b = escrow_in_ata.to_bytes();
-    let out_b = escrow_out_ata.to_bytes();
-
-    let escrow_idx = action_accounts
-        .iter()
-        .position(|m| m.pubkey == escrow_b)
-        .ok_or(ClientError::InvalidEncoding("escrow PDA missing from router accounts"))?;
-    let escrow_in_idx = action_accounts
-        .iter()
-        .position(|m| m.pubkey == in_b)
-        .ok_or(ClientError::InvalidEncoding("escrow input ATA missing from router accounts"))?;
-    let escrow_out_idx = action_accounts
-        .iter()
-        .position(|m| m.pubkey == out_b)
-        .ok_or(ClientError::InvalidEncoding("escrow output ATA missing from router accounts"))?;
-
-    let (vault_auth, _) = derive_vault_auth_pda(program_id, pool_id);
-    let vault_in_ata = derive_ata(&vault_auth, input_token_program, input_mint);
-    let vault_out_ata = derive_ata(&vault_auth, output_token_program, output_mint);
-
-    let mut all_extra = Vec::with_capacity(4 + extra_writable.len());
-    all_extra.push(escrow_in_ata);
-    all_extra.push(escrow_out_ata);
-    all_extra.push(vault_in_ata);
-    all_extra.push(vault_out_ata);
-    all_extra.extend_from_slice(extra_writable);
-
-    let accounts = prepare_escrow_accounts_for_audren(action_accounts, &escrow_pda, &all_extra);
-    Ok(PreparedEscrowAccounts {
-        escrow_pda,
-        escrow_in_ata,
-        escrow_out_ata,
-        escrow_idx,
-        escrow_in_idx,
-        escrow_out_idx,
-        accounts,
-    })
-}
-
 /// Protocol-neutral prepared DeFi action bundle for arbitrary `ExecViaEscrow` (`Tag 6`) CPIs
 /// (AMMs, CLOBs, lending markets, yield vaults, LST staking, loan repayments, native-SOL protocols).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -172,9 +91,12 @@ pub struct PreparedExecAction {
     pub escrow_pda: Address,
     pub vault_auth: Address,
     pub vault_in_ata: Address,
+    /// Canonical output vault ATA (always derived; defaults to `input_mint` when `options.zero_output` and `output_mint` is `None`).
     pub vault_out_ata: Address,
-    pub escrow_in_ata: Address,
-    pub escrow_out_ata: Address,
+    /// Canonical input escrow ATA (`None` when `options.native_sol_in`).
+    pub escrow_in_ata: Option<Address>,
+    /// Canonical output escrow ATA (`None` when `options.native_sol_out`, or `options.zero_output && options.native_sol_in && out_mint == input_mint`).
+    pub escrow_out_ata: Option<Address>,
     pub router_accounts: Vec<AudrenAccountMeta>,
 }
 
@@ -190,9 +112,10 @@ pub fn prepare_exec_via_escrow_action(
     shard_id: u8,
     target_program: &Address,
     input_mint: &Address,
-    output_mint: &Address,
+    output_mint: Option<&Address>,
     input_token_program: &Address,
-    output_token_program: &Address,
+    output_token_program: Option<&Address>,
+    options: ExecViaEscrowOptions,
     action_accounts: &[AudrenAccountMeta],
     payer: Option<&Address>,
     relayer_fee_recipient: Option<&Address>,
@@ -200,6 +123,36 @@ pub fn prepare_exec_via_escrow_action(
 ) -> Result<PreparedExecAction, ClientError> {
     if (shard_id as usize) >= NUM_ESCROW_SHARDS {
         return Err(ClientError::InvalidEncoding("shard_id out of range"));
+    }
+    if options.zero_output && options.native_sol_out {
+        return Err(ClientError::InvalidEncoding(
+            "zero_output and native_sol_out cannot both be enabled",
+        ));
+    }
+    if options.native_sol_in
+        && (input_mint.to_bytes() != WSOL_MINT
+            || input_token_program.to_bytes() != CLASSIC_TOKEN_PROGRAM_ID)
+    {
+        return Err(ClientError::InvalidEncoding(
+            "native_sol_in requires WSOL_MINT and CLASSIC_TOKEN_PROGRAM_ID",
+        ));
+    }
+    let out_mint = match output_mint {
+        Some(m) => m,
+        None if options.zero_output => input_mint,
+        None => {
+            return Err(ClientError::InvalidEncoding(
+                "output_mint required unless zero_output",
+            ));
+        }
+    };
+    let out_tok = output_token_program.unwrap_or(input_token_program);
+    if options.native_sol_out
+        && (out_mint.to_bytes() != WSOL_MINT || out_tok.to_bytes() != CLASSIC_TOKEN_PROGRAM_ID)
+    {
+        return Err(ClientError::InvalidEncoding(
+            "native_sol_out requires WSOL_MINT and CLASSIC_TOKEN_PROGRAM_ID",
+        ));
     }
     let tp = target_program.to_bytes();
     if tp == program_id.to_bytes()
@@ -224,14 +177,24 @@ pub fn prepare_exec_via_escrow_action(
     let (guardian_pda, _) = derive_guardian_pda(program_id, pool_id);
     let (vault_auth, _) = derive_vault_auth_pda(program_id, pool_id);
     let (vault_guard_in, _) = derive_vault_guard_pda(program_id, pool_id, input_mint);
-    let (vault_guard_out, _) = derive_vault_guard_pda(program_id, pool_id, output_mint);
+    let (vault_guard_out, _) = derive_vault_guard_pda(program_id, pool_id, out_mint);
     let (escrow_pda, _) = derive_escrow_pda(program_id, pool_id, shard_id);
     let vault_in_ata = derive_ata(&vault_auth, input_token_program, input_mint);
-    let vault_out_ata = derive_ata(&vault_auth, output_token_program, output_mint);
-    let escrow_in_ata = derive_ata(&escrow_pda, input_token_program, input_mint);
-    let escrow_out_ata = derive_ata(&escrow_pda, output_token_program, output_mint);
+    let vault_out_ata = derive_ata(&vault_auth, out_tok, out_mint);
+    let escrow_in_ata = if options.native_sol_in {
+        None
+    } else {
+        Some(derive_ata(&escrow_pda, input_token_program, input_mint))
+    };
+    let skip_escrow_out_ata = options.native_sol_out
+        || (options.zero_output && options.native_sol_in && out_mint == input_mint);
+    let escrow_out_ata = if skip_escrow_out_ata {
+        None
+    } else {
+        Some(derive_ata(&escrow_pda, out_tok, out_mint))
+    };
 
-    let forbidden: [[u8; 32]; 10] = [
+    let forbidden = [
         program_id.to_bytes(),
         ELGAMAL_REGISTRY_PROGRAM_ID,
         pool_pda.to_bytes(),
@@ -255,8 +218,12 @@ pub fn prepare_exec_via_escrow_action(
     if let Some(p) = payer {
         promoted.push(*p);
     }
-    promoted.push(escrow_in_ata);
-    promoted.push(escrow_out_ata);
+    if let Some(e_in) = escrow_in_ata {
+        promoted.push(e_in);
+    }
+    if let Some(e_out) = escrow_out_ata {
+        promoted.push(e_out);
+    }
     promoted.push(vault_in_ata);
     promoted.push(vault_out_ata);
     if let Some(f) = relayer_fee_recipient {
@@ -591,9 +558,7 @@ mod tests {
     #[test]
     fn default_gateway_urls_match_canonical_endpoints() {
         assert_eq!(DEFAULT_GATEWAY_URL, "https://gateway.audren.xyz");
-        assert_eq!(DEFAULT_RELAY_URL, "https://gateway.audren.xyz");
         assert_eq!(DEFAULT_DEVNET_GATEWAY_URL, "https://devnet-gateway.audren.xyz");
-        assert_eq!(DEFAULT_DEVNET_RELAY_URL, "https://devnet-gateway.audren.xyz");
     }
 
     #[test]
@@ -645,9 +610,10 @@ mod tests {
             3,
             &router,
             &mint_in,
-            &mint_out,
+            Some(&mint_out),
             &classic,
-            &classic,
+            Some(&classic),
+            ExecViaEscrowOptions::default(),
             &[
                 AudrenAccountMeta::readonly(escrow, true),
                 AudrenAccountMeta::readonly(external, false),
@@ -659,6 +625,196 @@ mod tests {
         .unwrap();
         assert!(prepared.router_accounts[0].is_writable && !prepared.router_accounts[0].is_signer);
         assert!(prepared.router_accounts[1].is_writable);
+        assert!(prepared.escrow_in_ata.is_some());
+        assert!(prepared.escrow_out_ata.is_some());
+        assert_eq!(
+            prepared.vault_out_ata,
+            derive_ata(&prepared.vault_auth, &classic, &mint_out)
+        );
+
+        // native_sol_in skips escrow_in_ata; native_sol_out skips escrow_out_ata;
+        // zero_output always derives vault_out_ata & vault_guard_out and only skips escrow_out_ata
+        // when combined with native_sol_in && out_mint == input_mint (matching program/src/lib.rs).
+        let wsol = Address::new_from_array(WSOL_MINT);
+        let native_in = prepare_exec_via_escrow_action(
+            &prog,
+            0,
+            3,
+            &router,
+            &wsol,
+            Some(&mint_out),
+            &classic,
+            Some(&classic),
+            ExecViaEscrowOptions {
+                native_sol_in: true,
+                ..ExecViaEscrowOptions::default()
+            },
+            &[AudrenAccountMeta::readonly(escrow, true)],
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(native_in.escrow_in_ata.is_none());
+        assert!(native_in.escrow_out_ata.is_some());
+        assert_eq!(
+            native_in.vault_out_ata,
+            derive_ata(&native_in.vault_auth, &classic, &mint_out)
+        );
+
+        let native_out = prepare_exec_via_escrow_action(
+            &prog,
+            0,
+            3,
+            &router,
+            &mint_in,
+            Some(&wsol),
+            &classic,
+            Some(&classic),
+            ExecViaEscrowOptions {
+                native_sol_out: true,
+                ..ExecViaEscrowOptions::default()
+            },
+            &[AudrenAccountMeta::readonly(escrow, true)],
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(native_out.escrow_in_ata.is_some());
+        assert!(native_out.escrow_out_ata.is_none());
+        assert_eq!(
+            native_out.vault_out_ata,
+            derive_ata(&native_out.vault_auth, &classic, &wsol)
+        );
+
+        // zero_output with SPL input (output_mint omitted -> defaults to input_mint)
+        let zero_out = prepare_exec_via_escrow_action(
+            &prog,
+            0,
+            3,
+            &router,
+            &mint_in,
+            None,
+            &classic,
+            None,
+            ExecViaEscrowOptions {
+                zero_output: true,
+                ..ExecViaEscrowOptions::default()
+            },
+            &[AudrenAccountMeta::readonly(escrow, true)],
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(zero_out.escrow_in_ata.is_some());
+        assert_eq!(zero_out.escrow_out_ata, zero_out.escrow_in_ata);
+        assert_eq!(zero_out.vault_out_ata, zero_out.vault_in_ata);
+
+        // zero_output + native_sol_in with same mint skips escrow_out_ata
+        let zero_out_native_same = prepare_exec_via_escrow_action(
+            &prog,
+            0,
+            3,
+            &router,
+            &wsol,
+            None,
+            &classic,
+            None,
+            ExecViaEscrowOptions {
+                zero_output: true,
+                native_sol_in: true,
+                ..ExecViaEscrowOptions::default()
+            },
+            &[AudrenAccountMeta::readonly(escrow, true)],
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(zero_out_native_same.escrow_in_ata.is_none());
+        assert!(zero_out_native_same.escrow_out_ata.is_none());
+        assert_eq!(
+            zero_out_native_same.vault_out_ata,
+            zero_out_native_same.vault_in_ata
+        );
+
+        // zero_output with distinct output_mint still forbids vault_out_ata & vault_guard_out and promotes escrow_out_ata
+        let expected_esc_out = derive_ata(&escrow, &classic, &mint_out);
+        let expected_vault_out = derive_ata(&prepared.vault_auth, &classic, &mint_out);
+        let (expected_vg_out, _) = derive_vault_guard_pda(&prog, 0, &mint_out);
+        let zero_out_diff = prepare_exec_via_escrow_action(
+            &prog,
+            0,
+            3,
+            &router,
+            &wsol,
+            Some(&mint_out),
+            &classic,
+            Some(&classic),
+            ExecViaEscrowOptions {
+                zero_output: true,
+                native_sol_in: true,
+                ..ExecViaEscrowOptions::default()
+            },
+            &[
+                AudrenAccountMeta::readonly(escrow, true),
+                AudrenAccountMeta::readonly(expected_esc_out, false),
+            ],
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(zero_out_diff.escrow_in_ata.is_none());
+        assert_eq!(zero_out_diff.escrow_out_ata, Some(expected_esc_out));
+        assert_eq!(zero_out_diff.vault_out_ata, expected_vault_out);
+        assert!(zero_out_diff.router_accounts[1].is_writable);
+        for forbidden_out in [expected_vault_out, expected_vg_out] {
+            assert!(prepare_exec_via_escrow_action(
+                &prog,
+                0,
+                3,
+                &router,
+                &wsol,
+                Some(&mint_out),
+                &classic,
+                Some(&classic),
+                ExecViaEscrowOptions {
+                    zero_output: true,
+                    native_sol_in: true,
+                    ..ExecViaEscrowOptions::default()
+                },
+                &[AudrenAccountMeta::readonly(forbidden_out, false)],
+                None,
+                None,
+                &[],
+            )
+            .is_err());
+        }
+
+        // zero_output + native_sol_out must fail closed
+        assert!(prepare_exec_via_escrow_action(
+            &prog,
+            0,
+            3,
+            &router,
+            &wsol,
+            Some(&wsol),
+            &classic,
+            Some(&classic),
+            ExecViaEscrowOptions {
+                zero_output: true,
+                native_sol_out: true,
+                ..ExecViaEscrowOptions::default()
+            },
+            &[AudrenAccountMeta::readonly(escrow, true)],
+            None,
+            None,
+            &[],
+        )
+        .is_err());
 
         // Forbidden Audren pool PDA inside action accounts must fail closed!
         let err = prepare_exec_via_escrow_action(
@@ -667,9 +823,10 @@ mod tests {
             3,
             &router,
             &mint_in,
-            &mint_out,
+            Some(&mint_out),
             &classic,
-            &classic,
+            Some(&classic),
+            ExecViaEscrowOptions::default(),
             &[AudrenAccountMeta::readonly(pool_pda, false)],
             None,
             None,

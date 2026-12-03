@@ -168,13 +168,13 @@ const portfolioVerified = await verifyPortfolioHoldings(
 console.log('Verified portfolio assets:', portfolioVerified.claims.length);
 
 // 4. 1-call VIP Gateway auto-discovery (reads policy.holdingsGate from /v1/info & proves):
-const vipGateway = new AudrenGatewayClient('https://relay.myapp.example');
+const vipGateway = new AudrenGatewayClient('https://gateway.myapp.example');
 const { header: vipHeader } = await proveHoldingsForGateway(prover, vipGateway, {
   keys,
   store,
   rpcUrl: process.env.SOLANA_RPC_URL!,
 });
-const authedGateway = new AudrenGatewayClient('https://relay.myapp.example', {
+const authedGateway = new AudrenGatewayClient('https://gateway.myapp.example', {
   holdingsProof: vipHeader,
 });`,
   },
@@ -186,7 +186,7 @@ const authedGateway = new AudrenGatewayClient('https://relay.myapp.example', {
     keys::AudrenKeys,
     pda::{derive_pool_pda, derive_roots_pda},
     prover::AudrenProver,
-    router::DEFAULT_RELAY_URL,
+    router::DEFAULT_GATEWAY_URL,
     scanner::{sync_compact_store_with_batch_status, SyncOptions},
     store::CompactWalletStore,
 };
@@ -228,7 +228,7 @@ if let Some(note) = store.unspent_notes(None).first() {
 
 // 5. Native BN254 Groth16 prover
 let prover = AudrenProver::from_canonical_pk();
-println!("Pool: {pool_pda} · Relay: {DEFAULT_RELAY_URL}");`,
+println!("Pool: {pool_pda} · Gateway: {DEFAULT_GATEWAY_URL}");`,
   },
   swift: {
     tab: 'Swift (iOS / macOS)',
@@ -403,7 +403,7 @@ export function DevelopersExperience() {
           <div className={styles.diagramStage}>
             <div className={styles.stageHead}>
               <div className={styles.stageTitle}>End-to-end client integration pipeline</div>
-              <span>Ordinary Solana RPC · Local Groth16 proving · Optional relay</span>
+              <span>Ordinary Solana RPC · Local Groth16 proving · Optional Gateway</span>
             </div>
             <IntegrationPipeline steps={PIPELINE_STEPS} />
           </div>

@@ -109,7 +109,7 @@ async function main() {
   // 2. Dynamic Fee Quotes
   for (const query of [
     `cluster=mainnet&op=withdraw&mint=${WSOL_MINT_STR}&unwrapWsol=true`,
-    `cluster=mainnet&op=exec&mint=${USDC_MAINNET_MINT_STR}&feeOnOutput=true`,
+    `cluster=mainnet&op=exec_escrow&mint=${USDC_MAINNET_MINT_STR}&feeOnOutput=true`,
     `cluster=devnet&op=withdraw&mint=${WSOL_MINT_STR}`,
   ]) {
     const fq = await fetchJson(`${RELAY_BASE}/v1/fee-quote?${query}`)
