@@ -11520,7 +11520,7 @@ test('v1.3.0 R1-F4: worst-case CU budgets for 2in/3out withdraw, Token-2022 Exec
           escrowPubkey: escrow1,
           inputMint: WSOL_MINT,
           outputMint: USDC_MINT,
-          quoteResponse: { routePlan: [{ swapInfo: { label: 'A' } }, { swapInfo: { label: 'B' } }] },
+          quoteResponse: { inAmount: '1000000', routePlan: [{ swapInfo: { label: 'A' } }, { swapInfo: { label: 'B' } }] },
         },
       )
       assert.equal(bed2.computeUnitLimit, 835_000)
@@ -18831,7 +18831,7 @@ test('Bedrock & Titan relay adapters enforce secret-safe JWT parsing, strict 409
   assert.ok(capturedAuth.startsWith('Bearer '), 'Expected Bearer EdDSA JWT')
   assert.equal(capturedAuth.slice(7).split('.').length, 3)
 
-  // 3. Bedrock 409 QUOTE_NOT_EXECUTABLE rejects bad freshQuote (missing mints, bad inAmount, low threshold, excluded venue)
+  // 3. Bedrock ADR 0109 single-call /swap-instructions enforces minimumOut + skipSetup and rejects 409 or bad built payloads
   const origQuote = {
     inputMint: WSOL_MINT,
     outputMint: USDC_MINT,
@@ -18839,27 +18839,54 @@ test('Bedrock & Titan relay adapters enforce secret-safe JWT parsing, strict 409
     outAmount: '150000',
     otherAmountThreshold: '149250',
   }
-  const badFreshCases = [
-    { outAmount: '150000', otherAmountThreshold: '149250', inAmount: '1000000' }, // omitted mints
-    { inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '2000000', outAmount: '150000', otherAmountThreshold: '149250' }, // inflated inAmount
-    { inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '1000000', outAmount: '150000', otherAmountThreshold: '140000' }, // lowered threshold
-    {
-      inputMint: WSOL_MINT,
-      outputMint: USDC_MINT,
-      inAmount: '1000000',
-      outAmount: '150000',
-      otherAmountThreshold: '149250',
-      routePlan: [{ swapInfo: { label: 'Kipseli' } }],
-    }, // excluded venue
+  const okSwapIx = {
+    programId: 'BrqCvvZwUaJY2fxkByyahaDuvdbmTXiAghQnfQsHvJoc',
+    accounts: [{ pubkey: escrow, isSigner: true, isWritable: true }],
+    data: 'AQID',
+  }
+  let seenBedrockBody: Record<string, unknown> | null = null
+  const builtBedrock = await withMockFetch(
+    async (_url, init) => {
+      seenBedrockBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      return Response.json({
+        inputMint: WSOL_MINT,
+        outputMint: USDC_MINT,
+        inAmount: '1000000',
+        outAmount: '150100',
+        otherAmountThreshold: '149350',
+        swapInstruction: okSwapIx,
+        transactionConfig: { computeUnitLimit: 310_000 },
+      })
+    },
+    () =>
+      bedrockAdapter.swapInstructions(
+        { BEDROCK_API_URL: 'https://mock-bed.local' } as Env,
+        { quoteResponse: origQuote, escrowPubkey: escrow, inputMint: WSOL_MINT, outputMint: USDC_MINT },
+      ),
+  )
+  assert.equal(seenBedrockBody?.['inputMint'], WSOL_MINT)
+  assert.equal(seenBedrockBody?.['outputMint'], USDC_MINT)
+  assert.equal(seenBedrockBody?.['amount'], '1000000')
+  assert.equal(seenBedrockBody?.['minimumOut'], '149250')
+  assert.equal(seenBedrockBody?.['skipSetup'], true)
+  assert.equal('quoteResponse' in (seenBedrockBody ?? {}), false)
+  assert.equal(builtBedrock.swapInstruction.programId, 'BrqCvvZwUaJY2fxkByyahaDuvdbmTXiAghQnfQsHvJoc')
+
+  const badBuiltCases: Array<[number, Record<string, unknown>, RegExp]> = [
+    [409, { errorCode: 'BELOW_MIN_OUT' }, /Bedrock swap-instructions HTTP 409/],
+    [200, { inputMint: USDC_MINT, outputMint: USDC_MINT, inAmount: '1000000', outAmount: '150000', otherAmountThreshold: '149250', swapInstruction: okSwapIx }, /mismatched inputMint/],
+    [200, { inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '2000000', outAmount: '150000', otherAmountThreshold: '149250', swapInstruction: okSwapIx }, /mismatched inAmount/],
+    [200, { inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '1000000', outAmount: '150000', otherAmountThreshold: '140000', swapInstruction: okSwapIx }, /Bedrock swap-instructions HTTP 409/],
+    [200, { inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '1000000', outAmount: '150000', otherAmountThreshold: '149250', routePlan: [{ swapInfo: { label: 'Kipseli' } }], swapInstruction: okSwapIx }, /excluded PDA-CPI venue Kipseli/],
   ]
-  for (const freshQuote of badFreshCases) {
+  for (const [status, body, expectedErr] of badBuiltCases) {
     let calls = 0
     await assert.rejects(
       () =>
         withMockFetch(
           async () => {
             calls++
-            return Response.json({ errorCode: 'QUOTE_NOT_EXECUTABLE', freshQuote }, { status: 409 })
+            return Response.json(body, { status })
           },
           () =>
             bedrockAdapter.swapInstructions(
@@ -18867,9 +18894,9 @@ test('Bedrock & Titan relay adapters enforce secret-safe JWT parsing, strict 409
               { quoteResponse: origQuote, escrowPubkey: escrow, inputMint: WSOL_MINT, outputMint: USDC_MINT },
             ),
         ),
-      /Bedrock swap-instructions HTTP 409/,
+      expectedErr,
     )
-    assert.equal(calls, 1, 'Rejected 409 freshQuote MUST NOT trigger a retry')
+    assert.equal(calls, 1, 'Bedrock single-call failure must not retry silently')
   }
 
   // 4. Titan rejects malformed instruction even alongside valid swap ix, filters allowedRouterPrograms,

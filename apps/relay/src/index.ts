@@ -2039,7 +2039,8 @@ async function handleSwapInstructions(request: Request, env: Env): Promise<Respo
       inputMint,
       outputMint,
       swapInstruction: built.swapInstruction,
-      quoteResponse: body.quoteResponse,
+      quoteResponse: built.updatedQuote ?? body.quoteResponse,
+      prebuiltEscrowAtas: built.intermediateEscrowAtas,
     })
     if (discoveredIntermediate.length > 0) {
       const existingAtas = new Set(missingAtas.map((m) => m.ata))

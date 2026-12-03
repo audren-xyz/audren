@@ -2881,6 +2881,7 @@ async function handleSwapInstructions(
     lookupTables,
     computeUnitLimit: built.computeUnitLimit,
     ...(built.heapSize !== undefined ? { heapSize: built.heapSize } : {}),
+    ...(built.updatedQuote !== undefined ? { updatedQuote: built.updatedQuote } : {}),
     excludedDexes: JUPITER_CPI_EXCLUDED_DEXES,
   })
 }

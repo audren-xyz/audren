@@ -1,4 +1,5 @@
 import { ed25519 } from '@noble/curves/ed25519.js'
+import { CLASSIC_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, deriveAssociatedTokenAddressSync } from '@audren-xyz/sdk'
 import { toBase64, utf8 } from '../solana/codec'
 import type { Env } from '../env'
 import type {
@@ -16,10 +17,10 @@ import {
 } from './types'
 
 /**
- * Bedrock Aggregator Adapter.
+ * Bedrock Aggregator Adapter (Order OS ADR 0109 stateless single-call API).
  *
  *   - GET  /quote?inputMint&outputMint&amount&swapMode=ExactIn&slippageBps&platformFeeBps&feeAccount&programAuthority=true&wrapAndUnwrapSol=false
- *   - POST /swap-instructions { userPublicKey, quoteResponse, programAuthority: true, wrapAndUnwrapSol: false, skipUserAccountsRpcCalls: true }
+ *   - POST /swap-instructions { userPublicKey, inputMint, outputMint, amount, swapMode: 'ExactIn', slippageBps, minimumOut, programAuthority: true, wrapAndUnwrapSol: false, skipSetup: true, maxAccounts, ... }
  *
  * Note: Bedrock sets `feeAccount` to the fee collector OWNER wallet (not the ATA) and
  * emits a single zero-ALT `trade` instruction compatible with Audren's `ExecViaEscrow` PDA CPI.
@@ -28,12 +29,13 @@ interface BedrockQuoteRaw extends Record<string, unknown> {
   inputMint?: string
   outputMint?: string
   inAmount?: string
+  amount?: string
   outAmount?: string
   otherAmountThreshold?: string
   slippageBps?: number | string
   priceImpactPct?: string
   contextSlot?: number
-  fee?: { amount?: string; feeBps?: number; mint?: string } | null
+  fee?: { amount?: string; feeBps?: number; mint?: string; treasury?: string } | null
   platformFee?: { amount?: string; feeBps?: number } | null
   routePlan?: Array<{
     swapInfo?: {
@@ -46,6 +48,12 @@ interface BedrockQuoteRaw extends Record<string, unknown> {
     }
     percent?: number
   }>
+  _audrenQuoteParams?: {
+    onlyDirectRoutes?: boolean
+    maxAccounts?: number
+    platformFeeBps?: number
+    feeAccount?: string
+  }
 }
 
 const U64_MAX = 0xffff_ffff_ffff_ffffn
@@ -276,6 +284,16 @@ export const bedrockAdapter: AggregatorAdapter = {
 
     const feeObj = raw.fee ?? raw.platformFee
     const parsedSlippage = Number(raw.slippageBps)
+    const rawWithParams: BedrockQuoteRaw = {
+      ...raw,
+      _audrenQuoteParams: {
+        ...(req.onlyDirectRoutes ? { onlyDirectRoutes: true } : {}),
+        maxAccounts: safeMaxAccounts,
+        ...(req.platformFeeBps && req.platformFeeBps > 0 && req.relayerOwner
+          ? { platformFeeBps: req.platformFeeBps, feeAccount: req.relayerOwner }
+          : {}),
+      },
+    }
     return {
       provider: 'bedrock',
       inputMint: raw.inputMint ?? req.inputMint,
@@ -295,7 +313,7 @@ export const bedrockAdapter: AggregatorAdapter = {
       routePlan,
       contextSlot: raw.contextSlot ?? null,
       latencyMs: Date.now() - t0,
-      rawQuote: raw,
+      rawQuote: rawWithParams,
     }
   },
 
@@ -306,79 +324,75 @@ export const bedrockAdapter: AggregatorAdapter = {
     const base = env.BEDROCK_API_URL?.trim().replace(/\/+$/, '')
     if (!base) throw new Error('Bedrock adapter not configured (set BEDROCK_API_URL)')
 
-    const postSwapIx = (quoteResponse: Record<string, unknown>) =>
-      fetch(`${base}/swap-instructions`, {
-        method: 'POST',
-        headers: bedrockHeaders(env),
-        redirect: 'manual',
-        body: JSON.stringify({
-          userPublicKey: req.escrowPubkey,
-          quoteResponse,
-          programAuthority: true,
-          wrapAndUnwrapSol: false,
-          skipUserAccountsRpcCalls: true,
-        }),
-        signal: AbortSignal.timeout(10_000),
-      })
+    const origRaw = isPlainObject(req.quoteResponse)
+      ? (req.quoteResponse as BedrockQuoteRaw)
+      : null
+    const inAmountBi = parsePositiveUint(origRaw?.inAmount ?? origRaw?.amount)
+    if (inAmountBi === null) {
+      throw new Error('Invalid Bedrock quoteResponse: missing positive inAmount')
+    }
+    const origMinOut = parsePositiveUint(origRaw?.otherAmountThreshold ?? origRaw?.outAmount)
+    const parsedSlippage = Number(origRaw?.slippageBps)
+    const slippageBps =
+      Number.isFinite(parsedSlippage) && parsedSlippage >= 0 && parsedSlippage <= 10_000
+        ? Math.trunc(parsedSlippage)
+        : 50
+    const savedParams = isPlainObject(origRaw?._audrenQuoteParams)
+      ? origRaw._audrenQuoteParams
+      : null
+    const safeMaxAccounts =
+      typeof savedParams?.maxAccounts === 'number' &&
+      Number.isFinite(savedParams.maxAccounts) &&
+      savedParams.maxAccounts > 0
+        ? Math.min(Math.max(Math.trunc(savedParams.maxAccounts), 1), 64)
+        : 28
+    const onlyDirectRoutes = savedParams?.onlyDirectRoutes === true
 
-    let activeQuote = req.quoteResponse
-    let res = await postSwapIx(activeQuote)
+    const rawFeeBps =
+      typeof req.platformFeeBps === 'number' && Number.isFinite(req.platformFeeBps)
+        ? Math.trunc(req.platformFeeBps)
+        : Number(
+            origRaw?.fee?.feeBps ??
+              origRaw?.platformFee?.feeBps ??
+              savedParams?.platformFeeBps ??
+              0,
+          )
+    const effectiveFeeBps =
+      Number.isFinite(rawFeeBps) && rawFeeBps > 0 ? Math.min(Math.trunc(rawFeeBps), 1_000) : 0
+    const effectiveFeeAccount =
+      req.feeOwnerWallet?.trim() ||
+      (typeof origRaw?.fee?.treasury === 'string' ? origRaw.fee.treasury.trim() : '') ||
+      (typeof savedParams?.feeAccount === 'string' ? savedParams.feeAccount.trim() : '')
+
+    // Order OS ADR 0109 single-call stateless POST /swap-instructions
+    const swapBody: Record<string, unknown> = {
+      userPublicKey: req.escrowPubkey,
+      inputMint: req.inputMint,
+      outputMint: req.outputMint,
+      amount: inAmountBi.toString(),
+      swapMode: 'ExactIn',
+      slippageBps,
+      programAuthority: true,
+      wrapAndUnwrapSol: false,
+      skipSetup: true,
+      maxAccounts: safeMaxAccounts,
+      ...(origMinOut !== null ? { minimumOut: origMinOut.toString() } : {}),
+      ...(onlyDirectRoutes ? { onlyDirectRoutes: true } : {}),
+      ...(effectiveFeeBps > 0 && effectiveFeeAccount
+        ? { platformFeeBps: effectiveFeeBps, feeAccount: effectiveFeeAccount }
+        : { platformFeeBps: 0 }),
+    }
+
+    const res = await fetch(`${base}/swap-instructions`, {
+      method: 'POST',
+      headers: bedrockHeaders(env),
+      redirect: 'manual',
+      body: JSON.stringify(swapBody),
+      signal: AbortSignal.timeout(10_000),
+    })
     if (res.status === 409) {
-      let errBody: Record<string, unknown> | null = null
-      try {
-        const parsed = await res.json()
-        if (isPlainObject(parsed)) {
-          errBody = parsed
-        }
-      } catch {
-        errBody = null
-      }
-      const freshQuote =
-        errBody?.errorCode === 'QUOTE_NOT_EXECUTABLE' && isPlainObject(errBody.freshQuote)
-          ? (errBody.freshQuote as BedrockQuoteRaw)
-          : null
-      const origRaw = req.quoteResponse as BedrockQuoteRaw | undefined
-      const origMinOut = parsePositiveUint(origRaw?.otherAmountThreshold ?? origRaw?.outAmount)
-      const origIn = origRaw?.inAmount !== undefined ? parsePositiveUint(origRaw.inAmount) : null
-      const freshOut = parsePositiveUint(freshQuote?.outAmount)
-      const freshMinOut = parsePositiveUint(freshQuote?.otherAmountThreshold ?? freshQuote?.outAmount)
-      const freshIn = freshQuote?.inAmount !== undefined ? parsePositiveUint(freshQuote.inAmount) : null
-      const freshBadVenue =
-        freshQuote && Array.isArray(freshQuote.routePlan)
-          ? findExcludedCpiVenue({
-              routePlan: freshQuote.routePlan
-                .filter((item): item is NonNullable<typeof item> => Boolean(item && typeof item === 'object'))
-                .map((item) => ({
-                  swapInfo: {
-                    label: typeof item.swapInfo?.label === 'string' ? item.swapInfo.label : '',
-                    inputMint: item.swapInfo?.inputMint ?? req.inputMint,
-                    outputMint: item.swapInfo?.outputMint ?? req.outputMint,
-                    inAmount: String(item.swapInfo?.inAmount ?? ''),
-                    outAmount: String(item.swapInfo?.outAmount ?? ''),
-                  },
-                })),
-            })
-          : null
-      const inAmountOk =
-        origRaw?.inAmount === undefined ||
-        (origIn !== null && freshIn !== null && freshIn === origIn)
-      if (
-        freshQuote &&
-        origMinOut !== null &&
-        freshOut !== null &&
-        freshMinOut !== null &&
-        freshOut >= origMinOut &&
-        freshMinOut >= origMinOut &&
-        inAmountOk &&
-        freshQuote.inputMint === req.inputMint &&
-        freshQuote.outputMint === req.outputMint &&
-        freshBadVenue === null
-      ) {
-        activeQuote = freshQuote
-        res = await postSwapIx(activeQuote)
-      } else {
-        throw new Error('Bedrock swap-instructions HTTP 409')
-      }
+      await res.body?.cancel?.().catch(() => {})
+      throw new Error('Bedrock swap-instructions HTTP 409')
     }
     if (res.status >= 300 && res.status < 400) {
       await res.body?.cancel?.().catch(() => {})
@@ -392,16 +406,113 @@ export const bedrockAdapter: AggregatorAdapter = {
     if (!isPlainObject(payloadRaw)) {
       throw new Error('Bedrock returned non-object swap-instructions JSON')
     }
-    const payload = payloadRaw as {
+    const payload = payloadRaw as BedrockQuoteRaw & {
       swapInstruction?: unknown
       transactionConfig?: { computeUnitLimit?: number }
       addressLookupTableAddresses?: unknown
+      hops?: unknown
     }
     if (!isValidRouterInstruction(payload.swapInstruction)) {
       throw new Error('Bedrock did not return swapInstruction')
     }
 
-    const rawRoutePlan = (activeQuote as BedrockQuoteRaw | undefined)?.routePlan
+    if (payload.inputMint !== undefined && payload.inputMint !== req.inputMint) {
+      throw new Error('Bedrock swap-instructions returned mismatched inputMint')
+    }
+    if (payload.outputMint !== undefined && payload.outputMint !== req.outputMint) {
+      throw new Error('Bedrock swap-instructions returned mismatched outputMint')
+    }
+    if (payload.inAmount !== undefined) {
+      const builtIn = parsePositiveUint(payload.inAmount)
+      if (builtIn === null || builtIn !== inAmountBi) {
+        throw new Error('Bedrock swap-instructions returned mismatched inAmount')
+      }
+    }
+    if (origMinOut !== null) {
+      if (payload.outAmount !== undefined) {
+        const builtOut = parsePositiveUint(payload.outAmount)
+        if (builtOut === null || builtOut < origMinOut) {
+          throw new Error('Bedrock swap-instructions HTTP 409')
+        }
+      }
+      if (payload.otherAmountThreshold !== undefined) {
+        const builtMinOut = parsePositiveUint(payload.otherAmountThreshold)
+        if (builtMinOut === null || builtMinOut < origMinOut) {
+          throw new Error('Bedrock swap-instructions HTTP 409')
+        }
+      }
+    }
+    if (Array.isArray(payload.routePlan)) {
+      const badVenue = findExcludedCpiVenue({
+        routePlan: payload.routePlan
+          .filter((item): item is NonNullable<typeof item> => Boolean(item && typeof item === 'object'))
+          .map((item) => ({
+            swapInfo: {
+              label: typeof item.swapInfo?.label === 'string' ? item.swapInfo.label : '',
+              inputMint: item.swapInfo?.inputMint ?? req.inputMint,
+              outputMint: item.swapInfo?.outputMint ?? req.outputMint,
+              inAmount: String(item.swapInfo?.inAmount ?? ''),
+              outAmount: String(item.swapInfo?.outAmount ?? ''),
+            },
+          })),
+      })
+      if (badVenue !== null) {
+        throw new Error(`Bedrock swap-instructions routed through excluded PDA-CPI venue ${badVenue}`)
+      }
+    }
+
+    const intermediateEscrowAtas: Array<{
+      ata: string
+      owner: string
+      mint: string
+      tokenProgram: string
+    }> = []
+    if (Array.isArray(payload.hops)) {
+      for (const hop of payload.hops) {
+        if (!isPlainObject(hop)) continue
+        const mint = typeof hop.mint === 'string' ? hop.mint.trim() : ''
+        const tp = typeof hop.tokenProgram === 'string' ? hop.tokenProgram.trim() : ''
+        if (
+          !mint ||
+          mint === req.inputMint ||
+          mint === req.outputMint ||
+          (tp !== CLASSIC_TOKEN_PROGRAM_ID && tp !== TOKEN_2022_PROGRAM_ID)
+        ) {
+          continue
+        }
+        try {
+          const ata = deriveAssociatedTokenAddressSync(req.escrowPubkey, mint, tp).address
+          intermediateEscrowAtas.push({
+            ata,
+            owner: req.escrowPubkey,
+            mint,
+            tokenProgram: tp,
+          })
+        } catch {
+          // Ignore malformed hop pubkeys.
+        }
+      }
+    }
+
+    const updatedQuote: Record<string, unknown> | undefined =
+      payload.outAmount !== undefined
+        ? {
+            inputMint: payload.inputMint ?? req.inputMint,
+            outputMint: payload.outputMint ?? req.outputMint,
+            inAmount: payload.inAmount ?? inAmountBi.toString(),
+            outAmount: payload.outAmount,
+            ...(payload.otherAmountThreshold !== undefined
+              ? { otherAmountThreshold: payload.otherAmountThreshold }
+              : {}),
+            ...(payload.slippageBps !== undefined ? { slippageBps: payload.slippageBps } : {}),
+            ...(payload.priceImpactPct !== undefined ? { priceImpactPct: payload.priceImpactPct } : {}),
+            ...(Array.isArray(payload.routePlan) ? { routePlan: payload.routePlan } : {}),
+            ...(payload.contextSlot !== undefined ? { contextSlot: payload.contextSlot } : {}),
+            ...(payload.fee !== undefined ? { fee: payload.fee } : {}),
+          }
+        : undefined
+
+    const rawRoutePlan = Array.isArray(payload.routePlan) ? payload.routePlan : origRaw?.routePlan
     const routeHopCount =
       Array.isArray(rawRoutePlan) && rawRoutePlan.length > 0 ? rawRoutePlan.length : null
 
@@ -415,7 +526,12 @@ export const bedrockAdapter: AggregatorAdapter = {
         reportedRouterCu: payload.transactionConfig?.computeUnitLimit,
         routeHopCount,
       }),
-      feeAccount: req.feeAccountAta ?? req.feeOwnerWallet ?? null,
+      feeAccount:
+        effectiveFeeBps > 0 && effectiveFeeAccount
+          ? effectiveFeeAccount
+          : (req.feeAccountAta ?? req.feeOwnerWallet ?? null),
+      ...(intermediateEscrowAtas.length > 0 ? { intermediateEscrowAtas } : {}),
+      ...(updatedQuote ? { updatedQuote } : {}),
     }
   },
 }

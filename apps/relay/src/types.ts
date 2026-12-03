@@ -127,6 +127,13 @@ export interface NormalizedSwapInstructions {
   computeUnitLimit: number
   heapSize?: number
   feeAccount: string | null
+  intermediateEscrowAtas?: Array<{
+    ata: string
+    owner: string
+    mint: string
+    tokenProgram: string
+  }>
+  updatedQuote?: Record<string, unknown>
 }
 
 export interface RelayInstructionPayload {

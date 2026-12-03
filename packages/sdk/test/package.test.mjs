@@ -12527,83 +12527,84 @@ test('AudrenSwapRouter abstracts Jupiter, DFlow, OKX (HMAC-SHA256), Titan, Bedro
   assert.equal(titanRetryUrls[1].searchParams.get('onlyDirectRoutes'), 'true');
   assert.equal(titanRetried.outAmount, '704000');
 
-  // Bedrock 409 QUOTE_NOT_EXECUTABLE: strict validation (mints, inAmount, outAmount, otherAmountThreshold, excluded venue, single-retry cap)
-  let bedrock409Calls = 0;
-  const bedrock409Adapter = createBedrockSwapAdapter({
+  // Bedrock ADR 0109 single-call /swap-instructions: sends flat SwapRequest with minimumOut + skipSetup,
+  // discovers intermediate escrow ATAs from `hops`, enforces post-build mint/amount/slippage/venue invariants,
+  // and fails closed on 409 BELOW_MIN_OUT / QUOTE_NOT_EXECUTABLE without silently relaxing slippage.
+  let seenBedrockSwapBody = null;
+  const bedrockSingleCallAdapter = createBedrockSwapAdapter({
     apiUrl: 'https://order-os.example.com',
     signingKey: '11'.repeat(32),
-    fetchImpl: async () => {
-      bedrock409Calls += 1;
-      if (bedrock409Calls === 1) {
-        return new Response(
-          JSON.stringify({
-            errorCode: 'QUOTE_NOT_EXECUTABLE',
-            retryable: true,
-            freshQuote: {
-              inputMint: WSOL_MINT,
-              outputMint: USDC_MINT,
-              inAmount: '10000000',
-              outAmount: '708200',
-              otherAmountThreshold: '704800',
-              routePlan: [{ swapInfo: { label: 'Whirlpool', inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '10000000', outAmount: '708200' } }],
-            },
-          }),
-          { status: 409, headers: { 'content-type': 'application/json' } },
-        );
-      }
+    fetchImpl: async (_url, init) => {
+      seenBedrockSwapBody = JSON.parse(String(init?.body ?? '{}'));
       return Response.json({
+        inputMint: WSOL_MINT,
+        outputMint: USDC_MINT,
+        inAmount: '10000000',
+        outAmount: '708200',
+        otherAmountThreshold: '704800',
+        slippageBps: 50,
+        routePlan: [{ swapInfo: { label: 'Whirlpool', inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '10000000', outAmount: '708200' } }],
+        hops: [{ mint: 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB', tokenProgram: CLASSIC_TOKEN_PROGRAM_ID }],
         swapInstruction: { programId: 'BrqCvvZwUaJY2fxkByyahaDuvdbmTXiAghQnfQsHvJoc', accounts: mkRouterAccs(), data: 'AQID' },
         transactionConfig: { computeUnitLimit: 320_000 },
       });
     },
   });
-  const bedrockRecovered = await bedrock409Adapter.swapInstructions({
-    quoteResponse: { inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '10000000', outAmount: '708000', otherAmountThreshold: '704460' },
+  const bedrockSingleCall = await bedrockSingleCallAdapter.swapInstructions({
+    quoteResponse: {
+      inputMint: WSOL_MINT,
+      outputMint: USDC_MINT,
+      inAmount: '10000000',
+      outAmount: '708000',
+      otherAmountThreshold: '704460',
+      slippageBps: 50,
+      _audrenQuoteParams: { onlyDirectRoutes: true, maxAccounts: 32 },
+    },
     escrowPubkey: escrowPda,
     inputMint: WSOL_MINT,
     outputMint: USDC_MINT,
   });
-  assert.equal(bedrock409Calls, 2);
-  assert.equal(bedrockRecovered.swapInstruction.programId, 'BrqCvvZwUaJY2fxkByyahaDuvdbmTXiAghQnfQsHvJoc');
+  assert.equal(seenBedrockSwapBody.userPublicKey, escrowPda);
+  assert.equal(seenBedrockSwapBody.inputMint, WSOL_MINT);
+  assert.equal(seenBedrockSwapBody.outputMint, USDC_MINT);
+  assert.equal(seenBedrockSwapBody.amount, '10000000');
+  assert.equal(seenBedrockSwapBody.minimumOut, '704460');
+  assert.equal(seenBedrockSwapBody.programAuthority, true);
+  assert.equal(seenBedrockSwapBody.wrapAndUnwrapSol, false);
+  assert.equal(seenBedrockSwapBody.skipSetup, true);
+  assert.equal(seenBedrockSwapBody.onlyDirectRoutes, true);
+  assert.equal(seenBedrockSwapBody.maxAccounts, 32);
+  assert.equal('quoteResponse' in seenBedrockSwapBody, false);
+  assert.equal('skipUserAccountsRpcCalls' in seenBedrockSwapBody, false);
+  assert.equal(bedrockSingleCall.swapInstruction.programId, 'BrqCvvZwUaJY2fxkByyahaDuvdbmTXiAghQnfQsHvJoc');
+  assert.equal(bedrockSingleCall.updatedQuote?.outAmount, '708200');
+  assert.equal(bedrockSingleCall.intermediateEscrowAtas?.length, 1);
+  assert.equal(bedrockSingleCall.intermediateEscrowAtas?.[0].mint, 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB');
 
-  // Bedrock 409 rejections: lowered otherAmountThreshold, excluded venue, mismatched inAmount, missing mint, double 409 cap
-  for (const badFresh of [
-    { inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '10000000', outAmount: '708000', otherAmountThreshold: '700000' },
-    { inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '10000000', outAmount: '709000', otherAmountThreshold: '705000', routePlan: [{ swapInfo: { label: 'BisonFi' } }] },
-    { inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '20000000', outAmount: '709000', otherAmountThreshold: '705000' },
-    { outputMint: USDC_MINT, inAmount: '10000000', outAmount: '709000', otherAmountThreshold: '705000' },
+  // Bedrock 409 BELOW_MIN_OUT & post-build invariant rejections (lowered threshold, excluded venue, mismatched inAmount/mint)
+  for (const [status, body, expectedErr] of [
+    [409, { errorCode: 'BELOW_MIN_OUT', outAmount: '700000', minimumOut: '704460' }, /Bedrock swap-instructions HTTP 409/i],
+    [409, { errorCode: 'QUOTE_NOT_EXECUTABLE' }, /Bedrock swap-instructions HTTP 409/i],
+    [200, { inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '10000000', outAmount: '708000', otherAmountThreshold: '700000', swapInstruction: { programId: 'BrqCvvZwUaJY2fxkByyahaDuvdbmTXiAghQnfQsHvJoc', accounts: mkRouterAccs(), data: 'AQID' } }, /Bedrock swap-instructions HTTP 409/i],
+    [200, { inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '10000000', outAmount: '709000', otherAmountThreshold: '705000', routePlan: [{ swapInfo: { label: 'BisonFi' } }], swapInstruction: { programId: 'BrqCvvZwUaJY2fxkByyahaDuvdbmTXiAghQnfQsHvJoc', accounts: mkRouterAccs(), data: 'AQID' } }, /excluded PDA-CPI venue BisonFi/i],
+    [200, { inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '20000000', outAmount: '709000', otherAmountThreshold: '705000', swapInstruction: { programId: 'BrqCvvZwUaJY2fxkByyahaDuvdbmTXiAghQnfQsHvJoc', accounts: mkRouterAccs(), data: 'AQID' } }, /mismatched inAmount/i],
+    [200, { inputMint: USDC_MINT, outputMint: USDC_MINT, inAmount: '10000000', outAmount: '709000', otherAmountThreshold: '705000', swapInstruction: { programId: 'BrqCvvZwUaJY2fxkByyahaDuvdbmTXiAghQnfQsHvJoc', accounts: mkRouterAccs(), data: 'AQID' } }, /mismatched inputMint/i],
   ]) {
-    const bad409 = createBedrockSwapAdapter({
+    let calls = 0;
+    const badAdapter = createBedrockSwapAdapter({
       apiUrl: 'https://order-os.example.com',
       signingKey: '11'.repeat(32),
-      fetchImpl: async () =>
-        new Response(JSON.stringify({ errorCode: 'QUOTE_NOT_EXECUTABLE', retryable: true, freshQuote: badFresh }), { status: 409 }),
+      fetchImpl: async () => {
+        calls += 1;
+        return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+      },
     });
     await assert.rejects(
-      () => bad409.swapInstructions({ quoteResponse: { inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '10000000', outAmount: '708000', otherAmountThreshold: '704460' }, escrowPubkey: escrowPda, inputMint: WSOL_MINT, outputMint: USDC_MINT }),
-      /Bedrock swap-instructions HTTP 409/i,
+      () => badAdapter.swapInstructions({ quoteResponse: { inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '10000000', outAmount: '708000', otherAmountThreshold: '704460' }, escrowPubkey: escrowPda, inputMint: WSOL_MINT, outputMint: USDC_MINT }),
+      expectedErr,
     );
+    assert.equal(calls, 1);
   }
-  let double409Calls = 0;
-  const double409Adapter = createBedrockSwapAdapter({
-    apiUrl: 'https://order-os.example.com',
-    signingKey: '11'.repeat(32),
-    fetchImpl: async () => {
-      double409Calls += 1;
-      return new Response(
-        JSON.stringify({
-          errorCode: 'QUOTE_NOT_EXECUTABLE',
-          freshQuote: { inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '10000000', outAmount: '709000', otherAmountThreshold: '705000' },
-        }),
-        { status: 409 },
-      );
-    },
-  });
-  await assert.rejects(
-    () => double409Adapter.swapInstructions({ quoteResponse: { inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '10000000', outAmount: '708000', otherAmountThreshold: '704460' }, escrowPubkey: escrowPda, inputMint: WSOL_MINT, outputMint: USDC_MINT }),
-    /Bedrock swap-instructions HTTP 409/i,
-  );
-  assert.equal(double409Calls, 2);
 
   // Bedrock EdDSA JWT cryptographic signature verification (RFC 8032 via node:crypto) + secret-safe parse failures
   const nodeCrypto = await import('node:crypto');
@@ -12735,8 +12736,9 @@ test('AudrenSwapRouter abstracts Jupiter, DFlow, OKX (HMAC-SHA256), Titan, Bedro
   assert.doesNotMatch(dflowUrls[1], /maxRouteLength=2/);
   assert.match(dflowUrls[1], /onlyDirectRoutes=true/);
 
-  // Bedrock sanitizes NaN maxAccounts -> 28 and rejects malformed origRaw.inAmount fail-closed on 409
+  // Bedrock sanitizes NaN maxAccounts -> 28 and rejects malformed origRaw.inAmount fail-closed before network call
   let bedrockSanitizedUrl = '';
+  let bedrockSwapCalls = 0;
   const bedrockHardened = createBedrockSwapAdapter({
     apiUrl: 'https://order-os.example.com',
     fetchImpl: async (url) => {
@@ -12748,13 +12750,11 @@ test('AudrenSwapRouter abstracts Jupiter, DFlow, OKX (HMAC-SHA256), Titan, Bedro
           { status: 200, headers: { 'content-type': 'application/json' } },
         );
       }
-      return new Response(
-        JSON.stringify({
-          errorCode: 'QUOTE_NOT_EXECUTABLE',
-          freshQuote: { inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '10000000', outAmount: '1500000', otherAmountThreshold: '1492500' },
-        }),
-        { status: 409, headers: { 'content-type': 'application/json' } },
-      );
+      bedrockSwapCalls += 1;
+      return new Response(JSON.stringify({ errorCode: 'BELOW_MIN_OUT' }), {
+        status: 409,
+        headers: { 'content-type': 'application/json' },
+      });
     },
   });
   await bedrockHardened.quote({ inputMint: WSOL_MINT, outputMint: USDC_MINT, amount: '10000000', slippageBps: 50, maxAccounts: Number.NaN });
@@ -12767,8 +12767,9 @@ test('AudrenSwapRouter abstracts Jupiter, DFlow, OKX (HMAC-SHA256), Titan, Bedro
         inputMint: WSOL_MINT,
         outputMint: USDC_MINT,
       }),
-    /Bedrock swap-instructions HTTP 409/,
+    /Invalid Bedrock quoteResponse: missing positive inAmount/,
   );
+  assert.equal(bedrockSwapCalls, 0);
 
   assert.equal(typeof createDFlowSwapAdapter, 'function');
   assert.equal(typeof createOkxSwapAdapter, 'function');
