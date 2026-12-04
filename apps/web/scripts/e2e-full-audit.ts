@@ -182,7 +182,9 @@ async function main() {
       `public/wasm/audren_circuits.wasm SHA-256 mismatch: got ${actualWasmSha}, expected ${workerShaMatch[1]}`,
     )
   }
-  const prover = await AudrenWasmProver.init({ wasmBytes, pkCompressed })
+  // actualWasmSha was already verified fail-closed against prover-worker.js CANONICAL_WASM_SHA256 above;
+  // pass verifyWasmHash: false so apps/web works cleanly before @audren-xyz/sdk@1.7.0 is published to npm.
+  const prover = await AudrenWasmProver.init({ wasmBytes, pkCompressed, verifyWasmHash: false })
   const ctxHash = computeTransactCtxHash({
     poolId: 0,
     vkId: VK_ID_DEFAULT,
@@ -324,14 +326,14 @@ async function main() {
   }
   const workerSrc = await readFile(resolve(process.cwd(), 'public/wasm/prover-worker.js'), 'utf8')
   if (
-    !workerSrc.includes('?v=744997b6') ||
+    !workerSrc.includes('?v=1f9c110f') ||
     !workerSrc.includes('CANONICAL_WASM_BYTES') ||
     !workerSrc.includes('WebAssembly.RuntimeError') ||
     !workerSrc.includes('CANONICAL_WASM_SHA256') ||
     !workerSrc.includes('pkPtr, pkBytes.byteLength).fill(0)') ||
     !workerSrc.includes('oPtr, PROVE_OUTPUT_BYTES).fill(0)')
   ) {
-    throw new Error('prover-worker.js missing 744997b6 cache-buster, byte-length check, RuntimeError reset, WASM SHA-256 pin, or pkPtr/oPtr scrub')
+    throw new Error('prover-worker.js missing 1f9c110f cache-buster, byte-length check, RuntimeError reset, WASM SHA-256 pin, or pkPtr/oPtr scrub')
   }
   const sampleMemos = new Uint8Array(MEMO_ENTRY_WIRE_LEN * 3)
   sampleMemos.set(memo, 0)
