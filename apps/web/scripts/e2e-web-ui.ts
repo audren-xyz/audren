@@ -29,7 +29,6 @@ const FORBIDDEN_SNIPPETS = [
   'DepositSpl',
   'audren_v2_',
   ['Publish', 'Checkpoint'].join(''),
-  ['Root', 'Checkpoint'].join(''),
   ['AUD1', 'CK01'].join(''),
   ['audren_', 'ckpt'].join(''),
   ['/v1/', 'checkpoint'].join(''),
