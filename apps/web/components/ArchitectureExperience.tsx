@@ -181,7 +181,7 @@ const QUANTUM_MATRIX = [
     status: 'Hybrid PQ live today',
     tone: 'safe',
     detail:
-      'Enforced across audren.xyz, www.audren.xyz, gateway.audren.xyz, and devnet-gateway.audren.xyz, closing harvest-now-decrypt-later eavesdropping on Web Vault, RPC proxy, and Gateway traffic.',
+      'Enforced across audren.xyz, www.audren.xyz, gateway.audren.xyz, and devnet-gateway.audren.xyz, closing harvest-now-decrypt-later eavesdropping on Web Vault, RPC proxy, and Gateway traffic. Inbound post-quantum WebPKI edge certificates follow Cloudflare Merkle Tree Certificates rollout.',
   },
   {
     surface: 'Past Groth16 proof privacy',
@@ -197,7 +197,7 @@ const QUANTUM_MATRIX = [
     status: 'Classical today · v1.6.0 circuit breakers',
     tone: 'classical',
     detail:
-      'Soundness relies on BN254 hardness. Protected live on Mainnet Pool #0 by 7 active VaultGuard rolling outflow caps (WSOL 500/100, USDC/USDT/PYUSD/EURC 100k/25k, JitoSOL 500/100, JLP 25k/5k; OutflowCapExceeded = 6033), initialized escalation-only PoolGuardian (9i5Fpw…cYLwV), 1-tx PAUSE_HARD_FREEZE = 2, permissionless TripSoundnessCanary (Tag 9), and mutable upgrade authority until PQ v2.',
+      'Soundness relies on BN254 hardness (wrapping PQ signatures inside BN254 does not fix outer soundness). Protected live on Mainnet Pool #0 by 7 active VaultGuard rolling outflow caps (WSOL 500/100, USDC/USDT/PYUSD/EURC 100k/25k, JitoSOL 500/100, JLP 25k/5k; OutflowCapExceeded = 6033), escalation-only PoolGuardian (9i5Fpw…cYLwV), 1-tx PAUSE_HARD_FREEZE = 2, permissionless TripSoundnessCanary (Tag 9), and mutable upgrade authority until PQ v2.',
   },
   {
     surface: 'Third-party recipient memos',
@@ -213,7 +213,7 @@ const QUANTUM_MATRIX = [
     status: 'Classical Solana L1 boundary',
     tone: 'classical',
     detail:
-      'Follows Solana’s L1 PQ roadmap (Recovery Keys program with Falcon-512 / ML-DSA-44 / SLH-DSA-128s targeted Q1 2027, Quantumglow consensus end of 2027). Mitigated today by portable encrypted vault backups, cold FEE_OWNER_PUBKEY, zero-downtime key rotation, and AUTH_MODE="apikey" (SHA-256).',
+      'Follows Solana L1 PQ milestones: native Recovery Keys program targeted March 31, 2027 (ML-DSA-44 FIPS 204, SLH-DSA-128s FIPS 205, Falcon-512 with FIPS 206 in development; SIMD-0579 at Idea status) and Quantumglow consensus targeted end of 2027. Mitigated today by portable encrypted vault backups, cold FEE_OWNER_PUBKEY, zero-downtime key rotation, and AUTH_MODE="apikey" (SHA-256).',
   },
 ] as const
 
@@ -718,14 +718,14 @@ export function ArchitectureExperience() {
           <div className="container">
             <div className={styles.sectionIntro}>
               <div>
-                <h2>Post-quantum readiness, boundaries, and migration path.</h2>
+                <h2>Post-quantum security, clear boundaries, and what to do today.</h2>
               </div>
               <p>
-                Audren is honest about its cryptographic posture: hash-based note ownership,
-                v1.6.0 symmetric self-memos, and hybrid PQ edge TLS are live today, while BN254
-                soundness, third-party X25519 memos, and Solana L1 Ed25519 remain classical and are
-                guarded by active on-chain blast-radius controls and a trustless hash-based recovery
-                path.
+                Last reviewed: 2026-12-03. Audren is not fully post-quantum yet, and we draw an
+                exact line between what is already protected today (hash-based note ownership,
+                v1.6.0 symmetric self-memos, hybrid PQ edge TLS, and perfect-ZK proof privacy) and
+                what remains classical (BN254 proof soundness, third-party X25519 memos, and Solana
+                L1 Ed25519 signatures).
               </p>
             </div>
 
@@ -756,23 +756,50 @@ export function ArchitectureExperience() {
               </table>
             </div>
 
-            <div className={styles.ledger2}>
+            <div className={styles.ledger3}>
               <article className={`${styles.ledgerCell} ${styles.ledgerCellHighlight}`}>
-                <span className={styles.cellIndex}>Active v1.6.0 defenses</span>
-                <h3>Blast-radius caps &amp; permissionless soundness canary</h3>
+                <span className={styles.cellIndex}>What you should do today</span>
+                <h3>Practical checklist for users &amp; operators</h3>
+                <ul className={styles.dashList}>
+                  <li>
+                    Wallet users: export an encrypted portable vault backup (PBKDF2-SHA256 600k +
+                    AES-256-GCM) right after unlocking so recovery stays intact across future Solana
+                    PQ wallet migrations.
+                  </li>
+                  <li>
+                    DeFi users: sweep idle deterministic <code>DefiSessionKeypair</code> wallets
+                    back into the shielded pool via zero-dust native SOL deposits instead of leaving
+                    funds on long-lived Ed25519 session keys.
+                  </li>
+                  <li>
+                    Gateway operators: keep TLS 1.3 + <code>X25519MLKEM768</code> (RFC 10024)
+                    enabled, separate hot float from cold <code>FEE_OWNER_PUBKEY</code>, and prefer{' '}
+                    <code>AUTH_MODE=&quot;apikey&quot;</code> (SHA-256) under 256-bit ECC advisories
+                    (never pin P-256 or EdDSA during an ECC advisory).
+                  </li>
+                </ul>
+                <div className={styles.cellFoot}>
+                  <Link href="/faq" className={styles.textLink}>
+                    Read quantum readiness FAQ <ArrowRight size={13} />
+                  </Link>
+                </div>
+              </article>
+
+              <article className={styles.ledgerCell}>
+                <span className={styles.cellIndex}>Active on-chain safeguards</span>
+                <h3>Rate caps, PoolGuardian &amp; soundness canary</h3>
                 <ul className={styles.dashList}>
                   <li>
                     7 live Mainnet <code>VaultGuard</code> PDAs (<code>AUD1VG01</code>, 96 B,
-                    216,000-slot rolling window) enforce per-mint outflow caps on every{' '}
-                    <code>Transact(PUBLIC)</code> and <code>ExecViaEscrow</code> (
-                    <code>OutflowCapExceeded = 6033</code>): WSOL 500 / 100, USDC, USDT, PYUSD
-                    (Token-2022), and EURC 100,000 / 25,000, JitoSOL 500 / 100, and JLP 25,000 /
-                    5,000 (window / single-tx).
+                    216,000-slot window) cap outflows on every <code>Transact(PUBLIC)</code> and{' '}
+                    <code>ExecViaEscrow</code> (<code>OutflowCapExceeded = 6033</code>): WSOL 500 /
+                    100, USDC, USDT, PYUSD (Token-2022), and EURC 100k / 25k, JitoSOL 500 / 100, and
+                    JLP 25k / 5k (window / single-tx).
                   </li>
                   <li>
-                    <code>SetPaused</code> supports 1-transaction cryptographic hard freeze (
+                    <code>SetPaused</code> supports 1-tx cryptographic hard freeze (
                     <code>PAUSE_HARD_FREEZE = 2</code>, halting all vault outflows including full
-                    exits), callable by pool authority or the live initialized{' '}
+                    exits), callable by pool authority or the live{' '}
                     <code>PoolGuardian</code> PDA (
                     <a
                       href={solscanAddress(AUDREN.guardianPda)}
@@ -782,15 +809,13 @@ export function ArchitectureExperience() {
                     >
                       <code>{shortHash(AUDREN.guardianPda, 6, 5)}</code>
                     </a>
-                    , dedicated pause-only signer{' '}
-                    <code>{shortHash(AUDREN.guardianPubkey, 6, 5)}</code>, escalation 0 → 1 → 2
-                    only, auto-revoked on authority change).
+                    , pause-only signer <code>{shortHash(AUDREN.guardianPubkey, 6, 5)}</code>,
+                    escalation 0 → 1 → 2 only).
                   </li>
                   <li>
-                    <code>TripSoundnessCanary</code> (Tag 9, 81,345 CU) lets any unprivileged party
-                    presenting a forged BN254 Groth16 proof over{' '}
-                    <code>audren/v1/soundness_canary</code> freeze Pool #0 immediately, even if pool
-                    authority were renounced.
+                    <code>TripSoundnessCanary</code> (Tag 9, 81,345 CU) lets any unprivileged caller
+                    with a forged BN254 proof over <code>audren/v1/soundness_canary</code> freeze
+                    Pool #0 immediately, even if authority were renounced.
                   </li>
                 </ul>
                 <div className={styles.cellFoot}>
@@ -800,7 +825,7 @@ export function ArchitectureExperience() {
                     rel="noreferrer"
                     className={styles.textLink}
                   >
-                    Verify Mainnet guards tx (slot {AUDREN.mainnet.initGuardsSlot}){' '}
+                    Mainnet guards (slot {AUDREN.mainnet.initGuardsSlot}){' '}
                     <ArrowUpRight size={13} />
                   </a>
                   <a
@@ -809,32 +834,30 @@ export function ArchitectureExperience() {
                     rel="noreferrer"
                     className={styles.textLink}
                   >
-                    Devnet guards tx <ArrowUpRight size={13} />
+                    Devnet guards <ArrowUpRight size={13} />
                   </a>
                 </div>
               </article>
 
               <article className={styles.ledgerCell}>
-                <span className={styles.cellIndex}>Migration &amp; runbook</span>
-                <h3>Trustless hash-based recovery &amp; standby playbook</h3>
+                <span className={styles.cellIndex}>Roadmap &amp; recovery</span>
+                <h3>Trustless PQ v2 path &amp; primary-source guide</h3>
                 <ul className={styles.dashList}>
                   <li>
-                    Because every note&rsquo;s ownership (<code>spend_pk = Poseidon2</code>,{' '}
-                    <code>nk</code>), commitment (<code>Poseidon5</code>), nullifier (
-                    <code>Poseidon4</code>), and Depth-20 Merkle tree are 100% hash-based and past
-                    Groth16 proofs are perfect zero-knowledge, honest depositors can prove ownership
-                    of unspent leaves in a frozen Pool #0 snapshot under a future post-quantum proof
-                    system (such as STARKs) to migrate into Audren v2.
+                    Hash-based note ownership (<code>Poseidon</code> + <code>HKDF-SHA256</code>) and
+                    perfect-ZK Groth16 proofs mean honest depositors can prove ownership of unspent
+                    leaves in a frozen Pool #0 snapshot under a future post-quantum proof system
+                    (such as STARKs) to migrate into Audren v2.
                   </li>
                   <li>
-                    The BPF upgrade authority stays intentionally mutable while Pool #0 verifies
-                    BN254 Groth16 (planned for multisig plus Solana Q1 2027 PQ Recovery Keys
-                    registration) so emergency freeze and PQ migration remain possible.
+                    Solana L1 PQ upgrades (Recovery Keys targeted March 31, 2027, Quantumglow end of
+                    2027) protect account signing and consensus, while Audren v2 addresses proof
+                    soundness and third-party recipient memos.
                   </li>
                   <li>
-                    Full T1 to T5 trigger matrix, OpenSSL 3 verification commands, offline Agave
-                    4.3.0 emergency ELF freeze procedure, and zero-downtime key-rotation steps are
-                    published openly in the standby incident runbook.
+                    Upgrade authority stays intentionally mutable until multisig, Solana PQ Recovery
+                    Keys, and PQ v2 migration. The full guide tracks NSA, NIST, IETF, Cloudflare,
+                    and Solana milestones alongside operator response playbooks.
                   </li>
                 </ul>
                 <div className={styles.cellFoot}>
@@ -844,11 +867,8 @@ export function ArchitectureExperience() {
                     rel="noreferrer"
                     className={styles.textLink}
                   >
-                    Read docs/CRYPTOGRAPHIC_RESPONSE.md <ArrowUpRight size={13} />
+                    Post-Quantum Security Guide <ArrowUpRight size={13} />
                   </a>
-                  <Link href="/faq" className={styles.textLink}>
-                    Quantum readiness FAQ <ArrowRight size={13} />
-                  </Link>
                 </div>
               </article>
             </div>

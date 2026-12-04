@@ -723,7 +723,7 @@ export function DevelopersExperience() {
                     Quantum readiness <ArrowRight size={13} />
                   </Link>
                   <a href={AUDREN.cryptoResponseUrl} target="_blank" rel="noreferrer" className={styles.textLink}>
-                    Incident runbook <ArrowUpRight size={13} />
+                    Post-Quantum Security Guide <ArrowUpRight size={13} />
                   </a>
                   <Link href="/compare" className={styles.textLink}>
                     Privacy comparison <ArrowRight size={13} />

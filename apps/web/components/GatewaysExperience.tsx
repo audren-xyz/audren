@@ -2477,8 +2477,9 @@ ${optionLines.join('\n')}
                 </li>
                 <li>
                   Because hot fee-payers and OFAC snapshot signing use Solana Ed25519 today,
-                  operators can plan to register Solana native PQ Recovery Keys (targeted Q1 2027)
-                  for cold treasuries and follow the standby T1 to T5 cryptographic incident runbook.
+                  operators can plan to register Solana native PQ Recovery Keys (targeted March 31,
+                  2027) for cold treasuries and follow the Post-Quantum Security &amp; Cryptographic
+                  Response Guide.
                 </li>
               </ul>
               <div className={shell.cellFoot}>
@@ -2488,7 +2489,7 @@ ${optionLines.join('\n')}
                   rel="noreferrer"
                   className={shell.textLink}
                 >
-                  Read cryptographic incident runbook <ArrowUpRight size={13} />
+                  Post-Quantum Security Guide <ArrowUpRight size={13} />
                 </a>
                 <Link href="/architecture#quantum-readiness" className={shell.textLink}>
                   Protocol quantum readiness matrix <ArrowRight size={13} />

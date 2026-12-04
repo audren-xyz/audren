@@ -107,7 +107,7 @@ export function SiteFooter({ current }: { current?: NavSection }) {
           </a>
           <Link href="/architecture#quantum-readiness">Quantum readiness</Link>
           <a href={AUDREN.cryptoResponseUrl} target="_blank" rel="noreferrer">
-            Incident runbook <ArrowUpRight size={12} />
+            Post-Quantum Guide <ArrowUpRight size={12} />
           </a>
           <a href={`${AUDREN.githubCore}/blob/main/ceremony/transcript.json`} target="_blank" rel="noreferrer">
             Ceremony transcript <ArrowUpRight size={12} />

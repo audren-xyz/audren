@@ -1168,7 +1168,7 @@ export function LandingExperience() {
                     Program account <ArrowUpRight size={13} />
                   </a>
                   <a href={AUDREN.cryptoResponseUrl} target="_blank" rel="noreferrer">
-                    Quantum &amp; incident runbook <ArrowUpRight size={13} />
+                    Post-Quantum Security Guide <ArrowUpRight size={13} />
                   </a>
                 </div>
               </div>

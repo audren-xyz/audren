@@ -8,6 +8,7 @@ Read the root [`AGENTS.md`](../AGENTS.md) first. This directory holds the isolat
 - **Frozen `vk_generated.rs` SHA-256 pin:** `ceremony/transcript.json` pins `vk_generated_rs_sha256` (`a93911a19ea782bf276f8325e9e97f21fd4004372919bf3ca2a38a9851e668e8`), enforced by `ceremony verify` and `idl/verify-idl.py`. Never regenerate `program/src/vk_generated.rs` with `gen_vk` or `ceremony export` unless adopting a brand-new ceremony.
 - **Excluded from root workspace:** `program/` has its own `Cargo.toml` and `Cargo.lock` (isolated from host `ark-groth16`/`litesvm` dependencies and intentionally excluded from `.github/dependabot.yml`). Always pass `--manifest-path program/Cargo.toml` when running `cargo check`, `cargo clippy`, or `cargo test`.
 - **Metadata pins checked by `idl/verify-idl.py`:** Keep `[lib] name = "audren"`, `[workspace.metadata.cli] solana = "4.3.0"`, and the embedded `.security.txt` (`link_section = ".security.txt"`, `email:security@audren.xyz`, `env!("CARGO_PKG_VERSION")`).
+- **Cryptographic & Post-Quantum Readiness Sync (root `AGENTS.md` Section 11):** Any change to `SetPaused`, `PoolGuardian`, `VaultGuard`, `TripSoundnessCanary`, BN254 verifier keys, upgrade authority, or Solana L1 PQ syscall/precompile adoption MUST trigger a full primary-source review and synchronized update of [`docs/CRYPTOGRAPHIC_RESPONSE.md`](../docs/CRYPTOGRAPHIC_RESPONSE.md) and all listed ecosystem surfaces.
 
 ## 2. Source Layout
 

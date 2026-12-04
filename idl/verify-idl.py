@@ -15,6 +15,7 @@ Verifies byte-for-byte parity across:
 
 from __future__ import annotations
 
+from datetime import date
 import hashlib
 import importlib.util
 import json
@@ -950,12 +951,68 @@ def main() -> None:
         assert bad_llms not in llms_short, f"Disallowed/drifted string `{bad_llms}` in apps/web/public/llms.txt"
         assert bad_llms not in llms_full, f"Disallowed/drifted string `{bad_llms}` in apps/web/public/llms-full.txt"
 
+    # 20. Verify Post-Quantum Security & Cryptographic Response Guide structure, review-date parity & AGENTS.md review gate
+    crypto_guide = (ROOT / "docs" / "CRYPTOGRAPHIC_RESPONSE.md").read_text(encoding="utf-8")
+    rev_m = re.search(r"^\*\*Last reviewed:\*\*\s*`(\d{4}-\d{2}-\d{2})`", crypto_guide, re.M)
+    assert rev_m, "docs/CRYPTOGRAPHIC_RESPONSE.md must start with `**Last reviewed:** `YYYY-MM-DD``"
+    reviewed_iso = rev_m.group(1)
+    date.fromisoformat(reviewed_iso)  # validates real calendar ISO date
+    for req_sec in (
+        "## 1. At a Glance:",
+        "## 2. What You Should Do Today",
+        "## 3. Active On-Chain Safeguards & Trustless Recovery Path",
+        "## 4. Roadmap: What Solana L1 Covers vs. What Audren Covers",
+        "## 5. Threat Scenarios & Operator Playbooks",
+        "## 6. Primary-Source Research Ledger & Review Policy",
+    ):
+        assert req_sec in crypto_guide, f"docs/CRYPTOGRAPHIC_RESPONSE.md missing user-first section: {req_sec}"
+    for prd_smell in (
+        "(Standby)",
+        "## 2. P0 ",
+        "## 3. P1 ",
+        "## 4. P1/P2 ",
+        "Pre-Approved User Communication Templates",
+    ):
+        assert prd_smell not in crypto_guide, (
+            f"docs/CRYPTOGRAPHIC_RESPONSE.md contains internal PRD heading/phrasing `{prd_smell}`"
+        )
+    arch_tsx = (ROOT / "apps" / "web" / "components" / "ArchitectureExperience.tsx").read_text(encoding="utf-8")
+    assert f"Last reviewed: {reviewed_iso}" in arch_tsx, (
+        f"apps/web/components/ArchitectureExperience.tsx drifted from docs/CRYPTOGRAPHIC_RESPONSE.md Last reviewed date `{reviewed_iso}`"
+    )
+    assert f"Last reviewed: {reviewed_iso}" in llms_short, (
+        f"apps/web/public/llms.txt drifted from docs/CRYPTOGRAPHIC_RESPONSE.md Last reviewed date `{reviewed_iso}`"
+    )
+    assert f"Last reviewed: {reviewed_iso}" in llms_full, (
+        f"apps/web/public/llms-full.txt drifted from docs/CRYPTOGRAPHIC_RESPONSE.md Last reviewed date `{reviewed_iso}`"
+    )
+    root_agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    assert "Mandatory Cryptographic & Post-Quantum Readiness Review Gate" in root_agents, (
+        "AGENTS.md missing Mandatory Cryptographic & Post-Quantum Readiness Review Gate"
+    )
+    for guide_ref_path in (
+        "AGENTS.md",
+        "README.md",
+        "SECURITY.md",
+        "ARCHITECTURE.md",
+        "apps/web/AGENTS.md",
+        "program/AGENTS.md",
+        "apps/web/lib/protocol.ts",
+        "apps/web/lib/faq-data.ts",
+        "apps/web/public/llms.txt",
+        "apps/web/public/llms-full.txt",
+    ):
+        ref_txt = (ROOT / guide_ref_path).read_text(encoding="utf-8")
+        assert "CRYPTOGRAPHIC_RESPONSE.md" in ref_txt or "cryptoResponseUrl" in ref_txt, (
+            f"{guide_ref_path} must reference docs/CRYPTOGRAPHIC_RESPONSE.md"
+        )
+
     print(
         f"verify-idl: ok (v{prog_version}, {len(ix_tags)} instructions, {len(expected_sizes)} accounts, "
         f"{len(pda_prefixes)} PDAs ({len(seen_pda_to_acc)} linked in ixs), {len(core_errs)} errors, "
         f"12 version manifests, 4 SDKs (Rust/TS/Swift/Kotlin, {len(ffi_exports)} synced UniFFI exports) + spec/test-vectors.json, "
         f"WASM prover parity ({sdk_wasm.stat().st_size:,} B), {len(rust_dexes)} CPI-excluded DEXes, {len(md_files)} docs, "
-        f"llms*.txt source parity, Apache-2.0, brand/OG parity, security.json, .security.txt, protocol.ts, and Agave {builder_ver}/{tools_ver}/sBPF{sbf_arch} pins matched)"
+        f"llms*.txt source parity, PQ guide reviewed {reviewed_iso}, Apache-2.0, brand/OG parity, security.json, .security.txt, protocol.ts, and Agave {builder_ver}/{tools_ver}/sBPF{sbf_arch} pins matched)"
     )
 
 

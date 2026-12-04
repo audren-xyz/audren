@@ -16,6 +16,7 @@ Use this handbook first for any investigation, bug fix, dependency update, docum
 - Landing Page, `/gateways/` Policy Builder & Web Vault (`audren.xyz`): [`apps/web/AGENTS.md`](apps/web/AGENTS.md) · [`apps/web/README.md`](apps/web/README.md)
 - Build, upgrade, E2E & mobile packaging scripts: [`scripts/README.md`](scripts/README.md)
 - Canonical cluster addresses, tx evidence & release register: [`docs/DEPLOYMENTS.md`](docs/DEPLOYMENTS.md) · [`idl/README.md`](idl/README.md)
+- Post-Quantum Security & Cryptographic Response Guide (**MUST be researched, reviewed & synced on every security/protocol/release pass — see Section 11**): [`docs/CRYPTOGRAPHIC_RESPONSE.md`](docs/CRYPTOGRAPHIC_RESPONSE.md)
 
 ---
 
@@ -38,7 +39,7 @@ Never modify these files unless executing an explicit, planned on-chain protocol
 - **`crates/client/`** provides the Rust SDK (native Groth16 prover, BIP-350 Bech32m `aud1...` addresses rejecting non-canonical `spend_pk` and low-order X25519 `view_pk` points, PQ symmetric `nk`-keyed self-memos, zero-indexer `CompactWalletStore`, unopinionated coin selection & multi-note consolidation planners `select_input_notes`/`plan_consolidation_pairs`/`plan_multi_note_spend`, `nk`-keyed Rendezvous HRW privacy-first ordinary Solana RPC scanner, `GlobalRootHistory` snapshot selection & uniform batched witness reconstruction, zero-crank auto-`OpenPage` planning, fallible `try_build_*` builders for Tags `0..=6` + builders for Tags `7..=9` including `PoolGuardian`/`VaultGuard`/`TripSoundnessCanary`, calibrated CU helpers, deterministic `DefiSessionKeypair`, Mode 1 `SelectiveDisclosureProof`, Mode 2 `FullViewingKey`, Mode 3 `ThresholdBalanceProof` (`audren-balance-proof/v1` live ZK proof of holdings & `>= X` threshold reusing `vk_id = 0` off-chain), and 21 LiteSVM suites). Note: HTTP gateway calls (`AudrenGatewayClient`) and Solana Transaction v1 (`0x81`) serialization live in TypeScript (`packages/sdk`), not Rust (`crates/client` has zero HTTP dependencies).
 - **`crates/audren-ffi/`** is the zero-panic UniFFI `0.32.2` native FFI facade (`86` zero-panic exports: `71` fallible `Result<_, AudrenFfiError>` + `15` pure infallible helpers, including PQ self-memos, `VaultGuard`/`PoolGuardian`/`TripSoundnessCanary`, `decayed_vault_guard_used`, `plan_multi_note_spend_ffi`, native 1-call Mode 3 holdings proving/planning/verification/challenge/header codecs, Token-2022 self-pay/hook helpers, and protocol-neutral `ExecViaEscrow` flags) over `crates/client` generating the Swift (`packages/swift/`) and Kotlin (`packages/kotlin/`) mobile SDKs with zero cryptographic re-implementation drift, plus the real-sBPFv3 cross-SDK LiteSVM integration suite (`cross_sdk_litesvm`).
 - **`spec/test-vectors.json`** is the single canonical cross-language conformance suite verified byte-for-byte by Rust (`audren-client` & `audren-ffi`), TypeScript (`@audren-xyz/sdk` & `@audren-xyz/sdk/prover`), Swift (`AudrenSDK`), and Kotlin (`xyz.audren.sdk`) on every CI run. Regenerate only intentionally via `AUDREN_REGEN_VECTORS=1 cargo test -p audren-client --release --test conformance_vectors`.
-- **`idl/`** owns deterministic Codama v1.8.0 and Anchor v0.30+ IDL generation (`idl/generate-idl.py`), `idl/security.json` version alignment, and the 19-check repo-wide zero-drift verifier (`idl/verify-idl.py`, including `llms.txt`/`llms-full.txt` source-parity checks), mirrored into `packages/sdk/`.
+- **`idl/`** owns deterministic Codama v1.8.0 and Anchor v0.30+ IDL generation (`idl/generate-idl.py`), `idl/security.json` version alignment, and the 20-check repo-wide zero-drift verifier (`idl/verify-idl.py`, including `llms.txt`/`llms-full.txt` source-parity and Post-Quantum Security Guide review-date/structure checks), mirrored into `packages/sdk/`.
 - **`packages/sdk/`** is the unified TypeScript ESM SDK published publicly on npm as **`@audren-xyz/sdk`** (`@audren-xyz/sdk` zero-WASM `"sideEffects": false` core + `@audren-xyz/sdk/idl` + `@audren-xyz/sdk/prover` WASM Groth16 prover, exposing `AudrenSwapRouter` across Jupiter/DFlow/OKX/Titan/Bedrock/bloXroute, `AudrenGatewayClient`, `AUDREN_DEFAULT_GATEWAY_URL`, and `AUDREN_DEFAULT_DEVNET_GATEWAY_URL`). `apps/web`, `apps/relay`, standalone `audren-xyz/gateway`, and `audren-xyz/examples` consume the published npm package; local gitignored `packages/sdk/dist/` is still built for `cross_sdk_litesvm`, `scripts/live-cluster-e2e.mjs`, and `scripts/upgrade-program.sh`. See [`packages/sdk/AGENTS.md`](packages/sdk/AGENTS.md#3-publishing--upgrading-audren-xyzsdk-on-npm) for the full npm publish & downstream upgrade workflow (token stored strictly in gitignored `.credentials/npm-publish.npmrc`).
 - **`packages/swift/`** (`AudrenSDK`, iOS 15+ / macOS 13+, `swift-tools-version: 5.10`) and **`packages/kotlin/`** (`xyz.audren:audren-sdk-kotlin`, Android API 24+ / JVM 21+, Gradle `9.7.1`) are the native mobile SDKs backed by `crates/audren-ffi`.
 - **`apps/relay/`** is an un-deployed open-source multi-cluster Cloudflare Worker template (retired from live production in favor of standalone **`audren-xyz/gateway`** at `gateway.audren.xyz` & `devnet-gateway.audren.xyz`); independent operators deploy the standalone **`audren-xyz/gateway`** repository (`audren-gateway/v1`, single-cluster per deployment, 4 fee models, 4 opt-in hooks, zero swap API keys required, 24-check `@audren-xyz/gateway-conformance`). See [`apps/relay/AGENTS.md`](apps/relay/AGENTS.md) and [`docs/DEPLOY_YOUR_OWN_RELAY.md`](docs/DEPLOY_YOUR_OWN_RELAY.md).
@@ -140,7 +141,7 @@ Every program change, release, and cluster upgrade MUST keep all six trust surfa
   - **Commit-1 CI Green Gate before Mainnet / immutable `v*` tag:** Never run `./scripts/upgrade-program.sh mainnet` or push an immutable `v*` tag until all 4 required `CI` jobs on Commit 1 are `completed / success` (`scripts/upgrade-program.sh` enforces this automatically via `require_commit_ci_green`).
   - **macOS runner queue recovery:** If `Swift (iOS/macOS) SDK Conformance` sits queued on `macos-latest` for >20 minutes without starting, check GitHub Actions status or re-run the stuck job (`gh run rerun <run-id> --failed`); never bypass required branch checks.
 - **`.github/dependabot.yml`:** Weekly grouped minor/patch updates across Cargo (`/`), npm (`/packages/sdk`, `/apps/relay`, `/apps/web`), and `github-actions`; ignores all `version-update:semver-major` bumps globally and ignores pinned `litesvm`, `agave-feature-set`, & `solana-address`. Isolated sBPFv3 manifests (`program/`, `tests/mock-router/`, `tests/mock-hook/`) are intentionally excluded from Dependabot.
-- **Cross-repo sync order:** When updating `audren`, always: (1) verify & push `audren` `main` (and wait for 4/4 `CI` green before Mainnet deploy / publishing `@audren-xyz/sdk` on npm), (2) deploy Cloudflare `apps/web` (and standalone `audren-xyz/gateway` Mainnet/Devnet workers) if changed, (3) sync `audren-xyz/gateway` (verify `cloudflare` tests, `< 150 KiB` gzipped bundle, `tools/screening-publisher`, and 24/24 `@audren-xyz/gateway-conformance`), (4) sync `audren-xyz/examples` (`(cd ../examples && cargo update --manifest-path rust/Cargo.toml -p audren-client -p audren-core -p audren-circuits)` + update `@audren-xyz/sdk` under `pnpm 10`, verify 4-language parity, push), (5) update `audren-xyz/.github` if release/protocol capabilities changed, (6) watch and validate **100% green per-job GitHub Actions runs across ALL 3 repositories** (`audren`, `gateway`, `examples`) plus live `Production Verification`.
+- **Cross-repo sync order:** When updating `audren`, always: (1) execute the **Mandatory Cryptographic & Post-Quantum Readiness Review Gate** (Section 11) whenever security posture, cryptographic dependencies, Solana/NIST/NSA/Cloudflare PQ status, or user-facing security docs are affected, (2) verify & push `audren` `main` (and wait for 4/4 `CI` green before Mainnet deploy / publishing `@audren-xyz/sdk` on npm), (3) deploy Cloudflare `apps/web` (and standalone `audren-xyz/gateway` Mainnet/Devnet workers) if changed, (4) sync `audren-xyz/gateway` (verify `cloudflare` tests, `< 150 KiB` gzipped bundle, `tools/screening-publisher`, and 24/24 `@audren-xyz/gateway-conformance`), (5) sync `audren-xyz/examples` (`(cd ../examples && cargo update --manifest-path rust/Cargo.toml -p audren-client -p audren-core -p audren-circuits)` + update `@audren-xyz/sdk` under `pnpm 10`, verify 4-language parity, push), (6) update `audren-xyz/.github` if release/protocol capabilities or security posture changed, (7) watch and validate **100% green per-job GitHub Actions runs across ALL 3 repositories** (`audren`, `gateway`, `examples`) plus live `Production Verification`.
 
 ---
 
@@ -237,3 +238,60 @@ pnpm --dir "$EXAMPLES_DIR/typescript" install --frozen-lockfile && pnpm --dir "$
 (cd "$EXAMPLES_DIR/swift/quickstart" && swift run -q)
 (cd "$EXAMPLES_DIR/kotlin/quickstart" && gradle -q run --no-daemon)
 ```
+
+---
+
+## 11. Mandatory Cryptographic & Post-Quantum Readiness Review Gate (NEVER SKIP)
+
+Cryptographic security and post-quantum readiness are **living, mission-critical surfaces** — never treat [`docs/CRYPTOGRAPHIC_RESPONSE.md`](docs/CRYPTOGRAPHIC_RESPONSE.md) or any web/repo quantum guidance as static boilerplate.
+
+**When this gate triggers (mandatory on EVERY occurrence):**
+- Any protocol, SDK, circuit, WASM prover, web app, or Gateway security review or release.
+- Any change to on-chain pause states, `PoolGuardian`, `VaultGuard`, upgrade authority, TLS/edge config, authentication modes, or memo/storage encryption.
+- Any new cryptanalysis result, government/standards advisory, Cloudflare PQC feature rollout, or Solana SIMD/post-quantum milestone.
+- Any user request touching security posture, audits, quantum readiness, or incident response.
+
+### 11.1 Mandatory Primary-Source Research Checklist (Do NOT Rely on Memory)
+
+Before updating or shipping any cryptographic or quantum-readiness guidance, actively verify current primary sources across all **4 external tracks**:
+
+1. **Standards & Government Advisories (NIST / NSA / IETF):**
+   - NIST PQC standards status (`FIPS 203` ML-KEM, `FIPS 204` ML-DSA, `FIPS 205` SLH-DSA, `FIPS 206` FN-DSA/Falcon finalization status) and `NIST IR 8547` / `SP 800-131A` deprecation timelines.
+   - NSA CNSA 2.0 & CISA advisories (e.g., `PP-26-4956` on 256-bit ECC, `EdDSA`, pairing-based cryptography, `RSA-3072` / `P-384` interim stopgaps, and `RFC 10024` hybrid TLS).
+2. **Solana Foundation / Anza / Firedancer Post-Quantum Roadmap:**
+   - Native Recovery Keys program (`Falcon-512`, `ML-DSA-44`, `SLH-DSA-128s`) activation status on Devnet/Testnet/Mainnet.
+   - `SIMD-0579` (`sol_keccak_p1600`) lifecycle status (`Idea` -> `Draft` -> `Review` -> `Accept` -> `Implement` -> `Active`) and any new PQ precompiles/syscalls.
+   - `Quantumglow` (`Ax` hash-based consensus) and `Ed25519-PoKoS` wallet migration milestones.
+3. **Edge Transport & WebPKI (Cloudflare / Browsers):**
+   - Live `TLS 1.3 + X25519MLKEM768` (`RFC 10024`) status across `audren.xyz`, `www.audren.xyz`, `gateway.audren.xyz`, and `devnet-gateway.audren.xyz`.
+   - Cloudflare inbound post-quantum WebPKI certificates (Merkle Tree Certificates / `ML-DSA`) and origin PQC status.
+4. **Cryptanalysis & Post-Quantum ZK Research:**
+   - Updated Shor's algorithm logical-qubit / Toffoli-gate estimates for 256-bit ECC (`secp256k1`, `Curve25519`, `P-256`) and pairing-friendly curves (`BN254` / `BLS12-381`), classical NFS/TNFS advances on BN254, and practical Solana-verifiable post-quantum proof systems (STARKs / hash-based / lattice ZK).
+
+### 11.2 Complete Synchronized Surface Inventory (Zero Drift Across All Repos)
+
+Never update one quantum/cryptographic file and leave others stale. Every review MUST audit and synchronize **all 13 canonical surfaces** across all 4 repositories together (mechanically enforced in `idl/verify-idl.py`):
+
+| # | Surface | Role & Required Parity |
+|---|---|---|
+| 1 | [`docs/CRYPTOGRAPHIC_RESPONSE.md`](docs/CRYPTOGRAPHIC_RESPONSE.md) | **Canonical Single Source of Truth** — update `**Last reviewed:** \`YYYY-MM-DD\``, update all posture/roadmap/playbook facts, and append new verified evidence to Section 6 (Primary-Source Research Ledger). |
+| 2 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | Section 5 post-quantum security & cryptographic migration boundary matches SSOT. |
+| 3 | [`SECURITY.md`](SECURITY.md) | On-chain safeguards, PQ boundaries, and link to `docs/CRYPTOGRAPHIC_RESPONSE.md` stay exact. |
+| 4 | [`README.md`](README.md) | Top-level cryptographic resilience summary & docs map stay accurate. |
+| 5 | [`docs/DEPLOYMENTS.md`](docs/DEPLOYMENTS.md) & [`docs/DEPLOY_YOUR_OWN_RELAY.md`](docs/DEPLOY_YOUR_OWN_RELAY.md) | Live `PoolGuardian`/`VaultGuard` registers, Gateway TLS `RFC 10024`, `AUTH_MODE="apikey"`, and Solana PQ Recovery Keys guidance match SSOT. |
+| 6 | SDK READMEs: [`crates/client/README.md`](crates/client/README.md), [`packages/sdk/README.md`](packages/sdk/README.md), [`packages/swift/README.md`](packages/swift/README.md), [`packages/kotlin/README.md`](packages/kotlin/README.md) | Post-quantum self-memo, decoy, and classical boundary notes match SSOT across all 4 languages. |
+| 7 | [`apps/web/components/ArchitectureExperience.tsx`](apps/web/components/ArchitectureExperience.tsx) | `QUANTUM_MATRIX`, `#quantum-readiness` cards, and displayed `Last reviewed:` date stay **byte-for-byte date-synced** with `docs/CRYPTOGRAPHIC_RESPONSE.md` (enforced by `idl/verify-idl.py`). |
+| 8 | [`apps/web/lib/faq-data.ts`](apps/web/lib/faq-data.ts) | `quantum-readiness` and `quantum-user-action` FAQs match SSOT in plain English (zero PRD jargon). |
+| 9 | [`apps/web/components/PrivacyExperience.tsx`](apps/web/components/PrivacyExperience.tsx), [`apps/web/components/DevelopersExperience.tsx`](apps/web/components/DevelopersExperience.tsx), [`apps/web/components/GatewaysExperience.tsx`](apps/web/components/GatewaysExperience.tsx), [`apps/web/components/LandingExperience.tsx`](apps/web/components/LandingExperience.tsx), [`apps/web/components/SiteFooter.tsx`](apps/web/components/SiteFooter.tsx) & [`apps/web/app/terms/page.tsx`](apps/web/app/terms/page.tsx) | Local storage (`nk-v2`), PQ self-memo HNDL boundaries, operator/developer security guidance, site-wide footer links, mutable upgrade authority, and `PoolGuardian`/`VaultGuard`/`PAUSE_HARD_FREEZE` disclosures match SSOT. |
+| 10 | [`apps/web/public/llms.txt`](apps/web/public/llms.txt) & [`apps/web/public/llms-full.txt`](apps/web/public/llms-full.txt) | AI-agent summary, Section 9 cryptographic/PQ boundaries, and `Last reviewed:` date match SSOT (enforced by `idl/verify-idl.py`). |
+| 11 | `audren-xyz/gateway/SECURITY.md` & `audren-xyz/gateway/AGENTS.md` | Gateway TLS `1.3 + X25519MLKEM768` (`RFC 10024`), `AUTH_MODE="apikey"` SHA-256 guidance, `VaultGuard` pre-flight, and SSOT link stay synchronized. |
+| 12 | `audren-xyz/examples/README.md` | Example post-quantum readiness & encrypted seed backup note matches SSOT. |
+| 13 | `audren-xyz/.github/SECURITY.md` & `audren-xyz/.github/profile/README.md` | Org-wide security policy and org README stay aligned with SSOT. |
+
+### 11.3 User-First Presentation Standard (No PRD Smell)
+
+- **Write for users first, operators second:** Put plain-English posture (*"What is quantum-safe today vs. what is still classical"*) and role-based action checklists (*Wallet Users*, *Institutions & Verifiers*, *Gateway Operators*) at the top; place operator playbooks, CLI commands, and research ledgers cleanly below.
+- **Zero internal PRD formatting in public docs:** Never use `P0`/`P1`/`P2` headings, `"Standby"` titles, or `"Pre-Approved User Communication Templates"` in public-facing security guides (`idl/verify-idl.py` enforces this mechanically on `docs/CRYPTOGRAPHIC_RESPONSE.md`).
+- **Radical cryptographic honesty:** Never imply BN254 Groth16 soundness is post-quantum, never imply wrapping a PQ signature inside a BN254 SNARK fixes outer soundness, never claim Solana L1 PQ upgrades solve Audren's SNARK boundary, and never present an `Idea`-stage SIMD or in-development FIPS standard as shipped.
+- **Zero-slop web gate:** All updates to `apps/web` (`ArchitectureExperience.tsx`, `faq-data.ts`, `PrivacyExperience.tsx`, `terms/page.tsx`) MUST pass `pnpm --dir apps/web check`, `e2e:audit`, and the zero-slop HTML/CSS gate (zero `<strong>`, zero rendered em-dashes `—`, zero bold/italic/uppercase CSS).
+

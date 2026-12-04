@@ -2,7 +2,7 @@
 
 > **Scope:** `apps/relay` is the bundled multi-cluster Cloudflare Worker relayer in `audren`. Standalone Gateway v1 (`audren-gateway/v1`) development, operator compliance/commercial hooks, signed OFAC screening, and the 24-check conformance suite live in **[`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)**. Keep `apps/relay` passing `idl/verify-idl.py` and CI.
 
-Read the root [`AGENTS.md`](../../AGENTS.md) first. On-chain wire layouts and instruction tags are owned by `crates/audren-core/` and `program/`.
+Read the root [`AGENTS.md`](../../AGENTS.md) first (including Section 11's **Mandatory Cryptographic & Post-Quantum Readiness Review Gate** whenever TLS, auth, key-rotation, `VaultGuard`, or pause behavior changes). On-chain wire layouts and instruction tags are owned by `crates/audren-core/` and `program/`.
 
 ## 1. Prerequisites & Architectural Boundaries
 
