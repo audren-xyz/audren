@@ -29,7 +29,7 @@ Read the root [`AGENTS.md`](../../AGENTS.md) first. On-chain wire layouts and co
 
 ## 3. Publishing & Upgrading `@audren-xyz/sdk` on npm
 
-Never print or commit `.credentials/npm-publish.npmrc` or `.credentials/npm-owner.json` (both are gitignored under `.credentials/`).
+Store npm publish tokens strictly outside git (via `npm login` or a `chmod 600` userconfig file passed through `NPM_CONFIG_USERCONFIG` / `--userconfig`); never print, commit, or document private token paths or publisher accounts in tracked files.
 
 ### A. Publishing a New Release to npm
 
@@ -44,11 +44,12 @@ Never print or commit `.credentials/npm-publish.npmrc` or `.credentials/npm-owne
    CI=1 npx --yes pnpm@10 --dir packages/sdk test
    (cd packages/sdk && npm pack --dry-run)   # confirm ONLY dist/, idl/, wasm/, README.md, LICENSE, package.json
    ```
-3. **Verify publisher token & publish publicly to `@audren-xyz`:**
+3. **Verify npm auth & publish publicly to `@audren-xyz`:**
    ```bash
-   npm --userconfig .credentials/npm-publish.npmrc whoami   # expected: audren-publisher
-   (cd packages/sdk && npm --userconfig ../../.credentials/npm-publish.npmrc publish --access public)
+   npm whoami
+   (cd packages/sdk && npm publish --access public)
    ```
+   *(If using an isolated granular-token `.npmrc` outside git, export `NPM_CONFIG_USERCONFIG=/path/to/your.npmrc` before running the commands above.)*
 4. **Confirm public registry propagation & clean-room install:**
    ```bash
    npm view @audren-xyz/sdk@<version> name version dist.tarball license
@@ -79,8 +80,6 @@ CI=1 npx --yes pnpm@10 --dir ../gateway/spec/conformance typecheck && CI=1 npx -
 CI=1 npx --yes pnpm@10 --dir ../examples/typescript update @audren-xyz/sdk --latest
 AUDREN_REPO_DIR="$(pwd)" CI=1 npx --yes pnpm@10 --dir ../examples/typescript quickstart
 ```
-
-- **Token rotation:** The granular automation token in `.credentials/npm-publish.npmrc` (scoped strictly to `@audren-xyz` publish with zero org-management privileges) expires `2026-12-29`. Rotate it under `https://www.npmjs.com/settings/audren-publisher/tokens` before expiry and replace `.credentials/npm-publish.npmrc` (`chmod 600`).
 
 ## 4. Verification
 

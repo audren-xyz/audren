@@ -20,10 +20,11 @@ set -euo pipefail
 #      and `security.json`), requiring a clean pushed commit and deterministic Docker build
 #      (`build-verifiable`) unless `ALLOW_UNVERIFIED_DEPLOY=1`.
 #
-# Configuration is read strictly from environment variables or gitignored `.credentials/operator.env`:
+# Configuration is read strictly from environment variables (or an operator-supplied `AUDREN_ENV_FILE`):
+#   AUDREN_ENV_FILE      - Optional path to a local shell env file
 #   MAINNET_RPC_URL      - Solana Mainnet RPC URL
 #   DEVNET_RPC_URL       - Solana Devnet RPC URL
-#   AUDREN_KEYPAIR_PATH  - Upgrade authority / fee payer keypair JSON (default: .credentials/funder.json)
+#   AUDREN_KEYPAIR_PATH  - Upgrade authority / fee payer keypair JSON (default: ~/.config/solana/id.json)
 #   AUDREN_PROGRAM_ID    - Target program ID (default: AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3)
 #   AUDREN_SO_PATH       - Optional explicit path to sBPFv3 `.so` artifact
 #
@@ -41,9 +42,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-if [[ -f "$ROOT/.credentials/operator.env" ]]; then
-  # shellcheck disable=SC1091
-  source "$ROOT/.credentials/operator.env"
+if [[ -n "${AUDREN_ENV_FILE:-}" && -f "$AUDREN_ENV_FILE" ]]; then
+  # shellcheck disable=SC1090
+  source "$AUDREN_ENV_FILE"
 fi
 
 if [[ -d "$HOME/.cargo/bin" && ":$PATH:" != *":$HOME/.cargo/bin:"* ]]; then
@@ -62,7 +63,7 @@ PROGRAM_LIB_NAME="audren"
 PROGRAM_WORKSPACE_PATH="program"
 
 PROGRAM_ID="${AUDREN_PROGRAM_ID:-AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3}"
-KEYPAIR="${AUDREN_KEYPAIR_PATH:-$ROOT/.credentials/funder.json}"
+KEYPAIR="${AUDREN_KEYPAIR_PATH:-$HOME/.config/solana/id.json}"
 VERIFIABLE_SO_PATH="$ROOT/program/target/deploy/audren.so"
 VERIFIABLE_META_PATH="$ROOT/program/target/deploy/audren.verifiable.json"
 LOCAL_SO_PATH="$ROOT/target/deploy/audren.so"

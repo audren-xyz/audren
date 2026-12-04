@@ -1007,6 +1007,23 @@ def main() -> None:
             f"{guide_ref_path} must reference docs/CRYPTOGRAPHIC_RESPONSE.md"
         )
 
+    # 20b. Ensure public tracked files never advertise private maintainer credential filenames or internal bot accounts
+    private_ops_re = re.compile(
+        r"(audren-publisher|npm-publish\.npmrc|npm-owner\.json|program-account-keypair\.json|"
+        r"\.credentials/operator\.env|\.credentials/funder\.json|\.credentials/relayer-)"
+    )
+    for path in ROOT.rglob("*"):
+        if not path.is_file() or path.suffix not in {".md", ".txt", ".sh", ".mjs", ".ts", ".tsx", ".py", ".json", ".jsonc", ".yml", ".yaml", ".example"}:
+            continue
+        if any(part in skip_dirs for part in path.parts):
+            continue
+        if path == Path(__file__).resolve():
+            continue
+        m_priv = private_ops_re.search(path.read_text(encoding="utf-8", errors="ignore"))
+        assert not m_priv, (
+            f"Private local maintainer path/account `{m_priv.group(0)}` leaked into public file {path.relative_to(ROOT)}"
+        )
+
     print(
         f"verify-idl: ok (v{prog_version}, {len(ix_tags)} instructions, {len(expected_sizes)} accounts, "
         f"{len(pda_prefixes)} PDAs ({len(seen_pda_to_acc)} linked in ixs), {len(core_errs)} errors, "

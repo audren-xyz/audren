@@ -1,17 +1,18 @@
 /**
  * Idempotent bootstrap script for self-hosted Audren Relay wallets (Mainnet + Devnet).
  *
- * 1. Generates dedicated Ed25519 keypairs (if not already present) saved at:
- *      - .credentials/relayer-mainnet.json (mode 0600, gitignored)
- *      - .credentials/relayer-devnet.json  (mode 0600, gitignored)
- * 2. Funds Mainnet Relayer to >= 0.10 SOL from AUDREN_KEYPAIR_PATH
+ * 1. Generates dedicated Ed25519 keypairs (if not already present) under `AUDREN_KEYS_DIR`
+ *    (default: `~/.config/audren-relay`, mode 0600, strictly outside git):
+ *      - `mainnet-payer.json`
+ *      - `devnet-payer.json`
+ * 2. Funds Mainnet Relayer to >= 0.10 SOL from `AUDREN_KEYPAIR_PATH`
  *    and idempotently pre-opens its WSOL + USDC ATAs so common pairs collect fees at 0 ATA rent
  *    (while `audren-relay` dynamically handles ANY SPL / Token-2022 mint).
- * 3. Funds Devnet Relayer to >= 0.25 SOL on Devnet if DEVNET_RPC_URL is set.
+ * 3. Funds Devnet Relayer to >= 0.25 SOL on Devnet if `DEVNET_RPC_URL` is set.
  *
  * Usage:
  *   MAINNET_RPC_URL="https://your-mainnet-rpc" \
- *   AUDREN_KEYPAIR_PATH=".credentials/funder.json" \
+ *   AUDREN_KEYPAIR_PATH="$HOME/.config/solana/id.json" \
  *   npx tsx scripts/bootstrap-relayer.ts
  *
  * NEVER prints secret key bytes to stdout/stderr.
@@ -20,8 +21,8 @@
 import { ed25519 } from '@noble/curves/ed25519.js'
 import { randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import path, { dirname } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import {
   CLASSIC_TOKEN_PROGRAM_ID,
   SYSTEM_PROGRAM_ID,
@@ -40,8 +41,7 @@ import {
 import { fetchBalance, fetchMultipleAccounts, rpcCall, waitForConfirmation } from '../src/solana/rpc'
 import type { SolanaInstruction } from '../src/types'
 
-const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..')
-const CREDS_DIR = process.env.AUDREN_CREDENTIALS_DIR ?? path.join(REPO_ROOT, '.credentials')
+const KEYS_DIR = process.env.AUDREN_KEYS_DIR ?? path.join(homedir(), '.config', 'audren-relay')
 
 function requireEnv(name: string): string {
   const val = process.env[name]?.trim()
@@ -51,9 +51,9 @@ function requireEnv(name: string): string {
 
 const MAINNET_RPC = requireEnv('MAINNET_RPC_URL')
 const DEVNET_RPC = process.env.DEVNET_RPC_URL?.trim() || null
-const FUNDER_PATH = process.env.AUDREN_KEYPAIR_PATH ?? path.join(CREDS_DIR, 'funder.json')
-const MAINNET_KEY_PATH = path.join(CREDS_DIR, 'relayer-mainnet.json')
-const DEVNET_KEY_PATH = path.join(CREDS_DIR, 'relayer-devnet.json')
+const FUNDER_PATH = process.env.AUDREN_KEYPAIR_PATH ?? path.join(homedir(), '.config', 'solana', 'id.json')
+const MAINNET_KEY_PATH = path.join(KEYS_DIR, 'mainnet-payer.json')
+const DEVNET_KEY_PATH = path.join(KEYS_DIR, 'devnet-payer.json')
 
 function loadOrCreateKeypair(path: string): {
   secret32: Uint8Array

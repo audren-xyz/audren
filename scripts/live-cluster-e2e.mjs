@@ -27,10 +27,11 @@
  *      Tag 8 actions 4 & 5 via `toV1Instruction` + `compileV1Message`)
  *
  * Reads `DEVNET_RPC_URL` / `MAINNET_RPC_URL` and `AUDREN_KEYPAIR_PATH` from environment
- * (or gitignored `.credentials/operator.env` / `.credentials/funder.json`). Never logs secrets.
+ * (default keypair: `~/.config/solana/id.json`; optional `AUDREN_ENV_FILE`). Never logs secrets.
  */
 
 import { readFileSync, existsSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -124,8 +125,8 @@ const ALT_EXTEND_BATCH_SIZE = 25;
 const ALT_META_SIZE = 56;
 
 function loadOperatorEnv() {
-  const envPath = path.join(ROOT, '.credentials', 'operator.env');
-  if (!existsSync(envPath)) return;
+  const envPath = process.env.AUDREN_ENV_FILE?.trim();
+  if (!envPath || !existsSync(envPath)) return;
   for (const rawLine of readFileSync(envPath, 'utf8').split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith('#')) continue;
@@ -179,7 +180,7 @@ if (base58Decode(PROGRAM_ID).byteLength !== 32) {
 const RPC_URL = CLUSTER === 'mainnet' ? process.env.MAINNET_RPC_URL : process.env.DEVNET_RPC_URL;
 if (!RPC_URL) throw new Error(`Missing ${CLUSTER.toUpperCase()}_RPC_URL`);
 
-const KEYPAIR_PATH = process.env.AUDREN_KEYPAIR_PATH || path.join(ROOT, '.credentials', 'funder.json');
+const KEYPAIR_PATH = process.env.AUDREN_KEYPAIR_PATH || path.join(homedir(), '.config', 'solana', 'id.json');
 const keyBytes = Uint8Array.from(JSON.parse(readFileSync(KEYPAIR_PATH, 'utf8')));
 const secret32 = keyBytes.subarray(0, 32);
 const payerPubkey = ed25519.getPublicKey(secret32);

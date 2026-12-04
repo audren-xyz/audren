@@ -84,5 +84,5 @@ gradle -p packages/kotlin test --rerun-tasks      # JDK 21 + Gradle 9.7.1 (no wr
 
 - Branch protection on `main` requires all 4 CI jobs (`Zero-Drift & Docs Verification`, `Rust Circuits, sBPFv3, SDK, FFI & Kotlin (Android/JVM)`, `Swift (iOS/macOS) SDK Conformance`, `TypeScript SDK, Relayer & Web App Build`) to pass.
 - Keep pull requests focused and include tests for new behavior or bug fixes.
-- Never commit private keypairs, `.credentials/`, `wrangler.prod.jsonc`, `.dev.vars`, private RPC URLs, or personal Cloudflare account IDs.
+- Never commit private keypairs, local credential directories, `.npmrc` token files, `wrangler.prod.jsonc`, `.dev.vars`, private RPC URLs, or personal Cloudflare account IDs.
 - All changes are licensed under [Apache-2.0](LICENSE).

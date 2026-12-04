@@ -206,12 +206,14 @@ Applies to all 4 Workers Custom Domain hostnames: `audren.xyz`, `www.audren.xyz`
    - **Emergency raw Agave `4.3.0` two-step RPC deploy** *(explicitly enforces Agave `>= 3.x` required for sBPFv3 ELFs)*:
      ```bash
      # From an isolated emergency branch (e.g. emergency/v1.6.0-freeze) rejecting Tag 3/5/6 while preserving accounts:
-     source .credentials/operator.env
+     # Ensure MAINNET_RPC_URL and AUDREN_KEYPAIR_PATH are exported in your local shell environment.
+     : "${MAINNET_RPC_URL:?Set MAINNET_RPC_URL}"
+     : "${AUDREN_KEYPAIR_PATH:?Set AUDREN_KEYPAIR_PATH to the upgrade authority keypair JSON}"
      SOLANA_BIN="${AUDREN_SOLANA_BIN:-$( (ls -1d "$HOME"/.local/share/solana/install/releases/4.*/solana-release/bin/solana) 2>/dev/null | sort -V | tail -n1 )}"
      SOLANA_BIN="${SOLANA_BIN:-$(command -v solana)}"
      SOLANA_KEYGEN_BIN="$(dirname "$SOLANA_BIN")/solana-keygen"
      "$SOLANA_BIN" --version | grep -Eq 'solana-cli [3-9]\.' || { echo "Need Agave >= 3.x CLI for sBPFv3"; exit 1; }
-     KEYPAIR="${AUDREN_KEYPAIR_PATH:-.credentials/funder.json}"
+     KEYPAIR="$AUDREN_KEYPAIR_PATH"
 
      TMP_FREEZE="$(mktemp -d /tmp/audren-freeze.XXXXXX)"
      python3 scripts/build-sbf.py --offline --manifest-path program/Cargo.toml --sbf-out-dir "$TMP_FREEZE"

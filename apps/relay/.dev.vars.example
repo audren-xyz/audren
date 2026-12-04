@@ -6,9 +6,10 @@
 # --- Required for Mainnet relaying ---
 MAINNET_RPC_URL="https://YOUR-SOLANA-MAINNET-RPC-ENDPOINT/"
 # Base64-encoded 32-byte Ed25519 seed (or 64-byte Solana CLI keypair bytes).
-# Generate one cleanly:
-#   solana-keygen new --no-bip39-passphrase -o .credentials/relayer-mainnet.json
-#   node -e "const k=JSON.parse(require('fs').readFileSync('.credentials/relayer-mainnet.json','utf8')); console.log(Buffer.from(k.slice(0,32)).toString('base64'))"
+# Generate one cleanly outside git:
+#   umask 077 && mkdir -p ~/.config/audren-relay
+#   solana-keygen new --no-bip39-passphrase -o ~/.config/audren-relay/mainnet-payer.json
+#   node -e "const k=JSON.parse(require('fs').readFileSync(process.env.HOME+'/.config/audren-relay/mainnet-payer.json','utf8')); console.log(Buffer.from(k.slice(0,32)).toString('base64'))"
 MAINNET_RELAYER_SECRET_B64=""
 
 # --- Optional: enable Devnet relaying ---

@@ -31,7 +31,7 @@ python3 scripts/build-sbf.py --check-elf target/deploy/audren.so
 Single authoritative entrypoint for building verifiable Mainnet binaries, upgrading Devnet/Mainnet, running idempotent `[1c]` Pool #0 `InitRootHistory`, syncing on-chain Solana Program Metadata (`idl` + `security`), submitting & polling OtterSec Verified Builds (`verify.osec.io`), cutting immutable `v<version>` GitHub Releases, and auditing live clusters.
 
 - **Prerequisite for `devnet`/`mainnet` (unless `SKIP_INIT_ROOT_HISTORY=1`):** `packages/sdk/dist/` must be built first (`pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk build`) because `upgrade-program.sh` runs a preflight check on `@audren-xyz/sdk` + `@noble/curves` before executing step `[1c]` `InitRootHistory`.
-- **Credentials:** Sources gitignored `.credentials/operator.env` automatically if present. Never prints secrets.
+- **Credentials:** Reads standard environment variables (`MAINNET_RPC_URL`, `DEVNET_RPC_URL`, `AUDREN_KEYPAIR_PATH`), or sources an operator-supplied env file when `AUDREN_ENV_FILE` is set. Never prints secrets.
 
 ### Subcommands (All 9)
 
@@ -47,13 +47,14 @@ Single authoritative entrypoint for building verifiable Mainnet binaries, upgrad
 | `release [--commit <sha>]` | Requires green GitHub Actions `CI` (`require_commit_ci_green`); cuts annotated `v<version>` tag and publishes GitHub Release with `audren.so`, `.sha256`, `audren_joinsplit.pk`, `transcript.json`, IDLs, and `security.json` |
 | `check <devnet\|mainnet>` | Read-only audit: checks deployed executable hash, on-chain `idl` & `security` Program Metadata parity, OtterSec `is_verified: true`, `apps/web/lib/protocol.ts` / `docs/DEPLOYMENTS.md` parity, and (on Mainnet) GitHub Release `v<version>` 7-asset & `audren.so.sha256` parity + org/repo metadata |
 
-### Environment Variables (All 15)
+### Environment Variables
 
 | Variable | Default / Purpose |
 |---|---|
-| `MAINNET_RPC_URL` | Required for Mainnet subcommands (from env or `.credentials/operator.env`) |
+| `AUDREN_ENV_FILE` | Optional path to a local shell env file to source before execution |
+| `MAINNET_RPC_URL` | Required for Mainnet subcommands |
 | `DEVNET_RPC_URL` | Required for Devnet subcommands |
-| `AUDREN_KEYPAIR_PATH` | Upgrade authority / fee-payer keypair JSON (default: `.credentials/funder.json`) |
+| `AUDREN_KEYPAIR_PATH` | Upgrade authority / fee-payer keypair JSON (default: `~/.config/solana/id.json`) |
 | `AUDREN_PROGRAM_ID` | Target program ID (default: `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`) |
 | `AUDREN_SO_PATH` | Optional explicit path to sBPFv3 `.so` binary |
 | `AUDREN_SOLANA_BIN` | Optional explicit path to `solana` CLI binary |
@@ -71,7 +72,7 @@ Single authoritative entrypoint for building verifiable Mainnet binaries, upgrad
 
 ## 3. `scripts/live-cluster-e2e.mjs` — Live Cluster Pool Bootstrap, ALT Creator & E2E Suite
 
-Runs real Solana Transaction v1 (`0x81`) flows against Devnet or Mainnet using `@audren-xyz/sdk` + `@audren-xyz/sdk/prover` (WASM). Requires `packages/sdk` built (`dist/`) and reads `DEVNET_RPC_URL` / `MAINNET_RPC_URL` and `AUDREN_KEYPAIR_PATH` (or `.credentials/operator.env` / `.credentials/funder.json`).
+Runs real Solana Transaction v1 (`0x81`) flows against Devnet or Mainnet using `@audren-xyz/sdk` + `@audren-xyz/sdk/prover` (WASM). Requires `packages/sdk` built (`dist/`) and reads `DEVNET_RPC_URL` / `MAINNET_RPC_URL` and `AUDREN_KEYPAIR_PATH` (default: `~/.config/solana/id.json`; optionally set `AUDREN_ENV_FILE` to load a local env file).
 
 | Flag / Env Var | Purpose |
 |---|---|
