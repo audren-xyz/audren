@@ -10,7 +10,7 @@
 
 <p>
   <a href="https://github.com/audren-xyz/audren/actions/workflows/ci.yml"><img src="https://github.com/audren-xyz/audren/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://github.com/audren-xyz/audren/releases/tag/v1.6.0"><img src="https://img.shields.io/badge/release-v1.6.0-121210" alt="Release v1.6.0" /></a>
+  <a href="https://github.com/audren-xyz/audren/releases/tag/v1.7.0"><img src="https://img.shields.io/badge/release-v1.7.0-121210" alt="Release v1.7.0" /></a>
   <a href="https://explorer.solana.com/address/AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3/verified-build"><img src="https://img.shields.io/badge/Solana%20Verified%20Build-sBPFv3-184433" alt="Solana Verified Build" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-434039" alt="Apache-2.0 License" /></a>
   <a href="https://audren.xyz"><img src="https://img.shields.io/badge/app-audren.xyz-C83E2B" alt="audren.xyz" /></a>
@@ -87,16 +87,17 @@ const gateway = new AudrenGatewayClient('https://gateway.myapp.com', { holdingsP
        • Unified canonical `vault_auth` ATAs (SOL=WSOL), NullifierPDA + NullifierPage, ExecViaEscrow firewall & atomic WSOL unwrap
 ```
 
-## Official SDKs (4 Languages, 1 Shared Conformance Spec)
+## Official SDKs (4 Languages, 1 Shared Conformance Spec) + `#![no_std]` Program CPI
 
-All four official Audren SDKs follow a **2-tier unopinionated architecture** — deterministic low-level protocol primitives (`keys & Bech32m aud1... addresses`, `14 PDAs & zero-copy decoders`, `GlobalRootHistory` snapshot selection, `auto-OpenPage` planning & tight CU helpers, `BN254 Groth16 prover & 10 instruction builders`, and `Mode 1 receipts, Mode 2 FVK & Mode 3 live ZK holdings proofs`) paired with opt-in wallet/DeFi planners (`selectInputNotes` / `planMultiNoteSpend` coin selection & multi-note consolidation, `AudrenSwapRouter` + `discoverIntermediateEscrowAtas`) without imposing a fixed wallet UX, RPC vendor, or gateway — and are verified byte-for-byte in CI against [`spec/test-vectors.json`](spec/test-vectors.json). Rust and TypeScript additionally ship the full batched ordinary-RPC `CompactWalletStore` sync engine & `nk`-rooted Rendezvous (HRW) decoy-padded Merkle witness builder; TypeScript (`@audren-xyz/sdk`) also ships the pure-JS `@noble/curves/bn254` Mode 3 holdings verifier (zero WASM), HTTP `AudrenGatewayClient`, and Solana Transaction v1 (`0x81`) compiler, while Swift and Kotlin expose `86` zero-panic UniFFI exports (`71` fallible + `15` infallible) proving natively from a prepared `4,611 B` witness and via 1-call Mode 3 store proving:
+All four official Audren SDKs follow a **2-tier unopinionated architecture** — deterministic low-level protocol primitives (`keys & Bech32m aud1... addresses`, `15 PDAs & zero-copy decoders`, `GlobalRootHistory` snapshot selection, `auto-OpenPage` planning & tight CU helpers, `BN254 Groth16 prover & 11 instruction builders`, and `Mode 1 receipts, Mode 2 FVK & Mode 3 live ZK holdings proofs`) paired with opt-in wallet/DeFi planners (`selectInputNotes` / `planMultiNoteSpend` coin selection & multi-note consolidation with `excludeNullifiers`, `AudrenSwapRouter` + `discoverIntermediateEscrowAtas`) without imposing a fixed wallet UX, RPC vendor, or gateway — and are verified byte-for-byte in CI against [`spec/test-vectors.json`](spec/test-vectors.json). External Solana programs can CPI directly into Audren via the zero-allocation `#![no_std]` [`crates/audren-cpi/`](crates/audren-cpi/README.md) crate (`Deposit` `0x10 SEPARATE_RENT_PAYER` & `0x20 DYNAMIC_MEMO`, `OpenPage`, `ArchiveRoot`). Rust and TypeScript additionally ship the full batched ordinary-RPC `CompactWalletStore` sync engine & `nk`-rooted Rendezvous (HRW) decoy-padded Merkle witness builder; TypeScript (`@audren-xyz/sdk`) also ships the pure-JS `@noble/curves/bn254` Mode 3 holdings verifier (zero WASM, with `RootCheckpoint` support), `@audren-xyz/sdk/worker` browser prover client, `scanRecentNotesTip`, `planProactiveOpenPages`, HTTP `AudrenGatewayClient`, and Solana Transaction v1 (`0x81`) compiler, while Swift and Kotlin expose `92` zero-panic UniFFI exports proving natively from a prepared `4,611 B` witness and via 1-call Mode 3 store proving:
 
 | Language | Package Path | Engine | Target Runtime | Local Proof Speed (`17,861` R1CS) |
 |---|---|---|---|---|
 | **Rust** | [`crates/client/`](crates/client/README.md) | Native `audren-circuits` (`ark-groth16`) | Services, CLIs, bots, validators | ~90–140 ms |
-| **TypeScript** | [`packages/sdk/`](packages/sdk/README.md) (`@audren-xyz/sdk` + `@audren-xyz/sdk/prover`) | Zero-WASM pure-TS Poseidon core + `audren_circuits.wasm` (`2.4 MB`) | Browsers, Node 22+, Cloudflare Workers | ~2.0 s |
-| **Swift (iOS / macOS)** | [`packages/swift/`](packages/swift/README.md) (`AudrenSDK`) | UniFFI (`86` exports) over `crates/audren-ffi` (`audren-client`) | iOS 15+, macOS 13+ (`XCFramework` / SwiftPM) | ~120 ms |
-| **Kotlin (Android / JVM)** | [`packages/kotlin/`](packages/kotlin/README.md) (`xyz.audren.sdk`) | UniFFI + JNA (`86` exports) over `crates/audren-ffi` (`audren-client`) | Android API 24+ (`jniLibs`), JVM 21+ | ~120 ms |
+| **Rust Program CPI** | [`crates/audren-cpi/`](crates/audren-cpi/README.md) | `#![no_std]` zero-alloc wire encoders + Pinocchio CPI | Solana sBPFv3 programs | N/A (`Deposit` / `OpenPage` / `ArchiveRoot`) |
+| **TypeScript** | [`packages/sdk/`](packages/sdk/README.md) (`@audren-xyz/sdk` + `/prover` + `/worker` + `/idl`) | Zero-WASM pure-TS Poseidon core + `audren_circuits.wasm` (`2.4 MB`) | Browsers, Node 22+, Cloudflare Workers | ~2.0 s |
+| **Swift (iOS / macOS)** | [`packages/swift/`](packages/swift/README.md) (`AudrenSDK`) | UniFFI (`92` exports) over `crates/audren-ffi` (`audren-client`) | iOS 15+, macOS 13+ (`XCFramework` / SwiftPM) | ~120 ms |
+| **Kotlin (Android / JVM)** | [`packages/kotlin/`](packages/kotlin/README.md) (`xyz.audren.sdk`) | UniFFI + JNA (`92` exports) over `crates/audren-ffi` (`audren-client`) | Android API 24+ (`jniLibs`), JVM 21+ | ~120 ms |
 
 Runnable examples for all 4 languages live in [`audren-xyz/examples`](https://github.com/audren-xyz/examples).
 
@@ -104,23 +105,25 @@ Runnable examples for all 4 languages live in [`audren-xyz/examples`](https://gi
 
 ```text
 program/                On-chain sBPFv3 Solana program (#![no_std], pinocchio 0.12.0, groth16-solana; see program/AGENTS.md)
-crates/audren-core/     #![no_std] account layouts, 14 PDA seeds, 10 tags, tight CU budgets & 34 AudrenError codes
+crates/audren-core/     #![no_std] account layouts, 15 PDA seeds, 11 tags, tight CU budgets & 34 AudrenError codes
+crates/audren-cpi/      #![no_std] zero-alloc wire encoders & Pinocchio CPI wrappers for Solana programs
 crates/audren-circuits/ BN254 Groth16 JoinSplit4AryCircuit (17,861 R1CS), VK codegen, ceremony CLI & wasm32 prover
-crates/client/          Rust SDK (prover, CompactWalletStore, RPC scanner, Mode 3 holdings proofs, ExecViaEscrow, 21 LiteSVM E2E suites)
-crates/audren-ffi/      UniFFI native FFI layer (86 zero-panic exports) backing Swift & Kotlin + cross-SDK LiteSVM harness
-packages/sdk/           TypeScript SDK (@audren-xyz/sdk zero-WASM core + @audren-xyz/sdk/idl + @audren-xyz/sdk/prover WASM prover; see packages/sdk/AGENTS.md)
+crates/client/          Rust SDK (prover, CompactWalletStore, RPC scanner, Mode 3 holdings proofs, ExecViaEscrow, 24 LiteSVM E2E suites)
+crates/audren-ffi/      UniFFI native FFI layer (92 zero-panic exports) backing Swift & Kotlin + cross-SDK LiteSVM harness
+packages/sdk/           TypeScript SDK (@audren-xyz/sdk zero-WASM core + /idl + /prover WASM prover + /worker browser client; see packages/sdk/AGENTS.md)
 packages/swift/         Swift SDK (AudrenSDK SwiftPM package + iOS XCFramework; see packages/swift/AGENTS.md)
 packages/kotlin/        Kotlin SDK (xyz.audren.sdk Gradle/JVM + Android jniLibs; see packages/kotlin/AGENTS.md)
-ceremony/               Verifiable BGM17 Phase-2 transcript (`transcript.json`) and independent verification guide
+ceremony/               Verifiable BGM17 Phase-2 transcript (`transcript.json`), open `vk_id = 1` ceremony runbook & verification guide
 spec/                   Canonical cross-language conformance vectors (`spec/test-vectors.json`)
 idl/                    Published Codama v1.8.0 & Anchor v0.30+ IDLs, `security.json`, generator & zero-drift verifier
 apps/relay/             Bundled multi-cluster Cloudflare Worker relayer (standalone operators clone audren-xyz/gateway; see apps/relay/AGENTS.md)
 apps/web/               Next.js 16 + Cloudflare Worker landing page, /gateways/ builder, Wallet Vault & WASM Sandbox (see apps/web/AGENTS.md)
 tests/mock-router/      Isolated Pinocchio sBPFv3 mock router for adversarial ExecViaEscrow tests
 tests/mock-hook/        Isolated Pinocchio sBPFv3 TransferHook mock for Token-2022 solvency tests
+tests/mock-cpi-caller/  Isolated Pinocchio sBPFv3 CPI caller verifying audren-cpi Deposit (0x10/0x20) & ArchiveRoot
 scripts/                Deterministic sBPFv3 build helper, cluster upgrade/audit, live E2E & mobile SDK scripts (see scripts/README.md)
 assets/brand/           Canonical Audren SVG/PNG logos, README wordmarks, and social preview cards
-docs/                   Gateway deployment guide (`DEPLOY_YOUR_OWN_RELAY.md`), deployment register (`DEPLOYMENTS.md`) & Post-Quantum Security Guide (`CRYPTOGRAPHIC_RESPONSE.md`)
+docs/                   Gateway guide (`DEPLOY_YOUR_OWN_RELAY.md`), deployments (`DEPLOYMENTS.md`), wire stability (`WIRE_STABILITY.md`) & PQ Guide (`CRYPTOGRAPHIC_RESPONSE.md`)
 .github/                CI, Production Verification, CD workflows, Dependabot config, and PR/Issue templates
 AGENTS.md               Master agent & operations handbook (frozen invariants, WASM/sBPFv3 builds, CI/CD, debugging)
 ARCHITECTURE.md         Account byte layouts, BN254 Groth16 equations, and security specification
@@ -129,20 +132,21 @@ CONTRIBUTING.md         Contributor workflow and zero-drift verification checkli
 CODE_OF_CONDUCT.md      Community code of conduct
 ```
 
-## Instruction set (`0x00..=0x09`)
+## Instruction set (`0x00..=0x0A`)
 
 | Tag | Instruction | Measured CU / Budget | Description |
 | --- | --- | --- | --- |
 | `0x00` | `InitPool` | `10,433` / `45,000` | Create `PoolState` (`128 B`) and `GlobalRootHistory` (`10,216 B`, `AUD1RT01`), cache `vault_auth` bump, and configure `root_epoch_interval` (`default 32`, `1..=256`) & rent caps |
 | `0x01` | `InitLane` | `36,665` / `75,000` | Initialize append lane `0..15` (`LaneTreeState` `1,824 B` + `LaneRentVault` + initial pages); on-chain enforces sequential `lane_id == active_lanes` (`+1` up to `16`; Pool #0 scales `4 -> 8 -> 16` operationally) |
 | `0x02` | `OpenPage` | `13,514` / `40,000` | Permissionlessly allocate next `SubtreePage`, `SubtreeRootPage`, `MemoPage`, or `NullifierPage` funded by `LaneRentVault`; auto-prepended inline by wallets & relayers at rollover or `>= 90%` lookahead |
-| `0x03` | `Deposit` | `53,971–55,590` / `75,000` (`67,117` / `140,000` T22 Hook) | Unified Native SOL (`DEPOSIT_FLAG_NATIVE_SOL` + atomic `SyncNative` WSOL, optional `DEPOSIT_FLAG_FEE_FROM_AMOUNT`) and SPL / Token-2022 net vault delta solvency + safe `TransferHook` execution + inline `GlobalRootHistory` update (`0` ZK proof) |
+| `0x03` | `Deposit` | `53,971–55,590` / `75,000` (`67,117` / `140,000` T22 Hook) | Unified Native SOL (`DEPOSIT_FLAG_NATIVE_SOL` + atomic `SyncNative` WSOL, optional `DEPOSIT_FLAG_FEE_FROM_AMOUNT`) and SPL / Token-2022 net vault delta solvency + safe `TransferHook` execution + `v1.7.0` CPI flags `0x10 DEPOSIT_FLAG_SEPARATE_RENT_PAYER` & `0x20 DEPOSIT_FLAG_DYNAMIC_MEMO` (`AUD1DYN1`) + inline `GlobalRootHistory` update (`0` ZK proof) |
 | `0x04` | `InitRootHistory` | `17,169` (4 lanes) – `41,755` (16 lanes) / `75,000` | Authority-gated one-shot initialization of `GlobalRootHistory` (`10,216 B`, `AUD1RT01`, PDA `249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7`) from live active lane roots on existing pools |
 | `0x05` | `Transact` | `115,691–121,091` / `165,000` Full Exit; `144,813–217,442` / `255,000` Withdraw (`231,828` / `295,000` T22 Hook); `204,906` / `235,000` Private 2in/3out | 2-in/3-out global MASP private transfer (`ASSET_MODE_PRIVATE`) or public withdrawal (`ASSET_MODE_PUBLIC`, `192 B` Groth16, `WITHDRAW_FLAG_UNWRAP_WSOL`, `PAUSE_SOFT` bypass & read-only `GlobalRootHistory` on `output_mask == 0` full exit, per-mint `VaultGuard` rolling outflow cap) |
 | `0x06` | `ExecViaEscrow` | `164,563–237,889` / `285,000` base + router CPI | Protocol-neutral SPL / Token-2022 / Native-SOL DeFi CPI via isolated `escrow` shard (`0..16`) with `EXEC_FLAG_FEE_ON_OUTPUT`, lossless `EXEC_FLAG_REFUND_LEFTOVER` (`AUD1RFD1`), `EXEC_FLAG_ZERO_OUTPUT`, `EXEC_FLAG_NATIVE_SOL_IN`, `EXEC_EXT_FLAG_NATIVE_SOL_OUT`, `EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS`, per-mint `VaultGuard` net outflow check (crediting atomic refunds), inline `GlobalRootHistory` update & `72 B` `AUD1DYN1` dynamic XOR-masked memo |
 | `0x07` | `SetPaused` | `< 10,000` / `25,000` *(recommended)* | Tri-state emergency circuit breaker (`PAUSE_OPEN = 0`, `PAUSE_SOFT = 1` keeping 100% full exits open, `PAUSE_HARD_FREEZE = 2` halting all outflows); pool authority or delegated `PoolGuardian` may engage soft/hard pause, only pool authority can unpause |
 | `0x08` | `UpdatePool` | `< 10,000` / `25,000` *(recommended)* | Update mutable pool rent caps (`note_rent_fee`, `nf_rent_fee`; `root_epoch_interval` is immutable), 2-step authority transfer (`propose` -> `accept`), permanent authority renouncement (forbidden while paused), `SetGuardian` (`PoolGuardian` `AUD1GD01`), and `SetVaultGuard` (`VaultGuard` `AUD1VG01` per-mint rolling outflow caps) |
 | `0x09` | `TripSoundnessCanary` | `81,345` / `165,000` | Permissionless cryptographic circuit breaker: anyone presenting a valid BN254 Groth16 proof for the domain-separated unsatisfiable canary public input (`mask_to_fr_be(SHA256("audren/v1/soundness_canary" || program_id || pool_id_le4 || vk_id_u8))`) immediately forces `PoolState.paused = PAUSE_HARD_FREEZE (2)` |
+| `0x0A` | `ArchiveRoot` | `~12,500` / `35,000` | Permissionless, pause-exempt archival of any live `GlobalRootHistory` `super_root` into a permanent `64 B` `RootCheckpoint` PDA (`AUD1CP01`) with read-only `GlobalRootHistory`, O(1) ring hint + full ring scan fallback, and idempotent no-op re-invocation for durable Mode 3 holdings proofs |
 
 ## Quickstart: Verification, Build & Testing
 

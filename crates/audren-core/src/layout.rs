@@ -2,11 +2,11 @@
 //! zero `realloc`, SIMD-0460 compliant).
 
 use crate::{
-    Bytes32, EPOCH_RING_LEN, LANE_DEPTH_4ARY, MAX_ROOT_EPOCH_INTERVAL, NUM_LANES,
-    PROTOCOL_VERSION, ROOT_ENTRY_LEN, SLOT_RING_LEN,
+    is_canonical_fr, Bytes32, EPOCH_RING_LEN, LANE_DEPTH_4ARY, MAX_ROOT_EPOCH_INTERVAL, NUM_LANES,
+    PROTOCOL_VERSION, ROOT_ENTRY_LEN, ROOT_RING_EPOCH, SLOT_RING_LEN,
 };
 #[cfg(not(any(target_os = "solana", target_arch = "bpf")))]
-use crate::{ROOT_RING_EPOCH, ROOT_RING_SLOT, ZERO_HASHES_4ARY};
+use crate::{ROOT_RING_SLOT, ZERO_HASHES_4ARY};
 #[cfg(not(any(target_os = "solana", target_arch = "bpf")))]
 use alloc::boxed::Box;
 
@@ -48,6 +48,7 @@ pub const NF_PAGE_MAGIC: [u8; 8] = *b"AUD1NF01";
 pub const ROOTS_MAGIC: [u8; 8] = *b"AUD1RT01";
 pub const GUARDIAN_MAGIC: [u8; 8] = *b"AUD1GD01";
 pub const VAULT_GUARD_MAGIC: [u8; 8] = *b"AUD1VG01";
+pub const ROOT_CHECKPOINT_MAGIC: [u8; 8] = *b"AUD1CP01";
 pub const DYN_MEMO_MAGIC: [u8; 8] = *b"AUD1DYN1";
 pub const DYN_REFUND_MAGIC: [u8; 8] = *b"AUD1RFD1";
 
@@ -56,6 +57,7 @@ pub const POOL_STATE_LEN: usize = 128;
 pub const SENTINEL_LEN: usize = 16;
 pub const GUARDIAN_LEN: usize = 64;
 pub const VAULT_GUARD_LEN: usize = 96;
+pub const ROOT_CHECKPOINT_LEN: usize = 64;
 pub const LANE_STATE_LEN: usize = 64 + 32 + (LANE_DEPTH_4ARY * 3 * 32); // 1,824 B
 pub const SUBTREE_PAGE_LEN: usize = 64 + (SUBTREE_LEAVES * 32); // 8,256 B
 pub const SUBROOT_PAGE_LEN: usize = 64 + (SUBROOTS_PER_PAGE * 32); // 9,664 B
@@ -70,6 +72,7 @@ pub const ROOT_HISTORY_LEN: usize = 192
 const _: () = assert!(POOL_STATE_LEN == 128);
 const _: () = assert!(GUARDIAN_LEN == 64 && GUARDIAN_LEN <= MAX_CPI_ACCOUNT_ALLOC);
 const _: () = assert!(VAULT_GUARD_LEN == 96 && VAULT_GUARD_LEN <= MAX_CPI_ACCOUNT_ALLOC);
+const _: () = assert!(ROOT_CHECKPOINT_LEN == 64 && ROOT_CHECKPOINT_LEN <= MAX_CPI_ACCOUNT_ALLOC);
 const _: () = assert!(LANE_STATE_LEN == 1_824);
 const _: () = assert!(SUBTREE_PAGE_LEN == 8_256 && SUBTREE_PAGE_LEN <= MAX_CPI_ACCOUNT_ALLOC);
 const _: () = assert!(SUBROOT_PAGE_LEN == 9_664 && SUBROOT_PAGE_LEN <= MAX_CPI_ACCOUNT_ALLOC);
@@ -114,6 +117,18 @@ pub const VG_OFF_WINDOW_SLOTS: usize = 56; // 8 (u64)
 pub const VG_OFF_USED_OUTFLOW: usize = 64; // 8 (u64)
 pub const VG_OFF_LAST_SLOT: usize = 72; // 8 (u64)
 pub const VG_OFF_MAX_SINGLE_TX: usize = 80; // 8 (u64; 0 = unlimited up to max_outflow; 88..96 reserved)
+
+// --- RootCheckpoint offsets (64 B) ---
+pub const CP_OFF_MAGIC: usize = 0; // 8 ("AUD1CP01")
+pub const CP_OFF_VERSION: usize = 8; // 1
+pub const CP_OFF_BUMP: usize = 9; // 1
+pub const CP_OFF_RING_KIND: usize = 10; // 1 (0 = slot_ring, 1 = epoch_ring; byte 11 pad = 0)
+pub const CP_OFF_POOL_ID: usize = 12; // 4 (u32)
+pub const CP_OFF_SUPER_ROOT: usize = 16; // 32
+pub const CP_OFF_ROOT_SLOT: usize = 48; // 8 (u64)
+pub const CP_OFF_ARCHIVED_SLOT: usize = 56; // 8 (u64)
+
+const _: () = assert!(CP_OFF_ARCHIVED_SLOT + 8 == ROOT_CHECKPOINT_LEN);
 
 // --- LaneRentVault sentinel offsets (16 B) ---
 pub const SN_OFF_MAGIC: usize = 0; // 8
@@ -450,6 +465,52 @@ impl VaultGuard {
             return None;
         }
         Some((next_used, new_last_slot))
+    }
+}
+
+/// Decoded `RootCheckpoint` (`64 B`) — permanent, pause-exempt on-chain checkpoint of a
+/// historical `GlobalRootHistory` super-root for indefinitely verifiable Mode 3 holdings proofs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RootCheckpoint {
+    pub version: u8,
+    pub bump: u8,
+    pub ring_kind: u8,
+    pub pool_id: u32,
+    pub super_root: Bytes32,
+    pub root_slot: u64,
+    pub archived_slot: u64,
+}
+
+impl RootCheckpoint {
+    pub fn decode(data: &[u8]) -> Option<Self> {
+        if data.len() != ROOT_CHECKPOINT_LEN
+            || data[CP_OFF_MAGIC..CP_OFF_MAGIC + 8] != ROOT_CHECKPOINT_MAGIC
+        {
+            return None;
+        }
+        let version = data[CP_OFF_VERSION];
+        let ring_kind = data[CP_OFF_RING_KIND];
+        let super_root = read_32(data, CP_OFF_SUPER_ROOT);
+        let root_slot = read_u64(data, CP_OFF_ROOT_SLOT);
+        let archived_slot = read_u64(data, CP_OFF_ARCHIVED_SLOT);
+        if version != PROTOCOL_VERSION
+            || ring_kind > ROOT_RING_EPOCH
+            || data[11] != 0
+            || super_root == [0u8; 32]
+            || !is_canonical_fr(&super_root)
+            || archived_slot < root_slot
+        {
+            return None;
+        }
+        Some(Self {
+            version,
+            bump: data[CP_OFF_BUMP],
+            ring_kind,
+            pool_id: read_u32(data, CP_OFF_POOL_ID),
+            super_root,
+            root_slot,
+            archived_slot,
+        })
     }
 }
 
@@ -1237,5 +1298,49 @@ mod tests {
         assert_eq!(decoded.max_single_tx, 500);
         raw[VG_OFF_ENABLED] = 2;
         assert!(VaultGuard::decode(&raw).is_none());
+    }
+
+    #[test]
+    fn root_checkpoint_decode_enforces_strict_bounds() {
+        let mut raw = [0u8; ROOT_CHECKPOINT_LEN];
+        raw[CP_OFF_MAGIC..CP_OFF_MAGIC + 8].copy_from_slice(&ROOT_CHECKPOINT_MAGIC);
+        raw[CP_OFF_VERSION] = PROTOCOL_VERSION;
+        raw[CP_OFF_BUMP] = 253;
+        raw[CP_OFF_RING_KIND] = ROOT_RING_EPOCH;
+        raw[CP_OFF_POOL_ID..CP_OFF_POOL_ID + 4].copy_from_slice(&42u32.to_le_bytes());
+        let sr = mask_to_fr_be([0xABu8; 32]);
+        raw[CP_OFF_SUPER_ROOT..CP_OFF_SUPER_ROOT + 32].copy_from_slice(&sr);
+        raw[CP_OFF_ROOT_SLOT..CP_OFF_ROOT_SLOT + 8].copy_from_slice(&1_000u64.to_le_bytes());
+        raw[CP_OFF_ARCHIVED_SLOT..CP_OFF_ARCHIVED_SLOT + 8].copy_from_slice(&1_050u64.to_le_bytes());
+
+        let cp = RootCheckpoint::decode(&raw).expect("valid root checkpoint");
+        assert_eq!(cp.version, PROTOCOL_VERSION);
+        assert_eq!(cp.bump, 253);
+        assert_eq!(cp.ring_kind, ROOT_RING_EPOCH);
+        assert_eq!(cp.pool_id, 42);
+        assert_eq!(cp.super_root, sr);
+        assert_eq!(cp.root_slot, 1_000);
+        assert_eq!(cp.archived_slot, 1_050);
+
+        // Reject bad ring_kind, non-zero pad, zero/non-canonical super_root, archived < root_slot
+        let mut bad = raw;
+        bad[CP_OFF_RING_KIND] = 2;
+        assert!(RootCheckpoint::decode(&bad).is_none());
+
+        let mut bad = raw;
+        bad[11] = 1;
+        assert!(RootCheckpoint::decode(&bad).is_none());
+
+        let mut bad = raw;
+        bad[CP_OFF_SUPER_ROOT..CP_OFF_SUPER_ROOT + 32].fill(0);
+        assert!(RootCheckpoint::decode(&bad).is_none());
+
+        let mut bad = raw;
+        bad[CP_OFF_SUPER_ROOT..CP_OFF_SUPER_ROOT + 32].copy_from_slice(&BN254_FR_MODULUS_BE);
+        assert!(RootCheckpoint::decode(&bad).is_none());
+
+        let mut bad = raw;
+        bad[CP_OFF_ARCHIVED_SLOT..CP_OFF_ARCHIVED_SLOT + 8].copy_from_slice(&999u64.to_le_bytes());
+        assert!(RootCheckpoint::decode(&bad).is_none());
     }
 }

@@ -676,6 +676,8 @@ internal object IntegrityCheckingUniffiLib {
     internal fun ensureInitialized() = Unit
     external fun uniffi_audren_ffi_checksum_func_balance_proof_rpc_accounts_ffi(
     ): Int
+    external fun uniffi_audren_ffi_checksum_func_build_archive_root_ix(
+    ): Int
     external fun uniffi_audren_ffi_checksum_func_build_deposit_ix(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_build_exec_via_escrow_ix(
@@ -728,6 +730,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_audren_ffi_checksum_func_decode_pool_state_account(
     ): Int
+    external fun uniffi_audren_ffi_checksum_func_decode_root_checkpoint(
+    ): Int
     external fun uniffi_audren_ffi_checksum_func_decode_vault_guard_account(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_decrypt_and_verify_memo_entry(
@@ -765,6 +769,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_audren_ffi_checksum_func_derive_nullifier_pda(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_derive_pool_pda(
+    ): Int
+    external fun uniffi_audren_ffi_checksum_func_derive_root_checkpoint_pda(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_derive_roots_pda(
     ): Int
@@ -814,6 +820,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_audren_ffi_checksum_func_poseidon_hash(
     ): Int
+    external fun uniffi_audren_ffi_checksum_func_prepare_dynamic_deposit_for_recipient_ffi(
+    ): Int
     external fun uniffi_audren_ffi_checksum_func_prepare_dynamic_note_memo(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_prepare_dynamic_self_note_memo(
@@ -823,6 +831,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_audren_ffi_checksum_func_prove_joinsplit_witness_bytes(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_prove_threshold_balance_from_store_ffi(
+    ): Int
+    external fun uniffi_audren_ffi_checksum_func_recommended_cu_limit_archive_root_ffi(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_recommended_cu_limit_deposit(
     ): Int
@@ -846,6 +856,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_audren_ffi_checksum_func_verify_threshold_balance_proof_on_chain_ffi(
     ): Int
+    external fun uniffi_audren_ffi_checksum_func_verify_threshold_balance_proof_on_chain_with_checkpoints_ffi(
+    ): Int
     external fun ffi_audren_ffi_uniffi_contract_version(
     ): Int
 
@@ -862,6 +874,8 @@ internal object UniffiLib {
 
     internal fun ensureInitialized() = Unit
     external fun uniffi_audren_ffi_fn_func_balance_proof_rpc_accounts_ffi(`proofJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_build_archive_root_ix(`programId`: RustBuffer.ByValue,`payer`: RustBuffer.ByValue,`poolId`: Int,`ringKind`: Byte,`ringIdx`: Byte,`expectedSuperRoot`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_build_deposit_ix(`params`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -915,6 +929,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_decode_pool_state_account(`data`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_decode_root_checkpoint(`data`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_decode_vault_guard_account(`data`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_decrypt_and_verify_memo_entry(`fvk`: RustBuffer.ByValue,`memo106`: RustBuffer.ByValue,`onchainCommitment`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -952,6 +968,8 @@ internal object UniffiLib {
     external fun uniffi_audren_ffi_fn_func_derive_nullifier_pda(`programId`: RustBuffer.ByValue,`poolId`: Int,`nullifier`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_derive_pool_pda(`programId`: RustBuffer.ByValue,`poolId`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_derive_root_checkpoint_pda(`programId`: RustBuffer.ByValue,`poolId`: Int,`superRoot`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_derive_roots_pda(`programId`: RustBuffer.ByValue,`poolId`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -995,11 +1013,13 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_plan_consolidation_pairs_ffi(`storeJson`: RustBuffer.ByValue,`mintB58`: RustBuffer.ByValue,`maxPairs`: Int,`stableLaneCounts`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_plan_multi_note_spend_ffi(`storeJson`: RustBuffer.ByValue,`mintB58`: RustBuffer.ByValue,`requiredAmount`: Long,`strategy`: RustBuffer.ByValue,`stableLaneCounts`: RustBuffer.ByValue,`maxBatchPairs`: Int,`consolidationFeePerTx`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_audren_ffi_fn_func_plan_multi_note_spend_ffi(`storeJson`: RustBuffer.ByValue,`mintB58`: RustBuffer.ByValue,`requiredAmount`: Long,`strategy`: RustBuffer.ByValue,`stableLaneCounts`: RustBuffer.ByValue,`maxBatchPairs`: Int,`consolidationFeePerTx`: Long,`excludeNullifiers`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_plan_threshold_balance_proof_ffi(`storeJson`: RustBuffer.ByValue,`mintB58`: RustBuffer.ByValue,`minThreshold`: Long,`maxSubProofs`: Int,`stableLaneCounts`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_poseidon_hash(`inputs`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_prepare_dynamic_deposit_for_recipient_ffi(`recipientAddress`: RustBuffer.ByValue,`ephSecret32`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_prepare_dynamic_note_memo(`recipientViewPk`: RustBuffer.ByValue,`ephSecret`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1011,6 +1031,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_prove_threshold_balance_from_store_ffi(`params`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_recommended_cu_limit_archive_root_ffi(uniffi_out_err: UniffiRustCallStatus, 
+    ): Int
     external fun uniffi_audren_ffi_fn_func_recommended_cu_limit_deposit(`hasTransferHook`: Byte,`openPageCount`: Int,`createAtaCount`: Int,`createToken2022AtaCount`: Int,`bumps`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Int
     external fun uniffi_audren_ffi_fn_func_recommended_cu_limit_exec_via_escrow(`routerCuLimit`: Int,`hasToken2022Leg`: Byte,`openPageCount`: Int,`createAtaCount`: Int,`createToken2022AtaCount`: Int,`bumps`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1032,6 +1054,8 @@ internal object UniffiLib {
     external fun uniffi_audren_ffi_fn_func_verify_threshold_balance_proof_crypto_ffi(`proofJson`: RustBuffer.ByValue,`expected`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_verify_threshold_balance_proof_on_chain_ffi(`proofJson`: RustBuffer.ByValue,`expected`: RustBuffer.ByValue,`rootHistoryAccountData`: RustBuffer.ByValue,`nullifierAccountExists`: RustBuffer.ByValue,`maxRootAgeSlots`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_verify_threshold_balance_proof_on_chain_with_checkpoints_ffi(`proofJson`: RustBuffer.ByValue,`expected`: RustBuffer.ByValue,`rootHistoryAccountData`: RustBuffer.ByValue,`checkpointAccounts`: RustBuffer.ByValue,`nullifierAccountExists`: RustBuffer.ByValue,`verifiedAtSlot`: RustBuffer.ByValue,`maxRootAgeSlots`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun ffi_audren_ffi_rustbuffer_alloc(`size`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1155,6 +1179,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_audren_ffi_checksum_func_balance_proof_rpc_accounts_ffi() and 0xFFFF) != 24810) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_audren_ffi_checksum_func_build_archive_root_ix() and 0xFFFF) != 56252) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_audren_ffi_checksum_func_build_deposit_ix() and 0xFFFF) != 57521) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1233,6 +1260,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_audren_ffi_checksum_func_decode_pool_state_account() and 0xFFFF) != 4069) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_audren_ffi_checksum_func_decode_root_checkpoint() and 0xFFFF) != 64843) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_audren_ffi_checksum_func_decode_vault_guard_account() and 0xFFFF) != 12590) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1288,6 +1318,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_derive_pool_pda() and 0xFFFF) != 18695) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_derive_root_checkpoint_pda() and 0xFFFF) != 55427) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_derive_roots_pda() and 0xFFFF) != 19671) {
@@ -1353,13 +1386,16 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_audren_ffi_checksum_func_plan_consolidation_pairs_ffi() and 0xFFFF) != 23021) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_plan_multi_note_spend_ffi() and 0xFFFF) != 49339) {
+    if ((lib.uniffi_audren_ffi_checksum_func_plan_multi_note_spend_ffi() and 0xFFFF) != 38740) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_plan_threshold_balance_proof_ffi() and 0xFFFF) != 26107) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_poseidon_hash() and 0xFFFF) != 29247) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_prepare_dynamic_deposit_for_recipient_ffi() and 0xFFFF) != 12705) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_prepare_dynamic_note_memo() and 0xFFFF) != 20473) {
@@ -1375,6 +1411,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_prove_threshold_balance_from_store_ffi() and 0xFFFF) != 51046) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_recommended_cu_limit_archive_root_ffi() and 0xFFFF) != 38149) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_recommended_cu_limit_deposit() and 0xFFFF) != 58170) {
@@ -1408,6 +1447,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_verify_threshold_balance_proof_on_chain_ffi() and 0xFFFF) != 28728) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_verify_threshold_balance_proof_on_chain_with_checkpoints_ffi() and 0xFFFF) != 37459) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
 }
@@ -1888,6 +1930,8 @@ public object FfiConverterTypeFfiBalanceProofExpectation: FfiConverterRustBuffer
 data class FfiBalanceProofRpcAccounts (
     var `rootsPda`: kotlin.String
     , 
+    var `checkpointPdas`: List<kotlin.String>
+    , 
     var `nullifierPdas`: List<kotlin.String>
     
 ){
@@ -1907,16 +1951,19 @@ public object FfiConverterTypeFfiBalanceProofRpcAccounts: FfiConverterRustBuffer
         return FfiBalanceProofRpcAccounts(
             FfiConverterString.read(buf),
             FfiConverterSequenceString.read(buf),
+            FfiConverterSequenceString.read(buf),
         )
     }
 
     override fun allocationSize(value: FfiBalanceProofRpcAccounts) = (
             FfiConverterString.allocationSize(value.`rootsPda`) +
+            FfiConverterSequenceString.allocationSize(value.`checkpointPdas`) +
             FfiConverterSequenceString.allocationSize(value.`nullifierPdas`)
     )
 
     override fun write(value: FfiBalanceProofRpcAccounts, buf: ByteBuffer) {
             FfiConverterString.write(value.`rootsPda`, buf)
+            FfiConverterSequenceString.write(value.`checkpointPdas`, buf)
             FfiConverterSequenceString.write(value.`nullifierPdas`, buf)
     }
 }
@@ -2070,6 +2117,10 @@ data class FfiDepositParams (
     var `memo106`: kotlin.ByteArray
     , 
     var `transferHookAccounts`: List<FfiAccountMeta>
+    , 
+    var `rentPayer`: kotlin.String? = null 
+    , 
+    var `dynamicMemo`: kotlin.Boolean = false 
     
 ){
     override fun toString(): String =
@@ -2104,6 +2155,8 @@ public object FfiConverterTypeFfiDepositParams: FfiConverterRustBuffer<FfiDeposi
             FfiConverterByteArray.read(buf),
             FfiConverterByteArray.read(buf),
             FfiConverterSequenceTypeFfiAccountMeta.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterBoolean.read(buf),
         )
     }
 
@@ -2127,7 +2180,9 @@ public object FfiConverterTypeFfiDepositParams: FfiConverterRustBuffer<FfiDeposi
             FfiConverterByteArray.allocationSize(value.`stealthOwner`) +
             FfiConverterByteArray.allocationSize(value.`blinding`) +
             FfiConverterByteArray.allocationSize(value.`memo106`) +
-            FfiConverterSequenceTypeFfiAccountMeta.allocationSize(value.`transferHookAccounts`)
+            FfiConverterSequenceTypeFfiAccountMeta.allocationSize(value.`transferHookAccounts`) +
+            FfiConverterOptionalString.allocationSize(value.`rentPayer`) +
+            FfiConverterBoolean.allocationSize(value.`dynamicMemo`)
     )
 
     override fun write(value: FfiDepositParams, buf: ByteBuffer) {
@@ -2151,6 +2206,59 @@ public object FfiConverterTypeFfiDepositParams: FfiConverterRustBuffer<FfiDeposi
             FfiConverterByteArray.write(value.`blinding`, buf)
             FfiConverterByteArray.write(value.`memo106`, buf)
             FfiConverterSequenceTypeFfiAccountMeta.write(value.`transferHookAccounts`, buf)
+            FfiConverterOptionalString.write(value.`rentPayer`, buf)
+            FfiConverterBoolean.write(value.`dynamicMemo`, buf)
+    }
+}
+
+
+
+data class FfiDynamicDepositPrep (
+    var `stealthOwner`: kotlin.ByteArray
+    , 
+    var `blinding`: kotlin.ByteArray
+    , 
+    var `dynMemoHead34`: kotlin.ByteArray
+    , 
+    var `dynMask72`: kotlin.ByteArray
+    , 
+    var `dynamicMemoInput106`: kotlin.ByteArray
+    
+){
+    override fun toString(): String =
+        "FfiDynamicDepositPrep(stealthOwner=<${stealthOwner.size}B>, blinding=<REDACTED>, dynMemoHead34=<${dynMemoHead34.size}B>, dynMask72=<REDACTED>, dynamicMemoInput106=<REDACTED>)"
+
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiDynamicDepositPrep: FfiConverterRustBuffer<FfiDynamicDepositPrep> {
+    override fun read(buf: ByteBuffer): FfiDynamicDepositPrep {
+        return FfiDynamicDepositPrep(
+            FfiConverterByteArray.read(buf),
+            FfiConverterByteArray.read(buf),
+            FfiConverterByteArray.read(buf),
+            FfiConverterByteArray.read(buf),
+            FfiConverterByteArray.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiDynamicDepositPrep) = (
+            FfiConverterByteArray.allocationSize(value.`stealthOwner`) +
+            FfiConverterByteArray.allocationSize(value.`blinding`) +
+            FfiConverterByteArray.allocationSize(value.`dynMemoHead34`) +
+            FfiConverterByteArray.allocationSize(value.`dynMask72`) +
+            FfiConverterByteArray.allocationSize(value.`dynamicMemoInput106`)
+    )
+
+    override fun write(value: FfiDynamicDepositPrep, buf: ByteBuffer) {
+            FfiConverterByteArray.write(value.`stealthOwner`, buf)
+            FfiConverterByteArray.write(value.`blinding`, buf)
+            FfiConverterByteArray.write(value.`dynMemoHead34`, buf)
+            FfiConverterByteArray.write(value.`dynMask72`, buf)
+            FfiConverterByteArray.write(value.`dynamicMemoInput106`, buf)
     }
 }
 
@@ -3109,6 +3217,49 @@ public object FfiConverterTypeFfiNoteCoord: FfiConverterRustBuffer<FfiNoteCoord>
 
 
 
+data class FfiOnChainBalanceProofResult (
+    var `summary`: FfiVerifiedBalanceProofSummary
+    , 
+    var `verifiedAtSlot`: kotlin.ULong?
+    , 
+    var `roots`: List<FfiVerifiedRootProvenance>
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiOnChainBalanceProofResult: FfiConverterRustBuffer<FfiOnChainBalanceProofResult> {
+    override fun read(buf: ByteBuffer): FfiOnChainBalanceProofResult {
+        return FfiOnChainBalanceProofResult(
+            FfiConverterTypeFfiVerifiedBalanceProofSummary.read(buf),
+            FfiConverterOptionalULong.read(buf),
+            FfiConverterSequenceTypeFfiVerifiedRootProvenance.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiOnChainBalanceProofResult) = (
+            FfiConverterTypeFfiVerifiedBalanceProofSummary.allocationSize(value.`summary`) +
+            FfiConverterOptionalULong.allocationSize(value.`verifiedAtSlot`) +
+            FfiConverterSequenceTypeFfiVerifiedRootProvenance.allocationSize(value.`roots`)
+    )
+
+    override fun write(value: FfiOnChainBalanceProofResult, buf: ByteBuffer) {
+            FfiConverterTypeFfiVerifiedBalanceProofSummary.write(value.`summary`, buf)
+            FfiConverterOptionalULong.write(value.`verifiedAtSlot`, buf)
+            FfiConverterSequenceTypeFfiVerifiedRootProvenance.write(value.`roots`, buf)
+    }
+}
+
+
+
 data class FfiOpenPageSpec (
     var `pageKind`: kotlin.UByte
     , 
@@ -3489,6 +3640,69 @@ public object FfiConverterTypeFfiProveHoldingsParams: FfiConverterRustBuffer<Ffi
             FfiConverterOptionalULong.write(value.`expiresAtUnix`, buf)
             FfiConverterBoolean.write(value.`omitNf1`, buf)
             FfiConverterUInt.write(value.`maxSubProofs`, buf)
+    }
+}
+
+
+
+data class FfiRootCheckpoint (
+    var `version`: kotlin.UByte
+    , 
+    var `bump`: kotlin.UByte
+    , 
+    var `ringKind`: kotlin.UByte
+    , 
+    var `poolId`: kotlin.UInt
+    , 
+    var `superRoot`: kotlin.ByteArray
+    , 
+    var `rootSlot`: kotlin.ULong
+    , 
+    var `archivedSlot`: kotlin.ULong
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiRootCheckpoint: FfiConverterRustBuffer<FfiRootCheckpoint> {
+    override fun read(buf: ByteBuffer): FfiRootCheckpoint {
+        return FfiRootCheckpoint(
+            FfiConverterUByte.read(buf),
+            FfiConverterUByte.read(buf),
+            FfiConverterUByte.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterByteArray.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiRootCheckpoint) = (
+            FfiConverterUByte.allocationSize(value.`version`) +
+            FfiConverterUByte.allocationSize(value.`bump`) +
+            FfiConverterUByte.allocationSize(value.`ringKind`) +
+            FfiConverterUInt.allocationSize(value.`poolId`) +
+            FfiConverterByteArray.allocationSize(value.`superRoot`) +
+            FfiConverterULong.allocationSize(value.`rootSlot`) +
+            FfiConverterULong.allocationSize(value.`archivedSlot`)
+    )
+
+    override fun write(value: FfiRootCheckpoint, buf: ByteBuffer) {
+            FfiConverterUByte.write(value.`version`, buf)
+            FfiConverterUByte.write(value.`bump`, buf)
+            FfiConverterUByte.write(value.`ringKind`, buf)
+            FfiConverterUInt.write(value.`poolId`, buf)
+            FfiConverterByteArray.write(value.`superRoot`, buf)
+            FfiConverterULong.write(value.`rootSlot`, buf)
+            FfiConverterULong.write(value.`archivedSlot`, buf)
     }
 }
 
@@ -4171,6 +4385,54 @@ public object FfiConverterTypeFfiVerifiedBalanceProofSummary: FfiConverterRustBu
 
 
 
+data class FfiVerifiedRootProvenance (
+    var `superRoot`: kotlin.ByteArray
+    , 
+    var `rootSlot`: kotlin.ULong
+    , 
+    var `source`: FfiRootVerificationSource
+    , 
+    var `archivedSlot`: kotlin.ULong?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiVerifiedRootProvenance: FfiConverterRustBuffer<FfiVerifiedRootProvenance> {
+    override fun read(buf: ByteBuffer): FfiVerifiedRootProvenance {
+        return FfiVerifiedRootProvenance(
+            FfiConverterByteArray.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterTypeFfiRootVerificationSource.read(buf),
+            FfiConverterOptionalULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiVerifiedRootProvenance) = (
+            FfiConverterByteArray.allocationSize(value.`superRoot`) +
+            FfiConverterULong.allocationSize(value.`rootSlot`) +
+            FfiConverterTypeFfiRootVerificationSource.allocationSize(value.`source`) +
+            FfiConverterOptionalULong.allocationSize(value.`archivedSlot`)
+    )
+
+    override fun write(value: FfiVerifiedRootProvenance, buf: ByteBuffer) {
+            FfiConverterByteArray.write(value.`superRoot`, buf)
+            FfiConverterULong.write(value.`rootSlot`, buf)
+            FfiConverterTypeFfiRootVerificationSource.write(value.`source`, buf)
+            FfiConverterOptionalULong.write(value.`archivedSlot`, buf)
+    }
+}
+
+
+
 
 
 sealed class AudrenFfiException: kotlin.Exception() {
@@ -4281,6 +4543,40 @@ public object FfiConverterTypeFfiNoteSelectionStrategy: FfiConverterRustBuffer<F
     override fun allocationSize(value: FfiNoteSelectionStrategy) = 4UL
 
     override fun write(value: FfiNoteSelectionStrategy, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class FfiRootVerificationSource {
+    
+    ROOT_HISTORY,
+    CHECKPOINT;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiRootVerificationSource: FfiConverterRustBuffer<FfiRootVerificationSource> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiRootVerificationSource.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiRootVerificationSource) = 4UL
+
+    override fun write(value: FfiRootVerificationSource, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
     }
 }
@@ -4803,6 +5099,38 @@ public object FfiConverterOptionalSequenceULong: FfiConverterRustBuffer<List<kot
 /**
  * @suppress
  */
+public object FfiConverterOptionalSequenceByteArray: FfiConverterRustBuffer<List<kotlin.ByteArray>?> {
+    override fun read(buf: ByteBuffer): List<kotlin.ByteArray>? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterSequenceByteArray.read(buf)
+    }
+
+    override fun allocationSize(value: List<kotlin.ByteArray>?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterSequenceByteArray.allocationSize(value)
+        }
+    }
+
+    override fun write(value: List<kotlin.ByteArray>?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterSequenceByteArray.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalSequenceTypeFfiNoteCoord: FfiConverterRustBuffer<List<FfiNoteCoord>?> {
     override fun read(buf: ByteBuffer): List<FfiNoteCoord>? {
         if (buf.get().toInt() == 0) {
@@ -5080,6 +5408,62 @@ public object FfiConverterSequenceTypeFfiThresholdProofPlanChunk: FfiConverterRu
         }
     }
 }
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiVerifiedRootProvenance: FfiConverterRustBuffer<List<FfiVerifiedRootProvenance>> {
+    override fun read(buf: ByteBuffer): List<FfiVerifiedRootProvenance> {
+        val len = buf.getInt()
+        return List<FfiVerifiedRootProvenance>(len) {
+            FfiConverterTypeFfiVerifiedRootProvenance.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiVerifiedRootProvenance>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiVerifiedRootProvenance.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiVerifiedRootProvenance>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiVerifiedRootProvenance.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List<kotlin.ByteArray?>> {
+    override fun read(buf: ByteBuffer): List<kotlin.ByteArray?> {
+        val len = buf.getInt()
+        return List<kotlin.ByteArray?>(len) {
+            FfiConverterOptionalByteArray.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<kotlin.ByteArray?>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterOptionalByteArray.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<kotlin.ByteArray?>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterOptionalByteArray.write(it, buf)
+        }
+    }
+}
     @Throws(AudrenFfiException::class) fun `balanceProofRpcAccountsFfi`(`proofJson`: kotlin.String): FfiBalanceProofRpcAccounts {
             return FfiConverterTypeFfiBalanceProofRpcAccounts.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
@@ -5087,6 +5471,23 @@ public object FfiConverterSequenceTypeFfiThresholdProofPlanChunk: FfiConverterRu
     
         
         FfiConverterString.lower(`proofJson`),_status)
+}
+    )
+    }
+    
+
+    @Throws(AudrenFfiException::class) fun `buildArchiveRootIx`(`programId`: kotlin.String, `payer`: kotlin.String, `poolId`: kotlin.UInt, `ringKind`: kotlin.UByte, `ringIdx`: kotlin.UByte, `expectedSuperRoot`: kotlin.ByteArray): FfiInstruction {
+            return FfiConverterTypeFfiInstruction.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_build_archive_root_ix(
+    
+        
+        FfiConverterString.lower(`programId`),
+        FfiConverterString.lower(`payer`),
+        FfiConverterUInt.lower(`poolId`),
+        FfiConverterUByte.lower(`ringKind`),
+        FfiConverterUByte.lower(`ringIdx`),
+        FfiConverterByteArray.lower(`expectedSuperRoot`),_status)
 }
     )
     }
@@ -5449,6 +5850,18 @@ public object FfiConverterSequenceTypeFfiThresholdProofPlanChunk: FfiConverterRu
     }
     
 
+    @Throws(AudrenFfiException::class) fun `decodeRootCheckpoint`(`data`: kotlin.ByteArray): FfiRootCheckpoint {
+            return FfiConverterTypeFfiRootCheckpoint.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_decode_root_checkpoint(
+    
+        
+        FfiConverterByteArray.lower(`data`),_status)
+}
+    )
+    }
+    
+
     @Throws(AudrenFfiException::class) fun `decodeVaultGuardAccount`(`data`: kotlin.ByteArray): FfiVaultGuard {
             return FfiConverterTypeFfiVaultGuard.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
@@ -5692,6 +6105,20 @@ public object FfiConverterSequenceTypeFfiThresholdProofPlanChunk: FfiConverterRu
         
         FfiConverterString.lower(`programId`),
         FfiConverterUInt.lower(`poolId`),_status)
+}
+    )
+    }
+    
+
+    @Throws(AudrenFfiException::class) fun `deriveRootCheckpointPda`(`programId`: kotlin.String, `poolId`: kotlin.UInt, `superRoot`: kotlin.ByteArray): FfiPdaResult {
+            return FfiConverterTypeFfiPdaResult.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_derive_root_checkpoint_pda(
+    
+        
+        FfiConverterString.lower(`programId`),
+        FfiConverterUInt.lower(`poolId`),
+        FfiConverterByteArray.lower(`superRoot`),_status)
 }
     )
     }
@@ -5984,7 +6411,7 @@ public object FfiConverterSequenceTypeFfiThresholdProofPlanChunk: FfiConverterRu
     }
     
 
-    @Throws(AudrenFfiException::class) fun `planMultiNoteSpendFfi`(`storeJson`: kotlin.String, `mintB58`: kotlin.String, `requiredAmount`: kotlin.ULong, `strategy`: FfiNoteSelectionStrategy, `stableLaneCounts`: List<kotlin.ULong>?, `maxBatchPairs`: kotlin.UInt, `consolidationFeePerTx`: kotlin.ULong = 0uL): FfiSpendPlan {
+    @Throws(AudrenFfiException::class) fun `planMultiNoteSpendFfi`(`storeJson`: kotlin.String, `mintB58`: kotlin.String, `requiredAmount`: kotlin.ULong, `strategy`: FfiNoteSelectionStrategy, `stableLaneCounts`: List<kotlin.ULong>?, `maxBatchPairs`: kotlin.UInt, `consolidationFeePerTx`: kotlin.ULong = 0uL, `excludeNullifiers`: List<kotlin.ByteArray>? = null): FfiSpendPlan {
             return FfiConverterTypeFfiSpendPlan.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_plan_multi_note_spend_ffi(
@@ -5996,7 +6423,8 @@ public object FfiConverterSequenceTypeFfiThresholdProofPlanChunk: FfiConverterRu
         FfiConverterTypeFfiNoteSelectionStrategy.lower(`strategy`),
         FfiConverterOptionalSequenceULong.lower(`stableLaneCounts`),
         FfiConverterUInt.lower(`maxBatchPairs`),
-        FfiConverterULong.lower(`consolidationFeePerTx`),_status)
+        FfiConverterULong.lower(`consolidationFeePerTx`),
+        FfiConverterOptionalSequenceByteArray.lower(`excludeNullifiers`),_status)
 }
     )
     }
@@ -6025,6 +6453,19 @@ public object FfiConverterSequenceTypeFfiThresholdProofPlanChunk: FfiConverterRu
     
         
         FfiConverterSequenceByteArray.lower(`inputs`),_status)
+}
+    )
+    }
+    
+
+    @Throws(AudrenFfiException::class) fun `prepareDynamicDepositForRecipientFfi`(`recipientAddress`: kotlin.String, `ephSecret32`: kotlin.ByteArray): FfiDynamicDepositPrep {
+            return FfiConverterTypeFfiDynamicDepositPrep.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_prepare_dynamic_deposit_for_recipient_ffi(
+    
+        
+        FfiConverterString.lower(`recipientAddress`),
+        FfiConverterByteArray.lower(`ephSecret32`),_status)
 }
     )
     }
@@ -6086,6 +6527,16 @@ public object FfiConverterSequenceTypeFfiThresholdProofPlanChunk: FfiConverterRu
     
         
         FfiConverterTypeFfiProveHoldingsParams.lower(`params`),_status)
+}
+    )
+    }
+    
+ fun `recommendedCuLimitArchiveRootFfi`(): kotlin.UInt {
+            return FfiConverterUInt.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_recommended_cu_limit_archive_root_ffi(
+    
+        _status)
 }
     )
     }
@@ -6240,6 +6691,24 @@ public object FfiConverterSequenceTypeFfiThresholdProofPlanChunk: FfiConverterRu
         FfiConverterTypeFfiBalanceProofExpectation.lower(`expected`),
         FfiConverterByteArray.lower(`rootHistoryAccountData`),
         FfiConverterSequenceBoolean.lower(`nullifierAccountExists`),
+        FfiConverterOptionalULong.lower(`maxRootAgeSlots`),_status)
+}
+    )
+    }
+    
+
+    @Throws(AudrenFfiException::class) fun `verifyThresholdBalanceProofOnChainWithCheckpointsFfi`(`proofJson`: kotlin.String, `expected`: FfiBalanceProofExpectation, `rootHistoryAccountData`: kotlin.ByteArray?, `checkpointAccounts`: List<kotlin.ByteArray?>, `nullifierAccountExists`: List<kotlin.Boolean>, `verifiedAtSlot`: kotlin.ULong?, `maxRootAgeSlots`: kotlin.ULong?): FfiOnChainBalanceProofResult {
+            return FfiConverterTypeFfiOnChainBalanceProofResult.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_verify_threshold_balance_proof_on_chain_with_checkpoints_ffi(
+    
+        
+        FfiConverterString.lower(`proofJson`),
+        FfiConverterTypeFfiBalanceProofExpectation.lower(`expected`),
+        FfiConverterOptionalByteArray.lower(`rootHistoryAccountData`),
+        FfiConverterSequenceOptionalByteArray.lower(`checkpointAccounts`),
+        FfiConverterSequenceBoolean.lower(`nullifierAccountExists`),
+        FfiConverterOptionalULong.lower(`verifiedAtSlot`),
         FfiConverterOptionalULong.lower(`maxRootAgeSlots`),_status)
 }
     )

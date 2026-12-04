@@ -161,10 +161,10 @@ const DEVNET_POOL0_ALT_ENTRIES = [
 ] as const
 
 export const AUDREN = {
-  version: '1.6.0',
-  sdkVersion: '1.6.5',
+  version: '1.7.0',
+  sdkVersion: '1.7.0',
   protocolVersion: 1,
-  releaseTag: 'v1.6.0',
+  releaseTag: 'v1.7.0',
   // The release actually running on Mainnet (the build verifiedCommit / executableHash / elfSha256 describe).
   // It can trail `version` while a newer source release awaits its deploy ceremony.
   deployedReleaseTag: 'v1.6.0',
@@ -186,7 +186,7 @@ export const AUDREN = {
   securityPda: 'GU7K3e7p8zUHoKQuQ1fidi9atxQc3UN1e3Q1Xomzs2Lj',
   otterVerifyPda: 'FUQpuou8R4iDA5iMVTZiCB6X8uMdWdhSXxgo85Viv4Qt',
   elfBytes: 194_496,
-  sourceElfBytes: 194_496,
+  sourceElfBytes: 203_792,
   elfSha256: '82a6b1250c7087b1abe64dfd44c9426e00908e642ed5473d5b3ae0502d1aed96',
   executableHash: '6dd997851e9b9b7331405c8f82816458eb00f1d9f3358038c1d56b32527f8d99',
   pkCompressedSha256: '2b22603e466c79b6710e01898dc8b458b09a3ee905b25db996f0c59e76187ee4',
@@ -196,7 +196,7 @@ export const AUDREN = {
   githubGateway: 'https://github.com/audren-xyz/gateway',
   cloudflareDeployGatewayUrl:
     'https://deploy.workers.cloudflare.com/?url=https://github.com/audren-xyz/gateway/tree/main/cloudflare',
-  githubRelease: 'https://github.com/audren-xyz/audren/releases/tag/v1.6.0',
+  githubRelease: 'https://github.com/audren-xyz/audren/releases/tag/v1.7.0',
   githubExamples: 'https://github.com/audren-xyz/examples',
   cryptoResponseUrl: 'https://github.com/audren-xyz/audren/blob/main/docs/CRYPTOGRAPHIC_RESPONSE.md',
   osecVerifyStatusUrl: 'https://verify.osec.io/status/AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3',
@@ -547,7 +547,7 @@ export const MEASURED_CU_ROWS = [
     cu: 53_971,
     maxCu: 55_590,
     budgetCu: 75_000,
-    note: 'Unified native SOL (SyncNative WSOL) and SPL / Token-2022 net delta solvency + inline GlobalRootHistory update (~160–222 deposits/slot, estimated ~744–1,033 TPS at ~215ms target Alpenglow slots under 12M CU/slot lock inside 100M CU blocks) · Token-2022 Fee+Hook 67,117 CU (140k budget) · 0 ZK proof',
+    note: 'Unified native SOL (SyncNative WSOL) and SPL / Token-2022 net delta solvency + inline GlobalRootHistory update (~160–222 deposits/slot) · v1.7.0 adds 0x10 SEPARATE_RENT_PAYER (0-lamport PDA CPI deposits via audren-cpi) & 0x20 DYNAMIC_MEMO (on-chain AUD1DYN1 stamping for fee-on-transfer / runtime amounts) · Token-2022 Fee+Hook 67,117 CU (140k budget) · 0 ZK proof',
   },
   {
     ix: 'Transact Full Exit · RO roots (Tag 5)',
@@ -583,5 +583,12 @@ export const MEASURED_CU_ROWS = [
     maxCu: 81_345,
     budgetCu: 165_000,
     note: 'Permissionless cryptographic BN254 circuit breaker · anyone presenting a valid Groth16 proof for the unprovable audren/v1/soundness_canary public input immediately sets PoolState.paused = PAUSE_HARD_FREEZE (2) even if authority was renounced',
+  },
+  {
+    ix: 'ArchiveRoot (Tag 10 · v1.7.0)',
+    cu: 12_500,
+    maxCu: 14_000,
+    budgetCu: 35_000,
+    note: 'Permissionless, pause-exempt archival of any live GlobalRootHistory super_root into a permanent 64 B RootCheckpoint PDA (AUD1CP01) with read-only GlobalRootHistory (zero global write-lock contention) and idempotent no-op re-invocation for long-lived Mode 3 holdings proofs and audits',
   },
 ] as const

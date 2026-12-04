@@ -18830,6 +18830,9 @@ test('Bedrock & Titan relay adapters enforce secret-safe JWT parsing, strict 409
             {
               BEDROCK_API_URL: 'https://mock-bed.local',
               BEDROCK_SIGNING_KEY: `{"d":"${secretSentinel}`,
+              BEDROCK_JWT_KID: 'test-kid',
+              BEDROCK_JWT_ISS: 'test-iss',
+              BEDROCK_JWT_AUD: 'test-aud',
             } as Env,
             { inputMint: WSOL_MINT, outputMint: USDC_MINT, amount: '1000000', slippageBps: 50 },
           ),
@@ -18859,6 +18862,9 @@ test('Bedrock & Titan relay adapters enforce secret-safe JWT parsing, strict 409
         {
           BEDROCK_API_URL: 'https://mock-bed.local',
           BEDROCK_SIGNING_KEY: '11'.repeat(32),
+          BEDROCK_JWT_KID: 'test-kid',
+          BEDROCK_JWT_ISS: 'test-iss',
+          BEDROCK_JWT_AUD: 'test-aud',
         } as Env,
         { inputMint: WSOL_MINT, outputMint: USDC_MINT, amount: '1000000', slippageBps: 50 },
       ),

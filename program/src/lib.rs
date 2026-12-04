@@ -1,10 +1,10 @@
 //! Audren On-Chain Solana Program (Pinocchio `#![no_std]`, sBPFv3).
 //!
-//! 10 clean instructions (`PROTOCOL_VERSION = 1`):
+//! 11 clean instructions (`PROTOCOL_VERSION = 1`):
 //!   0: InitPool           — PoolState (128 B) + empty GlobalRootHistory (10,216 B)
 //!   1: InitLane           — LaneTreeState + `LaneRentVault` sentinel (16 B) + page 0s (sub0/sr0/memo0/nf0)
 //!   2: OpenPage           — Unified, idempotent, sequence-bounded, `LaneRentVault`-subsidized page opener
-//!   3: Deposit            — Unified Native SOL (`SyncNative` -> WSOL ATA) & SPL / Token-2022 deposit into canonical `vault_auth` ATA + inline `GlobalRootHistory` update
+//!   3: Deposit            — Unified Native SOL (`SyncNative` -> WSOL ATA) & SPL / Token-2022 deposit into canonical `vault_auth` ATA (opt-in separate `rent_payer` for 0-lamport PDA / sponsored-rent deposits, opt-in on-chain `AUD1DYN1` dynamic memo stamping) + inline `GlobalRootHistory` update
 //!   4: InitRootHistory    — Authority-gated one-shot initializer creating `GlobalRootHistory` (10,216 B) from existing active lanes
 //!   5: Transact           — Private transfer (shielded `cm2` fees, economy 1-in `nf1==0` or padded) / Public withdraw (incl. atomic WSOL unwrap, mandatory `VaultGuard` outflow cap & pause-exempt full exit under `PAUSE_SOFT`) with `GlobalRootHistory` verification & inline update
 //!   6: ExecViaEscrow      — SPL / Token-2022 DeFi CPI behind `WatchedEscrowBuf` firewall,
@@ -12,6 +12,7 @@
 //!   7: SetPaused          — Authority pause/freeze/unpause (`0=open, 1=soft, 2=hard_freeze`) or escalation-only `PoolGuardian` (`pause_level > current`)
 //!   8: UpdatePool         — Governance parameter updates (`note_rent_fee`, `nf_rent_fee`; `root_epoch_interval` immutable), two-step authority transfer / renounce (`paused == 0`), `PoolGuardian` config (`action=4`), and per-mint `VaultGuard` outflow cap config (`action=5`)
 //!   9: TripSoundnessCanary — Permissionless cryptographic circuit breaker: anyone submitting a valid Groth16 proof for the unprovable `audren/v1/soundness_canary` statement immediately sets `paused = PAUSE_HARD_FREEZE` (`2`)
+//!  10: ArchiveRoot        — Permissionless, caller-funded, pause-exempt permanent `RootCheckpoint` (64 B, `AUD1CP01`) archiving any live `GlobalRootHistory` super-root with read-only `GlobalRootHistory` access for indefinitely verifiable Mode 3 holdings proofs
 
 #![no_std]
 #![allow(unexpected_cfgs)]
@@ -42,11 +43,14 @@ use crate::{
     state::{
         check_owned_and_magic, ensure, err, escrow_pda, expected_ata, guardian_pda,
         is_supported_token_program, lane_pda, lane_rent_pda, memo_pda, nf_page_pda, nullifier_pda,
-        pool_pda, read_32, read_u16, read_u32, read_u64, roots_pda, subroot_pda, subtree_pda,
-        unwrap_pda, vault_auth_pda, vault_guard_pda, AudrenError, VaultGuard, ASSET_ID_DOMAIN,
-        ASSET_MODE_PRIVATE, ASSET_MODE_PUBLIC, ATA_PROGRAM_ID, CTX_DOMAIN_EXEC_VIA_ESCROW,
-        CTX_DOMAIN_ROUTER_ACCOUNTS, CTX_DOMAIN_TRANSACT, DEPOSIT_FLAG_FEE_FROM_AMOUNT,
-        DEPOSIT_FLAG_NATIVE_SOL, DYN_MEMO_HEAD_LEN, DYN_MEMO_MAGIC, DYN_REFUND_MAGIC,
+        pool_pda, read_32, read_u16, read_u32, read_u64, root_checkpoint_pda, roots_pda,
+        subroot_pda, subtree_pda, unwrap_pda, vault_auth_pda, vault_guard_pda, AudrenError,
+        VaultGuard, ARCHIVE_ROOT_DATA_LEN, ASSET_ID_DOMAIN, ASSET_MODE_PRIVATE, ASSET_MODE_PUBLIC,
+        ATA_PROGRAM_ID, CP_OFF_ARCHIVED_SLOT, CP_OFF_BUMP, CP_OFF_MAGIC, CP_OFF_POOL_ID,
+        CP_OFF_RING_KIND, CP_OFF_ROOT_SLOT, CP_OFF_SUPER_ROOT, CP_OFF_VERSION,
+        CTX_DOMAIN_EXEC_VIA_ESCROW, CTX_DOMAIN_ROUTER_ACCOUNTS, CTX_DOMAIN_TRANSACT,
+        DEPOSIT_FLAG_DYNAMIC_MEMO, DEPOSIT_FLAG_FEE_FROM_AMOUNT, DEPOSIT_FLAG_NATIVE_SOL,
+        DEPOSIT_FLAG_SEPARATE_RENT_PAYER, DYN_MEMO_HEAD_LEN, DYN_MEMO_MAGIC, DYN_REFUND_MAGIC,
         ELGAMAL_REGISTRY_ID, EPOCH_RING_LEN, ESCROW_SEED, EXEC_EXT_FLAG_NATIVE_SOL_OUT,
         EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS, EXEC_FLAG_EXTENDED, EXEC_FLAG_FEE_ON_OUTPUT,
         EXEC_FLAG_NATIVE_SOL_IN, EXEC_FLAG_REFUND_LEFTOVER, EXEC_FLAG_ZERO_OUTPUT,
@@ -74,7 +78,8 @@ use crate::{
         PL_OFF_NF_RENT_FEE, PL_OFF_NOTE_RENT_FEE, PL_OFF_PAUSED, PL_OFF_PENDING_AUTHORITY,
         PL_OFF_POOL_ID, PL_OFF_RESERVED_24, PL_OFF_ROOT_EPOCH_INTERVAL, PL_OFF_VAULT_AUTH_BUMP,
         PL_OFF_VERSION, POOL_MAGIC, POOL_SEED, POOL_STATE_LEN, PROTOCOL_VERSION, ROOTS_MAGIC,
-        ROOTS_SEED, ROOT_ENTRY_LEN, ROOT_HISTORY_LEN, ROOT_RING_EPOCH, ROOT_RING_SLOT,
+        ROOTS_SEED, ROOT_CHECKPOINT_LEN, ROOT_CHECKPOINT_MAGIC, ROOT_CHECKPOINT_SEED,
+        ROOT_ENTRY_LEN, ROOT_HISTORY_LEN, ROOT_RING_EPOCH, ROOT_RING_SLOT,
         ROOT_SNAPSHOT_LEN, RT_OFF_BUMP, RT_OFF_EPOCH_COUNT, RT_OFF_EPOCH_CURSOR,
         RT_OFF_EPOCH_INTERVAL, RT_OFF_EPOCH_RING, RT_OFF_GROUP_ROOTS, RT_OFF_LATEST_LANE_COUNTS,
         RT_OFF_LATEST_LANE_ROOTS, RT_OFF_LATEST_SLOT, RT_OFF_LATEST_SUPER_ROOT, RT_OFF_MAGIC,
@@ -86,8 +91,9 @@ use crate::{
         SR_OFF_COUNT, SR_OFF_LANE_ID, SR_OFF_MAGIC, SR_OFF_POOL_ID, SR_OFF_ROOTS,
         SR_OFF_ROOT_PAGE_SEQ, SUBROOTS_PER_PAGE, SUBROOT_MAGIC, SUBROOT_PAGE_LEN, SUBROOT_SEED,
         SUBTREE_LEAVES, SUBTREE_MAGIC, SUBTREE_PAGE_LEN, SUBTREE_SEED, SYSTEM_PROGRAM_ID,
-        TAG_DEPOSIT, TAG_EXEC_VIA_ESCROW, TAG_INIT_LANE, TAG_INIT_POOL, TAG_INIT_ROOT_HISTORY,
-        TAG_OPEN_PAGE, TAG_SET_PAUSED, TAG_TRANSACT, TAG_TRIP_SOUNDNESS_CANARY, TAG_UPDATE_POOL,
+        TAG_ARCHIVE_ROOT, TAG_DEPOSIT, TAG_EXEC_VIA_ESCROW, TAG_INIT_LANE, TAG_INIT_POOL,
+        TAG_INIT_ROOT_HISTORY, TAG_OPEN_PAGE, TAG_SET_PAUSED, TAG_TRANSACT,
+        TAG_TRIP_SOUNDNESS_CANARY, TAG_UPDATE_POOL,
         TOKEN_2022_ID, UNWRAP_SEED, UPDATE_POOL_ACCEPT_AUTHORITY, UPDATE_POOL_PARAMS,
         UPDATE_POOL_PROPOSE_AUTHORITY, UPDATE_POOL_RENOUNCE_AUTHORITY, UPDATE_POOL_SET_GUARDIAN,
         UPDATE_POOL_SET_VAULT_GUARD, VAULT_AUTH_SEED, VAULT_GUARD_LEN, VAULT_GUARD_MAGIC,
@@ -2167,6 +2173,7 @@ pub fn process(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) 
         TAG_SET_PAUSED => ix_set_paused(program_id, accounts, &data[1..]),
         TAG_UPDATE_POOL => ix_update_pool(program_id, accounts, &data[1..]),
         TAG_TRIP_SOUNDNESS_CANARY => ix_trip_soundness_canary(program_id, accounts, &data[1..]),
+        TAG_ARCHIVE_ROOT => ix_archive_root(program_id, accounts, &data[1..]),
         _ => Err(err(AudrenError::InvalidInstruction)),
     }
 }
@@ -2686,14 +2693,31 @@ fn ix_deposit(
     let blinding = read_32(data, 46);
     let memo_entry = &data[78..DATA_LEN];
 
-    let valid_flags = 0b11 | DEPOSIT_FLAG_FEE_FROM_AMOUNT | DEPOSIT_FLAG_NATIVE_SOL;
+    let valid_flags = 0b11
+        | DEPOSIT_FLAG_FEE_FROM_AMOUNT
+        | DEPOSIT_FLAG_NATIVE_SOL
+        | DEPOSIT_FLAG_SEPARATE_RENT_PAYER
+        | DEPOSIT_FLAG_DYNAMIC_MEMO;
+    let separate_rent_payer = (flags & DEPOSIT_FLAG_SEPARATE_RENT_PAYER) != 0;
+    let dynamic_memo = (flags & DEPOSIT_FLAG_DYNAMIC_MEMO) != 0;
+    let fee_from_amount = (flags & DEPOSIT_FLAG_FEE_FROM_AMOUNT) != 0;
+    let native_sol = (flags & DEPOSIT_FLAG_NATIVE_SOL) != 0;
     ensure(
         (lane_id as usize) < NUM_LANES
             && (flags & !valid_flags) == 0
+            && !(separate_rent_payer && fee_from_amount)
             && amount > 0
             && blinding != [0u8; 32],
         AudrenError::InvalidInstruction,
     )?;
+    if dynamic_memo {
+        let epk = &memo_entry[2..DYN_MEMO_HEAD_LEN];
+        let dyn_mask = &memo_entry[DYN_MEMO_HEAD_LEN..MEMO_ENTRY_WIRE_LEN];
+        ensure(
+            epk != [0u8; 32] && dyn_mask.iter().any(|&b| b != 0),
+            AudrenError::InvalidInstruction,
+        )?;
+    }
     ensure_canonical_fr(&stealth_owner)?;
     ensure_canonical_fr(&blinding)?;
 
@@ -2715,12 +2739,30 @@ fn ix_deposit(
 
     let has_next_sub = (flags & 1) != 0;
     let has_next_memo = (flags & 2) != 0;
-    let fee_from_amount = (flags & DEPOSIT_FLAG_FEE_FROM_AMOUNT) != 0;
-    let native_sol = (flags & DEPOSIT_FLAG_NATIVE_SOL) != 0;
     let roll_cnt = usize::from(has_next_sub) + usize::from(has_next_memo);
-    ensure(tail.len() >= roll_cnt, AudrenError::InvalidInstruction)?;
-    let (roll_slice, hook_candidates) = tail.split_at_mut(roll_cnt);
+    let extra_cnt = roll_cnt + usize::from(separate_rent_payer);
+    ensure(tail.len() >= extra_cnt, AudrenError::InvalidInstruction)?;
+    let (roll_slice, after_roll) = tail.split_at_mut(roll_cnt);
+    let (rent_payer_slot, hook_candidates) =
+        after_roll.split_at_mut(usize::from(separate_rent_payer));
     let (sub_slot, memo_slot) = roll_slice.split_at_mut(usize::from(has_next_sub));
+
+    // Unconditionally validate `rent_payer` whenever `DEPOSIT_FLAG_SEPARATE_RENT_PAYER` is set,
+    // even when `LaneRentVault` is already full (`deficit == 0`), so caller bugs fail loudly.
+    let rent_payer_acc: &AccountView = if separate_rent_payer {
+        let rp = &rent_payer_slot[0];
+        ensure(
+            rp.is_signer()
+                && rp.is_writable()
+                && rp.owned_by(&SYSTEM_PROGRAM_ID)
+                && rp.is_data_empty()
+                && rp.address() != lane_rent_vault.address(),
+            AudrenError::InvalidAccount,
+        )?;
+        rp
+    } else {
+        depositor
+    };
 
     let mint_info = load_mint_info(mint_acc, token_prog.address())?;
     let vault_before = validate_canonical_ata(
@@ -2795,11 +2837,19 @@ fn ix_deposit(
         )?;
 
         if !fee_from_amount {
-            collect_lane_rent_fee(depositor, lane_rent_vault, &cfg, 1, 0)?;
+            collect_lane_rent_fee(rent_payer_acc, lane_rent_vault, &cfg, 1, 0)?;
         }
         net_sol
     } else {
         ensure(!fee_from_amount, AudrenError::InvalidInstruction)?;
+        let next_sub_addr = sub_slot
+            .first()
+            .map(|a| a.address())
+            .unwrap_or(pool_acc.address());
+        let next_memo_addr = memo_slot
+            .first()
+            .map(|a| a.address())
+            .unwrap_or(pool_acc.address());
         let blocked = [
             pool_acc.address(),
             roots_acc.address(),
@@ -2809,6 +2859,9 @@ fn ix_deposit(
             subtree_acc.address(),
             subroot_acc.address(),
             memo_acc.address(),
+            rent_payer_acc.address(),
+            next_sub_addr,
+            next_memo_addr,
         ];
         invoke_token_transfer_checked(
             program_id,
@@ -2835,7 +2888,7 @@ fn ix_deposit(
         ensure(vault_after > vault_before, AudrenError::CustodyInvariantViolated)?;
         let net_received = vault_after - vault_before;
 
-        collect_lane_rent_fee(depositor, lane_rent_vault, &cfg, 1, 0)?;
+        collect_lane_rent_fee(rent_payer_acc, lane_rent_vault, &cfg, 1, 0)?;
         net_received
     };
 
@@ -2844,6 +2897,22 @@ fn ix_deposit(
     mint_32.copy_from_slice(mint_acc.address().as_ref());
     let asset_id = derive_asset_id(&mint_32);
     let cm = compute_note_commitment(&stealth_owner, &asset_id, committed_amount, &blinding)?;
+
+    let mut stamped_buf = [0u8; MEMO_ENTRY_WIRE_LEN];
+    let final_memo: &[u8] = if dynamic_memo {
+        stamped_buf[0..DYN_MEMO_HEAD_LEN].copy_from_slice(&memo_entry[0..DYN_MEMO_HEAD_LEN]);
+        stamped_buf[DYN_MEMO_HEAD_LEN..DYN_MEMO_HEAD_LEN + 8].copy_from_slice(&DYN_MEMO_MAGIC);
+        stamped_buf[DYN_MEMO_HEAD_LEN + 8..DYN_MEMO_HEAD_LEN + 16]
+            .copy_from_slice(&committed_amount.to_le_bytes());
+        stamped_buf[DYN_MEMO_HEAD_LEN + 16..DYN_MEMO_HEAD_LEN + 48].copy_from_slice(&mint_32);
+        for i in 0..MEMO_CT_LEN {
+            stamped_buf[DYN_MEMO_HEAD_LEN + i] ^= memo_entry[DYN_MEMO_HEAD_LEN + i];
+        }
+        &stamped_buf
+    } else {
+        memo_entry
+    };
+
     append_leaf_and_memo(
         program_id,
         pool_id,
@@ -2855,7 +2924,7 @@ fn ix_deposit(
         memo_acc,
         if has_next_memo { memo_slot.first_mut() } else { None },
         &cm,
-        memo_entry,
+        final_memo,
         slot,
     )?;
 
@@ -4949,6 +5018,165 @@ fn ix_trip_soundness_canary(
 
     let mut pd = pool_acc.try_borrow_mut()?;
     pd[PL_OFF_PAUSED] = PAUSE_HARD_FREEZE;
+    Ok(())
+}
+
+// =============================================================================
+// 10. ArchiveRoot (permissionless, caller-funded, pause-exempt permanent RootCheckpoint 64 B)
+// =============================================================================
+
+#[inline(never)]
+fn ix_archive_root(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    data: &[u8],
+) -> ProgramResult {
+    // pool_id(4) + ring_kind(1) + ring_idx(1) + expected_super_root(32) = 38 B (39 B w/ tag)
+    ensure(
+        data.len() == ARCHIVE_ROOT_DATA_LEN && accounts.len() >= 4,
+        AudrenError::InvalidInstruction,
+    )?;
+    let [payer, roots_acc, checkpoint_acc, sys_prog, ..] = accounts else {
+        return Err(err(AudrenError::InvalidInstruction));
+    };
+    ensure(
+        payer.is_signer()
+            && payer.is_writable()
+            && checkpoint_acc.is_writable()
+            && sys_prog.address() == &SYSTEM_PROGRAM_ID,
+        AudrenError::InvalidAccount,
+    )?;
+
+    let pool_id = read_u32(data, 0);
+    let ring_kind = data[4];
+    let ring_idx = data[5];
+    let expected_super_root = read_32(data, 6);
+
+    ensure(ring_kind <= ROOT_RING_EPOCH, AudrenError::InvalidRootRing)?;
+    let max_ring_len = if ring_kind == ROOT_RING_SLOT {
+        SLOT_RING_LEN
+    } else {
+        EPOCH_RING_LEN
+    };
+    ensure((ring_idx as usize) < max_ring_len, AudrenError::RootIndexOutOfBounds)?;
+    ensure(expected_super_root != [0u8; 32], AudrenError::InvalidFieldElement)?;
+    ensure_canonical_fr(&expected_super_root)?;
+    // Pause-exempt: intentionally does NOT read or lock PoolState, and keeps GlobalRootHistory READ-ONLY.
+    verify_roots_pda(program_id, pool_id, roots_acc)?;
+
+    let (exp_cp, cp_bump) = root_checkpoint_pda(program_id, pool_id, &expected_super_root);
+    ensure(checkpoint_acc.address() == &exp_cp, AudrenError::InvalidPda)?;
+
+    // Idempotent fast path BEFORE ring lookup: succeeds cleanly even if the root has since
+    // rotated out of GlobalRootHistory after an earlier caller archived it.
+    if checkpoint_acc.owned_by(program_id) {
+        let cd = checkpoint_acc.try_borrow()?;
+        ensure(
+            cd.len() == ROOT_CHECKPOINT_LEN
+                && cd[CP_OFF_MAGIC..CP_OFF_MAGIC + 8] == ROOT_CHECKPOINT_MAGIC
+                && cd[CP_OFF_VERSION] == PROTOCOL_VERSION
+                && cd[CP_OFF_BUMP] == cp_bump
+                && cd[CP_OFF_RING_KIND] <= ROOT_RING_EPOCH
+                && cd[11] == 0
+                && read_u32(&cd, CP_OFF_POOL_ID) == pool_id
+                && read_32(&cd, CP_OFF_SUPER_ROOT) == expected_super_root,
+            AudrenError::InvalidAccount,
+        )?;
+        return Ok(());
+    }
+
+    let (matched_ring_kind, root_slot) = {
+        let rd = roots_acc.try_borrow()?;
+        let slot_count = read_u16(&rd, RT_OFF_SLOT_COUNT) as usize;
+        let epoch_count = read_u16(&rd, RT_OFF_EPOCH_COUNT) as usize;
+        ensure(
+            (1..=SLOT_RING_LEN).contains(&slot_count)
+                && (1..=EPOCH_RING_LEN).contains(&epoch_count),
+            AudrenError::RootHistoryMismatch,
+        )?;
+
+        // 1. O(1) fast path at caller-supplied (ring_kind, ring_idx)
+        let hint_match: Option<(u8, u64)> = match ring_kind {
+            ROOT_RING_SLOT if (ring_idx as usize) < slot_count => {
+                let off = RT_OFF_SLOT_RING + (ring_idx as usize) * ROOT_ENTRY_LEN;
+                if rd[off..off + 32] == expected_super_root {
+                    Some((ROOT_RING_SLOT, read_u64(&rd, off + 32)))
+                } else {
+                    None
+                }
+            }
+            ROOT_RING_EPOCH if (ring_idx as usize) < epoch_count => {
+                let off = RT_OFF_EPOCH_RING + (ring_idx as usize) * ROOT_ENTRY_LEN;
+                if rd[off..off + 32] == expected_super_root {
+                    Some((ROOT_RING_EPOCH, read_u64(&rd, off + 32)))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        if let Some(found) = hint_match {
+            found
+        } else {
+            // 2. Fallback scan across populated slot_ring + epoch_ring (<= 217 entries)
+            // so roots promoted between rings or shifted in flight still archive on attempt 1.
+            let mut found: Option<(u8, u64)> = None;
+            let mut i = 0usize;
+            while i < slot_count {
+                let off = RT_OFF_SLOT_RING + i * ROOT_ENTRY_LEN;
+                if rd[off..off + 32] == expected_super_root {
+                    found = Some((ROOT_RING_SLOT, read_u64(&rd, off + 32)));
+                    break;
+                }
+                i += 1;
+            }
+            if found.is_none() {
+                let mut j = 0usize;
+                while j < epoch_count {
+                    let off = RT_OFF_EPOCH_RING + j * ROOT_ENTRY_LEN;
+                    if rd[off..off + 32] == expected_super_root {
+                        found = Some((ROOT_RING_EPOCH, read_u64(&rd, off + 32)));
+                        break;
+                    }
+                    j += 1;
+                }
+            }
+            found.ok_or_else(|| err(AudrenError::RootHistoryMismatch))?
+        }
+    };
+
+    let archived_slot = Clock::get()?.slot;
+    ensure(archived_slot >= root_slot, AudrenError::RootHistoryMismatch)?;
+
+    let pool_le = pool_id.to_le_bytes();
+    let bump_arr = [cp_bump];
+    let cp_seeds = [
+        Seed::from(ROOT_CHECKPOINT_SEED),
+        Seed::from(&pool_le),
+        Seed::from(&expected_super_root),
+        Seed::from(&bump_arr),
+    ];
+    create_pda_safe(
+        payer,
+        checkpoint_acc,
+        sys_prog,
+        ROOT_CHECKPOINT_LEN,
+        program_id,
+        &cp_seeds,
+    )?;
+
+    let mut cd = checkpoint_acc.try_borrow_mut()?;
+    cd[CP_OFF_MAGIC..CP_OFF_MAGIC + 8].copy_from_slice(&ROOT_CHECKPOINT_MAGIC);
+    cd[CP_OFF_VERSION] = PROTOCOL_VERSION;
+    cd[CP_OFF_BUMP] = cp_bump;
+    cd[CP_OFF_RING_KIND] = matched_ring_kind;
+    cd[11] = 0;
+    cd[CP_OFF_POOL_ID..CP_OFF_POOL_ID + 4].copy_from_slice(&pool_le);
+    cd[CP_OFF_SUPER_ROOT..CP_OFF_SUPER_ROOT + 32].copy_from_slice(&expected_super_root);
+    cd[CP_OFF_ROOT_SLOT..CP_OFF_ROOT_SLOT + 8].copy_from_slice(&root_slot.to_le_bytes());
+    cd[CP_OFF_ARCHIVED_SLOT..CP_OFF_ARCHIVED_SLOT + 8]
+        .copy_from_slice(&archived_slot.to_le_bytes());
     Ok(())
 }
 

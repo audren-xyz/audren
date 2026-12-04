@@ -3,26 +3,30 @@
 use std::path::PathBuf;
 
 use audren_ffi::{
+    balance_proof_rpc_accounts_ffi, build_archive_root_ix, build_deposit_ix,
     build_exec_via_escrow_ix, build_init_pool_ix, build_init_root_history_ix, build_open_page_ix,
     build_set_paused_ix, build_transact_ix, build_trip_soundness_canary_ix, build_update_pool_ix,
     canonical_program_id, check_memo_view_tag, compute_exec_ctx_hash_ffi,
     compute_page_rollovers_ffi, compute_soundness_canary_public_input,
     compute_transact_ctx_hash_ffi, decode_audren_address, decode_global_root_history_account,
-    decode_pool_guardian_account, decode_pool_state_account, decode_vault_guard_account,
-    decayed_vault_guard_used, decrypt_and_verify_memo_entry, derive_asset_id_bytes, derive_decoy_key,
-    derive_defi_session_keypair, derive_escrow_pda, derive_guardian_pda, derive_keys_from_seed,
-    derive_lane_pda, derive_lane_rent_pda, derive_memo_pda, derive_nf_page_pda,
-    derive_nullifier_pda, derive_pool_pda, derive_roots_pda, derive_self_memo_key,
-    derive_subaccount_keys, derive_subroot_pda, derive_subtree_pda, derive_unwrap_pda,
-    derive_vault_auth_pda, derive_vault_guard_pda, deterministic_note_rent_fee_ffi,
-    encrypt_note_memo, encrypt_self_note_memo, evaluate_vault_guard_outflow,
-    export_full_viewing_key, plan_auto_open_pages, prepare_dynamic_note_memo,
+    decode_pool_guardian_account, decode_pool_state_account, decode_root_checkpoint,
+    decode_vault_guard_account, decayed_vault_guard_used, decrypt_and_verify_memo_entry,
+    derive_asset_id_bytes, derive_decoy_key, derive_defi_session_keypair, derive_escrow_pda,
+    derive_guardian_pda, derive_keys_from_seed, derive_lane_pda, derive_lane_rent_pda,
+    derive_memo_pda, derive_nf_page_pda, derive_nullifier_pda, derive_pool_pda,
+    derive_root_checkpoint_pda, derive_roots_pda, derive_self_memo_key, derive_subaccount_keys,
+    derive_subroot_pda, derive_subtree_pda, derive_unwrap_pda, derive_vault_auth_pda,
+    derive_vault_guard_pda, deterministic_note_rent_fee_ffi, encrypt_note_memo,
+    encrypt_self_note_memo, evaluate_vault_guard_outflow, export_full_viewing_key,
+    plan_auto_open_pages, prepare_dynamic_deposit_for_recipient_ffi, prepare_dynamic_note_memo,
     prepare_dynamic_self_note_memo, protocol_version, prove_joinsplit_witness_bytes,
-    recommended_cu_limit_deposit, recommended_cu_limit_exec_via_escrow,
-    recommended_cu_limit_open_page, recommended_cu_limit_transact,
-    recommended_cu_limit_trip_soundness_canary, select_root_snapshot_for_notes,
-    verify_selective_disclosure_proof, FfiAccountMeta, FfiExecCtxHashParams,
-    FfiExecViaEscrowParams, FfiNoteCoord, FfiOpenPageSpec, FfiSelectiveDisclosureProof,
+    recommended_cu_limit_archive_root_ffi, recommended_cu_limit_deposit,
+    recommended_cu_limit_exec_via_escrow, recommended_cu_limit_open_page,
+    recommended_cu_limit_transact, recommended_cu_limit_trip_soundness_canary,
+    select_root_snapshot_for_notes, verify_selective_disclosure_proof,
+    verify_threshold_balance_proof_on_chain_with_checkpoints_ffi, FfiAccountMeta,
+    FfiBalanceProofExpectation, FfiDepositParams, FfiExecCtxHashParams, FfiExecViaEscrowParams,
+    FfiNoteCoord, FfiOpenPageSpec, FfiRootVerificationSource, FfiSelectiveDisclosureProof,
     FfiTransactCtxHashParams, FfiTransactParams, FfiUpdatePoolAction,
 };
 use serde_json::Value;
@@ -1258,6 +1262,94 @@ fn ffi_wave2_root_snapshot_auto_open_pages_and_bump_aware_cu_exports() {
         recommended_cu_limit_transact(true, true, 0b001, 1, 0, 2, vec![254]),
         295_000 + 40_000 + 2 * 45_000 + 1_500
     );
+    assert_eq!(recommended_cu_limit_archive_root_ffi(), 35_000);
+
+    // v1.7.0 RootCheckpoint PDA, decoder, ArchiveRoot, separate rent_payer + dynamic_memo Deposit,
+    // prepare_dynamic_deposit_for_recipient, and checkpoint-only Mode 3 verification!
+    let spec_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../spec/test-vectors.json");
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&spec_path).unwrap()).unwrap();
+    let cpv = &v["root_checkpoint"];
+    let pid_v = v["program_id"].as_str().unwrap().to_string();
+    let sr_bytes = from_hex(cpv["super_root_hex"].as_str().unwrap());
+    let cp_pda = derive_root_checkpoint_pda(pid_v.clone(), 0, sr_bytes.clone()).unwrap();
+    assert_eq!(cp_pda.address, cpv["pda"]["address"].as_str().unwrap());
+    assert_eq!(cp_pda.bump, cpv["pda"]["bump"].as_u64().unwrap() as u8);
+    let cp_raw = from_hex(cpv["raw_hex"].as_str().unwrap());
+    let cp_dec = decode_root_checkpoint(cp_raw.clone()).unwrap();
+    assert_eq!(cp_dec.pool_id, 0);
+    assert_eq!(cp_dec.bump, cp_pda.bump);
+    assert_eq!(cp_dec.root_slot, cpv["root_slot"].as_u64().unwrap());
+    assert_eq!(cp_dec.archived_slot, cpv["archived_slot"].as_u64().unwrap());
+    let s0_pk = v["defi_session_0"]["pubkey_b58"].as_str().unwrap().to_string();
+    let s3_pk = v["defi_session_3"]["pubkey_b58"].as_str().unwrap().to_string();
+    let arch_ix = build_archive_root_ix(pid_v.clone(), s0_pk.clone(), 0, 1, 0, sr_bytes).unwrap();
+    assert_eq!(to_hex(&arch_ix.data), cpv["archive_root_ix_hex"].as_str().unwrap());
+    assert!(!arch_ix.accounts[1].is_writable, "GlobalRootHistory MUST be read-only");
+    let dyn_dep = prepare_dynamic_deposit_for_recipient_ffi(
+        cpv["dynamic_deposit_recipient_address"].as_str().unwrap().to_string(),
+        from_hex(cpv["dynamic_deposit_eph_secret_hex"].as_str().unwrap()),
+    )
+    .unwrap();
+    assert_eq!(to_hex(&dyn_dep.stealth_owner), cpv["dynamic_deposit_stealth_owner_hex"].as_str().unwrap());
+    assert_eq!(to_hex(&dyn_dep.blinding), cpv["dynamic_deposit_blinding_hex"].as_str().unwrap());
+    assert_eq!(to_hex(&dyn_dep.dynamic_memo_input_106), cpv["dynamic_deposit_memo_input_106_hex"].as_str().unwrap());
+    assert!(format!("{dyn_dep:?}").contains("<REDACTED>"));
+    let vault_auth_pda = derive_vault_auth_pda(pid_v.clone(), 0).unwrap();
+    let dep_ix = build_deposit_ix(FfiDepositParams {
+        program_id: pid_v.clone(),
+        depositor: s0_pk,
+        pool_id: 0,
+        mint: v["asset_ids"]["usdc_mint_b58"].as_str().unwrap().to_string(),
+        source_account: s3_pk.clone(),
+        vault_ata: vault_auth_pda.address,
+        token_prog: "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb".to_string(),
+        lane_id: 2,
+        sub_page_seq: 1,
+        root_page_seq: 0,
+        memo_page_seq: 3,
+        next_sub_seq: None,
+        next_memo_seq: None,
+        native_sol: false,
+        fee_from_amount: false,
+        amount: 1_000_000,
+        stealth_owner: dyn_dep.stealth_owner,
+        blinding: dyn_dep.blinding,
+        memo_106: dyn_dep.dynamic_memo_input_106,
+        transfer_hook_accounts: vec![],
+        rent_payer: Some(s3_pk),
+        dynamic_memo: true,
+    })
+    .unwrap();
+    assert_eq!(to_hex(&dep_ix.data), cpv["deposit_sep_dyn_ix_hex"].as_str().unwrap());
+    assert!(!dep_ix.accounts[0].is_writable && dep_ix.accounts[0].is_signer);
+    let bp_json = serde_json::to_string(&v["balance_proof"]["proof"]).unwrap();
+    let bp_rpc = balance_proof_rpc_accounts_ffi(bp_json.clone()).unwrap();
+    assert_eq!(bp_rpc.checkpoint_pdas, vec![cp_pda.address]);
+    let cp_ver = verify_threshold_balance_proof_on_chain_with_checkpoints_ffi(
+        bp_json,
+        FfiBalanceProofExpectation {
+            program_id: pid_v,
+            pool_id: 0,
+            mint: "So11111111111111111111111111111111111111112".to_string(),
+            min_threshold: v["balance_proof"]["min_threshold"].as_u64().unwrap(),
+            verifier_domain: v["balance_proof"]["verifier_domain"].as_str().unwrap().to_string(),
+            challenge: from_hex(v["balance_proof"]["challenge_hex"].as_str().unwrap()),
+            now_unix: Some(1_900_000_000),
+            disable_expiry_check: false,
+            require_expiry: true,
+            max_sub_proofs: 8,
+        },
+        None,
+        vec![Some(cp_raw)],
+        vec![false, false],
+        Some(cp_dec.archived_slot),
+        Some(100),
+    )
+    .unwrap();
+    assert_eq!(cp_ver.roots[0].source, FfiRootVerificationSource::Checkpoint);
+    assert_eq!(cp_ver.roots[0].archived_slot, Some(cp_dec.archived_slot));
     assert_eq!(
         recommended_cu_limit_transact(true, true, 0, 0, 0, 0, vec![]),
         295_000

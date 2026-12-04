@@ -996,5 +996,92 @@ class ConformanceTest {
                 )
             )
         }
+
+        // v1.7.0 RootCheckpoint PDA, decoder, ArchiveRoot, separate rent_payer + dynamic_memo Deposit,
+        // prepareDynamicDepositForRecipientFfi redaction, and checkpoint-only Mode 3 verification!
+        val cpv = v.getJSONObject("root_checkpoint")
+        assertEquals(cpv.getLong("cu_limit_archive_root").toUInt(), recommendedCuLimitArchiveRootFfi())
+        val cpSuperRoot = hexToBytes(cpv.getString("super_root_hex"))
+        val cpPda = deriveRootCheckpointPda(pid, cpv.getLong("pool_id").toUInt(), cpSuperRoot)
+        assertEquals(cpv.getJSONObject("pda").getString("address"), cpPda.address)
+        assertEquals(cpv.getJSONObject("pda").getInt("bump").toUByte(), cpPda.bump)
+        val cpRaw = hexToBytes(cpv.getString("raw_hex"))
+        val cpDec = decodeRootCheckpoint(cpRaw)
+        assertEquals(cpv.getLong("pool_id").toUInt(), cpDec.poolId)
+        assertEquals(cpv.getLong("root_slot").toULong(), cpDec.rootSlot)
+        assertEquals(cpv.getLong("archived_slot").toULong(), cpDec.archivedSlot)
+        val s0Pk = v.getJSONObject("defi_session_0").getString("pubkey_b58")
+        val s3Pk = v.getJSONObject("defi_session_3").getString("pubkey_b58")
+        val archIx = buildArchiveRootIx(
+            pid,
+            s0Pk,
+            cpv.getLong("pool_id").toUInt(),
+            cpv.getInt("ring_kind").toUByte(),
+            0u,
+            cpSuperRoot
+        )
+        assertEquals(cpv.getString("archive_root_ix_hex"), bytesToHex(archIx.data))
+        assertFalse(archIx.accounts[1].isWritable)
+        val dynDep = prepareDynamicDepositForRecipientFfi(
+            cpv.getString("dynamic_deposit_recipient_address"),
+            hexToBytes(cpv.getString("dynamic_deposit_eph_secret_hex"))
+        )
+        assertEquals(cpv.getString("dynamic_deposit_stealth_owner_hex"), bytesToHex(dynDep.stealthOwner))
+        assertEquals(cpv.getString("dynamic_deposit_blinding_hex"), bytesToHex(dynDep.blinding))
+        assertEquals(cpv.getString("dynamic_deposit_memo_input_106_hex"), bytesToHex(dynDep.dynamicMemoInput106))
+        assertTrue(dynDep.toString().contains("<REDACTED>"))
+        val vaPda = deriveVaultAuthPda(pid, 0u)
+        val depSepDyn = buildDepositIx(
+            FfiDepositParams(
+                programId = pid,
+                depositor = s0Pk,
+                poolId = 0u,
+                mint = v.getJSONObject("asset_ids").getString("usdc_mint_b58"),
+                sourceAccount = s3Pk,
+                vaultAta = vaPda.address,
+                tokenProg = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+                laneId = 2u,
+                subPageSeq = 1uL,
+                rootPageSeq = 0uL,
+                memoPageSeq = 3uL,
+                nextSubSeq = null,
+                nextMemoSeq = null,
+                nativeSol = false,
+                feeFromAmount = false,
+                amount = 1_000_000uL,
+                stealthOwner = dynDep.stealthOwner,
+                blinding = dynDep.blinding,
+                memo106 = dynDep.dynamicMemoInput106,
+                transferHookAccounts = emptyList(),
+                rentPayer = s3Pk,
+                dynamicMemo = true
+            )
+        )
+        assertEquals(cpv.getString("deposit_sep_dyn_ix_hex"), bytesToHex(depSepDyn.data))
+        assertFalse(depSepDyn.accounts[0].isWritable)
+        assertTrue(depSepDyn.accounts[0].isSigner)
+        val bpObj = v.getJSONObject("balance_proof")
+        val bpJsonStr = bpObj.getJSONObject("proof").toString()
+        val bpRpcAccs = balanceProofRpcAccountsFfi(bpJsonStr)
+        assertEquals(listOf(cpPda.address), bpRpcAccs.checkpointPdas)
+        val cpVerified = verifyThresholdBalanceProofOnChainWithCheckpointsFfi(
+            bpJsonStr,
+            FfiBalanceProofExpectation(
+                programId = pid,
+                mint = wsolMintB58,
+                minThreshold = bpObj.getLong("min_threshold").toULong(),
+                verifierDomain = bpObj.getString("verifier_domain"),
+                challenge = hexToBytes(bpObj.getString("challenge_hex")),
+                nowUnix = 1_900_000_000uL,
+                requireExpiry = true
+            ),
+            null,
+            listOf(cpRaw),
+            listOf(false, false),
+            cpv.getLong("archived_slot").toULong(),
+            100uL
+        )
+        assertEquals(FfiRootVerificationSource.CHECKPOINT, cpVerified.roots[0].source)
+        assertEquals(cpv.getLong("archived_slot").toULong(), cpVerified.roots[0].archivedSlot)
     }
 }

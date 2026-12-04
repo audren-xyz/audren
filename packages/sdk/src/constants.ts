@@ -43,9 +43,10 @@ export const CU_LIMIT_TRANSACT_WITHDRAW = 255_000;
 export const CU_LIMIT_TRANSACT_WITHDRAW_HOOK = 295_000;
 export const CU_LIMIT_EXEC_VIA_ESCROW_BASE = 285_000;
 export const CU_LIMIT_TRIP_SOUNDNESS_CANARY = 165_000;
+export const CU_LIMIT_ARCHIVE_ROOT = 35_000;
 export const MAX_TX_CU_LIMIT = 1_400_000;
 
-// Canonical 14 PDA seed prefixes (`audren_*`)
+// Canonical 15 PDA seed prefixes (`audren_*`)
 export const POOL_SEED = 'audren_pool';
 export const VAULT_AUTH_SEED = 'audren_vault_auth';
 export const LANE_SEED = 'audren_lane';
@@ -60,8 +61,9 @@ export const ESCROW_SEED = 'audren_escrow';
 export const UNWRAP_SEED = 'audren_unwrap';
 export const GUARDIAN_SEED = 'audren_guardian';
 export const VAULT_GUARD_SEED = 'audren_guard';
+export const ROOT_CHECKPOINT_SEED = 'audren_root_cp';
 
-// Instruction discriminators (0x00..=0x09; 10 instructions total)
+// Instruction discriminators (0x00..=0x0A; 11 instructions total)
 export const TAG_INIT_POOL = 0x00;
 export const TAG_INIT_LANE = 0x01;
 export const TAG_OPEN_PAGE = 0x02;
@@ -72,7 +74,8 @@ export const TAG_EXEC_VIA_ESCROW = 0x06;
 export const TAG_SET_PAUSED = 0x07;
 export const TAG_UPDATE_POOL = 0x08;
 export const TAG_TRIP_SOUNDNESS_CANARY = 0x09;
-export const INSTRUCTION_COUNT = 10;
+export const TAG_ARCHIVE_ROOT = 0x0a;
+export const INSTRUCTION_COUNT = 11;
 
 export const GROTH16_PROOF_LEN = 192;
 export const VK_ID_DEFAULT = 0;
@@ -96,6 +99,10 @@ export const OPEN_PAGE_NF_LOOKAHEAD_SLOT = 540n;
 
 export const DEPOSIT_FLAG_FEE_FROM_AMOUNT = 1 << 2;
 export const DEPOSIT_FLAG_NATIVE_SOL = 1 << 3;
+export const DEPOSIT_FLAG_SEPARATE_RENT_PAYER = 1 << 4;
+export const DEPOSIT_FLAG_DYNAMIC_MEMO = 1 << 5;
+export const ARCHIVE_ROOT_DATA_LEN = 38;
+export const ARCHIVE_ROOT_WIRE_LEN = 39;
 
 export const ASSET_MODE_PRIVATE = 0;
 export const ASSET_MODE_PUBLIC = 1;
@@ -314,6 +321,18 @@ export const VG_OFF_WINDOW_SLOTS = 56;
 export const VG_OFF_USED_OUTFLOW = 64;
 export const VG_OFF_LAST_SLOT = 72;
 export const VG_OFF_MAX_SINGLE_TX = 80;
+
+// RootCheckpoint (`AUD1CP01`, 64 B) layout offsets
+export const ROOT_CHECKPOINT_MAGIC = 'AUD1CP01';
+export const ROOT_CHECKPOINT_LEN = 64;
+export const CP_OFF_MAGIC = 0;
+export const CP_OFF_VERSION = 8;
+export const CP_OFF_BUMP = 9;
+export const CP_OFF_RING_KIND = 10;
+export const CP_OFF_POOL_ID = 12;
+export const CP_OFF_SUPER_ROOT = 16;
+export const CP_OFF_ROOT_SLOT = 48;
+export const CP_OFF_ARCHIVED_SLOT = 56;
 
 /** BN254 scalar field modulus r */
 export const BN254_FR_MODULUS =

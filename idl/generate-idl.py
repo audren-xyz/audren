@@ -86,6 +86,7 @@ def parse_core_constants() -> dict:
         "SENTINEL_LEN",
         "GUARDIAN_LEN",
         "VAULT_GUARD_LEN",
+        "ROOT_CHECKPOINT_LEN",
         "LANE_STATE_LEN",
         "SUBTREE_PAGE_LEN",
         "SUBROOT_PAGE_LEN",
@@ -297,6 +298,7 @@ def build_audren_codama(core: dict) -> dict:
         pda_node("unwrapAccount", [const_seed(seeds["UNWRAP_SEED"]), var_seed("poolId", num_t("u32")), var_seed("nf0", fixed_bytes_t(32))], ["Ephemeral 1-shot WSOL unwrap token account PDA."]),
         pda_node("poolGuardian", [const_seed(seeds["GUARDIAN_SEED"]), var_seed("poolId", num_t("u32"))], ["Optional pause-escalation-only emergency guardian PDA (64 B)."]),
         pda_node("vaultGuard", [const_seed(seeds["VAULT_GUARD_SEED"]), var_seed("poolId", num_t("u32")), var_seed("mint", pubkey_t())], ["Per-mint rolling gross-outflow token-bucket circuit breaker PDA (96 B)."]),
+        pda_node("rootCheckpoint", [const_seed(seeds["ROOT_CHECKPOINT_SEED"]), var_seed("poolId", num_t("u32")), var_seed("superRoot", fixed_bytes_t(32))], ["Permanent pause-exempt historical GlobalRootHistory super_root checkpoint PDA (64 B)."]),
     ]
 
     accounts = [
@@ -495,6 +497,23 @@ def build_audren_codama(core: dict) -> dict:
             ],
             ["Per-mint rolling gross-outflow token-bucket circuit breaker (96 B; mandatory on Transact public withdrawals and ExecViaEscrow input legs)."],
         ),
+        account_node(
+            "rootCheckpoint",
+            magics["ROOT_CHECKPOINT_MAGIC"],
+            64,
+            [
+                field("magic", fixed_bytes_t(8)),
+                field("version", num_t("u8")),
+                field("bump", num_t("u8")),
+                field("ringKind", num_t("u8")),
+                field("pad", fixed_bytes_t(1)),
+                field("poolId", num_t("u32")),
+                field("superRoot", fixed_bytes_t(32)),
+                field("rootSlot", num_t("u64")),
+                field("archivedSlot", num_t("u64")),
+            ],
+            ["Permanent, permissionless, pause-exempt historical super_root checkpoint (64 B) enabling indefinitely verifiable Mode 3 holdings proofs after ring rotation."],
+        ),
     ]
 
     defined_types: list[dict] = [
@@ -573,9 +592,9 @@ def build_audren_codama(core: dict) -> dict:
         ix_node(
             "deposit",
             tags["TAG_DEPOSIT"],
-            ["Unified deposit for Native SOL (via DEPOSIT_FLAG_NATIVE_SOL + SyncNative into WSOL vault ATA) and Classic SPL / Token-2022 (net TransferFee + active TransferHook) into canonical vault_auth ATA, updating GlobalRootHistory atomically inline."],
+            ["Unified deposit for Native SOL (via DEPOSIT_FLAG_NATIVE_SOL + SyncNative into WSOL vault ATA) and Classic SPL / Token-2022 (net TransferFee + active TransferHook) into canonical vault_auth ATA, supporting opt-in separate rent_payer for 0-lamport read-only PDA/gasless deposits (DEPOSIT_FLAG_SEPARATE_RENT_PAYER), opt-in on-chain AUD1DYN1 dynamic memo stamping (DEPOSIT_FLAG_DYNAMIC_MEMO), and inline GlobalRootHistory update."],
             [
-                ix_acc("depositor", True, True, ["Depositor signer."]),
+                ix_acc("depositor", True, True, ["Depositor signer (may be read-only signer when !DEPOSIT_FLAG_NATIVE_SOL && DEPOSIT_FLAG_SEPARATE_RENT_PAYER)."]),
                 ix_acc("poolState", False, False, ["PoolState PDA (read-only)."]),
                 ix_acc("roots", True, False, ["GlobalRootHistory PDA (updated atomically on deposit)."]),
                 ix_acc("vaultAuthority", False, False, ["Unified vault_auth PDA."]),
@@ -591,11 +610,12 @@ def build_audren_codama(core: dict) -> dict:
                 ix_acc("systemProgram", False, False, ["System Program."]),
                 ix_acc("nextSubtreePage", True, False, ["Optional rollover SubtreePage."], is_optional=True),
                 ix_acc("nextMemoPage", True, False, ["Optional rollover MemoPage."], is_optional=True),
+                ix_acc("rentPayer", True, True, ["Optional writable System-owned signer paying LaneRentVault fee when DEPOSIT_FLAG_SEPARATE_RENT_PAYER is set."], is_optional=True),
             ],
             [
                 ix_arg("poolId", num_t("u32")),
                 ix_arg("laneId", num_t("u8")),
-                ix_arg("flags", num_t("u8"), ["bit0=nextSub, bit1=nextMemo, bit2=DEPOSIT_FLAG_FEE_FROM_AMOUNT, bit3=DEPOSIT_FLAG_NATIVE_SOL."]),
+                ix_arg("flags", num_t("u8"), ["bit0=nextSub, bit1=nextMemo, bit2=DEPOSIT_FLAG_FEE_FROM_AMOUNT, bit3=DEPOSIT_FLAG_NATIVE_SOL, bit4=DEPOSIT_FLAG_SEPARATE_RENT_PAYER, bit5=DEPOSIT_FLAG_DYNAMIC_MEMO."]),
                 ix_arg("amount", num_t("u64")),
                 ix_arg("stealthOwner", fixed_bytes_t(32)),
                 ix_arg("blinding", fixed_bytes_t(32)),
@@ -742,6 +762,23 @@ def build_audren_codama(core: dict) -> dict:
                 ix_arg("poolId", num_t("u32")),
                 ix_arg("vkId", num_t("u8")),
                 ix_arg("proof192", fixed_bytes_t(192)),
+            ],
+        ),
+        ix_node(
+            "archiveRoot",
+            tags["TAG_ARCHIVE_ROOT"],
+            ["Permissionless, caller-funded, pause-exempt, idempotent instruction creating a permanent 64 B RootCheckpoint (AUD1CP01) PDA for any super_root currently present in GlobalRootHistory (keeps GlobalRootHistory read-only for zero write-lock contention; scans both rings if hinted ring_idx shifted in flight)."],
+            [
+                ix_acc("payer", True, True, ["Caller funding the permanent 64 B RootCheckpoint rent."]),
+                ix_acc("roots", False, False, ["GlobalRootHistory PDA (read-only!)."]),
+                ix_acc("rootCheckpoint", True, False, ["RootCheckpoint PDA (seeds: audren_root_cp, pool_id, expected_super_root)."]),
+                ix_acc("systemProgram", False, False, ["System Program."]),
+            ],
+            [
+                ix_arg("poolId", num_t("u32")),
+                ix_arg("ringKind", num_t("u8"), ["Hint ring selector: 0=slot_ring, 1=epoch_ring."]),
+                ix_arg("ringIdx", num_t("u8"), ["Hint entry index inside ringKind (program falls back to full populated scan if shifted in flight)."]),
+                ix_arg("expectedSuperRoot", fixed_bytes_t(32), ["Exact canonical BN254 super_root to checkpoint."]),
             ],
         ),
     ]

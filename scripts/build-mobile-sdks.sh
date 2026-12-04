@@ -91,6 +91,11 @@ kt_patches = [
         '        "FfiDynamicMemoPrep(tweak=<REDACTED>, blinding=<REDACTED>, dynHead34=<${dynHead34.size}B>, dynMask72=<REDACTED>)"\n',
     ),
     (
+        "FfiDynamicDepositPrep",
+        '    override fun toString(): String =\n'
+        '        "FfiDynamicDepositPrep(stealthOwner=<${stealthOwner.size}B>, blinding=<REDACTED>, dynMemoHead34=<${dynMemoHead34.size}B>, dynMask72=<REDACTED>, dynamicMemoInput106=<REDACTED>)"\n',
+    ),
+    (
         "FfiDecryptedMemo",
         '    override fun toString(): String =\n'
         '        "FfiDecryptedMemo(tweak=<REDACTED>, blinding=<REDACTED>, amount=$amount, mint=<${mint.size}B>, memoVersion=$memoVersion, memoFlags=$memoFlags, isDynamic=$isDynamic)"\n',
@@ -166,6 +171,13 @@ extension FfiEncryptedMemo: CustomStringConvertible, CustomDebugStringConvertibl
 extension FfiDynamicMemoPrep: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String {
         "FfiDynamicMemoPrep(tweak=<REDACTED>, blinding=<REDACTED>, dynHead34=<\\(dynHead34.count)B>, dynMask72=<REDACTED>)"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiDynamicDepositPrep: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiDynamicDepositPrep(stealthOwner=<\\(stealthOwner.count)B>, blinding=<REDACTED>, dynMemoHead34=<\\(dynMemoHead34.count)B>, dynMask72=<REDACTED>, dynamicMemoInput106=<REDACTED>)"
     }
     public var debugDescription: String { description }
 }

@@ -1,6 +1,6 @@
 # Audren Protocol Architecture & Cryptographic Specification
 
-This specification documents the Audren v1 (`PROTOCOL_VERSION = 1`, release `1.6.0`) zero-crank on-chain state machine, account byte layouts, inline dual-ring `GlobalRootHistory`, BN254 Groth16 4-ary Depth-20 global MASP equations, protocol-neutral `ExecViaEscrow` custody isolation invariants, zero-indexer wallet synchronization, on-chain BN254 blast-radius protection (`PoolGuardian`, `VaultGuard`, `TripSoundnessCanary`), PQ symmetric self-memos, and sBPFv3 runtime engineering implemented by `program/` (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`).
+This specification documents the Audren v1 (`PROTOCOL_VERSION = 1`, release `1.7.0`) zero-crank on-chain state machine, account byte layouts, inline dual-ring `GlobalRootHistory`, permanent `ArchiveRoot` (`Tag 10`, `64 B` `AUD1CP01` `RootCheckpoint`), `#![no_std]` `audren-cpi` program composability (`Deposit` `0x10 SEPARATE_RENT_PAYER` & `0x20 DYNAMIC_MEMO`), BN254 Groth16 4-ary Depth-20 global MASP equations, protocol-neutral `ExecViaEscrow` custody isolation invariants, zero-indexer wallet synchronization, on-chain BN254 blast-radius protection (`PoolGuardian`, `VaultGuard`, `TripSoundnessCanary`), PQ symmetric self-memos, and sBPFv3 runtime engineering implemented by `program/` (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`).
 
 ---
 
@@ -8,7 +8,7 @@ This specification documents the Audren v1 (`PROTOCOL_VERSION = 1`, release `1.6
 
 All accounts use `audren_*` PDA seeds, fixed offsets, little-endian integers, 8-byte ASCII magics (`AUD1*`), and zero `realloc` so every account stays within Solana's `10,240 B` CPI allocation limit (`MAX_CPI_ACCOUNT_ALLOC`) and remains compatible with Agave Account Data Direct Mapping.
 
-### PDA Derivation Table (14 Canonical PDAs)
+### PDA Derivation Table (15 Canonical PDAs)
 
 | Account | Seeds | Size | Role |
 |---|---|---:|---|
@@ -26,6 +26,7 @@ All accounts use `audren_*` PDA seeds, fixed offsets, little-endian integers, 8-
 | `unwrap_pda` | `["audren_unwrap", pool_id_le4, nf0_32]` | `165 B` (ephemeral) | 1-shot WSOL token account created & closed atomically to `payer` (refunding rent + WSOL) during `Transact(WITHDRAW_FLAG_UNWRAP_WSOL)` (payout to `recipient` + optional `fee_recipient`) and `ExecViaEscrow(EXEC_FLAG_NATIVE_SOL_IN)` (unwrapping `amount_in` WSOL into Native SOL on `escrow_acc`) |
 | `PoolGuardian` | `["audren_guardian", pool_id_le4]` | `64 B` | Delegated emergency pause guardian (`AUD1GD01`) bound to `PoolState.authority_epoch` (automatically revoked on authority transfer/renouncement); can only escalate `PAUSE_OPEN -> PAUSE_SOFT -> PAUSE_HARD_FREEZE`, never unpause |
 | `VaultGuard` | `["audren_guard", pool_id_le4, mint_32]` | `96 B` | Per-mint rolling token-bucket outflow cap (`AUD1VG01`, `max_outflow`, `window_slots <= 3,024,000`, `used_outflow`, `last_slot`, `max_single_tx`, `enabled`) enforced atomically on `Transact(PUBLIC)` and `ExecViaEscrow` (`OutflowCapExceeded = 6033`) |
+| `RootCheckpoint` | `["audren_root_cp", pool_id_le4, super_root_32]` | `64 B` | Permanent, immutable archived `GlobalRootHistory` super-root (`AUD1CP01`, `v1.7.0`) created permissionlessly & pause-exempt via `ArchiveRoot` (`Tag 10`) with read-only `GlobalRootHistory` (zero global write-lock contention) for long-lived Mode 3 holdings proofs and audits |
 
 ### `GlobalRootHistory` Binary Layout (`10,216 B`, `AUD1RT01`)
 
@@ -38,7 +39,7 @@ Every note-appending instruction (`Deposit`, `Transact` with `output_mask != 0`,
 - `1536..6656`: `slot_ring[128]` (`128 * 40 B`, each `super_root[32] || slot_le8`) — recent ring (`ROOT_RING_SLOT = 0`), retaining `64–128` active slots (`~13.8s–27.5s` at `~215ms` target slots or `~25.6s–51.2s` at `400ms` slots under continuous slot saturation, since `same_slot_bumped` allows up to 2 advances per slot).
 - `6656..10216`: `epoch_ring[89]` (`89 * 40 B`, each `super_root[32] || slot_le8`) — stable epoch ring (`ROOT_RING_EPOCH = 1`), snapshotting at every `epoch_interval` boundary (`default = 32` slots, retaining `2,816–2,848` active slots — roughly `~9.4–10.2 min` at `~200–215 ms` target slots or `~18.8–19.0 min` at `400 ms` slots under continuous activity, with zero idle wall-clock expiry).
 
-> For complete field-by-field byte offsets of all 10 accounts and 10 instruction payloads/trailing account contracts, see [`crates/audren-core/src/layout.rs`](crates/audren-core/src/layout.rs), [`program/src/lib.rs`](program/src/lib.rs), [`crates/client/src/instructions.rs`](crates/client/src/instructions.rs), and [`idl/audren.codama.json`](idl/audren.codama.json).
+> For complete field-by-field byte offsets of all 11 accounts and 11 instruction payloads/trailing account contracts, see [`crates/audren-core/src/layout.rs`](crates/audren-core/src/layout.rs), [`docs/WIRE_STABILITY.md`](docs/WIRE_STABILITY.md), [`program/src/lib.rs`](program/src/lib.rs), [`crates/client/src/instructions.rs`](crates/client/src/instructions.rs), and [`idl/audren.codama.json`](idl/audren.codama.json).
 
 ### sBPFv3 Rent Emulation, Zero-Rent Floor, Calibrated CU Limits & Canonical ALTs
 

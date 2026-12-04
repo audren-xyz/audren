@@ -870,6 +870,8 @@ export function GatewaysExperience() {
     ]
     if (useSendRpc) {
       lines.push('SEND_RPC_URL="https://your-staked-send-rpc.example.com"')
+      lines.push('# Optional headers forwarded strictly to sendTransaction (never read RPC):')
+      lines.push('# SEND_RPC_HEADERS_JSON=\'{"X-API-Key":"<YOUR_SEND_RPC_KEY>"}\'')
     }
     if (feeModel === 'onchain' || feeModel === 'hybrid') {
       lines.push('# RELAYER_FVK_JSON=\'{"spendPkHex":"...","nkHex":"...","viewSkHex":"...","viewPkHex":"..."}\'')
@@ -886,6 +888,8 @@ export function GatewaysExperience() {
     }
     if (enableAdminToken) {
       lines.push('ADMIN_TOKEN="local-dev-admin-token"')
+      lines.push('# Optional read-only stats token (grants GET /v1/stats without authorizing /v1/admin/refill):')
+      lines.push('# STATS_TOKEN="local-dev-readonly-stats-token"')
     }
     return `${lines.join('\n')}\n`
   }, [
@@ -2462,11 +2466,21 @@ ${optionLines.join('\n')}
                   against harvest-now-decrypt-later eavesdropping.
                 </li>
                 <li>
-                  Core firewall enforces v1.6.0 per-mint <code>VaultGuard</code> PDA bindings on
-                  every public exit and <code>ExecViaEscrow</code>, pre-flighting rolling outflow
-                  caps before simulation (returning <code>429 OUTFLOW_CAP_EXCEEDED</code> without
-                  wasting RPC CU) while blocking <code>PoolGuardian</code>, <code>VaultGuard</code>,
-                  and permissionless <code>Tag 9 TripSoundnessCanary</code> from relayed traffic.
+                  Core firewall enforces per-mint <code>VaultGuard</code> PDA bindings on every
+                  public exit and <code>ExecViaEscrow</code>, pre-flighting rolling outflow caps
+                  before simulation (returning <code>429 OUTFLOW_CAP_EXCEEDED</code> without
+                  wasting RPC CU), enforcing optional <code>ALLOWED_ESCROW_SHARDS</code> and{' '}
+                  <code>maxValidBlockHeight</code> deadlines (<code>408 DEADLINE_EXCEEDED</code>),
+                  and blocking <code>PoolGuardian</code>, <code>VaultGuard</code>, and
+                  permissionless <code>Tag 9 TripSoundnessCanary</code> from relayed traffic.
+                </li>
+                <li>
+                  Standalone Node 22+, Bun, Deno, Fastify, or Hono servers can embed the same
+                  firewall, pricing, and SQLite durable guard without Cloudflare bindings via{' '}
+                  <code>@audren-xyz/gateway-core</code>, with a pre-broadcast durable WAL, zero IP
+                  or reservation persistence on disk, deterministic payload-matched idempotent
+                  retries, isolated read-only <code>STATS_TOKEN</code> monitoring, and{' '}
+                  <code>SEND_RPC_HEADERS_JSON</code> send-only forwarding.
                 </li>
                 <li>
                   Keep accumulated revenue in a cold hardware/multisig{' '}

@@ -19,35 +19,39 @@ use audren_client::{
     },
     audren_core::{
         instruction::{
-            ASSET_MODE_PRIVATE, ASSET_MODE_PUBLIC, OPEN_PAGE_KIND_MEMO, OPEN_PAGE_KIND_SUBROOT,
+            ASSET_MODE_PRIVATE, ASSET_MODE_PUBLIC, DEPOSIT_FLAG_DYNAMIC_MEMO,
+            DEPOSIT_FLAG_SEPARATE_RENT_PAYER, OPEN_PAGE_KIND_MEMO, OPEN_PAGE_KIND_SUBROOT,
             OPEN_PAGE_KIND_SUBTREE, PAUSE_HARD_FREEZE, PAUSE_OPEN, PAUSE_SOFT, VK_ID_DEFAULT,
         },
         layout::{
             read_32, read_u16, read_u64, GlobalRootHistory, LaneTreeHeader, PoolGuardian,
-            PoolState, VaultGuard, LN_OFF_NEXT_LEAF, MEMO_CT_LEN, MEMO_NOTES_PER_PAGE,
-            MEMO_PAGE_LEN, MM_OFF_CIPHERTEXTS, MM_OFF_COUNT, MM_OFF_EPHEMERAL_PKS,
-            MM_OFF_VIEW_TAGS, PL_OFF_PENDING_AUTHORITY, PL_OFF_RESERVED_24, ROOT_HISTORY_LEN,
-            SB_OFF_LEAVES, SUBROOT_PAGE_LEN, SUBTREE_LEAVES, SUBTREE_PAGE_LEN,
+            PoolState, RootCheckpoint, VaultGuard, LN_OFF_NEXT_LEAF, MEMO_CT_LEN,
+            MEMO_NOTES_PER_PAGE, MEMO_PAGE_LEN, MM_OFF_CIPHERTEXTS, MM_OFF_COUNT,
+            MM_OFF_EPHEMERAL_PKS, MM_OFF_VIEW_TAGS, PL_OFF_PENDING_AUTHORITY, PL_OFF_RESERVED_24,
+            ROOT_HISTORY_LEN, SB_OFF_LEAVES, SUBROOT_PAGE_LEN, SUBTREE_LEAVES, SUBTREE_PAGE_LEN,
         },
-        ASSOCIATED_TOKEN_PROGRAM_ID, AUDREN_PROGRAM_ID, CLASSIC_TOKEN_PROGRAM_ID, CU_LIMIT_DEPOSIT,
-        CU_LIMIT_DEPOSIT_HOOK, CU_LIMIT_EXEC_VIA_ESCROW_BASE, CU_LIMIT_INIT_LANE,
-        CU_LIMIT_INIT_POOL, CU_LIMIT_INIT_ROOT_HISTORY, CU_LIMIT_OPEN_PAGE,
-        CU_LIMIT_TRANSACT_FULL_EXIT, CU_LIMIT_TRANSACT_PRIVATE, CU_LIMIT_TRANSACT_WITHDRAW,
-        CU_LIMIT_TRANSACT_WITHDRAW_HOOK, CU_LIMIT_TRIP_SOUNDNESS_CANARY,
-        DEFAULT_ROOT_EPOCH_INTERVAL, EPOCH_RING_LEN, NUM_LANES, PROTOCOL_VERSION, ROOT_RING_EPOCH,
-        ROOT_RING_SLOT, SLOT_RING_LEN, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, WSOL_MINT,
+        ASSOCIATED_TOKEN_PROGRAM_ID, AUDREN_PROGRAM_ID, CLASSIC_TOKEN_PROGRAM_ID,
+        CU_LIMIT_ARCHIVE_ROOT, CU_LIMIT_DEPOSIT, CU_LIMIT_DEPOSIT_HOOK,
+        CU_LIMIT_EXEC_VIA_ESCROW_BASE, CU_LIMIT_INIT_LANE, CU_LIMIT_INIT_POOL,
+        CU_LIMIT_INIT_ROOT_HISTORY, CU_LIMIT_OPEN_PAGE, CU_LIMIT_TRANSACT_FULL_EXIT,
+        CU_LIMIT_TRANSACT_PRIVATE, CU_LIMIT_TRANSACT_WITHDRAW, CU_LIMIT_TRANSACT_WITHDRAW_HOOK,
+        CU_LIMIT_TRIP_SOUNDNESS_CANARY, DEFAULT_ROOT_EPOCH_INTERVAL, EPOCH_RING_LEN, NUM_LANES,
+        PROTOCOL_VERSION, ROOT_RING_EPOCH, ROOT_RING_SLOT, SLOT_RING_LEN, SYSTEM_PROGRAM_ID,
+        TOKEN_2022_PROGRAM_ID, WSOL_MINT,
     },
     balance_proof::{
         balance_proof_rpc_accounts, prove_threshold_balance,
         verify_threshold_balance_proof_crypto, verify_threshold_balance_proof_on_chain,
-        BalanceProofVerifyExpectation, ThresholdSubProofWitnessInput,
+        verify_threshold_balance_proof_on_chain_with_checkpoints, BalanceProofVerifyExpectation,
+        RootVerificationSource, ThresholdSubProofWitnessInput,
     },
     instructions::{
-        build_auto_open_page_ixs, build_deposit, build_exec_via_escrow, build_init_lane,
-        build_init_pool, build_init_root_history, build_open_page, build_set_paused,
-        build_transact, build_trip_soundness_canary, build_update_pool,
-        compute_exec_ctx_hash, compute_page_rollovers, compute_soundness_canary_public_input,
-        compute_transact_ctx_hash, deterministic_note_rent_fee, plan_auto_open_pages,
+        build_archive_root, build_auto_open_page_ixs, build_deposit, build_deposit_with_options,
+        build_exec_via_escrow, build_init_lane, build_init_pool, build_init_root_history,
+        build_open_page, build_set_paused, build_transact, build_trip_soundness_canary,
+        build_update_pool, compute_exec_ctx_hash, compute_page_rollovers,
+        compute_soundness_canary_public_input, compute_transact_ctx_hash,
+        deterministic_note_rent_fee, plan_auto_open_pages, recommended_cu_limit_archive_root,
         recommended_cu_limit_deposit, recommended_cu_limit_exec_via_escrow,
         recommended_cu_limit_init_lane, recommended_cu_limit_init_pool,
         recommended_cu_limit_init_root_history, recommended_cu_limit_open_page,
@@ -57,15 +61,15 @@ use audren_client::{
     },
     keys::{
         check_memo_view_tag, encrypt_note_memo, encrypt_note_memo_with_payment_id,
-        encrypt_self_note_memo_with_payment_id, prepare_dynamic_note_memo,
-        prepare_dynamic_self_note_memo, try_decrypt_and_verify_memo_entry, AudrenAddress,
-        AudrenKeys,
+        encrypt_self_note_memo_with_payment_id, prepare_dynamic_deposit_for_recipient,
+        prepare_dynamic_note_memo, prepare_dynamic_self_deposit, prepare_dynamic_self_note_memo,
+        try_decrypt_and_verify_memo_entry, AudrenAddress, AudrenKeys,
     },
     pda::{
         derive_ata, derive_escrow_pda, derive_guardian_pda, derive_lane_pda, derive_lane_rent_pda,
         derive_memo_pda, derive_nf_page_pda, derive_nullifier_pda, derive_pool_pda,
-        derive_roots_pda, derive_subtree_pda, derive_unwrap_pda, derive_vault_auth_pda,
-        derive_vault_guard_pda,
+        derive_root_checkpoint_pda, derive_roots_pda, derive_subtree_pda, derive_unwrap_pda,
+        derive_vault_auth_pda, derive_vault_guard_pda,
     },
     prover::{asset_id_bytes_for_mint, asset_id_for_mint, AudrenProver},
     router::prepare_escrow_accounts_for_audren,
@@ -14102,4 +14106,1205 @@ fn test_21_round1_audit_security_hardening() {
         "Atomic 600M leftover sweep MUST credit back VaultGuard.used_outflow to net 200M"
     );
     println!("  [TEST 21 ROUND 1 AUDIT HARDENING PASSED] window cap + SetVaultGuard decay + authority_epoch guardian invalidation + ExecViaEscrow refund credit + zero-nk fail-closed verified!");
+}
+
+// ----------------------------------------------------------------------------
+// TEST 22 (v1.7.0): Gap 1 (`DEPOSIT_FLAG_SEPARATE_RENT_PAYER` = 0x10) &
+//                   Gap 2 (`DEPOSIT_FLAG_DYNAMIC_MEMO` = 0x20) + Token-2022
+//                   TransferFeeConfig exact net-delta memo stamping & spend
+// ----------------------------------------------------------------------------
+#[test]
+fn test_22_v170_separate_rent_payer_and_dynamic_memo_deposits() {
+    let program_id = Address::new_from_array(AUDREN_PROGRAM_ID);
+    let mut svm = new_svm(program_id, None, None);
+    let payer = Keypair::new();
+    let rent_payer = Keypair::new();
+    let zero_lamport_depositor = Keypair::new();
+    svm.airdrop(&payer.pubkey(), 20_000_000_000).unwrap();
+    svm.airdrop(&rent_payer.pubkey(), 5_000_000_000).unwrap();
+    // Deliberately DO NOT airdrop zero_lamport_depositor: it has 0 lamports!
+
+    bootstrap_pool(&mut svm, program_id, &payer, 4);
+    let (va, _) = derive_vault_auth_pda(&program_id, POOL_ID);
+    let (lane_rent_pda, _) = derive_lane_rent_pda(&program_id, POOL_ID, 0);
+
+    // 1. Token-2022 mint with 5% TransferFeeConfig (500 bps)
+    let fee_mint = create_t22_fee_mint(&mut svm, &payer, 6, 500, 10_000_000);
+    let dep_ata = create_canonical_ata(
+        &mut svm,
+        &payer,
+        zero_lamport_depositor.pubkey(),
+        fee_mint,
+        token_2022_id(),
+    );
+    let vault_ata = create_canonical_ata(&mut svm, &payer, va, fee_mint, token_2022_id());
+    mint_to(&mut svm, &payer, token_2022_id(), fee_mint, dep_ata, 5_000_000);
+
+    let bob = AudrenKeys::from_seed(&[0xB2; 32]);
+    let bob_addr = bob.address().encode().unwrap();
+    let bob_fvk = bob.full_viewing_key();
+
+    // Prepare 3rd-party dynamic memo deposit for Bob (does NOT need to predict post-fee net amount!)
+    let dyn_prep = prepare_dynamic_deposit_for_recipient(&bob_addr, [0x71; 32]).unwrap();
+    let rent_payer_lamports_before = svm.get_account(&rent_payer.pubkey()).unwrap().lamports;
+    let lane_rent_before = svm.get_account(&lane_rent_pda).unwrap().lamports;
+
+    // 2. Deposit 1_000_000 gross (5% fee = 50_000 -> 950_000 net vault receipt) with:
+    //    - 0-lamport read-only signer `zero_lamport_depositor`
+    //    - separate `rent_payer` (`DEPOSIT_FLAG_SEPARATE_RENT_PAYER` = 0x10)
+    //    - `DEPOSIT_FLAG_DYNAMIC_MEMO` = 0x20
+    let dep_ix = build_deposit_with_options(
+        program_id,
+        zero_lamport_depositor.pubkey(),
+        POOL_ID,
+        fee_mint,
+        dep_ata,
+        vault_ata,
+        token_2022_id(),
+        0,
+        0,
+        0,
+        0,
+        None,
+        None,
+        false,
+        false,
+        1_000_000,
+        dyn_prep.stealth_owner,
+        dyn_prep.blinding,
+        &dyn_prep.dynamic_memo_input_106,
+        Some(rent_payer.pubkey()),
+        true,
+        &[],
+    );
+    assert!(!dep_ix.accounts[0].is_writable && dep_ix.accounts[0].is_signer);
+    assert_eq!(
+        dep_ix.data[6],
+        DEPOSIT_FLAG_SEPARATE_RENT_PAYER | DEPOSIT_FLAG_DYNAMIC_MEMO
+    );
+    let cu_dep = expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[&zero_lamport_depositor, &rent_payer],
+            &[to_svm_ix(&dep_ix)],
+            recommended_cu_limit_deposit(false, 0),
+        ),
+        "v1.7.0 Deposit (0-lamport depositor + separate rent_payer + dynamic_memo + T22 TransferFee)",
+    );
+    assert!(
+        cu_dep <= CU_LIMIT_DEPOSIT as u64,
+        "Deposit CU {cu_dep} exceeded CU_LIMIT_DEPOSIT {CU_LIMIT_DEPOSIT}"
+    );
+    assert_eq!(token_balance(&svm, &vault_ata), 950_000);
+    assert!(
+        svm.get_account(&zero_lamport_depositor.pubkey()).is_none(),
+        "0-lamport depositor stayed untouched"
+    );
+    let rent_payer_lamports_after = svm.get_account(&rent_payer.pubkey()).unwrap().lamports;
+    let lane_rent_after = svm.get_account(&lane_rent_pda).unwrap().lamports;
+    assert_eq!(
+        rent_payer_lamports_before - rent_payer_lamports_after,
+        lane_rent_after - lane_rent_before,
+        "separate rent_payer funded exact lane rent delta"
+    );
+    assert!(lane_rent_after > lane_rent_before);
+
+    // 3. Recipient Bob decrypts the on-chain stamped dynamic memo & verifies SubtreePage commitment!
+    let (memo_pda, _) = derive_memo_pda(&program_id, POOL_ID, 0, 0);
+    let (sub_pda, _) = derive_subtree_pda(&program_id, POOL_ID, 0, 0);
+    let memo_data = svm.get_account(&memo_pda).unwrap().data;
+    let sub_data = svm.get_account(&sub_pda).unwrap().data;
+    assert_eq!(read_u16(&memo_data, MM_OFF_COUNT), 1);
+    let vt = [memo_data[MM_OFF_VIEW_TAGS], memo_data[MM_OFF_VIEW_TAGS + 1]];
+    let epk = read_32(&memo_data, MM_OFF_EPHEMERAL_PKS);
+    let mut ct72 = [0u8; MEMO_CT_LEN];
+    ct72.copy_from_slice(&memo_data[MM_OFF_CIPHERTEXTS..MM_OFF_CIPHERTEXTS + MEMO_CT_LEN]);
+    let onchain_cm = read_32(&sub_data, SB_OFF_LEAVES);
+
+    let dec = try_decrypt_and_verify_memo_entry(&bob_fvk, vt, &epk, &ct72, &onchain_cm)
+        .expect("Bob MUST decrypt v1.7.0 dynamic deposit memo and match on-chain commitment!");
+    assert_eq!(dec.amount, 950_000, "dynamic memo MUST stamp exact post-fee net 950_000");
+    assert_eq!(dec.mint, fee_mint.to_bytes());
+    assert!(dec.is_dynamic);
+
+    // 4. Bob immediately spends that dynamically-deposited note via Groth16 Transact full exit!
+    let prover = AudrenProver::from_canonical_pk();
+    let (path, rk, ri, sr_fr) = reconstruct_witness_with(
+        |a| svm.get_account(a).map(|x| x.data),
+        &program_id,
+        POOL_ID,
+        0,
+        0,
+        bob_fvk.nk,
+    )
+    .unwrap();
+    let bob_out_ata = create_canonical_ata(&mut svm, &payer, payer.pubkey(), fee_mint, token_2022_id());
+    let fee_asset = asset_id_for_mint(Some(&fee_mint));
+    let fee_asset_be = asset_id_bytes_for_mint(Some(&fee_mint));
+    let ctx_wd = compute_transact_ctx_hash(
+        &program_id,
+        POOL_ID,
+        VK_ID_DEFAULT,
+        0,
+        0,
+        ASSET_MODE_PUBLIC,
+        false,
+        Some(&bob_out_ata),
+        None,
+        &fee_asset_be,
+        950_000,
+        0,
+        &[],
+    );
+    let bundle = prover.build_and_prove(
+        sr_fr,
+        fee_asset,
+        fee_asset,
+        950_000,
+        0,
+        ctx_wd,
+        true,
+        [
+            JoinSplitInputWitness {
+                spend_sk: bob.spend_sk,
+                tweak: dec.tweak,
+                asset_id: fee_asset,
+                amount: 950_000,
+                blinding: dec.blinding,
+                is_dummy: false,
+                merkle_path: path,
+            },
+            JoinSplitInputWitness {
+                spend_sk: bob.spend_sk,
+                tweak: Fr::from(0u64),
+                asset_id: fee_asset,
+                amount: 0,
+                blinding: Fr::from(9u64),
+                is_dummy: true,
+                merkle_path: MerklePath4Ary::default(),
+            },
+        ],
+        [
+            JoinSplitOutputWitness::dummy(fee_asset, Fr::from(1u64)),
+            JoinSplitOutputWitness::dummy(fee_asset, Fr::from(2u64)),
+            JoinSplitOutputWitness::dummy(fee_asset, Fr::from(3u64)),
+        ],
+        [0x72; 32],
+    );
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_transact(
+                program_id,
+                payer.pubkey(),
+                POOL_ID,
+                VK_ID_DEFAULT,
+                rk,
+                ri,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                ASSET_MODE_PUBLIC,
+                false,
+                Some((fee_mint, vault_ata, token_2022_id())),
+                (None, None, None),
+                &bundle.proof_192,
+                &bundle.nf0,
+                &bundle.nf1,
+                &bundle.cm0,
+                &bundle.cm1,
+                &bundle.cm2,
+                950_000,
+                0,
+                bob_out_ata,
+                payer.pubkey(),
+                &[],
+                &[],
+            ))],
+            recommended_cu_limit_transact(true, 0, false, 0, 0),
+        ),
+        "Spend dynamically-deposited Token-2022 TransferFee note via Transact",
+    );
+    // 950_000 withdrawn subject to 5% outbound fee = 902_500 net received by bob_out_ata
+    assert_eq!(token_balance(&svm, &bob_out_ata), 902_500);
+
+    // 5. Self PQ dynamic deposit (`prepare_dynamic_self_deposit`) also decrypts & verifies
+    let self_dyn = prepare_dynamic_self_deposit(&bob, [0x73; 32]).unwrap();
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[&zero_lamport_depositor, &rent_payer],
+            &[to_svm_ix(&build_deposit_with_options(
+                program_id,
+                zero_lamport_depositor.pubkey(),
+                POOL_ID,
+                fee_mint,
+                dep_ata,
+                vault_ata,
+                token_2022_id(),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                false,
+                false,
+                500_000,
+                self_dyn.stealth_owner,
+                self_dyn.blinding,
+                &self_dyn.dynamic_memo_input_106,
+                Some(rent_payer.pubkey()),
+                true,
+                &[],
+            ))],
+            recommended_cu_limit_deposit(false, 0),
+        ),
+        "v1.7.0 PQ self dynamic deposit",
+    );
+    let memo_data2 = svm.get_account(&memo_pda).unwrap().data;
+    let sub_data2 = svm.get_account(&sub_pda).unwrap().data;
+    let vt2 = [
+        memo_data2[MM_OFF_VIEW_TAGS + 2],
+        memo_data2[MM_OFF_VIEW_TAGS + 3],
+    ];
+    let epk2 = read_32(&memo_data2, MM_OFF_EPHEMERAL_PKS + 32);
+    let mut ct2 = [0u8; MEMO_CT_LEN];
+    ct2.copy_from_slice(
+        &memo_data2[MM_OFF_CIPHERTEXTS + MEMO_CT_LEN..MM_OFF_CIPHERTEXTS + 2 * MEMO_CT_LEN],
+    );
+    let cm2 = read_32(&sub_data2, SB_OFF_LEAVES + 32);
+    let dec2 = try_decrypt_and_verify_memo_entry(&bob_fvk, vt2, &epk2, &ct2, &cm2)
+        .expect("PQ self dynamic deposit MUST decrypt");
+    assert_eq!(dec2.amount, 475_000);
+
+    // 6. Adversarial negative checks (unconditional rent_payer validation even when LaneRentVault is FULL!)
+    // Top up lane_rent_pda far above target_reserve so rent_topup == 0!
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[sys_ix::transfer(&payer.pubkey(), &lane_rent_pda, 500_000_000)],
+            100_000,
+        ),
+        "Fill LaneRentVault above target_reserve",
+    );
+    let self_dyn3 = prepare_dynamic_self_deposit(&bob, [0x74; 32]).unwrap();
+    // 6a. Non-signer rent_payer MUST be rejected even when LaneRentVault is full!
+    let mut bad_nonsigner = to_svm_ix(&build_deposit_with_options(
+        program_id,
+        zero_lamport_depositor.pubkey(),
+        POOL_ID,
+        fee_mint,
+        dep_ata,
+        vault_ata,
+        token_2022_id(),
+        0,
+        0,
+        0,
+        0,
+        None,
+        None,
+        false,
+        false,
+        100_000,
+        self_dyn3.stealth_owner,
+        self_dyn3.blinding,
+        &self_dyn3.dynamic_memo_input_106,
+        Some(rent_payer.pubkey()),
+        true,
+        &[],
+    ));
+    bad_nonsigner.accounts[14].is_signer = false;
+    assert!(
+        send_v1(&mut svm, &payer, &[&zero_lamport_depositor], &[bad_nonsigner], 200_000).is_err(),
+        "Non-signer rent_payer MUST fail even when LaneRentVault is full"
+    );
+    // 6b. Non-writable rent_payer MUST fail even when LaneRentVault is full!
+    let mut bad_nonwritable = to_svm_ix(&build_deposit_with_options(
+        program_id,
+        zero_lamport_depositor.pubkey(),
+        POOL_ID,
+        fee_mint,
+        dep_ata,
+        vault_ata,
+        token_2022_id(),
+        0,
+        0,
+        0,
+        0,
+        None,
+        None,
+        false,
+        false,
+        100_000,
+        self_dyn3.stealth_owner,
+        self_dyn3.blinding,
+        &self_dyn3.dynamic_memo_input_106,
+        Some(rent_payer.pubkey()),
+        true,
+        &[],
+    ));
+    bad_nonwritable.accounts[14].is_writable = false;
+    assert!(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[&zero_lamport_depositor, &rent_payer],
+            &[bad_nonwritable],
+            200_000
+        )
+        .is_err(),
+        "Non-writable rent_payer MUST fail even when LaneRentVault is full"
+    );
+    // 6c. fee_from_amount + separate_rent_payer MUST fail on-chain
+    let mut bad_combo = to_svm_ix(&build_deposit(
+        program_id,
+        payer.pubkey(),
+        POOL_ID,
+        wsol_mint_id(),
+        payer.pubkey(),
+        derive_ata(&va, &spl_token_id(), &wsol_mint_id()),
+        spl_token_id(),
+        0,
+        0,
+        0,
+        0,
+        None,
+        None,
+        true,
+        true,
+        100_000_000,
+        self_dyn3.stealth_owner,
+        self_dyn3.blinding,
+        &self_dyn3.dynamic_memo_input_106,
+        &[],
+    ));
+    bad_combo.data[6] |= DEPOSIT_FLAG_SEPARATE_RENT_PAYER;
+    bad_combo.accounts.push(AccountMeta::new(rent_payer.pubkey(), true));
+    assert!(
+        send_v1(&mut svm, &payer, &[&rent_payer], &[bad_combo], 200_000).is_err(),
+        "fee_from_amount | SEPARATE_RENT_PAYER MUST fail on-chain"
+    );
+    // 6d. All-zero dyn_mask with DEPOSIT_FLAG_DYNAMIC_MEMO MUST fail on-chain
+    let mut zero_mask_memo = self_dyn3.dynamic_memo_input_106;
+    zero_mask_memo[34..106].fill(0);
+    let mut bad_zero_mask = to_svm_ix(&build_deposit(
+        program_id,
+        zero_lamport_depositor.pubkey(),
+        POOL_ID,
+        fee_mint,
+        dep_ata,
+        vault_ata,
+        token_2022_id(),
+        0,
+        0,
+        0,
+        0,
+        None,
+        None,
+        false,
+        false,
+        100_000,
+        self_dyn3.stealth_owner,
+        self_dyn3.blinding,
+        &zero_mask_memo,
+        &[],
+    ));
+    bad_zero_mask.accounts[0].is_writable = false;
+    bad_zero_mask.data[6] |= DEPOSIT_FLAG_SEPARATE_RENT_PAYER | DEPOSIT_FLAG_DYNAMIC_MEMO;
+    bad_zero_mask.accounts.push(AccountMeta::new(rent_payer.pubkey(), true));
+    assert!(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[&zero_lamport_depositor, &rent_payer],
+            &[bad_zero_mask],
+            200_000
+        )
+        .is_err(),
+        "All-zero dyn_mask MUST fail on-chain"
+    );
+    println!("  [TEST 22 v1.7.0 SEPARATE RENT PAYER + DYNAMIC MEMO PASSED] CU={cu_dep} (<= {CU_LIMIT_DEPOSIT})");
+}
+
+// ----------------------------------------------------------------------------
+// TEST 23 (v1.7.0): Gap 3 (`ArchiveRoot` Tag 0x0A, 64 B `RootCheckpoint` `AUD1CP01`,
+//                   User Note #2 fallback ring scan, idempotency, 1-lamport dust
+//                   resilience, pause-exempt, and evicted-root Mode 3 verification)
+// ----------------------------------------------------------------------------
+#[test]
+fn test_23_v170_archive_root_and_checkpoint_mode3_verification() {
+    let program_id = Address::new_from_array(AUDREN_PROGRAM_ID);
+    let mut svm = new_svm(program_id, None, None);
+    let authority = Keypair::new();
+    let permissionless_payer = Keypair::new();
+    let dust_attacker = Keypair::new();
+    svm.airdrop(&authority.pubkey(), 20_000_000_000).unwrap();
+    svm.airdrop(&permissionless_payer.pubkey(), 5_000_000_000).unwrap();
+    svm.airdrop(&dust_attacker.pubkey(), 1_000_000_000).unwrap();
+    svm.warp_to_slot(100);
+
+    // Use epoch_interval = 1 so every slot advances epoch_ring too for fast eviction testing!
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &authority,
+            &[],
+            &[to_svm_ix(&build_init_pool(
+                program_id,
+                authority.pubkey(),
+                POOL_ID,
+                1,
+                1_000_000,
+                500_000,
+            ))],
+            300_000,
+        ),
+        "InitPool(epoch_interval=1)",
+    );
+    for l in 0..4u8 {
+        expect_ok(
+            send_v1(
+                &mut svm,
+                &authority,
+                &[],
+                &[to_svm_ix(&build_init_lane(program_id, authority.pubkey(), POOL_ID, l))],
+                300_000,
+            ),
+            "InitLane",
+        );
+    }
+    let (va, _) = derive_vault_auth_pda(&program_id, POOL_ID);
+    let vault_wsol = create_canonical_ata(&mut svm, &authority, va, wsol_mint_id(), spl_token_id());
+    let (roots_pda, _) = derive_roots_pda(&program_id, POOL_ID);
+
+    // 1. Deposit 2 SOL for Alice at slot 100
+    svm.warp_to_slot(100);
+    let alice = AudrenKeys::from_seed(&[0xA3; 32]);
+    let alice_nk = fr_to_be_bytes(&alice.nk);
+    let (tw0, bl0, memo0) =
+        encrypt_self_note_memo_with_payment_id(&alice_nk, [0x51; 32], 2_000_000_000, &WSOL_MINT, [0; 14])
+            .unwrap();
+    let stealth0 = derive_stealth_owner(alice.spend_pk, tw0);
+    let wsol_asset = asset_id_for_mint(None);
+    let cm0 = audren_client::audren_circuits::note::compute_note_commitment(
+        stealth0,
+        wsol_asset,
+        2_000_000_000,
+        bl0,
+    );
+    let nf0 = audren_client::audren_circuits::note::compute_real_nullifier(
+        alice.nk,
+        cm0,
+        0,
+    );
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &authority,
+            &[],
+            &[to_svm_ix(&build_deposit(
+                program_id,
+                authority.pubkey(),
+                POOL_ID,
+                wsol_mint_id(),
+                authority.pubkey(),
+                vault_wsol,
+                spl_token_id(),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                true,
+                false,
+                2_000_000_000,
+                stealth0,
+                bl0,
+                &memo0,
+                &[],
+            ))],
+            recommended_cu_limit_deposit(false, 0),
+        ),
+        "Initial 2 SOL deposit",
+    );
+
+    let rh0 = decode_global_root_history(&svm.get_account(&roots_pda).unwrap().data).unwrap();
+    let root0 = rh0.latest_super_root;
+    let (cp0_pda, cp0_bump) = derive_root_checkpoint_pda(&program_id, POOL_ID, &root0);
+
+    // 2. Generate Mode 3 ThresholdBalanceProof (`>= 1 SOL`) pinned to `root0` BEFORE eviction!
+    let prover = AudrenProver::from_canonical_pk();
+    let (w0_path, w0_rk, w0_ri, w0_sr) = reconstruct_witness_with(
+        |a| svm.get_account(a).map(|x| x.data),
+        &program_id,
+        POOL_ID,
+        0,
+        0,
+        alice.full_viewing_key().nk,
+    )
+    .unwrap();
+    assert_eq!(fr_to_be_bytes(&w0_sr), root0);
+    let owned0 = audren_client::store::OwnedNote {
+        pool_id: POOL_ID,
+        lane_id: 0,
+        leaf_index: 0,
+        global_leaf_index: 0,
+        mint: WSOL_MINT,
+        amount: 2_000_000_000,
+        tweak: fr_to_be_bytes(&tw0),
+        blinding: fr_to_be_bytes(&bl0),
+        stealth_owner: fr_to_be_bytes(&stealth0),
+        commitment: fr_to_be_bytes(&cm0),
+        nullifier: fr_to_be_bytes(&nf0),
+        payment_id: [0u8; 14],
+        is_dynamic: false,
+        spent: false,
+        frozen_intra_siblings: None,
+        frozen_intra_positions: None,
+    };
+    let bp_challenge = [0x33u8; 32];
+    use rand::SeedableRng as _;
+    let mut bp_rng = rand::rngs::StdRng::seed_from_u64(0xBEEF_1700);
+    let bp = prove_threshold_balance(
+        &prover,
+        &alice,
+        &AUDREN_PROGRAM_ID,
+        POOL_ID,
+        &WSOL_MINT,
+        1_000_000_000,
+        "auditor.example",
+        bp_challenge,
+        1_900_000_000,
+        false,
+        &[ThresholdSubProofWitnessInput {
+            notes: vec![owned0],
+            merkle_paths: vec![w0_path],
+            sub_threshold: 1_000_000_000,
+            super_root: root0,
+            root_ring_kind: w0_rk,
+            root_ring_idx: w0_ri as u16,
+        }],
+        &mut bp_rng,
+    )
+    .unwrap();
+    let mut exp = BalanceProofVerifyExpectation::new(
+        WSOL_MINT,
+        1_000_000_000,
+        "auditor.example",
+        bp_challenge,
+    );
+    exp.now_unix = Some(1_800_000_000);
+    exp.require_expiry = true;
+
+    // 3. Dust-grief the checkpoint PDA with rent-exempt-0-byte lamports (strictly < 64 B rent) BEFORE ArchiveRoot!
+    let dust_lamports = svm.minimum_balance_for_rent_exemption(0);
+    assert!(dust_lamports < svm.minimum_balance_for_rent_exemption(64));
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &dust_attacker,
+            &[],
+            &[sys_ix::transfer(&dust_attacker.pubkey(), &cp0_pda, dust_lamports)],
+            50_000,
+        ),
+        "dust grief on RootCheckpoint PDA",
+    );
+
+    // 4. Advance to slot 105 and call permissionless `ArchiveRoot` with a WRONG ring hint
+    //    (hinting ring_kind=1, ring_idx=50 while root0 is at slot_ring[0] and epoch_ring[0])
+    //    to prove User Note #2 fallback ring scan works on the first attempt!
+    svm.warp_to_slot(105);
+    let archive_ix = build_archive_root(
+        program_id,
+        permissionless_payer.pubkey(),
+        POOL_ID,
+        ROOT_RING_EPOCH,
+        50,
+        &root0,
+    );
+    assert!(
+        !archive_ix.accounts[1].is_writable,
+        "GlobalRootHistory MUST be read-only on ArchiveRoot"
+    );
+    let cu_arch = expect_ok(
+        send_v1(
+            &mut svm,
+            &permissionless_payer,
+            &[],
+            &[to_svm_ix(&archive_ix)],
+            recommended_cu_limit_archive_root(),
+        ),
+        "ArchiveRoot (permissionless + 1-lamport dust + fallback scan)",
+    );
+    assert!(
+        cu_arch <= CU_LIMIT_ARCHIVE_ROOT as u64,
+        "ArchiveRoot CU {cu_arch} exceeded CU_LIMIT_ARCHIVE_ROOT {CU_LIMIT_ARCHIVE_ROOT}"
+    );
+    let cp0_acc = svm.get_account(&cp0_pda).expect("RootCheckpoint created");
+    assert_eq!(cp0_acc.owner, program_id);
+    let cp0 = RootCheckpoint::decode(&cp0_acc.data).expect("decode AUD1CP01");
+    assert_eq!(cp0.pool_id, POOL_ID);
+    assert_eq!(cp0.bump, cp0_bump);
+    assert_eq!(cp0.super_root, root0);
+    assert_eq!(cp0.root_slot, 100);
+    assert_eq!(cp0.archived_slot, 105);
+
+    // 5. Evict `root0` from BOTH `slot_ring` (128) and `epoch_ring` (89) with 135 deposits across 135 slots!
+    let mut lane_leaves = [1u64, 0, 0, 0];
+    for step in 0..135u64 {
+        let slot = 110 + step;
+        svm.warp_to_slot(slot);
+        let lane = (step % 4) as u8;
+        let leaf = lane_leaves[lane as usize];
+        let roll = compute_page_rollovers(leaf, 1, 0, 0);
+        let (tw, bl, memo) = encrypt_self_note_memo_with_payment_id(
+            &alice_nk,
+            [(step as u8).wrapping_add(1); 32],
+            10_000_000,
+            &WSOL_MINT,
+            [0; 14],
+        )
+        .unwrap();
+        let mut existing = BTreeSet::new();
+        for seq in 0..=4u64 {
+            let sub_a = derive_subtree_pda(&program_id, POOL_ID, lane, seq).0;
+            if svm.get_account(&sub_a).is_some() {
+                existing.insert(sub_a);
+            }
+            let sr_a = audren_client::pda::derive_subroot_pda(&program_id, POOL_ID, lane, seq).0;
+            if svm.get_account(&sr_a).is_some() {
+                existing.insert(sr_a);
+            }
+            let mm_a = derive_memo_pda(&program_id, POOL_ID, lane, seq).0;
+            if svm.get_account(&mm_a).is_some() {
+                existing.insert(mm_a);
+            }
+        }
+        let mut ixs: Vec<Instruction> = build_auto_open_page_ixs(
+            program_id,
+            authority.pubkey(),
+            POOL_ID,
+            lane,
+            leaf,
+            0,
+            1,
+            0,
+            &existing,
+        )
+        .unwrap()
+        .iter()
+        .map(to_svm_ix)
+        .collect();
+        ixs.push(to_svm_ix(&build_deposit(
+            program_id,
+            authority.pubkey(),
+            POOL_ID,
+            wsol_mint_id(),
+            authority.pubkey(),
+            vault_wsol,
+            spl_token_id(),
+            lane,
+            roll.out_sub_seq,
+            roll.out_root_seq,
+            roll.out_memo_seq,
+            roll.next_sub_seq,
+            roll.next_memo_seq,
+            true,
+            false,
+            10_000_000,
+            derive_stealth_owner(alice.spend_pk, tw),
+            bl,
+            &memo,
+            &[],
+        )));
+        expect_ok(send_v1(&mut svm, &authority, &[], &ixs, 300_000), "eviction deposit");
+        lane_leaves[lane as usize] += 1;
+    }
+
+    // Confirm `root0` is completely evicted from GlobalRootHistory!
+    let rh_after_data = svm.get_account(&roots_pda).unwrap().data;
+    let rh_after = decode_global_root_history(&rh_after_data).unwrap();
+    assert!(!rh_after.slot_ring.iter().any(|e| e.super_root == root0));
+    assert!(!rh_after.epoch_ring.iter().any(|e| e.super_root == root0));
+
+    // 6. Idempotency AFTER eviction: calling ArchiveRoot again for `root0` still returns Ok with 0 rent spent!
+    let payer_bal_before_idem = svm.get_account(&permissionless_payer.pubkey()).unwrap().lamports;
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &permissionless_payer,
+            &[],
+            &[to_svm_ix(&build_archive_root(
+                program_id,
+                permissionless_payer.pubkey(),
+                POOL_ID,
+                ROOT_RING_SLOT,
+                0,
+                &root0,
+            ))],
+            recommended_cu_limit_archive_root(),
+        ),
+        "ArchiveRoot idempotent replay after eviction",
+    );
+    let payer_bal_after_idem = svm.get_account(&permissionless_payer.pubkey()).unwrap().lamports;
+    // Only base tx fee (5000 lamports), NO rent deducted!
+    assert!(payer_bal_before_idem - payer_bal_after_idem <= 10_000);
+
+    // 7. Pause-exempt: engage PAUSE_HARD_FREEZE = 2, ArchiveRoot still succeeds on latest live root!
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &authority,
+            &[],
+            &[to_svm_ix(&build_set_paused(
+                program_id,
+                authority.pubkey(),
+                POOL_ID,
+                PAUSE_HARD_FREEZE,
+                false,
+            ))],
+            50_000,
+        ),
+        "SetPaused(PAUSE_HARD_FREEZE)",
+    );
+    let latest_root = rh_after.latest_super_root;
+    // 6. Out-of-range ring_idx MUST fail closed BOTH client-side AND on-chain with RootIndexOutOfBounds (6008)
+    let mut oob_ix = build_archive_root(
+        program_id,
+        permissionless_payer.pubkey(),
+        POOL_ID,
+        ROOT_RING_SLOT,
+        0,
+        &root0,
+    );
+    oob_ix.data[6] = 128; // tamper ring_idx >= SLOT_RING_LEN (128) to test on-chain guard
+    let oob_err = format!(
+        "{:?}",
+        send_v1(
+            &mut svm,
+            &permissionless_payer,
+            &[],
+            &[to_svm_ix(&oob_ix)],
+            recommended_cu_limit_archive_root(),
+        )
+        .expect_err("ArchiveRoot out-of-range ring_idx=128 on slot ring must reject on-chain")
+    );
+    assert!(
+        oob_err.contains("Custom(6008)") || oob_err.contains("6008"),
+        "Expected RootIndexOutOfBounds (6008), got: {oob_err}"
+    );
+
+  // 7. ArchiveRoot under PAUSE_HARD_FREEZE (pause-exempt)
+  expect_ok(
+      send_v1(
+          &mut svm,
+          &permissionless_payer,
+          &[],
+          &[to_svm_ix(&build_archive_root(
+              program_id,
+              permissionless_payer.pubkey(),
+              POOL_ID,
+              ROOT_RING_SLOT,
+              0,
+              &latest_root,
+          ))],
+          recommended_cu_limit_archive_root(),
+      ),
+      "ArchiveRoot under PAUSE_HARD_FREEZE (pause-exempt)",
+  );
+
+    // 8. Mode 3 verification against EVICTED `root0`:
+    //    - History-only MUST reject!
+    let rpc_accs = balance_proof_rpc_accounts(&bp).unwrap();
+    assert_eq!(rpc_accs.checkpoint_pdas.len(), 1);
+    assert_eq!(rpc_accs.checkpoint_pdas[0].1, cp0_pda);
+    let nf_exists: Vec<bool> = rpc_accs
+        .nullifier_pdas
+        .iter()
+        .map(|(_, pda)| svm.get_account(pda).is_some_and(|a| a.owner == program_id))
+        .collect();
+    assert!(
+        verify_threshold_balance_proof_on_chain(&bp, &exp, &rh_after_data, &nf_exists, None)
+            .is_err(),
+        "History-only verifier MUST reject evicted root0"
+    );
+    //    - Checkpoint-aware verifier MUST accept with RootVerificationSource::Checkpoint!
+    let cp_bytes = svm.get_account(&cp0_pda).unwrap().data;
+    let verified = verify_threshold_balance_proof_on_chain_with_checkpoints(
+        &bp,
+        &exp,
+        Some(&rh_after_data),
+        &[Some(&cp_bytes)],
+        &nf_exists,
+        Some(250),
+        Some(200),
+    )
+    .expect("Checkpoint-aware Mode 3 verifier MUST accept evicted archived root0!");
+    assert_eq!(verified.verified_at_slot, Some(250));
+    assert_eq!(verified.roots.len(), 1);
+    assert_eq!(verified.roots[0].source, RootVerificationSource::Checkpoint);
+    assert_eq!(verified.roots[0].root_slot, 100);
+    assert_eq!(verified.roots[0].archived_slot, Some(105));
+    //    - Enforcing max_root_age_slots = 100 at slot 250 (age = 150 > 100) MUST reject!
+    assert!(
+        verify_threshold_balance_proof_on_chain_with_checkpoints(
+            &bp,
+            &exp,
+            Some(&rh_after_data),
+            &[Some(&cp_bytes)],
+            &nf_exists,
+            Some(250),
+            Some(100),
+        )
+        .is_err(),
+        "max_root_age_slots MUST reject stale checkpoint root"
+    );
+    println!("  [TEST 23 v1.7.0 ARCHIVE_ROOT + CHECKPOINT MODE 3 PASSED] CU={cu_arch} (<= {CU_LIMIT_ARCHIVE_ROOT})");
+}
+
+// ----------------------------------------------------------------------------
+// TEST 24 (v1.7.0): Gap 4 (`crates/audren-cpi` via `audren_mock_cpi_caller.so`)
+//                   0-lamport read-only PDA CPI deposit (Classic SPL + Token-2022
+//                   TransferFeeConfig + TransferHook), `ArchiveRoot` + on-chain
+//                   `verify_root_checkpoint`, and `Transact` CPI
+// ----------------------------------------------------------------------------
+#[test]
+fn test_24_v170_audren_cpi_0_lamport_pda_deposit_transact_and_archive_root() {
+    let program_id = Address::new_from_array(AUDREN_PROGRAM_ID);
+    let hook_id = Address::new_from_array([0x66; 32]);
+    let cpi_caller_id = Address::new_from_array([0x77; 32]);
+    let mut svm = new_svm(program_id, None, Some(hook_id));
+    svm.add_program_from_file(cpi_caller_id, deploy_dir().join("audren_mock_cpi_caller.so"))
+        .expect("load audren_mock_cpi_caller.so");
+
+    let payer = Keypair::new();
+    svm.airdrop(&payer.pubkey(), 20_000_000_000).unwrap();
+    bootstrap_pool(&mut svm, program_id, &payer, 4);
+    let (va, _) = derive_vault_auth_pda(&program_id, POOL_ID);
+
+    // Derive the 0-lamport CPI authority PDA owned by `mock_cpi_caller` (ZERO lamports!)
+    let vault_id = 7u8;
+    let (cpi_auth_pda, _) =
+        Address::find_program_address(&[b"mock_cpi_vault", &[vault_id]], &cpi_caller_id);
+    assert!(svm.get_account(&cpi_auth_pda).is_none());
+
+    // 1. Token-2022 mint with BOTH TransferFeeConfig (500 bps) AND TransferHook!
+    let t22_mint = {
+        let mint = Keypair::new();
+        let space = ExtensionType::try_calculate_account_len::<Mint>(&[
+            ExtensionType::TransferFeeConfig,
+            ExtensionType::TransferHook,
+        ])
+        .unwrap();
+        let rent = svm.minimum_balance_for_rent_exemption(space);
+        expect_ok(
+            send_v1(
+                &mut svm,
+                &payer,
+                &[&mint],
+                &[
+                    sys_ix::create_account(
+                        &payer.pubkey(),
+                        &mint.pubkey(),
+                        rent,
+                        space as u64,
+                        &token_2022_id(),
+                    ),
+                    transfer_fee_ix::initialize_transfer_fee_config(
+                        &token_2022_id(),
+                        &mint.pubkey(),
+                        Some(&payer.pubkey()),
+                        Some(&payer.pubkey()),
+                        500,
+                        10_000_000,
+                    )
+                    .unwrap(),
+                    transfer_hook_ix::initialize(
+                        &token_2022_id(),
+                        &mint.pubkey(),
+                        Some(payer.pubkey()),
+                        Some(hook_id),
+                    )
+                    .unwrap(),
+                    token_ix::initialize_mint(
+                        &token_2022_id(),
+                        &mint.pubkey(),
+                        &payer.pubkey(),
+                        None,
+                        6,
+                    )
+                    .unwrap(),
+                ],
+                300_000,
+            ),
+            "create T22 TransferFee + TransferHook mint",
+        );
+        mint.pubkey()
+    };
+    let extra_meta_pda =
+        Address::find_program_address(&[b"extra-account-metas", t22_mint.as_ref()], &hook_id).0;
+    let hook_state_pda =
+        Address::find_program_address(&[b"hook_state", t22_mint.as_ref()], &hook_id).0;
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[Instruction {
+                program_id: hook_id,
+                accounts: vec![
+                    AccountMeta::new(payer.pubkey(), true),
+                    AccountMeta::new_readonly(t22_mint, false),
+                    AccountMeta::new(extra_meta_pda, false),
+                    AccountMeta::new(hook_state_pda, false),
+                    AccountMeta::new_readonly(sys_program_id(), false),
+                ],
+                data: vec![0u8],
+            }],
+            200_000,
+        ),
+        "init mock hook metas for T22 fee+hook mint",
+    );
+
+    let pda_ata = create_canonical_ata(&mut svm, &payer, cpi_auth_pda, t22_mint, token_2022_id());
+    let vault_ata = create_canonical_ata(&mut svm, &payer, va, t22_mint, token_2022_id());
+    mint_to(&mut svm, &payer, token_2022_id(), t22_mint, pda_ata, 2_000_000);
+
+    // 2. Call `mock_cpi_caller` Tag 0: 0-lamport read-only PDA CPI deposit into Audren with
+    //    SEPARATE_RENT_PAYER | DYNAMIC_MEMO + Token-2022 TransferFee + TransferHook!
+    let bob = AudrenKeys::from_seed(&[0xC4; 32]);
+    let bob_addr = bob.address().encode().unwrap();
+    let dyn_prep = prepare_dynamic_deposit_for_recipient(&bob_addr, [0x81; 32]).unwrap();
+    let mut cpi_dep_data = Vec::with_capacity(186);
+    cpi_dep_data.push(0u8); // mock_cpi_caller Tag 0
+    cpi_dep_data.push(vault_id);
+    cpi_dep_data.extend_from_slice(&POOL_ID.to_le_bytes());
+    cpi_dep_data.push(0u8); // lane_id
+    cpi_dep_data.push(DEPOSIT_FLAG_SEPARATE_RENT_PAYER | DEPOSIT_FLAG_DYNAMIC_MEMO);
+    cpi_dep_data.extend_from_slice(&1_000_000u64.to_le_bytes());
+    cpi_dep_data.extend_from_slice(&fr_to_be_bytes(&dyn_prep.stealth_owner));
+    cpi_dep_data.extend_from_slice(&fr_to_be_bytes(&dyn_prep.blinding));
+    cpi_dep_data.extend_from_slice(&dyn_prep.dynamic_memo_input_106);
+
+    let (pool_pda, _) = derive_pool_pda(&program_id, POOL_ID);
+    let (roots_pda, _) = derive_roots_pda(&program_id, POOL_ID);
+    let (lane_pda, _) = derive_lane_pda(&program_id, POOL_ID, 0);
+    let (lane_rent_pda, _) = derive_lane_rent_pda(&program_id, POOL_ID, 0);
+    let (sub_pda, _) = derive_subtree_pda(&program_id, POOL_ID, 0, 0);
+    let (sr_pda, _) = audren_client::pda::derive_subroot_pda(&program_id, POOL_ID, 0, 0);
+    let (memo_pda, _) = derive_memo_pda(&program_id, POOL_ID, 0, 0);
+
+    let cpi_dep_ix = Instruction {
+        program_id: cpi_caller_id,
+        accounts: vec![
+            AccountMeta::new_readonly(program_id, false),
+            AccountMeta::new_readonly(cpi_auth_pda, false), // 0 lamports, READ-ONLY!
+            AccountMeta::new_readonly(pool_pda, false),
+            AccountMeta::new(roots_pda, false),
+            AccountMeta::new_readonly(va, false),
+            AccountMeta::new_readonly(t22_mint, false),
+            AccountMeta::new(pda_ata, false),
+            AccountMeta::new(vault_ata, false),
+            AccountMeta::new_readonly(token_2022_id(), false),
+            AccountMeta::new(lane_pda, false),
+            AccountMeta::new(lane_rent_pda, false),
+            AccountMeta::new(sub_pda, false),
+            AccountMeta::new(sr_pda, false),
+            AccountMeta::new(memo_pda, false),
+            AccountMeta::new_readonly(sys_program_id(), false),
+            AccountMeta::new(payer.pubkey(), true), // separate rent_payer!
+            // TransferHook trailing accounts:
+            AccountMeta::new_readonly(extra_meta_pda, false),
+            AccountMeta::new(hook_state_pda, false),
+            AccountMeta::new_readonly(hook_id, false),
+        ],
+        data: cpi_dep_data,
+    };
+    let cu_cpi_dep = expect_ok(
+        send_v1(&mut svm, &payer, &[], &[cpi_dep_ix], 200_000),
+        "audren-cpi 0-lamport PDA Deposit (T22 TransferFee + TransferHook + dynamic_memo)",
+    );
+    assert!(svm.get_account(&cpi_auth_pda).is_none(), "PDA still 0 lamports");
+    assert_eq!(token_balance(&svm, &vault_ata), 950_000);
+
+    // Bob decrypts the CPI-deposited note from MemoPage!
+    let memo_data = svm.get_account(&memo_pda).unwrap().data;
+    let sub_data = svm.get_account(&sub_pda).unwrap().data;
+    let vt = [memo_data[MM_OFF_VIEW_TAGS], memo_data[MM_OFF_VIEW_TAGS + 1]];
+    let epk = read_32(&memo_data, MM_OFF_EPHEMERAL_PKS);
+    let mut ct72 = [0u8; MEMO_CT_LEN];
+    ct72.copy_from_slice(&memo_data[MM_OFF_CIPHERTEXTS..MM_OFF_CIPHERTEXTS + MEMO_CT_LEN]);
+    let cm = read_32(&sub_data, SB_OFF_LEAVES);
+    let dec = try_decrypt_and_verify_memo_entry(&bob.full_viewing_key(), vt, &epk, &ct72, &cm)
+        .expect("Bob MUST decrypt 0-lamport PDA CPI dynamic deposit!");
+    assert_eq!(dec.amount, 950_000);
+    assert_eq!(dec.mint, t22_mint.to_bytes());
+
+    // 3. Call `mock_cpi_caller` Tag 2: CPI `ArchiveRoot` + on-chain `verify_root_checkpoint`!
+    let rh = decode_global_root_history(&svm.get_account(&roots_pda).unwrap().data).unwrap();
+    let root0 = rh.latest_super_root;
+    let (cp0_pda, _) = derive_root_checkpoint_pda(&program_id, POOL_ID, &root0);
+    let mut cpi_arch_data = Vec::with_capacity(39);
+    cpi_arch_data.push(2u8); // mock_cpi_caller Tag 2
+    cpi_arch_data.extend_from_slice(&POOL_ID.to_le_bytes());
+    cpi_arch_data.push(ROOT_RING_SLOT);
+    cpi_arch_data.push((rh.slot_count - 1) as u8);
+    cpi_arch_data.extend_from_slice(&root0);
+    let cpi_arch_ix = Instruction {
+        program_id: cpi_caller_id,
+        accounts: vec![
+            AccountMeta::new_readonly(program_id, false),
+            AccountMeta::new(payer.pubkey(), true),
+            AccountMeta::new_readonly(roots_pda, false),
+            AccountMeta::new(cp0_pda, false),
+            AccountMeta::new_readonly(sys_program_id(), false),
+        ],
+        data: cpi_arch_data,
+    };
+    let cu_cpi_arch = expect_ok(
+        send_v1(&mut svm, &payer, &[], &[cpi_arch_ix], 60_000),
+        "audren-cpi ArchiveRoot + on-chain verify_root_checkpoint",
+    );
+    let cp0 = RootCheckpoint::decode(&svm.get_account(&cp0_pda).unwrap().data).unwrap();
+    assert_eq!(cp0.super_root, root0);
+
+    // 4. Call `mock_cpi_caller` Tag 1: CPI `Transact` (spending Bob's 950_000 T22 fee+hook note via CPI!)
+    let prover = AudrenProver::from_canonical_pk();
+    let (w_path, w_rk, w_ri, sr_fr) = reconstruct_witness_with(
+        |a| svm.get_account(a).map(|x| x.data),
+        &program_id,
+        POOL_ID,
+        0,
+        0,
+        bob.full_viewing_key().nk,
+    )
+    .unwrap();
+    let out_ata = create_canonical_ata(&mut svm, &payer, payer.pubkey(), t22_mint, token_2022_id());
+    let t22_asset = asset_id_for_mint(Some(&t22_mint));
+    let t22_asset_be = asset_id_bytes_for_mint(Some(&t22_mint));
+    let ctx_wd = compute_transact_ctx_hash(
+        &program_id,
+        POOL_ID,
+        VK_ID_DEFAULT,
+        0,
+        0,
+        ASSET_MODE_PUBLIC,
+        false,
+        Some(&out_ata),
+        None,
+        &t22_asset_be,
+        950_000,
+        0,
+        &[],
+    );
+    let bundle = prover.build_and_prove(
+        sr_fr,
+        t22_asset,
+        t22_asset,
+        950_000,
+        0,
+        ctx_wd,
+        true,
+        [
+            JoinSplitInputWitness {
+                spend_sk: bob.spend_sk,
+                tweak: dec.tweak,
+                asset_id: t22_asset,
+                amount: 950_000,
+                blinding: dec.blinding,
+                is_dummy: false,
+                merkle_path: w_path,
+            },
+            JoinSplitInputWitness {
+                spend_sk: bob.spend_sk,
+                tweak: Fr::from(0u64),
+                asset_id: t22_asset,
+                amount: 0,
+                blinding: Fr::from(5u64),
+                is_dummy: true,
+                merkle_path: MerklePath4Ary::default(),
+            },
+        ],
+        [
+            JoinSplitOutputWitness::dummy(t22_asset, Fr::from(1u64)),
+            JoinSplitOutputWitness::dummy(t22_asset, Fr::from(2u64)),
+            JoinSplitOutputWitness::dummy(t22_asset, Fr::from(3u64)),
+        ],
+        [0x82; 32],
+    );
+    let direct_tx = build_transact(
+        program_id,
+        payer.pubkey(),
+        POOL_ID,
+        VK_ID_DEFAULT,
+        w_rk,
+        w_ri,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        ASSET_MODE_PUBLIC,
+        false,
+        Some((t22_mint, vault_ata, token_2022_id())),
+        (None, None, None),
+        &bundle.proof_192,
+        &bundle.nf0,
+        &bundle.nf1,
+        &bundle.cm0,
+        &bundle.cm1,
+        &bundle.cm2,
+        950_000,
+        0,
+        out_ata,
+        payer.pubkey(),
+        &[],
+        &[
+            AudrenAccountMeta::readonly(extra_meta_pda, false),
+            AudrenAccountMeta::writable(hook_state_pda, false),
+            AudrenAccountMeta::readonly(hook_id, false),
+        ],
+    );
+    let mut cpi_tx_data = Vec::with_capacity(1 + direct_tx.data.len() - 1);
+    cpi_tx_data.push(1u8); // mock_cpi_caller Tag 1
+    cpi_tx_data.extend_from_slice(&direct_tx.data[1..]); // raw body without TAG_TRANSACT
+    let mut cpi_tx_accounts = vec![AccountMeta::new_readonly(program_id, false)];
+    for m in &direct_tx.accounts {
+        let pk = Address::new_from_array(m.pubkey);
+        cpi_tx_accounts.push(if m.is_writable {
+            AccountMeta::new(pk, m.is_signer)
+        } else {
+            AccountMeta::new_readonly(pk, m.is_signer)
+        });
+    }
+    let cu_cpi_tx = expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[Instruction {
+                program_id: cpi_caller_id,
+                accounts: cpi_tx_accounts,
+                data: cpi_tx_data,
+            }],
+            320_000,
+        ),
+        "audren-cpi Transact full exit (T22 TransferFee + TransferHook)",
+    );
+    assert_eq!(token_balance(&svm, &out_ata), 902_500);
+    println!(
+        "  [TEST 24 v1.7.0 AUDREN-CPI PASSED] 0-lamport PDA Deposit CU={cu_cpi_dep}, ArchiveRoot+Verify CU={cu_cpi_arch}, Transact CPI CU={cu_cpi_tx}"
+    );
 }

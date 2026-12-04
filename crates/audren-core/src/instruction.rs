@@ -1,9 +1,10 @@
-//! Audren instruction tags (`0x00..=0x09`), flags, modes, domain separators, and wire lengths.
+//! Audren instruction tags (`0x00..=0x0A`), flags, modes, domain separators, and wire lengths.
 //!
-//! Single source of truth consumed by `program/`, `crates/client`, `crates/audren-ffi`,
-//! `idl/generate-idl.py`, `idl/verify-idl.py`, `packages/sdk`, `apps/relay`, and `apps/web`.
+//! Single source of truth consumed by `program/`, `crates/audren-cpi`, `crates/client`,
+//! `crates/audren-ffi`, `idl/generate-idl.py`, `idl/verify-idl.py`, `packages/sdk`,
+//! `apps/relay`, and `apps/web`.
 
-/// 1-byte instruction discriminators (`0x00..=0x09`, 10 instructions total).
+/// 1-byte instruction discriminators (`0x00..=0x0A`, 11 instructions total).
 pub const TAG_INIT_POOL: u8 = 0x00;
 pub const TAG_INIT_LANE: u8 = 0x01;
 pub const TAG_OPEN_PAGE: u8 = 0x02;
@@ -14,9 +15,10 @@ pub const TAG_EXEC_VIA_ESCROW: u8 = 0x06;
 pub const TAG_SET_PAUSED: u8 = 0x07;
 pub const TAG_UPDATE_POOL: u8 = 0x08;
 pub const TAG_TRIP_SOUNDNESS_CANARY: u8 = 0x09;
+pub const TAG_ARCHIVE_ROOT: u8 = 0x0A;
 
 /// Total number of on-chain instructions.
-pub const INSTRUCTION_COUNT: usize = 10;
+pub const INSTRUCTION_COUNT: usize = 11;
 
 /// `PoolState.paused` operational levels (`0..=2`).
 /// - `PAUSE_OPEN` (0): normal operation.
@@ -59,6 +61,23 @@ pub const DEPOSIT_FLAG_FEE_FROM_AMOUNT: u8 = 1 << 2;
 /// `Deposit` (`TAG_DEPOSIT`) flag in `data[5]`: deposit Native SOL by transferring lamports to
 /// the canonical WSOL `vault_ata` and invoking Classic SPL `SyncNative` atomically.
 pub const DEPOSIT_FLAG_NATIVE_SOL: u8 = 1 << 3;
+
+/// `Deposit` (`TAG_DEPOSIT`) flag in `data[5]`: supply a separate writable System-owned signer
+/// `rent_payer` at `accounts[14 + roll_cnt]` (immediately after optional rollover pages and before
+/// optional `TransferHook` accounts) to fund `LaneRentVault` lane rent. Allows SPL / Token-2022
+/// `depositor` (`accounts[0]`) to be a 0-lamport read-only signer (PDA or sponsored-rent wallet).
+/// Mutually exclusive with `DEPOSIT_FLAG_FEE_FROM_AMOUNT`.
+pub const DEPOSIT_FLAG_SEPARATE_RENT_PAYER: u8 = 1 << 4;
+
+/// `Deposit` (`TAG_DEPOSIT`) flag in `data[5]`: reinterpret `data[78..184]` (`106 B`) as
+/// `dyn_memo_head[34] || dyn_mask_72[72]` and stamp `AUD1DYN1 || committed_amount_le8 || mint_32 || [0; 24]`
+/// XOR `dyn_mask_72` on-chain into `MemoPage` (identical to `ExecViaEscrow` dynamic memos).
+pub const DEPOSIT_FLAG_DYNAMIC_MEMO: u8 = 1 << 5;
+
+/// `ArchiveRoot` (`TAG_ARCHIVE_ROOT`) body length after the 1-byte tag (`38 B`; total wire `39 B`):
+/// `pool_id(4) || ring_kind(1) || ring_idx(1) || expected_super_root(32)`.
+pub const ARCHIVE_ROOT_DATA_LEN: usize = 4 + 1 + 1 + 32;
+pub const ARCHIVE_ROOT_WIRE_LEN: usize = 1 + ARCHIVE_ROOT_DATA_LEN;
 
 /// `Transact` (`TAG_TRANSACT`) asset outflow modes (`data[7]`).
 pub const ASSET_MODE_PRIVATE: u8 = 0;

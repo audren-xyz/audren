@@ -54,7 +54,7 @@ use audren_circuits::{
 };
 use audren_core::{
     instruction::{GROTH16_PROOF_LEN, VK_ID_DEFAULT},
-    layout::GlobalRootHistory,
+    layout::{GlobalRootHistory, RootCheckpoint},
     mask_to_fr_be, AUDREN_PROGRAM_ID, EPOCH_RING_LEN, ROOT_RING_EPOCH, ROOT_RING_SLOT,
     SLOT_RING_LEN,
 };
@@ -66,7 +66,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     keys::AudrenKeys,
-    pda::{derive_nullifier_pda, derive_roots_pda},
+    pda::{derive_nullifier_pda, derive_root_checkpoint_pda, derive_roots_pda},
     prover::AudrenProver,
     store::{CompactWalletStore, OwnedNote},
     ClientError,
@@ -519,8 +519,36 @@ pub struct VerifiedBalanceProofSummary {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BalanceProofRpcAccounts {
     pub roots_pda: Address,
+    /// `(super_root_32, root_checkpoint_pda)` in canonical deterministic proof order (deduplicated)
+    /// for permanent `ArchiveRoot` (`AUD1CP01`) verification when a root has rolled off `GlobalRootHistory`.
+    pub checkpoint_pdas: Vec<([u8; 32], Address)>,
     /// `(nullifier_32, nullifier_pda)` in canonical deterministic proof order (deduplicated).
     pub nullifier_pdas: Vec<([u8; 32], Address)>,
+}
+
+/// Whether a verified `super_root` was matched in live `GlobalRootHistory` (`AUD1RT01`) or a
+/// permanent on-chain `RootCheckpoint` (`AUD1CP01`) PDA created via `ArchiveRoot`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RootVerificationSource {
+    RootHistory,
+    Checkpoint,
+}
+
+/// Verified on-chain provenance for one sub-proof `super_root`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedRootProvenance {
+    pub super_root: [u8; 32],
+    pub root_slot: u64,
+    pub source: RootVerificationSource,
+    pub archived_slot: Option<u64>,
+}
+
+/// Extended live on-chain verification result including RPC snapshot slot and per-root provenance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnChainBalanceProofResult {
+    pub summary: VerifiedBalanceProofSummary,
+    pub verified_at_slot: Option<u64>,
+    pub roots: Vec<VerifiedRootProvenance>,
 }
 
 /// One planned chunk (1 or 2 unspent notes) for `plan_threshold_balance_proof`.
@@ -1356,8 +1384,9 @@ pub fn verify_threshold_balance_proof_crypto(
     })
 }
 
-/// Derive the exact `[GlobalRootHistory, ...unique NullifierPDAs]` needed to verify a Mode 3
-/// `ThresholdBalanceProof` live against Solana in a single `getMultipleAccounts` RPC call.
+/// Derive the exact `[GlobalRootHistory, ...unique RootCheckpointPDAs, ...unique NullifierPDAs]`
+/// needed to verify a Mode 3 `ThresholdBalanceProof` live against Solana in a single
+/// `getMultipleAccounts` RPC call (recommend `commitment = "finalized"`).
 pub fn balance_proof_rpc_accounts(
     proof: &ThresholdBalanceProof,
 ) -> Result<BalanceProofRpcAccounts, ClientError> {
@@ -1375,9 +1404,19 @@ pub fn balance_proof_rpc_accounts(
     let program_id = Address::new_from_array(program_id_bytes);
     let (roots_pda, _) = derive_roots_pda(&program_id, proof.pool_id);
 
+    let mut seen_roots = HashSet::<[u8; 32]>::new();
+    let mut checkpoint_pdas = Vec::new();
     let mut seen = HashSet::<[u8; 32]>::new();
     let mut nullifier_pdas = Vec::new();
     for sub in &proof.proofs {
+        let root = parse_hex_exact::<32>(&sub.super_root_hex)?;
+        if root == [0u8; 32] || fr_from_be_bytes_strict(&root).is_none() {
+            return Err(ClientError::InvalidFieldElement);
+        }
+        if seen_roots.insert(root) {
+            let (cp_pda, _) = derive_root_checkpoint_pda(&program_id, proof.pool_id, &root);
+            checkpoint_pdas.push((root, cp_pda));
+        }
         for (slot, nf_hex) in sub.nullifiers_hex.iter().enumerate() {
             let nf = parse_hex_exact::<32>(nf_hex)?;
             if nf == [0u8; 32] {
@@ -1397,68 +1436,149 @@ pub fn balance_proof_rpc_accounts(
     }
     Ok(BalanceProofRpcAccounts {
         roots_pda,
+        checkpoint_pdas,
         nullifier_pdas,
     })
 }
 
+fn lookup_root_in_history(
+    rh: &GlobalRootHistory,
+    ring_kind: u8,
+    ring_idx: u16,
+    root: &[u8; 32],
+) -> Option<u64> {
+    let hinted = match ring_kind {
+        ROOT_RING_SLOT if ring_idx < rh.slot_count => Some(rh.slot_ring[ring_idx as usize]),
+        ROOT_RING_EPOCH if ring_idx < rh.epoch_count => Some(rh.epoch_ring[ring_idx as usize]),
+        _ => None,
+    };
+    if let Some(entry) = hinted {
+        if entry.super_root != [0u8; 32] && entry.super_root == *root {
+            return Some(entry.slot);
+        }
+    }
+    for i in 0..(rh.slot_count as usize).min(SLOT_RING_LEN) {
+        let e = rh.slot_ring[i];
+        if e.super_root != [0u8; 32] && e.super_root == *root {
+            return Some(e.slot);
+        }
+    }
+    for i in 0..(rh.epoch_count as usize).min(EPOCH_RING_LEN) {
+        let e = rh.epoch_ring[i];
+        if e.super_root != [0u8; 32] && e.super_root == *root {
+            return Some(e.slot);
+        }
+    }
+    None
+}
+
 /// Complete live solvency verification of a Mode 3 `ThresholdBalanceProof` against fetched Solana
-/// account state:
+/// account state, supporting both live `GlobalRootHistory` (`AUD1RT01`) AND permanent
+/// `RootCheckpoint` (`AUD1CP01`) PDAs created by `ArchiveRoot` (`TAG_ARCHIVE_ROOT = 0x0A`).
 ///
-/// 1. Runs full offline `verify_threshold_balance_proof_crypto` first (fail-fast).
-/// 2. Decodes `root_history_account_data` (`GlobalRootHistory` `AUD1RT01`) and confirms every
-///    sub-proof's `(root_ring_kind, root_ring_idx, super_root)` matches live on-chain history
-///    (plus optional `max_root_age_slots` pool-activity guard: `rh.latest_slot - entry.slot <= max`;
-///    note `rh.latest_slot` advances on pool writes rather than live chain head, so pair with
-///    `require_expiry = true` for wall-clock freshness).
-/// 3. Confirms every entry in `nullifier_account_exists` (ordered identically to
-///    `balance_proof_rpc_accounts(proof)?.nullifier_pdas`; on Solana, spent `NullifierPDA`s have
-///    `space = 0` and `owner == program_id`, whereas 1-lamport dust-griefed unspent PDAs have
-///    `owner == SYSTEM_PROGRAM_ID` and 0 bytes, so callers MUST check `acc.owner == program_id`
-///    and MUST NOT require `!acc.data.is_empty()`) is `false` (all backing notes are currently
-///    unspent on Solana).
-pub fn verify_threshold_balance_proof_on_chain(
+/// - Pass `checkpoint_accounts` ordered identically to `balance_proof_rpc_accounts(proof)?.checkpoint_pdas`
+///   (or empty `&[]` to require live `GlobalRootHistory` only).
+/// - Each checkpoint entry MUST only be `Some(bytes)` when the fetched Solana account is owned by
+///   `proof.program_id` (preventing attacker-owned spoofed accounts).
+/// - `verified_at_slot`: pass the RPC `result.context.slot` (from `getMultipleAccounts` at
+///   `commitment = "finalized"`); when `max_root_age_slots` is set, age is measured against
+///   `verified_at_slot.unwrap_or(rh.latest_slot) - root_slot`.
+pub fn verify_threshold_balance_proof_on_chain_with_checkpoints(
     proof: &ThresholdBalanceProof,
     expected: &BalanceProofVerifyExpectation,
-    root_history_account_data: &[u8],
+    root_history_account_data: Option<&[u8]>,
+    checkpoint_accounts: &[Option<&[u8]>],
     nullifier_account_exists: &[bool],
+    verified_at_slot: Option<u64>,
     max_root_age_slots: Option<u64>,
-) -> Result<VerifiedBalanceProofSummary, ClientError> {
+) -> Result<OnChainBalanceProofResult, ClientError> {
     let summary = verify_threshold_balance_proof_crypto(proof, expected)?;
     if nullifier_account_exists.len() != summary.unique_nullifiers.len() {
         return Err(ClientError::InvalidProofInput(
             "nullifier_account_exists length mismatch",
         ));
     }
-    let rh = GlobalRootHistory::decode_boxed(root_history_account_data)
-        .ok_or(ClientError::InvalidEncoding("invalid GlobalRootHistory account data"))?;
-    if rh.pool_id != summary.pool_id {
+
+    let rpc_accounts = balance_proof_rpc_accounts(proof)?;
+    if !checkpoint_accounts.is_empty()
+        && checkpoint_accounts.len() != rpc_accounts.checkpoint_pdas.len()
+    {
         return Err(ClientError::InvalidProofInput(
-            "GlobalRootHistory pool_id mismatch",
+            "checkpoint_accounts length mismatch",
         ));
     }
 
-    for &(ring_kind, ring_idx, ref root) in &summary.super_roots {
-        let entry = match ring_kind {
-            ROOT_RING_SLOT if ring_idx < rh.slot_count => rh.slot_ring[ring_idx as usize],
-            ROOT_RING_EPOCH if ring_idx < rh.epoch_count => rh.epoch_ring[ring_idx as usize],
-            _ => {
+    let rh = match root_history_account_data {
+        Some(bytes) => {
+            let decoded = GlobalRootHistory::decode_boxed(bytes).ok_or(
+                ClientError::InvalidEncoding("invalid GlobalRootHistory account data"),
+            )?;
+            if decoded.pool_id != summary.pool_id {
                 return Err(ClientError::InvalidProofInput(
-                    "root_ring_idx out of active GlobalRootHistory bounds",
+                    "GlobalRootHistory pool_id mismatch",
                 ));
             }
-        };
-        if entry.super_root == [0u8; 32] || entry.super_root != *root {
-            return Err(ClientError::InvalidProofInput(
-                "super_root not found at ring index in GlobalRootHistory",
-            ));
+            Some(decoded)
         }
+        None => None,
+    };
+
+    let mut decoded_checkpoints = std::collections::HashMap::<[u8; 32], RootCheckpoint>::new();
+    for ((expected_root, _), maybe_bytes) in rpc_accounts
+        .checkpoint_pdas
+        .iter()
+        .zip(checkpoint_accounts.iter())
+    {
+        if let Some(cp_bytes) = maybe_bytes {
+            let cp = RootCheckpoint::decode(cp_bytes).ok_or(ClientError::InvalidEncoding(
+                "invalid RootCheckpoint account data",
+            ))?;
+            if cp.pool_id != summary.pool_id || cp.super_root != *expected_root {
+                return Err(ClientError::InvalidProofInput(
+                    "RootCheckpoint pool_id or super_root mismatch",
+                ));
+            }
+            decoded_checkpoints.insert(*expected_root, cp);
+        }
+    }
+
+    let reference_slot = verified_at_slot.or_else(|| rh.as_ref().map(|r| r.latest_slot));
+    let mut roots = Vec::with_capacity(summary.super_roots.len());
+    for &(ring_kind, ring_idx, ref root) in &summary.super_roots {
+        let provenance = if let Some(slot) = rh
+            .as_ref()
+            .and_then(|r| lookup_root_in_history(r, ring_kind, ring_idx, root))
+        {
+            VerifiedRootProvenance {
+                super_root: *root,
+                root_slot: slot,
+                source: RootVerificationSource::RootHistory,
+                archived_slot: None,
+            }
+        } else if let Some(cp) = decoded_checkpoints.get(root) {
+            VerifiedRootProvenance {
+                super_root: *root,
+                root_slot: cp.root_slot,
+                source: RootVerificationSource::Checkpoint,
+                archived_slot: Some(cp.archived_slot),
+            }
+        } else {
+            return Err(ClientError::InvalidProofInput(
+                "super_root not found in GlobalRootHistory or RootCheckpoint",
+            ));
+        };
+
         if let Some(max_age) = max_root_age_slots {
-            if rh.latest_slot.saturating_sub(entry.slot) > max_age {
+            let ref_slot = reference_slot.ok_or(ClientError::InvalidProofInput(
+                "verified_at_slot or GlobalRootHistory required for max_root_age_slots",
+            ))?;
+            if ref_slot.saturating_sub(provenance.root_slot) > max_age {
                 return Err(ClientError::InvalidProofInput(
                     "super_root exceeds max_root_age_slots",
                 ));
             }
         }
+        roots.push(provenance);
     }
 
     if nullifier_account_exists.iter().any(|&exists| exists) {
@@ -1467,7 +1587,33 @@ pub fn verify_threshold_balance_proof_on_chain(
         ));
     }
 
-    Ok(summary)
+    Ok(OnChainBalanceProofResult {
+        summary,
+        verified_at_slot,
+        roots,
+    })
+}
+
+/// Complete live solvency verification of a Mode 3 `ThresholdBalanceProof` against fetched
+/// `GlobalRootHistory` and `NullifierPDA` state (delegates to
+/// [`verify_threshold_balance_proof_on_chain_with_checkpoints`] with no checkpoint fallback).
+pub fn verify_threshold_balance_proof_on_chain(
+    proof: &ThresholdBalanceProof,
+    expected: &BalanceProofVerifyExpectation,
+    root_history_account_data: &[u8],
+    nullifier_account_exists: &[bool],
+    max_root_age_slots: Option<u64>,
+) -> Result<VerifiedBalanceProofSummary, ClientError> {
+    verify_threshold_balance_proof_on_chain_with_checkpoints(
+        proof,
+        expected,
+        Some(root_history_account_data),
+        &[],
+        nullifier_account_exists,
+        None,
+        max_root_age_slots,
+    )
+    .map(|res| res.summary)
 }
 
 const B64URL_ALPHA: &[u8; 64] =

@@ -9,7 +9,7 @@ export const AUDREN_CODAMA_IDL = {
     "kind": "programNode",
     "name": "audren",
     "publicKey": "AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3",
-    "version": "1.6.0",
+    "version": "1.7.0",
     "origin": "shank",
     "docs": [
       "Audren \u2014 Global Multi-Asset Shielded Pool (BN254 Groth16, 4-ary Depth-20 MASP) and Protocol-Agnostic DeFi Execution Program on Solana."
@@ -1551,6 +1551,127 @@ export const AUDREN_CODAMA_IDL = {
             }
           ]
         }
+      },
+      {
+        "kind": "accountNode",
+        "name": "rootCheckpoint",
+        "docs": [
+          "Permanent, permissionless, pause-exempt historical super_root checkpoint (64 B) enabling indefinitely verifiable Mode 3 holdings proofs after ring rotation."
+        ],
+        "size": 64,
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              },
+              "value": {
+                "kind": "bytesValueNode",
+                "encoding": "utf8",
+                "data": "AUD1CP01"
+              }
+            }
+          }
+        ],
+        "data": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "magic",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "version",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "bump",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "ringKind",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "pad",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 1,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "poolId",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u32",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "superRoot",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 32,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "rootSlot",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "archivedSlot",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            }
+          ]
+        }
       }
     ],
     "instructions": [
@@ -1982,7 +2103,7 @@ export const AUDREN_CODAMA_IDL = {
         "kind": "instructionNode",
         "name": "deposit",
         "docs": [
-          "Unified deposit for Native SOL (via DEPOSIT_FLAG_NATIVE_SOL + SyncNative into WSOL vault ATA) and Classic SPL / Token-2022 (net TransferFee + active TransferHook) into canonical vault_auth ATA, updating GlobalRootHistory atomically inline."
+          "Unified deposit for Native SOL (via DEPOSIT_FLAG_NATIVE_SOL + SyncNative into WSOL vault ATA) and Classic SPL / Token-2022 (net TransferFee + active TransferHook) into canonical vault_auth ATA, supporting opt-in separate rent_payer for 0-lamport read-only PDA/gasless deposits (DEPOSIT_FLAG_SEPARATE_RENT_PAYER), opt-in on-chain AUD1DYN1 dynamic memo stamping (DEPOSIT_FLAG_DYNAMIC_MEMO), and inline GlobalRootHistory update."
         ],
         "discriminators": [
           {
@@ -2010,7 +2131,7 @@ export const AUDREN_CODAMA_IDL = {
             "isSigner": true,
             "isOptional": false,
             "docs": [
-              "Depositor signer."
+              "Depositor signer (may be read-only signer when !DEPOSIT_FLAG_NATIVE_SOL && DEPOSIT_FLAG_SEPARATE_RENT_PAYER)."
             ]
           },
           {
@@ -2162,6 +2283,16 @@ export const AUDREN_CODAMA_IDL = {
             "docs": [
               "Optional rollover MemoPage."
             ]
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "rentPayer",
+            "isWritable": true,
+            "isSigner": true,
+            "isOptional": true,
+            "docs": [
+              "Optional writable System-owned signer paying LaneRentVault fee when DEPOSIT_FLAG_SEPARATE_RENT_PAYER is set."
+            ]
           }
         ],
         "arguments": [
@@ -2206,7 +2337,7 @@ export const AUDREN_CODAMA_IDL = {
               "endian": "le"
             },
             "docs": [
-              "bit0=nextSub, bit1=nextMemo, bit2=DEPOSIT_FLAG_FEE_FROM_AMOUNT, bit3=DEPOSIT_FLAG_NATIVE_SOL."
+              "bit0=nextSub, bit1=nextMemo, bit2=DEPOSIT_FLAG_FEE_FROM_AMOUNT, bit3=DEPOSIT_FLAG_NATIVE_SOL, bit4=DEPOSIT_FLAG_SEPARATE_RENT_PAYER, bit5=DEPOSIT_FLAG_DYNAMIC_MEMO."
             ]
           },
           {
@@ -3399,6 +3530,136 @@ export const AUDREN_CODAMA_IDL = {
             }
           }
         ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "archiveRoot",
+        "docs": [
+          "Permissionless, caller-funded, pause-exempt, idempotent instruction creating a permanent 64 B RootCheckpoint (AUD1CP01) PDA for any super_root currently present in GlobalRootHistory (keeps GlobalRootHistory read-only for zero write-lock contention; scans both rings if hinted ring_idx shifted in flight)."
+        ],
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "value": {
+                "kind": "numberValueNode",
+                "number": 10
+              }
+            }
+          }
+        ],
+        "accounts": [
+          {
+            "kind": "instructionAccountNode",
+            "name": "payer",
+            "isWritable": true,
+            "isSigner": true,
+            "isOptional": false,
+            "docs": [
+              "Caller funding the permanent 64 B RootCheckpoint rent."
+            ]
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "roots",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false,
+            "docs": [
+              "GlobalRootHistory PDA (read-only!)."
+            ]
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "rootCheckpoint",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false,
+            "docs": [
+              "RootCheckpoint PDA (seeds: audren_root_cp, pool_id, expected_super_root)."
+            ]
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "systemProgram",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false,
+            "docs": [
+              "System Program."
+            ]
+          }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "tag",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            },
+            "defaultValue": {
+              "kind": "numberValueNode",
+              "number": 10
+            },
+            "defaultValueStrategy": "omitted"
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "poolId",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "ringKind",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            },
+            "docs": [
+              "Hint ring selector: 0=slot_ring, 1=epoch_ring."
+            ]
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "ringIdx",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            },
+            "docs": [
+              "Hint entry index inside ringKind (program falls back to full populated scan if shifted in flight)."
+            ]
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "expectedSuperRoot",
+            "type": {
+              "kind": "fixedSizeTypeNode",
+              "size": 32,
+              "type": {
+                "kind": "bytesTypeNode"
+              }
+            },
+            "docs": [
+              "Exact canonical BN254 super_root to checkpoint."
+            ]
+          }
+        ]
       }
     ],
     "definedTypes": [
@@ -4025,6 +4286,50 @@ export const AUDREN_CODAMA_IDL = {
             }
           }
         ]
+      },
+      {
+        "kind": "pdaNode",
+        "name": "rootCheckpoint",
+        "docs": [
+          "Permanent pause-exempt historical GlobalRootHistory super_root checkpoint PDA (64 B)."
+        ],
+        "seeds": [
+          {
+            "kind": "constantPdaSeedNode",
+            "type": {
+              "kind": "fixedSizeTypeNode",
+              "size": 14,
+              "type": {
+                "kind": "bytesTypeNode"
+              }
+            },
+            "value": {
+              "kind": "bytesValueNode",
+              "encoding": "utf8",
+              "data": "audren_root_cp"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "poolId",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "superRoot",
+            "type": {
+              "kind": "fixedSizeTypeNode",
+              "size": 32,
+              "type": {
+                "kind": "bytesTypeNode"
+              }
+            }
+          }
+        ]
       }
     ],
     "errors": [
@@ -4343,7 +4648,7 @@ export const AUDREN_ANCHOR_IDL = {
   "address": "AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3",
   "metadata": {
     "name": "audren",
-    "version": "1.6.0",
+    "version": "1.7.0",
     "spec": "0.1.0",
     "description": "Audren \u2014 Global Multi-Asset Shielded Pool (BN254 Groth16) and Protocol-Agnostic DeFi Execution Program on Solana (Pinocchio + sBPFv3).",
     "repository": "https://github.com/audren-xyz/audren"
@@ -4530,7 +4835,7 @@ export const AUDREN_ANCHOR_IDL = {
     {
       "name": "deposit",
       "docs": [
-        "Unified deposit for Native SOL (via DEPOSIT_FLAG_NATIVE_SOL + SyncNative into WSOL vault ATA) and Classic SPL / Token-2022 (net TransferFee + active TransferHook) into canonical vault_auth ATA, updating GlobalRootHistory atomically inline."
+        "Unified deposit for Native SOL (via DEPOSIT_FLAG_NATIVE_SOL + SyncNative into WSOL vault ATA) and Classic SPL / Token-2022 (net TransferFee + active TransferHook) into canonical vault_auth ATA, supporting opt-in separate rent_payer for 0-lamport read-only PDA/gasless deposits (DEPOSIT_FLAG_SEPARATE_RENT_PAYER), opt-in on-chain AUD1DYN1 dynamic memo stamping (DEPOSIT_FLAG_DYNAMIC_MEMO), and inline GlobalRootHistory update."
       ],
       "discriminator": [
         3
@@ -4616,6 +4921,12 @@ export const AUDREN_ANCHOR_IDL = {
           "name": "next_memo_page",
           "writable": true,
           "signer": false,
+          "optional": true
+        },
+        {
+          "name": "rent_payer",
+          "writable": true,
+          "signer": true,
           "optional": true
         }
       ],
@@ -5225,6 +5536,60 @@ export const AUDREN_ANCHOR_IDL = {
           }
         }
       ]
+    },
+    {
+      "name": "archive_root",
+      "docs": [
+        "Permissionless, caller-funded, pause-exempt, idempotent instruction creating a permanent 64 B RootCheckpoint (AUD1CP01) PDA for any super_root currently present in GlobalRootHistory (keeps GlobalRootHistory read-only for zero write-lock contention; scans both rings if hinted ring_idx shifted in flight)."
+      ],
+      "discriminator": [
+        10
+      ],
+      "accounts": [
+        {
+          "name": "payer",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "roots",
+          "writable": false,
+          "signer": false
+        },
+        {
+          "name": "root_checkpoint",
+          "writable": true,
+          "signer": false
+        },
+        {
+          "name": "system_program",
+          "writable": false,
+          "signer": false
+        }
+      ],
+      "args": [
+        {
+          "name": "pool_id",
+          "type": "u32"
+        },
+        {
+          "name": "ring_kind",
+          "type": "u8"
+        },
+        {
+          "name": "ring_idx",
+          "type": "u8"
+        },
+        {
+          "name": "expected_super_root",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        }
+      ]
     }
   ],
   "accounts": [
@@ -5354,6 +5719,19 @@ export const AUDREN_ANCHOR_IDL = {
         49,
         86,
         71,
+        48,
+        49
+      ]
+    },
+    {
+      "name": "RootCheckpoint",
+      "discriminator": [
+        65,
+        85,
+        68,
+        49,
+        67,
+        80,
         48,
         49
       ]
@@ -6123,6 +6501,59 @@ export const AUDREN_ANCHOR_IDL = {
                 8
               ]
             }
+          }
+        ]
+      }
+    },
+    {
+      "name": "RootCheckpoint",
+      "docs": [
+        "Permanent, permissionless, pause-exempt historical super_root checkpoint (64 B) enabling indefinitely verifiable Mode 3 holdings proofs after ring rotation."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "version",
+            "type": "u8"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          },
+          {
+            "name": "ring_kind",
+            "type": "u8"
+          },
+          {
+            "name": "pad",
+            "type": {
+              "array": [
+                "u8",
+                1
+              ]
+            }
+          },
+          {
+            "name": "pool_id",
+            "type": "u32"
+          },
+          {
+            "name": "super_root",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "root_slot",
+            "type": "u64"
+          },
+          {
+            "name": "archived_slot",
+            "type": "u64"
           }
         ]
       }

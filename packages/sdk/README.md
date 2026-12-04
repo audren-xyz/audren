@@ -8,8 +8,9 @@ For maintainer, npm publishing, and WASM rebuild rules, see [`packages/sdk/AGENT
 
 | Entrypoint | Runtime & Footprint | What It Provides |
 |---|---|---|
-| **`@audren-xyz/sdk`** (`.`) | Zero-WASM, `"sideEffects": false` (Node.js, Browsers, Cloudflare Workers) | Core protocol primitives, wallet scanner, planners, DeFi router, Gateway client, and **Mode 3 zero-WASM pure-JS holdings verifier** (`@noble/curves/bn254`) |
+| **`@audren-xyz/sdk`** (`.`) | Zero-WASM, `"sideEffects": false` (Node.js, Browsers, Cloudflare Workers) | Core protocol primitives, wallet scanner (`scanRecentNotesTip`, `planProactiveOpenPages`, `excludeNullifiers`), planners, DeFi router (`computeSafeMaxRouterAccounts`), Gateway client, `Deposit` `0x10`/`0x20` & `ArchiveRoot` Tag 10 builders, and **Mode 3 zero-WASM pure-JS holdings verifier** (`@noble/curves/bn254`, with `RootCheckpoint` support) |
 | **`@audren-xyz/sdk/prover`** | Node.js & Browser Web Workers | Frozen Rust-compiled WASM BN254 Groth16 prover (`AudrenWasmProver`), 1-call store Mode 3 provers (`proveHoldings`, `provePortfolioHoldings`, `proveHoldingsForGateway`), and low-level witness provers (`proveThresholdBalance`, `proveAssetOwnership`) |
+| **`@audren-xyz/sdk/worker`** | Browsers | Zero-boilerplate main-thread browser Web Worker prover client (`createBrowserProverClient`) with SHA-256 artifact integrity verification and automatic lifecycle management |
 | **`@audren-xyz/sdk/idl`** | Any JS runtime | Generated `AUDREN_CODAMA_IDL` and `AUDREN_ANCHOR_IDL` TypeScript constants (kept off `.` so Workers stay lightweight) |
 | **Static assets** | Bundlers / static hosting | `./wasm/audren_circuits.wasm`, `./wasm/audren_joinsplit.pk`, `./idl/codama.json`, `./idl/anchor.json` |
 

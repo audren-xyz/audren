@@ -2,8 +2,8 @@
 
 use audren_core::{
     ASSOCIATED_TOKEN_PROGRAM_ID, ESCROW_SEED, GUARDIAN_SEED, LANE_RENT_SEED, LANE_SEED, MEMO_SEED,
-    NF_PAGE_SEED, NULLIFIER_SEED, POOL_SEED, ROOTS_SEED, SUBROOT_SEED, SUBTREE_SEED, UNWRAP_SEED,
-    VAULT_AUTH_SEED, VAULT_GUARD_SEED,
+    NF_PAGE_SEED, NULLIFIER_SEED, POOL_SEED, ROOTS_SEED, ROOT_CHECKPOINT_SEED, SUBROOT_SEED,
+    SUBTREE_SEED, UNWRAP_SEED, VAULT_AUTH_SEED, VAULT_GUARD_SEED,
 };
 use solana_address::Address;
 
@@ -96,6 +96,17 @@ pub fn derive_nf_page_pda(
 
 pub fn derive_roots_pda(program_id: &Address, pool_id: u32) -> (Address, u8) {
     Address::find_program_address(&[ROOTS_SEED, &pool_id.to_le_bytes()], program_id)
+}
+
+pub fn derive_root_checkpoint_pda(
+    program_id: &Address,
+    pool_id: u32,
+    super_root: &[u8; 32],
+) -> (Address, u8) {
+    Address::find_program_address(
+        &[ROOT_CHECKPOINT_SEED, &pool_id.to_le_bytes(), super_root],
+        program_id,
+    )
 }
 
 pub fn derive_nullifier_pda(program_id: &Address, pool_id: u32, nf: &[u8; 32]) -> (Address, u8) {

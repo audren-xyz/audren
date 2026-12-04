@@ -1,4 +1,4 @@
-//! Builders for all 10 Audren v1 instructions (`0x00..=0x09`) and exact `ctx_hash` transcripts.
+//! Builders for all 11 Audren v1 instructions (`0x00..=0x0A`) and exact `ctx_hash` transcripts.
 
 use std::collections::BTreeSet;
 
@@ -7,30 +7,30 @@ use ark_ff::PrimeField;
 use audren_circuits::poseidon::{fr_from_be_bytes_strict, fr_to_be_bytes};
 use audren_core::{
     instruction::{
-        ASSET_MODE_PRIVATE, ASSET_MODE_PUBLIC, CTX_DOMAIN_EXEC_VIA_ESCROW,
-        CTX_DOMAIN_ROUTER_ACCOUNTS, CTX_DOMAIN_TRANSACT, DEPOSIT_FLAG_FEE_FROM_AMOUNT,
-        DEPOSIT_FLAG_NATIVE_SOL, EXEC_EXT_FLAG_NATIVE_SOL_OUT,
-        EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS, EXEC_FLAG_EXTENDED, EXEC_FLAG_FEE_ON_OUTPUT,
-        EXEC_FLAG_NATIVE_SOL_IN, EXEC_FLAG_REFUND_LEFTOVER, EXEC_FLAG_ZERO_OUTPUT,
-        GROTH16_PROOF_LEN, OPEN_PAGE_KIND_MEMO, OPEN_PAGE_KIND_NULLIFIER, OPEN_PAGE_KIND_SUBROOT,
-        OPEN_PAGE_KIND_SUBTREE, OPEN_PAGE_WIRE_LEN, PAUSE_HARD_FREEZE, SOUNDNESS_CANARY_DOMAIN,
-        TAG_DEPOSIT, TAG_EXEC_VIA_ESCROW, TAG_INIT_LANE, TAG_INIT_POOL, TAG_INIT_ROOT_HISTORY,
-        TAG_OPEN_PAGE, TAG_SET_PAUSED, TAG_TRANSACT, TAG_TRIP_SOUNDNESS_CANARY, TAG_UPDATE_POOL,
-        UPDATE_POOL_ACCEPT_AUTHORITY, UPDATE_POOL_PARAMS, UPDATE_POOL_PROPOSE_AUTHORITY,
-        UPDATE_POOL_RENOUNCE_AUTHORITY, UPDATE_POOL_SET_GUARDIAN, UPDATE_POOL_SET_VAULT_GUARD,
-        WITHDRAW_FLAG_UNWRAP_WSOL,
+        ARCHIVE_ROOT_WIRE_LEN, ASSET_MODE_PRIVATE, ASSET_MODE_PUBLIC, CTX_DOMAIN_EXEC_VIA_ESCROW,
+        CTX_DOMAIN_ROUTER_ACCOUNTS, CTX_DOMAIN_TRANSACT, DEPOSIT_FLAG_DYNAMIC_MEMO,
+        DEPOSIT_FLAG_FEE_FROM_AMOUNT, DEPOSIT_FLAG_NATIVE_SOL, DEPOSIT_FLAG_SEPARATE_RENT_PAYER,
+        EXEC_EXT_FLAG_NATIVE_SOL_OUT, EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS, EXEC_FLAG_EXTENDED,
+        EXEC_FLAG_FEE_ON_OUTPUT, EXEC_FLAG_NATIVE_SOL_IN, EXEC_FLAG_REFUND_LEFTOVER,
+        EXEC_FLAG_ZERO_OUTPUT, GROTH16_PROOF_LEN, OPEN_PAGE_KIND_MEMO, OPEN_PAGE_KIND_NULLIFIER,
+        OPEN_PAGE_KIND_SUBROOT, OPEN_PAGE_KIND_SUBTREE, OPEN_PAGE_WIRE_LEN, PAUSE_HARD_FREEZE,
+        SOUNDNESS_CANARY_DOMAIN, TAG_ARCHIVE_ROOT, TAG_DEPOSIT, TAG_EXEC_VIA_ESCROW, TAG_INIT_LANE,
+        TAG_INIT_POOL, TAG_INIT_ROOT_HISTORY, TAG_OPEN_PAGE, TAG_SET_PAUSED, TAG_TRANSACT,
+        TAG_TRIP_SOUNDNESS_CANARY, TAG_UPDATE_POOL, UPDATE_POOL_ACCEPT_AUTHORITY,
+        UPDATE_POOL_PARAMS, UPDATE_POOL_PROPOSE_AUTHORITY, UPDATE_POOL_RENOUNCE_AUTHORITY,
+        UPDATE_POOL_SET_GUARDIAN, UPDATE_POOL_SET_VAULT_GUARD, WITHDRAW_FLAG_UNWRAP_WSOL,
     },
     layout::{
         DYN_MEMO_HEAD_LEN, MAX_LEAVES_PER_LANE, MEMO_CT_LEN, MEMO_ENTRY_WIRE_LEN,
         MEMO_NOTES_PER_PAGE, NF_PER_PAGE, SUBROOTS_PER_PAGE, SUBTREE_LEAVES,
     },
-    CLASSIC_TOKEN_PROGRAM_ID, CU_LIMIT_DEPOSIT, CU_LIMIT_DEPOSIT_HOOK,
+    CLASSIC_TOKEN_PROGRAM_ID, CU_LIMIT_ARCHIVE_ROOT, CU_LIMIT_DEPOSIT, CU_LIMIT_DEPOSIT_HOOK,
     CU_LIMIT_EXEC_VIA_ESCROW_BASE, CU_LIMIT_INIT_LANE, CU_LIMIT_INIT_POOL,
     CU_LIMIT_INIT_ROOT_HISTORY, CU_LIMIT_OPEN_PAGE, CU_LIMIT_TRANSACT_FULL_EXIT,
     CU_LIMIT_TRANSACT_PRIVATE, CU_LIMIT_TRANSACT_WITHDRAW, CU_LIMIT_TRANSACT_WITHDRAW_HOOK,
     CU_LIMIT_TRIP_SOUNDNESS_CANARY, EPOCH_RING_LEN, MAX_ROOT_EPOCH_INTERVAL,
-    MAX_VAULT_GUARD_WINDOW_SLOTS, NUM_ESCROW_SHARDS,
-    NUM_LANES, ROOT_RING_EPOCH, ROOT_RING_SLOT, SLOT_RING_LEN, SYSTEM_PROGRAM_ID, WSOL_MINT,
+    MAX_VAULT_GUARD_WINDOW_SLOTS, NUM_ESCROW_SHARDS, NUM_LANES, ROOT_RING_EPOCH, ROOT_RING_SLOT,
+    SLOT_RING_LEN, SYSTEM_PROGRAM_ID, WSOL_MINT,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -40,8 +40,8 @@ use crate::{
     pda::{
         derive_escrow_pda, derive_guardian_pda, derive_lane_pda, derive_lane_rent_pda,
         derive_memo_pda, derive_nf_page_pda, derive_nullifier_pda, derive_pool_pda,
-        derive_roots_pda, derive_subroot_pda, derive_subtree_pda, derive_unwrap_pda,
-        derive_vault_auth_pda, derive_vault_guard_pda,
+        derive_root_checkpoint_pda, derive_roots_pda, derive_subroot_pda, derive_subtree_pda,
+        derive_unwrap_pda, derive_vault_auth_pda, derive_vault_guard_pda,
     },
     router::prepare_escrow_accounts_for_audren,
     ClientError,
@@ -1397,8 +1397,20 @@ pub fn build_open_page(
 }
 
 /// Fallible unified `Deposit` (`TAG_DEPOSIT = 0x03`, `185 B`, 14 fixed accounts + optional rollovers/hooks).
+/// Fallible unified `Deposit` (`TAG_DEPOSIT = 0x03`, `185 B`) with v1.7.0 optional
+/// `rent_payer` (`DEPOSIT_FLAG_SEPARATE_RENT_PAYER`, `0x10`) and `dynamic_memo`
+/// (`DEPOSIT_FLAG_DYNAMIC_MEMO`, `0x20`) support.
+///
+/// - When `rent_payer.is_some()` and `!native_sol`: `depositor` is marked read-only signer so
+///   0-lamport program-owned PDAs can sign SPL / Token-2022 CPI deposits while `rent_payer` funds
+///   the lane rent reserve (and `rent_payer` is appended right after rollover pages and before
+///   `transfer_hook_accounts`).
+/// - When `dynamic_memo == true`: `memo_106` must be `dyn_memo_head_34 (view_tag || epk) || dyn_mask_72`
+///   with non-zero `epk` and non-zero `dyn_mask_72`; the on-chain program XOR-masks
+///   `AUD1DYN1 || committed_amount_le8 || mint_32 || [0; 24]` onto `dyn_mask_72` using the actual
+///   measured vault receipt delta.
 #[allow(clippy::too_many_arguments)]
-pub fn try_build_deposit(
+pub fn try_build_deposit_with_options(
     program_id: Address,
     depositor: Address,
     pool_id: u32,
@@ -1418,6 +1430,8 @@ pub fn try_build_deposit(
     stealth_owner: Fr,
     blinding: Fr,
     memo_106: &[u8; MEMO_ENTRY_WIRE_LEN],
+    rent_payer: Option<Address>,
+    dynamic_memo: bool,
     transfer_hook_accounts: &[AudrenAccountMeta],
 ) -> Result<AudrenInstruction, ClientError> {
     if (lane_id as usize) >= NUM_LANES {
@@ -1427,6 +1441,26 @@ pub fn try_build_deposit(
         return Err(ClientError::InvalidEncoding(
             "fee_from_amount is only valid when native_sol is true",
         ));
+    }
+    if fee_from_amount && rent_payer.is_some() {
+        return Err(ClientError::InvalidEncoding(
+            "fee_from_amount cannot be combined with separate rent_payer",
+        ));
+    }
+    if dynamic_memo {
+        if memo_106[2..DYN_MEMO_HEAD_LEN].iter().all(|&b| b == 0) {
+            return Err(ClientError::InvalidEncoding(
+                "dynamic_memo requires non-zero ephemeral pubkey",
+            ));
+        }
+        if memo_106[DYN_MEMO_HEAD_LEN..MEMO_ENTRY_WIRE_LEN]
+            .iter()
+            .all(|&b| b == 0)
+        {
+            return Err(ClientError::InvalidEncoding(
+                "dynamic_memo requires non-zero 72-byte XOR mask",
+            ));
+        }
     }
     if native_sol {
         if mint != Address::new_from_array(WSOL_MINT) {
@@ -1456,6 +1490,16 @@ pub fn try_build_deposit(
             DEPOSIT_FLAG_NATIVE_SOL
         } else {
             0
+        }
+        | if rent_payer.is_some() {
+            DEPOSIT_FLAG_SEPARATE_RENT_PAYER
+        } else {
+            0
+        }
+        | if dynamic_memo {
+            DEPOSIT_FLAG_DYNAMIC_MEMO
+        } else {
+            0
         };
     let mut data = Vec::with_capacity(185);
     data.push(TAG_DEPOSIT);
@@ -1467,8 +1511,14 @@ pub fn try_build_deposit(
     data.extend_from_slice(&fr_to_be_bytes(&blinding));
     data.extend_from_slice(memo_106);
 
+    let depositor_writable = native_sol || rent_payer.is_none();
+    let depositor_meta = if depositor_writable {
+        AudrenAccountMeta::writable(depositor, true)
+    } else {
+        AudrenAccountMeta::readonly(depositor, true)
+    };
     let mut accounts = vec![
-        AudrenAccountMeta::writable(depositor, true),
+        depositor_meta,
         AudrenAccountMeta::readonly(derive_pool_pda(&program_id, pool_id).0, false),
         AudrenAccountMeta::writable(derive_roots_pda(&program_id, pool_id).0, false),
         AudrenAccountMeta::readonly(derive_vault_auth_pda(&program_id, pool_id).0, false),
@@ -1507,12 +1557,117 @@ pub fn try_build_deposit(
             false,
         ));
     }
+    if let Some(rp) = rent_payer {
+        accounts.push(AudrenAccountMeta::writable(rp, true));
+    }
     accounts.extend_from_slice(transfer_hook_accounts);
     Ok(AudrenInstruction {
         program_id: program_id.to_bytes(),
         accounts,
         data,
     })
+}
+
+/// Infallible convenience wrapper around [`try_build_deposit_with_options`].
+#[allow(clippy::too_many_arguments)]
+pub fn build_deposit_with_options(
+    program_id: Address,
+    depositor: Address,
+    pool_id: u32,
+    mint: Address,
+    source_account: Address,
+    vault_ata: Address,
+    token_prog: Address,
+    lane_id: u8,
+    sub_page_seq: u64,
+    root_page_seq: u64,
+    memo_page_seq: u64,
+    next_sub_seq: Option<u64>,
+    next_memo_seq: Option<u64>,
+    native_sol: bool,
+    fee_from_amount: bool,
+    amount: u64,
+    stealth_owner: Fr,
+    blinding: Fr,
+    memo_106: &[u8; MEMO_ENTRY_WIRE_LEN],
+    rent_payer: Option<Address>,
+    dynamic_memo: bool,
+    transfer_hook_accounts: &[AudrenAccountMeta],
+) -> AudrenInstruction {
+    try_build_deposit_with_options(
+        program_id,
+        depositor,
+        pool_id,
+        mint,
+        source_account,
+        vault_ata,
+        token_prog,
+        lane_id,
+        sub_page_seq,
+        root_page_seq,
+        memo_page_seq,
+        next_sub_seq,
+        next_memo_seq,
+        native_sol,
+        fee_from_amount,
+        amount,
+        stealth_owner,
+        blinding,
+        memo_106,
+        rent_payer,
+        dynamic_memo,
+        transfer_hook_accounts,
+    )
+    .expect("valid Deposit parameters")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn try_build_deposit(
+    program_id: Address,
+    depositor: Address,
+    pool_id: u32,
+    mint: Address,
+    source_account: Address,
+    vault_ata: Address,
+    token_prog: Address,
+    lane_id: u8,
+    sub_page_seq: u64,
+    root_page_seq: u64,
+    memo_page_seq: u64,
+    next_sub_seq: Option<u64>,
+    next_memo_seq: Option<u64>,
+    native_sol: bool,
+    fee_from_amount: bool,
+    amount: u64,
+    stealth_owner: Fr,
+    blinding: Fr,
+    memo_106: &[u8; MEMO_ENTRY_WIRE_LEN],
+    transfer_hook_accounts: &[AudrenAccountMeta],
+) -> Result<AudrenInstruction, ClientError> {
+    try_build_deposit_with_options(
+        program_id,
+        depositor,
+        pool_id,
+        mint,
+        source_account,
+        vault_ata,
+        token_prog,
+        lane_id,
+        sub_page_seq,
+        root_page_seq,
+        memo_page_seq,
+        next_sub_seq,
+        next_memo_seq,
+        native_sol,
+        fee_from_amount,
+        amount,
+        stealth_owner,
+        blinding,
+        memo_106,
+        None,
+        false,
+        transfer_hook_accounts,
+    )
 }
 
 /// Unified `Deposit` (`TAG_DEPOSIT = 0x03`, `185 B`, 14 fixed accounts + optional rollovers/hooks).
@@ -2575,6 +2730,82 @@ pub fn build_trip_soundness_canary(
 #[inline]
 pub const fn recommended_cu_limit_trip_soundness_canary() -> u32 {
     CU_LIMIT_TRIP_SOUNDNESS_CANARY
+}
+
+/// Fallible permissionless, idempotent, pause-exempt `ArchiveRoot` (`TAG_ARCHIVE_ROOT = 0x0A`,
+/// `39 B`, 4 accounts: `[payer(w,s), roots(r), checkpoint(w), sys_prog(r)]`).
+///
+/// Permanently pins a live `GlobalRootHistory` `super_root` into a `64 B` `RootCheckpoint`
+/// (`AUD1CP01`) PDA with zero write-lock contention on `GlobalRootHistory`, enabling Mode 3
+/// balance proofs and off-chain attestations to verify historical roots even after ring eviction.
+pub fn try_build_archive_root(
+    program_id: Address,
+    payer: Address,
+    pool_id: u32,
+    ring_kind: u8,
+    ring_idx: u8,
+    expected_super_root: &[u8; 32],
+) -> Result<AudrenInstruction, ClientError> {
+    let max_len = match ring_kind {
+        ROOT_RING_SLOT => SLOT_RING_LEN,
+        ROOT_RING_EPOCH => EPOCH_RING_LEN,
+        _ => return Err(ClientError::InvalidEncoding("ring_kind must be 0 or 1")),
+    };
+    if (ring_idx as usize) >= max_len {
+        return Err(ClientError::InvalidEncoding("ring_idx out of range"));
+    }
+    if expected_super_root.iter().all(|&b| b == 0)
+        || fr_from_be_bytes_strict(expected_super_root).is_none()
+    {
+        return Err(ClientError::InvalidFieldElement);
+    }
+
+    let mut data = Vec::with_capacity(ARCHIVE_ROOT_WIRE_LEN);
+    data.push(TAG_ARCHIVE_ROOT);
+    data.extend_from_slice(&pool_id.to_le_bytes());
+    data.push(ring_kind);
+    data.push(ring_idx);
+    data.extend_from_slice(expected_super_root);
+
+    let (roots_pda, _) = derive_roots_pda(&program_id, pool_id);
+    let (checkpoint_pda, _) = derive_root_checkpoint_pda(&program_id, pool_id, expected_super_root);
+    let accounts = vec![
+        AudrenAccountMeta::writable(payer, true),
+        AudrenAccountMeta::readonly(roots_pda, false),
+        AudrenAccountMeta::writable(checkpoint_pda, false),
+        AudrenAccountMeta::readonly(sys_id(), false),
+    ];
+    Ok(AudrenInstruction {
+        program_id: program_id.to_bytes(),
+        accounts,
+        data,
+    })
+}
+
+/// Infallible convenience wrapper around [`try_build_archive_root`].
+pub fn build_archive_root(
+    program_id: Address,
+    payer: Address,
+    pool_id: u32,
+    ring_kind: u8,
+    ring_idx: u8,
+    expected_super_root: &[u8; 32],
+) -> AudrenInstruction {
+    try_build_archive_root(
+        program_id,
+        payer,
+        pool_id,
+        ring_kind,
+        ring_idx,
+        expected_super_root,
+    )
+    .expect("valid ArchiveRoot parameters")
+}
+
+/// Recommended Compute Unit limit for `ArchiveRoot` (`TAG_ARCHIVE_ROOT = 0x0A`).
+#[inline]
+pub const fn recommended_cu_limit_archive_root() -> u32 {
+    CU_LIMIT_ARCHIVE_ROOT
 }
 
 #[cfg(test)]

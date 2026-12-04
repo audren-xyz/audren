@@ -41,6 +41,10 @@ import {
   NF_PAGE_HEADER_LEN,
   NF_PER_PAGE,
   NUM_LANES,
+  OPEN_PAGE_KIND_MEMO,
+  OPEN_PAGE_KIND_NULLIFIER,
+  OPEN_PAGE_KIND_SUBROOT,
+  OPEN_PAGE_KIND_SUBTREE,
   ROOT_RING_EPOCH,
   ROOT_RING_SLOT,
   SLOT_RING_LEN,
@@ -58,6 +62,7 @@ import {
   tryDecryptAndVerifyMemoEntryWithKey,
   type DecryptedMemo,
 } from './crypto.js';
+import { buildOpenPageInstruction, type AudrenInstruction } from './instructions.js';
 import type { FullViewingKey } from './keys.js';
 import {
   MAX_LEAVES_PER_LANE,
@@ -3870,4 +3875,328 @@ export async function reconstructWitness(params: {
     laneCounts: batch.laneCounts,
     path: batch.paths[0]!,
   };
+}
+
+export interface ScanRecentNotesTipParams {
+  fetchBatch: AccountBatchFetcher;
+  store: CompactWalletStore;
+  fvk: FullViewingKey;
+  poolId: number;
+  programId?: string;
+}
+
+export interface ScanRecentNotesTipResult {
+  pool: DecodedPoolState;
+  lanes: DecodedLaneHeader[];
+  discoveredNotes: number;
+  scannedPages: number;
+}
+
+/**
+ * Low-latency privacy-preserving tip scanner: fetches `PoolState` + all 16 `LaneTreeState`
+ * PDAs in ONE atomic `getMultipleAccounts` batch (`17` accounts), then in ONE uniform
+ * canonically-sorted `getMultipleAccounts` batch (`<= 48` accounts for 16 lanes, `< 100`
+ * RPC batch cap) fetches the active tip `MemoPage` and active tip `SubtreePage`(s) across ALL
+ * `activeLanes` (zero single-lane leakage).
+ *
+ * Decrypts and records newly landed notes for the wallet without advancing `nextMemoLeaf` over
+ * any preceding unscanned gap (so the next full `syncCompactStoreWithRpc` still scans every
+ * intermediate page and runs Pass 2 nullifier scanning cleanly).
+ */
+export async function scanRecentNotesTip(
+  params: ScanRecentNotesTipParams,
+): Promise<ScanRecentNotesTipResult> {
+  const programId = params.programId ?? AUDREN_PROGRAM_ID;
+  const poolPda = derivePoolPdaSync(params.poolId, programId).address;
+  const headerAddrs: string[] = [poolPda];
+  for (let l = 0; l < NUM_LANES; l++) {
+    headerAddrs.push(deriveLanePdaSync(params.poolId, l, programId).address);
+  }
+  const headerRaws = await params.fetchBatch(headerAddrs);
+  const poolRaw = headerRaws[0];
+  if (!poolRaw) {
+    throw new Error(`PoolState not found for Pool #${params.poolId}`);
+  }
+  const pool = decodePoolState(poolRaw);
+  if (pool.poolId !== params.poolId) {
+    throw new Error(`PoolState header mismatch: expected poolId=${params.poolId}, got ${pool.poolId}`);
+  }
+  const activeLanes = Math.min(pool.activeLanes, NUM_LANES);
+  if (activeLanes === 0) {
+    return { pool, lanes: [], discoveredNotes: 0, scannedPages: 0 };
+  }
+
+  const lanes: DecodedLaneHeader[] = [];
+  for (let l = 0; l < activeLanes; l++) {
+    const raw = headerRaws[l + 1];
+    if (!raw) throw new Error(`LaneTreeState missing for lane ${l}`);
+    const laneHdr = decodeLaneHeader(raw);
+    if (laneHdr.poolId !== params.poolId || laneHdr.laneId !== l) {
+      throw new Error(
+        `LaneTreeState header mismatch for lane ${l}: got pool=${laneHdr.poolId} lane=${laneHdr.laneId}`,
+      );
+    }
+    lanes.push(laneHdr);
+  }
+
+  const memoSize = BigInt(MEMO_NOTES_PER_PAGE);
+  const subSize = BigInt(SUBTREE_LEAVES);
+
+  type TipFetchEntry = {
+    address: string;
+    pubkeyBytes: Uint8Array;
+    kind: 'memo' | 'sub';
+    laneId: number;
+    seq: bigint;
+  };
+  const fetchList: TipFetchEntry[] = [];
+  const laneTipSubSeqs = new Map<number, bigint[]>();
+
+  for (const laneHdr of lanes) {
+    if (laneHdr.nextLeaf === 0n) continue;
+    const lastLeaf = laneHdr.nextLeaf - 1n;
+    const memoSeq = lastLeaf / memoSize;
+    const memoStartLeaf = memoSeq * memoSize;
+    const subStartSeq = memoStartLeaf / subSize;
+    const subEndSeq = lastLeaf / subSize;
+    const memoAddr = deriveMemoPdaSync(params.poolId, laneHdr.laneId, memoSeq, programId).address;
+    fetchList.push({
+      address: memoAddr,
+      pubkeyBytes: base58Decode(memoAddr),
+      kind: 'memo',
+      laneId: laneHdr.laneId,
+      seq: memoSeq,
+    });
+    const subSeqs: bigint[] = [];
+    for (let s = subStartSeq; s <= subEndSeq; s++) {
+      subSeqs.push(s);
+      const subAddr = deriveSubtreePdaSync(params.poolId, laneHdr.laneId, s, programId).address;
+      fetchList.push({
+        address: subAddr,
+        pubkeyBytes: base58Decode(subAddr),
+        kind: 'sub',
+        laneId: laneHdr.laneId,
+        seq: s,
+      });
+    }
+    laneTipSubSeqs.set(laneHdr.laneId, subSeqs);
+  }
+
+  if (fetchList.length === 0) {
+    return { pool, lanes, discoveredNotes: 0, scannedPages: 0 };
+  }
+
+  // Canonical 32-byte PDA sort order so RPC never learns lane priority or wallet focus.
+  fetchList.sort((a, b) => compareBytes32(a.pubkeyBytes, b.pubkeyBytes));
+  const fetchedRaws = await params.fetchBatch(fetchList.map((e) => e.address));
+
+  const memoPages = new Map<number, { seq: bigint; page: DecodedMemoPage }>();
+  const subPages = new Map<string, Uint8Array[]>();
+  for (let i = 0; i < fetchList.length; i++) {
+    const entry = fetchList[i]!;
+    const raw = fetchedRaws[i];
+    if (!raw) continue;
+    if (entry.kind === 'memo') {
+      const page = decodeMemoPage(raw);
+      if (
+        page.poolId !== params.poolId ||
+        page.laneId !== entry.laneId ||
+        page.pageSeq !== entry.seq
+      ) {
+        throw new Error(
+          `MemoPage header mismatch for lane ${entry.laneId} seq ${entry.seq.toString()}`,
+        );
+      }
+      memoPages.set(entry.laneId, { seq: entry.seq, page });
+    } else {
+      const sub = decodeSubtreePage(raw);
+      if (
+        sub.poolId !== params.poolId ||
+        sub.laneId !== entry.laneId ||
+        sub.pageSeq !== entry.seq
+      ) {
+        throw new Error(
+          `SubtreePage header mismatch for lane ${entry.laneId} seq ${entry.seq.toString()}`,
+        );
+      }
+      subPages.set(`${entry.laneId}:${entry.seq.toString()}`, sub.leaves);
+    }
+  }
+
+  const selfMemoKey = deriveSelfMemoKey(params.fvk.nk);
+  let discoveredNotes = 0;
+  try {
+    for (const laneHdr of lanes) {
+      const l = laneHdr.laneId;
+      const tipMemo = memoPages.get(l);
+      if (!tipMemo) continue;
+      const memoStartLeaf = tipMemo.seq * memoSize;
+      const laneState = params.store.lanes[l];
+      const existingWatermark = laneState ? laneState.nextMemoLeaf : 0n;
+      const maxLeaf =
+        laneHdr.nextLeaf < memoStartLeaf + BigInt(tipMemo.page.entries.length)
+          ? laneHdr.nextLeaf
+          : memoStartLeaf + BigInt(tipMemo.page.entries.length);
+
+      let allEntriesVerified = true;
+      for (let leaf = memoStartLeaf; leaf < maxLeaf; leaf++) {
+        const memoSlot = Number(leaf - memoStartLeaf);
+        const subSeq = leaf / subSize;
+        const subOffset = Number(leaf % subSize);
+        const subLeaves = subPages.get(`${l}:${subSeq.toString()}`);
+        if (!subLeaves || subOffset >= subLeaves.length) {
+          allEntriesVerified = false;
+          continue;
+        }
+        const entry = tipMemo.page.entries[memoSlot]!;
+        if (!checkMemoViewTagWithKey(params.fvk.viewSk, selfMemoKey, entry.viewTag, entry.ephemeralPk)) {
+          continue;
+        }
+        const cmBe = subLeaves[subOffset]!;
+        const dec = tryDecryptAndVerifyMemoEntryWithKey(
+          params.fvk,
+          selfMemoKey,
+          entry.viewTag,
+          entry.ephemeralPk,
+          entry.ciphertext,
+          cmBe,
+        );
+        if (
+          dec &&
+          params.store.recordVerifiedMemo({
+            fvk: params.fvk,
+            laneId: l,
+            leafIdx: leaf,
+            decrypted: dec,
+            cmBe,
+          })
+        ) {
+          discoveredNotes += 1;
+        }
+      }
+      // Only advance `nextMemoLeaf` when there is ZERO unscanned gap before `memoStartLeaf` AND
+      // every leaf up to `maxLeaf` was verified (never jump over gaps!).
+      if (laneState && allEntriesVerified && existingWatermark >= memoStartLeaf && maxLeaf > existingWatermark) {
+        laneState.nextMemoLeaf = maxLeaf;
+      }
+    }
+  } finally {
+    selfMemoKey.fill(0);
+  }
+
+  return {
+    pool,
+    lanes,
+    discoveredNotes,
+    scannedPages: fetchList.length,
+  };
+}
+
+export interface PlannedOpenPageEntry {
+  laneId: number;
+  pageKind: number;
+  pageSeq: bigint;
+  reason: 'rollover' | 'lookahead';
+  instruction: AudrenInstruction;
+}
+
+/**
+ * Plan idempotent `OpenPage` (`Tag 2`) pre-instructions proactively for every active lane whose
+ * `SubtreePage` (`256`), `MemoPage` (`96`), `SubtreeRootPage` (`300`), or `NullifierPage` (`600`)
+ * is at rollover OR at/above `lookaheadRatio` (default `0.90`, i.e. 90% full).
+ *
+ * Eliminates rollover contention before heavy traffic hits page boundaries; safe to broadcast
+ * permissionlessly because `OpenPage` is idempotent and funded from `LaneRentVault`.
+ */
+export function planProactiveOpenPages(params: {
+  poolId: number;
+  payer: string;
+  lanes: readonly DecodedLaneHeader[];
+  /** Fractional occupancy threshold in `(0, 1]` triggering proactive lookahead (default `0.90`). */
+  lookaheadRatio?: number;
+  /** Optional payer deficit cap for `'rollover'` entries (default `0n`; `'lookahead'` is always `0n`). */
+  mandatoryMaxPayerDeficit?: bigint;
+  programId?: string;
+}): PlannedOpenPageEntry[] {
+  const ratio = params.lookaheadRatio ?? 0.9;
+  if (typeof ratio !== 'number' || !Number.isFinite(ratio) || ratio <= 0 || ratio > 1) {
+    throw new RangeError(`lookaheadRatio must be in (0, 1], got ${String(params.lookaheadRatio)}`);
+  }
+  const programId = params.programId ?? AUDREN_PROGRAM_ID;
+  const rolloverDeficit = params.mandatoryMaxPayerDeficit ?? 0n;
+  const subSize = BigInt(SUBTREE_LEAVES);
+  const memoSize = BigInt(MEMO_NOTES_PER_PAGE);
+  const subrootSize = BigInt(SUBROOTS_PER_PAGE);
+  const nfSize = BigInt(NF_PER_PAGE);
+
+  const subThreshold = BigInt(Math.max(1, Math.floor(SUBTREE_LEAVES * ratio)));
+  const memoThreshold = BigInt(Math.max(1, Math.floor(MEMO_NOTES_PER_PAGE * ratio)));
+  const subrootThreshold = BigInt(Math.max(1, Math.floor(SUBROOTS_PER_PAGE * ratio)));
+  const nfThreshold = BigInt(Math.max(1, Math.floor(NF_PER_PAGE * ratio)));
+
+  const seen = new Set<string>();
+  const planned: PlannedOpenPageEntry[] = [];
+
+  const maybePush = (laneId: number, pageKind: number, pageSeq: bigint, reason: 'rollover' | 'lookahead') => {
+    const key = `${laneId}:${pageKind}:${pageSeq.toString()}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    planned.push({
+      laneId,
+      pageKind,
+      pageSeq,
+      reason,
+      instruction: buildOpenPageInstruction({
+        programId,
+        payer: params.payer,
+        poolId: params.poolId,
+        laneId,
+        pageKind,
+        pageSeq,
+        maxPayerDeficit: reason === 'rollover' ? rolloverDeficit : 0n,
+      }),
+    });
+  };
+
+  for (const lane of params.lanes) {
+    const l = lane.laneId;
+    // SubtreePage (256 leaves/page)
+    const subSeq = lane.nextLeaf / subSize;
+    const subPos = lane.nextLeaf % subSize;
+    if (subSeq > 0n && subPos === 0n) {
+      maybePush(l, OPEN_PAGE_KIND_SUBTREE, subSeq, 'rollover');
+    } else if (subPos >= subThreshold) {
+      maybePush(l, OPEN_PAGE_KIND_SUBTREE, subSeq + 1n, 'lookahead');
+    }
+
+    // MemoPage (96 notes/page)
+    const memoSeq = lane.nextLeaf / memoSize;
+    const memoPos = lane.nextLeaf % memoSize;
+    if (memoSeq > 0n && memoPos === 0n) {
+      maybePush(l, OPEN_PAGE_KIND_MEMO, memoSeq, 'rollover');
+    } else if (memoPos >= memoThreshold) {
+      maybePush(l, OPEN_PAGE_KIND_MEMO, memoSeq + 1n, 'lookahead');
+    }
+
+    // SubtreeRootPage (300 finalized subtree roots/page)
+    const finalizedSubtrees = lane.nextLeaf / subSize;
+    const srSeq = finalizedSubtrees / subrootSize;
+    const srPos = finalizedSubtrees % subrootSize;
+    if (srSeq > 0n && srPos === 0n) {
+      maybePush(l, OPEN_PAGE_KIND_SUBROOT, srSeq, 'rollover');
+    } else if (srPos >= subrootThreshold) {
+      maybePush(l, OPEN_PAGE_KIND_SUBROOT, srSeq + 1n, 'lookahead');
+    }
+
+    // NullifierPage (600 prefixes/page)
+    const nfSeq = lane.nfCount / nfSize;
+    const nfPos = lane.nfCount % nfSize;
+    if (nfSeq > 0n && nfPos === 0n) {
+      maybePush(l, OPEN_PAGE_KIND_NULLIFIER, nfSeq, 'rollover');
+    } else if (nfPos >= nfThreshold) {
+      maybePush(l, OPEN_PAGE_KIND_NULLIFIER, nfSeq + 1n, 'lookahead');
+    }
+  }
+
+  return planned;
 }

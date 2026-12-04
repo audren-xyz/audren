@@ -2,13 +2,13 @@
 
 All addresses below are public on-chain Solana accounts. No private keys or RPC credentials are stored in this repository.
 
-## On-Chain Program (`audren` v1.6.0)
+## On-Chain Program (`audren` v1.6.0) — Source `v1.7.0`
 
 | Field | Value |
 |---|---|
 | **Program ID (Mainnet & Devnet)** | `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3` |
 | **ProgramData Account** | `Gj4hW4KuMTNR9YTPmixRPsNcMNwRvYTXdksxLgoGRiVM` |
-| **Protocol Version** | `PROTOCOL_VERSION = 1` (`audren_*` 14-PDA architecture, unified SOL=WSOL, inline `GlobalRootHistory`, `PoolGuardian`/`VaultGuard`/`TripSoundnessCanary`, `96` memos/page `10,240 B` `MemoPage`) |
+| **Protocol Version** | `PROTOCOL_VERSION = 1` (`audren_*` 15-PDA architecture in `v1.7.0`, unified SOL=WSOL, inline `GlobalRootHistory`, permanent `RootCheckpoint` `AUD1CP01` via `ArchiveRoot` Tag 10, `Deposit` `0x10`/`0x20` CPI flags, `PoolGuardian`/`VaultGuard`/`TripSoundnessCanary`, `96` memos/page `10,240 B` `MemoPage`) |
 | **Pool #0 PDA (`audren_pool`)** | `5Bvt5f5QMfsVb9TyX8bzkRMvAX6JSWwRtnymGveF9U3G` |
 | **GlobalRootHistory PDA (`audren_roots`)** | `249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7` (bump `254`, `10,216 B` `AUD1RT01` dual-ring root history) |
 | **Upgrade & Pool #0 Authority** | `3WzAUVNX5tm9gJWS2Y2Vg3wMnAtTm23fFX2jHaYy67bV` (one operator key, not a multisig) |
@@ -19,7 +19,7 @@ All addresses below are public on-chain Solana accounts. No private keys or RPC 
 | **ZK Proof Verification** | `192 B` BN254 Groth16 (`17,861` R1CS, 4-ary Depth-20 global MASP) via `alt_bn128` syscall (`groth16-solana`) |
 | **Verifying Key Provenance** | Phase 1: Hermez Perpetual Powers of Tau (`powersOfTau28_hez_final_15.ptau`, 54 contributions plus a beacon) · Phase 2: Audren BGM17 ceremony (drand Quicknet `#34194203` + Solana Mainnet slot `472705896`, [`ceremony/transcript.json`](../ceremony/transcript.json)) · Pre-audit |
 | **Proving Key (`audren_joinsplit.pk`)** | `3,927,280 B` · SHA-256 `2b22603e466c79b6710e01898dc8b458b09a3ee905b25db996f0c59e76187ee4` |
-| **Compiled sBPFv3 ELF** | `194,496 B` · SHA-256 `82a6b1250c7087b1abe64dfd44c9426e00908e642ed5473d5b3ae0502d1aed96` · `solana-verify` `6dd997851e9b9b7331405c8f82816458eb00f1d9f3358038c1d56b32527f8d99` |
+| **Compiled sBPFv3 ELF (Live Mainnet `v1.6.0`)** | `194,496 B` · SHA-256 `82a6b1250c7087b1abe64dfd44c9426e00908e642ed5473d5b3ae0502d1aed96` · `solana-verify` `6dd997851e9b9b7331405c8f82816458eb00f1d9f3358038c1d56b32527f8d99` (`v1.7.0` source ELF `203,792 B` pending 2-commit upgrade ceremony) |
 | **Published IDLs** | [`idl/audren.codama.json`](../idl/audren.codama.json) (Codama v1.8.0) · [`idl/audren.anchor.json`](../idl/audren.anchor.json) (Anchor v0.30+) |
 | **Security Policy & Post-Quantum Guide** | [`SECURITY.md`](../SECURITY.md) · [`docs/CRYPTOGRAPHIC_RESPONSE.md`](CRYPTOGRAPHIC_RESPONSE.md) · [`idl/security.json`](../idl/security.json) (`security@audren.xyz`) · [`https://audren.xyz/.well-known/security.txt`](https://audren.xyz/.well-known/security.txt) |
 

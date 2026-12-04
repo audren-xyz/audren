@@ -230,3 +230,75 @@ export function prepareExecViaEscrowAction(params: {
     routerAccounts,
   };
 }
+
+/**
+ * Compute a safe `maxAccounts` budget to request from a swap aggregator for `ExecViaEscrow`
+ * (`Tag 6`) inside Solana Transaction v1 (`0x81`, 64-account hard ceiling) without squeezing
+ * aggregators that include shared base accounts (`escrow`, mints, token programs, ATAs, system,
+ * router program) inside their `maxAccounts` counter.
+ *
+ * - When `maxAccountsIncludesBaseAccounts === true` (Jupiter, DFlow, Titan, Bedrock, bloXroute),
+ *   only the non-overlapping Audren overhead (`audrenTotalAccounts - sharedBaseAccounts`) is
+ *   subtracted from `64`.
+ * - When `maxAccountsIncludesBaseAccounts === false`, full `audrenTotalAccounts` is subtracted.
+ */
+export function computeSafeMaxRouterAccounts(params?: {
+  /** Whether the target aggregator counts shared base accounts (escrow, mints, token programs, escrow ATAs, system, router program) inside its `maxAccounts` limit. Defaults to `true`. */
+  maxAccountsIncludesBaseAccounts?: boolean;
+  /** True when `EXEC_FLAG_NATIVE_SOL_IN` is set (adds `audren_unwrap` PDA, removes `escrow_in_ata`). */
+  nativeSolIn?: boolean;
+  /** True when `EXEC_EXT_FLAG_NATIVE_SOL_OUT` is set (removes `escrow_out_ata`). */
+  nativeSolOut?: boolean;
+  /** True when `inputTokenProgram !== outputTokenProgram` (adds 1 extra distinct token program). */
+  distinctTokenPrograms?: boolean;
+  /** True when `relayerFeeRecipient` is a distinct non-payer account (default `true`). */
+  hasRelayerFeeRecipient?: boolean;
+  /** Number of page rollover accounts (`next_sub`, `next_memo`, `next_nf`, `0..=3`, default `0`). */
+  rolloverCount?: number;
+  /** Number of Token-2022 `TransferHook` extra accounts (default `0`). */
+  hookAccountCount?: number;
+  /** Additional unique transaction-level accounts outside `ExecViaEscrow` (e.g. `ComputeBudgetProgram`, `ATAProgram`, `OpenPage` accounts, intermediate ATAs; default `2`). */
+  extraTxUniqueAccounts?: number;
+  /** Hard transaction account ceiling (default `64` for Solana Transaction v1 without ALTs). */
+  txAccountCap?: number;
+}): number {
+  const includesBase = params?.maxAccountsIncludesBaseAccounts ?? true;
+  const nativeSolIn = Boolean(params?.nativeSolIn);
+  const nativeSolOut = Boolean(params?.nativeSolOut);
+  const distinctTokenPrograms = Boolean(params?.distinctTokenPrograms);
+  const hasFeeRecipient = params?.hasRelayerFeeRecipient ?? true;
+  const rolloverCount = Math.max(0, Math.min(3, Math.trunc(params?.rolloverCount ?? 0)));
+  const hookAccountCount = Math.max(0, Math.trunc(params?.hookAccountCount ?? 0));
+  const extraTxUnique = Math.max(0, Math.trunc(params?.extraTxUniqueAccounts ?? 2));
+  const txCap = Math.max(24, Math.min(64, Math.trunc(params?.txAccountCap ?? 64)));
+
+  // Unique Audren-side accounts in an `ExecViaEscrow` instruction:
+  // Core 22 distinct accounts when in_tok == out_tok:
+  //   payer, pool, roots, vault_auth, vault_in, vault_out, in_mint, out_mint, in_tok_prog,
+  //   escrow, escrow_in, escrow_out, lane, lane_rent, subtree, subroot, memo,
+  //   nf0, nf1, nf_page, sys_prog, router_prog
+  let audrenUnique = 22;
+  if (distinctTokenPrograms) audrenUnique += 1;
+  if (nativeSolIn) {
+    // Replaces escrow_in_ata (-1) with audren_unwrap PDA (+1) -> net 0
+  }
+  if (nativeSolOut) {
+    audrenUnique -= 1; // escrow_out_ata omitted
+  }
+  if (hasFeeRecipient) audrenUnique += 1;
+  audrenUnique += rolloverCount + hookAccountCount + extraTxUnique;
+
+  // Base accounts already in `audrenUnique` that are ALSO counted inside an aggregator's
+  // `maxAccounts` when `maxAccountsIncludesBaseAccounts === true`:
+  //   escrow, in_mint, out_mint, in_tok_prog, sys_prog, router_prog (6)
+  //   + escrow_in_ata (if !nativeSolIn) + escrow_out_ata (if !nativeSolOut)
+  //   + out_tok_prog (if distinctTokenPrograms)
+  let sharedBase = 6;
+  if (!nativeSolIn) sharedBase += 1;
+  if (!nativeSolOut) sharedBase += 1;
+  if (distinctTokenPrograms) sharedBase += 1;
+
+  const nonOverlappingOverhead = includesBase ? Math.max(0, audrenUnique - sharedBase) : audrenUnique;
+  const budget = txCap - nonOverlappingOverhead;
+  return Math.max(12, Math.min(64, budget));
+}

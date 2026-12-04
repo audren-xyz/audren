@@ -1,6 +1,6 @@
 {
   "name": "audren-relay",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "private": true,
   "type": "module",
   "description": "Self-hostable multi-cluster Solana privacy relayer template for Audren (standalone operators deploy audren-xyz/gateway)",

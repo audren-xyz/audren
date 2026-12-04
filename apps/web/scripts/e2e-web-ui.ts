@@ -103,7 +103,7 @@ async function main() {
     throw new Error('Invalid or stale /wasm/prover-worker.js payload')
   }
   console.log(
-    `Audren v1.6.0 Web UI route, SEO/llms.txt/JSON-LD, WASM (${wasmBytes.byteLength} B), & Web Worker check PASSED (${ROUTES.length} routes + 4 discovery endpoints)`,
+    `Audren v1.7.0 Web UI route, SEO/llms.txt/JSON-LD, WASM (${wasmBytes.byteLength} B), & Web Worker check PASSED (${ROUTES.length} routes + 4 discovery endpoints)`,
   )
 }
 

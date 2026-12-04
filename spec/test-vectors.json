@@ -417,5 +417,31 @@
     "latest_super_root_hex": "05e09366b1b96618dc61073377fc44453ffe1daf4aa0712dafe60038a4d953ed",
     "stable_super_root_hex": "05e09366b1b96618dc61073377fc44453ffe1daf4aa0712dafe60038a4d953ed",
     "lane2_leaf_count": 6
+  },
+  "root_checkpoint": {
+    "tag_archive_root": 10,
+    "cu_limit_archive_root": 35000,
+    "deposit_flag_separate_rent_payer": 16,
+    "deposit_flag_dynamic_memo": 32,
+    "account_len": 64,
+    "magic": "AUD1CP01",
+    "pda": {
+      "address": "2EpvLkNuPXZ1MS8M3zZ7caaq2L4H2fPUCJPza1yWMAAm",
+      "bump": 255
+    },
+    "raw_hex": "415544314350303101ff01000000000005e09366b1b96618dc61073377fc44453ffe1daf4aa0712dafe60038a4d953ed68000000000000009200000000000000",
+    "pool_id": 0,
+    "ring_kind": 1,
+    "super_root_hex": "05e09366b1b96618dc61073377fc44453ffe1daf4aa0712dafe60038a4d953ed",
+    "root_slot": 104,
+    "archived_slot": 146,
+    "archive_root_ix_hex": "0a00000000010005e09366b1b96618dc61073377fc44453ffe1daf4aa0712dafe60038a4d953ed",
+    "open_page_ix_hex": "02020000000002070000000000000020a1070000000000",
+    "deposit_sep_dyn_ix_hex": "0300000000023040420f0000000000288cee5f7b993d9b5b9608a12eb46ea40a06543fd3a51b373c717bf27889a9f7174924763f80f1e1f0a94646a78a512dbcd56e3765da6a6b4ef62713d75fd58293c7066a931ab81e21612b08dfe188b228739987edf34ae116246d1519bff1bfa864ba8487820cb0c263e869cae00a99ef4542fac4fefb7f2e0caee5c8cfb912a8c6cc384cf6634787f83164a43b275a63e7799bea959a17d76e39321380f5df865e2d1ad53998a68cb7",
+    "dynamic_deposit_recipient_address": "aud1qycx8xqhwr7ntychh3grc4knfcn7s6tcdzzpxw9gtqnmsqttpr9as0aej5w4frdslfxne5v22prwnrc428nv7tdfn57g8uquphl4lzprx5xpdu",
+    "dynamic_deposit_eph_secret_hex": "9595959595959595959595959595959595959595959595959595959595959595",
+    "dynamic_deposit_stealth_owner_hex": "288cee5f7b993d9b5b9608a12eb46ea40a06543fd3a51b373c717bf27889a9f7",
+    "dynamic_deposit_blinding_hex": "174924763f80f1e1f0a94646a78a512dbcd56e3765da6a6b4ef62713d75fd582",
+    "dynamic_deposit_memo_input_106_hex": "93c7066a931ab81e21612b08dfe188b228739987edf34ae116246d1519bff1bfa864ba8487820cb0c263e869cae00a99ef4542fac4fefb7f2e0caee5c8cfb912a8c6cc384cf6634787f83164a43b275a63e7799bea959a17d76e39321380f5df865e2d1ad53998a68cb7"
   }
 }

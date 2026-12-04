@@ -685,8 +685,8 @@ test('Versioned 72 B memo + 34 B AEAD AAD + paymentId roundtrip & 72 B AUD1DYN1 
 
 test('Package exports, IDLs, Transaction v1 compiler, and CompactWalletStore sealing/freezing (96 memos/page)', () => {
   assert.equal(AUDREN_CODAMA_IDL.program.publicKey, AUDREN_PROGRAM_ID);
-  assert.equal(AUDREN_CODAMA_IDL.program.instructions.length, 10);
-  assert.equal(AUDREN_ANCHOR_IDL.instructions.length, 10);
+  assert.equal(AUDREN_CODAMA_IDL.program.instructions.length, 11);
+  assert.equal(AUDREN_ANCHOR_IDL.instructions.length, 11);
   assert.equal(JUPITER_CPI_EXCLUDED_DEXES.length, 8);
   assert.equal(MEMO_NOTES_PER_PAGE, 96);
   assert.equal(MEMO_PAGE_LEN, 10_240);
@@ -11450,7 +11450,7 @@ test('Audren Gateway v1 SDK readiness: @audren-xyz/sdk/idl split, auth headers, 
   assert.equal('AUDREN_CODAMA_IDL' in rootBarrel, false, 'Root barrel must not export AUDREN_CODAMA_IDL');
   assert.equal('AUDREN_ANCHOR_IDL' in rootBarrel, false, 'Root barrel must not export AUDREN_ANCHOR_IDL');
   assert.equal(AUDREN_CODAMA_IDL.program.publicKey, AUDREN_PROGRAM_ID);
-  assert.equal(AUDREN_ANCHOR_IDL.instructions.length, 10);
+  assert.equal(AUDREN_ANCHOR_IDL.instructions.length, 11);
 
   // 2. Canonical Gateway URLs & timeout constant
   assert.equal(AUDREN_DEFAULT_GATEWAY_URL, 'https://gateway.audren.xyz');
@@ -12378,6 +12378,9 @@ test('AudrenSwapRouter abstracts Jupiter, DFlow, OKX (HMAC-SHA256), Titan, Bedro
   const bedrockSingleCallAdapter = createBedrockSwapAdapter({
     apiUrl: 'https://order-os.example.com',
     signingKey: '11'.repeat(32),
+    jwtKeyId: 'test-key-1',
+    jwtIssuer: 'test-issuer',
+    jwtAudience: 'test-aud',
     fetchImpl: async (_url, init) => {
       seenBedrockSwapBody = JSON.parse(String(init?.body ?? '{}'));
       return Response.json({
@@ -12438,13 +12441,16 @@ test('AudrenSwapRouter abstracts Jupiter, DFlow, OKX (HMAC-SHA256), Titan, Bedro
     const badAdapter = createBedrockSwapAdapter({
       apiUrl: 'https://order-os.example.com',
       signingKey: '11'.repeat(32),
+      jwtKeyId: 'test-key-1',
+      jwtIssuer: 'test-issuer',
+      jwtAudience: 'test-aud',
       fetchImpl: async () => {
         calls += 1;
         return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
       },
     });
     await assert.rejects(
-      () => badAdapter.swapInstructions({ quoteResponse: { inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '10000000', outAmount: '708000', otherAmountThreshold: '704460' }, escrowPubkey: escrowPda, inputMint: WSOL_MINT, outputMint: USDC_MINT }),
+      () => badAdapter.swapInstructions({ quoteResponse: { inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: '10000000', outAmount: '708000', otherAmountThreshold: '704460' }, escrowPubkey: escrowPda, inputMint: WSOL_MINT, outputMint: USDC_MINT, excludeDexes: ['BisonFi'] }),
       expectedErr,
     );
     assert.equal(calls, 1);
@@ -12463,6 +12469,9 @@ test('AudrenSwapRouter abstracts Jupiter, DFlow, OKX (HMAC-SHA256), Titan, Bedro
   const bedrockJwtAdapter = createBedrockSwapAdapter({
     apiUrl: 'https://order-os.example.com',
     signingKey: JSON.stringify({ kty: 'OKP', crv: 'Ed25519', d: testSeed.toString('base64url') }),
+    jwtKeyId: 'app-key-1',
+    jwtIssuer: 'audren-test-gateway',
+    jwtAudience: 'bedrock-router',
     fetchImpl: async (_url, init) => {
       seenBedrockAuth = new Headers(init?.headers).get('authorization');
       return Response.json({
@@ -12483,13 +12492,23 @@ test('AudrenSwapRouter abstracts Jupiter, DFlow, OKX (HMAC-SHA256), Titan, Bedro
   const jwtHdr = JSON.parse(Buffer.from(jwtParts[0], 'base64url').toString('utf8'));
   const jwtPay = JSON.parse(Buffer.from(jwtParts[1], 'base64url').toString('utf8'));
   assert.equal(jwtHdr.alg, 'EdDSA');
-  assert.equal(jwtHdr.kid, 'k256-app-order-os-1');
-  assert.equal(jwtPay.iss, 'k256-gateway');
-  assert.equal(jwtPay.aud, 'k256-order-os');
+  assert.equal(jwtHdr.kid, 'app-key-1');
+  assert.equal(jwtPay.iss, 'audren-test-gateway');
+  assert.equal(jwtPay.aud, 'bedrock-router');
   assert.equal(
     nodeCrypto.verify(null, Buffer.from(`${jwtParts[0]}.${jwtParts[1]}`), pubKeyObj, Buffer.from(jwtParts[2], 'base64url')),
     true,
     'Bedrock EdDSA JWT signature must cryptographically verify under RFC 8032',
+  );
+
+  // Missing explicit jwtKeyId/jwtIssuer/jwtAudience with signingKey MUST fail closed (no vendor defaults)
+  const unconfiguredJwtBedrock = createBedrockSwapAdapter({
+    apiUrl: 'https://order-os.example.com',
+    signingKey: '11'.repeat(32),
+  });
+  await assert.rejects(
+    () => unconfiguredJwtBedrock.quote({ inputMint: WSOL_MINT, outputMint: USDC_MINT, amount: '10000000', slippageBps: 50 }),
+    /requires explicit jwtKeyId, jwtIssuer, and jwtAudience/i,
   );
 
   // Secret-safe parsing: malformed JWK NEVER leaks secret substring; wrong kty/crv, bad PKCS#8 prefix, and all-zero rejected
@@ -12500,7 +12519,13 @@ test('AudrenSwapRouter abstracts Jupiter, DFlow, OKX (HMAC-SHA256), Titan, Bedro
     ['00'.repeat(32), /all-zero/i],
     [Buffer.concat([Buffer.from('302e020100300506032b656e04220420', 'hex'), testSeed]).toString('base64'), /unsupported byte length/i],
   ]) {
-    const badKeyAdapter = createBedrockSwapAdapter({ apiUrl: 'https://order-os.example.com', signingKey: badKey });
+    const badKeyAdapter = createBedrockSwapAdapter({
+      apiUrl: 'https://order-os.example.com',
+      signingKey: badKey,
+      jwtKeyId: 'test-key-1',
+      jwtIssuer: 'test-issuer',
+      jwtAudience: 'test-aud',
+    });
     await assert.rejects(
       () => badKeyAdapter.quote({ inputMint: WSOL_MINT, outputMint: USDC_MINT, amount: '10000000', slippageBps: 50 }),
       (err) => {
@@ -12557,6 +12582,9 @@ test('AudrenSwapRouter abstracts Jupiter, DFlow, OKX (HMAC-SHA256), Titan, Bedro
   const badPubBedrock = createBedrockSwapAdapter({
     apiUrl: 'https://order-os.example.com',
     signingKey: Buffer.from(mismatchedKeypair).toString('base64'),
+    jwtKeyId: 'test-key-1',
+    jwtIssuer: 'test-issuer',
+    jwtAudience: 'test-aud',
   });
   await assert.rejects(
     () => badPubBedrock.quote({ inputMint: WSOL_MINT, outputMint: USDC_MINT, amount: '10000000', slippageBps: 50 }),
@@ -13928,7 +13956,7 @@ test('AudrenGatewayClient privacy header isolation, proof validation, admin refi
 
 test('v1.6.0 Track 1 (Blast-Radius Protection) & Track 2 (PQ Self-Memos & nk-rooted HRW) end-to-end', async () => {
   // 1. Track 1 constants, error decoding, UpdatePool actions 4 & 5, Tag 9 TripSoundnessCanary, & VaultGuard math
-  assert.equal(INSTRUCTION_COUNT, 10);
+  assert.equal(INSTRUCTION_COUNT, 11);
   assert.equal(PAUSE_OPEN, 0);
   assert.equal(PAUSE_SOFT, 1);
   assert.equal(PAUSE_HARD_FREEZE, 2);

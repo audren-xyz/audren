@@ -122,8 +122,9 @@ test('Mode 3 conformance: pure-JS @noble/curves/bn254 verifies spec/test-vectors
   // Live on-chain verification against spec GlobalRootHistory raw bytes
   const rpcAccs = getBalanceProofRpcAccounts(bp.proof);
   assert.equal(rpcAccs.rootsPda, vectors.pdas.roots.address);
+  assert.equal(rpcAccs.checkpointPdas.length, 1);
   assert.equal(rpcAccs.nullifierPdas.length, 2);
-  assert.equal(rpcAccs.allAddresses.length, 3);
+  assert.equal(rpcAccs.allAddresses.length, 4);
 
   const rhBytes = hexToBytes(vectors.root_history.raw_hex);
   const live = await verifyThresholdBalanceProofOnChain(bp.proof, expected, {
@@ -152,8 +153,10 @@ test('Mode 3 conformance: pure-JS @noble/curves/bn254 verifies spec/test-vectors
     status: 200,
     json: async () => ({
       result: {
+        context: { slot: Number(vectors.root_history.latest_slot) },
         value: [
           { owner: vectors.program_id, data: [rhB64, 'base64'] },
+          null, // RootCheckpoint PDA not yet archived
           { owner: '11111111111111111111111111111111', data: ['', 'base64'] },
           null,
         ],
@@ -166,6 +169,8 @@ test('Mode 3 conformance: pure-JS @noble/curves/bn254 verifies spec/test-vectors
     maxRootAgeSlots: 0n,
   });
   assert.equal(dustLive.provenThreshold, BigInt(bp.min_threshold));
+  assert.equal(dustLive.verifiedAtSlot, BigInt(vectors.root_history.latest_slot));
+  assert.equal(dustLive.roots?.[0]?.source, 'live_root_history');
 
   // Real Solana spent NullifierPDA: owner === AUDREN_PROGRAM_ID and space = 0 (data: ["", "base64"])!
   const spentRpcFetch = async () => ({
@@ -173,8 +178,10 @@ test('Mode 3 conformance: pure-JS @noble/curves/bn254 verifies spec/test-vectors
     status: 200,
     json: async () => ({
       result: {
+        context: { slot: Number(vectors.root_history.latest_slot) },
         value: [
           { owner: vectors.program_id, data: [rhB64, 'base64'] },
+          null,
           { owner: vectors.program_id, data: ['', 'base64'] },
           null,
         ],
@@ -196,7 +203,7 @@ test('Mode 3 conformance: pure-JS @noble/curves/bn254 verifies spec/test-vectors
   await assert.rejects(
     () =>
       verifyThresholdBalanceProofOnChain(bp.proof, expected, {
-        fetchMultipleAccounts: async () => [rhBytes, new Uint8Array(0), null],
+        fetchMultipleAccounts: async () => [rhBytes, null, new Uint8Array(0), null],
         maxRootAgeSlots: 0n,
       }),
     /already spent/,
@@ -211,6 +218,7 @@ test('Mode 3 conformance: pure-JS @noble/curves/bn254 verifies spec/test-vectors
   }, {
     fetchMultipleAccountsWithOwner: async () => [
       { owner: vectors.program_id, data: rhBytes },
+      null,
       { owner: '11111111111111111111111111111111', data: new Uint8Array(0) },
       null,
     ],
@@ -223,6 +231,7 @@ test('Mode 3 conformance: pure-JS @noble/curves/bn254 verifies spec/test-vectors
       verifyHoldings(bp.header_b64url, expected, {
         fetchMultipleAccountsWithOwner: async () => [
           { owner: vectors.program_id, data: rhBytes },
+          null,
           { owner: vectors.program_id, data: new Uint8Array(0) },
           null,
         ],

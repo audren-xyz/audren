@@ -228,6 +228,30 @@ private struct BalanceProofVector: Decodable {
     let proof: BalanceProofObjVector
 }
 
+private struct RootCheckpointVector: Decodable {
+    let tag_archive_root: UInt8
+    let cu_limit_archive_root: UInt32
+    let deposit_flag_separate_rent_payer: UInt8
+    let deposit_flag_dynamic_memo: UInt8
+    let account_len: Int
+    let magic: String
+    let pda: PdaEntry
+    let raw_hex: String
+    let pool_id: UInt32
+    let ring_kind: UInt8
+    let super_root_hex: String
+    let root_slot: UInt64
+    let archived_slot: UInt64
+    let archive_root_ix_hex: String
+    let open_page_ix_hex: String
+    let deposit_sep_dyn_ix_hex: String
+    let dynamic_deposit_recipient_address: String
+    let dynamic_deposit_eph_secret_hex: String
+    let dynamic_deposit_stealth_owner_hex: String
+    let dynamic_deposit_blinding_hex: String
+    let dynamic_deposit_memo_input_106_hex: String
+}
+
 private struct ConformanceVectors: Decodable {
     let protocol_version: UInt8
     let program_id: String
@@ -248,6 +272,7 @@ private struct ConformanceVectors: Decodable {
     let pool_state: PoolStateVector
     let blast_radius: BlastRadiusVector
     let root_history: RootHistoryVector
+    let root_checkpoint: RootCheckpointVector
 }
 
 private func hexToData(_ hex: String) -> Data {
@@ -1279,5 +1304,88 @@ final class ConformanceTests: XCTestCase {
                 )
             )
         )
+
+        // v1.7.0 RootCheckpoint PDA, decoder, ArchiveRoot, separate rent_payer + dynamic_memo Deposit,
+        // prepareDynamicDepositForRecipientFfi redaction, and checkpoint-only Mode 3 verification!
+        let cpv = v.root_checkpoint
+        XCTAssertEqual(recommendedCuLimitArchiveRootFfi(), cpv.cu_limit_archive_root)
+        let cpSuperRoot = hexToData(cpv.super_root_hex)
+        let cpPda = try deriveRootCheckpointPda(programId: pid, poolId: cpv.pool_id, superRoot: cpSuperRoot)
+        XCTAssertEqual(cpPda.address, cpv.pda.address)
+        XCTAssertEqual(cpPda.bump, cpv.pda.bump)
+        let cpRaw = hexToData(cpv.raw_hex)
+        let cpDec = try decodeRootCheckpoint(data: cpRaw)
+        XCTAssertEqual(cpDec.poolId, cpv.pool_id)
+        XCTAssertEqual(cpDec.rootSlot, cpv.root_slot)
+        XCTAssertEqual(cpDec.archivedSlot, cpv.archived_slot)
+        let archIx = try buildArchiveRootIx(
+            programId: pid,
+            payer: v.defi_session_0.pubkey_b58,
+            poolId: cpv.pool_id,
+            ringKind: cpv.ring_kind,
+            ringIdx: 0,
+            expectedSuperRoot: cpSuperRoot
+        )
+        XCTAssertEqual(dataToHex(archIx.data), cpv.archive_root_ix_hex)
+        XCTAssertFalse(archIx.accounts[1].isWritable)
+        let dynDep = try prepareDynamicDepositForRecipientFfi(
+            recipientAddress: cpv.dynamic_deposit_recipient_address,
+            ephSecret32: hexToData(cpv.dynamic_deposit_eph_secret_hex)
+        )
+        XCTAssertEqual(dataToHex(dynDep.stealthOwner), cpv.dynamic_deposit_stealth_owner_hex)
+        XCTAssertEqual(dataToHex(dynDep.blinding), cpv.dynamic_deposit_blinding_hex)
+        XCTAssertEqual(dataToHex(dynDep.dynamicMemoInput106), cpv.dynamic_deposit_memo_input_106_hex)
+        XCTAssertTrue(String(describing: dynDep).contains("<REDACTED>"))
+        let vaPda = try deriveVaultAuthPda(programId: pid, poolId: 0)
+        let depSepDyn = try buildDepositIx(params: FfiDepositParams(
+            programId: pid,
+            depositor: v.defi_session_0.pubkey_b58,
+            poolId: 0,
+            mint: v.asset_ids.usdc_mint_b58,
+            sourceAccount: v.defi_session_3.pubkey_b58,
+            vaultAta: vaPda.address,
+            tokenProg: "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+            laneId: 2,
+            subPageSeq: 1,
+            rootPageSeq: 0,
+            memoPageSeq: 3,
+            nextSubSeq: nil,
+            nextMemoSeq: nil,
+            nativeSol: false,
+            feeFromAmount: false,
+            amount: 1_000_000,
+            stealthOwner: dynDep.stealthOwner,
+            blinding: dynDep.blinding,
+            memo106: dynDep.dynamicMemoInput106,
+            transferHookAccounts: [],
+            rentPayer: v.defi_session_3.pubkey_b58,
+            dynamicMemo: true
+        ))
+        XCTAssertEqual(dataToHex(depSepDyn.data), cpv.deposit_sep_dyn_ix_hex)
+        XCTAssertFalse(depSepDyn.accounts[0].isWritable)
+        XCTAssertTrue(depSepDyn.accounts[0].isSigner)
+        let bpJsonData = try JSONEncoder().encode(v.balance_proof.proof)
+        let bpJsonStr = String(data: bpJsonData, encoding: .utf8)!
+        let bpRpcAccs = try balanceProofRpcAccountsFfi(proofJson: bpJsonStr)
+        XCTAssertEqual(bpRpcAccs.checkpointPdas, [cpPda.address])
+        let cpVerified = try verifyThresholdBalanceProofOnChainWithCheckpointsFfi(
+            proofJson: bpJsonStr,
+            expected: FfiBalanceProofExpectation(
+                programId: pid,
+                mint: wsolMintB58,
+                minThreshold: v.balance_proof.min_threshold,
+                verifierDomain: v.balance_proof.verifier_domain,
+                challenge: hexToData(v.balance_proof.challenge_hex),
+                nowUnix: 1_900_000_000,
+                requireExpiry: true
+            ),
+            rootHistoryAccountData: nil,
+            checkpointAccounts: [cpRaw],
+            nullifierAccountExists: [false, false],
+            verifiedAtSlot: cpv.archived_slot,
+            maxRootAgeSlots: 100
+        )
+        XCTAssertEqual(cpVerified.roots[0].source, .checkpoint)
+        XCTAssertEqual(cpVerified.roots[0].archivedSlot, cpv.archived_slot)
     }
 }

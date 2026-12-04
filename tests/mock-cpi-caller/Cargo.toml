@@ -1,0 +1,39 @@
+[package]
+name = "audren-mock-cpi-caller"
+version = "1.7.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Minimal Pinocchio sBPFv3 external CPI caller program verifying audren-cpi 0-lamport PDA Deposit, Transact, and ArchiveRoot composability."
+
+[lib]
+name = "audren_mock_cpi_caller"
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+audren-cpi = { path = "../../crates/audren-cpi", features = ["pinocchio"] }
+pinocchio = { version = "=0.12.0", default-features = false, features = ["copy", "cpi"] }
+
+[target.'cfg(not(any(target_os = "solana", target_arch = "bpf")))'.dependencies]
+solana-address = { version = "2", features = ["curve25519"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))', 'cfg(target_arch, values("bpf"))'] }
+
+[workspace]
+resolver = "2"
+members = ["."]
+
+[workspace.metadata.cli]
+solana = "4.3.0"
+
+[profile.release]
+overflow-checks = true
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.dev]
+overflow-checks = true

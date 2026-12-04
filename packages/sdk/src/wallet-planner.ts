@@ -28,6 +28,12 @@ export interface SelectInputNotesOptions {
   preferredNote?: OwnedNote | null;
   /** Optional `GlobalRootHistory.stableLaneCounts` to prefer epoch-settled notes over fresh slot-ring notes. */
   stableLaneCounts?: readonly bigint[] | null;
+  /**
+   * Optional list of in-flight / reserved 32-byte nullifiers (64-char hex or `Uint8Array`)
+   * to exclude from selection so concurrent transactions never pick the same note twice.
+   * Fails closed with `RangeError` if any entry is malformed.
+   */
+  excludeNullifiers?: ReadonlyArray<string | Uint8Array> | null;
 }
 
 export type MultiNoteSpendPlan =
@@ -68,17 +74,60 @@ function sameMintBytes(a: Uint8Array, b: Uint8Array): boolean {
   return true;
 }
 
+function bytesToLowerHex32(b: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < b.byteLength; i++) {
+    out += b[i]!.toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
+function normalizeExcludeNullifiers(
+  exclude: ReadonlyArray<string | Uint8Array> | null | undefined,
+): Set<string> | null {
+  if (!exclude || exclude.length === 0) return null;
+  const set = new Set<string>();
+  for (let i = 0; i < exclude.length; i++) {
+    const raw = exclude[i];
+    if (raw instanceof Uint8Array) {
+      if (raw.byteLength !== 32) {
+        throw new RangeError(
+          `excludeNullifiers[${i}] must be a 32-byte Uint8Array, got ${raw.byteLength} bytes`,
+        );
+      }
+      set.add(bytesToLowerHex32(raw));
+    } else if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      const body = trimmed.startsWith('0x') || trimmed.startsWith('0X') ? trimmed.slice(2) : trimmed;
+      if (!/^[0-9a-fA-F]{64}$/.test(body)) {
+        throw new RangeError(
+          `excludeNullifiers[${i}] must be a 64-character hex nullifier`,
+        );
+      }
+      set.add(body.toLowerCase());
+    } else {
+      throw new RangeError(`excludeNullifiers[${i}] must be a 32-byte Uint8Array or 64-char hex string`);
+    }
+  }
+  return set;
+}
+
 /**
- * Filter unspent notes, deduplicate by `(poolId, laneId, leafIndex)`, reject negative amounts,
- * and verify single-mint homogeneity so callers can never double-spend a duplicate note or mix
- * mints inside a JoinSplit plan.
+ * Filter unspent positive-amount notes, deduplicate by `(poolId, laneId, leafIndex)`, drop
+ * caller-excluded in-flight nullifiers, and verify single-mint homogeneity so callers can never
+ * double-spend a duplicate note, waste slots on 0-amount notes, or mix mints inside a JoinSplit plan.
  */
-function normalizeSameMintNotes(notes: readonly OwnedNote[]): OwnedNote[] {
+function normalizeSameMintNotes(
+  notes: readonly OwnedNote[],
+  excludeNullifiers?: ReadonlyArray<string | Uint8Array> | null,
+): OwnedNote[] {
+  const excluded = normalizeExcludeNullifiers(excludeNullifiers);
   const seen = new Set<string>();
   const out: OwnedNote[] = [];
   let expectedMint: Uint8Array | null = null;
   for (const n of notes) {
-    if (n.spent || n.amount < 0n) continue;
+    if (n.spent || n.amount <= 0n) continue;
+    if (excluded !== null && excluded.has(bytesToLowerHex32(n.nullifier))) continue;
     const key = `${n.poolId}:${n.laneId}:${n.leafIndex}`;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -172,7 +221,7 @@ export function selectInputNotes(
   if (requiredAmount < 0n) {
     throw new RangeError('requiredAmount must be non-negative');
   }
-  const normalized = normalizeSameMintNotes(sameMintNotes);
+  const normalized = normalizeSameMintNotes(sameMintNotes, options.excludeNullifiers);
   if (normalized.length === 0) return null;
   const strategy: NoteSelectionStrategy = options.strategy ?? 'privacy_consolidate';
 
@@ -288,10 +337,13 @@ export function selectInputNotes(
 export function planConsolidationPairs(
   sameMintNotes: readonly OwnedNote[],
   maxPairs = 4,
-  options?: { stableLaneCounts?: readonly bigint[] | null },
+  options?: {
+    stableLaneCounts?: readonly bigint[] | null;
+    excludeNullifiers?: ReadonlyArray<string | Uint8Array> | null;
+  },
 ): Array<[OwnedNote, OwnedNote]> {
   const cap = clampBatchPairs(maxPairs);
-  const sorted = normalizeSameMintNotes(sameMintNotes).sort((a, b) => {
+  const sorted = normalizeSameMintNotes(sameMintNotes, options?.excludeNullifiers).sort((a, b) => {
     const sa = isEpochSettled(a, options?.stableLaneCounts) ? 0 : 1;
     const sb = isEpochSettled(b, options?.stableLaneCounts) ? 0 : 1;
     if (sa !== sb) return sa - sb;
@@ -331,7 +383,7 @@ export function planMultiNoteSpend(
   if (feePerMerge < 0n) {
     throw new RangeError('consolidationFeePerTx must be non-negative');
   }
-  const normalized = normalizeSameMintNotes(sameMintNotes);
+  const normalized = normalizeSameMintNotes(sameMintNotes, options.excludeNullifiers);
   const totalAvailable = normalized.reduce((sum, n) => sum + n.amount, 0n);
   if (normalized.length === 0 || requiredAmount > totalAvailable) {
     return {

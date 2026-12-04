@@ -33,10 +33,15 @@ import {
 } from './constants.js';
 import { deriveSelfMemoKey } from './crypto.js';
 import { type AudrenKeys } from './keys.js';
-import { decodeGlobalRootHistory, type DecodedGlobalRootHistory } from './layout.js';
+import {
+  decodeGlobalRootHistory,
+  decodeRootCheckpoint,
+  type DecodedGlobalRootHistory,
+} from './layout.js';
 import {
   base58Encode,
   deriveNullifierPdaSync,
+  deriveRootCheckpointPdaSync,
   deriveRootsPdaSync,
   toPubkeyBytes,
 } from './pda.js';
@@ -572,6 +577,16 @@ export interface BalanceProofVerifyExpectation {
   maxSubProofs?: number;
 }
 
+export type RootVerificationSource = 'live_root_history' | 'root_checkpoint';
+
+export interface VerifiedRootProvenance {
+  superRootHex: string;
+  rootSlot: bigint;
+  source: RootVerificationSource;
+  checkpointPda?: string;
+  archivedSlot?: bigint;
+}
+
 export interface VerifiedBalanceProofSummary {
   programId: string;
   poolId: number;
@@ -582,12 +597,18 @@ export interface VerifiedBalanceProofSummary {
   uniqueNullifiers: Uint8Array[];
   superRoots: Array<{ rootRingKind: number; rootRingIdx: number; superRoot: Uint8Array }>;
   expiresAtUnix: bigint;
+  /** RPC `context.slot` (or caller-supplied slot) at which live verification ran (present on on-chain checks). */
+  verifiedAtSlot?: bigint;
+  /** Per-sub-proof root provenance (`live_root_history` or permanent `root_checkpoint`). */
+  roots?: VerifiedRootProvenance[];
 }
 
 export interface BalanceProofRpcAccounts {
   rootsPda: string;
+  /** Deduplicated permanent `RootCheckpoint` (`AUD1CP01`) PDAs for every unique `superRoot` in the proof. */
+  checkpointPdas: Array<{ superRoot: Uint8Array; superRootHex: string; address: string }>;
   nullifierPdas: Array<{ nullifier: Uint8Array; address: string }>;
-  /** Ordered `[rootsPda, ...nullifierPdas.map(n => n.address)]` for 1-batch `getMultipleAccounts`. */
+  /** Ordered `[rootsPda, ...checkpointPdas.map(c => c.address), ...nullifierPdas.map(n => n.address)]` for 1-batch `getMultipleAccounts`. */
   allAddresses: string[];
 }
 
@@ -1916,6 +1937,8 @@ export function getBalanceProofRpcAccounts(
   const rootsPda = deriveRootsPdaSync(proof.poolId, programIdB58).address;
 
   const seen = new Set<string>();
+  const seenRoots = new Set<string>();
+  const checkpointPdas: Array<{ superRoot: Uint8Array; superRootHex: string; address: string }> = [];
   const nullifierPdas: Array<{ nullifier: Uint8Array; address: string }> = [];
   for (let i = 0; i < proof.proofs.length; i++) {
     const sub = proof.proofs[i]!;
@@ -1924,6 +1947,13 @@ export function getBalanceProofRpcAccounts(
         'INVALID_FORMAT',
         `proofs[${i}].nullifiersHex must have 2 entries`,
       );
+    }
+    const superRootBytes = parseHexExact(sub.superRootHex, 32, `proofs[${i}].superRootHex`);
+    const superRootHex = toHex(superRootBytes);
+    if (!seenRoots.has(superRootHex)) {
+      seenRoots.add(superRootHex);
+      const address = deriveRootCheckpointPdaSync(proof.poolId, superRootBytes, programIdB58).address;
+      checkpointPdas.push({ superRoot: superRootBytes, superRootHex, address });
     }
     for (let slot = 0; slot < 2; slot++) {
       const nf = parseHexExact(sub.nullifiersHex[slot]!, 32, `proofs[${i}].nullifiersHex[${slot}]`);
@@ -1950,8 +1980,13 @@ export function getBalanceProofRpcAccounts(
   }
   return {
     rootsPda,
+    checkpointPdas,
     nullifierPdas,
-    allAddresses: [rootsPda, ...nullifierPdas.map((n) => n.address)],
+    allAddresses: [
+      rootsPda,
+      ...checkpointPdas.map((c) => c.address),
+      ...nullifierPdas.map((n) => n.address),
+    ],
   };
 }
 
@@ -1961,10 +1996,18 @@ export interface OwnedRpcAccountEntry {
 }
 
 export interface VerifyBalanceProofOnChainOptions {
-  /** Ordinary Solana JSON-RPC URL (`getMultipleAccounts` called in 1 batch with strict owner filtering). */
+  /** Ordinary Solana JSON-RPC URL (`getMultipleAccounts` called in 1 batch with strict owner filtering & `context.slot` extraction). */
   rpcUrl?: string;
   /**
-   * Recommended custom `getMultipleAccounts` fetcher returning `{ owner, data } | null` per address.
+   * Recommended custom `getMultipleAccounts` fetcher returning `{ contextSlot, accounts }` with
+   * strict `owner` metadata so `maxRootAgeSlots` uses live Solana chain head (`context.slot`).
+   */
+  fetchMultipleAccountsWithContext?: (
+    addresses: readonly string[],
+    commitment: 'confirmed' | 'finalized',
+  ) => Promise<{ contextSlot: bigint | number; accounts: Array<OwnedRpcAccountEntry | null> }>;
+  /**
+   * Custom `getMultipleAccounts` fetcher returning `{ owner, data } | null` per address.
    * Centralizes strict `acc.owner === summary.programId` filtering inside the SDK (preventing
    * 0-byte spent `NullifierPDA` drops and 1-lamport SystemProgram dust griefing).
    */
@@ -1973,9 +2016,9 @@ export interface VerifyBalanceProofOnChainOptions {
     commitment: 'confirmed' | 'finalized',
   ) => Promise<Array<OwnedRpcAccountEntry | null>>;
   /**
-   * Low-level pre-filtered `getMultipleAccounts` fetcher. Prefer `rpcUrl` or
-   * `fetchMultipleAccountsWithOwner` instead; DO NOT pass `createSolanaRpcBatchFetcher` here
-   * (it drops `owner` and maps 0-byte `NullifierPDA`s to `null`).
+   * Low-level pre-filtered `getMultipleAccounts` fetcher. Prefer `rpcUrl`,
+   * `fetchMultipleAccountsWithContext`, or `fetchMultipleAccountsWithOwner` instead; DO NOT pass
+   * `createSolanaRpcBatchFetcher` here (it drops `owner` and maps 0-byte `NullifierPDA`s to `null`).
    *
    * Callers using this hook MUST filter by `acc.owner === expectedProgramId` and return
    * `new Uint8Array(0)` (non-null) for 0-byte program-owned spent `NullifierPDA`s.
@@ -1985,16 +2028,20 @@ export interface VerifyBalanceProofOnChainOptions {
     commitment: 'confirmed' | 'finalized',
   ) => Promise<Array<Uint8Array | null>>;
   /** Optional pre-fetched `GlobalRootHistory` account bytes (skips RPC when paired with `nullifierAccountExists`). */
-  rootHistoryAccountData?: Uint8Array;
+  rootHistoryAccountData?: Uint8Array | null;
+  /** Optional pre-fetched `RootCheckpoint` (`AUD1CP01`) account bytes aligned 1:1 with `getBalanceProofRpcAccounts(proof).checkpointPdas`. */
+  checkpointAccountData?: readonly (Uint8Array | null)[];
   /** Optional pre-fetched `NullifierPDA` existence flags matching `getBalanceProofRpcAccounts(proof).nullifierPdas`. */
   nullifierAccountExists?: readonly boolean[];
-  /** Commitment level when fetching via RPC (default `'confirmed'`). */
+  /** Optional chain head slot used when evaluating `maxRootAgeSlots` with pre-fetched account data. */
+  verifiedAtSlot?: bigint | number;
+  /** Commitment level when fetching via RPC (default `'finalized'` to reject transient fork roots). */
   commitment?: 'confirmed' | 'finalized';
   /**
-   * Optional maximum pool-activity slot age (`GlobalRootHistory.latestSlot - entry.slot <= maxRootAgeSlots`).
-   * Note: `GlobalRootHistory.latestSlot` tracks the last pool deposit/spend slot, not live Solana chain
-   * head — on an idle pool it remains unchanged until the next pool state update (combine with
-   * `requireExpiry: true` + `expiresAtUnix` for wall-clock freshness).
+   * Optional maximum root slot age (`(verifiedAtSlot ?? GlobalRootHistory.latestSlot) - rootSlot <= maxRootAgeSlots`).
+   * When fetched via `rpcUrl` or `fetchMultipleAccountsWithContext`, `verifiedAtSlot` is the live
+   * Solana RPC `context.slot` so stale roots are bounded against wall-clock chain progress even on
+   * idle pools (combine with `requireExpiry: true` + `expiresAtUnix` for wall-clock expiry).
    */
   maxRootAgeSlots?: bigint | number;
   /** Optional custom `fetch` implementation for RPC requests. */
@@ -2049,35 +2096,98 @@ function extractProgramOwnedAccountData(
   });
 }
 
+function findLiveRootEntry(
+  rh: DecodedGlobalRootHistory,
+  ringKind: number,
+  ringIdx: number,
+  superRoot: Uint8Array,
+): { superRoot: Uint8Array; slot: bigint } | null {
+  // Fast O(1) hint lookup first
+  if (ringKind === ROOT_RING_SLOT && ringIdx < rh.slotCount) {
+    const e = rh.slotRing[ringIdx];
+    if (e && !isAllZero32(e.superRoot) && bytesEqual(e.superRoot, superRoot)) return e;
+  } else if (ringKind === ROOT_RING_EPOCH && ringIdx < rh.epochCount) {
+    const e = rh.epochRing[ringIdx];
+    if (e && !isAllZero32(e.superRoot) && bytesEqual(e.superRoot, superRoot)) return e;
+  }
+  // Fallback scan across populated slot_ring and epoch_ring (handles ring promotion/rotation in flight)
+  for (let i = 0; i < rh.slotCount && i < rh.slotRing.length; i++) {
+    const e = rh.slotRing[i]!;
+    if (!isAllZero32(e.superRoot) && bytesEqual(e.superRoot, superRoot)) return e;
+  }
+  for (let i = 0; i < rh.epochCount && i < rh.epochRing.length; i++) {
+    const e = rh.epochRing[i]!;
+    if (!isAllZero32(e.superRoot) && bytesEqual(e.superRoot, superRoot)) return e;
+  }
+  return null;
+}
+
 function verifySummaryAgainstRootHistoryAndNullifiers(
   summary: VerifiedBalanceProofSummary,
-  rh: DecodedGlobalRootHistory,
+  rh: DecodedGlobalRootHistory | null,
+  checkpointsByRootHex: ReadonlyMap<string, { address: string; data: Uint8Array | null }>,
   nfExists: readonly boolean[],
   maxAge: bigint | null,
+  verifiedAtSlot: bigint | null,
 ): VerifiedBalanceProofSummary {
   if (nfExists.length !== summary.uniqueNullifiers.length) {
     throw new AudrenBalanceProofError('INVALID_FORMAT', 'nullifierAccountExists length mismatch');
   }
-  if (rh.poolId !== summary.poolId) {
+  if (rh !== null && rh.poolId !== summary.poolId) {
     throw new AudrenBalanceProofError('ROOT_MISMATCH', 'GlobalRootHistory poolId mismatch');
   }
 
+  const rootsProvenance: VerifiedRootProvenance[] = [];
   for (const sr of summary.superRoots) {
-    let entry: { superRoot: Uint8Array; slot: bigint } | undefined;
-    if (sr.rootRingKind === ROOT_RING_SLOT && sr.rootRingIdx < rh.slotCount) {
-      entry = rh.slotRing[sr.rootRingIdx];
-    } else if (sr.rootRingKind === ROOT_RING_EPOCH && sr.rootRingIdx < rh.epochCount) {
-      entry = rh.epochRing[sr.rootRingIdx];
+    const srHex = toHex(sr.superRoot);
+    let provenance: VerifiedRootProvenance | null = null;
+    const liveEntry = rh !== null ? findLiveRootEntry(rh, sr.rootRingKind, sr.rootRingIdx, sr.superRoot) : null;
+    if (liveEntry !== null) {
+      provenance = {
+        superRootHex: srHex,
+        rootSlot: liveEntry.slot,
+        source: 'live_root_history',
+      };
+    } else {
+      const cpEntry = checkpointsByRootHex.get(srHex);
+      if (cpEntry && cpEntry.data !== null) {
+        let cp;
+        try {
+          cp = decodeRootCheckpoint(cpEntry.data);
+        } catch (err) {
+          throw new AudrenBalanceProofError(
+            'ROOT_MISMATCH',
+            `malformed RootCheckpoint account ${cpEntry.address}: ${err instanceof Error ? err.message : String(err)}`,
+            { cause: err },
+          );
+        }
+        if (cp.poolId !== summary.poolId || !bytesEqual(cp.superRoot, sr.superRoot)) {
+          throw new AudrenBalanceProofError(
+            'ROOT_MISMATCH',
+            `RootCheckpoint ${cpEntry.address} poolId or superRoot mismatch`,
+          );
+        }
+        provenance = {
+          superRootHex: srHex,
+          rootSlot: cp.rootSlot,
+          source: 'root_checkpoint',
+          checkpointPda: cpEntry.address,
+          archivedSlot: cp.archivedSlot,
+        };
+      }
     }
-    if (!entry || isAllZero32(entry.superRoot) || !bytesEqual(entry.superRoot, sr.superRoot)) {
+
+    if (!provenance) {
       const ringName = sr.rootRingKind === ROOT_RING_EPOCH ? 'epoch_ring' : 'slot_ring';
       throw new AudrenBalanceProofError(
         'ROOT_MISMATCH',
-        `superRoot not found at ${ringName}[${sr.rootRingIdx}] in on-chain GlobalRootHistory — check that you selected the same Solana cluster (Mainnet vs Devnet) where the proof was created, or regenerate from a settled note`,
+        `superRoot not found in live GlobalRootHistory (${ringName}[${sr.rootRingIdx}]) or permanent RootCheckpoint — check cluster selection, archive the root with ArchiveRoot (Tag 10), or regenerate from a settled note`,
       );
     }
+
     if (maxAge !== null) {
-      const age = rh.latestSlot > entry.slot ? rh.latestSlot - entry.slot : 0n;
+      const refSlot = verifiedAtSlot ?? rh?.latestSlot ?? provenance.rootSlot;
+      const age = refSlot > provenance.rootSlot ? refSlot - provenance.rootSlot : 0n;
       if (age > maxAge) {
         throw new AudrenBalanceProofError(
           'ROOT_MISMATCH',
@@ -2085,6 +2195,7 @@ function verifySummaryAgainstRootHistoryAndNullifiers(
         );
       }
     }
+    rootsProvenance.push(provenance);
   }
 
   if (nfExists.some(Boolean)) {
@@ -2094,7 +2205,11 @@ function verifySummaryAgainstRootHistoryAndNullifiers(
     );
   }
 
-  return summary;
+  return {
+    ...summary,
+    ...(verifiedAtSlot !== null ? { verifiedAtSlot } : {}),
+    roots: rootsProvenance,
+  };
 }
 
 async function defaultFetchMultipleAccountsChunk(
@@ -2104,11 +2219,14 @@ async function defaultFetchMultipleAccountsChunk(
   commitment: 'confirmed' | 'finalized',
   fn: typeof fetch,
   signal: AbortSignal,
-): Promise<Array<Uint8Array | null>> {
+): Promise<{ contextSlot: bigint | null; accounts: Array<Uint8Array | null> }> {
   let resp: Response;
   let json: {
     error?: { message?: string };
-    result?: { value?: Array<{ owner?: string; data?: [string, string] } | null> };
+    result?: {
+      context?: { slot?: number | string };
+      value?: Array<{ owner?: string; data?: [string, string] } | null>;
+    };
   };
   try {
     resp = await fn(rpcUrl, {
@@ -2139,7 +2257,10 @@ async function defaultFetchMultipleAccountsChunk(
     }
     json = (await resp.json()) as {
       error?: { message?: string };
-      result?: { value?: Array<{ owner?: string; data?: [string, string] } | null> };
+      result?: {
+        context?: { slot?: number | string };
+        value?: Array<{ owner?: string; data?: [string, string] } | null>;
+      };
     };
   } catch (err) {
     if (err instanceof AudrenBalanceProofError) throw err;
@@ -2168,7 +2289,14 @@ async function defaultFetchMultipleAccountsChunk(
       'Solana RPC getMultipleAccounts returned unexpected account count',
     );
   }
-  return values.map((acc) => {
+  let contextSlot: bigint | null = null;
+  const rawSlot = json.result?.context?.slot;
+  if (typeof rawSlot === 'number' && Number.isSafeInteger(rawSlot) && rawSlot >= 0) {
+    contextSlot = BigInt(rawSlot);
+  } else if (typeof rawSlot === 'string' && /^\d+$/.test(rawSlot)) {
+    contextSlot = BigInt(rawSlot);
+  }
+  const accounts = values.map((acc) => {
     if (acc === null || acc === undefined) return null;
     if (
       typeof acc !== 'object' ||
@@ -2188,7 +2316,7 @@ async function defaultFetchMultipleAccountsChunk(
     //   so returning `new Uint8Array(0)` (non-null) marks them spent.
     // - 1-lamport SystemProgram dust on an unspent NullifierPDA has `owner === SystemProgram`
     //   and returns `null` (defeats dust griefing).
-    // - Spoofed GlobalRootHistory accounts owned by another program return `null`.
+    // - Spoofed GlobalRootHistory / RootCheckpoint accounts owned by another program return `null`.
     if (acc.owner !== expectedOwnerB58) {
       return null;
     }
@@ -2202,6 +2330,7 @@ async function defaultFetchMultipleAccountsChunk(
       );
     }
   });
+  return { contextSlot, accounts };
 }
 
 async function defaultFetchMultipleAccounts(
@@ -2212,7 +2341,7 @@ async function defaultFetchMultipleAccounts(
   fetchImpl?: typeof fetch,
   timeoutMs: number = DEFAULT_RPC_TIMEOUT_MS,
   callerSignal?: AbortSignal,
-): Promise<Array<Uint8Array | null>> {
+): Promise<{ contextSlot: bigint | null; accounts: Array<Uint8Array | null> }> {
   const fn = fetchImpl ?? globalThis.fetch;
   if (typeof fn !== 'function') {
     throw new AudrenBalanceProofError('RPC_ERROR', 'fetch is not available in this runtime');
@@ -2223,7 +2352,7 @@ async function defaultFetchMultipleAccounts(
       `timeoutMs must be a non-negative finite number, got ${String(timeoutMs)}`,
     );
   }
-  if (addresses.length === 0) return [];
+  if (addresses.length === 0) return { contextSlot: null, accounts: [] };
   const effectiveTimeoutMs = Math.min(MAX_SET_TIMEOUT_MS, Math.trunc(timeoutMs));
   const controller = new AbortController();
   const timer =
@@ -2254,6 +2383,7 @@ async function defaultFetchMultipleAccounts(
       );
     }
     const results: Array<Uint8Array | null> = [];
+    let maxSlot: bigint | null = null;
     for (let offset = 0; offset < addresses.length; offset += MAX_RPC_MULTIPLE_ACCOUNTS) {
       const slice = addresses.slice(offset, offset + MAX_RPC_MULTIPLE_ACCOUNTS);
       const chunk = await defaultFetchMultipleAccountsChunk(
@@ -2264,9 +2394,12 @@ async function defaultFetchMultipleAccounts(
         fn,
         controller.signal,
       );
-      results.push(...chunk);
+      if (chunk.contextSlot !== null && (maxSlot === null || chunk.contextSlot > maxSlot)) {
+        maxSlot = chunk.contextSlot;
+      }
+      results.push(...chunk.accounts);
     }
-    return results;
+    return { contextSlot: maxSlot, accounts: results };
   } finally {
     if (timer !== null) clearTimeout(timer);
     callerSignal?.removeEventListener('abort', onCallerAbort);
@@ -2277,10 +2410,12 @@ async function defaultFetchMultipleAccounts(
  * Full live solvency verification of a Mode 3 `ThresholdBalanceProof` against Solana:
  *
  * 1. Runs full offline `verifyThresholdBalanceProofCrypto` first (fail-fast before any RPC).
- * 2. Fetches `[GlobalRootHistory, ...unique NullifierPDAs]` in ONE `getMultipleAccounts` batch
- *    (or validates caller-supplied pre-fetched account data).
- * 3. Verifies every sub-proof's `superRoot` exists at its ring index in on-chain `GlobalRootHistory`
- *    (enforcing optional `maxRootAgeSlots`) AND every `NullifierPDA` is `null` (currently unspent).
+ * 2. Fetches `[GlobalRootHistory, ...unique RootCheckpoints, ...unique NullifierPDAs]` in ONE
+ *    `getMultipleAccounts` batch (default `'finalized'` commitment, extracting RPC `context.slot`).
+ * 3. Verifies every sub-proof's `superRoot` exists in live `GlobalRootHistory` OR a permanent
+ *    `RootCheckpoint` (`AUD1CP01`) PDA created by `ArchiveRoot` (`Tag 10`), enforces optional
+ *    `maxRootAgeSlots` against `verifiedAtSlot ?? rh.latestSlot`, AND verifies every `NullifierPDA`
+ *    is `null` (currently unspent).
  */
 export async function verifyThresholdBalanceProofOnChain(
   proofOrEncoded: ThresholdBalanceProof | string,
@@ -2289,18 +2424,59 @@ export async function verifyThresholdBalanceProofOnChain(
 ): Promise<VerifiedBalanceProofSummary> {
   const proof = resolveBalanceProofInput(proofOrEncoded);
   const summary = verifyThresholdBalanceProofCrypto(proof, expected);
+  const rpcAccs = getBalanceProofRpcAccounts(proof);
 
-  let rootHistoryBytes: Uint8Array;
+  let rootHistoryBytes: Uint8Array | null = null;
   let nfExists: readonly boolean[];
+  let verifiedAtSlot: bigint | null =
+    options.verifiedAtSlot !== undefined ? parseU64(options.verifiedAtSlot, 'verifiedAtSlot') : null;
+  const checkpointsByRootHex = new Map<string, { address: string; data: Uint8Array | null }>();
 
-  if (options.rootHistoryAccountData && options.nullifierAccountExists) {
-    rootHistoryBytes = options.rootHistoryAccountData;
+  if (options.nullifierAccountExists !== undefined && (options.rootHistoryAccountData !== undefined || options.checkpointAccountData !== undefined)) {
+    rootHistoryBytes = options.rootHistoryAccountData ?? null;
     nfExists = options.nullifierAccountExists;
+    if (options.checkpointAccountData !== undefined) {
+      if (options.checkpointAccountData.length !== rpcAccs.checkpointPdas.length) {
+        throw new AudrenBalanceProofError(
+          'INVALID_FORMAT',
+          'checkpointAccountData length mismatch',
+        );
+      }
+      for (let i = 0; i < rpcAccs.checkpointPdas.length; i++) {
+        const cp = rpcAccs.checkpointPdas[i]!;
+        checkpointsByRootHex.set(cp.superRootHex, {
+          address: cp.address,
+          data: options.checkpointAccountData[i] ?? null,
+        });
+      }
+    }
   } else {
-    const rpcAccs = getBalanceProofRpcAccounts(proof);
-    const commitment = options.commitment ?? 'confirmed';
+    const commitment = options.commitment ?? 'finalized';
     let accounts: Array<Uint8Array | null>;
-    if (options.fetchMultipleAccountsWithOwner) {
+    if (options.fetchMultipleAccountsWithContext) {
+      try {
+        const ctxRes = await options.fetchMultipleAccountsWithContext(rpcAccs.allAddresses, commitment);
+        if (!ctxRes || typeof ctxRes !== 'object') {
+          throw new AudrenBalanceProofError(
+            'RPC_ERROR',
+            'fetchMultipleAccountsWithContext returned malformed response',
+          );
+        }
+        verifiedAtSlot = parseU64(ctxRes.contextSlot, 'contextSlot');
+        accounts = extractProgramOwnedAccountData(
+          ctxRes.accounts,
+          rpcAccs.allAddresses.length,
+          summary.programId,
+        );
+      } catch (err) {
+        if (err instanceof AudrenBalanceProofError) throw err;
+        throw new AudrenBalanceProofError(
+          'RPC_ERROR',
+          err instanceof Error ? err.message : 'fetchMultipleAccountsWithContext failed',
+          { cause: err },
+        );
+      }
+    } else if (options.fetchMultipleAccountsWithOwner) {
       try {
         const owned = await options.fetchMultipleAccountsWithOwner(rpcAccs.allAddresses, commitment);
         accounts = extractProgramOwnedAccountData(owned, rpcAccs.allAddresses.length, summary.programId);
@@ -2320,7 +2496,7 @@ export async function verifyThresholdBalanceProofOnChain(
       ) {
         throw new AudrenBalanceProofError(
           'INVALID_FORMAT',
-          'Do not pass createSolanaRpcBatchFetcher to fetchMultipleAccounts — it drops account owners and treats 0-byte spent NullifierPDAs as null. Pass { rpcUrl } or { fetchMultipleAccountsWithOwner } instead.',
+          'Do not pass createSolanaRpcBatchFetcher to fetchMultipleAccounts — it drops account owners and treats 0-byte spent NullifierPDAs as null. Pass { rpcUrl }, { fetchMultipleAccountsWithContext }, or { fetchMultipleAccountsWithOwner } instead.',
         );
       }
       try {
@@ -2334,7 +2510,7 @@ export async function verifyThresholdBalanceProofOnChain(
         );
       }
     } else if (options.rpcUrl) {
-      accounts = await defaultFetchMultipleAccounts(
+      const rpcRes = await defaultFetchMultipleAccounts(
         options.rpcUrl,
         rpcAccs.allAddresses,
         summary.programId,
@@ -2343,36 +2519,49 @@ export async function verifyThresholdBalanceProofOnChain(
         options.timeoutMs ?? DEFAULT_RPC_TIMEOUT_MS,
         options.signal,
       );
+      accounts = rpcRes.accounts;
+      if (rpcRes.contextSlot !== null) {
+        verifiedAtSlot = rpcRes.contextSlot;
+      }
     } else {
       throw new AudrenBalanceProofError(
         'INVALID_FORMAT',
-        'verifyThresholdBalanceProofOnChain requires rpcUrl, fetchMultipleAccountsWithOwner, fetchMultipleAccounts, or pre-fetched rootHistoryAccountData + nullifierAccountExists',
+        'verifyThresholdBalanceProofOnChain requires rpcUrl, fetchMultipleAccountsWithContext, fetchMultipleAccountsWithOwner, fetchMultipleAccounts, or pre-fetched account data + nullifierAccountExists',
       );
     }
     if (!Array.isArray(accounts) || accounts.length !== rpcAccs.allAddresses.length) {
       throw new AudrenBalanceProofError('RPC_ERROR', 'getMultipleAccounts returned mismatched length');
     }
-    if (!accounts[0]) {
-      throw new AudrenBalanceProofError(
-        'ROOT_MISMATCH',
-        `GlobalRootHistory account not found on-chain for Pool #${summary.poolId} — verify that you selected the right Solana cluster (Mainnet vs Devnet) and programId`,
-      );
+    rootHistoryBytes = accounts[0] ?? null;
+    const cpCount = rpcAccs.checkpointPdas.length;
+    for (let i = 0; i < cpCount; i++) {
+      const cp = rpcAccs.checkpointPdas[i]!;
+      checkpointsByRootHex.set(cp.superRootHex, {
+        address: cp.address,
+        data: accounts[1 + i] ?? null,
+      });
     }
-    rootHistoryBytes = accounts[0];
     // On-chain spent NullifierPDAs are 0-byte accounts owned by `programId`, so any non-null
     // program-owned account (including 0-byte `new Uint8Array(0)`) proves the note is spent.
     // SystemProgram-owned 1-lamport dust accounts are filtered to `null` by owner check above.
-    nfExists = accounts.slice(1).map((acc) => acc !== null);
+    nfExists = accounts.slice(1 + cpCount).map((acc) => acc !== null);
   }
 
-  let rh: DecodedGlobalRootHistory;
-  try {
-    rh = decodeGlobalRootHistory(rootHistoryBytes);
-  } catch (err) {
+  let rh: DecodedGlobalRootHistory | null = null;
+  if (rootHistoryBytes !== null) {
+    try {
+      rh = decodeGlobalRootHistory(rootHistoryBytes);
+    } catch (err) {
+      throw new AudrenBalanceProofError(
+        'ROOT_MISMATCH',
+        err instanceof Error ? err.message : 'invalid GlobalRootHistory account data',
+        { cause: err },
+      );
+    }
+  } else if (checkpointsByRootHex.size === 0) {
     throw new AudrenBalanceProofError(
       'ROOT_MISMATCH',
-      err instanceof Error ? err.message : 'invalid GlobalRootHistory account data',
-      { cause: err },
+      `GlobalRootHistory account not found on-chain for Pool #${summary.poolId} — verify that you selected the right Solana cluster (Mainnet vs Devnet) and programId`,
     );
   }
 
@@ -2381,7 +2570,14 @@ export async function verifyThresholdBalanceProofOnChain(
       ? parseU64(options.maxRootAgeSlots, 'maxRootAgeSlots')
       : null;
 
-  return verifySummaryAgainstRootHistoryAndNullifiers(summary, rh, nfExists, maxAge);
+  return verifySummaryAgainstRootHistoryAndNullifiers(
+    summary,
+    rh,
+    checkpointsByRootHex,
+    nfExists,
+    maxAge,
+    verifiedAtSlot,
+  );
 }
 
 /** Ergonomic alias for {@link verifyThresholdBalanceProofOnChain}. */
@@ -2534,14 +2730,36 @@ export async function verifyPortfolioHoldings(
     origIndex: number;
   }>;
 
-  // Step 2: Fetch GlobalRootHistory + ALL unique NullifierPDAs across every claim in ONE RPC batch.
-  let rootHistoryData: Uint8Array;
+  // Step 2: Fetch GlobalRootHistory + ALL unique RootCheckpoints + ALL unique NullifierPDAs across every claim in ONE RPC batch.
+  let rootHistoryData: Uint8Array | null = null;
+  let verifiedAtSlot: bigint | null =
+    onChain.verifiedAtSlot !== undefined ? parseU64(onChain.verifiedAtSlot, 'verifiedAtSlot') : null;
   const nfExistsByAddr = new Map<string, boolean>();
+  const checkpointsByRootHex = new Map<string, { address: string; data: Uint8Array | null }>();
   const rootsPda = orderedEntries[0]!.rpcAccounts.rootsPda;
 
+  const uniqueCpEntries: Array<{ superRootHex: string; address: string }> = [];
+  const seenCp = new Set<string>();
+  const uniqueNfAddrs: string[] = [];
+  const seenNf = new Set<string>();
+  for (const entry of orderedEntries) {
+    for (const cp of entry.rpcAccounts.checkpointPdas) {
+      if (!seenCp.has(cp.superRootHex)) {
+        seenCp.add(cp.superRootHex);
+        uniqueCpEntries.push({ superRootHex: cp.superRootHex, address: cp.address });
+      }
+    }
+    for (const nf of entry.rpcAccounts.nullifierPdas) {
+      if (!seenNf.has(nf.address)) {
+        seenNf.add(nf.address);
+        uniqueNfAddrs.push(nf.address);
+      }
+    }
+  }
+
   if (
-    onChain.rootHistoryAccountData !== undefined &&
-    onChain.nullifierAccountExistsByProof !== undefined
+    onChain.nullifierAccountExistsByProof !== undefined &&
+    (onChain.rootHistoryAccountData !== undefined || onChain.checkpointAccountData !== undefined)
   ) {
     if (onChain.nullifierAccountExistsByProof.length !== proofs.length) {
       throw new AudrenBalanceProofError(
@@ -2549,7 +2767,22 @@ export async function verifyPortfolioHoldings(
         'nullifierAccountExistsByProof length mismatch',
       );
     }
-    rootHistoryData = onChain.rootHistoryAccountData;
+    rootHistoryData = onChain.rootHistoryAccountData ?? null;
+    if (onChain.checkpointAccountData !== undefined) {
+      if (onChain.checkpointAccountData.length !== uniqueCpEntries.length) {
+        throw new AudrenBalanceProofError(
+          'INVALID_FORMAT',
+          `checkpointAccountData length mismatch: expected ${uniqueCpEntries.length}, got ${onChain.checkpointAccountData.length}`,
+        );
+      }
+      for (let i = 0; i < uniqueCpEntries.length; i++) {
+        const cp = uniqueCpEntries[i]!;
+        checkpointsByRootHex.set(cp.superRootHex, {
+          address: cp.address,
+          data: onChain.checkpointAccountData[i] ?? null,
+        });
+      }
+    }
     for (const entry of orderedEntries) {
       const flags = onChain.nullifierAccountExistsByProof[entry.origIndex]!;
       if (flags.length !== entry.rpcAccounts.nullifierPdas.length) {
@@ -2563,20 +2796,33 @@ export async function verifyPortfolioHoldings(
       }
     }
   } else {
-    const uniqueNfAddrs: string[] = [];
-    const seenNf = new Set<string>();
-    for (const entry of orderedEntries) {
-      for (const nf of entry.rpcAccounts.nullifierPdas) {
-        if (!seenNf.has(nf.address)) {
-          seenNf.add(nf.address);
-          uniqueNfAddrs.push(nf.address);
-        }
-      }
-    }
-    const allAddresses = [rootsPda, ...uniqueNfAddrs];
-    const commitment = onChain.commitment ?? 'confirmed';
+    const allAddresses = [
+      rootsPda,
+      ...uniqueCpEntries.map((c) => c.address),
+      ...uniqueNfAddrs,
+    ];
+    const commitment = onChain.commitment ?? 'finalized';
     let fetched: Array<Uint8Array | null>;
-    if (onChain.fetchMultipleAccountsWithOwner) {
+    if (onChain.fetchMultipleAccountsWithContext) {
+      try {
+        const ctxRes = await onChain.fetchMultipleAccountsWithContext(allAddresses, commitment);
+        if (!ctxRes || typeof ctxRes !== 'object') {
+          throw new AudrenBalanceProofError(
+            'RPC_ERROR',
+            'fetchMultipleAccountsWithContext returned malformed response',
+          );
+        }
+        verifiedAtSlot = parseU64(ctxRes.contextSlot, 'contextSlot');
+        fetched = extractProgramOwnedAccountData(ctxRes.accounts, allAddresses.length, programIdB58);
+      } catch (err) {
+        if (err instanceof AudrenBalanceProofError) throw err;
+        throw new AudrenBalanceProofError(
+          'RPC_ERROR',
+          err instanceof Error ? err.message : 'fetchMultipleAccountsWithContext failed',
+          { cause: err },
+        );
+      }
+    } else if (onChain.fetchMultipleAccountsWithOwner) {
       let owned: unknown;
       try {
         owned = await onChain.fetchMultipleAccountsWithOwner(allAddresses, commitment);
@@ -2593,7 +2839,7 @@ export async function verifyPortfolioHoldings(
       if ((onChain.fetchMultipleAccounts as { [AUDREN_UNOWNED_BATCH_FETCHER]?: true })[AUDREN_UNOWNED_BATCH_FETCHER]) {
         throw new AudrenBalanceProofError(
           'INVALID_FORMAT',
-          'Do not pass createSolanaRpcBatchFetcher to verifyPortfolioHoldings.fetchMultipleAccounts (it drops account.owner and maps 0-byte spent NullifierPDAs to null). Pass rpcUrl or fetchMultipleAccountsWithOwner instead.',
+          'Do not pass createSolanaRpcBatchFetcher to verifyPortfolioHoldings.fetchMultipleAccounts (it drops account.owner and maps 0-byte spent NullifierPDAs to null). Pass rpcUrl, fetchMultipleAccountsWithContext, or fetchMultipleAccountsWithOwner instead.',
         );
       }
       try {
@@ -2613,7 +2859,7 @@ export async function verifyPortfolioHoldings(
         );
       }
     } else if (onChain.rpcUrl) {
-      fetched = await defaultFetchMultipleAccounts(
+      const rpcRes = await defaultFetchMultipleAccounts(
         onChain.rpcUrl,
         allAddresses,
         programIdB58,
@@ -2622,35 +2868,47 @@ export async function verifyPortfolioHoldings(
         onChain.timeoutMs ?? DEFAULT_RPC_TIMEOUT_MS,
         onChain.signal,
       );
+      fetched = rpcRes.accounts;
+      if (rpcRes.contextSlot !== null) {
+        verifiedAtSlot = rpcRes.contextSlot;
+      }
     } else {
       throw new AudrenBalanceProofError(
         'INVALID_FORMAT',
-        'verifyPortfolioHoldings requires rpcUrl, fetchMultipleAccountsWithOwner, fetchMultipleAccounts, or pre-fetched rootHistoryAccountData + nullifierAccountExistsByProof',
+        'verifyPortfolioHoldings requires rpcUrl, fetchMultipleAccountsWithContext, fetchMultipleAccountsWithOwner, fetchMultipleAccounts, or pre-fetched rootHistoryAccountData + nullifierAccountExistsByProof',
       );
     }
-    const rawRh = fetched[0];
-    if (!rawRh) {
-      throw new AudrenBalanceProofError(
-        'ROOT_MISMATCH',
-        'GlobalRootHistory account not found on Solana',
-      );
+    rootHistoryData = fetched[0] ?? null;
+    for (let j = 0; j < uniqueCpEntries.length; j++) {
+      const cp = uniqueCpEntries[j]!;
+      checkpointsByRootHex.set(cp.superRootHex, {
+        address: cp.address,
+        data: fetched[1 + j] ?? null,
+      });
     }
-    rootHistoryData = rawRh;
+    const nfBase = 1 + uniqueCpEntries.length;
     for (let j = 0; j < uniqueNfAddrs.length; j++) {
-      nfExistsByAddr.set(uniqueNfAddrs[j]!, fetched[j + 1] !== null);
+      nfExistsByAddr.set(uniqueNfAddrs[j]!, fetched[nfBase + j] !== null);
     }
   }
 
-  // Step 3: Decode GlobalRootHistory ONCE and validate root membership, maxRootAgeSlots, and
-  // live NullifierPDA non-existence per claim (reusing Step 1's verified Groth16 summaries with zero duplicate pairings).
-  let rh: DecodedGlobalRootHistory;
-  try {
-    rh = decodeGlobalRootHistory(rootHistoryData);
-  } catch (err) {
+  // Step 3: Decode GlobalRootHistory ONCE (if present) and validate root membership (live OR
+  // permanent RootCheckpoint), maxRootAgeSlots, and live NullifierPDA non-existence per claim.
+  let rh: DecodedGlobalRootHistory | null = null;
+  if (rootHistoryData !== null) {
+    try {
+      rh = decodeGlobalRootHistory(rootHistoryData);
+    } catch (err) {
+      throw new AudrenBalanceProofError(
+        'ROOT_MISMATCH',
+        err instanceof Error ? err.message : 'invalid GlobalRootHistory account data',
+        { cause: err },
+      );
+    }
+  } else if (checkpointsByRootHex.size === 0) {
     throw new AudrenBalanceProofError(
       'ROOT_MISMATCH',
-      err instanceof Error ? err.message : 'invalid GlobalRootHistory account data',
-      { cause: err },
+      'GlobalRootHistory account not found on Solana',
     );
   }
   const maxAge =
@@ -2663,7 +2921,16 @@ export async function verifyPortfolioHoldings(
     const nfFlags = entry.rpcAccounts.nullifierPdas.map(
       (nf) => nfExistsByAddr.get(nf.address) ?? true,
     );
-    summaries.push(verifySummaryAgainstRootHistoryAndNullifiers(entry.summary, rh, nfFlags, maxAge));
+    summaries.push(
+      verifySummaryAgainstRootHistoryAndNullifiers(
+        entry.summary,
+        rh,
+        checkpointsByRootHex,
+        nfFlags,
+        maxAge,
+        verifiedAtSlot,
+      ),
+    );
   }
 
   return {

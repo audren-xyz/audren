@@ -1,10 +1,11 @@
 /**
- * Builders for all 10 Audren v1 instructions (`0x00..=0x09`) and exact SHA-256 `ctx_hash`
+ * Builders for all 11 Audren v1 instructions (`0x00..=0x0A`) and exact SHA-256 `ctx_hash`
  * transcripts matching `crates/client/src/instructions.rs` and `program/src/lib.rs` bit-for-bit.
  */
 
 import { sha256 } from '@noble/hashes/sha2.js';
 import {
+  ARCHIVE_ROOT_WIRE_LEN,
   ASSET_MODE_PRIVATE,
   ASSET_MODE_PUBLIC,
   ASSOCIATED_TOKEN_PROGRAM_ID,
@@ -14,6 +15,7 @@ import {
   CTX_DOMAIN_EXEC_VIA_ESCROW,
   CTX_DOMAIN_ROUTER_ACCOUNTS,
   CTX_DOMAIN_TRANSACT,
+  CU_LIMIT_ARCHIVE_ROOT,
   CU_LIMIT_DEPOSIT,
   CU_LIMIT_DEPOSIT_HOOK,
   CU_LIMIT_EXEC_VIA_ESCROW_BASE,
@@ -24,8 +26,10 @@ import {
   CU_LIMIT_TRANSACT_WITHDRAW_HOOK,
   CU_LIMIT_TRIP_SOUNDNESS_CANARY,
   DEFAULT_ROOT_EPOCH_INTERVAL,
+  DEPOSIT_FLAG_DYNAMIC_MEMO,
   DEPOSIT_FLAG_FEE_FROM_AMOUNT,
   DEPOSIT_FLAG_NATIVE_SOL,
+  DEPOSIT_FLAG_SEPARATE_RENT_PAYER,
   DYN_MEMO_HEAD_LEN,
   EPOCH_RING_LEN,
   EXEC_EXT_FLAG_NATIVE_SOL_OUT,
@@ -57,6 +61,7 @@ import {
   SUBROOTS_PER_PAGE,
   SUBTREE_LEAVES,
   SYSTEM_PROGRAM_ID,
+  TAG_ARCHIVE_ROOT,
   TAG_DEPOSIT,
   TAG_EXEC_VIA_ESCROW,
   TAG_INIT_LANE,
@@ -89,6 +94,7 @@ import {
   deriveNfPagePdaSync,
   deriveNullifierPdaSync,
   derivePoolPdaSync,
+  deriveRootCheckpointPdaSync,
   deriveRootsPdaSync,
   deriveSubrootPdaSync,
   deriveSubtreePdaSync,
@@ -1239,6 +1245,10 @@ export function buildDepositInstruction(params: {
   stealthOwner: bigint | Uint8Array;
   blinding: bigint | Uint8Array;
   memo: Uint8Array;
+  /** Optional separate lane-rent payer (`DEPOSIT_FLAG_SEPARATE_RENT_PAYER = 0x10`). When set with `!nativeSol`, `depositor` is marked read-only signer (enabling 0-lamport PDA CPI deposits). */
+  rentPayer?: string;
+  /** When `true`, sets `DEPOSIT_FLAG_DYNAMIC_MEMO = 0x20` (`memo` must be `dynHead34 || dynMask72` with non-zero `epk` and `dynMask72`). */
+  dynamicMemo?: boolean;
   hookAccounts?: readonly RouterAccountMeta[];
 }): AudrenInstruction {
   assertLen(params.memo, MEMO_ENTRY_WIRE_LEN, 'memo');
@@ -1254,8 +1264,38 @@ export function buildDepositInstruction(params: {
   toPubkeyBytes(params.depositor);
   const nativeSol = Boolean(params.nativeSol);
   const feeFromAmount = Boolean(params.feeFromAmount);
+  const separateRentPayer = params.rentPayer !== undefined;
+  const dynamicMemo = Boolean(params.dynamicMemo);
   if (feeFromAmount && !nativeSol) {
     throw new Error('feeFromAmount is only valid when nativeSol is true');
+  }
+  if (feeFromAmount && separateRentPayer) {
+    throw new Error('feeFromAmount cannot be combined with separate rentPayer');
+  }
+  if (params.rentPayer !== undefined) {
+    toPubkeyBytes(params.rentPayer);
+  }
+  if (dynamicMemo) {
+    let epkNonZero = false;
+    for (let i = 2; i < DYN_MEMO_HEAD_LEN; i++) {
+      if (params.memo[i] !== 0) {
+        epkNonZero = true;
+        break;
+      }
+    }
+    if (!epkNonZero) {
+      throw new Error('dynamicMemo requires non-zero ephemeral pubkey');
+    }
+    let maskNonZero = false;
+    for (let i = DYN_MEMO_HEAD_LEN; i < MEMO_ENTRY_WIRE_LEN; i++) {
+      if (params.memo[i] !== 0) {
+        maskNonZero = true;
+        break;
+      }
+    }
+    if (!maskNonZero) {
+      throw new Error('dynamicMemo requires non-zero 72-byte XOR mask');
+    }
   }
 
   const programId = params.programId ?? AUDREN_PROGRAM_ID;
@@ -1304,7 +1344,9 @@ export function buildDepositInstruction(params: {
     (nextSubSeq != null ? 1 : 0) |
     (nextMemoSeq != null ? 2 : 0) |
     (feeFromAmount ? DEPOSIT_FLAG_FEE_FROM_AMOUNT : 0) |
-    (nativeSol ? DEPOSIT_FLAG_NATIVE_SOL : 0);
+    (nativeSol ? DEPOSIT_FLAG_NATIVE_SOL : 0) |
+    (separateRentPayer ? DEPOSIT_FLAG_SEPARATE_RENT_PAYER : 0) |
+    (dynamicMemo ? DEPOSIT_FLAG_DYNAMIC_MEMO : 0);
 
   let stealthBytes: Uint8Array;
   if (typeof params.stealthOwner === 'bigint') {
@@ -1343,8 +1385,9 @@ export function buildDepositInstruction(params: {
     params.memo,
   );
 
+  const depositorWritable = nativeSol || !separateRentPayer;
   const accounts: RouterAccountMeta[] = [
-    { pubkey: params.depositor, isSigner: true, isWritable: true },
+    { pubkey: params.depositor, isSigner: true, isWritable: depositorWritable },
     { pubkey: derivePoolPdaSync(params.poolId, programId).address, isSigner: false, isWritable: false },
     { pubkey: deriveRootsPdaSync(params.poolId, programId).address, isSigner: false, isWritable: true },
     { pubkey: vaultAuth, isSigner: false, isWritable: false },
@@ -1371,6 +1414,13 @@ export function buildDepositInstruction(params: {
     accounts.push({
       pubkey: deriveMemoPdaSync(params.poolId, params.laneId, nextMemoSeq, programId).address,
       isSigner: false,
+      isWritable: true,
+    });
+  }
+  if (params.rentPayer !== undefined) {
+    accounts.push({
+      pubkey: params.rentPayer,
+      isSigner: true,
       isWritable: true,
     });
   }
@@ -2202,4 +2252,73 @@ export function buildTripSoundnessCanaryInstruction(params: {
 /** Recommended Compute Unit limit for `TripSoundnessCanary` (`TAG_TRIP_SOUNDNESS_CANARY = 0x09`). */
 export function recommendedCuLimitTripSoundnessCanary(): number {
   return CU_LIMIT_TRIP_SOUNDNESS_CANARY;
+}
+
+/**
+ * Tag 10: `ArchiveRoot` (`TAG_ARCHIVE_ROOT = 0x0A`, `39 B`, 4 accounts:
+ * `[payer(w,s), roots(r), checkpoint(w), systemProgram(r)]`).
+ *
+ * Permissionless, idempotent, pause-exempt instruction that permanently pins a live
+ * `GlobalRootHistory` `super_root` into a `64 B` `RootCheckpoint` (`AUD1CP01`) PDA with
+ * read-only `GlobalRootHistory` (zero global write-lock contention).
+ */
+export function buildArchiveRootInstruction(params: {
+  programId?: string;
+  payer: string;
+  poolId: number;
+  ringKind: number;
+  ringIdx: number;
+  expectedSuperRoot: Uint8Array;
+}): AudrenInstruction {
+  const programId = params.programId ?? AUDREN_PROGRAM_ID;
+  toPubkeyBytes(programId);
+  toPubkeyBytes(params.payer);
+  assertU32(params.poolId, 'poolId');
+  if (params.ringKind !== ROOT_RING_SLOT && params.ringKind !== ROOT_RING_EPOCH) {
+    throw new RangeError(`ringKind must be 0 (SLOT) or 1 (EPOCH), got ${String(params.ringKind)}`);
+  }
+  const maxIdx = params.ringKind === ROOT_RING_SLOT ? SLOT_RING_LEN : EPOCH_RING_LEN;
+  if (!Number.isInteger(params.ringIdx) || params.ringIdx < 0 || params.ringIdx >= maxIdx) {
+    throw new RangeError(`ringIdx must be in 0..${maxIdx - 1}, got ${String(params.ringIdx)}`);
+  }
+  assertLen(params.expectedSuperRoot, 32, 'expectedSuperRoot');
+  let allZero = true;
+  for (let i = 0; i < 32; i++) {
+    if (params.expectedSuperRoot[i] !== 0) {
+      allZero = false;
+      break;
+    }
+  }
+  if (allZero || !isCanonicalFr(params.expectedSuperRoot)) {
+    throw new RangeError('expectedSuperRoot must be a non-zero canonical BN254 Fr scalar');
+  }
+  const data = concat(
+    new Uint8Array([TAG_ARCHIVE_ROOT]),
+    u32le(params.poolId, 'poolId'),
+    new Uint8Array([params.ringKind, params.ringIdx]),
+    params.expectedSuperRoot,
+  );
+  if (data.byteLength !== ARCHIVE_ROOT_WIRE_LEN) {
+    throw new Error(`ArchiveRoot wire length mismatch (${data.byteLength})`);
+  }
+  return {
+    programId,
+    accounts: [
+      { pubkey: params.payer, isSigner: true, isWritable: true },
+      { pubkey: deriveRootsPdaSync(params.poolId, programId).address, isSigner: false, isWritable: false },
+      {
+        pubkey: deriveRootCheckpointPdaSync(params.poolId, params.expectedSuperRoot, programId).address,
+        isSigner: false,
+        isWritable: true,
+      },
+      { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+    ],
+    data,
+  };
+}
+
+/** Recommended Compute Unit limit for `ArchiveRoot` (`TAG_ARCHIVE_ROOT = 0x0A`). */
+export function recommendedArchiveRootCuLimit(params?: { bumps?: readonly number[] }): number {
+  const bumpMargin = params?.bumps !== undefined ? computeBumpCuMargin(params.bumps) : 0;
+  return Math.min(MAX_TX_CU_LIMIT, CU_LIMIT_ARCHIVE_ROOT + bumpMargin);
 }

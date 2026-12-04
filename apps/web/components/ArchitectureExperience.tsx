@@ -242,7 +242,7 @@ export function ArchitectureExperience() {
             <h1>Audren cryptographic and on-chain specification</h1>
             <p className={styles.heroLead}>
               Minimal frozen BN254 Groth16 circuit ({AUDREN.circuitConstraints.toLocaleString()}{' '}
-              R1CS, 3.93 MB proving key, 4-ary Depth-20 global MASP), 10 instructions, fixed ≤10
+              R1CS, 3.93 MB proving key, 4-ary Depth-20 global MASP), 11 instructions, fixed ≤10
               KiB zero-realloc accounts, 2-pass ordinary-RPC <code>CompactWalletStore</code>, and
               measured sBPFv3 Compute Units in{' '}
               <a
@@ -687,14 +687,17 @@ export function ArchitectureExperience() {
                   <li>
                     Zero-crank architecture: inline <code>GlobalRootHistory</code> (
                     <code>AUD1RT01</code>, 10,216 B PDA) updates on every deposit and spend with
-                    zero external cranks, while Gateways and direct wallets auto-prepend idempotent{' '}
-                    <code>OpenPage</code> instructions funded by <code>LaneRentVault</code>. Rate
-                    limits use an ephemeral daily IP-hash salt held strictly in Durable Object RAM
-                    (zero IP data in <code>inflight_nullifiers</code>; ambiguous HTTP 202
-                    confirmation timeouts temporarily store <code>(signature, ip_hash)</code> in{' '}
-                    <code>pending_broadcasts</code> until cron cleanup within 5 minutes), and
-                    Gateways hold zero spend keys and cannot alter{' '}
-                    <code>ctx_hash</code>-bound outputs or router accounts.
+                    zero external cranks, permissionless <code>ArchiveRoot</code> (Tag 10, v1.7.0)
+                    archives live super-roots into permanent 64 B <code>RootCheckpoint</code> PDAs
+                    (<code>AUD1CP01</code>) with read-only <code>GlobalRootHistory</code> for
+                    long-lived Mode 3 holdings proofs, and Gateways or direct wallets auto-prepend
+                    idempotent <code>OpenPage</code> instructions funded by{' '}
+                    <code>LaneRentVault</code>. Gateways persist a pre-broadcast durable WAL in
+                    <code>pending_broadcasts</code> with zero IP or reservation correlation on disk
+                    (ephemeral IP rate-limit metadata stays strictly in RAM), support deterministic
+                    payload-matched idempotent retries and <code>maxValidBlockHeight</code>{' '}
+                    deadlines (<code>408 DEADLINE_EXCEEDED</code>), hold zero spend keys, and cannot
+                    alter <code>ctx_hash</code>-bound outputs or router accounts.
                   </li>
                 </ul>
                 <div className={styles.cellFoot}>
@@ -721,7 +724,7 @@ export function ArchitectureExperience() {
                 <h2>Post-quantum security, clear boundaries, and what to do today.</h2>
               </div>
               <p>
-                Last reviewed: 2026-12-03. Audren is not fully post-quantum yet, and we draw an
+                Last reviewed: 2026-12-04. Audren is not fully post-quantum yet, and we draw an
                 exact line between what is already protected today (hash-based note ownership,
                 v1.6.0 symmetric self-memos, hybrid PQ edge TLS, and perfect-ZK proof privacy) and
                 what remains classical (BN254 proof soundness, third-party X25519 memos, and Solana
@@ -883,7 +886,7 @@ export function ArchitectureExperience() {
               <p>
                 Call the permissionless program directly via its published Codama and Anchor IDLs,
                 or use our optional Rust, TypeScript (+ WASM prover), Swift (iOS), or Kotlin
-                (Android) SDK (86 zero-panic UniFFI exports: 71 fallible + 15 infallible), all four
+                (Android) SDK (92 zero-panic UniFFI exports: 76 fallible + 16 infallible), all four
                 verified byte-for-byte against <code>spec/test-vectors.json</code>.
               </p>
             </div>

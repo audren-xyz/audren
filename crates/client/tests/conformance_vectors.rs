@@ -28,52 +28,60 @@ use audren_client::{
     },
     audren_core::{
         instruction::{
-            ASSET_MODE_PRIVATE, ASSET_MODE_PUBLIC, PAUSE_HARD_FREEZE, PAUSE_OPEN, PAUSE_SOFT,
-            TAG_INIT_ROOT_HISTORY, TAG_TRIP_SOUNDNESS_CANARY, VK_ID_DEFAULT,
+            ASSET_MODE_PRIVATE, ASSET_MODE_PUBLIC, DEPOSIT_FLAG_DYNAMIC_MEMO,
+            DEPOSIT_FLAG_SEPARATE_RENT_PAYER, OPEN_PAGE_KIND_MEMO, PAUSE_HARD_FREEZE, PAUSE_OPEN,
+            PAUSE_SOFT, TAG_ARCHIVE_ROOT, TAG_INIT_ROOT_HISTORY, TAG_TRIP_SOUNDNESS_CANARY,
+            VK_ID_DEFAULT,
         },
         layout::{
-            GlobalRootHistory, PoolGuardian, PoolState, VaultGuard, DYN_MEMO_HEAD_LEN,
-            DYN_MEMO_MAGIC, GD_OFF_AUTHORITY_EPOCH, GD_OFF_BUMP, GD_OFF_GUARDIAN, GD_OFF_MAGIC,
-            GD_OFF_POOL_ID, GD_OFF_VERSION, GUARDIAN_LEN, GUARDIAN_MAGIC, MEMO_CT_LEN,
-            MEMO_ENTRY_WIRE_LEN, MEMO_VERSION_V1, PL_OFF_ACTIVE_LANES, PL_OFF_AUTHORITY,
-            PL_OFF_AUTHORITY_EPOCH, PL_OFF_BUMP, PL_OFF_MAGIC, PL_OFF_NF_RENT_FEE,
-            PL_OFF_NOTE_RENT_FEE, PL_OFF_PAUSED, PL_OFF_PENDING_AUTHORITY, PL_OFF_POOL_ID,
-            PL_OFF_RESERVED_24, PL_OFF_ROOT_EPOCH_INTERVAL, PL_OFF_VAULT_AUTH_BUMP, PL_OFF_VERSION,
-            POOL_MAGIC, POOL_STATE_LEN, ROOTS_MAGIC, ROOT_HISTORY_LEN, RT_OFF_BUMP,
-            RT_OFF_EPOCH_COUNT, RT_OFF_EPOCH_CURSOR, RT_OFF_EPOCH_INTERVAL, RT_OFF_EPOCH_RING,
-            RT_OFF_GROUP_ROOTS, RT_OFF_LATEST_LANE_COUNTS, RT_OFF_LATEST_LANE_ROOTS,
-            RT_OFF_LATEST_SLOT, RT_OFF_LATEST_SUPER_ROOT, RT_OFF_MAGIC, RT_OFF_POOL_ID,
-            RT_OFF_SAME_SLOT_BUMPED, RT_OFF_SLOT_COUNT, RT_OFF_SLOT_CURSOR, RT_OFF_SLOT_RING,
-            RT_OFF_STABLE_EPOCH_ID, RT_OFF_STABLE_LANE_COUNTS, RT_OFF_STABLE_LANE_ROOTS,
-            RT_OFF_STABLE_SLOT, RT_OFF_STABLE_SUPER_ROOT, RT_OFF_VERSION, VAULT_GUARD_LEN,
-            VAULT_GUARD_MAGIC, VG_OFF_BUMP, VG_OFF_ENABLED, VG_OFF_LAST_SLOT, VG_OFF_MAGIC,
-            VG_OFF_MAX_OUTFLOW, VG_OFF_MAX_SINGLE_TX, VG_OFF_MINT, VG_OFF_POOL_ID,
-            VG_OFF_USED_OUTFLOW, VG_OFF_VERSION, VG_OFF_WINDOW_SLOTS,
+            CP_OFF_ARCHIVED_SLOT, CP_OFF_BUMP, CP_OFF_MAGIC, CP_OFF_POOL_ID, CP_OFF_RING_KIND,
+            CP_OFF_ROOT_SLOT, CP_OFF_SUPER_ROOT, CP_OFF_VERSION, GlobalRootHistory, PoolGuardian,
+            PoolState, RootCheckpoint, VaultGuard, DYN_MEMO_HEAD_LEN, DYN_MEMO_MAGIC,
+            GD_OFF_AUTHORITY_EPOCH, GD_OFF_BUMP, GD_OFF_GUARDIAN, GD_OFF_MAGIC, GD_OFF_POOL_ID,
+            GD_OFF_VERSION, GUARDIAN_LEN, GUARDIAN_MAGIC, MEMO_CT_LEN, MEMO_ENTRY_WIRE_LEN,
+            MEMO_VERSION_V1, PL_OFF_ACTIVE_LANES, PL_OFF_AUTHORITY, PL_OFF_AUTHORITY_EPOCH,
+            PL_OFF_BUMP, PL_OFF_MAGIC, PL_OFF_NF_RENT_FEE, PL_OFF_NOTE_RENT_FEE, PL_OFF_PAUSED,
+            PL_OFF_PENDING_AUTHORITY, PL_OFF_POOL_ID, PL_OFF_RESERVED_24,
+            PL_OFF_ROOT_EPOCH_INTERVAL, PL_OFF_VAULT_AUTH_BUMP, PL_OFF_VERSION, POOL_MAGIC,
+            POOL_STATE_LEN, ROOT_CHECKPOINT_LEN, ROOT_CHECKPOINT_MAGIC, ROOTS_MAGIC,
+            ROOT_HISTORY_LEN, RT_OFF_BUMP, RT_OFF_EPOCH_COUNT, RT_OFF_EPOCH_CURSOR,
+            RT_OFF_EPOCH_INTERVAL, RT_OFF_EPOCH_RING, RT_OFF_GROUP_ROOTS,
+            RT_OFF_LATEST_LANE_COUNTS, RT_OFF_LATEST_LANE_ROOTS, RT_OFF_LATEST_SLOT,
+            RT_OFF_LATEST_SUPER_ROOT, RT_OFF_MAGIC, RT_OFF_POOL_ID, RT_OFF_SAME_SLOT_BUMPED,
+            RT_OFF_SLOT_COUNT, RT_OFF_SLOT_CURSOR, RT_OFF_SLOT_RING, RT_OFF_STABLE_EPOCH_ID,
+            RT_OFF_STABLE_LANE_COUNTS, RT_OFF_STABLE_LANE_ROOTS, RT_OFF_STABLE_SLOT,
+            RT_OFF_STABLE_SUPER_ROOT, RT_OFF_VERSION, VAULT_GUARD_LEN, VAULT_GUARD_MAGIC,
+            VG_OFF_BUMP, VG_OFF_ENABLED, VG_OFF_LAST_SLOT, VG_OFF_MAGIC, VG_OFF_MAX_OUTFLOW,
+            VG_OFF_MAX_SINGLE_TX, VG_OFF_MINT, VG_OFF_POOL_ID, VG_OFF_USED_OUTFLOW, VG_OFF_VERSION,
+            VG_OFF_WINDOW_SLOTS,
         },
-        AudrenError, AUDREN_PROGRAM_ID, DEFAULT_ROOT_EPOCH_INTERVAL, EPOCH_RING_LEN, NUM_LANES,
-        PROTOCOL_VERSION, ROOT_RING_EPOCH, SLOT_RING_LEN, WSOL_MINT,
+        AudrenError, AUDREN_PROGRAM_ID, CU_LIMIT_ARCHIVE_ROOT, DEFAULT_ROOT_EPOCH_INTERVAL,
+        EPOCH_RING_LEN, NUM_LANES, PROTOCOL_VERSION, ROOT_RING_EPOCH, SLOT_RING_LEN,
+        TOKEN_2022_PROGRAM_ID, WSOL_MINT,
     },
     balance_proof::{
         compute_balance_proof_ctx_hash, decode_balance_proof_header, encode_balance_proof_header,
         prove_threshold_balance, verify_threshold_balance_proof_crypto,
-        verify_threshold_balance_proof_on_chain, BalanceProofVerifyExpectation,
-        ThresholdBalanceProof, ThresholdSubProofWitnessInput,
+        verify_threshold_balance_proof_on_chain,
+        verify_threshold_balance_proof_on_chain_with_checkpoints, BalanceProofVerifyExpectation,
+        RootVerificationSource, ThresholdBalanceProof, ThresholdSubProofWitnessInput,
     },
     instructions::{
-        compute_exec_ctx_hash, compute_soundness_canary_public_input, compute_transact_ctx_hash,
-        AudrenAccountMeta,
+        build_archive_root, build_deposit_with_options, build_open_page, compute_exec_ctx_hash,
+        compute_soundness_canary_public_input, compute_transact_ctx_hash, AudrenAccountMeta,
     },
     keys::{
         check_memo_view_tag, derive_decoy_key, derive_self_memo_key, encrypt_note_memo,
         encrypt_note_memo_with_payment_id, encrypt_self_note_memo_with_payment_id,
-        prepare_dynamic_note_memo, prepare_dynamic_self_note_memo,
-        try_decrypt_and_verify_memo_entry, AudrenAddress, AudrenKeys, SelectiveDisclosureProof,
+        prepare_dynamic_deposit_for_recipient, prepare_dynamic_note_memo,
+        prepare_dynamic_self_note_memo, try_decrypt_and_verify_memo_entry, AudrenAddress,
+        AudrenKeys, SelectiveDisclosureProof,
     },
     pda::{
         derive_escrow_pda, derive_guardian_pda, derive_lane_pda, derive_lane_rent_pda,
         derive_memo_pda, derive_nf_page_pda, derive_nullifier_pda, derive_pool_pda,
-        derive_roots_pda, derive_subroot_pda, derive_subtree_pda, derive_unwrap_pda,
-        derive_vault_auth_pda, derive_vault_guard_pda,
+        derive_root_checkpoint_pda, derive_roots_pda, derive_subroot_pda, derive_subtree_pda,
+        derive_unwrap_pda, derive_vault_auth_pda, derive_vault_guard_pda,
     },
     prover::AudrenProver,
     store::OwnedNote,
@@ -309,6 +317,31 @@ struct BalanceProofVector {
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+struct RootCheckpointVector {
+    tag_archive_root: u8,
+    cu_limit_archive_root: u32,
+    deposit_flag_separate_rent_payer: u8,
+    deposit_flag_dynamic_memo: u8,
+    account_len: usize,
+    magic: String,
+    pda: PdaEntry,
+    raw_hex: String,
+    pool_id: u32,
+    ring_kind: u8,
+    super_root_hex: String,
+    root_slot: u64,
+    archived_slot: u64,
+    archive_root_ix_hex: String,
+    open_page_ix_hex: String,
+    deposit_sep_dyn_ix_hex: String,
+    dynamic_deposit_recipient_address: String,
+    dynamic_deposit_eph_secret_hex: String,
+    dynamic_deposit_stealth_owner_hex: String,
+    dynamic_deposit_blinding_hex: String,
+    dynamic_deposit_memo_input_106_hex: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
 struct ConformanceVectors {
     protocol_version: u8,
     program_id: String,
@@ -330,6 +363,7 @@ struct ConformanceVectors {
     pool_state: PoolStateVector,
     blast_radius: BlastRadiusVector,
     root_history: RootHistoryVector,
+    root_checkpoint: RootCheckpointVector,
 }
 
 fn key_vec(seed: [u8; 32], keys: &AudrenKeys) -> KeyVector {
@@ -876,6 +910,90 @@ fn build_canonical_vectors() -> ConformanceVectors {
     let bp_header = encode_balance_proof_header(&bp_proof).unwrap();
     assert_eq!(decode_balance_proof_header(&bp_header).unwrap(), bp_proof);
 
+    // v1.7.0 RootCheckpoint + ArchiveRoot + SeparateRentPayer/DynamicMemo wire conformance vector
+    let (cp_pda_addr, cp_bump) = derive_root_checkpoint_pda(&program_id, 0, &super_root_be);
+    let cp_archived_slot = snap_slot + 42;
+    let mut cp_raw = [0u8; ROOT_CHECKPOINT_LEN];
+    cp_raw[CP_OFF_MAGIC..CP_OFF_MAGIC + 8].copy_from_slice(&ROOT_CHECKPOINT_MAGIC);
+    cp_raw[CP_OFF_VERSION] = PROTOCOL_VERSION;
+    cp_raw[CP_OFF_BUMP] = cp_bump;
+    cp_raw[CP_OFF_RING_KIND] = ROOT_RING_EPOCH;
+    cp_raw[CP_OFF_POOL_ID..CP_OFF_POOL_ID + 4].copy_from_slice(&0u32.to_le_bytes());
+    cp_raw[CP_OFF_SUPER_ROOT..CP_OFF_SUPER_ROOT + 32].copy_from_slice(&super_root_be);
+    cp_raw[CP_OFF_ROOT_SLOT..CP_OFF_ROOT_SLOT + 8].copy_from_slice(&snap_slot.to_le_bytes());
+    cp_raw[CP_OFF_ARCHIVED_SLOT..CP_OFF_ARCHIVED_SLOT + 8]
+        .copy_from_slice(&cp_archived_slot.to_le_bytes());
+    let cp_dec = RootCheckpoint::decode(&cp_raw).expect("decode canonical RootCheckpoint");
+    assert_eq!(cp_dec.pool_id, 0);
+    assert_eq!(cp_dec.bump, cp_bump);
+    assert_eq!(cp_dec.super_root, super_root_be);
+    assert_eq!(cp_dec.root_slot, snap_slot);
+    assert_eq!(cp_dec.archived_slot, cp_archived_slot);
+
+    // Also verify Mode 3 checkpoint-only verification against the canonical RootCheckpoint!
+    let cp_verified = verify_threshold_balance_proof_on_chain_with_checkpoints(
+        &bp_proof,
+        &bp_exp,
+        None,
+        &[Some(&cp_raw)],
+        &[false, false],
+        Some(cp_archived_slot),
+        Some(100),
+    )
+    .expect("checkpoint-only Mode 3 verification");
+    assert_eq!(cp_verified.roots[0].source, RootVerificationSource::Checkpoint);
+    assert_eq!(cp_verified.roots[0].archived_slot, Some(cp_archived_slot));
+
+    let bob_addr_str = bob.address().encode().unwrap();
+    let dyn_dep_eph = [0x95u8; 32];
+    let dyn_dep = prepare_dynamic_deposit_for_recipient(&bob_addr_str, dyn_dep_eph).unwrap();
+    let archive_ix = build_archive_root(
+        program_id,
+        Address::new_from_array(sess0.pubkey),
+        0,
+        ROOT_RING_EPOCH,
+        0,
+        &super_root_be,
+    );
+    let open_page_ix = build_open_page(
+        program_id,
+        Address::new_from_array(sess0.pubkey),
+        OPEN_PAGE_KIND_MEMO,
+        0,
+        2,
+        7,
+        500_000,
+    );
+    let dep_sep_dyn_ix = build_deposit_with_options(
+        program_id,
+        Address::new_from_array(sess0.pubkey),
+        0,
+        usdc_addr,
+        Address::new_from_array(sess3.pubkey),
+        derive_vault_auth_pda(&program_id, 0).0,
+        Address::new_from_array(TOKEN_2022_PROGRAM_ID),
+        2,
+        1,
+        0,
+        3,
+        None,
+        None,
+        false,
+        false,
+        1_000_000,
+        dyn_dep.stealth_owner,
+        dyn_dep.blinding,
+        &dyn_dep.dynamic_memo_input_106,
+        Some(Address::new_from_array(sess3.pubkey)),
+        true,
+        &[],
+    );
+    assert!(!dep_sep_dyn_ix.accounts[0].is_writable && dep_sep_dyn_ix.accounts[0].is_signer);
+    assert_eq!(
+        dep_sep_dyn_ix.data[6],
+        DEPOSIT_FLAG_SEPARATE_RENT_PAYER | DEPOSIT_FLAG_DYNAMIC_MEMO
+    );
+
     ConformanceVectors {
         protocol_version: PROTOCOL_VERSION,
         program_id: program_id.to_string(),
@@ -1051,6 +1169,32 @@ fn build_canonical_vectors() -> ConformanceVectors {
             latest_super_root_hex: to_hex(&super_root_be),
             stable_super_root_hex: to_hex(&super_root_be),
             lane2_leaf_count: 6,
+        },
+        root_checkpoint: RootCheckpointVector {
+            tag_archive_root: TAG_ARCHIVE_ROOT,
+            cu_limit_archive_root: CU_LIMIT_ARCHIVE_ROOT,
+            deposit_flag_separate_rent_payer: DEPOSIT_FLAG_SEPARATE_RENT_PAYER,
+            deposit_flag_dynamic_memo: DEPOSIT_FLAG_DYNAMIC_MEMO,
+            account_len: ROOT_CHECKPOINT_LEN,
+            magic: std::str::from_utf8(&ROOT_CHECKPOINT_MAGIC).unwrap().to_string(),
+            pda: PdaEntry {
+                address: cp_pda_addr.to_string(),
+                bump: cp_bump,
+            },
+            raw_hex: to_hex(&cp_raw),
+            pool_id: 0,
+            ring_kind: ROOT_RING_EPOCH,
+            super_root_hex: to_hex(&super_root_be),
+            root_slot: snap_slot,
+            archived_slot: cp_archived_slot,
+            archive_root_ix_hex: to_hex(&archive_ix.data),
+            open_page_ix_hex: to_hex(&open_page_ix.data),
+            deposit_sep_dyn_ix_hex: to_hex(&dep_sep_dyn_ix.data),
+            dynamic_deposit_recipient_address: bob_addr_str,
+            dynamic_deposit_eph_secret_hex: to_hex(&dyn_dep_eph),
+            dynamic_deposit_stealth_owner_hex: to_hex(&fr_to_be_bytes(&dyn_dep.stealth_owner)),
+            dynamic_deposit_blinding_hex: to_hex(&fr_to_be_bytes(&dyn_dep.blinding)),
+            dynamic_deposit_memo_input_106_hex: to_hex(&dyn_dep.dynamic_memo_input_106),
         },
     }
 }

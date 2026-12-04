@@ -171,19 +171,27 @@ function bedrockHeaders(env: Env): Record<string, string> {
   }
   const signingKey = env.BEDROCK_SIGNING_KEY?.trim()
   if (signingKey) {
+    const kid = env.BEDROCK_JWT_KID?.trim()
+    const iss = env.BEDROCK_JWT_ISS?.trim()
+    const aud = env.BEDROCK_JWT_AUD?.trim()
+    if (!kid || !iss || !aud) {
+      throw new Error(
+        'BEDROCK_SIGNING_KEY requires explicit BEDROCK_JWT_KID, BEDROCK_JWT_ISS, and BEDROCK_JWT_AUD',
+      )
+    }
     const seed32 = parseBedrockSeed32(signingKey)
     const now = Math.floor(Date.now() / 1000)
     const reqBytes = new Uint8Array(8)
     crypto.getRandomValues(reqBytes)
     const hdr = toBase64Url(
-      utf8(JSON.stringify({ alg: 'EdDSA', typ: 'JWT', kid: env.BEDROCK_JWT_KID?.trim() || 'k256-app-order-os-1' })),
+      utf8(JSON.stringify({ alg: 'EdDSA', typ: 'JWT', kid })),
     )
     const pay = toBase64Url(
       utf8(
         JSON.stringify({
-          iss: env.BEDROCK_JWT_ISS?.trim() || 'k256-gateway',
-          aud: env.BEDROCK_JWT_AUD?.trim() || 'k256-order-os',
-          sub: env.BEDROCK_JWT_SUB?.trim() || 'gateway',
+          iss,
+          aud,
+          sub: env.BEDROCK_JWT_SUB?.trim() || 'audren-relay',
           iat: now,
           exp: now + 120,
           request: `audren-${toBase64Url(reqBytes)}`,

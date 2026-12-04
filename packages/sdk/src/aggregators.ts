@@ -10,6 +10,7 @@ import { deriveAssociatedTokenAddressSync, deriveEscrowPdaSync, toPubkeyBytes } 
 import { AUDREN_AUDITED_SWAP_ROUTERS } from './relayer.js';
 import {
   JUPITER_CPI_EXCLUDED_DEXES,
+  computeSafeMaxRouterAccounts,
   prepareExecViaEscrowAction,
   type PreparedExecAction,
   type RouterSwapInstruction,
@@ -61,6 +62,19 @@ export interface SwapAggregatorCapabilities {
   feeSide: 'output' | 'input' | 'either';
   /** Whether `feeAccount` expects the token ATA (Jupiter/DFlow/Titan/bloXroute) or owner wallet (OKX/Bedrock). */
   feeAccountStyle: 'ata' | 'owner_wallet';
+  /**
+   * True when the aggregator natively filters PDA-incompatible venues via an explicit
+   * `programAuthority=true` parameter (so `AudrenSwapRouter` does not apply Jupiter's venue
+   * exclusion list by default unless the caller supplies an explicit `excludeDexes`).
+   */
+  nativeProgramAuthoritySupport?: boolean;
+  /**
+   * True when the aggregator's `maxAccounts` limit includes shared base accounts (`escrow`,
+   * input/output mints, token programs, escrow ATAs, system program, router program) rather than
+   * counting only router-extra accounts. Used by `computeSafeMaxRouterAccounts` so adapters are
+   * not unnecessarily squeezed inside Solana Transaction v1's 64-account budget.
+   */
+  maxAccountsIncludesBaseAccounts?: boolean;
 }
 
 export interface SwapRouteLegSummary {
@@ -1062,6 +1076,8 @@ export function createJupiterSwapAdapter(config: JupiterAdapterConfig = {}): Swa
       quoteRequiresUserPubkey: false,
       feeSide: 'output',
       feeAccountStyle: 'ata',
+      nativeProgramAuthoritySupport: false,
+      maxAccountsIncludesBaseAccounts: true,
     },
 
     isConfigured(): boolean {
@@ -1274,6 +1290,8 @@ export function createDFlowSwapAdapter(config: DFlowAdapterConfig = {}): SwapAgg
       quoteRequiresUserPubkey: false,
       feeSide: 'output',
       feeAccountStyle: 'ata',
+      nativeProgramAuthoritySupport: false,
+      maxAccountsIncludesBaseAccounts: true,
     },
 
     isConfigured(): boolean {
@@ -1490,6 +1508,8 @@ export function createOkxSwapAdapter(config: OkxAdapterConfig = {}): SwapAggrega
       quoteRequiresUserPubkey: true,
       feeSide: 'output',
       feeAccountStyle: 'owner_wallet',
+      nativeProgramAuthoritySupport: false,
+      maxAccountsIncludesBaseAccounts: false,
     },
 
     isConfigured(): boolean {
@@ -1824,6 +1844,8 @@ export function createTitanSwapAdapter(config: TitanAdapterConfig = {}): SwapAgg
       quoteRequiresUserPubkey: true,
       feeSide: 'output',
       feeAccountStyle: 'ata',
+      nativeProgramAuthoritySupport: false,
+      maxAccountsIncludesBaseAccounts: true,
     },
 
     isConfigured(): boolean {
@@ -2155,12 +2177,10 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
   const apiKey = config.apiKey?.trim() ?? '';
   const signingKeyRaw = config.signingKey?.trim() ?? '';
   const rawUrl = config.apiUrl?.trim() ?? '';
-  const jwtOpts = {
-    kid: config.jwtKeyId?.trim() || 'k256-app-order-os-1',
-    iss: config.jwtIssuer?.trim() || 'k256-gateway',
-    aud: config.jwtAudience?.trim() || 'k256-order-os',
-    sub: config.jwtSubject?.trim() || 'gateway',
-  };
+  const jwtKid = config.jwtKeyId?.trim() ?? '';
+  const jwtIss = config.jwtIssuer?.trim() ?? '';
+  const jwtAud = config.jwtAudience?.trim() ?? '';
+  const jwtSub = config.jwtSubject?.trim() || 'audren-client';
   let cachedSeed32: Uint8Array | null = null;
 
   const resolveBase = (): string => {
@@ -2174,8 +2194,18 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
       'content-type': 'application/json',
     };
     if (signingKeyRaw) {
+      if (!jwtKid || !jwtIss || !jwtAud) {
+        throw new Error(
+          'Bedrock EdDSA JWT signing requires explicit jwtKeyId, jwtIssuer, and jwtAudience when signingKey is configured',
+        );
+      }
       if (!cachedSeed32) cachedSeed32 = parseEd25519Seed32(signingKeyRaw);
-      baseHeaders.authorization = `Bearer ${signBedrockEdDsaJwt(cachedSeed32, jwtOpts)}`;
+      baseHeaders.authorization = `Bearer ${signBedrockEdDsaJwt(cachedSeed32, {
+        kid: jwtKid,
+        iss: jwtIss,
+        aud: jwtAud,
+        sub: jwtSub,
+      })}`;
     } else if (apiKey) {
       baseHeaders.authorization = `Bearer ${apiKey}`;
       baseHeaders['x-api-key'] = apiKey;
@@ -2192,6 +2222,8 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
       quoteRequiresUserPubkey: false,
       feeSide: 'either',
       feeAccountStyle: 'owner_wallet',
+      nativeProgramAuthoritySupport: true,
+      maxAccountsIncludesBaseAccounts: true,
     },
 
     isConfigured(): boolean {
@@ -2436,22 +2468,28 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
         }
       }
       if (Array.isArray(payload.routePlan)) {
-        const badVenue = findExcludedCpiVenue(
-          {
-            routePlan: payload.routePlan
-              .filter((item): item is NonNullable<typeof item> => Boolean(item && typeof item === 'object'))
-              .map((item) => ({
-                swapInfo: {
-                  label: typeof item.swapInfo?.label === 'string' ? item.swapInfo.label : '',
-                  inputMint: item.swapInfo?.inputMint ?? req.inputMint,
-                  outputMint: item.swapInfo?.outputMint ?? req.outputMint,
-                  inAmount: String(item.swapInfo?.inAmount ?? ''),
-                  outAmount: String(item.swapInfo?.outAmount ?? ''),
+        const effectiveExcluded = req.excludeDexes ?? [];
+        const badVenue =
+          effectiveExcluded.length > 0
+            ? findExcludedCpiVenue(
+                {
+                  routePlan: payload.routePlan
+                    .filter((item): item is NonNullable<typeof item> =>
+                      Boolean(item && typeof item === 'object'),
+                    )
+                    .map((item) => ({
+                      swapInfo: {
+                        label: typeof item.swapInfo?.label === 'string' ? item.swapInfo.label : '',
+                        inputMint: item.swapInfo?.inputMint ?? req.inputMint,
+                        outputMint: item.swapInfo?.outputMint ?? req.outputMint,
+                        inAmount: String(item.swapInfo?.inAmount ?? ''),
+                        outAmount: String(item.swapInfo?.outAmount ?? ''),
+                      },
+                    })),
                 },
-              })),
-          },
-          req.excludeDexes ?? JUPITER_CPI_EXCLUDED_DEXES,
-        );
+                effectiveExcluded,
+              )
+            : null;
         if (badVenue !== null) {
           throw new Error(`Bedrock swap-instructions routed through excluded PDA-CPI venue ${badVenue}`);
         }
@@ -2712,6 +2750,8 @@ export function createBloxrouteSwapAdapter(config: BloxrouteAdapterConfig = {}):
       quoteRequiresUserPubkey: true,
       feeSide: platformFeeMode === 'inputMint' ? 'input' : 'output',
       feeAccountStyle: 'ata',
+      nativeProgramAuthoritySupport: false,
+      maxAccountsIncludesBaseAccounts: true,
     },
 
     isConfigured(): boolean {
@@ -3237,20 +3277,50 @@ export class AudrenSwapRouter {
     return null;
   }
 
-  async quote(req: AudrenSwapQuoteRequest): Promise<AudrenSwapQuoteResult> {
+  private buildAdapterQuoteRequest(
+    adapter: SwapAggregatorAdapter,
+    baseReq: SwapAdapterQuoteRequest,
+    explicitExcludeDexes: readonly string[] | undefined,
+    explicitMaxAccounts: number | undefined,
+    distinctTokenPrograms?: boolean,
+  ): { adapterReq: SwapAdapterQuoteRequest; effectiveExcluded: readonly string[] } {
+    const effectiveExcluded =
+      explicitExcludeDexes ??
+      (adapter.capabilities.nativeProgramAuthoritySupport ? [] : JUPITER_CPI_EXCLUDED_DEXES);
+    const effectiveMaxAccounts =
+      explicitMaxAccounts ??
+      computeSafeMaxRouterAccounts({
+        maxAccountsIncludesBaseAccounts:
+          adapter.capabilities.maxAccountsIncludesBaseAccounts ?? true,
+        distinctTokenPrograms,
+      });
+    return {
+      effectiveExcluded,
+      adapterReq: {
+        ...baseReq,
+        maxAccounts: effectiveMaxAccounts,
+        excludeDexes: effectiveExcluded,
+      },
+    };
+  }
+
+  async quote(req: AudrenSwapQuoteRequest & { distinctTokenPrograms?: boolean }): Promise<AudrenSwapQuoteResult> {
     validateQuoteParams(req);
+    const shardId = req.shardId ?? 0;
+    if (!Number.isInteger(shardId) || shardId < 0 || shardId >= 16) {
+      throw new RangeError(`shardId must be an integer in 0..15, got ${String(req.shardId)}`);
+    }
     const escrowPubkey =
       req.escrowPubkey ??
-      deriveEscrowPdaSync(req.poolId ?? 0, req.shardId ?? 0, req.programId ?? AUDREN_PROGRAM_ID)
+      deriveEscrowPdaSync(req.poolId ?? 0, shardId, req.programId ?? AUDREN_PROGRAM_ID)
         .address;
-    const adapterReq: SwapAdapterQuoteRequest = {
+    const baseAdapterReq: SwapAdapterQuoteRequest = {
       ...req,
       escrowPubkey,
       allowedRouterPrograms: req.allowedRouterPrograms ?? this.allowedRouterPrograms,
       allowUnverifiedRouter: req.allowUnverifiedRouter ?? this.allowUnverifiedRouter,
       timeoutMs: req.timeoutMs ?? this.defaultTimeoutMs,
     };
-    const excluded = req.excludeDexes ?? JUPITER_CPI_EXCLUDED_DEXES;
     const chosen = (req.provider ?? this.defaultProvider).trim().toLowerCase();
 
     if (chosen !== 'auto') {
@@ -3262,13 +3332,21 @@ export class AudrenSwapRouter {
       if (!adapter.isConfigured()) {
         throw new Error(`Swap aggregator "${chosen}" is not configured`);
       }
+      const { adapterReq, effectiveExcluded } = this.buildAdapterQuoteRequest(
+        adapter,
+        baseAdapterReq,
+        req.excludeDexes,
+        req.maxAccounts,
+        req.distinctTokenPrograms,
+      );
       const feeErr = this.checkFeeAccountForAdapter(adapter, adapterReq);
       if (feeErr) throw new Error(feeErr);
       const quote = await adapter.quote(adapterReq);
       if (parsePositiveUintString(quote.outAmount) === null) {
         throw new Error(`Aggregator "${chosen}" returned invalid non-positive outAmount`);
       }
-      const badVenue = findExcludedCpiVenue(quote, excluded);
+      const badVenue =
+        effectiveExcluded.length > 0 ? findExcludedCpiVenue(quote, effectiveExcluded) : null;
       if (badVenue) {
         throw new Error(`Aggregator "${chosen}" routed via PDA-CPI-excluded venue "${badVenue}"`);
       }
@@ -3286,22 +3364,35 @@ export class AudrenSwapRouter {
       throw new Error('No swap aggregators are configured on this AudrenSwapRouter');
     }
 
-    const eligible: Array<{ key: string; adapter: SwapAggregatorAdapter }> = [];
+    const eligible: Array<{
+      key: string;
+      adapter: SwapAggregatorAdapter;
+      adapterReq: SwapAdapterQuoteRequest;
+      effectiveExcluded: readonly string[];
+    }> = [];
     const candidates: SwapQuoteCandidate[] = [];
     for (const entry of active) {
+      const { adapterReq, effectiveExcluded } = this.buildAdapterQuoteRequest(
+        entry.adapter,
+        baseAdapterReq,
+        req.excludeDexes,
+        req.maxAccounts,
+        req.distinctTokenPrograms,
+      );
       const feeErr = this.checkFeeAccountForAdapter(entry.adapter, adapterReq);
       if (feeErr) {
         candidates.push({ provider: entry.key, error: feeErr });
       } else {
-        eligible.push(entry);
+        eligible.push({ ...entry, adapterReq, effectiveExcluded });
       }
     }
 
-    const settled = await Promise.allSettled(eligible.map((e) => e.adapter.quote(adapterReq)));
+    const settled = await Promise.allSettled(eligible.map((e) => e.adapter.quote(e.adapterReq)));
     const quotes: NormalizedSwapQuote[] = [];
 
     settled.forEach((res, idx) => {
-      const id = eligible[idx]!.key;
+      const entry = eligible[idx]!;
+      const id = entry.key;
       if (res.status === 'fulfilled') {
         if (parsePositiveUintString(res.value.outAmount) === null) {
           candidates.push({
@@ -3311,7 +3402,10 @@ export class AudrenSwapRouter {
           });
           return;
         }
-        const badVenue = findExcludedCpiVenue(res.value, excluded);
+        const badVenue =
+          entry.effectiveExcluded.length > 0
+            ? findExcludedCpiVenue(res.value, entry.effectiveExcluded)
+            : null;
         if (badVenue) {
           candidates.push({
             provider: id,
@@ -3434,42 +3528,71 @@ export class AudrenSwapRouter {
    */
   async planPrivateSwap(req: AudrenPlanPrivateSwapRequest): Promise<AudrenPlannedPrivateSwap> {
     const programId = req.programId ?? AUDREN_PROGRAM_ID;
-    const { winner, candidates, escrowPubkey } = await this.quote({
-      provider: req.provider,
-      poolId: req.poolId,
-      shardId: req.shardId,
-      programId,
-      inputMint: req.inputMint,
-      outputMint: req.outputMint,
-      amount: req.amount,
-      slippageBps: req.slippageBps,
-      onlyDirectRoutes: req.onlyDirectRoutes,
-      maxAccounts: req.maxAccounts,
-      excludeDexes: req.excludeDexes,
-      platformFeeBps: req.platformFeeBps,
-      feeAccountAta: req.feeAccountAta,
-      feeOwnerWallet: req.feeOwnerWallet,
-      allowedRouterPrograms: req.allowedRouterPrograms,
-      allowUnverifiedRouter: req.allowUnverifiedRouter,
-      timeoutMs: req.timeoutMs,
-      signal: req.signal,
-    });
+    const distinctTokenPrograms = Boolean(
+      req.inputTokenProgram &&
+        req.outputTokenProgram &&
+        req.inputTokenProgram !== req.outputTokenProgram,
+    );
+    const attemptPlan = async (onlyDirectRoutes: boolean | undefined) => {
+      const { winner, candidates, escrowPubkey } = await this.quote({
+        provider: req.provider,
+        poolId: req.poolId,
+        shardId: req.shardId,
+        programId,
+        inputMint: req.inputMint,
+        outputMint: req.outputMint,
+        amount: req.amount,
+        slippageBps: req.slippageBps,
+        onlyDirectRoutes,
+        maxAccounts: req.maxAccounts,
+        distinctTokenPrograms,
+        excludeDexes: req.excludeDexes,
+        platformFeeBps: req.platformFeeBps,
+        feeAccountAta: req.feeAccountAta,
+        feeOwnerWallet: req.feeOwnerWallet,
+        allowedRouterPrograms: req.allowedRouterPrograms,
+        allowUnverifiedRouter: req.allowUnverifiedRouter,
+        timeoutMs: req.timeoutMs,
+        signal: req.signal,
+      });
 
-    const instructions = await this.buildSwapInstructions({
-      provider: winner.provider,
-      quoteResponse: winner.rawQuote,
-      escrowPubkey,
-      inputMint: req.inputMint,
-      outputMint: req.outputMint,
-      feeAccountAta: req.feeAccountAta,
-      feeOwnerWallet: req.feeOwnerWallet,
-      platformFeeBps: req.platformFeeBps,
-      excludeDexes: req.excludeDexes,
-      allowedRouterPrograms: req.allowedRouterPrograms,
-      allowUnverifiedRouter: req.allowUnverifiedRouter,
-      timeoutMs: req.timeoutMs,
-      signal: req.signal,
-    });
+      const instructions = await this.buildSwapInstructions({
+        provider: winner.provider,
+        quoteResponse: winner.rawQuote,
+        escrowPubkey,
+        inputMint: req.inputMint,
+        outputMint: req.outputMint,
+        feeAccountAta: req.feeAccountAta,
+        feeOwnerWallet: req.feeOwnerWallet,
+        platformFeeBps: req.platformFeeBps,
+        excludeDexes: req.excludeDexes,
+        allowedRouterPrograms: req.allowedRouterPrograms,
+        allowUnverifiedRouter: req.allowUnverifiedRouter,
+        timeoutMs: req.timeoutMs,
+        signal: req.signal,
+      });
+      return { winner, candidates, instructions };
+    };
+
+    let planned: {
+      winner: NormalizedSwapQuote;
+      candidates: SwapQuoteCandidate[];
+      instructions: NormalizedSwapInstructions;
+    };
+    try {
+      planned = await attemptPlan(req.onlyDirectRoutes);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isAccountOverflow =
+        /exceeds (?:ExecViaEscrow max|Tx v1 safe budget)/i.test(msg) ||
+        /too many accounts/i.test(msg);
+      if (isAccountOverflow && !req.onlyDirectRoutes && !req.signal?.aborted) {
+        planned = await attemptPlan(true);
+      } else {
+        throw err;
+      }
+    }
+    const { winner, candidates, instructions } = planned;
 
     const effectiveQuote: NormalizedSwapQuote = instructions.updatedQuote
       ? {

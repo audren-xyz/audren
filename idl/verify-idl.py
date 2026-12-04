@@ -106,10 +106,10 @@ def main() -> None:
     prog = expected_codama["program"]
     defined = {dt["name"]: dt for dt in prog["definedTypes"]}
 
-    # 2. Verify all 10 instruction tags 0..=9
+    # 2. Verify all 11 instruction tags 0..=10
     ix_tags = sorted(ix["discriminators"][0]["constant"]["value"]["number"] for ix in prog["instructions"])
     assert ix_tags == list(range(len(core["tags"]))), f"Instruction tag gap: {ix_tags}"
-    assert len(ix_tags) == 10, f"Expected 10 instructions, found {len(ix_tags)}"
+    assert len(ix_tags) == 11, f"Expected 11 instructions, found {len(ix_tags)}"
     assert len(expected_anchor["instructions"]) == len(core["tags"])
 
     # 3. Verify all 34 error codes 6000..=6033
@@ -131,6 +131,7 @@ def main() -> None:
         "globalRootHistory": core["lengths"]["ROOT_HISTORY_LEN"],
         "poolGuardian": core["lengths"]["GUARDIAN_LEN"],
         "vaultGuard": core["lengths"]["VAULT_GUARD_LEN"],
+        "rootCheckpoint": core["lengths"]["ROOT_CHECKPOINT_LEN"],
     }
     actual_account_names = {acc["name"] for acc in prog["accounts"]}
     assert actual_account_names == set(expected_sizes.keys()), (
@@ -186,12 +187,12 @@ def main() -> None:
             f"Anchor account {a_name} size {disc_len}+{body_len} != layout.rs {expected_sizes[codama_name]}"
         )
 
-    # 5. Verify all 14 PDA constant seeds match crates/audren-core/src/lib.rs
+    # 5. Verify all 15 PDA constant seeds match crates/audren-core/src/lib.rs
     pda_names = {p["name"] for p in prog["pdas"]}
     pda_prefixes = {p["seeds"][0]["value"]["data"] for p in prog["pdas"]}
     core_seeds = set(core["seeds"].values())
     assert pda_prefixes == core_seeds, f"PDA seeds mismatch: {pda_prefixes ^ core_seeds}"
-    assert len(pda_prefixes) == 14, f"Expected 14 PDA seeds, found {len(pda_prefixes)}"
+    assert len(pda_prefixes) == 15, f"Expected 15 PDA seeds, found {len(pda_prefixes)}"
 
     # 6. Verify instruction pdaValueNode links reference valid PDAs and have no duplicate Explorer rows
     seen_acc_to_pda: dict[str, str] = {}
@@ -229,11 +230,13 @@ def main() -> None:
     assert root_ws_ver == prog_version, f"Cargo.toml [workspace.package].version {root_ws_ver} != program/Cargo.toml {prog_version}"
     for rel_manifest in (
         "crates/audren-core/Cargo.toml",
+        "crates/audren-cpi/Cargo.toml",
         "crates/audren-circuits/Cargo.toml",
         "crates/client/Cargo.toml",
         "crates/audren-ffi/Cargo.toml",
         "tests/mock-router/Cargo.toml",
         "tests/mock-hook/Cargo.toml",
+        "tests/mock-cpi-caller/Cargo.toml",
     ):
         txt = (ROOT / rel_manifest).read_text()
         if "version.workspace = true" in txt:
@@ -280,6 +283,7 @@ def main() -> None:
         ("program/Cargo.toml", "audren"),
         ("tests/mock-router/Cargo.toml", "audren_mock_router"),
         ("tests/mock-hook/Cargo.toml", "audren_mock_hook"),
+        ("tests/mock-cpi-caller/Cargo.toml", "audren_mock_cpi_caller"),
     ):
         manifest_path = ROOT / rel_manifest
         lib_name = gen.read_toml_value(manifest_path, "lib", "name")
@@ -341,6 +345,7 @@ def main() -> None:
         "SENTINEL_LEN",
         "GUARDIAN_LEN",
         "VAULT_GUARD_LEN",
+        "ROOT_CHECKPOINT_LEN",
         "LANE_STATE_LEN",
         "SUBTREE_PAGE_LEN",
         "SUBROOT_PAGE_LEN",
@@ -384,14 +389,42 @@ def main() -> None:
             f"SDK constants.ts {ctx_name} drifted from crates/audren-core ('{ctx_val}')"
         )
 
-    def eval_int_expr(expr: str) -> int:
-        expr = expr.split("//", 1)[0].strip().replace("_", "")
-        if expr.endswith("n"):
-            expr = expr[:-1]
-        if "<<" in expr:
-            lhs, rhs = expr.split("<<", 1)
-            return int(lhs.strip().rstrip("n"), 0) << int(rhs.strip().rstrip("n"), 0)
-        return int(expr, 0)
+    import ast
+
+    def eval_int_expr(expr: str, known: dict[str, int] | None = None) -> int:
+        expr = expr.split("//", 1)[0].strip()
+        expr = re.sub(r"\b(\d[\d_]*)n\b", r"\1", expr)
+        node = ast.parse(expr, mode="eval").body
+
+        def _eval(n: ast.AST) -> int:
+            if isinstance(n, ast.Constant) and isinstance(n.value, int):
+                return int(n.value)
+            if isinstance(n, ast.Name) and known and n.id in known:
+                return known[n.id]
+            if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.USub):
+                return -_eval(n.operand)
+            if isinstance(n, ast.BinOp):
+                lhs, rhs = _eval(n.left), _eval(n.right)
+                if isinstance(n.op, ast.Add):
+                    return lhs + rhs
+                if isinstance(n.op, ast.Sub):
+                    return lhs - rhs
+                if isinstance(n.op, ast.Mult):
+                    return lhs * rhs
+                if isinstance(n.op, ast.LShift):
+                    return lhs << rhs
+                if isinstance(n.op, ast.RShift):
+                    return lhs >> rhs
+                if isinstance(n.op, ast.BitOr):
+                    return lhs | rhs
+                if isinstance(n.op, ast.BitAnd):
+                    return lhs & rhs
+            raise ValueError(f"Unsupported integer constant expression: {expr!r}")
+
+        return _eval(node)
+
+    known_rust: dict[str, int] = {}
+    known_ts: dict[str, int] = {}
 
     def parse_const_val(src: str, sym: str, lang: str) -> int:
         pat = (
@@ -401,12 +434,19 @@ def main() -> None:
         )
         m = re.search(pat, src)
         assert m, f"Missing constant {sym} ({lang})"
-        return eval_int_expr(m.group(1))
+        known = known_rust if lang == "rust" else known_ts
+        val = eval_int_expr(m.group(1), known)
+        known[sym] = val
+        return val
 
     for sym in (
         "PROTOCOL_VERSION",
         "DEPOSIT_FLAG_FEE_FROM_AMOUNT",
         "DEPOSIT_FLAG_NATIVE_SOL",
+        "DEPOSIT_FLAG_SEPARATE_RENT_PAYER",
+        "DEPOSIT_FLAG_DYNAMIC_MEMO",
+        "ARCHIVE_ROOT_DATA_LEN",
+        "ARCHIVE_ROOT_WIRE_LEN",
         "ASSET_MODE_PRIVATE",
         "ASSET_MODE_PUBLIC",
         "WITHDRAW_FLAG_UNWRAP_WSOL",
@@ -454,6 +494,7 @@ def main() -> None:
         "CU_LIMIT_TRANSACT_WITHDRAW_HOOK",
         "CU_LIMIT_EXEC_VIA_ESCROW_BASE",
         "CU_LIMIT_TRIP_SOUNDNESS_CANARY",
+        "CU_LIMIT_ARCHIVE_ROOT",
         "PL_OFF_ROOT_EPOCH_INTERVAL",
         "PL_OFF_RESERVED_24",
         "PL_OFF_VAULT_AUTH_BUMP",
@@ -486,7 +527,7 @@ def main() -> None:
         sv = parse_const_val(sdk_consts, sym, "ts")
         assert rv == sv, f"Wire constant {sym} drifted: rust={rv}, sdk={sv}"
     for dynamic_sym in sorted(
-        set(re.findall(r"pub const ((?:CU_LIMIT|RT_OFF|GD_OFF|VG_OFF)_[A-Z0-9_]+):", core_ix_src))
+        set(re.findall(r"pub const ((?:CU_LIMIT|RT_OFF|GD_OFF|VG_OFF|CP_OFF)_[A-Z0-9_]+):", core_ix_src))
     ):
         rv = parse_const_val(core_ix_src, dynamic_sym, "rust")
         sv = parse_const_val(sdk_consts, dynamic_sym, "ts")
@@ -597,6 +638,37 @@ def main() -> None:
     assert transcript["final_artifacts"]["vk_generated_rs_sha256"] == vk_gen_sha256, (
         f"ceremony/transcript.json vk_generated_rs_sha256 drifted ({vk_gen_sha256})"
     )
+
+    # 13b. Mechanical byte-for-byte 576 B VerifyingKey parity across program/src/vk_generated.rs,
+    #      crates/client/src/balance_proof.rs, and packages/sdk/src/balance-proof.ts
+    def parse_u8_list(raw: str) -> list[int]:
+        return [int(x.removesuffix("u8"), 0) for x in re.findall(r"\b(?:0x[0-9a-fA-F]+|\d+)(?:u8)?\b", raw)]
+
+    ic_block = re.search(r"VK_JOINSPLIT_DEFAULT_IC[^=]*=\s*&\[(.*?)\];", vk_gen, re.S)
+    assert ic_block, "Missing VK_JOINSPLIT_DEFAULT_IC in program/src/vk_generated.rs"
+    ic_arrays = re.findall(r"\[([^\]]+)\]", ic_block.group(1))
+    assert len(ic_arrays) == 2, f"Expected 2 IC entries in vk_generated.rs, got {len(ic_arrays)}"
+    prog_vk_parts = {
+        "IC_0": parse_u8_list(ic_arrays[0]),
+        "IC_1": parse_u8_list(ic_arrays[1]),
+        "ALPHA_G1": parse_u8_list(re.search(r"vk_alpha_g1:\s*\[([^\]]+)\]", vk_gen).group(1)),
+        "BETA_G2": parse_u8_list(re.search(r"vk_beta_g2:\s*\[([^\]]+)\]", vk_gen).group(1)),
+        "GAMMA_G2": parse_u8_list(re.search(r"vk_gamma_g2:\s*\[([^\]]+)\]", vk_gen).group(1)),
+        "DELTA_G2": parse_u8_list(re.search(r"vk_delta_g2:\s*\[([^\]]+)\]", vk_gen).group(1)),
+    }
+    assert sum(len(v) for v in prog_vk_parts.values()) == 576, "Program VK byte sum != 576"
+
+    rust_bp_src = (ROOT / "crates" / "client" / "src" / "balance_proof.rs").read_text(encoding="utf-8")
+    ts_bp_src = (ROOT / "packages" / "sdk" / "src" / "balance-proof.ts").read_text(encoding="utf-8")
+    for vk_key, exp_bytes in prog_vk_parts.items():
+        rm = re.search(rf"VK_JOINSPLIT_DEFAULT_{vk_key}:\s*\[u8;\s*\d+\]\s*=\s*\[([^\]]+)\];", rust_bp_src, re.S)
+        assert rm and parse_u8_list(rm.group(1)) == exp_bytes, (
+            f"crates/client/src/balance_proof.rs VK_JOINSPLIT_DEFAULT_{vk_key} drifted from program/src/vk_generated.rs"
+        )
+        tm = re.search(rf"VK_JOINSPLIT_DEFAULT_{vk_key}\s*=\s*new Uint8Array\(\[([^\]]+)\]\);", ts_bp_src, re.S)
+        assert tm and parse_u8_list(tm.group(1)) == exp_bytes, (
+            f"packages/sdk/src/balance-proof.ts VK_JOINSPLIT_DEFAULT_{vk_key} drifted from program/src/vk_generated.rs"
+        )
 
     # 14. Verify apps/web/lib/protocol.ts & docs/DEPLOYMENTS.md parity
     web_proto = (ROOT / "apps" / "web" / "lib" / "protocol.ts").read_text()
@@ -839,6 +911,7 @@ def main() -> None:
         "FfiProveHoldingsParams",
         "FfiEncryptedMemo",
         "FfiDynamicMemoPrep",
+        "FfiDynamicDepositPrep",
         "FfiDecryptedMemo",
         "FfiDepositParams",
         "FfiExecCtxHashParams",
@@ -1007,10 +1080,12 @@ def main() -> None:
             f"{guide_ref_path} must reference docs/CRYPTOGRAPHIC_RESPONSE.md"
         )
 
-    # 20b. Ensure public tracked files never advertise private maintainer credential filenames or internal bot accounts
+    # 20b. Ensure public tracked files never advertise private maintainer credential filenames,
+    #      internal bot accounts, or vendor-specific integrator defaults
     private_ops_re = re.compile(
         r"(audren-publisher|npm-publish\.npmrc|npm-owner\.json|program-account-keypair\.json|"
-        r"\.credentials/operator\.env|\.credentials/funder\.json|\.credentials/relayer-)"
+        r"\.credentials/operator\.env|\.credentials/funder\.json|\.credentials/relayer-|"
+        r"k256-app-order-os-1|k256-gateway|k256-order-os)"
     )
     for path in ROOT.rglob("*"):
         if not path.is_file() or path.suffix not in {".md", ".txt", ".sh", ".mjs", ".ts", ".tsx", ".py", ".json", ".jsonc", ".yml", ".yaml", ".example"}:

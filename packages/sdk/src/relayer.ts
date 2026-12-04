@@ -81,6 +81,7 @@ export type AudrenGatewayErrorCode =
   | 'SIMULATION_FAILED'
   | 'SIMULATION_INCOMPLETE'
   | 'TRANSACTION_REVERTED'
+  | 'DEADLINE_EXCEEDED'
   | 'RATE_LIMITED'
   | 'OUTFLOW_CAP_EXCEEDED'
   | 'REVERT_BURN_CIRCUIT_BREAKER'
@@ -254,6 +255,8 @@ export interface RelayInfoResponse {
   allowedPoolIds?: number[];
   relayerPubkey: string | null;
   relayerPubkeys?: string[];
+  /** Explicit escrow shard IDs (`0..=15`) permitted by this Gateway (omitted or all 16 when unrestricted). */
+  escrowShards?: number[];
   feeOwner?: string | null;
   relayerShieldedAddress?: string | null;
   rootsPda?: string | null;
@@ -376,6 +379,13 @@ export interface RelaySubmitRequest {
   /** Optional Solana Transaction v1 heap size in bytes (`32_768..=262_144`, multiple of `1024`), e.g. for bloXroute split routes. */
   heapSize?: number;
   priorityFeeLamports?: string | bigint | number;
+  /**
+   * Optional upper bound on Solana `lastValidBlockHeight`; gateway rejects with `408 DEADLINE_EXCEEDED`
+   * before broadcast if blockhash refresh would exceed this deadline.
+   * Note: Solana `getLatestBlockhash` returns `lastValidBlockHeight ≈ currentBlockHeight + 150`,
+   * so callers should set `maxValidBlockHeight >= currentBlockHeight + 150 + slack`.
+   */
+  maxValidBlockHeight?: number | bigint;
   /** Optional forward-compatible Layer 2 Proof-of-Innocence attestation payload. */
   innocenceProof?: RelayInnocenceProof;
 }
@@ -390,6 +400,8 @@ export interface RelaySubmitResponse {
   slot?: number;
   openedPagesCount?: number;
   feeMode?: 'self_paying' | 'sponsored' | 'exempt' | (string & {});
+  /** `true` when this response replayed the stored signature of an identical canonical submission after a dropped HTTP response. */
+  idempotentReplay?: boolean;
   warning?: string;
   [key: string]: unknown;
 }
@@ -927,10 +939,37 @@ export class AudrenGatewayClient {
         );
       }
     }
-    const wirePayload =
-      serializedPriorityFee !== undefined
-        ? { ...params, priorityFeeLamports: serializedPriorityFee }
-        : params;
+    let serializedMaxValidBlockHeight: number | undefined;
+    if (params.maxValidBlockHeight !== undefined) {
+      if (typeof params.maxValidBlockHeight === 'bigint') {
+        if (
+          params.maxValidBlockHeight <= 0n ||
+          params.maxValidBlockHeight > BigInt(Number.MAX_SAFE_INTEGER)
+        ) {
+          throw new RangeError(
+            `maxValidBlockHeight bigint must be a positive safe integer, got ${params.maxValidBlockHeight.toString()}`,
+          );
+        }
+        serializedMaxValidBlockHeight = Number(params.maxValidBlockHeight);
+      } else if (
+        typeof params.maxValidBlockHeight === 'number' &&
+        Number.isSafeInteger(params.maxValidBlockHeight) &&
+        params.maxValidBlockHeight > 0
+      ) {
+        serializedMaxValidBlockHeight = params.maxValidBlockHeight;
+      } else {
+        throw new RangeError(
+          `maxValidBlockHeight must be a positive safe integer or bigint, got ${String(params.maxValidBlockHeight)}`,
+        );
+      }
+    }
+    const wirePayload = {
+      ...params,
+      ...(serializedPriorityFee !== undefined ? { priorityFeeLamports: serializedPriorityFee } : {}),
+      ...(serializedMaxValidBlockHeight !== undefined
+        ? { maxValidBlockHeight: serializedMaxValidBlockHeight }
+        : {}),
+    };
     const reqInit = this.mergeRequestOptions({ 'content-type': 'application/json' }, options);
     return this.requestJson<RelaySubmitResponse>('/v1/relay/submit', {
       method: 'POST',

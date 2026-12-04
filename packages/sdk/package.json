@@ -1,6 +1,6 @@
 {
   "name": "@audren-xyz/sdk",
-  "version": "1.6.5",
+  "version": "1.7.0",
   "type": "module",
   "sideEffects": false,
   "description": "TypeScript SDK for Audren — zero-indexer BN254 Groth16 global MASP core (PDAs, Poseidon, layouts, CompactWalletStore, gateway/relayer client, tx v1) plus WASM Groth16 prover (@audren-xyz/sdk/prover) and IDLs (@audren-xyz/sdk/idl)",
@@ -44,6 +44,12 @@
       "import": "./dist/idl.js",
       "default": "./dist/idl.js"
     },
+    "./worker": {
+      "types": "./dist/worker-entry.d.ts",
+      "import": "./dist/worker-entry.js",
+      "default": "./dist/worker-entry.js"
+    },
+    "./prover-worker.js": "./dist/prover-worker.js",
     "./wasm/audren_circuits.wasm": "./wasm/audren_circuits.wasm",
     "./wasm/audren_joinsplit.pk": "./wasm/audren_joinsplit.pk",
     "./idl/codama.json": "./idl/audren.codama.json",

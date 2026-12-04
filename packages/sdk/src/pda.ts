@@ -21,6 +21,7 @@ import {
   NUM_LANES,
   POOL_SEED,
   ROOTS_SEED,
+  ROOT_CHECKPOINT_SEED,
   SUBROOT_SEED,
   SUBTREE_SEED,
   UNWRAP_SEED,
@@ -627,6 +628,26 @@ export function deriveVaultGuardPdaSync(
 ): DerivedPda {
   return findProgramAddressSync(
     [utf8Encoder.encode(VAULT_GUARD_SEED), u32le(poolId), toPubkeyBytes(mint)],
+    programId,
+  );
+}
+
+/**
+ * Derive the canonical 15th Audren PDA (`RootCheckpoint`, `AUD1CP01`, `64 B`):
+ * `["audren_root_cp", pool_id_le4, super_root_32]`.
+ */
+export function deriveRootCheckpointPdaSync(
+  poolId: number,
+  superRoot: Uint8Array,
+  programId: string | Uint8Array = AUDREN_PROGRAM_ID,
+): DerivedPda {
+  if (!(superRoot instanceof Uint8Array) || superRoot.byteLength !== 32) {
+    throw new RangeError(
+      `superRoot must be a 32-byte Uint8Array, got ${superRoot instanceof Uint8Array ? superRoot.byteLength : String(superRoot)}`,
+    );
+  }
+  return findProgramAddressSync(
+    [utf8Encoder.encode(ROOT_CHECKPOINT_SEED), u32le(poolId), superRoot],
     programId,
   );
 }

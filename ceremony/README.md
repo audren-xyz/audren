@@ -61,23 +61,61 @@ cargo run -p audren-circuits --release --bin ceremony -- verify \
   --ptau powersOfTau28_hez_final_15.ptau
 ```
 
-## Add & Adopt an Independent Community Phase-2 Contribution
+## Track C: Community Multi-Party `vk_id = 1` Ceremony Runbook
 
-Because Groth16 Phase-2 (BGM17) is sequential and additive (only **1 honest contributor** out of `N` is required for soundness), independent contributors can layer an additional contribution on top of the current proving key:
+Because Groth16 Phase-2 (BGM17) is sequential and additive (only **1 honest contributor** out of `N` is required for soundness), the open community Phase-2 ceremony layers independent external contributions on top of the current proving key and adopts the finalized key as **`vk_id = 1`** (retiring `vk_id = 0` atomically on-chain):
+
+### Step 1 — Independent Contributor Participation (Zero Coordinator Trust)
+
+Each external contributor builds the `ceremony` binary directly from source on an air-gapped or freshly booted machine and chains onto the previous verified `.pk`:
 
 ```bash
+# Verify incoming contribution chain before contributing
+cargo run -p audren-circuits --release --bin ceremony -- verify \
+  --transcript ceremony_in_progress/transcript.json \
+  --pk phase2_prev.pk \
+  --vk-rs program/src/vk_generated.rs
+
+# Layer your independent Phase-2 BGM17 contribution (volatile-zeroized OS CSPRNG + optional entropy)
 cargo run -p audren-circuits --release --bin ceremony -- contribute \
-  --in crates/audren-circuits/params/audren_joinsplit.pk \
-  --out phase2_community_next.pk \
-  --attestation community_attestation.json \
-  --name "your_handle" \
-  --entropy "optional extra entropy from dice / hardware RNG"
+  --in phase2_prev.pk \
+  --out phase2_next.pk \
+  --attestation attestation_<index>_<handle>.json \
+  --name "<your_handle>" \
+  --entropy "<optional dice rolls / hardware RNG / personal randomness>"
+
+# Publish your attestation JSON + SHA-256 of phase2_next.pk publicly (GitHub PR / Gist / X / PGP)
+shasum -a 256 phase2_next.pk attestation_<index>_<handle>.json
 ```
 
-### Full Adoption Checklist (When Adopting a New Ceremony Key)
+### Step 2 — Public Randomness Beacon Finalization
 
-A new contribution takes effect only when adopted across all layers together in a coordinated program upgrade:
-1. Finalize the beacon and copy the new `.pk` identically to all 3 paths: `crates/audren-circuits/params/audren_joinsplit.pk`, `packages/sdk/wasm/audren_joinsplit.pk`, and `apps/web/public/wasm/audren_joinsplit.pk`.
-2. Export `program/src/vk_generated.rs` (`ceremony export`) and update `ceremony/transcript.json` with the new chain, `proving_key_sha256`, `proving_key_bytes`, and `vk_generated_rs_sha256`.
-3. Update `CANONICAL_PK_BYTES` / `CANONICAL_PK_SHA256` and `?v=<8-hex>` cache-busters in `crates/audren-circuits/src/lib.rs`, `packages/sdk/src/constants.ts`, `apps/web/public/wasm/prover-worker.js`, `apps/web/lib/audren-prover.ts`, `apps/web/lib/prover-worker-client.ts` (for `prover-worker.js` hash), `apps/web/lib/protocol.ts`, `apps/web/public/llms-full.txt`, `docs/DEPLOYMENTS.md`, and `AGENTS.md`.
-4. Regenerate `spec/test-vectors.json` (`AUDREN_REGEN_VECTORS=1 cargo test -p audren-client --release --test conformance_vectors`), rebuild `packages/sdk`, run `python3 idl/verify-idl.py` and the full 4-language test suites, and execute the 2-commit verifiable program upgrade via [`scripts/upgrade-program.sh`](../scripts/README.md).
+After the contribution window closes (target: `>= 10` independent external contributors across distinct organizations/jurisdictions), announce a **future** drand Quicknet round and **future** Solana Mainnet finalized slot in advance, then apply the deterministic `2^20`-iteration SHA-256 delay beacon:
+
+```bash
+cargo run -p audren-circuits --release --bin ceremony -- beacon \
+  --in phase2_last_community.pk \
+  --out audren_joinsplit_vk1.pk \
+  --attestation beacon_vk1.json \
+  --drand-round <FUTURE_DRAND_ROUND> \
+  --drand-randomness <DRAND_HEX> \
+  --solana-slot <FUTURE_SOLANA_SLOT> \
+  --solana-blockhash <FINALIZED_BLOCKHASH_B58>
+```
+
+### Step 3 — Full Adoption Checklist (Atomic `vk_id = 1` Cutover Retiring `vk_id = 0`)
+
+A new community ceremony takes effect ONLY when adopted atomically across all layers in a coordinated verifiable program upgrade (never fabricate external contributors and never overwrite frozen `vk_id = 0` files prior to real external community contributions + public beacon):
+
+1. **Proving Key Mirrors (3 byte-identical copies):** Copy finalized `audren_joinsplit_vk1.pk` identically to:
+   - `crates/audren-circuits/params/audren_joinsplit.pk`
+   - `packages/sdk/wasm/audren_joinsplit.pk`
+   - `apps/web/public/wasm/audren_joinsplit.pk`
+2. **Verifying Key Byte-Parity Across All 3 Verifiers (576 B enforced by `idl/verify-idl.py`):**
+   - Export `program/src/vk_generated.rs` via `ceremony export --pk crates/audren-circuits/params/audren_joinsplit.pk --out-vk program/src/vk_generated.rs` and update `ceremony/transcript.json` with the complete external contribution chain, `proving_key_sha256`, `proving_key_bytes`, and `vk_generated_rs_sha256`.
+   - Sync the **exact same 576 B verifying key constants** (`vk_alpha_g1`, `vk_beta_g2`, `vk_gamma_g2`, `vk_delta_g2`, `vk_ic[0..=3]`) into:
+     - `crates/client/src/balance_proof.rs` (Rust native Mode 3 verifier), AND
+     - `packages/sdk/src/balance-proof.ts` (TypeScript pure-JS `@noble/curves/bn254` Mode 3 verifier).
+   - Advance `VK_ID_DEFAULT = 1` across `crates/audren-core/src/lib.rs`, `program/src/lib.rs` (retiring `vk_id = 0`), `crates/audren-cpi/src/lib.rs`, `packages/sdk/src/constants.ts`, and `audren-xyz/gateway/cloudflare/src/solana/audren.ts`.
+3. **Artifact Pins & Cache-Busters:** Update `CANONICAL_PK_BYTES` / `CANONICAL_PK_SHA256` and `?v=<8-hex>` cache-busters in `crates/audren-circuits/src/lib.rs`, `packages/sdk/src/constants.ts`, `apps/web/public/wasm/prover-worker.js`, `apps/web/lib/audren-prover.ts`, `apps/web/lib/prover-worker-client.ts` (recomputed `prover-worker.js` hash), `apps/web/lib/protocol.ts`, `apps/web/public/llms-full.txt`, `docs/DEPLOYMENTS.md`, and `AGENTS.md`.
+4. **Verification & 2-Commit Verifiable Release:** Regenerate `spec/test-vectors.json` (`AUDREN_REGEN_VECTORS=1 cargo test -p audren-client --release --test conformance_vectors`), rebuild `packages/sdk`, run `python3 idl/verify-idl.py` (which verifies the 576 B VK parity across all 3 verifiers + `ceremony verify`), run all 4-language test suites + 24-suite `litesvm_e2e`, and execute the 2-commit verifiable program upgrade via [`scripts/upgrade-program.sh`](../scripts/README.md).

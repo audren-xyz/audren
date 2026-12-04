@@ -2,7 +2,7 @@
   "address": "AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3",
   "metadata": {
     "name": "audren",
-    "version": "1.6.0",
+    "version": "1.7.0",
     "spec": "0.1.0",
     "description": "Audren \u2014 Global Multi-Asset Shielded Pool (BN254 Groth16) and Protocol-Agnostic DeFi Execution Program on Solana (Pinocchio + sBPFv3).",
     "repository": "https://github.com/audren-xyz/audren"
@@ -189,7 +189,7 @@
     {
       "name": "deposit",
       "docs": [
-        "Unified deposit for Native SOL (via DEPOSIT_FLAG_NATIVE_SOL + SyncNative into WSOL vault ATA) and Classic SPL / Token-2022 (net TransferFee + active TransferHook) into canonical vault_auth ATA, updating GlobalRootHistory atomically inline."
+        "Unified deposit for Native SOL (via DEPOSIT_FLAG_NATIVE_SOL + SyncNative into WSOL vault ATA) and Classic SPL / Token-2022 (net TransferFee + active TransferHook) into canonical vault_auth ATA, supporting opt-in separate rent_payer for 0-lamport read-only PDA/gasless deposits (DEPOSIT_FLAG_SEPARATE_RENT_PAYER), opt-in on-chain AUD1DYN1 dynamic memo stamping (DEPOSIT_FLAG_DYNAMIC_MEMO), and inline GlobalRootHistory update."
       ],
       "discriminator": [
         3
@@ -275,6 +275,12 @@
           "name": "next_memo_page",
           "writable": true,
           "signer": false,
+          "optional": true
+        },
+        {
+          "name": "rent_payer",
+          "writable": true,
+          "signer": true,
           "optional": true
         }
       ],
@@ -884,6 +890,60 @@
           }
         }
       ]
+    },
+    {
+      "name": "archive_root",
+      "docs": [
+        "Permissionless, caller-funded, pause-exempt, idempotent instruction creating a permanent 64 B RootCheckpoint (AUD1CP01) PDA for any super_root currently present in GlobalRootHistory (keeps GlobalRootHistory read-only for zero write-lock contention; scans both rings if hinted ring_idx shifted in flight)."
+      ],
+      "discriminator": [
+        10
+      ],
+      "accounts": [
+        {
+          "name": "payer",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "roots",
+          "writable": false,
+          "signer": false
+        },
+        {
+          "name": "root_checkpoint",
+          "writable": true,
+          "signer": false
+        },
+        {
+          "name": "system_program",
+          "writable": false,
+          "signer": false
+        }
+      ],
+      "args": [
+        {
+          "name": "pool_id",
+          "type": "u32"
+        },
+        {
+          "name": "ring_kind",
+          "type": "u8"
+        },
+        {
+          "name": "ring_idx",
+          "type": "u8"
+        },
+        {
+          "name": "expected_super_root",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        }
+      ]
     }
   ],
   "accounts": [
@@ -1013,6 +1073,19 @@
         49,
         86,
         71,
+        48,
+        49
+      ]
+    },
+    {
+      "name": "RootCheckpoint",
+      "discriminator": [
+        65,
+        85,
+        68,
+        49,
+        67,
+        80,
         48,
         49
       ]
@@ -1782,6 +1855,59 @@
                 8
               ]
             }
+          }
+        ]
+      }
+    },
+    {
+      "name": "RootCheckpoint",
+      "docs": [
+        "Permanent, permissionless, pause-exempt historical super_root checkpoint (64 B) enabling indefinitely verifiable Mode 3 holdings proofs after ring rotation."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "version",
+            "type": "u8"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          },
+          {
+            "name": "ring_kind",
+            "type": "u8"
+          },
+          {
+            "name": "pad",
+            "type": {
+              "array": [
+                "u8",
+                1
+              ]
+            }
+          },
+          {
+            "name": "pool_id",
+            "type": "u32"
+          },
+          {
+            "name": "super_root",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "root_slot",
+            "type": "u64"
+          },
+          {
+            "name": "archived_slot",
+            "type": "u64"
           }
         ]
       }

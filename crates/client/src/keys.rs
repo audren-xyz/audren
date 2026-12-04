@@ -944,6 +944,68 @@ pub fn prepare_dynamic_self_note_memo(
     Ok((dyn_tweak, dyn_blinding, head, dyn_mask))
 }
 
+/// Prepared dynamic-memo deposit payload ready for `Deposit` (`Tag 3`) with
+/// `DEPOSIT_FLAG_DYNAMIC_MEMO` (`0x20`). The `106 B` `dynamic_memo_input_106` carries
+/// `dyn_memo_head_34 (view_tag || epk) || dyn_mask_72`; the on-chain program XOR-masks
+/// `AUD1DYN1 || committed_amount_le8 || mint_32 || [0; 24]` onto `dyn_mask_72` using the actual
+/// post-transfer net vault balance delta (solving Token-2022 `TransferFeeConfig` and CPI
+/// dynamic-amount deposits without knowing `committed_amount` at proof/builder time).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DynamicDepositPrep {
+    pub stealth_owner: Fr,
+    pub blinding: Fr,
+    pub dyn_memo_head_34: [u8; DYN_MEMO_HEAD_LEN],
+    pub dyn_mask_72: [u8; MEMO_CT_LEN],
+    pub dynamic_memo_input_106: [u8; MEMO_ENTRY_WIRE_LEN],
+}
+
+/// Prepare a third-party dynamic-memo `Deposit` (`DEPOSIT_FLAG_DYNAMIC_MEMO`) addressed to any
+/// BIP-350 Bech32m `aud1...` address. Uses X25519 key agreement with `recipient.view_pk` and
+/// computes `stealth_owner = derive_stealth_owner(recipient.spend_pk, dyn_tweak)`.
+pub fn prepare_dynamic_deposit_for_recipient(
+    recipient_address: &str,
+    eph_secret_32: [u8; 32],
+) -> Result<DynamicDepositPrep, ClientError> {
+    let addr = AudrenAddress::decode(recipient_address)?;
+    let spend_pk = fr_from_be_bytes_strict(&addr.spend_pk)
+        .ok_or(ClientError::InvalidFieldElement)?;
+    let (dyn_tweak, blinding, dyn_memo_head_34, dyn_mask_72) =
+        prepare_dynamic_note_memo(&addr.view_pk, eph_secret_32)?;
+    let stealth_owner = derive_stealth_owner(spend_pk, dyn_tweak);
+    let mut dynamic_memo_input_106 = [0u8; MEMO_ENTRY_WIRE_LEN];
+    dynamic_memo_input_106[0..DYN_MEMO_HEAD_LEN].copy_from_slice(&dyn_memo_head_34);
+    dynamic_memo_input_106[DYN_MEMO_HEAD_LEN..MEMO_ENTRY_WIRE_LEN].copy_from_slice(&dyn_mask_72);
+    Ok(DynamicDepositPrep {
+        stealth_owner,
+        blinding,
+        dyn_memo_head_34,
+        dyn_mask_72,
+        dynamic_memo_input_106,
+    })
+}
+
+/// Prepare a post-quantum symmetric (`nk`-keyed) dynamic-memo self-`Deposit`
+/// (`DEPOSIT_FLAG_DYNAMIC_MEMO`) for the wallet's own keys.
+pub fn prepare_dynamic_self_deposit(
+    keys: &AudrenKeys,
+    rand_32: [u8; 32],
+) -> Result<DynamicDepositPrep, ClientError> {
+    let nk_be = Zeroizing::new(fr_to_be_bytes(&keys.nk));
+    let (dyn_tweak, blinding, dyn_memo_head_34, dyn_mask_72) =
+        prepare_dynamic_self_note_memo(&nk_be, rand_32)?;
+    let stealth_owner = derive_stealth_owner(keys.spend_pk, dyn_tweak);
+    let mut dynamic_memo_input_106 = [0u8; MEMO_ENTRY_WIRE_LEN];
+    dynamic_memo_input_106[0..DYN_MEMO_HEAD_LEN].copy_from_slice(&dyn_memo_head_34);
+    dynamic_memo_input_106[DYN_MEMO_HEAD_LEN..MEMO_ENTRY_WIRE_LEN].copy_from_slice(&dyn_mask_72);
+    Ok(DynamicDepositPrep {
+        stealth_owner,
+        blinding,
+        dyn_memo_head_34,
+        dyn_mask_72,
+        dynamic_memo_input_106,
+    })
+}
+
 /// Public fixed RFC 7748 clamped Curve25519 scalar `8 * (2^251 + 1)` (`gcd(2^251 + 1, L) = 1`
 /// and `gcd(2^251 + 1, L_twist) = 1`): multiplying any 32-byte Montgomery u-coordinate by this
 /// scalar maps all 12 low-order points (curve + twist) to `None` and maps any two non-zero

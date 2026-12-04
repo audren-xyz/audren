@@ -34,6 +34,7 @@ import {
   NUM_LANES,
 } from './constants.js';
 import type { FullViewingKey } from './keys.js';
+import { parseAudrenAddress } from './pda.js';
 import {
   bytes32ToFrMasked,
   computeNoteCommitment,
@@ -721,6 +722,98 @@ export function prepareDynamicSelfNoteMemo(
     selfMemoKey.fill(0);
     shared?.fill(0);
   }
+}
+
+export interface DynamicDepositPrep {
+  stealthOwner: bigint;
+  stealthOwnerBytes: Uint8Array;
+  blinding: bigint;
+  blindingBytes: Uint8Array;
+  dynMemoHead34: Uint8Array;
+  dynMask72: Uint8Array;
+  dynamicMemoInput106: Uint8Array;
+}
+
+/**
+ * Prepare a third-party dynamic-memo `Deposit` (`DEPOSIT_FLAG_DYNAMIC_MEMO = 0x20`) addressed to
+ * any BIP-350 Bech32m `aud1...` address. Passes `dynamicMemoInput106` straight into
+ * `buildDepositInstruction({ ..., dynamicMemo: true })` so the on-chain program XOR-masks the
+ * actual post-transfer net vault balance delta (solving Token-2022 `TransferFeeConfig` and CPI
+ * dynamic-amount deposits without knowing `committed_amount` ahead of time).
+ */
+export function prepareDynamicDepositForRecipient(
+  recipientAddress: string,
+  ephSecret32: Uint8Array,
+): DynamicDepositPrep {
+  const addr = parseAudrenAddress(recipientAddress);
+  const spendPkFr = frFromBeBytesStrict(addr.spendPk);
+  const { tweak, blinding, dynHead34, dynMask72 } = prepareDynamicNoteMemo(
+    addr.viewPk,
+    ephSecret32,
+  );
+  const stealthOwner = deriveStealthOwner(spendPkFr, tweak);
+  const stealthOwnerBytes = frToBeBytes(stealthOwner);
+  const blindingBytes = frToBeBytes(blinding);
+  const dynamicMemoInput106 = new Uint8Array(MEMO_ENTRY_WIRE_LEN);
+  dynamicMemoInput106.set(dynHead34, 0);
+  dynamicMemoInput106.set(dynMask72, DYN_MEMO_HEAD_LEN);
+  return attachMemoRedaction(
+    {
+      stealthOwner,
+      stealthOwnerBytes,
+      blinding,
+      blindingBytes,
+      dynMemoHead34: dynHead34,
+      dynMask72,
+      dynamicMemoInput106,
+    },
+    () => ({
+      stealthOwner: '<REDACTED>',
+      blinding: '<REDACTED>',
+      dynMemoHead34Bytes: dynHead34.byteLength,
+      dynMask72: '<REDACTED>',
+      dynamicMemoInput106: '<REDACTED>',
+    }),
+    'DynamicDepositPrep',
+  );
+}
+
+/**
+ * Prepare a post-quantum symmetric (`nk`-keyed) dynamic-memo self-`Deposit`
+ * (`DEPOSIT_FLAG_DYNAMIC_MEMO = 0x20`) for the wallet's own keys.
+ */
+export function prepareDynamicSelfDeposit(
+  spendPk: bigint | Uint8Array,
+  nk: Uint8Array,
+  rand32: Uint8Array,
+): DynamicDepositPrep {
+  const spendPkFr = typeof spendPk === 'bigint' ? spendPk : frFromBeBytesStrict(spendPk);
+  const { tweak, blinding, dynHead34, dynMask72 } = prepareDynamicSelfNoteMemo(nk, rand32);
+  const stealthOwner = deriveStealthOwner(spendPkFr, tweak);
+  const stealthOwnerBytes = frToBeBytes(stealthOwner);
+  const blindingBytes = frToBeBytes(blinding);
+  const dynamicMemoInput106 = new Uint8Array(MEMO_ENTRY_WIRE_LEN);
+  dynamicMemoInput106.set(dynHead34, 0);
+  dynamicMemoInput106.set(dynMask72, DYN_MEMO_HEAD_LEN);
+  return attachMemoRedaction(
+    {
+      stealthOwner,
+      stealthOwnerBytes,
+      blinding,
+      blindingBytes,
+      dynMemoHead34: dynHead34,
+      dynMask72,
+      dynamicMemoInput106,
+    },
+    () => ({
+      stealthOwner: '<REDACTED>',
+      blinding: '<REDACTED>',
+      dynMemoHead34Bytes: dynHead34.byteLength,
+      dynMask72: '<REDACTED>',
+      dynamicMemoInput106: '<REDACTED>',
+    }),
+    'DynamicSelfDepositPrep',
+  );
 }
 
 const KDF_DOMAIN_HIT_DEDUP = 'audren/v1/hit_dedup';

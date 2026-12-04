@@ -3438,12 +3438,20 @@ fn cmp_note_desc(a: &OwnedNote, b: &OwnedNote) -> std::cmp::Ordering {
         .then_with(|| a.lane_id.cmp(&b.lane_id))
 }
 
-fn normalize_same_mint_notes(same_mint_notes: &[OwnedNote]) -> Vec<OwnedNote> {
+fn normalize_same_mint_notes_excluding(
+    same_mint_notes: &[OwnedNote],
+    exclude_nullifiers: &[[u8; 32]],
+) -> Vec<OwnedNote> {
     let mut seen = std::collections::BTreeSet::new();
+    let excluded: std::collections::BTreeSet<[u8; 32]> =
+        exclude_nullifiers.iter().copied().collect();
     let mut target_mint: Option<[u8; 32]> = None;
     let mut out = Vec::with_capacity(same_mint_notes.len());
     for n in same_mint_notes {
-        if n.spent {
+        if n.spent || n.amount == 0 {
+            continue;
+        }
+        if !excluded.is_empty() && excluded.contains(&n.nullifier) {
             continue;
         }
         let mint = *target_mint.get_or_insert(n.mint);
@@ -3457,10 +3465,29 @@ fn normalize_same_mint_notes(same_mint_notes: &[OwnedNote]) -> Vec<OwnedNote> {
     out
 }
 
+fn normalize_same_mint_notes(same_mint_notes: &[OwnedNote]) -> Vec<OwnedNote> {
+    normalize_same_mint_notes_excluding(same_mint_notes, &[])
+}
+
+/// Select 1 or 2 same-mint unspent notes covering `required_amount` under `strategy`,
+/// skipping any notes whose `nullifier` appears in `exclude_nullifiers` (e.g., pending in-flight
+/// spends in an application wallet) and ignoring `amount == 0`, spent, or mismatched-mint notes.
+pub fn select_input_notes_excluding(
+    same_mint_notes: &[OwnedNote],
+    required_amount: u64,
+    strategy: NoteSelectionStrategy,
+    preferred_note: Option<&OwnedNote>,
+    stable_lane_counts: Option<&[u64]>,
+    exclude_nullifiers: &[[u8; 32]],
+) -> Option<Vec<OwnedNote>> {
+    let normalized = normalize_same_mint_notes_excluding(same_mint_notes, exclude_nullifiers);
+    select_input_notes_normalized(normalized, required_amount, strategy, preferred_note, stable_lane_counts)
+}
+
 /// Select 1 or 2 same-mint unspent notes covering `required_amount` under `strategy`.
-/// Deduplicates identical `(pool_id, lane_id, leaf_index)` coordinates and ignores spent or
-/// mismatched-mint notes. Returns `None` when `required_amount` exceeds the largest 2-note pair
-/// (or when `same_mint_notes` has no unspent notes).
+/// Deduplicates identical `(pool_id, lane_id, leaf_index)` coordinates and ignores `amount == 0`,
+/// spent, or mismatched-mint notes. Returns `None` when `required_amount` exceeds the largest
+/// 2-note pair (or when `same_mint_notes` has no unspent non-zero notes).
 pub fn select_input_notes(
     same_mint_notes: &[OwnedNote],
     required_amount: u64,
@@ -3469,6 +3496,16 @@ pub fn select_input_notes(
     stable_lane_counts: Option<&[u64]>,
 ) -> Option<Vec<OwnedNote>> {
     let normalized = normalize_same_mint_notes(same_mint_notes);
+    select_input_notes_normalized(normalized, required_amount, strategy, preferred_note, stable_lane_counts)
+}
+
+fn select_input_notes_normalized(
+    normalized: Vec<OwnedNote>,
+    required_amount: u64,
+    strategy: NoteSelectionStrategy,
+    preferred_note: Option<&OwnedNote>,
+    stable_lane_counts: Option<&[u64]>,
+) -> Option<Vec<OwnedNote>> {
     if normalized.is_empty() {
         return None;
     }
@@ -3623,15 +3660,17 @@ pub fn select_input_notes(
     }
 }
 
-/// Plan disjoint 2->1 merge pairs (up to `max_pairs`, clamped to `1..=4`), deduplicating notes,
-/// skipping spent/mismatched-mint entries, and skipping pairs whose sum would overflow `u64::MAX`.
-pub fn plan_consolidation_pairs(
+/// Plan disjoint 2->1 merge pairs (up to `max_pairs`, clamped to `1..=4`), excluding any
+/// nullifiers in `exclude_nullifiers`, deduplicating notes, skipping spent/zero-amount/mismatched
+/// entries, and skipping pairs whose sum would overflow `u64::MAX`.
+pub fn plan_consolidation_pairs_excluding(
     same_mint_notes: &[OwnedNote],
     max_pairs: usize,
     stable_lane_counts: Option<&[u64]>,
+    exclude_nullifiers: &[[u8; 32]],
 ) -> Vec<(OwnedNote, OwnedNote)> {
     let cap = max_pairs.clamp(1, 4);
-    let mut sorted = normalize_same_mint_notes(same_mint_notes);
+    let mut sorted = normalize_same_mint_notes_excluding(same_mint_notes, exclude_nullifiers);
     sorted.sort_by(|a, b| {
         let sa = if is_note_epoch_settled(a, stable_lane_counts) { 0u8 } else { 1u8 };
         let sb = if is_note_epoch_settled(b, stable_lane_counts) { 0u8 } else { 1u8 };
@@ -3650,6 +3689,16 @@ pub fn plan_consolidation_pairs(
     pairs
 }
 
+/// Plan disjoint 2->1 merge pairs (up to `max_pairs`, clamped to `1..=4`), deduplicating notes,
+/// skipping spent/zero-amount/mismatched-mint entries, and skipping pairs whose sum would overflow `u64::MAX`.
+pub fn plan_consolidation_pairs(
+    same_mint_notes: &[OwnedNote],
+    max_pairs: usize,
+    stable_lane_counts: Option<&[u64]>,
+) -> Vec<(OwnedNote, OwnedNote)> {
+    plan_consolidation_pairs_excluding(same_mint_notes, max_pairs, stable_lane_counts, &[])
+}
+
 /// Plan a single-tx or multi-note consolidation-then-spend execution for `required_amount`.
 pub fn plan_multi_note_spend(
     same_mint_notes: &[OwnedNote],
@@ -3659,7 +3708,7 @@ pub fn plan_multi_note_spend(
     stable_lane_counts: Option<&[u64]>,
     max_batch_pairs: usize,
 ) -> SpendPlan {
-    plan_multi_note_spend_with_fee(
+    plan_multi_note_spend_with_fee_excluding(
         same_mint_notes,
         required_amount,
         strategy,
@@ -3667,6 +3716,7 @@ pub fn plan_multi_note_spend(
         stable_lane_counts,
         max_batch_pairs,
         0,
+        &[],
     )
 }
 
@@ -3682,7 +3732,32 @@ pub fn plan_multi_note_spend_with_fee(
     max_batch_pairs: usize,
     consolidation_fee_per_tx: u64,
 ) -> SpendPlan {
-    let normalized = normalize_same_mint_notes(same_mint_notes);
+    plan_multi_note_spend_with_fee_excluding(
+        same_mint_notes,
+        required_amount,
+        strategy,
+        preferred_note,
+        stable_lane_counts,
+        max_batch_pairs,
+        consolidation_fee_per_tx,
+        &[],
+    )
+}
+
+/// Plan a single-tx or multi-note consolidation-then-spend execution while excluding pending
+/// in-flight note nullifiers (`exclude_nullifiers`) so concurrent spends never double-pick a note.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_multi_note_spend_with_fee_excluding(
+    same_mint_notes: &[OwnedNote],
+    required_amount: u64,
+    strategy: NoteSelectionStrategy,
+    preferred_note: Option<&OwnedNote>,
+    stable_lane_counts: Option<&[u64]>,
+    max_batch_pairs: usize,
+    consolidation_fee_per_tx: u64,
+    exclude_nullifiers: &[[u8; 32]],
+) -> SpendPlan {
+    let normalized = normalize_same_mint_notes_excluding(same_mint_notes, exclude_nullifiers);
     let total_available_u128: u128 = normalized.iter().map(|n| n.amount as u128).sum();
     let total_available: u64 = total_available_u128.min(u64::MAX as u128) as u64;
 

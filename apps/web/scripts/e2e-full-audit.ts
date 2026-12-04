@@ -260,10 +260,10 @@ async function main() {
   )
   if (forgedAmountOk) throw new Error('SelectiveDisclosureProof failed to reject amount > u64::MAX')
 
-  // Verify v1.6.0 register, canonical rootsPda, GlobalRootHistory decoder + selector,
+  // Verify v1.7.0 register, canonical rootsPda, GlobalRootHistory decoder + selector,
   // frozen Pool #0 ALTs (73 entries each), prover-worker.js, tight CU limits, & v0 ALT compression <= 1,232 B
-  if (AUDREN.version !== '1.6.0' || AUDREN.releaseTag !== 'v1.6.0') {
-    throw new Error(`Expected AUDREN version 1.6.0 / v1.6.0, got ${AUDREN.version} / ${AUDREN.releaseTag}`)
+  if (AUDREN.version !== '1.7.0' || AUDREN.releaseTag !== 'v1.7.0') {
+    throw new Error(`Expected AUDREN version 1.7.0 / v1.7.0, got ${AUDREN.version} / ${AUDREN.releaseTag}`)
   }
   const derivedRoots = deriveRootsPdaSync(0, AUDREN_PROGRAM_ID)
   if (derivedRoots.address !== AUDREN.rootsPda || derivedRoots.bump !== 254) {
@@ -1779,7 +1779,7 @@ async function main() {
   }
 
   console.log(
-    `Audren v1.6.0 full crypto + GlobalRootHistory + Bech32m + Pool #0 ALT (${v0Wire.byteLength} B v0) + Worker CSRF/headers/OpenPage23/Layer1-Screening/Lighthouse/Kamino-DeFi/6-Aggregator-Router + VaultStorage-nkV2 + WASM prover audit PASSED (192 B Groth16 in ${ms} ms)`,
+    `Audren v1.7.0 full crypto + GlobalRootHistory + Bech32m + Pool #0 ALT (${v0Wire.byteLength} B v0) + Worker CSRF/headers/OpenPage23/Layer1-Screening/Lighthouse/Kamino-DeFi/6-Aggregator-Router + VaultStorage-nkV2 + WASM prover audit PASSED (192 B Groth16 in ${ms} ms)`,
   )
 }
 

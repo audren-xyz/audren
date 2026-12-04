@@ -4,12 +4,12 @@
 //! and `audren-client` with zero duplicated cryptography and zero transcript drift:
 //! 1. Keys, BIP-350 Bech32m `aud1...` stealth addresses, Mode 2 `FullViewingKey`,
 //!    and deterministic `DefiSessionKeypair`
-//! 2. Canonical 14 `audren_*` PDAs, ATA derivation, and zero-copy account decoders (including
-//!    `PoolGuardian` & `VaultGuard` rolling outflow cap evaluation)
+//! 2. Canonical 15 `audren_*` PDAs, ATA derivation, and zero-copy account decoders (including
+//!    `PoolGuardian`, `VaultGuard`, and `RootCheckpoint`)
 //! 3. Zero-indexer `CompactWalletStore`, PQ symmetric self-memos (`HKDF(nk)`), and versioned
 //!    `106 B` AEAD memo encryption/decryption
-//! 4. Local BN254 Groth16 proving (`17,861` R1CS) and all 10 v1 instruction builders (`0x00..=0x09`,
-//!    including permissionless `TripSoundnessCanary`)
+//! 4. Local BN254 Groth16 proving (`17,861` R1CS) and all 11 v1 instruction builders (`0x00..=0x0A`,
+//!    including `TripSoundnessCanary` and `ArchiveRoot`)
 //! 5. Mode 1 `SelectiveDisclosureProof` verification (1 Poseidon check, zero keys revealed)
 //! 6. Mode 3 `ThresholdBalanceProof` (`audren-balance-proof/v1`) planning, 1-call store proving,
 //!    offline/on-chain verification, stateless Gateway challenge derivation, and compact HTTP header codecs
@@ -36,30 +36,35 @@ use audren_client::{
         verify_groth16_proof_192 as rust_verify_groth16_proof_192,
         verify_threshold_balance_proof_crypto as rust_verify_threshold_balance_proof_crypto,
         verify_threshold_balance_proof_on_chain as rust_verify_threshold_balance_proof_on_chain,
+        verify_threshold_balance_proof_on_chain_with_checkpoints as rust_verify_threshold_balance_proof_on_chain_with_checkpoints,
         BalanceProofVerifyExpectation as RustBalanceProofVerifyExpectation,
         ProveHoldingsParams as RustProveHoldingsParams,
+        RootVerificationSource as RustRootVerificationSource,
         ThresholdBalanceProof as RustThresholdBalanceProof,
     },
     instructions::{
         compute_page_rollovers,
         compute_soundness_canary_public_input as rust_compute_soundness_canary_public_input,
         deterministic_note_rent_fee, plan_auto_open_pages as rust_plan_auto_open_pages,
+        recommended_cu_limit_archive_root as rust_recommended_cu_limit_archive_root,
         recommended_cu_limit_deposit_with_bumps as rust_recommended_cu_limit_deposit_with_bumps,
         recommended_cu_limit_exec_via_escrow_with_bumps as rust_recommended_cu_limit_exec_via_escrow_with_bumps,
         recommended_cu_limit_open_page_with_bumps as rust_recommended_cu_limit_open_page_with_bumps,
         recommended_cu_limit_transact_with_bumps as rust_recommended_cu_limit_transact_with_bumps,
         recommended_cu_limit_trip_soundness_canary as rust_recommended_cu_limit_trip_soundness_canary,
-        try_build_deposit, try_build_exec_via_escrow_v2, try_build_init_lane, try_build_init_pool,
-        try_build_init_root_history, try_build_open_page, try_build_set_paused, try_build_transact,
-        try_build_trip_soundness_canary, try_build_update_pool, try_compute_exec_ctx_hash_v2,
-        try_compute_transact_ctx_hash, AudrenAccountMeta, AudrenInstruction,
-        ExecCtxWritableAccounts, ExecViaEscrowOptions, UpdatePoolAction,
+        try_build_archive_root, try_build_deposit_with_options, try_build_exec_via_escrow_v2,
+        try_build_init_lane, try_build_init_pool, try_build_init_root_history, try_build_open_page,
+        try_build_set_paused, try_build_transact, try_build_trip_soundness_canary,
+        try_build_update_pool, try_compute_exec_ctx_hash_v2, try_compute_transact_ctx_hash,
+        AudrenAccountMeta, AudrenInstruction, ExecCtxWritableAccounts, ExecViaEscrowOptions,
+        UpdatePoolAction,
     },
     keys::{
         check_memo_view_tag as rust_check_view_tag, derive_decoy_key as rust_derive_decoy_key,
         derive_self_memo_key as rust_derive_self_memo_key,
         encrypt_note_memo_with_payment_id as rust_encrypt_memo_with_pid,
         encrypt_self_note_memo_with_payment_id as rust_encrypt_self_memo_with_pid,
+        prepare_dynamic_deposit_for_recipient as rust_prepare_dynamic_deposit_for_recipient,
         prepare_dynamic_note_memo as rust_prepare_dyn_memo,
         prepare_dynamic_self_note_memo as rust_prepare_dyn_self_memo,
         try_decrypt_and_verify_memo_entry as rust_decrypt_memo, AudrenAddress, AudrenKeys,
@@ -71,8 +76,9 @@ use audren_client::{
         derive_lane_rent_pda as rust_derive_lane_rent_pda, derive_memo_pda as rust_derive_memo_pda,
         derive_nf_page_pda as rust_derive_nf_page_pda,
         derive_nullifier_pda as rust_derive_nullifier_pda,
-        derive_pool_pda as rust_derive_pool_pda, derive_roots_pda as rust_derive_roots_pda,
-        derive_subroot_pda as rust_derive_subroot_pda,
+        derive_pool_pda as rust_derive_pool_pda,
+        derive_root_checkpoint_pda as rust_derive_root_checkpoint_pda,
+        derive_roots_pda as rust_derive_roots_pda, derive_subroot_pda as rust_derive_subroot_pda,
         derive_subtree_pda as rust_derive_subtree_pda, derive_unwrap_pda as rust_derive_unwrap_pda,
         derive_vault_auth_pda as rust_derive_vault_auth_pda,
         derive_vault_guard_pda as rust_derive_vault_guard_pda,
@@ -91,7 +97,7 @@ use audren_client::{
     },
     store::{
         plan_consolidation_pairs as rust_plan_consolidation_pairs,
-        plan_multi_note_spend_with_fee as rust_plan_multi_note_spend_with_fee,
+        plan_multi_note_spend_with_fee_excluding as rust_plan_multi_note_spend_with_fee_excluding,
         select_input_notes as rust_select_input_notes, CompactWalletStore,
         NoteSelectionStrategy as RustNoteSelectionStrategy, SpendPlan as RustSpendPlan,
     },
@@ -103,8 +109,8 @@ use audren_core::{
         OPEN_PAGE_KIND_SUBTREE,
     },
     layout::{
-        PoolGuardian, VaultGuard, DYN_MEMO_HEAD_LEN, MEMO_CT_LEN, MEMO_ENTRY_WIRE_LEN,
-        MEMO_PAYMENT_ID_LEN,
+        PoolGuardian, RootCheckpoint, VaultGuard, DYN_MEMO_HEAD_LEN, MEMO_CT_LEN,
+        MEMO_ENTRY_WIRE_LEN, MEMO_PAYMENT_ID_LEN,
     },
     AUDREN_PROGRAM_ID, NUM_ESCROW_SHARDS, NUM_LANES, PROTOCOL_VERSION,
 };
@@ -845,6 +851,85 @@ pub fn derive_roots_pda(program_id: String, pool_id: u32) -> Result<FfiPdaResult
     Ok(FfiPdaResult {
         address: a.to_string(),
         bump: b,
+    })
+}
+
+#[uniffi::export]
+pub fn derive_root_checkpoint_pda(
+    program_id: String,
+    pool_id: u32,
+    super_root: Vec<u8>,
+) -> Result<FfiPdaResult, AudrenFfiError> {
+    let sr = to_arr::<32>(&super_root, "super_root")?;
+    let (a, b) = rust_derive_root_checkpoint_pda(&parse_addr(&program_id, "program_id")?, pool_id, &sr);
+    Ok(FfiPdaResult {
+        address: a.to_string(),
+        bump: b,
+    })
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct FfiRootCheckpoint {
+    pub version: u8,
+    pub bump: u8,
+    pub ring_kind: u8,
+    pub pool_id: u32,
+    pub super_root: Vec<u8>,
+    pub root_slot: u64,
+    pub archived_slot: u64,
+}
+
+#[uniffi::export]
+pub fn decode_root_checkpoint(data: Vec<u8>) -> Result<FfiRootCheckpoint, AudrenFfiError> {
+    let cp = RootCheckpoint::decode(&data).ok_or_else(|| AudrenFfiError::InvalidInput {
+        reason: "invalid RootCheckpoint (AUD1CP01) account data".into(),
+    })?;
+    Ok(FfiRootCheckpoint {
+        version: cp.version,
+        bump: cp.bump,
+        ring_kind: cp.ring_kind,
+        pool_id: cp.pool_id,
+        super_root: cp.super_root.to_vec(),
+        root_slot: cp.root_slot,
+        archived_slot: cp.archived_slot,
+    })
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct FfiDynamicDepositPrep {
+    pub stealth_owner: Vec<u8>,
+    pub blinding: Vec<u8>,
+    pub dyn_memo_head_34: Vec<u8>,
+    pub dyn_mask_72: Vec<u8>,
+    pub dynamic_memo_input_106: Vec<u8>,
+}
+
+impl std::fmt::Debug for FfiDynamicDepositPrep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FfiDynamicDepositPrep")
+            .field("stealth_owner", &format!("<{}B>", self.stealth_owner.len()))
+            .field("blinding", &"<REDACTED>")
+            .field("dyn_memo_head_34", &format!("<{}B>", self.dyn_memo_head_34.len()))
+            .field("dyn_mask_72", &"<REDACTED>")
+            .field("dynamic_memo_input_106", &"<REDACTED>")
+            .finish()
+    }
+}
+
+#[uniffi::export]
+pub fn prepare_dynamic_deposit_for_recipient_ffi(
+    recipient_address: String,
+    eph_secret_32: Vec<u8>,
+) -> Result<FfiDynamicDepositPrep, AudrenFfiError> {
+    let eph_vec = Zeroizing::new(eph_secret_32);
+    let eph = Zeroizing::new(to_arr::<32>(&eph_vec, "eph_secret_32")?);
+    let prep = rust_prepare_dynamic_deposit_for_recipient(&recipient_address, *eph)?;
+    Ok(FfiDynamicDepositPrep {
+        stealth_owner: fr_to_be_bytes(&prep.stealth_owner).to_vec(),
+        blinding: fr_to_be_bytes(&prep.blinding).to_vec(),
+        dyn_memo_head_34: prep.dyn_memo_head_34.to_vec(),
+        dyn_mask_72: prep.dyn_mask_72.to_vec(),
+        dynamic_memo_input_106: prep.dynamic_memo_input_106.to_vec(),
     })
 }
 
@@ -1640,6 +1725,10 @@ pub struct FfiDepositParams {
     pub blinding: Vec<u8>,
     pub memo_106: Vec<u8>,
     pub transfer_hook_accounts: Vec<FfiAccountMeta>,
+    #[uniffi(default = None)]
+    pub rent_payer: Option<String>,
+    #[uniffi(default = false)]
+    pub dynamic_memo: bool,
 }
 
 impl std::fmt::Debug for FfiDepositParams {
@@ -1653,6 +1742,8 @@ impl std::fmt::Debug for FfiDepositParams {
             .field("native_sol", &self.native_sol)
             .field("fee_from_amount", &self.fee_from_amount)
             .field("amount", &self.amount)
+            .field("rent_payer", &self.rent_payer)
+            .field("dynamic_memo", &self.dynamic_memo)
             .field("blinding", &"<REDACTED>")
             .finish()
     }
@@ -1668,7 +1759,11 @@ pub fn build_deposit_ix(params: FfiDepositParams) -> Result<FfiInstruction, Audr
         .ok_or(ClientError::InvalidFieldElement)?;
     let m = to_arr::<MEMO_ENTRY_WIRE_LEN>(&params.memo_106, "memo_106")?;
     let hooks = to_audren_metas(&params.transfer_hook_accounts)?;
-    Ok(from_audren_ix(try_build_deposit(
+    let rent_payer = match params.rent_payer.as_deref() {
+        Some(rp) => Some(parse_addr(rp, "rent_payer")?),
+        None => None,
+    };
+    Ok(from_audren_ix(try_build_deposit_with_options(
         parse_addr(&params.program_id, "program_id")?,
         parse_addr(&params.depositor, "depositor")?,
         params.pool_id,
@@ -1688,8 +1783,35 @@ pub fn build_deposit_ix(params: FfiDepositParams) -> Result<FfiInstruction, Audr
         st,
         bl,
         &m,
+        rent_payer,
+        params.dynamic_memo,
         &hooks,
     )?))
+}
+
+#[uniffi::export]
+pub fn build_archive_root_ix(
+    program_id: String,
+    payer: String,
+    pool_id: u32,
+    ring_kind: u8,
+    ring_idx: u8,
+    expected_super_root: Vec<u8>,
+) -> Result<FfiInstruction, AudrenFfiError> {
+    let sr = to_arr::<32>(&expected_super_root, "expected_super_root")?;
+    Ok(from_audren_ix(try_build_archive_root(
+        parse_addr(&program_id, "program_id")?,
+        parse_addr(&payer, "payer")?,
+        pool_id,
+        ring_kind,
+        ring_idx,
+        &sr,
+    )?))
+}
+
+#[uniffi::export]
+pub fn recommended_cu_limit_archive_root_ffi() -> u32 {
+    rust_recommended_cu_limit_archive_root()
 }
 
 #[uniffi::export]
@@ -2287,7 +2409,8 @@ fn load_unspent_same_mint_notes(
         .collect())
 }
 
-#[uniffi::export(default(consolidation_fee_per_tx = 0))]
+#[allow(clippy::too_many_arguments)]
+#[uniffi::export(default(consolidation_fee_per_tx = 0, exclude_nullifiers = None))]
 pub fn plan_multi_note_spend_ffi(
     store_json: String,
     mint_b58: String,
@@ -2296,9 +2419,17 @@ pub fn plan_multi_note_spend_ffi(
     stable_lane_counts: Option<Vec<u64>>,
     max_batch_pairs: u32,
     consolidation_fee_per_tx: u64,
+    exclude_nullifiers: Option<Vec<Vec<u8>>>,
 ) -> Result<FfiSpendPlan, AudrenFfiError> {
     let store_json = Zeroizing::new(store_json);
     let same_mint = load_unspent_same_mint_notes(&store_json, &mint_b58)?;
+    let mut excluded: Vec<[u8; 32]> = Vec::new();
+    if let Some(nfs) = exclude_nullifiers {
+        excluded.reserve(nfs.len());
+        for nf in nfs {
+            excluded.push(to_arr::<32>(&nf, "exclude_nullifiers[]")?);
+        }
+    }
     let rust_strategy = match strategy {
         FfiNoteSelectionStrategy::PrivacyConsolidate => {
             RustNoteSelectionStrategy::PrivacyConsolidate
@@ -2306,7 +2437,7 @@ pub fn plan_multi_note_spend_ffi(
         FfiNoteSelectionStrategy::Economy => RustNoteSelectionStrategy::Economy,
         FfiNoteSelectionStrategy::LargestFirst => RustNoteSelectionStrategy::LargestFirst,
     };
-    let plan = rust_plan_multi_note_spend_with_fee(
+    let plan = rust_plan_multi_note_spend_with_fee_excluding(
         &same_mint,
         required_amount,
         rust_strategy,
@@ -2314,6 +2445,7 @@ pub fn plan_multi_note_spend_ffi(
         stable_lane_counts.as_deref(),
         max_batch_pairs as usize,
         consolidation_fee_per_tx,
+        &excluded,
     );
     Ok(match plan {
         RustSpendPlan::Ready {
@@ -2564,7 +2696,29 @@ pub struct FfiVerifiedBalanceProofSummary {
 #[derive(uniffi::Record, Clone, Debug)]
 pub struct FfiBalanceProofRpcAccounts {
     pub roots_pda: String,
+    pub checkpoint_pdas: Vec<String>,
     pub nullifier_pdas: Vec<String>,
+}
+
+#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FfiRootVerificationSource {
+    RootHistory,
+    Checkpoint,
+}
+
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct FfiVerifiedRootProvenance {
+    pub super_root: Vec<u8>,
+    pub root_slot: u64,
+    pub source: FfiRootVerificationSource,
+    pub archived_slot: Option<u64>,
+}
+
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct FfiOnChainBalanceProofResult {
+    pub summary: FfiVerifiedBalanceProofSummary,
+    pub verified_at_slot: Option<u64>,
+    pub roots: Vec<FfiVerifiedRootProvenance>,
 }
 
 fn parse_ffi_balance_proof_expectation(
@@ -2709,6 +2863,11 @@ pub fn balance_proof_rpc_accounts_ffi(
     let accs = rust_balance_proof_rpc_accounts(&proof)?;
     Ok(FfiBalanceProofRpcAccounts {
         roots_pda: accs.roots_pda.to_string(),
+        checkpoint_pdas: accs
+            .checkpoint_pdas
+            .into_iter()
+            .map(|(_, addr)| addr.to_string())
+            .collect(),
         nullifier_pdas: accs
             .nullifier_pdas
             .into_iter()
@@ -2735,6 +2894,52 @@ pub fn verify_threshold_balance_proof_on_chain_ffi(
         max_root_age_slots,
     )?;
     Ok(summary_to_ffi(summary))
+}
+
+#[uniffi::export]
+pub fn verify_threshold_balance_proof_on_chain_with_checkpoints_ffi(
+    proof_json: String,
+    expected: FfiBalanceProofExpectation,
+    root_history_account_data: Option<Vec<u8>>,
+    checkpoint_accounts: Vec<Option<Vec<u8>>>,
+    nullifier_account_exists: Vec<bool>,
+    verified_at_slot: Option<u64>,
+    max_root_age_slots: Option<u64>,
+) -> Result<FfiOnChainBalanceProofResult, AudrenFfiError> {
+    let proof = RustThresholdBalanceProof::from_json_str(&proof_json)?;
+    let exp = parse_ffi_balance_proof_expectation(expected)?;
+    let cp_slices: Vec<Option<&[u8]>> = checkpoint_accounts
+        .iter()
+        .map(|opt| opt.as_deref())
+        .collect();
+    let res = rust_verify_threshold_balance_proof_on_chain_with_checkpoints(
+        &proof,
+        &exp,
+        root_history_account_data.as_deref(),
+        &cp_slices,
+        &nullifier_account_exists,
+        verified_at_slot,
+        max_root_age_slots,
+    )?;
+    Ok(FfiOnChainBalanceProofResult {
+        summary: summary_to_ffi(res.summary),
+        verified_at_slot: res.verified_at_slot,
+        roots: res
+            .roots
+            .into_iter()
+            .map(|r| FfiVerifiedRootProvenance {
+                super_root: r.super_root.to_vec(),
+                root_slot: r.root_slot,
+                source: match r.source {
+                    RustRootVerificationSource::RootHistory => {
+                        FfiRootVerificationSource::RootHistory
+                    }
+                    RustRootVerificationSource::Checkpoint => FfiRootVerificationSource::Checkpoint,
+                },
+                archived_slot: r.archived_slot,
+            })
+            .collect(),
+    })
 }
 
 #[uniffi::export]

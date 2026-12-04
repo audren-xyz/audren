@@ -84,6 +84,7 @@ pub const CU_LIMIT_TRANSACT_WITHDRAW: u32 = 255_000;
 pub const CU_LIMIT_TRANSACT_WITHDRAW_HOOK: u32 = 295_000;
 pub const CU_LIMIT_EXEC_VIA_ESCROW_BASE: u32 = 285_000;
 pub const CU_LIMIT_TRIP_SOUNDNESS_CANARY: u32 = 165_000;
+pub const CU_LIMIT_ARCHIVE_ROOT: u32 = 35_000;
 
 /// Classic SPL Token program ID (`TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`).
 pub const CLASSIC_TOKEN_PROGRAM_ID: Bytes32 =
@@ -114,7 +115,7 @@ pub const WSOL_MINT: Bytes32 = decode_base58("So11111111111111111111111111111111
 /// Prevents permanent mint lockup via `window_slots = u64::MAX` prior to `RenounceAuthority`.
 pub const MAX_VAULT_GUARD_WINDOW_SLOTS: u64 = 3_024_000;
 
-/// Canonical 14 PDA seed prefixes on `AUDREN_PROGRAM_ID`.
+/// Canonical 15 PDA seed prefixes on `AUDREN_PROGRAM_ID`.
 pub const POOL_SEED: &[u8] = b"audren_pool";
 pub const VAULT_AUTH_SEED: &[u8] = b"audren_vault_auth";
 pub const LANE_SEED: &[u8] = b"audren_lane";
@@ -129,6 +130,7 @@ pub const ESCROW_SEED: &[u8] = b"audren_escrow";
 pub const UNWRAP_SEED: &[u8] = b"audren_unwrap";
 pub const GUARDIAN_SEED: &[u8] = b"audren_guardian";
 pub const VAULT_GUARD_SEED: &[u8] = b"audren_guard";
+pub const ROOT_CHECKPOINT_SEED: &[u8] = b"audren_root_cp";
 
 /// Canonical BN254 Poseidon domain separation tags (shared across circuit, on-chain, and all 4 SDKs).
 pub const DOMAIN_PK: u64 = 1;

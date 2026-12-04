@@ -437,7 +437,7 @@ export function DevelopersExperience() {
                 <ul className={styles.dashList}>
                   <li>HKDF-SHA256 spend and view keys (Poseidon <code>spend_pk</code> and <code>nk</code>, X25519 view key), sub-accounts &amp; read-only FVK</li>
                   <li>Native BN254 Groth16 proving over the 4-ary depth-20 global pool</li>
-                  <li>All 10 instruction builders + exact <code>ctx_hash</code> transcripts</li>
+                  <li>All 11 instruction builders + exact <code>ctx_hash</code> transcripts + <code>#![no_std]</code> <code>audren-cpi</code> crate</li>
                   <li>Full LiteSVM &amp; adversarial DeFi regression test suite included</li>
                   <li>Not on crates.io yet: add <code>audren-client</code> as a git dependency pinned to a release tag, plus <code>solana-address</code></li>
                 </ul>
@@ -461,7 +461,7 @@ export function DevelopersExperience() {
                   with the exact Rust-compiled <code>audren_circuits.wasm</code> Groth16 prover.
                 </p>
                 <ul className={styles.dashList}>
-                  <li><code>@audren-xyz/sdk</code>: zero-WASM pure-TS BN254 Poseidon, ChaCha20-Poly1305 AEAD (+ PQ self-memos), BIP-350 Bech32m <code>aud1…</code>, 14 PDAs, <code>CompactWalletStore</code>, Mode 3 live ZK holdings verifier (<code>@noble/curves/bn254</code>), Transaction v1, <code>AudrenSwapRouter</code> (Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute + auto best-price racing) &amp; optional <code>AudrenGatewayClient</code> (IDLs on <code>@audren-xyz/sdk/idl</code>)</li>
+                  <li><code>@audren-xyz/sdk</code>: zero-WASM pure-TS BN254 Poseidon, ChaCha20-Poly1305 AEAD (+ PQ self-memos), BIP-350 Bech32m <code>aud1…</code>, 15 PDAs, <code>CompactWalletStore</code> + <code>scanRecentNotesTip</code>, Mode 3 live ZK holdings verifier (<code>@noble/curves/bn254</code> + <code>RootCheckpoint</code>), Transaction v1, <code>AudrenSwapRouter</code> (Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute + auto best-price racing) &amp; optional <code>AudrenGatewayClient</code> (IDLs on <code>@audren-xyz/sdk/idl</code>, browser worker on <code>@audren-xyz/sdk/worker</code>)</li>
                   <li><code>@audren-xyz/sdk/prover</code>: the Rust prover compiled to <code>audren_circuits.wasm</code>, producing the same 192 B proof as native Rust for the same witness and seed</li>
                   <li>Published on npm: install with <code>pnpm add @audren-xyz/sdk@{AUDREN.sdkVersion}</code> (upgrade anytime via <code>pnpm update @audren-xyz/sdk --latest</code>)</li>
                   <li>Cross-SDK LiteSVM tests verify TS WASM proofs directly on sBPFv3 <code>audren.so</code></li>
@@ -488,7 +488,7 @@ export function DevelopersExperience() {
                 </p>
                 <ul className={styles.dashList}>
                   <li>Native local BN254 Groth16 proving on Apple Silicon &amp; iPhone ARM64</li>
-                  <li>86 zero-panic UniFFI exports (71 fallible + 15 infallible): keys, FVK, 14 PDAs, 106 B X25519 + PQ self-memo &amp; <code>AUD1RFD1</code> decryption, coin-selection / <code>planMultiNoteSpendFfi</code>, Token-2022 helpers, Mode 1 receipt, native 1-call Mode 3 ZK holdings proving &amp; verification (<code>proveThresholdBalanceFromStoreFfi</code>, <code>deriveGatewayHoldingsChallengeFfi</code>) &amp; 10 ix builders</li>
+                  <li>92 zero-panic UniFFI exports (76 fallible + 16 infallible): keys, FVK, 15 PDAs, 106 B X25519 + PQ self-memo &amp; <code>AUD1RFD1</code> decryption, coin-selection / <code>planMultiNoteSpendFfi</code> (+ <code>excludeNullifiers</code>), Token-2022 helpers, Mode 1 receipt, native 1-call Mode 3 ZK holdings proving &amp; verification (+ <code>RootCheckpoint</code>) &amp; 11 ix builders</li>
                   <li>Build the <code>XCFramework</code> locally with <code>scripts/build-mobile-sdks.sh ios</code>; no remote SwiftPM release yet</li>
                   <li>Verified in CI via <code>swift test</code> against <code>spec/test-vectors.json</code></li>
                 </ul>
@@ -513,7 +513,7 @@ export function DevelopersExperience() {
                 </p>
                 <ul className={styles.dashList}>
                   <li>Native local BN254 Groth16 proving on Android ARM64 / x86_64 &amp; JVM 21+</li>
-                  <li>Same 86-export FFI surface as Swift: keys, 14 PDAs, X25519 + PQ self-memo &amp; <code>AUD1RFD1</code> decryption, coin-selection / <code>planMultiNoteSpendFfi</code>, Token-2022 helpers, Mode 1 receipt, native 1-call Mode 3 ZK holdings proving &amp; verification &amp; 10 ix builders</li>
+                  <li>Same 92-export FFI surface as Swift: keys, 15 PDAs, X25519 + PQ self-memo &amp; <code>AUD1RFD1</code> decryption, coin-selection / <code>planMultiNoteSpendFfi</code> (+ <code>excludeNullifiers</code>), Token-2022 helpers, Mode 1 receipt, native 1-call Mode 3 ZK holdings proving &amp; verification (+ <code>RootCheckpoint</code>) &amp; 11 ix builders</li>
                   <li>Build Android <code>jniLibs</code> locally with <code>scripts/build-mobile-sdks.sh android</code>; no Maven artifact yet</li>
                   <li>Verified in CI via <code>gradle test</code> against <code>spec/test-vectors.json</code></li>
                 </ul>
@@ -542,7 +542,7 @@ export function DevelopersExperience() {
             <p>
               TypeScript and Rust run the full flow: keys → PDAs → ordinary-RPC{' '}
               <code>CompactWalletStore</code> sync → Mode 1/2/3 disclosure &amp; holdings proofs →
-              local Groth16 prover. Swift and Kotlin expose 86 zero-panic UniFFI exports including
+              local Groth16 prover. Swift and Kotlin expose 92 zero-panic UniFFI exports including
               keys, PDAs, memo decryption, Mode 1 receipt verification, native 1-call Mode 3
               holdings proving &amp; verification, instruction builders, and native proving from a
               prepared witness; RPC sync stays in your app or embedded Rust layer.
@@ -682,6 +682,8 @@ export function DevelopersExperience() {
                 </p>
                 <ul className={styles.dashList}>
                   <li><code>ExecViaEscrow</code> (Tag 6) supports any compatible PDA-signing Native SOL, SPL, or Token-2022 Solana program CPI (including lossless partial-fill <code>AUD1RFD1</code> refunds via <code>EXEC_FLAG_REFUND_LEFTOVER</code>, zero-output actions via <code>EXEC_FLAG_ZERO_OUTPUT</code>, direct native SOL legs via <code>EXEC_FLAG_NATIVE_SOL_IN</code> / <code>EXEC_EXT_FLAG_NATIVE_SOL_OUT</code>, separate <code>TransferHook</code> accounts via <code>EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS</code>, and input/output gateway fees via <code>EXEC_FLAG_FEE_ON_OUTPUT</code>) with strict pre/post escrow integrity checks.</li>
+                  <li>In v1.7.0, Solana programs can CPI directly into Audren via the zero-allocation <code>#![no_std]</code> <code>audren-cpi</code> crate using <code>Deposit</code> flags <code>DEPOSIT_FLAG_SEPARATE_RENT_PAYER</code> (<code>0x10</code>, enabling 0-lamport PDA depositors) and <code>DEPOSIT_FLAG_DYNAMIC_MEMO</code> (<code>0x20</code>, stamping net post-fee amounts on-chain into <code>AUD1DYN1</code> memos), and anyone can permanently anchor live roots via permissionless <code>ArchiveRoot</code> (Tag 10, 64 B <code>AUD1CP01</code> <code>RootCheckpoint</code>) for durable Mode 3 holdings proofs.</li>
+                  <li>TypeScript apps get zero-boilerplate browser proving via <code>@audren-xyz/sdk/worker</code>, fast tip sync via <code>scanRecentNotesTip</code>, proactive <code>planProactiveOpenPages</code> lookahead, pending-spend exclusion via <code>excludeNullifiers</code>, and runtime-agnostic gateway embedding via <code>@audren-xyz/gateway-core</code>.</li>
                   <li>Self-paying <code>Transact</code> (Tag 5) supports atomic <code>WITHDRAW_FLAG_UNWRAP_WSOL</code> to fund 0-SOL wallets or session keypairs (plus up to 4 parallel 2 → 1 merges per Solana Transaction v1 via direct Transaction v1 self-pay or on Gateways with FVK, free, or offchain batch-private support), paired with unified zero-dust <code>Deposit(DEPOSIT_FLAG_NATIVE_SOL | DEPOSIT_FLAG_FEE_FROM_AMOUNT)</code> sweeps.</li>
                   <li>All four example suites import the official SDKs directly with zero duplicated cryptography.</li>
                 </ul>

@@ -3,6 +3,13 @@
  */
 
 import {
+  CP_OFF_ARCHIVED_SLOT,
+  CP_OFF_BUMP,
+  CP_OFF_POOL_ID,
+  CP_OFF_RING_KIND,
+  CP_OFF_ROOT_SLOT,
+  CP_OFF_SUPER_ROOT,
+  CP_OFF_VERSION,
   EPOCH_RING_LEN,
   GD_OFF_AUTHORITY_EPOCH,
   GD_OFF_BUMP,
@@ -72,6 +79,8 @@ import {
   PROTOCOL_VERSION,
   ROOTS_MAGIC,
   ROOT_ENTRY_LEN,
+  ROOT_CHECKPOINT_LEN,
+  ROOT_CHECKPOINT_MAGIC,
   ROOT_HISTORY_LEN,
   ROOT_RING_EPOCH,
   ROOT_RING_SLOT,
@@ -130,6 +139,7 @@ import {
   ZERO_HASHES_4ARY,
 } from './constants.js';
 import { base58Encode } from './pda.js';
+import { isCanonicalFr } from './poseidon.js';
 
 /** Maximum note commitments per lane (`4^18 = 2^36 = 68,719,476,736`). */
 export const MAX_LEAVES_PER_LANE = 1n << 36n;
@@ -319,6 +329,75 @@ export interface DecodedNullifierPage {
   createdSlot: bigint;
   closedSlot: bigint;
   prefixes: Uint8Array[];
+}
+
+export interface DecodedRootCheckpoint {
+  version: number;
+  bump: number;
+  ringKind: number;
+  poolId: number;
+  superRoot: Uint8Array;
+  rootSlot: bigint;
+  archivedSlot: bigint;
+}
+
+/**
+ * Decode a `64 B` permanent on-chain `RootCheckpoint` (`AUD1CP01`) PDA created by `ArchiveRoot`
+ * (`Tag 10`), validating magic, version, `ringKind`, zero reserved byte, non-zero canonical BN254
+ * Fr `superRoot`, and `archivedSlot >= rootSlot`.
+ */
+export function decodeRootCheckpoint(data: Uint8Array): DecodedRootCheckpoint {
+  if (
+    !(data instanceof Uint8Array) ||
+    data.byteLength !== ROOT_CHECKPOINT_LEN ||
+    !checkMagic(data, ROOT_CHECKPOINT_MAGIC)
+  ) {
+    throw new Error(
+      `Invalid RootCheckpoint account (len=${data instanceof Uint8Array ? data.byteLength : String(data)})`,
+    );
+  }
+  const version = data[CP_OFF_VERSION]!;
+  if (version !== PROTOCOL_VERSION) {
+    throw new Error(`Invalid RootCheckpoint version=${version} (expected ${PROTOCOL_VERSION})`);
+  }
+  const ringKind = data[CP_OFF_RING_KIND]!;
+  if (ringKind > ROOT_RING_EPOCH) {
+    throw new Error(`Invalid RootCheckpoint ringKind=${ringKind} (expected 0 or 1)`);
+  }
+  if (data[11] !== 0) {
+    throw new Error(`Invalid RootCheckpoint reserved byte=${data[11]} (expected 0)`);
+  }
+  const superRoot = data.slice(CP_OFF_SUPER_ROOT, CP_OFF_SUPER_ROOT + 32);
+  if (isAllZero32(superRoot) || !isCanonicalFr(superRoot)) {
+    throw new Error('Invalid RootCheckpoint superRoot (must be non-zero canonical BN254 Fr)');
+  }
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const rootSlot = dv.getBigUint64(CP_OFF_ROOT_SLOT, true);
+  const archivedSlot = dv.getBigUint64(CP_OFF_ARCHIVED_SLOT, true);
+  if (archivedSlot < rootSlot) {
+    throw new Error(
+      `Invalid RootCheckpoint slot order (archivedSlot=${archivedSlot} < rootSlot=${rootSlot})`,
+    );
+  }
+  return {
+    version,
+    bump: data[CP_OFF_BUMP]!,
+    ringKind,
+    poolId: dv.getUint32(CP_OFF_POOL_ID, true),
+    superRoot,
+    rootSlot,
+    archivedSlot,
+  };
+}
+
+/** Try decoding a `64 B` `RootCheckpoint` (`AUD1CP01`) account; returns `null` if invalid. */
+export function tryDecodeRootCheckpoint(data: Uint8Array | null | undefined): DecodedRootCheckpoint | null {
+  if (!data) return null;
+  try {
+    return decodeRootCheckpoint(data);
+  } catch {
+    return null;
+  }
 }
 
 export function decodePoolState(data: Uint8Array): DecodedPoolState {

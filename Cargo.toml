@@ -9,10 +9,10 @@ members = [
     "crates/client",
     "crates/audren-ffi",
 ]
-exclude = ["program", "tests/mock-router", "tests/mock-hook"]
+exclude = ["program", "crates/audren-cpi", "tests/mock-router", "tests/mock-hook", "tests/mock-cpi-caller"]
 
 [workspace.package]
-version = "1.6.0"
+version = "1.7.0"
 edition = "2021"
 license = "Apache-2.0"
 publish = false
