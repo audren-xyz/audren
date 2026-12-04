@@ -490,7 +490,7 @@ export function DevelopersExperience() {
                 </p>
                 <ul className={styles.dashList}>
                   <li>Native local BN254 Groth16 proving on Apple Silicon &amp; iPhone ARM64</li>
-                  <li>92 zero-panic UniFFI exports (76 fallible + 16 infallible): keys, FVK, 15 PDAs, 106 B X25519 + PQ self-memo &amp; <code>AUD1RFD1</code> decryption, coin-selection / <code>planMultiNoteSpendFfi</code> (+ <code>excludeNullifiers</code>), Token-2022 helpers, Mode 1 receipt, native 1-call Mode 3 ZK holdings proving &amp; verification (+ <code>RootCheckpoint</code>) &amp; 11 ix builders</li>
+                  <li>103 zero-panic UniFFI exports (87 fallible + 16 infallible): keys, FVK, 15 PDAs, full <code>CompactWalletStore</code> page ingestion/pruning/witness/1-call JoinSplit proving, HRW decoys, 106 B X25519 + PQ self-memo &amp; <code>AUD1RFD1</code> decryption, coin-selection / <code>planMultiNoteSpendFfi</code> (+ <code>excludeNullifiers</code>), Token-2022 helpers, Mode 1 receipt, native 1-call Mode 3 single &amp; multi-asset portfolio ZK holdings proving/verification (+ <code>RootCheckpoint</code>) &amp; 11 ix builders</li>
                   <li>Build the <code>XCFramework</code> locally with <code>scripts/build-mobile-sdks.sh ios</code>; no remote SwiftPM release yet</li>
                   <li>Verified in CI via <code>swift test</code> against <code>spec/test-vectors.json</code></li>
                 </ul>
@@ -515,7 +515,7 @@ export function DevelopersExperience() {
                 </p>
                 <ul className={styles.dashList}>
                   <li>Native local BN254 Groth16 proving on Android ARM64 / x86_64 &amp; JVM 21+</li>
-                  <li>Same 92-export FFI surface as Swift: keys, 15 PDAs, X25519 + PQ self-memo &amp; <code>AUD1RFD1</code> decryption, coin-selection / <code>planMultiNoteSpendFfi</code> (+ <code>excludeNullifiers</code>), Token-2022 helpers, Mode 1 receipt, native 1-call Mode 3 ZK holdings proving &amp; verification (+ <code>RootCheckpoint</code>) &amp; 11 ix builders</li>
+                  <li>Same 103-export FFI surface as Swift: keys, 15 PDAs, full <code>CompactWalletStore</code> page ingestion/pruning/witness/1-call JoinSplit proving, HRW decoys, X25519 + PQ self-memo &amp; <code>AUD1RFD1</code> decryption, coin-selection / <code>planMultiNoteSpendFfi</code> (+ <code>excludeNullifiers</code>), Token-2022 helpers, Mode 1 receipt, native 1-call Mode 3 single &amp; multi-asset portfolio ZK holdings proving/verification (+ <code>RootCheckpoint</code>) &amp; 11 ix builders</li>
                   <li>Build Android <code>jniLibs</code> locally with <code>scripts/build-mobile-sdks.sh android</code>; no Maven artifact yet</li>
                   <li>Verified in CI via <code>gradle test</code> against <code>spec/test-vectors.json</code></li>
                 </ul>
@@ -544,7 +544,7 @@ export function DevelopersExperience() {
             <p>
               TypeScript and Rust run the full flow: keys → PDAs → ordinary-RPC{' '}
               <code>CompactWalletStore</code> sync → Mode 1/2/3 disclosure &amp; holdings proofs →
-              local Groth16 prover. Swift and Kotlin expose 92 zero-panic UniFFI exports including
+              local Groth16 prover. Swift and Kotlin expose 103 zero-panic UniFFI exports including
               keys, PDAs, memo decryption, Mode 1 receipt verification, native 1-call Mode 3
               holdings proving &amp; verification, instruction builders, and native proving from a
               prepared witness; RPC sync stays in your app or embedded Rust layer.

@@ -380,6 +380,106 @@ test('v1.7.0 Gap 3: Mode 3 holdings verification via permanent RootCheckpoint af
       ),
     (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_FORMAT',
   );
+
+  // Security regression: maxRootAgeSlots MUST fail closed (matching Rust) when both
+  // verifiedAtSlot and GlobalRootHistory are absent (e.g. checkpoint-only or null GlobalRootHistory)
+  await assert.rejects(
+    () =>
+      verifyThresholdBalanceProofOnChain(bp.proof, expected, {
+        checkpointAccountData: [cpBytes],
+        nullifierAccountExists: [false, false],
+        maxRootAgeSlots: 100n,
+      }),
+    (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_FORMAT',
+  );
+  await assert.rejects(
+    () =>
+      verifyThresholdBalanceProofOnChain(bp.proof, expected, {
+        maxRootAgeSlots: 100n,
+        fetchMultipleAccountsWithOwner: async () => [
+          null,
+          { owner: vectors.program_id, data: cpBytes },
+          null,
+          null,
+        ],
+      }),
+    (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_FORMAT',
+  );
+  await assert.rejects(
+    () =>
+      verifyPortfolioHoldings(
+        [bp.proof],
+        {
+          programId: vectors.program_id,
+          poolId: bp.proof.poolId,
+          verifierDomain: bp.verifier_domain,
+          challenge: hexToBytes(bp.challenge_hex),
+          nowUnix: 1_900_000_000n,
+          claims: [{ mint: bp.proof.mint, minThreshold: BigInt(bp.min_threshold) }],
+        },
+        {
+          checkpointAccountData: [cpBytes],
+          nullifierAccountExistsByProof: [[false, false]],
+          maxRootAgeSlots: 100n,
+        },
+      ),
+    (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_FORMAT',
+  );
+
+  // Checkpoint-only WITH verifiedAtSlot succeeds within maxRootAgeSlots and rejects stale roots
+  const cpOnlyOk = await verifyThresholdBalanceProofOnChain(bp.proof, expected, {
+    checkpointAccountData: [cpBytes],
+    nullifierAccountExists: [false, false],
+    verifiedAtSlot: BigInt(rc.root_slot) + 50n,
+    maxRootAgeSlots: 100n,
+  });
+  assert.equal(cpOnlyOk.roots?.[0]?.source, 'root_checkpoint');
+  await assert.rejects(
+    () =>
+      verifyThresholdBalanceProofOnChain(bp.proof, expected, {
+        checkpointAccountData: [cpBytes],
+        nullifierAccountExists: [false, false],
+        verifiedAtSlot: BigInt(rc.root_slot) + 150n,
+        maxRootAgeSlots: 100n,
+      }),
+    (err) => err instanceof AudrenBalanceProofError && err.code === 'ROOT_MISMATCH',
+  );
+
+  // planThresholdBalanceProof excludeNullifiers parity (Uint8Array, 0x-hex, plain-hex, malformed)
+  const { planThresholdBalanceProof } = await import('../dist/index.js');
+  const dummyMint = new Uint8Array(32).fill(0x22);
+  const nfA = new Uint8Array(32).fill(0xaa);
+  const nfB = new Uint8Array(32).fill(0xbb);
+  const nfC = new Uint8Array(32).fill(0xcc);
+  const mkNote = (leafIndex, amount, nullifier) => ({
+    poolId: 0,
+    laneId: 0,
+    leafIndex: BigInt(leafIndex),
+    globalLeafIndex: BigInt(leafIndex),
+    mint: dummyMint,
+    amount: BigInt(amount),
+    tweak: new Uint8Array(32).fill(1),
+    blinding: new Uint8Array(32).fill(2),
+    stealthOwner: new Uint8Array(32).fill(3),
+    commitment: new Uint8Array(32).fill(4),
+    nullifier,
+    paymentId: new Uint8Array(14),
+    isDynamic: false,
+    spent: false,
+  });
+  const notes3 = [mkNote(0, 100, nfA), mkNote(1, 200, nfB), mkNote(2, 50, nfC)];
+  const pDefault = planThresholdBalanceProof(notes3, 100n);
+  assert.equal(pDefault?.chunks[0].notes[0].leafIndex, 0n);
+  const pExclBytes = planThresholdBalanceProof(notes3, 100n, { excludeNullifiers: [nfA] });
+  assert.equal(pExclBytes?.chunks[0].notes[0].leafIndex, 1n);
+  const pExclHex = planThresholdBalanceProof(notes3, 100n, {
+    excludeNullifiers: [`0x${Buffer.from(nfA).toString('hex')}`, Buffer.from(nfB).toString('hex')],
+  });
+  assert.equal(pExclHex, null, 'Excluding notes A & B leaves only 50 < 100');
+  assert.throws(
+    () => planThresholdBalanceProof(notes3, 50n, { excludeNullifiers: ['not-a-hex-nullifier'] }),
+    (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_FORMAT',
+  );
 });
 
 test('v1.7.0 Gap 5 (User Note #3): computeSafeMaxRouterAccounts, nativeProgramAuthoritySupport, overflow direct-route retry, and gateway submit options', async () => {

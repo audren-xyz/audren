@@ -23,7 +23,7 @@ In-scope components:
 - `crates/audren-cpi/` — `#![no_std]` zero-allocation instruction wire encoders and Pinocchio CPI wrappers for external Solana programs (`Deposit` `0x10`/`0x20`, `OpenPage`, `Transact`, `ArchiveRoot`; `v1.7.0` source on `main`, pending Mainnet upgrade)
 - `crates/audren-circuits/` — BN254 Groth16 `JoinSplit4AryCircuit` (`17,861` R1CS) and `audren_circuits.wasm` prover
 - `crates/client/` — Rust SDK (prover, `CompactWalletStore`, RPC scanner, selective disclosure, `ArchiveRoot` / `RootCheckpoint`, `ExecViaEscrow` builder, deterministic `DefiSessionKeypair`)
-- `crates/audren-ffi/` — zero-panic UniFFI native mobile bridge backing Swift & Kotlin (`92` synced zero-panic exports)
+- `crates/audren-ffi/` — zero-panic UniFFI native mobile bridge backing Swift & Kotlin (`103` synced zero-panic exports)
 - `packages/sdk/` — `@audren-xyz/sdk`, `@audren-xyz/sdk/prover`, `@audren-xyz/sdk/idl` (live npm `1.6.5`; `1.7.0` source on `main` adds `@audren-xyz/sdk/worker`, `ArchiveRoot`, `Deposit` `0x10`/`0x20`)
 - `packages/swift/` — `AudrenSDK` Swift (iOS 15+ / macOS 13+) SDK
 - `packages/kotlin/` — `xyz.audren.sdk` Kotlin (Android API 24+ / JVM 21+) SDK

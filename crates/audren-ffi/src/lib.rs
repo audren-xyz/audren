@@ -31,13 +31,17 @@ use audren_client::{
         decode_balance_proof_header as rust_decode_balance_proof_header,
         derive_gateway_holdings_challenge as rust_derive_gateway_holdings_challenge,
         encode_balance_proof_header as rust_encode_balance_proof_header,
-        plan_threshold_balance_proof as rust_plan_threshold_balance_proof,
+        plan_threshold_balance_proof_excluding as rust_plan_threshold_balance_proof_excluding,
+        portfolio_balance_proof_rpc_accounts as rust_portfolio_balance_proof_rpc_accounts,
         prove_threshold_balance_from_store_os_rng as rust_prove_threshold_balance_from_store_os_rng,
         verify_groth16_proof_192 as rust_verify_groth16_proof_192,
+        verify_portfolio_holdings_on_chain_with_checkpoints as rust_verify_portfolio_holdings_on_chain_with_checkpoints,
         verify_threshold_balance_proof_crypto as rust_verify_threshold_balance_proof_crypto,
         verify_threshold_balance_proof_on_chain as rust_verify_threshold_balance_proof_on_chain,
         verify_threshold_balance_proof_on_chain_with_checkpoints as rust_verify_threshold_balance_proof_on_chain_with_checkpoints,
         BalanceProofVerifyExpectation as RustBalanceProofVerifyExpectation,
+        PortfolioHoldingsClaim as RustPortfolioHoldingsClaim,
+        PortfolioHoldingsExpectation as RustPortfolioHoldingsExpectation,
         ProveHoldingsParams as RustProveHoldingsParams,
         RootVerificationSource as RustRootVerificationSource,
         ThresholdBalanceProof as RustThresholdBalanceProof,
@@ -83,7 +87,11 @@ use audren_client::{
         derive_vault_auth_pda as rust_derive_vault_auth_pda,
         derive_vault_guard_pda as rust_derive_vault_guard_pda,
     },
-    prover::AudrenProver,
+    prover::{
+        prove_joinsplit_from_store_os_rng as rust_prove_joinsplit_from_store_os_rng,
+        prove_joinsplit_from_store_with_seed as rust_prove_joinsplit_from_store_with_seed,
+        AudrenProver, StoreJoinSplitOutputSpec as RustStoreJoinSplitOutputSpec,
+    },
     router::{
         compute_exec_router_input_amount as rust_compute_exec_router_input_amount,
         derive_extra_account_meta_list_pda as rust_derive_extra_account_meta_list_pda,
@@ -93,12 +101,13 @@ use audren_client::{
     },
     scanner::{
         decode_global_root_history_boxed, decode_lane_header, decode_pool_state,
+        try_select_hrw_sealed_decoys as rust_try_select_hrw_sealed_decoys,
         validate_global_root_history,
     },
     store::{
-        plan_consolidation_pairs as rust_plan_consolidation_pairs,
+        plan_consolidation_pairs_excluding as rust_plan_consolidation_pairs_excluding,
         plan_multi_note_spend_with_fee_excluding as rust_plan_multi_note_spend_with_fee_excluding,
-        select_input_notes as rust_select_input_notes, CompactWalletStore,
+        select_input_notes_excluding as rust_select_input_notes_excluding, CompactWalletStore,
         NoteSelectionStrategy as RustNoteSelectionStrategy, SpendPlan as RustSpendPlan,
     },
     ClientError,
@@ -1347,6 +1356,554 @@ pub fn compact_store_new_json(pool_id: u32, birthday_slot: u64) -> Result<String
     })
 }
 
+fn load_compact_store_json(store_json: &str) -> Result<CompactWalletStore, AudrenFfiError> {
+    CompactWalletStore::from_json_bytes(store_json.as_bytes()).map_err(|e| {
+        AudrenFfiError::InvalidInput {
+            reason: format!("invalid CompactWalletStore JSON: {e}"),
+        }
+    })
+}
+
+fn serialize_compact_store_json(store: &CompactWalletStore) -> Result<String, AudrenFfiError> {
+    String::from_utf8(store.to_json_bytes()?).map_err(|_| AudrenFfiError::Crypto {
+        reason: "invalid UTF-8 JSON".to_string(),
+    })
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct FfiIndexedAccountPage {
+    pub page_seq: u64,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct FfiIngestLanePagesResult {
+    pub store_json: String,
+    pub discovered_count: u32,
+}
+
+impl std::fmt::Debug for FfiIngestLanePagesResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FfiIngestLanePagesResult")
+            .field("store_json", &"<redacted>")
+            .field("discovered_count", &self.discovered_count)
+            .finish()
+    }
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct FfiIngestNullifierPagesResult {
+    pub store_json: String,
+    pub newly_spent_count: u32,
+}
+
+impl std::fmt::Debug for FfiIngestNullifierPagesResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FfiIngestNullifierPagesResult")
+            .field("store_json", &"<redacted>")
+            .field("newly_spent_count", &self.newly_spent_count)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct FfiCompactLaneCursor {
+    pub lane_id: u8,
+    pub finalized_subroots_count: u64,
+    pub frontier_sub_seq: u64,
+    pub frontier_leaf_count: u32,
+    pub has_prev_sealed: bool,
+    pub next_memo_leaf: u64,
+    pub next_nf_index: u64,
+    pub subroot_pages_needed: u64,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct FfiMintBalance {
+    pub mint: String,
+    pub amount: u64,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct FfiOwnedNoteSummary {
+    pub pool_id: u32,
+    pub lane_id: u8,
+    pub leaf_index: u64,
+    pub global_leaf_index: u64,
+    pub mint: String,
+    pub amount: u64,
+    pub stealth_owner: Vec<u8>,
+    pub commitment: Vec<u8>,
+    pub nullifier: Vec<u8>,
+    pub payment_id: Vec<u8>,
+    pub is_dynamic: bool,
+    pub spent: bool,
+    pub has_frozen_siblings: bool,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct FfiCompactStoreSummary {
+    pub pool_id: u32,
+    pub birthday_slot: u64,
+    pub lanes: Vec<FfiCompactLaneCursor>,
+    pub balances: Vec<FfiMintBalance>,
+    pub notes: Vec<FfiOwnedNoteSummary>,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct FfiMerklePath4Ary {
+    pub siblings: Vec<Vec<Vec<u8>>>,
+    pub positions: Vec<u8>,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct FfiBuiltWitnessBatch {
+    pub snapshot: FfiRootSnapshotChoice,
+    pub super_root: Vec<u8>,
+    pub paths: Vec<FfiMerklePath4Ary>,
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct FfiJoinSplitOutputSpec {
+    pub stealth_owner: Vec<u8>,
+    pub mint: String,
+    pub amount: u64,
+    pub blinding: Vec<u8>,
+}
+
+impl std::fmt::Debug for FfiJoinSplitOutputSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FfiJoinSplitOutputSpec")
+            .field("stealth_owner", &self.stealth_owner)
+            .field("mint", &self.mint)
+            .field("amount", &self.amount)
+            .field("blinding", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct FfiProveJoinSplitFromStoreParams {
+    pub spend_sk: Vec<u8>,
+    pub store_json: String,
+    pub root_history_account_data: Vec<u8>,
+    pub input_notes: Vec<FfiNoteCoord>,
+    pub outputs: Vec<FfiJoinSplitOutputSpec>,
+    #[uniffi(default = None)]
+    pub public_asset_mint: Option<String>,
+    #[uniffi(default = 0)]
+    pub public_amount_out: u64,
+    #[uniffi(default = 0)]
+    pub relayer_fee_amount: u64,
+    pub ctx_hash: Vec<u8>,
+    #[uniffi(default = false)]
+    pub omit_nf1: bool,
+    #[uniffi(default = None)]
+    pub seed_32: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for FfiProveJoinSplitFromStoreParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FfiProveJoinSplitFromStoreParams")
+            .field("spend_sk", &"<redacted>")
+            .field("store_json", &"<redacted>")
+            .field("input_notes", &self.input_notes)
+            .field("outputs_count", &self.outputs.len())
+            .field("public_asset_mint", &self.public_asset_mint)
+            .field("public_amount_out", &self.public_amount_out)
+            .field("relayer_fee_amount", &self.relayer_fee_amount)
+            .field("omit_nf1", &self.omit_nf1)
+            .field("seed_32", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct FfiStoreJoinSplitProofResult {
+    pub proof: FfiGroth16ProofBundle,
+    pub snapshot: FfiRootSnapshotChoice,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiLaneSealedCount {
+    pub lane_id: u8,
+    pub sealed_count: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiLanePageCoord {
+    pub lane_id: u8,
+    pub page_seq: u64,
+}
+
+#[uniffi::export]
+pub fn compact_store_ingest_lane_pages_ffi(
+    store_json: String,
+    fvk: FfiFullViewingKey,
+    lane_id: u8,
+    subtree_pages: Vec<FfiIndexedAccountPage>,
+    memo_pages: Vec<FfiIndexedAccountPage>,
+    nf_pages: Vec<FfiIndexedAccountPage>,
+) -> Result<FfiIngestLanePagesResult, AudrenFfiError> {
+    let store_json = Zeroizing::new(store_json);
+    let fvk = FfiFvkInputGuard(fvk);
+    validate_lane_id(lane_id)?;
+    let f = fvk_from_ffi(&fvk.0)?;
+    let mut store = load_compact_store_json(&store_json)?;
+    let sub_refs: Vec<(u64, &[u8])> = subtree_pages
+        .iter()
+        .map(|p| (p.page_seq, p.data.as_slice()))
+        .collect();
+    let memo_refs: Vec<(u64, &[u8])> = memo_pages
+        .iter()
+        .map(|p| (p.page_seq, p.data.as_slice()))
+        .collect();
+    let nf_refs: Vec<(u64, &[u8])> = nf_pages
+        .iter()
+        .map(|p| (p.page_seq, p.data.as_slice()))
+        .collect();
+    let discovered = store.ingest_lane_pages(&f.0, lane_id, &sub_refs, &memo_refs, &nf_refs)?;
+    Ok(FfiIngestLanePagesResult {
+        store_json: serialize_compact_store_json(&store)?,
+        discovered_count: u32::try_from(discovered).unwrap_or(u32::MAX),
+    })
+}
+
+#[uniffi::export(default(finalized_count = None))]
+pub fn compact_store_ingest_subroot_pages_ffi(
+    store_json: String,
+    lane_id: u8,
+    subroot_pages: Vec<FfiIndexedAccountPage>,
+    finalized_count: Option<u64>,
+) -> Result<String, AudrenFfiError> {
+    let store_json = Zeroizing::new(store_json);
+    validate_lane_id(lane_id)?;
+    let mut store = load_compact_store_json(&store_json)?;
+    let refs: Vec<(u64, &[u8])> = subroot_pages
+        .iter()
+        .map(|p| (p.page_seq, p.data.as_slice()))
+        .collect();
+    store.ingest_subroot_pages(lane_id, &refs, finalized_count)?;
+    serialize_compact_store_json(&store)
+}
+
+#[uniffi::export(default(max_nf_index = None))]
+pub fn compact_store_ingest_nullifier_pages_ffi(
+    store_json: String,
+    lane_id: u8,
+    nf_pages: Vec<FfiIndexedAccountPage>,
+    max_nf_index: Option<u64>,
+) -> Result<FfiIngestNullifierPagesResult, AudrenFfiError> {
+    let store_json = Zeroizing::new(store_json);
+    validate_lane_id(lane_id)?;
+    let mut store = load_compact_store_json(&store_json)?;
+    let refs: Vec<(u64, &[u8])> = nf_pages
+        .iter()
+        .map(|p| (p.page_seq, p.data.as_slice()))
+        .collect();
+    let newly_spent = store.ingest_nullifier_pages(lane_id, &refs, max_nf_index)?;
+    Ok(FfiIngestNullifierPagesResult {
+        store_json: serialize_compact_store_json(&store)?,
+        newly_spent_count: u32::try_from(newly_spent).unwrap_or(u32::MAX),
+    })
+}
+
+#[uniffi::export]
+pub fn compact_store_prune_sealed_before_root_history_ffi(
+    store_json: String,
+    root_history_account_data: Vec<u8>,
+) -> Result<String, AudrenFfiError> {
+    let store_json = Zeroizing::new(store_json);
+    let mut store = load_compact_store_json(&store_json)?;
+    let roots = decode_global_root_history_boxed(&root_history_account_data)?;
+    validate_global_root_history(&roots, store.pool_id)?;
+    store.prune_sealed_before_root_history(&roots);
+    serialize_compact_store_json(&store)
+}
+
+#[uniffi::export]
+pub fn compact_store_summary_ffi(
+    store_json: String,
+) -> Result<FfiCompactStoreSummary, AudrenFfiError> {
+    let store_json = Zeroizing::new(store_json);
+    let store = load_compact_store_json(&store_json)?;
+    let lanes = store
+        .lanes
+        .iter()
+        .enumerate()
+        .map(|(idx, lane)| FfiCompactLaneCursor {
+            lane_id: idx as u8,
+            finalized_subroots_count: lane.finalized_subroots.len() as u64,
+            frontier_sub_seq: lane.frontier_sub_seq,
+            frontier_leaf_count: lane.frontier_leaves.len() as u32,
+            has_prev_sealed: lane.prev_sealed_sub_seq.is_some(),
+            next_memo_leaf: lane.next_memo_leaf,
+            next_nf_index: lane.next_nf_index,
+            subroot_pages_needed: store.subroot_pages_for_lane(idx as u8),
+        })
+        .collect();
+    let balances = store
+        .balances()
+        .into_iter()
+        .map(|(mint, amount)| FfiMintBalance {
+            mint: Address::new_from_array(mint).to_string(),
+            amount,
+        })
+        .collect();
+    let notes = store
+        .notes
+        .iter()
+        .map(|n| FfiOwnedNoteSummary {
+            pool_id: n.pool_id,
+            lane_id: n.lane_id,
+            leaf_index: n.leaf_index,
+            global_leaf_index: n.global_leaf_index,
+            mint: Address::new_from_array(n.mint).to_string(),
+            amount: n.amount,
+            stealth_owner: n.stealth_owner.to_vec(),
+            commitment: n.commitment.to_vec(),
+            nullifier: n.nullifier.to_vec(),
+            payment_id: n.payment_id.to_vec(),
+            is_dynamic: n.is_dynamic,
+            spent: n.spent,
+            has_frozen_siblings: n.frozen_intra_siblings.is_some(),
+        })
+        .collect();
+    Ok(FfiCompactStoreSummary {
+        pool_id: store.pool_id,
+        birthday_slot: store.birthday_slot,
+        lanes,
+        balances,
+        notes,
+    })
+}
+
+#[uniffi::export]
+pub fn compact_store_build_witnesses_from_root_history_ffi(
+    store_json: String,
+    note_coords: Vec<FfiNoteCoord>,
+    root_history_account_data: Vec<u8>,
+) -> Result<FfiBuiltWitnessBatch, AudrenFfiError> {
+    let store_json = Zeroizing::new(store_json);
+    if note_coords.is_empty() {
+        return Err(AudrenFfiError::InvalidInput {
+            reason: "note_coords must not be empty".to_string(),
+        });
+    }
+    let store = load_compact_store_json(&store_json)?;
+    let roots = decode_global_root_history_boxed(&root_history_account_data)?;
+    validate_global_root_history(&roots, store.pool_id)?;
+    let mut seen = BTreeSet::new();
+    let mut note_refs = Vec::with_capacity(note_coords.len());
+    for coord in &note_coords {
+        validate_lane_id(coord.lane_id)?;
+        if !seen.insert((coord.lane_id, coord.leaf_index)) {
+            return Err(AudrenFfiError::InvalidInput {
+                reason: format!(
+                    "duplicate note coordinate (lane_id={}, leaf_index={})",
+                    coord.lane_id, coord.leaf_index
+                ),
+            });
+        }
+        let note = store
+            .notes
+            .iter()
+            .find(|n| {
+                n.pool_id == store.pool_id
+                    && n.lane_id == coord.lane_id
+                    && n.leaf_index == coord.leaf_index
+            })
+            .ok_or_else(|| AudrenFfiError::InvalidInput {
+                reason: format!(
+                    "note not found in store (lane_id={}, leaf_index={})",
+                    coord.lane_id, coord.leaf_index
+                ),
+            })?;
+        note_refs.push(note);
+    }
+    let (choice, super_root_fr, paths) =
+        store.build_witnesses_from_root_history(&note_refs, &roots)?;
+    let ffi_paths = paths
+        .into_iter()
+        .map(|p| FfiMerklePath4Ary {
+            siblings: p
+                .siblings
+                .iter()
+                .map(|lvl| lvl.iter().map(|s| fr_to_be_bytes(s).to_vec()).collect())
+                .collect(),
+            positions: p.positions.to_vec(),
+        })
+        .collect();
+    Ok(FfiBuiltWitnessBatch {
+        snapshot: FfiRootSnapshotChoice {
+            ring_kind: choice.ring_kind,
+            ring_idx: choice.ring_idx,
+            slot: choice.slot,
+            super_root: choice.super_root.to_vec(),
+            lane_roots: choice.lane_roots.iter().map(|r| r.to_vec()).collect(),
+            lane_counts: choice.lane_counts.to_vec(),
+        },
+        super_root: fr_to_be_bytes(&super_root_fr).to_vec(),
+        paths: ffi_paths,
+    })
+}
+
+#[uniffi::export]
+pub fn compact_store_prove_joinsplit_ffi(
+    params: FfiProveJoinSplitFromStoreParams,
+) -> Result<FfiStoreJoinSplitProofResult, AudrenFfiError> {
+    let spend_sk_vec = Zeroizing::new(params.spend_sk);
+    let store_json = Zeroizing::new(params.store_json);
+    let seed_opt = params.seed_32.map(Zeroizing::new);
+    let spend_sk = Zeroizing::new(to_arr::<32>(&spend_sk_vec, "spend_sk")?);
+    let ctx_hash = to_arr::<32>(&params.ctx_hash, "ctx_hash")?;
+    let store = load_compact_store_json(&store_json)?;
+    let roots = decode_global_root_history_boxed(&params.root_history_account_data)?;
+    validate_global_root_history(&roots, store.pool_id)?;
+
+    let mut coords = Vec::with_capacity(params.input_notes.len());
+    for c in &params.input_notes {
+        validate_lane_id(c.lane_id)?;
+        coords.push((c.lane_id, c.leaf_index));
+    }
+
+    let mut rust_outputs = Vec::with_capacity(params.outputs.len());
+    for o in params.outputs {
+        let bl_vec = Zeroizing::new(o.blinding);
+        rust_outputs.push(RustStoreJoinSplitOutputSpec {
+            stealth_owner: to_arr::<32>(&o.stealth_owner, "outputs[].stealth_owner")?,
+            mint: parse_addr(&o.mint, "outputs[].mint")?.to_bytes(),
+            amount: o.amount,
+            blinding: to_arr::<32>(&bl_vec, "outputs[].blinding")?,
+        });
+    }
+
+    let pub_mint = params
+        .public_asset_mint
+        .as_deref()
+        .map(|s| parse_addr(s, "public_asset_mint").map(|a| a.to_bytes()))
+        .transpose()?;
+
+    let (b, choice) = match seed_opt {
+        Some(seed_vec) => {
+            let seed = Zeroizing::new(to_arr::<32>(&seed_vec, "seed_32")?);
+            rust_prove_joinsplit_from_store_with_seed(
+                canonical_prover(),
+                &spend_sk,
+                &store,
+                &roots,
+                &coords,
+                &rust_outputs,
+                pub_mint.as_ref(),
+                params.public_amount_out,
+                params.relayer_fee_amount,
+                &ctx_hash,
+                params.omit_nf1,
+                *seed,
+            )?
+        }
+        None => rust_prove_joinsplit_from_store_os_rng(
+            canonical_prover(),
+            &spend_sk,
+            &store,
+            &roots,
+            &coords,
+            &rust_outputs,
+            pub_mint.as_ref(),
+            params.public_amount_out,
+            params.relayer_fee_amount,
+            &ctx_hash,
+            params.omit_nf1,
+        )?,
+    };
+
+    Ok(FfiStoreJoinSplitProofResult {
+        proof: FfiGroth16ProofBundle {
+            proof_192: b.proof_192.to_vec(),
+            nf0: b.nf0.to_vec(),
+            nf1: b.nf1.to_vec(),
+            cm0: b.cm0.to_vec(),
+            cm1: b.cm1.to_vec(),
+            cm2: b.cm2.to_vec(),
+            public_input_hash: b.public_input_hash.to_vec(),
+        },
+        snapshot: FfiRootSnapshotChoice {
+            ring_kind: choice.ring_kind,
+            ring_idx: choice.ring_idx,
+            slot: choice.slot,
+            super_root: choice.super_root.to_vec(),
+            lane_roots: choice.lane_roots.iter().map(|r| r.to_vec()).collect(),
+            lane_counts: choice.lane_counts.to_vec(),
+        },
+    })
+}
+
+#[uniffi::export]
+pub fn compact_store_export_selective_disclosure_proof_ffi(
+    store_json: String,
+    lane_id: u8,
+    leaf_index: u64,
+) -> Result<FfiSelectiveDisclosureProof, AudrenFfiError> {
+    let store_json = Zeroizing::new(store_json);
+    validate_lane_id(lane_id)?;
+    let store = load_compact_store_json(&store_json)?;
+    let note = store
+        .notes
+        .iter()
+        .find(|n| n.pool_id == store.pool_id && n.lane_id == lane_id && n.leaf_index == leaf_index)
+        .ok_or_else(|| AudrenFfiError::InvalidInput {
+            reason: format!(
+                "note not found in store (lane_id={lane_id}, leaf_index={leaf_index})"
+            ),
+        })?;
+    let sd = note.selective_disclosure_proof();
+    Ok(FfiSelectiveDisclosureProof {
+        pool_id: sd.pool_id,
+        lane_id: sd.lane_id,
+        leaf_index: sd.leaf_index,
+        stealth_owner: sd.stealth_owner.to_vec(),
+        mint: sd.mint.to_vec(),
+        amount: sd.amount,
+        blinding: sd.blinding.to_vec(),
+        commitment: sd.commitment.to_vec(),
+    })
+}
+
+#[uniffi::export]
+pub fn select_hrw_sealed_decoys_ffi(
+    decoy_key: Vec<u8>,
+    scope: Vec<u8>,
+    epoch_bucket: u64,
+    sealed_by_lane: Vec<FfiLaneSealedCount>,
+    already_selected: Vec<FfiLanePageCoord>,
+    target_sealed: u32,
+) -> Result<Vec<FfiLanePageCoord>, AudrenFfiError> {
+    let decoy_key_vec = Zeroizing::new(decoy_key);
+    let dk = Zeroizing::new(to_arr::<32>(&decoy_key_vec, "decoy_key")?);
+    let mut sealed = Vec::with_capacity(sealed_by_lane.len());
+    for entry in sealed_by_lane {
+        validate_lane_id(entry.lane_id)?;
+        sealed.push((entry.lane_id, entry.sealed_count));
+    }
+    let mut selected = BTreeSet::new();
+    for entry in already_selected {
+        validate_lane_id(entry.lane_id)?;
+        selected.insert((entry.lane_id, entry.page_seq));
+    }
+    let out = rust_try_select_hrw_sealed_decoys(
+        &dk,
+        &scope,
+        epoch_bucket,
+        &sealed,
+        &selected,
+        target_sealed as usize,
+    )?;
+    Ok(out
+        .into_iter()
+        .map(|(lane_id, page_seq)| FfiLanePageCoord { lane_id, page_seq })
+        .collect())
+}
+
 #[uniffi::export]
 pub fn prove_joinsplit_witness_bytes(
     witness_4611: Vec<u8>,
@@ -2409,6 +2966,19 @@ fn load_unspent_same_mint_notes(
         .collect())
 }
 
+fn parse_exclude_nullifiers_ffi(
+    exclude_nullifiers: Option<Vec<Vec<u8>>>,
+) -> Result<Vec<[u8; 32]>, AudrenFfiError> {
+    let mut excluded = Vec::new();
+    if let Some(nfs) = exclude_nullifiers {
+        excluded.reserve(nfs.len());
+        for nf in nfs {
+            excluded.push(to_arr::<32>(&nf, "exclude_nullifiers[]")?);
+        }
+    }
+    Ok(excluded)
+}
+
 #[allow(clippy::too_many_arguments)]
 #[uniffi::export(default(consolidation_fee_per_tx = 0, exclude_nullifiers = None))]
 pub fn plan_multi_note_spend_ffi(
@@ -2423,13 +2993,7 @@ pub fn plan_multi_note_spend_ffi(
 ) -> Result<FfiSpendPlan, AudrenFfiError> {
     let store_json = Zeroizing::new(store_json);
     let same_mint = load_unspent_same_mint_notes(&store_json, &mint_b58)?;
-    let mut excluded: Vec<[u8; 32]> = Vec::new();
-    if let Some(nfs) = exclude_nullifiers {
-        excluded.reserve(nfs.len());
-        for nf in nfs {
-            excluded.push(to_arr::<32>(&nf, "exclude_nullifiers[]")?);
-        }
-    }
+    let excluded = parse_exclude_nullifiers_ffi(exclude_nullifiers)?;
     let rust_strategy = match strategy {
         FfiNoteSelectionStrategy::PrivacyConsolidate => {
             RustNoteSelectionStrategy::PrivacyConsolidate
@@ -2499,16 +3063,18 @@ pub fn plan_multi_note_spend_ffi(
     })
 }
 
-#[uniffi::export]
+#[uniffi::export(default(exclude_nullifiers = None))]
 pub fn select_input_notes_ffi(
     store_json: String,
     mint_b58: String,
     required_amount: u64,
     strategy: FfiNoteSelectionStrategy,
     stable_lane_counts: Option<Vec<u64>>,
+    exclude_nullifiers: Option<Vec<Vec<u8>>>,
 ) -> Result<Option<Vec<FfiNoteCoord>>, AudrenFfiError> {
     let store_json = Zeroizing::new(store_json);
     let same_mint = load_unspent_same_mint_notes(&store_json, &mint_b58)?;
+    let excluded = parse_exclude_nullifiers_ffi(exclude_nullifiers)?;
     let rust_strategy = match strategy {
         FfiNoteSelectionStrategy::PrivacyConsolidate => {
             RustNoteSelectionStrategy::PrivacyConsolidate
@@ -2516,12 +3082,13 @@ pub fn select_input_notes_ffi(
         FfiNoteSelectionStrategy::Economy => RustNoteSelectionStrategy::Economy,
         FfiNoteSelectionStrategy::LargestFirst => RustNoteSelectionStrategy::LargestFirst,
     };
-    Ok(rust_select_input_notes(
+    Ok(rust_select_input_notes_excluding(
         &same_mint,
         required_amount,
         rust_strategy,
         None,
         stable_lane_counts.as_deref(),
+        &excluded,
     )
     .map(|v| {
         v.into_iter()
@@ -2533,31 +3100,36 @@ pub fn select_input_notes_ffi(
     }))
 }
 
-#[uniffi::export]
+#[uniffi::export(default(exclude_nullifiers = None))]
 pub fn plan_consolidation_pairs_ffi(
     store_json: String,
     mint_b58: String,
     max_pairs: u32,
     stable_lane_counts: Option<Vec<u64>>,
+    exclude_nullifiers: Option<Vec<Vec<u8>>>,
 ) -> Result<Vec<FfiMergePair>, AudrenFfiError> {
     let store_json = Zeroizing::new(store_json);
     let same_mint = load_unspent_same_mint_notes(&store_json, &mint_b58)?;
-    Ok(
-        rust_plan_consolidation_pairs(&same_mint, max_pairs as usize, stable_lane_counts.as_deref())
-            .into_iter()
-            .map(|(a, b)| FfiMergePair {
-                first: FfiNoteCoord {
-                    lane_id: a.lane_id,
-                    leaf_index: a.leaf_index,
-                },
-                second: FfiNoteCoord {
-                    lane_id: b.lane_id,
-                    leaf_index: b.leaf_index,
-                },
-                combined_amount: a.amount.saturating_add(b.amount),
-            })
-            .collect(),
+    let excluded = parse_exclude_nullifiers_ffi(exclude_nullifiers)?;
+    Ok(rust_plan_consolidation_pairs_excluding(
+        &same_mint,
+        max_pairs as usize,
+        stable_lane_counts.as_deref(),
+        &excluded,
     )
+    .into_iter()
+    .map(|(a, b)| FfiMergePair {
+        first: FfiNoteCoord {
+            lane_id: a.lane_id,
+            leaf_index: a.leaf_index,
+        },
+        second: FfiNoteCoord {
+            lane_id: b.lane_id,
+            leaf_index: b.leaf_index,
+        },
+        combined_amount: a.amount.saturating_add(b.amount),
+    })
+    .collect())
 }
 
 #[uniffi::export]
@@ -2653,6 +3225,8 @@ pub struct FfiProveHoldingsParams {
     pub omit_nf1: bool,
     #[uniffi(default = 8)]
     pub max_sub_proofs: u32,
+    #[uniffi(default = None)]
+    pub exclude_nullifiers: Option<Vec<Vec<u8>>>,
 }
 
 impl std::fmt::Debug for FfiProveHoldingsParams {
@@ -2797,21 +3371,24 @@ pub fn compute_balance_proof_ctx_hash(
     Ok(hash.to_vec())
 }
 
-#[uniffi::export]
+#[uniffi::export(default(exclude_nullifiers = None))]
 pub fn plan_threshold_balance_proof_ffi(
     store_json: String,
     mint_b58: String,
     min_threshold: u64,
     max_sub_proofs: u32,
     stable_lane_counts: Option<Vec<u64>>,
+    exclude_nullifiers: Option<Vec<Vec<u8>>>,
 ) -> Result<Option<FfiThresholdProofPlan>, AudrenFfiError> {
     let store_json = Zeroizing::new(store_json);
     let same_mint = load_unspent_same_mint_notes(&store_json, &mint_b58)?;
-    Ok(rust_plan_threshold_balance_proof(
+    let excluded = parse_exclude_nullifiers_ffi(exclude_nullifiers)?;
+    Ok(rust_plan_threshold_balance_proof_excluding(
         &same_mint,
         min_threshold,
         max_sub_proofs as usize,
         stable_lane_counts.as_deref(),
+        &excluded,
     )
     .map(|plan| FfiThresholdProofPlan {
         min_threshold: plan.min_threshold,
@@ -2987,6 +3564,7 @@ pub fn prove_threshold_balance_from_store_ffi(
         }
     })?;
     let root_history = decode_global_root_history_boxed(&params.root_history_account_data)?;
+    validate_global_root_history(&root_history, params.pool_id)?;
     let program_id = match params.program_id.as_deref() {
         Some(p) => parse_addr(p, "program_id")?.to_bytes(),
         None => AUDREN_PROGRAM_ID,
@@ -2997,6 +3575,7 @@ pub fn prove_threshold_balance_from_store_ffi(
         Some(ts) => ts,
         None => current_unix_secs_ffi()?.saturating_add(900),
     };
+    let excluded = parse_exclude_nullifiers_ffi(params.exclude_nullifiers)?;
     let rust_params = RustProveHoldingsParams {
         program_id,
         pool_id: params.pool_id,
@@ -3007,6 +3586,7 @@ pub fn prove_threshold_balance_from_store_ffi(
         expires_at_unix,
         omit_nf1: params.omit_nf1,
         max_sub_proofs: params.max_sub_proofs as usize,
+        exclude_nullifiers: &excluded,
     };
     let proof = rust_prove_threshold_balance_from_store_os_rng(
         canonical_prover(),
@@ -3016,4 +3596,153 @@ pub fn prove_threshold_balance_from_store_ffi(
         &rust_params,
     )?;
     Ok(proof.to_json_string()?)
+}
+
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct FfiPortfolioHoldingsClaim {
+    pub mint: String,
+    pub min_threshold: u64,
+    #[uniffi(default = None)]
+    pub max_sub_proofs: Option<u32>,
+}
+
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct FfiPortfolioHoldingsExpectation {
+    pub program_id: String,
+    #[uniffi(default = 0)]
+    pub pool_id: u32,
+    pub claims: Vec<FfiPortfolioHoldingsClaim>,
+    pub verifier_domain: String,
+    pub challenge: Vec<u8>,
+    #[uniffi(default = None)]
+    pub now_unix: Option<u64>,
+    #[uniffi(default = false)]
+    pub disable_expiry_check: bool,
+    #[uniffi(default = false)]
+    pub require_expiry: bool,
+    #[uniffi(default = 8)]
+    pub max_sub_proofs: u32,
+}
+
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct FfiVerifiedPortfolioHoldingsResult {
+    pub program_id: String,
+    pub pool_id: u32,
+    pub verifier_domain: String,
+    pub challenge: Vec<u8>,
+    pub verified_at_slot: Option<u64>,
+    pub claims: Vec<FfiOnChainBalanceProofResult>,
+}
+
+#[uniffi::export]
+pub fn portfolio_balance_proof_rpc_accounts_ffi(
+    proof_jsons: Vec<String>,
+) -> Result<FfiBalanceProofRpcAccounts, AudrenFfiError> {
+    let mut proofs = Vec::with_capacity(proof_jsons.len());
+    for raw in &proof_jsons {
+        proofs.push(RustThresholdBalanceProof::from_json_str(raw)?);
+    }
+    let accs = rust_portfolio_balance_proof_rpc_accounts(&proofs)?;
+    Ok(FfiBalanceProofRpcAccounts {
+        roots_pda: accs.roots_pda.to_string(),
+        checkpoint_pdas: accs
+            .checkpoint_pdas
+            .into_iter()
+            .map(|(_, addr)| addr.to_string())
+            .collect(),
+        nullifier_pdas: accs
+            .nullifier_pdas
+            .into_iter()
+            .map(|(_, addr)| addr.to_string())
+            .collect(),
+    })
+}
+
+#[uniffi::export]
+pub fn verify_portfolio_holdings_on_chain_ffi(
+    proof_jsons: Vec<String>,
+    expected: FfiPortfolioHoldingsExpectation,
+    root_history_account_data: Option<Vec<u8>>,
+    checkpoint_accounts: Vec<Option<Vec<u8>>>,
+    nullifier_account_exists: Vec<bool>,
+    verified_at_slot: Option<u64>,
+    max_root_age_slots: Option<u64>,
+) -> Result<FfiVerifiedPortfolioHoldingsResult, AudrenFfiError> {
+    let mut proofs = Vec::with_capacity(proof_jsons.len());
+    for raw in &proof_jsons {
+        proofs.push(RustThresholdBalanceProof::from_json_str(raw)?);
+    }
+    let program_id = parse_addr(&expected.program_id, "program_id")?.to_bytes();
+    let challenge = to_arr::<32>(&expected.challenge, "challenge")?;
+    let now_unix = if expected.disable_expiry_check {
+        None
+    } else {
+        Some(match expected.now_unix {
+            Some(ts) => ts,
+            None => current_unix_secs_ffi()?,
+        })
+    };
+    let mut claims = Vec::with_capacity(expected.claims.len());
+    for c in expected.claims {
+        claims.push(RustPortfolioHoldingsClaim {
+            mint: parse_addr(&c.mint, "claims[].mint")?.to_bytes(),
+            min_threshold: c.min_threshold,
+            max_sub_proofs: c.max_sub_proofs.map(|v| v as usize),
+        });
+    }
+    let rust_exp = RustPortfolioHoldingsExpectation {
+        program_id,
+        pool_id: expected.pool_id,
+        claims,
+        verifier_domain: expected.verifier_domain,
+        challenge,
+        now_unix,
+        require_expiry: expected.require_expiry,
+        max_sub_proofs: expected.max_sub_proofs as usize,
+    };
+    let cp_slices: Vec<Option<&[u8]>> = checkpoint_accounts
+        .iter()
+        .map(|opt| opt.as_deref())
+        .collect();
+    let res = rust_verify_portfolio_holdings_on_chain_with_checkpoints(
+        &proofs,
+        &rust_exp,
+        root_history_account_data.as_deref(),
+        &cp_slices,
+        &nullifier_account_exists,
+        verified_at_slot,
+        max_root_age_slots,
+    )?;
+    Ok(FfiVerifiedPortfolioHoldingsResult {
+        program_id: Address::new_from_array(res.program_id).to_string(),
+        pool_id: res.pool_id,
+        verifier_domain: res.verifier_domain,
+        challenge: res.challenge.to_vec(),
+        verified_at_slot: res.verified_at_slot,
+        claims: res
+            .claims
+            .into_iter()
+            .map(|c| FfiOnChainBalanceProofResult {
+                summary: summary_to_ffi(c.summary),
+                verified_at_slot: c.verified_at_slot,
+                roots: c
+                    .roots
+                    .into_iter()
+                    .map(|r| FfiVerifiedRootProvenance {
+                        super_root: r.super_root.to_vec(),
+                        root_slot: r.root_slot,
+                        source: match r.source {
+                            RustRootVerificationSource::RootHistory => {
+                                FfiRootVerificationSource::RootHistory
+                            }
+                            RustRootVerificationSource::Checkpoint => {
+                                FfiRootVerificationSource::Checkpoint
+                            }
+                        },
+                        archived_slot: r.archived_slot,
+                    })
+                    .collect(),
+            })
+            .collect(),
+    })
 }

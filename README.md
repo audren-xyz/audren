@@ -96,8 +96,8 @@ All four official Audren SDKs follow a **2-tier unopinionated architecture** —
 | **Rust** | [`crates/client/`](crates/client/README.md) | Native `audren-circuits` (`ark-groth16`) | Services, CLIs, bots, validators | ~90–140 ms |
 | **Rust Program CPI** | [`crates/audren-cpi/`](crates/audren-cpi/README.md) | `#![no_std]` zero-alloc wire encoders + Pinocchio CPI | Solana sBPFv3 programs | N/A (`Deposit` / `OpenPage` / `Transact` / `ArchiveRoot`) |
 | **TypeScript** | [`packages/sdk/`](packages/sdk/README.md) (`@audren-xyz/sdk` + `/prover` + `/worker` + `/idl`) | Zero-WASM pure-TS Poseidon core + `audren_circuits.wasm` (`2.4 MB`) | Browsers, Node 22+, Cloudflare Workers | ~2.0 s |
-| **Swift (iOS / macOS)** | [`packages/swift/`](packages/swift/README.md) (`AudrenSDK`) | UniFFI (`92` exports) over `crates/audren-ffi` (`audren-client`) | iOS 15+, macOS 13+ (`XCFramework` / SwiftPM) | ~120 ms |
-| **Kotlin (Android / JVM)** | [`packages/kotlin/`](packages/kotlin/README.md) (`xyz.audren.sdk`) | UniFFI + JNA (`92` exports) over `crates/audren-ffi` (`audren-client`) | Android API 24+ (`jniLibs`), JVM 21+ | ~120 ms |
+| **Swift (iOS / macOS)** | [`packages/swift/`](packages/swift/README.md) (`AudrenSDK`) | UniFFI (`103` exports) over `crates/audren-ffi` (`audren-client`) | iOS 15+, macOS 13+ (`XCFramework` / SwiftPM) | ~120 ms |
+| **Kotlin (Android / JVM)** | [`packages/kotlin/`](packages/kotlin/README.md) (`xyz.audren.sdk`) | UniFFI + JNA (`103` exports) over `crates/audren-ffi` (`audren-client`) | Android API 24+ (`jniLibs`), JVM 21+ | ~120 ms |
 
 Runnable examples for all 4 languages live in [`audren-xyz/examples`](https://github.com/audren-xyz/examples).
 
@@ -109,7 +109,7 @@ crates/audren-core/     #![no_std] account layouts, 15 PDA seeds, 11 tags, tight
 crates/audren-cpi/      #![no_std] zero-alloc wire encoders & Pinocchio CPI wrappers for Solana programs
 crates/audren-circuits/ BN254 Groth16 JoinSplit4AryCircuit (17,861 R1CS), VK codegen, ceremony CLI & wasm32 prover
 crates/client/          Rust SDK (prover, CompactWalletStore, RPC scanner, Mode 3 holdings proofs, ExecViaEscrow, 24 LiteSVM E2E suites)
-crates/audren-ffi/      UniFFI native FFI layer (92 zero-panic exports) backing Swift & Kotlin + cross-SDK LiteSVM harness
+crates/audren-ffi/      UniFFI native FFI layer (103 zero-panic exports) backing Swift & Kotlin + cross-SDK LiteSVM harness
 packages/sdk/           TypeScript SDK (@audren-xyz/sdk zero-WASM core + /idl + /prover WASM prover + /worker browser client; see packages/sdk/AGENTS.md)
 packages/swift/         Swift SDK (AudrenSDK SwiftPM package + iOS XCFramework; see packages/swift/AGENTS.md)
 packages/kotlin/        Kotlin SDK (xyz.audren.sdk Gradle/JVM + Android jniLibs; see packages/kotlin/AGENTS.md)

@@ -702,7 +702,23 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_audren_ffi_checksum_func_check_memo_view_tag(
     ): Int
+    external fun uniffi_audren_ffi_checksum_func_compact_store_build_witnesses_from_root_history_ffi(
+    ): Int
+    external fun uniffi_audren_ffi_checksum_func_compact_store_export_selective_disclosure_proof_ffi(
+    ): Int
+    external fun uniffi_audren_ffi_checksum_func_compact_store_ingest_lane_pages_ffi(
+    ): Int
+    external fun uniffi_audren_ffi_checksum_func_compact_store_ingest_nullifier_pages_ffi(
+    ): Int
+    external fun uniffi_audren_ffi_checksum_func_compact_store_ingest_subroot_pages_ffi(
+    ): Int
     external fun uniffi_audren_ffi_checksum_func_compact_store_new_json(
+    ): Int
+    external fun uniffi_audren_ffi_checksum_func_compact_store_prove_joinsplit_ffi(
+    ): Int
+    external fun uniffi_audren_ffi_checksum_func_compact_store_prune_sealed_before_root_history_ffi(
+    ): Int
+    external fun uniffi_audren_ffi_checksum_func_compact_store_summary_ffi(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_compute_balance_proof_ctx_hash(
     ): Int
@@ -818,6 +834,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_audren_ffi_checksum_func_plan_threshold_balance_proof_ffi(
     ): Int
+    external fun uniffi_audren_ffi_checksum_func_portfolio_balance_proof_rpc_accounts_ffi(
+    ): Int
     external fun uniffi_audren_ffi_checksum_func_poseidon_hash(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_prepare_dynamic_deposit_for_recipient_ffi(
@@ -844,11 +862,15 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_audren_ffi_checksum_func_recommended_cu_limit_trip_soundness_canary(
     ): Int
+    external fun uniffi_audren_ffi_checksum_func_select_hrw_sealed_decoys_ffi(
+    ): Int
     external fun uniffi_audren_ffi_checksum_func_select_input_notes_ffi(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_select_root_snapshot_for_notes(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_verify_groth16_proof_192_ffi(
+    ): Int
+    external fun uniffi_audren_ffi_checksum_func_verify_portfolio_holdings_on_chain_ffi(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_verify_selective_disclosure_proof(
     ): Int
@@ -901,7 +923,23 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_check_memo_view_tag(`fvk`: RustBuffer.ByValue,`viewTag`: RustBuffer.ByValue,`epk`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
+    external fun uniffi_audren_ffi_fn_func_compact_store_build_witnesses_from_root_history_ffi(`storeJson`: RustBuffer.ByValue,`noteCoords`: RustBuffer.ByValue,`rootHistoryAccountData`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_compact_store_export_selective_disclosure_proof_ffi(`storeJson`: RustBuffer.ByValue,`laneId`: Byte,`leafIndex`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_compact_store_ingest_lane_pages_ffi(`storeJson`: RustBuffer.ByValue,`fvk`: RustBuffer.ByValue,`laneId`: Byte,`subtreePages`: RustBuffer.ByValue,`memoPages`: RustBuffer.ByValue,`nfPages`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_compact_store_ingest_nullifier_pages_ffi(`storeJson`: RustBuffer.ByValue,`laneId`: Byte,`nfPages`: RustBuffer.ByValue,`maxNfIndex`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_compact_store_ingest_subroot_pages_ffi(`storeJson`: RustBuffer.ByValue,`laneId`: Byte,`subrootPages`: RustBuffer.ByValue,`finalizedCount`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_compact_store_new_json(`poolId`: Int,`birthdaySlot`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_compact_store_prove_joinsplit_ffi(`params`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_compact_store_prune_sealed_before_root_history_ffi(`storeJson`: RustBuffer.ByValue,`rootHistoryAccountData`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_compact_store_summary_ffi(`storeJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_compute_balance_proof_ctx_hash(`programId`: RustBuffer.ByValue,`poolId`: Int,`vkId`: Byte,`mint`: RustBuffer.ByValue,`minThreshold`: Long,`subThreshold`: Long,`subIndex`: Short,`subCount`: Short,`verifierDomain`: RustBuffer.ByValue,`challenge`: RustBuffer.ByValue,`expiresAtUnix`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1011,11 +1049,13 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_plan_auto_open_pages(`programId`: RustBuffer.ByValue,`poolId`: Int,`laneId`: Byte,`nextLeaf`: Long,`nfCount`: Long,`numOutputs`: Byte,`numNfs`: Byte,`existingPages`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_plan_consolidation_pairs_ffi(`storeJson`: RustBuffer.ByValue,`mintB58`: RustBuffer.ByValue,`maxPairs`: Int,`stableLaneCounts`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_audren_ffi_fn_func_plan_consolidation_pairs_ffi(`storeJson`: RustBuffer.ByValue,`mintB58`: RustBuffer.ByValue,`maxPairs`: Int,`stableLaneCounts`: RustBuffer.ByValue,`excludeNullifiers`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_plan_multi_note_spend_ffi(`storeJson`: RustBuffer.ByValue,`mintB58`: RustBuffer.ByValue,`requiredAmount`: Long,`strategy`: RustBuffer.ByValue,`stableLaneCounts`: RustBuffer.ByValue,`maxBatchPairs`: Int,`consolidationFeePerTx`: Long,`excludeNullifiers`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_plan_threshold_balance_proof_ffi(`storeJson`: RustBuffer.ByValue,`mintB58`: RustBuffer.ByValue,`minThreshold`: Long,`maxSubProofs`: Int,`stableLaneCounts`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_audren_ffi_fn_func_plan_threshold_balance_proof_ffi(`storeJson`: RustBuffer.ByValue,`mintB58`: RustBuffer.ByValue,`minThreshold`: Long,`maxSubProofs`: Int,`stableLaneCounts`: RustBuffer.ByValue,`excludeNullifiers`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_portfolio_balance_proof_rpc_accounts_ffi(`proofJsons`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_poseidon_hash(`inputs`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1043,12 +1083,16 @@ internal object UniffiLib {
     ): Int
     external fun uniffi_audren_ffi_fn_func_recommended_cu_limit_trip_soundness_canary(uniffi_out_err: UniffiRustCallStatus, 
     ): Int
-    external fun uniffi_audren_ffi_fn_func_select_input_notes_ffi(`storeJson`: RustBuffer.ByValue,`mintB58`: RustBuffer.ByValue,`requiredAmount`: Long,`strategy`: RustBuffer.ByValue,`stableLaneCounts`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_audren_ffi_fn_func_select_hrw_sealed_decoys_ffi(`decoyKey`: RustBuffer.ByValue,`scope`: RustBuffer.ByValue,`epochBucket`: Long,`sealedByLane`: RustBuffer.ByValue,`alreadySelected`: RustBuffer.ByValue,`targetSealed`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_select_input_notes_ffi(`storeJson`: RustBuffer.ByValue,`mintB58`: RustBuffer.ByValue,`requiredAmount`: Long,`strategy`: RustBuffer.ByValue,`stableLaneCounts`: RustBuffer.ByValue,`excludeNullifiers`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_select_root_snapshot_for_notes(`rootHistoryData`: RustBuffer.ByValue,`expectedPoolId`: Int,`notes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_verify_groth16_proof_192_ffi(`proof192`: RustBuffer.ByValue,`publicInputHash`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
+    external fun uniffi_audren_ffi_fn_func_verify_portfolio_holdings_on_chain_ffi(`proofJsons`: RustBuffer.ByValue,`expected`: RustBuffer.ByValue,`rootHistoryAccountData`: RustBuffer.ByValue,`checkpointAccounts`: RustBuffer.ByValue,`nullifierAccountExists`: RustBuffer.ByValue,`verifiedAtSlot`: RustBuffer.ByValue,`maxRootAgeSlots`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_verify_selective_disclosure_proof(`proof`: RustBuffer.ByValue,`onchainSubtreeLeaf`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
     external fun uniffi_audren_ffi_fn_func_verify_threshold_balance_proof_crypto_ffi(`proofJson`: RustBuffer.ByValue,`expected`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1218,7 +1262,31 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_audren_ffi_checksum_func_check_memo_view_tag() and 0xFFFF) != 34755) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_audren_ffi_checksum_func_compact_store_build_witnesses_from_root_history_ffi() and 0xFFFF) != 61092) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_compact_store_export_selective_disclosure_proof_ffi() and 0xFFFF) != 23138) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_compact_store_ingest_lane_pages_ffi() and 0xFFFF) != 29687) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_compact_store_ingest_nullifier_pages_ffi() and 0xFFFF) != 23428) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_compact_store_ingest_subroot_pages_ffi() and 0xFFFF) != 10249) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_audren_ffi_checksum_func_compact_store_new_json() and 0xFFFF) != 22887) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_compact_store_prove_joinsplit_ffi() and 0xFFFF) != 27599) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_compact_store_prune_sealed_before_root_history_ffi() and 0xFFFF) != 49228) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_compact_store_summary_ffi() and 0xFFFF) != 50911) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_compute_balance_proof_ctx_hash() and 0xFFFF) != 43986) {
@@ -1383,13 +1451,16 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_audren_ffi_checksum_func_plan_auto_open_pages() and 0xFFFF) != 55313) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_plan_consolidation_pairs_ffi() and 0xFFFF) != 23021) {
+    if ((lib.uniffi_audren_ffi_checksum_func_plan_consolidation_pairs_ffi() and 0xFFFF) != 39358) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_plan_multi_note_spend_ffi() and 0xFFFF) != 38740) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_plan_threshold_balance_proof_ffi() and 0xFFFF) != 26107) {
+    if ((lib.uniffi_audren_ffi_checksum_func_plan_threshold_balance_proof_ffi() and 0xFFFF) != 17462) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_portfolio_balance_proof_rpc_accounts_ffi() and 0xFFFF) != 24411) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_poseidon_hash() and 0xFFFF) != 29247) {
@@ -1431,13 +1502,19 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_audren_ffi_checksum_func_recommended_cu_limit_trip_soundness_canary() and 0xFFFF) != 59538) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_select_input_notes_ffi() and 0xFFFF) != 15783) {
+    if ((lib.uniffi_audren_ffi_checksum_func_select_hrw_sealed_decoys_ffi() and 0xFFFF) != 25621) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_select_input_notes_ffi() and 0xFFFF) != 9618) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_select_root_snapshot_for_notes() and 0xFFFF) != 64955) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_verify_groth16_proof_192_ffi() and 0xFFFF) != 17739) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_verify_portfolio_holdings_on_chain_ffi() and 0xFFFF) != 17137) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_verify_selective_disclosure_proof() and 0xFFFF) != 65119) {
@@ -1965,6 +2042,170 @@ public object FfiConverterTypeFfiBalanceProofRpcAccounts: FfiConverterRustBuffer
             FfiConverterString.write(value.`rootsPda`, buf)
             FfiConverterSequenceString.write(value.`checkpointPdas`, buf)
             FfiConverterSequenceString.write(value.`nullifierPdas`, buf)
+    }
+}
+
+
+
+data class FfiBuiltWitnessBatch (
+    var `snapshot`: FfiRootSnapshotChoice
+    , 
+    var `superRoot`: kotlin.ByteArray
+    , 
+    var `paths`: List<FfiMerklePath4Ary>
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiBuiltWitnessBatch: FfiConverterRustBuffer<FfiBuiltWitnessBatch> {
+    override fun read(buf: ByteBuffer): FfiBuiltWitnessBatch {
+        return FfiBuiltWitnessBatch(
+            FfiConverterTypeFfiRootSnapshotChoice.read(buf),
+            FfiConverterByteArray.read(buf),
+            FfiConverterSequenceTypeFfiMerklePath4Ary.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiBuiltWitnessBatch) = (
+            FfiConverterTypeFfiRootSnapshotChoice.allocationSize(value.`snapshot`) +
+            FfiConverterByteArray.allocationSize(value.`superRoot`) +
+            FfiConverterSequenceTypeFfiMerklePath4Ary.allocationSize(value.`paths`)
+    )
+
+    override fun write(value: FfiBuiltWitnessBatch, buf: ByteBuffer) {
+            FfiConverterTypeFfiRootSnapshotChoice.write(value.`snapshot`, buf)
+            FfiConverterByteArray.write(value.`superRoot`, buf)
+            FfiConverterSequenceTypeFfiMerklePath4Ary.write(value.`paths`, buf)
+    }
+}
+
+
+
+data class FfiCompactLaneCursor (
+    var `laneId`: kotlin.UByte
+    , 
+    var `finalizedSubrootsCount`: kotlin.ULong
+    , 
+    var `frontierSubSeq`: kotlin.ULong
+    , 
+    var `frontierLeafCount`: kotlin.UInt
+    , 
+    var `hasPrevSealed`: kotlin.Boolean
+    , 
+    var `nextMemoLeaf`: kotlin.ULong
+    , 
+    var `nextNfIndex`: kotlin.ULong
+    , 
+    var `subrootPagesNeeded`: kotlin.ULong
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiCompactLaneCursor: FfiConverterRustBuffer<FfiCompactLaneCursor> {
+    override fun read(buf: ByteBuffer): FfiCompactLaneCursor {
+        return FfiCompactLaneCursor(
+            FfiConverterUByte.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiCompactLaneCursor) = (
+            FfiConverterUByte.allocationSize(value.`laneId`) +
+            FfiConverterULong.allocationSize(value.`finalizedSubrootsCount`) +
+            FfiConverterULong.allocationSize(value.`frontierSubSeq`) +
+            FfiConverterUInt.allocationSize(value.`frontierLeafCount`) +
+            FfiConverterBoolean.allocationSize(value.`hasPrevSealed`) +
+            FfiConverterULong.allocationSize(value.`nextMemoLeaf`) +
+            FfiConverterULong.allocationSize(value.`nextNfIndex`) +
+            FfiConverterULong.allocationSize(value.`subrootPagesNeeded`)
+    )
+
+    override fun write(value: FfiCompactLaneCursor, buf: ByteBuffer) {
+            FfiConverterUByte.write(value.`laneId`, buf)
+            FfiConverterULong.write(value.`finalizedSubrootsCount`, buf)
+            FfiConverterULong.write(value.`frontierSubSeq`, buf)
+            FfiConverterUInt.write(value.`frontierLeafCount`, buf)
+            FfiConverterBoolean.write(value.`hasPrevSealed`, buf)
+            FfiConverterULong.write(value.`nextMemoLeaf`, buf)
+            FfiConverterULong.write(value.`nextNfIndex`, buf)
+            FfiConverterULong.write(value.`subrootPagesNeeded`, buf)
+    }
+}
+
+
+
+data class FfiCompactStoreSummary (
+    var `poolId`: kotlin.UInt
+    , 
+    var `birthdaySlot`: kotlin.ULong
+    , 
+    var `lanes`: List<FfiCompactLaneCursor>
+    , 
+    var `balances`: List<FfiMintBalance>
+    , 
+    var `notes`: List<FfiOwnedNoteSummary>
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiCompactStoreSummary: FfiConverterRustBuffer<FfiCompactStoreSummary> {
+    override fun read(buf: ByteBuffer): FfiCompactStoreSummary {
+        return FfiCompactStoreSummary(
+            FfiConverterUInt.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterSequenceTypeFfiCompactLaneCursor.read(buf),
+            FfiConverterSequenceTypeFfiMintBalance.read(buf),
+            FfiConverterSequenceTypeFfiOwnedNoteSummary.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiCompactStoreSummary) = (
+            FfiConverterUInt.allocationSize(value.`poolId`) +
+            FfiConverterULong.allocationSize(value.`birthdaySlot`) +
+            FfiConverterSequenceTypeFfiCompactLaneCursor.allocationSize(value.`lanes`) +
+            FfiConverterSequenceTypeFfiMintBalance.allocationSize(value.`balances`) +
+            FfiConverterSequenceTypeFfiOwnedNoteSummary.allocationSize(value.`notes`)
+    )
+
+    override fun write(value: FfiCompactStoreSummary, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`poolId`, buf)
+            FfiConverterULong.write(value.`birthdaySlot`, buf)
+            FfiConverterSequenceTypeFfiCompactLaneCursor.write(value.`lanes`, buf)
+            FfiConverterSequenceTypeFfiMintBalance.write(value.`balances`, buf)
+            FfiConverterSequenceTypeFfiOwnedNoteSummary.write(value.`notes`, buf)
     }
 }
 
@@ -3025,6 +3266,116 @@ public object FfiConverterTypeFfiGroth16ProofBundle: FfiConverterRustBuffer<FfiG
 
 
 
+data class FfiIndexedAccountPage (
+    var `pageSeq`: kotlin.ULong
+    , 
+    var `data`: kotlin.ByteArray
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiIndexedAccountPage: FfiConverterRustBuffer<FfiIndexedAccountPage> {
+    override fun read(buf: ByteBuffer): FfiIndexedAccountPage {
+        return FfiIndexedAccountPage(
+            FfiConverterULong.read(buf),
+            FfiConverterByteArray.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiIndexedAccountPage) = (
+            FfiConverterULong.allocationSize(value.`pageSeq`) +
+            FfiConverterByteArray.allocationSize(value.`data`)
+    )
+
+    override fun write(value: FfiIndexedAccountPage, buf: ByteBuffer) {
+            FfiConverterULong.write(value.`pageSeq`, buf)
+            FfiConverterByteArray.write(value.`data`, buf)
+    }
+}
+
+
+
+data class FfiIngestLanePagesResult (
+    var `storeJson`: kotlin.String
+    , 
+    var `discoveredCount`: kotlin.UInt
+    
+){
+    override fun toString(): String =
+        "FfiIngestLanePagesResult(storeJson=<REDACTED>, discoveredCount=$discoveredCount)"
+
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiIngestLanePagesResult: FfiConverterRustBuffer<FfiIngestLanePagesResult> {
+    override fun read(buf: ByteBuffer): FfiIngestLanePagesResult {
+        return FfiIngestLanePagesResult(
+            FfiConverterString.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiIngestLanePagesResult) = (
+            FfiConverterString.allocationSize(value.`storeJson`) +
+            FfiConverterUInt.allocationSize(value.`discoveredCount`)
+    )
+
+    override fun write(value: FfiIngestLanePagesResult, buf: ByteBuffer) {
+            FfiConverterString.write(value.`storeJson`, buf)
+            FfiConverterUInt.write(value.`discoveredCount`, buf)
+    }
+}
+
+
+
+data class FfiIngestNullifierPagesResult (
+    var `storeJson`: kotlin.String
+    , 
+    var `newlySpentCount`: kotlin.UInt
+    
+){
+    override fun toString(): String =
+        "FfiIngestNullifierPagesResult(storeJson=<REDACTED>, newlySpentCount=$newlySpentCount)"
+
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiIngestNullifierPagesResult: FfiConverterRustBuffer<FfiIngestNullifierPagesResult> {
+    override fun read(buf: ByteBuffer): FfiIngestNullifierPagesResult {
+        return FfiIngestNullifierPagesResult(
+            FfiConverterString.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiIngestNullifierPagesResult) = (
+            FfiConverterString.allocationSize(value.`storeJson`) +
+            FfiConverterUInt.allocationSize(value.`newlySpentCount`)
+    )
+
+    override fun write(value: FfiIngestNullifierPagesResult, buf: ByteBuffer) {
+            FfiConverterString.write(value.`storeJson`, buf)
+            FfiConverterUInt.write(value.`newlySpentCount`, buf)
+    }
+}
+
+
+
 data class FfiInstruction (
     var `programIdB58`: kotlin.String
     , 
@@ -3063,6 +3414,52 @@ public object FfiConverterTypeFfiInstruction: FfiConverterRustBuffer<FfiInstruct
             FfiConverterString.write(value.`programIdB58`, buf)
             FfiConverterSequenceTypeFfiAccountMeta.write(value.`accounts`, buf)
             FfiConverterByteArray.write(value.`data`, buf)
+    }
+}
+
+
+
+data class FfiJoinSplitOutputSpec (
+    var `stealthOwner`: kotlin.ByteArray
+    , 
+    var `mint`: kotlin.String
+    , 
+    var `amount`: kotlin.ULong
+    , 
+    var `blinding`: kotlin.ByteArray
+    
+){
+    override fun toString(): String =
+        "FfiJoinSplitOutputSpec(stealthOwner=<${stealthOwner.size}B>, mint=$mint, amount=$amount, blinding=<REDACTED>)"
+
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiJoinSplitOutputSpec: FfiConverterRustBuffer<FfiJoinSplitOutputSpec> {
+    override fun read(buf: ByteBuffer): FfiJoinSplitOutputSpec {
+        return FfiJoinSplitOutputSpec(
+            FfiConverterByteArray.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterByteArray.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiJoinSplitOutputSpec) = (
+            FfiConverterByteArray.allocationSize(value.`stealthOwner`) +
+            FfiConverterString.allocationSize(value.`mint`) +
+            FfiConverterULong.allocationSize(value.`amount`) +
+            FfiConverterByteArray.allocationSize(value.`blinding`)
+    )
+
+    override fun write(value: FfiJoinSplitOutputSpec, buf: ByteBuffer) {
+            FfiConverterByteArray.write(value.`stealthOwner`, buf)
+            FfiConverterString.write(value.`mint`, buf)
+            FfiConverterULong.write(value.`amount`, buf)
+            FfiConverterByteArray.write(value.`blinding`, buf)
     }
 }
 
@@ -3136,6 +3533,82 @@ public object FfiConverterTypeFfiLaneHeader: FfiConverterRustBuffer<FfiLaneHeade
 
 
 
+data class FfiLanePageCoord (
+    var `laneId`: kotlin.UByte
+    , 
+    var `pageSeq`: kotlin.ULong
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiLanePageCoord: FfiConverterRustBuffer<FfiLanePageCoord> {
+    override fun read(buf: ByteBuffer): FfiLanePageCoord {
+        return FfiLanePageCoord(
+            FfiConverterUByte.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiLanePageCoord) = (
+            FfiConverterUByte.allocationSize(value.`laneId`) +
+            FfiConverterULong.allocationSize(value.`pageSeq`)
+    )
+
+    override fun write(value: FfiLanePageCoord, buf: ByteBuffer) {
+            FfiConverterUByte.write(value.`laneId`, buf)
+            FfiConverterULong.write(value.`pageSeq`, buf)
+    }
+}
+
+
+
+data class FfiLaneSealedCount (
+    var `laneId`: kotlin.UByte
+    , 
+    var `sealedCount`: kotlin.ULong
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiLaneSealedCount: FfiConverterRustBuffer<FfiLaneSealedCount> {
+    override fun read(buf: ByteBuffer): FfiLaneSealedCount {
+        return FfiLaneSealedCount(
+            FfiConverterUByte.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiLaneSealedCount) = (
+            FfiConverterUByte.allocationSize(value.`laneId`) +
+            FfiConverterULong.allocationSize(value.`sealedCount`)
+    )
+
+    override fun write(value: FfiLaneSealedCount, buf: ByteBuffer) {
+            FfiConverterUByte.write(value.`laneId`, buf)
+            FfiConverterULong.write(value.`sealedCount`, buf)
+    }
+}
+
+
+
 data class FfiMergePair (
     var `first`: FfiNoteCoord
     , 
@@ -3174,6 +3647,82 @@ public object FfiConverterTypeFfiMergePair: FfiConverterRustBuffer<FfiMergePair>
             FfiConverterTypeFfiNoteCoord.write(value.`first`, buf)
             FfiConverterTypeFfiNoteCoord.write(value.`second`, buf)
             FfiConverterULong.write(value.`combinedAmount`, buf)
+    }
+}
+
+
+
+data class FfiMerklePath4Ary (
+    var `siblings`: List<List<kotlin.ByteArray>>
+    , 
+    var `positions`: kotlin.ByteArray
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiMerklePath4Ary: FfiConverterRustBuffer<FfiMerklePath4Ary> {
+    override fun read(buf: ByteBuffer): FfiMerklePath4Ary {
+        return FfiMerklePath4Ary(
+            FfiConverterSequenceSequenceByteArray.read(buf),
+            FfiConverterByteArray.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiMerklePath4Ary) = (
+            FfiConverterSequenceSequenceByteArray.allocationSize(value.`siblings`) +
+            FfiConverterByteArray.allocationSize(value.`positions`)
+    )
+
+    override fun write(value: FfiMerklePath4Ary, buf: ByteBuffer) {
+            FfiConverterSequenceSequenceByteArray.write(value.`siblings`, buf)
+            FfiConverterByteArray.write(value.`positions`, buf)
+    }
+}
+
+
+
+data class FfiMintBalance (
+    var `mint`: kotlin.String
+    , 
+    var `amount`: kotlin.ULong
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiMintBalance: FfiConverterRustBuffer<FfiMintBalance> {
+    override fun read(buf: ByteBuffer): FfiMintBalance {
+        return FfiMintBalance(
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiMintBalance) = (
+            FfiConverterString.allocationSize(value.`mint`) +
+            FfiConverterULong.allocationSize(value.`amount`)
+    )
+
+    override fun write(value: FfiMintBalance, buf: ByteBuffer) {
+            FfiConverterString.write(value.`mint`, buf)
+            FfiConverterULong.write(value.`amount`, buf)
     }
 }
 
@@ -3303,6 +3852,99 @@ public object FfiConverterTypeFfiOpenPageSpec: FfiConverterRustBuffer<FfiOpenPag
             FfiConverterULong.write(value.`pageSeq`, buf)
             FfiConverterString.write(value.`pdaB58`, buf)
             FfiConverterBoolean.write(value.`mandatory`, buf)
+    }
+}
+
+
+
+data class FfiOwnedNoteSummary (
+    var `poolId`: kotlin.UInt
+    , 
+    var `laneId`: kotlin.UByte
+    , 
+    var `leafIndex`: kotlin.ULong
+    , 
+    var `globalLeafIndex`: kotlin.ULong
+    , 
+    var `mint`: kotlin.String
+    , 
+    var `amount`: kotlin.ULong
+    , 
+    var `stealthOwner`: kotlin.ByteArray
+    , 
+    var `commitment`: kotlin.ByteArray
+    , 
+    var `nullifier`: kotlin.ByteArray
+    , 
+    var `paymentId`: kotlin.ByteArray
+    , 
+    var `isDynamic`: kotlin.Boolean
+    , 
+    var `spent`: kotlin.Boolean
+    , 
+    var `hasFrozenSiblings`: kotlin.Boolean
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiOwnedNoteSummary: FfiConverterRustBuffer<FfiOwnedNoteSummary> {
+    override fun read(buf: ByteBuffer): FfiOwnedNoteSummary {
+        return FfiOwnedNoteSummary(
+            FfiConverterUInt.read(buf),
+            FfiConverterUByte.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterByteArray.read(buf),
+            FfiConverterByteArray.read(buf),
+            FfiConverterByteArray.read(buf),
+            FfiConverterByteArray.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiOwnedNoteSummary) = (
+            FfiConverterUInt.allocationSize(value.`poolId`) +
+            FfiConverterUByte.allocationSize(value.`laneId`) +
+            FfiConverterULong.allocationSize(value.`leafIndex`) +
+            FfiConverterULong.allocationSize(value.`globalLeafIndex`) +
+            FfiConverterString.allocationSize(value.`mint`) +
+            FfiConverterULong.allocationSize(value.`amount`) +
+            FfiConverterByteArray.allocationSize(value.`stealthOwner`) +
+            FfiConverterByteArray.allocationSize(value.`commitment`) +
+            FfiConverterByteArray.allocationSize(value.`nullifier`) +
+            FfiConverterByteArray.allocationSize(value.`paymentId`) +
+            FfiConverterBoolean.allocationSize(value.`isDynamic`) +
+            FfiConverterBoolean.allocationSize(value.`spent`) +
+            FfiConverterBoolean.allocationSize(value.`hasFrozenSiblings`)
+    )
+
+    override fun write(value: FfiOwnedNoteSummary, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`poolId`, buf)
+            FfiConverterUByte.write(value.`laneId`, buf)
+            FfiConverterULong.write(value.`leafIndex`, buf)
+            FfiConverterULong.write(value.`globalLeafIndex`, buf)
+            FfiConverterString.write(value.`mint`, buf)
+            FfiConverterULong.write(value.`amount`, buf)
+            FfiConverterByteArray.write(value.`stealthOwner`, buf)
+            FfiConverterByteArray.write(value.`commitment`, buf)
+            FfiConverterByteArray.write(value.`nullifier`, buf)
+            FfiConverterByteArray.write(value.`paymentId`, buf)
+            FfiConverterBoolean.write(value.`isDynamic`, buf)
+            FfiConverterBoolean.write(value.`spent`, buf)
+            FfiConverterBoolean.write(value.`hasFrozenSiblings`, buf)
     }
 }
 
@@ -3555,6 +4197,122 @@ public object FfiConverterTypeFfiPoolState: FfiConverterRustBuffer<FfiPoolState>
 
 
 
+data class FfiPortfolioHoldingsClaim (
+    var `mint`: kotlin.String
+    , 
+    var `minThreshold`: kotlin.ULong
+    , 
+    var `maxSubProofs`: kotlin.UInt? = null 
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiPortfolioHoldingsClaim: FfiConverterRustBuffer<FfiPortfolioHoldingsClaim> {
+    override fun read(buf: ByteBuffer): FfiPortfolioHoldingsClaim {
+        return FfiPortfolioHoldingsClaim(
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiPortfolioHoldingsClaim) = (
+            FfiConverterString.allocationSize(value.`mint`) +
+            FfiConverterULong.allocationSize(value.`minThreshold`) +
+            FfiConverterOptionalUInt.allocationSize(value.`maxSubProofs`)
+    )
+
+    override fun write(value: FfiPortfolioHoldingsClaim, buf: ByteBuffer) {
+            FfiConverterString.write(value.`mint`, buf)
+            FfiConverterULong.write(value.`minThreshold`, buf)
+            FfiConverterOptionalUInt.write(value.`maxSubProofs`, buf)
+    }
+}
+
+
+
+data class FfiPortfolioHoldingsExpectation (
+    var `programId`: kotlin.String
+    , 
+    var `poolId`: kotlin.UInt = 0u 
+    , 
+    var `claims`: List<FfiPortfolioHoldingsClaim>
+    , 
+    var `verifierDomain`: kotlin.String
+    , 
+    var `challenge`: kotlin.ByteArray
+    , 
+    var `nowUnix`: kotlin.ULong? = null 
+    , 
+    var `disableExpiryCheck`: kotlin.Boolean = false 
+    , 
+    var `requireExpiry`: kotlin.Boolean = false 
+    , 
+    var `maxSubProofs`: kotlin.UInt = 8u 
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiPortfolioHoldingsExpectation: FfiConverterRustBuffer<FfiPortfolioHoldingsExpectation> {
+    override fun read(buf: ByteBuffer): FfiPortfolioHoldingsExpectation {
+        return FfiPortfolioHoldingsExpectation(
+            FfiConverterString.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterSequenceTypeFfiPortfolioHoldingsClaim.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterByteArray.read(buf),
+            FfiConverterOptionalULong.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiPortfolioHoldingsExpectation) = (
+            FfiConverterString.allocationSize(value.`programId`) +
+            FfiConverterUInt.allocationSize(value.`poolId`) +
+            FfiConverterSequenceTypeFfiPortfolioHoldingsClaim.allocationSize(value.`claims`) +
+            FfiConverterString.allocationSize(value.`verifierDomain`) +
+            FfiConverterByteArray.allocationSize(value.`challenge`) +
+            FfiConverterOptionalULong.allocationSize(value.`nowUnix`) +
+            FfiConverterBoolean.allocationSize(value.`disableExpiryCheck`) +
+            FfiConverterBoolean.allocationSize(value.`requireExpiry`) +
+            FfiConverterUInt.allocationSize(value.`maxSubProofs`)
+    )
+
+    override fun write(value: FfiPortfolioHoldingsExpectation, buf: ByteBuffer) {
+            FfiConverterString.write(value.`programId`, buf)
+            FfiConverterUInt.write(value.`poolId`, buf)
+            FfiConverterSequenceTypeFfiPortfolioHoldingsClaim.write(value.`claims`, buf)
+            FfiConverterString.write(value.`verifierDomain`, buf)
+            FfiConverterByteArray.write(value.`challenge`, buf)
+            FfiConverterOptionalULong.write(value.`nowUnix`, buf)
+            FfiConverterBoolean.write(value.`disableExpiryCheck`, buf)
+            FfiConverterBoolean.write(value.`requireExpiry`, buf)
+            FfiConverterUInt.write(value.`maxSubProofs`, buf)
+    }
+}
+
+
+
 data class FfiProveHoldingsParams (
     var `spendSk`: kotlin.ByteArray
     , 
@@ -3583,6 +4341,8 @@ data class FfiProveHoldingsParams (
     var `omitNf1`: kotlin.Boolean = false 
     , 
     var `maxSubProofs`: kotlin.UInt = 8u 
+    , 
+    var `excludeNullifiers`: List<kotlin.ByteArray>? = null 
     
 ){
     override fun toString(): String =
@@ -3609,6 +4369,7 @@ public object FfiConverterTypeFfiProveHoldingsParams: FfiConverterRustBuffer<Ffi
             FfiConverterOptionalULong.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterUInt.read(buf),
+            FfiConverterOptionalSequenceByteArray.read(buf),
         )
     }
 
@@ -3624,7 +4385,8 @@ public object FfiConverterTypeFfiProveHoldingsParams: FfiConverterRustBuffer<Ffi
             FfiConverterByteArray.allocationSize(value.`challenge`) +
             FfiConverterOptionalULong.allocationSize(value.`expiresAtUnix`) +
             FfiConverterBoolean.allocationSize(value.`omitNf1`) +
-            FfiConverterUInt.allocationSize(value.`maxSubProofs`)
+            FfiConverterUInt.allocationSize(value.`maxSubProofs`) +
+            FfiConverterOptionalSequenceByteArray.allocationSize(value.`excludeNullifiers`)
     )
 
     override fun write(value: FfiProveHoldingsParams, buf: ByteBuffer) {
@@ -3640,6 +4402,88 @@ public object FfiConverterTypeFfiProveHoldingsParams: FfiConverterRustBuffer<Ffi
             FfiConverterOptionalULong.write(value.`expiresAtUnix`, buf)
             FfiConverterBoolean.write(value.`omitNf1`, buf)
             FfiConverterUInt.write(value.`maxSubProofs`, buf)
+            FfiConverterOptionalSequenceByteArray.write(value.`excludeNullifiers`, buf)
+    }
+}
+
+
+
+data class FfiProveJoinSplitFromStoreParams (
+    var `spendSk`: kotlin.ByteArray
+    , 
+    var `storeJson`: kotlin.String
+    , 
+    var `rootHistoryAccountData`: kotlin.ByteArray
+    , 
+    var `inputNotes`: List<FfiNoteCoord>
+    , 
+    var `outputs`: List<FfiJoinSplitOutputSpec>
+    , 
+    var `publicAssetMint`: kotlin.String? = null 
+    , 
+    var `publicAmountOut`: kotlin.ULong = 0uL 
+    , 
+    var `relayerFeeAmount`: kotlin.ULong = 0uL 
+    , 
+    var `ctxHash`: kotlin.ByteArray
+    , 
+    var `omitNf1`: kotlin.Boolean = false 
+    , 
+    var `seed32`: kotlin.ByteArray? = null 
+    
+){
+    override fun toString(): String =
+        "FfiProveJoinSplitFromStoreParams(spendSk=<REDACTED>, storeJson=<REDACTED>, inputNotesCount=${inputNotes.size}, outputsCount=${outputs.size}, publicAssetMint=$publicAssetMint, publicAmountOut=$publicAmountOut, relayerFeeAmount=$relayerFeeAmount, omitNf1=$omitNf1, seed32=<REDACTED>)"
+
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiProveJoinSplitFromStoreParams: FfiConverterRustBuffer<FfiProveJoinSplitFromStoreParams> {
+    override fun read(buf: ByteBuffer): FfiProveJoinSplitFromStoreParams {
+        return FfiProveJoinSplitFromStoreParams(
+            FfiConverterByteArray.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterByteArray.read(buf),
+            FfiConverterSequenceTypeFfiNoteCoord.read(buf),
+            FfiConverterSequenceTypeFfiJoinSplitOutputSpec.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterByteArray.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalByteArray.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiProveJoinSplitFromStoreParams) = (
+            FfiConverterByteArray.allocationSize(value.`spendSk`) +
+            FfiConverterString.allocationSize(value.`storeJson`) +
+            FfiConverterByteArray.allocationSize(value.`rootHistoryAccountData`) +
+            FfiConverterSequenceTypeFfiNoteCoord.allocationSize(value.`inputNotes`) +
+            FfiConverterSequenceTypeFfiJoinSplitOutputSpec.allocationSize(value.`outputs`) +
+            FfiConverterOptionalString.allocationSize(value.`publicAssetMint`) +
+            FfiConverterULong.allocationSize(value.`publicAmountOut`) +
+            FfiConverterULong.allocationSize(value.`relayerFeeAmount`) +
+            FfiConverterByteArray.allocationSize(value.`ctxHash`) +
+            FfiConverterBoolean.allocationSize(value.`omitNf1`) +
+            FfiConverterOptionalByteArray.allocationSize(value.`seed32`)
+    )
+
+    override fun write(value: FfiProveJoinSplitFromStoreParams, buf: ByteBuffer) {
+            FfiConverterByteArray.write(value.`spendSk`, buf)
+            FfiConverterString.write(value.`storeJson`, buf)
+            FfiConverterByteArray.write(value.`rootHistoryAccountData`, buf)
+            FfiConverterSequenceTypeFfiNoteCoord.write(value.`inputNotes`, buf)
+            FfiConverterSequenceTypeFfiJoinSplitOutputSpec.write(value.`outputs`, buf)
+            FfiConverterOptionalString.write(value.`publicAssetMint`, buf)
+            FfiConverterULong.write(value.`publicAmountOut`, buf)
+            FfiConverterULong.write(value.`relayerFeeAmount`, buf)
+            FfiConverterByteArray.write(value.`ctxHash`, buf)
+            FfiConverterBoolean.write(value.`omitNf1`, buf)
+            FfiConverterOptionalByteArray.write(value.`seed32`, buf)
     }
 }
 
@@ -3829,6 +4673,44 @@ public object FfiConverterTypeFfiSelectiveDisclosureProof: FfiConverterRustBuffe
             FfiConverterULong.write(value.`amount`, buf)
             FfiConverterByteArray.write(value.`blinding`, buf)
             FfiConverterByteArray.write(value.`commitment`, buf)
+    }
+}
+
+
+
+data class FfiStoreJoinSplitProofResult (
+    var `proof`: FfiGroth16ProofBundle
+    , 
+    var `snapshot`: FfiRootSnapshotChoice
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiStoreJoinSplitProofResult: FfiConverterRustBuffer<FfiStoreJoinSplitProofResult> {
+    override fun read(buf: ByteBuffer): FfiStoreJoinSplitProofResult {
+        return FfiStoreJoinSplitProofResult(
+            FfiConverterTypeFfiGroth16ProofBundle.read(buf),
+            FfiConverterTypeFfiRootSnapshotChoice.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiStoreJoinSplitProofResult) = (
+            FfiConverterTypeFfiGroth16ProofBundle.allocationSize(value.`proof`) +
+            FfiConverterTypeFfiRootSnapshotChoice.allocationSize(value.`snapshot`)
+    )
+
+    override fun write(value: FfiStoreJoinSplitProofResult, buf: ByteBuffer) {
+            FfiConverterTypeFfiGroth16ProofBundle.write(value.`proof`, buf)
+            FfiConverterTypeFfiRootSnapshotChoice.write(value.`snapshot`, buf)
     }
 }
 
@@ -4385,6 +5267,64 @@ public object FfiConverterTypeFfiVerifiedBalanceProofSummary: FfiConverterRustBu
 
 
 
+data class FfiVerifiedPortfolioHoldingsResult (
+    var `programId`: kotlin.String
+    , 
+    var `poolId`: kotlin.UInt
+    , 
+    var `verifierDomain`: kotlin.String
+    , 
+    var `challenge`: kotlin.ByteArray
+    , 
+    var `verifiedAtSlot`: kotlin.ULong?
+    , 
+    var `claims`: List<FfiOnChainBalanceProofResult>
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiVerifiedPortfolioHoldingsResult: FfiConverterRustBuffer<FfiVerifiedPortfolioHoldingsResult> {
+    override fun read(buf: ByteBuffer): FfiVerifiedPortfolioHoldingsResult {
+        return FfiVerifiedPortfolioHoldingsResult(
+            FfiConverterString.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterByteArray.read(buf),
+            FfiConverterOptionalULong.read(buf),
+            FfiConverterSequenceTypeFfiOnChainBalanceProofResult.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiVerifiedPortfolioHoldingsResult) = (
+            FfiConverterString.allocationSize(value.`programId`) +
+            FfiConverterUInt.allocationSize(value.`poolId`) +
+            FfiConverterString.allocationSize(value.`verifierDomain`) +
+            FfiConverterByteArray.allocationSize(value.`challenge`) +
+            FfiConverterOptionalULong.allocationSize(value.`verifiedAtSlot`) +
+            FfiConverterSequenceTypeFfiOnChainBalanceProofResult.allocationSize(value.`claims`)
+    )
+
+    override fun write(value: FfiVerifiedPortfolioHoldingsResult, buf: ByteBuffer) {
+            FfiConverterString.write(value.`programId`, buf)
+            FfiConverterUInt.write(value.`poolId`, buf)
+            FfiConverterString.write(value.`verifierDomain`, buf)
+            FfiConverterByteArray.write(value.`challenge`, buf)
+            FfiConverterOptionalULong.write(value.`verifiedAtSlot`, buf)
+            FfiConverterSequenceTypeFfiOnChainBalanceProofResult.write(value.`claims`, buf)
+    }
+}
+
+
+
 data class FfiVerifiedRootProvenance (
     var `superRoot`: kotlin.ByteArray
     , 
@@ -4907,6 +5847,38 @@ public object FfiConverterTypeFfiUpdatePoolAction : FfiConverterRustBuffer<FfiUp
 /**
  * @suppress
  */
+public object FfiConverterOptionalUInt: FfiConverterRustBuffer<kotlin.UInt?> {
+    override fun read(buf: ByteBuffer): kotlin.UInt? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterUInt.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.UInt?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterUInt.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.UInt?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterUInt.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalULong: FfiConverterRustBuffer<kotlin.ULong?> {
     override fun read(buf: ByteBuffer): kotlin.ULong? {
         if (buf.get().toInt() == 0) {
@@ -5303,6 +6275,146 @@ public object FfiConverterSequenceTypeFfiAccountMeta: FfiConverterRustBuffer<Lis
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypeFfiCompactLaneCursor: FfiConverterRustBuffer<List<FfiCompactLaneCursor>> {
+    override fun read(buf: ByteBuffer): List<FfiCompactLaneCursor> {
+        val len = buf.getInt()
+        return List<FfiCompactLaneCursor>(len) {
+            FfiConverterTypeFfiCompactLaneCursor.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiCompactLaneCursor>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiCompactLaneCursor.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiCompactLaneCursor>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiCompactLaneCursor.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiIndexedAccountPage: FfiConverterRustBuffer<List<FfiIndexedAccountPage>> {
+    override fun read(buf: ByteBuffer): List<FfiIndexedAccountPage> {
+        val len = buf.getInt()
+        return List<FfiIndexedAccountPage>(len) {
+            FfiConverterTypeFfiIndexedAccountPage.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiIndexedAccountPage>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiIndexedAccountPage.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiIndexedAccountPage>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiIndexedAccountPage.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiJoinSplitOutputSpec: FfiConverterRustBuffer<List<FfiJoinSplitOutputSpec>> {
+    override fun read(buf: ByteBuffer): List<FfiJoinSplitOutputSpec> {
+        val len = buf.getInt()
+        return List<FfiJoinSplitOutputSpec>(len) {
+            FfiConverterTypeFfiJoinSplitOutputSpec.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiJoinSplitOutputSpec>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiJoinSplitOutputSpec.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiJoinSplitOutputSpec>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiJoinSplitOutputSpec.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiLanePageCoord: FfiConverterRustBuffer<List<FfiLanePageCoord>> {
+    override fun read(buf: ByteBuffer): List<FfiLanePageCoord> {
+        val len = buf.getInt()
+        return List<FfiLanePageCoord>(len) {
+            FfiConverterTypeFfiLanePageCoord.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiLanePageCoord>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiLanePageCoord.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiLanePageCoord>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiLanePageCoord.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiLaneSealedCount: FfiConverterRustBuffer<List<FfiLaneSealedCount>> {
+    override fun read(buf: ByteBuffer): List<FfiLaneSealedCount> {
+        val len = buf.getInt()
+        return List<FfiLaneSealedCount>(len) {
+            FfiConverterTypeFfiLaneSealedCount.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiLaneSealedCount>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiLaneSealedCount.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiLaneSealedCount>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiLaneSealedCount.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypeFfiMergePair: FfiConverterRustBuffer<List<FfiMergePair>> {
     override fun read(buf: ByteBuffer): List<FfiMergePair> {
         val len = buf.getInt()
@@ -5321,6 +6433,62 @@ public object FfiConverterSequenceTypeFfiMergePair: FfiConverterRustBuffer<List<
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeFfiMergePair.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiMerklePath4Ary: FfiConverterRustBuffer<List<FfiMerklePath4Ary>> {
+    override fun read(buf: ByteBuffer): List<FfiMerklePath4Ary> {
+        val len = buf.getInt()
+        return List<FfiMerklePath4Ary>(len) {
+            FfiConverterTypeFfiMerklePath4Ary.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiMerklePath4Ary>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiMerklePath4Ary.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiMerklePath4Ary>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiMerklePath4Ary.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiMintBalance: FfiConverterRustBuffer<List<FfiMintBalance>> {
+    override fun read(buf: ByteBuffer): List<FfiMintBalance> {
+        val len = buf.getInt()
+        return List<FfiMintBalance>(len) {
+            FfiConverterTypeFfiMintBalance.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiMintBalance>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiMintBalance.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiMintBalance>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiMintBalance.write(it, buf)
         }
     }
 }
@@ -5359,6 +6527,34 @@ public object FfiConverterSequenceTypeFfiNoteCoord: FfiConverterRustBuffer<List<
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypeFfiOnChainBalanceProofResult: FfiConverterRustBuffer<List<FfiOnChainBalanceProofResult>> {
+    override fun read(buf: ByteBuffer): List<FfiOnChainBalanceProofResult> {
+        val len = buf.getInt()
+        return List<FfiOnChainBalanceProofResult>(len) {
+            FfiConverterTypeFfiOnChainBalanceProofResult.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiOnChainBalanceProofResult>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiOnChainBalanceProofResult.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiOnChainBalanceProofResult>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiOnChainBalanceProofResult.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypeFfiOpenPageSpec: FfiConverterRustBuffer<List<FfiOpenPageSpec>> {
     override fun read(buf: ByteBuffer): List<FfiOpenPageSpec> {
         val len = buf.getInt()
@@ -5377,6 +6573,62 @@ public object FfiConverterSequenceTypeFfiOpenPageSpec: FfiConverterRustBuffer<Li
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeFfiOpenPageSpec.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiOwnedNoteSummary: FfiConverterRustBuffer<List<FfiOwnedNoteSummary>> {
+    override fun read(buf: ByteBuffer): List<FfiOwnedNoteSummary> {
+        val len = buf.getInt()
+        return List<FfiOwnedNoteSummary>(len) {
+            FfiConverterTypeFfiOwnedNoteSummary.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiOwnedNoteSummary>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiOwnedNoteSummary.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiOwnedNoteSummary>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiOwnedNoteSummary.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiPortfolioHoldingsClaim: FfiConverterRustBuffer<List<FfiPortfolioHoldingsClaim>> {
+    override fun read(buf: ByteBuffer): List<FfiPortfolioHoldingsClaim> {
+        val len = buf.getInt()
+        return List<FfiPortfolioHoldingsClaim>(len) {
+            FfiConverterTypeFfiPortfolioHoldingsClaim.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiPortfolioHoldingsClaim>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiPortfolioHoldingsClaim.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiPortfolioHoldingsClaim>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiPortfolioHoldingsClaim.write(it, buf)
         }
     }
 }
@@ -5461,6 +6713,34 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterOptionalByteArray.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceSequenceByteArray: FfiConverterRustBuffer<List<List<kotlin.ByteArray>>> {
+    override fun read(buf: ByteBuffer): List<List<kotlin.ByteArray>> {
+        val len = buf.getInt()
+        return List<List<kotlin.ByteArray>>(len) {
+            FfiConverterSequenceByteArray.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<List<kotlin.ByteArray>>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterSequenceByteArray.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<List<kotlin.ByteArray>>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterSequenceByteArray.write(it, buf)
         }
     }
 }
@@ -5665,6 +6945,81 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
     }
     
 
+    @Throws(AudrenFfiException::class) fun `compactStoreBuildWitnessesFromRootHistoryFfi`(`storeJson`: kotlin.String, `noteCoords`: List<FfiNoteCoord>, `rootHistoryAccountData`: kotlin.ByteArray): FfiBuiltWitnessBatch {
+            return FfiConverterTypeFfiBuiltWitnessBatch.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_compact_store_build_witnesses_from_root_history_ffi(
+    
+        
+        FfiConverterString.lower(`storeJson`),
+        FfiConverterSequenceTypeFfiNoteCoord.lower(`noteCoords`),
+        FfiConverterByteArray.lower(`rootHistoryAccountData`),_status)
+}
+    )
+    }
+    
+
+    @Throws(AudrenFfiException::class) fun `compactStoreExportSelectiveDisclosureProofFfi`(`storeJson`: kotlin.String, `laneId`: kotlin.UByte, `leafIndex`: kotlin.ULong): FfiSelectiveDisclosureProof {
+            return FfiConverterTypeFfiSelectiveDisclosureProof.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_compact_store_export_selective_disclosure_proof_ffi(
+    
+        
+        FfiConverterString.lower(`storeJson`),
+        FfiConverterUByte.lower(`laneId`),
+        FfiConverterULong.lower(`leafIndex`),_status)
+}
+    )
+    }
+    
+
+    @Throws(AudrenFfiException::class) fun `compactStoreIngestLanePagesFfi`(`storeJson`: kotlin.String, `fvk`: FfiFullViewingKey, `laneId`: kotlin.UByte, `subtreePages`: List<FfiIndexedAccountPage>, `memoPages`: List<FfiIndexedAccountPage>, `nfPages`: List<FfiIndexedAccountPage>): FfiIngestLanePagesResult {
+            return FfiConverterTypeFfiIngestLanePagesResult.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_compact_store_ingest_lane_pages_ffi(
+    
+        
+        FfiConverterString.lower(`storeJson`),
+        FfiConverterTypeFfiFullViewingKey.lower(`fvk`),
+        FfiConverterUByte.lower(`laneId`),
+        FfiConverterSequenceTypeFfiIndexedAccountPage.lower(`subtreePages`),
+        FfiConverterSequenceTypeFfiIndexedAccountPage.lower(`memoPages`),
+        FfiConverterSequenceTypeFfiIndexedAccountPage.lower(`nfPages`),_status)
+}
+    )
+    }
+    
+
+    @Throws(AudrenFfiException::class) fun `compactStoreIngestNullifierPagesFfi`(`storeJson`: kotlin.String, `laneId`: kotlin.UByte, `nfPages`: List<FfiIndexedAccountPage>, `maxNfIndex`: kotlin.ULong? = null): FfiIngestNullifierPagesResult {
+            return FfiConverterTypeFfiIngestNullifierPagesResult.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_compact_store_ingest_nullifier_pages_ffi(
+    
+        
+        FfiConverterString.lower(`storeJson`),
+        FfiConverterUByte.lower(`laneId`),
+        FfiConverterSequenceTypeFfiIndexedAccountPage.lower(`nfPages`),
+        FfiConverterOptionalULong.lower(`maxNfIndex`),_status)
+}
+    )
+    }
+    
+
+    @Throws(AudrenFfiException::class) fun `compactStoreIngestSubrootPagesFfi`(`storeJson`: kotlin.String, `laneId`: kotlin.UByte, `subrootPages`: List<FfiIndexedAccountPage>, `finalizedCount`: kotlin.ULong? = null): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_compact_store_ingest_subroot_pages_ffi(
+    
+        
+        FfiConverterString.lower(`storeJson`),
+        FfiConverterUByte.lower(`laneId`),
+        FfiConverterSequenceTypeFfiIndexedAccountPage.lower(`subrootPages`),
+        FfiConverterOptionalULong.lower(`finalizedCount`),_status)
+}
+    )
+    }
+    
+
     @Throws(AudrenFfiException::class) fun `compactStoreNewJson`(`poolId`: kotlin.UInt, `birthdaySlot`: kotlin.ULong): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
@@ -5673,6 +7028,43 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
         
         FfiConverterUInt.lower(`poolId`),
         FfiConverterULong.lower(`birthdaySlot`),_status)
+}
+    )
+    }
+    
+
+    @Throws(AudrenFfiException::class) fun `compactStoreProveJoinsplitFfi`(`params`: FfiProveJoinSplitFromStoreParams): FfiStoreJoinSplitProofResult {
+            return FfiConverterTypeFfiStoreJoinSplitProofResult.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_compact_store_prove_joinsplit_ffi(
+    
+        
+        FfiConverterTypeFfiProveJoinSplitFromStoreParams.lower(`params`),_status)
+}
+    )
+    }
+    
+
+    @Throws(AudrenFfiException::class) fun `compactStorePruneSealedBeforeRootHistoryFfi`(`storeJson`: kotlin.String, `rootHistoryAccountData`: kotlin.ByteArray): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_compact_store_prune_sealed_before_root_history_ffi(
+    
+        
+        FfiConverterString.lower(`storeJson`),
+        FfiConverterByteArray.lower(`rootHistoryAccountData`),_status)
+}
+    )
+    }
+    
+
+    @Throws(AudrenFfiException::class) fun `compactStoreSummaryFfi`(`storeJson`: kotlin.String): FfiCompactStoreSummary {
+            return FfiConverterTypeFfiCompactStoreSummary.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_compact_store_summary_ffi(
+    
+        
+        FfiConverterString.lower(`storeJson`),_status)
 }
     )
     }
@@ -6396,7 +7788,7 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
     }
     
 
-    @Throws(AudrenFfiException::class) fun `planConsolidationPairsFfi`(`storeJson`: kotlin.String, `mintB58`: kotlin.String, `maxPairs`: kotlin.UInt, `stableLaneCounts`: List<kotlin.ULong>?): List<FfiMergePair> {
+    @Throws(AudrenFfiException::class) fun `planConsolidationPairsFfi`(`storeJson`: kotlin.String, `mintB58`: kotlin.String, `maxPairs`: kotlin.UInt, `stableLaneCounts`: List<kotlin.ULong>?, `excludeNullifiers`: List<kotlin.ByteArray>? = null): List<FfiMergePair> {
             return FfiConverterSequenceTypeFfiMergePair.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_plan_consolidation_pairs_ffi(
@@ -6405,7 +7797,8 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
         FfiConverterString.lower(`storeJson`),
         FfiConverterString.lower(`mintB58`),
         FfiConverterUInt.lower(`maxPairs`),
-        FfiConverterOptionalSequenceULong.lower(`stableLaneCounts`),_status)
+        FfiConverterOptionalSequenceULong.lower(`stableLaneCounts`),
+        FfiConverterOptionalSequenceByteArray.lower(`excludeNullifiers`),_status)
 }
     )
     }
@@ -6430,7 +7823,7 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
     }
     
 
-    @Throws(AudrenFfiException::class) fun `planThresholdBalanceProofFfi`(`storeJson`: kotlin.String, `mintB58`: kotlin.String, `minThreshold`: kotlin.ULong, `maxSubProofs`: kotlin.UInt, `stableLaneCounts`: List<kotlin.ULong>?): FfiThresholdProofPlan? {
+    @Throws(AudrenFfiException::class) fun `planThresholdBalanceProofFfi`(`storeJson`: kotlin.String, `mintB58`: kotlin.String, `minThreshold`: kotlin.ULong, `maxSubProofs`: kotlin.UInt, `stableLaneCounts`: List<kotlin.ULong>?, `excludeNullifiers`: List<kotlin.ByteArray>? = null): FfiThresholdProofPlan? {
             return FfiConverterOptionalTypeFfiThresholdProofPlan.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_plan_threshold_balance_proof_ffi(
@@ -6440,7 +7833,20 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
         FfiConverterString.lower(`mintB58`),
         FfiConverterULong.lower(`minThreshold`),
         FfiConverterUInt.lower(`maxSubProofs`),
-        FfiConverterOptionalSequenceULong.lower(`stableLaneCounts`),_status)
+        FfiConverterOptionalSequenceULong.lower(`stableLaneCounts`),
+        FfiConverterOptionalSequenceByteArray.lower(`excludeNullifiers`),_status)
+}
+    )
+    }
+    
+
+    @Throws(AudrenFfiException::class) fun `portfolioBalanceProofRpcAccountsFfi`(`proofJsons`: List<kotlin.String>): FfiBalanceProofRpcAccounts {
+            return FfiConverterTypeFfiBalanceProofRpcAccounts.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_portfolio_balance_proof_rpc_accounts_ffi(
+    
+        
+        FfiConverterSequenceString.lower(`proofJsons`),_status)
 }
     )
     }
@@ -6612,7 +8018,24 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
     }
     
 
-    @Throws(AudrenFfiException::class) fun `selectInputNotesFfi`(`storeJson`: kotlin.String, `mintB58`: kotlin.String, `requiredAmount`: kotlin.ULong, `strategy`: FfiNoteSelectionStrategy, `stableLaneCounts`: List<kotlin.ULong>?): List<FfiNoteCoord>? {
+    @Throws(AudrenFfiException::class) fun `selectHrwSealedDecoysFfi`(`decoyKey`: kotlin.ByteArray, `scope`: kotlin.ByteArray, `epochBucket`: kotlin.ULong, `sealedByLane`: List<FfiLaneSealedCount>, `alreadySelected`: List<FfiLanePageCoord>, `targetSealed`: kotlin.UInt): List<FfiLanePageCoord> {
+            return FfiConverterSequenceTypeFfiLanePageCoord.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_select_hrw_sealed_decoys_ffi(
+    
+        
+        FfiConverterByteArray.lower(`decoyKey`),
+        FfiConverterByteArray.lower(`scope`),
+        FfiConverterULong.lower(`epochBucket`),
+        FfiConverterSequenceTypeFfiLaneSealedCount.lower(`sealedByLane`),
+        FfiConverterSequenceTypeFfiLanePageCoord.lower(`alreadySelected`),
+        FfiConverterUInt.lower(`targetSealed`),_status)
+}
+    )
+    }
+    
+
+    @Throws(AudrenFfiException::class) fun `selectInputNotesFfi`(`storeJson`: kotlin.String, `mintB58`: kotlin.String, `requiredAmount`: kotlin.ULong, `strategy`: FfiNoteSelectionStrategy, `stableLaneCounts`: List<kotlin.ULong>?, `excludeNullifiers`: List<kotlin.ByteArray>? = null): List<FfiNoteCoord>? {
             return FfiConverterOptionalSequenceTypeFfiNoteCoord.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_select_input_notes_ffi(
@@ -6622,7 +8045,8 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
         FfiConverterString.lower(`mintB58`),
         FfiConverterULong.lower(`requiredAmount`),
         FfiConverterTypeFfiNoteSelectionStrategy.lower(`strategy`),
-        FfiConverterOptionalSequenceULong.lower(`stableLaneCounts`),_status)
+        FfiConverterOptionalSequenceULong.lower(`stableLaneCounts`),
+        FfiConverterOptionalSequenceByteArray.lower(`excludeNullifiers`),_status)
 }
     )
     }
@@ -6650,6 +8074,24 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
         
         FfiConverterByteArray.lower(`proof192`),
         FfiConverterByteArray.lower(`publicInputHash`),_status)
+}
+    )
+    }
+    
+
+    @Throws(AudrenFfiException::class) fun `verifyPortfolioHoldingsOnChainFfi`(`proofJsons`: List<kotlin.String>, `expected`: FfiPortfolioHoldingsExpectation, `rootHistoryAccountData`: kotlin.ByteArray?, `checkpointAccounts`: List<kotlin.ByteArray?>, `nullifierAccountExists`: List<kotlin.Boolean>, `verifiedAtSlot`: kotlin.ULong?, `maxRootAgeSlots`: kotlin.ULong?): FfiVerifiedPortfolioHoldingsResult {
+            return FfiConverterTypeFfiVerifiedPortfolioHoldingsResult.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_verify_portfolio_holdings_on_chain_ffi(
+    
+        
+        FfiConverterSequenceString.lower(`proofJsons`),
+        FfiConverterTypeFfiPortfolioHoldingsExpectation.lower(`expected`),
+        FfiConverterOptionalByteArray.lower(`rootHistoryAccountData`),
+        FfiConverterSequenceOptionalByteArray.lower(`checkpointAccounts`),
+        FfiConverterSequenceBoolean.lower(`nullifierAccountExists`),
+        FfiConverterOptionalULong.lower(`verifiedAtSlot`),
+        FfiConverterOptionalULong.lower(`maxRootAgeSlots`),_status)
 }
     )
     }

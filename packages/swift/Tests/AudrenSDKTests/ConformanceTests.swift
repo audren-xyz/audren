@@ -1387,5 +1387,155 @@ final class ConformanceTests: XCTestCase {
         )
         XCTAssertEqual(cpVerified.roots[0].source, .checkpoint)
         XCTAssertEqual(cpVerified.roots[0].archivedSlot, cpv.archived_slot)
+
+        // v1.7.0 CompactWalletStore lifecycle, Mode 1, offline witness, JoinSplit from store,
+        // HRW decoys, excludeNullifiers, multi-asset portfolio verification, and <REDACTED> checks
+        let storeSummary = try compactStoreSummaryFfi(storeJson: aliceStoreJson)
+        XCTAssertEqual(storeSummary.lanes.count, 16)
+        XCTAssertEqual(storeSummary.notes.count, 1)
+        XCTAssertEqual(storeSummary.balances.first(where: { $0.mint == wsolMintB58 })?.amount, v.memo.amount)
+
+        let sdProof = try compactStoreExportSelectiveDisclosureProofFfi(
+            storeJson: aliceStoreJson,
+            laneId: 2,
+            leafIndex: 5
+        )
+        XCTAssertEqual(sdProof.amount, v.memo.amount)
+        XCTAssertEqual(dataToHex(sdProof.commitment), v.memo.commitment_hex)
+
+        let witBatch = try compactStoreBuildWitnessesFromRootHistoryFfi(
+            storeJson: aliceStoreJson,
+            noteCoords: [FfiNoteCoord(laneId: 2, leafIndex: 5)],
+            rootHistoryAccountData: rhRawData
+        )
+        XCTAssertEqual(witBatch.paths.count, 1)
+        XCTAssertEqual(witBatch.paths[0].positions.count, 20)
+        XCTAssertEqual(witBatch.superRoot.count, 32)
+
+        let prunedJson = try compactStorePruneSealedBeforeRootHistoryFfi(
+            storeJson: aliceStoreJson,
+            rootHistoryAccountData: rhRawData
+        )
+        XCTAssertEqual(try compactStoreSummaryFfi(storeJson: prunedJson).notes.count, 1)
+
+        let laneIng = try compactStoreIngestLanePagesFfi(
+            storeJson: aliceStoreJson,
+            fvk: fvk,
+            laneId: 2,
+            subtreePages: [],
+            memoPages: [],
+            nfPages: []
+        )
+        XCTAssertEqual(laneIng.discoveredCount, 0)
+        XCTAssertTrue(String(describing: laneIng).contains("storeJson=<REDACTED>"))
+        let subIngJson = try compactStoreIngestSubrootPagesFfi(
+            storeJson: laneIng.storeJson,
+            laneId: 2,
+            subrootPages: []
+        )
+        let nfIng = try compactStoreIngestNullifierPagesFfi(
+            storeJson: subIngJson,
+            laneId: 2,
+            nfPages: []
+        )
+        XCTAssertEqual(nfIng.newlySpentCount, 0)
+        XCTAssertTrue(String(describing: nfIng).contains("storeJson=<REDACTED>"))
+
+        let outSpec = FfiJoinSplitOutputSpec(
+            stealthOwner: enc.stealthOwner,
+            mint: wsolMintB58,
+            amount: v.memo.amount,
+            blinding: enc.blinding
+        )
+        XCTAssertTrue(String(describing: outSpec).contains("blinding=<REDACTED>"))
+        let jsParams = FfiProveJoinSplitFromStoreParams(
+            spendSk: alice.spendSk,
+            storeJson: aliceStoreJson,
+            rootHistoryAccountData: rhRawData,
+            inputNotes: [FfiNoteCoord(laneId: 2, leafIndex: 5)],
+            outputs: [outSpec],
+            publicAssetMint: nil,
+            publicAmountOut: 0,
+            relayerFeeAmount: 0,
+            ctxHash: Data(repeating: 0x11, count: 32),
+            omitNf1: true,
+            seed32: Data(repeating: 0x44, count: 32)
+        )
+        let jsParamsDesc = String(describing: jsParams)
+        XCTAssertTrue(jsParamsDesc.contains("spendSk=<REDACTED>"))
+        XCTAssertTrue(jsParamsDesc.contains("storeJson=<REDACTED>"))
+        XCTAssertTrue(jsParamsDesc.contains("seed32=<REDACTED>"))
+        let jsRes = try compactStoreProveJoinsplitFfi(params: jsParams)
+        XCTAssertTrue(try verifyGroth16Proof192Ffi(
+            proof192: jsRes.proof.proof192,
+            publicInputHash: jsRes.proof.publicInputHash
+        ))
+
+        let nf0Bytes = hexToData(v.groth16.nf0_hex)
+        XCTAssertNil(try planThresholdBalanceProofFfi(
+            storeJson: aliceStoreJson,
+            mintB58: wsolMintB58,
+            minThreshold: nativeThreshold,
+            maxSubProofs: 8,
+            stableLaneCounts: nil,
+            excludeNullifiers: [nf0Bytes]
+        ))
+
+        let hrwDecoys = try selectHrwSealedDecoysFfi(
+            decoyKey: alice.nk,
+            scope: Data("memo".utf8),
+            epochBucket: 1,
+            sealedByLane: [
+                FfiLaneSealedCount(laneId: 0, sealedCount: 8),
+                FfiLaneSealedCount(laneId: 2, sealedCount: 8)
+            ],
+            alreadySelected: [FfiLanePageCoord(laneId: 2, pageSeq: 1)],
+            targetSealed: 4
+        )
+        XCTAssertEqual(hrwDecoys.count, 3)
+        XCTAssertFalse(hrwDecoys.contains(FfiLanePageCoord(laneId: 2, pageSeq: 1)))
+
+        let portAccs = try portfolioBalanceProofRpcAccountsFfi(proofJsons: [nativeProofJson])
+        XCTAssertEqual(portAccs.rootsPda, v.pdas.roots.address)
+        XCTAssertEqual(portAccs.checkpointPdas.count, 1)
+        let portRes = try verifyPortfolioHoldingsOnChainFfi(
+            proofJsons: [nativeProofJson],
+            expected: FfiPortfolioHoldingsExpectation(
+                programId: pid,
+                poolId: 0,
+                claims: [FfiPortfolioHoldingsClaim(mint: wsolMintB58, minThreshold: nativeThreshold)],
+                verifierDomain: "gateway.audren.xyz",
+                challenge: gwChal,
+                nowUnix: 1_900_000_000,
+                requireExpiry: true
+            ),
+            rootHistoryAccountData: rhRawData,
+            checkpointAccounts: [],
+            nullifierAccountExists: Array(repeating: false, count: portAccs.nullifierPdas.count),
+            verifiedAtSlot: nil,
+            maxRootAgeSlots: 0
+        )
+        XCTAssertEqual(portRes.claims.count, 1)
+        XCTAssertEqual(portRes.claims[0].summary.provenThreshold, nativeThreshold)
+        // Fail-closed maxRootAgeSlots when both rootHistoryAccountData & verifiedAtSlot are nil
+        XCTAssertThrowsError(
+            try verifyPortfolioHoldingsOnChainFfi(
+                proofJsons: [bpJsonStr],
+                expected: FfiPortfolioHoldingsExpectation(
+                    programId: pid,
+                    poolId: 0,
+                    claims: [FfiPortfolioHoldingsClaim(mint: wsolMintB58, minThreshold: v.balance_proof.min_threshold)],
+                    verifierDomain: v.balance_proof.verifier_domain,
+                    challenge: hexToData(v.balance_proof.challenge_hex),
+                    nowUnix: 1_900_000_000,
+                    requireExpiry: true
+                ),
+                rootHistoryAccountData: nil,
+                checkpointAccounts: [cpRaw],
+                nullifierAccountExists: [false, false],
+                verifiedAtSlot: nil,
+                maxRootAgeSlots: 100
+            )
+        )
     }
 }

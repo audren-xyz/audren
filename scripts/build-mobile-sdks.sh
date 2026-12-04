@@ -115,6 +115,26 @@ kt_patches = [
         '    override fun toString(): String =\n'
         '        "FfiExecViaEscrowParams(programId=$programId, payer=$payer, poolId=$poolId, outLaneId=$outLaneId, escrowShard=$escrowShard, amountIn=$amountIn, minAmountOut=$minAmountOut, outBlinding=<REDACTED>, dynMask72=<REDACTED>, routerProg=$routerProg)"\n',
     ),
+    (
+        "FfiIngestLanePagesResult",
+        '    override fun toString(): String =\n'
+        '        "FfiIngestLanePagesResult(storeJson=<REDACTED>, discoveredCount=$discoveredCount)"\n',
+    ),
+    (
+        "FfiIngestNullifierPagesResult",
+        '    override fun toString(): String =\n'
+        '        "FfiIngestNullifierPagesResult(storeJson=<REDACTED>, newlySpentCount=$newlySpentCount)"\n',
+    ),
+    (
+        "FfiJoinSplitOutputSpec",
+        '    override fun toString(): String =\n'
+        '        "FfiJoinSplitOutputSpec(stealthOwner=<${stealthOwner.size}B>, mint=$mint, amount=$amount, blinding=<REDACTED>)"\n',
+    ),
+    (
+        "FfiProveJoinSplitFromStoreParams",
+        '    override fun toString(): String =\n'
+        '        "FfiProveJoinSplitFromStoreParams(spendSk=<REDACTED>, storeJson=<REDACTED>, inputNotesCount=${inputNotes.size}, outputsCount=${outputs.size}, publicAssetMint=$publicAssetMint, publicAmountOut=$publicAmountOut, relayerFeeAmount=$relayerFeeAmount, omitNf1=$omitNf1, seed32=<REDACTED>)"\n',
+    ),
 ]
 for cls, override_code in kt_patches:
     marker = f'"{cls}('
@@ -206,6 +226,34 @@ extension FfiExecCtxHashParams: CustomStringConvertible, CustomDebugStringConver
 extension FfiExecViaEscrowParams: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String {
         "FfiExecViaEscrowParams(programId=\\(programId), payer=\\(payer), poolId=\\(poolId), outLaneId=\\(outLaneId), escrowShard=\\(escrowShard), amountIn=\\(amountIn), minAmountOut=\\(minAmountOut), outBlinding=<REDACTED>, dynMask72=<REDACTED>, routerProg=\\(routerProg))"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiIngestLanePagesResult: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiIngestLanePagesResult(storeJson=<REDACTED>, discoveredCount=\\(discoveredCount))"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiIngestNullifierPagesResult: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiIngestNullifierPagesResult(storeJson=<REDACTED>, newlySpentCount=\\(newlySpentCount))"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiJoinSplitOutputSpec: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiJoinSplitOutputSpec(stealthOwner=<\\(stealthOwner.count)B>, mint=\\(mint), amount=\\(amount), blinding=<REDACTED>)"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiProveJoinSplitFromStoreParams: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiProveJoinSplitFromStoreParams(spendSk=<REDACTED>, storeJson=<REDACTED>, inputNotesCount=\\(inputNotes.count), outputsCount=\\(outputs.count), publicAssetMint=\\(String(describing: publicAssetMint)), publicAmountOut=\\(publicAmountOut), relayerFeeAmount=\\(relayerFeeAmount), omitNf1=\\(omitNf1), seed32=<REDACTED>)"
     }
     public var debugDescription: String { description }
 }

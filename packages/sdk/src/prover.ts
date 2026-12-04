@@ -859,6 +859,7 @@ export async function provePortfolioHoldings(
           plan = planThresholdBalanceProof(sameMint, claimMinThreshold, {
             maxSubProofs: claim.maxSubProofs ?? params.maxSubProofs,
             stableLaneCounts: sharedRootHistory.stableLaneCounts,
+            excludeNullifiers: params.excludeNullifiers,
           });
         } catch {
           continue;

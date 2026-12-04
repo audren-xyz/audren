@@ -696,6 +696,26 @@ EOF
   local pk_bytes
   pk_bytes="$(wc -c < "$pk_path" | tr -d '[:space:]')"
 
+  local xc_dir="$ROOT/packages/swift/AudrenFFI.xcframework"
+  local xc_zip=""
+  local xc_sha_file=""
+  local xc_notes=""
+  if [[ -n "${AUDREN_XCFRAMEWORK_ZIP:-}" && -f "${AUDREN_XCFRAMEWORK_ZIP}" ]]; then
+    xc_zip="${tmp_dir}/AudrenFFI.xcframework.zip"
+    cp "${AUDREN_XCFRAMEWORK_ZIP}" "$xc_zip"
+  elif [[ -d "$xc_dir" ]]; then
+    xc_zip="${tmp_dir}/AudrenFFI.xcframework.zip"
+    (cd "$ROOT/packages/swift" && ditto -c -k --sequesterRsrc --keepParent AudrenFFI.xcframework "$xc_zip" 2>/dev/null || zip -qr "$xc_zip" AudrenFFI.xcframework)
+  fi
+  if [[ -n "$xc_zip" && -f "$xc_zip" ]]; then
+    local xc_sha xc_bytes
+    xc_sha="$(sha256_file "$xc_zip")"
+    xc_bytes="$(wc -c < "$xc_zip" | tr -d '[:space:]')"
+    xc_sha_file="${tmp_dir}/AudrenFFI.xcframework.zip.sha256"
+    printf "%s  AudrenFFI.xcframework.zip\n" "$xc_sha" >"$xc_sha_file"
+    xc_notes=$'\n- `AudrenFFI.xcframework.zip` — universal Apple iOS device + simulator XCFramework (`'"${xc_bytes}"$' B`, SwiftPM `binaryTarget` checksum `'"${xc_sha}"$'`)\n- `AudrenFFI.xcframework.zip.sha256` — SHA-256 manifest for `AudrenFFI.xcframework.zip`'
+  fi
+
   cat >"$notes_file" <<EOF
 # Audren ${tag}
 
@@ -737,8 +757,21 @@ solana-verify verify-from-repo -um \\
 - \`transcript.json\` — pairing-verifiable Groth16 ceremony transcript (Schnorr PoKs, G1/G2 deltas, live drand Quicknet & Solana Mainnet finalized beacon)
 - \`audren.codama.json\` — canonical Codama v1.8.0 IDL
 - \`audren.anchor.json\` — Anchor v0.30+ compatible IDL
-- \`security.json\` — canonical Solana Program Metadata security manifest (\`security@audren.xyz\`)
+- \`security.json\` — canonical Solana Program Metadata security manifest (\`security@audren.xyz\`)${xc_notes}
 EOF
+
+  local release_assets=(
+    "$VERIFIABLE_SO_PATH"
+    "$sha_file"
+    "$pk_path"
+    "$transcript_path"
+    "$IDL_PATH"
+    "$ROOT/idl/audren.anchor.json"
+    "$SECURITY_PATH"
+  )
+  if [[ -n "$xc_zip" && -f "$xc_zip" ]]; then
+    release_assets+=("$xc_zip" "$xc_sha_file")
+  fi
 
   if gh release view "$tag" --repo "$REPO_OWNER_NAME" >/dev/null 2>&1; then
     local existing_rel_target=""
@@ -773,13 +806,7 @@ PY
     gh release upload "$tag" \
       --repo "$REPO_OWNER_NAME" \
       --clobber \
-      "$VERIFIABLE_SO_PATH" \
-      "$sha_file" \
-      "$pk_path" \
-      "$transcript_path" \
-      "$IDL_PATH" \
-      "$ROOT/idl/audren.anchor.json" \
-      "$SECURITY_PATH"
+      "${release_assets[@]}"
   else
     echo "Creating GitHub Release ${tag} on ${REPO_OWNER_NAME}..."
     gh release create "$tag" \
@@ -787,13 +814,7 @@ PY
       --target "$commit" \
       --title "Audren ${tag}" \
       --notes-file "$notes_file" \
-      "$VERIFIABLE_SO_PATH" \
-      "$sha_file" \
-      "$pk_path" \
-      "$transcript_path" \
-      "$IDL_PATH" \
-      "$ROOT/idl/audren.anchor.json" \
-      "$SECURITY_PATH"
+      "${release_assets[@]}"
   fi
 }
 

@@ -1372,3 +1372,403 @@ fn ffi_wave2_root_snapshot_auto_open_pages_and_bump_aware_cu_exports() {
         1_400_000
     );
 }
+
+#[test]
+fn ffi_compact_store_lifecycle_witness_joinsplit_mode1_hrw_and_portfolio() {
+    use audren_ffi::*;
+    use audren_circuits::{
+        merkle::{compute_subtree_256_root, compute_super_root_4ary},
+        poseidon::{fr_from_be_bytes_strict, fr_to_be_bytes, poseidon4},
+    };
+    use audren_core::{
+        layout::{
+            MEMO_CT_LEN, MEMO_MAGIC, MEMO_PAGE_LEN, MM_OFF_CIPHERTEXTS, MM_OFF_COUNT,
+            MM_OFF_EPHEMERAL_PKS, MM_OFF_LANE_ID, MM_OFF_PAGE_SEQ, MM_OFF_VIEW_TAGS, NF_OFF_COUNT,
+            NF_OFF_LANE_ID, NF_OFF_PAGE_SEQ, NF_OFF_PREFIXES, NF_PAGE_LEN, NF_PAGE_MAGIC,
+            NF_PREFIX_LEN, ROOTS_MAGIC, ROOT_HISTORY_LEN, RT_OFF_BUMP, RT_OFF_EPOCH_COUNT,
+            RT_OFF_EPOCH_CURSOR, RT_OFF_EPOCH_INTERVAL, RT_OFF_EPOCH_RING,
+            RT_OFF_LATEST_LANE_COUNTS, RT_OFF_LATEST_LANE_ROOTS, RT_OFF_LATEST_SLOT,
+            RT_OFF_LATEST_SUPER_ROOT, RT_OFF_POOL_ID, RT_OFF_SLOT_COUNT, RT_OFF_SLOT_CURSOR,
+            RT_OFF_SLOT_RING, RT_OFF_STABLE_LANE_COUNTS, RT_OFF_STABLE_LANE_ROOTS,
+            RT_OFF_STABLE_SLOT, RT_OFF_STABLE_SUPER_ROOT, RT_OFF_VERSION, SB_OFF_COUNT,
+            SB_OFF_LANE_ID, SB_OFF_LEAVES, SB_OFF_PAGE_SEQ, SUBTREE_MAGIC, SUBTREE_PAGE_LEN,
+        },
+        NUM_LANES, PROTOCOL_VERSION, ZERO_HASHES_4ARY,
+    };
+
+    let pid = canonical_program_id();
+    let sol_mint = "So11111111111111111111111111111111111111112".to_string();
+    let usdc_mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v".to_string();
+    let sol_mint_bytes = bs58::decode(&sol_mint).into_vec().unwrap();
+    let usdc_mint_bytes = bs58::decode(&usdc_mint).into_vec().unwrap();
+
+    let alice = derive_keys_from_seed(vec![0x71u8; 32]).unwrap();
+    let fvk = export_full_viewing_key(vec![0x71u8; 32]).unwrap();
+    let bob = derive_keys_from_seed(vec![0x72u8; 32]).unwrap();
+
+    // Encrypt 3 notes on lane 0: leaf 0 = 10 SOL, leaf 1 = 20 SOL, leaf 2 = 500 USDC
+    let m0 = encrypt_self_note_memo(
+        alice.spend_pk.clone(),
+        alice.nk.clone(),
+        vec![0x11u8; 32],
+        10_000_000_000,
+        sol_mint_bytes.clone(),
+        None,
+    )
+    .unwrap();
+    let m1 = encrypt_self_note_memo(
+        alice.spend_pk.clone(),
+        alice.nk.clone(),
+        vec![0x12u8; 32],
+        20_000_000_000,
+        sol_mint_bytes.clone(),
+        None,
+    )
+    .unwrap();
+    let m2 = encrypt_self_note_memo(
+        alice.spend_pk.clone(),
+        alice.nk.clone(),
+        vec![0x13u8; 32],
+        500_000_000,
+        usdc_mint_bytes.clone(),
+        None,
+    )
+    .unwrap();
+
+    let mut sub_raw = vec![0u8; SUBTREE_PAGE_LEN];
+    sub_raw[0..8].copy_from_slice(&SUBTREE_MAGIC);
+    sub_raw[SB_OFF_LANE_ID] = 0;
+    sub_raw[SB_OFF_COUNT..SB_OFF_COUNT + 2].copy_from_slice(&3u16.to_le_bytes());
+    sub_raw[SB_OFF_PAGE_SEQ..SB_OFF_PAGE_SEQ + 8].copy_from_slice(&0u64.to_le_bytes());
+    let mut memo_raw = vec![0u8; MEMO_PAGE_LEN];
+    memo_raw[0..8].copy_from_slice(&MEMO_MAGIC);
+    memo_raw[MM_OFF_LANE_ID] = 0;
+    memo_raw[MM_OFF_COUNT..MM_OFF_COUNT + 2].copy_from_slice(&3u16.to_le_bytes());
+    memo_raw[MM_OFF_PAGE_SEQ..MM_OFF_PAGE_SEQ + 8].copy_from_slice(&0u64.to_le_bytes());
+
+    let mut leaves_fr = Vec::new();
+    for (slot, m) in [&m0, &m1, &m2].into_iter().enumerate() {
+        sub_raw[SB_OFF_LEAVES + slot * 32..SB_OFF_LEAVES + (slot + 1) * 32]
+            .copy_from_slice(&m.commitment);
+        memo_raw[MM_OFF_VIEW_TAGS + slot * 2..MM_OFF_VIEW_TAGS + (slot + 1) * 2]
+            .copy_from_slice(&m.memo_106[0..2]);
+        memo_raw[MM_OFF_EPHEMERAL_PKS + slot * 32..MM_OFF_EPHEMERAL_PKS + (slot + 1) * 32]
+            .copy_from_slice(&m.memo_106[2..34]);
+        memo_raw[MM_OFF_CIPHERTEXTS + slot * MEMO_CT_LEN..MM_OFF_CIPHERTEXTS + (slot + 1) * MEMO_CT_LEN]
+            .copy_from_slice(&m.memo_106[34..106]);
+        let cm_arr: [u8; 32] = m.commitment.as_slice().try_into().unwrap();
+        leaves_fr.push(fr_from_be_bytes_strict(&cm_arr).unwrap());
+    }
+
+    // 1. Ingest pages into CompactWalletStore via FFI & inspect summary
+    let empty_store = compact_store_new_json(0, 10).unwrap();
+    let ing = compact_store_ingest_lane_pages_ffi(
+        empty_store,
+        fvk.clone(),
+        0,
+        vec![FfiIndexedAccountPage { page_seq: 0, data: sub_raw }],
+        vec![FfiIndexedAccountPage { page_seq: 0, data: memo_raw }],
+        vec![],
+    )
+    .unwrap();
+    assert_eq!(ing.discovered_count, 3);
+    assert!(format!("{ing:?}").contains("<redacted>"));
+    let store_json = ing.store_json;
+
+    let summary = compact_store_summary_ffi(store_json.clone()).unwrap();
+    assert_eq!(summary.pool_id, 0);
+    assert_eq!(summary.birthday_slot, 10);
+    assert_eq!(summary.notes.len(), 3);
+    assert_eq!(summary.lanes[0].next_memo_leaf, 3);
+    assert_eq!(summary.lanes[0].frontier_leaf_count, 3);
+    let sol_bal = summary.balances.iter().find(|b| b.mint == sol_mint).unwrap().amount;
+    let usdc_bal = summary.balances.iter().find(|b| b.mint == usdc_mint).unwrap().amount;
+    assert_eq!(sol_bal, 30_000_000_000);
+    assert_eq!(usdc_bal, 500_000_000);
+
+    // 2. Mode 1 SelectiveDisclosureProof export + verification
+    let sd0 = compact_store_export_selective_disclosure_proof_ffi(store_json.clone(), 0, 0).unwrap();
+    assert_eq!(sd0.amount, 10_000_000_000);
+    assert!(verify_selective_disclosure_proof(sd0, m0.commitment.clone()).unwrap());
+
+    // 3. exclude_nullifiers parity on select_input_notes_ffi, plan_consolidation_pairs_ffi,
+    //    plan_threshold_balance_proof_ffi, and prove_threshold_balance_from_store_ffi
+    let nf0 = summary.notes[0].nullifier.clone();
+    let nf1 = summary.notes[1].nullifier.clone();
+    let sel_default = select_input_notes_ffi(
+        store_json.clone(),
+        sol_mint.clone(),
+        10_000_000_000,
+        FfiNoteSelectionStrategy::Economy,
+        None,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(sel_default[0].leaf_index, 0);
+    let sel_excl = select_input_notes_ffi(
+        store_json.clone(),
+        sol_mint.clone(),
+        10_000_000_000,
+        FfiNoteSelectionStrategy::Economy,
+        None,
+        Some(vec![nf0.clone()]),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(sel_excl[0].leaf_index, 1);
+
+    let pairs_all =
+        plan_consolidation_pairs_ffi(store_json.clone(), sol_mint.clone(), 4, None, None).unwrap();
+    assert_eq!(pairs_all.len(), 1);
+    let pairs_excl = plan_consolidation_pairs_ffi(
+        store_json.clone(),
+        sol_mint.clone(),
+        4,
+        None,
+        Some(vec![nf0.clone()]),
+    )
+    .unwrap();
+    assert!(pairs_excl.is_empty());
+
+    let th_excl = plan_threshold_balance_proof_ffi(
+        store_json.clone(),
+        sol_mint.clone(),
+        10_000_000_000,
+        8,
+        None,
+        Some(vec![nf0.clone()]),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(th_excl.chunks[0].notes[0].leaf_index, 1);
+
+    // 4. Build valid GlobalRootHistory + extract offline witnesses + prune
+    let mut lane0 = compute_subtree_256_root(&leaves_fr, leaves_fr.len());
+    for zero_be in ZERO_HASHES_4ARY.iter().take(18).skip(4) {
+        let z = fr_from_be_bytes_strict(zero_be).unwrap();
+        lane0 = poseidon4(lane0, z, z, z);
+    }
+    let z18 = fr_from_be_bytes_strict(&ZERO_HASHES_4ARY[18]).unwrap();
+    let mut lane_roots_fr = [z18; NUM_LANES];
+    lane_roots_fr[0] = lane0;
+    let super_root = fr_to_be_bytes(&compute_super_root_4ary(&lane_roots_fr));
+
+    let mut rh_buf = vec![0u8; ROOT_HISTORY_LEN];
+    rh_buf[0..8].copy_from_slice(&ROOTS_MAGIC);
+    rh_buf[RT_OFF_VERSION] = PROTOCOL_VERSION;
+    rh_buf[RT_OFF_BUMP] = 254;
+    rh_buf[RT_OFF_POOL_ID..RT_OFF_POOL_ID + 4].copy_from_slice(&0u32.to_le_bytes());
+    rh_buf[RT_OFF_EPOCH_INTERVAL..RT_OFF_EPOCH_INTERVAL + 8].copy_from_slice(&32u64.to_le_bytes());
+    rh_buf[audren_core::layout::RT_OFF_STABLE_EPOCH_ID..audren_core::layout::RT_OFF_STABLE_EPOCH_ID + 8]
+        .copy_from_slice(&(500u64 / 32).to_le_bytes());
+    rh_buf[RT_OFF_LATEST_SLOT..RT_OFF_LATEST_SLOT + 8].copy_from_slice(&500u64.to_le_bytes());
+    rh_buf[RT_OFF_STABLE_SLOT..RT_OFF_STABLE_SLOT + 8].copy_from_slice(&500u64.to_le_bytes());
+    rh_buf[RT_OFF_SLOT_CURSOR..RT_OFF_SLOT_CURSOR + 2].copy_from_slice(&0u16.to_le_bytes());
+    rh_buf[RT_OFF_SLOT_COUNT..RT_OFF_SLOT_COUNT + 2].copy_from_slice(&1u16.to_le_bytes());
+    rh_buf[RT_OFF_EPOCH_CURSOR..RT_OFF_EPOCH_CURSOR + 2].copy_from_slice(&0u16.to_le_bytes());
+    rh_buf[RT_OFF_EPOCH_COUNT..RT_OFF_EPOCH_COUNT + 2].copy_from_slice(&1u16.to_le_bytes());
+    rh_buf[RT_OFF_LATEST_SUPER_ROOT..RT_OFF_LATEST_SUPER_ROOT + 32].copy_from_slice(&super_root);
+    rh_buf[RT_OFF_STABLE_SUPER_ROOT..RT_OFF_STABLE_SUPER_ROOT + 32].copy_from_slice(&super_root);
+    for l in 0..NUM_LANES {
+        let lr = fr_to_be_bytes(&lane_roots_fr[l]);
+        let cnt = if l == 0 { 3u64 } else { 0u64 };
+        rh_buf[RT_OFF_LATEST_LANE_ROOTS + l * 32..RT_OFF_LATEST_LANE_ROOTS + (l + 1) * 32]
+            .copy_from_slice(&lr);
+        rh_buf[RT_OFF_STABLE_LANE_ROOTS + l * 32..RT_OFF_STABLE_LANE_ROOTS + (l + 1) * 32]
+            .copy_from_slice(&lr);
+        rh_buf[RT_OFF_LATEST_LANE_COUNTS + l * 8..RT_OFF_LATEST_LANE_COUNTS + (l + 1) * 8]
+            .copy_from_slice(&cnt.to_le_bytes());
+        rh_buf[RT_OFF_STABLE_LANE_COUNTS + l * 8..RT_OFF_STABLE_LANE_COUNTS + (l + 1) * 8]
+            .copy_from_slice(&cnt.to_le_bytes());
+    }
+    rh_buf[RT_OFF_SLOT_RING..RT_OFF_SLOT_RING + 32].copy_from_slice(&super_root);
+    rh_buf[RT_OFF_SLOT_RING + 32..RT_OFF_SLOT_RING + 40].copy_from_slice(&500u64.to_le_bytes());
+    rh_buf[RT_OFF_EPOCH_RING..RT_OFF_EPOCH_RING + 32].copy_from_slice(&super_root);
+    rh_buf[RT_OFF_EPOCH_RING + 32..RT_OFF_EPOCH_RING + 40].copy_from_slice(&500u64.to_le_bytes());
+
+    let wit = compact_store_build_witnesses_from_root_history_ffi(
+        store_json.clone(),
+        vec![FfiNoteCoord { lane_id: 0, leaf_index: 0 }, FfiNoteCoord { lane_id: 0, leaf_index: 2 }],
+        rh_buf.clone(),
+    )
+    .unwrap();
+    assert_eq!(wit.super_root, super_root.to_vec());
+    assert_eq!(wit.paths.len(), 2);
+    assert_eq!(wit.paths[0].positions.len(), 20);
+    assert_eq!(wit.paths[0].siblings.len(), 20);
+
+    let pruned = compact_store_prune_sealed_before_root_history_ffi(
+        store_json.clone(),
+        rh_buf.clone(),
+    )
+    .unwrap();
+    assert!(!pruned.is_empty());
+
+    // 5. 1-call JoinSplit proving directly from CompactWalletStore via FFI
+    let out_memo = encrypt_note_memo(
+        bob.spend_pk.clone(),
+        bob.view_pk.clone(),
+        vec![0x55u8; 32],
+        10_000_000_000,
+        sol_mint_bytes,
+        None,
+    )
+    .unwrap();
+    let out_spec = FfiJoinSplitOutputSpec {
+        stealth_owner: out_memo.stealth_owner,
+        mint: sol_mint.clone(),
+        amount: 10_000_000_000,
+        blinding: out_memo.blinding,
+    };
+    assert!(format!("{out_spec:?}").contains("<redacted>"));
+    let js_params = FfiProveJoinSplitFromStoreParams {
+        spend_sk: alice.spend_sk.clone(),
+        store_json: store_json.clone(),
+        root_history_account_data: rh_buf.clone(),
+        input_notes: vec![FfiNoteCoord { lane_id: 0, leaf_index: 0 }],
+        outputs: vec![out_spec],
+        public_asset_mint: None,
+        public_amount_out: 0,
+        relayer_fee_amount: 0,
+        ctx_hash: vec![0u8; 32],
+        omit_nf1: true,
+        seed_32: Some(vec![0x66u8; 32]),
+    };
+    assert!(format!("{js_params:?}").contains("<redacted>"));
+    let js_res = compact_store_prove_joinsplit_ffi(js_params).unwrap();
+    assert_eq!(js_res.proof.nf0, nf0);
+    assert_eq!(js_res.proof.nf1, vec![0u8; 32]);
+    assert!(verify_groth16_proof_192_ffi(
+        js_res.proof.proof_192,
+        js_res.proof.public_input_hash,
+    )
+    .unwrap());
+
+    // 6. Multi-asset portfolio proving (with exclude_nullifiers) & single-batch FFI verification
+    let chal = vec![0x88u8; 32];
+    let sol_proof_json = prove_threshold_balance_from_store_ffi(FfiProveHoldingsParams {
+        spend_sk: alice.spend_sk.clone(),
+        store_json: store_json.clone(),
+        root_history_account_data: rh_buf.clone(),
+        program_id: Some(pid.clone()),
+        pool_id: 0,
+        mint: sol_mint.clone(),
+        min_threshold: 15_000_000_000,
+        verifier_domain: "k256.xyz".to_string(),
+        challenge: chal.clone(),
+        expires_at_unix: Some(2_000_000_000),
+        omit_nf1: false,
+        max_sub_proofs: 8,
+        exclude_nullifiers: Some(vec![nf0.clone()]),
+    })
+    .unwrap();
+    let usdc_proof_json = prove_threshold_balance_from_store_ffi(FfiProveHoldingsParams {
+        spend_sk: alice.spend_sk.clone(),
+        store_json: store_json.clone(),
+        root_history_account_data: rh_buf.clone(),
+        program_id: Some(pid.clone()),
+        pool_id: 0,
+        mint: usdc_mint.clone(),
+        min_threshold: 250_000_000,
+        verifier_domain: "k256.xyz".to_string(),
+        challenge: chal.clone(),
+        expires_at_unix: Some(2_000_000_000),
+        omit_nf1: false,
+        max_sub_proofs: 8,
+        exclude_nullifiers: None,
+    })
+    .unwrap();
+
+    let port_accs = portfolio_balance_proof_rpc_accounts_ffi(vec![
+        usdc_proof_json.clone(),
+        sol_proof_json.clone(),
+    ])
+    .unwrap();
+    assert_eq!(port_accs.checkpoint_pdas.len(), 1);
+    assert_eq!(port_accs.nullifier_pdas.len(), 4);
+
+    let port_res = verify_portfolio_holdings_on_chain_ffi(
+        vec![usdc_proof_json, sol_proof_json],
+        FfiPortfolioHoldingsExpectation {
+            program_id: pid,
+            pool_id: 0,
+            claims: vec![
+                FfiPortfolioHoldingsClaim {
+                    mint: sol_mint,
+                    min_threshold: 15_000_000_000,
+                    max_sub_proofs: None,
+                },
+                FfiPortfolioHoldingsClaim {
+                    mint: usdc_mint,
+                    min_threshold: 250_000_000,
+                    max_sub_proofs: None,
+                },
+            ],
+            verifier_domain: "k256.xyz".to_string(),
+            challenge: chal,
+            now_unix: Some(1_900_000_000),
+            disable_expiry_check: false,
+            require_expiry: true,
+            max_sub_proofs: 8,
+        },
+        Some(rh_buf),
+        vec![],
+        vec![false; 4],
+        Some(550),
+        Some(100),
+    )
+    .unwrap();
+    assert_eq!(port_res.claims.len(), 2);
+    assert_eq!(port_res.claims[0].summary.unique_nullifiers[0], nf1);
+
+    // 7. Ingest NullifierPage via FFI -> marks note 0 spent
+    let mut nf_raw = vec![0u8; NF_PAGE_LEN];
+    nf_raw[0..8].copy_from_slice(&NF_PAGE_MAGIC);
+    nf_raw[NF_OFF_LANE_ID] = 0;
+    nf_raw[NF_OFF_COUNT..NF_OFF_COUNT + 2].copy_from_slice(&1u16.to_le_bytes());
+    nf_raw[NF_OFF_PAGE_SEQ..NF_OFF_PAGE_SEQ + 8].copy_from_slice(&0u64.to_le_bytes());
+    nf_raw[NF_OFF_PREFIXES..NF_OFF_PREFIXES + NF_PREFIX_LEN].copy_from_slice(&nf0[0..NF_PREFIX_LEN]);
+    let nf_ing = compact_store_ingest_nullifier_pages_ffi(
+        store_json,
+        0,
+        vec![FfiIndexedAccountPage { page_seq: 0, data: nf_raw }],
+        None,
+    )
+    .unwrap();
+    assert_eq!(nf_ing.newly_spent_count, 1);
+    assert!(format!("{nf_ing:?}").contains("<redacted>"));
+    let post_summary = compact_store_summary_ffi(nf_ing.store_json).unwrap();
+    assert!(post_summary.notes[0].spent);
+    assert!(!post_summary.notes[1].spent);
+
+    // 8. Rendezvous HRW decoy selection via FFI (deterministic, disjoint from already_selected)
+    let dk = derive_decoy_key(alice.nk).unwrap();
+    let decoys_a = select_hrw_sealed_decoys_ffi(
+        dk.clone(),
+        b"audren-v1-sync".to_vec(),
+        42,
+        vec![
+            FfiLaneSealedCount { lane_id: 0, sealed_count: 10 },
+            FfiLaneSealedCount { lane_id: 1, sealed_count: 10 },
+        ],
+        vec![FfiLanePageCoord { lane_id: 0, page_seq: 3 }],
+        6,
+    )
+    .unwrap();
+    let decoys_b = select_hrw_sealed_decoys_ffi(
+        dk,
+        b"audren-v1-sync".to_vec(),
+        42,
+        vec![
+            FfiLaneSealedCount { lane_id: 0, sealed_count: 10 },
+            FfiLaneSealedCount { lane_id: 1, sealed_count: 10 },
+        ],
+        vec![FfiLanePageCoord { lane_id: 0, page_seq: 3 }],
+        6,
+    )
+    .unwrap();
+    assert_eq!(decoys_a, decoys_b);
+    assert_eq!(decoys_a.len(), 5);
+    assert!(!decoys_a.iter().any(|c| c.lane_id == 0 && c.page_seq == 3));
+}

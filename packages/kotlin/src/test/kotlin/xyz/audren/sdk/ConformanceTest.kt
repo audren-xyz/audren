@@ -1083,5 +1083,142 @@ class ConformanceTest {
         )
         assertEquals(FfiRootVerificationSource.CHECKPOINT, cpVerified.roots[0].source)
         assertEquals(cpv.getLong("archived_slot").toULong(), cpVerified.roots[0].archivedSlot)
+
+        // v1.7.0 CompactWalletStore lifecycle, Mode 1, offline witness, JoinSplit from store,
+        // HRW decoys, excludeNullifiers, multi-asset portfolio verification, and <REDACTED> checks
+        val storeSummary = compactStoreSummaryFfi(aliceStoreJson)
+        assertEquals(16, storeSummary.lanes.size)
+        assertEquals(1, storeSummary.notes.size)
+        assertEquals(
+            memo.getLong("amount").toULong(),
+            storeSummary.balances.first { it.mint == wsolMintB58 }.amount
+        )
+
+        val sdProof = compactStoreExportSelectiveDisclosureProofFfi(aliceStoreJson, 2u, 5uL)
+        assertEquals(memo.getLong("amount").toULong(), sdProof.amount)
+        assertEquals(memo.getString("commitment_hex"), bytesToHex(sdProof.commitment))
+
+        val witBatch = compactStoreBuildWitnessesFromRootHistoryFfi(
+            aliceStoreJson,
+            listOf(FfiNoteCoord(2u, 5uL)),
+            rhRawBytes
+        )
+        assertEquals(1, witBatch.paths.size)
+        assertEquals(20, witBatch.paths[0].positions.size)
+        assertEquals(32, witBatch.superRoot.size)
+
+        val prunedJson = compactStorePruneSealedBeforeRootHistoryFfi(aliceStoreJson, rhRawBytes)
+        assertEquals(1, compactStoreSummaryFfi(prunedJson).notes.size)
+
+        val laneIng = compactStoreIngestLanePagesFfi(
+            aliceStoreJson,
+            fvk,
+            2u,
+            emptyList(),
+            emptyList(),
+            emptyList()
+        )
+        assertEquals(0u, laneIng.discoveredCount)
+        assertTrue(laneIng.toString().contains("storeJson=<REDACTED>"))
+        val subIngJson = compactStoreIngestSubrootPagesFfi(laneIng.storeJson, 2u, emptyList())
+        val nfIng = compactStoreIngestNullifierPagesFfi(subIngJson, 2u, emptyList())
+        assertEquals(0u, nfIng.newlySpentCount)
+        assertTrue(nfIng.toString().contains("storeJson=<REDACTED>"))
+
+        val outSpec = FfiJoinSplitOutputSpec(
+            stealthOwner = enc.stealthOwner,
+            mint = wsolMintB58,
+            amount = memo.getLong("amount").toULong(),
+            blinding = enc.blinding
+        )
+        assertTrue(outSpec.toString().contains("blinding=<REDACTED>"))
+        val jsParams = FfiProveJoinSplitFromStoreParams(
+            spendSk = alice.spendSk,
+            storeJson = aliceStoreJson,
+            rootHistoryAccountData = rhRawBytes,
+            inputNotes = listOf(FfiNoteCoord(2u, 5uL)),
+            outputs = listOf(outSpec),
+            publicAssetMint = null,
+            publicAmountOut = 0uL,
+            relayerFeeAmount = 0uL,
+            ctxHash = ByteArray(32) { 0x11 },
+            omitNf1 = true,
+            seed32 = ByteArray(32) { 0x44 }
+        )
+        val jsParamsStr = jsParams.toString()
+        assertTrue(jsParamsStr.contains("spendSk=<REDACTED>"))
+        assertTrue(jsParamsStr.contains("storeJson=<REDACTED>"))
+        assertTrue(jsParamsStr.contains("seed32=<REDACTED>"))
+        val jsRes = compactStoreProveJoinsplitFfi(jsParams)
+        assertTrue(verifyGroth16Proof192Ffi(jsRes.proof.proof192, jsRes.proof.publicInputHash))
+
+        val nf0Bytes = hexToBytes(bpG16.getString("nf0_hex"))
+        assertEquals(
+            null,
+            planThresholdBalanceProofFfi(
+                aliceStoreJson,
+                wsolMintB58,
+                nativeThreshold,
+                8u,
+                null,
+                listOf(nf0Bytes)
+            )
+        )
+
+        val hrwDecoys = selectHrwSealedDecoysFfi(
+            alice.nk,
+            "memo".toByteArray(),
+            1uL,
+            listOf(FfiLaneSealedCount(0u, 8uL), FfiLaneSealedCount(2u, 8uL)),
+            listOf(FfiLanePageCoord(2u, 1uL)),
+            4u
+        )
+        assertEquals(3, hrwDecoys.size)
+        assertFalse(hrwDecoys.contains(FfiLanePageCoord(2u, 1uL)))
+
+        val portAccs = portfolioBalanceProofRpcAccountsFfi(listOf(nativeProofJson))
+        assertEquals(v.getJSONObject("pdas").getJSONObject("roots").getString("address"), portAccs.rootsPda)
+        assertEquals(1, portAccs.checkpointPdas.size)
+        val portRes = verifyPortfolioHoldingsOnChainFfi(
+            listOf(nativeProofJson),
+            FfiPortfolioHoldingsExpectation(
+                programId = pid,
+                poolId = 0u,
+                claims = listOf(FfiPortfolioHoldingsClaim(wsolMintB58, nativeThreshold)),
+                verifierDomain = "gateway.audren.xyz",
+                challenge = gwChal,
+                nowUnix = 1_900_000_000uL,
+                requireExpiry = true
+            ),
+            rhRawBytes,
+            emptyList(),
+            List(portAccs.nullifierPdas.size) { false },
+            null,
+            0uL
+        )
+        assertEquals(1, portRes.claims.size)
+        assertEquals(nativeThreshold, portRes.claims[0].summary.provenThreshold)
+        // Fail-closed maxRootAgeSlots when both rootHistoryAccountData & verifiedAtSlot are null
+        assertFailsWith<AudrenFfiException> {
+            verifyPortfolioHoldingsOnChainFfi(
+                listOf(bpJsonStr),
+                FfiPortfolioHoldingsExpectation(
+                    programId = pid,
+                    poolId = 0u,
+                    claims = listOf(
+                        FfiPortfolioHoldingsClaim(wsolMintB58, bpObj.getLong("min_threshold").toULong())
+                    ),
+                    verifierDomain = bpObj.getString("verifier_domain"),
+                    challenge = hexToBytes(bpObj.getString("challenge_hex")),
+                    nowUnix = 1_900_000_000uL,
+                    requireExpiry = true
+                ),
+                null,
+                listOf(cpRaw),
+                listOf(false, false),
+                null,
+                100uL
+            )
+        }
     }
 }

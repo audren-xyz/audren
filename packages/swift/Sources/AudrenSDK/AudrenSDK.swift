@@ -895,6 +895,208 @@ public func FfiConverterTypeFfiBalanceProofRpcAccounts_lower(_ value: FfiBalance
 }
 
 
+public struct FfiBuiltWitnessBatch: Equatable, Hashable {
+    public var snapshot: FfiRootSnapshotChoice
+    public var superRoot: Data
+    public var paths: [FfiMerklePath4Ary]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(snapshot: FfiRootSnapshotChoice, superRoot: Data, paths: [FfiMerklePath4Ary]) {
+        self.snapshot = snapshot
+        self.superRoot = superRoot
+        self.paths = paths
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiBuiltWitnessBatch: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiBuiltWitnessBatch: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiBuiltWitnessBatch {
+        return
+            try FfiBuiltWitnessBatch(
+                snapshot: FfiConverterTypeFfiRootSnapshotChoice.read(from: &buf), 
+                superRoot: FfiConverterData.read(from: &buf), 
+                paths: FfiConverterSequenceTypeFfiMerklePath4Ary.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiBuiltWitnessBatch, into buf: inout [UInt8]) {
+        FfiConverterTypeFfiRootSnapshotChoice.write(value.snapshot, into: &buf)
+        FfiConverterData.write(value.superRoot, into: &buf)
+        FfiConverterSequenceTypeFfiMerklePath4Ary.write(value.paths, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBuiltWitnessBatch_lift(_ buf: RustBuffer) throws -> FfiBuiltWitnessBatch {
+    return try FfiConverterTypeFfiBuiltWitnessBatch.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBuiltWitnessBatch_lower(_ value: FfiBuiltWitnessBatch) -> RustBuffer {
+    return FfiConverterTypeFfiBuiltWitnessBatch.lower(value)
+}
+
+
+public struct FfiCompactLaneCursor: Equatable, Hashable {
+    public var laneId: UInt8
+    public var finalizedSubrootsCount: UInt64
+    public var frontierSubSeq: UInt64
+    public var frontierLeafCount: UInt32
+    public var hasPrevSealed: Bool
+    public var nextMemoLeaf: UInt64
+    public var nextNfIndex: UInt64
+    public var subrootPagesNeeded: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(laneId: UInt8, finalizedSubrootsCount: UInt64, frontierSubSeq: UInt64, frontierLeafCount: UInt32, hasPrevSealed: Bool, nextMemoLeaf: UInt64, nextNfIndex: UInt64, subrootPagesNeeded: UInt64) {
+        self.laneId = laneId
+        self.finalizedSubrootsCount = finalizedSubrootsCount
+        self.frontierSubSeq = frontierSubSeq
+        self.frontierLeafCount = frontierLeafCount
+        self.hasPrevSealed = hasPrevSealed
+        self.nextMemoLeaf = nextMemoLeaf
+        self.nextNfIndex = nextNfIndex
+        self.subrootPagesNeeded = subrootPagesNeeded
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiCompactLaneCursor: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiCompactLaneCursor: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiCompactLaneCursor {
+        return
+            try FfiCompactLaneCursor(
+                laneId: FfiConverterUInt8.read(from: &buf), 
+                finalizedSubrootsCount: FfiConverterUInt64.read(from: &buf), 
+                frontierSubSeq: FfiConverterUInt64.read(from: &buf), 
+                frontierLeafCount: FfiConverterUInt32.read(from: &buf), 
+                hasPrevSealed: FfiConverterBool.read(from: &buf), 
+                nextMemoLeaf: FfiConverterUInt64.read(from: &buf), 
+                nextNfIndex: FfiConverterUInt64.read(from: &buf), 
+                subrootPagesNeeded: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiCompactLaneCursor, into buf: inout [UInt8]) {
+        FfiConverterUInt8.write(value.laneId, into: &buf)
+        FfiConverterUInt64.write(value.finalizedSubrootsCount, into: &buf)
+        FfiConverterUInt64.write(value.frontierSubSeq, into: &buf)
+        FfiConverterUInt32.write(value.frontierLeafCount, into: &buf)
+        FfiConverterBool.write(value.hasPrevSealed, into: &buf)
+        FfiConverterUInt64.write(value.nextMemoLeaf, into: &buf)
+        FfiConverterUInt64.write(value.nextNfIndex, into: &buf)
+        FfiConverterUInt64.write(value.subrootPagesNeeded, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiCompactLaneCursor_lift(_ buf: RustBuffer) throws -> FfiCompactLaneCursor {
+    return try FfiConverterTypeFfiCompactLaneCursor.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiCompactLaneCursor_lower(_ value: FfiCompactLaneCursor) -> RustBuffer {
+    return FfiConverterTypeFfiCompactLaneCursor.lower(value)
+}
+
+
+public struct FfiCompactStoreSummary: Equatable, Hashable {
+    public var poolId: UInt32
+    public var birthdaySlot: UInt64
+    public var lanes: [FfiCompactLaneCursor]
+    public var balances: [FfiMintBalance]
+    public var notes: [FfiOwnedNoteSummary]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(poolId: UInt32, birthdaySlot: UInt64, lanes: [FfiCompactLaneCursor], balances: [FfiMintBalance], notes: [FfiOwnedNoteSummary]) {
+        self.poolId = poolId
+        self.birthdaySlot = birthdaySlot
+        self.lanes = lanes
+        self.balances = balances
+        self.notes = notes
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiCompactStoreSummary: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiCompactStoreSummary: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiCompactStoreSummary {
+        return
+            try FfiCompactStoreSummary(
+                poolId: FfiConverterUInt32.read(from: &buf), 
+                birthdaySlot: FfiConverterUInt64.read(from: &buf), 
+                lanes: FfiConverterSequenceTypeFfiCompactLaneCursor.read(from: &buf), 
+                balances: FfiConverterSequenceTypeFfiMintBalance.read(from: &buf), 
+                notes: FfiConverterSequenceTypeFfiOwnedNoteSummary.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiCompactStoreSummary, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.poolId, into: &buf)
+        FfiConverterUInt64.write(value.birthdaySlot, into: &buf)
+        FfiConverterSequenceTypeFfiCompactLaneCursor.write(value.lanes, into: &buf)
+        FfiConverterSequenceTypeFfiMintBalance.write(value.balances, into: &buf)
+        FfiConverterSequenceTypeFfiOwnedNoteSummary.write(value.notes, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiCompactStoreSummary_lift(_ buf: RustBuffer) throws -> FfiCompactStoreSummary {
+    return try FfiConverterTypeFfiCompactStoreSummary.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiCompactStoreSummary_lower(_ value: FfiCompactStoreSummary) -> RustBuffer {
+    return FfiConverterTypeFfiCompactStoreSummary.lower(value)
+}
+
+
 public struct FfiDecryptedMemo: Equatable, Hashable {
     public var tweak: Data
     public var blinding: Data
@@ -2013,6 +2215,168 @@ public func FfiConverterTypeFfiGroth16ProofBundle_lower(_ value: FfiGroth16Proof
 }
 
 
+public struct FfiIndexedAccountPage: Equatable, Hashable {
+    public var pageSeq: UInt64
+    public var data: Data
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(pageSeq: UInt64, data: Data) {
+        self.pageSeq = pageSeq
+        self.data = data
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiIndexedAccountPage: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiIndexedAccountPage: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiIndexedAccountPage {
+        return
+            try FfiIndexedAccountPage(
+                pageSeq: FfiConverterUInt64.read(from: &buf), 
+                data: FfiConverterData.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiIndexedAccountPage, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.pageSeq, into: &buf)
+        FfiConverterData.write(value.data, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiIndexedAccountPage_lift(_ buf: RustBuffer) throws -> FfiIndexedAccountPage {
+    return try FfiConverterTypeFfiIndexedAccountPage.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiIndexedAccountPage_lower(_ value: FfiIndexedAccountPage) -> RustBuffer {
+    return FfiConverterTypeFfiIndexedAccountPage.lower(value)
+}
+
+
+public struct FfiIngestLanePagesResult: Equatable, Hashable {
+    public var storeJson: String
+    public var discoveredCount: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(storeJson: String, discoveredCount: UInt32) {
+        self.storeJson = storeJson
+        self.discoveredCount = discoveredCount
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiIngestLanePagesResult: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiIngestLanePagesResult: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiIngestLanePagesResult {
+        return
+            try FfiIngestLanePagesResult(
+                storeJson: FfiConverterString.read(from: &buf), 
+                discoveredCount: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiIngestLanePagesResult, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.storeJson, into: &buf)
+        FfiConverterUInt32.write(value.discoveredCount, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiIngestLanePagesResult_lift(_ buf: RustBuffer) throws -> FfiIngestLanePagesResult {
+    return try FfiConverterTypeFfiIngestLanePagesResult.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiIngestLanePagesResult_lower(_ value: FfiIngestLanePagesResult) -> RustBuffer {
+    return FfiConverterTypeFfiIngestLanePagesResult.lower(value)
+}
+
+
+public struct FfiIngestNullifierPagesResult: Equatable, Hashable {
+    public var storeJson: String
+    public var newlySpentCount: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(storeJson: String, newlySpentCount: UInt32) {
+        self.storeJson = storeJson
+        self.newlySpentCount = newlySpentCount
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiIngestNullifierPagesResult: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiIngestNullifierPagesResult: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiIngestNullifierPagesResult {
+        return
+            try FfiIngestNullifierPagesResult(
+                storeJson: FfiConverterString.read(from: &buf), 
+                newlySpentCount: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiIngestNullifierPagesResult, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.storeJson, into: &buf)
+        FfiConverterUInt32.write(value.newlySpentCount, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiIngestNullifierPagesResult_lift(_ buf: RustBuffer) throws -> FfiIngestNullifierPagesResult {
+    return try FfiConverterTypeFfiIngestNullifierPagesResult.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiIngestNullifierPagesResult_lower(_ value: FfiIngestNullifierPagesResult) -> RustBuffer {
+    return FfiConverterTypeFfiIngestNullifierPagesResult.lower(value)
+}
+
+
 public struct FfiInstruction: Equatable, Hashable {
     public var programIdB58: String
     public var accounts: [FfiAccountMeta]
@@ -2068,6 +2432,68 @@ public func FfiConverterTypeFfiInstruction_lift(_ buf: RustBuffer) throws -> Ffi
 #endif
 public func FfiConverterTypeFfiInstruction_lower(_ value: FfiInstruction) -> RustBuffer {
     return FfiConverterTypeFfiInstruction.lower(value)
+}
+
+
+public struct FfiJoinSplitOutputSpec: Equatable, Hashable {
+    public var stealthOwner: Data
+    public var mint: String
+    public var amount: UInt64
+    public var blinding: Data
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(stealthOwner: Data, mint: String, amount: UInt64, blinding: Data) {
+        self.stealthOwner = stealthOwner
+        self.mint = mint
+        self.amount = amount
+        self.blinding = blinding
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiJoinSplitOutputSpec: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiJoinSplitOutputSpec: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiJoinSplitOutputSpec {
+        return
+            try FfiJoinSplitOutputSpec(
+                stealthOwner: FfiConverterData.read(from: &buf), 
+                mint: FfiConverterString.read(from: &buf), 
+                amount: FfiConverterUInt64.read(from: &buf), 
+                blinding: FfiConverterData.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiJoinSplitOutputSpec, into buf: inout [UInt8]) {
+        FfiConverterData.write(value.stealthOwner, into: &buf)
+        FfiConverterString.write(value.mint, into: &buf)
+        FfiConverterUInt64.write(value.amount, into: &buf)
+        FfiConverterData.write(value.blinding, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiJoinSplitOutputSpec_lift(_ buf: RustBuffer) throws -> FfiJoinSplitOutputSpec {
+    return try FfiConverterTypeFfiJoinSplitOutputSpec.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiJoinSplitOutputSpec_lower(_ value: FfiJoinSplitOutputSpec) -> RustBuffer {
+    return FfiConverterTypeFfiJoinSplitOutputSpec.lower(value)
 }
 
 
@@ -2149,6 +2575,114 @@ public func FfiConverterTypeFfiLaneHeader_lower(_ value: FfiLaneHeader) -> RustB
 }
 
 
+public struct FfiLanePageCoord: Equatable, Hashable {
+    public var laneId: UInt8
+    public var pageSeq: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(laneId: UInt8, pageSeq: UInt64) {
+        self.laneId = laneId
+        self.pageSeq = pageSeq
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiLanePageCoord: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiLanePageCoord: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiLanePageCoord {
+        return
+            try FfiLanePageCoord(
+                laneId: FfiConverterUInt8.read(from: &buf), 
+                pageSeq: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiLanePageCoord, into buf: inout [UInt8]) {
+        FfiConverterUInt8.write(value.laneId, into: &buf)
+        FfiConverterUInt64.write(value.pageSeq, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiLanePageCoord_lift(_ buf: RustBuffer) throws -> FfiLanePageCoord {
+    return try FfiConverterTypeFfiLanePageCoord.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiLanePageCoord_lower(_ value: FfiLanePageCoord) -> RustBuffer {
+    return FfiConverterTypeFfiLanePageCoord.lower(value)
+}
+
+
+public struct FfiLaneSealedCount: Equatable, Hashable {
+    public var laneId: UInt8
+    public var sealedCount: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(laneId: UInt8, sealedCount: UInt64) {
+        self.laneId = laneId
+        self.sealedCount = sealedCount
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiLaneSealedCount: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiLaneSealedCount: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiLaneSealedCount {
+        return
+            try FfiLaneSealedCount(
+                laneId: FfiConverterUInt8.read(from: &buf), 
+                sealedCount: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiLaneSealedCount, into buf: inout [UInt8]) {
+        FfiConverterUInt8.write(value.laneId, into: &buf)
+        FfiConverterUInt64.write(value.sealedCount, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiLaneSealedCount_lift(_ buf: RustBuffer) throws -> FfiLaneSealedCount {
+    return try FfiConverterTypeFfiLaneSealedCount.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiLaneSealedCount_lower(_ value: FfiLaneSealedCount) -> RustBuffer {
+    return FfiConverterTypeFfiLaneSealedCount.lower(value)
+}
+
+
 public struct FfiMergePair: Equatable, Hashable {
     public var first: FfiNoteCoord
     public var second: FfiNoteCoord
@@ -2204,6 +2738,114 @@ public func FfiConverterTypeFfiMergePair_lift(_ buf: RustBuffer) throws -> FfiMe
 #endif
 public func FfiConverterTypeFfiMergePair_lower(_ value: FfiMergePair) -> RustBuffer {
     return FfiConverterTypeFfiMergePair.lower(value)
+}
+
+
+public struct FfiMerklePath4Ary: Equatable, Hashable {
+    public var siblings: [[Data]]
+    public var positions: Data
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(siblings: [[Data]], positions: Data) {
+        self.siblings = siblings
+        self.positions = positions
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiMerklePath4Ary: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiMerklePath4Ary: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiMerklePath4Ary {
+        return
+            try FfiMerklePath4Ary(
+                siblings: FfiConverterSequenceSequenceData.read(from: &buf), 
+                positions: FfiConverterData.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiMerklePath4Ary, into buf: inout [UInt8]) {
+        FfiConverterSequenceSequenceData.write(value.siblings, into: &buf)
+        FfiConverterData.write(value.positions, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiMerklePath4Ary_lift(_ buf: RustBuffer) throws -> FfiMerklePath4Ary {
+    return try FfiConverterTypeFfiMerklePath4Ary.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiMerklePath4Ary_lower(_ value: FfiMerklePath4Ary) -> RustBuffer {
+    return FfiConverterTypeFfiMerklePath4Ary.lower(value)
+}
+
+
+public struct FfiMintBalance: Equatable, Hashable {
+    public var mint: String
+    public var amount: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(mint: String, amount: UInt64) {
+        self.mint = mint
+        self.amount = amount
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiMintBalance: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiMintBalance: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiMintBalance {
+        return
+            try FfiMintBalance(
+                mint: FfiConverterString.read(from: &buf), 
+                amount: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiMintBalance, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.mint, into: &buf)
+        FfiConverterUInt64.write(value.amount, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiMintBalance_lift(_ buf: RustBuffer) throws -> FfiMintBalance {
+    return try FfiConverterTypeFfiMintBalance.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiMintBalance_lower(_ value: FfiMintBalance) -> RustBuffer {
+    return FfiConverterTypeFfiMintBalance.lower(value)
 }
 
 
@@ -2378,6 +3020,104 @@ public func FfiConverterTypeFfiOpenPageSpec_lift(_ buf: RustBuffer) throws -> Ff
 #endif
 public func FfiConverterTypeFfiOpenPageSpec_lower(_ value: FfiOpenPageSpec) -> RustBuffer {
     return FfiConverterTypeFfiOpenPageSpec.lower(value)
+}
+
+
+public struct FfiOwnedNoteSummary: Equatable, Hashable {
+    public var poolId: UInt32
+    public var laneId: UInt8
+    public var leafIndex: UInt64
+    public var globalLeafIndex: UInt64
+    public var mint: String
+    public var amount: UInt64
+    public var stealthOwner: Data
+    public var commitment: Data
+    public var nullifier: Data
+    public var paymentId: Data
+    public var isDynamic: Bool
+    public var spent: Bool
+    public var hasFrozenSiblings: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(poolId: UInt32, laneId: UInt8, leafIndex: UInt64, globalLeafIndex: UInt64, mint: String, amount: UInt64, stealthOwner: Data, commitment: Data, nullifier: Data, paymentId: Data, isDynamic: Bool, spent: Bool, hasFrozenSiblings: Bool) {
+        self.poolId = poolId
+        self.laneId = laneId
+        self.leafIndex = leafIndex
+        self.globalLeafIndex = globalLeafIndex
+        self.mint = mint
+        self.amount = amount
+        self.stealthOwner = stealthOwner
+        self.commitment = commitment
+        self.nullifier = nullifier
+        self.paymentId = paymentId
+        self.isDynamic = isDynamic
+        self.spent = spent
+        self.hasFrozenSiblings = hasFrozenSiblings
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiOwnedNoteSummary: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiOwnedNoteSummary: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiOwnedNoteSummary {
+        return
+            try FfiOwnedNoteSummary(
+                poolId: FfiConverterUInt32.read(from: &buf), 
+                laneId: FfiConverterUInt8.read(from: &buf), 
+                leafIndex: FfiConverterUInt64.read(from: &buf), 
+                globalLeafIndex: FfiConverterUInt64.read(from: &buf), 
+                mint: FfiConverterString.read(from: &buf), 
+                amount: FfiConverterUInt64.read(from: &buf), 
+                stealthOwner: FfiConverterData.read(from: &buf), 
+                commitment: FfiConverterData.read(from: &buf), 
+                nullifier: FfiConverterData.read(from: &buf), 
+                paymentId: FfiConverterData.read(from: &buf), 
+                isDynamic: FfiConverterBool.read(from: &buf), 
+                spent: FfiConverterBool.read(from: &buf), 
+                hasFrozenSiblings: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiOwnedNoteSummary, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.poolId, into: &buf)
+        FfiConverterUInt8.write(value.laneId, into: &buf)
+        FfiConverterUInt64.write(value.leafIndex, into: &buf)
+        FfiConverterUInt64.write(value.globalLeafIndex, into: &buf)
+        FfiConverterString.write(value.mint, into: &buf)
+        FfiConverterUInt64.write(value.amount, into: &buf)
+        FfiConverterData.write(value.stealthOwner, into: &buf)
+        FfiConverterData.write(value.commitment, into: &buf)
+        FfiConverterData.write(value.nullifier, into: &buf)
+        FfiConverterData.write(value.paymentId, into: &buf)
+        FfiConverterBool.write(value.isDynamic, into: &buf)
+        FfiConverterBool.write(value.spent, into: &buf)
+        FfiConverterBool.write(value.hasFrozenSiblings, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOwnedNoteSummary_lift(_ buf: RustBuffer) throws -> FfiOwnedNoteSummary {
+    return try FfiConverterTypeFfiOwnedNoteSummary.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOwnedNoteSummary_lower(_ value: FfiOwnedNoteSummary) -> RustBuffer {
+    return FfiConverterTypeFfiOwnedNoteSummary.lower(value)
 }
 
 
@@ -2673,6 +3413,146 @@ public func FfiConverterTypeFfiPoolState_lower(_ value: FfiPoolState) -> RustBuf
 }
 
 
+public struct FfiPortfolioHoldingsClaim: Equatable, Hashable {
+    public var mint: String
+    public var minThreshold: UInt64
+    public var maxSubProofs: UInt32?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(mint: String, minThreshold: UInt64, maxSubProofs: UInt32? = nil) {
+        self.mint = mint
+        self.minThreshold = minThreshold
+        self.maxSubProofs = maxSubProofs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiPortfolioHoldingsClaim: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPortfolioHoldingsClaim: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPortfolioHoldingsClaim {
+        return
+            try FfiPortfolioHoldingsClaim(
+                mint: FfiConverterString.read(from: &buf), 
+                minThreshold: FfiConverterUInt64.read(from: &buf), 
+                maxSubProofs: FfiConverterOptionUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiPortfolioHoldingsClaim, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.mint, into: &buf)
+        FfiConverterUInt64.write(value.minThreshold, into: &buf)
+        FfiConverterOptionUInt32.write(value.maxSubProofs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPortfolioHoldingsClaim_lift(_ buf: RustBuffer) throws -> FfiPortfolioHoldingsClaim {
+    return try FfiConverterTypeFfiPortfolioHoldingsClaim.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPortfolioHoldingsClaim_lower(_ value: FfiPortfolioHoldingsClaim) -> RustBuffer {
+    return FfiConverterTypeFfiPortfolioHoldingsClaim.lower(value)
+}
+
+
+public struct FfiPortfolioHoldingsExpectation: Equatable, Hashable {
+    public var programId: String
+    public var poolId: UInt32
+    public var claims: [FfiPortfolioHoldingsClaim]
+    public var verifierDomain: String
+    public var challenge: Data
+    public var nowUnix: UInt64?
+    public var disableExpiryCheck: Bool
+    public var requireExpiry: Bool
+    public var maxSubProofs: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(programId: String, poolId: UInt32 = UInt32(0), claims: [FfiPortfolioHoldingsClaim], verifierDomain: String, challenge: Data, nowUnix: UInt64? = nil, disableExpiryCheck: Bool = false, requireExpiry: Bool = false, maxSubProofs: UInt32 = UInt32(8)) {
+        self.programId = programId
+        self.poolId = poolId
+        self.claims = claims
+        self.verifierDomain = verifierDomain
+        self.challenge = challenge
+        self.nowUnix = nowUnix
+        self.disableExpiryCheck = disableExpiryCheck
+        self.requireExpiry = requireExpiry
+        self.maxSubProofs = maxSubProofs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiPortfolioHoldingsExpectation: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPortfolioHoldingsExpectation: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPortfolioHoldingsExpectation {
+        return
+            try FfiPortfolioHoldingsExpectation(
+                programId: FfiConverterString.read(from: &buf), 
+                poolId: FfiConverterUInt32.read(from: &buf), 
+                claims: FfiConverterSequenceTypeFfiPortfolioHoldingsClaim.read(from: &buf), 
+                verifierDomain: FfiConverterString.read(from: &buf), 
+                challenge: FfiConverterData.read(from: &buf), 
+                nowUnix: FfiConverterOptionUInt64.read(from: &buf), 
+                disableExpiryCheck: FfiConverterBool.read(from: &buf), 
+                requireExpiry: FfiConverterBool.read(from: &buf), 
+                maxSubProofs: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiPortfolioHoldingsExpectation, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.programId, into: &buf)
+        FfiConverterUInt32.write(value.poolId, into: &buf)
+        FfiConverterSequenceTypeFfiPortfolioHoldingsClaim.write(value.claims, into: &buf)
+        FfiConverterString.write(value.verifierDomain, into: &buf)
+        FfiConverterData.write(value.challenge, into: &buf)
+        FfiConverterOptionUInt64.write(value.nowUnix, into: &buf)
+        FfiConverterBool.write(value.disableExpiryCheck, into: &buf)
+        FfiConverterBool.write(value.requireExpiry, into: &buf)
+        FfiConverterUInt32.write(value.maxSubProofs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPortfolioHoldingsExpectation_lift(_ buf: RustBuffer) throws -> FfiPortfolioHoldingsExpectation {
+    return try FfiConverterTypeFfiPortfolioHoldingsExpectation.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPortfolioHoldingsExpectation_lower(_ value: FfiPortfolioHoldingsExpectation) -> RustBuffer {
+    return FfiConverterTypeFfiPortfolioHoldingsExpectation.lower(value)
+}
+
+
 public struct FfiProveHoldingsParams: Equatable, Hashable {
     public var spendSk: Data
     public var storeJson: String
@@ -2690,6 +3570,7 @@ public struct FfiProveHoldingsParams: Equatable, Hashable {
     public var expiresAtUnix: UInt64?
     public var omitNf1: Bool
     public var maxSubProofs: UInt32
+    public var excludeNullifiers: [Data]?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -2697,7 +3578,7 @@ public struct FfiProveHoldingsParams: Equatable, Hashable {
         /**
          * Proof expiry Unix timestamp in seconds. When `None` (default), defaults to `now + 900` (15 min);
          * pass `Some(0)` to explicitly create a non-expiring proof.
-         */expiresAtUnix: UInt64? = nil, omitNf1: Bool = false, maxSubProofs: UInt32 = UInt32(8)) {
+         */expiresAtUnix: UInt64? = nil, omitNf1: Bool = false, maxSubProofs: UInt32 = UInt32(8), excludeNullifiers: [Data]? = nil) {
         self.spendSk = spendSk
         self.storeJson = storeJson
         self.rootHistoryAccountData = rootHistoryAccountData
@@ -2710,6 +3591,7 @@ public struct FfiProveHoldingsParams: Equatable, Hashable {
         self.expiresAtUnix = expiresAtUnix
         self.omitNf1 = omitNf1
         self.maxSubProofs = maxSubProofs
+        self.excludeNullifiers = excludeNullifiers
     }
 
     
@@ -2739,7 +3621,8 @@ public struct FfiConverterTypeFfiProveHoldingsParams: FfiConverterRustBuffer {
                 challenge: FfiConverterData.read(from: &buf), 
                 expiresAtUnix: FfiConverterOptionUInt64.read(from: &buf), 
                 omitNf1: FfiConverterBool.read(from: &buf), 
-                maxSubProofs: FfiConverterUInt32.read(from: &buf)
+                maxSubProofs: FfiConverterUInt32.read(from: &buf), 
+                excludeNullifiers: FfiConverterOptionSequenceData.read(from: &buf)
         )
     }
 
@@ -2756,6 +3639,7 @@ public struct FfiConverterTypeFfiProveHoldingsParams: FfiConverterRustBuffer {
         FfiConverterOptionUInt64.write(value.expiresAtUnix, into: &buf)
         FfiConverterBool.write(value.omitNf1, into: &buf)
         FfiConverterUInt32.write(value.maxSubProofs, into: &buf)
+        FfiConverterOptionSequenceData.write(value.excludeNullifiers, into: &buf)
     }
 }
 
@@ -2772,6 +3656,96 @@ public func FfiConverterTypeFfiProveHoldingsParams_lift(_ buf: RustBuffer) throw
 #endif
 public func FfiConverterTypeFfiProveHoldingsParams_lower(_ value: FfiProveHoldingsParams) -> RustBuffer {
     return FfiConverterTypeFfiProveHoldingsParams.lower(value)
+}
+
+
+public struct FfiProveJoinSplitFromStoreParams: Equatable, Hashable {
+    public var spendSk: Data
+    public var storeJson: String
+    public var rootHistoryAccountData: Data
+    public var inputNotes: [FfiNoteCoord]
+    public var outputs: [FfiJoinSplitOutputSpec]
+    public var publicAssetMint: String?
+    public var publicAmountOut: UInt64
+    public var relayerFeeAmount: UInt64
+    public var ctxHash: Data
+    public var omitNf1: Bool
+    public var seed32: Data?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(spendSk: Data, storeJson: String, rootHistoryAccountData: Data, inputNotes: [FfiNoteCoord], outputs: [FfiJoinSplitOutputSpec], publicAssetMint: String? = nil, publicAmountOut: UInt64 = UInt64(0), relayerFeeAmount: UInt64 = UInt64(0), ctxHash: Data, omitNf1: Bool = false, seed32: Data? = nil) {
+        self.spendSk = spendSk
+        self.storeJson = storeJson
+        self.rootHistoryAccountData = rootHistoryAccountData
+        self.inputNotes = inputNotes
+        self.outputs = outputs
+        self.publicAssetMint = publicAssetMint
+        self.publicAmountOut = publicAmountOut
+        self.relayerFeeAmount = relayerFeeAmount
+        self.ctxHash = ctxHash
+        self.omitNf1 = omitNf1
+        self.seed32 = seed32
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiProveJoinSplitFromStoreParams: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiProveJoinSplitFromStoreParams: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiProveJoinSplitFromStoreParams {
+        return
+            try FfiProveJoinSplitFromStoreParams(
+                spendSk: FfiConverterData.read(from: &buf), 
+                storeJson: FfiConverterString.read(from: &buf), 
+                rootHistoryAccountData: FfiConverterData.read(from: &buf), 
+                inputNotes: FfiConverterSequenceTypeFfiNoteCoord.read(from: &buf), 
+                outputs: FfiConverterSequenceTypeFfiJoinSplitOutputSpec.read(from: &buf), 
+                publicAssetMint: FfiConverterOptionString.read(from: &buf), 
+                publicAmountOut: FfiConverterUInt64.read(from: &buf), 
+                relayerFeeAmount: FfiConverterUInt64.read(from: &buf), 
+                ctxHash: FfiConverterData.read(from: &buf), 
+                omitNf1: FfiConverterBool.read(from: &buf), 
+                seed32: FfiConverterOptionData.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiProveJoinSplitFromStoreParams, into buf: inout [UInt8]) {
+        FfiConverterData.write(value.spendSk, into: &buf)
+        FfiConverterString.write(value.storeJson, into: &buf)
+        FfiConverterData.write(value.rootHistoryAccountData, into: &buf)
+        FfiConverterSequenceTypeFfiNoteCoord.write(value.inputNotes, into: &buf)
+        FfiConverterSequenceTypeFfiJoinSplitOutputSpec.write(value.outputs, into: &buf)
+        FfiConverterOptionString.write(value.publicAssetMint, into: &buf)
+        FfiConverterUInt64.write(value.publicAmountOut, into: &buf)
+        FfiConverterUInt64.write(value.relayerFeeAmount, into: &buf)
+        FfiConverterData.write(value.ctxHash, into: &buf)
+        FfiConverterBool.write(value.omitNf1, into: &buf)
+        FfiConverterOptionData.write(value.seed32, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiProveJoinSplitFromStoreParams_lift(_ buf: RustBuffer) throws -> FfiProveJoinSplitFromStoreParams {
+    return try FfiConverterTypeFfiProveJoinSplitFromStoreParams.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiProveJoinSplitFromStoreParams_lower(_ value: FfiProveJoinSplitFromStoreParams) -> RustBuffer {
+    return FfiConverterTypeFfiProveJoinSplitFromStoreParams.lower(value)
 }
 
 
@@ -2994,6 +3968,60 @@ public func FfiConverterTypeFfiSelectiveDisclosureProof_lift(_ buf: RustBuffer) 
 #endif
 public func FfiConverterTypeFfiSelectiveDisclosureProof_lower(_ value: FfiSelectiveDisclosureProof) -> RustBuffer {
     return FfiConverterTypeFfiSelectiveDisclosureProof.lower(value)
+}
+
+
+public struct FfiStoreJoinSplitProofResult: Equatable, Hashable {
+    public var proof: FfiGroth16ProofBundle
+    public var snapshot: FfiRootSnapshotChoice
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(proof: FfiGroth16ProofBundle, snapshot: FfiRootSnapshotChoice) {
+        self.proof = proof
+        self.snapshot = snapshot
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiStoreJoinSplitProofResult: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiStoreJoinSplitProofResult: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiStoreJoinSplitProofResult {
+        return
+            try FfiStoreJoinSplitProofResult(
+                proof: FfiConverterTypeFfiGroth16ProofBundle.read(from: &buf), 
+                snapshot: FfiConverterTypeFfiRootSnapshotChoice.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiStoreJoinSplitProofResult, into buf: inout [UInt8]) {
+        FfiConverterTypeFfiGroth16ProofBundle.write(value.proof, into: &buf)
+        FfiConverterTypeFfiRootSnapshotChoice.write(value.snapshot, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiStoreJoinSplitProofResult_lift(_ buf: RustBuffer) throws -> FfiStoreJoinSplitProofResult {
+    return try FfiConverterTypeFfiStoreJoinSplitProofResult.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiStoreJoinSplitProofResult_lower(_ value: FfiStoreJoinSplitProofResult) -> RustBuffer {
+    return FfiConverterTypeFfiStoreJoinSplitProofResult.lower(value)
 }
 
 
@@ -3603,6 +4631,76 @@ public func FfiConverterTypeFfiVerifiedBalanceProofSummary_lower(_ value: FfiVer
 }
 
 
+public struct FfiVerifiedPortfolioHoldingsResult: Equatable, Hashable {
+    public var programId: String
+    public var poolId: UInt32
+    public var verifierDomain: String
+    public var challenge: Data
+    public var verifiedAtSlot: UInt64?
+    public var claims: [FfiOnChainBalanceProofResult]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(programId: String, poolId: UInt32, verifierDomain: String, challenge: Data, verifiedAtSlot: UInt64?, claims: [FfiOnChainBalanceProofResult]) {
+        self.programId = programId
+        self.poolId = poolId
+        self.verifierDomain = verifierDomain
+        self.challenge = challenge
+        self.verifiedAtSlot = verifiedAtSlot
+        self.claims = claims
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiVerifiedPortfolioHoldingsResult: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiVerifiedPortfolioHoldingsResult: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiVerifiedPortfolioHoldingsResult {
+        return
+            try FfiVerifiedPortfolioHoldingsResult(
+                programId: FfiConverterString.read(from: &buf), 
+                poolId: FfiConverterUInt32.read(from: &buf), 
+                verifierDomain: FfiConverterString.read(from: &buf), 
+                challenge: FfiConverterData.read(from: &buf), 
+                verifiedAtSlot: FfiConverterOptionUInt64.read(from: &buf), 
+                claims: FfiConverterSequenceTypeFfiOnChainBalanceProofResult.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiVerifiedPortfolioHoldingsResult, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.programId, into: &buf)
+        FfiConverterUInt32.write(value.poolId, into: &buf)
+        FfiConverterString.write(value.verifierDomain, into: &buf)
+        FfiConverterData.write(value.challenge, into: &buf)
+        FfiConverterOptionUInt64.write(value.verifiedAtSlot, into: &buf)
+        FfiConverterSequenceTypeFfiOnChainBalanceProofResult.write(value.claims, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiVerifiedPortfolioHoldingsResult_lift(_ buf: RustBuffer) throws -> FfiVerifiedPortfolioHoldingsResult {
+    return try FfiConverterTypeFfiVerifiedPortfolioHoldingsResult.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiVerifiedPortfolioHoldingsResult_lower(_ value: FfiVerifiedPortfolioHoldingsResult) -> RustBuffer {
+    return FfiConverterTypeFfiVerifiedPortfolioHoldingsResult.lower(value)
+}
+
+
 public struct FfiVerifiedRootProvenance: Equatable, Hashable {
     public var superRoot: Data
     public var rootSlot: UInt64
@@ -4092,6 +5190,30 @@ public func FfiConverterTypeFfiUpdatePoolAction_lower(_ value: FfiUpdatePoolActi
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionUInt32: FfiConverterRustBuffer {
+    typealias SwiftType = UInt32?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterUInt32.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterUInt32.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionUInt64: FfiConverterRustBuffer {
     typealias SwiftType = UInt64?
 
@@ -4409,6 +5531,131 @@ fileprivate struct FfiConverterSequenceTypeFfiAccountMeta: FfiConverterRustBuffe
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeFfiCompactLaneCursor: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiCompactLaneCursor]
+
+    public static func write(_ value: [FfiCompactLaneCursor], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiCompactLaneCursor.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiCompactLaneCursor] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiCompactLaneCursor]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiCompactLaneCursor.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiIndexedAccountPage: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiIndexedAccountPage]
+
+    public static func write(_ value: [FfiIndexedAccountPage], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiIndexedAccountPage.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiIndexedAccountPage] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiIndexedAccountPage]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiIndexedAccountPage.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiJoinSplitOutputSpec: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiJoinSplitOutputSpec]
+
+    public static func write(_ value: [FfiJoinSplitOutputSpec], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiJoinSplitOutputSpec.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiJoinSplitOutputSpec] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiJoinSplitOutputSpec]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiJoinSplitOutputSpec.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiLanePageCoord: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiLanePageCoord]
+
+    public static func write(_ value: [FfiLanePageCoord], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiLanePageCoord.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiLanePageCoord] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiLanePageCoord]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiLanePageCoord.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiLaneSealedCount: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiLaneSealedCount]
+
+    public static func write(_ value: [FfiLaneSealedCount], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiLaneSealedCount.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiLaneSealedCount] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiLaneSealedCount]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiLaneSealedCount.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeFfiMergePair: FfiConverterRustBuffer {
     typealias SwiftType = [FfiMergePair]
 
@@ -4426,6 +5673,56 @@ fileprivate struct FfiConverterSequenceTypeFfiMergePair: FfiConverterRustBuffer 
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeFfiMergePair.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiMerklePath4Ary: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiMerklePath4Ary]
+
+    public static func write(_ value: [FfiMerklePath4Ary], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiMerklePath4Ary.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiMerklePath4Ary] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiMerklePath4Ary]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiMerklePath4Ary.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiMintBalance: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiMintBalance]
+
+    public static func write(_ value: [FfiMintBalance], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiMintBalance.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiMintBalance] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiMintBalance]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiMintBalance.read(from: &buf))
         }
         return seq
     }
@@ -4459,6 +5756,31 @@ fileprivate struct FfiConverterSequenceTypeFfiNoteCoord: FfiConverterRustBuffer 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeFfiOnChainBalanceProofResult: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiOnChainBalanceProofResult]
+
+    public static func write(_ value: [FfiOnChainBalanceProofResult], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiOnChainBalanceProofResult.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiOnChainBalanceProofResult] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiOnChainBalanceProofResult]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiOnChainBalanceProofResult.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeFfiOpenPageSpec: FfiConverterRustBuffer {
     typealias SwiftType = [FfiOpenPageSpec]
 
@@ -4476,6 +5798,56 @@ fileprivate struct FfiConverterSequenceTypeFfiOpenPageSpec: FfiConverterRustBuff
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeFfiOpenPageSpec.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiOwnedNoteSummary: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiOwnedNoteSummary]
+
+    public static func write(_ value: [FfiOwnedNoteSummary], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiOwnedNoteSummary.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiOwnedNoteSummary] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiOwnedNoteSummary]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiOwnedNoteSummary.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiPortfolioHoldingsClaim: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiPortfolioHoldingsClaim]
+
+    public static func write(_ value: [FfiPortfolioHoldingsClaim], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiPortfolioHoldingsClaim.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiPortfolioHoldingsClaim] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiPortfolioHoldingsClaim]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiPortfolioHoldingsClaim.read(from: &buf))
         }
         return seq
     }
@@ -4551,6 +5923,31 @@ fileprivate struct FfiConverterSequenceOptionData: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterOptionData.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceSequenceData: FfiConverterRustBuffer {
+    typealias SwiftType = [[Data]]
+
+    public static func write(_ value: [[Data]], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterSequenceData.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [[Data]] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [[Data]]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterSequenceData.read(from: &buf))
         }
         return seq
     }
@@ -4701,12 +6098,92 @@ public func checkMemoViewTag(fvk: FfiFullViewingKey, viewTag: Data, epk: Data)th
     )
 })
 }
+public func compactStoreBuildWitnessesFromRootHistoryFfi(storeJson: String, noteCoords: [FfiNoteCoord], rootHistoryAccountData: Data)throws  -> FfiBuiltWitnessBatch  {
+    return try  FfiConverterTypeFfiBuiltWitnessBatch_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_compact_store_build_witnesses_from_root_history_ffi(
+        FfiConverterString.lower(storeJson),
+        FfiConverterSequenceTypeFfiNoteCoord.lower(noteCoords),
+        FfiConverterData.lower(rootHistoryAccountData),uniffiCallStatus
+    )
+})
+}
+public func compactStoreExportSelectiveDisclosureProofFfi(storeJson: String, laneId: UInt8, leafIndex: UInt64)throws  -> FfiSelectiveDisclosureProof  {
+    return try  FfiConverterTypeFfiSelectiveDisclosureProof_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_compact_store_export_selective_disclosure_proof_ffi(
+        FfiConverterString.lower(storeJson),
+        FfiConverterUInt8.lower(laneId),
+        FfiConverterUInt64.lower(leafIndex),uniffiCallStatus
+    )
+})
+}
+public func compactStoreIngestLanePagesFfi(storeJson: String, fvk: FfiFullViewingKey, laneId: UInt8, subtreePages: [FfiIndexedAccountPage], memoPages: [FfiIndexedAccountPage], nfPages: [FfiIndexedAccountPage])throws  -> FfiIngestLanePagesResult  {
+    return try  FfiConverterTypeFfiIngestLanePagesResult_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_compact_store_ingest_lane_pages_ffi(
+        FfiConverterString.lower(storeJson),
+        FfiConverterTypeFfiFullViewingKey_lower(fvk),
+        FfiConverterUInt8.lower(laneId),
+        FfiConverterSequenceTypeFfiIndexedAccountPage.lower(subtreePages),
+        FfiConverterSequenceTypeFfiIndexedAccountPage.lower(memoPages),
+        FfiConverterSequenceTypeFfiIndexedAccountPage.lower(nfPages),uniffiCallStatus
+    )
+})
+}
+public func compactStoreIngestNullifierPagesFfi(storeJson: String, laneId: UInt8, nfPages: [FfiIndexedAccountPage], maxNfIndex: UInt64? = nil)throws  -> FfiIngestNullifierPagesResult  {
+    return try  FfiConverterTypeFfiIngestNullifierPagesResult_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_compact_store_ingest_nullifier_pages_ffi(
+        FfiConverterString.lower(storeJson),
+        FfiConverterUInt8.lower(laneId),
+        FfiConverterSequenceTypeFfiIndexedAccountPage.lower(nfPages),
+        FfiConverterOptionUInt64.lower(maxNfIndex),uniffiCallStatus
+    )
+})
+}
+public func compactStoreIngestSubrootPagesFfi(storeJson: String, laneId: UInt8, subrootPages: [FfiIndexedAccountPage], finalizedCount: UInt64? = nil)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_compact_store_ingest_subroot_pages_ffi(
+        FfiConverterString.lower(storeJson),
+        FfiConverterUInt8.lower(laneId),
+        FfiConverterSequenceTypeFfiIndexedAccountPage.lower(subrootPages),
+        FfiConverterOptionUInt64.lower(finalizedCount),uniffiCallStatus
+    )
+})
+}
 public func compactStoreNewJson(poolId: UInt32, birthdaySlot: UInt64)throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_compact_store_new_json(
         FfiConverterUInt32.lower(poolId),
         FfiConverterUInt64.lower(birthdaySlot),uniffiCallStatus
+    )
+})
+}
+public func compactStoreProveJoinsplitFfi(params: FfiProveJoinSplitFromStoreParams)throws  -> FfiStoreJoinSplitProofResult  {
+    return try  FfiConverterTypeFfiStoreJoinSplitProofResult_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_compact_store_prove_joinsplit_ffi(
+        FfiConverterTypeFfiProveJoinSplitFromStoreParams_lower(params),uniffiCallStatus
+    )
+})
+}
+public func compactStorePruneSealedBeforeRootHistoryFfi(storeJson: String, rootHistoryAccountData: Data)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_compact_store_prune_sealed_before_root_history_ffi(
+        FfiConverterString.lower(storeJson),
+        FfiConverterData.lower(rootHistoryAccountData),uniffiCallStatus
+    )
+})
+}
+public func compactStoreSummaryFfi(storeJson: String)throws  -> FfiCompactStoreSummary  {
+    return try  FfiConverterTypeFfiCompactStoreSummary_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_compact_store_summary_ffi(
+        FfiConverterString.lower(storeJson),uniffiCallStatus
     )
 })
 }
@@ -5220,14 +6697,15 @@ public func planAutoOpenPages(programId: String, poolId: UInt32, laneId: UInt8, 
     )
 })
 }
-public func planConsolidationPairsFfi(storeJson: String, mintB58: String, maxPairs: UInt32, stableLaneCounts: [UInt64]?)throws  -> [FfiMergePair]  {
+public func planConsolidationPairsFfi(storeJson: String, mintB58: String, maxPairs: UInt32, stableLaneCounts: [UInt64]?, excludeNullifiers: [Data]? = nil)throws  -> [FfiMergePair]  {
     return try  FfiConverterSequenceTypeFfiMergePair.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_plan_consolidation_pairs_ffi(
         FfiConverterString.lower(storeJson),
         FfiConverterString.lower(mintB58),
         FfiConverterUInt32.lower(maxPairs),
-        FfiConverterOptionSequenceUInt64.lower(stableLaneCounts),uniffiCallStatus
+        FfiConverterOptionSequenceUInt64.lower(stableLaneCounts),
+        FfiConverterOptionSequenceData.lower(excludeNullifiers),uniffiCallStatus
     )
 })
 }
@@ -5246,7 +6724,7 @@ public func planMultiNoteSpendFfi(storeJson: String, mintB58: String, requiredAm
     )
 })
 }
-public func planThresholdBalanceProofFfi(storeJson: String, mintB58: String, minThreshold: UInt64, maxSubProofs: UInt32, stableLaneCounts: [UInt64]?)throws  -> FfiThresholdProofPlan?  {
+public func planThresholdBalanceProofFfi(storeJson: String, mintB58: String, minThreshold: UInt64, maxSubProofs: UInt32, stableLaneCounts: [UInt64]?, excludeNullifiers: [Data]? = nil)throws  -> FfiThresholdProofPlan?  {
     return try  FfiConverterOptionTypeFfiThresholdProofPlan.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_plan_threshold_balance_proof_ffi(
@@ -5254,7 +6732,16 @@ public func planThresholdBalanceProofFfi(storeJson: String, mintB58: String, min
         FfiConverterString.lower(mintB58),
         FfiConverterUInt64.lower(minThreshold),
         FfiConverterUInt32.lower(maxSubProofs),
-        FfiConverterOptionSequenceUInt64.lower(stableLaneCounts),uniffiCallStatus
+        FfiConverterOptionSequenceUInt64.lower(stableLaneCounts),
+        FfiConverterOptionSequenceData.lower(excludeNullifiers),uniffiCallStatus
+    )
+})
+}
+public func portfolioBalanceProofRpcAccountsFfi(proofJsons: [String])throws  -> FfiBalanceProofRpcAccounts  {
+    return try  FfiConverterTypeFfiBalanceProofRpcAccounts_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_portfolio_balance_proof_rpc_accounts_ffi(
+        FfiConverterSequenceString.lower(proofJsons),uniffiCallStatus
     )
 })
 }
@@ -5379,7 +6866,20 @@ public func recommendedCuLimitTripSoundnessCanary() -> UInt32  {
     )
 })
 }
-public func selectInputNotesFfi(storeJson: String, mintB58: String, requiredAmount: UInt64, strategy: FfiNoteSelectionStrategy, stableLaneCounts: [UInt64]?)throws  -> [FfiNoteCoord]?  {
+public func selectHrwSealedDecoysFfi(decoyKey: Data, scope: Data, epochBucket: UInt64, sealedByLane: [FfiLaneSealedCount], alreadySelected: [FfiLanePageCoord], targetSealed: UInt32)throws  -> [FfiLanePageCoord]  {
+    return try  FfiConverterSequenceTypeFfiLanePageCoord.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_select_hrw_sealed_decoys_ffi(
+        FfiConverterData.lower(decoyKey),
+        FfiConverterData.lower(scope),
+        FfiConverterUInt64.lower(epochBucket),
+        FfiConverterSequenceTypeFfiLaneSealedCount.lower(sealedByLane),
+        FfiConverterSequenceTypeFfiLanePageCoord.lower(alreadySelected),
+        FfiConverterUInt32.lower(targetSealed),uniffiCallStatus
+    )
+})
+}
+public func selectInputNotesFfi(storeJson: String, mintB58: String, requiredAmount: UInt64, strategy: FfiNoteSelectionStrategy, stableLaneCounts: [UInt64]?, excludeNullifiers: [Data]? = nil)throws  -> [FfiNoteCoord]?  {
     return try  FfiConverterOptionSequenceTypeFfiNoteCoord.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_select_input_notes_ffi(
@@ -5387,7 +6887,8 @@ public func selectInputNotesFfi(storeJson: String, mintB58: String, requiredAmou
         FfiConverterString.lower(mintB58),
         FfiConverterUInt64.lower(requiredAmount),
         FfiConverterTypeFfiNoteSelectionStrategy_lower(strategy),
-        FfiConverterOptionSequenceUInt64.lower(stableLaneCounts),uniffiCallStatus
+        FfiConverterOptionSequenceUInt64.lower(stableLaneCounts),
+        FfiConverterOptionSequenceData.lower(excludeNullifiers),uniffiCallStatus
     )
 })
 }
@@ -5407,6 +6908,20 @@ public func verifyGroth16Proof192Ffi(proof192: Data, publicInputHash: Data)throw
     uniffi_audren_ffi_fn_func_verify_groth16_proof_192_ffi(
         FfiConverterData.lower(proof192),
         FfiConverterData.lower(publicInputHash),uniffiCallStatus
+    )
+})
+}
+public func verifyPortfolioHoldingsOnChainFfi(proofJsons: [String], expected: FfiPortfolioHoldingsExpectation, rootHistoryAccountData: Data?, checkpointAccounts: [Data?], nullifierAccountExists: [Bool], verifiedAtSlot: UInt64?, maxRootAgeSlots: UInt64?)throws  -> FfiVerifiedPortfolioHoldingsResult  {
+    return try  FfiConverterTypeFfiVerifiedPortfolioHoldingsResult_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_verify_portfolio_holdings_on_chain_ffi(
+        FfiConverterSequenceString.lower(proofJsons),
+        FfiConverterTypeFfiPortfolioHoldingsExpectation_lower(expected),
+        FfiConverterOptionData.lower(rootHistoryAccountData),
+        FfiConverterSequenceOptionData.lower(checkpointAccounts),
+        FfiConverterSequenceBool.lower(nullifierAccountExists),
+        FfiConverterOptionUInt64.lower(verifiedAtSlot),
+        FfiConverterOptionUInt64.lower(maxRootAgeSlots),uniffiCallStatus
     )
 })
 }
@@ -5512,7 +7027,31 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_check_memo_view_tag() != 34755) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_audren_ffi_checksum_func_compact_store_build_witnesses_from_root_history_ffi() != 61092) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_compact_store_export_selective_disclosure_proof_ffi() != 23138) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_compact_store_ingest_lane_pages_ffi() != 29687) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_compact_store_ingest_nullifier_pages_ffi() != 23428) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_compact_store_ingest_subroot_pages_ffi() != 10249) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_audren_ffi_checksum_func_compact_store_new_json() != 22887) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_compact_store_prove_joinsplit_ffi() != 27599) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_compact_store_prune_sealed_before_root_history_ffi() != 49228) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_compact_store_summary_ffi() != 50911) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_compute_balance_proof_ctx_hash() != 43986) {
@@ -5677,13 +7216,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_plan_auto_open_pages() != 55313) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_plan_consolidation_pairs_ffi() != 23021) {
+    if (uniffi_audren_ffi_checksum_func_plan_consolidation_pairs_ffi() != 39358) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_plan_multi_note_spend_ffi() != 38740) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_plan_threshold_balance_proof_ffi() != 26107) {
+    if (uniffi_audren_ffi_checksum_func_plan_threshold_balance_proof_ffi() != 17462) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_portfolio_balance_proof_rpc_accounts_ffi() != 24411) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_poseidon_hash() != 29247) {
@@ -5725,13 +7267,19 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_recommended_cu_limit_trip_soundness_canary() != 59538) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_select_input_notes_ffi() != 15783) {
+    if (uniffi_audren_ffi_checksum_func_select_hrw_sealed_decoys_ffi() != 25621) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_select_input_notes_ffi() != 9618) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_select_root_snapshot_for_notes() != 64955) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_verify_groth16_proof_192_ffi() != 17739) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_verify_portfolio_holdings_on_chain_ffi() != 17137) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_verify_selective_disclosure_proof() != 65119) {
@@ -5837,6 +7385,34 @@ extension FfiExecCtxHashParams: CustomStringConvertible, CustomDebugStringConver
 extension FfiExecViaEscrowParams: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String {
         "FfiExecViaEscrowParams(programId=\(programId), payer=\(payer), poolId=\(poolId), outLaneId=\(outLaneId), escrowShard=\(escrowShard), amountIn=\(amountIn), minAmountOut=\(minAmountOut), outBlinding=<REDACTED>, dynMask72=<REDACTED>, routerProg=\(routerProg))"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiIngestLanePagesResult: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiIngestLanePagesResult(storeJson=<REDACTED>, discoveredCount=\(discoveredCount))"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiIngestNullifierPagesResult: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiIngestNullifierPagesResult(storeJson=<REDACTED>, newlySpentCount=\(newlySpentCount))"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiJoinSplitOutputSpec: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiJoinSplitOutputSpec(stealthOwner=<\(stealthOwner.count)B>, mint=\(mint), amount=\(amount), blinding=<REDACTED>)"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiProveJoinSplitFromStoreParams: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiProveJoinSplitFromStoreParams(spendSk=<REDACTED>, storeJson=<REDACTED>, inputNotesCount=\(inputNotes.count), outputsCount=\(outputs.count), publicAssetMint=\(String(describing: publicAssetMint)), publicAmountOut=\(publicAmountOut), relayerFeeAmount=\(relayerFeeAmount), omitNf1=\(omitNf1), seed32=<REDACTED>)"
     }
     public var debugDescription: String { description }
 }

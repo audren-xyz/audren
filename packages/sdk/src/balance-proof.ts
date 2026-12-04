@@ -626,13 +626,52 @@ export interface ThresholdProofPlan {
 export interface PlanThresholdBalanceOptions {
   maxSubProofs?: number;
   stableLaneCounts?: readonly bigint[];
+  /** Optional list of 32-byte nullifiers (Uint8Array or 64-char hex) to exclude from selection (e.g. in-flight or already-claimed notes). */
+  excludeNullifiers?: ReadonlyArray<string | Uint8Array> | null;
+}
+
+function normalizeBalanceProofExcludeNullifiers(
+  exclude?: ReadonlyArray<string | Uint8Array> | null,
+): Set<string> | null {
+  if (!exclude || exclude.length === 0) return null;
+  const set = new Set<string>();
+  for (let i = 0; i < exclude.length; i++) {
+    const raw = exclude[i];
+    if (raw instanceof Uint8Array) {
+      if (raw.byteLength !== 32) {
+        throw new AudrenBalanceProofError(
+          'INVALID_FORMAT',
+          `excludeNullifiers[${i}] must be a 32-byte Uint8Array, got ${raw.byteLength} bytes`,
+        );
+      }
+      set.add(toHex(raw));
+    } else if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      const body =
+        trimmed.startsWith('0x') || trimmed.startsWith('0X') ? trimmed.slice(2) : trimmed;
+      if (!/^[0-9a-fA-F]{64}$/.test(body)) {
+        throw new AudrenBalanceProofError(
+          'INVALID_FORMAT',
+          `excludeNullifiers[${i}] must be a 64-character hex nullifier`,
+        );
+      }
+      set.add(body.toLowerCase());
+    } else {
+      throw new AudrenBalanceProofError(
+        'INVALID_FORMAT',
+        `excludeNullifiers[${i}] must be a 32-byte Uint8Array or 64-char hex string`,
+      );
+    }
+  }
+  return set;
 }
 
 /**
  * Deterministically plan `1..=maxSubProofs` disjoint chunks of unspent same-mint `OwnedNote`s
  * covering `minThreshold` without requiring on-chain consolidation.
  *
- * Prefers epoch-settled notes (longest `GlobalRootHistory` validity window), then picks:
+ * Prefers epoch-settled notes (longest `GlobalRootHistory` validity window), skips any note
+ * whose nullifier appears in `options.excludeNullifiers`, then picks:
  * 1. Smallest single note `>= minThreshold`,
  * 2. Minimal-excess pair summing `>= minThreshold`, or
  * 3. Minimal disjoint bundle of pairs (largest notes first, up to `2 * maxSubProofs` notes).
@@ -644,6 +683,7 @@ export function planThresholdBalanceProof(
 ): ThresholdProofPlan | null {
   const minThreshold = parseU64(minThresholdInput, 'minThreshold');
   const maxSubProofs = options.maxSubProofs ?? MAX_BALANCE_PROOF_SUB_PROOFS;
+  const excludedNullifiers = normalizeBalanceProofExcludeNullifiers(options.excludeNullifiers);
   if (
     minThreshold === 0n ||
     !Number.isInteger(maxSubProofs) ||
@@ -659,6 +699,7 @@ export function planThresholdBalanceProof(
   let expectedPoolId: number | null = null;
   for (const n of sameMintNotes) {
     if (n.spent || n.amount <= 0n) continue;
+    if (excludedNullifiers !== null && excludedNullifiers.has(toHex(n.nullifier))) continue;
     if (!expectedMint) expectedMint = n.mint;
     else if (!bytesEqual(n.mint, expectedMint)) return null;
     if (expectedPoolId === null) expectedPoolId = n.poolId;
@@ -1200,6 +1241,8 @@ export interface PrepareHoldingsProofParams {
   /** Defaults to `false` (padded 2-nullifier mode hiding 1-note vs 2-note arity). */
   omitNf1?: boolean;
   maxSubProofs?: number;
+  /** Optional list of 32-byte nullifiers (Uint8Array or 64-char hex) to exclude from planning. */
+  excludeNullifiers?: ReadonlyArray<string | Uint8Array> | null;
   /** Optional deterministic RNG hook for testing. */
   randomBytes?: (len: number) => Uint8Array;
 }
@@ -1252,8 +1295,14 @@ export async function prepareHoldingsProof(
       'prepareHoldingsProof requires `store` or `notes`',
     );
   }
+  const excludedNullifiers = normalizeBalanceProofExcludeNullifiers(params.excludeNullifiers);
   const sameMintNotes = sourceNotes.filter(
-    (n) => !n.spent && n.amount > 0n && n.poolId === poolId && bytesEqual(n.mint, mintBytes),
+    (n) =>
+      !n.spent &&
+      n.amount > 0n &&
+      n.poolId === poolId &&
+      bytesEqual(n.mint, mintBytes) &&
+      (excludedNullifiers === null || !excludedNullifiers.has(toHex(n.nullifier))),
   );
   if (sameMintNotes.length === 0) {
     throw new AudrenBalanceProofError(
@@ -2186,7 +2235,13 @@ function verifySummaryAgainstRootHistoryAndNullifiers(
     }
 
     if (maxAge !== null) {
-      const refSlot = verifiedAtSlot ?? rh?.latestSlot ?? provenance.rootSlot;
+      const refSlot = verifiedAtSlot ?? rh?.latestSlot ?? null;
+      if (refSlot === null) {
+        throw new AudrenBalanceProofError(
+          'INVALID_FORMAT',
+          'verifiedAtSlot or GlobalRootHistory is required when maxRootAgeSlots is set',
+        );
+      }
       const age = refSlot > provenance.rootSlot ? refSlot - provenance.rootSlot : 0n;
       if (age > maxAge) {
         throw new AudrenBalanceProofError(
