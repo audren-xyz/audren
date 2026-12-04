@@ -273,14 +273,14 @@ export function ArchitectureExperience() {
               </span>
             </div>
             <div className={styles.heroMetaCell}>
-              <span>Compiled ELF ({AUDREN.releaseTag})</span>
+              <span>Verified ELF ({AUDREN.deployedReleaseTag})</span>
               <span className={`${styles.heroMetaValue} mono`}>
                 <a
                   href={`${AUDREN.githubCore}/commit/${AUDREN.verifiedCommit}`}
                   target="_blank"
                   rel="noreferrer"
                 >
-                  {AUDREN.sourceElfBytes.toLocaleString()} B · {AUDREN.verifiedCommit.slice(0, 7)} <ArrowUpRight size={11} />
+                  {AUDREN.elfBytes.toLocaleString()} B · {AUDREN.verifiedCommit.slice(0, 7)} <ArrowUpRight size={11} />
                 </a>
               </span>
             </div>
@@ -454,12 +454,12 @@ export function ArchitectureExperience() {
           </div>
         </section>
 
-        {/* 10 INSTRUCTIONS & FROZEN CIRCUIT SPEC */}
+        {/* 11 INSTRUCTIONS & FROZEN CIRCUIT SPEC */}
         <section className={styles.section}>
           <div className="container">
           <div className={styles.sectionIntro}>
             <div>
-              <h2>Ten instructions and the frozen JoinSplit4AryCircuit</h2>
+              <h2>Eleven instructions and the frozen JoinSplit4AryCircuit</h2>
             </div>
             <p>
               Every instruction settles in one transaction with no multi-tx upload buffers: Gateways
