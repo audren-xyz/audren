@@ -164,18 +164,18 @@ export const AUDREN = {
   version: '1.7.0',
   sdkVersion: '1.7.0',
   // Live npm package version currently published on npmjs.com (can trail `sdkVersion` on main before publish).
-  publishedSdkVersion: '1.6.5',
+  publishedSdkVersion: '1.7.0',
   protocolVersion: 1,
   releaseTag: 'v1.7.0',
   // The release actually running on Mainnet (the build verifiedCommit / executableHash / elfSha256 describe).
   // It can trail `version` while a newer source release awaits its deploy ceremony.
-  deployedReleaseTag: 'v1.6.0',
-  deployedReleaseUrl: 'https://github.com/audren-xyz/audren/releases/tag/v1.6.0',
+  deployedReleaseTag: 'v1.7.0',
+  deployedReleaseUrl: 'https://github.com/audren-xyz/audren/releases/tag/v1.7.0',
   // Holds both the program upgrade authority and the Pool #0 authority (a single key, not a multisig).
   operatorAuthority: '3WzAUVNX5tm9gJWS2Y2Vg3wMnAtTm23fFX2jHaYy67bV',
   // Dedicated pause-only PoolGuardian signer (distinct from operatorAuthority; escalation 0 -> 1 -> 2 only).
   guardianPubkey: 'LGTbuMZfJGmLxQ1bTKRhNQ2QzwqcKZgAqKEyhGAgtA2',
-  verifiedCommit: 'ae01c9b67cff9e58e99866b6652665e070bd4318',
+  verifiedCommit: 'b932f8c520f78a1beb4468f5e8c1f071e307330a',
   circuitConstraints: 17_861,
   proofBytes: 192,
   programId: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3',
@@ -187,10 +187,10 @@ export const AUDREN = {
   idlPda: '5QoLwK1C3NpUXjsHEV14RsQE65MaaiT9WxGvoTyxBPsn',
   securityPda: 'GU7K3e7p8zUHoKQuQ1fidi9atxQc3UN1e3Q1Xomzs2Lj',
   otterVerifyPda: 'FUQpuou8R4iDA5iMVTZiCB6X8uMdWdhSXxgo85Viv4Qt',
-  elfBytes: 194_496,
+  elfBytes: 203_792,
   sourceElfBytes: 203_792,
-  elfSha256: '82a6b1250c7087b1abe64dfd44c9426e00908e642ed5473d5b3ae0502d1aed96',
-  executableHash: '6dd997851e9b9b7331405c8f82816458eb00f1d9f3358038c1d56b32527f8d99',
+  elfSha256: 'b4d2fe776326e09d9a11211c352582ee4dd5ce9a70e9305aa21eaf8f4eff6c34',
+  executableHash: 'd1953ccc875084900609c1a0553ee497f2121211492a08853521f01bc53a0e0e',
   pkCompressedSha256: '2b22603e466c79b6710e01898dc8b458b09a3ee905b25db996f0c59e76187ee4',
   securityEmail: 'security@audren.xyz',
   githubOrg: 'https://github.com/audren-xyz',
@@ -198,7 +198,7 @@ export const AUDREN = {
   githubGateway: 'https://github.com/audren-xyz/gateway',
   cloudflareDeployGatewayUrl:
     'https://deploy.workers.cloudflare.com/?url=https://github.com/audren-xyz/gateway/tree/main/cloudflare',
-  githubRelease: 'https://github.com/audren-xyz/audren/releases/tag/v1.6.0',
+  githubRelease: 'https://github.com/audren-xyz/audren/releases/tag/v1.7.0',
   githubExamples: 'https://github.com/audren-xyz/examples',
   cryptoResponseUrl: 'https://github.com/audren-xyz/audren/blob/main/docs/CRYPTOGRAPHIC_RESPONSE.md',
   osecVerifyStatusUrl: 'https://verify.osec.io/status/AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3',
@@ -206,8 +206,8 @@ export const AUDREN = {
   devnetGatewayUrl: 'https://devnet-gateway.audren.xyz',
   mainnetRelayer: 'H2JcTKgrP5Hqj7v2hTuz5u6Tt1VB8yrznotT62hhp3vY',
   mainnet: {
-    slot: '477,052,804',
-    deployTx: '5nCtmLdkHihr2WM3ERmb77mFuRXRo7Cdo9F9Lukj8QsBrved4GdRVj6miaMgMnqutGwc9aJcPNdGEtkXpAZc3oBD',
+    slot: '477,380,166',
+    deployTx: '2WwnpLq3asxHQJwkuqcqNBmnd3bNh3tm8hrM8mXfWY7xVVBzuvqaRCsa1cbmhx1mNQ2i9jxBz99jPVGR6SCiHiCS',
     initPoolTx: '5PXHvSPRzMhXYHzidnoafHe6VVR5GN3ATXBT5Vxw7fovfnzvYnqEPiW1qgRRYXZkwr9L2QT7t1o1qDGKUhv4BJKt',
     initRootHistoryTx: '3JLHJn1Bb6CraQeSRKx7x92d2vZAC7qf23Mb39o7k4WLUXDNxu9LB9sgjy6G6UGGxQy1o3n5yYt7yh4XMadXemGE',
     initGuardsSlot: '477,127,016',
@@ -291,8 +291,8 @@ export const AUDREN = {
     },
   },
   devnet: {
-    slot: '529,076,776',
-    deployTx: '2vwyActWqAoZYHn7mEoy9FabyRMEbD8Qx9SXVWPXDx71xSbA9RLmY3XVTLTArg5ejnFxhCS9QiHskgRMepzTZS19',
+    slot: '529,388,448',
+    deployTx: '4vxiMWWAcfDe1bmNchUK33NPLrkwLnVJqAvyhrSSqhQVALdke4sh6D9UeCGSr9ExtervXGcAgiuxCq542CKsfedb',
     initRootHistoryTx: '4omckSRcLCfjoW3WXr9sfDwvdcxsVAPtzpXgPQJDfqdnn1bnCMTNeJfwNJmeUfzfeCVn6CwSngidwczPa686Dwzz',
     initGuardsSlot: '529,163,450',
     initGuardsTx: '5mMH5aZWSwLyNbTK7VF3kigpzUWeBh1WQeMo2Ygxzyk6ns2NqVQrkSYZTDCunMGHHeAHS8z11FBCU6pQgN8Qasdd',
@@ -549,7 +549,7 @@ export const MEASURED_CU_ROWS = [
     cu: 53_971,
     maxCu: 55_590,
     budgetCu: 75_000,
-    note: 'Unified native SOL (SyncNative WSOL) and SPL / Token-2022 net delta solvency + inline GlobalRootHistory update (~160–222 deposits/slot) · v1.7.0 source (pending Mainnet upgrade) adds 0x10 SEPARATE_RENT_PAYER (0-lamport PDA CPI deposits via audren-cpi) & 0x20 DYNAMIC_MEMO (on-chain AUD1DYN1 stamping for fee-on-transfer / runtime amounts) · Token-2022 Fee+Hook 67,117 CU (140k budget) · 0 ZK proof',
+    note: 'Unified native SOL (SyncNative WSOL) and SPL / Token-2022 net delta solvency + inline GlobalRootHistory update (~160–222 deposits/slot) · includes 0x10 SEPARATE_RENT_PAYER (0-lamport PDA CPI deposits via audren-cpi) & 0x20 DYNAMIC_MEMO (on-chain AUD1DYN1 stamping for fee-on-transfer / runtime amounts) · Token-2022 Fee+Hook 67,117 CU (140k budget) · 0 ZK proof',
   },
   {
     ix: 'Transact Full Exit · RO roots (Tag 5)',
@@ -587,7 +587,7 @@ export const MEASURED_CU_ROWS = [
     note: 'Permissionless cryptographic BN254 circuit breaker · anyone presenting a valid Groth16 proof for the unprovable audren/v1/soundness_canary public input immediately sets PoolState.paused = PAUSE_HARD_FREEZE (2) even if authority was renounced',
   },
   {
-    ix: 'ArchiveRoot (Tag 10 · v1.7.0 source, pending Mainnet upgrade)',
+    ix: 'ArchiveRoot (Tag 10)',
     cu: 7_639,
     maxCu: 8_191,
     budgetCu: 35_000,

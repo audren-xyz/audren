@@ -9,14 +9,14 @@ This document defines Audren's binary wire stability guarantees for on-chain Sol
 - **Program ID:** `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`
 - **Account Magic Versioning (`AUD1*`):** Every stateful PDA account starts with an immutable 8-byte ASCII magic header encoding schema `01` (`AUD1PL01`, `AUD1RT01`, `AUD1LN01`, `AUD1RV01`, `AUD1SB01`, `AUD1SR01`, `AUD1MM01`, `AUD1NF01`, `AUD1GD01`, `AUD1VG01`, `AUD1CP01`). The 6 control/checkpoint PDAs (`AUD1PL01`, `AUD1RT01`, `AUD1LN01`, `AUD1GD01`, `AUD1VG01`, `AUD1CP01`) store `version: u8 = 1` at byte offset `8`, while `LaneRentVault` (`AUD1RV01`, `16 B`) stores `pool_id: u32` at offset `8` and the 4 page PDAs (`AUD1SB01`, `AUD1SR01`, `AUD1MM01`, `AUD1NF01`) store `lane_id: u8` at offset `8` (`NullifierPDA` sentinels are `0 B` with no magic prefix; `AUD1DYN1`/`AUD1RFD1` are dynamic memo plaintext magics). Existing account byte offsets are never reassigned in place; new state is introduced strictly through new PDA seeds or explicitly versioned account magics.
 - **Account Size Ceiling:** All program accounts remain `<= 10,240 B` (`MAX_PERMITTED_DATA_INCREASE`) with zero `realloc`.
-- **Canonical PDA Seed Table (15 Seeds — 14 live on Mainnet `v1.6.0` + `audren_root_cp` in `v1.7.0` source):**
-  - `audren_pool`, `audren_roots`, `audren_vault_auth`, `audren_escrow`, `audren_unwrap`, `audren_lane`, `audren_lane_rent`, `audren_subtree`, `audren_subroot`, `audren_memo`, `audren_nf_page`, `audren_nf`, `audren_guardian`, `audren_guard`, `audren_root_cp` (`RootCheckpoint`, `v1.7.0` source, pending Mainnet upgrade).
+- **Canonical PDA Seed Table (15 Seeds — all live on Mainnet & Devnet `v1.7.0`):**
+  - `audren_pool`, `audren_roots`, `audren_vault_auth`, `audren_escrow`, `audren_unwrap`, `audren_lane`, `audren_lane_rent`, `audren_subtree`, `audren_subroot`, `audren_memo`, `audren_nf_page`, `audren_nf`, `audren_guardian`, `audren_guard`, `audren_root_cp` (`RootCheckpoint`, `AUD1CP01`).
 
 ---
 
 ## 2. Instruction Tag Allocation (`0x00..=0x0A`)
 
-Existing tags never change meaning or break previously signed wire layouts (`v1.7.0` additions marked below live on `main` pending the Mainnet `v1.7.0` upgrade; Mainnet Pool #0 currently runs `v1.6.0`):
+Existing tags never change meaning or break previously signed wire layouts (all 11 tags `0x00..=0x0A` are live on Mainnet & Devnet `v1.7.0`):
 
 | Tag | Instruction | Wire Size (incl. 1 B tag) | Notes |
 | :-: | :--- | :--- | :--- |

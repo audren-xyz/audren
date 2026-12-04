@@ -13,8 +13,8 @@ importers:
   .:
     dependencies:
       '@audren-xyz/sdk':
-        specifier: ^1.6.5
-        version: 1.6.5
+        specifier: ^1.7.0
+        version: 1.7.0
       '@noble/curves':
         specifier: ^2.4.0
         version: 2.4.0
@@ -80,8 +80,8 @@ packages:
     resolution: {integrity: sha512-U4+70Pc5ZS9osnCBCE5Jha/ciHM+Yp+CNMNC/7HvYbNRk1Ldd+f7qO65W5qfhu/TCv+/ozljlXXe9Nj8419DMA==}
     engines: {node: '>=10'}
 
-  '@audren-xyz/sdk@1.6.5':
-    resolution: {integrity: sha512-Cf8Kim6o4n1Sq+oUSxXGg8xrepzdqDUDFI3RfuQtvSIKaOYp1Hq13bn+0cBX/6szdKc1MI1b+8uUaJxCpvhzTQ==}
+  '@audren-xyz/sdk@1.7.0':
+    resolution: {integrity: sha512-GB0So0W/mK//HeEhF3qgUF/7LHhXI5ST8miFk/L9xpP/2f7QynobGfQxKMjGF2HJI/sQK0YpxBVwfAM7+qXcfA==}
     engines: {node: '>=22'}
 
   '@babel/code-frame@7.29.7':
@@ -2871,7 +2871,7 @@ snapshots:
 
   '@alloc/quick-lru@5.3.0': {}
 
-  '@audren-xyz/sdk@1.6.5':
+  '@audren-xyz/sdk@1.7.0':
     dependencies:
       '@noble/curves': 2.4.0
       '@noble/hashes': 2.4.0

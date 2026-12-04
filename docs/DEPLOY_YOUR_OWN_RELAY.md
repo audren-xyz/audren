@@ -29,7 +29,7 @@ Independent operators should always clone and deploy **[`audren-xyz/gateway`](ht
 - **Encrypted `106 B` memos & `14 B` `payment_id`:** Every shielded output memo (`34 B` header/AAD + `72 B` AEAD ciphertext) encrypts the note opening and optional `14 B` `payment_id` invoice/memo reference using **post-quantum symmetric `nk`-keyed ChaCha20-Poly1305** for self-owned outputs (self-deposits, change, dynamic swap outputs, and partial-fill refunds via `encryptSelfNoteMemo` / `prepareDynamicSelfNoteMemo`, wire-indistinguishable from X25519 memos with zero X25519 HNDL exposure) and **X25519 ECDH** to the recipient's viewing key for third-party recipient memos. Even when an operator configures a read-only `RELAYER_FVK_JSON` to accept shielded `cm2` fee notes, that key can **only** decrypt the operator's own `cm2` fee note — the user's recipient (`cm0`), change (`cm1`), and `14 B` `payment_id` stay cryptographically opaque.
 - **Public boundary:** Public withdrawals (`Tag 5`, `ASSET_MODE_PUBLIC`) and DeFi CPIs (`Tag 6`, `ExecViaEscrow`) expose their public destination/router accounts by design; Layer 1 address screening (`screen.ts`) operates strictly on those public accounts (plus pre-/post-simulation SPL/Token-2022 `owner`, `delegate`, and `closeAuthority` fields).
 - **Mode 3 Holdings Gate privacy boundary:** Verifying live `NullifierPDA` unspentness shares the backing note nullifier(s) with the Gateway (allowing it to observe if that specific note is later spent on-chain). Users can isolate future spends by rotating the note via a private `Transact` self-transfer. Audit logs (`audit.ts`) mark proof-only Mode 3 requests as `anonymousIdentity: true` so `country` is always redacted (`null`).
-- **Telemetry & Zero-IP Broadcast WAL:** Cloudflare `observability` is disabled (`{ "enabled": false }`). Client IPs are read strictly from `cf-connecting-ip`, IPv6 is masked to `/64`, and IP hashes use an ephemeral per-UTC-day 32-byte random salt kept strictly in Durable Object RAM (never persisted to SQLite — `pending_broadcasts` persists only pre-broadcast WAL transaction metadata with zero IP or reservation correlation on disk). Supports deterministic payload-matched idempotent retries (excluding server-selected payer keys), `maxValidBlockHeight` deadlines (`408 DEADLINE_EXCEEDED`), `ALLOWED_ESCROW_SHARDS`, `SEND_RPC_HEADERS_JSON` send-only forwarding, isolated read-only `STATS_TOKEN` monitoring, and runtime-agnostic Node 22+ / Bun / Deno embedding from source via `audren-xyz/gateway/packages/gateway-core/` (`@audren-xyz/gateway-core`, pending npm publish).
+- **Telemetry & Zero-IP Broadcast WAL:** Cloudflare `observability` is disabled (`{ "enabled": false }`). Client IPs are read strictly from `cf-connecting-ip`, IPv6 is masked to `/64`, and IP hashes use an ephemeral per-UTC-day 32-byte random salt kept strictly in Durable Object RAM (never persisted to SQLite — `pending_broadcasts` persists only pre-broadcast WAL transaction metadata with zero IP or reservation correlation on disk). Supports deterministic payload-matched idempotent retries (excluding server-selected payer keys), `maxValidBlockHeight` deadlines (`408 DEADLINE_EXCEEDED`), `ALLOWED_ESCROW_SHARDS`, `SEND_RPC_HEADERS_JSON` send-only forwarding, isolated read-only `STATS_TOKEN` monitoring, and runtime-agnostic Node 22+ / Bun / Deno embedding via published `@audren-xyz/gateway-core@1.1.0` on npm.
 
 ## Post-Quantum & Cryptographic Hardening for Gateway Operators
 
@@ -206,10 +206,10 @@ All **15 Core Firewall invariants** (strict `Tag 5`/`Tag 6` allowlist, single fe
 
 ---
 
-## Connect Wallets & `@audren-xyz/sdk@1.6.5`
+## Connect Wallets & `@audren-xyz/sdk@1.7.0`
 
 - **Audren Web Vault (`/demo/`):** Click **Use your own gateway** (or open `https://audren.xyz/demo/?gateway=https://your-gateway.workers.dev&cluster=mainnet`), optionally attach a session `x-api-key`, `Bearer` JWT, or Mode 3 `X-Audren-Holdings-Proof` header, and save.
-- **TypeScript SDK (`npm install --save-exact @audren-xyz/sdk@1.6.5`):**
+- **TypeScript SDK (`npm install --save-exact @audren-xyz/sdk@1.7.0`):**
 
 ```ts
 import {

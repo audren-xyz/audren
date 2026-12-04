@@ -14,7 +14,7 @@ type SnippetId = 'ts' | 'holdings' | 'rust' | 'swift' | 'kotlin'
 const SNIPPETS: Record<SnippetId, { tab: string; file: string; code: string }> = {
   ts: {
     tab: 'TypeScript (Web / Node)',
-    file: `packages/sdk · @audren-xyz/sdk@${AUDREN.publishedSdkVersion} on npm (source v${AUDREN.sdkVersion} on main; zero-WASM core + BN254 Groth16 WASM prover)`,
+    file: `packages/sdk · @audren-xyz/sdk@${AUDREN.publishedSdkVersion} on npm (zero-WASM core + BN254 Groth16 WASM prover + /worker)`,
     code: `import {
   AUDREN_DEFAULT_GATEWAY_URL,
   AudrenGatewayClient,
@@ -56,7 +56,7 @@ const invoiceUri = buildAudrenPaymentUri({
 const parsed = parseAudrenPaymentUri(invoiceUri);
 const paymentId14 = parsed.paymentIdBytes ?? encodePaymentId('INV-2026-0042'); // pass to encryptNoteMemo(..., paymentId14)
 
-// 3. Canonical PDAs (15 audren_* seeds in v1.7.0 source / 14 live on Mainnet v1.6.0)
+// 3. Canonical PDAs (15 audren_* seeds)
 const poolPda  = derivePoolPdaSync(0).address;
 const rootsPda = deriveRootsPdaSync(0).address;
 
@@ -199,7 +199,7 @@ let fvk     = alice.full_viewing_key();
 let session = AudrenKeys::derive_defi_session_keypair(&seed_32, 0); // public on external DeFi
 println!("{}", alice.address().encode()?);
 
-// 2. Canonical PDAs (15 audren_* seeds in v1.7.0 source / 14 live on Mainnet v1.6.0)
+// 2. Canonical PDAs (15 audren_* seeds)
 let pid = Address::new_from_array(AUDREN_PROGRAM_ID);
 let (pool_pda, _)  = derive_pool_pda(&pid, 0);
 let (roots_pda, _) = derive_roots_pda(&pid, 0);
@@ -243,7 +243,7 @@ let fvk     = try exportFullViewingKey(seed: seed32)
 let session = try deriveDefiSessionKeypair(seed: seed32, sessionIndex: 0)
 print(alice.address)
 
-// 2. Canonical PDAs (15 audren_* seeds in v1.7.0 source / 14 live on Mainnet v1.6.0)
+// 2. Canonical PDAs (15 audren_* seeds)
 let pool  = try derivePoolPda(programId: canonicalProgramId(), poolId: 0)
 let roots = try deriveRootsPda(programId: canonicalProgramId(), poolId: 0)
 
@@ -270,7 +270,7 @@ val fvk     = exportFullViewingKey(seed32)
 val session = deriveDefiSessionKeypair(seed32, 0u)
 println(alice.address)
 
-// 2. Canonical PDAs (15 audren_* seeds in v1.7.0 source / 14 live on Mainnet v1.6.0)
+// 2. Canonical PDAs (15 audren_* seeds)
 val pool  = derivePoolPda(canonicalProgramId(), 0u)
 val roots = deriveRootsPda(canonicalProgramId(), 0u)
 
@@ -421,9 +421,8 @@ export function DevelopersExperience() {
                 Rust, TypeScript (+ WASM), Swift, and Kotlin share the exact same Circom BN254
                 Poseidon parameters, 17,861-R1CS Groth16 circuit, versioned 72 B ChaCha20-Poly1305
                 AEAD memos (106 B SoA wire entries), BIP-350 Bech32m <code>aud1…</code> addresses,
-                and 15 canonical <code>audren_*</code> PDAs (14 live on Mainnet{' '}
-                <code>{AUDREN.deployedReleaseTag}</code> + <code>audren_root_cp</code> in{' '}
-                <code>{AUDREN.releaseTag}</code> source), verified byte-for-byte in CI against{' '}
+                and 15 canonical <code>audren_*</code> PDAs (live on Mainnet{' '}
+                <code>{AUDREN.deployedReleaseTag}</code>), verified byte-for-byte in CI against{' '}
                 <code>spec/test-vectors.json</code>.
               </p>
             </div>
@@ -463,9 +462,9 @@ export function DevelopersExperience() {
                   with the exact Rust-compiled <code>audren_circuits.wasm</code> Groth16 prover.
                 </p>
                 <ul className={styles.dashList}>
-                  <li><code>@audren-xyz/sdk</code>: zero-WASM pure-TS BN254 Poseidon, ChaCha20-Poly1305 AEAD (+ PQ self-memos), BIP-350 Bech32m <code>aud1…</code>, <code>CompactWalletStore</code>, Mode 3 live ZK holdings verifier (<code>@noble/curves/bn254</code>), Transaction v1, <code>AudrenSwapRouter</code> (Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute + auto best-price racing) &amp; optional <code>AudrenGatewayClient</code> (IDLs on <code>@audren-xyz/sdk/idl</code>; source v{AUDREN.sdkVersion} on <code>main</code> adds <code>@audren-xyz/sdk/worker</code>, <code>scanRecentNotesTip</code>, <code>planProactiveOpenPages</code>, <code>excludeNullifiers</code>, and <code>RootCheckpoint</code> / <code>ArchiveRoot</code> pending npm publish)</li>
+                  <li><code>@audren-xyz/sdk</code>: zero-WASM pure-TS BN254 Poseidon, ChaCha20-Poly1305 AEAD (+ PQ self-memos), BIP-350 Bech32m <code>aud1…</code>, <code>CompactWalletStore</code> (with <code>scanRecentNotesTip</code>, <code>planProactiveOpenPages</code>, and <code>excludeNullifiers</code>), Mode 3 live ZK holdings verifier (<code>@noble/curves/bn254</code> + <code>RootCheckpoint</code>), <code>Deposit</code> <code>0x10</code>/<code>0x20</code>, <code>ArchiveRoot</code> Tag 10, Transaction v1, <code>AudrenSwapRouter</code> (Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute + auto best-price racing) &amp; optional <code>AudrenGatewayClient</code> (IDLs on <code>@audren-xyz/sdk/idl</code>, browser Web Worker client on <code>@audren-xyz/sdk/worker</code>)</li>
                   <li><code>@audren-xyz/sdk/prover</code>: the Rust prover compiled to <code>audren_circuits.wasm</code>, producing the same 192 B proof as native Rust for the same witness and seed</li>
-                  <li>Published on npm: install with <code>pnpm add @audren-xyz/sdk@{AUDREN.publishedSdkVersion}</code> (upgrade anytime via <code>pnpm update @audren-xyz/sdk --latest</code>; source v{AUDREN.sdkVersion} on <code>main</code> awaits npm publish alongside the {AUDREN.releaseTag} Mainnet upgrade)</li>
+                  <li>Published on npm: install with <code>pnpm add @audren-xyz/sdk@{AUDREN.publishedSdkVersion}</code> (upgrade anytime via <code>pnpm update @audren-xyz/sdk --latest</code>)</li>
                   <li>Cross-SDK LiteSVM tests verify TS WASM proofs directly on sBPFv3 <code>audren.so</code></li>
                 </ul>
                 <div className={styles.cellFoot}>
@@ -684,8 +683,8 @@ export function DevelopersExperience() {
                 </p>
                 <ul className={styles.dashList}>
                   <li><code>ExecViaEscrow</code> (Tag 6) supports any compatible PDA-signing Native SOL, SPL, or Token-2022 Solana program CPI (including lossless partial-fill <code>AUD1RFD1</code> refunds via <code>EXEC_FLAG_REFUND_LEFTOVER</code>, zero-output actions via <code>EXEC_FLAG_ZERO_OUTPUT</code>, direct native SOL legs via <code>EXEC_FLAG_NATIVE_SOL_IN</code> / <code>EXEC_EXT_FLAG_NATIVE_SOL_OUT</code>, separate <code>TransferHook</code> accounts via <code>EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS</code>, and input/output gateway fees via <code>EXEC_FLAG_FEE_ON_OUTPUT</code>) with strict pre/post escrow integrity checks.</li>
-                  <li>In v1.7.0 source on <code>main</code> (pending the Mainnet v1.7.0 program upgrade; Mainnet Pool #0 currently runs {AUDREN.deployedReleaseTag}), Solana programs can CPI directly into Audren via the zero-allocation <code>#![no_std]</code> <code>audren-cpi</code> crate using <code>Deposit</code> flags <code>DEPOSIT_FLAG_SEPARATE_RENT_PAYER</code> (<code>0x10</code>, enabling 0-lamport PDA depositors) and <code>DEPOSIT_FLAG_DYNAMIC_MEMO</code> (<code>0x20</code>, stamping net post-fee amounts on-chain into <code>AUD1DYN1</code> memos), and anyone can permanently anchor live roots via permissionless <code>ArchiveRoot</code> (Tag 10, 64 B <code>AUD1CP01</code> <code>RootCheckpoint</code>) for durable Mode 3 holdings proofs.</li>
-                  <li>TypeScript apps on v1.7.0 source (awaiting npm publish; live npm latest is <code>@audren-xyz/sdk@{AUDREN.publishedSdkVersion}</code>) get zero-boilerplate browser proving via <code>@audren-xyz/sdk/worker</code>, fast tip sync via <code>scanRecentNotesTip</code>, proactive <code>planProactiveOpenPages</code> lookahead, and pending-spend exclusion via <code>excludeNullifiers</code>. Runtime-agnostic gateway embedding is available from source in <code>audren-xyz/gateway/packages/gateway-core/</code> (<code>@audren-xyz/gateway-core</code>, pending npm publish).</li>
+                  <li>Live on Mainnet and Devnet ({AUDREN.deployedReleaseTag}), Solana programs can CPI directly into Audren via the zero-allocation <code>#![no_std]</code> <code>audren-cpi</code> crate using <code>Deposit</code> flags <code>DEPOSIT_FLAG_SEPARATE_RENT_PAYER</code> (<code>0x10</code>, enabling 0-lamport PDA depositors) and <code>DEPOSIT_FLAG_DYNAMIC_MEMO</code> (<code>0x20</code>, stamping net post-fee amounts on-chain into <code>AUD1DYN1</code> memos), and anyone can permanently anchor live roots via permissionless <code>ArchiveRoot</code> (Tag 10, 64 B <code>AUD1CP01</code> <code>RootCheckpoint</code>) for durable Mode 3 holdings proofs.</li>
+                  <li>TypeScript apps on <code>@audren-xyz/sdk@{AUDREN.publishedSdkVersion}</code> get zero-boilerplate browser proving via <code>@audren-xyz/sdk/worker</code>, fast tip sync via <code>scanRecentNotesTip</code>, proactive <code>planProactiveOpenPages</code> lookahead, and pending-spend exclusion via <code>excludeNullifiers</code>. Runtime-agnostic gateway embedding is published on npm as <code>@audren-xyz/gateway-core</code> (from <code>audren-xyz/gateway/packages/gateway-core/</code>).</li>
                   <li>Self-paying <code>Transact</code> (Tag 5) supports atomic <code>WITHDRAW_FLAG_UNWRAP_WSOL</code> to fund 0-SOL wallets or session keypairs (plus up to 4 parallel 2 → 1 merges per Solana Transaction v1 via direct Transaction v1 self-pay or on Gateways with FVK, free, or offchain batch-private support), paired with unified zero-dust <code>Deposit(DEPOSIT_FLAG_NATIVE_SOL | DEPOSIT_FLAG_FEE_FROM_AMOUNT)</code> sweeps.</li>
                   <li>All four example suites import the official SDKs directly with zero duplicated cryptography.</li>
                 </ul>

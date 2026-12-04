@@ -6,7 +6,7 @@ import { breadcrumbList, jsonLdScript, pageAlternates } from '@/lib/seo'
 export const metadata: Metadata = {
   title: 'Solana MASP Specification: BN254 Groth16 & sBPFv3',
   description:
-    `Formal Audren ${AUDREN.releaseTag} specification: 4-ary Depth-20 MASP, 17,861-R1CS BN254 Groth16 circuit, inline GlobalRootHistory, 11 instruction tags (10 live on Mainnet ${AUDREN.deployedReleaseTag} + ArchiveRoot in ${AUDREN.releaseTag} source), and CU limits.`,
+    `Formal Audren ${AUDREN.releaseTag} specification: 4-ary Depth-20 MASP, 17,861-R1CS BN254 Groth16 circuit, inline GlobalRootHistory, 11 instruction tags (including ArchiveRoot Tag 10 & Deposit 0x10/0x20), and CU limits.`,
   alternates: pageAlternates('https://audren.xyz/architecture/'),
   openGraph: {
     title: 'Solana MASP Specification: BN254 Groth16 & sBPFv3 · Audren',

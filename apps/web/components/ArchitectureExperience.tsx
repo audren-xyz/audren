@@ -33,7 +33,7 @@ const INSTRUCTIONS = [
     tag: '0x03',
     name: 'Deposit',
     summary:
-      'Unified entry for Native SOL (atomic SyncNative wrap into canonical WSOL vault ATA with optional DEPOSIT_FLAG_FEE_FROM_AMOUNT zero-dust sweep), Classic SPL, and Token-2022 (53,971–55,590 CU measured, 75k budget; Token-2022 Fee+Hook 67,117 CU / 140k budget; 0 ZK proof). Commits measured net vault balance delta, updates the lane 4-ary frontier and write-locked inline GlobalRootHistory super_root (~160–222 deposits/slot, estimated ~744–1,033 TPS at ~215ms target Alpenglow slots under Solana’s 12M CU/slot writable-account cap inside 100M CU blocks; immediate spendability upon confirmation, target ~150ms under Alpenglow), and appends a 106 B SoA memo. Source v1.7.0 (pending Mainnet upgrade) adds DEPOSIT_FLAG_SEPARATE_RENT_PAYER (0x10) for 0-lamport PDA depositors and DEPOSIT_FLAG_DYNAMIC_MEMO (0x20) for on-chain AUD1DYN1 net amount stamping.',
+      'Unified entry for Native SOL (atomic SyncNative wrap into canonical WSOL vault ATA with optional DEPOSIT_FLAG_FEE_FROM_AMOUNT zero-dust sweep), Classic SPL, and Token-2022 (53,971–55,590 CU measured, 75k budget; Token-2022 Fee+Hook 67,117 CU / 140k budget; 0 ZK proof). Commits measured net vault balance delta, updates the lane 4-ary frontier and write-locked inline GlobalRootHistory super_root (~160–222 deposits/slot, estimated ~744–1,033 TPS at ~215ms target Alpenglow slots under Solana’s 12M CU/slot writable-account cap inside 100M CU blocks; immediate spendability upon confirmation, target ~150ms under Alpenglow), appends a 106 B SoA memo, and supports DEPOSIT_FLAG_SEPARATE_RENT_PAYER (0x10) for 0-lamport PDA depositors and DEPOSIT_FLAG_DYNAMIC_MEMO (0x20) for on-chain AUD1DYN1 net amount stamping.',
   },
   {
     tag: '0x04',
@@ -73,7 +73,7 @@ const INSTRUCTIONS = [
   },
   {
     tag: '0x0A',
-    name: 'ArchiveRoot (v1.7.0 source · pending Mainnet upgrade)',
+    name: 'ArchiveRoot',
     summary:
       'Permissionless, pause-exempt archival of any live GlobalRootHistory super_root into a permanent 64 B RootCheckpoint PDA (audren_root_cp, AUD1CP01) with read-only GlobalRootHistory (zero global write-lock contention) and idempotent no-op re-invocation (7,639 CU measured standalone; 8,191 CU via audren-cpi CPI; 35k budget) for durable Mode 3 holdings proofs and audits.',
   },
@@ -693,8 +693,8 @@ export function ArchitectureExperience() {
                   <li>
                     Zero-crank architecture: inline <code>GlobalRootHistory</code> (
                     <code>AUD1RT01</code>, 10,216 B PDA) updates on every deposit and spend with
-                    zero external cranks, permissionless <code>ArchiveRoot</code> (Tag 10, v1.7.0
-                    source pending Mainnet upgrade) archives live super-roots into permanent 64 B{' '}
+                    zero external cranks, permissionless <code>ArchiveRoot</code> (Tag 10)
+                    archives live super-roots into permanent 64 B{' '}
                     <code>RootCheckpoint</code> PDAs (<code>AUD1CP01</code>) with read-only{' '}
                     <code>GlobalRootHistory</code> for long-lived Mode 3 holdings proofs, and
                     Gateways or direct wallets auto-prepend idempotent <code>OpenPage</code>{' '}

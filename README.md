@@ -10,7 +10,7 @@
 
 <p>
   <a href="https://github.com/audren-xyz/audren/actions/workflows/ci.yml"><img src="https://github.com/audren-xyz/audren/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://github.com/audren-xyz/audren/releases/tag/v1.6.0"><img src="https://img.shields.io/badge/Mainnet-v1.6.0-121210" alt="Mainnet Release v1.6.0" /></a>
+  <a href="https://github.com/audren-xyz/audren/releases/tag/v1.7.0"><img src="https://img.shields.io/badge/Mainnet-v1.7.0-121210" alt="Mainnet Release v1.7.0" /></a>
   <a href="https://explorer.solana.com/address/AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3/verified-build"><img src="https://img.shields.io/badge/Solana%20Verified%20Build-sBPFv3-184433" alt="Solana Verified Build" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-434039" alt="Apache-2.0 License" /></a>
   <a href="https://audren.xyz"><img src="https://img.shields.io/badge/app-audren.xyz-C83E2B" alt="audren.xyz" /></a>
@@ -146,7 +146,7 @@ CODE_OF_CONDUCT.md      Community code of conduct
 | `0x07` | `SetPaused` | `< 10,000` / `25,000` *(recommended)* | Tri-state emergency circuit breaker (`PAUSE_OPEN = 0`, `PAUSE_SOFT = 1` keeping 100% full exits open, `PAUSE_HARD_FREEZE = 2` halting all outflows); pool authority or delegated `PoolGuardian` may engage soft/hard pause, only pool authority can unpause |
 | `0x08` | `UpdatePool` | `< 10,000` / `25,000` *(recommended)* | Update mutable pool rent caps (`note_rent_fee`, `nf_rent_fee`; `root_epoch_interval` is immutable), 2-step authority transfer (`propose` -> `accept`), permanent authority renouncement (forbidden while paused), `SetGuardian` (`PoolGuardian` `AUD1GD01`), and `SetVaultGuard` (`VaultGuard` `AUD1VG01` per-mint rolling outflow caps) |
 | `0x09` | `TripSoundnessCanary` | `81,345` / `165,000` | Permissionless cryptographic circuit breaker: anyone presenting a valid BN254 Groth16 proof for the domain-separated unsatisfiable canary public input (`mask_to_fr_be(SHA256("audren/v1/soundness_canary" || program_id || pool_id_le4 || vk_id_u8))`) immediately forces `PoolState.paused = PAUSE_HARD_FREEZE (2)` |
-| `0x0A` | `ArchiveRoot` (`v1.7.0` source, pending Mainnet upgrade) | `7,639` standalone (`8,191` CPI) / `35,000` | Permissionless, pause-exempt archival of any live `GlobalRootHistory` `super_root` into a permanent `64 B` `RootCheckpoint` PDA (`AUD1CP01`) with read-only `GlobalRootHistory`, O(1) ring hint + full ring scan fallback, and idempotent no-op re-invocation for durable Mode 3 holdings proofs |
+| `0x0A` | `ArchiveRoot` | `7,639` standalone (`8,191` CPI) / `35,000` | Permissionless, pause-exempt archival of any live `GlobalRootHistory` `super_root` into a permanent `64 B` `RootCheckpoint` PDA (`AUD1CP01`) with read-only `GlobalRootHistory`, O(1) ring hint + full ring scan fallback, and idempotent no-op re-invocation for durable Mode 3 holdings proofs |
 
 ## Quickstart: Verification, Build & Testing
 

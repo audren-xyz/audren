@@ -20,14 +20,14 @@ Do not open public GitHub issues or disclose active vulnerabilities publicly bef
 In-scope components:
 - `program/` — Audren on-chain Solana sBPFv3 program (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`)
 - `crates/audren-core/` — shared wire layouts, 15 PDA derivations, 11 tags, tight CU limits, and 34 error codes
-- `crates/audren-cpi/` — `#![no_std]` zero-allocation instruction wire encoders and Pinocchio CPI wrappers for external Solana programs (`Deposit` `0x10`/`0x20`, `OpenPage`, `Transact`, `ArchiveRoot`; `v1.7.0` source on `main`, pending Mainnet upgrade)
+- `crates/audren-cpi/` — `#![no_std]` zero-allocation instruction wire encoders and Pinocchio CPI wrappers for external Solana programs (`Deposit` `0x10`/`0x20`, `OpenPage`, `Transact`, `ArchiveRoot`)
 - `crates/audren-circuits/` — BN254 Groth16 `JoinSplit4AryCircuit` (`17,861` R1CS) and `audren_circuits.wasm` prover
 - `crates/client/` — Rust SDK (prover, `CompactWalletStore`, RPC scanner, selective disclosure, `ArchiveRoot` / `RootCheckpoint`, `ExecViaEscrow` builder, deterministic `DefiSessionKeypair`)
 - `crates/audren-ffi/` — zero-panic UniFFI native mobile bridge backing Swift & Kotlin (`103` synced zero-panic exports)
-- `packages/sdk/` — `@audren-xyz/sdk`, `@audren-xyz/sdk/prover`, `@audren-xyz/sdk/idl` (live npm `1.6.5`; `1.7.0` source on `main` adds `@audren-xyz/sdk/worker`, `ArchiveRoot`, `Deposit` `0x10`/`0x20`)
+- `packages/sdk/` — `@audren-xyz/sdk`, `@audren-xyz/sdk/prover`, `@audren-xyz/sdk/idl`, `@audren-xyz/sdk/worker` (`1.7.0` live on npm)
 - `packages/swift/` — `AudrenSDK` Swift (iOS 15+ / macOS 13+) SDK
 - `packages/kotlin/` — `xyz.audren.sdk` Kotlin (Android API 24+ / JVM 21+) SDK
-- [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) — standalone open-source Audren Gateway v1 (`audren-gateway/v1`, Cloudflare Workers + source `packages/gateway-core/` `@audren-xyz/gateway-core` pending npm publish) running live production gateways (`gateway.audren.xyz` & `devnet-gateway.audren.xyz`): pre-broadcast durable WAL with zero IP/reservation disk persistence, deterministic payload-matched idempotent retries, `maxValidBlockHeight` deadlines, `SEND_RPC_HEADERS_JSON`, `STATS_TOKEN` isolation, opt-in GeoIP/JWT/API-key/OFAC screening hooks, and 24-check conformance CLI
+- [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) — standalone open-source Audren Gateway v1 (`audren-gateway/v1`, Cloudflare Workers + published `@audren-xyz/gateway-core@1.1.0` on npm) running live production gateways (`gateway.audren.xyz` & `devnet-gateway.audren.xyz`): pre-broadcast durable WAL with zero IP/reservation disk persistence, deterministic payload-matched idempotent retries, `maxValidBlockHeight` deadlines, `SEND_RPC_HEADERS_JSON`, `STATS_TOKEN` isolation, opt-in GeoIP/JWT/API-key/OFAC screening hooks, and 24-check conformance CLI
 - `apps/relay/` — un-deployed open-source multi-cluster zero-crank Cloudflare Worker template (firewall, FVK fee verification, pre-flight `VaultGuard`, inline auto-`OpenPage`, broadcast reconciliation, and treasury refill)
 - `apps/web/` — client-side browser WASM prover, wallet integration (`nk-v2` AES-256-GCM IndexedDB cache), `/gateways/` policy builder, and Worker RPC/swap proxy
 

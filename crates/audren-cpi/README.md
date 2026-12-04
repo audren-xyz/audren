@@ -4,7 +4,7 @@ First-class, vendor-neutral `#![no_std]` CPI helpers, frozen wire encoders, PDA 
 
 ## Features & Installation
 
-> **Cluster & Registry Status:** `audren-cpi` is currently available via git dependency from `audren-xyz/audren` (pending crates.io publish). `Deposit` flags `0x10` / `0x20` and `ArchiveRoot` (`Tag 10`) are in `v1.7.0` source on `main` (pending the Mainnet `v1.7.0` program upgrade; Mainnet Pool `#0` currently runs `v1.6.0`).
+> **Cluster & Registry Status:** `audren-cpi` is currently available via git dependency from `audren-xyz/audren` (pending crates.io publish). `Deposit` flags `0x10` / `0x20` and `ArchiveRoot` (`Tag 10`) are live on Mainnet & Devnet Pool `#0` (`v1.7.0`).
 
 - **`default = ["pinocchio"]`** — Zero-allocation `pinocchio 0.12` CPI helpers (`audren_cpi::pinocchio_cpi`) for `OpenPage`, `Deposit` (including 0-lamport read-only PDA deposits via `DEPOSIT_FLAG_SEPARATE_RENT_PAYER` and on-chain dynamic memo stamping via `DEPOSIT_FLAG_DYNAMIC_MEMO`), `Transact`, and `ArchiveRoot`, all 15 PDA derivations, `canonical_ata`, and on-chain `verify_root_checkpoint`.
 - **`default-features = false` (zero Solana runtime dependencies)** — Pure `#![no_std]` fixed-stack wire encoders (`audren_cpi::wire`) and canonical account-meta builders compatible with Anchor, `solana-program`, `solana-cpi`, and host tools with zero Solana crate version conflicts.

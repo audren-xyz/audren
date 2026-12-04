@@ -629,10 +629,10 @@ export function CompareExperience() {
               </div>
               <p>
                 One minimal frozen Groth16 circuit, ordinary Solana RPC discovery with zero
-                mandatory indexer, and 11 single-transaction v1 instructions (10 live on Mainnet{' '}
-                <code>{AUDREN.deployedReleaseTag}</code> plus permissionless <code>ArchiveRoot</code>{' '}
-                in <code>{AUDREN.releaseTag}</code> source). These choices minimize
-                infrastructure without claiming unconditional anonymity.
+                mandatory indexer, and 11 single-transaction v1 instructions (live on Mainnet{' '}
+                <code>{AUDREN.deployedReleaseTag}</code>, including permissionless{' '}
+                <code>ArchiveRoot</code> Tag 10). These choices minimize infrastructure without
+                claiming unconditional anonymity.
               </p>
             </div>
 
