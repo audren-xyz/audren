@@ -10,7 +10,7 @@
 
 <p>
   <a href="https://github.com/audren-xyz/audren/actions/workflows/ci.yml"><img src="https://github.com/audren-xyz/audren/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://github.com/audren-xyz/audren/releases/tag/v1.7.0"><img src="https://img.shields.io/badge/release-v1.7.0-121210" alt="Release v1.7.0" /></a>
+  <a href="https://github.com/audren-xyz/audren/releases/tag/v1.6.0"><img src="https://img.shields.io/badge/Mainnet-v1.6.0-121210" alt="Mainnet Release v1.6.0" /></a>
   <a href="https://explorer.solana.com/address/AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3/verified-build"><img src="https://img.shields.io/badge/Solana%20Verified%20Build-sBPFv3-184433" alt="Solana Verified Build" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-434039" alt="Apache-2.0 License" /></a>
   <a href="https://audren.xyz"><img src="https://img.shields.io/badge/app-audren.xyz-C83E2B" alt="audren.xyz" /></a>
@@ -89,12 +89,12 @@ const gateway = new AudrenGatewayClient('https://gateway.myapp.com', { holdingsP
 
 ## Official SDKs (4 Languages, 1 Shared Conformance Spec) + `#![no_std]` Program CPI
 
-All four official Audren SDKs follow a **2-tier unopinionated architecture** — deterministic low-level protocol primitives (`keys & Bech32m aud1... addresses`, `15 PDAs & zero-copy decoders`, `GlobalRootHistory` snapshot selection, `auto-OpenPage` planning & tight CU helpers, `BN254 Groth16 prover & 11 instruction builders`, and `Mode 1 receipts, Mode 2 FVK & Mode 3 live ZK holdings proofs`) paired with opt-in wallet/DeFi planners (`selectInputNotes` / `planMultiNoteSpend` coin selection & multi-note consolidation with `excludeNullifiers`, `AudrenSwapRouter` + `discoverIntermediateEscrowAtas`) without imposing a fixed wallet UX, RPC vendor, or gateway — and are verified byte-for-byte in CI against [`spec/test-vectors.json`](spec/test-vectors.json). External Solana programs can CPI directly into Audren via the zero-allocation `#![no_std]` [`crates/audren-cpi/`](crates/audren-cpi/README.md) crate (`Deposit` `0x10 SEPARATE_RENT_PAYER` & `0x20 DYNAMIC_MEMO`, `OpenPage`, `ArchiveRoot`). Rust and TypeScript additionally ship the full batched ordinary-RPC `CompactWalletStore` sync engine & `nk`-rooted Rendezvous (HRW) decoy-padded Merkle witness builder; TypeScript (`@audren-xyz/sdk`) also ships the pure-JS `@noble/curves/bn254` Mode 3 holdings verifier (zero WASM, with `RootCheckpoint` support), `@audren-xyz/sdk/worker` browser prover client, `scanRecentNotesTip`, `planProactiveOpenPages`, HTTP `AudrenGatewayClient`, and Solana Transaction v1 (`0x81`) compiler, while Swift and Kotlin expose `92` zero-panic UniFFI exports proving natively from a prepared `4,611 B` witness and via 1-call Mode 3 store proving:
+All four official Audren SDKs follow a **2-tier unopinionated architecture** — deterministic low-level protocol primitives (`keys & Bech32m aud1... addresses`, `15 PDAs & zero-copy decoders`, `GlobalRootHistory` snapshot selection, `auto-OpenPage` planning & tight CU helpers, `BN254 Groth16 prover & 11 instruction builders`, and `Mode 1 receipts, Mode 2 FVK & Mode 3 live ZK holdings proofs`) paired with opt-in wallet/DeFi planners (`selectInputNotes` / `planMultiNoteSpend` coin selection & multi-note consolidation with `excludeNullifiers`, `AudrenSwapRouter` + `discoverIntermediateEscrowAtas`) without imposing a fixed wallet UX, RPC vendor, or gateway — and are verified byte-for-byte in CI against [`spec/test-vectors.json`](spec/test-vectors.json). External Solana programs can CPI directly into Audren via the zero-allocation `#![no_std]` [`crates/audren-cpi/`](crates/audren-cpi/README.md) crate (`Deposit` `0x10 SEPARATE_RENT_PAYER` & `0x20 DYNAMIC_MEMO`, `OpenPage`, `Transact` Tag 5, `ArchiveRoot` Tag 10). Rust and TypeScript additionally ship the full batched ordinary-RPC `CompactWalletStore` sync engine & `nk`-rooted Rendezvous (HRW) decoy-padded Merkle witness builder; TypeScript (`@audren-xyz/sdk`) also ships the pure-JS `@noble/curves/bn254` Mode 3 holdings verifier (zero WASM, with `RootCheckpoint` support), `@audren-xyz/sdk/worker` browser prover client, `scanRecentNotesTip`, `planProactiveOpenPages`, HTTP `AudrenGatewayClient`, and Solana Transaction v1 (`0x81`) compiler, while Swift and Kotlin expose `92` zero-panic UniFFI exports proving natively from a prepared `4,611 B` witness and via 1-call Mode 3 store proving:
 
 | Language | Package Path | Engine | Target Runtime | Local Proof Speed (`17,861` R1CS) |
 |---|---|---|---|---|
 | **Rust** | [`crates/client/`](crates/client/README.md) | Native `audren-circuits` (`ark-groth16`) | Services, CLIs, bots, validators | ~90–140 ms |
-| **Rust Program CPI** | [`crates/audren-cpi/`](crates/audren-cpi/README.md) | `#![no_std]` zero-alloc wire encoders + Pinocchio CPI | Solana sBPFv3 programs | N/A (`Deposit` / `OpenPage` / `ArchiveRoot`) |
+| **Rust Program CPI** | [`crates/audren-cpi/`](crates/audren-cpi/README.md) | `#![no_std]` zero-alloc wire encoders + Pinocchio CPI | Solana sBPFv3 programs | N/A (`Deposit` / `OpenPage` / `Transact` / `ArchiveRoot`) |
 | **TypeScript** | [`packages/sdk/`](packages/sdk/README.md) (`@audren-xyz/sdk` + `/prover` + `/worker` + `/idl`) | Zero-WASM pure-TS Poseidon core + `audren_circuits.wasm` (`2.4 MB`) | Browsers, Node 22+, Cloudflare Workers | ~2.0 s |
 | **Swift (iOS / macOS)** | [`packages/swift/`](packages/swift/README.md) (`AudrenSDK`) | UniFFI (`92` exports) over `crates/audren-ffi` (`audren-client`) | iOS 15+, macOS 13+ (`XCFramework` / SwiftPM) | ~120 ms |
 | **Kotlin (Android / JVM)** | [`packages/kotlin/`](packages/kotlin/README.md) (`xyz.audren.sdk`) | UniFFI + JNA (`92` exports) over `crates/audren-ffi` (`audren-client`) | Android API 24+ (`jniLibs`), JVM 21+ | ~120 ms |
@@ -120,7 +120,7 @@ apps/relay/             Bundled multi-cluster Cloudflare Worker relayer (standal
 apps/web/               Next.js 16 + Cloudflare Worker landing page, /gateways/ builder, Wallet Vault & WASM Sandbox (see apps/web/AGENTS.md)
 tests/mock-router/      Isolated Pinocchio sBPFv3 mock router for adversarial ExecViaEscrow tests
 tests/mock-hook/        Isolated Pinocchio sBPFv3 TransferHook mock for Token-2022 solvency tests
-tests/mock-cpi-caller/  Isolated Pinocchio sBPFv3 CPI caller verifying audren-cpi Deposit (0x10/0x20) & ArchiveRoot
+tests/mock-cpi-caller/  Isolated Pinocchio sBPFv3 CPI caller verifying audren-cpi Deposit (0x10/0x20), Transact & ArchiveRoot
 scripts/                Deterministic sBPFv3 build helper, cluster upgrade/audit, live E2E & mobile SDK scripts (see scripts/README.md)
 assets/brand/           Canonical Audren SVG/PNG logos, README wordmarks, and social preview cards
 docs/                   Gateway guide (`DEPLOY_YOUR_OWN_RELAY.md`), deployments (`DEPLOYMENTS.md`), wire stability (`WIRE_STABILITY.md`) & PQ Guide (`CRYPTOGRAPHIC_RESPONSE.md`)
@@ -146,7 +146,7 @@ CODE_OF_CONDUCT.md      Community code of conduct
 | `0x07` | `SetPaused` | `< 10,000` / `25,000` *(recommended)* | Tri-state emergency circuit breaker (`PAUSE_OPEN = 0`, `PAUSE_SOFT = 1` keeping 100% full exits open, `PAUSE_HARD_FREEZE = 2` halting all outflows); pool authority or delegated `PoolGuardian` may engage soft/hard pause, only pool authority can unpause |
 | `0x08` | `UpdatePool` | `< 10,000` / `25,000` *(recommended)* | Update mutable pool rent caps (`note_rent_fee`, `nf_rent_fee`; `root_epoch_interval` is immutable), 2-step authority transfer (`propose` -> `accept`), permanent authority renouncement (forbidden while paused), `SetGuardian` (`PoolGuardian` `AUD1GD01`), and `SetVaultGuard` (`VaultGuard` `AUD1VG01` per-mint rolling outflow caps) |
 | `0x09` | `TripSoundnessCanary` | `81,345` / `165,000` | Permissionless cryptographic circuit breaker: anyone presenting a valid BN254 Groth16 proof for the domain-separated unsatisfiable canary public input (`mask_to_fr_be(SHA256("audren/v1/soundness_canary" || program_id || pool_id_le4 || vk_id_u8))`) immediately forces `PoolState.paused = PAUSE_HARD_FREEZE (2)` |
-| `0x0A` | `ArchiveRoot` | `~12,500` / `35,000` | Permissionless, pause-exempt archival of any live `GlobalRootHistory` `super_root` into a permanent `64 B` `RootCheckpoint` PDA (`AUD1CP01`) with read-only `GlobalRootHistory`, O(1) ring hint + full ring scan fallback, and idempotent no-op re-invocation for durable Mode 3 holdings proofs |
+| `0x0A` | `ArchiveRoot` (`v1.7.0` source, pending Mainnet upgrade) | `7,639` standalone (`8,191` CPI) / `35,000` | Permissionless, pause-exempt archival of any live `GlobalRootHistory` `super_root` into a permanent `64 B` `RootCheckpoint` PDA (`AUD1CP01`) with read-only `GlobalRootHistory`, O(1) ring hint + full ring scan fallback, and idempotent no-op re-invocation for durable Mode 3 holdings proofs |
 
 ## Quickstart: Verification, Build & Testing
 
@@ -163,6 +163,9 @@ cargo clippy --manifest-path program/Cargo.toml -- -D warnings
 cargo test --manifest-path program/Cargo.toml
 cargo clippy --manifest-path tests/mock-router/Cargo.toml -- -D warnings
 cargo clippy --manifest-path tests/mock-hook/Cargo.toml -- -D warnings
+cargo clippy --manifest-path tests/mock-cpi-caller/Cargo.toml -- -D warnings
+cargo test --manifest-path crates/audren-cpi/Cargo.toml --test golden_wire_conformance
+cargo test --manifest-path crates/audren-cpi/Cargo.toml --no-default-features --test golden_wire_conformance
 cargo clippy --workspace --tests -- -D warnings
 cargo test -p audren-core
 cargo test -p audren-circuits --release
@@ -189,6 +192,7 @@ cargo build -p audren-ffi --release
 python3 scripts/build-sbf.py --manifest-path program/Cargo.toml --sbf-out-dir target/deploy
 python3 scripts/build-sbf.py --manifest-path tests/mock-router/Cargo.toml --sbf-out-dir target/deploy
 python3 scripts/build-sbf.py --manifest-path tests/mock-hook/Cargo.toml --sbf-out-dir target/deploy
+python3 scripts/build-sbf.py --manifest-path tests/mock-cpi-caller/Cargo.toml --sbf-out-dir target/deploy
 cargo test -p audren-client --release --test litesvm_e2e -- --nocapture
 cargo test -p audren-ffi --release --test cross_sdk_litesvm -- --nocapture
 ```

@@ -96,7 +96,7 @@ See [`../../docs/DEPLOY_YOUR_OWN_RELAY.md`](../../docs/DEPLOY_YOUR_OWN_RELAY.md)
 ```bash
 pnpm --dir apps/relay install --frozen-lockfile
 pnpm --dir apps/relay typecheck                        # TypeScript strict check
-pnpm --dir apps/relay test                             # 87 tests (firewall, RelayGuard DO, all 3 fee rails, batch, TOCTOU, VaultGuard, revert-burn) via tsx --test
+pnpm --dir apps/relay test                             # 88 tests (firewall, RelayGuard DO, all 3 fee rails, batch, TOCTOU, VaultGuard, revert-burn) via tsx --test
 pnpm --dir apps/relay exec wrangler deploy --dry-run --outdir /tmp/wrangler-relay-dry && rm -rf /tmp/wrangler-relay-dry
 pnpm --dir apps/relay dev                              # Local Worker + SQLite DO at http://localhost:8788 (reads apps/relay/.dev.vars)
 pnpm --dir apps/relay run deploy                       # Deploy open-source wrangler.jsonc to your Cloudflare account

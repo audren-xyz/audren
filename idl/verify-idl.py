@@ -3,9 +3,9 @@
 
 Verifies byte-for-byte parity across:
   1. Published Codama & Anchor IDLs (`idl/` and `packages/sdk/`)
-  2. Rust protocol crates (`crates/audren-core/`, `crates/audren-circuits/`, `program/`, `tests/mock-router/`, `tests/mock-hook/`, `crates/client/`, `crates/audren-ffi/`)
+  2. Rust protocol crates (`crates/audren-core/`, `crates/audren-cpi/`, `crates/audren-circuits/`, `program/`, `tests/mock-router/`, `tests/mock-hook/`, `tests/mock-cpi-caller/`, `crates/client/`, `crates/audren-ffi/`)
   3. Canonical Program Metadata (`idl/security.json`) & embedded `.security.txt`
-  4. Unified release version across all 12 Rust, TypeScript & Kotlin manifests
+  4. Unified release version across all 14 Rust, TypeScript & Kotlin manifests
   5. Verified Build toolchain & Docker image pins (`scripts/build-sbf.py`, `scripts/upgrade-program.sh`)
   6. Cross-layer SDK, Relayer, and Web UI constants (`JUPITER_CPI_EXCLUDED_DEXES`, PDAs, flags, tags, `protocol.ts`)
   7. WASM prover binary parity (`packages/sdk/wasm/audren_circuits.wasm` == `apps/web/public/wasm/audren_circuits.wasm`)
@@ -225,7 +225,7 @@ def main() -> None:
         f"security.json source_release {sec['source_release']} != v{prog_version}; run python3 idl/generate-idl.py"
     )
 
-    # 8. Verify unified release version parity across all 12 Rust, TypeScript & Kotlin manifests
+    # 8. Verify unified release version parity across all 14 Rust, TypeScript & Kotlin manifests
     root_ws_ver = gen.read_toml_value(ROOT / "Cargo.toml", "workspace.package", "version")
     assert root_ws_ver == prog_version, f"Cargo.toml [workspace.package].version {root_ws_ver} != program/Cargo.toml {prog_version}"
     for rel_manifest in (
@@ -673,6 +673,7 @@ def main() -> None:
     # 14. Verify apps/web/lib/protocol.ts & docs/DEPLOYMENTS.md parity
     web_proto = (ROOT / "apps" / "web" / "lib" / "protocol.ts").read_text()
     assert parse_ts_const_str(web_proto, "version") == prog_version, "apps/web/lib/protocol.ts version drifted"
+    assert parse_ts_const_str(web_proto, "sdkVersion") == sdk_pkg["version"], "apps/web/lib/protocol.ts sdkVersion drifted"
     assert parse_ts_const_str(web_proto, "releaseTag") == f"v{prog_version}", "apps/web/lib/protocol.ts releaseTag drifted"
     assert parse_ts_const_str(web_proto, "programId") == CANONICAL_PROGRAM_ID, "apps/web/lib/protocol.ts programId drifted"
     assert parse_ts_const_str(web_proto, "programData") == CANONICAL_PROGRAM_DATA, "apps/web/lib/protocol.ts programData drifted"
@@ -680,9 +681,44 @@ def main() -> None:
     assert parse_ts_const_str(web_proto, "idlPda") == CANONICAL_IDL_PDA, "apps/web/lib/protocol.ts idlPda drifted"
     assert parse_ts_const_str(web_proto, "securityPda") == CANONICAL_SECURITY_PDA, "apps/web/lib/protocol.ts securityPda drifted"
     assert parse_ts_const_str(web_proto, "otterVerifyPda") == CANONICAL_OTTER_VERIFY_PDA, "apps/web/lib/protocol.ts otterVerifyPda drifted"
-    assert parse_ts_const_str(web_proto, "githubRelease").endswith(f"/releases/tag/v{prog_version}"), (
-        "apps/web/lib/protocol.ts githubRelease does not match releaseTag"
+
+    deployed_tag = parse_ts_const_str(web_proto, "deployedReleaseTag")
+    assert re.fullmatch(r"v\d+\.\d+\.\d+", deployed_tag), (
+        f"Invalid deployedReleaseTag in apps/web/lib/protocol.ts: {deployed_tag}"
     )
+    deployed_parts = tuple(int(x) for x in deployed_tag[1:].split("."))
+    assert deployed_parts <= prog_parts, (
+        f"apps/web/lib/protocol.ts deployedReleaseTag ({deployed_tag}) cannot exceed program version (v{prog_version})"
+    )
+    assert parse_ts_const_str(web_proto, "githubRelease").endswith(f"/releases/tag/{deployed_tag}"), (
+        f"apps/web/lib/protocol.ts githubRelease must point to live deployed release /releases/tag/{deployed_tag}"
+    )
+    assert parse_ts_const_str(web_proto, "deployedReleaseUrl").endswith(
+        f"/releases/tag/{deployed_tag}"
+    ), "apps/web/lib/protocol.ts deployedReleaseUrl does not match deployedReleaseTag"
+
+    web_pkg = json.loads((ROOT / "apps" / "web" / "package.json").read_text())
+    relay_pkg = json.loads((ROOT / "apps" / "relay" / "package.json").read_text())
+    web_sdk_raw = web_pkg["dependencies"]["@audren-xyz/sdk"]
+    relay_sdk_raw = relay_pkg["dependencies"]["@audren-xyz/sdk"]
+    assert re.fullmatch(r"[\^~]?\d+\.\d+\.\d+", web_sdk_raw), f"Unexpected apps/web @audren-xyz/sdk range: {web_sdk_raw}"
+    assert re.fullmatch(r"[\^~]?\d+\.\d+\.\d+", relay_sdk_raw), f"Unexpected apps/relay @audren-xyz/sdk range: {relay_sdk_raw}"
+    web_sdk_dep = web_sdk_raw.lstrip("^~")
+    relay_sdk_dep = relay_sdk_raw.lstrip("^~")
+    published_sdk_ver = parse_ts_const_str(web_proto, "publishedSdkVersion")
+    assert re.fullmatch(r"\d+\.\d+\.\d+", published_sdk_ver), (
+        f"Invalid publishedSdkVersion in apps/web/lib/protocol.ts: {published_sdk_ver}"
+    )
+    assert published_sdk_ver == web_sdk_dep, (
+        f"apps/web/lib/protocol.ts publishedSdkVersion ({published_sdk_ver}) != apps/web/package.json @audren-xyz/sdk ({web_sdk_dep})"
+    )
+    assert published_sdk_ver == relay_sdk_dep, (
+        f"apps/web/lib/protocol.ts publishedSdkVersion ({published_sdk_ver}) != apps/relay/package.json @audren-xyz/sdk ({relay_sdk_dep})"
+    )
+    assert tuple(int(x) for x in published_sdk_ver.split(".")) <= sdk_parts, (
+        f"publishedSdkVersion ({published_sdk_ver}) cannot exceed packages/sdk/package.json ({sdk_pkg['version']})"
+    )
+
     proto_elf_sha = parse_ts_const_str(web_proto, "elfSha256")
     proto_exec_hash = parse_ts_const_str(web_proto, "executableHash")
     proto_verified_commit = parse_ts_const_str(web_proto, "verifiedCommit")
@@ -691,16 +727,6 @@ def main() -> None:
     assert re.fullmatch(r"[0-9a-f]{64}", proto_exec_hash), "Invalid executableHash in protocol.ts"
     assert re.fullmatch(r"[0-9a-f]{40}", proto_verified_commit), "Invalid verifiedCommit in protocol.ts"
     assert proto_pk_sha == pk_sha256, "apps/web/lib/protocol.ts pkCompressedSha256 drifted"
-
-    deployed_tag_m = re.search(r"\bdeployedReleaseTag:\s*['\"]([^'\"]+)['\"]", web_proto)
-    deployed_tag = deployed_tag_m.group(1) if deployed_tag_m else f"v{prog_version}"
-    assert re.fullmatch(r"v\d+\.\d+\.\d+", deployed_tag), (
-        f"Invalid deployedReleaseTag in apps/web/lib/protocol.ts: {deployed_tag}"
-    )
-    if deployed_tag_m:
-        assert parse_ts_const_str(web_proto, "deployedReleaseUrl").endswith(
-            f"/releases/tag/{deployed_tag}"
-        ), "apps/web/lib/protocol.ts deployedReleaseUrl does not match deployedReleaseTag"
 
     deployments_md = (ROOT / "docs" / "DEPLOYMENTS.md").read_text()
     for must_have in (
@@ -807,8 +833,8 @@ def main() -> None:
         ROOT / "assets/brand/audren-logo.png"
     ).read_bytes(), "apps/web/public/logo.png drifted from assets/brand/audren-logo.png"
     readme_txt = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert f"releases/tag/v{prog_version}" in readme_txt, (
-        f"README.md release badge must reference releases/tag/v{prog_version}"
+    assert f"releases/tag/{deployed_tag}" in readme_txt, (
+        f"README.md release badge must reference live deployed releases/tag/{deployed_tag}"
     )
     for wf_path in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
         wf_txt = wf_path.read_text(encoding="utf-8")
@@ -892,7 +918,7 @@ def main() -> None:
 
     ffi_src = (ROOT / "crates" / "audren-ffi" / "src" / "lib.rs").read_text(encoding="utf-8")
     ffi_exports = re.findall(r"#\[uniffi::export(?:\([^\n]*\))?\](?:\s*#\[[^\]]+\])*\s*pub fn (\w+)\s*\(", ffi_src)
-    assert len(ffi_exports) >= 86, f"Expected >= 86 UniFFI exports, found {len(ffi_exports)}"
+    assert len(ffi_exports) >= 92, f"Expected >= 92 UniFFI exports, found {len(ffi_exports)}"
     swift_gen = (ROOT / "packages" / "swift" / "Sources" / "AudrenSDK" / "AudrenSDK.swift").read_text(encoding="utf-8")
     kotlin_gen = (ROOT / "packages" / "kotlin" / "src" / "main" / "kotlin" / "xyz" / "audren" / "sdk" / "audren_ffi.kt").read_text(encoding="utf-8")
     for fn_snake in ffi_exports:
@@ -979,11 +1005,32 @@ def main() -> None:
         proto_elf_sha,
         proto_exec_hash,
         proto_verified_commit,
+        f"@audren-xyz/sdk@{published_sdk_ver}",
         "GET /v1/fee-quote",
         "POST /v1/relay/submit",
         "https://audren.xyz/llms-full.txt",
     ):
         assert req_short in llms_short, f"apps/web/public/llms.txt missing canonical marker: {req_short}"
+    if deployed_tag != f"v{prog_version}":
+        unreleased_tag_url = f"/releases/tag/v{prog_version}"
+        for check_path, check_text in (
+            ("README.md", readme_txt),
+            ("docs/DEPLOYMENTS.md", deployments_md),
+            ("apps/web/public/llms.txt", llms_short),
+            ("apps/web/public/llms-full.txt", llms_full),
+        ):
+            assert unreleased_tag_url not in check_text, (
+                f"{check_path} must not link to unreleased {unreleased_tag_url} while deployedReleaseTag={deployed_tag}"
+            )
+    if published_sdk_ver != sdk_pkg["version"]:
+        unpub_install = f"@audren-xyz/sdk@{sdk_pkg['version']}"
+        for check_path, check_text in (
+            ("apps/web/public/llms.txt", llms_short),
+            ("apps/web/public/llms-full.txt", llms_full),
+        ):
+            assert unpub_install not in check_text, (
+                f"{check_path} must not advertise unpublished {unpub_install} while publishedSdkVersion={published_sdk_ver}"
+            )
     for req_full in (
         CANONICAL_PROGRAM_ID,
         CANONICAL_POOL0_PDA,
@@ -992,7 +1039,7 @@ def main() -> None:
         proto_verified_commit,
         wasm_sha256,
         pk_sha256,
-        f"@audren-xyz/sdk@{sdk_pkg['version']}",
+        f"@audren-xyz/sdk@{published_sdk_ver}",
         "submitRelayedInstruction",
         "reconstructWitnessesForNotes",
         "router.quote(",
@@ -1102,7 +1149,7 @@ def main() -> None:
     print(
         f"verify-idl: ok (v{prog_version}, {len(ix_tags)} instructions, {len(expected_sizes)} accounts, "
         f"{len(pda_prefixes)} PDAs ({len(seen_pda_to_acc)} linked in ixs), {len(core_errs)} errors, "
-        f"12 version manifests, 4 SDKs (Rust/TS/Swift/Kotlin, {len(ffi_exports)} synced UniFFI exports) + spec/test-vectors.json, "
+        f"14 version manifests, 4 SDKs (Rust/TS/Swift/Kotlin, {len(ffi_exports)} synced UniFFI exports) + spec/test-vectors.json, "
         f"WASM prover parity ({sdk_wasm.stat().st_size:,} B), {len(rust_dexes)} CPI-excluded DEXes, {len(md_files)} docs, "
         f"llms*.txt source parity, PQ guide reviewed {reviewed_iso}, Apache-2.0, brand/OG parity, security.json, .security.txt, protocol.ts, and Agave {builder_ver}/{tools_ver}/sBPF{sbf_arch} pins matched)"
     )

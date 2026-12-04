@@ -35,7 +35,7 @@ Store npm publish tokens strictly outside git (via `npm login` or a `chmod 600` 
 
 1. **Bump version:**
    - **Independent TypeScript SDK patch release (e.g. `1.6.0` -> `1.6.2`):** Bump ONLY `packages/sdk/package.json` within the deployed on-chain protocol's `MAJOR.MINOR` series (`idl/verify-idl.py` allows `packages/sdk` `MAJOR.MINOR == program/Cargo.toml` with `patch >= prog_patch` without touching frozen `program/Cargo.toml`, `ceremony/transcript.json`, or IDLs; also update `@audren-xyz/sdk@<version>` in `apps/web/public/llms.txt` and `apps/web/public/llms-full.txt`, and `sdkVersion` in `apps/web/lib/protocol.ts`).
-   - **Full protocol / minor release (e.g. `1.6.0`):** Bump all 12 aligned manifests (`Cargo.toml` — inherited by `crates/*/Cargo.toml` via `version.workspace = true`, `program/Cargo.toml`, `tests/{mock-router,mock-hook}/Cargo.toml`, `packages/sdk/package.json`, `apps/{relay,web}/package.json`, `packages/kotlin/build.gradle.kts`) plus `apps/relay/src/index.ts` (`RELAY_VERSION`), `apps/web/lib/protocol.ts` (`version`/`sdkVersion`/`releaseTag`/`githubRelease`), `apps/web/scripts/e2e-full-audit.ts`, `apps/web/public/llms.txt`, `apps/web/public/llms-full.txt`, and `README.md`, then run `python3 idl/generate-idl.py && python3 idl/verify-idl.py` (which also updates `idl/security.json` automatically).
+   - **Full protocol / minor release (e.g. `1.7.0`):** Bump all 14 aligned manifests (`Cargo.toml` — inherited by `crates/*/Cargo.toml` via `version.workspace = true`, `program/Cargo.toml`, `crates/audren-cpi/Cargo.toml`, `tests/{mock-router,mock-hook,mock-cpi-caller}/Cargo.toml`, `packages/sdk/package.json`, `apps/{relay,web}/package.json`, `packages/kotlin/build.gradle.kts`) plus `apps/relay/src/index.ts` (`RELAY_VERSION`), `apps/web/lib/protocol.ts` (`version`/`sdkVersion`/`publishedSdkVersion`/`releaseTag`/`deployedReleaseTag`/`githubRelease`), `apps/web/scripts/e2e-full-audit.ts`, `apps/web/public/llms.txt`, `apps/web/public/llms-full.txt`, and `README.md`, then run `python3 idl/generate-idl.py && python3 idl/verify-idl.py` (which also updates `idl/security.json` automatically).
 2. **Build, verify tests & inspect exact tarball contents (zero leaked files):**
    ```bash
    CI=1 npx --yes pnpm@10 --dir packages/sdk install --frozen-lockfile
@@ -85,6 +85,6 @@ AUDREN_REPO_DIR="$(pwd)" CI=1 npx --yes pnpm@10 --dir ../examples/typescript qui
 
 ```bash
 pnpm --dir packages/sdk install --frozen-lockfile
-pnpm --dir packages/sdk typecheck && pnpm --dir packages/sdk test   # builds dist/ + runs all 48 tests (memos/URIs, VIP holdings gate, Mode 3, WASM Groth16 & spec/test-vectors.json)
+pnpm --dir packages/sdk typecheck && pnpm --dir packages/sdk test   # builds dist/ + runs all 53 tests (memos/URIs, VIP holdings gate, Mode 3, WASM Groth16 & spec/test-vectors.json)
 python3 idl/verify-idl.py
 ```

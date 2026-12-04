@@ -82,7 +82,7 @@ const FLOWS: FlowDefinition[] = [
         shortLabel: 'Creates a one-time receiving key for this deposit only',
         packetLabel: 'Sealed note + encrypted memo',
         detail:
-          'Using the recipient’s public viewing key, the deposit derives a brand-new, one-time stealth owner that nobody else can link back to the reusable aud1… address, and encrypts the token and amount into a tiny memo only the receiver can read.',
+          'Combining the recipient’s spend and view public keys with fresh randomness, the deposit derives a brand-new, one-time stealth owner that nobody else can link back to the reusable aud1… address, and encrypts the token and amount into a tiny memo only the receiver can read (self-deposits encrypt directly with your post-quantum symmetric nk key).',
         cryptoTag: 'Fresh one-time stealth address · End-to-end encrypted memo',
       },
       {
@@ -463,7 +463,7 @@ const SOUNDNESS_PILLARS: SoundnessItem[] = [
     question: 'Can anyone spend the same private balance twice?',
     verdict: 'Blocked permanently on Solana',
     answer:
-      'Each private note produces one unique spend mark (nullifier) derived from your secret key. The first time you spend it, Solana creates a permanent on-chain record for that mark. Any replay attempt sees the record already exists and rejects the transaction immediately.',
+      'Each private note produces one unique spend mark (nullifier) derived from your nullifier key (shareable in a read-only viewing key), note commitment, and pool position. The first time you spend it, Solana creates a permanent on-chain record for that mark. Any replay attempt sees the record already exists and rejects the transaction immediately.',
     primitive: 'Unique per-note spend marks · Verified on-chain by Solana',
   },
   {
@@ -602,10 +602,10 @@ export function HowAudrenWorksVisual() {
                 <span className="aud-seg is-prefix" data-part="prefix" title="BIP-350 Bech32m human-readable prefix (hrp = aud) and separator">
                   aud1
                 </span>
-                <span className="aud-seg is-spend" data-part="spend" title="Version 0x01 + 32-byte BN254 Poseidon Spend Public Key (5-bit Bech32m)">
+                <span className="aud-seg is-spend" data-part="spend" title="Version 0x01 + 32-byte BN254 Poseidon Spend Public Key (5-bit Bech32m; final boundary char also carries 1 MSB of view_pk)">
                   qyy8j5pa6dnmqs9asr5u8cne6577wuy4a2yednkw5lre7xjfmlczd
                 </span>
-                <span className="aud-seg is-view" data-part="view" title="32-byte X25519 View Public Key (5-bit Bech32m)">
+                <span className="aud-seg is-view" data-part="view" title="32-byte X25519 View Public Key (remaining 5-bit Bech32m characters)">
                   dgk44pa6mf3ujjcgjgemvuwq2a44dcxgjjnp54jmk0dw5krjjcd
                 </span>
                 <span className="aud-seg is-prefix" data-part="prefix" title="6-character BIP-350 Bech32m typo-detecting checksum">

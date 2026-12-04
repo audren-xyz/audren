@@ -44,8 +44,9 @@ cargo test --manifest-path program/Cargo.toml
 python3 scripts/build-sbf.py --manifest-path program/Cargo.toml --sbf-out-dir target/deploy
 python3 scripts/build-sbf.py --manifest-path tests/mock-router/Cargo.toml --sbf-out-dir target/deploy
 python3 scripts/build-sbf.py --manifest-path tests/mock-hook/Cargo.toml --sbf-out-dir target/deploy
+python3 scripts/build-sbf.py --manifest-path tests/mock-cpi-caller/Cargo.toml --sbf-out-dir target/deploy
 
-# Full LiteSVM E2E (21 suites) & cross-SDK LiteSVM (requires packages/sdk built first)
+# Full LiteSVM E2E (24 suites) & cross-SDK LiteSVM (requires packages/sdk built first)
 pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk build
 cargo test -p audren-client --release --test litesvm_e2e -- --nocapture
 cargo test -p audren-ffi --release --test cross_sdk_litesvm -- --nocapture

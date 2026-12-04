@@ -535,7 +535,7 @@ function ProofHandoff() {
           </span>
           <span className={styles.proveLabel}>{step === 0 ? 'Proving…' : 'Proof ready · key stays'}</span>
         </div>
-        <span className={styles.deviceMeta}>100% self-custodial · Works directly with Phantom, Solflare &amp; Backpack</span>
+        <span className={styles.deviceMeta}>100% self-custodial · Phantom, Solflare &amp; Backpack recover your vault on any device (closing your browser never loses funds)</span>
       </article>
 
       <div className={styles.proofLink} aria-hidden="true">
@@ -656,10 +656,9 @@ export function LandingExperience() {
           <PrivacyComparisonCard />
 
           <p className={styles.heroBoundary}>
-            Private transfers hide who sent (via a gateway), who received, which token, how much,
-            and your attached payment note. Deposits, withdrawals, and external DeFi trades still
-            show token and amount on-chain, and timing can still create clues.{' '}
-            <Link href="/faq">Read the privacy model</Link>.
+            Your Phantom, Solflare, or Backpack wallet recovers your private vault automatically on
+            any device: closing your browser never loses your funds.{' '}
+            <Link href="/faq">How wallet recovery &amp; privacy work</Link>.
           </p>
           </div>
         </section>
@@ -671,8 +670,7 @@ export function LandingExperience() {
               <p className={styles.assetHeading}>Your real Solana tokens. No wrapped IOUs. No protocol fee.</p>
               <p className={styles.assetNote}>
                 Shield native SOL, USDC, and standard Solana tokens directly inside one shared pool.
-                Transactions pay only Solana network fees and permanent account rent (~0.0007 to 0.0036 SOL),
-                and token issuers keep their normal mint controls (such as USDC freeze authority).
+                Transactions pay only standard Solana network fees and permanent account rent (~0.0007 to 0.0036 SOL).
               </p>
             </div>
             <div className={styles.assetTypes}>
@@ -1027,7 +1025,7 @@ export function LandingExperience() {
                 servers, and no signing committees standing between you and your funds.
               </p>
               <ul className={styles.colList}>
-                <li>Spending keys stay strictly on your device</li>
+                <li>Spending keys stay strictly on your device; your Solana wallet recovers your vault on any browser</li>
                 <li>Pay Solana fees yourself or pick any open third-party Gateway</li>
                 <li>Full withdrawals remain open during soft pauses, with on-chain VaultGuard outflow caps and a permissionless soundness canary for cryptographic emergencies</li>
               </ul>

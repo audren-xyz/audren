@@ -70,7 +70,7 @@ export const FAQS: readonly FaqItem[] = [
     category: 'custody',
     catLabel: 'Custody, setup & audits',
     q: 'Is it safe to sign the Audren vault message?',
-    a: 'Only on audren.xyz or a copy you host yourself. When you unlock with a browser wallet, the signature over the Audren Vault Key Derivation message becomes your Audren key. The message names the cluster and your wallet but not the website, so any site that gets you to sign the same text can derive the same keys and spend your private notes.',
+    a: 'Only on audren.xyz or a copy you host yourself. When you unlock with a Solana wallet (Phantom, Solflare, or Backpack), the signature over the Audren Vault Key Derivation message becomes your Audren key. The message names the cluster and your wallet but not the website, so any site that gets you to sign the same text can derive the same keys and spend your private notes.',
   },
   {
     id: 'payment-memos',
@@ -84,7 +84,7 @@ export const FAQS: readonly FaqItem[] = [
     category: 'custody',
     catLabel: 'Custody, setup & audits',
     q: 'How do I recover my funds?',
-    a: 'Your notes live on-chain; recovering means re-deriving your keys and rescanning. A vault unlocked with a browser wallet is re-derived by signing the same Audren message with the same wallet on the same cluster (Devnet and Mainnet keys differ). A vault created in the browser is recoverable from its encrypted backup file and passphrase (PBKDF2-SHA256 with 600,000 iterations, then AES-256-GCM) or from its 64-hex recovery seed; the seed is never stored in the browser. Wallet-derived keys are SHA-256 of that signature, so they only come back if your wallet signs the same message identically every time: unlock twice and compare your aud1… address before depositing, and export an encrypted backup right after unlocking. Wallet-derived vaults rescan the whole pool; a browser vault rescans from its birthday slot. Download a browser vault’s backup before depositing, because closing the tab without it loses the keys. Rescanning uses ordinary RPC; no server stores your notes or keys.',
+    a: 'Your shielded notes live permanently on Solana; recovering simply means re-deriving your keys and rescanning over ordinary RPC (no server ever stores your notes or keys). If you unlocked with a Solana wallet (Phantom, Solflare, or Backpack), your Solana wallet IS your recovery: closing the browser tab, clearing browser data, or switching devices never loses your funds. Reconnect the same wallet on the same network (Mainnet or Devnet) and sign the unlock message to restore automatically (first-time setup automatically runs a two-signature determinism check before unlocking). Exporting an encrypted backup file (PBKDF2-SHA256 with 600,000 iterations + AES-256-GCM) is optional for wallet-connected users, and recommended for faster birthday-slot rescans, switching wallets, or future post-quantum wallet upgrades. Only the optional standalone local vault (no-wallet mode) generates a random in-memory seed with no connected wallet; in that no-wallet mode you must download an encrypted backup file or save its 64-hex recovery seed before depositing, because closing the tab clears memory (Mainnet enforces a backup check before allowing deposits).',
   },
   {
     id: 'solvency',

@@ -65,7 +65,7 @@ export default function TermsPage() {
           <div className={styles.heroSingle}>
             <h1>Protocol terms</h1>
             <p className={styles.heroLead}>
-              Effective November 2026. Open-source software notice, self-custody responsibilities,
+              Effective December 2026. Open-source software notice, self-custody responsibilities,
               and independent verification checklist for audren.xyz and the Audren Solana program.
             </p>
           </div>
@@ -253,6 +253,90 @@ export default function TermsPage() {
                       </a>
                     </td>
                   </tr>
+                  <tr>
+                    <td><span className={styles.tableLead}>Program Upgrade &amp; Pool #0 Authority (mutable single key)</span></td>
+                    <td><code>{AUDREN.operatorAuthority}</code></td>
+                    <td>
+                      <a href={solscanAddress(AUDREN.operatorAuthority)} target="_blank" rel="noreferrer" className={styles.textLink}>
+                        Solscan <ArrowUpRight size={12} />
+                      </a>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td><span className={styles.tableLead}>PoolGuardian PDA (AUD1GD01, 64&nbsp;B)</span></td>
+                    <td><code>{AUDREN.guardianPda}</code></td>
+                    <td>
+                      <a href={solscanAddress(AUDREN.guardianPda)} target="_blank" rel="noreferrer" className={styles.textLink}>
+                        Solscan <ArrowUpRight size={12} />
+                      </a>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td><span className={styles.tableLead}>PoolGuardian Signer (pause-only escalation 0 → 1 → 2)</span></td>
+                    <td><code>{AUDREN.guardianPubkey}</code></td>
+                    <td>
+                      <a href={solscanAddress(AUDREN.guardianPubkey)} target="_blank" rel="noreferrer" className={styles.textLink}>
+                        Solscan <ArrowUpRight size={12} />
+                      </a>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td><span className={styles.tableLead}>Frozen Pool #0 Address Lookup Table (Mainnet, 73 entries)</span></td>
+                    <td><code>{AUDREN.mainnet.pool0Alt.address}</code></td>
+                    <td>
+                      <a href={solscanAddress(AUDREN.mainnet.pool0Alt.address)} target="_blank" rel="noreferrer" className={styles.textLink}>
+                        Solscan <ArrowUpRight size={12} />
+                      </a>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td><span className={styles.tableLead}>Frozen Pool #0 Address Lookup Table (Devnet, 73 entries)</span></td>
+                    <td><code>{AUDREN.devnet.pool0Alt.address}</code></td>
+                    <td>
+                      <a href={solscanAddress(AUDREN.devnet.pool0Alt.address, 'devnet')} target="_blank" rel="noreferrer" className={styles.textLink}>
+                        Solscan Devnet <ArrowUpRight size={12} />
+                      </a>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td><span className={styles.tableLead}>Frozen Groth16 Proving Key SHA-256 (3,927,280&nbsp;B)</span></td>
+                    <td><code>{AUDREN.pkCompressedSha256}</code></td>
+                    <td>
+                      <a href={AUDREN.deployedReleaseUrl} target="_blank" rel="noreferrer" className={styles.textLink}>
+                        GitHub Release <ArrowUpRight size={12} />
+                      </a>
+                    </td>
+                  </tr>
+                  {AUDREN.mainnet.vaultGuards.map((vg) => (
+                    <tr key={`mainnet-vg-${vg.pda}`}>
+                      <td>
+                        <span className={styles.tableLead}>
+                          Mainnet VaultGuard PDA ({vg.symbol}: {vg.singleTxCap} / tx, {vg.windowCap} / window)
+                        </span>
+                      </td>
+                      <td><code>{vg.pda}</code></td>
+                      <td>
+                        <a href={solscanAddress(vg.pda)} target="_blank" rel="noreferrer" className={styles.textLink}>
+                          Solscan <ArrowUpRight size={12} />
+                        </a>
+                      </td>
+                    </tr>
+                  ))}
+                  {AUDREN.devnet.vaultGuards.map((vg) => (
+                    <tr key={`devnet-vg-${vg.pda}`}>
+                      <td>
+                        <span className={styles.tableLead}>
+                          Devnet VaultGuard PDA ({vg.symbol}: {vg.singleTxCap} / tx, {vg.windowCap} / window)
+                        </span>
+                      </td>
+                      <td><code>{vg.pda}</code></td>
+                      <td>
+                        <a href={solscanAddress(vg.pda, 'devnet')} target="_blank" rel="noreferrer" className={styles.textLink}>
+                          Solscan Devnet <ArrowUpRight size={12} />
+                        </a>
+                      </td>
+                    </tr>
+                  ))}
                 </tbody>
               </table>
             </div>

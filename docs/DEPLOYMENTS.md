@@ -80,7 +80,7 @@ Finalized transaction: `5mMH5aZWSwLyNbTK7VF3kigpzUWeBh1WQeMo2Ygxzyk6ns2NqVQrkSYZ
 
 ## Empirically Verified Mainnet & Devnet Transactions (`v1.6.0`)
 
-The latest deterministic `sBPFv3` binary (`ae01c9b67cff9e58e99866b6652665e070bd4318`, `194,496 B`, Pinocchio `0.12.0` SIMD-0449 `r2` with Track 1 on-chain BN254 blast-radius protection: `PoolGuardian`, per-mint `VaultGuard` outflow caps, tri-state `PAUSE_OPEN`/`PAUSE_SOFT`/`PAUSE_HARD_FREEZE`, and permissionless `TripSoundnessCanary`) was deployed at Mainnet slot `477,052,804` (verified via OtterSec `verify.osec.io` and 21/21 LiteSVM `0.18.3` E2E suites against the exact compiled ELF). Pool #0 bootstrap (`InitPool`, `InitRootHistory`) and the 15 historical `v1.3.0` Mainnet verification flow transactions below (slots `473,479,958–473,481,303`, sharing the same Pool #0 PDA, frozen Groth16 verifying key, and `PROTOCOL_VERSION = 1` wire format) are recorded in `apps/web/lib/protocol.ts`:
+The latest deterministic `sBPFv3` binary (`ae01c9b67cff9e58e99866b6652665e070bd4318`, `194,496 B`, Pinocchio `0.12.0` SIMD-0449 `r2` with Track 1 on-chain BN254 blast-radius protection: `PoolGuardian`, per-mint `VaultGuard` outflow caps, tri-state `PAUSE_OPEN`/`PAUSE_SOFT`/`PAUSE_HARD_FREEZE`, and permissionless `TripSoundnessCanary`) was deployed at Mainnet slot `477,052,804` (verified via OtterSec `verify.osec.io` and 21/21 LiteSVM `0.18.3` E2E suites at `v1.6.0` deploy; 24/24 on `v1.7.0` `main` against the exact compiled ELF). Pool #0 bootstrap (`InitPool`, `InitRootHistory`) and the 15 historical `v1.3.0` Mainnet verification flow transactions below (slots `473,479,958–473,481,303`, sharing the same Pool #0 PDA, frozen Groth16 verifying key, and `PROTOCOL_VERSION = 1` wire format) are recorded in `apps/web/lib/protocol.ts`:
 
 | Flow | Instruction & Mode | Mainnet Slot | CU | Transaction Signature |
 |---|---|---|---|---|
@@ -129,7 +129,7 @@ The latest deterministic `sBPFv3` binary (`ae01c9b67cff9e58e99866b6652665e070bd4
 ### Exact 2-Commit Mainnet Release Sequence
 
 ```bash
-# --- Commit 1: Code + 12 version manifests + RELAY_VERSION + protocol.ts version/releaseTag/githubRelease + README release badge + e2e-full-audit version ---
+# --- Commit 1: Code + 14 version manifests + RELAY_VERSION + protocol.ts version/releaseTag + e2e-full-audit version ---
 # 1. Regenerate & verify all cross-repo parity invariants and build @audren-xyz/sdk (required by upgrade-program.sh)
 python3 idl/generate-idl.py && python3 idl/verify-idl.py
 pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk build

@@ -22,7 +22,7 @@ const STEPS = [
   {
     label: 'Check view tags',
     caption:
-      'Each memo carries a 2-byte view tag. Your view key and the memo’s one-time key give the tag it would carry if it were yours; about 65,535 of every 65,536 strangers fail this cheap check and are never decrypted.',
+      'Each memo carries a 2-byte view tag. Your device checks it against both your X25519 view key (for third-party payments) and your post-quantum symmetric nk key (for self-memos); about 32,767 of every 32,768 strangers fail this cheap check and are never decrypted.',
   },
   {
     label: 'Decrypt matches',

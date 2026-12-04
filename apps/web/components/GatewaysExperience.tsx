@@ -2476,11 +2476,13 @@ ${optionLines.join('\n')}
                 </li>
                 <li>
                   Standalone Node 22+, Bun, Deno, Fastify, or Hono servers can embed the same
-                  firewall, pricing, and SQLite durable guard without Cloudflare bindings via{' '}
-                  <code>@audren-xyz/gateway-core</code>, with a pre-broadcast durable WAL, zero IP
-                  or reservation persistence on disk, deterministic payload-matched idempotent
-                  retries, isolated read-only <code>STATS_TOKEN</code> monitoring, and{' '}
-                  <code>SEND_RPC_HEADERS_JSON</code> send-only forwarding.
+                  firewall, pricing, and SQLite durable guard without Cloudflare bindings from{' '}
+                  <code>audren-xyz/gateway/packages/gateway-core/</code> (
+                  <code>@audren-xyz/gateway-core</code>, available from source pending npm publish),
+                  with a pre-broadcast durable WAL, zero IP or reservation persistence on disk,
+                  deterministic payload-matched idempotent retries, isolated read-only{' '}
+                  <code>STATS_TOKEN</code> monitoring, and <code>SEND_RPC_HEADERS_JSON</code>{' '}
+                  send-only forwarding.
                 </li>
                 <li>
                   Keep accumulated revenue in a cold hardware/multisig{' '}

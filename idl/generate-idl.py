@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate deterministic Codama (v1.8.0) and Anchor-compatible (v0.30+) IDLs for Audren.
 
-Reads authoritative constants (program ID, error codes 6000..=6033, instruction tags 0..=9,
+Reads authoritative constants (program ID, error codes 6000..=6033, instruction tags 0..=10,
 PDA seeds, account magics, and fixed byte lengths) directly from `crates/audren-core/src/`
 so published IDLs can never drift from the on-chain sBPFv3 Pinocchio program.
 """

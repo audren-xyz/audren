@@ -310,7 +310,7 @@ export function DevnetDemoExperience() {
         unsavedEphemeralRef.current &&
         typeof window !== 'undefined' &&
         !window.confirm(
-          'Your ephemeral local vault seed has not been backed up. Switching tabs will clear it from memory. Continue?',
+          'Your standalone local vault has not been backed up. Switching tabs will clear its seed from memory. Continue?',
         )
       ) {
         return
@@ -1425,7 +1425,13 @@ export function DevnetDemoExperience() {
                           </p>
                         ) : (
                           <p>
-                            Decrypted locally via PQ symmetric <code>nk</code> self-memo:{' '}
+                            {sandboxNote.isLiveDevnet ? (
+                              <>Decrypted locally via X25519 viewing key (faucet-funded deposit):</>
+                            ) : (
+                              <>
+                                Decrypted locally via PQ symmetric <code>nk</code> self-memo:
+                              </>
+                            )}{' '}
                             <span className="lv-strong">{(Number(sandboxNote.amountLamports) / 1e9).toFixed(4)} SOL</span>
                             {formatPaymentId(sandboxNote.paymentId) && (
                               <>

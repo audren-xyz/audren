@@ -15,13 +15,13 @@ Thank you for your interest in contributing to Audren. Every pull request is ver
 Requires Rust `1.97.1` (`rust-toolchain.toml`), Python `>= 3.11`, Node `22+`, and `pnpm 10` (plus JDK `21` + Gradle `9.7.1` for Kotlin, and macOS 13+ / Swift `5.10` for Swift).
 
 ```bash
-# 1. Zero-drift verification (IDLs, 4 SDKs, 86 UniFFI exports + redaction, WASM/PK/worker pins, docs, manifests)
+# 1. Zero-drift verification (IDLs, 4 SDKs, 92 UniFFI exports + redaction, WASM/PK/worker pins, docs, 14 manifests)
 python3 idl/verify-idl.py
 for s in scripts/upgrade-program.sh scripts/build-mobile-sdks.sh; do bash -n "$s"; done
 python3 -m py_compile scripts/build-sbf.py idl/generate-idl.py idl/verify-idl.py
 node --check scripts/live-cluster-e2e.mjs
 
-# 2. Rust isolated program manifests, mock programs, circuits, ceremony & host workspace
+# 2. Rust isolated program manifests, mock programs, audren-cpi, circuits, ceremony & host workspace
 cargo check --manifest-path program/Cargo.toml
 cargo check --manifest-path program/Cargo.toml --features no-entrypoint
 cargo clippy --manifest-path program/Cargo.toml -- -D warnings
@@ -29,6 +29,9 @@ cargo clippy --manifest-path program/Cargo.toml --features no-entrypoint -- -D w
 cargo test --manifest-path program/Cargo.toml
 cargo clippy --manifest-path tests/mock-router/Cargo.toml -- -D warnings
 cargo clippy --manifest-path tests/mock-hook/Cargo.toml -- -D warnings
+cargo clippy --manifest-path tests/mock-cpi-caller/Cargo.toml -- -D warnings
+cargo test --manifest-path crates/audren-cpi/Cargo.toml --test golden_wire_conformance
+cargo test --manifest-path crates/audren-cpi/Cargo.toml --no-default-features --test golden_wire_conformance
 cargo clippy --workspace --tests -- -D warnings
 cargo test -p audren-core
 cargo test -p audren-circuits --release
@@ -71,11 +74,12 @@ gradle -p packages/kotlin test --rerun-tasks      # JDK 21 + Gradle 9.7.1 (no wr
   python3 idl/verify-idl.py
   ```
 - **WASM prover (`crates/audren-circuits`):** Follow the exact `--remap-path-prefix` deterministic rebuild and hash/cache-buster pin checklist in [`AGENTS.md`](AGENTS.md#5-deterministic-wasm-prover-rebuild--pin-checklist).
-- **On-chain program (`program/`, `tests/mock-router/`, `tests/mock-hook/`):** Build deterministic sBPFv3 ELFs and run both LiteSVM suites (with `packages/sdk` already built above):
+- **On-chain program (`program/`, `tests/mock-router/`, `tests/mock-hook/`, `tests/mock-cpi-caller/`):** Build deterministic sBPFv3 ELFs and run both LiteSVM suites (24 `litesvm_e2e` suites + `cross_sdk_litesvm`, with `packages/sdk` already built above):
   ```bash
   python3 scripts/build-sbf.py --manifest-path program/Cargo.toml --sbf-out-dir target/deploy
   python3 scripts/build-sbf.py --manifest-path tests/mock-router/Cargo.toml --sbf-out-dir target/deploy
   python3 scripts/build-sbf.py --manifest-path tests/mock-hook/Cargo.toml --sbf-out-dir target/deploy
+  python3 scripts/build-sbf.py --manifest-path tests/mock-cpi-caller/Cargo.toml --sbf-out-dir target/deploy
   cargo test -p audren-client --release --test litesvm_e2e -- --nocapture
   cargo test -p audren-ffi --release --test cross_sdk_litesvm -- --nocapture
   ```

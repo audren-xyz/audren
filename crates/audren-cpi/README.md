@@ -2,10 +2,20 @@
 
 First-class, vendor-neutral `#![no_std]` CPI helpers, frozen wire encoders, PDA derivation helpers, and zero-copy account decoders for calling the **Audren** shielded protocol (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`, `PROTOCOL_VERSION = 1`) from any Solana smart contract (Pinocchio, Anchor, or classic `solana-program`).
 
-## Features
+## Features & Installation
 
-- **`default = []` (zero Solana runtime dependencies)** — Pure `#![no_std]` fixed-stack wire encoders (`audren_cpi::wire`) and canonical account-meta builders compatible with Anchor, `solana-program`, `solana-cpi`, and host tools with zero Solana crate version conflicts.
-- **`features = ["pinocchio"]`** — Zero-allocation `pinocchio 0.12` CPI helpers (`audren_cpi::pinocchio_cpi`) for `OpenPage`, `Deposit` (including 0-lamport read-only PDA deposits via `DEPOSIT_FLAG_SEPARATE_RENT_PAYER` and on-chain dynamic memo stamping via `DEPOSIT_FLAG_DYNAMIC_MEMO`), `Transact`, and `ArchiveRoot`, all 15 PDA derivations, and on-chain `verify_root_checkpoint`.
+> **Cluster & Registry Status:** `audren-cpi` is currently available via git dependency from `audren-xyz/audren` (pending crates.io publish). `Deposit` flags `0x10` / `0x20` and `ArchiveRoot` (`Tag 10`) are in `v1.7.0` source on `main` (pending the Mainnet `v1.7.0` program upgrade; Mainnet Pool `#0` currently runs `v1.6.0`).
+
+- **`default = ["pinocchio"]`** — Zero-allocation `pinocchio 0.12` CPI helpers (`audren_cpi::pinocchio_cpi`) for `OpenPage`, `Deposit` (including 0-lamport read-only PDA deposits via `DEPOSIT_FLAG_SEPARATE_RENT_PAYER` and on-chain dynamic memo stamping via `DEPOSIT_FLAG_DYNAMIC_MEMO`), `Transact`, and `ArchiveRoot`, all 15 PDA derivations, `canonical_ata`, and on-chain `verify_root_checkpoint`.
+- **`default-features = false` (zero Solana runtime dependencies)** — Pure `#![no_std]` fixed-stack wire encoders (`audren_cpi::wire`) and canonical account-meta builders compatible with Anchor, `solana-program`, `solana-cpi`, and host tools with zero Solana crate version conflicts.
+
+```toml
+# Pinocchio programs (default features)
+audren-cpi = { git = "https://github.com/audren-xyz/audren", branch = "main" }
+
+# Anchor / solana-program / pure wire encoders (zero Solana runtime deps)
+audren-cpi = { git = "https://github.com/audren-xyz/audren", branch = "main", default-features = false }
+```
 
 ## CPI Stack-Height Budgets (Solana Max Height = 5)
 

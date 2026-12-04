@@ -33,7 +33,7 @@ const INSTRUCTIONS = [
     tag: '0x03',
     name: 'Deposit',
     summary:
-      'Unified entry for Native SOL (atomic SyncNative wrap into canonical WSOL vault ATA with optional DEPOSIT_FLAG_FEE_FROM_AMOUNT zero-dust sweep), Classic SPL, and Token-2022 (53,971–55,590 CU measured, 75k budget; Token-2022 Fee+Hook 67,117 CU / 140k budget; 0 ZK proof). Commits measured net vault balance delta, updates the lane 4-ary frontier and write-locked inline GlobalRootHistory super_root (~160–222 deposits/slot, estimated ~744–1,033 TPS at ~215ms target Alpenglow slots under Solana’s 12M CU/slot writable-account cap inside 100M CU blocks; immediate spendability upon confirmation, target ~150ms under Alpenglow), and appends a 106 B SoA memo.',
+      'Unified entry for Native SOL (atomic SyncNative wrap into canonical WSOL vault ATA with optional DEPOSIT_FLAG_FEE_FROM_AMOUNT zero-dust sweep), Classic SPL, and Token-2022 (53,971–55,590 CU measured, 75k budget; Token-2022 Fee+Hook 67,117 CU / 140k budget; 0 ZK proof). Commits measured net vault balance delta, updates the lane 4-ary frontier and write-locked inline GlobalRootHistory super_root (~160–222 deposits/slot, estimated ~744–1,033 TPS at ~215ms target Alpenglow slots under Solana’s 12M CU/slot writable-account cap inside 100M CU blocks; immediate spendability upon confirmation, target ~150ms under Alpenglow), and appends a 106 B SoA memo. Source v1.7.0 (pending Mainnet upgrade) adds DEPOSIT_FLAG_SEPARATE_RENT_PAYER (0x10) for 0-lamport PDA depositors and DEPOSIT_FLAG_DYNAMIC_MEMO (0x20) for on-chain AUD1DYN1 net amount stamping.',
   },
   {
     tag: '0x04',
@@ -70,6 +70,12 @@ const INSTRUCTIONS = [
     name: 'TripSoundnessCanary',
     summary:
       'Permissionless BN254 soundness canary (81,345 CU measured, 165k budget). Anyone holding a valid Groth16 proof over the synthetic sentinel public input (mask_to_fr_be(SHA-256("audren/v1/soundness_canary" || program_id || pool_id_le4 || vk_id)), unprovable under sound BN254) can trip PAUSE_HARD_FREEZE = 2 immediately in a single transaction, halting all vault outflows before a soundness break can drain the pool.',
+  },
+  {
+    tag: '0x0A',
+    name: 'ArchiveRoot (v1.7.0 source · pending Mainnet upgrade)',
+    summary:
+      'Permissionless, pause-exempt archival of any live GlobalRootHistory super_root into a permanent 64 B RootCheckpoint PDA (audren_root_cp, AUD1CP01) with read-only GlobalRootHistory (zero global write-lock contention) and idempotent no-op re-invocation (7,639 CU measured standalone; 8,191 CU via audren-cpi CPI; 35k budget) for durable Mode 3 holdings proofs and audits.',
   },
 ] as const
 
@@ -173,7 +179,7 @@ const QUANTUM_MATRIX = [
     status: 'Symmetric / PQ-safe today (v1.6.0)',
     tone: 'safe',
     detail:
-      'Deposits, change, dynamic swap outputs, and partial-fill refunds use encryptSelfNoteMemo / prepareDynamicSelfNoteMemo (wire-indistinguishable from X25519 memos, zero X25519 HNDL exposure). Strict HRW decoys, IndexedDB cache (nk-v2), and portable backups are purely hash/symmetric.',
+      'Self-owned deposits, change, dynamic swap outputs, and partial-fill refunds use encryptSelfNoteMemo / prepareDynamicSelfNoteMemo (wire-indistinguishable from X25519 memos, zero X25519 HNDL exposure; third-party deposits to someone else’s aud1 address still use classical X25519 ECDH). Strict HRW decoys, IndexedDB cache (nk-v2), and portable backups are purely hash/symmetric.',
   },
   {
     surface: 'Edge transport (Web & Gateways)',
@@ -687,17 +693,18 @@ export function ArchitectureExperience() {
                   <li>
                     Zero-crank architecture: inline <code>GlobalRootHistory</code> (
                     <code>AUD1RT01</code>, 10,216 B PDA) updates on every deposit and spend with
-                    zero external cranks, permissionless <code>ArchiveRoot</code> (Tag 10, v1.7.0)
-                    archives live super-roots into permanent 64 B <code>RootCheckpoint</code> PDAs
-                    (<code>AUD1CP01</code>) with read-only <code>GlobalRootHistory</code> for
-                    long-lived Mode 3 holdings proofs, and Gateways or direct wallets auto-prepend
-                    idempotent <code>OpenPage</code> instructions funded by{' '}
-                    <code>LaneRentVault</code>. Gateways persist a pre-broadcast durable WAL in
-                    <code>pending_broadcasts</code> with zero IP or reservation correlation on disk
-                    (ephemeral IP rate-limit metadata stays strictly in RAM), support deterministic
-                    payload-matched idempotent retries and <code>maxValidBlockHeight</code>{' '}
-                    deadlines (<code>408 DEADLINE_EXCEEDED</code>), hold zero spend keys, and cannot
-                    alter <code>ctx_hash</code>-bound outputs or router accounts.
+                    zero external cranks, permissionless <code>ArchiveRoot</code> (Tag 10, v1.7.0
+                    source pending Mainnet upgrade) archives live super-roots into permanent 64 B{' '}
+                    <code>RootCheckpoint</code> PDAs (<code>AUD1CP01</code>) with read-only{' '}
+                    <code>GlobalRootHistory</code> for long-lived Mode 3 holdings proofs, and
+                    Gateways or direct wallets auto-prepend idempotent <code>OpenPage</code>{' '}
+                    instructions funded by <code>LaneRentVault</code>. Gateways persist a
+                    pre-broadcast durable write-ahead log with zero IP or reservation correlation on
+                    disk (ephemeral IP rate-limit metadata stays strictly in RAM), support
+                    deterministic payload-matched idempotent retries and{' '}
+                    <code>maxValidBlockHeight</code> deadlines (<code>408 DEADLINE_EXCEEDED</code>),
+                    hold zero spend keys, and cannot alter <code>ctx_hash</code>-bound outputs or
+                    router accounts.
                   </li>
                 </ul>
                 <div className={styles.cellFoot}>

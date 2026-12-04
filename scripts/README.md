@@ -6,17 +6,18 @@ Operational runbook for every script in `scripts/`. All four scripts are syntax-
 
 ## 1. `scripts/build-sbf.py` — Deterministic Local sBPFv3 Builder & ELF Auditor
 
-Builds isolated `#![no_std]` Solana programs (`program/`, `tests/mock-router/`, `tests/mock-hook/`) with pinned **Agave `4.3.0`**, **platform-tools `v1.57`**, **`--arch v3`**, and **Rust `1.97.1`**, and verifies ELF64 sBPFv3 headers (`e_machine = 247` / `0xF7` `EM_BPF`, `e_flags = 3`).
+Builds isolated `#![no_std]` Solana programs (`program/`, `tests/mock-router/`, `tests/mock-hook/`, `tests/mock-cpi-caller/`) with pinned **Agave `4.3.0`**, **platform-tools `v1.57`**, **`--arch v3`**, and **Rust `1.97.1`**, and verifies ELF64 sBPFv3 headers (`e_machine = 247` / `0xF7` `EM_BPF`, `e_flags = 3`).
 
 - **Prerequisites:** Python `>= 3.11` (`tomllib` stdlib). Installs pinned `cargo-build-sbf 4.3.0` automatically into gitignored `.scratch/sbf/4.3.0/`.
 - **Ambient-env safety trap:** `build-sbf.py` intentionally refuses to run if any of `RUSTC`, `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_TARGET`, `CARGO_TARGET_SBPFV3_SOLANA_SOLANA_RUSTFLAGS`, or `CARGO_PROFILE_*` are set in the shell environment (to guarantee deterministic compiler flags). Unset them before invoking.
 - **Local vs Mainnet output path:** `build-sbf.py` targets `target/deploy/*.so` for LiteSVM and Devnet testing. Mainnet verifiable releases MUST use Docker via `./scripts/upgrade-program.sh build-verifiable` (outputs `program/target/deploy/audren.so` + `audren.verifiable.json`).
 
 ```bash
-# Build all three sBPFv3 programs for LiteSVM E2E
+# Build all four sBPFv3 programs for LiteSVM E2E
 python3 scripts/build-sbf.py --manifest-path program/Cargo.toml --sbf-out-dir target/deploy
 python3 scripts/build-sbf.py --manifest-path tests/mock-router/Cargo.toml --sbf-out-dir target/deploy
 python3 scripts/build-sbf.py --manifest-path tests/mock-hook/Cargo.toml --sbf-out-dir target/deploy
+python3 scripts/build-sbf.py --manifest-path tests/mock-cpi-caller/Cargo.toml --sbf-out-dir target/deploy
 
 # Audit an existing ELF64 sBPFv3 binary
 python3 scripts/build-sbf.py --check-elf target/deploy/audren.so
@@ -100,6 +101,6 @@ Maintainer script for regenerating Swift & Kotlin bindings from `crates/audren-f
 
 | Subcommand | Purpose & Prerequisites |
 |---|---|
-| `./scripts/build-mobile-sdks.sh bindings` | Builds `audren-ffi` (`--release`), runs `uniffi-bindgen` for Swift (`packages/swift/`) and Kotlin (`packages/kotlin/`), and **automatically applies idempotent `<REDACTED>` secret-redaction overrides** to all 10 secret-bearing structs (`FfiAudrenKeys`, `FfiDefiSessionKeypair`, `FfiFullViewingKey`, `FfiProveHoldingsParams`, `FfiEncryptedMemo`, `FfiDynamicMemoPrep`, `FfiDecryptedMemo`, `FfiDepositParams`, `FfiExecCtxHashParams`, `FfiExecViaEscrowParams`) in both `audren_ffi.kt` (`toString()`) and `AudrenSDK.swift` (`CustomStringConvertible` & `CustomDebugStringConvertible`). Verified automatically by `python3 idl/verify-idl.py`. |
+| `./scripts/build-mobile-sdks.sh bindings` | Builds `audren-ffi` (`--release`), runs `uniffi-bindgen` for Swift (`packages/swift/`) and Kotlin (`packages/kotlin/`), and **automatically applies idempotent `<REDACTED>` secret-redaction overrides** to all 11 secret-bearing structs (`FfiAudrenKeys`, `FfiDefiSessionKeypair`, `FfiFullViewingKey`, `FfiProveHoldingsParams`, `FfiEncryptedMemo`, `FfiDynamicMemoPrep`, `FfiDynamicDepositPrep`, `FfiDecryptedMemo`, `FfiDepositParams`, `FfiExecCtxHashParams`, `FfiExecViaEscrowParams`) in both `audren_ffi.kt` (`toString()`) and `AudrenSDK.swift` (`CustomStringConvertible` & `CustomDebugStringConvertible`). Verified automatically by `python3 idl/verify-idl.py`. |
 | `./scripts/build-mobile-sdks.sh ios` | macOS + Xcode (`lipo`, `xcodebuild`) + rustup targets `aarch64-apple-ios`, `aarch64-apple-ios-sim`, `x86_64-apple-ios` -> outputs `packages/swift/AudrenFFI.xcframework`. |
 | `./scripts/build-mobile-sdks.sh android` | Android NDK + `cargo install cargo-ndk` + rustup targets `aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android` -> outputs `packages/kotlin/src/main/jniLibs/{arm64-v8a,armeabi-v7a,x86_64}/libaudren_ffi.so`. |

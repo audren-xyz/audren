@@ -5,6 +5,7 @@ import Link from 'next/link'
 import { ArrowLeft, ArrowRight, ArrowUpRight, Eye, EyeOff } from 'lucide-react'
 import { SiteHeader } from '@/components/SiteHeader'
 import { SiteFooter } from '@/components/SiteFooter'
+import { AUDREN } from '@/lib/protocol'
 import styles from '@/components/SubpageShell.module.css'
 import m from '@/components/motion/motion.module.css'
 
@@ -628,7 +629,9 @@ export function CompareExperience() {
               </div>
               <p>
                 One minimal frozen Groth16 circuit, ordinary Solana RPC discovery with zero
-                mandatory indexer, and 10 single-transaction v1 instructions. These choices minimize
+                mandatory indexer, and 11 single-transaction v1 instructions (10 live on Mainnet{' '}
+                <code>{AUDREN.deployedReleaseTag}</code> plus permissionless <code>ArchiveRoot</code>{' '}
+                in <code>{AUDREN.releaseTag}</code> source). These choices minimize
                 infrastructure without claiming unconditional anonymity.
               </p>
             </div>

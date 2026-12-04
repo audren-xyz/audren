@@ -163,6 +163,8 @@ const DEVNET_POOL0_ALT_ENTRIES = [
 export const AUDREN = {
   version: '1.7.0',
   sdkVersion: '1.7.0',
+  // Live npm package version currently published on npmjs.com (can trail `sdkVersion` on main before publish).
+  publishedSdkVersion: '1.6.5',
   protocolVersion: 1,
   releaseTag: 'v1.7.0',
   // The release actually running on Mainnet (the build verifiedCommit / executableHash / elfSha256 describe).
@@ -196,7 +198,7 @@ export const AUDREN = {
   githubGateway: 'https://github.com/audren-xyz/gateway',
   cloudflareDeployGatewayUrl:
     'https://deploy.workers.cloudflare.com/?url=https://github.com/audren-xyz/gateway/tree/main/cloudflare',
-  githubRelease: 'https://github.com/audren-xyz/audren/releases/tag/v1.7.0',
+  githubRelease: 'https://github.com/audren-xyz/audren/releases/tag/v1.6.0',
   githubExamples: 'https://github.com/audren-xyz/examples',
   cryptoResponseUrl: 'https://github.com/audren-xyz/audren/blob/main/docs/CRYPTOGRAPHIC_RESPONSE.md',
   osecVerifyStatusUrl: 'https://verify.osec.io/status/AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3',
@@ -547,7 +549,7 @@ export const MEASURED_CU_ROWS = [
     cu: 53_971,
     maxCu: 55_590,
     budgetCu: 75_000,
-    note: 'Unified native SOL (SyncNative WSOL) and SPL / Token-2022 net delta solvency + inline GlobalRootHistory update (~160–222 deposits/slot) · v1.7.0 adds 0x10 SEPARATE_RENT_PAYER (0-lamport PDA CPI deposits via audren-cpi) & 0x20 DYNAMIC_MEMO (on-chain AUD1DYN1 stamping for fee-on-transfer / runtime amounts) · Token-2022 Fee+Hook 67,117 CU (140k budget) · 0 ZK proof',
+    note: 'Unified native SOL (SyncNative WSOL) and SPL / Token-2022 net delta solvency + inline GlobalRootHistory update (~160–222 deposits/slot) · v1.7.0 source (pending Mainnet upgrade) adds 0x10 SEPARATE_RENT_PAYER (0-lamport PDA CPI deposits via audren-cpi) & 0x20 DYNAMIC_MEMO (on-chain AUD1DYN1 stamping for fee-on-transfer / runtime amounts) · Token-2022 Fee+Hook 67,117 CU (140k budget) · 0 ZK proof',
   },
   {
     ix: 'Transact Full Exit · RO roots (Tag 5)',
@@ -585,10 +587,10 @@ export const MEASURED_CU_ROWS = [
     note: 'Permissionless cryptographic BN254 circuit breaker · anyone presenting a valid Groth16 proof for the unprovable audren/v1/soundness_canary public input immediately sets PoolState.paused = PAUSE_HARD_FREEZE (2) even if authority was renounced',
   },
   {
-    ix: 'ArchiveRoot (Tag 10 · v1.7.0)',
-    cu: 12_500,
-    maxCu: 14_000,
+    ix: 'ArchiveRoot (Tag 10 · v1.7.0 source, pending Mainnet upgrade)',
+    cu: 7_639,
+    maxCu: 8_191,
     budgetCu: 35_000,
-    note: 'Permissionless, pause-exempt archival of any live GlobalRootHistory super_root into a permanent 64 B RootCheckpoint PDA (AUD1CP01) with read-only GlobalRootHistory (zero global write-lock contention) and idempotent no-op re-invocation for long-lived Mode 3 holdings proofs and audits',
+    note: 'Permissionless, pause-exempt archival of any live GlobalRootHistory super_root into a permanent 64 B RootCheckpoint PDA (AUD1CP01) with read-only GlobalRootHistory (zero global write-lock contention) and idempotent no-op re-invocation (7,639 CU standalone; 8,191 CU via audren-cpi CPI + on-chain verify_root_checkpoint)',
   },
 ] as const

@@ -423,10 +423,10 @@ function formatUserActionError(err: unknown): string {
       return `${err.message || 'Per-mint VaultGuard rolling outflow cap temporarily reached.'}${waitHint} or withdraw a smaller amount.`
     }
     if (err.code === 'POOL_HARD_FROZEN') {
-      return err.message || 'Pool #0 is cryptographically hard-frozen (PAUSE_HARD_FREEZE). All outflows are frozen.'
+      return err.message || 'Pool #0 is cryptographically paused (hard freeze). All outflows are frozen.'
     }
     if (err.code === 'POOL_PAUSED') {
-      return err.message || 'Pool #0 is soft-paused (PAUSE_SOFT). Only full-exit withdrawals are permitted.'
+      return err.message || 'Pool #0 is temporarily paused (soft pause). Only full-exit withdrawals are permitted.'
     }
     if (err.code === 'SIMULATION_FAILED' || err.code === 'TRANSACTION_REVERTED') {
       const relayLogs = Array.isArray(err.details?.logs)
@@ -1699,6 +1699,42 @@ export function LiveWalletVault({
   const [showTopBackupPanel, setShowTopBackupPanel] = useState(false)
   const [walletBackedUp, setWalletBackedUp] = useState(false)
   const [walletBackupNudgeDismissed, setWalletBackupNudgeDismissed] = useState(false)
+  const [walletDetVerifiedFor, setWalletDetVerifiedFor] = useState<string | null>(null)
+  const verifiedDetKeysRef = useRef<Set<string>>(new Set())
+
+  const detConnectedName = connected?.name ?? null
+  const detConnectedAddr = connected?.address ?? null
+  const detScopeKey =
+    detConnectedName && detConnectedAddr ? `${cluster}:${detConnectedName}:${detConnectedAddr}` : null
+  const walletDetVerified = Boolean(detScopeKey && walletDetVerifiedFor === detScopeKey)
+
+  useEffect(() => {
+    let active = true
+    if (!detConnectedName || !detConnectedAddr || !detScopeKey || typeof window === 'undefined') {
+      return () => {
+        active = false
+      }
+    }
+    void hashedLocalFlagKey('sig_det', cluster, `${detConnectedName}:${detConnectedAddr}`)
+      .then((detKey) => {
+        if (!active) return
+        if (verifiedDetKeysRef.current.has(detKey)) {
+          setWalletDetVerifiedFor(detScopeKey)
+          return
+        }
+        try {
+          setWalletDetVerifiedFor(window.localStorage.getItem(detKey) === '1' ? detScopeKey : null)
+        } catch {
+          setWalletDetVerifiedFor(null)
+        }
+      })
+      .catch(() => {
+        if (active) setWalletDetVerifiedFor(null)
+      })
+    return () => {
+      active = false
+    }
+  }, [detConnectedName, detConnectedAddr, detScopeKey, cluster])
   const [restoreSeedInput, setRestoreSeedInput] = useState('')
   const [restoreBirthdayInput, setRestoreBirthdayInput] = useState('')
   const [backupStatus, setBackupStatus] = useState<string | null>(null)
@@ -1722,14 +1758,18 @@ export function LiveWalletVault({
       masterForFlag.nkBytes.fill(0)
       masterForFlag.viewSk.fill(0)
     }
-    void hashedLocalFlagKey('backup_done', cluster, masterAddressForFlag).then((flagKey) => {
-      if (!active) return
-      try {
-        setWalletBackedUp(window.localStorage.getItem(flagKey) === '1')
-      } catch {
-        setWalletBackedUp(false)
-      }
-    })
+    void hashedLocalFlagKey('backup_done', cluster, masterAddressForFlag)
+      .then((flagKey) => {
+        if (!active) return
+        try {
+          setWalletBackedUp(window.localStorage.getItem(flagKey) === '1')
+        } catch {
+          setWalletBackedUp(false)
+        }
+      })
+      .catch(() => {
+        if (active) setWalletBackedUp(false)
+      })
     return () => {
       active = false
     }
@@ -2310,10 +2350,16 @@ export function LiveWalletVault({
         setDepositSource(DEPOSIT_NATIVE_SOL)
         setWithdrawRecipient((r) => (prevAddr && r === prevAddr ? '' : r))
         if (unlockSourceRef.current === 'wallet') {
-          lockWalletVaultState('Browser wallet disconnected. Reconnect to unlock your vault.')
-        } else if (unlockSourceRef.current === 'local' || unlockSourceRef.current === 'backup') {
+          lockWalletVaultState('Solana wallet disconnected. Reconnect the same wallet anytime to restore your vault.')
+        } else if (unlockSourceRef.current === 'backup') {
           setErrorMsg(null)
-          setStatusMsg('Browser wallet disconnected. Your local shielded vault remains unlocked.')
+          setStatusMsg('Solana wallet disconnected. Your restored shielded vault remains unlocked.')
+        } else if (unlockSourceRef.current === 'local') {
+          setErrorMsg(null)
+          setStatusMsg('Solana wallet disconnected. Your standalone local vault remains unlocked.')
+        } else if (unlockSourceRef.current === 'watch') {
+          setErrorMsg(null)
+          setStatusMsg('Solana wallet disconnected. Your watch-only session remains open.')
         } else {
           clearGatewayAuthState()
           setErrorMsg(null)
@@ -2342,8 +2388,12 @@ export function LiveWalletVault({
           setWithdrawRecipient((r) => (r === prevAddr ? '' : r))
         } else {
           setWithdrawRecipient((r) => (r === prevAddr ? '' : r))
-          if (unlockSourceRef.current === 'local' || unlockSourceRef.current === 'backup') {
-            setStatusMsg('Connected wallet account changed. Your local shielded vault remains unlocked.')
+          if (unlockSourceRef.current === 'backup') {
+            setStatusMsg('Connected wallet account changed. Your restored shielded vault remains unlocked.')
+          } else if (unlockSourceRef.current === 'local') {
+            setStatusMsg('Connected wallet account changed. Your standalone local vault remains unlocked.')
+          } else if (unlockSourceRef.current === 'watch') {
+            setStatusMsg('Connected wallet account changed. Your watch-only session remains open.')
           } else {
             clearGatewayAuthState()
           }
@@ -2813,8 +2863,16 @@ export function LiveWalletVault({
           setWithdrawRecipient((prev) => (prev === prevAddr ? '' : prev))
         } else {
           setWithdrawRecipient((prev) => (prev === prevAddr ? '' : prev))
-          if (prevAddr !== null && unlockSourceRef.current === null) {
-            clearGatewayAuthState()
+          if (prevAddr !== null) {
+            if (unlockSourceRef.current === 'backup') {
+              setStatusMsg('Connected Solana wallet changed. Your restored shielded vault remains unlocked.')
+            } else if (unlockSourceRef.current === 'local') {
+              setStatusMsg('Connected Solana wallet changed. Your standalone local vault remains unlocked.')
+            } else if (unlockSourceRef.current === 'watch') {
+              setStatusMsg('Connected Solana wallet changed. Your watch-only session remains active.')
+            } else if (unlockSourceRef.current === null) {
+              clearGatewayAuthState()
+            }
           }
         }
       }
@@ -2878,9 +2936,15 @@ export function LiveWalletVault({
       setWithdrawRecipient((r) => (prevAddr && r === prevAddr ? '' : r))
       if (unlockSourceRef.current === 'wallet') {
         lockWalletVaultState(null)
-      } else if (unlockSourceRef.current === 'local' || unlockSourceRef.current === 'backup') {
+      } else if (unlockSourceRef.current === 'backup') {
         setErrorMsg(null)
-        setStatusMsg('Browser wallet disconnected. Your local shielded vault remains unlocked.')
+        setStatusMsg('Solana wallet disconnected. Your restored shielded vault remains unlocked.')
+      } else if (unlockSourceRef.current === 'local') {
+        setErrorMsg(null)
+        setStatusMsg('Solana wallet disconnected. Your standalone local vault remains unlocked.')
+      } else if (unlockSourceRef.current === 'watch') {
+        setErrorMsg(null)
+        setStatusMsg('Solana wallet disconnected. Your watch-only session remains open.')
       } else {
         clearGatewayAuthState()
         setErrorMsg(null)
@@ -3136,8 +3200,8 @@ export function LiveWalletVault({
         targetCluster,
         `${connected.name}:${targetWallet}`,
       )
-      let alreadyVerifiedDet = false
-      if (typeof window !== 'undefined') {
+      let alreadyVerifiedDet = verifiedDetKeysRef.current.has(detFlagKey)
+      if (!alreadyVerifiedDet && typeof window !== 'undefined') {
         try {
           alreadyVerifiedDet = window.localStorage.getItem(detFlagKey) === '1'
         } catch {
@@ -3159,16 +3223,18 @@ export function LiveWalletVault({
           }
           if (!bytesEqual(sig, sigVerify)) {
             throw new Error(
-              `${connected.name} produced two different signatures for the exact same message (non-deterministic signing). Do not use wallet-signature derivation with this wallet; use "Create local vault" and download an encrypted backup file instead so your funds stay recoverable.`,
+              `${connected.name} produced two different signatures for the exact same message (non-deterministic signing). Do not use wallet-signature derivation with this wallet; use "Create local vault (no wallet)" and download an encrypted backup file instead so your funds stay recoverable.`,
             )
           }
+          verifiedDetKeysRef.current.add(detFlagKey)
           if (typeof window !== 'undefined') {
             try {
               window.localStorage.setItem(detFlagKey, '1')
             } catch {
-              // Non-fatal if storage is unavailable
+              // Non-fatal if storage is unavailable; in-session verification remains active
             }
           }
+          setWalletDetVerifiedFor(`${targetCluster}:${connected.name}:${targetWallet}`)
         } finally {
           if (
             clusterRef.current === targetCluster &&
@@ -3249,8 +3315,8 @@ export function LiveWalletVault({
       if (unlockedEpoch === null) return
       setStatusMsg(
         capturedBirthday > 0n
-          ? `Ephemeral local vault created at birthday slot #${capturedBirthday.toString()}. Save an encrypted backup before closing.`
-          : 'Ephemeral local vault created. Save an encrypted backup before closing.',
+          ? `Standalone local vault (no wallet) created at birthday slot #${capturedBirthday.toString()}. Download an encrypted backup file before depositing or closing this tab.`
+          : 'Standalone local vault (no wallet) created. Download an encrypted backup file before depositing or closing this tab.',
       )
     } catch (err) {
       if (clusterRef.current === targetCluster) {
@@ -4884,7 +4950,7 @@ export function LiveWalletVault({
   const handleDeposit = async () => {
     if (busy || connecting || !connected || !keys) return
     if (mainnetEphemeralGateActive) {
-      setErrorMsg('Confirm your ephemeral recovery seed backup before depositing on Mainnet.')
+      setErrorMsg('Confirm your standalone local vault backup before depositing on Mainnet.')
       return
     }
     const targetCluster = cluster
@@ -4999,7 +5065,7 @@ export function LiveWalletVault({
       if (pool.paused) {
         throw new Error(
           pool.paused === PAUSE_HARD_FREEZE
-            ? 'Pool #0 is cryptographically hard-frozen (PAUSE_HARD_FREEZE); deposits are disabled'
+            ? 'Pool #0 is cryptographically hard-frozen (hard freeze); deposits are disabled'
             : 'Pool #0 is currently paused; deposits are disabled',
         )
       }
@@ -5023,7 +5089,7 @@ export function LiveWalletVault({
       if (poolSnapPause !== 0) {
         throw new Error(
           poolSnapPause === PAUSE_HARD_FREEZE
-            ? 'Pool #0 is hard-frozen (PAUSE_HARD_FREEZE); deposits are disabled'
+            ? 'Pool #0 is hard-frozen (hard freeze); deposits are disabled'
             : 'Pool #0 is currently paused; deposits are disabled',
         )
       }
@@ -5047,7 +5113,7 @@ export function LiveWalletVault({
       if (!isSessionActive()) return
       if (!isNativeSol && mintInfo.transferHookProgram) {
         throw new Error(
-          `This Token-2022 mint enforces an active TransferHook program (${shortHash(mintInfo.transferHookProgram, 6, 4)}). Automatic ExtraAccountMetaList resolution is not built into the browser vault yet; deposit this mint via @audren-xyz/sdk or audren-client with explicit hookAccounts.`,
+          `This Token-2022 mint enforces an active TransferHook program (${shortHash(mintInfo.transferHookProgram, 6, 4)}). Automatic ExtraAccountMetaList resolution is not built into the Web Vault yet; deposit this mint via @audren-xyz/sdk or audren-client with explicit hookAccounts.`,
         )
       }
       const decimals = mintInfo.decimals ?? tok?.decimals ?? getTokenMeta(targetMint).decimals
@@ -5238,6 +5304,7 @@ export function LiveWalletVault({
         cluster: targetCluster,
         relayed: false,
         pending: res.pending,
+        isSelfDeposit: !customRecTrimmed,
         walletAddress: connectedAddrRef.current,
         walletLabel: connected?.name ?? 'connected wallet',
         summary: res.pending
@@ -5252,8 +5319,8 @@ export function LiveWalletVault({
       setShowDepositCustomRecipient(false)
       setStatusMsg(
         res.pending
-          ? 'Deposit broadcast submitted (confirmation pending). Syncing CompactWalletStore…'
-          : 'Deposit confirmed. Syncing CompactWalletStore…',
+          ? 'Deposit broadcast submitted (confirmation pending). Syncing private balance…'
+          : 'Deposit confirmed. Syncing private balance…',
       )
       await syncVault(keys, targetCluster, store, walletScope)
       if (!isVaultActive()) return
@@ -5317,7 +5384,7 @@ export function LiveWalletVault({
       const poolPaused = pauseLevel > 0
       if (pauseLevel === PAUSE_HARD_FREEZE) {
         throw new Error(
-          'Pool #0 is cryptographically hard-frozen (PAUSE_HARD_FREEZE); all spends and withdrawals are disabled.',
+          'Pool #0 is cryptographically hard-frozen (hard freeze); all spends and withdrawals are disabled.',
         )
       }
       if (mode === 'send' && poolPaused) {
@@ -5362,7 +5429,7 @@ export function LiveWalletVault({
       if (!isPreSubmitActive()) return
       if (mode === 'withdraw' && mintInfo.transferHookProgram) {
         throw new Error(
-          `This Token-2022 mint enforces an active TransferHook program (${shortHash(mintInfo.transferHookProgram, 6, 4)}). Automatic ExtraAccountMetaList resolution is not built into the browser vault yet; withdraw this mint via @audren-xyz/sdk or audren-client with explicit hookAccounts.`,
+          `This Token-2022 mint enforces an active TransferHook program (${shortHash(mintInfo.transferHookProgram, 6, 4)}). Automatic ExtraAccountMetaList resolution is not built into the Web Vault yet; withdraw this mint via @audren-xyz/sdk or audren-client with explicit hookAccounts.`,
         )
       }
       if (mode === 'withdraw' && !useRelayer && mintInfo.decimals !== null) {
@@ -6365,8 +6432,8 @@ export function LiveWalletVault({
       }
       setStatusMsg(
         receiptPending
-          ? 'Broadcast submitted (confirmation pending). Syncing CompactWalletStore…'
-          : 'Confirmed. Syncing CompactWalletStore…',
+          ? 'Broadcast submitted (confirmation pending). Syncing private balance…'
+          : 'Confirmed. Syncing private balance…',
       )
       await syncVault(keys, targetCluster, store, walletScope)
       if (!isVaultActive()) return
@@ -6386,7 +6453,7 @@ export function LiveWalletVault({
             summary:
               'Gateway broadcast outcome is pending confirmation on Solana. Check Solscan and click Sync RPC before retrying so you do not resubmit the same spend.',
           })
-          setStatusMsg('Relayed broadcast is pending confirmation. Syncing CompactWalletStore…')
+          setStatusMsg('Relayed broadcast is pending confirmation. Syncing private balance…')
           void syncVault(keys, targetCluster, store, walletScope).catch(() => {})
           return
         }
@@ -6462,7 +6529,7 @@ export function LiveWalletVault({
       if (mergePause !== 0) {
         throw new Error(
           mergePause === PAUSE_HARD_FREEZE
-            ? 'Pool #0 is hard-frozen (PAUSE_HARD_FREEZE); note consolidation is disabled'
+            ? 'Pool #0 is hard-frozen (hard freeze); note consolidation is disabled'
             : 'Pool #0 is currently paused; note consolidation is disabled',
         )
       }
@@ -7143,8 +7210,8 @@ export function LiveWalletVault({
       })
       setStatusMsg(
         mergePending
-          ? 'Consolidation broadcast submitted (confirmation pending). Syncing CompactWalletStore…'
-          : 'Consolidation confirmed. Syncing CompactWalletStore…',
+          ? 'Consolidation broadcast submitted (confirmation pending). Syncing private balance…'
+          : 'Consolidation confirmed. Syncing private balance…',
       )
       await syncVault(keys, targetCluster, store, walletScope)
       if (!isVaultActive()) return null
@@ -7174,7 +7241,7 @@ export function LiveWalletVault({
             summary:
               'Gateway merge broadcast outcome is pending confirmation on Solana. Check Solscan and click Sync RPC before retrying.',
           })
-          setStatusMsg('Relayed consolidation is pending confirmation. Syncing CompactWalletStore…')
+          setStatusMsg('Relayed consolidation is pending confirmation. Syncing private balance…')
           void syncVault(keys, targetCluster, store, walletScope).catch(() => {})
           return null
         }
@@ -7261,7 +7328,7 @@ export function LiveWalletVault({
       if (swapPause !== 0) {
         throw new Error(
           swapPause === PAUSE_HARD_FREEZE
-            ? 'Pool #0 is hard-frozen (PAUSE_HARD_FREEZE); shielded swaps are disabled'
+            ? 'Pool #0 is hard-frozen (hard freeze); shielded swaps are disabled'
             : 'Pool #0 is currently paused; shielded swaps are disabled',
         )
       }
@@ -7342,7 +7409,7 @@ export function LiveWalletVault({
       const activeSwapHook = inMintInfo.transferHookProgram ?? outMintInfo.transferHookProgram
       if (activeSwapHook) {
         throw new Error(
-          `This Token-2022 swap mint enforces an active TransferHook program (${shortHash(activeSwapHook, 6, 4)}). Automatic ExtraAccountMetaList resolution is not built into the browser vault yet; execute this swap via @audren-xyz/sdk or audren-client with explicit hookAccounts.`,
+          `This Token-2022 swap mint enforces an active TransferHook program (${shortHash(activeSwapHook, 6, 4)}). Automatic ExtraAccountMetaList resolution is not built into the Web Vault yet; execute this swap via @audren-xyz/sdk or audren-client with explicit hookAccounts.`,
         )
       }
       let inTokenProgram = inMintInfo.tokenProgram
@@ -8319,8 +8386,8 @@ export function LiveWalletVault({
       )
       setStatusMsg(
         swapPending
-          ? 'Swap broadcast submitted (confirmation pending). Syncing CompactWalletStore…'
-          : 'Swap confirmed. Syncing CompactWalletStore…',
+          ? 'Swap broadcast submitted (confirmation pending). Syncing private balance…'
+          : 'Swap confirmed. Syncing private balance…',
       )
       await syncVault(keys, targetCluster, store, walletScope)
       if (!isVaultActive()) return
@@ -8340,7 +8407,7 @@ export function LiveWalletVault({
             summary:
               'Gateway swap broadcast outcome is pending confirmation on Solana. Check Solscan and click Sync RPC before retrying.',
           })
-          setStatusMsg('Relayed swap is pending confirmation. Syncing CompactWalletStore…')
+          setStatusMsg('Relayed swap is pending confirmation. Syncing private balance…')
           void syncVault(keys, targetCluster, store, walletScope).catch(() => {})
           return
         }
@@ -8868,7 +8935,7 @@ export function LiveWalletVault({
       if (kaminoPause !== 0) {
         throw new Error(
           kaminoPause === PAUSE_HARD_FREEZE
-            ? 'Pool #0 is hard-frozen (PAUSE_HARD_FREEZE); all transactions are disabled.'
+            ? 'Pool #0 is hard-frozen (hard freeze); all transactions are disabled.'
             : 'Pool #0 is currently paused; only full exits are allowed.',
         )
       }
@@ -9410,7 +9477,7 @@ export function LiveWalletVault({
       setKaminoFeePreview(null)
       kaminoAtaProbeCacheRef.current = {}
       setKaminoEscrowShard(pickRandomEscrowShard(NUM_ESCROW_SHARDS))
-      setStatusMsg(defiPending ? 'Kamino DeFi pending confirmation. Syncing…' : 'Confirmed. Syncing CompactWalletStore…')
+      setStatusMsg(defiPending ? 'Kamino DeFi pending confirmation. Syncing…' : 'Confirmed. Syncing private balance…')
       await syncVault(keys, 'mainnet', store, walletScope)
       if (!isVaultActive()) return
       await refreshPoolAndBalances('mainnet', connectedAddrRef.current)
@@ -9429,7 +9496,7 @@ export function LiveWalletVault({
             summary:
               'Gateway Kamino DeFi broadcast outcome is pending confirmation on Solana. Check Solscan and click Sync RPC before retrying.',
           })
-          setStatusMsg('Relayed Kamino DeFi is pending confirmation. Syncing CompactWalletStore…')
+          setStatusMsg('Relayed Kamino DeFi is pending confirmation. Syncing private balance…')
           void syncVault(keys, 'mainnet', store, walletScope).catch(() => {})
           return
         }
@@ -9618,7 +9685,7 @@ export function LiveWalletVault({
       if (poolSnapPause !== 0) {
         throw new Error(
           poolSnapPause === PAUSE_HARD_FREEZE
-            ? 'Pool #0 is hard-frozen (PAUSE_HARD_FREEZE); deposits are disabled'
+            ? 'Pool #0 is hard-frozen (hard freeze); deposits are disabled'
             : 'Pool #0 is currently paused; deposits are disabled',
         )
       }
@@ -9761,6 +9828,7 @@ export function LiveWalletVault({
         pending: last.pending,
         walletAddress: targetSessionPubkey,
         walletLabel: `Session B_${targetIdx}`,
+        isSelfDeposit: true,
         summary: `Zero-dust sweep from Session B_${targetIdx}: +${formatUnits(committedAmount, 9)} SOL reshielded`,
       })
       void syncVault(keys, targetCluster, store, walletScope)
@@ -10118,7 +10186,9 @@ export function LiveWalletVault({
       setBackupPassphrase('')
       setBackupPassphraseConfirm('')
       setBackupStatus(
-        `Encrypted backup downloaded as audren-backup-${targetCluster}-${addrTag}-${day}.json (birthday slot #${effectiveBirthday.toString()} · PBKDF2-SHA256 600k + AES-256-GCM). Verify the file saved on disk before confirming Mainnet deposits.`,
+        targetCluster === 'mainnet' && unlockSourceRef.current === 'local'
+          ? `Encrypted backup downloaded as audren-backup-${targetCluster}-${addrTag}-${day}.json (birthday slot #${effectiveBirthday.toString()} · PBKDF2-SHA256 600k + AES-256-GCM). Verify the file saved on disk before confirming Mainnet deposits.`
+          : `Encrypted backup downloaded as audren-backup-${targetCluster}-${addrTag}-${day}.json (birthday slot #${effectiveBirthday.toString()} · PBKDF2-SHA256 600k + AES-256-GCM). Store it somewhere safe alongside your passphrase.`,
       )
     } catch (err) {
       if (vaultEpochRef.current !== startVaultEpoch || clusterRef.current !== targetCluster) return
@@ -10662,7 +10732,7 @@ export function LiveWalletVault({
         <div className="lv-notice-bar is-warn">
           <AlertCircle size={15} />
           <span style={{ flex: 1 }}>
-            Pool #0 is cryptographically hard-frozen (PAUSE_HARD_FREEZE) on {cluster}. All deposits, private sends, swaps, and withdrawals are frozen by the BN254 soundness circuit breaker.
+            Pool #0 is cryptographically paused (hard freeze) on {cluster}. All deposits, private sends, swaps, and withdrawals are frozen by the BN254 soundness circuit breaker.
           </span>
         </div>
       )}
@@ -10708,8 +10778,12 @@ export function LiveWalletVault({
             <h2>{connected ? `Unlock your vault with ${connected.name}.` : 'Your private Solana vault.'}</h2>
             <p>
               {connected
-                ? `${connected.name} is connected. Sign one free off-chain message to derive your private Audren keys locally on your device (no Solana transaction is sent).`
-                : 'Everything stays in your browser: keys are generated locally on your device, balances sync directly from Solana, and no server ever has access to your funds.'}
+                ? `${connected.name} is connected. ${
+                    walletDetVerified
+                      ? 'Sign a free off-chain message'
+                      : 'Approve a free off-chain signature (prompted twice on first setup to verify deterministic recovery)'
+                  } to derive your private Audren keys locally on your device (no Solana transaction is sent). Your ${connected.name} wallet recovers this exact vault on any device.`
+                : 'Connect Phantom, Solflare, or Backpack and your Solana wallet recovers your private vault automatically on any device: closing this tab never loses your funds. Everything runs locally in your browser with zero server custody.'}
             </p>
             <ul className="lv-connect-steps">
               <li>
@@ -10722,8 +10796,12 @@ export function LiveWalletVault({
                   </span>
                   <p>
                     {connected
-                      ? `Public wallet ${shortHash(connected.address, 6, 4)} is ready. Next, sign one off-chain message to unlock your private vault.`
-                      : 'Connect your Solana wallet, create a local browser vault, or restore an encrypted backup file.'}
+                      ? `Public wallet ${shortHash(connected.address, 6, 4)} is ready. ${
+                          walletDetVerified
+                            ? 'Next, sign 1 free off-chain message to unlock your private vault.'
+                            : `First-time setup asks you to sign the same free message twice in ${connected.name} to confirm deterministic recovery.`
+                        }`
+                      : 'Connect your Solana wallet (recommended; automatic recovery on any device), restore an encrypted backup file, or create a standalone no-wallet vault.'}
                   </p>
                 </div>
               </li>
@@ -10731,7 +10809,7 @@ export function LiveWalletVault({
                 <span className={`lv-step-dot ${connected ? 'is-current' : ''}`}>2</span>
                 <div>
                   <span className="lv-step-title">Sign to unlock &amp; sync with Solana</span>
-                  <p>Derives your private keys locally, scans the shared pool directly from Solana RPC, and encrypts wallet state inside your browser.</p>
+                  <p>Derives your private keys locally, scans the shared pool directly from Solana RPC, and encrypts wallet cache inside your browser. Closing the tab never loses wallet-derived funds.</p>
                 </div>
               </li>
               <li>
@@ -10821,11 +10899,14 @@ export function LiveWalletVault({
 
                   <div>
                     <p className="lv-unlock-step-title">
-                      Step 2 · Sign 1 message in {connected.name} to unlock
+                      {walletDetVerified
+                        ? `Step 2 · Sign 1 message in ${connected.name} to unlock`
+                        : `Step 2 · Sign in ${connected.name} to unlock (2 identical prompts on first setup)`}
                     </p>
                     <p className="lv-quote-loading" style={{ marginBottom: '12px' }}>
-                      Free off-chain signature (zero Solana transaction fees). Derives your private
-                      Audren keys locally on your device.
+                      {walletDetVerified
+                        ? `Free off-chain signature (zero Solana transaction fees). Closing this tab never loses funds: reconnecting ${connected.name} restores this vault on any device.`
+                        : `Free off-chain signature (zero Solana transaction fees). On first setup, ${connected.name} asks you to sign the same message twice to confirm deterministic recovery; future unlocks take 1 signature.`}
                     </p>
                     <button
                       type="button"
@@ -10839,7 +10920,7 @@ export function LiveWalletVault({
                     {discovered.find((w) => w.name === connected.name)?.supportsSignMessage === false && (
                       <p className="lv-quote-loading" style={{ color: '#8a5a00', marginTop: '8px' }}>
                         {connected.name} does not advertise off-chain message signing (common with Ledger
-                        hardware wallets). Click &ldquo;Create local vault&rdquo; below and save an
+                        hardware wallets). Click &ldquo;Create local vault (no wallet)&rdquo; below and save an
                         encrypted backup file instead. You can still use {connected.name} for deposits.
                       </p>
                     )}
@@ -10853,8 +10934,11 @@ export function LiveWalletVault({
                   disabled={busy || connecting}
                   onClick={handleCreateLocalVault}
                 >
-                  <Lock size={15} /> Create local vault
+                  <Lock size={15} /> Create local vault (no wallet)
                 </button>
+                <p className="lv-quote-loading" style={{ marginTop: '6px' }}>
+                  Standalone no-wallet mode: generates a random in-memory seed. Download an encrypted backup file before depositing.
+                </p>
               </>
             ) : (
               <>
@@ -10879,7 +10963,7 @@ export function LiveWalletVault({
                     <div className="lv-empty-action" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
                       <p style={{ margin: 0 }}>
                         No Solana browser wallet extension detected in this browser. Install a wallet,
-                        open this page inside Phantom Mobile, create a local vault below, or try the
+                        open this page inside Phantom Mobile, create a standalone local vault below, or try the
                         free no-wallet Devnet Sandbox right away.
                       </p>
                       <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
@@ -10924,9 +11008,12 @@ export function LiveWalletVault({
                     disabled={busy || connecting}
                     onClick={handleCreateLocalVault}
                   >
-                    <Lock size={15} /> Create local vault
+                    <Lock size={15} /> Create local vault (no wallet)
                   </button>
                 </div>
+                <p className="lv-quote-loading" style={{ marginTop: '6px' }}>
+                  Standalone no-wallet mode: generates a random in-memory seed. Download an encrypted backup file before depositing.
+                </p>
               </>
             )}
 
@@ -10997,7 +11084,7 @@ export function LiveWalletVault({
 
                   <div style={{ borderTop: '1px solid rgba(22, 22, 20, 0.08)', paddingTop: '12px' }}>
                     <span className="lv-box-title">Restore from 64-hex recovery seed</span>
-                    <p>Paste a raw 32-byte recovery seed (64 hex characters) saved from an ephemeral vault. Uses the optional birthday slot above if entered.</p>
+                    <p>Paste a raw 32-byte recovery seed (64 hex characters) saved from a standalone local vault, backup export, or Audren SDK/CLI. Uses the optional birthday slot above if entered.</p>
                     <form className="lv-backup-row" onSubmit={(e) => e.preventDefault()}>
                       <input
                         id="lv-locked-recovery-seed"
@@ -11077,6 +11164,7 @@ export function LiveWalletVault({
             lens={perspectiveLens}
             onLensChange={setPerspectiveLens}
             cluster={cluster}
+            unlockSource={unlockSource}
             walletAddress={connectedAddress}
             walletLabel={connected?.name ?? 'connected wallet'}
             audrenAddress={keys.address}
@@ -11096,24 +11184,24 @@ export function LiveWalletVault({
             lastReceipt={lastReceipt}
           />
           {unlockSource === 'wallet' && !walletBackedUp && !walletBackupNudgeDismissed && !isWatchOnly && seedBytes && (
-            <div className="lv-notice-bar is-warn" style={{ marginBottom: '12px' }}>
+            <div className="lv-notice-bar" role="status" style={{ marginBottom: '12px' }}>
               <ShieldCheck size={15} style={{ flexShrink: 0 }} />
               <span style={{ flex: 1 }}>
-                Save an encrypted vault backup file (PBKDF2-SHA256 + AES-256-GCM) so you can always recover your private funds independently even if you switch wallets or Solana wallets migrate to post-quantum signing.
+                Your {connected?.name ?? 'Solana'} wallet recovers this vault automatically on any device: closing this tab never loses your funds. Optional: save an encrypted backup file (PBKDF2-SHA256 + AES-256-GCM) for faster rescans, wallet switching, or future post-quantum wallet upgrades.
               </span>
               <button
                 type="button"
-                className="lv-mini-btn is-active"
+                className="lv-mini-btn"
                 onClick={() => setShowTopBackupPanel(true)}
               >
-                <Download size={12} /> Back up now
+                <Download size={12} /> Save optional backup
               </button>
               <button
                 type="button"
                 className="lv-mini-btn"
                 onClick={() => setWalletBackupNudgeDismissed(true)}
               >
-                Later
+                Dismiss
               </button>
             </div>
           )}
@@ -11190,9 +11278,17 @@ export function LiveWalletVault({
                 <span className="lv-ledger-kicker is-ok">
                   {strangerView ? 'What Solana observers see' : 'Shielded balances'}
                 </span>
-                {isWatchOnly && (
+                {isWatchOnly ? (
                   <span className="lv-wallet-pill mono">Watch-only · Mode 2 FVK</span>
-                )}
+                ) : unlockSource === 'wallet' ? (
+                  <span className="lv-wallet-pill mono">
+                    Wallet-recovered{connected?.name ? ` · ${connected.name}` : ''}
+                  </span>
+                ) : unlockSource === 'backup' ? (
+                  <span className="lv-wallet-pill mono">Restored vault</span>
+                ) : unlockSource === 'local' ? (
+                  <span className="lv-wallet-pill mono">Standalone local vault</span>
+                ) : null}
                 {!isWatchOnly && seedBytes && !strangerView && (
                   <select
                     aria-label="HD sub-account"
@@ -11250,7 +11346,7 @@ export function LiveWalletVault({
                       unsavedEphemeralVault &&
                       typeof window !== 'undefined' &&
                       !window.confirm(
-                        'Your ephemeral local vault has not been backed up yet. Locking will clear its secret seed from memory permanently. Continue?',
+                        'Your standalone local vault has not been backed up yet. Locking will clear its secret seed from memory permanently. Continue?',
                       )
                     ) {
                       return
@@ -11468,12 +11564,12 @@ export function LiveWalletVault({
                     </span>
                     {mainnetEphemeralGateActive ? (
                       <>
-                        <code className="mono">Back up ephemeral seed first</code>
+                        <code className="mono">Save backup to reveal Mainnet address</code>
                         <button
                           type="button"
                           className="lv-copy-chip"
                           disabled
-                          title="Back up your ephemeral recovery seed before receiving Mainnet funds"
+                          title="Save your standalone local vault backup before receiving Mainnet funds"
                         >
                           <Lock size={12} /> Locked
                         </button>
@@ -12006,9 +12102,9 @@ export function LiveWalletVault({
                 <>
                   {mainnetEphemeralGateActive && seedBytes && (
                     <div className="lv-backup-box">
-                      <span className="lv-box-title">Back up your ephemeral seed before depositing on Mainnet</span>
+                      <span className="lv-box-title">Back up your standalone local vault before depositing on Mainnet</span>
                       <p>
-                        You unlocked an ephemeral browser-generated vault. Its 32-byte recovery seed lives only in memory and cannot be recovered if you close this tab. Save your seed or download an encrypted backup before depositing Mainnet funds.
+                        You created a standalone no-wallet local vault. Its random 32-byte recovery seed lives only in memory and cannot be recovered if you close this tab. Save your recovery seed or download an encrypted backup file before depositing Mainnet funds.
                       </p>
                       <div className="lv-backup-row">
                         <button
@@ -12342,7 +12438,7 @@ export function LiveWalletVault({
                         {formatUnits(maxSpendableNotePair, activeMintDecimals)} of{' '}
                         {formatUnits(activeMintTotal, activeMintDecimals)} {activeMintMeta.symbol}).{' '}
                         {poolHardFrozen
-                          ? 'All outflows and note consolidation are frozen while Pool #0 is hard-frozen (PAUSE_HARD_FREEZE).'
+                          ? 'All outflows and note consolidation are frozen while Pool #0 is hard-frozen (hard freeze).'
                           : poolSoftOrHardPaused
                             ? 'Note consolidation is disabled while Pool #0 is soft-paused. Withdraw up to the largest 2-note full exit instead.'
                             : 'Submitting below automatically batch-consolidates your notes first, then executes in sequence.'}
@@ -13348,7 +13444,7 @@ export function LiveWalletVault({
                         </div>
                       </div>
                       <p className="lv-quote-loading">
-                        For stateful Solana protocols that require a persistent public position PDA (borrowing, perp margin, CLMM ranges), fund <span>B<sub>{sessionIndex}</sub></span> via relayed Withdraw with zero on-chain signer link to {connected?.name ? `your ${connected.name} wallet` : 'your connected wallet'}, then sweep back cleanly when closed.
+                        For stateful Solana protocols that require a persistent public position PDA (borrowing, perp margin, CLMM ranges), fund <span>B<sub>{sessionIndex}</sub></span> via relayed Withdraw with zero on-chain signer link to {connected?.name ? `your ${connected.name} wallet` : 'your public wallet'}, then sweep back cleanly when closed.
                       </p>
                       <div className="lv-addr-row">
                         <code className="mono">{defiSession.pubkeyBase58}</code>
@@ -14010,7 +14106,7 @@ export function LiveWalletVault({
       <div className="lv-notice-bar is-warn">
         <AlertCircle size={15} />
         <span style={{ flex: 1 }}>
-          <span className="lv-strong">Audren ({AUDREN.releaseTag}):</span> 192 B BN254 Groth16 global 4-ary MASP (17,861 R1CS) ·
+          <span className="lv-strong">Audren ({AUDREN.deployedReleaseTag} on {cluster}):</span> 192 B BN254 Groth16 global 4-ary MASP (17,861 R1CS) ·
           Perpetual Powers of Tau + 2-contribution release-environment Phase-2 ceremony (<code>{shortHash(AUDREN.pkCompressedSha256, 8, 6)}</code>) ·
           Pre-audit release with active program upgrade authority · Program ID:{' '}
           <a href={solscanAddress(AUDREN.programId, cluster)} target="_blank" rel="noreferrer" className="mono" style={{ textDecoration: 'underline' }}>

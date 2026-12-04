@@ -1,6 +1,6 @@
 # Audren Program IDLs, Metadata & Zero-Drift Verifier
 
-Complete, machine-verified Interface Definition Languages (IDLs), canonical on-chain security metadata, and the repo-wide 19-category zero-drift verifier for Audren.
+Complete, machine-verified Interface Definition Languages (IDLs), canonical on-chain security metadata, and the repo-wide 20-category zero-drift verifier for Audren.
 
 ## Published & Generated Files
 
@@ -21,9 +21,9 @@ Running `python3 idl/generate-idl.py` deterministically updates all of the follo
 import { AUDREN_CODAMA_IDL, AUDREN_ANCHOR_IDL } from "@audren-xyz/sdk/idl";
 ```
 
-> **Direct IDL vs. Prover/Raw Framing Scope:** `Deposit` (`Tag 3`, incl. `v1.7.0` `0x10 SEPARATE_RENT_PAYER` & `0x20 DYNAMIC_MEMO`), `OpenPage` (`Tag 2`), `ArchiveRoot` (`Tag 10`, `64 B` `RootCheckpoint` `AUD1CP01`), and pool/lane admin instructions are directly callable from the published IDLs alone (and via `#![no_std]` `crates/audren-cpi` for on-chain Solana program CPIs). Shielded spends (`Tag 5 Transact`) and atomic DeFi CPIs (`Tag 6 ExecViaEscrow`) additionally require local BN254 Groth16 proof generation (`audren_joinsplit.pk`) and raw (un-length-prefixed) binary trailing framing plus conditional rollover/token/router accounts defined in [`docs/WIRE_STABILITY.md`](../docs/WIRE_STABILITY.md), [`program/src/lib.rs`](../program/src/lib.rs), and [`crates/client/src/instructions.rs`](../crates/client/src/instructions.rs) (with tags/flags/domains in [`crates/audren-core/src/instruction.rs`](../crates/audren-core/src/instruction.rs)) and implemented in the optional open-source SDK builders (`audren-client`, `@audren-xyz/sdk`, Swift, Kotlin). Anchor's default Borsh serializer prefixes `bytes` fields with a `u32` length, which the on-chain program rejects on `Transact`, `ExecViaEscrow`, and `UpdatePool`.
+> **Direct IDL vs. Prover/Raw Framing Scope:** `Deposit` (`Tag 3`; `v1.7.0` source on `main` adds `0x10 SEPARATE_RENT_PAYER` & `0x20 DYNAMIC_MEMO` pending Mainnet upgrade), `OpenPage` (`Tag 2`), `ArchiveRoot` (`Tag 10`, `64 B` `RootCheckpoint` `AUD1CP01`, `v1.7.0` source pending Mainnet upgrade), and pool/lane admin instructions are directly callable from the published IDLs alone (and via `#![no_std]` `crates/audren-cpi` for on-chain Solana program CPIs). Shielded spends (`Tag 5 Transact`) and atomic DeFi CPIs (`Tag 6 ExecViaEscrow`) additionally require local BN254 Groth16 proof generation (`audren_joinsplit.pk`) and raw (un-length-prefixed) binary trailing framing plus conditional rollover/token/router accounts defined in [`docs/WIRE_STABILITY.md`](../docs/WIRE_STABILITY.md), [`program/src/lib.rs`](../program/src/lib.rs), and [`crates/client/src/instructions.rs`](../crates/client/src/instructions.rs) (with tags/flags/domains in [`crates/audren-core/src/instruction.rs`](../crates/audren-core/src/instruction.rs)) and implemented in the optional open-source SDK builders (`audren-client`, `@audren-xyz/sdk`, Swift, Kotlin). Anchor's default Borsh serializer prefixes `bytes` fields with a `u32` length, which the on-chain program rejects on `Transact`, `ExecViaEscrow`, and `UpdatePool`.
 
-## Regenerating & Running the 19-Category Zero-Drift Verifier
+## Regenerating & Running the 20-Category Zero-Drift Verifier
 
 ```bash
 python3 idl/generate-idl.py
@@ -32,12 +32,12 @@ python3 idl/verify-idl.py
 
 `idl/verify-idl.py` is not just an IDL diff — it is the authoritative cross-repository consistency gate run on every CI build (`Zero-Drift & Docs Verification`):
 1. Byte-for-byte freshness of all 5 IDL JSONs and `packages/sdk/src/idl.ts`.
-2. Exact 10 instruction tags (`0..=9`), 34 error codes (`6000..=6033`), 10 fixed account layouts (Codama & Anchor round-trip sizing), and 14 PDA seeds (`audren_*`).
-3. Unified release version alignment across all 12 Rust, TypeScript, and Kotlin manifests + `idl/security.json` + embedded `.security.txt` in `program/src/lib.rs` and `tests/mock-router/src/lib.rs`.
-4. Verifiable build toolchain pins (`rust-toolchain.toml`, `scripts/build-sbf.py`, `scripts/upgrade-program.sh`, `program/Cargo.toml`, `tests/mock-{router,hook}/Cargo.toml`, `.github/workflows/ci.yml`).
+2. Exact 11 instruction tags (`0..=10`), 34 error codes (`6000..=6033`), 11 fixed account layouts (Codama & Anchor round-trip sizing), and 15 PDA seeds (`audren_*`).
+3. Unified release version alignment across all 14 Rust, TypeScript, and Kotlin manifests + `idl/security.json` + embedded `.security.txt` in `program/src/lib.rs` and `tests/mock-router/src/lib.rs`.
+4. Verifiable build toolchain pins (`rust-toolchain.toml`, `scripts/build-sbf.py`, `scripts/upgrade-program.sh`, `program/Cargo.toml`, `tests/mock-{router,hook,cpi-caller}/Cargo.toml`, `.github/workflows/ci.yml`).
 5. Cross-layer wire constant, `JUPITER_CPI_EXCLUDED_DEXES` (4 layers), `DEFAULT_GATEWAY_URL` / `DEFAULT_DEVNET_GATEWAY_URL`, and thin-wrapper byte-ceiling checks (`apps/web/lib/audren-prover.ts < 2,500 B`, `apps/web/lib/audren-crypto.ts < 3,000 B`).
 6. Byte-identical WASM prover & ceremony ProvingKey parity across Rust, SDK, Web, `ceremony/transcript.json`, `program/src/vk_generated.rs`, and all 7 WASM/PK/worker `?v=<8-hex>` cache-buster pins (across 5 files).
-7. `apps/web/lib/protocol.ts` & `docs/DEPLOYMENTS.md` register parity, Apache-2.0 license & `og-image.png` brand parity, relative markdown link resolution, forbidden/stale token scanning, clean public `wrangler.jsonc` hygiene, `spec/test-vectors.json`, `apps/web/public/llms.txt` / `llms-full.txt` source parity, and all 86 UniFFI Swift/Kotlin export + `<REDACTED>` redaction checks.
+7. `apps/web/lib/protocol.ts` & `docs/DEPLOYMENTS.md` register parity, Apache-2.0 license & `og-image.png` brand parity, relative markdown link resolution, forbidden/stale token scanning, clean public `wrangler.jsonc` hygiene, `spec/test-vectors.json`, `apps/web/public/llms.txt` / `llms-full.txt` source parity, `docs/CRYPTOGRAPHIC_RESPONSE.md` review-date/no-PRD-smell/PQ cross-reference parity (Check 20), and all 92 UniFFI Swift/Kotlin export + `<REDACTED>` redaction checks.
 
 ## On-Chain Solana Program Metadata (`ProgM6JCCvbYkfKqJYHePx4xxSUSqJp7rh8Lyv7nk7S`)
 

@@ -30,6 +30,7 @@ export interface StoryboardReceipt {
   proverMs?: number
   relayed: boolean
   pending?: boolean
+  isSelfDeposit?: boolean
   summary: string
   gatewayHost?: string
   walletAddress?: string | null
@@ -42,6 +43,7 @@ interface DemoPrivacyLensProps {
   lens: PerspectiveLens
   onLensChange: (next: PerspectiveLens) => void
   cluster: 'mainnet' | 'devnet'
+  unlockSource?: 'wallet' | 'local' | 'backup' | 'watch' | null
   walletAddress: string | null
   walletLabel?: string
   audrenAddress: string
@@ -61,6 +63,7 @@ export function DemoPrivacyLens({
   lens,
   onLensChange,
   cluster,
+  unlockSource = null,
   walletAddress,
   walletLabel = 'connected wallet',
   audrenAddress,
@@ -75,9 +78,17 @@ export function DemoPrivacyLens({
 }: DemoPrivacyLensProps) {
   const [ownerExpanded, setOwnerExpanded] = useState(false)
   const isExpanded = lens !== 'owner' || ownerExpanded
-  const shortWallet = walletAddress ? shortHash(walletAddress, 5, 4) : 'Ephemeral local vault'
-  const shortAud1 = addressLocked ? 'Back up ephemeral seed first' : shortHash(audrenAddress, 10, 6)
-  const displayWallet = walletLabel.trim() || 'connected wallet'
+  const isWatchOnly = unlockSource === 'watch'
+  const vaultOriginLabel =
+    unlockSource === 'wallet' && walletAddress
+      ? shortHash(walletAddress, 5, 4)
+      : unlockSource === 'backup'
+        ? 'Restored vault (backup/seed)'
+        : unlockSource === 'watch'
+          ? 'Watch-only (Mode 2 FVK)'
+          : 'Standalone local vault'
+  const shortAud1 = addressLocked ? 'Save backup to reveal Mainnet address' : shortHash(audrenAddress, 10, 6)
+  const displayWallet = walletAddress ? walletLabel.trim() || 'connected wallet' : 'public wallet'
 
   const handleSelectLens = (next: PerspectiveLens) => {
     onLensChange(next)
@@ -90,25 +101,33 @@ export function DemoPrivacyLens({
     owner: {
       kicker: 'Perspective 1 of 4 · Local browser only',
       shortHint: 'Only your browser decrypts balances & memos',
-      title: 'What you see (Vault Owner)',
-      summary:
-        'Your spending and viewing keys stay strictly in browser memory. Your device scans public pool pages locally and decrypts only the private notes addressed to you.',
+      title: isWatchOnly ? 'What you see (Watch-only Viewer)' : 'What you see (Vault Owner)',
+      summary: isWatchOnly
+        ? 'Your read-only Mode 2 viewing key stays strictly in browser memory with zero spending authority. Your device scans public pool pages locally and decrypts only notes belonging to this viewing key.'
+        : 'Your spending and viewing keys stay strictly in browser memory. Your device scans public pool pages locally and decrypts only the private notes addressed to you.',
       activeNode: 0,
       meters: [
-        { label: 'Your wallet', badge: 'Local', state: 'open' as MeterState },
+        { label: 'Vault mode', badge: isWatchOnly ? 'Watch-only' : 'Local', state: 'open' as MeterState },
         { label: 'Token & amount', badge: 'Decrypted', state: 'open' as MeterState },
         { label: 'Spent note', badge: 'Known', state: 'open' as MeterState },
-        { label: 'Spend authority', badge: 'Device only', state: 'sealed' as MeterState },
+        {
+          label: 'Spend authority',
+          badge: isWatchOnly ? 'None (FVK)' : 'Device only',
+          state: 'sealed' as MeterState,
+        },
       ],
       visibleTitle: 'Visible only on your device',
       visible: [
         ['Shielded balances', `${shieldedAssetCount} asset${shieldedAssetCount === 1 ? '' : 's'} · ${unspentNoteCount} note${unspentNoteCount === 1 ? '' : 's'}`],
         ['Reusable receive address', shortAud1],
-        ['Proving & note decryption', 'Local browser prover (~2s)'],
+        [
+          isWatchOnly ? 'Ledger & note decryption' : 'Proving & note decryption',
+          isWatchOnly ? 'Read-only Mode 2 FullViewingKey' : 'Local browser prover (~2s)',
+        ],
       ],
       hiddenTitle: 'Protected from every external party',
       hidden: [
-        ['Spending authority', 'Never leaves your device'],
+        ['Spending authority', isWatchOnly ? 'Not loaded (read-only viewing key)' : 'Never leaves your device'],
         ['Which note you spend', 'Zero-knowledge proof'],
         ['Local browser cache', 'Encrypted at rest'],
       ],
@@ -162,8 +181,8 @@ export function DemoPrivacyLens({
       hiddenTitle: 'Blind to infrastructure operators',
       hidden: [
         ['Private transfer amount & token', 'Encrypted inside commitment'],
-        ['Your spend_sk / view_sk / aud1', 'Never transmitted'],
-        ['Reference gateway IP-to-nullifier log', 'Zero in inflight_nullifiers (202 timeout rows pruned <= 5m)'],
+        ['Your private spend & view keys', 'Never transmitted'],
+        ['Reference gateway IP logging', 'Zero IP data stored on disk (daily RAM salt only)'],
       ],
     },
     chain: {
@@ -192,7 +211,7 @@ export function DemoPrivacyLens({
           useRelayer ? 'Relayed private tx' : 'Direct Self-Pay private tx',
           useRelayer
             ? '192 B proof · spend marks · encrypted memos'
-            : `${shortWallet} fee payer · 192 B proof · encrypted memos`,
+            : `${walletAddress ? shortHash(walletAddress, 5, 4) : 'Connected wallet'} fee payer · 192 B proof · encrypted memos`,
         ],
         ['Public entry / exit / DeFi leg', 'Deposit, withdrawal & external DeFi amounts'],
       ],
@@ -200,7 +219,11 @@ export function DemoPrivacyLens({
       hidden: [
         [
           useRelayer ? `Your ${displayWallet} on relayed spend` : 'Fee payer privacy',
-          useRelayer ? shortWallet : 'Enable Gateway to hide fee payer',
+          useRelayer
+            ? walletAddress
+              ? `${shortHash(walletAddress, 5, 4)} absent from tx`
+              : 'Absent from tx (Gateway pays fees)'
+            : 'Enable Gateway to hide fee payer',
         ],
         ['Spent note & link to deposit', 'Hidden by ZK proof'],
         ['Private transfer token & amount', 'Sealed encrypted memo'],
@@ -211,8 +234,8 @@ export function DemoPrivacyLens({
   const pipeNodes = [
     {
       tag: '1 · Browser RAM',
-      title: 'Local keys & prover',
-      detail: `${shortWallet} · ${unspentNoteCount} note${unspentNoteCount === 1 ? '' : 's'}`,
+      title: isWatchOnly ? 'Local viewing key' : 'Local keys & prover',
+      detail: `${vaultOriginLabel} · ${unspentNoteCount} note${unspentNoteCount === 1 ? '' : 's'}`,
     },
     {
       tag: '2 · ZK Envelope',
@@ -435,8 +458,11 @@ export function LiveReceiptStoryboard({
           },
           {
             step: '3 · Sealed note',
-            title: '106 B PQ self-memo',
-            desc: 'Encrypted with PQ symmetric nk-keyed ChaCha20-Poly1305; only your viewing key decrypts it, ready to spend now.',
+            title: receipt.isSelfDeposit === false ? '106 B recipient memo' : '106 B PQ self-memo',
+            desc:
+              receipt.isSelfDeposit === false
+                ? 'Encrypted with X25519 ECDH ChaCha20-Poly1305; only the recipient’s viewing key can decrypt it (and only their spending key can spend it).'
+                : 'Encrypted with PQ symmetric nk-keyed ChaCha20-Poly1305; only your viewing key decrypts it, ready to spend now.',
             tone: 'sealed' as const,
           },
         ],

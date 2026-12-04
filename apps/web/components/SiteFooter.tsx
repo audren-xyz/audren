@@ -23,7 +23,7 @@ export function SiteFooter({ current }: { current?: NavSection }) {
           </Link>
           <p className="footer-tagline">
             Private transfers, shielded DeFi swaps, selective receipts, and live ZK proofs of
-            holdings on Solana. Self-custodial, Apache-2.0 open source, pre-audit.
+            holdings on Solana. Self-custodial, Apache-2.0 open source.
           </p>
           <a
             href={solscanAddress(AUDREN.programId, 'mainnet')}

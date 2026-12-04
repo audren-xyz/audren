@@ -5,7 +5,7 @@
 ## Affected Packages
 
 - [ ] `program/` (on-chain sBPFv3 program)
-- [ ] `crates/audren-core/`, `crates/audren-circuits/`, `crates/client/`, or `crates/audren-ffi/`
+- [ ] `crates/audren-core/`, `crates/audren-cpi/`, `crates/audren-circuits/`, `crates/client/`, or `crates/audren-ffi/`
 - [ ] `ceremony/`, `idl/` (Codama / Anchor IDLs or `security.json`), or `spec/test-vectors.json`
 - [ ] `packages/sdk/` (`@audren-xyz/sdk`), `packages/swift/`, or `packages/kotlin/`
 - [ ] `apps/relay/` (Bundled Multi-Cluster Relayer — standalone Gateway v1 changes belong in `audren-xyz/gateway`)
@@ -15,7 +15,7 @@
 ## Verification
 
 - [ ] `python3 idl/verify-idl.py` passes cleanly
-- [ ] `cargo clippy -- -D warnings` and `cargo check` pass for `program/`, `tests/mock-router/`, `tests/mock-hook/`, and `--workspace --tests`, plus `cargo test --manifest-path program/Cargo.toml`
+- [ ] `cargo clippy -- -D warnings` and `cargo check` pass for `program/`, `crates/audren-cpi/`, `tests/mock-router/`, `tests/mock-hook/`, `tests/mock-cpi-caller/`, and `--workspace --tests`, plus `cargo test --manifest-path program/Cargo.toml`
 - [ ] `cargo run -p audren-circuits --release --bin ceremony -- verify` passes cleanly
 - [ ] `pnpm` typecheck/tests/build pass for touched TypeScript packages (`packages/sdk`, `apps/relay`, `apps/web`)
 - [ ] If `crates/audren-ffi/` changed: regenerated Swift/Kotlin bindings and conformance tests pass

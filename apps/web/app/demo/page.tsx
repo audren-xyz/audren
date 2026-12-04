@@ -39,7 +39,7 @@ const DEMO_JSON_LD = jsonLdScript({
       url: 'https://audren.xyz/demo/',
       applicationCategory: 'FinanceApplication',
       browserRequirements: 'Modern browser with WebAssembly and WebCrypto',
-      softwareVersion: AUDREN.version,
+      softwareVersion: AUDREN.deployedReleaseTag.replace(/^v/, ''),
       offers: {
         '@type': 'Offer',
         price: '0',

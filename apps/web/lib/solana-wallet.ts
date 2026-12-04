@@ -130,7 +130,7 @@ export function normalizeWalletError(
     (context === 'signMessage' && /ledger/i.test(raw))
   ) {
     return new Error(
-      `${wallet} could not sign the off-chain unlock message (common with Ledger or hardware wallets). Click "Create local vault" and save an encrypted backup file instead. You can still connect ${wallet} to deposit SOL and tokens.`,
+      `${wallet} could not sign the off-chain unlock message (common with Ledger or hardware wallets). Click "Create local vault (no wallet)" and save an encrypted backup file instead. You can still connect ${wallet} to deposit SOL and tokens.`,
     )
   }
   if (context === 'signTransaction' && /ledger|blind sign/i.test(raw)) {
