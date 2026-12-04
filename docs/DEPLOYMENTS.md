@@ -85,6 +85,7 @@ The latest deterministic `sBPFv3` binary (`b932f8c520f78a1beb4468f5e8c1f071e3073
 | Flow | Instruction & Mode | Mainnet Slot | CU | Transaction Signature |
 |---|---|---|---|---|
 | **Program Upgrade (`v1.7.0`, current `b932f8c`)** | `BPFLoaderUpgradeable` deterministic ELF (`203,792 B`, `ArchiveRoot` Tag 10 `AUD1CP01` + `Deposit` `0x10`/`0x20` CPI flags) | `477,380,166` | — | `2WwnpLq3asxHQJwkuqcqNBmnd3bNh3tm8hrM8mXfWY7xVVBzuvqaRCsa1cbmhx1mNQ2i9jxBz99jPVGR6SCiHiCS` |
+| **`ArchiveRoot` (`v1.7.0`, `RootCheckpoint` PDA `8uGXL4B8...xPcB`)** | Tag 10 `ArchiveRoot` (`ringKind=1 EPOCH`, `ringIdx=60`, `64 B` `AUD1CP01`, `rootSlot=476,151,119`; idempotent retry at `477,394,099` `6,305 CU`: `4UZ5hnfD...3R1PcPu`) | `477,394,091` | `8,383` | `2VT36t78E9ywbCgb3bp79qaWER9eAt8h2aN6rp2hDaBwBLccDHrTYL5hZW7YPyRNripLjpdsFpj8oRu5MGs1n1zN` |
 | **Pool #0 `PoolGuardian` + 7 `VaultGuard` Caps** | Tag 8 `UpdatePool` (actions 4 & 5: dedicated guardian + WSOL/USDC/USDT/PYUSD/EURC/JitoSOL/JLP caps) | `477,127,016` | — | `2iQCMsiYamEmZwia2ufKuJm6FGU1p5Nw4U1LdmnMEhfucSB56ASZ1ZFffYYKS9o51rY6jozrZjqnKvn5bXM8CTvp` |
 | **Prior Program Upgrade (`v1.6.0`, `ae01c9b`)** | `BPFLoaderUpgradeable` deterministic ELF (`194,496 B`, Track 1 `PoolGuardian`/`VaultGuard`/`TripSoundnessCanary`) | `477,052,804` | — | `5nCtmLdkHihr2WM3ERmb77mFuRXRo7Cdo9F9Lukj8QsBrved4GdRVj6miaMgMnqutGwc9aJcPNdGEtkXpAZc3oBD` |
 | **Prior Program Upgrade (`v1.5.1`, `0bb655b`)** | `BPFLoaderUpgradeable` deterministic ELF (`172,632 B`, Pinocchio `0.12.0` SIMD-0449 `r2`) | `476,516,707` | — | `5PzzSN7DdXDQFYEj3i6sFPgZjDekXAF4PJf8P42ofXFWTHZt5okBo24bASjrgstJ2mXZLrEY5TLeSxBeX9ab6J1V` |
@@ -112,6 +113,8 @@ The latest deterministic `sBPFv3` binary (`b932f8c520f78a1beb4468f5e8c1f071e3073
 
 **Devnet reference transactions (`slot 529,388,448` `v1.7.0` deploy, `slot 529,163,450` guardrails, matching `apps/web/lib/protocol.ts`):**
 - Program deploy (`v1.7.0`, slot `529,388,448`): `4vxiMWWAcfDe1bmNchUK33NPLrkwLnVJqAvyhrSSqhQVALdke4sh6D9UeCGSr9ExtervXGcAgiuxCq542CKsfedb`
+- `ArchiveRoot` (`v1.7.0` Tag 10, `5,383 CU`, slot `529,401,445`, `RootCheckpoint` `8AQfZSKx6RjvGWVgHUSBhsPwXayhbwqsi8LeQy3ovQg3`): `2uax6xBWWsnHFLXvorQXS7PFt7jC6Zo6zEoNQy67WGr3w9wfDVNiUrdCLNQtz1KxLo84ndzkWt6YmVk9WnWxrUFS` (idempotent retry `3,305 CU`, slot `529,401,452`: `5vdv5WtyY8h9T5kbC8xTkRYT2RkqKsKMkfyfYJnvv8ef72etPzqNRvgjYaWKSns95J311XzVcyyNgnTaCfhq6nqD`)
+- `Deposit` with `0x10 SEPARATE_RENT_PAYER` + `0x20 DYNAMIC_MEMO` (`v1.7.0` Tag 3, `54,985 CU`, slot `529,401,830`, 0-lamport ephemeral depositor + verified `AUD1DYN1` decryption): `25j6UQ7BnvvCiFbAU8MNctzbib6i1HJRagfiSVLDgQSMf8Q4WAJWmynYXktNYigH66wuMGHHJTvJSjtemyt8sAag`
 - Pool #0 `PoolGuardian` + WSOL/USDC `VaultGuard` (`UpdatePool` actions 4 & 5, slot `529,163,450`): `5mMH5aZWSwLyNbTK7VF3kigpzUWeBh1WQeMo2Ygxzyk6ns2NqVQrkSYZTDCunMGHHeAHS8z11FBCU6pQgN8Qasdd`
 - Prior program deploy (`v1.6.0`, slot `529,076,776`): `2vwyActWqAoZYHn7mEoy9FabyRMEbD8Qx9SXVWPXDx71xSbA9RLmY3XVTLTArg5ejnFxhCS9QiHskgRMepzTZS19`
 - `InitRootHistory`: `4omckSRcLCfjoW3WXr9sfDwvdcxsVAPtzpXgPQJDfqdnn1bnCMTNeJfwNJmeUfzfeCVn6CwSngidwczPa686Dwzz`

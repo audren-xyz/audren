@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Live Cluster Pool #0 Initializer, v1.6.0 `GlobalRootHistory` Migrator & Full Empirical On-Chain E2E Suite.
+ * Live Cluster Pool #0 Initializer, `GlobalRootHistory` Migrator & Full Empirical On-Chain E2E Suite (`v1.7.0`).
  *
  * Uses `@audren-xyz/sdk` + `@audren-xyz/sdk/prover` (WASM) over real Solana Transaction v1 (`0x81`)
  * against Devnet or Mainnet:

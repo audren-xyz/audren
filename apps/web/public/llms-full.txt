@@ -111,7 +111,8 @@ All addresses below are identical on Solana Mainnet and Devnet unless labeled ot
 - **Frozen Proving Artifacts:**
   - Proving Key (`audren_joinsplit.pk`, `3,927,280 B`): SHA-256 `2b22603e466c79b6710e01898dc8b458b09a3ee905b25db996f0c59e76187ee4`
   - WASM Prover (`audren_circuits.wasm`, `2,440,431 B`): SHA-256 `1f9c110f87e4a5f530f5fc391e6465b912d64316b0978ae17e4e2c98eb981963`
-- **Empirical Mainnet Transaction Register (note: transactions below are historical Mainnet verification evidence executed on `v1.3.0` sharing identical Pool #0 PDA, Groth16 VK, and core wire format; current deployed Mainnet program is `v1.7.0`, commit `b932f8c5`, slot `477,380,166`; see `docs/DEPLOYMENTS.md` for full slot/revision provenance):**
+- **Empirical Mainnet Transaction Register (`v1.7.0` live `ArchiveRoot` Tag 10 executed at slot `477,394,091` on commit `b932f8c5`; historical flow transactions below executed on `v1.3.0` sharing identical Pool #0 PDA, Groth16 VK, and core wire format; see `docs/DEPLOYMENTS.md` for full slot/revision provenance):**
+  - `ArchiveRoot` (`v1.7.0` Tag 10, `8,383 CU`, `RootCheckpoint` `8uGXL4B8yr4prskUUL9MxJxgJZyxH4WqesPPoFmsxPcB`, `64 B` `AUD1CP01`): `2VT36t78E9ywbCgb3bp79qaWER9eAt8h2aN6rp2hDaBwBLccDHrTYL5hZW7YPyRNripLjpdsFpj8oRu5MGs1n1zN`
   - Deposit: `2sxVUPJL4V5EUeXg66jV7Spg4ASMwLE5TCS3Mzyzt37sHuiTFn41B1EwfMevMy9EFVNhgWeeMbdDjYzPTuvnSWPY`
   - Private Transfer: `2tYSzyMcSTJpgYXGiWe1uZJLxjZagQobSsVjcnzm4cy86Mty359VHUKJdHaqG6d5FTqRSYS7qZCECfistrzKtXV3`
   - ExecViaEscrow Jupiter Swap: `2NDZwvx1uNxhCSYJSZQiodXSWEcaVY6NxPkBDZreDdrcdPtxSXks9PRfSPsKXZFPPHnPNxTMHMrdkkpng2cHj9y6`
