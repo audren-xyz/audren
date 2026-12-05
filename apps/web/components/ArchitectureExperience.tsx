@@ -183,11 +183,11 @@ const QUANTUM_MATRIX = [
   },
   {
     surface: 'Edge transport (Web & Gateways)',
-    primitives: 'TLS 1.3 + X25519MLKEM768 (RFC 10024) · TLS 1.2 kRSA disabled',
+    primitives: 'TLS 1.3 + X25519MLKEM768 (RFC 10024) · Let’s Encrypt YE2 P-384 CA · TLS 1.2 kRSA disabled',
     status: 'Hybrid PQ live today',
     tone: 'safe',
     detail:
-      'Enforced across audren.xyz, www.audren.xyz, gateway.audren.xyz, and devnet-gateway.audren.xyz, closing harvest-now-decrypt-later eavesdropping on Web Vault, RPC proxy, and Gateway traffic. Inbound post-quantum WebPKI edge certificates follow Cloudflare Merkle Tree Certificates rollout.',
+      'Enforced across audren.xyz, www.audren.xyz, gateway.audren.xyz, and devnet-gateway.audren.xyz with Always Use HTTPS and a non-P-256 P-384 CA chain (Let’s Encrypt YE2 -> Root YE -> ISRG Root X2 via Workers Routes, clearing Chrome’s March 15, 2027 P-256 CA cutoff). Server leaf key remains automated 90-day ECDSA P-256 until Cloudflare rolls out P-384 or Merkle Tree Certificates (Project Quantum Leap, end of 2027).',
   },
   {
     surface: 'Past Groth16 proof privacy',
@@ -739,11 +739,12 @@ export function ArchitectureExperience() {
                 <h2>Post-quantum security, clear boundaries, and what to do today.</h2>
               </div>
               <p>
-                Last reviewed: 2026-12-04. Audren is not fully post-quantum yet, and we draw an
+                Last reviewed: 2026-12-05. Audren is not fully post-quantum yet, and we draw an
                 exact line between what is already protected today (hash-based note ownership,
-                v1.6.0+ symmetric self-memos, hybrid PQ edge TLS, perfect-ZK proof privacy, and
-                SHA-256 Gateway API-key auth) and what remains classical (BN254 proof soundness,
-                third-party X25519 memos, and Solana L1 Ed25519 signatures).
+                v1.6.0+ symmetric self-memos, hybrid PQ edge TLS on a P-384 CA chain, perfect-ZK
+                proof privacy, and SHA-256 Gateway API-key auth) and what remains classical (BN254
+                proof soundness, third-party X25519 memos, classical edge leaf certs, and Solana L1
+                Ed25519 signatures).
               </p>
             </div>
 
@@ -791,9 +792,11 @@ export function ArchitectureExperience() {
                   </li>
                   <li>
                     Gateway operators: keep TLS 1.3 + <code>X25519MLKEM768</code> (RFC 10024)
-                    enabled, separate hot float from cold <code>FEE_OWNER_PUBKEY</code>, and prefer{' '}
-                    <code>AUTH_MODE=&quot;apikey&quot;</code> (SHA-256) under 256-bit ECC advisories
-                    (never pin P-256 or EdDSA during an ECC advisory).
+                    enabled over a non-P-256 CA chain (avoid P-256 intermediates like Google WE1
+                    ahead of Chrome’s March 15, 2027 cutoff by using Workers Routes + Let’s Encrypt
+                    Universal SSL), separate hot float from cold <code>FEE_OWNER_PUBKEY</code>, and
+                    prefer <code>AUTH_MODE=&quot;apikey&quot;</code> (SHA-256) under 256-bit ECC
+                    advisories (never pin P-256 or EdDSA during an ECC advisory).
                   </li>
                 </ul>
                 <div className={styles.cellFoot}>

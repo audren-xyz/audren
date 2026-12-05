@@ -2633,8 +2633,10 @@ ${optionLines.join('\n')}
                   Hosted reference Gateways (<code>gateway.audren.xyz</code> and{' '}
                   <code>devnet-gateway.audren.xyz</code>) enforce Minimum TLS Version 1.3 with
                   hybrid post-quantum <code>X25519MLKEM768</code> key exchange (TLS 1.2{' '}
-                  <code>kRSA</code> disabled), protecting submitted transactions and fee quotes
-                  against harvest-now-decrypt-later eavesdropping.
+                  <code>kRSA</code> disabled, Always Use HTTPS enabled) over a non-P-256 P-384 CA
+                  chain (Let&apos;s Encrypt <code>YE2</code> via Workers Routes, clearing
+                  Chrome&apos;s March 15, 2027 P-256 CA distrust deadline), protecting submitted
+                  transactions and fee quotes against harvest-now-decrypt-later eavesdropping.
                 </li>
                 <li>
                   Core firewall enforces per-mint <code>VaultGuard</code> PDA bindings on every
