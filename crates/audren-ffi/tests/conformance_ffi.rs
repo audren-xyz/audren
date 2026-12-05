@@ -1757,7 +1757,7 @@ fn ffi_compact_store_lifecycle_witness_joinsplit_mode1_hrw_and_portfolio() {
     )
     .unwrap();
     let decoys_b = select_hrw_sealed_decoys_ffi(
-        dk,
+        dk.clone(),
         b"audren-v1-sync".to_vec(),
         42,
         vec![
@@ -1771,4 +1771,59 @@ fn ffi_compact_store_lifecycle_witness_joinsplit_mode1_hrw_and_portfolio() {
     assert_eq!(decoys_a, decoys_b);
     assert_eq!(decoys_a.len(), 5);
     assert!(!decoys_a.iter().any(|c| c.lane_id == 0 && c.page_seq == 3));
+
+    // 9. F.3: Large-pool (> MAX_HRW_SEALED_SUBTREES) dispatches cleanly to dyadic HRW sampler
+    let dk_large = dk;
+    let large_sealed = vec![
+        FfiLaneSealedCount { lane_id: 0, sealed_count: 200_000 },
+        FfiLaneSealedCount { lane_id: 1, sealed_count: 200_000 },
+    ];
+    let large_decoys = select_hrw_sealed_decoys_ffi(
+        dk_large.clone(),
+        b"audren-v1-large-sync".to_vec(),
+        7,
+        large_sealed,
+        vec![FfiLanePageCoord { lane_id: 0, page_seq: 1 }],
+        16,
+    )
+    .expect("total_sealed > MAX_HRW_SEALED_SUBTREES must dispatch cleanly to large-pool sampler");
+    assert_eq!(large_decoys.len(), 15);
+    let dk_arr: [u8; 32] = dk_large.try_into().unwrap();
+    let mut rust_selected = std::collections::BTreeSet::new();
+    rust_selected.insert((0u8, 1u64));
+    let expected_large = audren_client::scanner::select_large_pool_hrw_sealed_decoys(
+        &dk_arr,
+        b"audren-v1-large-sync",
+        7,
+        &[(0, 200_000), (1, 200_000)],
+        &rust_selected,
+        16,
+    )
+    .unwrap();
+    let got_large: Vec<(u8, u64)> = large_decoys
+        .into_iter()
+        .map(|c| (c.lane_id, c.page_seq))
+        .collect();
+    assert_eq!(got_large, expected_large);
+
+    // 10. F.2: prove_threshold_balance_from_store_ffi rejects spend_sk == 0 upfront
+    assert!(
+        prove_threshold_balance_from_store_ffi(FfiProveHoldingsParams {
+            spend_sk: vec![0u8; 32],
+            store_json: "{}".to_string(),
+            root_history_account_data: vec![],
+            program_id: None,
+            pool_id: 0,
+            mint: "So11111111111111111111111111111111111111112".to_string(),
+            min_threshold: 1,
+            verifier_domain: "k256.xyz".to_string(),
+            challenge: vec![1u8; 32],
+            expires_at_unix: Some(2_000_000_000),
+            omit_nf1: false,
+            max_sub_proofs: 8,
+            exclude_nullifiers: None,
+        })
+        .is_err(),
+        "zero spend_sk must be rejected in prove_threshold_balance_from_store_ffi"
+    );
 }

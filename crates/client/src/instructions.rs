@@ -1437,6 +1437,16 @@ pub fn try_build_deposit_with_options(
     if (lane_id as usize) >= NUM_LANES {
         return Err(ClientError::InvalidEncoding("lane_id out of range"));
     }
+    if amount == 0 {
+        return Err(ClientError::InvalidProofInput(
+            "deposit amount must be > 0",
+        ));
+    }
+    if blinding == Fr::from(0u64) {
+        return Err(ClientError::InvalidProofInput(
+            "deposit blinding must be non-zero",
+        ));
+    }
     if fee_from_amount && !native_sol {
         return Err(ClientError::InvalidEncoding(
             "fee_from_amount is only valid when native_sol is true",
@@ -2808,6 +2818,20 @@ pub const fn recommended_cu_limit_archive_root() -> u32 {
     CU_LIMIT_ARCHIVE_ROOT
 }
 
+/// Bump-aware Compute Unit limit for `ArchiveRoot` (`TAG_ARCHIVE_ROOT = 0x0A`), adding
+/// `(255 - bump) * 1_500` CU headroom for non-255 `RootCheckpoint` PDA bumps and clamping to
+/// `MAX_TX_CU_LIMIT` (`1,400,000` CU).
+#[inline]
+pub const fn recommended_cu_limit_archive_root_for_bump(bump: u8) -> u32 {
+    clamp_tx_cu(
+        CU_LIMIT_ARCHIVE_ROOT.saturating_add(
+            255u32
+                .saturating_sub(bump as u32)
+                .saturating_mul(CU_PER_PDA_BUMP_ITERATION),
+        ),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3780,5 +3804,81 @@ mod tests {
         assert_eq!(deterministic_note_rent_fee(2, 0, 0, 0), 2);
         assert_eq!(deterministic_note_rent_fee(0, 0, 0, 0), 0);
         assert_eq!(deterministic_note_rent_fee(10_000_000, 0, 76_800 * 5, 0), 7);
+    }
+
+    #[test]
+    fn deposit_rejects_zero_amount_or_zero_blinding_and_archive_root_bump_cu() {
+        let pid = Address::new_from_array(audren_core::AUDREN_PROGRAM_ID);
+        let depositor = Address::new_from_array([0x11u8; 32]);
+        let mint = Address::new_from_array(WSOL_MINT);
+        let vault_ata = Address::new_from_array([0x22u8; 32]);
+        let token_prog = Address::new_from_array(CLASSIC_TOKEN_PROGRAM_ID);
+        let memo = [0xAAu8; MEMO_ENTRY_WIRE_LEN];
+
+        assert!(matches!(
+            try_build_deposit(
+                pid,
+                depositor,
+                0,
+                mint,
+                depositor,
+                vault_ata,
+                token_prog,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                true,
+                false,
+                0, // amount == 0 MUST fail
+                Fr::from(1u64),
+                Fr::from(2u64),
+                &memo,
+                &[],
+            ),
+            Err(ClientError::InvalidProofInput(_))
+        ));
+
+        assert!(matches!(
+            try_build_deposit(
+                pid,
+                depositor,
+                0,
+                mint,
+                depositor,
+                vault_ata,
+                token_prog,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                true,
+                false,
+                1_000,
+                Fr::from(1u64),
+                Fr::from(0u64), // blinding == 0 MUST fail
+                &memo,
+                &[],
+            ),
+            Err(ClientError::InvalidProofInput(_))
+        ));
+
+        assert_eq!(recommended_cu_limit_archive_root_for_bump(255), CU_LIMIT_ARCHIVE_ROOT);
+        assert_eq!(
+            recommended_cu_limit_archive_root_for_bump(254),
+            CU_LIMIT_ARCHIVE_ROOT + 1_500
+        );
+        assert_eq!(
+            recommended_cu_limit_archive_root_for_bump(240),
+            CU_LIMIT_ARCHIVE_ROOT + 15 * 1_500
+        );
+        assert_eq!(
+            recommended_cu_limit_archive_root_for_bump(0),
+            CU_LIMIT_ARCHIVE_ROOT + 255 * 1_500
+        );
     }
 }

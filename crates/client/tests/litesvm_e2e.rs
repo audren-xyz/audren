@@ -42,6 +42,7 @@ use audren_client::{
     balance_proof::{
         balance_proof_rpc_accounts, prove_threshold_balance,
         verify_threshold_balance_proof_crypto, verify_threshold_balance_proof_on_chain,
+        verify_threshold_balance_proof_on_chain_at_slot,
         verify_threshold_balance_proof_on_chain_with_checkpoints, BalanceProofVerifyExpectation,
         RootVerificationSource, ThresholdSubProofWitnessInput,
     },
@@ -12112,8 +12113,19 @@ fn test_v150_mode3_threshold_balance_proof_live_unspent_and_unspendable() {
                 .is_some_and(|acc| acc.owner == program_id)
         })
         .collect();
-    verify_threshold_balance_proof_on_chain(&bp, &exp, &rh_data, &nf_exists, Some(10))
-        .expect("live unspent verification MUST pass while note is unspent");
+    assert!(
+        verify_threshold_balance_proof_on_chain(&bp, &exp, &rh_data, &nf_exists, Some(10)).is_err(),
+        "max_root_age_slots without explicit verified_at_slot MUST fail closed"
+    );
+    verify_threshold_balance_proof_on_chain_at_slot(
+        &bp,
+        &exp,
+        &rh_data,
+        &nf_exists,
+        Some(200),
+        Some(10),
+    )
+    .expect("live unspent verification MUST pass while note is unspent");
 
     // 2. Adversarial check: attacker steals Mode 3 proof and tries to broadcast it as a real
     //    on-chain Tag 5 Transact withdrawal for 20 SOL -> MUST FAIL (domain-separated ctx_hash)!
@@ -12278,8 +12290,15 @@ fn test_v150_mode3_threshold_balance_proof_live_unspent_and_unspendable() {
         "NullifierPDA must now exist on-chain after Alice spent her note"
     );
     assert!(
-        verify_threshold_balance_proof_on_chain(&bp, &exp, &rh_data, &nf_exists_after, Some(10))
-            .is_err(),
+        verify_threshold_balance_proof_on_chain_at_slot(
+            &bp,
+            &exp,
+            &rh_data,
+            &nf_exists_after,
+            Some(200),
+            Some(10),
+        )
+        .is_err(),
         "Mode 3 balance proof MUST fail live unspentness immediately after note is spent"
     );
     println!("  [TEST 18 MODE 3 THRESHOLD PROOF PASSED] Live unspent verified, theft broadcast rejected on-chain, spent-note replay blocked!");

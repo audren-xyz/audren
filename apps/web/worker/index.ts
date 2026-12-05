@@ -8,7 +8,10 @@ import {
   CLASSIC_TOKEN_PROGRAM_ID,
   CU_LIMIT_OPEN_PAGE,
   CU_LIMIT_TRANSACT_FULL_EXIT,
+  DEPOSIT_FLAG_DYNAMIC_MEMO,
+  DEPOSIT_FLAG_FEE_FROM_AMOUNT,
   DEPOSIT_FLAG_NATIVE_SOL,
+  DEPOSIT_FLAG_SEPARATE_RENT_PAYER,
   EPOCH_RING_LEN,
   EXEC_EXT_FLAG_NATIVE_SOL_OUT,
   EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS,
@@ -1534,6 +1537,22 @@ function validateRpcSendAudrenInstruction(data: Uint8Array): string | null {
     if (data[5]! >= NUM_LANES) {
       return `Invalid Deposit lane_id (${data[5]!})`
     }
+    const flags = data[6]!
+    const allowedFlags =
+      0x03 |
+      DEPOSIT_FLAG_FEE_FROM_AMOUNT |
+      DEPOSIT_FLAG_NATIVE_SOL |
+      DEPOSIT_FLAG_SEPARATE_RENT_PAYER |
+      DEPOSIT_FLAG_DYNAMIC_MEMO
+    if ((flags & ~allowedFlags) !== 0) {
+      return `Unsupported Deposit flags (0x${flags.toString(16)})`
+    }
+    if (
+      (flags & DEPOSIT_FLAG_SEPARATE_RENT_PAYER) !== 0 &&
+      (flags & DEPOSIT_FLAG_FEE_FROM_AMOUNT) !== 0
+    ) {
+      return 'DEPOSIT_FLAG_SEPARATE_RENT_PAYER and DEPOSIT_FLAG_FEE_FROM_AMOUNT are mutually exclusive'
+    }
     return null
   }
   if (tag === TAG_TRANSACT) {
@@ -1745,7 +1764,8 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
         hasExternalCpiTx = true
       } else if (tag === TAG_DEPOSIT) {
         const flags = ix.data[6] ?? 0
-        const hookStart = 14 + popcountMask(flags & 0x03)
+        const hasSeparateRentPayer = (flags & DEPOSIT_FLAG_SEPARATE_RENT_PAYER) !== 0
+        const hookStart = 14 + popcountMask(flags & 0x03) + (hasSeparateRentPayer ? 1 : 0)
         if (ix.accountIndices.length > hookStart) {
           hasExternalCpiTx = true
         }
@@ -1891,13 +1911,18 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
         if (tag === TAG_DEPOSIT) {
           const flags = ix.data[6] ?? 0
           const isNativeSol = (flags & DEPOSIT_FLAG_NATIVE_SOL) !== 0
+          const hasSeparateRentPayer = (flags & DEPOSIT_FLAG_SEPARATE_RENT_PAYER) !== 0
           screenSlot(resolvedKeys, 0, false) // depositor
           screenSlot(resolvedKeys, 4, false) // mint
           if (!isNativeSol) {
             screenSlot(resolvedKeys, 5, true) // sourceAccount (SPL/Token-2022)
           }
           const rollCnt = popcountMask(flags & 0x03)
-          for (let k = 14 + rollCnt; k < resolvedKeys.length; k++) {
+          if (hasSeparateRentPayer) {
+            screenSlot(resolvedKeys, 14 + rollCnt, false) // separate rent_payer
+          }
+          const hookStart = 14 + rollCnt + (hasSeparateRentPayer ? 1 : 0)
+          for (let k = hookStart; k < resolvedKeys.length; k++) {
             hasTrailingHookAccounts = true
             screenSlot(resolvedKeys, k, true, true) // trailing TransferHook accounts (post-sim screened)
           }

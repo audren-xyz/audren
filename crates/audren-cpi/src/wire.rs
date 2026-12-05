@@ -3,7 +3,7 @@
 
 use audren_core::{
     instruction::{
-        ARCHIVE_ROOT_WIRE_LEN, ASSET_MODE_PUBLIC, DEPOSIT_FLAG_DYNAMIC_MEMO,
+        ARCHIVE_ROOT_WIRE_LEN, ASSET_MODE_PRIVATE, ASSET_MODE_PUBLIC, DEPOSIT_FLAG_DYNAMIC_MEMO,
         DEPOSIT_FLAG_FEE_FROM_AMOUNT, DEPOSIT_FLAG_NATIVE_SOL, DEPOSIT_FLAG_SEPARATE_RENT_PAYER,
         GROTH16_PROOF_LEN, OPEN_PAGE_WIRE_LEN, TAG_ARCHIVE_ROOT, TAG_DEPOSIT, TAG_OPEN_PAGE,
         TAG_TRANSACT, WITHDRAW_FLAG_UNWRAP_WSOL,
@@ -199,10 +199,21 @@ pub struct TransactWireParams<'a> {
 }
 
 /// Encode `Transact` (`Tag 5`, `380..=698 B`) into caller-provided `buf`, returning exact byte length
-/// or `None` if `memos.len()` disagrees with `output_mask` popcount or `buf` is too small.
+/// or `None` if parameters violate on-chain `ix_transact` wire validation (`output_mask`,
+/// `asset_mode`, `rollover_flags`, `unwrap_wsol`, `memos.len()`) or `buf` is too small.
 #[inline]
 pub fn encode_transact_data(params: &TransactWireParams<'_>, buf: &mut [u8]) -> Option<usize> {
     if (params.output_mask & !0b111) != 0 {
+        return None;
+    }
+    if params.asset_mode != ASSET_MODE_PRIVATE && params.asset_mode != ASSET_MODE_PUBLIC {
+        return None;
+    }
+    if (params.rollover_flags & !(0b111 | WITHDRAW_FLAG_UNWRAP_WSOL)) != 0 {
+        return None;
+    }
+    let unwrap_wsol = (params.rollover_flags & WITHDRAW_FLAG_UNWRAP_WSOL) != 0;
+    if unwrap_wsol && (params.asset_mode != ASSET_MODE_PUBLIC || params.public_amount_out == 0) {
         return None;
     }
     let num_outputs = (params.output_mask & 1).count_ones() as usize
@@ -313,6 +324,9 @@ pub fn write_deposit_account_metas(
     hook_accounts: &[CpiAccountMeta],
     out: &mut [CpiAccountMeta],
 ) -> Option<usize> {
+    if native_sol && head.source_account != head.depositor {
+        return None;
+    }
     let total = 14
         + usize::from(next_subtree.is_some())
         + usize::from(next_memo.is_some())
@@ -418,6 +432,12 @@ pub fn write_transact_account_metas(
     hook_accounts: &[CpiAccountMeta],
     out: &mut [CpiAccountMeta],
 ) -> Option<usize> {
+    if (output_mask & !0b111) != 0 {
+        return None;
+    }
+    if (rollover_flags & !(0b111 | WITHDRAW_FLAG_UNWRAP_WSOL)) != 0 {
+        return None;
+    }
     let unwrap_wsol = (rollover_flags & WITHDRAW_FLAG_UNWRAP_WSOL) != 0;
     if next_subtree.is_some() != ((rollover_flags & 1) != 0)
         || next_memo.is_some() != ((rollover_flags & 2) != 0)
@@ -434,7 +454,7 @@ pub fn write_transact_account_metas(
             return None;
         }
         if unwrap_wsol { 8 } else { 7 }
-    } else if asset_mode == audren_core::instruction::ASSET_MODE_PRIVATE {
+    } else if asset_mode == ASSET_MODE_PRIVATE {
         if public_outflow.is_some() || unwrap_wsol {
             return None;
         }
@@ -612,5 +632,130 @@ mod tests {
         assert_eq!(n, 15);
         assert!(metas[0].is_signer && !metas[0].is_writable);
         assert!(metas[14].is_signer && metas[14].is_writable && metas[14].pubkey == [99u8; 32]);
+
+        // G.2: native_sol requires source_account == depositor
+        assert!(write_deposit_account_metas(&head, true, None, None, None, &[], &mut metas).is_none());
+        let mut native_head = head;
+        native_head.source_account = native_head.depositor;
+        assert_eq!(
+            write_deposit_account_metas(&native_head, true, None, None, None, &[], &mut metas),
+            Some(14)
+        );
+    }
+
+    #[test]
+    fn transact_wire_and_metas_mirror_on_chain_validation() {
+        let proof = [0x11u8; GROTH16_PROOF_LEN];
+        let nf0 = [0x22u8; 32];
+        let nf1 = [0x33u8; 32];
+        let cm = [0x44u8; 32];
+        let mut buf = [0u8; TRANSACT_MAX_WIRE_LEN];
+
+        let base_params = TransactWireParams {
+            pool_id: 0,
+            vk_id: 0,
+            out_lane_id: 0,
+            output_mask: 0,
+            asset_mode: ASSET_MODE_PUBLIC,
+            rollover_flags: 0,
+            root_ring_kind: 1,
+            root_ring_idx: 0,
+            proof_192: &proof,
+            nf0: &nf0,
+            nf1: &nf1,
+            cm0: &cm,
+            cm1: &cm,
+            cm2: &cm,
+            public_amount_out: 1_000,
+            relayer_fee_amount: 0,
+            memos: &[],
+        };
+        assert_eq!(encode_transact_data(&base_params, &mut buf), Some(TRANSACT_FIXED_WIRE_LEN));
+
+        // Unknown rollover_flags bits rejected
+        let mut bad_flags = base_params;
+        bad_flags.rollover_flags = 0x10;
+        assert!(encode_transact_data(&bad_flags, &mut buf).is_none());
+        bad_flags.rollover_flags = 0x80;
+        assert!(encode_transact_data(&bad_flags, &mut buf).is_none());
+
+        // Unknown asset_mode rejected
+        let mut bad_mode = base_params;
+        bad_mode.asset_mode = 2;
+        assert!(encode_transact_data(&bad_mode, &mut buf).is_none());
+
+        // unwrap_wsol requires ASSET_MODE_PUBLIC and public_amount_out > 0
+        let mut unwrap_zero = base_params;
+        unwrap_zero.rollover_flags = WITHDRAW_FLAG_UNWRAP_WSOL;
+        unwrap_zero.public_amount_out = 0;
+        assert!(encode_transact_data(&unwrap_zero, &mut buf).is_none());
+
+        let mut unwrap_priv = base_params;
+        unwrap_priv.asset_mode = ASSET_MODE_PRIVATE;
+        unwrap_priv.rollover_flags = WITHDRAW_FLAG_UNWRAP_WSOL;
+        assert!(encode_transact_data(&unwrap_priv, &mut buf).is_none());
+
+        let mut unwrap_ok = base_params;
+        unwrap_ok.rollover_flags = WITHDRAW_FLAG_UNWRAP_WSOL;
+        assert_eq!(encode_transact_data(&unwrap_ok, &mut buf), Some(TRANSACT_FIXED_WIRE_LEN));
+
+        // Account metas validation
+        let head = TransactHeadKeys {
+            payer: [1u8; 32],
+            pool_pda: [2u8; 32],
+            roots_pda: [3u8; 32],
+            nf0_pda: [4u8; 32],
+            nf1_or_system: [5u8; 32],
+            lane_pda: [6u8; 32],
+            lane_rent_vault: [7u8; 32],
+            subtree_pda: [8u8; 32],
+            subroot_pda: [9u8; 32],
+            memo_pda: [10u8; 32],
+            nf_page_pda: [11u8; 32],
+            system_program: [0u8; 32],
+        };
+        let po_no_unwrap = TransactPublicOutflowKeys {
+            vault_auth_pda: [20u8; 32],
+            mint: [21u8; 32],
+            vault_ata: [22u8; 32],
+            token_program: [23u8; 32],
+            recipient: [24u8; 32],
+            relayer_fee_account: [25u8; 32],
+            vault_guard_pda: [26u8; 32],
+            unwrap_pda: None,
+        };
+        let po_with_unwrap = TransactPublicOutflowKeys {
+            unwrap_pda: Some([27u8; 32]),
+            ..po_no_unwrap
+        };
+        let mut metas = [CpiAccountMeta::readonly([0u8; 32]); 24];
+
+        // output_mask with upper bits rejected
+        assert!(write_transact_account_metas(
+            &head, 0b1000, true, ASSET_MODE_PUBLIC, 0, 0, Some(&po_no_unwrap), None, None, None, &[], &mut metas
+        ).is_none());
+        // unknown rollover_flags bits rejected
+        assert!(write_transact_account_metas(
+            &head, 0, true, ASSET_MODE_PUBLIC, 0x10, 0, Some(&po_no_unwrap), None, None, None, &[], &mut metas
+        ).is_none());
+        // invalid asset_mode rejected
+        assert!(write_transact_account_metas(
+            &head, 0, true, 2, 0, 0, None, None, None, None, &[], &mut metas
+        ).is_none());
+        // po.unwrap_pda.is_some() when !unwrap_wsol rejected
+        assert!(write_transact_account_metas(
+            &head, 0, true, ASSET_MODE_PUBLIC, 0, 0, Some(&po_with_unwrap), None, None, None, &[], &mut metas
+        ).is_none());
+        // unwrap_wsol with ASSET_MODE_PRIVATE rejected
+        assert!(write_transact_account_metas(
+            &head, 0, true, ASSET_MODE_PRIVATE, WITHDRAW_FLAG_UNWRAP_WSOL, 0, None, None, None, None, &[], &mut metas
+        ).is_none());
+        // Valid public withdraw with unwrap_wsol succeeds (12 + 8 = 20 metas)
+        assert_eq!(
+            write_transact_account_metas(
+                &head, 0, true, ASSET_MODE_PUBLIC, WITHDRAW_FLAG_UNWRAP_WSOL, 0, Some(&po_with_unwrap), None, None, None, &[], &mut metas
+            ),
+            Some(20)
+        );
     }
 }

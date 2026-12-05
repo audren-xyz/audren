@@ -29,11 +29,11 @@ export interface SelectInputNotesOptions {
   /** Optional `GlobalRootHistory.stableLaneCounts` to prefer epoch-settled notes over fresh slot-ring notes. */
   stableLaneCounts?: readonly bigint[] | null;
   /**
-   * Optional list of in-flight / reserved 32-byte nullifiers (64-char hex or `Uint8Array`)
-   * to exclude from selection so concurrent transactions never pick the same note twice.
-   * Fails closed with `RangeError` if any entry is malformed.
+   * Optional iterable (e.g. Array or Set) of in-flight / reserved 32-byte nullifiers (64-char hex
+   * or `Uint8Array`) to exclude from selection so concurrent transactions never pick the same note
+   * twice. Fails closed with `RangeError` if a bare string/Uint8Array or any malformed entry is passed.
    */
-  excludeNullifiers?: ReadonlyArray<string | Uint8Array> | null;
+  excludeNullifiers?: Iterable<string | Uint8Array> | null;
 }
 
 export type MultiNoteSpendPlan =
@@ -83,12 +83,22 @@ function bytesToLowerHex32(b: Uint8Array): string {
 }
 
 function normalizeExcludeNullifiers(
-  exclude: ReadonlyArray<string | Uint8Array> | null | undefined,
+  exclude: Iterable<string | Uint8Array> | null | undefined,
 ): Set<string> | null {
-  if (!exclude || exclude.length === 0) return null;
+  if (exclude === null || exclude === undefined) return null;
+  if (
+    typeof exclude === 'string' ||
+    exclude instanceof Uint8Array ||
+    ArrayBuffer.isView(exclude) ||
+    typeof (exclude as Iterable<unknown>)[Symbol.iterator] !== 'function'
+  ) {
+    throw new RangeError(
+      'excludeNullifiers must be an iterable (e.g. Array or Set) of 32-byte Uint8Array or 64-char hex strings',
+    );
+  }
   const set = new Set<string>();
-  for (let i = 0; i < exclude.length; i++) {
-    const raw = exclude[i];
+  let i = 0;
+  for (const raw of exclude) {
     if (raw instanceof Uint8Array) {
       if (raw.byteLength !== 32) {
         throw new RangeError(
@@ -108,22 +118,25 @@ function normalizeExcludeNullifiers(
     } else {
       throw new RangeError(`excludeNullifiers[${i}] must be a 32-byte Uint8Array or 64-char hex string`);
     }
+    i += 1;
   }
-  return set;
+  return set.size === 0 ? null : set;
 }
 
 /**
  * Filter unspent positive-amount notes, deduplicate by `(poolId, laneId, leafIndex)`, drop
- * caller-excluded in-flight nullifiers, and verify single-mint homogeneity so callers can never
- * double-spend a duplicate note, waste slots on 0-amount notes, or mix mints inside a JoinSplit plan.
+ * caller-excluded in-flight nullifiers, and verify single-poolId & single-mint homogeneity so
+ * callers can never double-spend a duplicate note, waste slots on 0-amount notes, or mix pools /
+ * mints inside a JoinSplit plan.
  */
 function normalizeSameMintNotes(
   notes: readonly OwnedNote[],
-  excludeNullifiers?: ReadonlyArray<string | Uint8Array> | null,
+  excludeNullifiers?: Iterable<string | Uint8Array> | null,
 ): OwnedNote[] {
   const excluded = normalizeExcludeNullifiers(excludeNullifiers);
   const seen = new Set<string>();
   const out: OwnedNote[] = [];
+  let expectedPoolId: number | null = null;
   let expectedMint: Uint8Array | null = null;
   for (const n of notes) {
     if (n.spent || n.amount <= 0n) continue;
@@ -131,6 +144,13 @@ function normalizeSameMintNotes(
     const key = `${n.poolId}:${n.laneId}:${n.leafIndex}`;
     if (seen.has(key)) continue;
     seen.add(key);
+    if (expectedPoolId === null) {
+      expectedPoolId = n.poolId;
+    } else if (n.poolId !== expectedPoolId) {
+      throw new Error(
+        'All notes passed to note selection / spend planning must share the same poolId',
+      );
+    }
     if (expectedMint === null) {
       expectedMint = n.mint;
     } else if (!sameMintBytes(expectedMint, n.mint)) {
@@ -301,10 +321,17 @@ export function selectInputNotes(
   const settledOthersAsc = settledAsc.filter((n) => !sameOwnedNote(n, primary));
 
   if (requiredAmount <= 0n || primary.amount >= requiredAmount) {
-    if (settledOthersAsc.length > 0) {
+    const canPairWithoutChangeOverflow = (partner: OwnedNote): boolean => {
+      const changeAmount =
+        requiredAmount > 0n
+          ? primary.amount + partner.amount - requiredAmount
+          : primary.amount + partner.amount;
+      return changeAmount <= U64_MAX;
+    };
+    if (settledOthersAsc.length > 0 && canPairWithoutChangeOverflow(settledOthersAsc[0]!)) {
       return [primary, settledOthersAsc[0]!];
     }
-    if (!primarySettled && othersAsc.length > 0) {
+    if (!primarySettled && othersAsc.length > 0 && canPairWithoutChangeOverflow(othersAsc[0]!)) {
       return [primary, othersAsc[0]!];
     }
     return [primary];
@@ -339,7 +366,7 @@ export function planConsolidationPairs(
   maxPairs = 4,
   options?: {
     stableLaneCounts?: readonly bigint[] | null;
-    excludeNullifiers?: ReadonlyArray<string | Uint8Array> | null;
+    excludeNullifiers?: Iterable<string | Uint8Array> | null;
   },
 ): Array<[OwnedNote, OwnedNote]> {
   const cap = clampBatchPairs(maxPairs);

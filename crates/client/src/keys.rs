@@ -950,13 +950,34 @@ pub fn prepare_dynamic_self_note_memo(
 /// `AUD1DYN1 || committed_amount_le8 || mint_32 || [0; 24]` onto `dyn_mask_72` using the actual
 /// post-transfer net vault balance delta (solving Token-2022 `TransferFeeConfig` and CPI
 /// dynamic-amount deposits without knowing `committed_amount` at proof/builder time).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DynamicDepositPrep {
     pub stealth_owner: Fr,
     pub blinding: Fr,
     pub dyn_memo_head_34: [u8; DYN_MEMO_HEAD_LEN],
     pub dyn_mask_72: [u8; MEMO_CT_LEN],
     pub dynamic_memo_input_106: [u8; MEMO_ENTRY_WIRE_LEN],
+}
+
+impl Drop for DynamicDepositPrep {
+    fn drop(&mut self) {
+        self.blinding = Fr::from(0u64);
+        self.blinding.zeroize();
+        self.dyn_mask_72.zeroize();
+        self.dynamic_memo_input_106.zeroize();
+    }
+}
+
+impl core::fmt::Debug for DynamicDepositPrep {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DynamicDepositPrep")
+            .field("stealth_owner", &self.stealth_owner)
+            .field("blinding", &"<redacted>")
+            .field("dyn_memo_head_34", &self.dyn_memo_head_34)
+            .field("dyn_mask_72", &"<redacted>")
+            .field("dynamic_memo_input_106", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Prepare a third-party dynamic-memo `Deposit` (`DEPOSIT_FLAG_DYNAMIC_MEMO`) addressed to any
@@ -1794,5 +1815,20 @@ mod tests {
         let xdec = try_decrypt_and_verify_memo_entry(&fvk, xvt, &xepk_b255, &xct, &xcm_be)
             .expect("X25519 memo with non-canonical bit-255 epk MUST decrypt via X25519 branch");
         assert_eq!(xdec.amount, 42_000);
+    }
+
+    #[test]
+    fn dynamic_deposit_prep_debug_redacts_secrets_and_drop_zeroizes() {
+        let alice = AudrenKeys::from_seed(&[0x42u8; 32]);
+        let prep = prepare_dynamic_self_deposit(&alice, [0x77u8; 32]).unwrap();
+        let dbg = format!("{prep:?}");
+        assert!(dbg.contains("blinding: \"<redacted>\""));
+        assert!(dbg.contains("dyn_mask_72: \"<redacted>\""));
+        assert!(dbg.contains("dynamic_memo_input_106: \"<redacted>\""));
+        let blinding_str = format!("{:?}", prep.blinding);
+        assert!(!dbg.contains(&blinding_str));
+        let mask_snippet = format!("{:?}", &prep.dyn_mask_72[..8]);
+        assert!(!dbg.contains(&mask_snippet));
+        drop(prep);
     }
 }

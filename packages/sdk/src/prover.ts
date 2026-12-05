@@ -861,7 +861,10 @@ export async function provePortfolioHoldings(
             stableLaneCounts: sharedRootHistory.stableLaneCounts,
             excludeNullifiers: params.excludeNullifiers,
           });
-        } catch {
+        } catch (err) {
+          if (err instanceof AudrenBalanceProofError && err.code === 'INVALID_FORMAT') {
+            throw err;
+          }
           continue;
         }
         if (!plan) continue;

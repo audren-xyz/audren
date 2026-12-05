@@ -150,9 +150,10 @@ pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk bui
 #    Program Metadata + OtterSec PDA & verify.osec.io poll + immutable v<version> tag + GitHub Release)
 ./scripts/upgrade-program.sh mainnet
 
-# --- Commit 2: Post-deploy register parity + Cloudflare web/relayer deploy ---
-# 5. Update `apps/web/lib/protocol.ts` & `docs/DEPLOYMENTS.md` with Commit 1's SHA, ELF size/SHA-256,
-#    `solana-verify` executableHash, deployment slot & deployTx, then verify and push:
+# --- Commit 2: Post-deploy register parity + Cloudflare web & gateway deploy ---
+# 5. Update `apps/web/lib/protocol.ts`, `docs/DEPLOYMENTS.md`, `AGENTS.md`, `program/AGENTS.md`,
+#    and `apps/web/public/llms*.txt` with Commit 1's SHA, ELF size/SHA-256, `solana-verify`
+#    executableHash, deployment slot & deployTx, then verify and push:
 python3 idl/verify-idl.py
 pnpm --dir apps/web install --frozen-lockfile
 pnpm --dir apps/web check && pnpm --dir apps/web e2e:audit

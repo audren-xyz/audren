@@ -20,6 +20,7 @@ import {
   EXEC_FLAG_NATIVE_SOL_IN,
   EXEC_FLAG_REFUND_LEFTOVER,
   EXEC_FLAG_ZERO_OUTPUT,
+  MAX_VAULT_GUARD_WINDOW_SLOTS,
   MEMO_ENTRY_WIRE_LEN,
   MEMO_NOTES_PER_PAGE,
   MEMO_PAGE_LEN,
@@ -109,6 +110,7 @@ export {
   CU_LIMIT_TRANSACT_PRIVATE,
   CU_LIMIT_TRANSACT_WITHDRAW,
   CU_LIMIT_TRANSACT_WITHDRAW_HOOK,
+  MAX_VAULT_GUARD_WINDOW_SLOTS,
   MEMO_NOTES_PER_PAGE,
   MEMO_PAGE_LEN,
   NF_PAGE_LEN,
@@ -692,6 +694,9 @@ export function parseTransactMeta(
       return null
     }
     vaultGuard = base58Encode(expectedVaultGuard)
+    if (recipientAccount === vaultGuard || (relayerFee > 0n && feeRecipient === vaultGuard)) {
+      return null
+    }
     if (unwrapWsol) {
       if (mint !== WSOL_MINT_STR || tokenProgram !== CLASSIC_TOKEN_PROGRAM_ID_STR) return null
       if (
@@ -970,6 +975,7 @@ export function parseExecEscrowMeta(
   if (relayerFee > 0n && !feeOnOutput) {
     if (cursor >= accounts.length) return null
     feeRecipient = base58Encode(accounts[cursor++]!.pubkey)
+    if (feeRecipient === vaultGuardIn) return null
   }
 
   // Output leg (SPL / Token-2022 or NATIVE_SOL_OUT via escrow PDA lamports -> SyncNative)

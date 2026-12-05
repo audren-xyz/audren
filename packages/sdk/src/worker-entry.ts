@@ -259,50 +259,64 @@ export function createBrowserProverClient(
       witnessOrBytes: JoinSplitWitness | Uint8Array,
       opts?: BrowserProverProveOptions,
     ): Promise<BrowserProverProveOutput> {
+      if (disposed) {
+        throw new Error('BrowserProverClient has been disposed');
+      }
+      if (opts?.signal?.aborted) {
+        throw new Error('Prover request aborted');
+      }
       const timeoutMs = normalizePositiveTimeout(opts?.timeoutMs, defaultProveTimeoutMs, 'timeoutMs');
       const rawWitness =
         witnessOrBytes instanceof Uint8Array
           ? witnessOrBytes.slice()
           : encodeJoinsplitWitness(witnessOrBytes);
-      if (rawWitness.byteLength !== WITNESS_TOTAL_BYTES) {
-        rawWitness.fill(0);
-        throw new RangeError(
-          `Expected ${WITNESS_TOTAL_BYTES}-byte witness, got ${rawWitness.byteLength}`,
-        );
-      }
-
-      const transfer: Transferable[] = [rawWitness.buffer];
       let seedCopy: Uint8Array | undefined;
-      if (opts?.seed32 !== undefined) {
-        if (!(opts.seed32 instanceof Uint8Array) || opts.seed32.byteLength !== 32) {
-          rawWitness.fill(0);
-          throw new RangeError('seed32 must be a 32-byte Uint8Array');
+      try {
+        if (rawWitness.byteLength !== WITNESS_TOTAL_BYTES) {
+          throw new RangeError(
+            `Expected ${WITNESS_TOTAL_BYTES}-byte witness, got ${rawWitness.byteLength}`,
+          );
         }
-        seedCopy = opts.seed32.slice();
-        transfer.push(seedCopy.buffer);
-      }
 
-      const reply = await callWorker(
-        'prove',
-        {
-          type: 'prove',
-          wasmUrl,
-          pkUrl,
-          ...(cacheName !== undefined ? { cacheName } : {}),
-          witnessBytes: rawWitness,
-          ...(seedCopy ? { seed32: seedCopy } : {}),
-        },
-        transfer,
-        timeoutMs,
-        opts?.signal,
-      );
-      if (!reply.result) {
-        throw new Error('Prover worker returned missing proof result');
+        const transfer: Transferable[] = [rawWitness.buffer];
+        if (opts?.seed32 !== undefined) {
+          if (!(opts.seed32 instanceof Uint8Array) || opts.seed32.byteLength !== 32) {
+            throw new RangeError('seed32 must be a 32-byte Uint8Array');
+          }
+          seedCopy = opts.seed32.slice();
+          transfer.push(seedCopy.buffer);
+        }
+
+        const reply = await callWorker(
+          'prove',
+          {
+            type: 'prove',
+            wasmUrl,
+            pkUrl,
+            ...(cacheName !== undefined ? { cacheName } : {}),
+            witnessBytes: rawWitness,
+            ...(seedCopy ? { seed32: seedCopy } : {}),
+          },
+          transfer,
+          timeoutMs,
+          opts?.signal,
+        );
+        if (!reply.result) {
+          throw new Error('Prover worker returned missing proof result');
+        }
+        return {
+          result: reply.result,
+          elapsedMs: reply.elapsedMs ?? 0,
+        };
+      } catch (err) {
+        if (rawWitness.byteLength > 0) {
+          rawWitness.fill(0);
+        }
+        if (seedCopy && seedCopy.byteLength > 0) {
+          seedCopy.fill(0);
+        }
+        throw err;
       }
-      return {
-        result: reply.result,
-        elapsedMs: reply.elapsedMs ?? 0,
-      };
     },
 
     dispose(): void {

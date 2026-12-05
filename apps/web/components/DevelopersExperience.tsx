@@ -255,7 +255,7 @@ if let note = try decryptAndVerifyMemoEntry(fvk: fvk, memo106: memo106, onchainC
 // 4. Verify a Mode 1 receipt someone sent you against the on-chain leaf
 let valid = try verifySelectiveDisclosureProof(proof: receivedReceipt, onchainSubtreeLeaf: leafCm)
 
-// 5. Prove natively from a 4,611 B witness (wallet sync and witness building: Rust or TS SDK)
+// 5. Prove natively from a 4,611 B witness (or build witnesses and prove in 1 call via compactStoreBuildWitnessesFromRootHistoryFfi / compactStoreProveJoinsplitFfi after ingesting RPC pages)
 let proof = try proveJoinsplitWitnessBytes(witness4611: witnessData, seed32: rngSeed32)`,
   },
   kotlin: {
@@ -280,7 +280,7 @@ decryptAndVerifyMemoEntry(fvk, memo106, leafCm)?.let { println(it.amount) }
 // 4. Verify a Mode 1 receipt someone sent you against the on-chain leaf
 val valid = verifySelectiveDisclosureProof(receivedReceipt, leafCm)
 
-// 5. Prove natively from a 4,611 B witness (wallet sync and witness building: Rust or TS SDK)
+// 5. Prove natively from a 4,611 B witness (or build witnesses and prove in 1 call via compactStoreBuildWitnessesFromRootHistoryFfi / compactStoreProveJoinsplitFfi after ingesting RPC pages)
 val proof = proveJoinsplitWitnessBytes(witness4611, rngSeed32)`,
   },
 }
@@ -544,9 +544,11 @@ export function DevelopersExperience() {
               TypeScript and Rust run the full flow: keys → PDAs → ordinary-RPC{' '}
               <code>CompactWalletStore</code> sync → Mode 1/2/3 disclosure &amp; holdings proofs →
               local Groth16 prover. Swift and Kotlin expose 103 zero-panic UniFFI exports including
-              keys, PDAs, memo decryption, Mode 1 receipt verification, native 1-call Mode 3
-              holdings proving &amp; verification, instruction builders, and native proving from a
-              prepared witness; RPC sync stays in your app or embedded Rust layer.
+              keys, PDAs, full <code>CompactWalletStore</code> page ingestion, pruning, witness
+              building, and 1-call JoinSplit proving, memo decryption, Mode 1 receipt export &amp;
+              verification, native 1-call Mode 3 holdings proving &amp; verification, instruction
+              builders, and native proving from a prepared witness; only HTTP/RPC transport stays in
+              your app layer.
             </p>
           </div>
 
@@ -710,7 +712,7 @@ export function DevelopersExperience() {
                 <ul className={styles.dashList}>
                   <li>Persist <code>CompactWalletStore</code> locally (IndexedDB / mobile disk) with an optional birthday slot so recovery skips pages closed before the wallet existed.</li>
                   <li>Back up the encrypted 32-byte master seed (PBKDF2-SHA256 600k + AES-256-GCM); lost spend keys cannot be recovered by any operator, and portable backups preserve access across future Solana PQ wallet migrations.</li>
-                  <li>Use v1.6.0 post-quantum symmetric self-memos (<code>encryptSelfNoteMemo</code> / <code>prepareDynamicSelfNoteMemo</code>) for all self-owned deposits, change, swap outputs, and refunds, keep default <code>strict</code> <code>nk</code>-keyed HRW decoys enabled, and wire <code>VaultGuard</code> / <code>PoolGuardian</code> / <code>TripSoundnessCanary</code> handling per <code>docs/CRYPTOGRAPHIC_RESPONSE.md</code>.</li>
+                  <li>Use Audren (v1.6.0+) post-quantum symmetric self-memos (<code>encryptSelfNoteMemo</code> / <code>prepareDynamicSelfNoteMemo</code>) for all self-owned deposits, change, swap outputs, and refunds, keep default <code>strict</code> <code>nk</code>-keyed HRW decoys enabled, and wire <code>VaultGuard</code> / <code>PoolGuardian</code> / <code>TripSoundnessCanary</code> handling per <code>docs/CRYPTOGRAPHIC_RESPONSE.md</code>.</li>
                   <li>Surface clear UX notices that deposits, withdrawals, DeFi CPI legs, and session wallet positions remain public on Solana.</li>
                   <li>Fetch <code>GlobalRootHistory</code> via <code>fetchGlobalRootHistory({'{'} poolId: 0, rpcUrl, requiredNotes: notes {'}'})</code> (finalized-first with confirmed fallback for instant spendability upon confirmation, target ~150ms under Alpenglow; or call <code>selectRootSnapshotForNotes</code> on decoded history), and prepend <code>buildAutoOpenPageInstructions</code> on direct transactions with calibrated tight CU limits.</li>
                   <li>Gateways (<code>audren-gateway/v1</code>) are strictly optional: submit via Direct Self-Pay, fund a one-time burner wallet (from an external SOL source or a one-time <code>WITHDRAW_FLAG_UNWRAP_WSOL</code> withdrawal paid by an already-funded wallet or Gateway) for subsequent zero-gateway spends, or deploy your own Gateway with custom monetization and compliance hooks.</li>

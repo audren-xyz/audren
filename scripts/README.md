@@ -31,7 +31,7 @@ python3 scripts/build-sbf.py --check-elf target/deploy/audren.so
 
 Single authoritative entrypoint for building verifiable Mainnet binaries, upgrading Devnet/Mainnet, running idempotent `[1c]` Pool #0 `InitRootHistory`, syncing on-chain Solana Program Metadata (`idl` + `security`), submitting & polling OtterSec Verified Builds (`verify.osec.io`), cutting immutable `v<version>` GitHub Releases, and auditing live clusters.
 
-- **Prerequisite for `devnet`/`mainnet` (unless `SKIP_INIT_ROOT_HISTORY=1`):** `packages/sdk/dist/` must be built first (`pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk build`) because `upgrade-program.sh` runs a preflight check on `@audren-xyz/sdk` + `@noble/curves` before executing step `[1c]` `InitRootHistory`.
+- **Prerequisite for `devnet`/`mainnet` (unless `SKIP_INIT_ROOT_HISTORY=1`) and `check <devnet|mainnet>`:** `packages/sdk/dist/` must be built first (`pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk build`) because `upgrade-program.sh` runs a preflight check on `@audren-xyz/sdk` + `@noble/curves` before executing step `[1c]` `InitRootHistory` and imports `packages/sdk/dist/index.js` during `check` step `2b`.
 - **Credentials:** Reads standard environment variables (`MAINNET_RPC_URL`, `DEVNET_RPC_URL`, `AUDREN_KEYPAIR_PATH`), or sources an operator-supplied env file when `AUDREN_ENV_FILE` is set. Never prints secrets.
 
 ### Subcommands (All 9)
@@ -45,8 +45,8 @@ Single authoritative entrypoint for building verifiable Mainnet binaries, upgrad
 | `idl <devnet\|mainnet>` | Publishes & round-trip verifies `idl` (`5QoLwK1C3NpUXjsHEV14RsQE65MaaiT9WxGvoTyxBPsn`) only |
 | `security <devnet\|mainnet>` | Publishes & round-trip verifies `security` (`GU7K3e7p8zUHoKQuQ1fidi9atxQc3UN1e3Q1Xomzs2Lj`) only |
 | `verify <mainnet\|devnet> [--commit <sha>]` | Updates Otter Verify PDA (`FUQpuou8R4iDA5iMVTZiCB6X8uMdWdhSXxgo85Viv4Qt`) and polls `verify.osec.io` |
-| `release [--commit <sha>]` | Requires green GitHub Actions `CI` (`require_commit_ci_green`); cuts annotated `v<version>` tag and publishes GitHub Release with `audren.so`, `.sha256`, `audren_joinsplit.pk`, `transcript.json`, IDLs, and `security.json` |
-| `check <devnet\|mainnet>` | Read-only audit: checks deployed executable hash, on-chain `idl` & `security` Program Metadata parity, OtterSec `is_verified: true`, `apps/web/lib/protocol.ts` / `docs/DEPLOYMENTS.md` parity, and (on Mainnet) GitHub Release `v<version>` 7-asset & `audren.so.sha256` parity + org/repo metadata |
+| `release [--commit <sha>]` | Requires green GitHub Actions `CI` (`require_commit_ci_green`); cuts annotated `v<version>` tag and publishes GitHub Release with `audren.so`, `.sha256`, `audren_joinsplit.pk`, `transcript.json`, IDLs, `security.json`, and (when `AUDREN_XCFRAMEWORK_ZIP` or `packages/swift/AudrenFFI.xcframework` is present) `AudrenFFI.xcframework.zip` + `AudrenFFI.xcframework.zip.sha256` |
+| `check <devnet\|mainnet>` | Read-only audit (requires `packages/sdk/dist/`): checks deployed executable hash, on-chain `idl` & `security` Program Metadata parity, step `2b` live Pool #0 PDA verification (`PoolState`, `GlobalRootHistory`, `PoolGuardian`, and WSOL/USDC `VaultGuard`), OtterSec `is_verified: true`, `apps/web/lib/protocol.ts` / `docs/DEPLOYMENTS.md` parity, and (on Mainnet) GitHub Release `v<version>` asset & `audren.so.sha256` parity + org/repo metadata |
 
 ### Environment Variables
 
@@ -58,6 +58,7 @@ Single authoritative entrypoint for building verifiable Mainnet binaries, upgrad
 | `AUDREN_KEYPAIR_PATH` | Upgrade authority / fee-payer keypair JSON (default: `~/.config/solana/id.json`) |
 | `AUDREN_PROGRAM_ID` | Target program ID (default: `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`) |
 | `AUDREN_SO_PATH` | Optional explicit path to sBPFv3 `.so` binary |
+| `AUDREN_XCFRAMEWORK_ZIP` | Optional path to a prebuilt `AudrenFFI.xcframework.zip` to attach (with `AudrenFFI.xcframework.zip.sha256`) to the GitHub Release (otherwise auto-zips `packages/swift/AudrenFFI.xcframework` if present) |
 | `AUDREN_SOLANA_BIN` | Optional explicit path to `solana` CLI binary |
 | `SOLANA_PRIORITY_FEE_MICROLAMPORTS` | Priority fee for deploy/metadata txs (default: `50000`) |
 | `SOLANA_DEPLOY_TWO_STEP` | Force two-step `write-buffer --use-rpc` + `deploy --buffer --use-rpc` (enabled by default on Mainnet) |
@@ -80,6 +81,7 @@ Runs real Solana Transaction v1 (`0x81`) flows against Devnet or Mainnet using `
 | `--cluster <devnet\|mainnet>` | Target Solana cluster (default: `devnet`) |
 | `--init-only` | Run idempotent `InitPool`, `InitLane` (`0..=3`), `InitRootHistory`, and `vault_auth` WSOL ATA creation only |
 | `--init-root-history` | Run idempotent `InitRootHistory` (Tag 4) migration on Pool #0 (invoked automatically by `upgrade-program.sh`) |
+| `--init-guards` | Configure Pool #0 `PoolGuardian` and WSOL/USDC `VaultGuard` (`UpdatePool` Tag 8 actions 4 & 5); companion flags: `--guardian <pubkey>`, `--guard-window-slots <u64>`, `--wsol-max-outflow <u64>`, `--wsol-max-single-tx <u64>`, `--usdc-max-outflow <u64>`, `--usdc-max-single-tx <u64>`, `--disable-guards`, `--reset-guard-used` |
 | `--create-pool0-alt` | Create, extend in `<= 25`-address batches, and permanently freeze the canonical 73-entry Pool #0 ALT |
 | `--root-epoch-interval <u64>` | Custom `root_epoch_interval` for new pool initialization (default: `32`) |
 | `--with-swap` (or `AUDREN_E2E_SWAP=1`) | Execute live Mainnet `ExecViaEscrow` Jupiter swap (also accepts `AUDREN_E2E_SWAP_OUT_MINT`, `JUPITER_API_KEY`, `JUPITER_API_URL`) |

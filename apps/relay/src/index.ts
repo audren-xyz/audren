@@ -43,6 +43,7 @@ import {
   CU_LIMIT_TRANSACT_PRIVATE,
   CU_LIMIT_TRANSACT_WITHDRAW,
   CU_LIMIT_TRANSACT_WITHDRAW_HOOK,
+  MAX_VAULT_GUARD_WINDOW_SLOTS,
   NF_PER_PAGE,
   NUM_ESCROW_SHARDS,
   OPEN_PAGE_KIND_MEMO,
@@ -562,13 +563,7 @@ function parseProvider(raw: unknown): AggregatorSelection | undefined {
 }
 
 function corsHeaders(request: Request, allowedOrigins: string[]): Record<string, string> {
-  const origin = request.headers.get('origin')
-  let allowOrigin = '*'
-  if (!allowedOrigins.includes('*')) {
-    allowOrigin = origin && allowedOrigins.includes(origin) ? origin : allowedOrigins[0] ?? 'https://audren.xyz'
-  }
-  return {
-    'access-control-allow-origin': allowOrigin,
+  const base: Record<string, string> = {
     'access-control-allow-methods': 'GET, POST, OPTIONS',
     'access-control-allow-headers': 'content-type, authorization',
     'access-control-expose-headers': 'retry-after, www-authenticate',
@@ -576,8 +571,17 @@ function corsHeaders(request: Request, allowedOrigins: string[]): Record<string,
     'x-content-type-options': 'nosniff',
     'cache-control': 'no-store',
     'referrer-policy': 'no-referrer',
-    ...(allowOrigin !== '*' ? { vary: 'Origin' } : {}),
   }
+  if (allowedOrigins.includes('*')) {
+    base['access-control-allow-origin'] = '*'
+  } else {
+    const origin = request.headers.get('origin')?.trim().replace(/\/+$/, '') ?? ''
+    if (origin && allowedOrigins.some((o) => o.trim().replace(/\/+$/, '') === origin)) {
+      base['access-control-allow-origin'] = origin
+      base.vary = 'Origin'
+    }
+  }
+  return base
 }
 
 function json(
@@ -2487,19 +2491,57 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
 
     // Enforce on-chain PoolState.paused immediately after pre-fetch (before OpenPage planning,
     // simulation, or any relayer spend):
+    // - Malformed / mismatched PoolState bytes: fail closed (`503 RPC_UNAVAILABLE`) before simulation.
     // - PAUSE_HARD_FREEZE (2): reject ALL submissions (`503 POOL_HARD_FROZEN`, policy throttle only).
     // - PAUSE_SOFT (1): permit ONLY single whole-note full-exit `Transact`
     //   (`ASSET_MODE_PUBLIC && outputMask === 0 && publicAmountOut > 0n`); reject all others
     //   (`503 POOL_PAUSED`, policy throttle only).
     const prePoolAcc = preAccountInfoMap.get(pool0PdaB58)
-    if (prePoolAcc && prePoolAcc.owner === AUDREN_PROGRAM_ID_STR && prePoolAcc.bytes.length > 0) {
-      let decodedPrePool: ReturnType<typeof decodePoolState> | null = null
+    if (prePoolAcc && prePoolAcc.owner === AUDREN_PROGRAM_ID_STR) {
+      let decodedPrePool: ReturnType<typeof decodePoolState>
       try {
         decodedPrePool = decodePoolState(prePoolAcc.bytes)
       } catch {
-        // Ignore malformed mock pool bytes in unit tests
+        await guard.release({
+          ipHash,
+          cluster,
+          lockOwner,
+          nullifiers: verdict.nullifiers,
+          recordFailure: false,
+        })
+        lockHeld = false
+        return json(
+          request,
+          cfg.corsOrigins,
+          {
+            error:
+              'PoolState account bytes from RPC are malformed; refusing to proceed fail-closed.',
+            code: 'RPC_UNAVAILABLE',
+          },
+          503,
+        )
       }
-      if (decodedPrePool && decodedPrePool.paused >= PAUSE_HARD_FREEZE) {
+      if (decodedPrePool.poolId !== verdict.poolId) {
+        await guard.release({
+          ipHash,
+          cluster,
+          lockOwner,
+          nullifiers: verdict.nullifiers,
+          recordFailure: false,
+        })
+        lockHeld = false
+        return json(
+          request,
+          cfg.corsOrigins,
+          {
+            error:
+              'PoolState account header poolId mismatch; refusing to proceed fail-closed.',
+            code: 'RPC_UNAVAILABLE',
+          },
+          503,
+        )
+      }
+      if (decodedPrePool.paused >= PAUSE_HARD_FREEZE) {
         await guard.release({
           ipHash,
           cluster,
@@ -2520,7 +2562,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
           503,
         )
       }
-      if (decodedPrePool && decodedPrePool.paused === PAUSE_SOFT && !isSoftPauseAllowedFullExit) {
+      if (decodedPrePool.paused === PAUSE_SOFT && !isSoftPauseAllowedFullExit) {
         await guard.release({
           ipHash,
           cluster,
@@ -2544,33 +2586,145 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
     }
 
     // Pre-flight per-mint rolling outflow cap (`VaultGuard`) check BEFORE OpenPage planning
-    // or simulation so cap-exceeded submissions short-circuit with `429 OUTFLOW_CAP_EXCEEDED`
-    // and zero RPC simulation waste (with +4-slot grace for confirmation slot advancement).
-    if (
-      activeVaultGuardB58 &&
-      preCtx.slot !== null &&
-      Number.isSafeInteger(preCtx.slot) &&
-      preCtx.slot >= 0
-    ) {
+    // or simulation so malformed accounts fail closed (`503`), u64 overflows fail with `400`,
+    // static cap/window violations fail without a misleading `Retry-After`, and rolling-window
+    // exhaustion short-circuits with `429 OUTFLOW_CAP_EXCEEDED` + `Retry-After: 15`.
+    let decodedPreVg: ReturnType<typeof decodeVaultGuard> | null = null
+    let requestedPreOutflow = 0n
+    if (activeVaultGuardB58) {
+      const expectedVgMint = verdict.transactMeta?.mint ?? verdict.execMeta?.mintIn ?? null
+      requestedPreOutflow = verdict.transactMeta
+        ? verdict.transactMeta.publicAmountOut + verdict.transactMeta.relayerFee
+        : verdict.execMeta
+          ? verdict.execMeta.amountIn +
+            (verdict.execMeta.feeOnOutput ? 0n : verdict.execMeta.relayerFee)
+          : 0n
+      if (requestedPreOutflow > U64_MAX) {
+        await guard.release({
+          ipHash,
+          cluster,
+          lockOwner,
+          nullifiers: verdict.nullifiers,
+          recordFailure: true,
+        })
+        lockHeld = false
+        return json(
+          request,
+          cfg.corsOrigins,
+          {
+            error: 'Requested public outflow plus relayer fee exceeds u64::MAX.',
+            code: 'INVALID_REQUEST',
+          },
+          400,
+        )
+      }
       const vgAcc = preAccountInfoMap.get(activeVaultGuardB58)
-      if (vgAcc && vgAcc.owner === AUDREN_PROGRAM_ID_STR && vgAcc.bytes.length > 0) {
-        let decodedVg: ReturnType<typeof decodeVaultGuard> | null = null
+      if (vgAcc && vgAcc.owner === AUDREN_PROGRAM_ID_STR) {
         try {
-          decodedVg = decodeVaultGuard(vgAcc.bytes)
+          decodedPreVg = decodeVaultGuard(vgAcc.bytes)
         } catch {
-          // Malformed mock bytes fall through to simulation
+          await guard.release({
+            ipHash,
+            cluster,
+            lockOwner,
+            nullifiers: verdict.nullifiers,
+            recordFailure: false,
+          })
+          lockHeld = false
+          return json(
+            request,
+            cfg.corsOrigins,
+            {
+              error:
+                'VaultGuard account bytes from RPC are malformed; refusing to proceed fail-closed.',
+              code: 'RPC_UNAVAILABLE',
+            },
+            503,
+          )
         }
-        if (decodedVg && decodedVg.enabled) {
-          const requestedOutflow = verdict.transactMeta
-            ? verdict.transactMeta.publicAmountOut + verdict.transactMeta.relayerFee
-            : verdict.execMeta
-              ? verdict.execMeta.amountIn +
-                (verdict.execMeta.feeOnOutput ? 0n : verdict.execMeta.relayerFee)
-              : 0n
-          if (requestedOutflow > 0n && requestedOutflow <= U64_MAX) {
+        if (
+          decodedPreVg.poolId !== verdict.poolId ||
+          (expectedVgMint !== null && decodedPreVg.mint !== expectedVgMint)
+        ) {
+          await guard.release({
+            ipHash,
+            cluster,
+            lockOwner,
+            nullifiers: verdict.nullifiers,
+            recordFailure: false,
+          })
+          lockHeld = false
+          return json(
+            request,
+            cfg.corsOrigins,
+            {
+              error:
+                'VaultGuard account header does not match submitted pool or mint; refusing to proceed fail-closed.',
+              code: 'RPC_UNAVAILABLE',
+            },
+            503,
+          )
+        }
+        if (decodedPreVg.enabled && requestedPreOutflow > 0n) {
+          // Static per-transaction cap violation: waiting will never help, so omit Retry-After.
+          if (decodedPreVg.maxSingleTx > 0n && requestedPreOutflow > decodedPreVg.maxSingleTx) {
+            await guard.release({
+              ipHash,
+              cluster,
+              lockOwner,
+              nullifiers: verdict.nullifiers,
+              recordFailure: false,
+              recordPolicyThrottle: true,
+            })
+            lockHeld = false
+            return json(
+              request,
+              cfg.corsOrigins,
+              {
+                error: `Requested outflow (${requestedPreOutflow.toString()}) exceeds this mint's per-transaction VaultGuard cap (maxSingleTx=${decodedPreVg.maxSingleTx.toString()}); split into smaller transactions.`,
+                code: 'OUTFLOW_CAP_EXCEEDED',
+              },
+              429,
+            )
+          }
+          // Static window ceiling or invalid windowSlots violation: waiting will never help, so omit Retry-After.
+          const hasInvalidWindowSlots =
+            decodedPreVg.windowSlots === 0n ||
+            decodedPreVg.windowSlots > MAX_VAULT_GUARD_WINDOW_SLOTS
+          if (
+            decodedPreVg.maxOutflow === 0n ||
+            requestedPreOutflow > decodedPreVg.maxOutflow ||
+            hasInvalidWindowSlots
+          ) {
+            await guard.release({
+              ipHash,
+              cluster,
+              lockOwner,
+              nullifiers: verdict.nullifiers,
+              recordFailure: false,
+              recordPolicyThrottle: true,
+            })
+            lockHeld = false
+            return json(
+              request,
+              cfg.corsOrigins,
+              {
+                error: hasInvalidWindowSlots
+                  ? `This mint's VaultGuard rolling window configuration (windowSlots=${decodedPreVg.windowSlots.toString()}) rejects outflows.`
+                  : `Requested outflow (${requestedPreOutflow.toString()}) exceeds this mint's VaultGuard rolling window cap (maxOutflow=${decodedPreVg.maxOutflow.toString()}); split into smaller transactions.`,
+                code: 'OUTFLOW_CAP_EXCEEDED',
+              },
+              429,
+            )
+          }
+          if (
+            preCtx.slot !== null &&
+            Number.isSafeInteger(preCtx.slot) &&
+            preCtx.slot >= 0
+          ) {
             const evalWithGrace = evaluateVaultGuardOutflow(
-              decodedVg,
-              requestedOutflow,
+              decodedPreVg,
+              requestedPreOutflow,
               BigInt(preCtx.slot) + 4n,
             )
             if (evalWithGrace === null) {
@@ -3189,6 +3343,36 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
           ? [sim.logs[firstFailIdx]!, ...tailLogs]
           : tailLogs
       if (isOutflowCap) {
+        const isStaticSingleTxCap =
+          decodedPreVg?.enabled === true &&
+          decodedPreVg.maxSingleTx > 0n &&
+          requestedPreOutflow > decodedPreVg.maxSingleTx
+        const isStaticInvalidWindow =
+          decodedPreVg?.enabled === true &&
+          (decodedPreVg.windowSlots === 0n ||
+            decodedPreVg.windowSlots > MAX_VAULT_GUARD_WINDOW_SLOTS)
+        const isStaticWindowCap =
+          decodedPreVg?.enabled === true &&
+          (decodedPreVg.maxOutflow === 0n ||
+            requestedPreOutflow > decodedPreVg.maxOutflow ||
+            isStaticInvalidWindow)
+        if (isStaticSingleTxCap || isStaticWindowCap) {
+          return json(
+            request,
+            cfg.corsOrigins,
+            {
+              error: isStaticSingleTxCap
+                ? `Requested outflow (${requestedPreOutflow.toString()}) exceeds this mint's per-transaction VaultGuard cap (maxSingleTx=${decodedPreVg!.maxSingleTx.toString()}); split into smaller transactions.`
+                : isStaticInvalidWindow
+                  ? `This mint's VaultGuard rolling window configuration (windowSlots=${decodedPreVg!.windowSlots.toString()}) rejects outflows.`
+                  : `Requested outflow (${requestedPreOutflow.toString()}) exceeds this mint's VaultGuard rolling window cap (maxOutflow=${decodedPreVg!.maxOutflow.toString()}); split into smaller transactions.`,
+              code: 'OUTFLOW_CAP_EXCEEDED',
+              logs: attributedLogs,
+              unitsConsumed: sim.unitsConsumed,
+            },
+            429,
+          )
+        }
         return json(
           request,
           cfg.corsOrigins,
@@ -3836,8 +4020,9 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
     }
 
     const getPreCtxCommitment = (): 'confirmed' | 'processed' => preCtxCommitment
-    // 8. Broadcast & confirm on Solana via RPC (preserve promoted `'processed'` commitment whenever
-    //    slot-pinning observed newly created ATAs/pages not yet visible at `'confirmed'`).
+    // 8. Persist pre-broadcast WAL, then broadcast & confirm on Solana via RPC (preserve promoted
+    //    `'processed'` commitment whenever slot-pinning observed newly created ATAs/pages not yet
+    //    visible at `'confirmed'`).
     const preflightCommitment =
       getPreCtxCommitment() === 'processed' ||
       activeOpenPageIxs.length > 0 ||
@@ -3847,6 +4032,58 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
     let sentSig: string
     const deterministicSig = txAttempt.signed.signatureB58
     const burnedFeeLamports = Number(5_000n + txAttempt.priorityFeeLamports)
+
+    // Durable pre-broadcast WAL: persist pending_broadcasts + attach tx_signature to
+    // inflight_nullifiers BEFORE calling sendTransaction so even a mid-dispatch isolate crash
+    // reconciles safely without losing spend/revert accounting.
+    try {
+      await guard.recordPendingBroadcast({
+        signature: deterministicSig,
+        cluster,
+        payerPubkey: relayer.pubkeyB58,
+        ipHash,
+        opKind: verdict.opKind,
+        selfPaying: isSelfPaying,
+        sponsoredLamports: Number(netSponsoredLamports),
+        burnedFeeLamports,
+        lastValidBlockHeight: bhRes.value.lastValidBlockHeight ?? 0,
+        reservationId,
+        nullifiers: verdict.nullifiers,
+        lockOwner,
+      })
+    } catch (walErr) {
+      await guard
+        .release({
+          reservationId,
+          lockOwner,
+          ipHash,
+          cluster,
+          nullifiers: verdict.nullifiers,
+          recordFailure: false,
+        })
+        .catch(() => {})
+      lockHeld = false
+      reservationId = undefined
+      return json(
+        request,
+        cfg.corsOrigins,
+        {
+          error: sanitizeError(
+            walErr,
+            'Relay anti-abuse guard temporarily unavailable before broadcast. Please retry.',
+          ),
+          code: 'GUARD_UNAVAILABLE',
+          retryAfterSec: 5,
+        },
+        503,
+        { 'retry-after': '5' },
+      )
+    }
+
+    // Durable WAL is now committed: outer `catch` MUST NEVER blindly call `guard.release()`
+    // (only definite pre-broadcast RPC rejection cancels the WAL explicitly below).
+    lockHeld = false
+
     try {
       sentSig = await rpcCall<string>(rpcUrl, 'sendTransaction', [
         toBase64(txAttempt.signed.wireBytes),
@@ -3854,26 +4091,9 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       ])
     } catch (sendErr) {
       if (!isDefiniteSendPreflightRejection(sendErr)) {
-        // Durable reconciliation: ambiguous broadcast error (timeout, HTTP 5xx, network reset):
-        // persist signature + lastValidBlockHeight in RelayGuard so the 2-minute cron reconciles it
+        // Ambiguous broadcast error (timeout, HTTP 5xx, network reset):
+        // pre-broadcast WAL is already durably persisted so the 2-minute cron reconciles it
         // to exact confirmation, revert-burn, or expiry while holding the reservation & grace lease.
-        await guard
-          .recordPendingBroadcast({
-            signature: deterministicSig,
-            cluster,
-            payerPubkey: relayer.pubkeyB58,
-            ipHash,
-            opKind: verdict.opKind,
-            selfPaying: isSelfPaying,
-            sponsoredLamports: Number(netSponsoredLamports),
-            burnedFeeLamports,
-            lastValidBlockHeight: bhRes.value.lastValidBlockHeight ?? 0,
-            reservationId,
-            nullifiers: verdict.nullifiers,
-            lockOwner,
-          })
-          .catch(() => {})
-        lockHeld = false
         openPageBroadcasted = true
         return json(
           request,
@@ -3907,6 +4127,20 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
           202,
         )
       }
+      // Definite pre-broadcast RPC rejection: transaction never entered Solana's broadcast
+      // pipeline, so roll back the pre-broadcast WAL entry, reservation, and nullifier lock.
+      await guard
+        .cancelPendingBroadcast({
+          signature: deterministicSig,
+          reservationId,
+          lockOwner,
+          ipHash,
+          cluster,
+          nullifiers: verdict.nullifiers,
+          recordFailure: false,
+        })
+        .catch(() => {})
+      reservationId = undefined
       throw sendErr
     }
     openPageBroadcasted = true
@@ -3915,9 +4149,6 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       const conf = await waitForConfirmation(rpcUrl, sentSig)
       slot = conf.slot
       openPageConfirmed = true
-      // Once confirmed on Solana, NEVER fall through to `guard.release()` in the outer catch:
-      // the relayer has already spent SOL on-chain.
-      lockHeld = false
     } catch (confErr) {
       if (confErr instanceof TransactionFailedOnChainError) {
         // Confirmed on-chain revert: relayer burned `5_000 + priorityFeeLamports` with zero fee
@@ -3934,12 +4165,12 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
             cluster,
             opKind: verdict.opKind,
             nullifiers: verdict.nullifiers,
+            signature: deterministicSig,
             sponsoredLamports: burnedFeeLamports,
             selfPaying: isSelfPaying,
             recordFailure: true,
           })
           .catch(() => {})
-        lockHeld = false
         reservationId = undefined
         return json(
           request,
@@ -3952,26 +4183,9 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
           422,
         )
       } else {
-        // Transaction was broadcast and confirmation timed out transiently — persist it in
-        // `pending_broadcasts` so the cron reconciles actual confirmed vs reverted vs expired
-        // outcome, and return HTTP 202 with `signature` so the client can track finality directly.
-        await guard
-          .recordPendingBroadcast({
-            signature: sentSig,
-            cluster,
-            payerPubkey: relayer.pubkeyB58,
-            ipHash,
-            opKind: verdict.opKind,
-            selfPaying: isSelfPaying,
-            sponsoredLamports: Number(netSponsoredLamports),
-            burnedFeeLamports,
-            lastValidBlockHeight: bhRes.value.lastValidBlockHeight ?? 0,
-            reservationId,
-            nullifiers: verdict.nullifiers,
-            lockOwner,
-          })
-          .catch(() => {})
-        lockHeld = false
+        // Transaction was broadcast and confirmation timed out transiently — the pre-broadcast
+        // WAL entry is already durably persisted in `pending_broadcasts` so the cron reconciles
+        // actual confirmed vs reverted vs expired outcome; return HTTP 202 with `signature`.
         reservationId = undefined
         return json(
           request,
@@ -4003,9 +4217,10 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
     }
 
     // 9. Commit EXACT simulated cost into SQLite Durable Object & clear pending reservation.
-    //    Guard against transient DO eviction/errors post-confirmation: retry once, otherwise
-    //    record into `pending_broadcasts` for durable cron settlement and STILL return HTTP 200
-    //    with the confirmed `signature` (never leaking budget via `guard.release()` or hiding sig).
+    //    `commit` is strictly idempotent against the pre-broadcast WAL row (`signature: deterministicSig`),
+    //    so even if the 2-minute cron settled this broadcast concurrently or a retry occurs after
+    //    transient DO eviction, budgets are NEVER double-counted; if both commit attempts fail,
+    //    the pre-broadcast WAL row remains in `pending_broadcasts` for durable cron settlement.
     const commitReq = {
       reservationId,
       lockOwner,
@@ -4013,34 +4228,15 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       cluster,
       opKind: verdict.opKind,
       nullifiers: verdict.nullifiers,
+      signature: deterministicSig,
       sponsoredLamports: Number(netSponsoredLamports),
       selfPaying: isSelfPaying,
     }
     try {
       await guard.commit(commitReq)
     } catch {
-      try {
-        await guard.commit(commitReq)
-      } catch {
-        await guard
-          .recordPendingBroadcast({
-            signature: sentSig,
-            cluster,
-            payerPubkey: relayer.pubkeyB58,
-            ipHash,
-            opKind: verdict.opKind,
-            selfPaying: isSelfPaying,
-            sponsoredLamports: Number(netSponsoredLamports),
-            burnedFeeLamports,
-            lastValidBlockHeight: bhRes.value.lastValidBlockHeight ?? 0,
-            reservationId,
-            nullifiers: verdict.nullifiers,
-            lockOwner,
-          })
-          .catch(() => {})
-      }
+      await guard.commit(commitReq).catch(() => {})
     }
-    lockHeld = false
     reservationId = undefined
 
     const releaseLeaseNow = async (

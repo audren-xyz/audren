@@ -626,17 +626,28 @@ export interface ThresholdProofPlan {
 export interface PlanThresholdBalanceOptions {
   maxSubProofs?: number;
   stableLaneCounts?: readonly bigint[];
-  /** Optional list of 32-byte nullifiers (Uint8Array or 64-char hex) to exclude from selection (e.g. in-flight or already-claimed notes). */
-  excludeNullifiers?: ReadonlyArray<string | Uint8Array> | null;
+  /** Optional iterable (e.g. Array or Set) of 32-byte nullifiers (Uint8Array or 64-char hex) to exclude from selection (e.g. in-flight or already-claimed notes). */
+  excludeNullifiers?: Iterable<string | Uint8Array> | null;
 }
 
 function normalizeBalanceProofExcludeNullifiers(
-  exclude?: ReadonlyArray<string | Uint8Array> | null,
+  exclude?: Iterable<string | Uint8Array> | null,
 ): Set<string> | null {
-  if (!exclude || exclude.length === 0) return null;
+  if (exclude === null || exclude === undefined) return null;
+  if (
+    typeof exclude === 'string' ||
+    exclude instanceof Uint8Array ||
+    ArrayBuffer.isView(exclude) ||
+    typeof (exclude as Iterable<unknown>)[Symbol.iterator] !== 'function'
+  ) {
+    throw new AudrenBalanceProofError(
+      'INVALID_FORMAT',
+      'excludeNullifiers must be an iterable (e.g. Array or Set) of 32-byte Uint8Array or 64-char hex strings',
+    );
+  }
   const set = new Set<string>();
-  for (let i = 0; i < exclude.length; i++) {
-    const raw = exclude[i];
+  let i = 0;
+  for (const raw of exclude) {
     if (raw instanceof Uint8Array) {
       if (raw.byteLength !== 32) {
         throw new AudrenBalanceProofError(
@@ -662,8 +673,9 @@ function normalizeBalanceProofExcludeNullifiers(
         `excludeNullifiers[${i}] must be a 32-byte Uint8Array or 64-char hex string`,
       );
     }
+    i += 1;
   }
-  return set;
+  return set.size === 0 ? null : set;
 }
 
 /**
@@ -1241,8 +1253,8 @@ export interface PrepareHoldingsProofParams {
   /** Defaults to `false` (padded 2-nullifier mode hiding 1-note vs 2-note arity). */
   omitNf1?: boolean;
   maxSubProofs?: number;
-  /** Optional list of 32-byte nullifiers (Uint8Array or 64-char hex) to exclude from planning. */
-  excludeNullifiers?: ReadonlyArray<string | Uint8Array> | null;
+  /** Optional iterable (e.g. Array or Set) of 32-byte nullifiers (Uint8Array or 64-char hex) to exclude from planning. */
+  excludeNullifiers?: Iterable<string | Uint8Array> | null;
   /** Optional deterministic RNG hook for testing. */
   randomBytes?: (len: number) => Uint8Array;
 }
@@ -1595,6 +1607,12 @@ export function sanitizeBalanceProofInputString(input: string): string {
     if (cleaned === prev) break;
   }
   if (cleaned.startsWith('{')) {
+    if (UTF8_ENCODER.encode(cleaned).byteLength > MAX_BALANCE_PROOF_HEADER_BYTES) {
+      throw new AudrenBalanceProofError(
+        'INVALID_FORMAT',
+        `balance proof JSON exceeds maximum allowed size (${MAX_BALANCE_PROOF_HEADER_BYTES} B)`,
+      );
+    }
     return cleaned;
   }
   return cleaned.replace(/\s+/g, '');
@@ -1609,6 +1627,12 @@ function resolveBalanceProofInput(
       throw new AudrenBalanceProofError('INVALID_FORMAT', 'balance proof string is empty');
     }
     if (cleaned.startsWith('{')) {
+      if (UTF8_ENCODER.encode(cleaned).byteLength > MAX_BALANCE_PROOF_HEADER_BYTES) {
+        throw new AudrenBalanceProofError(
+          'INVALID_FORMAT',
+          `balance proof JSON exceeds maximum allowed size (${MAX_BALANCE_PROOF_HEADER_BYTES} B)`,
+        );
+      }
       let parsed: unknown;
       try {
         parsed = JSON.parse(cleaned);
@@ -1641,15 +1665,63 @@ function validateDecodedProofShape(parsed: unknown): ThresholdBalanceProof {
     !Number.isInteger(obj.poolId) ||
     obj.poolId < 0 ||
     obj.poolId > U32_MAX ||
+    typeof obj.vkId !== 'number' ||
+    !Number.isInteger(obj.vkId) ||
+    obj.vkId < 0 ||
+    obj.vkId > U32_MAX ||
     typeof obj.mint !== 'string' ||
+    typeof obj.minThreshold !== 'string' ||
     typeof obj.verifierDomain !== 'string' ||
     typeof obj.challengeHex !== 'string' ||
     !Array.isArray(obj.proofs)
   ) {
     throw new AudrenBalanceProofError(
       'INVALID_FORMAT',
-      'balance proof JSON missing required fields',
+      'balance proof JSON missing or invalid required fields',
     );
+  }
+  parseU64(obj.minThreshold, 'proof.minThreshold');
+  parseProofExpiresAtUnix(obj.expiresAtUnix);
+  if (obj.proofs.length > MAX_BALANCE_PROOF_SUB_PROOFS) {
+    throw new AudrenBalanceProofError(
+      'INVALID_FORMAT',
+      `balance proof sub-proof count exceeds maximum (${MAX_BALANCE_PROOF_SUB_PROOFS})`,
+    );
+  }
+  for (let i = 0; i < obj.proofs.length; i++) {
+    const rawSub = obj.proofs[i];
+    if (!rawSub || typeof rawSub !== 'object' || Array.isArray(rawSub)) {
+      throw new AudrenBalanceProofError('INVALID_FORMAT', `proofs[${i}] must be an object`);
+    }
+    const sub = rawSub as Record<string, unknown>;
+    if (
+      typeof sub.subThreshold !== 'string' ||
+      typeof sub.superRootHex !== 'string' ||
+      typeof sub.rootRingKind !== 'number' ||
+      !Number.isInteger(sub.rootRingKind) ||
+      sub.rootRingKind < 0 ||
+      sub.rootRingKind > 0xff ||
+      typeof sub.rootRingIdx !== 'number' ||
+      !Number.isInteger(sub.rootRingIdx) ||
+      sub.rootRingIdx < 0 ||
+      sub.rootRingIdx > 0xffff ||
+      !Array.isArray(sub.nullifiersHex) ||
+      sub.nullifiersHex.length !== 2 ||
+      typeof sub.nullifiersHex[0] !== 'string' ||
+      typeof sub.nullifiersHex[1] !== 'string' ||
+      !Array.isArray(sub.outCommitmentsHex) ||
+      sub.outCommitmentsHex.length !== 3 ||
+      typeof sub.outCommitmentsHex[0] !== 'string' ||
+      typeof sub.outCommitmentsHex[1] !== 'string' ||
+      typeof sub.outCommitmentsHex[2] !== 'string' ||
+      typeof sub.proofHex !== 'string'
+    ) {
+      throw new AudrenBalanceProofError(
+        'INVALID_FORMAT',
+        `proofs[${i}] missing or invalid required fields`,
+      );
+    }
+    parseU64(sub.subThreshold, `proofs[${i}].subThreshold`);
   }
   return parsed as ThresholdBalanceProof;
 }
@@ -1998,6 +2070,21 @@ export function getBalanceProofRpcAccounts(
       );
     }
     const superRootBytes = parseHexExact(sub.superRootHex, 32, `proofs[${i}].superRootHex`);
+    if (isAllZero32(superRootBytes)) {
+      throw new AudrenBalanceProofError(
+        'INVALID_FORMAT',
+        `proofs[${i}].superRootHex must be non-zero`,
+      );
+    }
+    try {
+      frFromBeBytesStrict(superRootBytes);
+    } catch (err) {
+      throw new AudrenBalanceProofError(
+        'INVALID_FORMAT',
+        `proofs[${i}].superRootHex is not a canonical BN254 Fr scalar`,
+        { cause: err },
+      );
+    }
     const superRootHex = toHex(superRootBytes);
     if (!seenRoots.has(superRootHex)) {
       seenRoots.add(superRootHex);
@@ -2014,6 +2101,15 @@ export function getBalanceProofRpcAccounts(
           );
         }
         continue;
+      }
+      try {
+        frFromBeBytesStrict(nf);
+      } catch (err) {
+        throw new AudrenBalanceProofError(
+          'INVALID_FORMAT',
+          `proofs[${i}].nullifiersHex[${slot}] is not a canonical BN254 Fr scalar`,
+          { cause: err },
+        );
       }
       const key = toHex(nf);
       if (seen.has(key)) {
@@ -2032,6 +2128,106 @@ export function getBalanceProofRpcAccounts(
     checkpointPdas,
     nullifierPdas,
     allAddresses: [
+      rootsPda,
+      ...checkpointPdas.map((c) => c.address),
+      ...nullifierPdas.map((n) => n.address),
+    ],
+  };
+}
+
+export interface PortfolioBalanceProofRpcAccounts {
+  /** Canonical Base58 Audren program ID shared by all proofs in the portfolio. */
+  programId: string;
+  /** Shared Audren pool ID (`u32`). */
+  poolId: number;
+  /** Canonical `GlobalRootHistory` PDA (`["audren_roots", pool_id_le4]`). */
+  rootsPda: string;
+  /** Deduplicated `RootCheckpoint` PDAs in encounter order across all portfolio proofs. */
+  checkpointPdas: Array<{ superRoot: Uint8Array; superRootHex: string; address: string }>;
+  /** Pairwise-distinct `NullifierPDA`s in encounter order across all portfolio proofs. */
+  nullifierPdas: Array<{ nullifier: Uint8Array; address: string }>;
+  /** Ordered `[rootsPda, ...checkpointPdas, ...nullifierPdas]` ready for a single `getMultipleAccounts` RPC call. */
+  accounts: string[];
+}
+
+/**
+ * Derive the deduplicated `[GlobalRootHistory, ...unique RootCheckpoints, ...NullifierPDAs]`
+ * across an entire multi-asset Mode 3 portfolio for single-batch `getMultipleAccounts` verification
+ * (matching Rust `portfolio_balance_proof_rpc_accounts`).
+ *
+ * Rejects empty arrays, mismatched `programId`/`poolId`, duplicate canonical mints, and duplicate
+ * non-zero nullifiers across `proofs`.
+ */
+export function getPortfolioBalanceProofRpcAccounts(
+  proofs: readonly (ThresholdBalanceProof | string)[],
+): PortfolioBalanceProofRpcAccounts {
+  if (!Array.isArray(proofs) || proofs.length === 0) {
+    throw new AudrenBalanceProofError(
+      'INVALID_FORMAT',
+      'portfolio proofs must be a non-empty array',
+    );
+  }
+  const decodedProofs = proofs.map((raw) => resolveBalanceProofInput(raw));
+  const first = decodedProofs[0]!;
+  const programId = base58Encode(parsePubkeyStrict(first.programId, 'proof.programId'));
+  const poolId = first.poolId;
+
+  const seenMints = new Set<string>();
+  const seenRoots = new Set<string>();
+  const checkpointPdas: Array<{ superRoot: Uint8Array; superRootHex: string; address: string }> = [];
+  const seenNullifiers = new Set<string>();
+  const nullifierPdas: Array<{ nullifier: Uint8Array; address: string }> = [];
+  let rootsPda = '';
+
+  for (let i = 0; i < decodedProofs.length; i++) {
+    const proof = decodedProofs[i]!;
+    const mintB58 = base58Encode(parsePubkeyStrict(proof.mint, 'proof.mint'));
+    if (seenMints.has(mintB58)) {
+      throw new AudrenBalanceProofError(
+        'INVALID_FORMAT',
+        `duplicate mint across portfolio proofs: ${mintB58}`,
+      );
+    }
+    seenMints.add(mintB58);
+
+    const proofProgramId = base58Encode(parsePubkeyStrict(proof.programId, 'proof.programId'));
+    if (proofProgramId !== programId || proof.poolId !== poolId) {
+      throw new AudrenBalanceProofError(
+        'INVALID_FORMAT',
+        'all portfolio proofs must target the same programId and poolId',
+      );
+    }
+
+    const accs = getBalanceProofRpcAccounts(proof);
+    if (i === 0) {
+      rootsPda = accs.rootsPda;
+    }
+    for (const cp of accs.checkpointPdas) {
+      if (!seenRoots.has(cp.superRootHex)) {
+        seenRoots.add(cp.superRootHex);
+        checkpointPdas.push(cp);
+      }
+    }
+    for (const nf of accs.nullifierPdas) {
+      const nfHex = toHex(nf.nullifier);
+      if (seenNullifiers.has(nfHex)) {
+        throw new AudrenBalanceProofError(
+          'INVALID_PROOF',
+          'duplicate nullifier across portfolio proofs',
+        );
+      }
+      seenNullifiers.add(nfHex);
+      nullifierPdas.push(nf);
+    }
+  }
+
+  return {
+    programId,
+    poolId,
+    rootsPda,
+    checkpointPdas,
+    nullifierPdas,
+    accounts: [
       rootsPda,
       ...checkpointPdas.map((c) => c.address),
       ...nullifierPdas.map((n) => n.address),
@@ -2235,14 +2431,19 @@ function verifySummaryAgainstRootHistoryAndNullifiers(
     }
 
     if (maxAge !== null) {
-      const refSlot = verifiedAtSlot ?? rh?.latestSlot ?? null;
-      if (refSlot === null) {
+      if (verifiedAtSlot === null || verifiedAtSlot <= 0n) {
         throw new AudrenBalanceProofError(
           'INVALID_FORMAT',
-          'verifiedAtSlot or GlobalRootHistory is required when maxRootAgeSlots is set',
+          'live verifiedAtSlot (> 0) via rpcUrl, fetchMultipleAccountsWithContext, or pre-fetched verifiedAtSlot is required when maxRootAgeSlots is set',
         );
       }
-      const age = refSlot > provenance.rootSlot ? refSlot - provenance.rootSlot : 0n;
+      if (verifiedAtSlot < provenance.rootSlot) {
+        throw new AudrenBalanceProofError(
+          'ROOT_MISMATCH',
+          `verifiedAtSlot (${verifiedAtSlot.toString()}) precedes proof rootSlot (${provenance.rootSlot.toString()})`,
+        );
+      }
+      const age = verifiedAtSlot - provenance.rootSlot;
       if (age > maxAge) {
         throw new AudrenBalanceProofError(
           'ROOT_MISMATCH',
@@ -2346,10 +2547,30 @@ async function defaultFetchMultipleAccountsChunk(
   }
   let contextSlot: bigint | null = null;
   const rawSlot = json.result?.context?.slot;
-  if (typeof rawSlot === 'number' && Number.isSafeInteger(rawSlot) && rawSlot >= 0) {
-    contextSlot = BigInt(rawSlot);
-  } else if (typeof rawSlot === 'string' && /^\d+$/.test(rawSlot)) {
-    contextSlot = BigInt(rawSlot);
+  if (rawSlot !== undefined) {
+    if (typeof rawSlot === 'number') {
+      if (!Number.isSafeInteger(rawSlot) || rawSlot <= 0) {
+        throw new AudrenBalanceProofError(
+          'RPC_ERROR',
+          `Solana RPC getMultipleAccounts returned invalid context.slot: ${String(rawSlot)}`,
+        );
+      }
+      contextSlot = BigInt(rawSlot);
+    } else if (typeof rawSlot === 'string' && /^\d+$/.test(rawSlot)) {
+      const parsedSlot = BigInt(rawSlot);
+      if (parsedSlot <= 0n || parsedSlot > U64_MAX) {
+        throw new AudrenBalanceProofError(
+          'RPC_ERROR',
+          `Solana RPC getMultipleAccounts returned out-of-range context.slot: ${rawSlot}`,
+        );
+      }
+      contextSlot = parsedSlot;
+    } else {
+      throw new AudrenBalanceProofError(
+        'RPC_ERROR',
+        `Solana RPC getMultipleAccounts returned malformed context.slot: ${String(rawSlot)}`,
+      );
+    }
   }
   const accounts = values.map((acc) => {
     if (acc === null || acc === undefined) return null;
@@ -2439,6 +2660,7 @@ async function defaultFetchMultipleAccounts(
     }
     const results: Array<Uint8Array | null> = [];
     let maxSlot: bigint | null = null;
+    let allChunksHaveSlot = true;
     for (let offset = 0; offset < addresses.length; offset += MAX_RPC_MULTIPLE_ACCOUNTS) {
       const slice = addresses.slice(offset, offset + MAX_RPC_MULTIPLE_ACCOUNTS);
       const chunk = await defaultFetchMultipleAccountsChunk(
@@ -2449,12 +2671,14 @@ async function defaultFetchMultipleAccounts(
         fn,
         controller.signal,
       );
-      if (chunk.contextSlot !== null && (maxSlot === null || chunk.contextSlot > maxSlot)) {
+      if (chunk.contextSlot === null) {
+        allChunksHaveSlot = false;
+      } else if (maxSlot === null || chunk.contextSlot > maxSlot) {
         maxSlot = chunk.contextSlot;
       }
       results.push(...chunk.accounts);
     }
-    return { contextSlot: maxSlot, accounts: results };
+    return { contextSlot: allChunksHaveSlot ? maxSlot : null, accounts: results };
   } finally {
     if (timer !== null) clearTimeout(timer);
     callerSignal?.removeEventListener('abort', onCallerAbort);
@@ -2469,8 +2693,9 @@ async function defaultFetchMultipleAccounts(
  *    `getMultipleAccounts` batch (default `'finalized'` commitment, extracting RPC `context.slot`).
  * 3. Verifies every sub-proof's `superRoot` exists in live `GlobalRootHistory` OR a permanent
  *    `RootCheckpoint` (`AUD1CP01`) PDA created by `ArchiveRoot` (`Tag 10`), enforces optional
- *    `maxRootAgeSlots` against `verifiedAtSlot ?? rh.latestSlot`, AND verifies every `NullifierPDA`
- *    is `null` (currently unspent).
+ *    `maxRootAgeSlots` strictly against live `verifiedAtSlot > 0n` (via `rpcUrl`,
+ *    `fetchMultipleAccountsWithContext`, or pre-fetched `verifiedAtSlot`), AND verifies every
+ *    `NullifierPDA` is `null` (currently unspent).
  */
 export async function verifyThresholdBalanceProofOnChain(
   proofOrEncoded: ThresholdBalanceProof | string,
@@ -2480,6 +2705,10 @@ export async function verifyThresholdBalanceProofOnChain(
   const proof = resolveBalanceProofInput(proofOrEncoded);
   const summary = verifyThresholdBalanceProofCrypto(proof, expected);
   const rpcAccs = getBalanceProofRpcAccounts(proof);
+  const maxAge =
+    options.maxRootAgeSlots !== undefined
+      ? parseU64(options.maxRootAgeSlots, 'maxRootAgeSlots')
+      : null;
 
   let rootHistoryBytes: Uint8Array | null = null;
   let nfExists: readonly boolean[];
@@ -2488,6 +2717,12 @@ export async function verifyThresholdBalanceProofOnChain(
   const checkpointsByRootHex = new Map<string, { address: string; data: Uint8Array | null }>();
 
   if (options.nullifierAccountExists !== undefined && (options.rootHistoryAccountData !== undefined || options.checkpointAccountData !== undefined)) {
+    if (maxAge !== null && (verifiedAtSlot === null || verifiedAtSlot <= 0n)) {
+      throw new AudrenBalanceProofError(
+        'INVALID_FORMAT',
+        'live verifiedAtSlot (> 0) via rpcUrl, fetchMultipleAccountsWithContext, or pre-fetched verifiedAtSlot is required when maxRootAgeSlots is set',
+      );
+    }
     rootHistoryBytes = options.rootHistoryAccountData ?? null;
     nfExists = options.nullifierAccountExists;
     if (options.checkpointAccountData !== undefined) {
@@ -2532,6 +2767,12 @@ export async function verifyThresholdBalanceProofOnChain(
         );
       }
     } else if (options.fetchMultipleAccountsWithOwner) {
+      if (maxAge !== null && (verifiedAtSlot === null || verifiedAtSlot <= 0n)) {
+        throw new AudrenBalanceProofError(
+          'INVALID_FORMAT',
+          'live verifiedAtSlot (> 0) via rpcUrl, fetchMultipleAccountsWithContext, or pre-fetched verifiedAtSlot is required when maxRootAgeSlots is set',
+        );
+      }
       try {
         const owned = await options.fetchMultipleAccountsWithOwner(rpcAccs.allAddresses, commitment);
         accounts = extractProgramOwnedAccountData(owned, rpcAccs.allAddresses.length, summary.programId);
@@ -2552,6 +2793,12 @@ export async function verifyThresholdBalanceProofOnChain(
         throw new AudrenBalanceProofError(
           'INVALID_FORMAT',
           'Do not pass createSolanaRpcBatchFetcher to fetchMultipleAccounts — it drops account owners and treats 0-byte spent NullifierPDAs as null. Pass { rpcUrl }, { fetchMultipleAccountsWithContext }, or { fetchMultipleAccountsWithOwner } instead.',
+        );
+      }
+      if (maxAge !== null && (verifiedAtSlot === null || verifiedAtSlot <= 0n)) {
+        throw new AudrenBalanceProofError(
+          'INVALID_FORMAT',
+          'live verifiedAtSlot (> 0) via rpcUrl, fetchMultipleAccountsWithContext, or pre-fetched verifiedAtSlot is required when maxRootAgeSlots is set',
         );
       }
       try {
@@ -2620,11 +2867,6 @@ export async function verifyThresholdBalanceProofOnChain(
     );
   }
 
-  const maxAge =
-    options.maxRootAgeSlots !== undefined
-      ? parseU64(options.maxRootAgeSlots, 'maxRootAgeSlots')
-      : null;
-
   return verifySummaryAgainstRootHistoryAndNullifiers(
     summary,
     rh,
@@ -2654,8 +2896,12 @@ export interface VerifyPortfolioHoldingsExpected {
   claims: readonly PortfolioHoldingsClaim[];
   /** Exact verifier domain bound into every proof's `ctx_hash`. */
   verifierDomain: string;
-  /** Shared challenge bound into every proof in the portfolio bundle. */
-  challenge: Uint8Array | string;
+  /**
+   * Shared challenge (or rolling window of candidate challenges) bound into every proof in the
+   * portfolio bundle. When a rolling array is passed, ALL asset proofs MUST verify against the
+   * **same** selected candidate challenge.
+   */
+  challenge: Uint8Array | string | readonly (Uint8Array | string)[];
   nowUnix?: bigint | number | null;
   requireExpiry?: boolean;
   maxSubProofs?: number;
@@ -2674,7 +2920,8 @@ export interface VerifiedPortfolioHoldingsSummary {
  * Effortless 1-call multi-asset Mode 3 portfolio verifier (`>= X SOL AND >= Y USDC`, etc.).
  *
  * 1. Verifies every Groth16 sub-proof in pure JS (`@noble/curves/bn254`) fail-fast before touching RPC.
- * 2. Matches proofs 1:1 against distinct `expected.claims` mints (rejecting missing or duplicate mints).
+ * 2. Matches proofs 1:1 against distinct `expected.claims` mints (rejecting missing, duplicate mints,
+ *    mismatched rolling challenges, or duplicate nullifiers across portfolio proofs).
  * 3. Checks `GlobalRootHistory` and every backing `NullifierPDA` across the entire portfolio in ONE
  *    single batched `getMultipleAccounts` RPC call (sharing `rootsPda` across all claims).
  */
@@ -2705,7 +2952,18 @@ export async function verifyPortfolioHoldings(
     throw new AudrenBalanceProofError('INVALID_FORMAT', 'poolId must be u32');
   }
   validateVerifierDomain(expected.verifierDomain);
-  const challengeBytes = parseChallengeInput(expected.challenge, 'challenge');
+  const expectedChallengesRaw = Array.isArray(expected.challenge)
+    ? expected.challenge
+    : [expected.challenge];
+  if (expectedChallengesRaw.length === 0) {
+    throw new AudrenBalanceProofError(
+      'INVALID_FORMAT',
+      'expected.challenge must contain at least one challenge',
+    );
+  }
+  const expectedChallenges = expectedChallengesRaw.map((c, idx) =>
+    parseChallengeInput(c, `expected.challenge[${idx}]`),
+  );
 
   const claimByMint = new Map<string, { idx: number; claim: PortfolioHoldingsClaim }>();
   for (let i = 0; i < expected.claims.length; i++) {
@@ -2727,41 +2985,36 @@ export async function verifyPortfolioHoldings(
     rpcAccounts: BalanceProofRpcAccounts;
     origIndex: number;
   } | null> = new Array(expected.claims.length).fill(null);
+  const decodedProofs: ThresholdBalanceProof[] = [];
+  const seenPortfolioNullifiers = new Set<string>();
+  let selectedChallengeBytes: Uint8Array | null = null;
+  let selectedChallengeHex = '';
 
   for (let i = 0; i < proofs.length; i++) {
-    const raw = proofs[i]!;
-    const decoded =
-      typeof raw === 'string'
-        ? (() => {
-            const cleaned = sanitizeBalanceProofInputString(raw);
-            if (cleaned.startsWith('{')) {
-              try {
-                return validateDecodedProofShape(JSON.parse(cleaned));
-              } catch (err) {
-                if (err instanceof AudrenBalanceProofError) throw err;
-                throw new AudrenBalanceProofError(
-                  'INVALID_FORMAT',
-                  'invalid balance proof JSON payload',
-                  { cause: err },
-                );
-              }
-            }
-            return decodeBalanceProofHeader(cleaned);
-          })()
-        : validateDecodedProofShape(raw);
+    const decoded = resolveBalanceProofInput(proofs[i]!);
+    const proofMintB58 = base58Encode(parsePubkeyStrict(decoded.mint, 'proof.mint'));
 
-    const slot = claimByMint.get(decoded.mint);
+    const slot = claimByMint.get(proofMintB58);
     if (!slot) {
       throw new AudrenBalanceProofError(
         'INVALID_PROOF',
-        `portfolio proof mint ${decoded.mint} is not in expected.claims`,
+        `portfolio proof mint ${proofMintB58} is not in expected.claims`,
       );
     }
     if (matchedEntries[slot.idx] !== null) {
       throw new AudrenBalanceProofError(
         'INVALID_FORMAT',
-        `duplicate portfolio proof supplied for mint ${decoded.mint}`,
+        `duplicate portfolio proof supplied for mint ${proofMintB58}`,
       );
+    }
+    if (selectedChallengeBytes !== null) {
+      const proofChallenge = parseHexExact(decoded.challengeHex, 32, 'proof.challengeHex');
+      if (!bytesEqual(proofChallenge, selectedChallengeBytes)) {
+        throw new AudrenBalanceProofError(
+          'INVALID_PROOF',
+          'all portfolio proofs must verify against the same challenge',
+        );
+      }
     }
     const summary = verifyThresholdBalanceProofCrypto(decoded, {
       programId: programIdBytes,
@@ -2769,12 +3022,27 @@ export async function verifyPortfolioHoldings(
       mint: slot.claim.mint,
       minThreshold: slot.claim.minThreshold ?? 1n,
       verifierDomain: expected.verifierDomain,
-      challenge: challengeBytes,
+      challenge: selectedChallengeBytes ?? expectedChallenges,
       nowUnix: expected.nowUnix,
       requireExpiry: expected.requireExpiry,
       maxSubProofs: slot.claim.maxSubProofs ?? expected.maxSubProofs,
     });
+    if (selectedChallengeBytes === null) {
+      selectedChallengeBytes = parseHexExact(decoded.challengeHex, 32, 'proof.challengeHex');
+      selectedChallengeHex = toHex(selectedChallengeBytes);
+    }
     const rpcAccounts = getBalanceProofRpcAccounts(decoded);
+    for (const nf of rpcAccounts.nullifierPdas) {
+      const nfHex = toHex(nf.nullifier);
+      if (seenPortfolioNullifiers.has(nfHex)) {
+        throw new AudrenBalanceProofError(
+          'INVALID_PROOF',
+          'duplicate nullifier across portfolio proofs',
+        );
+      }
+      seenPortfolioNullifiers.add(nfHex);
+    }
+    decodedProofs.push(decoded);
     matchedEntries[slot.idx] = { proof: decoded, summary, rpcAccounts, origIndex: i };
   }
 
@@ -2785,38 +3053,35 @@ export async function verifyPortfolioHoldings(
     origIndex: number;
   }>;
 
-  // Step 2: Fetch GlobalRootHistory + ALL unique RootCheckpoints + ALL unique NullifierPDAs across every claim in ONE RPC batch.
+  // Step 2: Fetch GlobalRootHistory + ALL unique RootCheckpoints + ALL unique NullifierPDAs across
+  // every claim in ONE RPC batch (ordered identically to `getPortfolioBalanceProofRpcAccounts(proofs)`).
+  const portfolioRpc = getPortfolioBalanceProofRpcAccounts(decodedProofs);
+  const maxAge =
+    onChain.maxRootAgeSlots !== undefined
+      ? parseU64(onChain.maxRootAgeSlots, 'maxRootAgeSlots')
+      : null;
   let rootHistoryData: Uint8Array | null = null;
   let verifiedAtSlot: bigint | null =
     onChain.verifiedAtSlot !== undefined ? parseU64(onChain.verifiedAtSlot, 'verifiedAtSlot') : null;
   const nfExistsByAddr = new Map<string, boolean>();
   const checkpointsByRootHex = new Map<string, { address: string; data: Uint8Array | null }>();
-  const rootsPda = orderedEntries[0]!.rpcAccounts.rootsPda;
-
-  const uniqueCpEntries: Array<{ superRootHex: string; address: string }> = [];
-  const seenCp = new Set<string>();
-  const uniqueNfAddrs: string[] = [];
-  const seenNf = new Set<string>();
-  for (const entry of orderedEntries) {
-    for (const cp of entry.rpcAccounts.checkpointPdas) {
-      if (!seenCp.has(cp.superRootHex)) {
-        seenCp.add(cp.superRootHex);
-        uniqueCpEntries.push({ superRootHex: cp.superRootHex, address: cp.address });
-      }
-    }
-    for (const nf of entry.rpcAccounts.nullifierPdas) {
-      if (!seenNf.has(nf.address)) {
-        seenNf.add(nf.address);
-        uniqueNfAddrs.push(nf.address);
-      }
-    }
-  }
+  const uniqueCpEntries = portfolioRpc.checkpointPdas;
+  const uniqueNfAddrs = portfolioRpc.nullifierPdas.map((n) => n.address);
 
   if (
     onChain.nullifierAccountExistsByProof !== undefined &&
     (onChain.rootHistoryAccountData !== undefined || onChain.checkpointAccountData !== undefined)
   ) {
-    if (onChain.nullifierAccountExistsByProof.length !== proofs.length) {
+    if (maxAge !== null && (verifiedAtSlot === null || verifiedAtSlot <= 0n)) {
+      throw new AudrenBalanceProofError(
+        'INVALID_FORMAT',
+        'live verifiedAtSlot (> 0) via rpcUrl, fetchMultipleAccountsWithContext, or pre-fetched verifiedAtSlot is required when maxRootAgeSlots is set',
+      );
+    }
+    if (
+      !Array.isArray(onChain.nullifierAccountExistsByProof) ||
+      onChain.nullifierAccountExistsByProof.length !== proofs.length
+    ) {
       throw new AudrenBalanceProofError(
         'INVALID_FORMAT',
         'nullifierAccountExistsByProof length mismatch',
@@ -2839,7 +3104,13 @@ export async function verifyPortfolioHoldings(
       }
     }
     for (const entry of orderedEntries) {
-      const flags = onChain.nullifierAccountExistsByProof[entry.origIndex]!;
+      const flags = onChain.nullifierAccountExistsByProof[entry.origIndex];
+      if (!Array.isArray(flags)) {
+        throw new AudrenBalanceProofError(
+          'INVALID_FORMAT',
+          `nullifierAccountExistsByProof[${entry.origIndex}] must be an array of booleans`,
+        );
+      }
       if (flags.length !== entry.rpcAccounts.nullifierPdas.length) {
         throw new AudrenBalanceProofError(
           'INVALID_FORMAT',
@@ -2847,15 +3118,25 @@ export async function verifyPortfolioHoldings(
         );
       }
       for (let j = 0; j < flags.length; j++) {
-        nfExistsByAddr.set(entry.rpcAccounts.nullifierPdas[j]!.address, Boolean(flags[j]));
+        if (typeof flags[j] !== 'boolean') {
+          throw new AudrenBalanceProofError(
+            'INVALID_FORMAT',
+            `nullifierAccountExistsByProof[${entry.origIndex}][${j}] must be a boolean`,
+          );
+        }
+        const addr = entry.rpcAccounts.nullifierPdas[j]!.address;
+        const prev = nfExistsByAddr.get(addr);
+        if (prev !== undefined && prev !== flags[j]) {
+          throw new AudrenBalanceProofError(
+            'INVALID_FORMAT',
+            `inconsistent nullifierAccountExistsByProof boolean flags for ${addr}`,
+          );
+        }
+        nfExistsByAddr.set(addr, flags[j]!);
       }
     }
   } else {
-    const allAddresses = [
-      rootsPda,
-      ...uniqueCpEntries.map((c) => c.address),
-      ...uniqueNfAddrs,
-    ];
+    const allAddresses = portfolioRpc.accounts;
     const commitment = onChain.commitment ?? 'finalized';
     let fetched: Array<Uint8Array | null>;
     if (onChain.fetchMultipleAccountsWithContext) {
@@ -2878,6 +3159,12 @@ export async function verifyPortfolioHoldings(
         );
       }
     } else if (onChain.fetchMultipleAccountsWithOwner) {
+      if (maxAge !== null && (verifiedAtSlot === null || verifiedAtSlot <= 0n)) {
+        throw new AudrenBalanceProofError(
+          'INVALID_FORMAT',
+          'live verifiedAtSlot (> 0) via rpcUrl, fetchMultipleAccountsWithContext, or pre-fetched verifiedAtSlot is required when maxRootAgeSlots is set',
+        );
+      }
       let owned: unknown;
       try {
         owned = await onChain.fetchMultipleAccountsWithOwner(allAddresses, commitment);
@@ -2895,6 +3182,12 @@ export async function verifyPortfolioHoldings(
         throw new AudrenBalanceProofError(
           'INVALID_FORMAT',
           'Do not pass createSolanaRpcBatchFetcher to verifyPortfolioHoldings.fetchMultipleAccounts (it drops account.owner and maps 0-byte spent NullifierPDAs to null). Pass rpcUrl, fetchMultipleAccountsWithContext, or fetchMultipleAccountsWithOwner instead.',
+        );
+      }
+      if (maxAge !== null && (verifiedAtSlot === null || verifiedAtSlot <= 0n)) {
+        throw new AudrenBalanceProofError(
+          'INVALID_FORMAT',
+          'live verifiedAtSlot (> 0) via rpcUrl, fetchMultipleAccountsWithContext, or pre-fetched verifiedAtSlot is required when maxRootAgeSlots is set',
         );
       }
       try {
@@ -2966,10 +3259,6 @@ export async function verifyPortfolioHoldings(
       'GlobalRootHistory account not found on Solana',
     );
   }
-  const maxAge =
-    onChain.maxRootAgeSlots !== undefined
-      ? parseU64(onChain.maxRootAgeSlots, 'maxRootAgeSlots')
-      : null;
 
   const summaries: VerifiedBalanceProofSummary[] = [];
   for (const entry of orderedEntries) {
@@ -2992,7 +3281,7 @@ export async function verifyPortfolioHoldings(
     programId: programIdB58,
     poolId,
     verifierDomain: expected.verifierDomain,
-    challengeHex: toHex(challengeBytes),
+    challengeHex: selectedChallengeHex,
     claims: summaries,
   };
 }
@@ -3092,7 +3381,15 @@ function base64urlDecodeNoPad(str: string): Uint8Array {
  */
 export function encodeBalanceProofHeader(proof: ThresholdBalanceProof): string {
   const validated = validateDecodedProofShape(proof);
-  const bytes = UTF8_ENCODER.encode(JSON.stringify(validated));
+  let jsonText: string;
+  try {
+    jsonText = JSON.stringify(validated);
+  } catch (err) {
+    throw new AudrenBalanceProofError('INVALID_FORMAT', 'balance proof is not JSON-serializable', {
+      cause: err,
+    });
+  }
+  const bytes = UTF8_ENCODER.encode(jsonText);
   const encoded = base64urlEncodeNoPad(bytes);
   if (encoded.length > MAX_BALANCE_PROOF_HEADER_BYTES) {
     throw new AudrenBalanceProofError(

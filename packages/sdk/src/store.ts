@@ -57,6 +57,7 @@ import { validateGlobalRootHistory, validateRootSnapshotChoice } from './scanner
 const MAX_SUBROOTS_PER_LANE = MAX_LEAVES_PER_LANE / BigInt(SUBTREE_LEAVES);
 const U32_MAX = 0xffff_ffff;
 const U64_MAX = 0xffff_ffff_ffff_ffffn;
+const STORE_INSPECT_CUSTOM = Symbol.for('nodejs.util.inspect.custom');
 
 class MissingFrontierLeavesError extends Error {
   constructor() {
@@ -1562,6 +1563,31 @@ export class CompactWalletStore {
     };
   }
 
+  /**
+   * Redacted `util.inspect` formatter for Node.js debugging so note secrets (`tweak`, `blinding`,
+   * `nullifier`) are never accidentally dumped to logs.
+   */
+  [STORE_INSPECT_CUSTOM](): string {
+    let unspentCount = 0;
+    for (const n of this.notes) {
+      if (!n.spent) unspentCount += 1;
+    }
+    return `CompactWalletStore ${JSON.stringify({
+      poolId: this.poolId,
+      birthdaySlot: this.birthdaySlot.toString(),
+      noteCount: this.notes.length,
+      unspentCount,
+    })}`;
+  }
+
+  /**
+   * Serialize the wallet store to a canonical JSON string for cross-SDK persistence.
+   *
+   * **Security warning:** Returns plaintext wallet secrets (`tweak`, `blinding`, `stealthOwner`,
+   * `nullifier`, amounts, and `paymentId`) intended **solely** for encrypted at-rest storage
+   * (e.g. AES-GCM / ChaCha20-Poly1305 encrypted IndexedDB or encrypted disk backups). Never emit
+   * this output to unencrypted logs, telemetry, or error reports.
+   */
   toJSON(): string {
     return JSON.stringify({
       poolId: this.poolId,

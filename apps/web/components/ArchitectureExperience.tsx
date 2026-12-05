@@ -176,7 +176,7 @@ const QUANTUM_MATRIX = [
   {
     surface: 'Self-owned memos, decoys & local cache',
     primitives: 'nk-keyed ChaCha20-Poly1305 · nk HRW decoys · nk-v2 AES-256-GCM · PBKDF2-SHA256',
-    status: 'Symmetric / PQ-safe today (v1.6.0)',
+    status: 'Symmetric / PQ-safe today (v1.6.0+)',
     tone: 'safe',
     detail:
       'Self-owned deposits, change, dynamic swap outputs, and partial-fill refunds use encryptSelfNoteMemo / prepareDynamicSelfNoteMemo (wire-indistinguishable from X25519 memos, zero X25519 HNDL exposure; third-party deposits to someone else’s aud1 address still use classical X25519 ECDH). Strict HRW decoys, IndexedDB cache (nk-v2), and portable backups are purely hash/symmetric.',
@@ -198,9 +198,17 @@ const QUANTUM_MATRIX = [
       'Groth16 is perfect zero-knowledge: past 192 B proofs on Solana reveal zero information about your spend key, spent note, asset, or amount even to an unbounded quantum computer.',
   },
   {
+    surface: 'Gateway API-key authentication',
+    primitives: 'Constant-time SHA-256 (AUTH_MODE="apikey")',
+    status: 'Hash-based / PQ-safe today',
+    tone: 'safe',
+    detail:
+      'Zero elliptic-curve or RSA dependency for operator-to-client Gateway authentication. Under a 256-bit ECC / CNSA 2.0 advisory, prefer AUTH_MODE="apikey" rather than pinning EdDSA or ES256 JWTs.',
+  },
+  {
     surface: 'Groth16 proof soundness',
     primitives: 'BN254 pairings (Transact, ExecViaEscrow, Mode 3)',
-    status: 'Classical today · v1.6.0 circuit breakers',
+    status: 'Classical today · circuit breakers (since v1.6.0)',
     tone: 'classical',
     detail:
       'Soundness relies on BN254 hardness (wrapping PQ signatures inside BN254 does not fix outer soundness). Protected live on Mainnet Pool #0 by 7 active VaultGuard rolling outflow caps (WSOL 500/100, USDC/USDT/PYUSD/EURC 100k/25k, JitoSOL 500/100, JLP 25k/5k; OutflowCapExceeded = 6033), escalation-only PoolGuardian (9i5Fpw…cYLwV), 1-tx PAUSE_HARD_FREEZE = 2, permissionless TripSoundnessCanary (Tag 9), and mutable upgrade authority until PQ v2.',
@@ -211,7 +219,7 @@ const QUANTUM_MATRIX = [
     status: 'Classical HNDL boundary',
     tone: 'classical',
     detail:
-      'Breaking X25519 exposes only third-party recipient memo plaintexts (amount, mint, payment_id, tweak, blinding). It never recovers spend_sk, nk, note spend authority, v1.6.0 self-memos, HRW decoy sets, or nk-v2 IndexedDB caches.',
+      'Breaking X25519 exposes only third-party recipient memo plaintexts (amount, mint, payment_id, tweak, blinding). It never recovers spend_sk, nk, note spend authority, v1.6.0+ self-memos, HRW decoy sets, or nk-v2 IndexedDB caches.',
   },
   {
     surface: 'Solana L1 & Gateway signatures',
@@ -733,9 +741,9 @@ export function ArchitectureExperience() {
               <p>
                 Last reviewed: 2026-12-04. Audren is not fully post-quantum yet, and we draw an
                 exact line between what is already protected today (hash-based note ownership,
-                v1.6.0 symmetric self-memos, hybrid PQ edge TLS, and perfect-ZK proof privacy) and
-                what remains classical (BN254 proof soundness, third-party X25519 memos, and Solana
-                L1 Ed25519 signatures).
+                v1.6.0+ symmetric self-memos, hybrid PQ edge TLS, perfect-ZK proof privacy, and
+                SHA-256 Gateway API-key auth) and what remains classical (BN254 proof soundness,
+                third-party X25519 memos, and Solana L1 Ed25519 signatures).
               </p>
             </div>
 

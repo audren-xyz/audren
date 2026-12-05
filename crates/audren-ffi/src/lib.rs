@@ -101,8 +101,9 @@ use audren_client::{
     },
     scanner::{
         decode_global_root_history_boxed, decode_lane_header, decode_pool_state,
+        select_large_pool_hrw_sealed_decoys as rust_select_large_pool_hrw_sealed_decoys,
         try_select_hrw_sealed_decoys as rust_try_select_hrw_sealed_decoys,
-        validate_global_root_history,
+        validate_global_root_history, MAX_HRW_SEALED_SUBTREES,
     },
     store::{
         plan_consolidation_pairs_excluding as rust_plan_consolidation_pairs_excluding,
@@ -1881,8 +1882,14 @@ pub fn select_hrw_sealed_decoys_ffi(
     let decoy_key_vec = Zeroizing::new(decoy_key);
     let dk = Zeroizing::new(to_arr::<32>(&decoy_key_vec, "decoy_key")?);
     let mut sealed = Vec::with_capacity(sealed_by_lane.len());
+    let mut total_sealed: u64 = 0;
+    let mut overflow = false;
     for entry in sealed_by_lane {
         validate_lane_id(entry.lane_id)?;
+        match total_sealed.checked_add(entry.sealed_count) {
+            Some(sum) => total_sealed = sum,
+            None => overflow = true,
+        }
         sealed.push((entry.lane_id, entry.sealed_count));
     }
     let mut selected = BTreeSet::new();
@@ -1890,14 +1897,25 @@ pub fn select_hrw_sealed_decoys_ffi(
         validate_lane_id(entry.lane_id)?;
         selected.insert((entry.lane_id, entry.page_seq));
     }
-    let out = rust_try_select_hrw_sealed_decoys(
-        &dk,
-        &scope,
-        epoch_bucket,
-        &sealed,
-        &selected,
-        target_sealed as usize,
-    )?;
+    let out = if !overflow && total_sealed <= MAX_HRW_SEALED_SUBTREES {
+        rust_try_select_hrw_sealed_decoys(
+            &dk,
+            &scope,
+            epoch_bucket,
+            &sealed,
+            &selected,
+            target_sealed as usize,
+        )?
+    } else {
+        rust_select_large_pool_hrw_sealed_decoys(
+            &dk,
+            &scope,
+            epoch_bucket,
+            &sealed,
+            &selected,
+            target_sealed as usize,
+        )?
+    };
     Ok(out
         .into_iter()
         .map(|(lane_id, page_seq)| FfiLanePageCoord { lane_id, page_seq })
@@ -2309,12 +2327,14 @@ impl std::fmt::Debug for FfiDepositParams {
 #[uniffi::export]
 pub fn build_deposit_ix(params: FfiDepositParams) -> Result<FfiInstruction, AudrenFfiError> {
     let blinding_vec = Zeroizing::new(params.blinding);
+    // Zeroize `memo_106` on drop (carries secret `dyn_mask_72` when `params.dynamic_memo` is `true`).
+    let memo_vec = Zeroizing::new(params.memo_106);
     let blinding_arr = Zeroizing::new(to_arr::<32>(&blinding_vec, "blinding")?);
     let st = fr_from_be_bytes_strict(&to_arr::<32>(&params.stealth_owner, "stealth_owner")?)
         .ok_or(ClientError::InvalidFieldElement)?;
     let bl = fr_from_be_bytes_strict(&blinding_arr)
         .ok_or(ClientError::InvalidFieldElement)?;
-    let m = to_arr::<MEMO_ENTRY_WIRE_LEN>(&params.memo_106, "memo_106")?;
+    let m = Zeroizing::new(to_arr::<MEMO_ENTRY_WIRE_LEN>(&memo_vec, "memo_106")?);
     let hooks = to_audren_metas(&params.transfer_hook_accounts)?;
     let rent_payer = match params.rent_payer.as_deref() {
         Some(rp) => Some(parse_addr(rp, "rent_payer")?),
@@ -3551,6 +3571,9 @@ pub fn prove_threshold_balance_from_store_ffi(
     let spend_sk_bytes = Zeroizing::new(to_arr::<32>(&spend_sk_vec, "spend_sk")?);
     let spend_sk =
         fr_from_be_bytes_strict(&spend_sk_bytes).ok_or(ClientError::InvalidFieldElement)?;
+    if *spend_sk_bytes == [0u8; 32] {
+        return Err(ClientError::InvalidProofInput("spend_sk must be non-zero").into());
+    }
     let keys = AudrenKeys {
         spend_sk,
         spend_pk: derive_spend_pk(spend_sk),

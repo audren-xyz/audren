@@ -769,6 +769,30 @@ export function validateRelaySubmission(
     if (body.preInstructions.length > MAX_PRE_INSTRUCTIONS) {
       throw new FirewallError(`At most ${MAX_PRE_INSTRUCTIONS} preInstructions are permitted`, 400)
     }
+    const preForbiddenProtocolPdas: Uint8Array[] = [
+      ELGAMAL_REGISTRY_ID,
+      AUDREN_PROGRAM_ID,
+      pool0Pda,
+      roots0Pda,
+      vaultAuthPda,
+      guardian0Pda,
+      ...(execVaultInBytes !== null ? [execVaultInBytes] : []),
+      ...(execVaultOutBytes !== null ? [execVaultOutBytes] : []),
+      ...(execVaultGuardInBytes !== null ? [execVaultGuardInBytes] : []),
+      ...(execVaultGuardOutBytes !== null ? [execVaultGuardOutBytes] : []),
+      ...(execMeta?.nextSub ? [base58Decode(execMeta.nextSub)] : []),
+      ...(execMeta?.nextMemo ? [base58Decode(execMeta.nextMemo)] : []),
+      ...(execMeta?.nextNf ? [base58Decode(execMeta.nextNf)] : []),
+      ...(execMeta?.nativeSolIn ? [base58Decode(execMeta.escrowIn)] : []),
+      ...(execMeta && execMeta.relayerFee > 0n && execMeta.feeRecipient
+        ? [base58Decode(execMeta.feeRecipient)]
+        : []),
+    ]
+    for (let k = 3; k <= 10 && k < single.decodedAccounts.length; k++) {
+      const corePk = single.decodedAccounts[k]!.pubkey
+      if (k === 4 && bytesEqual(corePk, SYSTEM_PROGRAM_ID)) continue
+      preForbiddenProtocolPdas.push(corePk)
+    }
     for (let i = 0; i < body.preInstructions.length; i++) {
       const pre = body.preInstructions[i]
       if (!pre || typeof pre.programId !== 'string' || typeof pre.data !== 'string' || !Array.isArray(pre.accounts)) {
@@ -842,20 +866,13 @@ export function validateRelaySubmission(
         }
         if (
           poolPubkeys.some((p) => bytesEqual(pk, p)) ||
-          bytesEqual(pk, pool0Pda) ||
-          bytesEqual(pk, roots0Pda) ||
-          bytesEqual(pk, guardian0Pda) ||
-          bytesEqual(pk, vaultAuthPda) ||
-          (execVaultInBytes !== null && bytesEqual(pk, execVaultInBytes)) ||
-          (execVaultOutBytes !== null && bytesEqual(pk, execVaultOutBytes)) ||
-          (execVaultGuardInBytes !== null && bytesEqual(pk, execVaultGuardInBytes)) ||
-          (execVaultGuardOutBytes !== null && bytesEqual(pk, execVaultGuardOutBytes)) ||
+          preForbiddenProtocolPdas.some((p) => bytesEqual(pk, p)) ||
           relayerPoolWsolAtas.some((ata) => bytesEqual(pk, ata)) ||
           relayerPoolExecInAtas.some((ata) => bytesEqual(pk, ata)) ||
           relayerPoolExecOutAtas.some((ata) => bytesEqual(pk, ata))
         ) {
           throw new FirewallError(
-            `preInstructions[${i}] cannot reference relayer, Audren custody, GlobalRootHistory, or fee accounts`,
+            `preInstructions[${i}] cannot reference relayer, ElGamal Registry, Audren custody, GlobalRootHistory, fee, or Audren PDAs`,
             400,
           )
         }

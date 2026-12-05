@@ -19,7 +19,7 @@
     "e2e:audit": "npx tsx scripts/e2e-full-audit.ts"
   },
   "dependencies": {
-    "@audren-xyz/sdk": "^1.7.0",
+    "@audren-xyz/sdk": "^1.7.1",
     "@noble/curves": "^2.4.0",
     "@noble/hashes": "^2.4.0",
     "@solana/kit": "^8.6.0",

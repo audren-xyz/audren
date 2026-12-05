@@ -1198,14 +1198,60 @@ final class ConformanceTests: XCTestCase {
         XCTAssertEqual(bpRpc.nullifierPdas.count, 2)
 
         let rhRawData = hexToData(v.root_history.raw_hex)
+        let rhLatestSlot = v.root_history.latest_slot
         let bpLive = try verifyThresholdBalanceProofOnChainFfi(
             proofJson: bpProofJson,
             expected: bpExp,
             rootHistoryAccountData: rhRawData,
             nullifierAccountExists: [false, false],
-            maxRootAgeSlots: 0
+            maxRootAgeSlots: nil
         )
         XCTAssertEqual(bpLive.provenThreshold, bp.min_threshold)
+
+        // Convenience wrapper without verifiedAtSlot MUST fail closed when maxRootAgeSlots is set
+        XCTAssertThrowsError(
+            try verifyThresholdBalanceProofOnChainFfi(
+                proofJson: bpProofJson,
+                expected: bpExp,
+                rootHistoryAccountData: rhRawData,
+                nullifierAccountExists: [false, false],
+                maxRootAgeSlots: 0
+            )
+        )
+
+        // Explicit verifiedAtSlot succeeds with maxRootAgeSlots; nil or 0 fails closed even with GlobalRootHistory
+        let bpLiveAtSlot = try verifyThresholdBalanceProofOnChainWithCheckpointsFfi(
+            proofJson: bpProofJson,
+            expected: bpExp,
+            rootHistoryAccountData: rhRawData,
+            checkpointAccounts: [],
+            nullifierAccountExists: [false, false],
+            verifiedAtSlot: rhLatestSlot,
+            maxRootAgeSlots: 0
+        )
+        XCTAssertEqual(bpLiveAtSlot.summary.provenThreshold, bp.min_threshold)
+        XCTAssertThrowsError(
+            try verifyThresholdBalanceProofOnChainWithCheckpointsFfi(
+                proofJson: bpProofJson,
+                expected: bpExp,
+                rootHistoryAccountData: rhRawData,
+                checkpointAccounts: [],
+                nullifierAccountExists: [false, false],
+                verifiedAtSlot: nil,
+                maxRootAgeSlots: 0
+            )
+        )
+        XCTAssertThrowsError(
+            try verifyThresholdBalanceProofOnChainWithCheckpointsFfi(
+                proofJson: bpProofJson,
+                expected: bpExp,
+                rootHistoryAccountData: rhRawData,
+                checkpointAccounts: [],
+                nullifierAccountExists: [false, false],
+                verifiedAtSlot: 0,
+                maxRootAgeSlots: 0
+            )
+        )
 
         // Spent nullifier MUST fail live verification
         XCTAssertThrowsError(
@@ -1214,7 +1260,7 @@ final class ConformanceTests: XCTestCase {
                 expected: bpExp,
                 rootHistoryAccountData: rhRawData,
                 nullifierAccountExists: [true, false],
-                maxRootAgeSlots: 0
+                maxRootAgeSlots: nil
             )
         )
 
@@ -1276,10 +1322,22 @@ final class ConformanceTests: XCTestCase {
             expected: nativeExp,
             rootHistoryAccountData: rhRawData,
             nullifierAccountExists: [false, false],
-            maxRootAgeSlots: 0
+            maxRootAgeSlots: nil
         )
         XCTAssertEqual(nativeVerified.provenThreshold, nativeThreshold)
         XCTAssertEqual(nativeVerified.subProofCount, 1)
+
+        let nativeVerifiedAtSlot = try verifyThresholdBalanceProofOnChainWithCheckpointsFfi(
+            proofJson: nativeProofJson,
+            expected: nativeExp,
+            rootHistoryAccountData: rhRawData,
+            checkpointAccounts: [],
+            nullifierAccountExists: [false, false],
+            verifiedAtSlot: rhLatestSlot,
+            maxRootAgeSlots: 0
+        )
+        XCTAssertEqual(nativeVerifiedAtSlot.summary.provenThreshold, nativeThreshold)
+        XCTAssertEqual(nativeVerifiedAtSlot.summary.subProofCount, 1)
 
         // Default nowUnix = nil enforces wall-clock expiry fail-closed (expired proof MUST reject)
         let expiredProofJson = try proveThresholdBalanceFromStoreFfi(params: FfiProveHoldingsParams(
@@ -1498,25 +1556,49 @@ final class ConformanceTests: XCTestCase {
         let portAccs = try portfolioBalanceProofRpcAccountsFfi(proofJsons: [nativeProofJson])
         XCTAssertEqual(portAccs.rootsPda, v.pdas.roots.address)
         XCTAssertEqual(portAccs.checkpointPdas.count, 1)
+        let portExp = FfiPortfolioHoldingsExpectation(
+            programId: pid,
+            poolId: 0,
+            claims: [FfiPortfolioHoldingsClaim(mint: wsolMintB58, minThreshold: nativeThreshold)],
+            verifierDomain: "gateway.audren.xyz",
+            challenge: gwChal,
+            nowUnix: 1_900_000_000,
+            requireExpiry: true
+        )
         let portRes = try verifyPortfolioHoldingsOnChainFfi(
             proofJsons: [nativeProofJson],
-            expected: FfiPortfolioHoldingsExpectation(
-                programId: pid,
-                poolId: 0,
-                claims: [FfiPortfolioHoldingsClaim(mint: wsolMintB58, minThreshold: nativeThreshold)],
-                verifierDomain: "gateway.audren.xyz",
-                challenge: gwChal,
-                nowUnix: 1_900_000_000,
-                requireExpiry: true
-            ),
+            expected: portExp,
             rootHistoryAccountData: rhRawData,
             checkpointAccounts: [],
             nullifierAccountExists: Array(repeating: false, count: portAccs.nullifierPdas.count),
-            verifiedAtSlot: nil,
+            verifiedAtSlot: rhLatestSlot,
             maxRootAgeSlots: 0
         )
         XCTAssertEqual(portRes.claims.count, 1)
         XCTAssertEqual(portRes.claims[0].summary.provenThreshold, nativeThreshold)
+        // Fail-closed maxRootAgeSlots when verifiedAtSlot is nil or 0 (even when rootHistoryAccountData is supplied)
+        XCTAssertThrowsError(
+            try verifyPortfolioHoldingsOnChainFfi(
+                proofJsons: [nativeProofJson],
+                expected: portExp,
+                rootHistoryAccountData: rhRawData,
+                checkpointAccounts: [],
+                nullifierAccountExists: Array(repeating: false, count: portAccs.nullifierPdas.count),
+                verifiedAtSlot: nil,
+                maxRootAgeSlots: 0
+            )
+        )
+        XCTAssertThrowsError(
+            try verifyPortfolioHoldingsOnChainFfi(
+                proofJsons: [nativeProofJson],
+                expected: portExp,
+                rootHistoryAccountData: rhRawData,
+                checkpointAccounts: [],
+                nullifierAccountExists: Array(repeating: false, count: portAccs.nullifierPdas.count),
+                verifiedAtSlot: 0,
+                maxRootAgeSlots: 0
+            )
+        )
         // Fail-closed maxRootAgeSlots when both rootHistoryAccountData & verifiedAtSlot are nil
         XCTAssertThrowsError(
             try verifyPortfolioHoldingsOnChainFfi(

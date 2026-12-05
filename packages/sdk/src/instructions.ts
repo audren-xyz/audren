@@ -1366,11 +1366,24 @@ export function buildDepositInstruction(params: {
     if (params.blinding < 0n || params.blinding >= BN254_FR_MODULUS) {
       throw new RangeError('blinding must be a canonical BN254 Fr scalar in 0..r-1');
     }
+    if (params.blinding === 0n) {
+      throw new RangeError('blinding must be non-zero');
+    }
     blindBytes = frToBeBytes(params.blinding);
   } else {
     assertLen(params.blinding, 32, 'blinding');
     if (!isCanonicalFr(params.blinding)) {
       throw new RangeError('blinding must be a canonical BN254 Fr scalar (< modulus)');
+    }
+    let allZero = true;
+    for (let i = 0; i < 32; i++) {
+      if (params.blinding[i] !== 0) {
+        allZero = false;
+        break;
+      }
+    }
+    if (allZero) {
+      throw new RangeError('blinding must be non-zero');
     }
     blindBytes = params.blinding;
   }

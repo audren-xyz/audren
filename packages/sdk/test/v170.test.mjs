@@ -67,6 +67,7 @@ import {
   buildOpenPageInstruction,
   computeNoteCommitment,
   computeSafeMaxRouterAccounts,
+  computeSubtree256Root,
   createBedrockSwapAdapter,
   createJupiterSwapAdapter,
   decodeRootCheckpoint,
@@ -86,6 +87,7 @@ import {
   planConsolidationPairs,
   planMultiNoteSpend,
   planProactiveOpenPages,
+  poseidon4,
   prepareDynamicDepositForRecipient,
   prepareDynamicSelfDeposit,
   recommendedArchiveRootCuLimit,
@@ -94,6 +96,7 @@ import {
   toPubkeyBytes,
   tryDecodeRootCheckpoint,
   verifyThresholdBalanceProofOnChain,
+  ZERO_HASHES_4ARY,
 } from '../dist/index.js';
 import { createBrowserProverClient } from '../dist/worker-entry.js';
 
@@ -796,7 +799,16 @@ test('v1.7.0 Gap 6: excludeNullifiers, 0-amount filter, scanRecentNotesTip, plan
   new DataView(poolRaw.buffer).setUint32(PL_OFF_POOL_ID, 0, true);
   new DataView(poolRaw.buffer).setBigUint64(PL_OFF_ROOT_EPOCH_INTERVAL, 32n, true);
 
-  const mkLaneRaw = (laneId, nextLeaf) => {
+  const computeSingleSubtreeLaneRoot = (leaves, count) => {
+    let cur = computeSubtree256Root(leaves, count);
+    for (let h = 4; h < 18; h++) {
+      const z = ZERO_HASHES_4ARY[h];
+      cur = poseidon4(cur, z, z, z);
+    }
+    return frToBeBytes(cur);
+  };
+
+  const mkLaneRaw = (laneId, nextLeaf, currentRoot32) => {
     const b = new Uint8Array(LANE_STATE_LEN);
     b.set(enc.encode(LANE_MAGIC), 0);
     b[LN_OFF_VERSION] = PROTOCOL_VERSION;
@@ -805,6 +817,7 @@ test('v1.7.0 Gap 6: excludeNullifiers, 0-amount filter, scanRecentNotesTip, plan
     new DataView(b.buffer).setUint32(LN_OFF_POOL_ID, 0, true);
     new DataView(b.buffer).setBigUint64(LN_OFF_NEXT_LEAF, nextLeaf, true);
     new DataView(b.buffer).setBigUint64(LN_OFF_NF_COUNT, 0n, true);
+    b.set(currentRoot32, LN_OFF_CURRENT_ROOT);
     return b;
   };
 
@@ -826,6 +839,9 @@ test('v1.7.0 Gap 6: excludeNullifiers, 0-amount filter, scanRecentNotesTip, plan
   new DataView(subPage0.buffer).setBigUint64(SB_OFF_PAGE_SEQ, 0n, true);
   new DataView(subPage0.buffer).setUint16(SB_OFF_COUNT, 100, true);
   subPage0.set(cmBe, SB_OFF_LEAVES + Number(tipLeafIdx) * 32);
+  const lane0Leaves = new Array(100).fill(0n);
+  lane0Leaves[Number(tipLeafIdx)] = cm;
+  const lane0Root32 = computeSingleSubtreeLaneRoot(lane0Leaves, 100);
 
   const lane1Memo0 = new Uint8Array(MEMO_PAGE_LEN);
   lane1Memo0.set(enc.encode(MEMO_MAGIC), 0);
@@ -835,11 +851,12 @@ test('v1.7.0 Gap 6: excludeNullifiers, 0-amount filter, scanRecentNotesTip, plan
   lane1Sub0.set(enc.encode(SUBTREE_MAGIC), 0);
   lane1Sub0[SB_OFF_LANE_ID] = 1;
   new DataView(lane1Sub0.buffer).setUint16(SB_OFF_COUNT, 1, true);
+  const lane1Root32 = computeSingleSubtreeLaneRoot([0n], 1);
 
   const acctMap = new Map([
     [derivePoolPdaSync(0).address, poolRaw],
-    [deriveLanePdaSync(0, 0).address, mkLaneRaw(0, 100n)],
-    [deriveLanePdaSync(0, 1).address, mkLaneRaw(1, 1n)],
+    [deriveLanePdaSync(0, 0).address, mkLaneRaw(0, 100n, lane0Root32)],
+    [deriveLanePdaSync(0, 1).address, mkLaneRaw(1, 1n, lane1Root32)],
     [deriveMemoPdaSync(0, 0, 1n).address, memoPage1],
     [deriveSubtreePdaSync(0, 0, 0n).address, subPage0],
     [deriveMemoPdaSync(0, 1, 0n).address, lane1Memo0],

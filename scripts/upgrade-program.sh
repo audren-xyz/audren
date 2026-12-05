@@ -1467,7 +1467,7 @@ JS
       echo "Step 4/${TOTAL_STEPS}: Tagging & publishing GitHub Release..."
       publish_github_release "$COMMIT_SHA"
       echo ""
-      echo "Next (Commit 2): update apps/web/lib/protocol.ts, docs/DEPLOYMENTS.md, AGENTS.md, and apps/web/public/llms*.txt with the v${EXPECTED_VERSION} commit & ELF SHA-256,"
+      echo "Next (Commit 2): update apps/web/lib/protocol.ts, docs/DEPLOYMENTS.md, AGENTS.md, program/AGENTS.md, and apps/web/public/llms*.txt with the v${EXPECTED_VERSION} commit & ELF SHA-256,"
       echo "publish @audren-xyz/sdk@${EXPECTED_VERSION} if changed, bump apps/web, audren-xyz/gateway, and audren-xyz/examples under pnpm 10,"
       echo "run 'python3 idl/verify-idl.py', deploy apps/web + gateway, run './scripts/upgrade-program.sh check mainnet', and verify 100% green GitHub Actions CI/CD across all 3 repos."
     elif [[ "$CLUSTER" == "mainnet" ]]; then

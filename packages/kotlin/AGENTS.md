@@ -14,7 +14,7 @@ Read the root [`AGENTS.md`](../../AGENTS.md) and [`crates/audren-ffi/README.md`]
 - **Running tests without editing `crates/audren-ffi`:** Bindings (`src/main/kotlin/xyz/audren/sdk/audren_ffi.kt`) are already committed — run `cargo build -p audren-ffi --release` and `(cd packages/kotlin && gradle test)`.
 - **Whenever `crates/audren-ffi/src/lib.rs` changes:**
   ```bash
-  ./scripts/build-mobile-sdks.sh bindings   # Regenerates Kotlin + Swift bindings AND automatically re-applies all 11 <REDACTED> toString() overrides
+  ./scripts/build-mobile-sdks.sh bindings   # Regenerates Kotlin + Swift bindings AND automatically re-applies all 15 <REDACTED> toString() overrides
   python3 idl/verify-idl.py                 # Verifies all 103 exports + <REDACTED> overrides
   (cd packages/kotlin && gradle test --rerun-tasks)
   ```

@@ -63,6 +63,7 @@ use audren_client::{
         compute_balance_proof_ctx_hash, decode_balance_proof_header, encode_balance_proof_header,
         prove_threshold_balance, verify_threshold_balance_proof_crypto,
         verify_threshold_balance_proof_on_chain,
+        verify_threshold_balance_proof_on_chain_at_slot,
         verify_threshold_balance_proof_on_chain_with_checkpoints, BalanceProofVerifyExpectation,
         RootVerificationSource, ThresholdBalanceProof, ThresholdSubProofWitnessInput,
     },
@@ -905,8 +906,17 @@ fn build_canonical_vectors() -> ConformanceVectors {
     bp_exp.now_unix = Some(1_900_000_000);
     bp_exp.require_expiry = true;
     verify_threshold_balance_proof_crypto(&bp_proof, &bp_exp).unwrap();
-    verify_threshold_balance_proof_on_chain(&bp_proof, &bp_exp, &rh_raw, &[false, false], Some(0))
+    verify_threshold_balance_proof_on_chain(&bp_proof, &bp_exp, &rh_raw, &[false, false], None)
         .unwrap();
+    verify_threshold_balance_proof_on_chain_at_slot(
+        &bp_proof,
+        &bp_exp,
+        &rh_raw,
+        &[false, false],
+        Some(snap_slot),
+        Some(0),
+    )
+    .unwrap();
     let bp_header = encode_balance_proof_header(&bp_proof).unwrap();
     assert_eq!(decode_balance_proof_header(&bp_header).unwrap(), bp_proof);
 

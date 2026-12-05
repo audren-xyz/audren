@@ -20,7 +20,7 @@
  *      `ASSET_MODE_PUBLIC`, `outputMask=0` with read-only `GlobalRootHistory` at account `[2]`,
  *      atomic 1-shot `audren_unwrap` PDA returning Native SOL to payer)
  *   8. Optional Mainnet `ExecViaEscrow` Jupiter Swap (Tag 6, when `--with-swap` / `AUDREN_E2E_SWAP=1`)
- *   9. Optional frozen `v1.6.0` Pool #0 ALT creation (`--create-pool0-alt`: 73 entries = 40 base +
+ *   9. Optional frozen Pool #0 ALT creation (`--create-pool0-alt`: 73 entries = 40 base +
  *      `GlobalRootHistory` + 16 escrow WSOL ATAs + 16 escrow USDC ATAs, extended in batches of `<= 25`
  *      and permanently frozen)
  *  10. Optional `PoolGuardian` + WSOL/USDC `VaultGuard` configuration (`--init-guards`: `UpdatePool`
@@ -299,7 +299,7 @@ async function sendV1(
 }
 
 /**
- * Build the canonical 73-entry `v1.6.0` Pool #0 Address Lookup Table entries:
+ * Build the canonical 73-entry Pool #0 Address Lookup Table entries:
  *   - 40 canonical base entries (program, pool, vault_auth, vault WSOL/USDC ATAs, core programs,
  *     WSOL/USDC mints, lanes 0..3 + LaneRentVault 0..3 + SubtreeRootPage(0) 0..3, escrows 0..15)
  *   - + 1 `GlobalRootHistory` PDA (`249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7`)
@@ -361,7 +361,7 @@ function buildPool0AltEntries(cluster) {
   }
   if (entries.length !== 73 || new Set(entries).size !== 73) {
     throw new Error(
-      `Expected 73 unique v1.6.0 Pool #0 ALT entries, got ${entries.length} (${new Set(entries).size} unique)`,
+      `Expected 73 unique Pool #0 ALT entries, got ${entries.length} (${new Set(entries).size} unique)`,
     );
   }
   return entries;
@@ -610,7 +610,7 @@ async function main() {
   ).address;
   const bal = await rpc('getBalance', [payerStr, { commitment: 'confirmed' }]);
 
-  console.log(`\n=== Audren v1.6.0 Live Empirical E2E (${CLUSTER.toUpperCase()}) ===`);
+  console.log(`\n=== Audren v1.7.0 Live Empirical E2E (${CLUSTER.toUpperCase()}) ===`);
   console.log(`Program ID     : ${PROGRAM_ID}`);
   console.log(`Pool #0 PDA    : ${poolPda}`);
   console.log(`Roots PDA      : ${rootsPda}`);
@@ -628,7 +628,7 @@ async function main() {
     txs: {},
   };
 
-  // Dedicated v1.6.0 Pool #0 PoolGuardian + WSOL/USDC VaultGuard initializer: `--init-guards`
+  // Dedicated Pool #0 PoolGuardian + WSOL/USDC VaultGuard initializer: `--init-guards`
   if (INIT_GUARDS) {
     const usdcMint = CLUSTER === 'mainnet' ? MAINNET_USDC_MINT : DEVNET_USDC_MINT;
     const guardianPubkey = GUARDIAN_ARG ? GUARDIAN_ARG.trim() : payerStr;
@@ -752,7 +752,7 @@ async function main() {
     return;
   }
 
-  // Dedicated v1.6.0 Pool #0 frozen ALT creator: `--create-pool0-alt`
+  // Dedicated Pool #0 frozen ALT creator: `--create-pool0-alt`
   if (CREATE_POOL0_ALT) {
     const entries = buildPool0AltEntries(CLUSTER);
     const recentSlot = BigInt(await rpc('getSlot', [{ commitment: 'finalized' }]));
@@ -762,7 +762,7 @@ async function main() {
       recentSlot,
     );
     console.log(
-      `\n[CreatePool0ALT] Creating frozen v1.6.0 Pool #0 ALT on ${CLUSTER.toUpperCase()} (${entries.length} entries, recentSlot=${recentSlot})...`,
+      `\n[CreatePool0ALT] Creating frozen Pool #0 ALT on ${CLUSTER.toUpperCase()} (${entries.length} entries, recentSlot=${recentSlot})...`,
     );
     console.log(`  Derived ALT address : ${lookupTableAddress}`);
 

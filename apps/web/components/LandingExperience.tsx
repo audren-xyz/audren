@@ -1194,7 +1194,7 @@ export function LandingExperience() {
               <h3>Quantum readiness: what is protected today</h3>
               <p>
                 Note ownership, commitments, nullifiers, and the Depth-20 Merkle tree are already
-                100% hash-based (zero ECC spend keys), self-owned memos use v1.6.0 symmetric
+                100% hash-based (zero ECC spend keys), self-owned memos use v1.6.0+ symmetric
                 nk-keyed encryption, past Groth16 proofs are perfect zero-knowledge (leaking zero
                 secrets), and all hosted endpoints enforce hybrid post-quantum TLS 1.3
                 (X25519MLKEM768). Classical boundaries remain on BN254 proof soundness, third-party

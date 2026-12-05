@@ -892,14 +892,60 @@ class ConformanceTest {
         assertEquals(2, bpRpc.nullifierPdas.size)
 
         val rhRawBytes = hexToBytes(v.getJSONObject("root_history").getString("raw_hex"))
+        val rhLatestSlot = rhVec.getLong("latest_slot").toULong()
         val bpLive = verifyThresholdBalanceProofOnChainFfi(
             bpProofJson,
             bpExp,
             rhRawBytes,
             listOf(false, false),
-            0uL
+            null
         )
         assertEquals(bpMinThreshold, bpLive.provenThreshold)
+
+        // Convenience wrapper without verifiedAtSlot MUST fail closed when maxRootAgeSlots is set
+        assertFailsWith<AudrenFfiException> {
+            verifyThresholdBalanceProofOnChainFfi(
+                bpProofJson,
+                bpExp,
+                rhRawBytes,
+                listOf(false, false),
+                0uL
+            )
+        }
+
+        // Explicit verifiedAtSlot succeeds with maxRootAgeSlots; null or 0uL fails closed even with GlobalRootHistory
+        val bpLiveAtSlot = verifyThresholdBalanceProofOnChainWithCheckpointsFfi(
+            bpProofJson,
+            bpExp,
+            rhRawBytes,
+            emptyList(),
+            listOf(false, false),
+            rhLatestSlot,
+            0uL
+        )
+        assertEquals(bpMinThreshold, bpLiveAtSlot.summary.provenThreshold)
+        assertFailsWith<AudrenFfiException> {
+            verifyThresholdBalanceProofOnChainWithCheckpointsFfi(
+                bpProofJson,
+                bpExp,
+                rhRawBytes,
+                emptyList(),
+                listOf(false, false),
+                null,
+                0uL
+            )
+        }
+        assertFailsWith<AudrenFfiException> {
+            verifyThresholdBalanceProofOnChainWithCheckpointsFfi(
+                bpProofJson,
+                bpExp,
+                rhRawBytes,
+                emptyList(),
+                listOf(false, false),
+                0uL,
+                0uL
+            )
+        }
 
         assertFailsWith<AudrenFfiException> {
             verifyThresholdBalanceProofOnChainFfi(
@@ -907,7 +953,7 @@ class ConformanceTest {
                 bpExp,
                 rhRawBytes,
                 listOf(true, false),
-                0uL
+                null
             )
         }
 
@@ -966,10 +1012,22 @@ class ConformanceTest {
             nativeExp,
             rhRawBytes,
             listOf(false, false),
-            0uL
+            null
         )
         assertEquals(nativeThreshold, nativeVerified.provenThreshold)
         assertEquals(1u, nativeVerified.subProofCount)
+
+        val nativeVerifiedAtSlot = verifyThresholdBalanceProofOnChainWithCheckpointsFfi(
+            nativeProofJson,
+            nativeExp,
+            rhRawBytes,
+            emptyList(),
+            listOf(false, false),
+            rhLatestSlot,
+            0uL
+        )
+        assertEquals(nativeThreshold, nativeVerifiedAtSlot.summary.provenThreshold)
+        assertEquals(1u, nativeVerifiedAtSlot.summary.subProofCount)
 
         // Default nowUnix = null enforces wall-clock expiry fail-closed (expired proof MUST reject)
         val expiredProofJson = proveThresholdBalanceFromStoreFfi(
@@ -1179,25 +1237,49 @@ class ConformanceTest {
         val portAccs = portfolioBalanceProofRpcAccountsFfi(listOf(nativeProofJson))
         assertEquals(v.getJSONObject("pdas").getJSONObject("roots").getString("address"), portAccs.rootsPda)
         assertEquals(1, portAccs.checkpointPdas.size)
+        val portExp = FfiPortfolioHoldingsExpectation(
+            programId = pid,
+            poolId = 0u,
+            claims = listOf(FfiPortfolioHoldingsClaim(wsolMintB58, nativeThreshold)),
+            verifierDomain = "gateway.audren.xyz",
+            challenge = gwChal,
+            nowUnix = 1_900_000_000uL,
+            requireExpiry = true
+        )
         val portRes = verifyPortfolioHoldingsOnChainFfi(
             listOf(nativeProofJson),
-            FfiPortfolioHoldingsExpectation(
-                programId = pid,
-                poolId = 0u,
-                claims = listOf(FfiPortfolioHoldingsClaim(wsolMintB58, nativeThreshold)),
-                verifierDomain = "gateway.audren.xyz",
-                challenge = gwChal,
-                nowUnix = 1_900_000_000uL,
-                requireExpiry = true
-            ),
+            portExp,
             rhRawBytes,
             emptyList(),
             List(portAccs.nullifierPdas.size) { false },
-            null,
+            rhLatestSlot,
             0uL
         )
         assertEquals(1, portRes.claims.size)
         assertEquals(nativeThreshold, portRes.claims[0].summary.provenThreshold)
+        // Fail-closed maxRootAgeSlots when verifiedAtSlot is null or 0uL (even when rootHistoryAccountData is supplied)
+        assertFailsWith<AudrenFfiException> {
+            verifyPortfolioHoldingsOnChainFfi(
+                listOf(nativeProofJson),
+                portExp,
+                rhRawBytes,
+                emptyList(),
+                List(portAccs.nullifierPdas.size) { false },
+                null,
+                0uL
+            )
+        }
+        assertFailsWith<AudrenFfiException> {
+            verifyPortfolioHoldingsOnChainFfi(
+                listOf(nativeProofJson),
+                portExp,
+                rhRawBytes,
+                emptyList(),
+                List(portAccs.nullifierPdas.size) { false },
+                0uL,
+                0uL
+            )
+        }
         // Fail-closed maxRootAgeSlots when both rootHistoryAccountData & verifiedAtSlot are null
         assertFailsWith<AudrenFfiException> {
             verifyPortfolioHoldingsOnChainFfi(

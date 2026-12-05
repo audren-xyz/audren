@@ -23,14 +23,14 @@ Existing tags never change meaning or break previously signed wire layouts (all 
 | `0x00` | `InitPool` | `29 B` | Initializes `PoolState` (`AUD1PL01`, `128 B`) + inline `GlobalRootHistory` (`AUD1RT01`, `10,216 B`) |
 | `0x01` | `InitLane` | `6 B` | Activates lanes monotonically (`0..16`) |
 | `0x02` | `OpenPage` | `23 B` | Idempotent `LaneRentVault`-funded page allocator |
-| `0x03` | `Deposit` | `185 B` | Unified SOL / SPL / Token-2022 deposit; additive flags `0x01..=0x20` (`0x10`/`0x20` in `v1.7.0` source) |
+| `0x03` | `Deposit` | `185 B` | Unified SOL / SPL / Token-2022 deposit; additive flags `0x01..=0x20` (`0x10`/`0x20` since `v1.7.0`) |
 | `0x04` | `InitRootHistory` | `13 B` | Authority-gated one-shot `GlobalRootHistory` (`AUD1RT01`, `10,216 B`) setup |
 | `0x05` | `Transact` | `380 B + N*106 B` | 2-in/3-out private transfer, public withdraw, atomic WSOL unwrap |
 | `0x06` | `ExecViaEscrow` | `560 B [+1..2 ext] + router_ix + N*106 B` | Protocol-neutral CPI via 16 sharded escrows + dynamic `AUD1DYN1`/`AUD1RFD1` memos |
 | `0x07` | `SetPaused` | `6 B` | Tri-state `PAUSE_OPEN=0`, `PAUSE_SOFT=1`, `PAUSE_HARD_FREEZE=2` |
 | `0x08` | `UpdatePool` | `6 B + action payload` | Rent fees, 2-step authority transfer/renounce, `PoolGuardian`, `VaultGuard` |
 | `0x09` | `TripSoundnessCanary` | `198 B` | Permissionless Groth16 soundness circuit breaker -> `PAUSE_HARD_FREEZE` |
-| `0x0A` | `ArchiveRoot` | `39 B` (`v1.7.0` source) | Permissionless, pause-exempt permanent `64 B` `RootCheckpoint` (`AUD1CP01`) archival |
+| `0x0A` | `ArchiveRoot` | `39 B` (since `v1.7.0`) | Permissionless, pause-exempt permanent `64 B` `RootCheckpoint` (`AUD1CP01`) archival |
 
 ---
 
@@ -43,8 +43,8 @@ Every instruction checks `(flags & !ALLOWED_FLAGS) == 0` fail-closed on-chain:
 - `0x02`: Pre-allocated rollover `next_memo` account present.
 - `0x04` (`DEPOSIT_FLAG_FEE_FROM_AMOUNT`): Deduct note rent fee from deposited native SOL (valid only with `0x08`; mutually exclusive with `0x10`).
 - `0x08` (`DEPOSIT_FLAG_NATIVE_SOL`): Wrap native SOL via `SyncNative` into canonical WSOL vault ATA.
-- `0x10` (`DEPOSIT_FLAG_SEPARATE_RENT_PAYER`, `v1.7.0` source): Separate writable system-owned signer `rent_payer` at `accounts[14 + roll_cnt]` pays `note_rent_fee` so 0-lamport program PDAs can invoke `Deposit` via CPI (`depositor` need not be writable when `!native_sol`).
-- `0x20` (`DEPOSIT_FLAG_DYNAMIC_MEMO`, `v1.7.0` source): On-chain program overwrites the 72-byte memo body with `(AUD1DYN1 || committed_amount_le8 || mint_32 || [0u8; 24]) XOR dyn_mask_72`, making CPI deposits safe for Token-2022 fee-on-transfer mints and runtime-computed amounts.
+- `0x10` (`DEPOSIT_FLAG_SEPARATE_RENT_PAYER`, since `v1.7.0`): Separate writable system-owned signer `rent_payer` at `accounts[14 + roll_cnt]` pays `note_rent_fee` so 0-lamport program PDAs can invoke `Deposit` via CPI (`depositor` need not be writable when `!native_sol`).
+- `0x20` (`DEPOSIT_FLAG_DYNAMIC_MEMO`, since `v1.7.0`): On-chain program overwrites the 72-byte memo body with `(AUD1DYN1 || committed_amount_le8 || mint_32 || [0u8; 24]) XOR dyn_mask_72`, making CPI deposits safe for Token-2022 fee-on-transfer mints and runtime-computed amounts.
 - `0x40..=0x80`: Reserved (`0`, rejected fail-closed).
 
 ### `Transact` (`Tag 0x05`, `flags` at wire offset `9` / `data[8]` after tag)

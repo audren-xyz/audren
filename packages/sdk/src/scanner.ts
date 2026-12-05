@@ -45,6 +45,10 @@ import {
   OPEN_PAGE_KIND_NULLIFIER,
   OPEN_PAGE_KIND_SUBROOT,
   OPEN_PAGE_KIND_SUBTREE,
+  OPEN_PAGE_MEMO_LOOKAHEAD_SLOT,
+  OPEN_PAGE_NF_LOOKAHEAD_SLOT,
+  OPEN_PAGE_SUBROOT_LOOKAHEAD_SLOT,
+  OPEN_PAGE_SUBTREE_LOOKAHEAD_SLOT,
   ROOT_RING_EPOCH,
   ROOT_RING_SLOT,
   SLOT_RING_LEN,
@@ -3890,6 +3894,12 @@ export interface ScanRecentNotesTipResult {
   lanes: DecodedLaneHeader[];
   discoveredNotes: number;
   scannedPages: number;
+  /**
+   * `true` when any active lane has crossed a subtree boundary (missing `SubtreeRootPage`s),
+   * has an unscanned memo gap before its tip `MemoPage`, or returned lagging/missing tip pages —
+   * callers should run `syncCompactStoreWithRpc` to catch up cleanly.
+   */
+  needsFullSync: boolean;
 }
 
 /**
@@ -3899,151 +3909,340 @@ export interface ScanRecentNotesTipResult {
  * RPC batch cap) fetches the active tip `MemoPage` and active tip `SubtreePage`(s) across ALL
  * `activeLanes` (zero single-lane leakage).
  *
- * Decrypts and records newly landed notes for the wallet without advancing `nextMemoLeaf` over
- * any preceding unscanned gap (so the next full `syncCompactStoreWithRpc` still scans every
- * intermediate page and runs Pass 2 nullifier scanning cleanly).
+ * Cryptographically authenticates every fetched tip `SubtreePage` against `LaneTreeState.currentRoot`
+ * (recomputing the lane root from `store.lanes[l].finalizedSubroots` + fetched tip leaves) BEFORE
+ * mutating `store.notes` or any lane state. Refuses to advance `nextMemoLeaf` over any preceding
+ * unscanned gap, and marks `needsFullSync: true` without mutating any lane that has crossed a
+ * subtree boundary behind `store.lanes[l].finalizedSubroots`.
  */
 export async function scanRecentNotesTip(
   params: ScanRecentNotesTipParams,
 ): Promise<ScanRecentNotesTipResult> {
-  const programId = params.programId ?? AUDREN_PROGRAM_ID;
-  const poolPda = derivePoolPdaSync(params.poolId, programId).address;
-  const headerAddrs: string[] = [poolPda];
-  for (let l = 0; l < NUM_LANES; l++) {
-    headerAddrs.push(deriveLanePdaSync(params.poolId, l, programId).address);
+  if (!params || typeof params !== 'object') {
+    throw new RangeError('scanRecentNotesTip params must be an object');
   }
-  const headerRaws = await params.fetchBatch(headerAddrs);
-  const poolRaw = headerRaws[0];
-  if (!poolRaw) {
-    throw new Error(`PoolState not found for Pool #${params.poolId}`);
+  if (typeof params.fetchBatch !== 'function') {
+    throw new RangeError('scanRecentNotesTip requires a fetchBatch function');
   }
-  const pool = decodePoolState(poolRaw);
-  if (pool.poolId !== params.poolId) {
-    throw new Error(`PoolState header mismatch: expected poolId=${params.poolId}, got ${pool.poolId}`);
+  if (
+    !params.store ||
+    typeof params.store !== 'object' ||
+    !Array.isArray(params.store.lanes) ||
+    params.store.lanes.length !== NUM_LANES
+  ) {
+    throw new RangeError(
+      `scanRecentNotesTip requires a valid CompactWalletStore with ${NUM_LANES} lanes`,
+    );
   }
-  const activeLanes = Math.min(pool.activeLanes, NUM_LANES);
-  if (activeLanes === 0) {
-    return { pool, lanes: [], discoveredNotes: 0, scannedPages: 0 };
+  if (!Number.isInteger(params.poolId) || params.poolId < 0 || params.poolId > U32_MAX) {
+    throw new RangeError(`Invalid poolId: ${String(params.poolId)}`);
   }
+  if (params.poolId !== params.store.poolId) {
+    throw new RangeError(
+      `scanRecentNotesTip poolId mismatch: params.poolId=${params.poolId} !== store.poolId=${params.store.poolId}`,
+    );
+  }
+  if (
+    !params.fvk ||
+    typeof params.fvk !== 'object' ||
+    !(params.fvk.viewSk instanceof Uint8Array) ||
+    params.fvk.viewSk.byteLength !== 32 ||
+    !(params.fvk.spendPk instanceof Uint8Array) ||
+    params.fvk.spendPk.byteLength !== 32 ||
+    !(params.fvk.nk instanceof Uint8Array) ||
+    params.fvk.nk.byteLength !== 32
+  ) {
+    throw new RangeError(
+      'scanRecentNotesTip requires fvk with 32-byte Uint8Array viewSk, spendPk, and nk',
+    );
+  }
+  // Fail closed BEFORE any RPC calls on non-canonical `spendPk` or invalid/zero `nk`.
+  frFromBeBytesStrict(params.fvk.spendPk);
+  const selfMemoKey = deriveSelfMemoKey(params.fvk.nk);
 
-  const lanes: DecodedLaneHeader[] = [];
-  for (let l = 0; l < activeLanes; l++) {
-    const raw = headerRaws[l + 1];
-    if (!raw) throw new Error(`LaneTreeState missing for lane ${l}`);
-    const laneHdr = decodeLaneHeader(raw);
-    if (laneHdr.poolId !== params.poolId || laneHdr.laneId !== l) {
+  try {
+    const programId = params.programId ?? AUDREN_PROGRAM_ID;
+    const poolPda = derivePoolPdaSync(params.poolId, programId).address;
+    const headerAddrs: string[] = [poolPda];
+    for (let l = 0; l < NUM_LANES; l++) {
+      headerAddrs.push(deriveLanePdaSync(params.poolId, l, programId).address);
+    }
+    const headerRaws = await params.fetchBatch(headerAddrs);
+    if (!Array.isArray(headerRaws) || headerRaws.length !== headerAddrs.length) {
       throw new Error(
-        `LaneTreeState header mismatch for lane ${l}: got pool=${laneHdr.poolId} lane=${laneHdr.laneId}`,
+        `Phase 0 batch response length mismatch (expected ${headerAddrs.length}, got ${Array.isArray(headerRaws) ? headerRaws.length : String(headerRaws)})`,
       );
     }
-    lanes.push(laneHdr);
-  }
+    const poolRaw = headerRaws[0];
+    if (!poolRaw) {
+      throw new Error(`PoolState not found for Pool #${params.poolId}`);
+    }
+    const pool = decodePoolState(poolRaw);
+    if (pool.poolId !== params.poolId) {
+      throw new Error(
+        `PoolState header mismatch: expected poolId=${params.poolId}, got ${pool.poolId}`,
+      );
+    }
+    const activeLanes = Math.min(pool.activeLanes, NUM_LANES);
+    if (activeLanes === 0) {
+      return { pool, lanes: [], discoveredNotes: 0, scannedPages: 0, needsFullSync: false };
+    }
 
-  const memoSize = BigInt(MEMO_NOTES_PER_PAGE);
-  const subSize = BigInt(SUBTREE_LEAVES);
+    const lanes: DecodedLaneHeader[] = [];
+    for (let l = 0; l < activeLanes; l++) {
+      const raw = headerRaws[l + 1];
+      if (!raw) throw new Error(`LaneTreeState missing for lane ${l}`);
+      const laneHdr = decodeLaneHeader(raw);
+      if (laneHdr.poolId !== params.poolId || laneHdr.laneId !== l) {
+        throw new Error(
+          `LaneTreeState header mismatch for lane ${l}: got pool=${laneHdr.poolId} lane=${laneHdr.laneId}`,
+        );
+      }
+      lanes.push(laneHdr);
+    }
 
-  type TipFetchEntry = {
-    address: string;
-    pubkeyBytes: Uint8Array;
-    kind: 'memo' | 'sub';
-    laneId: number;
-    seq: bigint;
-  };
-  const fetchList: TipFetchEntry[] = [];
-  const laneTipSubSeqs = new Map<number, bigint[]>();
-
-  for (const laneHdr of lanes) {
-    if (laneHdr.nextLeaf === 0n) continue;
-    const lastLeaf = laneHdr.nextLeaf - 1n;
-    const memoSeq = lastLeaf / memoSize;
-    const memoStartLeaf = memoSeq * memoSize;
-    const subStartSeq = memoStartLeaf / subSize;
-    const subEndSeq = lastLeaf / subSize;
-    const memoAddr = deriveMemoPdaSync(params.poolId, laneHdr.laneId, memoSeq, programId).address;
-    fetchList.push({
-      address: memoAddr,
-      pubkeyBytes: base58Decode(memoAddr),
-      kind: 'memo',
-      laneId: laneHdr.laneId,
-      seq: memoSeq,
+    const hasAnyNewLeaves = lanes.some((laneHdr) => {
+      const laneState = params.store.lanes[laneHdr.laneId]!;
+      return laneHdr.nextLeaf > 0n && laneHdr.nextLeaf > laneState.nextMemoLeaf;
     });
-    const subSeqs: bigint[] = [];
-    for (let s = subStartSeq; s <= subEndSeq; s++) {
-      subSeqs.push(s);
-      const subAddr = deriveSubtreePdaSync(params.poolId, laneHdr.laneId, s, programId).address;
+    if (!hasAnyNewLeaves) {
+      return { pool, lanes, discoveredNotes: 0, scannedPages: 0, needsFullSync: false };
+    }
+
+    const memoSize = BigInt(MEMO_NOTES_PER_PAGE);
+    const subSize = BigInt(SUBTREE_LEAVES);
+
+    type TipFetchEntry = {
+      address: string;
+      pubkeyBytes: Uint8Array;
+      kind: 'memo' | 'sub';
+      laneId: number;
+      seq: bigint;
+    };
+    const fetchList: TipFetchEntry[] = [];
+
+    for (const laneHdr of lanes) {
+      if (laneHdr.nextLeaf === 0n) continue;
+      const lastLeaf = laneHdr.nextLeaf - 1n;
+      const memoSeq = lastLeaf / memoSize;
+      const memoStartLeaf = memoSeq * memoSize;
+      const subStartSeq = memoStartLeaf / subSize;
+      const subEndSeq = lastLeaf / subSize;
+      const memoAddr = deriveMemoPdaSync(params.poolId, laneHdr.laneId, memoSeq, programId).address;
       fetchList.push({
-        address: subAddr,
-        pubkeyBytes: base58Decode(subAddr),
-        kind: 'sub',
+        address: memoAddr,
+        pubkeyBytes: base58Decode(memoAddr),
+        kind: 'memo',
         laneId: laneHdr.laneId,
-        seq: s,
+        seq: memoSeq,
       });
-    }
-    laneTipSubSeqs.set(laneHdr.laneId, subSeqs);
-  }
-
-  if (fetchList.length === 0) {
-    return { pool, lanes, discoveredNotes: 0, scannedPages: 0 };
-  }
-
-  // Canonical 32-byte PDA sort order so RPC never learns lane priority or wallet focus.
-  fetchList.sort((a, b) => compareBytes32(a.pubkeyBytes, b.pubkeyBytes));
-  const fetchedRaws = await params.fetchBatch(fetchList.map((e) => e.address));
-
-  const memoPages = new Map<number, { seq: bigint; page: DecodedMemoPage }>();
-  const subPages = new Map<string, Uint8Array[]>();
-  for (let i = 0; i < fetchList.length; i++) {
-    const entry = fetchList[i]!;
-    const raw = fetchedRaws[i];
-    if (!raw) continue;
-    if (entry.kind === 'memo') {
-      const page = decodeMemoPage(raw);
-      if (
-        page.poolId !== params.poolId ||
-        page.laneId !== entry.laneId ||
-        page.pageSeq !== entry.seq
-      ) {
-        throw new Error(
-          `MemoPage header mismatch for lane ${entry.laneId} seq ${entry.seq.toString()}`,
-        );
+      for (let s = subStartSeq; s <= subEndSeq; s++) {
+        const subAddr = deriveSubtreePdaSync(params.poolId, laneHdr.laneId, s, programId).address;
+        fetchList.push({
+          address: subAddr,
+          pubkeyBytes: base58Decode(subAddr),
+          kind: 'sub',
+          laneId: laneHdr.laneId,
+          seq: s,
+        });
       }
-      memoPages.set(entry.laneId, { seq: entry.seq, page });
-    } else {
-      const sub = decodeSubtreePage(raw);
-      if (
-        sub.poolId !== params.poolId ||
-        sub.laneId !== entry.laneId ||
-        sub.pageSeq !== entry.seq
-      ) {
-        throw new Error(
-          `SubtreePage header mismatch for lane ${entry.laneId} seq ${entry.seq.toString()}`,
-        );
-      }
-      subPages.set(`${entry.laneId}:${entry.seq.toString()}`, sub.leaves);
     }
-  }
 
-  const selfMemoKey = deriveSelfMemoKey(params.fvk.nk);
-  let discoveredNotes = 0;
-  try {
+    if (fetchList.length === 0) {
+      return { pool, lanes, discoveredNotes: 0, scannedPages: 0, needsFullSync: false };
+    }
+
+    // Canonical 32-byte PDA sort order so RPC never learns lane priority or wallet focus.
+    fetchList.sort((a, b) => compareBytes32(a.pubkeyBytes, b.pubkeyBytes));
+    const fetchAddresses = fetchList.map((e) => e.address);
+    const fetchedRaws = await params.fetchBatch(fetchAddresses);
+    if (!Array.isArray(fetchedRaws) || fetchedRaws.length !== fetchAddresses.length) {
+      throw new Error(
+        `Tip batch response length mismatch (expected ${fetchAddresses.length}, got ${Array.isArray(fetchedRaws) ? fetchedRaws.length : String(fetchedRaws)})`,
+      );
+    }
+
+    const memoPages = new Map<number, { seq: bigint; page: DecodedMemoPage }>();
+    const subPages = new Map<string, Uint8Array[]>();
+    for (let i = 0; i < fetchList.length; i++) {
+      const entry = fetchList[i]!;
+      const raw = fetchedRaws[i];
+      if (!raw) continue;
+      if (entry.kind === 'memo') {
+        const page = decodeMemoPage(raw);
+        if (
+          page.poolId !== params.poolId ||
+          page.laneId !== entry.laneId ||
+          page.pageSeq !== entry.seq
+        ) {
+          throw new Error(
+            `MemoPage header mismatch for lane ${entry.laneId} seq ${entry.seq.toString()}`,
+          );
+        }
+        memoPages.set(entry.laneId, { seq: entry.seq, page });
+      } else {
+        const sub = decodeSubtreePage(raw);
+        if (
+          sub.poolId !== params.poolId ||
+          sub.laneId !== entry.laneId ||
+          sub.pageSeq !== entry.seq
+        ) {
+          throw new Error(
+            `SubtreePage header mismatch for lane ${entry.laneId} seq ${entry.seq.toString()}`,
+          );
+        }
+        subPages.set(`${entry.laneId}:${entry.seq.toString()}`, sub.leaves);
+      }
+    }
+
+    // Phase 1: Cryptographically authenticate EVERY lane's tip SubtreePage(s) against
+    // `LaneTreeState.currentRoot` BEFORE mutating `store.notes` or any lane state.
+    let needsFullSync = false;
+    type VerifiedLanePlan = {
+      laneHdr: DecodedLaneHeader;
+      tipMemo: { seq: bigint; page: DecodedMemoPage };
+      tipSubSeq: bigint;
+      countInTip: number;
+      tipSubLeaves: Uint8Array[];
+      tipSubrootFr: bigint;
+      prevSubSeq: bigint | null;
+      prevSubLeaves: Uint8Array[] | null;
+      memoStartLeaf: bigint;
+      maxLeaf: bigint;
+    };
+    const verifiedPlans: VerifiedLanePlan[] = [];
+
     for (const laneHdr of lanes) {
       const l = laneHdr.laneId;
+      const laneState = params.store.lanes[l]!;
+      if (laneHdr.nextLeaf === 0n || laneHdr.nextLeaf <= laneState.nextMemoLeaf) {
+        continue;
+      }
+
+      const lastLeaf = laneHdr.nextLeaf - 1n;
+      const tipSubSeq = lastLeaf / subSize;
+      const countInTip = Number(laneHdr.nextLeaf - tipSubSeq * subSize);
+
+      // Store has crossed a subtree boundary and is behind on SubtreeRootPages (or inconsistent frontier).
+      if (
+        BigInt(laneState.finalizedSubroots.length) !== tipSubSeq ||
+        laneState.frontierSubSeq > tipSubSeq
+      ) {
+        needsFullSync = true;
+        continue;
+      }
+
       const tipMemo = memoPages.get(l);
-      if (!tipMemo) continue;
+      const tipSubLeaves = subPages.get(`${l}:${tipSubSeq.toString()}`);
+      if (!tipMemo || !tipSubLeaves || tipSubLeaves.length < countInTip) {
+        needsFullSync = true;
+        continue;
+      }
+
+      const expectedLaneRootFr = frFromBeBytesStrict(laneHdr.currentRoot);
+      const finalizedFr = laneState.finalizedSubroots.map((b) => frFromBeBytesStrict(b));
+      const tipSubFr = tipSubLeaves.slice(0, countInTip).map((b) => frFromBeBytesStrict(b));
+      const tipSubrootFr = computeSubtree256Root(tipSubFr, countInTip);
+      const computedLaneRootFr = computeLaneRootFromSubrootsAndFrontier(
+        [...finalizedFr, tipSubrootFr],
+        undefined,
+        0,
+      );
+      if (computedLaneRootFr !== expectedLaneRootFr) {
+        throw new Error(
+          `SubtreePage leaves failed LaneTreeState.currentRoot verification (lane ${l}, seq ${tipSubSeq.toString()})`,
+        );
+      }
+
+      if (laneState.frontierSubSeq === tipSubSeq && laneState.frontierLeaves.length > 0) {
+        const prefixLen = Math.min(countInTip, laneState.frontierLeaves.length);
+        for (let k = 0; k < prefixLen; k++) {
+          if (compareBytes32(tipSubLeaves[k]!, laneState.frontierLeaves[k]!) !== 0) {
+            throw new Error(
+              `SubtreePage leaves failed LaneTreeState.currentRoot verification: frontier prefix mismatch (lane ${l}, seq ${tipSubSeq.toString()})`,
+            );
+          }
+        }
+      }
+
       const memoStartLeaf = tipMemo.seq * memoSize;
-      const laneState = params.store.lanes[l];
-      const existingWatermark = laneState ? laneState.nextMemoLeaf : 0n;
+      const subStartSeq = memoStartLeaf / subSize;
+      let prevSubSeq: bigint | null = null;
+      let prevSubLeaves: Uint8Array[] | null = null;
+      if (subStartSeq < tipSubSeq) {
+        prevSubSeq = subStartSeq;
+        const candidatePrev = subPages.get(`${l}:${subStartSeq.toString()}`);
+        if (candidatePrev) {
+          if (candidatePrev.length !== SUBTREE_LEAVES) {
+            throw new Error(
+              `SubtreePage leaves failed LaneTreeState.currentRoot verification (lane ${l}, seq ${subStartSeq.toString()})`,
+            );
+          }
+          const prevFr = candidatePrev.map((b) => frFromBeBytesStrict(b));
+          const prevSubrootFr = computeSubtree256Root(prevFr, SUBTREE_LEAVES);
+          if (prevSubrootFr !== finalizedFr[Number(subStartSeq)]!) {
+            throw new Error(
+              `SubtreePage leaves failed LaneTreeState.currentRoot verification (lane ${l}, seq ${subStartSeq.toString()})`,
+            );
+          }
+          prevSubLeaves = candidatePrev;
+        } else {
+          needsFullSync = true;
+        }
+      }
+
       const maxLeaf =
         laneHdr.nextLeaf < memoStartLeaf + BigInt(tipMemo.page.entries.length)
           ? laneHdr.nextLeaf
           : memoStartLeaf + BigInt(tipMemo.page.entries.length);
+      if (maxLeaf < laneHdr.nextLeaf || laneState.nextMemoLeaf < memoStartLeaf) {
+        needsFullSync = true;
+      }
+
+      verifiedPlans.push({
+        laneHdr,
+        tipMemo,
+        tipSubSeq,
+        countInTip,
+        tipSubLeaves,
+        tipSubrootFr,
+        prevSubSeq,
+        prevSubLeaves,
+        memoStartLeaf,
+        maxLeaf,
+      });
+    }
+
+    // Phase 2: All authenticated lanes verified cleanly — commit memos, frontier/sealed state, and watermarks.
+    let discoveredNotes = 0;
+    for (const plan of verifiedPlans) {
+      const {
+        laneHdr,
+        tipMemo,
+        tipSubSeq,
+        countInTip,
+        tipSubLeaves,
+        tipSubrootFr,
+        prevSubSeq,
+        prevSubLeaves,
+        memoStartLeaf,
+        maxLeaf,
+      } = plan;
+      const l = laneHdr.laneId;
+      const laneState = params.store.lanes[l]!;
+      const existingWatermark = laneState.nextMemoLeaf;
 
       let allEntriesVerified = true;
       for (let leaf = memoStartLeaf; leaf < maxLeaf; leaf++) {
         const memoSlot = Number(leaf - memoStartLeaf);
         const subSeq = leaf / subSize;
         const subOffset = Number(leaf % subSize);
-        const subLeaves = subPages.get(`${l}:${subSeq.toString()}`);
+        const subLeaves =
+          subSeq === tipSubSeq
+            ? tipSubLeaves
+            : prevSubSeq !== null && subSeq === prevSubSeq
+              ? prevSubLeaves
+              : null;
         if (!subLeaves || subOffset >= subLeaves.length) {
           allEntriesVerified = false;
           continue;
@@ -4074,22 +4273,62 @@ export async function scanRecentNotesTip(
           discoveredNotes += 1;
         }
       }
+
+      if (prevSubSeq !== null && prevSubLeaves !== null) {
+        params.store.freezeOwnedNotesInSubtreePage(l, prevSubSeq, prevSubLeaves);
+      }
+
       // Only advance `nextMemoLeaf` when there is ZERO unscanned gap before `memoStartLeaf` AND
-      // every leaf up to `maxLeaf` was verified (never jump over gaps!).
-      if (laneState && allEntriesVerified && existingWatermark >= memoStartLeaf && maxLeaf > existingWatermark) {
+      // every leaf up to `maxLeaf` was cryptographically verified (never jump over gaps!).
+      if (allEntriesVerified && existingWatermark >= memoStartLeaf && maxLeaf > existingWatermark) {
         laneState.nextMemoLeaf = maxLeaf;
       }
+
+      // Update authenticated frontier / finalized subtree matching `ingestLanePages` invariants
+      // (never overwrite a held 256-leaf sealed frontier page before `nextMemoLeaf` finishes it).
+      const verifiedTipCopy = tipSubLeaves.slice(0, countInTip).map((b) => new Uint8Array(b));
+      const memoSubSeq = laneState.nextMemoLeaf / subSize;
+      if (countInTip === SUBTREE_LEAVES) {
+        laneState.finalizedSubroots[Number(tipSubSeq)] = frToBeBytes(tipSubrootFr);
+        params.store.freezeOwnedNotesInSubtreePage(l, tipSubSeq, verifiedTipCopy);
+        const pageEndLeaf = (tipSubSeq + 1n) * subSize;
+        if (laneState.nextMemoLeaf >= pageEndLeaf) {
+          if (tipSubSeq >= laneState.frontierSubSeq) {
+            laneState.prevSealedSubSeq = tipSubSeq;
+            laneState.prevSealedLeaves = verifiedTipCopy;
+            laneState.frontierSubSeq = tipSubSeq + 1n;
+            laneState.frontierLeaves = [];
+          }
+        } else if (
+          tipSubSeq === memoSubSeq &&
+          tipSubSeq >= laneState.frontierSubSeq &&
+          (tipSubSeq > laneState.frontierSubSeq ||
+            verifiedTipCopy.length > laneState.frontierLeaves.length)
+        ) {
+          laneState.frontierSubSeq = tipSubSeq;
+          laneState.frontierLeaves = verifiedTipCopy;
+        }
+      } else if (
+        tipSubSeq <= memoSubSeq &&
+        (tipSubSeq > laneState.frontierSubSeq ||
+          (tipSubSeq === laneState.frontierSubSeq &&
+            verifiedTipCopy.length > laneState.frontierLeaves.length))
+      ) {
+        laneState.frontierSubSeq = tipSubSeq;
+        laneState.frontierLeaves = verifiedTipCopy;
+      }
     }
+
+    return {
+      pool,
+      lanes,
+      discoveredNotes,
+      scannedPages: fetchList.length,
+      needsFullSync,
+    };
   } finally {
     selfMemoKey.fill(0);
   }
-
-  return {
-    pool,
-    lanes,
-    discoveredNotes,
-    scannedPages: fetchList.length,
-  };
 }
 
 export interface PlannedOpenPageEntry {
@@ -4103,7 +4342,8 @@ export interface PlannedOpenPageEntry {
 /**
  * Plan idempotent `OpenPage` (`Tag 2`) pre-instructions proactively for every active lane whose
  * `SubtreePage` (`256`), `MemoPage` (`96`), `SubtreeRootPage` (`300`), or `NullifierPage` (`600`)
- * is at rollover OR at/above `lookaheadRatio` (default `0.90`, i.e. 90% full).
+ * is at rollover OR at/above the clamped on-chain lookahead slot (`>= 90%`, matching
+ * `OPEN_PAGE_*_LOOKAHEAD_SLOT` on-chain so lookahead instructions never revert with `PageSeqOutOfRange`).
  *
  * Eliminates rollover contention before heavy traffic hits page boundaries; safe to broadcast
  * permissionlessly because `OpenPage` is idempotent and funded from `LaneRentVault`.
@@ -4112,7 +4352,7 @@ export function planProactiveOpenPages(params: {
   poolId: number;
   payer: string;
   lanes: readonly DecodedLaneHeader[];
-  /** Fractional occupancy threshold in `(0, 1]` triggering proactive lookahead (default `0.90`). */
+  /** Fractional occupancy threshold in `(0, 1]` triggering proactive lookahead (default `0.90`, clamped to on-chain minimums). */
   lookaheadRatio?: number;
   /** Optional payer deficit cap for `'rollover'` entries (default `0n`; `'lookahead'` is always `0n`). */
   mandatoryMaxPayerDeficit?: bigint;
@@ -4129,10 +4369,22 @@ export function planProactiveOpenPages(params: {
   const subrootSize = BigInt(SUBROOTS_PER_PAGE);
   const nfSize = BigInt(NF_PER_PAGE);
 
-  const subThreshold = BigInt(Math.max(1, Math.floor(SUBTREE_LEAVES * ratio)));
-  const memoThreshold = BigInt(Math.max(1, Math.floor(MEMO_NOTES_PER_PAGE * ratio)));
-  const subrootThreshold = BigInt(Math.max(1, Math.floor(SUBROOTS_PER_PAGE * ratio)));
-  const nfThreshold = BigInt(Math.max(1, Math.floor(NF_PER_PAGE * ratio)));
+  const maxSubPages = MAX_LEAVES_PER_LANE / subSize;
+  const maxSrPages = (maxSubPages + subrootSize - 1n) / subrootSize;
+  const maxMemoPages = (MAX_LEAVES_PER_LANE + memoSize - 1n) / memoSize;
+
+  const subThreshold = BigInt(
+    Math.max(Number(OPEN_PAGE_SUBTREE_LOOKAHEAD_SLOT), Math.floor(SUBTREE_LEAVES * ratio)),
+  );
+  const memoThreshold = BigInt(
+    Math.max(Number(OPEN_PAGE_MEMO_LOOKAHEAD_SLOT), Math.floor(MEMO_NOTES_PER_PAGE * ratio)),
+  );
+  const subrootThreshold = BigInt(
+    Math.max(Number(OPEN_PAGE_SUBROOT_LOOKAHEAD_SLOT), Math.floor(SUBROOTS_PER_PAGE * ratio)),
+  );
+  const nfThreshold = BigInt(
+    Math.max(Number(OPEN_PAGE_NF_LOOKAHEAD_SLOT), Math.floor(NF_PER_PAGE * ratio)),
+  );
 
   const seen = new Set<string>();
   const planned: PlannedOpenPageEntry[] = [];
@@ -4160,32 +4412,45 @@ export function planProactiveOpenPages(params: {
 
   for (const lane of params.lanes) {
     const l = lane.laneId;
-    // SubtreePage (256 leaves/page)
-    const subSeq = lane.nextLeaf / subSize;
-    const subPos = lane.nextLeaf % subSize;
-    if (subSeq > 0n && subPos === 0n) {
-      maybePush(l, OPEN_PAGE_KIND_SUBTREE, subSeq, 'rollover');
-    } else if (subPos >= subThreshold) {
-      maybePush(l, OPEN_PAGE_KIND_SUBTREE, subSeq + 1n, 'lookahead');
+    if (
+      typeof lane.nextLeaf !== 'bigint' ||
+      lane.nextLeaf < 0n ||
+      lane.nextLeaf > MAX_LEAVES_PER_LANE
+    ) {
+      throw new RangeError(`Invalid lane.nextLeaf for lane ${l}: ${String(lane.nextLeaf)}`);
+    }
+    if (typeof lane.nfCount !== 'bigint' || lane.nfCount < 0n || lane.nfCount > U64_MAX) {
+      throw new RangeError(`Invalid lane.nfCount for lane ${l}: ${String(lane.nfCount)}`);
     }
 
-    // MemoPage (96 notes/page)
-    const memoSeq = lane.nextLeaf / memoSize;
-    const memoPos = lane.nextLeaf % memoSize;
-    if (memoSeq > 0n && memoPos === 0n) {
-      maybePush(l, OPEN_PAGE_KIND_MEMO, memoSeq, 'rollover');
-    } else if (memoPos >= memoThreshold) {
-      maybePush(l, OPEN_PAGE_KIND_MEMO, memoSeq + 1n, 'lookahead');
-    }
+    if (lane.nextLeaf < MAX_LEAVES_PER_LANE) {
+      // SubtreePage (256 leaves/page)
+      const subSeq = lane.nextLeaf / subSize;
+      const subPos = lane.nextLeaf % subSize;
+      if (subSeq > 0n && subPos === 0n) {
+        maybePush(l, OPEN_PAGE_KIND_SUBTREE, subSeq, 'rollover');
+      } else if (subPos >= subThreshold && subSeq + 1n < maxSubPages) {
+        maybePush(l, OPEN_PAGE_KIND_SUBTREE, subSeq + 1n, 'lookahead');
+      }
 
-    // SubtreeRootPage (300 finalized subtree roots/page)
-    const finalizedSubtrees = lane.nextLeaf / subSize;
-    const srSeq = finalizedSubtrees / subrootSize;
-    const srPos = finalizedSubtrees % subrootSize;
-    if (srSeq > 0n && srPos === 0n) {
-      maybePush(l, OPEN_PAGE_KIND_SUBROOT, srSeq, 'rollover');
-    } else if (srPos >= subrootThreshold) {
-      maybePush(l, OPEN_PAGE_KIND_SUBROOT, srSeq + 1n, 'lookahead');
+      // MemoPage (96 notes/page)
+      const memoSeq = lane.nextLeaf / memoSize;
+      const memoPos = lane.nextLeaf % memoSize;
+      if (memoSeq > 0n && memoPos === 0n) {
+        maybePush(l, OPEN_PAGE_KIND_MEMO, memoSeq, 'rollover');
+      } else if (memoPos >= memoThreshold && memoSeq + 1n < maxMemoPages) {
+        maybePush(l, OPEN_PAGE_KIND_MEMO, memoSeq + 1n, 'lookahead');
+      }
+
+      // SubtreeRootPage (300 finalized subtree roots/page)
+      const finalizedSubtrees = lane.nextLeaf / subSize;
+      const srSeq = finalizedSubtrees / subrootSize;
+      const srPos = finalizedSubtrees % subrootSize;
+      if (srSeq > 0n && srPos === 0n) {
+        maybePush(l, OPEN_PAGE_KIND_SUBROOT, srSeq, 'rollover');
+      } else if (srPos >= subrootThreshold && srSeq + 1n < maxSrPages) {
+        maybePush(l, OPEN_PAGE_KIND_SUBROOT, srSeq + 1n, 'lookahead');
+      }
     }
 
     // NullifierPage (600 prefixes/page)
@@ -4193,7 +4458,7 @@ export function planProactiveOpenPages(params: {
     const nfPos = lane.nfCount % nfSize;
     if (nfSeq > 0n && nfPos === 0n) {
       maybePush(l, OPEN_PAGE_KIND_NULLIFIER, nfSeq, 'rollover');
-    } else if (nfPos >= nfThreshold) {
+    } else if (nfPos >= nfThreshold && nfSeq < U64_MAX) {
       maybePush(l, OPEN_PAGE_KIND_NULLIFIER, nfSeq + 1n, 'lookahead');
     }
   }

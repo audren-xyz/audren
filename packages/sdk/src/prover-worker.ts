@@ -245,6 +245,30 @@ if (typeof workerSelf.addEventListener === 'function' && typeof workerSelf.postM
         let raw: Uint8Array;
         let elapsedMs = 0;
         try {
+          if (data.witnessBytes instanceof Uint8Array) {
+            witnessBytes = data.witnessBytes;
+          } else if (data.witnessBytes instanceof ArrayBuffer) {
+            witnessBytes = new Uint8Array(data.witnessBytes);
+          } else {
+            throw new RangeError('witnessBytes must be a Uint8Array or ArrayBuffer');
+          }
+          if (witnessBytes.byteLength !== WITNESS_TOTAL_BYTES) {
+            throw new RangeError(
+              `Expected ${WITNESS_TOTAL_BYTES}-byte witness, got ${witnessBytes.byteLength}`,
+            );
+          }
+          if (data.seed32 === undefined) {
+            seed = globalThis.crypto.getRandomValues(new Uint8Array(32));
+          } else if (data.seed32 instanceof Uint8Array && data.seed32.byteLength === 32) {
+            seed = data.seed32;
+          } else if (data.seed32 instanceof ArrayBuffer && data.seed32.byteLength === 32) {
+            seed = new Uint8Array(data.seed32);
+          } else {
+            throw new RangeError(
+              `seed32 must be a 32-byte Uint8Array or ArrayBuffer, got ${data.seed32 instanceof Uint8Array || data.seed32 instanceof ArrayBuffer ? `${data.seed32.byteLength} bytes` : typeof data.seed32}`,
+            );
+          }
+
           handlePromise = ensureReady(data.wasmUrl, data.pkUrl, data.cacheName);
           handle = await handlePromise;
           if (handle.poisoned) {
@@ -256,22 +280,6 @@ if (typeof workerSelf.addEventListener === 'function' && typeof workerSelf.postM
             }
           }
           exports = handle.exports;
-          witnessBytes =
-            data.witnessBytes instanceof Uint8Array
-              ? data.witnessBytes
-              : new Uint8Array(data.witnessBytes as ArrayBuffer);
-          if (witnessBytes.byteLength !== WITNESS_TOTAL_BYTES) {
-            throw new RangeError(
-              `Expected ${WITNESS_TOTAL_BYTES}-byte witness, got ${witnessBytes.byteLength}`,
-            );
-          }
-          if (data.seed32 instanceof Uint8Array && data.seed32.byteLength === 32) {
-            seed = data.seed32;
-          } else if (data.seed32 instanceof ArrayBuffer && data.seed32.byteLength === 32) {
-            seed = new Uint8Array(data.seed32);
-          } else {
-            seed = globalThis.crypto.getRandomValues(new Uint8Array(32));
-          }
 
           const t0 = globalThis.performance.now();
           wPtr = exports.wasm_alloc(WITNESS_TOTAL_BYTES);

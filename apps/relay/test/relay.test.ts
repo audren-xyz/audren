@@ -1060,6 +1060,8 @@ function createMockGuard(overrides?: Partial<{
   const openPageAcquireCalls: Array<Record<string, unknown>> = []
   const openPageRenewCalls: Array<Record<string, unknown>> = []
   const openPageReleaseCalls: Array<Record<string, unknown>> = []
+  const recordPendingBroadcastCalls: Array<Record<string, unknown>> = []
+  const cancelPendingBroadcastCalls: Array<Record<string, unknown>> = []
   const openPageLocks = new Map<string, { leaseId: string; expiresAt: number }>()
   const stub = {
     async begin(req: Record<string, unknown>) {
@@ -1125,7 +1127,20 @@ function createMockGuard(overrides?: Partial<{
       }
       return { allowed: true }
     },
-    async recordPendingBroadcast(_req: Record<string, unknown>) {},
+    async recordPendingBroadcast(req: Record<string, unknown>) {
+      recordPendingBroadcastCalls.push(req)
+    },
+    async cancelPendingBroadcast(req: Record<string, unknown>) {
+      cancelPendingBroadcastCalls.push(req)
+      await stub.release({
+        reservationId: req.reservationId,
+        lockOwner: req.lockOwner,
+        ipHash: req.ipHash,
+        cluster: req.cluster,
+        nullifiers: req.nullifiers,
+        recordFailure: req.recordFailure,
+      })
+    },
     async releaseOpenPageLock(req: {
       cluster: string
       poolId: number
@@ -1159,6 +1174,8 @@ function createMockGuard(overrides?: Partial<{
     openPageAcquireCalls,
     openPageRenewCalls,
     openPageReleaseCalls,
+    recordPendingBroadcastCalls,
+    cancelPendingBroadcastCalls,
     openPageLocks,
   }
 }
@@ -1192,13 +1209,21 @@ test('RelayGuard DO: strictly in-memory ephemeral daily IP salt (zero SQLite sal
 
   assert.ok(harness.scheduledAlarms.length >= 1, 'UTC midnight alarm must be scheduled on init')
 
-  // 1. Verify `inflight_nullifiers` schema has ZERO `ip_hash` column
+  // 1. Verify `inflight_nullifiers` and `pending_broadcasts` schemas have ZERO `ip_hash` column
   const cols = harness.db
     .prepare('PRAGMA table_info(inflight_nullifiers)')
     .all() as Array<{ name: string }>
   const colNames = cols.map((c) => c.name)
-  assert.deepEqual(colNames, ['nullifier', 'expires_at', 'owner_token'])
+  assert.deepEqual(colNames, ['nullifier', 'expires_at', 'owner_token', 'tx_signature'])
   assert.ok(!colNames.includes('ip_hash'), 'inflight_nullifiers must NEVER contain ip_hash')
+  const pbCols = (
+    harness.db.prepare('PRAGMA table_info(pending_broadcasts)').all() as Array<{ name: string }>
+  ).map((c) => c.name)
+  assert.ok(!pbCols.includes('ip_hash'), 'pending_broadcasts must NEVER contain ip_hash on disk')
+  assert.ok(
+    !pbCols.includes('reservation_id'),
+    'pending_broadcasts must NEVER contain reservation_id on disk',
+  )
 
   // 3. Verify ephemeral in-memory daily salt rotates by UTC day and NEVER equals pubkey-derived hash
   const clientIp = '203.0.113.42'
@@ -1241,7 +1266,7 @@ test('RelayGuard DO: strictly in-memory ephemeral daily IP salt (zero SQLite sal
   assert.equal(nfRows.length, 2)
   for (const row of nfRows) {
     assert.equal('ip_hash' in row, false)
-    assert.deepEqual(Object.keys(row).sort(), ['expires_at', 'nullifier', 'owner_token'])
+    assert.deepEqual(Object.keys(row).sort(), ['expires_at', 'nullifier', 'owner_token', 'tx_signature'])
   }
 
   // Concurrent duplicate nullifier MUST be blocked with 409
@@ -16744,6 +16769,7 @@ test('v1.3.0 Final-R1 #1: proactiveOnlySlotSkew cross-slot concurrent relayer de
     concurrentRelayerDebit: number
     sameSlot?: boolean
     malformedPool?: boolean
+    missingPool?: boolean
     nfSeed: number
   }) {
     clearLiveRentScheduleCache()
@@ -16810,14 +16836,18 @@ test('v1.3.0 Final-R1 #1: proactiveOnlySlotSkew cross-slot concurrent relayer de
     // which then hits `proactiveOnlySlotSkew` when `sameSlot` is false!
     const accMap = new Map<string, { bytes: Uint8Array; lamports: number; owner: string }>([
       [relayerB58, { bytes: new Uint8Array(0), lamports: 500_000_000, owner: SYSTEM_PROGRAM_ID }],
-      [
-        poolPda,
-        {
-          bytes: opts.malformedPool ? new Uint8Array(8).fill(0xde) : poolBytes,
-          lamports: 2_000_000,
-          owner: AUDREN_PROGRAM_ID,
-        },
-      ],
+      ...(opts.missingPool
+        ? []
+        : [
+            [
+              poolPda,
+              {
+                bytes: opts.malformedPool ? new Uint8Array(8).fill(0xde) : poolBytes,
+                lamports: 2_000_000,
+                owner: AUDREN_PROGRAM_ID,
+              },
+            ] as [string, { bytes: Uint8Array; lamports: number; owner: string }],
+          ]),
       [lane0Pda, { bytes: makeLaneStateBytes({ laneId: 0, nextLeaf: 86n, nfCount: 10n }), lamports: 15_000_000, owner: AUDREN_PROGRAM_ID }],
       [lane0RentVault, { bytes: new Uint8Array(16), lamports: 200_000_000, owner: AUDREN_PROGRAM_ID }],
       [lane1Pda, { bytes: makeLaneStateBytes({ laneId: 1, nextLeaf: 10n, nfCount: 10n }), lamports: 15_000_000, owner: AUDREN_PROGRAM_ID }],
@@ -17017,7 +17047,7 @@ test('v1.3.0 Final-R1 #1: proactiveOnlySlotSkew cross-slot concurrent relayer de
   assert.equal(sameSlot60m.status, 400)
   assert.equal(sameSlot60m.body.code, 'COST_CEILING_EXCEEDED')
 
-  // 5. Malformed `PoolState` (`!poolDecodedOk`) under cross-slot MUST still retain `max(rawOutflowLamports, minExpectedCostLamports)` -> 400 COST_CEILING_EXCEEDED!
+  // 5. Malformed `PoolState` bytes owned by Audren MUST fail closed pre-flight with 503 RPC_UNAVAILABLE!
   const malformedPool60m = await runCrossSlotCase({
     rpcUrl: 'https://mock-rpc.local/final-r1-f1-badpool-60m',
     mode: 'single',
@@ -17025,8 +17055,19 @@ test('v1.3.0 Final-R1 #1: proactiveOnlySlotSkew cross-slot concurrent relayer de
     malformedPool: true,
     nfSeed: 0x41,
   })
-  assert.equal(malformedPool60m.status, 400)
-  assert.equal(malformedPool60m.body.code, 'COST_CEILING_EXCEEDED')
+  assert.equal(malformedPool60m.status, 503)
+  assert.equal(malformedPool60m.body.code, 'RPC_UNAVAILABLE')
+
+  // 6. Missing `PoolState` (`!poolDecodedOk`) under cross-slot MUST still retain `max(rawOutflowLamports, minExpectedCostLamports)` -> 400 COST_CEILING_EXCEEDED!
+  const missingPool60m = await runCrossSlotCase({
+    rpcUrl: 'https://mock-rpc.local/final-r1-f1-missingpool-60m',
+    mode: 'single',
+    concurrentRelayerDebit: 60_000_000,
+    missingPool: true,
+    nfSeed: 0x43,
+  })
+  assert.equal(missingPool60m.status, 400)
+  assert.equal(missingPool60m.body.code, 'COST_CEILING_EXCEEDED')
 })
 
 test('v1.3.0 Final-R1 #2: RelayGuard authorizeSpend sponsored branch counts in-flight self_paying=1 burn-risk reservations while excluding honest audited self_paying (sponsored_lamports=0)', async () => {
@@ -21314,3 +21355,985 @@ test('Pass-3B audit regressions: redirect:manual scan, /v1/info screeningEnabled
   assert.equal(swapDefinitive.sendCalls, 1)
   assert.equal(swapDefinitive.report.hadUnconfirmedBroadcast, undefined, 'Definitive -32602 refill swap preflight rejection must NOT set hadUnconfirmedBroadcast')
 })
+
+test('Gateway parity hardening: full preForbiddenProtocolPdas denylist & VaultGuard recipient/feeRecipient aliasing rejection', async () => {
+  const { ELGAMAL_REGISTRY_ID_STR } = await import('../src/solana/audren')
+  const { deriveUnwrapPdaSync } = await import('@audren-xyz/sdk')
+  const klendProg = DEFAULT_ALLOWED_PRE_IX_PROGRAMS[0]!
+
+  // 1. ExecViaEscrow with rollover pages + nativeSolIn (audren_unwrap) + feeRecipient
+  const vaultAuth = deriveVaultAuthPdaSync(0).address
+  const escrow = deriveEscrowPdaSync(0, 1).address
+  const vaultInAta = deriveAssociatedTokenAddressSync(vaultAuth, WSOL_MINT, CLASSIC_TOKEN_PROGRAM_ID).address
+  const vaultOutAta = deriveAssociatedTokenAddressSync(vaultAuth, USDC_MINT, CLASSIC_TOKEN_PROGRAM_ID).address
+  const escrowOutAta = deriveAssociatedTokenAddressSync(escrow, USDC_MINT, CLASSIC_TOKEN_PROGRAM_ID).address
+  const relayerUsdcAta = deriveAssociatedTokenAddressSync(relayerB58, USDC_MINT, CLASSIC_TOKEN_PROGRAM_ID).address
+  const testNf0 = new Uint8Array(32).fill(0x81)
+  const testNf1 = new Uint8Array(32).fill(0x82)
+  const unwrapPda = deriveUnwrapPdaSync(0, testNf0).address
+  const nextSubPda = deriveSubtreePdaSync(0, 0, 1n).address
+  const nextMemoPda = deriveMemoPdaSync(0, 0, 1n).address
+  const nextNfPda = deriveNfPagePdaSync(0, 0, 1n).address
+
+  const execWithNativeInAndRollover = buildExecViaEscrowInstruction({
+    payer: relayerB58,
+    poolId: 0,
+    rootRingKind: ROOT_RING_EPOCH,
+    rootRingIdx: 0,
+    outLaneId: 0,
+    outSubSeq: 0n,
+    outRootSeq: 0n,
+    outMemoSeq: 0n,
+    outNfSeq: 0n,
+    rollover: { nextSubSeq: 1n, nextMemoSeq: 1n, nextNfSeq: 1n },
+    escrowShard: 1,
+    changeMask: 0,
+    feeOnOutput: true,
+    nativeSolIn: true,
+    inLeg: {
+      mint: WSOL_MINT,
+      vaultAta: vaultInAta,
+      escrowAta: unwrapPda,
+      tokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
+    },
+    outLeg: {
+      mint: USDC_MINT,
+      vaultAta: vaultOutAta,
+      escrowAta: escrowOutAta,
+      tokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
+    },
+    relayerFeeAmount: 1_000_000n,
+    relayerFeeRecipient: relayerUsdcAta,
+    proof192: dummyProof,
+    nf0: testNf0,
+    nf1: testNf1,
+    cm0: new Uint8Array(32),
+    cm1: new Uint8Array(32),
+    cm2: new Uint8Array(32),
+    amountIn: 500_000_000n,
+    minAmountOut: 10_000_000n,
+    outStealthOwner: new Uint8Array(32).fill(0x02),
+    outBlinding: new Uint8Array(32).fill(0x03),
+    dynMemoHead: new Uint8Array(34).fill(0x04),
+    dynMemoMask: new Uint8Array(72).fill(0x05),
+    routerProg: JUPITER_V6_ROUTER,
+    routerIxData: new Uint8Array([1, 2, 3]),
+    routerAccounts: [
+      { pubkey: base58Encode(new Uint8Array(32).fill(0x9b)), isSigner: false, isWritable: true },
+    ],
+    changeMemos: new Uint8Array(0),
+  })
+
+  // Sanity check: clean preInstruction passes
+  const cleanAccount = base58Encode(new Uint8Array(32).fill(0x4c))
+  const okVerdict = validateRelaySubmission(
+    {
+      instructionDataB64: toBase64(execWithNativeInAndRollover.data),
+      accounts: execWithNativeInAndRollover.accounts,
+      preInstructions: [
+        {
+          programId: klendProg,
+          accounts: [{ pubkey: cleanAccount, isSigner: false, isWritable: true }],
+          data: toBase64(new Uint8Array([1, 2, 3, 4])),
+        },
+      ],
+    },
+    relayerPubkey,
+    allowedPre,
+  )
+  assert.equal(okVerdict.preInstructions.length, 1)
+  assert.equal(okVerdict.execMeta?.nextSub, nextSubPda)
+  assert.equal(okVerdict.execMeta?.nextMemo, nextMemoPda)
+  assert.equal(okVerdict.execMeta?.nextNf, nextNfPda)
+
+  // Every forbidden protocol PDA / account MUST be rejected inside preInstructions[0].accounts
+  const forbiddenPreTargets: Array<[string, string]> = [
+    ['AUDREN_PROGRAM_ID', AUDREN_PROGRAM_ID],
+    ['ELGAMAL_REGISTRY_ID', ELGAMAL_REGISTRY_ID_STR],
+    ['nf0 PDA (accounts[3])', execWithNativeInAndRollover.accounts[3]!.pubkey],
+    ['nf1 PDA (accounts[4])', execWithNativeInAndRollover.accounts[4]!.pubkey],
+    ['LaneTreeState (accounts[5])', execWithNativeInAndRollover.accounts[5]!.pubkey],
+    ['LaneRentVault (accounts[6])', execWithNativeInAndRollover.accounts[6]!.pubkey],
+    ['outSub (accounts[7])', execWithNativeInAndRollover.accounts[7]!.pubkey],
+    ['outRoot (accounts[8])', execWithNativeInAndRollover.accounts[8]!.pubkey],
+    ['outMemo (accounts[9])', execWithNativeInAndRollover.accounts[9]!.pubkey],
+    ['nfPage (accounts[10])', execWithNativeInAndRollover.accounts[10]!.pubkey],
+    ['nextSub rollover PDA', nextSubPda],
+    ['nextMemo rollover PDA', nextMemoPda],
+    ['nextNf rollover PDA', nextNfPda],
+    ['audren_unwrap (execMeta.escrowIn)', unwrapPda],
+    ['execMeta.feeRecipient', relayerUsdcAta],
+  ]
+  for (const [label, forbiddenPk] of forbiddenPreTargets) {
+    assert.throws(
+      () =>
+        validateRelaySubmission(
+          {
+            instructionDataB64: toBase64(execWithNativeInAndRollover.data),
+            accounts: execWithNativeInAndRollover.accounts,
+            preInstructions: [
+              {
+                programId: klendProg,
+                accounts: [{ pubkey: forbiddenPk, isSigner: false, isWritable: true }],
+                data: toBase64(new Uint8Array([1, 2, 3, 4])),
+              },
+            ],
+          },
+          relayerPubkey,
+          allowedPre,
+        ),
+      /preInstructions\[\d+\] cannot reference/,
+      `Expected preInstructions to reject ${label}`,
+    )
+  }
+
+  // 2. parseTransactMeta MUST reject recipientAccount === vaultGuard and (relayerFee > 0n && feeRecipient === vaultGuard)
+  const wsolVgB58 = deriveVaultGuardPdaSync(0, WSOL_MINT).address
+  const recipWsol = deriveAssociatedTokenAddressSync(
+    base58Encode(new Uint8Array(32).fill(0x58)),
+    WSOL_MINT,
+    CLASSIC_TOKEN_PROGRAM_ID,
+  ).address
+  const relayerWsol = deriveAssociatedTokenAddressSync(relayerB58, WSOL_MINT, CLASSIC_TOKEN_PROGRAM_ID).address
+  const validWithdrawIx = buildTransactInstruction({
+    payer: relayerB58,
+    poolId: 0,
+    rootRingKind: ROOT_RING_EPOCH,
+    rootRingIdx: 0,
+    outLaneId: 0,
+    outSubSeq: 0n,
+    outRootSeq: 0n,
+    outMemoSeq: 0n,
+    outNfSeq: 0n,
+    outputMask: 0,
+    assetMode: ASSET_MODE_PUBLIC,
+    unwrapWsol: false,
+    publicOutflow: { mint: WSOL_MINT, vaultAta: vaultInAta, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID },
+    recipient: recipWsol,
+    relayerFeeRecipient: relayerWsol,
+    proof192: dummyProof,
+    nf0: new Uint8Array(32).fill(0x83),
+    nf1: new Uint8Array(32),
+    cm0: new Uint8Array(32),
+    cm1: new Uint8Array(32),
+    cm2: new Uint8Array(32),
+    publicAmountOut: 100_000_000n,
+    relayerFeeAmount: 5_000_000n,
+    memosBytes: new Uint8Array(0),
+  })
+  const toMetaAccounts = (accs: typeof validWithdrawIx.accounts) =>
+    accs.map((a) => ({
+      pubkey: base58Decode(a.pubkey),
+      isSigner: a.isSigner,
+      isWritable: a.isWritable,
+    }))
+  assert.ok(parseTransactMeta(validWithdrawIx.data, toMetaAccounts(validWithdrawIx.accounts)))
+
+  // accounts[16] = recipientAccount === vaultGuard -> MUST return null
+  const recipIsVg = validWithdrawIx.accounts.map((a, idx) =>
+    idx === 16 ? { ...a, pubkey: wsolVgB58 } : a,
+  )
+  assert.equal(
+    parseTransactMeta(validWithdrawIx.data, toMetaAccounts(recipIsVg)),
+    null,
+    'parseTransactMeta MUST reject recipientAccount === vaultGuard',
+  )
+
+  // accounts[17] = feeRecipient === vaultGuard when relayerFee > 0n -> MUST return null
+  const feeRecipIsVg = validWithdrawIx.accounts.map((a, idx) =>
+    idx === 17 ? { ...a, pubkey: wsolVgB58 } : a,
+  )
+  assert.equal(
+    parseTransactMeta(validWithdrawIx.data, toMetaAccounts(feeRecipIsVg)),
+    null,
+    'parseTransactMeta MUST reject feeRecipient === vaultGuard when relayerFee > 0',
+  )
+
+  // parseExecEscrowMeta MUST also reject input-leg feeRecipient === vaultGuardIn
+  const execWithInputFee = buildTestExecSwapIx({
+    payerB58: relayerB58,
+    routerProg: JUPITER_V6_ROUTER,
+    feeAta: base58Encode(new Uint8Array(32).fill(0x9d)),
+    feeAtaWritable: false,
+    relayerFeeAmount: 1_000_000n,
+    feeOnOutput: false,
+    feeRecipient: relayerWsol,
+  })
+  const feeIdx = execWithInputFee.accounts.findIndex((a) => a.pubkey === relayerWsol)
+  assert.ok(feeIdx >= 0)
+  const execFeeIsVg = execWithInputFee.accounts.map((a, idx) =>
+    idx === feeIdx ? { ...a, pubkey: wsolVgB58 } : a,
+  )
+  assert.equal(
+    parseExecEscrowMeta(execWithInputFee.data, toMetaAccounts(execFeeIsVg)),
+    null,
+    'parseExecEscrowMeta MUST reject feeRecipient === vaultGuardIn',
+  )
+})
+
+test('Gateway parity hardening: CORS omits access-control-allow-origin on disallowed/missing origin', async () => {
+  const worker = await getWorker()
+  const guard = createMockGuard()
+  const env = {
+    RELAY_GUARD: guard.namespace,
+    CORS_ORIGINS: 'https://audren.xyz,https://app.audren.xyz/',
+    MAINNET_RPC_URL: 'https://mock-rpc.local/cors-parity',
+    MAINNET_RELAYER_SECRET_B64: toBase64(relayerSecret),
+  } as Env
+
+  // 1. Disallowed origin on GET /health MUST OMIT access-control-allow-origin (never fall back to allowedOrigins[0])
+  const disallowedGet = await worker.fetch(
+    new Request('https://gateway.audren.xyz/health', {
+      method: 'GET',
+      headers: { origin: 'https://evil.example' },
+    }),
+    env,
+  )
+  assert.equal(disallowedGet.status, 200)
+  assert.equal(
+    disallowedGet.headers.get('access-control-allow-origin'),
+    null,
+    'Disallowed origin MUST omit access-control-allow-origin',
+  )
+
+  // 2. Disallowed origin on OPTIONS preflight MUST OMIT access-control-allow-origin
+  const disallowedOpt = await worker.fetch(
+    new Request('https://gateway.audren.xyz/v1/relay/submit', {
+      method: 'OPTIONS',
+      headers: { origin: 'https://evil.example' },
+    }),
+    env,
+  )
+  assert.equal(disallowedOpt.status, 204)
+  assert.equal(
+    disallowedOpt.headers.get('access-control-allow-origin'),
+    null,
+    'Disallowed preflight origin MUST omit access-control-allow-origin',
+  )
+
+  // 3. Missing origin header with non-wildcard allowlist MUST OMIT access-control-allow-origin
+  const missingOriginGet = await worker.fetch(
+    new Request('https://gateway.audren.xyz/health', { method: 'GET' }),
+    env,
+  )
+  assert.equal(missingOriginGet.headers.get('access-control-allow-origin'), null)
+
+  // 4. Allowed origin (with trailing-slash normalization) echoes exact origin + Vary: Origin
+  const allowedGet = await worker.fetch(
+    new Request('https://gateway.audren.xyz/health', {
+      method: 'GET',
+      headers: { origin: 'https://app.audren.xyz' },
+    }),
+    env,
+  )
+  assert.equal(allowedGet.status, 200)
+  assert.equal(allowedGet.headers.get('access-control-allow-origin'), 'https://app.audren.xyz')
+  assert.equal(allowedGet.headers.get('vary'), 'Origin')
+})
+
+test('Gateway parity hardening: PoolState/VaultGuard pre-flight fail-closed 503, u64 overflow 400, static VaultGuard 429 without Retry-After even when slot=null', async () => {
+  const worker = await getWorker()
+  const submitSecret = new Uint8Array(32).fill(0xa3)
+  const submitRelayerB58 = base58Encode(ed25519.getPublicKey(submitSecret))
+  const poolPda = derivePoolPdaSync(0).address
+  const lane0Pda = deriveLanePdaSync(0, 0).address
+  const lane0RentPda = deriveLaneRentVaultPdaSync(0, 0).address
+  const sub0 = deriveSubtreePdaSync(0, 0, 0n).address
+  const sr0 = deriveSubrootPdaSync(0, 0, 0n).address
+  const memo0 = deriveMemoPdaSync(0, 0, 0n).address
+  const nfPage0 = deriveNfPagePdaSync(0, 0, 0n).address
+  const vaultAuth = deriveVaultAuthPdaSync(0).address
+  const vaultWsol = deriveAssociatedTokenAddressSync(vaultAuth, WSOL_MINT, CLASSIC_TOKEN_PROGRAM_ID).address
+  const recipWsol = deriveAssociatedTokenAddressSync(
+    base58Encode(new Uint8Array(32).fill(0x59)),
+    WSOL_MINT,
+    CLASSIC_TOKEN_PROGRAM_ID,
+  ).address
+  const relayerWsol = deriveAssociatedTokenAddressSync(submitRelayerB58, WSOL_MINT, CLASSIC_TOKEN_PROGRAM_ID).address
+  const wsolVg = deriveVaultGuardPdaSync(0, WSOL_MINT)
+
+  const makeVgBytes = (opts: {
+    enabled?: number
+    poolId?: number
+    mint?: string
+    maxOutflow: bigint
+    windowSlots: bigint
+    usedOutflow: bigint
+    lastSlot: bigint
+    maxSingleTx: bigint
+  }) => {
+    const buf = new Uint8Array(96)
+    buf.set(utf8('AUD1VG01'), 0)
+    buf[8] = PROTOCOL_VERSION
+    buf[9] = wsolVg.bump
+    buf[10] = opts.enabled ?? 1
+    const dv = new DataView(buf.buffer)
+    dv.setUint32(12, opts.poolId ?? 0, true)
+    buf.set(base58Decode(opts.mint ?? WSOL_MINT), 16)
+    dv.setBigUint64(48, opts.maxOutflow, true)
+    dv.setBigUint64(56, opts.windowSlots, true)
+    dv.setBigUint64(64, opts.usedOutflow, true)
+    dv.setBigUint64(72, opts.lastSlot, true)
+    dv.setBigUint64(80, opts.maxSingleTx, true)
+    return buf
+  }
+
+  const runPreFlightCase = async (opts: {
+    rpcTag: string
+    nfFill: number
+    publicAmountOut: bigint
+    relayerFeeAmount: bigint
+    poolBytes?: Uint8Array
+    vgBytes?: Uint8Array
+    slot?: number | null
+  }) => {
+    const ix = buildTransactInstruction({
+      payer: submitRelayerB58,
+      poolId: 0,
+      rootRingKind: ROOT_RING_EPOCH,
+      rootRingIdx: 0,
+      outLaneId: 0,
+      outSubSeq: 0n,
+      outRootSeq: 0n,
+      outMemoSeq: 0n,
+      outNfSeq: 0n,
+      outputMask: 0,
+      assetMode: ASSET_MODE_PUBLIC,
+      unwrapWsol: false,
+      publicOutflow: { mint: WSOL_MINT, vaultAta: vaultWsol, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID },
+      recipient: recipWsol,
+      relayerFeeRecipient: relayerWsol,
+      proof192: dummyProof,
+      nf0: new Uint8Array(32).fill(opts.nfFill),
+      nf1: new Uint8Array(32),
+      cm0: new Uint8Array(32),
+      cm1: new Uint8Array(32),
+      cm2: new Uint8Array(32),
+      publicAmountOut: opts.publicAmountOut,
+      relayerFeeAmount: opts.relayerFeeAmount,
+      memosBytes: new Uint8Array(0),
+    })
+    const guard = createMockGuard()
+    let simCalled = false
+    const res = await withMockFetch(
+      async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { method: string; params: unknown[] }
+        if (body.method === 'getLatestBlockhash') {
+          return Response.json({
+            jsonrpc: '2.0',
+            id: 1,
+            result: { value: { blockhash: base58Encode(new Uint8Array(32).fill(0x55)), lastValidBlockHeight: 1000 } },
+          })
+        }
+        if (body.method === 'getMinimumBalanceForRentExemption') {
+          return Response.json({ jsonrpc: '2.0', id: 1, result: 2_039_280 })
+        }
+        if (body.method === 'getAccountInfo') {
+          return Response.json({
+            jsonrpc: '2.0',
+            id: 1,
+            result: {
+              value: {
+                data: [toBase64(makePoolStateBytes({ paused: 0 })), 'base64'],
+                lamports: 2_000_000,
+                owner: AUDREN_PROGRAM_ID,
+              },
+            },
+          })
+        }
+        if (body.method === 'getMultipleAccounts') {
+          const addrs = body.params[0] as string[]
+          const dummyPage = new Uint8Array(64).fill(0x5a)
+          const accMap = new Map<string, { bytes: Uint8Array; lamports: number; owner: string }>([
+            [submitRelayerB58, { bytes: new Uint8Array(0), lamports: 500_000_000, owner: SYSTEM_PROGRAM_ID }],
+            [poolPda, { bytes: opts.poolBytes ?? makePoolStateBytes({ paused: 0 }), lamports: 2_000_000, owner: AUDREN_PROGRAM_ID }],
+            ...(opts.vgBytes
+              ? [[wsolVg.address, { bytes: opts.vgBytes, lamports: 2_000_000, owner: AUDREN_PROGRAM_ID }] as [string, { bytes: Uint8Array; lamports: number; owner: string }]]
+              : []),
+            [lane0Pda, { bytes: makeLaneStateBytes({ laneId: 0, nextLeaf: 1n, nfCount: 1n }), lamports: 15_000_000, owner: AUDREN_PROGRAM_ID }],
+            [lane0RentPda, { bytes: new Uint8Array(16), lamports: 300_000_000, owner: AUDREN_PROGRAM_ID }],
+            [sub0, { bytes: dummyPage, lamports: 58_340_000, owner: AUDREN_PROGRAM_ID }],
+            [sr0, { bytes: dummyPage, lamports: 68_140_000, owner: AUDREN_PROGRAM_ID }],
+            [memo0, { bytes: dummyPage, lamports: 72_149_760, owner: AUDREN_PROGRAM_ID }],
+            [nfPage0, { bytes: dummyPage, lamports: 68_140_000, owner: AUDREN_PROGRAM_ID }],
+          ])
+          return Response.json({
+            jsonrpc: '2.0',
+            id: 1,
+            result: {
+              ...(opts.slot === null ? {} : { context: { slot: opts.slot ?? 10_000 } }),
+              value: addrs.map((a) => {
+                const hit = accMap.get(a)
+                return hit ? { data: [toBase64(hit.bytes), 'base64'], lamports: hit.lamports, owner: hit.owner } : null
+              }),
+            },
+          })
+        }
+        if (body.method === 'simulateTransaction') {
+          simCalled = true
+          return Response.json({
+            jsonrpc: '2.0',
+            id: 1,
+            result: { context: { slot: 10_000 }, value: { err: null, logs: [], unitsConsumed: 100_000, accounts: [] } },
+          })
+        }
+        throw new Error(`Unexpected RPC in pre-flight parity test: ${body.method}`)
+      },
+      () =>
+        worker.fetch(
+          new Request('https://gateway.audren.xyz/v1/relay/submit', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              cluster: 'mainnet',
+              instructionDataB64: toBase64(ix.data),
+              accounts: ix.accounts,
+            }),
+          }),
+          {
+            RELAY_GUARD: guard.namespace,
+            MAINNET_RPC_URL: `https://mock-rpc.local/vg-preflight-${opts.rpcTag}`,
+            MAINNET_RELAYER_SECRET_B64: toBase64(submitSecret),
+          } as Env,
+        ),
+    )
+    const body = (await res.json()) as { code?: string; retryAfterSec?: number; error?: string }
+    return { res, body, simCalled }
+  }
+
+  // 1. Malformed PoolState bytes -> 503 RPC_UNAVAILABLE before simulation
+  const badPool = await runPreFlightCase({
+    rpcTag: 'bad-pool',
+    nfFill: 0xb1,
+    publicAmountOut: 100_000_000n,
+    relayerFeeAmount: 5_000_000n,
+    poolBytes: new Uint8Array(12).fill(0xfe),
+  })
+  assert.equal(badPool.res.status, 503)
+  assert.equal(badPool.body.code, 'RPC_UNAVAILABLE')
+  assert.equal(badPool.simCalled, false)
+
+  // 2. Malformed VaultGuard bytes -> 503 RPC_UNAVAILABLE before simulation
+  const badVg = await runPreFlightCase({
+    rpcTag: 'bad-vg',
+    nfFill: 0xb2,
+    publicAmountOut: 100_000_000n,
+    relayerFeeAmount: 5_000_000n,
+    vgBytes: new Uint8Array(12).fill(0xee),
+  })
+  assert.equal(badVg.res.status, 503)
+  assert.equal(badVg.body.code, 'RPC_UNAVAILABLE')
+  assert.equal(badVg.simCalled, false)
+
+  // 3. requestedOutflow > U64_MAX -> 400 INVALID_REQUEST before simulation
+  const u64Overflow = await runPreFlightCase({
+    rpcTag: 'u64-overflow',
+    nfFill: 0xb3,
+    publicAmountOut: 0xffff_ffff_ffff_ffffn,
+    relayerFeeAmount: 1n,
+  })
+  assert.equal(u64Overflow.res.status, 400)
+  assert.equal(u64Overflow.body.code, 'INVALID_REQUEST')
+  assert.equal(u64Overflow.simCalled, false)
+
+  // 4. Static maxSingleTx violation evaluated even when preCtx.slot === null WITHOUT Retry-After
+  const staticSingle = await runPreFlightCase({
+    rpcTag: 'static-single',
+    nfFill: 0xb4,
+    publicAmountOut: 200_000_000n,
+    relayerFeeAmount: 5_000_000n,
+    slot: null,
+    vgBytes: makeVgBytes({
+      maxOutflow: 1_000_000_000n,
+      windowSlots: 216_000n,
+      usedOutflow: 0n,
+      lastSlot: 10_000n,
+      maxSingleTx: 100_000_000n,
+    }),
+  })
+  assert.equal(staticSingle.res.status, 429)
+  assert.equal(staticSingle.body.code, 'OUTFLOW_CAP_EXCEEDED')
+  assert.equal(staticSingle.res.headers.get('retry-after'), null, 'Static maxSingleTx violation MUST NOT emit Retry-After')
+  assert.equal(staticSingle.body.retryAfterSec, undefined, 'Static maxSingleTx violation MUST NOT emit retryAfterSec')
+  assert.equal(staticSingle.simCalled, false)
+
+  // 5. Static maxOutflow violation evaluated even when preCtx.slot === null WITHOUT Retry-After
+  const staticMaxOutflow = await runPreFlightCase({
+    rpcTag: 'static-maxout',
+    nfFill: 0xb5,
+    publicAmountOut: 600_000_000n,
+    relayerFeeAmount: 5_000_000n,
+    slot: null,
+    vgBytes: makeVgBytes({
+      maxOutflow: 500_000_000n,
+      windowSlots: 216_000n,
+      usedOutflow: 0n,
+      lastSlot: 10_000n,
+      maxSingleTx: 0n,
+    }),
+  })
+  assert.equal(staticMaxOutflow.res.status, 429)
+  assert.equal(staticMaxOutflow.body.code, 'OUTFLOW_CAP_EXCEEDED')
+  assert.equal(staticMaxOutflow.res.headers.get('retry-after'), null)
+  assert.equal(staticMaxOutflow.body.retryAfterSec, undefined)
+  assert.equal(staticMaxOutflow.simCalled, false)
+
+  // 6. Static invalid windowSlots (0n and > 3_024_000n) evaluated even when preCtx.slot === null WITHOUT Retry-After
+  for (const [tag, badWin, fill] of [
+    ['win-zero', 0n, 0xb6],
+    ['win-over-max', 3_024_001n, 0xb7],
+  ] as const) {
+    const staticWin = await runPreFlightCase({
+      rpcTag: tag,
+      nfFill: fill,
+      publicAmountOut: 10_000_000n,
+      relayerFeeAmount: 5_000_000n,
+      slot: null,
+      vgBytes: makeVgBytes({
+        maxOutflow: 500_000_000_000n,
+        windowSlots: badWin,
+        usedOutflow: 0n,
+        lastSlot: 10_000n,
+        maxSingleTx: 0n,
+      }),
+    })
+    assert.equal(staticWin.res.status, 429, `${tag} must return 429`)
+    assert.equal(staticWin.body.code, 'OUTFLOW_CAP_EXCEEDED')
+    assert.equal(staticWin.res.headers.get('retry-after'), null, `${tag} MUST NOT emit Retry-After`)
+    assert.equal(staticWin.body.retryAfterSec, undefined, `${tag} MUST NOT emit retryAfterSec`)
+    assert.equal(staticWin.simCalled, false)
+  }
+})
+
+test('Gateway parity hardening: zero-IP pending_broadcasts schema migration, tx_signature nullifier cleanup, idempotent WAL settlement, and pre-broadcast WAL ordering', async () => {
+  const RelayGuard = await getRelayGuardClass()
+  const worker = await getWorker()
+
+  // 1. Legacy SQLite migration strips `ip_hash` and `reservation_id` from `pending_broadcasts` while preserving rows
+  const legacySql = `
+    CREATE TABLE pending_broadcasts (
+      signature TEXT PRIMARY KEY,
+      cluster TEXT NOT NULL,
+      payer_pubkey TEXT NOT NULL,
+      ip_hash TEXT NOT NULL,
+      op_kind TEXT NOT NULL,
+      self_paying INTEGER NOT NULL,
+      sponsored_lamports INTEGER NOT NULL,
+      burned_fee_lamports INTEGER NOT NULL,
+      last_valid_block_height INTEGER NOT NULL,
+      reservation_id TEXT,
+      created_at INTEGER NOT NULL
+    );
+    INSERT INTO pending_broadcasts
+      (signature, cluster, payer_pubkey, ip_hash, op_kind, self_paying, sponsored_lamports, burned_fee_lamports, last_valid_block_height, reservation_id, created_at)
+    VALUES
+      ('sigLegacyMigrated111111111111111111111111111', 'mainnet', 'PayerLegacy111', 'leaked-ip-hash', 'transfer', 0, 1500000, 10000, 500, 'res-legacy-1', ${Date.now()});
+    CREATE TABLE inflight_nullifiers (
+      nullifier TEXT PRIMARY KEY,
+      expires_at INTEGER NOT NULL,
+      owner_token TEXT NOT NULL DEFAULT ''
+    );
+  `
+  const migHarness = createSqliteDoHarness(legacySql)
+  const migGuard = new RelayGuard(migHarness.ctx, {} as Env)
+  await migHarness.ready()
+
+  const migPbCols = (
+    migHarness.db.prepare('PRAGMA table_info(pending_broadcasts)').all() as Array<{ name: string }>
+  ).map((c) => c.name)
+  assert.ok(!migPbCols.includes('ip_hash'), 'Migrated pending_broadcasts MUST strip ip_hash column')
+  assert.ok(!migPbCols.includes('reservation_id'), 'Migrated pending_broadcasts MUST strip reservation_id column')
+  const migNfCols = (
+    migHarness.db.prepare('PRAGMA table_info(inflight_nullifiers)').all() as Array<{ name: string }>
+  ).map((c) => c.name)
+  assert.ok(migNfCols.includes('tx_signature'), 'Migrated inflight_nullifiers MUST add tx_signature column')
+
+  const preserved = await migGuard.listPendingBroadcasts('mainnet')
+  assert.equal(preserved.length, 1)
+  assert.equal(preserved[0]!.signature, 'sigLegacyMigrated111111111111111111111111111')
+  assert.equal('ipHash' in preserved[0]!, false)
+  assert.equal('reservationId' in preserved[0]!, false)
+
+  // 2. Zero-IP on disk + tx_signature cleanup on settlePendingBroadcast('expired' | 'failed')
+  const harness = createSqliteDoHarness()
+  const guard = new RelayGuard(harness.ctx, {} as Env)
+  await harness.ready()
+  const limits = {
+    maxDailySponsoredLamports: 100_000_000,
+    ipMaxSponsoredPerHour: 20,
+    ipMaxSponsoredPerDay: 50,
+    ipCooldownSec: 0,
+    selfPayPerIpPer10m: 60,
+  }
+
+  // 2a. Expired settlement deletes inflight_nullifiers immediately by tx_signature
+  const nfExp = 'c1'.repeat(32)
+  const bExp = await guard.begin({ clientIp: '198.51.100.201', cluster: 'mainnet', nullifiers: [nfExp] })
+  assert.equal(bExp.allowed, true)
+  const aExp = await guard.authorizeSpend({
+    ipHash: bExp.ipHash!,
+    cluster: 'mainnet',
+    opKind: 'transfer',
+    nullifiers: [nfExp],
+    lockOwner: bExp.lockOwner,
+    sponsoredLamports: 1_500_000,
+    selfPaying: false,
+    limits,
+  })
+  assert.equal(aExp.allowed, true)
+  await guard.recordPendingBroadcast({
+    signature: 'sig-wal-expired-1',
+    cluster: 'mainnet',
+    payerPubkey: relayerB58,
+    ipHash: bExp.ipHash!,
+    reservationId: aExp.reservationId,
+    opKind: 'transfer',
+    selfPaying: false,
+    sponsoredLamports: 1_500_000,
+    burnedFeeLamports: 10_000,
+    lastValidBlockHeight: 100,
+    nullifiers: [nfExp],
+    lockOwner: bExp.lockOwner,
+  })
+  const rawDiskRow = harness.db
+    .prepare('SELECT * FROM pending_broadcasts WHERE signature = ?')
+    .get('sig-wal-expired-1') as Record<string, unknown>
+  assert.equal('ip_hash' in rawDiskRow, false, 'pending_broadcasts row on disk MUST have zero ip_hash')
+  assert.equal('reservation_id' in rawDiskRow, false, 'pending_broadcasts row on disk MUST have zero reservation_id')
+  const nfTracked = harness.db
+    .prepare('SELECT tx_signature FROM inflight_nullifiers WHERE nullifier = ?')
+    .get(nfExp) as { tx_signature: string }
+  assert.equal(nfTracked.tx_signature, 'sig-wal-expired-1')
+
+  assert.equal(await guard.settlePendingBroadcast({ signature: 'sig-wal-expired-1', outcome: 'expired' }), true)
+  assert.equal(
+    harness.db.prepare('SELECT nullifier FROM inflight_nullifiers WHERE nullifier = ?').all(nfExp).length,
+    0,
+    'settlePendingBroadcast(expired) MUST immediately delete inflight_nullifiers by tx_signature',
+  )
+  assert.equal(
+    harness.db.prepare('SELECT id FROM pending_reservations WHERE id = ?').all(aExp.reservationId!).length,
+    0,
+    'settlePendingBroadcast(expired) MUST clear ephemeral reservationId',
+  )
+
+  // 2b. Idempotent settlement Race 1: cron settles FIRST (confirmed), then inline commit fires SECOND -> ZERO double-count!
+  const nfRace1 = 'c2'.repeat(32)
+  const bR1 = await guard.begin({ clientIp: '198.51.100.202', cluster: 'mainnet', nullifiers: [nfRace1] })
+  const aR1 = await guard.authorizeSpend({
+    ipHash: bR1.ipHash!,
+    cluster: 'mainnet',
+    opKind: 'transfer',
+    nullifiers: [nfRace1],
+    lockOwner: bR1.lockOwner,
+    sponsoredLamports: 2_000_000,
+    selfPaying: false,
+    limits,
+  })
+  await guard.recordPendingBroadcast({
+    signature: 'sig-wal-race-cron-first',
+    cluster: 'mainnet',
+    payerPubkey: relayerB58,
+    ipHash: bR1.ipHash!,
+    reservationId: aR1.reservationId,
+    opKind: 'transfer',
+    selfPaying: false,
+    sponsoredLamports: 2_000_000,
+    burnedFeeLamports: 10_000,
+    lastValidBlockHeight: 200,
+    nullifiers: [nfRace1],
+    lockOwner: bR1.lockOwner,
+  })
+  assert.equal(await guard.settlePendingBroadcast({ signature: 'sig-wal-race-cron-first', outcome: 'confirmed' }), true)
+  // Now inline waitForConfirmation completes and calls commit() with the same WAL signature -> MUST be a no-op!
+  await guard.commit({
+    reservationId: aR1.reservationId,
+    lockOwner: bR1.lockOwner,
+    ipHash: bR1.ipHash!,
+    cluster: 'mainnet',
+    opKind: 'transfer',
+    nullifiers: [nfRace1],
+    signature: 'sig-wal-race-cron-first',
+    sponsoredLamports: 2_000_000,
+    selfPaying: false,
+  })
+  const bAfterR1 = harness.db
+    .prepare('SELECT sponsored_lamports, sponsored_txs, total_txs FROM daily_budgets WHERE cluster = ?')
+    .get('mainnet') as { sponsored_lamports: number; sponsored_txs: number; total_txs: number }
+  assert.equal(bAfterR1.sponsored_lamports, 2_000_000, 'Cron-first + inline commit MUST NOT double-count sponsored_lamports')
+  assert.equal(bAfterR1.sponsored_txs, 1, 'Cron-first + inline commit MUST NOT double-count sponsored_txs')
+  assert.equal(bAfterR1.total_txs, 1)
+  const ipEvR1 = harness.db
+    .prepare('SELECT COUNT(*) AS cnt FROM ip_events WHERE ip_hash = ?')
+    .get(bR1.ipHash!) as { cnt: number }
+  assert.equal(ipEvR1.cnt, 1, 'Cron-first + inline commit MUST NOT double-count ip_events')
+
+  // 2c. Idempotent settlement Race 2: inline commit fires FIRST, then retry commit AND cron settle fire -> ZERO double-count!
+  const nfRace2 = 'c3'.repeat(32)
+  const bR2 = await guard.begin({ clientIp: '198.51.100.203', cluster: 'mainnet', nullifiers: [nfRace2] })
+  const aR2 = await guard.authorizeSpend({
+    ipHash: bR2.ipHash!,
+    cluster: 'mainnet',
+    opKind: 'transfer',
+    nullifiers: [nfRace2],
+    lockOwner: bR2.lockOwner,
+    sponsoredLamports: 3_000_000,
+    selfPaying: false,
+    limits,
+  })
+  await guard.recordPendingBroadcast({
+    signature: 'sig-wal-race-inline-first',
+    cluster: 'mainnet',
+    payerPubkey: relayerB58,
+    ipHash: bR2.ipHash!,
+    reservationId: aR2.reservationId,
+    opKind: 'transfer',
+    selfPaying: false,
+    sponsoredLamports: 3_000_000,
+    burnedFeeLamports: 10_000,
+    lastValidBlockHeight: 201,
+    nullifiers: [nfRace2],
+    lockOwner: bR2.lockOwner,
+  })
+  await guard.commit({
+    reservationId: aR2.reservationId,
+    lockOwner: bR2.lockOwner,
+    ipHash: bR2.ipHash!,
+    cluster: 'mainnet',
+    opKind: 'transfer',
+    nullifiers: [nfRace2],
+    signature: 'sig-wal-race-inline-first',
+    sponsoredLamports: 3_000_000,
+    selfPaying: false,
+  })
+  // Duplicate commit retry -> MUST be no-op
+  await guard.commit({
+    reservationId: aR2.reservationId,
+    lockOwner: bR2.lockOwner,
+    ipHash: bR2.ipHash!,
+    cluster: 'mainnet',
+    opKind: 'transfer',
+    nullifiers: [nfRace2],
+    signature: 'sig-wal-race-inline-first',
+    sponsoredLamports: 3_000_000,
+    selfPaying: false,
+  })
+  // Cron settle after inline commit -> MUST return false and NOT double-count
+  assert.equal(await guard.settlePendingBroadcast({ signature: 'sig-wal-race-inline-first', outcome: 'confirmed' }), false)
+  const bAfterR2 = harness.db
+    .prepare('SELECT sponsored_lamports, sponsored_txs, total_txs FROM daily_budgets WHERE cluster = ?')
+    .get('mainnet') as { sponsored_lamports: number; sponsored_txs: number; total_txs: number }
+  assert.equal(bAfterR2.sponsored_lamports, 5_000_000)
+  assert.equal(bAfterR2.sponsored_txs, 2)
+  assert.equal(bAfterR2.total_txs, 2)
+
+  // 2d. Idempotent settlement Race 3 (failed revert): cron settles failed FIRST (deletes inflight_nullifiers),
+  //     then inline revert commit fires SECOND -> ZERO double-count in daily_revert_burns & ip_events!
+  const nfRace3 = 'c4'.repeat(32)
+  const bR3 = await guard.begin({ clientIp: '198.51.100.204', cluster: 'mainnet', nullifiers: [nfRace3] })
+  const aR3 = await guard.authorizeSpend({
+    ipHash: bR3.ipHash!,
+    cluster: 'mainnet',
+    opKind: 'exec_escrow',
+    nullifiers: [nfRace3],
+    lockOwner: bR3.lockOwner,
+    sponsoredLamports: 0,
+    selfPaying: true,
+    maxRevertBurnLamports: 10_000,
+    limits,
+  })
+  await guard.recordPendingBroadcast({
+    signature: 'sig-wal-race-revert-first',
+    cluster: 'mainnet',
+    payerPubkey: relayerB58,
+    ipHash: bR3.ipHash!,
+    reservationId: aR3.reservationId,
+    opKind: 'exec_escrow',
+    selfPaying: true,
+    sponsoredLamports: 0,
+    burnedFeeLamports: 10_000,
+    lastValidBlockHeight: 202,
+    nullifiers: [nfRace3],
+    lockOwner: bR3.lockOwner,
+  })
+  assert.equal(await guard.settlePendingBroadcast({ signature: 'sig-wal-race-revert-first', outcome: 'failed' }), true)
+  assert.equal(
+    harness.db.prepare('SELECT nullifier FROM inflight_nullifiers WHERE nullifier = ?').all(nfRace3).length,
+    0,
+    'settlePendingBroadcast(failed) MUST immediately delete inflight_nullifiers by tx_signature',
+  )
+  await guard.commit({
+    reservationId: aR3.reservationId,
+    lockOwner: bR3.lockOwner,
+    ipHash: bR3.ipHash!,
+    cluster: 'mainnet',
+    opKind: 'exec_escrow',
+    nullifiers: [nfRace3],
+    signature: 'sig-wal-race-revert-first',
+    sponsoredLamports: 10_000,
+    selfPaying: true,
+    recordFailure: true,
+  })
+  const burnAfterR3 = harness.db
+    .prepare('SELECT burned_lamports, revert_count FROM daily_revert_burns WHERE cluster = ?')
+    .get('mainnet') as { burned_lamports: number; revert_count: number }
+  assert.equal(burnAfterR3.burned_lamports, 10_000, 'Cron-first failed settle + inline revert commit MUST NOT double-count daily_revert_burns')
+  assert.equal(burnAfterR3.revert_count, 1)
+
+  // 3. End-to-end pre-broadcast WAL ordering in handleRelaySubmit:
+  //    pending_broadcasts row MUST already exist in SQLite WHEN sendTransaction is invoked,
+  //    and definite -32002 rejection rolls it back via cancelPendingBroadcast cleanly.
+  const e2eHarness = createSqliteDoHarness()
+  const e2eGuard = new RelayGuard(e2eHarness.ctx, {} as Env)
+  await e2eHarness.ready()
+  const e2eGuardNs = {
+    idFromName: () => ({} as DurableObjectId),
+    get: () => e2eGuard,
+  } as unknown as Env['RELAY_GUARD']
+
+  const poolPda = derivePoolPdaSync(0).address
+  const lane0Pda = deriveLanePdaSync(0, 0).address
+  const lane0RentVault = deriveLaneRentVaultPdaSync(0, 0).address
+  const vaultAuth = deriveVaultAuthPdaSync(0).address
+  const vaultWsol = deriveAssociatedTokenAddressSync(vaultAuth, WSOL_MINT, CLASSIC_TOKEN_PROGRAM_ID).address
+  const recipWsol = deriveAssociatedTokenAddressSync(
+    base58Encode(new Uint8Array(32).fill(0x5c)),
+    WSOL_MINT,
+    CLASSIC_TOKEN_PROGRAM_ID,
+  ).address
+  const relayerWsol = deriveAssociatedTokenAddressSync(relayerB58, WSOL_MINT, CLASSIC_TOKEN_PROGRAM_ID).address
+  const dummyPageBytes = new Uint8Array(64).fill(0x5a)
+  const accMap = new Map<string, { bytes: Uint8Array; lamports: number; owner: string }>([
+    [relayerB58, { bytes: new Uint8Array(0), lamports: 500_000_000, owner: SYSTEM_PROGRAM_ID }],
+    [poolPda, { bytes: makePoolStateBytes({ noteRentFee: 1_000_000n, nfRentFee: 113_567n }), lamports: 2_000_000, owner: AUDREN_PROGRAM_ID }],
+    [lane0Pda, { bytes: makeLaneStateBytes({ laneId: 0, nextLeaf: 10n, nfCount: 10n }), lamports: 15_000_000, owner: AUDREN_PROGRAM_ID }],
+    [lane0RentVault, { bytes: new Uint8Array(16), lamports: 200_000_000, owner: AUDREN_PROGRAM_ID }],
+    [deriveSubtreePdaSync(0, 0, 0n).address, { bytes: dummyPageBytes, lamports: 58_352_640, owner: AUDREN_PROGRAM_ID }],
+    [deriveSubrootPdaSync(0, 0, 0n).address, { bytes: dummyPageBytes, lamports: 68_152_320, owner: AUDREN_PROGRAM_ID }],
+    [deriveMemoPdaSync(0, 0, 0n).address, { bytes: dummyPageBytes, lamports: 72_161_280, owner: AUDREN_PROGRAM_ID }],
+    [deriveNfPagePdaSync(0, 0, 0n).address, { bytes: dummyPageBytes, lamports: 68_152_320, owner: AUDREN_PROGRAM_ID }],
+  ])
+
+  const walTestIx = buildTransactInstruction({
+    payer: relayerB58,
+    poolId: 0,
+    rootRingKind: ROOT_RING_EPOCH,
+    rootRingIdx: 0,
+    outLaneId: 0,
+    outSubSeq: 0n,
+    outRootSeq: 0n,
+    outMemoSeq: 0n,
+    outNfSeq: 0n,
+    outputMask: 0,
+    assetMode: ASSET_MODE_PUBLIC,
+    unwrapWsol: false,
+    publicOutflow: { mint: WSOL_MINT, vaultAta: vaultWsol, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID },
+    recipient: recipWsol,
+    relayerFeeRecipient: relayerWsol,
+    proof192: dummyProof,
+    nf0: new Uint8Array(32).fill(0xc9),
+    nf1: new Uint8Array(32),
+    cm0: new Uint8Array(32),
+    cm1: new Uint8Array(32),
+    cm2: new Uint8Array(32),
+    publicAmountOut: 100_000_000n,
+    relayerFeeAmount: 0n,
+    memosBytes: new Uint8Array(0),
+  })
+
+  let walRowsDuringSend = 0
+  let nfSigDuringSend = ''
+  const preflightRejectRes = await withMockFetch(
+    async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { method: string; params: unknown[] }
+      if (body.method === 'getMinimumBalanceForRentExemption') return Response.json({ jsonrpc: '2.0', id: 1, result: 890_880 })
+      if (body.method === 'getAccountInfo') {
+        const hit = accMap.get(String(body.params[0]))
+        return Response.json({ jsonrpc: '2.0', id: 1, result: { value: hit ? { data: [toBase64(hit.bytes), 'base64'], lamports: hit.lamports, owner: hit.owner } : null } })
+      }
+      if (body.method === 'getLatestBlockhash') {
+        return Response.json({ jsonrpc: '2.0', id: 1, result: { value: { blockhash: base58Encode(new Uint8Array(32).fill(0xc8)), lastValidBlockHeight: 99_999 } } })
+      }
+      if (body.method === 'getMultipleAccounts') {
+        const addrs = body.params[0] as string[]
+        return Response.json({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            context: { slot: 99_000 },
+            value: addrs.map((a) => {
+              const hit = accMap.get(a)
+              return hit ? { data: [toBase64(hit.bytes), 'base64'], lamports: hit.lamports, owner: hit.owner } : null
+            }),
+          },
+        })
+      }
+      if (body.method === 'simulateTransaction') {
+        const opts = body.params[1] as { accounts?: { addresses?: string[] } }
+        const watchAddrs = opts?.accounts?.addresses ?? [relayerB58]
+        return Response.json({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            context: { slot: 99_000 },
+            value: {
+              err: null,
+              logs: ['OK'],
+              unitsConsumed: 150_000,
+              accounts: watchAddrs.map(() => ({ lamports: 498_000_000, owner: SYSTEM_PROGRAM_ID, data: ['', 'base64'] })),
+            },
+          },
+        })
+      }
+      if (body.method === 'sendTransaction') {
+        const pb = e2eHarness.db.prepare('SELECT signature FROM pending_broadcasts').all() as Array<{ signature: string }>
+        walRowsDuringSend = pb.length
+        const nf = e2eHarness.db.prepare('SELECT tx_signature FROM inflight_nullifiers').get() as { tx_signature: string } | undefined
+        nfSigDuringSend = nf?.tx_signature ?? ''
+        return Response.json({
+          jsonrpc: '2.0',
+          id: 1,
+          error: { code: -32002, message: 'Transaction simulation failed: Blockhash not found' },
+        })
+      }
+      throw new Error(`Unexpected RPC in pre-broadcast WAL test: ${body.method}`)
+    },
+    () =>
+      worker.fetch(
+        new Request('https://gateway.audren.xyz/v1/relay/submit', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.210' },
+          body: JSON.stringify({
+            cluster: 'mainnet',
+            instructionDataB64: toBase64(walTestIx.data),
+            accounts: walTestIx.accounts,
+          }),
+        }),
+        {
+          RELAY_GUARD: e2eGuardNs,
+          MAINNET_RPC_URL: 'https://mock-rpc.local/wal-pre-broadcast',
+          MAINNET_RELAYER_SECRET_B64: toBase64(relayerSecret),
+        } as Env,
+      ),
+  )
+
+  assert.equal(walRowsDuringSend, 1, 'pending_broadcasts WAL entry MUST be persisted BEFORE sendTransaction')
+  assert.ok(nfSigDuringSend.length > 0, 'inflight_nullifiers.tx_signature MUST be stamped BEFORE sendTransaction')
+  assert.equal(preflightRejectRes.status, 502)
+  assert.equal(
+    (e2eHarness.db.prepare('SELECT COUNT(*) AS cnt FROM pending_broadcasts').get() as { cnt: number }).cnt,
+    0,
+    'Definite pre-broadcast RPC rejection MUST roll back pending_broadcasts via cancelPendingBroadcast',
+  )
+  assert.equal(
+    (e2eHarness.db.prepare('SELECT COUNT(*) AS cnt FROM inflight_nullifiers').get() as { cnt: number }).cnt,
+    0,
+    'Definite pre-broadcast RPC rejection MUST release inflight_nullifiers',
+  )
+  assert.equal(
+    (e2eHarness.db.prepare('SELECT COUNT(*) AS cnt FROM pending_reservations').get() as { cnt: number }).cnt,
+    0,
+    'Definite pre-broadcast RPC rejection MUST release pending_reservations',
+  )
+})
+

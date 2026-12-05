@@ -5,7 +5,7 @@ use core::mem::MaybeUninit;
 
 use audren_core::{
     instruction::{
-        ARCHIVE_ROOT_WIRE_LEN, ASSET_MODE_PUBLIC, DEPOSIT_FLAG_DYNAMIC_MEMO,
+        ARCHIVE_ROOT_WIRE_LEN, ASSET_MODE_PRIVATE, ASSET_MODE_PUBLIC, DEPOSIT_FLAG_DYNAMIC_MEMO,
         DEPOSIT_FLAG_FEE_FROM_AMOUNT, DEPOSIT_FLAG_NATIVE_SOL, DEPOSIT_FLAG_SEPARATE_RENT_PAYER,
         OPEN_PAGE_WIRE_LEN, WITHDRAW_FLAG_UNWRAP_WSOL,
     },
@@ -214,6 +214,12 @@ fn invoke_dynamic<'a>(
     accounts: &[(&'a AccountView, bool, bool)],
     signers: &[Signer],
 ) -> ProgramResult {
+    const _: () = assert!(
+        core::mem::size_of::<[MaybeUninit<InstructionAccount<'static>>; MAX_CPI_ACCOUNTS]>()
+            + core::mem::size_of::<[MaybeUninit<CpiAccount<'static>>; MAX_CPI_ACCOUNTS]>()
+            <= 3_584,
+        "invoke_dynamic stack buffers exceed sBPF 4 KiB stack frame budget"
+    );
     let n = accounts.len();
     if n > MAX_CPI_ACCOUNTS {
         return Err(ProgramError::Custom(AudrenError::InvalidAccount as u32));
@@ -283,8 +289,13 @@ pub fn open_page(
 ) -> ProgramResult {
     let data: [u8; OPEN_PAGE_WIRE_LEN] =
         encode_open_page_data(page_kind, pool_id, lane_id, page_seq, max_payer_deficit);
+    let payer_meta = if max_payer_deficit == 0 && !accounts.payer.is_writable() {
+        InstructionAccount::readonly_signer(accounts.payer.address())
+    } else {
+        InstructionAccount::writable_signer(accounts.payer.address())
+    };
     let metas = [
-        InstructionAccount::writable_signer(accounts.payer.address()),
+        payer_meta,
         InstructionAccount::readonly(accounts.pool.address()),
         InstructionAccount::readonly(accounts.lane.address()),
         InstructionAccount::writable(accounts.lane_rent_vault.address()),
@@ -403,6 +414,9 @@ pub fn deposit<'a>(
     params: &DepositParams<'_>,
     signers: &[Signer],
 ) -> ProgramResult {
+    if params.native_sol && accounts.source_account.address() != accounts.depositor.address() {
+        return Err(ProgramError::Custom(AudrenError::InvalidAccount as u32));
+    }
     let flags_spec = DepositFlags {
         has_next_subtree: accounts.next_subtree.is_some(),
         has_next_memo: accounts.next_memo.is_some(),
@@ -570,8 +584,14 @@ pub fn transact<'a>(
             };
             list[n] = (u, true, false);
             n += 1;
+        } else if po.unwrap_pda.is_some() {
+            return Err(ProgramError::Custom(AudrenError::InvalidInstruction as u32));
         }
-    } else if accounts.public_outflow.is_some() || unwrap_wsol {
+    } else if params.asset_mode == ASSET_MODE_PRIVATE {
+        if accounts.public_outflow.is_some() || unwrap_wsol {
+            return Err(ProgramError::Custom(AudrenError::InvalidInstruction as u32));
+        }
+    } else {
         return Err(ProgramError::Custom(AudrenError::InvalidInstruction as u32));
     }
 

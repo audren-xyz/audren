@@ -303,19 +303,30 @@ pub fn try_select_hrw_sealed_decoys_in_ranges(
     let seq_off = preimage.len();
     preimage.extend_from_slice(&0u64.to_le_bytes());
 
-    let beats = |score_a: &[u8; 32],
-                 lane_a: u8,
-                 seq_a: u64,
-                 b: &([u8; 32], u8, u64)|
-     -> bool {
-        match score_a.cmp(&b.0) {
-            std::cmp::Ordering::Greater => true,
-            std::cmp::Ordering::Less => false,
-            std::cmp::Ordering::Equal => (lane_a, seq_a) < (b.1, b.2),
+    #[derive(Eq, PartialEq)]
+    struct HrwMinEntry {
+        score: [u8; 32],
+        lane_id: u8,
+        seq: u64,
+    }
+    impl Ord for HrwMinEntry {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            // Reversed so `BinaryHeap::peek()` is the worst entry among the kept top `need`
+            // (smaller score is worse; on equal score, larger `(lane_id, seq)` is worse),
+            // and `BinaryHeap::into_sorted_vec()` emits entries in exact best-first order.
+            other
+                .score
+                .cmp(&self.score)
+                .then_with(|| (self.lane_id, self.seq).cmp(&(other.lane_id, other.seq)))
         }
-    };
+    }
+    impl PartialOrd for HrwMinEntry {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
 
-    let mut top: Vec<([u8; 32], u8, u64)> = Vec::with_capacity(need + 1);
+    let mut heap: BinaryHeap<HrwMinEntry> = BinaryHeap::with_capacity(need);
     for &(lane_id, start_seq, end_seq) in ranges_by_lane {
         preimage[lane_off] = lane_id;
         for s in start_seq..end_seq {
@@ -324,21 +335,26 @@ pub fn try_select_hrw_sealed_decoys_in_ranges(
             }
             preimage[seq_off..seq_off + 8].copy_from_slice(&s.to_le_bytes());
             let score: [u8; 32] = Sha256::digest(preimage.as_slice()).into();
-            if top.len() == need && !beats(&score, lane_id, s, &top[need - 1]) {
-                continue;
-            }
-            let mut insert_at = top.len();
-            while insert_at > 0 && beats(&score, lane_id, s, &top[insert_at - 1]) {
-                insert_at -= 1;
-            }
-            top.insert(insert_at, (score, lane_id, s));
-            if top.len() > need {
-                top.pop();
+            let entry = HrwMinEntry {
+                score,
+                lane_id,
+                seq: s,
+            };
+            if heap.len() < need {
+                heap.push(entry);
+            } else if let Some(mut worst) = heap.peek_mut() {
+                if entry < *worst {
+                    *worst = entry;
+                }
             }
         }
     }
 
-    Ok(top.into_iter().map(|(_, l, s)| (l, s)).collect())
+    Ok(heap
+        .into_sorted_vec()
+        .into_iter()
+        .map(|e| (e.lane_id, e.seq))
+        .collect())
 }
 
 /// Pure-integer fixed-point `Q0.32` approximation of `Exp(1) = -ln(U)` for `U = max(raw, 1) / 2^64`
@@ -11904,6 +11920,58 @@ mod tests {
                 assert!(!bad_pk_rpc_called, "non-canonical fvk.spend_pk MUST fail BEFORE RPC");
                 assert_eq!(st_bad_pk.lanes[0].next_memo_leaf, 0);
             }
+        }
+    }
+
+    #[test]
+    fn hrw_binary_heap_matches_reference_top_k_ordering_and_tiebreak() {
+        let decoy_key = [0x5Cu8; 32];
+        let scope = b"sync-heap-parity";
+        let epoch_bucket = 7u64;
+        let ranges = [(0u8, 10u64, 90u64), (2u8, 0u64, 75u64), (5u8, 3u64, 40u64)];
+        let mut already = BTreeSet::new();
+        already.insert((0u8, 15u64));
+        already.insert((2u8, 0u64));
+        already.insert((5u8, 39u64));
+
+        // Independent O(N log N) reference implementation sorting all candidates explicitly.
+        let mut preimage = Vec::new();
+        preimage.extend_from_slice(&decoy_key);
+        preimage.extend_from_slice(DECOY_DOMAIN);
+        preimage.extend_from_slice(scope);
+        preimage.extend_from_slice(&epoch_bucket.to_le_bytes());
+        let lane_off = preimage.len();
+        preimage.push(0);
+        let seq_off = preimage.len();
+        preimage.extend_from_slice(&0u64.to_le_bytes());
+
+        let mut all: Vec<([u8; 32], u8, u64)> = Vec::new();
+        for &(lane_id, start_seq, end_seq) in &ranges {
+            preimage[lane_off] = lane_id;
+            for s in start_seq..end_seq {
+                if already.contains(&(lane_id, s)) {
+                    continue;
+                }
+                preimage[seq_off..seq_off + 8].copy_from_slice(&s.to_le_bytes());
+                let score: [u8; 32] = Sha256::digest(preimage.as_slice()).into();
+                all.push((score, lane_id, s));
+            }
+        }
+        all.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| (a.1, a.2).cmp(&(b.1, b.2))));
+
+        for target in [4usize, 16, 48, 128] {
+            let need = target.saturating_sub(already.len());
+            let expected: Vec<(u8, u64)> = all.iter().take(need).map(|&(_, l, s)| (l, s)).collect();
+            let got = try_select_hrw_sealed_decoys_in_ranges(
+                &decoy_key,
+                scope,
+                epoch_bucket,
+                &ranges,
+                &already,
+                target,
+            )
+            .unwrap();
+            assert_eq!(got, expected, "BinaryHeap HRW must match reference ordering for target={target}");
         }
     }
 }

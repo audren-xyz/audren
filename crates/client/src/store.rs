@@ -3371,6 +3371,77 @@ mod tests {
         let huge = vec![mk(0, 1, u64::MAX - 1), mk(1, 2, u64::MAX - 1), mk(2, 3, 100)];
         let pairs_huge = plan_consolidation_pairs(&huge, 4, None);
         assert_eq!(pairs_huge.len(), 0, "no pair of huge notes fits in u64 without overflow");
+
+        // B.1: Mixed mints or mixed pools MUST fail closed even when the first note is excluded.
+        let mut mixed_mint = vec![mk(0, 1, 10_000_000), mk(1, 2, 20_000_000)];
+        mixed_mint[0].nullifier = [0xA1u8; 32];
+        mixed_mint[1].mint = [0x99u8; 32];
+        assert!(select_input_notes(&mixed_mint, 5_000_000, NoteSelectionStrategy::Economy, None, None).is_none());
+        assert!(
+            select_input_notes_excluding(
+                &mixed_mint,
+                5_000_000,
+                NoteSelectionStrategy::Economy,
+                None,
+                None,
+                &[[0xA1u8; 32]],
+            )
+            .is_none(),
+            "mixed-mint slice must fail closed even when first note is excluded"
+        );
+        assert!(plan_consolidation_pairs(&mixed_mint, 4, None).is_empty());
+
+        let mut mixed_pool = vec![mk(0, 1, 10_000_000), mk(1, 2, 20_000_000)];
+        mixed_pool[0].nullifier = [0xB1u8; 32];
+        mixed_pool[1].pool_id = 1;
+        assert!(
+            select_input_notes_excluding(
+                &mixed_pool,
+                5_000_000,
+                NoteSelectionStrategy::Economy,
+                None,
+                None,
+                &[[0xB1u8; 32]],
+            )
+            .is_none(),
+            "mixed-pool slice must fail closed even when first note is excluded"
+        );
+
+        // B.2: PrivacyConsolidate opportunistic 2-note pairing must NOT overflow u64 change.
+        let near_max = vec![mk(0, 1, u64::MAX - 5), mk(1, 2, 10)];
+        let sel_no_overflow_zero = select_input_notes(
+            &near_max,
+            0,
+            NoteSelectionStrategy::PrivacyConsolidate,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(sel_no_overflow_zero.len(), 1);
+        assert_eq!(sel_no_overflow_zero[0].amount, u64::MAX - 5);
+
+        let sel_no_overflow_req = select_input_notes(
+            &near_max,
+            2,
+            NoteSelectionStrategy::PrivacyConsolidate,
+            Some(&near_max[0]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(sel_no_overflow_req.len(), 1);
+        assert_eq!(sel_no_overflow_req[0].amount, u64::MAX - 5);
+
+        // When primary + partner fits in u64, PrivacyConsolidate still pairs opportunistically.
+        let fits_u64 = vec![mk(0, 1, u64::MAX - 10), mk(1, 2, 10)];
+        let sel_fits = select_input_notes(
+            &fits_u64,
+            0,
+            NoteSelectionStrategy::PrivacyConsolidate,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(sel_fits.len(), 2);
     }
 }
 
@@ -3445,17 +3516,19 @@ fn normalize_same_mint_notes_excluding(
     let mut seen = std::collections::BTreeSet::new();
     let excluded: std::collections::BTreeSet<[u8; 32]> =
         exclude_nullifiers.iter().copied().collect();
-    let mut target_mint: Option<[u8; 32]> = None;
+    let mut target: Option<(u32, [u8; 32])> = None;
     let mut out = Vec::with_capacity(same_mint_notes.len());
     for n in same_mint_notes {
         if n.spent || n.amount == 0 {
             continue;
         }
-        if !excluded.is_empty() && excluded.contains(&n.nullifier) {
-            continue;
+        // Latch homogeneous (pool_id, mint) BEFORE exclude_nullifiers filtering and fail closed
+        // if any unspent non-zero note mixes pools or mints.
+        let (target_pool_id, target_mint) = *target.get_or_insert((n.pool_id, n.mint));
+        if n.pool_id != target_pool_id || n.mint != target_mint {
+            return Vec::new();
         }
-        let mint = *target_mint.get_or_insert(n.mint);
-        if n.mint != mint {
+        if !excluded.is_empty() && excluded.contains(&n.nullifier) {
             continue;
         }
         if seen.insert((n.pool_id, n.lane_id, n.leaf_index)) {
@@ -3471,7 +3544,8 @@ fn normalize_same_mint_notes(same_mint_notes: &[OwnedNote]) -> Vec<OwnedNote> {
 
 /// Select 1 or 2 same-mint unspent notes covering `required_amount` under `strategy`,
 /// skipping any notes whose `nullifier` appears in `exclude_nullifiers` (e.g., pending in-flight
-/// spends in an application wallet) and ignoring `amount == 0`, spent, or mismatched-mint notes.
+/// spends in an application wallet) and ignoring `amount == 0` or spent notes. Fails closed
+/// (returns `None`) if unspent non-zero notes mix multiple pools or mints.
 pub fn select_input_notes_excluding(
     same_mint_notes: &[OwnedNote],
     required_amount: u64,
@@ -3485,9 +3559,9 @@ pub fn select_input_notes_excluding(
 }
 
 /// Select 1 or 2 same-mint unspent notes covering `required_amount` under `strategy`.
-/// Deduplicates identical `(pool_id, lane_id, leaf_index)` coordinates and ignores `amount == 0`,
-/// spent, or mismatched-mint notes. Returns `None` when `required_amount` exceeds the largest
-/// 2-note pair (or when `same_mint_notes` has no unspent non-zero notes).
+/// Deduplicates identical `(pool_id, lane_id, leaf_index)` coordinates and ignores `amount == 0`
+/// or spent notes. Fails closed (`None`) if unspent non-zero notes mix multiple pools or mints,
+/// or when `required_amount` exceeds the largest 2-note pair (or when no unspent non-zero notes exist).
 pub fn select_input_notes(
     same_mint_notes: &[OwnedNote],
     required_amount: u64,
@@ -3630,11 +3704,18 @@ fn select_input_notes_normalized(
                 .collect();
 
             if required_amount == 0 || primary.amount >= required_amount {
-                if let Some(partner) = settled_others_asc.first() {
+                let can_pair = |partner: &OwnedNote| -> bool {
+                    primary
+                        .amount
+                        .checked_add(partner.amount)
+                        .and_then(|s| s.checked_sub(required_amount))
+                        .is_some()
+                };
+                if let Some(partner) = settled_others_asc.first().filter(|p| can_pair(p)) {
                     return Some(vec![primary, partner.clone()]);
                 }
                 if !primary_settled {
-                    if let Some(partner) = others_asc.first() {
+                    if let Some(partner) = others_asc.first().filter(|p| can_pair(p)) {
                         return Some(vec![primary, partner.clone()]);
                     }
                 }
@@ -3661,8 +3742,9 @@ fn select_input_notes_normalized(
 }
 
 /// Plan disjoint 2->1 merge pairs (up to `max_pairs`, clamped to `1..=4`), excluding any
-/// nullifiers in `exclude_nullifiers`, deduplicating notes, skipping spent/zero-amount/mismatched
-/// entries, and skipping pairs whose sum would overflow `u64::MAX`.
+/// nullifiers in `exclude_nullifiers`, deduplicating notes, skipping spent/zero-amount entries,
+/// failing closed (empty) if unspent non-zero notes mix multiple pools or mints, and skipping
+/// pairs whose sum would overflow `u64::MAX`.
 pub fn plan_consolidation_pairs_excluding(
     same_mint_notes: &[OwnedNote],
     max_pairs: usize,

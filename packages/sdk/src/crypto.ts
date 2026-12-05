@@ -10,6 +10,7 @@ import { x25519 } from '@noble/curves/ed25519.js';
 import { hkdf } from '@noble/hashes/hkdf.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import {
+  BN254_FR_MODULUS,
   DYN_MEMO_HEAD_LEN,
   DYN_MEMO_MAGIC,
   DYN_REFUND_MAGIC,
@@ -58,7 +59,13 @@ function attachMemoRedaction<T extends object>(
   summary: () => Record<string, unknown>,
   label: string,
 ): T {
-  for (const secretProp of ['tweak', 'blinding', 'dynMask72'] as const) {
+  for (const secretProp of [
+    'tweak',
+    'blinding',
+    'blindingBytes',
+    'dynMask72',
+    'dynamicMemoInput106',
+  ] as const) {
     if (Object.prototype.hasOwnProperty.call(obj, secretProp)) {
       const val = (obj as Record<string, unknown>)[secretProp];
       Object.defineProperty(obj, secretProp, {
@@ -787,7 +794,15 @@ export function prepareDynamicSelfDeposit(
   nk: Uint8Array,
   rand32: Uint8Array,
 ): DynamicDepositPrep {
-  const spendPkFr = typeof spendPk === 'bigint' ? spendPk : frFromBeBytesStrict(spendPk);
+  let spendPkFr: bigint;
+  if (typeof spendPk === 'bigint') {
+    if (spendPk < 0n || spendPk >= BN254_FR_MODULUS) {
+      throw new RangeError('spendPk must be a canonical BN254 Fr scalar in 0..r-1');
+    }
+    spendPkFr = spendPk;
+  } else {
+    spendPkFr = frFromBeBytesStrict(spendPk);
+  }
   const { tweak, blinding, dynHead34, dynMask72 } = prepareDynamicSelfNoteMemo(nk, rand32);
   const stealthOwner = deriveStealthOwner(spendPkFr, tweak);
   const stealthOwnerBytes = frToBeBytes(stealthOwner);

@@ -127,9 +127,11 @@ test('Mode 3 conformance: pure-JS @noble/curves/bn254 verifies spec/test-vectors
   assert.equal(rpcAccs.allAddresses.length, 4);
 
   const rhBytes = hexToBytes(vectors.root_history.raw_hex);
+  const rhLatestSlot = BigInt(vectors.root_history.latest_slot);
   const live = await verifyThresholdBalanceProofOnChain(bp.proof, expected, {
     rootHistoryAccountData: rhBytes,
     nullifierAccountExists: [false, false],
+    verifiedAtSlot: rhLatestSlot,
     maxRootAgeSlots: 0n,
   });
   assert.equal(live.provenThreshold, BigInt(bp.min_threshold));
@@ -140,6 +142,7 @@ test('Mode 3 conformance: pure-JS @noble/curves/bn254 verifies spec/test-vectors
       verifyThresholdBalanceProofOnChain(bp.proof, expected, {
         rootHistoryAccountData: rhBytes,
         nullifierAccountExists: [true, false],
+        verifiedAtSlot: rhLatestSlot,
         maxRootAgeSlots: 0n,
       }),
     /already spent/,
@@ -204,6 +207,7 @@ test('Mode 3 conformance: pure-JS @noble/curves/bn254 verifies spec/test-vectors
     () =>
       verifyThresholdBalanceProofOnChain(bp.proof, expected, {
         fetchMultipleAccounts: async () => [rhBytes, null, new Uint8Array(0), null],
+        verifiedAtSlot: rhLatestSlot,
         maxRootAgeSlots: 0n,
       }),
     /already spent/,
@@ -222,6 +226,7 @@ test('Mode 3 conformance: pure-JS @noble/curves/bn254 verifies spec/test-vectors
       { owner: '11111111111111111111111111111111', data: new Uint8Array(0) },
       null,
     ],
+    verifiedAtSlot: rhLatestSlot,
     maxRootAgeSlots: 0n,
   });
   assert.equal(ownerFilteredDust.provenThreshold, BigInt(bp.min_threshold));
@@ -235,6 +240,7 @@ test('Mode 3 conformance: pure-JS @noble/curves/bn254 verifies spec/test-vectors
           { owner: vectors.program_id, data: new Uint8Array(0) },
           null,
         ],
+        verifiedAtSlot: rhLatestSlot,
         maxRootAgeSlots: 0n,
       }),
     (err) => err instanceof AudrenBalanceProofError && err.code === 'NOTE_SPENT',

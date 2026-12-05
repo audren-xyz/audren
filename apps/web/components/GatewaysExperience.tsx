@@ -14,6 +14,7 @@ import styles from '@/components/GatewaysExperience.module.css'
 
 type FeeModel = 'free' | 'onchain' | 'offchain' | 'hybrid'
 type AuthMode = 'none' | 'apikey' | 'jwt' | 'either'
+type JwtAllowedAlgs = 'EdDSA,ES256,RS256' | 'EdDSA,ES256' | 'RS256'
 type HookTab = 'onRequest' | 'holdingsGate' | 'onQuoteFee' | 'onBeforeBroadcast' | 'onAfterSubmit'
 
 const COUNTRY_PRESETS: ReadonlyArray<{ code: string; label: string }> = [
@@ -38,33 +39,36 @@ const HOOK_EXAMPLES: Record<Exclude<HookTab, 'holdingsGate'>, { title: string; f
       'Runs before any RPC call or simulation. Enforce regional access rules, API key or JWT/KYC claims, per-caller rate limits, or HTTP 402 micropayments.',
     code: `import type { GatewayHooks } from '../types';
 
+// Register in cloudflare/src/hooks/index.ts (CUSTOM_HOOKS).
 // Full production recipe: createX402MicropaymentHook(...) verifies PAYMENT-SIGNATURE
 // against a facilitator (add "payment-signature" to CORS_EXTRA_ALLOW_HEADERS).
-export const hooks: GatewayHooks = {
-  async onRequest(ctx) {
-    if (ctx.route === 'submit' && !ctx.callerId) {
-      const challenge = btoa(
-        JSON.stringify({
-          x402Version: 2,
-          scheme: 'exact',
-          network: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
-          asset: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
-          payTo: '<YOUR_USDC_TREASURY_PUBKEY>',
-          maxAmountRequired: '10000',
-          description: 'Audren Gateway relay request',
-        }),
-      );
-      return {
-        allow: false,
-        status: 402,
-        code: 'PAYMENT_REQUIRED',
-        error: 'Attach PAYMENT-SIGNATURE or API key to submit',
-        headers: { 'payment-required': challenge },
-      };
-    }
-    return { allow: true };
+export const CUSTOM_HOOKS: readonly GatewayHooks[] = [
+  {
+    async onRequest(ctx) {
+      if (ctx.route === 'submit' && !ctx.callerId) {
+        const challenge = btoa(
+          JSON.stringify({
+            x402Version: 2,
+            scheme: 'exact',
+            network: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
+            asset: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+            payTo: '<YOUR_USDC_TREASURY_PUBKEY>',
+            maxAmountRequired: '10000',
+            description: 'Audren Gateway relay request',
+          }),
+        );
+        return {
+          allow: false,
+          status: 402,
+          code: 'PAYMENT_REQUIRED',
+          error: 'Attach PAYMENT-SIGNATURE or API key to submit',
+          headers: { 'payment-required': challenge },
+        };
+      }
+      return { allow: true };
+    },
   },
-};`,
+];`,
   },
   onQuoteFee: {
     title: 'onQuoteFee: Custom Swap Bps, Flat Tolls & Partner Discounts',
@@ -76,30 +80,33 @@ import type { GatewayHooks } from '../types';
 
 const PARTNER_ROUTER = 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4';
 
-export const hooks: GatewayHooks = {
-  async onQuoteFee(ctx, draft) {
-    if (draft.billingMode !== 'self_paying') return draft;
-    // 0 bps on a partner router (keeps cost + flat floor intact)
-    if (ctx.op === 'exec_escrow' && ctx.targetProgramId === PARTNER_ROUTER) {
-      return {
-        ...draft,
-        feeBps: 0,
-        requiredNetUnits: draft.minFlatFeeUnits,
-      };
-    }
-    // Add a 0.0001 SOL flat toll only when quoting in WSOL (keep units consistent)
-    if (ctx.feeMint === WSOL_MINT) {
-      const extraToll = 100_000n;
-      return {
-        ...draft,
-        flatTollUnits: draft.flatTollUnits + extraToll,
-        minFlatFeeUnits: draft.minFlatFeeUnits + extraToll,
-        requiredNetUnits: draft.requiredNetUnits + extraToll,
-      };
-    }
-    return draft;
+// Register in cloudflare/src/hooks/index.ts (CUSTOM_HOOKS).
+export const CUSTOM_HOOKS: readonly GatewayHooks[] = [
+  {
+    async onQuoteFee(ctx, draft) {
+      if (draft.billingMode !== 'self_paying') return draft;
+      // 0 bps on a partner router (keeps cost + flat floor intact)
+      if (ctx.op === 'exec_escrow' && ctx.targetProgramId === PARTNER_ROUTER) {
+        return {
+          ...draft,
+          feeBps: 0,
+          requiredNetUnits: draft.minFlatFeeUnits,
+        };
+      }
+      // Add a 0.0001 SOL flat toll only when quoting in WSOL (keep units consistent)
+      if (ctx.feeMint === WSOL_MINT) {
+        const extraToll = 100_000n;
+        return {
+          ...draft,
+          flatTollUnits: draft.flatTollUnits + extraToll,
+          minFlatFeeUnits: draft.minFlatFeeUnits + extraToll,
+          requiredNetUnits: draft.requiredNetUnits + extraToll,
+        };
+      }
+      return draft;
+    },
   },
-};`,
+];`,
   },
   onBeforeBroadcast: {
     title: 'onBeforeBroadcast: OFAC Screening, Risk APIs, KYC Caps & Proof-of-Innocence',
@@ -108,22 +115,25 @@ export const hooks: GatewayHooks = {
       'Runs after slot-pinned simulation with all decoded public recipients, token account owners, delegates, close authorities, and router targets. Plug in signed OFAC snapshots, real-time vendor risk APIs (TRM, Chainalysis, Elliptic via realtime-risk-api.ts), KYC caps, or Proof-of-Innocence. Core enforces opaque 403 POLICY_DENIED on every denial.',
     code: `import type { GatewayHooks } from '../types';
 
+// Register in cloudflare/src/hooks/index.ts (CUSTOM_HOOKS).
 // Full production recipes in cloudflare/src/hooks/examples/:
 //   - poi-verifier.ts: verifies tx.innocenceProof against accepted ASP roots
 //   - realtime-risk-api.ts: fail-closed TRM / Chainalysis / Elliptic screening
 //   - kyc-attestation.ts: per-tier public withdrawal and swap caps
-export const hooks: GatewayHooks = {
-  async onBeforeBroadcast(ctx, tx) {
-    // tx.involvedAddresses contains decoded SPL/Token-2022 owners,
-    // delegates, closeAuthorities, recipients, and router accounts.
-    if (tx.op === 'withdraw' || tx.op === 'exec_escrow') {
-      if (!tx.innocenceProof || !(await verifyAspProof(tx.innocenceProof, tx))) {
-        return { allow: false, status: 403, code: 'POLICY_DENIED' };
+export const CUSTOM_HOOKS: readonly GatewayHooks[] = [
+  {
+    async onBeforeBroadcast(ctx, tx) {
+      // tx.involvedAddresses contains decoded SPL/Token-2022 owners,
+      // delegates, closeAuthorities, recipients, and router accounts.
+      if (tx.op === 'withdraw' || tx.op === 'exec_escrow') {
+        if (!tx.innocenceProof || !(await verifyAspProof(tx.innocenceProof, tx))) {
+          return { allow: false, status: 403, code: 'POLICY_DENIED' };
+        }
       }
-    }
-    return { allow: true };
+      return { allow: true };
+    },
   },
-};`,
+];`,
   },
   onAfterSubmit: {
     title: 'onAfterSubmit: Zero-PII Billing, SIEM & R2 Audit Archival',
@@ -133,29 +143,32 @@ export const hooks: GatewayHooks = {
     code: `import { isSafePublicHttpsUrl } from '../config';
 import type { GatewayHooks } from '../types';
 
-export const hooks: GatewayHooks = {
-  async onAfterSubmit(ctx, outcome) {
-    // Full audit.ts also supports R2 AUDIT_BUCKET archival and AUDIT_WEBHOOK_AUTH.
-    const url = ctx.env.AUDIT_WEBHOOK_URL?.trim();
-    if (!url || !isSafePublicHttpsUrl(url)) return;
-    await fetch(url, {
-      method: 'POST',
-      redirect: 'manual',
-      signal: AbortSignal.timeout(5_000),
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        schema: 'audren-gateway-audit-v1',
-        requestId: ctx.requestId,
-        callerId: ctx.callerId,
-        op: outcome.op,
-        status: outcome.status,
-        signature: outcome.signature,
-        feeMint: outcome.feeMint,
-        feePaidUnits: outcome.feePaidUnits,
-      }),
-    });
+// Register in cloudflare/src/hooks/index.ts (CUSTOM_HOOKS).
+export const CUSTOM_HOOKS: readonly GatewayHooks[] = [
+  {
+    async onAfterSubmit(ctx, outcome) {
+      // Full audit.ts also supports R2 AUDIT_BUCKET archival and AUDIT_WEBHOOK_AUTH.
+      const url = ctx.env.AUDIT_WEBHOOK_URL?.trim();
+      if (!url || !isSafePublicHttpsUrl(url)) return;
+      await fetch(url, {
+        method: 'POST',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(5_000),
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          schema: 'audren-gateway-audit-v1',
+          requestId: ctx.requestId,
+          callerId: ctx.callerId,
+          op: outcome.op,
+          status: outcome.status,
+          signature: outcome.signature,
+          feeMint: outcome.feeMint,
+          feePaidUnits: outcome.feePaidUnits,
+        }),
+      });
+    },
   },
-};`,
+];`,
   },
 }
 
@@ -221,10 +234,12 @@ export function GatewaysExperience() {
   const [jwtJwksUrl, setJwtJwksUrl] = useState('')
   const [jwtIssuer, setJwtIssuer] = useState('')
   const [jwtAudience, setJwtAudience] = useState('')
+  const [jwtAllowedAlgs, setJwtAllowedAlgs] = useState<JwtAllowedAlgs>('EdDSA,ES256,RS256')
   const [jwtKycClaim, setJwtKycClaim] = useState(false)
 
   const [useSendRpc, setUseSendRpc] = useState(true)
   const [allowedTargets, setAllowedTargets] = useState('')
+  const [allowedEscrowShards, setAllowedEscrowShards] = useState('')
   const [corsOrigins, setCorsOrigins] = useState('*')
   const [corsExtraHeaders, setCorsExtraHeaders] = useState('')
   const [enableHoldingsGate, setEnableHoldingsGate] = useState(false)
@@ -330,9 +345,11 @@ export function GatewaysExperience() {
     setJwtJwksUrl('')
     setJwtIssuer('')
     setJwtAudience('')
+    setJwtAllowedAlgs('EdDSA,ES256,RS256')
     setJwtKycClaim(false)
     setUseSendRpc(true)
     setAllowedTargets('')
+    setAllowedEscrowShards('')
     setCorsOrigins('*')
     setCorsExtraHeaders('')
     setEnableHoldingsGate(false)
@@ -452,9 +469,18 @@ export function GatewaysExperience() {
     if (!raw) return 'Enter at least one pool ID (for example: 0).'
     const parts = raw.split(',').map((s) => s.trim()).filter(Boolean)
     if (parts.length === 0) return 'Enter at least one non-negative integer pool ID.'
-    const bad = parts.find((p) => !/^\d+$/.test(p) || Number(p) > 255)
-    return bad ? `Invalid pool ID "${bad}" (use comma-separated integers 0..255).` : null
+    const bad = parts.find((p) => !/^\d+$/.test(p) || BigInt(p) > 0xffff_ffffn)
+    return bad ? `Invalid pool ID "${bad}" (use comma-separated u32 integers 0..4294967295).` : null
   }, [allowedPools])
+
+  const allowedEscrowShardsError = useMemo(() => {
+    const raw = allowedEscrowShards.trim()
+    if (!raw) return null
+    const parts = raw.split(',').map((s) => s.trim()).filter(Boolean)
+    if (parts.length === 0) return 'Remove stray commas or leave blank to allow all 16 shards (0..15).'
+    const bad = parts.find((p) => !/^\d+$/.test(p) || BigInt(p) > 15n)
+    return bad ? `Invalid escrow shard "${bad}" (use comma-separated integers 0..15).` : null
+  }, [allowedEscrowShards])
 
   const feeOwnerError = useMemo(() => {
     const raw = feeOwnerPubkey.trim()
@@ -478,6 +504,15 @@ export function GatewaysExperience() {
     return /^[0-9a-fA-F]{64}$/.test(raw)
       ? null
       : 'Expected a 64-character hex Ed25519 public key (output as signingPubkeyHex by gateway-screening-publisher).'
+  }, [enableScreening, screeningPubkeyHex])
+
+  const screeningConfigWarning = useMemo(() => {
+    if (!enableScreening) return null
+    const cleanScreenPub = screeningPubkeyHex.trim().replace(/^0x/i, '')
+    if (!cleanScreenPub) {
+      return 'Paste your 64-hex Ed25519 signingPubkeyHex before deploying (deploying with the <YOUR_ED25519_SIGNING_PUBKEY_HEX> placeholder fails closed with 503 POLICY_ERROR).'
+    }
+    return null
   }, [enableScreening, screeningPubkeyHex])
 
   const jwtConfigWarning = useMemo(() => {
@@ -580,6 +615,12 @@ export function GatewaysExperience() {
     const cleanScreenPub = screeningPubkeyHex.trim().replace(/^0x/i, '').toLowerCase()
     const cleanCorsOrigins = corsOrigins.trim() || '*'
 
+    const cleanEscrowShards = allowedEscrowShards
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .join(',')
+
     const vars: Record<string, string> = {
       CLUSTER: cluster,
       ENVIRONMENT: 'production',
@@ -631,7 +672,7 @@ export function GatewaysExperience() {
             JWT_JWKS_URL: jwtJwksUrl.trim() || 'https://<your-idp>/.well-known/jwks.json',
             JWT_ISSUER: jwtIssuer.trim() || 'https://<your-idp>',
             JWT_AUDIENCE: jwtAudience.trim() || sanitizedWorkerName,
-            JWT_ALLOWED_ALGS: 'EdDSA,ES256',
+            JWT_ALLOWED_ALGS: jwtAllowedAlgs,
             ...(jwtRateLimitPerMin.trim()
               ? { JWT_RATE_LIMIT_PER_MIN: jwtRateLimitPerMin.trim() }
               : {}),
@@ -639,6 +680,7 @@ export function GatewaysExperience() {
           }
         : {}),
       ALLOWED_TARGET_PROGRAMS: allowedTargets.trim(),
+      ...(cleanEscrowShards ? { ALLOWED_ESCROW_SHARDS: cleanEscrowShards } : {}),
       ...(allowedPreIxRulesJson.trim()
         ? { ALLOWED_PRE_IX_RULES_JSON: allowedPreIxRulesJson.trim() }
         : {}),
@@ -716,9 +758,11 @@ export function GatewaysExperience() {
     jwtJwksUrl,
     jwtIssuer,
     jwtAudience,
+    jwtAllowedAlgs,
     jwtRateLimitPerMin,
     jwtKycClaim,
     allowedTargets,
+    allowedEscrowShards,
     allowedPreIxRulesJson,
     corsOrigins,
     corsExtraHeaders,
@@ -791,6 +835,8 @@ export function GatewaysExperience() {
     if (useSendRpc) {
       lines.push('# Optional staked SWQoS / Jito / Sender landing endpoint')
       lines.push(`printf '%s' "https://your-staked-send-rpc.example.com" | ${pn} exec wrangler secret put SEND_RPC_URL ${cfgFlag}`)
+      lines.push('# Optional send-only HTTP headers forwarded strictly to sendTransaction (never read RPC):')
+      lines.push(`# printf '%s' '{"X-API-Key":"<YOUR_SEND_RPC_KEY>"}' | ${pn} exec wrangler secret put SEND_RPC_HEADERS_JSON ${cfgFlag}`)
     }
     if (feeModel === 'onchain' || feeModel === 'hybrid') {
       lines.push(
@@ -820,6 +866,8 @@ export function GatewaysExperience() {
     if (enableAdminToken) {
       lines.push('# Enables GET /v1/stats and POST /v1/admin/refill (Bearer token)')
       lines.push(`printf '%s' "$(openssl rand -hex 32)" | ${pn} exec wrangler secret put ADMIN_TOKEN ${cfgFlag}`)
+      lines.push('# Optional isolated read-only /v1/stats token (grants GET /v1/stats without authorizing POST /v1/admin/refill):')
+      lines.push(`# printf '%s' "$(openssl rand -hex 32)" | ${pn} exec wrangler secret put STATS_TOKEN ${cfgFlag}`)
     }
     lines.push('')
     lines.push(`# ${deployStepNum + 2}. Verify against the 24-check Gateway v1 conformance suite`)
@@ -991,6 +1039,76 @@ export function GatewaysExperience() {
     return null
   }, [holdingsGateAsset, holdingsGateMin, holdingsGateOwnershipOnly])
 
+  const holdingsGateBucketSecError = useMemo(() => {
+    const raw = holdingsGateBucketSec.trim()
+    if (!raw) return null
+    if (!/^\d+$/.test(raw)) {
+      return 'Must be 0 (custom expectedChallenge callback) or a whole integer >= 60 seconds (blank uses default 3600).'
+    }
+    const val = Number(raw)
+    if (!Number.isSafeInteger(val) || (val > 0 && val < 60)) {
+      return 'Must be 0 (custom expectedChallenge callback) or >= 60 seconds (values 1..59 are rejected by the hook).'
+    }
+    return null
+  }, [holdingsGateBucketSec])
+
+  const holdingsGateMaxRootAgeError = useMemo(() => {
+    const raw = holdingsGateMaxRootAgeSlots.trim()
+    if (!raw) return null
+    if (!/^\d+$/.test(raw)) {
+      return 'Must be a positive whole integer >= 1 (or leave blank to disable maxRootAgeSlots).'
+    }
+    const val = Number(raw)
+    if (!Number.isSafeInteger(val) || val < 1) {
+      return 'Must be a positive whole integer >= 1 (or leave blank to disable maxRootAgeSlots).'
+    }
+    return null
+  }, [holdingsGateMaxRootAgeSlots])
+
+  const holdingsGateMaxSubProofsError = useMemo(() => {
+    const raw = holdingsGateMaxSubProofs.trim()
+    if (!raw) return null
+    if (!/^\d+$/.test(raw)) return 'Must be a whole integer between 1 and 8.'
+    const val = Number(raw)
+    if (!Number.isSafeInteger(val) || val < 1 || val > 8) {
+      return 'Must be between 1 and 8 (enforced by createHoldingsThresholdGateHook).'
+    }
+    return null
+  }, [holdingsGateMaxSubProofs])
+
+  const holdingsGateMaxProofAgeError = useMemo(() => {
+    const raw = holdingsGateMaxProofAgeSec.trim()
+    if (!raw) return null
+    if (!/^\d+$/.test(raw)) {
+      return 'Must be a positive whole integer >= 1 (or leave blank to disable maxProofAgeSec).'
+    }
+    const val = Number(raw)
+    if (!Number.isSafeInteger(val) || val < 1) {
+      return 'Must be a positive whole integer >= 1 (or leave blank to disable maxProofAgeSec).'
+    }
+    return null
+  }, [holdingsGateMaxProofAgeSec])
+
+  const holdingsGateRateLimitError = useMemo(() => {
+    const raw = holdingsGateRateLimitPerMin.trim()
+    if (!raw) return null
+    if (!/^\d+$/.test(raw)) return 'Must be a positive whole integer >= 1 (blank uses default 30).'
+    const val = Number(raw)
+    if (!Number.isSafeInteger(val) || val < 1) {
+      return 'Must be a positive whole integer >= 1 (blank uses default 30).'
+    }
+    return null
+  }, [holdingsGateRateLimitPerMin])
+
+  const holdingsGateVerifyPerIpError = useMemo(() => {
+    const raw = holdingsGateVerifyPerIpPerMin.trim()
+    if (!raw) return null
+    if (!/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) {
+      return 'Must be a non-negative whole integer >= 0 (0 disables IP pre-pairing limit; blank uses default 60).'
+    }
+    return null
+  }, [holdingsGateVerifyPerIpPerMin])
+
   const dynamicHoldingsGateCode = useMemo(() => {
     const usdcMint =
       cluster === 'devnet'
@@ -1054,12 +1172,18 @@ export function GatewaysExperience() {
         ? 'gates /v1/relay/submit by default (pass protectedRoutes to also gate /v1/fee-quote)'
         : 'applies to /v1/fee-quote and /v1/relay/submit'
     const effGrantExempt = holdingsGateMode === 'sponsor_if_proven' ? true : holdingsGateGrantExempt
-    const bucketSecNum = Number.parseInt(holdingsGateBucketSec.trim(), 10)
-    const maxRootAgeNum = Number.parseInt(holdingsGateMaxRootAgeSlots.trim(), 10)
-    const maxSubProofsNum = Number.parseInt(holdingsGateMaxSubProofs.trim(), 10)
-    const maxProofAgeNum = Number.parseInt(holdingsGateMaxProofAgeSec.trim(), 10)
-    const rateLimitNum = Number.parseInt(holdingsGateRateLimitPerMin.trim(), 10)
-    const verifyPerIpNum = Number.parseInt(holdingsGateVerifyPerIpPerMin.trim(), 10)
+    const parseStrictUint = (raw: string): number | null => {
+      const s = raw.trim()
+      if (!/^\d+$/.test(s)) return null
+      const n = Number(s)
+      return Number.isSafeInteger(n) ? n : null
+    }
+    const bucketSecNum = parseStrictUint(holdingsGateBucketSec)
+    const maxRootAgeNum = parseStrictUint(holdingsGateMaxRootAgeSlots)
+    const maxSubProofsNum = parseStrictUint(holdingsGateMaxSubProofs)
+    const maxProofAgeNum = parseStrictUint(holdingsGateMaxProofAgeSec)
+    const rateLimitNum = parseStrictUint(holdingsGateRateLimitPerMin)
+    const verifyPerIpNum = parseStrictUint(holdingsGateVerifyPerIpPerMin)
 
     const firstPoolId = (() => {
       const firstToken = allowedPools
@@ -1084,35 +1208,36 @@ export function GatewaysExperience() {
     if (effGrantExempt) {
       optionLines.push(`    maxSimulatedCostLamports: 15_000_000n, // rent-arbitrage guard`)
     }
-    if (Number.isInteger(bucketSecNum) && bucketSecNum >= 60) {
+    if (bucketSecNum !== null && bucketSecNum >= 60) {
       optionLines.push(`    challengeBucketSec: ${bucketSecNum},`)
-    } else if (holdingsGateBucketSec.trim() === '0') {
+    } else if (bucketSecNum === 0) {
       optionLines.push(
-        `    // Omit challengeBucketSec and provide a custom per-request challenge callback:`,
-        `    // expectedChallenge: async (ctx) => '<64_HEX_CHALLENGE>',`,
+        `    // Custom challenge mode (fails closed until you return a 64-hex challenge):`,
+        `    expectedChallenge: async (_ctx) => { throw new Error('Implement custom 64-hex challenge'); },`,
       )
     }
     optionLines.push(`    requireExpiry: ${holdingsGateRequireExpiry ? 'true' : 'false'},`)
-    if (Number.isInteger(maxRootAgeNum) && maxRootAgeNum > 0) {
+    if (maxRootAgeNum !== null && maxRootAgeNum > 0) {
       optionLines.push(`    maxRootAgeSlots: ${maxRootAgeNum},`)
     }
-    if (Number.isInteger(maxSubProofsNum) && maxSubProofsNum >= 1 && maxSubProofsNum <= 8) {
+    if (maxSubProofsNum !== null && maxSubProofsNum >= 1 && maxSubProofsNum <= 8) {
       optionLines.push(`    maxSubProofs: ${maxSubProofsNum},`)
     }
-    if (Number.isInteger(maxProofAgeNum) && maxProofAgeNum > 0) {
+    if (maxProofAgeNum !== null && maxProofAgeNum > 0) {
       optionLines.push(`    maxProofAgeSec: ${maxProofAgeNum},`)
     }
-    if (Number.isInteger(rateLimitNum) && rateLimitNum >= 1) {
+    if (rateLimitNum !== null && rateLimitNum >= 1) {
       optionLines.push(`    rateLimitPerMin: ${rateLimitNum},`)
     }
-    if (Number.isInteger(verifyPerIpNum) && verifyPerIpNum >= 0) {
+    if (verifyPerIpNum !== null && verifyPerIpNum >= 0) {
       optionLines.push(`    maxVerifyAttemptsPerIpPerMin: ${verifyPerIpNum},`)
     }
-    return `${mintImport}import { createHoldingsThresholdGateHook } from './examples/holdings-threshold-gate';
+    return `${mintImport}import type { GatewayHooks } from '../types';
+import { createHoldingsThresholdGateHook } from './examples/holdings-threshold-gate';
 
 // Register in cloudflare/src/hooks/index.ts (CUSTOM_HOOKS).
 // Gateway core automatically allows x-audren-holdings-proof in CORS whenever this hook is registered.
-export const CUSTOM_HOOKS = [
+export const CUSTOM_HOOKS: readonly GatewayHooks[] = [
   createHoldingsThresholdGateHook({
 ${optionLines.join('\n')}
   }),
@@ -1557,6 +1682,9 @@ ${optionLines.join('\n')}
                         {screeningPubkeyError && (
                           <span className={styles.errorNote}>{screeningPubkeyError}</span>
                         )}
+                        {screeningConfigWarning && (
+                          <p className={styles.warnNote}>{screeningConfigWarning}</p>
+                        )}
                       </label>
                     )}
 
@@ -1640,6 +1768,18 @@ ${optionLines.join('\n')}
                             placeholder={sanitizedWorkerName}
                           />
                         </label>
+                        <label className={`${styles.field} ${styles.fieldFull}`}>
+                          <span className={styles.fieldLabel}>Allowed JWT Algorithms (JWT_ALLOWED_ALGS)</span>
+                          <select
+                            className={styles.select}
+                            value={jwtAllowedAlgs}
+                            onChange={(e) => setJwtAllowedAlgs(e.target.value as JwtAllowedAlgs)}
+                          >
+                            <option value="EdDSA,ES256,RS256">EdDSA,ES256,RS256 (default, broad IdP support)</option>
+                            <option value="EdDSA,ES256">EdDSA,ES256 (T1: block RSA-2048 JWS)</option>
+                            <option value="RS256">RS256 only (T3: RSA-3072+ stopgap)</option>
+                          </select>
+                        </label>
                         {jwtConfigWarning && (
                           <p className={`${styles.warnNote} ${styles.fieldFull}`}>
                             {jwtConfigWarning}
@@ -1654,10 +1794,11 @@ ${optionLines.join('\n')}
                           <span>Require JWT claim kyc_verified: true (zero-code KYC gating)</span>
                         </label>
                         <p className={`${styles.helperNote} ${styles.fieldFull}`}>
-                          Generated config pins JWT_ALLOWED_ALGS=&quot;EdDSA,ES256&quot; to block
-                          RSA-2048 JWS (T1). Under a 256-bit ECC / CNSA 2.0 advisory (T3), prefer
-                          AUTH_MODE=&quot;apikey&quot; (constant-time SHA-256, zero ECC) or RSA-3072+
-                          RS256 rather than pinning EdDSA/ES256.
+                          Defaults to JWT_ALLOWED_ALGS=&quot;EdDSA,ES256,RS256&quot; (matching
+                          gateway runtime defaults). Choose &quot;EdDSA,ES256&quot; to block
+                          RSA-2048 JWS (T1), or under a 256-bit ECC / CNSA 2.0 advisory (T3) prefer
+                          AUTH_MODE=&quot;apikey&quot; (constant-time SHA-256, zero ECC) or pin
+                          &quot;RS256&quot; with RSA-3072+ issuer keys.
                         </p>
                       </>
                     )}
@@ -1969,6 +2110,18 @@ ${optionLines.join('\n')}
                         />
                       </label>
                       <label className={`${styles.field} ${styles.fieldFull}`}>
+                        <span className={styles.fieldLabel}>ALLOWED_ESCROW_SHARDS (optional 0..15 CSV; blank = all 16 shards)</span>
+                        <input
+                          className={`${styles.input} mono`}
+                          value={allowedEscrowShards}
+                          onChange={(e) => setAllowedEscrowShards(e.target.value)}
+                          placeholder="e.g. 0,1,2,3 (leave blank to allow all 16 shards 0..15)"
+                        />
+                        {allowedEscrowShardsError && (
+                          <span className={styles.errorNote}>{allowedEscrowShardsError}</span>
+                        )}
+                      </label>
+                      <label className={`${styles.field} ${styles.fieldFull}`}>
                         <span className={styles.fieldLabel}>ALLOWED_PRE_IX_RULES_JSON (discriminator lock array)</span>
                         <input
                           className={`${styles.input} mono`}
@@ -2019,7 +2172,7 @@ ${optionLines.join('\n')}
                           checked={enableAdminToken}
                           onChange={(e) => setEnableAdminToken(e.target.checked)}
                         />
-                        <span>Emit ADMIN_TOKEN secret (enables GET /v1/stats and POST /v1/admin/refill)</span>
+                        <span>Emit ADMIN_TOKEN / STATS_TOKEN secrets (GET /v1/stats and POST /v1/admin/refill)</span>
                       </label>
                       {enableHoldingsGate && (
                         <>
@@ -2029,8 +2182,11 @@ ${optionLines.join('\n')}
                               className={`${styles.input} mono`}
                               value={holdingsGateBucketSec}
                               onChange={(e) => setHoldingsGateBucketSec(e.target.value)}
-                              placeholder="300"
+                              placeholder="3600"
                             />
+                            {holdingsGateBucketSecError && (
+                              <span className={styles.errorNote}>{holdingsGateBucketSecError}</span>
+                            )}
                           </label>
                           <label className={styles.field}>
                             <span className={styles.fieldLabel}>Holdings maxRootAgeSlots</span>
@@ -2038,8 +2194,11 @@ ${optionLines.join('\n')}
                               className={`${styles.input} mono`}
                               value={holdingsGateMaxRootAgeSlots}
                               onChange={(e) => setHoldingsGateMaxRootAgeSlots(e.target.value)}
-                              placeholder="500"
+                              placeholder="Optional (disabled by default, e.g. 500)"
                             />
+                            {holdingsGateMaxRootAgeError && (
+                              <span className={styles.errorNote}>{holdingsGateMaxRootAgeError}</span>
+                            )}
                           </label>
                           <label className={styles.field}>
                             <span className={styles.fieldLabel}>Holdings maxSubProofs (1..8)</span>
@@ -2049,6 +2208,9 @@ ${optionLines.join('\n')}
                               onChange={(e) => setHoldingsGateMaxSubProofs(e.target.value)}
                               placeholder="4"
                             />
+                            {holdingsGateMaxSubProofsError && (
+                              <span className={styles.errorNote}>{holdingsGateMaxSubProofsError}</span>
+                            )}
                           </label>
                           <label className={styles.field}>
                             <span className={styles.fieldLabel}>Holdings maxProofAgeSec</span>
@@ -2056,8 +2218,11 @@ ${optionLines.join('\n')}
                               className={`${styles.input} mono`}
                               value={holdingsGateMaxProofAgeSec}
                               onChange={(e) => setHoldingsGateMaxProofAgeSec(e.target.value)}
-                              placeholder="600"
+                              placeholder="Optional (disabled by default, e.g. 600)"
                             />
+                            {holdingsGateMaxProofAgeError && (
+                              <span className={styles.errorNote}>{holdingsGateMaxProofAgeError}</span>
+                            )}
                           </label>
                           <label className={styles.field}>
                             <span className={styles.fieldLabel}>Holdings rateLimitPerMin (per proof)</span>
@@ -2067,6 +2232,9 @@ ${optionLines.join('\n')}
                               onChange={(e) => setHoldingsGateRateLimitPerMin(e.target.value)}
                               placeholder="30"
                             />
+                            {holdingsGateRateLimitError && (
+                              <span className={styles.errorNote}>{holdingsGateRateLimitError}</span>
+                            )}
                           </label>
                           <label className={styles.field}>
                             <span className={styles.fieldLabel}>Pre-pairing IP verify limit / min</span>
@@ -2076,6 +2244,9 @@ ${optionLines.join('\n')}
                               onChange={(e) => setHoldingsGateVerifyPerIpPerMin(e.target.value)}
                               placeholder="60"
                             />
+                            {holdingsGateVerifyPerIpError && (
+                              <span className={styles.errorNote}>{holdingsGateVerifyPerIpError}</span>
+                            )}
                           </label>
                           <label className={`${styles.checkRow} ${styles.fieldFull}`}>
                             <input
@@ -2420,7 +2591,7 @@ ${optionLines.join('\n')}
                 </p>
                 <div className={shell.cellFoot}>
                   <span className="mono" style={{ fontSize: '13px', color: 'var(--ink-muted)' }}>
-                    npx @audren-xyz/gateway-conformance
+                    npx --yes @audren-xyz/gateway-conformance
                   </span>
                 </div>
               </article>

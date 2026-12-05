@@ -19,6 +19,8 @@ import {
   CU_LIMIT_TRANSACT_FULL_EXIT,
   CU_LIMIT_TRANSACT_PRIVATE,
   CU_LIMIT_TRANSACT_WITHDRAW,
+  DEPOSIT_FLAG_FEE_FROM_AMOUNT,
+  DEPOSIT_FLAG_SEPARATE_RENT_PAYER,
   MEMO_ENTRY_WIRE_LEN,
   NUM_LANES,
   PROTOCOL_VERSION,
@@ -54,6 +56,7 @@ import {
   buildTransactInstruction,
   buildTripSoundnessCanaryInstruction,
   buildWitnessFromFrozenSubsiblings,
+  bytesEqual,
   computeMerkleRoot4Ary,
   computeNoteCommitment,
   computeSubtree256Root,
@@ -86,7 +89,12 @@ import {
   deriveAssociatedTokenAddressSync,
   deriveEscrowPdaSync,
 } from '@audren-xyz/sdk'
-import { AudrenWasmProver, dummyInputWitness, dummyOutputWitness } from '../lib/audren-prover'
+import {
+  AudrenWasmProver,
+  dummyInputWitness,
+  dummyOutputWitness,
+  proveJoinsplitInBrowser,
+} from '../lib/audren-prover'
 import { AUDREN, getPool0LookupTable } from '../lib/protocol'
 import { compileKitV0Transaction, verifySignedTransactionMessageIntegrity } from '../lib/solana-wallet'
 import {
@@ -183,7 +191,7 @@ async function main() {
     )
   }
   // actualWasmSha was already verified fail-closed against prover-worker.js CANONICAL_WASM_SHA256 above;
-  // pass verifyWasmHash: false so apps/web works cleanly before @audren-xyz/sdk@1.7.0 is published to npm.
+  // verifyWasmHash: false keeps this script resilient if a future WASM rebuild precedes an npm SDK bump.
   const prover = await AudrenWasmProver.init({ wasmBytes, pkCompressed, verifyWasmHash: false })
   const ctxHash = computeTransactCtxHash({
     poolId: 0,
@@ -199,8 +207,7 @@ async function main() {
     relayerFeeAmount: 0n,
     memosBytes: memo,
   })
-  const t0 = performance.now()
-  const proved = prover.proveJoinsplit({
+  const sampleWitness = {
     superRoot,
     txAssetId: assetId,
     publicAssetId: 0n,
@@ -219,16 +226,76 @@ async function main() {
         merklePath: path,
       },
       dummyInputWitness(keys.spendSk, assetId, 11n),
+    ] as [
+      {
+        isDummy: false
+        spendSk: bigint
+        tweak: bigint
+        assetId: bigint
+        amount: bigint
+        blinding: bigint
+        merklePath: typeof path
+      },
+      ReturnType<typeof dummyInputWitness>,
     ],
     outputs: [
       { stealthOwner, assetId, amount, blinding },
       dummyOutputWitness(assetId, 12n),
       dummyOutputWitness(assetId, 13n),
+    ] as [
+      { stealthOwner: bigint; assetId: bigint; amount: bigint; blinding: bigint },
+      ReturnType<typeof dummyOutputWitness>,
+      ReturnType<typeof dummyOutputWitness>,
     ],
-  })
+  }
+  const t0 = performance.now()
+  const proved = prover.proveJoinsplit(sampleWitness)
   const ms = Math.round(performance.now() - t0)
   if (proved.proof192.byteLength !== 192) {
     throw new Error(`Expected 192-byte Groth16 proof, got ${proved.proof192.byteLength}`)
+  }
+
+  // Empirical regression test: proveJoinsplitInBrowser transfers wb.buffer & s.buffer
+  // to the Web Worker (genuinely detaching both ArrayBuffers via structuredClone transfer).
+  // The finally block MUST NOT throw TypeError when attempting to zero detached TypedArrays.
+  {
+    const g = globalThis as unknown as { Worker?: typeof Worker }
+    const origWorker = g.Worker
+    let detachedWitnessObserved = false
+    let detachedSeedObserved = false
+    class StructuredCloneTransferMockWorker {
+      onmessage: ((ev: MessageEvent) => void) | null = null
+      onerror: ((ev: ErrorEvent) => void) | null = null
+      onmessageerror: (() => void) | null = null
+      postMessage(msg: { id: number; witnessBytes?: Uint8Array; seed32?: Uint8Array }, transfer?: Transferable[]) {
+        const cloned = structuredClone(msg, transfer ? { transfer } : undefined)
+        detachedWitnessObserved = (msg.witnessBytes?.byteLength ?? -1) === 0
+        detachedSeedObserved = (msg.seed32?.byteLength ?? -1) === 0
+        queueMicrotask(() => {
+          this.onmessage?.({
+            data: { id: cloned.id, ok: true, result: proved, elapsedMs: 12 },
+          } as MessageEvent)
+        })
+      }
+      terminate() {}
+    }
+    try {
+      g.Worker = StructuredCloneTransferMockWorker as unknown as typeof Worker
+      const browserProved = await proveJoinsplitInBrowser(sampleWitness, new Uint8Array(32).fill(0x55))
+      if (!detachedWitnessObserved || !detachedSeedObserved) {
+        throw new Error('Expected structuredClone transfer to genuinely detach witnessBytes and seed32 ArrayBuffers')
+      }
+      if (
+        browserProved.result.proof192.byteLength !== 192 ||
+        !bytesEqual(browserProved.result.proof192, proved.proof192) ||
+        browserProved.elapsedMs !== 12
+      ) {
+        throw new Error('proveJoinsplitInBrowser returned mismatched proof after detached buffer transfer')
+      }
+    } finally {
+      if (origWorker === undefined) delete g.Worker
+      else g.Worker = origWorker
+    }
   }
 
   const sdpOk = verifySelectiveDisclosureProof(
@@ -1610,6 +1677,109 @@ async function main() {
       )
       if (lhRes.status !== 200) {
         throw new Error(`Expected 200 for Deposit + Phantom Lighthouse on /api/rpc/send, got ${lhRes.status}`)
+      }
+
+      // Regression: Deposit with unsupported flag bit (0x40) MUST be rejected by /api/rpc/send
+      const badFlagDepData = new Uint8Array(testDepIx.data)
+      badFlagDepData[6] = 0x40
+      const badFlagWire = compileKitV0Transaction({
+        feePayer: testFeePayer,
+        recentBlockhash: '11111111111111111111111111111111',
+        lastValidBlockHeight: 1n,
+        instructions: [{ ...testDepIx, data: badFlagDepData }],
+        computeUnitLimit: CU_LIMIT_DEPOSIT,
+        lookupTables: getPool0LookupTable('mainnet'),
+      })
+      const badFlagRes = await webWorker.fetch(
+        new Request('https://audren.xyz/api/rpc/send', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            origin: 'https://audren.xyz',
+            'sec-fetch-site': 'same-origin',
+          },
+          body: JSON.stringify({
+            cluster: 'mainnet',
+            transactionB64: Buffer.from(badFlagWire).toString('base64'),
+          }),
+        }),
+        { ...dummyEnv, MAINNET_RPC_URL: 'https://rpc.example.invalid' },
+      )
+      const badFlagText = await badFlagRes.text()
+      if (badFlagRes.status !== 403 || !/Unsupported Deposit flags/i.test(badFlagText)) {
+        throw new Error(`Expected 403 Unsupported Deposit flags for 0x40, got ${badFlagRes.status}: ${badFlagText}`)
+      }
+
+      // Regression: Deposit with mutually exclusive DEPOSIT_FLAG_SEPARATE_RENT_PAYER | DEPOSIT_FLAG_FEE_FROM_AMOUNT MUST be rejected
+      const badComboDepData = new Uint8Array(testDepIx.data)
+      badComboDepData[6] = DEPOSIT_FLAG_SEPARATE_RENT_PAYER | DEPOSIT_FLAG_FEE_FROM_AMOUNT
+      const badComboWire = compileKitV0Transaction({
+        feePayer: testFeePayer,
+        recentBlockhash: '11111111111111111111111111111111',
+        lastValidBlockHeight: 1n,
+        instructions: [{ ...testDepIx, data: badComboDepData }],
+        computeUnitLimit: CU_LIMIT_DEPOSIT,
+        lookupTables: getPool0LookupTable('mainnet'),
+      })
+      const badComboRes = await webWorker.fetch(
+        new Request('https://audren.xyz/api/rpc/send', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            origin: 'https://audren.xyz',
+            'sec-fetch-site': 'same-origin',
+          },
+          body: JSON.stringify({
+            cluster: 'mainnet',
+            transactionB64: Buffer.from(badComboWire).toString('base64'),
+          }),
+        }),
+        { ...dummyEnv, MAINNET_RPC_URL: 'https://rpc.example.invalid' },
+      )
+      const badComboText = await badComboRes.text()
+      if (badComboRes.status !== 403 || !/mutually exclusive/i.test(badComboText)) {
+        throw new Error(
+          `Expected 403 mutually exclusive for SEPARATE_RENT_PAYER | FEE_FROM_AMOUNT, got ${badComboRes.status}: ${badComboText}`,
+        )
+      }
+
+      // Regression: Deposit with DEPOSIT_FLAG_SEPARATE_RENT_PAYER (0x10) has rent_payer at slot 14 (NOT a TransferHook account).
+      // High priority fee must NOT trigger external-CPI cap falsely, and screening MUST screen slot 14 as a non-hook signer.
+      const rentPayerBytes = new Uint8Array(32).fill(0x9a)
+      const sepRentDepData = new Uint8Array(testDepIx.data)
+      sepRentDepData[6] = DEPOSIT_FLAG_SEPARATE_RENT_PAYER
+      const sepRentAccounts = [
+        ...testDepIx.accounts.slice(0, 14),
+        { pubkey: rentPayerBytes, isSigner: true, isWritable: true },
+      ]
+      const sepRentWire = compileKitV0Transaction({
+        feePayer: testFeePayer,
+        recentBlockhash: '11111111111111111111111111111111',
+        lastValidBlockHeight: 1n,
+        instructions: [{ ...testDepIx, accounts: sepRentAccounts, data: sepRentDepData }],
+        computeUnitLimit: CU_LIMIT_DEPOSIT,
+        priorityMicroLamportsPerCu: 2_000_000n,
+        lookupTables: getPool0LookupTable('mainnet'),
+      })
+      const sepRentOkRes = await webWorker.fetch(
+        new Request('https://audren.xyz/api/rpc/send', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            origin: 'https://audren.xyz',
+            'sec-fetch-site': 'same-origin',
+          },
+          body: JSON.stringify({
+            cluster: 'mainnet',
+            transactionB64: Buffer.from(sepRentWire).toString('base64'),
+          }),
+        }),
+        { ...dummyEnv, MAINNET_RPC_URL: 'https://rpc.example.invalid' },
+      )
+      if (sepRentOkRes.status !== 200) {
+        throw new Error(
+          `Expected 200 for Deposit with DEPOSIT_FLAG_SEPARATE_RENT_PAYER (rent_payer must not be misclassified as TransferHook), got ${sepRentOkRes.status}: ${await sepRentOkRes.text()}`,
+        )
       }
     } finally {
       globalThis.fetch = origFetchLh

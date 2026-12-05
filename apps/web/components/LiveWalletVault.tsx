@@ -3146,21 +3146,31 @@ export function LiveWalletVault({
         if (!origin) return
         const nextMode = gatewayAuthRef.current.origin === origin ? gatewayAuthRef.current.mode : 'none'
         const nextTok = gatewayAuthRef.current.origin === origin ? gatewayAuthRef.current.token : ''
+        const hasValidAuth = nextMode !== 'none' && Boolean(nextTok.trim())
+        const commitMode = hasValidAuth ? nextMode : 'none'
+        const commitTok = hasValidAuth ? nextTok : ''
         gatewayAuthRef.current = {
-          mode: nextMode,
-          token: nextTok,
+          mode: commitMode,
+          token: commitTok,
           holdingsProof: normalized,
           origin,
         }
+        setGatewayAuthMode(commitMode)
+        setGatewayAuthToken(commitTok)
         setGatewayHoldingsProof(normalized)
+        setGatewayAuthModeDraft(commitMode)
+        setGatewayAuthTokenDraft(commitTok)
         setGatewayHoldingsProofDraft(normalized)
         setGatewayAuthDraftDirty(false)
-        try {
-          window.sessionStorage.setItem(GATEWAY_AUTH_ORIGIN_SESSION_KEY, origin)
-          window.sessionStorage.setItem(GATEWAY_HOLDINGS_PROOF_SESSION_KEY, normalized)
-        } catch {
-          // Ignore storage unavailability
+        if (hasValidAuth) {
+          safeStorageSet('session', GATEWAY_AUTH_MODE_SESSION_KEY, commitMode)
+          safeStorageSet('session', GATEWAY_AUTH_TOKEN_SESSION_KEY, commitTok)
+        } else {
+          safeStorageRemove('session', GATEWAY_AUTH_MODE_SESSION_KEY)
+          safeStorageRemove('session', GATEWAY_AUTH_TOKEN_SESSION_KEY)
         }
+        safeStorageSet('session', GATEWAY_AUTH_ORIGIN_SESSION_KEY, origin)
+        safeStorageSet('session', GATEWAY_HOLDINGS_PROOF_SESSION_KEY, normalized)
         relayInfoCacheRef.current = null
         setGatewayAuthEpoch((v) => v + 1)
         setStatusMsg('Attached Mode 3 VIP holdings proof to active Gateway for this session.')

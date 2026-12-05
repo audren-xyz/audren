@@ -823,6 +823,11 @@ fn random_fr<R: RngCore + CryptoRng>(rng: &mut R) -> Fr {
 /// - Dummy output commitments use fresh random `stealth_owner` and `blinding` scalars completely
 ///   independent of `keys`.
 fn validate_balance_proof_keys(keys: &AudrenKeys) -> Result<(), ClientError> {
+    if keys.spend_sk == Fr::from(0u64) {
+        return Err(ClientError::InvalidProofInput(
+            "keys.spend_sk must be non-zero",
+        ));
+    }
     let expected_nk = audren_circuits::note::derive_nullifier_key(keys.spend_sk);
     let expected_nk_bytes = zeroize::Zeroizing::new(fr_to_be_bytes(&expected_nk));
     crate::keys::validate_nk(&expected_nk_bytes)?;
@@ -1165,6 +1170,10 @@ pub fn prove_threshold_balance_from_store<R: RngCore + CryptoRng>(
                 && n.amount > 0
                 && n.pool_id == params.pool_id
                 && n.mint == params.mint
+                && root_history
+                    .latest_lane_counts
+                    .get(n.lane_id as usize)
+                    .is_some_and(|&cnt| n.leaf_index < cnt)
                 && excluded
                     .as_ref()
                     .is_none_or(|set| !set.contains(&n.nullifier))
@@ -1480,6 +1489,9 @@ pub fn balance_proof_rpc_accounts(
                 }
                 continue;
             }
+            if fr_from_be_bytes_strict(&nf).is_none() {
+                return Err(ClientError::InvalidFieldElement);
+            }
             if !seen.insert(nf) {
                 return Err(ClientError::InvalidProofInput(
                     "duplicate nullifier across balance proof",
@@ -1527,17 +1539,62 @@ fn lookup_root_in_history(
     None
 }
 
+fn check_root_age_at_slot(
+    provenance: &VerifiedRootProvenance,
+    verified_at_slot: Option<u64>,
+    max_root_age_slots: Option<u64>,
+) -> Result<(), ClientError> {
+    if let Some(max_age) = max_root_age_slots {
+        let ref_slot = match verified_at_slot {
+            Some(s) if s > 0 => s,
+            _ => {
+                return Err(ClientError::InvalidProofInput(
+                    "verified_at_slot (> 0) is required when max_root_age_slots is set",
+                ));
+            }
+        };
+        if provenance
+            .archived_slot
+            .is_some_and(|archived_slot| archived_slot > ref_slot)
+        {
+            return Err(ClientError::InvalidProofInput(
+                "root_slot exceeds verified_at_slot",
+            ));
+        }
+        let age = ref_slot
+            .checked_sub(provenance.root_slot)
+            .ok_or(ClientError::InvalidProofInput(
+                "root_slot exceeds verified_at_slot",
+            ))?;
+        if age > max_age {
+            return Err(ClientError::InvalidProofInput(
+                "super_root exceeds max_root_age_slots",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Complete live solvency verification of a Mode 3 `ThresholdBalanceProof` against fetched Solana
 /// account state, supporting both live `GlobalRootHistory` (`AUD1RT01`) AND permanent
 /// `RootCheckpoint` (`AUD1CP01`) PDAs created by `ArchiveRoot` (`TAG_ARCHIVE_ROOT = 0x0A`).
 ///
+/// **Caller security requirements (owner checks):**
+/// - Callers MUST enforce `account.owner == expected.program_id` before passing
+///   `root_history_account_data` (`Some(bytes)`) or any `checkpoint_accounts[i]` (`Some(bytes)`)
+///   so attacker-owned accounts with forged bytes cannot be accepted.
+/// - Callers MUST compute each `nullifier_account_exists[i]` with an owner check on 0-byte
+///   `NullifierPDA`s: `exists = acc.map(|a| a.owner == program_id).unwrap_or(false)` (a spoofed
+///   System-owned 0-byte account MUST NOT count as spent, and a valid Audren-owned 0-byte
+///   `NullifierPDA` MUST count as spent).
+///
 /// - Pass `checkpoint_accounts` ordered identically to `balance_proof_rpc_accounts(proof)?.checkpoint_pdas`
 ///   (or empty `&[]` to require live `GlobalRootHistory` only).
-/// - Each checkpoint entry MUST only be `Some(bytes)` when the fetched Solana account is owned by
-///   `proof.program_id` (preventing attacker-owned spoofed accounts).
 /// - `verified_at_slot`: pass the RPC `result.context.slot` (from `getMultipleAccounts` at
-///   `commitment = "finalized"`); when `max_root_age_slots` is set, age is measured against
-///   `verified_at_slot.unwrap_or(rh.latest_slot) - root_slot`.
+///   `commitment = "finalized"`). Whenever `max_root_age_slots` is `Some(...)`, `verified_at_slot`
+///   MUST be `Some(ref_slot)` with `ref_slot > 0` (no silent fallback to `GlobalRootHistory.latest_slot`,
+///   which stays stale on quiet or paused pools), and both `root_slot <= ref_slot` and
+///   `archived_slot <= ref_slot` are enforced via checked subtraction.
 pub fn verify_threshold_balance_proof_on_chain_with_checkpoints(
     proof: &ThresholdBalanceProof,
     expected: &BalanceProofVerifyExpectation,
@@ -1563,6 +1620,9 @@ pub fn verify_threshold_balance_proof_on_chain_with_checkpoints(
         ));
     }
 
+    let expected_program_addr = Address::new_from_array(expected.program_id);
+    let (_, expected_roots_bump) = derive_roots_pda(&expected_program_addr, summary.pool_id);
+
     let rh = match root_history_account_data {
         Some(bytes) => {
             let decoded = GlobalRootHistory::decode_boxed(bytes).ok_or(
@@ -1571,6 +1631,11 @@ pub fn verify_threshold_balance_proof_on_chain_with_checkpoints(
             if decoded.pool_id != summary.pool_id {
                 return Err(ClientError::InvalidProofInput(
                     "GlobalRootHistory pool_id mismatch",
+                ));
+            }
+            if decoded.bump != expected_roots_bump {
+                return Err(ClientError::InvalidProofInput(
+                    "GlobalRootHistory bump mismatch",
                 ));
             }
             Some(decoded)
@@ -1588,16 +1653,22 @@ pub fn verify_threshold_balance_proof_on_chain_with_checkpoints(
             let cp = RootCheckpoint::decode(cp_bytes).ok_or(ClientError::InvalidEncoding(
                 "invalid RootCheckpoint account data",
             ))?;
+            let (_, expected_cp_bump) =
+                derive_root_checkpoint_pda(&expected_program_addr, summary.pool_id, expected_root);
             if cp.pool_id != summary.pool_id || cp.super_root != *expected_root {
                 return Err(ClientError::InvalidProofInput(
                     "RootCheckpoint pool_id or super_root mismatch",
+                ));
+            }
+            if cp.bump != expected_cp_bump {
+                return Err(ClientError::InvalidProofInput(
+                    "RootCheckpoint bump mismatch",
                 ));
             }
             decoded_checkpoints.insert(*expected_root, cp);
         }
     }
 
-    let reference_slot = verified_at_slot.or_else(|| rh.as_ref().map(|r| r.latest_slot));
     let mut roots = Vec::with_capacity(summary.super_roots.len());
     for &(ring_kind, ring_idx, ref root) in &summary.super_roots {
         let provenance = if let Some(slot) = rh
@@ -1623,16 +1694,7 @@ pub fn verify_threshold_balance_proof_on_chain_with_checkpoints(
             ));
         };
 
-        if let Some(max_age) = max_root_age_slots {
-            let ref_slot = reference_slot.ok_or(ClientError::InvalidProofInput(
-                "verified_at_slot or GlobalRootHistory required for max_root_age_slots",
-            ))?;
-            if ref_slot.saturating_sub(provenance.root_slot) > max_age {
-                return Err(ClientError::InvalidProofInput(
-                    "super_root exceeds max_root_age_slots",
-                ));
-            }
-        }
+        check_root_age_at_slot(&provenance, verified_at_slot, max_root_age_slots)?;
         roots.push(provenance);
     }
 
@@ -1650,13 +1712,18 @@ pub fn verify_threshold_balance_proof_on_chain_with_checkpoints(
 }
 
 /// Complete live solvency verification of a Mode 3 `ThresholdBalanceProof` against fetched
-/// `GlobalRootHistory` and `NullifierPDA` state (delegates to
-/// [`verify_threshold_balance_proof_on_chain_with_checkpoints`] with no checkpoint fallback).
-pub fn verify_threshold_balance_proof_on_chain(
+/// `GlobalRootHistory` and `NullifierPDA` state at an explicit RPC `verified_at_slot`
+/// (delegates to [`verify_threshold_balance_proof_on_chain_with_checkpoints`] with no checkpoint
+/// fallback).
+///
+/// Use this function (or [`verify_threshold_balance_proof_on_chain_with_checkpoints`]) with
+/// `verified_at_slot = Some(context_slot)` (`> 0`) whenever `max_root_age_slots` is `Some(...)`.
+pub fn verify_threshold_balance_proof_on_chain_at_slot(
     proof: &ThresholdBalanceProof,
     expected: &BalanceProofVerifyExpectation,
     root_history_account_data: &[u8],
     nullifier_account_exists: &[bool],
+    verified_at_slot: Option<u64>,
     max_root_age_slots: Option<u64>,
 ) -> Result<VerifiedBalanceProofSummary, ClientError> {
     verify_threshold_balance_proof_on_chain_with_checkpoints(
@@ -1665,10 +1732,37 @@ pub fn verify_threshold_balance_proof_on_chain(
         Some(root_history_account_data),
         &[],
         nullifier_account_exists,
-        None,
+        verified_at_slot,
         max_root_age_slots,
     )
     .map(|res| res.summary)
+}
+
+/// Complete live solvency verification of a Mode 3 `ThresholdBalanceProof` against fetched
+/// `GlobalRootHistory` and `NullifierPDA` state (delegates to
+/// [`verify_threshold_balance_proof_on_chain_at_slot`] with `verified_at_slot = None`).
+///
+/// **Important (`max_root_age_slots`):** Because this convenience wrapper does not accept a live
+/// RPC `verified_at_slot`, passing `max_root_age_slots = Some(...)` fails closed. Pass
+/// `max_root_age_slots = None` here to verify `GlobalRootHistory` membership without a slot-age
+/// cap, or call [`verify_threshold_balance_proof_on_chain_at_slot`] /
+/// [`verify_threshold_balance_proof_on_chain_with_checkpoints`] with `verified_at_slot = Some(slot)`
+/// (`> 0`) when enforcing `max_root_age_slots`.
+pub fn verify_threshold_balance_proof_on_chain(
+    proof: &ThresholdBalanceProof,
+    expected: &BalanceProofVerifyExpectation,
+    root_history_account_data: &[u8],
+    nullifier_account_exists: &[bool],
+    max_root_age_slots: Option<u64>,
+) -> Result<VerifiedBalanceProofSummary, ClientError> {
+    verify_threshold_balance_proof_on_chain_at_slot(
+        proof,
+        expected,
+        root_history_account_data,
+        nullifier_account_exists,
+        None,
+        max_root_age_slots,
+    )
 }
 
 /// Per-asset requirement inside a multi-asset Mode 3 portfolio verification (`>= X SOL AND >= Y USDC`).
@@ -1706,7 +1800,7 @@ impl PortfolioHoldingsExpectation {
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
-            .unwrap_or(0);
+            .unwrap_or(u64::MAX);
         Self {
             program_id: AUDREN_PROGRAM_ID,
             pool_id: 0,
@@ -1752,8 +1846,10 @@ pub struct VerifiedPortfolioHoldingsResult {
     pub claims: Vec<OnChainBalanceProofResult>,
 }
 
-/// Derive the deduplicated `[GlobalRootHistory, ...unique RootCheckpoints, ...unique NullifierPDAs]`
+/// Derive the deduplicated `[GlobalRootHistory, ...unique RootCheckpoints, ...NullifierPDAs]`
 /// across an entire multi-asset Mode 3 portfolio for single-batch `getMultipleAccounts` verification.
+///
+/// Rejects duplicate mints and duplicate non-zero nullifiers across `proofs`.
 pub fn portfolio_balance_proof_rpc_accounts(
     proofs: &[ThresholdBalanceProof],
 ) -> Result<PortfolioBalanceProofRpcAccounts, ClientError> {
@@ -1766,12 +1862,19 @@ pub fn portfolio_balance_proof_rpc_accounts(
     let expected_program_id = proofs[0].program_id.as_str();
     let expected_pool_id = proofs[0].pool_id;
 
+    let mut seen_mints = HashSet::<[u8; 32]>::with_capacity(proofs.len());
     let mut seen_roots = HashSet::<[u8; 32]>::new();
     let mut checkpoint_pdas = Vec::new();
     let mut seen_nfs = HashSet::<[u8; 32]>::new();
     let mut nullifier_pdas = Vec::new();
 
     for (idx, proof) in proofs.iter().enumerate() {
+        let mint = parse_pubkey_b58(&proof.mint)?;
+        if !seen_mints.insert(mint) {
+            return Err(ClientError::InvalidProofInput(
+                "duplicate mint across portfolio proofs",
+            ));
+        }
         let accs = if idx == 0 {
             first.clone()
         } else {
@@ -1788,9 +1891,12 @@ pub fn portfolio_balance_proof_rpc_accounts(
             }
         }
         for (nf, pda) in accs.nullifier_pdas {
-            if seen_nfs.insert(nf) {
-                nullifier_pdas.push((nf, pda));
+            if !seen_nfs.insert(nf) {
+                return Err(ClientError::InvalidProofInput(
+                    "duplicate nullifier across portfolio proofs",
+                ));
             }
+            nullifier_pdas.push((nf, pda));
         }
     }
 
@@ -1803,14 +1909,24 @@ pub fn portfolio_balance_proof_rpc_accounts(
 
 /// Complete live solvency verification of a multi-asset Mode 3 portfolio (`>= X SOL AND >= Y USDC`)
 /// against ONE batched Solana `getMultipleAccounts` fetch (`GlobalRootHistory`, deduplicated
-/// `RootCheckpoint` PDAs, and deduplicated `NullifierPDA`s ordered identically to
+/// `RootCheckpoint` PDAs, and unique `NullifierPDA`s ordered identically to
 /// [`portfolio_balance_proof_rpc_accounts`]).
 ///
-/// 1. Verifies every Groth16 sub-proof offline fail-fast before decoding on-chain state.
+/// **Caller security requirements (owner checks):**
+/// - Callers MUST enforce `account.owner == expected.program_id` before passing
+///   `root_history_account_data` (`Some(bytes)`) or any `checkpoint_accounts[i]` (`Some(bytes)`)
+///   so attacker-owned accounts with forged bytes cannot be accepted.
+/// - Callers MUST compute each `nullifier_account_exists[i]` with an owner check on 0-byte
+///   `NullifierPDA`s: `exists = acc.map(|a| a.owner == program_id).unwrap_or(false)`.
+///
+/// 1. Verifies every Groth16 sub-proof offline fail-fast before decoding on-chain state and rejects
+///    duplicate mints or duplicate nullifiers across claims.
 /// 2. Matches proofs 1:1 against distinct `expected.claims` mints (regardless of input proof order).
-/// 3. Decodes `GlobalRootHistory` and unique `RootCheckpoint` PDAs once, enforces fail-closed
-///    `max_root_age_slots` (requiring `verified_at_slot` or `GlobalRootHistory`), verifies every
-///    backing `NullifierPDA` is unspent, and returns verified claims aligned 1:1 with `expected.claims`.
+/// 3. Decodes `GlobalRootHistory` and unique `RootCheckpoint` PDAs once (verifying canonical PDA
+///    bumps), enforces fail-closed `max_root_age_slots` (strictly requiring
+///    `verified_at_slot = Some(slot)` with `slot > 0` and checked subtraction against both
+///    `root_slot` and checkpoint `archived_slot`), verifies every backing `NullifierPDA` is unspent,
+///    and returns verified claims aligned 1:1 with `expected.claims`.
 pub fn verify_portfolio_holdings_on_chain_with_checkpoints(
     proofs: &[ThresholdBalanceProof],
     expected: &PortfolioHoldingsExpectation,
@@ -1842,9 +1958,10 @@ pub fn verify_portfolio_holdings_on_chain_with_checkpoints(
         }
     }
 
-    // Step 1: Fail-fast offline Groth16 verification + 1:1 mint matching before on-chain decoding.
+    // Step 1: Fail-fast offline Groth16 verification + 1:1 mint matching + cross-claim nullifier uniqueness.
     let mut matched_summaries: Vec<Option<VerifiedBalanceProofSummary>> =
         vec![None; expected.claims.len()];
+    let mut seen_portfolio_nullifiers = HashSet::<[u8; 32]>::new();
     for proof in proofs {
         let mint = parse_pubkey_b58(&proof.mint)?;
         let &claim_idx = claim_by_mint
@@ -1870,6 +1987,13 @@ pub fn verify_portfolio_holdings_on_chain_with_checkpoints(
             max_sub_proofs: claim.max_sub_proofs.unwrap_or(expected.max_sub_proofs),
         };
         let summary = verify_threshold_balance_proof_crypto(proof, &claim_exp)?;
+        for &nf in &summary.unique_nullifiers {
+            if !seen_portfolio_nullifiers.insert(nf) {
+                return Err(ClientError::InvalidProofInput(
+                    "duplicate nullifier across portfolio proofs",
+                ));
+            }
+        }
         matched_summaries[claim_idx] = Some(summary);
     }
 
@@ -1888,6 +2012,9 @@ pub fn verify_portfolio_holdings_on_chain_with_checkpoints(
         ));
     }
 
+    let expected_program_addr = Address::new_from_array(expected.program_id);
+    let (_, expected_roots_bump) = derive_roots_pda(&expected_program_addr, expected.pool_id);
+
     let rh = match root_history_account_data {
         Some(bytes) => {
             let decoded = GlobalRootHistory::decode_boxed(bytes).ok_or(
@@ -1896,6 +2023,11 @@ pub fn verify_portfolio_holdings_on_chain_with_checkpoints(
             if decoded.pool_id != expected.pool_id {
                 return Err(ClientError::InvalidProofInput(
                     "GlobalRootHistory pool_id mismatch",
+                ));
+            }
+            if decoded.bump != expected_roots_bump {
+                return Err(ClientError::InvalidProofInput(
+                    "GlobalRootHistory bump mismatch",
                 ));
             }
             Some(decoded)
@@ -1915,9 +2047,16 @@ pub fn verify_portfolio_holdings_on_chain_with_checkpoints(
         if let Some(Some(raw)) = checkpoint_accounts.get(idx) {
             let cp = RootCheckpoint::decode(raw)
                 .ok_or(ClientError::InvalidEncoding("invalid RootCheckpoint account data"))?;
+            let (_, expected_cp_bump) =
+                derive_root_checkpoint_pda(&expected_program_addr, expected.pool_id, &expected_root);
             if cp.pool_id != expected.pool_id || cp.super_root != expected_root {
                 return Err(ClientError::InvalidProofInput(
                     "RootCheckpoint pool_id or super_root mismatch",
+                ));
+            }
+            if cp.bump != expected_cp_bump {
+                return Err(ClientError::InvalidProofInput(
+                    "RootCheckpoint bump mismatch",
                 ));
             }
             decoded_checkpoints.insert(expected_root, cp);
@@ -1934,7 +2073,6 @@ pub fn verify_portfolio_holdings_on_chain_with_checkpoints(
         nf_exists_map.insert(*nf, exists);
     }
 
-    let reference_slot = verified_at_slot.or_else(|| rh.as_ref().map(|r| r.latest_slot));
     let mut verified_claims = Vec::with_capacity(expected.claims.len());
 
     for opt_summary in matched_summaries {
@@ -1966,16 +2104,7 @@ pub fn verify_portfolio_holdings_on_chain_with_checkpoints(
                 ));
             };
 
-            if let Some(max_age) = max_root_age_slots {
-                let ref_slot = reference_slot.ok_or(ClientError::InvalidProofInput(
-                    "verified_at_slot or GlobalRootHistory required for max_root_age_slots",
-                ))?;
-                if ref_slot.saturating_sub(provenance.root_slot) > max_age {
-                    return Err(ClientError::InvalidProofInput(
-                        "super_root exceeds max_root_age_slots",
-                    ));
-                }
-            }
+            check_root_age_at_slot(&provenance, verified_at_slot, max_root_age_slots)?;
             roots.push(provenance);
         }
 
@@ -2341,21 +2470,40 @@ mod tests {
 
         let rpc_accs = balance_proof_rpc_accounts(&bundle_proof).unwrap();
         assert_eq!(rpc_accs.nullifier_pdas.len(), 4);
-        verify_threshold_balance_proof_on_chain(
+        // Fail closed when max_root_age_slots is set without an explicit verified_at_slot (> 0)
+        assert!(verify_threshold_balance_proof_on_chain(
             &bundle_proof,
             &exp,
             &rh_buf,
             &[false, false, false, false],
             Some(50),
         )
-        .expect("live unspent verification passes");
+        .is_err());
+        verify_threshold_balance_proof_on_chain(
+            &bundle_proof,
+            &exp,
+            &rh_buf,
+            &[false, false, false, false],
+            None,
+        )
+        .expect("live unspent verification without age cap passes");
+        verify_threshold_balance_proof_on_chain_at_slot(
+            &bundle_proof,
+            &exp,
+            &rh_buf,
+            &[false, false, false, false],
+            Some(120),
+            Some(50),
+        )
+        .expect("live unspent verification with explicit verified_at_slot passes");
 
         // Negative: spent note MUST fail!
-        assert!(verify_threshold_balance_proof_on_chain(
+        assert!(verify_threshold_balance_proof_on_chain_at_slot(
             &bundle_proof,
             &exp,
             &rh_buf,
             &[false, true, false, false],
+            Some(120),
             Some(50),
         )
         .is_err());
@@ -2540,11 +2688,12 @@ mod tests {
         );
         // P0-2 regression: default `BalanceProofVerifyExpectation::new` enforces wall-clock expiry!
         assert!(exp.now_unix.is_some());
-        let summary = verify_threshold_balance_proof_on_chain(
+        let summary = verify_threshold_balance_proof_on_chain_at_slot(
             &proof,
             &exp,
             &rh_buf,
             &vec![false; balance_proof_rpc_accounts(&proof).unwrap().nullifier_pdas.len()],
+            Some(96),
             Some(10),
         )
         .expect("on-chain verify");
@@ -2785,10 +2934,15 @@ mod tests {
         assert_eq!(res.claims[1].summary.mint, usdc_mint);
 
         // 4. Permanent RootCheckpoint-only verification (no GlobalRootHistory) + fail-closed max_root_age_slots
+        let (_, canonical_cp_bump) = derive_root_checkpoint_pda(
+            &Address::new_from_array(AUDREN_PROGRAM_ID),
+            0,
+            &super_root,
+        );
         let mut cp_buf = vec![0u8; ROOT_CHECKPOINT_LEN];
         cp_buf[0..8].copy_from_slice(&ROOT_CHECKPOINT_MAGIC);
         cp_buf[CP_OFF_VERSION] = PROTOCOL_VERSION;
-        cp_buf[CP_OFF_BUMP] = 250;
+        cp_buf[CP_OFF_BUMP] = canonical_cp_bump;
         cp_buf[CP_OFF_POOL_ID..CP_OFF_POOL_ID + 4].copy_from_slice(&0u32.to_le_bytes());
         cp_buf[CP_OFF_ROOT_SLOT..CP_OFF_ROOT_SLOT + 8].copy_from_slice(&500u64.to_le_bytes());
         cp_buf[CP_OFF_ARCHIVED_SLOT..CP_OFF_ARCHIVED_SLOT + 8].copy_from_slice(&520u64.to_le_bytes());
@@ -2844,5 +2998,278 @@ mod tests {
             Some(100),
         )
         .is_err());
+    }
+
+    #[test]
+    fn balance_proof_hardening_max_age_bumps_duplicate_nullifiers_ahead_notes_and_zero_sk() {
+        use audren_circuits::merkle::{compute_subtree_256_root, compute_super_root_4ary};
+        use audren_circuits::poseidon::poseidon4;
+        use audren_core::{
+            layout::{
+                CP_OFF_ARCHIVED_SLOT, CP_OFF_BUMP, CP_OFF_POOL_ID, CP_OFF_ROOT_SLOT,
+                CP_OFF_SUPER_ROOT, CP_OFF_VERSION, MEMO_PAYMENT_ID_LEN, ROOT_CHECKPOINT_LEN,
+                ROOT_CHECKPOINT_MAGIC, ROOTS_MAGIC, ROOT_HISTORY_LEN, RT_OFF_BUMP,
+                RT_OFF_EPOCH_COUNT, RT_OFF_EPOCH_CURSOR, RT_OFF_EPOCH_INTERVAL, RT_OFF_EPOCH_RING,
+                RT_OFF_LATEST_LANE_COUNTS, RT_OFF_LATEST_LANE_ROOTS, RT_OFF_LATEST_SLOT,
+                RT_OFF_LATEST_SUPER_ROOT, RT_OFF_POOL_ID, RT_OFF_SLOT_COUNT, RT_OFF_SLOT_CURSOR,
+                RT_OFF_SLOT_RING, RT_OFF_STABLE_LANE_COUNTS, RT_OFF_STABLE_LANE_ROOTS,
+                RT_OFF_STABLE_SLOT, RT_OFF_STABLE_SUPER_ROOT, RT_OFF_VERSION,
+            },
+            BN254_FR_MODULUS_BE, NUM_LANES, PROTOCOL_VERSION, WSOL_MINT, ZERO_HASHES_4ARY,
+        };
+        use crate::keys::DecryptedMemo;
+
+        let prover = AudrenProver::from_canonical_pk();
+        let keys = AudrenKeys::from_seed(&[0x55u8; 32]);
+        let fvk = keys.full_viewing_key();
+        let usdc_mint = [0x66u8; 32];
+        let chal = [0x88u8; 32];
+
+        // Build store with 2 SOL notes (leaf 0, leaf 2 ahead of root_history) and 1 USDC note (leaf 1).
+        // Root history only covers leaves 0..2 (`latest_lane_counts[0] = 2`), while store already
+        // contains leaf 2 (50 SOL) ahead of `root_history`!
+        let mut store = CompactWalletStore::new(0, 1);
+        let specs = [
+            (WSOL_MINT, 10_000_000_000u64, 301u64, 401u64),
+            (usdc_mint, 500_000_000u64, 302u64, 402u64),
+            (WSOL_MINT, 50_000_000_000u64, 303u64, 403u64), // leaf 2: ahead of root_history!
+        ];
+        let mut leaves = Vec::new();
+        for (i, (mint, amount, tw_v, bl_v)) in specs.into_iter().enumerate() {
+            let tw = Fr::from(tw_v);
+            let bl = Fr::from(bl_v);
+            let stealth = derive_stealth_owner(keys.spend_pk, tw);
+            let cm = compute_note_commitment(stealth, derive_asset_id(&mint), amount, bl);
+            let cm_be = fr_to_be_bytes(&cm);
+            leaves.push(cm);
+            let dec = DecryptedMemo {
+                tweak: tw,
+                blinding: bl,
+                amount,
+                mint,
+                memo_version: 1,
+                memo_flags: 0,
+                payment_id: [0u8; MEMO_PAYMENT_ID_LEN],
+                is_dynamic: false,
+            };
+            store.record_verified_memo(&fvk, 0, i as u64, &dec, cm_be).unwrap();
+        }
+        store.lanes[0].frontier_sub_seq = 0;
+        store.lanes[0].frontier_leaves = leaves.iter().map(fr_to_be_bytes).collect();
+
+        // Compute root_history covering ONLY the first 2 leaves (`count = 2`).
+        let mut lane0 = compute_subtree_256_root(&leaves[..2], 2);
+        for zero_be in ZERO_HASHES_4ARY.iter().take(18).skip(4) {
+            let z = fr_from_be_bytes_strict(zero_be).unwrap();
+            lane0 = poseidon4(lane0, z, z, z);
+        }
+        let z18 = fr_from_be_bytes_strict(&ZERO_HASHES_4ARY[18]).unwrap();
+        let mut lane_roots_fr = [z18; NUM_LANES];
+        lane_roots_fr[0] = lane0;
+        let super_root = fr_to_be_bytes(&compute_super_root_4ary(&lane_roots_fr));
+
+        let program_addr = Address::new_from_array(AUDREN_PROGRAM_ID);
+        let (_, roots_bump) = derive_roots_pda(&program_addr, 0);
+        let (_, cp_bump) = derive_root_checkpoint_pda(&program_addr, 0, &super_root);
+
+        let mut rh_buf = vec![0u8; ROOT_HISTORY_LEN];
+        rh_buf[0..8].copy_from_slice(&ROOTS_MAGIC);
+        rh_buf[RT_OFF_VERSION] = PROTOCOL_VERSION;
+        rh_buf[RT_OFF_BUMP] = roots_bump;
+        rh_buf[RT_OFF_POOL_ID..RT_OFF_POOL_ID + 4].copy_from_slice(&0u32.to_le_bytes());
+        rh_buf[RT_OFF_EPOCH_INTERVAL..RT_OFF_EPOCH_INTERVAL + 8].copy_from_slice(&32u64.to_le_bytes());
+        rh_buf[RT_OFF_STABLE_EPOCH_ID..RT_OFF_STABLE_EPOCH_ID + 8]
+            .copy_from_slice(&(500u64 / 32).to_le_bytes());
+        rh_buf[RT_OFF_LATEST_SLOT..RT_OFF_LATEST_SLOT + 8].copy_from_slice(&500u64.to_le_bytes());
+        rh_buf[RT_OFF_STABLE_SLOT..RT_OFF_STABLE_SLOT + 8].copy_from_slice(&500u64.to_le_bytes());
+        rh_buf[RT_OFF_SLOT_CURSOR..RT_OFF_SLOT_CURSOR + 2].copy_from_slice(&0u16.to_le_bytes());
+        rh_buf[RT_OFF_SLOT_COUNT..RT_OFF_SLOT_COUNT + 2].copy_from_slice(&1u16.to_le_bytes());
+        rh_buf[RT_OFF_EPOCH_CURSOR..RT_OFF_EPOCH_CURSOR + 2].copy_from_slice(&0u16.to_le_bytes());
+        rh_buf[RT_OFF_EPOCH_COUNT..RT_OFF_EPOCH_COUNT + 2].copy_from_slice(&1u16.to_le_bytes());
+        rh_buf[RT_OFF_LATEST_SUPER_ROOT..RT_OFF_LATEST_SUPER_ROOT + 32].copy_from_slice(&super_root);
+        rh_buf[RT_OFF_STABLE_SUPER_ROOT..RT_OFF_STABLE_SUPER_ROOT + 32].copy_from_slice(&super_root);
+        for l in 0..NUM_LANES {
+            let lr = fr_to_be_bytes(&lane_roots_fr[l]);
+            let cnt = if l == 0 { 2u64 } else { 0u64 };
+            rh_buf[RT_OFF_LATEST_LANE_ROOTS + l * 32..RT_OFF_LATEST_LANE_ROOTS + (l + 1) * 32]
+                .copy_from_slice(&lr);
+            rh_buf[RT_OFF_STABLE_LANE_ROOTS + l * 32..RT_OFF_STABLE_LANE_ROOTS + (l + 1) * 32]
+                .copy_from_slice(&lr);
+            rh_buf[RT_OFF_LATEST_LANE_COUNTS + l * 8..RT_OFF_LATEST_LANE_COUNTS + (l + 1) * 8]
+                .copy_from_slice(&cnt.to_le_bytes());
+            rh_buf[RT_OFF_STABLE_LANE_COUNTS + l * 8..RT_OFF_STABLE_LANE_COUNTS + (l + 1) * 8]
+                .copy_from_slice(&cnt.to_le_bytes());
+        }
+        rh_buf[RT_OFF_SLOT_RING..RT_OFF_SLOT_RING + 32].copy_from_slice(&super_root);
+        rh_buf[RT_OFF_SLOT_RING + 32..RT_OFF_SLOT_RING + 40].copy_from_slice(&500u64.to_le_bytes());
+        rh_buf[RT_OFF_EPOCH_RING..RT_OFF_EPOCH_RING + 32].copy_from_slice(&super_root);
+        rh_buf[RT_OFF_EPOCH_RING + 32..RT_OFF_EPOCH_RING + 40].copy_from_slice(&500u64.to_le_bytes());
+        let rh = GlobalRootHistory::decode_boxed(&rh_buf).unwrap();
+
+        let mut cp_buf = vec![0u8; ROOT_CHECKPOINT_LEN];
+        cp_buf[0..8].copy_from_slice(&ROOT_CHECKPOINT_MAGIC);
+        cp_buf[CP_OFF_VERSION] = PROTOCOL_VERSION;
+        cp_buf[CP_OFF_BUMP] = cp_bump;
+        cp_buf[CP_OFF_POOL_ID..CP_OFF_POOL_ID + 4].copy_from_slice(&0u32.to_le_bytes());
+        cp_buf[CP_OFF_ROOT_SLOT..CP_OFF_ROOT_SLOT + 8].copy_from_slice(&500u64.to_le_bytes());
+        cp_buf[CP_OFF_ARCHIVED_SLOT..CP_OFF_ARCHIVED_SLOT + 8].copy_from_slice(&520u64.to_le_bytes());
+        cp_buf[CP_OFF_SUPER_ROOT..CP_OFF_SUPER_ROOT + 32].copy_from_slice(&super_root);
+
+        // A.5: `prove_threshold_balance_from_store` filters out leaf 2 (>= latest_lane_counts[0] = 2)
+        //      so proving 5 SOL picks leaf 0 instead of failing on leaf 2, while proving 20 SOL fails cleanly.
+        let sol_params = ProveHoldingsParams::new(WSOL_MINT, 5_000_000_000, "k256.xyz", chal, 2_000_000_000);
+        let mut rng_sol = StdRng::from_seed([0xAAu8; 32]);
+        let sol_proof = prove_threshold_balance_from_store(&prover, &keys, &store, &rh, &sol_params, &mut rng_sol)
+            .expect("leaf 2 ahead of root_history must be skipped so leaf 0 proves cleanly");
+        let sol_params_too_big = ProveHoldingsParams::new(WSOL_MINT, 20_000_000_000, "k256.xyz", chal, 2_000_000_000);
+        assert!(
+            prove_threshold_balance_from_store(&prover, &keys, &store, &rh, &sol_params_too_big, &mut rng_sol).is_err(),
+            "leaf 2 ahead of root_history must not count toward provable threshold"
+        );
+
+        // A.6: `spend_sk == 0` rejected even when `nk` and `spend_pk` match `derive_*(0)`
+        let zero_sk_keys = AudrenKeys {
+            spend_sk: Fr::from(0u64),
+            spend_pk: audren_circuits::note::derive_spend_pk(Fr::from(0u64)),
+            nk: audren_circuits::note::derive_nullifier_key(Fr::from(0u64)),
+            view_sk: [1u8; 32],
+            view_pk: [1u8; 32],
+        };
+        let err_zero_sk =
+            prove_threshold_balance_from_store(&prover, &zero_sk_keys, &store, &rh, &sol_params, &mut rng_sol)
+                .unwrap_err();
+        assert!(err_zero_sk.to_string().contains("spend_sk"));
+
+        // A.2: fail-closed `max_root_age_slots` checks on single-proof verifier
+        let exp_sol = BalanceProofVerifyExpectation::new(WSOL_MINT, 5_000_000_000, "k256.xyz", chal)
+            .with_now_unix(1_900_000_000);
+        // None / Some(0) verified_at_slot MUST fail when max_root_age_slots is Some(...)
+        assert!(verify_threshold_balance_proof_on_chain(&sol_proof, &exp_sol, &rh_buf, &[false, false], Some(100)).is_err());
+        assert!(verify_threshold_balance_proof_on_chain_at_slot(&sol_proof, &exp_sol, &rh_buf, &[false, false], None, Some(100)).is_err());
+        assert!(verify_threshold_balance_proof_on_chain_at_slot(&sol_proof, &exp_sol, &rh_buf, &[false, false], Some(0), Some(100)).is_err());
+        // root_slot (500) > verified_at_slot (499) MUST fail (no saturating_sub underflow bypass!)
+        let err_future_root = verify_threshold_balance_proof_on_chain_at_slot(
+            &sol_proof,
+            &exp_sol,
+            &rh_buf,
+            &[false, false],
+            Some(499),
+            Some(100),
+        )
+        .unwrap_err();
+        assert!(err_future_root.to_string().contains("root_slot exceeds verified_at_slot"));
+        // Checkpoint archived_slot (520) > verified_at_slot (510) MUST fail!
+        let err_future_arch = verify_threshold_balance_proof_on_chain_with_checkpoints(
+            &sol_proof,
+            &exp_sol,
+            None,
+            &[Some(cp_buf.as_slice())],
+            &[false, false],
+            Some(510),
+            Some(100),
+        )
+        .unwrap_err();
+        assert!(err_future_arch.to_string().contains("root_slot exceeds verified_at_slot"));
+        // Valid slot (>= archived_slot 520 and within age 100) passes!
+        verify_threshold_balance_proof_on_chain_with_checkpoints(
+            &sol_proof,
+            &exp_sol,
+            None,
+            &[Some(cp_buf.as_slice())],
+            &[false, false],
+            Some(550),
+            Some(100),
+        )
+        .expect("checkpoint within max_root_age_slots at valid verified_at_slot passes");
+
+        // A.3: forged non-canonical bumps MUST be rejected for both GlobalRootHistory and RootCheckpoint
+        let mut bad_rh_bump = rh_buf.clone();
+        bad_rh_bump[RT_OFF_BUMP] = roots_bump.wrapping_sub(1);
+        assert!(verify_threshold_balance_proof_on_chain_at_slot(
+            &sol_proof,
+            &exp_sol,
+            &bad_rh_bump,
+            &[false, false],
+            Some(550),
+            Some(100),
+        )
+        .is_err());
+        let mut bad_cp_bump = cp_buf.clone();
+        bad_cp_bump[CP_OFF_BUMP] = cp_bump.wrapping_sub(1);
+        assert!(verify_threshold_balance_proof_on_chain_with_checkpoints(
+            &sol_proof,
+            &exp_sol,
+            None,
+            &[Some(bad_cp_bump.as_slice())],
+            &[false, false],
+            Some(550),
+            Some(100),
+        )
+        .is_err());
+
+        // A.4: `balance_proof_rpc_accounts` rejects non-canonical nullifier >= BN254_FR_MODULUS_BE
+        let mut non_canon_nf_proof = sol_proof.clone();
+        non_canon_nf_proof.proofs[0].nullifiers_hex[0] = to_hex(&BN254_FR_MODULUS_BE);
+        assert!(balance_proof_rpc_accounts(&non_canon_nf_proof).is_err());
+
+        // A.4: `portfolio_balance_proof_rpc_accounts` rejects duplicate mints
+        assert!(portfolio_balance_proof_rpc_accounts(&[sol_proof.clone(), sol_proof.clone()]).is_err());
+
+        // A.4: Two distinct-mint genuine Groth16 proofs sharing a dummy `nf1` (via identical RNG seed!)
+        //      MUST be rejected by BOTH `portfolio_balance_proof_rpc_accounts` AND
+        //      `verify_portfolio_holdings_on_chain_with_checkpoints`.
+        let usdc_params = ProveHoldingsParams::new(usdc_mint, 100_000_000, "k256.xyz", chal, 2_000_000_000);
+        let mut rng_same_seed = StdRng::from_seed([0xAAu8; 32]);
+        let usdc_proof_dup_nf1 =
+            prove_threshold_balance_from_store(&prover, &keys, &store, &rh, &usdc_params, &mut rng_same_seed)
+                .unwrap();
+        assert_eq!(
+            sol_proof.proofs[0].nullifiers_hex[1],
+            usdc_proof_dup_nf1.proofs[0].nullifiers_hex[1],
+            "identical RNG seed on 1-note padded proofs produces identical dummy nf1"
+        );
+        let err_rpc_dup = portfolio_balance_proof_rpc_accounts(&[sol_proof.clone(), usdc_proof_dup_nf1.clone()])
+            .unwrap_err();
+        assert!(err_rpc_dup.to_string().contains("duplicate nullifier across portfolio proofs"));
+
+        let port_exp = PortfolioHoldingsExpectation::new(
+            vec![
+                PortfolioHoldingsClaim { mint: WSOL_MINT, min_threshold: 5_000_000_000, max_sub_proofs: None },
+                PortfolioHoldingsClaim { mint: usdc_mint, min_threshold: 100_000_000, max_sub_proofs: None },
+            ],
+            "k256.xyz",
+            chal,
+        )
+        .with_now_unix(1_900_000_000);
+        let err_port_dup = verify_portfolio_holdings_on_chain_with_checkpoints(
+            &[sol_proof.clone(), usdc_proof_dup_nf1],
+            &port_exp,
+            Some(&rh_buf),
+            &[],
+            &[false; 4],
+            Some(550),
+            Some(100),
+        )
+        .unwrap_err();
+        assert!(err_port_dup.to_string().contains("duplicate nullifier across portfolio proofs"));
+
+        // Fresh RNG seed produces distinct dummy nf1 -> portfolio verifies cleanly, and rejects
+        // bad verified_at_slot / bad bumps on portfolio verifier too!
+        let mut rng_fresh = StdRng::from_seed([0xBBu8; 32]);
+        let usdc_proof_ok =
+            prove_threshold_balance_from_store(&prover, &keys, &store, &rh, &usdc_params, &mut rng_fresh)
+                .unwrap();
+        let valid_pair = [sol_proof, usdc_proof_ok];
+        // Portfolio A.2 rejections: None, Some(0), root_slot > ref_slot, archived_slot > ref_slot
+        assert!(verify_portfolio_holdings_on_chain_with_checkpoints(&valid_pair, &port_exp, Some(&rh_buf), &[], &[false; 4], None, Some(100)).is_err());
+        assert!(verify_portfolio_holdings_on_chain_with_checkpoints(&valid_pair, &port_exp, Some(&rh_buf), &[], &[false; 4], Some(0), Some(100)).is_err());
+        assert!(verify_portfolio_holdings_on_chain_with_checkpoints(&valid_pair, &port_exp, Some(&rh_buf), &[], &[false; 4], Some(499), Some(100)).is_err());
+        assert!(verify_portfolio_holdings_on_chain_with_checkpoints(&valid_pair, &port_exp, None, &[Some(cp_buf.as_slice())], &[false; 4], Some(510), Some(100)).is_err());
+        // Portfolio A.3 rejections: forged GlobalRootHistory bump & forged RootCheckpoint bump
+        assert!(verify_portfolio_holdings_on_chain_with_checkpoints(&valid_pair, &port_exp, Some(&bad_rh_bump), &[], &[false; 4], Some(550), Some(100)).is_err());
+        assert!(verify_portfolio_holdings_on_chain_with_checkpoints(&valid_pair, &port_exp, None, &[Some(bad_cp_bump.as_slice())], &[false; 4], Some(550), Some(100)).is_err());
+        // Portfolio valid acceptance
+        verify_portfolio_holdings_on_chain_with_checkpoints(&valid_pair, &port_exp, None, &[Some(cp_buf.as_slice())], &[false; 4], Some(550), Some(100))
+            .expect("valid portfolio with canonical checkpoint bump & valid verified_at_slot passes");
     }
 }
