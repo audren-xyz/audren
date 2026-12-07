@@ -39,21 +39,25 @@ use audren_client::{
             PoolState, RootCheckpoint, VaultGuard, DYN_MEMO_HEAD_LEN, DYN_MEMO_MAGIC,
             GD_OFF_AUTHORITY_EPOCH, GD_OFF_BUMP, GD_OFF_GUARDIAN, GD_OFF_MAGIC, GD_OFF_POOL_ID,
             GD_OFF_VERSION, GUARDIAN_LEN, GUARDIAN_MAGIC, MEMO_CT_LEN, MEMO_ENTRY_WIRE_LEN,
-            MEMO_VERSION_V1, PL_OFF_ACTIVE_LANES, PL_OFF_AUTHORITY, PL_OFF_AUTHORITY_EPOCH,
-            PL_OFF_BUMP, PL_OFF_MAGIC, PL_OFF_NF_RENT_FEE, PL_OFF_NOTE_RENT_FEE, PL_OFF_PAUSED,
-            PL_OFF_PENDING_AUTHORITY, PL_OFF_POOL_ID, PL_OFF_RESERVED_24,
-            PL_OFF_ROOT_EPOCH_INTERVAL, PL_OFF_VAULT_AUTH_BUMP, PL_OFF_VERSION, POOL_MAGIC,
-            POOL_STATE_LEN, ROOT_CHECKPOINT_LEN, ROOT_CHECKPOINT_MAGIC, ROOTS_MAGIC,
-            ROOT_HISTORY_LEN, RT_OFF_BUMP, RT_OFF_EPOCH_COUNT, RT_OFF_EPOCH_CURSOR,
-            RT_OFF_EPOCH_INTERVAL, RT_OFF_EPOCH_RING, RT_OFF_GROUP_ROOTS,
-            RT_OFF_LATEST_LANE_COUNTS, RT_OFF_LATEST_LANE_ROOTS, RT_OFF_LATEST_SLOT,
-            RT_OFF_LATEST_SUPER_ROOT, RT_OFF_MAGIC, RT_OFF_POOL_ID, RT_OFF_SAME_SLOT_BUMPED,
-            RT_OFF_SLOT_COUNT, RT_OFF_SLOT_CURSOR, RT_OFF_SLOT_RING, RT_OFF_STABLE_EPOCH_ID,
-            RT_OFF_STABLE_LANE_COUNTS, RT_OFF_STABLE_LANE_ROOTS, RT_OFF_STABLE_SLOT,
-            RT_OFF_STABLE_SUPER_ROOT, RT_OFF_VERSION, VAULT_GUARD_LEN, VAULT_GUARD_MAGIC,
-            VG_OFF_BUMP, VG_OFF_ENABLED, VG_OFF_LAST_SLOT, VG_OFF_MAGIC, VG_OFF_MAX_OUTFLOW,
-            VG_OFF_MAX_SINGLE_TX, VG_OFF_MINT, VG_OFF_POOL_ID, VG_OFF_USED_OUTFLOW, VG_OFF_VERSION,
-            VG_OFF_WINDOW_SLOTS,
+            MEMO_MAGIC, MEMO_NOTES_PER_PAGE, MEMO_PAGE_LEN, MEMO_VERSION_V1, MM_OFF_CIPHERTEXTS,
+            MM_OFF_COUNT, MM_OFF_EPHEMERAL_PKS, MM_OFF_LANE_ID, MM_OFF_MAGIC, MM_OFF_PAGE_SEQ,
+            MM_OFF_POOL_ID, MM_OFF_VIEW_TAGS, PL_OFF_ACTIVE_LANES,
+            PL_OFF_AUTHORITY, PL_OFF_AUTHORITY_EPOCH, PL_OFF_BUMP, PL_OFF_MAGIC,
+            PL_OFF_NF_RENT_FEE, PL_OFF_NOTE_RENT_FEE, PL_OFF_PAUSED, PL_OFF_PENDING_AUTHORITY,
+            PL_OFF_POOL_ID, PL_OFF_RESERVED_24, PL_OFF_ROOT_EPOCH_INTERVAL,
+            PL_OFF_VAULT_AUTH_BUMP, PL_OFF_VERSION, POOL_MAGIC, POOL_STATE_LEN,
+            ROOT_CHECKPOINT_LEN, ROOT_CHECKPOINT_MAGIC, ROOTS_MAGIC, ROOT_HISTORY_LEN,
+            RT_OFF_BUMP, RT_OFF_EPOCH_COUNT, RT_OFF_EPOCH_CURSOR, RT_OFF_EPOCH_INTERVAL,
+            RT_OFF_EPOCH_RING, RT_OFF_GROUP_ROOTS, RT_OFF_LATEST_LANE_COUNTS,
+            RT_OFF_LATEST_LANE_ROOTS, RT_OFF_LATEST_SLOT, RT_OFF_LATEST_SUPER_ROOT, RT_OFF_MAGIC,
+            RT_OFF_POOL_ID, RT_OFF_SAME_SLOT_BUMPED, RT_OFF_SLOT_COUNT, RT_OFF_SLOT_CURSOR,
+            RT_OFF_SLOT_RING, RT_OFF_STABLE_EPOCH_ID, RT_OFF_STABLE_LANE_COUNTS,
+            RT_OFF_STABLE_LANE_ROOTS, RT_OFF_STABLE_SLOT, RT_OFF_STABLE_SUPER_ROOT,
+            RT_OFF_VERSION, SB_OFF_COUNT, SB_OFF_LANE_ID, SB_OFF_LEAVES, SB_OFF_MAGIC,
+            SB_OFF_PAGE_SEQ, SB_OFF_POOL_ID, SUBTREE_LEAVES, SUBTREE_MAGIC,
+            SUBTREE_PAGE_LEN, VAULT_GUARD_LEN, VAULT_GUARD_MAGIC, VG_OFF_BUMP, VG_OFF_ENABLED,
+            VG_OFF_LAST_SLOT, VG_OFF_MAGIC, VG_OFF_MAX_OUTFLOW, VG_OFF_MAX_SINGLE_TX, VG_OFF_MINT,
+            VG_OFF_POOL_ID, VG_OFF_USED_OUTFLOW, VG_OFF_VERSION, VG_OFF_WINDOW_SLOTS,
         },
         AudrenError, AUDREN_PROGRAM_ID, CU_LIMIT_ARCHIVE_ROOT, DEFAULT_ROOT_EPOCH_INTERVAL,
         EPOCH_RING_LEN, NUM_LANES, PROTOCOL_VERSION, ROOT_RING_EPOCH, SLOT_RING_LEN,
@@ -66,6 +70,13 @@ use audren_client::{
         verify_threshold_balance_proof_on_chain_at_slot,
         verify_threshold_balance_proof_on_chain_with_checkpoints, BalanceProofVerifyExpectation,
         RootVerificationSource, ThresholdBalanceProof, ThresholdSubProofWitnessInput,
+    },
+    bearer::{
+        build_bearer_claim_uri, decode_bearer_note, derive_bearer_keys, derive_bearer_seed,
+        encode_bearer_note, is_valid_bearer_note, plan_bearer_inspect_nullifiers,
+        plan_bearer_inspect_pages, prepare_bearer_note, prepare_dynamic_bearer_deposit,
+        scan_pages_for_bearer_secret, verify_bearer_note_from_accounts, BearerNetwork,
+        BearerNoteStatus, EncodeBearerNoteParams,
     },
     instructions::{
         build_archive_root, build_deposit_with_options, build_open_page, compute_exec_ctx_hash,
@@ -358,6 +369,50 @@ struct PaymentUriVector {
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+struct BearerVector {
+    master_seed_hex: String,
+    bearer_index: u32,
+    secret_hex: String,
+    keys: KeyVector,
+    network: String,
+    pool_id: u32,
+    lane_id: u8,
+    leaf_index: u64,
+    global_leaf_index: u64,
+    token: String,
+    claim_uri: String,
+    web_claim_uri: String,
+    rand_32_hex: String,
+    amount: u64,
+    mint_hex: String,
+    mint_b58: String,
+    payment_id_hex: String,
+    payment_id_display: String,
+    stealth_owner_hex: String,
+    tweak_hex: String,
+    blinding_hex: String,
+    commitment_hex: String,
+    memo_106_hex: String,
+    dyn_rand_32_hex: String,
+    dyn_stealth_owner_hex: String,
+    dyn_tweak_hex: String,
+    dyn_blinding_hex: String,
+    dyn_memo_head_34_hex: String,
+    dyn_mask_72_hex: String,
+    dynamic_memo_input_106_hex: String,
+    nullifier_hex: String,
+    nullifier_pda: String,
+    strict_page_addresses: Vec<String>,
+    strict_target_subtree_index: usize,
+    strict_target_memo_index: usize,
+    fast_page_addresses: Vec<String>,
+    strict_nullifier_addresses: Vec<String>,
+    strict_target_nullifier_index: usize,
+    fast_nullifier_addresses: Vec<String>,
+    invalid_tokens: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
 struct ConformanceVectors {
     protocol_version: u8,
     program_id: String,
@@ -381,6 +436,7 @@ struct ConformanceVectors {
     root_history: RootHistoryVector,
     root_checkpoint: RootCheckpointVector,
     payment_uri: PaymentUriVector,
+    bearer: BearerVector,
 }
 
 fn key_vec(seed: [u8; 32], keys: &AudrenKeys) -> KeyVector {
@@ -1269,6 +1325,183 @@ fn build_canonical_vectors() -> ConformanceVectors {
                 edge_0x_payment_id_hex: to_hex(&edge_pid),
                 edge_0x_payment_id_display: "0xAlice".to_string(),
                 edge_0x_uri: edge_uri,
+            }
+        },
+        bearer: {
+            let bearer_index = 7u32;
+            let secret = derive_bearer_seed(&alice_seed, bearer_index).unwrap();
+            let bkeys = derive_bearer_keys(&secret).unwrap();
+            let bearer_pool_id = 0u32;
+            let bearer_lane_id = 2u8;
+            let bearer_leaf_index = 517u64; // subtree seq=2 (slot 5), memo seq=5 (slot 37)
+            let bearer_rand = [0x81u8; 32];
+            let bearer_dyn_rand = [0x82u8; 32];
+            let bearer_amount = 250_000_000u64;
+            let bearer_pid = encode_payment_id_utf8("GIFT-77").unwrap();
+            let prep = prepare_bearer_note(
+                &secret,
+                bearer_rand,
+                bearer_amount,
+                &usdc_mint,
+                bearer_pid,
+            )
+            .unwrap();
+            let dyn_prep = prepare_dynamic_bearer_deposit(&secret, bearer_dyn_rand).unwrap();
+
+            let token = encode_bearer_note(&EncodeBearerNoteParams {
+                network: BearerNetwork::Mainnet,
+                pool_id: bearer_pool_id,
+                lane_id: bearer_lane_id,
+                leaf_index: bearer_leaf_index,
+                secret: *secret,
+            })
+            .unwrap();
+            let claim_uri = build_bearer_claim_uri(&token, None).unwrap();
+            let web_claim_uri =
+                build_bearer_claim_uri(&token, Some("https://claim.example.org/v1")).unwrap();
+            let dec_token = decode_bearer_note(&web_claim_uri).unwrap();
+            assert_eq!(dec_token.token, token);
+            assert!(is_valid_bearer_note(&token));
+            assert!(is_valid_bearer_note(&claim_uri));
+            assert!(is_valid_bearer_note(&web_claim_uri));
+
+            // Synthetic SubtreePage (seq=2, slot=5) + MemoPage (seq=5, slot=37)
+            let sub_seq = bearer_leaf_index / (SUBTREE_LEAVES as u64);
+            let sub_slot = (bearer_leaf_index % (SUBTREE_LEAVES as u64)) as usize;
+            let memo_seq = bearer_leaf_index / (MEMO_NOTES_PER_PAGE as u64);
+            let memo_slot = (bearer_leaf_index % (MEMO_NOTES_PER_PAGE as u64)) as usize;
+            let mut sub_page = vec![0u8; SUBTREE_PAGE_LEN];
+            sub_page[SB_OFF_MAGIC..SB_OFF_MAGIC + 8].copy_from_slice(&SUBTREE_MAGIC);
+            sub_page[SB_OFF_LANE_ID] = bearer_lane_id;
+            sub_page[SB_OFF_COUNT..SB_OFF_COUNT + 2]
+                .copy_from_slice(&((sub_slot + 1) as u16).to_le_bytes());
+            sub_page[SB_OFF_POOL_ID..SB_OFF_POOL_ID + 4]
+                .copy_from_slice(&bearer_pool_id.to_le_bytes());
+            sub_page[SB_OFF_PAGE_SEQ..SB_OFF_PAGE_SEQ + 8]
+                .copy_from_slice(&sub_seq.to_le_bytes());
+            let cm_be = fr_to_be_bytes(&prep.commitment);
+            sub_page[SB_OFF_LEAVES + sub_slot * 32..SB_OFF_LEAVES + (sub_slot + 1) * 32]
+                .copy_from_slice(&cm_be);
+
+            let mut memo_page = vec![0u8; MEMO_PAGE_LEN];
+            memo_page[MM_OFF_MAGIC..MM_OFF_MAGIC + 8].copy_from_slice(&MEMO_MAGIC);
+            memo_page[MM_OFF_LANE_ID] = bearer_lane_id;
+            memo_page[MM_OFF_COUNT..MM_OFF_COUNT + 2]
+                .copy_from_slice(&((memo_slot + 1) as u16).to_le_bytes());
+            memo_page[MM_OFF_POOL_ID..MM_OFF_POOL_ID + 4]
+                .copy_from_slice(&bearer_pool_id.to_le_bytes());
+            memo_page[MM_OFF_PAGE_SEQ..MM_OFF_PAGE_SEQ + 8]
+                .copy_from_slice(&memo_seq.to_le_bytes());
+            memo_page[MM_OFF_VIEW_TAGS + memo_slot * 2..MM_OFF_VIEW_TAGS + memo_slot * 2 + 2]
+                .copy_from_slice(&prep.memo_106[0..2]);
+            memo_page[MM_OFF_EPHEMERAL_PKS + memo_slot * 32
+                ..MM_OFF_EPHEMERAL_PKS + (memo_slot + 1) * 32]
+                .copy_from_slice(&prep.memo_106[2..34]);
+            memo_page[MM_OFF_CIPHERTEXTS + memo_slot * MEMO_CT_LEN
+                ..MM_OFF_CIPHERTEXTS + (memo_slot + 1) * MEMO_CT_LEN]
+                .copy_from_slice(&prep.memo_106[34..MEMO_ENTRY_WIRE_LEN]);
+
+            let inspected = verify_bearer_note_from_accounts(
+                &dec_token,
+                &sub_page,
+                &memo_page,
+                false,
+                Some(&program_id),
+            )
+            .unwrap();
+            assert_eq!(inspected.status, BearerNoteStatus::Unclaimed);
+            assert_eq!(inspected.amount, bearer_amount);
+            assert_eq!(inspected.mint, usdc_mint);
+            assert_eq!(inspected.payment_id_display.as_deref(), Some("GIFT-77"));
+
+            let recovered = scan_pages_for_bearer_secret(
+                &secret,
+                bearer_pool_id,
+                bearer_lane_id,
+                &sub_page,
+                &memo_page,
+            )
+            .unwrap()
+            .expect("sender recovery must find leaf 517");
+            assert_eq!(recovered.leaf_index, bearer_leaf_index);
+            assert_eq!(recovered.nullifier, inspected.nullifier);
+
+            let strict_pages =
+                plan_bearer_inspect_pages(&dec_token, Some(&program_id), true, Some(4)).unwrap();
+            let fast_pages =
+                plan_bearer_inspect_pages(&dec_token, Some(&program_id), false, Some(4)).unwrap();
+            let strict_nfs = plan_bearer_inspect_nullifiers(
+                &dec_token,
+                &inspected.nullifier,
+                Some(&program_id),
+                true,
+                None,
+            )
+            .unwrap();
+            let fast_nfs = plan_bearer_inspect_nullifiers(
+                &dec_token,
+                &inspected.nullifier,
+                Some(&program_id),
+                false,
+                None,
+            )
+            .unwrap();
+
+            let invalid_tokens = vec![
+                alice_addr_str.clone(),
+                format!("https://claim.example.org/?t={token}"),
+                format!("https://claim.example.org/{token}"),
+                format!("http://evil.example.org/#{token}"),
+                format!("audren:claim?foo=bar#{token}"),
+                format!("audren:send#{token}"),
+                format!("{}A", &token[..token.len() - 1]),
+                format!("{token}q"),
+            ];
+            for bad in &invalid_tokens {
+                assert!(!is_valid_bearer_note(bad), "expected invalid bearer token: {bad}");
+            }
+
+            BearerVector {
+                master_seed_hex: to_hex(&alice_seed),
+                bearer_index,
+                secret_hex: to_hex(&*secret),
+                keys: key_vec(*secret, &bkeys),
+                network: "mainnet".to_string(),
+                pool_id: bearer_pool_id,
+                lane_id: bearer_lane_id,
+                leaf_index: bearer_leaf_index,
+                global_leaf_index: inspected.global_leaf_index,
+                token,
+                claim_uri,
+                web_claim_uri,
+                rand_32_hex: to_hex(&bearer_rand),
+                amount: bearer_amount,
+                mint_hex: to_hex(&usdc_mint),
+                mint_b58: usdc_addr.to_string(),
+                payment_id_hex: to_hex(&bearer_pid),
+                payment_id_display: "GIFT-77".to_string(),
+                stealth_owner_hex: to_hex(&fr_to_be_bytes(&prep.stealth_owner)),
+                tweak_hex: to_hex(&fr_to_be_bytes(&prep.tweak)),
+                blinding_hex: to_hex(&fr_to_be_bytes(&prep.blinding)),
+                commitment_hex: to_hex(&cm_be),
+                memo_106_hex: to_hex(&prep.memo_106),
+                dyn_rand_32_hex: to_hex(&bearer_dyn_rand),
+                dyn_stealth_owner_hex: to_hex(&fr_to_be_bytes(&dyn_prep.stealth_owner)),
+                dyn_tweak_hex: to_hex(&fr_to_be_bytes(&dyn_prep.tweak)),
+                dyn_blinding_hex: to_hex(&fr_to_be_bytes(&dyn_prep.blinding)),
+                dyn_memo_head_34_hex: to_hex(&dyn_prep.dyn_memo_head_34),
+                dyn_mask_72_hex: to_hex(&dyn_prep.dyn_mask_72),
+                dynamic_memo_input_106_hex: to_hex(&dyn_prep.dynamic_memo_input_106),
+                nullifier_hex: to_hex(&inspected.nullifier),
+                nullifier_pda: inspected.nullifier_pda.to_string(),
+                strict_page_addresses: strict_pages.addresses,
+                strict_target_subtree_index: strict_pages.target_subtree_index,
+                strict_target_memo_index: strict_pages.target_memo_index,
+                fast_page_addresses: fast_pages.addresses,
+                strict_nullifier_addresses: strict_nfs.addresses,
+                strict_target_nullifier_index: strict_nfs.target_nullifier_index,
+                fast_nullifier_addresses: fast_nfs.addresses,
+                invalid_tokens,
             }
         },
     }

@@ -265,6 +265,49 @@ private struct PaymentUriVector: Decodable {
     let edge_0x_uri: String
 }
 
+private struct BearerVector: Decodable {
+    let master_seed_hex: String
+    let bearer_index: UInt32
+    let secret_hex: String
+    let keys: KeyVector
+    let network: String
+    let pool_id: UInt32
+    let lane_id: UInt8
+    let leaf_index: UInt64
+    let global_leaf_index: UInt64
+    let token: String
+    let claim_uri: String
+    let web_claim_uri: String
+    let rand_32_hex: String
+    let amount: UInt64
+    let mint_hex: String
+    let mint_b58: String
+    let payment_id_hex: String
+    let payment_id_display: String
+    let stealth_owner_hex: String
+    let tweak_hex: String
+    let blinding_hex: String
+    let commitment_hex: String
+    let memo_106_hex: String
+    let dyn_rand_32_hex: String
+    let dyn_stealth_owner_hex: String
+    let dyn_tweak_hex: String
+    let dyn_blinding_hex: String
+    let dyn_memo_head_34_hex: String
+    let dyn_mask_72_hex: String
+    let dynamic_memo_input_106_hex: String
+    let nullifier_hex: String
+    let nullifier_pda: String
+    let strict_page_addresses: [String]
+    let strict_target_subtree_index: UInt32
+    let strict_target_memo_index: UInt32
+    let fast_page_addresses: [String]
+    let strict_nullifier_addresses: [String]
+    let strict_target_nullifier_index: UInt32
+    let fast_nullifier_addresses: [String]
+    let invalid_tokens: [String]
+}
+
 private struct ConformanceVectors: Decodable {
     let protocol_version: UInt8
     let program_id: String
@@ -287,6 +330,7 @@ private struct ConformanceVectors: Decodable {
     let root_history: RootHistoryVector
     let root_checkpoint: RootCheckpointVector
     let payment_uri: PaymentUriVector
+    let bearer: BearerVector
 }
 
 private func hexToData(_ hex: String) -> Data {
@@ -1668,5 +1712,171 @@ final class ConformanceTests: XCTestCase {
         XCTAssertEqual(parsedEdgeUri.paymentIdBytes.map(dataToHex), v.payment_uri.edge_0x_payment_id_hex)
         XCTAssertEqual(parsedEdgeUri.paymentIdDisplay, v.payment_uri.edge_0x_payment_id_display)
         XCTAssertThrowsError(try parseAudrenPaymentUri(uri: "https://audren.xyz/demo/?to=\(v.payment_uri.address)"))
+
+        // Portable Bearer Note Capability (`audren-bearer/v1`, `audb1...`) cross-SDK conformance
+        let bv = v.bearer
+        let bSecret = try deriveBearerSeedFfi(masterSeed: hexToData(bv.master_seed_hex), bearerIndex: bv.bearer_index)
+        XCTAssertEqual(dataToHex(bSecret), bv.secret_hex)
+        let bKeys = try deriveBearerKeysFfi(secret: bSecret)
+        XCTAssertEqual(dataToHex(bKeys.spendSk), bv.keys.spend_sk_hex)
+        XCTAssertEqual(dataToHex(bKeys.spendPk), bv.keys.spend_pk_hex)
+        XCTAssertEqual(dataToHex(bKeys.nk), bv.keys.nk_hex)
+        XCTAssertEqual(bKeys.address, bv.keys.address)
+
+        let bPrep = try prepareBearerNoteFfi(
+            secret: bSecret,
+            rand32: hexToData(bv.rand_32_hex),
+            amount: bv.amount,
+            mintBytes: hexToData(bv.mint_hex),
+            paymentId: hexToData(bv.payment_id_hex)
+        )
+        XCTAssertEqual(dataToHex(bPrep.stealthOwner), bv.stealth_owner_hex)
+        XCTAssertEqual(dataToHex(bPrep.tweak), bv.tweak_hex)
+        XCTAssertEqual(dataToHex(bPrep.blinding), bv.blinding_hex)
+        XCTAssertEqual(dataToHex(bPrep.commitment), bv.commitment_hex)
+        XCTAssertEqual(dataToHex(bPrep.memo106), bv.memo_106_hex)
+
+        let bDynPrep = try prepareDynamicBearerDepositFfi(
+            secret: bSecret,
+            rand32: hexToData(bv.dyn_rand_32_hex)
+        )
+        XCTAssertEqual(dataToHex(bDynPrep.stealthOwner), bv.dyn_stealth_owner_hex)
+        XCTAssertEqual(dataToHex(bDynPrep.tweak), bv.dyn_tweak_hex)
+        XCTAssertEqual(dataToHex(bDynPrep.blinding), bv.dyn_blinding_hex)
+        XCTAssertEqual(dataToHex(bDynPrep.dynMemoHead34), bv.dyn_memo_head_34_hex)
+        XCTAssertEqual(dataToHex(bDynPrep.dynMask72), bv.dyn_mask_72_hex)
+        XCTAssertEqual(dataToHex(bDynPrep.dynamicMemoInput106), bv.dynamic_memo_input_106_hex)
+
+        let encParams = FfiEncodeBearerNoteParams(
+            network: .mainnet,
+            poolId: bv.pool_id,
+            laneId: bv.lane_id,
+            leafIndex: bv.leaf_index,
+            secret: bSecret
+        )
+        let bToken = try encodeBearerNoteFfi(params: encParams)
+        XCTAssertEqual(bToken, bv.token)
+        XCTAssertEqual(try buildBearerClaimUriFfi(token: bToken, baseUrl: nil), bv.claim_uri)
+        XCTAssertEqual(try buildBearerClaimUriFfi(token: bToken, baseUrl: "https://claim.example.org/v1"), bv.web_claim_uri)
+        XCTAssertTrue(isValidBearerNoteFfi(input: bv.token))
+        XCTAssertTrue(isValidBearerNoteFfi(input: bv.claim_uri))
+        XCTAssertTrue(isValidBearerNoteFfi(input: bv.web_claim_uri))
+        for bad in bv.invalid_tokens {
+            XCTAssertFalse(isValidBearerNoteFfi(input: bad))
+            XCTAssertThrowsError(try decodeBearerNoteFfi(input: bad))
+        }
+
+        let bDecoded = try decodeBearerNoteFfi(input: bv.web_claim_uri)
+        XCTAssertEqual(bDecoded.token, bv.token)
+        XCTAssertEqual(bDecoded.network, .mainnet)
+        XCTAssertEqual(bDecoded.poolId, bv.pool_id)
+        XCTAssertEqual(bDecoded.laneId, bv.lane_id)
+        XCTAssertEqual(bDecoded.leafIndex, bv.leaf_index)
+        XCTAssertEqual(bDecoded.secret, bSecret)
+
+        let strictPages = try planBearerInspectPagesFfi(input: bToken, programId: pid, strictPrivacy: true, activeLanesHint: 4)
+        XCTAssertEqual(strictPages.addresses, bv.strict_page_addresses)
+        XCTAssertEqual(strictPages.targetSubtreeIndex, bv.strict_target_subtree_index)
+        XCTAssertEqual(strictPages.targetMemoIndex, bv.strict_target_memo_index)
+        let fastPages = try planBearerInspectPagesFfi(input: bToken, programId: pid, strictPrivacy: false, activeLanesHint: 4)
+        XCTAssertEqual(fastPages.addresses, bv.fast_page_addresses)
+
+        // Synthetic SubtreePage + MemoPage offline PQ inspection & sender recovery
+        let subSeq = bv.leaf_index / 256
+        let subSlot = Int(bv.leaf_index % 256)
+        let memoSeq = bv.leaf_index / 96
+        let memoSlot = Int(bv.leaf_index % 96)
+
+        var subPage = Data(count: 8_256)
+        subPage.replaceSubrange(0..<8, with: Data("AUD1SB01".utf8))
+        subPage[8] = bv.lane_id
+        var subCountLe = UInt16(subSlot + 1).littleEndian
+        subPage.replaceSubrange(10..<12, with: Data(bytes: &subCountLe, count: 2))
+        var poolIdLe = bv.pool_id.littleEndian
+        subPage.replaceSubrange(12..<16, with: Data(bytes: &poolIdLe, count: 4))
+        var subSeqLe = subSeq.littleEndian
+        subPage.replaceSubrange(16..<24, with: Data(bytes: &subSeqLe, count: 8))
+        subPage.replaceSubrange((64 + subSlot * 32)..<(64 + (subSlot + 1) * 32), with: bPrep.commitment)
+
+        var memoPage = Data(count: 10_240)
+        memoPage.replaceSubrange(0..<8, with: Data("AUD1MM01".utf8))
+        memoPage[8] = bv.lane_id
+        var memoCountLe = UInt16(memoSlot + 1).littleEndian
+        memoPage.replaceSubrange(10..<12, with: Data(bytes: &memoCountLe, count: 2))
+        memoPage.replaceSubrange(12..<16, with: Data(bytes: &poolIdLe, count: 4))
+        var memoSeqLe = memoSeq.littleEndian
+        memoPage.replaceSubrange(16..<24, with: Data(bytes: &memoSeqLe, count: 8))
+        memoPage.replaceSubrange((64 + memoSlot * 2)..<(64 + memoSlot * 2 + 2), with: bPrep.memo106[0..<2])
+        memoPage.replaceSubrange((256 + memoSlot * 32)..<(256 + (memoSlot + 1) * 32), with: bPrep.memo106[2..<34])
+        memoPage.replaceSubrange((3328 + memoSlot * 72)..<(3328 + (memoSlot + 1) * 72), with: bPrep.memo106[34..<106])
+
+        let bInspected = try verifyBearerNoteFromAccountsFfi(
+            input: bToken,
+            subtreePageData: subPage,
+            memoPageData: memoPage,
+            nullifierAccountExists: false,
+            programId: pid
+        )
+        XCTAssertEqual(bInspected.status, .unclaimed)
+        XCTAssertEqual(bInspected.amount, bv.amount)
+        XCTAssertEqual(bInspected.mintB58, bv.mint_b58)
+        XCTAssertEqual(bInspected.paymentIdDisplay, bv.payment_id_display)
+        XCTAssertEqual(dataToHex(bInspected.nullifier), bv.nullifier_hex)
+        XCTAssertEqual(bInspected.nullifierPda, bv.nullifier_pda)
+
+        let bSpent = try verifyBearerNoteFromAccountsFfi(
+            input: bToken,
+            subtreePageData: subPage,
+            memoPageData: memoPage,
+            nullifierAccountExists: true,
+            programId: pid
+        )
+        XCTAssertEqual(bSpent.status, .spent)
+
+        let strictNfs = try planBearerInspectNullifiersFfi(
+            input: bToken,
+            nullifier: bInspected.nullifier,
+            programId: pid,
+            strictPrivacy: true,
+            decoyCount: nil
+        )
+        XCTAssertEqual(strictNfs.addresses, bv.strict_nullifier_addresses)
+        XCTAssertEqual(strictNfs.targetNullifierIndex, bv.strict_target_nullifier_index)
+        let fastNfs = try planBearerInspectNullifiersFfi(
+            input: bToken,
+            nullifier: bInspected.nullifier,
+            programId: pid,
+            strictPrivacy: false,
+            decoyCount: nil
+        )
+        XCTAssertEqual(fastNfs.addresses, bv.fast_nullifier_addresses)
+
+        let recovered = try scanPagesForBearerSecretFfi(
+            secret: bSecret,
+            poolId: bv.pool_id,
+            laneId: bv.lane_id,
+            subtreePageData: subPage,
+            memoPageData: memoPage
+        )
+        XCTAssertEqual(recovered?.leafIndex, bv.leaf_index)
+        XCTAssertEqual(recovered.map { dataToHex($0.nullifier) }, bv.nullifier_hex)
+
+        // Secret redaction on all 5 new secret-bearing bearer structs
+        for desc in [
+            String(describing: encParams),
+            String(reflecting: encParams),
+            String(describing: bDecoded),
+            String(reflecting: bDecoded),
+            String(describing: bPrep),
+            String(reflecting: bPrep),
+            String(describing: bDynPrep),
+            String(reflecting: bDynPrep),
+            String(describing: bInspected),
+            String(reflecting: bInspected),
+        ] {
+            XCTAssertTrue(desc.contains("<REDACTED>"), "expected <REDACTED> in \(desc)")
+            XCTAssertFalse(desc.contains(bv.secret_hex))
+            XCTAssertFalse(desc.contains(bv.token))
+        }
     }
 }

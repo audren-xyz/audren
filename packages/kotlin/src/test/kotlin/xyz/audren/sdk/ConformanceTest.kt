@@ -1345,5 +1345,161 @@ class ConformanceTest {
         assertFailsWith<AudrenFfiException> {
             parseAudrenPaymentUri("https://audren.xyz/demo/?to=$puAddr")
         }
+
+        // Portable Bearer Note Capability (`audren-bearer/v1`, `audb1...`) cross-SDK conformance
+        val bv = v.getJSONObject("bearer")
+        val bSecret = deriveBearerSeedFfi(
+            hexToBytes(bv.getString("master_seed_hex")),
+            bv.getLong("bearer_index").toUInt()
+        )
+        assertEquals(bv.getString("secret_hex"), bytesToHex(bSecret))
+        val bKeys = deriveBearerKeysFfi(bSecret)
+        val bKeysVec = bv.getJSONObject("keys")
+        assertEquals(bKeysVec.getString("spend_sk_hex"), bytesToHex(bKeys.spendSk))
+        assertEquals(bKeysVec.getString("spend_pk_hex"), bytesToHex(bKeys.spendPk))
+        assertEquals(bKeysVec.getString("nk_hex"), bytesToHex(bKeys.nk))
+        assertEquals(bKeysVec.getString("address"), bKeys.address)
+
+        val bPrep = prepareBearerNoteFfi(
+            bSecret,
+            hexToBytes(bv.getString("rand_32_hex")),
+            bv.getLong("amount").toULong(),
+            hexToBytes(bv.getString("mint_hex")),
+            hexToBytes(bv.getString("payment_id_hex"))
+        )
+        assertEquals(bv.getString("stealth_owner_hex"), bytesToHex(bPrep.stealthOwner))
+        assertEquals(bv.getString("tweak_hex"), bytesToHex(bPrep.tweak))
+        assertEquals(bv.getString("blinding_hex"), bytesToHex(bPrep.blinding))
+        assertEquals(bv.getString("commitment_hex"), bytesToHex(bPrep.commitment))
+        assertEquals(bv.getString("memo_106_hex"), bytesToHex(bPrep.memo106))
+
+        val bDynPrep = prepareDynamicBearerDepositFfi(
+            bSecret,
+            hexToBytes(bv.getString("dyn_rand_32_hex"))
+        )
+        assertEquals(bv.getString("dyn_stealth_owner_hex"), bytesToHex(bDynPrep.stealthOwner))
+        assertEquals(bv.getString("dyn_tweak_hex"), bytesToHex(bDynPrep.tweak))
+        assertEquals(bv.getString("dyn_blinding_hex"), bytesToHex(bDynPrep.blinding))
+        assertEquals(bv.getString("dyn_memo_head_34_hex"), bytesToHex(bDynPrep.dynMemoHead34))
+        assertEquals(bv.getString("dyn_mask_72_hex"), bytesToHex(bDynPrep.dynMask72))
+        assertEquals(bv.getString("dynamic_memo_input_106_hex"), bytesToHex(bDynPrep.dynamicMemoInput106))
+
+        val bPoolId = bv.getLong("pool_id").toUInt()
+        val bLaneId = bv.getInt("lane_id").toUByte()
+        val bLeafIdx = bv.getLong("leaf_index").toULong()
+        val encParams = FfiEncodeBearerNoteParams(
+            network = FfiBearerNetwork.MAINNET,
+            poolId = bPoolId,
+            laneId = bLaneId,
+            leafIndex = bLeafIdx,
+            secret = bSecret
+        )
+        val bToken = encodeBearerNoteFfi(encParams)
+        assertEquals(bv.getString("token"), bToken)
+        assertEquals(bv.getString("claim_uri"), buildBearerClaimUriFfi(bToken, null))
+        assertEquals(
+            bv.getString("web_claim_uri"),
+            buildBearerClaimUriFfi(bToken, "https://claim.example.org/v1")
+        )
+        assertTrue(isValidBearerNoteFfi(bToken))
+        assertTrue(isValidBearerNoteFfi(bv.getString("claim_uri")))
+        assertTrue(isValidBearerNoteFfi(bv.getString("web_claim_uri")))
+        val invArr = bv.getJSONArray("invalid_tokens")
+        for (i in 0 until invArr.length()) {
+            val bad = invArr.getString(i)
+            assertFalse(isValidBearerNoteFfi(bad), "expected invalid bearer token: $bad")
+            assertFailsWith<AudrenFfiException> { decodeBearerNoteFfi(bad) }
+        }
+
+        val bDecoded = decodeBearerNoteFfi(bv.getString("web_claim_uri"))
+        assertEquals(bToken, bDecoded.token)
+        assertEquals(FfiBearerNetwork.MAINNET, bDecoded.network)
+        assertEquals(bPoolId, bDecoded.poolId)
+        assertEquals(bLaneId, bDecoded.laneId)
+        assertEquals(bLeafIdx, bDecoded.leafIndex)
+        assertEquals(bv.getString("secret_hex"), bytesToHex(bDecoded.secret))
+
+        val strictPages = planBearerInspectPagesFfi(bToken, pid, true, 4u)
+        val expStrictPages = (0 until bv.getJSONArray("strict_page_addresses").length()).map {
+            bv.getJSONArray("strict_page_addresses").getString(it)
+        }
+        assertEquals(expStrictPages, strictPages.addresses)
+        assertEquals(bv.getLong("strict_target_subtree_index").toUInt(), strictPages.targetSubtreeIndex)
+        assertEquals(bv.getLong("strict_target_memo_index").toUInt(), strictPages.targetMemoIndex)
+
+        val fastPages = planBearerInspectPagesFfi(bToken, pid, false, 4u)
+        val expFastPages = (0 until bv.getJSONArray("fast_page_addresses").length()).map {
+            bv.getJSONArray("fast_page_addresses").getString(it)
+        }
+        assertEquals(expFastPages, fastPages.addresses)
+
+        // Synthetic SubtreePage + MemoPage offline PQ inspection & sender recovery
+        val subSeq = bv.getLong("leaf_index") / 256L
+        val subSlot = (bv.getLong("leaf_index") % 256L).toInt()
+        val memoSeq = bv.getLong("leaf_index") / 96L
+        val memoSlot = (bv.getLong("leaf_index") % 96L).toInt()
+
+        val subPage = ByteArray(8_256)
+        "AUD1SB01".toByteArray().copyInto(subPage, 0)
+        subPage[8] = bLaneId.toByte()
+        val subCount = subSlot + 1
+        subPage[10] = (subCount and 0xff).toByte()
+        subPage[11] = ((subCount ushr 8) and 0xff).toByte()
+        val poolInt = bPoolId.toInt()
+        for (i in 0 until 4) subPage[12 + i] = ((poolInt ushr (i * 8)) and 0xff).toByte()
+        for (i in 0 until 8) subPage[16 + i] = ((subSeq ushr (i * 8)) and 0xff).toByte()
+        bPrep.commitment.copyInto(subPage, 64 + subSlot * 32)
+
+        val memoPage = ByteArray(10_240)
+        "AUD1MM01".toByteArray().copyInto(memoPage, 0)
+        memoPage[8] = bLaneId.toByte()
+        val memoCount = memoSlot + 1
+        memoPage[10] = (memoCount and 0xff).toByte()
+        memoPage[11] = ((memoCount ushr 8) and 0xff).toByte()
+        for (i in 0 until 4) memoPage[12 + i] = ((poolInt ushr (i * 8)) and 0xff).toByte()
+        for (i in 0 until 8) memoPage[16 + i] = ((memoSeq ushr (i * 8)) and 0xff).toByte()
+        bPrep.memo106.copyInto(memoPage, 64 + memoSlot * 2, 0, 2)
+        bPrep.memo106.copyInto(memoPage, 256 + memoSlot * 32, 2, 34)
+        bPrep.memo106.copyInto(memoPage, 3328 + memoSlot * 72, 34, 106)
+
+        val bInspected = verifyBearerNoteFromAccountsFfi(bToken, subPage, memoPage, false, pid)
+        assertEquals(FfiBearerNoteStatus.UNCLAIMED, bInspected.status)
+        assertEquals(bv.getLong("amount").toULong(), bInspected.amount)
+        assertEquals(bv.getString("mint_b58"), bInspected.mintB58)
+        assertEquals(bv.getString("payment_id_display"), bInspected.paymentIdDisplay)
+        assertEquals(bv.getString("nullifier_hex"), bytesToHex(bInspected.nullifier))
+        assertEquals(bv.getString("nullifier_pda"), bInspected.nullifierPda)
+
+        val bSpent = verifyBearerNoteFromAccountsFfi(bToken, subPage, memoPage, true, pid)
+        assertEquals(FfiBearerNoteStatus.SPENT, bSpent.status)
+
+        val strictNfs = planBearerInspectNullifiersFfi(bToken, bInspected.nullifier, pid, true, null)
+        val expStrictNfs = (0 until bv.getJSONArray("strict_nullifier_addresses").length()).map {
+            bv.getJSONArray("strict_nullifier_addresses").getString(it)
+        }
+        assertEquals(expStrictNfs, strictNfs.addresses)
+        assertEquals(bv.getLong("strict_target_nullifier_index").toUInt(), strictNfs.targetNullifierIndex)
+
+        val fastNfs = planBearerInspectNullifiersFfi(bToken, bInspected.nullifier, pid, false, null)
+        val expFastNfs = (0 until bv.getJSONArray("fast_nullifier_addresses").length()).map {
+            bv.getJSONArray("fast_nullifier_addresses").getString(it)
+        }
+        assertEquals(expFastNfs, fastNfs.addresses)
+
+        val recovered = scanPagesForBearerSecretFfi(bSecret, bPoolId, bLaneId, subPage, memoPage)
+        assertEquals(bLeafIdx, recovered?.leafIndex)
+        assertEquals(bv.getString("nullifier_hex"), bytesToHex(recovered!!.nullifier))
+
+        // Secret redaction on all 5 new secret-bearing bearer data classes
+        for (str in listOf(
+            encParams.toString(),
+            bDecoded.toString(),
+            bPrep.toString(),
+            bDynPrep.toString(),
+            bInspected.toString()
+        )) {
+            assertTrue(str.contains("<REDACTED>"), "expected <REDACTED> in $str")
+            assertFalse(str.contains(bToken))
+        }
     }
 }

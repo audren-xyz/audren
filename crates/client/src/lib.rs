@@ -7,6 +7,7 @@
 //! canonical PDA derivation, and builders for all 11 on-chain Audren instructions.
 
 pub mod balance_proof;
+pub mod bearer;
 pub mod instructions;
 pub mod keys;
 pub mod pda;

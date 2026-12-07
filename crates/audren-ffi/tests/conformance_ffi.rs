@@ -4,29 +4,37 @@ use std::path::PathBuf;
 
 use audren_ffi::{
     balance_proof_rpc_accounts_ffi, build_archive_root_ix, build_audren_payment_uri,
-    build_deposit_ix,
+    build_bearer_claim_uri_ffi, build_deposit_ix,
     build_exec_via_escrow_ix, build_init_pool_ix, build_init_root_history_ix, build_open_page_ix,
     build_set_paused_ix, build_transact_ix, build_trip_soundness_canary_ix, build_update_pool_ix,
     canonical_program_id, check_memo_view_tag, compute_exec_ctx_hash_ffi,
     compute_page_rollovers_ffi, compute_soundness_canary_public_input,
-    compute_transact_ctx_hash_ffi, decode_audren_address, decode_global_root_history_account,
+    compute_transact_ctx_hash_ffi, decode_audren_address, decode_bearer_note_ffi,
+    decode_global_root_history_account,
     decode_pool_guardian_account, decode_pool_state_account, decode_root_checkpoint,
     decode_vault_guard_account, decayed_vault_guard_used, decrypt_and_verify_memo_entry,
-    derive_asset_id_bytes, derive_decoy_key, derive_defi_session_keypair, derive_escrow_pda,
+    derive_asset_id_bytes, derive_bearer_keys_ffi, derive_bearer_seed_ffi, derive_decoy_key,
+    derive_defi_session_keypair, derive_escrow_pda,
     derive_guardian_pda, derive_keys_from_seed, derive_lane_pda, derive_lane_rent_pda,
     derive_memo_pda, derive_nf_page_pda, derive_nullifier_pda, derive_pool_pda,
     derive_root_checkpoint_pda, derive_roots_pda, derive_self_memo_key, derive_subaccount_keys,
     derive_subroot_pda, derive_subtree_pda, derive_unwrap_pda, derive_vault_auth_pda,
-    derive_vault_guard_pda, deterministic_note_rent_fee_ffi, encrypt_note_memo,
+    derive_vault_guard_pda, deterministic_note_rent_fee_ffi, encode_bearer_note_ffi,
+    encrypt_note_memo,
     encrypt_self_note_memo, evaluate_vault_guard_outflow, export_full_viewing_key,
-    is_valid_audren_address, parse_audren_payment_uri, plan_auto_open_pages, prepare_dynamic_deposit_for_recipient_ffi, prepare_dynamic_note_memo,
+    is_valid_audren_address, is_valid_bearer_note_ffi, parse_audren_payment_uri,
+    plan_auto_open_pages, plan_bearer_inspect_nullifiers_ffi, plan_bearer_inspect_pages_ffi,
+    prepare_bearer_note_ffi, prepare_dynamic_bearer_deposit_ffi,
+    prepare_dynamic_deposit_for_recipient_ffi, prepare_dynamic_note_memo,
     prepare_dynamic_self_note_memo, protocol_version, prove_joinsplit_witness_bytes,
     recommended_cu_limit_archive_root_ffi, recommended_cu_limit_deposit,
     recommended_cu_limit_exec_via_escrow, recommended_cu_limit_open_page,
     recommended_cu_limit_transact, recommended_cu_limit_trip_soundness_canary,
-    select_root_snapshot_for_notes, verify_selective_disclosure_proof,
+    scan_pages_for_bearer_secret_ffi, select_root_snapshot_for_notes,
+    verify_bearer_note_from_accounts_ffi, verify_selective_disclosure_proof,
     verify_threshold_balance_proof_on_chain_with_checkpoints_ffi, FfiAccountMeta,
-    FfiBalanceProofExpectation, FfiDepositParams, FfiExecCtxHashParams, FfiExecViaEscrowParams,
+    FfiBalanceProofExpectation, FfiBearerNetwork, FfiBearerNoteStatus, FfiDepositParams,
+    FfiEncodeBearerNoteParams, FfiExecCtxHashParams, FfiExecViaEscrowParams,
     FfiNoteCoord, FfiOpenPageSpec, FfiPaymentUriParams, FfiRootVerificationSource,
     FfiSelectiveDisclosureProof,
     FfiTransactCtxHashParams, FfiTransactParams, FfiUpdatePoolAction,
@@ -1890,4 +1898,232 @@ fn ffi_compact_store_lifecycle_witness_joinsplit_mode1_hrw_and_portfolio() {
         .is_err(),
         "zero spend_sk must be rejected in prove_threshold_balance_from_store_ffi"
     );
+}
+
+#[test]
+fn bearer_conformance_and_redaction_ffi() {
+    let spec_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec/test-vectors.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(spec_path).unwrap()).unwrap();
+    let pid = v["program_id"].as_str().unwrap().to_string();
+    let bv = &v["bearer"];
+
+    let secret = derive_bearer_seed_ffi(
+        from_hex(bv["master_seed_hex"].as_str().unwrap()),
+        bv["bearer_index"].as_u64().unwrap() as u32,
+    )
+    .unwrap();
+    assert_eq!(to_hex(&secret), bv["secret_hex"]);
+
+    let bkeys = derive_bearer_keys_ffi(secret.clone()).unwrap();
+    assert_eq!(to_hex(&bkeys.spend_sk), bv["keys"]["spend_sk_hex"]);
+    assert_eq!(to_hex(&bkeys.spend_pk), bv["keys"]["spend_pk_hex"]);
+    assert_eq!(to_hex(&bkeys.nk), bv["keys"]["nk_hex"]);
+    assert_eq!(bkeys.address, bv["keys"]["address"]);
+
+    let prep = prepare_bearer_note_ffi(
+        secret.clone(),
+        from_hex(bv["rand_32_hex"].as_str().unwrap()),
+        bv["amount"].as_u64().unwrap(),
+        from_hex(bv["mint_hex"].as_str().unwrap()),
+        Some(from_hex(bv["payment_id_hex"].as_str().unwrap())),
+    )
+    .unwrap();
+    assert_eq!(to_hex(&prep.stealth_owner), bv["stealth_owner_hex"]);
+    assert_eq!(to_hex(&prep.tweak), bv["tweak_hex"]);
+    assert_eq!(to_hex(&prep.blinding), bv["blinding_hex"]);
+    assert_eq!(to_hex(&prep.commitment), bv["commitment_hex"]);
+    assert_eq!(to_hex(&prep.memo_106), bv["memo_106_hex"]);
+
+    let dyn_prep = prepare_dynamic_bearer_deposit_ffi(
+        secret.clone(),
+        from_hex(bv["dyn_rand_32_hex"].as_str().unwrap()),
+    )
+    .unwrap();
+    assert_eq!(to_hex(&dyn_prep.stealth_owner), bv["dyn_stealth_owner_hex"]);
+    assert_eq!(to_hex(&dyn_prep.tweak), bv["dyn_tweak_hex"]);
+    assert_eq!(to_hex(&dyn_prep.blinding), bv["dyn_blinding_hex"]);
+    assert_eq!(to_hex(&dyn_prep.dyn_memo_head_34), bv["dyn_memo_head_34_hex"]);
+    assert_eq!(to_hex(&dyn_prep.dyn_mask_72), bv["dyn_mask_72_hex"]);
+    assert_eq!(
+        to_hex(&dyn_prep.dynamic_memo_input_106),
+        bv["dynamic_memo_input_106_hex"]
+    );
+
+    let enc_params = FfiEncodeBearerNoteParams {
+        network: FfiBearerNetwork::Mainnet,
+        pool_id: bv["pool_id"].as_u64().unwrap() as u32,
+        lane_id: bv["lane_id"].as_u64().unwrap() as u8,
+        leaf_index: bv["leaf_index"].as_u64().unwrap(),
+        secret: secret.clone(),
+    };
+    assert!(format!("{enc_params:?}").contains("<redacted>"));
+    assert!(!format!("{enc_params:?}").contains(&to_hex(&secret)));
+
+    let token = encode_bearer_note_ffi(enc_params).unwrap();
+    assert_eq!(token, bv["token"].as_str().unwrap());
+    assert_eq!(
+        build_bearer_claim_uri_ffi(token.clone(), None).unwrap(),
+        bv["claim_uri"].as_str().unwrap()
+    );
+    assert_eq!(
+        build_bearer_claim_uri_ffi(token.clone(), Some("https://claim.example.org/v1".to_string()))
+            .unwrap(),
+        bv["web_claim_uri"].as_str().unwrap()
+    );
+    assert!(is_valid_bearer_note_ffi(token.clone()));
+    assert!(is_valid_bearer_note_ffi(bv["claim_uri"].as_str().unwrap().to_string()));
+    assert!(is_valid_bearer_note_ffi(
+        bv["web_claim_uri"].as_str().unwrap().to_string()
+    ));
+    for bad in bv["invalid_tokens"].as_array().unwrap() {
+        let s = bad.as_str().unwrap();
+        assert!(!is_valid_bearer_note_ffi(s.to_string()), "expected invalid: {s}");
+        assert!(decode_bearer_note_ffi(s.to_string()).is_err());
+    }
+
+    let decoded = decode_bearer_note_ffi(bv["web_claim_uri"].as_str().unwrap().to_string()).unwrap();
+    assert_eq!(decoded.token, token);
+    assert_eq!(decoded.network, FfiBearerNetwork::Mainnet);
+    assert_eq!(decoded.pool_id, bv["pool_id"].as_u64().unwrap() as u32);
+    assert_eq!(decoded.lane_id, bv["lane_id"].as_u64().unwrap() as u8);
+    assert_eq!(decoded.leaf_index, bv["leaf_index"].as_u64().unwrap());
+    assert_eq!(decoded.secret, secret);
+
+    let strict_pages =
+        plan_bearer_inspect_pages_ffi(token.clone(), Some(pid.clone()), true, Some(4)).unwrap();
+    let expected_strict_pages: Vec<String> = bv["strict_page_addresses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(strict_pages.addresses, expected_strict_pages);
+    assert_eq!(
+        strict_pages.target_subtree_index as u64,
+        bv["strict_target_subtree_index"].as_u64().unwrap()
+    );
+    assert_eq!(
+        strict_pages.target_memo_index as u64,
+        bv["strict_target_memo_index"].as_u64().unwrap()
+    );
+
+    let fast_pages =
+        plan_bearer_inspect_pages_ffi(token.clone(), Some(pid.clone()), false, Some(4)).unwrap();
+    let expected_fast_pages: Vec<String> = bv["fast_page_addresses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(fast_pages.addresses, expected_fast_pages);
+
+    // Build synthetic SubtreePage + MemoPage and verify offline PQ inspection & sender recovery
+    let leaf_index = bv["leaf_index"].as_u64().unwrap();
+    let lane_id = bv["lane_id"].as_u64().unwrap() as u8;
+    let pool_id = bv["pool_id"].as_u64().unwrap() as u32;
+    let sub_seq = leaf_index / 256;
+    let sub_slot = (leaf_index % 256) as usize;
+    let memo_seq = leaf_index / 96;
+    let memo_slot = (leaf_index % 96) as usize;
+
+    let mut sub_page = vec![0u8; 8_256];
+    sub_page[0..8].copy_from_slice(b"AUD1SB01");
+    sub_page[8] = lane_id;
+    sub_page[10..12].copy_from_slice(&((sub_slot + 1) as u16).to_le_bytes());
+    sub_page[12..16].copy_from_slice(&pool_id.to_le_bytes());
+    sub_page[16..24].copy_from_slice(&sub_seq.to_le_bytes());
+    sub_page[64 + sub_slot * 32..64 + (sub_slot + 1) * 32].copy_from_slice(&prep.commitment);
+
+    let mut memo_page = vec![0u8; 10_240];
+    memo_page[0..8].copy_from_slice(b"AUD1MM01");
+    memo_page[8] = lane_id;
+    memo_page[10..12].copy_from_slice(&((memo_slot + 1) as u16).to_le_bytes());
+    memo_page[12..16].copy_from_slice(&pool_id.to_le_bytes());
+    memo_page[16..24].copy_from_slice(&memo_seq.to_le_bytes());
+    memo_page[64 + memo_slot * 2..64 + memo_slot * 2 + 2].copy_from_slice(&prep.memo_106[0..2]);
+    memo_page[256 + memo_slot * 32..256 + (memo_slot + 1) * 32]
+        .copy_from_slice(&prep.memo_106[2..34]);
+    memo_page[3328 + memo_slot * 72..3328 + (memo_slot + 1) * 72]
+        .copy_from_slice(&prep.memo_106[34..106]);
+
+    let inspected = verify_bearer_note_from_accounts_ffi(
+        token.clone(),
+        sub_page.clone(),
+        memo_page.clone(),
+        false,
+        Some(pid.clone()),
+    )
+    .unwrap();
+    assert_eq!(inspected.status, FfiBearerNoteStatus::Unclaimed);
+    assert_eq!(inspected.amount, bv["amount"].as_u64().unwrap());
+    assert_eq!(inspected.mint_b58, bv["mint_b58"].as_str().unwrap());
+    assert_eq!(
+        inspected.payment_id_display.as_deref(),
+        Some(bv["payment_id_display"].as_str().unwrap())
+    );
+    assert_eq!(to_hex(&inspected.nullifier), bv["nullifier_hex"]);
+    assert_eq!(inspected.nullifier_pda, bv["nullifier_pda"].as_str().unwrap());
+
+    let spent = verify_bearer_note_from_accounts_ffi(
+        token.clone(),
+        sub_page.clone(),
+        memo_page.clone(),
+        true,
+        Some(pid.clone()),
+    )
+    .unwrap();
+    assert_eq!(spent.status, FfiBearerNoteStatus::Spent);
+
+    let strict_nfs = plan_bearer_inspect_nullifiers_ffi(
+        token.clone(),
+        inspected.nullifier.clone(),
+        Some(pid.clone()),
+        true,
+        None,
+    )
+    .unwrap();
+    let expected_strict_nfs: Vec<String> = bv["strict_nullifier_addresses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(strict_nfs.addresses, expected_strict_nfs);
+    assert_eq!(
+        strict_nfs.target_nullifier_index as u64,
+        bv["strict_target_nullifier_index"].as_u64().unwrap()
+    );
+
+    let fast_nfs = plan_bearer_inspect_nullifiers_ffi(
+        token.clone(),
+        inspected.nullifier.clone(),
+        Some(pid),
+        false,
+        None,
+    )
+    .unwrap();
+    let expected_fast_nfs: Vec<String> = bv["fast_nullifier_addresses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(fast_nfs.addresses, expected_fast_nfs);
+
+    let rec = scan_pages_for_bearer_secret_ffi(secret, pool_id, lane_id, sub_page, memo_page)
+        .unwrap()
+        .expect("sender recovery must find leaf");
+    assert_eq!(rec.leaf_index, leaf_index);
+    assert_eq!(to_hex(&rec.nullifier), bv["nullifier_hex"]);
+
+    // Debug redaction checks across all new secret-bearing bearer FFI structs
+    for dbg in [
+        format!("{decoded:?}"),
+        format!("{prep:?}"),
+        format!("{dyn_prep:?}"),
+        format!("{inspected:?}"),
+    ] {
+        assert!(dbg.contains("<redacted>"), "expected <redacted> in {dbg}");
+    }
+    assert!(!format!("{decoded:?}").contains(&token));
 }

@@ -918,7 +918,7 @@ def main() -> None:
 
     ffi_src = (ROOT / "crates" / "audren-ffi" / "src" / "lib.rs").read_text(encoding="utf-8")
     ffi_exports = re.findall(r"#\[uniffi::export(?:\([^\n]*\))?\](?:\s*#\[[^\]]+\])*\s*pub fn (\w+)\s*\(", ffi_src)
-    assert len(ffi_exports) >= 106, f"Expected >= 106 UniFFI exports, found {len(ffi_exports)}"
+    assert len(ffi_exports) >= 118, f"Expected >= 118 UniFFI exports, found {len(ffi_exports)}"
     swift_gen = (ROOT / "packages" / "swift" / "Sources" / "AudrenSDK" / "AudrenSDK.swift").read_text(encoding="utf-8")
     kotlin_gen = (ROOT / "packages" / "kotlin" / "src" / "main" / "kotlin" / "xyz" / "audren" / "sdk" / "audren_ffi.kt").read_text(encoding="utf-8")
     for fn_snake in ffi_exports:
@@ -946,6 +946,11 @@ def main() -> None:
         "FfiIngestNullifierPagesResult",
         "FfiJoinSplitOutputSpec",
         "FfiProveJoinSplitFromStoreParams",
+        "FfiEncodeBearerNoteParams",
+        "FfiDecodedBearerNote",
+        "FfiPreparedBearerNote",
+        "FfiPreparedDynamicBearerDeposit",
+        "FfiInspectedBearerNote",
     ):
         kt_m = re.search(
             rf'override fun toString\(\):\s*String\s*=\s*"({re.escape(sensitive_type)}\([^"\n]*)"',

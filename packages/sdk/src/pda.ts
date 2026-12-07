@@ -249,6 +249,92 @@ function convertBits(
 }
 
 /**
+ * Encode raw bytes with a BIP-350 Bech32m HRP (`bech32mEncodeBytes`).
+ */
+export function bech32mEncodeBytes(
+  hrp: string,
+  raw: Uint8Array,
+  maxLen: number = BECH32_MAX_LEN,
+): string {
+  if (typeof hrp !== 'string' || hrp.length === 0) {
+    throw new RangeError('Bech32m HRP must be a non-empty lowercase ASCII string');
+  }
+  for (let i = 0; i < hrp.length; i++) {
+    const c = hrp.charCodeAt(i);
+    if (c < 97 || c > 122) {
+      throw new RangeError('Bech32m HRP must be lowercase ASCII a-z');
+    }
+  }
+  if (!(raw instanceof Uint8Array)) {
+    throw new RangeError('Bech32m payload must be a Uint8Array');
+  }
+  const data5 = convertBits(raw, 8, 5, true);
+  const checksum = bech32mCreateChecksum(hrp, data5);
+  let out = `${hrp}1`;
+  for (const v of data5) out += BECH32_CHARSET[v]!;
+  for (const v of checksum) out += BECH32_CHARSET[v]!;
+  if (out.length > maxLen) {
+    throw new RangeError(`Bech32m output length ${out.length} exceeds limit ${maxLen}`);
+  }
+  return out;
+}
+
+/**
+ * Strictly decode a BIP-350 Bech32m string with an expected HRP and maximum character length.
+ * Rejects leading/trailing whitespace, non-printable ASCII, mixed case, wrong HRP, invalid
+ * Bech32m checksum, and non-zero padding bits.
+ */
+export function bech32mDecodeBytes(
+  encoded: string,
+  expectedHrp: string,
+  maxLen: number = BECH32_MAX_LEN,
+): { encoded: string; bytes: Uint8Array } {
+  if (typeof encoded !== 'string' || encoded.length < 8 || encoded.length > maxLen) {
+    throw new Error(
+      `Invalid Bech32m string length (${typeof encoded === 'string' ? encoded.length : String(encoded)})`,
+    );
+  }
+  let hasLower = false;
+  let hasUpper = false;
+  for (let i = 0; i < encoded.length; i++) {
+    const code = encoded.charCodeAt(i);
+    if (code < 33 || code > 126) {
+      throw new Error(`Invalid character in Bech32m string at index ${i}`);
+    }
+    if (code >= 97 && code <= 122) hasLower = true;
+    if (code >= 65 && code <= 90) hasUpper = true;
+  }
+  if (hasLower && hasUpper) {
+    throw new Error('Mixed case is forbidden in Bech32m string');
+  }
+  const lower = encoded.toLowerCase();
+  const sep = lower.lastIndexOf('1');
+  if (sep < 1 || sep + 7 > lower.length) {
+    throw new Error('Invalid Bech32m separator position');
+  }
+  const hrp = lower.slice(0, sep);
+  if (hrp !== expectedHrp) {
+    throw new Error(`Invalid Bech32m HRP: expected "${expectedHrp}", got "${hrp}"`);
+  }
+  const dataPart = lower.slice(sep + 1);
+  const dataValues: number[] = [];
+  for (let i = 0; i < dataPart.length; i++) {
+    const code = dataPart.charCodeAt(i);
+    const val = code < 128 ? BECH32_CHARSET_MAP[code]! : -1;
+    if (val < 0) {
+      throw new Error(`Invalid Bech32m character '${dataPart[i]}'`);
+    }
+    dataValues.push(val);
+  }
+  if (bech32Polymod([...bech32HrpExpand(hrp), ...dataValues]) !== BECH32M_CONST) {
+    throw new Error('Invalid Bech32m checksum');
+  }
+  const payload5 = dataValues.slice(0, dataValues.length - 6);
+  const bytes = new Uint8Array(convertBits(payload5, 5, 8, false));
+  return { encoded: lower, bytes };
+}
+
+/**
  * Encode `(spendPk[32], viewPk[32])` into a canonical BIP-350 Bech32m `aud1...` stealth address
  * (`hrp = "aud"`, payload `0x01 || spend_pk[32] || view_pk[32]`, 114 lowercase characters).
  */
@@ -271,12 +357,7 @@ export function formatAudrenAddress(spendPk: Uint8Array, viewPk: Uint8Array): st
   raw[0] = ADDR_VERSION_V1;
   raw.set(spendPk, 1);
   raw.set(viewPk, 33);
-  const data5 = convertBits(raw, 8, 5, true);
-  const checksum = bech32mCreateChecksum(AUDREN_ADDR_HRP, data5);
-  let out = `${AUDREN_ADDR_HRP}1`;
-  for (const v of data5) out += BECH32_CHARSET[v]!;
-  for (const v of checksum) out += BECH32_CHARSET[v]!;
-  return out;
+  return bech32mEncodeBytes(AUDREN_ADDR_HRP, raw, BECH32_MAX_LEN);
 }
 
 /**
@@ -286,48 +367,11 @@ export function formatAudrenAddress(spendPk: Uint8Array, viewPk: Uint8Array): st
  * non-canonical `spendPk >= r`, and non-contributory / low-order X25519 `viewPk`.
  */
 export function parseAudrenAddress(encoded: string): ParsedAudrenAddress {
-  if (typeof encoded !== 'string' || encoded.length < 8 || encoded.length > BECH32_MAX_LEN) {
-    throw new Error(
-      `Invalid Audren Bech32m address length (${typeof encoded === 'string' ? encoded.length : String(encoded)})`,
-    );
-  }
-  let hasLower = false;
-  let hasUpper = false;
-  for (let i = 0; i < encoded.length; i++) {
-    const code = encoded.charCodeAt(i);
-    if (code < 33 || code > 126) {
-      throw new Error(`Invalid character in Audren Bech32m address at index ${i}`);
-    }
-    if (code >= 97 && code <= 122) hasLower = true;
-    if (code >= 65 && code <= 90) hasUpper = true;
-  }
-  if (hasLower && hasUpper) {
-    throw new Error('Mixed case is forbidden in Bech32m Audren address');
-  }
-  const lower = encoded.toLowerCase();
-  const sep = lower.lastIndexOf('1');
-  if (sep < 1 || sep + 7 > lower.length) {
-    throw new Error('Invalid Bech32m separator position in Audren address');
-  }
-  const hrp = lower.slice(0, sep);
-  if (hrp !== AUDREN_ADDR_HRP) {
-    throw new Error(`Invalid Audren address HRP: expected "${AUDREN_ADDR_HRP}", got "${hrp}"`);
-  }
-  const dataPart = lower.slice(sep + 1);
-  const dataValues: number[] = [];
-  for (let i = 0; i < dataPart.length; i++) {
-    const code = dataPart.charCodeAt(i);
-    const val = code < 128 ? BECH32_CHARSET_MAP[code]! : -1;
-    if (val < 0) {
-      throw new Error(`Invalid Bech32m character '${dataPart[i]}' in Audren address`);
-    }
-    dataValues.push(val);
-  }
-  if (bech32Polymod([...bech32HrpExpand(hrp), ...dataValues]) !== BECH32M_CONST) {
-    throw new Error('Invalid Bech32m checksum in Audren address');
-  }
-  const payload5 = dataValues.slice(0, dataValues.length - 6);
-  const raw = new Uint8Array(convertBits(payload5, 5, 8, false));
+  const { encoded: lower, bytes: raw } = bech32mDecodeBytes(
+    encoded,
+    AUDREN_ADDR_HRP,
+    BECH32_MAX_LEN,
+  );
   if (raw.byteLength !== 65 || raw[0] !== ADDR_VERSION_V1) {
     throw new Error(`Invalid Audren address payload length or version (len=${raw.byteLength}, v=${raw[0]})`);
   }

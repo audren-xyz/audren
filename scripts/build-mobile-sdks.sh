@@ -135,6 +135,31 @@ kt_patches = [
         '    override fun toString(): String =\n'
         '        "FfiProveJoinSplitFromStoreParams(spendSk=<REDACTED>, storeJson=<REDACTED>, inputNotesCount=${inputNotes.size}, outputsCount=${outputs.size}, publicAssetMint=$publicAssetMint, publicAmountOut=$publicAmountOut, relayerFeeAmount=$relayerFeeAmount, omitNf1=$omitNf1, seed32=<REDACTED>)"\n',
     ),
+    (
+        "FfiEncodeBearerNoteParams",
+        '    override fun toString(): String =\n'
+        '        "FfiEncodeBearerNoteParams(network=$network, poolId=$poolId, laneId=$laneId, leafIndex=$leafIndex, secret=<REDACTED>)"\n',
+    ),
+    (
+        "FfiDecodedBearerNote",
+        '    override fun toString(): String =\n'
+        '        "FfiDecodedBearerNote(token=<REDACTED>, version=$version, network=$network, poolId=$poolId, laneId=$laneId, leafIndex=$leafIndex, secret=<REDACTED>)"\n',
+    ),
+    (
+        "FfiPreparedBearerNote",
+        '    override fun toString(): String =\n'
+        '        "FfiPreparedBearerNote(stealthOwner=<${stealthOwner.size}B>, tweak=<REDACTED>, blinding=<REDACTED>, commitment=<${commitment.size}B>, memo106=<${memo106.size}B>, amount=$amount, mint=<${mint.size}B>)"\n',
+    ),
+    (
+        "FfiPreparedDynamicBearerDeposit",
+        '    override fun toString(): String =\n'
+        '        "FfiPreparedDynamicBearerDeposit(stealthOwner=<${stealthOwner.size}B>, tweak=<REDACTED>, blinding=<REDACTED>, dynMemoHead34=<${dynMemoHead34.size}B>, dynMask72=<REDACTED>, dynamicMemoInput106=<REDACTED>)"\n',
+    ),
+    (
+        "FfiInspectedBearerNote",
+        '    override fun toString(): String =\n'
+        '        "FfiInspectedBearerNote(status=$status, network=$network, poolId=$poolId, laneId=$laneId, leafIndex=$leafIndex, mintB58=$mintB58, amount=$amount, paymentIdDisplay=$paymentIdDisplay, isDynamic=$isDynamic, nullifierPda=$nullifierPda, tweak=<REDACTED>, blinding=<REDACTED>)"\n',
+    ),
 ]
 for cls, override_code in kt_patches:
     marker = f'"{cls}('
@@ -254,6 +279,41 @@ extension FfiJoinSplitOutputSpec: CustomStringConvertible, CustomDebugStringConv
 extension FfiProveJoinSplitFromStoreParams: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String {
         "FfiProveJoinSplitFromStoreParams(spendSk=<REDACTED>, storeJson=<REDACTED>, inputNotesCount=\\(inputNotes.count), outputsCount=\\(outputs.count), publicAssetMint=\\(String(describing: publicAssetMint)), publicAmountOut=\\(publicAmountOut), relayerFeeAmount=\\(relayerFeeAmount), omitNf1=\\(omitNf1), seed32=<REDACTED>)"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiEncodeBearerNoteParams: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiEncodeBearerNoteParams(network=\\(network), poolId=\\(poolId), laneId=\\(laneId), leafIndex=\\(leafIndex), secret=<REDACTED>)"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiDecodedBearerNote: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiDecodedBearerNote(token=<REDACTED>, version=\\(version), network=\\(network), poolId=\\(poolId), laneId=\\(laneId), leafIndex=\\(leafIndex), secret=<REDACTED>)"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiPreparedBearerNote: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiPreparedBearerNote(stealthOwner=<\\(stealthOwner.count)B>, tweak=<REDACTED>, blinding=<REDACTED>, commitment=<\\(commitment.count)B>, memo106=<\\(memo106.count)B>, amount=\\(amount), mint=<\\(mint.count)B>)"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiPreparedDynamicBearerDeposit: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiPreparedDynamicBearerDeposit(stealthOwner=<\\(stealthOwner.count)B>, tweak=<REDACTED>, blinding=<REDACTED>, dynMemoHead34=<\\(dynMemoHead34.count)B>, dynMask72=<REDACTED>, dynamicMemoInput106=<REDACTED>)"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiInspectedBearerNote: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiInspectedBearerNote(status=\\(status), network=\\(network), poolId=\\(poolId), laneId=\\(laneId), leafIndex=\\(leafIndex), mintB58=\\(mintB58), amount=\\(amount), paymentIdDisplay=\\(String(describing: paymentIdDisplay)), isDynamic=\\(isDynamic), nullifierPda=\\(nullifierPda), tweak=<REDACTED>, blinding=<REDACTED>)"
     }
     public var debugDescription: String { description }
 }

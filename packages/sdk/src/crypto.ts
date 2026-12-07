@@ -1294,6 +1294,72 @@ export function tryDecryptAndVerifyMemoEntry(
 }
 
 /**
+ * Strictly decrypt and verify a post-quantum symmetric `nk`-keyed `106 B` `MemoPage` entry
+ * (`viewTag[2]`, `epk[32]`, `ct72[72]`) against `onchainCmBe`, **strictly skipping** the
+ * X25519 ECDH fallback branch (supports both static AEAD and dynamic `AUD1DYN1`/`AUD1RFD1`
+ * self-memos). Used by `audren-bearer/v1` to guarantee 100% hash-based / PQ symmetric
+ * confidentiality with zero X25519 HNDL exposure.
+ */
+export function tryDecryptAndVerifySelfMemoEntry(
+  spendPk: Uint8Array,
+  nk: Uint8Array,
+  viewTag: Uint8Array,
+  epk: Uint8Array,
+  ct72: Uint8Array,
+  onchainCmBe: Uint8Array,
+): DecryptedMemo | null {
+  if (
+    !(spendPk instanceof Uint8Array) ||
+    spendPk.byteLength !== 32 ||
+    !(nk instanceof Uint8Array) ||
+    nk.byteLength !== 32 ||
+    !(viewTag instanceof Uint8Array) ||
+    viewTag.byteLength !== 2 ||
+    !(epk instanceof Uint8Array) ||
+    epk.byteLength !== 32 ||
+    !(ct72 instanceof Uint8Array) ||
+    ct72.byteLength !== MEMO_CT_LEN ||
+    !(onchainCmBe instanceof Uint8Array) ||
+    onchainCmBe.byteLength !== 32 ||
+    isAllZero32(epk) ||
+    !isCanonicalCurve25519U(epk)
+  ) {
+    return null;
+  }
+  let spendPkFr: bigint;
+  let selfMemoKey: Uint8Array;
+  try {
+    spendPkFr = frFromBeBytesStrict(spendPk);
+    selfMemoKey = deriveSelfMemoKey(nk);
+  } catch {
+    return null;
+  }
+  let sharedSelf: Uint8Array | null = null;
+  try {
+    sharedSelf = deriveSelfShared(selfMemoKey, epk);
+    const expVt = sha256LabeledSlice(KDF_DOMAIN_VIEW_TAG, sharedSelf, 2);
+    if (expVt[0] !== viewTag[0] || expVt[1] !== viewTag[1]) {
+      return null;
+    }
+    if (!isContributoryX25519Point(epk)) {
+      return null;
+    }
+    const hit = decryptMemoPayloadForShared(
+      sharedSelf,
+      viewTag,
+      epk,
+      ct72,
+      KDF_DOMAIN_HIT_DEDUP_SELF,
+    );
+    if (!hit) return null;
+    return verifyDecryptedMemoCommitment(spendPkFr, hit.memo, onchainCmBe) ? hit.memo : null;
+  } finally {
+    selfMemoKey.fill(0);
+    sharedSelf?.fill(0);
+  }
+}
+
+/**
  * Strictly verify an inbound X25519 static ChaCha20-Poly1305 AEAD `106 B` note memo against
  * `onchainCmBe` using ONLY `(fvk.spendPk, fvk.viewSk)` — skipping the Track 2 symmetric `nk`
  * self-memo branch and rejecting unauthenticated dynamic XOR (`AUD1DYN1`/`AUD1RFD1`) memos.

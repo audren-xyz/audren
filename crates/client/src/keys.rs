@@ -44,7 +44,7 @@ use crate::ClientError;
 const ADDR_VERSION_V1: u8 = 0x01;
 const ADDR_HRP: &str = "aud";
 const BECH32M_CONST: u32 = 0x2bc8_30a3;
-const BECH32_CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+pub(crate) const BECH32_CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 const MAX_BECH32M_LEN: usize = 128;
 const X25519_PROBE_SCALAR: [u8; 32] = [0x09; 32];
 
@@ -171,7 +171,7 @@ fn bech32_hrp_expand(hrp: &str) -> Vec<u8> {
     out
 }
 
-fn bech32m_create_checksum(hrp: &str, data: &[u8]) -> [u8; 6] {
+pub(crate) fn bech32m_create_checksum(hrp: &str, data: &[u8]) -> [u8; 6] {
     let mut values = bech32_hrp_expand(hrp);
     values.extend_from_slice(data);
     values.extend_from_slice(&[0u8; 6]);
@@ -183,13 +183,13 @@ fn bech32m_create_checksum(hrp: &str, data: &[u8]) -> [u8; 6] {
     out
 }
 
-fn bech32m_verify_checksum(hrp: &str, data_with_checksum: &[u8]) -> bool {
+pub(crate) fn bech32m_verify_checksum(hrp: &str, data_with_checksum: &[u8]) -> bool {
     let mut values = bech32_hrp_expand(hrp);
     values.extend_from_slice(data_with_checksum);
     bech32_polymod(&values) == BECH32M_CONST
 }
 
-fn convert_bits(
+pub(crate) fn convert_bits(
     data: &[u8],
     from_bits: u32,
     to_bits: u32,
@@ -226,7 +226,7 @@ fn convert_bits(
     Ok(out)
 }
 
-fn bech32_char_value(b: u8) -> Option<u8> {
+pub(crate) fn bech32_char_value(b: u8) -> Option<u8> {
     BECH32_CHARSET
         .iter()
         .position(|&c| c == b)
@@ -1632,6 +1632,46 @@ pub(crate) fn try_decrypt_and_verify_memo_entry_with_key(
         KDF_DOMAIN_HIT_DEDUP,
     )?;
     verify_decrypted_memo_commitment(fvk, &candidate, onchain_cm_be).then_some(candidate)
+}
+
+/// Post-quantum symmetric-only `nk`-keyed memo decryption & mandatory `onchain_cm_be` verification.
+///
+/// Strictly skips the classical X25519 ECDH branch and requires only `(spend_pk, nk)`. Handles
+/// both static AEAD self-memos (`encrypt_self_note_memo_with_payment_id`) and dynamic XOR
+/// self-memos (`prepare_dynamic_self_note_memo` -> `AUD1DYN1` / `AUD1RFD1`), enforcing canonical
+/// Curve25519 `epk`, contributory point validation, AEAD AAD authentication, and exact leaf
+/// commitment verification against `onchain_cm_be`.
+pub fn try_decrypt_and_verify_self_memo_entry(
+    spend_pk: &[u8; 32],
+    nk: &[u8; 32],
+    view_tag: [u8; 2],
+    epk: &[u8; 32],
+    ct72: &[u8; MEMO_CT_LEN],
+    onchain_cm_be: &[u8; 32],
+) -> Option<DecryptedMemo> {
+    if *epk == [0u8; 32] || !is_canonical_curve25519_u(epk) {
+        return None;
+    }
+    let self_memo_key = derive_self_memo_key(nk).ok()?;
+    let shared_self = derive_self_shared(&self_memo_key, epk);
+    if derive_view_tag(&shared_self) != view_tag {
+        return None;
+    }
+    if !is_contributory_x25519_point(epk) {
+        return None;
+    }
+    let (candidate, _) = try_decrypt_memo_payload_for_shared(
+        &shared_self,
+        view_tag,
+        epk,
+        ct72,
+        KDF_DOMAIN_HIT_DEDUP_SELF,
+    )?;
+    let spend_pk_fr = fr_from_be_bytes_strict(spend_pk)?;
+    let stealth = derive_stealth_owner(spend_pk_fr, candidate.tweak);
+    let asset_id = derive_asset_id(&candidate.mint);
+    let computed = compute_note_commitment(stealth, asset_id, candidate.amount, candidate.blinding);
+    (fr_to_be_bytes(&computed) == *onchain_cm_be).then_some(candidate)
 }
 
 /// Decrypt or unmask a `106 B` `MemoPage` entry (`view_tag[2]`, `epk[32]`, `ct72[72]`) using

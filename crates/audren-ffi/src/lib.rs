@@ -46,6 +46,21 @@ use audren_client::{
         RootVerificationSource as RustRootVerificationSource,
         ThresholdBalanceProof as RustThresholdBalanceProof,
     },
+    bearer::{
+        build_bearer_claim_uri as rust_build_bearer_claim_uri,
+        decode_bearer_note as rust_decode_bearer_note, derive_bearer_keys as rust_derive_bearer_keys,
+        derive_bearer_seed as rust_derive_bearer_seed,
+        encode_bearer_note as rust_encode_bearer_note,
+        is_valid_bearer_note as rust_is_valid_bearer_note,
+        plan_bearer_inspect_nullifiers as rust_plan_bearer_inspect_nullifiers,
+        plan_bearer_inspect_pages as rust_plan_bearer_inspect_pages,
+        prepare_bearer_note as rust_prepare_bearer_note,
+        prepare_dynamic_bearer_deposit as rust_prepare_dynamic_bearer_deposit,
+        scan_pages_for_bearer_secret as rust_scan_pages_for_bearer_secret,
+        verify_bearer_note_from_accounts as rust_verify_bearer_note_from_accounts,
+        BearerNetwork as RustBearerNetwork, BearerNoteStatus as RustBearerNoteStatus,
+        EncodeBearerNoteParams as RustEncodeBearerNoteParams,
+    },
     instructions::{
         compute_page_rollovers,
         compute_soundness_canary_public_input as rust_compute_soundness_canary_public_input,
@@ -3847,4 +3862,458 @@ pub fn verify_portfolio_holdings_on_chain_ffi(
             })
             .collect(),
     })
+}
+
+// =============================================================================
+// Portable Bearer Note Capability (`audren-bearer/v1`, Bech32m `audb1...`)
+// =============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiBearerNetwork {
+    Mainnet,
+    Devnet,
+    Custom,
+}
+
+impl From<FfiBearerNetwork> for RustBearerNetwork {
+    fn from(n: FfiBearerNetwork) -> Self {
+        match n {
+            FfiBearerNetwork::Mainnet => Self::Mainnet,
+            FfiBearerNetwork::Devnet => Self::Devnet,
+            FfiBearerNetwork::Custom => Self::Custom,
+        }
+    }
+}
+
+impl From<RustBearerNetwork> for FfiBearerNetwork {
+    fn from(n: RustBearerNetwork) -> Self {
+        match n {
+            RustBearerNetwork::Mainnet => Self::Mainnet,
+            RustBearerNetwork::Devnet => Self::Devnet,
+            RustBearerNetwork::Custom => Self::Custom,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiBearerNoteStatus {
+    Unclaimed,
+    Spent,
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct FfiEncodeBearerNoteParams {
+    pub network: FfiBearerNetwork,
+    pub pool_id: u32,
+    pub lane_id: u8,
+    pub leaf_index: u64,
+    pub secret: Vec<u8>,
+}
+
+impl std::fmt::Debug for FfiEncodeBearerNoteParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FfiEncodeBearerNoteParams")
+            .field("network", &self.network)
+            .field("pool_id", &self.pool_id)
+            .field("lane_id", &self.lane_id)
+            .field("leaf_index", &self.leaf_index)
+            .field("secret", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct FfiDecodedBearerNote {
+    pub token: String,
+    pub version: u8,
+    pub network: FfiBearerNetwork,
+    pub pool_id: u32,
+    pub lane_id: u8,
+    pub leaf_index: u64,
+    pub secret: Vec<u8>,
+}
+
+impl std::fmt::Debug for FfiDecodedBearerNote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FfiDecodedBearerNote")
+            .field("token", &"<redacted>")
+            .field("version", &self.version)
+            .field("network", &self.network)
+            .field("pool_id", &self.pool_id)
+            .field("lane_id", &self.lane_id)
+            .field("leaf_index", &self.leaf_index)
+            .field("secret", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct FfiPreparedBearerNote {
+    pub stealth_owner: Vec<u8>,
+    pub tweak: Vec<u8>,
+    pub blinding: Vec<u8>,
+    pub commitment: Vec<u8>,
+    pub memo_106: Vec<u8>,
+    pub amount: u64,
+    pub mint: Vec<u8>,
+    pub payment_id: Vec<u8>,
+}
+
+impl std::fmt::Debug for FfiPreparedBearerNote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FfiPreparedBearerNote")
+            .field("stealth_owner", &format!("<{}B>", self.stealth_owner.len()))
+            .field("tweak", &"<redacted>")
+            .field("blinding", &"<redacted>")
+            .field("commitment", &format!("<{}B>", self.commitment.len()))
+            .field("memo_106", &format!("<{}B>", self.memo_106.len()))
+            .field("amount", &self.amount)
+            .field("mint", &format!("<{}B>", self.mint.len()))
+            .finish()
+    }
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct FfiPreparedDynamicBearerDeposit {
+    pub stealth_owner: Vec<u8>,
+    pub tweak: Vec<u8>,
+    pub blinding: Vec<u8>,
+    pub dyn_memo_head_34: Vec<u8>,
+    pub dyn_mask_72: Vec<u8>,
+    pub dynamic_memo_input_106: Vec<u8>,
+}
+
+impl std::fmt::Debug for FfiPreparedDynamicBearerDeposit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FfiPreparedDynamicBearerDeposit")
+            .field("stealth_owner", &format!("<{}B>", self.stealth_owner.len()))
+            .field("tweak", &"<redacted>")
+            .field("blinding", &"<redacted>")
+            .field("dyn_memo_head_34", &format!("<{}B>", self.dyn_memo_head_34.len()))
+            .field("dyn_mask_72", &"<redacted>")
+            .field("dynamic_memo_input_106", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct FfiInspectedBearerNote {
+    pub status: FfiBearerNoteStatus,
+    pub network: FfiBearerNetwork,
+    pub pool_id: u32,
+    pub lane_id: u8,
+    pub leaf_index: u64,
+    pub global_leaf_index: u64,
+    pub mint: Vec<u8>,
+    pub mint_b58: String,
+    pub amount: u64,
+    pub payment_id: Vec<u8>,
+    pub payment_id_display: Option<String>,
+    pub is_dynamic: bool,
+    pub stealth_owner: Vec<u8>,
+    pub commitment: Vec<u8>,
+    pub nullifier: Vec<u8>,
+    pub nullifier_pda: String,
+    pub tweak: Vec<u8>,
+    pub blinding: Vec<u8>,
+}
+
+impl std::fmt::Debug for FfiInspectedBearerNote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FfiInspectedBearerNote")
+            .field("status", &self.status)
+            .field("network", &self.network)
+            .field("pool_id", &self.pool_id)
+            .field("lane_id", &self.lane_id)
+            .field("leaf_index", &self.leaf_index)
+            .field("mint_b58", &self.mint_b58)
+            .field("amount", &self.amount)
+            .field("payment_id_display", &self.payment_id_display)
+            .field("is_dynamic", &self.is_dynamic)
+            .field("nullifier_pda", &self.nullifier_pda)
+            .field("tweak", &"<redacted>")
+            .field("blinding", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiBearerInspectPagePlan {
+    pub subtree_page_seq: u64,
+    pub memo_page_seq: u64,
+    pub target_subtree_pda: String,
+    pub target_memo_pda: String,
+    pub addresses: Vec<String>,
+    pub target_subtree_index: u32,
+    pub target_memo_index: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiBearerInspectNullifierPlan {
+    pub target_nullifier_pda: String,
+    pub addresses: Vec<String>,
+    pub target_nullifier_index: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiRecoveredBearerLocator {
+    pub lane_id: u8,
+    pub leaf_index: u64,
+    pub mint: Vec<u8>,
+    pub amount: u64,
+    pub commitment: Vec<u8>,
+    pub nullifier: Vec<u8>,
+    pub payment_id: Vec<u8>,
+    pub is_dynamic: bool,
+}
+
+#[uniffi::export]
+pub fn derive_bearer_seed_ffi(
+    master_seed: Vec<u8>,
+    bearer_index: u32,
+) -> Result<Vec<u8>, AudrenFfiError> {
+    let seed = Zeroizing::new(master_seed);
+    let arr = Zeroizing::new(to_arr::<32>(&seed, "master_seed")?);
+    let out = rust_derive_bearer_seed(&arr, bearer_index)?;
+    Ok(out.to_vec())
+}
+
+#[uniffi::export]
+pub fn derive_bearer_keys_ffi(secret: Vec<u8>) -> Result<FfiAudrenKeys, AudrenFfiError> {
+    let sec = Zeroizing::new(secret);
+    let arr = Zeroizing::new(to_arr::<32>(&sec, "secret")?);
+    let keys = rust_derive_bearer_keys(&arr)?;
+    let addr = keys.address().encode()?;
+    Ok(FfiAudrenKeys {
+        spend_sk: fr_to_be_bytes(&keys.spend_sk).to_vec(),
+        spend_pk: fr_to_be_bytes(&keys.spend_pk).to_vec(),
+        nk: fr_to_be_bytes(&keys.nk).to_vec(),
+        view_sk: keys.view_sk.to_vec(),
+        view_pk: keys.view_pk.to_vec(),
+        address: addr,
+    })
+}
+
+#[uniffi::export]
+pub fn prepare_bearer_note_ffi(
+    secret: Vec<u8>,
+    rand_32: Vec<u8>,
+    amount: u64,
+    mint_bytes: Vec<u8>,
+    payment_id: Option<Vec<u8>>,
+) -> Result<FfiPreparedBearerNote, AudrenFfiError> {
+    let sec = Zeroizing::new(secret);
+    let r = Zeroizing::new(rand_32);
+    let sec_arr = Zeroizing::new(to_arr::<32>(&sec, "secret")?);
+    let rand_arr = Zeroizing::new(to_arr::<32>(&r, "rand_32")?);
+    let mint_arr = to_arr::<32>(&mint_bytes, "mint_bytes")?;
+    let mut pid = [0u8; MEMO_PAYMENT_ID_LEN];
+    if let Some(raw_pid) = payment_id {
+        if raw_pid.len() > MEMO_PAYMENT_ID_LEN {
+            return Err(AudrenFfiError::InvalidInput {
+                reason: format!(
+                    "payment_id length ({}) exceeds {MEMO_PAYMENT_ID_LEN} bytes",
+                    raw_pid.len()
+                ),
+            });
+        }
+        pid[..raw_pid.len()].copy_from_slice(&raw_pid);
+    }
+    let prep = rust_prepare_bearer_note(&sec_arr, *rand_arr, amount, &mint_arr, pid)?;
+    Ok(FfiPreparedBearerNote {
+        stealth_owner: fr_to_be_bytes(&prep.stealth_owner).to_vec(),
+        tweak: fr_to_be_bytes(&prep.tweak).to_vec(),
+        blinding: fr_to_be_bytes(&prep.blinding).to_vec(),
+        commitment: fr_to_be_bytes(&prep.commitment).to_vec(),
+        memo_106: prep.memo_106.to_vec(),
+        amount: prep.amount,
+        mint: prep.mint.to_vec(),
+        payment_id: prep.payment_id.to_vec(),
+    })
+}
+
+#[uniffi::export]
+pub fn prepare_dynamic_bearer_deposit_ffi(
+    secret: Vec<u8>,
+    rand_32: Vec<u8>,
+) -> Result<FfiPreparedDynamicBearerDeposit, AudrenFfiError> {
+    let sec = Zeroizing::new(secret);
+    let r = Zeroizing::new(rand_32);
+    let sec_arr = Zeroizing::new(to_arr::<32>(&sec, "secret")?);
+    let rand_arr = Zeroizing::new(to_arr::<32>(&r, "rand_32")?);
+    let prep = rust_prepare_dynamic_bearer_deposit(&sec_arr, *rand_arr)?;
+    Ok(FfiPreparedDynamicBearerDeposit {
+        stealth_owner: fr_to_be_bytes(&prep.stealth_owner).to_vec(),
+        tweak: fr_to_be_bytes(&prep.tweak).to_vec(),
+        blinding: fr_to_be_bytes(&prep.blinding).to_vec(),
+        dyn_memo_head_34: prep.dyn_memo_head_34.to_vec(),
+        dyn_mask_72: prep.dyn_mask_72.to_vec(),
+        dynamic_memo_input_106: prep.dynamic_memo_input_106.to_vec(),
+    })
+}
+
+#[uniffi::export]
+pub fn encode_bearer_note_ffi(params: FfiEncodeBearerNoteParams) -> Result<String, AudrenFfiError> {
+    let sec = Zeroizing::new(params.secret);
+    let sec_arr = Zeroizing::new(to_arr::<32>(&sec, "secret")?);
+    Ok(rust_encode_bearer_note(&RustEncodeBearerNoteParams {
+        network: params.network.into(),
+        pool_id: params.pool_id,
+        lane_id: params.lane_id,
+        leaf_index: params.leaf_index,
+        secret: *sec_arr,
+    })?)
+}
+
+#[uniffi::export]
+pub fn build_bearer_claim_uri_ffi(
+    token: String,
+    base_url: Option<String>,
+) -> Result<String, AudrenFfiError> {
+    Ok(rust_build_bearer_claim_uri(&token, base_url.as_deref())?)
+}
+
+#[uniffi::export]
+pub fn decode_bearer_note_ffi(input: String) -> Result<FfiDecodedBearerNote, AudrenFfiError> {
+    let dec = rust_decode_bearer_note(&input)?;
+    Ok(FfiDecodedBearerNote {
+        token: dec.token.clone(),
+        version: dec.version,
+        network: dec.network.into(),
+        pool_id: dec.pool_id,
+        lane_id: dec.lane_id,
+        leaf_index: dec.leaf_index,
+        secret: dec.secret.to_vec(),
+    })
+}
+
+#[uniffi::export]
+pub fn is_valid_bearer_note_ffi(input: String) -> bool {
+    rust_is_valid_bearer_note(&input)
+}
+
+#[uniffi::export]
+pub fn plan_bearer_inspect_pages_ffi(
+    input: String,
+    program_id: Option<String>,
+    strict_privacy: bool,
+    active_lanes_hint: Option<u8>,
+) -> Result<FfiBearerInspectPagePlan, AudrenFfiError> {
+    let dec = rust_decode_bearer_note(&input)?;
+    let prog = match program_id.as_deref() {
+        Some(p) => Some(parse_addr(p, "program_id")?),
+        None => None,
+    };
+    let plan = rust_plan_bearer_inspect_pages(&dec, prog.as_ref(), strict_privacy, active_lanes_hint)?;
+    Ok(FfiBearerInspectPagePlan {
+        subtree_page_seq: plan.subtree_page_seq,
+        memo_page_seq: plan.memo_page_seq,
+        target_subtree_pda: plan.target_subtree_pda.to_string(),
+        target_memo_pda: plan.target_memo_pda.to_string(),
+        addresses: plan.addresses,
+        target_subtree_index: plan.target_subtree_index as u32,
+        target_memo_index: plan.target_memo_index as u32,
+    })
+}
+
+#[uniffi::export]
+pub fn plan_bearer_inspect_nullifiers_ffi(
+    input: String,
+    nullifier: Vec<u8>,
+    program_id: Option<String>,
+    strict_privacy: bool,
+    decoy_count: Option<u32>,
+) -> Result<FfiBearerInspectNullifierPlan, AudrenFfiError> {
+    let dec = rust_decode_bearer_note(&input)?;
+    let nf = to_arr::<32>(&nullifier, "nullifier")?;
+    let prog = match program_id.as_deref() {
+        Some(p) => Some(parse_addr(p, "program_id")?),
+        None => None,
+    };
+    let plan = rust_plan_bearer_inspect_nullifiers(
+        &dec,
+        &nf,
+        prog.as_ref(),
+        strict_privacy,
+        decoy_count.map(|c| c as usize),
+    )?;
+    Ok(FfiBearerInspectNullifierPlan {
+        target_nullifier_pda: plan.target_nullifier_pda.to_string(),
+        addresses: plan.addresses,
+        target_nullifier_index: plan.target_nullifier_index as u32,
+    })
+}
+
+#[uniffi::export]
+pub fn verify_bearer_note_from_accounts_ffi(
+    input: String,
+    subtree_page_data: Vec<u8>,
+    memo_page_data: Vec<u8>,
+    nullifier_account_exists: bool,
+    program_id: Option<String>,
+) -> Result<FfiInspectedBearerNote, AudrenFfiError> {
+    let dec = rust_decode_bearer_note(&input)?;
+    let prog = match program_id.as_deref() {
+        Some(p) => Some(parse_addr(p, "program_id")?),
+        None => None,
+    };
+    let insp = rust_verify_bearer_note_from_accounts(
+        &dec,
+        &subtree_page_data,
+        &memo_page_data,
+        nullifier_account_exists,
+        prog.as_ref(),
+    )?;
+    Ok(FfiInspectedBearerNote {
+        status: match insp.status {
+            RustBearerNoteStatus::Unclaimed => FfiBearerNoteStatus::Unclaimed,
+            RustBearerNoteStatus::Spent => FfiBearerNoteStatus::Spent,
+        },
+        network: insp.network.into(),
+        pool_id: insp.pool_id,
+        lane_id: insp.lane_id,
+        leaf_index: insp.leaf_index,
+        global_leaf_index: insp.global_leaf_index,
+        mint: insp.mint.to_vec(),
+        mint_b58: insp.mint_b58.clone(),
+        amount: insp.amount,
+        payment_id: insp.payment_id.to_vec(),
+        payment_id_display: insp.payment_id_display.clone(),
+        is_dynamic: insp.is_dynamic,
+        stealth_owner: insp.stealth_owner.to_vec(),
+        commitment: insp.commitment.to_vec(),
+        nullifier: insp.nullifier.to_vec(),
+        nullifier_pda: insp.nullifier_pda.to_string(),
+        tweak: fr_to_be_bytes(&insp.tweak).to_vec(),
+        blinding: fr_to_be_bytes(&insp.blinding).to_vec(),
+    })
+}
+
+#[uniffi::export]
+pub fn scan_pages_for_bearer_secret_ffi(
+    secret: Vec<u8>,
+    pool_id: u32,
+    lane_id: u8,
+    subtree_page_data: Vec<u8>,
+    memo_page_data: Vec<u8>,
+) -> Result<Option<FfiRecoveredBearerLocator>, AudrenFfiError> {
+    let sec = Zeroizing::new(secret);
+    let sec_arr = Zeroizing::new(to_arr::<32>(&sec, "secret")?);
+    let found = rust_scan_pages_for_bearer_secret(
+        &sec_arr,
+        pool_id,
+        lane_id,
+        &subtree_page_data,
+        &memo_page_data,
+    )?;
+    Ok(found.map(|r| FfiRecoveredBearerLocator {
+        lane_id: r.lane_id,
+        leaf_index: r.leaf_index,
+        mint: r.mint.to_vec(),
+        amount: r.amount,
+        commitment: r.commitment.to_vec(),
+        nullifier: r.nullifier.to_vec(),
+        payment_id: r.payment_id.to_vec(),
+        is_dynamic: r.is_dynamic,
+    }))
 }

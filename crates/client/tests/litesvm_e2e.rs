@@ -15327,3 +15327,538 @@ fn test_24_v170_audren_cpi_0_lamport_pda_deposit_transact_and_archive_root() {
         "  [TEST 24 v1.7.0 AUDREN-CPI PASSED] 0-lamport PDA Deposit CU={cu_cpi_dep}, ArchiveRoot+Verify CU={cu_cpi_arch}, Transact CPI CU={cu_cpi_tx}"
     );
 }
+
+#[test]
+fn test_25_audren_bearer_v1_end_to_end_litesvm() {
+    use audren_client::bearer::{
+        build_bearer_claim_uri, decode_bearer_note, derive_bearer_keys, derive_bearer_seed,
+        encode_bearer_note, plan_bearer_inspect_nullifiers, plan_bearer_inspect_pages,
+        prepare_bearer_note, scan_pages_for_bearer_secret, verify_bearer_note_from_accounts,
+        BearerNetwork, BearerNoteStatus, EncodeBearerNoteParams,
+    };
+
+    let program_id = Address::new_from_array(AUDREN_PROGRAM_ID);
+    let mut svm = new_svm(program_id, None, None);
+    let payer = Keypair::new();
+    svm.airdrop(&payer.pubkey(), 100_000_000_000).unwrap();
+    let (vault_auth, _) = derive_vault_auth_pda(&program_id, POOL_ID);
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_init_pool(
+                program_id,
+                payer.pubkey(),
+                POOL_ID,
+                DEFAULT_ROOT_EPOCH_INTERVAL,
+                0,
+                0,
+            ))],
+            recommended_cu_limit_init_pool(),
+        ),
+        "InitPool",
+    );
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_init_lane(program_id, payer.pubkey(), POOL_ID, 0))],
+            recommended_cu_limit_init_lane(),
+        ),
+        "InitLane(0)",
+    );
+    let vault_wsol =
+        create_canonical_ata(&mut svm, &payer, vault_auth, wsol_mint_id(), spl_token_id());
+    let prover = AudrenProver::from_canonical_pk();
+    let wsol_asset = audren_client::audren_circuits::note::derive_asset_id(&WSOL_MINT);
+
+    // 1. Sender creates Bearer Note #1 (1.5 SOL) directly via Native SOL Deposit (leaf 0, lane 0)
+    let sender_seed = [0xA5; 32];
+    let b1_secret = derive_bearer_seed(&sender_seed, 0).unwrap();
+    let b1_keys = derive_bearer_keys(&b1_secret).unwrap();
+    let b1_pid = audren_client::keys::encode_payment_id_utf8("BEARER-E2E").unwrap();
+    let b1_amount = 1_500_000_000u64;
+    let b1_prep =
+        prepare_bearer_note(&b1_secret, [0x41; 32], b1_amount, &WSOL_MINT, b1_pid).unwrap();
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_deposit(
+                program_id,
+                payer.pubkey(),
+                POOL_ID,
+                wsol_mint_id(),
+                payer.pubkey(),
+                vault_wsol,
+                spl_token_id(),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                true,
+                false,
+                b1_amount,
+                b1_prep.stealth_owner,
+                b1_prep.blinding,
+                &b1_prep.memo_106,
+                &[],
+            ))],
+            recommended_cu_limit_deposit(false, 0),
+        ),
+        "Bearer #1 Native SOL Deposit",
+    );
+
+    let b1_token = encode_bearer_note(&EncodeBearerNoteParams {
+        network: BearerNetwork::Mainnet,
+        pool_id: POOL_ID,
+        lane_id: 0,
+        leaf_index: 0,
+        secret: *b1_secret,
+    })
+    .unwrap();
+    let b1_uri = build_bearer_claim_uri(&b1_token, Some("https://claim.example.org/v1")).unwrap();
+    let b1_decoded = decode_bearer_note(&b1_uri).unwrap();
+
+    // 2. Owner-aware inspection against REAL on-chain SubtreePage, MemoPage, and NullifierPDA
+    let owner_aware_nf_exists = |svm: &LiteSVM, nf_pda: &Address| -> bool {
+        svm.get_account(nf_pda)
+            .is_some_and(|acc| acc.owner == program_id)
+    };
+    let page_plan =
+        plan_bearer_inspect_pages(&b1_decoded, Some(&program_id), true, Some(4)).unwrap();
+    let sub_data = svm
+        .get_account(&page_plan.target_subtree_pda)
+        .unwrap()
+        .data
+        .clone();
+    let memo_data = svm
+        .get_account(&page_plan.target_memo_pda)
+        .unwrap()
+        .data
+        .clone();
+
+    let b1_inspected = verify_bearer_note_from_accounts(
+        &b1_decoded,
+        &sub_data,
+        &memo_data,
+        false,
+        Some(&program_id),
+    )
+    .unwrap();
+    let nf_plan = plan_bearer_inspect_nullifiers(
+        &b1_decoded,
+        &b1_inspected.nullifier,
+        Some(&program_id),
+        true,
+        None,
+    )
+    .unwrap();
+    assert_eq!(nf_plan.addresses.len(), 16);
+    assert!(!owner_aware_nf_exists(&svm, &nf_plan.target_nullifier_pda));
+    assert_eq!(b1_inspected.status, BearerNoteStatus::Unclaimed);
+    assert_eq!(b1_inspected.amount, b1_amount);
+    assert_eq!(b1_inspected.payment_id_display.as_deref(), Some("BEARER-E2E"));
+
+    // 3. Adversarial 1-lamport SystemProgram dust transfer to unspent NullifierPDA MUST stay Unclaimed!
+    let dust_ix = solana_system_interface::instruction::transfer(
+        &payer.pubkey(),
+        &nf_plan.target_nullifier_pda,
+        1_000_000,
+    );
+    expect_ok(
+        send_v1(&mut svm, &payer, &[], &[dust_ix], 50_000),
+        "Adversarial SystemProgram dust to unspent NullifierPDA",
+    );
+    let dust_acc = svm.get_account(&nf_plan.target_nullifier_pda).unwrap();
+    assert!(dust_acc.data.is_empty());
+    assert_ne!(dust_acc.owner, program_id);
+    assert!(!owner_aware_nf_exists(&svm, &nf_plan.target_nullifier_pda));
+
+    // 4. Bob claims Bearer #1 directly into his shielded aud1... vault (omit_nf1 = true)
+    let bob = AudrenKeys::from_seed(&[0xB2; 32]);
+    let b1_nk = fr_to_be_bytes(&b1_keys.nk);
+    let (path1, rk1, ri1, sr1) = reconstruct_witness_with(
+        |a| svm.get_account(a).map(|x| x.data),
+        &program_id,
+        POOL_ID,
+        0,
+        0,
+        b1_nk,
+    )
+    .unwrap();
+    let (bob_tw, bob_bl, bob_memo) = encrypt_note_memo_with_payment_id(
+        &bob.view_pk,
+        [0x42; 32],
+        b1_amount,
+        &WSOL_MINT,
+        [0; 14],
+    )
+    .unwrap();
+    let bob_stealth = derive_stealth_owner(bob.spend_pk, bob_tw);
+    let ctx_claim_priv = compute_transact_ctx_hash(
+        &program_id,
+        POOL_ID,
+        VK_ID_DEFAULT,
+        0,
+        0b001,
+        ASSET_MODE_PRIVATE,
+        false,
+        None,
+        None,
+        &[0u8; 32],
+        0,
+        0,
+        &bob_memo,
+    );
+    let bundle_priv = prover.build_and_prove(
+        sr1,
+        wsol_asset,
+        Fr::from(0u64),
+        0,
+        0,
+        ctx_claim_priv,
+        true, // omit_nf1 = true economy spend!
+        [
+            JoinSplitInputWitness {
+                spend_sk: b1_keys.spend_sk,
+                tweak: b1_inspected.tweak,
+                asset_id: wsol_asset,
+                amount: b1_amount,
+                blinding: b1_inspected.blinding,
+                is_dummy: false,
+                merkle_path: path1,
+            },
+            JoinSplitInputWitness {
+                spend_sk: b1_keys.spend_sk,
+                tweak: Fr::from(0u64),
+                asset_id: wsol_asset,
+                amount: 0,
+                blinding: Fr::from(11u64),
+                is_dummy: true,
+                merkle_path: MerklePath4Ary::default(),
+            },
+        ],
+        [
+            JoinSplitOutputWitness {
+                stealth_owner: bob_stealth,
+                asset_id: wsol_asset,
+                amount: b1_amount,
+                blinding: bob_bl,
+            },
+            JoinSplitOutputWitness::dummy(wsol_asset, Fr::from(12u64)),
+            JoinSplitOutputWitness::dummy(wsol_asset, Fr::from(13u64)),
+        ],
+        [0x43; 32],
+    );
+    assert_eq!(bundle_priv.nf0, b1_inspected.nullifier);
+    assert_eq!(bundle_priv.nf1, [0u8; 32]);
+    let claim_priv_ix = to_svm_ix(&build_transact(
+        program_id,
+        payer.pubkey(),
+        POOL_ID,
+        VK_ID_DEFAULT,
+        rk1,
+        ri1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0b001,
+        ASSET_MODE_PRIVATE,
+        false,
+        None,
+        (None, None, None),
+        &bundle_priv.proof_192,
+        &bundle_priv.nf0,
+        &bundle_priv.nf1,
+        &bundle_priv.cm0,
+        &bundle_priv.cm1,
+        &bundle_priv.cm2,
+        0,
+        0,
+        payer.pubkey(),
+        payer.pubkey(),
+        &bob_memo,
+        &[],
+    ));
+    let cu_priv_claim = expect_ok(
+        send_v1(&mut svm, &payer, &[], std::slice::from_ref(&claim_priv_ix), 240_000),
+        "Bearer #1 shielded claim (omit_nf1 = true)",
+    );
+
+    // 5. CRITICAL: On-chain spent NullifierPDA has `space = 0` & `owner == AUDREN_PROGRAM_ID`!
+    let spent_acc = svm.get_account(&nf_plan.target_nullifier_pda).unwrap();
+    assert_eq!(spent_acc.data.len(), 0);
+    assert_eq!(spent_acc.owner, program_id);
+    assert!(owner_aware_nf_exists(&svm, &nf_plan.target_nullifier_pda));
+    let b1_after = verify_bearer_note_from_accounts(
+        &b1_decoded,
+        &sub_data,
+        &memo_data,
+        owner_aware_nf_exists(&svm, &nf_plan.target_nullifier_pda),
+        Some(&program_id),
+    )
+    .unwrap();
+    assert_eq!(b1_after.status, BearerNoteStatus::Spent);
+
+    // Double-claim / replay attempt MUST revert on-chain!
+    svm.expire_blockhash();
+    assert!(
+        send_v1(&mut svm, &payer, &[], &[claim_priv_ix], 240_000).is_err(),
+        "Double-claim of spent bearer note MUST revert"
+    );
+
+    // 6. Shielded-to-Bearer #2 (0.75 SOL from Bob's shielded note) -> 0-SOL recipient public WSOL unwrap claim!
+    let b2_secret = derive_bearer_seed(&sender_seed, 1).unwrap();
+    let b2_keys = derive_bearer_keys(&b2_secret).unwrap();
+    let b2_amount = 750_000_000u64;
+    let b2_prep = prepare_bearer_note(&b2_secret, [0x44; 32], b2_amount, &WSOL_MINT, [0; 14]).unwrap();
+    let bob_nk = fr_to_be_bytes(&bob.nk);
+    let (bob_path, rk2, ri2, sr2) = reconstruct_witness_with(
+        |a| svm.get_account(a).map(|x| x.data),
+        &program_id,
+        POOL_ID,
+        0,
+        1,
+        bob_nk,
+    )
+    .unwrap();
+    let (chg_tw, chg_bl, chg_memo) = encrypt_self_note_memo_with_payment_id(
+        &bob_nk,
+        [0x45; 32],
+        b1_amount - b2_amount,
+        &WSOL_MINT,
+        [0; 14],
+    )
+    .unwrap();
+    let chg_stealth = derive_stealth_owner(bob.spend_pk, chg_tw);
+    let mut memos_b2 = Vec::with_capacity(212);
+    memos_b2.extend_from_slice(&b2_prep.memo_106);
+    memos_b2.extend_from_slice(&chg_memo);
+    let ctx_fund_b2 = compute_transact_ctx_hash(
+        &program_id,
+        POOL_ID,
+        VK_ID_DEFAULT,
+        0,
+        0b011,
+        ASSET_MODE_PRIVATE,
+        false,
+        None,
+        None,
+        &[0u8; 32],
+        0,
+        0,
+        &memos_b2,
+    );
+    let bundle_b2 = prover.build_and_prove(
+        sr2,
+        wsol_asset,
+        Fr::from(0u64),
+        0,
+        0,
+        ctx_fund_b2,
+        true,
+        [
+            JoinSplitInputWitness {
+                spend_sk: bob.spend_sk,
+                tweak: bob_tw,
+                asset_id: wsol_asset,
+                amount: b1_amount,
+                blinding: bob_bl,
+                is_dummy: false,
+                merkle_path: bob_path,
+            },
+            JoinSplitInputWitness {
+                spend_sk: bob.spend_sk,
+                tweak: Fr::from(0u64),
+                asset_id: wsol_asset,
+                amount: 0,
+                blinding: Fr::from(21u64),
+                is_dummy: true,
+                merkle_path: MerklePath4Ary::default(),
+            },
+        ],
+        [
+            JoinSplitOutputWitness {
+                stealth_owner: b2_prep.stealth_owner,
+                asset_id: wsol_asset,
+                amount: b2_amount,
+                blinding: b2_prep.blinding,
+            },
+            JoinSplitOutputWitness {
+                stealth_owner: chg_stealth,
+                asset_id: wsol_asset,
+                amount: b1_amount - b2_amount,
+                blinding: chg_bl,
+            },
+            JoinSplitOutputWitness::dummy(wsol_asset, Fr::from(22u64)),
+        ],
+        [0x46; 32],
+    );
+    expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_transact(
+                program_id,
+                payer.pubkey(),
+                POOL_ID,
+                VK_ID_DEFAULT,
+                rk2,
+                ri2,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0b011,
+                ASSET_MODE_PRIVATE,
+                false,
+                None,
+                (None, None, None),
+                &bundle_b2.proof_192,
+                &bundle_b2.nf0,
+                &bundle_b2.nf1,
+                &bundle_b2.cm0,
+                &bundle_b2.cm1,
+                &bundle_b2.cm2,
+                0,
+                0,
+                payer.pubkey(),
+                payer.pubkey(),
+                &memos_b2,
+                &[],
+            ))],
+            240_000,
+        ),
+        "Shielded-to-Bearer #2 funding Transact",
+    );
+
+    // Sender recovery finds exact (lane 0, leaf 2) from real on-chain pages without stored coordinates!
+    let sub_data2 = svm.get_account(&page_plan.target_subtree_pda).unwrap().data.clone();
+    let memo_data2 = svm.get_account(&page_plan.target_memo_pda).unwrap().data.clone();
+    let recovered_b2 =
+        scan_pages_for_bearer_secret(&b2_secret, POOL_ID, 0, &sub_data2, &memo_data2)
+            .unwrap()
+            .expect("sender recovery must locate Bearer #2 at leaf 2");
+    assert_eq!(recovered_b2.leaf_index, 2);
+    assert_eq!(recovered_b2.amount, b2_amount);
+
+    // Brand-new 0-SOL public recipient claims Bearer #2 via atomic WSOL unwrap + relayer fee!
+    let zero_sol_recipient = Keypair::new();
+    let fee_recipient = Keypair::new();
+    let relayer_fee = 5_000_000u64;
+    let net_out = b2_amount - relayer_fee;
+    let b2_nk = fr_to_be_bytes(&b2_keys.nk);
+    let (path2, rk3, ri3, sr3) = reconstruct_witness_with(
+        |a| svm.get_account(a).map(|x| x.data),
+        &program_id,
+        POOL_ID,
+        0,
+        2,
+        b2_nk,
+    )
+    .unwrap();
+    let ctx_pub = compute_transact_ctx_hash(
+        &program_id,
+        POOL_ID,
+        VK_ID_DEFAULT,
+        0,
+        0,
+        ASSET_MODE_PUBLIC,
+        true,
+        Some(&zero_sol_recipient.pubkey()),
+        Some(&fee_recipient.pubkey()),
+        &fr_to_be_bytes(&wsol_asset),
+        net_out,
+        relayer_fee,
+        &[],
+    );
+    let bundle_pub = prover.build_and_prove(
+        sr3,
+        wsol_asset,
+        wsol_asset,
+        net_out,
+        relayer_fee,
+        ctx_pub,
+        true,
+        [
+            JoinSplitInputWitness {
+                spend_sk: b2_keys.spend_sk,
+                tweak: b2_prep.tweak,
+                asset_id: wsol_asset,
+                amount: b2_amount,
+                blinding: b2_prep.blinding,
+                is_dummy: false,
+                merkle_path: path2,
+            },
+            JoinSplitInputWitness {
+                spend_sk: b2_keys.spend_sk,
+                tweak: Fr::from(0u64),
+                asset_id: wsol_asset,
+                amount: 0,
+                blinding: Fr::from(31u64),
+                is_dummy: true,
+                merkle_path: MerklePath4Ary::default(),
+            },
+        ],
+        [
+            JoinSplitOutputWitness::dummy(wsol_asset, Fr::from(32u64)),
+            JoinSplitOutputWitness::dummy(wsol_asset, Fr::from(33u64)),
+            JoinSplitOutputWitness::dummy(wsol_asset, Fr::from(34u64)),
+        ],
+        [0x47; 32],
+    );
+    let cu_pub_claim = expect_ok(
+        send_v1(
+            &mut svm,
+            &payer,
+            &[],
+            &[to_svm_ix(&build_transact(
+                program_id,
+                payer.pubkey(),
+                POOL_ID,
+                VK_ID_DEFAULT,
+                rk3,
+                ri3,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                ASSET_MODE_PUBLIC,
+                true, // WITHDRAW_FLAG_UNWRAP_WSOL -> native SOL to 0-SOL recipient + fee_recipient!
+                Some((wsol_mint_id(), vault_wsol, spl_token_id())),
+                (None, None, None),
+                &bundle_pub.proof_192,
+                &bundle_pub.nf0,
+                &bundle_pub.nf1,
+                &bundle_pub.cm0,
+                &bundle_pub.cm1,
+                &bundle_pub.cm2,
+                net_out,
+                relayer_fee,
+                zero_sol_recipient.pubkey(),
+                fee_recipient.pubkey(),
+                &[],
+                &[],
+            ))],
+            recommended_cu_limit_transact(true, 0, false, 0, 0),
+        ),
+        "Bearer #2 0-SOL public WSOL unwrap claim (omit_nf1 = true)",
+    );
+    assert_eq!(svm.get_balance(&zero_sol_recipient.pubkey()).unwrap(), net_out);
+    assert_eq!(svm.get_balance(&fee_recipient.pubkey()).unwrap(), relayer_fee);
+    println!(
+        "  [TEST 25 AUDREN-BEARER/V1 E2E PASSED] Shielded Claim CU={cu_priv_claim}, 0-SOL Public Unwrap Claim CU={cu_pub_claim}"
+    );
+}

@@ -11,7 +11,20 @@ import {
   AUDREN_PROGRAM_ID,
   DEFAULT_ROOT_EPOCH_INTERVAL,
   EPOCH_RING_LEN,
+  MEMO_CT_LEN,
+  MEMO_ENTRY_WIRE_LEN,
+  MEMO_MAGIC,
+  MEMO_NOTES_PER_PAGE,
+  MEMO_PAGE_LEN,
   MEMO_VERSION_V1,
+  MM_OFF_CIPHERTEXTS,
+  MM_OFF_COUNT,
+  MM_OFF_EPHEMERAL_PKS,
+  MM_OFF_LANE_ID,
+  MM_OFF_MAGIC,
+  MM_OFF_PAGE_SEQ,
+  MM_OFF_POOL_ID,
+  MM_OFF_VIEW_TAGS,
   NUM_LANES,
   PAUSE_HARD_FREEZE,
   PAUSE_OPEN,
@@ -20,7 +33,16 @@ import {
   ROOTS_MAGIC,
   ROOT_HISTORY_LEN,
   ROOT_RING_EPOCH,
+  SB_OFF_COUNT,
+  SB_OFF_LANE_ID,
+  SB_OFF_LEAVES,
+  SB_OFF_MAGIC,
+  SB_OFF_PAGE_SEQ,
+  SB_OFF_POOL_ID,
   SLOT_RING_LEN,
+  SUBTREE_LEAVES,
+  SUBTREE_MAGIC,
+  SUBTREE_PAGE_LEN,
   TAG_INIT_ROOT_HISTORY,
   TAG_TRIP_SOUNDNESS_CANARY,
   WSOL_MINT,
@@ -28,6 +50,7 @@ import {
   base58Decode,
   base58Encode,
   buildAudrenPaymentUri,
+  buildBearerClaimUri,
   buildHistoricalWitness4Ary,
   checkMemoViewTag,
   computeExecCtxHash,
@@ -39,6 +62,7 @@ import {
   computeSubtree256Root,
   computeSuperRoot4Ary,
   computeTransactCtxHash,
+  decodeBearerNote,
   decodeGlobalRootHistory,
   decodePoolGuardian,
   decodePoolState,
@@ -46,6 +70,8 @@ import {
   decayedVaultGuardUsed,
   deriveAssetId,
   deriveAssetIdBytes,
+  deriveBearerKeys,
+  deriveBearerSeed,
   deriveDecoyKey,
   deriveDefiSessionKeypair,
   deriveEscrowPdaSync,
@@ -66,18 +92,26 @@ import {
   deriveUnwrapPdaSync,
   deriveVaultAuthPdaSync,
   deriveVaultGuardPdaSync,
+  encodeBearerNote,
   encryptNoteMemo,
   encryptSelfNoteMemo,
   evaluateVaultGuardOutflow,
   exportFullViewingKey,
   frToBeBytes,
   isValidAudrenAddress,
+  isValidBearerNote,
   parseAudrenAddress,
   parseAudrenPaymentUri,
+  planBearerInspectNullifiers,
+  planBearerInspectPages,
   poseidon2,
   poseidon4,
+  prepareBearerNote,
+  prepareDynamicBearerDeposit,
   prepareDynamicNoteMemo,
   prepareDynamicSelfNoteMemo,
+  scanPagesForBearerSecret,
+  verifyBearerNoteFromAccounts,
   selectRootSnapshotForNotes,
   tryDecryptAndVerifyMemo,
   verifySelectiveDisclosureProof,
@@ -559,4 +593,148 @@ test('TypeScript @audren-xyz/sdk & @audren-xyz/sdk/prover WASM match spec/test-v
   const parsedEdgeUri = parseAudrenPaymentUri(pu.edge_0x_uri);
   assert.equal(toHex(parsedEdgeUri.paymentIdBytes), pu.edge_0x_payment_id_hex);
   assert.equal(parsedEdgeUri.paymentIdDisplay, pu.edge_0x_payment_id_display);
+
+  // Portable Bearer Note Capability (`audren-bearer/v1`, `audb1...`) cross-SDK conformance
+  const bv = vectors.bearer;
+  const bSecret = deriveBearerSeed(fromHex(bv.master_seed_hex), bv.bearer_index);
+  assert.equal(toHex(bSecret), bv.secret_hex);
+  const bKeys = deriveBearerKeys(bSecret);
+  assert.equal(toHex(bKeys.spendSkBytes), bv.keys.spend_sk_hex);
+  assert.equal(toHex(bKeys.spendPkBytes), bv.keys.spend_pk_hex);
+  assert.equal(toHex(bKeys.nkBytes), bv.keys.nk_hex);
+  assert.equal(toHex(bKeys.viewSk), bv.keys.view_sk_hex);
+  assert.equal(toHex(bKeys.viewPk), bv.keys.view_pk_hex);
+  assert.equal(bKeys.address, bv.keys.address);
+
+  const bPrep = prepareBearerNote({
+    secret: bSecret,
+    rand32: fromHex(bv.rand_32_hex),
+    amount: BigInt(bv.amount),
+    mint: fromHex(bv.mint_hex),
+    paymentId: fromHex(bv.payment_id_hex),
+  });
+  assert.equal(toHex(bPrep.stealthOwnerBytes), bv.stealth_owner_hex);
+  assert.equal(toHex(bPrep.tweakBytes), bv.tweak_hex);
+  assert.equal(toHex(bPrep.blindingBytes), bv.blinding_hex);
+  assert.equal(toHex(bPrep.commitmentBytes), bv.commitment_hex);
+  assert.equal(toHex(bPrep.memo106), bv.memo_106_hex);
+
+  const bDynPrep = prepareDynamicBearerDeposit({
+    secret: bSecret,
+    rand32: fromHex(bv.dyn_rand_32_hex),
+  });
+  assert.equal(toHex(bDynPrep.stealthOwnerBytes), bv.dyn_stealth_owner_hex);
+  assert.equal(toHex(bDynPrep.tweakBytes), bv.dyn_tweak_hex);
+  assert.equal(toHex(bDynPrep.blindingBytes), bv.dyn_blinding_hex);
+  assert.equal(toHex(bDynPrep.dynMemoHead34), bv.dyn_memo_head_34_hex);
+  assert.equal(toHex(bDynPrep.dynMask72), bv.dyn_mask_72_hex);
+  assert.equal(toHex(bDynPrep.dynamicMemoInput106), bv.dynamic_memo_input_106_hex);
+
+  const encodedBearer = encodeBearerNote({
+    network: bv.network,
+    poolId: bv.pool_id,
+    laneId: bv.lane_id,
+    leafIndex: BigInt(bv.leaf_index),
+    secret: bSecret,
+  });
+  assert.equal(encodedBearer, bv.token);
+  assert.equal(buildBearerClaimUri(encodedBearer), bv.claim_uri);
+  assert.equal(
+    buildBearerClaimUri(encodedBearer, 'https://claim.example.org/v1'),
+    bv.web_claim_uri,
+  );
+  assert.equal(isValidBearerNote(bv.token), true);
+  assert.equal(isValidBearerNote(bv.claim_uri), true);
+  assert.equal(isValidBearerNote(bv.web_claim_uri), true);
+  for (const bad of bv.invalid_tokens) {
+    assert.equal(isValidBearerNote(bad), false, `expected invalid bearer token: ${bad}`);
+  }
+
+  const decodedBearer = decodeBearerNote(bv.web_claim_uri);
+  assert.equal(decodedBearer.token, bv.token);
+  assert.equal(decodedBearer.network, bv.network);
+  assert.equal(decodedBearer.poolId, bv.pool_id);
+  assert.equal(decodedBearer.laneId, bv.lane_id);
+  assert.equal(decodedBearer.leafIndex, BigInt(bv.leaf_index));
+  assert.equal(toHex(decodedBearer.secret), bv.secret_hex);
+
+  const strictPages = planBearerInspectPages(decodedBearer, {
+    programId: vectors.program_id,
+    privacyMode: 'strict',
+    activeLanesHint: 4,
+  });
+  assert.deepEqual(strictPages.addresses, bv.strict_page_addresses);
+  assert.equal(strictPages.targetSubtreeIndex, bv.strict_target_subtree_index);
+  assert.equal(strictPages.targetMemoIndex, bv.strict_target_memo_index);
+  const fastPages = planBearerInspectPages(decodedBearer, {
+    programId: vectors.program_id,
+    privacyMode: 'fast',
+    activeLanesHint: 4,
+  });
+  assert.deepEqual(fastPages.addresses, bv.fast_page_addresses);
+
+  // Assemble synthetic SubtreePage + MemoPage and verify offline PQ decryption + sender recovery
+  const subSeq = BigInt(bv.leaf_index) / BigInt(SUBTREE_LEAVES);
+  const subSlot = Number(BigInt(bv.leaf_index) % BigInt(SUBTREE_LEAVES));
+  const memoSeq = BigInt(bv.leaf_index) / BigInt(MEMO_NOTES_PER_PAGE);
+  const memoSlot = Number(BigInt(bv.leaf_index) % BigInt(MEMO_NOTES_PER_PAGE));
+
+  const subPage = new Uint8Array(SUBTREE_PAGE_LEN);
+  subPage.set(new TextEncoder().encode(SUBTREE_MAGIC), SB_OFF_MAGIC);
+  subPage[SB_OFF_LANE_ID] = bv.lane_id;
+  new DataView(subPage.buffer).setUint16(SB_OFF_COUNT, subSlot + 1, true);
+  new DataView(subPage.buffer).setUint32(SB_OFF_POOL_ID, bv.pool_id, true);
+  new DataView(subPage.buffer).setBigUint64(SB_OFF_PAGE_SEQ, subSeq, true);
+  subPage.set(bPrep.commitmentBytes, SB_OFF_LEAVES + subSlot * 32);
+
+  const memoPage = new Uint8Array(MEMO_PAGE_LEN);
+  memoPage.set(new TextEncoder().encode(MEMO_MAGIC), MM_OFF_MAGIC);
+  memoPage[MM_OFF_LANE_ID] = bv.lane_id;
+  new DataView(memoPage.buffer).setUint16(MM_OFF_COUNT, memoSlot + 1, true);
+  new DataView(memoPage.buffer).setUint32(MM_OFF_POOL_ID, bv.pool_id, true);
+  new DataView(memoPage.buffer).setBigUint64(MM_OFF_PAGE_SEQ, memoSeq, true);
+  memoPage.set(bPrep.memo106.subarray(0, 2), MM_OFF_VIEW_TAGS + memoSlot * 2);
+  memoPage.set(bPrep.memo106.subarray(2, 34), MM_OFF_EPHEMERAL_PKS + memoSlot * 32);
+  memoPage.set(
+    bPrep.memo106.subarray(34, MEMO_ENTRY_WIRE_LEN),
+    MM_OFF_CIPHERTEXTS + memoSlot * MEMO_CT_LEN,
+  );
+
+  const inspected = verifyBearerNoteFromAccounts({
+    decoded: decodedBearer,
+    subtreePageData: subPage,
+    memoPageData: memoPage,
+    nullifierAccountExists: false,
+    programId: vectors.program_id,
+  });
+  assert.equal(inspected.status, 'unclaimed');
+  assert.equal(inspected.globalLeafIndex, BigInt(bv.global_leaf_index));
+  assert.equal(inspected.amount, BigInt(bv.amount));
+  assert.equal(inspected.mintB58, bv.mint_b58);
+  assert.equal(inspected.paymentIdDisplay, bv.payment_id_display);
+  assert.equal(toHex(inspected.nullifier), bv.nullifier_hex);
+  assert.equal(inspected.nullifierPda, bv.nullifier_pda);
+
+  const strictNfs = planBearerInspectNullifiers(decodedBearer, inspected.nullifier, {
+    programId: vectors.program_id,
+    privacyMode: 'strict',
+  });
+  assert.deepEqual(strictNfs.addresses, bv.strict_nullifier_addresses);
+  assert.equal(strictNfs.targetNullifierIndex, bv.strict_target_nullifier_index);
+  const fastNfs = planBearerInspectNullifiers(decodedBearer, inspected.nullifier, {
+    programId: vectors.program_id,
+    privacyMode: 'fast',
+  });
+  assert.deepEqual(fastNfs.addresses, bv.fast_nullifier_addresses);
+
+  const recovered = scanPagesForBearerSecret({
+    secret: bSecret,
+    poolId: bv.pool_id,
+    laneId: bv.lane_id,
+    subtreePageData: subPage,
+    memoPageData: memoPage,
+  });
+  assert.ok(recovered !== null);
+  assert.equal(recovered.leafIndex, BigInt(bv.leaf_index));
+  assert.equal(toHex(recovered.nullifier), bv.nullifier_hex);
 });

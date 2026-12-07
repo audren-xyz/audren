@@ -895,6 +895,138 @@ public func FfiConverterTypeFfiBalanceProofRpcAccounts_lower(_ value: FfiBalance
 }
 
 
+public struct FfiBearerInspectNullifierPlan: Equatable, Hashable {
+    public var targetNullifierPda: String
+    public var addresses: [String]
+    public var targetNullifierIndex: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(targetNullifierPda: String, addresses: [String], targetNullifierIndex: UInt32) {
+        self.targetNullifierPda = targetNullifierPda
+        self.addresses = addresses
+        self.targetNullifierIndex = targetNullifierIndex
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiBearerInspectNullifierPlan: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiBearerInspectNullifierPlan: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiBearerInspectNullifierPlan {
+        return
+            try FfiBearerInspectNullifierPlan(
+                targetNullifierPda: FfiConverterString.read(from: &buf), 
+                addresses: FfiConverterSequenceString.read(from: &buf), 
+                targetNullifierIndex: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiBearerInspectNullifierPlan, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.targetNullifierPda, into: &buf)
+        FfiConverterSequenceString.write(value.addresses, into: &buf)
+        FfiConverterUInt32.write(value.targetNullifierIndex, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBearerInspectNullifierPlan_lift(_ buf: RustBuffer) throws -> FfiBearerInspectNullifierPlan {
+    return try FfiConverterTypeFfiBearerInspectNullifierPlan.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBearerInspectNullifierPlan_lower(_ value: FfiBearerInspectNullifierPlan) -> RustBuffer {
+    return FfiConverterTypeFfiBearerInspectNullifierPlan.lower(value)
+}
+
+
+public struct FfiBearerInspectPagePlan: Equatable, Hashable {
+    public var subtreePageSeq: UInt64
+    public var memoPageSeq: UInt64
+    public var targetSubtreePda: String
+    public var targetMemoPda: String
+    public var addresses: [String]
+    public var targetSubtreeIndex: UInt32
+    public var targetMemoIndex: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(subtreePageSeq: UInt64, memoPageSeq: UInt64, targetSubtreePda: String, targetMemoPda: String, addresses: [String], targetSubtreeIndex: UInt32, targetMemoIndex: UInt32) {
+        self.subtreePageSeq = subtreePageSeq
+        self.memoPageSeq = memoPageSeq
+        self.targetSubtreePda = targetSubtreePda
+        self.targetMemoPda = targetMemoPda
+        self.addresses = addresses
+        self.targetSubtreeIndex = targetSubtreeIndex
+        self.targetMemoIndex = targetMemoIndex
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiBearerInspectPagePlan: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiBearerInspectPagePlan: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiBearerInspectPagePlan {
+        return
+            try FfiBearerInspectPagePlan(
+                subtreePageSeq: FfiConverterUInt64.read(from: &buf), 
+                memoPageSeq: FfiConverterUInt64.read(from: &buf), 
+                targetSubtreePda: FfiConverterString.read(from: &buf), 
+                targetMemoPda: FfiConverterString.read(from: &buf), 
+                addresses: FfiConverterSequenceString.read(from: &buf), 
+                targetSubtreeIndex: FfiConverterUInt32.read(from: &buf), 
+                targetMemoIndex: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiBearerInspectPagePlan, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.subtreePageSeq, into: &buf)
+        FfiConverterUInt64.write(value.memoPageSeq, into: &buf)
+        FfiConverterString.write(value.targetSubtreePda, into: &buf)
+        FfiConverterString.write(value.targetMemoPda, into: &buf)
+        FfiConverterSequenceString.write(value.addresses, into: &buf)
+        FfiConverterUInt32.write(value.targetSubtreeIndex, into: &buf)
+        FfiConverterUInt32.write(value.targetMemoIndex, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBearerInspectPagePlan_lift(_ buf: RustBuffer) throws -> FfiBearerInspectPagePlan {
+    return try FfiConverterTypeFfiBearerInspectPagePlan.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBearerInspectPagePlan_lower(_ value: FfiBearerInspectPagePlan) -> RustBuffer {
+    return FfiConverterTypeFfiBearerInspectPagePlan.lower(value)
+}
+
+
 public struct FfiBuiltWitnessBatch: Equatable, Hashable {
     public var snapshot: FfiRootSnapshotChoice
     public var superRoot: Data
@@ -1094,6 +1226,80 @@ public func FfiConverterTypeFfiCompactStoreSummary_lift(_ buf: RustBuffer) throw
 #endif
 public func FfiConverterTypeFfiCompactStoreSummary_lower(_ value: FfiCompactStoreSummary) -> RustBuffer {
     return FfiConverterTypeFfiCompactStoreSummary.lower(value)
+}
+
+
+public struct FfiDecodedBearerNote: Equatable, Hashable {
+    public var token: String
+    public var version: UInt8
+    public var network: FfiBearerNetwork
+    public var poolId: UInt32
+    public var laneId: UInt8
+    public var leafIndex: UInt64
+    public var secret: Data
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(token: String, version: UInt8, network: FfiBearerNetwork, poolId: UInt32, laneId: UInt8, leafIndex: UInt64, secret: Data) {
+        self.token = token
+        self.version = version
+        self.network = network
+        self.poolId = poolId
+        self.laneId = laneId
+        self.leafIndex = leafIndex
+        self.secret = secret
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiDecodedBearerNote: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiDecodedBearerNote: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiDecodedBearerNote {
+        return
+            try FfiDecodedBearerNote(
+                token: FfiConverterString.read(from: &buf), 
+                version: FfiConverterUInt8.read(from: &buf), 
+                network: FfiConverterTypeFfiBearerNetwork.read(from: &buf), 
+                poolId: FfiConverterUInt32.read(from: &buf), 
+                laneId: FfiConverterUInt8.read(from: &buf), 
+                leafIndex: FfiConverterUInt64.read(from: &buf), 
+                secret: FfiConverterData.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiDecodedBearerNote, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.token, into: &buf)
+        FfiConverterUInt8.write(value.version, into: &buf)
+        FfiConverterTypeFfiBearerNetwork.write(value.network, into: &buf)
+        FfiConverterUInt32.write(value.poolId, into: &buf)
+        FfiConverterUInt8.write(value.laneId, into: &buf)
+        FfiConverterUInt64.write(value.leafIndex, into: &buf)
+        FfiConverterData.write(value.secret, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiDecodedBearerNote_lift(_ buf: RustBuffer) throws -> FfiDecodedBearerNote {
+    return try FfiConverterTypeFfiDecodedBearerNote.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiDecodedBearerNote_lower(_ value: FfiDecodedBearerNote) -> RustBuffer {
+    return FfiConverterTypeFfiDecodedBearerNote.lower(value)
 }
 
 
@@ -1492,6 +1698,72 @@ public func FfiConverterTypeFfiDynamicMemoPrep_lift(_ buf: RustBuffer) throws ->
 #endif
 public func FfiConverterTypeFfiDynamicMemoPrep_lower(_ value: FfiDynamicMemoPrep) -> RustBuffer {
     return FfiConverterTypeFfiDynamicMemoPrep.lower(value)
+}
+
+
+public struct FfiEncodeBearerNoteParams: Equatable, Hashable {
+    public var network: FfiBearerNetwork
+    public var poolId: UInt32
+    public var laneId: UInt8
+    public var leafIndex: UInt64
+    public var secret: Data
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(network: FfiBearerNetwork, poolId: UInt32, laneId: UInt8, leafIndex: UInt64, secret: Data) {
+        self.network = network
+        self.poolId = poolId
+        self.laneId = laneId
+        self.leafIndex = leafIndex
+        self.secret = secret
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiEncodeBearerNoteParams: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiEncodeBearerNoteParams: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiEncodeBearerNoteParams {
+        return
+            try FfiEncodeBearerNoteParams(
+                network: FfiConverterTypeFfiBearerNetwork.read(from: &buf), 
+                poolId: FfiConverterUInt32.read(from: &buf), 
+                laneId: FfiConverterUInt8.read(from: &buf), 
+                leafIndex: FfiConverterUInt64.read(from: &buf), 
+                secret: FfiConverterData.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiEncodeBearerNoteParams, into buf: inout [UInt8]) {
+        FfiConverterTypeFfiBearerNetwork.write(value.network, into: &buf)
+        FfiConverterUInt32.write(value.poolId, into: &buf)
+        FfiConverterUInt8.write(value.laneId, into: &buf)
+        FfiConverterUInt64.write(value.leafIndex, into: &buf)
+        FfiConverterData.write(value.secret, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiEncodeBearerNoteParams_lift(_ buf: RustBuffer) throws -> FfiEncodeBearerNoteParams {
+    return try FfiConverterTypeFfiEncodeBearerNoteParams.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiEncodeBearerNoteParams_lower(_ value: FfiEncodeBearerNoteParams) -> RustBuffer {
+    return FfiConverterTypeFfiEncodeBearerNoteParams.lower(value)
 }
 
 
@@ -2374,6 +2646,124 @@ public func FfiConverterTypeFfiIngestNullifierPagesResult_lift(_ buf: RustBuffer
 #endif
 public func FfiConverterTypeFfiIngestNullifierPagesResult_lower(_ value: FfiIngestNullifierPagesResult) -> RustBuffer {
     return FfiConverterTypeFfiIngestNullifierPagesResult.lower(value)
+}
+
+
+public struct FfiInspectedBearerNote: Equatable, Hashable {
+    public var status: FfiBearerNoteStatus
+    public var network: FfiBearerNetwork
+    public var poolId: UInt32
+    public var laneId: UInt8
+    public var leafIndex: UInt64
+    public var globalLeafIndex: UInt64
+    public var mint: Data
+    public var mintB58: String
+    public var amount: UInt64
+    public var paymentId: Data
+    public var paymentIdDisplay: String?
+    public var isDynamic: Bool
+    public var stealthOwner: Data
+    public var commitment: Data
+    public var nullifier: Data
+    public var nullifierPda: String
+    public var tweak: Data
+    public var blinding: Data
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(status: FfiBearerNoteStatus, network: FfiBearerNetwork, poolId: UInt32, laneId: UInt8, leafIndex: UInt64, globalLeafIndex: UInt64, mint: Data, mintB58: String, amount: UInt64, paymentId: Data, paymentIdDisplay: String?, isDynamic: Bool, stealthOwner: Data, commitment: Data, nullifier: Data, nullifierPda: String, tweak: Data, blinding: Data) {
+        self.status = status
+        self.network = network
+        self.poolId = poolId
+        self.laneId = laneId
+        self.leafIndex = leafIndex
+        self.globalLeafIndex = globalLeafIndex
+        self.mint = mint
+        self.mintB58 = mintB58
+        self.amount = amount
+        self.paymentId = paymentId
+        self.paymentIdDisplay = paymentIdDisplay
+        self.isDynamic = isDynamic
+        self.stealthOwner = stealthOwner
+        self.commitment = commitment
+        self.nullifier = nullifier
+        self.nullifierPda = nullifierPda
+        self.tweak = tweak
+        self.blinding = blinding
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiInspectedBearerNote: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiInspectedBearerNote: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiInspectedBearerNote {
+        return
+            try FfiInspectedBearerNote(
+                status: FfiConverterTypeFfiBearerNoteStatus.read(from: &buf), 
+                network: FfiConverterTypeFfiBearerNetwork.read(from: &buf), 
+                poolId: FfiConverterUInt32.read(from: &buf), 
+                laneId: FfiConverterUInt8.read(from: &buf), 
+                leafIndex: FfiConverterUInt64.read(from: &buf), 
+                globalLeafIndex: FfiConverterUInt64.read(from: &buf), 
+                mint: FfiConverterData.read(from: &buf), 
+                mintB58: FfiConverterString.read(from: &buf), 
+                amount: FfiConverterUInt64.read(from: &buf), 
+                paymentId: FfiConverterData.read(from: &buf), 
+                paymentIdDisplay: FfiConverterOptionString.read(from: &buf), 
+                isDynamic: FfiConverterBool.read(from: &buf), 
+                stealthOwner: FfiConverterData.read(from: &buf), 
+                commitment: FfiConverterData.read(from: &buf), 
+                nullifier: FfiConverterData.read(from: &buf), 
+                nullifierPda: FfiConverterString.read(from: &buf), 
+                tweak: FfiConverterData.read(from: &buf), 
+                blinding: FfiConverterData.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiInspectedBearerNote, into buf: inout [UInt8]) {
+        FfiConverterTypeFfiBearerNoteStatus.write(value.status, into: &buf)
+        FfiConverterTypeFfiBearerNetwork.write(value.network, into: &buf)
+        FfiConverterUInt32.write(value.poolId, into: &buf)
+        FfiConverterUInt8.write(value.laneId, into: &buf)
+        FfiConverterUInt64.write(value.leafIndex, into: &buf)
+        FfiConverterUInt64.write(value.globalLeafIndex, into: &buf)
+        FfiConverterData.write(value.mint, into: &buf)
+        FfiConverterString.write(value.mintB58, into: &buf)
+        FfiConverterUInt64.write(value.amount, into: &buf)
+        FfiConverterData.write(value.paymentId, into: &buf)
+        FfiConverterOptionString.write(value.paymentIdDisplay, into: &buf)
+        FfiConverterBool.write(value.isDynamic, into: &buf)
+        FfiConverterData.write(value.stealthOwner, into: &buf)
+        FfiConverterData.write(value.commitment, into: &buf)
+        FfiConverterData.write(value.nullifier, into: &buf)
+        FfiConverterString.write(value.nullifierPda, into: &buf)
+        FfiConverterData.write(value.tweak, into: &buf)
+        FfiConverterData.write(value.blinding, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiInspectedBearerNote_lift(_ buf: RustBuffer) throws -> FfiInspectedBearerNote {
+    return try FfiConverterTypeFfiInspectedBearerNote.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiInspectedBearerNote_lower(_ value: FfiInspectedBearerNote) -> RustBuffer {
+    return FfiConverterTypeFfiInspectedBearerNote.lower(value)
 }
 
 
@@ -3693,6 +4083,154 @@ public func FfiConverterTypeFfiPortfolioHoldingsExpectation_lower(_ value: FfiPo
 }
 
 
+public struct FfiPreparedBearerNote: Equatable, Hashable {
+    public var stealthOwner: Data
+    public var tweak: Data
+    public var blinding: Data
+    public var commitment: Data
+    public var memo106: Data
+    public var amount: UInt64
+    public var mint: Data
+    public var paymentId: Data
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(stealthOwner: Data, tweak: Data, blinding: Data, commitment: Data, memo106: Data, amount: UInt64, mint: Data, paymentId: Data) {
+        self.stealthOwner = stealthOwner
+        self.tweak = tweak
+        self.blinding = blinding
+        self.commitment = commitment
+        self.memo106 = memo106
+        self.amount = amount
+        self.mint = mint
+        self.paymentId = paymentId
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiPreparedBearerNote: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPreparedBearerNote: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPreparedBearerNote {
+        return
+            try FfiPreparedBearerNote(
+                stealthOwner: FfiConverterData.read(from: &buf), 
+                tweak: FfiConverterData.read(from: &buf), 
+                blinding: FfiConverterData.read(from: &buf), 
+                commitment: FfiConverterData.read(from: &buf), 
+                memo106: FfiConverterData.read(from: &buf), 
+                amount: FfiConverterUInt64.read(from: &buf), 
+                mint: FfiConverterData.read(from: &buf), 
+                paymentId: FfiConverterData.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiPreparedBearerNote, into buf: inout [UInt8]) {
+        FfiConverterData.write(value.stealthOwner, into: &buf)
+        FfiConverterData.write(value.tweak, into: &buf)
+        FfiConverterData.write(value.blinding, into: &buf)
+        FfiConverterData.write(value.commitment, into: &buf)
+        FfiConverterData.write(value.memo106, into: &buf)
+        FfiConverterUInt64.write(value.amount, into: &buf)
+        FfiConverterData.write(value.mint, into: &buf)
+        FfiConverterData.write(value.paymentId, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPreparedBearerNote_lift(_ buf: RustBuffer) throws -> FfiPreparedBearerNote {
+    return try FfiConverterTypeFfiPreparedBearerNote.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPreparedBearerNote_lower(_ value: FfiPreparedBearerNote) -> RustBuffer {
+    return FfiConverterTypeFfiPreparedBearerNote.lower(value)
+}
+
+
+public struct FfiPreparedDynamicBearerDeposit: Equatable, Hashable {
+    public var stealthOwner: Data
+    public var tweak: Data
+    public var blinding: Data
+    public var dynMemoHead34: Data
+    public var dynMask72: Data
+    public var dynamicMemoInput106: Data
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(stealthOwner: Data, tweak: Data, blinding: Data, dynMemoHead34: Data, dynMask72: Data, dynamicMemoInput106: Data) {
+        self.stealthOwner = stealthOwner
+        self.tweak = tweak
+        self.blinding = blinding
+        self.dynMemoHead34 = dynMemoHead34
+        self.dynMask72 = dynMask72
+        self.dynamicMemoInput106 = dynamicMemoInput106
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiPreparedDynamicBearerDeposit: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPreparedDynamicBearerDeposit: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPreparedDynamicBearerDeposit {
+        return
+            try FfiPreparedDynamicBearerDeposit(
+                stealthOwner: FfiConverterData.read(from: &buf), 
+                tweak: FfiConverterData.read(from: &buf), 
+                blinding: FfiConverterData.read(from: &buf), 
+                dynMemoHead34: FfiConverterData.read(from: &buf), 
+                dynMask72: FfiConverterData.read(from: &buf), 
+                dynamicMemoInput106: FfiConverterData.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiPreparedDynamicBearerDeposit, into buf: inout [UInt8]) {
+        FfiConverterData.write(value.stealthOwner, into: &buf)
+        FfiConverterData.write(value.tweak, into: &buf)
+        FfiConverterData.write(value.blinding, into: &buf)
+        FfiConverterData.write(value.dynMemoHead34, into: &buf)
+        FfiConverterData.write(value.dynMask72, into: &buf)
+        FfiConverterData.write(value.dynamicMemoInput106, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPreparedDynamicBearerDeposit_lift(_ buf: RustBuffer) throws -> FfiPreparedDynamicBearerDeposit {
+    return try FfiConverterTypeFfiPreparedDynamicBearerDeposit.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPreparedDynamicBearerDeposit_lower(_ value: FfiPreparedDynamicBearerDeposit) -> RustBuffer {
+    return FfiConverterTypeFfiPreparedDynamicBearerDeposit.lower(value)
+}
+
+
 public struct FfiProveHoldingsParams: Equatable, Hashable {
     public var spendSk: Data
     public var storeJson: String
@@ -3886,6 +4424,84 @@ public func FfiConverterTypeFfiProveJoinSplitFromStoreParams_lift(_ buf: RustBuf
 #endif
 public func FfiConverterTypeFfiProveJoinSplitFromStoreParams_lower(_ value: FfiProveJoinSplitFromStoreParams) -> RustBuffer {
     return FfiConverterTypeFfiProveJoinSplitFromStoreParams.lower(value)
+}
+
+
+public struct FfiRecoveredBearerLocator: Equatable, Hashable {
+    public var laneId: UInt8
+    public var leafIndex: UInt64
+    public var mint: Data
+    public var amount: UInt64
+    public var commitment: Data
+    public var nullifier: Data
+    public var paymentId: Data
+    public var isDynamic: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(laneId: UInt8, leafIndex: UInt64, mint: Data, amount: UInt64, commitment: Data, nullifier: Data, paymentId: Data, isDynamic: Bool) {
+        self.laneId = laneId
+        self.leafIndex = leafIndex
+        self.mint = mint
+        self.amount = amount
+        self.commitment = commitment
+        self.nullifier = nullifier
+        self.paymentId = paymentId
+        self.isDynamic = isDynamic
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiRecoveredBearerLocator: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiRecoveredBearerLocator: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiRecoveredBearerLocator {
+        return
+            try FfiRecoveredBearerLocator(
+                laneId: FfiConverterUInt8.read(from: &buf), 
+                leafIndex: FfiConverterUInt64.read(from: &buf), 
+                mint: FfiConverterData.read(from: &buf), 
+                amount: FfiConverterUInt64.read(from: &buf), 
+                commitment: FfiConverterData.read(from: &buf), 
+                nullifier: FfiConverterData.read(from: &buf), 
+                paymentId: FfiConverterData.read(from: &buf), 
+                isDynamic: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiRecoveredBearerLocator, into buf: inout [UInt8]) {
+        FfiConverterUInt8.write(value.laneId, into: &buf)
+        FfiConverterUInt64.write(value.leafIndex, into: &buf)
+        FfiConverterData.write(value.mint, into: &buf)
+        FfiConverterUInt64.write(value.amount, into: &buf)
+        FfiConverterData.write(value.commitment, into: &buf)
+        FfiConverterData.write(value.nullifier, into: &buf)
+        FfiConverterData.write(value.paymentId, into: &buf)
+        FfiConverterBool.write(value.isDynamic, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiRecoveredBearerLocator_lift(_ buf: RustBuffer) throws -> FfiRecoveredBearerLocator {
+    return try FfiConverterTypeFfiRecoveredBearerLocator.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiRecoveredBearerLocator_lower(_ value: FfiRecoveredBearerLocator) -> RustBuffer {
+    return FfiConverterTypeFfiRecoveredBearerLocator.lower(value)
 }
 
 
@@ -4989,6 +5605,145 @@ public func FfiConverterTypeAudrenFfiError_lower(_ value: AudrenFfiError) -> Rus
 
 
 
+public enum FfiBearerNetwork: Equatable, Hashable {
+    
+    case mainnet
+    case devnet
+    case custom
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiBearerNetwork: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiBearerNetwork: FfiConverterRustBuffer {
+    typealias SwiftType = FfiBearerNetwork
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiBearerNetwork {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .mainnet
+        
+        case 2: return .devnet
+        
+        case 3: return .custom
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiBearerNetwork, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .mainnet:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .devnet:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .custom:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBearerNetwork_lift(_ buf: RustBuffer) throws -> FfiBearerNetwork {
+    return try FfiConverterTypeFfiBearerNetwork.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBearerNetwork_lower(_ value: FfiBearerNetwork) -> RustBuffer {
+    return FfiConverterTypeFfiBearerNetwork.lower(value)
+}
+
+
+
+
+public enum FfiBearerNoteStatus: Equatable, Hashable {
+    
+    case unclaimed
+    case spent
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiBearerNoteStatus: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiBearerNoteStatus: FfiConverterRustBuffer {
+    typealias SwiftType = FfiBearerNoteStatus
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiBearerNoteStatus {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .unclaimed
+        
+        case 2: return .spent
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiBearerNoteStatus, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .unclaimed:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .spent:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBearerNoteStatus_lift(_ buf: RustBuffer) throws -> FfiBearerNoteStatus {
+    return try FfiConverterTypeFfiBearerNoteStatus.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBearerNoteStatus_lower(_ value: FfiBearerNoteStatus) -> RustBuffer {
+    return FfiConverterTypeFfiBearerNoteStatus.lower(value)
+}
+
+
+
+
 public enum FfiNoteSelectionStrategy: Equatable, Hashable {
     
     case privacyConsolidate
@@ -5330,6 +6085,30 @@ public func FfiConverterTypeFfiUpdatePoolAction_lower(_ value: FfiUpdatePoolActi
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionUInt8: FfiConverterRustBuffer {
+    typealias SwiftType = UInt8?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterUInt8.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterUInt8.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionUInt32: FfiConverterRustBuffer {
     typealias SwiftType = UInt32?
 
@@ -5442,6 +6221,30 @@ fileprivate struct FfiConverterOptionTypeFfiDecryptedMemo: FfiConverterRustBuffe
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeFfiDecryptedMemo.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeFfiRecoveredBearerLocator: FfiConverterRustBuffer {
+    typealias SwiftType = FfiRecoveredBearerLocator?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiRecoveredBearerLocator.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiRecoveredBearerLocator.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -6121,6 +6924,15 @@ public func buildAudrenPaymentUri(params: FfiPaymentUriParams)throws  -> String 
     )
 })
 }
+public func buildBearerClaimUriFfi(token: String, baseUrl: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_build_bearer_claim_uri_ffi(
+        FfiConverterString.lower(token),
+        FfiConverterOptionString.lower(baseUrl),uniffiCallStatus
+    )
+})
+}
 public func buildDepositIx(params: FfiDepositParams)throws  -> FfiInstruction  {
     return try  FfiConverterTypeFfiInstruction_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
@@ -6425,6 +7237,14 @@ public func decodeBalanceProofHeaderFfi(header: String)throws  -> String  {
     )
 })
 }
+public func decodeBearerNoteFfi(input: String)throws  -> FfiDecodedBearerNote  {
+    return try  FfiConverterTypeFfiDecodedBearerNote_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_decode_bearer_note_ffi(
+        FfiConverterString.lower(input),uniffiCallStatus
+    )
+})
+}
 public func decodeGlobalRootHistoryAccount(data: Data)throws  -> FfiGlobalRootHistory  {
     return try  FfiConverterTypeFfiGlobalRootHistory_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
@@ -6512,6 +7332,23 @@ public func deriveAta(owner: String, tokenProgram: String, mint: String)throws  
         FfiConverterString.lower(owner),
         FfiConverterString.lower(tokenProgram),
         FfiConverterString.lower(mint),uniffiCallStatus
+    )
+})
+}
+public func deriveBearerKeysFfi(secret: Data)throws  -> FfiAudrenKeys  {
+    return try  FfiConverterTypeFfiAudrenKeys_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_derive_bearer_keys_ffi(
+        FfiConverterData.lower(secret),uniffiCallStatus
+    )
+})
+}
+public func deriveBearerSeedFfi(masterSeed: Data, bearerIndex: UInt32)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_derive_bearer_seed_ffi(
+        FfiConverterData.lower(masterSeed),
+        FfiConverterUInt32.lower(bearerIndex),uniffiCallStatus
     )
 })
 }
@@ -6754,6 +7591,14 @@ public func encodeBalanceProofHeaderFfi(proofJson: String)throws  -> String  {
     )
 })
 }
+public func encodeBearerNoteFfi(params: FfiEncodeBearerNoteParams)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_encode_bearer_note_ffi(
+        FfiConverterTypeFfiEncodeBearerNoteParams_lower(params),uniffiCallStatus
+    )
+})
+}
 public func encryptNoteMemo(recipientSpendPk: Data, recipientViewPk: Data, ephSecret: Data, amount: UInt64, mint: Data, paymentId: Data?)throws  -> FfiEncryptedMemo  {
     return try  FfiConverterTypeFfiEncryptedMemo_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
@@ -6823,6 +7668,14 @@ public func isValidAudrenAddress(encoded: String) -> Bool  {
     )
 })
 }
+public func isValidBearerNoteFfi(input: String) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_is_valid_bearer_note_ffi(
+        FfiConverterString.lower(input),uniffiCallStatus
+    )
+})
+}
 public func jupiterCpiExcludedDexes() -> [String]  {
     return try!  FfiConverterSequenceString.lift(try! rustCall() {
         uniffiCallStatus in
@@ -6858,6 +7711,29 @@ public func planAutoOpenPages(programId: String, poolId: UInt32, laneId: UInt8, 
         FfiConverterUInt8.lower(numOutputs),
         FfiConverterUInt8.lower(numNfs),
         FfiConverterSequenceTypeFfiOpenPageSpec.lower(existingPages),uniffiCallStatus
+    )
+})
+}
+public func planBearerInspectNullifiersFfi(input: String, nullifier: Data, programId: String?, strictPrivacy: Bool, decoyCount: UInt32?)throws  -> FfiBearerInspectNullifierPlan  {
+    return try  FfiConverterTypeFfiBearerInspectNullifierPlan_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_plan_bearer_inspect_nullifiers_ffi(
+        FfiConverterString.lower(input),
+        FfiConverterData.lower(nullifier),
+        FfiConverterOptionString.lower(programId),
+        FfiConverterBool.lower(strictPrivacy),
+        FfiConverterOptionUInt32.lower(decoyCount),uniffiCallStatus
+    )
+})
+}
+public func planBearerInspectPagesFfi(input: String, programId: String?, strictPrivacy: Bool, activeLanesHint: UInt8?)throws  -> FfiBearerInspectPagePlan  {
+    return try  FfiConverterTypeFfiBearerInspectPagePlan_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_plan_bearer_inspect_pages_ffi(
+        FfiConverterString.lower(input),
+        FfiConverterOptionString.lower(programId),
+        FfiConverterBool.lower(strictPrivacy),
+        FfiConverterOptionUInt8.lower(activeLanesHint),uniffiCallStatus
     )
 })
 }
@@ -6914,6 +7790,27 @@ public func poseidonHash(inputs: [Data])throws  -> Data  {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_poseidon_hash(
         FfiConverterSequenceData.lower(inputs),uniffiCallStatus
+    )
+})
+}
+public func prepareBearerNoteFfi(secret: Data, rand32: Data, amount: UInt64, mintBytes: Data, paymentId: Data?)throws  -> FfiPreparedBearerNote  {
+    return try  FfiConverterTypeFfiPreparedBearerNote_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_prepare_bearer_note_ffi(
+        FfiConverterData.lower(secret),
+        FfiConverterData.lower(rand32),
+        FfiConverterUInt64.lower(amount),
+        FfiConverterData.lower(mintBytes),
+        FfiConverterOptionData.lower(paymentId),uniffiCallStatus
+    )
+})
+}
+public func prepareDynamicBearerDepositFfi(secret: Data, rand32: Data)throws  -> FfiPreparedDynamicBearerDeposit  {
+    return try  FfiConverterTypeFfiPreparedDynamicBearerDeposit_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_prepare_dynamic_bearer_deposit_ffi(
+        FfiConverterData.lower(secret),
+        FfiConverterData.lower(rand32),uniffiCallStatus
     )
 })
 }
@@ -7030,6 +7927,18 @@ public func recommendedCuLimitTripSoundnessCanary() -> UInt32  {
     )
 })
 }
+public func scanPagesForBearerSecretFfi(secret: Data, poolId: UInt32, laneId: UInt8, subtreePageData: Data, memoPageData: Data)throws  -> FfiRecoveredBearerLocator?  {
+    return try  FfiConverterOptionTypeFfiRecoveredBearerLocator.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_scan_pages_for_bearer_secret_ffi(
+        FfiConverterData.lower(secret),
+        FfiConverterUInt32.lower(poolId),
+        FfiConverterUInt8.lower(laneId),
+        FfiConverterData.lower(subtreePageData),
+        FfiConverterData.lower(memoPageData),uniffiCallStatus
+    )
+})
+}
 public func selectHrwSealedDecoysFfi(decoyKey: Data, scope: Data, epochBucket: UInt64, sealedByLane: [FfiLaneSealedCount], alreadySelected: [FfiLanePageCoord], targetSealed: UInt32)throws  -> [FfiLanePageCoord]  {
     return try  FfiConverterSequenceTypeFfiLanePageCoord.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
@@ -7063,6 +7972,18 @@ public func selectRootSnapshotForNotes(rootHistoryData: Data, expectedPoolId: UI
         FfiConverterData.lower(rootHistoryData),
         FfiConverterUInt32.lower(expectedPoolId),
         FfiConverterSequenceTypeFfiNoteCoord.lower(notes),uniffiCallStatus
+    )
+})
+}
+public func verifyBearerNoteFromAccountsFfi(input: String, subtreePageData: Data, memoPageData: Data, nullifierAccountExists: Bool, programId: String?)throws  -> FfiInspectedBearerNote  {
+    return try  FfiConverterTypeFfiInspectedBearerNote_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_verify_bearer_note_from_accounts_ffi(
+        FfiConverterString.lower(input),
+        FfiConverterData.lower(subtreePageData),
+        FfiConverterData.lower(memoPageData),
+        FfiConverterBool.lower(nullifierAccountExists),
+        FfiConverterOptionString.lower(programId),uniffiCallStatus
     )
 })
 }
@@ -7158,6 +8079,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_build_audren_payment_uri() != 30758) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_audren_ffi_checksum_func_build_bearer_claim_uri_ffi() != 60379) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_audren_ffi_checksum_func_build_deposit_ix() != 57521) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -7248,6 +8172,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_decode_balance_proof_header_ffi() != 38156) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_audren_ffi_checksum_func_decode_bearer_note_ffi() != 42001) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_audren_ffi_checksum_func_decode_global_root_history_account() != 21068) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -7279,6 +8206,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_derive_ata() != 3908) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_derive_bearer_keys_ffi() != 18091) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_derive_bearer_seed_ffi() != 30928) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_derive_decoy_key() != 60541) {
@@ -7356,6 +8289,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_encode_balance_proof_header_ffi() != 34745) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_audren_ffi_checksum_func_encode_bearer_note_ffi() != 20021) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_audren_ffi_checksum_func_encrypt_note_memo() != 63676) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -7377,6 +8313,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_is_valid_audren_address() != 44747) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_audren_ffi_checksum_func_is_valid_bearer_note_ffi() != 30865) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_audren_ffi_checksum_func_jupiter_cpi_excluded_dexes() != 47827) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -7387,6 +8326,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_plan_auto_open_pages() != 55313) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_plan_bearer_inspect_nullifiers_ffi() != 32996) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_plan_bearer_inspect_pages_ffi() != 36030) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_plan_consolidation_pairs_ffi() != 39358) {
@@ -7402,6 +8347,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_poseidon_hash() != 29247) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_prepare_bearer_note_ffi() != 7015) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_prepare_dynamic_bearer_deposit_ffi() != 62186) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_prepare_dynamic_deposit_for_recipient_ffi() != 12705) {
@@ -7440,6 +8391,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_recommended_cu_limit_trip_soundness_canary() != 59538) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_audren_ffi_checksum_func_scan_pages_for_bearer_secret_ffi() != 31928) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_audren_ffi_checksum_func_select_hrw_sealed_decoys_ffi() != 25621) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -7447,6 +8401,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_select_root_snapshot_for_notes() != 64955) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_verify_bearer_note_from_accounts_ffi() != 49382) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_verify_groth16_proof_192_ffi() != 17739) {
@@ -7586,6 +8543,41 @@ extension FfiJoinSplitOutputSpec: CustomStringConvertible, CustomDebugStringConv
 extension FfiProveJoinSplitFromStoreParams: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String {
         "FfiProveJoinSplitFromStoreParams(spendSk=<REDACTED>, storeJson=<REDACTED>, inputNotesCount=\(inputNotes.count), outputsCount=\(outputs.count), publicAssetMint=\(String(describing: publicAssetMint)), publicAmountOut=\(publicAmountOut), relayerFeeAmount=\(relayerFeeAmount), omitNf1=\(omitNf1), seed32=<REDACTED>)"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiEncodeBearerNoteParams: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiEncodeBearerNoteParams(network=\(network), poolId=\(poolId), laneId=\(laneId), leafIndex=\(leafIndex), secret=<REDACTED>)"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiDecodedBearerNote: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiDecodedBearerNote(token=<REDACTED>, version=\(version), network=\(network), poolId=\(poolId), laneId=\(laneId), leafIndex=\(leafIndex), secret=<REDACTED>)"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiPreparedBearerNote: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiPreparedBearerNote(stealthOwner=<\(stealthOwner.count)B>, tweak=<REDACTED>, blinding=<REDACTED>, commitment=<\(commitment.count)B>, memo106=<\(memo106.count)B>, amount=\(amount), mint=<\(mint.count)B>)"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiPreparedDynamicBearerDeposit: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiPreparedDynamicBearerDeposit(stealthOwner=<\(stealthOwner.count)B>, tweak=<REDACTED>, blinding=<REDACTED>, dynMemoHead34=<\(dynMemoHead34.count)B>, dynMask72=<REDACTED>, dynamicMemoInput106=<REDACTED>)"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiInspectedBearerNote: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiInspectedBearerNote(status=\(status), network=\(network), poolId=\(poolId), laneId=\(laneId), leafIndex=\(leafIndex), mintB58=\(mintB58), amount=\(amount), paymentIdDisplay=\(String(describing: paymentIdDisplay)), isDynamic=\(isDynamic), nullifierPda=\(nullifierPda), tweak=<REDACTED>, blinding=<REDACTED>)"
     }
     public var debugDescription: String { description }
 }
