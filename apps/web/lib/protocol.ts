@@ -162,7 +162,7 @@ const DEVNET_POOL0_ALT_ENTRIES = [
 
 export const AUDREN = {
   version: '1.7.0',
-  sdkVersion: '1.7.1',
+  sdkVersion: '1.7.2',
   // Live npm package version currently published on npmjs.com (can trail `sdkVersion` on main before publish).
   publishedSdkVersion: '1.7.1',
   protocolVersion: 1,

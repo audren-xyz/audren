@@ -264,6 +264,14 @@ export interface SwapAdapterQuoteRequest {
   slippageBps: number;
   onlyDirectRoutes?: boolean;
   maxAccounts?: number;
+  /** Maximum hops per route path (`1..=8`; forced to `1` when `onlyDirectRoutes === true`; defaults to `2` on Bedrock & DFlow). */
+  maxHops?: number;
+  /** Maximum parallel route paths (`1..=8`; defaults to `1` on Bedrock to stay within `MAX_EXEC_ROUTER_CPI_ACCOUNTS = 64`). */
+  maxPaths?: number;
+  /** Maximum pool splits per hop (`1..=8`; defaults to `1` on Bedrock to avoid split `AccountMeta` bloat). */
+  maxRouteSplits?: number;
+  /** Enable/disable JIT alternate-venue groups (`false` by default on Bedrock; JIT alternates otherwise exceed the 64 `AccountMeta` CPI cap). */
+  jit?: boolean;
   excludeDexes?: readonly string[];
   platformFeeBps?: number;
   /** Fee collector owner wallet (for `feeAccountStyle: 'owner_wallet'`, e.g. OKX/Bedrock). */
@@ -335,6 +343,8 @@ export interface AudrenSwapQuoteRequest extends SwapAdapterQuoteRequest {
 
 export interface AudrenSwapQuoteResult {
   winner: NormalizedSwapQuote;
+  /** All valid, venue-filtered, allowlist-checked quotes sorted best-`outAmount`-first (winner first, then runner-ups). */
+  rankedQuotes?: NormalizedSwapQuote[];
   candidates: SwapQuoteCandidate[];
   escrowPubkey: string;
 }
@@ -367,6 +377,14 @@ export interface AudrenPlanPrivateSwapRequest {
   outputTokenProgram?: string;
   onlyDirectRoutes?: boolean;
   maxAccounts?: number;
+  /** Maximum hops per route path (`1..=8`; forced to `1` when `onlyDirectRoutes === true`; defaults to `2` on Bedrock & DFlow). */
+  maxHops?: number;
+  /** Maximum parallel route paths (`1..=8`; defaults to `1` on Bedrock to stay within `MAX_EXEC_ROUTER_CPI_ACCOUNTS = 64`). */
+  maxPaths?: number;
+  /** Maximum pool splits per hop (`1..=8`; defaults to `1` on Bedrock to avoid split `AccountMeta` bloat). */
+  maxRouteSplits?: number;
+  /** Enable/disable JIT alternate-venue groups (`false` by default on Bedrock). */
+  jit?: boolean;
   excludeDexes?: readonly string[];
   platformFeeBps?: number;
   feeAccountAta?: string;
@@ -770,6 +788,18 @@ function validateQuoteParams(req: SwapAdapterQuoteRequest): void {
     (!Number.isInteger(req.platformFeeBps) || req.platformFeeBps < 0 || req.platformFeeBps > 1_000)
   ) {
     throw new RangeError('platformFeeBps must be an integer between 0 and 1000');
+  }
+  for (const [label, value] of [
+    ['maxHops', req.maxHops],
+    ['maxPaths', req.maxPaths],
+    ['maxRouteSplits', req.maxRouteSplits],
+  ] as const) {
+    if (value !== undefined && (!Number.isInteger(value) || value < 1 || value > 8)) {
+      throw new RangeError(`${label} must be an integer between 1 and 8`);
+    }
+  }
+  if (req.jit !== undefined && typeof req.jit !== 'boolean') {
+    throw new RangeError('jit must be a boolean');
   }
 }
 
@@ -1306,6 +1336,7 @@ export function createDFlowSwapAdapter(config: DFlowAdapterConfig = {}): SwapAgg
       const base = resolveBase();
       const t0 = Date.now();
       const excluded = req.excludeDexes ?? JUPITER_CPI_EXCLUDED_DEXES;
+      const dflowMaxRouteLen = req.maxHops ?? 2;
       const qs = new URLSearchParams({
         inputMint: req.inputMint,
         outputMint: req.outputMint,
@@ -1313,7 +1344,9 @@ export function createDFlowSwapAdapter(config: DFlowAdapterConfig = {}): SwapAgg
         slippageBps: String(req.slippageBps),
         transactionVersion: 'v1',
         ...(excluded.length > 0 ? { excludeDexes: excluded.join(',') } : {}),
-        ...(req.onlyDirectRoutes ? { onlyDirectRoutes: 'true' } : { maxRouteLength: '2' }),
+        ...(req.onlyDirectRoutes
+          ? { onlyDirectRoutes: 'true' }
+          : { maxRouteLength: String(dflowMaxRouteLen) }),
         ...(req.platformFeeBps && req.platformFeeBps > 0
           ? { platformFeeBps: String(req.platformFeeBps) }
           : {}),
@@ -2167,6 +2200,10 @@ interface BedrockQuoteRaw extends Record<string, unknown> {
   _audrenQuoteParams?: {
     onlyDirectRoutes?: boolean;
     maxAccounts?: number;
+    jit?: boolean;
+    maxPaths?: number;
+    maxRouteSplits?: number;
+    maxHops?: number;
     platformFeeBps?: number;
     feeAccount?: string;
   };
@@ -2238,6 +2275,11 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
         typeof req.maxAccounts === 'number' && Number.isFinite(req.maxAccounts) && req.maxAccounts > 0
           ? Math.min(Math.max(Math.trunc(req.maxAccounts), 1), 64)
           : 28;
+      const onlyDirectRoutes = Boolean(req.onlyDirectRoutes);
+      const jit = req.jit ?? false;
+      const maxPaths = req.maxPaths ?? 1;
+      const maxRouteSplits = req.maxRouteSplits ?? 1;
+      const maxHops = onlyDirectRoutes ? 1 : (req.maxHops ?? 2);
       const qs = new URLSearchParams({
         inputMint: req.inputMint,
         outputMint: req.outputMint,
@@ -2247,7 +2289,11 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
         programAuthority: 'true',
         wrapAndUnwrapSol: 'false',
         maxAccounts: String(safeMaxAccounts),
-        ...(req.onlyDirectRoutes ? { onlyDirectRoutes: 'true' } : {}),
+        jit: String(jit),
+        maxPaths: String(maxPaths),
+        maxRouteSplits: String(maxRouteSplits),
+        maxHops: String(maxHops),
+        ...(onlyDirectRoutes ? { onlyDirectRoutes: 'true' } : {}),
         ...(req.platformFeeBps && req.platformFeeBps > 0 && req.feeOwnerWallet
           ? { platformFeeBps: String(req.platformFeeBps), feeAccount: req.feeOwnerWallet }
           : { platformFeeBps: '0' }),
@@ -2294,8 +2340,12 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
       const rawWithParams: BedrockQuoteRaw = {
         ...raw,
         _audrenQuoteParams: {
-          ...(req.onlyDirectRoutes ? { onlyDirectRoutes: true } : {}),
+          ...(onlyDirectRoutes ? { onlyDirectRoutes: true } : {}),
           maxAccounts: safeMaxAccounts,
+          jit,
+          maxPaths,
+          maxRouteSplits,
+          maxHops,
           ...(req.platformFeeBps && req.platformFeeBps > 0 && req.feeOwnerWallet
             ? { platformFeeBps: req.platformFeeBps, feeAccount: req.feeOwnerWallet }
             : {}),
@@ -2354,6 +2404,29 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
           ? Math.min(Math.max(Math.trunc(savedParams.maxAccounts), 1), 64)
           : 28;
       const onlyDirectRoutes = savedParams?.onlyDirectRoutes === true;
+      const savedJit = typeof savedParams?.jit === 'boolean' ? savedParams.jit : false;
+      const savedMaxPaths =
+        typeof savedParams?.maxPaths === 'number' &&
+        Number.isInteger(savedParams.maxPaths) &&
+        savedParams.maxPaths >= 1 &&
+        savedParams.maxPaths <= 8
+          ? savedParams.maxPaths
+          : 1;
+      const savedMaxRouteSplits =
+        typeof savedParams?.maxRouteSplits === 'number' &&
+        Number.isInteger(savedParams.maxRouteSplits) &&
+        savedParams.maxRouteSplits >= 1 &&
+        savedParams.maxRouteSplits <= 8
+          ? savedParams.maxRouteSplits
+          : 1;
+      const savedMaxHops = onlyDirectRoutes
+        ? 1
+        : typeof savedParams?.maxHops === 'number' &&
+            Number.isInteger(savedParams.maxHops) &&
+            savedParams.maxHops >= 1 &&
+            savedParams.maxHops <= 8
+          ? savedParams.maxHops
+          : 2;
 
       const rawFeeBps =
         typeof req.platformFeeBps === 'number' && Number.isFinite(req.platformFeeBps)
@@ -2385,6 +2458,10 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
         wrapAndUnwrapSol: false,
         skipSetup: true,
         maxAccounts: savedMaxAccounts,
+        jit: savedJit,
+        maxPaths: savedMaxPaths,
+        maxRouteSplits: savedMaxRouteSplits,
+        maxHops: savedMaxHops,
         ...(origMinOut !== null ? { minimumOut: origMinOut.toString() } : {}),
         ...(onlyDirectRoutes ? { onlyDirectRoutes: true } : {}),
         ...(effectiveFeeBps > 0 && effectiveFeeAccount
@@ -3354,6 +3431,7 @@ export class AudrenSwapRouter {
       if (routerErr) throw new Error(routerErr);
       return {
         winner: quote,
+        rankedQuotes: [quote],
         candidates: [{ provider: chosen, outAmount: quote.outAmount, latencyMs: quote.latencyMs }],
         escrowPubkey,
       };
@@ -3449,7 +3527,7 @@ export class AudrenSwapRouter {
       return a.latencyMs - b.latencyMs;
     });
 
-    return { winner: quotes[0]!, candidates, escrowPubkey };
+    return { winner: quotes[0]!, rankedQuotes: quotes, candidates, escrowPubkey };
   }
 
   async buildSwapInstructions(
@@ -3533,8 +3611,85 @@ export class AudrenSwapRouter {
         req.outputTokenProgram &&
         req.inputTokenProgram !== req.outputTokenProgram,
     );
-    const attemptPlan = async (onlyDirectRoutes: boolean | undefined) => {
-      const { winner, candidates, escrowPubkey } = await this.quote({
+    const isAccountOverflowError = (err: unknown): boolean => {
+      const msg = err instanceof Error ? err.message : String(err);
+      return (
+        /exceeds (?:ExecViaEscrow max|Tx v1 safe budget)/i.test(msg) ||
+        /too many accounts/i.test(msg)
+      );
+    };
+
+    type PlanAttemptShape = {
+      onlyDirectRoutes?: boolean;
+      maxAccounts?: number;
+      maxHops?: number;
+      maxPaths?: number;
+      maxRouteSplits?: number;
+      jit?: boolean;
+    };
+
+    const prepareForCandidate = (
+      candQuote: NormalizedSwapQuote,
+      instructions: NormalizedSwapInstructions,
+    ): { effectiveQuote: NormalizedSwapQuote; prepared: PreparedExecAction } => {
+      const effectiveQuote: NormalizedSwapQuote = instructions.updatedQuote
+        ? {
+            ...candQuote,
+            outAmount:
+              parsePositiveUintString(instructions.updatedQuote.outAmount)?.toString() ??
+              candQuote.outAmount,
+            otherAmountThreshold:
+              parsePositiveUintString(
+                instructions.updatedQuote.otherAmountThreshold ?? instructions.updatedQuote.outAmount,
+              )?.toString() ?? candQuote.otherAmountThreshold,
+            rawQuote: instructions.updatedQuote,
+          }
+        : candQuote;
+
+      const prepared = prepareExecViaEscrowAction({
+        poolId: req.poolId,
+        shardId: req.shardId,
+        targetProgram: instructions.swapInstruction.programId,
+        inputMint: req.inputMint,
+        outputMint: req.outputMint,
+        inputTokenProgram: req.inputTokenProgram,
+        outputTokenProgram: req.outputTokenProgram,
+        actionAccounts: instructions.swapInstruction.accounts,
+        extraWritablePubkeys: req.extraWritablePubkeys,
+        programId,
+      });
+
+      if (prepared.escrowInAta === null || prepared.escrowOutAta === null) {
+        throw new Error(
+          `planPrivateSwap requires canonical escrowInAta and escrowOutAta (provider=${effectiveQuote.provider})`,
+        );
+      }
+      const routerAccountPubkeys = new Set(
+        instructions.swapInstruction.accounts.map((acc) => acc.pubkey),
+      );
+      if (!routerAccountPubkeys.has(prepared.escrowInAta)) {
+        throw new Error(
+          `${effectiveQuote.provider} swap instruction accounts missing canonical escrowInAta (${prepared.escrowInAta})`,
+        );
+      }
+      if (!routerAccountPubkeys.has(prepared.escrowOutAta)) {
+        throw new Error(
+          `${effectiveQuote.provider} swap instruction accounts missing canonical escrowOutAta (${prepared.escrowOutAta})`,
+        );
+      }
+
+      return { effectiveQuote, prepared };
+    };
+
+    const attemptPlan = async (
+      shape: PlanAttemptShape,
+    ): Promise<{
+      effectiveQuote: NormalizedSwapQuote;
+      candidates: SwapQuoteCandidate[];
+      instructions: NormalizedSwapInstructions;
+      prepared: PreparedExecAction;
+    }> => {
+      const { winner, rankedQuotes, candidates, escrowPubkey } = await this.quote({
         provider: req.provider,
         poolId: req.poolId,
         shardId: req.shardId,
@@ -3543,8 +3698,12 @@ export class AudrenSwapRouter {
         outputMint: req.outputMint,
         amount: req.amount,
         slippageBps: req.slippageBps,
-        onlyDirectRoutes,
-        maxAccounts: req.maxAccounts,
+        onlyDirectRoutes: shape.onlyDirectRoutes,
+        maxAccounts: shape.maxAccounts,
+        maxHops: shape.maxHops,
+        maxPaths: shape.maxPaths,
+        maxRouteSplits: shape.maxRouteSplits,
+        jit: shape.jit,
         distinctTokenPrograms,
         excludeDexes: req.excludeDexes,
         platformFeeBps: req.platformFeeBps,
@@ -3556,90 +3715,125 @@ export class AudrenSwapRouter {
         signal: req.signal,
       });
 
-      const instructions = await this.buildSwapInstructions({
-        provider: winner.provider,
-        quoteResponse: winner.rawQuote,
-        escrowPubkey,
-        inputMint: req.inputMint,
-        outputMint: req.outputMint,
-        feeAccountAta: req.feeAccountAta,
-        feeOwnerWallet: req.feeOwnerWallet,
-        platformFeeBps: req.platformFeeBps,
-        excludeDexes: req.excludeDexes,
-        allowedRouterPrograms: req.allowedRouterPrograms,
-        allowUnverifiedRouter: req.allowUnverifiedRouter,
-        timeoutMs: req.timeoutMs,
-        signal: req.signal,
-      });
-      return { winner, candidates, instructions };
+      const ranked = rankedQuotes && rankedQuotes.length > 0 ? rankedQuotes : [winner];
+      let firstErr: unknown = null;
+      let overflowErr: unknown = null;
+      for (const candQuote of ranked) {
+        if (req.signal?.aborted) {
+          throw firstErr ?? new Error('Swap planning aborted');
+        }
+        try {
+          const instructions = await this.buildSwapInstructions({
+            provider: candQuote.provider,
+            quoteResponse: candQuote.rawQuote,
+            escrowPubkey,
+            inputMint: req.inputMint,
+            outputMint: req.outputMint,
+            feeAccountAta: req.feeAccountAta,
+            feeOwnerWallet: req.feeOwnerWallet,
+            platformFeeBps: req.platformFeeBps,
+            excludeDexes: req.excludeDexes,
+            allowedRouterPrograms: req.allowedRouterPrograms,
+            allowUnverifiedRouter: req.allowUnverifiedRouter,
+            timeoutMs: req.timeoutMs,
+            signal: req.signal,
+          });
+          const { effectiveQuote, prepared } = prepareForCandidate(candQuote, instructions);
+          return { effectiveQuote, candidates, instructions, prepared };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const candEntry = candidates.find((c) => c.provider === candQuote.provider);
+          if (candEntry && !candEntry.error) {
+            candEntry.error = msg;
+          }
+          if (firstErr === null) firstErr = err;
+          if (overflowErr === null && isAccountOverflowError(err)) {
+            overflowErr = err;
+          }
+        }
+      }
+      throw overflowErr ?? firstErr;
     };
 
-    let planned: {
-      winner: NormalizedSwapQuote;
-      candidates: SwapQuoteCandidate[];
-      instructions: NormalizedSwapInstructions;
+    const shapes: PlanAttemptShape[] = [
+      {
+        onlyDirectRoutes: req.onlyDirectRoutes,
+        maxAccounts: req.maxAccounts,
+        maxHops: req.maxHops,
+        maxPaths: req.maxPaths,
+        maxRouteSplits: req.maxRouteSplits,
+        jit: req.jit,
+      },
+    ];
+    const shapeKey = (s: PlanAttemptShape): string =>
+      `${String(s.onlyDirectRoutes)}:${String(s.maxAccounts)}:${String(s.maxHops)}:${String(s.maxPaths)}:${String(s.maxRouteSplits)}:${String(s.jit)}`;
+    const seenShapes = new Set<string>([shapeKey(shapes[0]!)]);
+    const pushShape = (s: PlanAttemptShape): void => {
+      const k = shapeKey(s);
+      if (!seenShapes.has(k)) {
+        seenShapes.add(k);
+        shapes.push(s);
+      }
     };
-    try {
-      planned = await attemptPlan(req.onlyDirectRoutes);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const isAccountOverflow =
-        /exceeds (?:ExecViaEscrow max|Tx v1 safe budget)/i.test(msg) ||
-        /too many accounts/i.test(msg);
-      if (isAccountOverflow && !req.onlyDirectRoutes && !req.signal?.aborted) {
-        planned = await attemptPlan(true);
-      } else {
-        throw err;
+    // Overflow tightening ladder (triggered only when every ranked candidate overflows the
+    // 64 AccountMeta CPI cap or 46 unique Tx v1 account cap):
+    // 1. Tighten to 1-hop direct single-path (without starving 1-hop CLMM/DLMM unique accounts).
+    // 2. Step down maxAccounts to <= 28 (eliminates parallel splits on routers without maxSplits).
+    // 3. Last-resort step-down to maxAccounts = 20.
+    pushShape({
+      onlyDirectRoutes: true,
+      maxAccounts: req.maxAccounts,
+      maxHops: 1,
+      maxPaths: 1,
+      maxRouteSplits: 1,
+      jit: false,
+    });
+    if (req.maxAccounts === undefined || req.maxAccounts > 28) {
+      pushShape({
+        onlyDirectRoutes: true,
+        maxAccounts: 28,
+        maxHops: 1,
+        maxPaths: 1,
+        maxRouteSplits: 1,
+        jit: false,
+      });
+    }
+    if (req.maxAccounts === undefined || req.maxAccounts > 20) {
+      pushShape({
+        onlyDirectRoutes: true,
+        maxAccounts: 20,
+        maxHops: 1,
+        maxPaths: 1,
+        maxRouteSplits: 1,
+        jit: false,
+      });
+    }
+
+    let planned:
+      | {
+          effectiveQuote: NormalizedSwapQuote;
+          candidates: SwapQuoteCandidate[];
+          instructions: NormalizedSwapInstructions;
+          prepared: PreparedExecAction;
+        }
+      | undefined;
+    let lastErr: unknown;
+    for (let i = 0; i < shapes.length; i++) {
+      try {
+        planned = await attemptPlan(shapes[i]!);
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (!isAccountOverflowError(err) || req.signal?.aborted) {
+          throw err;
+        }
       }
     }
-    const { winner, candidates, instructions } = planned;
-
-    const effectiveQuote: NormalizedSwapQuote = instructions.updatedQuote
-      ? {
-          ...winner,
-          outAmount:
-            parsePositiveUintString(instructions.updatedQuote.outAmount)?.toString() ??
-            winner.outAmount,
-          otherAmountThreshold:
-            parsePositiveUintString(
-              instructions.updatedQuote.otherAmountThreshold ?? instructions.updatedQuote.outAmount,
-            )?.toString() ?? winner.otherAmountThreshold,
-          rawQuote: instructions.updatedQuote,
-        }
-      : winner;
-
-    const prepared = prepareExecViaEscrowAction({
-      poolId: req.poolId,
-      shardId: req.shardId,
-      targetProgram: instructions.swapInstruction.programId,
-      inputMint: req.inputMint,
-      outputMint: req.outputMint,
-      inputTokenProgram: req.inputTokenProgram,
-      outputTokenProgram: req.outputTokenProgram,
-      actionAccounts: instructions.swapInstruction.accounts,
-      extraWritablePubkeys: req.extraWritablePubkeys,
-      programId,
-    });
-
-    if (prepared.escrowInAta === null || prepared.escrowOutAta === null) {
-      throw new Error(
-        `planPrivateSwap requires canonical escrowInAta and escrowOutAta (provider=${effectiveQuote.provider})`,
-      );
-    }
-    const routerAccountPubkeys = new Set(
-      instructions.swapInstruction.accounts.map((acc) => acc.pubkey),
-    );
-    if (!routerAccountPubkeys.has(prepared.escrowInAta)) {
-      throw new Error(
-        `${effectiveQuote.provider} swap instruction accounts missing canonical escrowInAta (${prepared.escrowInAta})`,
-      );
-    }
-    if (!routerAccountPubkeys.has(prepared.escrowOutAta)) {
-      throw new Error(
-        `${effectiveQuote.provider} swap instruction accounts missing canonical escrowOutAta (${prepared.escrowOutAta})`,
-      );
+    if (!planned) {
+      throw lastErr;
     }
 
+    const { effectiveQuote, candidates, instructions, prepared } = planned;
     return {
       provider: effectiveQuote.provider,
       quote: effectiveQuote,

@@ -678,6 +678,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_audren_ffi_checksum_func_build_archive_root_ix(
     ): Int
+    external fun uniffi_audren_ffi_checksum_func_build_audren_payment_uri(
+    ): Int
     external fun uniffi_audren_ffi_checksum_func_build_deposit_ix(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_build_exec_via_escrow_ix(
@@ -822,7 +824,11 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_audren_ffi_checksum_func_inspect_token2022_unsafe_self_pay_ffi(
     ): Int
+    external fun uniffi_audren_ffi_checksum_func_is_valid_audren_address(
+    ): Int
     external fun uniffi_audren_ffi_checksum_func_jupiter_cpi_excluded_dexes(
+    ): Int
+    external fun uniffi_audren_ffi_checksum_func_parse_audren_payment_uri(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_parse_token2022_transfer_hook_ffi(
     ): Int
@@ -898,6 +904,8 @@ internal object UniffiLib {
     external fun uniffi_audren_ffi_fn_func_balance_proof_rpc_accounts_ffi(`proofJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_build_archive_root_ix(`programId`: RustBuffer.ByValue,`payer`: RustBuffer.ByValue,`poolId`: Int,`ringKind`: Byte,`ringIdx`: Byte,`expectedSuperRoot`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_build_audren_payment_uri(`params`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_build_deposit_ix(`params`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1043,7 +1051,11 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_inspect_token2022_unsafe_self_pay_ffi(`mintData`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
+    external fun uniffi_audren_ffi_fn_func_is_valid_audren_address(`encoded`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
     external fun uniffi_audren_ffi_fn_func_jupiter_cpi_excluded_dexes(uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_parse_audren_payment_uri(`uri`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_parse_token2022_transfer_hook_ffi(`mintData`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1224,6 +1236,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_build_archive_root_ix() and 0xFFFF) != 56252) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_build_audren_payment_uri() and 0xFFFF) != 30758) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_build_deposit_ix() and 0xFFFF) != 57521) {
@@ -1442,7 +1457,13 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_audren_ffi_checksum_func_inspect_token2022_unsafe_self_pay_ffi() and 0xFFFF) != 60095) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_audren_ffi_checksum_func_is_valid_audren_address() and 0xFFFF) != 44747) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_audren_ffi_checksum_func_jupiter_cpi_excluded_dexes() and 0xFFFF) != 47827) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_parse_audren_payment_uri() and 0xFFFF) != 3945) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_parse_token2022_transfer_hook_ffi() and 0xFFFF) != 58623) {
@@ -4013,6 +4034,122 @@ public object FfiConverterTypeFfiPageRolloverPlan: FfiConverterRustBuffer<FfiPag
             FfiConverterOptionalULong.write(value.`nextRootSeq`, buf)
             FfiConverterOptionalULong.write(value.`nextMemoSeq`, buf)
             FfiConverterOptionalULong.write(value.`nextNfSeq`, buf)
+    }
+}
+
+
+
+data class FfiParsedPaymentUri (
+    var `address`: kotlin.String
+    , 
+    var `mint`: kotlin.String?
+    , 
+    var `amount`: kotlin.ULong?
+    , 
+    var `paymentIdBytes`: kotlin.ByteArray?
+    , 
+    var `paymentIdDisplay`: kotlin.String?
+    , 
+    var `label`: kotlin.String?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiParsedPaymentUri: FfiConverterRustBuffer<FfiParsedPaymentUri> {
+    override fun read(buf: ByteBuffer): FfiParsedPaymentUri {
+        return FfiParsedPaymentUri(
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalULong.read(buf),
+            FfiConverterOptionalByteArray.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiParsedPaymentUri) = (
+            FfiConverterString.allocationSize(value.`address`) +
+            FfiConverterOptionalString.allocationSize(value.`mint`) +
+            FfiConverterOptionalULong.allocationSize(value.`amount`) +
+            FfiConverterOptionalByteArray.allocationSize(value.`paymentIdBytes`) +
+            FfiConverterOptionalString.allocationSize(value.`paymentIdDisplay`) +
+            FfiConverterOptionalString.allocationSize(value.`label`)
+    )
+
+    override fun write(value: FfiParsedPaymentUri, buf: ByteBuffer) {
+            FfiConverterString.write(value.`address`, buf)
+            FfiConverterOptionalString.write(value.`mint`, buf)
+            FfiConverterOptionalULong.write(value.`amount`, buf)
+            FfiConverterOptionalByteArray.write(value.`paymentIdBytes`, buf)
+            FfiConverterOptionalString.write(value.`paymentIdDisplay`, buf)
+            FfiConverterOptionalString.write(value.`label`, buf)
+    }
+}
+
+
+
+data class FfiPaymentUriParams (
+    var `address`: kotlin.String
+    , 
+    var `mint`: kotlin.String?
+    , 
+    var `amount`: kotlin.ULong?
+    , 
+    var `paymentId`: kotlin.String?
+    , 
+    var `paymentIdBytes`: kotlin.ByteArray?
+    , 
+    var `label`: kotlin.String?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiPaymentUriParams: FfiConverterRustBuffer<FfiPaymentUriParams> {
+    override fun read(buf: ByteBuffer): FfiPaymentUriParams {
+        return FfiPaymentUriParams(
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalULong.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalByteArray.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiPaymentUriParams) = (
+            FfiConverterString.allocationSize(value.`address`) +
+            FfiConverterOptionalString.allocationSize(value.`mint`) +
+            FfiConverterOptionalULong.allocationSize(value.`amount`) +
+            FfiConverterOptionalString.allocationSize(value.`paymentId`) +
+            FfiConverterOptionalByteArray.allocationSize(value.`paymentIdBytes`) +
+            FfiConverterOptionalString.allocationSize(value.`label`)
+    )
+
+    override fun write(value: FfiPaymentUriParams, buf: ByteBuffer) {
+            FfiConverterString.write(value.`address`, buf)
+            FfiConverterOptionalString.write(value.`mint`, buf)
+            FfiConverterOptionalULong.write(value.`amount`, buf)
+            FfiConverterOptionalString.write(value.`paymentId`, buf)
+            FfiConverterOptionalByteArray.write(value.`paymentIdBytes`, buf)
+            FfiConverterOptionalString.write(value.`label`, buf)
     }
 }
 
@@ -6773,6 +6910,18 @@ public object FfiConverterSequenceSequenceByteArray: FfiConverterRustBuffer<List
     }
     
 
+    @Throws(AudrenFfiException::class) fun `buildAudrenPaymentUri`(`params`: FfiPaymentUriParams): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_build_audren_payment_uri(
+    
+        
+        FfiConverterTypeFfiPaymentUriParams.lower(`params`),_status)
+}
+    )
+    }
+    
+
     @Throws(AudrenFfiException::class) fun `buildDepositIx`(`params`: FfiDepositParams): FfiInstruction {
             return FfiConverterTypeFfiInstruction.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
@@ -7747,12 +7896,35 @@ public object FfiConverterSequenceSequenceByteArray: FfiConverterRustBuffer<List
     )
     }
     
+ fun `isValidAudrenAddress`(`encoded`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_is_valid_audren_address(
+    
+        
+        FfiConverterString.lower(`encoded`),_status)
+}
+    )
+    }
+    
  fun `jupiterCpiExcludedDexes`(): List<kotlin.String> {
             return FfiConverterSequenceString.lift(
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_jupiter_cpi_excluded_dexes(
     
         _status)
+}
+    )
+    }
+    
+
+    @Throws(AudrenFfiException::class) fun `parseAudrenPaymentUri`(`uri`: kotlin.String): FfiParsedPaymentUri {
+            return FfiConverterTypeFfiParsedPaymentUri.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_parse_audren_payment_uri(
+    
+        
+        FfiConverterString.lower(`uri`),_status)
 }
     )
     }

@@ -37,7 +37,7 @@ python3 idl/verify-idl.py
 4. Verifiable build toolchain pins (`rust-toolchain.toml`, `scripts/build-sbf.py`, `scripts/upgrade-program.sh`, `program/Cargo.toml`, `tests/mock-{router,hook,cpi-caller}/Cargo.toml`, `.github/workflows/ci.yml`).
 5. Cross-layer wire constant, `JUPITER_CPI_EXCLUDED_DEXES` (4 layers), `DEFAULT_GATEWAY_URL` / `DEFAULT_DEVNET_GATEWAY_URL`, and thin-wrapper byte-ceiling checks (`apps/web/lib/audren-prover.ts < 2,500 B`, `apps/web/lib/audren-crypto.ts < 3,000 B`).
 6. Byte-identical WASM prover & ceremony ProvingKey parity across Rust, SDK, Web, `ceremony/transcript.json`, `program/src/vk_generated.rs`, and all 7 WASM/PK/worker `?v=<8-hex>` cache-buster pins (across 5 files).
-7. `apps/web/lib/protocol.ts` & `docs/DEPLOYMENTS.md` register parity, Apache-2.0 license & `og-image.png` brand parity, relative markdown link resolution, forbidden/stale token scanning, clean public `wrangler.jsonc` hygiene, `spec/test-vectors.json`, `apps/web/public/llms.txt` / `llms-full.txt` source parity, `docs/CRYPTOGRAPHIC_RESPONSE.md` review-date/no-PRD-smell/PQ cross-reference parity (Check 20), and all 103 UniFFI Swift/Kotlin export + `<REDACTED>` redaction checks.
+7. `apps/web/lib/protocol.ts` & `docs/DEPLOYMENTS.md` register parity, Apache-2.0 license & `og-image.png` brand parity, relative markdown link resolution, forbidden/stale token scanning, clean public `wrangler.jsonc` hygiene, `spec/test-vectors.json`, `apps/web/public/llms.txt` / `llms-full.txt` source parity, `docs/CRYPTOGRAPHIC_RESPONSE.md` review-date/no-PRD-smell/PQ cross-reference parity (Check 20), and all 106 UniFFI Swift/Kotlin export + `<REDACTED>` redaction checks.
 
 ## On-Chain Solana Program Metadata (`ProgM6JCCvbYkfKqJYHePx4xxSUSqJp7rh8Lyv7nk7S`)
 

@@ -253,6 +253,11 @@ RustBuffer uniffi_audren_ffi_fn_func_balance_proof_rpc_accounts_ffi(RustBuffer p
 RustBuffer uniffi_audren_ffi_fn_func_build_archive_root_ix(RustBuffer program_id, RustBuffer payer, uint32_t pool_id, uint8_t ring_kind, uint8_t ring_idx, RustBuffer expected_super_root, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_BUILD_AUDREN_PAYMENT_URI
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_BUILD_AUDREN_PAYMENT_URI
+RustBuffer uniffi_audren_ffi_fn_func_build_audren_payment_uri(RustBuffer params, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_BUILD_DEPOSIT_IX
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_BUILD_DEPOSIT_IX
 RustBuffer uniffi_audren_ffi_fn_func_build_deposit_ix(RustBuffer params, RustCallStatus *_Nonnull out_status
@@ -616,10 +621,20 @@ RustBuffer uniffi_audren_ffi_fn_func_export_subaccount_full_viewing_key(RustBuff
 int8_t uniffi_audren_ffi_fn_func_inspect_token2022_unsafe_self_pay_ffi(RustBuffer mint_data, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_IS_VALID_AUDREN_ADDRESS
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_IS_VALID_AUDREN_ADDRESS
+int8_t uniffi_audren_ffi_fn_func_is_valid_audren_address(RustBuffer encoded, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_JUPITER_CPI_EXCLUDED_DEXES
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_JUPITER_CPI_EXCLUDED_DEXES
 RustBuffer uniffi_audren_ffi_fn_func_jupiter_cpi_excluded_dexes(RustCallStatus *_Nonnull out_status
     
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_PARSE_AUDREN_PAYMENT_URI
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_PARSE_AUDREN_PAYMENT_URI
+RustBuffer uniffi_audren_ffi_fn_func_parse_audren_payment_uri(RustBuffer uri, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_PARSE_TOKEN2022_TRANSFER_HOOK_FFI
@@ -1034,6 +1049,12 @@ uint16_t uniffi_audren_ffi_checksum_func_balance_proof_rpc_accounts_ffi(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_BUILD_ARCHIVE_ROOT_IX
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_BUILD_ARCHIVE_ROOT_IX
 uint16_t uniffi_audren_ffi_checksum_func_build_archive_root_ix(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_BUILD_AUDREN_PAYMENT_URI
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_BUILD_AUDREN_PAYMENT_URI
+uint16_t uniffi_audren_ffi_checksum_func_build_audren_payment_uri(void
     
 );
 #endif
@@ -1469,9 +1490,21 @@ uint16_t uniffi_audren_ffi_checksum_func_inspect_token2022_unsafe_self_pay_ffi(v
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_IS_VALID_AUDREN_ADDRESS
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_IS_VALID_AUDREN_ADDRESS
+uint16_t uniffi_audren_ffi_checksum_func_is_valid_audren_address(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_JUPITER_CPI_EXCLUDED_DEXES
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_JUPITER_CPI_EXCLUDED_DEXES
 uint16_t uniffi_audren_ffi_checksum_func_jupiter_cpi_excluded_dexes(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_PARSE_AUDREN_PAYMENT_URI
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_PARSE_AUDREN_PAYMENT_URI
+uint16_t uniffi_audren_ffi_checksum_func_parse_audren_payment_uri(void
     
 );
 #endif

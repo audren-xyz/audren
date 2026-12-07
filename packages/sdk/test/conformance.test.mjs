@@ -27,6 +27,7 @@ import {
   ZERO_HASHES_4ARY,
   base58Decode,
   base58Encode,
+  buildAudrenPaymentUri,
   buildHistoricalWitness4Ary,
   checkMemoViewTag,
   computeExecCtxHash,
@@ -70,7 +71,9 @@ import {
   evaluateVaultGuardOutflow,
   exportFullViewingKey,
   frToBeBytes,
+  isValidAudrenAddress,
   parseAudrenAddress,
+  parseAudrenPaymentUri,
   poseidon2,
   poseidon4,
   prepareDynamicNoteMemo,
@@ -526,4 +529,34 @@ test('TypeScript @audren-xyz/sdk & @audren-xyz/sdk/prover WASM match spec/test-v
   });
   assert.equal(toHex(frToBeBytes(localPubHash)), vectors.groth16.public_input_hash_hex);
   console.log(`WASM Groth16 proveJoinsplit verified byte-for-byte in ${proveMs} ms`);
+
+  // Payment URI & aud1... validation cross-SDK vector parity
+  const pu = vectors.payment_uri;
+  assert.equal(isValidAudrenAddress(pu.address), true);
+  assert.equal(isValidAudrenAddress(pu.address.toUpperCase()), true);
+  assert.equal(isValidAudrenAddress('not-an-aud1-address'), false);
+  const builtUri = buildAudrenPaymentUri({
+    address: pu.address,
+    mint: pu.mint_b58,
+    amount: BigInt(pu.amount),
+    paymentId: fromHex(pu.payment_id_hex),
+    label: pu.label,
+  });
+  assert.equal(builtUri, pu.canonical_uri);
+  const parsedUri = parseAudrenPaymentUri(pu.canonical_uri);
+  assert.equal(parsedUri.address, pu.address);
+  assert.equal(parsedUri.mint, pu.mint_b58);
+  assert.equal(parsedUri.amount, BigInt(pu.amount));
+  assert.equal(toHex(parsedUri.paymentIdBytes), pu.payment_id_hex);
+  assert.equal(parsedUri.paymentIdDisplay, pu.payment_id_display);
+  assert.equal(parsedUri.label, pu.label);
+
+  const builtEdgeUri = buildAudrenPaymentUri({
+    address: pu.address,
+    paymentId: fromHex(pu.edge_0x_payment_id_hex),
+  });
+  assert.equal(builtEdgeUri, pu.edge_0x_uri);
+  const parsedEdgeUri = parseAudrenPaymentUri(pu.edge_0x_uri);
+  assert.equal(toHex(parsedEdgeUri.paymentIdBytes), pu.edge_0x_payment_id_hex);
+  assert.equal(parsedEdgeUri.paymentIdDisplay, pu.edge_0x_payment_id_display);
 });

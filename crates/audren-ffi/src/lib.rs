@@ -64,15 +64,19 @@ use audren_client::{
         UpdatePoolAction,
     },
     keys::{
+        build_audren_payment_uri as rust_build_audren_payment_uri,
         check_memo_view_tag as rust_check_view_tag, derive_decoy_key as rust_derive_decoy_key,
         derive_self_memo_key as rust_derive_self_memo_key,
+        encode_payment_id as rust_encode_payment_id,
         encrypt_note_memo_with_payment_id as rust_encrypt_memo_with_pid,
         encrypt_self_note_memo_with_payment_id as rust_encrypt_self_memo_with_pid,
+        is_valid_audren_address as rust_is_valid_audren_address,
+        parse_audren_payment_uri as rust_parse_audren_payment_uri,
         prepare_dynamic_deposit_for_recipient as rust_prepare_dynamic_deposit_for_recipient,
         prepare_dynamic_note_memo as rust_prepare_dyn_memo,
         prepare_dynamic_self_note_memo as rust_prepare_dyn_self_memo,
         try_decrypt_and_verify_memo_entry as rust_decrypt_memo, AudrenAddress, AudrenKeys,
-        FullViewingKey, SelectiveDisclosureProof,
+        AudrenPaymentUriParams as RustPaymentUriParams, FullViewingKey, SelectiveDisclosureProof,
     },
     pda::{
         derive_ata as rust_derive_ata, derive_escrow_pda as rust_derive_escrow_pda,
@@ -691,10 +695,85 @@ pub fn encode_audren_address(
     .encode()?)
 }
 
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct FfiPaymentUriParams {
+    pub address: String,
+    pub mint: Option<String>,
+    pub amount: Option<u64>,
+    pub payment_id: Option<String>,
+    pub payment_id_bytes: Option<Vec<u8>>,
+    pub label: Option<String>,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct FfiParsedPaymentUri {
+    pub address: String,
+    pub mint: Option<String>,
+    pub amount: Option<u64>,
+    pub payment_id_bytes: Option<Vec<u8>>,
+    pub payment_id_display: Option<String>,
+    pub label: Option<String>,
+}
+
 #[uniffi::export]
 pub fn decode_audren_address(encoded: String) -> Result<Vec<Vec<u8>>, AudrenFfiError> {
     let addr = AudrenAddress::decode(&encoded)?;
     Ok(vec![addr.spend_pk.to_vec(), addr.view_pk.to_vec()])
+}
+
+#[uniffi::export]
+pub fn is_valid_audren_address(encoded: String) -> bool {
+    rust_is_valid_audren_address(&encoded)
+}
+
+#[uniffi::export]
+pub fn build_audren_payment_uri(params: FfiPaymentUriParams) -> Result<String, AudrenFfiError> {
+    if params.payment_id.is_some() && params.payment_id_bytes.is_some() {
+        return Err(AudrenFfiError::InvalidInput {
+            reason: "specify either payment_id or payment_id_bytes, not both".to_string(),
+        });
+    }
+    let mint = match params.mint.as_deref() {
+        Some(m) => Some(parse_addr(m, "mint")?.to_bytes()),
+        None => None,
+    };
+    let payment_id = if let Some(ref raw) = params.payment_id_bytes {
+        if raw.len() > MEMO_PAYMENT_ID_LEN {
+            return Err(AudrenFfiError::InvalidInput {
+                reason: format!(
+                    "payment_id_bytes length ({}) exceeds maximum {MEMO_PAYMENT_ID_LEN} bytes",
+                    raw.len()
+                ),
+            });
+        }
+        let mut arr = [0u8; MEMO_PAYMENT_ID_LEN];
+        arr[..raw.len()].copy_from_slice(raw);
+        Some(arr)
+    } else if let Some(ref s) = params.payment_id {
+        Some(rust_encode_payment_id(s)?)
+    } else {
+        None
+    };
+    Ok(rust_build_audren_payment_uri(&RustPaymentUriParams {
+        address: params.address,
+        mint,
+        amount: params.amount,
+        payment_id,
+        label: params.label,
+    })?)
+}
+
+#[uniffi::export]
+pub fn parse_audren_payment_uri(uri: String) -> Result<FfiParsedPaymentUri, AudrenFfiError> {
+    let parsed = rust_parse_audren_payment_uri(&uri)?;
+    Ok(FfiParsedPaymentUri {
+        address: parsed.address,
+        mint: parsed.mint_b58,
+        amount: parsed.amount,
+        payment_id_bytes: parsed.payment_id.map(|b| b.to_vec()),
+        payment_id_display: parsed.payment_id_display,
+        label: parsed.label,
+    })
 }
 
 #[uniffi::export]

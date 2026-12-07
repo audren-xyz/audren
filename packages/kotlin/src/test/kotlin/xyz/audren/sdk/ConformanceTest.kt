@@ -1302,5 +1302,48 @@ class ConformanceTest {
                 100uL
             )
         }
+
+        // Payment URI & aud1... address validation cross-SDK conformance
+        val pu = v.getJSONObject("payment_uri")
+        val puAddr = pu.getString("address")
+        assertTrue(isValidAudrenAddress(puAddr))
+        assertTrue(isValidAudrenAddress(puAddr.uppercase()))
+        assertFalse(isValidAudrenAddress("not-an-aud1-address"))
+        val builtUri = buildAudrenPaymentUri(
+            FfiPaymentUriParams(
+                address = puAddr,
+                mint = pu.getString("mint_b58"),
+                amount = pu.getLong("amount").toULong(),
+                paymentId = pu.getString("payment_id_display"),
+                paymentIdBytes = null,
+                label = pu.getString("label")
+            )
+        )
+        assertEquals(pu.getString("canonical_uri"), builtUri)
+        val parsedUri = parseAudrenPaymentUri(builtUri)
+        assertEquals(puAddr, parsedUri.address)
+        assertEquals(pu.getString("mint_b58"), parsedUri.mint)
+        assertEquals(pu.getLong("amount").toULong(), parsedUri.amount)
+        assertEquals(pu.getString("payment_id_hex"), bytesToHex(parsedUri.paymentIdBytes!!))
+        assertEquals(pu.getString("payment_id_display"), parsedUri.paymentIdDisplay)
+        assertEquals(pu.getString("label"), parsedUri.label)
+
+        val builtEdgeUri = buildAudrenPaymentUri(
+            FfiPaymentUriParams(
+                address = puAddr,
+                mint = null,
+                amount = null,
+                paymentId = null,
+                paymentIdBytes = hexToBytes(pu.getString("edge_0x_payment_id_hex")),
+                label = null
+            )
+        )
+        assertEquals(pu.getString("edge_0x_uri"), builtEdgeUri)
+        val parsedEdgeUri = parseAudrenPaymentUri(builtEdgeUri)
+        assertEquals(pu.getString("edge_0x_payment_id_hex"), bytesToHex(parsedEdgeUri.paymentIdBytes!!))
+        assertEquals(pu.getString("edge_0x_payment_id_display"), parsedEdgeUri.paymentIdDisplay)
+        assertFailsWith<AudrenFfiException> {
+            parseAudrenPaymentUri("https://audren.xyz/demo/?to=$puAddr")
+        }
     }
 }

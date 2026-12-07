@@ -3,6 +3,8 @@
 //! Mode 1 `SelectiveDisclosureProof`, Mode 2 `FullViewingKey` (`spend_pk`, `nk`, `view_sk`, `view_pk`),
 //! and deterministic `DefiSessionKeypair` for stateful account-bound Solana DeFi.
 
+use core::str::FromStr;
+
 use ark_bn254::Fr;
 use ark_ff::PrimeField;
 use audren_circuits::{
@@ -33,6 +35,7 @@ use hkdf::Hkdf;
 use rand::{CryptoRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use solana_address::Address;
 use x25519_dalek::{PublicKey as X25519Pub, StaticSecret as X25519Sec};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -487,6 +490,312 @@ impl AudrenAddress {
     }
 }
 
+/// Returns `true` iff `encoded` is a syntactically and cryptographically valid BIP-350 Bech32m
+/// `aud1...` stealth address (canonical BN254 `spend_pk < r` + contributory X25519 `view_pk`).
+pub fn is_valid_audren_address(encoded: &str) -> bool {
+    AudrenAddress::decode(encoded).is_ok()
+}
+
+/// Parameters for building a canonical `audren:<aud1...>[?...]` shielded payment request URI.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudrenPaymentUriParams {
+    /// Recipient BIP-350 Bech32m `aud1...` stealth meta-address.
+    pub address: String,
+    /// Optional SPL / Token-2022 / WSOL mint (32-byte Solana pubkey).
+    pub mint: Option<[u8; 32]>,
+    /// Optional requested amount in atomic base units (`1..=u64::MAX`).
+    pub amount: Option<u64>,
+    /// Optional 14-byte encrypted `payment_id` reference (all-zero is omitted).
+    pub payment_id: Option<[u8; MEMO_PAYMENT_ID_LEN]>,
+    /// Optional short display label (`<= 64` printable UTF-16 code units, non-encrypted UI context).
+    pub label: Option<String>,
+}
+
+/// Parsed canonical `audren:<aud1...>[?...]` shielded payment request URI.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedAudrenPaymentUri {
+    /// Canonical lowercase BIP-350 Bech32m `aud1...` stealth meta-address.
+    pub address: String,
+    /// Optional 32-byte mint pubkey.
+    pub mint: Option<[u8; 32]>,
+    /// Optional canonical Base58 mint pubkey string.
+    pub mint_b58: Option<String>,
+    /// Optional requested amount in atomic base units (`1..=u64::MAX`).
+    pub amount: Option<u64>,
+    /// Optional canonical 14-byte `payment_id` ready for `encrypt_note_memo_with_payment_id`.
+    pub payment_id: Option<[u8; MEMO_PAYMENT_ID_LEN]>,
+    /// Optional human-readable UTF-8 label or `0x...` hex representation of `payment_id`.
+    pub payment_id_display: Option<String>,
+    /// Optional short display label (`<= 64` printable UTF-16 code units).
+    pub label: Option<String>,
+}
+
+fn form_urlencode(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        match b {
+            b'*' | b'-' | b'.' | b'0'..=b'9' | b'A'..=b'Z' | b'_' | b'a'..=b'z' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn form_urldecode(s: &str) -> Result<String, ClientError> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err(ClientError::InvalidEncoding(
+                        "truncated percent-escape in payment URI",
+                    ));
+                }
+                let hi = hex_nibble(bytes[i + 1]).ok_or(ClientError::InvalidEncoding(
+                    "invalid percent-escape in payment URI",
+                ))?;
+                let lo = hex_nibble(bytes[i + 2]).ok_or(ClientError::InvalidEncoding(
+                    "invalid percent-escape in payment URI",
+                ))?;
+                out.push((hi << 4) | lo);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|_| ClientError::InvalidEncoding("invalid UTF-8 in payment URI query"))
+}
+
+fn format_payment_id_hex(payment_id: &[u8; MEMO_PAYMENT_ID_LEN]) -> String {
+    let mut out = String::with_capacity(2 + MEMO_PAYMENT_ID_LEN * 2);
+    out.push_str("0x");
+    for &b in payment_id {
+        use core::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn validate_payment_uri_label(label: &str) -> Result<(), ClientError> {
+    if label.encode_utf16().count() > 64 || label.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(ClientError::InvalidEncoding(
+            "payment URI label must be <= 64 printable characters",
+        ));
+    }
+    Ok(())
+}
+
+/// Build a canonical shielded payment request / invoice URI matching TypeScript
+/// `buildAudrenPaymentUri` byte-for-byte:
+/// `audren:<aud1...>[?mint=...&amount=...&paymentId=...&label=...]`
+pub fn build_audren_payment_uri(params: &AudrenPaymentUriParams) -> Result<String, ClientError> {
+    let parsed_addr = AudrenAddress::decode(params.address.trim())?;
+    let address = parsed_addr.encode()?;
+    let mut query_parts: Vec<String> = Vec::with_capacity(4);
+
+    if let Some(mint) = params.mint {
+        query_parts.push(format!("mint={}", bs58::encode(mint).into_string()));
+    }
+    if let Some(amount) = params.amount {
+        if amount == 0 {
+            return Err(ClientError::InvalidEncoding(
+                "payment URI amount must be in 1..=u64::MAX",
+            ));
+        }
+        query_parts.push(format!("amount={amount}"));
+    }
+    if let Some(pid) = params.payment_id {
+        if !is_zero_payment_id(&pid) {
+            let encoded = match decode_payment_id_utf8(&pid) {
+                Some(utf8)
+                    if !utf8.to_ascii_lowercase().starts_with("0x") && utf8 == utf8.trim() =>
+                {
+                    utf8
+                }
+                _ => format_payment_id_hex(&pid),
+            };
+            query_parts.push(format!("paymentId={}", form_urlencode(&encoded)));
+        }
+    }
+    if let Some(ref raw_label) = params.label {
+        let clean = raw_label.trim();
+        validate_payment_uri_label(clean)?;
+        if !clean.is_empty() {
+            query_parts.push(format!("label={}", form_urlencode(clean)));
+        }
+    }
+
+    if query_parts.is_empty() {
+        Ok(format!("audren:{address}"))
+    } else {
+        Ok(format!("audren:{address}?{}", query_parts.join("&")))
+    }
+}
+
+/// Strictly parse a canonical `audren:<aud1...>[?mint=...&amount=...&paymentId=...&label=...]`
+/// payment request URI. Rejects non-`audren:` schemes, duplicate canonical parameters, invalid
+/// Bech32m addresses, invalid mints, zero/overflowing amounts, invalid `paymentId`s, and control
+/// characters in `label`.
+pub fn parse_audren_payment_uri(raw_input: &str) -> Result<ParsedAudrenPaymentUri, ClientError> {
+    let trimmed = raw_input.trim();
+    if trimmed.is_empty() {
+        return Err(ClientError::InvalidEncoding(
+            "payment URI must be a non-empty string",
+        ));
+    }
+    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("audren:") {
+        return Err(ClientError::InvalidEncoding(
+            "payment URI must start with audren:",
+        ));
+    }
+    let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let rest = &without_frag[7..];
+    let (raw_addr, query_opt) = match rest.find('?') {
+        Some(idx) => (&rest[..idx], Some(&rest[idx + 1..])),
+        None => (rest, None),
+    };
+    let parsed_addr = AudrenAddress::decode(raw_addr.trim())?;
+    let address = parsed_addr.encode()?;
+
+    let mut out = ParsedAudrenPaymentUri {
+        address,
+        mint: None,
+        mint_b58: None,
+        amount: None,
+        payment_id: None,
+        payment_id_display: None,
+        label: None,
+    };
+
+    if let Some(query) = query_opt {
+        let mut seen_mint = false;
+        let mut seen_amount = false;
+        let mut seen_payment_id = false;
+        let mut seen_label = false;
+
+        for segment in query.split('&') {
+            if segment.is_empty() {
+                continue;
+            }
+            let (raw_k, raw_v) = match segment.find('=') {
+                Some(eq) => (&segment[..eq], &segment[eq + 1..]),
+                None => (segment, ""),
+            };
+            let key = form_urldecode(raw_k)?;
+            let val = form_urldecode(raw_v)?;
+            let val_trimmed = val.trim();
+
+            match key.as_str() {
+                "mint" => {
+                    if seen_mint {
+                        return Err(ClientError::InvalidEncoding(
+                            "duplicate mint parameter in payment URI",
+                        ));
+                    }
+                    seen_mint = true;
+                    if !val_trimmed.is_empty() {
+                        let mint_addr = Address::from_str(val_trimmed).map_err(|_| {
+                            ClientError::InvalidEncoding("invalid base58 mint in payment URI")
+                        })?;
+                        let mint_bytes = mint_addr.to_bytes();
+                        out.mint = Some(mint_bytes);
+                        out.mint_b58 = Some(mint_addr.to_string());
+                    }
+                }
+                "amount" => {
+                    if seen_amount {
+                        return Err(ClientError::InvalidEncoding(
+                            "duplicate amount parameter in payment URI",
+                        ));
+                    }
+                    seen_amount = true;
+                    if !val_trimmed.is_empty() {
+                        if !val_trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                            return Err(ClientError::InvalidEncoding(
+                                "payment URI amount must be a base-10 unsigned integer",
+                            ));
+                        }
+                        let stripped = val_trimmed.trim_start_matches('0');
+                        if stripped.is_empty() || stripped.len() > 20 {
+                            return Err(ClientError::InvalidEncoding(
+                                "payment URI amount must be in 1..=u64::MAX",
+                            ));
+                        }
+                        let parsed = stripped.parse::<u64>().map_err(|_| {
+                            ClientError::InvalidEncoding(
+                                "payment URI amount must be in 1..=u64::MAX",
+                            )
+                        })?;
+                        if parsed == 0 {
+                            return Err(ClientError::InvalidEncoding(
+                                "payment URI amount must be in 1..=u64::MAX",
+                            ));
+                        }
+                        out.amount = Some(parsed);
+                    }
+                }
+                "paymentId" => {
+                    if seen_payment_id {
+                        return Err(ClientError::InvalidEncoding(
+                            "duplicate paymentId parameter in payment URI",
+                        ));
+                    }
+                    seen_payment_id = true;
+                    if !val_trimmed.is_empty() {
+                        let pid = encode_payment_id(val_trimmed)?;
+                        if !is_zero_payment_id(&pid) {
+                            out.payment_id_display = format_payment_id(&pid);
+                            out.payment_id = Some(pid);
+                        }
+                    }
+                }
+                "label" => {
+                    if seen_label {
+                        return Err(ClientError::InvalidEncoding(
+                            "duplicate label parameter in payment URI",
+                        ));
+                    }
+                    seen_label = true;
+                    if !val_trimmed.is_empty() {
+                        validate_payment_uri_label(val_trimmed)?;
+                        out.label = Some(val_trimmed.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok(out)
+}
+
 /// Mode 2 read-only `FullViewingKey` (`spend_pk`, `nk`, `view_sk`, `view_pk`).
 ///
 /// Enables watch-only wallets, offline balance tracking, relayer hot-worker fee verification,
@@ -750,6 +1059,17 @@ pub fn decode_payment_id_utf8(payment_id: &[u8; MEMO_PAYMENT_ID_LEN]) -> Option<
         .map(str::to_owned)
 }
 
+/// Ergonomic 1-call encoder for Audren's 14-byte AEAD-encrypted `payment_id` field:
+/// - `0x...` / `0X...` hex string (0..=28 hex chars) -> decoded via `encode_payment_id_hex`
+/// - Any other printable UTF-8 string (0..=14 bytes) -> encoded via `encode_payment_id_utf8`
+pub fn encode_payment_id(input: &str) -> Result<[u8; MEMO_PAYMENT_ID_LEN], ClientError> {
+    if input.starts_with("0x") || input.starts_with("0X") {
+        encode_payment_id_hex(input)
+    } else {
+        encode_payment_id_utf8(input)
+    }
+}
+
 /// Format a 14-byte `payment_id` for wallet/merchant display (`None` if all-zero, UTF-8 string if
 /// printable UTF-8, otherwise `"0x..."` 28-char lowercase hex).
 pub fn format_payment_id(payment_id: &[u8; MEMO_PAYMENT_ID_LEN]) -> Option<String> {
@@ -759,13 +1079,7 @@ pub fn format_payment_id(payment_id: &[u8; MEMO_PAYMENT_ID_LEN]) -> Option<Strin
     if let Some(s) = decode_payment_id_utf8(payment_id) {
         return Some(s);
     }
-    let mut out = String::with_capacity(2 + MEMO_PAYMENT_ID_LEN * 2);
-    out.push_str("0x");
-    for &b in payment_id {
-        use core::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    Some(out)
+    Some(format_payment_id_hex(payment_id))
 }
 
 /// Encrypt a versioned `106 B` SoA note memo (`view_tag[2] || epk[32] || ct[72]`) with zero
@@ -1624,6 +1938,71 @@ mod tests {
         assert_eq!(sub2_fvk.spend_pk, sub2.full_viewing_key().spend_pk);
         assert_eq!(sub2_fvk.nk, sub2.full_viewing_key().nk);
         assert_eq!(sub2_fvk.view_pk, sub2.full_viewing_key().view_pk);
+
+        // Canonical aud1... validation + audren:<aud1...> payment URI parity
+        let addr_str = sub2.address().encode().unwrap();
+        assert!(is_valid_audren_address(&addr_str));
+        assert!(is_valid_audren_address(&addr_str.to_ascii_uppercase()));
+        assert!(!is_valid_audren_address("not-an-aud1-address"));
+        assert!(!is_valid_audren_address(&format!(" {addr_str} ")));
+
+        let uri = build_audren_payment_uri(&AudrenPaymentUriParams {
+            address: addr_str.clone(),
+            mint: Some(WSOL_MINT),
+            amount: Some(500_000_000),
+            payment_id: Some(inv_id),
+            label: Some("Acme Coffee".to_string()),
+        })
+        .unwrap();
+        assert_eq!(
+            uri,
+            format!(
+                "audren:{addr_str}?mint=So11111111111111111111111111111111111111112&amount=500000000&paymentId=INV-2026-0042&label=Acme+Coffee"
+            )
+        );
+        let parsed = parse_audren_payment_uri(&uri).unwrap();
+        assert_eq!(parsed.address, addr_str);
+        assert_eq!(parsed.mint, Some(WSOL_MINT));
+        assert_eq!(
+            parsed.mint_b58.as_deref(),
+            Some("So11111111111111111111111111111111111111112")
+        );
+        assert_eq!(parsed.amount, Some(500_000_000));
+        assert_eq!(parsed.payment_id, Some(inv_id));
+        assert_eq!(parsed.payment_id_display.as_deref(), Some("INV-2026-0042"));
+        assert_eq!(parsed.label.as_deref(), Some("Acme Coffee"));
+
+        // Lossless round-trip for 0x-prefixed UTF-8 and trailing-space payment IDs
+        for edge in ["0x1234", "0xAlice", "INV-1 "] {
+            let raw_pid = encode_payment_id_utf8(edge).unwrap();
+            let edge_uri = build_audren_payment_uri(&AudrenPaymentUriParams {
+                address: addr_str.clone(),
+                mint: None,
+                amount: None,
+                payment_id: Some(raw_pid),
+                label: None,
+            })
+            .unwrap();
+            assert!(edge_uri.contains("paymentId=0x"));
+            let reparsed = parse_audren_payment_uri(&edge_uri).unwrap();
+            assert_eq!(reparsed.payment_id, Some(raw_pid));
+            assert_eq!(reparsed.payment_id_display.as_deref(), Some(edge));
+        }
+
+        // Reject invalid schemes, duplicate params, zero/overflow amounts, control chars, and bad percent escapes
+        assert!(parse_audren_payment_uri(&format!("https://audren.xyz/demo/?to={addr_str}")).is_err());
+        assert!(parse_audren_payment_uri(&format!("audren:{addr_str}?amount=0")).is_err());
+        assert!(parse_audren_payment_uri(&format!("audren:{addr_str}?amount=1&amount=2")).is_err());
+        assert!(parse_audren_payment_uri(&format!("audren:{addr_str}?label=bad%0Aline")).is_err());
+        assert!(parse_audren_payment_uri(&format!("audren:{addr_str}?label=%ZZ")).is_err());
+        assert!(build_audren_payment_uri(&AudrenPaymentUriParams {
+            address: addr_str.clone(),
+            mint: None,
+            amount: Some(0),
+            payment_id: None,
+            label: None,
+        })
+        .is_err());
     }
 
     #[test]

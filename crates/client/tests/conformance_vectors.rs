@@ -72,11 +72,12 @@ use audren_client::{
         compute_soundness_canary_public_input, compute_transact_ctx_hash, AudrenAccountMeta,
     },
     keys::{
-        check_memo_view_tag, derive_decoy_key, derive_self_memo_key, encrypt_note_memo,
-        encrypt_note_memo_with_payment_id, encrypt_self_note_memo_with_payment_id,
-        prepare_dynamic_deposit_for_recipient, prepare_dynamic_note_memo,
+        build_audren_payment_uri, check_memo_view_tag, derive_decoy_key, derive_self_memo_key,
+        encode_payment_id_utf8, encrypt_note_memo, encrypt_note_memo_with_payment_id,
+        encrypt_self_note_memo_with_payment_id, is_valid_audren_address,
+        parse_audren_payment_uri, prepare_dynamic_deposit_for_recipient, prepare_dynamic_note_memo,
         prepare_dynamic_self_note_memo, try_decrypt_and_verify_memo_entry, AudrenAddress,
-        AudrenKeys, SelectiveDisclosureProof,
+        AudrenKeys, AudrenPaymentUriParams, SelectiveDisclosureProof,
     },
     pda::{
         derive_escrow_pda, derive_guardian_pda, derive_lane_pda, derive_lane_rent_pda,
@@ -343,6 +344,20 @@ struct RootCheckpointVector {
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+struct PaymentUriVector {
+    address: String,
+    mint_b58: String,
+    amount: u64,
+    payment_id_hex: String,
+    payment_id_display: String,
+    label: String,
+    canonical_uri: String,
+    edge_0x_payment_id_hex: String,
+    edge_0x_payment_id_display: String,
+    edge_0x_uri: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
 struct ConformanceVectors {
     protocol_version: u8,
     program_id: String,
@@ -365,6 +380,7 @@ struct ConformanceVectors {
     blast_radius: BlastRadiusVector,
     root_history: RootHistoryVector,
     root_checkpoint: RootCheckpointVector,
+    payment_uri: PaymentUriVector,
 }
 
 fn key_vec(seed: [u8; 32], keys: &AudrenKeys) -> KeyVector {
@@ -1200,11 +1216,60 @@ fn build_canonical_vectors() -> ConformanceVectors {
             archive_root_ix_hex: to_hex(&archive_ix.data),
             open_page_ix_hex: to_hex(&open_page_ix.data),
             deposit_sep_dyn_ix_hex: to_hex(&dep_sep_dyn_ix.data),
-            dynamic_deposit_recipient_address: bob_addr_str,
+            dynamic_deposit_recipient_address: bob_addr_str.clone(),
             dynamic_deposit_eph_secret_hex: to_hex(&dyn_dep_eph),
             dynamic_deposit_stealth_owner_hex: to_hex(&fr_to_be_bytes(&dyn_dep.stealth_owner)),
             dynamic_deposit_blinding_hex: to_hex(&fr_to_be_bytes(&dyn_dep.blinding)),
             dynamic_deposit_memo_input_106_hex: to_hex(&dyn_dep.dynamic_memo_input_106),
+        },
+        payment_uri: {
+            assert!(is_valid_audren_address(&bob_addr_str));
+            assert!(!is_valid_audren_address("not-an-aud1-address"));
+            let inv_pid = encode_payment_id_utf8("INV-2026-0042").unwrap();
+            let canonical_uri = build_audren_payment_uri(&AudrenPaymentUriParams {
+                address: bob_addr_str.clone(),
+                mint: Some(WSOL_MINT),
+                amount: Some(500_000_000),
+                payment_id: Some(inv_pid),
+                label: Some("Acme Coffee".to_string()),
+            })
+            .unwrap();
+            let parsed_canon = parse_audren_payment_uri(&canonical_uri).unwrap();
+            assert_eq!(parsed_canon.address, bob_addr_str);
+            assert_eq!(parsed_canon.mint, Some(WSOL_MINT));
+            assert_eq!(parsed_canon.amount, Some(500_000_000));
+            assert_eq!(parsed_canon.payment_id, Some(inv_pid));
+            assert_eq!(
+                parsed_canon.payment_id_display.as_deref(),
+                Some("INV-2026-0042")
+            );
+            assert_eq!(parsed_canon.label.as_deref(), Some("Acme Coffee"));
+
+            let edge_pid = encode_payment_id_utf8("0xAlice").unwrap();
+            let edge_uri = build_audren_payment_uri(&AudrenPaymentUriParams {
+                address: bob_addr_str.clone(),
+                mint: None,
+                amount: None,
+                payment_id: Some(edge_pid),
+                label: None,
+            })
+            .unwrap();
+            let parsed_edge = parse_audren_payment_uri(&edge_uri).unwrap();
+            assert_eq!(parsed_edge.payment_id, Some(edge_pid));
+            assert_eq!(parsed_edge.payment_id_display.as_deref(), Some("0xAlice"));
+
+            PaymentUriVector {
+                address: bob_addr_str,
+                mint_b58: Address::new_from_array(WSOL_MINT).to_string(),
+                amount: 500_000_000,
+                payment_id_hex: to_hex(&inv_pid),
+                payment_id_display: "INV-2026-0042".to_string(),
+                label: "Acme Coffee".to_string(),
+                canonical_uri,
+                edge_0x_payment_id_hex: to_hex(&edge_pid),
+                edge_0x_payment_id_display: "0xAlice".to_string(),
+                edge_0x_uri: edge_uri,
+            }
         },
     }
 }

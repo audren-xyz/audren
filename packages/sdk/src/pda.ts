@@ -342,6 +342,19 @@ export function parseAudrenAddress(encoded: string): ParsedAudrenAddress {
   return { encoded: lower, spendPk, viewPk };
 }
 
+/**
+ * Returns `true` iff `encoded` is a syntactically and cryptographically valid BIP-350 Bech32m
+ * `aud1...` stealth address (canonical BN254 `spendPk < r` + contributory X25519 `viewPk`).
+ */
+export function isValidAudrenAddress(encoded: string): boolean {
+  try {
+    parseAudrenAddress(encoded);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function modP(n: bigint): bigint {
   const r = n % ED25519_P;
   return r >= 0n ? r : r + ED25519_P;

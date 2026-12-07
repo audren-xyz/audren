@@ -3199,6 +3199,146 @@ public func FfiConverterTypeFfiPageRolloverPlan_lower(_ value: FfiPageRolloverPl
 }
 
 
+public struct FfiParsedPaymentUri: Equatable, Hashable {
+    public var address: String
+    public var mint: String?
+    public var amount: UInt64?
+    public var paymentIdBytes: Data?
+    public var paymentIdDisplay: String?
+    public var label: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(address: String, mint: String?, amount: UInt64?, paymentIdBytes: Data?, paymentIdDisplay: String?, label: String?) {
+        self.address = address
+        self.mint = mint
+        self.amount = amount
+        self.paymentIdBytes = paymentIdBytes
+        self.paymentIdDisplay = paymentIdDisplay
+        self.label = label
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiParsedPaymentUri: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiParsedPaymentUri: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiParsedPaymentUri {
+        return
+            try FfiParsedPaymentUri(
+                address: FfiConverterString.read(from: &buf), 
+                mint: FfiConverterOptionString.read(from: &buf), 
+                amount: FfiConverterOptionUInt64.read(from: &buf), 
+                paymentIdBytes: FfiConverterOptionData.read(from: &buf), 
+                paymentIdDisplay: FfiConverterOptionString.read(from: &buf), 
+                label: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiParsedPaymentUri, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.address, into: &buf)
+        FfiConverterOptionString.write(value.mint, into: &buf)
+        FfiConverterOptionUInt64.write(value.amount, into: &buf)
+        FfiConverterOptionData.write(value.paymentIdBytes, into: &buf)
+        FfiConverterOptionString.write(value.paymentIdDisplay, into: &buf)
+        FfiConverterOptionString.write(value.label, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiParsedPaymentUri_lift(_ buf: RustBuffer) throws -> FfiParsedPaymentUri {
+    return try FfiConverterTypeFfiParsedPaymentUri.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiParsedPaymentUri_lower(_ value: FfiParsedPaymentUri) -> RustBuffer {
+    return FfiConverterTypeFfiParsedPaymentUri.lower(value)
+}
+
+
+public struct FfiPaymentUriParams: Equatable, Hashable {
+    public var address: String
+    public var mint: String?
+    public var amount: UInt64?
+    public var paymentId: String?
+    public var paymentIdBytes: Data?
+    public var label: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(address: String, mint: String?, amount: UInt64?, paymentId: String?, paymentIdBytes: Data?, label: String?) {
+        self.address = address
+        self.mint = mint
+        self.amount = amount
+        self.paymentId = paymentId
+        self.paymentIdBytes = paymentIdBytes
+        self.label = label
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiPaymentUriParams: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPaymentUriParams: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPaymentUriParams {
+        return
+            try FfiPaymentUriParams(
+                address: FfiConverterString.read(from: &buf), 
+                mint: FfiConverterOptionString.read(from: &buf), 
+                amount: FfiConverterOptionUInt64.read(from: &buf), 
+                paymentId: FfiConverterOptionString.read(from: &buf), 
+                paymentIdBytes: FfiConverterOptionData.read(from: &buf), 
+                label: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiPaymentUriParams, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.address, into: &buf)
+        FfiConverterOptionString.write(value.mint, into: &buf)
+        FfiConverterOptionUInt64.write(value.amount, into: &buf)
+        FfiConverterOptionString.write(value.paymentId, into: &buf)
+        FfiConverterOptionData.write(value.paymentIdBytes, into: &buf)
+        FfiConverterOptionString.write(value.label, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPaymentUriParams_lift(_ buf: RustBuffer) throws -> FfiPaymentUriParams {
+    return try FfiConverterTypeFfiPaymentUriParams.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPaymentUriParams_lower(_ value: FfiPaymentUriParams) -> RustBuffer {
+    return FfiConverterTypeFfiPaymentUriParams.lower(value)
+}
+
+
 public struct FfiPdaResult: Equatable, Hashable {
     public var address: String
     public var bump: UInt8
@@ -5973,6 +6113,14 @@ public func buildArchiveRootIx(programId: String, payer: String, poolId: UInt32,
     )
 })
 }
+public func buildAudrenPaymentUri(params: FfiPaymentUriParams)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_build_audren_payment_uri(
+        FfiConverterTypeFfiPaymentUriParams_lower(params),uniffiCallStatus
+    )
+})
+}
 public func buildDepositIx(params: FfiDepositParams)throws  -> FfiInstruction  {
     return try  FfiConverterTypeFfiInstruction_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
@@ -6667,10 +6815,26 @@ public func inspectToken2022UnsafeSelfPayFfi(mintData: Data) -> Bool  {
     )
 })
 }
+public func isValidAudrenAddress(encoded: String) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_is_valid_audren_address(
+        FfiConverterString.lower(encoded),uniffiCallStatus
+    )
+})
+}
 public func jupiterCpiExcludedDexes() -> [String]  {
     return try!  FfiConverterSequenceString.lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_jupiter_cpi_excluded_dexes(uniffiCallStatus
+    )
+})
+}
+public func parseAudrenPaymentUri(uri: String)throws  -> FfiParsedPaymentUri  {
+    return try  FfiConverterTypeFfiParsedPaymentUri_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_parse_audren_payment_uri(
+        FfiConverterString.lower(uri),uniffiCallStatus
     )
 })
 }
@@ -6991,6 +7155,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_build_archive_root_ix() != 56252) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_audren_ffi_checksum_func_build_audren_payment_uri() != 30758) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_audren_ffi_checksum_func_build_deposit_ix() != 57521) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -7207,7 +7374,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_inspect_token2022_unsafe_self_pay_ffi() != 60095) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_audren_ffi_checksum_func_is_valid_audren_address() != 44747) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_audren_ffi_checksum_func_jupiter_cpi_excluded_dexes() != 47827) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_parse_audren_payment_uri() != 3945) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_parse_token2022_transfer_hook_ffi() != 58623) {

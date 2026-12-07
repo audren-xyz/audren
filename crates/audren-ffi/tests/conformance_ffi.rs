@@ -3,7 +3,8 @@
 use std::path::PathBuf;
 
 use audren_ffi::{
-    balance_proof_rpc_accounts_ffi, build_archive_root_ix, build_deposit_ix,
+    balance_proof_rpc_accounts_ffi, build_archive_root_ix, build_audren_payment_uri,
+    build_deposit_ix,
     build_exec_via_escrow_ix, build_init_pool_ix, build_init_root_history_ix, build_open_page_ix,
     build_set_paused_ix, build_transact_ix, build_trip_soundness_canary_ix, build_update_pool_ix,
     canonical_program_id, check_memo_view_tag, compute_exec_ctx_hash_ffi,
@@ -18,7 +19,7 @@ use audren_ffi::{
     derive_subroot_pda, derive_subtree_pda, derive_unwrap_pda, derive_vault_auth_pda,
     derive_vault_guard_pda, deterministic_note_rent_fee_ffi, encrypt_note_memo,
     encrypt_self_note_memo, evaluate_vault_guard_outflow, export_full_viewing_key,
-    plan_auto_open_pages, prepare_dynamic_deposit_for_recipient_ffi, prepare_dynamic_note_memo,
+    is_valid_audren_address, parse_audren_payment_uri, plan_auto_open_pages, prepare_dynamic_deposit_for_recipient_ffi, prepare_dynamic_note_memo,
     prepare_dynamic_self_note_memo, protocol_version, prove_joinsplit_witness_bytes,
     recommended_cu_limit_archive_root_ffi, recommended_cu_limit_deposit,
     recommended_cu_limit_exec_via_escrow, recommended_cu_limit_open_page,
@@ -26,7 +27,8 @@ use audren_ffi::{
     select_root_snapshot_for_notes, verify_selective_disclosure_proof,
     verify_threshold_balance_proof_on_chain_with_checkpoints_ffi, FfiAccountMeta,
     FfiBalanceProofExpectation, FfiDepositParams, FfiExecCtxHashParams, FfiExecViaEscrowParams,
-    FfiNoteCoord, FfiOpenPageSpec, FfiRootVerificationSource, FfiSelectiveDisclosureProof,
+    FfiNoteCoord, FfiOpenPageSpec, FfiPaymentUriParams, FfiRootVerificationSource,
+    FfiSelectiveDisclosureProof,
     FfiTransactCtxHashParams, FfiTransactParams, FfiUpdatePoolAction,
 };
 use serde_json::Value;
@@ -63,6 +65,68 @@ fn ffi_conformance_matches_spec_vectors() {
     assert_eq!(alice.address.len(), 114);
 
     let decoded_addr = decode_audren_address(alice.address.clone()).unwrap();
+    assert!(is_valid_audren_address(alice.address.clone()));
+    assert!(!is_valid_audren_address("not-an-aud1-address".to_string()));
+
+    // Payment URI cross-SDK parity (matches spec/test-vectors.json byte-for-byte)
+    let pu = &v["payment_uri"];
+    let pu_addr = pu["address"].as_str().unwrap().to_string();
+    let pu_mint = pu["mint_b58"].as_str().unwrap().to_string();
+    let pu_amt = pu["amount"].as_u64().unwrap();
+    let pu_pid = from_hex(pu["payment_id_hex"].as_str().unwrap());
+    let pu_label = pu["label"].as_str().unwrap().to_string();
+    let built_uri = build_audren_payment_uri(FfiPaymentUriParams {
+        address: pu_addr.clone(),
+        mint: Some(pu_mint.clone()),
+        amount: Some(pu_amt),
+        payment_id: Some(pu["payment_id_display"].as_str().unwrap().to_string()),
+        payment_id_bytes: None,
+        label: Some(pu_label.clone()),
+    })
+    .unwrap();
+    assert_eq!(built_uri, pu["canonical_uri"].as_str().unwrap());
+    let parsed_uri = parse_audren_payment_uri(built_uri).unwrap();
+    assert_eq!(parsed_uri.address, pu_addr);
+    assert_eq!(parsed_uri.mint.as_deref(), Some(pu_mint.as_str()));
+    assert_eq!(parsed_uri.amount, Some(pu_amt));
+    assert_eq!(parsed_uri.payment_id_bytes.as_deref(), Some(pu_pid.as_slice()));
+    assert_eq!(
+        parsed_uri.payment_id_display.as_deref(),
+        pu["payment_id_display"].as_str()
+    );
+    assert_eq!(parsed_uri.label.as_deref(), Some(pu_label.as_str()));
+
+    let edge_pid = from_hex(pu["edge_0x_payment_id_hex"].as_str().unwrap());
+    let edge_uri = build_audren_payment_uri(FfiPaymentUriParams {
+        address: pu_addr.clone(),
+        mint: None,
+        amount: None,
+        payment_id: None,
+        payment_id_bytes: Some(edge_pid.clone()),
+        label: None,
+    })
+    .unwrap();
+    assert_eq!(edge_uri, pu["edge_0x_uri"].as_str().unwrap());
+    let parsed_edge = parse_audren_payment_uri(edge_uri).unwrap();
+    assert_eq!(
+        parsed_edge.payment_id_bytes.as_deref(),
+        Some(edge_pid.as_slice())
+    );
+    assert_eq!(
+        parsed_edge.payment_id_display.as_deref(),
+        pu["edge_0x_payment_id_display"].as_str()
+    );
+    // Reject mutually exclusive payment_id + payment_id_bytes and non-audren: scheme
+    assert!(build_audren_payment_uri(FfiPaymentUriParams {
+        address: pu_addr.clone(),
+        mint: None,
+        amount: None,
+        payment_id: Some("INV-1".to_string()),
+        payment_id_bytes: Some(vec![1, 2, 3]),
+        label: None,
+    })
+    .is_err());
+    assert!(parse_audren_payment_uri(format!("https://audren.xyz/demo/?to={pu_addr}")).is_err());
     assert_eq!(to_hex(&decoded_addr[0]), v["alice"]["spend_pk_hex"]);
     assert_eq!(to_hex(&decoded_addr[1]), v["alice"]["view_pk_hex"]);
     // Uppercase Bech32m succeeds, mixed-case & typo fail

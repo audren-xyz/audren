@@ -252,6 +252,19 @@ private struct RootCheckpointVector: Decodable {
     let dynamic_deposit_memo_input_106_hex: String
 }
 
+private struct PaymentUriVector: Decodable {
+    let address: String
+    let mint_b58: String
+    let amount: UInt64
+    let payment_id_hex: String
+    let payment_id_display: String
+    let label: String
+    let canonical_uri: String
+    let edge_0x_payment_id_hex: String
+    let edge_0x_payment_id_display: String
+    let edge_0x_uri: String
+}
+
 private struct ConformanceVectors: Decodable {
     let protocol_version: UInt8
     let program_id: String
@@ -273,6 +286,7 @@ private struct ConformanceVectors: Decodable {
     let blast_radius: BlastRadiusVector
     let root_history: RootHistoryVector
     let root_checkpoint: RootCheckpointVector
+    let payment_uri: PaymentUriVector
 }
 
 private func hexToData(_ hex: String) -> Data {
@@ -1619,5 +1633,40 @@ final class ConformanceTests: XCTestCase {
                 maxRootAgeSlots: 100
             )
         )
+
+        // Payment URI & aud1... address validation cross-SDK conformance
+        XCTAssertTrue(isValidAudrenAddress(encoded: v.payment_uri.address))
+        XCTAssertTrue(isValidAudrenAddress(encoded: v.payment_uri.address.uppercased()))
+        XCTAssertFalse(isValidAudrenAddress(encoded: "not-an-aud1-address"))
+        let builtUri = try buildAudrenPaymentUri(params: FfiPaymentUriParams(
+            address: v.payment_uri.address,
+            mint: v.payment_uri.mint_b58,
+            amount: v.payment_uri.amount,
+            paymentId: v.payment_uri.payment_id_display,
+            paymentIdBytes: nil,
+            label: v.payment_uri.label
+        ))
+        XCTAssertEqual(builtUri, v.payment_uri.canonical_uri)
+        let parsedUri = try parseAudrenPaymentUri(uri: builtUri)
+        XCTAssertEqual(parsedUri.address, v.payment_uri.address)
+        XCTAssertEqual(parsedUri.mint, v.payment_uri.mint_b58)
+        XCTAssertEqual(parsedUri.amount, v.payment_uri.amount)
+        XCTAssertEqual(parsedUri.paymentIdBytes.map(dataToHex), v.payment_uri.payment_id_hex)
+        XCTAssertEqual(parsedUri.paymentIdDisplay, v.payment_uri.payment_id_display)
+        XCTAssertEqual(parsedUri.label, v.payment_uri.label)
+
+        let builtEdgeUri = try buildAudrenPaymentUri(params: FfiPaymentUriParams(
+            address: v.payment_uri.address,
+            mint: nil,
+            amount: nil,
+            paymentId: nil,
+            paymentIdBytes: hexToData(v.payment_uri.edge_0x_payment_id_hex),
+            label: nil
+        ))
+        XCTAssertEqual(builtEdgeUri, v.payment_uri.edge_0x_uri)
+        let parsedEdgeUri = try parseAudrenPaymentUri(uri: builtEdgeUri)
+        XCTAssertEqual(parsedEdgeUri.paymentIdBytes.map(dataToHex), v.payment_uri.edge_0x_payment_id_hex)
+        XCTAssertEqual(parsedEdgeUri.paymentIdDisplay, v.payment_uri.edge_0x_payment_id_display)
+        XCTAssertThrowsError(try parseAudrenPaymentUri(uri: "https://audren.xyz/demo/?to=\(v.payment_uri.address)"))
     }
 }

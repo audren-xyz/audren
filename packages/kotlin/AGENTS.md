@@ -15,8 +15,8 @@ Read the root [`AGENTS.md`](../../AGENTS.md) and [`crates/audren-ffi/README.md`]
 - **Whenever `crates/audren-ffi/src/lib.rs` changes:**
   ```bash
   ./scripts/build-mobile-sdks.sh bindings   # Regenerates Kotlin + Swift bindings AND automatically re-applies all 15 <REDACTED> toString() overrides
-  python3 idl/verify-idl.py                 # Verifies all 103 exports + <REDACTED> overrides
+  python3 idl/verify-idl.py                 # Verifies all 106 exports + <REDACTED> overrides
   (cd packages/kotlin && gradle test --rerun-tasks)
   ```
 - **Never run raw `uniffi-bindgen generate --language kotlin` directly** without the post-processor in `scripts/build-mobile-sdks.sh`, or all 15 `<REDACTED>` `toString()` overrides on secret-bearing structs (`FfiAudrenKeys`, `FfiDefiSessionKeypair`, `FfiFullViewingKey`, `FfiProveHoldingsParams`, `FfiEncryptedMemo`, `FfiDynamicMemoPrep`, `FfiDynamicDepositPrep`, `FfiDecryptedMemo`, `FfiDepositParams`, `FfiExecCtxHashParams`, `FfiExecViaEscrowParams`, `FfiIngestLanePagesResult`, `FfiIngestNullifierPagesResult`, `FfiJoinSplitOutputSpec`, `FfiProveJoinSplitFromStoreParams`) will be wiped and `ConformanceTest.kt` + `idl/verify-idl.py` will fail.
-- **103 zero-panic exports (`87` `@Throws(AudrenFfiException::class)` + `16` infallible)** and **`buildOpenPageIx` fail-closed default** (`maxPayerDeficit = null` -> `0uL`).
+- **106 zero-panic exports (`89` `@Throws(AudrenFfiException::class)` + `17` infallible)** and **`buildOpenPageIx` fail-closed default** (`maxPayerDeficit = null` -> `0uL`).
