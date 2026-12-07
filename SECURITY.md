@@ -24,7 +24,7 @@ In-scope components:
 - `crates/audren-circuits/` — BN254 Groth16 `JoinSplit4AryCircuit` (`17,861` R1CS) and `audren_circuits.wasm` prover
 - `crates/client/` — Rust SDK (prover, `CompactWalletStore`, RPC scanner, selective disclosure, `ArchiveRoot` / `RootCheckpoint`, `ExecViaEscrow` builder, deterministic `DefiSessionKeypair`)
 - `crates/audren-ffi/` — zero-panic UniFFI native mobile bridge backing Swift & Kotlin (`118` synced zero-panic exports)
-- `packages/sdk/` — `@audren-xyz/sdk`, `@audren-xyz/sdk/prover`, `@audren-xyz/sdk/idl`, `@audren-xyz/sdk/worker` (`1.7.2` live on npm)
+- `packages/sdk/` — `@audren-xyz/sdk`, `@audren-xyz/sdk/prover`, `@audren-xyz/sdk/idl`, `@audren-xyz/sdk/worker` (`1.7.3` live on npm)
 - `packages/swift/` — `AudrenSDK` Swift (iOS 15+ / macOS 13+) SDK
 - `packages/kotlin/` — `xyz.audren.sdk` Kotlin (Android API 24+ / JVM 21+) SDK
 - [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) — standalone open-source Audren Gateway v1 (`audren-gateway/v1`, Cloudflare Workers + published `@audren-xyz/gateway-core@1.1.1` on npm) running live production gateways (`gateway.audren.xyz` & `devnet-gateway.audren.xyz`): pre-broadcast durable WAL with zero IP/reservation disk persistence, deterministic payload-matched idempotent retries, `maxValidBlockHeight` deadlines, `SEND_RPC_HEADERS_JSON`, `STATS_TOKEN` isolation, opt-in GeoIP/JWT/API-key/OFAC screening hooks, and 24-check conformance CLI

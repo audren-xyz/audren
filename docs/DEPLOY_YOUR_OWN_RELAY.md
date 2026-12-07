@@ -209,10 +209,10 @@ All **15 Core Firewall invariants** (strict `Tag 5`/`Tag 6` allowlist, single fe
 
 ---
 
-## Connect Wallets & `@audren-xyz/sdk@1.7.2`
+## Connect Wallets & `@audren-xyz/sdk@1.7.3`
 
 - **Audren Web Vault (`/demo/`):** Click **Use your own gateway** (or open `https://audren.xyz/demo/?gateway=https://your-gateway.workers.dev&cluster=mainnet`), optionally attach a session `x-api-key`, `Bearer` JWT, or Mode 3 `X-Audren-Holdings-Proof` header, and save.
-- **TypeScript SDK (`npm install --save-exact @audren-xyz/sdk@1.7.2`):**
+- **TypeScript SDK (`npm install --save-exact @audren-xyz/sdk@1.7.3`):**
 
 ```ts
 import {
