@@ -745,7 +745,7 @@ export function ArchitectureExperience() {
               <p>
                 Last reviewed: 2026-12-07. Audren is not fully post-quantum yet, and we draw an
                 exact line between what is already protected today (hash-based note ownership,
-                v1.6.0+ symmetric self-memos and v1.7.2 audren-bearer/v1 portable bearer notes,
+                v1.6.0+ symmetric self-memos and v1.7.2+ audren-bearer/v1 portable bearer notes,
                 hybrid PQ edge TLS on a P-384 CA chain, formal-ZK proof privacy with fresh CSPRNG
                 randomness, and SHA-256 Gateway API-key auth) and what remains classical (BN254
                 proof soundness, third-party X25519 memos, classical edge leaf certs, and Solana L1

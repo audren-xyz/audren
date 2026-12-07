@@ -70,11 +70,9 @@ Because Groth16 Phase-2 (BGM17) is sequential and additive (only **1 honest cont
 Each external contributor builds the `ceremony` binary directly from source on an air-gapped or freshly booted machine and chains onto the previous verified `.pk`:
 
 ```bash
-# Verify incoming contribution chain before contributing
-cargo run -p audren-circuits --release --bin ceremony -- verify \
-  --transcript ceremony_in_progress/transcript.json \
-  --pk phase2_prev.pk \
-  --vk-rs program/src/vk_generated.rs
+# Verify incoming .pk SHA-256 against the coordinator's published hash and previous contributor's attestation JSON
+shasum -a 256 phase2_prev.pk
+# (Full `ceremony verify --transcript ... --pk ... --vk-rs ... [--ptau ...]` runs after Step 2 finalizes the beacon and exports vk_generated.rs.)
 
 # Layer your independent Phase-2 BGM17 contribution (volatile-zeroized OS CSPRNG + optional entropy)
 cargo run -p audren-circuits --release --bin ceremony -- contribute \
@@ -116,6 +114,6 @@ A new community ceremony takes effect ONLY when adopted atomically across all la
    - Sync the **exact same 576 B verifying key constants** (`vk_alpha_g1`, `vk_beta_g2`, `vk_gamma_g2`, `vk_delta_g2`, `vk_ic[0..=1]` — 1 public input = 2 IC points) into:
      - `crates/client/src/balance_proof.rs` (Rust native Mode 3 verifier), AND
      - `packages/sdk/src/balance-proof.ts` (TypeScript pure-JS `@noble/curves/bn254` Mode 3 verifier).
-   - Advance `VK_ID_DEFAULT = 1` across `crates/audren-core/src/instruction.rs` (re-exported automatically by `crates/audren-cpi`), `program/src/lib.rs` (retiring `vk_id = 0`), `packages/sdk/src/constants.ts`, `apps/relay/src/policy/firewall.ts`, and `audren-xyz/gateway/cloudflare/src/solana/audren.ts`.
+   - Advance `VK_ID_DEFAULT = 1` in `crates/audren-core/src/instruction.rs` (automatically imported by `crates/audren-cpi`, `crates/client`, `program/src/state.rs`, and `program/src/verifier.rs`, retiring `vk_id = 0`) and `packages/sdk/src/constants.ts` (automatically consumed by `apps/web`, `apps/relay/src/policy/firewall.ts`, and `audren-xyz/gateway/cloudflare/src/firewall.ts` once upgraded to the new `@audren-xyz/sdk`).
 3. **Artifact Pins & Cache-Busters:** Update `CANONICAL_PK_BYTES` / `CANONICAL_PK_SHA256` and `?v=<8-hex>` cache-busters in `crates/audren-circuits/src/lib.rs`, `packages/sdk/src/constants.ts`, `apps/web/public/wasm/prover-worker.js`, `apps/web/lib/audren-prover.ts`, `apps/web/lib/prover-worker-client.ts` (recomputed `prover-worker.js` hash), `apps/web/lib/protocol.ts`, `apps/web/public/llms-full.txt`, `docs/DEPLOYMENTS.md`, and `AGENTS.md`.
 4. **Verification & 2-Commit Verifiable Release:** Regenerate `spec/test-vectors.json` (`AUDREN_REGEN_VECTORS=1 cargo test -p audren-client --release --test conformance_vectors`), rebuild `packages/sdk`, run `python3 idl/verify-idl.py` (which verifies the 576 B VK parity across all 3 verifiers + `ceremony verify`), run all 4-language test suites + 25-suite `litesvm_e2e`, and execute the 2-commit verifiable program upgrade via [`scripts/upgrade-program.sh`](../scripts/README.md).

@@ -865,14 +865,16 @@ export function GatewaysExperience() {
     }
     if (enableAdminToken) {
       lines.push('# Enables GET /v1/stats and POST /v1/admin/refill (Bearer token)')
-      lines.push(`printf '%s' "$(openssl rand -hex 32)" | ${pn} exec wrangler secret put ADMIN_TOKEN ${cfgFlag}`)
+      lines.push('ADMIN_TOKEN="$(openssl rand -hex 32)" && echo "SAVE ADMIN TOKEN: $ADMIN_TOKEN"')
+      lines.push(`printf '%s' "$ADMIN_TOKEN" | ${pn} exec wrangler secret put ADMIN_TOKEN ${cfgFlag}`)
       lines.push('# Optional isolated read-only /v1/stats token (grants GET /v1/stats without authorizing POST /v1/admin/refill):')
-      lines.push(`# printf '%s' "$(openssl rand -hex 32)" | ${pn} exec wrangler secret put STATS_TOKEN ${cfgFlag}`)
+      lines.push('# STATS_TOKEN="$(openssl rand -hex 32)" && echo "SAVE STATS TOKEN: $STATS_TOKEN"')
+      lines.push(`# printf '%s' "$STATS_TOKEN" | ${pn} exec wrangler secret put STATS_TOKEN ${cfgFlag}`)
     }
     lines.push('')
     lines.push(`# ${deployStepNum + 2}. Verify against the 24-check Gateway v1 conformance suite`)
     const conformanceArgs: string[] = []
-    if (effectiveAuthRequired || requireAuthOnInfo) {
+    if ((effectiveAuthRequired || requireAuthOnInfo) && effectiveAuthMode !== 'none') {
       conformanceArgs.push(effectiveAuthMode === 'jwt' ? '--bearer "<YOUR_JWT>"' : '--api-key "$RAW_KEY"')
     }
     if (enableHoldingsGate && holdingsGateMode === 'require_proof') {
@@ -1357,7 +1359,7 @@ ${optionLines.join('\n')}
               </p>
               <ul className={shell.dashList}>
                 <li>Once funded, subsequent spends keep your main public wallet off-chain with zero gateway</li>
-                <li>Zero third-party IP or timing exposure outside your own RPC provider</li>
+                <li>When pointed at your own RPC endpoint, avoids third-party relayer IP or timing exposure (the hosted web demo routes browser RPC calls through its own proxy unless you self-host or use an SDK directly)</li>
                 <li>Trade-off: you manage initial funding and a small local SOL float for fees and rent</li>
               </ul>
             </article>

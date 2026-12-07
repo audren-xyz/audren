@@ -23,10 +23,10 @@ Solana permits a maximum CPI call stack height of **5** (top-level instruction =
 
 | Audren Instruction | Internal CPI Depth | Max Caller Depth (Classic SPL / SOL) | Max Caller Depth (Token-2022 + TransferHook) | Safe for External Program CPI? |
 | :--- | :--- | :--- | :--- | :--- |
-| `OpenPage` (`Tag 2`) | `+1` (`System`) | Height `4` | N/A | Yes |
-| `ArchiveRoot` (`Tag 10`) | `+1` (`System`) | Height `4` | N/A | Yes |
-| `Deposit` (`Tag 3`) | `+1` (`SPL`/`System`) or `+2..3` (`T22` + `TransferHook`) | Height `3` | Height `2` (caller at `1` -> Audren `2` -> T22 `3` -> Hook `4`, leaving 1 level for hook) | **Yes (Tier-1 frozen)** |
-| `Transact` (`Tag 5`) | `+1` (`System`/`SPL`) or `+2..3` (`T22` + `TransferHook`) | Height `3` | Height `2` | **Yes (Tier-1 frozen)** |
+| `OpenPage` (`Tag 2`) | `+1` (`System`) | Height `3` (caller at `3` -> Audren `4` -> System `5`) | N/A | Yes |
+| `ArchiveRoot` (`Tag 10`) | `+1` (`System`) | Height `3` (caller at `3` -> Audren `4` -> System `5`) | N/A | Yes |
+| `Deposit` (`Tag 3`) | `+1` (`SPL`/`System`) or `+2..3` (`T22` + `TransferHook`) | Height `3` | Height `2` with 0 hook sub-CPIs (or Height `1` -> Audren `2` -> T22 `3` -> Hook `4`, leaving 1 level for a hook CPI) | **Yes (Tier-1 frozen)** |
+| `Transact` (`Tag 5`) | `+1` (`System`/`SPL`) or `+2..3` (`T22` + `TransferHook`) | Height `3` | Height `2` with 0 hook sub-CPIs (Height `1` if hook CPIs) | **Yes (Tier-1 frozen)** |
 | `ExecViaEscrow` (`Tag 6`) | `+3..4` (`Router -> AMM -> Token -> Hook`) | Height `1` only | Height `1` only | **Do not nest behind another CPI** |
 
 See [`docs/WIRE_STABILITY.md`](../../docs/WIRE_STABILITY.md) for Audren's append-only `PROTOCOL_VERSION = 1` wire stability guarantee.

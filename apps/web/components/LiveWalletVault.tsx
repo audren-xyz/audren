@@ -114,6 +114,7 @@ import {
   pickRandomEscrowShard,
   pickRandomLaneId,
   planAutoOpenPages,
+  prepareDynamicNoteMemo,
   prepareDynamicSelfNoteMemo,
   prepareEscrowAccountsForAudren,
   recommendedDepositCuLimit,
@@ -818,6 +819,8 @@ async function resolveMintOnChain(
   isToken2022: boolean
   decimals: number | null
   transferFee: Token2022TransferFee | null
+  hasTransferFeeConfig: boolean
+  transferFeeChangesNextEpoch: boolean
   transferHookProgram: string | null
   hasTransferHook: boolean
 }> {
@@ -828,6 +831,8 @@ async function resolveMintOnChain(
       isToken2022: false,
       decimals: wellKnown.decimals,
       transferFee: null,
+      hasTransferFeeConfig: false,
+      transferFeeChangesNextEpoch: false,
       transferHookProgram: null,
       hasTransferHook: false,
     }
@@ -851,12 +856,22 @@ async function resolveMintOnChain(
   const data = isValidMintOwner && json.accounts[0] ? fromBase64(json.accounts[0]) : null
   const decimals = data && data.byteLength >= 45 ? (parseValidDecimals(data[44]) ?? null) : null
   const transferFee = isToken2022 ? parseToken2022TransferFeeConfig(data, currentEpoch) : null
+  const nextEpochTransferFee = isToken2022
+    ? parseToken2022TransferFeeConfig(data, currentEpoch + 1n)
+    : null
+  const hasTransferFeeConfig = Boolean(transferFee || nextEpochTransferFee)
+  const transferFeeChangesNextEpoch = Boolean(
+    (transferFee?.bps ?? 0n) !== (nextEpochTransferFee?.bps ?? 0n) ||
+      (transferFee?.maxFee ?? 0n) !== (nextEpochTransferFee?.maxFee ?? 0n),
+  )
   const transferHookProgram = isToken2022 ? parseToken2022TransferHook(data) : null
   return {
     tokenProgram: isToken2022 ? TOKEN_2022_PROGRAM_ID : CLASSIC_TOKEN_PROGRAM_ID,
     isToken2022,
     decimals,
     transferFee,
+    hasTransferFeeConfig,
+    transferFeeChangesNextEpoch,
     transferHookProgram,
     hasTransferHook: Boolean(transferHookProgram),
   }
@@ -1277,6 +1292,7 @@ export function LiveWalletVault({
     mint?: string
     amountBase?: bigint
     memo?: string
+    paymentIdBytes?: Uint8Array
   } | null>(null)
   const [gatewayHoldingsPolicy, setGatewayHoldingsPolicy] = useState<HoldingsGatePolicyInfo | null>(null)
   const [sessionBalance, setSessionBalance] = useState<{ scope: string; lamports: bigint } | null>(null)
@@ -1903,9 +1919,9 @@ export function LiveWalletVault({
       const wellKnown = WELL_KNOWN_TOKENS[mintStr]
       setTokenMeta((prev) => {
         const cur = prev[mintStr]
-        // Untrusted relayer/aggregator quotes may only fill unknown decimals/tokenProgram; they
-        // must never spoof or overwrite canonical WELL_KNOWN_TOKENS or already-verified metadata.
-        const allowDec = Boolean(opts?.trusted) || (!wellKnown && !cur?.decimalsKnown)
+        // Only trusted on-chain mint reads may populate or overwrite decimals (`decimalsKnown`).
+        // Untrusted third-party Gateway responses must never scale human-entered amounts for unknown mints.
+        const allowDec = Boolean(opts?.trusted)
         const allowTp = Boolean(opts?.trusted) || (!wellKnown && !cur?.tokenProgram)
         const nextKnown =
           validDec !== undefined && allowDec ? true : Boolean(cur?.decimalsKnown || wellKnown)
@@ -2007,10 +2023,12 @@ export function LiveWalletVault({
     maxSendSeqRef.current += 1
     maxWithdrawSeqRef.current += 1
     maxSwapSeqRef.current += 1
+    maxKaminoSeqRef.current += 1
     verifyReceiptSeqRef.current += 1
     setQuotingMaxSend(false)
     setQuotingMaxWithdraw(false)
     setQuotingMaxSwap(false)
+    setQuotingMaxKamino(false)
     setVerifyingReceipt(false)
     setSendFeePreview(null)
     setWithdrawFeePreview(null)
@@ -2243,6 +2261,7 @@ export function LiveWalletVault({
             mint: effectiveReqMint,
             amountBase: parsedLink.amount,
             memo: parsedLink.paymentIdDisplay,
+            paymentIdBytes: parsedLink.paymentIdBytes,
           }
           setPaymentRequestBanner({
             address: parsedLink.address,
@@ -2970,10 +2989,12 @@ export function LiveWalletVault({
       maxSendSeqRef.current += 1
       maxWithdrawSeqRef.current += 1
       maxSwapSeqRef.current += 1
+      maxKaminoSeqRef.current += 1
       verifyReceiptSeqRef.current += 1
       setQuotingMaxSend(false)
       setQuotingMaxWithdraw(false)
       setQuotingMaxSwap(false)
+      setQuotingMaxKamino(false)
       setVerifyingReceipt(false)
       setBackupStatus(null)
       setMintMetaHydratedScope(null)
@@ -3726,8 +3747,9 @@ export function LiveWalletVault({
                 epoch: 0n,
               }
             : null
-        hydrateMintMeta(inMint, hydratedInDec, hydratedInTp)
-        hydrateMintMeta(outMint, hydratedOutDec, hydratedOutTp)
+        // `/api/swap/quote` reads input/output mint accounts directly from Solana RPC on our Worker.
+        hydrateMintMeta(inMint, hydratedInDec, hydratedInTp, { trusted: true })
+        hydrateMintMeta(outMint, hydratedOutDec, hydratedOutTp, { trusted: true })
         if (
           !WELL_KNOWN_TOKENS[inMint] &&
           !tokenMetaRef.current[inMint]?.decimalsKnown &&
@@ -4014,23 +4036,8 @@ export function LiveWalletVault({
             setSendFeePreview(null)
             return
           }
-          const validDec = parseValidDecimals(fq.feeDecimals)
           if (fq.feeMint) {
-            hydrateMintMeta(fq.feeMint, fq.feeDecimals, fq.feeTokenProgram)
-          }
-          if (
-            !WELL_KNOWN_TOKENS[activeMintStr] &&
-            !tokenMetaRef.current[activeMintStr]?.decimalsKnown &&
-            fq.feeMint === activeMintStr &&
-            validDec !== undefined &&
-            validDec !== activeMintDecimals
-          ) {
-            setSendAmount('')
-            setSendFeePreview(null)
-            setStatusMsg(
-              `Synced on-chain decimals (${validDec}) for ${shortHash(activeMintStr, 4, 4)} (previously ${activeMintDecimals}). Re-enter the amount or click Max.`,
-            )
-            return
+            hydrateMintMeta(fq.feeMint, undefined, fq.feeTokenProgram)
           }
           setSendFeePreview({
             scope: targetSendScope,
@@ -4162,23 +4169,7 @@ export function LiveWalletVault({
             setWithdrawFeePreview(null)
             return
           }
-          const validDec = parseValidDecimals(fq.feeDecimals)
-          hydrateMintMeta(fq.feeMint || activeMintStr, fq.feeDecimals, fq.feeTokenProgram)
-          if (
-            !WELL_KNOWN_TOKENS[activeMintStr] &&
-            !tokenMetaRef.current[activeMintStr]?.decimalsKnown &&
-            (!fq.feeMint || fq.feeMint === activeMintStr) &&
-            validDec !== undefined &&
-            validDec !== activeMintDecimals
-          ) {
-            setWithdrawAmount('')
-            setWithdrawFeePreview(null)
-            lastQuotedMaxWithdrawRef.current = null
-            setStatusMsg(
-              `Synced on-chain decimals (${validDec}) for ${shortHash(activeMintStr, 4, 4)} (previously ${activeMintDecimals}). Re-enter the amount or click Max.`,
-            )
-            return
-          }
+          hydrateMintMeta(fq.feeMint || activeMintStr, undefined, fq.feeTokenProgram)
           const fee = BigInt(fq.relayerFee || '0')
           setWithdrawFeePreview({
             scope: targetWithdrawScope,
@@ -4296,12 +4287,8 @@ export function LiveWalletVault({
         setSendAmount(formatUnitsExact(maxSpendableNotePair, activeMintDecimals))
         return
       }
-      const resolvedDecimals =
-        WELL_KNOWN_TOKENS[targetMint]?.decimals ??
-        (activeMintMeta.decimalsKnown
-          ? activeMintMeta.decimals
-          : (parseValidDecimals(fq.feeDecimals) ?? activeMintDecimals))
-      hydrateMintMeta(fq.feeMint, fq.feeDecimals, fq.feeTokenProgram)
+      const resolvedDecimals = WELL_KNOWN_TOKENS[targetMint]?.decimals ?? activeMintDecimals
+      hydrateMintMeta(fq.feeMint, undefined, fq.feeTokenProgram)
       const fee = BigInt(fq.relayerFee || '0')
       setSendFeePreview({
         scope: `${targetCluster}|${relayUrl}|${gatewayAuthEpoch}|${targetMint}`,
@@ -4364,12 +4351,8 @@ export function LiveWalletVault({
         setSwapAmount(formatUnitsExact(maxSpendableNotePair, activeMintDecimals))
         return
       }
-      const resolvedDecimals =
-        WELL_KNOWN_TOKENS[targetMint]?.decimals ??
-        (activeMintMeta.decimalsKnown
-          ? activeMintMeta.decimals
-          : (parseValidDecimals(fq.feeDecimals) ?? activeMintDecimals))
-      hydrateMintMeta(fq.feeMint || targetMint, fq.feeDecimals, fq.feeTokenProgram)
+      const resolvedDecimals = WELL_KNOWN_TOKENS[targetMint]?.decimals ?? activeMintDecimals
+      hydrateMintMeta(fq.feeMint || targetMint, undefined, fq.feeTokenProgram)
       const fee = BigInt(fq.relayerFee || '0')
       const netMax = maxSpendableNotePair > fee ? maxSpendableNotePair - fee : 0n
       setSwapAmount(formatUnitsExact(netMax, resolvedDecimals))
@@ -4568,12 +4551,8 @@ export function LiveWalletVault({
           setWithdrawAmount(formatUnitsExact(maxSpendableNotePair, activeMintDecimals))
           return
         }
-        resolvedDecimals =
-          WELL_KNOWN_TOKENS[targetMint]?.decimals ??
-          (activeMintMeta.decimalsKnown
-            ? activeMintMeta.decimals
-            : (parseValidDecimals(fq.feeDecimals) ?? activeMintDecimals))
-        hydrateMintMeta(fq.feeMint || targetMint, fq.feeDecimals, fq.feeTokenProgram)
+        resolvedDecimals = WELL_KNOWN_TOKENS[targetMint]?.decimals ?? activeMintDecimals
+        hydrateMintMeta(fq.feeMint || targetMint, undefined, fq.feeTokenProgram)
         finalFeeRecipient = fq.feeRecipient ?? null
 
         let flatFloorUnits = 0n
@@ -5196,6 +5175,11 @@ export function LiveWalletVault({
       if (depositMemoText.trim()) {
         depositPid = encodePaymentId(depositMemoText.trim())
       }
+      if (!isNativeSol && mintInfo.hasTransferFeeConfig && depositPid && mintInfo.transferFeeChangesNextEpoch) {
+        throw new Error(
+          'This Token-2022 mint has a scheduled transfer fee change at the next epoch boundary, so static invoice memos could become unrecoverable if confirmation crosses the epoch. Clear the private memo to use an on-chain dynamic memo (DEPOSIT_FLAG_DYNAMIC_MEMO) or wait for the next epoch.',
+        )
+      }
       const isCustomRecipient = Boolean(showDepositCustomRecipient && depositCustomRecipient.trim())
       let targetViewPk = keys.viewPk
       let targetSpendPkFr = keys.spendPk
@@ -5210,21 +5194,39 @@ export function LiveWalletVault({
         targetSpendPkFr = frFromBeBytesStrict(parsedRec.spendPk)
       }
 
-      const { tweak, blinding, memo } = isCustomRecipient
-        ? encryptNoteMemo(
-            targetViewPk,
-            crypto.getRandomValues(new Uint8Array(32)),
-            committedAmount,
-            mintBytes,
-            depositPid,
-          )
-        : encryptSelfNoteMemo(
-            keys.nkBytes,
-            crypto.getRandomValues(new Uint8Array(32)),
-            committedAmount,
-            mintBytes,
-            depositPid,
-          )
+      // Token-2022 TransferFeeConfig deposits without a private invoice memo use DEPOSIT_FLAG_DYNAMIC_MEMO
+      // so the on-chain program stamps the exact measured post-fee vault delta (immune to epoch fee transitions).
+      const useDynamicMemo = !isNativeSol && mintInfo.hasTransferFeeConfig && !depositPid
+      let tweak: bigint
+      let blinding: bigint
+      let memo: Uint8Array
+      if (useDynamicMemo) {
+        const dyn = isCustomRecipient
+          ? prepareDynamicNoteMemo(targetViewPk, crypto.getRandomValues(new Uint8Array(32)))
+          : prepareDynamicSelfNoteMemo(keys.nkBytes, crypto.getRandomValues(new Uint8Array(32)))
+        tweak = dyn.tweak
+        blinding = dyn.blinding
+        memo = concatBytes(dyn.dynHead34, dyn.dynMask72)
+      } else {
+        const enc = isCustomRecipient
+          ? encryptNoteMemo(
+              targetViewPk,
+              crypto.getRandomValues(new Uint8Array(32)),
+              committedAmount,
+              mintBytes,
+              depositPid,
+            )
+          : encryptSelfNoteMemo(
+              keys.nkBytes,
+              crypto.getRandomValues(new Uint8Array(32)),
+              committedAmount,
+              mintBytes,
+              depositPid,
+            )
+        tweak = enc.tweak
+        blinding = enc.blinding
+        memo = enc.memo
+      }
       const stealthOwner = deriveStealthOwner(targetSpendPkFr, tweak)
 
       const depositIx = isNativeSol
@@ -5262,6 +5264,7 @@ export function LiveWalletVault({
             stealthOwner,
             blinding,
             memo,
+            dynamicMemo: useDynamicMemo,
           })
 
       const depositAtaCu = ataPreIxs.length * (tokenProgram === TOKEN_2022_PROGRAM_ID ? 45_000 : 30_000)
@@ -5350,6 +5353,7 @@ export function LiveWalletVault({
     opts?: { overrideNotes?: readonly OwnedNote[]; allowWhileBusy?: boolean },
   ) => {
     if (isWatchOnly) {
+      setStatusMsg(null)
       setErrorMsg('Watch-only Mode 2 vault has zero spend authority and cannot sign transfers or withdrawals.')
       return
     }
@@ -5661,25 +5665,8 @@ export function LiveWalletVault({
         ) {
           tokenProgram = fq.feeTokenProgram
         }
-        const relayerDecimals = parseValidDecimals(fq.feeDecimals)
         if ((!fq.feeMint || fq.feeMint === mintStr) && isVaultActive()) {
-          hydrateMintMeta(mintStr, relayerDecimals, fq.feeTokenProgram)
-          if (
-            !WELL_KNOWN_TOKENS[mintStr] &&
-            !localMeta.decimalsKnown &&
-            relayerDecimals !== undefined &&
-            relayerDecimals !== decimals
-          ) {
-            if (mode === 'withdraw') {
-              setWithdrawAmount('')
-            } else {
-              setSendAmount('')
-            }
-            lastQuotedMaxWithdrawRef.current = null
-            throw new Error(
-              `Synced on-chain decimals (${relayerDecimals}) for ${symbol} (previously ${decimals}). Re-enter the amount or click Max to continue.`,
-            )
-          }
+          hydrateMintMeta(mintStr, undefined, fq.feeTokenProgram)
         }
         return {
           relayerFee: BigInt(fq.relayerFee || '0'),
@@ -6109,7 +6096,13 @@ export function LiveWalletVault({
         // and CSPRNG-shuffle output positions so recipient/change/pad slots are not fixed.
         // Shielded cm2 relayer fee notes remain in slot 2 (`cm2`) for FVK verification.
         let sendPid: Uint8Array | undefined
-        if (sendMemoText.trim()) {
+        if (
+          paymentRequestRef.current?.paymentIdBytes &&
+          paymentRequestRef.current.memo === sendMemoText &&
+          paymentRequestRef.current.address === sendRecipient.trim()
+        ) {
+          sendPid = paymentRequestRef.current.paymentIdBytes
+        } else if (sendMemoText.trim()) {
           sendPid = encodePaymentId(sendMemoText.trim())
         }
         const mRec = encryptNoteMemo(
@@ -6625,10 +6618,8 @@ export function LiveWalletVault({
           if (fq.feeMint && fq.feeMint !== mintStr) {
             throw new Error('Gateway returned a consolidation fee quote for an unexpected mint.')
           }
-          hydrateMintMeta(fq.feeMint || mintStr, fq.feeDecimals, fq.feeTokenProgram)
-          decimals =
-            WELL_KNOWN_TOKENS[mintStr]?.decimals ??
-            (info.decimalsKnown ? info.decimals : (parseValidDecimals(fq.feeDecimals) ?? decimals))
+          hydrateMintMeta(fq.feeMint || mintStr, undefined, fq.feeTokenProgram)
+          decimals = WELL_KNOWN_TOKENS[mintStr]?.decimals ?? decimals
           relayerFeePerIx = BigInt(fq.relayerFee || '0')
           feeShieldedAddr = fq.feeShieldedAddress
         } else {
@@ -7273,6 +7264,7 @@ export function LiveWalletVault({
     allowWhileBusy?: boolean
   }) => {
     if (isWatchOnly) {
+      setStatusMsg(null)
       setErrorMsg('Watch-only Mode 2 vault has zero spend authority and cannot execute swaps.')
       return
     }
@@ -7604,11 +7596,21 @@ export function LiveWalletVault({
         lookupTables?: Record<string, string[]>
         computeUnitLimit?: number
         heapSize?: number
+        updatedQuote?: { outAmount?: string; otherAmountThreshold?: string; [k: string]: unknown }
         error?: string
       }
       if (!isPreSubmitActive()) return
       if (!routeRes.ok || !builtRoute.swapInstruction) {
         throw new Error(builtRoute.error ?? 'Failed to build swap route')
+      }
+      if (
+        builtRoute.updatedQuote &&
+        typeof builtRoute.updatedQuote.outAmount === 'string' &&
+        /^\d+$/.test(builtRoute.updatedQuote.outAmount) &&
+        BigInt(builtRoute.updatedQuote.outAmount) > 0n
+      ) {
+        activeQuoteOut = builtRoute.updatedQuote.outAmount
+        activeQuoteRaw = builtRoute.updatedQuote
       }
       let routerProg = builtRoute.swapInstruction.programId
       if (!AUDREN_AUDITED_SWAP_ROUTERS.includes(routerProg)) {
@@ -7716,23 +7718,8 @@ export function LiveWalletVault({
           if (fq.feeMint && fq.feeMint !== feeMint) {
             throw new Error('Gateway returned a swap fee quote for an unexpected mint.')
           }
-          const validFeeDec = parseValidDecimals(fq.feeDecimals)
           if (isVaultActive()) {
-            hydrateMintMeta(fq.feeMint || feeMint, fq.feeDecimals, fq.feeTokenProgram)
-            if (
-              !swapFeeOnOutput &&
-              !wellKnownIn &&
-              !localInMeta.decimalsKnown &&
-              (!fq.feeMint || fq.feeMint === inMintStr) &&
-              validFeeDec !== undefined &&
-              validFeeDec !== inDec
-            ) {
-              setSwapAmount('')
-              clearSwapQuoteState()
-              throw new Error(
-                `Synced on-chain decimals (${validFeeDec}) for ${inSym} (previously ${inDec}). Re-enter the swap amount or click Max to continue.`,
-              )
-            }
+            hydrateMintMeta(fq.feeMint || feeMint, undefined, fq.feeTokenProgram)
           }
           const fee = BigInt(fq.relayerFee || '0')
           return {
@@ -7827,8 +7814,15 @@ export function LiveWalletVault({
                   tokenProgram: m.tokenProgram,
                 }))
                 if (!hasIntermediateSetupAta(directSetupAtas)) {
-                  activeQuoteRaw = directRaw
-                  activeQuoteOut = directQuote.outAmount
+                  const directUpdatedOut =
+                    directBuilt.updatedQuote &&
+                    typeof directBuilt.updatedQuote.outAmount === 'string' &&
+                    /^\d+$/.test(directBuilt.updatedQuote.outAmount) &&
+                    BigInt(directBuilt.updatedQuote.outAmount) > 0n
+                      ? directBuilt.updatedQuote.outAmount
+                      : null
+                  activeQuoteRaw = directUpdatedOut ? directBuilt.updatedQuote! : directRaw
+                  activeQuoteOut = directUpdatedOut ?? directQuote.outAmount
                   winningProvider = directBuilt.provider ?? directProvider
                   builtRoute = directBuilt
                   routerProg = directBuilt.swapInstruction.programId
@@ -8570,9 +8564,7 @@ export function LiveWalletVault({
         setErrorMsg(formatUserActionError(err))
       }
     } finally {
-      if (!handedOff) {
-        setBusy(false)
-      }
+      setBusy(false)
     }
   }
 
@@ -8761,6 +8753,13 @@ export function LiveWalletVault({
     gatewayAuthEpoch,
   ])
 
+  useEffect(() => {
+    return () => {
+      maxKaminoSeqRef.current += 1
+      setQuotingMaxKamino(false)
+    }
+  }, [kaminoAction, useRelayer, relayUrl, cluster, economyMode])
+
   const handleClickMaxKamino = async () => {
     const grossMax = kaminoNotes.length > 2 ? kaminoTotal : kaminoMaxPair
     if (kaminoNotes.length === 0 || grossMax <= 0n) return
@@ -8878,16 +8877,19 @@ export function LiveWalletVault({
     allowWhileBusy?: boolean
   }) => {
     if (isWatchOnly) {
+      setStatusMsg(null)
       setErrorMsg('Watch-only Mode 2 vault has zero spend authority and cannot execute DeFi actions.')
       return
     }
     const workingKaminoNotes = opts?.overrideNotes ?? kaminoNotes
     if ((!opts?.allowWhileBusy && busy) || !keys || !store) return
     if (cluster !== 'mainnet') {
+      setStatusMsg(null)
       setErrorMsg('Live Kamino Lending and Yield Vault execution is available on Mainnet only.')
       return
     }
     if (!useRelayer && !connected) {
+      setStatusMsg(null)
       setErrorMsg('Connect a wallet or enable Audren Gateway')
       return
     }
@@ -8900,6 +8902,7 @@ export function LiveWalletVault({
 
     const amountIn = parseUnits(kaminoAmount, 6)
     if (!amountIn || amountIn <= 0n) {
+      setStatusMsg(null)
       setErrorMsg('Enter a valid positive amount (6 decimals)')
       return
     }
@@ -8913,6 +8916,7 @@ export function LiveWalletVault({
     })
     if (!inputNotes) {
       const sym = getTokenMeta(kaminoInMint).symbol
+      setStatusMsg(null)
       setErrorMsg(
         workingKaminoNotes.length === 0
           ? `No shielded ${sym} balance yet. Shield ${sym} (or swap into ${sym}) first.`
@@ -9842,10 +9846,16 @@ export function LiveWalletVault({
       if (!isStillActive()) return
       const last = sent[sent.length - 1]
       if (!last) throw new Error('Sweep broadcast returned no signature')
-      setSessionBalance({ scope: targetScope, lamports: 0n })
-      setStatusMsg(
-        `Swept Session B_${targetIdx} to 0 lamports (${formatUnits(committedAmount, 9)} SOL reshielded with memo SESS-B${targetIdx}).`,
-      )
+      if (last.pending) {
+        setStatusMsg(
+          `Session B_${targetIdx} sweep broadcast (${shortHash(last.signature, 8, 6)}) is still pending confirmation. Check Solscan and click Refresh or Sync RPC before assuming balance is 0.`,
+        )
+      } else {
+        setSessionBalance({ scope: targetScope, lamports: 0n })
+        setStatusMsg(
+          `Swept Session B_${targetIdx} to 0 lamports (${formatUnits(committedAmount, 9)} SOL reshielded with memo SESS-B${targetIdx}).`,
+        )
+      }
       setLastReceipt({
         kind: 'Deposit · Zero-Dust Session Sweep (Tag 3)',
         category: 'deposit',
@@ -9856,7 +9866,9 @@ export function LiveWalletVault({
         walletAddress: targetSessionPubkey,
         walletLabel: `Session B_${targetIdx}`,
         isSelfDeposit: true,
-        summary: `Zero-dust sweep from Session B_${targetIdx}: +${formatUnits(committedAmount, 9)} SOL reshielded`,
+        summary: last.pending
+          ? `Zero-dust sweep broadcast (pending confirmation) from Session B_${targetIdx}: +${formatUnits(committedAmount, 9)} SOL`
+          : `Zero-dust sweep from Session B_${targetIdx}: +${formatUnits(committedAmount, 9)} SOL reshielded`,
       })
       void syncVault(keys, targetCluster, store, walletScope)
     } catch (err) {
@@ -12517,7 +12529,17 @@ export function LiveWalletVault({
                             const val = e.target.value
                             if (/^(?:audren:|https?:\/\/)/i.test(val.trim())) {
                               try {
-                                const parsed = parseAudrenPaymentUri(val.trim())
+                                const trimmedVal = val.trim()
+                                const parsed = parseAudrenPaymentUri(trimmedVal)
+                                let pastedCluster: SolanaCluster | null = null
+                                if (/^https?:\/\//i.test(trimmedVal)) {
+                                  try {
+                                    const cp = new URL(trimmedVal).searchParams.get('cluster')?.trim().toLowerCase()
+                                    if (cp === 'devnet' || cp === 'mainnet') pastedCluster = cp
+                                  } catch {
+                                    // URL already validated by parseAudrenPaymentUri
+                                  }
+                                }
                                 setSendRecipient(parsed.address)
                                 // Always overwrite previous memo/amount so stale recipient fields never leak
                                 setSendMemoText(parsed.paymentIdDisplay ?? '')
@@ -12526,7 +12548,11 @@ export function LiveWalletVault({
                                 const reqMint = parsed.mint ?? activeMintStr
                                 const hasMint = totalShieldedByMint.some(([m]) => m === reqMint)
                                 const meta = getTokenMeta(reqMint)
-                                if (parsed.mint && !hasMint && totalShieldedByMint.length > 0) {
+                                if (pastedCluster && pastedCluster !== cluster) {
+                                  const reqLabel = pastedCluster === 'devnet' ? 'Devnet' : 'Mainnet'
+                                  const activeLabel = cluster === 'devnet' ? 'Devnet' : 'Mainnet'
+                                  warning = `This payment link targets ${reqLabel}, while your vault is on ${activeLabel}. Amount was cleared so you do not send funds on the wrong network. Switch cluster first or verify before entering an amount.`
+                                } else if (parsed.mint && !hasMint && totalShieldedByMint.length > 0) {
                                   const amtDesc =
                                     parsed.amount !== undefined
                                       ? meta.decimalsKnown
@@ -12549,6 +12575,7 @@ export function LiveWalletVault({
                                   mint: parsed.mint,
                                   amountBase: parsed.amount,
                                   memo: parsed.paymentIdDisplay,
+                                  paymentIdBytes: parsed.paymentIdBytes,
                                 }
                                 setPaymentRequestBanner({
                                   address: parsed.address,
@@ -13231,6 +13258,8 @@ export function LiveWalletVault({
                           aria-pressed={kaminoAction === actId}
                           className={lensStyles.defiActionBtn}
                           onClick={() => {
+                            maxKaminoSeqRef.current += 1
+                            setQuotingMaxKamino(false)
                             setKaminoAction(actId)
                             setKaminoAmount('')
                             setKaminoQuote(null)
@@ -13270,7 +13299,11 @@ export function LiveWalletVault({
                         inputMode="decimal"
                         className="lv-input lv-amount-big mono"
                         value={kaminoAmount}
-                        onChange={(e) => setKaminoAmount(e.target.value)}
+                        onChange={(e) => {
+                          maxKaminoSeqRef.current += 1
+                          setQuotingMaxKamino(false)
+                          setKaminoAmount(e.target.value)
+                        }}
                         placeholder={kaminoAction.endsWith('supply') || kaminoAction.endsWith('deposit') ? 'e.g. 1.00' : 'e.g. 0.80'}
                       />
                     </div>
@@ -13349,6 +13382,8 @@ export function LiveWalletVault({
                             if (kaminoInMint === USDC_MAINNET_MINT) {
                               setTab('deposit')
                             } else {
+                              maxKaminoSeqRef.current += 1
+                              setQuotingMaxKamino(false)
                               setKaminoAction(kaminoAction === 'klend_redeem' ? 'klend_supply' : 'kvault_deposit')
                               setKaminoAmount('')
                               setKaminoQuote(null)

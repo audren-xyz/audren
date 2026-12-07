@@ -3464,12 +3464,15 @@ async function handleDevnetRelaySubmit(request: Request, env: Env): Promise<Resp
       addPage(target.pageKind, target.pageSeq, target.pda, target.mandatory)
     }
     const laneRentVaultPda = deriveLaneRentVaultPdaSync(0, outLaneId, AUDREN_PROGRAM_ID).address
-    const pageCheck = await solanaRpc<{ value: Array<{ lamports?: number } | null> }>(
+    const pageCheck = await solanaRpc<{ value?: Array<{ lamports?: number } | null> }>(
       env,
       'devnet',
       'getMultipleAccounts',
       [[...neededPages.map((p) => p.pda), laneRentVaultPda], { encoding: 'base64', commitment: 'confirmed' }],
     )
+    if (!Array.isArray(pageCheck?.value) || pageCheck.value.length !== neededPages.length + 1) {
+      return jsonResponse({ error: 'Upstream RPC returned an unexpected page check response.' }, 502)
+    }
     const rawVaultLamports = BigInt(pageCheck.value[neededPages.length]?.lamports ?? 0)
     let vaultAvail =
       rawVaultLamports > LANE_RENT_VAULT_RESERVE_FLOOR

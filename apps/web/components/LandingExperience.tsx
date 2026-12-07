@@ -74,7 +74,7 @@ const HOLDINGS_SCENARIOS: readonly HoldingsScenario[] = [
     provenHeadline: 'Verified live: holds at least 20 SOL',
     provenSub:
       'The app confirms you currently control ≥ 20 SOL on Solana, never whether you hold 20.1 SOL or 5,000 SOL.',
-    provenClaim: 'Live unspent ≥ 20 SOL · Expires in 15 min',
+    provenClaim: 'Live unspent ≥ 20 SOL · Configurable expiry (offline sample has no expiry)',
     hiddenItems: 'Exact balance, wallet address, other holdings & spending rights',
     demoHref: '/demo/?mode=verify&sample=vip-sol',
     demoCta: 'Try verifying a real ≥ 20 SOL sample proof',
@@ -114,14 +114,14 @@ const HOLDINGS_SCENARIOS: readonly HoldingsScenario[] = [
   {
     id: 'portfolio',
     chip: 'Portfolio · SOL + USDC',
-    useCase: 'Prove multi-asset net worth or collateral tiers in one bundle',
+    useCase: 'Prove multi-asset thresholds in one bundle (per-mint proofs sharing one challenge)',
     vaultTitle: 'Private inside your vault',
     vaultSummary: 'You hold 42.8 SOL, 18,400 USDC, and 120 JLP privately across multiple assets.',
     vaultBalance: '42.8 SOL + 18,400 USDC (exact balances stay private)',
     vaultExtra: 'Total net worth, main wallet & rest of your portfolio',
     provenHeadline: 'Verified live: holds ≥ 20 SOL AND ≥ 10,000 USDC',
     provenSub:
-      'Combine per-asset proofs into one portfolio package for accredited tiers, prime brokers, or multi-token DAO gates without revealing exact balances or your wallet.',
+      'Combine per-mint proofs under one shared challenge into one portfolio package for accredited tiers, prime brokers, or multi-token DAO gates without revealing exact balances or your wallet (each mint is proven separately and does not cryptographically link cross-mint ownership).',
     provenClaim: 'Bundled live proofs (≥ 20 SOL + ≥ 10,000 USDC)',
     hiddenItems: 'Exact SOL/USDC amounts, other tokens, wallet address & spending rights',
     demoHref: '/demo/?mode=verify&sample=portfolio-sol-usdc',
@@ -152,7 +152,7 @@ const POOL_CASES: readonly PoolCase[] = [
     stageMeta: 'Private transfer & encrypted memos',
     title: 'Send SOL, USDC, or supported tokens with private notes & invoice IDs.',
     detail:
-      'Share one reusable private aud1… address or payment link with an attached private note or invoice number (like "Split dinner" or "INV-1042") that only you and the receiver can read. Sender (when relayed), recipient, token, amount, and note stay invisible on Solscan, and funds are spendable immediately on confirmation.',
+      'Share one reusable private aud1… address or payment link with an attached private note or invoice number (like "Split dinner" or "INV-1042") encrypted on-chain so only you and the receiver can read it (an off-chain payment link carries its query parameters in plaintext until sent). Sender (when relayed), recipient, token, amount, and note stay invisible on Solscan, and funds are spendable immediately on confirmation.',
     steps: [
       {
         phase: 'Your balance',
@@ -184,7 +184,7 @@ const POOL_CASES: readonly PoolCase[] = [
     stageMeta: 'Live Solana DeFi',
     title: 'Swap, lend, and earn yield from private balances in one transaction.',
     detail:
-      'Spend straight from your private balance into live Solana liquidity (DEX swaps across Jupiter, DFlow, OKX, Titan, Bedrock, and bloXroute, Kamino Lending from USDC to cUSDC, Kamino Yield Vaults, JitoSOL, or JLP) and shield the output right back in the same transaction. Your main wallet never signs the trade.',
+      'Spend straight from your private balance into live Solana liquidity (DEX swaps across Jupiter, DFlow, OKX, Titan, Bedrock, and bloXroute, Kamino Lending from USDC to cUSDC, Kamino Yield Vaults, JitoSOL, or JLP) and shield the output right back in the same transaction. When using a Gateway, your main wallet never signs the trade (Direct Self-Pay uses your connected wallet as fee payer).',
     steps: [
       {
         phase: 'Enter escrow',
@@ -269,7 +269,8 @@ const POOL_CASES: readonly PoolCase[] = [
     resultText:
       'Live proof of holdings (≥ X or asset ownership) verified against Solana in milliseconds while exact balance and wallet stay hidden.',
     hiddenLabel: 'Exact balance, wallet address, deposit history, other tokens, and spending key',
-    publicLabel: 'Chosen threshold (e.g. ≥ 20 SOL), verifier domain, and note spend mark (make a quick self-transfer afterward to isolate future spends)',
+    publicLabel:
+      'Chosen threshold (e.g. ≥ 20 SOL), verifier domain, per-pair subtotals when > 2 notes are bundled, and note spend mark (make a quick self-transfer afterward to isolate future spends)',
     txHref: '/demo/?mode=verify',
     txLabel: 'Try verifying a holdings proof (no wallet needed)',
     tone: 'receipt',
@@ -1194,7 +1195,7 @@ export function LandingExperience() {
               <h3>Quantum readiness: what is protected today</h3>
               <p>
                 Note ownership, commitments, nullifiers, and the Depth-20 Merkle tree are already
-                100% hash-based (zero ECC spend keys), static self-owned memos and v1.7.2{' '}
+                100% hash-based (zero ECC spend keys), static self-owned memos and v1.7.2+{' '}
                 <code>audren-bearer/v1</code> (<code>audb1…</code>) bearer memos use symmetric
                 nk-keyed ChaCha20-Poly1305 (dynamic swap outputs and refunds use nk-derived XOR
                 masks stamped on-chain), past Groth16 proofs satisfy formal zero-knowledge relative

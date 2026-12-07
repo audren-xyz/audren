@@ -599,7 +599,7 @@ export function DevelopersExperience() {
                 <ul className={styles.dashList}>
                   <li>Native local BN254 Groth16 proving on Apple Silicon &amp; iPhone ARM64</li>
                   <li>118 zero-panic UniFFI exports (100 fallible + 18 infallible): keys, FVK, <code>isValidAudrenAddress</code>, <code>audren:</code> payment URIs, <code>audren-bearer/v1</code> PQ bearer notes (<code>audb1…</code>), 15 PDAs, full <code>CompactWalletStore</code> page ingestion/pruning/witness/1-call JoinSplit proving, HRW decoys, 106 B X25519 + PQ self-memo &amp; <code>AUD1RFD1</code> decryption, coin-selection / <code>planMultiNoteSpendFfi</code> (+ <code>excludeNullifiers</code>), Token-2022 helpers, Mode 1 receipt, native 1-call Mode 3 single &amp; multi-asset portfolio ZK holdings proving/verification (+ <code>RootCheckpoint</code>) &amp; 11 ix builders</li>
-                  <li>For v1.7.2 (118 exports), build <code>AudrenFFI.xcframework</code> locally with <code>scripts/build-mobile-sdks.sh ios</code>; GitHub Release <code>v1.7.0</code> attaches a prebuilt XCFramework matching the v1.7.0/v1.7.1 103-export ABI</li>
+                  <li>For v1.7.2+ (118 exports), build <code>AudrenFFI.xcframework</code> locally with <code>scripts/build-mobile-sdks.sh ios</code>; GitHub Release <code>v1.7.0</code> attaches a prebuilt XCFramework matching the v1.7.0/v1.7.1 103-export ABI</li>
                   <li>Verified in CI via <code>swift test</code> against <code>spec/test-vectors.json</code></li>
                 </ul>
                 <div className={styles.cellFoot}>

@@ -826,7 +826,7 @@ export function Mode3HoldingsPanel({
           if (proveSeqRef.current !== mySeq || controller.signal.aborted) return
           setProveProgress(`Generating proof ${doneSub + 1} of ${totalSub} on your device…`)
           const sw = bundle.subWitnesses[i]!
-          const { result } = await proveJoinsplitInBrowser(sw.witness)
+          const { result } = await proveJoinsplitInBrowser(sw.witness, undefined, controller.signal)
           if (proveSeqRef.current !== mySeq || controller.signal.aborted) return
           provedOutputs.push(result)
           doneSub += 1
