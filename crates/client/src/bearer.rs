@@ -656,9 +656,14 @@ fn decode_raw_audb1(raw_token: &str) -> Result<DecodedBearerNote, ClientError> {
 }
 
 fn is_loopback_http_origin(url_without_hash: &str) -> bool {
-    let rest = match url_without_hash.get(7..) {
-        Some(r) if url_without_hash[..7].eq_ignore_ascii_case("http://") => r,
-        _ => return false,
+    let Some(prefix) = url_without_hash.get(..7) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case("http://") {
+        return false;
+    }
+    let Some(rest) = url_without_hash.get(7..) else {
+        return false;
     };
     let authority = rest.split('/').next().unwrap_or("");
     if authority.contains('@') {
@@ -672,6 +677,31 @@ fn is_loopback_http_origin(url_without_hash: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
 }
 
+fn contains_audb1_raw_or_percent_decoded(s: &str) -> bool {
+    if s.to_ascii_lowercase().contains("audb1") {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                decoded.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&decoded)
+        .to_ascii_lowercase()
+        .contains("audb1")
+}
+
 fn validate_https_or_loopback_base_url(base_url: &str) -> Result<&str, ClientError> {
     let trimmed = base_url.trim();
     if trimmed.is_empty()
@@ -683,7 +713,10 @@ fn validate_https_or_loopback_base_url(base_url: &str) -> Result<&str, ClientErr
             "bearer claim base URL must not contain whitespace, query, or fragment",
         ));
     }
-    let is_https = trimmed.len() > 8 && trimmed[..8].eq_ignore_ascii_case("https://");
+    let is_https = trimmed.len() > 8
+        && trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
     let is_loopback = is_loopback_http_origin(trimmed);
     if !is_https && !is_loopback {
         return Err(ClientError::InvalidEncoding(
@@ -691,10 +724,20 @@ fn validate_https_or_loopback_base_url(base_url: &str) -> Result<&str, ClientErr
         ));
     }
     let scheme_len = if is_https { 8 } else { 7 };
-    let authority = trimmed[scheme_len..].split('/').next().unwrap_or("");
+    let authority = trimmed
+        .get(scheme_len..)
+        .unwrap_or("")
+        .split('/')
+        .next()
+        .unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
         return Err(ClientError::InvalidEncoding(
             "bearer claim base URL must have a valid host without embedded credentials",
+        ));
+    }
+    if contains_audb1_raw_or_percent_decoded(trimmed) {
+        return Err(ClientError::InvalidEncoding(
+            "bearer claim base URL must not contain audb1 outside the #fragment",
         ));
     }
     Ok(trimmed)
@@ -731,7 +774,10 @@ pub fn decode_bearer_note(input: &str) -> Result<DecodedBearerNote, ClientError>
             "bearer note input must not be empty",
         ));
     }
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("audren:") {
+    if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("audren:"))
+    {
         let (before_hash, frag) = trimmed.split_once('#').ok_or(ClientError::InvalidEncoding(
             "audren:claim URI must place audb1 bearer token strictly in #fragment",
         ))?;
@@ -740,7 +786,7 @@ pub fn decode_bearer_note(input: &str) -> Result<DecodedBearerNote, ClientError>
                 "audren:claim URI must not contain query parameters",
             ));
         }
-        let action = before_hash[7..].trim();
+        let action = before_hash.get(7..).unwrap_or("").trim();
         if !action.eq_ignore_ascii_case("claim") {
             return Err(ClientError::InvalidEncoding(
                 "bearer URI scheme must be audren:claim#<audb1...>",
@@ -748,20 +794,26 @@ pub fn decode_bearer_note(input: &str) -> Result<DecodedBearerNote, ClientError>
         }
         return decode_raw_audb1(frag.trim());
     }
-    if (trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://"))
-        || (trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://"))
+    if trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        || trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
     {
         let (before_hash, frag) = trimmed.split_once('#').ok_or(ClientError::InvalidEncoding(
             "web bearer claim URL must place audb1 token strictly in #fragment (never query/path)",
         ))?;
-        if !before_hash[..8.min(before_hash.len())].eq_ignore_ascii_case("https://")
+        if !before_hash
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
             && !is_loopback_http_origin(before_hash)
         {
             return Err(ClientError::InvalidEncoding(
                 "web bearer claim URL must use https:// (or http://localhost for local dev)",
             ));
         }
-        if before_hash.to_ascii_lowercase().contains("audb1") {
+        if contains_audb1_raw_or_percent_decoded(before_hash) {
             return Err(ClientError::InvalidEncoding(
                 "bearer token must never appear in URL path or query string",
             ));
@@ -816,7 +868,8 @@ fn select_historical_page_decoys(
 ///
 /// In `strict_privacy == true` mode, pads the batch with deterministic `decoy_key`-keyed
 /// guaranteed-live lane-0..active_lanes pages + top-3 historical HRW pages (`seq < target_seq`),
-/// sorted lexicographically in a single `getMultipleAccounts` batch (`<= 16` accounts).
+/// sorted lexicographically in a single `getMultipleAccounts` batch (`<= 16` accounts at 4 active
+/// lanes, up to `<= 40` accounts when all 16 lanes are active).
 pub fn plan_bearer_inspect_pages(
     decoded: &DecodedBearerNote,
     program_id: Option<&Address>,
@@ -1407,5 +1460,48 @@ mod tests {
         ));
         let (xsub, xmemo) = make_pages(0, 1, 300, &x_cm, &x25519_memo);
         assert!(verify_bearer_note_from_accounts(&dec, &xsub, &xmemo, false, None).is_err());
+    }
+
+    #[test]
+    fn bearer_uri_parsers_never_panic_on_multibyte_utf8_boundaries() {
+        let valid_tok = encode_bearer_note(&EncodeBearerNoteParams {
+            network: BearerNetwork::Mainnet,
+            pool_id: 0,
+            lane_id: 0,
+            leaf_index: 1,
+            secret: [0x44u8; 32],
+        })
+        .unwrap();
+        let hostile_inputs = [
+            "€€€€€€€€",          // 3-byte chars crossing byte offsets 7 and 8
+            "🔥🔥🔥#audb1",       // 4-byte emoji crossing byte offsets 7 and 8
+            "a€€€€#x",            // offset 7 lands inside multi-byte char
+            "ab€€€€#x",           // offset 8 lands inside multi-byte char
+            "http://€€€#x",
+            "https://€€€#x",
+            "audren:€€€#x",
+            "audren:claim#€€€",
+            "https://claim.example/€€€#€€€",
+        ];
+        for bad in hostile_inputs {
+            assert!(!is_valid_bearer_note(bad), "must reject {bad:?}");
+            assert!(decode_bearer_note(bad).is_err(), "must return Err for {bad:?}");
+            assert!(
+                build_bearer_claim_uri(&valid_tok, Some(bad)).is_err(),
+                "must reject hostile base URL {bad:?}"
+            );
+        }
+        assert!(
+            build_bearer_claim_uri(&valid_tok, Some("https://claim.example/audb1/claim")).is_err(),
+            "base URL containing audb1 outside fragment must be rejected so builder/decoder agree"
+        );
+        assert!(
+            build_bearer_claim_uri(&valid_tok, Some("https://claim.example/%61udb1/claim")).is_err(),
+            "percent-encoded audb1 outside fragment must be rejected"
+        );
+        assert!(
+            decode_bearer_note(&format!("https://claim.example/%61udb1#{valid_tok}")).is_err(),
+            "percent-encoded audb1 before fragment must be rejected by decoder"
+        );
     }
 }

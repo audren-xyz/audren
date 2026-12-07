@@ -75,4 +75,4 @@ Any wire change MUST pass all four automated gates before release:
 1. `python3 idl/generate-idl.py && python3 idl/verify-idl.py` (20+ zero-drift checks across Core, CPI, Program, Codama/Anchor IDLs, 4 SDKs, WASM/PK, VerifyingKey 576 B parity, Docs, and Web).
 2. `cargo test --manifest-path crates/audren-cpi/Cargo.toml --test golden_wire_conformance` (default + `--no-default-features`).
 3. `spec/test-vectors.json` byte-for-byte conformance across Rust, UniFFI, TypeScript, Swift, and Kotlin.
-4. Real compiled sBPFv3 LiteSVM E2E (`litesvm_e2e` 24 suites + `cross_sdk_litesvm`) with zero `Stack offset of` compiler warnings.
+4. Real compiled sBPFv3 LiteSVM E2E (`litesvm_e2e` 25 suites + `cross_sdk_litesvm`) with zero `Stack offset of` compiler warnings.

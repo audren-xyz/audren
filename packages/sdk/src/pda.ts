@@ -1,6 +1,6 @@
 /**
  * Solana Base58 codec, BIP-350 Bech32m `aud1...` stealth address codec (HRP `"aud"`,
- * version `0x01`, 65-byte payload, 114 chars), and canonical 14 Audren v1 PDA derivations
+ * version `0x01`, 65-byte payload, 114 chars), and canonical 15 Audren v1 PDA derivations
  * (`audren_*`) matching `crates/client/src/pda.rs` byte-for-byte.
  */
 

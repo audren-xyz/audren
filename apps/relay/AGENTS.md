@@ -74,7 +74,7 @@ Read the root [`AGENTS.md`](../../AGENTS.md) first (including Section 11's **Man
 Run from `audren/` repo root:
 
 ```bash
-# Install (pulls published @audren-xyz/sdk from npm — no local SDK pre-build required), typecheck, 88-test suite & Wrangler dry-run:
+# Install (pulls published @audren-xyz/sdk from npm — no local SDK pre-build required), typecheck, 92-test suite & Wrangler dry-run:
 pnpm --dir apps/relay install --frozen-lockfile
 pnpm --dir apps/relay typecheck && pnpm --dir apps/relay test
 pnpm --dir apps/relay exec wrangler deploy --dry-run --outdir /tmp/wrangler-relay-dry && rm -rf /tmp/wrangler-relay-dry

@@ -41,7 +41,7 @@ src/env.ts                    Environment & Wrangler var parser (`RelayPolicyCon
 src/types.ts                  Wire & internal request/response types
 src/policy/firewall.ts        Zero-trust Audren v1.7.0 Tag 5 / Tag 6 / batch, GlobalRootHistory, VaultGuard/PoolGuardian & allowlisted preInstruction firewall
 src/policy/pricing.ts         Dynamic SwapFeePlan, Jupiter Price API v3 oracle & native fee-quote calculation from live rent (default omitNf1=false)
-src/policy/guard-do.ts        SQLite Durable Object (`RelayGuard`, 8 tables: ephemeral daily IP salt, IP-unlinked nullifier locks, open_page_locks, daily_revert_burns, pending_broadcasts, refill_locks)
+src/policy/guard-do.ts        SQLite Durable Object (`RelayGuard`, 8 SQLite tables incl. IP-unlinked nullifier locks, open_page_locks, daily_revert_burns, pending_broadcasts, refill_locks; ephemeral UTC-day IP salt lives strictly in RAM)
 src/solana/codec.ts           Base58, ATA builder, Solana Transaction v1 (`0x81`) serializer
 src/solana/audren.ts          Audren v1.7.0 PoolState / PoolGuardian / VaultGuard / LaneTreeState / GlobalRootHistory / Page decoders, canonical ATA & mint safety checks, rollover/lookahead helpers (via `@audren-xyz/sdk`)
 src/solana/rpc.ts             Solana JSON-RPC client (`fetchMintMetasWithData`, `fetchLiveRentSchedule`, Token-2022 fee deduction, `simulateV1Transaction`)
@@ -96,7 +96,7 @@ See [`../../docs/DEPLOY_YOUR_OWN_RELAY.md`](../../docs/DEPLOY_YOUR_OWN_RELAY.md)
 ```bash
 pnpm --dir apps/relay install --frozen-lockfile
 pnpm --dir apps/relay typecheck                        # TypeScript strict check
-pnpm --dir apps/relay test                             # 88 tests (firewall, RelayGuard DO, all 3 fee rails, batch, TOCTOU, VaultGuard, revert-burn) via tsx --test
+pnpm --dir apps/relay test                             # 92 tests (firewall, RelayGuard DO, all 3 fee rails, batch, TOCTOU, VaultGuard, revert-burn) via tsx --test
 pnpm --dir apps/relay exec wrangler deploy --dry-run --outdir /tmp/wrangler-relay-dry && rm -rf /tmp/wrangler-relay-dry
 pnpm --dir apps/relay dev                              # Local Worker + SQLite DO at http://localhost:8788 (reads apps/relay/.dev.vars)
 pnpm --dir apps/relay run deploy                       # Deploy open-source wrangler.jsonc to your Cloudflare account

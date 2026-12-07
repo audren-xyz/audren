@@ -422,6 +422,15 @@ test('audren-bearer/v1: strict PQ-only decryption (rejects X25519 memos), dynami
 
   // 5. URI security checks (loopback http allowed; non-loopback http / query / path rejected)
   assert.equal(isValidBearerNote(buildBearerClaimUri(token, 'http://localhost:3000/claim')), true);
+  assert.throws(
+    () => buildBearerClaimUri(token, 'https://example.org/audb1/claim'),
+    (e) => e instanceof AudrenBearerError && e.code === 'INVALID_TOKEN',
+  );
+  assert.throws(
+    () => buildBearerClaimUri(token, 'https://example.org/%61udb1/claim'),
+    (e) => e instanceof AudrenBearerError && e.code === 'INVALID_TOKEN',
+  );
+  assert.equal(isValidBearerNote(`https://example.org/%61udb1#${token}`), false);
   assert.equal(isValidBearerNote(`https://example.org/claim?bearer=${token}`), false);
   assert.equal(isValidBearerNote(`https://example.org/claim/${token}#ignored`), false);
   assert.equal(isValidBearerNote(`http://attacker.com/claim#${token}`), false);

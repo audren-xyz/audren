@@ -237,7 +237,11 @@ jobs:
                   sys.exit(f'FAIL: italic font-style found in {f}')
               if re.search(r'text-transform\s*:\s*uppercase\b', s):
                   sys.exit(f'FAIL: text-transform uppercase found in {f}')
-          print(f'OK: zero-slop + SEO verified across {len(html_files)} HTML pages and {len(css_files)} CSS bundles')
+          for txt in ('apps/web/out/llms.txt', 'apps/web/out/llms-full.txt'):
+              t = open(txt, encoding='utf-8').read()
+              if '—' in t:
+                  sys.exit(f'FAIL: em-dash found in {txt}')
+          print(f'OK: zero-slop + SEO verified across {len(html_files)} HTML pages, {len(css_files)} CSS bundles, and llms*.txt')
           PY
           pnpm --dir apps/web exec wrangler deploy --dry-run --outdir /tmp/wrangler-web-dry
           rm -rf /tmp/wrangler-web-dry

@@ -1727,7 +1727,7 @@ fn ffi_compact_store_lifecycle_witness_joinsplit_mode1_hrw_and_portfolio() {
         pool_id: 0,
         mint: sol_mint.clone(),
         min_threshold: 15_000_000_000,
-        verifier_domain: "k256.xyz".to_string(),
+        verifier_domain: "verifier.example".to_string(),
         challenge: chal.clone(),
         expires_at_unix: Some(2_000_000_000),
         omit_nf1: false,
@@ -1743,7 +1743,7 @@ fn ffi_compact_store_lifecycle_witness_joinsplit_mode1_hrw_and_portfolio() {
         pool_id: 0,
         mint: usdc_mint.clone(),
         min_threshold: 250_000_000,
-        verifier_domain: "k256.xyz".to_string(),
+        verifier_domain: "verifier.example".to_string(),
         challenge: chal.clone(),
         expires_at_unix: Some(2_000_000_000),
         omit_nf1: false,
@@ -1777,7 +1777,7 @@ fn ffi_compact_store_lifecycle_witness_joinsplit_mode1_hrw_and_portfolio() {
                     max_sub_proofs: None,
                 },
             ],
-            verifier_domain: "k256.xyz".to_string(),
+            verifier_domain: "verifier.example".to_string(),
             challenge: chal,
             now_unix: Some(1_900_000_000),
             disable_expiry_check: false,
@@ -1888,7 +1888,7 @@ fn ffi_compact_store_lifecycle_witness_joinsplit_mode1_hrw_and_portfolio() {
             pool_id: 0,
             mint: "So11111111111111111111111111111111111111112".to_string(),
             min_threshold: 1,
-            verifier_domain: "k256.xyz".to_string(),
+            verifier_domain: "verifier.example".to_string(),
             challenge: vec![1u8; 32],
             expires_at_unix: Some(2_000_000_000),
             omit_nf1: false,
@@ -2126,4 +2126,12 @@ fn bearer_conformance_and_redaction_ffi() {
         assert!(dbg.contains("<redacted>"), "expected <redacted> in {dbg}");
     }
     assert!(!format!("{decoded:?}").contains(&token));
+
+    // Zero-panic UTF-8 boundary regression across FFI validators & parsers
+    for bad in ["€€€€€€€€", "🔥🔥🔥#audb1", "a€€€€#x", "ab€€€€#x", "audren:€€€"] {
+        assert!(!is_valid_bearer_note_ffi(bad.to_string()));
+        assert!(decode_bearer_note_ffi(bad.to_string()).is_err());
+        assert!(build_bearer_claim_uri_ffi(token.clone(), Some(bad.to_string())).is_err());
+        assert!(parse_audren_payment_uri(bad.to_string()).is_err());
+    }
 }

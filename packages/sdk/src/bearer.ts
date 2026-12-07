@@ -901,6 +901,14 @@ function isLoopbackHttpOrigin(urlWithoutHash: string): boolean {
   return lowerHost === 'localhost' || lowerHost === '127.0.0.1' || lowerHost === '::1';
 }
 
+function containsAudb1RawOrPercentDecoded(s: string): boolean {
+  if (s.toLowerCase().includes('audb1')) return true;
+  const decoded = s.replace(/%([0-9a-fA-F]{2})/g, (_, hex: string) =>
+    String.fromCharCode(parseInt(hex, 16)),
+  );
+  return decoded.toLowerCase().includes('audb1');
+}
+
 function validateHttpsOrLoopbackBaseUrl(baseUrl: string): string {
   if (typeof baseUrl !== 'string') {
     throw new AudrenBearerError('INVALID_TOKEN', 'bearer claim baseUrl must be a string');
@@ -937,6 +945,12 @@ function validateHttpsOrLoopbackBaseUrl(baseUrl: string): string {
     throw new AudrenBearerError(
       'INVALID_TOKEN',
       'bearer claim base URL must have a valid host without embedded credentials',
+    );
+  }
+  if (containsAudb1RawOrPercentDecoded(trimmed)) {
+    throw new AudrenBearerError(
+      'INVALID_TOKEN',
+      'bearer claim base URL must not contain audb1 outside the #fragment',
     );
   }
   return trimmed;
@@ -1026,7 +1040,7 @@ export function decodeBearerNote(input: string): DecodedBearerNote {
         'web bearer claim URL must use https:// (or http://localhost for local dev)',
       );
     }
-    if (beforeHash.toLowerCase().includes('audb1')) {
+    if (containsAudb1RawOrPercentDecoded(beforeHash)) {
       throw new AudrenBearerError(
         'INVALID_TOKEN',
         'bearer token must never appear in URL path or query string',
@@ -1919,9 +1933,9 @@ export function checkBearerClaimability(
  * claiming or reclaiming a verified bearer note via:
  * - Shielded claim into an `aud1...` vault (`amountOut = 0n`, `out0` = recipient note, optional `out2` = `cm2` fee)
  * - Public Solana unshield (`amountOut = inspected.amount - relayerFee`, all outputs dummy `0n`, optional `WITHDRAW_FLAG_UNWRAP_WSOL`)
- * - Arbitrary-mint `ExecViaEscrow` gasless claim (`amountOut = inspected.amount`, `relayerFee = 0n` on input + `EXEC_FLAG_FEE_ON_OUTPUT`)
+ * - Arbitrary-mint `ExecViaEscrow` zero-SOL claim (`amountOut = inspected.amount`, `relayerFee = 0n` on input + `EXEC_FLAG_FEE_ON_OUTPUT`)
  *
- * Feed the returned `witness` directly into `AudrenWasmProver.proveJoinSplit(witness)`.
+ * Feed the returned `witness` directly into `AudrenWasmProver.proveJoinsplit(witness)`.
  */
 export function buildBearerClaimWitness(
   params: BuildBearerClaimWitnessParams,

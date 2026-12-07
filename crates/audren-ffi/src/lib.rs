@@ -466,7 +466,7 @@ impl std::fmt::Debug for FfiDecryptedMemo {
     }
 }
 
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, uniffi::Record)]
 pub struct FfiSelectiveDisclosureProof {
     pub pool_id: u32,
     pub lane_id: u8,
@@ -476,6 +476,18 @@ pub struct FfiSelectiveDisclosureProof {
     pub amount: u64,
     pub blinding: Vec<u8>,
     pub commitment: Vec<u8>,
+}
+
+impl std::fmt::Debug for FfiSelectiveDisclosureProof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FfiSelectiveDisclosureProof")
+            .field("pool_id", &self.pool_id)
+            .field("lane_id", &self.lane_id)
+            .field("leaf_index", &self.leaf_index)
+            .field("amount", &self.amount)
+            .field("blinding", &"<redacted>")
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, uniffi::Record)]

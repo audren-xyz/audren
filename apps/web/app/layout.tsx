@@ -82,7 +82,7 @@ const SITE_JSON_LD = JSON.stringify({
       name: '@audren-xyz/sdk',
       version: AUDREN.publishedSdkVersion,
       description:
-        'Apache-2.0 TypeScript ESM SDK for Audren on Solana, including local BN254 Groth16 WASM proving (@audren-xyz/sdk/prover), pure-JS Mode 3 live ZK holdings proof verification, ordinary-RPC CompactWalletStore sync, 6-aggregator AudrenSwapRouter, and Codama/Anchor IDLs (@audren-xyz/sdk/idl). Companion native Rust, Swift, and Kotlin SDKs live in audren-xyz/audren.',
+        'Apache-2.0 TypeScript ESM SDK for Audren on Solana, including local BN254 Groth16 WASM proving (@audren-xyz/sdk/prover and @audren-xyz/sdk/worker), audren-bearer/v1 portable post-quantum bearer notes (audb1), pure-JS Mode 3 live ZK holdings proof verification, ordinary-RPC CompactWalletStore sync, 6-aggregator AudrenSwapRouter, and Codama/Anchor IDLs (@audren-xyz/sdk/idl). Companion native Rust, Swift, and Kotlin SDKs live in audren-xyz/audren.',
       codeRepository: AUDREN.githubCore,
       url: 'https://www.npmjs.com/package/@audren-xyz/sdk',
       license: 'https://www.apache.org/licenses/LICENSE-2.0',
@@ -94,7 +94,7 @@ const SITE_JSON_LD = JSON.stringify({
       '@type': 'SoftwareSourceCode',
       '@id': 'https://audren.xyz/#gateway',
       name: 'Audren Gateway v1 (audren-gateway/v1)',
-      version: '1.1.0',
+      version: '1.1.1',
       description:
         'Standalone open-source Cloudflare Workers reference implementation and language-agnostic OpenAPI 3.1 specification for optional Solana privacy fee-payer Gateways with 4 fee models, opt-in GeoIP/JWT/OFAC/audit hooks, and a 24-check conformance CLI.',
       codeRepository: AUDREN.githubGateway,

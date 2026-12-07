@@ -990,8 +990,95 @@ def main() -> None:
         assert not m_dead, f"Deleted/non-existent SDK symbol `{m_dead.group(0)}` in {path.relative_to(ROOT)}"
 
     dev_tsx = (ROOT / "apps" / "web" / "components" / "DevelopersExperience.tsx").read_text(encoding="utf-8")
-    for tab_id in ("ts:", "rust:", "swift:", "kotlin:"):
+    for tab_id in ("ts:", "holdings:", "bearer:", "rust:", "swift:", "kotlin:"):
         assert tab_id in dev_tsx, f"apps/web/components/DevelopersExperience.tsx missing SDK tab {tab_id}"
+
+    # 18b. Mechanical contextual count & ABI truthfulness drift guard across docs & web surfaces
+    ffi_export_count = len(ffi_exports)
+    ffi_fallible_count = len(
+        re.findall(
+            r"#\[uniffi::export(?:\([^\n]*\))?\](?:\s*#\[[^\]]+\])*\s*pub fn \w+\([^)]*\)\s*->\s*Result<",
+            ffi_src,
+            re.S,
+        )
+    )
+    ffi_infallible_count = ffi_export_count - ffi_fallible_count
+    litesvm_src = (ROOT / "crates" / "client" / "tests" / "litesvm_e2e.rs").read_text(encoding="utf-8")
+    # Count `#[test]` attributes (allowing intervening attributes like `#[allow(...)]` or `#[ignore]` before `fn`)
+    litesvm_test_count = len(
+        re.findall(
+            r"^\s*#\[test\]\s*(?:\n\s*#\[[^\]]+\]\s*)*\n\s*(?:pub\s+)?fn\s+\w+",
+            litesvm_src,
+            re.M,
+        )
+    )
+    assert litesvm_test_count >= 25, f"Expected >= 25 LiteSVM tests, found {litesvm_test_count}"
+
+    arch_md_txt = (ROOT / "ARCHITECTURE.md").read_text(encoding="utf-8")
+    sec_md_txt = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
+    contrib_md_txt = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+    arch_tsx_count_txt = (ROOT / "apps" / "web" / "components" / "ArchitectureExperience.tsx").read_text(encoding="utf-8")
+    llms_short_for_count = (ROOT / "apps" / "web" / "public" / "llms.txt").read_text(encoding="utf-8")
+    llms_full_for_count = (ROOT / "apps" / "web" / "public" / "llms-full.txt").read_text(encoding="utf-8")
+
+    # Contextual word-bounded regexes prevent partial-digit matches (`2118` vs `118`, `118` vs `18`, `125`/`BN254` vs `25`)
+    ffi_export_re = re.compile(
+        rf"(?:(?<!\d)`?{ffi_export_count}`?(?!\d)\s+(?:synced\s+)?(?:zero-panic\s+)?(?:UniFFI|mobile\s+SDK|exports)|"
+        rf"(?:all|with)\s+(?<!\d)`?{ffi_export_count}`?(?!\d)\s+(?:exports|zero-panic)|"
+        rf"\((?<!\d)`?{ffi_export_count}`?(?!\d)\s+(?:zero-panic\s+)?(?:UniFFI\s+)?exports)",
+        re.I,
+    )
+    ffi_fallible_re = re.compile(rf"(?<!\d)`?{ffi_fallible_count}`?(?!\d)\s+(?:fallible|throws|throwing)", re.I)
+    ffi_infallible_re = re.compile(rf"(?<!\d)`?{ffi_infallible_count}`?(?!\d)\s+(?:pure\s+)?infallible", re.I)
+    litesvm_count_re = re.compile(
+        rf"(?:(?<!\d)`?{litesvm_test_count}`?/{litesvm_test_count}(?!\d)\s+LiteSVM|"
+        rf"(?<!\d)`?{litesvm_test_count}`?(?!\d)[- ](?:suite|test)s?\s+(?:`?litesvm_e2e`?|LiteSVM)|"
+        rf"(?<!\d)`?{litesvm_test_count}`?(?!\d)\s+`?litesvm_e2e`?\s+(?:suite|test)s?|"
+        rf"`?litesvm_e2e`?\s+(?<!\d)`?{litesvm_test_count}`?(?!\d)\s+(?:suite|test)s?|"
+        rf"LiteSVM(?:\s+E2E)?\s*\(\s*(?<!\d)`?{litesvm_test_count}`?(?!\d)\s+(?:suite|test)s?\s*\)|"
+        rf"(?<!\d)`?{litesvm_test_count}`?(?!\d)\s+LiteSVM(?:\s+`?0\.\d+\.\d+`?)?\s+(?:E2E\s+)?(?:suite|test)s?)",
+        re.I,
+    )
+
+    for doc_name, doc_txt in (
+        ("README.md", readme_txt),
+        ("ARCHITECTURE.md", arch_md_txt),
+        ("SECURITY.md", sec_md_txt),
+        ("CONTRIBUTING.md", contrib_md_txt),
+        ("apps/web/components/DevelopersExperience.tsx", dev_tsx),
+        ("apps/web/components/ArchitectureExperience.tsx", arch_tsx_count_txt),
+        ("apps/web/public/llms.txt", llms_short_for_count),
+        ("apps/web/public/llms-full.txt", llms_full_for_count),
+    ):
+        assert ffi_export_re.search(doc_txt), (
+            f"{doc_name} missing contextual UniFFI export count `{ffi_export_count}`"
+        )
+    for split_name, split_txt in (
+        ("ARCHITECTURE.md", arch_md_txt),
+        ("apps/web/components/DevelopersExperience.tsx", dev_tsx),
+        ("apps/web/components/ArchitectureExperience.tsx", arch_tsx_count_txt),
+    ):
+        assert ffi_fallible_re.search(split_txt) and ffi_infallible_re.search(split_txt), (
+            f"{split_name} missing contextual UniFFI fallible/infallible split (`{ffi_fallible_count}` fallible / `{ffi_infallible_count}` infallible)"
+        )
+    for litesvm_doc_name in (
+        "README.md",
+        "AGENTS.md",
+        "CONTRIBUTING.md",
+        "docs/DEPLOYMENTS.md",
+        "docs/WIRE_STABILITY.md",
+        "crates/client/README.md",
+        "program/AGENTS.md",
+        "ceremony/README.md",
+    ):
+        litesvm_doc_txt = (ROOT / litesvm_doc_name).read_text(encoding="utf-8")
+        assert litesvm_count_re.search(litesvm_doc_txt), (
+            f"{litesvm_doc_name} missing contextual LiteSVM count `{litesvm_test_count}`"
+        )
+    # Zero em-dashes in published AI discovery files (matches apps/web/AGENTS.md zero-slop standard)
+    assert "—" not in llms_short_for_count, "apps/web/public/llms.txt must not contain em-dash `—`"
+    assert "—" not in llms_full_for_count, "apps/web/public/llms-full.txt must not contain em-dash `—`"
+    assert "### Recipe 6.6:" in llms_full_for_count, "apps/web/public/llms-full.txt missing Recipe 6.6 (audren-bearer/v1)"
 
     # 19. Verify apps/web/public/llms.txt & llms-full.txt stay mechanically aligned with source APIs, domains & Gateway config
     llms_short = (ROOT / "apps" / "web" / "public" / "llms.txt").read_text(encoding="utf-8")
@@ -1053,6 +1140,9 @@ def main() -> None:
         "reconstructWitnessesForNotes",
         "router.quote(",
         "planPrivateSwap(",
+        "audren-bearer/v1",
+        "buildBearerClaimUri",
+        "inspectBearerNote",
         "RPC_URL",
         "RELAYER_SECRETS_JSON",
         "BLOCKED_COUNTRIES",
@@ -1136,12 +1226,10 @@ def main() -> None:
             f"{guide_ref_path} must reference docs/CRYPTOGRAPHIC_RESPONSE.md"
         )
 
-    # 20b. Ensure public tracked files never advertise private maintainer credential filenames,
-    #      internal bot accounts, or vendor-specific integrator defaults
+    # 20b. Ensure public tracked files never leak local credential directory paths or local keypair/npmrc files
     private_ops_re = re.compile(
-        r"(audren-publisher|npm-publish\.npmrc|npm-owner\.json|program-account-keypair\.json|"
-        r"\.credentials/operator\.env|\.credentials/funder\.json|\.credentials/relayer-|"
-        r"k256-app-order-os-1|k256-gateway|k256-order-os)"
+        r"(\.credentials/[^\s`'\"]+|"
+        r"(?i:npm-publish|npm-owner|program-account-keypair)\.(?:npmrc|json))"
     )
     for path in ROOT.rglob("*"):
         if not path.is_file() or path.suffix not in {".md", ".txt", ".sh", ".mjs", ".ts", ".tsx", ".py", ".json", ".jsonc", ".yml", ".yaml", ".example"}:

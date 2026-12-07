@@ -662,6 +662,89 @@ PY
     sleep 15
   done
 
+  local tmp_dir sha_file notes_file
+  tmp_dir="$(mktemp -d /tmp/audren-release-XXXXXX)"
+  _AUDREN_CLEANUP_PATHS+=("$tmp_dir")
+  sha_file="${tmp_dir}/audren.so.sha256"
+  notes_file="${tmp_dir}/release-notes.md"
+
+  local xc_dir="$ROOT/packages/swift/AudrenFFI.xcframework"
+  local xc_zip=""
+  local xc_sha_file=""
+  local xc_notes=""
+  if [[ -n "${AUDREN_XCFRAMEWORK_ZIP:-}" && -f "${AUDREN_XCFRAMEWORK_ZIP}" ]]; then
+    xc_zip="${tmp_dir}/AudrenFFI.xcframework.zip"
+    cp "${AUDREN_XCFRAMEWORK_ZIP}" "$xc_zip"
+  elif [[ -d "$xc_dir" ]]; then
+    xc_zip="${tmp_dir}/AudrenFFI.xcframework.zip"
+    (cd "$ROOT/packages/swift" && ditto -c -k --sequesterRsrc --keepParent AudrenFFI.xcframework "$xc_zip" 2>/dev/null || zip -qr "$xc_zip" AudrenFFI.xcframework)
+  fi
+  # Validate XCFramework structure (Info.plist + device & simulator static libs) and ABI against target commit BEFORE pushing an immutable v* tag!
+  if [[ -n "$xc_zip" && -f "$xc_zip" ]]; then
+    if ! python3 - "$ROOT" "$commit" "$xc_zip" <<'PY'
+import re, shutil, subprocess, sys, tempfile, zipfile
+from pathlib import Path
+root, commit, xc_zip = sys.argv[1], sys.argv[2], sys.argv[3]
+def norm_decls(hdr: str) -> set[str]:
+    raw = re.findall(r"[^;]*\buniffi_audren_ffi_fn_func_\w+\([^;]*\);", hdr)
+    return {re.sub(r"\s+", " ", d).strip() for d in raw}
+ref_header = subprocess.check_output(
+    ["git", "-C", root, "show", f"{commit}:packages/swift/Sources/AudrenFFI/include/audren_ffiFFI.h"],
+    text=True,
+)
+expected_decls = norm_decls(ref_header)
+expected_syms = set(re.findall(r"\buniffi_audren_ffi_fn_func_\w+\b", ref_header))
+assert expected_decls, "expected non-empty UniFFI declaration set in committed audren_ffiFFI.h"
+with zipfile.ZipFile(xc_zip) as zf:
+    names = [n for n in zf.namelist() if not n.startswith("__MACOSX/") and "/._" not in n]
+    plist_members = [n for n in names if n == "Info.plist" or n.endswith("/Info.plist")]
+    if not plist_members:
+        sys.exit("Error: AudrenFFI.xcframework.zip missing Info.plist.")
+    lib_members = [n for n in names if n.endswith(".a") and zf.getinfo(n).file_size > 0]
+    has_device = any("ios-arm64/" in n and "simulator" not in n for n in lib_members)
+    has_sim = any("simulator" in n for n in lib_members)
+    if not (has_device and has_sim):
+        sys.exit(
+            f"Error: AudrenFFI.xcframework.zip must contain both iOS device and simulator static libraries (.a); found {lib_members}"
+        )
+    hdr_members = [n for n in names if n == "audren_ffiFFI.h" or n.endswith("/audren_ffiFFI.h")]
+    if len(hdr_members) < 2:
+        sys.exit(f"Error: AudrenFFI.xcframework.zip expected >= 2 slice audren_ffiFFI.h headers, found {hdr_members}")
+    for member in hdr_members:
+        slice_decls = norm_decls(zf.read(member).decode("utf-8", errors="ignore"))
+        if slice_decls != expected_decls:
+            missing = sorted(expected_decls - slice_decls)
+            extra = sorted(slice_decls - expected_decls)
+            sys.exit(
+                f"Error: stale AudrenFFI.xcframework slice `{member}` ABI mismatch against commit {commit[:10]} "
+                f"(slice has {len(slice_decls)} decls, commit requires {len(expected_decls)}; "
+                f"missing={len(missing)}, extra={len(extra)}). Rebuild with `./scripts/build-mobile-sdks.sh ios` "
+                f"or remove packages/swift/AudrenFFI.xcframework before tagging."
+            )
+    nm_bin = shutil.which("nm")
+    if nm_bin:
+        with tempfile.TemporaryDirectory() as td:
+            for lib in lib_members:
+                out_lib = Path(td) / Path(lib).name
+                out_lib.write_bytes(zf.read(lib))
+                nm_out = subprocess.check_output([nm_bin, "-gU", str(out_lib)], text=True, errors="ignore")
+                lib_syms = set(re.findall(r"\buniffi_audren_ffi_fn_func_\w+\b", nm_out))
+                if not expected_syms.issubset(lib_syms):
+                    missing = sorted(expected_syms - lib_syms)
+                    sys.exit(
+                        f"Error: stale static library `{lib}` missing {len(missing)} UniFFI symbols for commit {commit[:10]} "
+                        f"(first missing: {missing[:3]}). Rebuild with `./scripts/build-mobile-sdks.sh ios`."
+                    )
+print(
+    f"Verified AudrenFFI.xcframework ABI ({len(lib_members)} static libs, {len(hdr_members)} slice headers, "
+    f"{len(expected_decls)} UniFFI decls match {commit[:10]})"
+)
+PY
+    then
+      exit 1
+    fi
+  fi
+
   # Ensure annotated git tag points to the exact verified commit and is pushed to origin
   local existing_tag_sha=""
   if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null 2>&1; then
@@ -674,12 +757,6 @@ PY
     git tag -a "$tag" "$commit" -m "Audren ${tag}"
   fi
   git push origin "refs/tags/${tag}"
-
-  local tmp_dir sha_file notes_file
-  tmp_dir="$(mktemp -d /tmp/audren-release-XXXXXX)"
-  _AUDREN_CLEANUP_PATHS+=("$tmp_dir")
-  sha_file="${tmp_dir}/audren.so.sha256"
-  notes_file="${tmp_dir}/release-notes.md"
 
   cat >"$sha_file" <<EOF
 ${raw_sha}  audren.so
@@ -696,17 +773,6 @@ EOF
   local pk_bytes
   pk_bytes="$(wc -c < "$pk_path" | tr -d '[:space:]')"
 
-  local xc_dir="$ROOT/packages/swift/AudrenFFI.xcframework"
-  local xc_zip=""
-  local xc_sha_file=""
-  local xc_notes=""
-  if [[ -n "${AUDREN_XCFRAMEWORK_ZIP:-}" && -f "${AUDREN_XCFRAMEWORK_ZIP}" ]]; then
-    xc_zip="${tmp_dir}/AudrenFFI.xcframework.zip"
-    cp "${AUDREN_XCFRAMEWORK_ZIP}" "$xc_zip"
-  elif [[ -d "$xc_dir" ]]; then
-    xc_zip="${tmp_dir}/AudrenFFI.xcframework.zip"
-    (cd "$ROOT/packages/swift" && ditto -c -k --sequesterRsrc --keepParent AudrenFFI.xcframework "$xc_zip" 2>/dev/null || zip -qr "$xc_zip" AudrenFFI.xcframework)
-  fi
   if [[ -n "$xc_zip" && -f "$xc_zip" ]]; then
     local xc_sha xc_bytes
     xc_sha="$(sha256_file "$xc_zip")"

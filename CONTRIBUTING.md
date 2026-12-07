@@ -15,7 +15,7 @@ Thank you for your interest in contributing to Audren. Every pull request is ver
 Requires Rust `1.97.1` (`rust-toolchain.toml`), Python `>= 3.11`, Node `22+`, and `pnpm 10` (plus JDK `21` + Gradle `9.7.1` for Kotlin, and macOS 13+ / Swift `5.10` for Swift).
 
 ```bash
-# 1. Zero-drift verification (IDLs, 4 SDKs, 103 UniFFI exports + redaction, WASM/PK/worker pins, docs, 14 manifests)
+# 1. Zero-drift verification (IDLs, 4 SDKs, 118 UniFFI exports + redaction, WASM/PK/worker pins, docs, 14 manifests)
 python3 idl/verify-idl.py
 for s in scripts/upgrade-program.sh scripts/build-mobile-sdks.sh; do bash -n "$s"; done
 python3 -m py_compile scripts/build-sbf.py idl/generate-idl.py idl/verify-idl.py
@@ -74,7 +74,7 @@ gradle -p packages/kotlin test --rerun-tasks      # JDK 21 + Gradle 9.7.1 (no wr
   python3 idl/verify-idl.py
   ```
 - **WASM prover (`crates/audren-circuits`):** Follow the exact `--remap-path-prefix` deterministic rebuild and hash/cache-buster pin checklist in [`AGENTS.md`](AGENTS.md#5-deterministic-wasm-prover-rebuild--pin-checklist).
-- **On-chain program (`program/`, `tests/mock-router/`, `tests/mock-hook/`, `tests/mock-cpi-caller/`):** Build deterministic sBPFv3 ELFs and run both LiteSVM suites (24 `litesvm_e2e` suites + `cross_sdk_litesvm`, with `packages/sdk` already built above):
+- **On-chain program (`program/`, `tests/mock-router/`, `tests/mock-hook/`, `tests/mock-cpi-caller/`):** Build deterministic sBPFv3 ELFs and run both LiteSVM suites (25 `litesvm_e2e` suites + `cross_sdk_litesvm`, with `packages/sdk` already built above):
   ```bash
   python3 scripts/build-sbf.py --manifest-path program/Cargo.toml --sbf-out-dir target/deploy
   python3 scripts/build-sbf.py --manifest-path tests/mock-router/Cargo.toml --sbf-out-dir target/deploy

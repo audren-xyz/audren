@@ -9,7 +9,7 @@ import { AUDREN, explorerAddress } from '@/lib/protocol'
 import styles from '@/components/SubpageShell.module.css'
 import { IntegrationPipeline } from '@/components/motion/IntegrationPipeline'
 
-type SnippetId = 'ts' | 'holdings' | 'rust' | 'swift' | 'kotlin'
+type SnippetId = 'ts' | 'holdings' | 'bearer' | 'rust' | 'swift' | 'kotlin'
 
 const SNIPPETS: Record<SnippetId, { tab: string; file: string; code: string }> = {
   ts: {
@@ -48,10 +48,10 @@ const fvk      = exportFullViewingKey(keys);
 const merchFvk = exportSubaccountFullViewingKey(seed32, 2); // watch-only backend (auto-decrypts payment_id)
 const session  = deriveDefiSessionKeypair(seed32, 0); // public when it touches external DeFi
 
-// 2. Private checkout invoice URI + 14 B encrypted payment_id (stored inside 106 B AEAD memo)
+// 2. Private checkout invoice URI (cleartext query in URI; encrypted inside the on-chain 106 B static memo)
 const invoiceUri = buildAudrenPaymentUri({
   address: merchant.address,
-  paymentId: 'INV-2026-0042', // UTF-8 <= 14 B or 28-char hex
+  paymentId: 'INV-2026-0042', // UTF-8 <= 14 B or 0x + up to 28 even hex digits
 });
 const parsed = parseAudrenPaymentUri(invoiceUri);
 const paymentId14 = parsed.paymentIdBytes ?? encodePaymentId('INV-2026-0042'); // pass to encryptNoteMemo(..., paymentId14)
@@ -63,15 +63,18 @@ const rootsPda = deriveRootsPdaSync(0).address;
 // 4. Zero-indexer sync over ordinary Solana RPC (loop until !res.incomplete)
 const fetchBatch = createSolanaRpcBatchFetcher(rpcUrl);
 const store = new CompactWalletStore(0);
-let synced = false;
-for (let i = 0; i < 10_000; i++) {
-  const res = await syncCompactStoreWithRpc({ store, fvk, fetchBatch });
-  if (!res.incomplete) { synced = true; break; }
+const merchantStore = new CompactWalletStore(0);
+for (const [targetStore, viewKey] of [[store, fvk], [merchantStore, merchFvk]] as const) {
+  let synced = false;
+  for (let i = 0; i < 10_000; i++) {
+    const res = await syncCompactStoreWithRpc({ store: targetStore, fvk: viewKey, fetchBatch });
+    if (!res.incomplete) { synced = true; break; }
+  }
+  if (!synced) throw new Error('Wallet sync incomplete; do not display balance or spend');
 }
-if (!synced) throw new Error('Wallet sync incomplete; do not display balance or spend');
 
-// Match paid invoices by encrypted payment_id using your read-only Mode 2 viewing key (or merchFvk on a merchant store)
-const paidNotes = store.notesByPaymentId(paymentId14, { includeSpent: true });
+// Reconcile paid merchant invoices on merchantStore (synced with read-only Mode 2 merchFvk)
+const paidNotes = merchantStore.notesByPaymentId(paymentId14, { includeSpent: true });
 console.log(keys.address, merchFvk.spendPk.length, poolPda, rootsPda, session.pubkeyBase58, paidNotes.length);
 
 // 5. Same-asset note selection + GlobalRootHistory + decoy-padded witnesses + Mode 1 receipt
@@ -114,7 +117,7 @@ import {
 const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
 
 // 1. Single-asset proof (client-side, 1 call using keys/store/prover from Tab 1):
-//    Prove live unspent >= 20 SOL (omit minThreshold or pass 1n for hidden-asset ownership)
+//    Prove live unspent >= 20 SOL (hidden exact balance for disclosed mint; pass 1n for >= 1 ownership)
 const challenge = generateBalanceProofChallenge(); // or verifier-issued 32-byte challenge
 const { header } = await proveHoldings(prover, {
   keys,
@@ -177,6 +180,112 @@ const { header: vipHeader } = await proveHoldingsForGateway(prover, vipGateway, 
 const authedGateway = new AudrenGatewayClient('https://gateway.myapp.example', {
   holdingsProof: vipHeader,
 });`,
+  },
+  bearer: {
+    tab: 'Bearer Notes (audb1)',
+    file: `packages/sdk · @audren-xyz/sdk@${AUDREN.publishedSdkVersion} on npm (audren-bearer/v1 PQ symmetric portable claim links)`,
+    code: `import {
+  ASSET_MODE_PRIVATE,
+  WSOL_MINT,
+  buildBearerClaimUri,
+  buildBearerClaimWitness,
+  checkBearerClaimability,
+  computeTransactCtxHash,
+  decodeBearerNote,
+  deriveAssetId,
+  deriveBearerSeed,
+  deriveKeysFromSeed,
+  deriveStealthOwner,
+  encodeBearerNote,
+  encryptSelfNoteMemo,
+  inspectBearerNote,
+  prepareBearerNote,
+  type BearerNetwork,
+  type MerklePath4Ary,
+} from '@audren-xyz/sdk';
+import { AudrenWasmProver } from '@audren-xyz/sdk/prover';
+
+// 1. Sender Step A: use fresh CSPRNG secret (or atomically reserved unique bearerIndex) -> PQ memo
+export function prepareBearerGift(params: { masterSeed32?: Uint8Array; uniqueBearerIndex?: number }) {
+  const secret =
+    params.masterSeed32 && params.uniqueBearerIndex !== undefined
+      ? deriveBearerSeed(params.masterSeed32, params.uniqueBearerIndex) // NEVER reuse an index across gifts
+      : crypto.getRandomValues(new Uint8Array(32));
+  const prepared = prepareBearerNote({
+    secret,
+    amount: 50_000_000n, // 0.05 SOL
+    mint: WSOL_MINT,
+    paymentId: 'GIFT-01', // optional <= 14 B encrypted in static on-chain memo
+  });
+  // Public funding (Tag 3 Deposit): pass prepared.stealthOwner, prepared.blinding & prepared.memo106.
+  // Private funding (Tag 5 Transact): prove commitment locally (keep opening off-chain) & pass prepared.memo106.
+  return { secret, prepared };
+}
+
+// 2. Sender Step B: after on-chain confirmation at (poolId, laneId, leafIndex), encode #fragment URI
+export function encodeConfirmedBearerLink(params: {
+  network: BearerNetwork; // must match the cluster where the note confirmed
+  poolId: number;
+  laneId: number;
+  leafIndex: bigint;
+  secret: Uint8Array;
+  baseUrl?: string;
+}) {
+  const token = encodeBearerNote(params);
+  // Share over an E2EE channel; #fragment keeps audb1 out of HTTP logs & Referer (query/path rejected fail-closed)
+  return buildBearerClaimUri(token, params.baseUrl ?? 'https://wallet.example/claim');
+}
+
+// 3. Recipient: 2 decoy-padded owner-aware RPC calls + 1-input PQ self-claim proof (sponsored 0-fee path)
+export async function inspectAndProveBearerClaim(params: {
+  claimUri: string;
+  rpcUrl: string; // cluster must match decoded.network
+  recipientSeed32: Uint8Array;
+  merklePath: MerklePath4Ary;
+  superRoot: Uint8Array | bigint;
+  outLaneId: number;
+  prover: AudrenWasmProver;
+}) {
+  const inspected = await inspectBearerNote(params.claimUri, { rpcUrl: params.rpcUrl });
+  // Sponsored/direct claim uses relayerFee = 0n; for self-paying private claims, set out0.amount = netAmount & out2 = cm2 fee
+  const check = checkBearerClaimability({ inspected, relayerFee: 0n });
+  if (!check.claimable) throw new Error(check.reason ?? 'Bearer note not claimable');
+
+  const decoded = decodeBearerNote(params.claimUri);
+  const recipientKeys = deriveKeysFromSeed(params.recipientSeed32);
+  // Self-claim into your own aud1... vault uses PQ symmetric nk memo (zero X25519) & isolates future spends
+  const selfMemo = encryptSelfNoteMemo(
+    recipientKeys.nkBytes,
+    crypto.getRandomValues(new Uint8Array(32)),
+    check.netAmount,
+    inspected.mint,
+  );
+  const ctxHash = computeTransactCtxHash({
+    poolId: inspected.poolId,
+    outLaneId: params.outLaneId,
+    outputMask: 0b001,
+    assetMode: ASSET_MODE_PRIVATE,
+    unwrapWsol: false,
+    publicAssetId: new Uint8Array(32),
+    publicAmountOut: 0n,
+    relayerFeeAmount: 0n,
+    memosBytes: selfMemo.memo,
+  });
+  const { witness, nullifierPda } = buildBearerClaimWitness({
+    secret: decoded.secret,
+    inspected,
+    merklePath: params.merklePath,
+    superRoot: params.superRoot,
+    ctxHash,
+    out0: {
+      stealthOwner: deriveStealthOwner(recipientKeys.spendPk, selfMemo.tweak),
+      assetId: deriveAssetId(inspected.mint),
+      amount: check.netAmount,
+      blinding: selfMemo.blinding,
+    },
+  });
+  return { inspected, nullifierPda, proof: params.prover.proveJoinsplit(witness), memo: selfMemo.memo };
+}`,
   },
   rust: {
     tab: 'Rust (Cargo)',
@@ -436,10 +545,10 @@ export function DevelopersExperience() {
                   <code>CompactWalletStore</code>. Pin directly via git in <code>Cargo.toml</code>.
                 </p>
                 <ul className={styles.dashList}>
-                  <li>HKDF-SHA256 spend and view keys (Poseidon <code>spend_pk</code> and <code>nk</code>, X25519 view key), sub-accounts &amp; read-only FVK</li>
+                  <li>HKDF-SHA256 spend and view keys (Poseidon <code>spend_pk</code> and <code>nk</code>, X25519 view key), sub-accounts, read-only FVK, <code>audren:</code> payment URIs &amp; <code>audren-bearer/v1</code> PQ bearer notes</li>
                   <li>Native BN254 Groth16 proving over the 4-ary depth-20 global pool</li>
                   <li>All 11 instruction builders + exact <code>ctx_hash</code> transcripts + <code>#![no_std]</code> <code>audren-cpi</code> crate</li>
-                  <li>Full LiteSVM &amp; adversarial DeFi regression test suite included</li>
+                  <li>Full 25-suite LiteSVM &amp; adversarial DeFi regression test suite included</li>
                   <li>Not on crates.io yet: add <code>audren-client</code> as a git dependency pinned to a release tag, plus <code>solana-address</code></li>
                 </ul>
                 <div className={styles.cellFoot}>
@@ -462,7 +571,7 @@ export function DevelopersExperience() {
                   with the exact Rust-compiled <code>audren_circuits.wasm</code> Groth16 prover.
                 </p>
                 <ul className={styles.dashList}>
-                  <li><code>@audren-xyz/sdk</code>: zero-WASM pure-TS BN254 Poseidon, ChaCha20-Poly1305 AEAD (+ PQ self-memos), BIP-350 Bech32m <code>aud1…</code>, <code>CompactWalletStore</code> (with <code>scanRecentNotesTip</code>, <code>planProactiveOpenPages</code>, and <code>excludeNullifiers</code>), Mode 3 live ZK holdings verifier (<code>@noble/curves/bn254</code> + <code>RootCheckpoint</code>), <code>Deposit</code> <code>0x10</code>/<code>0x20</code>, <code>ArchiveRoot</code> Tag 10, Transaction v1, <code>AudrenSwapRouter</code> (Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute + auto best-price racing) &amp; optional <code>AudrenGatewayClient</code> (IDLs on <code>@audren-xyz/sdk/idl</code>, browser Web Worker client on <code>@audren-xyz/sdk/worker</code>)</li>
+                  <li><code>@audren-xyz/sdk</code>: zero-WASM pure-TS BN254 Poseidon, ChaCha20-Poly1305 AEAD (+ PQ self-memos), BIP-350 Bech32m <code>aud1…</code> (<code>isValidAudrenAddress</code> + <code>audren:</code> payment URIs), <code>audren-bearer/v1</code> PQ portable bearer notes (<code>audb1…</code>, <code>#fragment</code>-only URIs, HRW decoy inspection), <code>CompactWalletStore</code> (with <code>scanRecentNotesTip</code>, <code>planProactiveOpenPages</code>, and <code>excludeNullifiers</code>), Mode 3 live ZK holdings verifier (<code>@noble/curves/bn254</code> + <code>RootCheckpoint</code>), <code>Deposit</code> <code>0x10</code>/<code>0x20</code>, <code>ArchiveRoot</code> Tag 10, Transaction v1, <code>AudrenSwapRouter</code> (Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute + automatic 64-account CPI fallback &amp; auto best-price racing) &amp; optional <code>AudrenGatewayClient</code> (IDLs on <code>@audren-xyz/sdk/idl</code>, browser Web Worker client on <code>@audren-xyz/sdk/worker</code>)</li>
                   <li><code>@audren-xyz/sdk/prover</code>: the Rust prover compiled to <code>audren_circuits.wasm</code>, producing the same 192 B proof as native Rust for the same witness and seed</li>
                   <li>Published on npm: install with <code>pnpm add @audren-xyz/sdk@{AUDREN.publishedSdkVersion}</code> (upgrade anytime via <code>pnpm update @audren-xyz/sdk --latest</code>)</li>
                   <li>Cross-SDK LiteSVM tests verify TS WASM proofs directly on sBPFv3 <code>audren.so</code></li>
@@ -489,8 +598,8 @@ export function DevelopersExperience() {
                 </p>
                 <ul className={styles.dashList}>
                   <li>Native local BN254 Groth16 proving on Apple Silicon &amp; iPhone ARM64</li>
-                  <li>103 zero-panic UniFFI exports (87 fallible + 16 infallible): keys, FVK, 15 PDAs, full <code>CompactWalletStore</code> page ingestion/pruning/witness/1-call JoinSplit proving, HRW decoys, 106 B X25519 + PQ self-memo &amp; <code>AUD1RFD1</code> decryption, coin-selection / <code>planMultiNoteSpendFfi</code> (+ <code>excludeNullifiers</code>), Token-2022 helpers, Mode 1 receipt, native 1-call Mode 3 single &amp; multi-asset portfolio ZK holdings proving/verification (+ <code>RootCheckpoint</code>) &amp; 11 ix builders</li>
-                  <li>Build the <code>XCFramework</code> locally with <code>scripts/build-mobile-sdks.sh ios</code>; no remote SwiftPM release yet</li>
+                  <li>118 zero-panic UniFFI exports (100 fallible + 18 infallible): keys, FVK, <code>isValidAudrenAddress</code>, <code>audren:</code> payment URIs, <code>audren-bearer/v1</code> PQ bearer notes (<code>audb1…</code>), 15 PDAs, full <code>CompactWalletStore</code> page ingestion/pruning/witness/1-call JoinSplit proving, HRW decoys, 106 B X25519 + PQ self-memo &amp; <code>AUD1RFD1</code> decryption, coin-selection / <code>planMultiNoteSpendFfi</code> (+ <code>excludeNullifiers</code>), Token-2022 helpers, Mode 1 receipt, native 1-call Mode 3 single &amp; multi-asset portfolio ZK holdings proving/verification (+ <code>RootCheckpoint</code>) &amp; 11 ix builders</li>
+                  <li>For v1.7.2 (118 exports), build <code>AudrenFFI.xcframework</code> locally with <code>scripts/build-mobile-sdks.sh ios</code>; GitHub Release <code>v1.7.0</code> attaches a prebuilt XCFramework matching v1.7.0 (103 exports) only</li>
                   <li>Verified in CI via <code>swift test</code> against <code>spec/test-vectors.json</code></li>
                 </ul>
                 <div className={styles.cellFoot}>
@@ -514,7 +623,7 @@ export function DevelopersExperience() {
                 </p>
                 <ul className={styles.dashList}>
                   <li>Native local BN254 Groth16 proving on Android ARM64 / x86_64 &amp; JVM 21+</li>
-                  <li>Same 103-export FFI surface as Swift: keys, 15 PDAs, full <code>CompactWalletStore</code> page ingestion/pruning/witness/1-call JoinSplit proving, HRW decoys, X25519 + PQ self-memo &amp; <code>AUD1RFD1</code> decryption, coin-selection / <code>planMultiNoteSpendFfi</code> (+ <code>excludeNullifiers</code>), Token-2022 helpers, Mode 1 receipt, native 1-call Mode 3 single &amp; multi-asset portfolio ZK holdings proving/verification (+ <code>RootCheckpoint</code>) &amp; 11 ix builders</li>
+                  <li>Same 118-export FFI surface as Swift: keys, <code>isValidAudrenAddress</code>, <code>audren:</code> payment URIs, <code>audren-bearer/v1</code> PQ bearer notes (<code>audb1…</code>), 15 PDAs, full <code>CompactWalletStore</code> page ingestion/pruning/witness/1-call JoinSplit proving, HRW decoys, X25519 + PQ self-memo &amp; <code>AUD1RFD1</code> decryption, coin-selection / <code>planMultiNoteSpendFfi</code> (+ <code>excludeNullifiers</code>), Token-2022 helpers, Mode 1 receipt, native 1-call Mode 3 single &amp; multi-asset portfolio ZK holdings proving/verification (+ <code>RootCheckpoint</code>) &amp; 11 ix builders</li>
                   <li>Build Android <code>jniLibs</code> locally with <code>scripts/build-mobile-sdks.sh android</code>; no Maven artifact yet</li>
                   <li>Verified in CI via <code>gradle test</code> against <code>spec/test-vectors.json</code></li>
                 </ul>
@@ -543,8 +652,9 @@ export function DevelopersExperience() {
             <p>
               TypeScript and Rust run the full flow: keys → PDAs → ordinary-RPC{' '}
               <code>CompactWalletStore</code> sync → Mode 1/2/3 disclosure &amp; holdings proofs →
-              local Groth16 prover. Swift and Kotlin expose 103 zero-panic UniFFI exports including
-              keys, PDAs, full <code>CompactWalletStore</code> page ingestion, pruning, witness
+              local Groth16 prover. Swift and Kotlin expose 118 zero-panic UniFFI exports including
+              keys, <code>audren:</code> payment URIs, <code>audren-bearer/v1</code> PQ bearer
+              notes, PDAs, full <code>CompactWalletStore</code> page ingestion, pruning, witness
               building, and 1-call JoinSplit proving, memo decryption, Mode 1 receipt export &amp;
               verification, native 1-call Mode 3 holdings proving &amp; verification, instruction
               builders, and native proving from a prepared witness; only HTTP/RPC transport stays in
@@ -680,8 +790,8 @@ export function DevelopersExperience() {
                   and portfolio holdings proofs (<code>holdings-proof</code>,{' '}
                   <code>institutional-audit</code>), and <code>ExecViaEscrow</code> instruction
                   building) across Rust, TypeScript, Swift, and Kotlin, with full ordinary-RPC{' '}
-                  <code>CompactWalletStore</code> sync and Mainnet/Devnet submission examples in
-                  Rust and TypeScript.
+                  <code>CompactWalletStore</code> sync, live swap quoting &amp; <code>audren-bearer/v1</code>{' '}
+                  offline proving, and transaction-building examples in Rust and TypeScript.
                 </p>
                 <ul className={styles.dashList}>
                   <li><code>ExecViaEscrow</code> (Tag 6) supports any compatible PDA-signing Native SOL, SPL, or Token-2022 Solana program CPI (including lossless partial-fill <code>AUD1RFD1</code> refunds via <code>EXEC_FLAG_REFUND_LEFTOVER</code>, zero-output actions via <code>EXEC_FLAG_ZERO_OUTPUT</code>, direct native SOL legs via <code>EXEC_FLAG_NATIVE_SOL_IN</code> / <code>EXEC_EXT_FLAG_NATIVE_SOL_OUT</code>, separate <code>TransferHook</code> accounts via <code>EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS</code>, and input/output gateway fees via <code>EXEC_FLAG_FEE_ON_OUTPUT</code>) with strict pre/post escrow integrity checks.</li>

@@ -2885,7 +2885,7 @@ mod tests {
         let sol_params = ProveHoldingsParams::new(
             WSOL_MINT,
             15_000_000_000,
-            "k256.xyz",
+            "verifier.example",
             chal,
             2_000_000_000,
         )
@@ -2896,7 +2896,7 @@ mod tests {
         let usdc_params = ProveHoldingsParams::new(
             usdc_mint,
             250_000_000,
-            "k256.xyz",
+            "verifier.example",
             chal,
             2_000_000_000,
         );
@@ -2913,7 +2913,7 @@ mod tests {
                 PortfolioHoldingsClaim { mint: WSOL_MINT, min_threshold: 15_000_000_000, max_sub_proofs: None },
                 PortfolioHoldingsClaim { mint: usdc_mint, min_threshold: 250_000_000, max_sub_proofs: None },
             ],
-            "k256.xyz",
+            "verifier.example",
             chal,
         )
         .with_now_unix(1_900_000_000);
@@ -3117,11 +3117,11 @@ mod tests {
 
         // A.5: `prove_threshold_balance_from_store` filters out leaf 2 (>= latest_lane_counts[0] = 2)
         //      so proving 5 SOL picks leaf 0 instead of failing on leaf 2, while proving 20 SOL fails cleanly.
-        let sol_params = ProveHoldingsParams::new(WSOL_MINT, 5_000_000_000, "k256.xyz", chal, 2_000_000_000);
+        let sol_params = ProveHoldingsParams::new(WSOL_MINT, 5_000_000_000, "verifier.example", chal, 2_000_000_000);
         let mut rng_sol = StdRng::from_seed([0xAAu8; 32]);
         let sol_proof = prove_threshold_balance_from_store(&prover, &keys, &store, &rh, &sol_params, &mut rng_sol)
             .expect("leaf 2 ahead of root_history must be skipped so leaf 0 proves cleanly");
-        let sol_params_too_big = ProveHoldingsParams::new(WSOL_MINT, 20_000_000_000, "k256.xyz", chal, 2_000_000_000);
+        let sol_params_too_big = ProveHoldingsParams::new(WSOL_MINT, 20_000_000_000, "verifier.example", chal, 2_000_000_000);
         assert!(
             prove_threshold_balance_from_store(&prover, &keys, &store, &rh, &sol_params_too_big, &mut rng_sol).is_err(),
             "leaf 2 ahead of root_history must not count toward provable threshold"
@@ -3141,7 +3141,7 @@ mod tests {
         assert!(err_zero_sk.to_string().contains("spend_sk"));
 
         // A.2: fail-closed `max_root_age_slots` checks on single-proof verifier
-        let exp_sol = BalanceProofVerifyExpectation::new(WSOL_MINT, 5_000_000_000, "k256.xyz", chal)
+        let exp_sol = BalanceProofVerifyExpectation::new(WSOL_MINT, 5_000_000_000, "verifier.example", chal)
             .with_now_unix(1_900_000_000);
         // None / Some(0) verified_at_slot MUST fail when max_root_age_slots is Some(...)
         assert!(verify_threshold_balance_proof_on_chain(&sol_proof, &exp_sol, &rh_buf, &[false, false], Some(100)).is_err());
@@ -3218,7 +3218,7 @@ mod tests {
         // A.4: Two distinct-mint genuine Groth16 proofs sharing a dummy `nf1` (via identical RNG seed!)
         //      MUST be rejected by BOTH `portfolio_balance_proof_rpc_accounts` AND
         //      `verify_portfolio_holdings_on_chain_with_checkpoints`.
-        let usdc_params = ProveHoldingsParams::new(usdc_mint, 100_000_000, "k256.xyz", chal, 2_000_000_000);
+        let usdc_params = ProveHoldingsParams::new(usdc_mint, 100_000_000, "verifier.example", chal, 2_000_000_000);
         let mut rng_same_seed = StdRng::from_seed([0xAAu8; 32]);
         let usdc_proof_dup_nf1 =
             prove_threshold_balance_from_store(&prover, &keys, &store, &rh, &usdc_params, &mut rng_same_seed)
@@ -3237,7 +3237,7 @@ mod tests {
                 PortfolioHoldingsClaim { mint: WSOL_MINT, min_threshold: 5_000_000_000, max_sub_proofs: None },
                 PortfolioHoldingsClaim { mint: usdc_mint, min_threshold: 100_000_000, max_sub_proofs: None },
             ],
-            "k256.xyz",
+            "verifier.example",
             chal,
         )
         .with_now_unix(1_900_000_000);

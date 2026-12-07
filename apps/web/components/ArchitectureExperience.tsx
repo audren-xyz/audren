@@ -174,12 +174,12 @@ const QUANTUM_MATRIX = [
       'spend_sk, spend_pk, nk, stealth_owner, commitments, nullifiers, and all Merkle leaves use zero elliptic-curve spend keys. Honest depositors can prove ownership of unspent leaves in a frozen Pool #0 snapshot under a future post-quantum proof system (e.g. STARKs).',
   },
   {
-    surface: 'Self-owned memos, decoys & local cache',
-    primitives: 'nk-keyed ChaCha20-Poly1305 · nk HRW decoys · nk-v2 AES-256-GCM · PBKDF2-SHA256',
+    surface: 'Self-owned memos, bearer notes, decoys & local cache',
+    primitives: 'nk-keyed ChaCha20-Poly1305 · audren-bearer/v1 (audb1) · nk HRW decoys · nk-v2 AES-256-GCM · PBKDF2-SHA256',
     status: 'Symmetric / PQ-safe today (v1.6.0+)',
     tone: 'safe',
     detail:
-      'Self-owned deposits, change, dynamic swap outputs, and partial-fill refunds use encryptSelfNoteMemo / prepareDynamicSelfNoteMemo (wire-indistinguishable from X25519 memos, zero X25519 HNDL exposure; third-party deposits to someone else’s aud1 address still use classical X25519 ECDH). Strict HRW decoys, IndexedDB cache (nk-v2), and portable backups are purely hash/symmetric.',
+      'Static self-owned deposits, change, and audren-bearer/v1 portable bearer memos (audb1, #fragment-only transport) use nk-keyed symmetric ChaCha20-Poly1305 whose confidentiality is independent of recipient X25519 ECDH (zero X25519 HNDL; send #audb1 links over an E2EE channel since the fragment holds the 32-byte spending secret). Dynamic swap outputs and partial-fill refunds (AUD1DYN1/AUD1RFD1) use nk-derived XOR masks stamped on-chain, while third-party deposits to someone else’s aud1 address use classical X25519 ECDH. Strict HRW decoys, IndexedDB cache (nk-v2), and portable backups are purely hash/symmetric.',
   },
   {
     surface: 'Edge transport (Web & Gateways)',
@@ -187,15 +187,15 @@ const QUANTUM_MATRIX = [
     status: 'Hybrid PQ live today',
     tone: 'safe',
     detail:
-      'Enforced across audren.xyz, www.audren.xyz, gateway.audren.xyz, and devnet-gateway.audren.xyz with Always Use HTTPS and a non-P-256 P-384 CA chain (Let’s Encrypt YE2 -> Root YE -> ISRG Root X2 via Workers Routes, clearing Chrome’s March 15, 2027 P-256 CA cutoff). Server leaf key remains automated 90-day ECDSA P-256 until Cloudflare rolls out P-384 or Merkle Tree Certificates (Project Quantum Leap, end of 2027).',
+      'Served across audren.xyz, www.audren.xyz, gateway.audren.xyz, and devnet-gateway.audren.xyz with Always Use HTTPS, TLS 1.3 minimum, X25519MLKEM768 preferred for supporting clients (classical X25519 fallback permitted for legacy TLS 1.3 clients), and a non-P-256 P-384 CA chain (Let’s Encrypt YE2 -> Root YE -> ISRG Root X2 via Workers Routes, clearing Chrome’s March 15, 2027 P-256 CA cutoff). Connections negotiating X25519MLKEM768 get hybrid PQ transport protection. Server leaf key remains automated 90-day ECDSA P-256 until Cloudflare rolls out P-384 or Merkle Tree Certificates (Project Quantum Leap, end of 2027).',
   },
   {
     surface: 'Past Groth16 proof privacy',
     primitives: '192 B BN254 Groth16 zero-knowledge property',
-    status: 'Information-theoretic / Perfect ZK',
+    status: 'Formal ZK (with fresh CSPRNG)',
     tone: 'safe',
     detail:
-      'Groth16 is perfect zero-knowledge: past 192 B proofs on Solana reveal zero information about your spend key, spent note, asset, or amount even to an unbounded quantum computer.',
+      'Groth16 provides formal zero-knowledge relative to public transaction fields assuming fresh 32-byte CSPRNG proving randomness (production provers draw OS/WebCrypto randomness; deterministic seeds are test-only): past 192 B proofs on Solana reveal no witness secrets beyond the public statement even to an unbounded quantum computer.',
   },
   {
     surface: 'Gateway API-key authentication',
@@ -203,7 +203,7 @@ const QUANTUM_MATRIX = [
     status: 'Hash-based / PQ-safe today',
     tone: 'safe',
     detail:
-      'Zero elliptic-curve or RSA dependency for operator-to-client Gateway authentication. Under a 256-bit ECC / CNSA 2.0 advisory, prefer AUTH_MODE="apikey" rather than pinning EdDSA or ES256 JWTs.',
+      'Zero elliptic-curve or RSA dependency for client-to-Gateway authentication. Under a 256-bit ECC / CNSA 2.0 advisory, prefer AUTH_MODE="apikey" rather than pinning EdDSA or ES256 JWTs.',
   },
   {
     surface: 'Groth16 proof soundness',
@@ -211,7 +211,7 @@ const QUANTUM_MATRIX = [
     status: 'Classical today · circuit breakers (since v1.6.0)',
     tone: 'classical',
     detail:
-      'Soundness relies on BN254 hardness (wrapping PQ signatures inside BN254 does not fix outer soundness). Protected live on Mainnet Pool #0 by 7 active VaultGuard rolling outflow caps (WSOL 500/100, USDC/USDT/PYUSD/EURC 100k/25k, JitoSOL 500/100, JLP 25k/5k; OutflowCapExceeded = 6033), escalation-only PoolGuardian (9i5Fpw…cYLwV), 1-tx PAUSE_HARD_FREEZE = 2, permissionless TripSoundnessCanary (Tag 9), and mutable upgrade authority until PQ v2.',
+      'Soundness relies on BN254 hardness (wrapping PQ signatures inside BN254 does not fix outer soundness). Protected live on Mainnet Pool #0 by 7 active VaultGuard rolling outflow caps on configured mints (WSOL 500/100, USDC/USDT/PYUSD/EURC 100k/25k, JitoSOL 500/100, JLP 25k/5k; OutflowCapExceeded = 6033), escalation-only PoolGuardian (9i5Fpw…cYLwV), 1-tx PAUSE_HARD_FREEZE = 2, permissionless TripSoundnessCanary (Tag 9), and mutable upgrade authority until PQ v2.',
   },
   {
     surface: 'Third-party recipient memos',
@@ -219,7 +219,7 @@ const QUANTUM_MATRIX = [
     status: 'Classical HNDL boundary',
     tone: 'classical',
     detail:
-      'Breaking X25519 exposes only third-party recipient memo plaintexts (amount, mint, payment_id, tweak, blinding). It never recovers spend_sk, nk, note spend authority, v1.6.0+ self-memos, HRW decoy sets, or nk-v2 IndexedDB caches.',
+      'Breaking X25519 exposes only third-party recipient memos: decrypting the memo plaintext (amount, mint, version, flags, payment_id) and re-deriving tweak and blinding. It never recovers spend_sk, nk, note spend authority, v1.6.0+ static self-memos, HRW decoy sets, or nk-v2 IndexedDB caches.',
   },
   {
     surface: 'Solana L1 & Gateway signatures',
@@ -739,12 +739,13 @@ export function ArchitectureExperience() {
                 <h2>Post-quantum security, clear boundaries, and what to do today.</h2>
               </div>
               <p>
-                Last reviewed: 2026-12-05. Audren is not fully post-quantum yet, and we draw an
+                Last reviewed: 2026-12-07. Audren is not fully post-quantum yet, and we draw an
                 exact line between what is already protected today (hash-based note ownership,
-                v1.6.0+ symmetric self-memos, hybrid PQ edge TLS on a P-384 CA chain, perfect-ZK
-                proof privacy, and SHA-256 Gateway API-key auth) and what remains classical (BN254
-                proof soundness, third-party X25519 memos, classical edge leaf certs, and Solana L1
-                Ed25519 signatures).
+                v1.6.0+ symmetric self-memos and v1.7.2 audren-bearer/v1 portable bearer notes,
+                hybrid PQ edge TLS on a P-384 CA chain, perfect-ZK proof privacy, and SHA-256
+                Gateway API-key auth) and what remains classical (BN254 proof soundness,
+                third-party X25519 memos, classical edge leaf certs, and Solana L1 Ed25519
+                signatures).
               </p>
             </div>
 
@@ -904,8 +905,8 @@ export function ArchitectureExperience() {
               <p>
                 Call the permissionless program directly via its published Codama and Anchor IDLs,
                 or use our optional Rust, TypeScript (+ WASM prover), Swift (iOS), or Kotlin
-                (Android) SDK (103 zero-panic UniFFI exports: 87 fallible + 16 infallible), all four
-                verified byte-for-byte against <code>spec/test-vectors.json</code>.
+                (Android) SDK (118 zero-panic UniFFI exports: 100 fallible + 18 infallible), all
+                four verified byte-for-byte against <code>spec/test-vectors.json</code>.
               </p>
             </div>
             <div className={styles.closingActions}>

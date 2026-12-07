@@ -670,13 +670,16 @@ pub fn parse_audren_payment_uri(raw_input: &str) -> Result<ParsedAudrenPaymentUr
             "payment URI must be a non-empty string",
         ));
     }
-    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("audren:") {
+    let Some(rest_all) = trimmed
+        .get(..7)
+        .filter(|p| p.eq_ignore_ascii_case("audren:"))
+        .and_then(|_| trimmed.get(7..))
+    else {
         return Err(ClientError::InvalidEncoding(
             "payment URI must start with audren:",
         ));
-    }
-    let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
-    let rest = &without_frag[7..];
+    };
+    let rest = rest_all.split('#').next().unwrap_or(rest_all);
     let (raw_addr, query_opt) = match rest.find('?') {
         Some(idx) => (&rest[..idx], Some(&rest[idx + 1..])),
         None => (rest, None),
@@ -2249,5 +2252,22 @@ mod tests {
         let mask_snippet = format!("{:?}", &prep.dyn_mask_72[..8]);
         assert!(!dbg.contains(&mask_snippet));
         drop(prep);
+    }
+
+    #[test]
+    fn parse_payment_uri_never_panics_on_multibyte_utf8_boundaries() {
+        for bad in [
+            "€€€€€€€€",
+            "🔥🔥🔥",
+            "a€€€€€",
+            "ab€€€€€",
+            "audren:€€€",
+            "AUDREN:🔥?amount=1",
+        ] {
+            assert!(
+                parse_audren_payment_uri(bad).is_err(),
+                "must return Err without panicking for {bad:?}"
+            );
+        }
     }
 }
