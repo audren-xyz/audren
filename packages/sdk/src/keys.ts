@@ -340,19 +340,42 @@ export function parseAudrenPaymentUri(rawInput: string): ParsedAudrenPaymentUri 
     throw new RangeError('Payment URI must start with audren: or https://');
   }
 
+  const getSingleParam = (name: string): string | undefined => {
+    const all = params.getAll(name);
+    if (all.length > 1) {
+      throw new RangeError(`Duplicate "${name}" parameter in Audren payment URI`);
+    }
+    return all[0]?.trim() || undefined;
+  };
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    const toVals = params.getAll('to');
+    const addrVals = params.getAll('address');
+    if (toVals.length > 1 || addrVals.length > 1 || (toVals.length > 0 && addrVals.length > 0)) {
+      throw new RangeError('Duplicate recipient address parameter in Audren payment URI');
+    }
+  }
+
   const parsedAddr = parseAudrenAddress(rawAddress);
   const address = formatAudrenAddress(parsedAddr.spendPk, parsedAddr.viewPk);
   const out: ParsedAudrenPaymentUri = { address };
 
-  const mintRaw = params.get('mint')?.trim();
+  const mintRaw = getSingleParam('mint');
   if (mintRaw) {
     out.mint = base58Encode(toPubkeyBytes(mintRaw));
   }
-  const amountRaw = params.get('amount')?.trim();
+  const amountRaw = getSingleParam('amount');
   if (amountRaw) {
     out.amount = parseOptionalPositiveU64(amountRaw);
   }
-  const pidParam = params.get('paymentId')?.trim() || params.get('memo')?.trim() || '';
+  const pidVals = params.getAll('paymentId');
+  const memoVals = params.getAll('memo');
+  const pidTrimmed = pidVals[0]?.trim() || '';
+  const memoTrimmed = memoVals[0]?.trim() || '';
+  if (pidVals.length > 1 || memoVals.length > 1 || (pidTrimmed && memoTrimmed)) {
+    throw new RangeError('Duplicate paymentId/memo parameter in Audren payment URI');
+  }
+  const pidParam = pidTrimmed || memoTrimmed;
   if (pidParam) {
     const pid = encodePaymentId(pidParam);
     if (!isZeroPaymentId(pid)) {
@@ -360,7 +383,7 @@ export function parseAudrenPaymentUri(rawInput: string): ParsedAudrenPaymentUri 
       out.paymentIdDisplay = formatPaymentId(pid) ?? undefined;
     }
   }
-  const labelRaw = params.get('label')?.trim();
+  const labelRaw = getSingleParam('label');
   if (labelRaw) {
     if (labelRaw.length > 64 || /[\x00-\x1f\x7f]/.test(labelRaw)) {
       throw new RangeError('Payment URI label must be <= 64 printable characters');

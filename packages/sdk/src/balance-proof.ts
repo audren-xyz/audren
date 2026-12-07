@@ -2659,7 +2659,9 @@ async function defaultFetchMultipleAccounts(
       );
     }
     const results: Array<Uint8Array | null> = [];
-    let maxSlot: bigint | null = null;
+    // Conservatively report the earliest context slot across chunks so callers never assume
+    // a note read in an earlier batch was still unspent at a later batch's slot.
+    let minSlot: bigint | null = null;
     let allChunksHaveSlot = true;
     for (let offset = 0; offset < addresses.length; offset += MAX_RPC_MULTIPLE_ACCOUNTS) {
       const slice = addresses.slice(offset, offset + MAX_RPC_MULTIPLE_ACCOUNTS);
@@ -2673,12 +2675,12 @@ async function defaultFetchMultipleAccounts(
       );
       if (chunk.contextSlot === null) {
         allChunksHaveSlot = false;
-      } else if (maxSlot === null || chunk.contextSlot > maxSlot) {
-        maxSlot = chunk.contextSlot;
+      } else if (minSlot === null || chunk.contextSlot < minSlot) {
+        minSlot = chunk.contextSlot;
       }
       results.push(...chunk.accounts);
     }
-    return { contextSlot: allChunksHaveSlot ? maxSlot : null, accounts: results };
+    return { contextSlot: allChunksHaveSlot ? minSlot : null, accounts: results };
   } finally {
     if (timer !== null) clearTimeout(timer);
     callerSignal?.removeEventListener('abort', onCallerAbort);

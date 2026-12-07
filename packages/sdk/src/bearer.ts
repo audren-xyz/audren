@@ -15,7 +15,10 @@
  *   segments to eliminate HTTP log, `Referer`, and messaging unfurl-bot theft.
  * - **Deterministic HRW decoy-padded inspection:** Plans lexicographically sorted batches for
  *   `[SubtreePage, MemoPage, ...decoys]` and `[NullifierPDA, ...decoy_nf_pdas]` keyed on
- *   `deriveDecoyKey(nk)` to prevent RPC metadata & set-intersection leaks.
+ *   `deriveDecoyKey(nk)` to resist single-account RPC lookups and cross-inspection set-intersection
+ *   leaks (note: for nonzero historical `seq > 0` pages, historical decoys draw from `seq < targetSeq`
+ *   in the same lane while cross-lane decoys pad page 0, so full lane-sync privacy still requires
+ *   syncing the full pool via `syncCompactStoreWithRpc`).
  * - **Exact `NullifierPDA` spent semantics:** On Audren `v1.7.0`, spent `NullifierPDA` sentinels
  *   are `0 B` accounts owned by `AUDREN_PROGRAM_ID`. `inspectBearerNote` filters strictly by
  *   `owner === programId` (mapping 1-lamport SystemProgram dust to `'unclaimed'` and `0 B`

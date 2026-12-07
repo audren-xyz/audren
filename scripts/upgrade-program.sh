@@ -728,7 +728,8 @@ with zipfile.ZipFile(xc_zip) as zf:
                 out_lib = Path(td) / Path(lib).name
                 out_lib.write_bytes(zf.read(lib))
                 nm_out = subprocess.check_output([nm_bin, "-gU", str(out_lib)], text=True, errors="ignore")
-                lib_syms = set(re.findall(r"\buniffi_audren_ffi_fn_func_\w+\b", nm_out))
+                # Match both Apple Mach-O (`_uniffi_...`) and ELF (`uniffi_...`) exported symbols.
+                lib_syms = set(re.findall(r"(?<![A-Za-z0-9_])_?(uniffi_audren_ffi_fn_func_\w+)\b", nm_out))
                 if not expected_syms.issubset(lib_syms):
                     missing = sorted(expected_syms - lib_syms)
                     sys.exit(

@@ -1022,6 +1022,12 @@ export async function proveHoldingsForGateway(
       (gateway && typeof gateway === 'object' && typeof (gateway as { baseUrl?: unknown }).baseUrl === 'string'
         ? (gateway as { baseUrl: string }).baseUrl
         : undefined);
+    if (!gwUrl && !options.allowCrossDomainVerifier) {
+      throw new AudrenBalanceProofError(
+        'INVALID_FORMAT',
+        `Cannot verify origin binding for Gateway verifierDomain "${verifierDomain}": pass gatewayUrl, expectedVerifierDomain, an AudrenGatewayClient with baseUrl, or allowCrossDomainVerifier: true`,
+      );
+    }
     if (gwUrl && !options.allowCrossDomainVerifier && !isGatewayVerifierDomainAllowed(gwUrl, verifierDomain)) {
       throw new AudrenBalanceProofError(
         'INVALID_FORMAT',
@@ -1079,22 +1085,61 @@ export async function proveHoldingsForGateway(
     );
   }
 
-  const defaultTtlSec = hasValidBucket
+  const advertisedMaxAgeSec =
+    typeof gate.maxProofAgeSec === 'number' &&
+    Number.isSafeInteger(gate.maxProofAgeSec) &&
+    gate.maxProofAgeSec > 0
+      ? gate.maxProofAgeSec
+      : undefined;
+  const advertisedMaxSubProofs =
+    typeof gate.maxSubProofs === 'number' &&
+    Number.isSafeInteger(gate.maxSubProofs) &&
+    gate.maxSubProofs >= 1
+      ? gate.maxSubProofs
+      : undefined;
+
+  let defaultTtlSec = hasValidBucket
     ? Math.max(60, Math.min(900, Math.floor(gate.challengeBucketSec as number)))
     : 900;
+  if (advertisedMaxAgeSec !== undefined && defaultTtlSec > advertisedMaxAgeSec) {
+    defaultTtlSec = advertisedMaxAgeSec;
+  }
 
   let expiryOpts: { expiresAtUnix?: bigint; ttlSec?: number } = {};
-  if (options.expiresAtUnix === undefined) {
+  if (options.expiresAtUnix !== undefined) {
+    if (advertisedMaxAgeSec !== undefined) {
+      const requestedAge = BigInt(options.expiresAtUnix) - BigInt(effectiveNowSec);
+      if (requestedAge > BigInt(advertisedMaxAgeSec)) {
+        throw new AudrenBalanceProofError(
+          'INVALID_FORMAT',
+          `Requested expiresAtUnix exceeds Gateway policy.holdingsGate.maxProofAgeSec (${advertisedMaxAgeSec}s)`,
+        );
+      }
+    }
+  } else {
+    const effectiveTtl =
+      options.ttlSec !== undefined && Number.isSafeInteger(options.ttlSec) && options.ttlSec > 0
+        ? options.ttlSec
+        : defaultTtlSec;
+    if (advertisedMaxAgeSec !== undefined && effectiveTtl > advertisedMaxAgeSec) {
+      throw new AudrenBalanceProofError(
+        'INVALID_FORMAT',
+        `Requested ttlSec (${effectiveTtl}s) exceeds Gateway policy.holdingsGate.maxProofAgeSec (${advertisedMaxAgeSec}s)`,
+      );
+    }
     if (options.nowUnixSec !== undefined) {
-      const ttl =
-        options.ttlSec !== undefined && Number.isSafeInteger(options.ttlSec) && options.ttlSec > 0
-          ? options.ttlSec
-          : defaultTtlSec;
-      expiryOpts = { expiresAtUnix: BigInt(effectiveNowSec + ttl) };
+      expiryOpts = { expiresAtUnix: BigInt(effectiveNowSec + effectiveTtl) };
     } else if (options.ttlSec === undefined) {
       expiryOpts = { ttlSec: defaultTtlSec };
     }
   }
+
+  const effectiveMaxSubProofs =
+    advertisedMaxSubProofs !== undefined
+      ? options.maxSubProofs !== undefined
+        ? Math.min(options.maxSubProofs, advertisedMaxSubProofs)
+        : advertisedMaxSubProofs
+      : options.maxSubProofs;
 
   const res = await proveHoldings(prover, {
     ...options,
@@ -1104,6 +1149,7 @@ export async function proveHoldingsForGateway(
     minThreshold,
     verifierDomain,
     challenge,
+    ...(effectiveMaxSubProofs !== undefined ? { maxSubProofs: effectiveMaxSubProofs } : {}),
     ...expiryOpts,
   });
   return { ...res, policy: gate };

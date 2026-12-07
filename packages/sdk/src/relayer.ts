@@ -188,6 +188,10 @@ export interface HoldingsGatePolicyInfo {
   challengeBucketSec: number | null;
   grantFeeExempt: boolean;
   tierLabel?: string;
+  maxSubProofs?: number;
+  maxProofAgeSec?: number | null;
+  maxRootAgeSlots?: string | null;
+  commitment?: 'confirmed' | 'finalized';
 }
 
 const MULTI_TENANT_PUBLIC_SUFFIXES = new Set([
@@ -392,7 +396,7 @@ export interface RelaySubmitRequest {
 
 export interface RelaySubmitResponse {
   ok?: boolean;
-  /** `'confirmed'` on HTTP 200; `'sent_unconfirmed'` on HTTP 202 when broadcast succeeded but confirmation timed out. */
+  /** `'confirmed'` on HTTP 200; `'sent_unconfirmed'` on HTTP 202 when broadcast confirmation timed out or upstream transport returned an ambiguous result (tx may still land or expire). */
   status?: 'confirmed' | 'sent_unconfirmed';
   signature: string;
   cluster: RelayCluster;

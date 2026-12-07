@@ -15,6 +15,7 @@ import {
   AUTO_OPEN_NF_REM_THRESHOLD,
   AUTO_OPEN_SUBROOT_SLOT_THRESHOLD,
   AUTO_OPEN_SUBTREE_REM_THRESHOLD,
+  AudrenBalanceProofError,
   AudrenGatewayClient,
   AudrenGatewayError,
   AudrenSwapRouter,
@@ -15130,4 +15131,69 @@ test('SDK v1.6.5 hardening: transact validation, tryDecode/fetch guards, ExecVia
       `priorityFeeLamports must reject ${String(invalidFee)}`,
     );
   }
+});
+
+test('v1.7.4 fresh-eyes regressions: parseAudrenPaymentUri rejects duplicate params & proveHoldingsForGateway enforces origin binding and maxProofAgeSec', async () => {
+  const keys = deriveKeysFromSeed(new Uint8Array(32).fill(0x55));
+  const addr = keys.address;
+
+  // Duplicate query parameters must fail closed (matching Rust audren-client)
+  assert.throws(
+    () => parseAudrenPaymentUri(`audren:${addr}?amount=1000&amount=2000`),
+    /Duplicate "amount"/,
+  );
+  assert.throws(
+    () => parseAudrenPaymentUri(`audren:${addr}?mint=${WSOL_MINT}&mint=${WSOL_MINT}`),
+    /Duplicate "mint"/,
+  );
+  assert.throws(
+    () => parseAudrenPaymentUri(`audren:${addr}?paymentId=INV-1&memo=INV-2`),
+    /Duplicate paymentId\/memo/,
+  );
+  assert.throws(
+    () => parseAudrenPaymentUri(`https://audren.xyz/demo/?to=${addr}&address=${addr}`),
+    /Duplicate recipient address/,
+  );
+
+  // proveHoldingsForGateway MUST refuse prefetched gatewayInfo when neither gatewayUrl nor expectedVerifierDomain nor allowCrossDomainVerifier is supplied
+  const fakeInfo = {
+    ok: true,
+    cluster: 'mainnet',
+    programId: AUDREN_PROGRAM_ID,
+    policy: {
+      holdingsGate: {
+        mode: 'sponsor_if_proven',
+        mint: WSOL_MINT,
+        minThreshold: '1000000000',
+        verifierDomain: 'vip.gateway.example',
+        poolId: 0,
+        requireExpiry: true,
+        challengeBucketSec: 3600,
+        maxProofAgeSec: 120,
+        maxSubProofs: 1,
+        grantFeeExempt: true,
+        tierLabel: 'VIP',
+      },
+    },
+  };
+  const dummyProver = { proveJoinsplit: () => { throw new Error('should fail before proving'); } };
+  await assert.rejects(
+    () =>
+      proveHoldingsForGateway(dummyProver, fakeInfo, {
+        keys,
+        store: new CompactWalletStore(0),
+      }),
+    (err) => err instanceof AudrenBalanceProofError && /origin binding/i.test(err.message),
+  );
+  // Explicit ttlSec exceeding Gateway maxProofAgeSec must fail BEFORE invoking prover
+  await assert.rejects(
+    () =>
+      proveHoldingsForGateway(dummyProver, fakeInfo, {
+        keys,
+        store: new CompactWalletStore(0),
+        gatewayUrl: 'https://vip.gateway.example',
+        ttlSec: 300,
+      }),
+    (err) => err instanceof AudrenBalanceProofError && /maxProofAgeSec/i.test(err.message),
+  );
 });
