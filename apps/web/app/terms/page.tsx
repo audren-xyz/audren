@@ -227,6 +227,15 @@ export default function TermsPage() {
                     </td>
                   </tr>
                   <tr>
+                    <td><span className={styles.tableLead}>Published TypeScript SDK (npm, latest client release)</span></td>
+                    <td><code>@audren-xyz/sdk@{AUDREN.publishedSdkVersion}</code></td>
+                    <td>
+                      <a href={`https://www.npmjs.com/package/@audren-xyz/sdk/v/${AUDREN.publishedSdkVersion}`} target="_blank" rel="noreferrer" className={styles.textLink}>
+                        npm <ArrowUpRight size={12} />
+                      </a>
+                    </td>
+                  </tr>
+                  <tr>
                     <td><span className={styles.tableLead}>Canonical Program IDL PDA</span></td>
                     <td><code>{AUDREN.idlPda}</code></td>
                     <td>

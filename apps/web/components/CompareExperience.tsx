@@ -69,7 +69,7 @@ const MODE_META: Record<
   holdings: {
     label: 'Prove holdings & receipts',
     headline: 'Proving you hold an asset or minimum balance (≥ X) without doxxing your wallet',
-    note: 'Mode 3 live zero-knowledge proofs of holdings let you prove hidden-asset ownership (≥ 1 unit) or a minimum balance (such as ≥ 20 SOL or ≥ 10,000 USDC) off-chain with zero Solana transaction fees and zero spending risk: verified in pure JS (~30 ms, no WASM) plus 1 Solana RPC check confirming the backing notes are still unspent. Privacy caveat: checking live unspentness shares the backing note spend marks (nullifiers) with the verifier, so rotating the note via a private self-transfer later isolates future spends.',
+    note: 'Mode 3 live zero-knowledge proofs of holdings let you prove ownership of a chosen token (≥ 1 unit, exact amount hidden) or a minimum balance (such as ≥ 20 SOL or ≥ 10,000 USDC) off-chain with zero Solana transaction fees and zero spending risk: verified in pure JS (~30 ms, no WASM) plus 1 Solana RPC check confirming the backing notes are still unspent. Privacy caveat: checking live unspentness shares the backing note spend marks (nullifiers) with the verifier, so rotating the note via a private self-transfer later isolates future spends.',
     col5Header: 'Verification & capabilities',
     rows: [
       {
@@ -152,7 +152,7 @@ const MODE_META: Record<
         senderRecipient: { text: 'Depositor wallet and exit recipient public; the exit proof hides which note was spent', state: 'partial' },
         token: { text: 'Public at entry & exit', state: 'public' },
         amount: { text: 'Public at entry & exit (change hidden)', state: 'public' },
-        assets: 'SOL (WSOL), classic SPL, Token-2022 · zero protocol fee · issuer freeze / delegate controls apply to the shared vault · permanent rent ~0.0007–0.0036 SOL/tx · full exits incl. atomic WSOL unwrap stay open during PAUSE_SOFT (halted only under PAUSE_HARD_FREEZE)',
+        assets: 'SOL (WSOL), classic SPL, transferable Token-2022 · zero protocol fee · issuer freeze / delegate controls apply to the shared vault · permanent rent ~0.0007–0.0036 SOL/tx · full exits incl. atomic WSOL unwrap bypass PAUSE_SOFT (subject to per-mint VaultGuard token-bucket caps; halted under PAUSE_HARD_FREEZE)',
       },
     ],
   },
@@ -235,7 +235,7 @@ const PEER_COMPARISONS: readonly PeerComparison[] = [
       },
       {
         label: 'Balance & holdings proofs',
-        text: 'Helius Privacy Rings has no standardized off-chain threshold proof across SOL, SPL, and Token-2022 without building a custom circuit. Audren ships built-in Mode 3 live zero-knowledge proofs of holdings (≥ X or hidden asset) verified in ~30 ms in pure JS plus one Solana RPC check, alongside Mode 1 receipts and Mode 2 read-only viewing keys.',
+        text: 'Helius Privacy Rings has no standardized off-chain threshold proof across SOL, SPL, and Token-2022 without building a custom circuit. Audren ships built-in Mode 3 live zero-knowledge proofs of holdings (≥ X or token ownership with amount hidden) verified in ~30 ms in pure JS plus one Solana RPC check, alongside Mode 1 receipts and Mode 2 read-only viewing keys.',
       },
       {
         label: 'Fees, instant spendability & exits',
@@ -268,7 +268,7 @@ const PEER_COMPARISONS: readonly PeerComparison[] = [
       },
       {
         label: 'Balance & holdings proofs',
-        text: 'Privacy Cash focuses on shielded deposits and withdrawals without a built-in standardized threshold-balance proof protocol. Audren adds free off-chain Mode 3 live holdings proofs (≥ X or hidden asset, verified against live Solana state in ~30 ms) plus single-payment receipts and read-only viewing keys.',
+        text: 'Privacy Cash focuses on shielded deposits and withdrawals without a built-in standardized threshold-balance proof protocol. Audren adds free off-chain Mode 3 live holdings proofs (≥ X or token ownership with amount hidden, verified against live Solana state in ~30 ms) plus single-payment receipts and read-only viewing keys.',
       },
       {
         label: 'Sync & local state',
@@ -299,7 +299,7 @@ const PEER_COMPARISONS: readonly PeerComparison[] = [
       },
       {
         label: 'Proof system & setup',
-        text: 'Monero uses ring signatures with no trusted setup and Zcash Orchard uses Halo 2 with no trusted setup. Audren uses one frozen 17,861-R1CS BN254 Groth16 circuit (Hermez Powers of Tau + Audren’s two-contribution BGM17 Phase 2) so proofs stay 192 B and verify via Solana’s native alt_bn128 syscalls.',
+        text: 'Monero uses ring signatures with no trusted setup and Zcash Orchard uses Halo 2 with no trusted setup. Audren uses one frozen 17,861-R1CS BN254 Groth16 circuit (Hermez Perpetual Powers of Tau with 54 contributions plus a beacon + Audren’s two-contribution BGM17 Phase 2) so proofs stay 192 B and verify via Solana’s native alt_bn128 syscalls.',
       },
       {
         label: 'Production track record',

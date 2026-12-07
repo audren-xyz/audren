@@ -395,7 +395,7 @@ export async function sendPrivateTransfer(params: {
       ? parseAudrenAddress(feeQuote.feeShieldedAddress)
       : null;
   // When cm2 is a zero-value dummy padding output, seal m2 to an ephemeral throwaway view key
-  // (never to `keys.viewPk` or the recipient's view key); any 1-in-65,536 view-tag collision fails AEAD decryption.
+  // (never to `keys.viewPk` or the recipient's view key); any ~1-in-32,768 dual-branch view-tag collision (1-in-65,536 per branch) fails AEAD decryption.
   const m2ViewPk = feeTarget
     ? feeTarget.viewPk
     : deriveKeysFromSeed(crypto.getRandomValues(new Uint8Array(32))).viewPk;
@@ -916,7 +916,7 @@ export async function inspectAndProveBearerClaim(params: {
 
   const decoded = decodeBearerNote(params.claimUri);
   const recipientKeys = deriveKeysFromSeed(params.recipientSeed32);
-  // Claiming into your own aud1... vault uses PQ symmetric nk memo (zero X25519) & isolates subsequent spends
+  // Claiming into your own aud1... vault uses PQ symmetric nk memo (no recipient X25519 ECDH) & isolates subsequent spends
   const selfMemo = encryptSelfNoteMemo(
     recipientKeys.nkBytes,
     crypto.getRandomValues(new Uint8Array(32)),

@@ -60,7 +60,7 @@
 
 ### 2.3 For Self-Hosted Gateway & RPC Operators
 
-1. **Enforce `TLS 1.3` + `X25519MLKEM768` (RFC 10024), disable `TLS 1.2` `kRSA`, and eliminate `P-256` intermediate CAs before March 15, 2027.**  
+1. **Enforce Minimum `TLS 1.3` with hybrid `X25519MLKEM768` (RFC 10024) preferred for supporting clients (classical `X25519` TLS 1.3 fallback permitted), disable `TLS 1.2` `kRSA`, and eliminate `P-256` intermediate CAs before March 15, 2027.**
    Chrome stops trusting `ECDSA P-256` CA keys (such as Google Trust Services `WE1`) on **March 15, 2027**. On Cloudflare Workers, note that `custom_domain: true` can auto-provision `Google Trust Services` `WE1` (`P-256` intermediate) managed packs that override zone Universal SSL; route hostnames via **Workers Routes (`<host>/*` + proxied `AAAA 100::`)** over **Let's Encrypt Universal SSL (`YE1`/`YE2` `P-384` intermediate)** (or an equivalent non-P-256 CA chain), enable `Always Use HTTPS`, and verify edge chains regularly with OpenSSL 3 ([Section 5.1](#51-edge-tls-configuration--openssl-3-verification)).
 2. **Choose quantum-resilient inbound authentication under 256-bit ECC guidance.**  
    For `audren-xyz/gateway`, prefer **`AUTH_MODE="apikey"`** (constant-time `SHA-256`, zero ECC/RSA) or `RSA-3072+` `RS256` during any 256-bit ECC advisory. **Never** pin `P-256` edge certs or restrict JWTs to `EdDSA`/`ES256` when responding to a 256-bit ECC advisory (see the **T1 vs. T3 Guardrail** in [Section 5](#5-threat-scenarios--operator-playbooks)).

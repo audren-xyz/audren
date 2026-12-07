@@ -253,7 +253,7 @@ export async function inspectAndProveBearerClaim(params: {
 
   const decoded = decodeBearerNote(params.claimUri);
   const recipientKeys = deriveKeysFromSeed(params.recipientSeed32);
-  // Self-claim into your own aud1... vault uses PQ symmetric nk memo (zero X25519) & isolates future spends
+  // Self-claim into your own aud1... vault uses PQ symmetric nk memo (no recipient X25519 ECDH) & isolates future spends
   const selfMemo = encryptSelfNoteMemo(
     recipientKeys.nkBytes,
     crypto.getRandomValues(new Uint8Array(32)),
@@ -459,7 +459,7 @@ export function DevelopersExperience() {
 
           <div className={styles.heroMetaStrip}>
             <div className={styles.heroMetaCell}>
-              <span>Program ID ({AUDREN.deployedReleaseTag})</span>
+              <span>Program ({AUDREN.deployedReleaseTag}) · SDK (v{AUDREN.publishedSdkVersion})</span>
               <span className={`${styles.heroMetaValue} mono`}>
                 <a href={explorerAddress(AUDREN.programId, 'verified-build')} target="_blank" rel="noreferrer">
                   {AUDREN.programId.slice(0, 12)}…{AUDREN.programId.slice(-6)} <ArrowUpRight size={11} />
@@ -599,7 +599,7 @@ export function DevelopersExperience() {
                 <ul className={styles.dashList}>
                   <li>Native local BN254 Groth16 proving on Apple Silicon &amp; iPhone ARM64</li>
                   <li>118 zero-panic UniFFI exports (100 fallible + 18 infallible): keys, FVK, <code>isValidAudrenAddress</code>, <code>audren:</code> payment URIs, <code>audren-bearer/v1</code> PQ bearer notes (<code>audb1…</code>), 15 PDAs, full <code>CompactWalletStore</code> page ingestion/pruning/witness/1-call JoinSplit proving, HRW decoys, 106 B X25519 + PQ self-memo &amp; <code>AUD1RFD1</code> decryption, coin-selection / <code>planMultiNoteSpendFfi</code> (+ <code>excludeNullifiers</code>), Token-2022 helpers, Mode 1 receipt, native 1-call Mode 3 single &amp; multi-asset portfolio ZK holdings proving/verification (+ <code>RootCheckpoint</code>) &amp; 11 ix builders</li>
-                  <li>For v1.7.2 (118 exports), build <code>AudrenFFI.xcframework</code> locally with <code>scripts/build-mobile-sdks.sh ios</code>; GitHub Release <code>v1.7.0</code> attaches a prebuilt XCFramework matching v1.7.0 (103 exports) only</li>
+                  <li>For v1.7.2 (118 exports), build <code>AudrenFFI.xcframework</code> locally with <code>scripts/build-mobile-sdks.sh ios</code>; GitHub Release <code>v1.7.0</code> attaches a prebuilt XCFramework matching the v1.7.0/v1.7.1 103-export ABI</li>
                   <li>Verified in CI via <code>swift test</code> against <code>spec/test-vectors.json</code></li>
                 </ul>
                 <div className={styles.cellFoot}>
@@ -822,7 +822,7 @@ export function DevelopersExperience() {
                 <ul className={styles.dashList}>
                   <li>Persist <code>CompactWalletStore</code> locally (IndexedDB / mobile disk) with an optional birthday slot so recovery skips pages closed before the wallet existed.</li>
                   <li>Back up the encrypted 32-byte master seed (PBKDF2-SHA256 600k + AES-256-GCM); lost spend keys cannot be recovered by any operator, and portable backups preserve access across future Solana PQ wallet migrations.</li>
-                  <li>Use Audren (v1.6.0+) post-quantum symmetric self-memos (<code>encryptSelfNoteMemo</code> / <code>prepareDynamicSelfNoteMemo</code>) for all self-owned deposits, change, swap outputs, and refunds, keep default <code>strict</code> <code>nk</code>-keyed HRW decoys enabled, and wire <code>VaultGuard</code> / <code>PoolGuardian</code> / <code>TripSoundnessCanary</code> handling per <code>docs/CRYPTOGRAPHIC_RESPONSE.md</code>.</li>
+                  <li>Use Audren (v1.6.0+) post-quantum symmetric self-memos (<code>encryptSelfNoteMemo</code> for static AEAD deposits/change and <code>prepareDynamicSelfNoteMemo</code> for on-chain XOR-masked swap outputs and refunds), keep default <code>strict</code> <code>nk</code>-keyed HRW decoys enabled, and wire <code>VaultGuard</code> / <code>PoolGuardian</code> / <code>TripSoundnessCanary</code> handling per <code>docs/CRYPTOGRAPHIC_RESPONSE.md</code>.</li>
                   <li>Surface clear UX notices that deposits, withdrawals, DeFi CPI legs, and session wallet positions remain public on Solana.</li>
                   <li>Fetch <code>GlobalRootHistory</code> via <code>fetchGlobalRootHistory({'{'} poolId: 0, rpcUrl, requiredNotes: notes {'}'})</code> (finalized-first with confirmed fallback for instant spendability upon confirmation, target ~150ms under Alpenglow; or call <code>selectRootSnapshotForNotes</code> on decoded history), and prepend <code>buildAutoOpenPageInstructions</code> on direct transactions with calibrated tight CU limits.</li>
                   <li>Gateways (<code>audren-gateway/v1</code>) are strictly optional: submit via Direct Self-Pay, fund a one-time burner wallet (from an external SOL source or a one-time <code>WITHDRAW_FLAG_UNWRAP_WSOL</code> withdrawal paid by an already-funded wallet or Gateway) for subsequent zero-gateway spends, or deploy your own Gateway with custom monetization and compliance hooks.</li>

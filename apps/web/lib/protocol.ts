@@ -584,7 +584,7 @@ export const MEASURED_CU_ROWS = [
     cu: 81_345,
     maxCu: 81_345,
     budgetCu: 165_000,
-    note: 'Permissionless cryptographic BN254 circuit breaker · anyone presenting a valid Groth16 proof for the unprovable audren/v1/soundness_canary public input immediately sets PoolState.paused = PAUSE_HARD_FREEZE (2) even if authority was renounced',
+    note: 'Permissionless cryptographic BN254 circuit breaker · anyone presenting a valid Groth16 proof for the hash-derived audren/v1/soundness_canary sentinel public input (with no known witness) immediately sets PoolState.paused = PAUSE_HARD_FREEZE (2) even if authority was renounced',
   },
   {
     ix: 'ArchiveRoot (Tag 10)',

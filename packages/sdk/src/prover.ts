@@ -671,7 +671,7 @@ export async function proveThresholdBalance(
 }
 
 /**
- * Convenience wrapper proving *"I currently hold hidden asset `mint` (non-zero shielded balance),
+ * Convenience wrapper proving *"I currently hold disclosed token `mint` (non-zero shielded balance),
  * without revealing how much"* (`minThreshold = 1n`).
  */
 export async function proveAssetOwnership(

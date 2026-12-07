@@ -58,7 +58,7 @@ const FLOWS: FlowDefinition[] = [
   {
     id: 'public-to-private',
     tabTitle: 'Public → Private',
-    tabSub: 'Shield SOL, USDC, or any token',
+    tabSub: 'Shield SOL, USDC, or supported tokens',
     exampleHeadline: 'Alice shields 500 USDC into a private aud1… address from her regular Phantom wallet',
     exampleNote:
       'Deposits require zero proofs and no Audren account: just sign a normal Solana transaction with Phantom, Solflare, or Backpack. Works with native SOL, USDC, classic SPL tokens, and supported Token-2022 tokens.',
@@ -69,7 +69,7 @@ const FLOWS: FlowDefinition[] = [
     steps: [
       {
         actor: 'Public Solana wallet',
-        title: 'Any Solana wallet, any token',
+        title: 'Any Solana wallet, supported tokens',
         shortLabel: 'Pick 500 USDC and enter a private aud1… address',
         packetLabel: '500 USDC + aud1…',
         detail:
@@ -303,7 +303,7 @@ const FLOWS: FlowDefinition[] = [
     steps: [
       {
         actor: 'Pick your claim',
-        title: 'Choose a minimum threshold or hidden asset',
+        title: 'Choose a minimum threshold or token ownership',
         shortLabel: 'e.g. ≥ 20 SOL, ≥ 10,000 USDC, or “owns token” (amount hidden)',
         packetLabel: 'Threshold or Asset Claim',
         detail:
@@ -511,7 +511,7 @@ const SOUNDNESS_PILLARS: SoundnessItem[] = [
     question: 'What is already quantum-safe today, and what remains classical?',
     verdict: 'Hash-based ownership · PQ self-memos & TLS',
     answer:
-      'All note ownership (spend_pk, nk), commitments, nullifiers, and the Depth-20 Merkle tree are 100% hash-based (zero ECC spend keys); v1.6.0 self-owned deposit, change, swap, and refund memos use symmetric nk-keyed ChaCha20-Poly1305; local caches use nk-v2 AES-256-GCM; past 192 B Groth16 proofs are perfect zero-knowledge (leaking zero secrets); and all hosted endpoints enforce hybrid PQ TLS 1.3 (X25519MLKEM768). BN254 proof soundness, third-party X25519 recipient memos (confidentiality only, never spend authority), and Solana L1 Ed25519 signatures remain classical today.',
+      'All note ownership (spend_pk, nk), commitments, nullifiers, and the Depth-20 Merkle tree are 100% hash-based (zero ECC spend keys); static self-owned deposit/change memos and v1.7.2 audren-bearer/v1 (audb1...) bearer memos use symmetric nk-keyed ChaCha20-Poly1305 (dynamic swap outputs and partial-fill refunds use nk-derived XOR masks stamped on-chain); local caches use nk-v2 AES-256-GCM; past 192 B Groth16 proofs satisfy formal zero-knowledge relative to public fields with fresh CSPRNG proving randomness; and hosted endpoints enforce TLS 1.3 minimum with hybrid PQ X25519MLKEM768 preferred for supporting clients (classical X25519 TLS 1.3 fallback permitted). BN254 proof soundness, third-party X25519 recipient memos (confidentiality only, never spend authority), and Solana L1 Ed25519 signatures remain classical today.',
     primitive: 'Poseidon & HKDF-SHA256 · nk self-memos · TLS 1.3 X25519MLKEM768',
   },
   {
@@ -519,7 +519,7 @@ const SOUNDNESS_PILLARS: SoundnessItem[] = [
     question: 'What protects funds if BN254 pairings are ever broken?',
     verdict: 'VaultGuard caps · Permissionless canary · PQ recovery',
     answer:
-      'Per-mint VaultGuard token-bucket outflow caps bound single-window drain on every public withdrawal and DeFi CPI; PoolGuardian or pool authority can engage PAUSE_HARD_FREEZE (halting all outflows) in one transaction; and anyone holding a forged BN254 proof can permissionlessly trigger TripSoundnessCanary (Tag 9) to freeze the pool immediately. Because note ownership and Merkle leaves are 100% hash-based, honest depositors stay trustlessly recoverable into a future post-quantum proof system.',
+      'Per-mint VaultGuard token-bucket outflow caps bound single-window drain on configured mints for every public withdrawal and DeFi CPI; PoolGuardian or pool authority can engage PAUSE_HARD_FREEZE (halting all outflows) in one transaction; and anyone holding a forged BN254 proof over the canary sentinel can permissionlessly trigger TripSoundnessCanary (Tag 9) to freeze the pool immediately. Because note ownership and Merkle leaves are 100% hash-based, given an authenticated pre-break snapshot, spent nullifier set, and available collateral at freeze, honest depositors can prove unspent ownership into a future post-quantum proof system.',
     primitive: 'VaultGuard · PoolGuardian · TripSoundnessCanary (Tag 9)',
   },
 ]

@@ -101,7 +101,7 @@ const SITE_JSON_LD = JSON.stringify({
       url: 'https://audren.xyz/gateways/',
       license: 'https://www.apache.org/licenses/LICENSE-2.0',
       programmingLanguage: ['TypeScript'],
-      runtimePlatform: ['Cloudflare Workers', 'Node.js', 'Bun'],
+      runtimePlatform: ['Cloudflare Workers', 'Node.js', 'Bun', 'Deno'],
       author: { '@id': 'https://audren.xyz/#organization' },
     },
     {
@@ -111,7 +111,7 @@ const SITE_JSON_LD = JSON.stringify({
       applicationCategory: 'FinanceApplication',
       operatingSystem: 'Web',
       url: 'https://audren.xyz/demo/',
-      softwareVersion: AUDREN.deployedReleaseTag.replace(/^v/, ''),
+      softwareVersion: AUDREN.version,
       license: 'https://www.apache.org/licenses/LICENSE-2.0',
       offers: {
         '@type': 'Offer',
@@ -130,7 +130,7 @@ export const metadata: Metadata = {
     template: '%s · Audren',
   },
   description:
-    'Send SOL, USDC, and Solana tokens privately, use live Solana DeFi without exposing your wallet, and prove what you hold (>= X SOL or hidden assets) without revealing your exact balance.',
+    'Send SOL, USDC, and supported Solana tokens privately, use live Solana DeFi without exposing your wallet, and prove what you hold (>= X SOL or token ownership with amount hidden) without revealing your exact balance.',
   keywords: [
     'Solana privacy protocol',
     'Solana shielded pool',
@@ -168,7 +168,7 @@ export const metadata: Metadata = {
   openGraph: {
     title: 'Audren · Private Payments, DeFi & Balance Proofs on Solana',
     description:
-      'Send SOL, USDC, and Solana tokens privately, swap and earn yield on live Solana DeFi, and prove holdings (>= X or hidden asset) without exposing your wallet.',
+      'Send SOL, USDC, and supported Solana tokens privately, swap and earn yield on live Solana DeFi, and prove holdings (>= X or token ownership with amount hidden) without exposing your wallet.',
     url: 'https://audren.xyz/',
     siteName: 'Audren',
     type: 'website',
@@ -185,7 +185,7 @@ export const metadata: Metadata = {
     card: 'summary_large_image',
     title: 'Audren · Private Payments, DeFi & Balance Proofs on Solana',
     description:
-      'Private payments, live Solana DeFi, and zero-knowledge balance proofs (>= X SOL/USDC or hidden assets) with your existing Solana tokens.',
+      'Private payments, live Solana DeFi, and zero-knowledge balance proofs (>= X SOL/USDC or token ownership with amount hidden) with your existing Solana tokens.',
     images: ['/og-image.png'],
   },
 }

@@ -78,7 +78,10 @@ export function SiteFooter({ current }: { current?: NavSection }) {
         <div className="footer-links-group">
           <h4>On-Chain Accounts</h4>
           <a href={explorerAddress(AUDREN.programId, 'verified-build')} target="_blank" rel="noreferrer">
-            Verified Build ({AUDREN.deployedReleaseTag}) <ArrowUpRight size={12} />
+            Verified Program ({AUDREN.deployedReleaseTag}) <ArrowUpRight size={12} />
+          </a>
+          <a href={`https://www.npmjs.com/package/@audren-xyz/sdk/v/${AUDREN.publishedSdkVersion}`} target="_blank" rel="noreferrer">
+            TypeScript SDK (v{AUDREN.publishedSdkVersion}) <ArrowUpRight size={12} />
           </a>
           <a href={explorerAddress(AUDREN.programId, 'idl')} target="_blank" rel="noreferrer">
             Program IDL <ArrowUpRight size={12} />

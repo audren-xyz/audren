@@ -5075,7 +5075,7 @@ export function LiveWalletVault({
       if (pool.paused) {
         throw new Error(
           pool.paused === PAUSE_HARD_FREEZE
-            ? 'Pool #0 is cryptographically hard-frozen (hard freeze); deposits are disabled'
+            ? 'Pool #0 is cryptographically hard-frozen; deposits are disabled'
             : 'Pool #0 is currently paused; deposits are disabled',
         )
       }
@@ -5099,7 +5099,7 @@ export function LiveWalletVault({
       if (poolSnapPause !== 0) {
         throw new Error(
           poolSnapPause === PAUSE_HARD_FREEZE
-            ? 'Pool #0 is hard-frozen (hard freeze); deposits are disabled'
+            ? 'Pool #0 is hard-frozen; deposits are disabled'
             : 'Pool #0 is currently paused; deposits are disabled',
         )
       }
@@ -5337,6 +5337,7 @@ export function LiveWalletVault({
       await refreshPoolAndBalances(targetCluster, connectedAddrRef.current)
     } catch (err) {
       if (broadcastStarted ? isVaultActive() : isSessionActive()) {
+        setStatusMsg(null)
         setErrorMsg(formatUserActionError(err))
       }
     } finally {
@@ -5394,7 +5395,7 @@ export function LiveWalletVault({
       const poolPaused = pauseLevel > 0
       if (pauseLevel === PAUSE_HARD_FREEZE) {
         throw new Error(
-          'Pool #0 is cryptographically hard-frozen (hard freeze); all spends and withdrawals are disabled.',
+          'Pool #0 is cryptographically hard-frozen; all spends and withdrawals are disabled.',
         )
       }
       if (mode === 'send' && poolPaused) {
@@ -6468,6 +6469,7 @@ export function LiveWalletVault({
           return
         }
         const rawMsg = formatUserActionError(err)
+        setStatusMsg(null)
         if (
           sponsoredSkippedRecipientAta &&
           /AccountNotInitialized|InvalidAccountData|UninitializedAccount|InvalidAccountOwner|InvalidTokenAccount|6020|0x1784/i.test(
@@ -6539,7 +6541,7 @@ export function LiveWalletVault({
       if (mergePause !== 0) {
         throw new Error(
           mergePause === PAUSE_HARD_FREEZE
-            ? 'Pool #0 is hard-frozen (hard freeze); note consolidation is disabled'
+            ? 'Pool #0 is hard-frozen; note consolidation is disabled'
             : 'Pool #0 is currently paused; note consolidation is disabled',
         )
       }
@@ -7255,6 +7257,7 @@ export function LiveWalletVault({
           void syncVault(keys, targetCluster, store, walletScope).catch(() => {})
           return null
         }
+        setStatusMsg(null)
         setErrorMsg(formatUserActionError(err))
       }
       return null
@@ -7338,7 +7341,7 @@ export function LiveWalletVault({
       if (swapPause !== 0) {
         throw new Error(
           swapPause === PAUSE_HARD_FREEZE
-            ? 'Pool #0 is hard-frozen (hard freeze); shielded swaps are disabled'
+            ? 'Pool #0 is hard-frozen; shielded swaps are disabled'
             : 'Pool #0 is currently paused; shielded swaps are disabled',
         )
       }
@@ -8421,6 +8424,7 @@ export function LiveWalletVault({
           void syncVault(keys, targetCluster, store, walletScope).catch(() => {})
           return
         }
+        setStatusMsg(null)
         setErrorMsg(formatUserActionError(err))
       }
     } finally {
@@ -8562,6 +8566,7 @@ export function LiveWalletVault({
       await params.runAction(curNotes)
     } catch (err) {
       if (!handedOff) {
+        setStatusMsg(null)
         setErrorMsg(formatUserActionError(err))
       }
     } finally {
@@ -8945,7 +8950,7 @@ export function LiveWalletVault({
       if (kaminoPause !== 0) {
         throw new Error(
           kaminoPause === PAUSE_HARD_FREEZE
-            ? 'Pool #0 is hard-frozen (hard freeze); all transactions are disabled.'
+            ? 'Pool #0 is hard-frozen; all spends, deposits, swaps, and withdrawals are disabled.'
             : 'Pool #0 is currently paused; only full exits are allowed.',
         )
       }
@@ -9510,6 +9515,7 @@ export function LiveWalletVault({
           void syncVault(keys, 'mainnet', store, walletScope).catch(() => {})
           return
         }
+        setStatusMsg(null)
         setErrorMsg(formatUserActionError(err))
       }
     } finally {
@@ -9521,11 +9527,16 @@ export function LiveWalletVault({
     if (!receiptJson.trim()) return
     try {
       const parsed = JSON.parse(receiptJson) as Record<string, unknown>
-      if (typeof parsed.amount === 'string' && /^\d+$/.test(parsed.amount)) {
+      if (typeof parsed.amount === 'string' && /^\d+$/.test(parsed.amount.trim())) {
+        parsed.amount = (BigInt(parsed.amount.trim()) + 1n).toString()
+        const tamperedJson = JSON.stringify(parsed, null, 2)
+        setReceiptJson(tamperedJson)
+        void handleVerifyReceipt(tamperedJson)
+      } else if (typeof parsed.amount === 'number' && Number.isSafeInteger(parsed.amount) && parsed.amount >= 0) {
         parsed.amount = (BigInt(parsed.amount) + 1n).toString()
-        setReceiptJson(JSON.stringify(parsed, null, 2))
-        setReceiptVerdict(null)
-        setReceiptVerdictDetail(null)
+        const tamperedJson = JSON.stringify(parsed, null, 2)
+        setReceiptJson(tamperedJson)
+        void handleVerifyReceipt(tamperedJson)
       }
     } catch {
       // leave user JSON untouched if malformed
@@ -9661,6 +9672,12 @@ export function LiveWalletVault({
 
   const handleSweepSessionToPool = async () => {
     if (!seedBytes || !defiSession || !keys || isWatchOnly || busy || sweepingSession) return
+    if (mainnetEphemeralGateActive) {
+      setErrorMsg(
+        'Save your standalone local vault backup on the Shield Deposit tab before sweeping Mainnet funds into it.',
+      )
+      return
+    }
     const startSession = sessionEpochRef.current
     const startVault = vaultEpochRef.current
     const targetCluster = cluster
@@ -9695,7 +9712,7 @@ export function LiveWalletVault({
       if (poolSnapPause !== 0) {
         throw new Error(
           poolSnapPause === PAUSE_HARD_FREEZE
-            ? 'Pool #0 is hard-frozen (hard freeze); deposits are disabled'
+            ? 'Pool #0 is hard-frozen; deposits are disabled'
             : 'Pool #0 is currently paused; deposits are disabled',
         )
       }
@@ -9844,6 +9861,7 @@ export function LiveWalletVault({
       void syncVault(keys, targetCluster, store, walletScope)
     } catch (err) {
       if (isStillActive()) {
+        setStatusMsg(null)
         setErrorMsg(formatUserActionError(err))
       }
     } finally {
@@ -9899,7 +9917,7 @@ export function LiveWalletVault({
    * verifies `account.owner === AUDREN_PROGRAM_ID` and header `(poolId, laneId, pageSeq)`
    * with `AUD1SB01` magic, recomputes Poseidon5, and verifies via `@audren-xyz/sdk`.
    */
-  const handleVerifyReceipt = async () => {
+  const handleVerifyReceipt = async (overrideJson?: string) => {
     const mySeq = ++verifyReceiptSeqRef.current
     const targetCluster = cluster
     const startSession = sessionEpochRef.current
@@ -9911,7 +9929,7 @@ export function LiveWalletVault({
     setReceiptVerdict(null)
     setReceiptVerdictDetail(null)
     try {
-      const trimmedReceipt = receiptJson.trim()
+      const trimmedReceipt = (overrideJson ?? receiptJson).trim()
       if (!trimmedReceipt) {
         throw new Error('Paste a single-payment receipt JSON payload before verifying.')
       }
@@ -10742,7 +10760,7 @@ export function LiveWalletVault({
         <div className="lv-notice-bar is-warn">
           <AlertCircle size={15} />
           <span style={{ flex: 1 }}>
-            Pool #0 is cryptographically paused (hard freeze) on {cluster}. All deposits, private sends, swaps, and withdrawals are frozen by the BN254 soundness circuit breaker.
+            Pool #0 is hard-frozen (PAUSE_HARD_FREEZE = 2) on {cluster}. All deposits, private sends, swaps, and withdrawals are frozen (engaged by pool authority, PoolGuardian, or TripSoundnessCanary).
           </span>
         </div>
       )}
@@ -11555,7 +11573,7 @@ export function LiveWalletVault({
               {strangerView ? (
                 <div className="lv-addr-row" style={{ justifyContent: 'space-between', width: '100%' }}>
                   <span>
-                    Your <code>aud1</code> address, viewing key, and gateway route stay strictly in browser RAM and never appear on Solana.
+                    Your plaintext spending and viewing keys stay strictly in browser RAM and never appear on Solana (only encrypted vault caches and non-secret preferences use localStorage, and optional custom Gateway auth headers/proofs use sessionStorage).
                   </span>
                   <a
                     href={solscanAddress(AUDREN.pool0Pda, cluster)}
@@ -11578,10 +11596,17 @@ export function LiveWalletVault({
                         <button
                           type="button"
                           className="lv-copy-chip"
-                          disabled
-                          title="Save your standalone local vault backup before receiving Mainnet funds"
+                          onClick={() => {
+                            setTab('deposit')
+                            requestAnimationFrame(() => {
+                              const el = document.getElementById('mainnet-backup-gate')
+                              el?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+                              el?.focus({ preventScroll: true })
+                            })
+                          }}
+                          title="Confirm your standalone local vault backup on the Deposit tab before receiving Mainnet funds"
                         >
-                          <Lock size={12} /> Locked
+                          <Lock size={12} /> Unlock on Deposit tab
                         </button>
                       </>
                     ) : (
@@ -12111,7 +12136,7 @@ export function LiveWalletVault({
               {tab === 'deposit' && (
                 <>
                   {mainnetEphemeralGateActive && seedBytes && (
-                    <div className="lv-backup-box">
+                    <div id="mainnet-backup-gate" tabIndex={-1} className="lv-backup-box">
                       <span className="lv-box-title">Back up your standalone local vault before depositing on Mainnet</span>
                       <p>
                         You created a standalone no-wallet local vault. Its random 32-byte recovery seed lives only in memory and cannot be recovered if you close this tab. Save your recovery seed or download an encrypted backup file before depositing Mainnet funds.
@@ -12448,7 +12473,7 @@ export function LiveWalletVault({
                         {formatUnits(maxSpendableNotePair, activeMintDecimals)} of{' '}
                         {formatUnits(activeMintTotal, activeMintDecimals)} {activeMintMeta.symbol}).{' '}
                         {poolHardFrozen
-                          ? 'All outflows and note consolidation are frozen while Pool #0 is hard-frozen (hard freeze).'
+                          ? 'All outflows and note consolidation are frozen while Pool #0 is hard-frozen.'
                           : poolSoftOrHardPaused
                             ? 'Note consolidation is disabled while Pool #0 is soft-paused. Withdraw up to the largest 2-note full exit instead.'
                             : 'Submitting below automatically batch-consolidates your notes first, then executes in sequence.'}
@@ -13051,7 +13076,7 @@ export function LiveWalletVault({
                           </label>
                           {recipientNeedsAta && activeWithdrawFeePreview?.billingMode === 'sponsored' && (
                             <p className="lv-quote-loading">
-                              Sponsored relays cannot create a new recipient token account; uncheck if the recipient already has an ATA to unlock self-paying settlement, or switch to Direct Self-Pay.
+                              Sponsored relays cannot create a new recipient token account; uncheck if the recipient already has an ATA (on hybrid Gateways this can unlock self-paying settlement when eligible), or switch to Direct Self-Pay.
                             </p>
                           )}
                         </>
@@ -13456,6 +13481,26 @@ export function LiveWalletVault({
                       <p className="lv-quote-loading">
                         For stateful Solana protocols that require a persistent public position PDA (borrowing, perp margin, CLMM ranges), fund <span>B<sub>{sessionIndex}</sub></span> via relayed Withdraw with zero on-chain signer link to {connected?.name ? `your ${connected.name} wallet` : 'your public wallet'}, then sweep back cleanly when closed.
                       </p>
+                      {mainnetEphemeralGateActive ? (
+                        <div className="lv-addr-row">
+                          <code className="mono">Save backup to unlock Mainnet session wallet</code>
+                          <button
+                            type="button"
+                            className="lv-copy-chip"
+                            onClick={() => {
+                              setTab('deposit')
+                              requestAnimationFrame(() => {
+                                const el = document.getElementById('mainnet-backup-gate')
+                                el?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+                                el?.focus({ preventScroll: true })
+                              })
+                            }}
+                          >
+                            <Lock size={12} /> Unlock on Deposit tab
+                          </button>
+                        </div>
+                      ) : (
+                        <>
                       <div className="lv-addr-row">
                         <code className="mono">{defiSession.pubkeyBase58}</code>
                         <button
@@ -13505,6 +13550,8 @@ export function LiveWalletVault({
                           </button>
                         </div>
                       </div>
+                        </>
+                      )}
                       {showSessionSecret && revealedSessionKeyBase58 && (
                         <div
                           style={{
@@ -13536,6 +13583,7 @@ export function LiveWalletVault({
                           </div>
                         </div>
                       )}
+                      {!mainnetEphemeralGateActive && (
                       <div className="lv-receipt-actions">
                         <button
                           type="button"
@@ -13571,6 +13619,7 @@ export function LiveWalletVault({
                           <span>Inspect B<sub>{sessionIndex}</sub> on Solscan</span> <ArrowUpRight size={12} />
                         </a>
                       </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -14085,7 +14134,7 @@ export function LiveWalletVault({
                 </div>
               )}
 
-              {statusMsg && (
+              {statusMsg && !errorMsg && (
                 <div className="lv-notice-bar">
                   <ShieldCheck size={14} />
                   <span style={{ flex: 1 }}>{statusMsg}</span>
@@ -14116,8 +14165,8 @@ export function LiveWalletVault({
       <div className="lv-notice-bar is-warn">
         <AlertCircle size={15} />
         <span style={{ flex: 1 }}>
-          <span className="lv-strong">Audren ({AUDREN.deployedReleaseTag} on {cluster}):</span> 192 B BN254 Groth16 global 4-ary MASP (17,861 R1CS) ·
-          Perpetual Powers of Tau + 2-contribution release-environment Phase-2 ceremony (<code>{shortHash(AUDREN.pkCompressedSha256, 8, 6)}</code>) ·
+          <span className="lv-strong">Audren (Program {AUDREN.deployedReleaseTag} · SDK v{AUDREN.publishedSdkVersion} on {cluster}):</span> 192 B BN254 Groth16 global 4-ary MASP (17,861 R1CS) ·
+          Hermez Perpetual Powers of Tau (54 contributions + beacon) + 2-contribution release-environment Phase-2 ceremony (<code>{shortHash(AUDREN.pkCompressedSha256, 8, 6)}</code>) ·
           Pre-audit release with active program upgrade authority · Program ID:{' '}
           <a href={solscanAddress(AUDREN.programId, cluster)} target="_blank" rel="noreferrer" className="mono" style={{ textDecoration: 'underline' }}>
             {shortHash(AUDREN.programId, 8, 6)}

@@ -150,7 +150,7 @@ const POOL_CASES: readonly PoolCase[] = [
     id: 'pay',
     tab: 'Pay someone',
     stageMeta: 'Private transfer & encrypted memos',
-    title: 'Send SOL, USDC, or any token with private notes & invoice IDs.',
+    title: 'Send SOL, USDC, or supported tokens with private notes & invoice IDs.',
     detail:
       'Share one reusable private aud1… address or payment link with an attached private note or invoice number (like "Split dinner" or "INV-1042") that only you and the receiver can read. Sender (when relayed), recipient, token, amount, and note stay invisible on Solscan, and funds are spendable immediately on confirmation.',
     steps: [
@@ -171,7 +171,7 @@ const POOL_CASES: readonly PoolCase[] = [
       },
     ],
     resultText:
-      'Settles in one Solana transaction with hidden sender, hidden recipient, hidden token, hidden amount, and an encrypted private note for P2P payments, payroll, or single-address merchant checkout.',
+      'Settles in one Solana transaction with hidden sender (when relayed), hidden recipient, hidden token, hidden amount, and an encrypted private note for P2P payments, payroll, or single-address merchant checkout.',
     hiddenLabel: 'Which deposit paid for it, recipient, token, amount, and encrypted memo (plus sender when using a gateway)',
     publicLabel: 'Transaction timing, pool update, and whoever paid the Solana network fee',
     txHref: solscanTx(AUDREN.mainnet.transferTx),
@@ -248,7 +248,7 @@ const POOL_CASES: readonly PoolCase[] = [
     stageMeta: 'Private balance & asset proofs',
     title: 'Prove you hold at least X (or own a token) without revealing your wallet.',
     detail:
-      'Create a free, unforgeable zero-knowledge proof directly in your browser showing you hold a hidden token or at least a chosen amount (like ≥ 20 SOL or ≥ 300 USDC) right now. Anyone can verify it live against Solana in milliseconds with zero Solana transaction fees, zero wallet connect, and zero risk to your funds, or export a single-payment receipt for accounting.',
+      'Create a free, unforgeable zero-knowledge proof directly in your browser showing you own a token (amount hidden) or hold at least a chosen amount (like ≥ 20 SOL or ≥ 300 USDC) right now. Anyone can verify it live against Solana in milliseconds with zero Solana transaction fees, zero wallet connect, and zero risk to your funds, or export a single-payment receipt for accounting.',
     steps: [
       {
         phase: 'Prove locally',
@@ -365,7 +365,7 @@ function PrivacyComparisonCard() {
         <div className={`${styles.comparisonRow} ${styles.audrenRow}`} style={at(1.3)}>
           <div className={styles.rowName}>
             <span className={styles.rowTitle}>Audren Private Transfer</span>
-            <span className={styles.rowMeta}>SOL, USDC, or any token</span>
+            <span className={styles.rowMeta}>SOL, USDC, or supported tokens</span>
           </div>
           <div className={styles.people}>
             <span className={styles.swap} style={at(1.9)} aria-hidden="true">
@@ -760,7 +760,7 @@ export function LandingExperience() {
               <h2>Prove what you hold without showing your wallet.</h2>
               <p>
                 Connecting a public wallet exposes your entire financial history, and screenshots are
-                trivial to fake. With Audren, you prove you hold a hidden asset or at least a chosen
+                trivial to fake. With Audren, you prove you own a token (amount hidden) or hold at least a chosen
                 amount live on Solana with zero transaction fees and zero risk to your funds.
               </p>
             </div>
@@ -1014,7 +1014,7 @@ export function LandingExperience() {
               <ul className={styles.colList}>
                 <li>Hides sender (via gateway), recipient, token, and amount</li>
                 <li>Zero protocol fee and zero account registration</li>
-                <li>Prove holdings (≥ X or hidden asset) or export single-payment receipts anytime</li>
+                <li>Prove holdings (≥ X or token ownership, amount hidden) or export single-payment receipts anytime</li>
               </ul>
             </article>
 
@@ -1194,14 +1194,18 @@ export function LandingExperience() {
               <h3>Quantum readiness: what is protected today</h3>
               <p>
                 Note ownership, commitments, nullifiers, and the Depth-20 Merkle tree are already
-                100% hash-based (zero ECC spend keys), self-owned memos use v1.6.0+ symmetric
-                nk-keyed encryption, past Groth16 proofs are perfect zero-knowledge (leaking zero
-                secrets), and all hosted endpoints enforce hybrid post-quantum TLS 1.3
-                (X25519MLKEM768). Classical boundaries remain on BN254 proof soundness, third-party
-                X25519 recipient memos, and Solana L1 Ed25519 signatures, guarded on-chain by
-                VaultGuard outflow caps, PoolGuardian hard-freeze, and a permissionless
-                TripSoundnessCanary so honest notes stay trustlessly recoverable into a future
-                post-quantum v2.
+                100% hash-based (zero ECC spend keys), static self-owned memos and v1.7.2{' '}
+                <code>audren-bearer/v1</code> (<code>audb1…</code>) bearer memos use symmetric
+                nk-keyed ChaCha20-Poly1305 (dynamic swap outputs and refunds use nk-derived XOR
+                masks stamped on-chain), past Groth16 proofs satisfy formal zero-knowledge relative
+                to public fields with fresh CSPRNG proving randomness, and hosted endpoints enforce
+                TLS 1.3 minimum with hybrid post-quantum X25519MLKEM768 preferred for supporting
+                clients (classical X25519 TLS 1.3 fallback permitted). Classical boundaries remain
+                on BN254 proof soundness, third-party X25519 recipient memos, and Solana L1 Ed25519
+                signatures, guarded on-chain by 7 active Mainnet VaultGuard outflow caps on
+                configured mints, PoolGuardian hard-freeze, and a permissionless
+                TripSoundnessCanary so honest notes stay recoverable from an authenticated
+                pre-break snapshot and available collateral into a future post-quantum v2.
               </p>
               <div className={styles.trustAsideLinks}>
                 <Link href="/architecture#quantum-readiness">

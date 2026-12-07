@@ -294,9 +294,9 @@ export interface InspectBearerNoteOptions {
 
 export interface CheckBearerClaimabilityParams {
   inspected: Pick<InspectedBearerNote, 'status' | 'amount' | 'mintB58'>;
-  /** Either a raw fee amount in atomic units OR a `RelayFeeQuoteResponse` from `AudrenGatewayClient.quote()`. */
+  /** Raw fee amount in atomic units (takes effect when `feeQuote` is omitted; defaults to `0n`). */
   relayerFee?: bigint | number | string;
-  /** Optional fee quote returned by `AudrenGatewayClient.quote()`. */
+  /** Optional fee quote returned by `AudrenGatewayClient.getFeeQuote()`. */
   feeQuote?: Pick<RelayFeeQuoteResponse, 'relayerFee' | 'feeMint' | 'feeSide' | 'billingMode'>;
   /** Optional explicit fee mint when passing `relayerFee` directly (defaults to `inspected.mintB58`). */
   feeMint?: string | Uint8Array;
@@ -1891,7 +1891,7 @@ export function checkBearerClaimability(
       reason: 'bearer note is already spent (claimed or reclaimed)',
     };
   }
-  if (!feeMintMatches) {
+  if (relayerFee > 0n && !feeMintMatches) {
     return {
       claimable: false,
       status: 'unclaimed',
@@ -1924,7 +1924,7 @@ export function checkBearerClaimability(
     relayerFee,
     netAmount: amount - relayerFee,
     shortfall: 0n,
-    feeMintMatches: true,
+    feeMintMatches,
   };
 }
 

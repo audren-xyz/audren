@@ -1088,7 +1088,7 @@ pub struct ProveHoldingsParams<'a> {
     pub program_id: [u8; 32],
     pub pool_id: u32,
     pub mint: [u8; 32],
-    /// Minimum holdings threshold in atomic base units (`1` = hidden asset ownership).
+    /// Minimum holdings threshold in atomic base units (`1` = disclosed token ownership, exact amount hidden).
     pub min_threshold: u64,
     pub verifier_domain: &'a str,
     pub challenge: [u8; 32],
@@ -1769,7 +1769,7 @@ pub fn verify_threshold_balance_proof_on_chain(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PortfolioHoldingsClaim {
     pub mint: [u8; 32],
-    /// Minimum holdings threshold in atomic base units (`1` = hidden asset ownership).
+    /// Minimum holdings threshold in atomic base units (`1` = disclosed token ownership, exact amount hidden).
     pub min_threshold: u64,
     /// Optional per-claim sub-proof cap overriding `PortfolioHoldingsExpectation::max_sub_proofs`.
     pub max_sub_proofs: Option<usize>,

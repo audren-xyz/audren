@@ -36,6 +36,7 @@ import {
   WSOL_MINT,
   ZERO_HASHES_4ARY,
   AudrenBearerError,
+  base58Decode,
   base58Encode,
   bearerNoteToOwnedNote,
   buildBearerClaimUri,
@@ -413,6 +414,26 @@ test('audren-bearer/v1: strict PQ-only decryption (rejects X25519 memos), dynami
   });
   assert.equal(diffMintClaim.claimable, false);
   assert.equal(diffMintClaim.feeMintMatches, false);
+
+  // Zero-fee sponsored quote with nominal WSOL feeMint MUST still allow claiming non-WSOL (e.g. USDC) notes
+  const usdcInspected = {
+    ...dynInspected,
+    mint: base58Decode('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'),
+    mintB58: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+  };
+  const sponsoredNonWsolClaim = checkBearerClaimability({
+    inspected: usdcInspected,
+    feeQuote: {
+      relayerFee: '0',
+      feeMint: 'So11111111111111111111111111111111111111112',
+      feeSide: 'shielded_cm2',
+      billingMode: 'sponsored',
+    },
+  });
+  assert.equal(sponsoredNonWsolClaim.claimable, true);
+  assert.equal(sponsoredNonWsolClaim.netAmount, netDepositedAmount);
+  assert.equal(sponsoredNonWsolClaim.relayerFee, 0n);
+  assert.equal(sponsoredNonWsolClaim.feeMintMatches, false);
 
   const spentClaim = checkBearerClaimability({
     inspected: { ...dynInspected, status: 'spent' },

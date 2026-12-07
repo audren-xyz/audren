@@ -136,10 +136,10 @@ export const CUSTOM_HOOKS: readonly GatewayHooks[] = [
 ];`,
   },
   onAfterSubmit: {
-    title: 'onAfterSubmit: Zero-PII Billing, SIEM & R2 Audit Archival',
+    title: 'onAfterSubmit: Billing, SIEM & R2 Audit Archival (No Raw IPs)',
     file: 'Conceptual snippet (full implementation: cloudflare/src/hooks/audit.ts)',
     summary:
-      'Executes asynchronously inside ctx.waitUntil() after the HTTP response is returned, adding zero latency to user confirmations. Never emits raw IPs, IP hashes, or nullifier hashes.',
+      'Dispatches R2/webhook delivery asynchronously inside ctx.waitUntil() after serializing the audit record (minimal synchronous overhead). Never emits raw IPs, IP hashes, or nullifier hashes (emits callerId and country only on non-anonymous authenticated requests; anonymous requests record both as null).',
     code: `import { isSafePublicHttpsUrl } from '../config';
 import type { GatewayHooks } from '../types';
 
@@ -158,7 +158,7 @@ export const CUSTOM_HOOKS: readonly GatewayHooks[] = [
         body: JSON.stringify({
           schema: 'audren-gateway-audit-v1',
           requestId: ctx.requestId,
-          callerId: ctx.callerId,
+          callerId: !ctx.anonymousIdentity && ctx.callerId ? ctx.callerId : null,
           op: outcome.op,
           status: outcome.status,
           signature: outcome.signature,
@@ -261,7 +261,7 @@ export function GatewaysExperience() {
   const [holdingsGateVerifyPerIpPerMin, setHoldingsGateVerifyPerIpPerMin] = useState('60')
 
   // Advanced budgets, rate limits, webhooks & operator metadata
-  const [allowMicroSubsidy, setAllowMicroSubsidy] = useState(true)
+  const [allowMicroSubsidy, setAllowMicroSubsidy] = useState(false)
   const [maxDailySponsoredSol, setMaxDailySponsoredSol] = useState('')
   const [maxDailyExemptSol, setMaxDailyExemptSol] = useState('')
   const [maxDailyRevertBurnSol, setMaxDailyRevertBurnSol] = useState('')
@@ -392,7 +392,7 @@ export function GatewaysExperience() {
       setCluster('mainnet')
       setFeeModel('hybrid')
       setAllowOnboardingSubsidy(true)
-      setAllowMicroSubsidy(true)
+      setAllowMicroSubsidy(false)
       return
     }
     if (preset === 'vip') {
@@ -802,7 +802,7 @@ export function GatewaysExperience() {
     if (enableScreening) {
       lines.push('umask 077 && mkdir -p ~/.config/audren-gateway')
       lines.push(`${pn} exec wrangler r2 bucket create ${sanitizedWorkerName}-screening ${cfgFlag}`)
-      lines.push('npx --yes @audren-xyz/gateway-screening-publisher --generate-key > ~/.config/audren-gateway/screening-key.json')
+      lines.push('test -f ~/.config/audren-gateway/screening-key.json || npx --yes @audren-xyz/gateway-screening-publisher --generate-key > ~/.config/audren-gateway/screening-key.json')
       lines.push('node -p \'JSON.parse(require("fs").readFileSync(process.env.HOME+"/.config/audren-gateway/screening-key.json","utf8")).signingPubkeyHex\'')
       lines.push('# Paste that 64-hex signingPubkeyHex into SCREENING_SIGNING_PUBKEY_HEX inside wrangler.prod.jsonc (never upload signingKeySeedHex to the Worker)')
       lines.push('SCREENING_SIGNING_KEY_HEX=$(node -p \'JSON.parse(require("fs").readFileSync(process.env.HOME+"/.config/audren-gateway/screening-key.json","utf8")).signingKeySeedHex\') \\')
@@ -1019,7 +1019,7 @@ export function GatewaysExperience() {
   const holdingsGateThresholdError = useMemo(() => {
     if (holdingsGateOwnershipOnly) return null
     const cleanMin = holdingsGateMin.trim().replace(/,/g, '')
-    if (!cleanMin) return 'Enter a positive threshold (or check "Hidden asset ownership only" for >= 1 base unit).'
+    if (!cleanMin) return 'Enter a positive threshold (or check "Token ownership only" for >= 1 base unit).'
     const decimals = holdingsGateAsset === 'SOL' ? 9 : holdingsGateAsset === 'USDC' ? 6 : 0
     if (decimals === 0) {
       if (!/^\d+$/.test(cleanMin)) return 'For a custom mint, enter a whole integer in base units (e.g. 1000000).'
@@ -1130,7 +1130,7 @@ export function GatewaysExperience() {
           ? '300_000_000n'
           : '1n'
     let effectiveMinLabel = holdingsGateOwnershipOnly
-      ? '1 base unit (hidden asset ownership)'
+      ? '1 base unit (token ownership, amount hidden)'
       : defaultLabel
     if (!holdingsGateOwnershipOnly) {
       if (decimals === 0 && /^\d+$/.test(cleanMin)) {
@@ -1876,7 +1876,7 @@ ${optionLines.join('\n')}
                             onChange={(e) => setHoldingsGateOwnershipOnly(e.target.checked)}
                           />
                           <span>
-                            Hidden asset ownership only (&gt;= 1 base unit: proves they hold the token without setting a minimum amount)
+                            Token ownership only (&gt;= 1 base unit: proves they hold the token without setting a minimum amount)
                           </span>
                         </label>
                         {!holdingsGateOwnershipOnly && (
@@ -1961,7 +1961,7 @@ ${optionLines.join('\n')}
                         checked={enableR2Audit}
                         onChange={(e) => setEnableR2Audit(e.target.checked)}
                       />
-                      <span>Zero-PII R2 audit logs</span>
+                      <span>R2 audit logs (no raw IPs or nullifiers)</span>
                     </label>
 
                     <label className={styles.checkRow}>
@@ -2632,11 +2632,13 @@ ${optionLines.join('\n')}
                 <li>
                   Hosted reference Gateways (<code>gateway.audren.xyz</code> and{' '}
                   <code>devnet-gateway.audren.xyz</code>) enforce Minimum TLS Version 1.3 with
-                  hybrid post-quantum <code>X25519MLKEM768</code> key exchange (TLS 1.2{' '}
-                  <code>kRSA</code> disabled, Always Use HTTPS enabled) over a non-P-256 P-384 CA
-                  chain (Let&apos;s Encrypt <code>YE2</code> via Workers Routes, clearing
-                  Chrome&apos;s March 15, 2027 P-256 CA distrust deadline), protecting submitted
-                  transactions and fee quotes against harvest-now-decrypt-later eavesdropping.
+                  hybrid post-quantum <code>X25519MLKEM768</code> key exchange preferred for
+                  supporting clients (classical X25519 TLS 1.3 fallback permitted for legacy
+                  clients; TLS 1.2 <code>kRSA</code> disabled, Always Use HTTPS enabled) over a
+                  non-P-256 P-384 CA chain (Let&apos;s Encrypt <code>YE2</code> via Workers Routes,
+                  clearing Chrome&apos;s March 15, 2027 P-256 CA distrust deadline), protecting
+                  connections negotiating <code>X25519MLKEM768</code> against
+                  harvest-now-decrypt-later eavesdropping.
                 </li>
                 <li>
                   Core firewall enforces per-mint <code>VaultGuard</code> PDA bindings on every
@@ -2644,17 +2646,21 @@ ${optionLines.join('\n')}
                   before simulation (returning <code>429 OUTFLOW_CAP_EXCEEDED</code> without
                   wasting RPC CU), enforcing optional <code>ALLOWED_ESCROW_SHARDS</code> and{' '}
                   <code>maxValidBlockHeight</code> deadlines (<code>408 DEADLINE_EXCEEDED</code>),
-                  and blocking <code>PoolGuardian</code>, <code>VaultGuard</code>, and
-                  permissionless <code>Tag 9 TripSoundnessCanary</code> from relayed traffic.
+                  and blocking <code>PoolGuardian</code>, <code>VaultGuard</code>, permissionless{' '}
+                  <code>Tag 9 TripSoundnessCanary</code>, and <code>Tag 10 ArchiveRoot</code> from
+                  relayed traffic.
                 </li>
                 <li>
-                  Standalone Node 22+, Bun, Deno, Fastify, or Hono servers can embed the same
+                  Standalone Node 22.13+, Bun, Deno, Fastify, or Hono servers can embed the same
                   firewall, pricing, and SQLite durable guard without Cloudflare bindings via{' '}
                   <code>@audren-xyz/gateway-core</code> (published on npm from{' '}
                   <code>audren-xyz/gateway/packages/gateway-core/</code>), with a pre-broadcast
-                  durable WAL, zero IP or reservation persistence on disk, deterministic
-                  payload-matched idempotent retries, isolated read-only <code>STATS_TOKEN</code>{' '}
-                  monitoring, and <code>SEND_RPC_HEADERS_JSON</code> send-only forwarding.
+                  durable WAL, in-flight nullifier/page locks with zero IP or reservation columns on
+                  disk (rate-limit and pending reservation tables store daily RAM-salted IP digests
+                  plus authenticated caller IDs when caller quotas apply, never raw IPs),
+                  deterministic payload-matched idempotent retries, isolated read-only{' '}
+                  <code>STATS_TOKEN</code> monitoring, and <code>SEND_RPC_HEADERS_JSON</code>{' '}
+                  send-only forwarding.
                 </li>
                 <li>
                   Keep accumulated revenue in a cold hardware/multisig{' '}

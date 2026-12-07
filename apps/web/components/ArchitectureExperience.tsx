@@ -69,7 +69,7 @@ const INSTRUCTIONS = [
     tag: '0x09',
     name: 'TripSoundnessCanary',
     summary:
-      'Permissionless BN254 soundness canary (81,345 CU measured, 165k budget). Anyone holding a valid Groth16 proof over the synthetic sentinel public input (mask_to_fr_be(SHA-256("audren/v1/soundness_canary" || program_id || pool_id_le4 || vk_id)), unprovable under sound BN254) can trip PAUSE_HARD_FREEZE = 2 immediately in a single transaction, halting all vault outflows before a soundness break can drain the pool.',
+      'Permissionless BN254 soundness canary (81,345 CU measured, 165k budget). Anyone holding a valid Groth16 proof over the synthetic hash-derived sentinel public input (mask_to_fr_be(SHA-256("audren/v1/soundness_canary" || program_id || pool_id_le4 || vk_id)), with no known witness under sound BN254) can trip PAUSE_HARD_FREEZE = 2 immediately in a single transaction once landed on-chain, halting further vault outflows.',
   },
   {
     tag: '0x0A',
@@ -138,7 +138,7 @@ const MEMO_PAGE_MAP = [
     inScan: true,
     bg: '#184433',
     color: '#f4f1ea',
-    desc: '16-bit view tag rejects 65,535 / 65,536 non-owned notes locally before AEAD decryption and is bound into the 34 B AEAD AAD.',
+    desc: '16-bit view tag rejects ~32,767 / 32,768 non-owned notes locally across dual-branch nk symmetric + X25519 scanning (65,535 / 65,536 per branch) before AEAD decryption and is bound into the 34 B AEAD AAD.',
   },
   {
     offset: '256..3,328',
@@ -195,7 +195,7 @@ const QUANTUM_MATRIX = [
     status: 'Formal ZK (with fresh CSPRNG)',
     tone: 'safe',
     detail:
-      'Groth16 provides formal zero-knowledge relative to public transaction fields assuming fresh 32-byte CSPRNG proving randomness (production provers draw OS/WebCrypto randomness; deterministic seeds are test-only): past 192 B proofs on Solana reveal no witness secrets beyond the public statement even to an unbounded quantum computer.',
+      'Groth16 provides formal zero-knowledge relative to public transaction fields assuming fresh unpredictable 32-byte CSPRNG proving randomness (production provers draw OS/WebCrypto randomness expanded via ChaCha20 for 128-bit post-quantum seed security; deterministic seeds are test-only): past 192 B proofs on Solana reveal no witness secrets beyond the public statement.',
   },
   {
     surface: 'Gateway API-key authentication',
@@ -207,7 +207,7 @@ const QUANTUM_MATRIX = [
   },
   {
     surface: 'Groth16 proof soundness',
-    primitives: 'BN254 pairings (Transact, ExecViaEscrow, Mode 3)',
+    primitives: 'BN254 pairings (Transact, ExecViaEscrow, bearer claims, Mode 3)',
     status: 'Classical today · circuit breakers (since v1.6.0)',
     tone: 'classical',
     detail:
@@ -660,8 +660,8 @@ export function ArchitectureExperience() {
                     Mode 3 <code>ThresholdBalanceProof</code> (<code>audren-balance-proof/v1</code>)
                     reuses the frozen <code>vk_id = 0</code> Groth16 circuit off-chain with
                     domain separator <code>audren/v1/balance_proof</code> (cryptographically
-                    unspendable on Solana) to prove hidden-asset ownership (<code>&gt;= 1</code>)
-                    or threshold holdings (<code>&gt;= X</code>, across 1 to 8 disjoint sub-proofs
+                    unspendable on Solana) to prove token ownership (<code>&gt;= 1</code>, exact
+                    balance hidden) or threshold holdings (<code>&gt;= X</code>, across 1 to 8 disjoint sub-proofs
                     covering up to 16 notes with zero consolidation). Verifiers check BN254
                     pairings in pure JavaScript (<code>@noble/curves/bn254</code>, zero WASM) plus
                     1 batched Solana RPC call confirming <code>GlobalRootHistory</code> membership
@@ -700,16 +700,20 @@ export function ArchitectureExperience() {
                   </li>
                   <li>
                     Zero-crank architecture: inline <code>GlobalRootHistory</code> (
-                    <code>AUD1RT01</code>, 10,216 B PDA) updates on every deposit and spend with
-                    zero external cranks, permissionless <code>ArchiveRoot</code> (Tag 10)
-                    archives live super-roots into permanent 64 B{' '}
-                    <code>RootCheckpoint</code> PDAs (<code>AUD1CP01</code>) with read-only{' '}
-                    <code>GlobalRootHistory</code> for long-lived Mode 3 holdings proofs, and
-                    Gateways or direct wallets auto-prepend idempotent <code>OpenPage</code>{' '}
+                    <code>AUD1RT01</code>, 10,216 B PDA) updates on every note-appending deposit
+                    and spend (full exits with <code>output_mask == 0</code> lock{' '}
+                    <code>GlobalRootHistory</code> read-only) with zero external cranks,
+                    permissionless <code>ArchiveRoot</code> (Tag 10) archives live super-roots into
+                    permanent 64 B <code>RootCheckpoint</code> PDAs (<code>AUD1CP01</code>) with
+                    read-only <code>GlobalRootHistory</code> for long-lived Mode 3 holdings proofs,
+                    and Gateways or direct wallets auto-prepend idempotent <code>OpenPage</code>{' '}
                     instructions funded by <code>LaneRentVault</code>. Gateways persist a
-                    pre-broadcast durable write-ahead log with zero IP or reservation correlation on
-                    disk (ephemeral IP rate-limit metadata stays strictly in RAM), support
-                    deterministic payload-matched idempotent retries and{' '}
+                    pre-broadcast durable write-ahead log (<code>pending_broadcasts</code>),{' '}
+                    <code>inflight_nullifiers</code>, and <code>open_page_locks</code> with zero
+                    IP or reservation correlation on disk (rate-limit buckets and short-lived
+                    pending reservations store daily RAM-salted IP hashes plus authenticated caller
+                    IDs when caller quotas apply, never raw IPs), support deterministic
+                    payload-matched idempotent retries and{' '}
                     <code>maxValidBlockHeight</code> deadlines (<code>408 DEADLINE_EXCEEDED</code>),
                     hold zero spend keys, and cannot alter <code>ctx_hash</code>-bound outputs or
                     router accounts.
@@ -742,10 +746,10 @@ export function ArchitectureExperience() {
                 Last reviewed: 2026-12-07. Audren is not fully post-quantum yet, and we draw an
                 exact line between what is already protected today (hash-based note ownership,
                 v1.6.0+ symmetric self-memos and v1.7.2 audren-bearer/v1 portable bearer notes,
-                hybrid PQ edge TLS on a P-384 CA chain, perfect-ZK proof privacy, and SHA-256
-                Gateway API-key auth) and what remains classical (BN254 proof soundness,
-                third-party X25519 memos, classical edge leaf certs, and Solana L1 Ed25519
-                signatures).
+                hybrid PQ edge TLS on a P-384 CA chain, formal-ZK proof privacy with fresh CSPRNG
+                randomness, and SHA-256 Gateway API-key auth) and what remains classical (BN254
+                proof soundness, third-party X25519 memos, classical edge leaf certs, and Solana L1
+                Ed25519 signatures).
               </p>
             </div>
 
@@ -813,10 +817,11 @@ export function ArchitectureExperience() {
                 <ul className={styles.dashList}>
                   <li>
                     7 live Mainnet <code>VaultGuard</code> PDAs (<code>AUD1VG01</code>, 96 B,
-                    216,000-slot window) cap outflows on every <code>Transact(PUBLIC)</code> and{' '}
-                    <code>ExecViaEscrow</code> (<code>OutflowCapExceeded = 6033</code>): WSOL 500 /
-                    100, USDC, USDT, PYUSD (Token-2022), and EURC 100k / 25k, JitoSOL 500 / 100, and
-                    JLP 25k / 5k (window / single-tx).
+                    216,000-slot window) cap outflows on configured mints across{' '}
+                    <code>Transact(PUBLIC)</code> and <code>ExecViaEscrow</code> (
+                    <code>OutflowCapExceeded = 6033</code>): WSOL 500 / 100, USDC, USDT, PYUSD
+                    (Token-2022), and EURC 100k / 25k, JitoSOL 500 / 100, and JLP 25k / 5k (window
+                    / single-tx).
                   </li>
                   <li>
                     <code>SetPaused</code> supports 1-tx cryptographic hard freeze (
@@ -867,9 +872,11 @@ export function ArchitectureExperience() {
                 <ul className={styles.dashList}>
                   <li>
                     Hash-based note ownership (<code>Poseidon</code> + <code>HKDF-SHA256</code>) and
-                    perfect-ZK Groth16 proofs mean honest depositors can prove ownership of unspent
-                    leaves in a frozen Pool #0 snapshot under a future post-quantum proof system
-                    (such as STARKs) to migrate into Audren v2.
+                    formal-ZK Groth16 proofs (with fresh CSPRNG proving randomness) mean that given
+                    an authenticated pre-break snapshot, spent nullifier set, and available
+                    collateral at freeze, honest depositors can prove ownership of unspent leaves
+                    under a future post-quantum proof system (such as STARKs) to migrate into
+                    Audren v2.
                   </li>
                   <li>
                     Solana L1 PQ upgrades (Recovery Keys targeted March 31, 2027, Quantumglow end of

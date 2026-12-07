@@ -137,7 +137,7 @@ export function DemoPrivacyLens({
       shortHint: 'Recipients see only their note; auditors see only exported proofs',
       title: 'What a counterparty or auditor sees',
       summary:
-        'A payment recipient only decrypts the single note sent to their X25519 view_pk. An auditor or counterparty only sees what you explicitly export: a Mode 1 single-note receipt, a read-only Mode 2 FullViewingKey, or a Mode 3 live ZK holdings proof (>= X or hidden asset).',
+        'A payment recipient only decrypts the single note sent to their X25519 view_pk. An auditor or counterparty only sees what you explicitly export: a Mode 1 single-note receipt, a read-only Mode 2 FullViewingKey, or a Mode 3 live ZK holdings proof (>= X or token ownership with exact balance hidden).',
       activeNode: 1,
       meters: [
         { label: 'Your wallet', badge: useRelayer ? 'Absent' : 'Direct', state: (useRelayer ? 'sealed' : 'partial') as MeterState },
@@ -150,7 +150,7 @@ export function DemoPrivacyLens({
         ['Payment recipient', 'Only their incoming note (106 B memo)'],
         ['Mode 1 receipt (1 note)', 'Mint + amount + SubtreePage leaf match'],
         ['Mode 2 FullViewingKey', 'Read-only inbound & outbound ledger'],
-        ['Mode 3 ZK holdings proof', 'Live unspent >= X or hidden asset (>= 1), exact balance hidden'],
+        ['Mode 3 ZK holdings proof', 'Live unspent >= X or token ownership (>= 1), exact balance hidden'],
       ],
       hiddenTitle: 'Never exposed to recipients or auditors',
       hidden: [
@@ -182,7 +182,7 @@ export function DemoPrivacyLens({
       hidden: [
         ['Private transfer amount & token', 'Encrypted inside commitment'],
         ['Your private spend & view keys', 'Never transmitted'],
-        ['Reference gateway IP logging', 'Zero IP data stored on disk (daily RAM salt only)'],
+        ['Reference gateway IP logging', 'Zero raw IPs on disk (daily RAM-salted IP digests for rate limits; zero IP on broadcast WAL)'],
       ],
     },
     chain: {
@@ -240,7 +240,7 @@ export function DemoPrivacyLens({
     {
       tag: '2 · ZK Envelope',
       title: '192 B Groth16 + memo',
-      detail: '106 B AEAD sealed memo (PQ nk self-memo / X25519 recipient)',
+      detail: '106 B sealed memo (PQ nk AEAD / X25519 recipient / nk XOR dynamic)',
     },
     {
       tag: '3 · Gateway / Pool',

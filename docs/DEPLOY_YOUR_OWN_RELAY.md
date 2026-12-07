@@ -15,7 +15,7 @@ The standalone, non-opinionated Gateway v1 reference implementation, normative s
 | Cluster scope | Single cluster per Worker (`CLUSTER="mainnet"` or `"devnet"`) | Multi-cluster (`?cluster=mainnet\|devnet`) |
 | Hosted references | `https://gateway.audren.xyz` (Mainnet, default `AUDREN_DEFAULT_GATEWAY_URL`), `https://devnet-gateway.audren.xyz` (Devnet, default `AUDREN_DEFAULT_DEVNET_GATEWAY_URL`) | Un-deployed open-source multi-cluster template (live reference gateways run standalone `audren-xyz/gateway`) |
 | Commercial fee models | All 4 (`free`, `onchain`, `offchain`, `hybrid`) + cold `FEE_OWNER_PUBKEY` | Hybrid self-paying + bounded sponsorship |
-| Compliance & VIP hooks | Built-in opt-in GeoIP, API-Key/JWKS JWT, signed R2 OFAC screening, zero-PII R2/webhook audit, + 6 recipes (`holdings-threshold-gate`, `x402`, `kyc`, `realtime-risk-api`, `poi-verifier`, `tiered-toll`) | Core firewall & anti-abuse only |
+| Compliance & VIP hooks | Built-in opt-in GeoIP, API-Key/JWKS JWT, signed R2 OFAC screening, no-raw-IP R2/webhook audit (`callerId` & `country` emitted on authenticated requests, redacted on anonymous requests), + 6 recipes (`holdings-threshold-gate`, `x402`, `kyc`, `realtime-risk-api`, `poi-verifier`, `tiered-toll`) | Core firewall & anti-abuse only |
 | Swap proxy routes | Zero swap API keys needed (pure `audren-gateway/v1`) | Includes `/v1/swap/*` proxy routes for `audren.xyz` |
 | Conformance target | 24/24 `@audren-xyz/gateway-conformance` | Core firewall, security headers, and error-code parity |
 
@@ -26,10 +26,10 @@ Independent operators should always clone and deploy **[`audren-xyz/gateway`](ht
 ## Cryptographic Privacy & Encrypted-Memo Blindness
 
 - **Spending keys & shielded balances:** Never leave the user's device. The Gateway only receives unsigned `Transact` (`Tag 5`) or `ExecViaEscrow` (`Tag 6`) instructions plus optional `setupAtas` / allowlisted zero-signer `preInstructions`.
-- **Encrypted `106 B` memos & `14 B` `payment_id`:** Every shielded output memo (`34 B` header/AAD + `72 B` AEAD ciphertext) encrypts the note opening and optional `14 B` `payment_id` invoice/memo reference using **post-quantum symmetric `nk`-keyed ChaCha20-Poly1305** for self-owned outputs (self-deposits, change, dynamic swap outputs, and partial-fill refunds via `encryptSelfNoteMemo` / `prepareDynamicSelfNoteMemo`, wire-indistinguishable from X25519 memos with zero X25519 HNDL exposure) and **X25519 ECDH** to the recipient's viewing key for third-party recipient memos. Even when an operator configures a read-only `RELAYER_FVK_JSON` to accept shielded `cm2` fee notes, that key can **only** decrypt the operator's own `cm2` fee note — the user's recipient (`cm0`), change (`cm1`), and `14 B` `payment_id` stay cryptographically opaque.
+- **Encrypted `106 B` memos & `14 B` `payment_id`:** Every static shielded output memo (`34 B` header/AAD + `72 B` AEAD ciphertext) encrypts the note opening and optional `14 B` `payment_id` invoice/memo reference using **post-quantum symmetric `nk`-keyed ChaCha20-Poly1305** for self-owned static deposits and change (`encryptSelfNoteMemo`, wire-indistinguishable from X25519 memos with zero recipient X25519 HNDL exposure) and **X25519 ECDH** to the recipient's viewing key for third-party recipient memos. Dynamic memos (`AUD1DYN1`/`AUD1RFD1`, no Poly1305 tag or `payment_id`) derive their `72 B` XOR keystream mask from `nk` for self-owned outputs (`prepareDynamicSelfNoteMemo`) or from X25519 for third-party dynamic deposits (`prepareDynamicNoteMemo` / `prepareDynamicDepositForRecipient`), and on `Tag 6 ExecViaEscrow` the public instruction data carries `dyn_mask_72` alongside the already-public DeFi output amount and mint stamped on-chain. When an operator configures a read-only `RELAYER_FVK_JSON` to accept shielded `cm2` fee notes, the fee verifier inspects `cm2` (cryptographically, that FVK can decrypt any note addressed to the operator's viewing key, while remaining blind to other users' static `cm0`/`cm1` memos, recipient stealth addresses, and `14 B` `payment_id` references).
 - **Public boundary:** Public withdrawals (`Tag 5`, `ASSET_MODE_PUBLIC`) and DeFi CPIs (`Tag 6`, `ExecViaEscrow`) expose their public destination/router accounts by design; Layer 1 address screening (`screen.ts`) operates strictly on those public accounts (plus pre-/post-simulation SPL/Token-2022 `owner`, `delegate`, and `closeAuthority` fields).
 - **Mode 3 Holdings Gate privacy boundary:** Verifying live `NullifierPDA` unspentness shares the backing note nullifier(s) with the Gateway (allowing it to observe if that specific note is later spent on-chain). Users can isolate future spends by rotating the note via a private `Transact` self-transfer. Audit logs (`audit.ts`) mark proof-only Mode 3 requests as `anonymousIdentity: true` so `country` is always redacted (`null`).
-- **Telemetry & Zero-IP Broadcast WAL:** Cloudflare `observability` is disabled (`{ "enabled": false }`). Client IPs are read strictly from `cf-connecting-ip`, IPv6 is masked to `/64`, and IP hashes use an ephemeral per-UTC-day 32-byte random salt kept strictly in Durable Object RAM (never persisted to SQLite — `pending_broadcasts` persists only pre-broadcast WAL transaction metadata with zero IP or reservation correlation on disk). Supports deterministic payload-matched idempotent retries (excluding server-selected payer keys), `maxValidBlockHeight` deadlines (`408 DEADLINE_EXCEEDED`), `ALLOWED_ESCROW_SHARDS`, `SEND_RPC_HEADERS_JSON` send-only forwarding, isolated read-only `STATS_TOKEN` monitoring, and runtime-agnostic Node 22+ / Bun / Deno embedding via published `@audren-xyz/gateway-core@1.1.1` on npm.
+- **Telemetry & Zero-IP Broadcast WAL:** Cloudflare `observability` is disabled (`{ "enabled": false }`). Client IPs are read strictly from `cf-connecting-ip`, IPv6 is masked to `/64`, and IP hashes use an ephemeral per-UTC-day 32-byte random salt kept strictly in Durable Object RAM (rate-limit buckets `rate_buckets` and short-lived `pending_reservations` persist daily-RAM-salted IP digests plus authenticated caller IDs when caller quotas apply, never raw IPs, while `inflight_nullifiers`, `open_page_locks`, and `pending_broadcasts` persist zero IP or reservation correlation on disk). Supports deterministic payload-matched idempotent retries (excluding server-selected payer keys), `maxValidBlockHeight` deadlines (`408 DEADLINE_EXCEEDED`), `ALLOWED_ESCROW_SHARDS`, `SEND_RPC_HEADERS_JSON` send-only forwarding, isolated read-only `STATS_TOKEN` monitoring, and runtime-agnostic Node 22.13+ / Bun / Deno embedding via published `@audren-xyz/gateway-core@1.1.1` on npm.
 
 ## Post-Quantum & Cryptographic Hardening for Gateway Operators
 
@@ -101,7 +101,7 @@ cp wrangler.jsonc wrangler.prod.jsonc
 
 # 2. (If SCREENING_ENABLED="true") Generate Ed25519 signing key outside repo & build initial signed OFAC snapshot locally
 umask 077 && mkdir -p ~/.config/audren-gateway-mainnet
-npx --yes @audren-xyz/gateway-screening-publisher --generate-key > ~/.config/audren-gateway-mainnet/screening-key.json
+test -f ~/.config/audren-gateway-mainnet/screening-key.json || npx --yes @audren-xyz/gateway-screening-publisher --generate-key > ~/.config/audren-gateway-mainnet/screening-key.json
 node -p 'JSON.parse(require("fs").readFileSync(process.env.HOME+"/.config/audren-gateway-mainnet/screening-key.json","utf8")).signingPubkeyHex'
 SCREENING_SIGNING_KEY_HEX=$(node -p 'JSON.parse(require("fs").readFileSync(process.env.HOME+"/.config/audren-gateway-mainnet/screening-key.json","utf8")).signingKeySeedHex') \
   npx --yes @audren-xyz/gateway-screening-publisher --out ~/.config/audren-gateway-mainnet/ofac-solana.json --min-addresses 1
@@ -110,8 +110,9 @@ SCREENING_SIGNING_KEY_HEX=$(node -p 'JSON.parse(require("fs").readFileSync(proce
 #    - Rename "name" (e.g. "audren-gateway-mainnet")
 #    - Remove "RPC_URL" from "vars" so you can attach a private QuickNode / Helius / Triton URL as a Wrangler secret
 #    - Configure your policy vars (CLUSTER, FEE_MODEL, BLOCKED_COUNTRIES, AUTH_MODE, JWT_ISSUER exact match, etc.)
-#    - If SCREENING_ENABLED="true", uncomment r2_buckets with "bucket_name": "audren-mainnet-screening" and paste
-#      signingPubkeyHex into SCREENING_SIGNING_PUBKEY_HEX (NEVER upload signingKeySeedHex to the Worker!)
+#    - If SCREENING_ENABLED="true", uncomment r2_buckets with "bucket_name": "audren-mainnet-screening", set
+#      "SCREENING_LIST_URL": "r2://screening/ofac-solana.json", and paste signingPubkeyHex into
+#      SCREENING_SIGNING_PUBKEY_HEX (NEVER upload signingKeySeedHex to the Worker!)
 
 # 4. Provision the R2 bucket & upload the initial signed snapshot BEFORE deploy
 npx --yes pnpm@10 exec wrangler r2 bucket create audren-mainnet-screening --config wrangler.prod.jsonc
@@ -164,7 +165,7 @@ import { createHoldingsThresholdGateHook } from './examples/holdings-threshold-g
 export const CUSTOM_HOOKS = [
   createHoldingsThresholdGateHook({
     mint: WSOL_MINT,
-    minThreshold: 20_000_000_000n, // >= 20 SOL (or 1n for hidden-asset ownership)
+    minThreshold: 20_000_000_000n, // >= 20 SOL (or 1n for token ownership with exact amount hidden)
     verifierDomain: 'gateway.myapp.com',
     mode: 'sponsor_if_proven', // or 'require_proof'
     grantFeeExempt: true,

@@ -175,7 +175,7 @@ function parseHumanToBaseUnits(
   if (s.startsWith('-')) return { error: 'Amount must be greater than 0.' }
   if (s === '0' || /^0+\.?0*$/.test(s)) {
     return {
-      error: 'Minimum must be greater than 0 (switch to "Hidden asset" mode to prove you hold any non-zero amount).',
+      error: 'Minimum must be greater than 0 (switch to "Token ownership" mode to prove you hold any non-zero amount).',
     }
   }
   const normalized = s.startsWith('.') ? `0${s}` : s.endsWith('.') ? s.slice(0, -1) : s
@@ -613,7 +613,7 @@ export function Mode3HoldingsPanel({
   const proverDisabledReason = useMemo(() => {
     if (!activeGroup || !activeMeta) return null
     if (proofKind === 'threshold' && activeMeta.decimalsKnown === false) {
-      return `Token decimals for ${activeMeta.symbol} are unknown. Click "Resolve token decimals" on the balance card or switch to "Hidden asset (amount secret)" mode.`
+      return `Token decimals for ${activeMeta.symbol} are unknown. Click "Resolve token decimals" on the balance card or switch to "Token ownership (amount secret)" mode.`
     }
     if (proofKind === 'threshold' && !thresholdText.trim()) {
       return `Enter a minimum ${activeMeta.symbol} amount (or tap 25% / 50% / 100%).`
@@ -637,7 +637,7 @@ export function Mode3HoldingsPanel({
       }
       if (extra.kind === 'threshold') {
         if (em.decimalsKnown === false) {
-          return `Token decimals for ${em.symbol} are unknown. Switch that claim to "Hidden asset (amount secret)" mode.`
+          return `Token decimals for ${em.symbol} are unknown. Switch that claim to "Token ownership (amount secret)" mode.`
         }
         if (!extra.thresholdText.trim()) {
           return `Enter a minimum ${em.symbol} amount for your extra portfolio claim.`
@@ -752,7 +752,7 @@ export function Mode3HoldingsPanel({
         units = 1n
       } else {
         if (meta.decimalsKnown === false) {
-          setProveError(`Resolve decimals for ${meta.symbol} first or switch it to Hidden asset mode.`)
+          setProveError(`Resolve decimals for ${meta.symbol} first or switch it to Token ownership mode.`)
           return
         }
         const parsed = parseHumanToBaseUnits(extra.thresholdText, meta.decimals)
@@ -1787,7 +1787,7 @@ export function Mode3HoldingsPanel({
                       setProveError(null)
                     }}
                   >
-                    Hidden asset (amount secret)
+                    Token ownership (amount secret)
                   </button>
                   <button
                     type="button"
@@ -1904,7 +1904,7 @@ export function Mode3HoldingsPanel({
                           )
                         }
                       >
-                        {extra.kind === 'ownership' ? 'Hidden asset' : `≥ X ${extraMeta.symbol}`}
+                        {extra.kind === 'ownership' ? 'Token ownership' : `≥ X ${extraMeta.symbol}`}
                       </button>
                       <button
                         type="button"

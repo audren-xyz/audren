@@ -1095,7 +1095,7 @@ export function DevnetDemoExperience() {
       }
       const threshLabel =
         sandboxMode3Artifact.thresholdLamports === 1n
-          ? 'hidden SOL (>= 1 lamport)'
+          ? 'SOL ownership (amount hidden, >= 1 lamport)'
           : `>= ${(Number(sandboxMode3Artifact.thresholdLamports) / 1e9).toFixed(4)} SOL`
 
       if (!liveDevnet) {
@@ -1189,7 +1189,7 @@ export function DevnetDemoExperience() {
             <ArrowLeft size={13} /> audren.xyz
           </Link>
           <div className="demo-meta-tags mono">
-            <span>Audren {AUDREN.deployedReleaseTag}</span>
+            <span>Program {AUDREN.deployedReleaseTag} · SDK v{AUDREN.publishedSdkVersion}</span>
             <span>Private transfers &amp; DeFi</span>
             <span>Private balance proofs</span>
           </div>
@@ -1567,7 +1567,7 @@ export function DevnetDemoExperience() {
 
                   <div className="lv-field-block">
                     <span className="lv-label">
-                      Step 3 · Prove what you hold (≥ 50% SOL or hidden asset · zero tx fees)
+                      Step 3 · Prove what you hold (≥ 50% SOL or token ownership · zero tx fees)
                     </span>
                     {!sandboxNote && (
                       <p className="lv-receipt-copy" style={{ marginBottom: '0.5rem' }}>
@@ -1612,7 +1612,7 @@ export function DevnetDemoExperience() {
                         }
                         onClick={() => void handleProveSandboxMode3('ownership')}
                       >
-                        <ShieldCheck size={13} /> Prove hidden SOL (amount secret)
+                        <ShieldCheck size={13} /> Prove SOL ownership (amount secret)
                       </button>
                     </div>
 
