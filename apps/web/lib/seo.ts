@@ -5,6 +5,9 @@ const LLMS_ALTERNATE_TYPES: NonNullable<NonNullable<Metadata['alternates']>['typ
     { url: 'https://audren.xyz/llms.txt', title: 'Audren LLM & AI Agent Index' },
     { url: 'https://audren.xyz/llms-full.txt', title: 'Audren Complete AI Agent Reference' },
   ],
+  'text/markdown': [
+    { url: 'https://audren.xyz/llms-full.txt', title: 'Audren Complete AI Agent Reference (Markdown)' },
+  ],
 }
 
 export function pageAlternates(canonical: string): NonNullable<Metadata['alternates']> {

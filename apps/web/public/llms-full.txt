@@ -1,12 +1,14 @@
 # Audren Protocol: Complete Engineering & AI Agent Reference
 
-> Canonical, single-fetch technical specification for AI coding agents, protocol architects, wallet integrators, and infrastructure operators evaluating or building on Audren (`v1.7.0` live on Mainnet & Devnet, wire `PROTOCOL_VERSION = 1`, live npm `@audren-xyz/sdk@1.7.4` & `@audren-xyz/gateway-core@1.1.1`, Apache-2.0) on Solana.
+> Canonical, single-fetch technical specification for AI coding agents, protocol architects, wallet integrators, and infrastructure operators evaluating or building on Audren (`v1.7.0` live on Mainnet & Devnet, wire `PROTOCOL_VERSION = 1`, live npm `@audren-xyz/sdk@1.7.4`, `@audren-xyz/gateway-core@1.1.1`, `@audren-xyz/gateway-conformance@1.0.6`, `@audren-xyz/gateway-screening-publisher@1.0.8`, Apache-2.0) on Solana.
 >
 > Concise index: https://audren.xyz/llms.txt
-> Website: https://audren.xyz
+> Website: https://audren.xyz (GET with `Accept: text/markdown` returns `/llms.txt` on `/` and `/llms-full.txt` on subpages)
+> Live App & Sandbox: https://audren.xyz/demo/ (Sandbox: `?mode=sandbox`, Verifier: `?mode=verify`)
 > Core repository: https://github.com/audren-xyz/audren
 > Gateway repository: https://github.com/audren-xyz/gateway
-> Examples repository: https://github.com/audren-xyz/examples
+> Examples repository (11 runnable examples): https://github.com/audren-xyz/examples
+> Organization profile & security policy: https://github.com/audren-xyz/.github
 
 ---
 
@@ -35,6 +37,22 @@ Core design properties that distinguish Audren's architecture on Solana:
    - **Mode 1 (`SelectiveDisclosureProof`):** Per-note cryptographic opening `(stealth_owner, mint, amount, blinding)` verified with a single Poseidon5 hash against the on-chain `SubtreePage` leaf. Shares zero viewing keys, zero spending keys, and zero private `payment_id` memo text.
    - **Mode 2 (`FullViewingKey`):** Read-only `(spend_pk, nk, view_sk, view_pk)` key (including per-sub-account `exportSubaccountFullViewingKey`) for watch-only wallets, private merchant checkout reconciliation, institutional reporting, or fee-verifying Gateways (a Gateway needs only its own fee FVK, never a user's FVK). Cannot spend funds.
    - **Mode 3 (`ThresholdBalanceProof`, `audren-balance-proof/v1`):** Live zero-knowledge proof of ownership (`minThreshold = 1`), threshold solvency (`minThreshold = X`, e.g., `>= 20 SOL` or `>= 300 USDC`), or multi-asset portfolios (`provePortfolioHoldings` / `verifyPortfolioHoldings` binding multiple disclosed mints under one challenge, hiding exact balances and other holdings) across `1..=8` disjoint sub-proofs per asset (up to 16 fragmented notes, zero consolidation) reusing the frozen `vk_id = 0` Groth16 circuit completely off-chain with dedicated domain separator `"audren/v1/balance_proof"` (cryptographically unspendable on Solana). Clients auto-discover VIP Gateway gates via `proveHoldingsForGateway` (`policy.holdingsGate` on `GET /v1/info`). Verifiers check BN254 Groth16 pairings in pure JavaScript (`@noble/curves/bn254`, zero WASM, zero 3.93 MB proving key) plus batched Solana `getMultipleAccounts` verification (1 call for `<= 100` deduplicated addresses, chunked at 100 addresses on larger portfolios) confirming `GlobalRootHistory`/`RootCheckpoint` membership and live `NullifierPDA` non-existence (ignoring 1-lamport SystemProgram 0-byte dust accounts). Privacy boundary: proofs serialize the disclosed `mint`, `minThreshold`, `verifierDomain`, `challenge`, and `expiresAtUnix`, and live unspentness discloses backing note nullifier(s) to the verifier (who can observe when that specific note is later spent on-chain or correlate proofs for the same unspent note across colluding verifiers); rotating the note via a private `Transact` self-transfer isolates future spends.
+
+### 1.1 Ways to Use Audren & Interactive `/demo/` App Guide
+
+Anyone can use Audren through five distinct entrypoints with zero vendor lock-in:
+
+1. **No-Wallet Free Devnet Sandbox (`https://audren.xyz/demo/?mode=sandbox`):** Generates ephemeral browser keys, requests bounded Devnet faucet SOL, executes live on-chain Devnet `Deposit` (Tag 3), local WASM `192 B` Groth16 proving, Private `Transact` (Tag 5), Mode 1 receipt verification, and live Mode 3 unspent/spent checks with zero wallet extension or SOL required.
+2. **No-Wallet Proof Verifier (`https://audren.xyz/demo/?mode=verify`):** Verifies any Mode 3 `X-Audren-Holdings-Proof` header/JSON (single-asset or multi-asset portfolio) live against Solana RPC in pure JS (`@noble/curves/bn254`, zero WASM) and verifies Mode 1 single-payment receipts against `SubtreePage`. Ships 4 inspectable offline samples directly addressable by URL: `?mode=verify&sample=vip-sol`, `?mode=verify&sample=otc-usdc`, `?mode=verify&sample=asset-only`, and `?mode=verify&sample=portfolio-sol-usdc`.
+3. **Self-Custodial Web Wallet Vault (`https://audren.xyz/demo/`):** Mainnet-first (with 1-click Devnet switch) browser wallet supporting Phantom, Solflare, Backpack (via Wallet Standard `@solana/kit`) or standalone local seed + watch-only Mode 2 `FullViewingKey` unlock. Supports:
+   - **Shield (`Deposit`, Tag 3):** Native SOL, classic SPL, and Token-2022 (including `TransferFeeConfig` via automatic `DEPOSIT_FLAG_DYNAMIC_MEMO` `0x20`), optional custom `aud1...` recipient, and optional encrypted `14 B` `payment_id` invoice memo.
+   - **Private Send (`Transact`, Tag 5):** Reusable `aud1...` addresses, `audren:` & HTTPS payment links (rejecting cross-cluster Devnet/Mainnet mismatches fail-closed and preserving verbatim `paymentIdBytes`), HD sub-accounts, and automatic multi-note consolidation.
+   - **Shielded Swap (`ExecViaEscrow`, Tag 6):** 6 DEX aggregators (`AudrenSwapRouter`: Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute) with `'auto'` racing and `EXEC_FLAG_FEE_ON_OUTPUT`.
+   - **Shielded DeFi (Kamino Lending & Yield Vaults):** Atomic `USDC <-> cUSDC` and `USDC <-> kPrimeUSDC` via `ExecViaEscrow` + zero-dust deterministic `B_i` DeFi Session wallets for stateful protocols.
+   - **Withdraw (`Transact`, Tag 5 `ASSET_MODE_PUBLIC`):** Public SPL/Token-2022 exit or atomic WSOL-to-SOL unwrap (`WITHDRAW_FLAG_UNWRAP_WSOL`), supporting 0-SOL destination wallets and soft-pause full exits (`output_mask == 0`).
+   - **URL Deep-Links:** `https://audren.xyz/demo/?gateway=<https-url>&cluster=mainnet|devnet` (requires explicit user confirmation before switching Gateways) and `https://audren.xyz/demo/?to=<aud1...>&mint=<mint>&amount=<raw-u64>&paymentId=<memo>&cluster=mainnet|devnet`.
+4. **Developer SDKs & On-Chain CPI:** TypeScript (`@audren-xyz/sdk@1.7.4`), Rust (`audren-client` + `#![no_std]` `audren-cpi`), Swift (`AudrenSDK`), and Kotlin (`xyz.audren.sdk`); see Sections 6 and 7 below.
+5. **Self-Hosted Gateway (`https://audren.xyz/gateways/` & `audren-xyz/gateway`):** Interactive policy builder generating `wrangler.prod.jsonc` and deployment CLI commands, 1-click Cloudflare Workers deploy, or embeddable `@audren-xyz/gateway-core@1.1.1` for Node/Bun/Deno; see Section 8 below.
 
 ---
 
@@ -175,7 +193,7 @@ Package entry points:
 
 - **`@audren-xyz/sdk/worker`**: Zero-boilerplate browser Web Worker prover client (`createBrowserProverClient`) with fail-closed SHA-256 verification of `audren_circuits.wasm` and `audren_joinsplit.pk`.
 
-All six end-to-end Node 22+ TypeScript recipes below compile under strict TypeScript against published `@audren-xyz/sdk@1.7.4` with zero runtime dependencies beyond `@audren-xyz/sdk`:
+All seven end-to-end TypeScript recipes below compile under strict TypeScript against published `@audren-xyz/sdk@1.7.4` with zero runtime dependencies beyond `@audren-xyz/sdk`:
 
 ### Recipe 6.1: Shield Native SOL (`Deposit`, Tag 3 -> Compiled Solana Tx v1 -> RPC `sendTransaction`)
 
@@ -957,6 +975,36 @@ export async function inspectAndProveBearerClaim(params: {
 }
 ```
 
+### Recipe 6.7: Non-Blocking Browser Proving (`@audren-xyz/sdk/worker`)
+
+In browsers, NEVER run `AudrenWasmProver.proveJoinsplit` on the UI main thread (proving takes ~2s and would freeze animations/clicks). Copy `node_modules/@audren-xyz/sdk/wasm/{audren_circuits.wasm,audren_joinsplit.pk}` and `node_modules/@audren-xyz/sdk/dist/prover-worker.js` to your static `/wasm/` folder and use `@audren-xyz/sdk/worker` (`createBrowserProverClient`), which verifies SHA-256 hashes fail-closed inside a dedicated Web Worker, isolates `warm()` vs `prove()` timeouts, supports `AbortSignal`, and scrubs transferred witness/seed buffers:
+
+```ts
+import { createBrowserProverClient } from '@audren-xyz/sdk/worker';
+import type { JoinSplitWitness } from '@audren-xyz/sdk/prover';
+
+export async function proveInBrowserWorker(
+  witness: JoinSplitWitness,
+  signal?: AbortSignal,
+) {
+  const prover = createBrowserProverClient({
+    workerUrl: '/wasm/prover-worker.js',
+    wasmUrl: '/wasm/audren_circuits.wasm',
+    pkUrl: '/wasm/audren_joinsplit.pk',
+    warmTimeoutMs: 30_000,
+    proveTimeoutMs: 45_000,
+  });
+  try {
+    // Optional: warm in background on wallet unlock (never aborts an active prove)
+    await prover.warm({ signal });
+    const { result, elapsedMs } = await prover.prove(witness, { signal });
+    return { proof192: result.proof192, publicInputHash: result.publicInputHash, nf0: result.nf0, elapsedMs };
+  } finally {
+    prover.dispose();
+  }
+}
+```
+
 ### Browser Local Vault Encryption Reference (`apps/web/lib/vault-storage.ts`, Web App Reference)
 
 Note: encrypted browser persistence and `WELL_KNOWN_TOKENS` (25 mints in `apps/web/lib/protocol.ts`) are reference web-app modules rather than exports of `@audren-xyz/sdk`. In `apps/web/lib/vault-storage.ts`, `CompactWalletStore` snapshots and resolved mint metadata are encrypted at rest in IndexedDB (`audren_vault_store` / `compact_stores`, with encrypted `localStorage` fallback) using **AES-256-GCM** (random 12-byte IV, 128-bit tag), AAD = raw 32-byte `spendPkBytes`, and single-shot `SHA-256(nkBytes || utf8(domain))` key derivation with exact domains:
@@ -976,6 +1024,39 @@ All four SDKs verify byte-for-byte cryptographic parity against `spec/test-vecto
 | **Rust** (`crates/client`) | Git Cargo crate (`audren-client`) | Yes (+ PQ self-memos + `audren:` payment URIs + `audren-bearer/v1` + 1-call Mode 3 single & multi-asset portfolio prover/verifier) | Yes (native `ark-groth16` + 1-call store JoinSplit) | Yes | Zero HTTP deps (core/builders/planner only) |
 | **Swift** (`packages/swift`, iOS 15+ / macOS 13+) | Local SPM + XCFramework (`crates/audren-ffi`; build via `scripts/build-mobile-sdks.sh ios` for `v1.7.2+` 118 exports) | Yes (118 UniFFI exports, incl. `isValidAudrenAddress`, `audren:` payment URIs, `audren-bearer/v1` PQ bearer notes, PQ self-memos, `ArchiveRoot`, `Deposit` `0x10`/`0x20`, Mode 1 export & native 1-call Mode 3 single & multi-asset portfolio prover/verifier) | Yes (native 1-call store JoinSplit + Mode 3 store prover + `4,611 B` witness) | Yes (`CompactWalletStore` page ingestion, pruning, witness batch & HRW decoys; app fetches RPC pages) | App-layer HTTP |
 | **Kotlin** (`packages/kotlin`, Android API 24+ / JVM 21+) | Local Gradle 9.7.1 + JNA (`crates/audren-ffi`) | Yes (118 UniFFI exports, incl. `isValidAudrenAddress`, `audren:` payment URIs, `audren-bearer/v1` PQ bearer notes, PQ self-memos, `ArchiveRoot`, `Deposit` `0x10`/`0x20`, Mode 1 export & native 1-call Mode 3 single & multi-asset portfolio prover/verifier) | Yes (native 1-call store JoinSplit + Mode 3 store prover + `4,611 B` witness) | Yes (`CompactWalletStore` page ingestion, pruning, witness batch & HRW decoys; app fetches RPC pages) | App-layer HTTP |
+
+### 7.1 On-Chain Solana Program CPI (`#![no_std]` `audren-cpi`) & Complete 11-Example Directory
+
+External Solana smart contracts (Pinocchio, Anchor, or classic `solana-program`) can CPI directly into deployed Pool `#0` (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`) using the zero-allocation `#![no_std]` crate `crates/audren-cpi` (tested end-to-end in `tests/mock-cpi-caller/`):
+
+```toml
+# Pinocchio programs (default features: zero-allocation CPI wrappers + wire encoders + 15 PDAs)
+audren-cpi = { git = "https://github.com/audren-xyz/audren", branch = "main" }
+
+# Anchor / solana-program (zero Solana runtime dependencies: pure #![no_std] wire encoders & account metas)
+audren-cpi = { git = "https://github.com/audren-xyz/audren", branch = "main", default-features = false }
+```
+
+Supported CPI instructions & Solana call-stack budgets (Solana max CPI height = `5`, top-level instruction = `1`):
+- `OpenPage` (`Tag 2`) & `ArchiveRoot` (`Tag 10`): `+1` internal CPI (`System`) -> safe up to **Caller Height `3`** (caller `3` -> Audren `4` -> System `5`).
+- `Deposit` (`Tag 3`, incl. `0x10 DEPOSIT_FLAG_SEPARATE_RENT_PAYER` for 0-lamport read-only PDA depositors & `0x20 DEPOSIT_FLAG_DYNAMIC_MEMO` for on-chain `AUD1DYN1` amount stamping) & `Transact` (`Tag 5`): safe up to **Caller Height `3`** for Classic SPL/SOL, or **Caller Height `2`** for Token-2022 + `TransferHook` with 0 hook sub-CPIs (**Height `1`** leaving 1 level for a hook CPI).
+- `ExecViaEscrow` (`Tag 6`): top-level **Height `1` only** (do not nest behind another CPI).
+
+**Complete 11-Example Directory (`https://github.com/audren-xyz/examples`):**
+
+| Example Path | Language | What It Demonstrates |
+| :--- | :--- | :--- |
+| `rust/quickstart` | Rust (`audren-client`) | All 6 building blocks (canonical stdout parity with TS, Swift, Kotlin) |
+| `rust/shielded-transfer` | Rust (`audren-client`) | Native SOL `Deposit` (Tag 3) + auto-`OpenPage` + Transaction v1 (`0x81`) + tight CU limits |
+| `rust/institutional-audit` | Rust (`audren-client`) | Mode 1 Selective Disclosure, Mode 2 `FullViewingKey` & Mode 3 offline ZK Holdings `>= 20 SOL` |
+| `typescript/quickstart` | TypeScript (`@audren-xyz/sdk`) | All 6 building blocks (canonical stdout parity with Rust, Swift, Kotlin) |
+| `typescript/merchant-invoicing` | TypeScript (`@audren-xyz/sdk`) | Isolated `#2 Merchant` HD sub-account, `audren:` payment URI, encrypted `14 B` `payment_id`, Mode 2 FVK order matching, Mode 1 receipt |
+| `typescript/bearer-notes` | TypeScript (`@audren-xyz/sdk`) | `audren-bearer/v1` `#audb1...` links, `#fragment`-only fail-closed parser, HRW decoy inspection, `0 B` `NullifierPDA` dust resistance, sender recovery, real `192 B` Groth16 `omitNf1` claim |
+| `typescript/holdings-proof` | TypeScript (`@audren-xyz/sdk`) | Mode 3 ZK ownership (`>= 1`), 4-note threshold (`>= 20 SOL`), & multi-asset `SOL + USDC` portfolio proofs (offline mock or live Solana RPC) |
+| `typescript/rpc-scanner` | TypeScript (`@audren-xyz/sdk`) | Live zero-indexer `CompactWalletStore` + `GlobalRootHistory` ordinary-RPC scan (`strict` default, opt-in `fast` `dataSlice`) |
+| `typescript/private-swap` | TypeScript (`@audren-xyz/sdk`) | `ExecViaEscrow` (Tag 6) + 6-aggregator `AudrenSwapRouter.fromEnv` with automatic 64-account CPI fallback |
+| `typescript/kamino-private-defi` | TypeScript (`@audren-xyz/sdk`) | Kamino Lending (`USDC <-> cUSDC`) & Kamino Prime USDC Yield Vault (`USDC <-> kPrimeUSDC`) via `ExecViaEscrow` |
+| `swift/quickstart` & `kotlin/quickstart` | Swift / Kotlin (UniFFI) | Native mobile 6 building blocks (`AudrenSDK` iOS/macOS & `xyz.audren.sdk` Android/JVM, byte-for-byte parity with Rust & TS) |
 
 ### Running All 4 Examples & Verifying Byte-for-Byte Parity
 

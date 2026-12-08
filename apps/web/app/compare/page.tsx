@@ -36,6 +36,7 @@ const COMPARE_JSON_LD = jsonLdScript({
       '@type': 'TechArticle',
       headline: 'Solana Privacy Protocol Comparison: Audren vs Token-2022 Confidential Balances, Privacy Rings, Privacy Cash & Nimbus/Arcium',
       url: 'https://audren.xyz/compare/',
+      dateModified: '2026-12-08',
       author: { '@id': 'https://audren.xyz/#organization' },
       publisher: { '@id': 'https://audren.xyz/#organization' },
       about: [

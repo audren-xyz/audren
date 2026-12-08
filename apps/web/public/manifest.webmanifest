@@ -1,0 +1,28 @@
+{
+  "name": "Audren",
+  "short_name": "Audren",
+  "description": "Self-custodial, zero-crank Multi-Asset Shielded Pool (MASP) on Solana for private payments, atomic shielded DeFi, and live ZK proofs of holdings.",
+  "start_url": "/demo/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#F4F1EA",
+  "theme_color": "#121210",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    },
+    {
+      "src": "/apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png"
+    },
+    {
+      "src": "/logo.png",
+      "sizes": "1024x1024",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

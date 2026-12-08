@@ -6,7 +6,7 @@ import { breadcrumbList, jsonLdScript, pageAlternates } from '@/lib/seo'
 export const metadata: Metadata = {
   title: 'Solana MASP Specification: BN254 Groth16 & sBPFv3',
   description:
-    `Formal Audren ${AUDREN.releaseTag} specification: 4-ary Depth-20 MASP, 17,861-R1CS BN254 Groth16 circuit, inline GlobalRootHistory, 11 instruction tags (including ArchiveRoot Tag 10 & Deposit 0x10/0x20), and CU limits.`,
+    `Audren ${AUDREN.releaseTag} Solana MASP spec: 4-ary Depth-20 tree, 17,861-R1CS BN254 Groth16, inline GlobalRootHistory, 11 tags (ArchiveRoot, Deposit 0x10/0x20), and CU budgets.`,
   alternates: pageAlternates('https://audren.xyz/architecture/'),
   openGraph: {
     title: 'Solana MASP Specification: BN254 Groth16 & sBPFv3 · Audren',
@@ -37,6 +37,7 @@ const ARCHITECTURE_JSON_LD = jsonLdScript({
       '@type': 'TechArticle',
       headline: `Audren ${AUDREN.releaseTag} Solana Multi-Asset Shielded Pool (MASP) Specification`,
       url: 'https://audren.xyz/architecture/',
+      dateModified: '2026-12-08',
       author: { '@id': 'https://audren.xyz/#organization' },
       publisher: { '@id': 'https://audren.xyz/#organization' },
       about: [

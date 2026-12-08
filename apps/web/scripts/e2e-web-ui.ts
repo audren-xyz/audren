@@ -62,8 +62,10 @@ async function main() {
   for (const [docPath, mustInclude] of [
     ['/llms.txt', 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3'],
     ['/llms-full.txt', 'audren-gateway/v1'],
+    ['/robots.txt', 'Disallow: /api/'],
     ['/robots.txt', 'Sitemap: https://audren.xyz/sitemap.xml'],
     ['/sitemap.xml', 'https://audren.xyz/llms.txt'],
+    ['/manifest.webmanifest', '"name": "Audren"'],
   ] as const) {
     const res = await fetch(`${BASE_URL}${docPath}`)
     if (!res.ok) {
@@ -77,6 +79,28 @@ async function main() {
       if (body.includes(forbidden)) {
         throw new Error(`Discovery artifact ${docPath} contains disallowed string: ${forbidden}`)
       }
+    }
+  }
+
+  for (const assetPath of ['/favicon.ico', '/apple-touch-icon.png', '/icon.svg', '/logo.png', '/og-image.png'] as const) {
+    const res = await fetch(`${BASE_URL}${assetPath}`)
+    if (!res.ok) {
+      throw new Error(`Required icon/brand asset ${assetPath} returned HTTP ${res.status}`)
+    }
+  }
+
+  if (BASE_URL.startsWith('https://')) {
+    const slashRes = await fetch(`${BASE_URL}/developers`, { redirect: 'manual' })
+    if (slashRes.status !== 301 || !slashRes.headers.get('location')?.endsWith('/developers/')) {
+      throw new Error(`Expected 301 /developers -> /developers/, got ${slashRes.status} -> ${slashRes.headers.get('location')}`)
+    }
+    const mdRes = await fetch(`${BASE_URL}/`, { headers: { accept: 'text/markdown' } })
+    if (
+      !mdRes.ok ||
+      !mdRes.headers.get('content-type')?.startsWith('text/markdown') ||
+      !(await mdRes.text()).includes('AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3')
+    ) {
+      throw new Error(`Accept: text/markdown on ${BASE_URL}/ did not return Audren Markdown index`)
     }
   }
 

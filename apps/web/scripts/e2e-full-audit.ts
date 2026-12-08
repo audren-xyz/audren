@@ -520,6 +520,89 @@ async function main() {
     throw new Error(`Direct Self-Pay v0 Transact with Pool #0 ALT exceeded 1,232 B (${v0Wire.byteLength} B)`)
   }
 
+  // Verify SEO canonical redirects (www -> apex, non-slash -> 301 slash, agent aliases) & Accept: text/markdown negotiation
+  const seoAssetsEnv = {
+    CANONICAL_HOST: 'audren.xyz',
+    ASSETS: {
+      fetch: async (req: Request) => {
+        const p = new URL(req.url).pathname
+        if (p === '/llms.txt') {
+          return new Response('# Audren Index\n', {
+            status: 200,
+            headers: { 'content-type': 'text/plain; charset=utf-8' },
+          })
+        }
+        if (p === '/llms-full.txt') {
+          return new Response('# Audren Full Spec\n', {
+            status: 200,
+            headers: { 'content-type': 'text/plain; charset=utf-8' },
+          })
+        }
+        return new Response('<html><body>Audren</body></html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        })
+      },
+    },
+  }
+  const wwwRes = await webWorker.fetch(new Request('https://www.audren.xyz/developers/?x=1'), seoAssetsEnv)
+  if (wwwRes.status !== 301 || wwwRes.headers.get('location') !== 'https://audren.xyz/developers/?x=1') {
+    throw new Error(`Expected 301 www -> apex redirect, got ${wwwRes.status} -> ${wwwRes.headers.get('location')}`)
+  }
+  const slashRes = await webWorker.fetch(new Request('https://audren.xyz/developers?ref=agent'), seoAssetsEnv)
+  if (slashRes.status !== 301 || slashRes.headers.get('location') !== 'https://audren.xyz/developers/?ref=agent') {
+    throw new Error(`Expected 301 trailing-slash redirect, got ${slashRes.status} -> ${slashRes.headers.get('location')}`)
+  }
+  const wellKnownLlms = await webWorker.fetch(new Request('https://audren.xyz/.well-known/llms.txt'), seoAssetsEnv)
+  if (wellKnownLlms.status !== 301 || wellKnownLlms.headers.get('location') !== 'https://audren.xyz/llms.txt') {
+    throw new Error(`Expected 301 /.well-known/llms.txt -> /llms.txt, got ${wellKnownLlms.status}`)
+  }
+  const mdHome = await webWorker.fetch(
+    new Request('https://audren.xyz/', { headers: { accept: 'text/markdown, text/html;q=0.9' } }),
+    seoAssetsEnv,
+  )
+  if (
+    mdHome.status !== 200 ||
+    !mdHome.headers.get('content-type')?.startsWith('text/markdown') ||
+    mdHome.headers.get('x-content-source') !== '/llms.txt' ||
+    mdHome.headers.get('vary') !== 'Accept' ||
+    !(await mdHome.text()).includes('# Audren Index')
+  ) {
+    throw new Error(`Accept: text/markdown on / did not return /llms.txt markdown cleanly`)
+  }
+  const mdSub = await webWorker.fetch(
+    new Request('https://audren.xyz/developers/', { headers: { accept: 'text/markdown' } }),
+    seoAssetsEnv,
+  )
+  if (
+    mdSub.status !== 200 ||
+    !mdSub.headers.get('content-type')?.startsWith('text/markdown') ||
+    mdSub.headers.get('x-content-source') !== '/llms-full.txt' ||
+    !(await mdSub.text()).includes('# Audren Full Spec')
+  ) {
+    throw new Error(`Accept: text/markdown on /developers/ did not return /llms-full.txt markdown cleanly`)
+  }
+  const browserHtml = await webWorker.fetch(
+    new Request('https://audren.xyz/', {
+      headers: { accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' },
+    }),
+    seoAssetsEnv,
+  )
+  if (
+    browserHtml.status !== 200 ||
+    !browserHtml.headers.get('content-type')?.startsWith('text/html') ||
+    browserHtml.headers.get('vary') !== 'Accept'
+  ) {
+    throw new Error(`Browser Accept: text/html on / did not preserve HTML + Vary: Accept`)
+  }
+  const curlStar = await webWorker.fetch(
+    new Request('https://audren.xyz/', { headers: { accept: '*/*' } }),
+    seoAssetsEnv,
+  )
+  if (curlStar.status !== 200 || !curlStar.headers.get('content-type')?.startsWith('text/html')) {
+    throw new Error(`Accept: */* on / must return HTML, not markdown`)
+  }
+
   // Verify apps/web worker CSRF guard, security headers, and swap route clamps
   const dummyEnv = {
     ASSETS: { fetch: async () => new Response('not found', { status: 404 }) },

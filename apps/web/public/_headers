@@ -2,7 +2,7 @@
   Cache-Control: public, max-age=0, must-revalidate, no-transform
   Content-Security-Policy: default-src 'self'; base-uri 'self'; connect-src 'self' https: http://localhost:* http://127.0.0.1:*; font-src 'self' data:; form-action 'none'; frame-ancestors 'none'; img-src 'self' data:; object-src 'none'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; upgrade-insecure-requests
   Cross-Origin-Opener-Policy: same-origin
-  Link: <https://audren.xyz/llms.txt>; rel="describedby"; type="text/plain"
+  Link: <https://audren.xyz/llms.txt>; rel="describedby"; type="text/plain", <https://audren.xyz/llms-full.txt>; rel="alternate"; type="text/markdown", <https://audren.xyz/sitemap.xml>; rel="sitemap"; type="application/xml"
   Permissions-Policy: camera=(), display-capture=(), geolocation=(), microphone=(), payment=(), publickey-credentials-get=(), usb=()
   Referrer-Policy: strict-origin-when-cross-origin
   Strict-Transport-Security: max-age=31536000; includeSubDomains; preload

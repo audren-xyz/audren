@@ -3712,6 +3712,73 @@ async function handleDefiKaminoQuote(url: URL, env: Env): Promise<Response> {
   })
 }
 
+const CANONICAL_HTML_ROUTES = new Set([
+  '/',
+  '/how-it-works/',
+  '/compare/',
+  '/architecture/',
+  '/developers/',
+  '/gateways/',
+  '/demo/',
+  '/faq/',
+  '/privacy/',
+  '/terms/',
+])
+
+const NON_SLASH_PAGE_REDIRECTS = new Set([
+  '/how-it-works',
+  '/compare',
+  '/architecture',
+  '/developers',
+  '/gateways',
+  '/demo',
+  '/faq',
+  '/privacy',
+  '/terms',
+])
+
+const AGENT_DISCOVERY_REDIRECTS: Record<string, string> = {
+  '/.well-known/llms.txt': '/llms.txt',
+  '/llms.md': '/llms.txt',
+  '/llms-full.md': '/llms-full.txt',
+}
+
+function prefersMarkdown(acceptHeader: string | null): boolean {
+  if (!acceptHeader) return false
+  let qMd = -1
+  let mdIdx = Infinity
+  let qHtml = -1
+  let htmlIdx = Infinity
+  const parts = acceptHeader.split(',')
+  for (let i = 0; i < parts.length; i++) {
+    const seg = parts[i]!.trim()
+    if (!seg) continue
+    const [rawType, ...params] = seg.split(';')
+    const mediaType = rawType!.trim().toLowerCase()
+    if (mediaType !== 'text/markdown' && mediaType !== 'text/html') continue
+    let q = 1
+    for (const p of params) {
+      const m = /^q\s*=\s*(\d(?:\.\d{0,3})?)$/i.exec(p.trim())
+      if (m) {
+        const parsed = Number(m[1])
+        if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 1) {
+          q = parsed
+        }
+      }
+    }
+    if (mediaType === 'text/markdown' && q > qMd) {
+      qMd = q
+      mdIdx = i
+    } else if (mediaType === 'text/html' && q > qHtml) {
+      qHtml = q
+      htmlIdx = i
+    }
+  }
+  if (qMd <= 0) return false
+  if (qHtml < 0) return true
+  return qMd > qHtml || (qMd === qHtml && mdIdx < htmlIdx)
+}
+
 const worker = {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url)
@@ -3720,6 +3787,20 @@ const worker = {
     if (canonicalHost && url.hostname.toLowerCase() === `www.${canonicalHost}`) {
       url.hostname = canonicalHost
       return Response.redirect(url.toString(), 301)
+    }
+
+    if (request.method === 'GET' || request.method === 'HEAD') {
+      const aliasTarget = AGENT_DISCOVERY_REDIRECTS[url.pathname.toLowerCase()]
+      if (aliasTarget) {
+        const dest = new URL(url.toString())
+        dest.pathname = aliasTarget
+        return Response.redirect(dest.toString(), 301)
+      }
+      if (NON_SLASH_PAGE_REDIRECTS.has(url.pathname)) {
+        const dest = new URL(url.toString())
+        dest.pathname = `${url.pathname}/`
+        return Response.redirect(dest.toString(), 301)
+      }
     }
 
     try {
@@ -3878,6 +3959,42 @@ const worker = {
 
       if (url.pathname === '/api/relay/submit' && request.method === 'POST') {
         return await handleDevnetRelaySubmit(request, env)
+      }
+
+      if (
+        (request.method === 'GET' || request.method === 'HEAD') &&
+        CANONICAL_HTML_ROUTES.has(url.pathname)
+      ) {
+        if (prefersMarkdown(request.headers.get('accept'))) {
+          const mdAssetPath = url.pathname === '/' ? '/llms.txt' : '/llms-full.txt'
+          const mdUrl = new URL(mdAssetPath, url.origin)
+          const mdRes = await env.ASSETS.fetch(new Request(mdUrl.toString(), { method: request.method }))
+          if (mdRes.ok) {
+            const headers = new Headers(mdRes.headers)
+            headers.set('content-type', 'text/markdown; charset=utf-8')
+            headers.set('vary', 'Accept')
+            headers.set('x-content-source', mdAssetPath)
+            headers.set('x-robots-tag', 'all')
+            return new Response(request.method === 'HEAD' ? null : mdRes.body, {
+              status: mdRes.status,
+              statusText: mdRes.statusText,
+              headers,
+            })
+          }
+        }
+        const htmlRes = await env.ASSETS.fetch(request)
+        const headers = new Headers(htmlRes.headers)
+        const existingVary = headers.get('vary')
+        if (!existingVary) {
+          headers.set('vary', 'Accept')
+        } else if (!/\baccept\b/i.test(existingVary)) {
+          headers.set('vary', `${existingVary}, Accept`)
+        }
+        return new Response(htmlRes.body, {
+          status: htmlRes.status,
+          statusText: htmlRes.statusText,
+          headers,
+        })
       }
 
       return env.ASSETS.fetch(request)

@@ -4,7 +4,7 @@ import { FAQS } from '@/lib/faq-data'
 import { breadcrumbList, jsonLdScript, pageAlternates } from '@/lib/seo'
 
 export const metadata: Metadata = {
-  title: 'Solana Privacy FAQ: Pools, DeFi, Quantum Readiness & Audits',
+  title: 'Solana Privacy FAQ: Pools, DeFi, Quantum & Audits',
   description:
     'Direct technical answers on Solana shielded pool anonymity sets, zero-indexer RPC sync, ExecViaEscrow DeFi CPIs, post-quantum readiness, viewing keys, and audits.',
   alternates: pageAlternates('https://audren.xyz/faq/'),
@@ -36,6 +36,7 @@ const FAQ_JSON_LD = jsonLdScript({
     {
       '@type': 'FAQPage',
       url: 'https://audren.xyz/faq/',
+      dateModified: '2026-12-08',
       mainEntity: FAQS.map((item) => ({
         '@type': 'Question',
         name: item.q,

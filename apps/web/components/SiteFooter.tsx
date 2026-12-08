@@ -73,6 +73,7 @@ export function SiteFooter({ current }: { current?: NavSection }) {
             SDK examples <ArrowUpRight size={12} />
           </a>
           <a href="/llms.txt">llms.txt (AI agents)</a>
+          <a href="/llms-full.txt">llms-full.txt (full spec)</a>
         </div>
 
         <div className="footer-links-group">
