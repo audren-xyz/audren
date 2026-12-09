@@ -8,7 +8,7 @@ Read the root [`AGENTS.md`](../AGENTS.md) first. This directory holds the isolat
 - **Artifact-Level Zero-BN254 Gate:** `program/Cargo.toml`, `program/Cargo.lock`, `program/src/**`, and the compiled `audren.so` binary MUST contain ZERO references to `bn254`, `alt_bn128`, or `sol_poseidon` (enforced mechanically by `python3 idl/verify-idl.py`).
 - **Excluded from root workspace:** `program/` has its own `Cargo.toml` and `Cargo.lock` (isolated from host `ark-groth16`/`litesvm` dependencies). Always pass `--manifest-path program/Cargo.toml` for `cargo check`, `cargo clippy`, and `cargo test`.
 - **Metadata pins checked by `idl/verify-idl.py`:** Keep `[lib] name = "audren"`, `[workspace.metadata.cli] solana = "4.3.0"`, and the embedded `.security.txt` (`link_section = ".security.txt"`, `email:security@audren.xyz`, `env!("CARGO_PKG_VERSION")`).
-- **Test-only feature `test-vk-rotation`:** NEVER enable `--features test-vk-rotation` for Devnet or Mainnet production deploys! Production ELFs (`target/deploy/audren.so`, `303,792 B`) are built with zero extra features; `target/deploy-vk-rot/audren.so` is built separately only for the LiteSVM `RotateVk` test suite.
+- **Test-only feature `test-vk-rotation`:** NEVER enable `--features test-vk-rotation` for Devnet or Mainnet production deploys! Production ELFs (`program/target/deploy/audren.so`, `303,792 B`, verified Docker SHA-256 `d16b022a27dae5fc2ee3683fd71f2201708d6f88ef778f538ec15cf319d557d2`, `solana-verify` `a5eb26d4351727f308f4655a4b8b178ad7fd55ba7cb01c73aec954623b8f6bbd` at commit `92dac860c69c`) are built with zero extra features; `target/deploy-vk-rot/audren.so` is built separately only for the LiteSVM `RotateVk` test suite.
 
 ## 2. Source Layout
 

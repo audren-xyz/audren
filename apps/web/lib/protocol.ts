@@ -20,15 +20,15 @@ export const AUDREN = {
   publishedSdkVersion: '2.0.1',
   protocolVersion: 2,
   releaseTag: 'v2.0.0',
-  // The release currently verified on Mainnet; updated in Commit 2 immediately after the v2.0.0 Mainnet upgrade.
-  deployedReleaseTag: 'v1.7.0',
-  deployedReleaseUrl: 'https://github.com/audren-xyz/audren/releases/tag/v1.7.0',
+  // Verified on Solana Mainnet at commit 92dac860c69c (OtterSec remote attestation).
+  deployedReleaseTag: 'v2.0.0',
+  deployedReleaseUrl: 'https://github.com/audren-xyz/audren/releases/tag/v2.0.0',
   // BPF Loader v3 program upgrade authority (no native BPF timelock) and Pool #0 governance authority
   // (Pool #0 admin transitions use selective on-chain timelocks; planned hardware multisig + Q1 2027 Solana PQ Recovery Keys).
   operatorAuthority: '3WzAUVNX5tm9gJWS2Y2Vg3wMnAtTm23fFX2jHaYy67bV',
   // Dedicated pause-only PoolGuardian signer (distinct from operatorAuthority; escalation 0 -> 1 -> 2 only).
   guardianPubkey: 'LGTbuMZfJGmLxQ1bTKRhNQ2QzwqcKZgAqKEyhGAgtA2',
-  verifiedCommit: 'b932f8c520f78a1beb4468f5e8c1f071e307330a',
+  verifiedCommit: '92dac860c69c33acc36a5ca159749d59fa2877d6',
   circuitConstraints: 27_166,
   proofBytes: 192,
   programId: 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3',
@@ -44,8 +44,8 @@ export const AUDREN = {
   otterVerifyPda: 'FUQpuou8R4iDA5iMVTZiCB6X8uMdWdhSXxgo85Viv4Qt',
   elfBytes: 303_792,
   sourceElfBytes: 303_792,
-  elfSha256: 'b88b24b271e13be97c45d6856ee1eee3e18044f1493b46fadde58c7f65a9da40',
-  executableHash: 'd1953ccc875084900609c1a0553ee497f2121211492a08853521f01bc53a0e0e',
+  elfSha256: 'd16b022a27dae5fc2ee3683fd71f2201708d6f88ef778f538ec15cf319d557d2',
+  executableHash: 'a5eb26d4351727f308f4655a4b8b178ad7fd55ba7cb01c73aec954623b8f6bbd',
   pkCompressedSha256: '1ce92006cbe487e55395b194f409496e98abc9f4faf5e7935b31ffcb7747b3f6',
   pkUncompressedSha256: '4a4eb5d81f9d5fef7e02afdbbb14f18be4e2c314cc64723753a2b90a82a0bf09',
   wasmSha256: 'b40616d40ad0c1da20fe466fcdfeff2faa7de3797778bc856ed1e5401e828072',
@@ -63,14 +63,13 @@ export const AUDREN = {
   devnetGatewayUrl: 'https://devnet-gateway.audren.xyz',
   mainnetRelayer: 'H2JcTKgrP5Hqj7v2hTuz5u6Tt1VB8yrznotT62hhp3vY',
   mainnet: {
-    // Pending Commit 2 promotion: these historical Mainnet tx receipts reflect the latest live
-    // Mainnet baseline prior to Audren v2 activation and are replaced atomically upon v2 deploy.
-    slot: '477,380,166',
-    deployTx: '2WwnpLq3asxHQJwkuqcqNBmnd3bNh3tm8hrM8mXfWY7xVVBzuvqaRCsa1cbmhx1mNQ2i9jxBz99jPVGR6SCiHiCS',
-    initPoolTx: '5PXHvSPRzMhXYHzidnoafHe6VVR5GN3ATXBT5Vxw7fovfnzvYnqEPiW1qgRRYXZkwr9L2QT7t1o1qDGKUhv4BJKt',
-    initRootHistoryTx: '3JLHJn1Bb6CraQeSRKx7x92d2vZAC7qf23Mb39o7k4WLUXDNxu9LB9sgjy6G6UGGxQy1o3n5yYt7yh4XMadXemGE',
-    initGuardsSlot: '477,127,016',
-    initGuardsTx: '2iQCMsiYamEmZwia2ufKuJm6FGU1p5Nw4U1LdmnMEhfucSB56ASZ1ZFffYYKS9o51rY6jozrZjqnKvn5bXM8CTvp',
+    // Live Audren v2.0.0 Solana Mainnet receipts (finalized Dec 9, 2026).
+    slot: '479,478,184',
+    deployTx: '42m9f5Assx1rpNuD1A7YdpDMmmzD6iKJWgdhLwaUDBFcobdn74s6L7yJy1db2qrz4hPEd6J1TJtYQhtHkoaSaLcJ',
+    initPoolTx: '3HkJxpPqUWYEEbrToAdwperkvBGbf3bvvDQkM3SNzMh7A3zFXoUhbm8cYskqm9Ex1qLmyin9eBbgCP2KgxUfcDwa',
+    initRootHistoryTx: '3HkJxpPqUWYEEbrToAdwperkvBGbf3bvvDQkM3SNzMh7A3zFXoUhbm8cYskqm9Ex1qLmyin9eBbgCP2KgxUfcDwa',
+    initGuardsSlot: '479,478,231',
+    initGuardsTx: '3hGFBEp4ZWuhdfQ9pDFu3HyFmXTdyspiygvgjmrSjpQ1D3HEGh4djAK5FSq3As2hGDNkPBU985fTG72wmPbDZ3Ub',
     vaultGuards: [
       {
         symbol: 'SOL (WSOL)',
@@ -129,8 +128,8 @@ export const AUDREN = {
         windowSlots: 216_000,
       },
     ],
-    depositTx: '2sxVUPJL4V5EUeXg66jV7Spg4ASMwLE5TCS3Mzyzt37sHuiTFn41B1EwfMevMy9EFVNhgWeeMbdDjYzPTuvnSWPY',
-    transferTx: '2tYSzyMcSTJpgYXGiWe1uZJLxjZagQobSsVjcnzm4cy86Mty359VHUKJdHaqG6d5FTqRSYS7qZCECfistrzKtXV3',
+    depositTx: '3AvZuUNeo2WJn7TBoz8p6a2e5s3ZyURNqwbk6v9SbR8VQACuN7Fe1Ge7KampkujZNTizHUM3ByavGDsnSjMUD3HN',
+    transferTx: '2nokrRN66KxKkLjv2tPxfdpnY3sJHhYTU6JvXmaEB3hxxDNwMHfrczshkSDZZgwR3Ch3XMSPsoE7fqY8cFyYRwfg',
     swapTx: '2NDZwvx1uNxhCSYJSZQiodXSWEcaVY6NxPkBDZreDdrcdPtxSXks9PRfSPsKXZFPPHnPNxTMHMrdkkpng2cHj9y6',
     dflowSwapTx: '22NM7tGVsvU78mcWvMqRhxLU8vUuGzpAwaF4XFCvhHa4KPnYz5xqJceLqpQzZLcAP8X7Ypb45774mMPF4D84hLTm',
     lstSwapTx: '44U2GhtPtWT1Z1D9ynMfC2bvfTqte89sHr1K6eLPNMSfXpqcvKVvyAumE1JXdmoS383fZNrPrbEJeUtKSG58gyuX',
@@ -143,14 +142,16 @@ export const AUDREN = {
     vaultWithdrawTx: '3PsDrm3vabFByqtaxmvBxcefYZwj6s1hGxTNNwzgmFgoMP2PiGR35vvp69jzvV6DoN5KdoHVV3ZQX6yMpsvTvuaq',
     sessionFundTx: '5M9PcjyJjQR8RBk13YhSqZkFoKtRXiVn9E5bGUaAm23QRPmribb3KoVuCQAehF4TKn44YQUULAERXd8oWnYTrZ5v',
     sessionSweepTx: 'SQgWxMmLYHbDGAk2hcTWcHNhQBXxXLUaZ2qjo3P3SyNdFMNfZV1URu2omgCLUmnxf4AJc4aLGsA4HryBkX1Z5Ns',
-    withdrawTx: '4mkKXz4cLt5Z3qj5m6xgFoRvtzQ8d5VFYYSkXvnnkxfKn7F9anoBiXa2uTK73DeqwGhC6okfCMxeG7bKr2y5KQc7',
+    withdrawTx: '5atwJpUiy2qXoBw2tfqKMYFkEhudwWotZPUkyV3zDZyUVpqskJaV2m6FBoAQmvGXrsMbqqcjeo6GPtNkJMk2jkmC',
+    archiveRootTx: '281jXS8dfCDZhXaQmn8xkVAftGu1xtHgYBiWrpShHtCfGMc9VHbaTTXippy5XZFK4qB1egTx6J2PJxqRgQfKjNnq',
+    registerKemKeyTx: '4rbkijSam7HbuT7nYSitABh4pvw1Z2U71yxofBRwHFNcsHYMAQuBuvXtVPfsr5QiRM3teQ3XVzo7jzCJK9PtzToZ',
   },
   devnet: {
-    slot: '529,388,448',
-    deployTx: '4vxiMWWAcfDe1bmNchUK33NPLrkwLnVJqAvyhrSSqhQVALdke4sh6D9UeCGSr9ExtervXGcAgiuxCq542CKsfedb',
-    initRootHistoryTx: '4omckSRcLCfjoW3WXr9sfDwvdcxsVAPtzpXgPQJDfqdnn1bnCMTNeJfwNJmeUfzfeCVn6CwSngidwczPa686Dwzz',
-    initGuardsSlot: '529,163,450',
-    initGuardsTx: '5mMH5aZWSwLyNbTK7VF3kigpzUWeBh1WQeMo2Ygxzyk6ns2NqVQrkSYZTDCunMGHHeAHS8z11FBCU6pQgN8Qasdd',
+    slot: '531,250,144',
+    deployTx: 'M6bRcsB1WyFTUzhm1cRBdgDTBzoTCtnvuLuEuTxEnE9kLWSj369dP3N83PEBBCXcNVWMrqMKCM7TXTSq5HBm1aJ',
+    initRootHistoryTx: '5dZ1v6skqEwmbBGUppoUGAkh92rucv7VPj3uujGLUZmGHFvCsJTQTHKDxBgUbsyhvYpx5YxfRRa3B7K8mZXD8PnZ',
+    initGuardsSlot: '531,242,750',
+    initGuardsTx: '4GvSapKnDuGvH1EDZF6CsQjP8eUxamjwZ7uitRwAeJDauop8FHcEknP5QQXY6Cgd4BpLzyWRoFVmEC18c7zFkwKk',
     vaultGuards: [
       {
         symbol: 'SOL (WSOL)',
@@ -169,8 +170,8 @@ export const AUDREN = {
         windowSlots: 216_000,
       },
     ],
-    transferTx: '3dmivfUjaPfaL8UncUtBTcnQxkT7uFXpJrGrvDEggemvvxUKHPaHFB5Qv6bVFQxHtojZHeKSGnkkqkJQBoUZVsB3',
-    withdrawTx: '3FuhiTsrSiLzcZPBVdYKwFd43CbntAtTkBNL6dEYXA8mvJLdEfTYDHKrhqq9Rp3xFmmoVLEE1mkZg5DfGrEEyoPX',
+    transferTx: '5d4TdtCAKGicbga2arzhJtevSr4TwRXKgVtumNN9hcjgYeFGCJ8aPRqL6LGWhVN4RbQUUoQyFBf4SBFmRPvprk5',
+    withdrawTx: '3PFpCnpNKBjziZLhWoMEtYBVM8sHrEWkp9cXAmo1QeFr2SMUcyBpQJ64mHiSHUUPydgka3cBo5WcSYFm5yatAD1Z',
   },
 } as const
 

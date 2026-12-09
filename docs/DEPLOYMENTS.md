@@ -24,7 +24,7 @@ All addresses below are public on-chain Solana accounts. No private keys or RPC 
 | **Proving Key Compressed (`audren_joinsplit.pk`)** | `8,105,136 B` · SHA-256 `1ce92006cbe487e55395b194f409496e98abc9f4faf5e7935b31ffcb7747b3f6` |
 | **Proving Key Uncompressed (`audren_joinsplit.upk`)** | `16,210,224 B` · SHA-256 `4a4eb5d81f9d5fef7e02afdbbb14f18be4e2c314cc64723753a2b90a82a0bf09` |
 | **Deterministic WASM Prover (`audren_circuits.wasm`)** | `880,349 B` · SHA-256 `b40616d40ad0c1da20fe466fcdfeff2faa7de3797778bc856ed1e5401e828072` |
-| **Compiled sBPFv3 ELF (`v2.0.0`, local build prior to Docker verifiable deploy)** | `303,792 B` · SHA-256 `b88b24b271e13be97c45d6856ee1eee3e18044f1493b46fadde58c7f65a9da40` *(final Mainnet Docker verifiable ELF SHA-256, `solana-verify` hash, and Commit 1 SHA recorded in Commit 2 upon live deployment)* |
+| **Verifiable sBPFv3 ELF (`v2.0.0`, Docker Linux x86_64)** | `303,792 B` · SHA-256 `d16b022a27dae5fc2ee3683fd71f2201708d6f88ef778f538ec15cf319d557d2` · `solana-verify` `a5eb26d4351727f308f4655a4b8b178ad7fd55ba7cb01c73aec954623b8f6bbd` |
 | **Published IDLs** | [`idl/audren.codama.json`](../idl/audren.codama.json) (Codama v1.8.0) · [`idl/audren.anchor.json`](../idl/audren.anchor.json) (Anchor v0.30+) |
 | **Security Policy & Post-Quantum Guide** | [`SECURITY.md`](../SECURITY.md) · [`docs/CRYPTOGRAPHIC_RESPONSE.md`](CRYPTOGRAPHIC_RESPONSE.md) · [`idl/security.json`](../idl/security.json) (`security@audren.xyz`) · [`https://audren.xyz/.well-known/security.txt`](https://audren.xyz/.well-known/security.txt) |
 
@@ -47,13 +47,13 @@ Mainnet releases use deterministic Linux/Docker builds via the Solana Foundation
 | **Target Architecture** | `sBPFv3` (`--arch v3 --cargo-build-sbf-args="--tools-version v1.57"`) |
 | **Workspace / Library** | `--workspace-path program --library-name audren` |
 | **Otter Verify PDA (Mainnet)** | `FUQpuou8R4iDA5iMVTZiCB6X8uMdWdhSXxgo85Viv4Qt` |
-| **Latest Verified Mainnet Release (pending v2.0.0 live upgrade)** | `v1.7.0` commit `b932f8c520f78a1beb4468f5e8c1f071e307330a` · `solana-verify` `d1953ccc875084900609c1a0553ee497f2121211492a08853521f01bc53a0e0e` *(updated to v2.0.0 verified commit & executable hash in Commit 2 immediately after Mainnet upgrade)* |
+| **Verified Mainnet Release (`v2.0.0`)** | Commit [`92dac860c69c33acc36a5ca159749d59fa2877d6`](https://github.com/audren-xyz/audren/tree/92dac860c69c33acc36a5ca159749d59fa2877d6) · `solana-verify` `a5eb26d4351727f308f4655a4b8b178ad7fd55ba7cb01c73aec954623b8f6bbd` · OtterSec PDA tx `2Kcf5KuU8VjxLSLJo9p1urcjbuKsTt6CdommDpTWLoL9yVQndx1KyDaq71QN2sPE1i9Gc5YaEPBpmVPdng6D4J5W` · [Release `v2.0.0`](https://github.com/audren-xyz/audren/releases/tag/v2.0.0) |
 | **Source Repository** | `https://github.com/audren-xyz/audren` |
 | **Explorer / OtterSec Status** | [Mainnet Verified Build](https://explorer.solana.com/address/AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3/verified-build) · [`verify.osec.io`](https://verify.osec.io/status/AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3) |
 
 ## Measured Local LiteSVM v2 On-Chain Compute Units (Frozen BLS12-381 Keys)
 
-Measured on LiteSVM `0.18.3` against the frozen `303,792 B` production sBPFv3 binary (`b88b24b2...`):
+Measured on LiteSVM `0.18.3` against the frozen `303,792 B` production sBPFv3 binary (`d16b022a...` Docker verifiable):
 
 | Flow | Instruction & Mode | Measured CU | Notes |
 |---|---|---|---|
@@ -63,11 +63,43 @@ Measured on LiteSVM `0.18.3` against the frozen `303,792 B` production sBPFv3 bi
 | **Full Exit + Atomic WSOL Unwrap** | `0x14 Transact` (`UNWRAP_WSOL`, UniFFI / TS WASM) | `123,298`–`124,129 CU` | Read-only `GlobalRootHistory` |
 | **In-Place Saturated `RotateVk`** | `0x17 UpdatePool(RotateVk = 9)` | `554,058 CU` | Worst-case 104-G1-mul recomputation of `A_global` (52 live + 52 stable peaks), `<= 600,000 CU` budget |
 
-*(Live Devnet & Mainnet v2.0.0 transaction signatures, slots, and `PoolGuardian` / `VaultGuard` PDAs will be recorded here in Commit 2 immediately after live cluster deployment.)*
+## Live Audren `v2.0.0` Mainnet & Devnet Receipts (Finalized Dec 9, 2026)
+
+### Solana Mainnet (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`)
+
+| Step | Finalized Slot | Transaction Signature |
+|---|---|---|
+| **Legacy v1 Pool #0 Hard-Freeze (`PAUSE_HARD_FREEZE = 2`)** | `479,454,071` | `2cT1ZyR7jT4A23D24A5PLxR3bgE2DCtekSTL3MhSAge3vtvJgTcgTHvc9ubwUauZDuohR1niRMgitb2RVTmLLTrY` |
+| **Program Upgrade (`v2.0.0`, `303,792 B` sBPFv3 ELF `d16b022a...`)** | `479,478,184` | `42m9f5Assx1rpNuD1A7YdpDMmmzD6iKJWgdhLwaUDBFcobdn74s6L7yJy1db2qrz4hPEd6J1TJtYQhtHkoaSaLcJ` |
+| **`0x10 InitPool` (Fresh v2 Pool `#0`, `timelock = 216,000`)** | `479,478,199` | `3HkJxpPqUWYEEbrToAdwperkvBGbf3bvvDQkM3SNzMh7A3zFXoUhbm8cYskqm9Ex1qLmyin9eBbgCP2KgxUfcDwa` |
+| **Vault WSOL/USDC ATAs (`CreateIdempotent`)** | `479,478,209` | `5EWP2e3vTo8CEL1GyjFtHfR2TwEBXysTk4TPwtmMGZw7HY4DJhLv4Th4rdpNs3J4P2WbNbeVKJwytFVYShDgWV5` |
+| **`0x17 SetGuardian` (`LGTbuMZfJGmLxQ1bTKRhNQ2QzwqcKZgAqKEyhGAgtA2`)** | `479,478,215` | `2MbipvYE2YmVHum7rjmYcZbikh631sG8EqtfworVzgYbYUUfc8HNXZLfXkAJbGgQS7VAAHzJ5tivczquQjvphGMF` |
+| **`0x17 SetVaultGuard` (WSOL, USDC, USDT, PYUSD)** | `479,478,231` | `3hGFBEp4ZWuhdfQ9pDFu3HyFmXTdyspiygvgjmrSjpQ1D3HEGh4djAK5FSq3As2hGDNkPBU985fTG72wmPbDZ3Ub` |
+| **`0x17 SetVaultGuard` (EURC, JitoSOL, JLP)** | `479,478,238` | `26vie9uKWnaj9yxwo8d9cyPRaeFDhGD4DeBGtGLvUa9TToWGaDWGwJaUqt4TyQAmuj1wZqTyvwyc4v9Hy622NygX` |
+| **OtterSec Verified Build PDA (`92dac860c69c`, `a5eb26d4...`)** | — | `2Kcf5KuU8VjxLSLJo9p1urcjbuKsTt6CdommDpTWLoL9yVQndx1KyDaq71QN2sPE1i9Gc5YaEPBpmVPdng6D4J5W` |
+| **`0x13 RegisterKemKey` (`1,216 B` X-Wing PK)** | `479,478,666` | `4rbkijSam7HbuT7nYSitABh4pvw1Z2U71yxofBRwHFNcsHYMAQuBuvXtVPfsr5QiRM3teQ3XVzo7jzCJK9PtzToZ` |
+| **`0x12 Deposit` Native SOL + X-Wing (`0.02 SOL`)** | `479,478,674` | `3AvZuUNeo2WJn7TBoz8p6a2e5s3ZyURNqwbk6v9SbR8VQACuN7Fe1Ge7KampkujZNTizHUM3ByavGDsnSjMUD3HN` |
+| **`0x14 Transact` Private Transfer (`192 B` BLS12-381 + X-Wing)** | `479,478,711` | `2nokrRN66KxKkLjv2tPxfdpnY3sJHhYTU6JvXmaEB3hxxDNwMHfrczshkSDZZgwR3Ch3XMSPsoE7fqY8cFyYRwfg` |
+| **`0x14 Transact` Bob X-Wing Full Exit (WSOL Unwrap)** | `479,478,748` | `5atwJpUiy2qXoBw2tfqKMYFkEhudwWotZPUkyV3zDZyUVpqskJaV2m6FBoAQmvGXrsMbqqcjeo6GPtNkJMk2jkmC` |
+| **`0x14 Transact` Alice Change Full Exit (WSOL Unwrap)** | `479,478,789` | `2Jszri4iTnrnD7KxdeDPNbENsh5Qaf5jg6KNbyGtti39YbnRaAcGtCF485U7F6ViS82sDnc634cXFDg5aNELvqbv` |
+| **`0x19 ArchiveRoot` (`RootCheckpoint` `2PAGorUAkViA1KWfVprY3SyqKiTpwcW9ZzCvNdGqTZ2o`)** | `479,478,805` | `281jXS8dfCDZhXaQmn8xkVAftGu1xtHgYBiWrpShHtCfGMc9VHbaTTXippy5XZFK4qB1egTx6J2PJxqRgQfKjNnq` |
+
+### Solana Devnet (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`)
+
+| Step | Finalized Slot | Transaction Signature |
+|---|---|---|
+| **Legacy v1 Pool #0 Hard-Freeze (`PAUSE_HARD_FREEZE = 2`)** | `531,234,742` | `2pLpi99nZS5qXPmpbwdFxCUxG5YfYxDhaHQMUpo2GerGaFZvCmmpby8Dn2BrxmGordm9v4tX8URNNBbhaQpyhLgb` |
+| **Program Upgrade (`v2.0.0`, commit `92dac860c69c`)** | `531,250,144` | `M6bRcsB1WyFTUzhm1cRBdgDTBzoTCtnvuLuEuTxEnE9kLWSj369dP3N83PEBBCXcNVWMrqMKCM7TXTSq5HBm1aJ` |
+| **`0x10 InitPool` (Fresh v2 Pool `#0`)** | `531,242,724` | `5dZ1v6skqEwmbBGUppoUGAkh92rucv7VPj3uujGLUZmGHFvCsJTQTHKDxBgUbsyhvYpx5YxfRRa3B7K8mZXD8PnZ` |
+| **`0x17 SetVaultGuard` (WSOL, Devnet USDC)** | `531,242,750` | `4GvSapKnDuGvH1EDZF6CsQjP8eUxamjwZ7uitRwAeJDauop8FHcEknP5QQXY6Cgd4BpLzyWRoFVmEC18c7zFkwKk` |
+| **`0x12 Deposit` Native SOL + X-Wing** | `531,250,240` | `46mPoo28BkFChwL3G2ea7fbTMVPk2rbFPqVn1btCcb25XkBgeAD5pCLR7JmdLSchj2kMCgkmJyA94EyUhmTw6PxK` |
+| **`0x14 Transact` Private Transfer (BLS12-381 + X-Wing)** | `531,250,272` | `5d4TdtCAKGicbga2arzhJtevSr4TwRXKgVtumNN9hcjgYeFGCJ8aPRqL6LGWhVN4RbQUUoQyFBf4SBFmRPvprk5` |
+| **`0x14 Transact` Bob X-Wing Full Exit (WSOL Unwrap)** | `531,250,301` | `3PFpCnpNKBjziZLhWoMEtYBVM8sHrEWkp9cXAmo1QeFr2SMUcyBpQJ64mHiSHUUPydgka3cBo5WcSYFm5yatAD1Z` |
+| **`0x19 ArchiveRoot` (`RootCheckpoint`)** | `531,250,349` | `35wc7WgtDphXiNmJXTdVwfokH5YnjjFrFRSzt4dsEGgU9tNTWKPHBfZtpW2KcEwCw3GwCKrPET96ZaqYrYpeNf7Q` |
 
 ## Legacy BN254 v1 Pool #0 Retirement Procedure
 
-Following the December 6, 2026 Ethereum Foundation BN254 classical-security warning, legacy BN254 v1 Pool `#0` (`5Bvt5f5QMfsVb9TyX8bzkRMvAX6JSWwRtnymGveF9U3G`, `vault_auth` `3aMtBvVMatfBvoBWQaTxCPwQ2SWyW5ejceVgLFTtk2WF`, `GlobalRootHistory` `249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7`, `v1.7.0` ELF `b4d2fe776326e09d9a11211c352582ee4dd5ce9a70e9305aa21eaf8f4eff6c34` deployed at Mainnet slot `477,380,166` tx `2WwnpLq3asxHQJwkuqcqNBmnd3bNh3tm8hrM8mXfWY7xVVBzuvqaRCsa1cbmhx1mNQ2i9jxBz99jPVGR6SCiHiCS`) must have all remaining vault balances reconciled/withdrawn and be hard-frozen on each cluster via legacy v1 `Tag 7 SetPaused(0, 2)` (`PAUSE_HARD_FREEZE = 2`) **before** upgrading `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3` to Audren `v2.0.0` (enforced by `scripts/upgrade-program.sh`). Final per-cluster hard-freeze transaction signatures are recorded here in Commit 2 upon live upgrade. `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3` is never closed.
+Following the December 6, 2026 Ethereum Foundation BN254 classical-security warning, legacy BN254 v1 Pool `#0` (`5Bvt5f5QMfsVb9TyX8bzkRMvAX6JSWwRtnymGveF9U3G`, `vault_auth` `3aMtBvVMatfBvoBWQaTxCPwQ2SWyW5ejceVgLFTtk2WF`, `GlobalRootHistory` `249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7`, historical `v1.7.0` ELF `b4d2fe776326e09d9a11211c352582ee4dd5ce9a70e9305aa21eaf8f4eff6c34`) was hard-frozen via legacy v1 `Tag 7 SetPaused(0, 2)` (`PAUSE_HARD_FREEZE = 2`) on both Devnet (`2pLpi99n...`, slot `531,234,742`) and Mainnet (`2cT1ZyR7...`, slot `479,454,071`) before upgrading `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3` to Audren `v2.0.0`. `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3` is never closed.
 
 ## Deployment, Metadata, Verified Build & Release Workflow (2-Commit Pattern)
 

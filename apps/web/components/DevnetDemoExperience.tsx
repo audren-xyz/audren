@@ -128,6 +128,7 @@ import {
 } from '@/lib/audren-crypto'
 import {
   dummyInputWitness,
+  dummyOutputWitness,
   proveJoinsplitInBrowser,
   warmBrowserWasmProver,
 } from '@/lib/audren-prover'
@@ -998,20 +999,19 @@ export function DevnetDemoExperience() {
       const transferPid = sandboxMemoText.trim() ? encodePaymentId(sandboxMemoText.trim()) : undefined
       // Output 0: third-party recipient via hybrid PQ X-Wing (kemMask bit 0)
       const m0 = encryptNoteMemo(recKeys.fullAddress, sendAmt, mintBytes, transferPid)
-      // Output 1 & 2: sender change + dummy via PQ symmetric nk self-memo
+      // Output 1: sender change via PQ symmetric nk self-memo; Output 2: inactive dummy (v2 requires amount > 0 for active outputs)
       const m1 = encryptSelfNoteMemo(fvk, changeAmt, mintBytes)
-      const m2 = encryptSelfNoteMemo(fvk, 0n, mintBytes)
-      const memos = [m0.memoEntry, m1.memoEntry, m2.memoEntry]
-      const memosConcat = new Uint8Array(m0.memoEntry.byteLength * 3)
+      const memos = [m0.memoEntry, m1.memoEntry]
+      const memosConcat = new Uint8Array(m0.memoEntry.byteLength * 2)
       memosConcat.set(m0.memoEntry, 0)
       memosConcat.set(m1.memoEntry, m0.memoEntry.byteLength)
-      memosConcat.set(m2.memoEntry, m0.memoEntry.byteLength * 2)
 
+      const outputMask = 0b011
       const kemMask = 0b001
       const ctxHash = computeTransactCtxHash({
         poolId: 0,
         vkId: VK_ID_DEFAULT,
-        outputMask: 0b111,
+        outputMask,
         kemMask,
         assetMode: ASSET_MODE_PRIVATE,
         unwrapWsol: false,
@@ -1063,13 +1063,7 @@ export function DevnetDemoExperience() {
             amount: changeAmt,
             blinding: frFromBeBytesStrict(m1.blinding),
           },
-          {
-            isActive: true,
-            stealthOwner: frFromBeBytesStrict(m2.stealthOwner),
-            assetId: activeNote.assetId,
-            amount: 0n,
-            blinding: frFromBeBytesStrict(m2.blinding),
-          },
+          dummyOutputWitness(activeNote.assetId),
         ],
       })
       if (sandboxEpochRef.current !== startEpoch) return
@@ -1084,7 +1078,7 @@ export function DevnetDemoExperience() {
           tree: treeState,
           numBundles: 1,
           numSiblings: 1,
-          numMemos: 3,
+          numMemos: memos.length,
           numKems: 1,
           numNfs: 2,
           includeBurstLookahead: true,
@@ -1092,7 +1086,7 @@ export function DevnetDemoExperience() {
         const ix = buildTransactInstruction({
           poolId: 0,
           vkId: VK_ID_DEFAULT,
-          outputMask: 0b111,
+          outputMask,
           kemMask,
           rootRingKind: snapshot.ringKind,
           rootRingIdx: snapshot.ringIdx,
@@ -1129,7 +1123,7 @@ export function DevnetDemoExperience() {
             accounts: ix.accounts,
             computeUnitLimit: recommendedTransactCuLimit({
               assetMode: ASSET_MODE_PRIVATE,
-              outputMask: 0b111,
+              outputMask,
             }),
           }),
         })

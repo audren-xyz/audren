@@ -610,7 +610,8 @@ function computeWithdrawOutputCount(params: {
   poolPaused: boolean
 }): number {
   if (params.poolPaused) return 0
-  if (!params.economyMode) return 1
+  // Audren v2 requires positive amount (> 0) for every active output, so zero-change withdrawals
+  // always execute as full exits (outputMask = 0) with zero dummy note overhead.
   return params.amount + params.relayerFee >= params.totalIn ? 0 : 1
 }
 
@@ -1153,24 +1154,6 @@ function selectInputNotesForMint(
     preferredNote: options.preferredNote ?? null,
     stableBundleIndex: options.stableBundleIndex ?? null,
   })
-}
-
-function createZeroDummyOutput(
-  fvk: FullViewingKey,
-  assetId: bigint,
-  mintBytes: Uint8Array,
-): { witness: JoinSplitOutputWitness; memo: Uint8Array } {
-  const m = encryptSelfNoteMemo(fvk, 0n, mintBytes)
-  return {
-    witness: {
-      isActive: true,
-      stealthOwner: frFromBeBytesStrict(m.stealthOwner),
-      assetId,
-      amount: 0n,
-      blinding: frFromBeBytesStrict(m.blinding),
-    },
-    memo: m.memoEntry,
-  }
 }
 
 function countUniqueTransactionAccounts(
@@ -6256,7 +6239,7 @@ export function LiveWalletVault({
         curTotalIn: bigint,
         curQuote: QuotedRelayerFee,
       ): Promise<QuotedRelayerFee> => {
-        if (mode !== 'withdraw' || !economyMode || poolPaused) return curQuote
+        if (mode !== 'withdraw' || poolPaused) return curQuote
         if (curQuote.outputCount === 0 && amount + curQuote.relayerFee < curTotalIn) {
           if (
             canFoldRoundingResidual(
@@ -6678,7 +6661,7 @@ export function LiveWalletVault({
           const isSelfSendRecipient =
             bytesEqual(recParsed.spendPk, keys.spendPkBytes) &&
             bytesEqual(recParsed.kemKeyHash, keys.kemKeyHash)
-          type OutSlot = { witness: JoinSplitOutputWitness; memo: Uint8Array; kemCt: Uint8Array | null }
+          type OutSlot = { witness: JoinSplitOutputWitness; memo: Uint8Array | null; kemCt: Uint8Array | null }
           let recSlot: OutSlot
           if (isSelfSendRecipient) {
             const mSelf = encryptSelfNoteMemo(fvk, amount, mintBytes, sendPid)
@@ -6730,8 +6713,7 @@ export function LiveWalletVault({
               kemCt: null,
             }
           } else {
-            const pad = createZeroDummyOutput(fvk, assetId, mintBytes)
-            changeSlot = { ...pad, kemCt: null }
+            changeSlot = { witness: dummyOutputWitness(assetId), memo: null, kemCt: null }
           }
 
           const hasShieldedCm2Fee = effectiveShieldedFee > 0n && Boolean(feeShieldedAddr)
@@ -6757,23 +6739,25 @@ export function LiveWalletVault({
               kemCt: mFee.kemCt,
             }
           } else {
-            const pad = createZeroDummyOutput(fvk, assetId, mintBytes)
-            thirdSlot = { ...pad, kemCt: null }
+            thirdSlot = { witness: dummyOutputWitness(assetId), memo: null, kemCt: null }
           }
 
-          const orderedSlots = hasShieldedCm2Fee
-            ? [...shuffleWithCsprng([recSlot, changeSlot]), thirdSlot]
-            : shuffleWithCsprng([recSlot, changeSlot, thirdSlot])
+          const orderedSlots =
+            changeAmt > 0n
+              ? [...shuffleWithCsprng([recSlot, changeSlot]), thirdSlot]
+              : [recSlot, changeSlot, thirdSlot]
           for (let i = 0; i < 3; i++) {
             const s = orderedSlots[i]!
             outputs[i] = s.witness
-            memos.push(s.memo)
-            if (s.kemCt) {
-              kemMask |= 1 << i
-              kemCts.push(s.kemCt)
+            if (s.witness.isActive) {
+              outputMask |= 1 << i
+              memos.push(s.memo!)
+              if (s.kemCt) {
+                kemMask |= 1 << i
+                kemCts.push(s.kemCt)
+              }
             }
           }
-          outputMask = 0b111
         } else {
           const changeAmt = totalIn - amount - relayerFeeAmount
           if (changeAmt < 0n) {
@@ -6792,11 +6776,6 @@ export function LiveWalletVault({
             }
             outputMask = 1
             memos.push(mCh.memoEntry)
-          } else if (!economyMode && !poolPaused) {
-            const padCh = createZeroDummyOutput(fvk, assetId, mintBytes)
-            outputs[0] = padCh.witness
-            outputMask = 1
-            memos.push(padCh.memo)
           }
         }
       } finally {
@@ -7441,12 +7420,12 @@ export function LiveWalletVault({
         setMergeFeeApproval(null)
       }
 
-      // Multi-instruction relayed batches (`2..4` parallel merges) omit dummy `pad1` (`outputMask = 0b101`:
-      // `cm0` merged note + `cm2` shielded relayer fee = 2 outputs, matching relayer `MAX_BATCH_OUTPUTS_PER_IX = 2`).
-      // Single merges (`validPairs.length === 1`) keep uniform 3-output `0b111` padding.
-      const isMultiIxBatch = validPairs.length > 1
-      const mergeOutputCount = isMultiIxBatch ? 2 : 3
-      const mergeOutputMask = isMultiIxBatch ? 0b101 : 0b111
+      // Audren v2 requires positive amounts (> 0) for every active output:
+      // merges emit `outputMask = 0b101` (`cm0` merged note + `cm2` shielded relayer fee) when
+      // a shielded fee is paid, or `outputMask = 0b001` (`cm0` only) when free/self-paid.
+      const hasMergeShieldedFee = effectiveShieldedFee > 0n && Boolean(feeShieldedAddr)
+      const mergeOutputCount = hasMergeShieldedFee ? 2 : 1
+      const mergeOutputMask = hasMergeShieldedFee ? 0b101 : 0b001
 
       const activeInputs = validPairs.flat()
       if (!isPreSubmitActive()) return null
@@ -7500,13 +7479,12 @@ export function LiveWalletVault({
         totalMergedOut += mergedAmount
 
         const mSelf = encryptSelfNoteMemo(fvk, mergedAmount, mintBytes)
-        const pad1 = isMultiIxBatch ? null : createZeroDummyOutput(fvk, assetId, mintBytes)
-        const out1Witness = pad1 ? pad1.witness : dummyOutputWitness(assetId)
+        const out1Witness = dummyOutputWitness(assetId)
 
         let out2Witness: JoinSplitOutputWitness
-        let out2Memo: Uint8Array
+        let out2Memo: Uint8Array | null = null
         let feeKemCt: Uint8Array | null = null
-        if (effectiveShieldedFee > 0n && fullFeeRec) {
+        if (hasMergeShieldedFee && fullFeeRec) {
           const mFee = encryptNoteMemo(fullFeeRec, effectiveShieldedFee, mintBytes)
           out2Witness = {
             isActive: true,
@@ -7518,14 +7496,10 @@ export function LiveWalletVault({
           out2Memo = mFee.memoEntry
           feeKemCt = mFee.kemCt
         } else {
-          const pad2 = createZeroDummyOutput(fvk, assetId, mintBytes)
-          out2Witness = pad2.witness
-          out2Memo = pad2.memo
+          out2Witness = dummyOutputWitness(assetId)
         }
 
-        const mergeMemos = pad1
-          ? [mSelf.memoEntry, pad1.memo, out2Memo]
-          : [mSelf.memoEntry, out2Memo]
+        const mergeMemos = out2Memo ? [mSelf.memoEntry, out2Memo] : [mSelf.memoEntry]
         const mergeKemCts = feeKemCt ? [feeKemCt] : []
         const mergeKemMask = feeKemCt ? 0b100 : 0
         const memosConcat = concatBytes(...mergeMemos)
@@ -8852,11 +8826,6 @@ export function LiveWalletVault({
           }
           changeMask = 1
           changeMemosArr.push(mCh.memoEntry)
-        } else if (!economyMode) {
-          const padCh = createZeroDummyOutput(fvk, assetIn, inMintBytes)
-          outputs[0] = padCh.witness
-          changeMask = 1
-          changeMemosArr.push(padCh.memo)
         }
         dyn = prepareDynamicSelfNoteMemo(fvk)
       } finally {
@@ -10033,11 +10002,6 @@ export function LiveWalletVault({
           }
           changeMask = 1
           changeMemosArr.push(mCh.memoEntry)
-        } else if (!economyMode) {
-          const padCh = createZeroDummyOutput(fvk, assetIn, inMintBytes)
-          outputs[0] = padCh.witness
-          changeMask = 1
-          changeMemosArr.push(padCh.memo)
         }
         dyn = prepareDynamicSelfNoteMemo(fvk)
       } finally {

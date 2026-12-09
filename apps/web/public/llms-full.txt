@@ -44,9 +44,9 @@ Core design properties that distinguish Audren v2 on Solana:
 
 ## 2. Canonical On-Chain Addresses, Hashes & Frozen Ceremony Artifacts
 
-Version nomenclature: Protocol & Program release = `v2.0.0`; binary wire = `PROTOCOL_VERSION = 2`; Solana transaction format = Transaction v1 (`0x81`, `4,096 B`, up to `64` static accounts inline, no ALTs required); npm SDK = `@audren-xyz/sdk@2.0.0`; Gateway core = `@audren-xyz/gateway-core@2.0.0`.
+Version nomenclature: Protocol & Program release = `v2.0.0`; binary wire = `PROTOCOL_VERSION = 2`; Solana transaction format = Transaction v1 (`0x81`, `4,096 B`, up to `64` static accounts inline, no ALTs required); npm SDK = `@audren-xyz/sdk@2.0.1`; Gateway core = `@audren-xyz/gateway-core@2.0.0`.
 
-All Audren v2 Pool #0 PDAs use the `audren_pq1_*` seed family (`audren_v2_*` is permanently unused; see `docs/DEPLOYMENTS.md` for live per-cluster upgrade status; on each upgraded cluster, retired v1 Pool #0 `5Bvt5f5QMfsVb9TyX8bzkRMvAX6JSWwRtnymGveF9U3G` is hard-frozen at `PAUSE_HARD_FREEZE = 2` before upgrade and legacy v1 tags `0x00..=0x0A` fail closed with `Custom(6000)`):
+All Audren v2 Pool #0 PDAs use the `audren_pq1_*` seed family (retired v1 PDA prefixes are permanently unused; see `docs/DEPLOYMENTS.md` for live per-cluster upgrade status; on each upgraded cluster, retired v1 Pool #0 `5Bvt5f5QMfsVb9TyX8bzkRMvAX6JSWwRtnymGveF9U3G` is hard-frozen at `PAUSE_HARD_FREEZE = 2` before upgrade and legacy v1 tags `0x00..=0x0A` fail closed with `Custom(6000)`):
 
 - **Program ID:** `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`
 - **ProgramData (Mainnet):** `Gj4hW4KuMTNR9YTPmixRPsNcMNwRvYTXdksxLgoGRiVM`
@@ -75,7 +75,7 @@ All Audren v2 Pool #0 PDAs use the `audren_pq1_*` seed family (`audren_v2_*` is 
   - Uncompressed Proving Key (`audren_joinsplit.upk`, `16,210,224 B`): SHA-256 `4a4eb5d81f9d5fef7e02afdbbb14f18be4e2c314cc64723753a2b90a82a0bf09`
   - Host-Path-Free WASM Prover (`audren_circuits.wasm`, `880,349 B`): SHA-256 `b40616d40ad0c1da20fe466fcdfeff2faa7de3797778bc856ed1e5401e828072`
   - Verifying Key (`program/src/vk_generated.rs`, `VK_IS_CEREMONY_FROZEN = true`): SHA-256 `4341cc94e0b899b420a1d817b809d478c635215506228ca8ab60b29925d1a622`
-  - Compiled sBPFv3 ELF (`target/deploy/audren.so`, `303,792 B`): SHA-256 `b88b24b271e13be97c45d6856ee1eee3e18044f1493b46fadde58c7f65a9da40`
+  - Verifiable sBPFv3 ELF (`program/target/deploy/audren.so`, `303,792 B`, commit `92dac860c69c33acc36a5ca159749d59fa2877d6`): SHA-256 `d16b022a27dae5fc2ee3683fd71f2201708d6f88ef778f538ec15cf319d557d2` · `solana-verify` `a5eb26d4351727f308f4655a4b8b178ad7fd55ba7cb01c73aec954623b8f6bbd` (live Mainnet slot `479,478,184`)
 
 ---
 
@@ -112,12 +112,12 @@ Use canonical Solana fee terminology everywhere: **Solana transaction fees**, **
 
 ---
 
-## 4. TypeScript SDK (`@audren-xyz/sdk@2.0.0`): Architecture & Key Exports
+## 4. TypeScript SDK (`@audren-xyz/sdk@2.0.1`): Architecture & Key Exports
 
 Requires **Node `>= 22`** or modern browser with WebCrypto + WebAssembly. Install from npm (zero API keys required for core shielding, syncing, and proving):
 
 ```bash
-npm install --save-exact @audren-xyz/sdk@2.0.0
+npm install --save-exact @audren-xyz/sdk@2.0.1
 ```
 
 Package entry points:
