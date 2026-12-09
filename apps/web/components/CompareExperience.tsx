@@ -27,7 +27,7 @@ const MODE_META: Record<
   transfer: {
     label: 'Private transfer',
     headline: 'What a public Solana observer sees on a peer-to-peer transfer',
-    note: 'Transaction metadata and the fee payer remain public in every model. A separate relayer keeps your own wallet off the fee-payer field without removing network or timing metadata. Audren defaults to uniform padded private transfers (2 nullifiers, 3 encrypted outputs, random append lane) so the proof shape does not reveal 1-in vs 2-in spends or whether a relayer was paid. The fee-payer account still shows whether a relayer or your own wallet submitted it.',
+    note: 'Transaction metadata and the fee payer remain public in every model. A separate relayer keeps your own wallet off the fee-payer field without removing network or timing metadata. Audren defaults to 2 nullifiers (padding a dummy second nullifier on 1-input spends so 1-in vs 2-in arity is hidden) with 1 to 3 positive-amount encrypted outputs appended into one unified H = 26 forest (2 on sponsored transfers with change, 3 when paying a shielded gateway fee). Output count and the fee-payer account remain visible on-chain.',
     col5Header: 'Asset scope',
     rows: [
       {
@@ -109,7 +109,7 @@ const MODE_META: Record<
   'entry-exit': {
     label: 'Deposit & withdraw',
     headline: 'Public entry and exit boundaries, nullifier cost, and pause behavior',
-    note: 'Deposits and withdrawals touch ordinary Solana accounts by design. Concealing the spent note on withdrawal does not prevent timing, public amounts, or outside information from creating links. Helius Privacy Rings charges a default 5,000-lamport fee per state tree an instruction updates, and its pause_tree halts withdrawals; Audren charges zero protocol fee, pays permanent nullifier and page rent on-chain (~0.0007–0.0036 SOL/tx at current rent, tracking SysvarRent), and keeps full 100% withdrawals (including atomic WSOL unwrap) available during operational PAUSE_SOFT (halted only under cryptographic PAUSE_HARD_FREEZE).',
+    note: 'Deposits and withdrawals touch ordinary Solana accounts by design. Concealing the spent note on withdrawal does not prevent timing, public amounts, or outside information from creating links. Helius Privacy Rings charges a default 5,000-lamport fee per state tree an instruction updates, and its pause_tree halts withdrawals; Audren charges zero protocol fee, pays permanent nullifier and page rent on-chain (~0.001–0.015 SOL/tx at current rent, tracking SysvarRent), and keeps full 100% withdrawals (including atomic WSOL unwrap) available during operational PAUSE_SOFT (halted only under cryptographic PAUSE_HARD_FREEZE).',
     col5Header: 'Assets, rent & pause',
     rows: [
       {
@@ -151,7 +151,7 @@ const MODE_META: Record<
         senderRecipient: { text: 'Depositor wallet and exit recipient public; the exit proof hides which note was spent', state: 'partial' },
         token: { text: 'Public at entry & exit', state: 'public' },
         amount: { text: 'Public at entry & exit (change hidden)', state: 'public' },
-        assets: 'SOL (WSOL), classic SPL, transferable Token-2022 · zero protocol fee · issuer freeze / delegate controls apply to the shared vault · permanent rent ~0.0007–0.0036 SOL/tx · full exits incl. atomic WSOL unwrap bypass PAUSE_SOFT (subject to per-mint VaultGuard token-bucket caps; halted under PAUSE_HARD_FREEZE)',
+        assets: 'SOL (WSOL), classic SPL, transferable Token-2022 · zero protocol fee · issuer freeze / pausable-mint controls apply to the shared vault (Token-2022 PermanentDelegate mints are rejected on-chain) · permanent rent ~0.001–0.015 SOL/tx · full exits incl. atomic WSOL unwrap bypass PAUSE_SOFT (subject to per-mint VaultGuard token-bucket caps; halted under PAUSE_HARD_FREEZE)',
       },
     ],
   },
@@ -238,7 +238,7 @@ const PEER_COMPARISONS: readonly PeerComparison[] = [
       },
       {
         label: 'Fees, instant spendability & exits',
-        text: 'Helius Privacy Rings charges a default 5,000-lamport fee per state tree updated and pausing a tree halts withdrawals. Audren charges zero protocol fee, pays standard Solana storage rent (~0.0007 to 0.0036 SOL/tx), updates pool roots inline so funds are spendable immediately on confirmation with zero background cranks, and keeps full 100% withdrawals open during operational PAUSE_SOFT (halted only under cryptographic PAUSE_HARD_FREEZE).',
+        text: 'Helius Privacy Rings charges a default 5,000-lamport fee per state tree updated and pausing a tree halts withdrawals. Audren charges zero protocol fee, pays standard Solana storage rent (~0.001 to 0.015 SOL/tx), updates pool roots inline so funds are spendable immediately on confirmation with zero background cranks, and keeps full 100% withdrawals open during operational PAUSE_SOFT (halted only under cryptographic PAUSE_HARD_FREEZE).',
       },
       {
         label: 'Review & maturity',
@@ -664,7 +664,7 @@ export function CompareExperience() {
                   <code>NullifierPage</code> streaming via ordinary{' '}
                   <code>getMultipleAccounts</code>, padding referenced{' '}
                   <code>KemEnvelopePage</code>, <code>SiblingPage</code>, and <code>BundlePage</code>{' '}
-                  reads with deterministic wallet-keyed Rendezvous (HRW) decoys in default{' '}
+                  reads with fresh per-sync CSPRNG Rendezvous (HRW) decoys in default{' '}
                   <code>strict</code> mode with no Photon indexer or Forester. Cold-sync bandwidth
                   still grows with the pool.
                 </p>
@@ -705,8 +705,8 @@ export function CompareExperience() {
                   authority stays mutable while Pool #0 verifies interim classical BLS12-381 proofs
                   so emergency freeze and future STARK cutover stay possible). Each spend pays
                   permanent nullifier and page rent (tracking <code>SysvarRent</code>), and shared
-                  per-token vaults mean issuer freeze or delegate controls reach every holder of
-                  that token.
+                  per-token vaults mean issuer freeze or pausable-mint controls reach every holder of
+                  that token (Token-2022 <code>PermanentDelegate</code> mints are rejected on-chain).
                 </p>
                 <div className={styles.cellFoot}>
                   <Link href="/faq" className={styles.textLink}>

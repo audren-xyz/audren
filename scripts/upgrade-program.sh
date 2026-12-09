@@ -1450,7 +1450,7 @@ solana-verify verify-from-repo -um \\
 
 - \`audren.so\` — deterministic \`sBPFv3\` binary (\`${elf_bytes} B\`, embedded \`.security.txt\`)
 - \`audren.so.sha256\` — raw SHA-256 and \`solana-verify\` executable hash manifest
-- \`audren_joinsplit.pk\` — compressed BLS12-381 Groth16 ceremony proving key (\`${pk_bytes} B\`, Zcash Powers of Tau \`phase1radix2m15\` + Audren v2 BGM17 Phase-2 ceremony)
+- \`audren_joinsplit.pk\` — compressed BLS12-381 Groth16 ceremony proving key (\`${pk_bytes} B\`, Zcash Powers of Tau \`phase1radix2m15\` + Audren BGM17 Phase-2 ceremony)
 - \`audren_joinsplit.upk\` — uncompressed BLS12-381 Groth16 ceremony proving key for instant WASM loading (\`${upk_bytes} B\`)
 - \`transcript.json\` — pairing-verifiable BLS12-381 Groth16 ceremony transcript (Schnorr PoKs, G1/G2 deltas, live drand Quicknet & Solana Mainnet finalized beacon)
 - \`audren.codama.json\` — canonical Codama v1.8.0 IDL

@@ -494,9 +494,9 @@ function formatUserActionError(err: unknown): string {
   }
   const decoded = decodeAudrenProgramError(err, { requireProgramAttribution: true })
   if (decoded) {
-    return `${decoded.message} ${decoded.hint}`
+    return `${decoded.message} ${decoded.hint}`.replace(/\bAudren v2\b/g, 'Audren')
   }
-  const raw = extractWalletErrorMessage(err)
+  const raw = extractWalletErrorMessage(err).replace(/\bAudren v2\b/g, 'Audren')
   if (/failed to fetch|networkerror|load failed/i.test(raw)) {
     return 'Network error while reaching Solana RPC or gateway. Check your internet connection and retry.'
   }
@@ -2067,7 +2067,11 @@ export function LiveWalletVault({
         : 'local'
   const mainnetEphemeralGateActive =
     cluster === 'mainnet' && unlockSource === 'local' && !ephemeralBackedUp
-  const unsavedEphemeralVault = Boolean(keys && unlockSource === 'local' && !ephemeralBackedUp)
+  const unsavedEphemeralVault = Boolean(
+    keys &&
+      unlockSource === 'local' &&
+      (cluster === 'mainnet' ? !ephemeralBackedUp : !ephemeralBackedUp && !ephemeralBackupDownloaded),
+  )
 
   useEffect(() => {
     onUnsavedEphemeralChange?.(unsavedEphemeralVault)
@@ -2619,7 +2623,7 @@ export function LiveWalletVault({
   }, [connected, connecting, discovered])
 
   // Proactively warm the dedicated Web Worker Groth16 prover in the background once unlocked
-  // (skipped for read-only Mode 2 watch vaults to save 6.4 MB bandwidth).
+  // (skipped for read-only Mode 2 watch vaults to avoid downloading the 16.21 MB proving key).
   useEffect(() => {
     if (!keys || isWatchOnly) return
     void warmBrowserWasmProver().catch(() => {})
@@ -2757,7 +2761,7 @@ export function LiveWalletVault({
               paused: normalizePauseLevel(pj.paused),
               vkId: pj.vkId ?? VK_ID_DEFAULT,
               rootsPda: pj.rootsPda ?? AUDREN.rootsPda,
-              rootEpochInterval: BigInt(pj.rootEpochInterval ?? '32'),
+              rootEpochInterval: BigInt(pj.rootEpochInterval ?? '64'),
               currentSlot: BigInt(pj.currentSlot ?? '0'),
               currentEpoch: BigInt(pj.currentEpoch ?? '0'),
               totalBundles: pj.totalBundles ?? '0',
@@ -4678,11 +4682,24 @@ export function LiveWalletVault({
       const relayScope = `${targetCluster}|${relayUrl}`
       const pinnedRelayer =
         pinnedRelayerRef.current?.scope === relayScope ? pinnedRelayerRef.current.pubkey : undefined
+      const isMaxSelfSend = (() => {
+        if (!keys) return false
+        try {
+          const parsedRec = parseAudrenAddress(sendRecipient.trim())
+          return (
+            bytesEqual(parsedRec.spendPk, keys.spendPkBytes) &&
+            bytesEqual(parsedRec.kemKeyHash, keys.kemKeyHash)
+          )
+        } catch {
+          return false
+        }
+      })()
       const fq = await client.getFeeQuote({
         cluster: targetCluster,
         op: 'transfer',
         mint: targetMint,
-        outputCount: 3,
+        outputCount: 2,
+        kemCount: isMaxSelfSend ? 1 : 2,
         omitNf1,
         ...(pinnedRelayer ? { relayerPubkey: pinnedRelayer } : {}),
       })
@@ -4748,7 +4765,7 @@ export function LiveWalletVault({
         mint: targetMint,
         amount: maxSpendableNotePair.toString(),
         feeOnOutput: false,
-        outputCount: economyMode ? 1 : 2,
+        outputCount: 1,
         omitNf1: false,
         ...(maxTargetProgramId ? { targetProgramId: maxTargetProgramId } : {}),
         ...(pinnedRelayer ? { relayerPubkey: pinnedRelayer } : {}),
@@ -5823,7 +5840,10 @@ export function LiveWalletVault({
       const netDisplay = isDynamicToken2022Net
         ? `est. ${formatUnitsExact(committedAmount, depDecimals)} ${sym}`
         : `${formatUnitsExact(committedAmount, depDecimals)} ${sym}`
-      const separateWalletRentSol = !isNativeSol || !feeFromAmount ? BigInt(rawDetFee) : 0n
+      const separateWalletRentSol =
+        (!isNativeSol || !feeFromAmount) && typeof rawDetFee === 'string' && /^\d+$/.test(rawDetFee)
+          ? BigInt(rawDetFee)
+          : 0n
       const extraCostNotes: string[] = []
       if (totalDeductedFee > 0n) {
         extraCostNotes.push(
@@ -6067,7 +6087,7 @@ export function LiveWalletVault({
       if (!inputNotes) {
         throw new Error(
           workingNotes.length >= 3 && amount <= workingTotal
-            ? `Amount spans more than 2 notes (largest pair is ${formatUnits(workingMaxPair, decimals)} ${symbol}). Click "Consolidate" to merge your notes first (batches up to 4 parallel 2-to-1 merges when supported by your gateway, or 1 merge per tx otherwise).`
+            ? `Amount spans more than 2 notes (largest pair is ${formatUnits(workingMaxPair, decimals)} ${symbol}). Click "Consolidate" to merge your notes first (batches up to 2 free 2-to-1 merges when supported by your gateway, or 1 merge per tx when paid).`
             : `Amount must be between 0 and ${formatUnits(workingMaxPair, decimals)} ${symbol}`,
         )
       }
@@ -6147,11 +6167,26 @@ export function LiveWalletVault({
         relayerFeeRecipientExists = q.feeRecipientExists
       }
 
+      const sendRecipientIsSelf = (() => {
+        if (mode !== 'send') return false
+        try {
+          const parsedRec = parseAudrenAddress(sendRecipient.trim())
+          return (
+            bytesEqual(parsedRec.spendPk, keys.spendPkBytes) &&
+            bytesEqual(parsedRec.kemKeyHash, keys.kemKeyHash)
+          )
+        } catch {
+          return false
+        }
+      })()
+      const computeSendOutputCount = (curTotalIn: bigint, curFee: bigint, hasFee: boolean) =>
+        1 + (hasFee ? 1 : 0) + (curTotalIn > amount + (hasFee ? curFee : 0n) ? 1 : 0)
+
       let relayerSupportsShieldedSendFee = false
       const quoteRelayerFee = async (
         curOmitNf1: boolean,
         curTotalIn: bigint,
-        forcedWithdrawOutputs?: number,
+        forcedOutputs?: number,
       ): Promise<QuotedRelayerFee> => {
         // When the gateway has no shielded FVK configured, all private transfers are
         // sponsored at 0 fee regardless of mint or amount. Skip `/v1/fee-quote` so the hidden
@@ -6165,11 +6200,18 @@ export function LiveWalletVault({
             needsFeeAtaSetup: false,
             feeBps: 0,
             feeRecipientExists: false,
-            outputCount: 3,
+            outputCount: computeSendOutputCount(curTotalIn, 0n, false),
           }
         }
+        const sendOutCount =
+          forcedOutputs ??
+          computeSendOutputCount(
+            curTotalIn,
+            relayerFeeAmount > 0n ? relayerFeeAmount : sendFeePreview?.relayerFee ?? 0n,
+            true,
+          )
         const withdrawOutCount =
-          forcedWithdrawOutputs ??
+          forcedOutputs ??
           computeWithdrawOutputCount({
             amount,
             relayerFee: relayerFeeAmount > 0n ? relayerFeeAmount : withdrawFeePreview?.relayerFee ?? 0n,
@@ -6184,8 +6226,8 @@ export function LiveWalletVault({
                 poolId: 0,
                 op: 'transfer',
                 mint: mintStr,
-                outputCount: 3,
-                kemCount: 2,
+                outputCount: sendOutCount,
+                kemCount: sendRecipientIsSelf ? 1 : 2,
                 omitNf1: curOmitNf1,
                 relayerPubkey: payerPubkey,
               })
@@ -6229,7 +6271,7 @@ export function LiveWalletVault({
               ? Math.max(0, Math.min(2_000, fq.feeBps))
               : 0,
           feeRecipientExists: Boolean(fq.feeRecipientExists),
-          outputCount: mode === 'withdraw' ? withdrawOutCount : 3,
+          outputCount: mode === 'withdraw' ? withdrawOutCount : sendOutCount,
         }
       }
 
@@ -6341,7 +6383,7 @@ export function LiveWalletVault({
                 economyMode,
                 poolPaused,
               })
-            : 3
+            : computeSendOutputCount(totalIn, relayerFeeAmount, Boolean(feeShieldedAddr))
 
         for (let pass = 0; pass < 4; pass++) {
           const requiredWithFee = getRequiredWithFee()
@@ -6387,7 +6429,7 @@ export function LiveWalletVault({
           activeQuote = await quoteRelayerFee(
             omitNf1,
             totalIn,
-            mode === 'withdraw' ? neededOutputCount : undefined,
+            neededOutputCount,
           )
           applyRelayerFeeQuote(activeQuote)
           activeQuote = await reconcileWithdrawEconomyFee(omitNf1, totalIn, activeQuote)
@@ -7112,7 +7154,7 @@ export function LiveWalletVault({
   }
 
   /**
-   * Batch up to 4 parallel 2 -> 1 private `Transact` merges into a single Solana Transaction v1
+   * Batch up to 2 free 2 -> 1 private `Transact` merges into a single Solana Transaction v1
    * via `submitRelayedInstruction({ instructions })` (or single-prompt multi-tx signing in Direct mode).
    */
   const handleBatchMergeNotes = async (
@@ -7201,7 +7243,8 @@ export function LiveWalletVault({
         MAX_PARALLEL_MERGE_IXS,
         Math.floor(candidates.length / 2),
       )
-      let initialQuotedOutputs = candidateMaxBatch > 1 ? 2 : 3
+      // Paid consolidation merges always emit 2 active outputs (`cm0` merged + `cm2` fee, `kemCount = 1`).
+      const initialQuotedOutputs = 2
       let singleMergeFallbackNote: string | null = null
       let gatewayAllowsZeroFeeBatch = false
 
@@ -7214,7 +7257,7 @@ export function LiveWalletVault({
           throw new Error(`Gateway at ${relayUrl} has no fee payer configured for ${targetCluster}`)
         }
         // Respect `supportedOperations.transfer.maxBatchSize` & `capabilities` advertised by `/v1/info`
-        // (up to 4 when shielded cm2 fees are enabled OR standalone `free`/`offchain` gateway advertises `batch-private`).
+        // (up to 2 free merges in 1 Transaction v1 when `batch-private` is advertised; paid merges execute 1 per tx).
         const supportsBatchPrivate =
           (typeof relayInfo.supportedOperations?.transfer?.maxBatchSize === 'number' &&
             relayInfo.supportedOperations.transfer.maxBatchSize > 1) ||
@@ -7230,7 +7273,6 @@ export function LiveWalletVault({
               : 1
         if (candidateMaxBatch > relayMaxBatch) {
           candidateMaxBatch = relayMaxBatch
-          initialQuotedOutputs = candidateMaxBatch > 1 ? 2 : 3
           if (relayMaxBatch === 1) {
             singleMergeFallbackNote =
               'Gateway advertises single-merge mode (maxBatchSize = 1); running one 2-to-1 merge.'
@@ -7330,7 +7372,7 @@ export function LiveWalletVault({
         return { ready: false, pairs: buildValidPairs(feePerIx, maxPairs) }
       }
 
-      let effectiveShieldedFee = useRelayer && feeShieldedAddr ? relayerFeePerIx : 0n
+      const effectiveShieldedFee = useRelayer && feeShieldedAddr ? relayerFeePerIx : 0n
       // Each paid consolidation merge attaches a 1,120 B X-Wing cm2 fee capsule; 2 paid merges
       // exceed Solana Tx v1's 4,096 B wire ceiling (~4,182 B), so paid merges execute 1 pair per tx.
       // Sponsored / direct merges carry 0 KEM capsules and pack up to 2 merges per Tx v1 cleanly.
@@ -7340,48 +7382,15 @@ export function LiveWalletVault({
           : useRelayer && !gatewayAllowsZeroFeeBatch
             ? 1
             : candidateMaxBatch
-      let selectedPlan = selectMergePairs(effectiveShieldedFee, maxBatch)
+      const selectedPlan = selectMergePairs(effectiveShieldedFee, maxBatch)
       if (selectedPlan.ready) {
         return allSameMintNotes
       }
-      let validPairs = selectedPlan.pairs
+      const validPairs = selectedPlan.pairs
       if (validPairs.length === 0) {
         throw new Error(
           `No ${info.symbol} note pair exceeds the gateway fee (${formatUnits(effectiveShieldedFee, decimals)} ${info.symbol}).`,
         )
-      }
-
-      // Single-instruction merges keep uniform 3-output `0b111` padding; re-quote for 3 outputs
-      // if we initially quoted `outputCount: 2` for a multi-ix batch that collapsed to 1 pair
-      // (skipping when the relayer has no shielded FVK so the hidden mint is never leaked).
-      if (useRelayer && feeShieldedAddr && validPairs.length === 1 && initialQuotedOutputs !== 3) {
-        const fq3 = await relayClient.getFeeQuote({
-          cluster: targetCluster,
-          poolId: 0,
-          op: 'transfer',
-          mint: mintStr,
-          outputCount: 3,
-          kemCount: 1,
-          omitNf1: false,
-          relayerPubkey: payerPubkey,
-        })
-        if (!isVaultActive()) return null
-        if (fq3.feeMint && fq3.feeMint !== mintStr) {
-          throw new Error('Gateway returned a consolidation fee quote for an unexpected mint.')
-        }
-        relayerFeePerIx = BigInt(fq3.relayerFee || '0')
-        feeShieldedAddr = fq3.feeShieldedAddress
-        effectiveShieldedFee = feeShieldedAddr ? relayerFeePerIx : 0n
-        selectedPlan = selectMergePairs(effectiveShieldedFee, 1)
-        if (selectedPlan.ready) {
-          return allSameMintNotes
-        }
-        validPairs = selectedPlan.pairs
-        if (validPairs.length === 0) {
-          throw new Error(
-            `No ${info.symbol} note pair exceeds the gateway fee (${formatUnits(effectiveShieldedFee, decimals)} ${info.symbol}).`,
-          )
-        }
       }
 
       // Web-H1: Require explicit user preview + confirmation (plus hard 50% ceiling) whenever
@@ -8415,7 +8424,7 @@ export function LiveWalletVault({
         let needsSwapFeeAtaSetup = false
         const computeSwapOutputCount = (curTotalIn: bigint, curInFee: bigint) => {
           const inputFee = swapFeeOnOutput ? 0n : curInFee
-          return 1 + (curTotalIn > amountIn + inputFee || !economyMode ? 1 : 0)
+          return 1 + (curTotalIn > amountIn + inputFee ? 1 : 0)
         }
 
         const quoteExecFee = async (curOmitNf1: boolean, curOutputCount: number) => {
@@ -8659,7 +8668,7 @@ export function LiveWalletVault({
 
         if (relayerFeeAmount === 0n && hasIntermediateSetupAta(relaySetupAtas)) {
           throw new Error(
-            'This multi-hop swap requires creating an intermediate escrow token account (~0.00149 SOL rent), which gateways cannot sponsor on 0-fee micro-swaps. Increase the swap amount so the gateway fee covers setup, pick an aggregator with a direct pool, or switch to Direct Self-Pay.',
+            'This multi-hop swap requires creating an intermediate escrow token account (~0.00204 SOL rent), which gateways cannot sponsor on 0-fee micro-swaps. Increase the swap amount so the gateway fee covers setup, pick an aggregator with a direct pool, or switch to Direct Self-Pay.',
           )
         }
 
@@ -9557,7 +9566,7 @@ export function LiveWalletVault({
         mint: kaminoInMint,
         amount: grossMax.toString(),
         feeOnOutput: false,
-        outputCount: 2,
+        outputCount: 1,
         omitNf1: kaminoNotes.length === 1 && economyMode,
         missingAtaCount: probedAtas.missingCount,
         extraAtaMints: probedAtas.extraAtaMints,
@@ -9573,7 +9582,8 @@ export function LiveWalletVault({
             cluster: 'mainnet',
             op: 'transfer',
             mint: kaminoInMint,
-            outputCount: 3,
+            outputCount: 2,
+            kemCount: 1,
             omitNf1: false,
             ...(pinned ? { relayerPubkey: pinned } : {}),
           })
@@ -9804,7 +9814,7 @@ export function LiveWalletVault({
         }
 
         const computeKaminoOutCount = (curTotalIn: bigint, curFee: bigint) =>
-          1 + (curTotalIn > amountIn + (plan.feeOnOutput ? 0n : curFee) || !economyMode ? 1 : 0)
+          1 + (curTotalIn > amountIn + (plan.feeOnOutput ? 0n : curFee) ? 1 : 0)
 
         let quotedOutputCount = computeKaminoOutCount(totalIn, 0n)
         let quotedOmitNf1 = omitNf1
@@ -10939,7 +10949,7 @@ export function LiveWalletVault({
                     BigInt(e.meta.bundleIndex) === sdp.bundleIndex &&
                     e.meta.slotInBundle === sdp.slotInBundle,
                 )
-                if (matched) {
+                if (matched && matched.meta.siblingIndex !== 0xffff_ffff) {
                   resolvedSiblingIdx = BigInt(matched.meta.siblingIndex)
                 } else {
                   // Handle rare bundle straddling two adjacent MemoPages
@@ -10980,7 +10990,9 @@ export function LiveWalletVault({
                           BigInt(e.meta.bundleIndex) === sdp.bundleIndex &&
                           e.meta.slotInBundle === sdp.slotInBundle,
                       )
-                      if (mAdj) resolvedSiblingIdx = BigInt(mAdj.meta.siblingIndex)
+                      if (mAdj && mAdj.meta.siblingIndex !== 0xffff_ffff) {
+                        resolvedSiblingIdx = BigInt(mAdj.meta.siblingIndex)
+                      }
                     }
                   }
                 }
@@ -11559,6 +11571,7 @@ export function LiveWalletVault({
           <button
             type="button"
             className={`lv-cluster-btn ${cluster === 'mainnet' ? 'is-active' : ''}`}
+            aria-pressed={cluster === 'mainnet'}
             disabled={busy || connecting}
             onClick={() => handleClusterSwitch('mainnet')}
           >
@@ -11568,6 +11581,7 @@ export function LiveWalletVault({
           <button
             type="button"
             className={`lv-cluster-btn ${cluster === 'devnet' ? 'is-active' : ''}`}
+            aria-pressed={cluster === 'devnet'}
             disabled={busy || connecting}
             onClick={() => handleClusterSwitch('devnet')}
           >
@@ -12474,7 +12488,7 @@ export function LiveWalletVault({
                 {showNotesDrawer && (
                   <div
                     className="lv-balance-list"
-                    style={{ marginTop: '8px', maxHeight: '240px', overflowY: 'auto' }}
+                    style={{ marginTop: '8px', maxHeight: '340px', overflowY: 'auto', paddingBottom: '6px' }}
                   >
                     {allNotes.length > 25 && (
                       <div className="lv-quote-loading mono" style={{ padding: '4px 8px' }}>
@@ -13299,7 +13313,7 @@ export function LiveWalletVault({
                                 (isCustomRec
                                   ? (poolInfo?.deterministicNoteRentFeeWithKem ?? poolInfo?.deterministicNoteRentFee)
                                   : poolInfo?.deterministicNoteRentFee) ??
-                                (isCustomRec ? 9_605_514n : 1_661_834n)
+                                (isCustomRec ? 10_398_848n : 2_455_168n)
                               const txFeeBuffer = 100_000n
                               const reserve = feeFromAmount ? txFeeBuffer : noteRent + 2_500_000n
                               const maxLamports =
@@ -13775,6 +13789,7 @@ export function LiveWalletVault({
                           onChange={(e) => {
                             maxSendSeqRef.current += 1
                             setQuotingMaxSend(false)
+                            setErrorMsg(null)
                             setSendAmount(e.target.value)
                           }}
                           placeholder="e.g. 0.01"
@@ -14307,6 +14322,7 @@ export function LiveWalletVault({
                             maxWithdrawSeqRef.current += 1
                             setQuotingMaxWithdraw(false)
                             lastQuotedMaxWithdrawRef.current = null
+                            setErrorMsg(null)
                             setWithdrawRecipient(e.target.value)
                           }}
                           placeholder="Public Solana address (for example: 7xKX…)"
@@ -14355,6 +14371,7 @@ export function LiveWalletVault({
                             setQuotingMaxWithdraw(false)
                             lastQuotedMaxWithdrawRef.current = null
                             setWithdrawFeePreview(null)
+                            setErrorMsg(null)
                             setWithdrawAmount(e.target.value)
                           }}
                           placeholder="e.g. 0.01"
@@ -15019,7 +15036,7 @@ export function LiveWalletVault({
                           />
                           <div>
                             <span className="lv-checkbox-title">Unwrap WSOL to native SOL atomically (WITHDRAW_FLAG_UNWRAP_WSOL)</span>
-                            <span>Enabled by default via a 1-shot <code>audren_unwrap</code> PDA and works during operational soft pauses (halted only under cryptographic hard freeze). Uncheck to withdraw raw SPL WSOL.</span>
+                            <span>Enabled by default via a 1-shot <code>audren_pq1_unwrap</code> PDA and works during operational soft pauses (halted only under cryptographic hard freeze). Uncheck to withdraw raw SPL WSOL.</span>
                           </div>
                         </label>
                       )}
@@ -15161,9 +15178,9 @@ export function LiveWalletVault({
                               }}
                             />
                             <div>
-                              <span className="lv-checkbox-title">Economy mode (1 nullifier &amp; unpadded full-note exits)</span>
+                              <span className="lv-checkbox-title">Economy mode (1 nullifier on 1-note spends)</span>
                               <span>
-                                Saves ~0.00065 SOL in NullifierPDA rent (live SysvarRent) on 1-note spends and skips zero-value change padding on full-note exits. Tradeoff: observers can distinguish 1-note spends and full sweeps from 2-note partial spends.
+                                Saves ~0.00089 SOL in NullifierPDA rent (plus nf_rent_fee, live SysvarRent) on 1-note spends by omitting the unused second nullifier. Tradeoff: observers can distinguish 1-note spends from 2-note spends.
                               </span>
                             </div>
                           </label>

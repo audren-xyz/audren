@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "Audren v2 Rust SDK: Zero-BN254 BLS12-381 Groth16 prover, hybrid PQ X-Wing KEM, CompactWalletStore ordinary-RPC scanner, FullViewingKey, SelectiveDisclosureProof, Mode 3 ThresholdBalanceProof, DefiSessionKeypair, and ExecViaEscrow DeFi builder."
+description = "Audren Rust SDK: BLS12-381 Groth16 prover, hybrid PQ X-Wing KEM, CompactWalletStore ordinary-RPC scanner, FullViewingKey, SelectiveDisclosureProof, Mode 3 ThresholdBalanceProof, DefiSessionKeypair, and ExecViaEscrow DeFi builder."
 
 [dependencies]
 ark-bls12-381 = { version = "=0.5.0", default-features = false, features = ["curve"] }

@@ -1443,7 +1443,7 @@ async function main() {
   }
 
   // Verify Web Vault IndexedDB AES-256-GCM nk-pq1 KDF, domain separation, tamper checks,
-  // and strict fail-closed rejection of deleted legacy v1 envelopes.
+  // and strict fail-closed rejection of untagged or downgraded envelopes.
   {
     const storeV2 = new CompactWalletStore(0)
     const v2Json = JSON.stringify(storeV2.toJSON())
@@ -1755,11 +1755,11 @@ async function main() {
 
       const loadedLegacyStore = await loadEncryptedCompactStore(keys, 'mainnet', 0, 'local')
       if (loadedLegacyStore !== null) {
-        throw new Error('Legacy v1 CompactWalletStore MUST be rejected (no v1 fallback)')
+        throw new Error('Untagged CompactWalletStore envelope MUST be rejected')
       }
       const loadedLegacyMeta = await loadEncryptedMintMeta(keys, 'mainnet', 0, 'local')
       if (Object.keys(loadedLegacyMeta).length !== 0) {
-        throw new Error('Legacy v1 PersistedMintMeta MUST be rejected (no v1 fallback)')
+        throw new Error('Untagged PersistedMintMeta envelope MUST be rejected')
       }
 
       // Direct v2 save -> load roundtrip works with nkBytes alone

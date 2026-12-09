@@ -270,7 +270,7 @@ pub fn prepare_exec_via_escrow_action(
     let dynamic_base_keys = 6 + usize::from(options.native_sol_in);
     if union_keys.len() + dynamic_base_keys > 64 {
         return Err(ClientError::InvalidEncoding(
-            "action_accounts exceeds Solana 64-account transaction ceiling with Audren v2 ExecViaEscrow overhead",
+            "action_accounts exceeds Solana 64-account transaction ceiling with Audren ExecViaEscrow overhead",
         ));
     }
 

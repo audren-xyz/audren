@@ -66,7 +66,7 @@ const SCENES: Record<PoolCaseId, readonly [StepDef, StepDef, StepDef]> = {
     },
     {
       caption:
-        'Solana accepts the proof, records the spend, and adds three sealed notes: Bob’s 420 USDC, your change (380 USDC, less any gateway fee), and a zero-value pad or the gateway’s fee note. Only Bob can spend his.',
+        'Solana accepts the proof, records the spend, and seals the new notes: Bob’s 420 USDC, your change (380 USDC, less any gateway fee), and an optional third note when paying a shielded gateway fee. Only Bob can spend his.',
       packets: [
         {
           id: 'memo',
@@ -126,7 +126,7 @@ const SCENES: Record<PoolCaseId, readonly [StepDef, StepDef, StepDef]> = {
     },
     {
       caption:
-        'Audren measures exactly what came back and seals it into a fresh note that only you can spend, next to a change note (a zero-value pad if nothing is left). No wallet linked to you ever held it.',
+        'Audren measures exactly what came back and seals it into a fresh note that only you can spend (plus a private change note if any input remained). No wallet linked to you ever held it.',
       packets: [
         {
           id: 'tok',
@@ -174,13 +174,12 @@ const SCENES: Record<PoolCaseId, readonly [StepDef, StepDef, StepDef]> = {
     },
     {
       caption:
-        '1.25 SOL lands publicly in a fresh wallet that needed no SOL beforehand. A zero-value pad note makes a full exit look like a partial one (the app drops the pad while the pool is soft-paused so the exit can still settle); amount and timing can still hint at a link.',
+        '1.25 SOL lands publicly in a fresh wallet that needed no SOL beforehand. Full exits write zero new shielded notes and lock GlobalRootHistory read-only so they stay open during operational soft pauses; amount and timing can still hint at a link.',
       packets: [
         { id: 'fee', from: 'outA', to: 'outA', label: '0.004 SOL fee', tone: 'fee' },
         { id: 'sol', from: 'pool', to: 'outB', label: '1.25 SOL', tone: 'public' },
       ],
-      append: 1,
-      device: { note: 'Nothing left', detail: 'Full exit, padded' },
+      device: { note: 'Nothing left', detail: 'Full exit (0 outputs)' },
       outA: { title: 'Gateway', body: 'Reimbursed from payout', tone: 'public' },
       outB: { title: 'Fresh wallet', body: 'Receiving…', settled: '+1.25 SOL, publicly', tone: 'public' },
     },

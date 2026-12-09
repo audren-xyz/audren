@@ -37,7 +37,7 @@ Never modify these files unless executing an explicit, planned on-chain protocol
 ## 2. Workspace Boundaries
 
 - **`crates/audren-core/`** is `#![no_std]` with zero dependencies and is the single source of truth for `PROTOCOL_VERSION = 2`, all 18 canonical `audren_pq1_*` PDA seeds, 14 fixed-size `AUDQ*` accounts (`<= 10,240 B`), 10 instruction tags `0x10..=0x19` (failing closed on unrecognized tags), tight `CU_LIMIT_*` constants (incl. `CU_LIMIT_ROTATE_VK = 600_000`), `audren/pq1/*` domain separators, and 42 `AudrenError` codes (`6000..=6041`).
-- **`crates/audren-cpi/`** is a `#![no_std]` zero-allocation Solana program CPI crate (`pinocchio` default feature + `--no-default-features` pure wire encoders) for `Deposit` (incl. `0x10 SEPARATE_RENT_PAYER`, `0x20 DYNAMIC_MEMO`, `0x40 DEPOSIT_FLAG_KEM_CAPSULE`), `OpenPage`, `Transact`, and `ArchiveRoot`, tested end-to-end via `tests/mock-cpi-caller/`.
+- **`crates/audren-cpi/`** is a `#![no_std]` zero-allocation Solana program CPI crate (`pinocchio` default feature + `--no-default-features` pure wire encoders) for `OpenPage`, `Deposit` (incl. `0x10 SEPARATE_RENT_PAYER`, `0x20 DYNAMIC_MEMO`, `0x40 DEPOSIT_FLAG_KEM_CAPSULE`), `RegisterKemKey`, `Transact`, and `ArchiveRoot`, tested end-to-end via `tests/mock-cpi-caller/`.
 - **`crates/audren-circuits/`** owns the frozen BLS12-381 Groth16 `JoinSplitRedundantForestCircuit` (`27,166` R1CS, `2^15 = 32,768` FFT, `69` public inputs = `52` pre-accumulated peaks + `17` direct scalars, HorizenLabs `POSEIDON2_BLS_3_PARAMS`), `ceremony` CLI, and the `wasm32-unknown-unknown` `extern "C"` prover compiled to `audren_circuits.wasm` (`880,349 B`, SHA-256 `b40616d40ad0c1da20fe466fcdfeff2faa7de3797778bc856ed1e5401e828072`).
 - **`program/`** is an isolated `#![no_std]` `pinocchio 0.12.0` sBPFv3 program manifest excluded from the root Cargo workspace (native Solana BLS12-381 syscalls + radix-2^29 `Poseidon2(t=3)`). Always check both manifests independently.
 - **`tests/mock-router/`**, **`tests/mock-hook/`**, and **`tests/mock-cpi-caller/`** are isolated `#![no_std]` `pinocchio 0.12.0` sBPFv3 programs used by `litesvm_e2e`.
@@ -101,7 +101,7 @@ Update pins:
 
 ## 6. On-Chain Upgrade & Compliance Continuity (2-Commit Mainnet Release Pattern)
 
-1. **Deterministic sBPFv3 binary & zero-drift parity:** Align all 14 version manifests to `2.0.0`, run `python3 idl/generate-idl.py && python3 idl/verify-idl.py`, build `packages/sdk`, and publish `@audren-xyz/sdk@2.0.0` (refreshing downstream lockfiles under `pnpm 10`) before pushing Commit 1.
+1. **Deterministic sBPFv3 binary & zero-drift parity:** Align all 14 version manifests to `2.0.0` (with `@audren-xyz/sdk@2.0.1` published on npm), run `python3 idl/generate-idl.py && python3 idl/verify-idl.py`, build `packages/sdk`, and publish `@audren-xyz/sdk` (refreshing downstream lockfiles under `pnpm 10`) before pushing Commit 1.
 2. **Commit 1 -> 4/4 CI Green -> Docker Verifiable Build -> Devnet -> Mainnet -> Commit 2:**
    - Push clean Commit 1 to `origin/main` and wait for all 4 GitHub Actions `CI` jobs to pass `completed / success`.
    - Build Docker verifiable ELF via `./scripts/upgrade-program.sh build-verifiable`.

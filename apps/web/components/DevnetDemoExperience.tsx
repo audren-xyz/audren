@@ -579,7 +579,7 @@ export function DevnetDemoExperience() {
         setDevnetRelayerAvailable(Boolean(d?.relayerAvailable))
         setDevnetRelayerAddress(d?.relayerAddress ?? null)
         setDevnetFaucetEmpty(
-          typeof d?.faucetLamports === 'number' && d.faucetLamports < 6_000_000,
+          typeof d?.faucetLamports === 'number' && d.faucetLamports < 13_506_000,
         )
         setDevnetPoolLoaded(true)
       })
@@ -973,6 +973,11 @@ export function DevnetDemoExperience() {
 
       const outputMask = 0b011
       const kemMask = 0b001
+      if (activeNote.rootHistory.vkId !== VK_ID_DEFAULT) {
+        throw new Error(
+          `Pool #0 rotated to verifying key vk_id=${activeNote.rootHistory.vkId}. Hard-refresh this page to load the updated proving key.`,
+        )
+      }
       const ctxHash = computeTransactCtxHash({
         poolId: 0,
         vkId: VK_ID_DEFAULT,
@@ -1924,7 +1929,7 @@ export function DevnetDemoExperience() {
                             Open in Verifier tab
                           </button>
                         </div>
-                        {sandboxMode3Verdict && (
+                        {sandboxMode3Verdict && !proofArtifact?.transactDevnetSig && (
                           <div
                             className={`lv-receipt-verdict ${sandboxMode3Verdict.kind === 'valid' ? 'is-valid' : 'is-forged'}`}
                             style={{ marginTop: '0.6rem' }}

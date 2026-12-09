@@ -257,7 +257,7 @@ export function prepareExecViaEscrowAction(params: {
   const dynamicBaseKeys = 6 + (nativeSolIn ? 1 : 0);
   if (unionKeys.size + dynamicBaseKeys > 64) {
     throw new RangeError(
-      'actionAccounts exceeds Solana 64-account transaction ceiling with Audren v2 ExecViaEscrow overhead',
+      'actionAccounts exceeds Solana 64-account transaction ceiling with Audren ExecViaEscrow overhead',
     );
   }
 

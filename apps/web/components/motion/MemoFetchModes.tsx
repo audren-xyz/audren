@@ -16,8 +16,8 @@ const MODES = [
     id: 'strict',
     label: 'Strict · default',
     caption:
-      'Strict mode downloads full MemoPages (9,824 B) and pads every referenced KemEnvelopePage, SiblingPage, and BundlePage fetch with deterministic nk-keyed Rendezvous (HRW) decoys so the RPC cannot tell which pages hold your notes.',
-    log: ['getMultipleAccounts · full MemoPages (9,824 B)', 'HRW decoy-padded Kem / Sibling / Bundle batch (16 pages)'],
+      'Strict mode downloads full MemoPages (9,824 B) and pads every referenced KemEnvelopePage, SiblingPage, and BundlePage fetch with fresh per-sync CSPRNG Rendezvous (HRW) decoys so the RPC cannot tell which pages hold your notes.',
+    log: ['getMultipleAccounts · full MemoPages (9,824 B)', 'HRW decoy-padded Kem / Sibling / Bundle batch (up to 8 pages)'],
     verdict: 'RPC learns: nothing about which page matched',
   },
   {

@@ -291,7 +291,8 @@ pub fn plan_kem_key_registry_lookup_with_pool(
     }
 }
 
-/// Deterministic `nk`-keyed Rendezvous (HRW) decoy page sequence selection over `[start_seq..end_seq)`.
+/// Deterministic Rendezvous (HRW) decoy page sequence selection over `[start_seq..end_seq)`
+/// keyed by the caller-provided 32-byte `decoy_key` (fresh per-sync CSPRNG key in strict RPC sync).
 pub fn try_select_hrw_page_decoys(
     decoy_key: &[u8; 32],
     scope: &[u8],

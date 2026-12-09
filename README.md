@@ -82,8 +82,8 @@ All four official Audren SDKs share a 2-tier unopinionated design verified byte-
 | Language | Package Path | Engine | Target Runtime | Local Proof Speed (`27,166` R1CS BLS12-381) |
 |---|---|---|---|---|
 | **Rust** | [`crates/client/`](crates/client/README.md) | Native `audren-circuits` (`ark-groth16` BLS12-381) | Services, CLIs, bots | ~150–250 ms *(measured)* |
-| **Rust Program CPI** | [`crates/audren-cpi/`](crates/audren-cpi/README.md) | `#![no_std]` zero-alloc wire encoders + Pinocchio CPI | Solana sBPFv3 programs | N/A (`Deposit` / `OpenPage` / `Transact` / `ArchiveRoot`) |
-| **TypeScript** | [`packages/sdk/`](packages/sdk/README.md) (`@audren-xyz/sdk@2.0.0` + `/prover` + `/worker` + `/idl`) | Zero-WASM pure-TS Poseidon2 + X-Wing + `audren_circuits.wasm` (`880 KiB`) + `.upk` | Browsers, Node 22+, Cloudflare Workers | ~3.7 s warm / 104.6 MiB linear mem *(measured)* |
+| **Rust Program CPI** | [`crates/audren-cpi/`](crates/audren-cpi/README.md) | `#![no_std]` zero-alloc wire encoders + Pinocchio CPI | Solana sBPFv3 programs | N/A (`OpenPage` / `Deposit` / `RegisterKemKey` / `Transact` / `ArchiveRoot`) |
+| **TypeScript** | [`packages/sdk/`](packages/sdk/README.md) (`@audren-xyz/sdk@2.0.1` + `/prover` + `/worker` + `/idl`) | Zero-WASM pure-TS Poseidon2 + X-Wing + `audren_circuits.wasm` (`880 KiB`) + `.upk` | Browsers, Node 22+, Cloudflare Workers | ~3.7 s warm / 104.6 MiB linear mem *(measured)* |
 | **Swift (iOS / macOS)** | [`packages/swift/`](packages/swift/README.md) (`AudrenSDK`) | UniFFI (`124` zero-panic exports) over `crates/audren-ffi` | iOS 15+, macOS 13+ | Native Rust speed |
 | **Kotlin (Android / JVM)** | [`packages/kotlin/`](packages/kotlin/README.md) (`xyz.audren.sdk`) | UniFFI + JNA (`124` zero-panic exports) over `crates/audren-ffi` | Android API 24+, JVM 21+ | Native Rust speed |
 
@@ -102,7 +102,7 @@ Unrecognized instruction tags fail closed with `InvalidInstruction (6000)`.
 | `0x16` | `SetPaused` | Tri-state emergency circuit breaker (`PAUSE_OPEN = 0`, `PAUSE_SOFT = 1`, `PAUSE_HARD_FREEZE = 2`) with instant pause escalation and timelocked unpause |
 | `0x17` | `UpdatePool` | Fees, 2-step authority transfer, permanent renounce, `PoolGuardian`, `VaultGuard`, selective timelock queue/cancel, and tested in-place `RotateVk = 9` (`<= 600k CU`, `554,058 CU` measured) |
 | `0x18` | `TripSoundnessCanary` | Permissionless BLS12-381 Groth16 circuit breaker against provably unsatisfiable `audren/pq1/canary` -> forces `PAUSE_HARD_FREEZE = 2` |
-| `0x19` | `ArchiveRoot` | Permissionless, pause-exempt archival of any live `GlobalRootHistory` entry into a permanent `128 B` `RootCheckpoint` (`AUDQCP01` with `a_global` + `sha256_root`) |
+| `0x19` | `ArchiveRoot` | Permissionless, pause-exempt archival of the latest `slot_ring` tip or any retained `epoch_ring` `GlobalRootHistory` entry into a permanent `128 B` `RootCheckpoint` (`AUDQCP01` with `a_global` + `sha256_root`) |
 
 ## Quickstart: Verification, Build & Testing
 

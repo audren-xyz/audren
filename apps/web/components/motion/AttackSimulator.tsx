@@ -33,7 +33,7 @@ const ATTEMPTS: readonly Attempt[] = [
     failAt: -1,
     skip: [3],
     verdict:
-      'Every check passes. With the default padded shape, two spent marks are recorded and three fresh sealed notes are appended.',
+      'Every check passes. Two spent marks are recorded (with a dummy second mark on 1-input spends) and 2 to 3 fresh sealed notes are appended.',
   },
   {
     id: 'replay',

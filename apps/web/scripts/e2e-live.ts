@@ -34,7 +34,7 @@ async function main() {
     expectedRoots !== AUDREN.rootsPda ||
     expectedVaultAuth !== AUDREN.vaultAuthPda
   ) {
-    throw new Error('AUDREN protocol register PDAs drifted from canonical v1 PDA derivation')
+    throw new Error('AUDREN protocol register PDAs drifted from canonical PDA derivation')
   }
   if ('solVaultPda' in AUDREN) {
     throw new Error('AUDREN protocol register must not contain removed solVaultPda')

@@ -33,7 +33,7 @@ const INSTRUCTIONS = [
     tag: '0x13',
     name: 'RegisterKemKey',
     summary:
-      'Permissionless, pause-exempt one-time registration of a 1,216 B X-Wing public key (ML-KEM-768 + X25519) into a 1,248 B KemKeyRegistry PDA (audren_pq1_kemkey, AUDQKR01; 12,400–15,000 CU measured, 25k budget), enabling compact 64 B aud1... short addresses alongside zero-RPC full audpq1... addresses.',
+      'Permissionless, pause-exempt one-time registration of a 1,216 B X-Wing public key (ML-KEM-768 + X25519) into a 1,248 B KemKeyRegistry PDA (audren_pq1_kemkey, AUDQKR01; 12,400–15,000 CU measured, 25k budget), enabling compact 65 B aud1... short addresses alongside zero-RPC full audpq1... addresses.',
   },
   {
     tag: '0x14',
@@ -186,14 +186,14 @@ const QUANTUM_MATRIX = [
   {
     surface: 'Third-party recipient memos',
     primitives: '1-tx X-Wing (ML-KEM-768 FIPS 203 + X25519 + SHA3-256) in KemEnvelopePage + ChaCha20-Poly1305',
-    status: 'Hybrid PQ live in v2',
+    status: 'Hybrid PQ live',
     tone: 'safe',
     detail:
       'Hybrid IND-CCA2 confidentiality resists Harvest-Now-Decrypt-Later as long as either ML-KEM-768 or X25519 holds. Full audpq1... addresses embed the 1,216 B X-Wing public key with zero RPC lookup; compact aud1... addresses resolve via on-chain KemKeyRegistry (fetched in a decoy-padded batch, though when a fresh wallet lacks known real registry decoys an RPC observer can still distinguish allocated registry PDAs from empty synthetic decoys; use zero-RPC audpq1... whenever avoiding recipient lookup metadata matters). Optional constant-shape padding hides 1-capsule vs 2-capsule transfer shapes. Note: draft-connolly-cfrg-xwing-kem-11 is an active IETF draft expiring March 27, 2027.',
   },
   {
     surface: 'Self-owned memos, bearer notes, decoys & local cache',
-    primitives: 'nk-keyed ChaCha20-Poly1305 · audren-bearer/v2 (audb1) · nk HRW decoys · nk-pq1 AES-256-GCM',
+    primitives: 'nk-keyed ChaCha20-Poly1305 · audren-bearer/v2 (audb1) · per-sync CSPRNG HRW decoys · nk-pq1 AES-256-GCM',
     status: 'Symmetric / PQ-safe today',
     tone: 'safe',
     detail:
@@ -411,7 +411,8 @@ export function ArchitectureExperience() {
                 (80 notes/page with on-chain 16 B <code>MemoMeta</code>), then pads every needed{' '}
                 <code>KemEnvelopePage</code> (10,144 B), <code>SiblingPage</code> (10,240 B), and{' '}
                 <code>BundlePage</code> (10,240 B) fetch with fresh per-sync CSPRNG
-                Rendezvous (HRW) decoy batches of up to 16 pages sorted by 32-byte PDA address.
+                Rendezvous (HRW) decoy batches of up to 8 pages sorted by ascending page sequence
+                (and compact <code>KemKeyRegistry</code> lookups sorted by 32-byte PDA address).
                 Opt-in <code>fast</code> mode fetches only hit pages on self-hosted or trusted RPCs.
               </p>
             </article>
@@ -579,9 +580,11 @@ export function ArchitectureExperience() {
                     Solana.
                   </li>
                   <li>
-                    Private transfers default to uniform padded 2-in/3-out shape (2 nullifiers,{' '}
-                    <code>output_mask = 0b111</code>, automatic 2-input coin selection, and up to 2
-                    sequential 2 → 1 private <code>Transact</code> merges per Transaction v1); opt-in{' '}
+                    Private transfers default to 2 nullifiers (padding a dummy second nullifier on
+                    1-input spends) and 1 to 3 positive-amount active outputs (typically 2 on
+                    sponsored transfers with change or 3 when paying a shielded gateway fee, plus
+                    automatic 2-input coin selection and up to 2 sequential 2 → 1 private{' '}
+                    <code>Transact</code> merges per Transaction v1); opt-in{' '}
                     <code>omit_nf1 = true</code> economy mode saves 1 permanent{' '}
                     <code>NullifierPDA</code> rent while exposing 1-input arity. Capsule count
                     (0, 1, or 2 X-Wing capsules) is visible on-chain unless callers opt into
@@ -642,9 +645,10 @@ export function ArchitectureExperience() {
                       Upgrade authority and issuers:
                     </span>{' '}
                     The BPF upgrade authority remains mutable during pre-audit releases (ready for
-                    hardware multisig and Q1 2027 Solana PQ Recovery Keys). Token issuers retain
-                    mint-level controls (freeze authority, permanent delegate, pausable mint,
-                    upgradable transfer hook) over the shared vault account.
+                    hardware multisig and Q1 2027 Solana PQ Recovery Keys). Token-2022 mints with a
+                    permanent delegate are rejected on-chain, while token issuers keep mint-level
+                    controls (freeze authority, pausable mint, upgradable transfer hook) over the
+                    shared vault account.
                   </li>
                 </ul>
               </article>

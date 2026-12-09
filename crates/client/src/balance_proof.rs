@@ -143,7 +143,7 @@ pub fn verify_groth16_proof_192_with_vk(
 ) -> Result<bool, ClientError> {
     if vk.gamma_abc_g1.len() != 1 + TOTAL_PEAKS + DIRECT_SCALAR_INPUTS {
         return Err(ClientError::InvalidEncoding(
-            "verifying key gamma_abc_g1 length does not match Audren v2 circuit",
+            "verifying key gamma_abc_g1 length does not match Audren circuit",
         ));
     }
     let neg_a = decode_zcash_g1_compressed(proof_192[0..48].try_into().unwrap(), false)?;

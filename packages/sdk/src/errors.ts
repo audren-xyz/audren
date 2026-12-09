@@ -7,7 +7,7 @@ import {
 } from './constants.js';
 
 export interface DecodedAudrenError {
-  /** Custom Audren v2 program error code (`6000..=6041`), or `null` for non-custom Solana errors. */
+  /** Custom Audren program error code (`6000..=6041`), or `null` for non-custom Solana errors. */
   code: number | null;
   /** Canonical Audren error name (e.g. `SlippageExceeded`), or `null` for generic Solana errors. */
   name: string | null;
@@ -37,8 +37,8 @@ export interface DecodeAudrenErrorOptions {
 
 const AUDREN_ERROR_DETAILS: Record<number, { message: string; hint: string }> = {
   6000: {
-    message: 'Invalid Audren v2 instruction format.',
-    hint: 'Update to the latest Audren v2 wallet or SDK version and retry.',
+    message: 'Invalid Audren instruction format.',
+    hint: 'Update to the latest Audren wallet or SDK version and retry.',
   },
   6001: {
     message: 'Invalid Audren pool or vault address.',

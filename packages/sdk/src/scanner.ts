@@ -429,7 +429,7 @@ export function planKemKeyRegistryLookup(params: {
   return { targetPda, addresses, targetIndex };
 }
 
-/** Deterministic `nk`-keyed Rendezvous (HRW) decoy page selection over `[startSeq..endSeq)`. */
+/** Deterministic Rendezvous (HRW) decoy page selection over `[startSeq..endSeq)` keyed by `decoyKey` (fresh per-sync CSPRNG key in strict RPC sync). */
 export function selectHrwPageDecoys(params: {
   decoyKey: Uint8Array;
   scope: string | Uint8Array;

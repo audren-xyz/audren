@@ -376,7 +376,7 @@ export function parseAudrenShortAddress(encoded: string): ParsedShortAudrenAddre
     MAX_SHORT_BECH32M_LEN,
   );
   if (raw.byteLength !== 65 || raw[0] !== ADDR_VERSION_V2) {
-    throw new Error(`Invalid Audren v2 aud1 payload length or version (len=${raw.byteLength}, v=${raw[0]})`);
+    throw new Error(`Invalid Audren aud1 payload length or version (len=${raw.byteLength}, v=${raw[0]})`);
   }
   const spendPk = raw.slice(1, 33);
   const kemKeyHash = raw.slice(33, 65);
@@ -397,7 +397,7 @@ export function parseAudrenFullAddress(encoded: string): ParsedFullAudrenAddress
   );
   if (raw.byteLength !== 1 + 32 + XWING_PK_LEN || raw[0] !== ADDR_VERSION_V2) {
     throw new Error(
-      `Invalid Audren v2 audpq1 payload length or version (len=${raw.byteLength}, v=${raw[0]})`,
+      `Invalid Audren audpq1 payload length or version (len=${raw.byteLength}, v=${raw[0]})`,
     );
   }
   const spendPk = raw.slice(1, 33);
@@ -422,7 +422,7 @@ export function parseAudrenAddress(encoded: string): ParsedAudrenAddress {
   if (lower.startsWith('aud1')) {
     return parseAudrenShortAddress(encoded);
   }
-  throw new Error('Audren v2 address must start with aud1 or audpq1');
+  throw new Error('Audren address must start with aud1 or audpq1');
 }
 
 export function isValidAudrenAddress(encoded: string): boolean {

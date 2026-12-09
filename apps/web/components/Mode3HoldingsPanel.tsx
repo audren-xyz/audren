@@ -985,6 +985,15 @@ export function Mode3HoldingsPanel({
           const first = proofs[0]!
           const expDomain = rawDom.trim() ? normalizeHostnameInput(rawDom) : first.verifierDomain
           const expChallenge = (rawChal.trim() || first.challengeHex).replace(/^0x/i, '')
+          if (!/^[0-9a-fA-F]{64}$/.test(expChallenge)) {
+            throw new Error('Expected challenge must be a 64-character hex string (32 bytes).')
+          }
+          const challengeBytes = fromHex(expChallenge)
+          for (const p of proofs) {
+            if (typeof p.minThreshold !== 'string' || !/^\d{1,20}$/.test(p.minThreshold.trim())) {
+              throw new Error('Portfolio proof contains an invalid minThreshold value.')
+            }
+          }
           const seenMints = new Set<string>()
           for (const p of proofs) {
             if (seenMints.has(p.mint)) {
@@ -1044,9 +1053,9 @@ export function Mode3HoldingsPanel({
                 poolId: 0,
                 expectedVkId: VK_ID_DEFAULT,
                 mint: p.mint,
-                minThreshold: BigInt(p.minThreshold),
+                minThreshold: BigInt(p.minThreshold.trim()),
                 verifierDomain: expDomain,
-                challenge: fromHex(expChallenge),
+                challenge: challengeBytes,
                 nowUnix: nowUnixSec(),
                 requireExpiry: reqExp,
               })
@@ -1078,9 +1087,9 @@ export function Mode3HoldingsPanel({
               poolId: 0,
               expectedVkId: VK_ID_DEFAULT,
               mint: p.mint,
-              minThreshold: BigInt(p.minThreshold),
+              minThreshold: BigInt(p.minThreshold.trim()),
               verifierDomain: expDomain,
-              challenge: fromHex(expChallenge),
+              challenge: challengeBytes,
               nowUnix: nowUnixSec(),
               requireExpiry: reqExp,
             }),
@@ -1203,14 +1212,21 @@ export function Mode3HoldingsPanel({
           expThresholdBase = parsedUnits.value.toString()
         }
 
+        const cleanExpChallenge = expChallenge.replace(/^0x/i, '')
+        if (!/^[0-9a-fA-F]{64}$/.test(cleanExpChallenge)) {
+          throw new Error('Expected challenge must be a 64-character hex string (32 bytes).')
+        }
+        if (typeof expThresholdBase !== 'string' || !/^\d{1,20}$/.test(expThresholdBase.trim())) {
+          throw new Error('Expected minimum threshold must be a positive integer.')
+        }
         const expectation = {
           programId: AUDREN_PROGRAM_ID,
           poolId: 0,
           expectedVkId: VK_ID_DEFAULT,
           mint: expMint,
-          minThreshold: BigInt(expThresholdBase),
+          minThreshold: BigInt(expThresholdBase.trim()),
           verifierDomain: expDomain,
-          challenge: fromHex(expChallenge),
+          challenge: fromHex(cleanExpChallenge),
           nowUnix: nowUnixSec(),
           requireExpiry: reqExp,
         }
@@ -1346,6 +1362,13 @@ export function Mode3HoldingsPanel({
     [runVerification],
   )
 
+  // Keep latest runVerification callback in a ref so the Sandbox -> Verifier handoff effect
+  // fires strictly when initialVerifyInput / initialVerifyNonce changes (never resetting user edits).
+  const runVerificationRef = useRef(runVerification)
+  useEffect(() => {
+    runVerificationRef.current = runVerification
+  }, [runVerification])
+
   // Handle Sandbox -> Verifier handoff (including repeat clicks via nonce) and auto-verify immediately
   useEffect(() => {
     if (!initialVerifyInput) return
@@ -1369,7 +1392,7 @@ export function Mode3HoldingsPanel({
       setVerifyErrorCode(null)
       setVerifyDetail(null)
       setVerifiedClaim(null)
-      void runVerification(initialVerifyIsOffline ? 'offline' : 'live', {
+      void runVerificationRef.current(initialVerifyIsOffline ? 'offline' : 'live', {
         rawInput: initialVerifyInput,
         domain: '',
         challenge: '',
@@ -1382,26 +1405,30 @@ export function Mode3HoldingsPanel({
     return () => {
       active = false
     }
-  }, [initialVerifyInput, initialVerifyNonce, initialVerifyIsOffline, initialCluster, runVerification])
+  }, [initialVerifyInput, initialVerifyNonce, initialVerifyIsOffline, initialCluster])
 
   // Auto-load requested preset sample from landing page deep-link (?mode=verify&sample=vip-sol)
   const loadedInitialSampleRef = useRef<string | null>(null)
+  const handleLoadOfflineSampleRef = useRef(handleLoadOfflineSample)
+  useEffect(() => {
+    handleLoadOfflineSampleRef.current = handleLoadOfflineSample
+  }, [handleLoadOfflineSample])
   useEffect(() => {
     if (!initialSampleId || initialVerifyInput || loadedInitialSampleRef.current === initialSampleId) {
       return
     }
     const found = MODE3_OFFLINE_SAMPLES.find((s) => s.id === initialSampleId)
     if (!found) return
-    loadedInitialSampleRef.current = initialSampleId
     let active = true
     void Promise.resolve().then(() => {
       if (!active) return
-      handleLoadOfflineSample(found)
+      loadedInitialSampleRef.current = initialSampleId
+      handleLoadOfflineSampleRef.current(found)
     })
     return () => {
       active = false
     }
-  }, [initialSampleId, initialVerifyInput, handleLoadOfflineSample])
+  }, [initialSampleId, initialVerifyInput])
 
   const handleLoadGeneratedIntoVerifier = (autoVerifyLive: boolean) => {
     if (!generatedHeader) return
@@ -1752,7 +1779,7 @@ export function Mode3HoldingsPanel({
                     BigInt(e.meta.bundleIndex) === bundleIndex &&
                     e.meta.slotInBundle === slotInBundle,
                 )
-                if (matched) {
+                if (matched && matched.meta.siblingIndex !== 0xffff_ffff) {
                   resolvedSiblingIdx = BigInt(matched.meta.siblingIndex)
                 } else {
                   const adjAddrs: string[] = []
@@ -1796,7 +1823,9 @@ export function Mode3HoldingsPanel({
                           BigInt(e.meta.bundleIndex) === bundleIndex &&
                           e.meta.slotInBundle === slotInBundle,
                       )
-                      if (mAdj) resolvedSiblingIdx = BigInt(mAdj.meta.siblingIndex)
+                      if (mAdj && mAdj.meta.siblingIndex !== 0xffff_ffff) {
+                        resolvedSiblingIdx = BigInt(mAdj.meta.siblingIndex)
+                      }
                     }
                   }
                 }

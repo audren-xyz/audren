@@ -36,7 +36,7 @@ CI=1 npx --yes pnpm@10 --dir packages/sdk test
 (cd packages/sdk && npm pack --dry-run)
 npm whoami
 (cd packages/sdk && npm publish --access public)
-npm view @audren-xyz/sdk@2.0.0 name version dist.tarball license
+npm view @audren-xyz/sdk@2.0.1 name version dist.tarball license
 ```
 
 Then upgrade downstream consumers using pinned **`pnpm 10`**:
@@ -44,6 +44,7 @@ Then upgrade downstream consumers using pinned **`pnpm 10`**:
 ```bash
 CI=1 npx --yes pnpm@10 --dir apps/web update @audren-xyz/sdk --latest
 CI=1 npx --yes pnpm@10 --dir apps/relay update @audren-xyz/sdk --latest
+CI=1 npx --yes pnpm@10 --dir ../gateway/packages/gateway-core update @audren-xyz/sdk --latest
 CI=1 npx --yes pnpm@10 --dir ../gateway/cloudflare update @audren-xyz/sdk --latest
 CI=1 npx --yes pnpm@10 --dir ../gateway/spec/conformance update @audren-xyz/sdk --latest
 CI=1 npx --yes pnpm@10 --dir ../examples/typescript update @audren-xyz/sdk --latest

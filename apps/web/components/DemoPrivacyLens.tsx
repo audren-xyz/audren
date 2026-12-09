@@ -207,7 +207,7 @@ export function DemoPrivacyLens({
       ],
       visibleTitle: 'Public on Solscan',
       visible: [
-        ['Shared Pool #0', `${poolTotalNotes} bundles in unified H = 26 forest`],
+        ['Shared Pool #0', `${poolTotalNotes} notes in unified H = 26 forest`],
         [
           useRelayer ? 'Relayed private tx' : 'Direct Self-Pay private tx',
           useRelayer

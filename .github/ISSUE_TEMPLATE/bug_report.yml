@@ -34,4 +34,4 @@ body:
     id: version
     attributes:
       label: Commit / Release Tag
-      placeholder: "e.g. v1.6.0 or git SHA"
+      placeholder: "e.g. v2.0.0 or git SHA"

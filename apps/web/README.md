@@ -28,7 +28,7 @@ The homepage, FAQ, and protocol specification distinguish public entry/exit by d
 
 ```text
   Browser (Web UI)
-    │  • Client-side BLS12-381 HorizenLabs Poseidon2 + X-Wing KEM + ChaCha20-Poly1305 (`@audren-xyz/sdk@2.0.0`) & WASM Groth16 prover (`@audren-xyz/sdk/prover` + `/wasm/audren_circuits.wasm` + `/wasm/audren_joinsplit.upk` + `/wasm/prover-worker.js`, SHA-256 verified)
+    │  • Client-side BLS12-381 HorizenLabs Poseidon2 + X-Wing KEM + ChaCha20-Poly1305 (`@audren-xyz/sdk@2.0.1`) & WASM Groth16 prover (`@audren-xyz/sdk/prover` + `/wasm/audren_circuits.wasm` + `/wasm/audren_joinsplit.upk` + `/wasm/prover-worker.js`, SHA-256 verified)
     │  • Pure `@solana/kit` Wallet Standard connection (`lib/solana-wallet.ts`: Phantom, Solflare, Backpack)
     │  • Encrypted local IndexedDB vault & mint cache (`lib/vault-storage.ts`, AES-256-GCM) + 25 local `WELL_KNOWN_TOKENS` (`lib/protocol.ts`)
     │
@@ -54,7 +54,7 @@ All `POST /api/*` routes enforce `Content-Type: application/json`, same-origin `
 | `POST` | `/api/rpc/accounts` | Ordinary batched `getMultipleAccounts` proxy powering zero-indexer `CompactWalletStore` sync (`BundlePage`, `SiblingPage`, `SubrootPage`, `MemoPage`, `KemEnvelopePage`, `KemKeyRegistry`, `NullifierPage`, `GlobalRootHistory`) |
 | `GET` | `/api/wallet/balances?cluster=...&owner=...` | Public SOL, Classic SPL, and Token-2022 balances |
 | `POST` | `/api/tokens/resolve` | Dynamic token symbol, program, and on-chain `decimals` resolution (`logoUrl` is always `null`) |
-| `GET` / `POST` | `/api/rpc/blockhash`, `/api/rpc/send` | Fresh blockhash and firewalled Direct Self-Pay legacy/v0/v1 (`0x81`, `<= 4,096 B`) transaction submission + confirmation (enforces v2 tags `0x11..=0x15` and `ArchiveRoot 0x19`, plus opt-in Layer 1 signed-snapshot screening via `SCREENING_ENABLED`) |
+| `GET` / `POST` | `/api/rpc/blockhash`, `/api/rpc/send` | Fresh blockhash and firewalled Direct Self-Pay legacy/v0/v1 (`0x81`, `<= 4,096 B`) transaction submission + confirmation (enforces tags `0x11..=0x15` and `ArchiveRoot 0x19`, plus opt-in Layer 1 signed-snapshot screening via `SCREENING_ENABLED`) |
 | `GET` / `POST` | `/api/swap/aggregators`, `/api/swap/quote`, `/api/swap/instructions` | Plug-and-play multi-aggregator routing (`AudrenSwapRouter`: Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute + `'auto'` best-price racing) + ALT resolution + batched `missingAtas` + Token-2022 output transfer fee headers powering both **Direct Self-Pay** and **Gateway v1** shielded swaps |
 | `GET` | `/api/defi/kamino-quote` | Live Mainnet Kamino Lending (`USDC <-> cUSDC`) and Kamino Prime USDC Vault (`USDC <-> kPrimeUSDC`) on-chain exchange rate, APY/TVL, and disinvest-withdraw preview |
 | `POST` | `/api/devnet/deposit`, `/api/relay/submit` | Free Devnet Sandbox faucet deposit (`0.0001..0.005 SOL`, `0.25 SOL/day` cap per Cloudflare Worker isolate, including any mandatory `OpenPage`/ATA rent deficit) and Devnet-only private `Transact 0x14` sandbox relay (`DEVNET_DEMO_SECRET_B64`) |
@@ -92,7 +92,7 @@ pnpm --dir apps/web deploy:prod      # pnpm check && wrangler deploy --config wr
 ## Empirical end-to-end testing
 
 ```bash
-pnpm --dir apps/web e2e:audit                             # Local keys/Bech32m/memo/Merkle/WASM Groth16 prover, GlobalRootHistory, 73-entry ALTs, prover-worker.js pins & in-process Worker CSRF/headers/OpenPage firewall audit
+pnpm --dir apps/web e2e:audit                             # Local keys/Bech32m/memo/forest/WASM Groth16 prover, GlobalRootHistory, Transaction v1 (0x81), prover-worker.js pins & in-process Worker CSRF/headers/OpenPage firewall audit
 BASE_URL="https://audren.xyz" pnpm --dir apps/web e2e:api # Live Worker API smoke suite (defaults to http://127.0.0.1:8787 when BASE_URL is unset)
 BASE_URL="https://audren.xyz" pnpm --dir apps/web e2e:ui  # Live 10-route HTTP 200 & stale-identifier sweep, /wasm/audren_circuits.wasm magic/size & /wasm/prover-worker.js pin check
 ```

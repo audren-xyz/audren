@@ -82,6 +82,11 @@ Measured on LiteSVM `0.18.3` against the frozen `303,792 B` production sBPFv3 bi
 | **`0x14 Transact` Bob X-Wing Full Exit (WSOL Unwrap)** | `479,478,748` | `5atwJpUiy2qXoBw2tfqKMYFkEhudwWotZPUkyV3zDZyUVpqskJaV2m6FBoAQmvGXrsMbqqcjeo6GPtNkJMk2jkmC` |
 | **`0x14 Transact` Alice Change Full Exit (WSOL Unwrap)** | `479,478,789` | `2Jszri4iTnrnD7KxdeDPNbENsh5Qaf5jg6KNbyGtti39YbnRaAcGtCF485U7F6ViS82sDnc634cXFDg5aNELvqbv` |
 | **`0x19 ArchiveRoot` (`RootCheckpoint` `2PAGorUAkViA1KWfVprY3SyqKiTpwcW9ZzCvNdGqTZ2o`)** | `479,478,805` | `281jXS8dfCDZhXaQmn8xkVAftGu1xtHgYBiWrpShHtCfGMc9VHbaTTXippy5XZFK4qB1egTx6J2PJxqRgQfKjNnq` |
+| **`0x15 ExecViaEscrow` Private DEX Swap (`0.03 SOL -> 1.856337 USDC`, Jupiter/Meteora, 0 user signers)** | `479,546,584` | `5TQmFa9TgBB9do1JhHpVL7TVc2GhUJKMfMev29q4SoEEGLu7ZbaJPHYzygkTMq5t6djwn82LheEE3JNNUsDVNYhJ` |
+| **`0x15 ExecViaEscrow` Kamino Lending Supply (`0.8 USDC -> 0.659223 cUSDC`, 0 user signers)** | `479,546,994` | `5kHC5V8dNdVUSVb4kDFnMQ9ijR9BmDmJ7DgzPuVkhZJcyKpsmV9FRktJDUKi6FR5HefXrcbbxCrQASbiht69j9cH` |
+| **`0x15 ExecViaEscrow` Kamino Prime Vault Deposit (`0.8 USDC -> 0.759553 kPrimeUSDC`, 0 user signers)** | `479,547,299` | `9A1qk5mMc97SBYkGStFrGdo5YHhwYYmkf4Lthzv4ChriNt8zNpjzMwFMf8oH3eS6cQZNPqusDTLxVd5XMSnZ1W5` |
+| **`0x15 ExecViaEscrow` Kamino Lending Redeem (`0.659223 cUSDC -> 0.8 USDC`, 0 user signers)** | `479,547,608` | `5rVLxFdbTo94v2AFYT1qMQ2rGaGhfV936x5vDeDzNR87TNr9BX2e2HGLLbtyNCcKfvWf2QNUecW4kjBMVVtiQ9gA` |
+| **`0x15 ExecViaEscrow` Kamino Prime Vault Withdraw w/ disinvest (`0.759553 kPrimeUSDC -> 0.799999 USDC`, 0 user signers)** | `479,547,925` | `27xK5Ar9rThy9DuTgF4tZBz3W77j845iY3z1DdBxfxQeX5mduj9UsVaePLiVvdbqoJbZL2LJmWC33GpsqwwWwhys` |
 
 ### Solana Devnet (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`)
 
@@ -111,7 +116,7 @@ Measured on LiteSVM `0.18.3` against the frozen `303,792 B` production sBPFv3 bi
 python3 idl/generate-idl.py && python3 idl/verify-idl.py
 CI=1 npx --yes pnpm@10 --dir packages/sdk install --frozen-lockfile
 CI=1 npx --yes pnpm@10 --dir packages/sdk build
-# Publish @audren-xyz/sdk@2.0.0 (and update downstream lockfiles) -> push clean Commit 1 -> wait for 4/4 CI green.
+# Publish @audren-xyz/sdk@2.0.1 (and update downstream lockfiles) -> push clean Commit 1 -> wait for 4/4 CI green.
 
 # Build deterministic Linux/Docker sBPFv3 artifact
 ./scripts/upgrade-program.sh build-verifiable

@@ -671,7 +671,7 @@ export function LandingExperience() {
               <p className={styles.assetHeading}>Your real Solana tokens. No wrapped IOUs. No protocol fee.</p>
               <p className={styles.assetNote}>
                 Shield native SOL, USDC, and standard Solana tokens directly inside one shared pool.
-                Transactions pay only standard Solana network fees and permanent account rent (~0.0007 to 0.0036 SOL).
+                Transactions pay only standard Solana network fees and permanent account rent (~0.001 to 0.015 SOL).
               </p>
             </div>
             <div className={styles.assetTypes}>
@@ -1124,6 +1124,7 @@ export function LandingExperience() {
                       ['lendingSupplyTx', 'Kamino Lending'],
                       ['vaultDepositTx', 'Kamino Vault'],
                       ['withdrawTx', 'Full withdrawal'],
+                      ['archiveRootTx', 'Root checkpoint'],
                     ] as const
                   ).map(([key, label]) => (
                     <a
@@ -1179,9 +1180,10 @@ export function LandingExperience() {
               <h3>Early pre-audit release: know the real risks</h3>
               <p>
                 Audren is Apache-2.0 open source and currently pre-audit: no independent security
-                audit has been published yet, one operator key can still upgrade the program
-                (protected by on-chain selective timelocks), and while Phase 1 uses the public Zcash
-                BLS12-381 Powers of Tau (87 contributions plus Bitcoin beacon #88), the
+                audit has been published yet, one operator key can still upgrade the Solana BPF
+                program binary directly with no native BPF loader timelock (while Pool #0 admin
+                governance enforces on-chain selective timelocks), and while Phase 1 uses the public
+                Zcash BLS12-381 Powers of Tau (87 contributions plus Bitcoin beacon #88), the
                 circuit-specific Phase-2 setup currently includes only Audren&rsquo;s own
                 contributions (upgradeable in place via <code>RotateVk</code> once community
                 contributors join). Token issuers (like Circle for USDC) keep their normal freeze

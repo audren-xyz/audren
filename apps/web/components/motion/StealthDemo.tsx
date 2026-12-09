@@ -55,7 +55,7 @@ export function StealthDemo() {
                 data-on={state === 'active' && phase >= 1 && phase < 2 ? 'true' : 'false'}
               >
                 <span className={h.mixerTop}>fresh randomness + your keys</span>
-                <span className={h.mixerFn}>Poseidon2(DOM_STEALTH, S, tweak)</span>
+                <span className={h.mixerFn}>Poseidon2(spend_pk, tweak, DOMAIN_STEALTH)</span>
               </span>
               <ArrowRight size={14} className={h.stealthArrow} />
               <span className={h.ownerCell}>

@@ -362,7 +362,7 @@ async function handleRpcRent(url: URL, env: Env): Promise<Response> {
 }
 const NULLIFIER_PDA_RENT_LAMPORTS = 890_880n
 const DEVNET_TX_FEE_BUFFER_LAMPORTS = 6_000n
-const LIVE_PER_NOTE_RENT_LAMPORTS = 1_661_834n
+const LIVE_PER_NOTE_RENT_LAMPORTS = 2_455_168n
 const LIVE_PER_NF_PAGE_RENT_LAMPORTS = 113_588n
 const LIVE_PER_KEM_RENT_LAMPORTS = 7_943_680n
 
@@ -2576,7 +2576,7 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
         )
       }
     }
-    // Parity with Gateway v1 post-simulation screening: on Tag 6 ExecViaEscrow OR Token-2022
+    // Parity with Gateway v1 post-simulation screening: on Tag 0x15 ExecViaEscrow OR Token-2022
     // TransferHook CPIs, simulate and decode post-CPI SPL/Token-2022 authorities to catch mid-CPI
     // InitializeAccount3 / SetAuthority transfers to sanctioned owners (fail closed if accounts omitted).
     if ((hasExecViaEscrow || hasTrailingHookAccounts) && execPostSimProbeAddrs.size > 0) {

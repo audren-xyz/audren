@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Live Cluster v2 Pool #0 Initializer, Guard/Timelock Configurator & Full Empirical On-Chain E2E Suite (`v2.0.0`).
+ * Live Cluster Pool #0 Initializer, Guard/Timelock Configurator & Full Empirical On-Chain E2E Suite (`v2.0.0`).
  *
  * Uses `@audren-xyz/sdk` + `@audren-xyz/sdk/prover` (BLS12-381 WASM) over real Solana Transaction v1 (`0x81`)
  * against Devnet or Mainnet:
@@ -593,7 +593,7 @@ async function ensurePool0Initialized() {
   if (existing && existing.owner === PROGRAM_ID) {
     poolState = decodePoolState(existing.data);
     console.log(
-      `[${CLUSTER}] v2 Pool #0 already live at ${poolPda} (v${poolState.version}, paused=${poolState.paused}, vkId=${poolState.vkId}, epochInterval=${poolState.rootEpochInterval}, timelock=${poolState.timelockDelaySlots})`,
+      `[${CLUSTER}] Pool #0 already live at ${poolPda} (v${poolState.version}, paused=${poolState.paused}, vkId=${poolState.vkId}, epochInterval=${poolState.rootEpochInterval}, timelock=${poolState.timelockDelaySlots})`,
     );
     if (CLUSTER === 'mainnet' && poolState.timelockDelaySlots === 0n && !ALLOW_ZERO_TIMELOCK) {
       throw new Error(
@@ -809,7 +809,7 @@ async function main() {
   payerPubkeyBytes = loadedKp.pubkeyBytes;
   payerPubkey = loadedKp.pubkey;
   await verifyClusterGenesis();
-  console.log(`[${CLUSTER}] Audren v2 live cluster script (program=${PROGRAM_ID}, payer=${payerPubkey})`);
+  console.log(`[${CLUSTER}] Audren live cluster script (program=${PROGRAM_ID}, payer=${payerPubkey})`);
   const [programDataAddr] = [
     findProgramAddressSync([base58Decode(PROGRAM_ID)], BPF_LOADER_UPGRADEABLE_PROGRAM_ID).address,
   ];
@@ -1273,7 +1273,7 @@ async function main() {
       }
     }
     console.log(`[${CLUSTER}] Wrote finalized smoke receipt to ${RECEIPT_OUT_PATH}`);
-    console.log(`[${CLUSTER}] ALL Audren v2 live cluster E2E steps PASSED 100%!`);
+    console.log(`[${CLUSTER}] ALL Audren live cluster E2E steps PASSED 100%!`);
   } finally {
     prover.dispose();
   }

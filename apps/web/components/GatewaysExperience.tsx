@@ -979,7 +979,18 @@ export function GatewaysExperience() {
       return
     }
     setTestGatewayError(null)
-    router.push(`/demo/?gateway=${encodeURIComponent(trimmed)}&cluster=${cluster}`)
+    let targetCluster = cluster
+    try {
+      const host = new URL(trimmed).hostname.toLowerCase()
+      if (host === 'devnet-gateway.audren.xyz' || host.startsWith('devnet-') || host.startsWith('devnet.')) {
+        targetCluster = 'devnet'
+      } else if (host === 'gateway.audren.xyz') {
+        targetCluster = 'mainnet'
+      }
+    } catch {
+      // keep builder cluster
+    }
+    router.push(`/demo/?gateway=${encodeURIComponent(trimmed)}&cluster=${targetCluster}`)
   }
 
   const holdingsGateMintError = useMemo(() => {

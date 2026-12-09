@@ -6,7 +6,7 @@ Official Apache-2.0 Swift SDK (`iOS 15+` / `macOS 13+`, Swift `5.10`) for Audren
 
 ## Prebuilt XCFramework & ABI Notice
 
-- **Audren `v2.0.0` (`124`-export ABI):** Build a matching iOS device + simulator `AudrenFFI.xcframework` locally via `./scripts/build-mobile-sdks.sh ios` (or use the `v2.0.0` release XCFramework attached to the `v2.0.0` GitHub Release).
+- **Audren `v2.0.0` (`124`-export ABI):** Build a matching iOS device + simulator `AudrenFFI.xcframework` locally via `./scripts/build-mobile-sdks.sh ios` (not yet attached as a prebuilt binary to the `v2.0.0` GitHub Release).
 
 ## Local Build & Conformance Test
 
