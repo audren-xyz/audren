@@ -39,7 +39,7 @@ const INSTRUCTIONS = [
     tag: '0x14',
     name: 'Transact',
     summary:
-      '192 B BLS12-381 Groth16 (verified via Solana SIMD-0388 syscalls with exact 576 B GT check) 2-in/3-out spend across the unified H = 26 MASP proving against GlobalRootHistory. Full exits (output_mask == 0, read-only GlobalRootHistory avoiding root-history write-lock contention while still writing TreeState and NullifierPage, open during PAUSE_SOFT and halted only under PAUSE_HARD_FREEZE) measure 123,298–124,129 CU (200k budget); private 2-in/3-out transfers with up to 2 X-Wing 1,120 B capsules in a single Transaction v1 (<= 4,096 B) measure 143,780–520,000 CU (680k budget); SPL / WSOL unwrap withdrawals measure 185,000–590,000 CU (720k budget; Token-2022 + Hook 800k budget).',
+      '192 B BLS12-381 Groth16 (verified via native Solana BLS12-381 syscalls with exact 576 B GT check) 2-in/3-out spend across the unified H = 26 MASP proving against GlobalRootHistory. Full exits (output_mask == 0, read-only GlobalRootHistory avoiding root-history write-lock contention while still writing TreeState and NullifierPage, open during PAUSE_SOFT and halted only under PAUSE_HARD_FREEZE) measure 123,298–124,129 CU (200k budget); private 2-in/3-out transfers with up to 2 X-Wing 1,120 B capsules in a single Transaction v1 (<= 4,096 B) measure 143,780–520,000 CU (680k budget); SPL / WSOL unwrap withdrawals measure 185,000–590,000 CU (720k budget; Token-2022 + Hook 800k budget).',
   },
   {
     tag: '0x15',
@@ -184,7 +184,7 @@ const QUANTUM_MATRIX = [
       'spend_sk, spend_pk, nk, stealth_owner, commitments, nullifiers, and all forest leaves use zero elliptic-curve spend keys (spend authorization still verifies a classical BLS12-381 Groth16 proof). Every bundle also updates a parallel 4-ary depth-14 SHA-256 mirror archived via ArchiveRoot (128 B RootCheckpoint with 32 B sha256_root) for future post-quantum STARK cutover.',
   },
   {
-    surface: 'Third-party recipient memos (Audren v2)',
+    surface: 'Third-party recipient memos',
     primitives: '1-tx X-Wing (ML-KEM-768 FIPS 203 + X25519 + SHA3-256) in KemEnvelopePage + ChaCha20-Poly1305',
     status: 'Hybrid PQ live in v2',
     tone: 'safe',
@@ -225,11 +225,11 @@ const QUANTUM_MATRIX = [
   },
   {
     surface: 'Groth16 spend soundness (INTERIM CURVE)',
-    primitives: 'BLS12-381 pairings via Solana SIMD-0388 (zero BN254 anywhere)',
+    primitives: 'BLS12-381 pairings via native Solana syscalls',
     status: 'Classical interim · 6 safeguards',
     tone: 'classical',
     detail:
-      'Zero BN254 remains anywhere in Audren v2, and BLS12-381 is treated strictly as an interim classical curve. Protected by per-mint VaultGuard rolling outflow caps (OutflowCapExceeded = 6033), escalation-only PoolGuardian, 1-tx PAUSE_HARD_FREEZE = 2, selective on-chain timelock, tested in-place RotateVk (0x17 action 9), permissionless provably unsatisfiable TripSoundnessCanary (0x18), and pause-exempt ArchiveRoot (0x19) SHA-256 checkpoints.',
+      'BLS12-381 is treated strictly as an interim classical curve. Protected by per-mint VaultGuard rolling outflow caps (OutflowCapExceeded = 6033), escalation-only PoolGuardian, 1-tx PAUSE_HARD_FREEZE = 2, selective on-chain timelock, tested in-place RotateVk (0x17 action 9), permissionless provably unsatisfiable TripSoundnessCanary (0x18), and pause-exempt ArchiveRoot (0x19) SHA-256 checkpoints.',
   },
   {
     surface: 'Solana L1 & Gateway signatures',
@@ -263,14 +263,14 @@ export function ArchitectureExperience() {
             <ArrowLeft size={12} /> audren.xyz
           </Link>
           <div className={styles.heroSingle}>
-            <h1>Audren v2 cryptographic and on-chain specification</h1>
+            <h1>Audren cryptographic and on-chain specification</h1>
             <p className={styles.heroLead}>
-              Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality for
-              supported recipient memos, and classical BLS12-381 spend soundness. Frozen{' '}
+              Hash-based note ownership, hybrid post-quantum confidentiality for supported recipient
+              memos, and classical BLS12-381 spend soundness. Frozen{' '}
               {AUDREN.circuitConstraints.toLocaleString()}-R1CS BLS12-381 Groth16 circuit (8.11 MB
               compressed / 16.21 MB uncompressed proving key, unified H = 26 Regular Redundant
               Binary Forest), 1-tx X-Wing recipient memos, 10 instructions (<code>0x10..=0x19</code>),
-              fixed &le;10 KiB zero-realloc accounts, and measured sBPFv3 Compute Units in{' '}
+              fixed &le;10 KiB zero-realloc accounts, and measured Compute Units in{' '}
               <a
                 href={AUDREN.githubCore}
                 target="_blank"
@@ -299,7 +299,7 @@ export function ArchitectureExperience() {
               </span>
             </div>
             <div className={styles.heroMetaCell}>
-              <span>sBPFv3 ELF ({AUDREN.releaseTag})</span>
+              <span>Program ELF ({AUDREN.releaseTag})</span>
               <span className={`${styles.heroMetaValue} mono`}>
                 <a
                   href={
@@ -410,7 +410,7 @@ export function ArchitectureExperience() {
                 (10,240 B, 318 sealed 256-bundle subroots) and full 9,824 B <code>MemoPage</code>s
                 (80 notes/page with on-chain 16 B <code>MemoMeta</code>), then pads every needed{' '}
                 <code>KemEnvelopePage</code> (10,144 B), <code>SiblingPage</code> (10,240 B), and{' '}
-                <code>BundlePage</code> (10,240 B) fetch with deterministic <code>nk</code>-keyed
+                <code>BundlePage</code> (10,240 B) fetch with fresh per-sync CSPRNG
                 Rendezvous (HRW) decoy batches of up to 16 pages sorted by 32-byte PDA address.
                 Opt-in <code>fast</code> mode fetches only hit pages on self-hosted or trusted RPCs.
               </p>
@@ -436,13 +436,13 @@ export function ArchitectureExperience() {
           <div className="container">
             <div className={styles.sectionIntro}>
               <div>
-                <h2>Measured sBPFv3 compute units</h2>
+                <h2>Measured compute units</h2>
               </div>
               <p>
                 Measured in the LiteSVM end-to-end suite against the compiled{' '}
-                {AUDREN.sourceElfBytes.toLocaleString()}-byte {AUDREN.releaseTag} sBPFv3 ELF, using
-                radix-2<sup>29</sup> HorizenLabs <code>Poseidon2(t=3)</code> and native Solana{' '}
-                <code>SIMD-0388</code> BLS12-381 pairing and MSM syscalls over Solana Transaction v1
+                {AUDREN.sourceElfBytes.toLocaleString()}-byte {AUDREN.releaseTag} program ELF, using
+                radix-2<sup>29</sup> HorizenLabs <code>Poseidon2(t=3)</code> and native Solana
+                BLS12-381 pairing and MSM syscalls over Solana Transaction v1
                 (<code>0x81</code>, 4,096 B).
               </p>
             </div>
@@ -499,8 +499,8 @@ export function ArchitectureExperience() {
               KEM ciphertexts) and simultaneous <code>OpenPage</code> rollovers; two rare
               extreme-edge combinations (2-capsule WSOL unwrap with 4 simultaneous rollovers at
               4,106 B, or two paid X-Wing <code>cm2</code> merges at 4,182 B) pre-open rollover
-              pages separately or submit one paid merge per transaction. Legacy v1 instruction tags{' '}
-              <code>0x00..=0x0A</code> fail closed with <code>InvalidInstruction (6000)</code>. One
+              pages separately or submit one paid merge per transaction. Unrecognized instruction
+              tags fail closed with <code>InvalidInstruction (6000)</code>. One
               frozen <code>vk_id = 0</code> BLS12-381 circuit (27,166 R1CS, 2<sup>15</sup> FFT
               domain, 17 direct scalar inputs + 52 incremental forest peaks) covers private
               transfers, public exits, atomic WSOL unwrap, and protocol-agnostic DeFi CPIs across a
@@ -696,7 +696,7 @@ export function ArchitectureExperience() {
 
               <article className={styles.ledgerCell}>
                 <span className={styles.cellIndex}>Gateway contract</span>
-                <h3>Optional open Gateway (audren-gateway/v1 on Audren v2)</h3>
+                <h3>Optional open Gateway (audren-gateway/v1)</h3>
                 <ul className={styles.dashList}>
                   <li>
                     Using any Gateway is strictly optional: submit directly through your own Solana
@@ -754,9 +754,9 @@ export function ArchitectureExperience() {
                 <h2>Post-quantum security, clear boundaries, and what to do today.</h2>
               </div>
               <p>
-                Last reviewed: 2026-12-08. Zero BN254 in Audren v2, hash-based note ownership,
-                hybrid PQ confidentiality for supported recipient memos, and classical BLS12-381
-                spend soundness. BLS12-381 is treated explicitly as an interim classical curve until
+                Last reviewed: 2026-12-08. Hash-based note ownership, hybrid post-quantum
+                confidentiality for supported recipient memos, and classical BLS12-381 spend
+                soundness. BLS12-381 is treated explicitly as an interim classical curve until
                 Solana L1 supports practical single-transaction post-quantum proof verification and
                 native PQ signatures.
               </p>
@@ -875,7 +875,7 @@ export function ArchitectureExperience() {
               </article>
 
               <article className={styles.ledgerCell}>
-                <span className={styles.cellIndex}>Phase 5 cutover readiness</span>
+                <span className={styles.cellIndex}>Future STARK cutover readiness</span>
                 <h3>STARK cutover groundwork &amp; primary-source guide</h3>
                 <ul className={styles.dashList}>
                   <li>
@@ -916,7 +916,7 @@ export function ArchitectureExperience() {
         <section className={styles.closing}>
           <div className={`container ${styles.closingInner}`}>
             <div>
-              <h2>Integrate directly or with the Audren v2 SDKs.</h2>
+              <h2>Integrate directly or with the Audren SDKs.</h2>
               <p>
                 Call the permissionless program directly via its published Codama and Anchor IDLs,
                 or use our optional Rust, TypeScript (+ BLS12-381 WASM prover), Swift (iOS), or

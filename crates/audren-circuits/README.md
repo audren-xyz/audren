@@ -1,8 +1,8 @@
 # `audren-circuits` (`crates/audren-circuits`)
 
-Frozen **BLS12-381** Groth16 `JoinSplitRedundantForestCircuit` (`27,166` R1CS constraints, `27,146` witnesses, `70` instance variables, `2^15 = 32,768` FFT domain, unified `H = 26` Regular Redundant Binary Forest with `52` pre-accumulated peaks + `17` direct scalars = `69` public inputs, HorizenLabs `POSEIDON2_BLS_3_PARAMS`, `192 B` proof, zero BN254), BGM17 Phase-2 ceremony CLI (`ceremony`), and the deterministic `wasm32-unknown-unknown` `extern "C"` browser/Node prover (`audren_circuits.wasm`, `880,349 B`).
+Frozen **BLS12-381** Groth16 `JoinSplitRedundantForestCircuit` (`27,166` R1CS constraints, `27,146` witnesses, `70` instance variables, `2^15 = 32,768` FFT domain, unified `H = 26` Regular Redundant Binary Forest with `52` pre-accumulated peaks + `17` direct scalars = `69` public inputs, HorizenLabs `POSEIDON2_BLS_3_PARAMS`, `192 B` proof), BGM17 Phase-2 ceremony CLI (`ceremony`), and the deterministic `wasm32-unknown-unknown` `extern "C"` browser/Node prover (`audren_circuits.wasm`, `880,349 B`).
 
-> **Cryptographic Posture:** Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality for supported recipient memos, and classical BLS12-381 spend soundness.
+> **Cryptographic Posture:** Hash-based note ownership, hybrid post-quantum confidentiality for supported recipient memos, and classical BLS12-381 spend soundness.
 
 ## Frozen Artifacts (DO NOT OVERWRITE CASUALLY)
 

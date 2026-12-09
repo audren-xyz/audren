@@ -1,6 +1,6 @@
 # Audren Bundled Multi-Cluster Relayer Template (`apps/relay`, `v2.0.0`)
 
-Open-source multi-cluster Cloudflare Worker relayer template for Audren v2 (`PROTOCOL_VERSION = 2`, zero BN254). Independent operators should deploy the standalone single-cluster **[`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)** (`@audren-xyz/gateway-core@2.0.0`); see [`docs/DEPLOY_YOUR_OWN_RELAY.md`](../../docs/DEPLOY_YOUR_OWN_RELAY.md).
+Open-source multi-cluster Cloudflare Worker relayer template for Audren (`PROTOCOL_VERSION = 2`). Independent operators should deploy the standalone single-cluster **[`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)** (`@audren-xyz/gateway-core@2.0.0`); see [`docs/DEPLOY_YOUR_OWN_RELAY.md`](../../docs/DEPLOY_YOUR_OWN_RELAY.md).
 
 ## Verification
 

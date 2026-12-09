@@ -122,7 +122,7 @@ import {
 import type { SolanaAccountMeta, SolanaInstruction } from '../types'
 
 // ============================================================================
-// Audren v2 Protocol Constants, PDAs & Wire Parsers
+// Audren Protocol Constants, PDAs & Wire Parsers
 // Verified byte-for-byte against `crates/audren-core` and `program/src/lib.rs`
 // ============================================================================
 
@@ -595,7 +595,7 @@ export interface ParsedTransactMeta extends ParsedPageAccounts {
 }
 
 /**
- * Parse Audren v2 `Transact` (`0x14`) wire payload (`412 + popcount(output_mask)*106 + popcount(kem_mask)*1120 B`)
+ * Parse Audren `Transact` (`0x14`) wire payload (`412 + popcount(output_mask)*106 + popcount(kem_mask)*1120 B`)
  * and account layout (13 fixed head + optional 7/8 outflow + optional kemPage + optional rollovers + hooks).
  */
 export function parseTransactMeta(
@@ -810,7 +810,7 @@ export function parseTransactMeta(
 }
 
 /**
- * Mode 1 Relayer Fee Verification (Audren v2 Private `ASSET_MODE_PRIVATE` Transfers):
+ * Mode 1 Relayer Fee Verification (Private `ASSET_MODE_PRIVATE` Transfers):
  * Uses ONLY the hot Worker's read-only `FullViewingKey` (`spendPk`, `nk`, `xwingSeed`)
  * to decapsulate the `1,120 B` X-Wing capsule + decrypt the `106 B` static `memo[2]` AND
  * strictly verify `computeNoteCommitment(stealthOwner, assetId, amount, computeTransactEffBlinding(nf0, 2, blinding)) == cm2`.
@@ -888,7 +888,7 @@ export interface ParsedExecEscrowMeta extends ParsedPageAccounts {
 }
 
 /**
- * Parse Audren v2 `ExecViaEscrow` (`0x15`) wire payload (`623 B` base header + optional `extFlags`/
+ * Parse Audren `ExecViaEscrow` (`0x15`) wire payload (`623 B` base header + optional `extFlags`/
  * `routerAccountsCount` + `routerIxData` + `changeMemos` + optional `1,120 B` `outKemCt`) and account layout.
  */
 export function parseExecEscrowMeta(

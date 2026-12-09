@@ -1,15 +1,15 @@
-# Audren v2 Wire Stability & Protocol Compatibility Contract
+# Audren Wire Stability & Protocol Compatibility Contract
 
-This document defines Audren v2's binary wire stability guarantees for on-chain Solana programs, CPI callers (`audren-cpi`), SDKs (Rust, TypeScript, Swift, Kotlin), IDLs (Codama & Anchor), and Audren Gateways (`audren-gateway/v1`).
+This document defines Audren's binary wire stability guarantees for on-chain Solana programs, CPI callers (`audren-cpi`), SDKs (Rust, TypeScript, Swift, Kotlin), IDLs (Codama & Anchor), and Audren Gateways (`audren-gateway/v1`).
 
-> **Cryptographic Posture:** Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality for supported recipient memos, and classical BLS12-381 spend soundness.
+> **Cryptographic Posture:** Hash-based note ownership, hybrid post-quantum confidentiality for supported recipient memos, and classical BLS12-381 spend soundness.
 
 ---
 
 ## 1. Frozen Core Guarantees (`PROTOCOL_VERSION = 2`)
 
-- **Program ID:** `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3` (zero-BN254 `v2.0.0` upgrade; legacy `v1` instruction tags `0x00..=0x0A` fail closed with `InvalidInstruction = 6000`).
-- **Clean Namespace Isolation (`audren_pq1_*`, `AUDQ*`, `audren/pq1/*`):** Every v2 PDA prefix begins with `audren_pq1_` (never colliding with retired v1 `audren_*` accounts or reusing `audren_v2_*`), every v2 KDF domain begins with `audren/pq1/`, and every stateful PDA account starts with an immutable 8-byte ASCII magic header (`AUDQPL01`, `AUDQRV01`, `AUDQTR01`, `AUDQBN01`, `AUDQSB01`, `AUDQSR01`, `AUDQMM01`, `AUDQKM01`, `AUDQKR01`, `AUDQNF01`, `AUDQRT01`, `AUDQGD01`, `AUDQVG01`, `AUDQCP01`). `NullifierPDA` sentinels remain `0 B` with no magic prefix; `AUDQDYN1`/`AUDQRFD1` are the dynamic memo plaintext magics.
+- **Program ID:** `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3` (`v2.0.0`; unrecognized instruction tags fail closed with `InvalidInstruction = 6000`).
+- **Namespace Isolation (`audren_pq1_*`, `AUDQ*`, `audren/pq1/*`):** Every PDA prefix begins with `audren_pq1_`, every KDF domain begins with `audren/pq1/`, and every stateful PDA account starts with an immutable 8-byte ASCII magic header (`AUDQPL01`, `AUDQRV01`, `AUDQTR01`, `AUDQBN01`, `AUDQSB01`, `AUDQSR01`, `AUDQMM01`, `AUDQKM01`, `AUDQKR01`, `AUDQNF01`, `AUDQRT01`, `AUDQGD01`, `AUDQVG01`, `AUDQCP01`). `NullifierPDA` sentinels remain `0 B` with no magic prefix; `AUDQDYN1`/`AUDQRFD1` are the dynamic memo plaintext magics.
 - **Account Size Ceiling:** All 14 fixed-size stateful accounts remain `<= 10,240 B` (`MAX_CPI_ACCOUNT_ALLOC`) with zero `realloc`.
 - **Canonical PDA Seed Table (18 Seeds — all `audren_pq1_*`):**
   - `audren_pq1_pool`, `audren_pq1_rent_vault`, `audren_pq1_vault_auth`, `audren_pq1_escrow`, `audren_pq1_unwrap`, `audren_pq1_tree`, `audren_pq1_bundle`, `audren_pq1_sibling`, `audren_pq1_subroot`, `audren_pq1_memo`, `audren_pq1_kem`, `audren_pq1_kemkey`, `audren_pq1_nf_page`, `audren_pq1_nf`, `audren_pq1_roots`, `audren_pq1_guardian`, `audren_pq1_guard`, `audren_pq1_root_cp`.
@@ -19,7 +19,7 @@ This document defines Audren v2's binary wire stability guarantees for on-chain 
 
 ## 2. Instruction Tag Allocation (`0x10..=0x19`)
 
-Legacy v1 tags `0x00..=0x0A` are permanently retired and rejected fail-closed (`InvalidInstruction = 6000`). Audren v2 defines 10 canonical instructions (`0x10..=0x19`):
+Audren defines 10 canonical instructions (`0x10..=0x19`); unrecognized tags fail closed (`InvalidInstruction = 6000`):
 
 | Tag | Instruction | Purpose & Key Wire Properties |
 | :-: | :--- | :--- |
@@ -62,15 +62,15 @@ Every instruction checks `(flags & !ALLOWED_FLAGS) == 0` fail-closed on-chain:
 
 ## 4. Verifying Key Rotation Policy (`vk_id` & Selective Timelock)
 
-- `vk_id = 0`: Initial Audren v2 `JoinSplitRedundantForestCircuit` BLS12-381 BGM17 ceremony (`audren_joinsplit.pk` / `audren_joinsplit.upk`, Zcash `phase1radix2m15` + Audren Phase-2 transcript, frozen in `v2.0.0`).
+- `vk_id = 0`: Initial `JoinSplitRedundantForestCircuit` BLS12-381 BGM17 ceremony (`audren_joinsplit.pk` / `audren_joinsplit.upk`, Zcash `phase1radix2m15` + Audren Phase-2 transcript, frozen in `v2.0.0`).
 - `vk_id = 1+`: In-place rotation path via **`UpdatePool(RotateVk = 9)`** (`TIMELOCK_KIND_ROTATE_VK = 4`, `CU_LIMIT_ROTATE_VK = 600_000`, empirically measured `554,058 CU` worst-case 104-G1-mul recomputation of `A_global` across all 52 live + 52 stable peaks). Retired VKs are rejected fail-closed both on-chain and in Mode 3 off-chain `ThresholdBalanceProof` verification.
 
 ---
 
-## 5. Cross-Language, On-Chain & Zero-BN254 Conformance Gates
+## 5. Cross-Language & On-Chain Conformance Gates
 
 Any wire change MUST pass all five automated gates before release:
-1. `python3 idl/generate-idl.py && python3 idl/verify-idl.py` (zero-drift across Core, CPI, Program, Codama/Anchor IDLs, 4 SDKs, `124` UniFFI exports, `21` `<REDACTED>` sensitive FFI types, frozen BLS12-381 `.pk`/`.upk`/`.wasm`, mechanical 52-peak + 17-direct VerifyingKey parity, Docs, Web, and the **Artifact-Level Zero-BN254 CI Gate**).
+1. `python3 idl/generate-idl.py && python3 idl/verify-idl.py` (zero-drift across Core, CPI, Program, Codama/Anchor IDLs, 4 SDKs, `124` UniFFI exports, `21` `<REDACTED>` sensitive FFI types, frozen BLS12-381 `.pk`/`.upk`/`.wasm`, mechanical 52-peak + 17-direct VerifyingKey parity, Docs, and Web).
 2. `cargo test --manifest-path crates/audren-cpi/Cargo.toml --test golden_wire_conformance` (default + `--no-default-features`).
 3. `spec/test-vectors.json` (`audren-test-vectors/v2`) byte-for-byte conformance across Rust, UniFFI, TypeScript (including all 3 official IETF `draft-connolly-cfrg-xwing-kem-11` KATs), Swift, and Kotlin.
 4. Real compiled sBPFv3 LiteSVM E2E (`litesvm_e2e` including saturated 104-G1-mul `RotateVk` + `cross_sdk_litesvm`) with zero `Stack offset of` compiler warnings.

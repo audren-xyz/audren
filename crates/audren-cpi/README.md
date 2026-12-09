@@ -1,8 +1,8 @@
 # `audren-cpi` (`crates/audren-cpi`)
 
-Zero-allocation `#![no_std]` Solana program CPI SDK for Audren v2 (`v2.0.0`, `PROTOCOL_VERSION = 2`, Program ID `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`).
+Zero-allocation `#![no_std]` Solana program CPI SDK for Audren (`v2.0.0`, `PROTOCOL_VERSION = 2`, Program ID `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`).
 
-> **Cryptographic Posture:** Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality for supported recipient memos, and classical BLS12-381 spend soundness.
+> **Cryptographic Posture:** Hash-based note ownership, hybrid post-quantum confidentiality for supported recipient memos, and classical BLS12-381 spend soundness.
 
 ## Feature Modes
 

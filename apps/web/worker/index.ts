@@ -539,7 +539,7 @@ interface ParsedWireTransaction {
 }
 
 /**
- * Decode a signed Solana legacy, v0 (`0x80`), or v1 (`0x81`, SIMD-0385 `<= 4,096 B`) wire
+ * Decode a signed Solana legacy, v0 (`0x80`), or v1 (`0x81`, `<= 4,096 B`) wire
  * transaction and return the static signer pubkeys plus the ordered list of top-level instructions.
  */
 function extractTransactionDetails(wire: Uint8Array): ParsedWireTransaction {
@@ -1998,7 +1998,7 @@ function popcountMask(mask: number): number {
 
 function validateRpcSendAudrenInstruction(data: Uint8Array): string | null {
   if (data.byteLength < 1 || !RPC_SEND_ALLOWED_AUDREN_TAGS.has(data[0]!)) {
-    return 'RPC broadcast proxy only accepts Audren v2 OpenPage, Deposit, RegisterKemKey, Transact, ExecViaEscrow, or ArchiveRoot instructions'
+    return 'RPC broadcast proxy only accepts Audren OpenPage, Deposit, RegisterKemKey, Transact, ExecViaEscrow, or ArchiveRoot instructions'
   }
   const tag = data[0]!
   if (tag === TAG_OPEN_PAGE) {
@@ -2164,7 +2164,7 @@ function validateRpcSendAudrenInstruction(data: Uint8Array): string | null {
     }
     return null
   }
-  return 'RPC broadcast proxy only accepts Audren v2 OpenPage, Deposit, RegisterKemKey, Transact, ExecViaEscrow, or ArchiveRoot instructions'
+  return 'RPC broadcast proxy only accepts Audren OpenPage, Deposit, RegisterKemKey, Transact, ExecViaEscrow, or ArchiveRoot instructions'
 }
 
 async function handleRpcSend(request: Request, env: Env): Promise<Response> {
@@ -3949,7 +3949,7 @@ async function handleDevnetRelaySubmit(request: Request, env: Env): Promise<Resp
   const tag = ixData[0]
   if (tag !== TAG_TRANSACT) {
     return jsonResponse(
-      { error: 'Devnet sandbox relay only accepts private Audren v2 Transact (Tag 0x14) instructions' },
+      { error: 'Devnet sandbox relay only accepts private Audren Transact (Tag 0x14) instructions' },
       403,
     )
   }

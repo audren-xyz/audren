@@ -18,14 +18,14 @@
 
 **Private payments, live shielded DeFi, and zero-knowledge proofs of holdings on Solana.**
 
-Audren v2 (`v2.0.0`, `PROTOCOL_VERSION = 2`) is an open-source, self-custodial, zero-indexer privacy protocol on Solana (`Program ID: AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`). Native SOL, Classic SPL tokens, and transferable Token-2022 mints share one unified Multi-Asset Shielded Pool with zero wrapper tokens, zero protocol fee, instant spendability on confirmation, and **zero BN254** across every production crate, binary, SDK, and production lockfile (`program/Cargo.lock`, `packages/sdk/pnpm-lock.yaml`; note root workspace `Cargo.lock` includes `ark-bn254` strictly as a transitive `litesvm` dev-test runtime dependency).
+Audren (`v2.0.0`) is an open-source, self-custodial, zero-indexer privacy protocol on Solana (`Program ID: AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`). Native SOL, Classic SPL tokens, and transferable Token-2022 mints share one unified Multi-Asset Shielded Pool with zero wrapper tokens, zero protocol fee, instant spendability on confirmation, BLS12-381 Groth16 proofs, and 1-transaction hybrid post-quantum X-Wing recipient memos.
 
-> **Cryptographic Posture:** Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality for supported recipient memos, and classical BLS12-381 spend soundness.
+> **Cryptographic Posture:** Hash-based note ownership, hybrid post-quantum confidentiality for supported recipient memos, and classical BLS12-381 spend soundness.
 
 - **1-Tx Hybrid Post-Quantum Payments, Dual Addresses & Portable Bearer Links (`audren-bearer/v2`):** Send SOL, USDC, or supported Solana tokens in a single Solana Transaction v1 (`0x81`, `<= 4,096 B`) using hybrid post-quantum **X-Wing** (`draft-connolly-cfrg-xwing-kem-11`: `ML-KEM-768` + `X25519`) third-party envelopes archived into `KemEnvelopePage` (`AUDQKM01`), plus optional constant-shape dummy capsule padding (`encryptSelfChangeWithXWingPadding`). Share either a compact `aud1...` address backed by on-chain `KemKeyRegistry` (`0x13 RegisterKemKey`) or a full zero-RPC `audpq1...` address carrying the `1,216 B` X-Wing public key directly. For recipients without a wallet or SOL, send a self-custodial `#audb1...` portable bearer link with PQ-symmetric memos (`#fragment`-only transport, PQ symmetric `nk` memos, 0-SOL claims via `Transact` or `ExecViaEscrow` + `EXEC_FLAG_FEE_ON_OUTPUT`).
 - **Live Composable Solana DeFi (`ExecViaEscrow` `0x15`):** Run 1-transaction swaps (Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute via `AudrenSwapRouter`), Kamino Lending, Kamino Yield Vaults, JitoSOL, and JLP through isolated sharded escrow PDAs with lossless `EXEC_FLAG_REFUND_LEFTOVER` (`AUDQRFD1`), Token-2022 `TransferHook` separation, or zero-dust deterministic session wallets.
 - **Mode 3 Live ZK Proofs of Holdings & Portfolios (`audren-balance-proof/v2`):** Prove live, currently-unspent ownership (`>= 1` unit, exact balance hidden), a minimum threshold (`>= 20 SOL`, `>= 300 USDC`), or a multi-asset portfolio under one challenge (up to 8 subproofs, `<= 16,384 B` header) with zero on-chain transaction, pure-JS BLS12-381 verification (`@noble/curves/bls12-381`, zero WASM), retired-VK fail-closed rejection, and 1 batched Solana RPC call (supporting permanent `ArchiveRoot` `RootCheckpoint` PDAs).
-- **Zero-BN254 Unified `H = 26` Forest & Interim Curve Discipline:** Local `192 B` **BLS12-381** Groth16 proofs (`27,166` R1CS, `2^15` FFT, `69` public inputs = `52` pre-accumulated peaks + `17` direct scalars via Solana `SIMD-0388`), HorizenLabs `Poseidon2(t=3)` over BLS12-381 `Fr`, unified `H = 26` Regular Redundant Binary Forest (`100,663,295` bundle capacity, zero lane fragmentation), incremental `A_global` + CoW `stable_peaks`, parallel 4-ary depth-14 `SHA-256` frontier archived in `128 B` `RootCheckpoint` (`AUDQCP01`), per-mint `VaultGuard` rolling caps, selective on-chain timelock, tested in-place `RotateVk` (`0x17` action `9`), escalation-only `PoolGuardian`, and permissionless provably unsatisfiable `TripSoundnessCanary` (`0x18`).
+- **Unified `H = 26` Forest & Interim Curve Discipline:** Local `192 B` **BLS12-381** Groth16 proofs (`27,166` R1CS, `2^15` FFT, `69` public inputs = `52` pre-accumulated peaks + `17` direct scalars), HorizenLabs `Poseidon2(t=3)` over BLS12-381 `Fr`, unified `H = 26` Regular Redundant Binary Forest (`100,663,295` bundle capacity), incremental `A_global` + CoW `stable_peaks`, parallel 4-ary depth-14 `SHA-256` frontier archived in `128 B` `RootCheckpoint` (`AUDQCP01`), per-mint `VaultGuard` rolling caps, selective on-chain timelock, tested in-place `RotateVk` (`0x17` action `9`), escalation-only `PoolGuardian`, and permissionless provably unsatisfiable `TripSoundnessCanary` (`0x18`).
 
 ## Mode 3: Live ZK Proof of Holdings (`audren-balance-proof/v2`)
 
@@ -63,7 +63,7 @@ const gateway = new AudrenGatewayClient('https://gateway.myapp.com', { holdingsP
 
 ## Privacy, ceremony, and cryptographic boundaries
 
-- **Radical Cryptographic Honesty:** Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality for supported recipient memos, and classical BLS12-381 spend soundness. `BLS12-381` is treated explicitly as an interim classical curve bounded by per-mint `VaultGuard` rolling outflow caps, selective timelock, escalation-only `PoolGuardian`, tested in-place `RotateVk`, permissionless provably unsatisfiable `TripSoundnessCanary`, and pause-exempt `ArchiveRoot` `SHA-256` checkpoints until Solana L1 supports single-transaction post-quantum proof verification and Native Recovery Keys (targeted Q1 2027). Read the continuously reviewed [Post-Quantum Security & Cryptographic Response Guide (`docs/CRYPTOGRAPHIC_RESPONSE.md`)](docs/CRYPTOGRAPHIC_RESPONSE.md).
+- **Cryptographic Honesty:** Hash-based note ownership, hybrid post-quantum confidentiality for supported recipient memos, and classical BLS12-381 spend soundness. `BLS12-381` is treated explicitly as an interim classical curve bounded by per-mint `VaultGuard` rolling outflow caps, selective timelock, escalation-only `PoolGuardian`, tested in-place `RotateVk`, permissionless provably unsatisfiable `TripSoundnessCanary`, and pause-exempt `ArchiveRoot` `SHA-256` checkpoints until Solana L1 supports single-transaction post-quantum proof verification and Native Recovery Keys (targeted Q1 2027). Read the continuously reviewed [Post-Quantum Security & Cryptographic Response Guide (`docs/CRYPTOGRAPHIC_RESPONSE.md`)](docs/CRYPTOGRAPHIC_RESPONSE.md).
 - **BLS12-381 Ceremony & Pre-audit Status:** `vk_id = 0` is derived from the official **Zcash Powers of Tau** (`phase1radix2m15`, 87 public contributors + #88 Bitcoin beacon, SHA-256 `90a4fdbad4714f3126cd3665f6e229d935813c6d60f990c8e9b879ed16ddf933`) plus Audren's verifiable BGM17 Phase-2 ceremony (`ceremony/transcript.json`, 3 contributions + live drand Quicknet `#34658371` & Solana Mainnet finalized slot `479205145` beacon). Because the initial `vk_id = 0` Phase-2 contributions ran inside the Audren release environment, Phase-2 toxic-waste security relies on Audren having destroyed those contribution secrets until an independent multi-party community ceremony is adopted in place via timelocked `UpdatePool(RotateVk)` (`ceremony/README.md`). No independent third-party audit has been published yet; the Solana BPF Loader program upgrade authority stays mutable under the direct operator keypair (planned for hardware multisig, NOT timelocked by Solana's BPF Loader), while `PoolState` admin actions enforce selective on-chain timelocks.
 - **Public boundaries & optional gateways (`audren-gateway/v1`):** Deposits (`0x12`), public withdrawals (`0x14` `ASSET_MODE_PUBLIC`), external DeFi CPI calls (`0x15`), and deterministic session wallets (`DefiSessionKeypair`) are observable on Solana. Using any Gateway is strictly optional — users can submit directly with Transaction v1 (`0x81`) self-pay or route through any operator's Gateway ([`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)). See [`ARCHITECTURE.md`](ARCHITECTURE.md#5-privacy-boundaries-and-effective-anonymity).
 
@@ -71,7 +71,7 @@ const gateway = new AudrenGatewayClient('https://gateway.myapp.com', { holdingsP
 
 | Repository | Purpose |
 |---|---|
-| **[`audren-xyz/audren`](https://github.com/audren-xyz/audren)** *(this repo)* | Core `#![no_std]` sBPFv3 Solana program (`program/`), BLS12-381 Groth16 circuit & WASM prover, Codama & Anchor IDLs, Artifact-Level Zero-BN254 CI Gate, 4 official Apache-2.0 SDKs (`Rust`, [`@audren-xyz/sdk`](https://www.npmjs.com/package/@audren-xyz/sdk), `Swift`, `Kotlin`), and `audren.xyz` web app + `/gateways/` policy builder |
+| **[`audren-xyz/audren`](https://github.com/audren-xyz/audren)** *(this repo)* | Core `#![no_std]` sBPFv3 Solana program (`program/`), BLS12-381 Groth16 circuit & WASM prover, Codama & Anchor IDLs, 4 official Apache-2.0 SDKs (`Rust`, [`@audren-xyz/sdk`](https://www.npmjs.com/package/@audren-xyz/sdk), `Swift`, `Kotlin`), and `audren.xyz` web app + `/gateways/` policy builder |
 | **[`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)** | Standalone, non-opinionated **Audren Gateway v1** (`audren-gateway/v1`) spec, Cloudflare Workers reference implementation (`@audren-xyz/gateway-core@2.0.0`), 24-check conformance CLI (`@audren-xyz/gateway-conformance`), and signed OFAC screening publisher |
 | **[`audren-xyz/examples`](https://github.com/audren-xyz/examples)** | Runnable examples across Rust, TypeScript (`@audren-xyz/sdk` + `AudrenSwapRouter`), Swift, and Kotlin verified in CI |
 
@@ -89,7 +89,7 @@ All four official Audren SDKs share a 2-tier unopinionated design verified byte-
 
 ## Instruction set (`0x10..=0x19`)
 
-Legacy v1 tags `0x00..=0x0A` fail closed with `InvalidInstruction (6000)`.
+Unrecognized instruction tags fail closed with `InvalidInstruction (6000)`.
 
 | Tag | Instruction | Description |
 | :-: | --- | --- |
@@ -109,7 +109,7 @@ Legacy v1 tags `0x00..=0x0A` fail closed with `InvalidInstruction (6000)`.
 Requires Rust `1.97.1`, Python `>= 3.11`, Node `22+`, and `pnpm 10` (plus JDK `21` + Gradle `9.7.1` for Kotlin, and macOS 13+ / Swift `5.10` for Swift). See [`AGENTS.md`](AGENTS.md) for the complete operational handbook.
 
 ```bash
-# 1. Verify IDLs, 4-language SDKs, frozen BLS12-381 artifacts & Artifact-Level Zero-BN254 CI Gate
+# 1. Verify IDLs, 4-language SDKs, frozen BLS12-381 artifacts & docs parity
 python3 idl/verify-idl.py
 
 # 2. Rust isolated program manifests, circuits, host workspace & canonical conformance tests

@@ -472,14 +472,14 @@ const SOUNDNESS_PILLARS: SoundnessItem[] = [
     verdict: 'Enforced by zero-knowledge math',
     answer:
       'Every spend must satisfy one minimal zero-knowledge circuit guaranteeing that total inputs exactly equal total outputs plus any public withdrawal or fee, the token type matches throughout, and no amount can ever wrap around below zero.',
-    primitive: '27,166-constraint BLS12-381 Groth16 · Native SIMD-0388 verification',
+    primitive: '27,166-constraint BLS12-381 Groth16 · Native Solana verification',
   },
   {
     tag: 'Setup & audit',
     question: 'What is the cryptographic setup and audit status?',
     verdict: 'Open source · Pre-audit release',
     answer:
-      'Audren v2 uses one frozen BLS12-381 Groth16 circuit built on the Zcash Powers of Tau (phase1radix2m15, 87 public contributions plus Bitcoin beacon #88) and Audren’s three-contribution BGM17 Phase-2 setup (upgradeable in place via timelocked RotateVk once community contributors join). Until independent Phase-2 contributors join and an external audit is completed, Phase-2 soundness depends on Audren having discarded its setup secrets and the program upgrade authority remains mutable. Full transcripts and verification tools are public on GitHub.',
+      'Audren uses one frozen BLS12-381 Groth16 circuit built on the Zcash Powers of Tau (phase1radix2m15, 87 public contributions plus Bitcoin beacon #88) and Audren’s three-contribution BGM17 Phase-2 setup (upgradeable in place via timelocked RotateVk once community contributors join). Until independent Phase-2 contributors join and an external audit is completed, Phase-2 soundness depends on Audren having discarded its setup secrets and the program upgrade authority remains mutable. Full transcripts and verification tools are public on GitHub.',
     primitive: 'Zcash PPoT + BGM17 Phase 2 · In-place RotateVk · Reproducible build',
   },
   {
@@ -509,9 +509,9 @@ const SOUNDNESS_PILLARS: SoundnessItem[] = [
   {
     tag: 'Quantum readiness',
     question: 'What is already quantum-safe today, and what remains classical?',
-    verdict: 'Zero BN254 · Hybrid PQ X-Wing memos · Interim BLS12-381',
+    verdict: 'Hybrid PQ X-Wing memos · Classical interim BLS12-381',
     answer:
-      'Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality for supported recipient memos, and classical BLS12-381 spend soundness. All note ownership (spend_pk, nk), commitments, nullifiers, and the unified H = 26 forest (plus parallel 4-ary SHA-256 mirror) are 100% hash-based; third-party recipient memos use 1-tx hybrid post-quantum X-Wing (ML-KEM-768 + X25519 + SHA3-256); static self-owned deposit/change memos and audren-bearer/v2 (audb1...) bearer memos use symmetric nk-keyed ChaCha20-Poly1305; local caches use nk-pq1 AES-256-GCM; past 192 B Groth16 proofs satisfy formal zero-knowledge with fresh CSPRNG randomness; and hosted endpoints enforce TLS 1.3 minimum with hybrid PQ X25519MLKEM768 preferred. Interim BLS12-381 proof soundness and Solana L1 Ed25519 signatures remain classical today.',
+      'Hash-based note ownership, hybrid post-quantum confidentiality for supported recipient memos, and classical BLS12-381 spend soundness. All note ownership (spend_pk, nk), commitments, nullifiers, and the unified H = 26 forest (plus parallel 4-ary SHA-256 mirror) are 100% hash-based; third-party recipient memos use 1-tx hybrid post-quantum X-Wing (ML-KEM-768 + X25519 + SHA3-256); static self-owned deposit/change memos and audren-bearer/v2 (audb1...) bearer memos use symmetric nk-keyed ChaCha20-Poly1305; local caches use nk-pq1 AES-256-GCM; past 192 B Groth16 proofs satisfy formal zero-knowledge with fresh CSPRNG randomness; and hosted endpoints enforce TLS 1.3 minimum with hybrid PQ X25519MLKEM768 preferred. Interim BLS12-381 proof soundness and Solana L1 Ed25519 signatures remain classical today.',
     primitive: 'Poseidon2 & HKDF-SHA256 · 1-tx X-Wing KEM · TLS 1.3 X25519MLKEM768',
   },
   {
@@ -598,7 +598,7 @@ export function HowAudrenWorksVisual() {
             </div>
 
             <div className="aud-addr-specimen">
-              <div className="aud-addr-string mono" aria-label="Anatomy of an Audren v2 BIP-350 Bech32m private address">
+              <div className="aud-addr-string mono" aria-label="Anatomy of an Audren BIP-350 Bech32m private address">
                 <span className="aud-seg is-prefix" data-part="prefix" title="BIP-350 Bech32m human-readable prefix (hrp = aud) and separator">
                   aud1
                 </span>

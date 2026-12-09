@@ -426,7 +426,7 @@ if let Some(note) = store.unspent_notes(None).first() {
     println!("bundle {} slot {}", receipt.bundle_index, receipt.slot_in_bundle);
 }
 
-// 5. Native BLS12-381 Groth16 prover (zero BN254)
+// 5. Native BLS12-381 Groth16 prover
 let prover = AudrenProver::from_canonical_pk();
 println!("Pool: {pool_pda} · Gateway: {DEFAULT_GATEWAY_URL}");`,
   },
@@ -455,7 +455,7 @@ if let note = try tryDecryptMemoEntryFfi(fvk: fvk, memoEntry: memo106, kemCt: ke
 // 4. Verify a Mode 1 receipt someone sent you against the on-chain bundle leaf
 let valid = try verifySelectiveDisclosureProof(proof: receivedReceipt, bundleLeafOpt: bundleLeaf, siblingRecordOpt: nil)
 
-// 5. Prove natively in 1 call from CompactWalletStore (BLS12-381 Groth16, zero BN254)
+// 5. Prove natively in 1 call from CompactWalletStore (BLS12-381 Groth16)
 let proof = try compactStoreProveJoinsplitFfi(params: joinSplitParams)`,
   },
   kotlin: {
@@ -480,7 +480,7 @@ tryDecryptMemoEntryFfi(fvk, memo106, kemCt, false, false)?.let { println(it.amou
 // 4. Verify a Mode 1 receipt someone sent you against the on-chain bundle leaf
 val valid = verifySelectiveDisclosureProof(receivedReceipt, bundleLeaf, null)
 
-// 5. Prove natively in 1 call from CompactWalletStore (BLS12-381 Groth16, zero BN254)
+// 5. Prove natively in 1 call from CompactWalletStore (BLS12-381 Groth16)
 val proof = compactStoreProveJoinsplitFfi(joinSplitParams)`,
   },
 }
@@ -496,7 +496,7 @@ const PIPELINE_STEPS = [
   {
     tag: '2. Prove',
     title: 'BLS12-381 Groth16 locally',
-    line1: '27,166 R1CS · 192 B proof · zero BN254',
+    line1: '27,166 R1CS · 192 B BLS12-381 proof',
     line2: 'Bind ctx_hash, X-Wing KEM & router accounts',
     foot: 'spend_sk stays on device',
   },
@@ -637,8 +637,8 @@ export function DevelopersExperience() {
                 </p>
                 <ul className={styles.dashList}>
                   <li>HKDF-SHA256 spend and view keys (Poseidon2 <code>spend_pk</code> and <code>nk</code>, hybrid PQ X-Wing KEM keypair), sub-accounts, read-only FVK, <code>audren:</code> payment URIs &amp; <code>audren-bearer/v2</code> bearer notes with PQ-symmetric memos</li>
-                  <li>Native BLS12-381 Groth16 proving over the unified H = 26 Regular Redundant Binary Forest (zero BN254)</li>
-                  <li>All 10 v2 instruction builders (<code>0x10..=0x19</code>) + exact <code>ctx_hash</code> transcripts + <code>#![no_std]</code> <code>audren-cpi</code> crate</li>
+                  <li>Native BLS12-381 Groth16 proving over the unified H = 26 Regular Redundant Binary Forest</li>
+                  <li>All 10 instruction builders (<code>0x10..=0x19</code>) + exact <code>ctx_hash</code> transcripts + <code>#![no_std]</code> <code>audren-cpi</code> crate</li>
                   <li>Full LiteSVM &amp; adversarial DeFi regression test suite included</li>
                   <li>Not on crates.io yet: add <code>audren-client</code> as a git dependency pinned to a release tag, plus <code>solana-address</code></li>
                 </ul>
@@ -665,7 +665,7 @@ export function DevelopersExperience() {
                   <li><code>@audren-xyz/sdk</code>: zero-WASM pure-TS BLS12-381 Poseidon2, X-Wing hybrid PQ KEM, ChaCha20-Poly1305 AEAD (+ PQ self-memos), BIP-350 Bech32m <code>audpq1…</code> / <code>aud1…</code> (<code>isValidAudrenAddress</code> + <code>audren:</code> payment URIs), <code>audren-bearer/v2</code> PQ portable bearer notes (<code>audb1…</code>, <code>#fragment</code>-only URIs, HRW decoy inspection), <code>CompactWalletStore</code>, Mode 3 live ZK holdings verifier (<code>@noble/curves/bls12-381</code> + <code>RootCheckpoint</code>), <code>RegisterKemKey</code> (<code>0x13</code>), <code>ArchiveRoot</code> (<code>0x19</code>), Transaction v1 (<code>0x81</code>), <code>AudrenSwapRouter</code> (Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute) &amp; optional <code>AudrenGatewayClient</code> (IDLs on <code>@audren-xyz/sdk/idl</code>, browser Web Worker client on <code>@audren-xyz/sdk/worker</code>)</li>
                   <li><code>@audren-xyz/sdk/prover</code>: the Rust prover compiled to <code>audren_circuits.wasm</code>, producing the same 192 B proof as native Rust for the same witness and seed</li>
                   <li>Published on npm: install with <code>pnpm add @audren-xyz/sdk@{AUDREN.publishedSdkVersion}</code> (upgrade anytime via <code>pnpm update @audren-xyz/sdk --latest</code>)</li>
-                  <li>Cross-SDK LiteSVM tests verify TS WASM proofs directly on sBPFv3 <code>audren.so</code></li>
+                  <li>Cross-SDK LiteSVM tests verify TS WASM proofs directly on <code>audren.so</code></li>
                 </ul>
                 <div className={styles.cellFoot}>
                   <a
@@ -688,8 +688,8 @@ export function DevelopersExperience() {
                   prover with zero re-implementation drift.
                 </p>
                 <ul className={styles.dashList}>
-                  <li>Native local BLS12-381 Groth16 proving &amp; X-Wing KEM on Apple Silicon &amp; iPhone ARM64 (zero BN254)</li>
-                  <li>124 zero-panic UniFFI exports (21 <code>&lt;REDACTED&gt;</code> secret types): keys, X-Wing KEM, FVK, <code>isValidAudrenAddress</code>, <code>audren:</code> payment URIs, <code>audren-bearer/v2</code> bearer notes with PQ-symmetric memos (<code>audb1…</code>), 18 <code>audren_pq1_*</code> PDAs, full <code>CompactWalletStore</code> ingestion/pruning/witness/1-call JoinSplit proving, HRW decoys, X-Wing + PQ self-memo &amp; <code>AUDQRFD1</code> decryption, coin-selection, Token-2022 helpers, Mode 1 receipt, native 1-call Mode 3 holdings proving/verification (+ <code>RootCheckpoint</code>) &amp; all 10 v2 ix builders</li>
+                  <li>Native local BLS12-381 Groth16 proving &amp; X-Wing KEM on Apple Silicon &amp; iPhone ARM64</li>
+                  <li>124 zero-panic UniFFI exports (21 <code>&lt;REDACTED&gt;</code> secret types): keys, X-Wing KEM, FVK, <code>isValidAudrenAddress</code>, <code>audren:</code> payment URIs, <code>audren-bearer/v2</code> bearer notes with PQ-symmetric memos (<code>audb1…</code>), 18 <code>audren_pq1_*</code> PDAs, full <code>CompactWalletStore</code> ingestion/pruning/witness/1-call JoinSplit proving, HRW decoys, X-Wing + PQ self-memo &amp; <code>AUDQRFD1</code> decryption, coin-selection, Token-2022 helpers, Mode 1 receipt, native 1-call Mode 3 holdings proving/verification (+ <code>RootCheckpoint</code>) &amp; all 10 ix builders</li>
                   <li>Build <code>AudrenFFI.xcframework</code> locally with <code>scripts/build-mobile-sdks.sh ios</code></li>
                   <li>Verified in CI via <code>swift test</code> against <code>spec/test-vectors.json</code></li>
                 </ul>
@@ -713,8 +713,8 @@ export function DevelopersExperience() {
                   <code>crates/audren-ffi</code> for Android wallets and JVM backend services.
                 </p>
                 <ul className={styles.dashList}>
-                  <li>Native local BLS12-381 Groth16 proving &amp; X-Wing KEM on Android ARM64 / x86_64 &amp; JVM 21+ (zero BN254)</li>
-                  <li>Same 124-export FFI surface as Swift: keys, X-Wing KEM, <code>isValidAudrenAddress</code>, <code>audren:</code> payment URIs, <code>audren-bearer/v2</code> bearer notes with PQ-symmetric memos (<code>audb1…</code>), 18 <code>audren_pq1_*</code> PDAs, full <code>CompactWalletStore</code> ingestion/pruning/witness/1-call JoinSplit proving, HRW decoys, X-Wing + PQ self-memo &amp; <code>AUDQRFD1</code> decryption, coin-selection, Token-2022 helpers, Mode 1 receipt, native 1-call Mode 3 holdings proving/verification (+ <code>RootCheckpoint</code>) &amp; all 10 v2 ix builders</li>
+                  <li>Native local BLS12-381 Groth16 proving &amp; X-Wing KEM on Android ARM64 / x86_64 &amp; JVM 21+</li>
+                  <li>Same 124-export FFI surface as Swift: keys, X-Wing KEM, <code>isValidAudrenAddress</code>, <code>audren:</code> payment URIs, <code>audren-bearer/v2</code> bearer notes with PQ-symmetric memos (<code>audb1…</code>), 18 <code>audren_pq1_*</code> PDAs, full <code>CompactWalletStore</code> ingestion/pruning/witness/1-call JoinSplit proving, HRW decoys, X-Wing + PQ self-memo &amp; <code>AUDQRFD1</code> decryption, coin-selection, Token-2022 helpers, Mode 1 receipt, native 1-call Mode 3 holdings proving/verification (+ <code>RootCheckpoint</code>) &amp; all 10 ix builders</li>
                   <li>Build Android <code>jniLibs</code> locally with <code>scripts/build-mobile-sdks.sh android</code>; no Maven artifact yet</li>
                   <li>Verified in CI via <code>gradle test</code> against <code>spec/test-vectors.json</code></li>
                 </ul>
@@ -747,7 +747,7 @@ export function DevelopersExperience() {
               keys, X-Wing hybrid PQ KEM, <code>audren:</code> payment URIs, <code>audren-bearer/v2</code> bearer
               notes with PQ-symmetric memos, 18 PDAs, full <code>CompactWalletStore</code> page ingestion, pruning, witness
               building, and 1-call JoinSplit proving, memo decryption, Mode 1 receipt export &amp;
-              verification, native 1-call Mode 3 holdings proving &amp; verification, all 10 v2 instruction
+              verification, native 1-call Mode 3 holdings proving &amp; verification, all 10 instruction
               builders, and native proving; only HTTP/RPC transport stays in
               your app layer.
             </p>
@@ -886,7 +886,7 @@ export function DevelopersExperience() {
                 </p>
                 <ul className={styles.dashList}>
                   <li><code>ExecViaEscrow</code> (<code>0x15</code>) supports any compatible PDA-signing Native SOL, SPL, or Token-2022 Solana program CPI (including lossless partial-fill <code>AUDQRFD1</code> refunds via <code>EXEC_FLAG_REFUND_LEFTOVER</code>, zero-output actions via <code>EXEC_FLAG_ZERO_OUTPUT</code>, direct native SOL legs via <code>EXEC_FLAG_NATIVE_SOL_IN</code> / <code>EXEC_EXT_FLAG_NATIVE_SOL_OUT</code>, separate <code>TransferHook</code> accounts via <code>EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS</code>, and input/output gateway fees via <code>EXEC_FLAG_FEE_ON_OUTPUT</code>) with strict pre/post escrow integrity checks.</li>
-                  <li>Solana programs can CPI directly into Audren v2 via the zero-allocation <code>#![no_std]</code> <code>audren-cpi</code> crate using <code>Deposit</code> (<code>0x12</code>) flags <code>DEPOSIT_FLAG_SEPARATE_RENT_PAYER</code> (<code>0x10</code>) and <code>DEPOSIT_FLAG_DYNAMIC_MEMO</code> (<code>0x20</code>, stamping net post-fee amounts on-chain into <code>AUDQDYN1</code> memos), and anyone can permanently anchor live roots via permissionless <code>ArchiveRoot</code> (<code>0x19</code>, 128 B <code>AUDQCP01</code> <code>RootCheckpoint</code> storing both <code>a_global</code> and STARK-ready <code>sha256_root</code>).</li>
+                  <li>Solana programs can CPI directly into Audren via the zero-allocation <code>#![no_std]</code> <code>audren-cpi</code> crate using <code>Deposit</code> (<code>0x12</code>) flags <code>DEPOSIT_FLAG_SEPARATE_RENT_PAYER</code> (<code>0x10</code>) and <code>DEPOSIT_FLAG_DYNAMIC_MEMO</code> (<code>0x20</code>, stamping net post-fee amounts on-chain into <code>AUDQDYN1</code> memos), and anyone can permanently anchor live roots via permissionless <code>ArchiveRoot</code> (<code>0x19</code>, 128 B <code>AUDQCP01</code> <code>RootCheckpoint</code> storing both <code>a_global</code> and STARK-ready <code>sha256_root</code>).</li>
                   <li>TypeScript apps on <code>@audren-xyz/sdk@{AUDREN.publishedSdkVersion}</code> get zero-boilerplate browser proving via <code>@audren-xyz/sdk/worker</code>, zero-indexer RPC syncing via <code>syncCompactWalletStoreRpc</code>, proactive <code>planAutoOpenPages</code> lookahead, and pending-spend exclusion via <code>excludeNullifiers</code>. Runtime-agnostic gateway embedding is published on npm as <code>@audren-xyz/gateway-core@2.0.0</code>.</li>
                   <li>Self-paying <code>Transact</code> (<code>0x14</code>) supports atomic <code>WITHDRAW_FLAG_UNWRAP_WSOL</code> to fund 0-SOL wallets or session keypairs (plus 2 sequential 2 → 1 merges per Solana Transaction v1), paired with unified zero-dust <code>Deposit(DEPOSIT_FLAG_NATIVE_SOL | DEPOSIT_FLAG_FEE_FROM_AMOUNT)</code> sweeps.</li>
                   <li>All four example suites import the official SDKs directly with zero duplicated cryptography.</li>
@@ -905,7 +905,7 @@ export function DevelopersExperience() {
                 <span className={styles.cellIndex}>Checklist</span>
                 <h3>Read before integrating</h3>
                 <p className={styles.cellLead}>
-                  Audren v2 verifies BLS12-381 proofs under Zcash Powers of Tau (<code>phase1radix2m15</code>, 87 contributions plus beacon #88) plus
+                  Audren verifies BLS12-381 proofs under Zcash Powers of Tau (<code>phase1radix2m15</code>, 87 contributions plus beacon #88) plus
                   a BGM17 Phase-2 ceremony that so far has Audren’s three contributions (
                   <code>ceremony/transcript.json</code>, upgradeable in place via timelocked <code>UpdatePool(RotateVk)</code>), and remains pre-audit with direct operator BPF upgrade authority (planned for hardware multisig; Pool #0 governance actions use selective on-chain timelocks) pending independent security
                   review.
@@ -913,7 +913,7 @@ export function DevelopersExperience() {
                 <ul className={styles.dashList}>
                   <li>Persist <code>CompactWalletStore</code> locally (IndexedDB / mobile disk) with an optional birthday slot so recovery skips pages closed before the wallet existed.</li>
                   <li>Back up the encrypted 32-byte master seed (PBKDF2-SHA256 600k + AES-256-GCM); lost spend keys cannot be recovered by any operator, and portable backups preserve access across future Solana PQ wallet migrations.</li>
-                  <li>Use Audren v2 post-quantum symmetric self-memos (<code>encryptSelfNoteMemo</code> for static AEAD deposits/change and <code>prepareDynamicSelfNoteMemo</code> for on-chain XOR-masked swap outputs and refunds), keep default <code>strict</code> <code>nk</code>-keyed HRW decoys enabled, and wire <code>VaultGuard</code> / <code>PoolGuardian</code> / <code>TripSoundnessCanary</code> handling per <code>docs/CRYPTOGRAPHIC_RESPONSE.md</code>.</li>
+                  <li>Use post-quantum symmetric self-memos (<code>encryptSelfNoteMemo</code> for static AEAD deposits/change and <code>prepareDynamicSelfNoteMemo</code> for on-chain XOR-masked swap outputs and refunds), keep default <code>strict</code> <code>nk</code>-keyed HRW decoys enabled, and wire <code>VaultGuard</code> / <code>PoolGuardian</code> / <code>TripSoundnessCanary</code> handling per <code>docs/CRYPTOGRAPHIC_RESPONSE.md</code>.</li>
                   <li>Surface clear UX notices that deposits, withdrawals, DeFi CPI legs, and session wallet positions remain public on Solana.</li>
                   <li>Fetch <code>GlobalRootHistory</code> via <code>fetchGlobalRootHistory(rpcUrl, 0)</code> (and derive authenticated height-26 witnesses with <code>CompactWalletStore.buildWitnessesFromTreeAndRoots</code> for instant spendability upon confirmation, target ~150ms under Alpenglow), and prepend <code>buildAutoOpenPageInstructions</code> on direct transactions with calibrated tight CU limits.</li>
                   <li>Gateways (<code>audren-gateway/v1</code>) are strictly optional: submit via Direct Self-Pay, fund a one-time burner wallet (from an external SOL source or a one-time <code>WITHDRAW_FLAG_UNWRAP_WSOL</code> withdrawal paid by an already-funded wallet or Gateway) for subsequent zero-gateway spends, or deploy your own Gateway with custom monetization and compliance hooks.</li>
@@ -953,7 +953,7 @@ export function DevelopersExperience() {
               <h2>Inspect the on-chain specification.</h2>
               <p>
                 Exact fixed &le;10 KiB account layouts, 27,166-R1CS BLS12-381 Groth16 constraints, 1-tx X-Wing KEM memos, and
-                measured sBPFv3 Compute Units.
+                measured Compute Units.
               </p>
             </div>
             <div className={styles.closingActions}>

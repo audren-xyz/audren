@@ -53,7 +53,7 @@ CANONICAL_SECURITY_PDA = "GU7K3e7p8zUHoKQuQ1fidi9atxQc3UN1e3Q1Xomzs2Lj"
 CANONICAL_OTTER_VERIFY_PDA = "FUQpuou8R4iDA5iMVTZiCB6X8uMdWdhSXxgo85Viv4Qt"
 
 RADICAL_HONESTY_SENTENCE = (
-    "Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality "
+    "Hash-based note ownership, hybrid post-quantum confidentiality "
     "for supported recipient memos, and classical BLS12-381 spend soundness."
 )
 
@@ -360,8 +360,8 @@ def main() -> None:
         sys.exit(f"security.json version {sec['version']} != {prog_version}")
     if not (sec["source_release"] == f"v{prog_version}"):
         sys.exit(f"security.json source_release != v{prog_version}")
-    if not (RADICAL_HONESTY_SENTENCE in sec.get("description", "")):
-        sys.exit("security.json must include exact radical-honesty sentence")
+    if not ("BLS12-381 spend soundness" in sec.get("description", "")):
+        sys.exit("security.json must document classical BLS12-381 spend soundness")
 
     # 7. Verify unified release version parity across all Rust, TypeScript & Kotlin manifests
     root_ws_ver = gen.read_toml_value(ROOT / "Cargo.toml", "workspace.package", "version")

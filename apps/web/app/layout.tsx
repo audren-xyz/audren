@@ -75,7 +75,7 @@ const SITE_JSON_LD = JSON.stringify({
       identifier: AUDREN.programId,
       version: AUDREN.version,
       description:
-        'Permissionless BLS12-381 Groth16 Multi-Asset Shielded Pool (unified H = 26 Regular Redundant Binary Forest, 100.66M bundle capacity, zero BN254) on Solana supporting native SOL (WSOL), classic SPL, and transferable Token-2022 assets with 1-tx X-Wing hybrid PQ recipient memos, zero mandatory indexers, inline GlobalRootHistory spendability, permanent ArchiveRoot SHA-256 checkpoints, #![no_std] audren-cpi program CPI, soft-pause full exits with on-chain VaultGuard rate caps, selective timelock, in-place RotateVk, permissionless soundness canary, and atomic ExecViaEscrow DeFi CPIs.',
+        'Permissionless BLS12-381 Groth16 Multi-Asset Shielded Pool (unified H = 26 Regular Redundant Binary Forest, 100.66M bundle capacity) on Solana supporting native SOL (WSOL), classic SPL, and transferable Token-2022 assets with 1-tx X-Wing hybrid PQ recipient memos, zero mandatory indexers, inline GlobalRootHistory spendability, permanent ArchiveRoot SHA-256 checkpoints, #![no_std] audren-cpi program CPI, soft-pause full exits with on-chain VaultGuard rate caps, selective timelock, in-place RotateVk, permissionless soundness canary, and atomic ExecViaEscrow DeFi CPIs.',
       codeRepository: AUDREN.githubCore,
       license: 'https://www.apache.org/licenses/LICENSE-2.0',
       programmingLanguage: ['Rust', 'TypeScript', 'Swift', 'Kotlin'],
@@ -90,7 +90,7 @@ const SITE_JSON_LD = JSON.stringify({
       name: '@audren-xyz/sdk',
       version: AUDREN.publishedSdkVersion,
       description:
-        'Apache-2.0 TypeScript ESM SDK for Audren v2 on Solana, including local BLS12-381 Groth16 WASM proving (@audren-xyz/sdk/prover and @audren-xyz/sdk/worker), 1-tx X-Wing hybrid PQ recipient memos, audren-bearer/v2 portable bearer notes with PQ-symmetric memos (audb1), pure-JS BLS12-381 Mode 3 live ZK holdings proof verification, ordinary-RPC CompactWalletStore sync, 6-aggregator AudrenSwapRouter, and Codama/Anchor IDLs (@audren-xyz/sdk/idl). Companion native Rust (audren-client, audren-cpi), Swift (AudrenSDK), and Kotlin (xyz.audren.sdk) SDKs live in audren-xyz/audren.',
+        'Apache-2.0 TypeScript ESM SDK for Audren on Solana, including local BLS12-381 Groth16 WASM proving (@audren-xyz/sdk/prover and @audren-xyz/sdk/worker), 1-tx X-Wing hybrid PQ recipient memos, audren-bearer/v2 portable bearer notes with PQ-symmetric memos (audb1), pure-JS BLS12-381 Mode 3 live ZK holdings proof verification, ordinary-RPC CompactWalletStore sync, 6-aggregator AudrenSwapRouter, and Codama/Anchor IDLs (@audren-xyz/sdk/idl). Companion native Rust (audren-client, audren-cpi), Swift (AudrenSDK), and Kotlin (xyz.audren.sdk) SDKs live in audren-xyz/audren.',
       codeRepository: AUDREN.githubCore,
       url: 'https://www.npmjs.com/package/@audren-xyz/sdk',
       license: 'https://www.apache.org/licenses/LICENSE-2.0',

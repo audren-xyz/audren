@@ -346,7 +346,7 @@ function extractTxSignaturesAndMessage(wire: Uint8Array): {
   signatures: Uint8Array[]
   messageBytes: Uint8Array
 } {
-  // Solana Transaction v1 (SIMD-0385 / 0x81): messageBytes || signatures (fixed numReqSigs * 64 B)
+  // Solana Transaction v1 (0x81): messageBytes || signatures (fixed numReqSigs * 64 B)
   if (wire.byteLength >= 42 && wire[0] === SOLANA_TX_V1_PREFIX) {
     const numSigs = wire[1]!
     const sigBytes = numSigs * 64
@@ -1257,7 +1257,7 @@ function extractPrimarySignatureFromWire(wire: Uint8Array): string {
   if (wire.length < 65) return ''
   let sigBytes: Uint8Array | null = null
   if (wire[0] === SOLANA_TX_V1_PREFIX) {
-    // Solana Transaction v1 (0x81 / SIMD-0385): messageBytes followed by numRequiredSignatures * 64 B signatures.
+    // Solana Transaction v1 (0x81): messageBytes followed by numRequiredSignatures * 64 B signatures.
     const numSigs = wire[1] ?? 0
     if (numSigs >= 1 && numSigs <= SOLANA_TX_V1_MAX_SIGNATURES && wire.length >= 42 + numSigs * 64) {
       const start = wire.length - numSigs * 64

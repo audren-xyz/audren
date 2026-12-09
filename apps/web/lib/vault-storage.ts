@@ -539,7 +539,7 @@ export async function clearEncryptedCompactStore(
 // ============================================================================
 
 export interface AudrenEncryptedBackupFile {
-  format: 'audren-vault-backup-v2' | 'audren-vault-backup-v1'
+  format: 'audren-vault-backup-v2'
   kdf: 'PBKDF2-SHA256'
   iterations: number
   saltB64: string
@@ -659,14 +659,11 @@ export async function importEncryptedVaultBackup(
   birthdaySlot: bigint
   birthdaySlots: Record<'devnet' | 'mainnet', bigint>
   backupAddress: string
-  legacyV1Backup: boolean
 }> {
   if (!backup || typeof backup !== 'object' || Array.isArray(backup)) {
     throw new Error('Unsupported Audren vault backup format')
   }
-  const isV2 = backup.format === 'audren-vault-backup-v2'
-  const isV1 = backup.format === 'audren-vault-backup-v1'
-  if ((!isV2 && !isV1) || backup.kdf !== 'PBKDF2-SHA256') {
+  if (backup.format !== 'audren-vault-backup-v2' || backup.kdf !== 'PBKDF2-SHA256') {
     throw new Error('Unsupported Audren vault backup format')
   }
   if (backup.cluster !== 'devnet' && backup.cluster !== 'mainnet') {
@@ -705,9 +702,7 @@ export async function importEncryptedVaultBackup(
     Math.min(2_000_000, Number.isFinite(parsedIterations) ? Math.trunc(parsedIterations) : 600_000),
   )
   const aesKey = await deriveBackupAesKey(passphrase, saltBytes, iterations)
-  const expectedPrefix = isV2 ? 'audren-vault-backup-v2' : 'audren-vault-backup-v1'
-  const expectedInnerVersion = isV2 ? 2 : 1
-  const aad = encoder.encode(`${expectedPrefix}:${backup.cluster}:${backup.audrenAddress}`)
+  const aad = encoder.encode(`audren-vault-backup-v2:${backup.cluster}:${backup.audrenAddress}`)
   const aadSrc = asBufferSource(aad)
   const ivSrc = asBufferSource(ivBytes)
   const ctSrc = asBufferSource(ctBytes)
@@ -742,7 +737,7 @@ export async function importEncryptedVaultBackup(
     !parsed ||
     typeof parsed !== 'object' ||
     Array.isArray(parsed) ||
-    parsed.version !== expectedInnerVersion ||
+    parsed.version !== 2 ||
     typeof parsed.seedB64 !== 'string' ||
     !parsed.seedB64 ||
     (parsed.cluster !== 'devnet' && parsed.cluster !== 'mainnet') ||
@@ -767,6 +762,5 @@ export async function importEncryptedVaultBackup(
     birthdaySlot: birthdaySlots[parsed.cluster],
     birthdaySlots,
     backupAddress: backup.audrenAddress,
-    legacyV1Backup: isV1,
   }
 }

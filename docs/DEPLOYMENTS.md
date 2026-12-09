@@ -2,7 +2,7 @@
 
 All addresses below are public on-chain Solana accounts. No private keys or RPC credentials are stored in this repository.
 
-> **Cryptographic Posture:** Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality for supported recipient memos, and classical BLS12-381 spend soundness.
+> **Cryptographic Posture:** Hash-based note ownership, hybrid post-quantum confidentiality for supported recipient memos, and classical BLS12-381 spend soundness.
 
 ## On-Chain Program (`audren` v2.0.0)
 
@@ -10,17 +10,17 @@ All addresses below are public on-chain Solana accounts. No private keys or RPC 
 |---|---|
 | **Program ID (Mainnet & Devnet)** | `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3` |
 | **ProgramData Account** | `Gj4hW4KuMTNR9YTPmixRPsNcMNwRvYTXdksxLgoGRiVM` |
-| **Protocol Version** | `PROTOCOL_VERSION = 2` (`audren_pq1_*` 18-PDA architecture, 14 `AUDQ*` fixed-size accounts `<= 10,240 B`, instruction tags `0x10..=0x19` failing closed on retired v1 `0x00..=0x0A`, unified `H = 26` Regular Redundant Binary Forest, inline `GlobalRootHistory` + `A_global` pre-accumulation, 1-tx hybrid PQ X-Wing `KemEnvelopePage` + `KemKeyRegistry`, selective timelock + in-place `RotateVk`, provably unsatisfiable `TripSoundnessCanary`, `128 B` `ArchiveRoot` `RootCheckpoint` with `sha256_root_32B`) |
-| **v2 Pool #0 PDA (`audren_pq1_pool`)** | `haGLF1kLnLNZ2Km2GMVDWvqAgJUf8r36aKxMiiPegPH` |
-| **v2 GlobalRootHistory PDA (`audren_pq1_roots`)** | `CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY` (`10,144 B` `AUDQRT01` dual-ring root history: `104` slot + `44` epoch entries) |
-| **v2 TreeState PDA (`audren_pq1_tree`)** | `5ruVXDhuhbnZTeRFYcQKCEvaD6vCvmDqYQavZjfNGFFz` (`4,816 B` `AUDQTR01`, unified `H = 26` forest + `A_global` + 4-ary depth-14 `SHA-256` frontier) |
-| **v2 RentVault PDA (`audren_pq1_rent_vault`)** | `GoMg1s9FCPuybetsGzbhQDdtDPQkV3MXhxHDA1ve2Mhq` (`16 B` `AUDQRV01`) |
-| **v2 Vault Authority PDA (`audren_pq1_vault_auth`)** | `L4q7Lav7xFgpVH6Tr2LhLAD1nGpcLBagUgmzGHVWH3P` |
+| **Protocol Version** | `PROTOCOL_VERSION = 2` (`audren_pq1_*` 18-PDA architecture, 14 `AUDQ*` fixed-size accounts `<= 10,240 B`, instruction tags `0x10..=0x19`, unified `H = 26` Regular Redundant Binary Forest, inline `GlobalRootHistory` + `A_global` pre-accumulation, 1-tx hybrid PQ X-Wing `KemEnvelopePage` + `KemKeyRegistry`, selective timelock + in-place `RotateVk`, provably unsatisfiable `TripSoundnessCanary`, `128 B` `ArchiveRoot` `RootCheckpoint` with `sha256_root_32B`) |
+| **Pool #0 PDA (`audren_pq1_pool`)** | `haGLF1kLnLNZ2Km2GMVDWvqAgJUf8r36aKxMiiPegPH` |
+| **GlobalRootHistory PDA (`audren_pq1_roots`)** | `CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY` (`10,144 B` `AUDQRT01` dual-ring root history: `104` slot + `44` epoch entries) |
+| **TreeState PDA (`audren_pq1_tree`)** | `5ruVXDhuhbnZTeRFYcQKCEvaD6vCvmDqYQavZjfNGFFz` (`4,816 B` `AUDQTR01`, unified `H = 26` forest + `A_global` + 4-ary depth-14 `SHA-256` frontier) |
+| **RentVault PDA (`audren_pq1_rent_vault`)** | `GoMg1s9FCPuybetsGzbhQDdtDPQkV3MXhxHDA1ve2Mhq` (`16 B` `AUDQRV01`) |
+| **Vault Authority PDA (`audren_pq1_vault_auth`)** | `L4q7Lav7xFgpVH6Tr2LhLAD1nGpcLBagUgmzGHVWH3P` |
 | **Program Upgrade Authority (BPF Loader v3)** | `3WzAUVNX5tm9gJWS2Y2Vg3wMnAtTm23fFX2jHaYy67bV` (Solana BPF Loader upgrade authority has no native on-chain timelock; planned hardware multisig + Q1 2027 Solana Native Recovery Keys) |
 | **Pool #0 Governance Authority** | `3WzAUVNX5tm9gJWS2Y2Vg3wMnAtTm23fFX2jHaYy67bV` (protected by Pool #0 selective on-chain timelock on unpause, VaultGuard loosening, delay reduction, `RotateVk`, guardian changes, and authority transfer) |
-| **Instruction Architecture** | Solana sBPFv3 (`pinocchio 0.12.0` SIMD-0449 `r2` entrypoint, `#![no_std]`) + Transaction v1 (`0x81`, `4,096 B`) |
-| **ZK Proof Verification** | `192 B` **BLS12-381** Groth16 (`27,166` R1CS, `2^15` FFT, `69` public inputs = `52` pre-accumulated peaks + `17` direct scalars) via Solana `SIMD-0388` BLS12-381 syscalls (`0` BN254 anywhere) |
-| **Verifying Key Provenance** | Phase 1: Official **Zcash Powers of Tau** (`phase1radix2m15`, 87 contributors + #88 Bitcoin beacon, SHA-256 `90a4fdbad4714f3126cd3665f6e229d935813c6d60f990c8e9b879ed16ddf933`) · Phase 2: Audren v2 BGM17 ceremony (drand Quicknet `#34658371` + Solana Mainnet finalized slot `479205145`, [`ceremony/transcript.json`](../ceremony/transcript.json)) · In-place timelocked `RotateVk` ready for community `vk_id = 1` · Pre-audit |
+| **Instruction Architecture** | Solana sBPFv3 (`pinocchio 0.12.0`, `#![no_std]`) + Transaction v1 (`0x81`, `4,096 B`) |
+| **ZK Proof Verification** | `192 B` **BLS12-381** Groth16 (`27,166` R1CS, `2^15` FFT, `69` public inputs = `52` pre-accumulated peaks + `17` direct scalars) via native Solana BLS12-381 syscalls |
+| **Verifying Key Provenance** | Phase 1: Official **Zcash Powers of Tau** (`phase1radix2m15`, 87 contributors + #88 Bitcoin beacon, SHA-256 `90a4fdbad4714f3126cd3665f6e229d935813c6d60f990c8e9b879ed16ddf933`) · Phase 2: Audren BGM17 ceremony (drand Quicknet `#34658371` + Solana Mainnet finalized slot `479205145`, [`ceremony/transcript.json`](../ceremony/transcript.json)) · In-place timelocked `RotateVk` ready for community `vk_id = 1` · Pre-audit |
 | **Proving Key Compressed (`audren_joinsplit.pk`)** | `8,105,136 B` · SHA-256 `1ce92006cbe487e55395b194f409496e98abc9f4faf5e7935b31ffcb7747b3f6` |
 | **Proving Key Uncompressed (`audren_joinsplit.upk`)** | `16,210,224 B` · SHA-256 `4a4eb5d81f9d5fef7e02afdbbb14f18be4e2c314cc64723753a2b90a82a0bf09` |
 | **Deterministic WASM Prover (`audren_circuits.wasm`)** | `880,349 B` · SHA-256 `b40616d40ad0c1da20fe466fcdfeff2faa7de3797778bc856ed1e5401e828072` |
@@ -51,7 +51,7 @@ Mainnet releases use deterministic Linux/Docker builds via the Solana Foundation
 | **Source Repository** | `https://github.com/audren-xyz/audren` |
 | **Explorer / OtterSec Status** | [Mainnet Verified Build](https://explorer.solana.com/address/AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3/verified-build) · [`verify.osec.io`](https://verify.osec.io/status/AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3) |
 
-## Measured Local LiteSVM v2 On-Chain Compute Units (Frozen BLS12-381 Keys)
+## Measured Local LiteSVM On-Chain Compute Units (Frozen BLS12-381 Keys)
 
 Measured on LiteSVM `0.18.3` against the frozen `303,792 B` production sBPFv3 binary (`d16b022a...` Docker verifiable):
 
@@ -69,9 +69,8 @@ Measured on LiteSVM `0.18.3` against the frozen `303,792 B` production sBPFv3 bi
 
 | Step | Finalized Slot | Transaction Signature |
 |---|---|---|
-| **Legacy v1 Pool #0 Hard-Freeze (`PAUSE_HARD_FREEZE = 2`)** | `479,454,071` | `2cT1ZyR7jT4A23D24A5PLxR3bgE2DCtekSTL3MhSAge3vtvJgTcgTHvc9ubwUauZDuohR1niRMgitb2RVTmLLTrY` |
 | **Program Upgrade (`v2.0.0`, `303,792 B` sBPFv3 ELF `d16b022a...`)** | `479,478,184` | `42m9f5Assx1rpNuD1A7YdpDMmmzD6iKJWgdhLwaUDBFcobdn74s6L7yJy1db2qrz4hPEd6J1TJtYQhtHkoaSaLcJ` |
-| **`0x10 InitPool` (Fresh v2 Pool `#0`, `timelock = 216,000`)** | `479,478,199` | `3HkJxpPqUWYEEbrToAdwperkvBGbf3bvvDQkM3SNzMh7A3zFXoUhbm8cYskqm9Ex1qLmyin9eBbgCP2KgxUfcDwa` |
+| **`0x10 InitPool` (Pool `#0`, `timelock = 216,000`)** | `479,478,199` | `3HkJxpPqUWYEEbrToAdwperkvBGbf3bvvDQkM3SNzMh7A3zFXoUhbm8cYskqm9Ex1qLmyin9eBbgCP2KgxUfcDwa` |
 | **Vault WSOL/USDC ATAs (`CreateIdempotent`)** | `479,478,209` | `5EWP2e3vTo8CEL1GyjFtHfR2TwEBXysTk4TPwtmMGZw7HY4DJhLv4Th4rdpNs3J4P2WbNbeVKJwytFVYShDgWV5` |
 | **`0x17 SetGuardian` (`LGTbuMZfJGmLxQ1bTKRhNQ2QzwqcKZgAqKEyhGAgtA2`)** | `479,478,215` | `2MbipvYE2YmVHum7rjmYcZbikh631sG8EqtfworVzgYbYUUfc8HNXZLfXkAJbGgQS7VAAHzJ5tivczquQjvphGMF` |
 | **`0x17 SetVaultGuard` (WSOL, USDC, USDT, PYUSD)** | `479,478,231` | `3hGFBEp4ZWuhdfQ9pDFu3HyFmXTdyspiygvgjmrSjpQ1D3HEGh4djAK5FSq3As2hGDNkPBU985fTG72wmPbDZ3Ub` |
@@ -88,18 +87,13 @@ Measured on LiteSVM `0.18.3` against the frozen `303,792 B` production sBPFv3 bi
 
 | Step | Finalized Slot | Transaction Signature |
 |---|---|---|
-| **Legacy v1 Pool #0 Hard-Freeze (`PAUSE_HARD_FREEZE = 2`)** | `531,234,742` | `2pLpi99nZS5qXPmpbwdFxCUxG5YfYxDhaHQMUpo2GerGaFZvCmmpby8Dn2BrxmGordm9v4tX8URNNBbhaQpyhLgb` |
 | **Program Upgrade (`v2.0.0`, commit `92dac860c69c`)** | `531,250,144` | `M6bRcsB1WyFTUzhm1cRBdgDTBzoTCtnvuLuEuTxEnE9kLWSj369dP3N83PEBBCXcNVWMrqMKCM7TXTSq5HBm1aJ` |
-| **`0x10 InitPool` (Fresh v2 Pool `#0`)** | `531,242,724` | `5dZ1v6skqEwmbBGUppoUGAkh92rucv7VPj3uujGLUZmGHFvCsJTQTHKDxBgUbsyhvYpx5YxfRRa3B7K8mZXD8PnZ` |
+| **`0x10 InitPool` (Pool `#0`)** | `531,242,724` | `5dZ1v6skqEwmbBGUppoUGAkh92rucv7VPj3uujGLUZmGHFvCsJTQTHKDxBgUbsyhvYpx5YxfRRa3B7K8mZXD8PnZ` |
 | **`0x17 SetVaultGuard` (WSOL, Devnet USDC)** | `531,242,750` | `4GvSapKnDuGvH1EDZF6CsQjP8eUxamjwZ7uitRwAeJDauop8FHcEknP5QQXY6Cgd4BpLzyWRoFVmEC18c7zFkwKk` |
 | **`0x12 Deposit` Native SOL + X-Wing** | `531,250,240` | `46mPoo28BkFChwL3G2ea7fbTMVPk2rbFPqVn1btCcb25XkBgeAD5pCLR7JmdLSchj2kMCgkmJyA94EyUhmTw6PxK` |
 | **`0x14 Transact` Private Transfer (BLS12-381 + X-Wing)** | `531,250,272` | `5d4TdtCAKGicbga2arzhJtevSr4TwRXKgVtumNN9hcjgYeFGCJ8aPRqL6LGWhVN4RbQUUoQyFBf4SBFmRPvprk5` |
 | **`0x14 Transact` Bob X-Wing Full Exit (WSOL Unwrap)** | `531,250,301` | `3PFpCnpNKBjziZLhWoMEtYBVM8sHrEWkp9cXAmo1QeFr2SMUcyBpQJ64mHiSHUUPydgka3cBo5WcSYFm5yatAD1Z` |
 | **`0x19 ArchiveRoot` (`RootCheckpoint`)** | `531,250,349` | `35wc7WgtDphXiNmJXTdVwfokH5YnjjFrFRSzt4dsEGgU9tNTWKPHBfZtpW2KcEwCw3GwCKrPET96ZaqYrYpeNf7Q` |
-
-## Legacy BN254 v1 Pool #0 Retirement Procedure
-
-Following the December 6, 2026 Ethereum Foundation BN254 classical-security warning, legacy BN254 v1 Pool `#0` (`5Bvt5f5QMfsVb9TyX8bzkRMvAX6JSWwRtnymGveF9U3G`, `vault_auth` `3aMtBvVMatfBvoBWQaTxCPwQ2SWyW5ejceVgLFTtk2WF`, `GlobalRootHistory` `249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7`, historical `v1.7.0` ELF `b4d2fe776326e09d9a11211c352582ee4dd5ce9a70e9305aa21eaf8f4eff6c34`) was hard-frozen via legacy v1 `Tag 7 SetPaused(0, 2)` (`PAUSE_HARD_FREEZE = 2`) on both Devnet (`2pLpi99n...`, slot `531,234,742`) and Mainnet (`2cT1ZyR7...`, slot `479,454,071`) before upgrading `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3` to Audren `v2.0.0`. `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3` is never closed.
 
 ## Deployment, Metadata, Verified Build & Release Workflow (2-Commit Pattern)
 
@@ -113,7 +107,7 @@ Following the December 6, 2026 Ethereum Foundation BN254 classical-security warn
 ### Exact 2-Commit Mainnet Release Sequence
 
 ```bash
-# --- Commit 1: Code + aligned 2.0.0 manifests + IDLs + Zero-BN254 CI Gate ---
+# --- Commit 1: Code + aligned 2.0.0 manifests + IDLs ---
 python3 idl/generate-idl.py && python3 idl/verify-idl.py
 CI=1 npx --yes pnpm@10 --dir packages/sdk install --frozen-lockfile
 CI=1 npx --yes pnpm@10 --dir packages/sdk build
@@ -122,12 +116,12 @@ CI=1 npx --yes pnpm@10 --dir packages/sdk build
 # Build deterministic Linux/Docker sBPFv3 artifact
 ./scripts/upgrade-program.sh build-verifiable
 
-# Upgrade Devnet first (auto-extends ProgramData, deploys ELF, initializes v2 Pool #0, syncs metadata)
+# Upgrade Devnet first (auto-extends ProgramData, deploys ELF, initializes Pool #0, syncs metadata)
 ./scripts/upgrade-program.sh devnet
 node scripts/live-cluster-e2e.mjs --cluster devnet --init-guards
 
-# Upgrade Mainnet from clean Commit 1 (verifies legacy v1 paused=2, extends ProgramData, deploys buffer,
-# initializes v2 Pool #0, syncs security + idl metadata, and runs OtterSec verify.osec.io attestation)
+# Upgrade Mainnet from clean Commit 1 (extends ProgramData, deploys buffer,
+# initializes Pool #0, syncs security + idl metadata, and runs OtterSec verify.osec.io attestation)
 ./scripts/upgrade-program.sh mainnet
 # Initialize PoolGuardian + all 7 VaultGuards + run full live Mainnet E2E smoke (zero residual SOL)
 node scripts/live-cluster-e2e.mjs --cluster mainnet --init-guards

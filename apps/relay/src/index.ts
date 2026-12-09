@@ -182,7 +182,7 @@ const MAX_CU_WITHDRAW = 900_000
 const MAX_CU_WITHDRAW_T22_HOOK = 1_000_000
 
 /**
- * Calibrated tight Compute Unit budget & per-op upper ceiling per Audren v1 instruction
+ * Calibrated tight Compute Unit budget & per-op upper ceiling per Audren instruction
  * (matching empirical sBPFv3 LiteSVM measurements and `audren-gateway/v1` CU caps).
  */
 export function computeAudrenInstructionCuLimit(
@@ -2286,8 +2286,8 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
     )
   }
 
-  // 1. Strict Zero-Trust Audren v1 Firewall (permits Transact Tag 5, 1..=4 private Transact batches,
-  //    & ExecViaEscrow Tag 6; enforces vk_id === 0 and canonical ATAs; rejects Deposit Tag 3).
+  // 1. Strict Zero-Trust Audren Firewall (permits Transact 0x14, 1..=2 private Transact batches,
+  //    & ExecViaEscrow 0x15; enforces active vk_id and canonical ATAs; rejects Deposit 0x12).
   //    Expensive Mode 1 `cm2` crypto (X25519 + ChaCha20 + Poseidon) is deferred until AFTER `guard.begin()`.
   let verdict: ReturnType<typeof validateRelaySubmission>
   try {

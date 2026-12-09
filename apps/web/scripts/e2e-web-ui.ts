@@ -1,6 +1,6 @@
 /**
  * Route availability, SEO/AI-agent discovery (llms.txt, JSON-LD, robots.txt, sitemap.xml),
- * v1 copy hygiene, and WASM / Web Worker artifact verifier for the Audren static export +
+ * copy hygiene, and WASM / Web Worker artifact verifier for the Audren static export +
  * Cloudflare Worker.
  *
  * Usage:
@@ -24,6 +24,15 @@ const ROUTES = [
 
 const FORBIDDEN_SNIPPETS = [
   ['Mainnet', 'Beta'].join('-'),
+  'BN254',
+  'bn254',
+  'SIMD-0388',
+  'SIMD-0385',
+  'pairing ready',
+  'Audren v2',
+  'Audren v1',
+  'legacy v1',
+  'retired v1',
   'solVaultPda',
   'DepositSol',
   'DepositSpl',
@@ -132,7 +141,7 @@ async function main() {
     throw new Error('Invalid or stale /wasm/prover-worker.js payload')
   }
   console.log(
-    `Audren v2.0.0 Web UI route, SEO/llms.txt/JSON-LD, WASM (${wasmBytes.byteLength} B), & Web Worker check PASSED (${ROUTES.length} routes + 4 discovery endpoints)`,
+    `Audren Web UI route, SEO/llms.txt/JSON-LD, WASM (${wasmBytes.byteLength} B), & Web Worker check PASSED (${ROUTES.length} routes + 4 discovery endpoints)`,
   )
 }
 

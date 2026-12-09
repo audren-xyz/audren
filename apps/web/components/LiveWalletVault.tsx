@@ -610,7 +610,7 @@ function computeWithdrawOutputCount(params: {
   poolPaused: boolean
 }): number {
   if (params.poolPaused) return 0
-  // Audren v2 requires positive amount (> 0) for every active output, so zero-change withdrawals
+  // Circuit requires positive amount (> 0) for every active output, so zero-change withdrawals
   // always execute as full exits (outputMask = 0) with zero dummy note overhead.
   return params.amount + params.relayerFee >= params.totalIn ? 0 : 1
 }
@@ -2068,7 +2068,6 @@ export function LiveWalletVault({
   const mainnetEphemeralGateActive =
     cluster === 'mainnet' && unlockSource === 'local' && !ephemeralBackedUp
   const unsavedEphemeralVault = Boolean(keys && unlockSource === 'local' && !ephemeralBackedUp)
-  const rootHistoryMigrationInProgress = Boolean(poolInfo?.initialized && !poolInfo.hasRootHistory)
 
   useEffect(() => {
     onUnsavedEphemeralChange?.(unsavedEphemeralVault)
@@ -3475,7 +3474,7 @@ export function LiveWalletVault({
       }
       parsed = json as Record<string, unknown>
     } catch {
-      setErrorMsg('Invalid JSON. Paste a Mode 2 FullViewingKey JSON exported from an Audren v2 vault.')
+      setErrorMsg('Invalid JSON. Paste a Mode 2 FullViewingKey JSON exported from an Audren vault.')
       return
     }
     try {
@@ -7420,7 +7419,7 @@ export function LiveWalletVault({
         setMergeFeeApproval(null)
       }
 
-      // Audren v2 requires positive amounts (> 0) for every active output:
+      // Circuit requires positive amounts (> 0) for every active output:
       // merges emit `outputMask = 0b101` (`cm0` merged note + `cm2` shielded relayer fee) when
       // a shielded fee is paid, or `outputMask = 0b001` (`cm0` only) when free/self-paid.
       const hasMergeShieldedFee = effectiveShieldedFee > 0n && Boolean(feeShieldedAddr)
@@ -10678,7 +10677,7 @@ export function LiveWalletVault({
   }
 
   /**
-   * Real on-chain Mode 1 Selective Disclosure verification (Audren v2):
+   * Real on-chain Mode 1 Selective Disclosure verification:
    * validates canonical BLS12-381 Poseidon2 note commitment, fetches the live `BundlePage`
    * (and matching `SiblingPage` if applicable), verifies program ownership & header fields,
    * and verifies via `verifySelectiveDisclosureAgainstOnchainBundle`.
@@ -11156,9 +11155,9 @@ export function LiveWalletVault({
       derivedCheck.spendSkBytes.fill(0)
       derivedCheck.nkBytes.fill(0)
       derivedCheck.xwingSeed.fill(0)
-      if (!restored.legacyV1Backup && !derivedMatchesBackup) {
+      if (!derivedMatchesBackup) {
         throw new Error(
-          'Vault backup identity mismatch: derived Audren v2 address does not match the authenticated backup address.',
+          'Vault backup identity mismatch: derived Audren address does not match the authenticated backup address.',
         )
       }
       const overrideTrimmed = restoreBirthdayInput.trim()
@@ -11259,9 +11258,7 @@ export function LiveWalletVault({
       setRestoreBirthdayInput('')
       setShowTopBackupPanel(false)
       setBackupStatus(
-        restored.legacyV1Backup
-          ? `Imported legacy Audren v1 backup seed into Audren v2 on ${restored.cluster}. Audren v2 derives fresh PQ addresses (aud1… / audpq1…) from this seed and does not hold retired v1 Pool #0 balances.`
-          : `Restored Audren v2 vault on ${restored.cluster} (birthday slot #${effectiveBirthday.toString()})`,
+        `Restored Audren vault on ${restored.cluster} (birthday slot #${effectiveBirthday.toString()})`,
       )
     } catch (err) {
       const msg = formatUserActionError(err)
@@ -11754,15 +11751,6 @@ export function LiveWalletVault({
           <button type="button" className="lv-mini-btn" onClick={resetGatewayToDefault}>
             Reset default
           </button>
-        </div>
-      )}
-
-      {rootHistoryMigrationInProgress && (
-        <div className="lv-notice-bar is-warn">
-          <AlertCircle size={15} />
-          <span style={{ flex: 1 }}>
-            Pool #0 GlobalRootHistory is initializing on {cluster}; deposits, sends, swaps, withdrawals, and note merges are paused until initialization completes. Retry shortly.
-          </span>
         </div>
       )}
 
@@ -12454,7 +12442,7 @@ export function LiveWalletVault({
                             <button
                               type="button"
                               className="lv-mini-btn"
-                              disabled={busy || poolSoftOrHardPaused || isWatchOnly || rootHistoryMigrationInProgress}
+                              disabled={busy || poolSoftOrHardPaused || isWatchOnly}
                               onClick={() =>
                                 handleBatchMergeNotes(m, {
                                   excludeNote: activeMintStr === m ? manualPreferredNote : null,
@@ -13503,7 +13491,7 @@ export function LiveWalletVault({
                       Boolean(depositAmountError) ||
                       Boolean(depositMemoCheck.error) ||
                       Boolean(depositCustomRecipientError) ||
-                      (connected ? mainnetEphemeralGateActive || rootHistoryMigrationInProgress : discovered.length === 0)
+                      (connected ? mainnetEphemeralGateActive : discovered.length === 0)
                     }
                     onClick={() => {
                       if (!connected) {
@@ -13626,7 +13614,7 @@ export function LiveWalletVault({
                       <button
                         type="button"
                         className="lv-mini-btn"
-                        disabled={busy || poolSoftOrHardPaused || isWatchOnly || rootHistoryMigrationInProgress}
+                        disabled={busy || poolSoftOrHardPaused || isWatchOnly}
                         onClick={() =>
                           void handleBatchMergeNotes(activeMintStr, {
                             excludeNote: manualPreferredNote,
@@ -13924,7 +13912,6 @@ export function LiveWalletVault({
                           !activeMintMeta.decimalsKnown ||
                           !sendRecipientCheck.valid ||
                           Boolean(sendMemoCheck.error) ||
-                          rootHistoryMigrationInProgress ||
                           Boolean(pendingInvoiceSend && pendingInvoiceSend.cluster === cluster)
                         }
                         onClick={() => {
@@ -14248,8 +14235,7 @@ export function LiveWalletVault({
                           cluster !== 'mainnet' ||
                           activeMintNotes.length === 0 ||
                           !activeMintMeta.decimalsKnown ||
-                          !swapQuoteMatches ||
-                          rootHistoryMigrationInProgress
+                          !swapQuoteMatches
                         }
                         onClick={() => {
                           if (needsBatchConsolidation) {
@@ -14432,8 +14418,7 @@ export function LiveWalletVault({
                           activeMintNotes.length === 0 ||
                           !activeMintMeta.decimalsKnown ||
                           !withdrawRecipient.trim() ||
-                          !withdrawAmount.trim() ||
-                          rootHistoryMigrationInProgress
+                          !withdrawAmount.trim()
                         }
                         onClick={() => {
                           if (needsBatchConsolidation) {
@@ -14728,8 +14713,7 @@ export function LiveWalletVault({
                         isWatchOnly ||
                         cluster !== 'mainnet' ||
                         kaminoNotes.length === 0 ||
-                        !kaminoAmount.trim() ||
-                        rootHistoryMigrationInProgress
+                        !kaminoAmount.trim()
                       }
                       onClick={() => {
                         if (needsKaminoBatchConsolidation) {
@@ -15147,7 +15131,7 @@ export function LiveWalletVault({
                               <button
                                 type="button"
                                 className="lv-mini-btn"
-                                disabled={busy || poolSoftOrHardPaused || isWatchOnly || rootHistoryMigrationInProgress}
+                                disabled={busy || poolSoftOrHardPaused || isWatchOnly}
                                 onClick={() =>
                                   void handleBatchMergeNotes(activeMintStr, {
                                     excludeNote: manualPreferredNote,
@@ -15558,7 +15542,7 @@ export function LiveWalletVault({
       <div className="lv-notice-bar is-warn">
         <AlertCircle size={15} />
         <span style={{ flex: 1 }}>
-          <span className="lv-strong">Audren v{AUDREN.version} (SDK v{AUDREN.publishedSdkVersion} on {cluster}):</span> Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality for supported recipient memos, and classical BLS12-381 spend soundness. 192 B BLS12-381 Groth16 (27,166 R1CS) · Zcash phase1radix2m15 Phase-1 + self-contained Phase-2 ceremony (<code>{shortHash(AUDREN.pkCompressedSha256, 8, 6)}</code>) · Program ID:{' '}
+          <span className="lv-strong">Audren v{AUDREN.version} (SDK v{AUDREN.publishedSdkVersion} on {cluster}):</span> Hash-based note ownership, hybrid post-quantum confidentiality for supported recipient memos, and classical BLS12-381 spend soundness. 192 B BLS12-381 Groth16 (27,166 R1CS) · Zcash phase1radix2m15 Phase-1 + self-contained Phase-2 ceremony (<code>{shortHash(AUDREN.pkCompressedSha256, 8, 6)}</code>) · Program ID:{' '}
           <a href={solscanAddress(AUDREN.programId, cluster)} target="_blank" rel="noreferrer" className="mono" style={{ textDecoration: 'underline' }}>
             {shortHash(AUDREN.programId, 8, 6)}
           </a>

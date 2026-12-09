@@ -1547,7 +1547,7 @@ export function Mode3HoldingsPanel({
         typeof mintRaw !== 'string'
       ) {
         throw new Error(
-          'Paste a valid Audren v2 Mode 1 SelectiveDisclosureProof JSON (with poolId, bundleIndex, slotInBundle, recipientSpendPkHex, mint, amount, tweakHex, effectiveBlindingHex, stealthOwnerHex, commitmentHex).',
+          'Paste a valid Audren Mode 1 SelectiveDisclosureProof JSON (with poolId, bundleIndex, slotInBundle, recipientSpendPkHex, mint, amount, tweakHex, effectiveBlindingHex, stealthOwnerHex, commitmentHex).',
         )
       }
       const parseStrictU64 = (v: unknown, label: string): bigint => {

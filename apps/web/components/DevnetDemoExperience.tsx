@@ -296,7 +296,7 @@ function buildOfflineSingleNoteState(
   store.authenticateNotesWithFvk(fvk, treeRaw, rootHistory)
   const ownedNote = store.unspentNotes()[0]
   if (!ownedNote) {
-    throw new Error('Failed to build local offline Audren v2 sandbox note')
+    throw new Error('Failed to build local offline Audren sandbox note')
   }
   return {
     store,
@@ -457,7 +457,6 @@ export function DevnetDemoExperience() {
   const [devnetRelayerAddress, setDevnetRelayerAddress] = useState<string | null>(null)
   const [devnetPoolLoaded, setDevnetPoolLoaded] = useState(false)
   const [devnetFaucetEmpty, setDevnetFaucetEmpty] = useState(false)
-  const [devnetRootHistoryMigrating, setDevnetRootHistoryMigrating] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
 
@@ -583,13 +582,11 @@ export function DevnetDemoExperience() {
           typeof d?.faucetLamports === 'number' && d.faucetLamports < 6_000_000,
         )
         setDevnetPoolLoaded(true)
-        setDevnetRootHistoryMigrating(Boolean(d?.initialized && !d?.rootHistory))
       })
       .catch(() => {
         if (!active) return
         setDevnetRelayerAvailable(false)
         setDevnetRelayerAddress(null)
-        setDevnetRootHistoryMigrating(false)
         setDevnetPoolLoaded(true)
       })
     return () => {
@@ -613,13 +610,6 @@ export function DevnetDemoExperience() {
     if (poolRes?.ok) {
       const pool = (await poolRes.json().catch(() => null)) as DevnetPoolSnapshot | null
       if (pool?.relayerAddress) setDevnetRelayerAddress(pool.relayerAddress)
-      if (pool?.initialized && !pool.rootHistory) {
-        setDevnetRootHistoryMigrating(true)
-        throw new Error('Pool #0 GlobalRootHistory is initializing; retry shortly')
-      }
-      if (pool?.rootHistory) {
-        setDevnetRootHistoryMigrating(false)
-      }
     }
     const fvk = exportFullViewingKey(activeKeys)
     const store = existingStore ?? new CompactWalletStore(0)
@@ -708,10 +698,6 @@ export function DevnetDemoExperience() {
       sandboxMode3Proving ||
       sandboxMode3Verifying
     ) {
-      return
-    }
-    if (broadcastDevnet && devnetRootHistoryMigrating) {
-      setErrorMsg('Pool #0 GlobalRootHistory is initializing; retry shortly')
       return
     }
     const startEpoch = ++sandboxEpochRef.current
@@ -807,13 +793,6 @@ export function DevnetDemoExperience() {
           preDepositSlot = pool.currentSlot
         }
         if (pool?.relayerAddress) setDevnetRelayerAddress(pool.relayerAddress)
-        if (pool?.initialized && !pool.rootHistory) {
-          setDevnetRootHistoryMigrating(true)
-          throw new Error('Pool #0 GlobalRootHistory is initializing; retry shortly')
-        }
-        if (pool?.rootHistory) {
-          setDevnetRootHistoryMigrating(false)
-        }
       }
       if (!pendingDepositIdemKeyRef.current) {
         const rand = crypto.getRandomValues(new Uint8Array(12))
@@ -844,9 +823,6 @@ export function DevnetDemoExperience() {
       }
       if (sandboxEpochRef.current !== startEpoch) return
       if (!res.ok || !j.signature || !j.memoB64 || !j.bundleIndex) {
-        if (j.error?.includes('GlobalRootHistory')) {
-          setDevnetRootHistoryMigrating(true)
-        }
         if (j.signature) {
           pendingDepositStoreRef.current = new CompactWalletStore(
             0,
@@ -933,10 +909,6 @@ export function DevnetDemoExperience() {
     ) {
       return
     }
-    if (broadcastLiveTransact && devnetRootHistoryMigrating) {
-      setErrorMsg('Pool #0 GlobalRootHistory is initializing; retry shortly')
-      return
-    }
     const startEpoch = sandboxEpochRef.current
     setProving(true)
     setErrorMsg(null)
@@ -953,13 +925,6 @@ export function DevnetDemoExperience() {
           const poolRes = await fetch('/api/devnet/pool')
           const pool = (await poolRes.json().catch(() => ({}))) as DevnetPoolSnapshot
           if (sandboxEpochRef.current !== startEpoch) return
-          if (poolRes.ok && pool.initialized && !pool.rootHistory) {
-            setDevnetRootHistoryMigrating(true)
-            throw new Error('Devnet Pool #0 is syncing; retry in a moment')
-          }
-          if (poolRes.ok && pool.rootHistory) {
-            setDevnetRootHistoryMigrating(false)
-          }
           if (!poolRes.ok || !pool.initialized || !pool.relayerAddress) {
             throw new Error(
               pool.error ??
@@ -999,7 +964,7 @@ export function DevnetDemoExperience() {
       const transferPid = sandboxMemoText.trim() ? encodePaymentId(sandboxMemoText.trim()) : undefined
       // Output 0: third-party recipient via hybrid PQ X-Wing (kemMask bit 0)
       const m0 = encryptNoteMemo(recKeys.fullAddress, sendAmt, mintBytes, transferPid)
-      // Output 1: sender change via PQ symmetric nk self-memo; Output 2: inactive dummy (v2 requires amount > 0 for active outputs)
+      // Output 1: sender change via PQ symmetric nk self-memo; Output 2: inactive dummy (circuit requires amount > 0 for active outputs)
       const m1 = encryptSelfNoteMemo(fvk, changeAmt, mintBytes)
       const memos = [m0.memoEntry, m1.memoEntry]
       const memosConcat = new Uint8Array(m0.memoEntry.byteLength * 2)
@@ -1574,17 +1539,7 @@ export function DevnetDemoExperience() {
               </div>
             </div>
 
-            {devnetRootHistoryMigrating && (
-              <div className="lv-notice-bar is-warn" role="status">
-                <AlertCircle size={15} />
-                <span style={{ flex: 1 }}>
-                  Devnet Pool #0 is syncing right now; live Devnet deposits and relayed spends are
-                  temporarily paused while Offline WASM sandbox proving remains available.
-                </span>
-              </div>
-            )}
-
-            {devnetRelayerAvailable && devnetFaucetEmpty && !devnetRootHistoryMigrating && (
+            {devnetRelayerAvailable && devnetFaucetEmpty && (
               <div className="lv-notice-bar is-warn" role="status">
                 <AlertCircle size={15} />
                 <span style={{ flex: 1 }}>
@@ -1787,7 +1742,7 @@ export function DevnetDemoExperience() {
                       )}
                     </div>
                     <div className="lv-unlock-actions" style={{ marginTop: '0.75rem' }}>
-                      {(!devnetPoolLoaded || (devnetRelayerAvailable && !devnetRootHistoryMigrating && !devnetFaucetEmpty)) && (
+                      {(!devnetPoolLoaded || (devnetRelayerAvailable && !devnetFaucetEmpty)) && (
                         <button
                           type="button"
                           className="btn-primary lv-submit-btn"
@@ -1831,7 +1786,7 @@ export function DevnetDemoExperience() {
                       )}
                       <button
                         type="button"
-                        className={`${!devnetPoolLoaded || (devnetRelayerAvailable && !devnetRootHistoryMigrating && !devnetFaucetEmpty) ? 'btn-secondary' : 'btn-primary'} lv-submit-btn`}
+                        className={`${!devnetPoolLoaded || (devnetRelayerAvailable && !devnetFaucetEmpty) ? 'btn-secondary' : 'btn-primary'} lv-submit-btn`}
                         disabled={
                           !keys ||
                           Boolean(sandboxMemoCheck.error) ||
@@ -1988,7 +1943,6 @@ export function DevnetDemoExperience() {
                     <div className="lv-unlock-actions">
                       {sandboxNote?.isLiveDevnet &&
                         devnetRelayerAvailable &&
-                        !devnetRootHistoryMigrating &&
                         !devnetFaucetEmpty && (
                           <button
                             type="button"
@@ -2111,7 +2065,6 @@ export function DevnetDemoExperience() {
                         className={`${
                           sandboxNote?.isLiveDevnet &&
                           devnetRelayerAvailable &&
-                          !devnetRootHistoryMigrating &&
                           !devnetFaucetEmpty
                             ? 'btn-secondary'
                             : 'btn-primary'
@@ -2189,7 +2142,7 @@ export function DevnetDemoExperience() {
                           <div className="lv-balance-row">
                             <div>
                               <span className="lv-row-title">Proof wire bytes (pi_a || pi_b || pi_c)</span>
-                              <span className="mono">{proofArtifact.proofBytes} bytes · BLS12-381 SIMD-0388 pairing ready</span>
+                              <span className="mono">{proofArtifact.proofBytes} bytes · BLS12-381</span>
                             </div>
                             <code className="mono">{shortHash(proofArtifact.proofHex, 12, 10)}</code>
                           </div>

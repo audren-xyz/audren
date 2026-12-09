@@ -1,6 +1,6 @@
-# Audren v2 Program IDLs, Metadata & Zero-Drift Verifier
+# Audren Program IDLs, Metadata & Zero-Drift Verifier
 
-Complete, machine-verified Interface Definition Languages (IDLs), canonical on-chain security metadata, and the repo-wide zero-drift + **Artifact-Level Zero-BN254 CI Gate** verifier for Audren v2 (`v2.0.0`, `PROTOCOL_VERSION = 2`).
+Complete, machine-verified Interface Definition Languages (IDLs), canonical on-chain security metadata, and the repo-wide zero-drift CI verifier for Audren (`v2.0.0`, `PROTOCOL_VERSION = 2`).
 
 ## Published & Generated Files
 
@@ -23,7 +23,7 @@ import { AUDREN_CODAMA_IDL, AUDREN_ANCHOR_IDL } from "@audren-xyz/sdk/idl";
 
 > **Direct IDL vs. Prover/Raw Framing Scope:** Fixed-header instructions — `InitPool` (`0x10`), `OpenPage` (`0x11`), non-KEM `Deposit` (`0x12` without `DEPOSIT_FLAG_KEM_CAPSULE`), `RegisterKemKey` (`0x13`), `SetPaused` (`0x16`), `TripSoundnessCanary` (`0x18`), and `ArchiveRoot` (`0x19`) — match the Anchor and Codama fixed args byte-for-byte. Instructions carrying unprefixed variable-length trailing payloads — KEM `Deposit` (`optional_kem_ct` 1,120 B), `UpdatePool` (`0x17` action payloads), shielded `Transact` (`0x14`), and `ExecViaEscrow` (`0x15`, which also require local BLS12-381 Groth16 proving) — use raw Pinocchio trailing bytes (no Borsh `u32` length prefix) as specified in [`docs/WIRE_STABILITY.md`](../docs/WIRE_STABILITY.md) and implemented across all 4 official SDKs. For on-chain Solana program CPI, `#![no_std]` [`crates/audren-cpi`](../crates/audren-cpi/README.md) provides zero-allocation encoders & Pinocchio wrappers specifically for the 5 CPI-supported instructions (`OpenPage 0x11`, `Deposit 0x12`, `RegisterKemKey 0x13`, `Transact 0x14`, and `ArchiveRoot 0x19`; nested `ExecViaEscrow` and governance instructions are intentionally excluded from CPI).
 
-## Regenerating & Running the Zero-Drift + Zero-BN254 Verifier
+## Regenerating & Running the Zero-Drift Verifier
 
 ```bash
 python3 idl/generate-idl.py
@@ -32,12 +32,12 @@ python3 idl/verify-idl.py
 
 `idl/verify-idl.py` runs on every CI build (`Zero-Drift & Docs Verification`):
 1. Byte-for-byte freshness of all 5 IDL JSONs and `packages/sdk/src/idl.ts`.
-2. Exact 10 v2 instruction tags (`0x10..=0x19`), 42 error codes (`6000..=6041`), 14 fixed `AUDQ*` account layouts (Codama & Anchor round-trip sizing), and 18 `audren_pq1_*` PDA seeds.
+2. Exact 10 instruction tags (`0x10..=0x19`), 42 error codes (`6000..=6041`), 14 fixed `AUDQ*` account layouts (Codama & Anchor round-trip sizing), and 18 `audren_pq1_*` PDA seeds.
 3. Unified release version alignment (`2.0.0`) across all Rust, TypeScript, and Kotlin manifests + `idl/security.json` + embedded `.security.txt`.
 4. Verifiable build toolchain pins (`rust-toolchain.toml`, `scripts/build-sbf.py`, `scripts/upgrade-program.sh`, `program/Cargo.toml`, `tests/mock-*/Cargo.toml`, `.github/workflows/ci.yml`).
 5. Cross-layer wire constant & `JUPITER_CPI_EXCLUDED_DEXES` (4 layers) parity.
 6. Byte-identical BLS12-381 `.pk`, `.upk`, `.wasm`, `ceremony/transcript.json`, `program/src/vk_generated.rs` (`VK_IS_CEREMONY_FROZEN = true`), mechanical 52-peak + 17-direct VerifyingKey parity with `packages/sdk/src/vk-constants.ts`, and WASM/UPK/worker `?v=` cache-buster pins.
-7. `apps/web/lib/protocol.ts`, `docs/DEPLOYMENTS.md`, `docs/CRYPTOGRAPHIC_RESPONSE.md`, `apps/web/public/llms*.txt`, `spec/test-vectors.json` v2, all `124` UniFFI Swift/Kotlin exports + `21` `<REDACTED>` overrides, and the **Artifact-Level Zero-BN254 CI Gate** (manifests, lockfiles, source, `audren_circuits.wasm`, and `audren.so`).
+7. `apps/web/lib/protocol.ts`, `docs/DEPLOYMENTS.md`, `docs/CRYPTOGRAPHIC_RESPONSE.md`, `apps/web/public/llms*.txt`, `spec/test-vectors.json`, all `124` UniFFI Swift/Kotlin exports + `21` `<REDACTED>` overrides, and artifact-level supply-chain hygiene across manifests, lockfiles, source, `audren_circuits.wasm`, and `audren.so`.
 
 ## On-Chain Solana Program Metadata (`ProgM6JCCvbYkfKqJYHePx4xxSUSqJp7rh8Lyv7nk7S`)
 

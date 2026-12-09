@@ -5,9 +5,9 @@ Read the root [`AGENTS.md`](../../AGENTS.md) first. On-chain wire layouts and co
 ## 1. Runtime & Build Invariants
 
 - **Engines & lockfile pin:** Requires **Node `>= 22`** and **`pnpm 10`** (all relative ESM imports in `src/` use `.js` specifiers). Use `CI=1 npx --yes pnpm@10 ...` when updating lockfiles on hosts with pnpm 11.
-- **Zero-BN254 Gate:** `packages/sdk/package.json`, `packages/sdk/pnpm-lock.yaml`, `packages/sdk/src/**`, and `packages/sdk/wasm/audren_circuits.wasm` MUST contain ZERO BN254 dependencies or symbols (enforced by `python3 idl/verify-idl.py`). All off-chain curve operations use `@noble/curves/bls12-381` and `@noble/post-quantum` (`ml_kem768` for X-Wing `draft-connolly-cfrg-xwing-kem-11`).
+- **Pure BLS12-381 + X-Wing Dependencies:** All off-chain curve and KEM operations use `@noble/curves/bls12-381` and `@noble/post-quantum` (`ml_kem768` for X-Wing `draft-connolly-cfrg-xwing-kem-11`), enforced mechanically by `python3 idl/verify-idl.py`.
 - **Published npm package & local `dist/` consumers:**
-  - Published publicly on npm as [`@audren-xyz/sdk@2.0.0`](https://www.npmjs.com/package/@audren-xyz/sdk) (org `@audren-xyz`, Apache-2.0).
+  - Published publicly on npm as [`@audren-xyz/sdk@2.0.1`](https://www.npmjs.com/package/@audren-xyz/sdk) (org `@audren-xyz`, Apache-2.0).
   - Downstream apps — **`apps/web`**, **`apps/relay`**, standalone **[`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)**, and **[`audren-xyz/examples`](https://github.com/audren-xyz/examples)** — consume the **published** `@audren-xyz/sdk` from npm.
   - Local repo scripts (`scripts/upgrade-program.sh`, `scripts/live-cluster-e2e.mjs`) and `cross_sdk_litesvm` import local `packages/sdk/dist/*.js` directly, so always run `CI=1 npx --yes pnpm@10 --dir packages/sdk build` first.
 - **Tree-shaking boundary:** Keep `"sideEffects": false` in `package.json` and keep `AUDREN_CODAMA_IDL` / `AUDREN_ANCHOR_IDL` on `@audren-xyz/sdk/idl` (NOT re-exported from `src/index.ts`).

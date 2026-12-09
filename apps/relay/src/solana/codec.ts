@@ -273,7 +273,7 @@ export function buildCloseTokenAccountIx(params: {
 }
 
 // ============================================================================
-// Solana Transaction Version 1 (SIMD-0385 / 0x81) Single-Transaction Compiler
+// Solana Transaction Version 1 (0x81) Single-Transaction Compiler
 // Verified byte-for-byte against solana-core 4.4.0 (4,096 B / 64 accounts)
 // ============================================================================
 

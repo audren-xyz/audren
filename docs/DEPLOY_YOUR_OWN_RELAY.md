@@ -1,10 +1,10 @@
 # Deploy Your Own Audren Gateway (`audren-gateway/v1`)
 
-Audren v2 is **100% gateway-agnostic** and **zero-crank**. Users can submit single Transaction v1 (`0x81`, `<= 4,096 B`) self-paid spends directly from their own wallet (or a one-time burner wallet) with zero intermediaries, use a hosted reference gateway, or point any wallet or SDK at an independent operator's **Audren Gateway**.
+Audren is **100% gateway-agnostic** and **zero-crank**. Users can submit single Transaction v1 (`0x81`, `<= 4,096 B`) self-paid spends directly from their own wallet (or a one-time burner wallet) with zero intermediaries, use a hosted reference gateway, or point any wallet or SDK at an independent operator's **Audren Gateway**.
 
-> **Cryptographic Posture:** Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality for supported recipient memos, and classical BLS12-381 spend soundness.
+> **Cryptographic Posture:** Hash-based note ownership, hybrid post-quantum confidentiality for supported recipient memos, and classical BLS12-381 spend soundness.
 
-A Gateway acts purely as an optional **Solana fee payer / cosigner** (`accounts[0]`) for Audren v2 `Transact` (`0x14`) and `ExecViaEscrow` (`0x15`) transactions, separating the user's public wallet from the on-chain fee-payer field so users can transact with zero SOL. Gateways **never** receive user spending keys or user viewing keys, **never** take custody of user funds, and **never** require DEX aggregator API keys (wallets route Jupiter, DFlow, OKX, Titan, Bedrock, and bloXroute via `AudrenSwapRouter` and compose DeFi CPIs via `prepareExecViaEscrowAction`).
+A Gateway acts purely as an optional **Solana fee payer / cosigner** (`accounts[0]`) for Audren `Transact` (`0x14`) and `ExecViaEscrow` (`0x15`) transactions, separating the user's public wallet from the on-chain fee-payer field so users can transact with zero SOL. Gateways **never** receive user spending keys or user viewing keys, **never** take custody of user funds, and **never** require DEX aggregator API keys (wallets route Jupiter, DFlow, OKX, Titan, Bedrock, and bloXroute via `AudrenSwapRouter` and compose DeFi CPIs via `prepareExecViaEscrowAction`).
 
 The standalone, non-opinionated Gateway reference implementation (`@audren-xyz/gateway-core@2.0.0`), normative specification (`spec/gateway-v1.md` + `spec/openapi.yaml`), signed OFAC screening publisher (`@audren-xyz/gateway-screening-publisher`), and 24-check conformance CLI (`@audren-xyz/gateway-conformance`) live in **[`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)**.
 
@@ -18,7 +18,7 @@ The standalone, non-opinionated Gateway reference implementation (`@audren-xyz/g
 | Hosted references | `https://gateway.audren.xyz` (Mainnet, `AUDREN_DEFAULT_GATEWAY_URL`), `https://devnet-gateway.audren.xyz` (Devnet, `AUDREN_DEFAULT_DEVNET_GATEWAY_URL`) | Un-deployed open-source multi-cluster template |
 | Commercial fee models | All 4 (`free`, `onchain`, `offchain`, `hybrid`) + cold `FEE_OWNER_PUBKEY` | Hybrid self-paying + bounded sponsorship |
 | Compliance & VIP hooks | Built-in opt-in GeoIP, API-Key/JWKS JWT, signed R2 OFAC screening, no-raw-IP audit, + Mode 3 pure-JS BLS12-381 VIP holdings gate | Core firewall & anti-abuse only |
-| Audren v2 firewall | `audren_pq1_*` PDAs (`rootsPda = CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY`), tags `0x14`/`0x15` (legacy v1 rejected), lifted v2 CU budgets (`<= 1,400,000 CU`), 2-capsule X-Wing `cm2` fee verification | Matching v2 core firewall |
+| Audren firewall | `audren_pq1_*` PDAs (`rootsPda = CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY`), tags `0x14`/`0x15`, calibrated CU budgets (`<= 1,400,000 CU`), 2-capsule X-Wing `cm2` fee verification | Matching core firewall |
 
 ---
 
@@ -31,7 +31,7 @@ The standalone, non-opinionated Gateway reference implementation (`@audren-xyz/g
 ## Post-Quantum & Cryptographic Hardening for Gateway Operators
 
 - **Hybrid PQ edge transport (`TLS 1.3 + X25519MLKEM768`) & non-P-256 CA chain:** Enforce **Minimum TLS Version = `1.3`** and **Always Use HTTPS** (closing TLS 1.2 `kRSA`), verify `X25519MLKEM768` (RFC 10024) negotiates, and route Cloudflare Workers via **Workers Routes (`<host>/*` + proxied `AAAA 100::`)** over Let's Encrypt Universal SSL (`YE2` `P-384` intermediate) rather than Workers Custom Domain `WE1` (`P-256` intermediate) ahead of Chrome's **March 15, 2027** `P-256` CA distrust deadline.
-- **`VaultGuard` pre-flight & governance isolation:** The v2 Core Firewall requires canonical writable `VaultGuard` PDAs (`audren_pq1_guard`) on public withdrawals and `ExecViaEscrow`, pre-flights per-mint rolling outflow caps (`429 OUTFLOW_CAP_EXCEEDED`), and rejects `InitPool` (`0x10`), `Deposit` (`0x12`), `RegisterKemKey` (`0x13`), `SetPaused` (`0x16`), `UpdatePool` (`0x17`), `TripSoundnessCanary` (`0x18`), and `ArchiveRoot` (`0x19`) from relayed traffic.
+- **`VaultGuard` pre-flight & governance isolation:** The Core Firewall requires canonical writable `VaultGuard` PDAs (`audren_pq1_guard`) on public withdrawals and `ExecViaEscrow`, pre-flights per-mint rolling outflow caps (`429 OUTFLOW_CAP_EXCEEDED`), and rejects `InitPool` (`0x10`), `Deposit` (`0x12`), `RegisterKemKey` (`0x13`), `SetPaused` (`0x16`), `UpdatePool` (`0x17`), `TripSoundnessCanary` (`0x18`), and `ArchiveRoot` (`0x19`) from relayed traffic.
 - **Auth algorithm policy (`T1` vs. `T3`):** Prefer **`AUTH_MODE="apikey"`** (constant-time `SHA-256`, zero ECC) under any 256-bit ECC advisory (such as NSA `PP-26-4956`), keep cold revenue in `FEE_OWNER_PUBKEY`, rotate hot `RELAYER_SECRETS_JSON` keys with dual-key overlap, and register Solana Native Recovery Keys (targeted March 31, 2027) once active. Full guide: [`docs/CRYPTOGRAPHIC_RESPONSE.md`](./CRYPTOGRAPHIC_RESPONSE.md).
 
 ---

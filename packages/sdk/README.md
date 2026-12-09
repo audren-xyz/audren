@@ -1,8 +1,8 @@
-# `@audren-xyz/sdk` (`v2.0.0`) — Audren v2 TypeScript SDK
+# `@audren-xyz/sdk` (`v2.0.1`) — Audren TypeScript SDK
 
-Official Apache-2.0 TypeScript ESM SDK for Audren v2 (`PROTOCOL_VERSION = 2`, Program ID `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`) — zero BN254 across every export, lockfile entry, and WASM binary.
+Official Apache-2.0 TypeScript ESM SDK for Audren (`PROTOCOL_VERSION = 2`, Program ID `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`).
 
-> **Cryptographic Posture:** Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality for supported recipient memos, and classical BLS12-381 spend soundness. See [`docs/CRYPTOGRAPHIC_RESPONSE.md`](../../docs/CRYPTOGRAPHIC_RESPONSE.md).
+> **Cryptographic Posture:** Hash-based note ownership, hybrid post-quantum confidentiality for supported recipient memos, and classical BLS12-381 spend soundness. See [`docs/CRYPTOGRAPHIC_RESPONSE.md`](../../docs/CRYPTOGRAPHIC_RESPONSE.md).
 
 ## Subpath Exports
 
@@ -14,7 +14,7 @@ Official Apache-2.0 TypeScript ESM SDK for Audren v2 (`PROTOCOL_VERSION = 2`, Pr
 ## Install & Verify
 
 ```bash
-npm install @audren-xyz/sdk@2.0.0
+npm install @audren-xyz/sdk@2.0.1
 ```
 
 ```bash

@@ -1,9 +1,9 @@
 /**
  * End-to-end cryptographic & WASM prover audit check for `apps/web`.
  *
- * Verifies local key derivation, BIP-350 Bech32m `aud1...` address checksums,
- * versioned 72 B AEAD (106 B SoA) memo encryption/decryption, 4-ary Depth-20 Merkle path,
- * real WASM BN254 Groth16 proving for `Transact` (`Tag 5`), and Mode 1 selective disclosure.
+ * Verifies local key derivation, BIP-350 Bech32m `aud1...` / `audpq1...` address checksums,
+ * versioned 72 B AEAD (106 B SoA) memo + X-Wing encryption/decryption, unified H = 26 forest path,
+ * real WASM BLS12-381 Groth16 proving for `Transact` (`Tag 0x14`), and Mode 1 selective disclosure.
  */
 
 import { ed25519 } from '@noble/curves/ed25519.js'
@@ -316,7 +316,7 @@ async function main() {
   for (const cluster of ['mainnet', 'devnet'] as const) {
     const altMap = getPool0LookupTable(cluster)
     if (Object.keys(altMap).length !== 0) {
-      throw new Error(`Audren v2 must not attach stale v1 Pool #0 ALTs on ${cluster}`)
+      throw new Error(`Pool #0 must not attach static ALTs on ${cluster}`)
     }
   }
   const workerSrc = await readFile(resolve(process.cwd(), 'public/wasm/prover-worker.js'), 'utf8')
@@ -663,7 +663,7 @@ async function main() {
     if (res22.status !== 200) {
       throw new Error(`Expected 200 for canonical 22-byte OpenPage on /api/rpc/send, got ${res22.status}`)
     }
-    // Round 8 regression: spoofed RPC signature MUST return 504 pending with localSig (never 200)
+    // Regression: spoofed RPC signature MUST return 504 pending with localSig (never 200)
     globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
       const rpcBody = JSON.parse(String(init?.body ?? '{}')) as { method?: string }
       if (rpcBody.method === 'getGenesisHash') {
@@ -704,7 +704,7 @@ async function main() {
         `Expected 504 with localSig on mismatched sendTransaction result, got ${resSpoofed.status} ${JSON.stringify(spoofedJson)}`,
       )
     }
-    // Round 8 regression: AlreadyProcessed (-32002) MUST return 503 BROADCAST_AMBIGUOUS with localSig (NOT 422 broadcasted:false)
+    // Regression: AlreadyProcessed (-32002) MUST return 503 BROADCAST_AMBIGUOUS with localSig (NOT 422 broadcasted:false)
     globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
       const rpcBody = JSON.parse(String(init?.body ?? '{}')) as { method?: string }
       if (rpcBody.method === 'getGenesisHash') {
@@ -753,7 +753,7 @@ async function main() {
         `Expected 503 BROADCAST_AMBIGUOUS on AlreadyProcessed, got ${resAlready.status} ${JSON.stringify(alreadyJson)}`,
       )
     }
-    // Round 8 regression: getGenesisHash JSON-RPC error on primary MUST fail over to fallback URL
+    // Regression: getGenesisHash JSON-RPC error on primary MUST fail over to fallback URL
     let fallbackUsed = false
     globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
       const urlStr = String(url)
@@ -807,7 +807,7 @@ async function main() {
         `Expected 200 failover when primary getGenesisHash returns JSON-RPC error, got ${resFailover.status} fallbackUsed=${fallbackUsed}`,
       )
     }
-    // Round 8 regression: explicit empty/null cluster MUST return 400 INVALID_CLUSTER
+    // Regression: explicit empty/null cluster MUST return 400 INVALID_CLUSTER
     const resEmptyClusterQuery = await webWorker.fetch(
       new Request('https://audren.xyz/api/rpc/blockhash?cluster=', { method: 'GET' }),
       envWithDummyRpc,
@@ -1628,7 +1628,7 @@ async function main() {
     if (restoredBackup.cluster !== 'mainnet' || restoredBackup.birthdaySlot !== 1234n || restoredBackup.seed.byteLength !== 32) {
       throw new Error('Valid vault backup round-trip failed')
     }
-    // Round 1 audit: explicit non-zero birthdaySlot must NOT be clobbered when birthdaySlots[cluster] is 0n
+    // Explicit non-zero birthdaySlot must NOT be clobbered when birthdaySlots[cluster] is 0n
     const nonClobberBackup = await exportEncryptedVaultBackup({
       seed: new Uint8Array(32).fill(9),
       audrenAddress: keys.address,
@@ -2218,7 +2218,7 @@ async function main() {
     }
   }
 
-  // Round 9 regressions:
+  // Additional RPC broadcast & cluster-guard regressions:
   // (a) Wrong-cluster genesis hash on READ routes (/api/rpc/accounts) MUST fail closed 503 RPC_CLUSTER_MISMATCH
   // (b) All-URLs-failed-genesis on /api/rpc/send MUST return pre-broadcast broadcasted: false (NOT timedOut/pending)
   {
@@ -2311,7 +2311,7 @@ async function main() {
   }
 
   console.log(
-    `Audren v2.0.0 full BLS12-381 + X-Wing + RedundantForest + Bech32m + Tx v1 (${v0Wire.byteLength} B) + Worker CSRF/headers/OpenPage22/Layer1-Screening/Lighthouse/Kamino-DeFi/6-Aggregator-Router + VaultStorage-nkPq1 + WASM prover audit PASSED (192 B BLS12-381 Groth16 in ${ms} ms)`,
+    `Audren full BLS12-381 + X-Wing + RedundantForest + Bech32m + Tx v1 (${v0Wire.byteLength} B) + Worker CSRF/headers/OpenPage22/Layer1-Screening/Lighthouse/Kamino-DeFi/6-Aggregator-Router + VaultStorage-nkPq1 + WASM prover audit PASSED (192 B BLS12-381 Groth16 in ${ms} ms)`,
   )
 }
 

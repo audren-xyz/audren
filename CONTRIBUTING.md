@@ -1,6 +1,6 @@
 # Contributing to Audren
 
-Thank you for your interest in contributing to Audren v2 (`v2.0.0`). Every pull request is verified automatically in CI across on-chain program layouts, IDLs, the **Artifact-Level Zero-BN254 CI Gate**, all 4 SDKs, relayer policy, web zero-slop/SEO gates, and documentation.
+Thank you for your interest in contributing to Audren (`v2.0.0`). Every pull request is verified automatically in CI across on-chain program layouts, IDLs, all 4 SDKs, relayer policy, web checks, and documentation.
 
 ## Before You Start
 
@@ -15,7 +15,7 @@ Thank you for your interest in contributing to Audren v2 (`v2.0.0`). Every pull 
 Requires Rust `1.97.1` (`rust-toolchain.toml`), Python `>= 3.11`, Node `22+`, and `pnpm 10` (plus JDK `21` + Gradle `9.7.1` for Kotlin, and macOS 13+ / Swift `5.10` for Swift).
 
 ```bash
-# 1. Zero-drift + Artifact-Level Zero-BN254 verifier & script syntax checks
+# 1. Zero-drift verifier & script syntax checks
 python3 idl/verify-idl.py
 for s in scripts/upgrade-program.sh scripts/build-mobile-sdks.sh; do bash -n "$s"; done
 python3 -m py_compile scripts/build-sbf.py idl/generate-idl.py idl/verify-idl.py

@@ -226,7 +226,7 @@ const PEER_COMPARISONS: readonly PeerComparison[] = [
       },
       {
         label: 'Proving & state discovery',
-        text: 'Helius Privacy Rings depends on a Photon indexer (self-hostable), a permissioned Forester for tree maintenance, and local or remote GPU proving. Audren v2 proves locally from one frozen BLS12-381 key (8.11 MB compressed / 16.21 MB uncompressed) and syncs directly from ordinary Solana RPC with zero indexer and zero Forester (at the cost of downloading full pages as the pool grows).',
+        text: 'Helius Privacy Rings depends on a Photon indexer (self-hostable), a permissioned Forester for tree maintenance, and local or remote GPU proving. Audren proves locally from one frozen BLS12-381 key (8.11 MB compressed / 16.21 MB uncompressed) and syncs directly from ordinary Solana RPC with zero indexer and zero Forester (at the cost of downloading full pages as the pool grows).',
       },
       {
         label: 'DeFi composability',
@@ -255,11 +255,11 @@ const PEER_COMPARISONS: readonly PeerComparison[] = [
   {
     tag: 'Per-asset Merkle pools',
     name: 'Audren vs. Privacy Cash',
-    lead: 'Both use local Groth16 proofs for existing Solana assets, while Audren v2 eliminates BN254 completely (BLS12-381 + 1-tx X-Wing PQ recipient memos) and unifies all assets into one forest with atomic DeFi CPIs.',
+    lead: 'Both use local Groth16 proofs for existing Solana assets, while Audren uses BLS12-381 proofs with 1-tx X-Wing PQ recipient memos and unifies all assets into one forest with atomic DeFi CPIs.',
     comparisons: [
       {
         label: 'Anonymity pool scope',
-        text: 'Privacy Cash separates liquidity into one Merkle tree per supported asset. Audren v2 merges SOL, classic SPL, and transferable Token-2022 into one unified H = 26 Regular Redundant Binary Forest (100.66M bundle capacity) so activity across assets shares one global pool.',
+        text: 'Privacy Cash separates liquidity into one Merkle tree per supported asset. Audren merges SOL, classic SPL, and transferable Token-2022 into one unified H = 26 Regular Redundant Binary Forest (100.66M bundle capacity) so activity across assets shares one global pool.',
       },
       {
         label: 'DeFi execution',
@@ -298,7 +298,7 @@ const PEER_COMPARISONS: readonly PeerComparison[] = [
       },
       {
         label: 'Proof system & setup',
-        text: 'Monero uses ring signatures with no trusted setup and Zcash Orchard uses Halo 2 with no trusted setup. Audren v2 uses one frozen 27,166-R1CS BLS12-381 Groth16 circuit (Zcash phase1radix2m15 with 87 contributors plus Bitcoin beacon #88 + Audren’s three-contribution BGM17 Phase 2, upgradeable in place via RotateVk) so proofs stay 192 B and verify via Solana’s native SIMD-0388 BLS12-381 syscalls with zero BN254.',
+        text: 'Monero uses ring signatures with no trusted setup and Zcash Orchard uses Halo 2 with no trusted setup. Audren uses one frozen 27,166-R1CS BLS12-381 Groth16 circuit (Zcash phase1radix2m15 with 87 contributors plus Bitcoin beacon #88 + Audren’s three-contribution BGM17 Phase 2, upgradeable in place via RotateVk) so proofs stay 192 B and verify natively on Solana with BLS12-381 syscalls.',
       },
       {
         label: 'Production track record',
@@ -318,7 +318,7 @@ const PEER_COMPARISONS: readonly PeerComparison[] = [
     comparisons: [
       {
         label: 'Trust assumptions',
-        text: 'Nimbus relies on enclave hardware and attester assumptions, with an operator-free escape hatch that pays out after a delay. Arcium’s Cerberus MPC is dishonest-majority (privacy holds if one cluster node is honest) but detect-and-abort, so liveness needs every node. Audren v2 verifies every spend purely in on-chain BLS12-381 Groth16 math (zero BN254) with spending keys remaining strictly on your device.',
+        text: 'Nimbus relies on enclave hardware and attester assumptions, with an operator-free escape hatch that pays out after a delay. Arcium’s Cerberus MPC is dishonest-majority (privacy holds if one cluster node is honest) but detect-and-abort, so liveness needs every node. Audren verifies every spend purely in on-chain BLS12-381 Groth16 math with spending keys remaining strictly on your device.',
       },
       {
         label: 'Compute scope',
@@ -610,7 +610,7 @@ export function CompareExperience() {
               <span className={styles.cellIndex}>Assurance</span>
               <h3>Ceremony &amp; audit</h3>
               <p className={styles.cellLead}>
-                Audren v2 freezes one minimal 27,166-R1CS BLS12-381 circuit anchored to the Zcash
+                Audren freezes one minimal 27,166-R1CS BLS12-381 circuit anchored to the Zcash
                 Powers of Tau (phase1radix2m15, 87 contributions plus beacon #88) and Audren’s
                 three-contribution BGM17 Phase-2 ceremony; future community ceremonies can rotate
                 the verifying key in place via <code>RotateVk</code>, and an independent audit is pending.
@@ -630,7 +630,7 @@ export function CompareExperience() {
               <p>
                 One minimal frozen BLS12-381 Groth16 circuit, 1-tx hybrid PQ X-Wing recipient memos,
                 ordinary Solana RPC discovery with zero mandatory indexer, and 10 single-transaction
-                v2 instructions (<code>0x10..=0x19</code>, including permissionless{' '}
+                instructions (<code>0x10..=0x19</code>, including permissionless{' '}
                 <code>ArchiveRoot</code> <code>0x19</code>). These choices minimize infrastructure
                 without claiming unconditional anonymity.
               </p>
@@ -651,7 +651,7 @@ export function CompareExperience() {
                 <h3>One frozen BLS12-381 proving key</h3>
                 <p className={styles.cellLead}>
                   One frozen 27,166-R1CS circuit (8.11 MB compressed / 16.21 MB uncompressed proving
-                  key, zero BN254) generates 192 B BLS12-381 Groth16 proofs locally in browser Web
+                  key) generates 192 B BLS12-381 Groth16 proofs locally in browser Web
                   Workers and native SDKs, with no remote prover in the path.
                 </p>
               </div>
@@ -698,13 +698,12 @@ export function CompareExperience() {
                 <span className={styles.cellIndex}>Tradeoffs</span>
                 <h3>Pre-audit &amp; permanent rent</h3>
                 <p className={styles.cellLead}>
-                  Audren v2 remains pre-audit with mutable direct operator BPF upgrade authority
+                  Audren remains pre-audit with mutable direct operator BPF upgrade authority
                   (planned for hardware multisig; Pool #0 governance actions use selective on-chain
-                  timelocks; Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ
-                  confidentiality for supported recipient memos, and classical BLS12-381 spend
-                  soundness; upgrade authority stays mutable while Pool #0 verifies interim
-                  classical BLS12-381 proofs so emergency freeze and future STARK cutover stay
-                  possible). Each spend pays
+                  timelocks; hash-based note ownership, hybrid post-quantum confidentiality for
+                  supported recipient memos, and classical BLS12-381 spend soundness; upgrade
+                  authority stays mutable while Pool #0 verifies interim classical BLS12-381 proofs
+                  so emergency freeze and future STARK cutover stay possible). Each spend pays
                   permanent nullifier and page rent (tracking <code>SysvarRent</code>), and shared
                   per-token vaults mean issuer freeze or delegate controls reach every holder of
                   that token.

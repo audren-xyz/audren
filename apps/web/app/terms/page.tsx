@@ -100,7 +100,7 @@ export default function TermsPage() {
                 spend your notes.
               </p>
               <ul className={styles.dashList}>
-                <li>During pre-audit releases, the Solana BPF Upgradeable Loader upgrade authority can replace the program binary directly (the loader itself does not enforce a timelock). Pool #0 governance de-escalation, VaultGuard cap loosening, authority transfer, and in-place verifying-key rotation are enforced by <code>PoolState</code>&rsquo;s on-chain selective timelock (<code>timelock_delay_slots</code>). Zero BN254 remains in Audren v2, and BLS12-381 spend soundness is treated explicitly as an interim classical curve: the upgrade authority is intentionally kept mutable (planned for hardware multisig plus Q1 2027 Solana PQ Recovery Keys) so an emergency freeze or future STARK cutover remains possible; see the <a href={AUDREN.cryptoResponseUrl} target="_blank" rel="noreferrer" className={styles.textLink}>Post-Quantum Security &amp; Cryptographic Response Guide</a>. Verify the deployed hash below before use.</li>
+                <li>During pre-audit releases, the Solana BPF Upgradeable Loader upgrade authority can replace the program binary directly (the loader itself does not enforce a timelock). Pool #0 governance de-escalation, VaultGuard cap loosening, authority transfer, and in-place verifying-key rotation are enforced by <code>PoolState</code>&rsquo;s on-chain selective timelock (<code>timelock_delay_slots</code>). BLS12-381 spend soundness is treated explicitly as an interim classical curve: the upgrade authority is intentionally kept mutable (planned for hardware multisig plus Q1 2027 Solana PQ Recovery Keys) so an emergency freeze or future STARK cutover remains possible; see the <a href={AUDREN.cryptoResponseUrl} target="_blank" rel="noreferrer" className={styles.textLink}>Post-Quantum Security &amp; Cryptographic Response Guide</a>. Verify the deployed hash below before use.</li>
                 <li>The pool authority cannot spend notes. Under a soft pause (<code>PAUSE_SOFT</code>), deposits, private sends, DeFi CPIs, and partial exits halt while 100% full exits remain open with read-only <code>GlobalRootHistory</code>. In a cryptographic soundness emergency, the pool authority, a delegated <code>PoolGuardian</code>, or a permissionless provably unsatisfiable <code>TripSoundnessCanary</code> forgery proof can engage <code>PAUSE_HARD_FREEZE</code> immediately, halting all outflows until the pool authority unpauses (subject to <code>timelock_delay_slots</code>); per-mint <code>VaultGuard</code> rolling caps rate-limit outflows per window (tightening immediately, loosening via timelock), and <code>UpdatePool(RotateVk)</code> enables timelocked in-place verifying-key rotation.</li>
                 <li>Both authorities are currently one operator key (<code style={{ wordBreak: 'break-all' }}>{AUDREN.operatorAuthority}</code>), not a multisig.</li>
                 <li>Token issuers keep their own controls: a freeze authority, permanent delegate, pausable mint, or upgradable transfer hook applies to the shared vault account for that token and so to every Audren holder of it.</li>
@@ -113,7 +113,7 @@ export default function TermsPage() {
               <span className={styles.cellIndex}>Pre-audit status</span>
               <h3>Independent verification</h3>
               <p className={styles.cellLead}>
-                Audren v2 is in active pre-audit release using BLS12-381 Groth16 keys derived from
+                Audren is in active pre-audit release using BLS12-381 Groth16 keys derived from
                 the Zcash Powers of Tau (<code>phase1radix2m15</code>, 87 contributors plus Bitcoin
                 beacon #88) plus Audren&rsquo;s three-contribution BGM17 Phase-2 ceremony sealed with
                 an authenticated drand Quicknet BLS12-381 beacon and Solana Mainnet blockhash (
@@ -124,7 +124,7 @@ export default function TermsPage() {
                 audit has been published yet, and the Solana upgrade authority remains mutable.
               </p>
               <ul className={styles.dashList}>
-                <li>Before committing capital, review the sBPFv3 source code and Groth16 circuit in <code>audren-xyz/audren</code> and verify deployed ProgramData hashes on-chain.</li>
+                <li>Before committing capital, review the on-chain program source code and Groth16 circuit in <code>audren-xyz/audren</code> and verify deployed ProgramData hashes on-chain.</li>
                 <li>Test full deposit-to-withdrawal flows on Solana Devnet or LiteSVM before Mainnet use.</li>
               </ul>
             </article>
@@ -140,7 +140,7 @@ export default function TermsPage() {
                 <h2>Deployment verification register</h2>
               </div>
               <p>
-                Verify the exact program, ProgramData account, and sBPFv3 ELF digest on Solana
+                Verify the exact program, ProgramData account, and program ELF digest on Solana
                 before interacting with Mainnet or Devnet pools.
               </p>
             </div>

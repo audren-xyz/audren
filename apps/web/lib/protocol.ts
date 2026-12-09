@@ -1,6 +1,6 @@
 /**
  * Verified on-chain deployment register, static well-known Solana token metadata,
- * measured compute units, circuit provenance, and open-source repository links for Audren v2.
+ * measured compute units, circuit provenance, and open-source repository links for Audren.
  *
  * Cross-checked automatically by `idl/verify-idl.py` against `program/Cargo.toml`,
  * `idl/security.json`, `docs/DEPLOYMENTS.md`, and `spec/test-vectors.json`.
@@ -8,10 +8,8 @@
 
 import { CLASSIC_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, WSOL_MINT } from './audren-crypto'
 
-// Audren v2 uses Solana Transaction v1 (`0x81`, 4,096 B wire ceiling) which carries up to 64
-// static accounts inline with ZERO Address Lookup Tables. Legacy v1 ALTs (`CJgLKw3F...` /
-// `7bwvhuVs...`) are append-only and still contain retired v1 Pool #0 PDAs, so they are NEVER
-// loaded by v2 transactions.
+// Audren uses Solana Transaction v1 (`0x81`, 4,096 B wire ceiling) which carries up to 64
+// static accounts inline with zero Address Lookup Tables.
 
 export const AUDREN = {
   version: '2.0.0',
@@ -63,7 +61,7 @@ export const AUDREN = {
   devnetGatewayUrl: 'https://devnet-gateway.audren.xyz',
   mainnetRelayer: 'H2JcTKgrP5Hqj7v2hTuz5u6Tt1VB8yrznotT62hhp3vY',
   mainnet: {
-    // Live Audren v2.0.0 Solana Mainnet receipts (finalized Dec 9, 2026).
+    // Live Solana Mainnet receipts (finalized Dec 9, 2026).
     slot: '479,478,184',
     deployTx: '42m9f5Assx1rpNuD1A7YdpDMmmzD6iKJWgdhLwaUDBFcobdn74s6L7yJy1db2qrz4hPEd6J1TJtYQhtHkoaSaLcJ',
     initPoolTx: '3HkJxpPqUWYEEbrToAdwperkvBGbf3bvvDQkM3SNzMh7A3zFXoUhbm8cYskqm9Ex1qLmyin9eBbgCP2KgxUfcDwa',
@@ -175,9 +173,8 @@ export const AUDREN = {
   },
 } as const
 
-// Audren v2 requires zero Address Lookup Tables (Solana Transaction v1 0x81 carries up to 64
-// static accounts inline). Returning an empty map guarantees small v0 transactions never reference
-// retired v1 lookup tables and forces Worker screening to verify any external ALT live on-chain.
+// Audren requires zero Address Lookup Tables (Solana Transaction v1 0x81 carries up to 64
+// static accounts inline). Returning an empty map forces Worker screening to verify any external ALT live on-chain.
 export function getPool0LookupTable(_cluster: 'mainnet' | 'devnet'): Record<string, string[]> {
   void _cluster
   return {}
@@ -383,7 +380,7 @@ export const MEASURED_CU_ROWS = [
     cu: 48_117,
     maxCu: 48_117,
     budgetCu: 85_000,
-    note: 'Authority-signed v2 pool bootstrap (payer/authority separated) · creates PoolState (256 B), TreeState (4,816 B, unified H = 26 forest + 4-ary SHA-256 mirror), GlobalRootHistory (10,144 B), RentVault, and seq-0 pages',
+    note: 'Authority-signed pool bootstrap (payer/authority separated) · creates PoolState (256 B), TreeState (4,816 B, unified H = 26 forest + 4-ary SHA-256 mirror), GlobalRootHistory (10,144 B), RentVault, and seq-0 pages',
   },
   {
     ix: 'OpenPage (Tag 0x11)',
@@ -411,7 +408,7 @@ export const MEASURED_CU_ROWS = [
     cu: 123_298,
     maxCu: 124_129,
     budgetCu: 200_000,
-    note: '0-output full exit with read-only GlobalRootHistory (zero global write-lock contention) · 192 B BLS12-381 Groth16 via SIMD-0388 · atomic WSOL unwrap · bypasses PAUSE_SOFT (halted under PAUSE_HARD_FREEZE)',
+    note: '0-output full exit with read-only GlobalRootHistory (zero global write-lock contention) · 192 B BLS12-381 Groth16 · atomic WSOL unwrap · bypasses PAUSE_SOFT (halted under PAUSE_HARD_FREEZE)',
   },
   {
     ix: 'Transact Private Transfer (Tag 0x14)',

@@ -1,8 +1,8 @@
 # `audren-client` (`crates/client`) — Rust SDK
 
-Official Apache-2.0 Rust SDK for Audren v2 (`v2.0.0`, `PROTOCOL_VERSION = 2`, zero BN254, zero HTTP dependencies).
+Official Apache-2.0 Rust SDK for Audren (`v2.0.0`, `PROTOCOL_VERSION = 2`, zero HTTP dependencies).
 
-> **Cryptographic Posture:** Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality for supported recipient memos, and classical BLS12-381 spend soundness. See [`docs/CRYPTOGRAPHIC_RESPONSE.md`](../../docs/CRYPTOGRAPHIC_RESPONSE.md).
+> **Cryptographic Posture:** Hash-based note ownership, hybrid post-quantum confidentiality for supported recipient memos, and classical BLS12-381 spend soundness. See [`docs/CRYPTOGRAPHIC_RESPONSE.md`](../../docs/CRYPTOGRAPHIC_RESPONSE.md).
 
 ## Capabilities
 

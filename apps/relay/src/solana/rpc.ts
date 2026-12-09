@@ -561,7 +561,7 @@ export interface LiveRentSchedule {
   kemRentPerCapsuleLamports?: bigint
   ataRentLamports: bigint
   baseTxFeeLamports: bigint
-  /** Full rent-exemption lamports for each Audren v2 on-chain page type (populated by live RPC fetch). */
+  /** Full rent-exemption lamports for each Audren on-chain page type (populated by live RPC fetch). */
   bundlePageRentLamports?: bigint
   siblingPageRentLamports?: bigint
   subrootPageRentLamports?: bigint

@@ -156,7 +156,7 @@ function makeTreeStateBytes(counts: {
   return buf
 }
 
-test('Audren v2 version, protocol constants, and FVK X-Wing env parsing', () => {
+test('Audren version, protocol constants, and FVK X-Wing env parsing', () => {
   assert.equal(RELAY_VERSION, '2.0.0')
   assert.equal(PROTOCOL_VERSION, 2)
 
@@ -180,7 +180,7 @@ test('Audren v2 version, protocol constants, and FVK X-Wing env parsing', () => 
   assert.equal(getRelayerFvk({ MAINNET_RELAYER_FVK_JSON: '{"spendPkHex":"bad"}' } as Env, 'mainnet'), null)
 })
 
-test('Audren v2 Transact (0x14): 2-capsule X-Wing private transfer + cm2 fee verification + lifted CU limits', () => {
+test('Transact (0x14): 2-capsule X-Wing private transfer + cm2 fee verification + calibrated CU limits', () => {
   const relayer = makeDummyKeypair(7)
   const relayerKeys = deriveKeysFromSeed(new Uint8Array(32).fill(0x11))
   const relayerFvk = exportFullViewingKey(relayerKeys)
@@ -280,7 +280,7 @@ test('Audren v2 Transact (0x14): 2-capsule X-Wing private transfer + cm2 fee ver
   // Verify wrong FVK rejects cm2 fee cleanly
   assert.equal(verifyShieldedCm2RelayerFee(aliceFvk, verdict.transactMeta!), null)
 
-  // Verify lifted v2 CU budget
+  // Verify calibrated CU budget
   const cu = computeAudrenInstructionCuLimit(verdict.audrenInstructions[0]!)
   assert.equal(cu.defaultCu, CU_LIMIT_TRANSACT_PRIVATE)
   assert.ok(cu.maxCapCu >= 800_000, `v2 private CU cap must be >= 800k, got ${cu.maxCapCu}`)
@@ -296,7 +296,7 @@ test('Audren v2 Transact (0x14): 2-capsule X-Wing private transfer + cm2 fee ver
   assert.ok(est.wireLen <= 4096, `2-capsule Transact exceeded 4,096 B: ${est.wireLen}`)
 })
 
-test('Audren v2 Transact (0x14) full exit WSOL unwrap & fail-closed legacy v1 / Deposit / RegisterKemKey rejection', () => {
+test('Transact (0x14) full exit WSOL unwrap & fail-closed unknown tag / Deposit / RegisterKemKey rejection', () => {
   const relayer = makeDummyKeypair(8)
   const recipient = makeDummyKeypair(9)
   const vaultAuth = deriveVaultAuthPdaSync(0).addressBytes
@@ -390,7 +390,7 @@ test('Audren v2 Transact (0x14) full exit WSOL unwrap & fail-closed legacy v1 / 
     FirewallError,
   )
 
-  // Reject legacy v1 Tag 5 (0x05)
+  // Reject unrecognized instruction tag (0x05)
   const legacyV1Data = new Uint8Array(412)
   legacyV1Data[0] = 0x05
   assert.throws(
@@ -404,7 +404,7 @@ test('Audren v2 Transact (0x14) full exit WSOL unwrap & fail-closed legacy v1 / 
   )
 })
 
-test('Audren v2 ExecViaEscrow (0x15) parsing, firewall & lifted CU budget', () => {
+test('ExecViaEscrow (0x15) parsing, firewall & calibrated CU budget', () => {
   const relayer = makeDummyKeypair(10)
   const aliceKeys = deriveKeysFromSeed(new Uint8Array(32).fill(0x55))
   const aliceFvk = exportFullViewingKey(aliceKeys)
@@ -479,7 +479,7 @@ test('Audren v2 ExecViaEscrow (0x15) parsing, firewall & lifted CU budget', () =
   assert.equal(cu.maxCapCu, 1_400_000)
 })
 
-test('Audren v2 OpenPage (0x11) planning across all 6 page kinds & kemCount pricing', () => {
+test('OpenPage (0x11) planning across all 6 page kinds & kemCount pricing', () => {
   const relayer = makeDummyKeypair(12)
   const treePda = deriveTreePdaSync(0).address
   const fetched = new Map<string, FetchedAccountMeta | null>()
@@ -606,7 +606,7 @@ test('Audren v2 OpenPage (0x11) planning across all 6 page kinds & kemCount pric
   assert.ok(parseTransactMeta && parseExecEscrowMeta && derivePoolPdaSync && deriveRootsPdaSync && deriveRentVaultPdaSync && SYSTEM_PROGRAM_ID)
 })
 
-test('Audren v2 Firewall regressions: unwrapWsol recipient == payer, protected setupAtas, relayer in router_accounts, disallowed preInstructions, and duplicate batch nullifiers', () => {
+test('Firewall regressions: unwrapWsol recipient == payer, protected setupAtas, relayer in router_accounts, disallowed preInstructions, and duplicate batch nullifiers', () => {
   const relayer = makeDummyKeypair(21)
   const vaultAuth = deriveVaultAuthPdaSync(0).addressBytes
   const escrow = deriveEscrowPdaSync(0, 1).addressBytes
@@ -921,7 +921,7 @@ test('RelayGuard keeps unsettled pending_broadcasts sponsored budget held past p
   assert.equal(a3.allowed, true)
 })
 
-test('Round 4 Relay security: unsigned refill simulation, PRICE_CACHE scoping, ALT bounds, CORS/413/configErrors & WAL nullifier retention', async () => {
+test('Relay security: unsigned refill simulation, PRICE_CACHE scoping, ALT bounds, CORS/413/configErrors & WAL nullifier retention', async () => {
   const { clearPriceCache, fetchMintPricesUsd } = await import('../src/policy/pricing')
   const { runAutoRefill } = await import('../src/cron/refill')
   const { MAX_ALT_RESOLVE_COUNT, resolveLookupTables } = await import('../src/solana/rpc')
@@ -1094,7 +1094,7 @@ test('Round 4 Relay security: unsigned refill simulation, PRICE_CACHE scoping, A
     }
     if (req.method === 'simulateTransaction') {
       const wire = Uint8Array.from(Buffer.from(String(req.params[0]), 'base64'))
-      // SIMD-0385 Transaction v1 (0x81) appends the 64-byte signature trailer at the end of wireBytes.
+      // Transaction v1 (0x81) appends the 64-byte signature trailer at the end of wireBytes.
       assert.equal(wire[0], 0x81)
       const sigBytes = wire.subarray(wire.length - 64)
       simSigs.push(sigBytes)
@@ -1195,7 +1195,7 @@ test('Round 4 Relay security: unsigned refill simulation, PRICE_CACHE scoping, A
   assert.equal(burnRow?.burned_lamports, 10_000)
   assert.equal(burnRow?.revert_count, 1)
 
-  // 6. Round 5 hardening: unresolved pending_broadcasts survive past 8 days in prune(),
+  // 6. Hardening: unresolved pending_broadcasts survive past 8 days in prune(),
   //    verifyRpcGenesisHash fails closed on wrong cluster, and refill preserves pendingSignatures on ambiguous broadcast.
   const b2 = await guard.begin({ clientIp: '198.51.100.11', cluster: 'mainnet', nullifiers: ['nf-keep-8d'] })
   assert.equal(b2.allowed, true)
@@ -1362,7 +1362,7 @@ test('Round 4 Relay security: unsigned refill simulation, PRICE_CACHE scoping, A
     clearGenesisHashCacheForTests()
   }
 
-  // 7. Round 6 E2E: mistyped cluster returns 400 INVALID_CLUSTER, and scheduled reconciliation transitions processed -> confirmed
+  // 7. E2E: mistyped cluster returns 400 INVALID_CLUSTER, and scheduled reconciliation transitions processed -> confirmed
   const relayWorker = (await import('../src/index.ts')).default
   const { RELAY_GUARD_ENV_MOCK } = (() => {
     const stubEnv = {

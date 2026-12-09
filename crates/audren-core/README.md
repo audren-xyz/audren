@@ -1,8 +1,8 @@
 # `audren-core` (`crates/audren-core`)
 
-`#![no_std]`, zero-dependency Single Source of Truth (SSOT) for Audren v2 (`PROTOCOL_VERSION = 2`, release `2.0.0`) wire layouts, 18 canonical `audren_pq1_*` PDA seeds, 14 fixed-size `AUDQ*` accounts (`<= 10,240 B`), 10 instruction tags (`0x10..=0x19`), tight CU limit constants, `audren/pq1/*` domain separators, and 42 `AudrenError` codes (`6000..=6041`).
+`#![no_std]`, zero-dependency Single Source of Truth (SSOT) for Audren (`PROTOCOL_VERSION = 2`, release `2.0.0`) wire layouts, 18 canonical `audren_pq1_*` PDA seeds, 14 fixed-size `AUDQ*` accounts (`<= 10,240 B`), 10 instruction tags (`0x10..=0x19`), tight CU limit constants, `audren/pq1/*` domain separators, and 42 `AudrenError` codes (`6000..=6041`).
 
-> **Cryptographic Posture:** Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality for supported recipient memos, and classical BLS12-381 spend soundness.
+> **Cryptographic Posture:** Hash-based note ownership, hybrid post-quantum confidentiality for supported recipient memos, and classical BLS12-381 spend soundness.
 
 ## Modules
 

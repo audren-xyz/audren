@@ -1,10 +1,10 @@
-# Audren v2 BLS12-381 Groth16 Trusted Setup Ceremony
+# Audren BLS12-381 Groth16 Trusted Setup Ceremony
 
-This directory publishes the verifiable transcript and frozen artifacts for the **Audren v2** `JoinSplitRedundantForestCircuit` (unified `H = 26` Regular Redundant Binary Forest, `52` pre-accumulated peaks + `17` direct scalars = `69` public inputs, `27,166` R1CS constraints, `27,146` witnesses, `70` instance variables, `2^15 = 32,768` BLS12-381 FFT domain, `192 B` compressed Groth16 proof, zero BN254).
+This directory publishes the verifiable transcript and frozen artifacts for the **Audren** `JoinSplitRedundantForestCircuit` (unified `H = 26` Regular Redundant Binary Forest, `52` pre-accumulated peaks + `17` direct scalars = `69` public inputs, `27,166` R1CS constraints, `27,146` witnesses, `70` instance variables, `2^15 = 32,768` BLS12-381 FFT domain, `192 B` compressed Groth16 proof).
 
 ## Cryptographic Provenance & Honest Disclosure
 
-Audren v2's BLS12-381 Groth16 proving and verifying keys are derived from a two-phase BGM17 ceremony over official Zcash Powers of Tau:
+Audren's BLS12-381 Groth16 proving and verifying keys are derived from a two-phase BGM17 ceremony over official Zcash Powers of Tau:
 
 | Phase | Source / Parameters | Integrity Digest |
 |---|---|---|
@@ -16,7 +16,7 @@ Audren v2's BLS12-381 Groth16 proving and verifying keys are derived from a two-
 | **Phase 2 Step #3** | `audren_v2_contributor_3` (OS CSPRNG + entropy file, branchless Fermat point normalization, hedged Schnorr PoK + BLS12-381 pairings) | SHA-256: `0af2190e5864ec23028949a6c46237d8a29522826e0847142935b8d0819693bf` |
 | **Phase 2 Final Beacon** | Live **drand Quicknet** round `#34658371` (RFC 9380 BLS12-381 signature verified offline) + **Solana Mainnet** finalized slot `479205145` (`9UVQFJECE1pqSw3yTZptdzhkh8ykW6ahqxr4ZVAwLzEk`) + `2^20` (`1,048,576`) sequential SHA-256 delay iterations | Compressed `audren_joinsplit.pk` (`8,105,136 B`):<br/>`1ce92006cbe487e55395b194f409496e98abc9f4faf5e7935b31ffcb7747b3f6`<br/>Uncompressed `audren_joinsplit.upk` (`16,210,224 B`):<br/>`4a4eb5d81f9d5fef7e02afdbbb14f18be4e2c314cc64723753a2b90a82a0bf09` |
 
-> **Radical Cryptographic Honesty:** Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality for supported recipient memos, and classical BLS12-381 spend soundness. Phase 1 inherits toxic-waste security from the 87 public contributors + #88 Bitcoin beacon in Zcash Powers of Tau. The initial `vk_id = 0` Phase-2 contributions were generated inside the Audren release environment with volatile secret zeroization; Phase-2 toxic-waste security therefore relies on Audren having destroyed those contribution secrets until an independent multi-party community Phase-2 ceremony is adopted in place via timelocked `UpdatePool(RotateVk)` (`vk_id = 0 -> 1`).
+> **Radical Cryptographic Honesty:** Hash-based note ownership, hybrid post-quantum confidentiality for supported recipient memos, and classical BLS12-381 spend soundness. Phase 1 inherits toxic-waste security from the 87 public contributors + #88 Bitcoin beacon in Zcash Powers of Tau. The initial `vk_id = 0` Phase-2 contributions were generated inside the Audren release environment with volatile secret zeroization; Phase-2 toxic-waste security therefore relies on Audren having destroyed those contribution secrets until an independent multi-party community Phase-2 ceremony is adopted in place via timelocked `UpdatePool(RotateVk)` (`vk_id = 0 -> 1`).
 
 ## Canonical Frozen Artifacts
 
@@ -52,7 +52,7 @@ cargo run --release -p audren-circuits --bin ceremony -- verify \
 
 ## Community Multi-Party In-Place `vk_id = 1` Rotation Runbook
 
-Audren v2 supports **in-place timelocked verifying key rotation** (`UpdatePoolAction::RotateVk = 9`, `TIMELOCK_KIND_ROTATE_VK = 4`) without creating a new pool or forcing user exits:
+Audren supports **in-place timelocked verifying key rotation** (`UpdatePoolAction::RotateVk = 9`, `TIMELOCK_KIND_ROTATE_VK = 4`) without creating a new pool or forcing user exits:
 
 1. Each external contributor builds `ceremony` from source on an air-gapped machine, verifies the incoming appendable prefix (`ceremony verify-prefix --phase1 phase1radix2m15 --initial phase2_0000.pk --steps ... --expected-r1cs-sha256 9ea788f7ca2770a5a2b462ecc8455f638bf4ec9dd8db05c2eab963888694d2cd`), and applies their contribution using an entropy file (`ceremony contribute --in prev.pk --out next.pk --attestation att.json --name "<handle>" --entropy-file <path> --expected-prev-sha256 <prev_sha>`).
 2. Announce a future drand Quicknet round and Solana Mainnet slot in advance, then apply `ceremony beacon` and `ceremony finalize`.

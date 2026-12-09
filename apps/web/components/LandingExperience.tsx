@@ -1178,7 +1178,7 @@ export function LandingExperience() {
             <aside className={styles.trustAside}>
               <h3>Early pre-audit release: know the real risks</h3>
               <p>
-                Audren v2 is Apache-2.0 open source and currently pre-audit: no independent security
+                Audren is Apache-2.0 open source and currently pre-audit: no independent security
                 audit has been published yet, one operator key can still upgrade the program
                 (protected by on-chain selective timelocks), and while Phase 1 uses the public Zcash
                 BLS12-381 Powers of Tau (87 contributions plus Bitcoin beacon #88), the
@@ -1196,8 +1196,8 @@ export function LandingExperience() {
             <aside className={styles.trustAside}>
               <h3>Quantum readiness: what is protected today</h3>
               <p>
-                Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality for
-                supported recipient memos, and classical BLS12-381 spend soundness. Note ownership,
+                Hash-based note ownership, hybrid post-quantum confidentiality for supported
+                recipient memos, and classical BLS12-381 spend soundness. Note ownership,
                 commitments, nullifiers, and the unified H = 26 forest (plus parallel SHA-256
                 migration frontier) are 100% hash-based; third-party recipient memos use 1-tx hybrid
                 post-quantum X-Wing (ML-KEM-768 + X25519), static self-owned memos and{' '}

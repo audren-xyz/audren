@@ -1,15 +1,14 @@
 import type { Metadata } from 'next'
 import { ArchitectureExperience } from '@/components/ArchitectureExperience'
-import { AUDREN } from '@/lib/protocol'
 import { breadcrumbList, jsonLdScript, pageAlternates } from '@/lib/seo'
 
 export const metadata: Metadata = {
-  title: 'Solana MASP Specification: BLS12-381 Groth16, X-Wing & sBPFv3',
+  title: 'Solana MASP Specification: BLS12-381 Groth16 & X-Wing',
   description:
-    `Audren ${AUDREN.releaseTag} Solana MASP spec: unified H = 26 forest, 27,166-R1CS BLS12-381 Groth16 (zero BN254), 1-tx X-Wing KEM memos, 10 tags (0x10..=0x19), and measured CU budgets.`,
+    'Audren Solana MASP spec: unified H = 26 forest, 27,166-R1CS BLS12-381 Groth16, 1-tx X-Wing KEM memos, 10 instructions (0x10..=0x19), and measured CU budgets.',
   alternates: pageAlternates('https://audren.xyz/architecture/'),
   openGraph: {
-    title: 'Solana MASP Specification: BLS12-381 Groth16, X-Wing & sBPFv3 · Audren',
+    title: 'Solana MASP Specification: BLS12-381 Groth16 & X-Wing · Audren',
     description:
       'Formal binary layouts, unified H = 26 MASP equations, 1-tx X-Wing memos, inline GlobalRootHistory, Transaction v1 execution, measured CU benchmarks, and security invariants.',
     url: 'https://audren.xyz/architecture/',
@@ -19,7 +18,7 @@ export const metadata: Metadata = {
   },
   twitter: {
     card: 'summary_large_image',
-    title: 'Solana MASP Specification: BLS12-381 Groth16, X-Wing & sBPFv3 · Audren',
+    title: 'Solana MASP Specification: BLS12-381 Groth16 & X-Wing · Audren',
     description:
       'Formal binary layout, 27,166-R1CS BLS12-381 Groth16 circuit, 1-tx X-Wing KEM memos, inline GlobalRootHistory, 10 instruction tags, and security invariants on Solana.',
     images: ['/og-image.png'],
@@ -35,7 +34,7 @@ const ARCHITECTURE_JSON_LD = jsonLdScript({
     ]),
     {
       '@type': 'TechArticle',
-      headline: `Audren ${AUDREN.releaseTag} Solana Multi-Asset Shielded Pool (MASP) Specification`,
+      headline: 'Audren Solana Multi-Asset Shielded Pool (MASP) Specification',
       url: 'https://audren.xyz/architecture/',
       dateModified: '2026-12-08',
       author: { '@id': 'https://audren.xyz/#organization' },
@@ -43,7 +42,7 @@ const ARCHITECTURE_JSON_LD = jsonLdScript({
       about: [
         'BLS12-381 Groth16',
         'X-Wing hybrid post-quantum KEM',
-        'Solana sBPFv3 Pinocchio program',
+        'Solana Pinocchio program',
         'Regular Redundant Binary Forest',
         'GlobalRootHistory',
         'ExecViaEscrow DeFi CPI',

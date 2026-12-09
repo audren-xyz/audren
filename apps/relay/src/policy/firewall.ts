@@ -547,7 +547,7 @@ function validateSingleAudrenPayload(
 }
 
 /**
- * Strict Zero-Trust Audren v1 Instruction Firewall.
+ * Strict Zero-Trust Audren Instruction Firewall.
  *
  * Guarantees the relayer fee-payer keypair can ONLY ever sign:
  *   - Audren Tag 5 (`Transact` — private transfer or public SPL/Token-2022/WSOL-unwrap withdraw,
