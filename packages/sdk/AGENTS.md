@@ -18,7 +18,7 @@ Read the root [`AGENTS.md`](../../AGENTS.md) first. On-chain wire layouts and co
 
 - **Wire constants & `JUPITER_CPI_EXCLUDED_DEXES`:** `src/constants.ts` and `src/swap.ts` are checked by `idl/verify-idl.py` against `crates/audren-core`, `crates/client/src/router.rs`, `apps/relay/src/aggregators/jupiter.ts`, and `apps/web/worker/index.ts`.
 - **WASM prover & Proving Key parity:**
-  - `wasm/audren_circuits.wasm` (`880,350 B`, SHA-256 `e7fd40f1...`) MUST stay byte-identical to `apps/web/public/wasm/audren_circuits.wasm` and bit-for-bit reproducible from `crates/audren-circuits`.
+  - `wasm/audren_circuits.wasm` (`880,349 B`, SHA-256 `b40616d4...`) MUST stay byte-identical to `apps/web/public/wasm/audren_circuits.wasm` and bit-for-bit reproducible from `crates/audren-circuits`.
   - `wasm/audren_joinsplit.pk` (`8,105,136 B`, SHA-256 `1ce92006...`) MUST stay byte-identical to `crates/audren-circuits/params/audren_joinsplit.pk` and `apps/web/public/wasm/audren_joinsplit.pk`.
   - `wasm/audren_joinsplit.upk` (`16,210,224 B`, SHA-256 `4a4eb5d8...`) MUST stay byte-identical to `apps/web/public/wasm/audren_joinsplit.upk`.
   - `src/vk-constants.ts` MUST stay byte-for-byte identical to `program/src/vk_generated.rs` (52 peaks + 17 direct scalars + alpha/beta/gamma/delta/ic0, checked by `idl/verify-idl.py`).

@@ -125,7 +125,7 @@ async function main() {
   if (
     !workerJs.includes('wasm_prove_joinsplit') ||
     !workerJs.includes('wasm_load_pk_uncompressed') ||
-    !workerJs.includes('?v=e7fd40f1') ||
+    !workerJs.includes('?v=b40616d4') ||
     !workerJs.includes('?v=4a4eb5d8') ||
     !workerJs.includes('WebAssembly.RuntimeError')
   ) {

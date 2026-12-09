@@ -12,8 +12,8 @@ importers:
   .:
     dependencies:
       '@audren-xyz/sdk':
-        specifier: ^2.0.0
-        version: 2.0.0
+        specifier: ^2.0.1
+        version: 2.0.1
       '@noble/curves':
         specifier: ^2.4.0
         version: 2.5.0
@@ -36,8 +36,8 @@ importers:
 
 packages:
 
-  '@audren-xyz/sdk@2.0.0':
-    resolution: {integrity: sha512-faLHHHPKPEnnJ+gc2fNU71Jzq/T/BfJ2qHXDMWB/aEa24+umq365IkRlPzzwLmWEpoB/GJaZ2uoZQw1sjnLaoQ==}
+  '@audren-xyz/sdk@2.0.1':
+    resolution: {integrity: sha512-T0knULp+lSACA7uhxoJX0pLkjNd/Njygc6+6MwW3s570ODfU/Ng8znNJvGVqcJjQL+in1WbM7ewt2rpnX06cRg==}
     engines: {node: '>=22'}
 
   '@cloudflare/kv-asset-handler@0.5.1':
@@ -729,7 +729,7 @@ packages:
 
 snapshots:
 
-  '@audren-xyz/sdk@2.0.0':
+  '@audren-xyz/sdk@2.0.1':
     dependencies:
       '@noble/curves': 2.5.0
       '@noble/hashes': 2.5.0

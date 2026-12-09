@@ -321,14 +321,14 @@ async function main() {
   }
   const workerSrc = await readFile(resolve(process.cwd(), 'public/wasm/prover-worker.js'), 'utf8')
   if (
-    !workerSrc.includes('?v=e7fd40f1') ||
+    !workerSrc.includes('?v=b40616d4') ||
     !workerSrc.includes('CANONICAL_WASM_BYTES') ||
     !workerSrc.includes('WebAssembly.RuntimeError') ||
     !workerSrc.includes('CANONICAL_WASM_SHA256') ||
     !workerSrc.includes('pkPtr, pkBytes.byteLength).fill(0)') ||
     !workerSrc.includes('oPtr, PROVE_OUTPUT_BYTES).fill(0)')
   ) {
-    throw new Error('prover-worker.js missing e7fd40f1 cache-buster, byte-length check, RuntimeError reset, WASM SHA-256 pin, or pkPtr/oPtr scrub')
+    throw new Error('prover-worker.js missing b40616d4 cache-buster, byte-length check, RuntimeError reset, WASM SHA-256 pin, or pkPtr/oPtr scrub')
   }
   const vaultAuthPda = deriveVaultAuthPdaSync(0, AUDREN_PROGRAM_ID).address
   const wsolVaultAta = deriveAssociatedTokenAddressSync(vaultAuthPda, WSOL_MINT, CLASSIC_TOKEN_PROGRAM_ID).address

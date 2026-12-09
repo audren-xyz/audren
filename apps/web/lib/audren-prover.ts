@@ -4,8 +4,8 @@ import { callProverWorker as callW, PROVER_PROVE_TIMEOUT_MS as PROVE_MS, PROVER_
 export * from '@audren-xyz/sdk/prover'
 export * from './vault-storage'
 
-const WASM_URL = '/wasm/audren_circuits.wasm?v=e7fd40f1'
-const WASM_SHA = 'e7fd40f1d5580b938f55a3139a1a63f9eb74c4e8fb79270e014aca31a5055db9'
+const WASM_URL = '/wasm/audren_circuits.wasm?v=b40616d4'
+const WASM_SHA = 'b40616d40ad0c1da20fe466fcdfeff2faa7de3797778bc856ed1e5401e828072'
 const PK_URL = '/wasm/audren_joinsplit.upk?v=4a4eb5d8'
 let cached: Promise<AudrenWasmProver> | null = null
 

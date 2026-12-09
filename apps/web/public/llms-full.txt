@@ -73,7 +73,7 @@ All Audren v2 Pool #0 PDAs use the `audren_pq1_*` seed family (`audren_v2_*` is 
   - Phase 2: 3 Audren v2 BGM17 contributions + authenticated drand Quicknet BLS12-381 beacon `#34658371` + Solana Mainnet slot `479205145` blockhash + `2^20` SHA-256 delay iterations
   - Compressed Proving Key (`audren_joinsplit.pk`, `8,105,136 B`): SHA-256 `1ce92006cbe487e55395b194f409496e98abc9f4faf5e7935b31ffcb7747b3f6`
   - Uncompressed Proving Key (`audren_joinsplit.upk`, `16,210,224 B`): SHA-256 `4a4eb5d81f9d5fef7e02afdbbb14f18be4e2c314cc64723753a2b90a82a0bf09`
-  - Host-Path-Free WASM Prover (`audren_circuits.wasm`, `880,350 B`): SHA-256 `e7fd40f1d5580b938f55a3139a1a63f9eb74c4e8fb79270e014aca31a5055db9`
+  - Host-Path-Free WASM Prover (`audren_circuits.wasm`, `880,349 B`): SHA-256 `b40616d40ad0c1da20fe466fcdfeff2faa7de3797778bc856ed1e5401e828072`
   - Verifying Key (`program/src/vk_generated.rs`, `VK_IS_CEREMONY_FROZEN = true`): SHA-256 `4341cc94e0b899b420a1d817b809d478c635215506228ca8ab60b29925d1a622`
   - Compiled sBPFv3 ELF (`target/deploy/audren.so`, `303,792 B`): SHA-256 `b88b24b271e13be97c45d6856ee1eee3e18044f1493b46fadde58c7f65a9da40`
 
@@ -131,7 +131,7 @@ Package entry points:
   - Multi-aggregator swap router: `AudrenSwapRouter` (Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute), `computeSafeMaxRouterAccounts`, `JUPITER_CPI_EXCLUDED_DEXES`.
 - **`@audren-xyz/sdk/idl`**: Embedded `AUDREN_CODAMA_IDL` (Codama v1.8.0) and `AUDREN_ANCHOR_IDL` (Anchor v0.30+).
 - **`@audren-xyz/sdk/prover`**: `AudrenWasmProver` (`.init({ wasmUrl?, pkUrl?, pkUncompressed?, pkCompressed? })`, `.prove(witness, seed32?)`, `.proveRaw(witnessBytes, seed32?)`, `.proveThresholdBalanceFromStore(...)`, `.dispose()`), `encodeJoinsplitWitness`, `decodeProveOutputBytes`, `dummyInputWitness`, `dummyOutputWitness`, `buildWitnessesFromStoreHelper`.
-- **`@audren-xyz/sdk/worker`**: Zero-boilerplate browser Web Worker prover client (`createBrowserProverClient`) verifying `audren_circuits.wasm` (`e7fd40f1`) and `audren_joinsplit.upk` (`4a4eb5d8`) SHA-256 digests fail-closed.
+- **`@audren-xyz/sdk/worker`**: Zero-boilerplate browser Web Worker prover client (`createBrowserProverClient`) verifying `audren_circuits.wasm` (`b40616d4`) and `audren_joinsplit.upk` (`4a4eb5d8`) SHA-256 digests fail-closed.
 
 ### Browser Local Vault Encryption Reference (`apps/web/lib/vault-storage.ts`)
 

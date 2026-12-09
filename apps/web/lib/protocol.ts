@@ -15,9 +15,9 @@ import { CLASSIC_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, WSOL_MINT } from './au
 
 export const AUDREN = {
   version: '2.0.0',
-  sdkVersion: '2.0.0',
+  sdkVersion: '2.0.1',
   // Live npm package version currently published on npmjs.com (can trail `sdkVersion` on main before publish).
-  publishedSdkVersion: '2.0.0',
+  publishedSdkVersion: '2.0.1',
   protocolVersion: 2,
   releaseTag: 'v2.0.0',
   // The release currently verified on Mainnet; updated in Commit 2 immediately after the v2.0.0 Mainnet upgrade.
@@ -48,7 +48,7 @@ export const AUDREN = {
   executableHash: 'd1953ccc875084900609c1a0553ee497f2121211492a08853521f01bc53a0e0e',
   pkCompressedSha256: '1ce92006cbe487e55395b194f409496e98abc9f4faf5e7935b31ffcb7747b3f6',
   pkUncompressedSha256: '4a4eb5d81f9d5fef7e02afdbbb14f18be4e2c314cc64723753a2b90a82a0bf09',
-  wasmSha256: 'e7fd40f1d5580b938f55a3139a1a63f9eb74c4e8fb79270e014aca31a5055db9',
+  wasmSha256: 'b40616d40ad0c1da20fe466fcdfeff2faa7de3797778bc856ed1e5401e828072',
   securityEmail: 'security@audren.xyz',
   githubOrg: 'https://github.com/audren-xyz',
   githubCore: 'https://github.com/audren-xyz/audren',

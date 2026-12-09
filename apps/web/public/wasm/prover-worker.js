@@ -14,12 +14,12 @@ const CANONICAL_PK_SHA256 =
 const CANONICAL_UPK_BYTES = 16210224
 const CANONICAL_UPK_SHA256 =
   '4a4eb5d81f9d5fef7e02afdbbb14f18be4e2c314cc64723753a2b90a82a0bf09'
-const CANONICAL_WASM_BYTES = 880350
+const CANONICAL_WASM_BYTES = 880349
 const CANONICAL_WASM_SHA256 =
-  'e7fd40f1d5580b938f55a3139a1a63f9eb74c4e8fb79270e014aca31a5055db9'
+  'b40616d40ad0c1da20fe466fcdfeff2faa7de3797778bc856ed1e5401e828072'
 const WITNESS_TOTAL_BYTES = 4457
 const PROVE_OUTPUT_BYTES = 480
-const DEFAULT_WASM_URL = '/wasm/audren_circuits.wasm?v=e7fd40f1'
+const DEFAULT_WASM_URL = '/wasm/audren_circuits.wasm?v=b40616d4'
 const DEFAULT_PK_URL = '/wasm/audren_joinsplit.upk?v=4a4eb5d8'
 const DEFAULT_CACHE_NAME = 'audren-prover-v2'
 

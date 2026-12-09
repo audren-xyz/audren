@@ -108,9 +108,9 @@ export const CANONICAL_PK_SHA256 =
 export const CANONICAL_UPK_BYTES = 16_210_224;
 export const CANONICAL_UPK_SHA256 =
   '4a4eb5d81f9d5fef7e02afdbbb14f18be4e2c314cc64723753a2b90a82a0bf09';
-export const CANONICAL_WASM_BYTES = 880_350;
+export const CANONICAL_WASM_BYTES = 880_349;
 export const CANONICAL_WASM_SHA256 =
-  'e7fd40f1d5580b938f55a3139a1a63f9eb74c4e8fb79270e014aca31a5055db9';
+  'b40616d40ad0c1da20fe466fcdfeff2faa7de3797778bc856ed1e5401e828072';
 
 // OpenPage kinds (`0..=5`) & lookahead slots
 export const OPEN_PAGE_KIND_BUNDLE = 0;
