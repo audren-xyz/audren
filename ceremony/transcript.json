@@ -1,81 +1,88 @@
 {
-  "protocol": "Audren",
+  "schema": "audren-ceremony/v2",
+  "protocol_version": 2,
+  "provenance": "Audren v2 BLS12-381 Groth16 Phase-2 BGM17 Ceremony over Zcash phase1radix2m15 + Authenticated drand Quicknet BLS12-381 Beacon & Recorded Solana Mainnet Blockhash",
   "circuit": {
-    "name": "JoinSplit4AryCircuit",
-    "curve": "BN254 (alt_bn128)",
-    "proof_system": "Groth16 (ark-groth16 0.5.0 / LibsnarkReduction)",
-    "r1cs_constraints": 17861,
-    "fft_domain_size": 32768,
-    "fft_power": 15,
-    "merkle_arity": 4,
-    "merkle_depth": 20,
-    "max_lanes": 16,
-    "public_inputs": 1,
-    "proof_wire_bytes": 192
+    "name": "JoinSplitRedundantForestCircuit",
+    "curve": "BLS12-381",
+    "constraints": 27166,
+    "witnesses": 27146,
+    "instance_variables": 70,
+    "domain_size": 32768,
+    "r1cs_sha256": "9ea788f7ca2770a5a2b462ecc8455f638bf4ec9dd8db05c2eab963888694d2cd"
   },
   "phase1": {
-    "source": "Hermez / PSE Perpetual Powers of Tau",
-    "file": "powersOfTau28_hez_final_15.ptau",
-    "independent_contributors": "71+",
-    "bytes": 37831832,
-    "blake2b_512": "982372c867d229c236091f767e703253249a9b432c1710b4f326306bfa2428a17b06240359606cfe4d580b10a5a1f63fbed499527069c18ae17060472969ae6e",
-    "sha256": "3ef2ecc5b75d687048cf2d59195119b42fb07c5af639c5f283d84bfa69829e7f",
-    "official_mirror": "https://circom.info/powersOfTau28_hez_final_15.ptau"
+    "name": "Zcash Powers of Tau (phase1radix2m15, 87 contributors + #88 Bitcoin beacon)",
+    "source_url": "https://download.z.cash/downloads/powersoftau/phase1radix2m15",
+    "bytes": 18874656,
+    "sha256": "90a4fdbad4714f3126cd3665f6e229d935813c6d60f990c8e9b879ed16ddf933",
+    "blake2b_512": "6b28393195ebe14391e1e4f5d250b8321bb9d05b0ebabd5762494e68172ceaea4aaeea10e93d3cc036da12d6a813c3533e70576b2cc22f9cdd52446fdf8707db"
   },
   "phase2": {
-    "scheme": "BGM17 Groth16 Phase-2 MPC (Schnorr PoK + BN254 pairing & Fiat-Shamir RLC checks over all l_query & h_query points)",
-    "initial_pk_sha256": "c26cc7f794c3872dee8e8e0fbd62148fab650168ac214628987db91fdaec44ce",
+    "initial_pk_sha256": "bc8ce553f82a42936033536cbdeb564a26157a7393af58775381b1e3827048ae",
     "steps": [
       {
         "kind": "contribution",
-        "name": "audren_phase2_contribution_01",
-        "prev_pk_sha256": "c26cc7f794c3872dee8e8e0fbd62148fab650168ac214628987db91fdaec44ce",
-        "next_pk_sha256": "6a72472ade6693afbf77435ce7389cc73dec28a22a67805888117fdec86040ae",
-        "pub_delta_g1": "2a7e5208d6fd762e854d285fba606e0e6a3c794e604d468309abd127b9b5c124",
-        "pub_delta_g2": "d3baa7ca37abc96c6f56a2a98bb40d87b2701b7b7b60c395e4fc5edf5080370f0955741bed35fe4b39410354abb7d46cfc1ffde04bbbff2ad56a590fe9c88806",
-        "pok_r_g1": "17609a465923d004a81957144fe6e6f1144e8e95a6b4d21b8aa0f7cc06ad752b",
-        "pok_s": "196f6f0bbe54f1a76d65032748ddd2fda122a8a7d6577839c4d4165f7b04cb36",
-        "new_delta_g1": "2a7e5208d6fd762e854d285fba606e0e6a3c794e604d468309abd127b9b5c124",
-        "new_delta_g2": "d3baa7ca37abc96c6f56a2a98bb40d87b2701b7b7b60c395e4fc5edf5080370f0955741bed35fe4b39410354abb7d46cfc1ffde04bbbff2ad56a590fe9c88806"
+        "name": "audren_v2_contributor_1",
+        "prev_pk_sha256": "bc8ce553f82a42936033536cbdeb564a26157a7393af58775381b1e3827048ae",
+        "next_pk_sha256": "47bd2996760434538d0290816604532bfb3d55ff8f009ec98033454f90882eae",
+        "pub_delta_g1": "a6fec9157c331f43714d1f0777f912ed9fa0944e952316e94e3603fc571d91347926c91399feae0de7635f3caaf0c8ff",
+        "pub_delta_g2": "8235ad9b98c0270b49f4705306e01f59522e1e3e4db5f2fe22dc6111e90b9dc5b44c068ac335da902c0985802fa03d8215dc6553fc6f1c69ff84595012d505c8406f91fb02919afb494dc0dd61e9a29303382450e5a7e82e74ec75eaff8b2244",
+        "pok_r_g1": "909e83808bdce48e3fd882b0c6002bc0708ccbc0da83c7babdaeb497e92714b3ada9e9d8445e16f860584be56c21abfc",
+        "pok_s": "5a40b671f1c950ae448f2ccf9c141df81e2549e1cda033638f0aa2fcb7a12d9d",
+        "new_delta_g1": "a6fec9157c331f43714d1f0777f912ed9fa0944e952316e94e3603fc571d91347926c91399feae0de7635f3caaf0c8ff",
+        "new_delta_g2": "8235ad9b98c0270b49f4705306e01f59522e1e3e4db5f2fe22dc6111e90b9dc5b44c068ac335da902c0985802fa03d8215dc6553fc6f1c69ff84595012d505c8406f91fb02919afb494dc0dd61e9a29303382450e5a7e82e74ec75eaff8b2244"
       },
       {
         "kind": "contribution",
-        "name": "audren_phase2_contribution_02",
-        "prev_pk_sha256": "6a72472ade6693afbf77435ce7389cc73dec28a22a67805888117fdec86040ae",
-        "next_pk_sha256": "2adbef1d597f42d19b637bd2e0e128c15371107fd85fc69d280abf70abd04273",
-        "pub_delta_g1": "e56b84f3cad205282908a23e50a4865fb4ab8404fe876ede78d5c05cbbf3e405",
-        "pub_delta_g2": "07ac40c3b332c485f36e2eccf08ceb8c3cfb7b291454b89a890f6e6c0769192f428fc535fb4c81a6dc4e62fd07be8070fcd1bad2cf58f54c833ba8c52d83879d",
-        "pok_r_g1": "615b681efe77baf76435878c0b1bb52ff0ca99f279cbe28f26fcd6242ac80898",
-        "pok_s": "0a3521ea47ceb45044557bb08ad8cba502b2a3e96a449149930ad65b9b645a8d",
-        "new_delta_g1": "cc9e348bfbac7b77aa179f81c6bdba80bc48a2e46508c317d9ab544cc45a15a9",
-        "new_delta_g2": "7a4e69d4a5652e7e359d2325cbcd48845c17d122beed6f7ebd3cbec0e9df20106fbf7f6d9519cdd89a46f625dca862f6dac179aad4396b5a796e83cbbb60d710"
+        "name": "audren_v2_contributor_2",
+        "prev_pk_sha256": "47bd2996760434538d0290816604532bfb3d55ff8f009ec98033454f90882eae",
+        "next_pk_sha256": "454ee840b438b4e4b8312b28b8265ad95a9102976230dac9649542165b6023ca",
+        "pub_delta_g1": "abc00d0332381784026c55479094826823ea9e2052c138e0ed5a7ed4929099e7fd9bff37a7f5898c8f3d5fba09cf0e4d",
+        "pub_delta_g2": "9619a6e8d1b0a99a52f7ebcb87d8d0d9a0b8650a06a42b9f140439c050f1d4d0edadbe4504eaf0cc50b6ca978105f3190ce86922034e324efbb80492607c4b482614e4de92a79dfb29c8e6e04bc98c584083236c53585463373eb616dd541695",
+        "pok_r_g1": "b7320ac84743088e45457321ebf5656ac716823adb7bbe6d2984e5a007d11fc762b0516db19f76dafaacdac7298de6d5",
+        "pok_s": "1e9dfc33e7ac95625f3bcf81ecac61369455f6c6d0394ad29aacf75d49e608a2",
+        "new_delta_g1": "b1350883b4a33f3bd8418afb95186e4c0fe763829ac82a030377574caabb41bf8c5bfbc790ab250287cb85d3a26033af",
+        "new_delta_g2": "80966271f2e14af867fac71736a9f13e82e9f412ce503f672a18dcebf834e4353b434d6fcf59e58b5f039a9d191e571f163d5c6ea2f121e4af902243325536e88a2ec7bbd5deca9d77f44b8aef06306f6aa6bb2863af145eb406220e7e8937f1"
+      },
+      {
+        "kind": "contribution",
+        "name": "audren_v2_contributor_3",
+        "prev_pk_sha256": "454ee840b438b4e4b8312b28b8265ad95a9102976230dac9649542165b6023ca",
+        "next_pk_sha256": "0af2190e5864ec23028949a6c46237d8a29522826e0847142935b8d0819693bf",
+        "pub_delta_g1": "93c2fac1bc77f3a20688a4a7903bfbb4509528c6220939cda414d2ef3807a0e892002726646102caf03380c5dfe1bbed",
+        "pub_delta_g2": "879e6eb808ffffd5e19704ec0659d39708a7381e4129b6fc826b6af5cccbf017f77f8af451c0f059a1f85ae47c33983d15582b52e6feedeb5c1dc78dc4675438ccaa431b56d45de80614cf1191dd0851a1f7cacd51d728f5ef5574d7aa098e75",
+        "pok_r_g1": "8474363dd53296997eb49cd556a6070feb1007d08895e264cd1f9f9f9879985e34c3bee0c05e51feca519b722f33fe8f",
+        "pok_s": "53bd8c61454eb71d1f79d283a1068c0a16829f37f0c69672e54fe57e5bd77b2d",
+        "new_delta_g1": "8009ff751c91147563bc9312d48f9395168b5d18ecf276348d4c92c66bd745f63d87138949e36a5452356b788f588bcd",
+        "new_delta_g2": "a3b18d3f749bde50d7ac97a58a186e86504d8ded8c8622aeab1b3f43a071ca227477e8cc0e5a6bdcbf100b36b47cfe6a1713593847b42be76dd45cc13a654961bd80f0b2d06af061db40778f9cf35716b44fef4dd67c6e702e20680215a3242c"
       },
       {
         "kind": "beacon",
-        "name": "drand_quicknet_and_solana_mainnet_finalized_beacon",
+        "name": "drand_quicknet_and_solana_mainnet_blockhash_beacon",
+        "prev_pk_sha256": "0af2190e5864ec23028949a6c46237d8a29522826e0847142935b8d0819693bf",
+        "next_pk_sha256": "1ce92006cbe487e55395b194f409496e98abc9f4faf5e7935b31ffcb7747b3f6",
+        "pub_delta_g1": "8b062528d7c1320a4f02ba5efe8627205fa1faa619abddf31d15b0e133c7574c0a38ea4f075c7733c07948db622ef0c2",
+        "pub_delta_g2": "9477fb4647ce79d73c70a0b34f6239b9582017f0ba141b3925aac2035dd42e1e15d14ff1c190ec5fe2e17f1c7788211510be98825a6ac1834ba26f696d0709b436090ff96bd46e8bf518d6fa9419ef2ddd01531b19c4f41766b396dbd0779081",
+        "pok_r_g1": "b9bc02c64b785810ad76070c08cc77b559e7948d92478ba03cd308e5b7588d4dec2a6a8f13136c02e30b414e5cfe5bbc",
+        "pok_s": "319207d77a24d00b9f128d387016badc97477fc2cebfb7662d6aa7a038b2ef16",
+        "new_delta_g1": "8bd8efe4bcf8a7a4a34f45569874e3db912ef6799acf619555cc5b3ce5ba1e943ac30b2229f6f0baaa6d136add7f0ca4",
+        "new_delta_g2": "858fab765a129344d0196febd4f8395274e246fc7b8de276225d3acccea4dcf6655d6635e6b3c8717ffa1b389b4ec980053d4e4fac13afd8b76023e116f01272fcf913e28aec93b74b86de76f64aaf7e3d3c855e73d6c70353dfdc3ff685053e",
         "drand_chain_hash": "52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971",
-        "drand_round": 34194203,
-        "drand_randomness": "32cfabece8d0d96c52111336e048c9915d02ac8d68fe0cd850c906efa8ced63e",
-        "solana_mainnet_slot": 472705896,
-        "solana_mainnet_blockhash": "DgJUj8Wfu8R6XLTae3PZuQYXhdgAG8hN3g1NyaR3cxHr",
-        "sha256_delay_iterations": 1048576,
-        "prev_pk_sha256": "2adbef1d597f42d19b637bd2e0e128c15371107fd85fc69d280abf70abd04273",
-        "next_pk_sha256": "2b22603e466c79b6710e01898dc8b458b09a3ee905b25db996f0c59e76187ee4",
-        "pub_delta_g1": "c4f3ed8da3c9a7a6dda93843ba2d2d4a3beda1f08527c678ad57cb35586a8b08",
-        "pub_delta_g2": "c6e28739eacaa0757e16c9f8b8189a43ceee9e65e0712db1ab883a20ec63a222e7294e7d8f5eeb731cf9ad0c7d1f81c7385fcfe20441f4057107f7baa4dbef03",
-        "pok_r_g1": "11d5f4d6790f1e8899ee12292ccb43ab765ff2e2c0715e711129bed0bd0434ae",
-        "pok_s": "025676433f551761bebf0eed276169f8f8ab8aae7e19a701a44d81918cb00908",
-        "new_delta_g1": "4ff77a8ae50274271d3cdf318799f663302163255bdf748b109159cabfd4021a",
-        "new_delta_g2": "ccfbe5cb78ae2bd09ac29c8cd0740522cc1ad55a1be222306123c083b77f74074ee3beb19c75ff6b350aa7211172c1e08a1b71a000ee0e126554063a0f7f0aa8"
+        "drand_round": 34658371,
+        "drand_signature": "a452d3a9d66f09e197c2f1d98c0a41710fa3ea375166f2f742d4e59dd9911a090256aaad0370ccfb67c09afbda2d312a",
+        "drand_randomness": "9b533b35bbe6ac94c84e206caa2d748cb3e54f13b3c091ff9695561cfd7f1c15",
+        "solana_mainnet_slot": 479205145,
+        "solana_mainnet_blockhash": "9UVQFJECE1pqSw3yTZptdzhkh8ykW6ahqxr4ZVAwLzEk",
+        "sha256_delay_iterations": 1048576
       }
-    ],
-    "community_expansion_open": true,
-    "honest_disclosure": "Phase 1 is anchored to the official Hermez/PSE Perpetual Powers of Tau (71+ independent public contributors). Phase 2 contains the initial zeroized OS-CSPRNG contributions plus a verifiable live drand Quicknet (#34194203) and Solana Mainnet finalized blockhash (#472705896) randomness beacon (2^20 SHA-256 delay). Additional independent community Phase-2 contributions remain welcome via `ceremony contribute` prior to external security audit completion and BPF upgrade authority freeze."
+    ]
   },
   "final_artifacts": {
-    "proving_key_file": "audren_joinsplit.pk",
-    "proving_key_bytes": 3927280,
-    "proving_key_sha256": "2b22603e466c79b6710e01898dc8b458b09a3ee905b25db996f0c59e76187ee4",
-    "vk_generated_rs_sha256": "a93911a19ea782bf276f8325e9e97f21fd4004372919bf3ca2a38a9851e668e8"
+    "proving_key_bytes": 8105136,
+    "proving_key_sha256": "1ce92006cbe487e55395b194f409496e98abc9f4faf5e7935b31ffcb7747b3f6",
+    "proving_key_uncompressed_bytes": 16210224,
+    "proving_key_uncompressed_sha256": "4a4eb5d81f9d5fef7e02afdbbb14f18be4e2c314cc64723753a2b90a82a0bf09",
+    "vk_generated_rs_sha256": "4341cc94e0b899b420a1d817b809d478c635215506228ca8ab60b29925d1a622"
   }
 }

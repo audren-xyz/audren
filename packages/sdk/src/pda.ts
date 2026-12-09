@@ -1,34 +1,39 @@
 /**
- * Solana Base58 codec, BIP-350 Bech32m `aud1...` stealth address codec (HRP `"aud"`,
- * version `0x01`, 65-byte payload, 114 chars), and canonical 15 Audren v1 PDA derivations
- * (`audren_*`) matching `crates/client/src/pda.rs` byte-for-byte.
+ * Solana Base58 codec, BIP-350 Bech32m dual v2 stealth address codecs (`aud1...` compact +
+ * `audpq1...` zero-RPC full address), and all 18 canonical Audren v2 PDA derivations
+ * (`audren_pq1_*`) matching `crates/client/src/pda.rs` byte-for-byte.
  */
 
-import { x25519 } from '@noble/curves/ed25519.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import {
   ASSOCIATED_TOKEN_PROGRAM_ID,
   AUDREN_PROGRAM_ID,
+  BLS12_381_G1_COMPRESSED_LEN,
+  BUNDLE_SEED,
+  CHECKPOINT_SEED_DOMAIN,
   CLASSIC_TOKEN_PROGRAM_ID,
   ESCROW_SEED,
   GUARDIAN_SEED,
-  LANE_RENT_SEED,
-  LANE_SEED,
+  KEM_KEY_SEED,
+  KEM_SEED,
   MEMO_SEED,
   NF_PAGE_SEED,
   NULLIFIER_SEED,
   NUM_ESCROW_SHARDS,
-  NUM_LANES,
   POOL_SEED,
+  RENT_VAULT_SEED,
   ROOTS_SEED,
   ROOT_CHECKPOINT_SEED,
+  SIBLING_SEED,
   SUBROOT_SEED,
-  SUBTREE_SEED,
+  TREE_SEED,
   UNWRAP_SEED,
   VAULT_AUTH_SEED,
   VAULT_GUARD_SEED,
+  XWING_PK_LEN,
 } from './constants.js';
 import { isCanonicalFr } from './poseidon.js';
+import { computeKemKeyHash, validateXWingPublicKey } from './xwing.js';
 
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 const BASE58_MAP = new Int16Array(128).fill(-1);
@@ -43,35 +48,16 @@ for (let i = 0; i < BECH32_CHARSET.length; i++) {
 }
 const BECH32M_CONST = 0x2bc830a3;
 const BECH32_GEN = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3] as const;
-const BECH32_MAX_LEN = 128;
-const AUDREN_ADDR_HRP = 'aud';
-const ADDR_VERSION_V1 = 0x01;
-const X25519_PROBE_SCALAR = new Uint8Array(32).fill(0x09);
 
-function isAllZero32(bytes: Uint8Array): boolean {
-  if (!(bytes instanceof Uint8Array) || bytes.byteLength !== 32) return true;
-  let acc = 0;
-  for (let i = 0; i < 32; i++) acc |= bytes[i]!;
-  return acc === 0;
-}
-
-/**
- * Verify an X25519 public key is contributory (rejects all-zero and Curve25519 order-8 low-order
- * points using the fixed RFC 7748 probe scalar `[0x09; 32]`).
- */
-export function isContributoryX25519Point(viewPk: Uint8Array): boolean {
-  if (!(viewPk instanceof Uint8Array) || viewPk.byteLength !== 32) return false;
-  let shared: Uint8Array;
-  try {
-    shared = x25519.getSharedSecret(X25519_PROBE_SCALAR, viewPk);
-  } catch {
-    return false;
-  }
-  return !isAllZero32(shared);
-}
+export const AUDREN_SHORT_ADDR_HRP = 'aud';
+export const AUDREN_FULL_ADDR_HRP = 'audpq';
+export const ADDR_VERSION_V2 = 0x02;
+const MAX_SHORT_BECH32M_LEN = 128;
+const MAX_FULL_BECH32M_LEN = 2_048;
 
 const utf8Encoder = new TextEncoder();
 const PDA_MARKER = utf8Encoder.encode('ProgramDerivedAddress');
+const CHECKPOINT_SEED_DOMAIN_BYTES = utf8Encoder.encode(CHECKPOINT_SEED_DOMAIN);
 
 const ED25519_P = (1n << 255n) - 19n;
 const ED25519_D = 37095705934669439343138083508754565189542113879843219016388785533085940283555n;
@@ -85,15 +71,33 @@ export interface DerivedPda {
   bump: number;
 }
 
-export interface ParsedAudrenAddress {
+export interface ParsedShortAudrenAddress {
+  kind: 'compact';
   encoded: string;
-  spendPk: Uint8Array; // 32 bytes canonical BN254 Fr BE
-  viewPk: Uint8Array; // 32 bytes X25519 public key
+  spendPk: Uint8Array; // 32 B canonical BLS12-381 Fr BE
+  kemKeyHash: Uint8Array; // 32 B SHA-256(xwingPk)
+}
+
+export interface ParsedFullAudrenAddress {
+  kind: 'full';
+  encoded: string;
+  spendPk: Uint8Array; // 32 B canonical BLS12-381 Fr BE
+  xwingPk: Uint8Array; // 1,216 B X-Wing public key
+  kemKeyHash: Uint8Array; // 32 B SHA-256(xwingPk)
+}
+
+export type ParsedAudrenAddress = ParsedShortAudrenAddress | ParsedFullAudrenAddress;
+
+function isAllZero32(bytes: Uint8Array): boolean {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength !== 32) return true;
+  let acc = 0;
+  for (let i = 0; i < 32; i++) acc |= bytes[i]!;
+  return acc === 0;
 }
 
 export function base58Encode(bytes: Uint8Array): string {
   if (!(bytes instanceof Uint8Array)) {
-    throw new RangeError(`base58Encode input must be a Uint8Array, got ${String(bytes)}`);
+    throw new RangeError(`base58Encode input must be a Uint8Array, got ${typeof bytes}`);
   }
   if (bytes.byteLength === 0) return '';
   let zeros = 0;
@@ -171,14 +175,14 @@ export function toPubkeyBytes(pubkey: string | Uint8Array): Uint8Array {
   }
   if (!(pubkey instanceof Uint8Array) || pubkey.byteLength !== 32) {
     throw new RangeError(
-      `Solana public key must be a base58 string or 32-byte Uint8Array, got ${pubkey instanceof Uint8Array ? pubkey.byteLength : String(pubkey)}`,
+      `Solana public key must be a base58 string or 32-byte Uint8Array, got ${pubkey instanceof Uint8Array ? `${pubkey.byteLength} bytes` : typeof pubkey}`,
     );
   }
   return pubkey;
 }
 
 // =============================================================================
-// Canonical BIP-350 Bech32m Codec (`hrp = "aud"`, up to 128 chars)
+// Canonical BIP-350 Bech32m Codec (`aud1...` & `audpq1...`)
 // =============================================================================
 
 function bech32Polymod(values: readonly number[]): number {
@@ -248,13 +252,10 @@ function convertBits(
   return out;
 }
 
-/**
- * Encode raw bytes with a BIP-350 Bech32m HRP (`bech32mEncodeBytes`).
- */
 export function bech32mEncodeBytes(
   hrp: string,
   raw: Uint8Array,
-  maxLen: number = BECH32_MAX_LEN,
+  maxLen: number = MAX_FULL_BECH32M_LEN,
 ): string {
   if (typeof hrp !== 'string' || hrp.length === 0) {
     throw new RangeError('Bech32m HRP must be a non-empty lowercase ASCII string');
@@ -279,19 +280,14 @@ export function bech32mEncodeBytes(
   return out;
 }
 
-/**
- * Strictly decode a BIP-350 Bech32m string with an expected HRP and maximum character length.
- * Rejects leading/trailing whitespace, non-printable ASCII, mixed case, wrong HRP, invalid
- * Bech32m checksum, and non-zero padding bits.
- */
 export function bech32mDecodeBytes(
   encoded: string,
   expectedHrp: string,
-  maxLen: number = BECH32_MAX_LEN,
+  maxLen: number = MAX_FULL_BECH32M_LEN,
 ): { encoded: string; bytes: Uint8Array } {
   if (typeof encoded !== 'string' || encoded.length < 8 || encoded.length > maxLen) {
     throw new Error(
-      `Invalid Bech32m string length (${typeof encoded === 'string' ? encoded.length : String(encoded)})`,
+      `Invalid Bech32m input (${typeof encoded === 'string' ? `length ${encoded.length}` : typeof encoded})`,
     );
   }
   let hasLower = false;
@@ -314,7 +310,7 @@ export function bech32mDecodeBytes(
   }
   const hrp = lower.slice(0, sep);
   if (hrp !== expectedHrp) {
-    throw new Error(`Invalid Bech32m HRP: expected "${expectedHrp}", got "${hrp}"`);
+    throw new Error(`Invalid Bech32m HRP (expected "${expectedHrp}")`);
   }
   const dataPart = lower.slice(sep + 1);
   const dataValues: number[] = [];
@@ -322,7 +318,7 @@ export function bech32mDecodeBytes(
     const code = dataPart.charCodeAt(i);
     const val = code < 128 ? BECH32_CHARSET_MAP[code]! : -1;
     if (val < 0) {
-      throw new Error(`Invalid Bech32m character '${dataPart[i]}'`);
+      throw new Error('Invalid Bech32m character');
     }
     dataValues.push(val);
   }
@@ -334,62 +330,101 @@ export function bech32mDecodeBytes(
   return { encoded: lower, bytes };
 }
 
-/**
- * Encode `(spendPk[32], viewPk[32])` into a canonical BIP-350 Bech32m `aud1...` stealth address
- * (`hrp = "aud"`, payload `0x01 || spend_pk[32] || view_pk[32]`, 114 lowercase characters).
- */
-export function formatAudrenAddress(spendPk: Uint8Array, viewPk: Uint8Array): string {
+/** Encode compact v2 `aud1...` address (`0x02 || spendPk[32] || kemKeyHash[32]`, 114 chars). */
+export function formatAudrenAddress(spendPk: Uint8Array, kemKeyHash: Uint8Array): string {
   if (
     !(spendPk instanceof Uint8Array) ||
     spendPk.byteLength !== 32 ||
-    !(viewPk instanceof Uint8Array) ||
-    viewPk.byteLength !== 32
+    !(kemKeyHash instanceof Uint8Array) ||
+    kemKeyHash.byteLength !== 32
   ) {
-    throw new RangeError('spendPk and viewPk must each be a 32-byte Uint8Array');
+    throw new RangeError('spendPk and kemKeyHash must each be a 32-byte Uint8Array');
   }
-  if (!isCanonicalFr(spendPk)) {
-    throw new Error('spendPk must be a canonical BN254 Fr scalar (< r)');
+  if (isAllZero32(spendPk) || !isCanonicalFr(spendPk)) {
+    throw new Error('spendPk must be a non-zero canonical BLS12-381 Fr scalar (< r)');
   }
-  if (!isContributoryX25519Point(viewPk)) {
-    throw new Error('viewPk must be a contributory X25519 public key (non-low-order)');
+  if (isAllZero32(kemKeyHash)) {
+    throw new Error('kemKeyHash must be non-zero');
   }
   const raw = new Uint8Array(65);
-  raw[0] = ADDR_VERSION_V1;
+  raw[0] = ADDR_VERSION_V2;
   raw.set(spendPk, 1);
-  raw.set(viewPk, 33);
-  return bech32mEncodeBytes(AUDREN_ADDR_HRP, raw, BECH32_MAX_LEN);
+  raw.set(kemKeyHash, 33);
+  return bech32mEncodeBytes(AUDREN_SHORT_ADDR_HRP, raw, MAX_SHORT_BECH32M_LEN);
 }
 
-/**
- * Strictly decode and validate a BIP-350 Bech32m `aud1...` stealth address.
- * Rejects leading/trailing whitespace, mixed case, wrong HRP, invalid Bech32m checksum,
- * non-zero pad bits, wrong payload length, wrong version byte (`!== 0x01`),
- * non-canonical `spendPk >= r`, and non-contributory / low-order X25519 `viewPk`.
- */
-export function parseAudrenAddress(encoded: string): ParsedAudrenAddress {
+/** Encode self-contained zero-RPC v2 `audpq1...` address (`0x02 || spendPk[32] || xwingPk[1,216]`). */
+export function formatAudrenFullAddress(spendPk: Uint8Array, xwingPk: Uint8Array): string {
+  if (!(spendPk instanceof Uint8Array) || spendPk.byteLength !== 32) {
+    throw new RangeError('spendPk must be a 32-byte Uint8Array');
+  }
+  if (isAllZero32(spendPk) || !isCanonicalFr(spendPk)) {
+    throw new Error('spendPk must be a non-zero canonical BLS12-381 Fr scalar (< r)');
+  }
+  validateXWingPublicKey(xwingPk);
+  const raw = new Uint8Array(1 + 32 + XWING_PK_LEN);
+  raw[0] = ADDR_VERSION_V2;
+  raw.set(spendPk, 1);
+  raw.set(xwingPk, 33);
+  return bech32mEncodeBytes(AUDREN_FULL_ADDR_HRP, raw, MAX_FULL_BECH32M_LEN);
+}
+
+export function parseAudrenShortAddress(encoded: string): ParsedShortAudrenAddress {
   const { encoded: lower, bytes: raw } = bech32mDecodeBytes(
     encoded,
-    AUDREN_ADDR_HRP,
-    BECH32_MAX_LEN,
+    AUDREN_SHORT_ADDR_HRP,
+    MAX_SHORT_BECH32M_LEN,
   );
-  if (raw.byteLength !== 65 || raw[0] !== ADDR_VERSION_V1) {
-    throw new Error(`Invalid Audren address payload length or version (len=${raw.byteLength}, v=${raw[0]})`);
+  if (raw.byteLength !== 65 || raw[0] !== ADDR_VERSION_V2) {
+    throw new Error(`Invalid Audren v2 aud1 payload length or version (len=${raw.byteLength}, v=${raw[0]})`);
   }
   const spendPk = raw.slice(1, 33);
-  const viewPk = raw.slice(33, 65);
-  if (!isCanonicalFr(spendPk)) {
-    throw new Error('Audren address spendPk is not a canonical BN254 Fr scalar');
+  const kemKeyHash = raw.slice(33, 65);
+  if (isAllZero32(spendPk) || !isCanonicalFr(spendPk)) {
+    throw new Error('Audren address spendPk is not a non-zero canonical BLS12-381 Fr scalar');
   }
-  if (!isContributoryX25519Point(viewPk)) {
-    throw new Error('Audren address viewPk is a low-order X25519 public key');
+  if (isAllZero32(kemKeyHash)) {
+    throw new Error('Audren address kemKeyHash must be non-zero');
   }
-  return { encoded: lower, spendPk, viewPk };
+  return { kind: 'compact', encoded: lower, spendPk, kemKeyHash };
 }
 
-/**
- * Returns `true` iff `encoded` is a syntactically and cryptographically valid BIP-350 Bech32m
- * `aud1...` stealth address (canonical BN254 `spendPk < r` + contributory X25519 `viewPk`).
- */
+export function parseAudrenFullAddress(encoded: string): ParsedFullAudrenAddress {
+  const { encoded: lower, bytes: raw } = bech32mDecodeBytes(
+    encoded,
+    AUDREN_FULL_ADDR_HRP,
+    MAX_FULL_BECH32M_LEN,
+  );
+  if (raw.byteLength !== 1 + 32 + XWING_PK_LEN || raw[0] !== ADDR_VERSION_V2) {
+    throw new Error(
+      `Invalid Audren v2 audpq1 payload length or version (len=${raw.byteLength}, v=${raw[0]})`,
+    );
+  }
+  const spendPk = raw.slice(1, 33);
+  const xwingPk = raw.slice(33, 33 + XWING_PK_LEN);
+  if (isAllZero32(spendPk) || !isCanonicalFr(spendPk)) {
+    throw new Error('Audren full address spendPk is not a non-zero canonical BLS12-381 Fr scalar');
+  }
+  validateXWingPublicKey(xwingPk);
+  const kemKeyHash = computeKemKeyHash(xwingPk);
+  return { kind: 'full', encoded: lower, spendPk, xwingPk, kemKeyHash };
+}
+
+/** Parse either compact `aud1...` or zero-RPC full `audpq1...` v2 Bech32m address strictly. */
+export function parseAudrenAddress(encoded: string): ParsedAudrenAddress {
+  if (typeof encoded !== 'string') {
+    throw new Error('Audren address must be a string');
+  }
+  const lower = encoded.toLowerCase();
+  if (lower.startsWith('audpq1')) {
+    return parseAudrenFullAddress(encoded);
+  }
+  if (lower.startsWith('aud1')) {
+    return parseAudrenShortAddress(encoded);
+  }
+  throw new Error('Audren v2 address must start with aud1 or audpq1');
+}
+
 export function isValidAudrenAddress(encoded: string): boolean {
   try {
     parseAudrenAddress(encoded);
@@ -398,6 +433,33 @@ export function isValidAudrenAddress(encoded: string): boolean {
     return false;
   }
 }
+
+/** Resolve a compact `aud1...` address + fetched `xwingPk` into a verified `ParsedFullAudrenAddress`. */
+export function resolveCompactAudrenAddress(
+  compact: ParsedShortAudrenAddress | string,
+  xwingPk: Uint8Array,
+): ParsedFullAudrenAddress {
+  const parsed = typeof compact === 'string' ? parseAudrenShortAddress(compact) : compact;
+  validateXWingPublicKey(xwingPk);
+  const hash = computeKemKeyHash(xwingPk);
+  let diff = 0;
+  for (let i = 0; i < 32; i++) diff |= hash[i]! ^ parsed.kemKeyHash[i]!;
+  if (diff !== 0) {
+    throw new Error('Fetched xwingPk SHA-256 does not match compact address kemKeyHash');
+  }
+  const encoded = formatAudrenFullAddress(parsed.spendPk, xwingPk);
+  return {
+    kind: 'full',
+    encoded,
+    spendPk: parsed.spendPk,
+    xwingPk: xwingPk.slice(),
+    kemKeyHash: hash,
+  };
+}
+
+// =============================================================================
+// Solana Ed25519 Off-Curve Check & All 18 Canonical `audren_pq1_*` PDAs
+// =============================================================================
 
 function modP(n: bigint): bigint {
   const r = n % ED25519_P;
@@ -447,15 +509,9 @@ export function isOnEd25519Curve(bytes: Uint8Array): boolean {
 const U32_MAX = 0xffff_ffff;
 const U64_MAX = 0xffff_ffff_ffff_ffffn;
 
-function assertLaneId(laneId: number): void {
-  if (!Number.isInteger(laneId) || laneId < 0 || laneId >= NUM_LANES) {
-    throw new RangeError(`laneId must be 0..${NUM_LANES - 1}, got ${laneId}`);
-  }
-}
-
 function u32le(n: number): Uint8Array {
   if (!Number.isInteger(n) || n < 0 || n > U32_MAX) {
-    throw new RangeError(`u32 value out of range (0..=${U32_MAX}), got ${n}`);
+    throw new RangeError(`u32 value out of range (0..=${U32_MAX}), got ${typeof n}`);
   }
   const out = new Uint8Array(4);
   new DataView(out.buffer).setUint32(0, n, true);
@@ -464,7 +520,7 @@ function u32le(n: number): Uint8Array {
 
 function u64le(n: bigint): Uint8Array {
   if (typeof n !== 'bigint' || n < 0n || n > U64_MAX) {
-    throw new RangeError(`u64 value out of range (0..=2^64-1), got ${String(n)}`);
+    throw new RangeError(`u64 value out of range (0..=2^64-1), got ${typeof n}`);
   }
   const out = new Uint8Array(8);
   new DataView(out.buffer).setBigUint64(0, n, true);
@@ -477,7 +533,7 @@ function sha256ConcatSync(parts: readonly Uint8Array[]): Uint8Array {
   let total = 0;
   for (const p of parts) {
     if (!(p instanceof Uint8Array)) {
-      throw new RangeError(`Expected Uint8Array seed part, got ${String(p)}`);
+      throw new RangeError(`Expected Uint8Array seed part, got ${typeof p}`);
     }
     total += p.byteLength;
   }
@@ -495,21 +551,13 @@ export function findProgramAddressSync(
   seeds: readonly Uint8Array[],
   programId: string | Uint8Array = AUDREN_PROGRAM_ID,
 ): DerivedPda {
-  if (!Array.isArray(seeds)) {
-    throw new RangeError('seeds must be an array of Uint8Arrays');
-  }
-  if (seeds.length >= 16) {
-    throw new RangeError(`Solana PDA supports at most 15 caller seeds, got ${seeds.length}`);
+  if (!Array.isArray(seeds) || seeds.length >= 16) {
+    throw new RangeError(`Solana PDA supports 0..15 caller seeds, got ${Array.isArray(seeds) ? seeds.length : typeof seeds}`);
   }
   for (let i = 0; i < seeds.length; i++) {
     const s = seeds[i];
-    if (!(s instanceof Uint8Array)) {
-      throw new RangeError(`PDA seed[${i}] must be a Uint8Array, got ${String(s)}`);
-    }
-    if (s.byteLength > MAX_SEED_LEN) {
-      throw new RangeError(
-        `PDA seed[${i}] length ${s.byteLength} exceeds Solana MAX_SEED_LEN (${MAX_SEED_LEN})`,
-      );
+    if (!(s instanceof Uint8Array) || s.byteLength > MAX_SEED_LEN) {
+      throw new RangeError(`PDA seed[${i}] must be Uint8Array(<=32 B)`);
     }
   }
   const programBytes = toPubkeyBytes(programId);
@@ -525,132 +573,127 @@ export function findProgramAddressSync(
       };
     }
   }
-  throw new Error('Unable to find viable PDA bump');
+  throw new Error('Unable to find a viable program address bump seed');
+}
+
+function seedBytes(s: string): Uint8Array {
+  return utf8Encoder.encode(s);
 }
 
 export function derivePoolPdaSync(
-  poolId = 0,
+  poolId: number,
   programId: string | Uint8Array = AUDREN_PROGRAM_ID,
 ): DerivedPda {
-  return findProgramAddressSync([utf8Encoder.encode(POOL_SEED), u32le(poolId)], programId);
+  return findProgramAddressSync([seedBytes(POOL_SEED), u32le(poolId)], programId);
 }
 
 export function deriveVaultAuthPdaSync(
-  poolId = 0,
+  poolId: number,
   programId: string | Uint8Array = AUDREN_PROGRAM_ID,
 ): DerivedPda {
-  return findProgramAddressSync([utf8Encoder.encode(VAULT_AUTH_SEED), u32le(poolId)], programId);
+  return findProgramAddressSync([seedBytes(VAULT_AUTH_SEED), u32le(poolId)], programId);
 }
 
-export function deriveLanePdaSync(
+export function deriveTreePdaSync(
   poolId: number,
-  laneId: number,
   programId: string | Uint8Array = AUDREN_PROGRAM_ID,
 ): DerivedPda {
-  assertLaneId(laneId);
-  return findProgramAddressSync(
-    [utf8Encoder.encode(LANE_SEED), u32le(poolId), new Uint8Array([laneId])],
-    programId,
-  );
+  return findProgramAddressSync([seedBytes(TREE_SEED), u32le(poolId)], programId);
 }
 
-export function deriveLaneRentVaultPdaSync(
+export function deriveRentVaultPdaSync(
   poolId: number,
-  laneId: number,
   programId: string | Uint8Array = AUDREN_PROGRAM_ID,
 ): DerivedPda {
-  assertLaneId(laneId);
-  return findProgramAddressSync(
-    [utf8Encoder.encode(LANE_RENT_SEED), u32le(poolId), new Uint8Array([laneId])],
-    programId,
-  );
+  return findProgramAddressSync([seedBytes(RENT_VAULT_SEED), u32le(poolId)], programId);
 }
 
-export function deriveSubtreePdaSync(
+export function deriveRootsPdaSync(
   poolId: number,
-  laneId: number,
+  programId: string | Uint8Array = AUDREN_PROGRAM_ID,
+): DerivedPda {
+  return findProgramAddressSync([seedBytes(ROOTS_SEED), u32le(poolId)], programId);
+}
+
+export function deriveBundlePdaSync(
+  poolId: number,
   pageSeq: bigint,
   programId: string | Uint8Array = AUDREN_PROGRAM_ID,
 ): DerivedPda {
-  assertLaneId(laneId);
-  return findProgramAddressSync(
-    [utf8Encoder.encode(SUBTREE_SEED), u32le(poolId), new Uint8Array([laneId]), u64le(pageSeq)],
-    programId,
-  );
+  return findProgramAddressSync([seedBytes(BUNDLE_SEED), u32le(poolId), u64le(pageSeq)], programId);
+}
+
+export function deriveSiblingPdaSync(
+  poolId: number,
+  pageSeq: bigint,
+  programId: string | Uint8Array = AUDREN_PROGRAM_ID,
+): DerivedPda {
+  return findProgramAddressSync([seedBytes(SIBLING_SEED), u32le(poolId), u64le(pageSeq)], programId);
 }
 
 export function deriveSubrootPdaSync(
   poolId: number,
-  laneId: number,
-  rootPageSeq: bigint,
+  pageSeq: bigint,
   programId: string | Uint8Array = AUDREN_PROGRAM_ID,
 ): DerivedPda {
-  assertLaneId(laneId);
-  return findProgramAddressSync(
-    [utf8Encoder.encode(SUBROOT_SEED), u32le(poolId), new Uint8Array([laneId]), u64le(rootPageSeq)],
-    programId,
-  );
+  return findProgramAddressSync([seedBytes(SUBROOT_SEED), u32le(poolId), u64le(pageSeq)], programId);
 }
 
 export function deriveMemoPdaSync(
   poolId: number,
-  laneId: number,
   pageSeq: bigint,
   programId: string | Uint8Array = AUDREN_PROGRAM_ID,
 ): DerivedPda {
-  assertLaneId(laneId);
-  return findProgramAddressSync(
-    [utf8Encoder.encode(MEMO_SEED), u32le(poolId), new Uint8Array([laneId]), u64le(pageSeq)],
-    programId,
-  );
+  return findProgramAddressSync([seedBytes(MEMO_SEED), u32le(poolId), u64le(pageSeq)], programId);
+}
+
+export function deriveKemPdaSync(
+  poolId: number,
+  pageSeq: bigint,
+  programId: string | Uint8Array = AUDREN_PROGRAM_ID,
+): DerivedPda {
+  return findProgramAddressSync([seedBytes(KEM_SEED), u32le(poolId), u64le(pageSeq)], programId);
+}
+
+export function deriveKemKeyRegistryPdaSync(
+  kemKeyHash32: Uint8Array,
+  programId: string | Uint8Array = AUDREN_PROGRAM_ID,
+): DerivedPda {
+  if (!(kemKeyHash32 instanceof Uint8Array) || kemKeyHash32.byteLength !== 32) {
+    throw new RangeError('kemKeyHash must be a 32-byte Uint8Array');
+  }
+  return findProgramAddressSync([seedBytes(KEM_KEY_SEED), kemKeyHash32], programId);
 }
 
 export function deriveNfPagePdaSync(
   poolId: number,
-  laneId: number,
   pageSeq: bigint,
   programId: string | Uint8Array = AUDREN_PROGRAM_ID,
 ): DerivedPda {
-  assertLaneId(laneId);
-  return findProgramAddressSync(
-    [utf8Encoder.encode(NF_PAGE_SEED), u32le(poolId), new Uint8Array([laneId]), u64le(pageSeq)],
-    programId,
-  );
-}
-
-export function deriveRootsPdaSync(
-  poolId = 0,
-  programId: string | Uint8Array = AUDREN_PROGRAM_ID,
-): DerivedPda {
-  return findProgramAddressSync([utf8Encoder.encode(ROOTS_SEED), u32le(poolId)], programId);
+  return findProgramAddressSync([seedBytes(NF_PAGE_SEED), u32le(poolId), u64le(pageSeq)], programId);
 }
 
 export function deriveNullifierPdaSync(
   poolId: number,
-  nullifier: Uint8Array,
+  nullifier32: Uint8Array,
   programId: string | Uint8Array = AUDREN_PROGRAM_ID,
 ): DerivedPda {
-  if (!(nullifier instanceof Uint8Array) || nullifier.byteLength !== 32) {
-    throw new RangeError(
-      `nullifier must be a 32-byte Uint8Array, got ${nullifier instanceof Uint8Array ? nullifier.byteLength : String(nullifier)}`,
-    );
+  if (!(nullifier32 instanceof Uint8Array) || nullifier32.byteLength !== 32) {
+    throw new RangeError('nullifier must be a 32-byte Uint8Array');
   }
-  return findProgramAddressSync(
-    [utf8Encoder.encode(NULLIFIER_SEED), u32le(poolId), nullifier],
-    programId,
-  );
+  return findProgramAddressSync([seedBytes(NULLIFIER_SEED), u32le(poolId), nullifier32], programId);
 }
 
 export function deriveEscrowPdaSync(
-  poolId = 0,
-  shardId = 0,
+  poolId: number,
+  shardId: number,
   programId: string | Uint8Array = AUDREN_PROGRAM_ID,
 ): DerivedPda {
   if (!Number.isInteger(shardId) || shardId < 0 || shardId >= NUM_ESCROW_SHARDS) {
-    throw new RangeError(`shardId must be 0..${NUM_ESCROW_SHARDS - 1}, got ${shardId}`);
+    throw new RangeError(`shardId must be in 0..${NUM_ESCROW_SHARDS - 1}, got ${typeof shardId}`);
   }
   return findProgramAddressSync(
-    [utf8Encoder.encode(ESCROW_SEED), u32le(poolId), new Uint8Array([shardId])],
+    [seedBytes(ESCROW_SEED), u32le(poolId), new Uint8Array([shardId])],
     programId,
   );
 }
@@ -661,21 +704,16 @@ export function deriveUnwrapPdaSync(
   programId: string | Uint8Array = AUDREN_PROGRAM_ID,
 ): DerivedPda {
   if (!(nf0 instanceof Uint8Array) || nf0.byteLength !== 32) {
-    throw new RangeError(
-      `nf0 must be a 32-byte Uint8Array, got ${nf0 instanceof Uint8Array ? nf0.byteLength : String(nf0)}`,
-    );
+    throw new RangeError('nf0 must be a 32-byte Uint8Array');
   }
-  return findProgramAddressSync(
-    [utf8Encoder.encode(UNWRAP_SEED), u32le(poolId), nf0],
-    programId,
-  );
+  return findProgramAddressSync([seedBytes(UNWRAP_SEED), u32le(poolId), nf0], programId);
 }
 
 export function deriveGuardianPdaSync(
-  poolId = 0,
+  poolId: number,
   programId: string | Uint8Array = AUDREN_PROGRAM_ID,
 ): DerivedPda {
-  return findProgramAddressSync([utf8Encoder.encode(GUARDIAN_SEED), u32le(poolId)], programId);
+  return findProgramAddressSync([seedBytes(GUARDIAN_SEED), u32le(poolId)], programId);
 }
 
 export function deriveVaultGuardPdaSync(
@@ -684,27 +722,44 @@ export function deriveVaultGuardPdaSync(
   programId: string | Uint8Array = AUDREN_PROGRAM_ID,
 ): DerivedPda {
   return findProgramAddressSync(
-    [utf8Encoder.encode(VAULT_GUARD_SEED), u32le(poolId), toPubkeyBytes(mint)],
+    [seedBytes(VAULT_GUARD_SEED), u32le(poolId), toPubkeyBytes(mint)],
     programId,
   );
 }
 
-/**
- * Derive the canonical 15th Audren PDA (`RootCheckpoint`, `AUD1CP01`, `64 B`):
- * `["audren_root_cp", pool_id_le4, super_root_32]`.
- */
+/** Compute `SHA-256("audren/pq1/cp" || vkId || aGlobal48 || sha256Root32)`. */
+export function computeRootCheckpointSeedHash(
+  vkId: number,
+  aGlobal48: Uint8Array,
+  sha256Root32: Uint8Array,
+): Uint8Array {
+  if (!Number.isInteger(vkId) || vkId < 0 || vkId > 255) {
+    throw new RangeError(`vkId must be u8, got ${typeof vkId}`);
+  }
+  if (!(aGlobal48 instanceof Uint8Array) || aGlobal48.byteLength !== BLS12_381_G1_COMPRESSED_LEN) {
+    throw new RangeError(`aGlobal48 must be ${BLS12_381_G1_COMPRESSED_LEN} bytes`);
+  }
+  if (!(sha256Root32 instanceof Uint8Array) || sha256Root32.byteLength !== 32) {
+    throw new RangeError('sha256Root32 must be 32 bytes');
+  }
+  return sha256ConcatSync([
+    CHECKPOINT_SEED_DOMAIN_BYTES,
+    new Uint8Array([vkId]),
+    aGlobal48,
+    sha256Root32,
+  ]);
+}
+
 export function deriveRootCheckpointPdaSync(
   poolId: number,
-  superRoot: Uint8Array,
+  vkId: number,
+  aGlobal48: Uint8Array,
+  sha256Root32: Uint8Array,
   programId: string | Uint8Array = AUDREN_PROGRAM_ID,
 ): DerivedPda {
-  if (!(superRoot instanceof Uint8Array) || superRoot.byteLength !== 32) {
-    throw new RangeError(
-      `superRoot must be a 32-byte Uint8Array, got ${superRoot instanceof Uint8Array ? superRoot.byteLength : String(superRoot)}`,
-    );
-  }
+  const seedHash = computeRootCheckpointSeedHash(vkId, aGlobal48, sha256Root32);
   return findProgramAddressSync(
-    [utf8Encoder.encode(ROOT_CHECKPOINT_SEED), u32le(poolId), superRoot],
+    [seedBytes(ROOT_CHECKPOINT_SEED), u32le(poolId), seedHash],
     programId,
   );
 }

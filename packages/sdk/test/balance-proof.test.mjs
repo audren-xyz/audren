@@ -1,792 +1,394 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 import {
   AUDREN_PROGRAM_ID,
-  AudrenBalanceProofError,
-  AudrenGatewayClient,
-  AudrenGatewayError,
-  BALANCE_PROOF_CHALLENGE_HTTP_HEADER,
-  BALANCE_PROOF_HTTP_HEADER,
-  BALANCE_PROOF_SCHEMA,
-  CompactWalletStore,
+  BN_OFF_BUNDLES,
+  BUNDLE_KIND_DEPOSIT,
+  BUNDLE_MAGIC,
+  BUNDLE_PAGE_LEN,
+  CP_OFF_ARCHIVED_SLOT,
+  CP_OFF_A_GLOBAL,
+  CP_OFF_BUMP,
+  CP_OFF_MAGIC,
+  CP_OFF_POOL_ID,
+  CP_OFF_RING_KIND,
+  CP_OFF_ROOT_SLOT,
+  CP_OFF_SHA256_ROOT,
+  CP_OFF_VERSION,
+  CP_OFF_VK_ID,
+  EPOCH_ENTRY_LEN,
+  MAX_BALANCE_PROOF_HEADER_BYTES,
+  MAX_BALANCE_PROOF_SUB_PROOFS,
+  MEMO_CT_LEN,
+  MEMO_INDEX_NONE,
+  MEMO_MAGIC,
+  MEMO_META_LEN,
+  MEMO_PAGE_LEN,
+  MM_OFF_CIPHERTEXTS,
+  MM_OFF_EPHEMERAL_PKS,
+  MM_OFF_METAS,
+  MM_OFF_VIEW_TAGS,
+  PG_OFF_COUNT,
+  PG_OFF_MAGIC,
+  PG_OFF_PAGE_SEQ,
+  PG_OFF_POOL_ID,
+  PG_OFF_VERSION,
+  PROTOCOL_VERSION,
+  ROOT_CHECKPOINT_LEN,
+  ROOT_CHECKPOINT_MAGIC,
+  ROOT_HISTORY_LEN,
   ROOT_RING_EPOCH,
+  ROOT_RING_SLOT,
+  ROOTS_MAGIC,
+  RT_OFF_EPOCH_COUNT,
+  RT_OFF_EPOCH_CURSOR,
+  RT_OFF_EPOCH_INTERVAL,
+  RT_OFF_EPOCH_RING,
+  RT_OFF_LATEST_SHA256_ROOT,
+  RT_OFF_LATEST_SLOT,
+  RT_OFF_MAGIC,
+  RT_OFF_POOL_ID,
+  RT_OFF_SLOT_COUNT,
+  RT_OFF_SLOT_CURSOR,
+  RT_OFF_SLOT_RING,
+  RT_OFF_STABLE_EPOCH_ID,
+  RT_OFF_STABLE_SLOT,
+  RT_OFF_VERSION,
+  RT_OFF_VK_ID,
+  SLOT_ENTRY_LEN,
+  TREE_MAGIC,
+  TREE_STATE_LEN,
+  TR_OFF_DIGITS,
+  TR_OFF_LIVE_PEAKS,
+  TR_OFF_MAGIC,
+  TR_OFF_NEXT_BUNDLE,
+  TR_OFF_NEXT_MEMO,
+  TR_OFF_POOL_ID,
+  TR_OFF_STABLE_BUNDLE_INDEX,
+  TR_OFF_STABLE_DIGITS,
+  TR_OFF_STABLE_PEAKS,
+  TR_OFF_VERSION,
+  VK_ID_DEFAULT,
   WSOL_MINT,
+  CompactWalletStore,
+  RedundantForest,
   base58Decode,
-  buildHistoricalWitness4Ary,
-  buildThresholdBalanceWitnesses,
-  computeBalanceProofCtxHash,
-  computeMerkleRoot4Ary,
-  computeNoteCommitment,
-  computeRealNullifier,
-  computeSubtree256Root,
-  computeSuperRoot4Ary,
-  createSolanaRpcBatchFetcher,
-  decodeAudrenProgramError,
+  computeAGlobalCompressed,
+  computeDepositBundle,
+  computeDepositUserPre,
   decodeBalanceProofHeader,
   decodeGlobalRootHistory,
   deriveAssetId,
+  deriveBalanceProofRpcAccounts,
   deriveGatewayHoldingsChallenge,
   deriveKeysFromSeed,
-  deriveStealthOwner,
   encodeBalanceProofHeader,
+  encodeMemoMeta,
+  encryptSelfNoteMemo,
+  exportFullViewingKey,
   frFromBeBytesStrict,
   frToBeBytes,
-  getBalanceProofRpcAccounts,
-  inspectToken2022SelfPaySafety,
-  planThresholdBalanceProof,
-  prepareHoldingsProof,
-  poseidon4,
-  verifyGroth16Proof192,
-  verifyHoldings,
+  verifyBalanceProofOnChainState,
+  verifyPortfolioHoldingsEndToEnd,
   verifyThresholdBalanceProofCrypto,
-  verifyThresholdBalanceProofOnChain,
-  ZERO_HASHES_4ARY,
 } from '../dist/index.js';
-import {
-  AudrenWasmProver,
-  proveAssetOwnership,
-  proveHoldings,
-  proveThresholdBalance,
-} from '../dist/prover-entry.js';
+import { AudrenWasmProver } from '../dist/prover-entry.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const repoRoot = path.resolve(__dirname, '../../..');
-const vectors = JSON.parse(
-  fs.readFileSync(path.join(repoRoot, 'spec/test-vectors.json'), 'utf8'),
-);
+const WSOL_BYTES = base58Decode(WSOL_MINT);
+const ascii = new TextEncoder();
 
-function hexToBytes(hex) {
-  return Uint8Array.from(hex.match(/../g).map((b) => parseInt(b, 16)));
+function buildPoolFixture(keys, amounts) {
+  const fvk = exportFullViewingKey(keys);
+  const wsolAsset = deriveAssetId(WSOL_BYTES);
+  const forest = new RedundantForest();
+
+  const bundlePage = new Uint8Array(BUNDLE_PAGE_LEN);
+  bundlePage.set(ascii.encode(BUNDLE_MAGIC), PG_OFF_MAGIC);
+  bundlePage[PG_OFF_VERSION] = PROTOCOL_VERSION;
+  const bdv = new DataView(bundlePage.buffer);
+  bdv.setUint16(PG_OFF_COUNT, amounts.length, true);
+  bdv.setUint32(PG_OFF_POOL_ID, 0, true);
+  bdv.setBigUint64(PG_OFF_PAGE_SEQ, 0n, true);
+
+  const memoPage = new Uint8Array(MEMO_PAGE_LEN);
+  memoPage.set(ascii.encode(MEMO_MAGIC), PG_OFF_MAGIC);
+  memoPage[PG_OFF_VERSION] = PROTOCOL_VERSION;
+  const mdv = new DataView(memoPage.buffer);
+  mdv.setUint16(PG_OFF_COUNT, amounts.length, true);
+  mdv.setUint32(PG_OFF_POOL_ID, 0, true);
+  mdv.setBigUint64(PG_OFF_PAGE_SEQ, 0n, true);
+
+  for (let i = 0; i < amounts.length; i++) {
+    const enc = encryptSelfNoteMemo(fvk, amounts[i], WSOL_BYTES);
+    const stealth = frFromBeBytesStrict(enc.stealthOwner);
+    const blind = frFromBeBytesStrict(enc.blinding);
+    const leaf = computeDepositBundle(
+      computeDepositUserPre(stealth, blind),
+      wsolAsset,
+      amounts[i],
+      BigInt(i),
+    );
+    forest.append(leaf);
+    bundlePage.set(frToBeBytes(leaf), BN_OFF_BUNDLES + i * 32);
+
+    memoPage.set(enc.memoEntry.subarray(0, 2), MM_OFF_VIEW_TAGS + i * 2);
+    memoPage.set(enc.memoEntry.subarray(2, 34), MM_OFF_EPHEMERAL_PKS + i * 32);
+    memoPage.set(enc.memoEntry.subarray(34, 34 + MEMO_CT_LEN), MM_OFF_CIPHERTEXTS + i * MEMO_CT_LEN);
+    const meta = encodeMemoMeta({
+      bundleIndex: i,
+      siblingIndex: MEMO_INDEX_NONE,
+      kemIndex: MEMO_INDEX_NONE,
+      bundleKind: BUNDLE_KIND_DEPOSIT,
+      slotInBundle: 0,
+      flags: 0,
+    });
+    memoPage.set(meta, MM_OFF_METAS + i * MEMO_META_LEN);
+  }
+
+  const aGlobal = computeAGlobalCompressed(forest.peaks);
+  const shaRoot = new Uint8Array(32).fill(0xab);
+
+  const treeRaw = new Uint8Array(TREE_STATE_LEN);
+  treeRaw.set(ascii.encode(TREE_MAGIC), TR_OFF_MAGIC);
+  treeRaw[TR_OFF_VERSION] = PROTOCOL_VERSION;
+  const tdv = new DataView(treeRaw.buffer);
+  tdv.setUint32(TR_OFF_POOL_ID, 0, true);
+  tdv.setBigUint64(TR_OFF_NEXT_BUNDLE, BigInt(amounts.length), true);
+  tdv.setBigUint64(TR_OFF_NEXT_MEMO, BigInt(amounts.length), true);
+  tdv.setBigUint64(TR_OFF_STABLE_BUNDLE_INDEX, BigInt(amounts.length), true);
+  treeRaw.set(forest.digits, TR_OFF_DIGITS);
+  treeRaw.set(forest.digits, TR_OFF_STABLE_DIGITS);
+  for (let i = 0; i < forest.peaks.length; i++) {
+    const pkBytes = frToBeBytes(forest.peaks[i]);
+    treeRaw.set(pkBytes, TR_OFF_LIVE_PEAKS + i * 32);
+    treeRaw.set(pkBytes, TR_OFF_STABLE_PEAKS + i * 32);
+  }
+
+  const rootsRaw = new Uint8Array(ROOT_HISTORY_LEN);
+  rootsRaw.set(ascii.encode(ROOTS_MAGIC), RT_OFF_MAGIC);
+  rootsRaw[RT_OFF_VERSION] = PROTOCOL_VERSION;
+  rootsRaw[RT_OFF_VK_ID] = VK_ID_DEFAULT;
+  const rdv = new DataView(rootsRaw.buffer);
+  rdv.setUint32(RT_OFF_POOL_ID, 0, true);
+  rdv.setUint16(RT_OFF_SLOT_CURSOR, 0, true);
+  rdv.setUint16(RT_OFF_EPOCH_CURSOR, 0, true);
+  rdv.setUint16(RT_OFF_SLOT_COUNT, 1, true);
+  rdv.setUint16(RT_OFF_EPOCH_COUNT, 1, true);
+  rdv.setBigUint64(RT_OFF_LATEST_SLOT, 500n, true);
+  rdv.setBigUint64(RT_OFF_STABLE_EPOCH_ID, 10n, true);
+  rdv.setBigUint64(RT_OFF_STABLE_SLOT, 480n, true);
+  rdv.setBigUint64(RT_OFF_EPOCH_INTERVAL, 32n, true);
+  rootsRaw.set(shaRoot, RT_OFF_LATEST_SHA256_ROOT);
+  // Slot entry 0: a_global(48) + slot(8)
+  rootsRaw.set(aGlobal, RT_OFF_SLOT_RING);
+  rdv.setBigUint64(RT_OFF_SLOT_RING + 48, 500n, true);
+  // Epoch entry 0: a_global(48) + sha256_root(32) + epoch_id(8) + slot(8)
+  rootsRaw.set(aGlobal, RT_OFF_EPOCH_RING);
+  rootsRaw.set(shaRoot, RT_OFF_EPOCH_RING + 48);
+  rdv.setBigUint64(RT_OFF_EPOCH_RING + 80, 10n, true);
+  rdv.setBigUint64(RT_OFF_EPOCH_RING + 88, 480n, true);
+
+  const roots = decodeGlobalRootHistory(rootsRaw);
+  const store = new CompactWalletStore(0);
+  store.ingestBundlePages([{ pageSeq: 0n, data: bundlePage }]);
+  store.ingestMemoPages({
+    fvk,
+    bundlePages: [{ pageSeq: 0n, data: bundlePage }],
+    siblingPages: [],
+    memoPages: [{ pageSeq: 0n, data: memoPage }],
+    kemPages: [],
+  });
+  store.authenticateNotesWithFvk(fvk, treeRaw, roots);
+
+  return { store, treeRaw, rootsRaw, roots, aGlobal, shaRoot };
 }
-function bytesToHex(bytes) {
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+
+function buildCheckpointRaw(aGlobal, shaRoot, vkId = VK_ID_DEFAULT, rootSlot = 480n) {
+  const cp = new Uint8Array(ROOT_CHECKPOINT_LEN);
+  cp.set(ascii.encode(ROOT_CHECKPOINT_MAGIC), CP_OFF_MAGIC);
+  cp[CP_OFF_VERSION] = PROTOCOL_VERSION;
+  cp[CP_OFF_VK_ID] = vkId;
+  cp[CP_OFF_RING_KIND] = ROOT_RING_EPOCH;
+  cp[CP_OFF_BUMP] = 255;
+  const dv = new DataView(cp.buffer);
+  dv.setUint32(CP_OFF_POOL_ID, 0, true);
+  dv.setBigUint64(CP_OFF_ROOT_SLOT, rootSlot, true);
+  cp.set(aGlobal, CP_OFF_A_GLOBAL);
+  cp.set(shaRoot, CP_OFF_SHA256_ROOT);
+  dv.setBigUint64(CP_OFF_ARCHIVED_SLOT, rootSlot + 10n, true);
+  return cp;
 }
 
-test('Mode 3 conformance: pure-JS @noble/curves/bn254 verifies spec/test-vectors.json balance_proof & live root_history', async () => {
-  const bp = vectors.balance_proof;
-  const ctx = computeBalanceProofCtxHash({
-    programId: vectors.program_id,
-    poolId: 0,
-    vkId: 0,
-    mint: bp.proof.mint,
-    minThreshold: bp.min_threshold,
-    subThreshold: bp.min_threshold,
-    subIndex: 0,
-    subCount: 1,
-    verifierDomain: bp.verifier_domain,
-    challenge: bp.challenge_hex,
-    expiresAtUnix: bp.expires_at_unix,
-  });
-  assert.equal(bytesToHex(ctx), bp.ctx_hash_hex);
+test('Mode 3 (audren-balance-proof/v2): WASM 4-note bundle proof, tamper rejection, RootCheckpoint archival & max 8-subproof <= 16,384 B header gate', async () => {
+  const keys = deriveKeysFromSeed(new Uint8Array(32).fill(0x5a));
+  const { store, treeRaw, rootsRaw, roots, aGlobal, shaRoot } = buildPoolFixture(keys, [
+    6_000_000_000n,
+    7_000_000_000n,
+    8_000_000_000n,
+    9_000_000_000n,
+  ]);
+  assert.equal(store.unspentNotes().length, 4);
 
-  // Direct 192 B Groth16 verification (zero WASM, zero 3.93 MB PK)
-  assert.equal(
-    verifyGroth16Proof192(
-      hexToBytes(vectors.groth16.proof_192_hex),
-      hexToBytes(vectors.groth16.public_input_hash_hex),
-    ),
-    true,
-  );
-  // Tampered proof byte MUST fail
-  const badProof = hexToBytes(vectors.groth16.proof_192_hex);
-  badProof[10] ^= 0x01;
-  assert.equal(
-    verifyGroth16Proof192(badProof, hexToBytes(vectors.groth16.public_input_hash_hex)),
-    false,
-  );
+  const domain = 'gateway.audren.xyz';
+  const challenge = deriveGatewayHoldingsChallenge(domain, WSOL_MINT, 42n);
+  const nowUnix = 1_800_000_000;
+  const expiresAtUnix = nowUnix + 300;
 
-  // Offline cryptographic verification
-  const expected = {
-    programId: vectors.program_id,
-    poolId: 0,
-    mint: bp.proof.mint,
-    minThreshold: BigInt(bp.min_threshold),
-    verifierDomain: bp.verifier_domain,
-    challenge: bp.challenge_hex,
-    nowUnix: 1_900_000_000,
-    requireExpiry: true,
-  };
-  const summary = verifyThresholdBalanceProofCrypto(bp.proof, expected);
-  assert.equal(summary.provenThreshold, BigInt(bp.min_threshold));
-  assert.equal(summary.subProofCount, 1);
-  assert.equal(summary.uniqueNullifiers.length, 2);
-
-  // Header encode/decode parity with Rust & Swift/Kotlin
-  assert.equal(encodeBalanceProofHeader(bp.proof), bp.header_b64url);
-  assert.deepEqual(decodeBalanceProofHeader(bp.header_b64url), bp.proof);
-
-  // Live on-chain verification against spec GlobalRootHistory raw bytes
-  const rpcAccs = getBalanceProofRpcAccounts(bp.proof);
-  assert.equal(rpcAccs.rootsPda, vectors.pdas.roots.address);
-  assert.equal(rpcAccs.checkpointPdas.length, 1);
-  assert.equal(rpcAccs.nullifierPdas.length, 2);
-  assert.equal(rpcAccs.allAddresses.length, 4);
-
-  const rhBytes = hexToBytes(vectors.root_history.raw_hex);
-  const rhLatestSlot = BigInt(vectors.root_history.latest_slot);
-  const live = await verifyThresholdBalanceProofOnChain(bp.proof, expected, {
-    rootHistoryAccountData: rhBytes,
-    nullifierAccountExists: [false, false],
-    verifiedAtSlot: rhLatestSlot,
-    maxRootAgeSlots: 0n,
-  });
-  assert.equal(live.provenThreshold, BigInt(bp.min_threshold));
-
-  // Spent nullifier MUST fail live verification
-  await assert.rejects(
-    () =>
-      verifyThresholdBalanceProofOnChain(bp.proof, expected, {
-        rootHistoryAccountData: rhBytes,
-        nullifierAccountExists: [true, false],
-        verifiedAtSlot: rhLatestSlot,
-        maxRootAgeSlots: 0n,
-      }),
-    /already spent/,
-  );
-
-  // 1-lamport SystemProgram dust on an unspent NullifierPDA MUST NOT grief live verification,
-  // while a real on-chain 0-byte program-owned NullifierPDA (space = 0, data = "") MUST fail as spent.
-  const rhB64 = Buffer.from(rhBytes).toString('base64');
-  const dustRpcFetch = async () => ({
-    ok: true,
-    status: 200,
-    json: async () => ({
-      result: {
-        context: { slot: Number(vectors.root_history.latest_slot) },
-        value: [
-          { owner: vectors.program_id, data: [rhB64, 'base64'] },
-          null, // RootCheckpoint PDA not yet archived
-          { owner: '11111111111111111111111111111111', data: ['', 'base64'] },
-          null,
-        ],
-      },
-    }),
-  });
-  const dustLive = await verifyThresholdBalanceProofOnChain(bp.proof, expected, {
-    rpcUrl: 'https://rpc.example.invalid',
-    fetchImpl: dustRpcFetch,
-    maxRootAgeSlots: 0n,
-  });
-  assert.equal(dustLive.provenThreshold, BigInt(bp.min_threshold));
-  assert.equal(dustLive.verifiedAtSlot, BigInt(vectors.root_history.latest_slot));
-  assert.equal(dustLive.roots?.[0]?.source, 'live_root_history');
-
-  // Real Solana spent NullifierPDA: owner === AUDREN_PROGRAM_ID and space = 0 (data: ["", "base64"])!
-  const spentRpcFetch = async () => ({
-    ok: true,
-    status: 200,
-    json: async () => ({
-      result: {
-        context: { slot: Number(vectors.root_history.latest_slot) },
-        value: [
-          { owner: vectors.program_id, data: [rhB64, 'base64'] },
-          null,
-          { owner: vectors.program_id, data: ['', 'base64'] },
-          null,
-        ],
-      },
-    }),
-  });
-  await assert.rejects(
-    () =>
-      verifyThresholdBalanceProofOnChain(bp.proof, expected, {
-        rpcUrl: 'https://rpc.example.invalid',
-        fetchImpl: spentRpcFetch,
-        maxRootAgeSlots: 0n,
-      }),
-    /already spent/,
-  );
-
-  // Custom fetchMultipleAccounts returning new Uint8Array(0) for a 0-byte program-owned NullifierPDA
-  // MUST also reject as spent.
-  await assert.rejects(
-    () =>
-      verifyThresholdBalanceProofOnChain(bp.proof, expected, {
-        fetchMultipleAccounts: async () => [rhBytes, null, new Uint8Array(0), null],
-        verifiedAtSlot: rhLatestSlot,
-        maxRootAgeSlots: 0n,
-      }),
-    /already spent/,
-  );
-
-  // Custom fetchMultipleAccountsWithOwner centralizes owner filtering inside the SDK:
-  // defeats 1-lamport SystemProgram dust AND catches 0-byte program-owned spent NullifierPDAs.
-  const ownerFilteredDust = await verifyHoldings(bp.header_b64url, {
-    ...expected,
-    minThreshold: undefined, // defaults to 1n
-    challenge: [`0x${'11'.repeat(32)}`, `0x${bp.challenge_hex}`], // candidate list + 0x prefix
-  }, {
-    fetchMultipleAccountsWithOwner: async () => [
-      { owner: vectors.program_id, data: rhBytes },
-      null,
-      { owner: '11111111111111111111111111111111', data: new Uint8Array(0) },
-      null,
-    ],
-    verifiedAtSlot: rhLatestSlot,
-    maxRootAgeSlots: 0n,
-  });
-  assert.equal(ownerFilteredDust.provenThreshold, BigInt(bp.min_threshold));
-
-  await assert.rejects(
-    () =>
-      verifyHoldings(bp.header_b64url, expected, {
-        fetchMultipleAccountsWithOwner: async () => [
-          { owner: vectors.program_id, data: rhBytes },
-          null,
-          { owner: vectors.program_id, data: new Uint8Array(0) },
-          null,
-        ],
-        verifiedAtSlot: rhLatestSlot,
-        maxRootAgeSlots: 0n,
-      }),
-    (err) => err instanceof AudrenBalanceProofError && err.code === 'NOTE_SPENT',
-  );
-
-  // HTTP 302 redirect on Solana RPC MUST reject with RPC_ERROR (redirect: 'manual')
-  await assert.rejects(
-    () =>
-      verifyHoldings(bp.proof, expected, {
-        rpcUrl: 'https://rpc.example.invalid',
-        fetchImpl: async () => ({
-          ok: false,
-          status: 302,
-          type: 'basic',
-          body: { cancel: async () => {} },
-        }),
-      }),
-    (err) => err instanceof AudrenBalanceProofError && err.code === 'RPC_ERROR',
-  );
-
-  // Default wall-clock expiry check is active when nowUnix is omitted (undefined),
-  // and disabled only when nowUnix: null is explicitly passed.
-  const expiredProof = { ...bp.proof, expiresAtUnix: 100 };
-  assert.throws(
-    () =>
-      verifyThresholdBalanceProofCrypto(expiredProof, {
-        ...expected,
-        nowUnix: undefined,
-      }),
-    (err) => err instanceof AudrenBalanceProofError && err.code === 'EXPIRED',
-  );
-
-  // String expiresAtUnix in JSON, NaN maxSubProofs, and excessive base64url padding MUST reject
-  assert.throws(
-    () =>
-      verifyThresholdBalanceProofCrypto(
-        { ...bp.proof, expiresAtUnix: String(bp.proof.expiresAtUnix) },
-        expected,
-      ),
-    (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_FORMAT',
-  );
-  assert.throws(
-    () =>
-      verifyThresholdBalanceProofCrypto(bp.proof, {
-        ...expected,
-        maxSubProofs: Number.NaN,
-      }),
-    (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_FORMAT',
-  );
-  assert.throws(
-    () => decodeBalanceProofHeader(`${bp.header_b64url}===`),
-    (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_FORMAT',
-  );
-
-  // Expired, wrong domain, wrong challenge, higher threshold MUST fail with typed codes
-  assert.throws(
-    () => verifyThresholdBalanceProofCrypto(bp.proof, { ...expected, nowUnix: 2_000_000_001 }),
-    (err) => err instanceof AudrenBalanceProofError && err.code === 'EXPIRED',
-  );
-  assert.throws(
-    () => verifyThresholdBalanceProofCrypto(bp.proof, { ...expected, verifierDomain: 'evil.example' }),
-    (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_PROOF',
-  );
-  assert.throws(
-    () => verifyThresholdBalanceProofCrypto(bp.proof, { ...expected, minThreshold: BigInt(bp.min_threshold) + 1n }),
-    (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_PROOF',
-  );
-});
-
-test('Mode 3 end-to-end WASM proveAssetOwnership (>= 1) & 4-note >= 20 SOL bundle + pure-JS verify', async () => {
-  const prover = await AudrenWasmProver.init({
-    wasmBytes: fs.readFileSync(path.join(repoRoot, 'packages/sdk/wasm/audren_circuits.wasm')),
-    pkCompressed: fs.readFileSync(path.join(repoRoot, 'packages/sdk/wasm/audren_joinsplit.pk')),
-  });
+  const prover = await AudrenWasmProver.init();
   try {
-    const keys = deriveKeysFromSeed(new Uint8Array(32).fill(0x55));
-    const mintBytes = base58Decode(WSOL_MINT);
-    const assetId = deriveAssetId(mintBytes);
-
-    // Build 4 fragmented 6-SOL notes on lane 0
-    const notes = [];
-    const cms = [];
-    for (let i = 0; i < 4; i++) {
-      const tweak = 0x1000n + BigInt(i);
-      const blinding = 0x2000n + BigInt(i);
-      const stealth = deriveStealthOwner(keys.spendPk, tweak);
-      const amount = 6_000_000_000n;
-      const cm = computeNoteCommitment(stealth, assetId, amount, blinding);
-      const nf = computeRealNullifier(keys.nk, cm, BigInt(i));
-      cms.push(cm);
-      notes.push({
-        poolId: 0,
-        laneId: 0,
-        leafIndex: BigInt(i),
-        globalLeafIndex: BigInt(i),
-        mint: mintBytes,
-        amount,
-        tweak: frToBeBytes(tweak),
-        blinding: frToBeBytes(blinding),
-        stealthOwner: frToBeBytes(stealth),
-        commitment: frToBeBytes(cm),
-        nullifier: frToBeBytes(nf),
-        paymentId: new Uint8Array(14),
-        isDynamic: false,
-        spent: false,
-        frozenIntraSiblings: null,
-        frozenIntraPositions: null,
-      });
-    }
-
-    const laneRoots = Array.from({ length: 16 }, () => ZERO_HASHES_4ARY[18]);
-    const paths = [];
-    for (let i = 0; i < 4; i++) {
-      paths.push(
-        buildHistoricalWitness4Ary({
-          laneId: 0,
-          targetLeafIdx: BigInt(i),
-          laneRoots,
-          laneLeafCount: 4n,
-          finalizedSubtreeRoots: [],
-          targetPageLeaves: cms,
-          frontierPageLeaves: cms,
-        }),
-      );
-    }
-    const superRoot = computeMerkleRoot4Ary(paths[0], cms[0]);
-    const superRootBytes = frToBeBytes(superRoot);
-    const challenge = new Uint8Array(32).fill(0xab);
-
-    // 1. Hidden asset ownership (`>= 1` base unit, padded arity hiding)
-    const assetProof = await proveAssetOwnership(prover, {
-      keys,
-      mint: WSOL_MINT,
-      verifierDomain: 'audren.xyz',
-      challenge,
-      expiresAtUnix: 2_000_000_000,
-      subInputs: [
-        {
-          notes: [notes[0]],
-          merklePaths: [paths[0]],
-          subThreshold: 1n,
-          superRoot: superRootBytes,
-          rootRingKind: ROOT_RING_EPOCH,
-          rootRingIdx: 0,
-        },
-      ],
-    });
-    assert.equal(assetProof.schema, BALANCE_PROOF_SCHEMA);
-    assert.equal(assetProof.minThreshold, '1');
-    assert.notEqual(assetProof.proofs[0].nullifiersHex[1], '00'.repeat(32));
-    const assetSummary = verifyThresholdBalanceProofCrypto(assetProof, {
-      mint: WSOL_MINT,
-      minThreshold: 1n,
-      verifierDomain: 'audren.xyz',
-      challenge,
-      nowUnix: 1_900_000_000,
-      requireExpiry: true,
-    });
-    assert.equal(assetSummary.provenThreshold, 1n);
-
-    // 2. Plan & prove >= 20 SOL across 4 x 6 SOL notes (2-proof bundle)
-    const plan = planThresholdBalanceProof(notes, 20_000_000_000n);
-    assert.ok(plan);
-    assert.equal(plan.chunks.length, 2);
-    assert.equal(plan.chunks[0].subThreshold, 12_000_000_000n);
-    assert.equal(plan.chunks[1].subThreshold, 8_000_000_000n);
-
-    const bundleProof = await proveThresholdBalance(prover, {
-      keys,
-      mint: WSOL_MINT,
-      minThreshold: 20_000_000_000n,
-      verifierDomain: 'gateway.audren.xyz',
-      challenge,
-      expiresAtUnix: 2_000_000_000,
-      subInputs: plan.chunks.map((ch) => ({
-        notes: ch.notes,
-        merklePaths: ch.notes.map((n) => paths[Number(n.leafIndex)]),
-        subThreshold: ch.subThreshold,
-        superRoot: superRootBytes,
-        rootRingKind: ROOT_RING_EPOCH,
-        rootRingIdx: 0,
-      })),
-    });
-
-    const bundleSummary = verifyThresholdBalanceProofCrypto(bundleProof, {
-      programId: AUDREN_PROGRAM_ID,
-      poolId: 0,
-      mint: WSOL_MINT,
-      minThreshold: 15_000_000_000n, // >= 20 SOL satisfies >= 15 SOL verifier
-      verifierDomain: 'gateway.audren.xyz',
-      challenge,
-      nowUnix: 1_900_000_000,
-      requireExpiry: true,
-    });
-    assert.equal(bundleSummary.provenThreshold, 20_000_000_000n);
-    assert.equal(bundleSummary.uniqueNullifiers.length, 4);
-
-    // Negative: splice sub-proof #0 alone -> ctx_hash subCount mismatch MUST reject
-    assert.throws(
-      () =>
-        verifyThresholdBalanceProofCrypto(
-          { ...bundleProof, minThreshold: '12000000000', proofs: [bundleProof.proofs[0]] },
-          {
-            mint: WSOL_MINT,
-            minThreshold: 12_000_000_000n,
-            verifierDomain: 'gateway.audren.xyz',
-            challenge,
-            nowUnix: 1_900_000_000,
-          },
-        ),
-      /pairing verification failed/,
-    );
-
-    // Negative: duplicate nullifier replay -> MUST reject
-    assert.throws(
-      () =>
-        verifyThresholdBalanceProofCrypto(
-          { ...bundleProof, proofs: [bundleProof.proofs[0], bundleProof.proofs[0]] },
-          {
-            mint: WSOL_MINT,
-            minThreshold: 20_000_000_000n,
-            verifierDomain: 'gateway.audren.xyz',
-            challenge,
-            nowUnix: 1_900_000_000,
-          },
-        ),
-      /duplicate nullifier/,
-    );
-
-    // Negative: mixed mints / mixed pools rejected by planner; duplicate note fails fast in witness builder
-    const mixedMint = [...notes];
-    mixedMint[1] = { ...notes[1], mint: new Uint8Array(32).fill(0xcd) };
-    assert.equal(planThresholdBalanceProof(mixedMint, 1n), null);
-    const mixedPool = [...notes];
-    mixedPool[1] = { ...notes[1], poolId: 1 };
-    assert.equal(planThresholdBalanceProof(mixedPool, 1n), null);
-    assert.throws(
-      () =>
-        buildThresholdBalanceWitnesses({
-          keys,
-          mint: WSOL_MINT,
-          minThreshold: 6_000_000_000n,
-          verifierDomain: 'audren.xyz',
-          challenge,
-          subInputs: [
-            {
-              notes: [notes[0]],
-              merklePaths: [paths[0]],
-              subThreshold: 3_000_000_000n,
-              superRoot: superRootBytes,
-              rootRingKind: ROOT_RING_EPOCH,
-              rootRingIdx: 0,
-            },
-            {
-              notes: [notes[0]],
-              merklePaths: [paths[0]],
-              subThreshold: 3_000_000_000n,
-              superRoot: superRootBytes,
-              rootRingKind: ROOT_RING_EPOCH,
-              rootRingIdx: 0,
-            },
-          ],
-        }),
-      (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_PROOF',
-    );
-
-    // 3. Effortless 1-call proveHoldings(prover, { keys, store, rootHistory, ... }) + Gateway header
-    const store = new CompactWalletStore(0, 0n);
-    store.lanes[0].frontierLeaves = notes.map((n) => n.commitment);
-    store.lanes[0].nextMemoLeaf = 4n;
-    store.notes = notes;
-    let lane0Root = computeSubtree256Root(cms, 4);
-    for (let lvl = 4; lvl < 18; lvl++) {
-      lane0Root = poseidon4(lane0Root, ZERO_HASHES_4ARY[lvl], ZERO_HASHES_4ARY[lvl], ZERO_HASHES_4ARY[lvl]);
-    }
-    const allLaneRoots = Array.from({ length: 16 }, (_, l) => (l === 0 ? lane0Root : ZERO_HASHES_4ARY[18]));
-    const storeSuperRoot = frToBeBytes(computeSuperRoot4Ary(allLaneRoots));
-    const rhRaw = hexToBytes(vectors.root_history.raw_hex);
-    const decodedTemplate = decodeGlobalRootHistory(rhRaw);
-    const laneRootsBytes = allLaneRoots.map((r) => frToBeBytes(r));
-    const laneCounts = Array.from({ length: 16 }, (_, l) => (l === 0 ? 4n : 0n));
-    const storeRootHistory = {
-      ...decodedTemplate,
-      slotCursor: 0,
-      epochCursor: 0,
-      slotCount: 1,
-      epochCount: 1,
-      latestSlot: 96n,
-      stableSlot: 96n,
-      stableEpochId: 3n,
-      epochInterval: 32n,
-      latestSuperRoot: storeSuperRoot,
-      stableSuperRoot: storeSuperRoot,
-      latestLaneRoots: laneRootsBytes,
-      stableLaneRoots: laneRootsBytes,
-      latestLaneCounts: laneCounts,
-      stableLaneCounts: laneCounts,
-      slotRing: [{ superRoot: storeSuperRoot, slot: 96n }],
-      epochRing: [{ superRoot: storeSuperRoot, slot: 96n }],
-    };
-
-    const gwChallenge = deriveGatewayHoldingsChallenge('gateway.audren.xyz', WSOL_MINT, 42n);
-    assert.equal(gwChallenge.byteLength, 32);
-    assert.throws(() => deriveGatewayHoldingsChallenge('gateway.audren.xyz', WSOL_MINT, -1n));
-    assert.equal(BALANCE_PROOF_CHALLENGE_HTTP_HEADER, 'X-Audren-Holdings-Challenge');
-
-    const progressEvents = [];
-    const oneCall = await proveHoldings(prover, {
+    // 1. Real 4-note (2-subproof) >= 25 SOL threshold proof
+    const proof = prover.proveThresholdBalanceFromStore({
       keys,
       store,
-      rootHistory: storeRootHistory,
+      treeRaw,
+      rootHistory: roots,
       mint: WSOL_MINT,
-      minThreshold: 20_000_000_000n,
-      verifierDomain: 'gateway.audren.xyz',
-      challenge: gwChallenge,
-      ttlSec: 900,
-      onProgress: (done, total) => progressEvents.push([done, total]),
+      minThreshold: 25_000_000_000n,
+      verifierDomain: domain,
+      challenge,
+      expiresAtUnix,
     });
-    assert.deepEqual(progressEvents, [[1, 2], [2, 2]]);
-    assert.equal(oneCall.proof.proofs.length, 2);
-    const verifiedOneCall = verifyThresholdBalanceProofCrypto(oneCall.header, {
+    assert.equal(proof.schema, 'audren-balance-proof/v2');
+    assert.equal(proof.proofs.length, 2);
+
+    const header = encodeBalanceProofHeader(proof);
+    assert.ok(header.length < MAX_BALANCE_PROOF_HEADER_BYTES);
+    const decoded = decodeBalanceProofHeader(header);
+
+    const expect = {
+      programId: AUDREN_PROGRAM_ID,
+      poolId: 0,
+      expectedVkId: VK_ID_DEFAULT,
       mint: WSOL_MINT,
-      minThreshold: 20_000_000_000n,
-      verifierDomain: 'gateway.audren.xyz',
-      challenge: gwChallenge,
-      requireExpiry: true,
+      minThreshold: 25_000_000_000n,
+      verifierDomain: domain,
+      challenge,
+      nowUnix,
+    };
+    const summary = verifyThresholdBalanceProofCrypto(decoded, expect);
+    assert.equal(summary.provenThreshold, 25_000_000_000n);
+    assert.equal(summary.subProofCount, 2);
+    assert.equal(summary.uniqueNullifiers.length, 4);
+
+    // 2. On-chain live GlobalRootHistory check (unspent -> passes; spent -> rejects)
+    const rpcPlan = deriveBalanceProofRpcAccounts(summary);
+    assert.equal(rpcPlan.nullifierPdas.length, 4);
+    const liveOk = verifyBalanceProofOnChainState({
+      summary,
+      rootsRaw,
+      checkpointsRaw: rpcPlan.checkpointPdas.map(() => null),
+      nullifiersOwnedByProgram: [false, false, false, false],
+      verifiedAtSlot: 510n,
+      maxRootAgeSlots: 100n,
     });
-    assert.equal(verifiedOneCall.provenThreshold, 20_000_000_000n);
+    assert.equal(liveOk.roots[0].source, 'root_history');
 
-    // AudrenGatewayClient automatically attaches X-Audren-Holdings-Proof on getFeeQuote & submit
-    let seenHeader = null;
-    const gwClient = new AudrenGatewayClient('https://gateway.example.invalid', {
-      holdingsProof: oneCall.proof,
-      fetch: async (_url, init) => {
-        seenHeader = new Headers(init?.headers).get(BALANCE_PROOF_HTTP_HEADER);
-        return new Response(JSON.stringify({ ok: true, cluster: 'mainnet', op: 'transfer', billingMode: 'sponsored', feeSide: 'shielded_cm2', feeMint: WSOL_MINT, feeTokenProgram: null, feeRecipient: null, feeShieldedAddress: null, feeRecipientExists: false, needsFeeAtaSetup: false, relayerFee: '0', feeBps: 0, estimatedRelayCostLamports: '0', estimatedRelayCostUsd: 0, reason: 'vip' }), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        });
-      },
-    });
-    await gwClient.getFeeQuote({ op: 'transfer' });
-    assert.equal(seenHeader, oneCall.header);
-
-    // Regression A1: fail-closed on malformed RPC entries (missing owner, bad data encoding, null data on owned entry)
-    await assert.rejects(
-      () =>
-        verifyHoldings(
-          oneCall.header,
-          { mint: WSOL_MINT, minThreshold: 20_000_000_000n, verifierDomain: 'gateway.audren.xyz', challenge: gwChallenge, nowUnix: null },
-          {
-            rpcUrl: 'https://rpc.example.invalid',
-            fetchImpl: async () =>
-              new Response(JSON.stringify(null), { status: 200, headers: { 'content-type': 'application/json' } }),
-          },
-        ),
-      (err) => err instanceof AudrenBalanceProofError && err.code === 'RPC_ERROR',
-    );
-    await assert.rejects(
-      () =>
-        verifyHoldings(
-          oneCall.header,
-          { mint: WSOL_MINT, minThreshold: 20_000_000_000n, verifierDomain: 'gateway.audren.xyz', challenge: gwChallenge, nowUnix: null },
-          {
-            rpcUrl: 'https://rpc.example.invalid',
-            fetchImpl: async () =>
-              new Response(
-                JSON.stringify({
-                  jsonrpc: '2.0',
-                  id: 1,
-                  result: {
-                    value: [
-                      { data: ['', 'base64'], owner: AUDREN_PROGRAM_ID },
-                      { data: ['', 'base64'] }, // missing owner MUST throw RPC_ERROR, never fail open as unspent!
-                      null,
-                      null,
-                      null,
-                    ],
-                  },
-                }),
-                { status: 200, headers: { 'content-type': 'application/json' } },
-              ),
-          },
-        ),
-      (err) => err instanceof AudrenBalanceProofError && err.code === 'RPC_ERROR',
-    );
-    await assert.rejects(
-      () =>
-        verifyHoldings(
-          oneCall.header,
-          { mint: WSOL_MINT, minThreshold: 20_000_000_000n, verifierDomain: 'gateway.audren.xyz', challenge: gwChallenge, nowUnix: null },
-          {
-            fetchMultipleAccountsWithOwner: async () => [
-              { owner: AUDREN_PROGRAM_ID, data: new Uint8Array(0) },
-              { owner: AUDREN_PROGRAM_ID, data: null }, // malformed null data MUST throw RPC_ERROR
-              null,
-              null,
-              null,
-            ],
-          },
-        ),
-      (err) => err instanceof AudrenBalanceProofError && err.code === 'RPC_ERROR',
-    );
-    // Regression A5: missing/invalid poolId rejected with typed INVALID_FORMAT before PDA derivation
-    assert.throws(
-      () => getBalanceProofRpcAccounts({ ...oneCall.proof, poolId: -1 }),
-      (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_FORMAT',
-    );
-
-    // Ergonomics v1.5.6: pasted `X-Audren-Holdings-Proof:` prefix, quotes & wrapped lines decode safely
-    const wrappedPrefixed = `X-Audren-Holdings-Proof: "${oneCall.header.slice(0, 64)}\n  ${oneCall.header.slice(64)}"`;
-    const wrappedVerified = verifyThresholdBalanceProofCrypto(wrappedPrefixed, {
-      mint: ` ${WSOL_MINT} `,
-      minThreshold: '20000000000',
-      verifierDomain: 'gateway.audren.xyz',
-      challenge: gwChallenge,
-      nowUnix: null,
-    });
-    assert.equal(wrappedVerified.provenThreshold, 20_000_000_000n);
-
-    // Ergonomics v1.5.6: domain mismatch with https:// reports actual vs expected + hostname hint
+    // Spent nullifier must fail closed
     assert.throws(
       () =>
-        verifyThresholdBalanceProofCrypto(oneCall.header, {
-          mint: WSOL_MINT,
-          minThreshold: 20_000_000_000n,
-          verifierDomain: 'https://gateway.audren.xyz/',
-          challenge: gwChallenge,
-          nowUnix: null,
+        verifyBalanceProofOnChainState({
+          summary,
+          rootsRaw,
+          checkpointsRaw: rpcPlan.checkpointPdas.map(() => null),
+          nullifiersOwnedByProgram: [false, true, false, false],
+          verifiedAtSlot: 510n,
         }),
-      (err) =>
-        err instanceof AudrenBalanceProofError &&
-        err.code === 'INVALID_PROOF' &&
-        err.message.includes('gateway.audren.xyz') &&
-        err.message.includes('without https://'),
+      /spent/i,
     );
 
-    // Safety guard v1.5.6: createSolanaRpcBatchFetcher is rejected if passed to fetchMultipleAccounts
-    const unsafeBatch = createSolanaRpcBatchFetcher('https://rpc.example.invalid');
+    // 3. Evicted GlobalRootHistory falls back to permanent RootCheckpoint (and rejects retired VK by default)
+    const evictedRootsRaw = rootsRaw.slice();
+    const otherAGlobal = new Uint8Array(48);
+    otherAGlobal[0] = 0xc0; // valid Zcash compressed G1 point-at-infinity (different root)
+    evictedRootsRaw.set(otherAGlobal, RT_OFF_SLOT_RING);
+    evictedRootsRaw.set(otherAGlobal, RT_OFF_EPOCH_RING);
+    const cpRaw = buildCheckpointRaw(aGlobal, shaRoot, VK_ID_DEFAULT, 480n);
+    const cpOk = verifyBalanceProofOnChainState({
+      summary,
+      rootsRaw: evictedRootsRaw,
+      checkpointsRaw: rpcPlan.checkpointPdas.map(() => cpRaw),
+      nullifiersOwnedByProgram: [false, false, false, false],
+      verifiedAtSlot: 510n,
+    });
+    assert.equal(cpOk.roots[0].source, 'checkpoint');
+
+    // Retired VK rejected when pool rotated to vk_id = 1
+    const rotatedRootsRaw = evictedRootsRaw.slice();
+    rotatedRootsRaw[RT_OFF_VK_ID] = 1;
+    assert.throws(
+      () =>
+        verifyBalanceProofOnChainState({
+          summary,
+          rootsRaw: rotatedRootsRaw,
+          checkpointsRaw: rpcPlan.checkpointPdas.map(() => cpRaw),
+          nullifiersOwnedByProgram: [false, false, false, false],
+        }),
+      /vk/i,
+    );
+
+    // 4. Negative cryptographic tampering checks
+    const badProof = structuredClone(decoded);
+    badProof.proofs[0].proofHex =
+      (badProof.proofs[0].proofHex.startsWith('00') ? 'ff' : '00') +
+      badProof.proofs[0].proofHex.slice(2);
+    assert.throws(() => verifyThresholdBalanceProofCrypto(badProof, expect), /invalid|format/i);
+
+    const dupNf = structuredClone(decoded);
+    dupNf.proofs[1].nullifiersHex[0] = dupNf.proofs[0].nullifiersHex[0];
+    assert.throws(() => verifyThresholdBalanceProofCrypto(dupNf, expect), /duplicate/i);
+
+    assert.throws(
+      () => verifyThresholdBalanceProofCrypto(decoded, { ...expect, nowUnix: expiresAtUnix + 1 }),
+      /expired/i,
+    );
+
+    assert.throws(
+      () => verifyThresholdBalanceProofCrypto(decoded, { ...expect, verifierDomain: 'evil.example' }),
+      /domain|expectation/i,
+    );
+
+    // 5. PRD Gate 2 wire-size check: max 8 subproofs header MUST fit <= 16,384 B
+    const synthetic8 = structuredClone(decoded);
+    while (synthetic8.proofs.length < MAX_BALANCE_PROOF_SUB_PROOFS) {
+      synthetic8.proofs.push(structuredClone(decoded.proofs[0]));
+    }
+    const header8 = encodeBalanceProofHeader(synthetic8);
+    assert.ok(
+      header8.length <= MAX_BALANCE_PROOF_HEADER_BYTES,
+      `8-subproof Mode 3 header ${header8.length} B exceeds ${MAX_BALANCE_PROOF_HEADER_BYTES} B limit`,
+    );
+
+    // 6. verifyPortfolioHoldingsEndToEnd rejects duplicate canonical mints (string vs Uint8Array)
     await assert.rejects(
       () =>
-        verifyHoldings(
-          oneCall.header,
-          {
-            mint: WSOL_MINT,
-            minThreshold: 20_000_000_000n,
-            verifierDomain: 'gateway.audren.xyz',
-            challenge: gwChallenge,
-            nowUnix: null,
-          },
-          { fetchMultipleAccounts: unsafeBatch },
-        ),
-      (err) =>
-        err instanceof AudrenBalanceProofError &&
-        err.code === 'INVALID_FORMAT' &&
-        err.message.includes('createSolanaRpcBatchFetcher'),
+        verifyPortfolioHoldingsEndToEnd({
+          rpcUrl: 'https://rpc.example.invalid',
+          claims: [
+            { proof, expect },
+            { proof, expect: { ...expect, mint: WSOL_BYTES } },
+          ],
+        }),
+      /duplicate mint/i,
     );
 
-    // Ergonomics v1.5.6: AudrenGatewayClient strips header prefix + newlines & wraps network failures in AudrenGatewayError
-    let capturedHeader = null;
-    const gwNorm = new AudrenGatewayClient('https://gateway.example', {
-      holdingsProof: wrappedPrefixed,
-      fetch: async (_url, init) => {
-        capturedHeader = new Headers(init?.headers).get(BALANCE_PROOF_HTTP_HEADER);
-        throw new TypeError('Failed to fetch');
-      },
-    });
-    await assert.rejects(
-      () => gwNorm.getFeeQuote({ op: 'transfer' }),
-      (err) =>
-        err instanceof AudrenGatewayError &&
-        err.code === 'NETWORK_ERROR' &&
-        err.message.includes('CORS_EXTRA_ALLOW_HEADERS'),
-    );
-    assert.equal(capturedHeader, oneCall.header);
-
-    // Ergonomics v1.5.7: quoted header wrapper + maxSubProofs NaN guard + attributed decodeAudrenProgramError
-    const outerQuotedHeader = `"X-Audren-Holdings-Proof: ${oneCall.header}"`;
-    const outerQuotedVerified = verifyThresholdBalanceProofCrypto(outerQuotedHeader, {
+    // 7. Node Buffer seed passed to prover must not be zeroed in-place
+    const nodeSeed = Buffer.alloc(32, 0x3c);
+    const seedBefore = Uint8Array.from(nodeSeed);
+    const proofWithBufSeed = prover.proveThresholdBalanceFromStore({
+      keys,
+      store,
+      treeRaw,
+      rootHistory: roots,
       mint: WSOL_MINT,
-      minThreshold: 20_000_000_000n,
-      verifierDomain: 'gateway.audren.xyz',
-      challenge: gwChallenge,
-      nowUnix: null,
+      minThreshold: 6_000_000_000n,
+      verifierDomain: domain,
+      challenge,
+      expiresAtUnix,
+      seed32: nodeSeed,
     });
-    assert.equal(outerQuotedVerified.provenThreshold, 20_000_000_000n);
-
-    await assert.rejects(
-      () =>
-        prepareHoldingsProof({
-          store,
-          mint: WSOL_MINT,
-          minThreshold: 1n,
-          verifierDomain: 'gateway.audren.xyz',
-          challenge: gwChallenge,
-          maxSubProofs: Number.NaN,
-        }),
-      (err) => err instanceof AudrenBalanceProofError && err.code === 'INVALID_FORMAT' && err.message.includes('maxSubProofs'),
-    );
-
-    const slip = decodeAudrenProgramError({ InstructionError: [2, { Custom: 6014 }] });
-    assert.equal(slip?.code, 6014);
-    assert.equal(slip?.name, 'SlippageExceeded');
-    assert.match(slip?.hint ?? '', /slippage/i);
-    assert.equal(decodeAudrenProgramError('custom program error: 0x177c')?.name, 'NullifierAlreadyUsed');
-    assert.equal(decodeAudrenProgramError('Blockhash not found')?.name, 'BlockhashExpired');
-    assert.equal(decodeAudrenProgramError('BlockhashNotFound')?.name, 'BlockhashExpired');
-    // Attribution guard: Jupiter CPI Anchor Custom(6001) must NOT misdecode as Audren InvalidPda
-    assert.equal(
-      decodeAudrenProgramError(
-        { InstructionError: [0, { Custom: 6001 }] },
-        {
-          logs: [
-            'Program AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3 invoke [1]',
-            'Program JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4 invoke [2]',
-            'Program JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4 failed: custom program error: 0x1771',
-            'Program AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3 failed: custom program error: 0x1771',
-          ],
-        },
-      ),
-      null,
-    );
-    // Attribution guard: direct Audren failure decodes cleanly
-    assert.equal(
-      decodeAudrenProgramError(
-        { InstructionError: [0, { Custom: 6012 }] },
-        {
-          logs: [
-            'Program AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3 invoke [1]',
-            'Program AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3 failed: custom program error: 0x177c',
-          ],
-          requireProgramAttribution: true,
-        },
-      )?.name,
-      'NullifierAlreadyUsed',
-    );
-    // Generic bare words like HTTP 401 Unauthorized must NOT false-positive as Audren 6000
-    assert.equal(decodeAudrenProgramError('HTTP 401 Unauthorized'), null);
-
-    const badMint = new Uint8Array(170);
-    badMint[165] = 1; // Mint
-    badMint[166] = 12; // PermanentDelegate (u16 le)
-    const t22 = inspectToken2022SelfPaySafety(badMint);
-    assert.equal(t22.safe, false);
-    assert.deepEqual(t22.extensions, ['PermanentDelegate']);
-    assert.match(t22.reason ?? '', /PermanentDelegate/);
+    assert.equal(proofWithBufSeed.schema, 'audren-balance-proof/v2');
+    assert.deepEqual(Uint8Array.from(nodeSeed), seedBefore);
   } finally {
     prover.dispose();
   }

@@ -21,24 +21,91 @@ defaults:
     shell: bash
 
 jobs:
-  verify-live:
-    name: Live Web, Gateways, WASM & On-Chain Verification
+  preflight:
+    name: Check Live Production Release Alignment
     if: >-
       github.event_name != 'workflow_run' ||
-      github.event.workflow_run.conclusion == 'success'
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_verify: ${{ steps.gate.outputs.run_verify }}
+      verify_ref: ${{ steps.gate.outputs.verify_ref }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+          sparse-checkout: |
+            apps/web/lib/protocol.ts
+      - name: Check whether production is promoted to candidate releaseTag
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DEFAULT_REF: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          set -euo pipefail
+          REL_TAG=$(grep -oE "releaseTag: '[^']+'" apps/web/lib/protocol.ts | head -n1 | cut -d"'" -f2)
+          DEP_TAG=$(grep -oE "deployedReleaseTag: '[^']+'" apps/web/lib/protocol.ts | head -n1 | cut -d"'" -f2)
+          if [[ "$REL_TAG" != "$DEP_TAG" ]]; then
+            if [[ "$EVENT_NAME" == "schedule" ]]; then
+              echo "### Scheduled Production Liveness Check (Staged Candidate \`$REL_TAG\` Awaiting Promotion from \`$DEP_TAG\`)" >> "$GITHUB_STEP_SUMMARY"
+              echo "Candidate \`$REL_TAG\` is staged on \`main\` while production serves \`$DEP_TAG\`. Verifying live endpoint availability and OtterSec attestation without mixing v2-only asset/PDA assertions against \`$DEP_TAG\`." >> "$GITHUB_STEP_SUMMARY"
+              SEC_TXT=$(curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors https://audren.xyz/.well-known/security.txt)
+              echo "$SEC_TXT" | grep -q "^Contact: mailto:security@audren.xyz"
+              echo "$SEC_TXT" | grep -q "^Canonical: https://audren.xyz/.well-known/security.txt"
+              for pair in "https://gateway.audren.xyz|mainnet" "https://devnet-gateway.audren.xyz|devnet"; do
+                IFS='|' read -r url cluster <<< "$pair"
+                curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "${url}/health" | python3 -c "
+          import json, sys
+          d = json.load(sys.stdin)
+          if not (d.get('ok') is True and d.get('spec') == 'audren-gateway/v1'): sys.exit(f'bad gateway health: {d}')
+          if d.get('cluster') != '${cluster}': sys.exit(f'cluster mismatch: {d}')
+          if d.get('programId') != 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3': sys.exit(f'programId mismatch: {d}')
+          print('Staged gateway health OK:', '${url}', d['cluster'])
+          "
+              done
+              curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "https://verify.osec.io/status/AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3" | python3 -c "
+          import json, sys
+          d = json.load(sys.stdin)
+          if d.get('is_verified') is not True: sys.exit(f'OtterSec not verified: {d}')
+          print('Staged OtterSec status OK:', d.get('on_chain_hash'), 'commit:', d.get('commit'))
+          "
+              echo "::notice::Staged scheduled liveness check passed; full v2 parity resumes once Commit 2 promotes deployedReleaseTag=$REL_TAG."
+              echo "run_verify=false" >> "$GITHUB_OUTPUT"
+              echo "verify_ref=$DEFAULT_REF" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [[ "$EVENT_NAME" != "workflow_dispatch" ]]; then
+              echo "### Production Verification Deferred (Awaiting Commit 2 Promotion)" >> "$GITHUB_STEP_SUMMARY"
+              echo "Skipping v2 live-asset parity check because \`releaseTag\` (\`$REL_TAG\`) != \`deployedReleaseTag\` (\`$DEP_TAG\`)." >> "$GITHUB_STEP_SUMMARY"
+              echo "::notice::Production verification deferred while staged Commit 1 awaits Mainnet promotion ($REL_TAG != $DEP_TAG)."
+              echo "run_verify=false" >> "$GITHUB_OUTPUT"
+              echo "verify_ref=$DEFAULT_REF" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "run_verify=true" >> "$GITHUB_OUTPUT"
+          echo "verify_ref=$DEFAULT_REF" >> "$GITHUB_OUTPUT"
+
+  verify-live:
+    name: Live Web, Gateways, WASM & On-Chain Verification
+    needs: preflight
+    if: needs.preflight.outputs.run_verify == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
-      - uses: pnpm/action-setup@v6
+          ref: ${{ needs.preflight.outputs.verify_ref }}
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
         with:
           version: 10
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.12'
       - name: Install web E2E dependencies
@@ -63,6 +130,10 @@ jobs:
           REPO_PK=$(sha256sum crates/audren-circuits/params/audren_joinsplit.pk | awk '{print $1}')
           echo "PK SHA-256: live=$LIVE_PK repo=$REPO_PK"
           test "$LIVE_PK" = "$REPO_PK"
+          LIVE_UPK=$(curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors https://audren.xyz/wasm/audren_joinsplit.upk | sha256sum | awk '{print $1}')
+          REPO_UPK=$(sha256sum packages/sdk/wasm/audren_joinsplit.upk | awk '{print $1}')
+          echo "UPK SHA-256: live=$LIVE_UPK repo=$REPO_UPK"
+          test "$LIVE_UPK" = "$REPO_UPK"
           LIVE_PW=$(curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors https://audren.xyz/wasm/prover-worker.js | sha256sum | awk '{print $1}')
           REPO_PW=$(sha256sum apps/web/public/wasm/prover-worker.js | awk '{print $1}')
           echo "Prover Worker SHA-256: live=$LIVE_PW repo=$REPO_PW"
@@ -75,24 +146,27 @@ jobs:
             curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "${url}/health" | python3 -c "
           import json, sys
           d = json.load(sys.stdin)
-          assert d.get('ok') is True and d.get('spec') == 'audren-gateway/v1', d
-          assert d.get('cluster') == '${cluster}', d
-          assert d.get('programId') == 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3', d
-          assert d.get('rootsPda') == '249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7', d
+          if not (d.get('ok') is True and d.get('spec') == 'audren-gateway/v1'): sys.exit(f'bad gateway health: {d}')
+          if d.get('cluster') != '${cluster}': sys.exit(f'cluster mismatch: {d}')
+          if d.get('programId') != 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3': sys.exit(f'programId mismatch: {d}')
+          if d.get('rootsPda') != 'CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY': sys.exit(f'rootsPda mismatch: {d}')
           print('Gateway health OK:', '${url}', d['cluster'])
           "
+            POOL_PAUSED=$(curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "https://audren.xyz/api/pool?cluster=${cluster}&poolId=0" | python3 -c "import json,sys; d=json.load(sys.stdin); print(int(d.get('paused', 0)))")
             curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "${url}/v1/info" | python3 -c "
           import json, sys
           d = json.load(sys.stdin)
-          assert d.get('spec') == 'audren-gateway/v1' and d.get('configured') is True, d
-          assert d.get('cluster') == '${cluster}' and d.get('feeModel') == '${model}', d
-          assert d.get('balanceSol') is None, 'Gateway must never expose hot balance'
-          assert d.get('policy', {}).get('screeningEnabled') is True, d
-          assert 'addressScreening' not in d.get('policy', {}), d
-          assert d.get('policy', {}).get('geoRestricted') is True, d
-          assert d.get('rentSchedule', {}).get('noteRentPerLeafLamports'), d
-          assert 'pageRentPerNoteLamports' not in d.get('rentSchedule', {}), d
-          print('Gateway /v1/info OK:', '${url}', d['feeModel'], d['relayerPubkey'])
+          if not (d.get('spec') == 'audren-gateway/v1' and d.get('configured') is True): sys.exit(f'bad info: {d}')
+          if not (d.get('cluster') == '${cluster}' and d.get('feeModel') == '${model}'): sys.exit(f'cluster/feeModel mismatch: {d}')
+          if d.get('balanceSol') is not None: sys.exit('Gateway must never expose hot balance')
+          if d.get('policy', {}).get('screeningEnabled') is not True: sys.exit(f'screeningEnabled missing: {d}')
+          if 'addressScreening' in d.get('policy', {}): sys.exit(f'legacy addressScreening field present: {d}')
+          if d.get('policy', {}).get('geoRestricted') is not True: sys.exit(f'geoRestricted missing: {d}')
+          rent_raw = d.get('rentSchedule', {}).get('noteRentPerLeafLamports')
+          if rent_raw is None or int(str(rent_raw)) < 0: sys.exit(f'bad rentSchedule: {d}')
+          if ${POOL_PAUSED} == 0 and int(str(rent_raw)) <= 0: sys.exit(f'noteRentPerLeafLamports must be > 0 when unpaused: {d}')
+          if 'pageRentPerNoteLamports' in d.get('rentSchedule', {}): sys.exit(f'legacy pageRentPerNoteLamports present: {d}')
+          print('Gateway /v1/info OK:', '${url}', d['feeModel'], d['relayerPubkey'], 'poolPaused=${POOL_PAUSED}')
           "
           done
       - name: Verify live Solana Mainnet OtterSec Verified Build parity
@@ -101,13 +175,13 @@ jobs:
           curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "https://verify.osec.io/status/AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3" | python3 -c "
           import json, re, sys
           d = json.load(sys.stdin)
-          assert d.get('is_verified') is True, d
+          if d.get('is_verified') is not True: sys.exit(f'OtterSec not verified: {d}')
           proto = open('apps/web/lib/protocol.ts', encoding='utf-8').read()
           m_hash = re.search(r\"executableHash:\s*'([0-9a-f]{64})'\", proto)
           m_commit = re.search(r\"verifiedCommit:\s*'([0-9a-f]{40})'\", proto)
-          assert m_hash and m_commit, 'executableHash or verifiedCommit not found in protocol.ts'
-          assert d['on_chain_hash'] == m_hash.group(1), (d['on_chain_hash'], m_hash.group(1))
-          assert d['executable_hash'] == m_hash.group(1), (d['executable_hash'], m_hash.group(1))
-          assert d['commit'] == m_commit.group(1), (d['commit'], m_commit.group(1))
+          if not (m_hash and m_commit): sys.exit('executableHash or verifiedCommit not found in protocol.ts')
+          if d.get('on_chain_hash') != m_hash.group(1): sys.exit(f'on_chain_hash mismatch: {d.get(\"on_chain_hash\")} != {m_hash.group(1)}')
+          if d.get('executable_hash') != m_hash.group(1): sys.exit(f'executable_hash mismatch: {d.get(\"executable_hash\")} != {m_hash.group(1)}')
+          if d.get('commit') != m_commit.group(1): sys.exit(f'commit mismatch: {d.get(\"commit\")} != {m_commit.group(1)}')
           print('OtterSec Verified Build OK:', d['on_chain_hash'], 'commit:', d['commit'])
           "

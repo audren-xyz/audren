@@ -4,10 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "Audren Rust SDK: BN254 Groth16 prover, CompactWalletStore ordinary-RPC scanner, FullViewingKey, SelectiveDisclosureProof, DefiSessionKeypair, and ExecViaEscrow DeFi builder."
+description = "Audren v2 Rust SDK: Zero-BN254 BLS12-381 Groth16 prover, hybrid PQ X-Wing KEM, CompactWalletStore ordinary-RPC scanner, FullViewingKey, SelectiveDisclosureProof, Mode 3 ThresholdBalanceProof, DefiSessionKeypair, and ExecViaEscrow DeFi builder."
 
 [dependencies]
-ark-bn254 = { version = "=0.5.0", default-features = false, features = ["curve"] }
+ark-bls12-381 = { version = "=0.5.0", default-features = false, features = ["curve"] }
 ark-ec = { version = "=0.5.0", default-features = false }
 ark-ff = { version = "=0.5.0", default-features = false }
 ark-groth16 = { version = "=0.5.0", default-features = false, features = ["std"] }
@@ -18,10 +18,12 @@ bs58 = "0.5"
 chacha20poly1305 = "0.10"
 ed25519-dalek = "2"
 hkdf = "0.12"
+ml-kem = { version = "0.3.5", features = ["hazmat", "zeroize"] }
 rand = { version = "0.8.5", default-features = false, features = ["std", "std_rng", "getrandom"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+sha3 = "0.10.9"
 solana-address = { version = "~2.7.0", features = ["copy", "curve25519", "std"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 zeroize = { version = "1.9", features = ["derive"] }

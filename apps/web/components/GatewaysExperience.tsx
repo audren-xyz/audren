@@ -176,7 +176,7 @@ const HOLDINGS_GATE_HOOK_META = {
   title: 'Mode 3 Holdings Gate: VIP / Token-Gated Relay (>= X SOL or USDC)',
   file: 'Production drop-in recipe: cloudflare/src/hooks/examples/holdings-threshold-gate.ts',
   summary:
-    'Verify a live audren-balance-proof/v1 proof from X-Audren-Holdings-Proof in pure JavaScript (@noble/curves/bn254, zero WASM, 1 batched Solana RPC call) to grant fee-exempt or gated relay without learning exact balances or addresses. Core automatically adds x-audren-holdings-proof to CORS when this hook is registered, and wallets auto-discover policy.holdingsGate from /v1/info via proveHoldingsForGateway(). Privacy boundary: live NullifierPDA unspentness shares backing note nullifiers with the Gateway; users can rotate the note via a private self-transfer to isolate future spends.',
+    'Verify a live audren-balance-proof/v2 proof from X-Audren-Holdings-Proof in pure JavaScript (@noble/curves/bls12-381, zero WASM, 1 batched Solana RPC call) to grant fee-exempt or gated relay without learning exact balances or addresses. Core automatically adds x-audren-holdings-proof to CORS when this hook is registered, and wallets read policy.holdingsGate from /v1/info to prove via deriveGatewayHoldingsChallenge() + prover.proveThresholdBalanceFromStore(). Privacy boundary: live NullifierPDA unspentness shares backing note nullifiers with the Gateway; users can rotate the note via a private self-transfer to isolate future spends.',
 }
 
 function isValidBase58Pubkey(raw: string): boolean {
@@ -845,7 +845,7 @@ export function GatewaysExperience() {
           : '# Optional read-only Mode 2 FullViewingKey for shielded cm2 transfer fees (keep master seed strictly offline)',
       )
       lines.push('# One-liner to derive RELAYER_FVK_JSON offline using @audren-xyz/sdk (uncomment both lines once ready):')
-      lines.push('# FVK_JSON=$(node --input-type=module -e "import { randomBytes } from \'node:crypto\'; import { deriveKeysFromSeed, exportFullViewingKey } from \'@audren-xyz/sdk\'; const seed = randomBytes(32); console.error(\'SAVE OFFLINE SEED HEX:\', seed.toString(\'hex\')); const fvk = exportFullViewingKey(deriveKeysFromSeed(seed)); console.log(JSON.stringify({ spendPkHex: Buffer.from(fvk.spendPk).toString(\'hex\'), nkHex: Buffer.from(fvk.nk).toString(\'hex\'), viewSkHex: Buffer.from(fvk.viewSk).toString(\'hex\'), viewPkHex: Buffer.from(fvk.viewPk).toString(\'hex\') }));")')
+      lines.push('# FVK_JSON=$(node --input-type=module -e "import { randomBytes } from \'node:crypto\'; import { deriveKeysFromSeed, exportFullViewingKey } from \'@audren-xyz/sdk\'; const seed = randomBytes(32); console.error(\'SAVE OFFLINE SEED HEX:\', seed.toString(\'hex\')); const fvk = exportFullViewingKey(deriveKeysFromSeed(seed)); console.log(JSON.stringify({ spendPkHex: Buffer.from(fvk.spendPk).toString(\'hex\'), nkHex: Buffer.from(fvk.nk).toString(\'hex\'), xwingSeedHex: Buffer.from(fvk.xwingSeed).toString(\'hex\') }));")')
       lines.push(`# printf '%s' "$FVK_JSON" | ${pn} exec wrangler secret put RELAYER_FVK_JSON ${cfgFlag}`)
     }
     const effectiveEnablePriceFeed =
@@ -878,7 +878,7 @@ export function GatewaysExperience() {
       conformanceArgs.push(effectiveAuthMode === 'jwt' ? '--bearer "<YOUR_JWT>"' : '--api-key "$RAW_KEY"')
     }
     if (enableHoldingsGate && holdingsGateMode === 'require_proof') {
-      lines.push('# Generate <YOUR_MODE3_PROOF_HEADER> via proveHoldingsForGateway(prover, gateway, { rpcUrl, keys, store, cluster }) in @audren-xyz/sdk/prover')
+      lines.push('# Generate <YOUR_MODE3_PROOF_HEADER> via deriveGatewayHoldingsChallenge() + prover.proveThresholdBalanceFromStore() + encodeBalanceProofHeader() in @audren-xyz/sdk')
       conformanceArgs.push('--holdings-proof "<YOUR_MODE3_PROOF_HEADER>"')
     }
     if (enableScreening) {
@@ -924,7 +924,7 @@ export function GatewaysExperience() {
       lines.push('# SEND_RPC_HEADERS_JSON=\'{"X-API-Key":"<YOUR_SEND_RPC_KEY>"}\'')
     }
     if (feeModel === 'onchain' || feeModel === 'hybrid') {
-      lines.push('# RELAYER_FVK_JSON=\'{"spendPkHex":"...","nkHex":"...","viewSkHex":"...","viewPkHex":"..."}\'')
+      lines.push('# RELAYER_FVK_JSON=\'{"spendPkHex":"...","nkHex":"...","xwingSeedHex":"..."}\'')
     }
     if (effectiveEnablePriceFeed) {
       lines.push('PRICE_FEED_API_KEY="<YOUR_PRICE_FEED_API_KEY>"')
@@ -1020,8 +1020,11 @@ export function GatewaysExperience() {
 
   const holdingsGateThresholdError = useMemo(() => {
     if (holdingsGateOwnershipOnly) return null
-    const cleanMin = holdingsGateMin.trim().replace(/,/g, '')
+    const cleanMin = holdingsGateMin.trim()
     if (!cleanMin) return 'Enter a positive threshold (or check "Token ownership only" for >= 1 base unit).'
+    if (cleanMin.includes(',')) {
+      return 'Omit commas and use a period (.) for decimals (e.g. 0.5).'
+    }
     const decimals = holdingsGateAsset === 'SOL' ? 9 : holdingsGateAsset === 'USDC' ? 6 : 0
     if (decimals === 0) {
       if (!/^\d+$/.test(cleanMin)) return 'For a custom mint, enter a whole integer in base units (e.g. 1000000).'
@@ -1123,7 +1126,7 @@ export function GatewaysExperience() {
         : holdingsGateAsset === 'USDC'
           ? '300 USDC (fallback: fix threshold input above)'
           : '1 base unit (fallback: fix threshold input above)'
-    const cleanMin = holdingsGateMin.trim().replace(/,/g, '')
+    const cleanMin = holdingsGateMin.trim()
     let baseUnitsStr = holdingsGateOwnershipOnly
       ? '1n'
       : holdingsGateAsset === 'SOL'
@@ -1714,7 +1717,7 @@ ${optionLines.join('\n')}
                     </label>
 
                     <label className={styles.field}>
-                      <span className={styles.fieldLabel}>Allowed Tag 6 target programs</span>
+                      <span className={styles.fieldLabel}>Allowed ExecViaEscrow (0x15) target programs</span>
                       <input
                         className={`${styles.input} mono`}
                         value={allowedTargets}
@@ -2649,7 +2652,7 @@ ${optionLines.join('\n')}
                   wasting RPC CU), enforcing optional <code>ALLOWED_ESCROW_SHARDS</code> and{' '}
                   <code>maxValidBlockHeight</code> deadlines (<code>408 DEADLINE_EXCEEDED</code>),
                   and blocking <code>PoolGuardian</code>, <code>VaultGuard</code>, permissionless{' '}
-                  <code>Tag 9 TripSoundnessCanary</code>, and <code>Tag 10 ArchiveRoot</code> from
+                  <code>TripSoundnessCanary (0x18)</code>, and <code>ArchiveRoot (0x19)</code> from
                   relayed traffic.
                 </li>
                 <li>

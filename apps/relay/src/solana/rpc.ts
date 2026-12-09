@@ -14,21 +14,24 @@ import {
 } from './codec'
 import {
   AUDREN_PROGRAM_ID_STR,
+  BUNDLES_PER_PAGE,
+  BUNDLE_PAGE_LEN,
   CLASSIC_SPL_ATA_LEN,
+  KEMS_PER_PAGE,
+  KEM_PAGE_LEN,
   MEMO_NOTES_PER_PAGE,
   MEMO_PAGE_LEN,
   NF_PAGE_LEN,
   NF_PER_PAGE,
   PAUSE_OPEN,
+  SIBLINGS_PER_PAGE,
   SUBROOTS_PER_PAGE,
-  SUBROOT_PAGE_LEN,
-  SUBTREE_LEAVES,
-  SUBTREE_PAGE_LEN,
+  SUBROOT_CHUNK_BUNDLES,
   TOKEN_2022_BASE_ATA_LEN,
   computeToken2022AtaByteLen,
   decodePoolState,
   derivePoolPda,
-  deterministicNoteRentFee,
+  deterministicDepositRentFee,
   parseMintSafetyInfo,
   type MintSafetyInfo,
 } from './audren'
@@ -104,6 +107,46 @@ export async function rpcCall<T>(
     throw new SolanaRpcJsonError(`${baseMsg}${dataSuffix}`, body.error.code, body.error.data)
   }
   return body.result as T
+}
+
+export const MAINNET_GENESIS_HASH = '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d'
+export const DEVNET_GENESIS_HASH = 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG'
+const GENESIS_HASH_CACHE_TTL_MS = 15 * 60_000
+const genesisHashCache = new Map<string, number>()
+
+export class RpcClusterMismatchError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'RpcClusterMismatchError'
+  }
+}
+
+export function clearGenesisHashCacheForTests(): void {
+  genesisHashCache.clear()
+}
+
+export async function verifyRpcGenesisHash(
+  rpcUrl: string,
+  cluster: Cluster,
+  timeoutMs = 8_000,
+): Promise<void> {
+  const expected = cluster === 'mainnet' ? MAINNET_GENESIS_HASH : DEVNET_GENESIS_HASH
+  const cacheKey = `${cluster}|${rpcUrl}`
+  const now = Date.now()
+  const cachedAt = genesisHashCache.get(cacheKey)
+  if (cachedAt !== undefined && now - cachedAt < GENESIS_HASH_CACHE_TTL_MS) {
+    return
+  }
+  const actual = await rpcCall<string>(rpcUrl, 'getGenesisHash', [], timeoutMs)
+  if (typeof actual !== 'string' || actual !== expected) {
+    throw new RpcClusterMismatchError(
+      `Configured ${cluster} RPC returned unexpected genesis hash (${typeof actual === 'string' ? actual.slice(0, 16) : 'invalid'}…). Refusing to sign or broadcast.`,
+    )
+  }
+  if (genesisHashCache.size >= 64) {
+    genesisHashCache.clear()
+  }
+  genesisHashCache.set(cacheKey, now)
 }
 
 export async function fetchBalance(rpcUrl: string, addressB58: string): Promise<number> {
@@ -515,12 +558,15 @@ export interface LiveRentSchedule {
   laneRentVaultReserveLamports?: bigint
   nfPageRentPerNfLamports: bigint
   noteRentPerLeafLamports: bigint
+  kemRentPerCapsuleLamports?: bigint
   ataRentLamports: bigint
   baseTxFeeLamports: bigint
-  /** Full rent-exemption lamports for each Audren on-chain page type (populated by live RPC fetch). */
-  subtreePageRentLamports?: bigint
+  /** Full rent-exemption lamports for each Audren v2 on-chain page type (populated by live RPC fetch). */
+  bundlePageRentLamports?: bigint
+  siblingPageRentLamports?: bigint
   subrootPageRentLamports?: bigint
   memoPageRentLamports?: bigint
+  kemPageRentLamports?: bigint
   nfPageRentLamports?: bigint
   /** Total baseline cost for a default 2-nullifier, 2-output-note swap tx (including base/priority fee buffer). */
   swapBaselineLamports: bigint
@@ -552,13 +598,13 @@ export async function fetchLiveRentSchedule(rpcUrl: string): Promise<LiveRentSch
   }
 
   const poolPdaB58 = base58Encode(derivePoolPda(0).address)
-  const [nullifierRent, sentinelRent, subRent, srRent, memoRent, nfRent, ataRent, poolAcc] =
+  const [nullifierRent, sentinelRent, page10kRent, memoRent, kemRent, nfRent, ataRent, poolAcc] =
     await Promise.all([
       rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [NULLIFIER_ACCOUNT_LEN]),
       rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [SENTINEL_LEN]),
-      rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [SUBTREE_PAGE_LEN]),
-      rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [SUBROOT_PAGE_LEN]),
+      rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [BUNDLE_PAGE_LEN]),
       rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [MEMO_PAGE_LEN]),
+      rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [KEM_PAGE_LEN]),
       rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [NF_PAGE_LEN]),
       rpcCall<number>(rpcUrl, 'getMinimumBalanceForRentExemption', [SPL_TOKEN_ACCOUNT_LEN]),
       fetchAccountBytes(rpcUrl, poolPdaB58).catch(() => null),
@@ -569,14 +615,16 @@ export async function fetchLiveRentSchedule(rpcUrl: string): Promise<LiveRentSch
   const sentinelLamports = clampMin1(BigInt(sentinelRent))
   const ataLamports = BigInt(ataRent)
   const divCeil = (a: bigint, b: bigint) => (a + b - 1n) / b
-  const subRentBig = clampMin1(BigInt(subRent))
-  const srRentBig = clampMin1(BigInt(srRent))
+  const page10kBig = clampMin1(BigInt(page10kRent))
   const memoRentBig = clampMin1(BigInt(memoRent))
+  const kemRentBig = clampMin1(BigInt(kemRent))
   const nfRentBig = clampMin1(BigInt(nfRent))
   const livePerNote =
-    divCeil(subRentBig, BigInt(SUBTREE_LEAVES)) +
-    divCeil(srRentBig, BigInt(SUBTREE_LEAVES * SUBROOTS_PER_PAGE)) +
+    divCeil(page10kBig, BigInt(BUNDLES_PER_PAGE)) +
+    divCeil(page10kBig, BigInt(SIBLINGS_PER_PAGE)) +
+    divCeil(page10kBig, SUBROOT_CHUNK_BUNDLES * BigInt(SUBROOTS_PER_PAGE)) +
     divCeil(memoRentBig, BigInt(MEMO_NOTES_PER_PAGE))
+  const livePerKem = divCeil(kemRentBig, BigInt(KEMS_PER_PAGE))
   const livePerNf = divCeil(nfRentBig, BigInt(NF_PER_PAGE))
   let decodedPool: ReturnType<typeof decodePoolState> | null = null
   if (poolAcc && poolAcc.owner === AUDREN_PROGRAM_ID_STR && poolAcc.bytes.length > 0) {
@@ -586,16 +634,23 @@ export async function fetchLiveRentSchedule(rpcUrl: string): Promise<LiveRentSch
       decodedPool = null
     }
   }
-  // On-chain `ix_transact` skips note/nullifier rent-fee transfers whenever `paused != PAUSE_OPEN`
-  // so `PAUSE_SOFT` emergency full exits remain unencumbered.
   const poolPaused = decodedPool !== null && decodedPool.paused !== PAUSE_OPEN
   const noteRentPerLeafLamports = poolPaused
     ? 0n
     : decodedPool
       ? decodedPool.noteRentFee > 0n
-        ? deterministicNoteRentFee(decodedPool.noteRentFee, subRentBig, srRentBig, memoRentBig)
+        ? deterministicDepositRentFee({
+            noteRentFeeCap: decodedPool.noteRentFee,
+            kemRentFeeCap: 0n,
+            hasKem: false,
+            page10kRent: page10kBig,
+            memoRent: memoRentBig,
+            kemRent: kemRentBig,
+          })
         : 0n
       : livePerNote
+  const poolKemFee = poolPaused ? 0n : decodedPool ? decodedPool.kemRentFee : livePerKem
+  const kemRentPerCapsuleLamports = poolKemFee < livePerKem ? poolKemFee : livePerKem
   const poolNfFee = poolPaused ? 0n : decodedPool ? decodedPool.nfRentFee : livePerNf
   const nfPageRentPerNfLamports = poolNfFee < livePerNf ? poolNfFee : livePerNf
   const baseTxFeeLamports = 5_000n
@@ -605,11 +660,14 @@ export async function fetchLiveRentSchedule(rpcUrl: string): Promise<LiveRentSch
     laneRentVaultReserveLamports: sentinelLamports,
     nfPageRentPerNfLamports,
     noteRentPerLeafLamports,
+    kemRentPerCapsuleLamports,
     ataRentLamports: ataLamports,
     baseTxFeeLamports,
-    subtreePageRentLamports: subRentBig,
-    subrootPageRentLamports: srRentBig,
+    bundlePageRentLamports: page10kBig,
+    siblingPageRentLamports: page10kBig,
+    subrootPageRentLamports: page10kBig,
     memoPageRentLamports: memoRentBig,
+    kemPageRentLamports: kemRentBig,
     nfPageRentLamports: nfRentBig,
     swapBaselineLamports:
       2n * (nullifierLamports + nfPageRentPerNfLamports) +

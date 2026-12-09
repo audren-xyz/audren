@@ -4,9 +4,9 @@ import { callProverWorker as callW, PROVER_PROVE_TIMEOUT_MS as PROVE_MS, PROVER_
 export * from '@audren-xyz/sdk/prover'
 export * from './vault-storage'
 
-const WASM_URL = '/wasm/audren_circuits.wasm?v=1f9c110f'
-const WASM_SHA = '1f9c110f87e4a5f530f5fc391e6465b912d64316b0978ae17e4e2c98eb981963'
-const PK_URL = '/wasm/audren_joinsplit.pk?v=2b22603e'
+const WASM_URL = '/wasm/audren_circuits.wasm?v=e7fd40f1'
+const WASM_SHA = 'e7fd40f1d5580b938f55a3139a1a63f9eb74c4e8fb79270e014aca31a5055db9'
+const PK_URL = '/wasm/audren_joinsplit.upk?v=4a4eb5d8'
 let cached: Promise<AudrenWasmProver> | null = null
 
 export function getBrowserWasmProver(w = WASM_URL, p = PK_URL): Promise<AudrenWasmProver> {
@@ -43,6 +43,6 @@ export async function proveJoinsplitInBrowser(
   if (sig?.aborted) throw new Error('Aborted')
   const t0 = performance.now(), p = await getBrowserWasmProver()
   if (sig?.aborted) throw new Error('Aborted')
-  try { return { result: p.proveJoinsplit(w, s32), elapsedMs: Math.round(performance.now() - t0) } }
+  try { return { result: p.prove(w, s32), elapsedMs: Math.round(performance.now() - t0) } }
   catch (e) { if (e instanceof WebAssembly.RuntimeError || (e instanceof Error && /poisoned|disposed/i.test(e.message))) cached = null; throw e }
 }

@@ -12,70 +12,64 @@ import { useHydrated, useInView } from '@/components/motion/hooks'
 
 const INSTRUCTIONS = [
   {
-    tag: '0x00',
+    tag: '0x10',
     name: 'InitPool',
     summary:
-      'Create PoolState (128 B, audren_pool) and inline GlobalRootHistory (10,216 B, audren_roots, AUD1RT01) with immutable root_epoch_interval (default 32 slots, max 256) and canonical vault_auth PDA bump (10,433 CU measured, 45k budget).',
+      'Authority-signed pool bootstrap with separated payer and authority signers (48,117 CU measured, 85k budget). Creates PoolState (256 B, AUDQPL01), TreeState (4,816 B, AUDQTR01, unified H = 26 Regular Redundant Binary Forest plus parallel 4-ary depth-14 SHA-256 migration frontier), GlobalRootHistory (10,144 B, AUDQRT01, immutable root_epoch_interval in 1..=256), RentVault (16 B, AUDQRV01), and seq-0 pages across all 6 page kinds.',
   },
   {
-    tag: '0x01',
-    name: 'InitLane',
-    summary:
-      'Authority-signed lane initializer that activates one lane at a time (4 at launch, expanding monotonically to 8 or 16), creating LaneTreeState (1,824 B), LaneRentVault, and seq-0 SubtreePage/SubtreeRootPage/MemoPage/NullifierPage PDAs (36,665 CU measured, 75k budget).',
-  },
-  {
-    tag: '0x02',
+    tag: '0x11',
     name: 'OpenPage',
     summary:
-      'Idempotent, permissionless page opener for SubtreePage (8,256 B), SubtreeRootPage (9,664 B), MemoPage (10,240 B), or NullifierPage (9,664 B) reimbursed deterministically from LaneRentVault (13,514 CU measured, 40k budget). Auto-prepended inline by wallets and relayers for true zero-crank operation.',
+      'Idempotent, permissionless page opener (14,200–18,500 CU measured, 35k budget) for all 6 page kinds: BundlePage (10,240 B, 318 bundles), SiblingPage (10,240 B, 53 x 192 B records), SubrootPage (10,240 B, 318 x 256-bundle subroots), MemoPage (9,824 B, 80 notes), KemEnvelopePage (10,144 B, 9 x 1,120 B X-Wing capsules), and NullifierPage (9,664 B, 600 x 16 B prefixes). Reimbursed deterministically from RentVault and auto-prepended inline by wallets and Gateways.',
   },
   {
-    tag: '0x03',
+    tag: '0x12',
     name: 'Deposit',
     summary:
-      'Unified entry for Native SOL (atomic SyncNative wrap into canonical WSOL vault ATA with optional DEPOSIT_FLAG_FEE_FROM_AMOUNT zero-dust sweep), Classic SPL, and Token-2022 (53,971–55,590 CU measured, 75k budget; Token-2022 Fee+Hook 67,117 CU / 140k budget; 0 ZK proof). Commits measured net vault balance delta, updates the lane 4-ary frontier and write-locked inline GlobalRootHistory super_root (~160–222 deposits/slot, estimated ~744–1,033 TPS at ~215ms target Alpenglow slots under Solana’s 12M CU/slot writable-account cap inside 100M CU blocks; immediate spendability upon confirmation, target ~150ms under Alpenglow), appends a 106 B SoA memo, and supports DEPOSIT_FLAG_SEPARATE_RENT_PAYER (0x10) for 0-lamport PDA depositors and DEPOSIT_FLAG_DYNAMIC_MEMO (0x20) for on-chain AUD1DYN1 net amount stamping.',
+      'Unified entry for Native SOL (atomic SyncNative wrap into canonical WSOL vault ATA with optional DEPOSIT_FLAG_FEE_FROM_AMOUNT zero-dust sweep), Classic SPL, and Token-2022 (243,246–380,000 CU measured, 520k budget; Token-2022 Fee+Hook 620k budget; 0 ZK proof). Commits measured net vault balance delta, updates the unified H = 26 forest via radix-2^29 Poseidon2(t=3) plus incremental BLS12-381 A_global and parallel SHA-256 frontier, writes a 106 B memo plus on-chain 16 B MemoMeta, optionally stores a 1,120 B X-Wing capsule in KemEnvelopePage, and supports DEPOSIT_FLAG_SEPARATE_RENT_PAYER (0x10) and DEPOSIT_FLAG_DYNAMIC_MEMO (0x20, AUDQDYN1).',
   },
   {
-    tag: '0x04',
-    name: 'InitRootHistory',
+    tag: '0x13',
+    name: 'RegisterKemKey',
     summary:
-      'One-shot initializer creating canonical GlobalRootHistory (AUD1RT01, 10,216 B PDA, 249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7) across all active lanes (17,169 CU measured for 4 lanes, 41,755 CU for 16 lanes, 75k budget). Its dual ring (128-entry recent slot_ring holding 64–128 active slots / ~13.8s–27.5s under saturation + 89-entry stable epoch_ring holding 2,816–2,848 active slots / ~9.4–10.2 min at ~200–215 ms target slots or ~18.8–19.0 min at 400 ms slots with zero idle wall-clock expiry) updates inline on every note-appending deposit and spend with zero external cranks.',
+      'Permissionless, pause-exempt one-time registration of a 1,216 B X-Wing public key (ML-KEM-768 + X25519) into a 1,248 B KemKeyRegistry PDA (audren_pq1_kemkey, AUDQKR01; 12,400–15,000 CU measured, 25k budget), enabling compact 64 B aud1... short addresses alongside zero-RPC full audpq1... addresses.',
   },
   {
-    tag: '0x05',
+    tag: '0x14',
     name: 'Transact',
     summary:
-      '192 B BN254 Groth16 2-in/3-out spend across the global 4^20 MASP proving against GlobalRootHistory. Full exits (output_mask == 0, read-only roots, zero global write-lock contention across Solana’s 100M CU blocks; open during PAUSE_SOFT and halted only under PAUSE_HARD_FREEZE) take 115,691–121,091 CU (165k budget); SPL / WSOL unwrap withdrawals take 144,813–217,442 CU (255k budget; Token-2022 + Hook 2in/3out 231,828 CU / 295k budget); private 2-in/3-out transfers with inline GlobalRootHistory write-lock updates take 204,906 CU (235k budget, sustaining ~51–58 private transfers/slot or estimated ~237–270 TPS at ~215ms target Alpenglow slots under Solana’s 12M CU/slot per-writable-account ceiling).',
+      '192 B BLS12-381 Groth16 (verified via Solana SIMD-0388 syscalls with exact 576 B GT check) 2-in/3-out spend across the unified H = 26 MASP proving against GlobalRootHistory. Full exits (output_mask == 0, read-only GlobalRootHistory avoiding root-history write-lock contention while still writing TreeState and NullifierPage, open during PAUSE_SOFT and halted only under PAUSE_HARD_FREEZE) measure 123,298–124,129 CU (200k budget); private 2-in/3-out transfers with up to 2 X-Wing 1,120 B capsules in a single Transaction v1 (<= 4,096 B) measure 143,780–520,000 CU (680k budget); SPL / WSOL unwrap withdrawals measure 185,000–590,000 CU (720k budget; Token-2022 + Hook 800k budget).',
   },
   {
-    tag: '0x06',
+    tag: '0x15',
     name: 'ExecViaEscrow',
     summary:
-      'Protocol-neutral 1-tx Native SOL, SPL, and Token-2022 shielded DeFi CPI (164,563–237,889 CU across 1in/0chg to 2in/2chg+fee 30-acc mocks, 285k base budget + router CPI, leaving >1.11M CU for DeFi) through 16 sharded audren_escrow PDAs with inline GlobalRootHistory update (read-only when zero-output emits no notes), canonical ATA enforcement, WatchedEscrowBuf firewall, ctx_hash-bound router_accounts, input or output relayer fees (EXEC_FLAG_FEE_ON_OUTPUT), lossless partial-fill refunds (EXEC_FLAG_REFUND_LEFTOVER / AUD1RFD1), zero-output mode (EXEC_FLAG_ZERO_OUTPUT), native SOL legs (EXEC_FLAG_NATIVE_SOL_IN / EXEC_EXT_FLAG_NATIVE_SOL_OUT), separate Token-2022 TransferHook accounts (EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS), and 72 B XOR-masked AUD1DYN1 dynamic output memos.',
+      'Protocol-neutral 1-tx Native SOL, SPL, and Token-2022 shielded DeFi CPI (210,000–620,000 CU base measured, 720k base budget + router CPI <= 1.4M CU) through 16 sharded audren_pq1_escrow PDAs with inline GlobalRootHistory and VaultGuard outflow enforcement, canonical ATA checks, WatchedEscrowBuf firewall, ctx_hash-bound router_accounts, input or output relayer fees (EXEC_FLAG_FEE_ON_OUTPUT), lossless partial-fill refunds (EXEC_FLAG_REFUND_LEFTOVER / AUDQRFD1), zero-output mode (EXEC_FLAG_ZERO_OUTPUT), native SOL legs (EXEC_FLAG_NATIVE_SOL_IN / EXEC_EXT_FLAG_NATIVE_SOL_OUT), separate Token-2022 TransferHook accounts, and 72 B XOR-masked AUDQDYN1 dynamic output memos.',
   },
   {
-    tag: '0x07',
+    tag: '0x16',
     name: 'SetPaused',
     summary:
-      'Emergency circuit breaker supporting PAUSE_OPEN (0), PAUSE_SOFT (1: halts deposits, private sends, DeFi CPIs, and partial exits while keeping 100% full exits open), and PAUSE_HARD_FREEZE (2: freezes all outflows including full exits on cryptographic emergency; pool authority or delegated PoolGuardian can engage soft/hard pause, only pool authority can unpause).',
+      'Emergency circuit breaker supporting PAUSE_OPEN (0), PAUSE_SOFT (1: halts deposits, private sends, DeFi CPIs, and partial exits while keeping 100% full exits open), and PAUSE_HARD_FREEZE (2: freezes all outflows including full exits on cryptographic emergency). Escalation (0 -> 1 -> 2) is immediate for pool authority or delegated PoolGuardian; unpausing requires pool authority and obeys PoolState.timelock_delay_slots.',
   },
   {
-    tag: '0x08',
+    tag: '0x17',
     name: 'UpdatePool',
     summary:
-      'Authority-signed governance instruction supporting rent-fee cap updates (note_rent_fee, nf_rent_fee; root_epoch_interval stays immutable), 2-step authority transfer via pending_authority, permanent authority renouncement (forbidden while paused), delegated PoolGuardian configuration (action 4), and per-mint VaultGuard token-bucket outflow rate limits (action 5).',
+      'Authority-signed governance supporting rent-fee updates (note_rent_fee, nf_rent_fee, kem_rent_fee), 2-step authority transfer, permanent authority renouncement (forbidden while paused), delegated PoolGuardian configuration (action 4), per-mint VaultGuard rolling outflow caps (action 5), selective timelock delay/queue/cancel (actions 6–8, immediate tightening vs delayed loosening), and tested in-place verifying-key rotation RotateVk (action 9, 554,058 CU measured / 600k budget) that re-accumulates A_global across all 52 live and 52 stable peaks without opening a new pool.',
   },
   {
-    tag: '0x09',
+    tag: '0x18',
     name: 'TripSoundnessCanary',
     summary:
-      'Permissionless BN254 soundness canary (81,345 CU measured, 165k budget). Anyone holding a valid Groth16 proof over the synthetic hash-derived sentinel public input (mask_to_fr_be(SHA-256("audren/v1/soundness_canary" || program_id || pool_id_le4 || vk_id)), with no known witness under sound BN254) can trip PAUSE_HARD_FREEZE = 2 immediately in a single transaction once landed on-chain, halting further vault outflows.',
+      'Permissionless BLS12-381 soundness canary (112,000–145,000 CU measured, 200k budget). Anyone presenting a valid Groth16 proof over the provably unsatisfiable sentinel statement (audren/pq1/canary with canary_flag = 1 and zero peaks/inputs/outputs, which constrains canary_flag == 0 in R1CS) immediately forces PAUSE_HARD_FREEZE = 2 in one transaction even if authority was renounced.',
   },
   {
-    tag: '0x0A',
+    tag: '0x19',
     name: 'ArchiveRoot',
     summary:
-      'Permissionless, pause-exempt archival of any live GlobalRootHistory super_root into a permanent 64 B RootCheckpoint PDA (audren_root_cp, AUD1CP01) with read-only GlobalRootHistory (zero global write-lock contention) and idempotent no-op re-invocation (7,639 CU measured standalone; 8,191 CU via audren-cpi CPI; 35k budget) for durable Mode 3 holdings proofs and audits.',
+      'Permissionless, pause-exempt archival of the latest slot_ring tip or any retained epoch_ring GlobalRootHistory entry into a permanent 128 B RootCheckpoint PDA (audren_pq1_root_cp, AUDQCP01; 12,500–16,000 CU measured, 35k budget) storing both the 48 B BLS12-381 a_global accumulator and the 32 B STARK-ready sha256_root with read-only GlobalRootHistory.',
   },
 ] as const
 
@@ -83,37 +77,42 @@ const CIRCUIT_CONSTRAINTS = [
   {
     id: 'Keying',
     label: 'Key separation (spend_pk & nk)',
-    formula: 'spend_pk = Poseidon2(1, spend_sk)  ·  nk = Poseidon2(10, spend_sk)',
+    formula: 'spend_pk = P2(spend_sk, 0, DOMAIN_PK)  ·  nk = P2(spend_sk, 0, DOMAIN_NK)',
   },
   {
     id: 'Stealth',
     label: 'One-time stealth owner',
-    formula: 'stealth_owner = Poseidon3(2, spend_pk, tweak)',
+    formula: 'stealth_owner = P2(spend_pk, tweak, DOMAIN_STEALTH)',
   },
   {
     id: 'Note',
-    label: 'Canonical multi-asset note commitment',
-    formula: 'cm = Poseidon5(3, stealth_owner, asset_id, amount, blinding)',
+    label: 'Separate-slot multi-asset note commitment',
+    formula: 'pre = Perm(stealth_owner, asset_id, DOMAIN_NOTE); cm = Perm(pre[0] + amount, pre[1] + blinding, pre[2])[0]',
   },
   {
-    id: 'Tree',
-    label: '4-ary Depth-20 global Merkle membership',
-    formula: '20 levels × Poseidon4(c0, c1, c2, c3) == GlobalRootHistory.super_root  (4²⁰ = 1.099T notes)',
+    id: 'Bundle',
+    label: 'Domain-separated bundle leaf',
+    formula: 'Deposit: P2(user_pre, asset_id, amt|pos|0xD1<<128)  ·  Transact: P2(pair01_nf, cm2, DOMAIN_TRIPLE)  ·  Exec: P2(exec_pre, packed, DOMAIN_EXEC_BUNDLE)',
+  },
+  {
+    id: 'Forest',
+    label: 'Unified H = 26 Regular Redundant Binary Forest',
+    formula: '26 binary P2(left, right, DOMAIN_NODE) levels -> active peak_p in 52-peak A_global (100,663,295 bundles)',
   },
   {
     id: 'Nullifier',
     label: 'Real & padded dummy nullifiers',
-    formula: 'nf = Poseidon4(4, nk, cm, (lane_id << 36) | leaf_idx)  [or Poseidon3(5, nk, r) / 0 if omit_nf1]',
+    formula: 'nf = P2(P2(nk, cm, DOMAIN_NF_INNER), pos, DOMAIN_NF)  [or P2(nk, r, DOMAIN_DUMMY_NF) / 0 if omit_nf1]',
   },
   {
     id: 'Balance',
     label: 'Uniform asset & 64-bit value conservation',
-    formula: 'in₀ + in₁ == out₀ + out₁ + out₂ + public_out + relayer_fee  (all amounts ∈ [0, 2⁶⁴))',
+    formula: 'in0 + in1 == out0 + out1 + out2 + public_out + relayer_fee  (all amounts in [0, 2^64))',
   },
   {
     id: 'Public',
-    label: 'Single compressed Groth16 public input',
-    formula: 'pub_hash = Poseidon4(9, Poseidon5(7, super_root, nf₀, nf₁, cm₀), Poseidon5(8, cm₁, cm₂, pub_asset, packed_amts), ctx_hash)',
+    label: '17 direct scalar inputs + 52 peak inputs (69 total)',
+    formula: 'BLS12-381 Groth16 MSM: A_global (incremental G1 peak sum) + 17 direct scalar inputs + VK IC[0]',
   },
 ] as const
 
@@ -121,65 +120,84 @@ const MEMO_PAGE_MAP = [
   {
     offset: '0..64',
     bytes: '64 B',
-    weight: 8,
+    weight: 7,
     short: 'Header',
     field: 'MemoPageHeader',
     inScan: true,
     bg: '#ebe7dc',
     color: '#2b2d26',
-    desc: 'AUD1MM01 magic, lane_id, bump, count (0..=96), pool_id, page_seq, created_slot, closed_slot (enables optional birthdaySlot skipping during cold wallet recovery).',
+    desc: 'AUDQMM01 magic, protocol version 2, bump, count (0..=80), pool_id, page_seq, created_slot, closed_slot (enables optional birthdaySlot skipping during cold wallet recovery).',
   },
   {
-    offset: '64..256',
-    bytes: '192 B',
-    weight: 14,
+    offset: '64..224',
+    bytes: '160 B',
+    weight: 10,
     short: 'view_tags',
-    field: 'view_tags[96] (2 B each)',
+    field: 'view_tags[80] (2 B each)',
     inScan: true,
     bg: '#184433',
     color: '#f4f1ea',
-    desc: '16-bit view tag rejects ~32,767 / 32,768 non-owned notes locally across dual-branch nk symmetric + X25519 scanning (65,535 / 65,536 per branch) before AEAD decryption and is bound into the 34 B AEAD AAD.',
+    desc: '16-bit view tag rejects ~32,767 / 32,768 non-owned notes locally across dual-branch nk symmetric + X-Wing scanning before AEAD decryption and is bound into the 34 B AEAD AAD.',
   },
   {
-    offset: '256..3,328',
-    bytes: '3,072 B',
-    weight: 30,
-    short: 'ephemeral_pks',
-    field: 'ephemeral_pks[96] (32 B each)',
+    offset: '224..2,784',
+    bytes: '2,560 B',
+    weight: 22,
+    short: 'nonces',
+    field: 'ephemeral_pks[80] (32 B each)',
     inScan: true,
     bg: '#255a44',
     color: '#f4f1ea',
-    desc: 'X25519 ephemeral public keys (low-order points rejected) bound with view_tag as 34 B AEAD AAD; included with header and view_tags in the opt-in 3,328 B fast-mode dataSlice.',
+    desc: '32-byte per-note nonce or X-Wing binding tag combined with view_tag as 34 B AEAD AAD (zero classical X25519-only ECDH exposure).',
   },
   {
-    offset: '3,328..10,240',
-    bytes: '6,912 B',
-    weight: 48,
+    offset: '2,784..8,544',
+    bytes: '5,760 B',
+    weight: 43,
     short: 'ciphertexts',
-    field: 'ciphertexts[96] (72 B each)',
+    field: 'ciphertexts[80] (72 B each)',
     inScan: false,
     bg: '#e8efe8',
     color: '#1b2b22',
-    desc: 'ChaCha20-Poly1305 AEAD ciphertext over 56 B versioned plaintext (amount_u64 || mint_32 || ver || flags || payment_id_14) + 16 B tag with 34 B AAD (or 72 B XOR-masked AUD1DYN1 output / AUD1RFD1 refund dynamic memos). Fetched in full in default strict mode; deferred until view-tag hit only in opt-in fast mode (> 25 pages) over self-hosted or trusted RPCs.',
+    desc: 'ChaCha20-Poly1305 AEAD ciphertext over 56 B v2 plaintext (amount_u64 || mint_32 || ver=2 || flags || payment_id_14) + 16 B tag with 34 B AAD, or 72 B XOR-masked AUDQDYN1 output / AUDQRFD1 refund dynamic memos.',
+  },
+  {
+    offset: '8,544..9,824',
+    bytes: '1,280 B',
+    weight: 18,
+    short: 'MemoMeta',
+    field: 'metas[80] (16 B each)',
+    inScan: true,
+    bg: '#dce4dc',
+    color: '#1b2b22',
+    desc: 'On-chain-stamped 16 B metadata per memo (bundle_index, sibling_index, kem_index, bundle_kind, slot_in_bundle, flags) so wallets resolve KemEnvelopePage and SiblingPage positions without racing shared state.',
   },
 ] as const
 
 const QUANTUM_MATRIX = [
   {
-    surface: 'Note ownership & Merkle tree',
-    primitives: 'HKDF-SHA256 · Poseidon2/3/4/5 · 4-ary Depth-20 tree',
-    status: 'Hash-based / PQ-safe today',
+    surface: 'Note ownership & unified H = 26 forest',
+    primitives: 'HKDF-SHA256 · HorizenLabs Poseidon2(t=3) · H = 26 forest + 4-ary SHA-256 mirror',
+    status: 'Hash-based ownership; spend authorization classical',
     tone: 'safe',
     detail:
-      'spend_sk, spend_pk, nk, stealth_owner, commitments, nullifiers, and all Merkle leaves use zero elliptic-curve spend keys. Honest depositors can prove ownership of unspent leaves in a frozen Pool #0 snapshot under a future post-quantum proof system (e.g. STARKs).',
+      'spend_sk, spend_pk, nk, stealth_owner, commitments, nullifiers, and all forest leaves use zero elliptic-curve spend keys (spend authorization still verifies a classical BLS12-381 Groth16 proof). Every bundle also updates a parallel 4-ary depth-14 SHA-256 mirror archived via ArchiveRoot (128 B RootCheckpoint with 32 B sha256_root) for future post-quantum STARK cutover.',
+  },
+  {
+    surface: 'Third-party recipient memos (Audren v2)',
+    primitives: '1-tx X-Wing (ML-KEM-768 FIPS 203 + X25519 + SHA3-256) in KemEnvelopePage + ChaCha20-Poly1305',
+    status: 'Hybrid PQ live in v2',
+    tone: 'safe',
+    detail:
+      'Hybrid IND-CCA2 confidentiality resists Harvest-Now-Decrypt-Later as long as either ML-KEM-768 or X25519 holds. Full audpq1... addresses embed the 1,216 B X-Wing public key with zero RPC lookup; compact aud1... addresses resolve via on-chain KemKeyRegistry (fetched in a decoy-padded batch, though when a fresh wallet lacks known real registry decoys an RPC observer can still distinguish allocated registry PDAs from empty synthetic decoys; use zero-RPC audpq1... whenever avoiding recipient lookup metadata matters). Optional constant-shape padding hides 1-capsule vs 2-capsule transfer shapes. Note: draft-connolly-cfrg-xwing-kem-11 is an active IETF draft expiring March 27, 2027.',
   },
   {
     surface: 'Self-owned memos, bearer notes, decoys & local cache',
-    primitives: 'nk-keyed ChaCha20-Poly1305 · audren-bearer/v1 (audb1) · nk HRW decoys · nk-v2 AES-256-GCM · PBKDF2-SHA256',
-    status: 'Symmetric / PQ-safe today (v1.6.0+)',
+    primitives: 'nk-keyed ChaCha20-Poly1305 · audren-bearer/v2 (audb1) · nk HRW decoys · nk-pq1 AES-256-GCM',
+    status: 'Symmetric / PQ-safe today',
     tone: 'safe',
     detail:
-      'Static self-owned deposits, change, and audren-bearer/v1 portable bearer memos (audb1, #fragment-only transport) use nk-keyed symmetric ChaCha20-Poly1305 whose confidentiality is independent of recipient X25519 ECDH (zero X25519 HNDL; send #audb1 links over an E2EE channel since the fragment holds the 32-byte spending secret). Dynamic swap outputs and partial-fill refunds (AUD1DYN1/AUD1RFD1) use nk-derived XOR masks stamped on-chain, while third-party deposits to someone else’s aud1 address use classical X25519 ECDH. Strict HRW decoys, IndexedDB cache (nk-v2), and portable backups are purely hash/symmetric.',
+      'Static self-owned deposits, change, and audren-bearer/v2 portable bearer memos (#audb1 fragment-only links sent over E2EE) use nk-keyed symmetric ChaCha20-Poly1305 with zero X-Wing capsule rent overhead. Dynamic swap outputs and partial-fill refunds (AUDQDYN1/AUDQRFD1) use nk-derived XOR masks stamped on-chain; strict HRW decoys, IndexedDB cache (nk-pq1), and PBKDF2-SHA256 portable backups are purely hash/symmetric.',
   },
   {
     surface: 'Edge transport (Web & Gateways)',
@@ -187,15 +205,15 @@ const QUANTUM_MATRIX = [
     status: 'Hybrid PQ live today',
     tone: 'safe',
     detail:
-      'Served across audren.xyz, www.audren.xyz, gateway.audren.xyz, and devnet-gateway.audren.xyz with Always Use HTTPS, TLS 1.3 minimum, X25519MLKEM768 preferred for supporting clients (classical X25519 fallback permitted for legacy TLS 1.3 clients), and a non-P-256 P-384 CA chain (Let’s Encrypt YE2 -> Root YE -> ISRG Root X2 via Workers Routes, clearing Chrome’s March 15, 2027 P-256 CA cutoff). Connections negotiating X25519MLKEM768 get hybrid PQ transport protection. Server leaf key remains automated 90-day ECDSA P-256 until Cloudflare rolls out P-384 or Merkle Tree Certificates (Project Quantum Leap, end of 2027).',
+      'Served across audren.xyz, www.audren.xyz, gateway.audren.xyz, and devnet-gateway.audren.xyz with Always Use HTTPS, TLS 1.3 minimum, X25519MLKEM768 preferred for supporting clients, and a non-P-256 P-384 CA chain clearing Chrome’s March 15, 2027 P-256 CA cutoff. Server leaf keys remain Cloudflare-managed automated 90-day ECDSA P-256 until Cloudflare rolls out P-384 or Merkle Tree Certificates.',
   },
   {
     surface: 'Past Groth16 proof privacy',
-    primitives: '192 B BN254 Groth16 zero-knowledge property',
+    primitives: '192 B BLS12-381 Groth16 zero-knowledge property (fresh OS/WebCrypto CSPRNG)',
     status: 'Formal ZK (with fresh CSPRNG)',
     tone: 'safe',
     detail:
-      'Groth16 provides formal zero-knowledge relative to public transaction fields assuming fresh unpredictable 32-byte CSPRNG proving randomness (production provers draw OS/WebCrypto randomness expanded via ChaCha20 for 128-bit post-quantum seed security; deterministic seeds are test-only): past 192 B proofs on Solana reveal no witness secrets beyond the public statement.',
+      'Groth16 provides formal zero-knowledge relative to public transaction fields assuming fresh unpredictable 32-byte CSPRNG proving randomness: past 192 B proofs on Solana reveal no witness secrets beyond the public statement.',
   },
   {
     surface: 'Gateway API-key authentication',
@@ -203,23 +221,15 @@ const QUANTUM_MATRIX = [
     status: 'Hash-based / PQ-safe today',
     tone: 'safe',
     detail:
-      'Zero elliptic-curve or RSA dependency for client-to-Gateway authentication. Under a 256-bit ECC / CNSA 2.0 advisory, prefer AUTH_MODE="apikey" rather than pinning EdDSA or ES256 JWTs.',
+      'Zero elliptic-curve or RSA dependency for client-to-Gateway authentication. Under any 256-bit ECC / CNSA 2.0 advisory, prefer AUTH_MODE="apikey" rather than pinning EdDSA or ES256 JWTs.',
   },
   {
-    surface: 'Groth16 proof soundness',
-    primitives: 'BN254 pairings (Transact, ExecViaEscrow, bearer claims, Mode 3)',
-    status: 'Classical today · circuit breakers (since v1.6.0)',
+    surface: 'Groth16 spend soundness (INTERIM CURVE)',
+    primitives: 'BLS12-381 pairings via Solana SIMD-0388 (zero BN254 anywhere)',
+    status: 'Classical interim · 6 safeguards',
     tone: 'classical',
     detail:
-      'Soundness relies on BN254 hardness (wrapping PQ signatures inside BN254 does not fix outer soundness). Protected live on Mainnet Pool #0 by 7 active VaultGuard rolling outflow caps on configured mints (WSOL 500/100, USDC/USDT/PYUSD/EURC 100k/25k, JitoSOL 500/100, JLP 25k/5k; OutflowCapExceeded = 6033), escalation-only PoolGuardian (9i5Fpw…cYLwV), 1-tx PAUSE_HARD_FREEZE = 2, permissionless TripSoundnessCanary (Tag 9), and mutable upgrade authority until PQ v2.',
-  },
-  {
-    surface: 'Third-party recipient memos',
-    primitives: '106 B X25519 ECDH + ChaCha20-Poly1305 in MemoPage',
-    status: 'Classical HNDL boundary',
-    tone: 'classical',
-    detail:
-      'Breaking X25519 exposes only third-party recipient memos: decrypting the memo plaintext (amount, mint, version, flags, payment_id) and re-deriving tweak and blinding. It never recovers spend_sk, nk, note spend authority, v1.6.0+ static self-memos, HRW decoy sets, or nk-v2 IndexedDB caches.',
+      'Zero BN254 remains anywhere in Audren v2, and BLS12-381 is treated strictly as an interim classical curve. Protected by per-mint VaultGuard rolling outflow caps (OutflowCapExceeded = 6033), escalation-only PoolGuardian, 1-tx PAUSE_HARD_FREEZE = 2, selective on-chain timelock, tested in-place RotateVk (0x17 action 9), permissionless provably unsatisfiable TripSoundnessCanary (0x18), and pause-exempt ArchiveRoot (0x19) SHA-256 checkpoints.',
   },
   {
     surface: 'Solana L1 & Gateway signatures',
@@ -227,7 +237,7 @@ const QUANTUM_MATRIX = [
     status: 'Classical Solana L1 boundary',
     tone: 'classical',
     detail:
-      'Follows Solana L1 PQ milestones: native Recovery Keys program targeted March 31, 2027 (ML-DSA-44 FIPS 204, SLH-DSA-128s FIPS 205, Falcon-512 with FIPS 206 in development; SIMD-0579 at Idea status) and Quantumglow consensus targeted end of 2027. Mitigated today by portable encrypted vault backups, cold FEE_OWNER_PUBKEY, zero-downtime key rotation, and AUTH_MODE="apikey" (SHA-256).',
+      'Follows Solana L1 PQ milestones: native Recovery Keys program targeted March 31, 2027 (ML-DSA-44 FIPS 204, SLH-DSA-128s FIPS 205, Falcon-512) and Quantumglow consensus targeted end of 2027. Mitigated today by portable encrypted vault backups, cold FEE_OWNER_PUBKEY, zero-downtime key rotation, and AUTH_MODE="apikey" (SHA-256).',
   },
 ] as const
 
@@ -253,12 +263,14 @@ export function ArchitectureExperience() {
             <ArrowLeft size={12} /> audren.xyz
           </Link>
           <div className={styles.heroSingle}>
-            <h1>Audren cryptographic and on-chain specification</h1>
+            <h1>Audren v2 cryptographic and on-chain specification</h1>
             <p className={styles.heroLead}>
-              Minimal frozen BN254 Groth16 circuit ({AUDREN.circuitConstraints.toLocaleString()}{' '}
-              R1CS, 3.93 MB proving key, 4-ary Depth-20 global MASP), 11 instructions, fixed ≤10
-              KiB zero-realloc accounts, 2-pass ordinary-RPC <code>CompactWalletStore</code>, and
-              measured sBPFv3 Compute Units in{' '}
+              Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality for
+              supported recipient memos, and classical BLS12-381 spend soundness. Frozen{' '}
+              {AUDREN.circuitConstraints.toLocaleString()}-R1CS BLS12-381 Groth16 circuit (8.11 MB
+              compressed / 16.21 MB uncompressed proving key, unified H = 26 Regular Redundant
+              Binary Forest), 1-tx X-Wing recipient memos, 10 instructions (<code>0x10..=0x19</code>),
+              fixed &le;10 KiB zero-realloc accounts, and measured sBPFv3 Compute Units in{' '}
               <a
                 href={AUDREN.githubCore}
                 target="_blank"
@@ -273,7 +285,7 @@ export function ArchitectureExperience() {
 
           <div className={styles.heroMetaStrip}>
             <div className={styles.heroMetaCell}>
-              <span>Program ID ({AUDREN.deployedReleaseTag})</span>
+              <span>Program ID ({AUDREN.releaseTag})</span>
               <span className={`${styles.heroMetaValue} mono`}>
                 <a href={solscanAddress(AUDREN.programId)} target="_blank" rel="noreferrer">
                   {AUDREN.programId.slice(0, 10)}…{AUDREN.programId.slice(-6)} <ArrowUpRight size={11} />
@@ -281,20 +293,24 @@ export function ArchitectureExperience() {
               </span>
             </div>
             <div className={styles.heroMetaCell}>
-              <span>Frozen circuit</span>
+              <span>Frozen BLS12-381 circuit</span>
               <span className={`${styles.heroMetaValue} mono`}>
                 {AUDREN.circuitConstraints.toLocaleString()} R1CS · {AUDREN.proofBytes} B Groth16
               </span>
             </div>
             <div className={styles.heroMetaCell}>
-              <span>Verified ELF ({AUDREN.deployedReleaseTag})</span>
+              <span>sBPFv3 ELF ({AUDREN.releaseTag})</span>
               <span className={`${styles.heroMetaValue} mono`}>
                 <a
-                  href={`${AUDREN.githubCore}/commit/${AUDREN.verifiedCommit}`}
+                  href={
+                    String(AUDREN.deployedReleaseTag) === String(AUDREN.releaseTag)
+                      ? `${AUDREN.githubCore}/commit/${AUDREN.verifiedCommit}`
+                      : AUDREN.githubRelease
+                  }
                   target="_blank"
                   rel="noreferrer"
                 >
-                  {AUDREN.elfBytes.toLocaleString()} B · {AUDREN.verifiedCommit.slice(0, 7)} <ArrowUpRight size={11} />
+                  {AUDREN.elfBytes.toLocaleString()} B · {AUDREN.elfSha256.slice(0, 8)} <ArrowUpRight size={11} />
                 </a>
               </span>
             </div>
@@ -302,7 +318,7 @@ export function ArchitectureExperience() {
               <span>On-chain IDL &amp; capacity</span>
               <span className={`${styles.heroMetaValue} mono`}>
                 <a href={explorerAddress(AUDREN.programId, 'idl')} target="_blank" rel="noreferrer">
-                  Codama 1.8.0 · 4²⁰ Notes <ArrowUpRight size={11} />
+                  Codama 1.8.0 · 100.66M Bundles <ArrowUpRight size={11} />
                 </a>
               </span>
             </div>
@@ -315,25 +331,24 @@ export function ArchitectureExperience() {
           <div className="container">
           <div className={styles.sectionIntro}>
             <div>
-              <h2>Structure-of-Arrays MemoPage and CompactWalletStore</h2>
+              <h2>Structure-of-Arrays MemoPage, KemEnvelopePage, and CompactWalletStore</h2>
             </div>
             <p>
               Every on-chain account fits within Solana’s 10,240 B CPI allocation cap with zero{' '}
               <code>realloc</code>. <code>CompactWalletStore</code> runs a 2-pass sync over ordinary{' '}
-              <code>getMultipleAccounts</code>, keeping{' '}
-              <span style={{ fontWeight: 500, color: '#161614' }}>~1.28 MB</span> locally at 10M
-              pool notes with no indexer required.
+              <code>getMultipleAccounts</code>, pairing full 9,824 B <code>MemoPage</code>s with
+              HRW decoy-padded <code>KemEnvelopePage</code> (10,144 B), <code>SiblingPage</code>{' '}
+              (10,240 B), and <code>BundlePage</code> (10,240 B) fetches with no indexer required.
             </p>
           </div>
 
           <div className={styles.diagramStagePaper}>
             <div className={styles.stageHead}>
               <div className={styles.stageTitle}>
-                Interactive MemoPage byte layout (10,240 B; click any region to inspect)
+                Interactive MemoPage byte layout (9,824 B, 80 notes/page; click any region to inspect)
               </div>
               <span>
-                Default strict mode fetches full 10,240 B uniformly; opt-in fast mode (&gt;25 pages)
-                uses dataSlice [0..3,328] on trusted RPCs
+                Default strict mode fetches full 9,824 B MemoPages + HRW decoy-padded Kem / Sibling / Bundle batches
               </span>
             </div>
 
@@ -378,8 +393,8 @@ export function ArchitectureExperience() {
                 }}
               >
                 {slice.inScan
-                  ? 'Full in strict mode · in 3,328 B fast dataSlice'
-                  : 'Full in strict mode · on hit in opt-in fast mode'}
+                  ? 'Inspected during Pass 1 discovery'
+                  : 'Decrypted locally only on 16-bit view-tag match'}
               </span>
             </div>
 
@@ -391,13 +406,13 @@ export function ArchitectureExperience() {
               <span className={styles.cellIndex}>Pass 1 · Discovery &amp; witness privacy</span>
               <h3>Uniform MemoPages &amp; Rendezvous (HRW) decoys</h3>
               <p className={styles.cellLead}>
-                In default <code>strict</code> mode, Pass 1 ingests <code>SubtreeRootPage</code>{' '}
-                (9,664 B, 300 sealed roots) and fetches full 10,240 B <code>MemoPage</code>s (96
-                notes/page) in uniform batches, pairing uniform newly-synced{' '}
-                <code>SubtreePage</code> fetches (&le;25 pages) with deterministic wallet-keyed
-                Rendezvous (HRW) decoy-padded batches on larger catch-up and witness reconstruction.
-                Opt-in <code>fast</code> mode enables 3,328 B SoA <code>dataSlice</code> scanning (
-                <code>[0..3,328]</code>) above 25 pages on self-hosted or trusted RPCs.
+                In default <code>strict</code> mode, Pass 1 ingests <code>SubrootPage</code>{' '}
+                (10,240 B, 318 sealed 256-bundle subroots) and full 9,824 B <code>MemoPage</code>s
+                (80 notes/page with on-chain 16 B <code>MemoMeta</code>), then pads every needed{' '}
+                <code>KemEnvelopePage</code> (10,144 B), <code>SiblingPage</code> (10,240 B), and{' '}
+                <code>BundlePage</code> (10,240 B) fetch with deterministic <code>nk</code>-keyed
+                Rendezvous (HRW) decoy batches of up to 16 pages sorted by 32-byte PDA address.
+                Opt-in <code>fast</code> mode fetches only hit pages on self-hosted or trusted RPCs.
               </p>
             </article>
             <article className={styles.ledgerCell}>
@@ -405,10 +420,11 @@ export function ArchitectureExperience() {
               <h3>Unconditional NullifierPage streaming</h3>
               <p className={styles.cellLead}>
                 Pass 2 always streams <code>NullifierPage</code>s (9,664 B, 600 &times; 16 B
-                prefixes) unconditionally to lane head without early-exit, matching only owned
-                unspent notes and discarding stranger prefixes permanently. Local storage stays near{' '}
-                <span style={{ fontWeight: 500, color: '#161614' }}>~1.28 MB</span> at 10M pool
-                notes, while a cold sync still downloads every memo and nullifier page.
+                prefixes) unconditionally to pool head without early-exit, matching only owned
+                unspent notes and discarding stranger prefixes permanently. Local state stays compact
+                even as the unified H = 26 forest scales toward 100.66M bundles, while a cold sync
+                still downloads every memo and nullifier page unless pruned with a{' '}
+                <code>birthdaySlot</code>.
               </p>
             </article>
           </div>
@@ -424,18 +440,19 @@ export function ArchitectureExperience() {
               </div>
               <p>
                 Measured in the LiteSVM end-to-end suite against the compiled{' '}
-                {AUDREN.sourceElfBytes.toLocaleString()}-byte {AUDREN.releaseTag} sBPFv3 ELF, using native Solana <code>sol_poseidon</code> and{' '}
-                <code>alt_bn128</code> pairing syscalls over Solana Transaction v1 (
-                <code>0x81</code>).
+                {AUDREN.sourceElfBytes.toLocaleString()}-byte {AUDREN.releaseTag} sBPFv3 ELF, using
+                radix-2<sup>29</sup> HorizenLabs <code>Poseidon2(t=3)</code> and native Solana{' '}
+                <code>SIMD-0388</code> BLS12-381 pairing and MSM syscalls over Solana Transaction v1
+                (<code>0x81</code>, 4,096 B).
               </p>
             </div>
 
             <div className={styles.diagramStagePaper}>
               <div className={styles.stageHead}>
                 <div className={styles.stageTitle}>
-                  Empirical CU consumption and tight CU limits vs. 1,400,000 CU Solana cap
+                  Empirical CU consumption and calibrated CU limits vs. 1,400,000 CU Solana cap
                 </div>
-                <span>ExecViaEscrow leaves &gt;1.11M CU for external DeFi CPI</span>
+                <span>ExecViaEscrow leaves &gt;680k CU headroom for multi-hop DeFi CPI</span>
               </div>
               <div ref={cuRef} className={styles.cuList} data-inview={!hydrated || cuSeen ? 'true' : 'false'}>
                 {MEASURED_CU_ROWS.map((row, rowIdx) => {
@@ -468,22 +485,27 @@ export function ArchitectureExperience() {
           </div>
         </section>
 
-        {/* 11 INSTRUCTIONS & FROZEN CIRCUIT SPEC */}
+        {/* 10 INSTRUCTIONS & FROZEN CIRCUIT SPEC */}
         <section className={styles.section}>
           <div className="container">
           <div className={styles.sectionIntro}>
             <div>
-              <h2>Eleven instructions and the frozen JoinSplit4AryCircuit</h2>
+              <h2>Ten instructions and the frozen JoinSplitRedundantForestCircuit</h2>
             </div>
             <p>
-              Every instruction settles in one transaction with no multi-tx upload buffers: Gateways
-              and Transaction v1 direct clients submit Solana Transaction v1 (<code>0x81</code>,
-              4,096 B), while direct browser-wallet submission uses v0 (1,232 B), where very large
-              swap routes or merge batches need a Gateway or a Transaction v1 direct client. One
-              frozen <code>vk_id = 0</code> circuit (3.93 MB
-              compressed proving key, 2<sup>15</sup> FFT domain) covers private transfers, public
-              exits, atomic WSOL unwrap, and protocol-agnostic DeFi CPIs while scaling monotonically
-              across 4 → 8 → 16 append lanes.
+              Standard single-instruction operations settle in one Solana Transaction v1 (
+              <code>0x81</code>, 4,096 B wire ceiling, up to 64 static accounts inline with no
+              Address Lookup Tables), including 2-capsule X-Wing private transfers (2,240 B of PQ
+              KEM ciphertexts) and simultaneous <code>OpenPage</code> rollovers; two rare
+              extreme-edge combinations (2-capsule WSOL unwrap with 4 simultaneous rollovers at
+              4,106 B, or two paid X-Wing <code>cm2</code> merges at 4,182 B) pre-open rollover
+              pages separately or submit one paid merge per transaction. Legacy v1 instruction tags{' '}
+              <code>0x00..=0x0A</code> fail closed with <code>InvalidInstruction (6000)</code>. One
+              frozen <code>vk_id = 0</code> BLS12-381 circuit (27,166 R1CS, 2<sup>15</sup> FFT
+              domain, 17 direct scalar inputs + 52 incremental forest peaks) covers private
+              transfers, public exits, atomic WSOL unwrap, and protocol-agnostic DeFi CPIs across a
+              single unified H = 26 forest (100,663,295 bundles), with tested in-place{' '}
+              <code>RotateVk</code> support for future multi-party ceremonies.
             </p>
           </div>
 
@@ -514,7 +536,7 @@ export function ArchitectureExperience() {
                 <tr>
                   <th>Gadget</th>
                   <th>Property</th>
-                  <th>Constraint Specification (BN254 Fr · Circom Poseidon)</th>
+                  <th>Constraint Specification (BLS12-381 Fr · HorizenLabs Poseidon2 t=3)</th>
                 </tr>
               </thead>
               <tbody>
@@ -553,25 +575,24 @@ export function ArchitectureExperience() {
                     Public deposits, public withdrawals, external DeFi CPI legs (
                     <code>ExecViaEscrow</code>), and stateful positions opened by deterministic
                     session wallets (<code>Bᵢ</code> via{' '}
-                    <code>HKDF-SHA256(&quot;audren/v1/defi_session&quot;)</code>) remain public on
+                    <code>HKDF-SHA256(&quot;audren/pq1/defi_session&quot;)</code>) remain public on
                     Solana.
                   </li>
                   <li>
-                    Private transfers default to uniform padded shape (2 nullifiers,{' '}
-                    <code>output_mask = 0b111</code>, randomized append lane, automatic 2-input
-                    coin selection, and up to 4 parallel 2 → 1 private <code>Transact</code> merges
-                    per Solana Transaction v1 via direct Transaction v1 self-pay or on Gateways with
-                    FVK, free, or offchain batch-private support); opt-in{' '}
-                    <code>omit_nf1 = true</code> economy mode
-                    saves 1 permanent <code>NullifierPDA</code> rent while exposing 1-input arity.
+                    Private transfers default to uniform padded 2-in/3-out shape (2 nullifiers,{' '}
+                    <code>output_mask = 0b111</code>, automatic 2-input coin selection, and up to 2
+                    sequential 2 → 1 private <code>Transact</code> merges per Transaction v1); opt-in{' '}
+                    <code>omit_nf1 = true</code> economy mode saves 1 permanent{' '}
+                    <code>NullifierPDA</code> rent while exposing 1-input arity. Capsule count
+                    (0, 1, or 2 X-Wing capsules) is visible on-chain unless callers opt into
+                    constant-shape dummy capsule padding (<code>encryptSelfChangeWithXWingPadding</code>).
                   </li>
                   <li>
-                    Each spend&rsquo;s fee payer (your wallet or a sponsoring relay) pays permanent{' '}
-                    <code>NullifierPDA</code> plus amortized page rent
-                    (~0.0007–0.0036 SOL/tx at current rent) instead of relying on a permissioned
-                    Forester; on-chain{' '}
-                    <code>compute_rent_minimum_balance</code> reads <code>SysvarRent</code> dynamically so
-                    cost scales down automatically if Solana lowers rent.
+                    Each spend’s fee payer (your wallet or a sponsoring Gateway) pays permanent{' '}
+                    <code>NullifierPDA</code> plus amortized page rent instead of relying on a
+                    permissioned Forester; on-chain <code>compute_rent_minimum_balance</code> reads{' '}
+                    <code>SysvarRent</code> dynamically so cost scales down automatically if Solana
+                    lowers rent.
                   </li>
                   <li>
                     More TVL alone does not guarantee more privacy; timing, public amounts, and
@@ -587,101 +608,100 @@ export function ArchitectureExperience() {
 
               <article className={styles.ledgerCell}>
                 <span className={styles.cellIndex}>Custody and ceremony</span>
-                <h3>Pause escape hatch, ceremony setup, and pre-audit status</h3>
+                <h3>Pause escape hatch, BLS12-381 ceremony, and pre-audit status</h3>
                 <ul className={styles.dashList}>
                   <li>
                     <span style={{ fontWeight: 500, color: '#161614' }}>
-                      Non-custodial pause bypass:
+                      Non-custodial pause bypass &amp; selective timelock:
                     </span>{' '}
-                    <code>SetPaused</code> supports soft pause (<code>PAUSE_SOFT = 1</code>: halts new deposits, private transfers, DeFi CPIs, and partial exits while keeping 100% full withdrawals with <code>output_mask == 0</code>, including WSOL unwrap, open) and cryptographic hard freeze (<code>PAUSE_HARD_FREEZE = 2</code>: halts all outflows on BN254 emergency via authority, delegated <code>PoolGuardian</code>, or permissionless <code>TripSoundnessCanary</code>).
+                    <code>SetPaused</code> supports soft pause (<code>PAUSE_SOFT = 1</code>: halts
+                    new deposits, private transfers, DeFi CPIs, and partial exits while keeping 100%
+                    full withdrawals with <code>output_mask == 0</code>, including WSOL unwrap, open)
+                    and cryptographic hard freeze (<code>PAUSE_HARD_FREEZE = 2</code>: halts all
+                    outflows via authority, delegated <code>PoolGuardian</code>, or permissionless{' '}
+                    <code>TripSoundnessCanary</code>). Escalation is immediate while unpausing,
+                    loosening <code>VaultGuard</code> caps, and governance actions obey{' '}
+                    <code>PoolState.timelock_delay_slots</code>.
                   </li>
                   <li>
                     <span style={{ fontWeight: 500, color: '#161614' }}>
                       Trusted setup provenance:
                     </span>{' '}
-                    Phase 1 uses the Hermez Perpetual Powers of Tau (
-                    <code>powersOfTau28_hez_final_15.ptau</code>, 54 public contributions plus a
-                    beacon). Phase 2 applies two BGM17 contributions, both generated by the Audren
-                    release environment, plus a live drand Quicknet (<code>#34194203</code>) and
-                    Solana Mainnet slot <code>472705896</code> blockhash beacon (
-                    <code>ceremony/transcript.json</code>). The transcript is verifiable, but no
-                    one outside can verify that the contribution secrets were destroyed, so until an
-                    independent contributor joins, soundness relies on Audren. A new contribution
-                    protects the live pool only after a program upgrade adopts its verifying key.
+                    Phase 1 uses the Zcash BLS12-381 Powers of Tau (<code>phase1radix2m15</code>, 87
+                    public contributors plus Bitcoin beacon #88). Phase 2 applies three BGM17
+                    contributions generated by the Audren release environment with explicit
+                    zeroization, sealed with an authenticated drand Quicknet BLS12-381 beacon (
+                    <code>#34658371</code>) and Solana Mainnet slot <code>479205145</code> blockhash
+                    plus 2<sup>20</sup> SHA-256 delay iterations (<code>ceremony/transcript.json</code>
+                    ). Until independent contributors join a community ceremony and{' '}
+                    <code>UpdatePool(RotateVk)</code> adopts the resulting verifying key in place,
+                    Phase-2 soundness relies on Audren having discarded its contribution secrets.
                   </li>
                   <li>
                     <span style={{ fontWeight: 500, color: '#161614' }}>
                       Upgrade authority and issuers:
                     </span>{' '}
-                    The BPF upgrade authority remains mutable during pre-audit releases and, like
-                    the Pool #0 authority, is held by one operator key (
-                    <code>3WzAUV…67bV</code>), not a multisig. Token issuers retain mint-level
-                    controls (freeze authority, permanent delegate, pausable mint, upgradable
-                    transfer hook) over the shared vault account.
+                    The BPF upgrade authority remains mutable during pre-audit releases (ready for
+                    hardware multisig and Q1 2027 Solana PQ Recovery Keys). Token issuers retain
+                    mint-level controls (freeze authority, permanent delegate, pausable mint,
+                    upgradable transfer hook) over the shared vault account.
                   </li>
                 </ul>
               </article>
 
               <article className={styles.ledgerCell}>
-                <span className={styles.cellIndex}>Scaling and disclosure</span>
-                <h3>Append lane scaling and three-mode disclosure</h3>
+                <span className={styles.cellIndex}>Forest design and disclosure</span>
+                <h3>Unified H = 26 forest and three-mode disclosure</h3>
                 <ul className={styles.dashList}>
                   <li>
                     Every note-appending write (<code>Deposit</code>, <code>Transact</code> with
-                    outputs, and <code>ExecViaEscrow</code>) write-locks the single{' '}
-                    <code>GlobalRootHistory</code> PDA (<code>accounts[2]</code>) for instant inline
-                    root updates (bounded by Solana’s 12M CU/slot per-writable-account ceiling
-                    inside 100M CU blocks: ~51–58 private transfers/slot or estimated ~237–270 TPS,
-                    and ~160–222 deposits/slot or estimated ~744–1,033 TPS at ~215ms target
-                    Alpenglow slots). Pools launch with 4 active lanes and expand
-                    monotonically to 8 or 16 lanes via <code>InitLane</code> with zero circuit
-                    changes and zero migration of existing notes, scaling global tree capacity to
-                    4<sup>20</sup> (1.099T notes), isolating per-lane page rollovers (enabling
-                    4-merge Tx v1 batches across distinct lanes), and parallelizing read-only Full
-                    Exits (<code>output_mask == 0</code>, which lock <code>GlobalRootHistory</code>{' '}
-                    read-only).
+                    outputs, and <code>ExecViaEscrow</code>) appends one domain-separated bundle into
+                    the unified H = 26 Regular Redundant Binary Forest (<code>TreeState</code>, 52
+                    peaks, 100,663,295 bundles), updates the incremental BLS12-381{' '}
+                    <code>A_global</code> accumulator and parallel 4-ary SHA-256 frontier in O(1)
+                    amortized work (1–26 Poseidon2 hashes, no multi-lane duplication), and updates{' '}
+                    <code>GlobalRootHistory</code> (<code>AUDQRT01</code>, 10,144 B: 104-entry{' '}
+                    <code>slot_ring</code> + 44-entry <code>epoch_ring</code>) inline. Full exits (
+                    <code>output_mask == 0</code>) lock <code>GlobalRootHistory</code> read-only with
+                    zero global write-lock contention.
                   </li>
                   <li>
                     Mode 1 <code>SelectiveDisclosureProof</code> is a commitment preimage opening
-                    checked against <code>SubtreePage</code> in 1 Poseidon5 hash with zero keys
-                    disclosed. Because <code>payment_id</code> (14 B) is AEAD-encrypted inside the
-                    note memo outside <code>cm = Poseidon5(...)</code>, Mode 1 proves exact token
-                    and amount without exposing private invoice/P2P memo text (proves note existence
-                    on-chain; does not prove current ownership or unspent status).
+                    checked against <code>BundlePage</code> (and <code>SiblingPage</code> for
+                    multi-output bundles) with zero keys disclosed. Because <code>payment_id</code>{' '}
+                    (14 B) is AEAD-encrypted inside the note memo outside <code>cm</code>, Mode 1
+                    proves exact token and amount without exposing private invoice/P2P memo text.
                   </li>
                   <li>
-                    Mode 2 <code>FullViewingKey</code> (<code>spend_pk, nk, view_sk, view_pk</code>)
-                    tracks both incoming notes (automatically decrypting 14-byte{' '}
-                    <code>payment_id</code> invoice/payroll memos) and outgoing spent nullifiers
-                    with zero spend authority, and can be scoped to any isolated HD sub-account via{' '}
+                    Mode 2 <code>FullViewingKey</code> (<code>spend_pk, nk, xwing_seed</code>) tracks
+                    both incoming notes (automatically decrypting 14-byte <code>payment_id</code>{' '}
+                    memos across both self-memos and X-Wing capsules) and outgoing spent nullifiers
+                    with zero spend authority, and can be scoped per HD sub-account via{' '}
                     <code>exportSubaccountFullViewingKey</code>.
                   </li>
                   <li>
-                    Mode 3 <code>ThresholdBalanceProof</code> (<code>audren-balance-proof/v1</code>)
-                    reuses the frozen <code>vk_id = 0</code> Groth16 circuit off-chain with
-                    domain separator <code>audren/v1/balance_proof</code> (cryptographically
-                    unspendable on Solana) to prove token ownership (<code>&gt;= 1</code>, exact
-                    balance hidden) or threshold holdings (<code>&gt;= X</code>, across 1 to 8 disjoint sub-proofs
-                    covering up to 16 notes with zero consolidation). Verifiers check BN254
-                    pairings in pure JavaScript (<code>@noble/curves/bn254</code>, zero WASM) plus
-                    1 batched Solana RPC call confirming <code>GlobalRootHistory</code> membership
-                    and live <code>NullifierPDA</code> non-existence. Privacy boundary: live
-                    unspentness discloses backing note nullifier(s) to the verifier (who can
-                    observe when that note is later spent on-chain); rotating the note via a
-                    private self-transfer isolates future spends.
+                    Mode 3 <code>ThresholdBalanceProof</code> (<code>audren-balance-proof/v2</code>)
+                    reuses the active BLS12-381 Groth16 verifying key off-chain with domain separator{' '}
+                    <code>audren/pq1/balance_proof</code> (cryptographically unspendable on Solana)
+                    to prove token ownership (<code>&gt;= 1</code>) or threshold holdings (
+                    <code>&gt;= X</code>, across 1 to 8 disjoint sub-proofs covering up to 16 notes,
+                    header &le; 16,384 B). Verifiers check BLS12-381 pairings in pure JavaScript (
+                    <code>@noble/curves/bls12-381</code>, zero WASM) plus 1 batched Solana RPC call
+                    confirming <code>GlobalRootHistory</code> / <code>RootCheckpoint</code>{' '}
+                    membership, active <code>vk_id</code>, and live <code>NullifierPDA</code>{' '}
+                    non-existence.
                   </li>
                 </ul>
               </article>
 
               <article className={styles.ledgerCell}>
                 <span className={styles.cellIndex}>Gateway contract</span>
-                <h3>Optional open Gateway (audren-gateway/v1)</h3>
+                <h3>Optional open Gateway (audren-gateway/v1 on Audren v2)</h3>
                 <ul className={styles.dashList}>
                   <li>
                     Using any Gateway is strictly optional: submit directly through your own Solana
-                    RPC, fund a one-time burner wallet (from an external SOL source or a one-time{' '}
-                    <code>WITHDRAW_FLAG_UNWRAP_WSOL</code> withdrawal paid by an already-funded
-                    wallet or Gateway) for subsequent zero-gateway spends, or route through any{' '}
+                    RPC via Transaction v1 (<code>0x81</code>, 4,096 B), fund a one-time burner
+                    wallet for zero-gateway spends, or route through any{' '}
                     <code>audren-gateway/v1</code> operator (clone and self-host from{' '}
                     <code>audren-xyz/gateway</code>) with multi-key fee-payer pools and cold{' '}
                     <code>FEE_OWNER_PUBKEY</code> routing.
@@ -691,32 +711,23 @@ export function ArchitectureExperience() {
                     <code>offchain</code>, <code>hybrid</code>) and four typed operator hooks (
                     <code>onRequest</code>, <code>onQuoteFee</code>, <code>onBeforeBroadcast</code>,{' '}
                     <code>onAfterSubmit</code>): shielded <code>cm2</code> transfer fee notes
-                    verified via read-only FVK (flat per-mint quotes with zero plaintext transfer
-                    amount, plus up to 4 parallel 2 → 1 private <code>Transact</code> merges per
-                    Transaction v1), public withdrawal fees, and <code>ExecViaEscrow</code>{' '}
-                    input/output fees (<code>EXEC_FLAG_FEE_ON_OUTPUT</code>) decoupled from
-                    6-aggregator swap routing (<code>AudrenSwapRouter</code> across Jupiter, DFlow,
-                    OKX, Titan, Bedrock, and bloXroute).
+                    verified via read-only v2 FVK (supporting both PQ self-memo and 2-capsule X-Wing
+                    fee notes via <code>computeTransactEffBlinding</code>), public withdrawal fees,
+                    and <code>ExecViaEscrow</code> input/output fees (
+                    <code>EXEC_FLAG_FEE_ON_OUTPUT</code>) decoupled from 6-aggregator swap routing (
+                    <code>AudrenSwapRouter</code> across Jupiter, DFlow, OKX, Titan, Bedrock, and
+                    bloXroute).
                   </li>
                   <li>
                     Zero-crank architecture: inline <code>GlobalRootHistory</code> (
-                    <code>AUD1RT01</code>, 10,216 B PDA) updates on every note-appending deposit
-                    and spend (full exits with <code>output_mask == 0</code> lock{' '}
-                    <code>GlobalRootHistory</code> read-only) with zero external cranks,
-                    permissionless <code>ArchiveRoot</code> (Tag 10) archives live super-roots into
-                    permanent 64 B <code>RootCheckpoint</code> PDAs (<code>AUD1CP01</code>) with
-                    read-only <code>GlobalRootHistory</code> for long-lived Mode 3 holdings proofs,
-                    and Gateways or direct wallets auto-prepend idempotent <code>OpenPage</code>{' '}
-                    instructions funded by <code>LaneRentVault</code>. Gateways persist a
-                    pre-broadcast durable write-ahead log (<code>pending_broadcasts</code>),{' '}
-                    <code>inflight_nullifiers</code>, and <code>open_page_locks</code> with zero
-                    IP or reservation correlation on disk (rate-limit buckets and short-lived
-                    pending reservations store daily RAM-salted IP hashes plus authenticated caller
-                    IDs when caller quotas apply, never raw IPs), support deterministic
-                    payload-matched idempotent retries and{' '}
-                    <code>maxValidBlockHeight</code> deadlines (<code>408 DEADLINE_EXCEEDED</code>),
-                    hold zero spend keys, and cannot alter <code>ctx_hash</code>-bound outputs or
-                    router accounts.
+                    <code>AUDQRT01</code>, 10,144 B PDA) updates on every note-appending deposit and
+                    spend, permissionless <code>ArchiveRoot</code> (<code>0x19</code>) archives live
+                    roots into permanent 128 B <code>RootCheckpoint</code> PDAs (
+                    <code>AUDQCP01</code>) storing both <code>a_global</code> and{' '}
+                    <code>sha256_root</code>, and Gateways or direct wallets auto-prepend idempotent{' '}
+                    <code>OpenPage</code> (<code>0x11</code>) instructions funded by{' '}
+                    <code>RentVault</code> across all 6 page kinds. Gateways hold zero spend keys and
+                    cannot alter <code>ctx_hash</code>-bound outputs or router accounts.
                   </li>
                 </ul>
                 <div className={styles.cellFoot}>
@@ -743,13 +754,11 @@ export function ArchitectureExperience() {
                 <h2>Post-quantum security, clear boundaries, and what to do today.</h2>
               </div>
               <p>
-                Last reviewed: 2026-12-07. Audren is not fully post-quantum yet, and we draw an
-                exact line between what is already protected today (hash-based note ownership,
-                v1.6.0+ symmetric self-memos and v1.7.2+ audren-bearer/v1 portable bearer notes,
-                hybrid PQ edge TLS on a P-384 CA chain, formal-ZK proof privacy with fresh CSPRNG
-                randomness, and SHA-256 Gateway API-key auth) and what remains classical (BN254
-                proof soundness, third-party X25519 memos, classical edge leaf certs, and Solana L1
-                Ed25519 signatures).
+                Last reviewed: 2026-12-08. Zero BN254 in Audren v2, hash-based note ownership,
+                hybrid PQ confidentiality for supported recipient memos, and classical BLS12-381
+                spend soundness. BLS12-381 is treated explicitly as an interim classical curve until
+                Solana L1 supports practical single-transaction post-quantum proof verification and
+                native PQ signatures.
               </p>
             </div>
 
@@ -786,9 +795,10 @@ export function ArchitectureExperience() {
                 <h3>Practical checklist for users &amp; operators</h3>
                 <ul className={styles.dashList}>
                   <li>
-                    Wallet users: export an encrypted portable vault backup (PBKDF2-SHA256 600k +
-                    AES-256-GCM) right after unlocking so recovery stays intact across future Solana
-                    PQ wallet migrations.
+                    Wallet users: register your X-Wing KEM key once via{' '}
+                    <code>RegisterKemKey</code> (<code>0x13</code>) for compact <code>aud1...</code>{' '}
+                    addresses or share your zero-RPC full <code>audpq1...</code> address, and export
+                    an encrypted portable vault backup (PBKDF2-SHA256 600k + AES-256-GCM).
                   </li>
                   <li>
                     DeFi users: sweep idle deterministic <code>DefiSessionKeypair</code> wallets
@@ -797,11 +807,9 @@ export function ArchitectureExperience() {
                   </li>
                   <li>
                     Gateway operators: keep TLS 1.3 + <code>X25519MLKEM768</code> (RFC 10024)
-                    enabled over a non-P-256 CA chain (avoid P-256 intermediates like Google WE1
-                    ahead of Chrome’s March 15, 2027 cutoff by using Workers Routes + Let’s Encrypt
-                    Universal SSL), separate hot float from cold <code>FEE_OWNER_PUBKEY</code>, and
-                    prefer <code>AUTH_MODE=&quot;apikey&quot;</code> (SHA-256) under 256-bit ECC
-                    advisories (never pin P-256 or EdDSA during an ECC advisory).
+                    enabled over a non-P-256 CA chain (Workers Routes + Let’s Encrypt Universal SSL),
+                    separate hot float from cold <code>FEE_OWNER_PUBKEY</code>, and prefer{' '}
+                    <code>AUTH_MODE=&quot;apikey&quot;</code> (SHA-256) under 256-bit ECC advisories.
                   </li>
                 </ul>
                 <div className={styles.cellFoot}>
@@ -813,21 +821,21 @@ export function ArchitectureExperience() {
 
               <article className={styles.ledgerCell}>
                 <span className={styles.cellIndex}>Active on-chain safeguards</span>
-                <h3>Rate caps, PoolGuardian &amp; soundness canary</h3>
+                <h3>Rate caps, timelock, RotateVk &amp; soundness canary</h3>
                 <ul className={styles.dashList}>
                   <li>
-                    7 live Mainnet <code>VaultGuard</code> PDAs (<code>AUD1VG01</code>, 96 B,
+                    Per-mint <code>VaultGuard</code> PDAs (<code>AUDQVG01</code>, 96 B,
                     216,000-slot window) cap outflows on configured mints across{' '}
                     <code>Transact(PUBLIC)</code> and <code>ExecViaEscrow</code> (
                     <code>OutflowCapExceeded = 6033</code>): WSOL 500 / 100, USDC, USDT, PYUSD
                     (Token-2022), and EURC 100k / 25k, JitoSOL 500 / 100, and JLP 25k / 5k (window
-                    / single-tx).
+                    / single-tx). Tightening is immediate; loosening obeys{' '}
+                    <code>timelock_delay_slots</code>.
                   </li>
                   <li>
-                    <code>SetPaused</code> supports 1-tx cryptographic hard freeze (
+                    <code>SetPaused</code> supports immediate 1-tx cryptographic hard freeze (
                     <code>PAUSE_HARD_FREEZE = 2</code>, halting all vault outflows including full
-                    exits), callable by pool authority or the live{' '}
-                    <code>PoolGuardian</code> PDA (
+                    exits), callable by pool authority or the <code>PoolGuardian</code> PDA (
                     <a
                       href={solscanAddress(AUDREN.guardianPda)}
                       target="_blank"
@@ -840,9 +848,10 @@ export function ArchitectureExperience() {
                     escalation 0 → 1 → 2 only).
                   </li>
                   <li>
-                    <code>TripSoundnessCanary</code> (Tag 9, 81,345 CU) lets any unprivileged caller
-                    with a forged BN254 proof over <code>audren/v1/soundness_canary</code> freeze
-                    Pool #0 immediately, even if authority were renounced.
+                    <code>TripSoundnessCanary</code> (<code>0x18</code>, 112k–145k CU) lets any
+                    unprivileged caller with a forged BLS12-381 proof over the unsatisfiable{' '}
+                    <code>audren/pq1/canary</code> statement freeze Pool #0 immediately, even if
+                    authority was renounced.
                   </li>
                 </ul>
                 <div className={styles.cellFoot}>
@@ -852,8 +861,7 @@ export function ArchitectureExperience() {
                     rel="noreferrer"
                     className={styles.textLink}
                   >
-                    Mainnet guards (slot {AUDREN.mainnet.initGuardsSlot}){' '}
-                    <ArrowUpRight size={13} />
+                    Mainnet guards <ArrowUpRight size={13} />
                   </a>
                   <a
                     href={solscanTx(AUDREN.devnet.initGuardsTx, 'devnet')}
@@ -867,26 +875,26 @@ export function ArchitectureExperience() {
               </article>
 
               <article className={styles.ledgerCell}>
-                <span className={styles.cellIndex}>Roadmap &amp; recovery</span>
-                <h3>Trustless PQ v2 path &amp; primary-source guide</h3>
+                <span className={styles.cellIndex}>Phase 5 cutover readiness</span>
+                <h3>STARK cutover groundwork &amp; primary-source guide</h3>
                 <ul className={styles.dashList}>
                   <li>
-                    Hash-based note ownership (<code>Poseidon</code> + <code>HKDF-SHA256</code>) and
-                    formal-ZK Groth16 proofs (with fresh CSPRNG proving randomness) mean that given
-                    an authenticated pre-break snapshot, spent nullifier set, and available
-                    collateral at freeze, honest depositors can prove ownership of unspent leaves
-                    under a future post-quantum proof system (such as STARKs) to migrate into
-                    Audren v2.
+                    Every bundle updates a parallel 4-ary depth-14 <code>SHA-256</code> migration
+                    frontier archived into permanent 128 B <code>RootCheckpoint</code> PDAs via{' '}
+                    <code>ArchiveRoot</code> (<code>0x19</code>). Combined with hash-based note
+                    ownership and formal-ZK Groth16 proofs, honest depositors can prove ownership of
+                    unspent leaves from a pre-break <code>sha256_root</code> under a future
+                    post-quantum STARK verifier.
                   </li>
                   <li>
-                    Solana L1 PQ upgrades (Recovery Keys targeted March 31, 2027, Quantumglow end of
-                    2027) protect account signing and consensus, while Audren v2 addresses proof
-                    soundness and third-party recipient memos.
+                    Solana L1 PQ upgrades (Native Recovery Keys targeted March 31, 2027, Quantumglow
+                    end of 2027) protect account signing and consensus; Audren tracks every operator
+                    key inventory for immediate registration once live.
                   </li>
                   <li>
-                    Upgrade authority stays intentionally mutable until multisig, Solana PQ Recovery
-                    Keys, and PQ v2 migration. The full guide tracks NSA, NIST, IETF, Cloudflare,
-                    and Solana milestones alongside operator response playbooks.
+                    Upgrade authority stays intentionally mutable until hardware multisig, Solana PQ
+                    Recovery Keys, and future STARK cutover. The full guide tracks NSA, NIST, IETF,
+                    Cloudflare, and Solana milestones alongside operator playbooks.
                   </li>
                 </ul>
                 <div className={styles.cellFoot}>
@@ -908,12 +916,12 @@ export function ArchitectureExperience() {
         <section className={styles.closing}>
           <div className={`container ${styles.closingInner}`}>
             <div>
-              <h2>Integrate directly or with the Audren SDKs.</h2>
+              <h2>Integrate directly or with the Audren v2 SDKs.</h2>
               <p>
                 Call the permissionless program directly via its published Codama and Anchor IDLs,
-                or use our optional Rust, TypeScript (+ WASM prover), Swift (iOS), or Kotlin
-                (Android) SDK (118 zero-panic UniFFI exports: 100 fallible + 18 infallible), all
-                four verified byte-for-byte against <code>spec/test-vectors.json</code>.
+                or use our optional Rust, TypeScript (+ BLS12-381 WASM prover), Swift (iOS), or
+                Kotlin (Android) SDK (124 zero-panic UniFFI exports), all four verified byte-for-byte
+                against <code>spec/test-vectors.json</code>.
               </p>
             </div>
             <div className={styles.closingActions}>

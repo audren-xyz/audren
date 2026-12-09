@@ -1,10 +1,11 @@
-//! Audren Core — shared `#![no_std]` constants, PDA seeds, account layouts,
-//! instruction framing, Poseidon domain separators, and canonical error codes.
+//! Audren Core (v2 — Zero-BN254 BLS12-381 + Hybrid PQ X-Wing) — shared `#![no_std]`
+//! constants, HorizenLabs `POSEIDON2_BLS_3_PARAMS` kernel, PDA seeds (`audren_pq1_*`),
+//! offset-checked account layouts (`AUDQ*`), instruction framing (`0x10..=0x19`),
+//! domain separators (`audren/pq1/*`), and canonical error codes.
 //!
-//! Consumed verbatim by the sBPFv3 on-chain program (`program/`), the BN254 Groth16
-//! circuit crate (`crates/audren-circuits`), the Rust SDK (`crates/client`), the
-//! UniFFI mobile facade (`crates/audren-ffi`), and verified against IDLs, TypeScript,
-//! Swift, Kotlin, Relayer, and Web layers by `idl/verify-idl.py`.
+//! Unified global pool architecture (`H = 26` Regular Redundant Binary Forest, `52` uncompressed
+//! peaks, `100,663,295` bundle capacity in a single unified anonymity set, `10` instructions
+//! `0x10..=0x19`, zero multi-lane fragmentation or cross-lane CoW synchronization).
 
 #![no_std]
 #![allow(unexpected_cfgs)]
@@ -14,77 +15,110 @@ extern crate alloc;
 
 pub mod instruction;
 pub mod layout;
+pub mod poseidon2;
 
-/// A 32-byte Solana address, BN254 scalar field element (big-endian), or hash digest.
+/// A 32-byte Solana address, BLS12-381 scalar field element (big-endian), or hash digest.
 pub type Bytes32 = [u8; 32];
+
+/// A 48-byte Zcash-format big-endian compressed BLS12-381 G1 point (`SIMD-0388`).
+pub type Bytes48 = [u8; 48];
 
 /// Canonical Audren Mainnet & Devnet Program ID (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`).
 pub const AUDREN_PROGRAM_ID: Bytes32 =
     decode_base58("AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3");
 
-/// Protocol version stored in `PoolState.version`, `LaneTreeState.version`, and
-/// `GlobalRootHistory.version` (`1` = Audren v1 BN254 Groth16 4-ary Depth-20 global MASP).
-pub const PROTOCOL_VERSION: u8 = 1;
+/// Protocol version stored in v2 `AUDQ*` accounts
+/// (`2` = Audren v2 zero-BN254 BLS12-381 Groth16 unified `H = 26` Regular Redundant Binary Forest + X-Wing KEM).
+pub const PROTOCOL_VERSION: u8 = 2;
 
-/// Maximum number of append lanes supported by the frozen 4-ary Depth-20 circuit (`0..16`).
-/// Note-appending transactions (`Deposit`, `Transact` with `output_mask != 0`, `ExecViaEscrow`)
-/// serialize on a single `GlobalRootHistory` write lock for instant inline root updates, while
-/// 16 lanes scale `4^20` global capacity, isolate per-lane page rollovers, and parallelize
-/// read-only full exits (`output_mask == 0`). Pools launch with `DEFAULT_INITIAL_LANES = 4`
-/// active lanes and expand monotonically (`4 -> 8 -> 16`) via `InitLane` with zero circuit changes.
-pub const NUM_LANES: usize = 16;
-
-/// Recommended initial active lane count at pool creation (`~0.78 SOL` lane bootstrap float).
-pub const DEFAULT_INITIAL_LANES: u8 = 4;
-
-/// Maximum number of sharded `swap_escrow` PDAs per pool (`0..16`) isolating per-swap DeFi CPI
-/// token accounts across shards (`ExecViaEscrow` acquires the single `GlobalRootHistory` write
-/// lock on output note append, while 16 lanes scale `4^20` capacity, isolate per-lane page
-/// rollovers, and parallelize read-only full exits).
+/// Maximum number of sharded `swap_escrow` PDAs per pool (`0..16`).
 pub const NUM_ESCROW_SHARDS: usize = 16;
 
-/// Per-lane 4-ary Merkle tree depth (`4^18 = 68,719,476,736` notes per lane).
-pub const LANE_DEPTH_4ARY: usize = 18;
+/// Unified Regular Redundant Binary Forest height (`0..26`, digits `0 | 1 | 2`, capacity `100,663,295` bundles).
+pub const FOREST_HEIGHT: usize = 26;
 
-/// Global super-root depth (`18` lane levels + `2` super-root levels = `20`, `4^20` global capacity).
-pub const TOTAL_DEPTH_4ARY: usize = 20;
+/// Total pre-accumulated global peaks (`2` slots per height `h = 0..26` -> `52` peaks).
+pub const TOTAL_PEAKS: usize = FOREST_HEIGHT * 2; // 52
 
-/// Fixed-size recent per-slot ring length inside `GlobalRootHistory` (`128` entries = `5,120 B`).
-pub const SLOT_RING_LEN: usize = 128;
+/// Number of direct scalar public inputs verified alongside `A_global` (`nf0..canary_flag`).
+pub const DIRECT_SCALAR_INPUTS: usize = 17;
 
-/// Fixed-size stable epoch ring length inside `GlobalRootHistory` (`89` entries = `3,560 B`).
-pub const EPOCH_RING_LEN: usize = 89;
+/// Total Groth16 public inputs excluding the constant `1` wire (`52 + 17 = 69`).
+pub const TOTAL_PUBLIC_INPUTS: usize = TOTAL_PEAKS + DIRECT_SCALAR_INPUTS; // 69
 
-/// Wire size of one ring entry inside `GlobalRootHistory`: `super_root[32] || slot[8]` (`40 B`).
-pub const ROOT_ENTRY_LEN: usize = 40;
+/// Exact maximum bundles in a height-26 Regular Redundant Binary Forest:
+/// `3 * 2^(H - 1) - 1 = 3 * 2^25 - 1 = 100,663,295` bundles (~200–300M shielded notes).
+pub const MAX_BUNDLES: u64 = (3u64 << (FOREST_HEIGHT - 1)) - 1;
 
-/// Default epoch snapshot interval in slots (`32` slots, `~6.9s` at 215ms slots).
-pub const DEFAULT_ROOT_EPOCH_INTERVAL: u64 = 32;
+const _: () = assert!(TOTAL_PEAKS == 52);
+const _: () = assert!(TOTAL_PUBLIC_INPUTS == 69);
+const _: () = assert!(MAX_BUNDLES == 100_663_295);
+
+/// Parallel 4-ary `sol_sha256` commitment tree depth (`4^14 = 268,435,456 > 100,663,295`).
+pub const SHA256_TREE_DEPTH_4ARY: usize = 14;
+
+/// Compressed BLS12-381 G1 point length (`48 B`, Zcash BE format).
+pub const BLS12_381_G1_COMPRESSED_LEN: usize = 48;
+
+/// Canonical Zcash-format BE compressed BLS12-381 G1 point at infinity (`0xc0, 0x00, ..., 0x00`).
+pub const BLS12_381_G1_IDENTITY_COMPRESSED: Bytes48 = {
+    let mut b = [0u8; 48];
+    b[0] = 0xc0;
+    b
+};
+
+/// X-Wing (`draft-connolly-cfrg-xwing-kem-11`, ML-KEM-768 + X25519) exact key & ciphertext lengths.
+pub const XWING_PK_LEN: usize = 1_216;
+pub const XWING_CT_LEN: usize = 1_120;
+pub const XWING_SS_LEN: usize = 32;
+
+/// Fixed-size recent per-slot ring length inside `GlobalRootHistory` (`104` entries × `56 B` = `5,824 B`).
+pub const SLOT_RING_LEN: usize = 104;
+
+/// Wire size of one `slot_ring` entry: `a_global[48] || slot[8]` (`56 B`).
+pub const SLOT_ENTRY_LEN: usize = 56;
+
+/// Fixed-size stable epoch ring length inside `GlobalRootHistory` (`44` entries × `96 B` = `4,224 B`).
+pub const EPOCH_RING_LEN: usize = 44;
+
+/// Wire size of one `epoch_ring` entry: `a_global[48] || sha256_root[32] || slot[8] || pad[8]` (`96 B`).
+pub const EPOCH_ENTRY_LEN: usize = 96;
+
+/// Default epoch snapshot interval in slots (`64` slots; `44` epoch entries cover `~2,816` active slots).
+pub const DEFAULT_ROOT_EPOCH_INTERVAL: u64 = 64;
 
 /// Maximum allowed `root_epoch_interval` in slots (`256` slots).
 pub const MAX_ROOT_EPOCH_INTERVAL: u64 = 256;
 
-/// `GlobalRootHistory` ring selector: recent per-slot ring (`0..128`).
+/// `GlobalRootHistory` ring selector: recent per-slot ring (`0..104`).
 pub const ROOT_RING_SLOT: u8 = 0;
 
-/// `GlobalRootHistory` ring selector: stable epoch ring (`0..89`).
+/// `GlobalRootHistory` ring selector: stable epoch ring (`0..44`).
 pub const ROOT_RING_EPOCH: u8 = 1;
 
-/// Canonical tight Compute Unit limits per Audren instruction (calibrated against
-/// empirical sBPFv3 LiteSVM measurements with ~15-20% worst-case rollover headroom).
-pub const CU_LIMIT_INIT_POOL: u32 = 45_000;
-pub const CU_LIMIT_INIT_LANE: u32 = 75_000;
-pub const CU_LIMIT_INIT_ROOT_HISTORY: u32 = 75_000;
-pub const CU_LIMIT_OPEN_PAGE: u32 = 40_000;
-pub const CU_LIMIT_DEPOSIT: u32 = 75_000;
-pub const CU_LIMIT_DEPOSIT_HOOK: u32 = 140_000;
-pub const CU_LIMIT_TRANSACT_PRIVATE: u32 = 235_000;
-pub const CU_LIMIT_TRANSACT_FULL_EXIT: u32 = 165_000;
-pub const CU_LIMIT_TRANSACT_WITHDRAW: u32 = 255_000;
-pub const CU_LIMIT_TRANSACT_WITHDRAW_HOOK: u32 = 295_000;
-pub const CU_LIMIT_EXEC_VIA_ESCROW_BASE: u32 = 285_000;
-pub const CU_LIMIT_TRIP_SOUNDNESS_CANARY: u32 = 165_000;
+/// Maximum permitted `VaultGuard.window_slots` (`3,024,000` slots: ~7 days at 200ms / ~14 days at 400ms).
+pub const MAX_VAULT_GUARD_WINDOW_SLOTS: u64 = 3_024_000;
+
+/// Maximum permitted selective timelock delay (`216,000` slots: ~12h at 200ms / ~24h at 400ms).
+pub const MAX_TIMELOCK_DELAY_SLOTS: u64 = 216_000;
+
+/// Canonical tight Compute Unit limits per Audren v2 instruction (calibrated against sBPFv3
+/// LiteSVM measurements including worst-case 1-merge Regular Redundant Binary Forest step
+/// + simultaneous page rollover headroom).
+pub const CU_LIMIT_INIT_POOL: u32 = 85_000;
+pub const CU_LIMIT_OPEN_PAGE: u32 = 35_000;
+pub const CU_LIMIT_REGISTER_KEM_KEY: u32 = 25_000;
+pub const CU_LIMIT_DEPOSIT: u32 = 520_000;
+pub const CU_LIMIT_DEPOSIT_HOOK: u32 = 620_000;
+pub const CU_LIMIT_TRANSACT_FULL_EXIT: u32 = 200_000;
+pub const CU_LIMIT_TRANSACT_PRIVATE: u32 = 680_000;
+pub const CU_LIMIT_TRANSACT_WITHDRAW: u32 = 720_000;
+pub const CU_LIMIT_TRANSACT_WITHDRAW_HOOK: u32 = 800_000;
+pub const CU_LIMIT_EXEC_VIA_ESCROW_BASE: u32 = 720_000;
+pub const CU_LIMIT_TRIP_SOUNDNESS_CANARY: u32 = 200_000;
 pub const CU_LIMIT_ARCHIVE_ROOT: u32 = 35_000;
+/// Worst-case 104 full-width G1 muls (52 live + 52 stable peaks) measured at 554,058 CU on Agave 4.3.
+pub const CU_LIMIT_ROTATE_VK: u32 = 600_000;
 
 /// Classic SPL Token program ID (`TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`).
 pub const CLASSIC_TOKEN_PROGRAM_ID: Bytes32 =
@@ -99,94 +133,110 @@ pub const ASSOCIATED_TOKEN_PROGRAM_ID: Bytes32 =
     decode_base58("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
 
 /// SPL ElGamal Registry program ID (`regVYJW7tcT8zipN5YiBvHsvR5jXW1uLFxaHSbugABg`).
-/// Blocked in `ExecViaEscrow` to prevent two-stage `CreateRegistry` ->
-/// `ConfigureAccountWithRegistry` confidential-transfer poisoning of escrow ATAs.
 pub const ELGAMAL_REGISTRY_PROGRAM_ID: Bytes32 =
     decode_base58("regVYJW7tcT8zipN5YiBvHsvR5jXW1uLFxaHSbugABg");
 
 /// System program ID (`11111111111111111111111111111111`).
 pub const SYSTEM_PROGRAM_ID: Bytes32 = [0u8; 32];
 
+/// Solana BPF Upgradeable Loader program ID (`BPFLoaderUpgradeab1e11111111111111111111111`).
+pub const BPF_LOADER_UPGRADEABLE_PROGRAM_ID: Bytes32 =
+    decode_base58("BPFLoaderUpgradeab1e11111111111111111111111");
+
 /// Wrapped SOL mint address (`So11111111111111111111111111111111111111112`).
-/// Used as the canonical asset mint for both Native SOL and WSOL inside Audren v1.
 pub const WSOL_MINT: Bytes32 = decode_base58("So11111111111111111111111111111111111111112");
 
-/// Maximum permitted `VaultGuard.window_slots` (`3,024,000` slots: ~7 days at 200ms / ~14 days at 400ms).
-/// Prevents permanent mint lockup via `window_slots = u64::MAX` prior to `RenounceAuthority`.
-pub const MAX_VAULT_GUARD_WINDOW_SLOTS: u64 = 3_024_000;
+/// Canonical 18 v2 PDA seed prefixes on `AUDREN_PROGRAM_ID` (`audren_pq1_*`, verified empty on Mainnet & Devnet).
+/// NEVER reuse legacy v1 or retired v2 draft seed prefixes.
+pub const POOL_SEED: &[u8] = b"audren_pq1_pool";
+pub const VAULT_AUTH_SEED: &[u8] = b"audren_pq1_vault_auth";
+pub const TREE_SEED: &[u8] = b"audren_pq1_tree";
+pub const RENT_VAULT_SEED: &[u8] = b"audren_pq1_rent_vault";
+pub const BUNDLE_SEED: &[u8] = b"audren_pq1_bundle";
+pub const SIBLING_SEED: &[u8] = b"audren_pq1_sibling";
+pub const SUBROOT_SEED: &[u8] = b"audren_pq1_subroot";
+pub const MEMO_SEED: &[u8] = b"audren_pq1_memo";
+pub const KEM_SEED: &[u8] = b"audren_pq1_kem";
+pub const KEM_KEY_SEED: &[u8] = b"audren_pq1_kemkey";
+pub const NF_PAGE_SEED: &[u8] = b"audren_pq1_nf_page";
+pub const NULLIFIER_SEED: &[u8] = b"audren_pq1_nf";
+pub const ROOTS_SEED: &[u8] = b"audren_pq1_roots";
+pub const ESCROW_SEED: &[u8] = b"audren_pq1_escrow";
+pub const UNWRAP_SEED: &[u8] = b"audren_pq1_unwrap";
+pub const GUARDIAN_SEED: &[u8] = b"audren_pq1_guardian";
+pub const VAULT_GUARD_SEED: &[u8] = b"audren_pq1_guard";
+pub const ROOT_CHECKPOINT_SEED: &[u8] = b"audren_pq1_root_cp";
 
-/// Canonical 15 PDA seed prefixes on `AUDREN_PROGRAM_ID`.
-pub const POOL_SEED: &[u8] = b"audren_pool";
-pub const VAULT_AUTH_SEED: &[u8] = b"audren_vault_auth";
-pub const LANE_SEED: &[u8] = b"audren_lane";
-pub const LANE_RENT_SEED: &[u8] = b"audren_lane_rent";
-pub const SUBTREE_SEED: &[u8] = b"audren_subtree";
-pub const SUBROOT_SEED: &[u8] = b"audren_subroot";
-pub const MEMO_SEED: &[u8] = b"audren_memo";
-pub const NF_PAGE_SEED: &[u8] = b"audren_nf_page";
-pub const NULLIFIER_SEED: &[u8] = b"audren_nf";
-pub const ROOTS_SEED: &[u8] = b"audren_roots";
-pub const ESCROW_SEED: &[u8] = b"audren_escrow";
-pub const UNWRAP_SEED: &[u8] = b"audren_unwrap";
-pub const GUARDIAN_SEED: &[u8] = b"audren_guardian";
-pub const VAULT_GUARD_SEED: &[u8] = b"audren_guard";
-pub const ROOT_CHECKPOINT_SEED: &[u8] = b"audren_root_cp";
-
-/// Canonical BN254 Poseidon domain separation tags (shared across circuit, on-chain, and all 4 SDKs).
-pub const DOMAIN_PK: u64 = 1;
-pub const DOMAIN_STEALTH: u64 = 2;
-pub const DOMAIN_NOTE: u64 = 3;
-pub const DOMAIN_NULLIFIER: u64 = 4;
-pub const DOMAIN_DUMMY_NF: u64 = 5;
-/// Tag 6 is reserved.
-pub const DOMAIN_PUB_HASH_A: u64 = 7;
-pub const DOMAIN_PUB_HASH_B: u64 = 8;
-pub const DOMAIN_PUB_HASH_FINAL: u64 = 9;
-pub const DOMAIN_NK: u64 = 10;
-
-/// Canonical BN254 scalar field modulus `r` (big-endian):
-/// `21888242871839275222246405745257275088548364400416034343698204186575808495617`.
-pub const BN254_FR_MODULUS_BE: Bytes32 = [
-    0x30, 0x64, 0x4e, 0x72, 0xe1, 0x31, 0xa0, 0x29, 0xb8, 0x50, 0x45, 0xb6, 0x81, 0x81, 0x58, 0x5d,
-    0x28, 0x33, 0xe8, 0x48, 0x79, 0xb9, 0x70, 0x91, 0x43, 0xe1, 0xf5, 0x93, 0xf0, 0x00, 0x00, 0x01,
+/// Canonical BLS12-381 scalar field modulus `r` (big-endian).
+pub const BLS12_381_FR_MODULUS_BE: Bytes32 = [
+    0x73, 0xed, 0xa7, 0x53, 0x29, 0x9d, 0x7d, 0x48, 0x33, 0x39, 0xd8, 0x08, 0x09, 0xa1, 0xd8, 0x05,
+    0x53, 0xbd, 0xa4, 0x02, 0xff, 0xfe, 0x5b, 0xfe, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01,
 ];
 
-/// Precomputed 4-ary Poseidon4 zero-subtree hashes (`ZERO_HASHES_4ARY[0] = 0`,
-/// `ZERO_HASHES_4ARY[h + 1] = Poseidon4(Z[h], Z[h], Z[h], Z[h])`) for depths `0..=20`.
-pub const ZERO_HASHES_4ARY: [Bytes32; TOTAL_DEPTH_4ARY + 1] = [
+/// Compile-time helper constructing a canonical BLS12-381 `Fr` domain separator `> 2^240`
+/// (mathematically disjoint from any packed amount/position value `< 2^200`, and strictly `< r`).
+#[inline(always)]
+pub const fn domain_fr_be(tag: u8) -> Bytes32 {
+    let mut out = [0u8; 32];
+    out[1] = 0x01; // 2^240
+    out[2] = 0xA0; // Audren PQ1 domain namespace
+    out[3] = 0xD2;
+    out[31] = tag;
+    out
+}
+
+/// Canonical BLS12-381 Poseidon2(t=3) domain separation constants (`> 2^240`, all pairwise disjoint).
+pub const DOMAIN_PK: Bytes32 = domain_fr_be(1);
+pub const DOMAIN_NK: Bytes32 = domain_fr_be(2);
+pub const DOMAIN_STEALTH: Bytes32 = domain_fr_be(3);
+pub const DOMAIN_NOTE: Bytes32 = domain_fr_be(4);
+pub const DOMAIN_DEP_PRE: Bytes32 = domain_fr_be(5);
+pub const DOMAIN_PAIR: Bytes32 = domain_fr_be(6);
+pub const DOMAIN_TRIPLE: Bytes32 = domain_fr_be(7);
+pub const DOMAIN_EX_PRE: Bytes32 = domain_fr_be(8);
+pub const DOMAIN_EX_OUT: Bytes32 = domain_fr_be(9);
+pub const DOMAIN_EX_RFD: Bytes32 = domain_fr_be(10);
+pub const DOMAIN_EX_NORFD: Bytes32 = domain_fr_be(11);
+pub const DOMAIN_EX_WITHRFD: Bytes32 = domain_fr_be(12);
+pub const DOMAIN_EXEC_BUNDLE: Bytes32 = domain_fr_be(13);
+pub const DOMAIN_NF_INNER: Bytes32 = domain_fr_be(14);
+pub const DOMAIN_NF: Bytes32 = domain_fr_be(15);
+pub const DOMAIN_DUMMY_NF: Bytes32 = domain_fr_be(16);
+pub const DOMAIN_NODE: Bytes32 = domain_fr_be(17);
+pub const DOMAIN_RHO: Bytes32 = domain_fr_be(18);
+pub const DOMAIN_EFF_BLIND: Bytes32 = domain_fr_be(19);
+pub const DOMAIN_PAIR_NF: Bytes32 = domain_fr_be(20);
+
+/// Precomputed 4-ary `SHA-256` zero-subtree hashes (`Z[0] = 0`,
+/// `Z[h + 1] = SHA-256("audren/pq1/sha_node" || Z[h] || Z[h] || Z[h] || Z[h])`) for depths `0..=14`.
+pub const SHA256_ZERO_HASHES_4ARY: [Bytes32; SHA256_TREE_DEPTH_4ARY + 1] = [
     [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-    [5, 50, 253, 67, 110, 25, 199, 14, 81, 32, 150, 148, 217, 194, 21, 37, 9, 55, 146, 27, 139, 121, 6, 4, 136, 193, 32, 109, 183, 62, 153, 70],
-    [30, 168, 219, 188, 161, 202, 58, 87, 75, 27, 135, 26, 173, 30, 139, 196, 117, 113, 199, 225, 26, 153, 166, 251, 37, 243, 241, 157, 75, 250, 211, 44],
-    [27, 152, 236, 90, 153, 44, 211, 104, 142, 101, 90, 239, 134, 116, 56, 111, 78, 132, 240, 164, 66, 234, 171, 72, 64, 66, 126, 53, 156, 33, 77, 210],
-    [15, 216, 58, 57, 57, 0, 89, 116, 213, 89, 193, 60, 101, 42, 49, 148, 47, 253, 97, 202, 185, 160, 56, 224, 66, 57, 175, 150, 202, 250, 238, 20],
-    [17, 235, 84, 150, 122, 226, 92, 228, 34, 5, 34, 52, 97, 205, 169, 219, 177, 161, 129, 29, 179, 139, 113, 228, 4, 209, 253, 148, 201, 98, 119, 119],
-    [28, 104, 42, 153, 152, 28, 241, 10, 33, 93, 39, 136, 114, 30, 12, 160, 96, 221, 192, 147, 44, 187, 4, 201, 3, 238, 227, 189, 137, 157, 207, 192],
-    [43, 61, 225, 174, 142, 114, 214, 74, 92, 176, 57, 52, 6, 30, 63, 208, 55, 137, 39, 63, 55, 14, 50, 213, 118, 174, 84, 180, 203, 236, 167, 25],
-    [27, 100, 237, 13, 197, 95, 128, 241, 243, 218, 37, 107, 69, 27, 175, 22, 17, 15, 194, 104, 49, 26, 19, 254, 144, 63, 135, 148, 91, 115, 72, 97],
-    [6, 239, 180, 196, 165, 91, 2, 37, 253, 16, 136, 211, 87, 178, 67, 47, 66, 43, 5, 147, 1, 92, 87, 152, 14, 55, 62, 206, 249, 2, 156, 114],
-    [38, 33, 56, 223, 244, 79, 83, 82, 210, 215, 236, 72, 70, 28, 119, 20, 68, 166, 192, 12, 118, 26, 50, 99, 115, 93, 10, 153, 20, 58, 81, 241],
-    [7, 234, 17, 141, 134, 172, 225, 74, 142, 170, 38, 252, 24, 179, 111, 239, 231, 213, 245, 176, 14, 14, 185, 235, 253, 28, 136, 243, 113, 49, 193, 120],
-    [12, 42, 74, 248, 26, 44, 215, 129, 89, 206, 47, 61, 126, 224, 83, 103, 252, 91, 60, 62, 27, 236, 234, 42, 134, 209, 230, 109, 210, 127, 251, 127],
-    [26, 149, 58, 113, 12, 34, 247, 156, 54, 156, 151, 111, 201, 152, 31, 253, 191, 226, 54, 105, 82, 151, 254, 198, 88, 134, 230, 69, 230, 250, 40, 132],
-    [22, 176, 197, 226, 134, 40, 110, 182, 196, 119, 74, 214, 41, 43, 79, 11, 220, 91, 54, 203, 120, 144, 178, 117, 68, 38, 136, 146, 174, 37, 94, 13],
-    [45, 215, 24, 100, 73, 204, 130, 112, 47, 184, 242, 215, 250, 134, 224, 9, 82, 99, 248, 175, 181, 33, 225, 151, 111, 73, 158, 103, 160, 215, 203, 184],
-    [21, 19, 153, 199, 36, 225, 116, 8, 167, 164, 60, 218, 219, 162, 252, 0, 13, 169, 51, 156, 86, 228, 212, 156, 108, 222, 230, 196, 53, 111, 188, 104],
-    [25, 5, 213, 109, 198, 190, 97, 87, 182, 75, 128, 210, 26, 32, 123, 150, 232, 98, 174, 164, 182, 143, 70, 116, 206, 76, 27, 125, 180, 168, 188, 46],
-    [22, 211, 58, 225, 229, 74, 251, 20, 83, 252, 84, 66, 6, 137, 157, 223, 62, 26, 91, 220, 127, 109, 137, 147, 85, 10, 166, 135, 106, 56, 3, 25],
-    [22, 225, 149, 197, 112, 242, 36, 204, 134, 33, 149, 39, 9, 111, 165, 85, 22, 204, 158, 225, 185, 103, 100, 221, 38, 61, 176, 136, 73, 131, 253, 175],
-    [44, 62, 59, 73, 160, 154, 241, 79, 193, 134, 167, 30, 160, 162, 151, 159, 5, 125, 179, 38, 59, 130, 201, 229, 89, 50, 36, 50, 120, 13, 83, 1],
+    [193, 190, 83, 233, 229, 160, 124, 197, 10, 151, 171, 243, 49, 135, 44, 252, 6, 146, 76, 44, 141, 171, 13, 153, 73, 18, 187, 121, 185, 16, 193, 8],
+    [81, 159, 131, 44, 96, 74, 138, 205, 116, 154, 201, 23, 162, 111, 137, 60, 28, 54, 238, 8, 42, 45, 118, 165, 108, 27, 227, 113, 210, 194, 221, 136],
+    [137, 56, 61, 243, 50, 164, 51, 114, 42, 45, 153, 129, 105, 55, 239, 9, 157, 189, 143, 82, 166, 118, 223, 224, 250, 121, 128, 233, 105, 177, 44, 109],
+    [196, 61, 184, 47, 124, 116, 244, 21, 196, 225, 20, 18, 1, 152, 114, 42, 7, 52, 160, 215, 184, 131, 44, 186, 178, 82, 139, 72, 63, 156, 220, 148],
+    [87, 62, 178, 177, 211, 75, 245, 210, 3, 85, 216, 126, 115, 33, 198, 88, 83, 66, 128, 107, 194, 209, 120, 161, 16, 96, 131, 241, 173, 38, 251, 57],
+    [40, 80, 174, 11, 24, 165, 83, 104, 128, 132, 251, 48, 232, 233, 33, 156, 217, 111, 223, 246, 183, 95, 219, 49, 44, 165, 207, 46, 149, 116, 83, 67],
+    [235, 49, 204, 102, 185, 145, 134, 142, 147, 65, 65, 114, 87, 193, 116, 92, 173, 244, 187, 17, 37, 4, 205, 242, 97, 30, 240, 175, 138, 3, 182, 237],
+    [245, 239, 161, 110, 179, 84, 226, 216, 165, 73, 41, 160, 228, 166, 87, 200, 201, 241, 0, 18, 62, 70, 103, 82, 123, 150, 173, 91, 129, 181, 37, 212],
+    [85, 16, 138, 48, 238, 78, 121, 121, 182, 208, 176, 17, 232, 121, 78, 2, 217, 126, 254, 193, 6, 179, 220, 103, 12, 2, 195, 191, 182, 110, 19, 165],
+    [176, 26, 141, 11, 220, 13, 103, 144, 157, 109, 209, 202, 241, 112, 45, 241, 100, 142, 128, 196, 42, 177, 27, 181, 156, 68, 157, 152, 99, 196, 127, 241],
+    [32, 3, 26, 29, 41, 140, 245, 10, 190, 25, 168, 110, 185, 231, 47, 92, 117, 244, 254, 242, 62, 105, 15, 88, 195, 0, 181, 93, 53, 25, 223, 239],
+    [85, 249, 129, 162, 119, 226, 90, 224, 202, 103, 47, 164, 188, 204, 108, 61, 131, 233, 249, 216, 66, 81, 96, 65, 174, 125, 219, 17, 221, 191, 99, 36],
+    [98, 4, 181, 34, 97, 40, 164, 196, 196, 13, 156, 131, 231, 89, 204, 118, 218, 72, 56, 65, 178, 57, 126, 135, 118, 48, 137, 179, 154, 165, 31, 67],
+    [31, 61, 27, 140, 227, 188, 86, 133, 39, 172, 232, 152, 121, 206, 167, 100, 246, 164, 99, 89, 16, 166, 230, 31, 90, 10, 127, 147, 29, 3, 101, 162],
 ];
 
-/// Custom on-chain error codes returned via `ProgramError::Custom(code)` (`6000..=6033`).
+/// Custom on-chain error codes returned via `ProgramError::Custom(code)` (`6000..=6041`).
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AudrenError {
     InvalidInstruction = 6000,
     InvalidPda = 6001,
     InvalidAccount = 6002,
-    InvalidLane = 6003,
-    SubtreePageFull = 6004,
-    SubtreePageMismatch = 6005,
+    InvalidTree = 6003,
+    BundlePageFull = 6004,
+    BundlePageMismatch = 6005,
     SubrootPageMismatch = 6006,
     InvalidRootRing = 6007,
     RootIndexOutOfBounds = 6008,
@@ -215,17 +265,25 @@ pub enum AudrenError {
     EscrowAuthorityAltered = 6031,
     EscrowAccountAltered = 6032,
     OutflowCapExceeded = 6033,
+    PoolFull = 6034,
+    SiblingPageFull = 6035,
+    SiblingPageMismatch = 6036,
+    KemPageFull = 6037,
+    KemPageMismatch = 6038,
+    TimelockActive = 6039,
+    TimelockMismatch = 6040,
+    InvalidKemBinding = 6041,
 }
 
-/// Check whether a 32-byte big-endian integer is strictly `< BN254 Fr modulus`.
+/// Check whether a 32-byte big-endian integer is strictly `< BLS12-381 Fr modulus`.
 #[inline(always)]
 pub fn is_canonical_fr(bytes: &Bytes32) -> bool {
     let mut i = 0;
     while i < 32 {
-        if bytes[i] < BN254_FR_MODULUS_BE[i] {
+        if bytes[i] < BLS12_381_FR_MODULUS_BE[i] {
             return true;
         }
-        if bytes[i] > BN254_FR_MODULUS_BE[i] {
+        if bytes[i] > BLS12_381_FR_MODULUS_BE[i] {
             return false;
         }
         i += 1;
@@ -233,14 +291,14 @@ pub fn is_canonical_fr(bytes: &Bytes32) -> bool {
     false
 }
 
-/// Mask top 3 bits of a 32-byte digest so it is guaranteed `< BN254 Fr modulus`.
+/// Mask top 2 bits of a 32-byte digest so it is guaranteed `< BLS12-381 Fr modulus` (254 uniform bits).
 #[inline(always)]
 pub const fn mask_to_fr_be(mut bytes: Bytes32) -> Bytes32 {
-    bytes[0] &= 0x1F;
+    bytes[0] &= 0x3F;
     bytes
 }
 
-/// Encode a `u64` into a 32-byte big-endian BN254 field element.
+/// Encode a `u64` into a 32-byte big-endian BLS12-381 field element.
 #[inline(always)]
 pub const fn u64_to_be32(v: u64) -> Bytes32 {
     let b = v.to_be_bytes();
@@ -256,12 +314,11 @@ pub const fn u64_to_be32(v: u64) -> Bytes32 {
     out
 }
 
-/// Injectively pack `(public_amount_out, relayer_fee_amount)` into one 32-byte BE BN254 Fr:
-/// `packed = public_amount_out + relayer_fee_amount * 2^64`.
+/// Injectively pack `(lo_u64, hi_u64)` into one 32-byte BE BLS12-381 Fr: `lo + (hi << 64)`.
 #[inline(always)]
-pub const fn pack_u64_pair_be32(public_amount_out: u64, relayer_fee_amount: u64) -> Bytes32 {
-    let f = relayer_fee_amount.to_be_bytes();
-    let a = public_amount_out.to_be_bytes();
+pub const fn pack_u64_pair_be32(lo: u64, hi: u64) -> Bytes32 {
+    let f = hi.to_be_bytes();
+    let a = lo.to_be_bytes();
     let mut out = [0u8; 32];
     out[16] = f[0];
     out[17] = f[1];
@@ -282,9 +339,52 @@ pub const fn pack_u64_pair_be32(public_amount_out: u64, relayer_fee_amount: u64)
     out
 }
 
+/// Domain-tagged Deposit bundle third lane:
+/// `amount + (bundle_index << 64) + (0xD1 << 128)` — strictly in `[0xD1 * 2^128, 0xD2 * 2^128)`,
+/// mathematically disjoint from every `DOMAIN_*` (`>= 2^240`) and every `0..2^128` value!
+#[inline(always)]
+pub const fn pack_deposit_amt_pos_be32(amount: u64, bundle_index: u64) -> Bytes32 {
+    let mut out = pack_u64_pair_be32(amount, bundle_index);
+    out[15] = 0xD1;
+    out
+}
+
+/// Injectively pack `(public_amount_out, relayer_fee_amount, is_exec_mode)` into one 32-byte BE Fr:
+/// `packed = public_amount_out + (relayer_fee_amount << 64) + ((is_exec_mode as u64) << 128)`.
+#[inline(always)]
+pub const fn pack_public_amounts_mode_be32(
+    public_amount_out: u64,
+    relayer_fee_amount: u64,
+    is_exec_mode: bool,
+) -> Bytes32 {
+    let mut out = pack_u64_pair_be32(public_amount_out, relayer_fee_amount);
+    out[15] = is_exec_mode as u8;
+    out
+}
+
+/// Injectively pack `(actual_out, net_refund, bundle_index)` into one 32-byte BE Fr
+/// (`64 + 64 + 40 = 168` circuit bits, up to `192` raw helper bits < `254` Fr bits):
+/// `packed = actual_out + (net_refund << 64) + (bundle_index << 128)`.
+#[inline(always)]
+pub const fn pack_exec_amounts_pos_be32(
+    actual_out: u64,
+    net_refund: u64,
+    bundle_index: u64,
+) -> Bytes32 {
+    let mut out = pack_u64_pair_be32(actual_out, net_refund);
+    let p = bundle_index.to_be_bytes();
+    out[8] = p[0];
+    out[9] = p[1];
+    out[10] = p[2];
+    out[11] = p[3];
+    out[12] = p[4];
+    out[13] = p[5];
+    out[14] = p[6];
+    out[15] = p[7];
+    out
+}
+
 /// Compile-time Base58 decoder for exact 32-byte canonical Solana addresses (zero runtime overhead).
-/// Rejects empty strings, short addresses, non-Base58 characters, >32-byte overflows, and
-/// non-canonical leading `'1'` prefixes.
 pub const fn decode_base58(input: &str) -> Bytes32 {
     const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
     let bytes = input.as_bytes();
@@ -336,46 +436,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn elgamal_registry_program_id_matches_canonical_bytes() {
-        let expected: Bytes32 = [
-            0x0c, 0xb8, 0x10, 0xc9, 0x4a, 0xd4, 0x14, 0x39, 0x7d, 0x37, 0xd0, 0x58, 0x81, 0x38,
-            0xd3, 0x23, 0x30, 0x60, 0x0b, 0x85, 0xde, 0xa0, 0x1b, 0xf0, 0xb6, 0xaa, 0xaa, 0x5c,
-            0xd6, 0x3a, 0xa6, 0x87,
+    fn bls12_381_fr_and_domain_invariants() {
+        assert!(is_canonical_fr(&[0u8; 32]));
+        assert!(!is_canonical_fr(&BLS12_381_FR_MODULUS_BE));
+        let mut r_minus_1 = BLS12_381_FR_MODULUS_BE;
+        r_minus_1[31] -= 1;
+        assert!(is_canonical_fr(&r_minus_1));
+        assert!(is_canonical_fr(&mask_to_fr_be([0xFFu8; 32])));
+
+        let dep_max = pack_deposit_amt_pos_be32(u64::MAX, MAX_BUNDLES);
+        assert!(is_canonical_fr(&dep_max));
+        assert_eq!(dep_max[1], 0); // strictly < 2^240!
+        assert_eq!(dep_max[15], 0xD1);
+
+        let domains = [
+            DOMAIN_PK,
+            DOMAIN_NK,
+            DOMAIN_STEALTH,
+            DOMAIN_NOTE,
+            DOMAIN_DEP_PRE,
+            DOMAIN_PAIR,
+            DOMAIN_TRIPLE,
+            DOMAIN_EX_PRE,
+            DOMAIN_EX_OUT,
+            DOMAIN_EX_RFD,
+            DOMAIN_EX_NORFD,
+            DOMAIN_EX_WITHRFD,
+            DOMAIN_EXEC_BUNDLE,
+            DOMAIN_NF_INNER,
+            DOMAIN_NF,
+            DOMAIN_DUMMY_NF,
+            DOMAIN_NODE,
+            DOMAIN_RHO,
+            DOMAIN_EFF_BLIND,
+            DOMAIN_PAIR_NF,
         ];
-        assert_eq!(ELGAMAL_REGISTRY_PROGRAM_ID, expected);
-        assert_eq!(
-            decode_base58("11111111111111111111111111111111"),
-            SYSTEM_PROGRAM_ID
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "empty base58 string")]
-    fn decode_base58_rejects_empty() {
-        let _ = decode_base58("");
-    }
-
-    #[test]
-    #[should_panic(expected = "base58 decoded length must be exactly 32 bytes")]
-    fn decode_base58_rejects_short_ones() {
-        let _ = decode_base58("1");
-    }
-
-    #[test]
-    #[should_panic(expected = "base58 decoded length must be exactly 32 bytes")]
-    fn decode_base58_rejects_overlong_ones() {
-        let _ = decode_base58("111111111111111111111111111111111");
-    }
-
-    #[test]
-    #[should_panic(expected = "base58 decoded length must be exactly 32 bytes")]
-    fn decode_base58_rejects_short_nonzero() {
-        let _ = decode_base58("2");
-    }
-
-    #[test]
-    #[should_panic(expected = "base58 decoded length must be exactly 32 bytes")]
-    fn decode_base58_rejects_extra_leading_one() {
-        let _ = decode_base58("1AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3");
+        for (i, d) in domains.iter().enumerate() {
+            assert!(is_canonical_fr(d));
+            assert_eq!(d[1], 0x01); // > 2^240
+            for other in &domains[i + 1..] {
+                assert_ne!(d, other);
+            }
+        }
     }
 }

@@ -4,14 +4,14 @@ import { AUDREN } from '@/lib/protocol'
 import { breadcrumbList, jsonLdScript, pageAlternates } from '@/lib/seo'
 
 export const metadata: Metadata = {
-  title: 'Solana MASP Specification: BN254 Groth16 & sBPFv3',
+  title: 'Solana MASP Specification: BLS12-381 Groth16, X-Wing & sBPFv3',
   description:
-    `Audren ${AUDREN.releaseTag} Solana MASP spec: 4-ary Depth-20 tree, 17,861-R1CS BN254 Groth16, inline GlobalRootHistory, 11 tags (ArchiveRoot, Deposit 0x10/0x20), and CU budgets.`,
+    `Audren ${AUDREN.releaseTag} Solana MASP spec: unified H = 26 forest, 27,166-R1CS BLS12-381 Groth16 (zero BN254), 1-tx X-Wing KEM memos, 10 tags (0x10..=0x19), and measured CU budgets.`,
   alternates: pageAlternates('https://audren.xyz/architecture/'),
   openGraph: {
-    title: 'Solana MASP Specification: BN254 Groth16 & sBPFv3 · Audren',
+    title: 'Solana MASP Specification: BLS12-381 Groth16, X-Wing & sBPFv3 · Audren',
     description:
-      'Formal binary layouts, 4-ary Depth-20 MASP equations, inline GlobalRootHistory, Transaction v1 execution, measured CU benchmarks, and security invariants.',
+      'Formal binary layouts, unified H = 26 MASP equations, 1-tx X-Wing memos, inline GlobalRootHistory, Transaction v1 execution, measured CU benchmarks, and security invariants.',
     url: 'https://audren.xyz/architecture/',
     siteName: 'Audren',
     type: 'article',
@@ -19,9 +19,9 @@ export const metadata: Metadata = {
   },
   twitter: {
     card: 'summary_large_image',
-    title: 'Solana MASP Specification: BN254 Groth16 & sBPFv3 · Audren',
+    title: 'Solana MASP Specification: BLS12-381 Groth16, X-Wing & sBPFv3 · Audren',
     description:
-      'Formal binary layout, 17,861-R1CS BN254 Groth16 circuit, inline GlobalRootHistory, 11 instruction tags, and security invariants on Solana.',
+      'Formal binary layout, 27,166-R1CS BLS12-381 Groth16 circuit, 1-tx X-Wing KEM memos, inline GlobalRootHistory, 10 instruction tags, and security invariants on Solana.',
     images: ['/og-image.png'],
   },
 }
@@ -41,9 +41,10 @@ const ARCHITECTURE_JSON_LD = jsonLdScript({
       author: { '@id': 'https://audren.xyz/#organization' },
       publisher: { '@id': 'https://audren.xyz/#organization' },
       about: [
-        'BN254 Groth16',
+        'BLS12-381 Groth16',
+        'X-Wing hybrid post-quantum KEM',
         'Solana sBPFv3 Pinocchio program',
-        '4-ary Depth-20 Merkle tree',
+        'Regular Redundant Binary Forest',
         'GlobalRootHistory',
         'ExecViaEscrow DeFi CPI',
         'Post-quantum cryptographic resilience',

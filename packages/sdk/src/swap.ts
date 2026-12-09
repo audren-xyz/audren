@@ -14,18 +14,20 @@ import {
   deriveEscrowPdaSync,
   deriveGuardianPdaSync,
   derivePoolPdaSync,
+  deriveRentVaultPdaSync,
   deriveRootsPdaSync,
+  deriveTreePdaSync,
   deriveVaultAuthPdaSync,
   deriveVaultGuardPdaSync,
   toPubkeyBytes,
 } from './pda.js';
 
 /**
- * Protocol-Agnostic Shielded DeFi Execution (`ExecViaEscrow`) & Aggregator Route Helpers.
+ * Protocol-Agnostic Shielded DeFi Execution (`ExecViaEscrow`, `0x15`) & Aggregator Route Helpers.
  *
  * Works with any compatible PDA-signing Solana program (DEX aggregators, supply lending,
- * yield vaults, liquid staking, perp LP, RWA mint/redeem) that satisfies Audren custody
- * checks and transaction limits.
+ * yield vaults, liquid staking, perp LP, RWA mint/redeem) that satisfies Audren v2 custody
+ * checks and Solana Transaction v1 (`0x81`, `<= 4,096 B`, `<= 64` unique accounts) limits.
  */
 
 /**
@@ -101,7 +103,8 @@ export interface PreparedExecAction {
  * Protocol-neutral helper (mirrors Rust `prepare_exec_via_escrow_action`) for ANY external Solana
  * DeFi program (AMMs, CLOBs, lending markets, yield vaults, LST staking, loan repayments, native
  * SOL protocols). Validates the on-chain target program denylist, forbids Audren/ElGamal custody
- * accounts from appearing in `actionAccounts`, strips `isSigner` on `escrowPda`, and applies
+ * accounts from appearing in `actionAccounts`, rejects non-escrow CPI signers, enforces Solana's
+ * 64-account distinct transaction ceiling pre-check, strips `isSigner` on `escrowPda`, and applies
  * Solana's transaction-wide writability promotion identically to `computeExecCtxHash` and
  * `buildExecViaEscrowInstruction`.
  */
@@ -177,6 +180,8 @@ export function prepareExecViaEscrowAction(params: {
 
   const { address: poolPda } = derivePoolPdaSync(params.poolId, programId);
   const { address: rootsPda } = deriveRootsPdaSync(params.poolId, programId);
+  const { address: treePda } = deriveTreePdaSync(params.poolId, programId);
+  const { address: rentVaultPda } = deriveRentVaultPdaSync(params.poolId, programId);
   const { address: guardianPda } = deriveGuardianPdaSync(params.poolId, programId);
   const { address: vaultGuardIn } = deriveVaultGuardPdaSync(params.poolId, inputMint, programId);
   const { address: vaultGuardOut } = deriveVaultGuardPdaSync(params.poolId, outputMint, programId);
@@ -192,11 +197,18 @@ export function prepareExecViaEscrowAction(params: {
     ? null
     : deriveAssociatedTokenAddressSync(escrowPda, outputMint, outputTp).address;
 
+  const canonicalFeeRecipient = params.relayerFeeRecipient
+    ? base58Encode(toPubkeyBytes(params.relayerFeeRecipient))
+    : null;
+  const canonicalPayer = params.payer ? base58Encode(toPubkeyBytes(params.payer)) : null;
+
   const forbidden = new Set([
     programId,
     ELGAMAL_REGISTRY_PROGRAM_ID,
     poolPda,
     rootsPda,
+    treePda,
+    rentVaultPda,
     guardianPda,
     vaultGuardIn,
     vaultGuardOut,
@@ -204,20 +216,59 @@ export function prepareExecViaEscrowAction(params: {
     vaultInAta,
     vaultOutAta,
   ]);
+  if (canonicalFeeRecipient) forbidden.add(canonicalFeeRecipient);
+
+  const unionKeys = new Set<string>([
+    programId,
+    poolPda,
+    rootsPda,
+    treePda,
+    rentVaultPda,
+    vaultAuth,
+    vaultGuardIn,
+    escrowPda,
+    inputMint,
+    vaultInAta,
+    inputTp,
+    outputMint,
+    vaultOutAta,
+    outputTp,
+    targetProgram,
+    SYSTEM_PROGRAM_ID,
+  ]);
+  if (canonicalPayer) unionKeys.add(canonicalPayer);
+  if (escrowInAta) unionKeys.add(escrowInAta);
+  if (escrowOutAta) unionKeys.add(escrowOutAta);
+  if (canonicalFeeRecipient) unionKeys.add(canonicalFeeRecipient);
 
   for (const meta of params.actionAccounts) {
     const canonicalPubkey = base58Encode(toPubkeyBytes(meta.pubkey));
+    if (meta.isSigner && canonicalPubkey !== escrowPda) {
+      throw new Error(`actionAccounts may not require a non-escrow CPI signer: ${meta.pubkey}`);
+    }
     if (forbidden.has(canonicalPubkey)) {
       throw new Error(`actionAccounts references forbidden Audren or ElGamal account: ${meta.pubkey}`);
     }
+    unionKeys.add(canonicalPubkey);
+  }
+
+  // Advisory pre-check for unique dynamic Audren v2 PDAs not yet known at route-prep time
+  // (6 base distinct PDAs: nf0, bundle, sibling, subroot, memo, nf_page + optional unwrap_pda).
+  const dynamicBaseKeys = 6 + (nativeSolIn ? 1 : 0);
+  if (unionKeys.size + dynamicBaseKeys > 64) {
+    throw new RangeError(
+      'actionAccounts exceeds Solana 64-account transaction ceiling with Audren v2 ExecViaEscrow overhead',
+    );
   }
 
   const promoted: string[] = [escrowPda, vaultInAta, vaultOutAta];
   if (escrowInAta) promoted.push(escrowInAta);
   if (escrowOutAta) promoted.push(escrowOutAta);
-  if (params.payer) promoted.push(params.payer);
-  if (params.relayerFeeRecipient) promoted.push(params.relayerFeeRecipient);
-  if (params.extraWritablePubkeys) promoted.push(...params.extraWritablePubkeys);
+  if (canonicalPayer) promoted.push(canonicalPayer);
+  if (canonicalFeeRecipient) promoted.push(canonicalFeeRecipient);
+  if (params.extraWritablePubkeys) {
+    for (const pk of params.extraWritablePubkeys) promoted.push(base58Encode(toPubkeyBytes(pk)));
+  }
 
   const routerAccounts = prepareEscrowAccountsForAudren(params.actionAccounts, escrowPda, promoted);
   return {
@@ -232,20 +283,22 @@ export function prepareExecViaEscrowAction(params: {
 }
 
 /**
- * Compute a safe `maxAccounts` budget to request from a swap aggregator for `ExecViaEscrow`
- * (`Tag 6`) inside Solana Transaction v1 (`0x81`, 64-account hard ceiling) without squeezing
- * aggregators that include shared base accounts (`escrow`, mints, token programs, ATAs, system,
- * router program) inside their `maxAccounts` counter.
+ * Compute a safe `maxAccounts` budget to request from a swap aggregator for Audren v2
+ * `ExecViaEscrow` (`0x15`) inside Solana Transaction v1 (`0x81`, 64-account hard ceiling)
+ * without squeezing aggregators that count shared base accounts (`escrow`, mints, token programs,
+ * escrow ATAs, system, router program) inside their `maxAccounts` counter.
  *
+ * - Accounts for all 25 core distinct v2 `ExecViaEscrow` accounts (including `sibling_page` PDA),
+ *   optional `kem_page` (`hasOutKem`), optional `relayerFeeRecipient`, `distinctTokenPrograms`,
+ *   `nativeSolIn`/`nativeSolOut`, up to 5 rollover pages, and Token-2022 `TransferHook` accounts.
  * - When `maxAccountsIncludesBaseAccounts === true` (Jupiter, DFlow, Titan, Bedrock, bloXroute),
- *   only the non-overlapping Audren overhead (`audrenTotalAccounts - sharedBaseAccounts`) is
- *   subtracted from `64`.
- * - When `maxAccountsIncludesBaseAccounts === false`, full `audrenTotalAccounts` is subtracted.
+ *   only the non-overlapping Audren overhead (`audrenUnique - sharedBase`) is subtracted from `64`.
+ * - When `maxAccountsIncludesBaseAccounts === false`, full `audrenUnique` is subtracted.
  */
 export function computeSafeMaxRouterAccounts(params?: {
   /** Whether the target aggregator counts shared base accounts (escrow, mints, token programs, escrow ATAs, system, router program) inside its `maxAccounts` limit. Defaults to `true`. */
   maxAccountsIncludesBaseAccounts?: boolean;
-  /** True when `EXEC_FLAG_NATIVE_SOL_IN` is set (adds `audren_unwrap` PDA, removes `escrow_in_ata`). */
+  /** True when `EXEC_FLAG_NATIVE_SOL_IN` is set (replaces `escrow_in_ata` with `audren_unwrap` PDA -> net 0). */
   nativeSolIn?: boolean;
   /** True when `EXEC_EXT_FLAG_NATIVE_SOL_OUT` is set (removes `escrow_out_ata`). */
   nativeSolOut?: boolean;
@@ -253,11 +306,13 @@ export function computeSafeMaxRouterAccounts(params?: {
   distinctTokenPrograms?: boolean;
   /** True when `relayerFeeRecipient` is a distinct non-payer account (default `true`). */
   hasRelayerFeeRecipient?: boolean;
-  /** Number of page rollover accounts (`next_sub`, `next_memo`, `next_nf`, `0..=3`, default `0`). */
+  /** True when an output X-Wing KEM capsule is attached (`EXEC_FLAG_OUT_KEM_CAPSULE`, adds 1 `kem_page` PDA; default `false`). */
+  hasOutKem?: boolean;
+  /** Number of page rollover accounts (`next_bundle`, `next_sibling`, `next_memo`, `next_kem`, `next_nf`, `0..=5`, default `0`). */
   rolloverCount?: number;
   /** Number of Token-2022 `TransferHook` extra accounts (default `0`). */
   hookAccountCount?: number;
-  /** Additional unique transaction-level accounts outside `ExecViaEscrow` (e.g. `ComputeBudgetProgram`, `ATAProgram`, `OpenPage` accounts, intermediate ATAs; default `2`). */
+  /** Additional unique transaction-level accounts outside `ExecViaEscrow` (e.g. `ATAProgram`, `OpenPage` accounts, intermediate ATAs; default `2`). */
   extraTxUniqueAccounts?: number;
   /** Hard transaction account ceiling (default `64` for Solana Transaction v1 without ALTs). */
   txAccountCap?: number;
@@ -267,17 +322,19 @@ export function computeSafeMaxRouterAccounts(params?: {
   const nativeSolOut = Boolean(params?.nativeSolOut);
   const distinctTokenPrograms = Boolean(params?.distinctTokenPrograms);
   const hasFeeRecipient = params?.hasRelayerFeeRecipient ?? true;
-  const rolloverCount = Math.max(0, Math.min(3, Math.trunc(params?.rolloverCount ?? 0)));
+  const hasOutKem = Boolean(params?.hasOutKem);
+  const rolloverCount = Math.max(0, Math.min(5, Math.trunc(params?.rolloverCount ?? 0)));
   const hookAccountCount = Math.max(0, Math.trunc(params?.hookAccountCount ?? 0));
   const extraTxUnique = Math.max(0, Math.trunc(params?.extraTxUniqueAccounts ?? 2));
-  const txCap = Math.max(24, Math.min(64, Math.trunc(params?.txAccountCap ?? 64)));
+  const txCap = Math.max(25, Math.min(64, Math.trunc(params?.txAccountCap ?? 64)));
 
-  // Unique Audren-side accounts in an `ExecViaEscrow` instruction:
-  // Core 22 distinct accounts when in_tok == out_tok:
-  //   payer, pool, roots, vault_auth, vault_in, vault_out, in_mint, out_mint, in_tok_prog,
-  //   escrow, escrow_in, escrow_out, lane, lane_rent, subtree, subroot, memo,
-  //   nf0, nf1, nf_page, sys_prog, router_prog
-  let audrenUnique = 22;
+  // Unique Audren v2 accounts in an `ExecViaEscrow` (`0x15`) transaction (including program ID & vault_guard_in):
+  // Core 25 distinct accounts when in_tok == out_tok:
+  //   audren_prog, payer, pool, roots, nf0, nf1, tree, rent_vault,
+  //   bundle, sibling, subroot, memo, nf_page, escrow, router_prog, sys_prog,
+  //   vault_auth, in_mint, vault_in_ata, escrow_in_slot, in_tok_prog, vault_guard_in,
+  //   out_mint, vault_out_ata, escrow_out_slot
+  let audrenUnique = 25;
   if (distinctTokenPrograms) audrenUnique += 1;
   if (nativeSolIn) {
     // Replaces escrow_in_ata (-1) with audren_unwrap PDA (+1) -> net 0
@@ -286,6 +343,7 @@ export function computeSafeMaxRouterAccounts(params?: {
     audrenUnique -= 1; // escrow_out_ata omitted
   }
   if (hasFeeRecipient) audrenUnique += 1;
+  if (hasOutKem) audrenUnique += 1;
   audrenUnique += rolloverCount + hookAccountCount + extraTxUnique;
 
   // Base accounts already in `audrenUnique` that are ALSO counted inside an aggregator's
@@ -300,5 +358,5 @@ export function computeSafeMaxRouterAccounts(params?: {
 
   const nonOverlappingOverhead = includesBase ? Math.max(0, audrenUnique - sharedBase) : audrenUnique;
   const budget = txCap - nonOverlappingOverhead;
-  return Math.max(12, Math.min(64, budget));
+  return Math.max(1, Math.min(64, budget));
 }

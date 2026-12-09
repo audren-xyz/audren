@@ -209,7 +209,7 @@ test('AudrenSwapRouter auto race falls back to runner-up candidate when #1 quote
   assert.match(bloatedCand?.error ?? '', /exceeds ExecViaEscrow max 64/);
 });
 
-test('AudrenSwapRouter steps down maxAccounts (47 -> 28 -> 20) even when caller started with onlyDirectRoutes=true', async () => {
+test('AudrenSwapRouter steps down maxAccounts (44 -> 28 -> 20) even when caller started with onlyDirectRoutes=true', async () => {
   const escrow = deriveEscrowPdaSync(0, 0).address;
   const seenMaxAccounts = [];
 
@@ -263,7 +263,7 @@ test('AudrenSwapRouter steps down maxAccounts (47 -> 28 -> 20) even when caller 
     jit: false,
   });
 
-  assert.deepEqual(seenMaxAccounts, [47, 28, 20]);
+  assert.deepEqual(seenMaxAccounts, [44, 28, 20]);
   assert.equal(planned.instructions.swapInstruction.accounts.length, 24);
 });
 
@@ -329,10 +329,12 @@ test('DFlow honors maxHops via maxRouteLength and validateQuoteParams rejects in
   );
 });
 
-test('isValidAudrenAddress validates canonical Bech32m aud1... addresses strictly', () => {
+test('isValidAudrenAddress validates canonical Bech32m aud1... & audpq1... addresses strictly', () => {
   const keys = deriveKeysFromSeed(new Uint8Array(32).fill(0x42));
   assert.equal(isValidAudrenAddress(keys.address), true);
   assert.equal(isValidAudrenAddress(keys.address.toUpperCase()), true);
+  assert.equal(isValidAudrenAddress(keys.fullAddress), true);
+  assert.equal(isValidAudrenAddress(keys.fullAddress.toUpperCase()), true);
   // Mixed case forbidden by BIP-350
   assert.equal(isValidAudrenAddress(keys.address[0].toUpperCase() + keys.address.slice(1)), false);
   // Leading/trailing whitespace forbidden

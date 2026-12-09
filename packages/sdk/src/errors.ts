@@ -7,7 +7,7 @@ import {
 } from './constants.js';
 
 export interface DecodedAudrenError {
-  /** Custom Audren program error code (`6000..=6033`), or `null` for non-custom Solana errors. */
+  /** Custom Audren v2 program error code (`6000..=6041`), or `null` for non-custom Solana errors. */
   code: number | null;
   /** Canonical Audren error name (e.g. `SlippageExceeded`), or `null` for generic Solana errors. */
   name: string | null;
@@ -18,12 +18,12 @@ export interface DecodedAudrenError {
 }
 
 export interface DecodeAudrenErrorOptions {
-  /** Optional Solana simulation / transaction logs used to attribute `Custom(6000..=6033)` to Audren. */
+  /** Optional Solana simulation / transaction logs used to attribute `Custom(6000..=6041)` to Audren. */
   logs?: readonly string[] | null;
   /** Expected Audren program ID (defaults to canonical `AUDREN_PROGRAM_ID`). */
   programId?: string;
   /**
-   * When `true`, `Custom(6000..=6033)` codes are decoded ONLY if `logs` explicitly attribute the
+   * When `true`, `Custom(6000..=6041)` codes are decoded ONLY if `logs` explicitly attribute the
    * innermost failure to `programId` (preventing false positives from Anchor DEX / Kamino CPIs
    * that also number custom errors starting at `6000`).
    */
@@ -37,8 +37,8 @@ export interface DecodeAudrenErrorOptions {
 
 const AUDREN_ERROR_DETAILS: Record<number, { message: string; hint: string }> = {
   6000: {
-    message: 'Invalid Audren instruction format.',
-    hint: 'Update to the latest wallet or SDK version and retry.',
+    message: 'Invalid Audren v2 instruction format.',
+    hint: 'Update to the latest Audren v2 wallet or SDK version and retry.',
   },
   6001: {
     message: 'Invalid Audren pool or vault address.',
@@ -49,24 +49,24 @@ const AUDREN_ERROR_DETAILS: Record<number, { message: string; hint: string }> = 
     hint: 'Re-sync your wallet state and try again.',
   },
   6003: {
-    message: 'Selected pool lane is not active.',
-    hint: 'Re-sync pool state so your wallet picks an active lane.',
+    message: 'Invalid pool tree state account.',
+    hint: 'Re-sync pool state and retry.',
   },
   6004: {
-    message: 'Pool note page is full and needs the next page opened.',
+    message: 'Pool bundle page is full and needs the next page opened.',
     hint: 'Retry — the wallet or gateway will open the next page automatically.',
   },
   6005: {
-    message: 'Pool note page rolled over during another transaction.',
-    hint: 'Retry to refresh the latest page index.',
+    message: 'Pool bundle page rolled over during another transaction.',
+    hint: 'Retry to refresh the latest page sequence.',
   },
   6006: {
-    message: 'Pool subtree root page mismatch.',
+    message: 'Pool subroot page mismatch.',
     hint: 'Retry to refresh the latest pool state.',
   },
   6007: {
     message: 'Invalid pool root ring reference.',
-    hint: 'Re-sync your wallet and generate a fresh proof.',
+    hint: 'Re-sync your wallet and generate a fresh BLS12-381 proof.',
   },
   6008: {
     message: 'Pool root ring index is out of bounds.',
@@ -82,14 +82,14 @@ const AUDREN_ERROR_DETAILS: Record<number, { message: string; hint: string }> = 
   },
   6011: {
     message: 'Unsupported verifying key ID.',
-    hint: 'Ensure your SDK matches the deployed Audren protocol version.',
+    hint: 'Ensure your SDK matches the active pool verifying key version.',
   },
   6012: {
     message: 'One or more backing notes were already spent.',
     hint: 'Re-sync your wallet to refresh your current unspent balance.',
   },
   6013: {
-    message: 'On-chain Poseidon hash check failed.',
+    message: 'On-chain Poseidon2 hash check failed.',
     hint: 'Retry the transaction.',
   },
   6014: {
@@ -126,7 +126,7 @@ const AUDREN_ERROR_DETAILS: Record<number, { message: string; hint: string }> = 
   },
   6022: {
     message: 'DeFi router left unspent input tokens in escrow.',
-    hint: 'Re-quote or choose a route that spends the full input amount.',
+    hint: 'Re-quote or enable leftover refund mode so unused input returns as a shielded note.',
   },
   6023: {
     message: 'Nullifier page is full.',
@@ -141,7 +141,7 @@ const AUDREN_ERROR_DETAILS: Record<number, { message: string; hint: string }> = 
     hint: 'Retry with a valid shard index (0-15).',
   },
   6026: {
-    message: 'Cryptographic scalar was outside the valid field range.',
+    message: 'Cryptographic scalar was outside the BLS12-381 field range.',
     hint: 'Re-sync your wallet and retry.',
   },
   6027: {
@@ -172,6 +172,38 @@ const AUDREN_ERROR_DETAILS: Record<number, { message: string; hint: string }> = 
     message: 'Pool vault outflow circuit breaker cap exceeded for this mint.',
     hint: 'Wait for the rolling slot window to replenish or withdraw a smaller amount.',
   },
+  6034: {
+    message: 'Pool reached its maximum height-26 bundle capacity.',
+    hint: 'Switch to the next active Audren pool.',
+  },
+  6035: {
+    message: 'Sibling record page is full.',
+    hint: 'Retry — the next sibling page will be opened automatically.',
+  },
+  6036: {
+    message: 'Sibling record page rolled over during another transaction.',
+    hint: 'Retry to pick up the newest sibling page.',
+  },
+  6037: {
+    message: 'X-Wing KEM envelope page is full.',
+    hint: 'Retry — the next KEM envelope page will be opened automatically.',
+  },
+  6038: {
+    message: 'X-Wing KEM envelope page rolled over during another transaction.',
+    hint: 'Retry to pick up the newest KEM envelope page.',
+  },
+  6039: {
+    message: 'Governance timelock delay has not elapsed yet.',
+    hint: 'Wait until the queued ETA slot is reached before executing this action.',
+  },
+  6040: {
+    message: 'Queued governance timelock action hash or kind does not match.',
+    hint: 'Queue the exact action parameters first or cancel the stale pending action.',
+  },
+  6041: {
+    message: 'X-Wing KEM capsule binding (kem_id) did not match the memo header.',
+    hint: 'Re-encrypt the recipient memo with the matching X-Wing capsule and retry.',
+  },
 };
 
 function extractLogsFromInput(input: unknown): readonly string[] | null {
@@ -192,12 +224,7 @@ function extractLogsFromInput(input: unknown): readonly string[] | null {
   return null;
 }
 
-/**
- * Inspect Solana simulation/transaction logs for the innermost `Program <id> failed:` line.
- * Returns the failing program ID if found, or `null` if no failure attribution line exists.
- */
 function findInnermostFailingProgram(logs: readonly string[]): string | null {
-  // Innermost CPI failure appears FIRST in Solana failure unwinding logs.
   for (const line of logs) {
     const m = line.match(/^Program ([1-9A-HJ-NP-Za-km-z]{32,44}) failed:/);
     if (m?.[1]) return m[1];
@@ -237,35 +264,15 @@ function extractSolanaInstructionCustomCode(input: unknown, depth = 0): number |
   if (typeof obj.Custom === 'number' && Number.isInteger(obj.Custom)) {
     return obj.Custom;
   }
-  if ('InstructionError' in obj) {
-    const found = extractSolanaInstructionCustomCode(obj.InstructionError, depth + 1);
-    if (found !== null) return found;
-  }
-  if ('err' in obj) {
-    const found = extractSolanaInstructionCustomCode(obj.err, depth + 1);
-    if (found !== null) return found;
-  }
-  if ('data' in obj) {
-    const found = extractSolanaInstructionCustomCode(obj.data, depth + 1);
-    if (found !== null) return found;
-  }
-  if ('details' in obj) {
-    const found = extractSolanaInstructionCustomCode(obj.details, depth + 1);
-    if (found !== null) return found;
+  for (const key of ['InstructionError', 'err', 'data', 'details'] as const) {
+    if (key in obj) {
+      const found = extractSolanaInstructionCustomCode(obj[key], depth + 1);
+      if (found !== null) return found;
+    }
   }
   return null;
 }
 
-/**
- * Decode an Audren custom on-chain error (`6000..=6033` / `0x1770..=0x1791`) or common Solana
- * execution error (`BlockhashNotFound`, SPL insufficient funds) into plain-English copy with an
- * actionable hint.
- *
- * When Solana logs are available (`options.logs` or `input.logs` / `input.data.logs`), `Custom`
- * codes in `6000..=6033` are ONLY attributed to Audren if the innermost failing program matches
- * `options.programId` (default `AUDREN_PROGRAM_ID`), preventing false positives from Anchor DEX or
- * lending CPI errors that also start at `6000` (such as Jupiter `6001 SlippageToleranceExceeded`).
- */
 export function decodeAudrenProgramError(
   input: unknown,
   options?: DecodeAudrenErrorOptions,
@@ -275,9 +282,6 @@ export function decodeAudrenProgramError(
   const logs = options?.logs ?? extractLogsFromInput(input);
   const failingProgram = logs ? findInnermostFailingProgram(logs) : null;
 
-  // Determine whether `Custom(6000..=6033)` can safely be attributed to Audren:
-  // - If logs attribute failure to a DIFFERENT program (e.g. Jupiter/Kamino CPI), NEVER decode as Audren!
-  // - If `requireProgramAttribution` is true, require positive attribution to `expectedProgramId`.
   const canDecodeAudrenCustom =
     failingProgram !== null
       ? failingProgram === expectedProgramId
@@ -312,7 +316,6 @@ export function decodeAudrenProgramError(
         /token|spl|insufficient/i.test(combined) &&
         !combined.includes(SYSTEM_PROGRAM_ID));
 
-  // Match hex custom program error (e.g. `custom program error: 0x177e`)
   const hexMatch = combined.match(/custom program error:\s*0x([0-9a-fA-F]+)/i);
   if (hexMatch?.[1]) {
     const code = Number.parseInt(hexMatch[1], 16);
@@ -335,7 +338,6 @@ export function decodeAudrenProgramError(
     }
   }
 
-  // Match JSON / Rust Custom error (strictly capitalized `"Custom":6014` or `Custom(6014)`)
   const decMatch = combined.match(/(?:"Custom"\s*:\s*|\bCustom\(\s*)(\d+)\s*[})]/);
   if (decMatch?.[1]) {
     const code = Number.parseInt(decMatch[1], 10);
@@ -358,8 +360,6 @@ export function decodeAudrenProgramError(
     }
   }
 
-  // Only match Audren error names when explicitly qualified or uniquely Audren-specific (never bare
-  // generic words like HTTP "Unauthorized" or "Overflow").
   const AMBIGUOUS_NAMES = new Set([
     'InvalidInstruction',
     'InvalidPda',
@@ -392,7 +392,6 @@ export function decodeAudrenProgramError(
     return null;
   }
 
-  // Common Solana runtime failures (both human text and JSON-RPC PascalCase TransactionError variants)
   if (/blockhash not found|blockhashnotfound|block height exceeded/i.test(combined)) {
     return {
       code: null,
@@ -401,11 +400,7 @@ export function decodeAudrenProgramError(
       hint: 'Click Retry to sign with a fresh blockhash (approve within ~60 seconds).',
     };
   }
-  if (
-    /attempt to debit an account but found no record of a prior credit|insufficient lamports|insufficient funds for rent|insufficientfundsforfee|insufficientfundsforrent/i.test(
-      combined,
-    )
-  ) {
+  if (isInsufficientSolHint) {
     return {
       code: null,
       name: 'InsufficientSol',

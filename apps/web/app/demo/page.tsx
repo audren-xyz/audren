@@ -11,7 +11,7 @@ export const metadata: Metadata = {
   openGraph: {
     title: 'Private Solana Wallet & Free Devnet Sandbox (WASM) · Audren',
     description:
-      'Connect a Solana wallet on Mainnet or Devnet, or run the free no-wallet Devnet Sandbox with local browser BN254 Groth16 proofs.',
+      'Connect a Solana wallet on Mainnet or Devnet, or run the free no-wallet Devnet Sandbox with local browser BLS12-381 Groth16 proofs.',
     url: 'https://audren.xyz/demo/',
     siteName: 'Audren',
     type: 'website',

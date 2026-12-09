@@ -289,6 +289,91 @@ export interface SolanaV1TxConfig {
   heapSize?: number
 }
 
+export function buildUnsignedV1Transaction(
+  feePayerPubkey: Uint8Array,
+  recentBlockhashB58: string,
+  instructions: SolanaInstruction[],
+  config: SolanaV1TxConfig = {
+    computeUnitLimit: 400_000,
+    loadedAccountsDataSizeLimit: SOLANA_TX_V1_DEFAULT_LOADED_ACCOUNTS_DATA_SIZE,
+  },
+): {
+  version: 1
+  wireBytes: Uint8Array
+  wireLen: number
+  accountCount: number
+  feePayerPubkey: Uint8Array
+} {
+  if (feePayerPubkey.length !== 32) throw new Error('Invalid feePayerPubkey')
+  const recentBlockhash = base58Decode(recentBlockhashB58)
+  if (recentBlockhash.length !== 32) throw new Error('Invalid recentBlockhash')
+  if (instructions.length === 0 || instructions.length > 64) {
+    throw new Error(`V1 transaction instruction count out of range: ${instructions.length}`)
+  }
+  if (
+    !Number.isInteger(config.computeUnitLimit) ||
+    config.computeUnitLimit < 1 ||
+    config.computeUnitLimit > 1_400_000
+  ) {
+    throw new Error(`Invalid V1 computeUnitLimit: ${String(config.computeUnitLimit)}`)
+  }
+  if (
+    config.priorityFeeLamports !== undefined &&
+    (config.priorityFeeLamports < 0n || config.priorityFeeLamports > 0xffff_ffff_ffff_ffffn)
+  ) {
+    throw new Error(`Invalid V1 priorityFeeLamports: ${config.priorityFeeLamports.toString()}`)
+  }
+  const loadedLimit =
+    config.loadedAccountsDataSizeLimit ?? SOLANA_TX_V1_DEFAULT_LOADED_ACCOUNTS_DATA_SIZE
+  if (!Number.isInteger(loadedLimit) || loadedLimit < 0 || loadedLimit > 0xffff_ffff) {
+    throw new Error(`Invalid V1 loadedAccountsDataSizeLimit: ${String(loadedLimit)}`)
+  }
+  if (
+    config.heapSize !== undefined &&
+    (!Number.isInteger(config.heapSize) ||
+      config.heapSize % 1024 !== 0 ||
+      config.heapSize < 32 * 1024 ||
+      config.heapSize > 256 * 1024)
+  ) {
+    throw new Error(`Invalid V1 heapSize: ${String(config.heapSize)}`)
+  }
+
+  const compiled = compileV1Message({
+    feePayer: feePayerPubkey,
+    recentBlockhash,
+    instructions,
+    config: {
+      computeUnitLimit: config.computeUnitLimit,
+      ...(config.priorityFeeLamports !== undefined
+        ? { priorityFeeLamports: config.priorityFeeLamports }
+        : {}),
+      loadedAccountsDataSizeLimit: loadedLimit,
+      ...(config.heapSize !== undefined ? { heapSize: config.heapSize } : {}),
+    },
+  })
+  const accountCount = compiled.messageBytes[41] ?? 0
+  if (accountCount > SOLANA_TX_V1_MAX_ACCOUNTS) {
+    throw new Error(
+      `V1 transaction address count ${accountCount} exceeds ${SOLANA_TX_V1_MAX_ACCOUNTS} (use direct routes)`,
+    )
+  }
+  if ((compiled.messageBytes[1] ?? 0) !== 1) {
+    throw new Error(`Expected exactly 1 signer (relayer), got ${compiled.messageBytes[1] ?? 0}`)
+  }
+  const wireBytes = serializeV1Transaction(compiled, [new Uint8Array(64)])
+  if (wireBytes.length > SOLANA_TX_V1_MAX_SIZE) {
+    throw new Error(`V1 transaction size ${wireBytes.length} B exceeds ${SOLANA_TX_V1_MAX_SIZE} B limit`)
+  }
+
+  return {
+    version: 1,
+    wireBytes,
+    wireLen: wireBytes.length,
+    accountCount,
+    feePayerPubkey,
+  }
+}
+
 export function buildAndSignV1Transaction(
   feePayerSecret32: Uint8Array,
   recentBlockhashB58: string,

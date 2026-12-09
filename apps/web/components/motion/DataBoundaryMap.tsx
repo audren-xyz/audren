@@ -15,8 +15,8 @@ const ZONES = [
     items: [
       'Spend, nk & view key derivation',
       'ChaCha20-Poly1305 memo scan',
-      'BN254 Groth16 Worker proving',
-      'nk-v2 AES-256-GCM IndexedDB cache',
+      'BLS12-381 Groth16 Worker proving',
+      'nk-pq1 AES-256-GCM IndexedDB cache',
     ],
     foot: 'Never sent in ordinary RPC, swap, or Gateway calls',
   },
@@ -40,7 +40,7 @@ const ZONES = [
       'Private transfer: hidden mint, amount & key',
       'Deposit / Exit: public amounts',
       'DeFi CPI & Bᵢ: public protocol legs',
-      'Root ring index, lane, fee payer & timing',
+      'Root ring index, fee payer & timing',
     ],
     foot: 'Permanent public blockchain record',
   },
@@ -51,7 +51,7 @@ const STEPS = [
     label: 'Keys stay local',
     focus: 'device',
     caption:
-      'Spending and viewing keys, nk-v2 IndexedDB cache encryption, memo decryption, and Groth16 proving all run locally in your browser. Keys never leave your device.',
+      'Spending and viewing keys, nk-pq1 IndexedDB cache encryption, X-Wing & self-memo decryption, and BLS12-381 Groth16 proving all run locally in your browser. Keys never leave your device.',
   },
   {
     label: 'Requests',

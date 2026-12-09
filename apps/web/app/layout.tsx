@@ -63,7 +63,7 @@ const SITE_JSON_LD = JSON.stringify({
       name: 'Audren',
       alternateName: 'Audren Protocol',
       description:
-        'Open-source, permissionless, zero-crank Multi-Asset Shielded Pool (MASP) protocol on Solana for private transfers, audren-bearer/v1 claim links, atomic shielded DeFi swaps, optional audren-gateway/v1 fee-payers, selective disclosure receipts, and Mode 3 live ZK proofs of holdings.',
+        'Open-source, permissionless, zero-crank Multi-Asset Shielded Pool (MASP) protocol on Solana for private transfers with 1-tx hybrid PQ X-Wing memos, audren-bearer/v2 claim links, atomic shielded DeFi swaps, optional audren-gateway/v1 fee-payers, selective disclosure receipts, and Mode 3 live BLS12-381 ZK proofs of holdings.',
       publisher: { '@id': 'https://audren.xyz/#organization' },
       dateModified: '2026-12-08',
       inLanguage: 'en-US',
@@ -75,13 +75,13 @@ const SITE_JSON_LD = JSON.stringify({
       identifier: AUDREN.programId,
       version: AUDREN.version,
       description:
-        'Permissionless BN254 Groth16 Multi-Asset Shielded Pool (4^20 capacity) on Solana supporting native SOL (WSOL), classic SPL, and transferable Token-2022 assets with zero mandatory indexers, inline GlobalRootHistory spendability, permanent ArchiveRoot checkpoints, #![no_std] audren-cpi program CPI, soft-pause full exits with on-chain VaultGuard rate caps and permissionless soundness canary, and atomic ExecViaEscrow DeFi CPIs.',
+        'Permissionless BLS12-381 Groth16 Multi-Asset Shielded Pool (unified H = 26 Regular Redundant Binary Forest, 100.66M bundle capacity, zero BN254) on Solana supporting native SOL (WSOL), classic SPL, and transferable Token-2022 assets with 1-tx X-Wing hybrid PQ recipient memos, zero mandatory indexers, inline GlobalRootHistory spendability, permanent ArchiveRoot SHA-256 checkpoints, #![no_std] audren-cpi program CPI, soft-pause full exits with on-chain VaultGuard rate caps, selective timelock, in-place RotateVk, permissionless soundness canary, and atomic ExecViaEscrow DeFi CPIs.',
       codeRepository: AUDREN.githubCore,
       license: 'https://www.apache.org/licenses/LICENSE-2.0',
       programmingLanguage: ['Rust', 'TypeScript', 'Swift', 'Kotlin'],
       runtimePlatform: ['Solana sBPFv3', 'WebAssembly', 'Node.js', 'iOS', 'Android', 'JVM'],
       keywords:
-        'Solana privacy protocol, Multi-Asset Shielded Pool, MASP, BN254 Groth16, zero-indexer, Token-2022 privacy, ExecViaEscrow, shielded DeFi, audren-bearer, Mode 3 ZK balance proof, selective disclosure, audren-cpi',
+        'Solana privacy protocol, Multi-Asset Shielded Pool, MASP, BLS12-381 Groth16, X-Wing post-quantum KEM, zero-indexer, Token-2022 privacy, ExecViaEscrow, shielded DeFi, audren-bearer, Mode 3 ZK balance proof, selective disclosure, audren-cpi',
       author: { '@id': 'https://audren.xyz/#organization' },
     },
     {
@@ -90,7 +90,7 @@ const SITE_JSON_LD = JSON.stringify({
       name: '@audren-xyz/sdk',
       version: AUDREN.publishedSdkVersion,
       description:
-        'Apache-2.0 TypeScript ESM SDK for Audren on Solana, including local BN254 Groth16 WASM proving (@audren-xyz/sdk/prover and @audren-xyz/sdk/worker), audren-bearer/v1 portable post-quantum bearer notes (audb1), pure-JS Mode 3 live ZK holdings proof verification, ordinary-RPC CompactWalletStore sync, 6-aggregator AudrenSwapRouter, and Codama/Anchor IDLs (@audren-xyz/sdk/idl). Companion native Rust (audren-client, audren-cpi), Swift (AudrenSDK), and Kotlin (xyz.audren.sdk) SDKs live in audren-xyz/audren.',
+        'Apache-2.0 TypeScript ESM SDK for Audren v2 on Solana, including local BLS12-381 Groth16 WASM proving (@audren-xyz/sdk/prover and @audren-xyz/sdk/worker), 1-tx X-Wing hybrid PQ recipient memos, audren-bearer/v2 portable bearer notes with PQ-symmetric memos (audb1), pure-JS BLS12-381 Mode 3 live ZK holdings proof verification, ordinary-RPC CompactWalletStore sync, 6-aggregator AudrenSwapRouter, and Codama/Anchor IDLs (@audren-xyz/sdk/idl). Companion native Rust (audren-client, audren-cpi), Swift (AudrenSDK), and Kotlin (xyz.audren.sdk) SDKs live in audren-xyz/audren.',
       codeRepository: AUDREN.githubCore,
       url: 'https://www.npmjs.com/package/@audren-xyz/sdk',
       license: 'https://www.apache.org/licenses/LICENSE-2.0',
@@ -102,9 +102,9 @@ const SITE_JSON_LD = JSON.stringify({
       '@type': 'SoftwareSourceCode',
       '@id': 'https://audren.xyz/#gateway',
       name: 'Audren Gateway v1 (audren-gateway/v1)',
-      version: '1.1.1',
+      version: '2.0.0',
       description:
-        'Standalone open-source Cloudflare Workers reference implementation, @audren-xyz/gateway-core (Node/Bun/Deno), language-agnostic OpenAPI 3.1 specification, 24-check conformance CLI (@audren-xyz/gateway-conformance@1.0.6), and Ed25519 OFAC screening publisher (@audren-xyz/gateway-screening-publisher@1.0.8) for optional Solana privacy fee-payer Gateways.',
+        'Standalone open-source Cloudflare Workers reference implementation, @audren-xyz/gateway-core@2.0.0 (Node/Bun/Deno), language-agnostic OpenAPI 3.1 specification, 24-check conformance CLI (@audren-xyz/gateway-conformance), and Ed25519 OFAC screening publisher (@audren-xyz/gateway-screening-publisher) for optional Solana privacy fee-payer Gateways.',
       codeRepository: AUDREN.githubGateway,
       url: 'https://audren.xyz/gateways/',
       license: 'https://www.apache.org/licenses/LICENSE-2.0',
@@ -118,7 +118,7 @@ const SITE_JSON_LD = JSON.stringify({
       name: 'Audren 4-Language SDK Examples',
       version: AUDREN.publishedSdkVersion,
       description:
-        '11 runnable integration examples across Rust, TypeScript, Swift (iOS/macOS), and Kotlin (Android/JVM) covering quickstarts with byte-for-byte 4-language parity, portable PQ bearer notes, encrypted merchant invoicing, Mode 3 ZK holdings proofs, ordinary-RPC scanning, 6-aggregator private swaps, and Kamino private DeFi.',
+        '12 runnable integration examples across Rust, TypeScript, Swift (iOS/macOS), and Kotlin (Android/JVM) covering quickstarts with byte-for-byte 4-language parity, portable bearer notes with PQ-symmetric memos, encrypted merchant invoicing, Mode 3 ZK holdings proofs, ordinary-RPC scanning, 6-aggregator private swaps, and Kamino private DeFi.',
       codeRepository: AUDREN.githubExamples,
       url: AUDREN.githubExamples,
       license: 'https://www.apache.org/licenses/LICENSE-2.0',
@@ -167,7 +167,8 @@ export const metadata: Metadata = {
     'MASP Solana',
     'Solana ZK SDK',
     '@audren-xyz/sdk',
-    'BN254 Groth16 Solana',
+    'BLS12-381 Groth16 Solana',
+    'X-Wing post-quantum Solana',
     'Solana private transfers',
     'shielded DeFi Solana',
     'Solana private swap',

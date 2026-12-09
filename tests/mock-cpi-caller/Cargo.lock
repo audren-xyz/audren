@@ -10,11 +10,11 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "audren-core"
-version = "1.7.0"
+version = "2.0.0"
 
 [[package]]
 name = "audren-cpi"
-version = "1.7.0"
+version = "2.0.0"
 dependencies = [
  "audren-core",
  "pinocchio",
@@ -23,7 +23,7 @@ dependencies = [
 
 [[package]]
 name = "audren-mock-cpi-caller"
-version = "1.7.0"
+version = "2.0.0"
 dependencies = [
  "audren-cpi",
  "pinocchio",

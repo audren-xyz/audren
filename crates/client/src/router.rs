@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use audren_core::{
     ASSOCIATED_TOKEN_PROGRAM_ID, CLASSIC_TOKEN_PROGRAM_ID, ELGAMAL_REGISTRY_PROGRAM_ID,
-    NUM_ESCROW_SHARDS, NUM_LANES, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, WSOL_MINT,
+    NUM_ESCROW_SHARDS, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, WSOL_MINT,
 };
 use rand::{rngs::OsRng, Rng};
 use solana_address::Address;
@@ -103,7 +103,7 @@ pub struct PreparedExecAction {
 /// Validate and normalize ANY arbitrary external DeFi CPI for `ExecViaEscrow` (`Tag 6`),
 /// enforcing the on-chain target program denylist, forbidding Audren custody PDAs from appearing
 /// inside `router_accounts`, stripping `is_signer` from `escrow_pda`, and normalizing Solana's
-/// transaction-wide writability promotion identically to `try_compute_exec_ctx_hash_v2` /
+/// transaction-wide writability promotion identically to `try_compute_exec_ctx_hash` /
 /// `try_build_exec_via_escrow_v2`.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_exec_via_escrow_action(
@@ -174,6 +174,8 @@ pub fn prepare_exec_via_escrow_action(
 
     let (pool_pda, _) = derive_pool_pda(program_id, pool_id);
     let (roots_pda, _) = derive_roots_pda(program_id, pool_id);
+    let (tree_pda, _) = crate::pda::derive_tree_pda(program_id, pool_id);
+    let (rent_vault_pda, _) = crate::pda::derive_rent_vault_pda(program_id, pool_id);
     let (guardian_pda, _) = derive_guardian_pda(program_id, pool_id);
     let (vault_auth, _) = derive_vault_auth_pda(program_id, pool_id);
     let (vault_guard_in, _) = derive_vault_guard_pda(program_id, pool_id, input_mint);
@@ -194,11 +196,13 @@ pub fn prepare_exec_via_escrow_action(
         Some(derive_ata(&escrow_pda, out_tok, out_mint))
     };
 
-    let forbidden = [
+    let mut forbidden = vec![
         program_id.to_bytes(),
         ELGAMAL_REGISTRY_PROGRAM_ID,
         pool_pda.to_bytes(),
         roots_pda.to_bytes(),
+        tree_pda.to_bytes(),
+        rent_vault_pda.to_bytes(),
         guardian_pda.to_bytes(),
         vault_auth.to_bytes(),
         vault_guard_in.to_bytes(),
@@ -206,12 +210,68 @@ pub fn prepare_exec_via_escrow_action(
         vault_in_ata.to_bytes(),
         vault_out_ata.to_bytes(),
     ];
-    for meta in action_accounts {
-        if forbidden.contains(&meta.pubkey) {
+    if let Some(f) = relayer_fee_recipient {
+        forbidden.push(f.to_bytes());
+    }
+    let escrow_bytes = escrow_pda.to_bytes();
+    let mut union_keys: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
+    // Seed exact fixed & leg keys that Audren ExecViaEscrow places in the same transaction so
+    // shared accounts (escrow, mints, token programs, router program, escrow ATAs) are NOT double-counted!
+    for k in [
+        program_id.to_bytes(),
+        pool_pda.to_bytes(),
+        roots_pda.to_bytes(),
+        tree_pda.to_bytes(),
+        rent_vault_pda.to_bytes(),
+        vault_auth.to_bytes(),
+        vault_guard_in.to_bytes(),
+        escrow_bytes,
+        input_mint.to_bytes(),
+        vault_in_ata.to_bytes(),
+        input_token_program.to_bytes(),
+        out_mint.to_bytes(),
+        vault_out_ata.to_bytes(),
+        out_tok.to_bytes(),
+        tp,
+        audren_core::SYSTEM_PROGRAM_ID,
+    ] {
+        union_keys.insert(k);
+    }
+    if let Some(p) = payer {
+        union_keys.insert(p.to_bytes());
+    }
+    if let Some(e_in) = escrow_in_ata {
+        union_keys.insert(e_in.to_bytes());
+    }
+    if let Some(e_out) = escrow_out_ata {
+        union_keys.insert(e_out.to_bytes());
+    }
+    if let Some(f) = relayer_fee_recipient {
+        union_keys.insert(f.to_bytes());
+    }
+    for m in action_accounts {
+        if m.is_signer && m.pubkey != escrow_bytes {
+            return Err(ClientError::InvalidEncoding(
+                "action_accounts may not require a non-escrow CPI signer",
+            ));
+        }
+        if forbidden.contains(&m.pubkey) {
             return Err(ClientError::InvalidEncoding(
                 "action_accounts references a forbidden Audren or ElGamal account",
             ));
         }
+        union_keys.insert(m.pubkey);
+    }
+    // Advisory pre-check for unique dynamic Audren PDAs not yet known at route-prep time (6 base
+    // distinct PDAs: nf0, bundle, sibling, subroot, memo, nf_page + optional unwrap_pda; nf1 may
+    // alias SYSTEM_PROGRAM_ID for 1-input spends and relayer_fee_recipient is already in `union_keys`).
+    // Final exact 64-key ceiling enforcement (including nf1, KEM, rollover, and hook accounts)
+    // runs in `try_build_exec_via_escrow`.
+    let dynamic_base_keys = 6 + usize::from(options.native_sol_in);
+    if union_keys.len() + dynamic_base_keys > 64 {
+        return Err(ClientError::InvalidEncoding(
+            "action_accounts exceeds Solana 64-account transaction ceiling with Audren v2 ExecViaEscrow overhead",
+        ));
     }
 
     let mut promoted = Vec::with_capacity(6 + extra_writable.len());
@@ -462,14 +522,6 @@ pub fn compute_exec_router_input_amount(
     compute_token2022_net_amount(gross_amount_in, fee)
 }
 
-/// Sample an unbiased uniform output lane ID in `0..active_lanes`, independent of input notes.
-pub fn pick_random_lane_id(active_lanes: u8) -> Result<u8, ClientError> {
-    if active_lanes == 0 || (active_lanes as usize) > NUM_LANES {
-        return Err(ClientError::InvalidEncoding("active_lanes out of range"));
-    }
-    Ok(OsRng.gen_range(0..active_lanes))
-}
-
 /// Sample an unbiased uniform `ExecViaEscrow` shard ID in `0..num_shards`, independent of input notes.
 pub fn pick_random_escrow_shard(num_shards: u8) -> Result<u8, ClientError> {
     if num_shards == 0 || (num_shards as usize) > NUM_ESCROW_SHARDS {
@@ -544,13 +596,10 @@ mod tests {
     }
 
     #[test]
-    fn random_lane_and_shard_helpers_validate_bounds() {
+    fn random_shard_helper_validates_bounds() {
         for _ in 0..64 {
-            assert!(pick_random_lane_id(4).unwrap() < 4);
             assert!(pick_random_escrow_shard(16).unwrap() < 16);
         }
-        assert!(pick_random_lane_id(0).is_err());
-        assert!(pick_random_lane_id(17).is_err());
         assert!(pick_random_escrow_shard(0).is_err());
         assert!(pick_random_escrow_shard(17).is_err());
     }

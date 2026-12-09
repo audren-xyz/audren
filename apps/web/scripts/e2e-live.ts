@@ -39,17 +39,15 @@ async function main() {
   if ('solVaultPda' in AUDREN) {
     throw new Error('AUDREN protocol register must not contain removed solVaultPda')
   }
-  if (
-    AUDREN.version !== '1.7.0' ||
-    AUDREN.mainnet.pool0Alt.entries.length !== 73 ||
-    AUDREN.devnet.pool0Alt.entries.length !== 73
-  ) {
-    throw new Error('AUDREN protocol register missing v1.7.0 version or 73-entry frozen Pool #0 ALTs')
+  if (AUDREN.version !== '2.0.0') {
+    throw new Error('AUDREN protocol register missing v2.0.0 version')
   }
 
   for (const cluster of ['mainnet', 'devnet'] as const) {
     const pool = await assertOkJson(`/api/pool?cluster=${cluster}&poolId=0`)
     if (
+      pool.initialized !== true ||
+      pool.protocolVersion !== PROTOCOL_VERSION ||
       pool.programId !== AUDREN_PROGRAM_ID ||
       pool.poolPda !== expectedPool0 ||
       pool.rootsPda !== expectedRoots ||
@@ -59,7 +57,7 @@ async function main() {
       'maxCkptAge' in pool ||
       'latestCheckpoint' in pool
     ) {
-      throw new Error(`Pool mismatch (${cluster}): ${JSON.stringify(pool)}`)
+      throw new Error(`Pool mismatch or uninitialized (${cluster}): ${JSON.stringify(pool)}`)
     }
     const bh = await assertOkJson(`/api/rpc/blockhash?cluster=${cluster}`)
     if (typeof bh.blockhash !== 'string' || bh.blockhash.length < 32) {

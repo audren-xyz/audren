@@ -472,15 +472,15 @@ const SOUNDNESS_PILLARS: SoundnessItem[] = [
     verdict: 'Enforced by zero-knowledge math',
     answer:
       'Every spend must satisfy one minimal zero-knowledge circuit guaranteeing that total inputs exactly equal total outputs plus any public withdrawal or fee, the token type matches throughout, and no amount can ever wrap around below zero.',
-    primitive: '17,861-constraint BN254 Groth16 · Native Solana verification',
+    primitive: '27,166-constraint BLS12-381 Groth16 · Native SIMD-0388 verification',
   },
   {
     tag: 'Setup & audit',
     question: 'What is the cryptographic setup and audit status?',
     verdict: 'Open source · Pre-audit release',
     answer:
-      'Audren uses one frozen Groth16 circuit built on the Hermez Perpetual Powers of Tau (54 public contributions plus a beacon) and Audren’s two-contribution Phase-2 setup. Until independent Phase-2 contributors join and an external audit is completed, soundness depends on Audren having destroyed its setup secrets and the program upgrade authority remains mutable. Full transcripts and verification tools are public on GitHub.',
-    primitive: 'Hermez PPoT + BGM17 Phase 2 · Reproducible OtterSec build',
+      'Audren v2 uses one frozen BLS12-381 Groth16 circuit built on the Zcash Powers of Tau (phase1radix2m15, 87 public contributions plus Bitcoin beacon #88) and Audren’s three-contribution BGM17 Phase-2 setup (upgradeable in place via timelocked RotateVk once community contributors join). Until independent Phase-2 contributors join and an external audit is completed, Phase-2 soundness depends on Audren having discarded its setup secrets and the program upgrade authority remains mutable. Full transcripts and verification tools are public on GitHub.',
+    primitive: 'Zcash PPoT + BGM17 Phase 2 · In-place RotateVk · Reproducible build',
   },
   {
     tag: 'Stealth privacy',
@@ -495,7 +495,7 @@ const SOUNDNESS_PILLARS: SoundnessItem[] = [
     question: 'Can Audren, a Gateway, or a viewing-key holder take my funds?',
     verdict: 'Keys stay on device · Full exits open',
     answer:
-      'Your spending key never leaves your device. Gateways can only submit the exact transaction you proved (never alter recipients, amounts, or DeFi slippage), viewing keys are strictly read-only, full 100% withdrawals remain open during operational soft pauses, and on-chain VaultGuard outflow rate caps plus a permissionless BN254 soundness canary protect the vault in cryptographic emergencies. Separate risks: token issuers keep normal mint controls (such as USDC freeze authority), and the program upgrade authority is currently mutable during pre-audit.',
+      'Your spending key never leaves your device. Gateways can only submit the exact transaction you proved (never alter recipients, amounts, or DeFi slippage), viewing keys are strictly read-only, full 100% withdrawals remain open during operational soft pauses, and on-chain VaultGuard outflow rate caps plus a permissionless provably unsatisfiable BLS12-381 soundness canary protect the vault in cryptographic emergencies. Separate risks: token issuers keep normal mint controls (such as USDC freeze authority), and the Solana BPF program upgrade authority is currently held directly by the operator (planned for hardware multisig; selective on-chain timelocks govern Pool #0 admin actions) during pre-audit.',
     primitive: 'Zero-custody Gateways · Soft-pause-immune full exits',
   },
   {
@@ -509,18 +509,18 @@ const SOUNDNESS_PILLARS: SoundnessItem[] = [
   {
     tag: 'Quantum readiness',
     question: 'What is already quantum-safe today, and what remains classical?',
-    verdict: 'Hash-based ownership · PQ self-memos & TLS',
+    verdict: 'Zero BN254 · Hybrid PQ X-Wing memos · Interim BLS12-381',
     answer:
-      'All note ownership (spend_pk, nk), commitments, nullifiers, and the Depth-20 Merkle tree are 100% hash-based (zero ECC spend keys); static self-owned deposit/change memos and v1.7.2+ audren-bearer/v1 (audb1...) bearer memos use symmetric nk-keyed ChaCha20-Poly1305 (dynamic swap outputs and partial-fill refunds use nk-derived XOR masks stamped on-chain); local caches use nk-v2 AES-256-GCM; past 192 B Groth16 proofs satisfy formal zero-knowledge relative to public fields with fresh CSPRNG proving randomness; and hosted endpoints enforce TLS 1.3 minimum with hybrid PQ X25519MLKEM768 preferred for supporting clients (classical X25519 TLS 1.3 fallback permitted). BN254 proof soundness, third-party X25519 recipient memos (confidentiality only, never spend authority), and Solana L1 Ed25519 signatures remain classical today.',
-    primitive: 'Poseidon & HKDF-SHA256 · nk self-memos · TLS 1.3 X25519MLKEM768',
+      'Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality for supported recipient memos, and classical BLS12-381 spend soundness. All note ownership (spend_pk, nk), commitments, nullifiers, and the unified H = 26 forest (plus parallel 4-ary SHA-256 mirror) are 100% hash-based; third-party recipient memos use 1-tx hybrid post-quantum X-Wing (ML-KEM-768 + X25519 + SHA3-256); static self-owned deposit/change memos and audren-bearer/v2 (audb1...) bearer memos use symmetric nk-keyed ChaCha20-Poly1305; local caches use nk-pq1 AES-256-GCM; past 192 B Groth16 proofs satisfy formal zero-knowledge with fresh CSPRNG randomness; and hosted endpoints enforce TLS 1.3 minimum with hybrid PQ X25519MLKEM768 preferred. Interim BLS12-381 proof soundness and Solana L1 Ed25519 signatures remain classical today.',
+    primitive: 'Poseidon2 & HKDF-SHA256 · 1-tx X-Wing KEM · TLS 1.3 X25519MLKEM768',
   },
   {
     tag: 'Soundness break',
-    question: 'What protects funds if BN254 pairings are ever broken?',
-    verdict: 'VaultGuard caps · Permissionless canary · PQ recovery',
+    question: 'What protects funds if BLS12-381 pairings are ever broken?',
+    verdict: 'VaultGuard caps · Timelock · Canary · SHA-256 STARK cutover',
     answer:
-      'Per-mint VaultGuard token-bucket outflow caps bound single-window drain on configured mints for every public withdrawal and DeFi CPI; PoolGuardian or pool authority can engage PAUSE_HARD_FREEZE (halting all outflows) in one transaction; and anyone holding a forged BN254 proof over the canary sentinel can permissionlessly trigger TripSoundnessCanary (Tag 9) to freeze the pool immediately. Because note ownership and Merkle leaves are 100% hash-based, given an authenticated pre-break snapshot, spent nullifier set, and available collateral at freeze, honest depositors can prove unspent ownership into a future post-quantum proof system.',
-    primitive: 'VaultGuard · PoolGuardian · TripSoundnessCanary (Tag 9)',
+      'BLS12-381 is treated explicitly as an interim curve: per-mint VaultGuard token-bucket outflow caps bound single-window drain on configured mints (tightening immediately, loosening via timelock); PoolGuardian or pool authority can engage PAUSE_HARD_FREEZE in one transaction; UpdatePool(RotateVk) rotates verifying keys in place; and anyone presenting a forged BLS12-381 proof over the provably unsatisfiable audren/pq1/canary statement can permissionlessly trigger TripSoundnessCanary (0x18). Because note ownership is hash-based and ArchiveRoot (0x19) permanently archives the parallel 32 B sha256_root in 128 B RootCheckpoints, honest depositors can prove unspent ownership into a future post-quantum STARK verifier.',
+    primitive: 'VaultGuard · PoolGuardian · RotateVk · TripSoundnessCanary (0x18)',
   },
 ]
 
@@ -562,7 +562,7 @@ export function HowAudrenWorksVisual() {
 
   const copySampleAddress = () => {
     const sample =
-      'aud1qyy8j5pa6dnmqs9asr5u8cne6577wuy4a2yednkw5lre7xjfmlczddgk44pa6mf3ujjcgjgemvuwq2a44dcxgjjnp54jmk0dw5krjjcdppvea6'
+      'aud1qg9n42kf44uc53l9m6q4vzfewm04uctv0h7zxx43ng9q3pw7h9wnwvm3gtz95fczkvuk6mws85k84x3utx0r6gnr5n6un8x73juc8ce0wxxd8s'
     navigator.clipboard?.writeText(sample).catch(() => {})
     setCopiedSample(true)
     window.setTimeout(() => setCopiedSample(false), 1600)
@@ -593,23 +593,23 @@ export function HowAudrenWorksVisual() {
                 </h3>
               </div>
               <span className="mono" style={{ fontSize: 12, color: '#55574e' }}>
-                BIP-350 Bech32m (114 chars) · 65-byte payload (0x01 | spend_pk | view_pk) + checksum
+                BIP-350 Bech32m (114 chars) · 65-byte payload (0x02 | spend_pk | kem_key_hash) + checksum
               </span>
             </div>
 
             <div className="aud-addr-specimen">
-              <div className="aud-addr-string mono" aria-label="Anatomy of an Audren BIP-350 Bech32m private address">
+              <div className="aud-addr-string mono" aria-label="Anatomy of an Audren v2 BIP-350 Bech32m private address">
                 <span className="aud-seg is-prefix" data-part="prefix" title="BIP-350 Bech32m human-readable prefix (hrp = aud) and separator">
                   aud1
                 </span>
-                <span className="aud-seg is-spend" data-part="spend" title="Version 0x01 + 32-byte BN254 Poseidon Spend Public Key (5-bit Bech32m; final boundary char also carries 1 MSB of view_pk)">
-                  qyy8j5pa6dnmqs9asr5u8cne6577wuy4a2yednkw5lre7xjfmlczd
+                <span className="aud-seg is-spend" data-part="spend" title="Version 0x02 + 32-byte BLS12-381 Poseidon2 Spend Public Key (5-bit Bech32m; final boundary char also carries 1 MSB of kem_key_hash)">
+                  qg9n42kf44uc53l9m6q4vzfewm04uctv0h7zxx43ng9q3pw7h9wnw
                 </span>
-                <span className="aud-seg is-view" data-part="view" title="32-byte X25519 View Public Key (remaining 5-bit Bech32m characters)">
-                  dgk44pa6mf3ujjcgjgemvuwq2a44dcxgjjnp54jmk0dw5krjjcd
+                <span className="aud-seg is-view" data-part="view" title="32-byte SHA-256 X-Wing KEM Key Hash (resolved via KemKeyRegistry or carried inline in full audpq1… addresses)">
+                  vm3gtz95fczkvuk6mws85k84x3utx0r6gnr5n6un8x73juc8ce0
                 </span>
                 <span className="aud-seg is-prefix" data-part="prefix" title="6-character BIP-350 Bech32m typo-detecting checksum">
-                  ppvea6
+                  wxxd8s
                 </span>
               </div>
               <button
@@ -650,7 +650,8 @@ export function HowAudrenWorksVisual() {
                   </h4>
                   <p>
                     114-character lowercase Bech32m encoding (<code>hrp = &quot;aud&quot;</code>,
-                    version <code>0x01</code>) with a built-in 6-character typo-detecting checksum.
+                    version <code>0x02</code>) with a built-in 6-character typo-detecting checksum
+                    (plus zero-RPC full <code>audpq1…</code> addresses carrying the 1,216 B X-Wing key inline).
                     Unlike a normal Solana pubkey, explorers cannot look up balances from it.
                   </p>
                 </div>
@@ -695,11 +696,12 @@ export function HowAudrenWorksVisual() {
                       color: '#7c5b1e',
                     }}
                   >
-                    V · View public key (32 B)
+                    K · X-Wing KEM key hash (32 B)
                   </h4>
                   <p>
-                    Lets senders encrypt the coin, amount, and memo strictly for you. Your browser
-                    auto-discovers incoming payments using your local view key.
+                    SHA-256 commitment to your 1,216 B hybrid PQ X-Wing public key (ML-KEM-768 +
+                    X25519), resolved via on-chain <code>KemKeyRegistry</code> or carried inline in
+                    full <code>audpq1…</code> addresses so senders encrypt memos quantum-safely.
                   </p>
                 </div>
               </div>

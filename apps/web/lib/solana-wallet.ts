@@ -36,9 +36,14 @@ import {
 type Wallet = ReturnType<ReturnType<typeof getWallets>['get']>[number]
 type WalletAccount = Wallet['accounts'][number]
 import {
+  SOLANA_TX_V1_MAX_SIGNATURES,
+  SOLANA_TX_V1_MAX_SIZE,
+  SOLANA_TX_V1_PREFIX,
   base58Decode,
   base58Encode,
+  compileV1Message,
   concatBytes,
+  serializeV1Transaction,
   toBase64,
   u32le,
   u64le,
@@ -341,6 +346,25 @@ function extractTxSignaturesAndMessage(wire: Uint8Array): {
   signatures: Uint8Array[]
   messageBytes: Uint8Array
 } {
+  // Solana Transaction v1 (SIMD-0385 / 0x81): messageBytes || signatures (fixed numReqSigs * 64 B)
+  if (wire.byteLength >= 42 && wire[0] === SOLANA_TX_V1_PREFIX) {
+    const numSigs = wire[1]!
+    const sigBytes = numSigs * 64
+    if (
+      numSigs < 1 ||
+      numSigs > SOLANA_TX_V1_MAX_SIGNATURES ||
+      wire.byteLength > SOLANA_TX_V1_MAX_SIZE ||
+      wire.byteLength < 42 + sigBytes
+    ) {
+      throw new Error('Invalid Solana v1 transaction signature footer')
+    }
+    const msgLen = wire.byteLength - sigBytes
+    const signatures: Uint8Array[] = []
+    for (let i = 0; i < numSigs; i++) {
+      signatures.push(wire.subarray(msgLen + i * 64, msgLen + (i + 1) * 64))
+    }
+    return { signatures, messageBytes: wire.subarray(0, msgLen) }
+  }
   const { value: sigCount, next } = readCompactU16(wire, 0)
   const msgOffset = next + sigCount * 64
   if (sigCount <= 0 || msgOffset >= wire.length) {
@@ -351,6 +375,133 @@ function extractTxSignaturesAndMessage(wire: Uint8Array): {
     signatures.push(wire.subarray(next + i * 64, next + (i + 1) * 64))
   }
   return { signatures, messageBytes: wire.subarray(msgOffset) }
+}
+
+interface DecodedV1Message {
+  numReqSigs: number
+  numRoSigned: number
+  numRoUnsigned: number
+  staticAccounts: string[]
+  accounts: CanonicalAccountRef[]
+  priorityFeeLamports?: bigint
+  computeUnitLimit?: number
+  loadedAccountsDataSizeLimit?: number
+  heapSize?: number
+  instructions: Array<{ programIdx: number; accountIndices: number[]; data: Uint8Array }>
+}
+
+function decodeV1Message(msg: Uint8Array): DecodedV1Message {
+  if (msg.byteLength < 42 || msg[0] !== SOLANA_TX_V1_PREFIX) {
+    throw new Error('Not a valid Solana v1 message')
+  }
+  const numReqSigs = msg[1]!
+  const numRoSigned = msg[2]!
+  const numRoUnsigned = msg[3]!
+  const configMask = readU32Le(msg, 4)
+  if ((configMask & ~0x1f) !== 0) {
+    throw new Error(`Unsupported v1 configMask bits (0x${configMask.toString(16)})`)
+  }
+  const prioBits = configMask & 0b11
+  if (prioBits !== 0 && prioBits !== 0b11) {
+    throw new Error('Invalid v1 priority fee configMask')
+  }
+  const numIxs = msg[40]!
+  const numAddrs = msg[41]!
+  if (
+    numReqSigs < 1 ||
+    numReqSigs > SOLANA_TX_V1_MAX_SIGNATURES ||
+    numAddrs < numReqSigs ||
+    numAddrs > 64 ||
+    numRoSigned > numReqSigs ||
+    numReqSigs + numRoUnsigned > numAddrs ||
+    numIxs < 1 ||
+    numIxs > 64
+  ) {
+    throw new Error('Invalid Solana v1 message header counts')
+  }
+  let off = 42
+  if (off + numAddrs * 32 > msg.byteLength) {
+    throw new Error('Truncated v1 static accounts')
+  }
+  const staticAccounts: string[] = []
+  const accounts: CanonicalAccountRef[] = []
+  const writableSignerEnd = numReqSigs - numRoSigned
+  const writableNonSignerEnd = numAddrs - numRoUnsigned
+  for (let i = 0; i < numAddrs; i++) {
+    const addr = base58Encode(msg.subarray(off, off + 32))
+    staticAccounts.push(addr)
+    const isSigner = i < numReqSigs
+    const isWritable = isSigner ? i < writableSignerEnd : i < writableNonSignerEnd
+    accounts.push({ key: `pubkey:${addr}`, isSigner, isWritable })
+    off += 32
+  }
+  let priorityFeeLamports: bigint | undefined
+  let computeUnitLimit: number | undefined
+  let loadedAccountsDataSizeLimit: number | undefined
+  let heapSize: number | undefined
+  if (prioBits === 0b11) {
+    if (off + 8 > msg.byteLength) throw new Error('Truncated v1 priorityFee')
+    priorityFeeLamports = readU64Le(msg, off)
+    off += 8
+  }
+  if ((configMask & 0b100) !== 0) {
+    if (off + 4 > msg.byteLength) throw new Error('Truncated v1 computeUnitLimit')
+    computeUnitLimit = readU32Le(msg, off)
+    off += 4
+  }
+  if ((configMask & 0b1000) !== 0) {
+    if (off + 4 > msg.byteLength) throw new Error('Truncated v1 loadedAccountsDataSizeLimit')
+    loadedAccountsDataSizeLimit = readU32Le(msg, off)
+    off += 4
+  }
+  if ((configMask & 0b10000) !== 0) {
+    if (off + 4 > msg.byteLength) throw new Error('Truncated v1 heapSize')
+    heapSize = readU32Le(msg, off)
+    off += 4
+  }
+  if (off + numIxs * 4 > msg.byteLength) {
+    throw new Error('Truncated v1 instruction headers')
+  }
+  const headers: Array<{ programIdx: number; accCount: number; dataLen: number }> = []
+  for (let i = 0; i < numIxs; i++) {
+    const programIdx = msg[off]!
+    const accCount = msg[off + 1]!
+    const dataLen = msg[off + 2]! | (msg[off + 3]! << 8)
+    if (programIdx >= numAddrs) throw new Error('Invalid v1 instruction program index')
+    headers.push({ programIdx, accCount, dataLen })
+    off += 4
+  }
+  const instructions: Array<{ programIdx: number; accountIndices: number[]; data: Uint8Array }> = []
+  for (const h of headers) {
+    if (off + h.accCount + h.dataLen > msg.byteLength) {
+      throw new Error('Truncated v1 instruction payload')
+    }
+    const accountIndices: number[] = []
+    for (let a = 0; a < h.accCount; a++) {
+      const idx = msg[off + a]!
+      if (idx >= numAddrs) throw new Error('Invalid v1 instruction account index')
+      accountIndices.push(idx)
+    }
+    off += h.accCount
+    const data = msg.subarray(off, off + h.dataLen)
+    off += h.dataLen
+    instructions.push({ programIdx: h.programIdx, accountIndices, data })
+  }
+  if (off !== msg.byteLength) {
+    throw new Error('Unexpected trailing bytes in v1 message')
+  }
+  return {
+    numReqSigs,
+    numRoSigned,
+    numRoUnsigned,
+    staticAccounts,
+    accounts,
+    priorityFeeLamports,
+    computeUnitLimit,
+    loadedAccountsDataSizeLimit,
+    heapSize,
+    instructions,
+  }
 }
 
 function bytesEqualExact(a: Uint8Array, b: Uint8Array): boolean {
@@ -484,6 +635,121 @@ export function verifySignedTransactionMessageIntegrity(
   lookupTables?: Record<string, string[]>,
 ): { ok: true } | { ok: false; reason: string } {
   if (bytesEqualExact(expectedMsgBytes, actualMsgBytes)) {
+    return { ok: true }
+  }
+  if (
+    expectedMsgBytes[0] === SOLANA_TX_V1_PREFIX ||
+    actualMsgBytes[0] === SOLANA_TX_V1_PREFIX
+  ) {
+    if (
+      expectedMsgBytes[0] !== SOLANA_TX_V1_PREFIX ||
+      actualMsgBytes[0] !== SOLANA_TX_V1_PREFIX
+    ) {
+      return { ok: false, reason: 'message version changed across v1 boundary' }
+    }
+    let expV1: DecodedV1Message
+    let actV1: DecodedV1Message
+    try {
+      expV1 = decodeV1Message(expectedMsgBytes)
+      actV1 = decodeV1Message(actualMsgBytes)
+    } catch (err) {
+      return {
+        ok: false,
+        reason: `failed to decode v1 message (${err instanceof Error ? err.message : String(err)})`,
+      }
+    }
+    if (
+      actV1.staticAccounts[0] !== expectedFeePayer ||
+      actV1.staticAccounts[0] !== expV1.staticAccounts[0]
+    ) {
+      return { ok: false, reason: 'fee payer was changed by wallet' }
+    }
+    if (
+      actV1.numReqSigs !== expV1.numReqSigs ||
+      actV1.numRoSigned !== expV1.numRoSigned
+    ) {
+      return { ok: false, reason: 'signer header was changed by wallet' }
+    }
+    for (let i = 0; i < expV1.numReqSigs; i++) {
+      if (actV1.staticAccounts[i] !== expV1.staticAccounts[i]) {
+        return { ok: false, reason: `signer #${i} was changed by wallet` }
+      }
+    }
+    const maxAllowedCu = Math.min(
+      MAX_SOLANA_CU_LIMIT,
+      Math.max(
+        expV1.computeUnitLimit !== undefined ? expV1.computeUnitLimit + 250_000 : 850_000,
+        850_000,
+      ),
+    )
+    if (
+      actV1.computeUnitLimit !== undefined &&
+      (actV1.computeUnitLimit < MIN_WALLET_SOLANA_CU_LIMIT || actV1.computeUnitLimit > maxAllowedCu)
+    ) {
+      return { ok: false, reason: `v1 computeUnitLimit out of bounds (${actV1.computeUnitLimit})` }
+    }
+    if (
+      actV1.priorityFeeLamports !== undefined &&
+      actV1.priorityFeeLamports > MAX_WALLET_PRIORITY_FEE_LAMPORTS
+    ) {
+      return {
+        ok: false,
+        reason: `v1 priority fee (${actV1.priorityFeeLamports.toString()} lamports) exceeds safety cap`,
+      }
+    }
+    if (actV1.heapSize !== undefined && actV1.heapSize > 256 * 1024) {
+      return { ok: false, reason: `v1 heapSize exceeds cap (${actV1.heapSize})` }
+    }
+    const expWritableKeys = new Set(expV1.accounts.filter((a) => a.isWritable).map((a) => a.key))
+    const expSignerKeys = new Set(expV1.accounts.filter((a) => a.isSigner).map((a) => a.key))
+    const expCore = expV1.instructions.map((ix) => ({
+      programKey: expV1.accounts[ix.programIdx]!.key,
+      accounts: ix.accountIndices.map((idx) => expV1.accounts[idx]!),
+      data: ix.data,
+    }))
+    let matchedIdx = 0
+    let lighthouseCount = 0
+    for (const ix of actV1.instructions) {
+      const prog = actV1.accounts[ix.programIdx]!
+      const accs = ix.accountIndices.map((idx) => actV1.accounts[idx]!)
+      if (prog.key === `pubkey:${LIGHTHOUSE_PROGRAM_ID_STR}`) {
+        lighthouseCount += 1
+        if (lighthouseCount > MAX_WALLET_LIGHTHOUSE_IXS || ix.data.byteLength === 0 || ix.data[0]! < 2) {
+          return { ok: false, reason: 'disallowed Lighthouse guard instruction in v1 transaction' }
+        }
+        for (const a of accs) {
+          if (a.isWritable && !expWritableKeys.has(a.key)) {
+            return { ok: false, reason: 'Lighthouse promoted an unexpected writable account' }
+          }
+          if (a.isSigner && !expSignerKeys.has(a.key)) {
+            return { ok: false, reason: 'Lighthouse added an unexpected signer account' }
+          }
+        }
+        continue
+      }
+      const nextExp = expCore[matchedIdx]
+      if (
+        !nextExp ||
+        prog.key !== nextExp.programKey ||
+        accs.length !== nextExp.accounts.length ||
+        !bytesEqualExact(ix.data, nextExp.data)
+      ) {
+        return { ok: false, reason: `v1 core instruction #${matchedIdx + 1} was altered by wallet` }
+      }
+      for (let j = 0; j < accs.length; j++) {
+        if (
+          accs[j]!.key !== nextExp.accounts[j]!.key ||
+          accs[j]!.isSigner !== nextExp.accounts[j]!.isSigner ||
+          accs[j]!.isWritable !== nextExp.accounts[j]!.isWritable
+        ) {
+          return { ok: false, reason: `v1 core instruction #${matchedIdx + 1} account #${j} altered` }
+        }
+      }
+      matchedIdx += 1
+    }
+    if (matchedIdx !== expCore.length) {
+      return { ok: false, reason: 'one or more v1 core instructions were removed by wallet' }
+    }
     return { ok: true }
   }
   const decoder = getCompiledTransactionMessageDecoder()
@@ -707,12 +973,16 @@ export async function signUtf8MessageWithWallet(
       'signMessage',
     )
   }
-  const msgBytes = utf8(message)
+  const expectedMsgBytes = utf8(message)
+  const expectedPubkeyBytes = new Uint8Array(connected.account.publicKey)
+  if (expectedPubkeyBytes.byteLength !== 32) {
+    throw new Error('Connected wallet account has invalid Ed25519 public key length')
+  }
   let results: Awaited<ReturnType<typeof feature.signMessage>>
   try {
     results = await feature.signMessage({
       account: connected.account,
-      message: msgBytes,
+      message: expectedMsgBytes.slice(),
     })
   } catch (err) {
     throw normalizeWalletError(err, connected.name, 'signMessage')
@@ -727,7 +997,7 @@ export async function signUtf8MessageWithWallet(
   }
   if (first.signedMessage) {
     const returnedMsg = new Uint8Array(first.signedMessage)
-    if (!bytesEqualExact(returnedMsg, msgBytes)) {
+    if (!bytesEqualExact(returnedMsg, expectedMsgBytes)) {
       throw normalizeWalletError(
         new Error('Wallet signed a different message than requested; vault unlock aborted'),
         connected.name,
@@ -735,8 +1005,7 @@ export async function signUtf8MessageWithWallet(
       )
     }
   }
-  const pubkeyBytes = new Uint8Array(connected.account.publicKey)
-  if (pubkeyBytes.byteLength !== 32 || !ed25519.verify(sig, msgBytes, pubkeyBytes)) {
+  if (!ed25519.verify(sig, expectedMsgBytes, expectedPubkeyBytes)) {
     throw new Error('Wallet returned an invalid Ed25519 signature for the connected public key')
   }
   return sig
@@ -796,8 +1065,47 @@ function buildComputeBudgetIxs(
 }
 
 /**
- * Compile a Solana v0 transaction using official `@solana/kit` message builders
- * for direct signing by Wallet Standard browser wallets (Phantom / Solflare / Backpack).
+ * Compile an unsigned Solana Transaction v1 (`0x81`, `<= 4,096 B`) wire payload with
+ * zero-filled signature slots for Wallet Standard Direct Self-Pay signing.
+ */
+export function compileDirectV1Transaction(params: {
+  feePayer: string
+  recentBlockhash: string
+  instructions: SolanaInstruction[]
+  computeUnitLimit?: number
+  priorityMicroLamportsPerCu?: bigint
+  heapSize?: number
+}): Uint8Array {
+  const cuLimit = Math.min(MAX_SOLANA_CU_LIMIT, Math.max(10_000, params.computeUnitLimit ?? 720_000))
+  const microLamports = params.priorityMicroLamportsPerCu ?? 10_000n
+  const priorityFeeLamports =
+    microLamports > 0n
+      ? (BigInt(cuLimit) * microLamports + 999_999n) / 1_000_000n
+      : 1_000n
+  const compiled = compileV1Message({
+    feePayer: base58Decode(params.feePayer),
+    recentBlockhash: base58Decode(params.recentBlockhash),
+    instructions: params.instructions.map((ix) => ({
+      programId: ix.programId,
+      accounts: ix.accounts,
+      data: ix.data,
+    })),
+    config: {
+      computeUnitLimit: cuLimit,
+      priorityFeeLamports,
+      ...(params.heapSize !== undefined ? { heapSize: params.heapSize } : {}),
+    },
+  })
+  const zeroSigs = Array.from({ length: compiled.numRequiredSignatures }, () => new Uint8Array(64))
+  return serializeV1Transaction(compiled, zeroSigs)
+}
+
+/**
+ * Compile a Solana Direct Self-Pay transaction for Wallet Standard browser wallets
+ * (Phantom / Solflare / Backpack). Uses v0 when the compiled wire packet fits within the
+ * legacy 1,232 B MTU, and automatically upgrades to Solana Transaction v1 (`0x81`, 4,096 B)
+ * whenever `forceV1` is true or a v2 payload (e.g., X-Wing capsule / RegisterKemKey /
+ * BLS12-381 ExecViaEscrow) exceeds 1,232 B.
  */
 export function compileKitV0Transaction(params: {
   feePayer: string
@@ -808,7 +1116,11 @@ export function compileKitV0Transaction(params: {
   priorityMicroLamportsPerCu?: bigint
   heapSize?: number
   lookupTables?: Record<string, string[]>
+  forceV1?: boolean
 }): Uint8Array {
+  if (params.forceV1) {
+    return compileDirectV1Transaction(params)
+  }
   const feePayerAddress: Address = address(params.feePayer)
   const budgetIxs =
     params.computeUnitLimit !== undefined
@@ -845,7 +1157,11 @@ export function compileKitV0Transaction(params: {
   }
 
   const compiled = compileTransaction(finalMessage)
-  return new Uint8Array(getTransactionEncoder().encode(compiled))
+  const v0Wire = new Uint8Array(getTransactionEncoder().encode(compiled))
+  if (v0Wire.byteLength > 1_232) {
+    return compileDirectV1Transaction(params)
+  }
+  return v0Wire
 }
 
 /**
@@ -870,9 +1186,22 @@ export async function signCompiledTransactionsWithWallet(
   }
   const chain: `${string}:${string}` =
     cluster === 'mainnet' ? SOLANA_MAINNET_CHAIN : SOLANA_DEVNET_CHAIN
+  const expectedPubkeyBytes = new Uint8Array(connected.account.publicKey)
+  if (expectedPubkeyBytes.byteLength !== 32) {
+    throw new Error('Connected wallet account has invalid Ed25519 public key length')
+  }
+  // Snapshot immutable copies BEFORE passing buffers to the wallet adapter so in-place
+  // mutation by an adapter cannot weaken post-sign message integrity verification.
+  const expectedSnapshots = unsignedTransactions.map((tx) => {
+    const snap = extractTxSignaturesAndMessage(tx.slice())
+    return {
+      sigCount: snap.signatures.length,
+      messageBytes: snap.messageBytes.slice(),
+    }
+  })
   const inputs = unsignedTransactions.map((transaction) => ({
     account: connected.account,
-    transaction,
+    transaction: transaction.slice(),
     chain,
   }))
   let signedOutputs: Awaited<ReturnType<typeof feature.signTransaction>>
@@ -886,15 +1215,14 @@ export async function signCompiledTransactionsWithWallet(
       `Wallet returned ${signedOutputs.length} signed transaction(s), expected ${unsignedTransactions.length}`,
     )
   }
-  const pubkeyBytes = new Uint8Array(connected.account.publicKey)
   const verified: Uint8Array[] = []
   for (let i = 0; i < signedOutputs.length; i++) {
     const signedWire = new Uint8Array(signedOutputs[i]!.signedTransaction)
-    const expected = extractTxSignaturesAndMessage(unsignedTransactions[i]!)
+    const expected = expectedSnapshots[i]!
     const actual = extractTxSignaturesAndMessage(signedWire)
-    if (actual.signatures.length !== expected.signatures.length) {
+    if (actual.signatures.length !== expected.sigCount) {
       throw new Error(
-        `Wallet modified transaction #${i + 1} signature count (${expected.signatures.length} -> ${actual.signatures.length}); broadcast aborted for safety`,
+        `Wallet modified transaction #${i + 1} signature count (${expected.sigCount} -> ${actual.signatures.length}); broadcast aborted for safety`,
       )
     }
     const integrity = verifySignedTransactionMessageIntegrity(
@@ -909,9 +1237,8 @@ export async function signCompiledTransactionsWithWallet(
       )
     }
     if (
-      pubkeyBytes.byteLength !== 32 ||
       !actual.signatures[0] ||
-      !ed25519.verify(actual.signatures[0], actual.messageBytes, pubkeyBytes)
+      !ed25519.verify(actual.signatures[0], actual.messageBytes, expectedPubkeyBytes)
     ) {
       throw new Error(
         `Wallet signature #${i + 1} failed Ed25519 verification against the connected fee payer`,
@@ -926,57 +1253,146 @@ export async function signCompiledTransactionsWithWallet(
  * Broadcast signed wire transactions sequentially through the Solana RPC Worker proxy
  * and wait for `confirmed` status on every transaction.
  */
+function extractPrimarySignatureFromWire(wire: Uint8Array): string {
+  if (wire.length < 65) return ''
+  let sigBytes: Uint8Array | null = null
+  if (wire[0] === SOLANA_TX_V1_PREFIX) {
+    // Solana Transaction v1 (0x81 / SIMD-0385): messageBytes followed by numRequiredSignatures * 64 B signatures.
+    const numSigs = wire[1] ?? 0
+    if (numSigs >= 1 && numSigs <= SOLANA_TX_V1_MAX_SIGNATURES && wire.length >= 42 + numSigs * 64) {
+      const start = wire.length - numSigs * 64
+      sigBytes = wire.subarray(start, start + 64)
+    }
+  } else {
+    // Legacy / v0 transaction: compact-u16 signature count followed by 64 B signatures.
+    const numSigs = wire[0] ?? 0
+    if (numSigs >= 1 && numSigs < 128 && wire.length >= 1 + numSigs * 64) {
+      sigBytes = wire.subarray(1, 65)
+    }
+  }
+  if (!sigBytes || sigBytes.every((b) => b === 0)) return ''
+  return base58Encode(sigBytes)
+}
+
+export interface DirectSendResult {
+  signature: string
+  slot: number
+  wireBytes: number
+  pending?: boolean
+}
+
+export class PartialBatchSendError extends Error {
+  readonly results: DirectSendResult[]
+  readonly failedIndex: number
+
+  constructor(message: string, results: DirectSendResult[], failedIndex: number) {
+    super(message)
+    this.name = 'PartialBatchSendError'
+    this.results = results
+    this.failedIndex = failedIndex
+  }
+}
+
 export async function sendAndConfirmSignedTransactions(
   cluster: SolanaCluster,
   signedTransactions: Uint8Array[],
   options?: {
     onProgress?: (idx: number, total: number, signature: string) => void
   },
-): Promise<Array<{ signature: string; slot: number; wireBytes: number; pending?: boolean }>> {
-  const results: Array<{
-    signature: string
-    slot: number
-    wireBytes: number
-    pending?: boolean
-  }> = []
+): Promise<DirectSendResult[]> {
+  const results: DirectSendResult[] = []
   for (let i = 0; i < signedTransactions.length; i++) {
     const wire = signedTransactions[i]
-    const sendRes = await fetch('/api/rpc/send', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        cluster,
-        transactionB64: toBase64(wire),
-      }),
-    })
+    const localSig = extractPrimarySignatureFromWire(wire)
+    let sendRes: Response
+    try {
+      sendRes = await fetch('/api/rpc/send', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          cluster,
+          transactionB64: toBase64(wire),
+        }),
+      })
+    } catch (networkErr) {
+      // Network drop / timeout after wallet signed: broadcast outcome is ambiguous, so surface the
+      // deterministic signature as pending rather than letting the user accidentally double-submit.
+      if (localSig) {
+        options?.onProgress?.(i, signedTransactions.length, localSig)
+        results.push({
+          signature: localSig,
+          slot: 0,
+          wireBytes: wire.length,
+          pending: true,
+        })
+        continue
+      }
+      throw networkErr
+    }
     const rawJson: unknown = await sendRes.json().catch(() => null)
     const sendJson = (rawJson && typeof rawJson === 'object' ? rawJson : {}) as {
       signature?: string
       slot?: number
       timedOut?: boolean
+      broadcasted?: boolean
+      code?: string
       error?: string
     }
-    const sig = typeof sendJson.signature === 'string' ? sendJson.signature.trim() : ''
-    if (sendRes.status === 504 && sendJson.timedOut === true && sig) {
-      options?.onProgress?.(i, signedTransactions.length, sig)
+    const serverSig = typeof sendJson.signature === 'string' ? sendJson.signature.trim() : ''
+    // Local signature extracted from the signed wire bytes is always the canonical tx identity.
+    const canonicalSig = localSig || serverSig
+    const isPreBroadcastRejection =
+      sendJson.broadcasted === false ||
+      sendJson.code === 'RPC_CLUSTER_MISMATCH' ||
+      sendJson.code === 'SCREENING_UNAVAILABLE' ||
+      sendJson.code === 'RPC_UNCONFIGURED' ||
+      sendJson.code === 'RPC_AUTH_FAILED' ||
+      sendJson.code === 'POLICY_DENIED'
+    if (
+      !isPreBroadcastRejection &&
+      (sendRes.status >= 500 || (sendRes.status === 504 && sendJson.timedOut === true)) &&
+      canonicalSig
+    ) {
+      options?.onProgress?.(i, signedTransactions.length, canonicalSig)
       results.push({
-        signature: sig,
+        signature: canonicalSig,
         slot: 0,
         wireBytes: wire.length,
         pending: true,
       })
       continue
     }
-    if (!sendRes.ok || !sig) {
+    if (!sendRes.ok || !canonicalSig) {
       const baseMsg =
         (typeof sendJson.error === 'string' && sendJson.error.trim()) ||
         `Transaction #${i + 1} failed to send (HTTP ${sendRes.status})`
-      throw new Error(sig && !baseMsg.includes(sig) ? `${baseMsg} (tx ${sig})` : baseMsg)
+      const msg =
+        canonicalSig && !baseMsg.includes(canonicalSig) ? `${baseMsg} (tx ${canonicalSig})` : baseMsg
+      if (results.length > 0) {
+        throw new PartialBatchSendError(msg, [...results], i)
+      }
+      throw new Error(msg)
     }
-    options?.onProgress?.(i, signedTransactions.length, sig)
+    const confirmedSlot =
+      typeof sendJson.slot === 'number' && Number.isSafeInteger(sendJson.slot) && sendJson.slot > 0
+        ? sendJson.slot
+        : 0
+    const sigMatches = Boolean(serverSig && (!localSig || serverSig === localSig))
+    if (!sigMatches || confirmedSlot <= 0) {
+      // Never mark confirmed on empty/204/mismatched/slot=0 responses: surface as pending using localSig.
+      options?.onProgress?.(i, signedTransactions.length, canonicalSig)
+      results.push({
+        signature: canonicalSig,
+        slot: 0,
+        wireBytes: wire.length,
+        pending: true,
+      })
+      continue
+    }
+    options?.onProgress?.(i, signedTransactions.length, canonicalSig)
     results.push({
-      signature: sig,
-      slot: typeof sendJson.slot === 'number' ? sendJson.slot : 0,
+      signature: canonicalSig,
+      slot: confirmedSlot,
       wireBytes: wire.length,
     })
   }

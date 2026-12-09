@@ -1,29 +1,42 @@
 /**
- * Standalone browser Web Worker for Audren BN254 Groth16 proving (`@audren-xyz/sdk/prover-worker.js`).
+ * Standalone browser Web Worker for Audren v2 BLS12-381 Groth16 proving
+ * (`@audren-xyz/sdk/prover-worker.js`).
  *
- * - Verifies exact byte length AND SHA-256 of both `audren_circuits.wasm` and `audren_joinsplit.pk`
- *   before instantiating WebAssembly (fails closed on mismatch or truncated fetch).
- * - Optionally caches verified WASM + PK bytes in `CacheStorage` with graceful fallback when
- *   `caches` is unavailable (opaque origins, Private Browsing, restricted WebViews).
- * - Keeps the deserialized proving key warm in WASM RAM across proofs so the main UI thread stays
- *   responsive during 17,861-R1CS proving, and scrubs witness/seed/scratch buffers in `finally`.
+ * - Verifies exact byte length AND SHA-256 of `audren_circuits.wasm` and `audren_joinsplit.upk`
+ *   (or compressed `audren_joinsplit.pk`) before instantiating WebAssembly.
+ * - Optionally caches verified WASM + UPK/PK bytes in `CacheStorage` with graceful fallback.
+ * - Keeps the deserialized BLS12-381 proving key warm in WASM RAM across proofs (`~3.7 s` warm,
+ *   `< 105 MiB` linear memory) and scrubs all witness/seed buffers in `finally`.
  */
 
 import {
   CANONICAL_PK_BYTES,
   CANONICAL_PK_SHA256,
+  CANONICAL_UPK_BYTES,
+  CANONICAL_UPK_SHA256,
   CANONICAL_WASM_BYTES,
   CANONICAL_WASM_SHA256,
   PROVE_OUTPUT_BYTES,
+  WASM_ABI_VERSION,
   WITNESS_TOTAL_BYTES,
 } from './constants.js';
 
 interface WasmProverExports {
   memory: WebAssembly.Memory;
+  wasm_abi_version(): number;
+  wasm_witness_len(): number;
+  wasm_prove_output_len(): number;
   wasm_alloc(size: number): number;
   wasm_dealloc(ptr: number, size: number): void;
   wasm_load_pk_compressed(ptr: number, len: number): number;
-  wasm_prove_joinsplit(wPtr: number, wLen: number, sPtr: number, oPtr: number): number;
+  wasm_load_pk_uncompressed(ptr: number, len: number): number;
+  wasm_prove_joinsplit(
+    wPtr: number,
+    wLen: number,
+    sPtr: number,
+    oPtr: number,
+    oLen: number,
+  ): number;
 }
 
 interface ReadyHandle {
@@ -42,16 +55,14 @@ interface WorkerRequestMsg {
 }
 
 const DEFAULT_WASM_URL = `/wasm/audren_circuits.wasm?v=${CANONICAL_WASM_SHA256.slice(0, 8)}`;
-const DEFAULT_PK_URL = `/wasm/audren_joinsplit.pk?v=${CANONICAL_PK_SHA256.slice(0, 8)}`;
-const DEFAULT_CACHE_NAME = 'audren-prover-v1';
+const DEFAULT_PK_URL = `/wasm/audren_joinsplit.upk?v=${CANONICAL_UPK_SHA256.slice(0, 8)}`;
+const DEFAULT_CACHE_NAME = 'audren-prover-v2';
 
 let readyPromise: Promise<ReadyHandle> | null = null;
 
 function bytesToHex(bytes: Uint8Array): string {
   let out = '';
-  for (let i = 0; i < bytes.byteLength; i++) {
-    out += bytes[i]!.toString(16).padStart(2, '0');
-  }
+  for (let i = 0; i < bytes.byteLength; i++) out += bytes[i]!.toString(16).padStart(2, '0');
   return out;
 }
 
@@ -64,7 +75,8 @@ async function sha256Hex(bytes: Uint8Array): Promise<string> {
 
 async function openCacheSafe(cacheName: string | false | undefined): Promise<Cache | null> {
   if (cacheName === false) return null;
-  const name = typeof cacheName === 'string' && cacheName.trim() ? cacheName.trim() : DEFAULT_CACHE_NAME;
+  const name =
+    typeof cacheName === 'string' && cacheName.trim() ? cacheName.trim() : DEFAULT_CACHE_NAME;
   try {
     if (typeof globalThis.caches === 'undefined' || !globalThis.caches?.open) return null;
     return await globalThis.caches.open(name);
@@ -73,58 +85,93 @@ async function openCacheSafe(cacheName: string | false | undefined): Promise<Cac
   }
 }
 
-async function fetchVerifiedArtifact(
-  url: string,
-  expectedBytes: number,
-  expectedSha256: string,
-  label: string,
-  cache: Cache | null,
-): Promise<ArrayBuffer> {
+async function fetchVerifiedWasm(url: string, cache: Cache | null): Promise<ArrayBuffer> {
   if (cache) {
     try {
       const cached = await cache.match(url);
       if (cached && cached.ok) {
         const buf = await cached.arrayBuffer();
         const bytes = new Uint8Array(buf);
-        if (bytes.byteLength === expectedBytes && (await sha256Hex(bytes)) === expectedSha256) {
+        if (bytes.byteLength === CANONICAL_WASM_BYTES && (await sha256Hex(bytes)) === CANONICAL_WASM_SHA256) {
           return buf;
         }
         await cache.delete(url).catch(() => {});
       }
     } catch {
-      // Cache read failure must never block network fallback.
+      // fallback to network
     }
   }
-
   const res = await fetch(url);
-  if (!res.ok) {
-    throw new Error(`Failed to fetch ${label}: HTTP ${res.status}`);
-  }
+  if (!res.ok) throw new Error(`Failed to fetch Audren WASM prover: HTTP ${res.status}`);
   const buf = await res.arrayBuffer();
   const bytes = new Uint8Array(buf);
-  if (bytes.byteLength !== expectedBytes) {
-    throw new Error(
-      `${label} size mismatch: got ${bytes.byteLength} B, expected ${expectedBytes} B`,
-    );
+  if (bytes.byteLength !== CANONICAL_WASM_BYTES) {
+    throw new Error(`Audren WASM size mismatch: got ${bytes.byteLength} B, expected ${CANONICAL_WASM_BYTES} B`);
   }
   const digest = await sha256Hex(bytes);
-  if (digest !== expectedSha256) {
-    throw new Error(`${label} SHA-256 mismatch: got ${digest}, expected ${expectedSha256}`);
+  if (digest !== CANONICAL_WASM_SHA256) {
+    throw new Error(`Audren WASM SHA-256 mismatch: got ${digest}`);
   }
-
   if (cache) {
     try {
       await cache.put(
         url,
-        new Response(buf.slice(0), {
-          headers: { 'content-type': 'application/octet-stream' },
-        }),
+        new Response(buf.slice(0), { headers: { 'content-type': 'application/wasm' } }),
       );
     } catch {
-      // Quota / opaque-origin cache write failure is non-fatal.
+      // non-fatal
     }
   }
   return buf;
+}
+
+async function fetchVerifiedPk(
+  url: string,
+  cache: Cache | null,
+): Promise<{ buf: ArrayBuffer; uncompressed: boolean }> {
+  const verify = async (buf: ArrayBuffer): Promise<boolean | null> => {
+    const bytes = new Uint8Array(buf);
+    if (bytes.byteLength === CANONICAL_UPK_BYTES) {
+      return (await sha256Hex(bytes)) === CANONICAL_UPK_SHA256 ? true : null;
+    }
+    if (bytes.byteLength === CANONICAL_PK_BYTES) {
+      return (await sha256Hex(bytes)) === CANONICAL_PK_SHA256 ? false : null;
+    }
+    return null;
+  };
+  if (cache) {
+    try {
+      const cached = await cache.match(url);
+      if (cached && cached.ok) {
+        const buf = await cached.arrayBuffer();
+        const kind = await verify(buf);
+        if (kind !== null) return { buf, uncompressed: kind };
+        await cache.delete(url).catch(() => {});
+      }
+    } catch {
+      // fallback to network
+    }
+  }
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Failed to fetch Audren ceremony PK: HTTP ${res.status}`);
+  const buf = await res.arrayBuffer();
+  const kind = await verify(buf);
+  if (kind === null) {
+    throw new Error(
+      `Audren ceremony PK size/SHA-256 mismatch (got ${buf.byteLength} B; expected ${CANONICAL_UPK_BYTES} B .upk or ${CANONICAL_PK_BYTES} B .pk)`,
+    );
+  }
+  if (cache) {
+    try {
+      await cache.put(
+        url,
+        new Response(buf.slice(0), { headers: { 'content-type': 'application/octet-stream' } }),
+      );
+    } catch {
+      // non-fatal
+    }
+  }
+  return { buf, uncompressed: kind };
 }
 
 async function initWasmProver(
@@ -133,25 +180,30 @@ async function initWasmProver(
   cacheName: string | false | undefined,
 ): Promise<ReadyHandle> {
   const cache = await openCacheSafe(cacheName);
-  const [wasmBuf, pkBuf] = await Promise.all([
-    fetchVerifiedArtifact(wasmUrl, CANONICAL_WASM_BYTES, CANONICAL_WASM_SHA256, 'Audren WASM prover', cache),
-    fetchVerifiedArtifact(pkUrl, CANONICAL_PK_BYTES, CANONICAL_PK_SHA256, 'Audren ceremony PK', cache),
+  const [wasmBuf, pkRes] = await Promise.all([
+    fetchVerifiedWasm(wasmUrl, cache),
+    fetchVerifiedPk(pkUrl, cache),
   ]);
-  const pkBytes = new Uint8Array(pkBuf);
+  const pkBytes = new Uint8Array(pkRes.buf);
   const { instance } = await WebAssembly.instantiate(wasmBuf, {});
   const exports = instance.exports as unknown as WasmProverExports;
+  if (
+    exports.wasm_abi_version() !== WASM_ABI_VERSION ||
+    exports.wasm_witness_len() !== WITNESS_TOTAL_BYTES ||
+    exports.wasm_prove_output_len() !== PROVE_OUTPUT_BYTES
+  ) {
+    throw new Error('WASM prover ABI version mismatch');
+  }
   let pkPtr = 0;
   let deallocFailed = false;
   try {
     pkPtr = exports.wasm_alloc(pkBytes.byteLength);
-    if (!pkPtr) {
-      throw new Error('wasm_alloc returned null pointer for proving key');
-    }
+    if (!pkPtr) throw new Error('wasm_alloc returned null pointer for proving key');
     new Uint8Array(exports.memory.buffer, pkPtr, pkBytes.byteLength).set(pkBytes);
-    const rc = exports.wasm_load_pk_compressed(pkPtr, pkBytes.byteLength);
-    if (rc !== 0) {
-      throw new Error(`wasm_load_pk_compressed failed with code ${rc}`);
-    }
+    const rc = pkRes.uncompressed
+      ? exports.wasm_load_pk_uncompressed(pkPtr, pkBytes.byteLength)
+      : exports.wasm_load_pk_compressed(pkPtr, pkBytes.byteLength);
+    if (rc !== 0) throw new Error(`WASM proving key load failed with code ${rc}`);
   } finally {
     if (pkPtr) {
       try {
@@ -169,11 +221,12 @@ async function initWasmProver(
   return { exports, poisoned: false };
 }
 
-function invalidateReady(targetPromise: Promise<ReadyHandle> | null, handle: ReadyHandle | null): void {
+function invalidateReady(
+  targetPromise: Promise<ReadyHandle> | null,
+  handle: ReadyHandle | null,
+): void {
   if (handle) handle.poisoned = true;
-  if (targetPromise && readyPromise === targetPromise) {
-    readyPromise = null;
-  }
+  if (targetPromise && readyPromise === targetPromise) readyPromise = null;
 }
 
 function ensureReady(
@@ -198,172 +251,153 @@ function ensureReady(
 function scrubBytes(val: unknown): void {
   if (!val) return;
   try {
-    if (val instanceof Uint8Array) {
-      if (val.byteLength > 0) val.fill(0);
-    } else if (val instanceof ArrayBuffer) {
-      if (val.byteLength > 0) new Uint8Array(val).fill(0);
-    } else if (ArrayBuffer.isView(val) && val.byteLength > 0) {
-      new Uint8Array(val.buffer, val.byteOffset, val.byteLength).fill(0);
-    }
+    if (val instanceof Uint8Array) val.fill(0);
+    else if (val instanceof ArrayBuffer) new Uint8Array(val).fill(0);
   } catch {
-    // Ignore detached or non-writable buffer views.
+    // ignore detached
   }
 }
 
-type WorkerGlobal = {
-  addEventListener: (type: 'message', listener: (ev: MessageEvent<WorkerRequestMsg>) => void) => void;
-  postMessage: (message: unknown, transfer?: Transferable[]) => void;
+function toBytesStrict(val: Uint8Array | ArrayBuffer | undefined, label: string): Uint8Array {
+  if (val instanceof Uint8Array) return val;
+  if (val instanceof ArrayBuffer) return new Uint8Array(val);
+  throw new Error(`${label} must be a Uint8Array or ArrayBuffer`);
+}
+
+const workerScope = globalThis as unknown as {
+  onmessage: ((ev: MessageEvent<WorkerRequestMsg>) => void) | null;
+  postMessage(message: unknown, transfer?: Transferable[]): void;
 };
 
-const workerSelf = globalThis as unknown as WorkerGlobal;
+workerScope.onmessage = async (ev: MessageEvent<WorkerRequestMsg>) => {
+  const msg = ev.data;
+  if (!msg || typeof msg !== 'object' || typeof msg.id !== 'number') return;
 
-if (typeof workerSelf.addEventListener === 'function' && typeof workerSelf.postMessage === 'function') {
-  workerSelf.addEventListener('message', async (event: MessageEvent<WorkerRequestMsg>) => {
-    const data = (event?.data ?? {}) as WorkerRequestMsg;
-    const id = data.id;
+  if (msg.type === 'warm') {
     try {
-      if (data.type === 'warm') {
-        const p = ensureReady(data.wasmUrl, data.pkUrl, data.cacheName);
-        const h = await p;
-        if (h.poisoned) {
-          invalidateReady(p, h);
-          await ensureReady(data.wasmUrl, data.pkUrl, data.cacheName);
+      await ensureReady(msg.wasmUrl, msg.pkUrl, msg.cacheName);
+      workerScope.postMessage({ id: msg.id, ok: true });
+    } catch (err) {
+      workerScope.postMessage({
+        id: msg.id,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return;
+  }
+
+  if (msg.type === 'prove') {
+    let targetPromise: Promise<ReadyHandle> | null = null;
+    let handle: ReadyHandle | null = null;
+    let witnessBytes: Uint8Array | null = null;
+    let seedBytes: Uint8Array | null = null;
+    let wPtr = 0;
+    let sPtr = 0;
+    let oPtr = 0;
+
+    try {
+      witnessBytes = toBytesStrict(msg.witnessBytes, 'witnessBytes');
+      if (witnessBytes.byteLength !== WITNESS_TOTAL_BYTES) {
+        throw new Error(
+          `Expected ${WITNESS_TOTAL_BYTES}-byte witness, got ${witnessBytes.byteLength}`,
+        );
+      }
+      if (msg.seed32 !== undefined) {
+        seedBytes = toBytesStrict(msg.seed32, 'seed32');
+        if (seedBytes.byteLength !== 32 || seedBytes.every((b) => b === 0)) {
+          throw new Error('seed32 must be a non-zero 32-byte Uint8Array');
         }
-        workerSelf.postMessage({ id, ok: true });
-        return;
+      } else {
+        const rnd = new Uint8Array(32);
+        do {
+          globalThis.crypto.getRandomValues(rnd);
+        } while (rnd.every((b) => b === 0));
+        seedBytes = rnd;
       }
 
-      if (data.type === 'prove') {
-        let handlePromise: Promise<ReadyHandle> | null = null;
-        let handle: ReadyHandle | null = null;
-        let exports: WasmProverExports | null = null;
-        let witnessBytes: Uint8Array | null = null;
-        let seed: Uint8Array | null = null;
-        let wPtr = 0;
-        let sPtr = 0;
-        let oPtr = 0;
-        let raw: Uint8Array;
-        let elapsedMs = 0;
-        try {
-          if (data.witnessBytes instanceof Uint8Array) {
-            witnessBytes = data.witnessBytes;
-          } else if (data.witnessBytes instanceof ArrayBuffer) {
-            witnessBytes = new Uint8Array(data.witnessBytes);
-          } else {
-            throw new RangeError('witnessBytes must be a Uint8Array or ArrayBuffer');
-          }
-          if (witnessBytes.byteLength !== WITNESS_TOTAL_BYTES) {
-            throw new RangeError(
-              `Expected ${WITNESS_TOTAL_BYTES}-byte witness, got ${witnessBytes.byteLength}`,
-            );
-          }
-          if (data.seed32 === undefined) {
-            seed = globalThis.crypto.getRandomValues(new Uint8Array(32));
-          } else if (data.seed32 instanceof Uint8Array && data.seed32.byteLength === 32) {
-            seed = data.seed32;
-          } else if (data.seed32 instanceof ArrayBuffer && data.seed32.byteLength === 32) {
-            seed = new Uint8Array(data.seed32);
-          } else {
-            throw new RangeError(
-              `seed32 must be a 32-byte Uint8Array or ArrayBuffer, got ${data.seed32 instanceof Uint8Array || data.seed32 instanceof ArrayBuffer ? `${data.seed32.byteLength} bytes` : typeof data.seed32}`,
-            );
-          }
+      targetPromise = ensureReady(msg.wasmUrl, msg.pkUrl, msg.cacheName);
+      handle = await targetPromise;
+      if (handle.poisoned) {
+        invalidateReady(targetPromise, handle);
+        targetPromise = ensureReady(msg.wasmUrl, msg.pkUrl, msg.cacheName);
+        handle = await targetPromise;
+      }
 
-          handlePromise = ensureReady(data.wasmUrl, data.pkUrl, data.cacheName);
-          handle = await handlePromise;
-          if (handle.poisoned) {
-            invalidateReady(handlePromise, handle);
-            handlePromise = ensureReady(data.wasmUrl, data.pkUrl, data.cacheName);
-            handle = await handlePromise;
-            if (handle.poisoned) {
-              throw new Error('WASM prover instance is poisoned');
-            }
-          }
-          exports = handle.exports;
+      const exp = handle.exports;
+      const t0 = performance.now();
+      wPtr = exp.wasm_alloc(WITNESS_TOTAL_BYTES);
+      sPtr = exp.wasm_alloc(32);
+      oPtr = exp.wasm_alloc(PROVE_OUTPUT_BYTES);
+      if (!wPtr || !sPtr || !oPtr) {
+        invalidateReady(targetPromise, handle);
+        throw new Error('wasm_alloc failed inside prover worker');
+      }
+      new Uint8Array(exp.memory.buffer, wPtr, WITNESS_TOTAL_BYTES).set(witnessBytes);
+      new Uint8Array(exp.memory.buffer, sPtr, 32).set(seedBytes);
+      const rc = exp.wasm_prove_joinsplit(wPtr, WITNESS_TOTAL_BYTES, sPtr, oPtr, PROVE_OUTPUT_BYTES);
+      if (rc !== 0) {
+        throw new Error(`wasm_prove_joinsplit failed with code ${rc}`);
+      }
+      const outCopy = new Uint8Array(exp.memory.buffer, oPtr, PROVE_OUTPUT_BYTES).slice();
+      const elapsedMs = performance.now() - t0;
 
-          const t0 = globalThis.performance.now();
-          wPtr = exports.wasm_alloc(WITNESS_TOTAL_BYTES);
-          sPtr = exports.wasm_alloc(32);
-          oPtr = exports.wasm_alloc(PROVE_OUTPUT_BYTES);
-          if (!wPtr || !sPtr || !oPtr) {
-            invalidateReady(handlePromise, handle);
-            throw new Error('wasm_alloc returned null pointer for proveJoinsplit');
-          }
-          new Uint8Array(exports.memory.buffer, wPtr, WITNESS_TOTAL_BYTES).set(witnessBytes);
-          new Uint8Array(exports.memory.buffer, sPtr, 32).set(seed);
-          const rc = exports.wasm_prove_joinsplit(wPtr, WITNESS_TOTAL_BYTES, sPtr, oPtr);
-          if (rc === -6) {
-            throw new Error('Groth16 witness failed off-chain R1CS verification (rc=-6)');
-          }
-          if (rc !== 0) {
-            throw new Error(`wasm_prove_joinsplit failed with code ${rc}`);
-          }
-          raw = new Uint8Array(exports.memory.buffer, oPtr, PROVE_OUTPUT_BYTES).slice();
-          elapsedMs = Math.round(globalThis.performance.now() - t0);
-        } catch (proveErr) {
-          if (proveErr instanceof WebAssembly.RuntimeError) {
-            invalidateReady(handlePromise, handle);
-          }
-          throw proveErr;
-        } finally {
-          if (exports && oPtr) {
-            try {
-              new Uint8Array(exports.memory.buffer, oPtr, PROVE_OUTPUT_BYTES).fill(0);
-              exports.wasm_dealloc(oPtr, PROVE_OUTPUT_BYTES);
-            } catch {
-              invalidateReady(handlePromise, handle);
-            }
-          }
-          if (exports && sPtr) {
-            try {
-              new Uint8Array(exports.memory.buffer, sPtr, 32).fill(0);
-              exports.wasm_dealloc(sPtr, 32);
-            } catch {
-              invalidateReady(handlePromise, handle);
-            }
-          }
-          if (exports && wPtr) {
-            try {
-              new Uint8Array(exports.memory.buffer, wPtr, WITNESS_TOTAL_BYTES).fill(0);
-              exports.wasm_dealloc(wPtr, WITNESS_TOTAL_BYTES);
-            } catch {
-              invalidateReady(handlePromise, handle);
-            }
-          }
-          scrubBytes(seed);
-          scrubBytes(data.seed32);
-          scrubBytes(witnessBytes);
-          scrubBytes(data.witnessBytes);
-        }
-
-        const result = {
-          proof192: raw.slice(0, 192),
-          nf0: raw.slice(192, 224),
-          nf1: raw.slice(224, 256),
-          cm0: raw.slice(256, 288),
-          cm1: raw.slice(288, 320),
-          cm2: raw.slice(320, 352),
-          publicInputHash: raw.slice(352, 384),
-        };
-        workerSelf.postMessage({ id, ok: true, result, elapsedMs }, [
+      const result = {
+        proof192: outCopy.slice(0, 192),
+        nf0: outCopy.slice(192, 224),
+        nf1: outCopy.slice(224, 256),
+        cm0: outCopy.slice(256, 288),
+        cm1: outCopy.slice(288, 320),
+        cm2: outCopy.slice(320, 352),
+        bInner: outCopy.slice(352, 384),
+        execPre: outCopy.slice(384, 416),
+        outPre: outCopy.slice(416, 448),
+        rfdPre: outCopy.slice(448, 480),
+      };
+      workerScope.postMessage(
+        { id: msg.id, ok: true, result, elapsedMs },
+        [
           result.proof192.buffer,
           result.nf0.buffer,
           result.nf1.buffer,
           result.cm0.buffer,
           result.cm1.buffer,
           result.cm2.buffer,
-          result.publicInputHash.buffer,
-        ]);
-        return;
-      }
-
-      throw new Error(`Unsupported prover worker message type: ${String((data as { type?: unknown }).type)}`);
+          result.bInner.buffer,
+          result.execPre.buffer,
+          result.outPre.buffer,
+          result.rfdPre.buffer,
+        ],
+      );
     } catch (err) {
-      workerSelf.postMessage({
-        id,
+      if (err instanceof WebAssembly.RuntimeError) {
+        invalidateReady(targetPromise, handle);
+      }
+      workerScope.postMessage({
+        id: msg.id,
         ok: false,
         error: err instanceof Error ? err.message : String(err),
       });
+    } finally {
+      scrubBytes(witnessBytes ?? msg.witnessBytes);
+      scrubBytes(seedBytes ?? msg.seed32);
+      if (handle) {
+        const exp = handle.exports;
+        for (const [ptr, len] of [
+          [wPtr, WITNESS_TOTAL_BYTES],
+          [sPtr, 32],
+          [oPtr, PROVE_OUTPUT_BYTES],
+        ] as const) {
+          if (ptr) {
+            try {
+              new Uint8Array(exp.memory.buffer, ptr, len).fill(0);
+              exp.wasm_dealloc(ptr, len);
+            } catch {
+              invalidateReady(targetPromise, handle);
+            }
+          }
+        }
+      }
     }
-  });
-}
+  }
+};

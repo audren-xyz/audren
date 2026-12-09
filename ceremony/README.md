@@ -1,119 +1,59 @@
-# Audren BN254 Groth16 Trusted Setup Ceremony
+# Audren v2 BLS12-381 Groth16 Trusted Setup Ceremony
 
-This directory publishes the verifiable transcript and artifacts for the **Audren** `JoinSplit4AryCircuit` (`17,861` R1CS constraints, `2^15 = 32,768` BN254 FFT domain, 4-ary Depth-20 global MASP, 16-lane-capable, `192 B` Groth16 proof).
+This directory publishes the verifiable transcript and frozen artifacts for the **Audren v2** `JoinSplitRedundantForestCircuit` (unified `H = 26` Regular Redundant Binary Forest, `52` pre-accumulated peaks + `17` direct scalars = `69` public inputs, `27,166` R1CS constraints, `27,146` witnesses, `70` instance variables, `2^15 = 32,768` BLS12-381 FFT domain, `192 B` compressed Groth16 proof, zero BN254).
 
 ## Cryptographic Provenance & Honest Disclosure
 
-Audren's Groth16 proving and verifying keys are derived from a two-phase BGM17 ceremony:
+Audren v2's BLS12-381 Groth16 proving and verifying keys are derived from a two-phase BGM17 ceremony over official Zcash Powers of Tau:
 
 | Phase | Source / Parameters | Integrity Digest |
 |---|---|---|
-| **Phase 1 (Universal Powers of Tau)** | Official **Hermez Perpetual Powers of Tau** (`powersOfTau28_hez_final_15.ptau`, **54 public contributions plus a beacon**, `37,831,832 B`) | BLAKE2b-512: `982372c867d229c236091f767e703253249a9b432c1710b4f326306bfa2428a17b06240359606cfe4d580b10a5a1f63fbed499527069c18ae17060472969ae6e`<br/>SHA-256: `3ef2ecc5b75d687048cf2d59195119b42fb07c5af639c5f283d84bfa69829e7f` |
-| **Phase 2 Init (`phase2_0000.pk`)** | Deterministic `ark-groth16 0.5.0` `LibsnarkReduction` QAP mapping over frozen `JoinSplit4AryCircuit` | SHA-256: `c26cc7f794c3872dee8e8e0fbd62148fab650168ac214628987db91fdaec44ce` |
-| **Phase 2 Step #1** | `audren_phase2_contribution_01` (OS CSPRNG `delta_1`, volatile-zeroized, Schnorr PoK + full BN254 pairing & RLC checks) | SHA-256: `6a72472ade6693afbf77435ce7389cc73dec28a22a67805888117fdec86040ae` |
-| **Phase 2 Step #2** | `audren_phase2_contribution_02` (OS CSPRNG `delta_2`, volatile-zeroized, Schnorr PoK + full BN254 pairing & RLC checks) | SHA-256: `2adbef1d597f42d19b637bd2e0e128c15371107fd85fc69d280abf70abd04273` |
-| **Phase 2 Final Beacon** | Live **drand Quicknet** round `#34194203` (`32cfabece8d0d96c52111336e048c9915d02ac8d68fe0cd850c906efa8ced63e`) + **Solana Mainnet** finalized slot `472705896` (`DgJUj8Wfu8R6XLTae3PZuQYXhdgAG8hN3g1NyaR3cxHr`) + `2^20` (`1,048,576`) sequential SHA-256 delay iterations | Final `audren_joinsplit.pk` (`3,927,280 B`) SHA-256:<br/>`2b22603e466c79b6710e01898dc8b458b09a3ee905b25db996f0c59e76187ee4` |
+| **Phase 1 (Universal Powers of Tau)** | Official **Zcash Powers of Tau** (`phase1radix2m15`, **87 public contributors + #88 Bitcoin block beacon**, `18,874,656 B`) | BLAKE2b-512: `6b28393195ebe14391e1e4f5d250b8321bb9d05b0ebabd5762494e68172ceaea4aaeea10e93d3cc036da12d6a813c3533e70576b2cc22f9cdd52446fdf8707db`<br/>SHA-256: `90a4fdbad4714f3126cd3665f6e229d935813c6d60f990c8e9b879ed16ddf933` |
+| **Frozen Circuit R1CS** | `JoinSplitRedundantForestCircuit` (`27,166` constraints, `27,146` witnesses, `70` instance vars, `N = 32,768`) | R1CS Matrix SHA-256: `9ea788f7ca2770a5a2b462ecc8455f638bf4ec9dd8db05c2eab963888694d2cd` |
+| **Phase 2 Init (`phase2_0000.pk`)** | Deterministic `ark-groth16 0.5.0` QAP mapping from `phase1radix2m15` over frozen circuit | SHA-256: `bc8ce553f82a42936033536cbdeb564a26157a7393af58775381b1e3827048ae` |
+| **Phase 2 Step #1** | `audren_v2_contributor_1` (OS CSPRNG + entropy file, branchless Fermat point normalization, hedged Schnorr PoK + BLS12-381 pairings) | SHA-256: `47bd2996760434538d0290816604532bfb3d55ff8f009ec98033454f90882eae` |
+| **Phase 2 Step #2** | `audren_v2_contributor_2` (OS CSPRNG + entropy file, branchless Fermat point normalization, hedged Schnorr PoK + BLS12-381 pairings) | SHA-256: `454ee840b438b4e4b8312b28b8265ad95a9102976230dac9649542165b6023ca` |
+| **Phase 2 Step #3** | `audren_v2_contributor_3` (OS CSPRNG + entropy file, branchless Fermat point normalization, hedged Schnorr PoK + BLS12-381 pairings) | SHA-256: `0af2190e5864ec23028949a6c46237d8a29522826e0847142935b8d0819693bf` |
+| **Phase 2 Final Beacon** | Live **drand Quicknet** round `#34658371` (RFC 9380 BLS12-381 signature verified offline) + **Solana Mainnet** finalized slot `479205145` (`9UVQFJECE1pqSw3yTZptdzhkh8ykW6ahqxr4ZVAwLzEk`) + `2^20` (`1,048,576`) sequential SHA-256 delay iterations | Compressed `audren_joinsplit.pk` (`8,105,136 B`):<br/>`1ce92006cbe487e55395b194f409496e98abc9f4faf5e7935b31ffcb7747b3f6`<br/>Uncompressed `audren_joinsplit.upk` (`16,210,224 B`):<br/>`4a4eb5d81f9d5fef7e02afdbbb14f18be4e2c314cc64723753a2b90a82a0bf09` |
 
-> **Transparency note:** Phase 1 inherits toxic-waste security from the **54 public contributions plus a beacon** in the Hermez Perpetual Powers of Tau. Phase 2 uses zeroized OS-CSPRNG contributions plus a publicly verifiable drand Quicknet and Solana Mainnet finality beacon; the initial Phase-2 contributions were generated by the Audren release environment. Because both Phase-2 contributions came from Audren, Phase-2 soundness relies on Audren having destroyed those secrets until an independent contributor joins. Additional independent community Phase-2 contributions remain open via `ceremony contribute` below. The BPF upgrade authority stays mutable during pre-audit releases; any decision to revoke it will be announced separately.
->
-> **Erratum & Frozen `vk_generated.rs` Warning:** Both `ceremony/transcript.json` and `program/src/vk_generated.rs` are frozen v1.2.0/v1.3.0 release assets that record Phase 1 as `71+` contributors (`powersOfTau28_hez_final_15.ptau` actually has 54 contributions plus a beacon). `ceremony/transcript.json` pins `vk_generated_rs_sha256` (`a93911a19ea782bf276f8325e9e97f21fd4004372919bf3ca2a38a9851e668e8`), enforced by both `ceremony verify` and `idl/verify-idl.py`. Because `crates/audren-circuits/src/solana_export.rs` now emits `"54 contributions + beacon"`, **do NOT run `gen_vk` or `ceremony export` against the current ceremony** or you will overwrite `program/src/vk_generated.rs` and break `ceremony verify` and `idl/verify-idl.py`.
+> **Radical Cryptographic Honesty:** Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality for supported recipient memos, and classical BLS12-381 spend soundness. Phase 1 inherits toxic-waste security from the 87 public contributors + #88 Bitcoin beacon in Zcash Powers of Tau. The initial `vk_id = 0` Phase-2 contributions were generated inside the Audren release environment with volatile secret zeroization; Phase-2 toxic-waste security therefore relies on Audren having destroyed those contribution secrets until an independent multi-party community Phase-2 ceremony is adopted in place via timelocked `UpdatePool(RotateVk)` (`vk_id = 0 -> 1`).
 
-## Canonical Artifacts
+## Canonical Frozen Artifacts
 
-The verified compressed proving key (`audren_joinsplit.pk`, `3,927,280 B`, SHA-256 `2b22603e466c79b6710e01898dc8b458b09a3ee905b25db996f0c59e76187ee4`) is shipped identically across every layer and enforced by `python3 idl/verify-idl.py`:
+All artifacts below are pinned in `ceremony/transcript.json` and cross-checked by `python3 idl/verify-idl.py` and `scripts/upgrade-program.sh`:
 
-- **Rust / Swift / Kotlin (`crates/audren-circuits/params/audren_joinsplit.pk`)**: embedded directly into native binaries (`include_bytes!`) for instant offline loading (~15 ms).
-- **TypeScript SDK (`packages/sdk/wasm/audren_joinsplit.pk`)**: loaded automatically by `@audren-xyz/sdk/prover` in Node.js and verified against `CANONICAL_PK_SHA256`.
-- **Browser Web App (`apps/web/public/wasm/audren_joinsplit.pk`)**: served immutably at `/wasm/audren_joinsplit.pk` and SHA-256 verified inside `AudrenWasmProver.init()` and `prover-worker.js`.
-- **On-chain Verifying Key (`program/src/vk_generated.rs`)**: exported directly from `audren_joinsplit.pk` into `groth16-solana` `alt_bn128` format.
-- **Transcript (`ceremony/transcript.json`)**: complete structured cryptographic transcript with every Schnorr PoK, G1/G2 delta point, and public beacon input.
+- **Compressed Proving Key (`8,105,136 B`, SHA-256 `1ce92006cbe487e55395b194f409496e98abc9f4faf5e7935b31ffcb7747b3f6`)**:
+  - `crates/audren-circuits/params/audren_joinsplit.pk` (embedded in native Rust, Swift, and Kotlin binaries)
+  - `packages/sdk/wasm/audren_joinsplit.pk`
+  - `apps/web/public/wasm/audren_joinsplit.pk`
+- **Uncompressed Proving Key (`16,210,224 B`, SHA-256 `4a4eb5d81f9d5fef7e02afdbbb14f18be4e2c314cc64723753a2b90a82a0bf09`)** (near-instant ~260 ms single-threaded WASM loading with zero decompression square roots):
+  - `packages/sdk/wasm/audren_joinsplit.upk`
+  - `apps/web/public/wasm/audren_joinsplit.upk`
+- **On-Chain Verifying Key (`program/src/vk_generated.rs`, SHA-256 `4341cc94e0b899b420a1d817b809d478c635215506228ca8ab60b29925d1a622`)**: declares `pub const VK_IS_CEREMONY_FROZEN: bool = true;` and embeds all 6 BLS12-381 verifying-key tables (`VK_GAMMA_G2_UNCOMPRESSED`, `VK_DELTA_G2_UNCOMPRESSED`, `VK_E_NEG_ALPHA_BETA_GT`, `VK_IC_0_UNCOMPRESSED`, `VK_IC_PEAKS_UNCOMPRESSED`, `VK_IC_DIRECT_UNCOMPRESSED`).
+- **Transcript (`ceremony/transcript.json`, SHA-256 `a3c3210fee77c24dcd8c1a02f102b236cddaa792b942d3aadbe7d079f5de0c6c`)**: complete `audren-ceremony/v2` transcript with all Schnorr PoKs, G1/G2 deltas, drand Quicknet BLS12-381 signature, and final artifact digests.
 
-## `ceremony` CLI Subcommands (`crates/audren-circuits/src/bin/ceremony.rs`)
+## Independently Verify the Full Phase-1 + Phase-2 Ceremony
 
-| Subcommand | Purpose |
-|---|---|
-| `init --ptau <ptau> --out <pk>` | Parse & pairing-verify Phase-1 `.ptau` and derive deterministic initial Phase-2 `phase2_0000.pk` for `JoinSplit4AryCircuit` |
-| `contribute --in <pk> --out <pk> --attestation <json> [--name <str>] [--entropy <str>]` | Layer a fresh OS-CSPRNG + optional entropy Phase-2 BGM17 contribution with Schnorr PoK and volatile secret zeroization |
-| `beacon --in <pk> --out <pk> --attestation <json> --drand-round <u64> --drand-randomness <hex> --solana-slot <u64> --solana-blockhash <b58>` | Apply the final public random beacon (`2^20` SHA-256 delay iterations) and emit final transcript/PK |
-| `verify --transcript <json> --pk <pk> --vk-rs <rs> [--ptau <ptau>]` | Independently verify Schnorr PoKs, BN254 delta pairing chain, beacon inversion, live Groth16 prove/verify, `vk_generated.rs` SHA-256, and (with `--ptau`) full Phase-1 QAP/RLC pairing checks |
-| `export --pk <pk> --out-vk <rs> [--provenance <str>]` | Export `program/src/vk_generated.rs` from a finalized `.pk` (**only use when adopting a brand-new ceremony**) |
-
-## Independently Verify the Ceremony
-
-Anyone can verify the full Phase-2 transcript, Schnorr proofs of knowledge, BN254 delta pairing chain, `2^20`-iteration drand + Solana Mainnet beacon inversion (`audren_joinsplit.pk` -> exact pre-beacon SHA-256), live Groth16 prove/verify round-trip, and byte-for-byte `program/src/vk_generated.rs` parity directly from this repository — **with zero intermediate `.pk` files required**:
+Anyone can independently reproduce the frozen R1CS matrix, verify `phase1radix2m15` (BLAKE2b-512, SHA-256, FFT root of unity, and 32,768-point RLC pairings), verify every Phase-2 Schnorr PoK & BLS12-381 pairing transition, verify the drand Quicknet BLS12-381 threshold signature & beacon inversion, verify both `.pk` and `.upk` byte-for-byte, verify `program/src/vk_generated.rs` byte-for-byte, and run a live BLS12-381 Groth16 prove/verify round-trip:
 
 ```bash
-# 1. Offline verification directly from the repository (transcript + PK + VK + beacon inversion + live Groth16 test)
-cargo run -p audren-circuits --release --bin ceremony -- verify \
+curl -fLo phase1radix2m15 https://download.z.cash/downloads/powersoftau/phase1radix2m15
+shasum -a 256 phase1radix2m15
+# Expected: 90a4fdbad4714f3126cd3665f6e229d935813c6d60f990c8e9b879ed16ddf933
+
+cargo run --release -p audren-circuits --bin ceremony -- verify \
+  --phase1 phase1radix2m15 \
   --transcript ceremony/transcript.json \
   --pk crates/audren-circuits/params/audren_joinsplit.pk \
-  --vk-rs program/src/vk_generated.rs
-
-# 2. Full end-to-end Phase-1 (.ptau) -> Phase-2 QAP + Fiat-Shamir RLC pairing verification over ALL l_query & h_query points
-curl -fLo powersOfTau28_hez_final_15.ptau https://circom.info/powersOfTau28_hez_final_15.ptau
-shasum -a 256 powersOfTau28_hez_final_15.ptau
-# Expected: 3ef2ecc5b75d687048cf2d59195119b42fb07c5af639c5f283d84bfa69829e7f
-
-cargo run -p audren-circuits --release --bin ceremony -- verify \
-  --transcript ceremony/transcript.json \
-  --pk crates/audren-circuits/params/audren_joinsplit.pk \
+  --upk packages/sdk/wasm/audren_joinsplit.upk \
   --vk-rs program/src/vk_generated.rs \
-  --ptau powersOfTau28_hez_final_15.ptau
+  --expected-r1cs-sha256 9ea788f7ca2770a5a2b462ecc8455f638bf4ec9dd8db05c2eab963888694d2cd
 ```
 
-## Track C: Community Multi-Party `vk_id = 1` Ceremony Runbook
+## Community Multi-Party In-Place `vk_id = 1` Rotation Runbook
 
-Because Groth16 Phase-2 (BGM17) is sequential and additive (only **1 honest contributor** out of `N` is required for soundness), the open community Phase-2 ceremony layers independent external contributions on top of the current proving key and adopts the finalized key as **`vk_id = 1`** (retiring `vk_id = 0` atomically on-chain):
+Audren v2 supports **in-place timelocked verifying key rotation** (`UpdatePoolAction::RotateVk = 9`, `TIMELOCK_KIND_ROTATE_VK = 4`) without creating a new pool or forcing user exits:
 
-### Step 1 — Independent Contributor Participation (Zero Coordinator Trust)
-
-Each external contributor builds the `ceremony` binary directly from source on an air-gapped or freshly booted machine and chains onto the previous verified `.pk`:
-
-```bash
-# Verify incoming .pk SHA-256 against the coordinator's published hash and previous contributor's attestation JSON
-shasum -a 256 phase2_prev.pk
-# (Full `ceremony verify --transcript ... --pk ... --vk-rs ... [--ptau ...]` runs after Step 2 finalizes the beacon and exports vk_generated.rs.)
-
-# Layer your independent Phase-2 BGM17 contribution (volatile-zeroized OS CSPRNG + optional entropy)
-cargo run -p audren-circuits --release --bin ceremony -- contribute \
-  --in phase2_prev.pk \
-  --out phase2_next.pk \
-  --attestation attestation_<index>_<handle>.json \
-  --name "<your_handle>" \
-  --entropy "<optional dice rolls / hardware RNG / personal randomness>"
-
-# Publish your attestation JSON + SHA-256 of phase2_next.pk publicly (GitHub PR / Gist / X / PGP)
-shasum -a 256 phase2_next.pk attestation_<index>_<handle>.json
-```
-
-### Step 2 — Public Randomness Beacon Finalization
-
-After the contribution window closes (target: `>= 10` independent external contributors across distinct organizations/jurisdictions), announce a **future** drand Quicknet round and **future** Solana Mainnet finalized slot in advance, then apply the deterministic `2^20`-iteration SHA-256 delay beacon:
-
-```bash
-cargo run -p audren-circuits --release --bin ceremony -- beacon \
-  --in phase2_last_community.pk \
-  --out audren_joinsplit_vk1.pk \
-  --attestation beacon_vk1.json \
-  --drand-round <FUTURE_DRAND_ROUND> \
-  --drand-randomness <DRAND_HEX> \
-  --solana-slot <FUTURE_SOLANA_SLOT> \
-  --solana-blockhash <FINALIZED_BLOCKHASH_B58>
-```
-
-### Step 3 — Full Adoption Checklist (Atomic `vk_id = 1` Cutover Retiring `vk_id = 0`)
-
-A new community ceremony takes effect ONLY when adopted atomically across all layers in a coordinated verifiable program upgrade (never fabricate external contributors and never overwrite frozen `vk_id = 0` files prior to real external community contributions + public beacon):
-
-1. **Proving Key Mirrors (3 byte-identical copies):** Copy finalized `audren_joinsplit_vk1.pk` identically to:
-   - `crates/audren-circuits/params/audren_joinsplit.pk`
-   - `packages/sdk/wasm/audren_joinsplit.pk`
-   - `apps/web/public/wasm/audren_joinsplit.pk`
-2. **Verifying Key Byte-Parity Across All 3 Verifiers (576 B enforced by `idl/verify-idl.py`):**
-   - Export `program/src/vk_generated.rs` via `ceremony export --pk crates/audren-circuits/params/audren_joinsplit.pk --out-vk program/src/vk_generated.rs` and update `ceremony/transcript.json` with the complete external contribution chain, `proving_key_sha256`, `proving_key_bytes`, and `vk_generated_rs_sha256`.
-   - Sync the **exact same 576 B verifying key constants** (`vk_alpha_g1`, `vk_beta_g2`, `vk_gamma_g2`, `vk_delta_g2`, `vk_ic[0..=1]` — 1 public input = 2 IC points) into:
-     - `crates/client/src/balance_proof.rs` (Rust native Mode 3 verifier), AND
-     - `packages/sdk/src/balance-proof.ts` (TypeScript pure-JS `@noble/curves/bn254` Mode 3 verifier).
-   - Advance `VK_ID_DEFAULT = 1` in `crates/audren-core/src/instruction.rs` (automatically imported by `crates/audren-cpi`, `crates/client`, `program/src/state.rs`, and `program/src/verifier.rs`, retiring `vk_id = 0`) and `packages/sdk/src/constants.ts` (automatically consumed by `apps/web`, `apps/relay/src/policy/firewall.ts`, and `audren-xyz/gateway/cloudflare/src/firewall.ts` once upgraded to the new `@audren-xyz/sdk`).
-3. **Artifact Pins & Cache-Busters:** Update `CANONICAL_PK_BYTES` / `CANONICAL_PK_SHA256` and `?v=<8-hex>` cache-busters in `crates/audren-circuits/src/lib.rs`, `packages/sdk/src/constants.ts`, `apps/web/public/wasm/prover-worker.js`, `apps/web/lib/audren-prover.ts`, `apps/web/lib/prover-worker-client.ts` (recomputed `prover-worker.js` hash), `apps/web/lib/protocol.ts`, `apps/web/public/llms-full.txt`, `docs/DEPLOYMENTS.md`, and `AGENTS.md`.
-4. **Verification & 2-Commit Verifiable Release:** Regenerate `spec/test-vectors.json` (`AUDREN_REGEN_VECTORS=1 cargo test -p audren-client --release --test conformance_vectors`), rebuild `packages/sdk`, run `python3 idl/verify-idl.py` (which verifies the 576 B VK parity across all 3 verifiers + `ceremony verify`), run all 4-language test suites + 25-suite `litesvm_e2e`, and execute the 2-commit verifiable program upgrade via [`scripts/upgrade-program.sh`](../scripts/README.md).
+1. Each external contributor builds `ceremony` from source on an air-gapped machine, verifies the incoming appendable prefix (`ceremony verify-prefix --phase1 phase1radix2m15 --initial phase2_0000.pk --steps ... --expected-r1cs-sha256 9ea788f7ca2770a5a2b462ecc8455f638bf4ec9dd8db05c2eab963888694d2cd`), and applies their contribution using an entropy file (`ceremony contribute --in prev.pk --out next.pk --attestation att.json --name "<handle>" --entropy-file <path> --expected-prev-sha256 <prev_sha>`).
+2. Announce a future drand Quicknet round and Solana Mainnet slot in advance, then apply `ceremony beacon` and `ceremony finalize`.
+3. Upgrade the program with the newly embedded `vk_id = 1` table alongside `vk_id = 0`, queue `TIMELOCK_KIND_ROTATE_VK`, wait the mandatory timelock delay, and execute `UpdatePool(RotateVk)` (`<= 600,000 CU` worst-case saturated 104-G1-mul recomputation of `A_global` over all 52 live + 52 stable peaks).

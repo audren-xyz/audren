@@ -24,11 +24,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.12'
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
       - name: Verify IDL, 4-language SDKs, WASM prover, Relayer, Web protocol.ts, docs & toolchain parity
@@ -39,6 +39,16 @@ jobs:
           bash -n scripts/upgrade-program.sh
           bash -n scripts/build-mobile-sdks.sh
           python3 -m py_compile scripts/build-sbf.py idl/generate-idl.py idl/verify-idl.py
+          python3 - <<'PY'
+          import pathlib, re
+          text = pathlib.Path("scripts/upgrade-program.sh").read_text()
+          blocks = re.findall(r"<<'PY'\n(.*?)\nPY", text, flags=re.S)
+          blocks += re.findall(r"python3 -c '\n(.*?)\n'", text, flags=re.S)
+          assert len(blocks) >= 5, f"expected >= 5 inline Python blocks in upgrade-program.sh, found {len(blocks)}"
+          for idx, src in enumerate(blocks):
+              compile(src, f"upgrade-program.sh#py-{idx}", "exec")
+          print(f"Verified syntax of {len(blocks)} inline Python blocks in scripts/upgrade-program.sh")
+          PY
           node --check scripts/live-cluster-e2e.mjs
 
   rust-and-kotlin:
@@ -46,12 +56,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: '1.97.1'
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: |
             . -> target
@@ -61,48 +71,56 @@ jobs:
             tests/mock-cpi-caller -> tests/mock-cpi-caller/target
       - name: Check, clippy & unit-test isolated sBPFv3 program manifests
         run: |
-          cargo check --manifest-path program/Cargo.toml
-          cargo check --manifest-path program/Cargo.toml --features no-entrypoint
-          cargo clippy --manifest-path program/Cargo.toml -- -D warnings
-          cargo clippy --manifest-path program/Cargo.toml --features no-entrypoint -- -D warnings
-          cargo test --manifest-path program/Cargo.toml
-          cargo check --manifest-path tests/mock-router/Cargo.toml
-          cargo clippy --manifest-path tests/mock-router/Cargo.toml -- -D warnings
-          cargo check --manifest-path tests/mock-hook/Cargo.toml
-          cargo clippy --manifest-path tests/mock-hook/Cargo.toml -- -D warnings
-          cargo check --manifest-path tests/mock-cpi-caller/Cargo.toml
-          cargo clippy --manifest-path tests/mock-cpi-caller/Cargo.toml -- -D warnings
+          cargo check --locked --manifest-path program/Cargo.toml
+          cargo check --locked --manifest-path program/Cargo.toml --features no-entrypoint
+          cargo clippy --locked --manifest-path program/Cargo.toml -- -D warnings
+          cargo clippy --locked --manifest-path program/Cargo.toml --features no-entrypoint -- -D warnings
+          cargo test --locked --manifest-path program/Cargo.toml
+          cargo check --locked --manifest-path tests/mock-router/Cargo.toml
+          cargo clippy --locked --manifest-path tests/mock-router/Cargo.toml -- -D warnings
+          cargo check --locked --manifest-path tests/mock-hook/Cargo.toml
+          cargo clippy --locked --manifest-path tests/mock-hook/Cargo.toml -- -D warnings
+          cargo check --locked --manifest-path tests/mock-cpi-caller/Cargo.toml
+          cargo clippy --locked --manifest-path tests/mock-cpi-caller/Cargo.toml -- -D warnings
       - name: Check, clippy & run host core/cpi/circuit/ceremony/conformance suites
         run: |
-          cargo check --workspace --tests
-          cargo clippy --workspace --tests -- -D warnings
-          cargo check --manifest-path crates/audren-cpi/Cargo.toml
-          cargo check --manifest-path crates/audren-cpi/Cargo.toml --no-default-features
-          cargo clippy --manifest-path crates/audren-cpi/Cargo.toml --tests -- -D warnings
-          cargo clippy --manifest-path crates/audren-cpi/Cargo.toml --no-default-features --tests -- -D warnings
-          cargo test -p audren-core
-          cargo test --manifest-path crates/audren-cpi/Cargo.toml
-          cargo test --manifest-path crates/audren-cpi/Cargo.toml --no-default-features
-          cargo test -p audren-circuits --release
-          cargo run -p audren-circuits --release --bin ceremony -- verify --transcript ceremony/transcript.json --pk crates/audren-circuits/params/audren_joinsplit.pk --vk-rs program/src/vk_generated.rs
-          cargo test -p audren-client --release --lib
-          cargo test -p audren-client --release --test conformance_vectors
-          cargo test -p audren-ffi --release --test conformance_ffi
+          cargo check --locked --workspace --tests
+          cargo clippy --locked --workspace --tests -- -D warnings
+          cargo check --locked --manifest-path crates/audren-cpi/Cargo.toml
+          cargo check --locked --manifest-path crates/audren-cpi/Cargo.toml --no-default-features
+          cargo clippy --locked --manifest-path crates/audren-cpi/Cargo.toml --tests -- -D warnings
+          cargo clippy --locked --manifest-path crates/audren-cpi/Cargo.toml --no-default-features --tests -- -D warnings
+          cargo test --locked -p audren-core
+          cargo test --locked --manifest-path crates/audren-cpi/Cargo.toml
+          cargo test --locked --manifest-path crates/audren-cpi/Cargo.toml --no-default-features
+          cargo test --locked -p audren-circuits --release
+          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors https://download.z.cash/downloads/powersoftau/phase1radix2m15 -o /tmp/phase1radix2m15
+          echo "90a4fdbad4714f3126cd3665f6e229d935813c6d60f990c8e9b879ed16ddf933  /tmp/phase1radix2m15" | sha256sum -c -
+          cargo run --locked -p audren-circuits --release --bin ceremony -- verify \
+            --phase1 /tmp/phase1radix2m15 \
+            --transcript ceremony/transcript.json \
+            --pk crates/audren-circuits/params/audren_joinsplit.pk \
+            --upk packages/sdk/wasm/audren_joinsplit.upk \
+            --vk-rs program/src/vk_generated.rs
+          rm -f /tmp/phase1radix2m15
+          cargo test --locked -p audren-client --release --lib
+          cargo test --locked -p audren-client --release --test conformance_vectors
+          cargo test --locked -p audren-ffi --release --test conformance_ffi
       - name: Verify wasm32 Groth16 prover builds cleanly and matches committed WASM bytes
         run: |
           CARGO_HOME_EFF="${CARGO_HOME:-$HOME/.cargo}"
           CARGO_INCREMENTAL=0 RUSTFLAGS="--remap-path-prefix=${CARGO_HOME_EFF}=/cargo --remap-path-prefix=$(pwd)=/audren" \
-            cargo build -p audren-circuits --target wasm32-unknown-unknown --release --no-default-features --features wasm
+            cargo build --locked -p audren-circuits --target wasm32-unknown-unknown --release --no-default-features --features wasm
           BUILT_SHA=$(sha256sum target/wasm32-unknown-unknown/release/audren_circuits.wasm | awk '{print $1}')
           SDK_SHA=$(sha256sum packages/sdk/wasm/audren_circuits.wasm | awk '{print $1}')
           WEB_SHA=$(sha256sum apps/web/public/wasm/audren_circuits.wasm | awk '{print $1}')
           echo "WASM SHA-256: built=$BUILT_SHA sdk=$SDK_SHA web=$WEB_SHA"
           test "$BUILT_SHA" = "$SDK_SHA"
           test "$BUILT_SHA" = "$WEB_SHA"
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
         with:
           version: 10
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
       - name: Build deterministic sBPFv3 ELFs & run ALL LiteSVM & Cross-SDK suites
@@ -110,30 +128,32 @@ jobs:
           set -euo pipefail
           pnpm --dir packages/sdk install --frozen-lockfile
           pnpm --dir packages/sdk build
-          mkdir -p target/deploy
+          mkdir -p target/deploy target/deploy-vk-rot
           docker run --rm --entrypoint bash \
             -v "${{ github.workspace }}:/build" \
             -w /build \
             solanafoundation/solana-verifiable-build@sha256:12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd \
-            -c "set -euo pipefail; CARGO_TARGET_DIR=/tmp/sbf-target cargo-build-sbf --manifest-path /build/program/Cargo.toml --sbf-out-dir /build/target/deploy --arch v3 --tools-version v1.57 -- --locked && CARGO_TARGET_DIR=/tmp/sbf-target cargo-build-sbf --manifest-path /build/tests/mock-router/Cargo.toml --sbf-out-dir /build/target/deploy --arch v3 --tools-version v1.57 -- --locked && CARGO_TARGET_DIR=/tmp/sbf-target cargo-build-sbf --manifest-path /build/tests/mock-hook/Cargo.toml --sbf-out-dir /build/target/deploy --arch v3 --tools-version v1.57 -- --locked && CARGO_TARGET_DIR=/tmp/sbf-target cargo-build-sbf --manifest-path /build/tests/mock-cpi-caller/Cargo.toml --sbf-out-dir /build/target/deploy --arch v3 --tools-version v1.57 -- --locked && chmod 644 /build/target/deploy/audren.so /build/target/deploy/audren_mock_router.so /build/target/deploy/audren_mock_hook.so /build/target/deploy/audren_mock_cpi_caller.so" \
+            -c "set -euo pipefail; CARGO_TARGET_DIR=/tmp/sbf-target cargo-build-sbf --manifest-path /build/program/Cargo.toml --sbf-out-dir /build/target/deploy --arch v3 --tools-version v1.57 -- --locked && CARGO_TARGET_DIR=/tmp/sbf-target-rot cargo-build-sbf --manifest-path /build/program/Cargo.toml --sbf-out-dir /build/target/deploy-vk-rot --arch v3 --tools-version v1.57 -- --locked --features test-vk-rotation && CARGO_TARGET_DIR=/tmp/sbf-target cargo-build-sbf --manifest-path /build/tests/mock-router/Cargo.toml --sbf-out-dir /build/target/deploy --arch v3 --tools-version v1.57 -- --locked && CARGO_TARGET_DIR=/tmp/sbf-target cargo-build-sbf --manifest-path /build/tests/mock-hook/Cargo.toml --sbf-out-dir /build/target/deploy --arch v3 --tools-version v1.57 -- --locked && CARGO_TARGET_DIR=/tmp/sbf-target cargo-build-sbf --manifest-path /build/tests/mock-cpi-caller/Cargo.toml --sbf-out-dir /build/target/deploy --arch v3 --tools-version v1.57 -- --locked && chmod 644 /build/target/deploy/audren.so /build/target/deploy-vk-rot/audren.so /build/target/deploy/audren_mock_router.so /build/target/deploy/audren_mock_hook.so /build/target/deploy/audren_mock_cpi_caller.so" \
             2>&1 | tee /tmp/sbf-build.log
           if grep -q "Stack offset of" /tmp/sbf-build.log; then
             echo "::error::sBPFv3 4 KiB stack-frame overflow warning detected during cargo-build-sbf"
             exit 1
           fi
           python3 scripts/build-sbf.py --check-elf target/deploy/audren.so
+          python3 idl/verify-idl.py --require-elf target/deploy/audren.so
+          python3 scripts/build-sbf.py --check-elf target/deploy-vk-rot/audren.so
           python3 scripts/build-sbf.py --check-elf target/deploy/audren_mock_router.so
           python3 scripts/build-sbf.py --check-elf target/deploy/audren_mock_hook.so
           python3 scripts/build-sbf.py --check-elf target/deploy/audren_mock_cpi_caller.so
-          cargo test -p audren-client --release --test litesvm_e2e -- --nocapture
-          cargo test -p audren-ffi --release --test cross_sdk_litesvm -- --nocapture
+          cargo test --locked -p audren-client --release --test litesvm_e2e -- --nocapture
+          cargo test --locked -p audren-ffi --release --test cross_sdk_litesvm -- --nocapture
       - name: Build native libaudren_ffi.so (release)
-        run: cargo build -p audren-ffi --release
-      - uses: actions/setup-java@v6
+        run: cargo build --locked -p audren-ffi --release
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: 'temurin'
           java-version: '21'
-      - uses: gradle/actions/setup-gradle@v6
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
         with:
           gradle-version: '9.7.1'
       - name: Run Kotlin (Android/JVM) SDK conformance tests
@@ -145,13 +165,13 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: '1.97.1'
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build native libaudren_ffi.dylib (release)
-        run: cargo build -p audren-ffi --release
+        run: cargo build --locked -p audren-ffi --release
       - name: Run Swift SDK conformance tests (spec/test-vectors.json)
         working-directory: packages/swift
         run: swift test
@@ -161,11 +181,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
         with:
           version: 10
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
       - name: Typecheck, test, build & pack-check @audren-xyz/sdk + @audren-xyz/sdk/prover
@@ -198,6 +218,7 @@ jobs:
             apps/web/out/sitemap.xml \
             apps/web/out/_headers \
             apps/web/out/wasm/audren_joinsplit.pk \
+            apps/web/out/wasm/audren_joinsplit.upk \
             apps/web/out/wasm/prover-worker.js; do
             test -f "$f" || { echo "FAIL: missing exported static asset $f"; exit 1; }
           done
@@ -208,6 +229,9 @@ jobs:
           PK1=$(sha256sum crates/audren-circuits/params/audren_joinsplit.pk | awk '{print $1}')
           PK2=$(sha256sum apps/web/out/wasm/audren_joinsplit.pk | awk '{print $1}')
           test "$PK1" = "$PK2"
+          UPK1=$(sha256sum packages/sdk/wasm/audren_joinsplit.upk | awk '{print $1}')
+          UPK2=$(sha256sum apps/web/out/wasm/audren_joinsplit.upk | awk '{print $1}')
+          test "$UPK1" = "$UPK2"
           PW1=$(sha256sum apps/web/public/wasm/prover-worker.js | awk '{print $1}')
           PW2=$(sha256sum apps/web/out/wasm/prover-worker.js | awk '{print $1}')
           test "$PW1" = "$PW2"

@@ -1,6 +1,6 @@
-# Audren Program IDLs, Metadata & Zero-Drift Verifier
+# Audren v2 Program IDLs, Metadata & Zero-Drift Verifier
 
-Complete, machine-verified Interface Definition Languages (IDLs), canonical on-chain security metadata, and the repo-wide 20-category zero-drift verifier for Audren.
+Complete, machine-verified Interface Definition Languages (IDLs), canonical on-chain security metadata, and the repo-wide zero-drift + **Artifact-Level Zero-BN254 CI Gate** verifier for Audren v2 (`v2.0.0`, `PROTOCOL_VERSION = 2`).
 
 ## Published & Generated Files
 
@@ -21,26 +21,24 @@ Running `python3 idl/generate-idl.py` deterministically updates all of the follo
 import { AUDREN_CODAMA_IDL, AUDREN_ANCHOR_IDL } from "@audren-xyz/sdk/idl";
 ```
 
-> **Direct IDL vs. Prover/Raw Framing Scope:** `Deposit` (`Tag 3`, including `0x10 SEPARATE_RENT_PAYER` & `0x20 DYNAMIC_MEMO`), `OpenPage` (`Tag 2`), `ArchiveRoot` (`Tag 10`, `64 B` `RootCheckpoint` `AUD1CP01`), and pool/lane admin instructions are directly callable from the published IDLs alone (and via `#![no_std]` `crates/audren-cpi` for on-chain Solana program CPIs). Shielded spends (`Tag 5 Transact`) and atomic DeFi CPIs (`Tag 6 ExecViaEscrow`) additionally require local BN254 Groth16 proof generation (`audren_joinsplit.pk`) and raw (un-length-prefixed) binary trailing framing plus conditional rollover/token/router accounts defined in [`docs/WIRE_STABILITY.md`](../docs/WIRE_STABILITY.md), [`program/src/lib.rs`](../program/src/lib.rs), and [`crates/client/src/instructions.rs`](../crates/client/src/instructions.rs) (with tags/flags/domains in [`crates/audren-core/src/instruction.rs`](../crates/audren-core/src/instruction.rs)) and implemented in the optional open-source SDK builders (`audren-client`, `@audren-xyz/sdk`, Swift, Kotlin). Anchor's default Borsh serializer prefixes `bytes` fields with a `u32` length, which the on-chain program rejects on `Transact`, `ExecViaEscrow`, and `UpdatePool`.
+> **Direct IDL vs. Prover/Raw Framing Scope:** Fixed-header instructions — `InitPool` (`0x10`), `OpenPage` (`0x11`), non-KEM `Deposit` (`0x12` without `DEPOSIT_FLAG_KEM_CAPSULE`), `RegisterKemKey` (`0x13`), `SetPaused` (`0x16`), `TripSoundnessCanary` (`0x18`), and `ArchiveRoot` (`0x19`) — match the Anchor and Codama fixed args byte-for-byte. Instructions carrying unprefixed variable-length trailing payloads — KEM `Deposit` (`optional_kem_ct` 1,120 B), `UpdatePool` (`0x17` action payloads), shielded `Transact` (`0x14`), and `ExecViaEscrow` (`0x15`, which also require local BLS12-381 Groth16 proving) — use raw Pinocchio trailing bytes (no Borsh `u32` length prefix) as specified in [`docs/WIRE_STABILITY.md`](../docs/WIRE_STABILITY.md) and implemented across all 4 official SDKs. For on-chain Solana program CPI, `#![no_std]` [`crates/audren-cpi`](../crates/audren-cpi/README.md) provides zero-allocation encoders & Pinocchio wrappers specifically for the 5 CPI-supported instructions (`OpenPage 0x11`, `Deposit 0x12`, `RegisterKemKey 0x13`, `Transact 0x14`, and `ArchiveRoot 0x19`; nested `ExecViaEscrow` and governance instructions are intentionally excluded from CPI).
 
-## Regenerating & Running the 20-Category Zero-Drift Verifier
+## Regenerating & Running the Zero-Drift + Zero-BN254 Verifier
 
 ```bash
 python3 idl/generate-idl.py
 python3 idl/verify-idl.py
 ```
 
-`idl/verify-idl.py` is not just an IDL diff — it is the authoritative cross-repository consistency gate run on every CI build (`Zero-Drift & Docs Verification`):
+`idl/verify-idl.py` runs on every CI build (`Zero-Drift & Docs Verification`):
 1. Byte-for-byte freshness of all 5 IDL JSONs and `packages/sdk/src/idl.ts`.
-2. Exact 11 instruction tags (`0..=10`), 34 error codes (`6000..=6033`), 11 fixed account layouts (Codama & Anchor round-trip sizing), and 15 PDA seeds (`audren_*`).
-3. Unified release version alignment across all 14 Rust, TypeScript, and Kotlin manifests + `idl/security.json` + embedded `.security.txt` in `program/src/lib.rs` and `tests/mock-router/src/lib.rs`.
-4. Verifiable build toolchain pins (`rust-toolchain.toml`, `scripts/build-sbf.py`, `scripts/upgrade-program.sh`, `program/Cargo.toml`, `tests/mock-{router,hook,cpi-caller}/Cargo.toml`, `.github/workflows/ci.yml`).
-5. Cross-layer wire constant, `JUPITER_CPI_EXCLUDED_DEXES` (4 layers), `DEFAULT_GATEWAY_URL` / `DEFAULT_DEVNET_GATEWAY_URL`, and thin-wrapper byte-ceiling checks (`apps/web/lib/audren-prover.ts < 2,500 B`, `apps/web/lib/audren-crypto.ts < 3,000 B`).
-6. Byte-identical WASM prover & ceremony ProvingKey parity across Rust, SDK, Web, `ceremony/transcript.json`, `program/src/vk_generated.rs`, and all 7 WASM/PK/worker `?v=<8-hex>` cache-buster pins (across 5 files).
-7. `apps/web/lib/protocol.ts` & `docs/DEPLOYMENTS.md` register parity, Apache-2.0 license & `og-image.png` brand parity, relative markdown link resolution, forbidden/stale token scanning, clean public `wrangler.jsonc` hygiene, `spec/test-vectors.json`, `apps/web/public/llms.txt` / `llms-full.txt` source parity, `docs/CRYPTOGRAPHIC_RESPONSE.md` review-date/no-PRD-smell/PQ cross-reference parity (Check 20), and all 118 UniFFI Swift/Kotlin export + `<REDACTED>` redaction checks.
+2. Exact 10 v2 instruction tags (`0x10..=0x19`), 42 error codes (`6000..=6041`), 14 fixed `AUDQ*` account layouts (Codama & Anchor round-trip sizing), and 18 `audren_pq1_*` PDA seeds.
+3. Unified release version alignment (`2.0.0`) across all Rust, TypeScript, and Kotlin manifests + `idl/security.json` + embedded `.security.txt`.
+4. Verifiable build toolchain pins (`rust-toolchain.toml`, `scripts/build-sbf.py`, `scripts/upgrade-program.sh`, `program/Cargo.toml`, `tests/mock-*/Cargo.toml`, `.github/workflows/ci.yml`).
+5. Cross-layer wire constant & `JUPITER_CPI_EXCLUDED_DEXES` (4 layers) parity.
+6. Byte-identical BLS12-381 `.pk`, `.upk`, `.wasm`, `ceremony/transcript.json`, `program/src/vk_generated.rs` (`VK_IS_CEREMONY_FROZEN = true`), mechanical 52-peak + 17-direct VerifyingKey parity with `packages/sdk/src/vk-constants.ts`, and WASM/UPK/worker `?v=` cache-buster pins.
+7. `apps/web/lib/protocol.ts`, `docs/DEPLOYMENTS.md`, `docs/CRYPTOGRAPHIC_RESPONSE.md`, `apps/web/public/llms*.txt`, `spec/test-vectors.json` v2, all `124` UniFFI Swift/Kotlin exports + `21` `<REDACTED>` overrides, and the **Artifact-Level Zero-BN254 CI Gate** (manifests, lockfiles, source, `audren_circuits.wasm`, and `audren.so`).
 
 ## On-Chain Solana Program Metadata (`ProgM6JCCvbYkfKqJYHePx4xxSUSqJp7rh8Lyv7nk7S`)
 
-Audren publishes both its canonical **Codama IDL** (`seed: "idl"`, PDA `5QoLwK1C3NpUXjsHEV14RsQE65MaaiT9WxGvoTyxBPsn`) and **Security metadata** (`seed: "security"`, PDA `GU7K3e7p8zUHoKQuQ1fidi9atxQc3UN1e3Q1Xomzs2Lj`) on-chain via the Solana Foundation Program Metadata standard (`@solana-program/program-metadata@0.11.0`), read directly by Solana Explorer, Solscan, and Codama tooling.
-
-Use `./scripts/upgrade-program.sh metadata <devnet|mainnet>` to publish and round-trip verify both accounts, or `./scripts/upgrade-program.sh check <devnet|mainnet>` to audit live cluster parity.
+Audren publishes both its canonical **Codama IDL** (`seed: "idl"`, PDA `5QoLwK1C3NpUXjsHEV14RsQE65MaaiT9WxGvoTyxBPsn`) and **Security metadata** (`seed: "security"`, PDA `GU7K3e7p8zUHoKQuQ1fidi9atxQc3UN1e3Q1Xomzs2Lj`) on-chain via `@solana-program/program-metadata@0.11.0`. Use `./scripts/upgrade-program.sh metadata <devnet|mainnet>` or `./scripts/upgrade-program.sh check <devnet|mainnet>`.

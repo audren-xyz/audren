@@ -1,585 +1,216 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import util from 'node:util';
 
 import {
-  ASSET_MODE_PRIVATE,
-  ASSET_MODE_PUBLIC,
-  AUDREN_PROGRAM_ID,
-  DYN_MEMO_HEAD_LEN,
+  BN_OFF_BUNDLES,
+  BUNDLE_KIND_DEPOSIT,
+  BUNDLE_MAGIC,
+  BUNDLE_PAGE_LEN,
   DYN_MEMO_MAGIC,
   MEMO_CT_LEN,
-  MEMO_ENTRY_WIRE_LEN,
+  MEMO_INDEX_NONE,
   MEMO_MAGIC,
-  MEMO_NOTES_PER_PAGE,
+  MEMO_META_FLAG_DYNAMIC,
+  MEMO_META_LEN,
   MEMO_PAGE_LEN,
   MM_OFF_CIPHERTEXTS,
-  MM_OFF_COUNT,
   MM_OFF_EPHEMERAL_PKS,
-  MM_OFF_LANE_ID,
-  MM_OFF_MAGIC,
-  MM_OFF_PAGE_SEQ,
-  MM_OFF_POOL_ID,
+  MM_OFF_METAS,
   MM_OFF_VIEW_TAGS,
-  NUM_LANES,
-  SB_OFF_COUNT,
-  SB_OFF_LANE_ID,
-  SB_OFF_LEAVES,
-  SB_OFF_MAGIC,
-  SB_OFF_PAGE_SEQ,
-  SB_OFF_POOL_ID,
-  SUBTREE_LEAVES,
-  SUBTREE_MAGIC,
-  SUBTREE_PAGE_LEN,
-  SYSTEM_PROGRAM_ID,
-  VK_ID_DEFAULT,
+  PG_OFF_COUNT,
+  PG_OFF_MAGIC,
+  PG_OFF_PAGE_SEQ,
+  PG_OFF_POOL_ID,
+  PG_OFF_VERSION,
+  PROTOCOL_VERSION,
   WSOL_MINT,
-  ZERO_HASHES_4ARY,
-  AudrenBearerError,
   base58Decode,
-  base58Encode,
-  bearerNoteToOwnedNote,
   buildBearerClaimUri,
-  buildBearerClaimWitness,
-  buildHistoricalWitness4Ary,
-  checkBearerClaimability,
-  computeNoteCommitment,
-  computeSubtree256Root,
-  computeSuperRoot4Ary,
-  computeTransactCtxHash,
-  createSolanaRpcBatchFetcher,
+  computeDepositBundle,
+  computeDepositUserPre,
   decodeBearerNote,
   deriveAssetId,
   deriveBearerKeys,
-  deriveBearerSeed,
-  deriveKeysFromSeed,
-  deriveStealthOwner,
   encodeBearerNote,
-  encryptNoteMemo,
+  encodeMemoMeta,
+  frFromBeBytesStrict,
   frToBeBytes,
-  inspectBearerNote,
-  isValidBearerNote,
-  poseidon4,
+  planBearerInspectNullifiers,
+  planBearerInspectPages,
   prepareBearerNote,
   prepareDynamicBearerDeposit,
-  scanPagesForBearerSecret,
-  toPubkeyBytes,
   verifyBearerNoteFromAccounts,
 } from '../dist/index.js';
-import { AudrenWasmProver } from '../dist/prover.js';
 
-function toHex(bytes) {
-  return Buffer.from(bytes).toString('hex');
-}
+const WSOL_BYTES = base58Decode(WSOL_MINT);
+const ascii = new TextEncoder();
 
-function buildSyntheticPages({ poolId, laneId, leafIndex, commitmentBytes, memo106 }) {
-  const subSeq = leafIndex / BigInt(SUBTREE_LEAVES);
-  const subSlot = Number(leafIndex % BigInt(SUBTREE_LEAVES));
-  const memoSeq = leafIndex / BigInt(MEMO_NOTES_PER_PAGE);
-  const memoSlot = Number(leafIndex % BigInt(MEMO_NOTES_PER_PAGE));
-
-  const subPage = new Uint8Array(SUBTREE_PAGE_LEN);
-  subPage.set(new TextEncoder().encode(SUBTREE_MAGIC), SB_OFF_MAGIC);
-  subPage[SB_OFF_LANE_ID] = laneId;
-  new DataView(subPage.buffer).setUint16(SB_OFF_COUNT, subSlot + 1, true);
-  new DataView(subPage.buffer).setUint32(SB_OFF_POOL_ID, poolId, true);
-  new DataView(subPage.buffer).setBigUint64(SB_OFF_PAGE_SEQ, subSeq, true);
-  subPage.set(commitmentBytes, SB_OFF_LEAVES + subSlot * 32);
+function buildBearerPages(bundleLeafBe, memoEntry106, isDynamic) {
+  const bundlePage = new Uint8Array(BUNDLE_PAGE_LEN);
+  bundlePage.set(ascii.encode(BUNDLE_MAGIC), PG_OFF_MAGIC);
+  bundlePage[PG_OFF_VERSION] = PROTOCOL_VERSION;
+  const bdv = new DataView(bundlePage.buffer);
+  bdv.setUint16(PG_OFF_COUNT, 1, true);
+  bdv.setUint32(PG_OFF_POOL_ID, 0, true);
+  bdv.setBigUint64(PG_OFF_PAGE_SEQ, 0n, true);
+  bundlePage.set(bundleLeafBe, BN_OFF_BUNDLES);
 
   const memoPage = new Uint8Array(MEMO_PAGE_LEN);
-  memoPage.set(new TextEncoder().encode(MEMO_MAGIC), MM_OFF_MAGIC);
-  memoPage[MM_OFF_LANE_ID] = laneId;
-  new DataView(memoPage.buffer).setUint16(MM_OFF_COUNT, memoSlot + 1, true);
-  new DataView(memoPage.buffer).setUint32(MM_OFF_POOL_ID, poolId, true);
-  new DataView(memoPage.buffer).setBigUint64(MM_OFF_PAGE_SEQ, memoSeq, true);
-  memoPage.set(memo106.subarray(0, 2), MM_OFF_VIEW_TAGS + memoSlot * 2);
-  memoPage.set(memo106.subarray(2, 34), MM_OFF_EPHEMERAL_PKS + memoSlot * 32);
+  memoPage.set(ascii.encode(MEMO_MAGIC), PG_OFF_MAGIC);
+  memoPage[PG_OFF_VERSION] = PROTOCOL_VERSION;
+  const mdv = new DataView(memoPage.buffer);
+  mdv.setUint16(PG_OFF_COUNT, 1, true);
+  mdv.setUint32(PG_OFF_POOL_ID, 0, true);
+  mdv.setBigUint64(PG_OFF_PAGE_SEQ, 0n, true);
+  memoPage.set(memoEntry106.subarray(0, 2), MM_OFF_VIEW_TAGS);
+  memoPage.set(memoEntry106.subarray(2, 34), MM_OFF_EPHEMERAL_PKS);
+  memoPage.set(memoEntry106.subarray(34, 34 + MEMO_CT_LEN), MM_OFF_CIPHERTEXTS);
   memoPage.set(
-    memo106.subarray(34, MEMO_ENTRY_WIRE_LEN),
-    MM_OFF_CIPHERTEXTS + memoSlot * MEMO_CT_LEN,
+    encodeMemoMeta({
+      bundleIndex: 0,
+      siblingIndex: MEMO_INDEX_NONE,
+      kemIndex: MEMO_INDEX_NONE,
+      bundleKind: BUNDLE_KIND_DEPOSIT,
+      slotInBundle: 0,
+      flags: isDynamic ? MEMO_META_FLAG_DYNAMIC : 0,
+    }),
+    MM_OFF_METAS,
   );
-
-  return { subPage, memoPage };
+  return { bundlePage, memoPage };
 }
 
-test('audren-bearer/v1: owner-aware NullifierPDA (0-byte spent vs SystemProgram dust) & fail-closed fetcher', async () => {
-  const masterSeed = new Uint8Array(32).fill(0x51);
-  const secret = deriveBearerSeed(masterSeed, 3);
-  const poolId = 0;
-  const laneId = 1;
-  const leafIndex = 300n;
-  const amount = 50_000_000n;
+test('audren-bearer/v2: #fragment-only URI enforcement, standard & dynamic T22 bearer verification, HRW decoys, and spent status', () => {
+  const secret = new Uint8Array(32).fill(0x61);
+  const amount = 250_000_000n;
+  const wsolAsset = deriveAssetId(WSOL_BYTES);
+
+  // 1. Standard PQ symmetric bearer note (verify string paymentId matches explicit bytes)
+  const detEpk = new Uint8Array(32).fill(0x55);
   const prep = prepareBearerNote({
     secret,
-    rand32: new Uint8Array(32).fill(0x71),
     amount,
-    mint: WSOL_MINT,
-    paymentId: 'LUNCH-42',
+    mint: WSOL_BYTES,
+    paymentId: 'GIFT-V2',
+    epkOverride32: detEpk,
   });
-  const token = encodeBearerNote({ network: 'mainnet', poolId, laneId, leafIndex, secret });
-  const webUri = buildBearerClaimUri(token, 'https://pay.example.org/claim');
-  const { subPage, memoPage } = buildSyntheticPages({
-    poolId,
-    laneId,
-    leafIndex,
-    commitmentBytes: prep.commitmentBytes,
-    memo106: prep.memo106,
-  });
-
-  const decoded = decodeBearerNote(webUri);
-  const offline = verifyBearerNoteFromAccounts({
-    decoded,
-    subtreePageData: subPage,
-    memoPageData: memoPage,
-    nullifierAccountExists: false,
-  });
-
-  // Build mock RPC responder tracking every getMultipleAccounts address list
-  const makeMockFetch = (nfAccountEntry) => {
-    const calls = [];
-    const fetchImpl = async (_url, init) => {
-      const body = JSON.parse(init.body);
-      assert.equal(body.method, 'getMultipleAccounts');
-      const addrs = body.params[0];
-      calls.push(addrs);
-      const value = addrs.map((addr) => {
-        if (addr === offline.nullifierPda) return nfAccountEntry;
-        // Match target subtree/memo by trying offline decode
-        if (addr === targetSubPda) {
-          return { owner: AUDREN_PROGRAM_ID, data: [Buffer.from(subPage).toString('base64'), 'base64'] };
-        }
-        if (addr === targetMemoPda) {
-          return { owner: AUDREN_PROGRAM_ID, data: [Buffer.from(memoPage).toString('base64'), 'base64'] };
-        }
-        return null;
-      });
-      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { context: { slot: 100 }, value } }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      });
-    };
-    return { fetchImpl, calls };
-  };
-
-  // Discover targetSubPda & targetMemoPda via planBearerInspectPages indirectly via fast-mode call
-  let targetSubPda = '';
-  let targetMemoPda = '';
-  {
-    const seen = [];
-    await assert.rejects(
-      inspectBearerNote(token, {
-        privacyMode: 'fast',
-        fetchMultipleAccountsWithOwner: async (addrs) => {
-          seen.push(...addrs);
-          return addrs.map(() => null);
-        },
-      }),
-      (err) => err instanceof AudrenBearerError && err.code === 'NOTE_NOT_FOUND',
-    );
-    assert.equal(seen.length, 2);
-    // Identify which is subtree vs memo by trying both assignments
-    for (const [a, b] of [
-      [seen[0], seen[1]],
-      [seen[1], seen[0]],
-    ]) {
-      try {
-        await inspectBearerNote(token, {
-          privacyMode: 'fast',
-          fetchMultipleAccountsWithOwner: async (addrs) =>
-            addrs.map((x) => {
-              if (x === a) return { owner: AUDREN_PROGRAM_ID, data: subPage };
-              if (x === b) return { owner: AUDREN_PROGRAM_ID, data: memoPage };
-              return null;
-            }),
-        });
-        targetSubPda = a;
-        targetMemoPda = b;
-        break;
-      } catch {
-        // try swapped order
-      }
-    }
-    assert.ok(targetSubPda && targetMemoPda);
-  }
-
-  // 1. Unclaimed (`NullifierPDA === null`) + deterministic strict HRW decoy batches
-  const mockUnclaimedA = makeMockFetch(null);
-  const resA = await inspectBearerNote(webUri, {
-    rpcUrl: 'https://rpc.example.invalid',
-    fetchImpl: mockUnclaimedA.fetchImpl,
-  });
-  assert.equal(resA.status, 'unclaimed');
-  assert.equal(resA.amount, amount);
-  assert.equal(resA.mintB58, WSOL_MINT);
-  assert.equal(resA.paymentIdDisplay, 'LUNCH-42');
-  assert.equal(mockUnclaimedA.calls.length, 2);
-  assert.equal(mockUnclaimedA.calls[1].length, 16); // 1 real + 15 deterministic decoys
-
-  // Repeated preview issues byte-for-byte identical decoy sets (zero set-intersection leak!)
-  const mockUnclaimedB = makeMockFetch(null);
-  await inspectBearerNote(webUri, {
-    rpcUrl: 'https://rpc.example.invalid',
-    fetchImpl: mockUnclaimedB.fetchImpl,
-  });
-  assert.deepEqual(mockUnclaimedA.calls, mockUnclaimedB.calls);
-
-  // 2. CRITICAL: Spent NullifierPDA has `space = 0` (`data: ["", "base64"]`) and `owner === AUDREN_PROGRAM_ID`
-  const mockSpentZeroByte = makeMockFetch({ owner: AUDREN_PROGRAM_ID, data: ['', 'base64'] });
-  const resSpent = await inspectBearerNote(token, {
-    rpcUrl: 'https://rpc.example.invalid',
-    fetchImpl: mockSpentZeroByte.fetchImpl,
-  });
-  assert.equal(resSpent.status, 'spent');
-
-  // 3. CRITICAL: 1-lamport SystemProgram dust on an unspent NullifierPDA (`owner === SYSTEM_PROGRAM_ID`) MUST stay `'unclaimed'`!
-  const mockSystemDust = makeMockFetch({ owner: SYSTEM_PROGRAM_ID, data: ['', 'base64'] });
-  const resDust = await inspectBearerNote(token, {
-    rpcUrl: 'https://rpc.example.invalid',
-    fetchImpl: mockSystemDust.fetchImpl,
-  });
-  assert.equal(resDust.status, 'unclaimed');
-
-  // 4. `fetchMultipleAccountsWithOwner` & `fetchMultipleAccountsWithContext` enforce exact same owner filter
-  const resOwnerSpent = await inspectBearerNote(token, {
-    privacyMode: 'fast',
-    fetchMultipleAccountsWithOwner: async (addrs) =>
-      addrs.map((x) => {
-        if (x === targetSubPda) return { owner: AUDREN_PROGRAM_ID, data: subPage };
-        if (x === targetMemoPda) return { owner: AUDREN_PROGRAM_ID, data: memoPage };
-        if (x === offline.nullifierPda) return { owner: AUDREN_PROGRAM_ID, data: new Uint8Array(0) };
-        return null;
-      }),
-  });
-  assert.equal(resOwnerSpent.status, 'spent');
-
-  const resCtxDust = await inspectBearerNote(token, {
-    privacyMode: 'fast',
-    fetchMultipleAccountsWithContext: async (addrs) => ({
-      contextSlot: 999n,
-      accounts: addrs.map((x) => {
-        if (x === targetSubPda) return { owner: AUDREN_PROGRAM_ID, data: subPage };
-        if (x === targetMemoPda) return { owner: AUDREN_PROGRAM_ID, data: memoPage };
-        if (x === offline.nullifierPda) return { owner: SYSTEM_PROGRAM_ID, data: new Uint8Array(0) };
-        return null;
-      }),
-    }),
-  });
-  assert.equal(resCtxDust.status, 'unclaimed');
-
-  // 5. Passing unowned `createSolanaRpcBatchFetcher` MUST fail closed!
-  const unownedFetcher = createSolanaRpcBatchFetcher('https://rpc.example.invalid');
-  await assert.rejects(
-    inspectBearerNote(token, { fetchMultipleAccounts: unownedFetcher }),
-    (err) => err instanceof AudrenBearerError && err.code === 'RPC_ERROR',
-  );
-});
-
-test('audren-bearer/v1: strict PQ-only decryption (rejects X25519 memos), dynamic T22 AUD1DYN1, redaction & claimability', () => {
-  const secret = new Uint8Array(32).fill(0x63);
-  const bKeys = deriveBearerKeys(secret);
-  const poolId = 0;
-  const laneId = 0;
-  const leafIndex = 4n;
-  const amount = 2_000_000n;
-  const mintBytes = toPubkeyBytes(WSOL_MINT);
-
-  // 1. Classic X25519 memo encrypted to bearer's viewPk MUST BE REJECTED (PQ-only invariant!)
-  const x25519Enc = encryptNoteMemo(
-    bKeys.viewPk,
-    new Uint8Array(32).fill(0x21),
+  const pid14Bytes = new Uint8Array(14);
+  pid14Bytes.set(ascii.encode('GIFT-V2'));
+  const prepBytes = prepareBearerNote({
+    secret,
     amount,
-    mintBytes,
-  );
-  const x25519Stealth = deriveStealthOwner(bKeys.spendPk, x25519Enc.tweak);
-  const x25519Cm = frToBeBytes(
-    computeNoteCommitment(x25519Stealth, deriveAssetId(mintBytes), amount, x25519Enc.blinding),
-  );
-  const x25519Pages = buildSyntheticPages({
-    poolId,
-    laneId,
-    leafIndex,
-    commitmentBytes: x25519Cm,
-    memo106: x25519Enc.memo,
+    mint: WSOL_BYTES,
+    paymentId: pid14Bytes,
+    epkOverride32: detEpk,
   });
-  const token = encodeBearerNote({ network: 'devnet', poolId, laneId, leafIndex, secret });
+  assert.deepEqual(prep.paymentId, pid14Bytes);
+  assert.deepEqual(prep.memo106, prepBytes.memo106);
+  assert.deepEqual(prep.userPre, prepBytes.userPre);
+  const token = encodeBearerNote({
+    secret,
+    poolId: 0,
+    bundleIndex: 0n,
+    memoIndex: 0n,
+    network: 'mainnet',
+  });
+  assert.ok(token.startsWith('audb1'));
   const decoded = decodeBearerNote(token);
+  assert.equal(decoded.network, 'mainnet');
+  assert.equal(decoded.poolId, 0);
 
-  assert.throws(
-    () =>
-      verifyBearerNoteFromAccounts({
-        decoded,
-        subtreePageData: x25519Pages.subPage,
-        memoPageData: x25519Pages.memoPage,
-        nullifierAccountExists: false,
-      }),
-    (err) => err instanceof AudrenBearerError && err.code === 'COMMITMENT_MISMATCH',
-  );
+  // #fragment-only URI security
+  const uri = buildBearerClaimUri(token, 'https://audren.xyz/claim');
+  assert.equal(uri, `https://audren.xyz/claim#${token}`);
+  assert.equal(decodeBearerNote(uri).token, token);
+  assert.throws(() => decodeBearerNote(`https://audren.xyz/claim?note=${token}`), /fragment|query/i);
+  assert.throws(() => buildBearerClaimUri(token, 'http://evil.example/claim'), /localhost|https/i);
+  assert.doesNotThrow(() => buildBearerClaimUri(token, 'http://localhost:3000/claim'));
 
-  // 2. Dynamic PQ bearer deposit (`AUD1DYN1`, e.g. Token-2022 TransferFeeConfig net amount)
-  const dynPrep = prepareDynamicBearerDeposit({ secret, rand32: new Uint8Array(32).fill(0x22) });
-  const netDepositedAmount = 1_940_000n; // after 3% T22 transfer fee
-  const dynCm = frToBeBytes(
-    computeNoteCommitment(
-      dynPrep.stealthOwner,
-      deriveAssetId(mintBytes),
-      netDepositedAmount,
-      dynPrep.blinding,
-    ),
+  // Secret redaction check
+  assert.ok(!JSON.stringify(decoded).includes('97,97,97'), 'DecodedBearerNote JSON leaked secret');
+
+  // Verify on-chain Deposit bundle & owner-aware NullifierPDA status
+  const leaf = computeDepositBundle(
+    frFromBeBytesStrict(prep.userPre),
+    wsolAsset,
+    amount,
+    0n,
   );
-  // Simulate on-chain program stamping `AUD1DYN1 || netDepositedAmount_le8 || mint32 || 0[24]` XOR dynMask72
+  const { bundlePage, memoPage } = buildBearerPages(frToBeBytes(leaf), prep.memo106, false);
+
+  const unclaimed = verifyBearerNoteFromAccounts({
+    decoded,
+    bundlePageRaw: bundlePage,
+    memoPageRaw: memoPage,
+    nullifierPdaOwnedByProgram: false,
+  });
+  assert.equal(unclaimed.status, 'unclaimed');
+  assert.equal(unclaimed.ownedNote.amount, amount);
+  assert.equal(unclaimed.mintBase58, WSOL_MINT);
+  assert.equal(unclaimed.paymentIdDisplay, 'GIFT-V2');
+
+  const spent = verifyBearerNoteFromAccounts({
+    decoded,
+    bundlePageRaw: bundlePage,
+    memoPageRaw: memoPage,
+    nullifierPdaOwnedByProgram: true,
+  });
+  assert.equal(spent.status, 'spent');
+  assert.equal(spent.ownedNote.spent, true);
+
+  // HRW decoy inspect plans include real targets and preserve privacy padding
+  const pagePlan = planBearerInspectPages({ decoded, totalBundles: 5_000n, totalMemos: 5_000n });
+  assert.ok(pagePlan.addresses.length >= 4);
+  assert.equal(pagePlan.addresses[pagePlan.targetBundleIndex], pagePlan.targetBundlePda);
+  assert.equal(pagePlan.addresses[pagePlan.targetMemoIndex], pagePlan.targetMemoPda);
+
+  const nfPlan = planBearerInspectNullifiers({
+    decoded,
+    nullifier32: unclaimed.ownedNote.nullifier,
+    decoyCount: 7,
+  });
+  assert.equal(nfPlan.addresses.length, 8);
+  assert.equal(nfPlan.addresses[nfPlan.targetNullifierIndex], nfPlan.targetNullifierPda);
+
+  // 2. Dynamic Token-2022 (`AUDQDYN1`) on-chain stamped bearer deposit
+  const dynSecret = new Uint8Array(32).fill(0x62);
+  const dynPrep = prepareDynamicBearerDeposit(dynSecret);
+  const actualNet = 99_500_000n;
   const plain72 = new Uint8Array(MEMO_CT_LEN);
-  plain72.set(new TextEncoder().encode(DYN_MEMO_MAGIC), 0);
-  new DataView(plain72.buffer).setBigUint64(8, netDepositedAmount, true);
-  plain72.set(mintBytes, 16);
-  const stampedMemo106 = new Uint8Array(MEMO_ENTRY_WIRE_LEN);
-  stampedMemo106.set(dynPrep.dynMemoHead34, 0);
+  plain72.set(ascii.encode(DYN_MEMO_MAGIC), 0);
+  new DataView(plain72.buffer).setBigUint64(8, actualNet, true);
+  plain72.set(WSOL_BYTES, 16);
+  const stampedMemo = new Uint8Array(106);
+  stampedMemo.set(dynPrep.dynMemoHead34, 0);
   for (let i = 0; i < MEMO_CT_LEN; i++) {
-    stampedMemo106[DYN_MEMO_HEAD_LEN + i] = plain72[i] ^ dynPrep.dynMask72[i];
+    stampedMemo[34 + i] = plain72[i] ^ dynPrep.dynMask72[i];
   }
-  const dynPages = buildSyntheticPages({
-    poolId,
-    laneId,
-    leafIndex,
-    commitmentBytes: dynCm,
-    memo106: stampedMemo106,
-  });
-  const dynInspected = verifyBearerNoteFromAccounts({
-    decoded,
-    subtreePageData: dynPages.subPage,
-    memoPageData: dynPages.memoPage,
-    nullifierAccountExists: false,
-  });
-  assert.equal(dynInspected.isDynamic, true);
-  assert.equal(dynInspected.amount, netDepositedAmount);
-  assert.equal(dynInspected.mintB58, WSOL_MINT);
-
-  const recoveredDyn = scanPagesForBearerSecret({
-    secret,
-    poolId,
-    laneId,
-    subtreePageData: dynPages.subPage,
-    memoPageData: dynPages.memoPage,
-  });
-  assert.ok(recoveredDyn !== null);
-  assert.equal(recoveredDyn.isDynamic, true);
-  assert.equal(recoveredDyn.amount, netDepositedAmount);
-
-  // 3. Secret redaction across JSON.stringify and util.inspect
-  const prep = prepareBearerNote({
-    secret,
-    rand32: new Uint8Array(32).fill(0x23),
-    amount: 500_000n,
-    mint: WSOL_MINT,
-  });
-  for (const [obj, leakedHex] of [
-    [decoded, toHex(secret)],
-    [decoded, token],
-    [prep, toHex(prep.tweakBytes)],
-    [prep, toHex(prep.blindingBytes)],
-    [dynPrep, toHex(dynPrep.dynMask72)],
-    [dynInspected, toHex(dynInspected.blindingBytes)],
-  ]) {
-    const j = JSON.stringify(obj);
-    const ins = util.inspect(obj);
-    assert.ok(j.includes('<REDACTED>'), `JSON must redact: ${j}`);
-    assert.ok(ins.includes('<REDACTED>'), `inspect must redact: ${ins}`);
-    assert.ok(!j.includes(leakedHex), `JSON leaked secret: ${j}`);
-    assert.ok(!ins.includes(leakedHex), `inspect leaked secret: ${ins}`);
-  }
-
-  // 4. checkBearerClaimability dust / spent / mint-mismatch guards
-  const okClaim = checkBearerClaimability({
-    inspected: dynInspected,
-    relayerFee: 100_000n,
-  });
-  assert.equal(okClaim.claimable, true);
-  assert.equal(okClaim.netAmount, netDepositedAmount - 100_000n);
-  assert.equal(okClaim.shortfall, 0n);
-
-  const dustClaim = checkBearerClaimability({
-    inspected: dynInspected,
-    relayerFee: netDepositedAmount,
-  });
-  assert.equal(dustClaim.claimable, false);
-  assert.equal(dustClaim.shortfall, 1n);
-
-  const diffMintClaim = checkBearerClaimability({
-    inspected: dynInspected,
-    feeQuote: {
-      relayerFee: '50000',
-      feeMint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
-      feeSide: 'out',
-      billingMode: 'self_paying',
-    },
-  });
-  assert.equal(diffMintClaim.claimable, false);
-  assert.equal(diffMintClaim.feeMintMatches, false);
-
-  // Zero-fee sponsored quote with nominal WSOL feeMint MUST still allow claiming non-WSOL (e.g. USDC) notes
-  const usdcInspected = {
-    ...dynInspected,
-    mint: base58Decode('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'),
-    mintB58: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
-  };
-  const sponsoredNonWsolClaim = checkBearerClaimability({
-    inspected: usdcInspected,
-    feeQuote: {
-      relayerFee: '0',
-      feeMint: 'So11111111111111111111111111111111111111112',
-      feeSide: 'shielded_cm2',
-      billingMode: 'sponsored',
-    },
-  });
-  assert.equal(sponsoredNonWsolClaim.claimable, true);
-  assert.equal(sponsoredNonWsolClaim.netAmount, netDepositedAmount);
-  assert.equal(sponsoredNonWsolClaim.relayerFee, 0n);
-  assert.equal(sponsoredNonWsolClaim.feeMintMatches, false);
-
-  const spentClaim = checkBearerClaimability({
-    inspected: { ...dynInspected, status: 'spent' },
-    relayerFee: 1_000n,
-  });
-  assert.equal(spentClaim.claimable, false);
-
-  // 5. URI security checks (loopback http allowed; non-loopback http / query / path rejected)
-  assert.equal(isValidBearerNote(buildBearerClaimUri(token, 'http://localhost:3000/claim')), true);
-  assert.throws(
-    () => buildBearerClaimUri(token, 'https://example.org/audb1/claim'),
-    (e) => e instanceof AudrenBearerError && e.code === 'INVALID_TOKEN',
+  const dynKeys = deriveBearerKeys(dynSecret);
+  assert.equal(dynKeys.spendPkBytes.byteLength, 32);
+  const dynLeaf = computeDepositBundle(
+    computeDepositUserPre(
+      frFromBeBytesStrict(dynPrep.stealthOwner),
+      frFromBeBytesStrict(dynPrep.blinding),
+    ),
+    wsolAsset,
+    actualNet,
+    0n,
   );
-  assert.throws(
-    () => buildBearerClaimUri(token, 'https://example.org/%61udb1/claim'),
-    (e) => e instanceof AudrenBearerError && e.code === 'INVALID_TOKEN',
+  const dynPages = buildBearerPages(frToBeBytes(dynLeaf), stampedMemo, true);
+  const dynDecoded = decodeBearerNote(
+    encodeBearerNote({
+      secret: dynSecret,
+      poolId: 0,
+      bundleIndex: 0n,
+      memoIndex: 0n,
+      network: 'devnet',
+    }),
   );
-  assert.equal(isValidBearerNote(`https://example.org/%61udb1#${token}`), false);
-  assert.equal(isValidBearerNote(`https://example.org/claim?bearer=${token}`), false);
-  assert.equal(isValidBearerNote(`https://example.org/claim/${token}#ignored`), false);
-  assert.equal(isValidBearerNote(`http://attacker.com/claim#${token}`), false);
-});
-
-test('audren-bearer/v1: real WASM Groth16 omitNf1=true shielded & public claims via buildBearerClaimWitness', async () => {
-  const secret = new Uint8Array(32).fill(0x88);
-  const poolId = 0;
-  const laneId = 2;
-  const leafIndex = 3n;
-  const amount = 10_000_000n;
-  const mintBytes = toPubkeyBytes(WSOL_MINT);
-  const assetId = deriveAssetId(mintBytes);
-
-  const prep = prepareBearerNote({
-    secret,
-    rand32: new Uint8Array(32).fill(0x44),
-    amount,
-    mint: mintBytes,
+  const dynVerified = verifyBearerNoteFromAccounts({
+    decoded: dynDecoded,
+    bundlePageRaw: dynPages.bundlePage,
+    memoPageRaw: dynPages.memoPage,
+    nullifierPdaOwnedByProgram: false,
   });
-  const token = encodeBearerNote({ network: 'mainnet', poolId, laneId, leafIndex, secret });
-  const decoded = decodeBearerNote(token);
-  const { subPage, memoPage } = buildSyntheticPages({
-    poolId,
-    laneId,
-    leafIndex,
-    commitmentBytes: prep.commitmentBytes,
-    memo106: prep.memo106,
-  });
-  const inspected = verifyBearerNoteFromAccounts({
-    decoded,
-    subtreePageData: subPage,
-    memoPageData: memoPage,
-    nullifierAccountExists: false,
-  });
-  const ownedNote = bearerNoteToOwnedNote(inspected);
-  assert.equal(ownedNote.amount, amount);
-  assert.equal(ownedNote.spent, false);
-
-  // Build valid 4-ary Depth-20 tree with bearer note at (lane 2, leaf 3)
-  const leaves = [0n, 0n, 0n, prep.commitment];
-  let lroot = computeSubtree256Root(leaves, 4);
-  for (let h = 4; h < 18; h++) {
-    const z = ZERO_HASHES_4ARY[h];
-    lroot = poseidon4(lroot, z, z, z);
-  }
-  const laneRoots = Array.from({ length: NUM_LANES }, () => ZERO_HASHES_4ARY[18]);
-  laneRoots[laneId] = lroot;
-  const superRoot = computeSuperRoot4Ary(laneRoots);
-  const merklePath = buildHistoricalWitness4Ary({
-    laneId,
-    targetLeafIdx: leafIndex,
-    laneRoots,
-    laneLeafCount: 4n,
-    finalizedSubtreeRoots: [],
-    targetPageLeaves: leaves,
-    frontierPageLeaves: leaves,
-  });
-
-  const prover = await AudrenWasmProver.init();
-
-  // Path A: Shielded claim into Bob's vault (`omitNf1 = true`, `nf1 == 0`)
-  const bob = deriveKeysFromSeed(new Uint8Array(32).fill(0x99));
-  const claimMemo = encryptNoteMemo(bob.viewPk, new Uint8Array(32).fill(0xaa), amount, mintBytes);
-  const bobStealth = deriveStealthOwner(bob.spendPk, claimMemo.tweak);
-  const ctxPriv = computeTransactCtxHash({
-    programId: AUDREN_PROGRAM_ID,
-    poolId,
-    vkId: VK_ID_DEFAULT,
-    outLaneId: 1,
-    outputMask: 0b001,
-    assetMode: ASSET_MODE_PRIVATE,
-    unwrapWsol: false,
-    publicAssetId: new Uint8Array(32),
-    publicAmountOut: 0n,
-    relayerFeeAmount: 0n,
-    memosBytes: claimMemo.memo,
-  });
-  const builtPriv = buildBearerClaimWitness({
-    secret,
-    inspected,
-    merklePath,
-    superRoot,
-    ctxHash: ctxPriv,
-    out0: {
-      stealthOwner: bobStealth,
-      assetId,
-      amount,
-      blinding: claimMemo.blinding,
-    },
-  });
-  assert.equal(builtPriv.witness.omitNf1, true);
-  const privProof = prover.proveJoinsplit(builtPriv.witness, new Uint8Array(32).fill(0x12));
-  assert.equal(privProof.proof192.byteLength, 192);
-  assert.equal(toHex(privProof.nf0), toHex(inspected.nullifier));
-  assert.equal(toHex(privProof.nf1), '00'.repeat(32)); // economy omitNf1 = true!
-
-  // Path B: Public Solana unshield claim (`amountOut = amount - relayerFee`, `outputMask = 0`, `omitNf1 = true`)
-  const relayerFee = 500_000n;
-  const publicAmountOut = amount - relayerFee;
-  const recipientPubkey = base58Encode(new Uint8Array(32).fill(0x55));
-  const feePubkey = base58Encode(new Uint8Array(32).fill(0x66));
-  const ctxPub = computeTransactCtxHash({
-    programId: AUDREN_PROGRAM_ID,
-    poolId,
-    vkId: VK_ID_DEFAULT,
-    outLaneId: 0,
-    outputMask: 0,
-    assetMode: ASSET_MODE_PUBLIC,
-    unwrapWsol: true,
-    recipient: recipientPubkey,
-    relayerFeeRecipient: feePubkey,
-    publicAssetId: frToBeBytes(assetId),
-    publicAmountOut,
-    relayerFeeAmount: relayerFee,
-    memosBytes: new Uint8Array(0),
-  });
-  const builtPub = buildBearerClaimWitness({
-    secret,
-    inspected,
-    merklePath,
-    superRoot,
-    ctxHash: ctxPub,
-    amountOut: publicAmountOut,
-    relayerFee,
-  });
-  const pubProof = prover.proveJoinsplit(builtPub.witness, new Uint8Array(32).fill(0x34));
-  assert.equal(pubProof.proof192.byteLength, 192);
-  assert.equal(toHex(pubProof.nf0), toHex(inspected.nullifier));
-  assert.equal(toHex(pubProof.nf1), '00'.repeat(32));
+  assert.equal(dynVerified.status, 'unclaimed');
+  assert.equal(dynVerified.ownedNote.amount, actualNet);
 });

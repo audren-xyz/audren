@@ -75,8 +75,9 @@ export interface NativeFeeQuote {
    * Minimum flat fee floor in base units of `feeMint` (`ceil(costLamports * marginBps)` converted to
    * gross fee-mint base units), independent of `amount` / percentage bps.
    */
-  minFlatFeeUnits?: string
+  minFlatFeeUnits: string
   feeBps: number
+  maxFeeBps: number | null
   /** True when the fee is a flat per-mint rent/fee quote independent of transfer amount (`op === 'transfer'`). */
   flatFee?: boolean
   /** Number of NullifierPDA accounts priced into the quote (`1` when `omitNf1=true`, `2` when `omitNf1=false`). */

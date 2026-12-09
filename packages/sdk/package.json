@@ -1,9 +1,9 @@
 {
   "name": "@audren-xyz/sdk",
-  "version": "1.7.4",
+  "version": "2.0.0",
   "type": "module",
   "sideEffects": false,
-  "description": "TypeScript SDK for Audren — zero-indexer BN254 Groth16 global MASP core (PDAs, Poseidon, layouts, CompactWalletStore, gateway/relayer client, tx v1) plus WASM Groth16 prover (@audren-xyz/sdk/prover) and IDLs (@audren-xyz/sdk/idl)",
+  "description": "TypeScript SDK for Audren v2 — zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality for supported recipient memos, and classical BLS12-381 spend soundness. Core, WASM prover (@audren-xyz/sdk/prover), worker (@audren-xyz/sdk/worker), and IDLs (@audren-xyz/sdk/idl).",
   "homepage": "https://audren.xyz",
   "bugs": {
     "url": "https://github.com/audren-xyz/audren/issues"
@@ -19,7 +19,9 @@
     "privacy",
     "zk",
     "groth16",
-    "bn254",
+    "bls12-381",
+    "x-wing",
+    "post-quantum",
     "masp",
     "shielded",
     "wasm",
@@ -52,18 +54,21 @@
     "./prover-worker.js": "./dist/prover-worker.js",
     "./wasm/audren_circuits.wasm": "./wasm/audren_circuits.wasm",
     "./wasm/audren_joinsplit.pk": "./wasm/audren_joinsplit.pk",
+    "./wasm/audren_joinsplit.upk": "./wasm/audren_joinsplit.upk",
     "./idl/codama.json": "./idl/audren.codama.json",
     "./idl/anchor.json": "./idl/audren.anchor.json"
   },
   "dependencies": {
     "@noble/curves": "^2.4.0",
-    "@noble/hashes": "^2.4.0"
+    "@noble/hashes": "^2.4.0",
+    "@noble/post-quantum": "^0.8.0"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "test": "pnpm build && node --test test/*.test.mjs",
-    "prepack": "pnpm build"
+    "prepack": "pnpm build",
+    "prepublishOnly": "node -e \"import('node:fs').then(fs=>{const p=JSON.parse(fs.readFileSync('package.json','utf8'));for(const k of ['dependencies','peerDependencies','optionalDependencies']){for(const [n,v] of Object.entries(p[k]||{})){if(/^(file:|workspace:|link:|\\.\\.?\\/)/i.test(String(v))){console.error('Refusing to publish local specifier:',n,v);process.exit(1);}}}})\""
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

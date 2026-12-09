@@ -1,52 +1,73 @@
 import { ed25519 } from '@noble/curves/ed25519.js'
 import {
+  ARCHIVE_ROOT_WIRE_LEN,
   ASSET_MODE_PRIVATE,
   ASSET_MODE_PUBLIC,
   ASSOCIATED_TOKEN_PROGRAM_ID,
   AUDREN_PROGRAM_ID,
   AudrenSwapRouter,
+  BUNDLES_PER_PAGE,
+  BUNDLE_PAGE_LEN,
   CLASSIC_TOKEN_PROGRAM_ID,
   CU_LIMIT_OPEN_PAGE,
   CU_LIMIT_TRANSACT_FULL_EXIT,
   DEPOSIT_FLAG_DYNAMIC_MEMO,
   DEPOSIT_FLAG_FEE_FROM_AMOUNT,
+  DEPOSIT_FLAG_KEM_CAPSULE,
   DEPOSIT_FLAG_NATIVE_SOL,
+  DEPOSIT_FLAG_NEXT_BUNDLE,
+  DEPOSIT_FLAG_NEXT_KEM,
+  DEPOSIT_FLAG_NEXT_MEMO,
   DEPOSIT_FLAG_SEPARATE_RENT_PAYER,
   EPOCH_RING_LEN,
   EXEC_EXT_FLAG_NATIVE_SOL_OUT,
+  EXEC_EXT_FLAG_NEXT_BUNDLE,
+  EXEC_EXT_FLAG_NEXT_KEM,
+  EXEC_EXT_FLAG_NEXT_SIBLING,
   EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS,
   EXEC_FLAG_EXTENDED,
   EXEC_FLAG_FEE_ON_OUTPUT,
   EXEC_FLAG_NATIVE_SOL_IN,
+  EXEC_FLAG_NEXT_MEMO,
+  EXEC_FLAG_NEXT_NF,
+  EXEC_FLAG_OUT_KEM_CAPSULE,
   EXEC_FLAG_REFUND_LEFTOVER,
   EXEC_FLAG_ZERO_OUTPUT,
+  KEM_PAGE_LEN,
   MEMO_ENTRY_WIRE_LEN,
-  MEMO_NOTES_PER_PAGE,
   MEMO_PAGE_LEN,
   NUM_ESCROW_SHARDS,
-  NUM_LANES,
+  OPEN_PAGE_KIND_BUNDLE,
+  OPEN_PAGE_KIND_KEM,
   OPEN_PAGE_KIND_MEMO,
   OPEN_PAGE_KIND_NULLIFIER,
+  OPEN_PAGE_KIND_SIBLING,
   OPEN_PAGE_KIND_SUBROOT,
-  OPEN_PAGE_KIND_SUBTREE,
+  OPEN_PAGE_WIRE_LEN,
   PROTOCOL_VERSION,
+  REGISTER_KEM_KEY_WIRE_LEN,
   ROOT_RING_EPOCH,
   ROOT_RING_SLOT,
   SLOT_RING_LEN,
-  SUBROOTS_PER_PAGE,
-  SUBROOT_PAGE_LEN,
-  SUBTREE_LEAVES,
-  SUBTREE_PAGE_LEN,
+  SOLANA_TX_V1_MAX_SIGNATURES,
+  SOLANA_TX_V1_MAX_SIZE,
+  SOLANA_TX_V1_PREFIX,
   SYSTEM_PROGRAM_ID,
+  TAG_ARCHIVE_ROOT,
   TAG_DEPOSIT,
   TAG_EXEC_VIA_ESCROW,
-  OPEN_PAGE_WIRE_LEN,
   TAG_OPEN_PAGE,
+  TAG_REGISTER_KEM_KEY,
   TAG_TRANSACT,
   TOKEN_2022_PROGRAM_ID,
-  VK_ID_DEFAULT,
+  TRANSACT_FLAG_NEXT_BUNDLE,
+  TRANSACT_FLAG_NEXT_KEM,
+  TRANSACT_FLAG_NEXT_MEMO,
+  TRANSACT_FLAG_NEXT_NF,
+  TRANSACT_FLAG_NEXT_SIBLING,
   WITHDRAW_FLAG_UNWRAP_WSOL,
   WSOL_MINT,
+  XWING_CT_LEN,
   audrenInstructionToSolana,
   base58Decode,
   base58Encode,
@@ -55,37 +76,42 @@ import {
   buildOpenPageInstruction,
   bytesEqual,
   compileV1Message,
-  computeNoteCommitment,
+  computeDepositBundle,
+  computeDepositUserPre,
   computePageRollovers,
   computeToken2022NetAmount,
   decodeAudrenProgramError,
+  decodeBundlePage,
   decodeGlobalRootHistory,
-  decodeLaneHeader,
+  decodeKemKeyRegistry,
   decodePoolState,
-  decodeSubtreePage,
+  decodeTreeState,
   deriveAssetId,
   deriveAssociatedTokenAddressSync,
+  deriveBundlePdaSync,
   deriveEscrowPdaSync,
   deriveGuardianPdaSync,
-  deriveLanePdaSync,
-  deriveLaneRentVaultPdaSync,
+  deriveKemKeyRegistryPdaSync,
+  deriveKemPdaSync,
   deriveMemoPdaSync,
   deriveNfPagePdaSync,
   derivePoolPdaSync,
+  deriveRentVaultPdaSync,
   deriveRootsPdaSync,
-  encodePaymentId,
-  deriveStealthOwner,
+  deriveSiblingPdaSync,
   deriveSubrootPdaSync,
-  deriveSubtreePdaSync,
+  deriveTreePdaSync,
   deriveVaultAuthPdaSync,
+  deterministicDepositRentFee,
   discoverIntermediateEscrowAtas,
+  encodePaymentId,
   encryptNoteMemo,
+  formatAudrenFullAddress,
   frFromBeBytesStrict,
   frToBeBytes,
   fromBase64,
   parseAudrenAddress,
   parseToken2022TransferFeeConfig,
-  pickRandomLaneId,
   planAutoOpenPages,
   recommendedDepositCuLimit,
   recommendedTransactCuLimit,
@@ -93,6 +119,7 @@ import {
   toBase64,
   toHex,
   type AudrenInstruction,
+  type ParsedFullAudrenAddress,
   type SwapAggregatorSelection,
   type V1Instruction,
 } from '../lib/audren-crypto'
@@ -167,12 +194,199 @@ const MIN_DEMO_DEPOSIT_LAMPORTS = 100_000n
 const DEVNET_DAILY_FAUCET_MAX_LAMPORTS = 250_000_000n
 const DEVNET_DAILY_FAUCET_MAX_REQUESTS = 100
 const U64_MAX = 0xffff_ffff_ffff_ffffn
-const LANE_RENT_VAULT_RESERVE_FLOOR = 731_520n
+const LANE_RENT_VAULT_RESERVE_FLOOR = 1_002_240n
 const PAGE_RENT_FALLBACK_BY_KIND: Record<number, bigint> = {
-  [OPEN_PAGE_KIND_SUBTREE]: 42_590_720n,
-  [OPEN_PAGE_KIND_SUBROOT]: 49_743_360n,
-  [OPEN_PAGE_KIND_MEMO]: 52_669_440n,
-  [OPEN_PAGE_KIND_NULLIFIER]: 49_743_360n,
+  [OPEN_PAGE_KIND_BUNDLE]: 72_161_280n,
+  [OPEN_PAGE_KIND_SIBLING]: 72_161_280n,
+  [OPEN_PAGE_KIND_SUBROOT]: 72_161_280n,
+  [OPEN_PAGE_KIND_MEMO]: 69_265_920n,
+  [OPEN_PAGE_KIND_KEM]: 71_493_120n,
+  [OPEN_PAGE_KIND_NULLIFIER]: 68_152_320n,
+}
+const MAINNET_GENESIS_HASH = '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d'
+const DEVNET_GENESIS_HASH = 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG'
+const GENESIS_HASH_CACHE_TTL_MS = 15 * 60_000
+const genesisHashVerifiedCache = new Map<string, number>()
+
+interface ClusterRentSchedule {
+  bundlePageLamports: bigint
+  siblingPageLamports: bigint
+  subrootPageLamports: bigint
+  memoPageLamports: bigint
+  kemPageLamports: bigint
+  nfPageLamports: bigint
+  ataLamports: bigint
+  nullifierPdaLamports: bigint
+  rentVaultReserveLamports: bigint
+}
+const RENT_CACHE_TTL_MS = 10 * 60_000
+const clusterRentCache = new Map<string, { fetchedAt: number; schedule: ClusterRentSchedule }>()
+
+async function verifyRpcGenesisHashForUrl(rpcUrl: string, cluster: Cluster): Promise<void> {
+  const expected = cluster === 'mainnet' ? MAINNET_GENESIS_HASH : DEVNET_GENESIS_HASH
+  const cacheKey = `${cluster}|${rpcUrl}`
+  const now = Date.now()
+  const cachedAt = genesisHashVerifiedCache.get(cacheKey)
+  if (cachedAt !== undefined && now - cachedAt < GENESIS_HASH_CACHE_TTL_MS) {
+    return
+  }
+  let res: Response
+  try {
+    res = await fetch(rpcUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getGenesisHash', params: [] }),
+      redirect: 'manual',
+      signal: AbortSignal.timeout(10_000),
+    })
+  } catch {
+    throw new WorkerHttpError(503, `Solana RPC getGenesisHash transport error; retry shortly`, 'RPC_UNAVAILABLE')
+  }
+  if (!res.ok) {
+    await res.body?.cancel?.().catch(() => {})
+    if (res.status === 429) {
+      throw new WorkerHttpError(429, `Solana RPC getGenesisHash rate-limited (HTTP 429); retry shortly`, 'RPC_RATE_LIMITED')
+    }
+    if (res.status === 401 || res.status === 403) {
+      throw new WorkerHttpError(502, `Solana RPC getGenesisHash rejected credentials (HTTP ${res.status})`, 'RPC_AUTH_FAILED')
+    }
+    throw new WorkerHttpError(503, `Solana RPC getGenesisHash HTTP ${res.status}`, 'RPC_UNAVAILABLE')
+  }
+  const body = (await res.json().catch(() => null)) as { result?: unknown; error?: unknown } | null
+  const actual = body?.result
+  if (
+    body?.error !== undefined ||
+    typeof actual !== 'string' ||
+    !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(actual)
+  ) {
+    throw new WorkerHttpError(
+      503,
+      `Solana RPC getGenesisHash returned an invalid or error payload; retrying fallback`,
+      'RPC_UNAVAILABLE',
+    )
+  }
+  if (actual !== expected) {
+    throw new WorkerHttpError(
+      503,
+      `Configured ${cluster} RPC returned an unexpected cluster genesis hash. Request blocked.`,
+      'RPC_CLUSTER_MISMATCH',
+      true,
+    )
+  }
+  if (genesisHashVerifiedCache.size >= 32) genesisHashVerifiedCache.clear()
+  genesisHashVerifiedCache.set(cacheKey, now)
+}
+
+async function fetchClusterRentSchedule(env: Env, cluster: Cluster): Promise<ClusterRentSchedule> {
+  const now = Date.now()
+  const cached = clusterRentCache.get(cluster)
+  if (cached && now - cached.fetchedAt < RENT_CACHE_TTL_MS) {
+    return cached.schedule
+  }
+  try {
+    const [r10240, r9824, r10144, r9664, r165, r16, r0] = await Promise.all([
+      solanaRpc<number>(env, cluster, 'getMinimumBalanceForRentExemption', [10_240]),
+      solanaRpc<number>(env, cluster, 'getMinimumBalanceForRentExemption', [9_824]),
+      solanaRpc<number>(env, cluster, 'getMinimumBalanceForRentExemption', [10_144]),
+      solanaRpc<number>(env, cluster, 'getMinimumBalanceForRentExemption', [9_664]),
+      solanaRpc<number>(env, cluster, 'getMinimumBalanceForRentExemption', [165]),
+      solanaRpc<number>(env, cluster, 'getMinimumBalanceForRentExemption', [16]),
+      solanaRpc<number>(env, cluster, 'getMinimumBalanceForRentExemption', [0]),
+    ])
+    const toRentFloor = (v: number, fallback: bigint) =>
+      typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? (v === 0 ? 1n : BigInt(v)) : fallback
+    const schedule: ClusterRentSchedule = {
+      bundlePageLamports: toRentFloor(r10240, PAGE_RENT_FALLBACK_BY_KIND[OPEN_PAGE_KIND_BUNDLE]!),
+      siblingPageLamports: toRentFloor(r10240, PAGE_RENT_FALLBACK_BY_KIND[OPEN_PAGE_KIND_SIBLING]!),
+      subrootPageLamports: toRentFloor(r10240, PAGE_RENT_FALLBACK_BY_KIND[OPEN_PAGE_KIND_SUBROOT]!),
+      memoPageLamports: toRentFloor(r9824, PAGE_RENT_FALLBACK_BY_KIND[OPEN_PAGE_KIND_MEMO]!),
+      kemPageLamports: toRentFloor(r10144, PAGE_RENT_FALLBACK_BY_KIND[OPEN_PAGE_KIND_KEM]!),
+      nfPageLamports: toRentFloor(r9664, PAGE_RENT_FALLBACK_BY_KIND[OPEN_PAGE_KIND_NULLIFIER]!),
+      ataLamports: toRentFloor(r165, 2_039_280n),
+      nullifierPdaLamports: toRentFloor(r0, NULLIFIER_PDA_RENT_LAMPORTS),
+      rentVaultReserveLamports: toRentFloor(r16, LANE_RENT_VAULT_RESERVE_FLOOR),
+    }
+    clusterRentCache.set(cluster, { fetchedAt: now, schedule })
+    return schedule
+  } catch {
+    return {
+      bundlePageLamports: PAGE_RENT_FALLBACK_BY_KIND[OPEN_PAGE_KIND_BUNDLE]!,
+      siblingPageLamports: PAGE_RENT_FALLBACK_BY_KIND[OPEN_PAGE_KIND_SIBLING]!,
+      subrootPageLamports: PAGE_RENT_FALLBACK_BY_KIND[OPEN_PAGE_KIND_SUBROOT]!,
+      memoPageLamports: PAGE_RENT_FALLBACK_BY_KIND[OPEN_PAGE_KIND_MEMO]!,
+      kemPageLamports: PAGE_RENT_FALLBACK_BY_KIND[OPEN_PAGE_KIND_KEM]!,
+      nfPageLamports: PAGE_RENT_FALLBACK_BY_KIND[OPEN_PAGE_KIND_NULLIFIER]!,
+      ataLamports: 2_039_280n,
+      nullifierPdaLamports: NULLIFIER_PDA_RENT_LAMPORTS,
+      rentVaultReserveLamports: LANE_RENT_VAULT_RESERVE_FLOOR,
+    }
+  }
+}
+
+function pageRentForKind(schedule: ClusterRentSchedule, pageKind: number): bigint {
+  switch (pageKind) {
+    case OPEN_PAGE_KIND_BUNDLE:
+      return schedule.bundlePageLamports
+    case OPEN_PAGE_KIND_SIBLING:
+      return schedule.siblingPageLamports
+    case OPEN_PAGE_KIND_SUBROOT:
+      return schedule.subrootPageLamports
+    case OPEN_PAGE_KIND_MEMO:
+      return schedule.memoPageLamports
+    case OPEN_PAGE_KIND_KEM:
+      return schedule.kemPageLamports
+    case OPEN_PAGE_KIND_NULLIFIER:
+      return schedule.nfPageLamports
+    default:
+      return schedule.bundlePageLamports
+  }
+}
+
+async function handleRpcRent(url: URL, env: Env): Promise<Response> {
+  const cluster = parseCluster(
+    url.searchParams.has('cluster') ? url.searchParams.get('cluster') : undefined,
+  )
+  const schedule = await fetchClusterRentSchedule(env, cluster)
+  return jsonResponse({
+    cluster,
+    bundlePageLamports: schedule.bundlePageLamports.toString(),
+    siblingPageLamports: schedule.siblingPageLamports.toString(),
+    subrootPageLamports: schedule.subrootPageLamports.toString(),
+    memoPageLamports: schedule.memoPageLamports.toString(),
+    kemPageLamports: schedule.kemPageLamports.toString(),
+    nfPageLamports: schedule.nfPageLamports.toString(),
+    ataLamports: schedule.ataLamports.toString(),
+    nullifierPdaLamports: schedule.nullifierPdaLamports.toString(),
+    rentVaultReserveLamports: schedule.rentVaultReserveLamports.toString(),
+  })
+}
+const NULLIFIER_PDA_RENT_LAMPORTS = 890_880n
+const DEVNET_TX_FEE_BUFFER_LAMPORTS = 6_000n
+const LIVE_PER_NOTE_RENT_LAMPORTS = 1_661_834n
+const LIVE_PER_NF_PAGE_RENT_LAMPORTS = 113_588n
+const LIVE_PER_KEM_RENT_LAMPORTS = 7_943_680n
+
+function isInitializedAudrenPageAccount(
+  acc: { owner?: string; data?: [string, string] } | null | undefined,
+): boolean {
+  if (!acc || acc.owner !== AUDREN_PROGRAM_ID || !acc.data?.[0]) return false
+  try {
+    return fromBase64(acc.data[0]).byteLength >= 64
+  } catch {
+    return false
+  }
+}
+
+function isDefinitePreBroadcastError(err: unknown): boolean {
+  return (
+    err instanceof WorkerHttpError &&
+    (err.preBroadcast === true ||
+      err.status === 422 ||
+      err.code === 'RPC_CLUSTER_MISMATCH' ||
+      err.code === 'RPC_UNCONFIGURED' ||
+      err.code === 'RPC_AUTH_FAILED' ||
+      err.code === 'RPC_RATE_LIMITED')
+  )
 }
 const MAX_JSON_BODY_BYTES = 65_536
 const RATE_WINDOW_SHORT_MS = 60 * 1000
@@ -199,16 +413,20 @@ const RPC_SEND_ALLOWED_COMPANION_PROGRAMS = new Set<string>([
 const RPC_SEND_ALLOWED_AUDREN_TAGS = new Set<number>([
   TAG_OPEN_PAGE,
   TAG_DEPOSIT,
+  TAG_REGISTER_KEM_KEY,
   TAG_TRANSACT,
   TAG_EXEC_VIA_ESCROW,
+  TAG_ARCHIVE_ROOT,
 ])
 
 class TxConfirmationTimeoutError extends Error {
   readonly signature: string
-  constructor(signature: string) {
+  readonly extra?: Record<string, unknown>
+  constructor(signature: string, extra?: Record<string, unknown>) {
     super('Transaction confirmation timed out')
     this.name = 'TxConfirmationTimeoutError'
     this.signature = signature
+    this.extra = extra
   }
 }
 
@@ -312,6 +530,7 @@ interface ParsedAddressTableLookup {
 }
 
 interface ParsedWireTransaction {
+  firstSignature: string
   signers: string[]
   staticKeys: string[]
   writableAccountIndices: ReadonlySet<number>
@@ -320,10 +539,109 @@ interface ParsedWireTransaction {
 }
 
 /**
- * Decode a signed Solana legacy or v0 (`0x80`) wire transaction and return
- * the static signer pubkeys plus the ordered list of top-level instructions.
+ * Decode a signed Solana legacy, v0 (`0x80`), or v1 (`0x81`, SIMD-0385 `<= 4,096 B`) wire
+ * transaction and return the static signer pubkeys plus the ordered list of top-level instructions.
  */
 function extractTransactionDetails(wire: Uint8Array): ParsedWireTransaction {
+  // Solana Transaction v1 (`0x81`): messageBytes || signatures (fixed numReqSigs * 64 B)
+  if (wire.byteLength >= 42 && wire[0] === SOLANA_TX_V1_PREFIX) {
+    if (wire.byteLength > SOLANA_TX_V1_MAX_SIZE) {
+      throw new Error(`Solana v1 transaction byte length ${wire.byteLength} exceeds ${SOLANA_TX_V1_MAX_SIZE}`)
+    }
+    const numReqSigs = wire[1]!
+    const numRoSigned = wire[2]!
+    const numRoUnsigned = wire[3]!
+    if (numReqSigs < 1 || numReqSigs > SOLANA_TX_V1_MAX_SIGNATURES) {
+      throw new Error('Invalid v1 transaction signature count')
+    }
+    const msgLen = wire.byteLength - numReqSigs * 64
+    if (msgLen < 42) {
+      throw new Error('Truncated v1 transaction signatures')
+    }
+    const configMask = readU32Le(wire, 4)
+    if ((configMask & ~0x1f) !== 0) {
+      throw new Error(`Unsupported v1 configMask bits (0x${configMask.toString(16)})`)
+    }
+    const prioBits = configMask & 0b11
+    if (prioBits !== 0 && prioBits !== 0b11) {
+      throw new Error('Invalid v1 priority fee configMask')
+    }
+    const numIxs = wire[40]!
+    const numAddrs = wire[41]!
+    if (
+      numAddrs < numReqSigs ||
+      numAddrs > 64 ||
+      numRoSigned > numReqSigs ||
+      numReqSigs + numRoUnsigned > numAddrs ||
+      numIxs < 1 ||
+      numIxs > 64
+    ) {
+      throw new Error('Invalid v1 transaction header counts')
+    }
+    let off = 42
+    if (off + numAddrs * 32 > msgLen) {
+      throw new Error('Truncated v1 static account keys')
+    }
+    const staticKeys: string[] = []
+    for (let i = 0; i < numAddrs; i++) {
+      staticKeys.push(base58Encode(wire.subarray(off, off + 32)))
+      off += 32
+    }
+    if (prioBits === 0b11) off += 8
+    if ((configMask & 0b100) !== 0) off += 4
+    if ((configMask & 0b1000) !== 0) off += 4
+    if ((configMask & 0b10000) !== 0) off += 4
+    if (off + numIxs * 4 > msgLen) {
+      throw new Error('Truncated v1 instruction headers')
+    }
+    const headers: Array<{ programIdx: number; accCount: number; dataLen: number }> = []
+    for (let i = 0; i < numIxs; i++) {
+      const programIdx = wire[off]!
+      const accCount = wire[off + 1]!
+      const dataLen = readU16Le(wire, off + 2)
+      if (programIdx >= numAddrs) {
+        throw new Error('Invalid v1 instruction program index')
+      }
+      headers.push({ programIdx, accCount, dataLen })
+      off += 4
+    }
+    const instructions: ParsedWireInstruction[] = []
+    for (const h of headers) {
+      if (off + h.accCount + h.dataLen > msgLen) {
+        throw new Error('Truncated v1 instruction payload')
+      }
+      const accountIndices: number[] = []
+      for (let a = 0; a < h.accCount; a++) {
+        const idx = wire[off + a]!
+        if (idx >= numAddrs) throw new Error('Invalid v1 instruction account index')
+        accountIndices.push(idx)
+      }
+      off += h.accCount
+      const data = wire.subarray(off, off + h.dataLen)
+      off += h.dataLen
+      instructions.push({ programId: staticKeys[h.programIdx]!, accountIndices, data })
+    }
+    if (off !== msgLen) {
+      throw new Error('Unexpected trailing bytes in v1 message')
+    }
+    const writableAccountIndices = new Set<number>()
+    const writableSignerEnd = numReqSigs - numRoSigned
+    const writableNonSignerEnd = numAddrs - numRoUnsigned
+    for (let i = 0; i < numAddrs; i++) {
+      if (i < numReqSigs ? i < writableSignerEnd : i < writableNonSignerEnd) {
+        writableAccountIndices.add(i)
+      }
+    }
+    return {
+      firstSignature: base58Encode(wire.subarray(msgLen, msgLen + 64)),
+      signers: staticKeys.slice(0, numReqSigs),
+      staticKeys,
+      writableAccountIndices,
+      addressTableLookups: [],
+      instructions,
+    }
+  }
+
   // Solana legacy or v0 (`0x80`) wire transaction: short_vec(sigs) || message
   if (wire.byteLength < 64 || wire.byteLength > 1_232) {
     throw new Error(`Invalid legacy/v0 transaction byte length (${wire.byteLength})`)
@@ -441,6 +759,7 @@ function extractTransactionDetails(wire: Uint8Array): ParsedWireTransaction {
     }
   }
   return {
+    firstSignature: base58Encode(wire.subarray(afterSigsLen, afterSigsLen + 64)),
     signers: staticKeys.slice(0, numReqSigs),
     staticKeys,
     writableAccountIndices,
@@ -797,6 +1116,7 @@ interface JupiterTokenV2 {
 }
 
 interface PoolRootHistorySummary {
+  vkId: number
   slotCursor: number
   epochCursor: number
   slotCount: number
@@ -805,10 +1125,10 @@ interface PoolRootHistorySummary {
   stableSlot: string
   stableEpochId: string
   epochInterval: string
-  latestSuperRoot: string
-  stableSuperRoot: string
-  latestLaneCounts: string[]
-  stableLaneCounts: string[]
+  latestAGlobalHex: string
+  stableAGlobalHex: string
+  latestSha256RootHex: string
+  stableSha256RootHex: string
 }
 
 interface InitializedPoolSnapshot {
@@ -819,26 +1139,37 @@ interface InitializedPoolSnapshot {
   poolId: number
   poolPda: string
   rootsPda: string
+  treePda: string
+  rentVaultPda: string
   vaultAuthPda: string
   wsolVaultAta: string
   wsolVaultLamports: string
   paused: number
-  activeLanes: number
+  vkId: number
   rootEpochInterval: string
   noteRentFee: string
   deterministicNoteRentFee: string
+  deterministicNoteRentFeeWithKem: string
   nfRentFee: string
+  kemRentFee: string
+  timelockDelaySlots: string
+  timelockPendingKind: number
   currentSlot: string
   currentEpoch: string
+  totalBundles: string
   totalNotes: string
   totalNullifiers: string
-  lanes: Array<{
-    laneId: number
-    lanePda: string
-    nextLeaf: string
+  totalKems: string
+  tree: {
+    nextBundleIndex: string
+    nextSiblingIndex: string
+    nextMemoIndex: string
+    nextKemIndex: string
     nfCount: string
-    currentRootHex: string
-  } | null>
+    subrootCount: string
+    stableBundleIndex: string
+    stableEpochId: string
+  } | null
   rootHistory: PoolRootHistorySummary | null
 }
 
@@ -850,6 +1181,8 @@ interface UninitializedPoolSnapshot {
   poolId: number
   poolPda: string
   rootsPda: string
+  treePda: string
+  rentVaultPda: string
   vaultAuthPda: string
   wsolVaultAta: string
   wsolVaultLamports: string
@@ -876,7 +1209,9 @@ let devnetFaucetDay = ''
 let devnetFaucetDailyLamports = 0n
 let devnetFaucetDailyRequests = 0
 
-function reserveDevnetDailyFaucet(amountLamports: bigint): { allowed: true } | { allowed: false } {
+function reserveDevnetDailyFaucet(
+  amountLamports: bigint,
+): { allowed: true; day: string } | { allowed: false } {
   const today = new Date().toISOString().slice(0, 10)
   if (devnetFaucetDay !== today) {
     devnetFaucetDay = today
@@ -891,10 +1226,11 @@ function reserveDevnetDailyFaucet(amountLamports: bigint): { allowed: true } | {
   }
   devnetFaucetDailyRequests += 1
   devnetFaucetDailyLamports += amountLamports
-  return { allowed: true }
+  return { allowed: true, day: today }
 }
 
-function releaseDevnetDailyFaucet(amountLamports: bigint): void {
+function releaseDevnetDailyFaucet(amountLamports: bigint, reservedDay: string): void {
+  if (devnetFaucetDay !== reservedDay) return
   if (devnetFaucetDailyRequests > 0) devnetFaucetDailyRequests -= 1
   devnetFaucetDailyLamports =
     devnetFaucetDailyLamports > amountLamports ? devnetFaucetDailyLamports - amountLamports : 0n
@@ -979,18 +1315,27 @@ function enforceRateLimit(
   return null
 }
 
-function parseCluster(raw: string | null | undefined): Cluster {
-  return raw === 'devnet' ? 'devnet' : 'mainnet'
+function parseCluster(raw: unknown): Cluster {
+  if (raw === undefined) return 'mainnet'
+  if (raw === 'mainnet' || raw === 'devnet') return raw
+  throw new WorkerHttpError(
+    400,
+    'Invalid cluster parameter (expected "mainnet" or "devnet")',
+    'INVALID_CLUSTER',
+    true,
+  )
 }
 
 class WorkerHttpError extends Error {
   status: number
   code?: string
-  constructor(status: number, message: string, code?: string) {
+  preBroadcast?: boolean
+  constructor(status: number, message: string, code?: string, preBroadcast?: boolean) {
     super(message)
     this.name = 'WorkerHttpError'
     this.status = status
     this.code = code
+    this.preBroadcast = preBroadcast
   }
 }
 
@@ -1030,12 +1375,26 @@ async function solanaRpc<T>(env: Env, cluster: Cluster, method: string, params: 
   const rpcUrls = getRpcUrls(env, cluster)
   const canRetry = IDEMPOTENT_RPC_METHODS.has(method)
   let lastErr: Error | null = null
+  let anyBroadcastPossiblyDelivered = false
 
   for (let uIdx = 0; uIdx < rpcUrls.length; uIdx++) {
     const rpcUrl = rpcUrls[uIdx]!
+    try {
+      await verifyRpcGenesisHashForUrl(rpcUrl, cluster)
+    } catch (genesisErr) {
+      if (genesisErr instanceof WorkerHttpError && genesisErr.code === 'RPC_CLUSTER_MISMATCH') {
+        throw genesisErr
+      }
+      lastErr =
+        genesisErr instanceof Error
+          ? genesisErr
+          : new WorkerHttpError(503, 'RPC genesis verification failed', 'RPC_UNAVAILABLE', true)
+      continue
+    }
     const attempts = canRetry ? 2 : 1
     let allowFallbackForNonIdempotent = false
     for (let attempt = 0; attempt < attempts; attempt++) {
+      let thisAttemptPossiblyDelivered = method === 'sendTransaction'
       let res: Response
       try {
         res = await fetch(rpcUrl, {
@@ -1046,6 +1405,7 @@ async function solanaRpc<T>(env: Env, cluster: Cluster, method: string, params: 
           signal: AbortSignal.timeout(15_000),
         })
       } catch {
+        if (thisAttemptPossiblyDelivered) anyBroadcastPossiblyDelivered = true
         lastErr = new WorkerHttpError(503, `Solana RPC ${method} transport error; retry shortly`, 'RPC_UNAVAILABLE')
         if (attempt + 1 < attempts) {
           await new Promise((r) => setTimeout(r, 250))
@@ -1056,11 +1416,29 @@ async function solanaRpc<T>(env: Env, cluster: Cluster, method: string, params: 
       if (!res.ok) {
         await res.body?.cancel?.().catch(() => {})
         if (res.status === 429) {
+          thisAttemptPossiblyDelivered = false
           allowFallbackForNonIdempotent = true
           lastErr = new WorkerHttpError(429, `Solana RPC ${method} rate-limited (HTTP 429); retry shortly`, 'RPC_RATE_LIMITED')
-        } else {
+        } else if (res.status === 401 || res.status === 403) {
+          thisAttemptPossiblyDelivered = false
+          allowFallbackForNonIdempotent = true
           lastErr = new WorkerHttpError(
-            res.status >= 500 ? 503 : 502,
+            502,
+            `Solana RPC ${method} rejected credentials (HTTP ${res.status})`,
+            'RPC_AUTH_FAILED',
+          )
+        } else if (res.status >= 300 && res.status < 500) {
+          thisAttemptPossiblyDelivered = false
+          lastErr = new WorkerHttpError(
+            502,
+            `Solana RPC ${method} HTTP ${res.status}`,
+            'RPC_UNAVAILABLE',
+            true,
+          )
+        } else {
+          if (thisAttemptPossiblyDelivered) anyBroadcastPossiblyDelivered = true
+          lastErr = new WorkerHttpError(
+            503,
             `Solana RPC ${method} HTTP ${res.status}`,
             'RPC_UNAVAILABLE',
           )
@@ -1075,6 +1453,7 @@ async function solanaRpc<T>(env: Env, cluster: Cluster, method: string, params: 
       try {
         json = (await res.json()) as { result?: T; error?: { code?: number; message?: string; data?: unknown } }
       } catch {
+        if (thisAttemptPossiblyDelivered) anyBroadcastPossiblyDelivered = true
         lastErr = new WorkerHttpError(502, `Solana RPC ${method} invalid JSON response`, 'RPC_UNAVAILABLE')
         break
       }
@@ -1086,6 +1465,7 @@ async function solanaRpc<T>(env: Env, cluster: Cluster, method: string, params: 
           rpcCode === 429 ||
           /too many requests|rate limit/i.test(rawErr)
         if (isJsonRpcRateLimit) {
+          thisAttemptPossiblyDelivered = false
           allowFallbackForNonIdempotent = true
           lastErr = new WorkerHttpError(429, `Solana RPC ${method} rate-limited; retry shortly`, 'RPC_RATE_LIMITED')
           if (attempt + 1 < attempts) {
@@ -1096,20 +1476,60 @@ async function solanaRpc<T>(env: Env, cluster: Cluster, method: string, params: 
         }
         const errData =
           json.error.data && typeof json.error.data === 'object'
-            ? (json.error.data as { logs?: unknown })
+            ? (json.error.data as { logs?: unknown; err?: unknown })
             : undefined
         const logs =
           Array.isArray(errData?.logs) && errData.logs.every((l) => typeof l === 'string')
             ? (errData.logs as string[])
             : undefined
+        const isAlreadyProcessed =
+          /already been processed|alreadyprocessed/i.test(rawErr) ||
+          errData?.err === 'AlreadyProcessed'
+        if (method === 'sendTransaction' && isAlreadyProcessed) {
+          throw new WorkerHttpError(
+            503,
+            `Solana RPC sendTransaction reported transaction already processed: ${rawErr}`,
+            'BROADCAST_AMBIGUOUS',
+            false,
+          )
+        }
         const decoded = decodeAudrenProgramError(json.error.data ?? rawErr, {
           logs,
           requireProgramAttribution: true,
         })
         if (decoded) {
-          throw new WorkerHttpError(422, `${decoded.message} ${decoded.hint}`, decoded.name ?? 'SIMULATION_FAILED')
+          throw new WorkerHttpError(
+            422,
+            `${decoded.message} ${decoded.hint}`,
+            decoded.name ?? 'SIMULATION_FAILED',
+            true,
+          )
         }
-        if (method === 'sendTransaction' || /simulation failed|blockhash not found|insufficient/i.test(rawErr)) {
+        if (method === 'sendTransaction') {
+          const isDefiniteSendRejection =
+            rpcCode === -32002 ||
+            rpcCode === -32003 ||
+            rpcCode === -32600 ||
+            rpcCode === -32602 ||
+            /simulation failed|blockhash not found|insufficient|invalid|signature verification/i.test(
+              rawErr,
+            )
+          if (isDefiniteSendRejection) {
+            throw new WorkerHttpError(
+              422,
+              `Solana RPC ${method}: ${rawErr}`,
+              'SIMULATION_FAILED',
+              true,
+            )
+          }
+          throw new WorkerHttpError(
+            503,
+            `Solana RPC ${method} returned an ambiguous error: ${rawErr}`,
+            'BROADCAST_AMBIGUOUS',
+            false,
+          )
+        }
+        if (/simulation failed|blockhash not found|insufficient/i.test(rawErr)) {
           throw new WorkerHttpError(422, `Solana RPC ${method}: ${rawErr}`, 'SIMULATION_FAILED')
         }
         throw new Error(`Solana RPC ${method}: ${rawErr}`)
@@ -1121,6 +1541,18 @@ async function solanaRpc<T>(env: Env, cluster: Cluster, method: string, params: 
     if (!canRetry && !allowFallbackForNonIdempotent) {
       break
     }
+  }
+  if (method === 'sendTransaction' && !anyBroadcastPossiblyDelivered) {
+    if (lastErr instanceof WorkerHttpError) {
+      lastErr.preBroadcast = true
+      throw lastErr
+    }
+    throw new WorkerHttpError(
+      503,
+      lastErr instanceof Error ? lastErr.message : `Solana RPC ${method} unavailable`,
+      'RPC_UNAVAILABLE',
+      true,
+    )
   }
   throw lastErr ?? new WorkerHttpError(503, `Solana RPC ${method} unavailable`, 'RPC_UNAVAILABLE')
 }
@@ -1153,21 +1585,56 @@ async function sendAndConfirmV1(
   options?: { preflightCommitment?: 'processed' | 'confirmed' },
 ): Promise<{ signature: string; slot: number; wireBytes: number }> {
   const preflightCommitment = options?.preflightCommitment ?? 'confirmed'
-  const bh = await solanaRpc<{ value: { blockhash: string } }>(env, cluster, 'getLatestBlockhash', [
-    { commitment: 'confirmed' },
-  ])
-  const compiled = compileV1Message({
-    feePayer: signer.pubkeyBytes,
-    recentBlockhash: base58Decode(bh.value.blockhash),
-    instructions,
-    config: { computeUnitLimit, priorityFeeLamports: 1_000n },
-  })
-  const sig = ed25519.sign(compiled.messageBytes, signer.secretSeed)
-  const wire = serializeV1Transaction(compiled, [sig])
-  const txSig = await solanaRpc<string>(env, cluster, 'sendTransaction', [
-    toBase64(wire),
-    { encoding: 'base64', preflightCommitment, maxRetries: 3 },
-  ])
+  let wire: Uint8Array
+  let localSig: string
+  try {
+    // Per-URL genesis verification runs inside solanaRpc() for both getLatestBlockhash and sendTransaction
+    // so primary RPC outages fail over cleanly to secondary endpoints without aborting prematurely.
+    const bh = await solanaRpc<{ value: { blockhash: string } }>(env, cluster, 'getLatestBlockhash', [
+      { commitment: 'confirmed' },
+    ])
+    const compiled = compileV1Message({
+      feePayer: signer.pubkeyBytes,
+      recentBlockhash: base58Decode(bh.value.blockhash),
+      instructions,
+      config: { computeUnitLimit, priorityFeeLamports: 1_000n },
+    })
+    const sig = ed25519.sign(compiled.messageBytes, signer.secretSeed)
+    localSig = base58Encode(sig)
+    wire = serializeV1Transaction(compiled, [sig])
+  } catch (preErr) {
+    if (preErr instanceof WorkerHttpError) {
+      preErr.preBroadcast = true
+      throw preErr
+    }
+    throw new WorkerHttpError(
+      503,
+      preErr instanceof Error ? preErr.message : 'Failed to prepare transaction before broadcast',
+      'RPC_UNAVAILABLE',
+      true,
+    )
+  }
+  let rpcSig: string
+  try {
+    rpcSig = await solanaRpc<string>(env, cluster, 'sendTransaction', [
+      toBase64(wire),
+      { encoding: 'base64', preflightCommitment, maxRetries: 3 },
+    ])
+  } catch (sendErr) {
+    if (isDefinitePreBroadcastError(sendErr)) {
+      throw sendErr
+    }
+    throw new TxConfirmationTimeoutError(localSig, {
+      confirmed: false,
+      ambiguousDelivery: true,
+    })
+  }
+  if (typeof rpcSig !== 'string' || rpcSig !== localSig) {
+    throw new TxConfirmationTimeoutError(localSig, {
+      confirmed: false,
+      ambiguousDelivery: true,
+    })
+  }
 
   let slot = 0
   let confirmed = false
@@ -1179,22 +1646,26 @@ async function sendAndConfirmV1(
     try {
       st = await solanaRpc<{
         value: Array<{ confirmationStatus?: string | null; err?: unknown; slot?: number } | null>
-      }>(env, cluster, 'getSignatureStatuses', [[txSig]])
+      }>(env, cluster, 'getSignatureStatuses', [[localSig]])
     } catch {
       continue
     }
     const cur = st.value?.[0]
-    if (cur?.err) throw new Error(`Transaction failed on-chain: ${JSON.stringify(cur.err)}`)
-    if (cur?.confirmationStatus === 'confirmed' || cur?.confirmationStatus === 'finalized') {
+    const isConfirmed =
+      cur?.confirmationStatus === 'confirmed' || cur?.confirmationStatus === 'finalized'
+    if (isConfirmed && cur?.err) {
+      throw new Error(`Transaction failed on-chain: ${JSON.stringify(cur.err)}`)
+    }
+    if (isConfirmed) {
       slot = cur.slot ?? 0
       confirmed = true
       break
     }
   }
   if (!confirmed) {
-    throw new TxConfirmationTimeoutError(txSig)
+    throw new TxConfirmationTimeoutError(localSig, { confirmed: false })
   }
-  return { signature: txSig, slot, wireBytes: wire.byteLength }
+  return { signature: localSig, slot, wireBytes: wire.byteLength }
 }
 
 function readSplTokenAmount(b64: string | undefined): bigint {
@@ -1211,28 +1682,27 @@ async function fetchPoolSnapshot(
 ): Promise<InitializedPoolSnapshot | UninitializedPoolSnapshot> {
   const poolPda = derivePoolPdaSync(poolId, AUDREN_PROGRAM_ID).address
   const rootsPda = deriveRootsPdaSync(poolId, AUDREN_PROGRAM_ID).address
+  const treePda = deriveTreePdaSync(poolId, AUDREN_PROGRAM_ID).address
+  const rentVaultPda = deriveRentVaultPdaSync(poolId, AUDREN_PROGRAM_ID).address
   const vaultAuthPda = deriveVaultAuthPdaSync(poolId, AUDREN_PROGRAM_ID).address
   const wsolVaultAta = deriveAssociatedTokenAddressSync(
     vaultAuthPda,
     WSOL_MINT,
     CLASSIC_TOKEN_PROGRAM_ID,
   ).address
-  const allLanePdas: string[] = []
-  for (let l = 0; l < NUM_LANES; l++) {
-    allLanePdas.push(deriveLanePdaSync(poolId, l, AUDREN_PROGRAM_ID).address)
-  }
 
-  // Fetch [poolPda, rootsPda, wsolVaultAta, lane_0..lane_15] atomically in ONE batched RPC call
+  // Fetch [poolPda, rootsPda, treePda, wsolVaultAta] atomically in ONE batched RPC call
   const head = await solanaRpc<{
     value: Array<{ data: [string, string]; lamports: number } | null>
   }>(env, cluster, 'getMultipleAccounts', [
-    [poolPda, rootsPda, wsolVaultAta, ...allLanePdas],
+    [poolPda, rootsPda, treePda, wsolVaultAta],
     { encoding: 'base64', commitment: 'confirmed' },
   ])
 
   const poolAcc = head.value[0]
   const rootsAcc = head.value[1]
-  const wsolVaultLamports = readSplTokenAmount(head.value[2]?.data?.[0]).toString()
+  const treeAcc = head.value[2]
+  const wsolVaultLamports = readSplTokenAmount(head.value[3]?.data?.[0]).toString()
   if (!poolAcc?.data?.[0]) {
     return {
       initialized: false,
@@ -1242,6 +1712,8 @@ async function fetchPoolSnapshot(
       poolId,
       poolPda,
       rootsPda,
+      treePda,
+      rentVaultPda,
       vaultAuthPda,
       wsolVaultAta,
       wsolVaultLamports,
@@ -1249,45 +1721,55 @@ async function fetchPoolSnapshot(
   }
 
   const pool = decodePoolState(fromBase64(poolAcc.data[0]))
-  const [epochInfo, subRent, srRent, memoRent] = await Promise.all([
+  const [epochInfo, page10kRent, memoRent, kemRent] = await Promise.all([
     solanaRpc<{ epoch: number; absoluteSlot: number }>(env, cluster, 'getEpochInfo', [
       { commitment: 'confirmed' },
     ]),
-    solanaRpc<number>(env, cluster, 'getMinimumBalanceForRentExemption', [SUBTREE_PAGE_LEN]),
-    solanaRpc<number>(env, cluster, 'getMinimumBalanceForRentExemption', [SUBROOT_PAGE_LEN]),
+    solanaRpc<number>(env, cluster, 'getMinimumBalanceForRentExemption', [BUNDLE_PAGE_LEN]),
     solanaRpc<number>(env, cluster, 'getMinimumBalanceForRentExemption', [MEMO_PAGE_LEN]),
+    solanaRpc<number>(env, cluster, 'getMinimumBalanceForRentExemption', [KEM_PAGE_LEN]),
   ])
   const currentSlot = epochInfo.absoluteSlot
   const currentEpoch = epochInfo.epoch
-  const divCeil = (a: bigint, b: bigint) => (a + b - 1n) / b
-  const clampRent = (n: number) => {
-    const v = BigInt(n)
-    return v > 0n ? v : 1n
-  }
-  const livePerNote =
-    divCeil(clampRent(subRent), BigInt(SUBTREE_LEAVES)) +
-    divCeil(clampRent(srRent), BigInt(SUBTREE_LEAVES * SUBROOTS_PER_PAGE)) +
-    divCeil(clampRent(memoRent), BigInt(MEMO_NOTES_PER_PAGE))
-  const deterministicNoteRentFee =
-    pool.noteRentFee === 0n ? 0n : pool.noteRentFee < livePerNote ? pool.noteRentFee : livePerNote
-
-  const lanes = allLanePdas.slice(0, pool.activeLanes).map((pda, idx) => {
-    const acc = head.value[3 + idx]
-    if (!acc?.data?.[0]) return null
-    const hdr = decodeLaneHeader(fromBase64(acc.data[0]))
-    return {
-      laneId: hdr.laneId,
-      lanePda: pda,
-      nextLeaf: hdr.nextLeaf.toString(),
-      nfCount: hdr.nfCount.toString(),
-      currentRootHex: toHex(hdr.currentRoot),
-    }
+  const deterministicNoteRentFee = deterministicDepositRentFee({
+    noteRentFeeCap: pool.noteRentFee,
+    kemRentFeeCap: pool.kemRentFee,
+    hasKem: false,
+    page10kRent: BigInt(page10kRent),
+    memoRent: BigInt(memoRent),
+    kemRent: BigInt(kemRent),
   })
+  const deterministicNoteRentFeeWithKem = deterministicDepositRentFee({
+    noteRentFeeCap: pool.noteRentFee,
+    kemRentFeeCap: pool.kemRentFee,
+    hasKem: true,
+    page10kRent: BigInt(page10kRent),
+    memoRent: BigInt(memoRent),
+    kemRent: BigInt(kemRent),
+  })
+
+  let tree: InitializedPoolSnapshot['tree'] = null
+  if (treeAcc?.data?.[0]) {
+    const tr = decodeTreeState(fromBase64(treeAcc.data[0]))
+    tree = {
+      nextBundleIndex: tr.nextBundleIndex.toString(),
+      nextSiblingIndex: tr.nextSiblingIndex.toString(),
+      nextMemoIndex: tr.nextMemoIndex.toString(),
+      nextKemIndex: tr.nextKemIndex.toString(),
+      nfCount: tr.nfCount.toString(),
+      subrootCount: tr.subrootCount.toString(),
+      stableBundleIndex: tr.stableBundleIndex.toString(),
+      stableEpochId: tr.stableEpochId.toString(),
+    }
+  }
 
   let rootHistory: PoolRootHistorySummary | null = null
   if (rootsAcc?.data?.[0]) {
     const rh = decodeGlobalRootHistory(fromBase64(rootsAcc.data[0]))
+    const latestSlotEntry = rh.slotRing[rh.slotCursor]
+    const stableEpochEntry = rh.epochRing[rh.epochCursor]
     rootHistory = {
+      vkId: rh.vkId,
       slotCursor: rh.slotCursor,
       epochCursor: rh.epochCursor,
       slotCount: rh.slotCount,
@@ -1296,15 +1778,12 @@ async function fetchPoolSnapshot(
       stableSlot: rh.stableSlot.toString(),
       stableEpochId: rh.stableEpochId.toString(),
       epochInterval: rh.epochInterval.toString(),
-      latestSuperRoot: toHex(rh.latestSuperRoot),
-      stableSuperRoot: toHex(rh.stableSuperRoot),
-      latestLaneCounts: rh.latestLaneCounts.map((c) => c.toString()),
-      stableLaneCounts: rh.stableLaneCounts.map((c) => c.toString()),
+      latestAGlobalHex: latestSlotEntry ? toHex(latestSlotEntry.aGlobal) : '',
+      stableAGlobalHex: stableEpochEntry ? toHex(stableEpochEntry.aGlobal) : '',
+      latestSha256RootHex: toHex(rh.latestSha256Root),
+      stableSha256RootHex: stableEpochEntry ? toHex(stableEpochEntry.sha256Root) : '',
     }
   }
-
-  const totalNotes = lanes.reduce((acc, l) => acc + BigInt(l?.nextLeaf ?? '0'), 0n)
-  const totalNullifiers = lanes.reduce((acc, l) => acc + BigInt(l?.nfCount ?? '0'), 0n)
 
   return {
     initialized: true,
@@ -1314,20 +1793,28 @@ async function fetchPoolSnapshot(
     poolId,
     poolPda,
     rootsPda,
+    treePda,
+    rentVaultPda,
     vaultAuthPda,
     wsolVaultAta,
     wsolVaultLamports,
     paused: pool.paused,
-    activeLanes: pool.activeLanes,
+    vkId: pool.vkId,
     rootEpochInterval: pool.rootEpochInterval.toString(),
     noteRentFee: pool.noteRentFee.toString(),
     deterministicNoteRentFee: deterministicNoteRentFee.toString(),
+    deterministicNoteRentFeeWithKem: deterministicNoteRentFeeWithKem.toString(),
     nfRentFee: pool.nfRentFee.toString(),
+    kemRentFee: pool.kemRentFee.toString(),
+    timelockDelaySlots: pool.timelockDelaySlots.toString(),
+    timelockPendingKind: pool.timelockPendingKind,
     currentSlot: String(currentSlot),
     currentEpoch: String(currentEpoch),
-    totalNotes: totalNotes.toString(),
-    totalNullifiers: totalNullifiers.toString(),
-    lanes,
+    totalBundles: tree?.nextBundleIndex ?? '0',
+    totalNotes: tree?.nextMemoIndex ?? '0',
+    totalNullifiers: tree?.nfCount ?? '0',
+    totalKems: tree?.nextKemIndex ?? '0',
+    tree,
     rootHistory,
   }
 }
@@ -1409,7 +1896,9 @@ async function handleRpcAccounts(request: Request, env: Env): Promise<Response> 
 }
 
 async function handleWalletBalances(url: URL, env: Env): Promise<Response> {
-  const cluster = parseCluster(url.searchParams.get('cluster'))
+  const cluster = parseCluster(
+    url.searchParams.has('cluster') ? url.searchParams.get('cluster') : undefined,
+  )
   const owner = url.searchParams.get('owner')?.trim()
   if (!owner) return jsonResponse({ error: 'owner query parameter is required' }, 400)
   if (!isValidPubkeyStr(owner)) {
@@ -1469,7 +1958,9 @@ async function handleWalletBalances(url: URL, env: Env): Promise<Response> {
 }
 
 async function handleRpcBlockhash(url: URL, env: Env): Promise<Response> {
-  const cluster = parseCluster(url.searchParams.get('cluster'))
+  const cluster = parseCluster(
+    url.searchParams.has('cluster') ? url.searchParams.get('cluster') : undefined,
+  )
   const res = await solanaRpc<{ value: { blockhash: string; lastValidBlockHeight: number } }>(
     env,
     cluster,
@@ -1507,7 +1998,7 @@ function popcountMask(mask: number): number {
 
 function validateRpcSendAudrenInstruction(data: Uint8Array): string | null {
   if (data.byteLength < 1 || !RPC_SEND_ALLOWED_AUDREN_TAGS.has(data[0]!)) {
-    return 'RPC broadcast proxy only accepts Audren OpenPage, Deposit, Transact, or ExecViaEscrow instructions'
+    return 'RPC broadcast proxy only accepts Audren v2 OpenPage, Deposit, RegisterKemKey, Transact, ExecViaEscrow, or ArchiveRoot instructions'
   }
   const tag = data[0]!
   if (tag === TAG_OPEN_PAGE) {
@@ -1521,31 +2012,42 @@ function validateRpcSendAudrenInstruction(data: Uint8Array): string | null {
     if (poolId !== 0) {
       return `Only canonical Pool #0 is permitted in OpenPage (got pool_id=${poolId})`
     }
-    if (data[6]! >= NUM_LANES) {
-      return `Invalid OpenPage lane_id (${data[6]!})`
+    return null
+  }
+  if (tag === TAG_REGISTER_KEM_KEY) {
+    if (data.byteLength !== REGISTER_KEM_KEY_WIRE_LEN) {
+      return `Invalid RegisterKemKey instruction length (${data.byteLength}; expected ${REGISTER_KEM_KEY_WIRE_LEN})`
+    }
+    return null
+  }
+  if (tag === TAG_ARCHIVE_ROOT) {
+    if (data.byteLength !== ARCHIVE_ROOT_WIRE_LEN) {
+      return `Invalid ArchiveRoot instruction length (${data.byteLength}; expected ${ARCHIVE_ROOT_WIRE_LEN})`
+    }
+    const poolId = readU32Le(data, 1)
+    if (poolId !== 0) {
+      return `Only canonical Pool #0 is permitted in ArchiveRoot (got pool_id=${poolId})`
     }
     return null
   }
   if (tag === TAG_DEPOSIT) {
-    if (data.byteLength !== 185) {
-      return `Invalid Deposit instruction length (${data.byteLength}; expected 185)`
+    if (data.byteLength < 152) {
+      return `Invalid Deposit instruction length (${data.byteLength}; minimum 152)`
     }
     const poolId = readU32Le(data, 1)
     if (poolId !== 0) {
       return `Only canonical Pool #0 is permitted in Deposit (got pool_id=${poolId})`
     }
-    if (data[5]! >= NUM_LANES) {
-      return `Invalid Deposit lane_id (${data[5]!})`
+    const flags = data[5]!
+    const hasKem = (flags & DEPOSIT_FLAG_KEM_CAPSULE) !== 0
+    if ((flags & DEPOSIT_FLAG_NEXT_KEM) !== 0 && !hasKem) {
+      return 'DEPOSIT_FLAG_NEXT_KEM requires DEPOSIT_FLAG_KEM_CAPSULE'
     }
-    const flags = data[6]!
-    const allowedFlags =
-      0x03 |
-      DEPOSIT_FLAG_FEE_FROM_AMOUNT |
-      DEPOSIT_FLAG_NATIVE_SOL |
-      DEPOSIT_FLAG_SEPARATE_RENT_PAYER |
-      DEPOSIT_FLAG_DYNAMIC_MEMO
-    if ((flags & ~allowedFlags) !== 0) {
-      return `Unsupported Deposit flags (0x${flags.toString(16)})`
+    if (
+      (flags & DEPOSIT_FLAG_FEE_FROM_AMOUNT) !== 0 &&
+      ((flags & DEPOSIT_FLAG_NATIVE_SOL) === 0 || (flags & DEPOSIT_FLAG_DYNAMIC_MEMO) === 0)
+    ) {
+      return 'DEPOSIT_FLAG_FEE_FROM_AMOUNT requires DEPOSIT_FLAG_NATIVE_SOL and DEPOSIT_FLAG_DYNAMIC_MEMO'
     }
     if (
       (flags & DEPOSIT_FLAG_SEPARATE_RENT_PAYER) !== 0 &&
@@ -1553,60 +2055,70 @@ function validateRpcSendAudrenInstruction(data: Uint8Array): string | null {
     ) {
       return 'DEPOSIT_FLAG_SEPARATE_RENT_PAYER and DEPOSIT_FLAG_FEE_FROM_AMOUNT are mutually exclusive'
     }
+    const expectedLen = 152 + (hasKem ? XWING_CT_LEN : 0)
+    if (data.byteLength !== expectedLen) {
+      return `Invalid Deposit instruction length (${data.byteLength}; expected ${expectedLen})`
+    }
     return null
   }
   if (tag === TAG_TRANSACT) {
-    if (data.byteLength < 380) {
-      return `Invalid Transact instruction length (${data.byteLength}; minimum 380)`
+    if (data.byteLength < 412) {
+      return `Invalid Transact instruction length (${data.byteLength}; minimum 412)`
     }
     const poolId = readU32Le(data, 1)
     if (poolId !== 0) {
       return `Only canonical Pool #0 is permitted in Transact (got pool_id=${poolId})`
     }
-    if (data[5]! !== VK_ID_DEFAULT) {
-      return `Unsupported Transact vk_id (${data[5]!})`
-    }
-    if (data[6]! >= NUM_LANES) {
-      return `Invalid Transact out_lane_id (${data[6]!})`
-    }
-    const outputMask = data[7]!
+    const outputMask = data[6]!
     if (outputMask > 0b111) {
       return `Invalid Transact output_mask (${outputMask})`
     }
-    const assetMode = data[8]!
+    const assetMode = data[7]!
     if (assetMode !== ASSET_MODE_PRIVATE && assetMode !== ASSET_MODE_PUBLIC) {
       return `Invalid Transact asset_mode (${assetMode})`
     }
-    const expectedLen = 380 + popcountMask(outputMask) * MEMO_ENTRY_WIRE_LEN
+    const flags = data[8]!
+    const allowedFlags =
+      TRANSACT_FLAG_NEXT_MEMO |
+      TRANSACT_FLAG_NEXT_KEM |
+      TRANSACT_FLAG_NEXT_NF |
+      WITHDRAW_FLAG_UNWRAP_WSOL |
+      TRANSACT_FLAG_NEXT_BUNDLE |
+      TRANSACT_FLAG_NEXT_SIBLING
+    if ((flags & ~allowedFlags) !== 0) {
+      return `Unsupported Transact flags (0x${flags.toString(16)})`
+    }
+    const kemMask = data[9]!
+    if ((kemMask & ~outputMask) !== 0 || popcountMask(kemMask) > 2) {
+      return `Invalid Transact kem_mask (${kemMask})`
+    }
+    const expectedLen =
+      412 + popcountMask(outputMask) * MEMO_ENTRY_WIRE_LEN + popcountMask(kemMask) * XWING_CT_LEN
     if (data.byteLength !== expectedLen) {
       return `Invalid Transact instruction length (${data.byteLength}; expected ${expectedLen})`
     }
     return null
   }
   if (tag === TAG_EXEC_VIA_ESCROW) {
-    if (data.byteLength < 560) {
-      return `Invalid ExecViaEscrow instruction length (${data.byteLength}; minimum 560)`
+    if (data.byteLength < 623) {
+      return `Invalid ExecViaEscrow instruction length (${data.byteLength}; minimum 623)`
     }
     const poolId = readU32Le(data, 1)
     if (poolId !== 0) {
       return `Only canonical Pool #0 is permitted in ExecViaEscrow (got pool_id=${poolId})`
     }
-    if (data[5]! !== VK_ID_DEFAULT) {
-      return `Unsupported ExecViaEscrow vk_id (${data[5]!})`
+    if (data[6]! >= NUM_ESCROW_SHARDS) {
+      return `Invalid ExecViaEscrow escrow_shard (${data[6]!})`
     }
-    if (data[6]! >= NUM_LANES) {
-      return `Invalid ExecViaEscrow out_lane_id (${data[6]!})`
-    }
-    if (data[7]! >= NUM_ESCROW_SHARDS) {
-      return `Invalid ExecViaEscrow escrow_shard (${data[7]!})`
-    }
-    const changeMask = data[8]!
+    const changeMask = data[7]!
     if (changeMask > 0b11) {
       return `Invalid ExecViaEscrow change_mask (${changeMask})`
     }
-    const flags = data[9]!
+    const flags = data[8]!
     const allowedFlags =
-      0x07 |
+      EXEC_FLAG_NEXT_MEMO |
+      EXEC_FLAG_OUT_KEM_CAPSULE |
+      EXEC_FLAG_NEXT_NF |
       EXEC_FLAG_FEE_ON_OUTPUT |
       EXEC_FLAG_REFUND_LEFTOVER |
       EXEC_FLAG_ZERO_OUTPUT |
@@ -1615,13 +2127,18 @@ function validateRpcSendAudrenInstruction(data: Uint8Array): string | null {
     if ((flags & ~allowedFlags) !== 0) {
       return `Unsupported ExecViaEscrow flags (0x${flags.toString(16)})`
     }
-    let headerLen = 560
+    let headerLen = 623
     if ((flags & EXEC_FLAG_EXTENDED) !== 0) {
       if (data.byteLength < headerLen + 1) {
         return `Truncated ExecViaEscrow ext_flags byte (${data.byteLength})`
       }
       const extFlags = data[headerLen++]!
-      const allowedExt = EXEC_EXT_FLAG_NATIVE_SOL_OUT | EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS
+      const allowedExt =
+        EXEC_EXT_FLAG_NATIVE_SOL_OUT |
+        EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS |
+        EXEC_EXT_FLAG_NEXT_BUNDLE |
+        EXEC_EXT_FLAG_NEXT_SIBLING |
+        EXEC_EXT_FLAG_NEXT_KEM
       if (extFlags === 0 || (extFlags & ~allowedExt) !== 0) {
         return `Unsupported ExecViaEscrow ext_flags (0x${extFlags.toString(16)})`
       }
@@ -1635,14 +2152,19 @@ function validateRpcSendAudrenInstruction(data: Uint8Array): string | null {
         }
       }
     }
-    const routerIxDataLen = readU16Le(data, 558)
-    const expectedLen = headerLen + routerIxDataLen + popcountMask(changeMask) * MEMO_ENTRY_WIRE_LEN
+    const routerIxDataLen = readU16Le(data, 621)
+    const hasOutKem = (flags & EXEC_FLAG_OUT_KEM_CAPSULE) !== 0
+    const expectedLen =
+      headerLen +
+      routerIxDataLen +
+      popcountMask(changeMask) * MEMO_ENTRY_WIRE_LEN +
+      (hasOutKem ? XWING_CT_LEN : 0)
     if (data.byteLength !== expectedLen) {
       return `Invalid ExecViaEscrow instruction length (${data.byteLength}; expected ${expectedLen})`
     }
     return null
   }
-  return 'RPC broadcast proxy only accepts Audren OpenPage, Deposit, Transact, or ExecViaEscrow instructions'
+  return 'RPC broadcast proxy only accepts Audren v2 OpenPage, Deposit, RegisterKemKey, Transact, ExecViaEscrow, or ArchiveRoot instructions'
 }
 
 async function handleRpcSend(request: Request, env: Env): Promise<Response> {
@@ -1662,7 +2184,7 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
   if (
     !body?.transactionB64 ||
     typeof body.transactionB64 !== 'string' ||
-    body.transactionB64.length > 2_000
+    body.transactionB64.length > 5_600
   ) {
     return jsonResponse({ error: 'Valid transactionB64 is required' }, 400)
   }
@@ -1673,12 +2195,6 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
     return jsonResponse(
       { error: err instanceof Error ? err.message : 'Malformed Solana transaction wire payload' },
       400,
-    )
-  }
-  if (wire.byteLength > 0 && wire[0] === 0x81) {
-    return jsonResponse(
-      { error: 'RPC broadcast proxy only accepts legacy or v0 Direct Self-Pay transactions' },
-      403,
     )
   }
   let parsedTx: ParsedWireTransaction
@@ -1763,18 +2279,30 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
       if (tag === TAG_EXEC_VIA_ESCROW) {
         hasExternalCpiTx = true
       } else if (tag === TAG_DEPOSIT) {
-        const flags = ix.data[6] ?? 0
+        const flags = ix.data[5] ?? 0
+        const hasKem = (flags & DEPOSIT_FLAG_KEM_CAPSULE) !== 0
         const hasSeparateRentPayer = (flags & DEPOSIT_FLAG_SEPARATE_RENT_PAYER) !== 0
-        const hookStart = 14 + popcountMask(flags & 0x03) + (hasSeparateRentPayer ? 1 : 0)
+        const rollCnt =
+          ((flags & DEPOSIT_FLAG_NEXT_BUNDLE) !== 0 ? 1 : 0) +
+          ((flags & DEPOSIT_FLAG_NEXT_MEMO) !== 0 ? 1 : 0) +
+          ((flags & DEPOSIT_FLAG_NEXT_KEM) !== 0 ? 1 : 0)
+        const hookStart = 14 + (hasKem ? 1 : 0) + rollCnt + (hasSeparateRentPayer ? 1 : 0)
         if (ix.accountIndices.length > hookStart) {
           hasExternalCpiTx = true
         }
       } else if (tag === TAG_TRANSACT) {
-        const assetMode = ix.data[8] ?? 0
+        const assetMode = ix.data[7] ?? 0
         if (assetMode === ASSET_MODE_PUBLIC) {
-          const flags = ix.data[9] ?? 0
+          const flags = ix.data[8] ?? 0
+          const kemMask = ix.data[9] ?? 0
           const unwrap = (flags & WITHDRAW_FLAG_UNWRAP_WSOL) !== 0
-          const hookStart = (unwrap ? 20 : 19) + popcountMask(flags & 0x07)
+          const rollCnt =
+            ((flags & TRANSACT_FLAG_NEXT_BUNDLE) !== 0 ? 1 : 0) +
+            ((flags & TRANSACT_FLAG_NEXT_SIBLING) !== 0 ? 1 : 0) +
+            ((flags & TRANSACT_FLAG_NEXT_MEMO) !== 0 ? 1 : 0) +
+            ((flags & TRANSACT_FLAG_NEXT_KEM) !== 0 ? 1 : 0) +
+            ((flags & TRANSACT_FLAG_NEXT_NF) !== 0 ? 1 : 0)
+          const hookStart = (unwrap ? 21 : 20) + (kemMask !== 0 ? 1 : 0) + rollCnt
           if (ix.accountIndices.length > hookStart) {
             hasExternalCpiTx = true
           }
@@ -1909,37 +2437,49 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
       } else if (ix.programId === AUDREN_PROGRAM_ID) {
         const tag = ix.data[0]
         if (tag === TAG_DEPOSIT) {
-          const flags = ix.data[6] ?? 0
+          const flags = ix.data[5] ?? 0
           const isNativeSol = (flags & DEPOSIT_FLAG_NATIVE_SOL) !== 0
+          const hasKem = (flags & DEPOSIT_FLAG_KEM_CAPSULE) !== 0
           const hasSeparateRentPayer = (flags & DEPOSIT_FLAG_SEPARATE_RENT_PAYER) !== 0
           screenSlot(resolvedKeys, 0, false) // depositor
           screenSlot(resolvedKeys, 4, false) // mint
           if (!isNativeSol) {
             screenSlot(resolvedKeys, 5, true) // sourceAccount (SPL/Token-2022)
           }
-          const rollCnt = popcountMask(flags & 0x03)
+          const rollCnt =
+            ((flags & DEPOSIT_FLAG_NEXT_BUNDLE) !== 0 ? 1 : 0) +
+            ((flags & DEPOSIT_FLAG_NEXT_MEMO) !== 0 ? 1 : 0) +
+            ((flags & DEPOSIT_FLAG_NEXT_KEM) !== 0 ? 1 : 0)
+          const sepIdx = 14 + (hasKem ? 1 : 0) + rollCnt
           if (hasSeparateRentPayer) {
-            screenSlot(resolvedKeys, 14 + rollCnt, false) // separate rent_payer
+            screenSlot(resolvedKeys, sepIdx, false) // separate rent_payer
           }
-          const hookStart = 14 + rollCnt + (hasSeparateRentPayer ? 1 : 0)
+          const hookStart = sepIdx + (hasSeparateRentPayer ? 1 : 0)
           for (let k = hookStart; k < resolvedKeys.length; k++) {
             hasTrailingHookAccounts = true
             screenSlot(resolvedKeys, k, true, true) // trailing TransferHook accounts (post-sim screened)
           }
         } else if (tag === TAG_TRANSACT) {
-          const assetMode = ix.data[8] ?? 0
+          const assetMode = ix.data[7] ?? 0
           if (assetMode === ASSET_MODE_PUBLIC) {
-            const flags = ix.data[9] ?? 0
+            const flags = ix.data[8] ?? 0
+            const kemMask = ix.data[9] ?? 0
             const unwrap = (flags & WITHDRAW_FLAG_UNWRAP_WSOL) !== 0
-            const relayerFee = readU64Le(ix.data, 372)
-            screenSlot(resolvedKeys, 13, false) // mint
-            // Always decode SPL/Token-2022 authorities even on unwrapWsol (SystemProgram::Transfer can pay SOL into a sanctioned owner's SPL account)
-            screenSlot(resolvedKeys, 16, true) // recipient_acc
+            const relayerFee = readU64Le(ix.data, 404)
+            screenSlot(resolvedKeys, 14, false) // mint
+            // Always decode SPL/Token-2022 authorities even on unwrapWsol
+            screenSlot(resolvedKeys, 17, true) // recipient_acc
             if (relayerFee > 0n) {
-              screenSlot(resolvedKeys, 17, true) // relayer_fee_acc
+              screenSlot(resolvedKeys, 18, true) // relayer_fee_acc
             }
-            // accounts[18] is mandatory VaultGuard PDA; unwrap_pda is accounts[19] when unwrap is set
-            const hookStart = (unwrap ? 20 : 19) + popcountMask(flags & 0x07)
+            // accounts[19] is mandatory VaultGuard PDA; unwrap_pda is accounts[20] when unwrap is set
+            const rollCnt =
+              ((flags & TRANSACT_FLAG_NEXT_BUNDLE) !== 0 ? 1 : 0) +
+              ((flags & TRANSACT_FLAG_NEXT_SIBLING) !== 0 ? 1 : 0) +
+              ((flags & TRANSACT_FLAG_NEXT_MEMO) !== 0 ? 1 : 0) +
+              ((flags & TRANSACT_FLAG_NEXT_KEM) !== 0 ? 1 : 0) +
+              ((flags & TRANSACT_FLAG_NEXT_NF) !== 0 ? 1 : 0)
+            const hookStart = (unwrap ? 21 : 20) + (kemMask !== 0 ? 1 : 0) + rollCnt
             for (let k = hookStart; k < resolvedKeys.length; k++) {
               hasTrailingHookAccounts = true
               screenSlot(resolvedKeys, k, true, true) // trailing TransferHook accounts (post-sim screened)
@@ -1947,29 +2487,37 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
           }
         } else if (tag === TAG_EXEC_VIA_ESCROW) {
           hasExecViaEscrow = true
-          const flags = ix.data[9] ?? 0
+          const flags = ix.data[8] ?? 0
           const feeOnOutput = (flags & EXEC_FLAG_FEE_ON_OUTPUT) !== 0
+          const hasOutKem = (flags & EXEC_FLAG_OUT_KEM_CAPSULE) !== 0
           const hasExtended = (flags & EXEC_FLAG_EXTENDED) !== 0
-          const extFlags = hasExtended && ix.data.byteLength > 560 ? (ix.data[560] ?? 0) : 0
+          const extFlags = hasExtended && ix.data.byteLength > 623 ? (ix.data[623] ?? 0) : 0
           const separateHookAccounts =
             hasExtended && (extFlags & EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS) !== 0
           const explicitRouterAccCount =
-            separateHookAccounts && ix.data.byteLength > 561 ? (ix.data[561] ?? 0) : 0
-          const relayerFee = readU64Le(ix.data, 380)
+            separateHookAccounts && ix.data.byteLength > 624 ? (ix.data[624] ?? 0) : 0
+          const relayerFee = readU64Le(ix.data, 443)
           const hasInFee = relayerFee > 0n && !feeOnOutput
           const hasOutFee = relayerFee > 0n && feeOnOutput
-          screenSlot(resolvedKeys, 12, false) // routerProg
-          screenSlot(resolvedKeys, 15, false) // mint_in
-          // accounts[19] is mandatory input-leg VaultGuard PDA
+          screenSlot(resolvedKeys, 13, false) // routerProg
+          screenSlot(resolvedKeys, 16, false) // mint_in
+          // accounts[20] is mandatory input-leg VaultGuard PDA
           if (hasInFee) {
-            screenSlot(resolvedKeys, 20, true, true) // input-leg fee_ata
+            screenSlot(resolvedKeys, 21, true, true) // input-leg fee_ata
           }
-          const outLegStart = hasInFee ? 21 : 20
+          const outLegStart = hasInFee ? 22 : 21
           screenSlot(resolvedKeys, outLegStart + 1, false) // mint_out
           if (hasOutFee) {
             screenSlot(resolvedKeys, outLegStart + 5, true, true) // output-leg fee_ata
           }
-          const routerStart = outLegStart + 5 + (hasOutFee ? 1 : 0) + popcountMask(flags & 0x07)
+          const rollCnt =
+            ((extFlags & EXEC_EXT_FLAG_NEXT_BUNDLE) !== 0 ? 1 : 0) +
+            ((extFlags & EXEC_EXT_FLAG_NEXT_SIBLING) !== 0 ? 1 : 0) +
+            ((flags & EXEC_FLAG_NEXT_MEMO) !== 0 ? 1 : 0) +
+            ((extFlags & EXEC_EXT_FLAG_NEXT_KEM) !== 0 ? 1 : 0) +
+            ((flags & EXEC_FLAG_NEXT_NF) !== 0 ? 1 : 0)
+          const routerStart =
+            outLegStart + 5 + (hasOutFee ? 1 : 0) + (hasOutKem ? 1 : 0) + rollCnt
           if (separateHookAccounts && resolvedKeys.length > routerStart + explicitRouterAccCount) {
             hasTrailingHookAccounts = true
           }
@@ -2107,10 +2655,47 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
     }
   }
 
-  const signature = await solanaRpc<string>(env, cluster, 'sendTransaction', [
-    body.transactionB64,
-    { encoding: 'base64', preflightCommitment: 'confirmed', maxRetries: 3 },
-  ])
+  // Per-URL genesis verification runs inside solanaRpc() for each candidate URL on sendTransaction
+  // so primary outages still fail over cleanly to healthy secondary endpoints.
+  const localSig = parsedTx.firstSignature
+  let rpcSig: string
+  try {
+    rpcSig = await solanaRpc<string>(env, cluster, 'sendTransaction', [
+      body.transactionB64,
+      { encoding: 'base64', preflightCommitment: 'confirmed', maxRetries: 3 },
+    ])
+  } catch (err) {
+    if (isDefinitePreBroadcastError(err) && err instanceof WorkerHttpError) {
+      const msg = err.message.replace(/https?:\/\/\S+/gi, '[redacted-url]')
+      return jsonResponse(
+        { error: msg, code: err.code, broadcasted: false },
+        err.status,
+      )
+    }
+    const rawMsg = err instanceof Error ? err.message : 'Transaction broadcast outcome is ambiguous'
+    const msg = rawMsg.replace(/https?:\/\/\S+/gi, '[redacted-url]')
+    return jsonResponse(
+      {
+        error: msg,
+        code: err instanceof WorkerHttpError && err.code ? err.code : 'BROADCAST_AMBIGUOUS',
+        signature: localSig,
+        timedOut: true,
+      },
+      503,
+    )
+  }
+  if (typeof rpcSig !== 'string' || rpcSig !== localSig) {
+    return jsonResponse(
+      {
+        error: 'RPC returned unexpected transaction signature; confirmation pending',
+        code: 'BROADCAST_AMBIGUOUS',
+        signature: localSig,
+        timedOut: true,
+      },
+      504,
+    )
+  }
+  const signature = localSig
   let slot = 0
   let confirmed = false
   for (let i = 0; i < 30; i++) {
@@ -2776,26 +3361,27 @@ async function handleSwapInstructions(request: Request, env: Env): Promise<Respo
   })
 }
 
-async function locateConfirmedDepositLeafIndex(
+async function locateConfirmedDepositBundleIndex(
   env: Env,
   poolId: number,
-  laneId: number,
-  minLeafIndex: bigint,
-  commitmentBytes: Uint8Array,
-): Promise<bigint | null> {
-  const subLeaves = BigInt(SUBTREE_LEAVES)
-  const startPageSeq = minLeafIndex / subLeaves
-  const startOffset = Number(minLeafIndex % subLeaves)
+  minBundleIndex: bigint,
+  userPreFr: bigint,
+  assetIdFr: bigint,
+  amount: bigint,
+): Promise<{ bundleIndex: bigint; leafHex: string } | null> {
+  const bCap = BigInt(BUNDLES_PER_PAGE)
+  const startPageSeq = minBundleIndex / bCap
+  const startOffset = Number(minBundleIndex % bCap)
   const targets: Array<{ pageSeq: bigint; startOffset: number; pda: string }> = [
     {
       pageSeq: startPageSeq,
       startOffset,
-      pda: deriveSubtreePdaSync(poolId, laneId, startPageSeq, AUDREN_PROGRAM_ID).address,
+      pda: deriveBundlePdaSync(poolId, startPageSeq, AUDREN_PROGRAM_ID).address,
     },
     {
       pageSeq: startPageSeq + 1n,
       startOffset: 0,
-      pda: deriveSubtreePdaSync(poolId, laneId, startPageSeq + 1n, AUDREN_PROGRAM_ID).address,
+      pda: deriveBundlePdaSync(poolId, startPageSeq + 1n, AUDREN_PROGRAM_ID).address,
     },
   ]
   const pdas = targets.map((t) => t.pda)
@@ -2813,18 +3399,18 @@ async function locateConfirmedDepositLeafIndex(
       for (let i = 0; i < targets.length; i++) {
         const acc = res.value[i]
         if (!acc?.data?.[0] || acc.owner !== AUDREN_PROGRAM_ID) continue
-        const page = decodeSubtreePage(fromBase64(acc.data[0]))
+        const page = decodeBundlePage(fromBase64(acc.data[0]))
         const target = targets[i]!
-        if (
-          page.poolId !== poolId ||
-          page.laneId !== laneId ||
-          page.pageSeq !== target.pageSeq
-        ) {
+        if (page.poolId !== poolId || page.pageSeq !== target.pageSeq) {
           continue
         }
         for (let off = target.startOffset; off < page.count; off++) {
-          if (bytesEqual(page.leaves[off]!, commitmentBytes)) {
-            return target.pageSeq * subLeaves + BigInt(off)
+          const candIdx = target.pageSeq * bCap + BigInt(off)
+          const expectedLeaf = frToBeBytes(
+            computeDepositBundle(userPreFr, assetIdFr, amount, candIdx),
+          )
+          if (bytesEqual(page.bundles[off]!, expectedLeaf)) {
+            return { bundleIndex: candIdx, leafHex: toHex(expectedLeaf) }
           }
         }
       }
@@ -2833,6 +3419,30 @@ async function locateConfirmedDepositLeafIndex(
     }
   }
   return null
+}
+
+interface CachedDevnetDepositOutcome {
+  status: number
+  body: Record<string, unknown>
+  headers?: Record<string, string>
+  cacheable: boolean
+}
+const DEVNET_DEPOSIT_IDEM_TTL_MS = 10 * 60_000
+const DEVNET_DEPOSIT_IDEM_MAX_ENTRIES = 256
+const devnetDepositIdemCache = new Map<
+  string,
+  { expiresAtMs: number; promise: Promise<CachedDevnetDepositOutcome> }
+>()
+
+function pruneDevnetDepositIdemCache(now: number): void {
+  for (const [k, v] of devnetDepositIdemCache) {
+    if (v.expiresAtMs <= now) devnetDepositIdemCache.delete(k)
+  }
+  while (devnetDepositIdemCache.size >= DEVNET_DEPOSIT_IDEM_MAX_ENTRIES) {
+    const oldest = devnetDepositIdemCache.keys().next().value
+    if (oldest === undefined) break
+    devnetDepositIdemCache.delete(oldest)
+  }
 }
 
 async function handleDevnetDeposit(request: Request, env: Env): Promise<Response> {
@@ -2852,19 +3462,59 @@ async function handleDevnetDeposit(request: Request, env: Env): Promise<Response
     amountLamports?: string
     poolId?: number
     paymentId?: string
+    idempotencyKey?: string
   }>(request)
+  let idemKey: string | null = null
+  if (body?.idempotencyKey !== undefined && body.idempotencyKey !== null) {
+    if (
+      typeof body.idempotencyKey !== 'string' ||
+      !/^[A-Za-z0-9_-]{8,64}$/.test(body.idempotencyKey)
+    ) {
+      return jsonResponse(
+        { error: 'idempotencyKey must be 8..64 URL-safe ASCII characters ([A-Za-z0-9_-])' },
+        400,
+      )
+    }
+    idemKey = body.idempotencyKey
+  }
   if (
     !body?.recipientAddress ||
     typeof body.recipientAddress !== 'string' ||
-    body.recipientAddress.length > 128
+    body.recipientAddress.length > 2_400
   ) {
-    return jsonResponse({ error: 'recipientAddress (aud1...) is required' }, 400)
+    return jsonResponse({ error: 'recipientAddress (audpq1... or registered aud1...) is required' }, 400)
   }
   let parsedAddr: ReturnType<typeof parseAudrenAddress>
   try {
     parsedAddr = parseAudrenAddress(body.recipientAddress)
   } catch {
-    return jsonResponse({ error: 'Invalid recipientAddress (aud1...)' }, 400)
+    return jsonResponse({ error: 'Invalid recipientAddress (expected audpq1... or aud1...)' }, 400)
+  }
+  let fullRecipient: ParsedFullAudrenAddress
+  if (parsedAddr.kind === 'full') {
+    fullRecipient = parsedAddr
+  } else {
+    const regPda = deriveKemKeyRegistryPdaSync(parsedAddr.kemKeyHash, AUDREN_PROGRAM_ID).address
+    const regRes = await solanaRpc<{
+      value?: { data?: [string, string]; owner?: string } | null
+    }>(env, 'devnet', 'getAccountInfo', [regPda, { encoding: 'base64', commitment: 'confirmed' }])
+    if (!regRes?.value?.data?.[0] || regRes.value.owner !== AUDREN_PROGRAM_ID) {
+      return jsonResponse(
+        {
+          error:
+            'Compact aud1... address has no on-chain KemKeyRegistry on Devnet; pass the full audpq1... address or register the X-Wing key first.',
+        },
+        400,
+      )
+    }
+    const reg = decodeKemKeyRegistry(fromBase64(regRes.value.data[0]), parsedAddr.kemKeyHash)
+    fullRecipient = {
+      kind: 'full',
+      encoded: formatAudrenFullAddress(parsedAddr.spendPk, reg.xwingPk),
+      spendPk: parsedAddr.spendPk,
+      xwingPk: reg.xwingPk,
+      kemKeyHash: parsedAddr.kemKeyHash,
+    }
   }
   const amountRaw = body.amountLamports ?? '1000000'
   if (typeof amountRaw !== 'string' || amountRaw.length > 20 || !/^\d+$/.test(amountRaw)) {
@@ -2899,240 +3549,360 @@ async function handleDevnetDeposit(request: Request, env: Env): Promise<Response
     }
   }
   const poolId = 0
-  const snap = await fetchPoolSnapshot(env, 'devnet', poolId)
-  if (!snap.initialized) {
-    return jsonResponse({ error: 'Devnet Pool #0 is not initialized yet' }, 503)
-  }
-  if (!snap.rootHistory) {
-    return jsonResponse(
-      { error: 'Pool #0 GlobalRootHistory is initializing; retry shortly' },
-      503,
-    )
-  }
-  if (snap.paused) {
-    return jsonResponse(
-      {
-        error:
-          snap.paused === 2
-            ? 'Devnet Pool #0 is cryptographically hard-frozen (PAUSE_HARD_FREEZE)'
-            : 'Devnet Pool #0 is currently paused',
-      },
-      503,
-    )
-  }
-  if (!Number.isInteger(snap.activeLanes) || snap.activeLanes <= 0 || snap.activeLanes > NUM_LANES) {
-    return jsonResponse({ error: 'Devnet Pool #0 has no active lanes yet' }, 503)
-  }
-  const laneId = pickRandomLaneId(snap.activeLanes)
-  const lane = snap.lanes[laneId]
-  if (!lane) return jsonResponse({ error: `Lane #${laneId} missing` }, 503)
-
-  const nextLeaf = BigInt(lane.nextLeaf)
-  const nfCount = BigInt(lane.nfCount)
-  const subPageSeq = nextLeaf / BigInt(SUBTREE_LEAVES)
-  const rootPageSeq = subPageSeq / BigInt(SUBROOTS_PER_PAGE)
-  const memoPageSeq = nextLeaf / BigInt(MEMO_NOTES_PER_PAGE)
-
-  const vaultAuth = deriveVaultAuthPdaSync(poolId, AUDREN_PROGRAM_ID).address
-  const wsolVaultAta = deriveAssociatedTokenAddressSync(
-    vaultAuth,
-    WSOL_MINT,
-    CLASSIC_TOKEN_PROGRAM_ID,
-  ).address
-
-  const pageCandidates: Array<{ pageKind: number; pageSeq: bigint; pda: string; mandatory: boolean }> = [
-    {
-      pageKind: OPEN_PAGE_KIND_SUBTREE,
-      pageSeq: subPageSeq,
-      pda: deriveSubtreePdaSync(poolId, laneId, subPageSeq, AUDREN_PROGRAM_ID).address,
-      mandatory: true,
-    },
-    {
-      pageKind: OPEN_PAGE_KIND_SUBROOT,
-      pageSeq: rootPageSeq,
-      pda: deriveSubrootPdaSync(poolId, laneId, rootPageSeq, AUDREN_PROGRAM_ID).address,
-      mandatory: true,
-    },
-    {
-      pageKind: OPEN_PAGE_KIND_MEMO,
-      pageSeq: memoPageSeq,
-      pda: deriveMemoPdaSync(poolId, laneId, memoPageSeq, AUDREN_PROGRAM_ID).address,
-      mandatory: true,
-    },
-  ]
-  const autoOpenTargets = planAutoOpenPages({
-    programId: AUDREN_PROGRAM_ID,
-    poolId,
-    laneId,
-    nextLeaf,
-    nfCount,
-    numOutputs: 1,
-    numNfs: 0,
-  })
-  const seenCandidatePdas = new Set(pageCandidates.map((c) => c.pda))
-  for (const t of autoOpenTargets) {
-    if (!seenCandidatePdas.has(t.pda)) {
-      seenCandidatePdas.add(t.pda)
-      pageCandidates.push({
-        pageKind: t.pageKind,
-        pageSeq: t.pageSeq,
-        pda: t.pda,
-        mandatory: t.mandatory,
-      })
+  const idemCacheKey = idemKey
+    ? `${fullRecipient.encoded}|${amount.toString()}|${paymentIdBytes ? toHex(paymentIdBytes) : ''}|${idemKey}`
+    : null
+  const nowMs = Date.now()
+  if (idemCacheKey) {
+    const existing = devnetDepositIdemCache.get(idemCacheKey)
+    if (existing && existing.expiresAtMs > nowMs) {
+      const reused = await existing.promise
+      return jsonResponse(reused.body, reused.status, reused.headers)
+    }
+    if (existing) {
+      devnetDepositIdemCache.delete(idemCacheKey)
     }
   }
 
-  const laneRentVaultPda = deriveLaneRentVaultPdaSync(poolId, laneId, AUDREN_PROGRAM_ID).address
-  const reqAccounts = [...pageCandidates.map((c) => c.pda), wsolVaultAta, laneRentVaultPda, demo.pubkeyStr]
-  const pageCheck = await solanaRpc<{ value?: Array<{ lamports?: number } | null> }>(
-    env,
-    'devnet',
-    'getMultipleAccounts',
-    [reqAccounts, { encoding: 'base64', commitment: 'confirmed' }],
-  )
-  if (!Array.isArray(pageCheck?.value) || pageCheck.value.length !== reqAccounts.length) {
-    throw new WorkerHttpError(502, 'Solana RPC returned unexpected Devnet page check response', 'RPC_UNAVAILABLE')
-  }
-  const demoLamports = BigInt(pageCheck.value[pageCandidates.length + 2]?.lamports ?? 0)
-  if (demoLamports < amount + 5_000_000n) {
-    return jsonResponse(
-      {
-        error:
-          'The shared Devnet test SOL faucet is temporarily empty. Switch to Offline WASM Sandbox mode or deposit using your own Devnet wallet.',
-        code: 'FAUCET_EMPTY',
-      },
-      503,
-    )
-  }
-  const rawVaultLamports = BigInt(pageCheck.value[pageCandidates.length + 1]?.lamports ?? 0)
-  let vaultAvail =
-    rawVaultLamports > LANE_RENT_VAULT_RESERVE_FLOOR
-      ? rawVaultLamports - LANE_RENT_VAULT_RESERVE_FLOOR
-      : 0n
+  const executeDeposit = async (): Promise<CachedDevnetDepositOutcome> => {
+    const poolPda = derivePoolPdaSync(poolId, AUDREN_PROGRAM_ID).address
+    const treePda = deriveTreePdaSync(poolId, AUDREN_PROGRAM_ID).address
+    const rootsPda = deriveRootsPdaSync(poolId, AUDREN_PROGRAM_ID).address
+    const rentVaultPda = deriveRentVaultPdaSync(poolId, AUDREN_PROGRAM_ID).address
+    const vaultAuth = deriveVaultAuthPdaSync(poolId, AUDREN_PROGRAM_ID).address
+    const wsolVaultAta = deriveAssociatedTokenAddressSync(
+      vaultAuth,
+      WSOL_MINT,
+      CLASSIC_TOKEN_PROGRAM_ID,
+    ).address
 
-  const ixs: V1Instruction[] = []
-  let openPageCount = 0
-  let createAtaCount = 0
-  for (let i = 0; i < pageCandidates.length; i++) {
-    if (!pageCheck.value[i]) {
-      const c = pageCandidates[i]!
-      const pageRent = PAGE_RENT_FALLBACK_BY_KIND[c.pageKind] ?? 52_669_440n
-      if (!c.mandatory) {
-        if (vaultAvail < pageRent) continue
-        vaultAvail -= pageRent
-      } else {
-        vaultAvail = vaultAvail > pageRent ? vaultAvail - pageRent : 0n
+    const headRes = await solanaRpc<{
+      value?: Array<{ data?: [string, string]; lamports?: number } | null>
+    }>(env, 'devnet', 'getMultipleAccounts', [
+      [poolPda, rootsPda, treePda, wsolVaultAta, rentVaultPda, demo.pubkeyStr],
+      { encoding: 'base64', commitment: 'confirmed' },
+    ])
+    if (!Array.isArray(headRes?.value) || headRes.value.length !== 6) {
+      throw new WorkerHttpError(502, 'Solana RPC returned unexpected Devnet pool head response', 'RPC_UNAVAILABLE', true)
+    }
+    if (!headRes.value[0]?.data?.[0] || !headRes.value[1]?.data?.[0] || !headRes.value[2]?.data?.[0]) {
+      return { status: 503, body: { error: 'Devnet Pool #0 is not initialized yet' }, cacheable: false }
+    }
+    const pool = decodePoolState(fromBase64(headRes.value[0].data[0]))
+    if (pool.paused) {
+      return {
+        status: 503,
+        body: {
+          error:
+            pool.paused === 2
+              ? 'Devnet Pool #0 is cryptographically hard-frozen (PAUSE_HARD_FREEZE)'
+              : 'Devnet Pool #0 is currently paused',
+        },
+        cacheable: false,
       }
+    }
+    const tree = decodeTreeState(fromBase64(headRes.value[2].data[0]))
+    const demoLamports = BigInt(headRes.value[5]?.lamports ?? 0)
+    if (demoLamports < amount + 5_000_000n) {
+      return {
+        status: 503,
+        body: {
+          error:
+            'The shared Devnet test SOL faucet is temporarily empty. Switch to Offline WASM Sandbox mode or deposit using your own Devnet wallet.',
+          code: 'FAUCET_EMPTY',
+        },
+        cacheable: false,
+      }
+    }
+
+    const roll = computePageRollovers({
+      tree,
+      numBundles: 1,
+      numSiblings: 0,
+      numMemos: 1,
+      numKems: 1,
+      numNfs: 0,
+      includeBurstLookahead: true,
+    })
+    const pageCandidates: Array<{ pageKind: number; pageSeq: bigint; pda: string; mandatory: boolean }> = [
+      {
+        pageKind: OPEN_PAGE_KIND_BUNDLE,
+        pageSeq: roll.bundleSeq,
+        pda: deriveBundlePdaSync(poolId, roll.bundleSeq, AUDREN_PROGRAM_ID).address,
+        mandatory: true,
+      },
+      {
+        pageKind: OPEN_PAGE_KIND_SUBROOT,
+        pageSeq: roll.subrootSeq,
+        pda: deriveSubrootPdaSync(poolId, roll.subrootSeq, AUDREN_PROGRAM_ID).address,
+        mandatory: true,
+      },
+      {
+        pageKind: OPEN_PAGE_KIND_MEMO,
+        pageSeq: roll.memoSeq,
+        pda: deriveMemoPdaSync(poolId, roll.memoSeq, AUDREN_PROGRAM_ID).address,
+        mandatory: true,
+      },
+      {
+        pageKind: OPEN_PAGE_KIND_KEM,
+        pageSeq: roll.kemSeq,
+        pda: deriveKemPdaSync(poolId, roll.kemSeq, AUDREN_PROGRAM_ID).address,
+        mandatory: true,
+      },
+    ]
+    const seenCandidatePdas = new Set(pageCandidates.map((c) => c.pda))
+    for (const t of planAutoOpenPages({
+      programId: AUDREN_PROGRAM_ID,
+      poolId,
+      tree,
+      numBundles: 1,
+      numSiblings: 0,
+      numMemos: 1,
+      numKems: 1,
+      numNfs: 0,
+    })) {
+      if (!seenCandidatePdas.has(t.pda)) {
+        seenCandidatePdas.add(t.pda)
+        pageCandidates.push({
+          pageKind: t.pageKind,
+          pageSeq: t.pageSeq,
+          pda: t.pda,
+          mandatory: t.mandatory,
+        })
+      }
+    }
+
+    const pageCheck = await solanaRpc<{
+      value?: Array<{ owner?: string; lamports?: number; data?: [string, string] } | null>
+    }>(
+      env,
+      'devnet',
+      'getMultipleAccounts',
+      [
+        pageCandidates.map((c) => c.pda),
+        { encoding: 'base64', commitment: 'confirmed', dataSlice: { offset: 0, length: 64 } },
+      ],
+    )
+    if (!Array.isArray(pageCheck?.value) || pageCheck.value.length !== pageCandidates.length) {
+      throw new WorkerHttpError(502, 'Solana RPC returned unexpected Devnet page check response', 'RPC_UNAVAILABLE', true)
+    }
+    const liveRent = await fetchClusterRentSchedule(env, 'devnet')
+    const rawVaultLamports = BigInt(headRes.value[4]?.lamports ?? 0)
+    let vaultAvail =
+      rawVaultLamports > liveRent.rentVaultReserveLamports
+        ? rawVaultLamports - liveRent.rentVaultReserveLamports
+        : 0n
+
+    const ixs: V1Instruction[] = []
+    let openPageCount = 0
+    let createAtaCount = 0
+    let mandatoryOpenPageDeficit = 0n
+    for (let i = 0; i < pageCandidates.length; i++) {
+      const acc = pageCheck.value[i]
+      if (!isInitializedAudrenPageAccount(acc)) {
+        const c = pageCandidates[i]!
+        const pageRent = pageRentForKind(liveRent, c.pageKind)
+        const existingLamports = BigInt(acc?.lamports ?? 0)
+        const neededRent = pageRent > existingLamports ? pageRent - existingLamports : 0n
+        if (!c.mandatory) {
+          if (vaultAvail < neededRent) continue
+          vaultAvail -= neededRent
+        } else {
+          if (vaultAvail >= neededRent) {
+            vaultAvail -= neededRent
+          } else {
+            mandatoryOpenPageDeficit += neededRent - vaultAvail
+            vaultAvail = 0n
+          }
+        }
+        ixs.push(
+          toV1Ix(
+            buildOpenPageInstruction({
+              poolId,
+              pageKind: c.pageKind,
+              pageSeq: c.pageSeq,
+              payer: demo.pubkeyStr,
+              maxPayerDeficit: c.mandatory ? 90_000_000n : 0n,
+            }),
+          ),
+        )
+        openPageCount += 1
+      }
+    }
+    let createAtaRent = 0n
+    if (!headRes.value[3]) {
       ixs.push(
         toV1Ix(
-          buildOpenPageInstruction({
-            poolId,
-            laneId,
-            pageKind: c.pageKind,
-            pageSeq: c.pageSeq,
+          buildCreateAtaIdempotentInstruction({
             payer: demo.pubkeyStr,
-            maxPayerDeficit: c.mandatory ? 80_000_000n : 0n,
+            ata: wsolVaultAta,
+            owner: vaultAuth,
+            mint: WSOL_MINT,
+            tokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
           }),
         ),
       )
-      openPageCount += 1
+      createAtaCount += 1
+      createAtaRent = liveRent.ataLamports
     }
-  }
-  if (!pageCheck.value[pageCandidates.length]) {
+
+    const depositNoteRent =
+      pool.noteRentFee < LIVE_PER_NOTE_RENT_LAMPORTS ? pool.noteRentFee : LIVE_PER_NOTE_RENT_LAMPORTS
+    const depositKemRent =
+      pool.kemRentFee < LIVE_PER_KEM_RENT_LAMPORTS ? pool.kemRentFee : LIVE_PER_KEM_RENT_LAMPORTS
+    const totalDepositBudgetLamports =
+      amount +
+      depositNoteRent +
+      depositKemRent +
+      mandatoryOpenPageDeficit +
+      createAtaRent +
+      DEVNET_TX_FEE_BUFFER_LAMPORTS
+    if (demoLamports < totalDepositBudgetLamports + 5_000_000n) {
+      return {
+        status: 503,
+        body: {
+          error:
+            'The shared Devnet test SOL faucet is temporarily empty. Switch to Offline WASM Sandbox mode or deposit using your own Devnet wallet.',
+          code: 'FAUCET_EMPTY',
+        },
+        cacheable: false,
+      }
+    }
+
+    const mintBytes = base58Decode(WSOL_MINT)
+    const enc = encryptNoteMemo(fullRecipient, amount, mintBytes, paymentIdBytes)
+    const stealthFr = frFromBeBytesStrict(enc.stealthOwner)
+    const blindingFr = frFromBeBytesStrict(enc.blinding)
+    const userPreFr = computeDepositUserPre(stealthFr, blindingFr)
+    const assetIdFr = deriveAssetId(mintBytes)
+
     ixs.push(
       toV1Ix(
-        buildCreateAtaIdempotentInstruction({
-          payer: demo.pubkeyStr,
-          ata: wsolVaultAta,
-          owner: vaultAuth,
+        buildDepositInstruction({
+          poolId,
+          depositor: demo.pubkeyStr,
           mint: WSOL_MINT,
-          tokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
+          sourceAccount: demo.pubkeyStr,
+          vaultAta: wsolVaultAta,
+          nativeSol: true,
+          amount,
+          userPre: frToBeBytes(userPreFr),
+          memo106: enc.memoEntry,
+          kemCt: enc.kemCt,
+          bundleSeq: roll.bundleSeq,
+          subrootSeq: roll.subrootSeq,
+          memoSeq: roll.memoSeq,
+          kemSeq: roll.kemSeq,
+          nextBundleSeq: roll.nextBundleSeq,
+          nextMemoSeq: roll.nextMemoSeq,
+          nextKemSeq: roll.nextKemSeq,
         }),
       ),
     )
-    createAtaCount += 1
-  }
 
-  const dailyReservation = reserveDevnetDailyFaucet(amount)
-  if (!dailyReservation.allowed) {
-    return jsonResponse(
-      { error: 'Daily Devnet sandbox faucet budget reached; retry after UTC midnight' },
-      429,
-      { 'retry-after': '3600' },
-    )
-  }
-
-  const mintBytes = base58Decode(WSOL_MINT)
-  const { tweak, blinding, memo } = encryptNoteMemo(
-    parsedAddr.viewPk,
-    crypto.getRandomValues(new Uint8Array(32)),
-    amount,
-    mintBytes,
-    paymentIdBytes,
-  )
-  const spendPkFr = frFromBeBytesStrict(parsedAddr.spendPk)
-  const stealthOwner = deriveStealthOwner(spendPkFr, tweak)
-  const assetId = deriveAssetId(mintBytes)
-  const commitment = computeNoteCommitment(stealthOwner, assetId, amount, blinding)
-
-  ixs.push(
-    toV1Ix(
-      buildDepositInstruction({
-        poolId,
-        laneId,
-        subPageSeq,
-        rootPageSeq,
-        memoPageSeq,
-        depositor: demo.pubkeyStr,
-        nativeSol: true,
-        amount,
-        stealthOwner,
-        blinding,
-        memo,
-      }),
-    ),
-  )
-
-  const cuLimit = recommendedDepositCuLimit({ openPageCount, createAtaCount })
-  let tx: Awaited<ReturnType<typeof sendAndConfirmV1>>
-  try {
-    tx = await sendAndConfirmV1(env, 'devnet', demo, ixs, cuLimit)
-  } catch (err) {
-    if (!(err instanceof TxConfirmationTimeoutError)) {
-      releaseDevnetDailyFaucet(amount)
+    const userPreHex = toHex(frToBeBytes(userPreFr))
+    const cuLimit = recommendedDepositCuLimit({ openPageCount, createAtaCount })
+    const dailyReservation = reserveDevnetDailyFaucet(totalDepositBudgetLamports)
+    if (!dailyReservation.allowed) {
+      return {
+        status: 429,
+        body: { error: 'Daily Devnet sandbox faucet budget reached; retry after UTC midnight' },
+        headers: { 'retry-after': '3600' },
+        cacheable: false,
+      }
     }
-    throw err
-  }
+    let tx: Awaited<ReturnType<typeof sendAndConfirmV1>>
+    try {
+      tx = await sendAndConfirmV1(env, 'devnet', demo, ixs, cuLimit)
+    } catch (err) {
+      if (isDefinitePreBroadcastError(err)) {
+        releaseDevnetDailyFaucet(totalDepositBudgetLamports, dailyReservation.day)
+      }
+      if (err instanceof TxConfirmationTimeoutError) {
+        return {
+          status: 504,
+          body: {
+            error: err.message,
+            signature: err.signature,
+            timedOut: true,
+            ...(err.extra ?? {}),
+            confirmed: false,
+            memoB64: toBase64(enc.memoEntry),
+            hintMinBundleIndex: tree.nextBundleIndex.toString(),
+            amountLamports: amount.toString(),
+            userPreHex,
+          },
+          cacheable: true,
+        }
+      }
+      throw err
+    }
 
-  const commitmentBytes = frToBeBytes(commitment)
-  const verifiedLeafIndex = await locateConfirmedDepositLeafIndex(
-    env,
-    poolId,
-    laneId,
-    nextLeaf,
-    commitmentBytes,
-  )
-  if (verifiedLeafIndex === null) {
-    return jsonResponse(
-      {
-        error:
-          'Confirmed Devnet deposit commitment was not yet visible in SubtreePage; retry shortly',
-        signature: tx.signature,
-      },
-      503,
+    const located = await locateConfirmedDepositBundleIndex(
+      env,
+      poolId,
+      tree.nextBundleIndex,
+      userPreFr,
+      assetIdFr,
+      amount,
     )
+    if (located === null) {
+      return {
+        status: 503,
+        body: {
+          error:
+            'Confirmed Devnet deposit bundle was not yet visible in BundlePage; retry hydration shortly',
+          signature: tx.signature,
+          confirmed: true,
+          memoB64: toBase64(enc.memoEntry),
+          hintMinBundleIndex: tree.nextBundleIndex.toString(),
+          amountLamports: amount.toString(),
+          userPreHex,
+        },
+        cacheable: true,
+      }
+    }
+
+    return {
+      status: 200,
+      body: {
+        cluster: 'devnet',
+        poolId,
+        bundleIndex: located.bundleIndex.toString(),
+        amountLamports: amount.toString(),
+        bundleLeafHex: located.leafHex,
+        userPreHex,
+        memoB64: toBase64(enc.memoEntry),
+        ...tx,
+      },
+      cacheable: true,
+    }
   }
 
-  return jsonResponse({
-    cluster: 'devnet',
-    poolId,
-    laneId,
-    leafIndex: verifiedLeafIndex.toString(),
-    amountLamports: amount.toString(),
-    commitmentHex: toHex(commitmentBytes),
-    memoB64: toBase64(memo),
-    ...tx,
+  if (!idemCacheKey) {
+    const out = await executeDeposit()
+    return jsonResponse(out.body, out.status, out.headers)
+  }
+
+  pruneDevnetDepositIdemCache(nowMs)
+  const pendingPromise = executeDeposit().then(
+    (out) => {
+      if (!out.cacheable) {
+        devnetDepositIdemCache.delete(idemCacheKey)
+      }
+      return out
+    },
+    (err) => {
+      devnetDepositIdemCache.delete(idemCacheKey)
+      throw err
+    },
+  )
+  devnetDepositIdemCache.set(idemCacheKey, {
+    expiresAtMs: nowMs + DEVNET_DEPOSIT_IDEM_TTL_MS,
+    promise: pendingPromise,
   })
+  const out = await pendingPromise
+  return jsonResponse(out.body, out.status, out.headers)
 }
 
 async function handleDevnetRelaySubmit(request: Request, env: Env): Promise<Response> {
@@ -3161,10 +3931,10 @@ async function handleDevnetRelaySubmit(request: Request, env: Env): Promise<Resp
     typeof body.instructionDataB64 !== 'string' ||
     body.instructionDataB64.length > 5_400 ||
     !Array.isArray(body.accounts) ||
-    body.accounts.length < 12 ||
+    body.accounts.length < 13 ||
     body.accounts.length > 62
   ) {
-    return jsonResponse({ error: 'Valid instructionDataB64 and 12..62 accounts are required' }, 400)
+    return jsonResponse({ error: 'Valid instructionDataB64 and 13..62 accounts are required' }, 400)
   }
 
   let ixData: Uint8Array
@@ -3179,20 +3949,20 @@ async function handleDevnetRelaySubmit(request: Request, env: Env): Promise<Resp
   const tag = ixData[0]
   if (tag !== TAG_TRANSACT) {
     return jsonResponse(
-      { error: 'Devnet sandbox relay only accepts private Audren Transact (Tag 5) instructions' },
+      { error: 'Devnet sandbox relay only accepts private Audren v2 Transact (Tag 0x14) instructions' },
       403,
     )
   }
-  const transactAssetMode = ixData[8]!
+  const transactAssetMode = ixData[7]!
   if (transactAssetMode !== ASSET_MODE_PRIVATE) {
     return jsonResponse(
       { error: 'Devnet sandbox relay only accepts private Transact (ASSET_MODE_PRIVATE) instructions' },
       403,
     )
   }
-  if (ixData.byteLength < 380 || ixData.byteLength > 4_000) {
+  if (ixData.byteLength < 412 || ixData.byteLength > 4_000) {
     return jsonResponse(
-      { error: `Instruction data length out of bounds (${ixData.byteLength}; expected 380..4000)` },
+      { error: `Instruction data length out of bounds (${ixData.byteLength}; expected 412..4000)` },
       400,
     )
   }
@@ -3201,13 +3971,28 @@ async function handleDevnetRelaySubmit(request: Request, env: Env): Promise<Resp
   if (poolId !== 0) {
     return jsonResponse({ error: `Only canonical Pool #0 is permitted (got pool_id=${poolId})` }, 400)
   }
-  if (ixData[5] !== VK_ID_DEFAULT) {
-    return jsonResponse({ error: `Unsupported vk_id (${ixData[5]}); only vk_id=${VK_ID_DEFAULT} is permitted` }, 400)
+  const vkId = ixData[5]!
+  const outputMask = ixData[6]!
+  if ((outputMask & ~0b111) !== 0) {
+    return jsonResponse({ error: `Invalid output mask byte (${outputMask})` }, 400)
   }
-  const outLaneId = ixData[6]!
-  const maskByte = ixData[7]!
-  if ((maskByte & ~0b111) !== 0) {
-    return jsonResponse({ error: `Invalid output mask byte (${maskByte})` }, 400)
+  const flagsByte = ixData[8]!
+  if ((flagsByte & WITHDRAW_FLAG_UNWRAP_WSOL) !== 0) {
+    return jsonResponse({ error: 'WITHDRAW_FLAG_UNWRAP_WSOL is not permitted on private Transact' }, 403)
+  }
+  const allowedFlags =
+    TRANSACT_FLAG_NEXT_MEMO |
+    TRANSACT_FLAG_NEXT_KEM |
+    TRANSACT_FLAG_NEXT_NF |
+    TRANSACT_FLAG_NEXT_BUNDLE |
+    TRANSACT_FLAG_NEXT_SIBLING
+  if ((flagsByte & ~allowedFlags) !== 0) {
+    return jsonResponse({ error: `Invalid Transact flags byte (${flagsByte})` }, 400)
+  }
+  const kemMask = ixData[9]!
+  const kemCount = popcountMask(kemMask)
+  if ((kemMask & ~outputMask) !== 0 || kemCount > 2) {
+    return jsonResponse({ error: `Invalid Transact kem_mask (${kemMask})` }, 400)
   }
   const rootRingKind = ixData[10]!
   const rootRingIdx = ixData[11]!
@@ -3223,26 +4008,16 @@ async function handleDevnetRelaySubmit(request: Request, env: Env): Promise<Resp
     return jsonResponse({ error: `Invalid rootRingKind (${rootRingKind})` }, 400)
   }
 
-  const maskPopcount =
-    ((maskByte & 1) !== 0 ? 1 : 0) +
-    ((maskByte & 2) !== 0 ? 1 : 0) +
-    ((maskByte & 4) !== 0 ? 1 : 0)
-  const flagsByte = ixData[9]!
-  if ((flagsByte & WITHDRAW_FLAG_UNWRAP_WSOL) !== 0) {
-    return jsonResponse({ error: 'WITHDRAW_FLAG_UNWRAP_WSOL is not permitted on private Transact' }, 403)
-  }
-  if ((flagsByte & ~0x0f) !== 0) {
-    return jsonResponse({ error: `Invalid Transact flags byte (${flagsByte})` }, 400)
-  }
-  const expectedLen = 380 + maskPopcount * MEMO_ENTRY_WIRE_LEN
+  const outputCount = popcountMask(outputMask)
+  const expectedLen = 412 + outputCount * MEMO_ENTRY_WIRE_LEN + kemCount * XWING_CT_LEN
   if (ixData.byteLength !== expectedLen) {
     return jsonResponse(
       { error: `Invalid Transact instruction length (${ixData.byteLength} != ${expectedLen})` },
       400,
     )
   }
-  const publicAmountOut = readU64Le(ixData, 364)
-  const relayerFeeAmount = readU64Le(ixData, 372)
+  const publicAmountOut = readU64Le(ixData, 396)
+  const relayerFeeAmount = readU64Le(ixData, 404)
   if (publicAmountOut !== 0n || relayerFeeAmount !== 0n) {
     return jsonResponse(
       { error: 'Private Devnet Transact requires publicAmountOut == 0 and relayerFeeAmount == 0' },
@@ -3250,18 +4025,20 @@ async function handleDevnetRelaySubmit(request: Request, env: Env): Promise<Resp
     )
   }
   const rolloverCount =
-    ((flagsByte & 1) !== 0 ? 1 : 0) +
-    ((flagsByte & 2) !== 0 ? 1 : 0) +
-    ((flagsByte & 4) !== 0 ? 1 : 0)
-  const expectedAccounts = 12 + rolloverCount
+    ((flagsByte & TRANSACT_FLAG_NEXT_BUNDLE) !== 0 ? 1 : 0) +
+    ((flagsByte & TRANSACT_FLAG_NEXT_SIBLING) !== 0 ? 1 : 0) +
+    ((flagsByte & TRANSACT_FLAG_NEXT_MEMO) !== 0 ? 1 : 0) +
+    ((flagsByte & TRANSACT_FLAG_NEXT_KEM) !== 0 ? 1 : 0) +
+    ((flagsByte & TRANSACT_FLAG_NEXT_NF) !== 0 ? 1 : 0)
+  const expectedAccounts = 13 + (kemCount > 0 ? 1 : 0) + rolloverCount
   if (body.accounts.length !== expectedAccounts) {
     return jsonResponse(
       { error: `Private Transact requires exactly ${expectedAccounts} accounts (got ${body.accounts.length})` },
       400,
     )
   }
-  if (body.accounts[11]?.pubkey !== SYSTEM_PROGRAM_ID) {
-    return jsonResponse({ error: `accounts[11] must be System Program (${SYSTEM_PROGRAM_ID})` }, 400)
+  if (body.accounts[12]?.pubkey !== SYSTEM_PROGRAM_ID) {
+    return jsonResponse({ error: `accounts[12] must be System Program (${SYSTEM_PROGRAM_ID})` }, 400)
   }
 
   const payerAcc = body.accounts[0]
@@ -3279,7 +4056,7 @@ async function handleDevnetRelaySubmit(request: Request, env: Env): Promise<Resp
   if (body.accounts[2]?.pubkey !== rootsPda) {
     return jsonResponse({ error: `accounts[2] must be canonical GlobalRootHistory (${rootsPda})` }, 400)
   }
-  const expectRootsWritable = maskByte !== 0
+  const expectRootsWritable = outputMask !== 0
   if (Boolean(body.accounts[2]?.isWritable) !== expectRootsWritable) {
     return jsonResponse(
       {
@@ -3290,39 +4067,51 @@ async function handleDevnetRelaySubmit(request: Request, env: Env): Promise<Resp
       400,
     )
   }
+  const expectedTreePda = deriveTreePdaSync(0, AUDREN_PROGRAM_ID).address
+  if (body.accounts[5]?.pubkey !== expectedTreePda) {
+    return jsonResponse({ error: `accounts[5] must match Pool #0 TreeState (${expectedTreePda})` }, 400)
+  }
+  const expectedRentVaultPda = deriveRentVaultPdaSync(0, AUDREN_PROGRAM_ID).address
+  if (body.accounts[6]?.pubkey !== expectedRentVaultPda) {
+    return jsonResponse({ error: `accounts[6] must match Pool #0 RentVault (${expectedRentVaultPda})` }, 400)
+  }
 
-  const snap = await fetchPoolSnapshot(env, 'devnet', 0)
-  if (!snap.initialized) {
+  const headRes = await solanaRpc<{
+    value?: Array<{ lamports?: number; data?: [string, string] } | null>
+  }>(env, 'devnet', 'getMultipleAccounts', [
+    [pool0Pda, rootsPda, expectedTreePda, expectedRentVaultPda, demo.pubkeyStr],
+    { encoding: 'base64', commitment: 'confirmed' },
+  ])
+  if (!Array.isArray(headRes?.value) || headRes.value.length !== 5) {
+    throw new WorkerHttpError(502, 'Solana RPC returned unexpected Devnet pool head response', 'RPC_UNAVAILABLE')
+  }
+  if (!headRes.value[0]?.data?.[0] || !headRes.value[1]?.data?.[0] || !headRes.value[2]?.data?.[0]) {
     return jsonResponse({ error: 'Devnet Pool #0 is not initialized yet' }, 503)
   }
-  if (!snap.rootHistory) {
-    return jsonResponse(
-      { error: 'Pool #0 GlobalRootHistory is initializing; retry shortly' },
-      503,
-    )
-  }
-  if (snap.paused) {
+  const pool = decodePoolState(fromBase64(headRes.value[0].data[0]))
+  if (pool.paused) {
     return jsonResponse(
       {
         error:
-          snap.paused === 2
+          pool.paused === 2
             ? 'Devnet Pool #0 is cryptographically hard-frozen (PAUSE_HARD_FREEZE); spends are disabled'
             : 'Devnet Pool #0 is currently paused; private sends are temporarily disabled',
       },
       503,
     )
   }
-  if (outLaneId >= snap.activeLanes) {
-    return jsonResponse(
-      { error: `out_lane_id ${outLaneId} out of bounds (active_lanes=${snap.activeLanes})` },
-      400,
-    )
+  if (vkId !== pool.vkId) {
+    return jsonResponse({ error: `Unsupported vk_id (${vkId}); active pool vk_id is ${pool.vkId}` }, 400)
   }
-  const expectedLanePda = deriveLanePdaSync(0, outLaneId, AUDREN_PROGRAM_ID).address
-  if (body.accounts[5]?.pubkey !== expectedLanePda) {
+  const demoRelayerLamports = BigInt(headRes.value[4]?.lamports ?? 0)
+  if (demoRelayerLamports < 5_000_000n) {
     return jsonResponse(
-      { error: `accounts[5] must match lane #${outLaneId} PDA (${expectedLanePda})` },
-      400,
+      {
+        error:
+          'The shared Devnet sandbox relayer is temporarily out of test SOL. Use Offline WASM Sandbox mode or submit directly with your own Devnet wallet.',
+        code: 'FAUCET_EMPTY',
+      },
+      503,
     )
   }
 
@@ -3344,7 +4133,7 @@ async function handleDevnetRelaySubmit(request: Request, env: Env): Promise<Resp
       )
     }
     if (
-      i >= 12 &&
+      i >= 13 &&
       (a.pubkey === pool0Pda ||
         a.pubkey === guardian0Pda ||
         a.pubkey === vaultAuth0Pda ||
@@ -3362,9 +4151,8 @@ async function handleDevnetRelaySubmit(request: Request, env: Env): Promise<Resp
     decodedAccounts.push({ pubkey: pk, isSigner: Boolean(a.isSigner), isWritable: Boolean(a.isWritable) })
   }
 
-  // Ensure primary, atomic rollover, and >=90% lookahead pages exist on Devnet Pool #0 outLaneId
+  // Ensure primary, atomic rollover, and >=90% lookahead pages exist on Devnet Pool #0
   const preIxs: V1Instruction[] = []
-  const outputCount = maskPopcount
   const nf1Off = 236
   let hasNf1 = false
   for (let i = 0; i < 32; i++) {
@@ -3374,17 +4162,115 @@ async function handleDevnetRelaySubmit(request: Request, env: Env): Promise<Resp
     }
   }
   const spentNullifiers = hasNf1 ? 2 : 1
-  const laneRes = await solanaRpc<{ value?: Array<{ lamports?: number; data?: [string, string] } | null> }>(
+  const tree = decodeTreeState(fromBase64(headRes.value[2].data[0]))
+  const numBundles = outputCount > 0 ? 1 : 0
+  const numSiblings = outputCount > 0 ? 1 : 0
+  const roll = computePageRollovers({
+    tree,
+    numBundles,
+    numSiblings,
+    numMemos: outputCount,
+    numKems: kemCount,
+    numNfs: spentNullifiers,
+    includeBurstLookahead: true,
+  })
+  const neededPages: Array<{ pageKind: number; pageSeq: bigint; pda: string; mandatory: boolean }> = []
+  const seenPagePdas = new Set<string>()
+  const addPage = (pageKind: number, pageSeq: bigint, pda: string, mandatory = true) => {
+    if (seenPagePdas.has(pda)) return
+    seenPagePdas.add(pda)
+    neededPages.push({ pageKind, pageSeq, pda, mandatory })
+  }
+  if (outputCount > 0) {
+    addPage(OPEN_PAGE_KIND_BUNDLE, roll.bundleSeq, deriveBundlePdaSync(0, roll.bundleSeq, AUDREN_PROGRAM_ID).address, true)
+    addPage(OPEN_PAGE_KIND_SIBLING, roll.siblingSeq, deriveSiblingPdaSync(0, roll.siblingSeq, AUDREN_PROGRAM_ID).address, true)
+    addPage(OPEN_PAGE_KIND_SUBROOT, roll.subrootSeq, deriveSubrootPdaSync(0, roll.subrootSeq, AUDREN_PROGRAM_ID).address, true)
+    addPage(OPEN_PAGE_KIND_MEMO, roll.memoSeq, deriveMemoPdaSync(0, roll.memoSeq, AUDREN_PROGRAM_ID).address, true)
+  }
+  if (kemCount > 0) {
+    addPage(OPEN_PAGE_KIND_KEM, roll.kemSeq, deriveKemPdaSync(0, roll.kemSeq, AUDREN_PROGRAM_ID).address, true)
+  }
+  addPage(OPEN_PAGE_KIND_NULLIFIER, roll.nfSeq, deriveNfPagePdaSync(0, roll.nfSeq, AUDREN_PROGRAM_ID).address, true)
+  for (const target of planAutoOpenPages({
+    programId: AUDREN_PROGRAM_ID,
+    poolId: 0,
+    tree,
+    numBundles,
+    numSiblings,
+    numMemos: outputCount,
+    numKems: kemCount,
+    numNfs: spentNullifiers,
+  })) {
+    addPage(target.pageKind, target.pageSeq, target.pda, target.mandatory)
+  }
+  const pageCheck = await solanaRpc<{
+    value?: Array<{ owner?: string; lamports?: number; data?: [string, string] } | null>
+  }>(
     env,
     'devnet',
     'getMultipleAccounts',
-    [[expectedLanePda, demo.pubkeyStr], { encoding: 'base64', commitment: 'confirmed' }],
+    [
+      neededPages.map((p) => p.pda),
+      { encoding: 'base64', commitment: 'confirmed', dataSlice: { offset: 0, length: 64 } },
+    ],
   )
-  if (!Array.isArray(laneRes?.value) || laneRes.value.length !== 2) {
-    throw new WorkerHttpError(502, 'Solana RPC returned unexpected Devnet lane state response', 'RPC_UNAVAILABLE')
+  if (!Array.isArray(pageCheck?.value) || pageCheck.value.length !== neededPages.length) {
+    return jsonResponse({ error: 'Upstream RPC returned an unexpected page check response.' }, 502)
   }
-  const demoRelayerLamports = BigInt(laneRes.value[1]?.lamports ?? 0)
-  if (demoRelayerLamports < 5_000_000n) {
+  const liveRent = await fetchClusterRentSchedule(env, 'devnet')
+  const rawVaultLamports = BigInt(headRes.value[3]?.lamports ?? 0)
+  let vaultAvail =
+    rawVaultLamports > liveRent.rentVaultReserveLamports
+      ? rawVaultLamports - liveRent.rentVaultReserveLamports
+      : 0n
+  let mandatoryRelayOpenPageDeficit = 0n
+  for (let i = 0; i < neededPages.length; i++) {
+    const acc = pageCheck.value[i]
+    if (!isInitializedAudrenPageAccount(acc)) {
+      const p = neededPages[i]!
+      const pageRent = pageRentForKind(liveRent, p.pageKind)
+      const existingLamports = BigInt(acc?.lamports ?? 0)
+      const neededRent = pageRent > existingLamports ? pageRent - existingLamports : 0n
+      if (!p.mandatory) {
+        if (vaultAvail < neededRent) continue
+        vaultAvail -= neededRent
+      } else {
+        if (vaultAvail >= neededRent) {
+          vaultAvail -= neededRent
+        } else {
+          mandatoryRelayOpenPageDeficit += neededRent - vaultAvail
+          vaultAvail = 0n
+        }
+      }
+      preIxs.push(
+        toV1Ix(
+          buildOpenPageInstruction({
+            poolId: 0,
+            pageKind: p.pageKind,
+            pageSeq: p.pageSeq,
+            payer: demo.pubkeyStr,
+            maxPayerDeficit: p.mandatory ? 90_000_000n : 0n,
+          }),
+        ),
+      )
+    }
+  }
+
+  // Reserve complete Devnet sandbox relay payer outflow ONLY after all payload & RPC preflight
+  // validation succeeds, and release ONLY on definite pre-broadcast rejections.
+  const relayPerNoteRent =
+    pool.noteRentFee < LIVE_PER_NOTE_RENT_LAMPORTS ? pool.noteRentFee : LIVE_PER_NOTE_RENT_LAMPORTS
+  const relayPerNfPageRent =
+    pool.nfRentFee < LIVE_PER_NF_PAGE_RENT_LAMPORTS ? pool.nfRentFee : LIVE_PER_NF_PAGE_RENT_LAMPORTS
+  const relayPerKemRent =
+    pool.kemRentFee < LIVE_PER_KEM_RENT_LAMPORTS ? pool.kemRentFee : LIVE_PER_KEM_RENT_LAMPORTS
+  const totalRelayBudgetLamports =
+    BigInt(outputCount) * relayPerNoteRent +
+    BigInt(kemCount) * relayPerKemRent +
+    BigInt(spentNullifiers) * (NULLIFIER_PDA_RENT_LAMPORTS + relayPerNfPageRent) +
+    mandatoryRelayOpenPageDeficit +
+    DEVNET_TX_FEE_BUFFER_LAMPORTS
+  if (demoRelayerLamports < totalRelayBudgetLamports + 5_000_000n) {
     return jsonResponse(
       {
         error:
@@ -3394,119 +4280,7 @@ async function handleDevnetRelaySubmit(request: Request, env: Env): Promise<Resp
       503,
     )
   }
-  const laneRaw = laneRes.value[0]?.data?.[0]
-  if (laneRaw) {
-    const hdr = decodeLaneHeader(fromBase64(laneRaw))
-    const roll = computePageRollovers({
-      leafCount: hdr.nextLeaf,
-      outputCount,
-      nfCount: hdr.nfCount,
-      spentNullifiers,
-    })
-    const neededPages: Array<{ pageKind: number; pageSeq: bigint; pda: string; mandatory: boolean }> = []
-    const seenPagePdas = new Set<string>()
-    const addPage = (pageKind: number, pageSeq: bigint, pda: string, mandatory = true) => {
-      if (seenPagePdas.has(pda)) return
-      seenPagePdas.add(pda)
-      neededPages.push({ pageKind, pageSeq, pda, mandatory })
-    }
-    if (outputCount > 0) {
-      addPage(
-        OPEN_PAGE_KIND_SUBTREE,
-        BigInt(roll.outSubSeq),
-        deriveSubtreePdaSync(0, outLaneId, BigInt(roll.outSubSeq), AUDREN_PROGRAM_ID).address,
-        true,
-      )
-      addPage(
-        OPEN_PAGE_KIND_SUBROOT,
-        BigInt(roll.outRootSeq),
-        deriveSubrootPdaSync(0, outLaneId, BigInt(roll.outRootSeq), AUDREN_PROGRAM_ID).address,
-        true,
-      )
-      addPage(
-        OPEN_PAGE_KIND_MEMO,
-        BigInt(roll.outMemoSeq),
-        deriveMemoPdaSync(0, outLaneId, BigInt(roll.outMemoSeq), AUDREN_PROGRAM_ID).address,
-        true,
-      )
-    }
-    addPage(
-      OPEN_PAGE_KIND_NULLIFIER,
-      BigInt(roll.nfPageSeq),
-      deriveNfPagePdaSync(0, outLaneId, BigInt(roll.nfPageSeq), AUDREN_PROGRAM_ID).address,
-      true,
-    )
-    if (outputCount > 0 && roll.nextSubSeq !== undefined) {
-      const s = BigInt(roll.nextSubSeq)
-      addPage(OPEN_PAGE_KIND_SUBTREE, s, deriveSubtreePdaSync(0, outLaneId, s, AUDREN_PROGRAM_ID).address, true)
-    }
-    if (outputCount > 0 && roll.nextRootSeq !== undefined) {
-      const s = BigInt(roll.nextRootSeq)
-      addPage(OPEN_PAGE_KIND_SUBROOT, s, deriveSubrootPdaSync(0, outLaneId, s, AUDREN_PROGRAM_ID).address, true)
-    }
-    if (outputCount > 0 && roll.nextMemoSeq !== undefined) {
-      const s = BigInt(roll.nextMemoSeq)
-      addPage(OPEN_PAGE_KIND_MEMO, s, deriveMemoPdaSync(0, outLaneId, s, AUDREN_PROGRAM_ID).address, true)
-    }
-    if (roll.nextNfSeq !== undefined) {
-      const s = BigInt(roll.nextNfSeq)
-      addPage(OPEN_PAGE_KIND_NULLIFIER, s, deriveNfPagePdaSync(0, outLaneId, s, AUDREN_PROGRAM_ID).address, true)
-    }
-    for (const target of planAutoOpenPages({
-      programId: AUDREN_PROGRAM_ID,
-      poolId: 0,
-      laneId: outLaneId,
-      nextLeaf: hdr.nextLeaf,
-      nfCount: hdr.nfCount,
-      numOutputs: outputCount,
-      numNfs: spentNullifiers,
-    })) {
-      addPage(target.pageKind, target.pageSeq, target.pda, target.mandatory)
-    }
-    const laneRentVaultPda = deriveLaneRentVaultPdaSync(0, outLaneId, AUDREN_PROGRAM_ID).address
-    const pageCheck = await solanaRpc<{ value?: Array<{ lamports?: number } | null> }>(
-      env,
-      'devnet',
-      'getMultipleAccounts',
-      [[...neededPages.map((p) => p.pda), laneRentVaultPda], { encoding: 'base64', commitment: 'confirmed' }],
-    )
-    if (!Array.isArray(pageCheck?.value) || pageCheck.value.length !== neededPages.length + 1) {
-      return jsonResponse({ error: 'Upstream RPC returned an unexpected page check response.' }, 502)
-    }
-    const rawVaultLamports = BigInt(pageCheck.value[neededPages.length]?.lamports ?? 0)
-    let vaultAvail =
-      rawVaultLamports > LANE_RENT_VAULT_RESERVE_FLOOR
-        ? rawVaultLamports - LANE_RENT_VAULT_RESERVE_FLOOR
-        : 0n
-    for (let i = 0; i < neededPages.length; i++) {
-      if (!pageCheck.value[i]) {
-        const p = neededPages[i]!
-        const pageRent = PAGE_RENT_FALLBACK_BY_KIND[p.pageKind] ?? 52_669_440n
-        if (!p.mandatory) {
-          if (vaultAvail < pageRent) continue
-          vaultAvail -= pageRent
-        } else {
-          vaultAvail = vaultAvail > pageRent ? vaultAvail - pageRent : 0n
-        }
-        preIxs.push(
-          toV1Ix(
-            buildOpenPageInstruction({
-              poolId: 0,
-              laneId: outLaneId,
-              pageKind: p.pageKind,
-              pageSeq: p.pageSeq,
-              payer: demo.pubkeyStr,
-              maxPayerDeficit: p.mandatory ? 80_000_000n : 0n,
-            }),
-          ),
-        )
-      }
-    }
-  }
-
-  // Reserve daily Devnet sandbox relay rent budget ONLY after all payload & RPC preflight
-  // validation succeeds, and release on non-timeout broadcast errors (matching handleDevnetDeposit).
-  const dailyRelayReserve = reserveDevnetDailyFaucet(4_000_000n)
+  const dailyRelayReserve = reserveDevnetDailyFaucet(totalRelayBudgetLamports)
   if (!dailyRelayReserve.allowed) {
     return jsonResponse(
       { error: 'Devnet sandbox daily budget reached; try again tomorrow or use Direct Self-Pay.' },
@@ -3522,7 +4296,7 @@ async function handleDevnetRelaySubmit(request: Request, env: Env): Promise<Resp
   }
   const defaultCu = recommendedTransactCuLimit({
     assetMode: ASSET_MODE_PRIVATE,
-    outputMask: maskByte,
+    outputMask,
     hasTransferHook: false,
     openPageCount: preIxs.length,
   })
@@ -3535,8 +4309,8 @@ async function handleDevnetRelaySubmit(request: Request, env: Env): Promise<Resp
   try {
     tx = await sendAndConfirmV1(env, 'devnet', demo, [...preIxs, ix], cuLimit)
   } catch (err) {
-    if (!(err instanceof TxConfirmationTimeoutError)) {
-      releaseDevnetDailyFaucet(4_000_000n)
+    if (isDefinitePreBroadcastError(err)) {
+      releaseDevnetDailyFaucet(totalRelayBudgetLamports, dailyRelayReserve.day)
     }
     throw err
   }
@@ -3818,7 +4592,9 @@ const worker = {
           'API read rate limit exceeded; retry shortly',
         )
         if (rlRes) return rlRes
-        const cluster = parseCluster(url.searchParams.get('cluster'))
+        const cluster = parseCluster(
+          url.searchParams.has('cluster') ? url.searchParams.get('cluster') : undefined,
+        )
         const poolId = Number(url.searchParams.get('poolId') ?? '0')
         const safePoolId = Number.isInteger(poolId) && poolId >= 0 && poolId <= 0xffff_ffff ? poolId : 0
         return jsonResponse(await fetchPoolSnapshot(env, cluster, safePoolId), 200, {
@@ -3891,6 +4667,18 @@ const worker = {
         )
         if (rlRes) return rlRes
         return await handleRpcBlockhash(url, env)
+      }
+
+      if (url.pathname === '/api/rpc/rent' && request.method === 'GET') {
+        const rlRes = enforceRateLimit(
+          request,
+          'api_read',
+          RATE_MAX_READ_PER_MIN,
+          RATE_WINDOW_SHORT_MS,
+          'Rent schedule rate limit exceeded; retry shortly',
+        )
+        if (rlRes) return rlRes
+        return await handleRpcRent(url, env)
       }
 
       if (url.pathname === '/api/rpc/send' && request.method === 'POST') {
@@ -4008,7 +4796,7 @@ const worker = {
       }
       if (err instanceof TxConfirmationTimeoutError) {
         return jsonResponse(
-          { error: err.message, signature: err.signature, timedOut: true },
+          { error: err.message, signature: err.signature, timedOut: true, ...(err.extra ?? {}) },
           504,
         )
       }

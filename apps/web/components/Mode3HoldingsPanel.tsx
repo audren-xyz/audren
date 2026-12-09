@@ -20,36 +20,43 @@ import {
   AudrenBalanceProofError,
   BALANCE_PROOF_HTTP_HEADER,
   BALANCE_PROOF_SCHEMA,
-  SUBTREE_LEAVES,
+  BUNDLES_PER_PAGE,
+  MEMO_NOTES_PER_PAGE,
+  SIBLINGS_PER_PAGE,
+  VK_ID_DEFAULT,
   WSOL_MINT,
   assembleThresholdBalanceProof,
   base58Decode,
   base58Encode,
   buildThresholdBalanceWitnesses,
-  computeNoteCommitment,
   decodeBalanceProofHeader,
-  decodeSubtreePage,
-  deriveAssetId,
+  decodeBundlePage,
+  decodeMemoPage,
+  decodeSiblingPage,
+  decodeTreeState,
+  deriveBalanceProofRpcAccounts,
+  deriveBundlePdaSync,
   deriveGatewayHoldingsChallenge,
-  deriveSubtreePdaSync,
+  deriveMemoPdaSync,
+  deriveSiblingPdaSync,
+  deriveTreePdaSync,
   encodeBalanceProofHeader,
   filterNotesByMint,
-  frFromBeBytesStrict,
-  frToBeBytes,
   fromBase64,
   fromHex,
-  generateBalanceProofChallenge,
   planThresholdBalanceProof,
   sanitizeBalanceProofInputString,
   toHex,
-  verifyHoldings,
-  verifyPortfolioHoldings,
-  verifySelectiveDisclosureProof,
+  verifyBalanceProofOnChainState,
+  verifySelectiveDisclosureAgainstOnchainBundle,
+  verifySelectiveDisclosureFieldConsistency,
   verifyThresholdBalanceProofCrypto,
   type AudrenKeys,
+  type CompactWalletStore,
+  type GlobalRootHistory,
   type HoldingsGatePolicyInfo,
-  type MerklePath4Ary,
   type OwnedNote,
+  type SiblingRecord,
   type ThresholdBalanceProof,
   type VerifiedBalanceProofSummary,
 } from '@/lib/audren-crypto'
@@ -63,11 +70,10 @@ interface Mode3TokenMeta {
   decimalsKnown?: boolean
 }
 
-interface Mode3WitnessBatch {
-  rootRingKind: number
-  rootRingIdx: number
-  superRoot: bigint
-  paths: MerklePath4Ary[]
+export interface Mode3ProverState {
+  store: CompactWalletStore
+  treeRaw: Uint8Array
+  rootHistory: GlobalRootHistory
 }
 
 interface Mode3HoldingsPanelProps {
@@ -75,14 +81,14 @@ interface Mode3HoldingsPanelProps {
   cluster: 'mainnet' | 'devnet'
   /** Allow switching clusters directly inside the panel (used on standalone no-wallet Verify tab). */
   allowClusterSwitch?: boolean
-  /** Show the client-side WASM Prover panel (requires keys, unspentNotes, and buildWitnesses). */
+  /** Show the client-side WASM Prover panel (requires keys, unspentNotes, and getHoldingsProverState). */
   showProver?: boolean
   keys?: AudrenKeys | null
   unspentNotes?: readonly OwnedNote[]
-  /** Optional epoch-settled lane counts so the prover prioritizes durable epoch-ring roots. */
-  stableLaneCounts?: readonly bigint[]
+  /** Optional epoch-settled bundle index so the prover prioritizes durable epoch-ring roots. */
+  stableBundleIndex?: bigint | null
   getTokenMeta?: (mintB58: string) => Mode3TokenMeta
-  buildWitnesses?: (notes: readonly OwnedNote[]) => Promise<Mode3WitnessBatch>
+  getHoldingsProverState?: () => Promise<Mode3ProverState>
   /** Optional proof JSON or compact header preloaded into the verifier. */
   initialVerifyInput?: string
   /** Monotonic counter so re-opening the same proof from Sandbox always refreshes state. */
@@ -97,6 +103,10 @@ interface Mode3HoldingsPanelProps {
   gatewayHoldingsPolicy?: HoldingsGatePolicyInfo | null
   /** Optional 1-click callback to attach a generated single-asset proof header to the active Gateway. */
   onAttachGatewayProof?: (header: string) => void
+}
+
+function generateRandomChallenge32(): Uint8Array {
+  return crypto.getRandomValues(new Uint8Array(32))
 }
 
 function defaultGetTokenMeta(mintB58: string): Mode3TokenMeta {
@@ -170,8 +180,11 @@ function parseHumanToBaseUnits(
   raw: string,
   decimals: number,
 ): { value: bigint } | { error: string } {
-  const s = raw.trim().replace(/,/g, '')
+  const s = raw.trim()
   if (!s) return { error: 'Enter a minimum amount.' }
+  if (s.includes(',')) {
+    return { error: 'Omit commas and use a period (.) for decimals (e.g. 0.5).' }
+  }
   if (s.startsWith('-')) return { error: 'Amount must be greater than 0.' }
   if (s === '0' || /^0+\.?0*$/.test(s)) {
     return {
@@ -268,14 +281,14 @@ function parseProofBundleFriendly(raw: string, showProver = false): ParsedProofI
       'That looks like a URL, not a holdings proof. Paste the X-Audren-Holdings-Proof token, JSON payload, or portfolio bundle array instead.',
     )
   }
-  if (/^aud1[a-z0-9]{20,}$/i.test(trimmed)) {
+  if (/^aud(?:pq)?1[a-z0-9]{20,}$/i.test(trimmed)) {
     throw new Error(
-      'That is an Audren private receiving address (aud1…), not a holdings proof. Paste a Mode 3 proof token or try a sample above.',
+      'That is an Audren private receiving address (audpq1… / aud1…), not a holdings proof. Paste a Mode 3 proof token or try a sample above.',
     )
   }
   if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(trimmed)) {
     throw new Error(
-      'That looks like a Solana address, not a holdings proof. Mode 3 proofs are ~1,600-character tokens or JSON payloads (try a sample above to see one).',
+      'That looks like a Solana address, not a holdings proof. Mode 3 proofs are ~1,900-character tokens or JSON payloads (try a sample above to see one).',
     )
   }
 
@@ -394,8 +407,15 @@ function formatFriendlyVerificationError(err: unknown, meta?: Mode3TokenMeta | n
       }
       case 'NOTE_SPENT':
         return 'One or more notes backing this proof have already been spent on Solana, so the live balance claim is no longer active.'
-      case 'ROOT_MISMATCH':
+      case 'ROOT_NOT_FOUND':
         return 'This proof references an older or unrecognized Solana pool state. Ask the prover to sync and generate a fresh proof.'
+      case 'VK_MISMATCH':
+        return 'This proof uses a retired verifying key (vk_id) that is no longer active on Solana. Ask the prover to regenerate with the current verifying key.'
+      case 'DUPLICATE_NULLIFIER':
+        return 'Duplicate backing note detected across sub-proofs; proof rejected.'
+      case 'INSUFFICIENT_THRESHOLD':
+        return 'The proven balance is lower than your required minimum threshold.'
+      case 'INVALID_PARAMETERS':
       case 'INVALID_FORMAT':
         if (/expiresAtUnix|requireExpiry/i.test(msg)) {
           return 'This proof has no expiration time, and "Require non-expired proof" is enabled.'
@@ -452,9 +472,9 @@ export function Mode3HoldingsPanel({
   showProver = false,
   keys = null,
   unspentNotes = EMPTY_NOTES,
-  stableLaneCounts,
+  stableBundleIndex = null,
   getTokenMeta = defaultGetTokenMeta,
-  buildWitnesses,
+  getHoldingsProverState,
   initialVerifyInput = '',
   initialVerifyNonce = 0,
   initialVerifyIsOffline = false,
@@ -472,7 +492,7 @@ export function Mode3HoldingsPanel({
   const [mode1Input, setMode1Input] = useState<string>('')
   const [mode1UntamperedBackup, setMode1UntamperedBackup] = useState<string | null>(null)
   const [mode1Verifying, setMode1Verifying] = useState<boolean>(false)
-  const [mode1Verdict, setMode1Verdict] = useState<'valid' | 'invalid' | null>(null)
+  const [mode1Verdict, setMode1Verdict] = useState<'valid' | 'invalid' | 'unavailable' | null>(null)
   const [mode1Detail, setMode1Detail] = useState<string | null>(null)
   const mode1SeqRef = useRef(0)
   const activeCluster = allowClusterSwitch ? verifyCluster : initialCluster
@@ -500,7 +520,6 @@ export function Mode3HoldingsPanel({
   const [verifierDomain, setVerifierDomain] = useState<string>('audren.xyz')
   const [challengeHex, setChallengeHex] = useState<string>('')
   const [expirySec, setExpirySec] = useState<number>(900)
-  const [hideArity, setHideArity] = useState<boolean>(true)
   const [proving, setProving] = useState<boolean>(false)
   const [proveProgress, setProveProgress] = useState<string | null>(null)
   const [proveError, setProveError] = useState<string | null>(null)
@@ -516,7 +535,7 @@ export function Mode3HoldingsPanel({
     let active = true
     void Promise.resolve().then(() => {
       if (!active) return
-      setChallengeHex((cur) => cur || toHex(generateBalanceProofChallenge()))
+      setChallengeHex((cur) => cur || toHex(generateRandomChallenge32()))
     })
     return () => {
       active = false
@@ -602,7 +621,7 @@ export function Mode3HoldingsPanel({
       ? planThresholdBalanceProof(
           filterNotesByMint(activeGroup.notes, activeGroup.mint),
           plannedThresholdUnits,
-          stableLaneCounts ? { stableLaneCounts } : undefined,
+          stableBundleIndex !== null ? { stableBundleIndex } : undefined,
         )
       : null
 
@@ -647,7 +666,7 @@ export function Mode3HoldingsPanel({
         const epPlan = planThresholdBalanceProof(
           filterNotesByMint(g.notes, g.mint),
           ep.value,
-          stableLaneCounts ? { stableLaneCounts } : undefined,
+          stableBundleIndex !== null ? { stableBundleIndex } : undefined,
         )
         if (!epPlan) {
           return `${em.symbol} threshold exceeds your provable unspent balance (top 16 notes).`
@@ -672,7 +691,7 @@ export function Mode3HoldingsPanel({
     extraClaims,
     mintGroups,
     getTokenMeta,
-    stableLaneCounts,
+    stableBundleIndex,
     verifierDomain,
     challengeHex,
   ])
@@ -702,7 +721,7 @@ export function Mode3HoldingsPanel({
   }, [])
 
   const handleGenerateProof = async () => {
-    if (!keys || !activeGroup || !activeMeta || !buildWitnesses || proving) return
+    if (!keys || !activeGroup || !activeMeta || !getHoldingsProverState || proving) return
     setProveError(null)
     setAttachedToGateway(false)
     const domErr = validateDomainUi(verifierDomain)
@@ -765,7 +784,7 @@ export function Mode3HoldingsPanel({
       const plan = planThresholdBalanceProof(
         filterNotesByMint(grp.notes, grp.mint),
         units,
-        stableLaneCounts ? { stableLaneCounts } : undefined,
+        stableBundleIndex !== null ? { stableBundleIndex } : undefined,
       )
       if (!plan) {
         setProveError(`${meta.symbol} threshold exceeds your top 16 unspent ${meta.symbol} notes.`)
@@ -780,53 +799,40 @@ export function Mode3HoldingsPanel({
     proveAbortRef.current = controller
 
     setProving(true)
-    setProveProgress('Syncing Merkle witness…')
+    setProveProgress('Syncing forest witness…')
     const t0 = nowMs()
     try {
-      const allFlatNotes = allClaimSpecs.flatMap((c) => c.plan.chunks.flatMap((ch) => ch.notes))
-      const witnessBatch = await buildWitnesses(allFlatNotes)
+      const proverState = await getHoldingsProverState()
       if (proveSeqRef.current !== mySeq || controller.signal.aborted) return
 
       const expiresAtUnix = expirySec > 0 ? nowUnixSec() + expirySec : 0
-      let pathOffset = 0
-      const bundles = allClaimSpecs.map((spec) => {
-        const subInputs = spec.plan.chunks.map((chunk) => {
-          const chunkPaths = witnessBatch.paths.slice(pathOffset, pathOffset + chunk.notes.length)
-          pathOffset += chunk.notes.length
-          return {
-            notes: chunk.notes,
-            merklePaths: chunkPaths,
-            subThreshold: chunk.subThreshold,
-            superRoot: witnessBatch.superRoot,
-            rootRingKind: witnessBatch.rootRingKind,
-            rootRingIdx: witnessBatch.rootRingIdx,
-          }
-        })
-        return buildThresholdBalanceWitnesses({
-          keys,
+      const challengeBytes = fromHex(cleanChallenge)
+      const bundles = allClaimSpecs.map((spec) =>
+        buildThresholdBalanceWitnesses({
+          spendSk: keys.spendSk,
+          store: proverState.store,
+          treeRaw: proverState.treeRaw,
+          rootHistory: proverState.rootHistory,
           programId: AUDREN_PROGRAM_ID,
-          poolId: 0,
           mint: spec.mint,
           minThreshold: spec.minThreshold,
           verifierDomain: cleanDomain,
-          challenge: cleanChallenge,
+          challenge: challengeBytes,
           expiresAtUnix,
-          omitNf1: !hideArity,
-          subInputs,
-        })
-      })
+        }),
+      )
 
-      const totalSub = bundles.reduce((acc, b) => acc + b.subWitnesses.length, 0)
+      const totalSub = bundles.reduce((acc, b) => acc + b.chunks.length, 0)
       let doneSub = 0
       const proofsOut: ThresholdBalanceProof[] = []
       const headersOut: string[] = []
       for (const bundle of bundles) {
         const provedOutputs = []
-        for (let i = 0; i < bundle.subWitnesses.length; i++) {
+        for (let i = 0; i < bundle.chunks.length; i++) {
           if (proveSeqRef.current !== mySeq || controller.signal.aborted) return
-          setProveProgress(`Generating proof ${doneSub + 1} of ${totalSub} on your device…`)
-          const sw = bundle.subWitnesses[i]!
-          const { result } = await proveJoinsplitInBrowser(sw.witness, undefined, controller.signal)
+          setProveProgress(`Generating BLS12-381 proof ${doneSub + 1} of ${totalSub} on your device…`)
+          const chunk = bundle.chunks[i]!
+          const { result } = await proveJoinsplitInBrowser(chunk.witness, undefined, controller.signal)
           if (proveSeqRef.current !== mySeq || controller.signal.aborted) return
           provedOutputs.push(result)
           doneSub += 1
@@ -1006,7 +1012,10 @@ export function Mode3HoldingsPanel({
             if (rawThr.trim()) {
               let reqBase: bigint
               if (thrMode === 'base') {
-                const cleanInt = rawThr.trim().replace(/,/g, '')
+                const cleanInt = rawThr.trim()
+                if (cleanInt.includes(',')) {
+                  throw new Error('Omit commas in base units (enter plain digits, e.g. 1000000).')
+                }
                 if (!/^\d{1,20}$/.test(cleanInt)) {
                   throw new Error('Expected minimum base units must be a positive integer.')
                 }
@@ -1033,10 +1042,11 @@ export function Mode3HoldingsPanel({
               const summary = verifyThresholdBalanceProofCrypto(p, {
                 programId: AUDREN_PROGRAM_ID,
                 poolId: 0,
+                expectedVkId: VK_ID_DEFAULT,
                 mint: p.mint,
-                minThreshold: p.minThreshold,
+                minThreshold: BigInt(p.minThreshold),
                 verifierDomain: expDomain,
-                challenge: expChallenge,
+                challenge: fromHex(expChallenge),
                 nowUnix: nowUnixSec(),
                 requireExpiry: reqExp,
               })
@@ -1062,28 +1072,65 @@ export function Mode3HoldingsPanel({
             return
           }
 
+          const cryptoSummaries = proofs.map((p) =>
+            verifyThresholdBalanceProofCrypto(p, {
+              programId: AUDREN_PROGRAM_ID,
+              poolId: 0,
+              expectedVkId: VK_ID_DEFAULT,
+              mint: p.mint,
+              minThreshold: BigInt(p.minThreshold),
+              verifierDomain: expDomain,
+              challenge: fromHex(expChallenge),
+              nowUnix: nowUnixSec(),
+              requireExpiry: reqExp,
+            }),
+          )
+          const allRpcSpecs = cryptoSummaries.map((s) => deriveBalanceProofRpcAccounts(s))
+          const uniqueAddrs: string[] = []
+          const addrToIndex = new Map<string, number>()
+          const addAddr = (addr: string) => {
+            if (!addrToIndex.has(addr)) {
+              addrToIndex.set(addr, uniqueAddrs.length)
+              uniqueAddrs.push(addr)
+            }
+          }
+          for (const spec of allRpcSpecs) {
+            addAddr(spec.rootsPda)
+            for (const cp of spec.checkpointPdas) addAddr(cp.pda)
+            for (const nf of spec.nullifierPdas) addAddr(nf.pda)
+          }
           const unknownMints = proofs
             .map((p) => p.mint)
             .filter((m) => getTokenMeta(m).decimalsKnown === false)
           const { fetcher, resolvedDecimalsMap } = makeOwnedFetcher(unknownMints)
-          const portfolioRes = await verifyPortfolioHoldings(
-            proofs,
-            {
-              programId: AUDREN_PROGRAM_ID,
-              poolId: 0,
-              verifierDomain: expDomain,
-              challenge: expChallenge,
-              nowUnix: nowUnixSec(),
-              requireExpiry: reqExp,
-              claims: proofs.map((p) => ({ mint: p.mint, minThreshold: p.minThreshold })),
-            },
-            {
-              commitment: 'confirmed',
-              fetchMultipleAccountsWithOwner: fetcher,
-            },
-          )
+          const fetchedAccounts = await fetcher(uniqueAddrs, 'confirmed')
           if (verifySeqRef.current !== mySeq) return
-          const claimsOut = portfolioRes.claims.map((summary) => {
+          for (let idx = 0; idx < cryptoSummaries.length; idx++) {
+            const summary = cryptoSummaries[idx]!
+            const spec = allRpcSpecs[idx]!
+            const rootsAcc = fetchedAccounts[addrToIndex.get(spec.rootsPda)!]
+            if (!rootsAcc || rootsAcc.owner !== summary.programId) {
+              throw new AudrenBalanceProofError(
+                'RPC_ERROR',
+                'GlobalRootHistory account missing on-chain for this pool.',
+              )
+            }
+            const checkpointsRaw = spec.checkpointPdas.map((cp) => {
+              const acc = fetchedAccounts[addrToIndex.get(cp.pda)!]
+              return acc && acc.owner === summary.programId ? acc.data : null
+            })
+            const nullifiersOwnedByProgram = spec.nullifierPdas.map((nf) => {
+              const acc = fetchedAccounts[addrToIndex.get(nf.pda)!]
+              return Boolean(acc && acc.owner === summary.programId)
+            })
+            verifyBalanceProofOnChainState({
+              summary,
+              rootsRaw: rootsAcc.data,
+              checkpointsRaw,
+              nullifiersOwnedByProgram,
+            })
+          }
+          const claimsOut = cryptoSummaries.map((summary) => {
             const baseMeta = getTokenMeta(summary.mint)
             const resolvedDec = resolvedDecimalsMap.get(summary.mint)
             const meta =
@@ -1136,7 +1183,10 @@ export function Mode3HoldingsPanel({
         if (!rawThr.trim()) {
           expThresholdBase = proof.minThreshold
         } else if (thrMode === 'base' || meta.decimalsKnown === false) {
-          const cleanInt = rawThr.trim().replace(/,/g, '')
+          const cleanInt = rawThr.trim()
+          if (cleanInt.includes(',')) {
+            throw new Error('Omit commas in base units (enter plain digits, e.g. 1000000).')
+          }
           if (!/^\d+$/.test(cleanInt) || BigInt(cleanInt) < 1n || BigInt(cleanInt) > U64_MAX) {
             throw new Error(
               meta.decimalsKnown === false
@@ -1156,16 +1206,17 @@ export function Mode3HoldingsPanel({
         const expectation = {
           programId: AUDREN_PROGRAM_ID,
           poolId: 0,
+          expectedVkId: VK_ID_DEFAULT,
           mint: expMint,
-          minThreshold: expThresholdBase,
+          minThreshold: BigInt(expThresholdBase),
           verifierDomain: expDomain,
-          challenge: expChallenge,
+          challenge: fromHex(expChallenge),
           nowUnix: nowUnixSec(),
           requireExpiry: reqExp,
         }
 
+        const summary = verifyThresholdBalanceProofCrypto(proof, expectation)
         if (mode === 'offline') {
-          const summary = verifyThresholdBalanceProofCrypto(proof, expectation)
           if (verifySeqRef.current !== mySeq) return
           const elapsed = Math.round(nowMs() - t0)
           const thresholdDisp = formatThresholdLabel(summary.provenThreshold, meta)
@@ -1183,11 +1234,35 @@ export function Mode3HoldingsPanel({
           return
         }
 
+        const rpcSpec = deriveBalanceProofRpcAccounts(summary)
+        const queryAddrs = [
+          rpcSpec.rootsPda,
+          ...rpcSpec.checkpointPdas.map((c) => c.pda),
+          ...rpcSpec.nullifierPdas.map((n) => n.pda),
+        ]
         const unknownMints = meta.decimalsKnown === false ? [expMint] : []
         const { fetcher, resolvedDecimalsMap } = makeOwnedFetcher(unknownMints)
-        const summary = await verifyHoldings(proof, expectation, {
-          commitment: 'confirmed',
-          fetchMultipleAccountsWithOwner: fetcher,
+        const fetchedAccounts = await fetcher(queryAddrs, 'confirmed')
+        if (verifySeqRef.current !== mySeq) return
+        const rootsAcc = fetchedAccounts[0]
+        if (!rootsAcc || rootsAcc.owner !== summary.programId) {
+          throw new AudrenBalanceProofError(
+            'RPC_ERROR',
+            'GlobalRootHistory account missing on-chain for this pool.',
+          )
+        }
+        const cpLen = rpcSpec.checkpointPdas.length
+        const checkpointsRaw = fetchedAccounts
+          .slice(1, 1 + cpLen)
+          .map((acc) => (acc && acc.owner === summary.programId ? acc.data : null))
+        const nullifiersOwnedByProgram = fetchedAccounts
+          .slice(1 + cpLen)
+          .map((acc) => Boolean(acc && acc.owner === summary.programId))
+        verifyBalanceProofOnChainState({
+          summary,
+          rootsRaw: rootsAcc.data,
+          checkpointsRaw,
+          nullifiersOwnedByProgram,
         })
 
         if (verifySeqRef.current !== mySeq) return
@@ -1408,9 +1483,9 @@ export function Mode3HoldingsPanel({
           'That looks like a URL, not a Mode 1 payment receipt. Paste the SelectiveDisclosureProof JSON exported from an Audren wallet.',
         )
       }
-      if (/^aud1[a-z0-9]{20,}$/i.test(raw)) {
+      if (/^aud(?:pq)?1[a-z0-9]{20,}$/i.test(raw)) {
         throw new Error(
-          'That is an Audren private receiving address (aud1…), not a Mode 1 payment receipt JSON.',
+          'That is an Audren private receiving address (audpq1… / aud1…), not a Mode 1 payment receipt JSON.',
         )
       }
       if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(raw)) {
@@ -1442,31 +1517,37 @@ export function Mode3HoldingsPanel({
           'That is a Mode 3 holdings proof JSON. Switch to the "Holdings & Portfolio Proofs (Mode 3)" tab above to verify it.',
         )
       }
-      const poolId = parsed.poolId
-      const laneId = parsed.laneId
-      const leafRaw = parsed.leafIndex
+      const poolId = typeof parsed.poolId === 'number' ? parsed.poolId : 0
+      const bundleRaw = parsed.bundleIndex ?? parsed.leafIndex
+      const slotInBundle =
+        typeof parsed.slotInBundle === 'number' && Number.isInteger(parsed.slotInBundle)
+          ? parsed.slotInBundle
+          : 0
+      const siblingIndexRaw = parsed.siblingIndex
       const amountRaw = parsed.amount
+      const recipientSpendPkRaw = parsed.recipientSpendPkHex ?? parsed.recipientSpendPk
+      const tweakRaw = parsed.tweakHex ?? parsed.tweak
       const stealthRaw = parsed.stealthOwnerHex ?? parsed.stealthOwner
-      const blindingRaw = parsed.blindingHex ?? parsed.blinding
+      const blindingRaw =
+        parsed.effectiveBlindingHex ?? parsed.effectiveBlinding ?? parsed.blindingHex ?? parsed.blinding
       const commitmentRaw = parsed.commitmentHex ?? parsed.commitment
       const mintRaw = parsed.mintHex ?? parsed.mint
 
       if (
-        typeof poolId !== 'number' ||
         !Number.isInteger(poolId) ||
         poolId < 0 ||
         poolId > 0xffff_ffff ||
-        typeof laneId !== 'number' ||
-        !Number.isInteger(laneId) ||
-        laneId < 0 ||
-        laneId > 15 ||
+        slotInBundle < 0 ||
+        slotInBundle > 3 ||
+        typeof recipientSpendPkRaw !== 'string' ||
+        typeof tweakRaw !== 'string' ||
         typeof stealthRaw !== 'string' ||
         typeof blindingRaw !== 'string' ||
         typeof commitmentRaw !== 'string' ||
         typeof mintRaw !== 'string'
       ) {
         throw new Error(
-          'Paste a valid Mode 1 SelectiveDisclosureProof JSON (with poolId, laneId, leafIndex, mint, amount, stealthOwner, blinding, commitment).',
+          'Paste a valid Audren v2 Mode 1 SelectiveDisclosureProof JSON (with poolId, bundleIndex, slotInBundle, recipientSpendPkHex, mint, amount, tweakHex, effectiveBlindingHex, stealthOwnerHex, commitmentHex).',
         )
       }
       const parseStrictU64 = (v: unknown, label: string): bigint => {
@@ -1483,11 +1564,15 @@ export function Mode3HoldingsPanel({
         }
         throw new Error(`${label} is required.`)
       }
-      const leafIndex = parseStrictU64(leafRaw, 'leafIndex')
+      const bundleIndex = parseStrictU64(bundleRaw, 'bundleIndex')
       const amount = parseStrictU64(amountRaw, 'amount')
       if (amount === 0n) {
         throw new Error('Mode 1 receipt amount must be greater than zero.')
       }
+      const siblingIndex =
+        siblingIndexRaw !== undefined && siblingIndexRaw !== null
+          ? parseStrictU64(siblingIndexRaw, 'siblingIndex')
+          : null
 
       const hex64 = (s: string, label: string): Uint8Array => {
         const clean = s.trim().replace(/^0x/i, '')
@@ -1496,8 +1581,10 @@ export function Mode3HoldingsPanel({
         }
         return fromHex(clean)
       }
+      const recipientSpendPk = hex64(recipientSpendPkRaw, 'recipientSpendPk')
+      const tweak = hex64(tweakRaw, 'tweak')
       const stealthOwner = hex64(stealthRaw, 'stealthOwner')
-      const blinding = hex64(blindingRaw, 'blinding')
+      const effectiveBlinding = hex64(blindingRaw, 'effectiveBlinding')
       const commitment = hex64(commitmentRaw, 'commitment')
       const cleanMint = mintRaw.trim().replace(/^0x/i, '')
       const mintBytes = /^[0-9a-fA-F]{64}$/.test(cleanMint)
@@ -1507,70 +1594,263 @@ export function Mode3HoldingsPanel({
         throw new Error('Receipt mint must be a 32-byte Solana address or 64-char hex.')
       }
 
-      // Fast local Poseidon5 consistency check before making a Solana RPC call
-      const recomputedCm = frToBeBytes(
-        computeNoteCommitment(
-          frFromBeBytesStrict(stealthOwner),
-          deriveAssetId(mintBytes),
-          amount,
-          frFromBeBytesStrict(blinding),
-        ),
-      )
-      let localDiff = 0
-      for (let i = 0; i < 32; i++) localDiff |= recomputedCm[i]! ^ commitment[i]!
-      if (localDiff !== 0) {
+      const proofObj = {
+        recipientSpendPk,
+        mint: mintBytes,
+        amount,
+        tweak,
+        effectiveBlinding,
+        stealthOwner,
+        commitment,
+        bundleIndex,
+        slotInBundle,
+      }
+      if (!verifySelectiveDisclosureFieldConsistency(proofObj)) {
         setMode1Verdict('invalid')
-        setMode1Detail('Tampered receipt: Poseidon5 commitment does not match (stealthOwner, mint, amount, blinding).')
+        setMode1Detail('Tampered receipt: Poseidon2 commitment does not match (recipientSpendPk, tweak, mint, amount, effectiveBlinding).')
         return
       }
 
-      const pageSeq = leafIndex / BigInt(SUBTREE_LEAVES)
-      const slot = Number(leafIndex % BigInt(SUBTREE_LEAVES))
-      const subPda = deriveSubtreePdaSync(poolId, laneId, pageSeq, AUDREN_PROGRAM_ID).address
-      const res = await fetch('/api/rpc/accounts', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          cluster: activeCluster,
-          addresses: [subPda],
-          commitment: 'confirmed',
-        }),
-      })
+      const bundlePageSeq = bundleIndex / BigInt(BUNDLES_PER_PAGE)
+      const bundleSlot = Number(bundleIndex % BigInt(BUNDLES_PER_PAGE))
+      const bundlePda = deriveBundlePdaSync(poolId, bundlePageSeq, AUDREN_PROGRAM_ID).address
+      const treePda = deriveTreePdaSync(poolId, AUDREN_PROGRAM_ID).address
+      const queryAddrs = [bundlePda, treePda]
+      let sibPageSeq: bigint | null = null
+      let sibSlot = 0
+      if (siblingIndex !== null) {
+        sibPageSeq = siblingIndex / BigInt(SIBLINGS_PER_PAGE)
+        sibSlot = Number(siblingIndex % BigInt(SIBLINGS_PER_PAGE))
+        queryAddrs.push(deriveSiblingPdaSync(poolId, sibPageSeq, AUDREN_PROGRAM_ID).address)
+      }
+      let res: Response
+      try {
+        res = await fetch('/api/rpc/accounts', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            cluster: activeCluster,
+            addresses: queryAddrs,
+            commitment: 'confirmed',
+          }),
+        })
+      } catch {
+        if (mode1SeqRef.current !== mySeq) return
+        setMode1Verdict('unavailable')
+        setMode1Detail('RPC network request failed; retry shortly.')
+        return
+      }
       const json = (await res.json().catch(() => ({}))) as {
         accounts?: Array<string | null>
         owners?: Array<string | null>
         error?: string
       }
       if (mode1SeqRef.current !== mySeq) return
-      if (!res.ok || !Array.isArray(json.accounts) || !json.accounts[0]) {
-        throw new Error(
-          json.error ??
-            `SubtreePage not found on Solana ${activeCluster === 'mainnet' ? 'Mainnet' : 'Devnet'} (check cluster selection).`,
+      if (!res.ok || !Array.isArray(json.accounts)) {
+        setMode1Verdict('unavailable')
+        setMode1Detail(json.error ?? `RPC lookup failed (HTTP ${res.status}); retry shortly.`)
+        return
+      }
+      if (!json.accounts[0]) {
+        setMode1Verdict('invalid')
+        setMode1Detail(
+          `BundlePage not found on Solana ${activeCluster === 'mainnet' ? 'Mainnet' : 'Devnet'} (check cluster selection).`,
         )
+        return
       }
       if (!Array.isArray(json.owners) || json.owners[0] !== AUDREN_PROGRAM_ID) {
-        throw new Error('SubtreePage account is not owned by the canonical Audren program.')
+        setMode1Verdict('invalid')
+        setMode1Detail('BundlePage account is not owned by the canonical Audren program.')
+        return
       }
-      const page = decodeSubtreePage(fromBase64(json.accounts[0]))
-      if (page.poolId !== poolId || page.laneId !== laneId || page.pageSeq !== pageSeq) {
-        throw new Error('SubtreePage header does not match receipt poolId / laneId / pageSeq.')
+      const page = decodeBundlePage(fromBase64(json.accounts[0]))
+      if (page.poolId !== poolId || page.pageSeq !== bundlePageSeq) {
+        setMode1Verdict('invalid')
+        setMode1Detail('BundlePage header does not match receipt poolId / pageSeq.')
+        return
       }
-      if (slot >= page.count || !page.leaves[slot]) {
-        throw new Error(`Leaf #${leafIndex.toString()} not present in on-chain SubtreePage.`)
+      if (bundleSlot >= page.count || !page.bundles[bundleSlot]) {
+        setMode1Verdict('invalid')
+        setMode1Detail(`Bundle #${bundleIndex.toString()} not present in on-chain BundlePage.`)
+        return
       }
-      const ok = verifySelectiveDisclosureProof(
-        {
-          poolId,
-          laneId,
-          leafIndex,
-          stealthOwner,
-          mint: mintBytes,
-          amount,
-          blinding,
-          commitment,
-        },
-        page.leaves[slot]!,
+      let siblingRecord: SiblingRecord | null = null
+      if (siblingIndex !== null && sibPageSeq !== null) {
+        if (!json.accounts[2] || json.owners[2] !== AUDREN_PROGRAM_ID) {
+          setMode1Verdict('invalid')
+          setMode1Detail('SiblingPage referenced by this receipt was not found on-chain.')
+          return
+        }
+        const sibPage = decodeSiblingPage(fromBase64(json.accounts[2]))
+        if (sibPage.poolId !== poolId || sibPage.pageSeq !== sibPageSeq || sibSlot >= sibPage.count) {
+          setMode1Verdict('invalid')
+          setMode1Detail('SiblingRecord not present in on-chain SiblingPage.')
+          return
+        }
+        siblingRecord = sibPage.records[sibSlot] ?? null
+      }
+      let ok = verifySelectiveDisclosureAgainstOnchainBundle(
+        proofObj,
+        page.bundles[bundleSlot]!,
+        siblingRecord,
       )
+      if (!ok && siblingIndex === null) {
+        // Non-deposit (Transact / ExecViaEscrow) bundle without an explicit siblingIndex:
+        // resolve exact siblingIndex via O(log N) binary search over monotonically ordered MemoPage metadata.
+        const treeRawB64 = json.accounts[1]
+        if (treeRawB64 && json.owners[1] === AUDREN_PROGRAM_ID) {
+          const liveTree = decodeTreeState(fromBase64(treeRawB64))
+          if (liveTree.nextMemoIndex > 0n) {
+            let lo = 0n
+            let hi = (liveTree.nextMemoIndex - 1n) / BigInt(MEMO_NOTES_PER_PAGE)
+            let resolvedSiblingIdx: bigint | null = null
+            for (let step = 0; step < 32 && lo <= hi && resolvedSiblingIdx === null; step++) {
+              const mid = (lo + hi) >> 1n
+              const memoPda = deriveMemoPdaSync(poolId, mid, AUDREN_PROGRAM_ID).address
+              let mRes: Response
+              try {
+                mRes = await fetch('/api/rpc/accounts', {
+                  method: 'POST',
+                  headers: { 'content-type': 'application/json' },
+                  body: JSON.stringify({
+                    cluster: activeCluster,
+                    addresses: [memoPda],
+                    commitment: 'confirmed',
+                  }),
+                })
+              } catch {
+                if (mode1SeqRef.current !== mySeq) return
+                setMode1Verdict('unavailable')
+                setMode1Detail('RPC MemoPage lookup failed; retry shortly.')
+                return
+              }
+              if (mode1SeqRef.current !== mySeq) return
+              const mJson = (await mRes.json().catch(() => ({}))) as {
+                accounts?: Array<string | null>
+                owners?: Array<string | null>
+              }
+              if (mode1SeqRef.current !== mySeq) return
+              if (!mRes.ok) {
+                setMode1Verdict('unavailable')
+                setMode1Detail(`RPC MemoPage fetch failed (HTTP ${mRes.status}); retry shortly.`)
+                return
+              }
+              const mRaw = mJson.accounts?.[0]
+              if (!mRaw || mJson.owners?.[0] !== AUDREN_PROGRAM_ID) break
+              const mp = decodeMemoPage(fromBase64(mRaw))
+              if (mp.entries.length === 0) break
+              const firstBi = BigInt(mp.entries[0]!.meta.bundleIndex)
+              const lastBi = BigInt(mp.entries[mp.entries.length - 1]!.meta.bundleIndex)
+              if (bundleIndex < firstBi) {
+                if (mid === 0n) break
+                hi = mid - 1n
+              } else if (bundleIndex > lastBi) {
+                lo = mid + 1n
+              } else {
+                const matched = mp.entries.find(
+                  (e) =>
+                    BigInt(e.meta.bundleIndex) === bundleIndex &&
+                    e.meta.slotInBundle === slotInBundle,
+                )
+                if (matched) {
+                  resolvedSiblingIdx = BigInt(matched.meta.siblingIndex)
+                } else {
+                  const adjAddrs: string[] = []
+                  if (mid > 0n) adjAddrs.push(deriveMemoPdaSync(poolId, mid - 1n, AUDREN_PROGRAM_ID).address)
+                  if (mid < hi) adjAddrs.push(deriveMemoPdaSync(poolId, mid + 1n, AUDREN_PROGRAM_ID).address)
+                  if (adjAddrs.length > 0) {
+                    let adjRes: Response
+                    try {
+                      adjRes = await fetch('/api/rpc/accounts', {
+                        method: 'POST',
+                        headers: { 'content-type': 'application/json' },
+                        body: JSON.stringify({
+                          cluster: activeCluster,
+                          addresses: adjAddrs,
+                          commitment: 'confirmed',
+                        }),
+                      })
+                    } catch {
+                      if (mode1SeqRef.current !== mySeq) return
+                      setMode1Verdict('unavailable')
+                      setMode1Detail('RPC adjacent MemoPage lookup failed; retry shortly.')
+                      return
+                    }
+                    if (mode1SeqRef.current !== mySeq) return
+                    if (!adjRes.ok) {
+                      setMode1Verdict('unavailable')
+                      setMode1Detail(`RPC adjacent MemoPage fetch failed (HTTP ${adjRes.status}); retry shortly.`)
+                      return
+                    }
+                    const adjJson = (await adjRes.json().catch(() => ({}))) as {
+                      accounts?: Array<string | null>
+                      owners?: Array<string | null>
+                    }
+                    if (mode1SeqRef.current !== mySeq) return
+                    for (let a = 0; a < (adjJson.accounts?.length ?? 0) && resolvedSiblingIdx === null; a++) {
+                      const aRaw = adjJson.accounts?.[a]
+                      if (!aRaw || adjJson.owners?.[a] !== AUDREN_PROGRAM_ID) continue
+                      const amp = decodeMemoPage(fromBase64(aRaw))
+                      const mAdj = amp.entries.find(
+                        (e) =>
+                          BigInt(e.meta.bundleIndex) === bundleIndex &&
+                          e.meta.slotInBundle === slotInBundle,
+                      )
+                      if (mAdj) resolvedSiblingIdx = BigInt(mAdj.meta.siblingIndex)
+                    }
+                  }
+                }
+                break
+              }
+            }
+            if (resolvedSiblingIdx !== null) {
+              const rSibPageSeq = resolvedSiblingIdx / BigInt(SIBLINGS_PER_PAGE)
+              const rSibSlot = Number(resolvedSiblingIdx % BigInt(SIBLINGS_PER_PAGE))
+              const rSibPda = deriveSiblingPdaSync(poolId, rSibPageSeq, AUDREN_PROGRAM_ID).address
+              let sibRes: Response
+              try {
+                sibRes = await fetch('/api/rpc/accounts', {
+                  method: 'POST',
+                  headers: { 'content-type': 'application/json' },
+                  body: JSON.stringify({
+                    cluster: activeCluster,
+                    addresses: [rSibPda],
+                    commitment: 'confirmed',
+                  }),
+                })
+              } catch {
+                if (mode1SeqRef.current !== mySeq) return
+                setMode1Verdict('unavailable')
+                setMode1Detail('RPC SiblingPage lookup failed; retry shortly.')
+                return
+              }
+              if (mode1SeqRef.current !== mySeq) return
+              const sibJson = (await sibRes.json().catch(() => ({}))) as {
+                accounts?: Array<string | null>
+                owners?: Array<string | null>
+              }
+              if (mode1SeqRef.current !== mySeq) return
+              if (!sibRes.ok) {
+                setMode1Verdict('unavailable')
+                setMode1Detail(`RPC SiblingPage fetch failed (HTTP ${sibRes.status}); retry shortly.`)
+                return
+              }
+              const sRaw = sibJson.accounts?.[0]
+              if (sRaw && sibJson.owners?.[0] === AUDREN_PROGRAM_ID) {
+                const sp = decodeSiblingPage(fromBase64(sRaw))
+                const rec = rSibSlot < sp.records.length ? sp.records[rSibSlot] : undefined
+                if (rec) {
+                  ok = verifySelectiveDisclosureAgainstOnchainBundle(
+                    proofObj,
+                    page.bundles[bundleSlot]!,
+                    rec,
+                  )
+                }
+              }
+            }
+          }
+        }
+      }
       const mintB58 = base58Encode(mintBytes)
       const meta = getTokenMeta(mintB58)
       const amtDisp =
@@ -1580,11 +1860,11 @@ export function Mode3HoldingsPanel({
       if (ok) {
         setMode1Verdict('valid')
         setMode1Detail(
-          `On-chain SubtreePage leaf #${leafIndex.toString()} (Lane #${laneId}) verified · ${amtDisp} · private memo & other notes stay hidden.`,
+          `On-chain BundlePage entry #${bundleIndex.toString()} (slot ${slotInBundle}) verified · ${amtDisp} · private memo & other notes stay hidden.`,
         )
       } else {
         setMode1Verdict('invalid')
-        setMode1Detail('Poseidon commitment does not match the on-chain SubtreePage leaf.')
+        setMode1Detail('Poseidon2 commitment does not match the on-chain BundlePage entry.')
       }
     } catch (err) {
       if (mode1SeqRef.current !== mySeq) return
@@ -2017,30 +2297,11 @@ export function Mode3HoldingsPanel({
                   type="button"
                   disabled={proving}
                   className="lv-mini-btn"
-                  onClick={() => setChallengeHex(toHex(generateBalanceProofChallenge()))}
+                  onClick={() => setChallengeHex(toHex(generateRandomChallenge32()))}
                 >
                   <RefreshCw size={12} /> New challenge
                 </button>
               </div>
-
-              <label
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '8px',
-                  fontSize: '13px',
-                  color: 'var(--ink-secondary)',
-                  cursor: 'pointer',
-                }}
-              >
-                <input
-                  type="checkbox"
-                  disabled={proving}
-                  checked={hideArity}
-                  onChange={(e) => setHideArity(e.target.checked)}
-                />
-                <span>Hide whether 1 or 2 notes are used (recommended for extra privacy)</span>
-              </label>
 
               {!proverDisabledReason && plannedThresholdUnits && livePlan ? (
                 <div style={{ fontSize: '12.5px', color: 'var(--ink-secondary)' }}>
@@ -2229,7 +2490,7 @@ export function Mode3HoldingsPanel({
           <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
             <p className="lv-receipt-copy" style={{ marginBottom: 0 }}>
               Verify a Mode 1 single-payment receipt directly against its live Solana{' '}
-              <code>SubtreePage</code> commitment with no wallet required. Mode 1 confirms exact
+              <code>BundlePage</code> commitment with no wallet required. Mode 1 confirms exact
               token and amount while keeping the sender&apos;s private memo text (
               <code>payment_id</code>) and all other vault balances hidden.
             </p>
@@ -2256,7 +2517,7 @@ export function Mode3HoldingsPanel({
                 onClick={() => void handleVerifyMode1Receipt()}
               >
                 {mode1Verifying ? <Loader2 size={13} className="spin" /> : <ShieldCheck size={13} />}
-                {mode1Verifying ? 'Checking SubtreePage…' : `Verify on Solana (${activeCluster})`}
+                {mode1Verifying ? 'Checking BundlePage…' : `Verify on Solana (${activeCluster})`}
               </button>
               <button
                 type="button"
@@ -2278,10 +2539,20 @@ export function Mode3HoldingsPanel({
               )}
             </div>
             {mode1Verdict && (
-              <span className={`lv-receipt-verdict ${mode1Verdict === 'valid' ? 'is-valid' : 'is-forged'}`}>
+              <span
+                className={`lv-receipt-verdict ${
+                  mode1Verdict === 'valid'
+                    ? 'is-valid'
+                    : mode1Verdict === 'unavailable'
+                      ? 'is-unavailable'
+                      : 'is-forged'
+                }`}
+              >
                 {mode1Verdict === 'valid'
                   ? `Valid · ${mode1Detail}`
-                  : `Invalid · ${mode1Detail}`}
+                  : mode1Verdict === 'unavailable'
+                    ? `Unavailable · ${mode1Detail}`
+                    : `Invalid · ${mode1Detail}`}
               </span>
             )}
           </div>
@@ -2504,7 +2775,7 @@ export function Mode3HoldingsPanel({
                     disabled={verifierPreviewMeta.decimalsKnown === false}
                     onClick={() => {
                       if (effectiveThresholdInputMode === 'token') return
-                      const clean = expectedThresholdInput.trim().replace(/,/g, '')
+                      const clean = expectedThresholdInput.trim()
                       if (/^\d+$/.test(clean)) {
                         setExpectedThresholdInput(
                           formatExactBaseUnits(BigInt(clean), verifierPreviewMeta.decimals),
@@ -2645,7 +2916,7 @@ export function Mode3HoldingsPanel({
               </span>
             )}
 
-            {verifyVerdict === 'invalid' && verifyErrorCode === 'ROOT_MISMATCH' && allowClusterSwitch && (
+            {verifyVerdict === 'invalid' && verifyErrorCode === 'ROOT_NOT_FOUND' && allowClusterSwitch && (
               <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
                 <button
                   type="button"

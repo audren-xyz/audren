@@ -1,11 +1,11 @@
 /**
- * `@audren-xyz/sdk/worker` — Main-thread Web Worker client for zero-jank browser BN254 Groth16
+ * `@audren-xyz/sdk/worker` — Main-thread Web Worker client for zero-jank browser BLS12-381 Groth16
  * proving with isolated `warm` vs `prove` timeouts, `AbortSignal`, `CacheStorage` opt-in/fallback,
  * strict SHA-256 verification inside the worker, and clean `dispose()`.
  */
 
 import {
-  CANONICAL_PK_SHA256,
+  CANONICAL_UPK_SHA256,
   CANONICAL_WASM_SHA256,
   WITNESS_TOTAL_BYTES,
 } from './constants.js';
@@ -41,7 +41,7 @@ export interface BrowserProverClientOptions {
   createWorker?: () => ProverWorkerLike;
   /** URL for `audren_circuits.wasm` (defaults to `/wasm/audren_circuits.wasm?v=<sha8>`). */
   wasmUrl?: string;
-  /** URL for `audren_joinsplit.pk` (defaults to `/wasm/audren_joinsplit.pk?v=<sha8>`). */
+  /** URL for `audren_joinsplit.upk` (defaults to `/wasm/audren_joinsplit.upk?v=<sha8>`). */
   pkUrl?: string;
   /** Optional `CacheStorage` bucket name inside the worker (`false` disables caching). */
   cacheName?: string | false;
@@ -94,13 +94,13 @@ function normalizePositiveTimeout(raw: number | undefined, fallback: number, lab
  * Create a browser Web Worker prover client managing a dedicated worker instance with:
  * - Isolated `warm` vs `prove` timeouts (a background warm-up timeout never kills an active prove),
  * - `AbortSignal` cancellation without leaving poisoned workers behind,
- * - Automatic witness encoding (`JoinSplitWitness` -> `4,611 B`) + transferable `ArrayBuffer` zero-copy handoff.
+ * - Automatic witness encoding (`JoinSplitWitness` -> `4,457 B`) + transferable `ArrayBuffer` zero-copy handoff.
  */
 export function createBrowserProverClient(
   options: BrowserProverClientOptions = {},
 ): BrowserProverClient {
   const wasmUrl = options.wasmUrl ?? `/wasm/audren_circuits.wasm?v=${CANONICAL_WASM_SHA256.slice(0, 8)}`;
-  const pkUrl = options.pkUrl ?? `/wasm/audren_joinsplit.pk?v=${CANONICAL_PK_SHA256.slice(0, 8)}`;
+  const pkUrl = options.pkUrl ?? `/wasm/audren_joinsplit.upk?v=${CANONICAL_UPK_SHA256.slice(0, 8)}`;
   const cacheName = options.cacheName;
   const defaultWarmTimeoutMs = normalizePositiveTimeout(
     options.warmTimeoutMs,
@@ -268,7 +268,7 @@ export function createBrowserProverClient(
       const timeoutMs = normalizePositiveTimeout(opts?.timeoutMs, defaultProveTimeoutMs, 'timeoutMs');
       const rawWitness =
         witnessOrBytes instanceof Uint8Array
-          ? witnessOrBytes.slice()
+          ? new Uint8Array(witnessOrBytes)
           : encodeJoinsplitWitness(witnessOrBytes);
       let seedCopy: Uint8Array | undefined;
       try {
@@ -283,7 +283,7 @@ export function createBrowserProverClient(
           if (!(opts.seed32 instanceof Uint8Array) || opts.seed32.byteLength !== 32) {
             throw new RangeError('seed32 must be a 32-byte Uint8Array');
           }
-          seedCopy = opts.seed32.slice();
+          seedCopy = new Uint8Array(opts.seed32);
           transfer.push(seedCopy.buffer);
         }
 

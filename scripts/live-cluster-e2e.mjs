@@ -1,112 +1,106 @@
 #!/usr/bin/env node
 /**
- * Live Cluster Pool #0 Initializer, `GlobalRootHistory` Migrator & Full Empirical On-Chain E2E Suite (`v1.7.0`).
+ * Live Cluster v2 Pool #0 Initializer, Guard/Timelock Configurator & Full Empirical On-Chain E2E Suite (`v2.0.0`).
  *
- * Uses `@audren-xyz/sdk` + `@audren-xyz/sdk/prover` (WASM) over real Solana Transaction v1 (`0x81`)
+ * Uses `@audren-xyz/sdk` + `@audren-xyz/sdk/prover` (BLS12-381 WASM) over real Solana Transaction v1 (`0x81`)
  * against Devnet or Mainnet:
- *   1. Idempotent `InitPool` (Tag 0, Pool #0, `root_epoch_interval=32`, atomically initializes
- *      `GlobalRootHistory` PDA `249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7`) + `InitLane`
- *      (Tag 1, 0..=3) + idempotent `InitRootHistory` (Tag 4, one-shot upgrade via `--init-root-history`)
- *      + idempotent canonical `vault_auth(0)` WSOL ATA creation (`CreateIdempotent`)
- *   2. Live `UpdatePool` (Tag 8) parameter check (when running as pool authority)
- *   3. Live unified `Deposit` (Tag 3, `DEPOSIT_FLAG_NATIVE_SOL` via atomic `SyncNative` WSOL)
- *      + inline zero-crank auto-`OpenPage` pre-instructions + optional SPL / Token-2022 `Deposit`
- *   4. Zero-indexer ordinary-RPC `CompactWalletStore` sync + immediate `GlobalRootHistory` fetch
- *      (`finalized`-first + `confirmed`-fallback, verifying instant spendability with zero crank tx)
- *   5. Live `Transact` Private Transfer (Tag 5, `ASSET_MODE_PRIVATE`, 192 B BN254 Groth16 in WASM,
- *      dual-ring `(rootRingKind, rootRingIdx)` + inline root history update + calibrated tight CU)
- *   6. Immediate `CompactWalletStore` resync (`NullifierPage` spend detection + recipient discovery)
- *   7. Live `Transact` Public Withdraw Full Exit with `WITHDRAW_FLAG_UNWRAP_WSOL` (Tag 5,
- *      `ASSET_MODE_PUBLIC`, `outputMask=0` with read-only `GlobalRootHistory` at account `[2]`,
- *      atomic 1-shot `audren_unwrap` PDA returning Native SOL to payer)
- *   8. Optional Mainnet `ExecViaEscrow` Jupiter Swap (Tag 6, when `--with-swap` / `AUDREN_E2E_SWAP=1`)
- *   9. Optional frozen Pool #0 ALT creation (`--create-pool0-alt`: 73 entries = 40 base +
- *      `GlobalRootHistory` + 16 escrow WSOL ATAs + 16 escrow USDC ATAs, extended in batches of `<= 25`
- *      and permanently frozen)
- *  10. Optional `PoolGuardian` + WSOL/USDC `VaultGuard` configuration (`--init-guards`: `UpdatePool`
- *      Tag 8 actions 4 & 5 via `toV1Instruction` + `compileV1Message`)
+ *   1. Idempotent `InitPool` (`0x10`, Pool #0, verified `ProgramData` + upgrade authority, initializes
+ *      `PoolState` + `GlobalRootHistory` + `TreeState` + `RentVault` + all 6 seq-0 pages atomically in 1 tx)
+ *      + idempotent canonical `vault_auth(0)` WSOL & USDC ATA creation (`CreateIdempotent`)
+ *   2. Optional `--init-guards`: `PoolGuardian` + WSOL/USDC `VaultGuard` configuration (`UpdatePool 0x17`)
+ *   3. Live `RegisterKemKey` (`0x13`) idempotent registration for compact `aud1...` addresses
+ *   4. Live unified `Deposit` (`0x12`, `DEPOSIT_FLAG_NATIVE_SOL | DEPOSIT_FLAG_KEM_CAPSULE`)
+ *      + inline auto-`OpenPage` pre-instructions
+ *   5. Zero-indexer ordinary-RPC `syncCompactWalletStoreRpc` + `GlobalRootHistory` verification
+ *   6. Live `Transact` Private Transfer (`0x14`, `ASSET_MODE_PRIVATE`, 192 B BLS12-381 Groth16 in WASM,
+ *      1 X-Wing recipient capsule + 1 PQ symmetric self-memo)
+ *   7. Immediate resync (`NullifierPage` spend detection + recipient X-Wing discovery)
+ *   8. Live `Transact` Public Withdraw Full Exit with `WITHDRAW_FLAG_UNWRAP_WSOL` (`0x14`,
+ *      `ASSET_MODE_PUBLIC`, read-only `GlobalRootHistory`, atomic 1-shot `audren_pq1_unwrap` PDA)
+ *   9. Live `ArchiveRoot` (`0x19`) creating permanent 128 B `RootCheckpoint` (`AUDQCP01`)
  *
  * Reads `DEVNET_RPC_URL` / `MAINNET_RPC_URL` and `AUDREN_KEYPAIR_PATH` from environment
  * (default keypair: `~/.config/solana/id.json`; optional `AUDREN_ENV_FILE`). Never logs secrets.
  */
 
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
-import { randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ed25519 } from '../packages/sdk/node_modules/@noble/curves/ed25519.js';
 import {
   ASSET_MODE_PRIVATE,
   ASSET_MODE_PUBLIC,
-  ASSOCIATED_TOKEN_PROGRAM_ID,
   AUDREN_PROGRAM_ID,
+  BPF_LOADER_UPGRADEABLE_PROGRAM_ID,
   CLASSIC_TOKEN_PROGRAM_ID,
-  CU_LIMIT_INIT_LANE,
+  CU_LIMIT_ARCHIVE_ROOT,
   CU_LIMIT_INIT_POOL,
-  CU_LIMIT_INIT_ROOT_HISTORY,
-  CU_LIMIT_OPEN_PAGE,
-  CompactWalletStore,
-  DEFAULT_INITIAL_LANES,
+  CU_LIMIT_REGISTER_KEM_KEY,
   DEFAULT_ROOT_EPOCH_INTERVAL,
-  JUPITER_CPI_EXCLUDED_DEXES,
-  NUM_ESCROW_SHARDS,
+  MEMO_ENTRY_WIRE_LEN,
+  NF_PAGE_LEN,
+  OPEN_PAGE_KIND_BUNDLE,
+  OPEN_PAGE_KIND_KEM,
+  OPEN_PAGE_KIND_MEMO,
+  OPEN_PAGE_KIND_NULLIFIER,
+  OPEN_PAGE_KIND_SIBLING,
+  OPEN_PAGE_KIND_SUBROOT,
   ROOT_RING_EPOCH,
   ROOT_RING_SLOT,
-  SYSTEM_PROGRAM_ID,
-  TOKEN_2022_PROGRAM_ID,
+  TAG_OPEN_PAGE,
+  TAG_TRANSACT,
+  VK_ID_DEFAULT,
+  WITHDRAW_FLAG_UNWRAP_WSOL,
   WSOL_MINT,
+  CompactWalletStore,
   base58Decode,
   base58Encode,
-  buildAutoOpenPageInstructions,
+  buildArchiveRootInstruction,
   buildCreateAtaIdempotentInstruction,
   buildDepositInstruction,
-  buildExecViaEscrowInstruction,
-  buildInitLaneInstruction,
   buildInitPoolInstruction,
-  buildInitRootHistoryInstruction,
+  buildOpenPageInstruction,
+  buildRegisterKemKeyInstruction,
   buildTransactInstruction,
   buildUpdatePoolInstruction,
-  bytes32ToFrMasked,
   compileV1Message,
-  computeExecCtxHash,
+  computeDepositUserPre,
   computePageRollovers,
   computeTransactCtxHash,
-  decodeGlobalRootHistory,
-  decodeLaneHeader,
+  decodePoolGuardian,
   decodePoolState,
+  decodeTreeState,
+  decodeVaultGuard,
   deriveAssetId,
   deriveAssociatedTokenAddressSync,
-  deriveEscrowPdaSync,
   deriveGuardianPdaSync,
+  deriveKemKeyRegistryPdaSync,
   deriveKeysFromSeed,
-  deriveLanePdaSync,
-  deriveLaneRentVaultPdaSync,
+  deriveNullifierPdaSync,
   derivePoolPdaSync,
+  deriveRentVaultPdaSync,
+  deriveRootCheckpointPdaSync,
   deriveRootsPdaSync,
-  deriveStealthOwner,
-  deriveSubrootPdaSync,
+  deriveTreePdaSync,
   deriveVaultAuthPdaSync,
   deriveVaultGuardPdaSync,
   encryptNoteMemo,
   encryptSelfNoteMemo,
   exportFullViewingKey,
   fetchGlobalRootHistory,
+  fetchTreeState,
   findProgramAddressSync,
   frFromBeBytesStrict,
   frToBeBytes,
   planAutoOpenPages,
-  prepareDynamicSelfNoteMemo,
   recommendedDepositCuLimit,
-  recommendedExecViaEscrowCuLimit,
   recommendedTransactCuLimit,
-  reconstructWitness,
-  selectRootSnapshotForNotes,
   serializeV1Transaction,
-  syncCompactStoreWithRpc,
+  syncCompactWalletStoreRpc,
   toV1Instruction,
-  tryDecodePoolGuardian,
-  tryDecodeVaultGuard,
 } from '../packages/sdk/dist/index.js';
 import {
   AudrenWasmProver,
@@ -117,12 +111,17 @@ import {
 const fromBase64 = (s) => new Uint8Array(Buffer.from(s, 'base64'));
 const toBase64 = (b) => Buffer.from(b).toString('base64');
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const MAINNET_GENESIS_HASH = '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d';
+const DEVNET_GENESIS_HASH = 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG';
+const CANONICAL_MAINNET_GUARDIAN = 'LGTbuMZfJGmLxQ1bTKRhNQ2QzwqcKZgAqKEyhGAgtA2';
 const MAINNET_USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+const MAINNET_USDT_MINT = 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB';
+const MAINNET_PYUSD_MINT = '2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo';
+const MAINNET_EURC_MINT = 'HzwqbKZw8HxMN6bF2yFZNrht3c2iXXzpKcFu7uBEDKtr';
+const MAINNET_JITOSOL_MINT = 'J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn';
+const MAINNET_JLP_MINT = '27G8MtK7VtTcCHkpASjSDdkWWYfoqT6ggEuKidVJidD4';
 const DEVNET_USDC_MINT = '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU';
-const COMPUTE_BUDGET_PROGRAM_ID = 'ComputeBudget111111111111111111111111111111';
-const ADDRESS_LOOKUP_TABLE_PROGRAM_ID = 'AddressLookupTab1e1111111111111111111111111';
-const ALT_EXTEND_BATCH_SIZE = 25;
-const ALT_META_SIZE = 56;
+const WSOL_BYTES = base58Decode(WSOL_MINT);
 
 function loadOperatorEnv() {
   const envPath = process.env.AUDREN_ENV_FILE?.trim();
@@ -151,1400 +150,1137 @@ function argValue(flag) {
 const CLUSTER = argValue('--cluster') ?? 'devnet';
 if (CLUSTER !== 'devnet' && CLUSTER !== 'mainnet') {
   throw new Error(
-    'Usage: node scripts/live-cluster-e2e.mjs --cluster <devnet|mainnet> [--init-root-history] [--init-guards] [--create-pool0-alt] [--root-epoch-interval <u64>] [--init-only] [--with-swap] [--spl-mint <mint>] [--spl-amount <u64>]',
+    'Usage: node scripts/live-cluster-e2e.mjs --cluster <devnet|mainnet> [--init-only] [--init-guards] [--guardian <pubkey>] [--timelock-delay-slots <u64>] [--root-epoch-interval <u64>]',
   );
 }
-const INIT_ROOT_HISTORY = process.argv.includes('--init-root-history');
+const INIT_ONLY = process.argv.includes('--init-only');
 const INIT_GUARDS = process.argv.includes('--init-guards');
+const ALLOW_ZERO_TIMELOCK = process.argv.includes('--allow-zero-timelock');
+const ALLOW_SAME_GUARDIAN = process.argv.includes('--allow-same-guardian');
 const GUARDIAN_ARG = argValue('--guardian');
+const SMOKE_NONCE = argValue('--smoke-nonce') || 'default';
 const GUARD_WINDOW_SLOTS = BigInt(argValue('--guard-window-slots') || '216000');
 const WSOL_MAX_OUTFLOW = BigInt(argValue('--wsol-max-outflow') || '500000000000');
 const WSOL_MAX_SINGLE_TX = BigInt(argValue('--wsol-max-single-tx') || '100000000000');
 const USDC_MAX_OUTFLOW = BigInt(argValue('--usdc-max-outflow') || '100000000000');
 const USDC_MAX_SINGLE_TX = BigInt(argValue('--usdc-max-single-tx') || '25000000000');
-const DISABLE_GUARDS = process.argv.includes('--disable-guards');
-const RESET_GUARD_USED = process.argv.includes('--reset-guard-used');
-const CREATE_POOL0_ALT = process.argv.includes('--create-pool0-alt');
+const TIMELOCK_DELAY_SLOTS = BigInt(
+  argValue('--timelock-delay-slots') || (CLUSTER === 'mainnet' ? '216000' : '0'),
+);
+if (CLUSTER === 'mainnet' && TIMELOCK_DELAY_SLOTS === 0n && !ALLOW_ZERO_TIMELOCK) {
+  throw new Error(
+    'Refusing to initialize Mainnet Pool #0 with timelock_delay_slots = 0 (default 216000 slots ~= 24h; pass --allow-zero-timelock only if intentionally overriding).',
+  );
+}
 const ROOT_EPOCH_INTERVAL = BigInt(
   argValue('--root-epoch-interval') || DEFAULT_ROOT_EPOCH_INTERVAL.toString(),
 );
-const INIT_ONLY = process.argv.includes('--init-only');
-const WITH_SWAP = process.argv.includes('--with-swap') || process.env.AUDREN_E2E_SWAP === '1';
-const SPL_MINT = argValue('--spl-mint') || process.env.AUDREN_E2E_SPL_MINT || null;
-const SPL_AMOUNT = BigInt(argValue('--spl-amount') || process.env.AUDREN_E2E_SPL_AMOUNT || '100000');
 const PROGRAM_ID = process.env.AUDREN_PROGRAM_ID?.trim() || AUDREN_PROGRAM_ID;
-if (base58Decode(PROGRAM_ID).byteLength !== 32) {
-  throw new Error(`Invalid AUDREN_PROGRAM_ID (expected 32-byte base58 pubkey): ${PROGRAM_ID}`);
-}
-
 const RPC_URL = CLUSTER === 'mainnet' ? process.env.MAINNET_RPC_URL : process.env.DEVNET_RPC_URL;
-if (!RPC_URL) throw new Error(`Missing ${CLUSTER.toUpperCase()}_RPC_URL`);
-
-const KEYPAIR_PATH = process.env.AUDREN_KEYPAIR_PATH || path.join(homedir(), '.config', 'solana', 'id.json');
-const keyBytes = Uint8Array.from(JSON.parse(readFileSync(KEYPAIR_PATH, 'utf8')));
-const secret32 = keyBytes.subarray(0, 32);
-const payerPubkey = ed25519.getPublicKey(secret32);
-const payerStr = base58Encode(payerPubkey);
-const wsolMintBytes = base58Decode(WSOL_MINT);
-
-function sleep(ms) {
-  return new Promise((r) => setTimeout(r, ms));
+if (!RPC_URL) {
+  throw new Error(`Missing ${CLUSTER === 'mainnet' ? 'MAINNET_RPC_URL' : 'DEVNET_RPC_URL'}`);
 }
 
-function randomFr() {
-  return bytes32ToFrMasked(new Uint8Array(randomBytes(32)));
+const RECEIPT_OUT_PATH =
+  argValue('--receipt-out') || path.join(ROOT, 'target', 'deploy', `${CLUSTER}-e2e-receipt.json`);
+const KEYPAIR_PATH =
+  process.env.AUDREN_KEYPAIR_PATH?.trim() || path.join(homedir(), '.config/solana/id.json');
+let payerSeed;
+let payerPubkeyBytes;
+let payerPubkey;
+
+function loadValidatedKeypair(filePath) {
+  let rawText;
+  try {
+    rawText = readFileSync(filePath, 'utf8');
+  } catch {
+    throw new Error('Failed to read Solana authority keypair file (check AUDREN_KEYPAIR_PATH permissions/existence).');
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new Error('Failed to parse Solana authority keypair JSON (expected 32- or 64-byte JSON integer array).');
+  }
+  if (!Array.isArray(parsed) || (parsed.length !== 32 && parsed.length !== 64)) {
+    throw new Error('Invalid Solana authority keypair JSON length (expected 32 or 64 integer bytes).');
+  }
+  const bytes = new Uint8Array(parsed.length);
+  for (let i = 0; i < parsed.length; i++) {
+    const v = parsed[i];
+    if (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > 255) {
+      throw new Error(`Invalid byte at index ${i} in Solana authority keypair JSON.`);
+    }
+    bytes[i] = v;
+  }
+  const seed = bytes.slice(0, 32);
+  const derivedPub = ed25519.getPublicKey(seed);
+  if (bytes.length === 64) {
+    const embeddedPub = bytes.slice(32, 64);
+    for (let i = 0; i < 32; i++) {
+      if (derivedPub[i] !== embeddedPub[i]) {
+        throw new Error('Solana authority keypair public half does not match Ed25519 seed.');
+      }
+    }
+  }
+  return {
+    seed,
+    pubkeyBytes: derivedPub,
+    pubkey: base58Encode(derivedPub),
+  };
+}
+
+function parseRpcJsonLossless(rawText) {
+  return JSON.parse(rawText, (_key, val, ctx) => {
+    if (
+      typeof val === 'number' &&
+      Number.isInteger(val) &&
+      !Number.isSafeInteger(val) &&
+      ctx?.source &&
+      /^-?\d+$/.test(ctx.source)
+    ) {
+      return BigInt(ctx.source);
+    }
+    return val;
+  });
+}
+
+function toExactBigInt(v, fieldLabel) {
+  if (typeof v === 'bigint') return v;
+  if (typeof v === 'number') {
+    if (!Number.isSafeInteger(v)) {
+      throw new Error(`Unsafe non-BigInt integer in RPC field ${fieldLabel}`);
+    }
+    return BigInt(v);
+  }
+  if (typeof v === 'string' && /^-?\d+$/.test(v)) return BigInt(v);
+  throw new Error(`Invalid integer in RPC field ${fieldLabel}`);
 }
 
 function bytesEqual(a, b) {
-  if (!a || !b || a.byteLength !== b.byteLength) return false;
-  for (let i = 0; i < a.byteLength; i++) {
-    if (a[i] !== b[i]) return false;
-  }
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
   return true;
 }
 
-function ringName(ringKind) {
-  if (ringKind === ROOT_RING_EPOCH) return 'EPOCH';
-  if (ringKind === ROOT_RING_SLOT) return 'SLOT';
-  return `UNKNOWN(${ringKind})`;
-}
-
-async function rpc(method, params) {
+async function rpc(method, params = []) {
   const res = await fetch(RPC_URL, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
   });
-  const json = await res.json();
-  if (json.error) throw new Error(`RPC ${method}: ${JSON.stringify(json.error)}`);
-  return json.result;
+  if (!res.ok) throw new Error(`RPC HTTP ${res.status} for ${method}`);
+  const j = parseRpcJsonLossless(await res.text());
+  if (j.error) throw new Error(`RPC ${method} error: ${JSON.stringify(j.error)}`);
+  return j.result;
 }
 
-function makeFetchBatch(commitment) {
-  return async (addresses, options) => {
-    const out = new Array(addresses.length).fill(null);
-    const cfg = { encoding: 'base64', commitment };
-    if (options?.dataSlice) {
-      cfg.dataSlice = {
-        offset: options.dataSlice.offset,
-        length: options.dataSlice.length,
-      };
+async function getAccountRaw(pubkey, commitment = 'confirmed') {
+  const res = await rpc('getAccountInfo', [pubkey, { encoding: 'base64', commitment }]);
+  if (!res?.value?.data?.[0]) return null;
+  return {
+    data: fromBase64(res.value.data[0]),
+    owner: res.value.owner,
+    lamports: BigInt(res.value.lamports),
+  };
+}
+
+async function verifyClusterGenesis() {
+  const expected = CLUSTER === 'mainnet' ? MAINNET_GENESIS_HASH : DEVNET_GENESIS_HASH;
+  const actual = await rpc('getGenesisHash', []);
+  if (actual !== expected) {
+    throw new Error(
+      `RPC genesis hash mismatch for --cluster ${CLUSTER}: expected ${expected}, got ${actual}. Refusing to proceed.`,
+    );
+  }
+}
+
+async function syncUntilCaughtUp(store, fvk) {
+  for (let pass = 0; pass < 200; pass++) {
+    const res = await syncCompactWalletStoreRpc(RPC_URL, store, fvk, {
+      programId: PROGRAM_ID,
+      commitment: 'confirmed',
+    });
+    if (res.fullyCaughtUp) return res;
+  }
+  throw new Error('Wallet sync did not catch up within 200 batches');
+}
+
+function deriveSmokeSeed(role) {
+  return new Uint8Array(
+    createHash('sha256')
+      .update(`audren/pq1/live-e2e-smoke/${CLUSTER}/${SMOKE_NONCE}/${role}/`)
+      .update(payerSeed)
+      .digest(),
+  );
+}
+
+async function sendV1Tx(instructions, cuLimit, label) {
+  const { value: bh } = await rpc('getLatestBlockhash', [{ commitment: 'confirmed' }]);
+  const rateMicroLamports = CLUSTER === 'mainnet' ? 50_000n : 5_000n;
+  const minPriorityLamports = CLUSTER === 'mainnet' ? 5_000n : 1_000n;
+  const computedPriority = (rateMicroLamports * BigInt(cuLimit) + 999_999n) / 1_000_000n;
+  const priorityFeeLamports =
+    computedPriority > minPriorityLamports ? computedPriority : minPriorityLamports;
+  const msg = compileV1Message({
+    feePayer: payerPubkeyBytes,
+    recentBlockhash: base58Decode(bh.blockhash),
+    instructions: instructions.map(toV1Instruction),
+    config: {
+      computeUnitLimit: cuLimit,
+      priorityFeeLamports,
+    },
+  });
+  const sig = ed25519.sign(msg.messageBytes, payerSeed);
+  const localSig = base58Encode(sig);
+  const rawTx = serializeV1Transaction(msg, [sig]);
+  console.log(`[${CLUSTER}] Broadcasting ${label}: localSig=${localSig}`);
+  let rpcSig;
+  try {
+    rpcSig = await rpc('sendTransaction', [
+      toBase64(rawTx),
+      { encoding: 'base64', skipPreflight: false, preflightCommitment: 'confirmed' },
+    ]);
+  } catch (sendErr) {
+    const errMsg = sendErr instanceof Error ? sendErr.message : String(sendErr);
+    throw new Error(
+      `${label}: sendTransaction error for locally signed tx ${localSig} (inspect ${localSig} on-chain before retrying): ${errMsg}`,
+    );
+  }
+  if (typeof rpcSig !== 'string' || rpcSig !== localSig) {
+    throw new Error(
+      `${label}: RPC returned mismatched signature (${String(rpcSig)}) for locally signed tx ${localSig}; treat as ambiguous pending and inspect ${localSig} before retrying`,
+    );
+  }
+  const txSig = localSig;
+  // Wait for FINALIZED commitment so every smoke receipt is permanently settled before promotion/tagging.
+  for (let i = 0; i < 90; i++) {
+    const st = await rpc('getSignatureStatuses', [[txSig], { searchTransactionHistory: true }]);
+    const v = st?.value?.[0];
+    if (v && (v.confirmationStatus === 'confirmed' || v.confirmationStatus === 'finalized') && v.err) {
+      throw new Error(`${label} failed on-chain (${txSig}, ${v.confirmationStatus}): ${JSON.stringify(v.err)}`);
     }
-    for (let off = 0; off < addresses.length; off += 100) {
-      const chunk = addresses.slice(off, off + 100);
-      const res = await rpc('getMultipleAccounts', [chunk, cfg]);
-      for (let i = 0; i < chunk.length; i++) {
-        const d = res.value[i]?.data?.[0];
-        out[off + i] = d ? fromBase64(d) : null;
+    if (v && v.confirmationStatus === 'finalized') {
+      const slot = typeof v.slot === 'number' ? v.slot : 0;
+      console.log(`[${CLUSTER}] ${label}: ${txSig} (finalized slot=${slot})`);
+      return { signature: txSig, slot };
+    }
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  throw new Error(`${label} finalization timeout: ${txSig}`);
+}
+
+async function getRentExemptFloor(dataLen) {
+  const raw = toExactBigInt(
+    await rpc('getMinimumBalanceForRentExemption', [dataLen]),
+    `rent(${dataLen})`,
+  );
+  return raw === 0n ? 1n : raw;
+}
+
+async function verifyFinalizedWithdrawalReceipt(
+  txSig,
+  vaultWsolAta,
+  expectedRecipient,
+  expectedAmountLamports,
+  nf0Pda,
+  authorizedOpenPagePdas,
+  label,
+) {
+  const tx = await rpc('getTransaction', [
+    txSig,
+    { encoding: 'json', commitment: 'finalized', maxSupportedTransactionVersion: 1 },
+  ]);
+  if (!tx || !tx.meta) {
+    throw new Error(`${label}: finalized transaction ${txSig} not found via getTransaction`);
+  }
+  if (tx.meta.err !== null) {
+    throw new Error(`${label}: finalized transaction ${txSig} has meta.err=${JSON.stringify(tx.meta.err)}`);
+  }
+  const msgKeys = (tx.transaction?.message?.accountKeys ?? []).map((k) => (typeof k === 'string' ? k : k?.pubkey));
+  const keys = [
+    ...msgKeys,
+    ...(tx.meta.loadedAddresses?.writable ?? []),
+    ...(tx.meta.loadedAddresses?.readonly ?? []),
+  ];
+  const decodedAudrenIxs = (tx.transaction?.message?.instructions ?? [])
+    .filter((ix) => keys[ix.programIdIndex] === PROGRAM_ID)
+    .map((ix) => ({
+      rawData: base58Decode(ix.data, 8192),
+      ixAccounts: (ix.accounts ?? []).map((i) => keys[i]),
+    }));
+  const wdIx = decodedAudrenIxs.find(
+    (ix) =>
+      ix.rawData[0] === TAG_TRANSACT &&
+      ix.rawData.length >= 412 &&
+      ix.rawData[6] === 0 &&
+      ix.rawData[7] === ASSET_MODE_PUBLIC &&
+      (ix.rawData[8] & WITHDRAW_FLAG_UNWRAP_WSOL) !== 0,
+  );
+  if (!wdIx) {
+    throw new Error(`${label}: finalized transaction ${txSig} does not contain full-exit WSOL-unwrap Transact (0x14)`);
+  }
+  const ixVaultAta = wdIx.ixAccounts[15];
+  const ixRecipient = wdIx.ixAccounts[17];
+  if (ixVaultAta !== vaultWsolAta) {
+    throw new Error(`${label}: Transact vaultAta mismatch (${ixVaultAta} != ${vaultWsolAta})`);
+  }
+  if (ixRecipient !== expectedRecipient) {
+    throw new Error(`${label}: Transact recipient account mismatch (${ixRecipient} != ${expectedRecipient})`);
+  }
+
+  const vaultIdx = keys.indexOf(vaultWsolAta);
+  const payerIdx = 0;
+  const recipientIdx = keys.indexOf(expectedRecipient);
+  const nf0Idx = keys.indexOf(nf0Pda);
+  if (vaultIdx < 0 || recipientIdx < 0 || nf0Idx < 0) {
+    throw new Error(`${label}: finalized transaction ${txSig} missing vaultWsolAta, recipient, or nf0Pda key`);
+  }
+  const findTokenAmt = (arr, idx) => {
+    const row = (arr ?? []).find((t) => t.accountIndex === idx);
+    return row?.uiTokenAmount?.amount ? BigInt(row.uiTokenAmount.amount) : 0n;
+  };
+  const preVault = findTokenAmt(tx.meta.preTokenBalances, vaultIdx);
+  const postVault = findTokenAmt(tx.meta.postTokenBalances, vaultIdx);
+  const vaultDelta = preVault - postVault;
+  if (vaultDelta !== expectedAmountLamports) {
+    throw new Error(
+      `${label}: vault WSOL debit mismatch on ${txSig} (expected ${expectedAmountLamports}, observed ${vaultDelta})`,
+    );
+  }
+  const preBalances = (tx.meta.preBalances ?? []).map((v, idx) => toExactBigInt(v, `preBalances[${idx}]`));
+  const postBalances = (tx.meta.postBalances ?? []).map((v, idx) => toExactBigInt(v, `postBalances[${idx}]`));
+  const vaultLamportDebit = preBalances[vaultIdx] - postBalances[vaultIdx];
+  if (vaultLamportDebit !== expectedAmountLamports) {
+    throw new Error(
+      `${label}: vault WSOL lamport debit mismatch on ${txSig} (expected ${expectedAmountLamports}, observed ${vaultLamportDebit})`,
+    );
+  }
+
+  // Pin every rent-bearing account individually against live SysvarRent so no rent sink can mask a payout reduction.
+  // Supports both brand-new (preBalance === 0) and prefunded System-owned empty PDAs (charging exact deficit).
+  const expectedNfRent = await getRentExemptFloor(0);
+  const expectedNfDeficit = preBalances[nf0Idx] < expectedNfRent ? expectedNfRent - preBalances[nf0Idx] : 0n;
+  if (postBalances[nf0Idx] !== preBalances[nf0Idx] + expectedNfDeficit) {
+    throw new Error(
+      `${label}: NullifierPDA ${nf0Pda} balance transition (${preBalances[nf0Idx]} -> ${postBalances[nf0Idx]}) != expected top-up (+${expectedNfDeficit} to ${preBalances[nf0Idx] + expectedNfDeficit})`,
+    );
+  }
+  const ixOpenPages = decodedAudrenIxs
+    .filter((ix) => ix.rawData[0] === TAG_OPEN_PAGE)
+    .map((ix) => ix.ixAccounts[4])
+    .filter((p) => typeof p === 'string');
+  const openPageSet = new Set([...authorizedOpenPagePdas, ...ixOpenPages]);
+  let createdPagesRentSum = 0n;
+  for (const pagePda of openPageSet) {
+    const pIdx = keys.indexOf(pagePda);
+    if (pIdx < 0) throw new Error(`${label}: OpenPage PDA ${pagePda} missing from tx keys`);
+    const pDelta = postBalances[pIdx] - preBalances[pIdx];
+    if (pDelta === 0n) continue; // idempotent no-op OpenPage
+    const pageAcc = await getAccountRaw(pagePda, 'finalized');
+    if (!pageAcc) throw new Error(`${label}: created OpenPage PDA ${pagePda} not found finalized on-chain`);
+    const expectedPageRent = await getRentExemptFloor(pageAcc.data.length);
+    const expectedPageDeficit = preBalances[pIdx] < expectedPageRent ? expectedPageRent - preBalances[pIdx] : 0n;
+    if (postBalances[pIdx] !== preBalances[pIdx] + expectedPageDeficit) {
+      throw new Error(
+        `${label}: OpenPage PDA ${pagePda} transition (${preBalances[pIdx]} -> ${postBalances[pIdx]}) != expected top-up (+${expectedPageDeficit} to ${preBalances[pIdx] + expectedPageDeficit})`,
+      );
+    }
+    createdPagesRentSum += expectedPageDeficit;
+  }
+
+  // Canonical RentVault fee bounds matching program/src/custody.rs (`NF_PER_PAGE = 600`, target_balance & PoolState.nf_rent_fee).
+  const rentVaultPda = deriveRentVaultPdaSync(0, PROGRAM_ID).address;
+  const rvIdx = keys.indexOf(rentVaultPda);
+  const rvPre = rvIdx >= 0 ? preBalances[rvIdx] : 0n;
+  const rvDelta = rvIdx >= 0 ? postBalances[rvIdx] - rvPre : 0n;
+  const poolAcc = await getAccountRaw(derivePoolPdaSync(0, PROGRAM_ID).address, 'finalized');
+  if (!poolAcc) throw new Error(`${label}: PoolState(0) not found finalized on-chain`);
+  const poolCfg = decodePoolState(poolAcc.data);
+  const [minVaultRent, page10kRent, memoPageRent, kemPageRent, nfPageRent] = await Promise.all([
+    getRentExemptFloor(16),
+    getRentExemptFloor(10_240),
+    getRentExemptFloor(9_824),
+    getRentExemptFloor(10_144),
+    getRentExemptFloor(NF_PAGE_LEN),
+  ]);
+  const rentVaultTarget = minVaultRent + page10kRent * 3n + memoPageRent + kemPageRent + nfPageRent;
+  const livePerNf = (nfPageRent + 599n) / 600n;
+  const nfUnitCap = poolCfg.nfRentFee < livePerNf ? poolCfg.nfRentFee : livePerNf;
+  const nf1AllZero = wdIx.rawData.subarray(236, 268).every((b) => b === 0);
+  const numNfs = nf1AllZero ? 1n : 2n;
+  const maxRvDeficitAfterPages =
+    rentVaultTarget + createdPagesRentSum > rvPre ? rentVaultTarget + createdPagesRentSum - rvPre : 0n;
+  const maxDeterministicNfSlotFee =
+    nfUnitCap * numNfs < maxRvDeficitAfterPages ? nfUnitCap * numNfs : maxRvDeficitAfterPages;
+  if (rvDelta < -createdPagesRentSum || rvDelta > maxDeterministicNfSlotFee) {
+    throw new Error(
+      `${label}: RentVault ${rentVaultPda} delta (${rvDelta}) outside legal bounds [${-createdPagesRentSum}, ${maxDeterministicNfSlotFee}]`,
+    );
+  }
+
+  const accountedKeys = new Set([
+    keys[payerIdx],
+    expectedRecipient,
+    vaultWsolAta,
+    nf0Pda,
+    rentVaultPda,
+    ...openPageSet,
+  ]);
+  for (let i = 0; i < keys.length; i++) {
+    if (accountedKeys.has(keys[i])) continue;
+    const delta = postBalances[i] - preBalances[i];
+    if (delta !== 0n) {
+      throw new Error(
+        `${label}: unexpected balance delta (${delta} lamports) on non-recipient account ${keys[i]} in ${txSig}`,
+      );
+    }
+  }
+
+  const fee = toExactBigInt(tx.meta.fee ?? 0, 'meta.fee');
+  const verifiedRentPaidByPayer = expectedNfDeficit + createdPagesRentSum + rvDelta;
+  let exactRecipientCredit;
+  if (recipientIdx === payerIdx) {
+    exactRecipientCredit = postBalances[payerIdx] - preBalances[payerIdx] + fee + verifiedRentPaidByPayer;
+  } else {
+    exactRecipientCredit = postBalances[recipientIdx] - preBalances[recipientIdx];
+    const observedPayerOut = preBalances[payerIdx] - postBalances[payerIdx];
+    if (observedPayerOut !== fee + verifiedRentPaidByPayer) {
+      throw new Error(
+        `${label}: payer outflow (${observedPayerOut}) != fee (${fee}) + verifiedRent (${verifiedRentPaidByPayer})`,
+      );
+    }
+  }
+  if (exactRecipientCredit !== expectedAmountLamports) {
+    throw new Error(
+      `${label}: recipient (${expectedRecipient}) exact credit mismatch on ${txSig} (expected ${expectedAmountLamports}, observed ${exactRecipientCredit}, verifiedRent=${verifiedRentPaidByPayer}, fee=${fee})`,
+    );
+  }
+  return {
+    slot: typeof tx.slot === 'number' ? tx.slot : 0,
+    vaultDeltaLamports: vaultDelta.toString(),
+    authorizedRentPaidLamports: verifiedRentPaidByPayer.toString(),
+    recipientNetBeforeRentLamports: (postBalances[recipientIdx] - preBalances[recipientIdx] + (recipientIdx === payerIdx ? fee : 0n)).toString(),
+    exactRecipientCreditLamports: exactRecipientCredit.toString(),
+  };
+}
+
+function toInputWitness(spendSk, assetId, note, pathObj) {
+  return {
+    spendSk,
+    tweak: frFromBeBytesStrict(note.tweak),
+    assetId,
+    amount: note.amount,
+    blinding: frFromBeBytesStrict(note.blinding),
+    isDummy: false,
+    bundleKind: note.bundleKind,
+    slotInBundle: note.slotInBundle,
+    bundleIndex: note.bundleIndex,
+    sibA: frFromBeBytesStrict(note.sibA),
+    sibB: frFromBeBytesStrict(note.sibB),
+    sibC: frFromBeBytesStrict(note.sibC),
+    producerNf0: frFromBeBytesStrict(note.producerNf0),
+    execOtherOutAmount: note.execOtherOutAmount,
+    execOtherRfdAmount: note.execOtherRfdAmount,
+    merklePath: pathObj,
+  };
+}
+
+async function ensurePool0Initialized() {
+  const poolPda = derivePoolPdaSync(0, PROGRAM_ID).address;
+  let poolState;
+  const existing = await getAccountRaw(poolPda);
+  if (existing && existing.owner === PROGRAM_ID) {
+    poolState = decodePoolState(existing.data);
+    console.log(
+      `[${CLUSTER}] v2 Pool #0 already live at ${poolPda} (v${poolState.version}, paused=${poolState.paused}, vkId=${poolState.vkId}, epochInterval=${poolState.rootEpochInterval}, timelock=${poolState.timelockDelaySlots})`,
+    );
+    if (CLUSTER === 'mainnet' && poolState.timelockDelaySlots === 0n && !ALLOW_ZERO_TIMELOCK) {
+      throw new Error(
+        `Mainnet Pool #0 (${poolPda}) has stored timelock_delay_slots=0! Set non-zero timelock delay (or pass --allow-zero-timelock only if intentionally overriding).`,
+      );
+    }
+  } else {
+    const programDataPda = findProgramAddressSync(
+      [base58Decode(PROGRAM_ID)],
+      BPF_LOADER_UPGRADEABLE_PROGRAM_ID,
+    ).address;
+    const initIx = buildInitPoolInstruction({
+      programId: PROGRAM_ID,
+      feePayer: payerPubkey,
+      authority: payerPubkey,
+      poolId: 0,
+      rootEpochInterval: ROOT_EPOCH_INTERVAL,
+      noteRentFee: 1_500_000n,
+      nfRentFee: 500_000n,
+      kemRentFee: 6_000_000n,
+      timelockDelaySlots: TIMELOCK_DELAY_SLOTS,
+      programData: programDataPda,
+    });
+    await sendV1Tx([initIx], CU_LIMIT_INIT_POOL + 40_000, 'InitPool v2 (Pool #0)');
+    const freshAcc = await getAccountRaw(poolPda);
+    if (!freshAcc || freshAcc.owner !== PROGRAM_ID) {
+      throw new Error(`PoolState(0) not readable after InitPool at ${poolPda}`);
+    }
+    poolState = decodePoolState(freshAcc.data);
+  }
+
+  // Ensure canonical WSOL and USDC vault ATAs exist
+  const vaultAuth = deriveVaultAuthPdaSync(0, PROGRAM_ID).address;
+  const usdcMint = CLUSTER === 'mainnet' ? MAINNET_USDC_MINT : DEVNET_USDC_MINT;
+  const ataIxs = [];
+  for (const mint of [WSOL_MINT, usdcMint]) {
+    const ata = deriveAssociatedTokenAddressSync(vaultAuth, mint, CLASSIC_TOKEN_PROGRAM_ID).address;
+    const acc = await getAccountRaw(ata);
+    if (!acc) {
+      ataIxs.push(
+        buildCreateAtaIdempotentInstruction({
+          payer: payerPubkey,
+          ata,
+          owner: vaultAuth,
+          mint,
+          tokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
+        }),
+      );
+    }
+  }
+  if (ataIxs.length > 0) {
+    await sendV1Tx(ataIxs, 120_000, 'CreateIdempotent Vault WSOL/USDC ATAs');
+  }
+  return poolState;
+}
+
+async function ensureGuards(poolState) {
+  const guardianPubkey =
+    GUARDIAN_ARG || (CLUSTER === 'mainnet' ? CANONICAL_MAINNET_GUARDIAN : payerPubkey);
+  if (CLUSTER === 'mainnet' && guardianPubkey === payerPubkey && !ALLOW_SAME_GUARDIAN) {
+    throw new Error(
+      `Refusing to set Mainnet PoolGuardian equal to pool authority (${payerPubkey}); pass a distinct --guardian (default ${CANONICAL_MAINNET_GUARDIAN}) or --allow-same-guardian.`,
+    );
+  }
+  const guardianPda = deriveGuardianPdaSync(0, PROGRAM_ID).address;
+  const existingGuardianAcc = await getAccountRaw(guardianPda);
+  let guardianMatches = false;
+  if (existingGuardianAcc && existingGuardianAcc.owner === PROGRAM_ID) {
+    try {
+      const g = decodePoolGuardian(existingGuardianAcc.data);
+      guardianMatches =
+        g.poolId === 0 &&
+        g.guardian === guardianPubkey &&
+        g.authorityEpoch === poolState.authorityEpoch;
+    } catch {
+      guardianMatches = false;
+    }
+  }
+  if (guardianMatches) {
+    console.log(
+      `[${CLUSTER}] PoolGuardian already matches ${guardianPubkey} at authorityEpoch=${poolState.authorityEpoch} (idempotent skip)`,
+    );
+  } else {
+    const setGuardIx = buildUpdatePoolInstruction({
+      programId: PROGRAM_ID,
+      signer: payerPubkey,
+      poolId: 0,
+      action: { kind: 'setGuardian', guardian: guardianPubkey },
+    });
+    await sendV1Tx([setGuardIx], 50_000, `UpdatePool SetGuardian (${guardianPubkey})`);
+  }
+
+  const desiredGuards =
+    CLUSTER === 'mainnet'
+      ? [
+          { label: 'WSOL', mint: WSOL_MINT, maxOutflow: WSOL_MAX_OUTFLOW, maxSingleTx: WSOL_MAX_SINGLE_TX },
+          { label: 'USDC', mint: MAINNET_USDC_MINT, maxOutflow: USDC_MAX_OUTFLOW, maxSingleTx: USDC_MAX_SINGLE_TX },
+          { label: 'USDT', mint: MAINNET_USDT_MINT, maxOutflow: 100_000_000_000n, maxSingleTx: 25_000_000_000n },
+          { label: 'PYUSD', mint: MAINNET_PYUSD_MINT, maxOutflow: 100_000_000_000n, maxSingleTx: 25_000_000_000n },
+          { label: 'EURC', mint: MAINNET_EURC_MINT, maxOutflow: 100_000_000_000n, maxSingleTx: 25_000_000_000n },
+          { label: 'JitoSOL', mint: MAINNET_JITOSOL_MINT, maxOutflow: 500_000_000_000n, maxSingleTx: 100_000_000_000n },
+          { label: 'JLP', mint: MAINNET_JLP_MINT, maxOutflow: 25_000_000_000n, maxSingleTx: 5_000_000_000n },
+        ]
+      : [
+          { label: 'WSOL', mint: WSOL_MINT, maxOutflow: WSOL_MAX_OUTFLOW, maxSingleTx: WSOL_MAX_SINGLE_TX },
+          { label: 'USDC', mint: DEVNET_USDC_MINT, maxOutflow: USDC_MAX_OUTFLOW, maxSingleTx: USDC_MAX_SINGLE_TX },
+        ];
+
+  const pendingGuardIxs = [];
+  const pendingLabels = [];
+  for (const spec of desiredGuards) {
+    const vgPda = deriveVaultGuardPdaSync(0, spec.mint, PROGRAM_ID).address;
+    const acc = await getAccountRaw(vgPda);
+    let matches = false;
+    if (acc && acc.owner === PROGRAM_ID) {
+      try {
+        const cur = decodeVaultGuard(acc.data);
+        matches =
+          cur.poolId === 0 &&
+          cur.mint === spec.mint &&
+          cur.enabled === true &&
+          cur.maxOutflow === spec.maxOutflow &&
+          cur.windowSlots === GUARD_WINDOW_SLOTS &&
+          cur.maxSingleTx === spec.maxSingleTx;
+      } catch {
+        matches = false;
       }
     }
-    return out;
-  };
-}
-
-const fetchBatchConfirmed = makeFetchBatch('confirmed');
-const fetchBatchFinalized = makeFetchBatch('finalized');
-const fetchBatch = fetchBatchConfirmed;
-
-async function sendV1(
-  ixs,
-  computeUnitLimit = 235_000,
-  priorityFeeLamports = 25_000n,
-  preflightCommitment = 'confirmed',
-) {
-  const bh = await rpc('getLatestBlockhash', [{ commitment: 'confirmed' }]);
-  const compiled = compileV1Message({
-    feePayer: payerPubkey,
-    recentBlockhash: base58Decode(bh.value.blockhash),
-    instructions: ixs.map(toV1Instruction),
-    config: { computeUnitLimit, priorityFeeLamports },
-  });
-  const sigBytes = ed25519.sign(compiled.messageBytes, secret32);
-  const wire = serializeV1Transaction(compiled, [sigBytes]);
-  const sig = await rpc('sendTransaction', [
-    toBase64(wire),
-    { encoding: 'base64', preflightCommitment, maxRetries: 4 },
-  ]);
-
-  let slot = 0;
-  let confirmed = false;
-  for (let i = 0; i < 60; i++) {
-    await sleep(600);
-    const st = await rpc('getSignatureStatuses', [[sig], { searchTransactionHistory: true }]);
-    const v = st.value[0];
-    if (v?.err) throw new Error(`Tx ${sig} failed on-chain: ${JSON.stringify(v.err)}`);
-    if (v?.confirmationStatus === 'confirmed' || v?.confirmationStatus === 'finalized') {
-      slot = v.slot ?? 0;
-      confirmed = true;
-      break;
+    if (matches) {
+      console.log(`[${CLUSTER}] VaultGuard(${spec.label}) already matches target policy (idempotent skip)`);
+      continue;
     }
-  }
-  if (!confirmed) {
-    throw new Error(`Tx ${sig} was not confirmed within 36s`);
-  }
-  let cu = null;
-  for (let i = 0; i < 6; i++) {
-    const tx = await rpc('getTransaction', [
-      sig,
-      { encoding: 'json', commitment: 'confirmed', maxSupportedTransactionVersion: 1 },
-    ]);
-    if (tx?.meta) {
-      cu = tx.meta.computeUnitsConsumed ?? null;
-      slot = tx.slot ?? slot;
-      break;
-    }
-    await sleep(500);
-  }
-  return { signature: sig, slot, cu, wireBytes: wire.byteLength };
-}
-
-/**
- * Build the canonical 73-entry Pool #0 Address Lookup Table entries:
- *   - 40 canonical base entries (program, pool, vault_auth, vault WSOL/USDC ATAs, core programs,
- *     WSOL/USDC mints, lanes 0..3 + LaneRentVault 0..3 + SubtreeRootPage(0) 0..3, escrows 0..15)
- *   - + 1 `GlobalRootHistory` PDA (`249YJTuRtiKAnh346Tc18kF9bHrktdrTzyJMtvUKUgC7`)
- *   - + 16 canonical Pool #0 escrow WSOL ATAs (`shard 0..15`)
- *   - + 16 canonical Pool #0 escrow USDC ATAs (`shard 0..15`)
- */
-function buildPool0AltEntries(cluster) {
-  const poolId = 0;
-  const usdcMint = cluster === 'mainnet' ? MAINNET_USDC_MINT : DEVNET_USDC_MINT;
-  const poolPda = derivePoolPdaSync(poolId, PROGRAM_ID).address;
-  const vaultAuthPda = deriveVaultAuthPdaSync(poolId, PROGRAM_ID).address;
-  const rootsPda = deriveRootsPdaSync(poolId, PROGRAM_ID).address;
-  const vaultWsolAta = deriveAssociatedTokenAddressSync(
-    vaultAuthPda,
-    WSOL_MINT,
-    CLASSIC_TOKEN_PROGRAM_ID,
-  ).address;
-  const vaultUsdcAta = deriveAssociatedTokenAddressSync(
-    vaultAuthPda,
-    usdcMint,
-    CLASSIC_TOKEN_PROGRAM_ID,
-  ).address;
-
-  const entries = [
-    PROGRAM_ID,
-    poolPda,
-    vaultAuthPda,
-    vaultWsolAta,
-    vaultUsdcAta,
-    SYSTEM_PROGRAM_ID,
-    CLASSIC_TOKEN_PROGRAM_ID,
-    TOKEN_2022_PROGRAM_ID,
-    ASSOCIATED_TOKEN_PROGRAM_ID,
-    COMPUTE_BUDGET_PROGRAM_ID,
-    WSOL_MINT,
-    usdcMint,
-  ];
-  for (let lane = 0; lane < DEFAULT_INITIAL_LANES; lane++) {
-    entries.push(deriveLanePdaSync(poolId, lane, PROGRAM_ID).address);
-    entries.push(deriveLaneRentVaultPdaSync(poolId, lane, PROGRAM_ID).address);
-    entries.push(deriveSubrootPdaSync(poolId, lane, 0n, PROGRAM_ID).address);
-  }
-  const escrowPdas = [];
-  for (let shard = 0; shard < NUM_ESCROW_SHARDS; shard++) {
-    const escrow = deriveEscrowPdaSync(poolId, shard, PROGRAM_ID).address;
-    escrowPdas.push(escrow);
-    entries.push(escrow);
-  }
-  entries.push(rootsPda);
-  for (const escrow of escrowPdas) {
-    entries.push(
-      deriveAssociatedTokenAddressSync(escrow, WSOL_MINT, CLASSIC_TOKEN_PROGRAM_ID).address,
+    pendingLabels.push(spec.label);
+    pendingGuardIxs.push(
+      buildUpdatePoolInstruction({
+        programId: PROGRAM_ID,
+        signer: payerPubkey,
+        poolId: 0,
+        action: {
+          kind: 'setVaultGuard',
+          mint: spec.mint,
+          enabled: true,
+          maxOutflow: spec.maxOutflow,
+          windowSlots: GUARD_WINDOW_SLOTS,
+          maxSingleTx: spec.maxSingleTx,
+          resetUsed: false,
+        },
+      }),
     );
   }
-  for (const escrow of escrowPdas) {
-    entries.push(
-      deriveAssociatedTokenAddressSync(escrow, usdcMint, CLASSIC_TOKEN_PROGRAM_ID).address,
-    );
+  // Batch up to 4 VaultGuard updates per Tx v1 cleanly
+  for (let i = 0; i < pendingGuardIxs.length; i += 4) {
+    const chunk = pendingGuardIxs.slice(i, i + 4);
+    const chunkLabels = pendingLabels.slice(i, i + 4).join(', ');
+    await sendV1Tx(chunk, chunk.length * 50_000, `UpdatePool SetVaultGuard (${chunkLabels})`);
   }
-  if (entries.length !== 73 || new Set(entries).size !== 73) {
-    throw new Error(
-      `Expected 73 unique Pool #0 ALT entries, got ${entries.length} (${new Set(entries).size} unique)`,
-    );
-  }
-  return entries;
 }
 
-function deriveLookupTablePda(authorityStr, recentSlot) {
-  const slotLe = new Uint8Array(8);
-  new DataView(slotLe.buffer).setBigUint64(0, recentSlot, true);
-  const { address, bump } = findProgramAddressSync(
-    [base58Decode(authorityStr), slotLe],
-    ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
-  );
-  return { address, bump };
-}
+const PAGE_RENT_EXACT_BY_KIND = {
+  [OPEN_PAGE_KIND_BUNDLE]: 72_192_960n,
+  [OPEN_PAGE_KIND_SIBLING]: 72_192_960n,
+  [OPEN_PAGE_KIND_SUBROOT]: 72_192_960n,
+  [OPEN_PAGE_KIND_MEMO]: 69_297_600n,
+  [OPEN_PAGE_KIND_KEM]: 71_524_800n,
+  [OPEN_PAGE_KIND_NULLIFIER]: 68_184_000n,
+};
+const RENT_VAULT_SENTINEL_RESERVE = 1_002_240n;
 
-function buildCreateLookupTableIx(authorityStr, payerStrArg, recentSlot) {
-  const { address: lookupTableAddress, bump } = deriveLookupTablePda(authorityStr, recentSlot);
-  const data = new Uint8Array(13);
-  const dv = new DataView(data.buffer);
-  dv.setUint32(0, 0, true); // ProgramInstruction::CreateLookupTable
-  dv.setBigUint64(4, recentSlot, true);
-  data[12] = bump;
-  return {
-    lookupTableAddress,
-    bump,
-    ix: {
-      programId: ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
-      accounts: [
-        { pubkey: lookupTableAddress, isSigner: false, isWritable: true },
-        { pubkey: authorityStr, isSigner: true, isWritable: false },
-        { pubkey: payerStrArg, isSigner: true, isWritable: true },
-        { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
-      ],
-      data,
-    },
-  };
-}
-
-function buildExtendLookupTableIx(lookupTableAddress, authorityStr, payerStrArg, addresses) {
-  if (addresses.length === 0 || addresses.length > ALT_EXTEND_BATCH_SIZE) {
-    throw new Error(
-      `ALT extend batch size must be in 1..=${ALT_EXTEND_BATCH_SIZE}, got ${addresses.length}`,
-    );
-  }
-  const data = new Uint8Array(4 + 8 + addresses.length * 32);
-  const dv = new DataView(data.buffer);
-  dv.setUint32(0, 2, true); // ProgramInstruction::ExtendLookupTable
-  dv.setBigUint64(4, BigInt(addresses.length), true);
-  for (let i = 0; i < addresses.length; i++) {
-    const pk = base58Decode(addresses[i]);
-    if (pk.byteLength !== 32) {
-      throw new Error(`Invalid 32-byte ALT entry at index ${i}: ${addresses[i]}`);
-    }
-    data.set(pk, 12 + i * 32);
-  }
-  return {
-    programId: ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
-    accounts: [
-      { pubkey: lookupTableAddress, isSigner: false, isWritable: true },
-      { pubkey: authorityStr, isSigner: true, isWritable: false },
-      { pubkey: payerStrArg, isSigner: true, isWritable: true },
-      { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
-    ],
-    data,
-  };
-}
-
-function buildFreezeLookupTableIx(lookupTableAddress, authorityStr) {
-  const data = new Uint8Array(4);
-  new DataView(data.buffer).setUint32(0, 1, true); // ProgramInstruction::FreezeLookupTable
-  return {
-    programId: ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
-    accounts: [
-      { pubkey: lookupTableAddress, isSigner: false, isWritable: true },
-      { pubkey: authorityStr, isSigner: true, isWritable: false },
-    ],
-    data,
-  };
-}
-
-async function ensureAtaExists(owner, mint, tokenProgram = CLASSIC_TOKEN_PROGRAM_ID) {
-  const ata = deriveAssociatedTokenAddressSync(owner, mint, tokenProgram).address;
-  const [raw] = await fetchBatch([ata]);
-  if (raw) return { ata, created: false };
-  const ix = buildCreateAtaIdempotentInstruction({
-    payer: payerStr,
-    ata,
-    owner,
-    mint,
-    tokenProgram,
-  });
-  const res = await sendV1([ix], 45_000);
-  return { ata, created: true, tx: res };
-}
-
-async function ensureGlobalRootHistory(poolId, pool, rootEpochInterval) {
-  const rootsPda = deriveRootsPdaSync(poolId, PROGRAM_ID).address;
-  const [rootsRaw] = await fetchBatch([rootsPda]);
-  if (rootsRaw) {
-    const history = decodeGlobalRootHistory(rootsRaw);
-    return { rootsPda, created: false, history };
-  }
-  if (pool.authority !== payerStr) {
-    throw new Error(
-      `GlobalRootHistory missing at ${rootsPda} and signer ${payerStr} != pool authority ${pool.authority}`,
-    );
-  }
-  const ix = buildInitRootHistoryInstruction({
-    programId: PROGRAM_ID,
-    authority: payerStr,
-    poolId,
-    rootEpochInterval,
-    activeLanes: pool.activeLanes,
-  });
-  const tx = await sendV1([ix], CU_LIMIT_INIT_ROOT_HISTORY);
-  const [afterRaw] = await fetchBatch([rootsPda]);
-  if (!afterRaw) {
-    throw new Error(`GlobalRootHistory still missing at ${rootsPda} after InitRootHistory ${tx.signature}`);
-  }
-  return { rootsPda, created: true, tx, history: decodeGlobalRootHistory(afterRaw) };
-}
-
-/**
- * Plan rollover page sequences and zero-crank idempotent Auto-`OpenPage` pre-instructions
- * (`planAutoOpenPages` / `buildAutoOpenPageInstructions`) so rollover boundaries and `>= 90%`
- * lookahead pages open inline in the same Transaction v1 (`0x81`).
- */
-async function planLanePages(poolId, laneId, nextLeaf, nfCount, numOutputs, numNfs) {
-  const roll = computePageRollovers({
-    leafCount: nextLeaf,
-    outputCount: numOutputs,
-    nfCount,
-    spentNullifiers: numNfs,
-  });
+async function buildFundedAutoOpenPages(treeHeader, counts) {
   const candidates = planAutoOpenPages({
     programId: PROGRAM_ID,
-    poolId,
-    laneId,
-    nextLeaf,
-    nfCount,
-    numOutputs,
-    numNfs,
+    poolId: 0,
+    tree: treeHeader,
+    ...counts,
   });
-  const existingPages = new Set();
-  if (candidates.length > 0) {
-    const raws = await fetchBatch(candidates.map((c) => c.pda));
-    for (let i = 0; i < candidates.length; i++) {
-      if (raws[i]) existingPages.add(candidates[i].pda);
+  if (candidates.length === 0) return [];
+  const rentVaultPda = deriveRentVaultPdaSync(0, PROGRAM_ID).address;
+  const addrs = [rentVaultPda, ...candidates.map((c) => c.pda)];
+  const res = await rpc('getMultipleAccounts', [addrs, { encoding: 'base64', commitment: 'confirmed' }]);
+  const vals = res?.value ?? [];
+  const vaultLamports = BigInt(vals[0]?.lamports ?? 0);
+  let vaultAvail = vaultLamports > RENT_VAULT_SENTINEL_RESERVE ? vaultLamports - RENT_VAULT_SENTINEL_RESERVE : 0n;
+  const out = [];
+  for (let i = 0; i < candidates.length; i++) {
+    const pageAcc = vals[i + 1];
+    const pageDataLen = pageAcc?.data?.[0] ? Buffer.from(pageAcc.data[0], 'base64').length : 0;
+    if (pageAcc && pageAcc.owner === PROGRAM_ID && pageDataLen >= 64) continue; // already initialized on-chain
+    const c = candidates[i];
+    const pageRent = PAGE_RENT_EXACT_BY_KIND[c.pageKind] ?? 72_192_960n;
+    if (!c.mandatory) {
+      if (vaultAvail < pageRent) continue; // omit optional page if RentVault cannot subsidize it
+      vaultAvail -= pageRent;
+    } else {
+      vaultAvail = vaultAvail > pageRent ? vaultAvail - pageRent : 0n;
     }
+    out.push(
+      buildOpenPageInstruction({
+        programId: PROGRAM_ID,
+        payer: payerPubkey,
+        poolId: 0,
+        pageKind: c.pageKind,
+        pageSeq: c.pageSeq,
+        maxPayerDeficit: c.mandatory ? 90_000_000n : 0n,
+      }),
+    );
   }
-  const autoOpenIxs = buildAutoOpenPageInstructions({
-    programId: PROGRAM_ID,
-    payer: payerStr,
-    poolId,
-    laneId,
-    nextLeaf,
-    nfCount,
-    numOutputs,
-    numNfs,
-    existingPages,
-  });
-  return {
-    subSeq: BigInt(roll.outSubSeq),
-    rootSeq: BigInt(roll.outRootSeq),
-    memoSeq: BigInt(roll.outMemoSeq),
-    nfSeq: BigInt(roll.nfPageSeq),
-    nextSubSeq: roll.nextSubSeq !== undefined ? BigInt(roll.nextSubSeq) : null,
-    nextMemoSeq: roll.nextMemoSeq !== undefined ? BigInt(roll.nextMemoSeq) : null,
-    nextNfSeq: roll.nextNfSeq !== undefined ? BigInt(roll.nextNfSeq) : null,
-    autoOpenIxs,
-  };
-}
-
-/**
- * Fetch `GlobalRootHistory` (`finalized`-first + `confirmed`-fallback) and pick the optimal
- * dual-ring `(rootRingKind, rootRingIdx)` snapshot via `selectRootSnapshotForNotes` with zero
- * checkpoint transactions.
- */
-async function fetchAndSelectRootSnapshot(poolId, requiredNotes) {
-  const fetched = await fetchGlobalRootHistory({
-    programId: PROGRAM_ID,
-    poolId,
-    fetchFinalized: fetchBatchFinalized,
-    fetchConfirmed: fetchBatchConfirmed,
-    requiredNotes,
-  });
-  const selected = selectRootSnapshotForNotes(fetched.history, requiredNotes);
-  if (!selected) {
-    throw new Error('selectRootSnapshotForNotes returned null after fetchGlobalRootHistory');
-  }
-  return {
-    history: fetched.history,
-    snapshot: selected,
-    commitment: fetched.commitment,
-  };
-}
-
-async function fetchJupiterSwapRoute({ inputMint, outputMint, amount, slippageBps, escrowAddress }) {
-  const base = (process.env.JUPITER_API_URL || 'https://api.jup.ag/swap/v1').replace(/\/$/, '');
-  const headers = { 'content-type': 'application/json' };
-  if (process.env.JUPITER_API_KEY) {
-    headers['x-api-key'] = process.env.JUPITER_API_KEY;
-  }
-  const qs = new URLSearchParams({
-    inputMint,
-    outputMint,
-    amount: amount.toString(),
-    slippageBps: String(slippageBps),
-    maxAccounts: '20',
-    onlyDirectRoutes: 'true',
-    excludeDexes: JUPITER_CPI_EXCLUDED_DEXES.join(','),
-  });
-  const quoteRes = await fetch(`${base}/quote?${qs.toString()}`, { headers });
-  if (!quoteRes.ok) {
-    throw new Error(`Jupiter /quote failed: HTTP ${quoteRes.status}`);
-  }
-  const quote = await quoteRes.json();
-  const swapRes = await fetch(`${base}/swap-instructions`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
-      quoteResponse: quote,
-      userPublicKey: escrowAddress,
-      wrapAndUnwrapSol: false,
-      useSharedAccounts: false,
-      dynamicComputeUnitLimit: false,
-      skipUserAccountsRpcCalls: true,
-    }),
-  });
-  if (!swapRes.ok) {
-    throw new Error(`Jupiter /swap-instructions failed: HTTP ${swapRes.status}`);
-  }
-  const swap = await swapRes.json();
-  return { quote, swap };
+  return out;
 }
 
 async function main() {
-  const poolId = 0;
-  const poolPda = derivePoolPdaSync(poolId, PROGRAM_ID).address;
-  const rootsPda = deriveRootsPdaSync(poolId, PROGRAM_ID).address;
-  const vaultAuthPda = deriveVaultAuthPdaSync(poolId, PROGRAM_ID).address;
+  const loadedKp = loadValidatedKeypair(KEYPAIR_PATH);
+  payerSeed = loadedKp.seed;
+  payerPubkeyBytes = loadedKp.pubkeyBytes;
+  payerPubkey = loadedKp.pubkey;
+  await verifyClusterGenesis();
+  console.log(`[${CLUSTER}] Audren v2 live cluster script (program=${PROGRAM_ID}, payer=${payerPubkey})`);
+  const [programDataAddr] = [
+    findProgramAddressSync([base58Decode(PROGRAM_ID)], BPF_LOADER_UPGRADEABLE_PROGRAM_ID).address,
+  ];
+  const pdAcc = await getAccountRaw(programDataAddr, 'finalized');
+  let programDataLastDeployedSlot = 0n;
+  if (pdAcc && pdAcc.data.length >= 12) {
+    programDataLastDeployedSlot = new DataView(
+      pdAcc.data.buffer,
+      pdAcc.data.byteOffset,
+      pdAcc.data.byteLength,
+    ).getBigUint64(4, true);
+  }
+  const poolState = await ensurePool0Initialized();
+  if (INIT_GUARDS) {
+    await ensureGuards(poolState);
+  }
+  if (INIT_ONLY) {
+    console.log(`[${CLUSTER}] --init-only complete.`);
+    return;
+  }
+
+  // Deterministic recoverable smoke wallets keyed by payer seed + cluster + nonce so retries never strand SOL
+  const aliceSeed = deriveSmokeSeed('alice');
+  const bobSeed = deriveSmokeSeed('bob');
+  const alice = deriveKeysFromSeed(aliceSeed);
+  const bob = deriveKeysFromSeed(bobSeed);
+  const aliceFvk = exportFullViewingKey(alice);
+  const bobFvk = exportFullViewingKey(bob);
+
+  // 1. RegisterKemKey (0x13) for Bob
+  const bobKemReg = deriveKemKeyRegistryPdaSync(bob.kemKeyHash, PROGRAM_ID).address;
+  if (!(await getAccountRaw(bobKemReg))) {
+    const regIx = buildRegisterKemKeyInstruction({
+      programId: PROGRAM_ID,
+      payer: payerPubkey,
+      xwingPk: bob.xwingPk,
+    });
+    await sendV1Tx([regIx], CU_LIMIT_REGISTER_KEM_KEY + 20_000, 'RegisterKemKey (0x13)');
+  }
+
+  // 2. Deposit Native SOL + X-Wing capsule (0x12) to Alice
+  const depositAmt = 20_000_000n; // 0.02 SOL
+  const tree0 = await fetchTreeState(RPC_URL, 0, PROGRAM_ID, { commitment: 'confirmed' });
+  if (!tree0) throw new Error('TreeState not found after InitPool');
+  const roll0 = computePageRollovers({
+    tree: tree0.header,
+    numBundles: 1,
+    numSiblings: 0,
+    numMemos: 1,
+    numKems: 1,
+    numNfs: 0,
+  });
+  const open0 = await buildFundedAutoOpenPages(tree0.header, {
+    numBundles: 1,
+    numSiblings: 0,
+    numMemos: 1,
+    numKems: 1,
+    numNfs: 0,
+  });
+  const encDep = encryptNoteMemo(alice.fullAddress, depositAmt, WSOL_BYTES);
+  const userPre = frToBeBytes(
+    computeDepositUserPre(
+      frFromBeBytesStrict(encDep.stealthOwner),
+      frFromBeBytesStrict(encDep.blinding),
+    ),
+  );
+  const vaultAuth = deriveVaultAuthPdaSync(0, PROGRAM_ID).address;
   const vaultWsolAta = deriveAssociatedTokenAddressSync(
-    vaultAuthPda,
+    vaultAuth,
     WSOL_MINT,
     CLASSIC_TOKEN_PROGRAM_ID,
   ).address;
-  const bal = await rpc('getBalance', [payerStr, { commitment: 'confirmed' }]);
-
-  console.log(`\n=== Audren v1.7.0 Live Empirical E2E (${CLUSTER.toUpperCase()}) ===`);
-  console.log(`Program ID     : ${PROGRAM_ID}`);
-  console.log(`Pool #0 PDA    : ${poolPda}`);
-  console.log(`Roots PDA      : ${rootsPda}`);
-  console.log(`Vault Auth PDA : ${vaultAuthPda}`);
-  console.log(`Vault WSOL ATA : ${vaultWsolAta}`);
-  console.log(`Authority      : ${payerStr} (${(bal.value / 1e9).toFixed(4)} SOL)`);
-
-  const results = {
-    cluster: CLUSTER,
-    programId: PROGRAM_ID,
-    poolPda,
-    rootsPda,
-    vaultAuthPda,
-    vaultWsolAta,
-    txs: {},
-  };
-
-  // Dedicated Pool #0 PoolGuardian + WSOL/USDC VaultGuard initializer: `--init-guards`
-  if (INIT_GUARDS) {
-    const usdcMint = CLUSTER === 'mainnet' ? MAINNET_USDC_MINT : DEVNET_USDC_MINT;
-    const guardianPubkey = GUARDIAN_ARG ? GUARDIAN_ARG.trim() : payerStr;
-    if (base58Decode(guardianPubkey).byteLength !== 32) {
-      throw new Error(`Invalid --guardian pubkey: ${guardianPubkey}`);
-    }
-    const enabled = !DISABLE_GUARDS;
-    const guardianPda = deriveGuardianPdaSync(poolId, PROGRAM_ID).address;
-    const wsolGuardPda = deriveVaultGuardPdaSync(poolId, WSOL_MINT, PROGRAM_ID).address;
-    const usdcGuardPda = deriveVaultGuardPdaSync(poolId, usdcMint, PROGRAM_ID).address;
-
-    console.log(`\n[InitGuards] Configuring Pool #0 PoolGuardian + VaultGuards on ${CLUSTER.toUpperCase()}...`);
-    console.log(`  PoolGuardian PDA : ${guardianPda} (guardian=${guardianPubkey})`);
-    console.log(
-      `  VaultGuard WSOL  : ${wsolGuardPda} (enabled=${enabled}, maxOutflow=${WSOL_MAX_OUTFLOW}, windowSlots=${GUARD_WINDOW_SLOTS}, maxSingleTx=${WSOL_MAX_SINGLE_TX})`,
-    );
-    console.log(
-      `  VaultGuard USDC  : ${usdcGuardPda} (enabled=${enabled}, maxOutflow=${USDC_MAX_OUTFLOW}, windowSlots=${GUARD_WINDOW_SLOTS}, maxSingleTx=${USDC_MAX_SINGLE_TX})`,
-    );
-
-    const guardIxs = [
-      buildUpdatePoolInstruction({
-        programId: PROGRAM_ID,
-        signer: payerStr,
-        poolId,
-        action: { kind: 'setGuardian', guardian: guardianPubkey },
-      }),
-      buildUpdatePoolInstruction({
-        programId: PROGRAM_ID,
-        signer: payerStr,
-        poolId,
-        action: {
-          kind: 'setVaultGuard',
-          mint: WSOL_MINT,
-          enabled,
-          maxOutflow: WSOL_MAX_OUTFLOW,
-          windowSlots: GUARD_WINDOW_SLOTS,
-          maxSingleTx: WSOL_MAX_SINGLE_TX,
-          resetUsed: RESET_GUARD_USED,
-        },
-      }),
-      buildUpdatePoolInstruction({
-        programId: PROGRAM_ID,
-        signer: payerStr,
-        poolId,
-        action: {
-          kind: 'setVaultGuard',
-          mint: usdcMint,
-          enabled,
-          maxOutflow: USDC_MAX_OUTFLOW,
-          windowSlots: GUARD_WINDOW_SLOTS,
-          maxSingleTx: USDC_MAX_SINGLE_TX,
-          resetUsed: RESET_GUARD_USED,
-        },
-      }),
-    ];
-    const guardTx = await sendV1(guardIxs, 120_000);
-    console.log(
-      `  UpdatePool(setGuardian + 2x setVaultGuard) confirmed: sig=${guardTx.signature} slot=${guardTx.slot} cu=${guardTx.cu} wire=${guardTx.wireBytes}B`,
-    );
-
-    let gDecoded = null;
-    let wsolDecoded = null;
-    let usdcDecoded = null;
-    const wsolGuardMatches = (vg) =>
-      vg !== null &&
-      vg.enabled === enabled &&
-      vg.maxOutflow === WSOL_MAX_OUTFLOW &&
-      vg.windowSlots === GUARD_WINDOW_SLOTS &&
-      vg.maxSingleTx === WSOL_MAX_SINGLE_TX &&
-      (!RESET_GUARD_USED || vg.usedOutflow === 0n);
-    const usdcGuardMatches = (vg) =>
-      vg !== null &&
-      vg.enabled === enabled &&
-      vg.maxOutflow === USDC_MAX_OUTFLOW &&
-      vg.windowSlots === GUARD_WINDOW_SLOTS &&
-      vg.maxSingleTx === USDC_MAX_SINGLE_TX &&
-      (!RESET_GUARD_USED || vg.usedOutflow === 0n);
-    for (let attempt = 1; attempt <= 6; attempt++) {
-      const [gRaw, wRaw, uRaw] = await fetchBatch([guardianPda, wsolGuardPda, usdcGuardPda]);
-      gDecoded = tryDecodePoolGuardian(gRaw);
-      wsolDecoded = tryDecodeVaultGuard(wRaw);
-      usdcDecoded = tryDecodeVaultGuard(uRaw);
-      if (
-        gDecoded?.guardian === guardianPubkey &&
-        wsolGuardMatches(wsolDecoded) &&
-        usdcGuardMatches(usdcDecoded)
-      ) {
-        break;
-      }
-      if (attempt < 6) await sleep(1_000);
-    }
-    if (!gDecoded || gDecoded.guardian !== guardianPubkey) {
-      throw new Error(`PoolGuardian round-trip verification failed at ${guardianPda}`);
-    }
-    if (!wsolGuardMatches(wsolDecoded)) {
-      throw new Error(`VaultGuard(WSOL) round-trip verification failed at ${wsolGuardPda}`);
-    }
-    if (!usdcGuardMatches(usdcDecoded)) {
-      throw new Error(`VaultGuard(USDC) round-trip verification failed at ${usdcGuardPda}`);
-    }
-    results.txs.initGuards = guardTx;
-    console.log(
-      JSON.stringify(
-        {
-          ok: true,
-          cluster: CLUSTER,
-          programId: PROGRAM_ID,
-          guardianPda,
-          guardian: gDecoded.guardian,
-          authorityEpoch: gDecoded.authorityEpoch,
-          wsolGuardPda,
-          usdcGuardPda,
-          enabled,
-          tx: guardTx,
-        },
-        null,
-        2,
-      ),
-    );
-    return;
-  }
-
-  // Dedicated Pool #0 frozen ALT creator: `--create-pool0-alt`
-  if (CREATE_POOL0_ALT) {
-    const entries = buildPool0AltEntries(CLUSTER);
-    const recentSlot = BigInt(await rpc('getSlot', [{ commitment: 'finalized' }]));
-    const { lookupTableAddress, ix: createIx } = buildCreateLookupTableIx(
-      payerStr,
-      payerStr,
-      recentSlot,
-    );
-    console.log(
-      `\n[CreatePool0ALT] Creating frozen Pool #0 ALT on ${CLUSTER.toUpperCase()} (${entries.length} entries, recentSlot=${recentSlot})...`,
-    );
-    console.log(`  Derived ALT address : ${lookupTableAddress}`);
-
-    const createTx = await sendV1([createIx], 60_000);
-    console.log(
-      `  CreateLookupTable confirmed: sig=${createTx.signature} slot=${createTx.slot} cu=${createTx.cu} wire=${createTx.wireBytes}B`,
-    );
-
-    const extendTxs = [];
-    for (let off = 0; off < entries.length; off += ALT_EXTEND_BATCH_SIZE) {
-      const batch = entries.slice(off, off + ALT_EXTEND_BATCH_SIZE);
-      const extendIx = buildExtendLookupTableIx(lookupTableAddress, payerStr, payerStr, batch);
-      const extTx = await sendV1([extendIx], 60_000);
-      console.log(
-        `  ExtendLookupTable [${off}..${off + batch.length - 1}] (${batch.length} entries) confirmed: sig=${extTx.signature} slot=${extTx.slot} cu=${extTx.cu}`,
-      );
-      extendTxs.push(extTx);
-    }
-
-    const freezeIx = buildFreezeLookupTableIx(lookupTableAddress, payerStr);
-    const freezeTx = await sendV1([freezeIx], 30_000);
-    console.log(
-      `  FreezeLookupTable confirmed: sig=${freezeTx.signature} slot=${freezeTx.slot} cu=${freezeTx.cu}`,
-    );
-
-    // Round-trip verify on-chain ALT account layout (56 B meta, frozen authority tag == 0, all 73 entries),
-    // retrying briefly on 1-slot RPC replica lag after permanent freeze.
-    const expectedLen = ALT_META_SIZE + entries.length * 32;
-    let altRaw = null;
-    for (let attempt = 1; attempt <= 6; attempt++) {
-      const [fetched] = await fetchBatch([lookupTableAddress]);
-      if (fetched && fetched.byteLength === expectedLen && fetched[21] === 0) {
-        altRaw = fetched;
-        break;
-      }
-      altRaw = fetched ?? null;
-      if (attempt < 6) {
-        await new Promise((r) => setTimeout(r, 1_200));
-      }
-    }
-    if (!altRaw || altRaw.byteLength !== expectedLen) {
-      throw new Error(
-        `ALT round-trip verification failed: expected ${expectedLen} B at ${lookupTableAddress}, got ${altRaw?.byteLength ?? 0} B`,
-      );
-    }
-    const typeDisc = new DataView(altRaw.buffer, altRaw.byteOffset, altRaw.byteLength).getUint32(
-      0,
-      true,
-    );
-    if (typeDisc !== 1 || altRaw[21] !== 0) {
-      throw new Error(
-        `ALT round-trip verification failed: expected frozen LookupTable (type=1, authorityTag=0), got type=${typeDisc} authorityTag=${altRaw[21]}`,
-      );
-    }
-    for (let i = 0; i < entries.length; i++) {
-      const onChainAddr = base58Encode(
-        altRaw.subarray(ALT_META_SIZE + i * 32, ALT_META_SIZE + (i + 1) * 32),
-      );
-      if (onChainAddr !== entries[i]) {
-        throw new Error(
-          `ALT entry[${i}] mismatch: on-chain ${onChainAddr} != expected ${entries[i]}`,
-        );
-      }
-    }
-    console.log(
-      `  Verified on-chain frozen ALT ${lookupTableAddress} (${entries.length} entries, ${altRaw.byteLength} B, immutable authority=None).`,
-    );
-
-    const altSummary = {
-      cluster: CLUSTER,
-      programId: PROGRAM_ID,
-      address: lookupTableAddress,
-      frozen: true,
-      entryCount: entries.length,
-      entries,
-      txs: {
-        create: createTx,
-        extend: extendTxs,
-        freeze: freezeTx,
-      },
-    };
-    console.log('\n=== POOL #0 ALT PROTOCOL.TS JSON ===');
-    console.log(JSON.stringify({ address: lookupTableAddress, entries }, null, 2));
-    console.log('\n=== CREATE POOL #0 ALT SUMMARY JSON ===');
-    console.log(JSON.stringify(altSummary, (_, v) => (typeof v === 'bigint' ? v.toString() : v), 2));
-    return;
-  }
-
-  // Dedicated one-shot migration path: `--init-root-history`
-  if (INIT_ROOT_HISTORY) {
-    const [poolRaw] = await fetchBatch([poolPda]);
-    if (!poolRaw) {
-      throw new Error(`Pool #0 does not exist at ${poolPda}; run --init-only first.`);
-    }
-    const pool = decodePoolState(poolRaw);
-    console.log(
-      `\n[InitRootHistory] Pool #0 active_lanes=${pool.activeLanes}, authority=${pool.authority}, target root_epoch_interval=${ROOT_EPOCH_INTERVAL}`,
-    );
-    const rootInit = await ensureGlobalRootHistory(poolId, pool, ROOT_EPOCH_INTERVAL);
-    if (rootInit.created) {
-      console.log(
-        `  InitRootHistory (Tag 4) confirmed: sig=${rootInit.tx.signature} slot=${rootInit.tx.slot} cu=${rootInit.tx.cu} wire=${rootInit.tx.wireBytes}B`,
-      );
-      results.txs.initRootHistory = rootInit.tx;
-    } else {
-      console.log(
-        `  GlobalRootHistory already initialized: latestSlot=${rootInit.history.latestSlot}, stableEpochId=${rootInit.history.stableEpochId}, epochInterval=${rootInit.history.epochInterval}`,
-      );
-    }
-    console.log('\n=== INIT ROOT HISTORY SUMMARY JSON ===');
-    console.log(JSON.stringify(results, (_, v) => (typeof v === 'bigint' ? v.toString() : v), 2));
-    return;
-  }
-
-  // 1. Idempotent InitPool (Tag 0) + InitLane 0..3 (Tag 1) + InitRootHistory (Tag 4) + canonical WSOL ATA
-  let [poolRaw] = await fetchBatch([poolPda]);
-  if (!poolRaw) {
-    console.log(
-      `\n[1] Initializing Pool #0 (root_epoch_interval=${ROOT_EPOCH_INTERVAL}, note_rent_fee=1_000_000, nf_rent_fee=120_000)...`,
-    );
-    const initPoolIx = buildInitPoolInstruction({
-      programId: PROGRAM_ID,
-      payer: payerStr,
-      poolId,
-      rootEpochInterval: ROOT_EPOCH_INTERVAL,
-      noteRentFee: 1_000_000n,
-      nfRentFee: 120_000n,
-    });
-    const res = await sendV1([initPoolIx], CU_LIMIT_INIT_POOL);
-    console.log(`  InitPool confirmed: sig=${res.signature} slot=${res.slot} cu=${res.cu} wire=${res.wireBytes}B`);
-    results.txs.initPool = res;
-    [poolRaw] = await fetchBatch([poolPda]);
-  } else {
-    console.log('\n[1] Pool #0 already initialized.');
-  }
-  let pool = decodePoolState(poolRaw);
-  console.log(
-    `  Pool state: version=${pool.version}, active_lanes=${pool.activeLanes}, paused=${pool.paused}, ` +
-      `root_epoch_interval=${pool.rootEpochInterval}, note_rent_fee=${pool.noteRentFee}, nf_rent_fee=${pool.nfRentFee}`,
-  );
-
-  for (let lane = pool.activeLanes; lane < DEFAULT_INITIAL_LANES; lane++) {
-    console.log(`  Initializing Lane #${lane}...`);
-    const laneIx = buildInitLaneInstruction({
-      programId: PROGRAM_ID,
-      authority: payerStr,
-      poolId,
-      laneId: lane,
-    });
-    const res = await sendV1([laneIx], CU_LIMIT_INIT_LANE);
-    console.log(`    InitLane #${lane} confirmed: sig=${res.signature} slot=${res.slot} cu=${res.cu}`);
-    results.txs[`initLane${lane}`] = res;
-  }
-  [poolRaw] = await fetchBatch([poolPda]);
-  pool = decodePoolState(poolRaw);
-  if (pool.activeLanes < DEFAULT_INITIAL_LANES) {
-    throw new Error(`Expected ${DEFAULT_INITIAL_LANES} active lanes, got ${pool.activeLanes}`);
-  }
-
-  const rootInit = await ensureGlobalRootHistory(poolId, pool, ROOT_EPOCH_INTERVAL);
-  if (rootInit.created) {
-    console.log(
-      `  InitRootHistory (Tag 4) confirmed: sig=${rootInit.tx.signature} slot=${rootInit.tx.slot} cu=${rootInit.tx.cu}`,
-    );
-    results.txs.initRootHistory = rootInit.tx;
-  } else {
-    console.log(
-      `  GlobalRootHistory ready: slotCount=${rootInit.history.slotCount} epochCount=${rootInit.history.epochCount} epochInterval=${rootInit.history.epochInterval}`,
-    );
-  }
-
-  const wsolAtaRes = await ensureAtaExists(vaultAuthPda, WSOL_MINT, CLASSIC_TOKEN_PROGRAM_ID);
-  if (wsolAtaRes.created) {
-    console.log(
-      `  Created canonical vault_auth(0) WSOL ATA: ${wsolAtaRes.ata} (sig=${wsolAtaRes.tx.signature})`,
-    );
-    results.txs.createVaultWsolAta = wsolAtaRes.tx;
-  } else {
-    console.log(`  Canonical vault_auth(0) WSOL ATA ready: ${wsolAtaRes.ata}`);
-  }
-
-  // Optional UpdatePool (Tag 8) no-op params verification if signer is pool authority
-  if (pool.authority === payerStr && !INIT_ONLY) {
-    console.log('\n[1b] Verifying UpdatePool (Tag 8, params no-op)...');
-    const updIx = buildUpdatePoolInstruction({
-      programId: PROGRAM_ID,
-      signer: payerStr,
-      poolId,
-      action: {
-        kind: 'params',
-        noteRentFee: pool.noteRentFee,
-        nfRentFee: pool.nfRentFee,
-      },
-    });
-    const updRes = await sendV1([updIx], CU_LIMIT_OPEN_PAGE);
-    console.log(`  UpdatePool confirmed: sig=${updRes.signature} slot=${updRes.slot} cu=${updRes.cu}`);
-    results.txs.updatePool = updRes;
-  }
-
-  if (INIT_ONLY) {
-    console.log('\n=== INIT SUMMARY JSON ===');
-    console.log(JSON.stringify(results, (_, v) => (typeof v === 'bigint' ? v.toString() : v), 2));
-    return;
-  }
-
-  // Load WASM Groth16 prover
-  const wasmPath = path.join(ROOT, 'packages', 'sdk', 'wasm', 'audren_circuits.wasm');
-  const prover = await AudrenWasmProver.init({ wasmBytes: readFileSync(wasmPath) });
-
-  // Fresh ephemeral test wallets for this empirical run
-  const alice = deriveKeysFromSeed(new Uint8Array(randomBytes(32)));
-  const bob = deriveKeysFromSeed(new Uint8Array(randomBytes(32)));
-  console.log(`  Alice aud1 address: ${alice.address}`);
-  console.log(`  Bob   aud1 address: ${bob.address}`);
-  const depositAmount = 5_000_000n; // 0.005 SOL
-
-  // 2. Unified Deposit (Tag 3, DEPOSIT_FLAG_NATIVE_SOL) into Lane 0 with inline auto-OpenPage
-  const depositLane = 0;
-  const [lane0Raw] = await fetchBatch([deriveLanePdaSync(poolId, depositLane, PROGRAM_ID).address]);
-  const lane0 = decodeLaneHeader(lane0Raw);
-  const depPages = await planLanePages(poolId, depositLane, lane0.nextLeaf, lane0.nfCount, 1, 0);
-  const depPaymentId = new Uint8Array(randomBytes(14));
-  const depMemo = encryptSelfNoteMemo(
-    alice.nkBytes,
-    new Uint8Array(randomBytes(32)),
-    depositAmount,
-    wsolMintBytes,
-    depPaymentId,
-  );
-  const depOwner = deriveStealthOwner(alice.spendPk, depMemo.tweak);
   const depIx = buildDepositInstruction({
     programId: PROGRAM_ID,
-    depositor: payerStr,
-    poolId,
-    laneId: depositLane,
-    subPageSeq: depPages.subSeq,
-    rootPageSeq: depPages.rootSeq,
-    memoPageSeq: depPages.memoSeq,
+    depositor: payerPubkey,
+    poolId: 0,
+    mint: WSOL_MINT,
+    sourceAccount: payerPubkey,
+    vaultAta: vaultWsolAta,
+    tokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
+    amount: depositAmt,
+    userPre,
+    memo106: encDep.memoEntry,
+    kemCt: encDep.kemCt,
     nativeSol: true,
-    rollover: {
-      nextSubSeq: depPages.nextSubSeq,
-      nextMemoSeq: depPages.nextMemoSeq,
-    },
-    amount: depositAmount,
-    stealthOwner: depOwner,
-    blinding: depMemo.blinding,
-    memo: depMemo.memo,
+    bundleSeq: roll0.bundleSeq,
+    subrootSeq: roll0.subrootSeq,
+    memoSeq: roll0.memoSeq,
+    kemSeq: roll0.kemSeq,
+    nextBundleSeq: roll0.nextBundleSeq,
+    nextMemoSeq: roll0.nextMemoSeq,
+    nextKemSeq: roll0.nextKemSeq,
   });
-  const depCu = recommendedDepositCuLimit({ openPageCount: depPages.autoOpenIxs.length });
-  console.log(
-    `\n[2] Executing live Deposit (0.005 Native SOL -> SyncNative WSOL, Tag 3, autoOpen=${depPages.autoOpenIxs.length}, cuLimit=${depCu})...`,
+  const depositTx = await sendV1Tx(
+    [...open0, depIx],
+    recommendedDepositCuLimit({ openPageCount: open0.length }) + 40_000,
+    'Deposit Native SOL + X-Wing (0x12)',
   );
-  const depRes = await sendV1([...depPages.autoOpenIxs, depIx], depCu);
-  console.log(
-    `  Deposit (Native SOL) confirmed: sig=${depRes.signature} slot=${depRes.slot} cu=${depRes.cu} wire=${depRes.wireBytes}B`,
+
+  // 3. Sync Alice store via ordinary RPC & prove private Transact (0x14): 0.012 SOL to Bob (X-Wing) + 0.008 SOL change to Alice
+  const aliceStore = new CompactWalletStore(0);
+  await syncUntilCaughtUp(aliceStore, aliceFvk);
+  const aliceNote = aliceStore.unspentNotes(WSOL_BYTES).at(-1);
+  if (!aliceNote) throw new Error('Alice did not discover deposited X-Wing note');
+
+  const tree1 = await fetchTreeState(RPC_URL, 0, PROGRAM_ID, { commitment: 'confirmed' });
+  const roots1 = await fetchGlobalRootHistory(RPC_URL, 0, PROGRAM_ID, { commitment: 'confirmed' });
+  const { snapshot: snap1, paths: paths1 } = aliceStore.buildWitnessesFromTreeAndRoots(
+    [aliceNote],
+    tree1.raw,
+    roots1,
   );
-  results.txs.depositNativeSol = depRes;
-
-  // 2b. Optional SPL / Token-2022 Deposit (Tag 3) when configured
-  if (SPL_MINT) {
-    console.log(`\n[2b] Executing live SPL / Token-2022 Deposit (${SPL_MINT}, amount=${SPL_AMOUNT}, Tag 3)...`);
-    const mintInfo = await rpc('getAccountInfo', [SPL_MINT, { encoding: 'base64', commitment: 'confirmed' }]);
-    if (!mintInfo?.value) throw new Error(`Configured --spl-mint ${SPL_MINT} does not exist on ${CLUSTER}`);
-    const tokenProgram =
-      mintInfo.value.owner === TOKEN_2022_PROGRAM_ID
-        ? TOKEN_2022_PROGRAM_ID
-        : CLASSIC_TOKEN_PROGRAM_ID;
-    await ensureAtaExists(vaultAuthPda, SPL_MINT, tokenProgram);
-    const depositorAta = deriveAssociatedTokenAddressSync(payerStr, SPL_MINT, tokenProgram).address;
-    const [lane0NowRaw] = await fetchBatch([deriveLanePdaSync(poolId, depositLane, PROGRAM_ID).address]);
-    const lane0Now = decodeLaneHeader(lane0NowRaw);
-    const splPages = await planLanePages(poolId, depositLane, lane0Now.nextLeaf, lane0Now.nfCount, 1, 0);
-    const splMemo = encryptNoteMemo(
-      bob.viewPk,
-      new Uint8Array(randomBytes(32)),
-      SPL_AMOUNT,
-      base58Decode(SPL_MINT),
-    );
-    const splOwner = deriveStealthOwner(bob.spendPk, splMemo.tweak);
-    const splDepIx = buildDepositInstruction({
-      programId: PROGRAM_ID,
-      depositor: payerStr,
-      poolId,
-      laneId: depositLane,
-      subPageSeq: splPages.subSeq,
-      rootPageSeq: splPages.rootSeq,
-      memoPageSeq: splPages.memoSeq,
-      nativeSol: false,
-      mint: SPL_MINT,
-      sourceAccount: depositorAta,
-      tokenProgram,
-      rollover: {
-        nextSubSeq: splPages.nextSubSeq,
-        nextMemoSeq: splPages.nextMemoSeq,
-      },
-      amount: SPL_AMOUNT,
-      stealthOwner: splOwner,
-      blinding: splMemo.blinding,
-      memo: splMemo.memo,
-    });
-    const splDepCu = recommendedDepositCuLimit({
-      hasTransferHook: tokenProgram === TOKEN_2022_PROGRAM_ID,
-      openPageCount: splPages.autoOpenIxs.length,
-    });
-    const splDepRes = await sendV1([...splPages.autoOpenIxs, splDepIx], splDepCu);
-    console.log(
-      `  Deposit (SPL/T22) confirmed: sig=${splDepRes.signature} slot=${splDepRes.slot} cu=${splDepRes.cu} cuLimit=${splDepCu}`,
-    );
-    results.txs.depositSpl = splDepRes;
-  }
-
-  // 3. Zero-indexer ordinary-RPC CompactWalletStore sync + immediate GlobalRootHistory fetch (zero crank!)
-  console.log('\n[3] Syncing Alice CompactWalletStore & fetching GlobalRootHistory (instant spendability, 0 crank tx)...');
-  const aliceStore = new CompactWalletStore(poolId);
-  await syncCompactStoreWithRpc({
+  const wsolAsset = deriveAssetId(WSOL_BYTES);
+  const sendAmt = 12_000_000n;
+  const changeAmt = aliceNote.amount - sendAmt;
+  const outBob = encryptNoteMemo(bob.fullAddress, sendAmt, WSOL_BYTES);
+  const outAlice = encryptSelfNoteMemo(aliceFvk, changeAmt, WSOL_BYTES);
+  const memos2 = new Uint8Array(2 * MEMO_ENTRY_WIRE_LEN);
+  memos2.set(outBob.memoEntry, 0);
+  memos2.set(outAlice.memoEntry, MEMO_ENTRY_WIRE_LEN);
+  const ctxPriv = computeTransactCtxHash({
     programId: PROGRAM_ID,
-    fetchBatch,
-    store: aliceStore,
-    fvk: exportFullViewingKey(alice),
-  });
-  const unspent1 = aliceStore.unspentNotes();
-  if (unspent1.length !== 1 || unspent1[0].amount !== depositAmount) {
-    throw new Error(`Expected 1 unspent note of ${depositAmount}, found ${unspent1.length}`);
-  }
-  const note0 = unspent1[0];
-  if (!bytesEqual(note0.paymentId, depPaymentId)) {
-    throw new Error('Decrypted note0 paymentId mismatch');
-  }
-  const root1 = await fetchAndSelectRootSnapshot(poolId, [
-    { laneId: note0.laneId, leafIndex: note0.leafIndex },
-  ]);
-  console.log(
-    `  Discovered Alice note: lane=${note0.laneId} leaf=${note0.leafIndex} amount=${note0.amount} (14 B paymentId verified)`,
-  );
-  console.log(
-    `  Selected GlobalRootHistory snapshot: commitment=${root1.commitment} ring=${ringName(root1.snapshot.ringKind)} idx=${root1.snapshot.ringIdx} slot=${root1.snapshot.slot}`,
-  );
-
-  // 4. Transact Private Transfer (Tag 5, ASSET_MODE_PRIVATE, 192 B BN254 Groth16)
-  console.log('\n[4] Reconstructing witness & proving Transact Private Transfer (Tag 5, 192 B Groth16 in WASM)...');
-  const w1 = await reconstructWitness({
-    programId: PROGRAM_ID,
-    fetchBatch,
-    poolId,
-    rootHistory: root1.history,
-    rootSnapshot: root1.snapshot,
-    laneId: note0.laneId,
-    leafIdx: note0.leafIndex,
-    nk: alice.nkBytes,
-  });
-  const transferLane = 1;
-  const [lane1Raw] = await fetchBatch([deriveLanePdaSync(poolId, transferLane, PROGRAM_ID).address]);
-  const lane1 = decodeLaneHeader(lane1Raw);
-  const trPages = await planLanePages(poolId, transferLane, lane1.nextLeaf, lane1.nfCount, 2, 1);
-
-  const sendAmt = 2_000_000n;
-  const changeAmt = depositAmount - sendAmt; // 3_000_000n
-  const assetWsol = deriveAssetId(wsolMintBytes);
-  const bobPaymentId = new Uint8Array(randomBytes(14));
-  const mBob = encryptNoteMemo(
-    bob.viewPk,
-    new Uint8Array(randomBytes(32)),
-    sendAmt,
-    wsolMintBytes,
-    bobPaymentId,
-  );
-  const bobOwner = deriveStealthOwner(bob.spendPk, mBob.tweak);
-  const mCh = encryptSelfNoteMemo(alice.nkBytes, new Uint8Array(randomBytes(32)), changeAmt, wsolMintBytes);
-  const chOwner = deriveStealthOwner(alice.spendPk, mCh.tweak);
-  const trMemos = new Uint8Array(mBob.memo.byteLength + mCh.memo.byteLength);
-  trMemos.set(mBob.memo, 0);
-  trMemos.set(mCh.memo, mBob.memo.byteLength);
-
-  const trCtx = computeTransactCtxHash({
-    programId: PROGRAM_ID,
-    poolId,
-    outLaneId: transferLane,
+    poolId: 0,
+    vkId: VK_ID_DEFAULT,
     outputMask: 0b011,
+    kemMask: 0b001,
     assetMode: ASSET_MODE_PRIVATE,
-    unwrapWsol: false,
-    recipient: null,
-    relayerFeeRecipient: null,
-    publicAssetId: new Uint8Array(32),
-    publicAmountOut: 0n,
-    relayerFeeAmount: 0n,
-    memosBytes: trMemos,
+    memosBytes: memos2,
   });
 
-  const t0 = performance.now();
-  const trProof = prover.proveJoinsplit({
-    superRoot: w1.superRoot,
-    txAssetId: assetWsol,
-    publicAssetId: 0n,
-    publicAmountOut: 0n,
-    relayerFeeAmount: 0n,
-    ctxHash: trCtx,
-    omitNf1: true,
-    inputs: [
-      {
-        isDummy: false,
-        spendSk: alice.spendSk,
-        tweak: frFromBeBytesStrict(note0.tweak),
-        assetId: assetWsol,
-        amount: note0.amount,
-        blinding: frFromBeBytesStrict(note0.blinding),
-        merklePath: w1.path,
-      },
-      dummyInputWitness(alice.spendSk, assetWsol, randomFr()),
-    ],
-    outputs: [
-      { stealthOwner: bobOwner, assetId: assetWsol, amount: sendAmt, blinding: mBob.blinding },
-      { stealthOwner: chOwner, assetId: assetWsol, amount: changeAmt, blinding: mCh.blinding },
-      dummyOutputWitness(assetWsol, randomFr()),
-    ],
-  });
-  console.log(`  WASM Groth16 proof generated in ${Math.round(performance.now() - t0)} ms (${trProof.proof192.byteLength} B)`);
-
-  const trIx = buildTransactInstruction({
-    programId: PROGRAM_ID,
-    payer: payerStr,
-    poolId,
-    rootRingKind: w1.rootRingKind,
-    rootRingIdx: w1.rootRingIdx,
-    outLaneId: transferLane,
-    outSubSeq: trPages.subSeq,
-    outRootSeq: trPages.rootSeq,
-    outMemoSeq: trPages.memoSeq,
-    outNfSeq: trPages.nfSeq,
-    rollover: {
-      nextSubSeq: trPages.nextSubSeq,
-      nextMemoSeq: trPages.nextMemoSeq,
-      nextNfSeq: trPages.nextNfSeq,
-    },
-    outputMask: 0b011,
-    assetMode: ASSET_MODE_PRIVATE,
-    proof192: trProof.proof192,
-    nf0: trProof.nf0,
-    nf1: trProof.nf1,
-    cm0: trProof.cm0,
-    cm1: trProof.cm1,
-    cm2: trProof.cm2,
-    publicAmountOut: 0n,
-    relayerFeeAmount: 0n,
-    memosBytes: trMemos,
-  });
-  if (!trIx.accounts[2].isWritable) {
-    throw new Error('Expected writable GlobalRootHistory on outputMask != 0 Transact');
-  }
-  const trCu = recommendedTransactCuLimit({
-    assetMode: ASSET_MODE_PRIVATE,
-    outputMask: 0b011,
-    openPageCount: trPages.autoOpenIxs.length,
-  });
-  const trRes = await sendV1([...trPages.autoOpenIxs, trIx], trCu);
-  console.log(
-    `  Transact Private Transfer confirmed: sig=${trRes.signature} slot=${trRes.slot} cu=${trRes.cu} cuLimit=${trCu} wire=${trRes.wireBytes}B`,
-  );
-  results.txs.transfer = trRes;
-
-  // 5. Immediate resync of Alice & Bob CompactWalletStore (zero crank!)
-  console.log('\n[5] Immediately resyncing Alice & Bob CompactWalletStore (verifying NullifierPage spend & instant root update)...');
-  await syncCompactStoreWithRpc({
-    programId: PROGRAM_ID,
-    fetchBatch,
-    store: aliceStore,
-    fvk: exportFullViewingKey(alice),
-  });
-  const aliceUnspent2 = aliceStore.unspentNotes();
-  if (aliceUnspent2.length !== 1 || aliceUnspent2[0].amount !== changeAmt) {
-    throw new Error(`Expected Alice to have 1 unspent change note (${changeAmt}), got ${aliceUnspent2.length}`);
-  }
-  const bobStore = new CompactWalletStore(poolId);
-  await syncCompactStoreWithRpc({
-    programId: PROGRAM_ID,
-    fetchBatch,
-    store: bobStore,
-    fvk: exportFullViewingKey(bob),
-  });
-  const bobWsolNotes = bobStore.unspentNotes().filter((n) => bytesEqual(n.mint, wsolMintBytes));
-  if (bobWsolNotes.length !== 1 || bobWsolNotes[0].amount !== sendAmt) {
-    throw new Error(`Expected Bob to receive 1 WSOL note (${sendAmt}), got ${bobWsolNotes.length}`);
-  }
-  if (!bytesEqual(bobWsolNotes[0].paymentId, bobPaymentId)) {
-    throw new Error('Decrypted Bob note paymentId mismatch');
-  }
-  console.log(
-    `  CompactWalletStore verified: Alice spent note0 & holds ${changeAmt} change; Bob discovered ${sendAmt} shielded note + paymentId!`,
-  );
-
-  // 6. Transact Public Withdraw Full Exit with WITHDRAW_FLAG_UNWRAP_WSOL (Tag 5, outputMask=0, read-only roots)
-  console.log(
-    '\n[6] Proving & executing live Transact Full-Exit Withdraw + WITHDRAW_FLAG_UNWRAP_WSOL (Tag 5, read-only roots)...',
-  );
-  const noteChange = aliceUnspent2[0];
-  const root2 = await fetchAndSelectRootSnapshot(poolId, [
-    { laneId: noteChange.laneId, leafIndex: noteChange.leafIndex },
-  ]);
-  console.log(
-    `  Selected GlobalRootHistory snapshot: commitment=${root2.commitment} ring=${ringName(root2.snapshot.ringKind)} idx=${root2.snapshot.ringIdx} slot=${root2.snapshot.slot}`,
-  );
-  const w2 = await reconstructWitness({
-    programId: PROGRAM_ID,
-    fetchBatch,
-    poolId,
-    rootHistory: root2.history,
-    rootSnapshot: root2.snapshot,
-    laneId: noteChange.laneId,
-    leafIdx: noteChange.leafIndex,
-    nk: alice.nkBytes,
-  });
-  const withdrawLane = 2;
-  const [lane2Raw] = await fetchBatch([deriveLanePdaSync(poolId, withdrawLane, PROGRAM_ID).address]);
-  const lane2 = decodeLaneHeader(lane2Raw);
-  const wdPages = await planLanePages(poolId, withdrawLane, lane2.nextLeaf, lane2.nfCount, 0, 1);
-
-  const wdCtx = computeTransactCtxHash({
-    programId: PROGRAM_ID,
-    poolId,
-    outLaneId: withdrawLane,
-    outputMask: 0,
-    assetMode: ASSET_MODE_PUBLIC,
-    unwrapWsol: true,
-    recipient: payerStr,
-    relayerFeeRecipient: null,
-    publicAssetId: frToBeBytes(assetWsol),
-    publicAmountOut: changeAmt,
-    relayerFeeAmount: 0n,
-    memosBytes: new Uint8Array(0),
-  });
-  const t1 = performance.now();
-  const wdProof = prover.proveJoinsplit({
-    superRoot: w2.superRoot,
-    txAssetId: assetWsol,
-    publicAssetId: assetWsol,
-    publicAmountOut: changeAmt,
-    relayerFeeAmount: 0n,
-    ctxHash: wdCtx,
-    omitNf1: true,
-    inputs: [
-      {
-        isDummy: false,
-        spendSk: alice.spendSk,
-        tweak: frFromBeBytesStrict(noteChange.tweak),
-        assetId: assetWsol,
-        amount: noteChange.amount,
-        blinding: frFromBeBytesStrict(noteChange.blinding),
-        merklePath: w2.path,
-      },
-      dummyInputWitness(alice.spendSk, assetWsol, randomFr()),
-    ],
-    outputs: [
-      dummyOutputWitness(assetWsol, randomFr()),
-      dummyOutputWitness(assetWsol, randomFr()),
-      dummyOutputWitness(assetWsol, randomFr()),
-    ],
-  });
-  console.log(`  WASM Groth16 withdraw proof generated in ${Math.round(performance.now() - t1)} ms`);
-
-  const wdIx = buildTransactInstruction({
-    programId: PROGRAM_ID,
-    payer: payerStr,
-    poolId,
-    rootRingKind: w2.rootRingKind,
-    rootRingIdx: w2.rootRingIdx,
-    outLaneId: withdrawLane,
-    outSubSeq: wdPages.subSeq,
-    outRootSeq: wdPages.rootSeq,
-    outMemoSeq: wdPages.memoSeq,
-    outNfSeq: wdPages.nfSeq,
-    rollover: {
-      nextSubSeq: wdPages.nextSubSeq,
-      nextMemoSeq: wdPages.nextMemoSeq,
-      nextNfSeq: wdPages.nextNfSeq,
-    },
-    outputMask: 0,
-    assetMode: ASSET_MODE_PUBLIC,
-    unwrapWsol: true,
-    publicOutflow: { mint: WSOL_MINT, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID },
-    proof192: wdProof.proof192,
-    nf0: wdProof.nf0,
-    nf1: wdProof.nf1,
-    cm0: wdProof.cm0,
-    cm1: wdProof.cm1,
-    cm2: wdProof.cm2,
-    publicAmountOut: changeAmt,
-    relayerFeeAmount: 0n,
-    recipient: payerStr,
-    memosBytes: new Uint8Array(0),
-  });
-  if (wdIx.accounts[2].isWritable) {
-    throw new Error('Expected read-only GlobalRootHistory on outputMask === 0 full-exit Transact');
-  }
-  const wdCu = recommendedTransactCuLimit({
-    assetMode: ASSET_MODE_PUBLIC,
-    outputMask: 0,
-    openPageCount: wdPages.autoOpenIxs.length,
-  });
-  const wdRes = await sendV1([...wdPages.autoOpenIxs, wdIx], wdCu);
-  console.log(
-    `  Transact Withdraw (Unwrap WSOL -> Native SOL) confirmed: sig=${wdRes.signature} slot=${wdRes.slot} cu=${wdRes.cu} cuLimit=${wdCu} wire=${wdRes.wireBytes}B`,
-  );
-  results.txs.withdrawUnwrapSol = wdRes;
-
-  // 7. Optional ExecViaEscrow (Tag 6) Jupiter Swap on Mainnet
-  if (WITH_SWAP && CLUSTER === 'mainnet') {
-    const swapOutMint = process.env.AUDREN_E2E_SWAP_OUT_MINT || MAINNET_USDC_MINT;
-    const escrowShard = 0;
-    const swapLane = 3;
-    const escrowPda = deriveEscrowPdaSync(poolId, escrowShard, PROGRAM_ID).address;
-    console.log(`\n[7] Executing live ExecViaEscrow Jupiter Swap (Tag 6, WSOL -> ${swapOutMint}, shard=${escrowShard})...`);
-
-    const { ata: vaultInAta } = await ensureAtaExists(vaultAuthPda, WSOL_MINT, CLASSIC_TOKEN_PROGRAM_ID);
-    const { ata: vaultOutAta } = await ensureAtaExists(vaultAuthPda, swapOutMint, CLASSIC_TOKEN_PROGRAM_ID);
-    const { ata: escrowInAta } = await ensureAtaExists(escrowPda, WSOL_MINT, CLASSIC_TOKEN_PROGRAM_ID);
-    const { ata: escrowOutAta } = await ensureAtaExists(escrowPda, swapOutMint, CLASSIC_TOKEN_PROGRAM_ID);
-
-    const bobNote = bobWsolNotes[0];
-    const root3 = await fetchAndSelectRootSnapshot(poolId, [
-      { laneId: bobNote.laneId, leafIndex: bobNote.leafIndex },
-    ]);
-    const w3 = await reconstructWitness({
-      programId: PROGRAM_ID,
-      fetchBatch,
-      poolId,
-      rootHistory: root3.history,
-      rootSnapshot: root3.snapshot,
-      laneId: bobNote.laneId,
-      leafIdx: bobNote.leafIndex,
-      nk: bob.nkBytes,
-    });
-    const [lane3Raw] = await fetchBatch([deriveLanePdaSync(poolId, swapLane, PROGRAM_ID).address]);
-    const lane3 = decodeLaneHeader(lane3Raw);
-    const swPages = await planLanePages(poolId, swapLane, lane3.nextLeaf, lane3.nfCount, 1, 1);
-
-    const { quote, swap } = await fetchJupiterSwapRoute({
-      inputMint: WSOL_MINT,
-      outputMint: swapOutMint,
-      amount: bobNote.amount,
-      slippageBps: 200,
-      escrowAddress: escrowPda,
-    });
-    const minAmountOut = (BigInt(quote.otherAmountThreshold || quote.outAmount) * 95n) / 100n;
-    const outMintBytes = base58Decode(swapOutMint);
-    const assetOut = deriveAssetId(outMintBytes);
-    const dyn = prepareDynamicSelfNoteMemo(bob.nkBytes, new Uint8Array(randomBytes(32)));
-    const swapOutOwner = frToBeBytes(deriveStealthOwner(bob.spendPk, dyn.tweak));
-    const swapOutBlinding = frToBeBytes(dyn.blinding);
-    const routerIxData = fromBase64(swap.swapInstruction.data);
-    const routerAccounts = swap.swapInstruction.accounts;
-
-    const execCtx = computeExecCtxHash({
-      programId: PROGRAM_ID,
-      poolId,
-      outLaneId: swapLane,
-      escrowShard,
-      changeMask: 0,
-      feeOnOutput: false,
-      assetIn: frToBeBytes(assetWsol),
-      amountIn: bobNote.amount,
+  const prover = await AudrenWasmProver.init();
+  try {
+    const proof1 = prover.prove({
+      peaks: snap1.peaks.map(frFromBeBytesStrict),
+      txAssetId: wsolAsset,
+      publicAssetId: 0n,
+      publicAmountOut: 0n,
       relayerFeeAmount: 0n,
-      relayerFeeRecipient: null,
-      assetOut: frToBeBytes(assetOut),
-      minAmountOut,
-      routerProg: swap.swapInstruction.programId,
-      routerAccounts,
-      payer: payerStr,
-      escrowInAta,
-      escrowOutAta,
-      vaultInAta,
-      vaultOutAta,
-      outStealthOwner: swapOutOwner,
-      outBlinding: swapOutBlinding,
-      dynMemoHead: dyn.dynHead34,
-      dynMemoMask: dyn.dynMask72,
-      routerIxData,
-      changeMemos: new Uint8Array(0),
-    });
-
-    const t2 = performance.now();
-    const swProof = prover.proveJoinsplit({
-      superRoot: w3.superRoot,
-      txAssetId: assetWsol,
-      publicAssetId: assetWsol,
-      publicAmountOut: bobNote.amount,
-      relayerFeeAmount: 0n,
-      ctxHash: execCtx,
+      ctxHash: ctxPriv,
       omitNf1: true,
       inputs: [
-        {
-          isDummy: false,
-          spendSk: bob.spendSk,
-          tweak: frFromBeBytesStrict(bobNote.tweak),
-          assetId: assetWsol,
-          amount: bobNote.amount,
-          blinding: frFromBeBytesStrict(bobNote.blinding),
-          merklePath: w3.path,
-        },
-        dummyInputWitness(bob.spendSk, assetWsol, randomFr()),
+        toInputWitness(alice.spendSk, wsolAsset, aliceNote, paths1[0]),
+        dummyInputWitness(alice.spendSk, wsolAsset, 0x1111n),
       ],
       outputs: [
-        dummyOutputWitness(assetWsol, randomFr()),
-        dummyOutputWitness(assetWsol, randomFr()),
-        dummyOutputWitness(assetWsol, randomFr()),
+        {
+          isActive: true,
+          stealthOwner: frFromBeBytesStrict(outBob.stealthOwner),
+          assetId: wsolAsset,
+          amount: sendAmt,
+          blinding: frFromBeBytesStrict(outBob.blinding),
+        },
+        {
+          isActive: true,
+          stealthOwner: frFromBeBytesStrict(outAlice.stealthOwner),
+          assetId: wsolAsset,
+          amount: changeAmt,
+          blinding: frFromBeBytesStrict(outAlice.blinding),
+        },
+        dummyOutputWitness(wsolAsset),
       ],
     });
-    console.log(`  WASM Groth16 swap proof generated in ${Math.round(performance.now() - t2)} ms`);
-
-    const execIx = buildExecViaEscrowInstruction({
+    const roll1 = computePageRollovers({
+      tree: tree1.header,
+      numBundles: 1,
+      numSiblings: 1,
+      numMemos: 2,
+      numKems: 1,
+      numNfs: 1,
+    });
+    const open1 = await buildFundedAutoOpenPages(tree1.header, {
+      numBundles: 1,
+      numSiblings: 1,
+      numMemos: 2,
+      numKems: 1,
+      numNfs: 1,
+    });
+    const txPrivIx = buildTransactInstruction({
       programId: PROGRAM_ID,
-      payer: payerStr,
-      poolId,
-      rootRingKind: w3.rootRingKind,
-      rootRingIdx: w3.rootRingIdx,
-      outLaneId: swapLane,
-      outSubSeq: swPages.subSeq,
-      outRootSeq: swPages.rootSeq,
-      outMemoSeq: swPages.memoSeq,
-      outNfSeq: swPages.nfSeq,
-      escrowShard,
-      changeMask: 0,
-      feeOnOutput: false,
-      inLeg: { mint: WSOL_MINT, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID },
-      outLeg: { mint: swapOutMint, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID },
-      relayerFeeAmount: 0n,
-      rollover: {
-        nextSubSeq: swPages.nextSubSeq,
-        nextMemoSeq: swPages.nextMemoSeq,
-        nextNfSeq: swPages.nextNfSeq,
-      },
-      proof192: swProof.proof192,
-      nf0: swProof.nf0,
-      nf1: swProof.nf1,
-      cm0: swProof.cm0,
-      cm1: swProof.cm1,
-      cm2: swProof.cm2,
-      amountIn: bobNote.amount,
-      minAmountOut,
-      outStealthOwner: swapOutOwner,
-      outBlinding: swapOutBlinding,
-      dynMemoHead: dyn.dynHead34,
-      dynMemoMask: dyn.dynMask72,
-      routerProg: swap.swapInstruction.programId,
-      routerIxData,
-      routerAccounts,
-      changeMemos: new Uint8Array(0),
+      payer: payerPubkey,
+      poolId: 0,
+      vkId: VK_ID_DEFAULT,
+      outputMask: 0b011,
+      kemMask: 0b001,
+      rootRingKind: snap1.ringKind,
+      rootRingIdx: snap1.ringIdx,
+      proof192: proof1.proof192,
+      nf0: proof1.nf0,
+      nf1: proof1.nf1,
+      cm0: proof1.cm0,
+      cm1: proof1.cm1,
+      cm2: proof1.cm2,
+      bInner: proof1.bInner,
+      memos: [outBob.memoEntry, outAlice.memoEntry],
+      kemCts: [outBob.kemCt],
+      bundleSeq: roll1.bundleSeq,
+      siblingSeq: roll1.siblingSeq,
+      subrootSeq: roll1.subrootSeq,
+      memoSeq: roll1.memoSeq,
+      nfPageSeq: roll1.nfSeq,
+      kemSeq: roll1.kemSeq,
+      nextBundleSeq: roll1.nextBundleSeq,
+      nextSiblingSeq: roll1.nextSiblingSeq,
+      nextMemoSeq: roll1.nextMemoSeq,
+      nextKemSeq: roll1.nextKemSeq,
+      nextNfSeq: roll1.nextNfSeq,
     });
-    const swCu = recommendedExecViaEscrowCuLimit({
-      routerCuLimit: 600_000,
-      openPageCount: swPages.autoOpenIxs.length,
-    });
-    const swRes = await sendV1([...swPages.autoOpenIxs, execIx], swCu);
-    console.log(
-      `  ExecViaEscrow Jupiter Swap confirmed: sig=${swRes.signature} slot=${swRes.slot} cu=${swRes.cu} cuLimit=${swCu} wire=${swRes.wireBytes}B`,
+    const privateTransferTx = await sendV1Tx(
+      [...open1, txPrivIx],
+      recommendedTransactCuLimit({ assetMode: ASSET_MODE_PRIVATE, outputMask: 0b011, openPageCount: open1.length }) + 40_000,
+      'Transact Private Transfer (0x14)',
     );
-    results.txs.execViaEscrowSwap = swRes;
 
-    // Immediate post-swap resync + root history verification (zero crank!)
-    await syncCompactStoreWithRpc({
-      programId: PROGRAM_ID,
-      fetchBatch,
-      store: bobStore,
-      fvk: exportFullViewingKey(bob),
-    });
-    const bobOutNotes = bobStore.unspentNotes().filter((n) => bytesEqual(n.mint, outMintBytes));
-    if (bobOutNotes.length !== 1 || bobOutNotes[0].amount < minAmountOut) {
-      throw new Error(`Expected Bob to discover swapped output note >= ${minAmountOut}, found ${bobOutNotes.length}`);
+    // 4. Bob & Alice full-exit WSOL unwrap back to payer: record ONLY this run's exact transfer outputs
+    // (`proof1.cm0` for Bob, `proof1.cm1` for Alice) in `withdrawalReceipts` so retries after an interrupted
+    // run never inflate the receipt total above `depositAmt`; sweep any leftover prior-run dust separately.
+    const withdrawalReceipts = [];
+    const sweptPriorReceipts = [];
+    for (const [label, keys, fvk, store, expectedCm] of [
+      ['Bob X-Wing Full Exit', bob, bobFvk, new CompactWalletStore(0), proof1.cm0],
+      ['Alice Change Full Exit', alice, aliceFvk, aliceStore, proof1.cm1],
+    ]) {
+      await syncUntilCaughtUp(store, fvk);
+      const notes = store.unspentNotes(WSOL_BYTES);
+      const runNote = notes.find((n) => bytesEqual(n.commitment, expectedCm));
+      if (!runNote) throw new Error(`${label}: expected run output note not found after PrivateTransfer`);
+      const orderedNotes = [runNote, ...notes.filter((n) => n !== runNote)];
+      for (const note of orderedNotes) {
+        const isCurrentRunNote = note === runNote;
+        const tr = await fetchTreeState(RPC_URL, 0, PROGRAM_ID, { commitment: 'confirmed' });
+        const rt = await fetchGlobalRootHistory(RPC_URL, 0, PROGRAM_ID, { commitment: 'confirmed' });
+        const { snapshot, paths } = store.buildWitnessesFromTreeAndRoots([note], tr.raw, rt);
+        const ctxOut = computeTransactCtxHash({
+          programId: PROGRAM_ID,
+          poolId: 0,
+          vkId: VK_ID_DEFAULT,
+          outputMask: 0,
+          kemMask: 0,
+          assetMode: ASSET_MODE_PUBLIC,
+          unwrapWsol: true,
+          recipientKey: payerPubkey,
+          relayerFeeKey: new Uint8Array(32),
+          publicAssetId: frToBeBytes(wsolAsset),
+          publicAmountOut: note.amount,
+          relayerFeeAmount: 0n,
+          memosBytes: new Uint8Array(0),
+        });
+        const proof = prover.prove({
+          peaks: snapshot.peaks.map(frFromBeBytesStrict),
+          txAssetId: wsolAsset,
+          publicAssetId: wsolAsset,
+          publicAmountOut: note.amount,
+          relayerFeeAmount: 0n,
+          ctxHash: ctxOut,
+          omitNf1: true,
+          inputs: [
+            toInputWitness(keys.spendSk, wsolAsset, note, paths[0]),
+            dummyInputWitness(keys.spendSk, wsolAsset, 0x2222n),
+          ],
+          outputs: [
+            dummyOutputWitness(wsolAsset),
+            dummyOutputWitness(wsolAsset),
+            dummyOutputWitness(wsolAsset),
+          ],
+        });
+        const roll = computePageRollovers({
+          tree: tr.header,
+          numBundles: 0,
+          numSiblings: 0,
+          numMemos: 0,
+          numKems: 0,
+          numNfs: 1,
+        });
+        const openWd = await buildFundedAutoOpenPages(tr.header, {
+          numBundles: 0,
+          numSiblings: 0,
+          numMemos: 0,
+          numKems: 0,
+          numNfs: 1,
+        });
+        const wdIx = buildTransactInstruction({
+          programId: PROGRAM_ID,
+          payer: payerPubkey,
+          poolId: 0,
+          vkId: VK_ID_DEFAULT,
+          outputMask: 0,
+          kemMask: 0,
+          rootRingKind: snapshot.ringKind,
+          rootRingIdx: snapshot.ringIdx,
+          proof192: proof.proof192,
+          nf0: proof.nf0,
+          nf1: proof.nf1,
+          cm0: proof.cm0,
+          cm1: proof.cm1,
+          cm2: proof.cm2,
+          bInner: proof.bInner,
+          publicAmountOut: note.amount,
+          relayerFeeAmount: 0n,
+          memos: [],
+          kemCts: [],
+          bundleSeq: roll.bundleSeq,
+          siblingSeq: roll.siblingSeq,
+          subrootSeq: roll.subrootSeq,
+          memoSeq: roll.memoSeq,
+          nfPageSeq: roll.nfSeq,
+          nextNfSeq: roll.nextNfSeq,
+          publicOutflow: {
+            mint: WSOL_MINT,
+            vaultAta: vaultWsolAta,
+            tokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
+            recipient: payerPubkey,
+            unwrapWsol: true,
+          },
+        });
+        const wdTx = await sendV1Tx(
+          [...openWd, wdIx],
+          recommendedTransactCuLimit({
+            assetMode: ASSET_MODE_PUBLIC,
+            outputMask: 0,
+            openPageCount: openWd.length,
+          }) + 40_000,
+          `${isCurrentRunNote ? label : `${label} (Prior Dust Sweep)`} (0x14 WSOL Unwrap)`,
+        );
+        const nf0Pda = deriveNullifierPdaSync(0, proof.nf0, PROGRAM_ID).address;
+        // OpenPage (0x11) canonical account layout: [0]=payer, [1]=pool, [2]=tree, [3]=rent_vault, [4]=page, [5]=system.
+        const openPagePdas = openWd.map((ix) => ix.accounts[4]?.pubkey).filter((p) => typeof p === 'string');
+        const verifiedWd = await verifyFinalizedWithdrawalReceipt(
+          wdTx.signature,
+          vaultWsolAta,
+          payerPubkey,
+          note.amount,
+          nf0Pda,
+          openPagePdas,
+          label,
+        );
+        const entry = {
+          label,
+          signature: wdTx.signature,
+          slot: verifiedWd.slot || wdTx.slot,
+          recipient: payerPubkey,
+          nf0Pda,
+          openPagePdas,
+          amountLamports: note.amount.toString(),
+          vaultDeltaLamports: verifiedWd.vaultDeltaLamports,
+          authorizedRentPaidLamports: verifiedWd.authorizedRentPaidLamports,
+          recipientNetBeforeRentLamports: verifiedWd.recipientNetBeforeRentLamports,
+          exactRecipientCreditLamports: verifiedWd.exactRecipientCreditLamports,
+        };
+        if (isCurrentRunNote) {
+          withdrawalReceipts.push(entry);
+        } else {
+          sweptPriorReceipts.push(entry);
+        }
+      }
     }
-    const root4 = await fetchAndSelectRootSnapshot(poolId, [
-      { laneId: bobOutNotes[0].laneId, leafIndex: bobOutNotes[0].leafIndex },
-    ]);
-    console.log(
-      `  CompactWalletStore verified: Bob discovered dynamic AUD1DYN1 output note (${bobOutNotes[0].amount} base units of ${swapOutMint}), immediately spendable via ${ringName(root4.snapshot.ringKind)}[${root4.snapshot.ringIdx}]!`,
-    );
-  } else if (WITH_SWAP) {
-    console.log('\n[7] Skipping --with-swap (Jupiter live swap requires --cluster mainnet).');
-  }
+    if (withdrawalReceipts.length !== 2) {
+      throw new Error(`Expected exactly 2 finalized withdrawal receipts (Bob + Alice), got ${withdrawalReceipts.length}`);
+    }
 
-  console.log('\n=== SUMMARY JSON ===');
-  console.log(JSON.stringify(results, (_, v) => (typeof v === 'bigint' ? v.toString() : v), 2));
+    // 5. ArchiveRoot (0x19) permanent 128 B RootCheckpoint on the active slot_ring tip after withdrawals
+    // (full outputMask=0 exits spend nullifiers without appending commitments, so cp.rootSlot reflects
+    // the privateTransfer commitment slot while cp.archivedSlot >= maxWithdrawSlot).
+    const rtFinal = await fetchGlobalRootHistory(RPC_URL, 0, PROGRAM_ID, { commitment: 'finalized' });
+    const slotIdx = rtFinal.slotCursor;
+    const slotEntry = rtFinal.slotRing[slotIdx];
+    const checkpointPda = deriveRootCheckpointPdaSync(
+      0,
+      rtFinal.vkId,
+      slotEntry.aGlobal,
+      rtFinal.latestSha256Root,
+      PROGRAM_ID,
+    ).address;
+    const archIx = buildArchiveRootInstruction({
+      programId: PROGRAM_ID,
+      payer: payerPubkey,
+      poolId: 0,
+      vkId: rtFinal.vkId,
+      ringKind: ROOT_RING_SLOT,
+      ringIdx: slotIdx,
+      expectedAGlobal: slotEntry.aGlobal,
+      expectedSha256Root: rtFinal.latestSha256Root,
+    });
+    const archiveTx = await sendV1Tx([archIx], CU_LIMIT_ARCHIVE_ROOT + 20_000, 'ArchiveRoot (0x19)');
+
+    let commitSha = null;
+    try {
+      commitSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).trim();
+    } catch {
+      commitSha = null;
+    }
+    let sourceSha256 = null;
+    try {
+      const stampJson = JSON.parse(
+        execFileSync(
+          'python3',
+          [path.join(ROOT, 'scripts', 'build-sbf.py'), '--manifest-path', path.join(ROOT, 'program', 'Cargo.toml'), '--check', path.join(ROOT, 'target', 'deploy', 'audren.so')],
+          { cwd: ROOT, encoding: 'utf8' },
+        ),
+      );
+      if (typeof stampJson?.source_sha256 === 'string' && /^[0-9a-f]{64}$/.test(stampJson.source_sha256)) {
+        sourceSha256 = stampJson.source_sha256;
+      }
+    } catch {
+      sourceSha256 = null;
+    }
+    if (!sourceSha256) {
+      // Compute canonical source_sha256 directly over Cargo.toml + program/ + crates/audren-core/
+      sourceSha256 = execFileSync(
+        'python3',
+        [
+          '-c',
+          'import hashlib, pathlib, sys; root=pathlib.Path(sys.argv[1]).resolve(); files=[]; ' +
+            'files.append(root/"Cargo.toml") if (root/"Cargo.toml").is_file() else None; ' +
+            '[files.append(b/n) for b in (root/"program", root/"crates"/"audren-core") for n in ("Cargo.toml","Cargo.lock","build.rs") if (b/n).is_file()]; ' +
+            '[files.append(p) for b in (root/"program", root/"crates"/"audren-core") if (b/"src").is_dir() for p in sorted((b/"src").rglob("*.rs")) if p.is_file()]; ' +
+            'h=hashlib.sha256(); [h.update(p.relative_to(root).as_posix().encode()+b"\\x00"+p.read_bytes()+b"\\x00") for p in sorted(set(files))]; print(h.hexdigest())',
+          ROOT,
+        ],
+        { cwd: ROOT, encoding: 'utf8' },
+      ).trim();
+    }
+    const receipt = {
+      version: 1,
+      cluster: CLUSTER,
+      commitSha,
+      sourceSha256,
+      genesisHash: CLUSTER === 'mainnet' ? MAINNET_GENESIS_HASH : DEVNET_GENESIS_HASH,
+      programId: PROGRAM_ID,
+      programDataLastDeployedSlot: programDataLastDeployedSlot.toString(),
+      payer: payerPubkey,
+      deposit: {
+        signature: depositTx.signature,
+        slot: depositTx.slot,
+        amountLamports: depositAmt.toString(),
+      },
+      privateTransfer: {
+        signature: privateTransferTx.signature,
+        slot: privateTransferTx.slot,
+        sendAmountLamports: sendAmt.toString(),
+        changeAmountLamports: changeAmt.toString(),
+      },
+      withdrawals: withdrawalReceipts,
+      ...(sweptPriorReceipts.length > 0 ? { sweptPriorWithdrawals: sweptPriorReceipts } : {}),
+      archiveRoot: {
+        signature: archiveTx.signature,
+        slot: archiveTx.slot,
+        checkpointPda,
+        rootSlot: slotEntry.slot.toString(),
+        vkId: rtFinal.vkId,
+        ringKind: ROOT_RING_SLOT,
+      },
+    };
+    const receiptJson = `${JSON.stringify(receipt, null, 2)}\n`;
+    mkdirSync(path.dirname(RECEIPT_OUT_PATH), { recursive: true });
+    writeFileSync(RECEIPT_OUT_PATH, receiptJson, { mode: 0o600 });
+    if (CLUSTER === 'devnet') {
+      const devnetSmokePath = path.join(ROOT, 'target', 'deploy', 'devnet-e2e-receipt.json');
+      mkdirSync(path.dirname(devnetSmokePath), { recursive: true });
+      if (path.resolve(RECEIPT_OUT_PATH) !== path.resolve(devnetSmokePath)) {
+        writeFileSync(devnetSmokePath, receiptJson, { mode: 0o600 });
+      }
+    }
+    console.log(`[${CLUSTER}] Wrote finalized smoke receipt to ${RECEIPT_OUT_PATH}`);
+    console.log(`[${CLUSTER}] ALL Audren v2 live cluster E2E steps PASSED 100%!`);
+  } finally {
+    prover.dispose();
+  }
 }
 
 main().catch((err) => {
-  console.error(err);
+  const msg = (err instanceof Error ? err.message : String(err)).replace(/https?:\/\/\S+/gi, '[redacted-url]');
+  console.error(`Error: ${msg}`);
   process.exit(1);
 });

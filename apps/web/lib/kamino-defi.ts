@@ -1,9 +1,8 @@
 /**
  * Canonical Mainnet Kamino Lending (`KLend2g3c…`) & Kamino Prime USDC Yield Vault (`KvauGMsp…`)
- * instruction builders for single-transaction atomic `ExecViaEscrow` (`Tag 6`) execution.
+ * instruction builders for single-transaction atomic `ExecViaEscrow` (`Tag 0x15`) execution.
  *
- * All addresses and Anchor discriminators match verified Solana Mainnet IDLs and confirmed
- * `ExecViaEscrow` settlements (`4CWAS6Ae…` for Kamino Lending, `58owZkFX…` for Kamino Vault).
+ * All addresses and Anchor discriminators match verified Solana Mainnet IDLs.
  */
 
 import {

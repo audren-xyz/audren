@@ -10,7 +10,7 @@ export const metadata: Metadata = {
   openGraph: {
     title: 'Solana Privacy SDKs: TypeScript, Rust, Swift & Kotlin · Audren',
     description:
-      'Apache-2.0 TypeScript (@audren-xyz/sdk), Rust, Swift, and Kotlin SDKs with local BN254 Groth16 proving, zero-indexer RPC sync, and Codama/Anchor IDLs.',
+      'Apache-2.0 TypeScript (@audren-xyz/sdk@2.0.0), Rust, Swift, and Kotlin SDKs with local BLS12-381 Groth16 proving, 1-tx X-Wing hybrid PQ memos, zero-indexer RPC sync, and Codama/Anchor IDLs.',
     url: 'https://audren.xyz/developers/',
     siteName: 'Audren',
     type: 'website',
@@ -36,7 +36,7 @@ const DEVELOPERS_JSON_LD = jsonLdScript({
       '@type': 'HowTo',
       name: 'Integrate Private Payments & Shielded DeFi on Solana with @audren-xyz/sdk',
       description:
-        'Install @audren-xyz/sdk, sync CompactWalletStore over ordinary Solana RPC with zero custom indexers, generate local BN254 Groth16 proofs, and submit directly or through any optional audren-gateway/v1 fee-payer.',
+        'Install @audren-xyz/sdk@2.0.0, sync CompactWalletStore over ordinary Solana RPC with zero custom indexers, generate local BLS12-381 Groth16 proofs, and submit directly or through any optional audren-gateway/v1 fee-payer.',
       tool: [
         { '@type': 'HowToTool', name: '@audren-xyz/sdk (npm)' },
         { '@type': 'HowToTool', name: 'Ordinary Solana RPC endpoint' },
@@ -52,13 +52,13 @@ const DEVELOPERS_JSON_LD = jsonLdScript({
           '@type': 'HowToStep',
           position: 2,
           name: 'Sync CompactWalletStore over ordinary Solana RPC',
-          text: 'Run syncCompactStoreWithRpc over standard getMultipleAccounts calls until !res.incomplete, with zero custom indexer or Forester infrastructure.',
+          text: 'Run syncCompactWalletStoreRpc over standard getMultipleAccounts calls until res.fullyCaughtUp, with zero custom indexer or Forester infrastructure.',
         },
         {
           '@type': 'HowToStep',
           position: 3,
-          name: 'Prove locally with BN254 Groth16 and submit',
-          text: 'Reconstruct witnesses via reconstructWitnessesForNotes, generate a 192 B Groth16 proof in AudrenWasmProver, and submit via Direct Self-Pay, a funded burner wallet, or any optional audren-gateway/v1 endpoint.',
+          name: 'Prove locally with BLS12-381 Groth16 and submit',
+          text: 'Reconstruct witnesses via store.buildWitnessesFromTreeAndRoots, generate a 192 B Groth16 proof in AudrenWasmProver, and submit via Direct Self-Pay, a funded burner wallet, or any optional audren-gateway/v1 endpoint.',
         },
       ],
     },

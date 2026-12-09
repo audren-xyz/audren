@@ -5,12 +5,12 @@ import { breadcrumbList, jsonLdScript, pageAlternates } from '@/lib/seo'
 export const metadata: Metadata = {
   title: 'Privacy Model, Vault Encryption & Metadata Boundaries',
   description:
-    'Exact Audren privacy boundaries: AES-256-GCM nk-v2 local scan storage, Rendezvous HRW RPC privacy, public deposit/exit/DeFi legs, and Gateway metadata.',
+    'Exact Audren privacy boundaries: AES-256-GCM nk-pq1 local scan storage, Rendezvous HRW RPC privacy, public deposit/exit/DeFi legs, and Gateway metadata.',
   alternates: pageAlternates('https://audren.xyz/privacy/'),
   openGraph: {
     title: 'Privacy Model, Vault Encryption & Metadata Boundaries · Audren',
     description:
-      'Local AES-256-GCM nk-v2 storage, public transaction boundaries, and RPC/aggregator/Gateway metadata disclosures for Audren on Solana.',
+      'Local AES-256-GCM nk-pq1 storage, public transaction boundaries, and RPC/aggregator/Gateway metadata disclosures for Audren on Solana.',
     url: 'https://audren.xyz/privacy/',
     siteName: 'Audren',
     type: 'website',

@@ -1,0 +1,1474 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { inspect } from 'node:util';
+
+import {
+  ASSET_MODE_PRIVATE,
+  ASSET_MODE_PUBLIC,
+  AUDREN_DEFAULT_DEVNET_GATEWAY_URL,
+  AUDREN_DEFAULT_GATEWAY_URL,
+  AUDREN_PROGRAM_ID,
+  BN_OFF_BUNDLES,
+  BUNDLE_KIND_DEPOSIT,
+  BUNDLE_MAGIC,
+  BUNDLE_PAGE_LEN,
+  CLASSIC_TOKEN_PROGRAM_ID,
+  CU_LIMIT_ROTATE_VK,
+  MEMO_CT_LEN,
+  MEMO_INDEX_NONE,
+  MEMO_MAGIC,
+  MEMO_META_LEN,
+  MEMO_PAGE_LEN,
+  MM_OFF_CIPHERTEXTS,
+  MM_OFF_EPHEMERAL_PKS,
+  MM_OFF_METAS,
+  MM_OFF_VIEW_TAGS,
+  OPEN_PAGE_KIND_BUNDLE,
+  OPEN_PAGE_KIND_KEM,
+  OPEN_PAGE_KIND_MEMO,
+  OPEN_PAGE_KIND_NULLIFIER,
+  OPEN_PAGE_KIND_SIBLING,
+  OPEN_PAGE_KIND_SUBROOT,
+  PAUSE_HARD_FREEZE,
+  PAUSE_SOFT,
+  PG_OFF_COUNT,
+  PG_OFF_MAGIC,
+  PG_OFF_PAGE_SEQ,
+  PG_OFF_POOL_ID,
+  PG_OFF_VERSION,
+  PROTOCOL_VERSION,
+  ROOT_HISTORY_LEN,
+  ROOTS_MAGIC,
+  RT_OFF_EPOCH_COUNT,
+  RT_OFF_EPOCH_CURSOR,
+  RT_OFF_EPOCH_INTERVAL,
+  RT_OFF_EPOCH_RING,
+  RT_OFF_LATEST_SHA256_ROOT,
+  RT_OFF_LATEST_SLOT,
+  RT_OFF_MAGIC,
+  RT_OFF_POOL_ID,
+  RT_OFF_SLOT_COUNT,
+  RT_OFF_SLOT_CURSOR,
+  RT_OFF_SLOT_RING,
+  RT_OFF_STABLE_EPOCH_ID,
+  RT_OFF_STABLE_SLOT,
+  RT_OFF_VERSION,
+  RT_OFF_VK_ID,
+  SOLANA_TX_V1_MAX_SIZE,
+  SOLANA_TX_V1_PREFIX,
+  TAG_ARCHIVE_ROOT,
+  TAG_DEPOSIT,
+  TAG_EXEC_VIA_ESCROW,
+  TAG_INIT_POOL,
+  TAG_OPEN_PAGE,
+  TAG_REGISTER_KEM_KEY,
+  TAG_SET_PAUSED,
+  TAG_TRANSACT,
+  TAG_TRIP_SOUNDNESS_CANARY,
+  TAG_UPDATE_POOL,
+  TOKEN_2022_PROGRAM_ID,
+  TREE_MAGIC,
+  TREE_STATE_LEN,
+  TR_OFF_DIGITS,
+  TR_OFF_LIVE_PEAKS,
+  TR_OFF_MAGIC,
+  TR_OFF_NEXT_BUNDLE,
+  TR_OFF_NEXT_MEMO,
+  TR_OFF_POOL_ID,
+  TR_OFF_STABLE_BUNDLE_INDEX,
+  TR_OFF_STABLE_DIGITS,
+  TR_OFF_STABLE_PEAKS,
+  TR_OFF_VERSION,
+  VK_ID_DEFAULT,
+  WSOL_MINT,
+  XWING_CT_LEN,
+  AudrenGatewayClient,
+  AudrenGatewayError,
+  AudrenSwapRouter,
+  CompactWalletStore,
+  RedundantForest,
+  base58Decode,
+  base58Encode,
+  bech32mDecodeBytes,
+  buildArchiveRootInstruction,
+  buildAutoOpenPageInstructions,
+  buildDepositInstruction,
+  buildExecViaEscrowInstruction,
+  buildInitPoolInstruction,
+  buildOpenPageInstruction,
+  buildRegisterKemKeyInstruction,
+  buildSetPausedInstruction,
+  buildTransactInstruction,
+  buildTripSoundnessCanaryInstruction,
+  buildUpdatePoolInstruction,
+  compileV1Message,
+  computeAGlobalCompressed,
+  computeDepositBundle,
+  computeDepositUserPre,
+  computePageRollovers,
+  computeRootCheckpointSeedHash,
+  computeSafeMaxRouterAccounts,
+  createBloxrouteSwapAdapter,
+  createOkxSwapAdapter,
+  createTitanSwapAdapter,
+  decodeGlobalRootHistory,
+  deriveAssetId,
+  deriveDefiSessionKeypair,
+  deriveEscrowPdaSync,
+  deriveKeysFromSeed,
+  deriveRootsPdaSync,
+  deriveSubrootPdaSync,
+  deriveTreePdaSync,
+  encodeMemoMeta,
+  encodePaymentId,
+  encryptNoteMemo,
+  encryptSelfChangeWithXWingPadding,
+  encryptSelfNoteMemo,
+  exportFullViewingKey,
+  formatPaymentId,
+  frFromBeBytesStrict,
+  frToBeBytes,
+  inspectToken2022SelfPaySafety,
+  parseAudrenAddress,
+  parseAudrenPaymentUri,
+  parseToken2022TransferFeeConfig,
+  parseToken2022TransferHook,
+  planConsolidationPairs,
+  planKemKeyRegistryLookup,
+  planMultiNoteSpend,
+  prepareExecViaEscrowAction,
+  recommendedRotateVkCuLimit,
+  selectHrwPageDecoys,
+  selectInputNotes,
+  serializeV1Transaction,
+  syncCompactWalletStore,
+  timelockHashLoosenVaultGuard,
+  timelockHashRotateVk,
+  timelockHashUnpause,
+  toPubkeyBytes,
+  toV1Instruction,
+  tryDecryptMemoEntry,
+  validateXWingPublicKey,
+} from '../dist/index.js';
+import { createBrowserProverClient } from '../dist/worker-entry.js';
+
+const WSOL_BYTES = base58Decode(WSOL_MINT);
+const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+const ascii = new TextEncoder();
+
+const mkPubkey = (fill) => base58Encode(new Uint8Array(32).fill(fill));
+
+test('All 10 v2 instructions (0x10..=0x19), timelock hashes, constant-shape 2-capsule X-Wing + OpenPage Tx v1 <= 4,096 B', () => {
+  const payer = mkPubkey(0x01);
+  const authority = mkPubkey(0x02);
+  const alice = deriveKeysFromSeed(new Uint8Array(32).fill(0x11));
+  const bob = deriveKeysFromSeed(new Uint8Array(32).fill(0x22));
+  const aliceFvk = exportFullViewingKey(alice);
+
+  // 0x10 InitPool (separate feePayer & authority + ProgramData for Pool #0)
+  const initIx = buildInitPoolInstruction({
+    feePayer: payer,
+    authority,
+    poolId: 0,
+    rootEpochInterval: 32n,
+    noteRentFee: 1_500_000n,
+    nfRentFee: 500_000n,
+    kemRentFee: 6_000_000n,
+    timelockDelaySlots: 216_000n,
+    programData: mkPubkey(0x03),
+    upgradeAuthoritySigner: authority,
+  });
+  assert.equal(initIx.data[0], TAG_INIT_POOL);
+  assert.equal(initIx.accounts[0].pubkey, payer);
+  assert.equal(initIx.accounts[initIx.accounts.length - 1].pubkey, authority);
+  assert.equal(initIx.accounts[initIx.accounts.length - 1].isSigner, true);
+
+  // 0x11 OpenPage across all 6 page kinds
+  for (const kind of [
+    OPEN_PAGE_KIND_BUNDLE,
+    OPEN_PAGE_KIND_SIBLING,
+    OPEN_PAGE_KIND_SUBROOT,
+    OPEN_PAGE_KIND_MEMO,
+    OPEN_PAGE_KIND_KEM,
+    OPEN_PAGE_KIND_NULLIFIER,
+  ]) {
+    const ix = buildOpenPageInstruction({ payer, pageKind: kind, poolId: 0, pageSeq: 1n, maxPayerDeficit: 0n });
+    assert.equal(ix.data[0], TAG_OPEN_PAGE);
+  }
+
+  // 0x12 Deposit (Native SOL + X-Wing capsule)
+  const encBob = encryptNoteMemo(bob.fullAddress, 5_000_000n, WSOL_BYTES);
+  const depUserPre = frToBeBytes(
+    computeDepositUserPre(frFromBeBytesStrict(encBob.stealthOwner), frFromBeBytesStrict(encBob.blinding)),
+  );
+  const depIx = buildDepositInstruction({
+    depositor: payer,
+    poolId: 0,
+    mint: WSOL_MINT,
+    sourceAccount: payer,
+    vaultAta: mkPubkey(0x04),
+    bundleSeq: 0n,
+    subrootSeq: 0n,
+    memoSeq: 0n,
+    kemSeq: 0n,
+    nativeSol: true,
+    amount: 5_000_000n,
+    userPre: depUserPre,
+    memo106: encBob.memoEntry,
+    kemCt: encBob.kemCt,
+  });
+  assert.equal(depIx.data[0], TAG_DEPOSIT);
+
+  // 0x13 RegisterKemKey
+  const regIx = buildRegisterKemKeyInstruction({ payer, xwingPk: alice.xwingPk });
+  assert.equal(regIx.data[0], TAG_REGISTER_KEM_KEY);
+  assert.equal(regIx.data.byteLength, 1 + 1216);
+
+  // Constant-shape 2-capsule X-Wing self-change padding (2,240 B KEM + 192 B proof + simultaneous OpenPage rollovers <= 4,096 B!)
+  const paddedSelf = encryptSelfChangeWithXWingPadding(alice.fullAddress, 1_000_000n, WSOL_BYTES);
+  assert.equal(paddedSelf.kemCt.byteLength, XWING_CT_LEN);
+  const decPadded = tryDecryptMemoEntry(aliceFvk, paddedSelf.memoEntry, paddedSelf.kemCt, false, false);
+  assert.ok(decPadded);
+  assert.equal(decPadded.amount, 1_000_000n);
+
+  const tx2Cap = buildTransactInstruction({
+    payer,
+    poolId: 0,
+    vkId: VK_ID_DEFAULT,
+    rootRingKind: 0,
+    rootRingIdx: 0,
+    bundleSeq: 0n,
+    siblingSeq: 0n,
+    subrootSeq: 0n,
+    memoSeq: 0n,
+    kemSeq: 0n,
+    nfPageSeq: 0n,
+    nextBundleSeq: 1n,
+    nextSiblingSeq: 1n,
+    nextMemoSeq: 1n,
+    nextKemSeq: 1n,
+    nextNfSeq: 1n,
+    outputMask: 0b011,
+    kemMask: 0b011,
+    proof192: new Uint8Array(192).fill(0x11),
+    nf0: new Uint8Array(32).fill(0x21),
+    nf1: new Uint8Array(32).fill(0x22),
+    cm0: new Uint8Array(32).fill(0x31),
+    cm1: new Uint8Array(32).fill(0x32),
+    cm2: new Uint8Array(32),
+    bInner: new Uint8Array(32).fill(0x41),
+    memos: [encBob.memoEntry, paddedSelf.memoEntry],
+    kemCts: [encBob.kemCt, paddedSelf.kemCt],
+  });
+  assert.equal(tx2Cap.data[0], TAG_TRANSACT);
+
+  // Compile worst-case 2-capsule X-Wing Transact + 4 simultaneous OpenPage pre-ix into Solana Transaction v1 (0x81)!
+  const openIxs = [
+    OPEN_PAGE_KIND_BUNDLE,
+    OPEN_PAGE_KIND_SIBLING,
+    OPEN_PAGE_KIND_MEMO,
+    OPEN_PAGE_KIND_KEM,
+  ].map((k) => buildOpenPageInstruction({ payer, pageKind: k, poolId: 0, pageSeq: 1n, maxPayerDeficit: 0n }));
+  const v1Msg = compileV1Message({
+    feePayer: base58Decode(payer),
+    recentBlockhash: new Uint8Array(32).fill(0x99),
+    instructions: [...openIxs, tx2Cap].map(toV1Instruction),
+    config: { computeUnitLimit: 820_000 },
+  });
+  const wireTx = serializeV1Transaction(v1Msg, [new Uint8Array(64).fill(0x77)]);
+  assert.equal(wireTx[0], SOLANA_TX_V1_PREFIX);
+  assert.ok(
+    wireTx.byteLength <= SOLANA_TX_V1_MAX_SIZE,
+    `Worst-case 2-capsule X-Wing + 4 OpenPages tx (${wireTx.byteLength} B) exceeded 4,096 B!`,
+  );
+
+  // 0x15 ExecViaEscrow
+  const routerProg = mkPubkey(0x55);
+  const execIx = buildExecViaEscrowInstruction({
+    payer,
+    poolId: 0,
+    vkId: VK_ID_DEFAULT,
+    rootRingKind: 0,
+    rootRingIdx: 0,
+    escrowShard: 0,
+    bundleSeq: 0n,
+    siblingSeq: 0n,
+    subrootSeq: 0n,
+    memoSeq: 0n,
+    nfPageSeq: 0n,
+    changeMask: 0,
+    mintIn: WSOL_MINT,
+    vaultInAta: mkPubkey(0x05),
+    escrowInSlot: mkPubkey(0x06),
+    tokenProgIn: CLASSIC_TOKEN_PROGRAM_ID,
+    mintOut: USDC_MINT,
+    vaultOutAta: mkPubkey(0x07),
+    escrowOutSlot: mkPubkey(0x08),
+    tokenProgOut: CLASSIC_TOKEN_PROGRAM_ID,
+    routerProgram: routerProg,
+    routerAccounts: [{ pubkey: deriveEscrowPdaSync(0, 0).address, isSigner: false, isWritable: true }],
+    routerIxData: new Uint8Array([1, 2, 3]),
+    proof192: new Uint8Array(192).fill(0x11),
+    nf0: new Uint8Array(32).fill(0x21),
+    nf1: new Uint8Array(32),
+    cm0: new Uint8Array(32),
+    cm1: new Uint8Array(32),
+    execPre: new Uint8Array(32).fill(0x31),
+    outPre: new Uint8Array(32).fill(0x32),
+    rfdPre: new Uint8Array(32),
+    amountIn: 1_000_000n,
+    minAmountOut: 900_000n,
+    relayerFeeAmount: 0n,
+    outStealthOwner: encBob.stealthOwner,
+    outBlinding: encBob.blinding,
+    dynMemoHead: new Uint8Array(34).fill(0x41),
+    dynMask72: new Uint8Array(72).fill(0x42),
+    changeMemos: [],
+  });
+  assert.equal(execIx.data[0], TAG_EXEC_VIA_ESCROW);
+
+  // 0x16 SetPaused, 0x17 UpdatePool (RotateVk + timelock hashes), 0x18 Canary, 0x19 ArchiveRoot
+  const pauseIx = buildSetPausedInstruction({ signer: authority, poolId: 0, pauseLevel: PAUSE_HARD_FREEZE });
+  assert.equal(pauseIx.data[0], TAG_SET_PAUSED);
+  assert.equal(buildSetPausedInstruction({ signer: authority, poolId: 0, pauseLevel: PAUSE_SOFT }).data[0], TAG_SET_PAUSED);
+
+  const rotateHash = timelockHashRotateVk(0, 1);
+  assert.equal(rotateHash.byteLength, 32);
+  assert.equal(timelockHashUnpause(0, 0).byteLength, 32);
+  assert.equal(
+    timelockHashLoosenVaultGuard({ poolId: 0, mint: WSOL_MINT, maxOutflow: 100n, windowSlots: 1000n, maxSingleTx: 50n })
+      .byteLength,
+    32,
+  );
+  assert.equal(recommendedRotateVkCuLimit(), CU_LIMIT_ROTATE_VK);
+
+  const updIx = buildUpdatePoolInstruction({
+    signer: authority,
+    poolId: 0,
+    action: { kind: 'queueTimelock', timelockKind: 4, actionHash: rotateHash },
+  });
+  assert.equal(updIx.data[0], TAG_UPDATE_POOL);
+
+  const canaryIx = buildTripSoundnessCanaryInstruction({
+    payer,
+    poolId: 0,
+    vkId: VK_ID_DEFAULT,
+    proof192: new Uint8Array(192).fill(0xaa),
+  });
+  assert.equal(canaryIx.data[0], TAG_TRIP_SOUNDNESS_CANARY);
+
+  const archIx = buildArchiveRootInstruction({
+    payer,
+    poolId: 0,
+    vkId: VK_ID_DEFAULT,
+    ringKind: 1,
+    ringIdx: 0,
+    expectedAGlobal: new Uint8Array(48).fill(0x80),
+    expectedSha256Root: new Uint8Array(32).fill(0xbb),
+  });
+  assert.equal(archIx.data[0], TAG_ARCHIVE_ROOT);
+
+  // Auto-OpenPage lookahead & rollovers
+  const treeStub = {
+    nextBundleIndex: 318n,
+    nextSiblingIndex: 52n,
+    subrootCount: 0n,
+    nextMemoIndex: 79n,
+    nextKemIndex: 8n,
+    nfCount: 599n,
+    digits: new Uint8Array(26),
+  };
+  const rollovers = computePageRollovers({
+    tree: treeStub,
+    numBundles: 1,
+    numSiblings: 1,
+    numMemos: 2,
+    numKems: 2,
+    numNfs: 2,
+  });
+  assert.equal(rollovers.nextMemoSeq, 1n);
+  assert.equal(rollovers.nextKemSeq, 1n);
+  assert.equal(rollovers.nextNfSeq, 1n);
+  const autoOpens = buildAutoOpenPageInstructions({
+    payer,
+    poolId: 0,
+    tree: treeStub,
+    numBundles: 1,
+    numSiblings: 1,
+    numMemos: 2,
+    numKems: 2,
+    numNfs: 2,
+  });
+  assert.ok(autoOpens.length >= 3);
+});
+
+test('CompactWalletStore, syncCompactWalletStore, HRW decoys & wallet-planner (v2 unified pool)', async () => {
+  const alice = deriveKeysFromSeed(new Uint8Array(32).fill(0x33));
+  const fvk = exportFullViewingKey(alice);
+  const wsolAsset = deriveAssetId(WSOL_BYTES);
+  const forest = new RedundantForest();
+  const amounts = [100_000n, 300_000n, 500_000n];
+
+  const bundlePage = new Uint8Array(BUNDLE_PAGE_LEN);
+  bundlePage.set(ascii.encode(BUNDLE_MAGIC), PG_OFF_MAGIC);
+  bundlePage[PG_OFF_VERSION] = PROTOCOL_VERSION;
+  new DataView(bundlePage.buffer).setUint16(PG_OFF_COUNT, amounts.length, true);
+  new DataView(bundlePage.buffer).setUint32(PG_OFF_POOL_ID, 0, true);
+  new DataView(bundlePage.buffer).setBigUint64(PG_OFF_PAGE_SEQ, 0n, true);
+
+  const memoPage = new Uint8Array(MEMO_PAGE_LEN);
+  memoPage.set(ascii.encode(MEMO_MAGIC), PG_OFF_MAGIC);
+  memoPage[PG_OFF_VERSION] = PROTOCOL_VERSION;
+  new DataView(memoPage.buffer).setUint16(PG_OFF_COUNT, amounts.length, true);
+  new DataView(memoPage.buffer).setUint32(PG_OFF_POOL_ID, 0, true);
+  new DataView(memoPage.buffer).setBigUint64(PG_OFF_PAGE_SEQ, 0n, true);
+
+  for (let i = 0; i < amounts.length; i++) {
+    const enc = encryptSelfNoteMemo(fvk, amounts[i], WSOL_BYTES);
+    const leaf = computeDepositBundle(
+      computeDepositUserPre(frFromBeBytesStrict(enc.stealthOwner), frFromBeBytesStrict(enc.blinding)),
+      wsolAsset,
+      amounts[i],
+      BigInt(i),
+    );
+    forest.append(leaf);
+    bundlePage.set(frToBeBytes(leaf), BN_OFF_BUNDLES + i * 32);
+    memoPage.set(enc.memoEntry.subarray(0, 2), MM_OFF_VIEW_TAGS + i * 2);
+    memoPage.set(enc.memoEntry.subarray(2, 34), MM_OFF_EPHEMERAL_PKS + i * 32);
+    memoPage.set(enc.memoEntry.subarray(34, 34 + MEMO_CT_LEN), MM_OFF_CIPHERTEXTS + i * MEMO_CT_LEN);
+    memoPage.set(
+      encodeMemoMeta({
+        bundleIndex: i,
+        siblingIndex: MEMO_INDEX_NONE,
+        kemIndex: MEMO_INDEX_NONE,
+        bundleKind: BUNDLE_KIND_DEPOSIT,
+        slotInBundle: 0,
+        flags: 0,
+      }),
+      MM_OFF_METAS + i * MEMO_META_LEN,
+    );
+  }
+
+  const treeRaw = new Uint8Array(TREE_STATE_LEN);
+  treeRaw.set(ascii.encode(TREE_MAGIC), TR_OFF_MAGIC);
+  treeRaw[TR_OFF_VERSION] = PROTOCOL_VERSION;
+  const tdv = new DataView(treeRaw.buffer);
+  tdv.setUint32(TR_OFF_POOL_ID, 0, true);
+  tdv.setBigUint64(TR_OFF_NEXT_BUNDLE, BigInt(amounts.length), true);
+  tdv.setBigUint64(TR_OFF_NEXT_MEMO, BigInt(amounts.length), true);
+  tdv.setBigUint64(TR_OFF_STABLE_BUNDLE_INDEX, BigInt(amounts.length), true);
+  treeRaw.set(forest.digits, TR_OFF_DIGITS);
+  treeRaw.set(forest.digits, TR_OFF_STABLE_DIGITS);
+  for (let i = 0; i < forest.peaks.length; i++) {
+    const b = frToBeBytes(forest.peaks[i]);
+    treeRaw.set(b, TR_OFF_LIVE_PEAKS + i * 32);
+    treeRaw.set(b, TR_OFF_STABLE_PEAKS + i * 32);
+  }
+
+  const aGlobal = computeAGlobalCompressed(forest.peaks);
+  const shaRoot = new Uint8Array(32).fill(0x55);
+  const rootsRaw = new Uint8Array(ROOT_HISTORY_LEN);
+  rootsRaw.set(ascii.encode(ROOTS_MAGIC), RT_OFF_MAGIC);
+  rootsRaw[RT_OFF_VERSION] = PROTOCOL_VERSION;
+  rootsRaw[RT_OFF_VK_ID] = VK_ID_DEFAULT;
+  const rdv = new DataView(rootsRaw.buffer);
+  rdv.setUint32(RT_OFF_POOL_ID, 0, true);
+  rdv.setUint16(RT_OFF_SLOT_CURSOR, 0, true);
+  rdv.setUint16(RT_OFF_EPOCH_CURSOR, 0, true);
+  rdv.setUint16(RT_OFF_SLOT_COUNT, 1, true);
+  rdv.setUint16(RT_OFF_EPOCH_COUNT, 1, true);
+  rdv.setBigUint64(RT_OFF_LATEST_SLOT, 500n, true);
+  rdv.setBigUint64(RT_OFF_STABLE_EPOCH_ID, 10n, true);
+  rdv.setBigUint64(RT_OFF_STABLE_SLOT, 480n, true);
+  rdv.setBigUint64(RT_OFF_EPOCH_INTERVAL, 32n, true);
+  rootsRaw.set(shaRoot, RT_OFF_LATEST_SHA256_ROOT);
+  rootsRaw.set(aGlobal, RT_OFF_SLOT_RING);
+  rdv.setBigUint64(RT_OFF_SLOT_RING + 48, 500n, true);
+  rootsRaw.set(aGlobal, RT_OFF_EPOCH_RING);
+  rootsRaw.set(shaRoot, RT_OFF_EPOCH_RING + 48);
+  rdv.setBigUint64(RT_OFF_EPOCH_RING + 80, 10n, true);
+  rdv.setBigUint64(RT_OFF_EPOCH_RING + 88, 480n, true);
+  const roots = decodeGlobalRootHistory(rootsRaw);
+
+  const accountsMap = new Map();
+  const treeAddr = deriveTreePdaSync(0).address;
+  const rootsAddr = deriveRootsPdaSync(0).address;
+  accountsMap.set(treeAddr, treeRaw);
+  accountsMap.set(rootsAddr, rootsRaw);
+
+  const store = new CompactWalletStore(0);
+  // Also test JSON serialization + authenticateNotesWithFvk
+  store.ingestBundlePages([{ pageSeq: 0n, data: bundlePage }]);
+  const discovered = store.ingestMemoPages({
+    fvk,
+    bundlePages: [{ pageSeq: 0n, data: bundlePage }],
+    siblingPages: [],
+    memoPages: [{ pageSeq: 0n, data: memoPage }],
+    kemPages: [],
+  });
+  assert.equal(discovered, 3);
+  assert.equal(store.unspentNotes().length, 0, 'unauthenticated notes must stay hidden before authenticateNotesWithFvk');
+  assert.equal(store.authenticateNotesWithFvk(fvk, treeRaw, roots), 3);
+  assert.equal(store.balances().get(WSOL_MINT), 900_000n);
+  const rt = CompactWalletStore.fromJSON(store.toJsonString());
+  assert.equal(rt.authenticateNotesWithFvk(fvk, treeRaw, roots), 0);
+  assert.equal(rt.unspentNotes().length, 3);
+
+  // Sync via mocked batch fetcher: missing BundlePage 0 must fail closed with the exact missing-page error!
+  const syncStore = new CompactWalletStore(0);
+  await assert.rejects(
+    () =>
+      syncCompactWalletStore(
+        syncStore,
+        fvk,
+        async (addrs) => addrs.map((a) => accountsMap.get(a) ?? null),
+        { privacyMode: 'direct' },
+      ),
+    /BundlePage 0 missing/,
+  );
+
+  // Concurrent reset during head RPC fetch must abort the stale scan before committing notes!
+  const resetStore = new CompactWalletStore(0);
+  let releaseHeadFetch;
+  const headFetchPaused = new Promise((resolve) => {
+    releaseHeadFetch = resolve;
+  });
+  let headFetchStarted;
+  const waitHeadFetchStarted = new Promise((resolve) => {
+    headFetchStarted = resolve;
+  });
+  const staleScanPromise = syncCompactWalletStore(
+    resetStore,
+    fvk,
+    async (addrs) => {
+      headFetchStarted();
+      await headFetchPaused;
+      return addrs.map((a) => accountsMap.get(a) ?? null);
+    },
+    { privacyMode: 'direct' },
+  );
+  await waitHeadFetchStarted;
+  resetStore.reset(5n);
+  releaseHeadFetch();
+  await assert.rejects(staleScanPromise, /reset during RPC head fetch/i);
+  assert.equal(resetStore.birthdaySlot, 5n);
+
+  // HRW decoy helpers & KemKeyRegistry lookup plan
+  const decoys = selectHrwPageDecoys({
+    decoyKey: new Uint8Array(32).fill(0x77),
+    scope: 'memo',
+    epochBucket: 1n,
+    startSeq: 0n,
+    endSeq: 50n,
+    alreadySelected: new Set([2n]),
+    targetTotal: 8,
+  });
+  assert.equal(decoys.length, 7);
+  assert.ok(!decoys.includes(2n));
+  const kemPlan = planKemKeyRegistryLookup({
+    targetKemKeyHash: alice.kemKeyHash,
+    decoyKey: new Uint8Array(32).fill(0x77),
+    decoyCount: 7,
+  });
+  assert.equal(kemPlan.addresses.length, 8);
+  assert.equal(kemPlan.addresses[kemPlan.targetIndex], kemPlan.targetPda);
+
+  // Wallet planner: economy, largest_first, excludeNullifiers, consolidation & multi-note spend
+  const unspent = store.unspentNotes(WSOL_BYTES);
+  const econ = selectInputNotes(unspent, 250_000n, { strategy: 'economy' });
+  assert.equal(econ.length, 1);
+  assert.equal(econ[0].amount, 300_000n);
+
+  const excl = selectInputNotes(unspent, 250_000n, {
+    strategy: 'economy',
+    excludeNullifiers: [econ[0].nullifier],
+  });
+  assert.equal(excl.length, 1);
+  assert.equal(excl[0].amount, 500_000n);
+
+  const pairs = planConsolidationPairs(unspent);
+  assert.equal(pairs.length, 1);
+  const multi = planMultiNoteSpend(unspent, 850_000n);
+  assert.equal(multi.status, 'needs_consolidation');
+  assert.equal(multi.totalAvailable, 900_000n);
+
+  // Unauthenticated notes must NEVER be selected by selectInputNotes
+  const unauthNotes = unspent.map((n, idx) => (idx === 0 ? { ...n, authenticated: false } : n));
+  const pickedAuthOnly = selectInputNotes(unauthNotes, 100_000n, { strategy: 'economy' });
+  assert.equal(pickedAuthOnly.length, 1);
+  assert.notEqual(pickedAuthOnly[0].nullifier, unspent[0].nullifier);
+
+  // deriveDefiSessionKeypair enforces UTF-8 byte length <= 64 (not UTF-16 code unit count)
+  assert.throws(
+    () => deriveDefiSessionKeypair(new Uint8Array(32).fill(0x11), 'é'.repeat(33)),
+    /64|byte/i,
+  );
+
+  // validateXWingPublicKey rejects an all-zero ML-KEM matrix seed rho (bytes 1152..1184)
+  const zeroRhoPk = new Uint8Array(alice.xwingPk);
+  zeroRhoPk.fill(0, 1152, 1184);
+  assert.throws(() => validateXWingPublicKey(zeroRhoPk), /rho|seed|zero/i);
+});
+
+test('Token-2022 parser, AudrenGatewayClient hardening, Swap adapters & BrowserProverClient worker lifecycle', async () => {
+  // 1. Token-2022 TransferFeeConfig + TransferHook + self-pay safety
+  const mintData = new Uint8Array(278);
+  mintData[45] = 1; // initialized
+  mintData[165] = 1; // AccountType::Mint
+  const mdv = new DataView(mintData.buffer);
+  // Extension TLV at offset 166: type = 1 (TransferFeeConfig), len = 108 (valStart = 170)
+  mdv.setUint16(166, 1, true);
+  mdv.setUint16(168, 108, true);
+  // newer_transfer_fee at 170 + 90 = 260: epoch(8)=0, maxFee(8)=50_000, bps(2)=100
+  mdv.setBigUint64(260, 0n, true);
+  mdv.setBigUint64(268, 50_000n, true);
+  mdv.setUint16(276, 100, true);
+  const fee = parseToken2022TransferFeeConfig(mintData, 10n);
+  assert.ok(fee);
+  assert.equal(fee.bps, 100n);
+  const safety = inspectToken2022SelfPaySafety(mintData, 10n);
+  assert.equal(safety.safe, true);
+  assert.equal(parseToken2022TransferHook(mintData), null);
+
+  // 2. AudrenGatewayClient URL validation, redaction, typed AudrenGatewayError & redirects
+  assert.equal(AUDREN_DEFAULT_GATEWAY_URL, 'https://gateway.audren.xyz');
+  assert.equal(AUDREN_DEFAULT_DEVNET_GATEWAY_URL, 'https://devnet-gateway.audren.xyz');
+  assert.throws(() => new AudrenGatewayClient('http://insecure.example.com'));
+  assert.throws(() => new AudrenGatewayClient('https://user:pass@gateway.audren.xyz'));
+  const gw = new AudrenGatewayClient('https://gateway.example.test', {
+    apiKey: 'secret-api-key-999',
+    bearerToken: 'secret-jwt-999',
+    fetch: async () =>
+      new Response(JSON.stringify({ error: 'rate_limited', message: 'slow down' }), {
+        status: 429,
+        headers: { 'content-type': 'application/json' },
+      }),
+  });
+  assert.ok(!JSON.stringify(gw).includes('secret-api-key-999'));
+  assert.ok(!JSON.stringify(gw).includes('secret-jwt-999'));
+  await assert.rejects(
+    () => gw.getInfo(),
+    (err) => err instanceof AudrenGatewayError && err.status === 429,
+  );
+
+  // 3. computeSafeMaxRouterAccounts (25 core v2 accounts + hasOutKem + distinctTokenPrograms)
+  assert.equal(computeSafeMaxRouterAccounts(), 44);
+  assert.equal(computeSafeMaxRouterAccounts({ hasOutKem: true }), 43);
+  assert.equal(computeSafeMaxRouterAccounts({ maxAccountsIncludesBaseAccounts: false }), 36);
+
+  // 4. prepareExecViaEscrowAction rejects forbidden Audren PDAs & non-escrow signers
+  const routerProg = mkPubkey(0x77);
+  const escrow = deriveEscrowPdaSync(0, 2).address;
+  assert.throws(
+    () =>
+      prepareExecViaEscrowAction({
+        poolId: 0,
+        shardId: 2,
+        targetProgram: routerProg,
+        inputMint: WSOL_MINT,
+        outputMint: USDC_MINT,
+        actionAccounts: [{ pubkey: deriveTreePdaSync(0).address, isSigner: false, isWritable: false }],
+      }),
+    /forbidden/i,
+  );
+  assert.throws(
+    () =>
+      prepareExecViaEscrowAction({
+        poolId: 0,
+        shardId: 2,
+        targetProgram: routerProg,
+        inputMint: WSOL_MINT,
+        outputMint: USDC_MINT,
+        actionAccounts: [{ pubkey: mkPubkey(0x88), isSigner: true, isWritable: false }],
+      }),
+    /non-escrow CPI signer/i,
+  );
+  const prepExec = prepareExecViaEscrowAction({
+    poolId: 0,
+    shardId: 2,
+    targetProgram: routerProg,
+    inputMint: WSOL_MINT,
+    outputMint: USDC_MINT,
+    actionAccounts: [{ pubkey: escrow, isSigner: true, isWritable: false }],
+  });
+  assert.equal(prepExec.routerAccounts[0].isSigner, false);
+  assert.equal(prepExec.routerAccounts[0].isWritable, true);
+
+  // 5. Multi-aggregator adapter instantiation (OKX, Titan, bloXroute) + AudrenSwapRouter
+  const okx = createOkxSwapAdapter({
+    apiKey: 'k',
+    secretKey: 's',
+    passphrase: 'p',
+  });
+  const titan = createTitanSwapAdapter({ apiKey: 't' });
+  const blox = createBloxrouteSwapAdapter({ authHeader: 'b' });
+  const router = new AudrenSwapRouter({ customAdapters: [okx, titan, blox] });
+  assert.ok(router.listProviders().length >= 3);
+
+  // 6. BrowserProverClient (@audren-xyz/sdk/worker) mock lifecycle & abort/dispose guards
+  let terminated = false;
+  const client = createBrowserProverClient({
+    createWorker: () => ({
+      onmessage: null,
+      onerror: null,
+      onmessageerror: null,
+      postMessage(msg) {
+        if (msg.type === 'warm') {
+          queueMicrotask(() => this.onmessage?.({ data: { id: msg.id, ok: true } }));
+        } else if (msg.type === 'prove') {
+          queueMicrotask(() =>
+            this.onmessage?.({
+              data: {
+                id: msg.id,
+                ok: true,
+                elapsedMs: 12,
+                result: {
+                  proof192: new Uint8Array(192),
+                  nf0: new Uint8Array(32),
+                  nf1: new Uint8Array(32),
+                  cm0: new Uint8Array(32),
+                  cm1: new Uint8Array(32),
+                  cm2: new Uint8Array(32),
+                  bInner: new Uint8Array(32),
+                  execPre: new Uint8Array(32),
+                  outPre: new Uint8Array(32),
+                  rfdPre: new Uint8Array(32),
+                },
+              },
+            }),
+          );
+        }
+      },
+      terminate() {
+        terminated = true;
+      },
+    }),
+  });
+  await client.warm();
+  const proved = await client.prove(new Uint8Array(4457));
+  assert.equal(proved.result.proof192.byteLength, 192);
+  client.dispose();
+  assert.equal(terminated, true);
+  await assert.rejects(() => client.warm(), /disposed/i);
+});
+
+test('Prover errors, gateway URL validation, X-Wing & bearer helpers never leak secrets', async () => {
+  const { encodeJoinsplitWitness, dummyInputWitness, dummyOutputWitness } = await import(
+    '../dist/prover-entry.js'
+  );
+  const {
+    deriveKeysFromSeed,
+    xwingEncapsulate,
+    prepareBearerNote,
+    prepareDynamicBearerDeposit,
+    encodeBearerNote,
+    decodeBearerNote,
+    verifyBearerNoteFromAccounts,
+    computeDepositBundle,
+    computeDepositUserPre,
+    deriveAssetId,
+    frFromBeBytesStrict,
+    frToBeBytes,
+    encodeMemoMeta,
+  } = await import('../dist/index.js');
+
+  const seed = new Uint8Array(32).fill(0x42);
+  const alice = deriveKeysFromSeed(seed);
+  const wsolAsset = deriveAssetId(base58Decode(WSOL_MINT));
+  const witnessBad = {
+    peaks: Array.from({ length: 52 }, () => 0n),
+    txAssetId: wsolAsset,
+    publicAssetId: 0n,
+    publicAmountOut: 0n,
+    relayerFeeAmount: 0n,
+    ctxHash: 0n,
+    omitNf1: true,
+    inputs: [
+      {
+        ...dummyInputWitness(alice.spendSk, wsolAsset, 1n),
+        spendSk: alice.spendSkBytes, // accidental Uint8Array instead of bigint!
+      },
+      dummyInputWitness(alice.spendSk, wsolAsset, 2n),
+    ],
+    outputs: [
+      dummyOutputWitness(wsolAsset),
+      dummyOutputWitness(wsolAsset),
+      dummyOutputWitness(wsolAsset),
+    ],
+  };
+  let caughtErr = null;
+  try {
+    encodeJoinsplitWitness(witnessBad);
+  } catch (e) {
+    caughtErr = e;
+  }
+  assert.ok(caughtErr instanceof RangeError, 'must throw RangeError');
+  const leakProbe = `${alice.spendSkBytes[0]},${alice.spendSkBytes[1]},${alice.spendSkBytes[2]}`;
+  assert.ok(
+    !caughtErr.message.includes(leakProbe) && !caughtErr.message.includes(String(alice.spendSkBytes)),
+    'prover RangeError must NOT stringify spendSkBytes',
+  );
+
+  // Gateway URL error must not echo token-bearing invalid URL
+  assert.throws(
+    () => new AudrenGatewayClient('not-a-valid-url?api_key=SECRET_TOKEN_XYZ'),
+    (err) => err instanceof RangeError && !err.message.includes('SECRET_TOKEN_XYZ'),
+  );
+
+  // X-Wing encapsulation hides sharedSecret in JSON & inspect while preserving direct access
+  const enc = xwingEncapsulate(alice.xwingPk);
+  assert.equal(enc.sharedSecret.byteLength, 32);
+  const encJson = JSON.stringify(enc);
+  const encInsp = inspect(enc);
+  assert.ok(encJson.includes('[REDACTED]') && encInsp.includes('[REDACTED]'));
+  assert.ok(!encJson.includes(String(enc.sharedSecret[0]) + ',' + String(enc.sharedSecret[1])));
+
+  // Bearer preparation & verification hide tweak/blinding/masks in JSON & inspect
+  const bSecret = new Uint8Array(32).fill(0x55);
+  const prep = prepareBearerNote({ secret: bSecret, amount: 123_456n, mint: WSOL_MINT });
+  assert.equal(prep.tweak.byteLength, 32);
+  assert.equal(prep.blinding.byteLength, 32);
+  assert.ok(JSON.stringify(prep).includes('[REDACTED]') && inspect(prep).includes('[REDACTED]'));
+  assert.equal(Object.keys(prep).includes('tweak'), false);
+  assert.equal(Object.keys(prep).includes('blinding'), false);
+
+  const dyn = prepareDynamicBearerDeposit(bSecret);
+  assert.equal(dyn.dynMask72.byteLength, 72);
+  assert.equal(dyn.dynamicMemoInput106.byteLength, 106);
+  assert.ok(JSON.stringify(dyn).includes('[REDACTED]') && inspect(dyn).includes('[REDACTED]'));
+  assert.equal(Object.keys(dyn).includes('dynMask72'), false);
+  assert.equal(Object.keys(dyn).includes('dynamicMemoInput106'), false);
+
+  // Verify verifyBearerNoteFromAccounts redacts ownedNote secrets too
+  const ascii = new TextEncoder();
+  const bundlePage = new Uint8Array(BUNDLE_PAGE_LEN);
+  bundlePage.set(ascii.encode(BUNDLE_MAGIC), PG_OFF_MAGIC);
+  bundlePage[PG_OFF_VERSION] = PROTOCOL_VERSION;
+  new DataView(bundlePage.buffer).setUint16(PG_OFF_COUNT, 1, true);
+  const leaf = computeDepositBundle(
+    computeDepositUserPre(frFromBeBytesStrict(prep.stealthOwner), frFromBeBytesStrict(prep.blinding)),
+    wsolAsset,
+    123_456n,
+    0n,
+  );
+  bundlePage.set(frToBeBytes(leaf), BN_OFF_BUNDLES);
+  const memoPage = new Uint8Array(MEMO_PAGE_LEN);
+  memoPage.set(ascii.encode(MEMO_MAGIC), PG_OFF_MAGIC);
+  memoPage[PG_OFF_VERSION] = PROTOCOL_VERSION;
+  new DataView(memoPage.buffer).setUint16(PG_OFF_COUNT, 1, true);
+  memoPage.set(prep.memo106.subarray(0, 2), MM_OFF_VIEW_TAGS);
+  memoPage.set(prep.memo106.subarray(2, 34), MM_OFF_EPHEMERAL_PKS);
+  memoPage.set(prep.memo106.subarray(34, 34 + MEMO_CT_LEN), MM_OFF_CIPHERTEXTS);
+  memoPage.set(
+    encodeMemoMeta({
+      bundleIndex: 0,
+      siblingIndex: MEMO_INDEX_NONE,
+      kemIndex: MEMO_INDEX_NONE,
+      bundleKind: BUNDLE_KIND_DEPOSIT,
+      slotInBundle: 0,
+      flags: 0,
+    }),
+    MM_OFF_METAS,
+  );
+  const encoded = encodeBearerNote({ secret: bSecret, poolId: 0, bundleIndex: 0n, memoIndex: 0n, network: 'mainnet' });
+  const inspected = verifyBearerNoteFromAccounts({
+    decoded: decodeBearerNote(encoded),
+    bundlePageRaw: bundlePage,
+    memoPageRaw: memoPage,
+    nullifierPdaOwnedByProgram: false,
+  });
+  assert.equal(inspected.ownedNote.tweak.byteLength, 32);
+  assert.equal(inspected.ownedNote.blinding.byteLength, 32);
+  assert.ok(JSON.stringify(inspected).includes('[REDACTED]') && inspect(inspected).includes('[REDACTED]'));
+  assert.ok(JSON.stringify(inspected.ownedNote).includes('[REDACTED]') && inspect(inspected.ownedNote).includes('[REDACTED]'));
+  assert.equal(Object.keys(inspected.ownedNote).includes('tweak'), false);
+  assert.equal(Object.keys(inspected.ownedNote).includes('blinding'), false);
+});
+
+test('Round 5 SDK hardening: Bech32m non-leak, X-Wing low-order parity, store u64/redaction/reset, worker buffer isolation, planner batch cap & gateway validation', async () => {
+  const { inspect } = await import('node:util');
+  const {
+    WITNESS_TOTAL_BYTES,
+    buildVerifiedOwnedNote,
+    decodeBearerNote,
+    deriveBearerKeys,
+    encodeBearerNote,
+    prepareBearerNote,
+    xwingDecapsulate,
+    xwingEncapsulateDerand,
+  } = await import('../dist/index.js');
+  // 1. Typo in audb1... bearer token moving separator '1' never leaks bearer payload in Bech32m HRP error
+  const secretToken = encodeBearerNote({
+    secret: new Uint8Array(32).fill(0xab),
+    poolId: 0,
+    bundleIndex: 0n,
+    memoIndex: 0n,
+    network: 'mainnet',
+  });
+  const mistyped = `${secretToken.slice(0, 20)}1${secretToken.slice(21)}`;
+  assert.throws(
+    () => decodeBearerNote(mistyped),
+    (err) => err instanceof Error && !err.message.includes(secretToken.slice(6, 18)),
+  );
+
+  // 2. X-Wing decapsulation accepts low-order ct_X (all-zero 32 B) without throwing, matching Rust & draft-11
+  const alice = deriveKeysFromSeed(new Uint8Array(32).fill(0x31));
+  const enc = xwingEncapsulateDerand(alice.xwingPk, new Uint8Array(64).fill(0x41));
+  const lowOrderCt = enc.ciphertext.slice();
+  lowOrderCt.fill(0, lowOrderCt.byteLength - 32);
+  const ssLow = xwingDecapsulate(alice.xwingSeed, lowOrderCt);
+  assert.equal(ssLow.byteLength, 32);
+
+  // 3. CompactWalletStore.fromJSON rejects negative frontierBundleStart & reset() zeroes tweak/blinding
+  const st = new CompactWalletStore(0, 0n);
+  const badJson = st.toJSON();
+  badJson.frontierBundleStart = '-256';
+  assert.throws(() => CompactWalletStore.fromJSON(badJson), /canonical base-10 u64/i);
+  badJson.frontierBundleStart = '18446744073709551616';
+  assert.throws(() => CompactWalletStore.fromJSON(badJson), /out of u64 bounds/i);
+
+  const bSecret = new Uint8Array(32).fill(0x77);
+  const prep = prepareBearerNote({ secret: bSecret, amount: 100_000n, mint: WSOL_MINT });
+  const wsolAsset = deriveAssetId(base58Decode(WSOL_MINT));
+  const leaf = computeDepositBundle(
+    computeDepositUserPre(frFromBeBytesStrict(prep.stealthOwner), frFromBeBytesStrict(prep.blinding)),
+    wsolAsset,
+    100_000n,
+    0n,
+  );
+  const note = buildVerifiedOwnedNote({
+    poolId: 0,
+    fvk: exportFullViewingKey(deriveBearerKeys(bSecret)),
+    memoIndex: 0n,
+    meta: {
+      bundleIndex: 0,
+      siblingIndex: MEMO_INDEX_NONE,
+      kemIndex: MEMO_INDEX_NONE,
+      bundleKind: BUNDLE_KIND_DEPOSIT,
+      slotInBundle: 0,
+      flags: 0,
+      reserved: 0,
+    },
+    dec: {
+      amount: 100_000n,
+      mint: base58Decode(WSOL_MINT),
+      tweak: prep.tweak,
+      blinding: prep.blinding,
+      stealthOwner: prep.stealthOwner,
+      paymentId: new Uint8Array(14),
+      isDynamic: false,
+      isRefund: false,
+    },
+    bundleLeafBe: frToBeBytes(leaf),
+    siblingRecord: null,
+  });
+  assert.ok(inspect(note).includes('[REDACTED]'));
+  const tweakRef = note.tweak;
+  const blindRef = note.blinding;
+  st.notes.push(note);
+  st.reset(0n);
+  assert.ok(tweakRef.every((b) => b === 0));
+  assert.ok(blindRef.every((b) => b === 0));
+
+  // 4. BrowserProverClient copies aliased Buffer views without transferring pooled backing or mutating caller input
+  const pooled = Buffer.alloc(6_000, 0xcd);
+  const view = pooled.subarray(200, 200 + WITNESS_TOTAL_BYTES);
+  let transferredLen = 0;
+  const proverClient = createBrowserProverClient({
+    createWorker: () => ({
+      onmessage: null,
+      onerror: null,
+      onmessageerror: null,
+      postMessage(msg, transfer) {
+        if (msg.type === 'prove') {
+          transferredLen = transfer?.[0]?.byteLength ?? 0;
+          queueMicrotask(() => this.onmessage?.({ data: { id: msg.id, ok: false, error: 'boom' } }));
+        }
+      },
+      terminate() {},
+    }),
+  });
+  await assert.rejects(() => proverClient.prove(view), /boom/);
+  assert.equal(transferredLen, WITNESS_TOTAL_BYTES);
+  assert.equal(view[0], 0xcd, 'caller-owned witness bytes must NOT be zeroed on failure');
+  proverClient.dispose();
+
+  // 5. Planner caps consolidation batch to <= 2 (and <= 1 when paid cm2 fee > 0) and honors preferredNote
+  const mkNote = (idx, amount) => ({
+    poolId: 0,
+    bundleIndex: BigInt(idx),
+    slotInBundle: 0,
+    bundleKind: BUNDLE_KIND_DEPOSIT,
+    memoIndex: BigInt(idx),
+    mint: base58Decode(WSOL_MINT),
+    amount,
+    tweak: new Uint8Array(32),
+    blinding: new Uint8Array(32),
+    stealthOwner: new Uint8Array(32),
+    commitment: new Uint8Array(32),
+    bundleLeaf: new Uint8Array(32),
+    nullifier: new Uint8Array(32).fill(idx + 1),
+    sibA: new Uint8Array(32),
+    sibB: new Uint8Array(32),
+    sibC: new Uint8Array(32),
+    producerNf0: new Uint8Array(32),
+    execOtherOutAmount: 0n,
+    execOtherRfdAmount: 0n,
+    paymentId: new Uint8Array(14),
+    isDynamic: false,
+    isRefund: false,
+    spent: false,
+    authenticated: true,
+    frozenIntraSiblings: null,
+  });
+  const eightNotes = Array.from({ length: 8 }, (_, i) => mkNote(i, 100_000n));
+  assert.equal(planConsolidationPairs(eightNotes).length, 2);
+  const freePlan = planMultiNoteSpend(eightNotes, 650_000n);
+  assert.equal(freePlan.status, 'needs_consolidation');
+  assert.equal(freePlan.mergePairs.length, 2);
+  const paidPlan = planMultiNoteSpend(eightNotes, 600_000n, { consolidationFeePerTx: 5_000n });
+  assert.equal(paidPlan.status, 'needs_consolidation');
+  assert.equal(paidPlan.mergePairs.length, 1);
+  // preferredNote that cannot cover even with largest partner returns null (never silently dropped)
+  const smallPref = mkNote(10, 10n);
+  const bigA = mkNote(11, 500n);
+  const bigB = mkNote(12, 500n);
+  assert.equal(selectInputNotes([smallPref, bigA, bigB], 800n, { preferredNote: smallPref }), null);
+  // Absent/excluded preferredNote must NEVER be silently substituted with another note
+  assert.equal(
+    selectInputNotes([bigA, bigB], 400n, { preferredNote: smallPref }),
+    null,
+  );
+  assert.equal(
+    selectInputNotes([smallPref, bigA], 400n, {
+      preferredNote: smallPref,
+      excludeNullifiers: [smallPref.nullifier],
+    }),
+    null,
+  );
+  assert.equal(
+    planMultiNoteSpend([bigA, bigB], 400n, { preferredNote: smallPref }).status,
+    'insufficient_balance',
+  );
+  // Pinned 1-unit note + [500, 500], target 1000: fee=2 leaves 999 (unaffordable), fee=1 leaves 1000 (affordable)
+  const pinOne = mkNote(13, 1n);
+  const unaPlan = planMultiNoteSpend([pinOne, bigA, bigB], 1_000n, {
+    preferredNote: pinOne,
+    consolidationFeePerTx: 2n,
+  });
+  assert.equal(unaPlan.status, 'insufficient_balance');
+  assert.equal(unaPlan.deficit, 1n);
+  const okPinPlan = planMultiNoteSpend([pinOne, bigA, bigB], 1_000n, {
+    preferredNote: pinOne,
+    consolidationFeePerTx: 1n,
+  });
+  assert.equal(okPinPlan.status, 'needs_consolidation');
+  assert.equal(okPinPlan.roundsNeeded, 1);
+  assert.equal(okPinPlan.mergePairs.length, 1);
+
+  // 6. Store reset validation ordering, strict JSON u64 rejection, Bech32m non-string redaction, & concurrent reset race guard
+  const storeGuard = new CompactWalletStore(0, 10n);
+  const liveNote = mkNote(20, 42_000n);
+  liveNote.tweak.fill(0x55);
+  liveNote.blinding.fill(0x66);
+  storeGuard.notes.push(liveNote);
+  assert.throws(() => storeGuard.reset(-1n), /u64/i);
+  assert.throws(() => storeGuard.resetForRescan(-1n), /u64/i);
+  assert.equal(storeGuard.notes[0].tweak[0], 0x55, 'rejected reset must not zero live note tweak');
+  assert.equal(storeGuard.notes[0].blinding[0], 0x66, 'rejected reset must not zero live note blinding');
+  const badJsonBase = storeGuard.toJSON();
+  assert.throws(
+    () => CompactWalletStore.fromJSON({ ...badJsonBase, birthdaySlot: 9007199254740992 }),
+    /string in serialized JSON/i,
+  );
+  assert.throws(() => CompactWalletStore.fromJSON({ ...badJsonBase, birthdaySlot: '' }), /canonical base-10/i);
+  assert.throws(() => CompactWalletStore.fromJSON({ ...badJsonBase, birthdaySlot: '0x10' }), /canonical base-10/i);
+  assert.throws(() => CompactWalletStore.fromJSON({ ...badJsonBase, birthdaySlot: ' 1' }), /canonical base-10/i);
+  try {
+    bech32mDecodeBytes(987654321, 'aud');
+    assert.fail('expected non-string bech32mDecodeBytes to throw');
+  } catch (err) {
+    assert.ok(!String(err?.message ?? err).includes('987654321'), 'non-string value must not leak in error');
+  }
+
+  // 7. AudrenGatewayClient: positive OpenAPI/Gateway fee quote + negative validation + submit schema validation
+  const conformingQuotePayload = {
+    ok: true,
+    configured: true,
+    cluster: 'mainnet',
+    op: 'withdraw',
+    billingMode: 'sponsored',
+    feeSide: 'out',
+    feeMint: WSOL_MINT,
+    feeTokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
+    feeRecipient: null,
+    feeShieldedAddress: null,
+    feeRecipientExists: false,
+    needsFeeAtaSetup: false,
+    relayerFee: '0',
+    minFlatFeeUnits: '0',
+    feeBps: 0,
+    maxFeeBps: null,
+    estimatedRelayCostLamports: '2200000',
+    estimatedRelayCostUsd: 0.3,
+    reason: 'sponsored_within_cap',
+  };
+  const validSig64 = base58Encode(new Uint8Array(64).fill(0x55));
+  const goodGw = new AudrenGatewayClient('https://gateway.example', {
+    fetch: async (url) => {
+      if (String(url).includes('/v1/fee-quote')) {
+        return new Response(JSON.stringify(conformingQuotePayload), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          status: 'confirmed',
+          signature: validSig64,
+          cluster: 'mainnet',
+          relayerPubkey: WSOL_MINT,
+          openedPagesCount: 0,
+          feeMode: 'sponsored',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    },
+  });
+  const okQuote = await goodGw.getFeeQuote({ op: 'withdraw', mint: WSOL_MINT, amount: 1_000_000n });
+  assert.equal(okQuote.relayerFee, '0');
+  assert.equal(okQuote.feeBps, 0);
+  const okSubmit = await goodGw.submitRelayedInstruction({
+    instructionDataB64: 'AA==',
+    accounts: [],
+  });
+  assert.equal(okSubmit.status, 'confirmed');
+  assert.equal(okSubmit.signature, validSig64);
+
+  const badGw1 = new AudrenGatewayClient('https://gateway.example', {
+    fetch: async () => new Response('', { status: 200 }),
+  });
+  await assert.rejects(() => badGw1.getInfo(), /invalid or empty JSON/i);
+  const badGw2 = new AudrenGatewayClient('https://gateway.example', {
+    fetch: async () =>
+      new Response(JSON.stringify({ ok: false, error: 'degraded' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+  });
+  await assert.rejects(() => badGw2.getInfo(), /degraded/i);
+  const badGw3 = new AudrenGatewayClient('https://gateway.example', {
+    fetch: async () =>
+      new Response(JSON.stringify({ ...conformingQuotePayload, op: 'transfer', relayerFee: '-5', feeBps: 0 }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+  });
+  await assert.rejects(() => badGw3.getFeeQuote({ op: 'transfer' }), /INVALID_FEE_QUOTE|relayerFee/i);
+  const badGw4 = new AudrenGatewayClient('https://gateway.example', {
+    fetch: async () =>
+      new Response(JSON.stringify({ ...conformingQuotePayload, op: 'transfer', relayerFee: '100', feeBps: 12.5 }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+  });
+  await assert.rejects(() => badGw4.getFeeQuote({ op: 'transfer' }), /INVALID_FEE_QUOTE|feeBps/i);
+  const badGw4b = new AudrenGatewayClient('https://gateway.example', {
+    fetch: async () =>
+      new Response(JSON.stringify({ ...conformingQuotePayload, feeBps: 500, maxFeeBps: 400 }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+  });
+  await assert.rejects(
+    () => badGw4b.getFeeQuote({ op: 'withdraw', mint: WSOL_MINT, amount: 1_000_000n }),
+    /exceeds declared maxFeeBps/i,
+  );
+  const badGw4c = new AudrenGatewayClient('https://gateway.example', {
+    fetch: async () =>
+      new Response(JSON.stringify({ ...conformingQuotePayload, relayerFee: '1000000' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+  });
+  await assert.rejects(
+    () => badGw4c.getFeeQuote({ op: 'withdraw', mint: WSOL_MINT, amount: 1_000_000n }),
+    /relayerFee >= requested amount/i,
+  );
+  const badGw5 = new AudrenGatewayClient('https://gateway.example', {
+    fetch: async () =>
+      new Response(JSON.stringify({}), {
+        status: 202,
+        headers: { 'content-type': 'application/json' },
+      }),
+  });
+  await assert.rejects(
+    () => badGw5.submitRelayedInstruction({ instructionDataB64: 'AA==', accounts: [] }),
+    /INVALID_SUBMIT_RESPONSE|missing signature/i,
+  );
+  const badGw6 = new AudrenGatewayClient('https://gateway.example', {
+    fetch: async () =>
+      new Response(JSON.stringify({ ok: true, cluster: 'mainnet', signature: validSig64 }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+  });
+  await assert.rejects(
+    () => badGw6.submitRelayedInstruction({ instructionDataB64: 'AA==', accounts: [] }),
+    /INVALID_SUBMIT_RESPONSE|invalid status/i,
+  );
+  const badGw7 = new AudrenGatewayClient('https://gateway.example', {
+    fetch: async () =>
+      new Response(
+        JSON.stringify({ ok: true, cluster: 'mainnet', status: 'confirmed', signature: validSig64 }),
+        {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        },
+      ),
+  });
+  await assert.rejects(
+    () => badGw7.submitRelayedInstruction({ instructionDataB64: 'AA==', accounts: [] }),
+    /disagrees with submit status/i,
+  );
+  const badGw8 = new AudrenGatewayClient('https://gateway.example', {
+    fetch: async () =>
+      new Response(JSON.stringify({ ok: true, cluster: 'mainnet', status: 'confirmed', signature: 'abc' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+  });
+  await assert.rejects(
+    () => badGw8.submitRelayedInstruction({ instructionDataB64: 'AA==', accounts: [] }),
+    /invalid byte length|malformed base58/i,
+  );
+
+  // Round 7 URI & session-nonce & pda non-leak parity checks
+  const keysR7 = deriveKeysFromSeed(new Uint8Array(32).fill(0x41));
+  assert.throws(() => parseAudrenPaymentUri(`\uFEFFaudren:${keysR7.address}`), /must start with audren:/i);
+  assert.throws(() => parseAudrenPaymentUri(`${' '.repeat(4100)}audren:${keysR7.address}`), /Invalid audren: payment URI/i);
+  assert.throws(() => parseAudrenPaymentUri(`audren:${keysR7.address}?memo=`), /1\.\.=14 bytes/i);
+  assert.throws(() => parseAudrenPaymentUri(`audren:${keysR7.address}?memo=0x00`), /all-zero/i);
+  assert.throws(() => parseAudrenPaymentUri(`audren:${keysR7.address}?memo=0x%2Bf`), /Invalid hex/i);
+  assert.throws(() => deriveDefiSessionKeypair(keysR7, 'kamino', Number.MAX_SAFE_INTEGER + 1), /safe integer/i);
+  const secretSentinel = 'SECRET_KEY_MATERIAL_DO_NOT_LEAK';
+  assert.throws(
+    () => base58Encode(secretSentinel),
+    (e) => !String(e).includes(secretSentinel),
+  );
+  assert.throws(
+    () => toPubkeyBytes({ secret: secretSentinel }),
+    (e) => !String(e).includes(secretSentinel),
+  );
+  // Round 8 SDK hardening: non-canonical amount, maxFeeBps fee bound, submit ok/cluster check, BOM paymentId, pda/URI redaction
+  await assert.rejects(
+    () => goodGw.getFeeQuote({ op: 'withdraw', mint: WSOL_MINT, amount: '0100' }),
+    /canonical non-negative base-10/i,
+  );
+  const badGwMaxFee = new AudrenGatewayClient('https://gateway.example', {
+    fetch: async () =>
+      new Response(
+        JSON.stringify({
+          ...conformingQuotePayload,
+          feeBps: 1,
+          maxFeeBps: 100,
+          relayerFee: '20000',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+  });
+  await assert.rejects(
+    () => badGwMaxFee.getFeeQuote({ op: 'withdraw', mint: WSOL_MINT, amount: 1_000_000n }),
+    /exceeding declared maxFeeBps/i,
+  );
+  const badGwWrongCluster = new AudrenGatewayClient('https://gateway.example', {
+    fetch: async () =>
+      new Response(
+        JSON.stringify({ ok: true, status: 'confirmed', signature: validSig64, cluster: 'devnet' }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+  });
+  await assert.rejects(
+    () =>
+      badGwWrongCluster.submitRelayedInstruction({
+        cluster: 'mainnet',
+        instructionDataB64: 'AA==',
+        accounts: [],
+      }),
+    (err) => err.code === 'INVALID_SUBMIT_RESPONSE' && err.signature === validSig64,
+  );
+  const badGwNotOk = new AudrenGatewayClient('https://gateway.example', {
+    fetch: async () =>
+      new Response(
+        JSON.stringify({ ok: false, status: 'confirmed', signature: validSig64, cluster: 'mainnet' }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+  });
+  await assert.rejects(
+    () =>
+      badGwNotOk.submitRelayedInstruction({
+        cluster: 'mainnet',
+        instructionDataB64: 'AA==',
+        accounts: [],
+      }),
+    (err) => err.code === 'GATEWAY_ERROR' && err.signature === validSig64,
+  );
+  const badGwMissingOk = new AudrenGatewayClient('https://gateway.example', {
+    fetch: async () =>
+      new Response(
+        JSON.stringify({ status: 'confirmed', signature: validSig64, cluster: 'mainnet' }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+  });
+  await assert.rejects(
+    () =>
+      badGwMissingOk.submitRelayedInstruction({
+        cluster: 'mainnet',
+        instructionDataB64: 'AA==',
+        accounts: [],
+      }),
+    (err) => err.code === 'INVALID_SUBMIT_RESPONSE' && err.signature === validSig64,
+  );
+  assert.equal(formatPaymentId(encodePaymentId('0xefbbbf')), '0xefbbbf0000000000000000000000');
+  assert.equal(formatPaymentId(encodePaymentId('0xc285')), '0xc285000000000000000000000000');
+  assert.throws(() => formatPaymentId(new Uint8Array(12)), /14-byte/);
+  assert.throws(() => encodePaymentId('INV\uD800'), /surrogates/i);
+  await assert.rejects(
+    () => goodGw.getFeeQuote({ op: 'withdraw', mint: WSOL_MINT, amount: ' 100 ' }),
+    /canonical non-negative base-10/i,
+  );
+  const badGwQuoteNoOk = new AudrenGatewayClient('https://gateway.example', {
+    fetch: async () => {
+      const { ok: _dropOk, ...rest } = conformingQuotePayload;
+      return new Response(JSON.stringify(rest), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    },
+  });
+  await assert.rejects(
+    () => badGwQuoteNoOk.getFeeQuote({ op: 'withdraw', mint: WSOL_MINT, amount: 1_000_000n }),
+    /omitted ok: true/i,
+  );
+  const badGwQuoteNoMint = new AudrenGatewayClient('https://gateway.example', {
+    fetch: async () =>
+      new Response(JSON.stringify({ ...conformingQuotePayload, feeMint: '' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+  });
+  await assert.rejects(
+    () => badGwQuoteNoMint.getFeeQuote({ op: 'withdraw', mint: WSOL_MINT, amount: 1_000_000n }),
+    /missing feeMint/i,
+  );
+  const badGwSubmitNoCluster = new AudrenGatewayClient('https://gateway.example', {
+    fetch: async () =>
+      new Response(JSON.stringify({ ok: true, status: 'confirmed', signature: validSig64 }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+  });
+  await assert.rejects(
+    () => badGwSubmitNoCluster.submitRelayedInstruction({ instructionDataB64: 'AA==', accounts: [] }),
+    (err) => err.code === 'INVALID_SUBMIT_RESPONSE' && err.signature === validSig64,
+  );
+  await assert.rejects(
+    () =>
+      goodGw.submitRelayedInstruction({
+        instructionDataB64: 'AA==',
+        accounts: [],
+        priorityFeeLamports: secretSentinel,
+      }),
+    (err) => !String(err?.message ?? err).includes(secretSentinel),
+  );
+  assert.throws(
+    () => deriveSubrootPdaSync(0, secretSentinel),
+    (e) => !String(e).includes(secretSentinel),
+  );
+  assert.throws(
+    () => deriveEscrowPdaSync(0, secretSentinel),
+    (e) => !String(e).includes(secretSentinel),
+  );
+  assert.throws(
+    () => computeRootCheckpointSeedHash(secretSentinel, new Uint8Array(48), new Uint8Array(32)),
+    (e) => !String(e).includes(secretSentinel),
+  );
+  assert.throws(
+    () => parseAudrenPaymentUri(`audren:${keysR7.address}?${secretSentinel}=1`),
+    (e) => !String(e).includes(secretSentinel),
+  );
+
+  // Round 10 regressions:
+  // (a) prepareBearerNote({ paymentId: '' }) matches omitted paymentId (all-zero 14 B, parity with Rust/UniFFI)
+  const bearerSecret = new Uint8Array(32).fill(0x42);
+  const epkFixed = new Uint8Array(32).fill(0x11);
+  const bEmpty = prepareBearerNote({
+    secret: bearerSecret,
+    amount: 1000n,
+    mint: WSOL_MINT,
+    paymentId: '',
+    epkOverride32: epkFixed,
+  });
+  const bOmitted = prepareBearerNote({
+    secret: bearerSecret,
+    amount: 1000n,
+    mint: WSOL_MINT,
+    epkOverride32: epkFixed,
+  });
+  assert.deepEqual(bEmpty.paymentId, new Uint8Array(14));
+  assert.deepEqual(bEmpty.commitment, bOmitted.commitment);
+
+  // (b) getFeeQuote rejects mismatched feeMint, invalid billingMode/feeSide/relayerPubkey
+  const badGwMismatchMint = new AudrenGatewayClient('https://gateway.example', {
+    fetch: async () =>
+      new Response(
+        JSON.stringify({
+          ...conformingQuotePayload,
+          feeMint: CLASSIC_TOKEN_PROGRAM_ID, // valid 32 B pubkey != requested WSOL_MINT
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+  });
+  await assert.rejects(
+    () => badGwMismatchMint.getFeeQuote({ op: 'withdraw', mint: WSOL_MINT, amount: 1_000_000n }),
+    (err) => err.code === 'INVALID_FEE_QUOTE',
+  );
+  const badGwBadBilling = new AudrenGatewayClient('https://gateway.example', {
+    fetch: async () =>
+      new Response(JSON.stringify({ ...conformingQuotePayload, billingMode: 'bogus' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+  });
+  await assert.rejects(
+    () => badGwBadBilling.getFeeQuote({ op: 'withdraw', mint: WSOL_MINT, amount: 1_000_000n }),
+    (err) => err.code === 'INVALID_FEE_QUOTE',
+  );
+  // (c) Error message sanitization/truncation, invalid error code stripping, and >1 MiB cap
+  const badGwNoisyErr = new AudrenGatewayClient('https://gateway.example', {
+    fetch: async () =>
+      new Response(
+        JSON.stringify({
+          error: `bad\u0007\nmsg ${'x'.repeat(1000)}`,
+          code: 'not valid!!',
+        }),
+        { status: 400, headers: { 'content-type': 'application/json' } },
+      ),
+  });
+  await assert.rejects(
+    () => badGwNoisyErr.getInfo(),
+    (err) =>
+      err.code === undefined &&
+      err.message.length <= 512 &&
+      !/[\x00-\x1f\x7f-\x9f]/.test(err.message),
+  );
+  const badGwHugeBody = new AudrenGatewayClient('https://gateway.example', {
+    fetch: async () =>
+      new Response('a'.repeat(1_048_577), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+  });
+  await assert.rejects(() => badGwHugeBody.getInfo(), (err) => err.code === 'RESPONSE_TOO_LARGE');
+});

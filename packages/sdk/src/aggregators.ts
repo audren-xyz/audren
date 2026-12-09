@@ -17,7 +17,7 @@ import {
 } from './swap.js';
 
 /**
- * Plug-and-Play Multi-Aggregator Swap Router for Audren `ExecViaEscrow` (`Tag 6`).
+ * Plug-and-Play Multi-Aggregator Swap Router for Audren v2 `ExecViaEscrow` (`0x15`).
  *
  * Abstracts away provider-specific authentication (API keys, Bearer tokens, bloXroute auth headers,
  * OKX WebCrypto HMAC-SHA256 signing, Bedrock EdDSA JWTs), endpoint paths, quote-time vs.
@@ -38,8 +38,8 @@ export const MULTI_HOP_ROUTER_CU_HEADROOM = 550_000;
 export const MAX_AGGREGATOR_TX_CU_LIMIT = 1_400_000;
 /** On-chain `ExecViaEscrow` (`program/src/lib.rs`) hard ceiling for CPI router account metas. */
 export const MAX_EXEC_ROUTER_CPI_ACCOUNTS = 64;
-/** Safe unique router account ceiling leaving headroom for Audren's fixed `ExecViaEscrow` accounts inside Solana Tx v1's 64-key cap. */
-export const MAX_TX_V1_UNIQUE_ROUTER_ACCOUNTS = 46;
+/** Safe unique router account ceiling leaving headroom for Audren v2's fixed `ExecViaEscrow` accounts inside Solana Tx v1's 64-key cap. */
+export const MAX_TX_V1_UNIQUE_ROUTER_ACCOUNTS = 44;
 
 const COMPUTE_BUDGET_PROGRAM = 'ComputeBudget111111111111111111111111111111';
 const ATA_PROGRAM = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';
@@ -535,7 +535,7 @@ function normalizeVenueName(raw: string): string {
 
 /**
  * Returns the first PDA-CPI-hostile venue label present in `quote.routePlan`, or `null`
- * if every leg is safe to execute through Audren's `ExecViaEscrow` (`Tag 6`) PDA CPI.
+ * if every leg is safe to execute through Audren v2's `ExecViaEscrow` (`0x15`) PDA CPI.
  */
 export function findExcludedCpiVenue(
   quote: Pick<NormalizedSwapQuote, 'routePlan'>,
@@ -2691,7 +2691,7 @@ export const BLOXROUTE_SUPPORTED_DEXES: readonly string[] = [
 
 /**
  * bloXroute DEX venues that introspect `Sysvar1nstructions1111111111111111111111111` or reject
- * PDA CPI callers under `ExecViaEscrow` (`Tag 6`), excluded by default.
+ * PDA CPI callers under `ExecViaEscrow` (`0x15`), excluded by default.
  */
 export const BLOXROUTE_CPI_EXCLUDED_DEXES: readonly string[] = [
   'Kipseli',
@@ -3602,7 +3602,7 @@ export class AudrenSwapRouter {
   /**
    * 1-call turnkey planner: derives the sharded `escrow` PDA, quotes (single or `'auto'` race),
    * builds normalized instructions, verifies router allowlist, strips the external `escrow` signer
-   * bit, and promotes Solana transaction-wide writability for `ExecViaEscrow` (`Tag 6`).
+   * bit, and promotes Solana transaction-wide writability for `ExecViaEscrow` (`0x15`).
    */
   async planPrivateSwap(req: AudrenPlanPrivateSwapRequest): Promise<AudrenPlannedPrivateSwap> {
     const programId = req.programId ?? AUDREN_PROGRAM_ID;

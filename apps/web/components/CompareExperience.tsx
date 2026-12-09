@@ -5,7 +5,6 @@ import Link from 'next/link'
 import { ArrowLeft, ArrowRight, ArrowUpRight, Eye, EyeOff } from 'lucide-react'
 import { SiteHeader } from '@/components/SiteHeader'
 import { SiteFooter } from '@/components/SiteFooter'
-import { AUDREN } from '@/lib/protocol'
 import styles from '@/components/SubpageShell.module.css'
 import m from '@/components/motion/motion.module.css'
 
@@ -147,7 +146,7 @@ const MODE_META: Record<
       },
       {
         method: 'Audren',
-        sub: 'Unified Deposit (Tag 3) · Transact Exit (Tag 5)',
+        sub: 'Unified Deposit (0x12) · Transact Exit (0x14)',
         highlight: true,
         senderRecipient: { text: 'Depositor wallet and exit recipient public; the exit proof hides which note was spent', state: 'partial' },
         token: { text: 'Public at entry & exit', state: 'public' },
@@ -159,7 +158,7 @@ const MODE_META: Record<
   swap: {
     label: 'Shielded DeFi',
     headline: 'Composing with live Solana DeFi vs. custom per-app circuits',
-    note: 'Two architectural paths exist for shielded DeFi on Solana. Helius Privacy Rings requires each app to build custom ZK proofs for private DeFi CPI (where amounts and prices stay hidden), while public withdraw → swap → deposit flows lack a built-in sharded-escrow measured-delta CPI (its public deposit takes a fixed amount and its live default ring exposes wallets). Audren takes the permissionless, protocol-agnostic path: atomic ExecViaEscrow (Tag 6) composes directly with unmodified Mainnet liquidity in one transaction (~165k–238k CU base / 285k budget plus the route), with decoupled 6-aggregator swap routing via AudrenSwapRouter (Jupiter, DFlow, OKX, Titan, Bedrock, and bloXroute with auto best-price racing) plus verified Mainnet transactions on JitoSOL, JLP, Kamino Lending (USDC ⇄ cUSDC), and Kamino Prime USDC Yield Vault, keeping the external DeFi pair and amount public while hiding which pool note funded it (plus deterministic Bᵢ session wallets with zero-dust sweeps for stateful borrowing or perps).',
+    note: 'Two architectural paths exist for shielded DeFi on Solana. Helius Privacy Rings requires each app to build custom ZK proofs for private DeFi CPI (where amounts and prices stay hidden), while public withdraw → swap → deposit flows lack a built-in sharded-escrow measured-delta CPI (its public deposit takes a fixed amount and its live default ring exposes wallets). Audren takes the permissionless, protocol-agnostic path: atomic ExecViaEscrow (0x15) composes directly with unmodified Mainnet liquidity in one Transaction v1 (720k base budget + router CPI <= 1.4M CU), with decoupled 6-aggregator swap routing via AudrenSwapRouter (Jupiter, DFlow, OKX, Titan, Bedrock, and bloXroute with auto best-price racing) plus Kamino Lending (USDC ⇄ cUSDC) and Kamino Prime USDC Yield Vault support, keeping the external DeFi pair and amount public while hiding which pool note funded it (plus deterministic Bᵢ session wallets with zero-dust sweeps for stateful borrowing or perps).',
     col5Header: 'Liquidity & execution',
     rows: [
       {
@@ -196,12 +195,12 @@ const MODE_META: Record<
       },
       {
         method: 'Audren',
-        sub: 'Atomic ExecViaEscrow (Tag 6) + Self-Paying DeFi Sessions (Tag 5 + Tag 3)',
+        sub: 'Atomic ExecViaEscrow (0x15) + Self-Paying DeFi Sessions (0x14 + 0x12)',
         highlight: true,
         senderRecipient: { text: 'Pool proof hides the funding note · shared escrow signs (or Bᵢ session) · fresh stealth note', state: 'partial' },
         token: { text: 'Public external DeFi mints', state: 'public' },
         amount: { text: 'Public external DeFi amounts (optional hidden change)', state: 'public' },
-        assets: 'Live on Mainnet in 1 tx (Jupiter, DFlow, bloXroute, JitoSOL, JLP, Kamino Lending & Kamino Vaults; OKX, Titan & Bedrock supported via AudrenSwapRouter) (~165k–238k CU base + route) + zero-dust Bᵢ sessions',
+        assets: 'Single-tx Transaction v1 (Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute, JitoSOL, JLP, Kamino Lending & Kamino Vaults; 720k base budget + route <= 1.4M CU) + zero-dust Bᵢ sessions',
       },
     ],
   },
@@ -227,7 +226,7 @@ const PEER_COMPARISONS: readonly PeerComparison[] = [
       },
       {
         label: 'Proving & state discovery',
-        text: 'Helius Privacy Rings depends on a Photon indexer (self-hostable), a permissioned Forester for tree maintenance, and local or remote GPU proving. Audren proves locally from one frozen 3.93 MB key and syncs directly from ordinary Solana RPC with zero indexer and zero Forester (at the cost of downloading full pages as the pool grows).',
+        text: 'Helius Privacy Rings depends on a Photon indexer (self-hostable), a permissioned Forester for tree maintenance, and local or remote GPU proving. Audren v2 proves locally from one frozen BLS12-381 key (8.11 MB compressed / 16.21 MB uncompressed) and syncs directly from ordinary Solana RPC with zero indexer and zero Forester (at the cost of downloading full pages as the pool grows).',
       },
       {
         label: 'DeFi composability',
@@ -256,15 +255,15 @@ const PEER_COMPARISONS: readonly PeerComparison[] = [
   {
     tag: 'Per-asset Merkle pools',
     name: 'Audren vs. Privacy Cash',
-    lead: 'Both use local BN254 Groth16 proofs over Merkle trees for existing Solana assets, while differing in pool structure, DeFi atomicity, and RPC discovery.',
+    lead: 'Both use local Groth16 proofs for existing Solana assets, while Audren v2 eliminates BN254 completely (BLS12-381 + 1-tx X-Wing PQ recipient memos) and unifies all assets into one forest with atomic DeFi CPIs.',
     comparisons: [
       {
         label: 'Anonymity pool scope',
-        text: 'Privacy Cash separates liquidity into one Merkle tree per supported asset. Audren merges SOL, classic SPL, and transferable Token-2022 into one shared 4²⁰ Multi-Asset Shielded Pool so activity across assets shares one global tree.',
+        text: 'Privacy Cash separates liquidity into one Merkle tree per supported asset. Audren v2 merges SOL, classic SPL, and transferable Token-2022 into one unified H = 26 Regular Redundant Binary Forest (100.66M bundle capacity) so activity across assets shares one global pool.',
       },
       {
         label: 'DeFi execution',
-        text: 'Privacy Cash withdraws to an ephemeral wallet, trades on Jupiter, and reshields across multiple transactions. Audren settles aggregator swaps, Kamino Lending supply/redeem, and Kamino Yield Vault deposit/withdraw atomically in one transaction via ExecViaEscrow (~165k–238k CU base / 285k budget plus the route), plus deterministic Bᵢ session wallets with zero-dust sweeps for stateful protocols.',
+        text: 'Privacy Cash withdraws to an ephemeral wallet, trades on Jupiter, and reshields across multiple transactions. Audren settles aggregator swaps, Kamino Lending supply/redeem, and Kamino Yield Vault deposit/withdraw atomically in one Transaction v1 via ExecViaEscrow (720k base budget + route <= 1.4M CU), plus deterministic Bᵢ session wallets with zero-dust sweeps for stateful protocols.',
       },
       {
         label: 'Balance & holdings proofs',
@@ -299,7 +298,7 @@ const PEER_COMPARISONS: readonly PeerComparison[] = [
       },
       {
         label: 'Proof system & setup',
-        text: 'Monero uses ring signatures with no trusted setup and Zcash Orchard uses Halo 2 with no trusted setup. Audren uses one frozen 17,861-R1CS BN254 Groth16 circuit (Hermez Perpetual Powers of Tau with 54 contributions plus a beacon + Audren’s two-contribution BGM17 Phase 2) so proofs stay 192 B and verify via Solana’s native alt_bn128 syscalls.',
+        text: 'Monero uses ring signatures with no trusted setup and Zcash Orchard uses Halo 2 with no trusted setup. Audren v2 uses one frozen 27,166-R1CS BLS12-381 Groth16 circuit (Zcash phase1radix2m15 with 87 contributors plus Bitcoin beacon #88 + Audren’s three-contribution BGM17 Phase 2, upgradeable in place via RotateVk) so proofs stay 192 B and verify via Solana’s native SIMD-0388 BLS12-381 syscalls with zero BN254.',
       },
       {
         label: 'Production track record',
@@ -319,11 +318,11 @@ const PEER_COMPARISONS: readonly PeerComparison[] = [
     comparisons: [
       {
         label: 'Trust assumptions',
-        text: 'Nimbus relies on enclave hardware and attester assumptions, with an operator-free escape hatch that pays out after a delay. Arcium’s Cerberus MPC is dishonest-majority (privacy holds if one cluster node is honest) but detect-and-abort, so liveness needs every node. Audren verifies every spend purely in on-chain BN254 Groth16 math with spending keys remaining strictly on your device.',
+        text: 'Nimbus relies on enclave hardware and attester assumptions, with an operator-free escape hatch that pays out after a delay. Arcium’s Cerberus MPC is dishonest-majority (privacy holds if one cluster node is honest) but detect-and-abort, so liveness needs every node. Audren v2 verifies every spend purely in on-chain BLS12-381 Groth16 math (zero BN254) with spending keys remaining strictly on your device.',
       },
       {
         label: 'Compute scope',
-        text: 'Enclave and MPC networks can execute arbitrary private programs beyond payment pools. Audren intentionally freezes one minimal payment and escrow-handoff circuit (ExecViaEscrow) to keep local proving at 3.93 MB and on-chain behavior deterministic.',
+        text: 'Enclave and MPC networks can execute arbitrary private programs beyond payment pools. Audren intentionally freezes one minimal payment and escrow-handoff circuit (ExecViaEscrow) to keep local WASM proving compact and on-chain behavior deterministic.',
       },
       {
         label: 'Liveness & emergency exits',
@@ -611,9 +610,10 @@ export function CompareExperience() {
               <span className={styles.cellIndex}>Assurance</span>
               <h3>Ceremony &amp; audit</h3>
               <p className={styles.cellLead}>
-                Audren freezes one minimal 17,861-R1CS circuit anchored to the Hermez Perpetual Powers of Tau
-                (54 contributions plus a beacon) and Audren’s two-contribution BGM17 Phase-2 ceremony; additional
-                community contributions remain open and an independent audit is pending.
+                Audren v2 freezes one minimal 27,166-R1CS BLS12-381 circuit anchored to the Zcash
+                Powers of Tau (phase1radix2m15, 87 contributions plus beacon #88) and Audren’s
+                three-contribution BGM17 Phase-2 ceremony; future community ceremonies can rotate
+                the verifying key in place via <code>RotateVk</code>, and an independent audit is pending.
               </p>
             </div>
           </div>
@@ -628,11 +628,11 @@ export function CompareExperience() {
                 <h2>What Audren keeps small.</h2>
               </div>
               <p>
-                One minimal frozen Groth16 circuit, ordinary Solana RPC discovery with zero
-                mandatory indexer, and 11 single-transaction v1 instructions (live on Mainnet{' '}
-                <code>{AUDREN.deployedReleaseTag}</code>, including permissionless{' '}
-                <code>ArchiveRoot</code> Tag 10). These choices minimize infrastructure without
-                claiming unconditional anonymity.
+                One minimal frozen BLS12-381 Groth16 circuit, 1-tx hybrid PQ X-Wing recipient memos,
+                ordinary Solana RPC discovery with zero mandatory indexer, and 10 single-transaction
+                v2 instructions (<code>0x10..=0x19</code>, including permissionless{' '}
+                <code>ArchiveRoot</code> <code>0x19</code>). These choices minimize infrastructure
+                without claiming unconditional anonymity.
               </p>
             </div>
 
@@ -648,11 +648,11 @@ export function CompareExperience() {
               </div>
               <div className={styles.ledgerCell}>
                 <span className={styles.cellIndex}>Proving</span>
-                <h3>One 3.93 MB proving key</h3>
+                <h3>One frozen BLS12-381 proving key</h3>
                 <p className={styles.cellLead}>
-                  One frozen 17,861-R1CS circuit (3.93 MB proving key) generates 192 B BN254
-                  Groth16 proofs locally in browser Web Workers and native SDKs, with no remote
-                  prover in the path.
+                  One frozen 27,166-R1CS circuit (8.11 MB compressed / 16.21 MB uncompressed proving
+                  key, zero BN254) generates 192 B BLS12-381 Groth16 proofs locally in browser Web
+                  Workers and native SDKs, with no remote prover in the path.
                 </p>
               </div>
               <div className={styles.ledgerCell}>
@@ -660,26 +660,26 @@ export function CompareExperience() {
                 <h3>Ordinary Solana RPC only</h3>
                 <p className={styles.cellLead}>
                   <code>CompactWalletStore</code> runs a 2-pass sync over{' '}
-                  <code>SubtreeRootPage</code>, full 10,240 B <code>MemoPage</code>s, and
-                  unconditional <code>NullifierPage</code> streaming via ordinary{' '}
-                  <code>getMultipleAccounts</code>, using deterministic wallet-keyed Rendezvous (HRW) decoys in
-                  default <code>strict</code> mode and discarding stranger prefixes and raw pages
-                  (~1.28 MB kept @ 10M notes) with no Photon indexer or Forester. Cold-sync
-                  bandwidth still grows with the pool.
+                  <code>SubrootPage</code>, full 9,824 B <code>MemoPage</code>s, and unconditional{' '}
+                  <code>NullifierPage</code> streaming via ordinary{' '}
+                  <code>getMultipleAccounts</code>, padding referenced{' '}
+                  <code>KemEnvelopePage</code>, <code>SiblingPage</code>, and <code>BundlePage</code>{' '}
+                  reads with deterministic wallet-keyed Rendezvous (HRW) decoys in default{' '}
+                  <code>strict</code> mode with no Photon indexer or Forester. Cold-sync bandwidth
+                  still grows with the pool.
                 </p>
               </div>
               <div className={styles.ledgerCell}>
                 <span className={styles.cellIndex}>DeFi and exits</span>
                 <h3>Live DeFi &amp; soft-pause full exits</h3>
                 <p className={styles.cellLead}>
-                  Send uniformly padded private transfers, batch up to 4 parallel 2 → 1 private{' '}
-                  <code>Transact</code> merges per Solana Transaction v1 (via direct Transaction v1
-                  self-pay or on Gateways with FVK, free, or offchain batch-private support),
-                  execute DEX swaps, Kamino Lending, and Kamino Yield Vault calls atomically via{' '}
-                  <code>ExecViaEscrow</code> (~165k–238k CU base + route), fund zero-dust
-                  deterministic session wallets, or exit 100% (including atomic WSOL unwrap) even
-                  during <code>PAUSE_SOFT</code> (while <code>PAUSE_HARD_FREEZE</code> and{' '}
-                  <code>VaultGuard</code> rate caps protect the pool in a cryptographic emergency).
+                  Send uniformly padded private transfers with 1-tx hybrid PQ X-Wing recipient memos,
+                  batch up to 2 sequential 2 → 1 private <code>Transact</code> merges per Solana
+                  Transaction v1, execute DEX swaps, Kamino Lending, and Kamino Yield Vault calls
+                  atomically via <code>ExecViaEscrow</code> (720k base budget + route &le; 1.4M CU),
+                  fund zero-dust deterministic session wallets, or exit 100% (including atomic WSOL
+                  unwrap) even during <code>PAUSE_SOFT</code> (while <code>PAUSE_HARD_FREEZE</code>{' '}
+                  and <code>VaultGuard</code> rate caps protect the pool in a cryptographic emergency).
                 </p>
               </div>
               <div className={styles.ledgerCell}>
@@ -698,13 +698,16 @@ export function CompareExperience() {
                 <span className={styles.cellIndex}>Tradeoffs</span>
                 <h3>Pre-audit &amp; permanent rent</h3>
                 <p className={styles.cellLead}>
-                  Audren remains pre-audit with a mutable upgrade authority (intentionally kept
-                  mutable while Pool #0 verifies classical BN254 Groth16 so emergency freeze and
-                  post-quantum v2 migration stay possible; note ownership, self-memos, local caches,
-                  and edge TLS 1.3 X25519MLKEM768 are already hash/symmetric/PQ-hardened). Each
-                  spend pays permanent nullifier and page rent (~0.0007–0.0036 SOL/tx at current
-                  rent, tracking <code>SysvarRent</code>), and shared per-token vaults mean issuer
-                  freeze or delegate controls reach every holder of that token.
+                  Audren v2 remains pre-audit with mutable direct operator BPF upgrade authority
+                  (planned for hardware multisig; Pool #0 governance actions use selective on-chain
+                  timelocks; Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ
+                  confidentiality for supported recipient memos, and classical BLS12-381 spend
+                  soundness; upgrade authority stays mutable while Pool #0 verifies interim
+                  classical BLS12-381 proofs so emergency freeze and future STARK cutover stay
+                  possible). Each spend pays
+                  permanent nullifier and page rent (tracking <code>SysvarRent</code>), and shared
+                  per-token vaults mean issuer freeze or delegate controls reach every holder of
+                  that token.
                 </p>
                 <div className={styles.cellFoot}>
                   <Link href="/faq" className={styles.textLink}>

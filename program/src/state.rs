@@ -1,44 +1,37 @@
-//! Zero-copy PDA helpers and account guards for Audren, backed by `audren-core`.
+//! Zero-copy Audren v2 unified account constants, re-exports, and all 18 canonical `audren_pq1_*` PDA derivations.
 
 pub use audren_core::{
     instruction::*,
     layout::*,
-    AudrenError, ASSOCIATED_TOKEN_PROGRAM_ID, CLASSIC_TOKEN_PROGRAM_ID,
-    ELGAMAL_REGISTRY_PROGRAM_ID, EPOCH_RING_LEN, ESCROW_SEED, GUARDIAN_SEED, LANE_DEPTH_4ARY,
-    LANE_RENT_SEED, LANE_SEED, MAX_ROOT_EPOCH_INTERVAL, MAX_VAULT_GUARD_WINDOW_SLOTS, MEMO_SEED,
-    NF_PAGE_SEED, NULLIFIER_SEED,
-    NUM_ESCROW_SHARDS, NUM_LANES, POOL_SEED, PROTOCOL_VERSION, ROOTS_SEED, ROOT_CHECKPOINT_SEED,
-    ROOT_ENTRY_LEN, ROOT_RING_EPOCH, ROOT_RING_SLOT, SLOT_RING_LEN, SUBROOT_SEED, SUBTREE_SEED,
-    SYSTEM_PROGRAM_ID as SYSTEM_PROGRAM_BYTES, TOKEN_2022_PROGRAM_ID, UNWRAP_SEED,
-    VAULT_AUTH_SEED, VAULT_GUARD_SEED, WSOL_MINT as WSOL_MINT_BYTES, ZERO_HASHES_4ARY,
+    mask_to_fr_be, pack_public_amounts_mode_be32, AudrenError, BLS12_381_G1_IDENTITY_COMPRESSED, BUNDLE_SEED,
+    DIRECT_SCALAR_INPUTS, EPOCH_ENTRY_LEN, EPOCH_RING_LEN, ESCROW_SEED, FOREST_HEIGHT,
+    GUARDIAN_SEED, KEM_KEY_SEED, KEM_SEED, MAX_BUNDLES, MAX_ROOT_EPOCH_INTERVAL,
+    MAX_TIMELOCK_DELAY_SLOTS, MAX_VAULT_GUARD_WINDOW_SLOTS, MEMO_SEED, NF_PAGE_SEED,
+    NULLIFIER_SEED, NUM_ESCROW_SHARDS, POOL_SEED, PROTOCOL_VERSION, RENT_VAULT_SEED, ROOTS_SEED,
+    ROOT_CHECKPOINT_SEED, ROOT_RING_EPOCH, ROOT_RING_SLOT, SHA256_TREE_DEPTH_4ARY,
+    SHA256_ZERO_HASHES_4ARY, SIBLING_SEED, SLOT_ENTRY_LEN, SLOT_RING_LEN, SUBROOT_SEED,
+    TOTAL_PEAKS, TREE_SEED, UNWRAP_SEED, VAULT_AUTH_SEED, VAULT_GUARD_SEED, XWING_CT_LEN,
 };
-use pinocchio::{error::ProgramError, AccountView, Address};
+use pinocchio::{error::ProgramError, AccountView, Address, ProgramResult};
 
-/// System Program (`11111111111111111111111111111111`)
-pub const SYSTEM_PROGRAM_ID: Address = Address::new_from_array(SYSTEM_PROGRAM_BYTES);
-
-/// Classic SPL Token (`TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`)
-pub const SPL_TOKEN_ID: Address = Address::new_from_array(CLASSIC_TOKEN_PROGRAM_ID);
-
-/// SPL Token-2022 (`TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`)
-pub const TOKEN_2022_ID: Address = Address::new_from_array(TOKEN_2022_PROGRAM_ID);
-
-/// Associated Token Account Program (`ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL`)
-pub const ATA_PROGRAM_ID: Address = Address::new_from_array(ASSOCIATED_TOKEN_PROGRAM_ID);
-
-/// SPL ElGamal Registry Program (`regVYJW7tcT8zipN5YiBvHsvR5jXW1uLFxaHSbugABg`)
-pub const ELGAMAL_REGISTRY_ID: Address = Address::new_from_array(ELGAMAL_REGISTRY_PROGRAM_ID);
-
-/// Classic SPL Wrapped SOL Mint (`So11111111111111111111111111111111111111112`)
-pub const WSOL_MINT: Address = Address::new_from_array(WSOL_MINT_BYTES);
+pub const SPL_TOKEN_ID: Address = Address::new_from_array(audren_core::CLASSIC_TOKEN_PROGRAM_ID);
+pub const TOKEN_2022_ID: Address = Address::new_from_array(audren_core::TOKEN_2022_PROGRAM_ID);
+pub const ATA_PROGRAM_ID: Address =
+    Address::new_from_array(audren_core::ASSOCIATED_TOKEN_PROGRAM_ID);
+pub const ELGAMAL_REGISTRY_ID: Address =
+    Address::new_from_array(audren_core::ELGAMAL_REGISTRY_PROGRAM_ID);
+pub const SYSTEM_PROGRAM_ID: Address = Address::new_from_array(audren_core::SYSTEM_PROGRAM_ID);
+pub const BPF_LOADER_UPGRADEABLE_ID: Address =
+    Address::new_from_array(audren_core::BPF_LOADER_UPGRADEABLE_PROGRAM_ID);
+pub const WSOL_MINT: Address = Address::new_from_array(audren_core::WSOL_MINT);
 
 #[inline(always)]
-pub fn err(e: AudrenError) -> ProgramError {
+pub const fn err(e: AudrenError) -> ProgramError {
     ProgramError::Custom(e as u32)
 }
 
 #[inline(always)]
-pub fn ensure(cond: bool, e: AudrenError) -> Result<(), ProgramError> {
+pub fn ensure(cond: bool, e: AudrenError) -> ProgramResult {
     if cond {
         Ok(())
     } else {
@@ -47,20 +40,30 @@ pub fn ensure(cond: bool, e: AudrenError) -> Result<(), ProgramError> {
 }
 
 #[inline(always)]
-pub fn is_supported_token_program(addr: &Address) -> bool {
-    addr == &SPL_TOKEN_ID || addr == &TOKEN_2022_ID
+pub fn is_supported_token_program(prog: &Address) -> bool {
+    prog == &SPL_TOKEN_ID || prog == &TOKEN_2022_ID
 }
 
+#[inline]
+pub fn expected_ata(owner: &Address, token_prog: &Address, mint: &Address) -> Address {
+    Address::find_program_address(
+        &[owner.as_ref(), token_prog.as_ref(), mint.as_ref()],
+        &ATA_PROGRAM_ID,
+    )
+    .0
+}
+
+#[inline]
 pub fn check_owned_and_magic(
     acc: &AccountView,
     program_id: &Address,
     expected_len: usize,
     magic: &[u8; 8],
-) -> Result<(), ProgramError> {
+) -> ProgramResult {
     ensure(acc.owned_by(program_id), AudrenError::InvalidAccount)?;
-    let data = acc.try_borrow()?;
+    let d = acc.try_borrow()?;
     ensure(
-        data.len() == expected_len && &data[0..8] == magic,
+        d.len() == expected_len && &d[0..8] == magic,
         AudrenError::InvalidAccount,
     )
 }
@@ -73,84 +76,70 @@ pub fn vault_auth_pda(program_id: &Address, pool_id: u32) -> (Address, u8) {
     Address::find_program_address(&[VAULT_AUTH_SEED, &pool_id.to_le_bytes()], program_id)
 }
 
-pub fn lane_pda(program_id: &Address, pool_id: u32, lane_id: u8) -> (Address, u8) {
-    Address::find_program_address(&[LANE_SEED, &pool_id.to_le_bytes(), &[lane_id]], program_id)
+pub fn roots_pda(program_id: &Address, pool_id: u32) -> (Address, u8) {
+    Address::find_program_address(&[ROOTS_SEED, &pool_id.to_le_bytes()], program_id)
 }
 
-pub fn lane_rent_pda(program_id: &Address, pool_id: u32, lane_id: u8) -> (Address, u8) {
+pub fn tree_pda(program_id: &Address, pool_id: u32) -> (Address, u8) {
+    Address::find_program_address(&[TREE_SEED, &pool_id.to_le_bytes()], program_id)
+}
+
+pub fn rent_vault_pda(program_id: &Address, pool_id: u32) -> (Address, u8) {
+    Address::find_program_address(&[RENT_VAULT_SEED, &pool_id.to_le_bytes()], program_id)
+}
+
+pub fn bundle_pda(program_id: &Address, pool_id: u32, page_seq: u64) -> (Address, u8) {
     Address::find_program_address(
-        &[LANE_RENT_SEED, &pool_id.to_le_bytes(), &[lane_id]],
+        &[BUNDLE_SEED, &pool_id.to_le_bytes(), &page_seq.to_le_bytes()],
         program_id,
     )
 }
 
-pub fn nf_page_pda(program_id: &Address, pool_id: u32, lane_id: u8, page_seq: u64) -> (Address, u8) {
+pub fn sibling_pda(program_id: &Address, pool_id: u32, page_seq: u64) -> (Address, u8) {
     Address::find_program_address(
-        &[
-            NF_PAGE_SEED,
-            &pool_id.to_le_bytes(),
-            &[lane_id],
-            &page_seq.to_le_bytes(),
-        ],
+        &[SIBLING_SEED, &pool_id.to_le_bytes(), &page_seq.to_le_bytes()],
         program_id,
     )
 }
 
-pub fn subtree_pda(
-    program_id: &Address,
-    pool_id: u32,
-    lane_id: u8,
-    page_seq: u64,
-) -> (Address, u8) {
-    Address::find_program_address(
-        &[
-            SUBTREE_SEED,
-            &pool_id.to_le_bytes(),
-            &[lane_id],
-            &page_seq.to_le_bytes(),
-        ],
-        program_id,
-    )
-}
-
-pub fn subroot_pda(
-    program_id: &Address,
-    pool_id: u32,
-    lane_id: u8,
-    root_page_seq: u64,
-) -> (Address, u8) {
+pub fn subroot_pda(program_id: &Address, pool_id: u32, root_page_seq: u64) -> (Address, u8) {
     Address::find_program_address(
         &[
             SUBROOT_SEED,
             &pool_id.to_le_bytes(),
-            &[lane_id],
             &root_page_seq.to_le_bytes(),
         ],
         program_id,
     )
 }
 
-pub fn memo_pda(program_id: &Address, pool_id: u32, lane_id: u8, page_seq: u64) -> (Address, u8) {
+pub fn memo_pda(program_id: &Address, pool_id: u32, page_seq: u64) -> (Address, u8) {
     Address::find_program_address(
-        &[
-            MEMO_SEED,
-            &pool_id.to_le_bytes(),
-            &[lane_id],
-            &page_seq.to_le_bytes(),
-        ],
+        &[MEMO_SEED, &pool_id.to_le_bytes(), &page_seq.to_le_bytes()],
         program_id,
     )
 }
 
-pub fn roots_pda(program_id: &Address, pool_id: u32) -> (Address, u8) {
-    Address::find_program_address(&[ROOTS_SEED, &pool_id.to_le_bytes()], program_id)
+pub fn kem_pda(program_id: &Address, pool_id: u32, page_seq: u64) -> (Address, u8) {
+    Address::find_program_address(
+        &[KEM_SEED, &pool_id.to_le_bytes(), &page_seq.to_le_bytes()],
+        program_id,
+    )
+}
+
+pub fn kem_key_registry_pda(program_id: &Address, xwing_pk_sha256: &[u8; 32]) -> (Address, u8) {
+    Address::find_program_address(&[KEM_KEY_SEED, xwing_pk_sha256], program_id)
+}
+
+pub fn nf_page_pda(program_id: &Address, pool_id: u32, page_seq: u64) -> (Address, u8) {
+    Address::find_program_address(
+        &[NF_PAGE_SEED, &pool_id.to_le_bytes(), &page_seq.to_le_bytes()],
+        program_id,
+    )
 }
 
 pub fn nullifier_pda(program_id: &Address, pool_id: u32, nf: &[u8; 32]) -> (Address, u8) {
-    Address::find_program_address(
-        &[NULLIFIER_SEED, &pool_id.to_le_bytes(), nf],
-        program_id,
-    )
+    Address::find_program_address(&[NULLIFIER_SEED, &pool_id.to_le_bytes(), nf], program_id)
 }
 
 pub fn escrow_pda(program_id: &Address, pool_id: u32, shard: u8) -> (Address, u8) {
@@ -175,18 +164,10 @@ pub fn vault_guard_pda(program_id: &Address, pool_id: u32, mint: &Address) -> (A
 pub fn root_checkpoint_pda(
     program_id: &Address,
     pool_id: u32,
-    super_root: &[u8; 32],
+    cp_seed_hash: &[u8; 32],
 ) -> (Address, u8) {
     Address::find_program_address(
-        &[ROOT_CHECKPOINT_SEED, &pool_id.to_le_bytes(), super_root],
+        &[ROOT_CHECKPOINT_SEED, &pool_id.to_le_bytes(), cp_seed_hash],
         program_id,
     )
-}
-
-pub fn expected_ata(owner: &Address, token_program: &Address, mint: &Address) -> Address {
-    Address::find_program_address(
-        &[owner.as_ref(), token_program.as_ref(), mint.as_ref()],
-        &ATA_PROGRAM_ID,
-    )
-    .0
 }

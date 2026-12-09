@@ -6,8 +6,8 @@
  *   2. `/v1/fee-quote` across Transact withdraw (`unwrapWsol=true/false`) and ExecViaEscrow (`feeOnOutput=true/false`)
  *   3. Multi-aggregator `/v1/swap/quote` & `/v1/swap/instructions` (`jupiter`, `auto`, etc.)
  *   4. Zero-trust Firewall rejections:
- *        - Tag 3 (`Deposit`) rejected with 400
- *        - Tag 4 (`InitRootHistory`) rejected with 400
+ *        - Tag 0x12 (`Deposit`) rejected with 400
+ *        - Tag 0x13 (`RegisterKemKey`) & Tag 0x19 (`ArchiveRoot`) rejected with 400
  *        - Extra non-relayer signer rejected with 400
  *        - Wrong payer (not relayer) rejected with 400
  *        - Disallowed preInstruction program rejected with 400
@@ -15,11 +15,12 @@
  */
 
 import {
-  ASSET_MODE_PRIVATE,
   CLASSIC_TOKEN_PROGRAM_ID,
   ROOT_RING_EPOCH,
+  TAG_ARCHIVE_ROOT,
   TAG_DEPOSIT,
-  TAG_INIT_ROOT_HISTORY,
+  TAG_REGISTER_KEM_KEY,
+  VK_ID_DEFAULT,
   WSOL_MINT,
   base58Decode,
   base58Encode,
@@ -31,6 +32,11 @@ import {
   deriveVaultAuthPdaSync,
 } from '@audren-xyz/sdk'
 import { USDC_MAINNET_MINT_STR, toBase64 } from '../src/solana/codec'
+
+declare const process: {
+  env: Record<string, string | undefined>
+  exit(code?: number): never
+}
 
 const WSOL_MINT_STR = WSOL_MINT
 
@@ -70,8 +76,8 @@ async function main() {
     `Expected /v1/info rootsPda=${expectedRootsPda}, got ${String(infoMainnet.body.rootsPda)}`,
   )
   assert(
-    infoMainnet.body.version === '1.6.0',
-    `Expected /v1/info version=1.6.0, got ${String(infoMainnet.body.version)}`,
+    infoMainnet.body.version === '2.0.0',
+    `Expected /v1/info version=2.0.0, got ${String(infoMainnet.body.version)}`,
   )
   assert(
     !('checkpointSupport' in infoMainnet.body),
@@ -140,32 +146,35 @@ async function main() {
   assert(ix.status === 200 && ix.body.ok === true, `/v1/swap/instructions failed: ${JSON.stringify(ix.body)}`)
   console.log(`  [4/5] /v1/swap/quote & /v1/swap/instructions OK (provider=${quoteObj.provider}, out=${quoteObj.outAmount})`)
 
-  // 4. Zero-Trust Firewall Rejections (realistic >=12-account payloads exercising each exact rule!)
+  // 4. Zero-Trust Firewall Rejections (realistic >=13-account v2 payloads exercising each exact rule!)
   const devnetRelayer = String(infoDevnet.body.relayerPubkey)
   const validTxIx = buildTransactInstruction({
     payer: devnetRelayer,
     poolId: 0,
+    vkId: VK_ID_DEFAULT,
+    outputMask: 0,
+    kemMask: 0,
     rootRingKind: ROOT_RING_EPOCH,
     rootRingIdx: 0,
-    outLaneId: 0,
-    outSubSeq: 0n,
-    outRootSeq: 0n,
-    outMemoSeq: 0n,
-    outNfSeq: 0n,
-    outputMask: 0,
-    assetMode: ASSET_MODE_PRIVATE,
     proof192: new Uint8Array(192).fill(0x11),
     nf0: new Uint8Array(32).fill(0x01),
     nf1: new Uint8Array(32),
     cm0: new Uint8Array(32),
     cm1: new Uint8Array(32),
     cm2: new Uint8Array(32),
+    bInner: new Uint8Array(32),
     publicAmountOut: 0n,
     relayerFeeAmount: 0n,
-    memosBytes: new Uint8Array(0),
+    memos: [],
+    kemCts: [],
+    bundleSeq: 0n,
+    siblingSeq: 0n,
+    subrootSeq: 0n,
+    memoSeq: 0n,
+    nfPageSeq: 0n,
   })
 
-  // 4a. Tag 3 (Deposit) rejected on tag check
+  // 4a. Tag 0x12 (Deposit) rejected on tag check
   const depositTagPayload = new Uint8Array(validTxIx.data)
   depositTagPayload[0] = TAG_DEPOSIT
   const badTag = await fetchJson(`${RELAY_BASE}/v1/relay/submit`, {
@@ -181,27 +190,30 @@ async function main() {
     badTag.status === 400 &&
       badTag.body.code === 'FIREWALL_REJECTED' &&
       String(badTag.body.error ?? '').includes('Deposit'),
-    `Expected Tag 3 Deposit FIREWALL_REJECTED (400), got ${badTag.status}: ${JSON.stringify(badTag.body)}`,
+    `Expected Tag 0x12 Deposit FIREWALL_REJECTED (400), got ${badTag.status}: ${JSON.stringify(badTag.body)}`,
   )
 
-  // 4a-ii. Tag 4 (InitRootHistory) rejected on tag check
-  const initRootsPayload = new Uint8Array(validTxIx.data)
-  initRootsPayload[0] = TAG_INIT_ROOT_HISTORY
-  const badInitRoots = await fetchJson(`${RELAY_BASE}/v1/relay/submit`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      cluster: 'devnet',
-      instructionDataB64: toBase64(initRootsPayload),
-      accounts: validTxIx.accounts,
-    }),
-  })
-  assert(
-    badInitRoots.status === 400 &&
-      badInitRoots.body.code === 'FIREWALL_REJECTED' &&
-      String(badInitRoots.body.error ?? '').includes('InitRootHistory'),
-    `Expected Tag 4 InitRootHistory FIREWALL_REJECTED (400), got ${badInitRoots.status}: ${JSON.stringify(badInitRoots.body)}`,
-  )
+  // 4a-ii. Tag 0x13 (RegisterKemKey) & Tag 0x19 (ArchiveRoot) rejected on tag check
+  for (const [badTagVal, label] of [
+    [TAG_REGISTER_KEM_KEY, 'RegisterKemKey'],
+    [TAG_ARCHIVE_ROOT, 'ArchiveRoot'],
+  ] as const) {
+    const disallowedPayload = new Uint8Array(validTxIx.data)
+    disallowedPayload[0] = badTagVal
+    const badRes = await fetchJson(`${RELAY_BASE}/v1/relay/submit`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        cluster: 'devnet',
+        instructionDataB64: toBase64(disallowedPayload),
+        accounts: validTxIx.accounts,
+      }),
+    })
+    assert(
+      badRes.status === 400 && badRes.body.code === 'FIREWALL_REJECTED',
+      `Expected ${label} FIREWALL_REJECTED (400), got ${badRes.status}: ${JSON.stringify(badRes.body)}`,
+    )
+  }
 
   // 4b. Extra non-relayer signer rejected on signer check
   const extraSignerAccounts = validTxIx.accounts.map((a, idx) =>
@@ -249,45 +261,43 @@ async function main() {
   const validExecIx = buildExecViaEscrowInstruction({
     payer: devnetRelayer,
     poolId: 0,
-    rootRingKind: ROOT_RING_EPOCH,
-    rootRingIdx: 0,
-    outLaneId: 0,
-    outSubSeq: 0n,
-    outRootSeq: 0n,
-    outMemoSeq: 0n,
-    outNfSeq: 0n,
+    vkId: VK_ID_DEFAULT,
     escrowShard: 0,
     changeMask: 0,
-    feeOnOutput: false,
-    inLeg: {
-      mint: WSOL_MINT_STR,
-      vaultAta: deriveAssociatedTokenAddressSync(vaultAuth, WSOL_MINT_STR, CLASSIC_TOKEN_PROGRAM_ID).address,
-      escrowAta: deriveAssociatedTokenAddressSync(escrow, WSOL_MINT_STR, CLASSIC_TOKEN_PROGRAM_ID).address,
-      tokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
-    },
-    outLeg: {
-      mint: USDC_MAINNET_MINT_STR,
-      vaultAta: deriveAssociatedTokenAddressSync(vaultAuth, USDC_MAINNET_MINT_STR, CLASSIC_TOKEN_PROGRAM_ID).address,
-      escrowAta: deriveAssociatedTokenAddressSync(escrow, USDC_MAINNET_MINT_STR, CLASSIC_TOKEN_PROGRAM_ID).address,
-      tokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
-    },
-    relayerFeeAmount: 0n,
+    rootRingKind: ROOT_RING_EPOCH,
+    rootRingIdx: 0,
     proof192: new Uint8Array(192).fill(0x11),
     nf0: new Uint8Array(32).fill(0x02),
     nf1: new Uint8Array(32),
     cm0: new Uint8Array(32),
     cm1: new Uint8Array(32),
-    cm2: new Uint8Array(32),
+    execPre: new Uint8Array(32).fill(0x07),
+    outPre: new Uint8Array(32).fill(0x08),
+    rfdPre: new Uint8Array(32),
     amountIn: 100_000_000n,
     minAmountOut: 1n,
+    relayerFeeAmount: 0n,
     outStealthOwner: new Uint8Array(32).fill(0x03),
     outBlinding: new Uint8Array(32).fill(0x04),
     dynMemoHead: new Uint8Array(34).fill(0x05),
-    dynMemoMask: new Uint8Array(72).fill(0x06),
-    routerProg: base58Encode(new Uint8Array(32).fill(0x77)),
+    dynMask72: new Uint8Array(72).fill(0x06),
+    routerProgram: base58Encode(new Uint8Array(32).fill(0x77)),
     routerIxData: new Uint8Array([1, 2, 3]),
     routerAccounts: [{ pubkey: base58Encode(new Uint8Array(32).fill(0x88)), isSigner: false, isWritable: true }],
-    changeMemos: new Uint8Array(0),
+    changeMemos: [],
+    mintIn: WSOL_MINT_STR,
+    vaultInAta: deriveAssociatedTokenAddressSync(vaultAuth, WSOL_MINT_STR, CLASSIC_TOKEN_PROGRAM_ID).address,
+    escrowInSlot: deriveAssociatedTokenAddressSync(escrow, WSOL_MINT_STR, CLASSIC_TOKEN_PROGRAM_ID).address,
+    tokenProgIn: CLASSIC_TOKEN_PROGRAM_ID,
+    mintOut: USDC_MAINNET_MINT_STR,
+    vaultOutAta: deriveAssociatedTokenAddressSync(vaultAuth, USDC_MAINNET_MINT_STR, CLASSIC_TOKEN_PROGRAM_ID).address,
+    escrowOutSlot: deriveAssociatedTokenAddressSync(escrow, USDC_MAINNET_MINT_STR, CLASSIC_TOKEN_PROGRAM_ID).address,
+    tokenProgOut: CLASSIC_TOKEN_PROGRAM_ID,
+    bundleSeq: 0n,
+    siblingSeq: 0n,
+    subrootSeq: 0n,
+    memoSeq: 0n,
+    nfPageSeq: 0n,
   })
   const badPreIx = await fetchJson(`${RELAY_BASE}/v1/relay/submit`, {
     method: 'POST',
@@ -324,7 +334,7 @@ async function main() {
   )
 
   console.log(
-    `  [5/5] Zero-trust Firewall rejections OK (Tag 3, Tag 4, extra signer, wrong payer, disallowed preInstruction, removed /v1/checkpoint 404)`,
+    `  [5/5] Zero-trust Firewall rejections OK (Tag 0x12, Tag 0x13, Tag 0x19, extra signer, wrong payer, disallowed preInstruction, removed /v1/checkpoint 404)`,
   )
   console.log(`\nALL RELAY EMPIRICAL E2E CHECKS PASSED (${RELAY_BASE})\n`)
 }

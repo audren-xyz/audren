@@ -1,8 +1,12 @@
 import type { AggregatorId, Cluster } from './types'
 import type { RelayGuard } from './policy/guard-do'
 import type { FullViewingKey } from '@audren-xyz/sdk'
-import { base58Decode, formatAudrenAddress, validateNk } from '@audren-xyz/sdk'
-import { x25519 } from '@noble/curves/ed25519.js'
+import {
+  base58Decode,
+  formatAudrenFullAddress,
+  validateNk,
+  xwingPublicKeyFromSeed,
+} from '@audren-xyz/sdk'
 
 export interface Env {
   RELAY_GUARD: DurableObjectNamespace<RelayGuard>
@@ -21,7 +25,7 @@ export interface Env {
   DEVNET_RELAYER_SECRETS_JSON?: string
   /**
    * Optional read-only relayer `FullViewingKey` JSON
-   * (`{ spendPkHex, nkHex, viewSkHex, viewPkHex }`)
+   * (`{ spendPkHex, nkHex, xwingSeedHex }`)
    * with ZERO spend authority on the hot Worker, enabling Mode 1 shielded `cm2` fee verification
    * on private `Transact` transfers (`ASSET_MODE_PRIVATE`).
    */
@@ -459,6 +463,18 @@ export function loadPolicyConfig(env: Env): RelayPolicyConfig {
         )
       : defaultRevertBurnDevnet
 
+  const baseSwapFeeBps = Math.trunc(
+    parseNumStrict(env.BASE_SWAP_FEE_BPS, 25, 0, 1000, 'BASE_SWAP_FEE_BPS', configErrors),
+  )
+  const maxSelfPayBps = Math.trunc(
+    parseNumStrict(env.MAX_SELF_PAY_BPS, 450, 25, 2000, 'MAX_SELF_PAY_BPS', configErrors),
+  )
+  if (baseSwapFeeBps > maxSelfPayBps) {
+    configErrors.push(
+      `BASE_SWAP_FEE_BPS (${baseSwapFeeBps}) must be <= MAX_SELF_PAY_BPS (${maxSelfPayBps})`,
+    )
+  }
+
   return {
     defaultAggregator,
     enabledAggregators: new Set(rawEnabled.length > 0 ? rawEnabled : ['jupiter']),
@@ -467,12 +483,8 @@ export function loadPolicyConfig(env: Env): RelayPolicyConfig {
     configErrors,
     auditedSwapRouterPrograms,
     selfPayFeeMints,
-    baseSwapFeeBps: Math.trunc(
-      parseNumStrict(env.BASE_SWAP_FEE_BPS, 25, 0, 1000, 'BASE_SWAP_FEE_BPS', configErrors),
-    ),
-    maxSelfPayBps: Math.trunc(
-      parseNumStrict(env.MAX_SELF_PAY_BPS, 450, 25, 2000, 'MAX_SELF_PAY_BPS', configErrors),
-    ),
+    baseSwapFeeBps,
+    maxSelfPayBps,
     microSwapFeeBps: Math.trunc(
       parseNumStrict(env.MICRO_SWAP_FEE_BPS, 50, 0, 1000, 'MICRO_SWAP_FEE_BPS', configErrors),
     ),
@@ -603,19 +615,12 @@ export function getRelayerFvk(
     const obj = JSON.parse(raw) as Record<string, unknown>
     const spendPk = hexToBytes32(obj.spendPkHex)
     const nk = hexToBytes32(obj.nkHex)
-    const viewSk = hexToBytes32(obj.viewSkHex)
-    const viewPk = hexToBytes32(obj.viewPkHex)
-    if (!spendPk || !nk || !viewSk || !viewPk) return null
+    const xwingSeed = hexToBytes32(obj.xwingSeedHex)
+    if (!spendPk || !nk || !xwingSeed) return null
     validateNk(nk)
-    const derivedViewPk = x25519.getPublicKey(viewSk)
-    if (
-      derivedViewPk.byteLength !== viewPk.byteLength ||
-      derivedViewPk.some((b, i) => b !== viewPk[i])
-    ) {
-      return null
-    }
-    const fvk: FullViewingKey = { spendPk, nk, viewSk, viewPk }
-    return { fvk, shieldedAddress: formatAudrenAddress(spendPk, viewPk) }
+    const xwingPk = xwingPublicKeyFromSeed(xwingSeed)
+    const fvk: FullViewingKey = { spendPk, nk, xwingSeed }
+    return { fvk, shieldedAddress: formatAudrenFullAddress(spendPk, xwingPk) }
   } catch {
     return null
   }

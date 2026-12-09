@@ -31,10 +31,12 @@ export interface StoryboardReceipt {
   relayed: boolean
   pending?: boolean
   isSelfDeposit?: boolean
+  isDynamicMemo?: boolean
   summary: string
   gatewayHost?: string
   walletAddress?: string | null
   walletLabel?: string
+  withdrawRecipient?: string | null
   escrowShard?: number
   venueLabel?: string
 }
@@ -70,7 +72,6 @@ export function DemoPrivacyLens({
   addressLocked = false,
   gatewayHost,
   useRelayer,
-  activeLanes = 4,
   shieldedAssetCount,
   unspentNoteCount,
   poolTotalNotes,
@@ -137,7 +138,7 @@ export function DemoPrivacyLens({
       shortHint: 'Recipients see only their note; auditors see only exported proofs',
       title: 'What a counterparty or auditor sees',
       summary:
-        'A payment recipient only decrypts the single note sent to their X25519 view_pk. An auditor or counterparty only sees what you explicitly export: a Mode 1 single-note receipt, a read-only Mode 2 FullViewingKey, or a Mode 3 live ZK holdings proof (>= X or token ownership with exact balance hidden).',
+        'A payment recipient only decrypts the single note sealed to their hybrid PQ X-Wing public key. An auditor or counterparty only sees what you explicitly export: a Mode 1 single-note receipt, a read-only Mode 2 FullViewingKey, or a Mode 3 live BLS12-381 ZK holdings proof (>= X or token ownership with exact balance hidden).',
       activeNode: 1,
       meters: [
         { label: 'Your wallet', badge: useRelayer ? 'Absent' : 'Direct', state: (useRelayer ? 'sealed' : 'partial') as MeterState },
@@ -148,7 +149,7 @@ export function DemoPrivacyLens({
       visibleTitle: 'Only what you choose to share',
       visible: [
         ['Payment recipient', 'Only their incoming note (106 B memo)'],
-        ['Mode 1 receipt (1 note)', 'Mint + amount + SubtreePage leaf match'],
+        ['Mode 1 receipt (1 note)', 'Mint + amount + BundlePage leaf match'],
         ['Mode 2 FullViewingKey', 'Read-only inbound & outbound ledger'],
         ['Mode 3 ZK holdings proof', 'Live unspent >= X or token ownership (>= 1), exact balance hidden'],
       ],
@@ -164,7 +165,7 @@ export function DemoPrivacyLens({
       shortHint: 'RPC sees uniform pages; Gateway pays fees blind to private amounts',
       title: 'What Gateway, RPC & DEX aggregators see',
       summary:
-        'Audren splits roles cleanly. Ordinary RPC sees uniform full 10,240 B MemoPages + Rendezvous HRW decoy batches; DEX routers only see the pool escrow PDA; your Gateway pays Solana fees without knowing private transfer amounts.',
+        'Audren splits roles cleanly. Ordinary RPC sees uniform full 9,824 B MemoPages + Rendezvous HRW decoy batches; DEX routers only see the pool escrow PDA; your Gateway pays Solana fees without knowing private transfer amounts.',
       activeNode: 2,
       meters: [
         { label: 'Your wallet', badge: useRelayer ? 'Hidden' : 'Direct', state: (useRelayer ? 'sealed' : 'partial') as MeterState },
@@ -175,7 +176,7 @@ export function DemoPrivacyLens({
       visibleTitle: `Visible to ${useRelayer ? gatewayHost : 'RPC / host'}`,
       visible: [
         ['Gateway fee payer', useRelayer ? `${gatewayHost} (tx wire + daily RAM IP salt)` : 'Bypassed (Direct Self-Pay)'],
-        ['Ordinary Solana RPC', 'Uniform 10,240 B pages + HRW decoys'],
+        ['Ordinary Solana RPC', 'Uniform 9,824 B pages + HRW decoys'],
         ['DEX quote routers', 'Mints + net amount + shared escrow PDA'],
       ],
       hiddenTitle: 'Blind to infrastructure operators',
@@ -206,7 +207,7 @@ export function DemoPrivacyLens({
       ],
       visibleTitle: 'Public on Solscan',
       visible: [
-        ['Shared Pool #0', `${poolTotalNotes} notes across ${activeLanes} append lane${activeLanes === 1 ? '' : 's'}`],
+        ['Shared Pool #0', `${poolTotalNotes} bundles in unified H = 26 forest`],
         [
           useRelayer ? 'Relayed private tx' : 'Direct Self-Pay private tx',
           useRelayer
@@ -240,7 +241,7 @@ export function DemoPrivacyLens({
     {
       tag: '2 · ZK Envelope',
       title: '192 B Groth16 + memo',
-      detail: '106 B sealed memo (PQ nk AEAD / X25519 recipient / nk XOR dynamic)',
+      detail: '106 B sealed memo (PQ nk AEAD / 1-tx X-Wing KEM / nk XOR dynamic)',
     },
     {
       tag: '3 · Gateway / Pool',
@@ -442,60 +443,90 @@ export function LiveReceiptStoryboard({
 
   const storyboard = (() => {
     if (receipt.category === 'deposit') {
+      const isPending = Boolean(receipt.pending)
       return {
         nodes: [
           {
             step: '1 · Public entry',
             title: shortWallet,
-            desc: 'Signed Tag 3 Deposit into the shared Vault Authority ATA.',
+            desc: isPending
+              ? 'Submitted Deposit (0x12) into the shared Vault Authority ATA; awaiting confirmation.'
+              : 'Signed Deposit (0x12) into the shared Vault Authority ATA.',
             tone: 'public' as const,
           },
           {
             step: '2 · Inline root',
-            title: 'GlobalRootHistory',
-            desc: 'Commitment appended to 4-ary tree with zero background cranks.',
+            title: isPending ? 'Root update pending' : 'GlobalRootHistory',
+            desc: isPending
+              ? 'Bundle insertion into the unified H = 26 forest awaits Solana confirmation.'
+              : 'Bundle appended to unified H = 26 forest with zero background cranks.',
             tone: 'normal' as const,
           },
           {
             step: '3 · Sealed note',
-            title: receipt.isSelfDeposit === false ? '106 B recipient memo' : '106 B PQ self-memo',
-            desc:
-              receipt.isSelfDeposit === false
-                ? 'Encrypted with X25519 ECDH ChaCha20-Poly1305; only the recipient’s viewing key can decrypt it (and only their spending key can spend it).'
-                : 'Encrypted with PQ symmetric nk-keyed ChaCha20-Poly1305; only your viewing key decrypts it, ready to spend now.',
+            title: receipt.isDynamicMemo
+              ? receipt.isSelfDeposit === false
+                ? 'Dynamic X-Wing memo'
+                : 'Dynamic masked memo'
+              : receipt.isSelfDeposit === false
+                ? 'Hybrid PQ X-Wing memo'
+                : '106 B PQ self-memo',
+            desc: isPending
+              ? receipt.isDynamicMemo
+                ? receipt.isSelfDeposit === false
+                  ? 'Dynamic on-chain amount stamping with 1-tx hybrid PQ X-Wing mask; note becomes spendable once Solana confirms this deposit.'
+                  : 'Dynamic on-chain amount stamping with PQ symmetric nk mask; note becomes spendable once Solana confirms this deposit.'
+                : receipt.isSelfDeposit === false
+                  ? 'Encrypted with 1-tx hybrid PQ X-Wing + ChaCha20-Poly1305; note becomes spendable once Solana confirms this deposit.'
+                  : 'Encrypted with PQ symmetric nk-keyed ChaCha20-Poly1305; note becomes spendable once Solana confirms this deposit.'
+              : receipt.isDynamicMemo
+                ? receipt.isSelfDeposit === false
+                  ? 'Dynamic on-chain amount stamping with 1-tx hybrid PQ X-Wing (ML-KEM-768 + X25519) mask; only the recipient’s viewing key recovers it (and only their spending key can spend it).'
+                  : 'Dynamic on-chain amount stamping with PQ symmetric nk mask; only your viewing key recovers it, ready to spend now.'
+                : receipt.isSelfDeposit === false
+                  ? 'Encrypted with 1-tx hybrid PQ X-Wing (ML-KEM-768 + X25519) + ChaCha20-Poly1305; only the recipient’s viewing key can decrypt it (and only their spending key can spend it).'
+                  : 'Encrypted with PQ symmetric nk-keyed ChaCha20-Poly1305; only your viewing key decrypts it, ready to spend now.',
             tone: 'sealed' as const,
           },
         ],
         xray: [
-          { field: 'Depositor & amount', value: 'Public on entry', kind: 'public' as const },
+          { field: 'Depositor & amount', value: isPending ? 'Pending confirmation' : 'Public on entry', kind: 'public' as const },
           { field: 'Shielded recipient', value: 'Encrypted 106 B memo', kind: 'hidden' as const },
           { field: 'Future spends', value: 'No direct cryptographic link', kind: 'hidden' as const },
         ],
-        observerCheck:
-          'Open Solscan: your public deposit amount and wallet are visible (normal for shielding). The shielded recipient key and future spends have no direct cryptographic link on-chain (avoid immediate exact-amount exits to reduce timing/amount correlation).',
+        observerCheck: isPending
+          ? 'Open Solscan to confirm whether this deposit landed before retrying. Once confirmed, your public deposit amount and wallet are visible while the shielded recipient key and future spends remain unlinked.'
+          : 'Open Solscan: your public deposit amount and wallet are visible (normal for shielding). The shielded recipient key and future spends have no direct cryptographic link on-chain (avoid immediate exact-amount exits to reduce timing/amount correlation).',
       }
     }
     if (receipt.category === 'send' || receipt.category === 'merge') {
+      const isPending = Boolean(receipt.pending)
       return {
         nodes: [
           {
             step: '1 · Local proof',
-            title: '192 B BN254 Groth16',
+            title: '192 B BLS12-381 Groth16',
             desc: `Proved in browser Web Worker${receipt.proverMs ? ` (${receipt.proverMs} ms)` : ''}; keys never left RAM.`,
             tone: 'sealed' as const,
           },
           {
             step: '2 · Fee payer',
             title: receipt.relayed ? (receipt.gatewayHost ?? 'Audren Gateway') : shortWallet,
-            desc: receipt.relayed
-              ? `Gateway paid Solana fees & rent; ${shortWallet} is absent from this tx.`
-              : 'Submitted directly with your connected wallet as fee payer.',
+            desc: isPending
+              ? receipt.relayed
+                ? `Gateway broadcast this transaction; ${shortWallet} is absent while awaiting confirmation.`
+                : 'Submitted directly with your connected wallet as fee payer; awaiting confirmation.'
+              : receipt.relayed
+                ? `Gateway paid Solana fees & rent; ${shortWallet} is absent from this tx.`
+                : 'Submitted directly with your connected wallet as fee payer.',
             tone: receipt.relayed ? ('normal' as const) : ('public' as const),
           },
           {
             step: '3 · On-chain state',
-            title: 'Nullifiers + sealed memos',
-            desc: 'Spent marks recorded; token, amount, and stealth recipient stay hidden.',
+            title: isPending ? 'Settlement pending' : 'Nullifiers + sealed memos',
+            desc: isPending
+              ? 'Nullifiers and sealed memos will be recorded once Solana confirms; check Solscan before retrying.'
+              : 'Spent marks recorded; token, amount, and stealth recipient stay hidden.',
             tone: 'sealed' as const,
           },
         ],
@@ -506,14 +537,17 @@ export function LiveReceiptStoryboard({
             kind: (receipt.relayed ? 'hidden' : 'public') as 'hidden' | 'public',
           },
           { field: 'Token & amount', value: 'Sealed inside 106 B memo', kind: 'hidden' as const },
-          { field: 'Spent source note', value: 'Unlinkable nullifier', kind: 'hidden' as const },
+          { field: 'Spent source note', value: isPending ? 'Pending confirmation' : 'Unlinkable nullifier', kind: 'hidden' as const },
         ],
-        observerCheck: receipt.relayed
-          ? `Open Solscan and look for ${shortWallet}, the token, the amount, or the recipient: none of them appear. Only the Gateway fee payer, 192 B proof, nullifiers, and 106 B ciphertexts are on-chain.`
-          : 'Open Solscan: token, amount, and stealth recipient are hidden inside encrypted memos, while your wallet appears as fee payer because Direct Self-Pay was selected.',
+        observerCheck: isPending
+          ? 'Open Solscan to confirm settlement status before retrying. Once confirmed, token, amount, and stealth recipient stay hidden inside encrypted memos.'
+          : receipt.relayed
+            ? `Open Solscan and look for ${shortWallet}, the token, the amount, or the recipient: none of them appear. Only the Gateway fee payer, 192 B proof, nullifiers, and 106 B ciphertexts are on-chain.`
+            : 'Open Solscan: token, amount, and stealth recipient are hidden inside encrypted memos, while your wallet appears as fee payer because Direct Self-Pay was selected.',
       }
     }
     if (receipt.category === 'swap' || receipt.category === 'defi') {
+      const isPending = Boolean(receipt.pending)
       return {
         nodes: [
           {
@@ -528,66 +562,104 @@ export function LiveReceiptStoryboard({
               receipt.escrowShard !== undefined
                 ? `Escrow Shard #${receipt.escrowShard}`
                 : 'Shared Escrow PDA',
-            desc: `${receipt.venueLabel ?? 'External DeFi'} ran atomically through a shared pool escrow PDA.`,
+            desc: isPending
+              ? `${receipt.venueLabel ?? 'External DeFi'} CPI through a shared pool escrow PDA awaits Solana confirmation.`
+              : `${receipt.venueLabel ?? 'External DeFi'} ran atomically through a shared pool escrow PDA.`,
             tone: 'public' as const,
           },
           {
             step: '3 · Private output',
-            title: 'Reshielded note',
-            desc: 'Exact measured net output reshielded into an XOR-masked AUD1DYN1 note.',
+            title: isPending ? 'Reshield pending' : 'Reshielded note',
+            desc: isPending
+              ? 'Measured net output will be reshielded into an XOR-masked AUDQDYN1 note upon confirmation.'
+              : 'Exact measured net output reshielded into an XOR-masked AUDQDYN1 note.',
             tone: 'sealed' as const,
           },
         ],
         xray: [
           { field: `Your ${receiptWalletLabel}`, value: receipt.relayed ? 'Absent on Solscan' : 'Fee payer (Direct)', kind: (receipt.relayed ? 'hidden' : 'public') as 'hidden' | 'public' },
-          { field: 'DeFi / DEX CPI leg', value: `Public via Escrow #${receipt.escrowShard ?? 0}`, kind: 'public' as const },
-          { field: 'New output owner', value: 'Sealed AUD1DYN1 note', kind: 'hidden' as const },
+          { field: 'DeFi / DEX CPI leg', value: isPending ? 'Pending confirmation' : `Public via Escrow #${receipt.escrowShard ?? 0}`, kind: 'public' as const },
+          { field: 'New output owner', value: 'Sealed AUDQDYN1 note', kind: 'hidden' as const },
         ],
-        observerCheck: receipt.relayed
-          ? `Open Solscan: observers see the shared Audren escrow PDA interacting with the DeFi protocol (public trade/yield leg), never your ${receiptWalletLabel} or who owns the newly shielded output note.`
-          : `Open Solscan: observers see the shared Audren escrow PDA interacting with the DeFi protocol and your ${receiptWalletLabel} paying transaction fees (Direct Self-Pay), while the spent input note and newly shielded output owner remain hidden.`,
+        observerCheck: isPending
+          ? 'Open Solscan to confirm settlement status before retrying. Once confirmed, observers see only the shared Audren escrow PDA interacting with the DeFi protocol while input and output ownership stay hidden.'
+          : receipt.relayed
+            ? `Open Solscan: observers see the shared Audren escrow PDA interacting with the DeFi protocol (public trade/yield leg), never your ${receiptWalletLabel} or who owns the newly shielded output note.`
+            : `Open Solscan: observers see the shared Audren escrow PDA interacting with the DeFi protocol and your ${receiptWalletLabel} paying transaction fees (Direct Self-Pay), while the spent input note and newly shielded output owner remain hidden.`,
       }
     }
+    const isSelfWithdraw = Boolean(
+      receipt.withdrawRecipient &&
+        receipt.walletAddress &&
+        receipt.withdrawRecipient === receipt.walletAddress,
+    )
+    const isPending = Boolean(receipt.pending)
     return {
       nodes: [
         {
           step: '1 · Hidden input',
           title: '192 B Groth16 proof',
-          desc: `Spent a shielded note without linking back to its original deposit${receipt.proverMs ? ` (${receipt.proverMs} ms)` : ''}.`,
+          desc: isPending
+            ? `Submitted a zero-knowledge spend proof${receipt.proverMs ? ` (${receipt.proverMs} ms)` : ''}; awaiting confirmation on Solana.`
+            : `Spent a shielded note without linking back to its original deposit${receipt.proverMs ? ` (${receipt.proverMs} ms)` : ''}.`,
           tone: 'sealed' as const,
         },
         {
           step: '2 · Vault payout',
           title: receipt.relayed ? (receipt.gatewayHost ?? 'Audren Gateway') : shortWallet,
-          desc: receipt.relayed
-            ? 'Gateway paid transaction fees while Shared Vault Authority released exact funds (or atomic WSOL unwrap PDA).'
-            : `Your ${receiptWalletLabel} paid Solana fees directly while Shared Vault Authority released exact funds (or atomic WSOL unwrap PDA).`,
+          desc: isPending
+            ? receipt.relayed
+              ? 'Gateway broadcast the exit transaction; waiting for on-chain settlement from Shared Vault Authority.'
+              : `Your ${receiptWalletLabel} broadcast the exit transaction directly; waiting for on-chain settlement.`
+            : receipt.relayed
+              ? 'Gateway paid transaction fees while Shared Vault Authority released exact funds (or atomic WSOL unwrap PDA).'
+              : `Your ${receiptWalletLabel} paid Solana fees directly while Shared Vault Authority released exact funds (or atomic WSOL unwrap PDA).`,
           tone: receipt.relayed ? ('normal' as const) : ('public' as const),
         },
         {
           step: '3 · Public exit',
-          title: 'Destination funded',
-          desc: 'Recipient address, token, and amount are public on Solana as expected on exit.',
+          title: isPending ? 'Settlement pending' : 'Destination funded',
+          desc: isPending
+            ? 'Destination balance will update once Solana confirms this transaction; verify on Solscan before retrying.'
+            : isSelfWithdraw
+              ? `Recipient matches your connected ${receiptWalletLabel}, so this exit is visibly linked to that public address.`
+              : 'Recipient address, token, and amount are public on Solana as expected on exit.',
           tone: 'public' as const,
         },
       ],
       xray: [
         { field: 'Prior funding deposit', value: 'Unlinkable nullifier', kind: 'hidden' as const },
         ...(receipt.relayed
-          ? []
+          ? isSelfWithdraw
+            ? [
+                {
+                  field: `Your ${receiptWalletLabel}`,
+                  value: 'Public exit destination',
+                  kind: 'public' as const,
+                },
+              ]
+            : []
           : [
               {
                 field: `Your ${receiptWalletLabel}`,
-                value: 'Fee payer (Direct)',
+                value: isSelfWithdraw ? 'Fee payer & exit destination' : 'Fee payer (Direct)',
                 kind: 'public' as const,
               },
             ]),
-        { field: 'Vault payout & exit', value: 'Public on Solscan', kind: 'public' as const },
+        {
+          field: 'Vault payout & exit',
+          value: isPending ? 'Pending confirmation' : 'Public on Solscan',
+          kind: 'public' as const,
+        },
         { field: 'Change note (if any)', value: 'Encrypted 106 B memo', kind: 'hidden' as const },
       ],
-      observerCheck: receipt.relayed
-        ? `Open Solscan: you see the shared Audren vault paying the exit destination and the gateway paying Solana fees and rent, with zero on-chain link to your ${receiptWalletLabel} or which prior deposit funded the spent note.`
-        : `Open Solscan: you see the shared Audren vault paying the exit destination and your ${receiptWalletLabel} paying Solana fees and rent (Direct Self-Pay), with zero on-chain link showing which prior deposit funded the spent note.`,
+      observerCheck: isPending
+        ? `Open Solscan to confirm settlement status before retrying. Once confirmed, observers see the shared Audren vault paying the public destination${isSelfWithdraw ? ` (your connected ${receiptWalletLabel})` : ''}, without revealing which prior deposit funded the spent note.`
+        : isSelfWithdraw
+          ? `Open Solscan: because you withdrew to your own connected ${receiptWalletLabel}, observers see the shared Audren vault paying that wallet directly, while the prior shielded funding deposit remains unlinkable.`
+          : receipt.relayed
+            ? `Open Solscan: you see the shared Audren vault paying the exit destination and the gateway paying Solana fees and rent, with zero on-chain link to your ${receiptWalletLabel} or which prior deposit funded the spent note.`
+            : `Open Solscan: you see the shared Audren vault paying the exit destination and your ${receiptWalletLabel} paying Solana fees and rent (Direct Self-Pay), with zero on-chain link showing which prior deposit funded the spent note.`,
     }
   })()
 

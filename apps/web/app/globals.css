@@ -2996,6 +2996,11 @@ pre,
   color: var(--vermilion);
 }
 
+.lv-receipt-verdict.is-unavailable {
+  background: #f6efe0;
+  color: #7c5611;
+}
+
 /* Custom Gateway Endpoint Controls */
 
 .lv-custom-relay {

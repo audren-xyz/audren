@@ -1,10 +1,10 @@
 [package]
 name = "audren"
-version = "1.7.0"
+version = "2.0.0"
 edition = "2021"
 license = "Apache-2.0"
 publish = false
-description = "Audren — Multi-Asset Global Shielded Pool (BN254 Groth16) and Protocol-Agnostic DeFi Execution Program on Solana (Pinocchio + sBPFv3)."
+description = "Audren v2 — Zero-BN254 Multi-Asset Global Shielded Pool (BLS12-381 Groth16 + X-Wing Hybrid PQ) and Protocol-Agnostic DeFi Execution Program on Solana (Pinocchio + sBPFv3)."
 
 [lib]
 name = "audren"
@@ -12,13 +12,14 @@ crate-type = ["cdylib", "lib"]
 
 [features]
 no-entrypoint = []
+dev-vk = []
+test-vk-rotation = ["dev-vk"]
 
 [dependencies]
 audren-core = { path = "../crates/audren-core" }
-groth16-solana = { version = "=0.3.1", default-features = false }
 pinocchio = { version = "=0.12.0", default-features = false, features = ["copy", "cpi", "sha2"] }
 pinocchio-system = "=0.7.1"
-solana-poseidon = { version = "=5.0.1", default-features = false }
+solana-define-syscall = { version = "=5.4.0", default-features = false }
 
 [target.'cfg(not(any(target_os = "solana", target_arch = "bpf")))'.dependencies]
 solana-address = { version = "2", features = ["curve25519"] }

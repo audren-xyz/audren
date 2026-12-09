@@ -10,12 +10,12 @@ import styles from '@/components/SubpageShell.module.css'
 export const metadata: Metadata = {
   title: 'How Solana Shielded Transfers & Stealth Addresses Work',
   description:
-    'See how reusable aud1... stealth addresses, local BN254 Groth16 proofs, zero-indexer RPC sync, and ExecViaEscrow DeFi CPIs work in one Solana MASP.',
+    'See how reusable audpq1.../aud1... stealth addresses, 1-tx X-Wing hybrid PQ memos, local BLS12-381 Groth16 proofs, zero-indexer RPC sync, and ExecViaEscrow DeFi CPIs work in one Solana MASP.',
   alternates: pageAlternates('https://audren.xyz/how-it-works/'),
   openGraph: {
     title: 'How Solana Shielded Transfers & Stealth Addresses Work · Audren',
     description:
-      'Step through reusable aud1... stealth addresses, local BN254 Groth16 proofs, zero-indexer RPC sync, and atomic shielded DeFi settlement on Solana.',
+      'Step through reusable audpq1.../aud1... stealth addresses, 1-tx X-Wing hybrid PQ memos, local BLS12-381 Groth16 proofs, zero-indexer RPC sync, and atomic shielded DeFi settlement on Solana.',
     url: 'https://audren.xyz/how-it-works/',
     siteName: 'Audren',
     type: 'article',
@@ -47,19 +47,19 @@ const HOW_IT_WORKS_JSON_LD = jsonLdScript({
           '@type': 'HowToStep',
           position: 1,
           name: 'Deposit existing SOL, SPL, or Token-2022 assets',
-          text: 'Deposit native SOL (wrapped atomically as WSOL), classic SPL, or transferable Token-2022 tokens into the shared vault via Tag 3 Deposit with zero ZK proof and instant inline GlobalRootHistory update.',
+          text: 'Deposit native SOL (wrapped atomically as WSOL), classic SPL, or transferable Token-2022 tokens into the shared vault via Deposit (0x12) with zero ZK proof and instant inline GlobalRootHistory update.',
         },
         {
           '@type': 'HowToStep',
           position: 2,
-          name: 'Send privately to a reusable aud1... stealth address',
-          text: 'Generate a local 192 B BN254 Groth16 proof in WASM or native FFI to spend prior notes and create encrypted 106 B memos hiding spent note, recipient, asset, and amount.',
+          name: 'Send privately to a reusable audpq1... or aud1... stealth address',
+          text: 'Generate a local 192 B BLS12-381 Groth16 proof in WASM or native FFI to spend prior notes and create 1-tx hybrid PQ X-Wing encrypted memos hiding spent note, recipient, asset, and amount.',
         },
         {
           '@type': 'HowToStep',
           position: 3,
           name: 'Run single-transaction shielded DeFi via ExecViaEscrow',
-          text: 'Route Native SOL, SPL, or Token-2022 liquidity through unmodified Solana programs (Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute, CLOBs with lossless AUD1RFD1 partial-fill refunds, stake pools, Kamino) inside one Transaction v1 and reshield the measured net output.',
+          text: 'Route Native SOL, SPL, or Token-2022 liquidity through unmodified Solana programs (Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute, CLOBs with lossless AUDQRFD1 partial-fill refunds, stake pools, Kamino) inside one Transaction v1 and reshield the measured net output.',
         },
         {
           '@type': 'HowToStep',

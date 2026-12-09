@@ -1,26 +1,29 @@
-//! BN254 Groth16 prover wrapper (`AudrenProver`) over `audren-circuits`.
+//! BLS12-381 Groth16 prover wrapper (`AudrenProver`) over `audren-circuits`
+//! (`JoinSplitRedundantForestCircuit`, unified `H = 26`, `52` uncompressed peaks + `17` scalars).
 
-use ark_bn254::{Bn254, Fr};
+use ark_bls12_381::{Bls12_381, Fr};
 use ark_ff::PrimeField;
 use ark_groth16::{ProvingKey, VerifyingKey};
 use audren_circuits::{
     deserialize_pk_compressed,
-    joinsplit::{JoinSplit4AryCircuit, JoinSplitInputWitness, JoinSplitOutputWitness},
+    joinsplit::{
+        ExecOutputParams, JoinSplitInputWitness, JoinSplitOutputWitness,
+        JoinSplitRedundantForestCircuit,
+    },
     load_canonical_joinsplit_keys,
-    merkle::MerklePath4Ary,
     note::{
         compute_note_commitment, compute_real_nullifier, derive_asset_id, derive_nullifier_key,
-        derive_spend_pk, derive_stealth_owner, JoinSplitPublicInputs,
+        derive_spend_pk, derive_stealth_owner, JoinSplitDirectScalars,
     },
     poseidon::{fr_from_be_bytes_strict, fr_to_be_bytes},
     serialize_pk_compressed,
-    solana_export::proof_to_solana_compressed_192,
+    solana_export::{compute_a_global_compressed, proof_to_solana_compressed_192},
     try_prove_joinsplit, verify_joinsplit_offchain,
 };
 use audren_core::{
     instruction::GROTH16_PROOF_LEN,
-    layout::{GlobalRootHistory, RootSnapshotChoice},
-    mask_to_fr_be,
+    layout::GlobalRootHistory,
+    mask_to_fr_be, TOTAL_PEAKS,
 };
 use rand::{
     rngs::{OsRng, StdRng},
@@ -29,9 +32,12 @@ use rand::{
 use solana_address::Address;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{store::CompactWalletStore, ClientError};
+use crate::{
+    store::{CompactWalletStore, RootSnapshotChoice},
+    ClientError,
+};
 
-/// Canonical `asset_id` for SOL/WSOL (`None`) or any SPL / Token-2022 mint (`Some(&mint)`).
+/// Canonical BLS12-381 `asset_id` for SOL/WSOL (`None`) or any SPL / Token-2022 mint (`Some(&mint)`).
 pub fn asset_id_for_mint(mint: Option<&Address>) -> Fr {
     match mint {
         None => derive_asset_id(&audren_core::WSOL_MINT),
@@ -39,12 +45,12 @@ pub fn asset_id_for_mint(mint: Option<&Address>) -> Fr {
     }
 }
 
-/// Canonical 32-byte BE `asset_id` for SOL/WSOL (`None`) or any SPL / Token-2022 mint (`Some(&mint)`).
+/// Canonical 32-byte BE BLS12-381 `asset_id` for SOL/WSOL (`None`) or any SPL / Token-2022 mint.
 pub fn asset_id_bytes_for_mint(mint: Option<&Address>) -> [u8; 32] {
     fr_to_be_bytes(&asset_id_for_mint(mint))
 }
 
-/// Proof output bundle ready for Transaction v1 (`0x81`) serialization.
+/// Proof output bundle ready for Audren v2 `Transact` (`0x14`) or `ExecViaEscrow` (`0x15`).
 #[derive(Clone, Debug)]
 pub struct JoinSplitProofBundle {
     pub proof_192: [u8; GROTH16_PROOF_LEN],
@@ -53,66 +59,69 @@ pub struct JoinSplitProofBundle {
     pub cm0: [u8; 32],
     pub cm1: [u8; 32],
     pub cm2: [u8; 32],
-    pub public_input_hash: [u8; 32],
-    pub public_inputs: JoinSplitPublicInputs,
+    pub b_inner: [u8; 32],
+    pub exec_pre: [u8; 32],
+    pub out_pre: [u8; 32],
+    pub rfd_pre: [u8; 32],
+    pub a_global: [u8; 48],
+    pub direct_scalars: JoinSplitDirectScalars,
 }
 
-/// Holds the BN254 Groth16 proving key for the frozen `JoinSplit4AryCircuit` (`17,861` R1CS).
+/// Holds the BLS12-381 Groth16 proving & verifying keys for `JoinSplitRedundantForestCircuit`.
 #[derive(Clone)]
 pub struct AudrenProver {
-    pub pk: ProvingKey<Bn254>,
-    pub vk: VerifyingKey<Bn254>,
+    pub pk: ProvingKey<Bls12_381>,
+    pub vk: VerifyingKey<Bls12_381>,
 }
 
 impl AudrenProver {
-    /// Load the canonical Groth16 ceremony proving & verifying keys (offline, ~15 ms,
-    /// matches `program/src/vk_generated.rs` and `ceremony/transcript.json`).
+    /// Load the canonical embedded BLS12-381 proving & verifying keys.
     pub fn from_canonical_pk() -> Self {
         let (pk, vk) = load_canonical_joinsplit_keys();
         Self { pk, vk }
     }
 
-    /// Load from a compressed `ProvingKey<Bn254>` byte buffer (`~3.75 MB`), enforcing canonical
-    /// ceremony `CANONICAL_PK_BYTES` and `CANONICAL_PK_SHA256` digest parity before curve validation.
-    pub fn from_compressed_pk(bytes: &[u8]) -> Result<Self, ClientError> {
-        use sha2::{Digest, Sha256};
-        if bytes.len() != audren_circuits::CANONICAL_PK_BYTES {
-            return Err(ClientError::InvalidEncoding(
-                "proving key length does not match CANONICAL_PK_BYTES",
-            ));
-        }
-        let digest = Sha256::digest(bytes);
-        let mut hex = String::with_capacity(64);
-        for b in digest {
-            use std::fmt::Write as _;
-            let _ = write!(&mut hex, "{b:02x}");
-        }
-        if hex != audren_circuits::CANONICAL_PK_SHA256 {
-            return Err(ClientError::InvalidEncoding(
-                "proving key SHA-256 does not match CANONICAL_PK_SHA256",
-            ));
-        }
-        Self::from_custom_compressed_pk(bytes)
-    }
-
-    /// Load an arbitrary custom/test compressed `ProvingKey<Bn254>` byte buffer without pinning
-    /// `CANONICAL_PK_SHA256` (still validates on-curve points and structural invariants).
+    /// Load a custom/test compressed `ProvingKey<Bls12_381>` byte buffer (validates curve & structure).
     pub fn from_custom_compressed_pk(bytes: &[u8]) -> Result<Self, ClientError> {
         let pk = deserialize_pk_compressed(bytes)
-            .map_err(|_| ClientError::InvalidEncoding("invalid compressed proving key"))?;
+            .map_err(|_| ClientError::InvalidEncoding("invalid compressed BLS12-381 proving key"))?;
         let vk = pk.vk.clone();
         Ok(Self { pk, vk })
     }
 
-    /// Export compressed proving key bytes (`~3.75 MB`).
+    /// Load a compressed `ProvingKey<Bls12_381>` enforcing `CANONICAL_PK_BYTES` / `CANONICAL_PK_SHA256`
+    /// once ceremony constants are frozen.
+    pub fn from_compressed_pk(bytes: &[u8]) -> Result<Self, ClientError> {
+        use sha2::{Digest, Sha256};
+        if audren_circuits::CANONICAL_PK_BYTES > 0 {
+            if bytes.len() != audren_circuits::CANONICAL_PK_BYTES {
+                return Err(ClientError::InvalidEncoding(
+                    "proving key length does not match CANONICAL_PK_BYTES",
+                ));
+            }
+            let digest = Sha256::digest(bytes);
+            let mut hex = String::with_capacity(64);
+            for b in digest {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            if hex != audren_circuits::CANONICAL_PK_SHA256 {
+                return Err(ClientError::InvalidEncoding(
+                    "proving key SHA-256 does not match CANONICAL_PK_SHA256",
+                ));
+            }
+        }
+        Self::from_custom_compressed_pk(bytes)
+    }
+
     pub fn compressed_pk_bytes(&self) -> Vec<u8> {
         serialize_pk_compressed(&self.pk)
     }
 
-    /// Generate a 192-byte compressed BN254 Groth16 proof with caller-supplied randomness.
+    /// Generate a 192-byte compressed BLS12-381 Groth16 proof with caller-supplied randomness.
     pub fn prove<R: RngCore + CryptoRng>(
         &self,
-        circuit: JoinSplit4AryCircuit,
+        circuit: JoinSplitRedundantForestCircuit,
         rng: &mut R,
     ) -> JoinSplitProofBundle {
         let mut seed = Zeroizing::new([0u8; 32]);
@@ -120,77 +129,60 @@ impl AudrenProver {
         self.prove_with_seed(circuit, *seed)
     }
 
-    /// Generate a deterministic 192-byte compressed BN254 Groth16 proof from an explicit 32-byte seed,
-    /// checking R1CS satisfaction BEFORE proving (zero debug-build panic) and verifying off-chain
-    /// satisfaction afterwards as defense-in-depth, returning `Err(ClientError::InvalidProofInput)`
-    /// if the witness does not satisfy the circuit constraints.
+    /// Fallible deterministic BLS12-381 Groth16 proof generation checking R1CS satisfaction before
+    /// proving and verifying off-chain afterwards as defense-in-depth.
     pub fn try_prove_with_seed(
         &self,
-        circuit: JoinSplit4AryCircuit,
+        circuit: JoinSplitRedundantForestCircuit,
         mut seed: [u8; 32],
     ) -> Result<JoinSplitProofBundle, ClientError> {
-        let public_inputs = circuit.public_inputs();
-        let pub_hash = public_inputs.compute_hash();
+        if circuit.peaks.len() != TOTAL_PEAKS {
+            seed.zeroize();
+            return Err(ClientError::InvalidProofInput(
+                "circuit peaks length must equal TOTAL_PEAKS (52)",
+            ));
+        }
+        if seed == [0u8; 32] {
+            return Err(ClientError::InvalidProofInput(
+                "proving seed must be non-zero",
+            ));
+        }
+        let direct_scalars = circuit.direct_scalars();
+        let full_public_inputs = circuit.full_public_inputs();
+        let a_global = compute_a_global_compressed(&self.vk, &circuit.peaks);
         let prove_res = try_prove_joinsplit(&self.pk, circuit, seed);
         seed.zeroize();
-        let proof = prove_res.map_err(|_| {
-            ClientError::InvalidProofInput("unsatisfied joinsplit circuit witness")
-        })?;
-        if !verify_joinsplit_offchain(&self.vk, &proof, pub_hash) {
+        let proof = prove_res
+            .map_err(|_| ClientError::InvalidProofInput("unsatisfied joinsplit circuit witness"))?;
+        if !verify_joinsplit_offchain(&self.vk, &proof, &full_public_inputs) {
             return Err(ClientError::InvalidProofInput(
-                "unsatisfied joinsplit circuit witness",
+                "off-chain BLS12-381 Groth16 verification failed",
             ));
         }
         let proof_192 = proof_to_solana_compressed_192(&proof);
         Ok(JoinSplitProofBundle {
             proof_192,
-            nf0: fr_to_be_bytes(&public_inputs.nullifiers[0]),
-            nf1: fr_to_be_bytes(&public_inputs.nullifiers[1]),
-            cm0: fr_to_be_bytes(&public_inputs.out_commitments[0]),
-            cm1: fr_to_be_bytes(&public_inputs.out_commitments[1]),
-            cm2: fr_to_be_bytes(&public_inputs.out_commitments[2]),
-            public_input_hash: fr_to_be_bytes(&pub_hash),
-            public_inputs,
+            nf0: fr_to_be_bytes(&direct_scalars.nf0),
+            nf1: fr_to_be_bytes(&direct_scalars.nf1),
+            cm0: fr_to_be_bytes(&direct_scalars.cm0),
+            cm1: fr_to_be_bytes(&direct_scalars.cm1),
+            cm2: fr_to_be_bytes(&direct_scalars.cm2),
+            b_inner: fr_to_be_bytes(&direct_scalars.b_inner),
+            exec_pre: fr_to_be_bytes(&direct_scalars.exec_pre),
+            out_pre: fr_to_be_bytes(&direct_scalars.out_pre),
+            rfd_pre: fr_to_be_bytes(&direct_scalars.rfd_pre),
+            a_global,
+            direct_scalars,
         })
     }
 
-    /// Generate a deterministic 192-byte compressed BN254 Groth16 proof from an explicit 32-byte seed.
     pub fn prove_with_seed(
         &self,
-        circuit: JoinSplit4AryCircuit,
+        circuit: JoinSplitRedundantForestCircuit,
         seed: [u8; 32],
     ) -> JoinSplitProofBundle {
         self.try_prove_with_seed(circuit, seed)
             .expect("joinsplit circuit witness must be satisfied")
-    }
-
-    /// Build & prove a `JoinSplit4AryCircuit` directly from witness slices.
-    #[allow(clippy::too_many_arguments)]
-    pub fn build_and_prove(
-        &self,
-        super_root: Fr,
-        tx_asset_id: Fr,
-        public_asset_id: Fr,
-        public_amount_out: u64,
-        relayer_fee_amount: u64,
-        ctx_hash: Fr,
-        omit_nf1: bool,
-        inputs: [JoinSplitInputWitness; 2],
-        outputs: [JoinSplitOutputWitness; 3],
-        seed: [u8; 32],
-    ) -> JoinSplitProofBundle {
-        let circuit = JoinSplit4AryCircuit::new_with_options(
-            super_root,
-            tx_asset_id,
-            public_asset_id,
-            public_amount_out,
-            relayer_fee_amount,
-            ctx_hash,
-            omit_nf1,
-            inputs,
-            outputs,
-        );
-        self.prove_with_seed(circuit, seed)
     }
 }
 
@@ -200,6 +192,7 @@ pub struct StoreJoinSplitOutputSpec {
     pub stealth_owner: [u8; 32],
     pub mint: [u8; 32],
     pub amount: u64,
+    /// Raw sender-chosen blinding (in-circuit mixed with `rho_j = P2(nf0, j, DOMAIN_RHO)`).
     pub blinding: [u8; 32],
 }
 
@@ -232,22 +225,26 @@ fn sample_non_zero_fr<R: RngCore + CryptoRng>(rng: &mut R) -> Fr {
     }
 }
 
-/// One-call offline JoinSplit witness builder + BN254 Groth16 prover directly from
-/// [`CompactWalletStore`] and [`GlobalRootHistory`] (for private transfers, consolidations,
-/// public withdrawals, and `ExecViaEscrow` DeFi actions without manual 4,611 B witness packing).
+/// One-call offline JoinSplit witness builder + BLS12-381 Groth16 prover directly from
+/// [`CompactWalletStore`], raw `TreeState` (`4,816 B`), and [`GlobalRootHistory`] (`10,144 B`).
+///
+/// Works identically for `Transact` (`exec_params = None`, `0..=3` outputs) and `ExecViaEscrow`
+/// (`exec_params = Some(...)`, `0..=2` change outputs).
 #[allow(clippy::too_many_arguments)]
 pub fn prove_joinsplit_from_store_with_rng<R: RngCore + CryptoRng>(
     prover: &AudrenProver,
     spend_sk_be: &[u8; 32],
     store: &CompactWalletStore,
+    tree_raw: &[u8],
     root_history: &GlobalRootHistory,
-    input_coords: &[(u8, u64)],
+    input_coords: &[(u64, u8)],
     outputs: &[StoreJoinSplitOutputSpec],
     public_asset_mint: Option<&[u8; 32]>,
     public_amount_out: u64,
     relayer_fee_amount: u64,
     ctx_hash_be: &[u8; 32],
     omit_nf1: bool,
+    exec_params: Option<ExecOutputParams>,
     rng: &mut R,
 ) -> Result<(JoinSplitProofBundle, RootSnapshotChoice), ClientError> {
     if input_coords.is_empty() || input_coords.len() > 2 {
@@ -265,9 +262,10 @@ pub fn prove_joinsplit_from_store_with_rng<R: RngCore + CryptoRng>(
             "duplicate input note coordinate",
         ));
     }
-    if outputs.len() > 3 {
+    let max_outputs = if exec_params.is_some() { 2 } else { 3 };
+    if outputs.len() > max_outputs {
         return Err(ClientError::InvalidProofInput(
-            "at most 3 outputs are allowed per JoinSplit",
+            "too many shielded outputs for instruction mode",
         ));
     }
 
@@ -281,21 +279,26 @@ pub fn prove_joinsplit_from_store_with_rng<R: RngCore + CryptoRng>(
     let nk = Zeroizing::new(derive_nullifier_key(*spend_sk));
 
     let mut resolved_notes = Vec::with_capacity(input_coords.len());
-    for &(lane_id, leaf_index) in input_coords {
+    for &(bundle_index, slot_in_bundle) in input_coords {
         let note = store
             .notes
             .iter()
-            .find(|n| n.pool_id == store.pool_id && n.lane_id == lane_id && n.leaf_index == leaf_index)
+            .find(|n| {
+                n.pool_id == store.pool_id
+                    && n.bundle_index == bundle_index
+                    && n.slot_in_bundle == slot_in_bundle
+            })
             .ok_or(ClientError::WitnessNotFound("input note not found in store"))?;
         if note.spent {
+            return Err(ClientError::InvalidProofInput("input note is already spent"));
+        }
+        if !note.authenticated {
             return Err(ClientError::InvalidProofInput(
-                "input note is already spent",
+                "input note is not authenticated against verified on-chain tree",
             ));
         }
         if note.amount == 0 {
-            return Err(ClientError::InvalidProofInput(
-                "input note amount must be > 0",
-            ));
+            return Err(ClientError::InvalidProofInput("input note amount must be > 0"));
         }
         resolved_notes.push(note);
     }
@@ -303,18 +306,18 @@ pub fn prove_joinsplit_from_store_with_rng<R: RngCore + CryptoRng>(
     let tx_mint = resolved_notes[0].mint;
     if resolved_notes.iter().any(|n| n.mint != tx_mint) {
         return Err(ClientError::InvalidProofInput(
-            "all input notes in a JoinSplit must share the same mint",
+            "all input notes must share the same mint",
         ));
     }
     let tx_asset_id = derive_asset_id(&tx_mint);
 
-    // Fail-fast ownership & commitment verification before building Merkle witnesses or proving.
+    // Fail-fast ownership & nullifier check
     for note in &resolved_notes {
         let tw = Zeroizing::new(note.tweak_fr()?);
         let bl = Zeroizing::new(note.blinding_fr()?);
         let stealth = derive_stealth_owner(spend_pk, *tw);
         let cm = compute_note_commitment(stealth, tx_asset_id, note.amount, *bl);
-        let nf = compute_real_nullifier(*nk, cm, note.global_leaf_index);
+        let nf = compute_real_nullifier(*nk, note.bundle_leaf_fr()?, note.slot_in_bundle);
         if fr_to_be_bytes(&stealth) != note.stealth_owner
             || fr_to_be_bytes(&cm) != note.commitment
             || fr_to_be_bytes(&nf) != note.nullifier
@@ -325,20 +328,37 @@ pub fn prove_joinsplit_from_store_with_rng<R: RngCore + CryptoRng>(
         }
     }
 
+    if exec_params.is_some() && public_amount_out == 0 {
+        return Err(ClientError::InvalidProofInput(
+            "ExecViaEscrow requires public_amount_out > 0",
+        ));
+    }
+    if exec_params.is_none() && public_amount_out == 0 && relayer_fee_amount > 0 {
+        return Err(ClientError::InvalidProofInput(
+            "non-exec Transact with relayer_fee_amount > 0 requires public_amount_out > 0",
+        ));
+    }
+    let needs_public_asset =
+        public_amount_out > 0 || relayer_fee_amount > 0 || exec_params.is_some();
     let public_asset_id = match public_asset_mint {
         Some(m) => {
-            let pid = derive_asset_id(m);
-            if (public_amount_out > 0 || relayer_fee_amount > 0) && pid != tx_asset_id {
+            if !needs_public_asset {
                 return Err(ClientError::InvalidProofInput(
-                    "public_asset_mint must match input note mint when public_amount_out or relayer_fee_amount > 0",
+                    "public_asset_mint must be None for private transfers (public_amount_out == 0, relayer_fee == 0, non-exec)",
+                ));
+            }
+            let pid = derive_asset_id(m);
+            if pid != tx_asset_id {
+                return Err(ClientError::InvalidProofInput(
+                    "public_asset_mint must match input note mint",
                 ));
             }
             pid
         }
         None => {
-            if public_amount_out > 0 || relayer_fee_amount > 0 {
+            if needs_public_asset {
                 return Err(ClientError::InvalidProofInput(
-                    "public_asset_mint is required when public_amount_out or relayer_fee_amount > 0",
+                    "public_asset_mint is required when public_amount_out, relayer_fee_amount, or exec_params is active",
                 ));
             }
             Fr::from(0u64)
@@ -347,7 +367,6 @@ pub fn prove_joinsplit_from_store_with_rng<R: RngCore + CryptoRng>(
 
     let ctx_hash =
         fr_from_be_bytes_strict(ctx_hash_be).ok_or(ClientError::InvalidFieldElement)?;
-
     crate::scanner::validate_global_root_history(root_history, store.pool_id)?;
 
     let sum_in: u128 = resolved_notes.iter().map(|n| u128::from(n.amount)).sum();
@@ -355,62 +374,43 @@ pub fn prove_joinsplit_from_store_with_rng<R: RngCore + CryptoRng>(
     for spec in outputs {
         if spec.amount == 0 {
             return Err(ClientError::InvalidProofInput(
-                "output amount must be > 0 (omit dummy outputs)",
+                "output amount must be > 0 (omit inactive outputs)",
             ));
         }
         sum_out += u128::from(spec.amount);
     }
     if sum_in != sum_out {
         return Err(ClientError::InvalidProofInput(
-            "JoinSplit value conservation failed: sum(inputs) != sum(outputs) + public_amount_out + relayer_fee_amount",
+            "JoinSplit value conservation failed",
         ));
     }
 
-    let (snapshot, super_root_fr, mut paths) =
-        store.build_witnesses_from_root_history(&resolved_notes, root_history)?;
+    let (snapshot, mut paths) =
+        store.build_witnesses_from_tree_and_roots(&resolved_notes, tree_raw, root_history)?;
+    let peaks_fr = snapshot.peaks_fr()?;
+    // Verify pre-accumulated A_global matches on-chain GlobalRootHistory before spending prover CPU!
+    let computed_a_global = compute_a_global_compressed(&prover.vk, &peaks_fr);
+    if computed_a_global != snapshot.a_global {
+        return Err(ClientError::WitnessNotFound(
+            "TreeState peaks A_global disagrees with GlobalRootHistory",
+        ));
+    }
 
-    let path0 = paths.remove(0);
-    let in0 = JoinSplitInputWitness {
-        spend_sk: *spend_sk,
-        tweak: resolved_notes[0].tweak_fr()?,
-        asset_id: tx_asset_id,
-        amount: resolved_notes[0].amount,
-        blinding: resolved_notes[0].blinding_fr()?,
-        is_dummy: false,
-        merkle_path: path0,
-    };
+    let in0 = resolved_notes[0].to_input_witness(*spend_sk, paths.remove(0))?;
     let in1 = if resolved_notes.len() == 2 {
-        let path1 = paths.remove(0);
-        JoinSplitInputWitness {
-            spend_sk: *spend_sk,
-            tweak: resolved_notes[1].tweak_fr()?,
-            asset_id: tx_asset_id,
-            amount: resolved_notes[1].amount,
-            blinding: resolved_notes[1].blinding_fr()?,
-            is_dummy: false,
-            merkle_path: path1,
-        }
+        resolved_notes[1].to_input_witness(*spend_sk, paths.remove(0))?
     } else {
         let dummy_bl = if omit_nf1 {
             Fr::from(0u64)
         } else {
             sample_non_zero_fr(rng)
         };
-        JoinSplitInputWitness {
-            spend_sk: *spend_sk,
-            tweak: Fr::from(0u64),
-            asset_id: tx_asset_id,
-            amount: 0,
-            blinding: dummy_bl,
-            is_dummy: true,
-            merkle_path: MerklePath4Ary::default(),
-        }
+        JoinSplitInputWitness::dummy(*spend_sk, tx_asset_id, dummy_bl)
     };
 
     let mut out_vec = Vec::with_capacity(3);
     for spec in outputs {
-        let out_asset = derive_asset_id(&spec.mint);
-        if out_asset != tx_asset_id {
+        if derive_asset_id(&spec.mint) != tx_asset_id {
             return Err(ClientError::InvalidProofInput(
                 "output mint must match input note mint",
             ));
@@ -420,6 +420,7 @@ pub fn prove_joinsplit_from_store_with_rng<R: RngCore + CryptoRng>(
         let blinding =
             fr_from_be_bytes_strict(&spec.blinding).ok_or(ClientError::InvalidFieldElement)?;
         out_vec.push(JoinSplitOutputWitness {
+            is_active: true,
             stealth_owner,
             asset_id: tx_asset_id,
             amount: spec.amount,
@@ -427,10 +428,7 @@ pub fn prove_joinsplit_from_store_with_rng<R: RngCore + CryptoRng>(
         });
     }
     while out_vec.len() < 3 {
-        out_vec.push(JoinSplitOutputWitness::dummy(
-            tx_asset_id,
-            sample_non_zero_fr(rng),
-        ));
+        out_vec.push(JoinSplitOutputWitness::inactive(tx_asset_id));
     }
     let out_arr: [JoinSplitOutputWitness; 3] = out_vec
         .try_into()
@@ -439,47 +437,46 @@ pub fn prove_joinsplit_from_store_with_rng<R: RngCore + CryptoRng>(
     let mut prove_seed = Zeroizing::new([0u8; 32]);
     rng.fill_bytes(&mut *prove_seed);
 
-    let mut circuit = JoinSplit4AryCircuit::new_with_options(
-        super_root_fr,
+    let mut circuit = JoinSplitRedundantForestCircuit {
+        peaks: peaks_fr,
         tx_asset_id,
         public_asset_id,
         public_amount_out,
         relayer_fee_amount,
         ctx_hash,
         omit_nf1,
-        [in0, in1],
-        out_arr,
-    );
+        exec_params,
+        canary_flag: Fr::from(0u64),
+        inputs: [in0, in1],
+        outputs: out_arr,
+    };
     let res = prover.try_prove_with_seed(circuit.clone(), *prove_seed);
-    for inp in &mut circuit.inputs {
-        inp.zeroize_secrets();
-    }
-    for out in &mut circuit.outputs {
-        out.zeroize_secrets();
-    }
+    circuit.zeroize_secrets();
     Ok((res?, snapshot))
 }
 
-/// Convenience wrapper around [`prove_joinsplit_from_store_with_rng`] using OS CSPRNG (`OsRng`).
 #[allow(clippy::too_many_arguments)]
 pub fn prove_joinsplit_from_store_os_rng(
     prover: &AudrenProver,
     spend_sk_be: &[u8; 32],
     store: &CompactWalletStore,
+    tree_raw: &[u8],
     root_history: &GlobalRootHistory,
-    input_coords: &[(u8, u64)],
+    input_coords: &[(u64, u8)],
     outputs: &[StoreJoinSplitOutputSpec],
     public_asset_mint: Option<&[u8; 32]>,
     public_amount_out: u64,
     relayer_fee_amount: u64,
     ctx_hash_be: &[u8; 32],
     omit_nf1: bool,
+    exec_params: Option<ExecOutputParams>,
 ) -> Result<(JoinSplitProofBundle, RootSnapshotChoice), ClientError> {
     let mut rng = OsRng;
     prove_joinsplit_from_store_with_rng(
         prover,
         spend_sk_be,
         store,
+        tree_raw,
         root_history,
         input_coords,
         outputs,
@@ -488,34 +485,40 @@ pub fn prove_joinsplit_from_store_os_rng(
         relayer_fee_amount,
         ctx_hash_be,
         omit_nf1,
+        exec_params,
         &mut rng,
     )
 }
 
-/// Deterministic wrapper around [`prove_joinsplit_from_store_with_rng`] seeded with `seed_32`
-/// (recommended for deterministic conformance testing only; production callers should use
-/// [`prove_joinsplit_from_store_os_rng`]).
 #[allow(clippy::too_many_arguments)]
 pub fn prove_joinsplit_from_store_with_seed(
     prover: &AudrenProver,
     spend_sk_be: &[u8; 32],
     store: &CompactWalletStore,
+    tree_raw: &[u8],
     root_history: &GlobalRootHistory,
-    input_coords: &[(u8, u64)],
+    input_coords: &[(u64, u8)],
     outputs: &[StoreJoinSplitOutputSpec],
     public_asset_mint: Option<&[u8; 32]>,
     public_amount_out: u64,
     relayer_fee_amount: u64,
     ctx_hash_be: &[u8; 32],
     omit_nf1: bool,
+    exec_params: Option<ExecOutputParams>,
     seed_32: [u8; 32],
 ) -> Result<(JoinSplitProofBundle, RootSnapshotChoice), ClientError> {
+    if seed_32 == [0u8; 32] {
+        return Err(ClientError::InvalidProofInput(
+            "proving RNG seed must be non-zero",
+        ));
+    }
     let mut seed = Zeroizing::new(seed_32);
     let mut rng = StdRng::from_seed(*seed);
     let res = prove_joinsplit_from_store_with_rng(
         prover,
         spend_sk_be,
         store,
+        tree_raw,
         root_history,
         input_coords,
         outputs,
@@ -524,6 +527,7 @@ pub fn prove_joinsplit_from_store_with_seed(
         relayer_fee_amount,
         ctx_hash_be,
         omit_nf1,
+        exec_params,
         &mut rng,
     );
     seed.zeroize();
@@ -533,51 +537,18 @@ pub fn prove_joinsplit_from_store_with_seed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use audren_circuits::merkle::MerklePath4Ary;
 
     #[test]
-    fn r2_p2_try_prove_with_seed_rejects_unsatisfied_witness_without_debug_panic() {
+    fn try_prove_with_seed_rejects_unsatisfied_witness_without_panic() {
         let prover = AudrenProver::from_canonical_pk();
         let asset = asset_id_for_mint(None);
-        // Unbalanced witness (0 in != 999_999 out): must return Err(InvalidProofInput)
-        // in BOTH debug and release builds without triggering ark-groth16's debug_assert!
-        let bad_circuit = JoinSplit4AryCircuit::new_with_options(
-            Fr::from(0u64),
-            asset,
-            asset,
-            999_999,
-            0,
-            Fr::from(0u64),
-            true,
-            [
-                JoinSplitInputWitness {
-                    spend_sk: Fr::from(1u64),
-                    tweak: Fr::from(0u64),
-                    asset_id: asset,
-                    amount: 0,
-                    blinding: Fr::from(1u64),
-                    is_dummy: true,
-                    merkle_path: MerklePath4Ary::default(),
-                },
-                JoinSplitInputWitness {
-                    spend_sk: Fr::from(1u64),
-                    tweak: Fr::from(0u64),
-                    asset_id: asset,
-                    amount: 0,
-                    blinding: Fr::from(2u64),
-                    is_dummy: true,
-                    merkle_path: MerklePath4Ary::default(),
-                },
-            ],
-            [
-                JoinSplitOutputWitness::dummy(asset, Fr::from(3u64)),
-                JoinSplitOutputWitness::dummy(asset, Fr::from(4u64)),
-                JoinSplitOutputWitness::dummy(asset, Fr::from(5u64)),
-            ],
-        );
+        let mut bad = JoinSplitRedundantForestCircuit::empty_for_setup();
+        bad.tx_asset_id = asset;
+        bad.public_asset_id = asset;
+        bad.public_amount_out = 999_999; // unbalanced
         let err = prover
-            .try_prove_with_seed(bad_circuit, [0x42u8; 32])
-            .expect_err("unsatisfied witness must return Err without panicking");
+            .try_prove_with_seed(bad, [0x42u8; 32])
+            .expect_err("unsatisfied witness must return Err");
         assert!(matches!(err, ClientError::InvalidProofInput(_)));
     }
 }

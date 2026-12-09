@@ -7,22 +7,22 @@ import { useAutoStepper, useInView } from './hooks'
 import m from './motion.module.css'
 import h from './HowScenes.module.css'
 
-const MEMOS = 96
+const MEMOS = 80
 const MATCHES: Record<number, { amount: string; source: string }> = {
-  29: { amount: '+500 USDC', source: 'memo: invoice-114' },
-  70: { amount: '+2 SOL', source: 'memo: payment' },
+  23: { amount: '+500 USDC', source: 'memo: invoice-114' },
+  58: { amount: '+2 SOL', source: 'memo: payment' },
 }
 
 const STEPS = [
   {
     label: 'Download page',
     caption:
-      'Your device downloads a whole MemoPage of 96 encrypted memos through an ordinary RPC call. The RPC cannot tell which memo, if any, is yours, though it still sees your IP and that you are syncing Audren.',
+      'Your device downloads a whole MemoPage of 80 encrypted memos (9,824 B) through an ordinary RPC call. The RPC cannot tell which memo, if any, is yours, though it still sees your IP and that you are syncing Audren.',
   },
   {
     label: 'Check view tags',
     caption:
-      'Each memo carries a 2-byte view tag. Your device checks it against both your X25519 view key (for third-party payments) and your post-quantum symmetric nk key (for self-memos); about 32,767 of every 32,768 strangers fail this cheap check and are never decrypted.',
+      'Each memo carries a 2-byte view tag. Your device checks it against both your hybrid PQ X-Wing KEM key (for third-party payments) and your post-quantum symmetric nk key (for self-memos); about 32,767 of every 32,768 strangers fail this cheap check and are never decrypted.',
   },
   {
     label: 'Decrypt matches',
@@ -54,7 +54,7 @@ export function ViewTagScanner() {
     <div ref={ref} className={h.scanner}>
       <div className={h.scanGridWrap}>
         <div className={h.scanGridHead}>
-          <span>MemoPage · 96 memos · 10,240 B</span>
+          <span>MemoPage · 80 memos · 9,824 B</span>
           <span className={h.scanLegend}>
             <span aria-hidden="true" data-kind="skip" /> skipped <span aria-hidden="true" data-kind="hit" /> yours
           </span>
@@ -106,7 +106,7 @@ export function ViewTagScanner() {
         <p className={h.scanTally}>
           {step >= 2 ? (
             <>
-              <span>96</span> memos checked · <span>94</span> skipped by tag ·{' '}
+              <span>80</span> memos checked · <span>78</span> skipped by tag ·{' '}
               <span>2</span> opened
             </>
           ) : step === 1 ? (

@@ -1,134 +1,162 @@
 /**
- * Zero-copy Audren account decoders matching `crates/audren-core/src/layout.rs` byte-for-byte.
+ * Fixed-size, zero-copy Audren v2 (`AUDQ*`) account decoders matching
+ * `crates/audren-core/src/layout.rs` byte-for-byte.
  */
 
 import {
+  BN_OFF_BUNDLES,
+  BUNDLES_PER_PAGE,
+  BUNDLE_KIND_DEPOSIT,
+  BUNDLE_KIND_EXEC,
+  BUNDLE_KIND_TRANSACT,
+  BUNDLE_MAGIC,
+  BUNDLE_PAGE_LEN,
   CP_OFF_ARCHIVED_SLOT,
+  CP_OFF_A_GLOBAL,
   CP_OFF_BUMP,
+  CP_OFF_MAGIC,
   CP_OFF_POOL_ID,
   CP_OFF_RING_KIND,
   CP_OFF_ROOT_SLOT,
-  CP_OFF_SUPER_ROOT,
+  CP_OFF_SHA256_ROOT,
   CP_OFF_VERSION,
+  CP_OFF_VK_ID,
+  EPOCH_ENTRY_LEN,
   EPOCH_RING_LEN,
+  FOREST_HEIGHT,
   GD_OFF_AUTHORITY_EPOCH,
   GD_OFF_BUMP,
   GD_OFF_GUARDIAN,
+  GD_OFF_MAGIC,
   GD_OFF_POOL_ID,
   GD_OFF_VERSION,
   GUARDIAN_LEN,
   GUARDIAN_MAGIC,
-  LANE_DEPTH_4ARY,
-  LANE_MAGIC,
-  LANE_STATE_LEN,
-  LN_OFF_BUMP,
-  LN_OFF_CURRENT_ROOT,
-  LN_OFF_LANE_ID,
-  LN_OFF_NEXT_LEAF,
-  LN_OFF_NF_COUNT,
-  LN_OFF_POOL_ID,
-  LN_OFF_RENT_BUMP,
-  LN_OFF_VERSION,
+  KEMS_PER_PAGE,
+  KEM_KEY_MAGIC,
+  KEM_KEY_REGISTRY_LEN,
+  KEM_PAGE_LEN,
+  KEM_PAGE_MAGIC,
+  KM_OFF_CAPSULES,
+  KR_OFF_BUMP,
+  KR_OFF_MAGIC,
+  KR_OFF_VERSION,
+  KR_OFF_XWING_PK,
+  MAX_BUNDLES,
   MAX_ROOT_EPOCH_INTERVAL,
+  MAX_TIMELOCK_DELAY_SLOTS,
   MAX_VAULT_GUARD_WINDOW_SLOTS,
   MEMO_CT_LEN,
+  MEMO_ENTRY_WIRE_LEN,
+  MEMO_INDEX_NONE,
   MEMO_MAGIC,
+  MEMO_META_FLAG_DYNAMIC,
+  MEMO_META_FLAG_HAS_KEM,
+  MEMO_META_FLAG_HAS_SIBLING,
+  MEMO_META_FLAG_REFUND,
+  MEMO_META_LEN,
   MEMO_NOTES_PER_PAGE,
-  MEMO_PAGE_HEADER_LEN,
   MEMO_PAGE_LEN,
-  MEMO_PAGE_SCAN_SLICE_LEN,
-  MM_OFF_BUMP,
   MM_OFF_CIPHERTEXTS,
-  MM_OFF_CLOSED_SLOT,
-  MM_OFF_COUNT,
-  MM_OFF_CREATED_SLOT,
   MM_OFF_EPHEMERAL_PKS,
-  MM_OFF_LANE_ID,
-  MM_OFF_PAGE_SEQ,
-  MM_OFF_POOL_ID,
+  MM_OFF_METAS,
   MM_OFF_VIEW_TAGS,
-  NF_OFF_BUMP,
-  NF_OFF_CLOSED_SLOT,
-  NF_OFF_COUNT,
-  NF_OFF_CREATED_SLOT,
-  NF_OFF_LANE_ID,
-  NF_OFF_PAGE_SEQ,
-  NF_OFF_POOL_ID,
   NF_OFF_PREFIXES,
-  NF_PAGE_HEADER_LEN,
   NF_PAGE_LEN,
   NF_PAGE_MAGIC,
   NF_PER_PAGE,
   NF_PREFIX_LEN,
-  NUM_LANES,
   PAUSE_HARD_FREEZE,
-  PL_OFF_ACTIVE_LANES,
+  PG_OFF_BUMP,
+  PG_OFF_CLOSED_SLOT,
+  PG_OFF_COUNT,
+  PG_OFF_CREATED_SLOT,
+  PG_OFF_MAGIC,
+  PG_OFF_PAGE_SEQ,
+  PG_OFF_POOL_ID,
+  PG_OFF_VERSION,
   PL_OFF_AUTHORITY,
+  PL_OFF_AUTHORITY_EPOCH,
   PL_OFF_BUMP,
+  PL_OFF_KEM_RENT_FEE,
+  PL_OFF_MAGIC,
   PL_OFF_NF_RENT_FEE,
   PL_OFF_NOTE_RENT_FEE,
   PL_OFF_PAUSED,
   PL_OFF_PENDING_AUTHORITY,
-  PL_OFF_AUTHORITY_EPOCH,
   PL_OFF_POOL_ID,
+  PL_OFF_RENT_VAULT_BUMP,
   PL_OFF_ROOT_EPOCH_INTERVAL,
+  PL_OFF_TIMELOCK_ACTION_HASH,
+  PL_OFF_TIMELOCK_DELAY_SLOTS,
+  PL_OFF_TIMELOCK_ETA_SLOT,
+  PL_OFF_TIMELOCK_PENDING_KIND,
   PL_OFF_VAULT_AUTH_BUMP,
   PL_OFF_VERSION,
+  PL_OFF_VK_ID,
   POOL_MAGIC,
   POOL_STATE_LEN,
   PROTOCOL_VERSION,
   ROOTS_MAGIC,
-  ROOT_ENTRY_LEN,
   ROOT_CHECKPOINT_LEN,
   ROOT_CHECKPOINT_MAGIC,
   ROOT_HISTORY_LEN,
   ROOT_RING_EPOCH,
-  ROOT_RING_SLOT,
   RT_OFF_BUMP,
   RT_OFF_EPOCH_COUNT,
   RT_OFF_EPOCH_CURSOR,
   RT_OFF_EPOCH_INTERVAL,
   RT_OFF_EPOCH_RING,
-  RT_OFF_GROUP_ROOTS,
-  RT_OFF_LATEST_LANE_COUNTS,
-  RT_OFF_LATEST_LANE_ROOTS,
+  RT_OFF_LATEST_SHA256_ROOT,
   RT_OFF_LATEST_SLOT,
-  RT_OFF_LATEST_SUPER_ROOT,
+  RT_OFF_MAGIC,
   RT_OFF_POOL_ID,
   RT_OFF_SAME_SLOT_BUMPED,
   RT_OFF_SLOT_COUNT,
   RT_OFF_SLOT_CURSOR,
   RT_OFF_SLOT_RING,
   RT_OFF_STABLE_EPOCH_ID,
-  RT_OFF_STABLE_LANE_COUNTS,
-  RT_OFF_STABLE_LANE_ROOTS,
   RT_OFF_STABLE_SLOT,
-  RT_OFF_STABLE_SUPER_ROOT,
   RT_OFF_VERSION,
-  SB_OFF_BUMP,
-  SB_OFF_COUNT,
-  SB_OFF_LANE_ID,
-  SB_OFF_LEAVES,
-  SB_OFF_PAGE_SEQ,
-  SB_OFF_POOL_ID,
+  RT_OFF_VK_ID,
+  SB_OFF_RECORDS,
+  SIBLINGS_PER_PAGE,
+  SIBLING_MAGIC,
+  SIBLING_PAGE_LEN,
+  SIBLING_RECORD_LEN,
+  SLOT_ENTRY_LEN,
   SLOT_RING_LEN,
-  SR_OFF_BUMP,
-  SR_OFF_COUNT,
-  SR_OFF_LANE_ID,
-  SR_OFF_POOL_ID,
   SR_OFF_ROOTS,
-  SR_OFF_ROOT_PAGE_SEQ,
   SUBROOTS_PER_PAGE,
   SUBROOT_MAGIC,
   SUBROOT_PAGE_LEN,
-  SUBTREE_LEAVES,
-  SUBTREE_MAGIC,
-  SUBTREE_PAGE_LEN,
+  TIMELOCK_KIND_RENOUNCE_AUTHORITY,
+  TOTAL_PEAKS,
+  TREE_MAGIC,
+  TREE_STATE_LEN,
+  TR_OFF_BUMP,
+  TR_OFF_DIGITS,
+  TR_OFF_LIVE_PEAKS,
+  TR_OFF_MAGIC,
+  TR_OFF_NEXT_BUNDLE,
+  TR_OFF_NEXT_KEM,
+  TR_OFF_NEXT_MEMO,
+  TR_OFF_NEXT_SIBLING,
+  TR_OFF_NF_COUNT,
+  TR_OFF_POOL_ID,
+  TR_OFF_RENT_BUMP,
+  TR_OFF_STABLE_BUNDLE_INDEX,
+  TR_OFF_STABLE_DIGITS,
+  TR_OFF_STABLE_EPOCH_ID,
+  TR_OFF_STABLE_PEAKS,
+  TR_OFF_SUBROOT_COUNT,
+  TR_OFF_VERSION,
   VAULT_GUARD_LEN,
   VAULT_GUARD_MAGIC,
   VG_OFF_BUMP,
   VG_OFF_ENABLED,
   VG_OFF_LAST_SLOT,
+  VG_OFF_MAGIC,
   VG_OFF_MAX_OUTFLOW,
   VG_OFF_MAX_SINGLE_TX,
   VG_OFF_MINT,
@@ -136,53 +164,462 @@ import {
   VG_OFF_USED_OUTFLOW,
   VG_OFF_VERSION,
   VG_OFF_WINDOW_SLOTS,
-  ZERO_HASHES_4ARY,
+  XWING_CT_LEN,
+  XWING_PK_LEN,
 } from './constants.js';
 import { base58Encode } from './pda.js';
 import { isCanonicalFr } from './poseidon.js';
+import { computeKemKeyHash, validateXWingPublicKey } from './xwing.js';
 
-/** Maximum note commitments per lane (`4^18 = 2^36 = 68,719,476,736`). */
-export const MAX_LEAVES_PER_LANE = 1n << 36n;
-
+const asciiDecoder = new TextDecoder('ascii');
 const U64_MAX = 0xffff_ffff_ffff_ffffn;
 
-function bigintToBe32(x: bigint): Uint8Array {
-  const out = new Uint8Array(32);
-  let v = x;
-  for (let i = 31; i >= 0; i--) {
-    out[i] = Number(v & 0xffn);
-    v >>= 8n;
+function readMagic(data: Uint8Array, off = 0): string {
+  return asciiDecoder.decode(data.subarray(off, off + 8));
+}
+
+function dv(data: Uint8Array): DataView {
+  return new DataView(data.buffer, data.byteOffset, data.byteLength);
+}
+
+function isZeroSlice(b: Uint8Array, start: number, end: number): boolean {
+  for (let i = start; i < end; i++) {
+    if (b[i] !== 0) return false;
   }
+  return true;
+}
+
+// =============================================================================
+// MemoMeta (16 B) & SiblingRecord (192 B)
+// =============================================================================
+
+export interface MemoMeta {
+  bundleIndex: number; // u32
+  siblingIndex: number; // u32 (MEMO_INDEX_NONE if absent)
+  kemIndex: number; // u32 (MEMO_INDEX_NONE if absent)
+  bundleKind: number; // 0 = Deposit, 1 = Transact, 2 = ExecViaEscrow
+  slotInBundle: number;
+  flags: number;
+  reserved: number;
+}
+
+export function encodeMemoMeta(m: MemoMeta): Uint8Array {
+  const out = new Uint8Array(MEMO_META_LEN);
+  const v = dv(out);
+  v.setUint32(0, m.bundleIndex >>> 0, true);
+  v.setUint32(4, m.siblingIndex >>> 0, true);
+  v.setUint32(8, m.kemIndex >>> 0, true);
+  out[12] = m.bundleKind & 0xff;
+  out[13] = m.slotInBundle & 0xff;
+  out[14] = m.flags & 0xff;
+  out[15] = m.reserved & 0xff;
   return out;
 }
 
-const ZERO_LANE_ROOT_BE = bigintToBe32(ZERO_HASHES_4ARY[LANE_DEPTH_4ARY]!);
+export function decodeMemoMeta(raw: Uint8Array, off = 0): MemoMeta | null {
+  if (!(raw instanceof Uint8Array) || raw.byteLength < off + MEMO_META_LEN) return null;
+  const v = dv(raw);
+  const bundleIndex = v.getUint32(off, true);
+  const siblingIndex = v.getUint32(off + 4, true);
+  const kemIndex = v.getUint32(off + 8, true);
+  const bundleKind = raw[off + 12]!;
+  const slotInBundle = raw[off + 13]!;
+  const flags = raw[off + 14]!;
+  const reserved = raw[off + 15]!;
 
-const asciiDecoder = new TextDecoder('ascii');
+  if (reserved !== 0 || (flags & ~0x0f) !== 0) return null;
+  const isDynamic = (flags & MEMO_META_FLAG_DYNAMIC) !== 0;
+  const hasKem = (flags & MEMO_META_FLAG_HAS_KEM) !== 0;
+  const hasSibling = (flags & MEMO_META_FLAG_HAS_SIBLING) !== 0;
+  const isRefund = (flags & MEMO_META_FLAG_REFUND) !== 0;
 
-function checkMagic(data: Uint8Array, expected: string): boolean {
-  if (!(data instanceof Uint8Array) || data.byteLength < 8) return false;
-  return asciiDecoder.decode(data.subarray(0, 8)) === expected;
+  if (hasKem ? kemIndex === MEMO_INDEX_NONE : kemIndex !== MEMO_INDEX_NONE) return null;
+  if (hasSibling ? siblingIndex === MEMO_INDEX_NONE : siblingIndex !== MEMO_INDEX_NONE) return null;
+
+  if (bundleKind === BUNDLE_KIND_DEPOSIT) {
+    if (slotInBundle !== 0 || hasSibling || isRefund) return null;
+  } else if (bundleKind === BUNDLE_KIND_TRANSACT) {
+    if (slotInBundle > 2 || !hasSibling || isDynamic || isRefund) return null;
+  } else if (bundleKind === BUNDLE_KIND_EXEC) {
+    if (!hasSibling) return null;
+    if (slotInBundle === 0 || slotInBundle === 1) {
+      if (isDynamic || isRefund || hasKem) return null;
+    } else if (slotInBundle === 2) {
+      if (!isDynamic || isRefund) return null;
+    } else if (slotInBundle === 3) {
+      if (!isDynamic || !isRefund) return null;
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+
+  return { bundleIndex, siblingIndex, kemIndex, bundleKind, slotInBundle, flags, reserved };
 }
 
-export interface DecodedPoolState {
+export type SiblingRecord =
+  | {
+      kind: 'transact';
+      cm0: Uint8Array;
+      cm1: Uint8Array;
+      cm2: Uint8Array;
+      nf0: Uint8Array;
+    }
+  | {
+      kind: 'exec';
+      cm0: Uint8Array;
+      cm1: Uint8Array;
+      outPre: Uint8Array;
+      rfdPre: Uint8Array;
+      nf0: Uint8Array;
+      actualOut: bigint;
+      netRefund: bigint;
+      bundleIndex: bigint;
+      flags: number;
+    };
+
+export function decodeSiblingRecord(raw: Uint8Array, off = 0): SiblingRecord | null {
+  if (!(raw instanceof Uint8Array) || raw.byteLength < off + SIBLING_RECORD_LEN) return null;
+  const slice = raw.subarray(off, off + SIBLING_RECORD_LEN);
+  const kind = slice[184]!;
+  if (kind === BUNDLE_KIND_TRANSACT) {
+    const cm0 = slice.slice(0, 32);
+    const cm1 = slice.slice(32, 64);
+    const cm2 = slice.slice(64, 96);
+    const nf0 = slice.slice(96, 128);
+    if (
+      !isCanonicalFr(cm0) ||
+      !isCanonicalFr(cm1) ||
+      !isCanonicalFr(cm2) ||
+      !isCanonicalFr(nf0) ||
+      !isZeroSlice(slice, 128, 184) ||
+      !isZeroSlice(slice, 185, SIBLING_RECORD_LEN)
+    ) {
+      return null;
+    }
+    return { kind: 'transact', cm0, cm1, cm2, nf0 };
+  }
+  if (kind === BUNDLE_KIND_EXEC) {
+    const cm0 = slice.slice(0, 32);
+    const cm1 = slice.slice(32, 64);
+    const outPre = slice.slice(64, 96);
+    const rfdPre = slice.slice(96, 128);
+    const nf0 = slice.slice(128, 160);
+    if (
+      !isCanonicalFr(cm0) ||
+      !isCanonicalFr(cm1) ||
+      !isCanonicalFr(outPre) ||
+      !isCanonicalFr(rfdPre) ||
+      !isCanonicalFr(nf0)
+    ) {
+      return null;
+    }
+    const v = dv(slice);
+    const actualOut = v.getBigUint64(160, true);
+    const netRefund = v.getBigUint64(168, true);
+    const bundleIndex = v.getBigUint64(176, true);
+    const flags = slice[185]!;
+    const expectedFlags =
+      (!isZeroSlice(cm0, 0, 32) ? 1 : 0) |
+      (!isZeroSlice(cm1, 0, 32) ? 2 : 0) |
+      (actualOut > 0n ? 4 : 0) |
+      (netRefund > 0n ? 8 : 0);
+    if (flags !== expectedFlags || !isZeroSlice(slice, 186, SIBLING_RECORD_LEN)) {
+      return null;
+    }
+    return {
+      kind: 'exec',
+      cm0,
+      cm1,
+      outPre,
+      rfdPre,
+      nf0,
+      actualOut,
+      netRefund,
+      bundleIndex,
+      flags,
+    };
+  }
+  return null;
+}
+
+// =============================================================================
+// Core State Accounts (`PoolState`, `TreeState`, `GlobalRootHistory`, Guards, Checkpoint, Registry)
+// =============================================================================
+
+export interface PoolState {
   version: number;
   bump: number;
-  /** `0 = PAUSE_OPEN`, `1 = PAUSE_SOFT`, `2 = PAUSE_HARD_FREEZE`. */
   paused: number;
-  activeLanes: number;
   poolId: number;
   rootEpochInterval: bigint;
+  vkId: number;
+  vaultAuthBump: number;
+  timelockPendingKind: number;
+  rentVaultBump: number;
+  authorityEpoch: number;
   authority: string;
   authorityBytes: Uint8Array;
-  vaultAuthBump: number;
+  pendingAuthority: string;
+  pendingAuthorityBytes: Uint8Array;
   noteRentFee: bigint;
   nfRentFee: bigint;
-  pendingAuthority: Uint8Array;
-  authorityEpoch: number;
+  kemRentFee: bigint;
+  timelockDelaySlots: bigint;
+  timelockEtaSlot: bigint;
+  timelockActionHash: Uint8Array;
 }
 
-export interface DecodedPoolGuardian {
+export function decodePoolState(data: Uint8Array): PoolState {
+  if (!(data instanceof Uint8Array) || data.byteLength !== POOL_STATE_LEN) {
+    throw new Error(`Invalid PoolState length: expected ${POOL_STATE_LEN}, got ${data?.byteLength}`);
+  }
+  if (readMagic(data, PL_OFF_MAGIC) !== POOL_MAGIC) {
+    throw new Error(`Invalid PoolState magic: expected ${POOL_MAGIC}`);
+  }
+  const v = dv(data);
+  const version = data[PL_OFF_VERSION]!;
+  const paused = data[PL_OFF_PAUSED]!;
+  const rootEpochInterval = v.getBigUint64(PL_OFF_ROOT_EPOCH_INTERVAL, true);
+  const timelockPendingKind = data[PL_OFF_TIMELOCK_PENDING_KIND]!;
+  const timelockDelaySlots = v.getBigUint64(PL_OFF_TIMELOCK_DELAY_SLOTS, true);
+  if (
+    version !== PROTOCOL_VERSION ||
+    paused > PAUSE_HARD_FREEZE ||
+    rootEpochInterval < 1n ||
+    rootEpochInterval > MAX_ROOT_EPOCH_INTERVAL ||
+    timelockPendingKind > TIMELOCK_KIND_RENOUNCE_AUTHORITY ||
+    timelockDelaySlots > MAX_TIMELOCK_DELAY_SLOTS
+  ) {
+    throw new Error('PoolState header invariants violated');
+  }
+  const authorityBytes = data.slice(PL_OFF_AUTHORITY, PL_OFF_AUTHORITY + 32);
+  const pendingAuthorityBytes = data.slice(PL_OFF_PENDING_AUTHORITY, PL_OFF_PENDING_AUTHORITY + 32);
+  return {
+    version,
+    bump: data[PL_OFF_BUMP]!,
+    paused,
+    poolId: v.getUint32(PL_OFF_POOL_ID, true),
+    rootEpochInterval,
+    vkId: data[PL_OFF_VK_ID]!,
+    vaultAuthBump: data[PL_OFF_VAULT_AUTH_BUMP]!,
+    timelockPendingKind,
+    rentVaultBump: data[PL_OFF_RENT_VAULT_BUMP]!,
+    authorityEpoch: v.getUint32(PL_OFF_AUTHORITY_EPOCH, true),
+    authority: base58Encode(authorityBytes),
+    authorityBytes,
+    pendingAuthority: base58Encode(pendingAuthorityBytes),
+    pendingAuthorityBytes,
+    noteRentFee: v.getBigUint64(PL_OFF_NOTE_RENT_FEE, true),
+    nfRentFee: v.getBigUint64(PL_OFF_NF_RENT_FEE, true),
+    kemRentFee: v.getBigUint64(PL_OFF_KEM_RENT_FEE, true),
+    timelockDelaySlots,
+    timelockEtaSlot: v.getBigUint64(PL_OFF_TIMELOCK_ETA_SLOT, true),
+    timelockActionHash: data.slice(PL_OFF_TIMELOCK_ACTION_HASH, PL_OFF_TIMELOCK_ACTION_HASH + 32),
+  };
+}
+
+export interface TreeState {
+  version: number;
+  bump: number;
+  rentBump: number;
+  poolId: number;
+  nextBundleIndex: bigint;
+  nextSiblingIndex: bigint;
+  nextMemoIndex: bigint;
+  nextKemIndex: bigint;
+  nfCount: bigint;
+  subrootCount: bigint;
+  stableEpochId: bigint;
+  stableBundleIndex: bigint;
+  digits: Uint8Array; // 26 bytes (0 | 1 | 2)
+  stableDigits: Uint8Array; // 26 bytes (0 | 1 | 2)
+  livePeaks: Uint8Array[]; // 52 * 32 B
+  stablePeaks: Uint8Array[]; // 52 * 32 B
+}
+
+export function decodeTreeState(data: Uint8Array): TreeState {
+  if (!(data instanceof Uint8Array) || data.byteLength !== TREE_STATE_LEN) {
+    throw new Error(`Invalid TreeState length: expected ${TREE_STATE_LEN}, got ${data?.byteLength}`);
+  }
+  if (readMagic(data, TR_OFF_MAGIC) !== TREE_MAGIC) {
+    throw new Error(`Invalid TreeState magic: expected ${TREE_MAGIC}`);
+  }
+  const version = data[TR_OFF_VERSION]!;
+  if (version !== PROTOCOL_VERSION) {
+    throw new Error(`Unsupported TreeState version: ${version}`);
+  }
+  const v = dv(data);
+  const nextBundleIndex = v.getBigUint64(TR_OFF_NEXT_BUNDLE, true);
+  const stableBundleIndex = v.getBigUint64(TR_OFF_STABLE_BUNDLE_INDEX, true);
+  if (nextBundleIndex > MAX_BUNDLES || stableBundleIndex > nextBundleIndex) {
+    throw new Error('TreeState bundle counts out of bounds');
+  }
+  const digits = data.slice(TR_OFF_DIGITS, TR_OFF_DIGITS + FOREST_HEIGHT);
+  const stableDigits = data.slice(TR_OFF_STABLE_DIGITS, TR_OFF_STABLE_DIGITS + FOREST_HEIGHT);
+  const livePeaks: Uint8Array[] = new Array(TOTAL_PEAKS);
+  const stablePeaks: Uint8Array[] = new Array(TOTAL_PEAKS);
+  for (let i = 0; i < TOTAL_PEAKS; i++) {
+    const lp = data.slice(TR_OFF_LIVE_PEAKS + i * 32, TR_OFF_LIVE_PEAKS + (i + 1) * 32);
+    const sp = data.slice(TR_OFF_STABLE_PEAKS + i * 32, TR_OFF_STABLE_PEAKS + (i + 1) * 32);
+    if (!isCanonicalFr(lp) || !isCanonicalFr(sp)) {
+      throw new Error(`Non-canonical BLS12-381 scalar at TreeState peak ${i}`);
+    }
+    livePeaks[i] = lp;
+    stablePeaks[i] = sp;
+  }
+  // Bijectively bind `digits` ↔ non-zero peak slots so verifying `A_global` cryptographically
+  // authenticates `digits`, `subrootCount`, and `nextBundleIndex`!
+  let computedLive = 0n;
+  let computedStable = 0n;
+  let computedSubroots = 0n;
+  for (let h = 0; h < FOREST_HEIGHT; h++) {
+    const d = digits[h]!;
+    const sd = stableDigits[h]!;
+    if (d > 2 || sd > 2) throw new Error(`TreeState digit exceeds 2 at height ${h}`);
+    computedLive += BigInt(d) << BigInt(h);
+    computedStable += BigInt(sd) << BigInt(h);
+    if (h >= 8) {
+      computedSubroots += BigInt(d) << BigInt(h - 8);
+    }
+    for (let slot = 0; slot < 2; slot++) {
+      const idx = 2 * h + slot;
+      if ((slot < d) !== !isZeroSlice(livePeaks[idx]!, 0, 32)) {
+        throw new Error(`TreeState live_digits disagrees with occupied live_peaks at h=${h}, slot=${slot}`);
+      }
+      if ((slot < sd) !== !isZeroSlice(stablePeaks[idx]!, 0, 32)) {
+        throw new Error(`TreeState stable_digits disagrees with occupied stable_peaks at h=${h}, slot=${slot}`);
+      }
+    }
+  }
+  const subrootCount = v.getBigUint64(TR_OFF_SUBROOT_COUNT, true);
+  if (computedLive !== nextBundleIndex || computedStable !== stableBundleIndex) {
+    throw new Error('TreeState digits do not reconcile with bundle counters');
+  }
+  if (subrootCount !== computedSubroots) {
+    throw new Error(`TreeState subrootCount (${subrootCount}) disagrees with live digits (${computedSubroots})`);
+  }
+
+  return {
+    version,
+    bump: data[TR_OFF_BUMP]!,
+    rentBump: data[TR_OFF_RENT_BUMP]!,
+    poolId: v.getUint32(TR_OFF_POOL_ID, true),
+    nextBundleIndex,
+    nextSiblingIndex: v.getBigUint64(TR_OFF_NEXT_SIBLING, true),
+    nextMemoIndex: v.getBigUint64(TR_OFF_NEXT_MEMO, true),
+    nextKemIndex: v.getBigUint64(TR_OFF_NEXT_KEM, true),
+    nfCount: v.getBigUint64(TR_OFF_NF_COUNT, true),
+    subrootCount,
+    stableEpochId: v.getBigUint64(TR_OFF_STABLE_EPOCH_ID, true),
+    stableBundleIndex,
+    digits,
+    stableDigits,
+    livePeaks,
+    stablePeaks,
+  };
+}
+
+export interface SlotRootEntry {
+  aGlobal: Uint8Array; // 48 B compressed G1
+  slot: bigint;
+}
+
+export interface EpochRootEntry {
+  aGlobal: Uint8Array; // 48 B compressed G1
+  sha256Root: Uint8Array; // 32 B
+  slot: bigint;
+}
+
+export interface GlobalRootHistory {
+  version: number;
+  bump: number;
+  vkId: number;
+  sameSlotBumped: boolean;
+  poolId: number;
+  slotCursor: number;
+  epochCursor: number;
+  slotCount: number;
+  epochCount: number;
+  latestSlot: bigint;
+  stableEpochId: bigint;
+  stableSlot: bigint;
+  epochInterval: bigint;
+  latestSha256Root: Uint8Array; // 32 B
+  slotRing: SlotRootEntry[];
+  epochRing: EpochRootEntry[];
+}
+
+export function decodeGlobalRootHistory(data: Uint8Array): GlobalRootHistory {
+  if (!(data instanceof Uint8Array) || data.byteLength !== ROOT_HISTORY_LEN) {
+    throw new Error(
+      `Invalid GlobalRootHistory length: expected ${ROOT_HISTORY_LEN}, got ${data?.byteLength}`,
+    );
+  }
+  if (readMagic(data, RT_OFF_MAGIC) !== ROOTS_MAGIC) {
+    throw new Error(`Invalid GlobalRootHistory magic: expected ${ROOTS_MAGIC}`);
+  }
+  const v = dv(data);
+  const version = data[RT_OFF_VERSION]!;
+  const sameSlotRaw = data[RT_OFF_SAME_SLOT_BUMPED]!;
+  const slotCursor = v.getUint16(RT_OFF_SLOT_CURSOR, true);
+  const epochCursor = v.getUint16(RT_OFF_EPOCH_CURSOR, true);
+  const slotCount = v.getUint16(RT_OFF_SLOT_COUNT, true);
+  const epochCount = v.getUint16(RT_OFF_EPOCH_COUNT, true);
+  const epochInterval = v.getBigUint64(RT_OFF_EPOCH_INTERVAL, true);
+  if (
+    version !== PROTOCOL_VERSION ||
+    sameSlotRaw > 1 ||
+    slotCount < 1 ||
+    slotCount > SLOT_RING_LEN ||
+    slotCursor >= slotCount ||
+    epochCount < 1 ||
+    epochCount > EPOCH_RING_LEN ||
+    epochCursor >= epochCount ||
+    epochInterval < 1n ||
+    epochInterval > MAX_ROOT_EPOCH_INTERVAL
+  ) {
+    throw new Error('GlobalRootHistory header invariants violated');
+  }
+  const slotRing: SlotRootEntry[] = new Array(slotCount);
+  for (let i = 0; i < slotCount; i++) {
+    const off = RT_OFF_SLOT_RING + i * SLOT_ENTRY_LEN;
+    slotRing[i] = {
+      aGlobal: data.slice(off, off + 48),
+      slot: v.getBigUint64(off + 48, true),
+    };
+  }
+  const epochRing: EpochRootEntry[] = new Array(epochCount);
+  for (let i = 0; i < epochCount; i++) {
+    const off = RT_OFF_EPOCH_RING + i * EPOCH_ENTRY_LEN;
+    epochRing[i] = {
+      aGlobal: data.slice(off, off + 48),
+      sha256Root: data.slice(off + 48, off + 80),
+      slot: v.getBigUint64(off + 80, true),
+    };
+  }
+  return {
+    version,
+    bump: data[RT_OFF_BUMP]!,
+    vkId: data[RT_OFF_VK_ID]!,
+    sameSlotBumped: sameSlotRaw === 1,
+    poolId: v.getUint32(RT_OFF_POOL_ID, true),
+    slotCursor,
+    epochCursor,
+    slotCount,
+    epochCount,
+    latestSlot: v.getBigUint64(RT_OFF_LATEST_SLOT, true),
+    stableEpochId: v.getBigUint64(RT_OFF_STABLE_EPOCH_ID, true),
+    stableSlot: v.getBigUint64(RT_OFF_STABLE_SLOT, true),
+    epochInterval,
+    latestSha256Root: data.slice(RT_OFF_LATEST_SHA256_ROOT, RT_OFF_LATEST_SHA256_ROOT + 32),
+    slotRing,
+    epochRing,
+  };
+}
+
+export interface PoolGuardian {
   version: number;
   bump: number;
   poolId: number;
@@ -191,7 +628,26 @@ export interface DecodedPoolGuardian {
   authorityEpoch: number;
 }
 
-export interface DecodedVaultGuard {
+export function decodePoolGuardian(data: Uint8Array): PoolGuardian {
+  if (!(data instanceof Uint8Array) || data.byteLength !== GUARDIAN_LEN) {
+    throw new Error(`Invalid PoolGuardian length: expected ${GUARDIAN_LEN}, got ${data?.byteLength}`);
+  }
+  if (readMagic(data, GD_OFF_MAGIC) !== GUARDIAN_MAGIC || data[GD_OFF_VERSION] !== PROTOCOL_VERSION) {
+    throw new Error('Invalid PoolGuardian magic or version');
+  }
+  const v = dv(data);
+  const guardianBytes = data.slice(GD_OFF_GUARDIAN, GD_OFF_GUARDIAN + 32);
+  return {
+    version: data[GD_OFF_VERSION]!,
+    bump: data[GD_OFF_BUMP]!,
+    poolId: v.getUint32(GD_OFF_POOL_ID, true),
+    guardian: base58Encode(guardianBytes),
+    guardianBytes,
+    authorityEpoch: v.getUint32(GD_OFF_AUTHORITY_EPOCH, true),
+  };
+}
+
+export interface VaultGuard {
   version: number;
   bump: number;
   enabled: boolean;
@@ -205,953 +661,322 @@ export interface DecodedVaultGuard {
   maxSingleTx: bigint;
 }
 
-export interface VaultGuardEvaluation {
-  usedOutflow: bigint;
-  lastSlot: bigint;
+export function decodeVaultGuard(data: Uint8Array): VaultGuard {
+  if (!(data instanceof Uint8Array) || data.byteLength !== VAULT_GUARD_LEN) {
+    throw new Error(`Invalid VaultGuard length: expected ${VAULT_GUARD_LEN}, got ${data?.byteLength}`);
+  }
+  if (readMagic(data, VG_OFF_MAGIC) !== VAULT_GUARD_MAGIC || data[VG_OFF_VERSION] !== PROTOCOL_VERSION) {
+    throw new Error('Invalid VaultGuard magic or version');
+  }
+  const enabledRaw = data[VG_OFF_ENABLED]!;
+  if (enabledRaw > 1) throw new Error('Invalid VaultGuard enabled flag');
+  const v = dv(data);
+  const mintBytes = data.slice(VG_OFF_MINT, VG_OFF_MINT + 32);
+  return {
+    version: data[VG_OFF_VERSION]!,
+    bump: data[VG_OFF_BUMP]!,
+    enabled: enabledRaw === 1,
+    poolId: v.getUint32(VG_OFF_POOL_ID, true),
+    mint: base58Encode(mintBytes),
+    mintBytes,
+    maxOutflow: v.getBigUint64(VG_OFF_MAX_OUTFLOW, true),
+    windowSlots: v.getBigUint64(VG_OFF_WINDOW_SLOTS, true),
+    usedOutflow: v.getBigUint64(VG_OFF_USED_OUTFLOW, true),
+    lastSlot: v.getBigUint64(VG_OFF_LAST_SLOT, true),
+    maxSingleTx: v.getBigUint64(VG_OFF_MAX_SINGLE_TX, true),
+  };
 }
 
-export interface DecodedLaneHeader {
+/** Exact integer token-bucket decay matching `crates/audren-core::VaultGuard::decayed_used`. */
+export function decayedVaultGuardUsed(guard: VaultGuard, nowSlot: bigint): bigint {
+  if (!guard.enabled || guard.maxOutflow === 0n || guard.windowSlots === 0n) {
+    return guard.usedOutflow;
+  }
+  if (nowSlot <= guard.lastSlot) return guard.usedOutflow;
+  const elapsed = nowSlot - guard.lastSlot;
+  if (elapsed >= guard.windowSlots) return 0n;
+  const recovered = (guard.maxOutflow * elapsed) / guard.windowSlots;
+  return guard.usedOutflow > recovered ? guard.usedOutflow - recovered : 0n;
+}
+
+/** Exact evaluation matching `crates/audren-core::VaultGuard::evaluate_outflow`. */
+export function evaluateVaultGuardOutflow(
+  guard: VaultGuard,
+  amount: bigint,
+  nowSlot: bigint,
+): { allowed: boolean; nextUsedOutflow: bigint; nextLastSlot: bigint } {
+  if (!guard.enabled) {
+    return { allowed: true, nextUsedOutflow: guard.usedOutflow, nextLastSlot: guard.lastSlot };
+  }
+  if (
+    guard.maxOutflow === 0n ||
+    guard.windowSlots === 0n ||
+    guard.windowSlots > MAX_VAULT_GUARD_WINDOW_SLOTS
+  ) {
+    return { allowed: false, nextUsedOutflow: guard.usedOutflow, nextLastSlot: guard.lastSlot };
+  }
+  if (guard.maxSingleTx > 0n && amount > guard.maxSingleTx) {
+    return { allowed: false, nextUsedOutflow: guard.usedOutflow, nextLastSlot: guard.lastSlot };
+  }
+  let decayed = guard.usedOutflow;
+  let nextSlot = guard.lastSlot;
+  if (nowSlot > guard.lastSlot) {
+    const elapsed = nowSlot - guard.lastSlot;
+    if (elapsed >= guard.windowSlots) {
+      decayed = 0n;
+      nextSlot = nowSlot;
+    } else {
+      const recovered = (guard.maxOutflow * elapsed) / guard.windowSlots;
+      if (recovered >= guard.usedOutflow) {
+        decayed = 0n;
+        nextSlot = nowSlot;
+      } else if (recovered > 0n) {
+        decayed = guard.usedOutflow - recovered;
+        const slotsConsumed = (recovered * guard.windowSlots + guard.maxOutflow - 1n) / guard.maxOutflow;
+        nextSlot = guard.lastSlot + slotsConsumed;
+        if (nextSlot > nowSlot) nextSlot = nowSlot;
+      }
+    }
+  }
+  const nextUsed = decayed + amount;
+  if (nextUsed > U64_MAX || nextUsed > guard.maxOutflow) {
+    return { allowed: false, nextUsedOutflow: decayed, nextLastSlot: nextSlot };
+  }
+  return { allowed: true, nextUsedOutflow: nextUsed, nextLastSlot: nextSlot };
+}
+
+export interface RootCheckpoint {
   version: number;
-  laneId: number;
-  bump: number;
-  rentBump: number;
-  poolId: number;
-  nextLeaf: bigint;
-  nfCount: bigint;
-  currentRoot: Uint8Array;
-}
-
-export interface RootEntry {
-  superRoot: Uint8Array;
-  slot: bigint;
-}
-
-export interface RootSnapshotChoice {
+  vkId: number;
   ringKind: number;
-  ringIdx: number;
-  slot: bigint;
-  superRoot: Uint8Array;
-  laneRoots: Uint8Array[];
-  laneCounts: bigint[];
-}
-
-export interface DecodedGlobalRootHistory {
-  version: number;
   bump: number;
-  slotCursor: number;
   poolId: number;
-  epochCursor: number;
-  slotCount: number;
-  epochCount: number;
-  sameSlotBumped: boolean;
-  latestSlot: bigint;
-  stableEpochId: bigint;
-  stableSlot: bigint;
-  epochInterval: bigint;
-  groupRoots: Uint8Array[];
-  latestSuperRoot: Uint8Array;
-  latestLaneRoots: Uint8Array[];
-  latestLaneCounts: bigint[];
-  stableSuperRoot: Uint8Array;
-  stableLaneRoots: Uint8Array[];
-  stableLaneCounts: bigint[];
-  slotRing: RootEntry[];
-  epochRing: RootEntry[];
-}
-
-export interface DecodedSubtreePage {
-  laneId: number;
-  bump: number;
-  count: number;
-  poolId: number;
-  pageSeq: bigint;
-  leaves: Uint8Array[];
-}
-
-export interface DecodedSubtreeRootPage {
-  laneId: number;
-  bump: number;
-  count: number;
-  poolId: number;
-  rootPageSeq: bigint;
-  roots: Uint8Array[];
-}
-
-export interface DecodedMemoEntry {
-  viewTag: Uint8Array;
-  ephemeralPk: Uint8Array;
-  ciphertext: Uint8Array;
-}
-
-export interface DecodedMemoPage {
-  laneId: number;
-  bump: number;
-  count: number;
-  poolId: number;
-  pageSeq: bigint;
-  createdSlot: bigint;
-  closedSlot: bigint;
-  entries: DecodedMemoEntry[];
-}
-
-export interface DecodedMemoPageHeader {
-  laneId: number;
-  bump: number;
-  count: number;
-  poolId: number;
-  pageSeq: bigint;
-  createdSlot: bigint;
-  closedSlot: bigint;
-}
-
-export interface DecodedMemoPageScanSlice extends DecodedMemoPageHeader {
-  viewTags: Uint8Array[];
-  ephemeralPks: Uint8Array[];
-  hasCiphertexts: boolean;
-}
-
-export interface DecodedNullifierPageHeader {
-  laneId: number;
-  bump: number;
-  count: number;
-  poolId: number;
-  pageSeq: bigint;
-  createdSlot: bigint;
-  closedSlot: bigint;
-}
-
-export interface DecodedNullifierPage {
-  laneId: number;
-  bump: number;
-  count: number;
-  poolId: number;
-  pageSeq: bigint;
-  createdSlot: bigint;
-  closedSlot: bigint;
-  prefixes: Uint8Array[];
-}
-
-export interface DecodedRootCheckpoint {
-  version: number;
-  bump: number;
-  ringKind: number;
-  poolId: number;
-  superRoot: Uint8Array;
   rootSlot: bigint;
+  aGlobal: Uint8Array; // 48 B
+  sha256Root: Uint8Array; // 32 B
   archivedSlot: bigint;
 }
 
-/**
- * Decode a `64 B` permanent on-chain `RootCheckpoint` (`AUD1CP01`) PDA created by `ArchiveRoot`
- * (`Tag 10`), validating magic, version, `ringKind`, zero reserved byte, non-zero canonical BN254
- * Fr `superRoot`, and `archivedSlot >= rootSlot`.
- */
-export function decodeRootCheckpoint(data: Uint8Array): DecodedRootCheckpoint {
-  if (
-    !(data instanceof Uint8Array) ||
-    data.byteLength !== ROOT_CHECKPOINT_LEN ||
-    !checkMagic(data, ROOT_CHECKPOINT_MAGIC)
-  ) {
+export function decodeRootCheckpoint(data: Uint8Array): RootCheckpoint {
+  if (!(data instanceof Uint8Array) || data.byteLength !== ROOT_CHECKPOINT_LEN) {
     throw new Error(
-      `Invalid RootCheckpoint account (len=${data instanceof Uint8Array ? data.byteLength : String(data)})`,
+      `Invalid RootCheckpoint length: expected ${ROOT_CHECKPOINT_LEN}, got ${data?.byteLength}`,
     );
   }
-  const version = data[CP_OFF_VERSION]!;
-  if (version !== PROTOCOL_VERSION) {
-    throw new Error(`Invalid RootCheckpoint version=${version} (expected ${PROTOCOL_VERSION})`);
+  if (
+    readMagic(data, CP_OFF_MAGIC) !== ROOT_CHECKPOINT_MAGIC ||
+    data[CP_OFF_VERSION] !== PROTOCOL_VERSION
+  ) {
+    throw new Error('Invalid RootCheckpoint magic or version');
   }
   const ringKind = data[CP_OFF_RING_KIND]!;
   if (ringKind > ROOT_RING_EPOCH) {
-    throw new Error(`Invalid RootCheckpoint ringKind=${ringKind} (expected 0 or 1)`);
+    throw new Error(`Invalid RootCheckpoint ringKind: ${ringKind}`);
   }
-  if (data[11] !== 0) {
-    throw new Error(`Invalid RootCheckpoint reserved byte=${data[11]} (expected 0)`);
+  const aGlobal = data.slice(CP_OFF_A_GLOBAL, CP_OFF_A_GLOBAL + 48);
+  if ((aGlobal[0]! & 0x80) === 0) {
+    throw new Error('RootCheckpoint aGlobal missing Zcash compressed flag');
   }
-  const superRoot = data.slice(CP_OFF_SUPER_ROOT, CP_OFF_SUPER_ROOT + 32);
-  if (isAllZero32(superRoot) || !isCanonicalFr(superRoot)) {
-    throw new Error('Invalid RootCheckpoint superRoot (must be non-zero canonical BN254 Fr)');
-  }
-  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  const rootSlot = dv.getBigUint64(CP_OFF_ROOT_SLOT, true);
-  const archivedSlot = dv.getBigUint64(CP_OFF_ARCHIVED_SLOT, true);
-  if (archivedSlot < rootSlot) {
-    throw new Error(
-      `Invalid RootCheckpoint slot order (archivedSlot=${archivedSlot} < rootSlot=${rootSlot})`,
-    );
-  }
+  const v = dv(data);
   return {
-    version,
-    bump: data[CP_OFF_BUMP]!,
+    version: data[CP_OFF_VERSION]!,
+    vkId: data[CP_OFF_VK_ID]!,
     ringKind,
-    poolId: dv.getUint32(CP_OFF_POOL_ID, true),
-    superRoot,
-    rootSlot,
-    archivedSlot,
+    bump: data[CP_OFF_BUMP]!,
+    poolId: v.getUint32(CP_OFF_POOL_ID, true),
+    rootSlot: v.getBigUint64(CP_OFF_ROOT_SLOT, true),
+    aGlobal,
+    sha256Root: data.slice(CP_OFF_SHA256_ROOT, CP_OFF_SHA256_ROOT + 32),
+    archivedSlot: v.getBigUint64(CP_OFF_ARCHIVED_SLOT, true),
   };
 }
 
-/** Try decoding a `64 B` `RootCheckpoint` (`AUD1CP01`) account; returns `null` if invalid. */
-export function tryDecodeRootCheckpoint(data: Uint8Array | null | undefined): DecodedRootCheckpoint | null {
-  if (!data) return null;
-  try {
-    return decodeRootCheckpoint(data);
-  } catch {
-    return null;
-  }
+export interface KemKeyRegistry {
+  version: number;
+  bump: number;
+  xwingPk: Uint8Array;
+  kemKeyHash: Uint8Array;
 }
 
-export function decodePoolState(data: Uint8Array): DecodedPoolState {
-  if (!(data instanceof Uint8Array) || data.byteLength !== POOL_STATE_LEN || !checkMagic(data, POOL_MAGIC)) {
-    throw new Error(`Invalid PoolState account (len=${data instanceof Uint8Array ? data.byteLength : String(data)})`);
-  }
-  const version = data[PL_OFF_VERSION]!;
-  if (version !== PROTOCOL_VERSION) {
-    throw new Error(`Invalid PoolState version=${version} (expected ${PROTOCOL_VERSION})`);
-  }
-  const pausedRaw = data[PL_OFF_PAUSED]!;
-  if (pausedRaw > PAUSE_HARD_FREEZE) {
-    throw new Error(`Invalid PoolState paused=${pausedRaw} (expected 0..=${PAUSE_HARD_FREEZE})`);
-  }
-  const activeLanes = data[PL_OFF_ACTIVE_LANES]!;
-  if (activeLanes > NUM_LANES) {
-    throw new Error(`Invalid PoolState activeLanes=${activeLanes} (max ${NUM_LANES})`);
-  }
-  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  const rootEpochInterval = dv.getBigUint64(PL_OFF_ROOT_EPOCH_INTERVAL, true);
-  if (rootEpochInterval < 1n || rootEpochInterval > MAX_ROOT_EPOCH_INTERVAL) {
+export function decodeKemKeyRegistry(
+  data: Uint8Array,
+  expectedKemKeyHash?: Uint8Array,
+): KemKeyRegistry {
+  if (!(data instanceof Uint8Array) || data.byteLength !== KEM_KEY_REGISTRY_LEN) {
     throw new Error(
-      `Invalid PoolState rootEpochInterval=${rootEpochInterval} (expected 1..=${MAX_ROOT_EPOCH_INTERVAL})`,
+      `Invalid KemKeyRegistry length: expected ${KEM_KEY_REGISTRY_LEN}, got ${data?.byteLength}`,
     );
   }
-  const authorityBytes = data.slice(PL_OFF_AUTHORITY, PL_OFF_AUTHORITY + 32);
+  if (readMagic(data, KR_OFF_MAGIC) !== KEM_KEY_MAGIC || data[KR_OFF_VERSION] !== PROTOCOL_VERSION) {
+    throw new Error('Invalid KemKeyRegistry magic or version');
+  }
+  const xwingPk = data.slice(KR_OFF_XWING_PK, KR_OFF_XWING_PK + XWING_PK_LEN);
+  validateXWingPublicKey(xwingPk);
+  const kemKeyHash = computeKemKeyHash(xwingPk);
+  if (expectedKemKeyHash) {
+    if (expectedKemKeyHash.byteLength !== 32) {
+      throw new RangeError('expectedKemKeyHash must be 32 bytes');
+    }
+    let diff = 0;
+    for (let i = 0; i < 32; i++) diff |= kemKeyHash[i]! ^ expectedKemKeyHash[i]!;
+    if (diff !== 0) {
+      throw new Error('KemKeyRegistry xwingPk SHA-256 mismatch');
+    }
+  }
   return {
-    version,
-    bump: data[PL_OFF_BUMP]!,
-    paused: pausedRaw,
-    activeLanes,
-    poolId: dv.getUint32(PL_OFF_POOL_ID, true),
-    rootEpochInterval,
-    authority: base58Encode(authorityBytes),
-    authorityBytes,
-    vaultAuthBump: data[PL_OFF_VAULT_AUTH_BUMP]!,
-    noteRentFee: dv.getBigUint64(PL_OFF_NOTE_RENT_FEE, true),
-    nfRentFee: dv.getBigUint64(PL_OFF_NF_RENT_FEE, true),
-    pendingAuthority: data.slice(PL_OFF_PENDING_AUTHORITY, PL_OFF_PENDING_AUTHORITY + 32),
-    authorityEpoch: dv.getUint32(PL_OFF_AUTHORITY_EPOCH, true),
+    version: data[KR_OFF_VERSION]!,
+    bump: data[KR_OFF_BUMP]!,
+    xwingPk,
+    kemKeyHash,
   };
 }
 
-export function decodeLaneHeader(data: Uint8Array): DecodedLaneHeader {
-  if (!(data instanceof Uint8Array) || data.byteLength !== LANE_STATE_LEN || !checkMagic(data, LANE_MAGIC)) {
-    throw new Error(`Invalid LaneTreeState account (len=${data instanceof Uint8Array ? data.byteLength : String(data)})`);
+// =============================================================================
+// 6 Page Decoders (`BundlePage`, `SiblingPage`, `SubrootPage`, `MemoPage`, `KemEnvelopePage`, `NullifierPage`)
+// =============================================================================
+
+export interface PageCommonHeader {
+  version: number;
+  bump: number;
+  count: number;
+  poolId: number;
+  pageSeq: bigint;
+  createdSlot: bigint;
+  closedSlot: bigint;
+}
+
+function decodePageHeader(
+  data: Uint8Array,
+  expectedLen: number,
+  expectedMagic: string,
+  maxCount: number,
+): PageCommonHeader {
+  if (!(data instanceof Uint8Array) || data.byteLength !== expectedLen) {
+    throw new Error(`Invalid ${expectedMagic} page length: expected ${expectedLen}, got ${data?.byteLength}`);
   }
-  const version = data[LN_OFF_VERSION]!;
-  if (version !== PROTOCOL_VERSION) {
-    throw new Error(`Invalid LaneTreeState version=${version} (expected ${PROTOCOL_VERSION})`);
+  if (readMagic(data, PG_OFF_MAGIC) !== expectedMagic || data[PG_OFF_VERSION] !== PROTOCOL_VERSION) {
+    throw new Error(`Invalid ${expectedMagic} page magic or version`);
   }
-  const laneId = data[LN_OFF_LANE_ID]!;
-  if (laneId >= NUM_LANES) {
-    throw new Error(`Invalid LaneTreeState laneId=${laneId} (max ${NUM_LANES - 1})`);
-  }
-  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  const nextLeaf = dv.getBigUint64(LN_OFF_NEXT_LEAF, true);
-  if (nextLeaf > MAX_LEAVES_PER_LANE) {
-    throw new Error(`Invalid LaneTreeState nextLeaf=${nextLeaf} (max ${MAX_LEAVES_PER_LANE})`);
+  const v = dv(data);
+  const count = v.getUint16(PG_OFF_COUNT, true);
+  if (count > maxCount) {
+    throw new Error(`${expectedMagic} count ${count} exceeds ${maxCount}`);
   }
   return {
-    version,
-    laneId,
-    bump: data[LN_OFF_BUMP]!,
-    rentBump: data[LN_OFF_RENT_BUMP]!,
-    poolId: dv.getUint32(LN_OFF_POOL_ID, true),
-    nextLeaf,
-    nfCount: dv.getBigUint64(LN_OFF_NF_COUNT, true),
-    currentRoot: data.slice(LN_OFF_CURRENT_ROOT, LN_OFF_CURRENT_ROOT + 32),
-  };
-}
-
-function isAllZero32(b: unknown): boolean {
-  if (!(b instanceof Uint8Array) || b.byteLength !== 32) return true;
-  for (let i = 0; i < 32; i++) if (b[i] !== 0) return false;
-  return true;
-}
-
-function bytesEqual32(a: unknown, b: unknown): boolean {
-  if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array)) return false;
-  if (a.byteLength !== 32 || b.byteLength !== 32) return false;
-  for (let i = 0; i < 32; i++) if (a[i] !== b[i]) return false;
-  return true;
-}
-
-export function decodeSlotRingEntry(data: Uint8Array, idx: number): RootEntry {
-  if (!(data instanceof Uint8Array) || data.byteLength !== ROOT_HISTORY_LEN || !checkMagic(data, ROOTS_MAGIC)) {
-    throw new Error(`Invalid GlobalRootHistory account (len=${data instanceof Uint8Array ? data.byteLength : String(data)})`);
-  }
-  if (!Number.isInteger(idx) || idx < 0 || idx >= SLOT_RING_LEN) {
-    throw new RangeError(`Invalid slotRing index=${idx} (max ${SLOT_RING_LEN - 1})`);
-  }
-  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  const off = RT_OFF_SLOT_RING + idx * ROOT_ENTRY_LEN;
-  return {
-    superRoot: data.slice(off, off + 32),
-    slot: dv.getBigUint64(off + 32, true),
-  };
-}
-
-export function decodeEpochRingEntry(data: Uint8Array, idx: number): RootEntry {
-  if (!(data instanceof Uint8Array) || data.byteLength !== ROOT_HISTORY_LEN || !checkMagic(data, ROOTS_MAGIC)) {
-    throw new Error(`Invalid GlobalRootHistory account (len=${data instanceof Uint8Array ? data.byteLength : String(data)})`);
-  }
-  if (!Number.isInteger(idx) || idx < 0 || idx >= EPOCH_RING_LEN) {
-    throw new RangeError(`Invalid epochRing index=${idx} (max ${EPOCH_RING_LEN - 1})`);
-  }
-  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  const off = RT_OFF_EPOCH_RING + idx * ROOT_ENTRY_LEN;
-  return {
-    superRoot: data.slice(off, off + 32),
-    slot: dv.getBigUint64(off + 32, true),
-  };
-}
-
-export function decodeGlobalRootHistory(data: Uint8Array): DecodedGlobalRootHistory {
-  if (!(data instanceof Uint8Array) || data.byteLength !== ROOT_HISTORY_LEN || !checkMagic(data, ROOTS_MAGIC)) {
-    throw new Error(`Invalid GlobalRootHistory account (len=${data instanceof Uint8Array ? data.byteLength : String(data)})`);
-  }
-  const version = data[RT_OFF_VERSION]!;
-  if (version !== PROTOCOL_VERSION) {
-    throw new Error(`Invalid GlobalRootHistory version=${version} (expected ${PROTOCOL_VERSION})`);
-  }
-  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  const slotCursor = dv.getUint16(RT_OFF_SLOT_CURSOR, true);
-  const epochCursor = dv.getUint16(RT_OFF_EPOCH_CURSOR, true);
-  const slotCount = dv.getUint16(RT_OFF_SLOT_COUNT, true);
-  const epochCount = dv.getUint16(RT_OFF_EPOCH_COUNT, true);
-  const sameSlotBumpedRaw = data[RT_OFF_SAME_SLOT_BUMPED]!;
-  const epochInterval = dv.getBigUint64(RT_OFF_EPOCH_INTERVAL, true);
-
-  if (slotCount < 1 || slotCount > SLOT_RING_LEN) {
-    throw new Error(
-      `Invalid GlobalRootHistory slotCount=${slotCount} (expected 1..=${SLOT_RING_LEN})`,
-    );
-  }
-  if (slotCursor >= slotCount) {
-    throw new Error(
-      `Invalid GlobalRootHistory slotCursor=${slotCursor} >= slotCount=${slotCount}`,
-    );
-  }
-  if (epochCount < 1 || epochCount > EPOCH_RING_LEN) {
-    throw new Error(
-      `Invalid GlobalRootHistory epochCount=${epochCount} (expected 1..=${EPOCH_RING_LEN})`,
-    );
-  }
-  if (epochCursor >= epochCount) {
-    throw new Error(
-      `Invalid GlobalRootHistory epochCursor=${epochCursor} >= epochCount=${epochCount}`,
-    );
-  }
-  if (sameSlotBumpedRaw > 1) {
-    throw new Error(`Invalid GlobalRootHistory sameSlotBumped=${sameSlotBumpedRaw} (max 1)`);
-  }
-  if (epochInterval < 1n || epochInterval > MAX_ROOT_EPOCH_INTERVAL) {
-    throw new Error(
-      `Invalid GlobalRootHistory epochInterval=${epochInterval} (expected 1..=${MAX_ROOT_EPOCH_INTERVAL})`,
-    );
-  }
-
-  const groupRoots: Uint8Array[] = [];
-  for (let g = 0; g < 4; g++) {
-    groupRoots.push(data.slice(RT_OFF_GROUP_ROOTS + g * 32, RT_OFF_GROUP_ROOTS + (g + 1) * 32));
-  }
-
-  const latestLaneRoots: Uint8Array[] = [];
-  const latestLaneCounts: bigint[] = [];
-  const stableLaneRoots: Uint8Array[] = [];
-  const stableLaneCounts: bigint[] = [];
-  for (let i = 0; i < NUM_LANES; i++) {
-    latestLaneRoots.push(
-      data.slice(RT_OFF_LATEST_LANE_ROOTS + i * 32, RT_OFF_LATEST_LANE_ROOTS + (i + 1) * 32),
-    );
-    const lc = dv.getBigUint64(RT_OFF_LATEST_LANE_COUNTS + i * 8, true);
-    if (lc > MAX_LEAVES_PER_LANE) {
-      throw new Error(
-        `Invalid GlobalRootHistory latestLaneCounts[${i}]=${lc} (max ${MAX_LEAVES_PER_LANE})`,
-      );
-    }
-    latestLaneCounts.push(lc);
-
-    stableLaneRoots.push(
-      data.slice(RT_OFF_STABLE_LANE_ROOTS + i * 32, RT_OFF_STABLE_LANE_ROOTS + (i + 1) * 32),
-    );
-    const sc = dv.getBigUint64(RT_OFF_STABLE_LANE_COUNTS + i * 8, true);
-    if (sc > MAX_LEAVES_PER_LANE) {
-      throw new Error(
-        `Invalid GlobalRootHistory stableLaneCounts[${i}]=${sc} (max ${MAX_LEAVES_PER_LANE})`,
-      );
-    }
-    stableLaneCounts.push(sc);
-  }
-
-  const slotRing: RootEntry[] = [];
-  for (let s = 0; s < SLOT_RING_LEN; s++) {
-    const off = RT_OFF_SLOT_RING + s * ROOT_ENTRY_LEN;
-    slotRing.push({
-      superRoot: data.slice(off, off + 32),
-      slot: dv.getBigUint64(off + 32, true),
-    });
-  }
-
-  const epochRing: RootEntry[] = [];
-  for (let e = 0; e < EPOCH_RING_LEN; e++) {
-    const off = RT_OFF_EPOCH_RING + e * ROOT_ENTRY_LEN;
-    epochRing.push({
-      superRoot: data.slice(off, off + 32),
-      slot: dv.getBigUint64(off + 32, true),
-    });
-  }
-
-  return {
-    version: data[RT_OFF_VERSION]!,
-    bump: data[RT_OFF_BUMP]!,
-    slotCursor,
-    poolId: dv.getUint32(RT_OFF_POOL_ID, true),
-    epochCursor,
-    slotCount,
-    epochCount,
-    sameSlotBumped: sameSlotBumpedRaw !== 0,
-    latestSlot: dv.getBigUint64(RT_OFF_LATEST_SLOT, true),
-    stableEpochId: dv.getBigUint64(RT_OFF_STABLE_EPOCH_ID, true),
-    stableSlot: dv.getBigUint64(RT_OFF_STABLE_SLOT, true),
-    epochInterval,
-    groupRoots,
-    latestSuperRoot: data.slice(RT_OFF_LATEST_SUPER_ROOT, RT_OFF_LATEST_SUPER_ROOT + 32),
-    latestLaneRoots,
-    latestLaneCounts,
-    stableSuperRoot: data.slice(RT_OFF_STABLE_SUPER_ROOT, RT_OFF_STABLE_SUPER_ROOT + 32),
-    stableLaneRoots,
-    stableLaneCounts,
-    slotRing,
-    epochRing,
-  };
-}
-
-/**
- * Select the best witness snapshot from `GlobalRootHistory` covering every `(laneId, leafIndex)`
- * note to spend.
- *
- * Prefers the long-lived `stable` epoch snapshot (`ROOT_RING_EPOCH = 1`) whenever ALL notes are
- * covered by `stableLaneCounts` (maximizing shared anonymity set & proving stability), and falls
- * back to `latest` (`ROOT_RING_SLOT = 0`) when ANY note is newer than `stableLaneCounts` for
- * instant 0-slot spendability.
- */
-export function selectRootSnapshotForNotes(
-  history: DecodedGlobalRootHistory,
-  notes: ReadonlyArray<{ laneId: number; leafIndex: bigint }>,
-): RootSnapshotChoice | null {
-  if (!history || typeof history !== 'object' || !Array.isArray(notes)) {
-    return null;
-  }
-  for (const n of notes) {
-    if (
-      !n ||
-      typeof n !== 'object' ||
-      !Number.isInteger(n.laneId) ||
-      n.laneId < 0 ||
-      n.laneId >= NUM_LANES ||
-      typeof n.leafIndex !== 'bigint' ||
-      n.leafIndex < 0n
-    ) {
-      return null;
-    }
-  }
-  if (
-    !Number.isInteger(history.epochCount) ||
-    history.epochCount < 1 ||
-    history.epochCount > EPOCH_RING_LEN ||
-    !Number.isInteger(history.epochCursor) ||
-    history.epochCursor < 0 ||
-    history.epochCursor >= history.epochCount ||
-    !Number.isInteger(history.slotCount) ||
-    history.slotCount < 1 ||
-    history.slotCount > SLOT_RING_LEN ||
-    !Number.isInteger(history.slotCursor) ||
-    history.slotCursor < 0 ||
-    history.slotCursor >= history.slotCount ||
-    !Array.isArray(history.epochRing) ||
-    history.epochRing.length < history.epochCount ||
-    !Array.isArray(history.slotRing) ||
-    history.slotRing.length < history.slotCount
-  ) {
-    return null;
-  }
-  if (
-    !(history.stableSuperRoot instanceof Uint8Array) ||
-    history.stableSuperRoot.byteLength !== 32 ||
-    isAllZero32(history.stableSuperRoot) ||
-    !(history.latestSuperRoot instanceof Uint8Array) ||
-    history.latestSuperRoot.byteLength !== 32 ||
-    isAllZero32(history.latestSuperRoot) ||
-    typeof history.stableSlot !== 'bigint' ||
-    history.stableSlot < 0n ||
-    typeof history.latestSlot !== 'bigint' ||
-    history.latestSlot < 0n ||
-    history.latestSlot > U64_MAX ||
-    history.stableSlot > history.latestSlot
-  ) {
-    return null;
-  }
-
-  const stableEntry = history.epochRing[history.epochCursor];
-  const latestEntry = history.slotRing[history.slotCursor];
-  if (
-    !stableEntry ||
-    typeof stableEntry !== 'object' ||
-    !bytesEqual32(stableEntry.superRoot, history.stableSuperRoot) ||
-    typeof stableEntry.slot !== 'bigint' ||
-    stableEntry.slot !== history.stableSlot ||
-    !latestEntry ||
-    typeof latestEntry !== 'object' ||
-    !bytesEqual32(latestEntry.superRoot, history.latestSuperRoot) ||
-    typeof latestEntry.slot !== 'bigint' ||
-    latestEntry.slot !== history.latestSlot
-  ) {
-    return null;
-  }
-
-  if (
-    !Array.isArray(history.stableLaneCounts) ||
-    history.stableLaneCounts.length !== NUM_LANES ||
-    !Array.isArray(history.latestLaneCounts) ||
-    history.latestLaneCounts.length !== NUM_LANES ||
-    !Array.isArray(history.stableLaneRoots) ||
-    history.stableLaneRoots.length !== NUM_LANES ||
-    !Array.isArray(history.latestLaneRoots) ||
-    history.latestLaneRoots.length !== NUM_LANES
-  ) {
-    return null;
-  }
-  for (let l = 0; l < NUM_LANES; l++) {
-    const sc = history.stableLaneCounts[l];
-    const lc = history.latestLaneCounts[l];
-    const sr = history.stableLaneRoots[l];
-    const lr = history.latestLaneRoots[l];
-    if (
-      typeof sc !== 'bigint' ||
-      sc < 0n ||
-      typeof lc !== 'bigint' ||
-      lc < 0n ||
-      lc > MAX_LEAVES_PER_LANE ||
-      sc > lc ||
-      !(sr instanceof Uint8Array) ||
-      sr.byteLength !== 32 ||
-      !(lr instanceof Uint8Array) ||
-      lr.byteLength !== 32
-    ) {
-      return null;
-    }
-    if ((lc === 0n) !== bytesEqual32(lr, ZERO_LANE_ROOT_BE)) {
-      return null;
-    }
-    if ((sc === 0n) !== bytesEqual32(sr, ZERO_LANE_ROOT_BE)) {
-      return null;
-    }
-    if ((sc === lc) !== bytesEqual32(sr, lr)) {
-      return null;
-    }
-  }
-
-  if (notes.every((n) => n.leafIndex < history.stableLaneCounts[n.laneId]!)) {
-    return {
-      ringKind: ROOT_RING_EPOCH,
-      ringIdx: history.epochCursor,
-      slot: history.stableSlot,
-      superRoot: new Uint8Array(history.stableSuperRoot),
-      laneRoots: history.stableLaneRoots.map((r) => new Uint8Array(r)),
-      laneCounts: [...history.stableLaneCounts],
-    };
-  }
-
-  if (notes.every((n) => n.leafIndex < history.latestLaneCounts[n.laneId]!)) {
-    return {
-      ringKind: ROOT_RING_SLOT,
-      ringIdx: history.slotCursor,
-      slot: history.latestSlot,
-      superRoot: new Uint8Array(history.latestSuperRoot),
-      laneRoots: history.latestLaneRoots.map((r) => new Uint8Array(r)),
-      laneCounts: [...history.latestLaneCounts],
-    };
-  }
-
-  return null;
-}
-
-export function decodeSubtreePage(data: Uint8Array): DecodedSubtreePage {
-  if (!(data instanceof Uint8Array) || data.byteLength !== SUBTREE_PAGE_LEN || !checkMagic(data, SUBTREE_MAGIC)) {
-    throw new Error(`Invalid SubtreePage account (len=${data instanceof Uint8Array ? data.byteLength : String(data)})`);
-  }
-  const laneId = data[SB_OFF_LANE_ID]!;
-  if (laneId >= NUM_LANES) {
-    throw new Error(`Invalid SubtreePage laneId=${laneId} (max ${NUM_LANES - 1})`);
-  }
-  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  const count = dv.getUint16(SB_OFF_COUNT, true);
-  if (count > SUBTREE_LEAVES) {
-    throw new Error(`Invalid SubtreePage count=${count} (max ${SUBTREE_LEAVES})`);
-  }
-  const leaves: Uint8Array[] = [];
-  for (let i = 0; i < count; i++) {
-    leaves.push(data.slice(SB_OFF_LEAVES + i * 32, SB_OFF_LEAVES + (i + 1) * 32));
-  }
-  return {
-    laneId,
-    bump: data[SB_OFF_BUMP]!,
+    version: data[PG_OFF_VERSION]!,
+    bump: data[PG_OFF_BUMP]!,
     count,
-    poolId: dv.getUint32(SB_OFF_POOL_ID, true),
-    pageSeq: dv.getBigUint64(SB_OFF_PAGE_SEQ, true),
-    leaves,
+    poolId: v.getUint32(PG_OFF_POOL_ID, true),
+    pageSeq: v.getBigUint64(PG_OFF_PAGE_SEQ, true),
+    createdSlot: v.getBigUint64(PG_OFF_CREATED_SLOT, true),
+    closedSlot: v.getBigUint64(PG_OFF_CLOSED_SLOT, true),
   };
 }
 
-export function decodeSubtreeRootPage(data: Uint8Array): DecodedSubtreeRootPage {
-  if (!(data instanceof Uint8Array) || data.byteLength !== SUBROOT_PAGE_LEN || !checkMagic(data, SUBROOT_MAGIC)) {
-    throw new Error(`Invalid SubtreeRootPage account (len=${data instanceof Uint8Array ? data.byteLength : String(data)})`);
-  }
-  const laneId = data[SR_OFF_LANE_ID]!;
-  if (laneId >= NUM_LANES) {
-    throw new Error(`Invalid SubtreeRootPage laneId=${laneId} (max ${NUM_LANES - 1})`);
-  }
-  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  const count = dv.getUint16(SR_OFF_COUNT, true);
-  if (count > SUBROOTS_PER_PAGE) {
-    throw new Error(`Invalid SubtreeRootPage count=${count} (max ${SUBROOTS_PER_PAGE})`);
-  }
-  const roots: Uint8Array[] = [];
-  for (let i = 0; i < count; i++) {
-    roots.push(data.slice(SR_OFF_ROOTS + i * 32, SR_OFF_ROOTS + (i + 1) * 32));
-  }
-  return {
-    laneId,
-    bump: data[SR_OFF_BUMP]!,
-    count,
-    poolId: dv.getUint32(SR_OFF_POOL_ID, true),
-    rootPageSeq: dv.getBigUint64(SR_OFF_ROOT_PAGE_SEQ, true),
-    roots,
-  };
+export interface BundlePage extends PageCommonHeader {
+  bundles: Uint8Array[]; // count * 32 B
 }
 
-export function decodeMemoPage(data: Uint8Array): DecodedMemoPage {
-  if (!(data instanceof Uint8Array) || data.byteLength !== MEMO_PAGE_LEN || !checkMagic(data, MEMO_MAGIC)) {
-    throw new Error(`Invalid MemoPage account (len=${data instanceof Uint8Array ? data.byteLength : String(data)})`);
-  }
-  const laneId = data[MM_OFF_LANE_ID]!;
-  if (laneId >= NUM_LANES) {
-    throw new Error(`Invalid MemoPage laneId=${laneId} (max ${NUM_LANES - 1})`);
-  }
-  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  const count = dv.getUint16(MM_OFF_COUNT, true);
-  if (count > MEMO_NOTES_PER_PAGE) {
-    throw new Error(`Invalid MemoPage count=${count} (max ${MEMO_NOTES_PER_PAGE})`);
-  }
-  const entries: DecodedMemoEntry[] = [];
-  for (let i = 0; i < count; i++) {
-    entries.push({
-      viewTag: data.slice(MM_OFF_VIEW_TAGS + i * 2, MM_OFF_VIEW_TAGS + (i + 1) * 2),
-      ephemeralPk: data.slice(MM_OFF_EPHEMERAL_PKS + i * 32, MM_OFF_EPHEMERAL_PKS + (i + 1) * 32),
-      ciphertext: data.slice(
-        MM_OFF_CIPHERTEXTS + i * MEMO_CT_LEN,
-        MM_OFF_CIPHERTEXTS + (i + 1) * MEMO_CT_LEN,
-      ),
-    });
-  }
-  return {
-    laneId,
-    bump: data[MM_OFF_BUMP]!,
-    count,
-    poolId: dv.getUint32(MM_OFF_POOL_ID, true),
-    pageSeq: dv.getBigUint64(MM_OFF_PAGE_SEQ, true),
-    createdSlot: dv.getBigUint64(MM_OFF_CREATED_SLOT, true),
-    closedSlot: dv.getBigUint64(MM_OFF_CLOSED_SLOT, true),
-    entries,
-  };
-}
-
-export function decodeMemoPageHeader(data: Uint8Array): DecodedMemoPageHeader {
-  if (!(data instanceof Uint8Array) || data.byteLength < MEMO_PAGE_HEADER_LEN || !checkMagic(data, MEMO_MAGIC)) {
-    throw new Error(`Invalid MemoPage header (len=${data instanceof Uint8Array ? data.byteLength : String(data)})`);
-  }
-  const laneId = data[MM_OFF_LANE_ID]!;
-  if (laneId >= NUM_LANES) {
-    throw new Error(`Invalid MemoPage laneId=${laneId} (max ${NUM_LANES - 1})`);
-  }
-  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  const count = dv.getUint16(MM_OFF_COUNT, true);
-  if (count > MEMO_NOTES_PER_PAGE) {
-    throw new Error(`Invalid MemoPage count=${count} (max ${MEMO_NOTES_PER_PAGE})`);
-  }
-  return {
-    laneId,
-    bump: data[MM_OFF_BUMP]!,
-    count,
-    poolId: dv.getUint32(MM_OFF_POOL_ID, true),
-    pageSeq: dv.getBigUint64(MM_OFF_PAGE_SEQ, true),
-    createdSlot: dv.getBigUint64(MM_OFF_CREATED_SLOT, true),
-    closedSlot: dv.getBigUint64(MM_OFF_CLOSED_SLOT, true),
-  };
-}
-
-export function decodeMemoPageScanSlice(data: Uint8Array): DecodedMemoPageScanSlice {
-  if (!(data instanceof Uint8Array) || data.byteLength < MEMO_PAGE_SCAN_SLICE_LEN || !checkMagic(data, MEMO_MAGIC)) {
-    throw new Error(`Invalid MemoPage scan slice (len=${data instanceof Uint8Array ? data.byteLength : String(data)})`);
-  }
-  const hdr = decodeMemoPageHeader(data);
-  const viewTags: Uint8Array[] = [];
-  const ephemeralPks: Uint8Array[] = [];
+export function decodeBundlePage(data: Uint8Array): BundlePage {
+  const hdr = decodePageHeader(data, BUNDLE_PAGE_LEN, BUNDLE_MAGIC, BUNDLES_PER_PAGE);
+  const bundles: Uint8Array[] = new Array(hdr.count);
   for (let i = 0; i < hdr.count; i++) {
-    viewTags.push(data.subarray(MM_OFF_VIEW_TAGS + i * 2, MM_OFF_VIEW_TAGS + (i + 1) * 2));
-    ephemeralPks.push(
-      data.subarray(MM_OFF_EPHEMERAL_PKS + i * 32, MM_OFF_EPHEMERAL_PKS + (i + 1) * 32),
+    const off = BN_OFF_BUNDLES + i * 32;
+    const b = data.slice(off, off + 32);
+    if (!isCanonicalFr(b)) throw new Error(`BundlePage non-canonical Fr at slot ${i}`);
+    bundles[i] = b;
+  }
+  return { ...hdr, bundles };
+}
+
+export interface SiblingPage extends PageCommonHeader {
+  records: SiblingRecord[];
+}
+
+export function decodeSiblingPage(data: Uint8Array): SiblingPage {
+  const hdr = decodePageHeader(data, SIBLING_PAGE_LEN, SIBLING_MAGIC, SIBLINGS_PER_PAGE);
+  const records: SiblingRecord[] = new Array(hdr.count);
+  for (let i = 0; i < hdr.count; i++) {
+    const rec = decodeSiblingRecord(data, SB_OFF_RECORDS + i * SIBLING_RECORD_LEN);
+    if (!rec) throw new Error(`Invalid SiblingRecord at slot ${i}`);
+    records[i] = rec;
+  }
+  return { ...hdr, records };
+}
+
+export interface SubrootPage extends PageCommonHeader {
+  subroots: Uint8Array[]; // count * 32 B
+}
+
+export function decodeSubrootPage(data: Uint8Array): SubrootPage {
+  const hdr = decodePageHeader(data, SUBROOT_PAGE_LEN, SUBROOT_MAGIC, SUBROOTS_PER_PAGE);
+  const subroots: Uint8Array[] = new Array(hdr.count);
+  for (let i = 0; i < hdr.count; i++) {
+    const off = SR_OFF_ROOTS + i * 32;
+    const r = data.slice(off, off + 32);
+    if (!isCanonicalFr(r)) throw new Error(`SubrootPage non-canonical Fr at slot ${i}`);
+    subroots[i] = r;
+  }
+  return { ...hdr, subroots };
+}
+
+export interface MemoPageSlot {
+  viewTag: Uint8Array; // 2 B
+  epk: Uint8Array; // 32 B (kem_id for X-Wing, random epk for PQ self-memo)
+  ciphertext: Uint8Array; // 72 B
+  entry106: Uint8Array; // 106 B wire form (`vt[2] || epk[32] || ct[72]`)
+  meta: MemoMeta;
+}
+
+export interface MemoPage extends PageCommonHeader {
+  entries: MemoPageSlot[];
+}
+
+export function decodeMemoPage(data: Uint8Array): MemoPage {
+  const hdr = decodePageHeader(data, MEMO_PAGE_LEN, MEMO_MAGIC, MEMO_NOTES_PER_PAGE);
+  const entries: MemoPageSlot[] = new Array(hdr.count);
+  for (let i = 0; i < hdr.count; i++) {
+    const viewTag = data.slice(MM_OFF_VIEW_TAGS + i * 2, MM_OFF_VIEW_TAGS + (i + 1) * 2);
+    const epk = data.slice(MM_OFF_EPHEMERAL_PKS + i * 32, MM_OFF_EPHEMERAL_PKS + (i + 1) * 32);
+    const ciphertext = data.slice(
+      MM_OFF_CIPHERTEXTS + i * MEMO_CT_LEN,
+      MM_OFF_CIPHERTEXTS + (i + 1) * MEMO_CT_LEN,
     );
+    const entry106 = new Uint8Array(MEMO_ENTRY_WIRE_LEN);
+    entry106.set(viewTag, 0);
+    entry106.set(epk, 2);
+    entry106.set(ciphertext, 34);
+    const meta = decodeMemoMeta(data, MM_OFF_METAS + i * MEMO_META_LEN);
+    if (!meta) throw new Error(`Invalid MemoMeta at slot ${i}`);
+    entries[i] = { viewTag, epk, ciphertext, entry106, meta };
   }
-  return {
-    ...hdr,
-    viewTags,
-    ephemeralPks,
-    hasCiphertexts: data.byteLength === MEMO_PAGE_LEN,
-  };
+  return { ...hdr, entries };
 }
 
-export function decodeNullifierPageHeader(data: Uint8Array): DecodedNullifierPageHeader {
-  if (!(data instanceof Uint8Array) || data.byteLength < NF_PAGE_HEADER_LEN || !checkMagic(data, NF_PAGE_MAGIC)) {
-    throw new Error(`Invalid NullifierPage header (len=${data instanceof Uint8Array ? data.byteLength : String(data)})`);
-  }
-  const laneId = data[NF_OFF_LANE_ID]!;
-  if (laneId >= NUM_LANES) {
-    throw new Error(`Invalid NullifierPage laneId=${laneId} (max ${NUM_LANES - 1})`);
-  }
-  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  const count = dv.getUint16(NF_OFF_COUNT, true);
-  if (count > NF_PER_PAGE) {
-    throw new Error(`Invalid NullifierPage count=${count} (max ${NF_PER_PAGE})`);
-  }
-  return {
-    laneId,
-    bump: data[NF_OFF_BUMP]!,
-    count,
-    poolId: dv.getUint32(NF_OFF_POOL_ID, true),
-    pageSeq: dv.getBigUint64(NF_OFF_PAGE_SEQ, true),
-    createdSlot: dv.getBigUint64(NF_OFF_CREATED_SLOT, true),
-    closedSlot: dv.getBigUint64(NF_OFF_CLOSED_SLOT, true),
-  };
+export interface KemEnvelopePage extends PageCommonHeader {
+  capsules: Uint8Array[]; // count * 1,120 B
 }
 
-export function decodeNullifierPage(data: Uint8Array): DecodedNullifierPage {
-  if (!(data instanceof Uint8Array) || data.byteLength !== NF_PAGE_LEN || !checkMagic(data, NF_PAGE_MAGIC)) {
-    throw new Error(`Invalid NullifierPage account (len=${data instanceof Uint8Array ? data.byteLength : String(data)})`);
+export function decodeKemEnvelopePage(data: Uint8Array): KemEnvelopePage {
+  const hdr = decodePageHeader(data, KEM_PAGE_LEN, KEM_PAGE_MAGIC, KEMS_PER_PAGE);
+  const capsules: Uint8Array[] = new Array(hdr.count);
+  for (let i = 0; i < hdr.count; i++) {
+    const off = KM_OFF_CAPSULES + i * XWING_CT_LEN;
+    capsules[i] = data.slice(off, off + XWING_CT_LEN);
   }
-  const laneId = data[NF_OFF_LANE_ID]!;
-  if (laneId >= NUM_LANES) {
-    throw new Error(`Invalid NullifierPage laneId=${laneId} (max ${NUM_LANES - 1})`);
-  }
-  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  const count = dv.getUint16(NF_OFF_COUNT, true);
-  if (count > NF_PER_PAGE) {
-    throw new Error(`Invalid NullifierPage count=${count} (max ${NF_PER_PAGE})`);
-  }
-  const prefixes: Uint8Array[] = [];
-  for (let i = 0; i < count; i++) {
-    prefixes.push(
-      data.slice(NF_OFF_PREFIXES + i * NF_PREFIX_LEN, NF_OFF_PREFIXES + (i + 1) * NF_PREFIX_LEN),
-    );
-  }
-  return {
-    laneId,
-    bump: data[NF_OFF_BUMP]!,
-    count,
-    poolId: dv.getUint32(NF_OFF_POOL_ID, true),
-    pageSeq: dv.getBigUint64(NF_OFF_PAGE_SEQ, true),
-    createdSlot: dv.getBigUint64(NF_OFF_CREATED_SLOT, true),
-    closedSlot: dv.getBigUint64(NF_OFF_CLOSED_SLOT, true),
-    prefixes,
-  };
+  return { ...hdr, capsules };
 }
 
-export function decodePoolGuardian(data: Uint8Array): DecodedPoolGuardian {
-  if (!(data instanceof Uint8Array) || data.byteLength !== GUARDIAN_LEN || !checkMagic(data, GUARDIAN_MAGIC)) {
-    throw new Error(`Invalid PoolGuardian account (len=${data instanceof Uint8Array ? data.byteLength : String(data)})`);
-  }
-  const version = data[GD_OFF_VERSION]!;
-  if (version !== PROTOCOL_VERSION) {
-    throw new Error(`Invalid PoolGuardian version=${version} (expected ${PROTOCOL_VERSION})`);
-  }
-  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  const guardianBytes = data.slice(GD_OFF_GUARDIAN, GD_OFF_GUARDIAN + 32);
-  return {
-    version,
-    bump: data[GD_OFF_BUMP]!,
-    poolId: dv.getUint32(GD_OFF_POOL_ID, true),
-    guardian: base58Encode(guardianBytes),
-    guardianBytes,
-    authorityEpoch: dv.getUint32(GD_OFF_AUTHORITY_EPOCH, true),
-  };
+export interface NullifierPage extends PageCommonHeader {
+  prefixes: Uint8Array[]; // count * 16 B
 }
 
-/**
- * Non-throwing `PoolGuardian` decoder: returns `null` when the account is missing, empty,
- * uninitialized (magic mismatch), or wrong length/version.
- */
-export function tryDecodePoolGuardian(bytes: Uint8Array | null | undefined): DecodedPoolGuardian | null {
-  if (!(bytes instanceof Uint8Array) || bytes.byteLength !== GUARDIAN_LEN || !checkMagic(bytes, GUARDIAN_MAGIC)) {
-    return null;
+export function decodeNullifierPage(data: Uint8Array): NullifierPage {
+  const hdr = decodePageHeader(data, NF_PAGE_LEN, NF_PAGE_MAGIC, NF_PER_PAGE);
+  const prefixes: Uint8Array[] = new Array(hdr.count);
+  for (let i = 0; i < hdr.count; i++) {
+    const off = NF_OFF_PREFIXES + i * NF_PREFIX_LEN;
+    prefixes[i] = data.slice(off, off + NF_PREFIX_LEN);
   }
-  if (bytes[GD_OFF_VERSION] !== PROTOCOL_VERSION) {
-    return null;
-  }
-  return decodePoolGuardian(bytes);
-}
-
-export function decodeVaultGuard(data: Uint8Array): DecodedVaultGuard {
-  if (!(data instanceof Uint8Array) || data.byteLength !== VAULT_GUARD_LEN || !checkMagic(data, VAULT_GUARD_MAGIC)) {
-    throw new Error(`Invalid VaultGuard account (len=${data instanceof Uint8Array ? data.byteLength : String(data)})`);
-  }
-  const version = data[VG_OFF_VERSION]!;
-  if (version !== PROTOCOL_VERSION) {
-    throw new Error(`Invalid VaultGuard version=${version} (expected ${PROTOCOL_VERSION})`);
-  }
-  const enabledRaw = data[VG_OFF_ENABLED]!;
-  if (enabledRaw > 1) {
-    throw new Error(`Invalid VaultGuard enabled=${enabledRaw} (expected 0 or 1)`);
-  }
-  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  const mintBytes = data.slice(VG_OFF_MINT, VG_OFF_MINT + 32);
-  return {
-    version,
-    bump: data[VG_OFF_BUMP]!,
-    enabled: enabledRaw !== 0,
-    poolId: dv.getUint32(VG_OFF_POOL_ID, true),
-    mint: base58Encode(mintBytes),
-    mintBytes,
-    maxOutflow: dv.getBigUint64(VG_OFF_MAX_OUTFLOW, true),
-    windowSlots: dv.getBigUint64(VG_OFF_WINDOW_SLOTS, true),
-    usedOutflow: dv.getBigUint64(VG_OFF_USED_OUTFLOW, true),
-    lastSlot: dv.getBigUint64(VG_OFF_LAST_SLOT, true),
-    maxSingleTx: dv.getBigUint64(VG_OFF_MAX_SINGLE_TX, true),
-  };
-}
-
-/**
- * Non-throwing `VaultGuard` decoder: returns `null` when the account is missing, empty,
- * uninitialized (magic mismatch), or wrong length/version/flag.
- */
-export function tryDecodeVaultGuard(bytes: Uint8Array | null | undefined): DecodedVaultGuard | null {
-  if (!(bytes instanceof Uint8Array) || bytes.byteLength !== VAULT_GUARD_LEN || !checkMagic(bytes, VAULT_GUARD_MAGIC)) {
-    return null;
-  }
-  if (bytes[VG_OFF_VERSION] !== PROTOCOL_VERSION || bytes[VG_OFF_ENABLED]! > 1) {
-    return null;
-  }
-  return decodeVaultGuard(bytes);
-}
-
-/**
- * Pure mirror of `audren_core::layout::VaultGuard::decayed_used`:
- * returns the decayed `usedOutflow` at `nowSlot` under the guard's current parameters.
- */
-export function decayedVaultGuardUsed(
-  guard: Pick<DecodedVaultGuard, 'enabled' | 'maxOutflow' | 'windowSlots' | 'usedOutflow' | 'lastSlot'>,
-  nowSlot: bigint,
-): bigint {
-  if (!guard || typeof guard !== 'object' || typeof guard.enabled !== 'boolean') {
-    throw new RangeError('guard must be a valid VaultGuard object with boolean enabled');
-  }
-  const checkU64 = (v: bigint, label: string) => {
-    if (typeof v !== 'bigint' || v < 0n || v > U64_MAX) {
-      throw new RangeError(`${label} must be a u64 bigint in 0..=2^64-1, got ${String(v)}`);
-    }
-  };
-  checkU64(nowSlot, 'nowSlot');
-  checkU64(guard.maxOutflow, 'guard.maxOutflow');
-  checkU64(guard.windowSlots, 'guard.windowSlots');
-  checkU64(guard.usedOutflow, 'guard.usedOutflow');
-  checkU64(guard.lastSlot, 'guard.lastSlot');
-  if (
-    !guard.enabled ||
-    guard.maxOutflow === 0n ||
-    guard.windowSlots === 0n ||
-    guard.windowSlots > MAX_VAULT_GUARD_WINDOW_SLOTS
-  ) {
-    return guard.usedOutflow;
-  }
-  const elapsed = nowSlot > guard.lastSlot ? nowSlot - guard.lastSlot : 0n;
-  if (elapsed >= guard.windowSlots) {
-    return 0n;
-  }
-  const recovered = (guard.maxOutflow * elapsed) / guard.windowSlots;
-  return recovered >= guard.usedOutflow ? 0n : guard.usedOutflow - recovered;
-}
-
-/**
- * Pure mirror of `audren_core::layout::VaultGuard::evaluate_outflow`:
- * evaluates the rolling token-bucket outflow cap for an outflow of `amount` at `nowSlot`.
- *
- * Returns `null` if the cap or configuration invariants are violated (`AudrenError::OutflowCapExceeded`).
- */
-export function evaluateVaultGuardOutflow(
-  guard: Pick<DecodedVaultGuard, 'enabled' | 'maxOutflow' | 'windowSlots' | 'usedOutflow' | 'lastSlot' | 'maxSingleTx'>,
-  amount: bigint,
-  nowSlot: bigint,
-): VaultGuardEvaluation | null {
-  if (!guard || typeof guard !== 'object' || typeof guard.enabled !== 'boolean') {
-    throw new RangeError('guard must be a valid VaultGuard object with boolean enabled');
-  }
-  const checkU64 = (v: bigint, label: string) => {
-    if (typeof v !== 'bigint' || v < 0n || v > U64_MAX) {
-      throw new RangeError(`${label} must be a u64 bigint in 0..=2^64-1, got ${String(v)}`);
-    }
-  };
-  checkU64(amount, 'amount');
-  checkU64(nowSlot, 'nowSlot');
-  checkU64(guard.maxOutflow, 'guard.maxOutflow');
-  checkU64(guard.windowSlots, 'guard.windowSlots');
-  checkU64(guard.usedOutflow, 'guard.usedOutflow');
-  checkU64(guard.lastSlot, 'guard.lastSlot');
-  checkU64(guard.maxSingleTx, 'guard.maxSingleTx');
-  if (!guard.enabled) {
-    return { usedOutflow: guard.usedOutflow, lastSlot: guard.lastSlot };
-  }
-  if (
-    guard.maxOutflow === 0n ||
-    guard.windowSlots === 0n ||
-    guard.windowSlots > MAX_VAULT_GUARD_WINDOW_SLOTS
-  ) {
-    return null;
-  }
-  if (guard.maxSingleTx > 0n && amount > guard.maxSingleTx) {
-    return null;
-  }
-  const elapsed = nowSlot > guard.lastSlot ? nowSlot - guard.lastSlot : 0n;
-  const monotonicNow = nowSlot > guard.lastSlot ? nowSlot : guard.lastSlot;
-  let currentUsed: bigint;
-  let newLastSlot: bigint;
-  if (elapsed >= guard.windowSlots) {
-    currentUsed = 0n;
-    newLastSlot = monotonicNow;
-  } else {
-    const recovered = (guard.maxOutflow * elapsed) / guard.windowSlots;
-    if (recovered >= guard.usedOutflow) {
-      currentUsed = 0n;
-      newLastSlot = monotonicNow;
-    } else if (recovered > 0n) {
-      const consumedSlots = (recovered * guard.windowSlots + guard.maxOutflow - 1n) / guard.maxOutflow;
-      currentUsed = guard.usedOutflow - recovered;
-      const advanced = guard.lastSlot + consumedSlots;
-      newLastSlot = advanced > U64_MAX ? U64_MAX : advanced;
-    } else {
-      currentUsed = guard.usedOutflow;
-      newLastSlot = guard.lastSlot;
-    }
-  }
-  const nextUsed = currentUsed + amount;
-  if (nextUsed > U64_MAX || nextUsed > guard.maxOutflow) {
-    return null;
-  }
-  return { usedOutflow: nextUsed, lastSlot: newLastSlot };
+  return { ...hdr, prefixes };
 }

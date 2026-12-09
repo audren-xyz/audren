@@ -36,7 +36,7 @@ export function StealthDemo() {
       <div className={h.stealthHead}>
         <h3>One address, a new owner on every payment</h3>
         <span className={`${m.chip} ${h.addrChip}`} data-tone="key">
-          aud1qyy8…ppvea6
+          aud1qg9n…wxxd8s
         </span>
       </div>
 
@@ -55,7 +55,7 @@ export function StealthDemo() {
                 data-on={state === 'active' && phase >= 1 && phase < 2 ? 'true' : 'false'}
               >
                 <span className={h.mixerTop}>fresh randomness + your keys</span>
-                <span className={h.mixerFn}>Poseidon3(2, S, tweak)</span>
+                <span className={h.mixerFn}>Poseidon2(DOM_STEALTH, S, tweak)</span>
               </span>
               <ArrowRight size={14} className={h.stealthArrow} />
               <span className={h.ownerCell}>

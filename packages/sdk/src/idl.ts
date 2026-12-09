@@ -9,19 +9,19 @@ export const AUDREN_CODAMA_IDL = {
     "kind": "programNode",
     "name": "audren",
     "publicKey": "AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3",
-    "version": "1.7.0",
+    "version": "2.0.0",
     "origin": "shank",
     "docs": [
-      "Audren \u2014 Global Multi-Asset Shielded Pool (BN254 Groth16, 4-ary Depth-20 MASP) and Protocol-Agnostic DeFi Execution Program on Solana."
+      "Audren v2 \u2014 Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality for supported recipient memos, and classical BLS12-381 spend soundness. Unified H=26 Regular Redundant Binary Forest MASP and protocol-agnostic DeFi execution (`ExecViaEscrow`) on Solana."
     ],
     "accounts": [
       {
         "kind": "accountNode",
         "name": "poolState",
         "docs": [
-          "Global pool configuration (128 B; read-only on all deposits, spends, and DeFi swaps)."
+          "Global v2 pool configuration & selective governance timelock state (256 B; read-only on all deposits, spends, and DeFi swaps)."
         ],
-        "size": 128,
+        "size": 256,
         "discriminators": [
           {
             "kind": "constantDiscriminatorNode",
@@ -38,7 +38,7 @@ export const AUDREN_CODAMA_IDL = {
               "value": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUD1PL01"
+                "data": "AUDQPL01"
               }
             }
           }
@@ -86,7 +86,7 @@ export const AUDREN_CODAMA_IDL = {
             },
             {
               "kind": "structFieldTypeNode",
-              "name": "activeLanes",
+              "name": "reserved11",
               "type": {
                 "kind": "numberTypeNode",
                 "format": "u8",
@@ -113,20 +113,11 @@ export const AUDREN_CODAMA_IDL = {
             },
             {
               "kind": "structFieldTypeNode",
-              "name": "reserved24",
+              "name": "vkId",
               "type": {
-                "kind": "fixedSizeTypeNode",
-                "size": 8,
-                "type": {
-                  "kind": "bytesTypeNode"
-                }
-              }
-            },
-            {
-              "kind": "structFieldTypeNode",
-              "name": "authority",
-              "type": {
-                "kind": "publicKeyTypeNode"
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
               }
             },
             {
@@ -140,13 +131,43 @@ export const AUDREN_CODAMA_IDL = {
             },
             {
               "kind": "structFieldTypeNode",
-              "name": "reserved1",
+              "name": "timelockPendingKind",
               "type": {
-                "kind": "fixedSizeTypeNode",
-                "size": 7,
-                "type": {
-                  "kind": "bytesTypeNode"
-                }
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "rentVaultBump",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "authorityEpoch",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u32",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "authority",
+              "type": {
+                "kind": "publicKeyTypeNode"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "pendingAuthority",
+              "type": {
+                "kind": "publicKeyTypeNode"
               }
             },
             {
@@ -169,26 +190,48 @@ export const AUDREN_CODAMA_IDL = {
             },
             {
               "kind": "structFieldTypeNode",
-              "name": "pendingAuthority",
-              "type": {
-                "kind": "publicKeyTypeNode"
-              }
-            },
-            {
-              "kind": "structFieldTypeNode",
-              "name": "authorityEpoch",
+              "name": "kemRentFee",
               "type": {
                 "kind": "numberTypeNode",
-                "format": "u32",
+                "format": "u64",
                 "endian": "le"
               }
             },
             {
               "kind": "structFieldTypeNode",
-              "name": "reserved2",
+              "name": "timelockDelaySlots",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "timelockEtaSlot",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "timelockActionHash",
               "type": {
                 "kind": "fixedSizeTypeNode",
-                "size": 4,
+                "size": 32,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "reserved168",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 88,
                 "type": {
                   "kind": "bytesTypeNode"
                 }
@@ -199,9 +242,9 @@ export const AUDREN_CODAMA_IDL = {
       },
       {
         "kind": "accountNode",
-        "name": "laneRentVault",
+        "name": "rentVault",
         "docs": [
-          "Per-lane self-funding rent sentinel (16 B)."
+          "Unified pool self-funding page rent sentinel (16 B)."
         ],
         "size": 16,
         "discriminators": [
@@ -220,7 +263,7 @@ export const AUDREN_CODAMA_IDL = {
               "value": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUD1RV01"
+                "data": "AUDQRV01"
               }
             }
           }
@@ -250,15 +293,6 @@ export const AUDREN_CODAMA_IDL = {
             },
             {
               "kind": "structFieldTypeNode",
-              "name": "laneId",
-              "type": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              }
-            },
-            {
-              "kind": "structFieldTypeNode",
               "name": "bump",
               "type": {
                 "kind": "numberTypeNode",
@@ -271,7 +305,7 @@ export const AUDREN_CODAMA_IDL = {
               "name": "reserved",
               "type": {
                 "kind": "fixedSizeTypeNode",
-                "size": 2,
+                "size": 3,
                 "type": {
                   "kind": "bytesTypeNode"
                 }
@@ -282,11 +316,11 @@ export const AUDREN_CODAMA_IDL = {
       },
       {
         "kind": "accountNode",
-        "name": "laneTreeState",
+        "name": "treeState",
         "docs": [
-          "Per-lane 4-ary Depth-18 incremental Poseidon4 frontier (1,824 B)."
+          "Unified H=26 Regular Redundant Binary Forest (52 live + 52 CoW stable peaks) and parallel 14-level 4-ary SHA-256 commitment frontier (4,816 B)."
         ],
-        "size": 1824,
+        "size": 4816,
         "discriminators": [
           {
             "kind": "constantDiscriminatorNode",
@@ -303,7 +337,7 @@ export const AUDREN_CODAMA_IDL = {
               "value": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUD1LN01"
+                "data": "AUDQTR01"
               }
             }
           }
@@ -333,15 +367,6 @@ export const AUDREN_CODAMA_IDL = {
             },
             {
               "kind": "structFieldTypeNode",
-              "name": "laneId",
-              "type": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              }
-            },
-            {
-              "kind": "structFieldTypeNode",
               "name": "bump",
               "type": {
                 "kind": "numberTypeNode",
@@ -360,6 +385,15 @@ export const AUDREN_CODAMA_IDL = {
             },
             {
               "kind": "structFieldTypeNode",
+              "name": "pad0",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
               "name": "poolId",
               "type": {
                 "kind": "numberTypeNode",
@@ -369,7 +403,34 @@ export const AUDREN_CODAMA_IDL = {
             },
             {
               "kind": "structFieldTypeNode",
-              "name": "nextLeaf",
+              "name": "nextBundleIndex",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "nextSiblingIndex",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "nextMemoIndex",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "nextKemIndex",
               "type": {
                 "kind": "numberTypeNode",
                 "format": "u64",
@@ -387,10 +448,37 @@ export const AUDREN_CODAMA_IDL = {
             },
             {
               "kind": "structFieldTypeNode",
-              "name": "reserved",
+              "name": "subrootCount",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "stableEpochId",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "stableBundleIndex",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "digits",
               "type": {
                 "kind": "fixedSizeTypeNode",
-                "size": 32,
+                "size": 26,
                 "type": {
                   "kind": "bytesTypeNode"
                 }
@@ -398,10 +486,10 @@ export const AUDREN_CODAMA_IDL = {
             },
             {
               "kind": "structFieldTypeNode",
-              "name": "currentRoot",
+              "name": "stableDigits",
               "type": {
                 "kind": "fixedSizeTypeNode",
-                "size": 32,
+                "size": 26,
                 "type": {
                   "kind": "bytesTypeNode"
                 }
@@ -409,7 +497,18 @@ export const AUDREN_CODAMA_IDL = {
             },
             {
               "kind": "structFieldTypeNode",
-              "name": "frontier",
+              "name": "reserved132",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 12,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "livePeaks",
               "type": {
                 "kind": "arrayTypeNode",
                 "item": {
@@ -421,7 +520,43 @@ export const AUDREN_CODAMA_IDL = {
                 },
                 "count": {
                   "kind": "fixedCountNode",
-                  "value": 54
+                  "value": 52
+                }
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "stablePeaks",
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": {
+                  "kind": "fixedSizeTypeNode",
+                  "size": 32,
+                  "type": {
+                    "kind": "bytesTypeNode"
+                  }
+                },
+                "count": {
+                  "kind": "fixedCountNode",
+                  "value": 52
+                }
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "sha256Frontier",
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": {
+                  "kind": "fixedSizeTypeNode",
+                  "size": 32,
+                  "type": {
+                    "kind": "bytesTypeNode"
+                  }
+                },
+                "count": {
+                  "kind": "fixedCountNode",
+                  "value": 42
                 }
               }
             }
@@ -430,11 +565,11 @@ export const AUDREN_CODAMA_IDL = {
       },
       {
         "kind": "accountNode",
-        "name": "subtreePage",
+        "name": "bundlePage",
         "docs": [
-          "Append-only 256-leaf note commitment page (8,256 B <= 10 KiB)."
+          "Append-only 318 x 32 B bundle commitment page (10,240 B == 10 KiB CPI cap)."
         ],
-        "size": 8256,
+        "size": 10240,
         "discriminators": [
           {
             "kind": "constantDiscriminatorNode",
@@ -451,7 +586,7 @@ export const AUDREN_CODAMA_IDL = {
               "value": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUD1SB01"
+                "data": "AUDQBN01"
               }
             }
           }
@@ -472,7 +607,7 @@ export const AUDREN_CODAMA_IDL = {
             },
             {
               "kind": "structFieldTypeNode",
-              "name": "laneId",
+              "name": "version",
               "type": {
                 "kind": "numberTypeNode",
                 "format": "u8",
@@ -517,10 +652,28 @@ export const AUDREN_CODAMA_IDL = {
             },
             {
               "kind": "structFieldTypeNode",
+              "name": "createdSlot",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "closedSlot",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
               "name": "reserved",
               "type": {
                 "kind": "fixedSizeTypeNode",
-                "size": 40,
+                "size": 24,
                 "type": {
                   "kind": "bytesTypeNode"
                 }
@@ -528,7 +681,7 @@ export const AUDREN_CODAMA_IDL = {
             },
             {
               "kind": "structFieldTypeNode",
-              "name": "leaves",
+              "name": "bundles",
               "type": {
                 "kind": "arrayTypeNode",
                 "item": {
@@ -540,7 +693,7 @@ export const AUDREN_CODAMA_IDL = {
                 },
                 "count": {
                   "kind": "fixedCountNode",
-                  "value": 256
+                  "value": 318
                 }
               }
             }
@@ -549,11 +702,11 @@ export const AUDREN_CODAMA_IDL = {
       },
       {
         "kind": "accountNode",
-        "name": "subtreeRootPage",
+        "name": "siblingPage",
         "docs": [
-          "Append-only 300 finalized 256-leaf subtree roots page (9,664 B <= 10 KiB)."
+          "Append-only 53 x 192 B verified `SiblingRecord` page for multi-output `Transact`/`ExecViaEscrow` bundles (10,240 B == 10 KiB CPI cap)."
         ],
-        "size": 9664,
+        "size": 10240,
         "discriminators": [
           {
             "kind": "constantDiscriminatorNode",
@@ -570,7 +723,7 @@ export const AUDREN_CODAMA_IDL = {
               "value": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUD1SR01"
+                "data": "AUDQSB01"
               }
             }
           }
@@ -591,7 +744,7 @@ export const AUDREN_CODAMA_IDL = {
             },
             {
               "kind": "structFieldTypeNode",
-              "name": "laneId",
+              "name": "version",
               "type": {
                 "kind": "numberTypeNode",
                 "format": "u8",
@@ -627,7 +780,25 @@ export const AUDREN_CODAMA_IDL = {
             },
             {
               "kind": "structFieldTypeNode",
-              "name": "rootPageSeq",
+              "name": "pageSeq",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "createdSlot",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "closedSlot",
               "type": {
                 "kind": "numberTypeNode",
                 "format": "u64",
@@ -639,7 +810,7 @@ export const AUDREN_CODAMA_IDL = {
               "name": "reserved",
               "type": {
                 "kind": "fixedSizeTypeNode",
-                "size": 40,
+                "size": 24,
                 "type": {
                   "kind": "bytesTypeNode"
                 }
@@ -647,19 +818,19 @@ export const AUDREN_CODAMA_IDL = {
             },
             {
               "kind": "structFieldTypeNode",
-              "name": "roots",
+              "name": "records",
               "type": {
                 "kind": "arrayTypeNode",
                 "item": {
                   "kind": "fixedSizeTypeNode",
-                  "size": 32,
+                  "size": 192,
                   "type": {
                     "kind": "bytesTypeNode"
                   }
                 },
                 "count": {
                   "kind": "fixedCountNode",
-                  "value": 300
+                  "value": 53
                 }
               }
             }
@@ -668,9 +839,9 @@ export const AUDREN_CODAMA_IDL = {
       },
       {
         "kind": "accountNode",
-        "name": "memoPage",
+        "name": "subrootPage",
         "docs": [
-          "Versioned Structure-of-Arrays 96 x 106 B note memo page (10,240 B == 10 KiB CPI cap)."
+          "Append-only 318 x 32 B cached height-8 (256-bundle) binary subroots page (10,240 B == 10 KiB CPI cap)."
         ],
         "size": 10240,
         "discriminators": [
@@ -689,7 +860,7 @@ export const AUDREN_CODAMA_IDL = {
               "value": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUD1MM01"
+                "data": "AUDQSR01"
               }
             }
           }
@@ -710,7 +881,144 @@ export const AUDREN_CODAMA_IDL = {
             },
             {
               "kind": "structFieldTypeNode",
-              "name": "laneId",
+              "name": "version",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "bump",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "count",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u16",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "poolId",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u32",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "pageSeq",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "createdSlot",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "closedSlot",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "reserved",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 24,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "roots",
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": {
+                  "kind": "fixedSizeTypeNode",
+                  "size": 32,
+                  "type": {
+                    "kind": "bytesTypeNode"
+                  }
+                },
+                "count": {
+                  "kind": "fixedCountNode",
+                  "value": 318
+                }
+              }
+            }
+          ]
+        }
+      },
+      {
+        "kind": "accountNode",
+        "name": "memoPage",
+        "docs": [
+          "Versioned Structure-of-Arrays 80 x (106 B memo + 16 B on-chain `MemoMeta`) page (9,824 B <= 10 KiB)."
+        ],
+        "size": 9824,
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              },
+              "value": {
+                "kind": "bytesValueNode",
+                "encoding": "utf8",
+                "data": "AUDQMM01"
+              }
+            }
+          }
+        ],
+        "data": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "magic",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "version",
               "type": {
                 "kind": "numberTypeNode",
                 "format": "u8",
@@ -796,7 +1104,7 @@ export const AUDREN_CODAMA_IDL = {
                 },
                 "count": {
                   "kind": "fixedCountNode",
-                  "value": 96
+                  "value": 80
                 }
               }
             },
@@ -814,7 +1122,7 @@ export const AUDREN_CODAMA_IDL = {
                 },
                 "count": {
                   "kind": "fixedCountNode",
-                  "value": 96
+                  "value": 80
                 }
               }
             },
@@ -832,7 +1140,22 @@ export const AUDREN_CODAMA_IDL = {
                 },
                 "count": {
                   "kind": "fixedCountNode",
-                  "value": 96
+                  "value": 80
+                }
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "metas",
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": {
+                  "kind": "definedTypeLinkNode",
+                  "name": "memoMeta"
+                },
+                "count": {
+                  "kind": "fixedCountNode",
+                  "value": 80
                 }
               }
             }
@@ -841,11 +1164,11 @@ export const AUDREN_CODAMA_IDL = {
       },
       {
         "kind": "accountNode",
-        "name": "nullifierPage",
+        "name": "kemEnvelopePage",
         "docs": [
-          "Append-only 600 x 16 B nullifier prefix page for zero-leakage wallet sync (9,664 B <= 10 KiB)."
+          "Append-only 9 x 1,120 B X-Wing (`draft-connolly-cfrg-xwing-kem-11`) ciphertext capsule page (10,144 B <= 10 KiB)."
         ],
-        "size": 9664,
+        "size": 10144,
         "discriminators": [
           {
             "kind": "constantDiscriminatorNode",
@@ -862,7 +1185,7 @@ export const AUDREN_CODAMA_IDL = {
               "value": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUD1NF01"
+                "data": "AUDQKM01"
               }
             }
           }
@@ -883,7 +1206,229 @@ export const AUDREN_CODAMA_IDL = {
             },
             {
               "kind": "structFieldTypeNode",
-              "name": "laneId",
+              "name": "version",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "bump",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "count",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u16",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "poolId",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u32",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "pageSeq",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "createdSlot",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "closedSlot",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "reserved",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 24,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "capsules",
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": {
+                  "kind": "fixedSizeTypeNode",
+                  "size": 1120,
+                  "type": {
+                    "kind": "bytesTypeNode"
+                  }
+                },
+                "count": {
+                  "kind": "fixedCountNode",
+                  "value": 9
+                }
+              }
+            }
+          ]
+        }
+      },
+      {
+        "kind": "accountNode",
+        "name": "kemKeyRegistry",
+        "docs": [
+          "Immutable, globally shared X-Wing (`1,216 B`) public key registry entry keyed by `SHA-256(xwing_pk)` (1,248 B)."
+        ],
+        "size": 1248,
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              },
+              "value": {
+                "kind": "bytesValueNode",
+                "encoding": "utf8",
+                "data": "AUDQKR01"
+              }
+            }
+          }
+        ],
+        "data": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "magic",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "version",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "bump",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "reserved",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 22,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "xwingPk",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 1216,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              }
+            }
+          ]
+        }
+      },
+      {
+        "kind": "accountNode",
+        "name": "nullifierPage",
+        "docs": [
+          "Append-only 600 x 16 B nullifier prefix page for zero-leakage ordinary-RPC wallet sync (9,664 B <= 10 KiB)."
+        ],
+        "size": 9664,
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              },
+              "value": {
+                "kind": "bytesValueNode",
+                "encoding": "utf8",
+                "data": "AUDQNF01"
+              }
+            }
+          }
+        ],
+        "data": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "magic",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "version",
               "type": {
                 "kind": "numberTypeNode",
                 "format": "u8",
@@ -980,9 +1525,9 @@ export const AUDREN_CODAMA_IDL = {
         "kind": "accountNode",
         "name": "globalRootHistory",
         "docs": [
-          "Protocol-automated dual-ring global super_root history (10,216 B <= 10 KiB CPI cap; 128-entry slot ring + 89-entry epoch ring, updated atomically inline on every note commitment)."
+          "Protocol-automated dual-ring BLS12-381 `A_global` & SHA-256 root history (10,144 B <= 10 KiB; 104-entry slot ring + 44-entry epoch ring, updated atomically inline on every bundle append)."
         ],
-        "size": 10216,
+        "size": 10144,
         "discriminators": [
           {
             "kind": "constantDiscriminatorNode",
@@ -999,7 +1544,7 @@ export const AUDREN_CODAMA_IDL = {
               "value": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUD1RT01"
+                "data": "AUDQRT01"
               }
             }
           }
@@ -1038,10 +1583,19 @@ export const AUDREN_CODAMA_IDL = {
             },
             {
               "kind": "structFieldTypeNode",
-              "name": "slotCursor",
+              "name": "vkId",
               "type": {
                 "kind": "numberTypeNode",
-                "format": "u16",
+                "format": "u8",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "sameSlotBumped",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
                 "endian": "le"
               }
             },
@@ -1051,6 +1605,15 @@ export const AUDREN_CODAMA_IDL = {
               "type": {
                 "kind": "numberTypeNode",
                 "format": "u32",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "slotCursor",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u16",
                 "endian": "le"
               }
             },
@@ -1083,20 +1646,13 @@ export const AUDREN_CODAMA_IDL = {
             },
             {
               "kind": "structFieldTypeNode",
-              "name": "sameSlotBumped",
+              "name": "reserved24",
               "type": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              }
-            },
-            {
-              "kind": "structFieldTypeNode",
-              "name": "pad",
-              "type": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
               }
             },
             {
@@ -1137,120 +1693,12 @@ export const AUDREN_CODAMA_IDL = {
             },
             {
               "kind": "structFieldTypeNode",
-              "name": "reserved",
-              "type": {
-                "kind": "fixedSizeTypeNode",
-                "size": 8,
-                "type": {
-                  "kind": "bytesTypeNode"
-                }
-              }
-            },
-            {
-              "kind": "structFieldTypeNode",
-              "name": "groupRoots",
-              "type": {
-                "kind": "arrayTypeNode",
-                "item": {
-                  "kind": "fixedSizeTypeNode",
-                  "size": 32,
-                  "type": {
-                    "kind": "bytesTypeNode"
-                  }
-                },
-                "count": {
-                  "kind": "fixedCountNode",
-                  "value": 4
-                }
-              }
-            },
-            {
-              "kind": "structFieldTypeNode",
-              "name": "latestSuperRoot",
+              "name": "latestSha256Root",
               "type": {
                 "kind": "fixedSizeTypeNode",
                 "size": 32,
                 "type": {
                   "kind": "bytesTypeNode"
-                }
-              }
-            },
-            {
-              "kind": "structFieldTypeNode",
-              "name": "latestLaneRoots",
-              "type": {
-                "kind": "arrayTypeNode",
-                "item": {
-                  "kind": "fixedSizeTypeNode",
-                  "size": 32,
-                  "type": {
-                    "kind": "bytesTypeNode"
-                  }
-                },
-                "count": {
-                  "kind": "fixedCountNode",
-                  "value": 16
-                }
-              }
-            },
-            {
-              "kind": "structFieldTypeNode",
-              "name": "latestLaneCounts",
-              "type": {
-                "kind": "arrayTypeNode",
-                "item": {
-                  "kind": "numberTypeNode",
-                  "format": "u64",
-                  "endian": "le"
-                },
-                "count": {
-                  "kind": "fixedCountNode",
-                  "value": 16
-                }
-              }
-            },
-            {
-              "kind": "structFieldTypeNode",
-              "name": "stableSuperRoot",
-              "type": {
-                "kind": "fixedSizeTypeNode",
-                "size": 32,
-                "type": {
-                  "kind": "bytesTypeNode"
-                }
-              }
-            },
-            {
-              "kind": "structFieldTypeNode",
-              "name": "stableLaneRoots",
-              "type": {
-                "kind": "arrayTypeNode",
-                "item": {
-                  "kind": "fixedSizeTypeNode",
-                  "size": 32,
-                  "type": {
-                    "kind": "bytesTypeNode"
-                  }
-                },
-                "count": {
-                  "kind": "fixedCountNode",
-                  "value": 16
-                }
-              }
-            },
-            {
-              "kind": "structFieldTypeNode",
-              "name": "stableLaneCounts",
-              "type": {
-                "kind": "arrayTypeNode",
-                "item": {
-                  "kind": "numberTypeNode",
-                  "format": "u64",
-                  "endian": "le"
-                },
-                "count": {
-                  "kind": "fixedCountNode",
-                  "value": 16
                 }
               }
             },
@@ -1261,11 +1709,11 @@ export const AUDREN_CODAMA_IDL = {
                 "kind": "arrayTypeNode",
                 "item": {
                   "kind": "definedTypeLinkNode",
-                  "name": "rootEntry"
+                  "name": "slotRootEntry"
                 },
                 "count": {
                   "kind": "fixedCountNode",
-                  "value": 128
+                  "value": 104
                 }
               }
             },
@@ -1276,11 +1724,11 @@ export const AUDREN_CODAMA_IDL = {
                 "kind": "arrayTypeNode",
                 "item": {
                   "kind": "definedTypeLinkNode",
-                  "name": "rootEntry"
+                  "name": "epochRootEntry"
                 },
                 "count": {
                   "kind": "fixedCountNode",
-                  "value": 89
+                  "value": 44
                 }
               }
             }
@@ -1291,7 +1739,7 @@ export const AUDREN_CODAMA_IDL = {
         "kind": "accountNode",
         "name": "poolGuardian",
         "docs": [
-          "Optional pause-escalation-only emergency responder PDA (64 B; can only escalate paused level 0->1, 0->2, 1->2 while authority is non-zero and guardian.authority_epoch == pool.authority_epoch)."
+          "Optional pause-escalation-only emergency responder PDA (64 B; can escalate pause level or cancel a pending timelock while `guardian.authority_epoch == pool.authority_epoch`)."
         ],
         "size": 64,
         "discriminators": [
@@ -1310,7 +1758,7 @@ export const AUDREN_CODAMA_IDL = {
               "value": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUD1GD01"
+                "data": "AUDQGD01"
               }
             }
           }
@@ -1401,7 +1849,7 @@ export const AUDREN_CODAMA_IDL = {
         "kind": "accountNode",
         "name": "vaultGuard",
         "docs": [
-          "Per-mint rolling gross-outflow token-bucket circuit breaker (96 B; mandatory on Transact public withdrawals and ExecViaEscrow input legs)."
+          "Per-mint rolling gross-outflow token-bucket circuit breaker (96 B; mandatory on `Transact` public withdrawals and `ExecViaEscrow` input legs)."
         ],
         "size": 96,
         "discriminators": [
@@ -1420,7 +1868,7 @@ export const AUDREN_CODAMA_IDL = {
               "value": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUD1VG01"
+                "data": "AUDQVG01"
               }
             }
           }
@@ -1556,9 +2004,9 @@ export const AUDREN_CODAMA_IDL = {
         "kind": "accountNode",
         "name": "rootCheckpoint",
         "docs": [
-          "Permanent, permissionless, pause-exempt historical super_root checkpoint (64 B) enabling indefinitely verifiable Mode 3 holdings proofs after ring rotation."
+          "Permanent, permissionless, pause-exempt historical `(vk_id, a_global, sha256_root)` checkpoint (128 B) enabling indefinite Mode 3 verification and future post-quantum STARK cutover."
         ],
-        "size": 64,
+        "size": 128,
         "discriminators": [
           {
             "kind": "constantDiscriminatorNode",
@@ -1575,7 +2023,7 @@ export const AUDREN_CODAMA_IDL = {
               "value": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUD1CP01"
+                "data": "AUDQCP01"
               }
             }
           }
@@ -1605,7 +2053,7 @@ export const AUDREN_CODAMA_IDL = {
             },
             {
               "kind": "structFieldTypeNode",
-              "name": "bump",
+              "name": "vkId",
               "type": {
                 "kind": "numberTypeNode",
                 "format": "u8",
@@ -1623,13 +2071,11 @@ export const AUDREN_CODAMA_IDL = {
             },
             {
               "kind": "structFieldTypeNode",
-              "name": "pad",
+              "name": "bump",
               "type": {
-                "kind": "fixedSizeTypeNode",
-                "size": 1,
-                "type": {
-                  "kind": "bytesTypeNode"
-                }
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
               }
             },
             {
@@ -1643,7 +2089,27 @@ export const AUDREN_CODAMA_IDL = {
             },
             {
               "kind": "structFieldTypeNode",
-              "name": "superRoot",
+              "name": "rootSlot",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "aGlobal",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 48,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "sha256Root",
               "type": {
                 "kind": "fixedSizeTypeNode",
                 "size": 32,
@@ -1654,7 +2120,7 @@ export const AUDREN_CODAMA_IDL = {
             },
             {
               "kind": "structFieldTypeNode",
-              "name": "rootSlot",
+              "name": "archivedSlot",
               "type": {
                 "kind": "numberTypeNode",
                 "format": "u64",
@@ -1663,11 +2129,13 @@ export const AUDREN_CODAMA_IDL = {
             },
             {
               "kind": "structFieldTypeNode",
-              "name": "archivedSlot",
+              "name": "reserved",
               "type": {
-                "kind": "numberTypeNode",
-                "format": "u64",
-                "endian": "le"
+                "kind": "fixedSizeTypeNode",
+                "size": 16,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
               }
             }
           ]
@@ -1679,7 +2147,7 @@ export const AUDREN_CODAMA_IDL = {
         "kind": "instructionNode",
         "name": "initPool",
         "docs": [
-          "Initialize PoolState (128 B, PROTOCOL_VERSION = 1, active_lanes = 0) and empty GlobalRootHistory (10,216 B) atomically."
+          "Initialize unified v2 PoolState (256 B, PROTOCOL_VERSION = 2), GlobalRootHistory (10,144 B), TreeState (4,816 B), RentVault (16 B), and all 6 seq-0 pages atomically in a single transaction. Supports separate fee_payer and pool authority; Pool #0 requires verified upgrade_authority signature against BPF-Loader-Upgradeable ProgramData."
         ],
         "discriminators": [
           {
@@ -1694,7 +2162,7 @@ export const AUDREN_CODAMA_IDL = {
               },
               "value": {
                 "kind": "numberValueNode",
-                "number": 0
+                "number": 16
               }
             }
           }
@@ -1702,12 +2170,12 @@ export const AUDREN_CODAMA_IDL = {
         "accounts": [
           {
             "kind": "instructionAccountNode",
-            "name": "payer",
+            "name": "feePayer",
             "isWritable": true,
             "isSigner": true,
             "isOptional": false,
             "docs": [
-              "Initial pool authority and rent payer."
+              "Rent & transaction fee payer."
             ]
           },
           {
@@ -1727,7 +2195,87 @@ export const AUDREN_CODAMA_IDL = {
             "isSigner": false,
             "isOptional": false,
             "docs": [
-              "GlobalRootHistory PDA."
+              "GlobalRootHistory PDA (writable when !ZERO_OUTPUT || changeMask != 0 || REFUND_LEFTOVER; read-only on pure zero-output calls)."
+            ]
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "treeState",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false,
+            "docs": [
+              "Unified TreeState PDA."
+            ]
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "rentVault",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false,
+            "docs": [
+              "Pool RentVault sentinel PDA."
+            ]
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "bundlePage0",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false,
+            "docs": [
+              "Initial BundlePage(seq=0) PDA."
+            ]
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "siblingPage0",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false,
+            "docs": [
+              "Initial SiblingPage(seq=0) PDA."
+            ]
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "subrootPage0",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false,
+            "docs": [
+              "Initial SubrootPage(seq=0) PDA."
+            ]
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "memoPage0",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false,
+            "docs": [
+              "Initial MemoPage(seq=0) PDA."
+            ]
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "kemPage0",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false,
+            "docs": [
+              "Initial KemEnvelopePage(seq=0) PDA."
+            ]
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "nfPage0",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false,
+            "docs": [
+              "Initial NullifierPage(seq=0) PDA."
             ]
           },
           {
@@ -1738,6 +2286,36 @@ export const AUDREN_CODAMA_IDL = {
             "isOptional": false,
             "docs": [
               "System Program."
+            ]
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "programAccount",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": true,
+            "docs": [
+              "Executable Audren program account (required for pool_id == 0)."
+            ]
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "programData",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": true,
+            "docs": [
+              "BPF-Loader-Upgradeable ProgramData account (required for pool_id == 0)."
+            ]
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "upgradeAuthority",
+            "isWritable": false,
+            "isSigner": true,
+            "isOptional": true,
+            "docs": [
+              "Optional separate upgrade authority signer when fee_payer != upgrade_authority (pool_id == 0)."
             ]
           }
         ],
@@ -1752,7 +2330,7 @@ export const AUDREN_CODAMA_IDL = {
             },
             "defaultValue": {
               "kind": "numberValueNode",
-              "number": 0
+              "number": 16
             },
             "defaultValueStrategy": "omitted"
           },
@@ -1763,6 +2341,13 @@ export const AUDREN_CODAMA_IDL = {
               "kind": "numberTypeNode",
               "format": "u32",
               "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "authority",
+            "type": {
+              "kind": "publicKeyTypeNode"
             }
           },
           {
@@ -1791,155 +2376,22 @@ export const AUDREN_CODAMA_IDL = {
               "format": "u64",
               "endian": "le"
             }
-          }
-        ]
-      },
-      {
-        "kind": "instructionNode",
-        "name": "initLane",
-        "docs": [
-          "Authority-gated sequential append-lane activation (0 -> 4 -> 8 -> 16) with zero circuit changes."
-        ],
-        "discriminators": [
-          {
-            "kind": "constantDiscriminatorNode",
-            "offset": 0,
-            "constant": {
-              "kind": "constantValueNode",
-              "type": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "value": {
-                "kind": "numberValueNode",
-                "number": 1
-              }
-            }
-          }
-        ],
-        "accounts": [
-          {
-            "kind": "instructionAccountNode",
-            "name": "authority",
-            "isWritable": true,
-            "isSigner": true,
-            "isOptional": false,
-            "docs": [
-              "Pool authority and initial page-0 rent payer."
-            ]
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "poolState",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false,
-            "docs": [
-              "PoolState PDA (increments active_lanes)."
-            ]
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "laneState",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false,
-            "docs": [
-              "LaneTreeState PDA."
-            ]
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "laneRentVault",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false,
-            "docs": [
-              "Per-lane LaneRentVault PDA."
-            ]
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "subtreePage0",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false,
-            "docs": [
-              "Initial SubtreePage(seq=0) PDA."
-            ]
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "subrootPage0",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false,
-            "docs": [
-              "Initial SubtreeRootPage(seq=0) PDA."
-            ]
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "memoPage0",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false,
-            "docs": [
-              "Initial MemoPage(seq=0) PDA."
-            ]
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "nfPage0",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false,
-            "docs": [
-              "Initial NullifierPage(seq=0) PDA."
-            ]
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "systemProgram",
-            "isWritable": false,
-            "isSigner": false,
-            "isOptional": false,
-            "docs": [
-              "System Program."
-            ]
-          }
-        ],
-        "arguments": [
-          {
-            "kind": "instructionArgumentNode",
-            "name": "tag",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
-              "endian": "le"
-            },
-            "defaultValue": {
-              "kind": "numberValueNode",
-              "number": 1
-            },
-            "defaultValueStrategy": "omitted"
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "poolId",
+            "name": "kemRentFee",
             "type": {
               "kind": "numberTypeNode",
-              "format": "u32",
+              "format": "u64",
               "endian": "le"
             }
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "laneId",
+            "name": "timelockDelaySlots",
             "type": {
               "kind": "numberTypeNode",
-              "format": "u8",
+              "format": "u64",
               "endian": "le"
             }
           }
@@ -1949,7 +2401,7 @@ export const AUDREN_CODAMA_IDL = {
         "kind": "instructionNode",
         "name": "openPage",
         "docs": [
-          "Idempotent, >=90%-lookahead-gated, pause-exempt, LaneRentVault-subsidized page opener with explicit max_payer_deficit protection against TOCTOU drains."
+          "Idempotent, lookahead-gated (Bundle 286/318, Sibling 47/53, Subroot 286/318, Memo 72/80, KemEnvelope 6/9, Nullifier 540/600), pause-exempt, RentVault-subsidized page opener covering all 6 page kinds (Bundle, Sibling, Subroot, Memo, KemEnvelope, Nullifier) with explicit `max_payer_deficit` protection."
         ],
         "discriminators": [
           {
@@ -1964,7 +2416,7 @@ export const AUDREN_CODAMA_IDL = {
               },
               "value": {
                 "kind": "numberValueNode",
-                "number": 2
+                "number": 17
               }
             }
           }
@@ -1992,22 +2444,22 @@ export const AUDREN_CODAMA_IDL = {
           },
           {
             "kind": "instructionAccountNode",
-            "name": "laneState",
+            "name": "treeState",
             "isWritable": false,
             "isSigner": false,
             "isOptional": false,
             "docs": [
-              "LaneTreeState PDA (read-only)."
+              "TreeState PDA (read-only)."
             ]
           },
           {
             "kind": "instructionAccountNode",
-            "name": "laneRentVault",
+            "name": "rentVault",
             "isWritable": true,
             "isSigner": false,
             "isOptional": false,
             "docs": [
-              "Per-lane LaneRentVault PDA."
+              "Pool RentVault PDA."
             ]
           },
           {
@@ -2017,7 +2469,7 @@ export const AUDREN_CODAMA_IDL = {
             "isSigner": false,
             "isOptional": false,
             "docs": [
-              "SubtreePage / SubtreeRootPage / MemoPage / NullifierPage PDA."
+              "BundlePage / SiblingPage / SubrootPage / MemoPage / KemEnvelopePage / NullifierPage PDA."
             ]
           },
           {
@@ -2042,7 +2494,7 @@ export const AUDREN_CODAMA_IDL = {
             },
             "defaultValue": {
               "kind": "numberValueNode",
-              "number": 2
+              "number": 17
             },
             "defaultValueStrategy": "omitted"
           },
@@ -2055,7 +2507,7 @@ export const AUDREN_CODAMA_IDL = {
               "endian": "le"
             },
             "docs": [
-              "0=SubtreePage, 1=SubtreeRootPage, 2=MemoPage, 3=NullifierPage."
+              "0=Bundle, 1=Sibling, 2=Subroot, 3=Memo, 4=KemEnvelope, 5=Nullifier."
             ]
           },
           {
@@ -2064,15 +2516,6 @@ export const AUDREN_CODAMA_IDL = {
             "type": {
               "kind": "numberTypeNode",
               "format": "u32",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "laneId",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
               "endian": "le"
             }
           },
@@ -2092,10 +2535,7 @@ export const AUDREN_CODAMA_IDL = {
               "kind": "numberTypeNode",
               "format": "u64",
               "endian": "le"
-            },
-            "docs": [
-              "Maximum lamports payer consents to cover if LaneRentVault cannot subsidize full page rent (pass 0 for proactive >=90% lookaheads)."
-            ]
+            }
           }
         ]
       },
@@ -2103,7 +2543,7 @@ export const AUDREN_CODAMA_IDL = {
         "kind": "instructionNode",
         "name": "deposit",
         "docs": [
-          "Unified deposit for Native SOL (via DEPOSIT_FLAG_NATIVE_SOL + SyncNative into WSOL vault ATA) and Classic SPL / Token-2022 (net TransferFee + active TransferHook) into canonical vault_auth ATA, supporting opt-in separate rent_payer for 0-lamport read-only PDA/gasless deposits (DEPOSIT_FLAG_SEPARATE_RENT_PAYER), opt-in on-chain AUD1DYN1 dynamic memo stamping (DEPOSIT_FLAG_DYNAMIC_MEMO), and inline GlobalRootHistory update."
+          "Unified deposit for Native SOL (`DEPOSIT_FLAG_NATIVE_SOL` + `SyncNative`) and Classic SPL / Token-2022 (net TransferFee + active TransferHook) into canonical `vault_auth` ATA, supporting separate `rent_payer` (`0x10`), dynamic `AUDQDYN1` memo stamping (`0x20`), optional X-Wing KEM capsule (`0x40`), and inline Regular Redundant Binary Forest + `A_global` + SHA-256 update."
         ],
         "discriminators": [
           {
@@ -2118,7 +2558,7 @@ export const AUDREN_CODAMA_IDL = {
               },
               "value": {
                 "kind": "numberValueNode",
-                "number": 3
+                "number": 18
               }
             }
           }
@@ -2131,7 +2571,7 @@ export const AUDREN_CODAMA_IDL = {
             "isSigner": true,
             "isOptional": false,
             "docs": [
-              "Depositor signer (may be read-only signer when !DEPOSIT_FLAG_NATIVE_SOL && DEPOSIT_FLAG_SEPARATE_RENT_PAYER)."
+              "Depositor signer (may be read-only when !NATIVE_SOL && SEPARATE_RENT_PAYER)."
             ]
           },
           {
@@ -2151,7 +2591,7 @@ export const AUDREN_CODAMA_IDL = {
             "isSigner": false,
             "isOptional": false,
             "docs": [
-              "GlobalRootHistory PDA (updated atomically on deposit)."
+              "GlobalRootHistory PDA (updated atomically)."
             ]
           },
           {
@@ -2181,7 +2621,7 @@ export const AUDREN_CODAMA_IDL = {
             "isSigner": false,
             "isOptional": false,
             "docs": [
-              "Depositor signer pubkey (when DEPOSIT_FLAG_NATIVE_SOL) or depositor token account."
+              "Depositor pubkey (NATIVE_SOL) or depositor token account."
             ]
           },
           {
@@ -2191,7 +2631,7 @@ export const AUDREN_CODAMA_IDL = {
             "isSigner": false,
             "isOptional": false,
             "docs": [
-              "Canonical vault_auth Associated Token Account for mint."
+              "Canonical vault_auth ATA for mint."
             ]
           },
           {
@@ -2206,32 +2646,32 @@ export const AUDREN_CODAMA_IDL = {
           },
           {
             "kind": "instructionAccountNode",
-            "name": "laneState",
+            "name": "treeState",
             "isWritable": true,
             "isSigner": false,
             "isOptional": false,
             "docs": [
-              "Target active LaneTreeState PDA."
+              "Unified TreeState PDA."
             ]
           },
           {
             "kind": "instructionAccountNode",
-            "name": "laneRentVault",
+            "name": "rentVault",
             "isWritable": true,
             "isSigner": false,
             "isOptional": false,
             "docs": [
-              "Per-lane LaneRentVault PDA."
+              "Pool RentVault PDA."
             ]
           },
           {
             "kind": "instructionAccountNode",
-            "name": "subtreePage",
+            "name": "bundlePage",
             "isWritable": true,
             "isSigner": false,
             "isOptional": false,
             "docs": [
-              "Active SubtreePage PDA."
+              "Active BundlePage PDA."
             ]
           },
           {
@@ -2241,7 +2681,7 @@ export const AUDREN_CODAMA_IDL = {
             "isSigner": false,
             "isOptional": false,
             "docs": [
-              "Active SubtreeRootPage PDA."
+              "Active SubrootPage PDA."
             ]
           },
           {
@@ -2266,12 +2706,22 @@ export const AUDREN_CODAMA_IDL = {
           },
           {
             "kind": "instructionAccountNode",
-            "name": "nextSubtreePage",
+            "name": "kemPage",
             "isWritable": true,
             "isSigner": false,
             "isOptional": true,
             "docs": [
-              "Optional rollover SubtreePage."
+              "Active KemEnvelopePage PDA (required when DEPOSIT_FLAG_KEM_CAPSULE is set)."
+            ]
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "nextBundlePage",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": true,
+            "docs": [
+              "Optional rollover BundlePage."
             ]
           },
           {
@@ -2286,12 +2736,22 @@ export const AUDREN_CODAMA_IDL = {
           },
           {
             "kind": "instructionAccountNode",
+            "name": "nextKemPage",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": true,
+            "docs": [
+              "Optional rollover KemEnvelopePage."
+            ]
+          },
+          {
+            "kind": "instructionAccountNode",
             "name": "rentPayer",
             "isWritable": true,
             "isSigner": true,
             "isOptional": true,
             "docs": [
-              "Optional writable System-owned signer paying LaneRentVault fee when DEPOSIT_FLAG_SEPARATE_RENT_PAYER is set."
+              "Optional separate writable System-owned rent payer when DEPOSIT_FLAG_SEPARATE_RENT_PAYER is set."
             ]
           }
         ],
@@ -2306,7 +2766,7 @@ export const AUDREN_CODAMA_IDL = {
             },
             "defaultValue": {
               "kind": "numberValueNode",
-              "number": 3
+              "number": 18
             },
             "defaultValueStrategy": "omitted"
           },
@@ -2321,15 +2781,6 @@ export const AUDREN_CODAMA_IDL = {
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "laneId",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
             "name": "flags",
             "type": {
               "kind": "numberTypeNode",
@@ -2337,7 +2788,7 @@ export const AUDREN_CODAMA_IDL = {
               "endian": "le"
             },
             "docs": [
-              "bit0=nextSub, bit1=nextMemo, bit2=DEPOSIT_FLAG_FEE_FROM_AMOUNT, bit3=DEPOSIT_FLAG_NATIVE_SOL, bit4=DEPOSIT_FLAG_SEPARATE_RENT_PAYER, bit5=DEPOSIT_FLAG_DYNAMIC_MEMO."
+              "bit0=nextBundle, bit1=nextMemo, bit2=FEE_FROM_AMOUNT, bit3=NATIVE_SOL, bit4=SEPARATE_RENT_PAYER, bit5=DYNAMIC_MEMO, bit6=KEM_CAPSULE, bit7=nextKem."
             ]
           },
           {
@@ -2351,18 +2802,7 @@ export const AUDREN_CODAMA_IDL = {
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "stealthOwner",
-            "type": {
-              "kind": "fixedSizeTypeNode",
-              "size": 32,
-              "type": {
-                "kind": "bytesTypeNode"
-              }
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "blinding",
+            "name": "userPre",
             "type": {
               "kind": "fixedSizeTypeNode",
               "size": 32,
@@ -2381,14 +2821,24 @@ export const AUDREN_CODAMA_IDL = {
                 "kind": "bytesTypeNode"
               }
             }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "optionalKemCt",
+            "type": {
+              "kind": "bytesTypeNode"
+            },
+            "docs": [
+              "Optional 1,120 B X-Wing ciphertext when DEPOSIT_FLAG_KEM_CAPSULE is set."
+            ]
           }
         ]
       },
       {
         "kind": "instructionNode",
-        "name": "initRootHistory",
+        "name": "registerKemKey",
         "docs": [
-          "Authority-gated one-shot initializer creating GlobalRootHistory (10,216 B) from existing active lanes (passed as trailing read-only accounts) and updating PoolState.root_epoch_interval."
+          "Permissionless, idempotent registration of a 1,216 B X-Wing public key into its content-addressed `KemKeyRegistry` PDA (`seeds: audren_pq1_kemkey, SHA-256(xwing_pk)`), enabling compact `aud1...` short addresses."
         ],
         "discriminators": [
           {
@@ -2403,7 +2853,7 @@ export const AUDREN_CODAMA_IDL = {
               },
               "value": {
                 "kind": "numberValueNode",
-                "number": 4
+                "number": 19
               }
             }
           }
@@ -2411,32 +2861,22 @@ export const AUDREN_CODAMA_IDL = {
         "accounts": [
           {
             "kind": "instructionAccountNode",
-            "name": "authority",
+            "name": "payer",
             "isWritable": true,
             "isSigner": true,
             "isOptional": false,
             "docs": [
-              "Pool authority signer and rent payer."
+              "Rent payer for the 1,248 B KemKeyRegistry account."
             ]
           },
           {
             "kind": "instructionAccountNode",
-            "name": "poolState",
+            "name": "kemKeyRegistry",
             "isWritable": true,
             "isSigner": false,
             "isOptional": false,
             "docs": [
-              "PoolState PDA."
-            ]
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "roots",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false,
-            "docs": [
-              "GlobalRootHistory PDA."
+              "KemKeyRegistry PDA."
             ]
           },
           {
@@ -2461,26 +2901,19 @@ export const AUDREN_CODAMA_IDL = {
             },
             "defaultValue": {
               "kind": "numberValueNode",
-              "number": 4
+              "number": 19
             },
             "defaultValueStrategy": "omitted"
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "poolId",
+            "name": "xwingPk",
             "type": {
-              "kind": "numberTypeNode",
-              "format": "u32",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "rootEpochInterval",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u64",
-              "endian": "le"
+              "kind": "fixedSizeTypeNode",
+              "size": 1216,
+              "type": {
+                "kind": "bytesTypeNode"
+              }
             }
           }
         ]
@@ -2489,7 +2922,8 @@ export const AUDREN_CODAMA_IDL = {
         "kind": "instructionNode",
         "name": "transact",
         "docs": [
-          "Unified 2-in -> 3-out BN254 Groth16 private transfer (shielded cm2 fee) or public withdraw from canonical vault_auth ATA (incl. atomic WSOL unwrap, mandatory per-mint VaultGuard outflow check, soft-pause-exempt full exit, and PAUSE_HARD_FREEZE halt) with GlobalRootHistory verification and inline root update."
+          "Unified 2-in -> 3-out BLS12-381 Groth16 private transfer (0..=2 X-Wing capsules + PQ symmetric self-memos, verified `SiblingRecord` recording) or public withdrawal (incl. atomic WSOL unwrap, mandatory `VaultGuard` check, soft-pause-exempt full exit with read-only `GlobalRootHistory`, and `PAUSE_HARD_FREEZE` halt).",
+          "Ordered remaining accounts after `systemProgram`: [public outflow when `assetMode == 1`: `vaultAuthority`, `mint`, `vaultAta`, `tokenProgram`, `recipient`, `relayerFeeAccount`, `vaultGuard`, optional `unwrapTemp` when `UNWRAP_WSOL`] || [optional `kemPage` when `kemMask != 0`] || [optional rollover pages: `nextBundlePage`, `nextSiblingPage`, `nextMemoPage`, `nextKemPage`, `nextNfPage` per `flags`] || [optional Token-2022 transfer hook accounts]. Conditional writability: `roots`, `bundlePage`, `siblingPage`, `subrootPage`, and `memoPage` are writable only when `outputMask != 0` and read-only on full exits (`outputMask == 0`)."
         ],
         "discriminators": [
           {
@@ -2504,7 +2938,7 @@ export const AUDREN_CODAMA_IDL = {
               },
               "value": {
                 "kind": "numberValueNode",
-                "number": 5
+                "number": 20
               }
             }
           }
@@ -2517,7 +2951,7 @@ export const AUDREN_CODAMA_IDL = {
             "isSigner": true,
             "isOptional": false,
             "docs": [
-              "Transaction fee & nullifier rent payer (relayer or user)."
+              "Transaction fee & nullifier rent payer."
             ]
           },
           {
@@ -2537,7 +2971,7 @@ export const AUDREN_CODAMA_IDL = {
             "isSigner": false,
             "isOptional": false,
             "docs": [
-              "GlobalRootHistory PDA (writable when output_mask != 0; may be read-only on full exits with output_mask == 0)."
+              "GlobalRootHistory PDA (writable when output_mask != 0; read-only on full exits)."
             ]
           },
           {
@@ -2547,7 +2981,7 @@ export const AUDREN_CODAMA_IDL = {
             "isSigner": false,
             "isOptional": false,
             "docs": [
-              "Primary NullifierPDA (always created before outflow)."
+              "Primary NullifierPDA."
             ]
           },
           {
@@ -2562,32 +2996,42 @@ export const AUDREN_CODAMA_IDL = {
           },
           {
             "kind": "instructionAccountNode",
-            "name": "laneState",
+            "name": "treeState",
             "isWritable": true,
             "isSigner": false,
             "isOptional": false,
             "docs": [
-              "Target active output LaneTreeState PDA."
+              "Unified TreeState PDA."
             ]
           },
           {
             "kind": "instructionAccountNode",
-            "name": "laneRentVault",
+            "name": "rentVault",
             "isWritable": true,
             "isSigner": false,
             "isOptional": false,
             "docs": [
-              "Per-lane LaneRentVault PDA."
+              "Pool RentVault PDA."
             ]
           },
           {
             "kind": "instructionAccountNode",
-            "name": "subtreePage",
+            "name": "bundlePage",
             "isWritable": true,
             "isSigner": false,
             "isOptional": false,
             "docs": [
-              "Active SubtreePage PDA."
+              "Active BundlePage PDA."
+            ]
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "siblingPage",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false,
+            "docs": [
+              "Active SiblingPage PDA."
             ]
           },
           {
@@ -2597,7 +3041,7 @@ export const AUDREN_CODAMA_IDL = {
             "isSigner": false,
             "isOptional": false,
             "docs": [
-              "Active SubtreeRootPage PDA."
+              "Active SubrootPage PDA."
             ]
           },
           {
@@ -2642,7 +3086,7 @@ export const AUDREN_CODAMA_IDL = {
             },
             "defaultValue": {
               "kind": "numberValueNode",
-              "number": 5
+              "number": 20
             },
             "defaultValueStrategy": "omitted"
           },
@@ -2658,15 +3102,6 @@ export const AUDREN_CODAMA_IDL = {
           {
             "kind": "instructionArgumentNode",
             "name": "vkId",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "outLaneId",
             "type": {
               "kind": "numberTypeNode",
               "format": "u8",
@@ -2691,7 +3126,7 @@ export const AUDREN_CODAMA_IDL = {
               "endian": "le"
             },
             "docs": [
-              "0=Private, 1=Public (canonical SPL/Token-2022/WSOL vault ATA)."
+              "0=Private, 1=Public."
             ]
           },
           {
@@ -2703,7 +3138,19 @@ export const AUDREN_CODAMA_IDL = {
               "endian": "le"
             },
             "docs": [
-              "bit0..2=rollover, bit3=WITHDRAW_FLAG_UNWRAP_WSOL."
+              "bit0=nextMemo, bit1=nextKem, bit2=nextNf, bit3=UNWRAP_WSOL, bit4=nextBundle, bit5=nextSibling."
+            ]
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "kemMask",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            },
+            "docs": [
+              "Subset of outputMask with popcount <= 2."
             ]
           },
           {
@@ -2715,7 +3162,7 @@ export const AUDREN_CODAMA_IDL = {
               "endian": "le"
             },
             "docs": [
-              "0=slot ring (0..128), 1=epoch ring (0..89)."
+              "0=slot_ring (0..104), 1=epoch_ring (0..44)."
             ]
           },
           {
@@ -2725,10 +3172,7 @@ export const AUDREN_CODAMA_IDL = {
               "kind": "numberTypeNode",
               "format": "u8",
               "endian": "le"
-            },
-            "docs": [
-              "Entry index inside the selected GlobalRootHistory ring."
-            ]
+            }
           },
           {
             "kind": "instructionArgumentNode",
@@ -2798,6 +3242,17 @@ export const AUDREN_CODAMA_IDL = {
           },
           {
             "kind": "instructionArgumentNode",
+            "name": "bInner",
+            "type": {
+              "kind": "fixedSizeTypeNode",
+              "size": 32,
+              "type": {
+                "kind": "bytesTypeNode"
+              }
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
             "name": "publicAmountOut",
             "type": {
               "kind": "numberTypeNode",
@@ -2816,10 +3271,13 @@ export const AUDREN_CODAMA_IDL = {
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "memos",
+            "name": "memosAndKemCts",
             "type": {
               "kind": "bytesTypeNode"
-            }
+            },
+            "docs": [
+              "Concatenated popcount(outputMask) * 106 B memos followed by popcount(kemMask) * 1,120 B X-Wing ciphertexts."
+            ]
           }
         ]
       },
@@ -2827,7 +3285,8 @@ export const AUDREN_CODAMA_IDL = {
         "kind": "instructionNode",
         "name": "execViaEscrow",
         "docs": [
-          "Protocol-neutral atomic SPL / Token-2022 / Native SOL DeFi CPI behind WatchedEscrowBuf firewall with mandatory per-mint VaultGuard outflow check on the input leg (plus atomic refund credit on leftover sweep), supporting swaps, same-mint lending/vaults, zero-output actions, lossless AUD1RFD1 leftover refunds, explicit hook account separation, EXEC_FLAG_FEE_ON_OUTPUT, XOR-masked 72 B dynamic memos, and inline GlobalRootHistory update."
+          "Protocol-neutral atomic SPL / Token-2022 / Native SOL DeFi CPI behind WatchedEscrowBuf firewall with mandatory `VaultGuard` outflow check, BLS12-381 Groth16 verification, lossless `AUDQRFD1` leftover refunds, optional X-Wing output capsule, verified `SiblingRecord` recording, and inline forest + `A_global` + SHA-256 update.",
+          "Ordered remaining accounts after `inVaultGuard`: [optional `inRelayerFeeAccount` when `relayerFeeAmount > 0 && !FEE_ON_OUTPUT`] || `out_leg` (`outVaultAuthority`, `outMint`, `outVaultAta`, `outEscrowSlot`, `outTokenProgram`, [optional `outRelayerFeeAccount` when `FEE_ON_OUTPUT`]) || [optional `kemPage` when `OUT_KEM_CAPSULE`] || [optional rollover pages: `nextBundlePage`, `nextSiblingPage`, `nextMemoPage`, `nextKemPage`, `nextNfPage`] || `routerAccounts` || [optional separate Token-2022 hook accounts]. Conditional writability: `roots`, `bundlePage`, `siblingPage`, `subrootPage`, and `memoPage` are writable only when outputs are written (`!ZERO_OUTPUT || changeMask != 0 || REFUND_LEFTOVER`) and read-only on zero-output no-change no-refund calls."
         ],
         "discriminators": [
           {
@@ -2842,7 +3301,7 @@ export const AUDREN_CODAMA_IDL = {
               },
               "value": {
                 "kind": "numberValueNode",
-                "number": 6
+                "number": 21
               }
             }
           }
@@ -2875,7 +3334,7 @@ export const AUDREN_CODAMA_IDL = {
             "isSigner": false,
             "isOptional": false,
             "docs": [
-              "GlobalRootHistory PDA (writable when appending notes; read-only when EXEC_FLAG_ZERO_OUTPUT && change_mask == 0 && !EXEC_FLAG_REFUND_LEFTOVER)."
+              "GlobalRootHistory PDA (writable when !ZERO_OUTPUT || changeMask != 0 || REFUND_LEFTOVER; read-only on pure zero-output calls)."
             ]
           },
           {
@@ -2885,7 +3344,7 @@ export const AUDREN_CODAMA_IDL = {
             "isSigner": false,
             "isOptional": false,
             "docs": [
-              "Primary NullifierPDA (created before router CPI)."
+              "Primary NullifierPDA."
             ]
           },
           {
@@ -2900,32 +3359,42 @@ export const AUDREN_CODAMA_IDL = {
           },
           {
             "kind": "instructionAccountNode",
-            "name": "laneState",
+            "name": "treeState",
             "isWritable": true,
             "isSigner": false,
             "isOptional": false,
             "docs": [
-              "Target active output LaneTreeState PDA."
+              "Unified TreeState PDA."
             ]
           },
           {
             "kind": "instructionAccountNode",
-            "name": "laneRentVault",
+            "name": "rentVault",
             "isWritable": true,
             "isSigner": false,
             "isOptional": false,
             "docs": [
-              "Per-lane LaneRentVault PDA."
+              "Pool RentVault PDA."
             ]
           },
           {
             "kind": "instructionAccountNode",
-            "name": "subtreePage",
+            "name": "bundlePage",
             "isWritable": true,
             "isSigner": false,
             "isOptional": false,
             "docs": [
-              "Active SubtreePage PDA."
+              "Active BundlePage PDA."
+            ]
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "siblingPage",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false,
+            "docs": [
+              "Active SiblingPage PDA."
             ]
           },
           {
@@ -2935,7 +3404,7 @@ export const AUDREN_CODAMA_IDL = {
             "isSigner": false,
             "isOptional": false,
             "docs": [
-              "Active SubtreeRootPage PDA."
+              "Active SubrootPage PDA."
             ]
           },
           {
@@ -2987,6 +3456,66 @@ export const AUDREN_CODAMA_IDL = {
             "docs": [
               "System Program."
             ]
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "inVaultAuthority",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false,
+            "docs": [
+              "Unified vault_auth PDA (input leg)."
+            ]
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "inMint",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false,
+            "docs": [
+              "Input leg SPL / Token-2022 / WSOL Mint."
+            ]
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "inVaultAta",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false,
+            "docs": [
+              "Canonical input vault_auth ATA."
+            ]
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "inEscrowSlot",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false,
+            "docs": [
+              "Canonical input swap_escrow ATA (or unwrapTemp PDA when NATIVE_SOL_IN)."
+            ]
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "inTokenProgram",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false,
+            "docs": [
+              "Input leg SPL Token or Token-2022 program."
+            ]
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "inVaultGuard",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false,
+            "docs": [
+              "Per-mint input VaultGuard PDA (or uninitialized canonical PDA)."
+            ]
           }
         ],
         "arguments": [
@@ -3000,7 +3529,7 @@ export const AUDREN_CODAMA_IDL = {
             },
             "defaultValue": {
               "kind": "numberValueNode",
-              "number": 6
+              "number": 21
             },
             "defaultValueStrategy": "omitted"
           },
@@ -3016,15 +3545,6 @@ export const AUDREN_CODAMA_IDL = {
           {
             "kind": "instructionArgumentNode",
             "name": "vkId",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "outLaneId",
             "type": {
               "kind": "numberTypeNode",
               "format": "u8",
@@ -3056,10 +3576,7 @@ export const AUDREN_CODAMA_IDL = {
               "kind": "numberTypeNode",
               "format": "u8",
               "endian": "le"
-            },
-            "docs": [
-              "bit0..2=rollover, bit3=EXEC_FLAG_FEE_ON_OUTPUT, bit4=EXEC_FLAG_REFUND_LEFTOVER, bit5=EXEC_FLAG_ZERO_OUTPUT, bit6=EXEC_FLAG_NATIVE_SOL_IN, bit7=EXEC_FLAG_EXTENDED (prefix ext_flags: bit0=NATIVE_SOL_OUT, bit1=SEPARATE_HOOK_ACCOUNTS)."
-            ]
+            }
           },
           {
             "kind": "instructionArgumentNode",
@@ -3068,10 +3585,7 @@ export const AUDREN_CODAMA_IDL = {
               "kind": "numberTypeNode",
               "format": "u8",
               "endian": "le"
-            },
-            "docs": [
-              "0=slot ring (0..128), 1=epoch ring (0..89)."
-            ]
+            }
           },
           {
             "kind": "instructionArgumentNode",
@@ -3080,10 +3594,7 @@ export const AUDREN_CODAMA_IDL = {
               "kind": "numberTypeNode",
               "format": "u8",
               "endian": "le"
-            },
-            "docs": [
-              "Entry index inside the selected GlobalRootHistory ring."
-            ]
+            }
           },
           {
             "kind": "instructionArgumentNode",
@@ -3142,7 +3653,29 @@ export const AUDREN_CODAMA_IDL = {
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "cm2",
+            "name": "execPre",
+            "type": {
+              "kind": "fixedSizeTypeNode",
+              "size": 32,
+              "type": {
+                "kind": "bytesTypeNode"
+              }
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "outPre",
+            "type": {
+              "kind": "fixedSizeTypeNode",
+              "size": 32,
+              "type": {
+                "kind": "bytesTypeNode"
+              }
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "rfdPre",
             "type": {
               "kind": "fixedSizeTypeNode",
               "size": 32,
@@ -3224,10 +3757,25 @@ export const AUDREN_CODAMA_IDL = {
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "routerIxAndChangeMemos",
+            "name": "routerIxDataLen",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u16",
+              "endian": "le"
+            },
+            "docs": [
+              "Byte length of external router_ix_data in trailing payload."
+            ]
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "routerIxMemosAndKem",
             "type": {
               "kind": "bytesTypeNode"
-            }
+            },
+            "docs": [
+              "Raw unprefixed tail: [extFlags(1)?] || [explicitRouterAccCount(1)?] || routerIxData[routerIxDataLen] || changeMemos[popcount(changeMask)*106] || [outKemCt(1120)?]."
+            ]
           }
         ]
       },
@@ -3235,7 +3783,7 @@ export const AUDREN_CODAMA_IDL = {
         "kind": "instructionNode",
         "name": "setPaused",
         "docs": [
-          "Set pool pause level (0=open, 1=soft pause with full exits open, 2=cryptographic hard freeze halting all spends). Pool authority can set any level; configured PoolGuardian can only escalate (pause_level > current). Disabled once authority is renounced."
+          "Set pool pause level (`0=PAUSE_OPEN`, `1=PAUSE_SOFT`, `2=PAUSE_HARD_FREEZE`). Pause escalation is immediate for authority or `PoolGuardian`; unpausing/de-escalating honors selective timelock when `timelock_delay_slots > 0`."
         ],
         "discriminators": [
           {
@@ -3250,7 +3798,7 @@ export const AUDREN_CODAMA_IDL = {
               },
               "value": {
                 "kind": "numberValueNode",
-                "number": 7
+                "number": 22
               }
             }
           }
@@ -3283,7 +3831,7 @@ export const AUDREN_CODAMA_IDL = {
             "isSigner": false,
             "isOptional": true,
             "docs": [
-              "Optional PoolGuardian PDA (required when signed by guardian rather than authority)."
+              "Optional PoolGuardian PDA (required when signed by guardian)."
             ]
           }
         ],
@@ -3298,7 +3846,7 @@ export const AUDREN_CODAMA_IDL = {
             },
             "defaultValue": {
               "kind": "numberValueNode",
-              "number": 7
+              "number": 22
             },
             "defaultValueStrategy": "omitted"
           },
@@ -3318,10 +3866,7 @@ export const AUDREN_CODAMA_IDL = {
               "kind": "numberTypeNode",
               "format": "u8",
               "endian": "le"
-            },
-            "docs": [
-              "0=PAUSE_OPEN, 1=PAUSE_SOFT, 2=PAUSE_HARD_FREEZE."
-            ]
+            }
           }
         ]
       },
@@ -3329,7 +3874,8 @@ export const AUDREN_CODAMA_IDL = {
         "kind": "instructionNode",
         "name": "updatePool",
         "docs": [
-          "Update pool governance parameters (note_rent_fee, nf_rent_fee), execute two-step authority transfer / renounce (renounce requires paused == 0), configure pause-only PoolGuardian (action=4), or configure per-mint VaultGuard outflow cap (action=5)."
+          "Pool governance & selective timelock controller: update rent fees (0), propose/accept/renounce authority (1..3), configure `PoolGuardian` (4) or per-mint `VaultGuard` (5), set timelock delay (6), queue/cancel timelock (7..8), or execute timelocked in-place Groth16 VK rotation (`RotateVk`, 9).",
+          "Per-action accounts: SetGuardian (4) = [authority, poolState, poolGuardian(w), systemProgram, optional rentPayer(w,s)]; SetVaultGuard (5) = [authority, poolState, vaultGuard(w), mint, systemProgram, optional rentPayer(w,s)]; RotateVk (9) = [authority, poolState(w), treeState(w), roots(w)]; CancelTimelock (8) = [signer(s), poolState(w), optional poolGuardian(r)]."
         ],
         "discriminators": [
           {
@@ -3344,7 +3890,7 @@ export const AUDREN_CODAMA_IDL = {
               },
               "value": {
                 "kind": "numberValueNode",
-                "number": 8
+                "number": 23
               }
             }
           }
@@ -3357,7 +3903,7 @@ export const AUDREN_CODAMA_IDL = {
             "isSigner": true,
             "isOptional": false,
             "docs": [
-              "Pool authority (or pending_authority for AcceptAuthority; writable signer and rent payer for actions 4..=5)."
+              "Pool authority (or pending_authority for AcceptAuthority; or PoolGuardian for CancelTimelock; read-only allowed when separate rentPayer funds SetGuardian/SetVaultGuard)."
             ]
           },
           {
@@ -3367,37 +3913,47 @@ export const AUDREN_CODAMA_IDL = {
             "isSigner": false,
             "isOptional": false,
             "docs": [
-              "PoolState PDA (writable for actions 0..=3; read-only for actions 4..=5)."
+              "PoolState PDA."
             ]
           },
           {
             "kind": "instructionAccountNode",
-            "name": "guardianOrGuard",
+            "name": "auxAccount0",
             "isWritable": true,
             "isSigner": false,
             "isOptional": true,
             "docs": [
-              "Optional writable PoolGuardian PDA (action=4 SetGuardian) or VaultGuard PDA (action=5 SetVaultGuard)."
+              "Optional PoolGuardian (w) / VaultGuard (w) / TreeState (w) PDA depending on action."
             ]
           },
           {
             "kind": "instructionAccountNode",
-            "name": "mintOrSystemProgram",
-            "isWritable": false,
+            "name": "auxAccount1",
+            "isWritable": true,
             "isSigner": false,
             "isOptional": true,
             "docs": [
-              "Optional read-only System Program (unconditionally required for action=4 SetGuardian on both create and update) or SPL/Token-2022 mint (required for action=5 SetVaultGuard)."
+              "Optional GlobalRootHistory (w) / Mint (r) / SystemProgram (r) depending on action."
             ]
           },
           {
             "kind": "instructionAccountNode",
-            "name": "systemProgram",
+            "name": "auxAccount2",
             "isWritable": false,
             "isSigner": false,
             "isOptional": true,
             "docs": [
-              "Optional read-only System Program (unconditionally required for action=5 SetVaultGuard on both create and update)."
+              "Optional SystemProgram (r, non-signer) for SetVaultGuard (5), OR separate rentPayer (w, s) for SetGuardian (4)."
+            ]
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "auxAccount3",
+            "isWritable": true,
+            "isSigner": true,
+            "isOptional": true,
+            "docs": [
+              "Optional separate rentPayer (w, s) for SetVaultGuard (5)."
             ]
           }
         ],
@@ -3412,7 +3968,7 @@ export const AUDREN_CODAMA_IDL = {
             },
             "defaultValue": {
               "kind": "numberValueNode",
-              "number": 8
+              "number": 23
             },
             "defaultValueStrategy": "omitted"
           },
@@ -3434,7 +3990,7 @@ export const AUDREN_CODAMA_IDL = {
               "endian": "le"
             },
             "docs": [
-              "0=UpdateParams, 1=ProposeAuthority, 2=AcceptAuthority, 3=RenounceAuthority, 4=SetGuardian, 5=SetVaultGuard."
+              "0=Params, 1=ProposeAuthority, 2=AcceptAuthority, 3=RenounceAuthority, 4=SetGuardian, 5=SetVaultGuard, 6=SetTimelockDelay, 7=QueueTimelock, 8=CancelTimelock, 9=RotateVk."
             ]
           },
           {
@@ -3442,10 +3998,7 @@ export const AUDREN_CODAMA_IDL = {
             "name": "payload",
             "type": {
               "kind": "bytesTypeNode"
-            },
-            "docs": [
-              "UpdateParams: note_rent_fee(8)|nf_rent_fee(8); ProposeAuthority: pending_authority(32); Accept/Renounce: empty; SetGuardian: guardian(32); SetVaultGuard: enabled(1)|max_outflow(8)|window_slots(8)|max_single_tx(8)|reset_used(1) (disabling freezes used_outflow until reset_used=1 is passed)."
-            ]
+            }
           }
         ]
       },
@@ -3453,7 +4006,7 @@ export const AUDREN_CODAMA_IDL = {
         "kind": "instructionNode",
         "name": "tripSoundnessCanary",
         "docs": [
-          "Permissionless cryptographic BN254 circuit breaker: anyone presenting a valid Groth16 proof for the unprovable `audren/v1/soundness_canary` public input immediately sets `PoolState.paused = PAUSE_HARD_FREEZE (2)` (works even if authority was renounced)."
+          "Permissionless cryptographic BLS12-381 soundness circuit breaker: anyone presenting a valid Groth16 proof for the provably unsatisfiable `canary_flag = 1`, `public_amount_out = 0` public input (`audren/pq1/canary`) immediately sets `PoolState.paused = PAUSE_HARD_FREEZE (2)` (works even if authority was renounced)."
         ],
         "discriminators": [
           {
@@ -3468,7 +4021,7 @@ export const AUDREN_CODAMA_IDL = {
               },
               "value": {
                 "kind": "numberValueNode",
-                "number": 9
+                "number": 24
               }
             }
           }
@@ -3496,7 +4049,7 @@ export const AUDREN_CODAMA_IDL = {
             },
             "defaultValue": {
               "kind": "numberValueNode",
-              "number": 9
+              "number": 24
             },
             "defaultValueStrategy": "omitted"
           },
@@ -3535,7 +4088,7 @@ export const AUDREN_CODAMA_IDL = {
         "kind": "instructionNode",
         "name": "archiveRoot",
         "docs": [
-          "Permissionless, caller-funded, pause-exempt, idempotent instruction creating a permanent 64 B RootCheckpoint (AUD1CP01) PDA for any super_root currently present in GlobalRootHistory (keeps GlobalRootHistory read-only for zero write-lock contention; scans both rings if hinted ring_idx shifted in flight)."
+          "Permissionless, caller-funded, pause-exempt, idempotent instruction creating a permanent 128 B `RootCheckpoint` (`AUDQCP01`) PDA binding `(vk_id, a_global, sha256_root)` from `GlobalRootHistory` (keeps `GlobalRootHistory` read-only)."
         ],
         "discriminators": [
           {
@@ -3550,7 +4103,7 @@ export const AUDREN_CODAMA_IDL = {
               },
               "value": {
                 "kind": "numberValueNode",
-                "number": 10
+                "number": 25
               }
             }
           }
@@ -3563,7 +4116,7 @@ export const AUDREN_CODAMA_IDL = {
             "isSigner": true,
             "isOptional": false,
             "docs": [
-              "Caller funding the permanent 64 B RootCheckpoint rent."
+              "Caller funding the permanent 128 B RootCheckpoint rent."
             ]
           },
           {
@@ -3573,7 +4126,7 @@ export const AUDREN_CODAMA_IDL = {
             "isSigner": false,
             "isOptional": false,
             "docs": [
-              "GlobalRootHistory PDA (read-only!)."
+              "GlobalRootHistory PDA (read-only)."
             ]
           },
           {
@@ -3583,7 +4136,7 @@ export const AUDREN_CODAMA_IDL = {
             "isSigner": false,
             "isOptional": false,
             "docs": [
-              "RootCheckpoint PDA (seeds: audren_root_cp, pool_id, expected_super_root)."
+              "RootCheckpoint PDA (seeds: audren_pq1_root_cp, pool_id, seed_hash)."
             ]
           },
           {
@@ -3608,7 +4161,7 @@ export const AUDREN_CODAMA_IDL = {
             },
             "defaultValue": {
               "kind": "numberValueNode",
-              "number": 10
+              "number": 25
             },
             "defaultValueStrategy": "omitted"
           },
@@ -3628,10 +4181,7 @@ export const AUDREN_CODAMA_IDL = {
               "kind": "numberTypeNode",
               "format": "u8",
               "endian": "le"
-            },
-            "docs": [
-              "Hint ring selector: 0=slot_ring, 1=epoch_ring."
-            ]
+            }
           },
           {
             "kind": "instructionArgumentNode",
@@ -3640,24 +4190,29 @@ export const AUDREN_CODAMA_IDL = {
               "kind": "numberTypeNode",
               "format": "u8",
               "endian": "le"
-            },
-            "docs": [
-              "Hint entry index inside ringKind (program falls back to full populated scan if shifted in flight)."
-            ]
+            }
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "expectedSuperRoot",
+            "name": "expectedAGlobal",
+            "type": {
+              "kind": "fixedSizeTypeNode",
+              "size": 48,
+              "type": {
+                "kind": "bytesTypeNode"
+              }
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "expectedSha256Root",
             "type": {
               "kind": "fixedSizeTypeNode",
               "size": 32,
               "type": {
                 "kind": "bytesTypeNode"
               }
-            },
-            "docs": [
-              "Exact canonical BN254 super_root to checkpoint."
-            ]
+            }
           }
         ]
       }
@@ -3665,19 +4220,19 @@ export const AUDREN_CODAMA_IDL = {
     "definedTypes": [
       {
         "kind": "definedTypeNode",
-        "name": "rootEntry",
+        "name": "slotRootEntry",
         "docs": [
-          "Single ring entry inside GlobalRootHistory (40 B: super_root[32] || slot[8])."
+          "Single slot-ring entry inside `GlobalRootHistory` (56 B: `a_global[48] || slot[8]`)."
         ],
         "type": {
           "kind": "structTypeNode",
           "fields": [
             {
               "kind": "structFieldTypeNode",
-              "name": "superRoot",
+              "name": "aGlobal",
               "type": {
                 "kind": "fixedSizeTypeNode",
-                "size": 32,
+                "size": 48,
                 "type": {
                   "kind": "bytesTypeNode"
                 }
@@ -3694,6 +4249,133 @@ export const AUDREN_CODAMA_IDL = {
             }
           ]
         }
+      },
+      {
+        "kind": "definedTypeNode",
+        "name": "epochRootEntry",
+        "docs": [
+          "Single epoch-ring entry inside `GlobalRootHistory` (96 B: `a_global[48] || sha256_root[32] || slot[8] || pad[8]`)."
+        ],
+        "type": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "aGlobal",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 48,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "sha256Root",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 32,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "slot",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "pad",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u64",
+                "endian": "le"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "kind": "definedTypeNode",
+        "name": "memoMeta",
+        "docs": [
+          "On-chain-stamped 16 B metadata inside `MemoPage.metas[slot]` binding each memo slot to its exact bundle, sibling, and KEM indices."
+        ],
+        "type": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "bundleIndex",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u32",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "siblingIndex",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u32",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "kemIndex",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u32",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "bundleKind",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "slotInBundle",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "flags",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "reserved",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              }
+            }
+          ]
+        }
       }
     ],
     "pdas": [
@@ -3701,14 +4383,14 @@ export const AUDREN_CODAMA_IDL = {
         "kind": "pdaNode",
         "name": "poolState",
         "docs": [
-          "Global pool configuration PDA (128 B)."
+          "Global v2 pool configuration & selective timelock PDA (256 B)."
         ],
         "seeds": [
           {
             "kind": "constantPdaSeedNode",
             "type": {
               "kind": "fixedSizeTypeNode",
-              "size": 11,
+              "size": 15,
               "type": {
                 "kind": "bytesTypeNode"
               }
@@ -3716,7 +4398,7 @@ export const AUDREN_CODAMA_IDL = {
             "value": {
               "kind": "bytesValueNode",
               "encoding": "utf8",
-              "data": "audren_pool"
+              "data": "audren_pq1_pool"
             }
           },
           {
@@ -3741,7 +4423,7 @@ export const AUDREN_CODAMA_IDL = {
             "kind": "constantPdaSeedNode",
             "type": {
               "kind": "fixedSizeTypeNode",
-              "size": 17,
+              "size": 21,
               "type": {
                 "kind": "bytesTypeNode"
               }
@@ -3749,7 +4431,7 @@ export const AUDREN_CODAMA_IDL = {
             "value": {
               "kind": "bytesValueNode",
               "encoding": "utf8",
-              "data": "audren_vault_auth"
+              "data": "audren_pq1_vault_auth"
             }
           },
           {
@@ -3765,16 +4447,16 @@ export const AUDREN_CODAMA_IDL = {
       },
       {
         "kind": "pdaNode",
-        "name": "laneTreeState",
+        "name": "treeState",
         "docs": [
-          "Per-lane 4-ary Depth-18 incremental frontier PDA (1,824 B)."
+          "Unified H=26 Regular Redundant Binary Forest + 4-ary SHA-256 frontier PDA (4,816 B)."
         ],
         "seeds": [
           {
             "kind": "constantPdaSeedNode",
             "type": {
               "kind": "fixedSizeTypeNode",
-              "size": 11,
+              "size": 15,
               "type": {
                 "kind": "bytesTypeNode"
               }
@@ -3782,7 +4464,7 @@ export const AUDREN_CODAMA_IDL = {
             "value": {
               "kind": "bytesValueNode",
               "encoding": "utf8",
-              "data": "audren_lane"
+              "data": "audren_pq1_tree"
             }
           },
           {
@@ -3793,13 +4475,37 @@ export const AUDREN_CODAMA_IDL = {
               "format": "u32",
               "endian": "le"
             }
+          }
+        ]
+      },
+      {
+        "kind": "pdaNode",
+        "name": "rentVault",
+        "docs": [
+          "Self-funding pool page rent sentinel PDA (16 B)."
+        ],
+        "seeds": [
+          {
+            "kind": "constantPdaSeedNode",
+            "type": {
+              "kind": "fixedSizeTypeNode",
+              "size": 21,
+              "type": {
+                "kind": "bytesTypeNode"
+              }
+            },
+            "value": {
+              "kind": "bytesValueNode",
+              "encoding": "utf8",
+              "data": "audren_pq1_rent_vault"
+            }
           },
           {
             "kind": "variablePdaSeedNode",
-            "name": "laneId",
+            "name": "poolId",
             "type": {
               "kind": "numberTypeNode",
-              "format": "u8",
+              "format": "u32",
               "endian": "le"
             }
           }
@@ -3807,9 +4513,9 @@ export const AUDREN_CODAMA_IDL = {
       },
       {
         "kind": "pdaNode",
-        "name": "laneRentVault",
+        "name": "globalRootHistory",
         "docs": [
-          "Per-lane self-funding rent sentinel PDA (16 B)."
+          "Protocol-automated dual-ring BLS12-381 `A_global` & SHA-256 root history PDA (10,144 B)."
         ],
         "seeds": [
           {
@@ -3824,7 +4530,7 @@ export const AUDREN_CODAMA_IDL = {
             "value": {
               "kind": "bytesValueNode",
               "encoding": "utf8",
-              "data": "audren_lane_rent"
+              "data": "audren_pq1_roots"
             }
           },
           {
@@ -3833,15 +4539,6 @@ export const AUDREN_CODAMA_IDL = {
             "type": {
               "kind": "numberTypeNode",
               "format": "u32",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "variablePdaSeedNode",
-            "name": "laneId",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
               "endian": "le"
             }
           }
@@ -3849,16 +4546,16 @@ export const AUDREN_CODAMA_IDL = {
       },
       {
         "kind": "pdaNode",
-        "name": "subtreePage",
+        "name": "bundlePage",
         "docs": [
-          "256-leaf note commitment page PDA (8,256 B)."
+          "Append-only 318 x 32 B bundle commitment page PDA (10,240 B)."
         ],
         "seeds": [
           {
             "kind": "constantPdaSeedNode",
             "type": {
               "kind": "fixedSizeTypeNode",
-              "size": 14,
+              "size": 17,
               "type": {
                 "kind": "bytesTypeNode"
               }
@@ -3866,7 +4563,7 @@ export const AUDREN_CODAMA_IDL = {
             "value": {
               "kind": "bytesValueNode",
               "encoding": "utf8",
-              "data": "audren_subtree"
+              "data": "audren_pq1_bundle"
             }
           },
           {
@@ -3875,15 +4572,6 @@ export const AUDREN_CODAMA_IDL = {
             "type": {
               "kind": "numberTypeNode",
               "format": "u32",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "variablePdaSeedNode",
-            "name": "laneId",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
               "endian": "le"
             }
           },
@@ -3900,16 +4588,16 @@ export const AUDREN_CODAMA_IDL = {
       },
       {
         "kind": "pdaNode",
-        "name": "subtreeRootPage",
+        "name": "siblingPage",
         "docs": [
-          "300 finalized 256-leaf subtree roots PDA (9,664 B)."
+          "Append-only 53 x 192 B verified `SiblingRecord` page PDA (10,240 B)."
         ],
         "seeds": [
           {
             "kind": "constantPdaSeedNode",
             "type": {
               "kind": "fixedSizeTypeNode",
-              "size": 14,
+              "size": 18,
               "type": {
                 "kind": "bytesTypeNode"
               }
@@ -3917,7 +4605,7 @@ export const AUDREN_CODAMA_IDL = {
             "value": {
               "kind": "bytesValueNode",
               "encoding": "utf8",
-              "data": "audren_subroot"
+              "data": "audren_pq1_sibling"
             }
           },
           {
@@ -3931,16 +4619,49 @@ export const AUDREN_CODAMA_IDL = {
           },
           {
             "kind": "variablePdaSeedNode",
-            "name": "laneId",
+            "name": "pageSeq",
             "type": {
               "kind": "numberTypeNode",
-              "format": "u8",
+              "format": "u64",
+              "endian": "le"
+            }
+          }
+        ]
+      },
+      {
+        "kind": "pdaNode",
+        "name": "subrootPage",
+        "docs": [
+          "Append-only 318 x 32 B cached height-8 binary subroots page PDA (10,240 B)."
+        ],
+        "seeds": [
+          {
+            "kind": "constantPdaSeedNode",
+            "type": {
+              "kind": "fixedSizeTypeNode",
+              "size": 18,
+              "type": {
+                "kind": "bytesTypeNode"
+              }
+            },
+            "value": {
+              "kind": "bytesValueNode",
+              "encoding": "utf8",
+              "data": "audren_pq1_subroot"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "poolId",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
               "endian": "le"
             }
           },
           {
             "kind": "variablePdaSeedNode",
-            "name": "rootPageSeq",
+            "name": "pageSeq",
             "type": {
               "kind": "numberTypeNode",
               "format": "u64",
@@ -3953,14 +4674,14 @@ export const AUDREN_CODAMA_IDL = {
         "kind": "pdaNode",
         "name": "memoPage",
         "docs": [
-          "96 x 106 B versioned SoA encrypted note memos PDA (10,240 B)."
+          "Append-only 80 x (106 B SoA memo + 16 B `MemoMeta`) page PDA (9,824 B)."
         ],
         "seeds": [
           {
             "kind": "constantPdaSeedNode",
             "type": {
               "kind": "fixedSizeTypeNode",
-              "size": 11,
+              "size": 15,
               "type": {
                 "kind": "bytesTypeNode"
               }
@@ -3968,7 +4689,7 @@ export const AUDREN_CODAMA_IDL = {
             "value": {
               "kind": "bytesValueNode",
               "encoding": "utf8",
-              "data": "audren_memo"
+              "data": "audren_pq1_memo"
             }
           },
           {
@@ -3977,15 +4698,6 @@ export const AUDREN_CODAMA_IDL = {
             "type": {
               "kind": "numberTypeNode",
               "format": "u32",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "variablePdaSeedNode",
-            "name": "laneId",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
               "endian": "le"
             }
           },
@@ -4002,9 +4714,9 @@ export const AUDREN_CODAMA_IDL = {
       },
       {
         "kind": "pdaNode",
-        "name": "nullifierPage",
+        "name": "kemEnvelopePage",
         "docs": [
-          "600 x 16 B nullifier prefixes PDA for ordinary-RPC spent sync (9,664 B)."
+          "Append-only 9 x 1,120 B X-Wing KEM capsule page PDA (10,144 B)."
         ],
         "seeds": [
           {
@@ -4019,7 +4731,7 @@ export const AUDREN_CODAMA_IDL = {
             "value": {
               "kind": "bytesValueNode",
               "encoding": "utf8",
-              "data": "audren_nf_page"
+              "data": "audren_pq1_kem"
             }
           },
           {
@@ -4028,15 +4740,6 @@ export const AUDREN_CODAMA_IDL = {
             "type": {
               "kind": "numberTypeNode",
               "format": "u32",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "variablePdaSeedNode",
-            "name": "laneId",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
               "endian": "le"
             }
           },
@@ -4053,16 +4756,16 @@ export const AUDREN_CODAMA_IDL = {
       },
       {
         "kind": "pdaNode",
-        "name": "globalRootHistory",
+        "name": "kemKeyRegistry",
         "docs": [
-          "Protocol-automated dual-ring global super_root history PDA (10,216 B)."
+          "Global permissionless X-Wing (`1,216 B`) public key registry PDA for compact `aud1...` addresses (1,248 B)."
         ],
         "seeds": [
           {
             "kind": "constantPdaSeedNode",
             "type": {
               "kind": "fixedSizeTypeNode",
-              "size": 12,
+              "size": 17,
               "type": {
                 "kind": "bytesTypeNode"
               }
@@ -4070,7 +4773,42 @@ export const AUDREN_CODAMA_IDL = {
             "value": {
               "kind": "bytesValueNode",
               "encoding": "utf8",
-              "data": "audren_roots"
+              "data": "audren_pq1_kemkey"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "kemKeyHash",
+            "type": {
+              "kind": "fixedSizeTypeNode",
+              "size": 32,
+              "type": {
+                "kind": "bytesTypeNode"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "pdaNode",
+        "name": "nullifierPage",
+        "docs": [
+          "Append-only 600 x 16 B nullifier prefix page PDA for ordinary-RPC spent sync (9,664 B)."
+        ],
+        "seeds": [
+          {
+            "kind": "constantPdaSeedNode",
+            "type": {
+              "kind": "fixedSizeTypeNode",
+              "size": 18,
+              "type": {
+                "kind": "bytesTypeNode"
+              }
+            },
+            "value": {
+              "kind": "bytesValueNode",
+              "encoding": "utf8",
+              "data": "audren_pq1_nf_page"
             }
           },
           {
@@ -4079,6 +4817,15 @@ export const AUDREN_CODAMA_IDL = {
             "type": {
               "kind": "numberTypeNode",
               "format": "u32",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "pageSeq",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u64",
               "endian": "le"
             }
           }
@@ -4095,7 +4842,7 @@ export const AUDREN_CODAMA_IDL = {
             "kind": "constantPdaSeedNode",
             "type": {
               "kind": "fixedSizeTypeNode",
-              "size": 9,
+              "size": 13,
               "type": {
                 "kind": "bytesTypeNode"
               }
@@ -4103,7 +4850,7 @@ export const AUDREN_CODAMA_IDL = {
             "value": {
               "kind": "bytesValueNode",
               "encoding": "utf8",
-              "data": "audren_nf"
+              "data": "audren_pq1_nf"
             }
           },
           {
@@ -4132,14 +4879,14 @@ export const AUDREN_CODAMA_IDL = {
         "kind": "pdaNode",
         "name": "swapEscrow",
         "docs": [
-          "Isolated DeFi CPI signer shard PDA (0..16)."
+          "Isolated DeFi CPI signer shard PDA (`0..16`)."
         ],
         "seeds": [
           {
             "kind": "constantPdaSeedNode",
             "type": {
               "kind": "fixedSizeTypeNode",
-              "size": 13,
+              "size": 17,
               "type": {
                 "kind": "bytesTypeNode"
               }
@@ -4147,7 +4894,7 @@ export const AUDREN_CODAMA_IDL = {
             "value": {
               "kind": "bytesValueNode",
               "encoding": "utf8",
-              "data": "audren_escrow"
+              "data": "audren_pq1_escrow"
             }
           },
           {
@@ -4181,7 +4928,7 @@ export const AUDREN_CODAMA_IDL = {
             "kind": "constantPdaSeedNode",
             "type": {
               "kind": "fixedSizeTypeNode",
-              "size": 13,
+              "size": 17,
               "type": {
                 "kind": "bytesTypeNode"
               }
@@ -4189,7 +4936,7 @@ export const AUDREN_CODAMA_IDL = {
             "value": {
               "kind": "bytesValueNode",
               "encoding": "utf8",
-              "data": "audren_unwrap"
+              "data": "audren_pq1_unwrap"
             }
           },
           {
@@ -4225,7 +4972,7 @@ export const AUDREN_CODAMA_IDL = {
             "kind": "constantPdaSeedNode",
             "type": {
               "kind": "fixedSizeTypeNode",
-              "size": 15,
+              "size": 19,
               "type": {
                 "kind": "bytesTypeNode"
               }
@@ -4233,7 +4980,7 @@ export const AUDREN_CODAMA_IDL = {
             "value": {
               "kind": "bytesValueNode",
               "encoding": "utf8",
-              "data": "audren_guardian"
+              "data": "audren_pq1_guardian"
             }
           },
           {
@@ -4258,7 +5005,7 @@ export const AUDREN_CODAMA_IDL = {
             "kind": "constantPdaSeedNode",
             "type": {
               "kind": "fixedSizeTypeNode",
-              "size": 12,
+              "size": 16,
               "type": {
                 "kind": "bytesTypeNode"
               }
@@ -4266,7 +5013,7 @@ export const AUDREN_CODAMA_IDL = {
             "value": {
               "kind": "bytesValueNode",
               "encoding": "utf8",
-              "data": "audren_guard"
+              "data": "audren_pq1_guard"
             }
           },
           {
@@ -4291,14 +5038,14 @@ export const AUDREN_CODAMA_IDL = {
         "kind": "pdaNode",
         "name": "rootCheckpoint",
         "docs": [
-          "Permanent pause-exempt historical GlobalRootHistory super_root checkpoint PDA (64 B)."
+          "Permanent pause-exempt historical `(vk_id, a_global, sha256_root)` checkpoint PDA (128 B)."
         ],
         "seeds": [
           {
             "kind": "constantPdaSeedNode",
             "type": {
               "kind": "fixedSizeTypeNode",
-              "size": 14,
+              "size": 18,
               "type": {
                 "kind": "bytesTypeNode"
               }
@@ -4306,7 +5053,7 @@ export const AUDREN_CODAMA_IDL = {
             "value": {
               "kind": "bytesValueNode",
               "encoding": "utf8",
-              "data": "audren_root_cp"
+              "data": "audren_pq1_root_cp"
             }
           },
           {
@@ -4320,7 +5067,7 @@ export const AUDREN_CODAMA_IDL = {
           },
           {
             "kind": "variablePdaSeedNode",
-            "name": "superRoot",
+            "name": "seedHash",
             "type": {
               "kind": "fixedSizeTypeNode",
               "size": 32,
@@ -4337,18 +5084,18 @@ export const AUDREN_CODAMA_IDL = {
         "kind": "errorNode",
         "name": "invalidInstruction",
         "code": 6000,
-        "message": "Malformed instruction tag, length, flags, or argument encoding.",
+        "message": "Malformed instruction tag (legacy v1 tags 0x00..=0x0A fail closed), length, flags, or argument encoding.",
         "docs": [
-          "Malformed instruction tag, length, flags, or argument encoding."
+          "Malformed instruction tag (legacy v1 tags 0x00..=0x0A fail closed), length, flags, or argument encoding."
         ]
       },
       {
         "kind": "errorNode",
         "name": "invalidPda",
         "code": 6001,
-        "message": "Account address does not match expected PDA derivation.",
+        "message": "Account address does not match expected `audren_pq1_*` PDA derivation.",
         "docs": [
-          "Account address does not match expected PDA derivation."
+          "Account address does not match expected `audren_pq1_*` PDA derivation."
         ]
       },
       {
@@ -4362,110 +5109,110 @@ export const AUDREN_CODAMA_IDL = {
       },
       {
         "kind": "errorNode",
-        "name": "invalidLane",
+        "name": "invalidTree",
         "code": 6003,
-        "message": "Invalid or inactive append lane_id (must be sequentially initialized in 0..16).",
+        "message": "Invalid or uninitialized unified `TreeState` account.",
         "docs": [
-          "Invalid or inactive append lane_id (must be sequentially initialized in 0..16)."
+          "Invalid or uninitialized unified `TreeState` account."
         ]
       },
       {
         "kind": "errorNode",
-        "name": "subtreePageFull",
+        "name": "bundlePageFull",
         "code": 6004,
-        "message": "Active SubtreePage has reached 256 note commitments.",
+        "message": "Active `BundlePage` has reached 318 bundle commitments.",
         "docs": [
-          "Active SubtreePage has reached 256 note commitments."
+          "Active `BundlePage` has reached 318 bundle commitments."
         ]
       },
       {
         "kind": "errorNode",
-        "name": "subtreePageMismatch",
+        "name": "bundlePageMismatch",
         "code": 6005,
-        "message": "Provided SubtreePage sequence does not match active lane leaf index.",
+        "message": "Provided `BundlePage` sequence does not match active `next_bundle_index`.",
         "docs": [
-          "Provided SubtreePage sequence does not match active lane leaf index."
+          "Provided `BundlePage` sequence does not match active `next_bundle_index`."
         ]
       },
       {
         "kind": "errorNode",
         "name": "subrootPageMismatch",
         "code": 6006,
-        "message": "Provided SubtreeRootPage sequence does not match finalized subtree index.",
+        "message": "Provided `SubrootPage` sequence does not match active `subroot_count`.",
         "docs": [
-          "Provided SubtreeRootPage sequence does not match finalized subtree index."
+          "Provided `SubrootPage` sequence does not match active `subroot_count`."
         ]
       },
       {
         "kind": "errorNode",
         "name": "invalidRootRing",
         "code": 6007,
-        "message": "Root ring selector must be 0 (slot ring) or 1 (epoch ring).",
+        "message": "Root ring selector must be 0 (`slot_ring`) or 1 (`epoch_ring`).",
         "docs": [
-          "Root ring selector must be 0 (slot ring) or 1 (epoch ring)."
+          "Root ring selector must be 0 (`slot_ring`) or 1 (`epoch_ring`)."
         ]
       },
       {
         "kind": "errorNode",
         "name": "rootIndexOutOfBounds",
         "code": 6008,
-        "message": "Referenced GlobalRootHistory ring index is out of bounds or unpopulated.",
+        "message": "Referenced `GlobalRootHistory` ring index is out of bounds or unpopulated.",
         "docs": [
-          "Referenced GlobalRootHistory ring index is out of bounds or unpopulated."
+          "Referenced `GlobalRootHistory` ring index is out of bounds or unpopulated."
         ]
       },
       {
         "kind": "errorNode",
         "name": "rootHistoryMismatch",
         "code": 6009,
-        "message": "Referenced GlobalRootHistory account is uninitialized, corrupted, or belongs to another pool.",
+        "message": "Referenced `GlobalRootHistory` account is uninitialized, corrupted, or belongs to another pool.",
         "docs": [
-          "Referenced GlobalRootHistory account is uninitialized, corrupted, or belongs to another pool."
+          "Referenced `GlobalRootHistory` account is uninitialized, corrupted, or belongs to another pool."
         ]
       },
       {
         "kind": "errorNode",
         "name": "proofVerificationFailed",
         "code": 6010,
-        "message": "BN254 Groth16 proof verification or ctx_hash binding failed.",
+        "message": "BLS12-381 Groth16 proof verification or `ctx_hash` binding failed.",
         "docs": [
-          "BN254 Groth16 proof verification or ctx_hash binding failed."
+          "BLS12-381 Groth16 proof verification or `ctx_hash` binding failed."
         ]
       },
       {
         "kind": "errorNode",
         "name": "invalidVkId",
         "code": 6011,
-        "message": "Verifying key identifier is unsupported.",
+        "message": "Verifying key identifier is unsupported or retired.",
         "docs": [
-          "Verifying key identifier is unsupported."
+          "Verifying key identifier is unsupported or retired."
         ]
       },
       {
         "kind": "errorNode",
         "name": "nullifierAlreadyUsed",
         "code": 6012,
-        "message": "NullifierPDA already exists (note already spent).",
+        "message": "`NullifierPDA` already exists (note already spent).",
         "docs": [
-          "NullifierPDA already exists (note already spent)."
+          "`NullifierPDA` already exists (note already spent)."
         ]
       },
       {
         "kind": "errorNode",
         "name": "poseidonFailed",
         "code": 6013,
-        "message": "Solana sol_poseidon BN254 syscall returned an error.",
+        "message": "In-program Poseidon2(t=3) BLS12-381 compression or canonical Fr check failed.",
         "docs": [
-          "Solana sol_poseidon BN254 syscall returned an error."
+          "In-program Poseidon2(t=3) BLS12-381 compression or canonical Fr check failed."
         ]
       },
       {
         "kind": "errorNode",
         "name": "slippageExceeded",
         "code": 6014,
-        "message": "Measured net vault output is zero or below min_amount_out after fees.",
+        "message": "Measured net vault output is zero or below `min_amount_out` after fees.",
         "docs": [
-          "Measured net vault output is zero or below min_amount_out after fees."
+          "Measured net vault output is zero or below `min_amount_out` after fees."
         ]
       },
       {
@@ -4481,126 +5228,126 @@ export const AUDREN_CODAMA_IDL = {
         "kind": "errorNode",
         "name": "overflow",
         "code": 6016,
-        "message": "Checked integer arithmetic overflow or tree capacity exceeded.",
+        "message": "Checked integer arithmetic overflow or forest capacity exceeded.",
         "docs": [
-          "Checked integer arithmetic overflow or tree capacity exceeded."
+          "Checked integer arithmetic overflow or forest capacity exceeded."
         ]
       },
       {
         "kind": "errorNode",
         "name": "insufficientVaultBalance",
         "code": 6017,
-        "message": "Custody vault or LaneRentVault holds insufficient balance (or OpenPage payer_deficit exceeds max_payer_deficit).",
+        "message": "Custody vault or `RentVault` holds insufficient balance (or `OpenPage` `payer_deficit` exceeds `max_payer_deficit`).",
         "docs": [
-          "Custody vault or LaneRentVault holds insufficient balance (or OpenPage payer_deficit exceeds max_payer_deficit)."
+          "Custody vault or `RentVault` holds insufficient balance (or `OpenPage` `payer_deficit` exceeds `max_payer_deficit`)."
         ]
       },
       {
         "kind": "errorNode",
         "name": "memoPageFull",
         "code": 6018,
-        "message": "Active MemoPage has reached 96 note entries.",
+        "message": "Active `MemoPage` has reached 80 note entries.",
         "docs": [
-          "Active MemoPage has reached 96 note entries."
+          "Active `MemoPage` has reached 80 note entries."
         ]
       },
       {
         "kind": "errorNode",
         "name": "memoPageMismatch",
         "code": 6019,
-        "message": "Provided MemoPage sequence does not match active lane leaf index.",
+        "message": "Provided `MemoPage` sequence does not match active `next_memo_index`.",
         "docs": [
-          "Provided MemoPage sequence does not match active lane leaf index."
+          "Provided `MemoPage` sequence does not match active `next_memo_index`."
         ]
       },
       {
         "kind": "errorNode",
         "name": "invalidTokenAccount",
         "code": 6020,
-        "message": "Invalid SPL / Token-2022 mint, canonical custody/escrow ATA, delegate, close_authority, or TLV extension.",
+        "message": "Invalid SPL / Token-2022 mint, canonical custody/escrow ATA, delegate, `close_authority`, or TLV extension.",
         "docs": [
-          "Invalid SPL / Token-2022 mint, canonical custody/escrow ATA, delegate, close_authority, or TLV extension."
+          "Invalid SPL / Token-2022 mint, canonical custody/escrow ATA, delegate, `close_authority`, or TLV extension."
         ]
       },
       {
         "kind": "errorNode",
         "name": "forbiddenRouterAccount",
         "code": 6021,
-        "message": "Forbidden Audren custody, program, or relayer fee account smuggled into router_accounts.",
+        "message": "Forbidden Audren custody, program, or relayer fee account smuggled into `router_accounts`.",
         "docs": [
-          "Forbidden Audren custody, program, or relayer fee account smuggled into router_accounts."
+          "Forbidden Audren custody, program, or relayer fee account smuggled into `router_accounts`."
         ]
       },
       {
         "kind": "errorNode",
         "name": "escrowNotDrained",
         "code": 6022,
-        "message": "External DeFi CPI did not spend input or left unconsumed input exceeding the 10 bps dust cap (set EXEC_FLAG_REFUND_LEFTOVER for lossless partial-fill refunds).",
+        "message": "External DeFi CPI did not spend input or left unconsumed input exceeding the 10 bps dust cap (set `EXEC_FLAG_REFUND_LEFTOVER` for lossless partial-fill refunds).",
         "docs": [
-          "External DeFi CPI did not spend input or left unconsumed input exceeding the 10 bps dust cap (set EXEC_FLAG_REFUND_LEFTOVER for lossless partial-fill refunds)."
+          "External DeFi CPI did not spend input or left unconsumed input exceeding the 10 bps dust cap (set `EXEC_FLAG_REFUND_LEFTOVER` for lossless partial-fill refunds)."
         ]
       },
       {
         "kind": "errorNode",
         "name": "nullifierPageFull",
         "code": 6023,
-        "message": "Active NullifierPage has reached 600 nullifier prefixes.",
+        "message": "Active `NullifierPage` has reached 600 nullifier prefixes.",
         "docs": [
-          "Active NullifierPage has reached 600 nullifier prefixes."
+          "Active `NullifierPage` has reached 600 nullifier prefixes."
         ]
       },
       {
         "kind": "errorNode",
         "name": "nullifierPageMismatch",
         "code": 6024,
-        "message": "Provided NullifierPage sequence does not match active lane nf_count.",
+        "message": "Provided `NullifierPage` sequence does not match active `nf_count`.",
         "docs": [
-          "Provided NullifierPage sequence does not match active lane nf_count."
+          "Provided `NullifierPage` sequence does not match active `nf_count`."
         ]
       },
       {
         "kind": "errorNode",
         "name": "invalidEscrowShard",
         "code": 6025,
-        "message": "Escrow shard index must be in 0..16.",
+        "message": "Escrow shard index must be in `0..16`.",
         "docs": [
-          "Escrow shard index must be in 0..16."
+          "Escrow shard index must be in `0..16`."
         ]
       },
       {
         "kind": "errorNode",
         "name": "invalidFieldElement",
         "code": 6026,
-        "message": "32-byte input is not a canonical BN254 scalar (< Fr modulus).",
+        "message": "32-byte input is not a canonical BLS12-381 scalar (`< Fr` modulus).",
         "docs": [
-          "32-byte input is not a canonical BN254 scalar (< Fr modulus)."
+          "32-byte input is not a canonical BLS12-381 scalar (`< Fr` modulus)."
         ]
       },
       {
         "kind": "errorNode",
         "name": "poolPaused",
         "code": 6027,
-        "message": "Pool is paused (PAUSE_SOFT allows full exits & OpenPage) or cryptographically hard-frozen (PAUSE_HARD_FREEZE blocks all spends including full exits).",
+        "message": "Pool is paused (`PAUSE_SOFT` allows full exits & `OpenPage`) or cryptographically hard-frozen (`PAUSE_HARD_FREEZE` blocks all spends including full exits).",
         "docs": [
-          "Pool is paused (PAUSE_SOFT allows full exits & OpenPage) or cryptographically hard-frozen (PAUSE_HARD_FREEZE blocks all spends including full exits)."
+          "Pool is paused (`PAUSE_SOFT` allows full exits & `OpenPage`) or cryptographically hard-frozen (`PAUSE_HARD_FREEZE` blocks all spends including full exits)."
         ]
       },
       {
         "kind": "errorNode",
         "name": "unauthorized",
         "code": 6028,
-        "message": "Required authority or guardian signer is missing, renounced, or mismatched.",
+        "message": "Required authority, upgrade authority, or guardian signer is missing, renounced, or mismatched.",
         "docs": [
-          "Required authority or guardian signer is missing, renounced, or mismatched."
+          "Required authority, upgrade authority, or guardian signer is missing, renounced, or mismatched."
         ]
       },
       {
         "kind": "errorNode",
         "name": "pageSeqOutOfRange",
         "code": 6029,
-        "message": "OpenPage sequence exceeds allowed lookahead bound (cur_seq, or cur_seq + 1 only at >= 90% occupancy: Subtree >= 230/256, Subroot >= 280/300, Memo >= 86/96, Nullifier >= 540/600; cur_seq + 2 rejected).",
+        "message": "`OpenPage` sequence exceeds allowed lookahead bound (`cur_seq`, or `cur_seq + 1` once occupancy reaches per-page threshold: Bundle 286/318, Sibling 47/53, Subroot 286/318, Memo 72/80, KemEnvelope 6/9, Nullifier 540/600; `cur_seq + 2` rejected).",
         "docs": [
-          "OpenPage sequence exceeds allowed lookahead bound (cur_seq, or cur_seq + 1 only at >= 90% occupancy: Subtree >= 230/256, Subroot >= 280/300, Memo >= 86/96, Nullifier >= 540/600; cur_seq + 2 rejected)."
+          "`OpenPage` sequence exceeds allowed lookahead bound (`cur_seq`, or `cur_seq + 1` once occupancy reaches per-page threshold: Bundle 286/318, Sibling 47/53, Subroot 286/318, Memo 72/80, KemEnvelope 6/9, Nullifier 540/600; `cur_seq + 2` rejected)."
         ]
       },
       {
@@ -4616,27 +5363,99 @@ export const AUDREN_CODAMA_IDL = {
         "kind": "errorNode",
         "name": "escrowAuthorityAltered",
         "code": 6031,
-        "message": "Target CPI altered swap_escrow owner, data length, or drained lamports.",
+        "message": "Target CPI altered `swap_escrow` owner, data length, or drained lamports.",
         "docs": [
-          "Target CPI altered swap_escrow owner, data length, or drained lamports."
+          "Target CPI altered `swap_escrow` owner, data length, or drained lamports."
         ]
       },
       {
         "kind": "errorNode",
         "name": "escrowAccountAltered",
         "code": 6032,
-        "message": "Target CPI altered an escrow token account owner, delegate, close_authority, TLV, or size.",
+        "message": "Target CPI altered an escrow token account owner, delegate, `close_authority`, TLV, or size.",
         "docs": [
-          "Target CPI altered an escrow token account owner, delegate, close_authority, TLV, or size."
+          "Target CPI altered an escrow token account owner, delegate, `close_authority`, TLV, or size."
         ]
       },
       {
         "kind": "errorNode",
         "name": "outflowCapExceeded",
         "code": 6033,
-        "message": "Public withdrawal or ExecViaEscrow input outflow exceeded the mint's active VaultGuard rolling token-bucket cap or per-transaction cap.",
+        "message": "Public withdrawal or `ExecViaEscrow` input outflow exceeded the mint's active `VaultGuard` rolling token-bucket cap or per-transaction cap.",
         "docs": [
-          "Public withdrawal or ExecViaEscrow input outflow exceeded the mint's active VaultGuard rolling token-bucket cap or per-transaction cap."
+          "Public withdrawal or `ExecViaEscrow` input outflow exceeded the mint's active `VaultGuard` rolling token-bucket cap or per-transaction cap."
+        ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "poolFull",
+        "code": 6034,
+        "message": "Unified height-26 Regular Redundant Binary Forest has reached `MAX_BUNDLES` (100,663,295 bundles).",
+        "docs": [
+          "Unified height-26 Regular Redundant Binary Forest has reached `MAX_BUNDLES` (100,663,295 bundles)."
+        ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "siblingPageFull",
+        "code": 6035,
+        "message": "Active `SiblingPage` has reached 53 verified `SiblingRecord`s.",
+        "docs": [
+          "Active `SiblingPage` has reached 53 verified `SiblingRecord`s."
+        ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "siblingPageMismatch",
+        "code": 6036,
+        "message": "Provided `SiblingPage` sequence does not match active `next_sibling_index`.",
+        "docs": [
+          "Provided `SiblingPage` sequence does not match active `next_sibling_index`."
+        ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "kemPageFull",
+        "code": 6037,
+        "message": "Active `KemEnvelopePage` has reached 9 X-Wing (`1,120 B`) capsules.",
+        "docs": [
+          "Active `KemEnvelopePage` has reached 9 X-Wing (`1,120 B`) capsules."
+        ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "kemPageMismatch",
+        "code": 6038,
+        "message": "Provided `KemEnvelopePage` sequence does not match active `next_kem_index`.",
+        "docs": [
+          "Provided `KemEnvelopePage` sequence does not match active `next_kem_index`."
+        ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "timelockActive",
+        "code": 6039,
+        "message": "A timelocked governance action is pending or its ETA slot has not been reached.",
+        "docs": [
+          "A timelocked governance action is pending or its ETA slot has not been reached."
+        ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "timelockMismatch",
+        "code": 6040,
+        "message": "Executed governance action does not match the queued timelock kind or SHA-256 action hash.",
+        "docs": [
+          "Executed governance action does not match the queued timelock kind or SHA-256 action hash."
+        ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "invalidKemBinding",
+        "code": 6041,
+        "message": "X-Wing KEM capsule `kem_id = SHA-256(\"audren/pq1/kem_id\" || kem_ct)` does not match the memo header `ephemeral_pk[32]` binding.",
+        "docs": [
+          "X-Wing KEM capsule `kem_id = SHA-256(\"audren/pq1/kem_id\" || kem_ct)` does not match the memo header `ephemeral_pk[32]` binding."
         ]
       }
     ]
@@ -4648,23 +5467,23 @@ export const AUDREN_ANCHOR_IDL = {
   "address": "AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3",
   "metadata": {
     "name": "audren",
-    "version": "1.7.0",
+    "version": "2.0.0",
     "spec": "0.1.0",
-    "description": "Audren \u2014 Global Multi-Asset Shielded Pool (BN254 Groth16) and Protocol-Agnostic DeFi Execution Program on Solana (Pinocchio + sBPFv3).",
+    "description": "Audren v2 \u2014 Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality for supported recipient memos, and classical BLS12-381 spend soundness (Pinocchio + sBPFv3).",
     "repository": "https://github.com/audren-xyz/audren"
   },
   "instructions": [
     {
       "name": "init_pool",
       "docs": [
-        "Initialize PoolState (128 B, PROTOCOL_VERSION = 1, active_lanes = 0) and empty GlobalRootHistory (10,216 B) atomically."
+        "Initialize unified v2 PoolState (256 B, PROTOCOL_VERSION = 2), GlobalRootHistory (10,144 B), TreeState (4,816 B), RentVault (16 B), and all 6 seq-0 pages atomically in a single transaction. Supports separate fee_payer and pool authority; Pool #0 requires verified upgrade_authority signature against BPF-Loader-Upgradeable ProgramData."
       ],
       "discriminator": [
-        0
+        16
       ],
       "accounts": [
         {
-          "name": "payer",
+          "name": "fee_payer",
           "writable": true,
           "signer": true
         },
@@ -4679,61 +5498,22 @@ export const AUDREN_ANCHOR_IDL = {
           "signer": false
         },
         {
-          "name": "system_program",
-          "writable": false,
-          "signer": false
-        }
-      ],
-      "args": [
-        {
-          "name": "pool_id",
-          "type": "u32"
-        },
-        {
-          "name": "root_epoch_interval",
-          "type": "u64"
-        },
-        {
-          "name": "note_rent_fee",
-          "type": "u64"
-        },
-        {
-          "name": "nf_rent_fee",
-          "type": "u64"
-        }
-      ]
-    },
-    {
-      "name": "init_lane",
-      "docs": [
-        "Authority-gated sequential append-lane activation (0 -> 4 -> 8 -> 16) with zero circuit changes."
-      ],
-      "discriminator": [
-        1
-      ],
-      "accounts": [
-        {
-          "name": "authority",
-          "writable": true,
-          "signer": true
-        },
-        {
-          "name": "pool_state",
+          "name": "tree_state",
           "writable": true,
           "signer": false
         },
         {
-          "name": "lane_state",
+          "name": "rent_vault",
           "writable": true,
           "signer": false
         },
         {
-          "name": "lane_rent_vault",
+          "name": "bundle_page0",
           "writable": true,
           "signer": false
         },
         {
-          "name": "subtree_page0",
+          "name": "sibling_page0",
           "writable": true,
           "signer": false
         },
@@ -4748,6 +5528,11 @@ export const AUDREN_ANCHOR_IDL = {
           "signer": false
         },
         {
+          "name": "kem_page0",
+          "writable": true,
+          "signer": false
+        },
+        {
           "name": "nf_page0",
           "writable": true,
           "signer": false
@@ -4756,6 +5541,24 @@ export const AUDREN_ANCHOR_IDL = {
           "name": "system_program",
           "writable": false,
           "signer": false
+        },
+        {
+          "name": "program_account",
+          "writable": false,
+          "signer": false,
+          "optional": true
+        },
+        {
+          "name": "program_data",
+          "writable": false,
+          "signer": false,
+          "optional": true
+        },
+        {
+          "name": "upgrade_authority",
+          "writable": false,
+          "signer": true,
+          "optional": true
         }
       ],
       "args": [
@@ -4764,18 +5567,38 @@ export const AUDREN_ANCHOR_IDL = {
           "type": "u32"
         },
         {
-          "name": "lane_id",
-          "type": "u8"
+          "name": "authority",
+          "type": "pubkey"
+        },
+        {
+          "name": "root_epoch_interval",
+          "type": "u64"
+        },
+        {
+          "name": "note_rent_fee",
+          "type": "u64"
+        },
+        {
+          "name": "nf_rent_fee",
+          "type": "u64"
+        },
+        {
+          "name": "kem_rent_fee",
+          "type": "u64"
+        },
+        {
+          "name": "timelock_delay_slots",
+          "type": "u64"
         }
       ]
     },
     {
       "name": "open_page",
       "docs": [
-        "Idempotent, >=90%-lookahead-gated, pause-exempt, LaneRentVault-subsidized page opener with explicit max_payer_deficit protection against TOCTOU drains."
+        "Idempotent, lookahead-gated (Bundle 286/318, Sibling 47/53, Subroot 286/318, Memo 72/80, KemEnvelope 6/9, Nullifier 540/600), pause-exempt, RentVault-subsidized page opener covering all 6 page kinds (Bundle, Sibling, Subroot, Memo, KemEnvelope, Nullifier) with explicit `max_payer_deficit` protection."
       ],
       "discriminator": [
-        2
+        17
       ],
       "accounts": [
         {
@@ -4789,12 +5612,12 @@ export const AUDREN_ANCHOR_IDL = {
           "signer": false
         },
         {
-          "name": "lane_state",
+          "name": "tree_state",
           "writable": false,
           "signer": false
         },
         {
-          "name": "lane_rent_vault",
+          "name": "rent_vault",
           "writable": true,
           "signer": false
         },
@@ -4819,10 +5642,6 @@ export const AUDREN_ANCHOR_IDL = {
           "type": "u32"
         },
         {
-          "name": "lane_id",
-          "type": "u8"
-        },
-        {
           "name": "page_seq",
           "type": "u64"
         },
@@ -4835,10 +5654,11 @@ export const AUDREN_ANCHOR_IDL = {
     {
       "name": "deposit",
       "docs": [
-        "Unified deposit for Native SOL (via DEPOSIT_FLAG_NATIVE_SOL + SyncNative into WSOL vault ATA) and Classic SPL / Token-2022 (net TransferFee + active TransferHook) into canonical vault_auth ATA, supporting opt-in separate rent_payer for 0-lamport read-only PDA/gasless deposits (DEPOSIT_FLAG_SEPARATE_RENT_PAYER), opt-in on-chain AUD1DYN1 dynamic memo stamping (DEPOSIT_FLAG_DYNAMIC_MEMO), and inline GlobalRootHistory update."
+        "Unified deposit for Native SOL (`DEPOSIT_FLAG_NATIVE_SOL` + `SyncNative`) and Classic SPL / Token-2022 (net TransferFee + active TransferHook) into canonical `vault_auth` ATA, supporting separate `rent_payer` (`0x10`), dynamic `AUDQDYN1` memo stamping (`0x20`), optional X-Wing KEM capsule (`0x40`), and inline Regular Redundant Binary Forest + `A_global` + SHA-256 update.",
+        "Wire note (Pinocchio unprefixed raw tail): `optional_kem_ct` is omitted from Anchor Borsh args because Anchor `bytes` inserts a 4-byte u32 length prefix whereas the on-chain program reads raw unprefixed trailing bytes. Non-KEM `deposit` (no trailing bytes) matches these fixed Anchor args verbatim; for trailing payloads, append raw bytes or use @audren-xyz/sdk / audren-client / audren-cpi."
       ],
       "discriminator": [
-        3
+        18
       ],
       "accounts": [
         {
@@ -4882,17 +5702,17 @@ export const AUDREN_ANCHOR_IDL = {
           "signer": false
         },
         {
-          "name": "lane_state",
+          "name": "tree_state",
           "writable": true,
           "signer": false
         },
         {
-          "name": "lane_rent_vault",
+          "name": "rent_vault",
           "writable": true,
           "signer": false
         },
         {
-          "name": "subtree_page",
+          "name": "bundle_page",
           "writable": true,
           "signer": false
         },
@@ -4912,13 +5732,25 @@ export const AUDREN_ANCHOR_IDL = {
           "signer": false
         },
         {
-          "name": "next_subtree_page",
+          "name": "kem_page",
+          "writable": true,
+          "signer": false,
+          "optional": true
+        },
+        {
+          "name": "next_bundle_page",
           "writable": true,
           "signer": false,
           "optional": true
         },
         {
           "name": "next_memo_page",
+          "writable": true,
+          "signer": false,
+          "optional": true
+        },
+        {
+          "name": "next_kem_page",
           "writable": true,
           "signer": false,
           "optional": true
@@ -4936,10 +5768,6 @@ export const AUDREN_ANCHOR_IDL = {
           "type": "u32"
         },
         {
-          "name": "lane_id",
-          "type": "u8"
-        },
-        {
           "name": "flags",
           "type": "u8"
         },
@@ -4948,16 +5776,7 @@ export const AUDREN_ANCHOR_IDL = {
           "type": "u64"
         },
         {
-          "name": "stealth_owner",
-          "type": {
-            "array": [
-              "u8",
-              32
-            ]
-          }
-        },
-        {
-          "name": "blinding",
+          "name": "user_pre",
           "type": {
             "array": [
               "u8",
@@ -4977,26 +5796,21 @@ export const AUDREN_ANCHOR_IDL = {
       ]
     },
     {
-      "name": "init_root_history",
+      "name": "register_kem_key",
       "docs": [
-        "Authority-gated one-shot initializer creating GlobalRootHistory (10,216 B) from existing active lanes (passed as trailing read-only accounts) and updating PoolState.root_epoch_interval."
+        "Permissionless, idempotent registration of a 1,216 B X-Wing public key into its content-addressed `KemKeyRegistry` PDA (`seeds: audren_pq1_kemkey, SHA-256(xwing_pk)`), enabling compact `aud1...` short addresses."
       ],
       "discriminator": [
-        4
+        19
       ],
       "accounts": [
         {
-          "name": "authority",
+          "name": "payer",
           "writable": true,
           "signer": true
         },
         {
-          "name": "pool_state",
-          "writable": true,
-          "signer": false
-        },
-        {
-          "name": "roots",
+          "name": "kem_key_registry",
           "writable": true,
           "signer": false
         },
@@ -5008,23 +5822,25 @@ export const AUDREN_ANCHOR_IDL = {
       ],
       "args": [
         {
-          "name": "pool_id",
-          "type": "u32"
-        },
-        {
-          "name": "root_epoch_interval",
-          "type": "u64"
+          "name": "xwing_pk",
+          "type": {
+            "array": [
+              "u8",
+              1216
+            ]
+          }
         }
       ]
     },
     {
       "name": "transact",
       "docs": [
-        "Unified 2-in -> 3-out BN254 Groth16 private transfer (shielded cm2 fee) or public withdraw from canonical vault_auth ATA (incl. atomic WSOL unwrap, mandatory per-mint VaultGuard outflow check, soft-pause-exempt full exit, and PAUSE_HARD_FREEZE halt) with GlobalRootHistory verification and inline root update.",
-        "Wire note (Pinocchio raw framing): trailing `bytes` argument is raw unprefixed bytes on-chain (NOT Borsh u32-length-prefixed); use @audren-xyz/sdk or audren-client builders to serialize instruction data."
+        "Unified 2-in -> 3-out BLS12-381 Groth16 private transfer (0..=2 X-Wing capsules + PQ symmetric self-memos, verified `SiblingRecord` recording) or public withdrawal (incl. atomic WSOL unwrap, mandatory `VaultGuard` check, soft-pause-exempt full exit with read-only `GlobalRootHistory`, and `PAUSE_HARD_FREEZE` halt).",
+        "Ordered remaining accounts after `systemProgram`: [public outflow when `assetMode == 1`: `vaultAuthority`, `mint`, `vaultAta`, `tokenProgram`, `recipient`, `relayerFeeAccount`, `vaultGuard`, optional `unwrapTemp` when `UNWRAP_WSOL`] || [optional `kemPage` when `kemMask != 0`] || [optional rollover pages: `nextBundlePage`, `nextSiblingPage`, `nextMemoPage`, `nextKemPage`, `nextNfPage` per `flags`] || [optional Token-2022 transfer hook accounts]. Conditional writability: `roots`, `bundlePage`, `siblingPage`, `subrootPage`, and `memoPage` are writable only when `outputMask != 0` and read-only on full exits (`outputMask == 0`).",
+        "Wire note (Pinocchio unprefixed raw tail): `memos_and_kem_cts` is omitted from Anchor Borsh args because Anchor `bytes` inserts a 4-byte u32 length prefix whereas the on-chain program reads raw unprefixed trailing bytes. Non-KEM `deposit` (no trailing bytes) matches these fixed Anchor args verbatim; for trailing payloads, append raw bytes or use @audren-xyz/sdk / audren-client / audren-cpi."
       ],
       "discriminator": [
-        5
+        20
       ],
       "accounts": [
         {
@@ -5053,17 +5869,22 @@ export const AUDREN_ANCHOR_IDL = {
           "signer": false
         },
         {
-          "name": "lane_state",
+          "name": "tree_state",
           "writable": true,
           "signer": false
         },
         {
-          "name": "lane_rent_vault",
+          "name": "rent_vault",
           "writable": true,
           "signer": false
         },
         {
-          "name": "subtree_page",
+          "name": "bundle_page",
+          "writable": true,
+          "signer": false
+        },
+        {
+          "name": "sibling_page",
           "writable": true,
           "signer": false
         },
@@ -5098,10 +5919,6 @@ export const AUDREN_ANCHOR_IDL = {
           "type": "u8"
         },
         {
-          "name": "out_lane_id",
-          "type": "u8"
-        },
-        {
           "name": "output_mask",
           "type": "u8"
         },
@@ -5111,6 +5928,10 @@ export const AUDREN_ANCHOR_IDL = {
         },
         {
           "name": "flags",
+          "type": "u8"
+        },
+        {
+          "name": "kem_mask",
           "type": "u8"
         },
         {
@@ -5176,27 +5997,33 @@ export const AUDREN_ANCHOR_IDL = {
           }
         },
         {
+          "name": "b_inner",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        },
+        {
           "name": "public_amount_out",
           "type": "u64"
         },
         {
           "name": "relayer_fee_amount",
           "type": "u64"
-        },
-        {
-          "name": "memos",
-          "type": "bytes"
         }
       ]
     },
     {
       "name": "exec_via_escrow",
       "docs": [
-        "Protocol-neutral atomic SPL / Token-2022 / Native SOL DeFi CPI behind WatchedEscrowBuf firewall with mandatory per-mint VaultGuard outflow check on the input leg (plus atomic refund credit on leftover sweep), supporting swaps, same-mint lending/vaults, zero-output actions, lossless AUD1RFD1 leftover refunds, explicit hook account separation, EXEC_FLAG_FEE_ON_OUTPUT, XOR-masked 72 B dynamic memos, and inline GlobalRootHistory update.",
-        "Wire note (Pinocchio raw framing): trailing `bytes` argument is raw unprefixed bytes on-chain (NOT Borsh u32-length-prefixed); use @audren-xyz/sdk or audren-client builders to serialize instruction data."
+        "Protocol-neutral atomic SPL / Token-2022 / Native SOL DeFi CPI behind WatchedEscrowBuf firewall with mandatory `VaultGuard` outflow check, BLS12-381 Groth16 verification, lossless `AUDQRFD1` leftover refunds, optional X-Wing output capsule, verified `SiblingRecord` recording, and inline forest + `A_global` + SHA-256 update.",
+        "Ordered remaining accounts after `inVaultGuard`: [optional `inRelayerFeeAccount` when `relayerFeeAmount > 0 && !FEE_ON_OUTPUT`] || `out_leg` (`outVaultAuthority`, `outMint`, `outVaultAta`, `outEscrowSlot`, `outTokenProgram`, [optional `outRelayerFeeAccount` when `FEE_ON_OUTPUT`]) || [optional `kemPage` when `OUT_KEM_CAPSULE`] || [optional rollover pages: `nextBundlePage`, `nextSiblingPage`, `nextMemoPage`, `nextKemPage`, `nextNfPage`] || `routerAccounts` || [optional separate Token-2022 hook accounts]. Conditional writability: `roots`, `bundlePage`, `siblingPage`, `subrootPage`, and `memoPage` are writable only when outputs are written (`!ZERO_OUTPUT || changeMask != 0 || REFUND_LEFTOVER`) and read-only on zero-output no-change no-refund calls.",
+        "Wire note (Pinocchio unprefixed raw tail): `router_ix_memos_and_kem` is omitted from Anchor Borsh args because Anchor `bytes` inserts a 4-byte u32 length prefix whereas the on-chain program reads raw unprefixed trailing bytes. Non-KEM `deposit` (no trailing bytes) matches these fixed Anchor args verbatim; for trailing payloads, append raw bytes or use @audren-xyz/sdk / audren-client / audren-cpi."
       ],
       "discriminator": [
-        6
+        21
       ],
       "accounts": [
         {
@@ -5225,17 +6052,22 @@ export const AUDREN_ANCHOR_IDL = {
           "signer": false
         },
         {
-          "name": "lane_state",
+          "name": "tree_state",
           "writable": true,
           "signer": false
         },
         {
-          "name": "lane_rent_vault",
+          "name": "rent_vault",
           "writable": true,
           "signer": false
         },
         {
-          "name": "subtree_page",
+          "name": "bundle_page",
+          "writable": true,
+          "signer": false
+        },
+        {
+          "name": "sibling_page",
           "writable": true,
           "signer": false
         },
@@ -5268,6 +6100,36 @@ export const AUDREN_ANCHOR_IDL = {
           "name": "system_program",
           "writable": false,
           "signer": false
+        },
+        {
+          "name": "in_vault_authority",
+          "writable": false,
+          "signer": false
+        },
+        {
+          "name": "in_mint",
+          "writable": false,
+          "signer": false
+        },
+        {
+          "name": "in_vault_ata",
+          "writable": true,
+          "signer": false
+        },
+        {
+          "name": "in_escrow_slot",
+          "writable": true,
+          "signer": false
+        },
+        {
+          "name": "in_token_program",
+          "writable": false,
+          "signer": false
+        },
+        {
+          "name": "in_vault_guard",
+          "writable": true,
+          "signer": false
         }
       ],
       "args": [
@@ -5277,10 +6139,6 @@ export const AUDREN_ANCHOR_IDL = {
         },
         {
           "name": "vk_id",
-          "type": "u8"
-        },
-        {
-          "name": "out_lane_id",
           "type": "u8"
         },
         {
@@ -5349,7 +6207,25 @@ export const AUDREN_ANCHOR_IDL = {
           }
         },
         {
-          "name": "cm2",
+          "name": "exec_pre",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        },
+        {
+          "name": "out_pre",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        },
+        {
+          "name": "rfd_pre",
           "type": {
             "array": [
               "u8",
@@ -5406,18 +6282,18 @@ export const AUDREN_ANCHOR_IDL = {
           }
         },
         {
-          "name": "router_ix_and_change_memos",
-          "type": "bytes"
+          "name": "router_ix_data_len",
+          "type": "u16"
         }
       ]
     },
     {
       "name": "set_paused",
       "docs": [
-        "Set pool pause level (0=open, 1=soft pause with full exits open, 2=cryptographic hard freeze halting all spends). Pool authority can set any level; configured PoolGuardian can only escalate (pause_level > current). Disabled once authority is renounced."
+        "Set pool pause level (`0=PAUSE_OPEN`, `1=PAUSE_SOFT`, `2=PAUSE_HARD_FREEZE`). Pause escalation is immediate for authority or `PoolGuardian`; unpausing/de-escalating honors selective timelock when `timelock_delay_slots > 0`."
       ],
       "discriminator": [
-        7
+        22
       ],
       "accounts": [
         {
@@ -5451,11 +6327,12 @@ export const AUDREN_ANCHOR_IDL = {
     {
       "name": "update_pool",
       "docs": [
-        "Update pool governance parameters (note_rent_fee, nf_rent_fee), execute two-step authority transfer / renounce (renounce requires paused == 0), configure pause-only PoolGuardian (action=4), or configure per-mint VaultGuard outflow cap (action=5).",
-        "Wire note (Pinocchio raw framing): trailing `bytes` argument is raw unprefixed bytes on-chain (NOT Borsh u32-length-prefixed); use @audren-xyz/sdk or audren-client builders to serialize instruction data."
+        "Pool governance & selective timelock controller: update rent fees (0), propose/accept/renounce authority (1..3), configure `PoolGuardian` (4) or per-mint `VaultGuard` (5), set timelock delay (6), queue/cancel timelock (7..8), or execute timelocked in-place Groth16 VK rotation (`RotateVk`, 9).",
+        "Per-action accounts: SetGuardian (4) = [authority, poolState, poolGuardian(w), systemProgram, optional rentPayer(w,s)]; SetVaultGuard (5) = [authority, poolState, vaultGuard(w), mint, systemProgram, optional rentPayer(w,s)]; RotateVk (9) = [authority, poolState(w), treeState(w), roots(w)]; CancelTimelock (8) = [signer(s), poolState(w), optional poolGuardian(r)].",
+        "Wire note (Pinocchio unprefixed raw tail): `payload` is omitted from Anchor Borsh args because Anchor `bytes` inserts a 4-byte u32 length prefix whereas the on-chain program reads raw unprefixed trailing bytes. Non-KEM `deposit` (no trailing bytes) matches these fixed Anchor args verbatim; for trailing payloads, append raw bytes or use @audren-xyz/sdk / audren-client / audren-cpi."
       ],
       "discriminator": [
-        8
+        23
       ],
       "accounts": [
         {
@@ -5469,21 +6346,27 @@ export const AUDREN_ANCHOR_IDL = {
           "signer": false
         },
         {
-          "name": "guardian_or_guard",
+          "name": "aux_account0",
           "writable": true,
           "signer": false,
           "optional": true
         },
         {
-          "name": "mint_or_system_program",
+          "name": "aux_account1",
+          "writable": true,
+          "signer": false,
+          "optional": true
+        },
+        {
+          "name": "aux_account2",
           "writable": false,
           "signer": false,
           "optional": true
         },
         {
-          "name": "system_program",
-          "writable": false,
-          "signer": false,
+          "name": "aux_account3",
+          "writable": true,
+          "signer": true,
           "optional": true
         }
       ],
@@ -5495,20 +6378,16 @@ export const AUDREN_ANCHOR_IDL = {
         {
           "name": "action",
           "type": "u8"
-        },
-        {
-          "name": "payload",
-          "type": "bytes"
         }
       ]
     },
     {
       "name": "trip_soundness_canary",
       "docs": [
-        "Permissionless cryptographic BN254 circuit breaker: anyone presenting a valid Groth16 proof for the unprovable `audren/v1/soundness_canary` public input immediately sets `PoolState.paused = PAUSE_HARD_FREEZE (2)` (works even if authority was renounced)."
+        "Permissionless cryptographic BLS12-381 soundness circuit breaker: anyone presenting a valid Groth16 proof for the provably unsatisfiable `canary_flag = 1`, `public_amount_out = 0` public input (`audren/pq1/canary`) immediately sets `PoolState.paused = PAUSE_HARD_FREEZE (2)` (works even if authority was renounced)."
       ],
       "discriminator": [
-        9
+        24
       ],
       "accounts": [
         {
@@ -5540,10 +6419,10 @@ export const AUDREN_ANCHOR_IDL = {
     {
       "name": "archive_root",
       "docs": [
-        "Permissionless, caller-funded, pause-exempt, idempotent instruction creating a permanent 64 B RootCheckpoint (AUD1CP01) PDA for any super_root currently present in GlobalRootHistory (keeps GlobalRootHistory read-only for zero write-lock contention; scans both rings if hinted ring_idx shifted in flight)."
+        "Permissionless, caller-funded, pause-exempt, idempotent instruction creating a permanent 128 B `RootCheckpoint` (`AUDQCP01`) PDA binding `(vk_id, a_global, sha256_root)` from `GlobalRootHistory` (keeps `GlobalRootHistory` read-only)."
       ],
       "discriminator": [
-        10
+        25
       ],
       "accounts": [
         {
@@ -5581,7 +6460,16 @@ export const AUDREN_ANCHOR_IDL = {
           "type": "u8"
         },
         {
-          "name": "expected_super_root",
+          "name": "expected_a_global",
+          "type": {
+            "array": [
+              "u8",
+              48
+            ]
+          }
+        },
+        {
+          "name": "expected_sha256_root",
           "type": {
             "array": [
               "u8",
@@ -5599,7 +6487,7 @@ export const AUDREN_ANCHOR_IDL = {
         65,
         85,
         68,
-        49,
+        81,
         80,
         76,
         48,
@@ -5607,12 +6495,12 @@ export const AUDREN_ANCHOR_IDL = {
       ]
     },
     {
-      "name": "LaneRentVault",
+      "name": "RentVault",
       "discriminator": [
         65,
         85,
         68,
-        49,
+        81,
         82,
         86,
         48,
@@ -5620,25 +6508,38 @@ export const AUDREN_ANCHOR_IDL = {
       ]
     },
     {
-      "name": "LaneTreeState",
+      "name": "TreeState",
       "discriminator": [
         65,
         85,
         68,
-        49,
-        76,
+        81,
+        84,
+        82,
+        48,
+        49
+      ]
+    },
+    {
+      "name": "BundlePage",
+      "discriminator": [
+        65,
+        85,
+        68,
+        81,
+        66,
         78,
         48,
         49
       ]
     },
     {
-      "name": "SubtreePage",
+      "name": "SiblingPage",
       "discriminator": [
         65,
         85,
         68,
-        49,
+        81,
         83,
         66,
         48,
@@ -5646,12 +6547,12 @@ export const AUDREN_ANCHOR_IDL = {
       ]
     },
     {
-      "name": "SubtreeRootPage",
+      "name": "SubrootPage",
       "discriminator": [
         65,
         85,
         68,
-        49,
+        81,
         83,
         82,
         48,
@@ -5664,9 +6565,35 @@ export const AUDREN_ANCHOR_IDL = {
         65,
         85,
         68,
-        49,
+        81,
         77,
         77,
+        48,
+        49
+      ]
+    },
+    {
+      "name": "KemEnvelopePage",
+      "discriminator": [
+        65,
+        85,
+        68,
+        81,
+        75,
+        77,
+        48,
+        49
+      ]
+    },
+    {
+      "name": "KemKeyRegistry",
+      "discriminator": [
+        65,
+        85,
+        68,
+        81,
+        75,
+        82,
         48,
         49
       ]
@@ -5677,7 +6604,7 @@ export const AUDREN_ANCHOR_IDL = {
         65,
         85,
         68,
-        49,
+        81,
         78,
         70,
         48,
@@ -5690,7 +6617,7 @@ export const AUDREN_ANCHOR_IDL = {
         65,
         85,
         68,
-        49,
+        81,
         82,
         84,
         48,
@@ -5703,7 +6630,7 @@ export const AUDREN_ANCHOR_IDL = {
         65,
         85,
         68,
-        49,
+        81,
         71,
         68,
         48,
@@ -5716,7 +6643,7 @@ export const AUDREN_ANCHOR_IDL = {
         65,
         85,
         68,
-        49,
+        81,
         86,
         71,
         48,
@@ -5729,7 +6656,7 @@ export const AUDREN_ANCHOR_IDL = {
         65,
         85,
         68,
-        49,
+        81,
         67,
         80,
         48,
@@ -5739,19 +6666,19 @@ export const AUDREN_ANCHOR_IDL = {
   ],
   "types": [
     {
-      "name": "RootEntry",
+      "name": "SlotRootEntry",
       "docs": [
-        "Single ring entry inside GlobalRootHistory (40 B: super_root[32] || slot[8])."
+        "Single slot-ring entry inside `GlobalRootHistory` (56 B: `a_global[48] || slot[8]`)."
       ],
       "type": {
         "kind": "struct",
         "fields": [
           {
-            "name": "super_root",
+            "name": "a_global",
             "type": {
               "array": [
                 "u8",
-                32
+                48
               ]
             }
           },
@@ -5763,9 +6690,85 @@ export const AUDREN_ANCHOR_IDL = {
       }
     },
     {
+      "name": "EpochRootEntry",
+      "docs": [
+        "Single epoch-ring entry inside `GlobalRootHistory` (96 B: `a_global[48] || sha256_root[32] || slot[8] || pad[8]`)."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "a_global",
+            "type": {
+              "array": [
+                "u8",
+                48
+              ]
+            }
+          },
+          {
+            "name": "sha256_root",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "slot",
+            "type": "u64"
+          },
+          {
+            "name": "pad",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "MemoMeta",
+      "docs": [
+        "On-chain-stamped 16 B metadata inside `MemoPage.metas[slot]` binding each memo slot to its exact bundle, sibling, and KEM indices."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "bundle_index",
+            "type": "u32"
+          },
+          {
+            "name": "sibling_index",
+            "type": "u32"
+          },
+          {
+            "name": "kem_index",
+            "type": "u32"
+          },
+          {
+            "name": "bundle_kind",
+            "type": "u8"
+          },
+          {
+            "name": "slot_in_bundle",
+            "type": "u8"
+          },
+          {
+            "name": "flags",
+            "type": "u8"
+          },
+          {
+            "name": "reserved",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
       "name": "PoolState",
       "docs": [
-        "Global pool configuration (128 B; read-only on all deposits, spends, and DeFi swaps)."
+        "Global v2 pool configuration & selective governance timelock state (256 B; read-only on all deposits, spends, and DeFi swaps)."
       ],
       "type": {
         "kind": "struct",
@@ -5783,7 +6786,7 @@ export const AUDREN_ANCHOR_IDL = {
             "type": "u8"
           },
           {
-            "name": "active_lanes",
+            "name": "reserved11",
             "type": "u8"
           },
           {
@@ -5795,30 +6798,32 @@ export const AUDREN_ANCHOR_IDL = {
             "type": "u64"
           },
           {
-            "name": "reserved24",
-            "type": {
-              "array": [
-                "u8",
-                8
-              ]
-            }
-          },
-          {
-            "name": "authority",
-            "type": "pubkey"
+            "name": "vk_id",
+            "type": "u8"
           },
           {
             "name": "vault_auth_bump",
             "type": "u8"
           },
           {
-            "name": "reserved1",
-            "type": {
-              "array": [
-                "u8",
-                7
-              ]
-            }
+            "name": "timelock_pending_kind",
+            "type": "u8"
+          },
+          {
+            "name": "rent_vault_bump",
+            "type": "u8"
+          },
+          {
+            "name": "authority_epoch",
+            "type": "u32"
+          },
+          {
+            "name": "authority",
+            "type": "pubkey"
+          },
+          {
+            "name": "pending_authority",
+            "type": "pubkey"
           },
           {
             "name": "note_rent_fee",
@@ -5829,19 +6834,32 @@ export const AUDREN_ANCHOR_IDL = {
             "type": "u64"
           },
           {
-            "name": "pending_authority",
-            "type": "pubkey"
+            "name": "kem_rent_fee",
+            "type": "u64"
           },
           {
-            "name": "authority_epoch",
-            "type": "u32"
+            "name": "timelock_delay_slots",
+            "type": "u64"
           },
           {
-            "name": "reserved2",
+            "name": "timelock_eta_slot",
+            "type": "u64"
+          },
+          {
+            "name": "timelock_action_hash",
             "type": {
               "array": [
                 "u8",
-                4
+                32
+              ]
+            }
+          },
+          {
+            "name": "reserved168",
+            "type": {
+              "array": [
+                "u8",
+                88
               ]
             }
           }
@@ -5849,9 +6867,9 @@ export const AUDREN_ANCHOR_IDL = {
       }
     },
     {
-      "name": "LaneRentVault",
+      "name": "RentVault",
       "docs": [
-        "Per-lane self-funding rent sentinel (16 B)."
+        "Unified pool self-funding page rent sentinel (16 B)."
       ],
       "type": {
         "kind": "struct",
@@ -5859,10 +6877,6 @@ export const AUDREN_ANCHOR_IDL = {
           {
             "name": "pool_id",
             "type": "u32"
-          },
-          {
-            "name": "lane_id",
-            "type": "u8"
           },
           {
             "name": "bump",
@@ -5873,7 +6887,7 @@ export const AUDREN_ANCHOR_IDL = {
             "type": {
               "array": [
                 "u8",
-                2
+                3
               ]
             }
           }
@@ -5881,19 +6895,15 @@ export const AUDREN_ANCHOR_IDL = {
       }
     },
     {
-      "name": "LaneTreeState",
+      "name": "TreeState",
       "docs": [
-        "Per-lane 4-ary Depth-18 incremental Poseidon4 frontier (1,824 B)."
+        "Unified H=26 Regular Redundant Binary Forest (52 live + 52 CoW stable peaks) and parallel 14-level 4-ary SHA-256 commitment frontier (4,816 B)."
       ],
       "type": {
         "kind": "struct",
         "fields": [
           {
             "name": "version",
-            "type": "u8"
-          },
-          {
-            "name": "lane_id",
             "type": "u8"
           },
           {
@@ -5905,11 +6915,27 @@ export const AUDREN_ANCHOR_IDL = {
             "type": "u8"
           },
           {
+            "name": "pad0",
+            "type": "u8"
+          },
+          {
             "name": "pool_id",
             "type": "u32"
           },
           {
-            "name": "next_leaf",
+            "name": "next_bundle_index",
+            "type": "u64"
+          },
+          {
+            "name": "next_sibling_index",
+            "type": "u64"
+          },
+          {
+            "name": "next_memo_index",
+            "type": "u64"
+          },
+          {
+            "name": "next_kem_index",
             "type": "u64"
           },
           {
@@ -5917,25 +6943,46 @@ export const AUDREN_ANCHOR_IDL = {
             "type": "u64"
           },
           {
-            "name": "reserved",
+            "name": "subroot_count",
+            "type": "u64"
+          },
+          {
+            "name": "stable_epoch_id",
+            "type": "u64"
+          },
+          {
+            "name": "stable_bundle_index",
+            "type": "u64"
+          },
+          {
+            "name": "digits",
             "type": {
               "array": [
                 "u8",
-                32
+                26
               ]
             }
           },
           {
-            "name": "current_root",
+            "name": "stable_digits",
             "type": {
               "array": [
                 "u8",
-                32
+                26
               ]
             }
           },
           {
-            "name": "frontier",
+            "name": "reserved132",
+            "type": {
+              "array": [
+                "u8",
+                12
+              ]
+            }
+          },
+          {
+            "name": "live_peaks",
             "type": {
               "array": [
                 {
@@ -5944,7 +6991,35 @@ export const AUDREN_ANCHOR_IDL = {
                     32
                   ]
                 },
-                54
+                52
+              ]
+            }
+          },
+          {
+            "name": "stable_peaks",
+            "type": {
+              "array": [
+                {
+                  "array": [
+                    "u8",
+                    32
+                  ]
+                },
+                52
+              ]
+            }
+          },
+          {
+            "name": "sha256_frontier",
+            "type": {
+              "array": [
+                {
+                  "array": [
+                    "u8",
+                    32
+                  ]
+                },
+                42
               ]
             }
           }
@@ -5952,15 +7027,15 @@ export const AUDREN_ANCHOR_IDL = {
       }
     },
     {
-      "name": "SubtreePage",
+      "name": "BundlePage",
       "docs": [
-        "Append-only 256-leaf note commitment page (8,256 B <= 10 KiB)."
+        "Append-only 318 x 32 B bundle commitment page (10,240 B == 10 KiB CPI cap)."
       ],
       "type": {
         "kind": "struct",
         "fields": [
           {
-            "name": "lane_id",
+            "name": "version",
             "type": "u8"
           },
           {
@@ -5980,16 +7055,24 @@ export const AUDREN_ANCHOR_IDL = {
             "type": "u64"
           },
           {
+            "name": "created_slot",
+            "type": "u64"
+          },
+          {
+            "name": "closed_slot",
+            "type": "u64"
+          },
+          {
             "name": "reserved",
             "type": {
               "array": [
                 "u8",
-                40
+                24
               ]
             }
           },
           {
-            "name": "leaves",
+            "name": "bundles",
             "type": {
               "array": [
                 {
@@ -5998,7 +7081,7 @@ export const AUDREN_ANCHOR_IDL = {
                     32
                   ]
                 },
-                256
+                318
               ]
             }
           }
@@ -6006,15 +7089,15 @@ export const AUDREN_ANCHOR_IDL = {
       }
     },
     {
-      "name": "SubtreeRootPage",
+      "name": "SiblingPage",
       "docs": [
-        "Append-only 300 finalized 256-leaf subtree roots page (9,664 B <= 10 KiB)."
+        "Append-only 53 x 192 B verified `SiblingRecord` page for multi-output `Transact`/`ExecViaEscrow` bundles (10,240 B == 10 KiB CPI cap)."
       ],
       "type": {
         "kind": "struct",
         "fields": [
           {
-            "name": "lane_id",
+            "name": "version",
             "type": "u8"
           },
           {
@@ -6030,7 +7113,15 @@ export const AUDREN_ANCHOR_IDL = {
             "type": "u32"
           },
           {
-            "name": "root_page_seq",
+            "name": "page_seq",
+            "type": "u64"
+          },
+          {
+            "name": "created_slot",
+            "type": "u64"
+          },
+          {
+            "name": "closed_slot",
             "type": "u64"
           },
           {
@@ -6038,7 +7129,69 @@ export const AUDREN_ANCHOR_IDL = {
             "type": {
               "array": [
                 "u8",
-                40
+                24
+              ]
+            }
+          },
+          {
+            "name": "records",
+            "type": {
+              "array": [
+                {
+                  "array": [
+                    "u8",
+                    192
+                  ]
+                },
+                53
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "SubrootPage",
+      "docs": [
+        "Append-only 318 x 32 B cached height-8 (256-bundle) binary subroots page (10,240 B == 10 KiB CPI cap)."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "version",
+            "type": "u8"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          },
+          {
+            "name": "count",
+            "type": "u16"
+          },
+          {
+            "name": "pool_id",
+            "type": "u32"
+          },
+          {
+            "name": "page_seq",
+            "type": "u64"
+          },
+          {
+            "name": "created_slot",
+            "type": "u64"
+          },
+          {
+            "name": "closed_slot",
+            "type": "u64"
+          },
+          {
+            "name": "reserved",
+            "type": {
+              "array": [
+                "u8",
+                24
               ]
             }
           },
@@ -6052,7 +7205,7 @@ export const AUDREN_ANCHOR_IDL = {
                     32
                   ]
                 },
-                300
+                318
               ]
             }
           }
@@ -6062,13 +7215,13 @@ export const AUDREN_ANCHOR_IDL = {
     {
       "name": "MemoPage",
       "docs": [
-        "Versioned Structure-of-Arrays 96 x 106 B note memo page (10,240 B == 10 KiB CPI cap)."
+        "Versioned Structure-of-Arrays 80 x (106 B memo + 16 B on-chain `MemoMeta`) page (9,824 B <= 10 KiB)."
       ],
       "type": {
         "kind": "struct",
         "fields": [
           {
-            "name": "lane_id",
+            "name": "version",
             "type": "u8"
           },
           {
@@ -6114,7 +7267,7 @@ export const AUDREN_ANCHOR_IDL = {
                     2
                   ]
                 },
-                96
+                80
               ]
             }
           },
@@ -6128,7 +7281,7 @@ export const AUDREN_ANCHOR_IDL = {
                     32
                   ]
                 },
-                96
+                80
               ]
             }
           },
@@ -6142,7 +7295,119 @@ export const AUDREN_ANCHOR_IDL = {
                     72
                   ]
                 },
-                96
+                80
+              ]
+            }
+          },
+          {
+            "name": "metas",
+            "type": {
+              "array": [
+                {
+                  "defined": {
+                    "name": "MemoMeta"
+                  }
+                },
+                80
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "KemEnvelopePage",
+      "docs": [
+        "Append-only 9 x 1,120 B X-Wing (`draft-connolly-cfrg-xwing-kem-11`) ciphertext capsule page (10,144 B <= 10 KiB)."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "version",
+            "type": "u8"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          },
+          {
+            "name": "count",
+            "type": "u16"
+          },
+          {
+            "name": "pool_id",
+            "type": "u32"
+          },
+          {
+            "name": "page_seq",
+            "type": "u64"
+          },
+          {
+            "name": "created_slot",
+            "type": "u64"
+          },
+          {
+            "name": "closed_slot",
+            "type": "u64"
+          },
+          {
+            "name": "reserved",
+            "type": {
+              "array": [
+                "u8",
+                24
+              ]
+            }
+          },
+          {
+            "name": "capsules",
+            "type": {
+              "array": [
+                {
+                  "array": [
+                    "u8",
+                    1120
+                  ]
+                },
+                9
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "KemKeyRegistry",
+      "docs": [
+        "Immutable, globally shared X-Wing (`1,216 B`) public key registry entry keyed by `SHA-256(xwing_pk)` (1,248 B)."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "version",
+            "type": "u8"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          },
+          {
+            "name": "reserved",
+            "type": {
+              "array": [
+                "u8",
+                22
+              ]
+            }
+          },
+          {
+            "name": "xwing_pk",
+            "type": {
+              "array": [
+                "u8",
+                1216
               ]
             }
           }
@@ -6152,13 +7417,13 @@ export const AUDREN_ANCHOR_IDL = {
     {
       "name": "NullifierPage",
       "docs": [
-        "Append-only 600 x 16 B nullifier prefix page for zero-leakage wallet sync (9,664 B <= 10 KiB)."
+        "Append-only 600 x 16 B nullifier prefix page for zero-leakage ordinary-RPC wallet sync (9,664 B <= 10 KiB)."
       ],
       "type": {
         "kind": "struct",
         "fields": [
           {
-            "name": "lane_id",
+            "name": "version",
             "type": "u8"
           },
           {
@@ -6214,7 +7479,7 @@ export const AUDREN_ANCHOR_IDL = {
     {
       "name": "GlobalRootHistory",
       "docs": [
-        "Protocol-automated dual-ring global super_root history (10,216 B <= 10 KiB CPI cap; 128-entry slot ring + 89-entry epoch ring, updated atomically inline on every note commitment)."
+        "Protocol-automated dual-ring BLS12-381 `A_global` & SHA-256 root history (10,144 B <= 10 KiB; 104-entry slot ring + 44-entry epoch ring, updated atomically inline on every bundle append)."
       ],
       "type": {
         "kind": "struct",
@@ -6228,12 +7493,20 @@ export const AUDREN_ANCHOR_IDL = {
             "type": "u8"
           },
           {
-            "name": "slot_cursor",
-            "type": "u16"
+            "name": "vk_id",
+            "type": "u8"
+          },
+          {
+            "name": "same_slot_bumped",
+            "type": "u8"
           },
           {
             "name": "pool_id",
             "type": "u32"
+          },
+          {
+            "name": "slot_cursor",
+            "type": "u16"
           },
           {
             "name": "epoch_cursor",
@@ -6248,12 +7521,13 @@ export const AUDREN_ANCHOR_IDL = {
             "type": "u16"
           },
           {
-            "name": "same_slot_bumped",
-            "type": "u8"
-          },
-          {
-            "name": "pad",
-            "type": "u8"
+            "name": "reserved24",
+            "type": {
+              "array": [
+                "u8",
+                8
+              ]
+            }
           },
           {
             "name": "latest_slot",
@@ -6272,89 +7546,11 @@ export const AUDREN_ANCHOR_IDL = {
             "type": "u64"
           },
           {
-            "name": "reserved",
-            "type": {
-              "array": [
-                "u8",
-                8
-              ]
-            }
-          },
-          {
-            "name": "group_roots",
-            "type": {
-              "array": [
-                {
-                  "array": [
-                    "u8",
-                    32
-                  ]
-                },
-                4
-              ]
-            }
-          },
-          {
-            "name": "latest_super_root",
+            "name": "latest_sha256_root",
             "type": {
               "array": [
                 "u8",
                 32
-              ]
-            }
-          },
-          {
-            "name": "latest_lane_roots",
-            "type": {
-              "array": [
-                {
-                  "array": [
-                    "u8",
-                    32
-                  ]
-                },
-                16
-              ]
-            }
-          },
-          {
-            "name": "latest_lane_counts",
-            "type": {
-              "array": [
-                "u64",
-                16
-              ]
-            }
-          },
-          {
-            "name": "stable_super_root",
-            "type": {
-              "array": [
-                "u8",
-                32
-              ]
-            }
-          },
-          {
-            "name": "stable_lane_roots",
-            "type": {
-              "array": [
-                {
-                  "array": [
-                    "u8",
-                    32
-                  ]
-                },
-                16
-              ]
-            }
-          },
-          {
-            "name": "stable_lane_counts",
-            "type": {
-              "array": [
-                "u64",
-                16
               ]
             }
           },
@@ -6364,10 +7560,10 @@ export const AUDREN_ANCHOR_IDL = {
               "array": [
                 {
                   "defined": {
-                    "name": "RootEntry"
+                    "name": "SlotRootEntry"
                   }
                 },
-                128
+                104
               ]
             }
           },
@@ -6377,10 +7573,10 @@ export const AUDREN_ANCHOR_IDL = {
               "array": [
                 {
                   "defined": {
-                    "name": "RootEntry"
+                    "name": "EpochRootEntry"
                   }
                 },
-                89
+                44
               ]
             }
           }
@@ -6390,7 +7586,7 @@ export const AUDREN_ANCHOR_IDL = {
     {
       "name": "PoolGuardian",
       "docs": [
-        "Optional pause-escalation-only emergency responder PDA (64 B; can only escalate paused level 0->1, 0->2, 1->2 while authority is non-zero and guardian.authority_epoch == pool.authority_epoch)."
+        "Optional pause-escalation-only emergency responder PDA (64 B; can escalate pause level or cancel a pending timelock while `guardian.authority_epoch == pool.authority_epoch`)."
       ],
       "type": {
         "kind": "struct",
@@ -6439,7 +7635,7 @@ export const AUDREN_ANCHOR_IDL = {
     {
       "name": "VaultGuard",
       "docs": [
-        "Per-mint rolling gross-outflow token-bucket circuit breaker (96 B; mandatory on Transact public withdrawals and ExecViaEscrow input legs)."
+        "Per-mint rolling gross-outflow token-bucket circuit breaker (96 B; mandatory on `Transact` public withdrawals and `ExecViaEscrow` input legs)."
       ],
       "type": {
         "kind": "struct",
@@ -6508,7 +7704,7 @@ export const AUDREN_ANCHOR_IDL = {
     {
       "name": "RootCheckpoint",
       "docs": [
-        "Permanent, permissionless, pause-exempt historical super_root checkpoint (64 B) enabling indefinitely verifiable Mode 3 holdings proofs after ring rotation."
+        "Permanent, permissionless, pause-exempt historical `(vk_id, a_global, sha256_root)` checkpoint (128 B) enabling indefinite Mode 3 verification and future post-quantum STARK cutover."
       ],
       "type": {
         "kind": "struct",
@@ -6518,7 +7714,7 @@ export const AUDREN_ANCHOR_IDL = {
             "type": "u8"
           },
           {
-            "name": "bump",
+            "name": "vk_id",
             "type": "u8"
           },
           {
@@ -6526,20 +7722,28 @@ export const AUDREN_ANCHOR_IDL = {
             "type": "u8"
           },
           {
-            "name": "pad",
-            "type": {
-              "array": [
-                "u8",
-                1
-              ]
-            }
+            "name": "bump",
+            "type": "u8"
           },
           {
             "name": "pool_id",
             "type": "u32"
           },
           {
-            "name": "super_root",
+            "name": "root_slot",
+            "type": "u64"
+          },
+          {
+            "name": "a_global",
+            "type": {
+              "array": [
+                "u8",
+                48
+              ]
+            }
+          },
+          {
+            "name": "sha256_root",
             "type": {
               "array": [
                 "u8",
@@ -6548,12 +7752,17 @@ export const AUDREN_ANCHOR_IDL = {
             }
           },
           {
-            "name": "root_slot",
+            "name": "archived_slot",
             "type": "u64"
           },
           {
-            "name": "archived_slot",
-            "type": "u64"
+            "name": "reserved",
+            "type": {
+              "array": [
+                "u8",
+                16
+              ]
+            }
           }
         ]
       }
@@ -6563,12 +7772,12 @@ export const AUDREN_ANCHOR_IDL = {
     {
       "code": 6000,
       "name": "InvalidInstruction",
-      "msg": "Malformed instruction tag, length, flags, or argument encoding."
+      "msg": "Malformed instruction tag (legacy v1 tags 0x00..=0x0A fail closed), length, flags, or argument encoding."
     },
     {
       "code": 6001,
       "name": "InvalidPda",
-      "msg": "Account address does not match expected PDA derivation."
+      "msg": "Account address does not match expected `audren_pq1_*` PDA derivation."
     },
     {
       "code": 6002,
@@ -6577,63 +7786,63 @@ export const AUDREN_ANCHOR_IDL = {
     },
     {
       "code": 6003,
-      "name": "InvalidLane",
-      "msg": "Invalid or inactive append lane_id (must be sequentially initialized in 0..16)."
+      "name": "InvalidTree",
+      "msg": "Invalid or uninitialized unified `TreeState` account."
     },
     {
       "code": 6004,
-      "name": "SubtreePageFull",
-      "msg": "Active SubtreePage has reached 256 note commitments."
+      "name": "BundlePageFull",
+      "msg": "Active `BundlePage` has reached 318 bundle commitments."
     },
     {
       "code": 6005,
-      "name": "SubtreePageMismatch",
-      "msg": "Provided SubtreePage sequence does not match active lane leaf index."
+      "name": "BundlePageMismatch",
+      "msg": "Provided `BundlePage` sequence does not match active `next_bundle_index`."
     },
     {
       "code": 6006,
       "name": "SubrootPageMismatch",
-      "msg": "Provided SubtreeRootPage sequence does not match finalized subtree index."
+      "msg": "Provided `SubrootPage` sequence does not match active `subroot_count`."
     },
     {
       "code": 6007,
       "name": "InvalidRootRing",
-      "msg": "Root ring selector must be 0 (slot ring) or 1 (epoch ring)."
+      "msg": "Root ring selector must be 0 (`slot_ring`) or 1 (`epoch_ring`)."
     },
     {
       "code": 6008,
       "name": "RootIndexOutOfBounds",
-      "msg": "Referenced GlobalRootHistory ring index is out of bounds or unpopulated."
+      "msg": "Referenced `GlobalRootHistory` ring index is out of bounds or unpopulated."
     },
     {
       "code": 6009,
       "name": "RootHistoryMismatch",
-      "msg": "Referenced GlobalRootHistory account is uninitialized, corrupted, or belongs to another pool."
+      "msg": "Referenced `GlobalRootHistory` account is uninitialized, corrupted, or belongs to another pool."
     },
     {
       "code": 6010,
       "name": "ProofVerificationFailed",
-      "msg": "BN254 Groth16 proof verification or ctx_hash binding failed."
+      "msg": "BLS12-381 Groth16 proof verification or `ctx_hash` binding failed."
     },
     {
       "code": 6011,
       "name": "InvalidVkId",
-      "msg": "Verifying key identifier is unsupported."
+      "msg": "Verifying key identifier is unsupported or retired."
     },
     {
       "code": 6012,
       "name": "NullifierAlreadyUsed",
-      "msg": "NullifierPDA already exists (note already spent)."
+      "msg": "`NullifierPDA` already exists (note already spent)."
     },
     {
       "code": 6013,
       "name": "PoseidonFailed",
-      "msg": "Solana sol_poseidon BN254 syscall returned an error."
+      "msg": "In-program Poseidon2(t=3) BLS12-381 compression or canonical Fr check failed."
     },
     {
       "code": 6014,
       "name": "SlippageExceeded",
-      "msg": "Measured net vault output is zero or below min_amount_out after fees."
+      "msg": "Measured net vault output is zero or below `min_amount_out` after fees."
     },
     {
       "code": 6015,
@@ -6643,72 +7852,72 @@ export const AUDREN_ANCHOR_IDL = {
     {
       "code": 6016,
       "name": "Overflow",
-      "msg": "Checked integer arithmetic overflow or tree capacity exceeded."
+      "msg": "Checked integer arithmetic overflow or forest capacity exceeded."
     },
     {
       "code": 6017,
       "name": "InsufficientVaultBalance",
-      "msg": "Custody vault or LaneRentVault holds insufficient balance (or OpenPage payer_deficit exceeds max_payer_deficit)."
+      "msg": "Custody vault or `RentVault` holds insufficient balance (or `OpenPage` `payer_deficit` exceeds `max_payer_deficit`)."
     },
     {
       "code": 6018,
       "name": "MemoPageFull",
-      "msg": "Active MemoPage has reached 96 note entries."
+      "msg": "Active `MemoPage` has reached 80 note entries."
     },
     {
       "code": 6019,
       "name": "MemoPageMismatch",
-      "msg": "Provided MemoPage sequence does not match active lane leaf index."
+      "msg": "Provided `MemoPage` sequence does not match active `next_memo_index`."
     },
     {
       "code": 6020,
       "name": "InvalidTokenAccount",
-      "msg": "Invalid SPL / Token-2022 mint, canonical custody/escrow ATA, delegate, close_authority, or TLV extension."
+      "msg": "Invalid SPL / Token-2022 mint, canonical custody/escrow ATA, delegate, `close_authority`, or TLV extension."
     },
     {
       "code": 6021,
       "name": "ForbiddenRouterAccount",
-      "msg": "Forbidden Audren custody, program, or relayer fee account smuggled into router_accounts."
+      "msg": "Forbidden Audren custody, program, or relayer fee account smuggled into `router_accounts`."
     },
     {
       "code": 6022,
       "name": "EscrowNotDrained",
-      "msg": "External DeFi CPI did not spend input or left unconsumed input exceeding the 10 bps dust cap (set EXEC_FLAG_REFUND_LEFTOVER for lossless partial-fill refunds)."
+      "msg": "External DeFi CPI did not spend input or left unconsumed input exceeding the 10 bps dust cap (set `EXEC_FLAG_REFUND_LEFTOVER` for lossless partial-fill refunds)."
     },
     {
       "code": 6023,
       "name": "NullifierPageFull",
-      "msg": "Active NullifierPage has reached 600 nullifier prefixes."
+      "msg": "Active `NullifierPage` has reached 600 nullifier prefixes."
     },
     {
       "code": 6024,
       "name": "NullifierPageMismatch",
-      "msg": "Provided NullifierPage sequence does not match active lane nf_count."
+      "msg": "Provided `NullifierPage` sequence does not match active `nf_count`."
     },
     {
       "code": 6025,
       "name": "InvalidEscrowShard",
-      "msg": "Escrow shard index must be in 0..16."
+      "msg": "Escrow shard index must be in `0..16`."
     },
     {
       "code": 6026,
       "name": "InvalidFieldElement",
-      "msg": "32-byte input is not a canonical BN254 scalar (< Fr modulus)."
+      "msg": "32-byte input is not a canonical BLS12-381 scalar (`< Fr` modulus)."
     },
     {
       "code": 6027,
       "name": "PoolPaused",
-      "msg": "Pool is paused (PAUSE_SOFT allows full exits & OpenPage) or cryptographically hard-frozen (PAUSE_HARD_FREEZE blocks all spends including full exits)."
+      "msg": "Pool is paused (`PAUSE_SOFT` allows full exits & `OpenPage`) or cryptographically hard-frozen (`PAUSE_HARD_FREEZE` blocks all spends including full exits)."
     },
     {
       "code": 6028,
       "name": "Unauthorized",
-      "msg": "Required authority or guardian signer is missing, renounced, or mismatched."
+      "msg": "Required authority, upgrade authority, or guardian signer is missing, renounced, or mismatched."
     },
     {
       "code": 6029,
       "name": "PageSeqOutOfRange",
-      "msg": "OpenPage sequence exceeds allowed lookahead bound (cur_seq, or cur_seq + 1 only at >= 90% occupancy: Subtree >= 230/256, Subroot >= 280/300, Memo >= 86/96, Nullifier >= 540/600; cur_seq + 2 rejected)."
+      "msg": "`OpenPage` sequence exceeds allowed lookahead bound (`cur_seq`, or `cur_seq + 1` once occupancy reaches per-page threshold: Bundle 286/318, Sibling 47/53, Subroot 286/318, Memo 72/80, KemEnvelope 6/9, Nullifier 540/600; `cur_seq + 2` rejected)."
     },
     {
       "code": 6030,
@@ -6718,17 +7927,57 @@ export const AUDREN_ANCHOR_IDL = {
     {
       "code": 6031,
       "name": "EscrowAuthorityAltered",
-      "msg": "Target CPI altered swap_escrow owner, data length, or drained lamports."
+      "msg": "Target CPI altered `swap_escrow` owner, data length, or drained lamports."
     },
     {
       "code": 6032,
       "name": "EscrowAccountAltered",
-      "msg": "Target CPI altered an escrow token account owner, delegate, close_authority, TLV, or size."
+      "msg": "Target CPI altered an escrow token account owner, delegate, `close_authority`, TLV, or size."
     },
     {
       "code": 6033,
       "name": "OutflowCapExceeded",
-      "msg": "Public withdrawal or ExecViaEscrow input outflow exceeded the mint's active VaultGuard rolling token-bucket cap or per-transaction cap."
+      "msg": "Public withdrawal or `ExecViaEscrow` input outflow exceeded the mint's active `VaultGuard` rolling token-bucket cap or per-transaction cap."
+    },
+    {
+      "code": 6034,
+      "name": "PoolFull",
+      "msg": "Unified height-26 Regular Redundant Binary Forest has reached `MAX_BUNDLES` (100,663,295 bundles)."
+    },
+    {
+      "code": 6035,
+      "name": "SiblingPageFull",
+      "msg": "Active `SiblingPage` has reached 53 verified `SiblingRecord`s."
+    },
+    {
+      "code": 6036,
+      "name": "SiblingPageMismatch",
+      "msg": "Provided `SiblingPage` sequence does not match active `next_sibling_index`."
+    },
+    {
+      "code": 6037,
+      "name": "KemPageFull",
+      "msg": "Active `KemEnvelopePage` has reached 9 X-Wing (`1,120 B`) capsules."
+    },
+    {
+      "code": 6038,
+      "name": "KemPageMismatch",
+      "msg": "Provided `KemEnvelopePage` sequence does not match active `next_kem_index`."
+    },
+    {
+      "code": 6039,
+      "name": "TimelockActive",
+      "msg": "A timelocked governance action is pending or its ETA slot has not been reached."
+    },
+    {
+      "code": 6040,
+      "name": "TimelockMismatch",
+      "msg": "Executed governance action does not match the queued timelock kind or SHA-256 action hash."
+    },
+    {
+      "code": 6041,
+      "name": "InvalidKemBinding",
+      "msg": "X-Wing KEM capsule `kem_id = SHA-256(\"audren/pq1/kem_id\" || kem_ct)` does not match the memo header `ephemeral_pk[32]` binding."
     }
   ]
 } as const;

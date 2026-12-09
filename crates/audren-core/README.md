@@ -1,18 +1,19 @@
-# `audren-core`
+# `audren-core` (`crates/audren-core`)
 
-Zero-dependency `#![no_std]` single source of truth for the Audren v1 (`PROTOCOL_VERSION = 1`) wire protocol, shared directly between the on-chain sBPFv3 program (`program/`), the Rust SDK (`crates/client/`), and the IDL generator (`idl/generate-idl.py`).
+`#![no_std]`, zero-dependency Single Source of Truth (SSOT) for Audren v2 (`PROTOCOL_VERSION = 2`, release `2.0.0`) wire layouts, 18 canonical `audren_pq1_*` PDA seeds, 14 fixed-size `AUDQ*` accounts (`<= 10,240 B`), 10 instruction tags (`0x10..=0x19`), tight CU limit constants, `audren/pq1/*` domain separators, and 42 `AudrenError` codes (`6000..=6041`).
 
-## Module Map
+> **Cryptographic Posture:** Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality for supported recipient memos, and classical BLS12-381 spend soundness.
 
-- **`src/lib.rs`** — `PROTOCOL_VERSION = 1`, `AUDREN_PROGRAM_ID`, all 15 canonical PDA seeds (`audren_*`, incl. `ROOT_CHECKPOINT_SEED = b"audren_root_cp"`), 13 calibrated tight `CU_LIMIT_*` budgets (incl. `CU_LIMIT_ARCHIVE_ROOT = 35_000`), Poseidon `DOMAIN_*` constants, and 34 `AudrenError` codes (`6000..=6033`).
-- **`src/layout.rs`** — Exact fixed byte lengths, 8-byte ASCII magics (`AUD1*`), dynamic memo magics (`DYN_MEMO_MAGIC` `AUD1DYN1`, `DYN_REFUND_MAGIC` `AUD1RFD1`), and field offsets for all 11 zero-`realloc` accounts (`PoolState` `128 B`, `LaneRentVault` `16 B`, `LaneTreeState` `1,824 B`, `SubtreePage` `8,256 B`, `SubtreeRootPage` `9,664 B`, `MemoPage` `10,240 B`, `NullifierPage` `9,664 B`, `GlobalRootHistory` `10,216 B`, `PoolGuardian` `64 B`, `VaultGuard` `96 B`, `RootCheckpoint` `64 B` `AUD1CP01`) plus `106 B` SoA memo entry layout (`34 B` header/AAD + `72 B` ciphertext).
-- **`src/instruction.rs`** — All 11 instruction tags (`TAG_*`, `0x00..=0x0A`, incl. `TAG_ARCHIVE_ROOT = 0x0A`), flag & mode bitmasks (`DEPOSIT_FLAG_*` incl. `DEPOSIT_FLAG_SEPARATE_RENT_PAYER = 1 << 4` & `DEPOSIT_FLAG_DYNAMIC_MEMO = 1 << 5`, `ASSET_MODE_*`, `WITHDRAW_FLAG_UNWRAP_WSOL`, `EXEC_FLAG_FEE_ON_OUTPUT`, `EXEC_FLAG_REFUND_LEFTOVER`, `EXEC_FLAG_ZERO_OUTPUT`, `EXEC_FLAG_NATIVE_SOL_IN`, `EXEC_FLAG_EXTENDED`, `EXEC_EXT_FLAG_NATIVE_SOL_OUT`, `EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS`, `PAUSE_OPEN`/`PAUSE_SOFT`/`PAUSE_HARD_FREEZE`, `UPDATE_POOL_*`, `OPEN_PAGE_*`), `ARCHIVE_ROOT_DATA_LEN` (`38`) / `ARCHIVE_ROOT_WIRE_LEN` (`39`), `GROTH16_PROOF_LEN`, `VK_ID_DEFAULT`, and SHA-256 transcript/KDF domain separators (`ASSET_ID_DOMAIN`, `CTX_DOMAIN*`, `KDF_DOMAIN*`, `KDF_DOMAIN_REFUND_*`, `SOUNDNESS_CANARY_DOMAIN`). Full instruction payload byte offsets and trailing account contracts live in [`docs/WIRE_STABILITY.md`](../../docs/WIRE_STABILITY.md), [`program/src/lib.rs`](../../program/src/lib.rs), [`crates/client/src/instructions.rs`](../client/src/instructions.rs), and [`idl/audren.codama.json`](../../idl/audren.codama.json).
+## Modules
 
-## Downstream Sync Checklist
+- `src/lib.rs` — `PROTOCOL_VERSION = 2`, 18 `*_SEED` (`audren_pq1_*`) constants, unified `H = 26` forest dimensions (`FOREST_HEIGHT = 26`, `TOTAL_PEAKS = 52`, `TOTAL_PUBLIC_INPUTS = 69`), `XWING_PK_LEN = 1216`, `XWING_CT_LEN = 1120`, `GROTH16_PROOF_LEN = 192`, calibrated `CU_LIMIT_*` constants, `DOMAIN_*` constants, and `AudrenError` (`6000..=6041`).
+- `src/layout.rs` — Exact byte lengths and field offsets for all 14 `AUDQ*` accounts (`PoolState`, `RentVault`, `TreeState`, `BundlePage`, `SiblingPage`, `SubrootPage`, `MemoPage`, `KemEnvelopePage`, `KemKeyRegistry`, `NullifierPage`, `GlobalRootHistory`, `PoolGuardian`, `VaultGuard`, `RootCheckpoint`).
+- `src/instruction.rs` — Instruction tags `0x10..=0x19`, additive fail-closed flags, `UpdatePoolAction` (`0..=9` incl. `RotateVk = 9`), `TIMELOCK_KIND_*`, `OpenPageKind`, and `audren/pq1/*` domain strings.
+- `src/poseidon2.rs` — HorizenLabs `POSEIDON2_BLS_3_PARAMS` round constants and radix-2^29 BLS12-381 `Fr` tables shared by the `#![no_std]` program and circuit.
 
-Any change to constants, layouts, tags, PDA seeds, or errors in `crates/audren-core/` MUST be propagated and verified before merging:
+## Verification
 
-1. Regenerate IDLs & TypeScript mirrors: `python3 idl/generate-idl.py`.
-2. Sync TypeScript constants (`packages/sdk/src/constants.ts`), decoders, and builders (`packages/sdk/src/`), then rebuild `packages/sdk`.
-3. Sync Rust SDK (`crates/client/`), UniFFI exports (`crates/audren-ffi/` -> `./scripts/build-mobile-sdks.sh bindings`), standalone Gateway ([`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)), bundled Relayer (`apps/relay/`), and Web App (`apps/web/`).
-4. Run `cargo test -p audren-core` and `python3 idl/verify-idl.py` (verifies every constant, offset, tag, seed, and error code across Rust, IDLs, and TypeScript).
+```bash
+cargo test -p audren-core
+python3 idl/verify-idl.py
+```

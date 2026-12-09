@@ -28,6 +28,11 @@ const FORBIDDEN_SNIPPETS = [
   'DepositSol',
   'DepositSpl',
   'audren_v2_',
+  'alt_bn128',
+  'Hermez',
+  'SubtreePage',
+  '17,861',
+  '3,927,280',
   ['Publish', 'Checkpoint'].join(''),
   ['AUD1', 'CK01'].join(''),
   ['audren_', 'ckpt'].join(''),
@@ -119,14 +124,15 @@ async function main() {
   const workerJs = await workerRes.text()
   if (
     !workerJs.includes('wasm_prove_joinsplit') ||
-    !workerJs.includes('wasm_load_pk_compressed') ||
-    !workerJs.includes('?v=1f9c110f') ||
+    !workerJs.includes('wasm_load_pk_uncompressed') ||
+    !workerJs.includes('?v=e7fd40f1') ||
+    !workerJs.includes('?v=4a4eb5d8') ||
     !workerJs.includes('WebAssembly.RuntimeError')
   ) {
     throw new Error('Invalid or stale /wasm/prover-worker.js payload')
   }
   console.log(
-    `Audren v1.7.0 Web UI route, SEO/llms.txt/JSON-LD, WASM (${wasmBytes.byteLength} B), & Web Worker check PASSED (${ROUTES.length} routes + 4 discovery endpoints)`,
+    `Audren v2.0.0 Web UI route, SEO/llms.txt/JSON-LD, WASM (${wasmBytes.byteLength} B), & Web Worker check PASSED (${ROUTES.length} routes + 4 discovery endpoints)`,
   )
 }
 

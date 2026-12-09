@@ -1,6 +1,8 @@
 /**
- * Builders for all 11 Audren v1 instructions (`0x00..=0x0A`) and exact SHA-256 `ctx_hash`
- * transcripts matching `crates/client/src/instructions.rs` and `program/src/lib.rs` bit-for-bit.
+ * Builders for all 10 unified Audren v2 instructions (`0x10..=0x19`), exact SHA-256 `ctx_hash`
+ * transcripts, selective timelock action hashes, zero-crank `OpenPage` planning across all 6 page
+ * kinds, and calibrated Compute Unit budget helpers matching `crates/client/src/instructions.rs`
+ * and `program/src/lib.rs` bit-for-bit.
  */
 
 import { sha256 } from '@noble/hashes/sha2.js';
@@ -10,7 +12,8 @@ import {
   ASSET_MODE_PUBLIC,
   ASSOCIATED_TOKEN_PROGRAM_ID,
   AUDREN_PROGRAM_ID,
-  BN254_FR_MODULUS,
+  BLS12_381_G1_COMPRESSED_LEN,
+  BUNDLES_PER_PAGE,
   CLASSIC_TOKEN_PROGRAM_ID,
   CTX_DOMAIN_EXEC_VIA_ESCROW,
   CTX_DOMAIN_ROUTER_ACCOUNTS,
@@ -19,92 +22,136 @@ import {
   CU_LIMIT_DEPOSIT,
   CU_LIMIT_DEPOSIT_HOOK,
   CU_LIMIT_EXEC_VIA_ESCROW_BASE,
+  CU_LIMIT_INIT_POOL,
   CU_LIMIT_OPEN_PAGE,
+  CU_LIMIT_REGISTER_KEM_KEY,
+  CU_LIMIT_ROTATE_VK,
   CU_LIMIT_TRANSACT_FULL_EXIT,
   CU_LIMIT_TRANSACT_PRIVATE,
   CU_LIMIT_TRANSACT_WITHDRAW,
   CU_LIMIT_TRANSACT_WITHDRAW_HOOK,
   CU_LIMIT_TRIP_SOUNDNESS_CANARY,
-  DEFAULT_ROOT_EPOCH_INTERVAL,
   DEPOSIT_FLAG_DYNAMIC_MEMO,
   DEPOSIT_FLAG_FEE_FROM_AMOUNT,
+  DEPOSIT_FLAG_KEM_CAPSULE,
   DEPOSIT_FLAG_NATIVE_SOL,
+  DEPOSIT_FLAG_NEXT_BUNDLE,
+  DEPOSIT_FLAG_NEXT_KEM,
+  DEPOSIT_FLAG_NEXT_MEMO,
   DEPOSIT_FLAG_SEPARATE_RENT_PAYER,
   DYN_MEMO_HEAD_LEN,
   EPOCH_RING_LEN,
+  EXEC_EXT_CTX_BOUND_MASK,
   EXEC_EXT_FLAG_NATIVE_SOL_OUT,
+  EXEC_EXT_FLAG_NEXT_BUNDLE,
+  EXEC_EXT_FLAG_NEXT_KEM,
+  EXEC_EXT_FLAG_NEXT_SIBLING,
   EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS,
   EXEC_FLAG_EXTENDED,
   EXEC_FLAG_FEE_ON_OUTPUT,
   EXEC_FLAG_NATIVE_SOL_IN,
+  EXEC_FLAG_NEXT_MEMO,
+  EXEC_FLAG_NEXT_NF,
+  EXEC_FLAG_OUT_KEM_CAPSULE,
   EXEC_FLAG_REFUND_LEFTOVER,
   EXEC_FLAG_ZERO_OUTPUT,
   GROTH16_PROOF_LEN,
+  KEMS_PER_PAGE,
   MAX_ROOT_EPOCH_INTERVAL,
-  MAX_VAULT_GUARD_WINDOW_SLOTS,
+  MAX_TIMELOCK_DELAY_SLOTS,
   MAX_TX_CU_LIMIT,
+  MAX_VAULT_GUARD_WINDOW_SLOTS,
   MEMO_CT_LEN,
   MEMO_ENTRY_WIRE_LEN,
   MEMO_NOTES_PER_PAGE,
   NF_PER_PAGE,
   NUM_ESCROW_SHARDS,
-  NUM_LANES,
+  OPEN_PAGE_BUNDLE_LOOKAHEAD_SLOT,
+  OPEN_PAGE_KEM_LOOKAHEAD_SLOT,
+  OPEN_PAGE_KIND_BUNDLE,
+  OPEN_PAGE_KIND_KEM,
   OPEN_PAGE_KIND_MEMO,
   OPEN_PAGE_KIND_NULLIFIER,
+  OPEN_PAGE_KIND_SIBLING,
   OPEN_PAGE_KIND_SUBROOT,
-  OPEN_PAGE_KIND_SUBTREE,
+  OPEN_PAGE_MEMO_LOOKAHEAD_SLOT,
+  OPEN_PAGE_NF_LOOKAHEAD_SLOT,
+  OPEN_PAGE_SIBLING_LOOKAHEAD_SLOT,
+  OPEN_PAGE_SUBROOT_LOOKAHEAD_SLOT,
+  OPEN_PAGE_WIRE_LEN,
   PAUSE_HARD_FREEZE,
   ROOT_RING_EPOCH,
   ROOT_RING_SLOT,
+  SIBLINGS_PER_PAGE,
   SLOT_RING_LEN,
   SOUNDNESS_CANARY_DOMAIN,
   SUBROOTS_PER_PAGE,
-  SUBTREE_LEAVES,
+  SUBROOT_CHUNK_BUNDLES,
   SYSTEM_PROGRAM_ID,
   TAG_ARCHIVE_ROOT,
   TAG_DEPOSIT,
   TAG_EXEC_VIA_ESCROW,
-  TAG_INIT_LANE,
   TAG_INIT_POOL,
-  TAG_INIT_ROOT_HISTORY,
   TAG_OPEN_PAGE,
+  TAG_REGISTER_KEM_KEY,
   TAG_SET_PAUSED,
   TAG_TRANSACT,
   TAG_TRIP_SOUNDNESS_CANARY,
   TAG_UPDATE_POOL,
+  TIMELOCK_ACTION_DOMAIN,
+  TIMELOCK_KIND_ACCEPT_AUTHORITY,
+  TIMELOCK_KIND_LOOSEN_VAULT_GUARD,
+  TIMELOCK_KIND_REDUCE_DELAY,
+  TIMELOCK_KIND_RENOUNCE_AUTHORITY,
+  TIMELOCK_KIND_ROTATE_VK,
+  TIMELOCK_KIND_SET_GUARDIAN,
+  TIMELOCK_KIND_UNPAUSE,
+  TRANSACT_FLAG_NEXT_BUNDLE,
+  TRANSACT_FLAG_NEXT_KEM,
+  TRANSACT_FLAG_NEXT_MEMO,
+  TRANSACT_FLAG_NEXT_NF,
+  TRANSACT_FLAG_NEXT_SIBLING,
   UPDATE_POOL_ACCEPT_AUTHORITY,
+  UPDATE_POOL_CANCEL_TIMELOCK,
   UPDATE_POOL_PARAMS,
   UPDATE_POOL_PROPOSE_AUTHORITY,
+  UPDATE_POOL_QUEUE_TIMELOCK,
   UPDATE_POOL_RENOUNCE_AUTHORITY,
+  UPDATE_POOL_ROTATE_VK,
   UPDATE_POOL_SET_GUARDIAN,
+  UPDATE_POOL_SET_TIMELOCK_DELAY,
   UPDATE_POOL_SET_VAULT_GUARD,
-  VK_ID_DEFAULT,
   WITHDRAW_FLAG_UNWRAP_WSOL,
   WSOL_MINT,
+  XWING_CT_LEN,
 } from './constants.js';
-import { MAX_LEAVES_PER_LANE } from './layout.js';
+import { deriveRefundBlinding } from './crypto.js';
+import type { TreeState } from './layout.js';
 import {
   base58Encode,
-  deriveAssociatedTokenAddressSync,
+  deriveBundlePdaSync,
   deriveEscrowPdaSync,
   deriveGuardianPdaSync,
-  deriveLanePdaSync,
-  deriveLaneRentVaultPdaSync,
+  deriveKemKeyRegistryPdaSync,
+  deriveKemPdaSync,
   deriveMemoPdaSync,
   deriveNfPagePdaSync,
   deriveNullifierPdaSync,
   derivePoolPdaSync,
+  deriveRentVaultPdaSync,
   deriveRootCheckpointPdaSync,
   deriveRootsPdaSync,
+  deriveSiblingPdaSync,
   deriveSubrootPdaSync,
-  deriveSubtreePdaSync,
+  deriveTreePdaSync,
   deriveUnwrapPdaSync,
   deriveVaultAuthPdaSync,
   deriveVaultGuardPdaSync,
   toPubkeyBytes,
 } from './pda.js';
-import { bytes32ToFrMasked, frToBeBytes, isCanonicalFr, maskToFrBe } from './poseidon.js';
-import { prepareEscrowAccountsForAudren, type RouterAccountMeta } from './swap.js';
+import { bytes32ToFrMasked, isCanonicalFr, maskToFrBe } from './poseidon.js';
+import type { RouterAccountMeta } from './swap.js';
+import { computeKemKeyHash, validateXWingPublicKey } from './xwing.js';
 
 const utf8Encoder = new TextEncoder();
 
@@ -114,11 +161,31 @@ export interface AudrenInstruction {
   data: Uint8Array;
 }
 
-export interface EscrowTokenLeg {
-  mint: string;
-  vaultAta?: string;
-  escrowAta?: string;
-  tokenProgram?: string;
+export interface ExecViaEscrowOptions {
+  feeOnOutput?: boolean;
+  refundLeftover?: boolean;
+  zeroOutput?: boolean;
+  nativeSolIn?: boolean;
+  nativeSolOut?: boolean;
+  separateHookAccounts?: boolean;
+}
+
+export interface ExecCtxWritableAccounts {
+  payer?: string | Uint8Array | null;
+  escrowInAta?: string | Uint8Array | null;
+  escrowOutAta?: string | Uint8Array | null;
+  vaultInAta?: string | Uint8Array | null;
+  vaultOutAta?: string | Uint8Array | null;
+  extraWritable?: ReadonlyArray<string | Uint8Array>;
+}
+
+export interface TransactPublicOutflow {
+  mint: string | Uint8Array;
+  vaultAta: string | Uint8Array;
+  tokenProgram?: string | Uint8Array;
+  recipient: string | Uint8Array;
+  relayerFeeRecipient?: string | Uint8Array;
+  unwrapWsol?: boolean;
 }
 
 export type UpdatePoolAction =
@@ -126,6 +193,7 @@ export type UpdatePoolAction =
       kind: 'params';
       noteRentFee: bigint;
       nfRentFee: bigint;
+      kemRentFee: bigint;
     }
   | {
       kind: 'proposeAuthority';
@@ -139,8 +207,8 @@ export type UpdatePoolAction =
     }
   | {
       kind: 'setGuardian';
-      /** 32-byte guardian pubkey (`SYSTEM_PROGRAM_ID` / all-zero disables the guardian). */
       guardian: string | Uint8Array;
+      rentPayer?: string | Uint8Array | null;
     }
   | {
       kind: 'setVaultGuard';
@@ -150,6 +218,24 @@ export type UpdatePoolAction =
       windowSlots: bigint;
       maxSingleTx: bigint;
       resetUsed?: boolean;
+      rentPayer?: string | Uint8Array | null;
+    }
+  | {
+      kind: 'setTimelockDelay';
+      newDelaySlots: bigint;
+    }
+  | {
+      kind: 'queueTimelock';
+      timelockKind: number;
+      actionHash: Uint8Array;
+    }
+  | {
+      kind: 'cancelTimelock';
+      asGuardian?: boolean;
+    }
+  | {
+      kind: 'rotateVk';
+      newVkId: number;
     };
 
 function concat(...parts: Uint8Array[]): Uint8Array {
@@ -198,10 +284,22 @@ function assertU64(n: bigint, label: string): void {
   }
 }
 
-function assertLaneId(n: number, label = 'laneId'): void {
-  if (!Number.isInteger(n) || n < 0 || n >= NUM_LANES) {
-    throw new RangeError(`${label} must be an integer in 0..${NUM_LANES - 1}, got ${n}`);
+function assertU64OrSafeInt(v: bigint | number, label: string): bigint {
+  if (typeof v === 'bigint') {
+    assertU64(v, label);
+    return v;
   }
+  if (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) {
+    return BigInt(v);
+  }
+  throw new RangeError(`${label} must be a non-negative safe integer or u64 bigint, got ${String(v)}`);
+}
+
+function assertNonNegativeSafeInt(v: number, label: string): number {
+  if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 0) {
+    throw new RangeError(`${label} must be a non-negative safe integer, got ${String(v)}`);
+  }
+  return v;
 }
 
 function assertEscrowShard(n: number): void {
@@ -210,7 +308,7 @@ function assertEscrowShard(n: number): void {
   }
 }
 
-function assertRootRing(rootRingKind: number, rootRingIdx: number): void {
+export function validateRootRing(rootRingKind: number, rootRingIdx: number): void {
   if (rootRingKind === ROOT_RING_SLOT) {
     if (!Number.isInteger(rootRingIdx) || rootRingIdx < 0 || rootRingIdx >= SLOT_RING_LEN) {
       throw new RangeError(
@@ -226,15 +324,6 @@ function assertRootRing(rootRingKind: number, rootRingIdx: number): void {
   } else {
     throw new RangeError(
       `rootRingKind must be ROOT_RING_SLOT (${ROOT_RING_SLOT}) or ROOT_RING_EPOCH (${ROOT_RING_EPOCH}), got ${rootRingKind}`,
-    );
-  }
-}
-
-function assertRootEpochInterval(n: bigint): void {
-  assertU64(n, 'rootEpochInterval');
-  if (n < 1n || n > MAX_ROOT_EPOCH_INTERVAL) {
-    throw new RangeError(
-      `rootEpochInterval must be in 1..=${MAX_ROOT_EPOCH_INTERVAL}, got ${n}`,
     );
   }
 }
@@ -266,12 +355,6 @@ function isAllZero32(b: Uint8Array): boolean {
   return true;
 }
 
-function assertUint8Array(bytes: Uint8Array, label: string): void {
-  if (!(bytes instanceof Uint8Array)) {
-    throw new RangeError(`${label} must be a Uint8Array, got ${String(bytes)}`);
-  }
-}
-
 function assertLen(bytes: Uint8Array, expected: number, label: string): void {
   if (!(bytes instanceof Uint8Array) || bytes.byteLength !== expected) {
     throw new RangeError(
@@ -280,373 +363,176 @@ function assertLen(bytes: Uint8Array, expected: number, label: string): void {
   }
 }
 
-function assertU64OrSafeInt(v: bigint | number, label: string): bigint {
-  if (typeof v === 'bigint') {
-    if (v < 0n || v > U64_MAX) {
-      throw new RangeError(`${label} must be a u64 bigint in 0..=2^64-1, got ${String(v)}`);
-    }
-    return v;
-  }
-  if (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) {
-    return BigInt(v);
-  }
-  throw new RangeError(
-    `${label} must be a non-negative safe integer or u64 bigint, got ${String(v)}`,
-  );
+function bytesEqual32(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== 32 || b.byteLength !== 32) return false;
+  let diff = 0;
+  for (let i = 0; i < 32; i++) diff |= a[i]! ^ b[i]!;
+  return diff === 0;
 }
 
-function assertNonNegativeSafeInt(v: number, label: string): number {
-  if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 0) {
-    throw new RangeError(`${label} must be a non-negative safe integer, got ${String(v)}`);
-  }
-  return v;
+function popcount3(mask: number): number {
+  return (mask & 1) + ((mask >>> 1) & 1) + ((mask >>> 2) & 1);
 }
 
 function pubkeyToB58(pk: string | Uint8Array): string {
   return base58Encode(toPubkeyBytes(pk));
 }
 
-function bytesEqual32(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.byteLength !== 32 || b.byteLength !== 32) return false;
-  for (let i = 0; i < 32; i++) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
-}
-
 function divCeil(a: bigint, b: bigint): bigint {
   return (a + b - 1n) / b;
 }
 
-/** Deterministic per-note `LaneRentVault` fee matching `deterministic_note_rent_fee` on-chain. */
-export function deterministicNoteRentFee(
-  poolNoteRentFeeCap: bigint,
-  subRent: bigint,
-  srRent: bigint,
-  memoRent: bigint,
-): bigint {
-  assertU64(poolNoteRentFeeCap, 'poolNoteRentFeeCap');
-  assertU64(subRent, 'subRent');
-  assertU64(srRent, 'srRent');
-  assertU64(memoRent, 'memoRent');
-  const live =
-    divCeil(subRent > 0n ? subRent : 1n, BigInt(SUBTREE_LEAVES)) +
-    divCeil(srRent > 0n ? srRent : 1n, BigInt(SUBTREE_LEAVES * SUBROOTS_PER_PAGE)) +
-    divCeil(memoRent > 0n ? memoRent : 1n, BigInt(MEMO_NOTES_PER_PAGE));
-  return poolNoteRentFeeCap < live ? poolNoteRentFeeCap : live;
+function boundExtFlags(options?: ExecViaEscrowOptions): number {
+  return (
+    (options?.nativeSolOut ? EXEC_EXT_FLAG_NATIVE_SOL_OUT : 0) |
+    (options?.separateHookAccounts ? EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS : 0)
+  );
 }
 
-export interface PageRolloverPlan {
-  outSubSeq: number;
-  outRootSeq: number;
-  outMemoSeq: number;
-  nfPageSeq: number;
-  nextSubSeq?: number;
-  nextRootSeq?: number;
-  nextMemoSeq?: number;
-  nextNfSeq?: number;
+function boundExecFlags(options: ExecViaEscrowOptions | undefined, hasOutKem: boolean): number {
+  return (
+    (hasOutKem ? EXEC_FLAG_OUT_KEM_CAPSULE : 0) |
+    (options?.feeOnOutput ? EXEC_FLAG_FEE_ON_OUTPUT : 0) |
+    (options?.refundLeftover ? EXEC_FLAG_REFUND_LEFTOVER : 0) |
+    (options?.zeroOutput ? EXEC_FLAG_ZERO_OUTPUT : 0) |
+    (options?.nativeSolIn ? EXEC_FLAG_NATIVE_SOL_IN : 0)
+  );
 }
 
-/**
- * Compute primary page sequences and atomic rollover page sequences matching
- * `append_leaf_and_memo` and `append_nullifier_prefix` in `program/src/lib.rs` byte-for-byte.
- *
- * @remarks Returns `number` fields in `PageRolloverPlan` for JSON ergonomics. Wrap values with
- * `BigInt(...)` when forwarding them into instruction builders (`buildDepositInstruction`,
- * `buildTransactInstruction`, `buildExecViaEscrowInstruction`) or PDA derivations, which require `bigint`.
- */
-export function computePageRollovers(params: {
-  leafCount: bigint | number;
-  outputCount: number;
-  nfCount: bigint | number;
-  spentNullifiers: number;
-}): PageRolloverPlan {
-  if (!params || typeof params !== 'object') {
-    throw new RangeError('computePageRollovers params must be an object');
-  }
-  const leafCount = assertU64OrSafeInt(params.leafCount, 'leafCount');
-  const nfCount = assertU64OrSafeInt(params.nfCount, 'nfCount');
-  const outputCount = assertNonNegativeSafeInt(params.outputCount, 'outputCount');
-  const spentNullifiers = assertNonNegativeSafeInt(params.spentNullifiers, 'spentNullifiers');
+// =============================================================================
+// Selective Timelock Action Hashes
+// =============================================================================
 
-  const subSize = BigInt(SUBTREE_LEAVES);
-  const srSize = BigInt(SUBROOTS_PER_PAGE);
-  const memoSize = BigInt(MEMO_NOTES_PER_PAGE);
-  const nfSize = BigInt(NF_PER_PAGE);
+const TIMELOCK_ACTION_DOMAIN_BYTES = utf8Encoder.encode(TIMELOCK_ACTION_DOMAIN);
 
-  const outSubSeqBig = leafCount / subSize;
-  const outRootSeqBig = outSubSeqBig / srSize;
-  const outMemoSeqBig = leafCount / memoSize;
-  const nfPageSeqBig = nfCount / nfSize;
-
-  const plan: PageRolloverPlan = {
-    outSubSeq: Number(outSubSeqBig),
-    outRootSeq: Number(outRootSeqBig),
-    outMemoSeq: Number(outMemoSeqBig),
-    nfPageSeq: Number(nfPageSeqBig),
-  };
-
-  if (outputCount > 0) {
-    const lastLeaf = leafCount + BigInt(outputCount - 1);
-    const lastSubSeqBig = lastLeaf / subSize;
-    const lastRootSeqBig = lastSubSeqBig / srSize;
-    const lastMemoSeqBig = lastLeaf / memoSize;
-    if (lastSubSeqBig > outSubSeqBig) plan.nextSubSeq = Number(lastSubSeqBig);
-    if (lastRootSeqBig > outRootSeqBig) plan.nextRootSeq = Number(lastRootSeqBig);
-    if (lastMemoSeqBig > outMemoSeqBig) plan.nextMemoSeq = Number(lastMemoSeqBig);
-  }
-
-  if (spentNullifiers > 0) {
-    const lastNf = nfCount + BigInt(spentNullifiers - 1);
-    const lastNfSeqBig = lastNf / nfSize;
-    if (lastNfSeqBig > nfPageSeqBig) plan.nextNfSeq = Number(lastNfSeqBig);
-  }
-
-  return plan;
+export function timelockHashUnpause(
+  poolId: number,
+  targetPause: number,
+  programId: string | Uint8Array = AUDREN_PROGRAM_ID,
+): Uint8Array {
+  assertU8(targetPause, 'targetPause');
+  return sha256(
+    concat(
+      TIMELOCK_ACTION_DOMAIN_BYTES,
+      toPubkeyBytes(programId),
+      u32le(poolId, 'poolId'),
+      new Uint8Array([TIMELOCK_KIND_UNPAUSE, targetPause]),
+    ),
+  );
 }
 
-/** Auto-`OpenPage` proactive pre-open thresholds (`>= 90%` full, matching on-chain `OpenPage` bounds). */
-export const AUTO_OPEN_SUBTREE_REM_THRESHOLD = 26;
-export const AUTO_OPEN_MEMO_REM_THRESHOLD = 10;
-export const AUTO_OPEN_NF_REM_THRESHOLD = 60;
-export const AUTO_OPEN_SUBROOT_SLOT_THRESHOLD = 280;
-
-export interface AutoOpenPageTarget {
-  pageKind: number;
-  pageSeq: bigint;
-  pda: string;
-  /** `true` for mandatory rollover pages required by the tx; `false` for proactive `>= 90%` lookaheads (pass `maxPayerDeficit: 0n`). */
-  mandatory: boolean;
-}
-
-/**
- * Zero-crank Auto-`OpenPage` planner: returns every idempotent `OpenPage` (`Tag 2`) target
- * required for a lane when it is at an exact rollover boundary (`mandatory: true`) OR `>= 90%` full
- * (`mandatory: false`: `subRem <= 26`, `memoRem <= 10`, `nfRem <= 60`, `subrootSlot >= 280`) and
- * the target page PDA is not present in `existingPages`.
- */
-export function planAutoOpenPages(params: {
-  programId?: string;
-  poolId?: number;
-  laneId: number;
-  nextLeaf: bigint | number;
-  nfCount: bigint | number;
-  numOutputs: number;
-  numNfs: number;
-  existingPages?: ReadonlySet<string> | ReadonlyArray<string>;
-}): AutoOpenPageTarget[] {
-  if (!params || typeof params !== 'object') {
-    throw new RangeError('planAutoOpenPages params must be an object');
-  }
-  const poolId = params.poolId ?? 0;
-  assertU32(poolId, 'poolId');
-  assertLaneId(params.laneId, 'laneId');
-  const nextLeaf = assertU64OrSafeInt(params.nextLeaf, 'nextLeaf');
-  const nfCount = assertU64OrSafeInt(params.nfCount, 'nfCount');
-  const numOutputs = assertNonNegativeSafeInt(params.numOutputs, 'numOutputs');
-  const numNfs = assertNonNegativeSafeInt(params.numNfs, 'numNfs');
-  const programId = params.programId ?? AUDREN_PROGRAM_ID;
-
-  const existing: ReadonlySet<string> | null =
-    params.existingPages === undefined
-      ? null
-      : params.existingPages instanceof Set
-        ? params.existingPages
-        : new Set(params.existingPages);
-
-  const targets: AutoOpenPageTarget[] = [];
-  const seenIdx = new Map<string, number>();
-  const addCandidate = (pageKind: number, pageSeq: bigint, pda: string, mandatory: boolean) => {
-    if (existing?.has(pda)) return;
-    const prevIdx = seenIdx.get(pda);
-    if (prevIdx !== undefined) {
-      if (mandatory) targets[prevIdx]!.mandatory = true;
-      return;
-    }
-    seenIdx.set(pda, targets.length);
-    targets.push({ pageKind, pageSeq, pda, mandatory });
-  };
-
-  if (numOutputs > 0 && nextLeaf < MAX_LEAVES_PER_LANE) {
-    const subSize = BigInt(SUBTREE_LEAVES);
-    const srSize = BigInt(SUBROOTS_PER_PAGE);
-    const memoSize = BigInt(MEMO_NOTES_PER_PAGE);
-    const maxSubPages = MAX_LEAVES_PER_LANE / subSize;
-    const maxSrPages = divCeil(maxSubPages, srSize);
-    const maxMemoPages = divCeil(MAX_LEAVES_PER_LANE, memoSize);
-
-    const curSubSeq = nextLeaf / subSize;
-    const subUsed = Number(nextLeaf % subSize);
-    const subRem = SUBTREE_LEAVES - subUsed;
-    if (curSubSeq > 0n && subUsed === 0) {
-      addCandidate(
-        OPEN_PAGE_KIND_SUBTREE,
-        curSubSeq,
-        deriveSubtreePdaSync(poolId, params.laneId, curSubSeq, programId).address,
-        true,
-      );
-    }
-    const subMandatoryNext = subRem < numOutputs;
-    if (subMandatoryNext || subRem <= AUTO_OPEN_SUBTREE_REM_THRESHOLD) {
-      const nextSubSeq = curSubSeq + 1n;
-      if (nextSubSeq < maxSubPages) {
-        addCandidate(
-          OPEN_PAGE_KIND_SUBTREE,
-          nextSubSeq,
-          deriveSubtreePdaSync(poolId, params.laneId, nextSubSeq, programId).address,
-          subMandatoryNext,
-        );
-      }
-    }
-
-    const curRootSeq = curSubSeq / srSize;
-    const subrootSlot = Number(curSubSeq % srSize);
-    if (curRootSeq > 0n && subrootSlot === 0) {
-      addCandidate(
-        OPEN_PAGE_KIND_SUBROOT,
-        curRootSeq,
-        deriveSubrootPdaSync(poolId, params.laneId, curRootSeq, programId).address,
-        true,
-      );
-    }
-    // A single transaction appends at most 3 outputs (<< 256), so crossing from SubtreePage #299
-    // into #300 seals #299 into `curRootSeq` and writes leaf 0 of #300 without touching `curRootSeq + 1`.
-    // `curRootSeq + 1` is therefore proactive at `subrootSlot >= 280` (and becomes mandatory at `subrootSlot === 0`).
-    if (subrootSlot >= AUTO_OPEN_SUBROOT_SLOT_THRESHOLD) {
-      const nextRootSeq = curRootSeq + 1n;
-      if (nextRootSeq < maxSrPages) {
-        addCandidate(
-          OPEN_PAGE_KIND_SUBROOT,
-          nextRootSeq,
-          deriveSubrootPdaSync(poolId, params.laneId, nextRootSeq, programId).address,
-          false,
-        );
-      }
-    }
-
-    const curMemoSeq = nextLeaf / memoSize;
-    const memoUsed = Number(nextLeaf % memoSize);
-    const memoRem = MEMO_NOTES_PER_PAGE - memoUsed;
-    if (curMemoSeq > 0n && memoUsed === 0) {
-      addCandidate(
-        OPEN_PAGE_KIND_MEMO,
-        curMemoSeq,
-        deriveMemoPdaSync(poolId, params.laneId, curMemoSeq, programId).address,
-        true,
-      );
-    }
-    const memoMandatoryNext = memoRem < numOutputs;
-    if (memoMandatoryNext || memoRem <= AUTO_OPEN_MEMO_REM_THRESHOLD) {
-      const nextMemoSeq = curMemoSeq + 1n;
-      if (nextMemoSeq < maxMemoPages) {
-        addCandidate(
-          OPEN_PAGE_KIND_MEMO,
-          nextMemoSeq,
-          deriveMemoPdaSync(poolId, params.laneId, nextMemoSeq, programId).address,
-          memoMandatoryNext,
-        );
-      }
-    }
-  }
-
-  if (numNfs > 0) {
-    const nfSize = BigInt(NF_PER_PAGE);
-    const curNfSeq = nfCount / nfSize;
-    const nfUsed = Number(nfCount % nfSize);
-    const nfRem = NF_PER_PAGE - nfUsed;
-    if (curNfSeq > 0n && nfUsed === 0) {
-      addCandidate(
-        OPEN_PAGE_KIND_NULLIFIER,
-        curNfSeq,
-        deriveNfPagePdaSync(poolId, params.laneId, curNfSeq, programId).address,
-        true,
-      );
-    }
-    const nfMandatoryNext = nfRem < numNfs;
-    if (nfMandatoryNext || nfRem <= AUTO_OPEN_NF_REM_THRESHOLD) {
-      const nextNfSeq = curNfSeq + 1n;
-      addCandidate(
-        OPEN_PAGE_KIND_NULLIFIER,
-        nextNfSeq,
-        deriveNfPagePdaSync(poolId, params.laneId, nextNfSeq, programId).address,
-        nfMandatoryNext,
-      );
-    }
-  }
-
-  return targets;
-}
-
-/**
- * Build idempotent `OpenPage` (`Tag 2`) pre-instructions returned by `planAutoOpenPages` so
- * wallets and relayers keep lanes provisioned with zero external cranking.
- *
- * Proactive (`!mandatory`) lookahead instructions ALWAYS set `maxPayerDeficit = 0n` so
- * `LaneRentVault` bears 100% of rent and TOCTOU drains revert cleanly instead of debiting `payer`.
- * Pass `includeProactive: false` when `LaneRentVault` is known to be underfunded.
- */
-export function buildAutoOpenPageInstructions(params: {
-  programId?: string;
-  payer: string;
+export function timelockHashLoosenVaultGuard(params: {
   poolId: number;
-  laneId: number;
-  nextLeaf: bigint | number;
-  nfCount: bigint | number;
-  numOutputs: number;
-  numNfs: number;
-  existingPages?: ReadonlySet<string> | ReadonlyArray<string>;
-  includeProactive?: boolean;
-  mandatoryMaxPayerDeficit?: bigint;
-}): AudrenInstruction[] {
-  const includeProactive = params.includeProactive ?? true;
-  const mandatoryMaxPayerDeficit = params.mandatoryMaxPayerDeficit ?? U64_MAX;
-  const targets = planAutoOpenPages({
-    programId: params.programId,
-    poolId: params.poolId,
-    laneId: params.laneId,
-    nextLeaf: params.nextLeaf,
-    nfCount: params.nfCount,
-    numOutputs: params.numOutputs,
-    numNfs: params.numNfs,
-    existingPages: params.existingPages,
-  });
-  return targets
-    .filter((t) => t.mandatory || includeProactive)
-    .map((t) =>
-      buildOpenPageInstruction({
-        programId: params.programId,
-        payer: params.payer,
-        pageKind: t.pageKind,
-        poolId: params.poolId,
-        laneId: params.laneId,
-        pageSeq: t.pageSeq,
-        maxPayerDeficit: t.mandatory ? mandatoryMaxPayerDeficit : 0n,
-      }),
-    );
+  mint: string | Uint8Array;
+  enabled: boolean;
+  maxOutflow: bigint;
+  windowSlots: bigint;
+  maxSingleTx: bigint;
+  resetUsed: boolean;
+  programId?: string | Uint8Array;
+}): Uint8Array {
+  return sha256(
+    concat(
+      TIMELOCK_ACTION_DOMAIN_BYTES,
+      toPubkeyBytes(params.programId ?? AUDREN_PROGRAM_ID),
+      u32le(params.poolId, 'poolId'),
+      new Uint8Array([TIMELOCK_KIND_LOOSEN_VAULT_GUARD]),
+      toPubkeyBytes(params.mint),
+      new Uint8Array([params.enabled ? 1 : 0]),
+      u64le(params.maxOutflow, 'maxOutflow'),
+      u64le(params.windowSlots, 'windowSlots'),
+      u64le(params.maxSingleTx, 'maxSingleTx'),
+      new Uint8Array([params.resetUsed ? 1 : 0]),
+    ),
+  );
 }
 
-/** Convert an `AudrenInstruction` (base58 pubkeys) into a binary `V1Instruction` for `compileV1Message`. */
-export function toV1Instruction(ix: AudrenInstruction): {
-  programId: Uint8Array;
-  accounts: { pubkey: Uint8Array; isSigner: boolean; isWritable: boolean }[];
-  data: Uint8Array;
-} {
-  return {
-    programId: toPubkeyBytes(ix.programId),
-    accounts: ix.accounts.map((a) => ({
-      pubkey: toPubkeyBytes(a.pubkey),
-      isSigner: a.isSigner,
-      isWritable: a.isWritable,
-    })),
-    data: ix.data,
-  };
+export function timelockHashReduceDelay(
+  poolId: number,
+  newDelaySlots: bigint,
+  programId: string | Uint8Array = AUDREN_PROGRAM_ID,
+): Uint8Array {
+  return sha256(
+    concat(
+      TIMELOCK_ACTION_DOMAIN_BYTES,
+      toPubkeyBytes(programId),
+      u32le(poolId, 'poolId'),
+      new Uint8Array([TIMELOCK_KIND_REDUCE_DELAY]),
+      u64le(newDelaySlots, 'newDelaySlots'),
+    ),
+  );
 }
 
-const CU_LIMIT_CREATE_ATA_CLASSIC = 30_000;
-const CU_LIMIT_CREATE_ATA_TOKEN_2022 = 45_000;
-const CU_LIMIT_EXEC_VIA_ESCROW_T22_LEG = 25_000;
-/** Compute Unit cost per failed `find_program_address` bump iteration on Solana (`1,500` CU). */
+export function timelockHashRotateVk(
+  poolId: number,
+  newVkId: number,
+  programId: string | Uint8Array = AUDREN_PROGRAM_ID,
+): Uint8Array {
+  assertU8(newVkId, 'newVkId');
+  return sha256(
+    concat(
+      TIMELOCK_ACTION_DOMAIN_BYTES,
+      toPubkeyBytes(programId),
+      u32le(poolId, 'poolId'),
+      new Uint8Array([TIMELOCK_KIND_ROTATE_VK, newVkId]),
+    ),
+  );
+}
+
+export function timelockHashSetGuardian(
+  poolId: number,
+  newGuardian: string | Uint8Array,
+  programId: string | Uint8Array = AUDREN_PROGRAM_ID,
+): Uint8Array {
+  return sha256(
+    concat(
+      TIMELOCK_ACTION_DOMAIN_BYTES,
+      toPubkeyBytes(programId),
+      u32le(poolId, 'poolId'),
+      new Uint8Array([TIMELOCK_KIND_SET_GUARDIAN]),
+      toPubkeyBytes(newGuardian),
+    ),
+  );
+}
+
+export function timelockHashAcceptAuthority(
+  poolId: number,
+  newAuthority: string | Uint8Array,
+  programId: string | Uint8Array = AUDREN_PROGRAM_ID,
+): Uint8Array {
+  return sha256(
+    concat(
+      TIMELOCK_ACTION_DOMAIN_BYTES,
+      toPubkeyBytes(programId),
+      u32le(poolId, 'poolId'),
+      new Uint8Array([TIMELOCK_KIND_ACCEPT_AUTHORITY]),
+      toPubkeyBytes(newAuthority),
+    ),
+  );
+}
+
+export function timelockHashRenounceAuthority(
+  poolId: number,
+  programId: string | Uint8Array = AUDREN_PROGRAM_ID,
+): Uint8Array {
+  return sha256(
+    concat(
+      TIMELOCK_ACTION_DOMAIN_BYTES,
+      toPubkeyBytes(programId),
+      u32le(poolId, 'poolId'),
+      new Uint8Array([TIMELOCK_KIND_RENOUNCE_AUTHORITY]),
+    ),
+  );
+}
+
+// =============================================================================
+// Calibrated Compute Unit Budget Helpers
+// =============================================================================
+
 export const CU_PER_PDA_BUMP_ITERATION = 1_500;
+export const CU_LIMIT_CREATE_ATA_CLASSIC = 30_000;
+export const CU_LIMIT_CREATE_ATA_TOKEN_2022 = 45_000;
+export const CU_LIMIT_EXEC_VIA_ESCROW_T22_LEG = 30_000;
 
 function nonNegativeInt(n: number | undefined, label = 'count'): number {
   if (n === undefined) return 0;
@@ -656,10 +542,6 @@ function nonNegativeInt(n: number | undefined, label = 'count'): number {
   return Math.trunc(n);
 }
 
-/**
- * Compute extra Compute Unit headroom for non-255 PDA bumps (`sum((255 - bump) * 1_500)`),
- * validating every bump is a `u8` integer in `0..=255` and capping safely at `1,400,000` CU.
- */
 export function computeBumpCuMargin(bumps: readonly number[]): number {
   if (!Array.isArray(bumps)) {
     throw new RangeError('bumps must be an array of u8 integers in 0..=255');
@@ -675,18 +557,35 @@ export function computeBumpCuMargin(bumps: readonly number[]): number {
   return total;
 }
 
-/** Recommended tight Compute Unit limit for standalone or batched `OpenPage` (`Tag 2`) instructions. */
+export function recommendedInitPoolCuLimit(): number {
+  return CU_LIMIT_INIT_POOL;
+}
+
+export function recommendedRegisterKemKeyCuLimit(): number {
+  return CU_LIMIT_REGISTER_KEM_KEY;
+}
+
+export function recommendedArchiveRootCuLimit(): number {
+  return CU_LIMIT_ARCHIVE_ROOT;
+}
+
+export function recommendedTripSoundnessCanaryCuLimit(): number {
+  return CU_LIMIT_TRIP_SOUNDNESS_CANARY;
+}
+
+export function recommendedRotateVkCuLimit(): number {
+  return CU_LIMIT_ROTATE_VK;
+}
+
 export function recommendedOpenPageCuLimit(params?: {
   openPageCount?: number;
   bumps?: readonly number[];
 }): number {
-  const openPages =
-    params?.openPageCount === undefined ? 1 : nonNegativeInt(params.openPageCount);
+  const openPages = params?.openPageCount === undefined ? 1 : nonNegativeInt(params.openPageCount);
   const bumpMargin = params?.bumps !== undefined ? computeBumpCuMargin(params.bumps) : 0;
   return Math.min(MAX_TX_CU_LIMIT, openPages * CU_LIMIT_OPEN_PAGE + bumpMargin);
 }
 
-/** Recommended tight Compute Unit limit for `Deposit` (`Tag 3`) plus any prepended `OpenPage` / ATA setup instructions. */
 export function recommendedDepositCuLimit(params?: {
   hasTransferHook?: boolean;
   openPageCount?: number;
@@ -709,7 +608,6 @@ export function recommendedDepositCuLimit(params?: {
   );
 }
 
-/** Recommended tight Compute Unit limit for `Transact` (`Tag 5`) plus any prepended `OpenPage` / ATA setup instructions. */
 export function recommendedTransactCuLimit(params: {
   assetMode: number;
   outputMask?: number;
@@ -744,7 +642,6 @@ export function recommendedTransactCuLimit(params: {
   );
 }
 
-/** Recommended tight Compute Unit limit for `ExecViaEscrow` (`Tag 6`) plus router CU, optional Token-2022 leg headroom, and any prepended `OpenPage` / ATA setup instructions. */
 export function recommendedExecViaEscrowCuLimit(params?: {
   routerCuLimit?: number;
   hasToken2022Leg?: boolean;
@@ -771,27 +668,357 @@ export function recommendedExecViaEscrowCuLimit(params?: {
   );
 }
 
+// =============================================================================
+// Rent Fee & Unified 6-Page Rollover / Auto-Open Planning
+// =============================================================================
+
 /**
- * Build a canonical SPL Associated Token Account `CreateIdempotent` (`data = [1]`) instruction
- * supporting both Classic SPL Token and SPL Token-2022 mints.
+ * Deterministic `Deposit` (`DEPOSIT_FLAG_FEE_FROM_AMOUNT`) rent fee matching
+ * `program/src/custody.rs::deterministic_deposit_rent_fee` bit-for-bit.
  */
+export function deterministicDepositRentFee(params: {
+  noteRentFeeCap: bigint;
+  kemRentFeeCap: bigint;
+  hasKem: boolean;
+  page10kRent: bigint;
+  memoRent: bigint;
+  kemRent: bigint;
+}): bigint {
+  assertU64(params.noteRentFeeCap, 'noteRentFeeCap');
+  assertU64(params.kemRentFeeCap, 'kemRentFeeCap');
+  assertU64(params.page10kRent, 'page10kRent');
+  assertU64(params.memoRent, 'memoRent');
+  assertU64(params.kemRent, 'kemRent');
+  if (params.noteRentFeeCap === 0n && (!params.hasKem || params.kemRentFeeCap === 0n)) {
+    return 0n;
+  }
+  const p10 = params.page10kRent > 0n ? params.page10kRent : 1n;
+  const mRent = params.memoRent > 0n ? params.memoRent : 1n;
+  const kRent = params.kemRent > 0n ? params.kemRent : 1n;
+  const livePerNote =
+    divCeil(p10, BigInt(BUNDLES_PER_PAGE)) +
+    divCeil(p10, BigInt(SIBLINGS_PER_PAGE)) +
+    divCeil(p10, SUBROOT_CHUNK_BUNDLES * BigInt(SUBROOTS_PER_PAGE)) +
+    divCeil(mRent, BigInt(MEMO_NOTES_PER_PAGE));
+  const noteFee = params.noteRentFeeCap < livePerNote ? params.noteRentFeeCap : livePerNote;
+  const kemFee =
+    params.hasKem && params.kemRentFeeCap > 0n
+      ? params.kemRentFeeCap < divCeil(kRent, BigInt(KEMS_PER_PAGE))
+        ? params.kemRentFeeCap
+        : divCeil(kRent, BigInt(KEMS_PER_PAGE))
+      : 0n;
+  const total = noteFee + kemFee;
+  return total > U64_MAX ? U64_MAX : total;
+}
+
+export interface PageRolloverPlan {
+  bundleSeq: bigint;
+  siblingSeq: bigint;
+  subrootSeq: bigint;
+  memoSeq: bigint;
+  kemSeq: bigint;
+  nfSeq: bigint;
+  nextBundleSeq?: bigint;
+  nextSiblingSeq?: bigint;
+  nextMemoSeq?: bigint;
+  nextKemSeq?: bigint;
+  nextNfSeq?: bigint;
+}
+
+/**
+ * Compute primary & atomic rollover page sequences across all 6 unified v2 page kinds matching
+ * `crates/client/src/instructions.rs::compute_page_rollovers` bit-for-bit.
+ */
+export function computePageRollovers(params: {
+  tree: Pick<
+    TreeState,
+    'nextBundleIndex' | 'nextSiblingIndex' | 'subrootCount' | 'nextMemoIndex' | 'nextKemIndex' | 'nfCount'
+  >;
+  numBundles: number;
+  numSiblings: number;
+  numMemos: number;
+  numKems: number;
+  numNfs: number;
+  includeBurstLookahead?: boolean;
+}): PageRolloverPlan {
+  const bCap = BigInt(BUNDLES_PER_PAGE);
+  const sCap = BigInt(SIBLINGS_PER_PAGE);
+  const srCap = BigInt(SUBROOTS_PER_PAGE);
+  const mCap = BigInt(MEMO_NOTES_PER_PAGE);
+  const kCap = BigInt(KEMS_PER_PAGE);
+  const nCap = BigInt(NF_PER_PAGE);
+  const look = Boolean(params.includeBurstLookahead);
+
+  const rolloverFor = (cur: bigint, count: number, cap: bigint, lookahead: bigint): bigint | undefined => {
+    const c = assertNonNegativeSafeInt(count, 'count');
+    if (c === 0) return undefined;
+    const seq = cur / cap;
+    const slot = cur % cap;
+    const lastSeq = (cur + BigInt(c - 1)) / cap;
+    return lastSeq > seq || (look && slot >= lookahead) ? seq + 1n : undefined;
+  };
+
+  return {
+    bundleSeq: params.tree.nextBundleIndex / bCap,
+    siblingSeq: params.tree.nextSiblingIndex / sCap,
+    subrootSeq: params.tree.subrootCount / srCap,
+    memoSeq: params.tree.nextMemoIndex / mCap,
+    kemSeq: params.tree.nextKemIndex / kCap,
+    nfSeq: params.tree.nfCount / nCap,
+    nextBundleSeq: rolloverFor(
+      params.tree.nextBundleIndex,
+      params.numBundles,
+      bCap,
+      OPEN_PAGE_BUNDLE_LOOKAHEAD_SLOT,
+    ),
+    nextSiblingSeq: rolloverFor(
+      params.tree.nextSiblingIndex,
+      params.numSiblings,
+      sCap,
+      OPEN_PAGE_SIBLING_LOOKAHEAD_SLOT,
+    ),
+    nextMemoSeq: rolloverFor(
+      params.tree.nextMemoIndex,
+      params.numMemos,
+      mCap,
+      OPEN_PAGE_MEMO_LOOKAHEAD_SLOT,
+    ),
+    nextKemSeq: rolloverFor(
+      params.tree.nextKemIndex,
+      params.numKems,
+      kCap,
+      OPEN_PAGE_KEM_LOOKAHEAD_SLOT,
+    ),
+    nextNfSeq: rolloverFor(params.tree.nfCount, params.numNfs, nCap, OPEN_PAGE_NF_LOOKAHEAD_SLOT),
+  };
+}
+
+export interface AutoOpenPageTarget {
+  pageKind: number;
+  pageSeq: bigint;
+  pda: string;
+  mandatory: boolean;
+}
+
+/**
+ * Plan zero-crank idempotent `OpenPage` (`0x11`) targets across all 6 unified v2 page kinds at
+ * exact rollover (mandatory) and `>= 90%` lookahead (proactive, `maxPayerDeficit = 0n`).
+ */
+export function planAutoOpenPages(params: {
+  programId?: string | Uint8Array;
+  poolId?: number;
+  tree: Pick<
+    TreeState,
+    | 'nextBundleIndex'
+    | 'nextSiblingIndex'
+    | 'subrootCount'
+    | 'nextMemoIndex'
+    | 'nextKemIndex'
+    | 'nfCount'
+    | 'digits'
+  >;
+  numBundles: number;
+  numSiblings: number;
+  numMemos: number;
+  numKems: number;
+  numNfs: number;
+  existingPages?: ReadonlySet<string> | ReadonlyArray<string>;
+}): AutoOpenPageTarget[] {
+  const poolId = params.poolId ?? 0;
+  assertU32(poolId, 'poolId');
+  const programId = params.programId ?? AUDREN_PROGRAM_ID;
+  const existing: ReadonlySet<string> | null =
+    params.existingPages === undefined
+      ? null
+      : params.existingPages instanceof Set
+        ? params.existingPages
+        : new Set(params.existingPages);
+
+  const targets: AutoOpenPageTarget[] = [];
+  const seenIdx = new Map<string, number>();
+  const maybePush = (pageKind: number, pageSeq: bigint, pda: string, mandatory: boolean) => {
+    if (existing?.has(pda)) return;
+    const key = `${pageKind}:${pageSeq.toString()}`;
+    const prev = seenIdx.get(key);
+    if (prev !== undefined) {
+      if (mandatory) targets[prev]!.mandatory = true;
+      return;
+    }
+    seenIdx.set(key, targets.length);
+    targets.push({ pageKind, pageSeq, pda, mandatory });
+  };
+
+  const checkKind = (
+    kind: number,
+    cur: bigint,
+    adds: number,
+    cap: bigint,
+    lookahead: bigint,
+    deriveFn: (pid: number, seq: bigint, prog: string | Uint8Array) => { address: string },
+  ) => {
+    const n = assertNonNegativeSafeInt(adds, 'adds');
+    if (n === 0) return;
+    const curSeq = cur / cap;
+    const slot = cur % cap;
+    const rem = cap - slot;
+    if (curSeq > 0n && slot === 0n) {
+      maybePush(kind, curSeq, deriveFn(poolId, curSeq, programId).address, true);
+    }
+    const mandatoryNext = rem < BigInt(n);
+    if (mandatoryNext || slot >= lookahead) {
+      const nextSeq = curSeq + 1n;
+      maybePush(kind, nextSeq, deriveFn(poolId, nextSeq, programId).address, mandatoryNext);
+    }
+  };
+
+  checkKind(
+    OPEN_PAGE_KIND_BUNDLE,
+    params.tree.nextBundleIndex,
+    params.numBundles,
+    BigInt(BUNDLES_PER_PAGE),
+    OPEN_PAGE_BUNDLE_LOOKAHEAD_SLOT,
+    deriveBundlePdaSync,
+  );
+  checkKind(
+    OPEN_PAGE_KIND_SIBLING,
+    params.tree.nextSiblingIndex,
+    params.numSiblings,
+    BigInt(SIBLINGS_PER_PAGE),
+    OPEN_PAGE_SIBLING_LOOKAHEAD_SLOT,
+    deriveSiblingPdaSync,
+  );
+  checkKind(
+    OPEN_PAGE_KIND_MEMO,
+    params.tree.nextMemoIndex,
+    params.numMemos,
+    BigInt(MEMO_NOTES_PER_PAGE),
+    OPEN_PAGE_MEMO_LOOKAHEAD_SLOT,
+    deriveMemoPdaSync,
+  );
+  checkKind(
+    OPEN_PAGE_KIND_KEM,
+    params.tree.nextKemIndex,
+    params.numKems,
+    BigInt(KEMS_PER_PAGE),
+    OPEN_PAGE_KEM_LOOKAHEAD_SLOT,
+    deriveKemPdaSync,
+  );
+  checkKind(
+    OPEN_PAGE_KIND_NULLIFIER,
+    params.tree.nfCount,
+    params.numNfs,
+    BigInt(NF_PER_PAGE),
+    OPEN_PAGE_NF_LOOKAHEAD_SLOT,
+    deriveNfPagePdaSync,
+  );
+
+  if (params.numBundles > 0) {
+    const srCap = BigInt(SUBROOTS_PER_PAGE);
+    const srSeq = params.tree.subrootCount / srCap;
+    const srSlot = params.tree.subrootCount % srCap;
+    let firstTwo = -1;
+    for (let h = 0; h < params.tree.digits.length; h++) {
+      if (params.tree.digits[h] === 2) {
+        firstTwo = h;
+        break;
+      }
+    }
+    const emitsSubroot = firstTwo === 7;
+    if (srSeq > 0n && srSlot === 0n && emitsSubroot) {
+      maybePush(
+        OPEN_PAGE_KIND_SUBROOT,
+        srSeq,
+        deriveSubrootPdaSync(poolId, srSeq, programId).address,
+        true,
+      );
+    }
+    if (srSlot >= OPEN_PAGE_SUBROOT_LOOKAHEAD_SLOT) {
+      maybePush(
+        OPEN_PAGE_KIND_SUBROOT,
+        srSeq + 1n,
+        deriveSubrootPdaSync(poolId, srSeq + 1n, programId).address,
+        false,
+      );
+    }
+  }
+
+  return targets;
+}
+
+export function buildAutoOpenPageInstructions(params: {
+  programId?: string | Uint8Array;
+  payer: string | Uint8Array;
+  poolId: number;
+  tree: Pick<
+    TreeState,
+    | 'nextBundleIndex'
+    | 'nextSiblingIndex'
+    | 'subrootCount'
+    | 'nextMemoIndex'
+    | 'nextKemIndex'
+    | 'nfCount'
+    | 'digits'
+  >;
+  numBundles: number;
+  numSiblings: number;
+  numMemos: number;
+  numKems: number;
+  numNfs: number;
+  existingPages?: ReadonlySet<string> | ReadonlyArray<string>;
+  includeProactive?: boolean;
+  mandatoryMaxPayerDeficit?: bigint;
+}): AudrenInstruction[] {
+  const includeProactive = params.includeProactive ?? true;
+  const mandatoryMaxPayerDeficit = params.mandatoryMaxPayerDeficit ?? U64_MAX;
+  return planAutoOpenPages(params)
+    .filter((t) => t.mandatory || includeProactive)
+    .map((t) =>
+      buildOpenPageInstruction({
+        programId: params.programId,
+        payer: params.payer,
+        pageKind: t.pageKind,
+        poolId: params.poolId,
+        pageSeq: t.pageSeq,
+        maxPayerDeficit: t.mandatory ? mandatoryMaxPayerDeficit : 0n,
+      }),
+    );
+}
+
+/** Convert an `AudrenInstruction` (base58 pubkeys) into a binary `V1Instruction` for `compileV1Message`. */
+export function toV1Instruction(ix: AudrenInstruction): {
+  programId: Uint8Array;
+  accounts: { pubkey: Uint8Array; isSigner: boolean; isWritable: boolean }[];
+  data: Uint8Array;
+} {
+  return {
+    programId: toPubkeyBytes(ix.programId),
+    accounts: ix.accounts.map((a) => ({
+      pubkey: toPubkeyBytes(a.pubkey),
+      isSigner: a.isSigner,
+      isWritable: a.isWritable,
+    })),
+    data: ix.data,
+  };
+}
+
+/** Build a canonical SPL Associated Token Account `CreateIdempotent` (`data = [1]`) instruction. */
 export function buildCreateAtaIdempotentInstruction(params: {
-  payer: string;
-  ata: string;
-  owner: string;
-  mint: string;
-  tokenProgram?: string;
+  payer: string | Uint8Array;
+  ata: string | Uint8Array;
+  owner: string | Uint8Array;
+  mint: string | Uint8Array;
+  tokenProgram?: string | Uint8Array;
 }): AudrenInstruction {
   return {
     programId: ASSOCIATED_TOKEN_PROGRAM_ID,
     accounts: [
-      { pubkey: params.payer, isSigner: true, isWritable: true },
-      { pubkey: params.ata, isSigner: false, isWritable: true },
-      { pubkey: params.owner, isSigner: false, isWritable: false },
-      { pubkey: params.mint, isSigner: false, isWritable: false },
+      { pubkey: pubkeyToB58(params.payer), isSigner: true, isWritable: true },
+      { pubkey: pubkeyToB58(params.ata), isSigner: false, isWritable: true },
+      { pubkey: pubkeyToB58(params.owner), isSigner: false, isWritable: false },
+      { pubkey: pubkeyToB58(params.mint), isSigner: false, isWritable: false },
       { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
       {
-        pubkey: params.tokenProgram ?? CLASSIC_TOKEN_PROGRAM_ID,
+        pubkey: pubkeyToB58(params.tokenProgram ?? CLASSIC_TOKEN_PROGRAM_ID),
         isSigner: false,
         isWritable: false,
       },
@@ -800,415 +1027,419 @@ export function buildCreateAtaIdempotentInstruction(params: {
   };
 }
 
-/** Exact `Transact` (`Tag 5`) `ctx_hash` matching `program/src/lib.rs` bit-for-bit (binds `vkId`). */
+// =============================================================================
+// Exact `ctx_hash` & Canary Context Transcripts
+// =============================================================================
+
 export function computeTransactCtxHash(params: {
-  programId?: string;
+  programId?: string | Uint8Array;
   poolId: number;
-  vkId?: number;
-  outLaneId: number;
+  vkId: number;
   outputMask: number;
+  kemMask: number;
   assetMode: number;
-  unwrapWsol: boolean;
-  recipient?: string | Uint8Array | null;
-  relayerFeeRecipient?: string | Uint8Array | null;
-  publicAssetId: Uint8Array;
-  publicAmountOut: bigint;
-  relayerFeeAmount: bigint;
+  unwrapWsol?: boolean;
+  recipientKey?: string | Uint8Array;
+  relayerFeeKey?: string | Uint8Array;
+  publicAssetId?: Uint8Array;
+  publicAmountOut?: bigint;
+  relayerFeeAmount?: bigint;
   memosBytes: Uint8Array;
 }): bigint {
-  assertLen(params.publicAssetId, 32, 'publicAssetId');
-  assertUint8Array(params.memosBytes, 'memosBytes');
   assertU32(params.poolId, 'poolId');
-  const vkId = params.vkId ?? VK_ID_DEFAULT;
-  assertU8(vkId, 'vkId');
-  assertLaneId(params.outLaneId, 'outLaneId');
-  if (!Number.isInteger(params.outputMask) || params.outputMask < 0 || params.outputMask > 0b111) {
-    throw new RangeError(`outputMask must be an integer in 0..=7, got ${params.outputMask}`);
+  assertU8(params.vkId, 'vkId');
+  assertU8(params.outputMask, 'outputMask');
+  assertU8(params.kemMask, 'kemMask');
+  const unwrapWsol = Boolean(params.unwrapWsol);
+  if (
+    (params.outputMask & ~0b111) !== 0 ||
+    (params.kemMask & ~params.outputMask) !== 0 ||
+    popcount3(params.kemMask) > 2
+  ) {
+    throw new RangeError('invalid outputMask or kemMask');
   }
   if (params.assetMode !== ASSET_MODE_PRIVATE && params.assetMode !== ASSET_MODE_PUBLIC) {
-    throw new RangeError(`Invalid assetMode ${params.assetMode} (expected 0=PRIVATE or 1=PUBLIC)`);
+    throw new RangeError('invalid assetMode');
   }
-  if (params.unwrapWsol && params.assetMode !== ASSET_MODE_PUBLIC) {
-    throw new Error('unwrapWsol requires ASSET_MODE_PUBLIC');
+  const recipientKey = params.recipientKey ? toPubkeyBytes(params.recipientKey) : new Uint8Array(32);
+  const relayerFeeKey = params.relayerFeeKey
+    ? toPubkeyBytes(params.relayerFeeKey)
+    : new Uint8Array(32);
+  const publicAssetId = params.publicAssetId ?? new Uint8Array(32);
+  assertLen(publicAssetId, 32, 'publicAssetId');
+  const publicAmountOut = params.publicAmountOut ?? 0n;
+  const relayerFeeAmount = params.relayerFeeAmount ?? 0n;
+  assertU64(publicAmountOut, 'publicAmountOut');
+  assertU64(relayerFeeAmount, 'relayerFeeAmount');
+
+  if (relayerFeeAmount === 0n && !isAllZero32(relayerFeeKey)) {
+    throw new RangeError('relayerFeeKey must be zero when relayerFeeAmount == 0');
   }
-  assertU64(params.publicAmountOut, 'publicAmountOut');
-  assertU64(params.relayerFeeAmount, 'relayerFeeAmount');
-  if (params.assetMode === ASSET_MODE_PUBLIC && params.publicAmountOut === 0n) {
-    throw new RangeError('ASSET_MODE_PUBLIC requires publicAmountOut > 0');
+  if (relayerFeeAmount > 0n && isAllZero32(relayerFeeKey)) {
+    throw new RangeError('relayerFeeKey must be non-zero when relayerFeeAmount > 0');
+  }
+  if (params.assetMode === ASSET_MODE_PUBLIC && publicAmountOut === 0n) {
+    throw new RangeError('public Transact requires publicAmountOut > 0');
   }
   if (
     params.assetMode === ASSET_MODE_PRIVATE &&
-    (params.publicAmountOut > 0n || params.relayerFeeAmount > 0n)
+    (unwrapWsol ||
+      !isAllZero32(recipientKey) ||
+      !isAllZero32(publicAssetId) ||
+      publicAmountOut !== 0n ||
+      relayerFeeAmount !== 0n)
   ) {
-    throw new RangeError('ASSET_MODE_PRIVATE requires publicAmountOut === 0n and relayerFeeAmount === 0n');
+    throw new RangeError('private Transact requires zero public outflow fields');
   }
-  const expectedMemosLen =
-    ((params.outputMask & 1) + ((params.outputMask >> 1) & 1) + ((params.outputMask >> 2) & 1)) *
-    MEMO_ENTRY_WIRE_LEN;
-  // Exact equality is enforced in `buildTransactInstruction`; here we require whole 106-byte memo
-  // entries bounded by `popcount(outputMask) * 106` (preserving compatibility with frozen
-  // `spec/test-vectors.json` `transact_private_ctx_hash_hex` & `groth16.proof_192_hex`).
-  if (
-    params.memosBytes.byteLength % MEMO_ENTRY_WIRE_LEN !== 0 ||
-    params.memosBytes.byteLength > expectedMemosLen
-  ) {
-    throw new RangeError(
-      `memosBytes length must be a multiple of ${MEMO_ENTRY_WIRE_LEN} and <= popcount(outputMask) * ${MEMO_ENTRY_WIRE_LEN} (${expectedMemosLen}), got ${params.memosBytes.byteLength}`,
-    );
+  const expectedMemosLen = popcount3(params.outputMask) * MEMO_ENTRY_WIRE_LEN;
+  if (!(params.memosBytes instanceof Uint8Array) || params.memosBytes.byteLength !== expectedMemosLen) {
+    throw new RangeError(`memosBytes length mismatch: expected ${expectedMemosLen}`);
   }
-  const programBytes = toPubkeyBytes(params.programId ?? AUDREN_PROGRAM_ID);
-  if (params.publicAmountOut > 0n && !params.recipient) {
-    throw new Error('recipient is required when publicAmountOut > 0');
-  }
-  if (params.relayerFeeAmount > 0n && !params.relayerFeeRecipient) {
-    throw new Error('relayerFeeRecipient is required when relayerFeeAmount > 0');
-  }
-  const recBytes =
-    params.publicAmountOut > 0n ? toPubkeyBytes(params.recipient!) : new Uint8Array(32);
-  const feeRecBytes =
-    params.relayerFeeAmount > 0n ? toPubkeyBytes(params.relayerFeeRecipient!) : new Uint8Array(32);
-  const preimage = concat(
-    utf8Encoder.encode(CTX_DOMAIN_TRANSACT),
-    programBytes,
-    u32le(params.poolId, 'poolId'),
-    new Uint8Array([
-      vkId,
-      params.outLaneId,
-      params.outputMask,
-      params.assetMode,
-      params.unwrapWsol ? 1 : 0,
-    ]),
-    recBytes,
-    feeRecBytes,
-    params.publicAssetId,
-    u64le(params.publicAmountOut, 'publicAmountOut'),
-    u64le(params.relayerFeeAmount, 'relayerFeeAmount'),
-    params.memosBytes,
+
+  const digest = sha256(
+    concat(
+      utf8Encoder.encode(CTX_DOMAIN_TRANSACT),
+      toPubkeyBytes(params.programId ?? AUDREN_PROGRAM_ID),
+      u32le(params.poolId, 'poolId'),
+      new Uint8Array([
+        params.vkId,
+        params.outputMask,
+        params.kemMask,
+        params.assetMode,
+        unwrapWsol ? 1 : 0,
+      ]),
+      recipientKey,
+      relayerFeeKey,
+      publicAssetId,
+      u64le(publicAmountOut, 'publicAmountOut'),
+      u64le(relayerFeeAmount, 'relayerFeeAmount'),
+      params.memosBytes,
+    ),
   );
-  return bytes32ToFrMasked(sha256(preimage));
+  return bytes32ToFrMasked(digest);
 }
 
-/** Exact `router_accounts` hash matching `hash_router_accounts_arena` in `program/src/lib.rs`. */
-export function computeRouterAccountsHash(routerAccounts: readonly RouterAccountMeta[]): Uint8Array {
-  if (!Array.isArray(routerAccounts)) {
-    throw new RangeError('routerAccounts must be an array');
+export function hashRouterAccountsForCtx(params: {
+  routerAccounts: readonly RouterAccountMeta[];
+  escrowPda: string | Uint8Array;
+  escrowWritable: boolean;
+  relayerFeeRecipient?: string | Uint8Array | null;
+  writableCtx?: ExecCtxWritableAccounts;
+}): Uint8Array {
+  if (
+    !Array.isArray(params.routerAccounts) ||
+    params.routerAccounts.length === 0 ||
+    params.routerAccounts.length > 64
+  ) {
+    throw new RangeError('routerAccounts count must be 1..=64');
   }
-  assertU16(routerAccounts.length, 'routerAccounts.length');
-  const parts: Uint8Array[] = [
-    utf8Encoder.encode(CTX_DOMAIN_ROUTER_ACCOUNTS),
-    u16le(routerAccounts.length, 'routerAccounts.length'),
-  ];
-  for (const acc of routerAccounts) {
-    if (!acc || typeof acc !== 'object') {
-      throw new RangeError('Each routerAccounts entry must be an object');
+  const promoted = new Set<string>();
+  for (const m of params.routerAccounts) {
+    if (m.isWritable) promoted.add(pubkeyToB58(m.pubkey));
+  }
+  if (params.escrowWritable) promoted.add(pubkeyToB58(params.escrowPda));
+  if (params.relayerFeeRecipient) promoted.add(pubkeyToB58(params.relayerFeeRecipient));
+  const ctx = params.writableCtx;
+  if (ctx) {
+    for (const opt of [
+      ctx.payer,
+      ctx.escrowInAta,
+      ctx.escrowOutAta,
+      ctx.vaultInAta,
+      ctx.vaultOutAta,
+    ]) {
+      if (opt) promoted.add(pubkeyToB58(opt));
     }
-    parts.push(toPubkeyBytes(acc.pubkey));
-    parts.push(new Uint8Array([acc.isWritable ? 1 : 0]));
+    if (ctx.extraWritable) {
+      for (const extra of ctx.extraWritable) promoted.add(pubkeyToB58(extra));
+    }
   }
-  return sha256(concat(...parts));
+
+  const chunks: Uint8Array[] = [
+    utf8Encoder.encode(CTX_DOMAIN_ROUTER_ACCOUNTS),
+    u16le(params.routerAccounts.length, 'routerAccounts.length'),
+  ];
+  for (const m of params.routerAccounts) {
+    const b58 = pubkeyToB58(m.pubkey);
+    chunks.push(toPubkeyBytes(b58));
+    chunks.push(new Uint8Array([m.isWritable || promoted.has(b58) ? 1 : 0]));
+  }
+  return sha256(concat(...chunks));
 }
 
-/**
- * Exact `ExecViaEscrow` (`Tag 6`) `ctx_hash` matching `program/src/lib.rs` bit-for-bit
- * (binds `vkId`, protocol-neutral Native SOL / SPL / Token-2022 execution flags, `72 B` `dynMemoMask`).
- *
- * Applies Solana's transaction-wide writability promotion across `escrowPda`,
- * `relayerFeeRecipient`, `extraWritablePubkeys`, and duplicate writable `routerAccounts`
- * before hashing `router_accounts` so PDA/duplicate accounts match on-chain `AccountView::is_writable()`.
- */
 export function computeExecCtxHash(params: {
-  programId?: string;
+  programId?: string | Uint8Array;
   poolId: number;
-  vkId?: number;
-  outLaneId: number;
+  vkId: number;
   escrowShard: number;
   changeMask: number;
-  feeOnOutput: boolean;
-  /** Mint a lossless `AUD1RFD1` shielded refund note for any unconsumed input leftover. */
-  refundLeftover?: boolean;
-  /** Pure-outflow action (`actual_out == 0`, e.g. loan repayment, margin top-up, burn). */
-  zeroOutput?: boolean;
-  /** Unwrap WSOL via 1-shot `audren_unwrap` PDA so external CPI spends Native SOL from `escrow`. */
-  nativeSolIn?: boolean;
-  /** External CPI delivers Native SOL to `escrow`, wrapped atomically via `SyncNative` into `vault_wsol_ata`. */
-  nativeSolOut?: boolean;
-  /** Separate Token-2022 `TransferHook` accounts from `routerAccounts`. */
-  separateHookAccounts?: boolean;
-  /** Optional `TransferHook` accounts (writable entries promoted onto `routerAccounts` matching Solana tx writability union). */
-  hookAccounts?: readonly RouterAccountMeta[];
+  options?: ExecViaEscrowOptions;
+  hasOutKem?: boolean;
   assetIn: Uint8Array;
   amountIn: bigint;
-  relayerFeeAmount: bigint;
-  relayerFeeRecipient?: string | Uint8Array | null;
+  relayerFeeAmount?: bigint;
+  relayerFeeKey?: string | Uint8Array;
   assetOut: Uint8Array;
   minAmountOut: bigint;
-  routerProg: string | Uint8Array;
+  routerProgram: string | Uint8Array;
   routerAccounts: readonly RouterAccountMeta[];
-  /** Optional writable instruction accounts promoted onto `routerAccounts` matching `buildExecViaEscrowInstruction` & Solana runtime writability merge. */
-  payer?: string | Uint8Array | null;
-  escrowInAta?: string | Uint8Array | null;
-  escrowOutAta?: string | Uint8Array | null;
-  vaultInAta?: string | Uint8Array | null;
-  vaultOutAta?: string | Uint8Array | null;
-  extraWritablePubkeys?: readonly (string | Uint8Array)[];
+  writableCtx?: ExecCtxWritableAccounts;
   outStealthOwner: Uint8Array;
   outBlinding: Uint8Array;
+  rfdBlinding?: Uint8Array;
   dynMemoHead: Uint8Array;
-  dynMemoMask: Uint8Array;
+  dynMask72: Uint8Array;
   routerIxData: Uint8Array;
   changeMemos: Uint8Array;
 }): bigint {
+  assertU32(params.poolId, 'poolId');
+  assertU8(params.vkId, 'vkId');
+  assertEscrowShard(params.escrowShard);
+  assertU8(params.changeMask, 'changeMask');
+  if ((params.changeMask & ~0b11) !== 0) {
+    throw new RangeError('changeMask must be in 0..=3');
+  }
   assertLen(params.assetIn, 32, 'assetIn');
   assertLen(params.assetOut, 32, 'assetOut');
   assertLen(params.outStealthOwner, 32, 'outStealthOwner');
   assertLen(params.outBlinding, 32, 'outBlinding');
-  if (!isCanonicalFr(params.outStealthOwner)) {
-    throw new RangeError('outStealthOwner must be a canonical BN254 Fr scalar (< modulus)');
-  }
-  if (!isCanonicalFr(params.outBlinding)) {
-    throw new RangeError('outBlinding must be a canonical BN254 Fr scalar (< modulus)');
-  }
   assertLen(params.dynMemoHead, DYN_MEMO_HEAD_LEN, 'dynMemoHead');
-  assertLen(params.dynMemoMask, MEMO_CT_LEN, 'dynMemoMask');
-  assertUint8Array(params.routerIxData, 'routerIxData');
-  assertUint8Array(params.changeMemos, 'changeMemos');
-  if (!Array.isArray(params.routerAccounts)) {
-    throw new RangeError('routerAccounts must be an array');
-  }
-  assertU32(params.poolId, 'poolId');
-  const vkId = params.vkId ?? VK_ID_DEFAULT;
-  assertU8(vkId, 'vkId');
-  assertLaneId(params.outLaneId, 'outLaneId');
-  assertEscrowShard(params.escrowShard);
-  if (!Number.isInteger(params.changeMask) || params.changeMask < 0 || params.changeMask > 0b11) {
-    throw new RangeError(`changeMask must be an integer in 0..=3, got ${params.changeMask}`);
-  }
-  const refundLeftover = Boolean(params.refundLeftover);
-  const zeroOutput = Boolean(params.zeroOutput);
-  const nativeSolIn = Boolean(params.nativeSolIn);
-  const nativeSolOut = Boolean(params.nativeSolOut);
-  const separateHookAccounts = Boolean(params.separateHookAccounts);
+  assertLen(params.dynMask72, MEMO_CT_LEN, 'dynMask72');
   assertU64(params.amountIn, 'amountIn');
-  assertU64(params.relayerFeeAmount, 'relayerFeeAmount');
   assertU64(params.minAmountOut, 'minAmountOut');
-  if (params.routerAccounts.length === 0 || params.routerAccounts.length > 64) {
-    throw new RangeError(
-      `routerAccounts.length must be in 1..=64, got ${params.routerAccounts.length}`,
-    );
+  const relayerFeeAmount = params.relayerFeeAmount ?? 0n;
+  assertU64(relayerFeeAmount, 'relayerFeeAmount');
+  const relayerFeeKey = params.relayerFeeKey ? toPubkeyBytes(params.relayerFeeKey) : new Uint8Array(32);
+
+  if (relayerFeeAmount === 0n && !isAllZero32(relayerFeeKey)) {
+    throw new RangeError('relayerFeeKey must be zero when relayerFeeAmount == 0');
   }
-  const hookAccounts = params.hookAccounts ?? [];
-  if (!separateHookAccounts && hookAccounts.length > 0) {
-    throw new Error('hookAccounts requires separateHookAccounts: true');
+  if (relayerFeeAmount > 0n && isAllZero32(relayerFeeKey)) {
+    throw new RangeError('relayerFeeKey must be non-zero when relayerFeeAmount > 0');
   }
-  if (hookAccounts.length > 64) {
-    throw new RangeError(`hookAccounts.length must be <= 64, got ${hookAccounts.length}`);
+  const opts = params.options ?? {};
+  const expectedRfdBlinding =
+    opts.zeroOutput && !opts.refundLeftover
+      ? new Uint8Array(32)
+      : deriveRefundBlinding(params.outBlinding);
+  const rfdBlinding = params.rfdBlinding ?? expectedRfdBlinding;
+  assertLen(rfdBlinding, 32, 'rfdBlinding');
+  if (!bytesEqual32(rfdBlinding, expectedRfdBlinding)) {
+    throw new RangeError('rfdBlinding must match canonical on-chain derivation');
   }
-  assertU16(params.routerIxData.byteLength, 'routerIxData.byteLength');
-  const numChanges = (params.changeMask & 1) + ((params.changeMask >> 1) & 1);
-  if (params.changeMemos.byteLength !== numChanges * MEMO_ENTRY_WIRE_LEN) {
-    throw new RangeError(
-      `changeMemos length must equal popcount(changeMask) * ${MEMO_ENTRY_WIRE_LEN} (${numChanges * MEMO_ENTRY_WIRE_LEN}), got ${params.changeMemos.byteLength}`,
-    );
+
+  const numChanges = popcount3(params.changeMask);
+  if (
+    !(params.changeMemos instanceof Uint8Array) ||
+    params.changeMemos.byteLength !== numChanges * MEMO_ENTRY_WIRE_LEN
+  ) {
+    throw new RangeError('changeMemos length mismatch');
   }
-  if (params.relayerFeeAmount > 0n && !params.relayerFeeRecipient) {
-    throw new Error('relayerFeeRecipient is required when relayerFeeAmount > 0');
+  if (!(params.routerIxData instanceof Uint8Array) || params.routerIxData.byteLength > U16_MAX) {
+    throw new RangeError('routerIxData must be a Uint8Array of length <= 65535');
   }
-  if (params.feeOnOutput && (params.relayerFeeAmount === 0n || zeroOutput)) {
-    throw new Error('feeOnOutput requires relayerFeeAmount > 0 and !zeroOutput');
-  }
-  if (zeroOutput && (params.minAmountOut !== 0n || nativeSolOut)) {
-    throw new Error('zeroOutput requires minAmountOut === 0n and !nativeSolOut');
-  }
-  const sameMint = bytesEqual32(params.assetIn, params.assetOut);
-  const escrowAliases = sameMint && nativeSolIn === nativeSolOut;
-  if (escrowAliases && !zeroOutput && refundLeftover) {
-    throw new Error(
-      'refundLeftover cannot be combined with same-mint non-zero-output ExecViaEscrow',
-    );
-  }
-  const programId = params.programId ?? AUDREN_PROGRAM_ID;
-  const programBytes = toPubkeyBytes(programId);
-  const escrowPda = deriveEscrowPdaSync(params.poolId, params.escrowShard, programId).address;
-  const extraWritable: string[] = [];
-  if (params.payer) extraWritable.push(pubkeyToB58(params.payer));
-  if (params.escrowInAta) extraWritable.push(pubkeyToB58(params.escrowInAta));
-  if (params.escrowOutAta) extraWritable.push(pubkeyToB58(params.escrowOutAta));
-  if (params.vaultInAta) extraWritable.push(pubkeyToB58(params.vaultInAta));
-  if (params.vaultOutAta) extraWritable.push(pubkeyToB58(params.vaultOutAta));
-  if (params.relayerFeeAmount > 0n && params.relayerFeeRecipient) {
-    extraWritable.push(pubkeyToB58(params.relayerFeeRecipient));
-  }
-  if (params.hookAccounts) {
-    for (const ha of params.hookAccounts) {
-      if (ha.isWritable) extraWritable.push(pubkeyToB58(ha.pubkey));
-    }
-  }
-  if (params.extraWritablePubkeys) {
-    for (const pk of params.extraWritablePubkeys) {
-      extraWritable.push(pubkeyToB58(pk));
-    }
-  }
-  const normalizedRouterAccounts = prepareEscrowAccountsForAudren(
-    params.routerAccounts,
+
+  const programIdBytes = toPubkeyBytes(params.programId ?? AUDREN_PROGRAM_ID);
+  const escrowPda = deriveEscrowPdaSync(params.poolId, params.escrowShard, programIdBytes).address;
+  const routerAccsHash = hashRouterAccountsForCtx({
+    routerAccounts: params.routerAccounts,
     escrowPda,
-    extraWritable,
-  );
-  const routerAccsHash = computeRouterAccountsHash(normalizedRouterAccounts);
-  const feeRecBytes =
-    params.relayerFeeAmount > 0n ? toPubkeyBytes(params.relayerFeeRecipient!) : new Uint8Array(32);
+    escrowWritable: Boolean(opts.nativeSolIn || opts.nativeSolOut),
+    relayerFeeRecipient: isAllZero32(relayerFeeKey) ? null : relayerFeeKey,
+    writableCtx: params.writableCtx,
+  });
 
-  const extFlags =
-    (nativeSolOut ? EXEC_EXT_FLAG_NATIVE_SOL_OUT : 0) |
-    (separateHookAccounts ? EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS : 0);
-  const execFlags =
-    (params.feeOnOutput ? EXEC_FLAG_FEE_ON_OUTPUT : 0) |
-    (refundLeftover ? EXEC_FLAG_REFUND_LEFTOVER : 0) |
-    (zeroOutput ? EXEC_FLAG_ZERO_OUTPUT : 0) |
-    (nativeSolIn ? EXEC_FLAG_NATIVE_SOL_IN : 0) |
-    (extFlags !== 0 ? EXEC_FLAG_EXTENDED : 0);
-  const execFlagsHi = execFlags >> 3;
-  const flagsSlice =
-    extFlags !== 0
-      ? new Uint8Array([vkId, params.outLaneId, params.escrowShard, params.changeMask, execFlagsHi, extFlags])
-      : new Uint8Array([vkId, params.outLaneId, params.escrowShard, params.changeMask, execFlagsHi]);
+  const bFlags =
+    boundExecFlags(opts, Boolean(params.hasOutKem)) &
+    ~(EXEC_FLAG_NEXT_MEMO | EXEC_FLAG_NEXT_NF | EXEC_FLAG_EXTENDED);
+  const bExtFlags = boundExtFlags(opts) & EXEC_EXT_CTX_BOUND_MASK;
 
-  const preimage = concat(
-    utf8Encoder.encode(CTX_DOMAIN_EXEC_VIA_ESCROW),
-    programBytes,
-    u32le(params.poolId, 'poolId'),
-    flagsSlice,
-    params.assetIn,
-    u64le(params.amountIn, 'amountIn'),
-    u64le(params.relayerFeeAmount, 'relayerFeeAmount'),
-    feeRecBytes,
-    params.assetOut,
-    u64le(params.minAmountOut, 'minAmountOut'),
-    toPubkeyBytes(params.routerProg),
-    routerAccsHash,
-    params.outStealthOwner,
-    params.outBlinding,
-    params.dynMemoHead,
-    params.dynMemoMask,
-    u16le(params.routerIxData.byteLength, 'routerIxData.byteLength'),
-    params.routerIxData,
-    params.changeMemos,
+  const digest = sha256(
+    concat(
+      utf8Encoder.encode(CTX_DOMAIN_EXEC_VIA_ESCROW),
+      programIdBytes,
+      u32le(params.poolId, 'poolId'),
+      new Uint8Array([params.vkId, params.escrowShard, params.changeMask, bFlags, bExtFlags]),
+      params.assetIn,
+      u64le(params.amountIn, 'amountIn'),
+      u64le(relayerFeeAmount, 'relayerFeeAmount'),
+      relayerFeeKey,
+      params.assetOut,
+      u64le(params.minAmountOut, 'minAmountOut'),
+      toPubkeyBytes(params.routerProgram),
+      routerAccsHash,
+      params.outStealthOwner,
+      params.outBlinding,
+      rfdBlinding,
+      params.dynMemoHead,
+      params.dynMask72,
+      u16le(params.routerIxData.byteLength, 'routerIxData.length'),
+      params.routerIxData,
+      params.changeMemos,
+    ),
   );
-  return bytes32ToFrMasked(sha256(preimage));
+  return bytes32ToFrMasked(digest);
+}
+
+/** Exact `TripSoundnessCanary` (`0x18`) `ctx_hash` scalar (`32 B` BE) matching `program/src/lib.rs`. */
+export function computeSoundnessCanaryCtx(
+  poolId: number,
+  vkId: number,
+  programId: string | Uint8Array = AUDREN_PROGRAM_ID,
+): Uint8Array {
+  assertU32(poolId, 'poolId');
+  assertU8(vkId, 'vkId');
+  return maskToFrBe(
+    sha256(
+      concat(
+        utf8Encoder.encode(SOUNDNESS_CANARY_DOMAIN),
+        toPubkeyBytes(programId),
+        u32le(poolId, 'poolId'),
+        new Uint8Array([vkId]),
+      ),
+    ),
+  );
 }
 
 // =============================================================================
-// 10 Canonical Audren v1 Instruction Builders (0x00..=0x09)
+// 0x10 InitPool
 // =============================================================================
 
-/** Tag 0: `InitPool` (4 accounts including `GlobalRootHistory`, 29 B). */
 export function buildInitPoolInstruction(params: {
-  programId?: string;
-  payer: string;
+  programId?: string | Uint8Array;
+  feePayer: string | Uint8Array;
   poolId: number;
-  rootEpochInterval?: bigint;
+  authority: string | Uint8Array;
+  rootEpochInterval: bigint;
   noteRentFee: bigint;
   nfRentFee: bigint;
+  kemRentFee: bigint;
+  timelockDelaySlots?: bigint;
+  /** Required when `poolId === 0` (BPF-Loader-Upgradeable ProgramData account). */
+  programData?: string | Uint8Array;
+  /** Optional separate upgrade authority signer when `feePayer != upgradeAuthority`. */
+  upgradeAuthoritySigner?: string | Uint8Array | null;
 }): AudrenInstruction {
-  const rootEpochInterval = params.rootEpochInterval ?? DEFAULT_ROOT_EPOCH_INTERVAL;
   assertU32(params.poolId, 'poolId');
-  assertRootEpochInterval(rootEpochInterval);
-  assertU64(params.noteRentFee, 'noteRentFee');
-  assertU64(params.nfRentFee, 'nfRentFee');
-  const programId = params.programId ?? AUDREN_PROGRAM_ID;
+  const programId = pubkeyToB58(params.programId ?? AUDREN_PROGRAM_ID);
+  const feePayer = pubkeyToB58(params.feePayer);
+  const authorityBytes = toPubkeyBytes(params.authority);
+  if (isAllZero32(authorityBytes)) {
+    throw new RangeError('pool authority must be non-zero');
+  }
+  assertU64(params.rootEpochInterval, 'rootEpochInterval');
+  if (params.rootEpochInterval < 1n || params.rootEpochInterval > MAX_ROOT_EPOCH_INTERVAL) {
+    throw new RangeError(`rootEpochInterval must be in 1..=${MAX_ROOT_EPOCH_INTERVAL}`);
+  }
+  const timelockDelaySlots = params.timelockDelaySlots ?? 0n;
+  assertU64(timelockDelaySlots, 'timelockDelaySlots');
+  if (timelockDelaySlots > MAX_TIMELOCK_DELAY_SLOTS) {
+    throw new RangeError(`timelockDelaySlots exceeds maximum ${MAX_TIMELOCK_DELAY_SLOTS}`);
+  }
+  if (params.poolId === 0 && !params.programData) {
+    throw new RangeError('poolId === 0 requires programData (BPF-Loader-Upgradeable ProgramData account)');
+  }
+
   const data = concat(
     new Uint8Array([TAG_INIT_POOL]),
     u32le(params.poolId, 'poolId'),
-    u64le(rootEpochInterval, 'rootEpochInterval'),
+    authorityBytes,
+    u64le(params.rootEpochInterval, 'rootEpochInterval'),
     u64le(params.noteRentFee, 'noteRentFee'),
     u64le(params.nfRentFee, 'nfRentFee'),
+    u64le(params.kemRentFee, 'kemRentFee'),
+    u64le(timelockDelaySlots, 'timelockDelaySlots'),
   );
-  return {
-    programId,
-    accounts: [
-      { pubkey: params.payer, isSigner: true, isWritable: true },
-      { pubkey: derivePoolPdaSync(params.poolId, programId).address, isSigner: false, isWritable: true },
-      { pubkey: deriveRootsPdaSync(params.poolId, programId).address, isSigner: false, isWritable: true },
-      { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
-    ],
-    data,
-  };
+
+  const accounts: RouterAccountMeta[] = [
+    { pubkey: feePayer, isSigner: true, isWritable: true },
+    { pubkey: derivePoolPdaSync(params.poolId, programId).address, isSigner: false, isWritable: true },
+    { pubkey: deriveRootsPdaSync(params.poolId, programId).address, isSigner: false, isWritable: true },
+    { pubkey: deriveTreePdaSync(params.poolId, programId).address, isSigner: false, isWritable: true },
+    { pubkey: deriveRentVaultPdaSync(params.poolId, programId).address, isSigner: false, isWritable: true },
+    { pubkey: deriveBundlePdaSync(params.poolId, 0n, programId).address, isSigner: false, isWritable: true },
+    { pubkey: deriveSiblingPdaSync(params.poolId, 0n, programId).address, isSigner: false, isWritable: true },
+    { pubkey: deriveSubrootPdaSync(params.poolId, 0n, programId).address, isSigner: false, isWritable: true },
+    { pubkey: deriveMemoPdaSync(params.poolId, 0n, programId).address, isSigner: false, isWritable: true },
+    { pubkey: deriveKemPdaSync(params.poolId, 0n, programId).address, isSigner: false, isWritable: true },
+    { pubkey: deriveNfPagePdaSync(params.poolId, 0n, programId).address, isSigner: false, isWritable: true },
+    { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+  ];
+  if (params.poolId === 0) {
+    accounts.push({ pubkey: programId, isSigner: false, isWritable: false });
+    accounts.push({ pubkey: pubkeyToB58(params.programData!), isSigner: false, isWritable: false });
+    if (params.upgradeAuthoritySigner) {
+      const ua = pubkeyToB58(params.upgradeAuthoritySigner);
+      if (ua !== feePayer) {
+        accounts.push({ pubkey: ua, isSigner: true, isWritable: false });
+      }
+    }
+  }
+  return { programId, accounts, data };
 }
 
-/** Tag 1: `InitLane` (9 accounts, 6 B). */
-export function buildInitLaneInstruction(params: {
-  programId?: string;
-  authority: string;
-  poolId: number;
-  laneId: number;
-}): AudrenInstruction {
-  assertU32(params.poolId, 'poolId');
-  assertLaneId(params.laneId, 'laneId');
-  const programId = params.programId ?? AUDREN_PROGRAM_ID;
-  const data = concat(
-    new Uint8Array([TAG_INIT_LANE]),
-    u32le(params.poolId, 'poolId'),
-    new Uint8Array([params.laneId]),
-  );
-  return {
-    programId,
-    accounts: [
-      { pubkey: params.authority, isSigner: true, isWritable: true },
-      { pubkey: derivePoolPdaSync(params.poolId, programId).address, isSigner: false, isWritable: true },
-      { pubkey: deriveLanePdaSync(params.poolId, params.laneId, programId).address, isSigner: false, isWritable: true },
-      { pubkey: deriveLaneRentVaultPdaSync(params.poolId, params.laneId, programId).address, isSigner: false, isWritable: true },
-      { pubkey: deriveSubtreePdaSync(params.poolId, params.laneId, 0n, programId).address, isSigner: false, isWritable: true },
-      { pubkey: deriveSubrootPdaSync(params.poolId, params.laneId, 0n, programId).address, isSigner: false, isWritable: true },
-      { pubkey: deriveMemoPdaSync(params.poolId, params.laneId, 0n, programId).address, isSigner: false, isWritable: true },
-      { pubkey: deriveNfPagePdaSync(params.poolId, params.laneId, 0n, programId).address, isSigner: false, isWritable: true },
-      { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
-    ],
-    data,
-  };
-}
+// =============================================================================
+// 0x11 OpenPage
+// =============================================================================
 
-/** Tag 2: `OpenPage` (6 accounts, 23 B). */
 export function buildOpenPageInstruction(params: {
-  programId?: string;
-  payer: string;
+  programId?: string | Uint8Array;
+  payer: string | Uint8Array;
   pageKind: number;
   poolId: number;
-  laneId: number;
-  pageSeq: bigint;
-  /** Maximum lamports `payer` consents to cover if `LaneRentVault` cannot cover full page rent (default `0n` fail-closed, matching UniFFI Swift/Kotlin; pass an explicit budget or `U64_MAX` for mandatory rollovers). */
-  maxPayerDeficit?: bigint;
+  pageSeq: bigint | number;
+  maxPayerDeficit: bigint;
 }): AudrenInstruction {
+  const programId = pubkeyToB58(params.programId ?? AUDREN_PROGRAM_ID);
   assertU32(params.poolId, 'poolId');
-  assertLaneId(params.laneId, 'laneId');
-  assertU64(params.pageSeq, 'pageSeq');
-  const maxPayerDeficit = params.maxPayerDeficit ?? 0n;
-  assertU64(maxPayerDeficit, 'maxPayerDeficit');
-  const programId = params.programId ?? AUDREN_PROGRAM_ID;
+  const pageSeq = assertU64OrSafeInt(params.pageSeq, 'pageSeq');
+  assertU64(params.maxPayerDeficit, 'maxPayerDeficit');
+
   let pagePda: string;
-  if (params.pageKind === OPEN_PAGE_KIND_SUBTREE) {
-    pagePda = deriveSubtreePdaSync(params.poolId, params.laneId, params.pageSeq, programId).address;
-  } else if (params.pageKind === OPEN_PAGE_KIND_SUBROOT) {
-    pagePda = deriveSubrootPdaSync(params.poolId, params.laneId, params.pageSeq, programId).address;
-  } else if (params.pageKind === OPEN_PAGE_KIND_MEMO) {
-    pagePda = deriveMemoPdaSync(params.poolId, params.laneId, params.pageSeq, programId).address;
-  } else if (params.pageKind === OPEN_PAGE_KIND_NULLIFIER) {
-    pagePda = deriveNfPagePdaSync(params.poolId, params.laneId, params.pageSeq, programId).address;
-  } else {
-    throw new RangeError(`Invalid pageKind ${params.pageKind}`);
+  switch (params.pageKind) {
+    case OPEN_PAGE_KIND_BUNDLE:
+      pagePda = deriveBundlePdaSync(params.poolId, pageSeq, programId).address;
+      break;
+    case OPEN_PAGE_KIND_SIBLING:
+      pagePda = deriveSiblingPdaSync(params.poolId, pageSeq, programId).address;
+      break;
+    case OPEN_PAGE_KIND_SUBROOT:
+      pagePda = deriveSubrootPdaSync(params.poolId, pageSeq, programId).address;
+      break;
+    case OPEN_PAGE_KIND_MEMO:
+      pagePda = deriveMemoPdaSync(params.poolId, pageSeq, programId).address;
+      break;
+    case OPEN_PAGE_KIND_KEM:
+      pagePda = deriveKemPdaSync(params.poolId, pageSeq, programId).address;
+      break;
+    case OPEN_PAGE_KIND_NULLIFIER:
+      pagePda = deriveNfPagePdaSync(params.poolId, pageSeq, programId).address;
+      break;
+    default:
+      throw new RangeError(`invalid OpenPage kind: ${params.pageKind}`);
   }
+
   const data = concat(
     new Uint8Array([TAG_OPEN_PAGE, params.pageKind]),
     u32le(params.poolId, 'poolId'),
-    new Uint8Array([params.laneId]),
-    u64le(params.pageSeq, 'pageSeq'),
-    u64le(maxPayerDeficit, 'maxPayerDeficit'),
+    u64le(pageSeq, 'pageSeq'),
+    u64le(params.maxPayerDeficit, 'maxPayerDeficit'),
   );
+  if (data.byteLength !== OPEN_PAGE_WIRE_LEN) {
+    throw new Error(`OpenPage wire length mismatch: ${data.byteLength}`);
+  }
+
   return {
     programId,
     accounts: [
-      { pubkey: params.payer, isSigner: true, isWritable: true },
+      {
+        pubkey: pubkeyToB58(params.payer),
+        isSigner: true,
+        isWritable: params.maxPayerDeficit > 0n,
+      },
       { pubkey: derivePoolPdaSync(params.poolId, programId).address, isSigner: false, isWritable: false },
-      { pubkey: deriveLanePdaSync(params.poolId, params.laneId, programId).address, isSigner: false, isWritable: false },
-      { pubkey: deriveLaneRentVaultPdaSync(params.poolId, params.laneId, programId).address, isSigner: false, isWritable: true },
+      { pubkey: deriveTreePdaSync(params.poolId, programId).address, isSigner: false, isWritable: false },
+      { pubkey: deriveRentVaultPdaSync(params.poolId, programId).address, isSigner: false, isWritable: true },
       { pubkey: pagePda, isSigner: false, isWritable: true },
       { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
     ],
@@ -1216,382 +1447,309 @@ export function buildOpenPageInstruction(params: {
   };
 }
 
-/**
- * Tag 3: Unified `Deposit` (14 fixed accounts with writable `GlobalRootHistory` at `[2]` +
- * optional rollover + optional hook accounts, 185 B).
- *
- * - Set `nativeSol: true` to deposit Native SOL atomically via `SyncNative` into the pool's
- *   canonical WSOL `vault_auth` ATA (`mint` defaults to `WSOL_MINT`, `sourceAccount` defaults to
- *   `depositor`, `tokenProgram` defaults to `CLASSIC_TOKEN_PROGRAM_ID`, `feeFromAmount` optional).
- * - Omit `nativeSol` (or `false`) for Classic SPL / Token-2022 deposits (`mint` and `sourceAccount`
- *   required; `vaultAta` auto-derives the canonical `vault_auth` ATA when omitted).
- */
+// =============================================================================
+// 0x12 Deposit
+// =============================================================================
+
 export function buildDepositInstruction(params: {
-  programId?: string;
-  depositor: string;
+  programId?: string | Uint8Array;
+  depositor: string | Uint8Array;
   poolId: number;
-  laneId: number;
-  subPageSeq: bigint;
-  rootPageSeq: bigint;
-  memoPageSeq: bigint;
+  mint: string | Uint8Array;
+  sourceAccount: string | Uint8Array;
+  vaultAta: string | Uint8Array;
+  tokenProgram?: string | Uint8Array;
+  amount: bigint;
+  userPre: Uint8Array;
+  memo106: Uint8Array;
+  kemCt?: Uint8Array | null;
   nativeSol?: boolean;
   feeFromAmount?: boolean;
-  mint?: string;
-  sourceAccount?: string;
-  vaultAta?: string;
-  tokenProgram?: string;
-  rollover?: { nextSubSeq?: bigint | null; nextMemoSeq?: bigint | null };
-  amount: bigint;
-  stealthOwner: bigint | Uint8Array;
-  blinding: bigint | Uint8Array;
-  memo: Uint8Array;
-  /** Optional separate lane-rent payer (`DEPOSIT_FLAG_SEPARATE_RENT_PAYER = 0x10`). When set with `!nativeSol`, `depositor` is marked read-only signer (enabling 0-lamport PDA CPI deposits). */
-  rentPayer?: string;
-  /** When `true`, sets `DEPOSIT_FLAG_DYNAMIC_MEMO = 0x20` (`memo` must be `dynHead34 || dynMask72` with non-zero `epk` and `dynMask72`). */
   dynamicMemo?: boolean;
+  separateRentPayer?: string | Uint8Array | null;
+  bundleSeq: bigint | number;
+  subrootSeq: bigint | number;
+  memoSeq: bigint | number;
+  kemSeq?: bigint | number | null;
+  nextBundleSeq?: bigint | number | null;
+  nextMemoSeq?: bigint | number | null;
+  nextKemSeq?: bigint | number | null;
   hookAccounts?: readonly RouterAccountMeta[];
 }): AudrenInstruction {
-  assertLen(params.memo, MEMO_ENTRY_WIRE_LEN, 'memo');
+  const programId = pubkeyToB58(params.programId ?? AUDREN_PROGRAM_ID);
   assertU32(params.poolId, 'poolId');
-  assertLaneId(params.laneId, 'laneId');
-  assertU64(params.subPageSeq, 'subPageSeq');
-  assertU64(params.rootPageSeq, 'rootPageSeq');
-  assertU64(params.memoPageSeq, 'memoPageSeq');
   assertU64(params.amount, 'amount');
-  if (params.amount === 0n) {
-    throw new RangeError('amount must be > 0');
+  if (params.amount === 0n) throw new RangeError('deposit amount must be > 0');
+  assertLen(params.userPre, 32, 'userPre');
+  if (isAllZero32(params.userPre) || !isCanonicalFr(params.userPre)) {
+    throw new RangeError('userPre must be a non-zero canonical BLS12-381 Fr scalar');
   }
-  toPubkeyBytes(params.depositor);
+  assertLen(params.memo106, MEMO_ENTRY_WIRE_LEN, 'memo106');
+
+  const depositor = pubkeyToB58(params.depositor);
+  const mint = pubkeyToB58(params.mint);
+  const sourceAccount = pubkeyToB58(params.sourceAccount);
+  const vaultAta = pubkeyToB58(params.vaultAta);
+  const tokenProgram = pubkeyToB58(params.tokenProgram ?? CLASSIC_TOKEN_PROGRAM_ID);
   const nativeSol = Boolean(params.nativeSol);
   const feeFromAmount = Boolean(params.feeFromAmount);
-  const separateRentPayer = params.rentPayer !== undefined;
   const dynamicMemo = Boolean(params.dynamicMemo);
-  if (feeFromAmount && !nativeSol) {
-    throw new Error('feeFromAmount is only valid when nativeSol is true');
+  const separateRentPayer = params.separateRentPayer ? pubkeyToB58(params.separateRentPayer) : null;
+  const kemCt = params.kemCt ?? null;
+  if (kemCt !== null) assertLen(kemCt, XWING_CT_LEN, 'kemCt');
+
+  if (feeFromAmount && (!nativeSol || separateRentPayer !== null || !dynamicMemo)) {
+    throw new RangeError(
+      'feeFromAmount requires nativeSol + dynamicMemo and excludes separateRentPayer',
+    );
   }
-  if (feeFromAmount && separateRentPayer) {
-    throw new Error('feeFromAmount cannot be combined with separate rentPayer');
+  if (
+    nativeSol &&
+    (mint !== WSOL_MINT || tokenProgram !== CLASSIC_TOKEN_PROGRAM_ID || sourceAccount !== depositor)
+  ) {
+    throw new RangeError(
+      'nativeSol deposit requires WSOL mint, Classic SPL Token program, and sourceAccount === depositor',
+    );
   }
-  if (params.rentPayer !== undefined) {
-    toPubkeyBytes(params.rentPayer);
-  }
-  if (dynamicMemo) {
-    let epkNonZero = false;
-    for (let i = 2; i < DYN_MEMO_HEAD_LEN; i++) {
-      if (params.memo[i] !== 0) {
-        epkNonZero = true;
-        break;
-      }
-    }
-    if (!epkNonZero) {
-      throw new Error('dynamicMemo requires non-zero ephemeral pubkey');
-    }
-    let maskNonZero = false;
-    for (let i = DYN_MEMO_HEAD_LEN; i < MEMO_ENTRY_WIRE_LEN; i++) {
-      if (params.memo[i] !== 0) {
-        maskNonZero = true;
-        break;
-      }
-    }
-    if (!maskNonZero) {
-      throw new Error('dynamicMemo requires non-zero 72-byte XOR mask');
-    }
+  if (params.nextKemSeq != null && kemCt === null) {
+    throw new RangeError('nextKemSeq requires kemCt');
   }
 
-  const programId = params.programId ?? AUDREN_PROGRAM_ID;
-  toPubkeyBytes(programId);
-  const vaultAuth = deriveVaultAuthPdaSync(params.poolId, programId).address;
-
-  let mint: string;
-  let sourceAccount: string;
-  let tokenProgram: string;
-  if (nativeSol) {
-    mint = params.mint ?? WSOL_MINT;
-    if (mint !== WSOL_MINT) {
-      throw new Error(`nativeSol deposit requires WSOL_MINT (${WSOL_MINT})`);
-    }
-    tokenProgram = params.tokenProgram ?? CLASSIC_TOKEN_PROGRAM_ID;
-    if (tokenProgram !== CLASSIC_TOKEN_PROGRAM_ID) {
-      throw new Error('nativeSol deposit requires CLASSIC_TOKEN_PROGRAM_ID');
-    }
-    sourceAccount = params.sourceAccount ?? params.depositor;
-    if (sourceAccount !== params.depositor) {
-      throw new Error('nativeSol deposit requires sourceAccount === depositor');
-    }
-  } else {
-    if (!params.mint) throw new Error('mint is required for SPL / Token-2022 deposit');
-    if (!params.sourceAccount) {
-      throw new Error('sourceAccount (depositor token account) is required for SPL / Token-2022 deposit');
-    }
-    mint = params.mint;
-    sourceAccount = params.sourceAccount;
-    tokenProgram = params.tokenProgram ?? CLASSIC_TOKEN_PROGRAM_ID;
-    toPubkeyBytes(mint);
-    toPubkeyBytes(sourceAccount);
-    toPubkeyBytes(tokenProgram);
-  }
-
-  const vaultAta =
-    params.vaultAta ??
-    deriveAssociatedTokenAddressSync(vaultAuth, mint, tokenProgram).address;
-  if (params.vaultAta) toPubkeyBytes(params.vaultAta);
-
-  const nextSubSeq = params.rollover?.nextSubSeq ?? null;
-  const nextMemoSeq = params.rollover?.nextMemoSeq ?? null;
-  if (nextSubSeq != null) assertU64(nextSubSeq, 'rollover.nextSubSeq');
-  if (nextMemoSeq != null) assertU64(nextMemoSeq, 'rollover.nextMemoSeq');
+  const hasKem = kemCt !== null;
   const flags =
-    (nextSubSeq != null ? 1 : 0) |
-    (nextMemoSeq != null ? 2 : 0) |
+    (params.nextBundleSeq != null ? DEPOSIT_FLAG_NEXT_BUNDLE : 0) |
+    (params.nextMemoSeq != null ? DEPOSIT_FLAG_NEXT_MEMO : 0) |
     (feeFromAmount ? DEPOSIT_FLAG_FEE_FROM_AMOUNT : 0) |
     (nativeSol ? DEPOSIT_FLAG_NATIVE_SOL : 0) |
-    (separateRentPayer ? DEPOSIT_FLAG_SEPARATE_RENT_PAYER : 0) |
-    (dynamicMemo ? DEPOSIT_FLAG_DYNAMIC_MEMO : 0);
+    (separateRentPayer !== null ? DEPOSIT_FLAG_SEPARATE_RENT_PAYER : 0) |
+    (dynamicMemo ? DEPOSIT_FLAG_DYNAMIC_MEMO : 0) |
+    (hasKem ? DEPOSIT_FLAG_KEM_CAPSULE : 0) |
+    (params.nextKemSeq != null ? DEPOSIT_FLAG_NEXT_KEM : 0);
 
-  let stealthBytes: Uint8Array;
-  if (typeof params.stealthOwner === 'bigint') {
-    if (params.stealthOwner < 0n || params.stealthOwner >= BN254_FR_MODULUS) {
-      throw new RangeError('stealthOwner must be a canonical BN254 Fr scalar in 0..r-1');
-    }
-    stealthBytes = frToBeBytes(params.stealthOwner);
-  } else {
-    assertLen(params.stealthOwner, 32, 'stealthOwner');
-    if (!isCanonicalFr(params.stealthOwner)) {
-      throw new RangeError('stealthOwner must be a canonical BN254 Fr scalar (< modulus)');
-    }
-    stealthBytes = params.stealthOwner;
-  }
-  let blindBytes: Uint8Array;
-  if (typeof params.blinding === 'bigint') {
-    if (params.blinding < 0n || params.blinding >= BN254_FR_MODULUS) {
-      throw new RangeError('blinding must be a canonical BN254 Fr scalar in 0..r-1');
-    }
-    if (params.blinding === 0n) {
-      throw new RangeError('blinding must be non-zero');
-    }
-    blindBytes = frToBeBytes(params.blinding);
-  } else {
-    assertLen(params.blinding, 32, 'blinding');
-    if (!isCanonicalFr(params.blinding)) {
-      throw new RangeError('blinding must be a canonical BN254 Fr scalar (< modulus)');
-    }
-    let allZero = true;
-    for (let i = 0; i < 32; i++) {
-      if (params.blinding[i] !== 0) {
-        allZero = false;
-        break;
-      }
-    }
-    if (allZero) {
-      throw new RangeError('blinding must be non-zero');
-    }
-    blindBytes = params.blinding;
-  }
-
-  const data = concat(
+  const chunks: Uint8Array[] = [
     new Uint8Array([TAG_DEPOSIT]),
-    u32le(params.poolId),
-    new Uint8Array([params.laneId, flags]),
-    u64le(params.amount),
-    stealthBytes,
-    blindBytes,
-    params.memo,
-  );
+    u32le(params.poolId, 'poolId'),
+    new Uint8Array([flags]),
+    u64le(params.amount, 'amount'),
+    params.userPre,
+    params.memo106,
+  ];
+  if (kemCt !== null) chunks.push(kemCt);
+  const data = concat(...chunks);
 
-  const depositorWritable = nativeSol || !separateRentPayer;
+  const bundleSeq = assertU64OrSafeInt(params.bundleSeq, 'bundleSeq');
+  const subrootSeq = assertU64OrSafeInt(params.subrootSeq, 'subrootSeq');
+  const memoSeq = assertU64OrSafeInt(params.memoSeq, 'memoSeq');
+
+  const depositorWritable = separateRentPayer === null || nativeSol;
   const accounts: RouterAccountMeta[] = [
-    { pubkey: params.depositor, isSigner: true, isWritable: depositorWritable },
+    { pubkey: depositor, isSigner: true, isWritable: depositorWritable },
     { pubkey: derivePoolPdaSync(params.poolId, programId).address, isSigner: false, isWritable: false },
     { pubkey: deriveRootsPdaSync(params.poolId, programId).address, isSigner: false, isWritable: true },
-    { pubkey: vaultAuth, isSigner: false, isWritable: false },
+    { pubkey: deriveVaultAuthPdaSync(params.poolId, programId).address, isSigner: false, isWritable: false },
     { pubkey: mint, isSigner: false, isWritable: false },
-    { pubkey: sourceAccount, isSigner: nativeSol, isWritable: true },
+    { pubkey: sourceAccount, isSigner: sourceAccount === depositor, isWritable: true },
     { pubkey: vaultAta, isSigner: false, isWritable: true },
     { pubkey: tokenProgram, isSigner: false, isWritable: false },
-    { pubkey: deriveLanePdaSync(params.poolId, params.laneId, programId).address, isSigner: false, isWritable: true },
-    { pubkey: deriveLaneRentVaultPdaSync(params.poolId, params.laneId, programId).address, isSigner: false, isWritable: true },
-    { pubkey: deriveSubtreePdaSync(params.poolId, params.laneId, params.subPageSeq, programId).address, isSigner: false, isWritable: true },
-    { pubkey: deriveSubrootPdaSync(params.poolId, params.laneId, params.rootPageSeq, programId).address, isSigner: false, isWritable: true },
-    { pubkey: deriveMemoPdaSync(params.poolId, params.laneId, params.memoPageSeq, programId).address, isSigner: false, isWritable: true },
+    { pubkey: deriveTreePdaSync(params.poolId, programId).address, isSigner: false, isWritable: true },
+    { pubkey: deriveRentVaultPdaSync(params.poolId, programId).address, isSigner: false, isWritable: true },
+    { pubkey: deriveBundlePdaSync(params.poolId, bundleSeq, programId).address, isSigner: false, isWritable: true },
+    { pubkey: deriveSubrootPdaSync(params.poolId, subrootSeq, programId).address, isSigner: false, isWritable: true },
+    { pubkey: deriveMemoPdaSync(params.poolId, memoSeq, programId).address, isSigner: false, isWritable: true },
     { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
   ];
 
-  if (nextSubSeq != null) {
+  if (hasKem) {
+    if (params.kemSeq == null) throw new RangeError('kemSeq required when kemCt is provided');
     accounts.push({
-      pubkey: deriveSubtreePdaSync(params.poolId, params.laneId, nextSubSeq, programId).address,
+      pubkey: deriveKemPdaSync(params.poolId, assertU64OrSafeInt(params.kemSeq, 'kemSeq'), programId).address,
       isSigner: false,
       isWritable: true,
     });
   }
-  if (nextMemoSeq != null) {
+  if (params.nextBundleSeq != null) {
     accounts.push({
-      pubkey: deriveMemoPdaSync(params.poolId, params.laneId, nextMemoSeq, programId).address,
+      pubkey: deriveBundlePdaSync(params.poolId, assertU64OrSafeInt(params.nextBundleSeq, 'nextBundleSeq'), programId).address,
       isSigner: false,
       isWritable: true,
     });
   }
-  if (params.rentPayer !== undefined) {
+  if (params.nextMemoSeq != null) {
     accounts.push({
-      pubkey: params.rentPayer,
-      isSigner: true,
+      pubkey: deriveMemoPdaSync(params.poolId, assertU64OrSafeInt(params.nextMemoSeq, 'nextMemoSeq'), programId).address,
+      isSigner: false,
       isWritable: true,
     });
   }
-  if (params.hookAccounts) accounts.push(...params.hookAccounts);
+  if (params.nextKemSeq != null) {
+    accounts.push({
+      pubkey: deriveKemPdaSync(params.poolId, assertU64OrSafeInt(params.nextKemSeq, 'nextKemSeq'), programId).address,
+      isSigner: false,
+      isWritable: true,
+    });
+  }
+  if (separateRentPayer !== null) {
+    accounts.push({ pubkey: separateRentPayer, isSigner: true, isWritable: true });
+  }
+  if (params.hookAccounts) {
+    for (const h of params.hookAccounts) {
+      accounts.push({ pubkey: pubkeyToB58(h.pubkey), isSigner: false, isWritable: h.isWritable });
+    }
+  }
+
   return { programId, accounts, data };
 }
 
-/** Tag 4: `InitRootHistory` (`4 + activeLanes` accounts, 13 B). */
-export function buildInitRootHistoryInstruction(params: {
-  programId?: string;
-  authority: string;
-  poolId: number;
-  rootEpochInterval?: bigint;
-  activeLanes: number;
+// =============================================================================
+// 0x13 RegisterKemKey
+// =============================================================================
+
+export function buildRegisterKemKeyInstruction(params: {
+  programId?: string | Uint8Array;
+  payer: string | Uint8Array;
+  xwingPk: Uint8Array;
 }): AudrenInstruction {
-  const rootEpochInterval = params.rootEpochInterval ?? DEFAULT_ROOT_EPOCH_INTERVAL;
-  assertU32(params.poolId, 'poolId');
-  assertRootEpochInterval(rootEpochInterval);
-  if (!Number.isInteger(params.activeLanes) || params.activeLanes < 0 || params.activeLanes > NUM_LANES) {
-    throw new RangeError(`activeLanes must be an integer in 0..=${NUM_LANES}, got ${params.activeLanes}`);
-  }
-  const programId = params.programId ?? AUDREN_PROGRAM_ID;
-  const data = concat(
-    new Uint8Array([TAG_INIT_ROOT_HISTORY]),
-    u32le(params.poolId, 'poolId'),
-    u64le(rootEpochInterval, 'rootEpochInterval'),
-  );
-  const accounts: RouterAccountMeta[] = [
-    { pubkey: params.authority, isSigner: true, isWritable: true },
-    { pubkey: derivePoolPdaSync(params.poolId, programId).address, isSigner: false, isWritable: true },
-    { pubkey: deriveRootsPdaSync(params.poolId, programId).address, isSigner: false, isWritable: true },
-    { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
-  ];
-  for (let l = 0; l < params.activeLanes; l++) {
-    accounts.push({
-      pubkey: deriveLanePdaSync(params.poolId, l, programId).address,
-      isSigner: false,
-      isWritable: false,
-    });
-  }
-  return { programId, accounts, data };
+  const programId = pubkeyToB58(params.programId ?? AUDREN_PROGRAM_ID);
+  validateXWingPublicKey(params.xwingPk);
+  const pkHash = computeKemKeyHash(params.xwingPk);
+  const registryPda = deriveKemKeyRegistryPdaSync(pkHash, programId).address;
+  const data = concat(new Uint8Array([TAG_REGISTER_KEM_KEY]), params.xwingPk);
+  return {
+    programId,
+    accounts: [
+      { pubkey: pubkeyToB58(params.payer), isSigner: true, isWritable: true },
+      { pubkey: registryPda, isSigner: false, isWritable: true },
+      { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+    ],
+    data,
+  };
 }
 
-/**
- * Tag 5: `Transact` (`380 + num_outputs * 106 B`).
- * Supports `ASSET_MODE_PRIVATE` (0) and `ASSET_MODE_PUBLIC` (1, including `unwrapWsol: true`
- * atomic WSOL -> Native SOL unwrapping and pause-exempt full exits with read-only `roots`).
- */
+// =============================================================================
+// 0x14 Transact
+// =============================================================================
+
 export function buildTransactInstruction(params: {
-  programId?: string;
-  payer: string;
+  programId?: string | Uint8Array;
+  payer: string | Uint8Array;
   poolId: number;
-  vkId?: number;
+  vkId: number;
+  outputMask: number;
+  kemMask: number;
   rootRingKind: number;
   rootRingIdx: number;
-  outLaneId: number;
-  outSubSeq: bigint;
-  outRootSeq: bigint;
-  outMemoSeq: bigint;
-  outNfSeq: bigint;
-  outputMask: number;
-  assetMode: number;
-  unwrapWsol?: boolean;
-  publicOutflow?: { mint: string; vaultAta?: string; tokenProgram?: string } | null;
-  rollover?: { nextSubSeq?: bigint | null; nextMemoSeq?: bigint | null; nextNfSeq?: bigint | null };
   proof192: Uint8Array;
   nf0: Uint8Array;
   nf1: Uint8Array;
   cm0: Uint8Array;
   cm1: Uint8Array;
   cm2: Uint8Array;
-  publicAmountOut: bigint;
-  relayerFeeAmount: bigint;
-  recipient?: string;
-  relayerFeeRecipient?: string;
-  memosBytes: Uint8Array;
+  bInner: Uint8Array;
+  publicAmountOut?: bigint;
+  relayerFeeAmount?: bigint;
+  memos: readonly Uint8Array[];
+  kemCts?: readonly Uint8Array[];
+  bundleSeq: bigint | number;
+  siblingSeq: bigint | number;
+  subrootSeq: bigint | number;
+  memoSeq: bigint | number;
+  nfPageSeq: bigint | number;
+  kemSeq?: bigint | number | null;
+  nextBundleSeq?: bigint | number | null;
+  nextSiblingSeq?: bigint | number | null;
+  nextMemoSeq?: bigint | number | null;
+  nextKemSeq?: bigint | number | null;
+  nextNfSeq?: bigint | number | null;
+  publicOutflow?: TransactPublicOutflow | null;
   hookAccounts?: readonly RouterAccountMeta[];
 }): AudrenInstruction {
+  const programId = pubkeyToB58(params.programId ?? AUDREN_PROGRAM_ID);
+  assertU32(params.poolId, 'poolId');
+  assertU8(params.vkId, 'vkId');
+  assertU8(params.outputMask, 'outputMask');
+  assertU8(params.kemMask, 'kemMask');
+  validateRootRing(params.rootRingKind, params.rootRingIdx);
+  if (
+    (params.outputMask & ~0b111) !== 0 ||
+    (params.kemMask & ~params.outputMask) !== 0 ||
+    popcount3(params.kemMask) > 2
+  ) {
+    throw new RangeError('invalid outputMask or kemMask');
+  }
+  const numOutputs = popcount3(params.outputMask);
+  const numKems = popcount3(params.kemMask);
+  const kemCts = params.kemCts ?? [];
+  if (params.memos.length !== numOutputs || kemCts.length !== numKems) {
+    throw new RangeError('memos or kemCts count mismatch');
+  }
+  for (let i = 0; i < params.memos.length; i++) {
+    assertLen(params.memos[i]!, MEMO_ENTRY_WIRE_LEN, `memos[${i}]`);
+  }
+  for (let i = 0; i < kemCts.length; i++) {
+    assertLen(kemCts[i]!, XWING_CT_LEN, `kemCts[${i}]`);
+  }
   assertLen(params.proof192, GROTH16_PROOF_LEN, 'proof192');
   assertLen(params.nf0, 32, 'nf0');
-  if (isAllZero32(params.nf0)) {
-    throw new RangeError('nf0 must not be all-zero');
-  }
   assertLen(params.nf1, 32, 'nf1');
   assertLen(params.cm0, 32, 'cm0');
   assertLen(params.cm1, 32, 'cm1');
   assertLen(params.cm2, 32, 'cm2');
-  assertUint8Array(params.memosBytes, 'memosBytes');
-  assertU32(params.poolId, 'poolId');
-  const vkId = params.vkId ?? VK_ID_DEFAULT;
-  assertU8(vkId, 'vkId');
-  assertRootRing(params.rootRingKind, params.rootRingIdx);
-  assertLaneId(params.outLaneId, 'outLaneId');
-  assertU64(params.outSubSeq, 'outSubSeq');
-  assertU64(params.outRootSeq, 'outRootSeq');
-  assertU64(params.outMemoSeq, 'outMemoSeq');
-  assertU64(params.outNfSeq, 'outNfSeq');
-  if (!Number.isInteger(params.outputMask) || params.outputMask < 0 || params.outputMask > 0b111) {
-    throw new RangeError(`outputMask must be an integer in 0..=7, got ${params.outputMask}`);
-  }
-  const expectedMemosLen =
-    ((params.outputMask & 1) + ((params.outputMask >> 1) & 1) + ((params.outputMask >> 2) & 1)) *
-    MEMO_ENTRY_WIRE_LEN;
-  if (params.memosBytes.byteLength !== expectedMemosLen) {
-    throw new RangeError(
-      `memosBytes length must equal popcount(outputMask) * ${MEMO_ENTRY_WIRE_LEN} (${expectedMemosLen}), got ${params.memosBytes.byteLength}`,
-    );
-  }
-  toPubkeyBytes(params.payer);
-  if (params.recipient) toPubkeyBytes(params.recipient);
-  if (params.relayerFeeRecipient) toPubkeyBytes(params.relayerFeeRecipient);
-  if (params.assetMode !== ASSET_MODE_PRIVATE && params.assetMode !== ASSET_MODE_PUBLIC) {
-    throw new RangeError(`Invalid assetMode ${params.assetMode} (expected 0=PRIVATE or 1=PUBLIC)`);
-  }
-  const unwrapWsol = Boolean(params.unwrapWsol);
-  if (unwrapWsol && params.assetMode !== ASSET_MODE_PUBLIC) {
-    throw new Error('unwrapWsol requires ASSET_MODE_PUBLIC');
-  }
-  assertU64(params.publicAmountOut, 'publicAmountOut');
-  assertU64(params.relayerFeeAmount, 'relayerFeeAmount');
-  if (params.assetMode === ASSET_MODE_PUBLIC && params.publicAmountOut === 0n) {
-    throw new RangeError('ASSET_MODE_PUBLIC requires publicAmountOut > 0');
+  assertLen(params.bInner, 32, 'bInner');
+
+  if (params.nextKemSeq != null && numKems === 0) {
+    throw new RangeError('nextKemSeq requires kemMask != 0');
   }
   if (
-    params.assetMode === ASSET_MODE_PRIVATE &&
-    (params.publicAmountOut > 0n || params.relayerFeeAmount > 0n)
+    numOutputs === 0 &&
+    (params.nextBundleSeq != null ||
+      params.nextSiblingSeq != null ||
+      params.nextMemoSeq != null ||
+      params.nextKemSeq != null)
   ) {
-    throw new RangeError('ASSET_MODE_PRIVATE requires publicAmountOut === 0n and relayerFeeAmount === 0n');
-  }
-  if (params.publicAmountOut > 0n && !params.recipient) {
-    throw new Error('recipient is required when publicAmountOut > 0');
-  }
-  if (params.relayerFeeAmount > 0n && !params.relayerFeeRecipient) {
-    throw new Error('relayerFeeRecipient is required when relayerFeeAmount > 0');
+    throw new RangeError('output-page rollovers are forbidden on full exits (outputMask == 0)');
   }
 
-  const programId = params.programId ?? AUDREN_PROGRAM_ID;
-  const rSub = params.rollover?.nextSubSeq ?? null;
-  const rMemo = params.rollover?.nextMemoSeq ?? null;
-  const rNf = params.rollover?.nextNfSeq ?? null;
-  if (rSub != null) assertU64(rSub, 'rollover.nextSubSeq');
-  if (rMemo != null) assertU64(rMemo, 'rollover.nextMemoSeq');
-  if (rNf != null) assertU64(rNf, 'rollover.nextNfSeq');
-  const flags =
-    (rSub != null ? 1 : 0) |
-    (rMemo != null ? 2 : 0) |
-    (rNf != null ? 4 : 0) |
-    (unwrapWsol ? WITHDRAW_FLAG_UNWRAP_WSOL : 0);
+  const publicAmountOut = params.publicAmountOut ?? 0n;
+  const relayerFeeAmount = params.relayerFeeAmount ?? 0n;
+  assertU64(publicAmountOut, 'publicAmountOut');
+  assertU64(relayerFeeAmount, 'relayerFeeAmount');
+
+  const out = params.publicOutflow ?? null;
+  let assetMode: number;
+  if (out !== null) {
+    if (publicAmountOut === 0n) {
+      throw new RangeError('public Transact requires publicAmountOut > 0');
+    }
+    const feeRec = out.relayerFeeRecipient ? toPubkeyBytes(out.relayerFeeRecipient) : new Uint8Array(32);
+    if (relayerFeeAmount > 0n && isAllZero32(feeRec)) {
+      throw new RangeError('public Transact with relayerFeeAmount > 0 requires non-zero relayerFeeRecipient');
+    }
+    assetMode = ASSET_MODE_PUBLIC;
+  } else {
+    if (publicAmountOut !== 0n || relayerFeeAmount !== 0n) {
+      throw new RangeError('private Transact requires publicAmountOut == 0 and relayerFeeAmount == 0');
+    }
+    assetMode = ASSET_MODE_PRIVATE;
+  }
+
+  const unwrapWsol = Boolean(out?.unwrapWsol);
+  const rolloverFlags =
+    (params.nextMemoSeq != null ? TRANSACT_FLAG_NEXT_MEMO : 0) |
+    (params.nextKemSeq != null ? TRANSACT_FLAG_NEXT_KEM : 0) |
+    (params.nextNfSeq != null ? TRANSACT_FLAG_NEXT_NF : 0) |
+    (unwrapWsol ? WITHDRAW_FLAG_UNWRAP_WSOL : 0) |
+    (params.nextBundleSeq != null ? TRANSACT_FLAG_NEXT_BUNDLE : 0) |
+    (params.nextSiblingSeq != null ? TRANSACT_FLAG_NEXT_SIBLING : 0);
 
   const data = concat(
     new Uint8Array([TAG_TRANSACT]),
     u32le(params.poolId, 'poolId'),
     new Uint8Array([
-      vkId,
-      params.outLaneId,
+      params.vkId,
       params.outputMask,
-      params.assetMode,
-      flags,
+      assetMode,
+      rolloverFlags,
+      params.kemMask,
       params.rootRingKind,
       params.rootRingIdx,
     ]),
@@ -1601,74 +1759,73 @@ export function buildTransactInstruction(params: {
     params.cm0,
     params.cm1,
     params.cm2,
-    u64le(params.publicAmountOut),
-    u64le(params.relayerFeeAmount),
-    params.memosBytes,
+    params.bInner,
+    u64le(publicAmountOut, 'publicAmountOut'),
+    u64le(relayerFeeAmount, 'relayerFeeAmount'),
+    ...params.memos,
+    ...kemCts,
   );
 
-  const nf1Meta: RouterAccountMeta = isAllZero32(params.nf1)
-    ? { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false }
-    : {
+  const writesOutputs = numOutputs > 0;
+  const nf1Meta: RouterAccountMeta = !isAllZero32(params.nf1)
+    ? {
         pubkey: deriveNullifierPdaSync(params.poolId, params.nf1, programId).address,
         isSigner: false,
         isWritable: true,
-      };
+      }
+    : { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false };
 
-  const hasOutputs = params.outputMask !== 0;
   const accounts: RouterAccountMeta[] = [
-    { pubkey: params.payer, isSigner: true, isWritable: true },
+    { pubkey: pubkeyToB58(params.payer), isSigner: true, isWritable: true },
     { pubkey: derivePoolPdaSync(params.poolId, programId).address, isSigner: false, isWritable: false },
-    {
-      pubkey: deriveRootsPdaSync(params.poolId, programId).address,
-      isSigner: false,
-      isWritable: hasOutputs,
-    },
+    { pubkey: deriveRootsPdaSync(params.poolId, programId).address, isSigner: false, isWritable: writesOutputs },
     { pubkey: deriveNullifierPdaSync(params.poolId, params.nf0, programId).address, isSigner: false, isWritable: true },
     nf1Meta,
-    { pubkey: deriveLanePdaSync(params.poolId, params.outLaneId, programId).address, isSigner: false, isWritable: true },
-    { pubkey: deriveLaneRentVaultPdaSync(params.poolId, params.outLaneId, programId).address, isSigner: false, isWritable: true },
-    { pubkey: deriveSubtreePdaSync(params.poolId, params.outLaneId, params.outSubSeq, programId).address, isSigner: false, isWritable: hasOutputs },
-    { pubkey: deriveSubrootPdaSync(params.poolId, params.outLaneId, params.outRootSeq, programId).address, isSigner: false, isWritable: hasOutputs },
-    { pubkey: deriveMemoPdaSync(params.poolId, params.outLaneId, params.outMemoSeq, programId).address, isSigner: false, isWritable: hasOutputs },
-    { pubkey: deriveNfPagePdaSync(params.poolId, params.outLaneId, params.outNfSeq, programId).address, isSigner: false, isWritable: true },
+    { pubkey: deriveTreePdaSync(params.poolId, programId).address, isSigner: false, isWritable: true },
+    { pubkey: deriveRentVaultPdaSync(params.poolId, programId).address, isSigner: false, isWritable: true },
+    {
+      pubkey: deriveBundlePdaSync(params.poolId, assertU64OrSafeInt(params.bundleSeq, 'bundleSeq'), programId).address,
+      isSigner: false,
+      isWritable: writesOutputs,
+    },
+    {
+      pubkey: deriveSiblingPdaSync(params.poolId, assertU64OrSafeInt(params.siblingSeq, 'siblingSeq'), programId).address,
+      isSigner: false,
+      isWritable: writesOutputs,
+    },
+    {
+      pubkey: deriveSubrootPdaSync(params.poolId, assertU64OrSafeInt(params.subrootSeq, 'subrootSeq'), programId).address,
+      isSigner: false,
+      isWritable: writesOutputs,
+    },
+    {
+      pubkey: deriveMemoPdaSync(params.poolId, assertU64OrSafeInt(params.memoSeq, 'memoSeq'), programId).address,
+      isSigner: false,
+      isWritable: writesOutputs,
+    },
+    {
+      pubkey: deriveNfPagePdaSync(params.poolId, assertU64OrSafeInt(params.nfPageSeq, 'nfPageSeq'), programId).address,
+      isSigner: false,
+      isWritable: true,
+    },
     { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
   ];
 
-  const rec = params.recipient ?? SYSTEM_PROGRAM_ID;
-  const feeRec = params.relayerFeeRecipient ?? SYSTEM_PROGRAM_ID;
-
-  if (params.assetMode === ASSET_MODE_PUBLIC) {
-    const outflow =
-      params.publicOutflow ??
-      (unwrapWsol ? { mint: WSOL_MINT, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID } : null);
-    if (!outflow) {
-      throw new Error('publicOutflow is required for ASSET_MODE_PUBLIC');
-    }
-    const vaultAuth = deriveVaultAuthPdaSync(params.poolId, programId).address;
-    const tokenProgram = outflow.tokenProgram ?? CLASSIC_TOKEN_PROGRAM_ID;
-    if (unwrapWsol) {
-      if (outflow.mint !== WSOL_MINT) {
-        throw new Error(`unwrapWsol requires WSOL_MINT (${WSOL_MINT})`);
-      }
-      if (tokenProgram !== CLASSIC_TOKEN_PROGRAM_ID) {
-        throw new Error('unwrapWsol requires CLASSIC_TOKEN_PROGRAM_ID');
-      }
-    }
-    const vaultAta =
-      outflow.vaultAta ??
-      deriveAssociatedTokenAddressSync(vaultAuth, outflow.mint, tokenProgram).address;
-    accounts.push({ pubkey: vaultAuth, isSigner: false, isWritable: false });
-    accounts.push({ pubkey: outflow.mint, isSigner: false, isWritable: false });
-    accounts.push({ pubkey: vaultAta, isSigner: false, isWritable: true });
-    accounts.push({ pubkey: tokenProgram, isSigner: false, isWritable: false });
-    accounts.push({ pubkey: rec, isSigner: false, isWritable: true });
-    accounts.push({ pubkey: feeRec, isSigner: false, isWritable: params.relayerFeeAmount > 0n });
-    accounts.push({
-      pubkey: deriveVaultGuardPdaSync(params.poolId, outflow.mint, programId).address,
-      isSigner: false,
-      isWritable: true,
-    });
-    if (unwrapWsol) {
+  if (out !== null) {
+    const mint = pubkeyToB58(out.mint);
+    const feeRecipient = out.relayerFeeRecipient
+      ? pubkeyToB58(out.relayerFeeRecipient)
+      : SYSTEM_PROGRAM_ID;
+    accounts.push(
+      { pubkey: deriveVaultAuthPdaSync(params.poolId, programId).address, isSigner: false, isWritable: false },
+      { pubkey: mint, isSigner: false, isWritable: false },
+      { pubkey: pubkeyToB58(out.vaultAta), isSigner: false, isWritable: true },
+      { pubkey: pubkeyToB58(out.tokenProgram ?? CLASSIC_TOKEN_PROGRAM_ID), isSigner: false, isWritable: false },
+      { pubkey: pubkeyToB58(out.recipient), isSigner: false, isWritable: true },
+      { pubkey: feeRecipient, isSigner: false, isWritable: relayerFeeAmount > 0n },
+      { pubkey: deriveVaultGuardPdaSync(params.poolId, mint, programId).address, isSigner: false, isWritable: true },
+    );
+    if (out.unwrapWsol) {
       accounts.push({
         pubkey: deriveUnwrapPdaSync(params.poolId, params.nf0, programId).address,
         isSigner: false,
@@ -1677,213 +1834,183 @@ export function buildTransactInstruction(params: {
     }
   }
 
-  if (rSub != null) {
+  if (numKems > 0) {
+    if (params.kemSeq == null) throw new RangeError('kemSeq required when kemMask != 0');
     accounts.push({
-      pubkey: deriveSubtreePdaSync(params.poolId, params.outLaneId, rSub, programId).address,
+      pubkey: deriveKemPdaSync(params.poolId, assertU64OrSafeInt(params.kemSeq, 'kemSeq'), programId).address,
       isSigner: false,
       isWritable: true,
     });
   }
-  if (rMemo != null) {
+  if (params.nextBundleSeq != null) {
     accounts.push({
-      pubkey: deriveMemoPdaSync(params.poolId, params.outLaneId, rMemo, programId).address,
+      pubkey: deriveBundlePdaSync(params.poolId, assertU64OrSafeInt(params.nextBundleSeq, 'nextBundleSeq'), programId).address,
       isSigner: false,
       isWritable: true,
     });
   }
-  if (rNf != null) {
+  if (params.nextSiblingSeq != null) {
     accounts.push({
-      pubkey: deriveNfPagePdaSync(params.poolId, params.outLaneId, rNf, programId).address,
+      pubkey: deriveSiblingPdaSync(params.poolId, assertU64OrSafeInt(params.nextSiblingSeq, 'nextSiblingSeq'), programId).address,
       isSigner: false,
       isWritable: true,
     });
   }
-  if (params.hookAccounts) accounts.push(...params.hookAccounts);
+  if (params.nextMemoSeq != null) {
+    accounts.push({
+      pubkey: deriveMemoPdaSync(params.poolId, assertU64OrSafeInt(params.nextMemoSeq, 'nextMemoSeq'), programId).address,
+      isSigner: false,
+      isWritable: true,
+    });
+  }
+  if (params.nextKemSeq != null) {
+    accounts.push({
+      pubkey: deriveKemPdaSync(params.poolId, assertU64OrSafeInt(params.nextKemSeq, 'nextKemSeq'), programId).address,
+      isSigner: false,
+      isWritable: true,
+    });
+  }
+  if (params.nextNfSeq != null) {
+    accounts.push({
+      pubkey: deriveNfPagePdaSync(params.poolId, assertU64OrSafeInt(params.nextNfSeq, 'nextNfSeq'), programId).address,
+      isSigner: false,
+      isWritable: true,
+    });
+  }
+  if (params.hookAccounts) {
+    for (const h of params.hookAccounts) {
+      accounts.push({ pubkey: pubkeyToB58(h.pubkey), isSigner: false, isWritable: h.isWritable });
+    }
+  }
+
   return { programId, accounts, data };
 }
 
-/**
- * Tag 6: `ExecViaEscrow` (`560 + ext + routerIxData.length + num_changes * 106 B`).
- * Protocol-neutral shielded DeFi CPI supporting SPL, Token-2022 (including separate `TransferHook`
- * accounts), Native SOL input/output (`nativeSolIn`/`nativeSolOut`), lossless partial-fill
- * refunds (`refundLeftover`), same-mint yield/lending, and zero-output actions (`zeroOutput`).
- */
+// =============================================================================
+// 0x15 ExecViaEscrow
+// =============================================================================
+
 export function buildExecViaEscrowInstruction(params: {
-  programId?: string;
-  payer: string;
+  programId?: string | Uint8Array;
+  payer: string | Uint8Array;
   poolId: number;
-  vkId?: number;
-  rootRingKind: number;
-  rootRingIdx: number;
-  outLaneId: number;
-  outSubSeq: bigint;
-  outRootSeq: bigint;
-  outMemoSeq: bigint;
-  outNfSeq: bigint;
+  vkId: number;
   escrowShard: number;
   changeMask: number;
-  feeOnOutput?: boolean;
-  refundLeftover?: boolean;
-  zeroOutput?: boolean;
-  nativeSolIn?: boolean;
-  nativeSolOut?: boolean;
-  separateHookAccounts?: boolean;
-  hookAccounts?: readonly RouterAccountMeta[];
-  inLeg: EscrowTokenLeg;
-  outLeg: EscrowTokenLeg;
-  relayerFeeAmount: bigint;
-  relayerFeeRecipient?: string | null;
-  rollover?: { nextSubSeq?: bigint | null; nextMemoSeq?: bigint | null; nextNfSeq?: bigint | null };
+  options?: ExecViaEscrowOptions;
+  rootRingKind: number;
+  rootRingIdx: number;
   proof192: Uint8Array;
   nf0: Uint8Array;
   nf1: Uint8Array;
   cm0: Uint8Array;
   cm1: Uint8Array;
-  cm2: Uint8Array;
+  execPre: Uint8Array;
+  outPre: Uint8Array;
+  rfdPre: Uint8Array;
   amountIn: bigint;
   minAmountOut: bigint;
+  relayerFeeAmount?: bigint;
   outStealthOwner: Uint8Array;
   outBlinding: Uint8Array;
   dynMemoHead: Uint8Array;
-  dynMemoMask: Uint8Array;
-  routerProg: string;
+  dynMask72: Uint8Array;
+  routerProgram: string | Uint8Array;
   routerIxData: Uint8Array;
   routerAccounts: readonly RouterAccountMeta[];
-  extraWritablePubkeys?: readonly string[];
-  changeMemos: Uint8Array;
+  hookAccounts?: readonly RouterAccountMeta[];
+  changeMemos: readonly Uint8Array[];
+  outKemCt?: Uint8Array | null;
+  mintIn: string | Uint8Array;
+  vaultInAta: string | Uint8Array;
+  escrowInSlot: string | Uint8Array;
+  tokenProgIn?: string | Uint8Array;
+  feeInAta?: string | Uint8Array | null;
+  mintOut: string | Uint8Array;
+  vaultOutAta: string | Uint8Array;
+  escrowOutSlot: string | Uint8Array;
+  tokenProgOut?: string | Uint8Array;
+  feeOutAta?: string | Uint8Array | null;
+  bundleSeq: bigint | number;
+  siblingSeq: bigint | number;
+  subrootSeq: bigint | number;
+  memoSeq: bigint | number;
+  nfPageSeq: bigint | number;
+  kemSeq?: bigint | number | null;
+  nextBundleSeq?: bigint | number | null;
+  nextSiblingSeq?: bigint | number | null;
+  nextMemoSeq?: bigint | number | null;
+  nextKemSeq?: bigint | number | null;
+  nextNfSeq?: bigint | number | null;
 }): AudrenInstruction {
+  const programId = pubkeyToB58(params.programId ?? AUDREN_PROGRAM_ID);
+  assertU32(params.poolId, 'poolId');
+  assertU8(params.vkId, 'vkId');
+  assertEscrowShard(params.escrowShard);
+  assertU8(params.changeMask, 'changeMask');
+  validateRootRing(params.rootRingKind, params.rootRingIdx);
+  if ((params.changeMask & ~0b11) !== 0) {
+    throw new RangeError('changeMask must be in 0..=3');
+  }
+  const numChanges = popcount3(params.changeMask);
+  if (params.changeMemos.length !== numChanges) {
+    throw new RangeError('changeMemos count mismatch');
+  }
+  for (let i = 0; i < params.changeMemos.length; i++) {
+    assertLen(params.changeMemos[i]!, MEMO_ENTRY_WIRE_LEN, `changeMemos[${i}]`);
+  }
   assertLen(params.proof192, GROTH16_PROOF_LEN, 'proof192');
   assertLen(params.nf0, 32, 'nf0');
-  if (isAllZero32(params.nf0)) {
-    throw new RangeError('nf0 must not be all-zero');
-  }
   assertLen(params.nf1, 32, 'nf1');
   assertLen(params.cm0, 32, 'cm0');
   assertLen(params.cm1, 32, 'cm1');
-  assertLen(params.cm2, 32, 'cm2');
+  assertLen(params.execPre, 32, 'execPre');
+  assertLen(params.outPre, 32, 'outPre');
+  assertLen(params.rfdPre, 32, 'rfdPre');
   assertLen(params.outStealthOwner, 32, 'outStealthOwner');
   assertLen(params.outBlinding, 32, 'outBlinding');
-  if (!isCanonicalFr(params.outStealthOwner)) {
-    throw new RangeError('outStealthOwner must be a canonical BN254 Fr scalar (< modulus)');
-  }
-  if (!isCanonicalFr(params.outBlinding)) {
-    throw new RangeError('outBlinding must be a canonical BN254 Fr scalar (< modulus)');
-  }
   assertLen(params.dynMemoHead, DYN_MEMO_HEAD_LEN, 'dynMemoHead');
-  assertLen(params.dynMemoMask, MEMO_CT_LEN, 'dynMemoMask');
-  assertUint8Array(params.routerIxData, 'routerIxData');
-  assertUint8Array(params.changeMemos, 'changeMemos');
-  if (!Array.isArray(params.routerAccounts)) {
-    throw new RangeError('routerAccounts must be an array');
-  }
-  assertU32(params.poolId, 'poolId');
-  const vkId = params.vkId ?? VK_ID_DEFAULT;
-  assertU8(vkId, 'vkId');
-  assertRootRing(params.rootRingKind, params.rootRingIdx);
-  assertLaneId(params.outLaneId, 'outLaneId');
-  assertU64(params.outSubSeq, 'outSubSeq');
-  assertU64(params.outRootSeq, 'outRootSeq');
-  assertU64(params.outMemoSeq, 'outMemoSeq');
-  assertU64(params.outNfSeq, 'outNfSeq');
-  assertEscrowShard(params.escrowShard);
-  if (!Number.isInteger(params.changeMask) || params.changeMask < 0 || params.changeMask > 0b11) {
-    throw new RangeError(`changeMask must be an integer in 0..=3, got ${params.changeMask}`);
-  }
-  const feeOnOutput = Boolean(params.feeOnOutput);
-  const refundLeftover = Boolean(params.refundLeftover);
-  const zeroOutput = Boolean(params.zeroOutput);
-  const nativeSolIn = Boolean(params.nativeSolIn);
-  const nativeSolOut = Boolean(params.nativeSolOut);
-  const separateHookAccounts = Boolean(params.separateHookAccounts);
+  assertLen(params.dynMask72, MEMO_CT_LEN, 'dynMask72');
   assertU64(params.amountIn, 'amountIn');
-  if (params.amountIn === 0n) {
-    throw new RangeError('amountIn must be > 0');
-  }
-  toPubkeyBytes(params.payer);
-  toPubkeyBytes(params.routerProg);
-  toPubkeyBytes(params.inLeg.mint);
-  toPubkeyBytes(params.outLeg.mint);
-  if (params.relayerFeeRecipient) toPubkeyBytes(params.relayerFeeRecipient);
   assertU64(params.minAmountOut, 'minAmountOut');
-  assertU64(params.relayerFeeAmount, 'relayerFeeAmount');
-  assertU16(params.routerIxData.byteLength, 'routerIxData.byteLength');
-  if (params.routerAccounts.length === 0 || params.routerAccounts.length > 64) {
-    throw new RangeError(
-      `routerAccounts.length must be in 1..=64, got ${params.routerAccounts.length}`,
-    );
+  const relayerFeeAmount = params.relayerFeeAmount ?? 0n;
+  assertU64(relayerFeeAmount, 'relayerFeeAmount');
+
+  if (!(params.routerIxData instanceof Uint8Array) || params.routerIxData.byteLength > U16_MAX) {
+    throw new RangeError('routerIxData must be a Uint8Array of length <= 65535');
+  }
+  const opts = params.options ?? {};
+  const outKemCt = params.outKemCt ?? null;
+  if (outKemCt !== null) assertLen(outKemCt, XWING_CT_LEN, 'outKemCt');
+  const hasOutKem = outKemCt !== null;
+  if (opts.zeroOutput && hasOutKem) {
+    throw new RangeError('outKemCt is forbidden when zeroOutput is set');
+  }
+  if (params.nextKemSeq != null && !hasOutKem) {
+    throw new RangeError('nextKemSeq requires outKemCt');
   }
   const hookAccounts = params.hookAccounts ?? [];
-  if (!separateHookAccounts && hookAccounts.length > 0) {
-    throw new Error('hookAccounts requires separateHookAccounts: true');
+  if (!opts.separateHookAccounts && hookAccounts.length > 0) {
+    throw new RangeError('hookAccounts requires options.separateHookAccounts = true');
   }
-  if (hookAccounts.length > 64) {
-    throw new RangeError(`hookAccounts.length must be <= 64, got ${hookAccounts.length}`);
-  }
-  const numChanges = (params.changeMask & 1) + ((params.changeMask >> 1) & 1);
-  if (params.changeMemos.byteLength !== numChanges * MEMO_ENTRY_WIRE_LEN) {
-    throw new RangeError(
-      `changeMemos length must equal popcount(changeMask) * ${MEMO_ENTRY_WIRE_LEN} (${numChanges * MEMO_ENTRY_WIRE_LEN}), got ${params.changeMemos.byteLength}`,
-    );
-  }
-  if (params.relayerFeeAmount > 0n && !params.relayerFeeRecipient) {
-    throw new Error('relayerFeeRecipient is required when relayerFeeAmount > 0');
-  }
-  if (feeOnOutput && (params.relayerFeeAmount === 0n || zeroOutput)) {
-    throw new Error('feeOnOutput requires relayerFeeAmount > 0 and !zeroOutput');
-  }
-  if (zeroOutput && (params.minAmountOut !== 0n || nativeSolOut)) {
-    throw new Error('zeroOutput requires minAmountOut === 0n and !nativeSolOut');
-  }
-  const inTokenProg = params.inLeg.tokenProgram ?? CLASSIC_TOKEN_PROGRAM_ID;
-  const outTokenProg = params.outLeg.tokenProgram ?? CLASSIC_TOKEN_PROGRAM_ID;
-  if (nativeSolIn && (params.inLeg.mint !== WSOL_MINT || inTokenProg !== CLASSIC_TOKEN_PROGRAM_ID)) {
-    throw new Error('nativeSolIn requires WSOL_MINT and CLASSIC_TOKEN_PROGRAM_ID');
-  }
-  if (nativeSolOut && (params.outLeg.mint !== WSOL_MINT || outTokenProg !== CLASSIC_TOKEN_PROGRAM_ID)) {
-    throw new Error('nativeSolOut requires WSOL_MINT and CLASSIC_TOKEN_PROGRAM_ID');
-  }
-  const sameMint = params.inLeg.mint === params.outLeg.mint;
-  const escrowAliases = sameMint && nativeSolIn === nativeSolOut;
-  if (escrowAliases && !zeroOutput && refundLeftover) {
-    throw new Error(
-      'refundLeftover cannot be combined with same-mint non-zero-output ExecViaEscrow',
-    );
-  }
-  const programId = params.programId ?? AUDREN_PROGRAM_ID;
-  const vaultAuth = deriveVaultAuthPdaSync(params.poolId, programId).address;
-  const escrowPda = deriveEscrowPdaSync(params.poolId, params.escrowShard, programId).address;
-  const rSub = params.rollover?.nextSubSeq ?? null;
-  const rMemo = params.rollover?.nextMemoSeq ?? null;
-  const rNf = params.rollover?.nextNfSeq ?? null;
-  if (rSub != null) assertU64(rSub, 'rollover.nextSubSeq');
-  if (rMemo != null) assertU64(rMemo, 'rollover.nextMemoSeq');
-  if (rNf != null) assertU64(rNf, 'rollover.nextNfSeq');
+
   const extFlags =
-    (nativeSolOut ? EXEC_EXT_FLAG_NATIVE_SOL_OUT : 0) |
-    (separateHookAccounts ? EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS : 0);
+    boundExtFlags(opts) |
+    (params.nextBundleSeq != null ? EXEC_EXT_FLAG_NEXT_BUNDLE : 0) |
+    (params.nextSiblingSeq != null ? EXEC_EXT_FLAG_NEXT_SIBLING : 0) |
+    (params.nextKemSeq != null ? EXEC_EXT_FLAG_NEXT_KEM : 0);
+
   const flags =
-    (rSub != null ? 1 : 0) |
-    (rMemo != null ? 2 : 0) |
-    (rNf != null ? 4 : 0) |
-    (feeOnOutput ? EXEC_FLAG_FEE_ON_OUTPUT : 0) |
-    (refundLeftover ? EXEC_FLAG_REFUND_LEFTOVER : 0) |
-    (zeroOutput ? EXEC_FLAG_ZERO_OUTPUT : 0) |
-    (nativeSolIn ? EXEC_FLAG_NATIVE_SOL_IN : 0) |
+    boundExecFlags(opts, hasOutKem) |
+    (params.nextMemoSeq != null ? EXEC_FLAG_NEXT_MEMO : 0) |
+    (params.nextNfSeq != null ? EXEC_FLAG_NEXT_NF : 0) |
     (extFlags !== 0 ? EXEC_FLAG_EXTENDED : 0);
 
-  const extHeader =
-    extFlags === 0
-      ? new Uint8Array(0)
-      : separateHookAccounts
-        ? new Uint8Array([extFlags, params.routerAccounts.length])
-        : new Uint8Array([extFlags]);
-
-  const data = concat(
+  const chunks: Uint8Array[] = [
     new Uint8Array([TAG_EXEC_VIA_ESCROW]),
     u32le(params.poolId, 'poolId'),
     new Uint8Array([
-      vkId,
-      params.outLaneId,
+      params.vkId,
       params.escrowShard,
       params.changeMask,
       flags,
@@ -1895,362 +2022,369 @@ export function buildExecViaEscrowInstruction(params: {
     params.nf1,
     params.cm0,
     params.cm1,
-    params.cm2,
-    u64le(params.amountIn),
-    u64le(params.minAmountOut),
-    u64le(params.relayerFeeAmount),
+    params.execPre,
+    params.outPre,
+    params.rfdPre,
+    u64le(params.amountIn, 'amountIn'),
+    u64le(params.minAmountOut, 'minAmountOut'),
+    u64le(relayerFeeAmount, 'relayerFeeAmount'),
     params.outStealthOwner,
     params.outBlinding,
     params.dynMemoHead,
-    params.dynMemoMask,
-    u16le(params.routerIxData.byteLength),
-    extHeader,
-    params.routerIxData,
-    params.changeMemos,
-  );
+    params.dynMask72,
+    u16le(params.routerIxData.byteLength, 'routerIxData.length'),
+  ];
+  if (extFlags !== 0) {
+    chunks.push(new Uint8Array([extFlags]));
+    if (opts.separateHookAccounts) {
+      assertU8(params.routerAccounts.length, 'routerAccounts.length');
+      chunks.push(new Uint8Array([params.routerAccounts.length]));
+    }
+  }
+  chunks.push(params.routerIxData, ...params.changeMemos);
+  if (outKemCt !== null) chunks.push(outKemCt);
+  const data = concat(...chunks);
 
-  const nf1Meta: RouterAccountMeta = isAllZero32(params.nf1)
-    ? { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false }
-    : {
+  const vaultAuth = deriveVaultAuthPdaSync(params.poolId, programId).address;
+  const escrowPda = deriveEscrowPdaSync(params.poolId, params.escrowShard, programId).address;
+  const mintIn = pubkeyToB58(params.mintIn);
+  const mintOut = pubkeyToB58(params.mintOut);
+  const vaultGuardIn = deriveVaultGuardPdaSync(params.poolId, mintIn, programId).address;
+  const needsRootWrite = !(opts.zeroOutput && params.changeMask === 0 && !opts.refundLeftover);
+  const escrowWritable = Boolean(opts.nativeSolIn || opts.nativeSolOut);
+
+  const nf1Meta: RouterAccountMeta = !isAllZero32(params.nf1)
+    ? {
         pubkey: deriveNullifierPdaSync(params.poolId, params.nf1, programId).address,
         isSigner: false,
         isWritable: true,
-      };
+      }
+    : { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false };
 
-  const inVaultAta =
-    params.inLeg.vaultAta ??
-    deriveAssociatedTokenAddressSync(vaultAuth, params.inLeg.mint, inTokenProg).address;
-  const inEscrowAta =
-    params.inLeg.escrowAta ??
-    (nativeSolIn
-      ? deriveUnwrapPdaSync(params.poolId, params.nf0, programId).address
-      : deriveAssociatedTokenAddressSync(escrowPda, params.inLeg.mint, inTokenProg).address);
-
-  const outVaultAta =
-    params.outLeg.vaultAta ??
-    deriveAssociatedTokenAddressSync(vaultAuth, params.outLeg.mint, outTokenProg).address;
-  const outEscrowAta =
-    params.outLeg.escrowAta ??
-    (nativeSolOut || (zeroOutput && nativeSolIn && sameMint)
-      ? escrowPda
-      : deriveAssociatedTokenAddressSync(escrowPda, params.outLeg.mint, outTokenProg).address);
-
-  const needsRootWrite = !(zeroOutput && params.changeMask === 0 && !refundLeftover);
   const accounts: RouterAccountMeta[] = [
-    { pubkey: params.payer, isSigner: true, isWritable: true },
+    { pubkey: pubkeyToB58(params.payer), isSigner: true, isWritable: true },
     { pubkey: derivePoolPdaSync(params.poolId, programId).address, isSigner: false, isWritable: false },
     { pubkey: deriveRootsPdaSync(params.poolId, programId).address, isSigner: false, isWritable: needsRootWrite },
     { pubkey: deriveNullifierPdaSync(params.poolId, params.nf0, programId).address, isSigner: false, isWritable: true },
     nf1Meta,
-    { pubkey: deriveLanePdaSync(params.poolId, params.outLaneId, programId).address, isSigner: false, isWritable: true },
-    { pubkey: deriveLaneRentVaultPdaSync(params.poolId, params.outLaneId, programId).address, isSigner: false, isWritable: true },
-    { pubkey: deriveSubtreePdaSync(params.poolId, params.outLaneId, params.outSubSeq, programId).address, isSigner: false, isWritable: needsRootWrite },
-    { pubkey: deriveSubrootPdaSync(params.poolId, params.outLaneId, params.outRootSeq, programId).address, isSigner: false, isWritable: needsRootWrite },
-    { pubkey: deriveMemoPdaSync(params.poolId, params.outLaneId, params.outMemoSeq, programId).address, isSigner: false, isWritable: needsRootWrite },
-    { pubkey: deriveNfPagePdaSync(params.poolId, params.outLaneId, params.outNfSeq, programId).address, isSigner: false, isWritable: true },
-    { pubkey: escrowPda, isSigner: false, isWritable: true },
-    { pubkey: params.routerProg, isSigner: false, isWritable: false },
-    { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
-    // Input leg
-    { pubkey: vaultAuth, isSigner: false, isWritable: false },
-    { pubkey: params.inLeg.mint, isSigner: false, isWritable: false },
-    { pubkey: inVaultAta, isSigner: false, isWritable: true },
-    { pubkey: inEscrowAta, isSigner: false, isWritable: true },
-    { pubkey: inTokenProg, isSigner: false, isWritable: false },
+    { pubkey: deriveTreePdaSync(params.poolId, programId).address, isSigner: false, isWritable: true },
+    { pubkey: deriveRentVaultPdaSync(params.poolId, programId).address, isSigner: false, isWritable: true },
     {
-      pubkey: deriveVaultGuardPdaSync(params.poolId, params.inLeg.mint, programId).address,
+      pubkey: deriveBundlePdaSync(params.poolId, assertU64OrSafeInt(params.bundleSeq, 'bundleSeq'), programId).address,
+      isSigner: false,
+      isWritable: needsRootWrite,
+    },
+    {
+      pubkey: deriveSiblingPdaSync(params.poolId, assertU64OrSafeInt(params.siblingSeq, 'siblingSeq'), programId).address,
+      isSigner: false,
+      isWritable: needsRootWrite,
+    },
+    {
+      pubkey: deriveSubrootPdaSync(params.poolId, assertU64OrSafeInt(params.subrootSeq, 'subrootSeq'), programId).address,
+      isSigner: false,
+      isWritable: needsRootWrite,
+    },
+    {
+      pubkey: deriveMemoPdaSync(params.poolId, assertU64OrSafeInt(params.memoSeq, 'memoSeq'), programId).address,
+      isSigner: false,
+      isWritable: needsRootWrite,
+    },
+    {
+      pubkey: deriveNfPagePdaSync(params.poolId, assertU64OrSafeInt(params.nfPageSeq, 'nfPageSeq'), programId).address,
       isSigner: false,
       isWritable: true,
     },
+    { pubkey: escrowPda, isSigner: false, isWritable: escrowWritable },
+    { pubkey: pubkeyToB58(params.routerProgram), isSigner: false, isWritable: false },
+    { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
   ];
 
-  if (params.relayerFeeAmount > 0n && !feeOnOutput) {
-    accounts.push({ pubkey: params.relayerFeeRecipient!, isSigner: false, isWritable: true });
-  }
-
-  // Output leg
+  // in_leg (6 | 7)
   accounts.push(
     { pubkey: vaultAuth, isSigner: false, isWritable: false },
-    { pubkey: params.outLeg.mint, isSigner: false, isWritable: false },
-    { pubkey: outVaultAta, isSigner: false, isWritable: true },
-    { pubkey: outEscrowAta, isSigner: false, isWritable: true },
-    { pubkey: outTokenProg, isSigner: false, isWritable: false },
+    { pubkey: mintIn, isSigner: false, isWritable: false },
+    { pubkey: pubkeyToB58(params.vaultInAta), isSigner: false, isWritable: true },
+    { pubkey: pubkeyToB58(params.escrowInSlot), isSigner: false, isWritable: true },
+    { pubkey: pubkeyToB58(params.tokenProgIn ?? CLASSIC_TOKEN_PROGRAM_ID), isSigner: false, isWritable: false },
+    { pubkey: vaultGuardIn, isSigner: false, isWritable: true },
   );
-
-  if (params.relayerFeeAmount > 0n && feeOnOutput) {
-    accounts.push({ pubkey: params.relayerFeeRecipient!, isSigner: false, isWritable: true });
+  if (relayerFeeAmount > 0n && !opts.feeOnOutput) {
+    if (!params.feeInAta) throw new RangeError('feeInAta required when feeOnOutput == false');
+    accounts.push({ pubkey: pubkeyToB58(params.feeInAta), isSigner: false, isWritable: true });
   }
 
-  if (rSub != null) {
+  // out_leg (5 | 6)
+  accounts.push(
+    { pubkey: vaultAuth, isSigner: false, isWritable: false },
+    { pubkey: mintOut, isSigner: false, isWritable: false },
+    { pubkey: pubkeyToB58(params.vaultOutAta), isSigner: false, isWritable: true },
+    { pubkey: pubkeyToB58(params.escrowOutSlot), isSigner: false, isWritable: true },
+    { pubkey: pubkeyToB58(params.tokenProgOut ?? CLASSIC_TOKEN_PROGRAM_ID), isSigner: false, isWritable: false },
+  );
+  if (relayerFeeAmount > 0n && opts.feeOnOutput) {
+    if (!params.feeOutAta) throw new RangeError('feeOutAta required when feeOnOutput == true');
+    accounts.push({ pubkey: pubkeyToB58(params.feeOutAta), isSigner: false, isWritable: true });
+  }
+
+  // kem_page?
+  if (hasOutKem) {
+    if (params.kemSeq == null) throw new RangeError('kemSeq required when outKemCt is provided');
     accounts.push({
-      pubkey: deriveSubtreePdaSync(params.poolId, params.outLaneId, rSub, programId).address,
+      pubkey: deriveKemPdaSync(params.poolId, assertU64OrSafeInt(params.kemSeq, 'kemSeq'), programId).address,
       isSigner: false,
       isWritable: true,
     });
   }
-  if (rMemo != null) {
+
+  // roll_leg: next_bundle?, next_sibling?, next_memo?, next_kem?, next_nf?
+  if (params.nextBundleSeq != null) {
     accounts.push({
-      pubkey: deriveMemoPdaSync(params.poolId, params.outLaneId, rMemo, programId).address,
+      pubkey: deriveBundlePdaSync(params.poolId, assertU64OrSafeInt(params.nextBundleSeq, 'nextBundleSeq'), programId).address,
       isSigner: false,
       isWritable: true,
     });
   }
-  if (rNf != null) {
+  if (params.nextSiblingSeq != null) {
     accounts.push({
-      pubkey: deriveNfPagePdaSync(params.poolId, params.outLaneId, rNf, programId).address,
+      pubkey: deriveSiblingPdaSync(params.poolId, assertU64OrSafeInt(params.nextSiblingSeq, 'nextSiblingSeq'), programId).address,
+      isSigner: false,
+      isWritable: true,
+    });
+  }
+  if (params.nextMemoSeq != null) {
+    accounts.push({
+      pubkey: deriveMemoPdaSync(params.poolId, assertU64OrSafeInt(params.nextMemoSeq, 'nextMemoSeq'), programId).address,
+      isSigner: false,
+      isWritable: true,
+    });
+  }
+  if (params.nextKemSeq != null) {
+    accounts.push({
+      pubkey: deriveKemPdaSync(params.poolId, assertU64OrSafeInt(params.nextKemSeq, 'nextKemSeq'), programId).address,
+      isSigner: false,
+      isWritable: true,
+    });
+  }
+  if (params.nextNfSeq != null) {
+    accounts.push({
+      pubkey: deriveNfPagePdaSync(params.poolId, assertU64OrSafeInt(params.nextNfSeq, 'nextNfSeq'), programId).address,
       isSigner: false,
       isWritable: true,
     });
   }
 
-  const precedingWritable = accounts.filter((a) => a.isWritable).map((a) => a.pubkey);
-  if (params.hookAccounts) {
-    for (const ha of params.hookAccounts) {
-      if (ha.isWritable) precedingWritable.push(ha.pubkey);
+  const hookWritable = new Set<string>();
+  if (opts.separateHookAccounts) {
+    for (const h of hookAccounts) {
+      if (h.isWritable) hookWritable.add(pubkeyToB58(h.pubkey));
     }
   }
-  const normalizedRouterAccounts = prepareEscrowAccountsForAudren(
-    params.routerAccounts,
-    escrowPda,
-    params.extraWritablePubkeys
-      ? [...precedingWritable, ...params.extraWritablePubkeys]
-      : precedingWritable,
-  );
-  accounts.push(...normalizedRouterAccounts);
-  if (separateHookAccounts && params.hookAccounts) {
-    for (const ha of params.hookAccounts) {
-      accounts.push({
-        pubkey: ha.pubkey,
-        isSigner: false,
-        isWritable: ha.isWritable,
-      });
+  for (const m of params.routerAccounts) {
+    const pk = pubkeyToB58(m.pubkey);
+    if (m.isSigner && pk !== escrowPda) {
+      throw new RangeError(`routerAccounts may not require a non-escrow CPI signer: ${pk}`);
+    }
+    accounts.push({
+      pubkey: pk,
+      isSigner: false,
+      isWritable: m.isWritable || hookWritable.has(pk),
+    });
+  }
+  if (opts.separateHookAccounts) {
+    for (const h of hookAccounts) {
+      accounts.push({ pubkey: pubkeyToB58(h.pubkey), isSigner: false, isWritable: h.isWritable });
     }
   }
+
+  const distinctKeys = new Set<string>([programId]);
+  for (const m of accounts) distinctKeys.add(m.pubkey);
+  if (distinctKeys.size > 64) {
+    throw new RangeError(
+      `ExecViaEscrow instruction exceeds Solana 64-account distinct transaction ceiling (${distinctKeys.size} keys)`,
+    );
+  }
+
   return { programId, accounts, data };
 }
 
-/**
- * Tag 7: `SetPaused` (2 or 3 accounts, 6 B).
- * `pauseLevel`: `0` (`PAUSE_OPEN`), `1` (`PAUSE_SOFT`), or `2` (`PAUSE_HARD_FREEZE`).
- * Set `useGuardianPda: true` when signing with the pool's escalation-only `PoolGuardian`.
- */
+// =============================================================================
+// 0x16 SetPaused
+// =============================================================================
+
 export function buildSetPausedInstruction(params: {
-  programId?: string;
-  signer: string;
+  programId?: string | Uint8Array;
+  signer: string | Uint8Array;
   poolId: number;
   pauseLevel: number;
-  useGuardianPda?: boolean;
+  asGuardian?: boolean;
 }): AudrenInstruction {
-  if (!Number.isInteger(params.pauseLevel) || params.pauseLevel < 0 || params.pauseLevel > PAUSE_HARD_FREEZE) {
-    throw new RangeError(
-      `pauseLevel must be 0 (PAUSE_OPEN), 1 (PAUSE_SOFT), or 2 (PAUSE_HARD_FREEZE), got ${String(params.pauseLevel)}`,
-    );
+  const programId = pubkeyToB58(params.programId ?? AUDREN_PROGRAM_ID);
+  assertU32(params.poolId, 'poolId');
+  assertU8(params.pauseLevel, 'pauseLevel');
+  if (params.pauseLevel > PAUSE_HARD_FREEZE) {
+    throw new RangeError('pauseLevel must be 0..=2');
   }
-  const programId = params.programId ?? AUDREN_PROGRAM_ID;
-  toPubkeyBytes(programId);
-  toPubkeyBytes(params.signer);
   const data = concat(
     new Uint8Array([TAG_SET_PAUSED]),
     u32le(params.poolId, 'poolId'),
     new Uint8Array([params.pauseLevel]),
   );
   const accounts: RouterAccountMeta[] = [
-    { pubkey: params.signer, isSigner: true, isWritable: false },
+    { pubkey: pubkeyToB58(params.signer), isSigner: true, isWritable: false },
     { pubkey: derivePoolPdaSync(params.poolId, programId).address, isSigner: false, isWritable: true },
   ];
-  if (params.useGuardianPda !== undefined && typeof params.useGuardianPda !== 'boolean') {
-    throw new RangeError(`useGuardianPda must be a boolean, got ${String(params.useGuardianPda)}`);
-  }
-  if (params.useGuardianPda) {
+  if (params.asGuardian) {
     accounts.push({
       pubkey: deriveGuardianPdaSync(params.poolId, programId).address,
       isSigner: false,
       isWritable: false,
     });
   }
-  return {
-    programId,
-    accounts,
-    data,
-  };
+  return { programId, accounts, data };
 }
 
-/**
- * Tag 8: `UpdatePool`.
- * Sub-actions: `params` (22 B, 2 accounts), `proposeAuthority` (38 B, 2 accounts),
- * `acceptAuthority` (6 B, 2 accounts), `renounceAuthority` (6 B, 2 accounts, requires `paused == 0`),
- * `setGuardian` (38 B, 4 accounts), `setVaultGuard` (32 B, 5 accounts).
- */
+// =============================================================================
+// 0x17 UpdatePool
+// =============================================================================
+
 export function buildUpdatePoolInstruction(params: {
-  programId?: string;
-  signer: string;
+  programId?: string | Uint8Array;
+  signer: string | Uint8Array;
   poolId: number;
   action: UpdatePoolAction;
 }): AudrenInstruction {
-  if (!params || typeof params !== 'object' || !params.action || typeof params.action !== 'object') {
-    throw new RangeError('buildUpdatePoolInstruction requires a valid action object');
-  }
-  const signer = base58Encode(toPubkeyBytes(params.signer));
-  const programId = params.programId ?? AUDREN_PROGRAM_ID;
+  const programId = pubkeyToB58(params.programId ?? AUDREN_PROGRAM_ID);
+  assertU32(params.poolId, 'poolId');
   const poolPda = derivePoolPdaSync(params.poolId, programId).address;
-  let data: Uint8Array;
-  let accounts: RouterAccountMeta[];
-  switch (params.action.kind) {
+
+  const chunks: Uint8Array[] = [new Uint8Array([TAG_UPDATE_POOL]), u32le(params.poolId, 'poolId')];
+  const accounts: RouterAccountMeta[] = [
+    { pubkey: pubkeyToB58(params.signer), isSigner: true, isWritable: false },
+    { pubkey: poolPda, isSigner: false, isWritable: true },
+  ];
+
+  const act = params.action;
+  switch (act.kind) {
     case 'params':
-      data = concat(
-        new Uint8Array([TAG_UPDATE_POOL]),
-        u32le(params.poolId, 'poolId'),
+      chunks.push(
         new Uint8Array([UPDATE_POOL_PARAMS]),
-        u64le(params.action.noteRentFee, 'noteRentFee'),
-        u64le(params.action.nfRentFee, 'nfRentFee'),
+        u64le(act.noteRentFee, 'noteRentFee'),
+        u64le(act.nfRentFee, 'nfRentFee'),
+        u64le(act.kemRentFee, 'kemRentFee'),
       );
-      accounts = [
-        { pubkey: signer, isSigner: true, isWritable: false },
-        { pubkey: poolPda, isSigner: false, isWritable: true },
-      ];
       break;
     case 'proposeAuthority':
-      data = concat(
-        new Uint8Array([TAG_UPDATE_POOL]),
-        u32le(params.poolId, 'poolId'),
-        new Uint8Array([UPDATE_POOL_PROPOSE_AUTHORITY]),
-        toPubkeyBytes(params.action.pendingAuthority),
-      );
-      accounts = [
-        { pubkey: signer, isSigner: true, isWritable: false },
-        { pubkey: poolPda, isSigner: false, isWritable: true },
-      ];
+      chunks.push(new Uint8Array([UPDATE_POOL_PROPOSE_AUTHORITY]), toPubkeyBytes(act.pendingAuthority));
       break;
     case 'acceptAuthority':
-      data = concat(
-        new Uint8Array([TAG_UPDATE_POOL]),
-        u32le(params.poolId, 'poolId'),
-        new Uint8Array([UPDATE_POOL_ACCEPT_AUTHORITY]),
-      );
-      accounts = [
-        { pubkey: signer, isSigner: true, isWritable: false },
-        { pubkey: poolPda, isSigner: false, isWritable: true },
-      ];
+      chunks.push(new Uint8Array([UPDATE_POOL_ACCEPT_AUTHORITY]));
       break;
     case 'renounceAuthority':
-      data = concat(
-        new Uint8Array([TAG_UPDATE_POOL]),
-        u32le(params.poolId, 'poolId'),
-        new Uint8Array([UPDATE_POOL_RENOUNCE_AUTHORITY]),
-      );
-      accounts = [
-        { pubkey: signer, isSigner: true, isWritable: false },
-        { pubkey: poolPda, isSigner: false, isWritable: true },
-      ];
+      chunks.push(new Uint8Array([UPDATE_POOL_RENOUNCE_AUTHORITY]));
       break;
     case 'setGuardian':
-      data = concat(
-        new Uint8Array([TAG_UPDATE_POOL]),
-        u32le(params.poolId, 'poolId'),
-        new Uint8Array([UPDATE_POOL_SET_GUARDIAN]),
-        toPubkeyBytes(params.action.guardian),
-      );
-      accounts = [
-        { pubkey: signer, isSigner: true, isWritable: true },
-        { pubkey: poolPda, isSigner: false, isWritable: false },
+      chunks.push(new Uint8Array([UPDATE_POOL_SET_GUARDIAN]), toPubkeyBytes(act.guardian));
+      if (!act.rentPayer) accounts[0]!.isWritable = true;
+      accounts.push(
         { pubkey: deriveGuardianPdaSync(params.poolId, programId).address, isSigner: false, isWritable: true },
         { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
-      ];
+      );
+      if (act.rentPayer) {
+        accounts.push({ pubkey: pubkeyToB58(act.rentPayer), isSigner: true, isWritable: true });
+      }
       break;
     case 'setVaultGuard': {
-      const { mint, enabled, maxOutflow, windowSlots, maxSingleTx, resetUsed = false } = params.action;
-      if (typeof enabled !== 'boolean') {
-        throw new RangeError(`setVaultGuard.enabled must be a boolean, got ${String(enabled)}`);
-      }
-      if (typeof resetUsed !== 'boolean') {
-        throw new RangeError(`setVaultGuard.resetUsed must be a boolean, got ${String(resetUsed)}`);
-      }
-      const mintBytes = toPubkeyBytes(mint);
+      assertU64(act.maxOutflow, 'maxOutflow');
+      assertU64(act.windowSlots, 'windowSlots');
+      assertU64(act.maxSingleTx, 'maxSingleTx');
       if (
-        enabled &&
-        (maxOutflow <= 0n ||
-          windowSlots <= 0n ||
-          windowSlots > MAX_VAULT_GUARD_WINDOW_SLOTS ||
-          (maxSingleTx > 0n && maxSingleTx > maxOutflow))
+        act.enabled &&
+        (act.maxOutflow === 0n ||
+          act.windowSlots === 0n ||
+          act.windowSlots > MAX_VAULT_GUARD_WINDOW_SLOTS ||
+          (act.maxSingleTx > 0n && act.maxSingleTx > act.maxOutflow))
       ) {
-        throw new RangeError(
-          'enabled VaultGuard requires maxOutflow > 0, 0 < windowSlots <= MAX_VAULT_GUARD_WINDOW_SLOTS, and maxSingleTx <= maxOutflow',
-        );
+        throw new RangeError('invalid VaultGuard bounds');
       }
-      data = concat(
-        new Uint8Array([TAG_UPDATE_POOL]),
-        u32le(params.poolId, 'poolId'),
-        new Uint8Array([UPDATE_POOL_SET_VAULT_GUARD]),
-        new Uint8Array([enabled ? 1 : 0]),
-        u64le(maxOutflow, 'maxOutflow'),
-        u64le(windowSlots, 'windowSlots'),
-        u64le(maxSingleTx, 'maxSingleTx'),
-        new Uint8Array([resetUsed ? 1 : 0]),
+      const mint = pubkeyToB58(act.mint);
+      chunks.push(
+        new Uint8Array([UPDATE_POOL_SET_VAULT_GUARD, act.enabled ? 1 : 0]),
+        u64le(act.maxOutflow, 'maxOutflow'),
+        u64le(act.windowSlots, 'windowSlots'),
+        u64le(act.maxSingleTx, 'maxSingleTx'),
+        new Uint8Array([act.resetUsed ? 1 : 0]),
       );
-      accounts = [
-        { pubkey: signer, isSigner: true, isWritable: true },
-        { pubkey: poolPda, isSigner: false, isWritable: false },
-        { pubkey: deriveVaultGuardPdaSync(params.poolId, mintBytes, programId).address, isSigner: false, isWritable: true },
-        { pubkey: base58Encode(mintBytes), isSigner: false, isWritable: false },
+      if (!act.rentPayer) accounts[0]!.isWritable = true;
+      accounts.push(
+        { pubkey: deriveVaultGuardPdaSync(params.poolId, mint, programId).address, isSigner: false, isWritable: true },
+        { pubkey: mint, isSigner: false, isWritable: false },
         { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
-      ];
+      );
+      if (act.rentPayer) {
+        accounts.push({ pubkey: pubkeyToB58(act.rentPayer), isSigner: true, isWritable: true });
+      }
       break;
     }
-    default:
-      throw new RangeError(
-        `Unknown UpdatePool action kind: ${String((params.action as { kind?: unknown }).kind)}`,
+    case 'setTimelockDelay':
+      assertU64(act.newDelaySlots, 'newDelaySlots');
+      if (act.newDelaySlots > MAX_TIMELOCK_DELAY_SLOTS) {
+        throw new RangeError(`timelock delay exceeds maximum ${MAX_TIMELOCK_DELAY_SLOTS}`);
+      }
+      chunks.push(new Uint8Array([UPDATE_POOL_SET_TIMELOCK_DELAY]), u64le(act.newDelaySlots, 'newDelaySlots'));
+      break;
+    case 'queueTimelock':
+      assertU8(act.timelockKind, 'timelockKind');
+      assertLen(act.actionHash, 32, 'actionHash');
+      if (
+        act.timelockKind < TIMELOCK_KIND_UNPAUSE ||
+        act.timelockKind > TIMELOCK_KIND_RENOUNCE_AUTHORITY ||
+        isAllZero32(act.actionHash)
+      ) {
+        throw new RangeError('invalid timelockKind or zero actionHash');
+      }
+      chunks.push(new Uint8Array([UPDATE_POOL_QUEUE_TIMELOCK, act.timelockKind]), act.actionHash);
+      break;
+    case 'cancelTimelock':
+      chunks.push(new Uint8Array([UPDATE_POOL_CANCEL_TIMELOCK]));
+      if (act.asGuardian) {
+        accounts.push({
+          pubkey: deriveGuardianPdaSync(params.poolId, programId).address,
+          isSigner: false,
+          isWritable: false,
+        });
+      }
+      break;
+    case 'rotateVk':
+      assertU8(act.newVkId, 'newVkId');
+      chunks.push(new Uint8Array([UPDATE_POOL_ROTATE_VK, act.newVkId]));
+      accounts.push(
+        { pubkey: deriveTreePdaSync(params.poolId, programId).address, isSigner: false, isWritable: false },
+        { pubkey: deriveRootsPdaSync(params.poolId, programId).address, isSigner: false, isWritable: true },
       );
+      break;
   }
-  return {
-    programId,
-    accounts,
-    data,
-  };
+
+  return { programId, accounts, data: concat(...chunks) };
 }
 
-/**
- * Compute the canonical BN254 Fr public input for `TripSoundnessCanary` (`TAG_TRIP_SOUNDNESS_CANARY = 0x09`):
- * `maskToFrBe(SHA-256("audren/v1/soundness_canary" || programId || poolId_le4 || vkId))`.
- */
-export function computeSoundnessCanaryPublicInput(
-  programId: string | Uint8Array,
-  poolId: number,
-  vkId = VK_ID_DEFAULT,
-): Uint8Array {
-  assertU8(vkId, 'vkId');
-  const preimage = concat(
-    utf8Encoder.encode(SOUNDNESS_CANARY_DOMAIN),
-    toPubkeyBytes(programId),
-    u32le(poolId, 'poolId'),
-    new Uint8Array([vkId]),
-  );
-  return maskToFrBe(sha256(preimage));
-}
+// =============================================================================
+// 0x18 TripSoundnessCanary
+// =============================================================================
 
-/**
- * Tag 9: `TripSoundnessCanary` (1 account: `pool(w)`, `198 B`).
- * Permissionless cryptographic circuit breaker: anyone presenting a valid Groth16 proof for
- * `computeSoundnessCanaryPublicInput(programId, poolId, vkId)` immediately sets
- * `PoolState.paused = PAUSE_HARD_FREEZE` (`2`).
- */
 export function buildTripSoundnessCanaryInstruction(params: {
-  programId?: string;
+  programId?: string | Uint8Array;
   poolId: number;
-  vkId?: number;
+  vkId: number;
   proof192: Uint8Array;
 }): AudrenInstruction {
-  const programId = params.programId ?? AUDREN_PROGRAM_ID;
-  const vkId = params.vkId ?? VK_ID_DEFAULT;
-  assertU8(vkId, 'vkId');
-  if (!(params.proof192 instanceof Uint8Array) || params.proof192.byteLength !== GROTH16_PROOF_LEN) {
-    throw new RangeError(
-      `proof192 must be a ${GROTH16_PROOF_LEN}-byte Uint8Array, got ${params.proof192 instanceof Uint8Array ? params.proof192.byteLength : String(params.proof192)}`,
-    );
-  }
+  const programId = pubkeyToB58(params.programId ?? AUDREN_PROGRAM_ID);
+  assertU32(params.poolId, 'poolId');
+  assertU8(params.vkId, 'vkId');
+  assertLen(params.proof192, GROTH16_PROOF_LEN, 'proof192');
   const data = concat(
     new Uint8Array([TAG_TRIP_SOUNDNESS_CANARY]),
     u32le(params.poolId, 'poolId'),
-    new Uint8Array([vkId]),
+    new Uint8Array([params.vkId]),
     params.proof192,
   );
   return {
@@ -2262,76 +2396,58 @@ export function buildTripSoundnessCanaryInstruction(params: {
   };
 }
 
-/** Recommended Compute Unit limit for `TripSoundnessCanary` (`TAG_TRIP_SOUNDNESS_CANARY = 0x09`). */
-export function recommendedCuLimitTripSoundnessCanary(): number {
-  return CU_LIMIT_TRIP_SOUNDNESS_CANARY;
-}
+// =============================================================================
+// 0x19 ArchiveRoot
+// =============================================================================
 
-/**
- * Tag 10: `ArchiveRoot` (`TAG_ARCHIVE_ROOT = 0x0A`, `39 B`, 4 accounts:
- * `[payer(w,s), roots(r), checkpoint(w), systemProgram(r)]`).
- *
- * Permissionless, idempotent, pause-exempt instruction that permanently pins a live
- * `GlobalRootHistory` `super_root` into a `64 B` `RootCheckpoint` (`AUD1CP01`) PDA with
- * read-only `GlobalRootHistory` (zero global write-lock contention).
- */
 export function buildArchiveRootInstruction(params: {
-  programId?: string;
-  payer: string;
+  programId?: string | Uint8Array;
+  payer: string | Uint8Array;
   poolId: number;
+  vkId: number;
   ringKind: number;
   ringIdx: number;
-  expectedSuperRoot: Uint8Array;
+  expectedAGlobal: Uint8Array;
+  expectedSha256Root: Uint8Array;
 }): AudrenInstruction {
-  const programId = params.programId ?? AUDREN_PROGRAM_ID;
-  toPubkeyBytes(programId);
-  toPubkeyBytes(params.payer);
+  const programId = pubkeyToB58(params.programId ?? AUDREN_PROGRAM_ID);
   assertU32(params.poolId, 'poolId');
-  if (params.ringKind !== ROOT_RING_SLOT && params.ringKind !== ROOT_RING_EPOCH) {
-    throw new RangeError(`ringKind must be 0 (SLOT) or 1 (EPOCH), got ${String(params.ringKind)}`);
+  assertU8(params.vkId, 'vkId');
+  validateRootRing(params.ringKind, params.ringIdx);
+  assertLen(params.expectedAGlobal, BLS12_381_G1_COMPRESSED_LEN, 'expectedAGlobal');
+  assertLen(params.expectedSha256Root, 32, 'expectedSha256Root');
+  if ((params.expectedAGlobal[0]! & 0x80) === 0) {
+    throw new RangeError('expectedAGlobal must be a compressed BLS12-381 G1 point');
   }
-  const maxIdx = params.ringKind === ROOT_RING_SLOT ? SLOT_RING_LEN : EPOCH_RING_LEN;
-  if (!Number.isInteger(params.ringIdx) || params.ringIdx < 0 || params.ringIdx >= maxIdx) {
-    throw new RangeError(`ringIdx must be in 0..${maxIdx - 1}, got ${String(params.ringIdx)}`);
-  }
-  assertLen(params.expectedSuperRoot, 32, 'expectedSuperRoot');
-  let allZero = true;
-  for (let i = 0; i < 32; i++) {
-    if (params.expectedSuperRoot[i] !== 0) {
-      allZero = false;
-      break;
-    }
-  }
-  if (allZero || !isCanonicalFr(params.expectedSuperRoot)) {
-    throw new RangeError('expectedSuperRoot must be a non-zero canonical BN254 Fr scalar');
-  }
+
+  const rootsPda = deriveRootsPdaSync(params.poolId, programId).address;
+  const checkpointPda = deriveRootCheckpointPdaSync(
+    params.poolId,
+    params.vkId,
+    params.expectedAGlobal,
+    params.expectedSha256Root,
+    programId,
+  ).address;
+
   const data = concat(
     new Uint8Array([TAG_ARCHIVE_ROOT]),
     u32le(params.poolId, 'poolId'),
     new Uint8Array([params.ringKind, params.ringIdx]),
-    params.expectedSuperRoot,
+    params.expectedAGlobal,
+    params.expectedSha256Root,
   );
   if (data.byteLength !== ARCHIVE_ROOT_WIRE_LEN) {
-    throw new Error(`ArchiveRoot wire length mismatch (${data.byteLength})`);
+    throw new Error(`ArchiveRoot wire length mismatch: ${data.byteLength}`);
   }
+
   return {
     programId,
     accounts: [
-      { pubkey: params.payer, isSigner: true, isWritable: true },
-      { pubkey: deriveRootsPdaSync(params.poolId, programId).address, isSigner: false, isWritable: false },
-      {
-        pubkey: deriveRootCheckpointPdaSync(params.poolId, params.expectedSuperRoot, programId).address,
-        isSigner: false,
-        isWritable: true,
-      },
+      { pubkey: pubkeyToB58(params.payer), isSigner: true, isWritable: true },
+      { pubkey: rootsPda, isSigner: false, isWritable: false },
+      { pubkey: checkpointPda, isSigner: false, isWritable: true },
       { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
     ],
     data,
   };
-}
-
-/** Recommended Compute Unit limit for `ArchiveRoot` (`TAG_ARCHIVE_ROOT = 0x0A`). */
-export function recommendedArchiveRootCuLimit(params?: { bumps?: readonly number[] }): number {
-  const bumpMargin = params?.bumps !== undefined ? computeBumpCuMargin(params.bumps) : 0;
-  return Math.min(MAX_TX_CU_LIMIT, CU_LIMIT_ARCHIVE_ROOT + bumpMargin);
 }

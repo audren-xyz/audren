@@ -8,24 +8,24 @@ import { usePhase } from './useDocks'
 
 const PAGES = 6
 const HIT_PAGE = 3
-/** Share of a 10,240 B MemoPage covered by header + view tags + ephemeral keys. */
-const SLICE_PCT = (3328 / 10240) * 100
+/** Share of a 9,824 B MemoPage covered by header + view tags + nonces before ciphertexts & MemoMeta. */
+const SLICE_PCT = (2784 / 9824) * 100
 
 const MODES = [
   {
     id: 'strict',
     label: 'Strict · default',
     caption:
-      'Strict mode downloads every MemoPage in full. Every request looks the same, so the RPC provider cannot tell which page held your payment.',
-    log: ['getMultipleAccounts · 30 full pages · 307,200 B'],
+      'Strict mode downloads full MemoPages (9,824 B) and pads every referenced KemEnvelopePage, SiblingPage, and BundlePage fetch with deterministic nk-keyed Rendezvous (HRW) decoys so the RPC cannot tell which pages hold your notes.',
+    log: ['getMultipleAccounts · full MemoPages (9,824 B)', 'HRW decoy-padded Kem / Sibling / Bundle batch (16 pages)'],
     verdict: 'RPC learns: nothing about which page matched',
   },
   {
     id: 'fast',
     label: 'Fast · opt-in',
     caption:
-      'Fast mode, for long catch-ups of more than 25 pages, first fetches only the first 3,328 B of each page, then asks again for the page with a view-tag hit. Less bandwidth, but that second request points at your page, so use it only with an RPC you trust.',
-    log: ['dataSlice [0..3,328] · 30 pages · 99,840 B', 'full page #4 · 10,240 B'],
+      'Fast mode skips decoy padding and fetches only the exact KemEnvelopePage, SiblingPage, and BundlePage slots referenced by matched view tags. Less bandwidth, but those follow-up reads point at your pages, so use it only with an RPC you trust.',
+    log: ['getMultipleAccounts · full MemoPages (9,824 B)', 'direct hit fetch · Kem / Sibling / Bundle page #4'],
     verdict: 'RPC learns: page #4 had a hit',
   },
 ] as const
@@ -40,24 +40,23 @@ export function MemoFetchModes() {
   const phase = usePhase(`${mode.id}-${stepper.cycle}`, stepper.reduced, ROW_TIMES)
   const fast = mode.id === 'fast'
   const rowsDone = Math.min(phase, PAGES)
-  const secondFetch = fast && phase >= PAGES + 1
-  const summary = fast ? phase >= PAGES + 1 : true
+  const secondFetch = phase >= PAGES + 1
+  const summary = phase >= PAGES + 1
 
   return (
     <div ref={ref} className={x.fetch}>
       <div className={x.fetchHead}>
         <span className={x.fetchTitle}>Syncing a wallet: strict vs fast page downloads</span>
-        <span className={x.fetchMeta}>First 6 of a 30-page catch-up · your payment is on page #4</span>
+        <span className={x.fetchMeta}>Sample 6-page window · your note is on page #4</span>
       </div>
       <div className={x.fetchPages} aria-hidden="true">
         <div className={x.fetchScale}>
           <span>0</span>
-          <span style={{ left: `${SLICE_PCT}%` }}>3,328 B</span>
-          <span style={{ right: 0 }}>10,240 B</span>
+          <span style={{ left: `${SLICE_PCT}%` }}>2,784 B</span>
+          <span style={{ right: 0 }}>9,824 B</span>
         </div>
         {Array.from({ length: PAGES }, (_, idx) => {
           const fetched = idx < rowsDone
-          const full = fetched && !fast
           const hit = idx === HIT_PAGE
           return (
             <div key={idx} className={x.fetchRow}>
@@ -67,7 +66,7 @@ export function MemoFetchModes() {
                 <span
                   className={x.fetchFill}
                   data-on={fetched ? 'true' : 'false'}
-                  style={{ '--to': full ? 1 : SLICE_PCT / 100 } as CSSProperties}
+                  style={{ '--to': 1 } as CSSProperties}
                 />
                 {fast && hit ? (
                   <span
@@ -91,7 +90,7 @@ export function MemoFetchModes() {
           {mode.log.map((line, idx) => {
             const shown = idx === 0 ? true : secondFetch
             return (
-              <li key={line} data-shown={shown ? 'true' : 'false'} data-alert={idx === 1 ? 'true' : 'false'}>
+              <li key={line} data-shown={shown ? 'true' : 'false'} data-alert={fast && idx === 1 ? 'true' : 'false'}>
                 {line}
               </li>
             )

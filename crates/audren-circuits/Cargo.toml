@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "Minimal frozen BN254 Groth16 4-ary Depth-20 global MASP circuit (17,861 R1CS) and native/WASM prover for Audren."
+description = "Zero-BN254 BLS12-381 Groth16 unified H=26 Regular Redundant Binary Forest JoinSplit circuit (52 uncompressed peaks + 17 direct scalars = 69 public inputs, 2^15 FFT) and native/WASM prover for Audren v2."
 
 [lib]
 name = "audren_circuits"
@@ -22,11 +22,11 @@ required-features = ["parallel"]
 
 [features]
 default = ["parallel"]
-parallel = ["ark-groth16/parallel", "ark-bn254/std", "ark-poly/parallel"]
+parallel = ["ark-groth16/parallel", "ark-bls12-381/std", "ark-poly/parallel"]
 wasm = []
 
 [dependencies]
-ark-bn254 = { version = "=0.5.0", default-features = false, features = ["curve"] }
+ark-bls12-381 = { version = "=0.5.0", default-features = false, features = ["curve"] }
 ark-ec = { version = "=0.5.0", default-features = false }
 ark-ff = { version = "=0.5.0", default-features = false }
 ark-groth16 = { version = "=0.5.0", default-features = false, features = ["std"] }
@@ -37,11 +37,15 @@ ark-serialize = { version = "=0.5.0", default-features = false, features = ["std
 ark-snark = { version = "=0.5.1", default-features = false }
 ark-std = { version = "=0.5.0", default-features = false, features = ["std"] }
 audren-core = { path = "../audren-core" }
-light-poseidon = "=0.4.1"
 rand = "0.8"
 rand_chacha = "0.3"
 sha2 = "0.10"
 zeroize = "1.9"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+blake2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["custom"] }

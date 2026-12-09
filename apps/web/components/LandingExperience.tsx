@@ -1178,13 +1178,15 @@ export function LandingExperience() {
             <aside className={styles.trustAside}>
               <h3>Early pre-audit release: know the real risks</h3>
               <p>
-                Audren is Apache-2.0 open source and currently pre-audit: no independent security
-                audit has been published yet, one operator key can still upgrade the program, and
-                while Phase 1 uses the public Hermez Perpetual Powers of Tau (54 contributions plus
-                a beacon), the circuit-specific Phase-2 setup currently includes only Audren&rsquo;s
-                own contributions (community Phase-2 participation is open). Token issuers (like
-                Circle for USDC) keep their normal freeze controls. Start with small amounts
-                you&rsquo;re comfortable testing, or try everything free on Devnet first.
+                Audren v2 is Apache-2.0 open source and currently pre-audit: no independent security
+                audit has been published yet, one operator key can still upgrade the program
+                (protected by on-chain selective timelocks), and while Phase 1 uses the public Zcash
+                BLS12-381 Powers of Tau (87 contributions plus Bitcoin beacon #88), the
+                circuit-specific Phase-2 setup currently includes only Audren&rsquo;s own
+                contributions (upgradeable in place via <code>RotateVk</code> once community
+                contributors join). Token issuers (like Circle for USDC) keep their normal freeze
+                controls. Start with small amounts you&rsquo;re comfortable testing, or try
+                everything free on Devnet first.
               </p>
               <Link href="/architecture">
                 Read the full security model &amp; technical spec <ArrowRight size={14} />
@@ -1194,19 +1196,19 @@ export function LandingExperience() {
             <aside className={styles.trustAside}>
               <h3>Quantum readiness: what is protected today</h3>
               <p>
-                Note ownership, commitments, nullifiers, and the Depth-20 Merkle tree are already
-                100% hash-based (zero ECC spend keys), static self-owned memos and v1.7.2+{' '}
-                <code>audren-bearer/v1</code> (<code>audb1…</code>) bearer memos use symmetric
-                nk-keyed ChaCha20-Poly1305 (dynamic swap outputs and refunds use nk-derived XOR
-                masks stamped on-chain), past Groth16 proofs satisfy formal zero-knowledge relative
-                to public fields with fresh CSPRNG proving randomness, and hosted endpoints enforce
-                TLS 1.3 minimum with hybrid post-quantum X25519MLKEM768 preferred for supporting
-                clients (classical X25519 TLS 1.3 fallback permitted). Classical boundaries remain
-                on BN254 proof soundness, third-party X25519 recipient memos, and Solana L1 Ed25519
-                signatures, guarded on-chain by 7 active Mainnet VaultGuard outflow caps on
-                configured mints, PoolGuardian hard-freeze, and a permissionless
-                TripSoundnessCanary so honest notes stay recoverable from an authenticated
-                pre-break snapshot and available collateral into a future post-quantum v2.
+                Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality for
+                supported recipient memos, and classical BLS12-381 spend soundness. Note ownership,
+                commitments, nullifiers, and the unified H = 26 forest (plus parallel SHA-256
+                migration frontier) are 100% hash-based; third-party recipient memos use 1-tx hybrid
+                post-quantum X-Wing (ML-KEM-768 + X25519), static self-owned memos and{' '}
+                <code>audren-bearer/v2</code> (<code>audb1…</code>) bearer memos use symmetric
+                nk-keyed ChaCha20-Poly1305, past Groth16 proofs satisfy formal zero-knowledge with
+                fresh CSPRNG randomness, and hosted endpoints enforce TLS 1.3 minimum with hybrid
+                post-quantum X25519MLKEM768 preferred. Classical boundaries remain on interim
+                BLS12-381 proof soundness and Solana L1 Ed25519 signatures, guarded on-chain by
+                per-mint VaultGuard outflow caps, PoolGuardian hard-freeze, selective timelocks,
+                in-place RotateVk, permissionless TripSoundnessCanary, and ArchiveRoot SHA-256
+                checkpoints for future STARK cutover.
               </p>
               <div className={styles.trustAsideLinks}>
                 <Link href="/architecture#quantum-readiness">

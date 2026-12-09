@@ -43,12 +43,16 @@ import {
   CU_LIMIT_TRANSACT_PRIVATE,
   CU_LIMIT_TRANSACT_WITHDRAW,
   CU_LIMIT_TRANSACT_WITHDRAW_HOOK,
+  KEMS_PER_PAGE,
   MAX_VAULT_GUARD_WINDOW_SLOTS,
   NF_PER_PAGE,
   NUM_ESCROW_SHARDS,
+  OPEN_PAGE_KIND_BUNDLE,
+  OPEN_PAGE_KIND_KEM,
   OPEN_PAGE_KIND_MEMO,
+  OPEN_PAGE_KIND_SIBLING,
   OPEN_PAGE_KIND_SUBROOT,
-  OPEN_PAGE_KIND_SUBTREE,
+  OPEN_PAGE_WIRE_LEN,
   PAUSE_HARD_FREEZE,
   PAUSE_OPEN,
   PAUSE_SOFT,
@@ -63,12 +67,12 @@ import {
   decodePoolState,
   decodeVaultGuard,
   deriveEscrowPda,
-  deriveLanePda,
-  deriveLaneRentVaultPda,
   derivePoolPda,
+  deriveRentVaultPda,
   deriveRootsPda,
+  deriveTreePda,
   deriveVaultAuthPda,
-  deterministicNoteRentFee,
+  deterministicDepositRentFee,
   evaluateVaultGuardOutflow,
   listProactiveLookaheadCandidates,
   listReferencedPageSlots,
@@ -88,6 +92,7 @@ import {
   base58Encode,
   buildAndSignV1Transaction,
   buildCreateAtaIdempotentIx,
+  buildUnsignedV1Transaction,
   bytesEqual,
   decodeRelayerSecret,
   deriveAta,
@@ -98,6 +103,7 @@ import {
   utf8,
 } from './solana/codec'
 import {
+  RpcClusterMismatchError,
   SolanaRpcJsonError,
   TransactionFailedOnChainError,
   applyToken2022FeeHaircut,
@@ -117,6 +123,7 @@ import {
   rpcCall,
   simulateV1Transaction,
   solscanTxUrl,
+  verifyRpcGenesisHash,
   waitForConfirmation,
 } from './solana/rpc'
 import type {
@@ -131,7 +138,7 @@ import type {
 
 export { RelayGuard }
 
-export const RELAY_VERSION = '1.7.0'
+export const RELAY_VERSION = '2.0.0'
 export const DEFAULT_EXEC_ROUTER_CU_HEADROOM = 350_000
 export const CU_LIMIT_EXEC_TOKEN_2022_EXTRA = 25_000
 export const CU_LIMIT_SETUP_ATA_CLASSIC = 30_000
@@ -169,10 +176,10 @@ export function estimateV1TxWireLen(
   return { wireLen, uniqueAccountCount: uniqueAccounts.size }
 }
 
-const MAX_CU_SINGLE_PRIVATE = 280_000
-const MAX_CU_FULL_EXIT = 210_000
-const MAX_CU_WITHDRAW = 300_000
-const MAX_CU_WITHDRAW_T22_HOOK = 450_000
+const MAX_CU_SINGLE_PRIVATE = 850_000
+const MAX_CU_FULL_EXIT = 280_000
+const MAX_CU_WITHDRAW = 900_000
+const MAX_CU_WITHDRAW_T22_HOOK = 1_000_000
 
 /**
  * Calibrated tight Compute Unit budget & per-op upper ceiling per Audren v1 instruction
@@ -267,6 +274,7 @@ export async function planRolloverOpenPages(params: {
     poolId: number
     outLaneId: number
     outputCount: number
+    kemCount?: number
     nullifierCount: number
     pages: ValidatedAudrenInstruction['pages']
   }>
@@ -274,9 +282,11 @@ export async function planRolloverOpenPages(params: {
   preAccountInfoMap: Map<string, { bytes: Uint8Array; lamports: number; owner: string } | null>
   rentFloors: {
     laneRentVaultReserveFloor: bigint
-    subRentFloor: bigint
+    bundleRentFloor: bigint
+    siblingRentFloor: bigint
     srRentFloor: bigint
     memoRentFloor: bigint
+    kemRentFloor: bigint
     nfPageRentFloor: bigint
   }
   /** Optional precomputed exact rollover plan (avoids running `planBatchMissingOpenPageIxs` twice). */
@@ -318,7 +328,7 @@ export async function planRolloverOpenPages(params: {
   if (!exactPlan.ok) return exactPlan
 
   const exactOpenPageIxs: SolanaInstruction[] = [...exactPlan.openPageIxs]
-  const exactLaneIds = [...new Set(exactOpenPageIxs.map((ix) => ix.data[6]!))]
+  const exactLaneIds = exactOpenPageIxs.length > 0 ? [0] : []
   const proactiveOpenPageIxs: SolanaInstruction[] = []
   const proactiveLaneMap = new Map<number, SolanaInstruction[]>()
 
@@ -343,13 +353,17 @@ export async function planRolloverOpenPages(params: {
   )
 
   const pageRentForKind = (pageKind: number): bigint =>
-    pageKind === OPEN_PAGE_KIND_SUBTREE
-      ? rentFloors.subRentFloor
-      : pageKind === OPEN_PAGE_KIND_SUBROOT
-        ? rentFloors.srRentFloor
-        : pageKind === OPEN_PAGE_KIND_MEMO
-          ? rentFloors.memoRentFloor
-          : rentFloors.nfPageRentFloor
+    pageKind === OPEN_PAGE_KIND_BUNDLE
+      ? rentFloors.bundleRentFloor
+      : pageKind === OPEN_PAGE_KIND_SIBLING
+        ? rentFloors.siblingRentFloor
+        : pageKind === OPEN_PAGE_KIND_SUBROOT
+          ? rentFloors.srRentFloor
+          : pageKind === OPEN_PAGE_KIND_MEMO
+            ? rentFloors.memoRentFloor
+            : pageKind === OPEN_PAGE_KIND_KEM
+              ? rentFloors.kemRentFloor
+              : rentFloors.nfPageRentFloor
 
   // Compute remaining per-lane available `LaneRentVault` balance after exact rollover subsidies.
   const laneVaultAvail = new Map<string, bigint>()
@@ -435,7 +449,6 @@ export async function planRolloverOpenPages(params: {
       payer: payerB58,
       pageKind: cand.pageKind,
       poolId: cand.poolId,
-      laneId: cand.laneId,
       pageSeq: cand.pageSeq,
       maxPayerDeficit: 0n,
     })
@@ -541,8 +554,18 @@ async function readBoundedJson<T>(
   }
 }
 
-function parseCluster(raw: unknown, fallback: Cluster = 'mainnet'): Cluster {
-  return typeof raw === 'string' && raw.trim().toLowerCase() === 'devnet' ? 'devnet' : fallback
+function parseStrictCluster(
+  raw: unknown,
+  fallback: Cluster = 'mainnet',
+): { ok: true; cluster: Cluster } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) return { ok: true, cluster: fallback }
+  if (typeof raw !== 'string') {
+    return { ok: false, error: 'cluster must be "mainnet" or "devnet"' }
+  }
+  const v = raw.trim().toLowerCase()
+  if (v === '') return { ok: true, cluster: fallback }
+  if (v === 'mainnet' || v === 'devnet') return { ok: true, cluster: v }
+  return { ok: false, error: `Unsupported cluster "${raw.trim().slice(0, 32)}". Expected "mainnet" or "devnet".` }
 }
 
 function parseProvider(raw: unknown): AggregatorSelection | undefined {
@@ -645,10 +668,28 @@ function parseBoundedU64Decimal(raw: string): bigint | null {
   return val <= U64_MAX ? val : null
 }
 
+function isAlreadyProcessedData(data: unknown): boolean {
+  if (!data) return false
+  if (typeof data === 'string') return /already\s*been\s*processed|alreadyprocessed/i.test(data)
+  if (typeof data !== 'object') return false
+  const rec = data as { err?: unknown }
+  if (typeof rec.err === 'string') {
+    return /already\s*been\s*processed|alreadyprocessed/i.test(rec.err)
+  }
+  if (rec.err && typeof rec.err === 'object' && 'AlreadyProcessed' in (rec.err as Record<string, unknown>)) {
+    return true
+  }
+  return false
+}
+
 function isDefiniteSendPreflightRejection(err: unknown): boolean {
   if (!(err instanceof SolanaRpcJsonError)) return false
   const msg = err.message.toLowerCase()
-  if (msg.includes('already been processed')) {
+  if (
+    msg.includes('already been processed') ||
+    msg.includes('alreadyprocessed') ||
+    isAlreadyProcessedData(err.data)
+  ) {
     return false
   }
   if (
@@ -815,7 +856,11 @@ async function handleInfo(request: Request, env: Env): Promise<Response> {
     )
   }
   const url = new URL(request.url)
-  const requestedCluster = parseCluster(url.searchParams.get('cluster'), 'mainnet')
+  const parsedCluster = parseStrictCluster(url.searchParams.get('cluster'), 'mainnet')
+  if (!parsedCluster.ok) {
+    return json(request, cfg.corsOrigins, { error: parsedCluster.error, code: 'INVALID_CLUSTER' }, 400)
+  }
+  const requestedCluster = parsedCluster.cluster
 
   const clusterInfo = async (cluster: Cluster) => {
     const rpcUrl = getRpcUrl(env, cluster)
@@ -867,8 +912,10 @@ async function handleInfo(request: Request, env: Env): Promise<Response> {
   const activeCluster = requestedCluster === 'devnet' ? devnet : mainnet
   const rootsPda = base58Encode(deriveRootsPda(0).address)
   const capabilities = ['fee-quote', 'auto-open-page', 'v1-tx']
+  // Paid 2-ix X-Wing cm2 batches exceed Solana Tx v1's 4,096 B limit and apps/relay enforces
+  // self-pay on multi-ix private batches, so advertise `shielded-cm2-fee` only (single-ix).
   if (activeCluster.relayerShieldedAddress) {
-    capabilities.push('batch-private', 'shielded-cm2-fee')
+    capabilities.push('shielded-cm2-fee')
   }
   const infoPayload: Record<string, unknown> = {
     ok: true,
@@ -945,7 +992,7 @@ async function handleInfo(request: Request, env: Env): Promise<Response> {
       deposit: {
         tags: [TAG_DEPOSIT],
         sponsored: false,
-        reason: 'Deposits (Deposit Tag 3) are naturally public; sign directly.',
+        reason: 'Deposits (Deposit 0x12) are naturally public; sign directly.',
       },
     },
     allowedPreIxPrograms: Array.from(cfg.allowedPreIxPrograms),
@@ -956,7 +1003,7 @@ async function handleInfo(request: Request, env: Env): Promise<Response> {
       screeningEnabled: false,
       allowPublicOnboardingSubsidy: true,
       allowMicroSubsidy: cfg.allowMicroSwapSubsidy,
-      holdingsGate: null,
+      allowedTargetPrograms: null,
       defaultAggregator: cfg.defaultAggregator,
       baseSwapFeeBps: cfg.baseSwapFeeBps,
       maxSelfPayBps: cfg.maxSelfPayBps,
@@ -975,6 +1022,7 @@ async function handleInfo(request: Request, env: Env): Promise<Response> {
           nullifierRentLamports: rentSchedule.nullifierRentLamports.toString(),
           nfPageRentPerNfLamports: rentSchedule.nfPageRentPerNfLamports.toString(),
           noteRentPerLeafLamports: rentSchedule.noteRentPerLeafLamports.toString(),
+          kemRentPerCapsuleLamports: (rentSchedule.kemRentPerCapsuleLamports ?? 0n).toString(),
           ataRentLamports: rentSchedule.ataRentLamports.toString(),
           swapBaselineLamports: rentSchedule.swapBaselineLamports.toString(),
         }
@@ -1065,7 +1113,11 @@ async function handleFeeQuote(request: Request, env: Env): Promise<Response> {
     )
   }
   const u = new URL(request.url)
-  const cluster = parseCluster(u.searchParams.get('cluster'), 'mainnet')
+  const parsedCluster = parseStrictCluster(u.searchParams.get('cluster'), 'mainnet')
+  if (!parsedCluster.ok) {
+    return json(request, cfg.corsOrigins, { error: parsedCluster.error, code: 'INVALID_CLUSTER' }, 400)
+  }
+  const cluster = parsedCluster.cluster
   const rawOp = (u.searchParams.get('op') ?? 'withdraw').trim().toLowerCase()
   let op: AudrenOpKind
   if (rawOp === 'exec_escrow') {
@@ -1104,6 +1156,17 @@ async function handleFeeQuote(request: Request, env: Env): Promise<Response> {
   const rawOmitNf1 = u.searchParams.get('omitNf1')?.trim().toLowerCase()
   // Default `omitNf1 = false` (2 nullifiers) across ALL ops (`transfer`, `withdraw`, `exec_escrow`).
   const omitNf1 = rawOmitNf1 === 'true' || rawOmitNf1 === '1'
+  const rawPoolId = u.searchParams.get('poolId')?.trim()
+  if (rawPoolId !== undefined && rawPoolId !== '') {
+    if (!/^\d+$/.test(rawPoolId) || Number(rawPoolId) !== 0) {
+      return json(
+        request,
+        cfg.corsOrigins,
+        { error: 'Only canonical Pool #0 (poolId=0) is permitted on this relay', code: 'INVALID_REQUEST' },
+        400,
+      )
+    }
+  }
   const rawOutputs = u.searchParams.get('outputCount')?.trim() ?? null
   const hasChange = u.searchParams.get('hasChange') === 'true'
   const maxOutputs = op === 'exec_escrow' ? 4 : 3
@@ -1119,6 +1182,23 @@ async function handleFeeQuote(request: Request, env: Env): Promise<Response> {
           : hasChange
             ? 1
             : 0
+  const maxKemCount = op === 'exec_escrow' ? 1 : Math.min(2, outputCount)
+  const rawKemCount = u.searchParams.get('kemCount')?.trim()
+  let kemCount = op === 'transfer' ? Math.min(2, outputCount) : 0
+  if (rawKemCount !== undefined && rawKemCount !== '') {
+    if (!/^\d+$/.test(rawKemCount) || Number(rawKemCount) > maxKemCount) {
+      return json(
+        request,
+        cfg.corsOrigins,
+        {
+          error: `Invalid kemCount "${rawKemCount}" for op="${op}" (expected 0..=${maxKemCount})`,
+          code: 'INVALID_REQUEST',
+        },
+        400,
+      )
+    }
+    kemCount = Number(rawKemCount)
+  }
   const rawMissingAtas = (u.searchParams.get('missingAtaCount') ?? '0').trim()
   let missingAtaCount =
     rawMissingAtas.length <= 4 && /^\d+$/.test(rawMissingAtas)
@@ -1207,10 +1287,11 @@ async function handleFeeQuote(request: Request, env: Env): Promise<Response> {
         rentSchedule,
         unwrapWsol: false,
         feeSide,
-        feeMint: '',
-        feeTokenProgram: null,
-        feeDecimals: 0,
+        feeMint: WSOL_MINT_STR,
+        feeTokenProgram: CLASSIC_TOKEN_PROGRAM_ID_STR,
+        feeDecimals: 9,
         outputCount,
+        kemCount,
         omitNf1,
         missingAtaCount,
         relayerPubkey: relayer?.pubkeyB58 ?? null,
@@ -1280,6 +1361,7 @@ async function handleFeeQuote(request: Request, env: Env): Promise<Response> {
         feeDecimals: 9,
         amount,
         outputCount,
+        kemCount,
         omitNf1,
         missingAtaCount,
         extraAtaRentLamports: extraRent.extraAtaRentLamports,
@@ -1324,6 +1406,7 @@ async function handleFeeQuote(request: Request, env: Env): Promise<Response> {
         feeTokenProgram: CLASSIC_TOKEN_PROGRAM_ID_STR,
         feeDecimals: 9,
         outputCount,
+        kemCount,
         omitNf1,
         missingAtaCount,
         extraAtaRentLamports: extraRent.extraAtaRentLamports,
@@ -1409,6 +1492,7 @@ async function handleFeeQuote(request: Request, env: Env): Promise<Response> {
       feeDecimals: meta.decimals,
       amount,
       outputCount,
+      kemCount,
       omitNf1,
       missingAtaCount,
       extraAtaRentLamports: extraRent.extraAtaRentLamports,
@@ -1491,10 +1575,11 @@ async function handleSwapQuote(request: Request, env: Env): Promise<Response> {
     params = parsed.data
   }
 
-  if (params.cluster !== undefined && typeof params.cluster !== 'string') {
-    return json(request, cfg.corsOrigins, { error: 'cluster must be a string' }, 400)
+  const parsedCluster = parseStrictCluster(params.cluster, 'mainnet')
+  if (!parsedCluster.ok) {
+    return json(request, cfg.corsOrigins, { error: parsedCluster.error, code: 'INVALID_CLUSTER' }, 400)
   }
-  const cluster = parseCluster(params.cluster, 'mainnet')
+  const cluster = parsedCluster.cluster
   const rpcUrl = getRpcUrl(env, cluster)
   if (!rpcUrl) {
     return json(request, cfg.corsOrigins, { error: `${cluster} RPC is not configured` }, 503)
@@ -1905,10 +1990,11 @@ async function handleSwapInstructions(request: Request, env: Env): Promise<Respo
   }
   const body = parsed.data
 
-  if (body.cluster !== undefined && typeof body.cluster !== 'string') {
-    return json(request, cfg.corsOrigins, { error: 'cluster must be a string' }, 400)
+  const parsedCluster = parseStrictCluster(body.cluster, 'mainnet')
+  if (!parsedCluster.ok) {
+    return json(request, cfg.corsOrigins, { error: parsedCluster.error, code: 'INVALID_CLUSTER' }, 400)
   }
-  const cluster = parseCluster(body.cluster, 'mainnet')
+  const cluster = parsedCluster.cluster
   const rpcUrl = getRpcUrl(env, cluster)
   if (!rpcUrl) {
     return json(request, cfg.corsOrigins, { error: `${cluster} RPC is not configured` }, 503)
@@ -2157,10 +2243,11 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
   }
   const body = parsed.data
 
-  if (body.cluster !== undefined && typeof body.cluster !== 'string') {
-    return json(request, cfg.corsOrigins, { error: 'cluster must be a string' }, 400)
+  const parsedCluster = parseStrictCluster(body.cluster, 'mainnet')
+  if (!parsedCluster.ok) {
+    return json(request, cfg.corsOrigins, { error: parsedCluster.error, code: 'INVALID_CLUSTER' }, 400)
   }
-  const cluster = parseCluster(body.cluster, 'mainnet')
+  const cluster = parsedCluster.cluster
   const rpcUrl = getRpcUrl(env, cluster)
   const relayerPool = getRelayerPoolForCluster(env, cluster)
   const fvkInfo = getRelayerFvk(env, cluster)
@@ -2214,6 +2301,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
         selfPayFeeMints: cfg.selfPayFeeMints,
         allowedPreIxRules: cfg.allowedPreIxRules,
         deferCm2Verification: true,
+        deferVkIdCheck: true,
       },
     )
   } catch (err) {
@@ -2418,8 +2506,8 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
     }
 
     for (const entry of verdict.audrenInstructions) {
-      enqueueFetch(base58Encode(deriveLanePda(entry.poolId, entry.outLaneId).address))
-      enqueueFetch(base58Encode(deriveLaneRentVaultPda(entry.poolId, entry.outLaneId).address))
+      enqueueFetch(base58Encode(deriveTreePda(entry.poolId).address))
+      enqueueFetch(base58Encode(deriveRentVaultPda(entry.poolId).address))
       for (const slot of listReferencedPageSlots(entry.pages)) {
         enqueueFetch(slot.pda)
       }
@@ -2540,6 +2628,28 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
           },
           503,
         )
+      }
+      for (const ixEntry of verdict.audrenInstructions) {
+        const ixVkId = ixEntry.transactMeta?.vkId ?? ixEntry.execMeta?.vkId ?? 0
+        if (ixVkId !== decodedPrePool.vkId) {
+          await guard.release({
+            ipHash,
+            cluster,
+            lockOwner,
+            nullifiers: verdict.nullifiers,
+            recordFailure: true,
+          })
+          lockHeld = false
+          return json(
+            request,
+            cfg.corsOrigins,
+            {
+              error: `Unsupported vk_id ${ixVkId} for pool #${verdict.poolId} (on-chain active vk_id=${decodedPrePool.vkId})`,
+              code: 'FIREWALL_REJECTED',
+            },
+            400,
+          )
+        }
       }
       if (decodedPrePool.paused >= PAUSE_HARD_FREEZE) {
         await guard.release({
@@ -2727,7 +2837,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
               requestedPreOutflow,
               BigInt(preCtx.slot) + 4n,
             )
-            if (evalWithGrace === null) {
+            if (!evalWithGrace.allowed) {
               await guard.release({
                 ipHash,
                 cluster,
@@ -2759,12 +2869,11 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
     const nullifierRentFloorUnit = rentSchedule?.nullifierRentLamports ?? 650_240n
     const laneRentVaultReserveFloor = rentSchedule?.laneRentVaultReserveLamports ?? 731_520n
     const ataRentFloorUnit = rentSchedule?.ataRentLamports ?? 1_488_440n
-    // Exact Mainnet `5_080 * (len + 128)` cold-isolate fallback page rents:
-    //   SubtreePage (8,256 B) = 42_590_720n, SubtreeRootPage (9,664 B) = 49_743_360n,
-    //   MemoPage (10,240 B)   = 52_669_440n, NullifierPage (9,664 B)   = 49_743_360n.
-    const subRentFloor = rentSchedule?.subtreePageRentLamports ?? 42_590_720n
-    const srRentFloor = rentSchedule?.subrootPageRentLamports ?? 49_743_360n
-    const memoRentFloor = rentSchedule?.memoPageRentLamports ?? 52_669_440n
+    const bundleRentFloor = rentSchedule?.bundlePageRentLamports ?? 52_669_440n
+    const siblingRentFloor = rentSchedule?.siblingPageRentLamports ?? 52_669_440n
+    const srRentFloor = rentSchedule?.subrootPageRentLamports ?? 52_669_440n
+    const memoRentFloor = rentSchedule?.memoPageRentLamports ?? 50_556_160n
+    const kemRentFloor = rentSchedule?.kemPageRentLamports ?? 52_181_760n
     const nfPageRentFloor = rentSchedule?.nfPageRentLamports ?? 49_743_360n
 
     // Never compile `CreateIdempotent` for any `setupAtas` entry already proven to exist
@@ -2809,6 +2918,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       poolId: entry.poolId,
       outLaneId: entry.outLaneId,
       outputCount: entry.outputCount,
+      kemCount: entry.kemCount,
       nullifierCount: entry.nullifiers.length,
       pages: entry.pages,
     }))
@@ -2879,9 +2989,11 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       preAccountInfoMap,
       rentFloors: {
         laneRentVaultReserveFloor,
-        subRentFloor,
+        bundleRentFloor,
+        siblingRentFloor,
         srRentFloor,
         memoRentFloor,
+        kemRentFloor,
         nfPageRentFloor,
       },
       exactPlan,
@@ -2995,7 +3107,9 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       }
     }
 
-    // 4 & 5. Build instruction list, compute calibrated CU limit, and compile & sign Solana v1 (0x81)
+    // 4 & 5. Build instruction list, compute calibrated CU limit, and compile UNSIGNED Solana v1 (0x81)
+    //        for simulation (keeping Ed25519 signing strictly gated behind simulation, cost-ceiling,
+    //        and budget authorization so read RPCs never see a valid signed transaction early).
     const buildTxAttempt = (openPageIxs: SolanaInstruction[]) => {
       const attemptWatchAddresses = [...baseWatchAddresses]
       for (const openIx of openPageIxs) {
@@ -3017,16 +3131,17 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
         setupAtasCu +
         openPagesCu
       const cuLimit = Math.min(requestedCu, MAX_RELAY_TX_CU_LIMIT)
-      const signed = buildAndSignV1Transaction(relayer.secret32, bhRes.value.blockhash, instructions, {
+      const unsigned = buildUnsignedV1Transaction(relayer.pubkey, bhRes.value.blockhash, instructions, {
         computeUnitLimit: cuLimit,
         priorityFeeLamports: cappedPriority,
         ...(requestedHeapSize !== undefined ? { heapSize: requestedHeapSize } : {}),
       })
       return {
         openPageIxs,
+        instructions,
         watchAddresses: attemptWatchAddresses,
         cuLimit,
-        signed,
+        unsigned,
         priorityFeeLamports: cappedPriority,
       }
     }
@@ -3082,27 +3197,28 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
     }
 
     const pageRentForKind = (pageKind: number): bigint =>
-      pageKind === OPEN_PAGE_KIND_SUBTREE
-        ? subRentFloor
-        : pageKind === OPEN_PAGE_KIND_SUBROOT
-          ? srRentFloor
-          : pageKind === OPEN_PAGE_KIND_MEMO
-            ? memoRentFloor
-            : nfPageRentFloor
+      pageKind === OPEN_PAGE_KIND_BUNDLE
+        ? bundleRentFloor
+        : pageKind === OPEN_PAGE_KIND_SIBLING
+          ? siblingRentFloor
+          : pageKind === OPEN_PAGE_KIND_SUBROOT
+            ? srRentFloor
+            : pageKind === OPEN_PAGE_KIND_MEMO
+              ? memoRentFloor
+              : pageKind === OPEN_PAGE_KIND_KEM
+                ? kemRentFloor
+                : nfPageRentFloor
 
-    // Track per-lane available `LaneRentVault` balance (reserving `SENTINEL_LEN = 16 B` rent and
+    // Track available `RentVault` balance (reserving `SENTINEL_LEN = 16 B` rent and
     // treating a missing vault as `0n` lamports) separately for exact vs proactive `OpenPage`s.
-    // Exact rollover pages subtract pre-funded lamports; optional proactive pages require
-    // `LaneRentVault` alone to cover full `pageRent` so un-pinned `unfetchedPdas` lamports can
-    // never mask a multi-page proactive deficit.
     const withOpenPageMaxPayerDeficit = (
       ix: SolanaInstruction,
       maxPayerDeficit: bigint,
     ): SolanaInstruction => {
-      if (ix.data.length !== 23) return ix
+      if (ix.data.length !== OPEN_PAGE_WIRE_LEN) return ix
       const data = new Uint8Array(ix.data)
       new DataView(data.buffer, data.byteOffset, data.byteLength).setBigUint64(
-        15,
+        14,
         maxPayerDeficit,
         true,
       )
@@ -3117,6 +3233,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       proactiveDeficitFloor: bigint
       totalDeficitFloor: bigint
       perExactDeficits: bigint[]
+      postOpenVaultAvail: Map<string, bigint>
     } => {
       const laneVaultAvail = new Map<string, bigint>()
       const consumeOpenIx = (openIx: SolanaInstruction, subtractExistingLamports: boolean): bigint => {
@@ -3159,6 +3276,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
         proactiveDeficitFloor,
         totalDeficitFloor: exactDeficitFloor + proactiveDeficitFloor,
         perExactDeficits,
+        postOpenVaultAvail: laneVaultAvail,
       }
     }
 
@@ -3174,7 +3292,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       const MAX_SLOT_PIN_ATTEMPTS = 3
       let attemptSim = await simulateV1Transaction(
         rpcUrl,
-        attempt.signed.wireBytes,
+        attempt.unsigned.wireBytes,
         attempt.watchAddresses,
         opts?.commitment ? { commitment: opts.commitment } : undefined,
       )
@@ -3202,7 +3320,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
         for (let attemptIdx = 0; attemptIdx < MAX_SLOT_PIN_ATTEMPTS; attemptIdx++) {
           const [pinnedPreCtx, pinnedSim] = await Promise.all([
             fetchMultipleAccountsWithContext(rpcUrl, pinAddresses, { commitment: 'processed' }),
-            simulateV1Transaction(rpcUrl, attempt.signed.wireBytes, attempt.watchAddresses, {
+            simulateV1Transaction(rpcUrl, attempt.unsigned.wireBytes, attempt.watchAddresses, {
               commitment: 'processed',
             }),
           ])
@@ -3511,6 +3629,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
 
     const poolAcc = preAccountInfoMap.get(pool0PdaB58)
     let poolNoteRentUnit = rentSchedule?.noteRentPerLeafLamports ?? 0n
+    let poolKemRentUnit = rentSchedule?.kemRentPerCapsuleLamports ?? 0n
     let poolNfRentUnit = rentSchedule?.nfPageRentPerNfLamports ?? 0n
     let poolDecodedOk = false
     if (poolAcc && poolAcc.owner === AUDREN_PROGRAM_ID_STR && poolAcc.bytes.length > 0) {
@@ -3518,15 +3637,23 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
         const decodedPool = decodePoolState(poolAcc.bytes)
         poolDecodedOk = true
         if (decodedPool.paused !== PAUSE_OPEN) {
-          // On-chain `ix_transact` skips note/nullifier rent-fee transfers whenever `paused != PAUSE_OPEN`
-          // so `PAUSE_SOFT` emergency full exits remain unencumbered even when rent vaults are drained.
           poolNoteRentUnit = 0n
+          poolKemRentUnit = 0n
           poolNfRentUnit = 0n
         } else {
           poolNoteRentUnit =
             decodedPool.noteRentFee > 0n
-              ? deterministicNoteRentFee(decodedPool.noteRentFee, subRentFloor, srRentFloor, memoRentFloor)
+              ? deterministicDepositRentFee({
+                  noteRentFeeCap: decodedPool.noteRentFee,
+                  kemRentFeeCap: 0n,
+                  hasKem: false,
+                  page10kRent: bundleRentFloor,
+                  memoRent: memoRentFloor,
+                  kemRent: kemRentFloor,
+                })
               : 0n
+          const livePerKem = divCeil(kemRentFloor, BigInt(KEMS_PER_PAGE))
+          poolKemRentUnit = decodedPool.kemRentFee < livePerKem ? decodedPool.kemRentFee : livePerKem
           const livePerNf = divCeil(nfPageRentFloor, BigInt(NF_PER_PAGE))
           poolNfRentUnit = decodedPool.nfRentFee < livePerNf ? decodedPool.nfRentFee : livePerNf
         }
@@ -3535,7 +3662,15 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       }
     }
 
-    const totalOutputs = verdict.audrenInstructions.reduce((sum, ix) => sum + ix.outputCount, 0)
+    const minGuaranteedOutputs = verdict.audrenInstructions.reduce(
+      (sum, ix) => sum + ix.minOutputCount,
+      0,
+    )
+    const maxPossibleOutputs = verdict.audrenInstructions.reduce(
+      (sum, ix) => sum + ix.outputCount,
+      0,
+    )
+    const totalKems = verdict.audrenInstructions.reduce((sum, ix) => sum + ix.kemCount, 0)
     // Count EVERY uninitialized setupAta (missing, System-owned / wrong owner, or 0-byte dust-prefunded)
     // at its FULL canonical rent (`165 B` classic SPL, `170 B+` Token-2022 with exact per-extension byte
     // length). Never credit pre-funded lamports on ANY uninitialized ATA — both user-owned and
@@ -3558,17 +3693,64 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       }
     }
 
-    const { totalDeficitFloor: openPageDeficitFloor } = computeOpenPageDeficits(
+    const { totalDeficitFloor: openPageDeficitFloor, postOpenVaultAvail } = computeOpenPageDeficits(
       exactOpenPageIxs,
       activeProactiveIxs,
     )
 
+    // Cap amortized rent contribution at RentVault's remaining post-OpenPage deficit,
+    // matching program/src/custody.rs:967-991 (`collect_amortized_rent` `.min(deficit)`).
+    // Uses `minGuaranteedOutputs` so conditional `REFUND_LEFTOVER` outputs do not inflate the floor
+    // when simulation proves no leftover refund note was emitted (while actual refunds are captured
+    // by `rawGrossCostLamports`).
+    const rawAmortizedRentFloor =
+      BigInt(verdict.nullifiers.length) * poolNfRentUnit +
+      BigInt(minGuaranteedOutputs) * poolNoteRentUnit +
+      BigInt(totalKems) * poolKemRentUnit
+    const poolRentVaultPdaB58 = base58Encode(deriveRentVaultPda(verdict.poolId).address)
+    const poolRentVaultAcc = preAccountInfoMap.get(poolRentVaultPdaB58)
+    let cappedAmortizedRentFloor = rawAmortizedRentFloor
+    if (poolRentVaultAcc && poolRentVaultAcc.owner === AUDREN_PROGRAM_ID_STR) {
+      const targetRentVaultBalance =
+        laneRentVaultReserveFloor +
+        3n * bundleRentFloor +
+        memoRentFloor +
+        kemRentFloor +
+        nfPageRentFloor
+      const postOpenVaultLamports = postOpenVaultAvail.has(poolRentVaultPdaB58)
+        ? laneRentVaultReserveFloor + (postOpenVaultAvail.get(poolRentVaultPdaB58) ?? 0n)
+        : BigInt(poolRentVaultAcc.lamports)
+      const remainingVaultDeficit =
+        targetRentVaultBalance > postOpenVaultLamports
+          ? targetRentVaultBalance - postOpenVaultLamports
+          : 0n
+      if (cappedAmortizedRentFloor > remainingVaultDeficit) {
+        cappedAmortizedRentFloor = remainingVaultDeficit
+      }
+    }
+
     const minExpectedCostLamports =
       5_000n +
       cappedPriority +
-      BigInt(verdict.nullifiers.length) * (nullifierRentFloorUnit + poolNfRentUnit) +
+      BigInt(verdict.nullifiers.length) * nullifierRentFloorUnit +
       setupAtaDeficitFloor +
-      BigInt(totalOutputs) * poolNoteRentUnit +
+      cappedAmortizedRentFloor +
+      openPageDeficitFloor
+
+    // Cross-slot deterministic upper bound MUST use uncapped `maxPossibleOutputs` (including
+    // conditional `REFUND_LEFTOVER` outputs!): when `preCtx.slot !== sim.slot`, another tx could
+    // have depleted `RentVault` between `preCtx.slot` and execution AND a swap with leftover input
+    // emits an extra refund note charging `poolNoteRentUnit`.
+    const rawAmortizedRentFloorCrossSlot =
+      BigInt(verdict.nullifiers.length) * poolNfRentUnit +
+      BigInt(maxPossibleOutputs) * poolNoteRentUnit +
+      BigInt(totalKems) * poolKemRentUnit
+    const minCrossSlotCostLamports =
+      5_000n +
+      cappedPriority +
+      BigInt(verdict.nullifiers.length) * nullifierRentFloorUnit +
+      setupAtaDeficitFloor +
+      rawAmortizedRentFloorCrossSlot +
       openPageDeficitFloor
 
     const preRelayerLamports = BigInt(preAccounts[0]?.lamports ?? 0)
@@ -3588,17 +3770,17 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
     // When no slot-sensitive state remains (`openPageIxs.length === 0`, `setupAtas.length === 0`,
     // no watched fee ATA / external native fee recipient), `preCtx.slot !== sim.slot` is allowed
     // to proceed (e.g. after `proactiveOnlySlotSkew`). When live rent and `PoolState` both decoded
-    // cleanly, `minExpectedCostLamports` is already the exact protocol upper bound (`relayer` is
-    // blocked from `preInstructions` and `payer` `is_signer` is stripped on external CPIs), so use
-    // it directly rather than cross-slot `rawOutflowLamports` which would absorb concurrent users'
-    // relayer lamport debits from other slots.
+    // cleanly, `minCrossSlotCostLamports` (using uncapped `rawAmortizedRentFloor`) is the exact
+    // protocol upper bound (`relayer` is blocked from `preInstructions` and `payer` `is_signer` is
+    // stripped on external CPIs), so use it directly rather than cross-slot `rawOutflowLamports`
+    // which would absorb concurrent users' relayer lamport debits from other slots.
     const useDeterministicCrossSlotBound =
       !hasSlotSensitiveState &&
       preCtx.slot !== sim.slot &&
       rentSchedule !== null &&
       poolDecodedOk
     const simulatedCostLamports = useDeterministicCrossSlotBound
-      ? minExpectedCostLamports
+      ? minCrossSlotCostLamports
       : rawOutflowLamports > minExpectedCostLamports
         ? rawOutflowLamports
         : minExpectedCostLamports
@@ -4019,6 +4201,49 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       txAttempt = buildTxAttempt(activeOpenPageIxs)
     }
 
+    // Fail closed if the configured RPC endpoint does not belong to the declared cluster genesis.
+    try {
+      await verifyRpcGenesisHash(rpcUrl, cluster)
+    } catch (genesisErr) {
+      await guard
+        .release({
+          reservationId,
+          lockOwner,
+          ipHash,
+          cluster,
+          nullifiers: verdict.nullifiers,
+          recordFailure: false,
+        })
+        .catch(() => {})
+      lockHeld = false
+      reservationId = undefined
+      const isMismatch = genesisErr instanceof RpcClusterMismatchError
+      return json(
+        request,
+        cfg.corsOrigins,
+        {
+          error: isMismatch
+            ? 'Configured Solana RPC cluster genesis does not match requested cluster.'
+            : 'Unable to verify Solana RPC cluster identity before broadcast. Please retry.',
+          code: isMismatch ? 'RPC_CLUSTER_MISMATCH' : 'RPC_UNAVAILABLE',
+        },
+        503,
+      )
+    }
+
+    // Sign final Solana v1 transaction strictly AFTER simulation, cost-ceiling, budget reservation,
+    // lease renewal, OpenPage deficit tightening, and cluster genesis verification have all succeeded.
+    const signedTx = buildAndSignV1Transaction(
+      relayer.secret32,
+      bhRes.value.blockhash,
+      txAttempt.instructions,
+      {
+        computeUnitLimit: txAttempt.cuLimit,
+        priorityFeeLamports: txAttempt.priorityFeeLamports,
+        ...(requestedHeapSize !== undefined ? { heapSize: requestedHeapSize } : {}),
+      },
+    )
+
     const getPreCtxCommitment = (): 'confirmed' | 'processed' => preCtxCommitment
     // 8. Persist pre-broadcast WAL, then broadcast & confirm on Solana via RPC (preserve promoted
     //    `'processed'` commitment whenever slot-pinning observed newly created ATAs/pages not yet
@@ -4030,7 +4255,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
         ? 'processed'
         : 'confirmed'
     let sentSig: string
-    const deterministicSig = txAttempt.signed.signatureB58
+    const deterministicSig = signedTx.signatureB58
     const burnedFeeLamports = Number(5_000n + txAttempt.priorityFeeLamports)
 
     // Durable pre-broadcast WAL: persist pending_broadcasts + attach tx_signature to
@@ -4064,18 +4289,22 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
         .catch(() => {})
       lockHeld = false
       reservationId = undefined
+      const isExpired =
+        walErr instanceof Error && walErr.message.startsWith('RESERVATION_EXPIRED')
       return json(
         request,
         cfg.corsOrigins,
         {
-          error: sanitizeError(
-            walErr,
-            'Relay anti-abuse guard temporarily unavailable before broadcast. Please retry.',
-          ),
-          code: 'GUARD_UNAVAILABLE',
+          error: isExpired
+            ? 'Submission reservation or nullifier lock expired before broadcast. Please retry.'
+            : sanitizeError(
+                walErr,
+                'Relay anti-abuse guard temporarily unavailable before broadcast. Please retry.',
+              ),
+          code: isExpired ? 'NULLIFIER_IN_FLIGHT' : 'GUARD_UNAVAILABLE',
           retryAfterSec: 5,
         },
-        503,
+        isExpired ? 409 : 503,
         { 'retry-after': '5' },
       )
     }
@@ -4084,9 +4313,10 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
     // (only definite pre-broadcast RPC rejection cancels the WAL explicitly below).
     lockHeld = false
 
+    let rpcReturnedSig: string
     try {
-      sentSig = await rpcCall<string>(rpcUrl, 'sendTransaction', [
-        toBase64(txAttempt.signed.wireBytes),
+      rpcReturnedSig = await rpcCall<string>(rpcUrl, 'sendTransaction', [
+        toBase64(signedTx.wireBytes),
         { encoding: 'base64', preflightCommitment, maxRetries: 3 },
       ])
     } catch (sendErr) {
@@ -4110,9 +4340,9 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
             opKind: verdict.opKind,
             instructionCount: verdict.audrenInstructions.length,
             billingMode: isSelfPaying ? 'self_paying' : 'sponsored',
-            txVersion: txAttempt.signed.version,
-            txWireBytes: txAttempt.signed.wireLen,
-            accountCount: txAttempt.signed.accountCount,
+            txVersion: signedTx.version,
+            txWireBytes: signedTx.wireLen,
+            accountCount: signedTx.accountCount,
             relayerPubkey: relayer.pubkeyB58,
             priorityFeeLamports: cappedPriority.toString(),
             computeUnitLimit: txAttempt.cuLimit,
@@ -4144,9 +4374,43 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       throw sendErr
     }
     openPageBroadcasted = true
+    if (rpcReturnedSig !== deterministicSig) {
+      // Never confirm, settle, or return an RPC-substituted signature that disagrees with our
+      // locally derived Ed25519 signature recorded in the WAL; treat as ambiguous broadcast.
+      reservationId = undefined
+      return json(
+        request,
+        cfg.corsOrigins,
+        {
+          ok: true,
+          status: 'sent_unconfirmed',
+          code: 'BROADCAST_AMBIGUOUS',
+          warning: 'RPC sendTransaction returned an unexpected signature; reconciling local signed transaction.',
+          cluster,
+          opKind: verdict.opKind,
+          instructionCount: verdict.audrenInstructions.length,
+          billingMode: isSelfPaying ? 'self_paying' : 'sponsored',
+          txVersion: signedTx.version,
+          txWireBytes: signedTx.wireLen,
+          accountCount: signedTx.accountCount,
+          relayerPubkey: relayer.pubkeyB58,
+          priorityFeeLamports: cappedPriority.toString(),
+          computeUnitLimit: txAttempt.cuLimit,
+          openedPagesCount: activeOpenPageIxs.length,
+          simulatedUnitsConsumed: sim.unitsConsumed,
+          simulatedCostLamports: simulatedCostLamports.toString(),
+          netSponsoredLamports: netSponsoredLamports.toString(),
+          signature: deterministicSig,
+          solscanUrl: solscanTxUrl(deterministicSig, cluster),
+          explorerUrl: explorerTxUrl(deterministicSig, cluster),
+        },
+        202,
+      )
+    }
+    sentSig = deterministicSig
     let slot = 0
     try {
-      const conf = await waitForConfirmation(rpcUrl, sentSig)
+      const conf = await waitForConfirmation(rpcUrl, deterministicSig)
       slot = conf.slot
       openPageConfirmed = true
     } catch (confErr) {
@@ -4178,7 +4442,7 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
           {
             error: sanitizeError(confErr, 'Transaction reverted on-chain'),
             code: 'TRANSACTION_REVERTED',
-            signature: sentSig,
+            signature: deterministicSig,
           },
           422,
         )
@@ -4197,9 +4461,9 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
             opKind: verdict.opKind,
             instructionCount: verdict.audrenInstructions.length,
             billingMode: isSelfPaying ? 'self_paying' : 'sponsored',
-            txVersion: txAttempt.signed.version,
-            txWireBytes: txAttempt.signed.wireLen,
-            accountCount: txAttempt.signed.accountCount,
+            txVersion: signedTx.version,
+            txWireBytes: signedTx.wireLen,
+            accountCount: signedTx.accountCount,
             relayerPubkey: relayer.pubkeyB58,
             priorityFeeLamports: cappedPriority.toString(),
             computeUnitLimit: txAttempt.cuLimit,
@@ -4207,9 +4471,9 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
             simulatedUnitsConsumed: sim.unitsConsumed,
             simulatedCostLamports: simulatedCostLamports.toString(),
             netSponsoredLamports: netSponsoredLamports.toString(),
-            signature: sentSig,
-            solscanUrl: solscanTxUrl(sentSig, cluster),
-            explorerUrl: explorerTxUrl(sentSig, cluster),
+            signature: deterministicSig,
+            solscanUrl: solscanTxUrl(deterministicSig, cluster),
+            explorerUrl: explorerTxUrl(deterministicSig, cluster),
           },
           202,
         )
@@ -4272,9 +4536,9 @@ async function handleRelaySubmit(request: Request, env: Env): Promise<Response> 
       opKind: verdict.opKind,
       instructionCount: verdict.audrenInstructions.length,
       billingMode: isSelfPaying ? 'self_paying' : 'sponsored',
-      txVersion: txAttempt.signed.version,
-      txWireBytes: txAttempt.signed.wireLen,
-      accountCount: txAttempt.signed.accountCount,
+      txVersion: signedTx.version,
+      txWireBytes: signedTx.wireLen,
+      accountCount: signedTx.accountCount,
       relayerPubkey: relayer.pubkeyB58,
       priorityFeeLamports: cappedPriority.toString(),
       computeUnitLimit: txAttempt.cuLimit,
@@ -4380,15 +4644,55 @@ async function reconcilePendingBroadcasts(env: Env): Promise<{ checked: number; 
     const rpcUrl = getRpcUrl(env, cluster)
     if (!rpcUrl) continue
     try {
-      const [statusesRes, blockHeight] = await Promise.all([
-        rpcCall<{ value: Array<{ err: unknown; confirmationStatus?: string } | null> }>(
+      await verifyRpcGenesisHash(rpcUrl, cluster)
+      // Query atomic `getEpochInfo` (`absoluteSlot` + `blockHeight`) FIRST and `getSignatureStatuses`
+      // SECOND so lagging load-balanced status replicas (`context.slot < absoluteSlot`) cannot
+      // falsely expire confirmed broadcasts.
+      let epochBlockHeight: number | null = null
+      let epochAbsoluteSlot: number | null = null
+      try {
+        const epochInfo = await rpcCall<{ absoluteSlot?: number; blockHeight?: number }>(
           rpcUrl,
-          'getSignatureStatuses',
-          [group.map((g) => g.signature), { searchTransactionHistory: true }],
-        ),
-        rpcCall<number>(rpcUrl, 'getBlockHeight', [{ commitment: 'confirmed' }]),
+          'getEpochInfo',
+          [{ commitment: 'confirmed' }],
+        )
+        if (
+          typeof epochInfo?.blockHeight === 'number' &&
+          Number.isSafeInteger(epochInfo.blockHeight) &&
+          epochInfo.blockHeight > 0 &&
+          typeof epochInfo?.absoluteSlot === 'number' &&
+          Number.isSafeInteger(epochInfo.absoluteSlot) &&
+          epochInfo.absoluteSlot > 0
+        ) {
+          epochBlockHeight = epochInfo.blockHeight
+          epochAbsoluteSlot = epochInfo.absoluteSlot
+        }
+      } catch {
+        epochBlockHeight = null
+        epochAbsoluteSlot = null
+      }
+      const statusesRes = await rpcCall<{
+        context?: { slot?: number }
+        value: Array<{ err: unknown; confirmationStatus?: string } | null>
+      }>(rpcUrl, 'getSignatureStatuses', [
+        group.map((g) => g.signature),
+        { searchTransactionHistory: true },
       ])
-      const statuses = statusesRes?.value ?? []
+      const statuses = statusesRes?.value
+      if (!Array.isArray(statuses) || statuses.length !== group.length) continue
+      const statusContextSlot =
+        typeof statusesRes.context?.slot === 'number' &&
+        Number.isSafeInteger(statusesRes.context.slot) &&
+        statusesRes.context.slot > 0
+          ? statusesRes.context.slot
+          : null
+      const blockHeight =
+        epochBlockHeight !== null &&
+        epochAbsoluteSlot !== null &&
+        statusContextSlot !== null &&
+        statusContextSlot >= epochAbsoluteSlot
+          ? epochBlockHeight
+          : null
       const now = Date.now()
       for (let i = 0; i < group.length; i++) {
         const item = group[i]!
@@ -4412,9 +4716,13 @@ async function reconcilePendingBroadcasts(env: Env): Promise<{ checked: number; 
             settled += 1
           }
         } else if (
-          !st &&
-          ((item.lastValidBlockHeight > 0 && blockHeight > item.lastValidBlockHeight + 8) ||
-            now - item.createdAt > 180_000)
+          st === null &&
+          ((item.lastValidBlockHeight > 0 &&
+            typeof blockHeight === 'number' &&
+            Number.isSafeInteger(blockHeight) &&
+            blockHeight > 0 &&
+            blockHeight > item.lastValidBlockHeight + 8) ||
+            (item.lastValidBlockHeight <= 0 && now - item.createdAt >= 10 * 60_000))
         ) {
           if (await guard.settlePendingBroadcast({ signature: item.signature, outcome: 'expired' })) {
             settled += 1

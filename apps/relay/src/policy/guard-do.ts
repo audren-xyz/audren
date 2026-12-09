@@ -80,6 +80,8 @@ export interface GuardCommitRequest {
    * `daily_revert_burns` (and `daily_budgets` only when `!selfPaying`) while clearing
    * `inflight_nullifiers` immediately.
    */
+  /** Optional explicit UTC accounting day (`YYYY-MM-DD`) so rollover commits debit the authorization day. */
+  accountingDay?: string
   recordFailure?: boolean
 }
 
@@ -181,14 +183,18 @@ const INFLIGHT_TTL_MS = 45_000
 const AUTHORIZED_RESERVATION_TTL_MS = 60_000
 const MAX_FAILED_ATTEMPTS_PER_HOUR = 30
 const POLICY_THROTTLE_PER_IP_PER_MIN = 20
-// Generous 24h safety-net prune age so transient RPC/cron outages never silently drop unsettled broadcasts
-const PENDING_BROADCAST_PRUNE_AGE_MS = 86_400_000
 export const OPEN_PAGE_LOCK_TTL_MS = 60_000
 
 const IP_HASH_DOMAIN_SEP = 'audren/relay/ip-salt'
 
 function utcDayKey(nowMs: number): string {
   return new Date(nowMs).toISOString().slice(0, 10)
+}
+
+function utcDayBoundsMs(day: string): [number, number] {
+  const start = Date.parse(`${day}T00:00:00.000Z`)
+  if (!Number.isFinite(start)) return [0, 0]
+  return [start, start + DAY_MS]
 }
 
 function nextUtcMidnightMs(nowMs: number): number {
@@ -391,6 +397,7 @@ export class RelayGuard extends DurableObject<Env> {
 
         CREATE TABLE IF NOT EXISTS pending_broadcasts (
           signature TEXT PRIMARY KEY,
+          day TEXT NOT NULL DEFAULT '',
           cluster TEXT NOT NULL,
           payer_pubkey TEXT NOT NULL,
           op_kind TEXT NOT NULL,
@@ -412,6 +419,7 @@ export class RelayGuard extends DurableObject<Env> {
       const migrations = [
         "ALTER TABLE inflight_nullifiers ADD COLUMN owner_token TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE inflight_nullifiers ADD COLUMN tx_signature TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE pending_broadcasts ADD COLUMN day TEXT NOT NULL DEFAULT ''",
       ]
       for (const stmt of migrations) {
         try {
@@ -435,6 +443,7 @@ export class RelayGuard extends DurableObject<Env> {
           this.sql.exec(`
             CREATE TABLE IF NOT EXISTS pending_broadcasts_v2 (
               signature TEXT PRIMARY KEY,
+              day TEXT NOT NULL DEFAULT '',
               cluster TEXT NOT NULL,
               payer_pubkey TEXT NOT NULL,
               op_kind TEXT NOT NULL,
@@ -445,9 +454,9 @@ export class RelayGuard extends DurableObject<Env> {
               created_at INTEGER NOT NULL
             );
             INSERT OR IGNORE INTO pending_broadcasts_v2
-              (signature, cluster, payer_pubkey, op_kind, self_paying, sponsored_lamports, burned_fee_lamports, last_valid_block_height, created_at)
+              (signature, day, cluster, payer_pubkey, op_kind, self_paying, sponsored_lamports, burned_fee_lamports, last_valid_block_height, created_at)
             SELECT
-              signature, cluster, payer_pubkey, op_kind, self_paying, sponsored_lamports, burned_fee_lamports, last_valid_block_height, created_at
+              signature, day, cluster, payer_pubkey, op_kind, self_paying, sponsored_lamports, burned_fee_lamports, last_valid_block_height, created_at
             FROM pending_broadcasts;
             DROP TABLE pending_broadcasts;
             ALTER TABLE pending_broadcasts_v2 RENAME TO pending_broadcasts;
@@ -558,7 +567,8 @@ export class RelayGuard extends DurableObject<Env> {
       )
       .toArray()
     const burnedToday = Number(rows[0]?.burned_lamports ?? 0)
-    const pendingBurnRiskToday = Number(
+    const [dayStartMs, dayEndMs] = utcDayBoundsMs(params.day)
+    const pendingResBurnRiskToday = Number(
       this.sql
         .exec(
           'SELECT COALESCE(SUM(burn_risk_lamports), 0) AS lamports FROM pending_reservations WHERE day = ? AND cluster = ?',
@@ -567,6 +577,18 @@ export class RelayGuard extends DurableObject<Env> {
         )
         .one().lamports ?? 0,
     )
+    const pendingBroadcastBurnRiskToday = Number(
+      this.sql
+        .exec(
+          "SELECT COALESCE(SUM(burned_fee_lamports), 0) AS lamports FROM pending_broadcasts WHERE cluster = ? AND (day = ? OR (day = '' AND created_at >= ? AND created_at < ?))",
+          params.cluster,
+          params.day,
+          dayStartMs,
+          dayEndMs,
+        )
+        .one().lamports ?? 0,
+    )
+    const pendingBurnRiskToday = pendingResBurnRiskToday + pendingBroadcastBurnRiskToday
     if (rawCap === 0) {
       // Explicit zero revert-burn tolerance: serialize pre-revert exposure to at most 1 in-flight
       // tx (closing concurrent first-wave botnet bursts) and halt until UTC midnight on the first revert.
@@ -609,15 +631,22 @@ export class RelayGuard extends DurableObject<Env> {
   private prune(now: number): void {
     const day = utcDayKey(now)
     this.purgeStaleSalts(day)
-    this.sql.exec('DELETE FROM inflight_nullifiers WHERE expires_at < ?', now)
+    // Never delete unresolved `pending_broadcasts` purely by age before reconciliation observes a
+    // terminal on-chain outcome or block-height expiry.
+    const activePendingRows = this.sql
+      .exec('SELECT signature FROM pending_broadcasts')
+      .toArray()
+    const activePending = new Set(activePendingRows.map((r) => String(r.signature)))
+    this.sql.exec(
+      "DELETE FROM inflight_nullifiers WHERE expires_at < ? AND (tx_signature = '' OR tx_signature NOT IN (SELECT signature FROM pending_broadcasts))",
+      now,
+    )
     this.sql.exec('DELETE FROM pending_reservations WHERE expires_at < ?', now)
     this.sql.exec('DELETE FROM ip_events WHERE created_at < ?', now - DAY_MS - HOUR_MS)
     this.sql.exec('DELETE FROM open_page_locks WHERE expires_at <= ?', now)
     this.sql.exec('DELETE FROM refill_locks WHERE expires_at <= ?', now)
-    const pendingCutoff = now - PENDING_BROADCAST_PRUNE_AGE_MS
-    this.sql.exec('DELETE FROM pending_broadcasts WHERE created_at < ?', pendingCutoff)
-    for (const [sig, meta] of this.ephemeralPendingMeta) {
-      if (meta.createdAt < pendingCutoff) {
+    for (const [sig] of this.ephemeralPendingMeta) {
+      if (!activePending.has(sig)) {
         this.ephemeralPendingMeta.delete(sig)
       }
     }
@@ -683,7 +712,7 @@ export class RelayGuard extends DurableObject<Env> {
             this.sql
               .exec(
                 isBurnRiskCaller
-                  ? 'SELECT MAX(created_at) AS last_ts FROM pending_reservations WHERE ip_hash = ? AND cluster = ? AND (sponsored_lamports > 0 OR untrusted_risk = 1)'
+                  ? 'SELECT MAX(created_at) AS last_ts FROM pending_reservations WHERE ip_hash = ? AND cluster = ? AND (self_paying = 0 OR untrusted_risk = 1)'
                   : 'SELECT MAX(created_at) AS last_ts FROM pending_reservations WHERE ip_hash = ? AND cluster = ? AND untrusted_risk = 1',
                 ipHash,
                 cluster,
@@ -727,7 +756,7 @@ export class RelayGuard extends DurableObject<Env> {
           this.sql
             .exec(
               isBurnRiskCaller
-                ? 'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND cluster = ? AND (sponsored_lamports > 0 OR untrusted_risk = 1) AND created_at >= ?'
+                ? 'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND cluster = ? AND (self_paying = 0 OR untrusted_risk = 1) AND created_at >= ?'
                 : 'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND cluster = ? AND untrusted_risk = 1 AND created_at >= ?',
               ipHash,
               cluster,
@@ -755,7 +784,7 @@ export class RelayGuard extends DurableObject<Env> {
           this.sql
             .exec(
               isBurnRiskCaller
-                ? 'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND cluster = ? AND (sponsored_lamports > 0 OR untrusted_risk = 1) AND created_at >= ?'
+                ? 'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND cluster = ? AND (self_paying = 0 OR untrusted_risk = 1) AND created_at >= ?'
                 : 'SELECT COUNT(*) AS cnt FROM pending_reservations WHERE ip_hash = ? AND cluster = ? AND untrusted_risk = 1 AND created_at >= ?',
               ipHash,
               cluster,
@@ -1058,7 +1087,8 @@ export class RelayGuard extends DurableObject<Env> {
       )
       .toArray()
     const spentToday = Number(budgetRows[0]?.sponsored_lamports ?? 0)
-    const pendingToday = Number(
+    const [dayStartMs, dayEndMs] = utcDayBoundsMs(day)
+    const pendingResToday = Number(
       this.sql
         .exec(
           'SELECT COALESCE(SUM(sponsored_lamports), 0) AS lamports FROM pending_reservations WHERE day = ? AND cluster = ?',
@@ -1067,6 +1097,18 @@ export class RelayGuard extends DurableObject<Env> {
         )
         .one().lamports ?? 0,
     )
+    const pendingBroadcastToday = Number(
+      this.sql
+        .exec(
+          "SELECT COALESCE(SUM(sponsored_lamports), 0) AS lamports FROM pending_broadcasts WHERE cluster = ? AND self_paying = 0 AND (day = ? OR (day = '' AND created_at >= ? AND created_at < ?))",
+          req.cluster,
+          day,
+          dayStartMs,
+          dayEndMs,
+        )
+        .one().lamports ?? 0,
+    )
+    const pendingToday = pendingResToday + pendingBroadcastToday
     if (
       req.limits.maxDailySponsoredLamports <= 0 ||
       spentToday + pendingToday + req.sponsoredLamports > req.limits.maxDailySponsoredLamports
@@ -1204,7 +1246,21 @@ export class RelayGuard extends DurableObject<Env> {
   }
 
   private applyCommit(req: GuardCommitRequest, now: number): void {
-    const day = utcDayKey(now)
+    let day =
+      typeof req.accountingDay === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.accountingDay)
+        ? req.accountingDay
+        : ''
+    if (req.reservationId) {
+      if (!day) {
+        const resRows = this.sql
+          .exec('SELECT day FROM pending_reservations WHERE id = ?', req.reservationId)
+          .toArray()
+        const resDay = String(resRows[0]?.day ?? '')
+        if (/^\d{4}-\d{2}-\d{2}$/.test(resDay)) day = resDay
+      }
+      this.sql.exec('DELETE FROM pending_reservations WHERE id = ?', req.reservationId)
+    }
+    if (!day) day = utcDayKey(now)
     const isFailed = req.recordFailure === true ? 1 : 0
     const isSelf = !isFailed && req.selfPaying ? 1 : 0
     const burnedLamports = isFailed && req.sponsoredLamports > 0 ? req.sponsoredLamports : 0
@@ -1214,10 +1270,6 @@ export class RelayGuard extends DurableObject<Env> {
       !req.selfPaying && req.sponsoredLamports > 0 ? req.sponsoredLamports : 0
     const budgetSponsoredTx = !req.selfPaying && (!isFailed || budgetSponsoredLamports > 0) ? 1 : 0
     const ipEventLamports = isFailed ? burnedLamports : budgetSponsoredLamports
-
-    if (req.reservationId) {
-      this.sql.exec('DELETE FROM pending_reservations WHERE id = ?', req.reservationId)
-    }
 
     if (typeof req.ipHash === 'string' && req.ipHash.length > 0) {
       this.sql.exec(
@@ -1295,11 +1347,12 @@ export class RelayGuard extends DurableObject<Env> {
 
   async commit(req: GuardCommitRequest): Promise<void> {
     const now = Date.now()
+    let pendingDay = req.accountingDay
     if (req.signature) {
       // Strictly idempotent WAL settlement: only debit budgets/events if the `pending_broadcasts`
       // WAL row is still present (not already settled by cron `settlePendingBroadcast` or a retry).
       const existing = this.sql
-        .exec('SELECT signature FROM pending_broadcasts WHERE signature = ?', req.signature)
+        .exec('SELECT signature, day, created_at FROM pending_broadcasts WHERE signature = ?', req.signature)
         .toArray()
       if (existing.length === 0) {
         if (req.reservationId) {
@@ -1308,10 +1361,19 @@ export class RelayGuard extends DurableObject<Env> {
         this.ephemeralPendingMeta.delete(req.signature)
         return
       }
+      const rowDay = String(existing[0]?.day ?? '')
+      if (!pendingDay) {
+        pendingDay = /^\d{4}-\d{2}-\d{2}$/.test(rowDay)
+          ? rowDay
+          : utcDayKey(Number(existing[0]?.created_at ?? now))
+      }
       this.sql.exec('DELETE FROM pending_broadcasts WHERE signature = ?', req.signature)
       this.ephemeralPendingMeta.delete(req.signature)
     }
-    this.applyCommit(req, now)
+    this.applyCommit(
+      pendingDay ? { ...req, accountingDay: pendingDay } : req,
+      now,
+    )
   }
 
   async release(req: GuardReleaseRequest): Promise<void> {
@@ -1356,79 +1418,87 @@ export class RelayGuard extends DurableObject<Env> {
    */
   async recordPendingBroadcast(req: RecordPendingBroadcastRequest): Promise<void> {
     const now = Date.now()
-    this.sql.exec(
-      `INSERT OR IGNORE INTO pending_broadcasts
-         (signature, cluster, payer_pubkey, op_kind, self_paying, sponsored_lamports, burned_fee_lamports, last_valid_block_height, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      req.signature,
-      req.cluster,
-      req.payerPubkey,
-      req.opKind,
-      req.selfPaying ? 1 : 0,
-      Math.max(0, Math.trunc(req.sponsoredLamports)),
-      Math.max(0, Math.trunc(req.burnedFeeLamports)),
-      Math.max(0, Math.trunc(req.lastValidBlockHeight)),
-      now,
-    )
+    const runTx = (fn: () => void) =>
+      typeof this.ctx.storage.transactionSync === 'function'
+        ? this.ctx.storage.transactionSync(fn)
+        : fn()
+    runTx(() => {
+      let broadcastDay = utcDayKey(now)
+      if (req.reservationId) {
+        const resRows = this.sql
+          .exec('SELECT day, expires_at FROM pending_reservations WHERE id = ?', req.reservationId)
+          .toArray()
+        if (resRows.length === 0 || Number(resRows[0]?.expires_at ?? 0) <= now) {
+          throw new Error('RESERVATION_EXPIRED: reservation missing or expired before broadcast')
+        }
+        const resDay = String(resRows[0]?.day ?? '')
+        if (resDay.length === 10) broadcastDay = resDay
+      }
+      if (Array.isArray(req.nullifiers) && req.nullifiers.length > 0 && req.lockOwner) {
+        for (const nf of req.nullifiers) {
+          const existing = this.sql
+            .exec('SELECT owner_token, expires_at FROM inflight_nullifiers WHERE nullifier = ?', nf)
+            .toArray()
+          if (
+            existing.length > 0 &&
+            Number(existing[0]?.expires_at ?? 0) > now &&
+            String(existing[0]?.owner_token ?? '') !== req.lockOwner
+          ) {
+            throw new Error(
+              'RESERVATION_EXPIRED: nullifier lock is now held by a concurrent request',
+            )
+          }
+        }
+      }
+      this.sql.exec(
+        `INSERT OR IGNORE INTO pending_broadcasts
+           (signature, day, cluster, payer_pubkey, op_kind, self_paying, sponsored_lamports, burned_fee_lamports, last_valid_block_height, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        req.signature,
+        broadcastDay,
+        req.cluster,
+        req.payerPubkey,
+        req.opKind,
+        req.selfPaying ? 1 : 0,
+        Math.max(0, Math.trunc(req.sponsoredLamports)),
+        Math.max(0, Math.trunc(req.burnedFeeLamports)),
+        Math.max(0, Math.trunc(req.lastValidBlockHeight)),
+        now,
+      )
+      if (req.reservationId) {
+        // Transfer financial budget holds atomically to `pending_broadcasts` (zeroing reservation
+        // lamports to avoid double-counting while keeping per-IP cooldown/burst tracking active).
+        this.sql.exec(
+          'UPDATE pending_reservations SET sponsored_lamports = 0, burn_risk_lamports = 0, expires_at = ? WHERE id = ?',
+          now + 180_000,
+          req.reservationId,
+        )
+      }
+      if (Array.isArray(req.nullifiers) && req.nullifiers.length > 0) {
+        const extendedUntil = now + 90_000
+        const ownerToken = req.lockOwner ?? ''
+        for (const nf of req.nullifiers) {
+          this.sql.exec(
+            `INSERT INTO inflight_nullifiers (nullifier, expires_at, owner_token, tx_signature)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(nullifier) DO UPDATE SET
+               expires_at = MAX(inflight_nullifiers.expires_at, excluded.expires_at),
+               owner_token = excluded.owner_token,
+               tx_signature = excluded.tx_signature`,
+            nf,
+            extendedUntil,
+            ownerToken,
+            req.signature,
+          )
+        }
+      }
+    })
     if (req.ipHash || req.reservationId) {
       this.ephemeralPendingMeta.set(req.signature, {
         ...(req.ipHash ? { ipHash: req.ipHash } : {}),
         ...(req.reservationId ? { reservationId: req.reservationId } : {}),
         createdAt: now,
       })
-    }
-    if (req.reservationId) {
-      // Keep reservation active across the 2-minute cron reconciliation window (3 minutes)
-      this.sql.exec(
-        'UPDATE pending_reservations SET expires_at = ? WHERE id = ?',
-        now + 180_000,
-        req.reservationId,
-      )
-    }
-    if (Array.isArray(req.nullifiers) && req.nullifiers.length > 0) {
-      // Keep inflight_nullifiers held across Solana blockhash expiry (~90s) and link `tx_signature`
-      // so `settlePendingBroadcast` can immediately free nullifiers on `failed`/`expired` outcome.
-      // Re-insert via INSERT OR IGNORE if the row expired while uncontested, never overwriting
-      // a live row owned by a different `owner_token`.
-      const extendedUntil = now + 90_000
-      const ownerToken = req.lockOwner ?? ''
-      for (const nf of req.nullifiers) {
-        if (req.lockOwner) {
-          const existing = this.sql
-            .exec('SELECT owner_token FROM inflight_nullifiers WHERE nullifier = ?', nf)
-            .toArray()
-          if (existing.length === 0) {
-            this.sql.exec(
-              'INSERT OR IGNORE INTO inflight_nullifiers (nullifier, expires_at, owner_token, tx_signature) VALUES (?, ?, ?, ?)',
-              nf,
-              extendedUntil,
-              ownerToken,
-              req.signature,
-            )
-          } else if (String(existing[0]?.owner_token ?? '') === req.lockOwner) {
-            this.sql.exec(
-              'UPDATE inflight_nullifiers SET expires_at = MAX(expires_at, ?), tx_signature = ? WHERE nullifier = ? AND owner_token = ?',
-              extendedUntil,
-              req.signature,
-              nf,
-              req.lockOwner,
-            )
-          }
-        } else {
-          this.sql.exec(
-            "INSERT OR IGNORE INTO inflight_nullifiers (nullifier, expires_at, owner_token, tx_signature) VALUES (?, ?, '', ?)",
-            nf,
-            extendedUntil,
-            req.signature,
-          )
-          this.sql.exec(
-            'UPDATE inflight_nullifiers SET expires_at = MAX(expires_at, ?), tx_signature = ? WHERE nullifier = ?',
-            extendedUntil,
-            req.signature,
-            nf,
-          )
-        }
-      }
     }
   }
 
@@ -1482,9 +1552,7 @@ export class RelayGuard extends DurableObject<Env> {
     const r = rows[0]
     if (!r) return false
 
-    this.sql.exec('DELETE FROM pending_broadcasts WHERE signature = ?', req.signature)
     const meta = this.ephemeralPendingMeta.get(req.signature)
-    this.ephemeralPendingMeta.delete(req.signature)
     const reservationId = meta?.reservationId
     const ipHash = meta?.ipHash ?? ''
     const cluster = (String(r.cluster) === 'devnet' ? 'devnet' : 'mainnet') as Cluster
@@ -1498,6 +1566,8 @@ export class RelayGuard extends DurableObject<Env> {
         this.sql.exec('DELETE FROM pending_reservations WHERE id = ?', reservationId)
       }
       this.sql.exec('DELETE FROM inflight_nullifiers WHERE tx_signature = ?', req.signature)
+      this.sql.exec('DELETE FROM pending_broadcasts WHERE signature = ?', req.signature)
+      this.ephemeralPendingMeta.delete(req.signature)
       return true
     }
 
@@ -1511,6 +1581,10 @@ export class RelayGuard extends DurableObject<Env> {
       )
     }
 
+    const broadcastDayRaw = String(r.day ?? '')
+    const accountingDay = /^\d{4}-\d{2}-\d{2}$/.test(broadcastDayRaw)
+      ? broadcastDayRaw
+      : utcDayKey(Number(r.created_at ?? now))
     this.applyCommit(
       {
         reservationId,
@@ -1520,10 +1594,13 @@ export class RelayGuard extends DurableObject<Env> {
         nullifiers: [],
         sponsoredLamports: req.outcome === 'failed' ? burnedFeeLamports : sponsoredLamports,
         selfPaying,
+        accountingDay,
         recordFailure: req.outcome === 'failed',
       },
       now,
     )
+    this.sql.exec('DELETE FROM pending_broadcasts WHERE signature = ?', req.signature)
+    this.ephemeralPendingMeta.delete(req.signature)
     return true
   }
 

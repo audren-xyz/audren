@@ -16,6 +16,7 @@ import {
   Loader2,
   Lock,
   RefreshCw,
+  RotateCcw,
   ShieldAlert,
   ShieldCheck,
   Wallet,
@@ -28,58 +29,101 @@ import {
   ASSET_MODE_PRIVATE,
   AUDREN_PROGRAM_ID,
   BALANCE_PROOF_HTTP_HEADER,
-  NUM_LANES,
-  ROOT_RING_EPOCH,
-  SUBTREE_LEAVES,
+  BN_OFF_BUNDLES,
+  BUNDLES_PER_PAGE,
+  BUNDLE_KIND_DEPOSIT,
+  BUNDLE_MAGIC,
+  BUNDLE_PAGE_LEN,
+  MEMO_CT_LEN,
+  MEMO_INDEX_NONE,
+  MEMO_MAGIC,
+  MEMO_PAGE_LEN,
+  MM_OFF_CIPHERTEXTS,
+  MM_OFF_EPHEMERAL_PKS,
+  MM_OFF_METAS,
+  MM_OFF_VIEW_TAGS,
+  PAUSE_HARD_FREEZE,
+  PG_OFF_COUNT,
+  PG_OFF_MAGIC,
+  PG_OFF_PAGE_SEQ,
+  PG_OFF_POOL_ID,
+  PG_OFF_VERSION,
+  PROTOCOL_VERSION,
+  ROOTS_MAGIC,
+  ROOT_HISTORY_LEN,
+  RT_OFF_EPOCH_COUNT,
+  RT_OFF_EPOCH_CURSOR,
+  RT_OFF_EPOCH_INTERVAL,
+  RT_OFF_EPOCH_RING,
+  RT_OFF_LATEST_SHA256_ROOT,
+  RT_OFF_LATEST_SLOT,
+  RT_OFF_MAGIC,
+  RT_OFF_POOL_ID,
+  RT_OFF_SLOT_COUNT,
+  RT_OFF_SLOT_CURSOR,
+  RT_OFF_SLOT_RING,
+  RT_OFF_STABLE_EPOCH_ID,
+  RT_OFF_STABLE_SLOT,
+  RT_OFF_VERSION,
+  RT_OFF_VK_ID,
+  TREE_MAGIC,
+  TREE_STATE_LEN,
+  TR_OFF_DIGITS,
+  TR_OFF_LIVE_PEAKS,
+  TR_OFF_MAGIC,
+  TR_OFF_NEXT_BUNDLE,
+  TR_OFF_NEXT_MEMO,
+  TR_OFF_POOL_ID,
+  TR_OFF_STABLE_BUNDLE_INDEX,
+  TR_OFF_STABLE_DIGITS,
+  TR_OFF_STABLE_PEAKS,
+  TR_OFF_VERSION,
   VK_ID_DEFAULT,
   WSOL_MINT,
-  ZERO_HASHES_4ARY,
-  assembleThresholdBalanceProof,
   AudrenBalanceProofError,
+  CompactWalletStore,
+  RedundantForest,
+  assembleThresholdBalanceProof,
   base58Decode,
   buildThresholdBalanceWitnesses,
   buildTransactInstruction,
-  buildWitnessFromFrozenSubsiblings,
   bytes32ToFrMasked,
-  computeMerkleRoot4Ary,
-  computeNoteCommitment,
-  computeRealNullifier,
+  computeAGlobalCompressed,
+  computeDepositBundle,
+  computeDepositUserPre,
   computePageRollovers,
-  computeSubtree256Root,
   computeTransactCtxHash,
-  decodeSubtreePage,
+  decodeBundlePage,
+  decodeGlobalRootHistory,
+  decodeTreeState,
   deriveAssetId,
+  deriveBalanceProofRpcAccounts,
+  deriveBundlePdaSync,
   deriveKeysFromSeed,
-  deriveStealthOwner,
-  deriveSubtreePdaSync,
+  deriveNullifierPdaSync,
   encodeBalanceProofHeader,
+  encodeMemoMeta,
   encodePaymentId,
   encryptNoteMemo,
   encryptSelfNoteMemo,
   exportFullViewingKey,
-  extractIntraSubtreeSiblings,
-  fetchGlobalRootHistory,
+  exportSelectiveDisclosureProof,
   formatPaymentId,
   frFromBeBytesStrict,
   frToBeBytes,
   fromBase64,
   fromHex,
-  generateBalanceProofChallenge,
-  PAUSE_HARD_FREEZE,
-  pickRandomLaneId,
   recommendedTransactCuLimit,
-  reconstructWitness,
+  syncCompactWalletStore,
   toBase64,
   toHex,
-  tryDecryptAndVerifyMemo,
-  verifyHoldings,
-  verifySelectiveDisclosureProof,
+  verifyBalanceProofOnChainState,
+  verifySelectiveDisclosureAgainstOnchainBundle,
   verifyThresholdBalanceProofCrypto,
   type AccountBatchFetcher,
   type AudrenKeys,
-  type MerklePath4Ary,
+  type GlobalRootHistory,
   type OwnedNote,
-  type SelectiveDisclosureProof,
   type ThresholdBalanceProof,
 } from '@/lib/audren-crypto'
 import {
@@ -95,12 +139,22 @@ interface DevnetPoolSnapshot {
   error?: string
   initialized?: boolean
   paused?: boolean | number
-  activeLanes?: number
+  vkId?: number
   rootsPda?: string
+  treePda?: string
   relayerAvailable?: boolean
   relayerAddress?: string | null
   faucetLamports?: number | null
-  lanes?: Array<{ laneId: number; nextLeaf: string; nfCount: string } | null>
+  tree?: {
+    nextBundleIndex: string
+    nextSiblingIndex: string
+    nextMemoIndex: string
+    nextKemIndex: string
+    nfCount: string
+    subrootCount: string
+    stableBundleIndex: string
+    stableEpochId: string
+  } | null
   rootHistory?: {
     slotCursor: number
     epochCursor: number
@@ -109,31 +163,148 @@ interface DevnetPoolSnapshot {
     latestSlot: string
     stableSlot: string
     epochInterval: string
-    latestSuperRoot: string
-    stableSuperRoot: string
-    latestLaneCounts: string[]
-    stableLaneCounts: string[]
+    latestAGlobalHex: string
+    stableAGlobalHex: string
+    latestSha256RootHex: string
+    stableSha256RootHex: string
   } | null
+  currentSlot?: string
 }
 
 interface SandboxNote {
   isLiveDevnet: boolean
-  rootRingKind?: number
-  rootRingIdx?: number
-  rootCommitment?: 'finalized' | 'confirmed'
-  laneId: number
-  leafIndex: bigint
+  bundleIndex: bigint
   amountLamports: bigint
-  tweak: bigint
-  blinding: bigint
-  stealthOwner: bigint
   assetId: bigint
-  commitment: bigint
   memo: Uint8Array
   paymentId: Uint8Array
-  path: MerklePath4Ary | null
-  superRoot: bigint | null
+  store: CompactWalletStore
+  treeRaw: Uint8Array
+  rootHistory: GlobalRootHistory
+  ownedNote: OwnedNote
+  aGlobalHex: string
   devnetSig?: string
+}
+
+const ASCII_ENC = new TextEncoder()
+
+function buildOfflineSingleNoteState(
+  keys: AudrenKeys,
+  amount: bigint,
+  paymentId?: Uint8Array,
+): {
+  store: CompactWalletStore
+  treeRaw: Uint8Array
+  rootHistory: GlobalRootHistory
+  ownedNote: OwnedNote
+  memo: Uint8Array
+  aGlobalHex: string
+} {
+  const fvk = exportFullViewingKey(keys)
+  const assetId = deriveAssetId(WSOL_MINT_BYTES)
+  const enc = encryptSelfNoteMemo(fvk, amount, WSOL_MINT_BYTES, paymentId)
+  const stealth = frFromBeBytesStrict(enc.stealthOwner)
+  const blind = frFromBeBytesStrict(enc.blinding)
+  const leaf = computeDepositBundle(computeDepositUserPre(stealth, blind), assetId, amount, 0n)
+  const forest = new RedundantForest()
+  forest.append(leaf)
+
+  const bundlePage = new Uint8Array(BUNDLE_PAGE_LEN)
+  bundlePage.set(ASCII_ENC.encode(BUNDLE_MAGIC), PG_OFF_MAGIC)
+  bundlePage[PG_OFF_VERSION] = PROTOCOL_VERSION
+  const bdv = new DataView(bundlePage.buffer)
+  bdv.setUint16(PG_OFF_COUNT, 1, true)
+  bdv.setUint32(PG_OFF_POOL_ID, 0, true)
+  bdv.setBigUint64(PG_OFF_PAGE_SEQ, 0n, true)
+  bundlePage.set(frToBeBytes(leaf), BN_OFF_BUNDLES)
+
+  const memoPage = new Uint8Array(MEMO_PAGE_LEN)
+  memoPage.set(ASCII_ENC.encode(MEMO_MAGIC), PG_OFF_MAGIC)
+  memoPage[PG_OFF_VERSION] = PROTOCOL_VERSION
+  const mdv = new DataView(memoPage.buffer)
+  mdv.setUint16(PG_OFF_COUNT, 1, true)
+  mdv.setUint32(PG_OFF_POOL_ID, 0, true)
+  mdv.setBigUint64(PG_OFF_PAGE_SEQ, 0n, true)
+  memoPage.set(enc.memoEntry.subarray(0, 2), MM_OFF_VIEW_TAGS)
+  memoPage.set(enc.memoEntry.subarray(2, 34), MM_OFF_EPHEMERAL_PKS)
+  memoPage.set(enc.memoEntry.subarray(34, 34 + MEMO_CT_LEN), MM_OFF_CIPHERTEXTS)
+  memoPage.set(
+    encodeMemoMeta({
+      bundleIndex: 0,
+      siblingIndex: MEMO_INDEX_NONE,
+      kemIndex: MEMO_INDEX_NONE,
+      bundleKind: BUNDLE_KIND_DEPOSIT,
+      slotInBundle: 0,
+      flags: 0,
+      reserved: 0,
+    }),
+    MM_OFF_METAS,
+  )
+
+  const aGlobal = computeAGlobalCompressed(forest.peaks)
+  const shaRoot = new Uint8Array(32).fill(0x42)
+
+  const treeRaw = new Uint8Array(TREE_STATE_LEN)
+  treeRaw.set(ASCII_ENC.encode(TREE_MAGIC), TR_OFF_MAGIC)
+  treeRaw[TR_OFF_VERSION] = PROTOCOL_VERSION
+  const tdv = new DataView(treeRaw.buffer)
+  tdv.setUint32(TR_OFF_POOL_ID, 0, true)
+  tdv.setBigUint64(TR_OFF_NEXT_BUNDLE, 1n, true)
+  tdv.setBigUint64(TR_OFF_NEXT_MEMO, 1n, true)
+  tdv.setBigUint64(TR_OFF_STABLE_BUNDLE_INDEX, 1n, true)
+  treeRaw.set(forest.digits, TR_OFF_DIGITS)
+  treeRaw.set(forest.digits, TR_OFF_STABLE_DIGITS)
+  for (let i = 0; i < forest.peaks.length; i++) {
+    const pkBytes = frToBeBytes(forest.peaks[i]!)
+    treeRaw.set(pkBytes, TR_OFF_LIVE_PEAKS + i * 32)
+    treeRaw.set(pkBytes, TR_OFF_STABLE_PEAKS + i * 32)
+  }
+
+  const rootsRaw = new Uint8Array(ROOT_HISTORY_LEN)
+  rootsRaw.set(ASCII_ENC.encode(ROOTS_MAGIC), RT_OFF_MAGIC)
+  rootsRaw[RT_OFF_VERSION] = PROTOCOL_VERSION
+  rootsRaw[RT_OFF_VK_ID] = VK_ID_DEFAULT
+  const rdv = new DataView(rootsRaw.buffer)
+  rdv.setUint32(RT_OFF_POOL_ID, 0, true)
+  rdv.setUint16(RT_OFF_SLOT_CURSOR, 0, true)
+  rdv.setUint16(RT_OFF_EPOCH_CURSOR, 0, true)
+  rdv.setUint16(RT_OFF_SLOT_COUNT, 1, true)
+  rdv.setUint16(RT_OFF_EPOCH_COUNT, 1, true)
+  rdv.setBigUint64(RT_OFF_LATEST_SLOT, 100n, true)
+  rdv.setBigUint64(RT_OFF_STABLE_EPOCH_ID, 1n, true)
+  rdv.setBigUint64(RT_OFF_STABLE_SLOT, 64n, true)
+  rdv.setBigUint64(RT_OFF_EPOCH_INTERVAL, 64n, true)
+  rootsRaw.set(shaRoot, RT_OFF_LATEST_SHA256_ROOT)
+  rootsRaw.set(aGlobal, RT_OFF_SLOT_RING)
+  rdv.setBigUint64(RT_OFF_SLOT_RING + 48, 100n, true)
+  rootsRaw.set(aGlobal, RT_OFF_EPOCH_RING)
+  rootsRaw.set(shaRoot, RT_OFF_EPOCH_RING + 48)
+  rdv.setBigUint64(RT_OFF_EPOCH_RING + 80, 1n, true)
+  rdv.setBigUint64(RT_OFF_EPOCH_RING + 88, 64n, true)
+
+  const rootHistory = decodeGlobalRootHistory(rootsRaw)
+  const store = new CompactWalletStore(0)
+  store.ingestBundlePages([{ pageSeq: 0n, data: bundlePage }])
+  store.ingestMemoPages({
+    fvk,
+    bundlePages: [{ pageSeq: 0n, data: bundlePage }],
+    siblingPages: [],
+    memoPages: [{ pageSeq: 0n, data: memoPage }],
+    kemPages: [],
+  })
+  store.authenticateNotesWithFvk(fvk, treeRaw, rootHistory)
+  const ownedNote = store.unspentNotes()[0]
+  if (!ownedNote) {
+    throw new Error('Failed to build local offline Audren v2 sandbox note')
+  }
+  return {
+    store,
+    treeRaw,
+    rootHistory,
+    ownedNote,
+    memo: enc.memoEntry,
+    aGlobalHex: toHex(aGlobal),
+  }
 }
 
 interface SandboxProofArtifact {
@@ -252,6 +423,20 @@ export function DevnetDemoExperience() {
     }
   })()
   const [sandboxNote, setSandboxNote] = useState<SandboxNote | null>(null)
+  const [pendingDevnetDeposit, setPendingDevnetDeposit] = useState<{
+    signature: string
+    bundleIndex?: string
+    hintMinBundleIndex?: string
+    preDepositSlot?: string
+    memoB64?: string
+    amountLamports?: string
+    userPreHex?: string
+    confirmed: boolean
+  } | null>(null)
+  const [checkingPendingTransfer, setCheckingPendingTransfer] = useState(false)
+  const [pendingTransferCheckedUnspent, setPendingTransferCheckedUnspent] = useState(false)
+  const [noteSpentOnDevnet, setNoteSpentOnDevnet] = useState<string | null>(null)
+  const [pendingTransferSig, setPendingTransferSig] = useState<string | null>(null)
   const [proofArtifact, setProofArtifact] = useState<SandboxProofArtifact | null>(null)
   const [receiptTampered, setReceiptTampered] = useState(false)
   const [receiptValid, setReceiptValid] = useState<boolean | null>(null)
@@ -276,6 +461,8 @@ export function DevnetDemoExperience() {
   const [copied, setCopied] = useState(false)
 
   const sandboxEpochRef = useRef(0)
+  const pendingDepositStoreRef = useRef<CompactWalletStore | null>(null)
+  const pendingDepositIdemKeyRef = useRef<string | null>(null)
   const unsavedEphemeralRef = useRef(false)
 
   const handleUnsavedEphemeralChange = useCallback((unsaved: boolean) => {
@@ -288,6 +475,12 @@ export function DevnetDemoExperience() {
     const derived = deriveKeysFromSeed(seed)
     setKeys(derived)
     setSandboxNote(null)
+    setPendingDevnetDeposit(null)
+    pendingDepositStoreRef.current = null
+    pendingDepositIdemKeyRef.current = null
+    setNoteSpentOnDevnet(null)
+    setPendingTransferSig(null)
+    setPendingTransferCheckedUnspent(false)
     setProofArtifact(null)
     setReceiptValid(null)
     setReceiptSourceNote(null)
@@ -403,7 +596,18 @@ export function DevnetDemoExperience() {
     }
   }, [mode])
 
-  const syncLiveDevnetWitness = async (note: SandboxNote): Promise<SandboxNote> => {
+  const syncLiveDevnetNote = async (
+    activeKeys: AudrenKeys,
+    targetBundleIndex: bigint | null,
+    memoBytes: Uint8Array,
+    devnetSig?: string,
+    existingStore?: CompactWalletStore,
+    hintMinBundleIndex?: bigint,
+    expectedDepositMatch?: {
+      userPreHex?: string
+      amountLamports?: bigint
+    },
+  ): Promise<SandboxNote> => {
     const poolRes = await fetch('/api/devnet/pool').catch(() => null)
     if (poolRes?.ok) {
       const pool = (await poolRes.json().catch(() => null)) as DevnetPoolSnapshot | null
@@ -416,31 +620,81 @@ export function DevnetDemoExperience() {
         setDevnetRootHistoryMigrating(false)
       }
     }
-    const fetchFinalized = createDevnetBatchFetcher('finalized')
+    const fvk = exportFullViewingKey(activeKeys)
+    const store = existingStore ?? new CompactWalletStore(0)
     const fetchConfirmed = createDevnetBatchFetcher('confirmed')
-    const { history, snapshot, commitment } = await fetchGlobalRootHistory({
-      poolId: 0,
+    let summary = await syncCompactWalletStore(store, fvk, fetchConfirmed, {
+      privacyMode: 'fast',
       programId: AUDREN_PROGRAM_ID,
-      fetchFinalized,
-      fetchConfirmed,
-      requiredNotes: [{ laneId: note.laneId, leafIndex: note.leafIndex }],
     })
-    const { superRoot, path, rootRingKind, rootRingIdx } = await reconstructWitness({
-      fetchBatch: commitment === 'finalized' ? fetchFinalized : fetchConfirmed,
-      poolId: 0,
-      laneId: note.laneId,
-      leafIdx: note.leafIndex,
-      rootHistory: history,
-      rootSnapshot: snapshot,
-      nk: keys?.nkBytes,
-    })
+    let rounds = 0
+    while (!summary.fullyCaughtUp && rounds < 12) {
+      summary = await syncCompactWalletStore(store, fvk, fetchConfirmed, {
+        privacyMode: 'fast',
+        programId: AUDREN_PROGRAM_ID,
+      })
+      rounds += 1
+    }
+    const unspent = store.unspentNotes()
+    const expectedUserPreFr = expectedDepositMatch?.userPreHex
+      ? frFromBeBytesStrict(fromHex(expectedDepositMatch.userPreHex))
+      : null
+    const matchesExpectedDeposit = (n: OwnedNote): boolean => {
+      if (
+        expectedDepositMatch?.amountLamports !== undefined &&
+        n.amount !== expectedDepositMatch.amountLamports
+      ) {
+        return false
+      }
+      if (expectedUserPreFr !== null) {
+        const expectedLeafHex = toHex(
+          frToBeBytes(
+            computeDepositBundle(
+              expectedUserPreFr,
+              deriveAssetId(n.mint),
+              n.amount,
+              n.bundleIndex,
+            ),
+          ),
+        )
+        if (toHex(n.bundleLeaf) !== expectedLeafHex) {
+          return false
+        }
+      }
+      return true
+    }
+    if (targetBundleIndex === null && expectedUserPreFr === null) {
+      throw new Error(
+        'Cannot safely match pending Devnet deposit without a confirmed bundleIndex or cryptographic userPre commitment.',
+      )
+    }
+    const found =
+      targetBundleIndex !== null
+        ? unspent.find((n) => n.bundleIndex === targetBundleIndex && matchesExpectedDeposit(n))
+        : unspent.find(
+            (n) => n.bundleIndex >= (hintMinBundleIndex ?? 0n) && matchesExpectedDeposit(n),
+          )
+    if (!found) {
+      throw new Error(
+        targetBundleIndex !== null
+          ? `Confirmed Devnet deposit at bundle #${targetBundleIndex.toString()} was not yet visible in CompactWalletStore; retry shortly.`
+          : 'Pending Devnet deposit has not landed in CompactWalletStore yet; retry recovery shortly without double-funding.',
+      )
+    }
+    const latestEntry = summary.rootHistory.slotRing[summary.rootHistory.slotCursor]
     return {
-      ...note,
-      rootRingKind,
-      rootRingIdx,
-      rootCommitment: commitment,
-      path,
-      superRoot,
+      isLiveDevnet: true,
+      bundleIndex: found.bundleIndex,
+      amountLamports: found.amount,
+      assetId: deriveAssetId(found.mint),
+      memo: memoBytes,
+      paymentId: found.paymentId,
+      store,
+      treeRaw: summary.treeRaw,
+      rootHistory: summary.rootHistory,
+      ownedNote: found,
+      aGlobalHex: latestEntry ? toHex(latestEntry.aGlobal) : '',
+      devnetSig,
     }
   }
 
@@ -469,9 +723,7 @@ export function DevnetDemoExperience() {
     setSandboxMode3Verdict(null)
 
     try {
-      const mintBytes = WSOL_MINT_BYTES
-      const assetId = deriveAssetId(mintBytes)
-      const fvk = exportFullViewingKey(keys)
+      const assetId = deriveAssetId(WSOL_MINT_BYTES)
 
       let memoPaymentId: Uint8Array | undefined
       if (sandboxMemoText.trim()) {
@@ -479,70 +731,80 @@ export function DevnetDemoExperience() {
       }
 
       if (!broadcastDevnet) {
-        const { tweak, blinding, memo } = encryptSelfNoteMemo(
-          keys.nkBytes,
-          crypto.getRandomValues(new Uint8Array(32)),
-          selectedAmount,
-          mintBytes,
-          memoPaymentId,
-        )
-        const stealthOwner = deriveStealthOwner(keys.spendPk, tweak)
-        const commitment = computeNoteCommitment(stealthOwner, assetId, selectedAmount, blinding)
-        const dec = tryDecryptAndVerifyMemo(fvk, memo, frToBeBytes(commitment))
-        if (!dec || dec.amount !== selectedAmount) {
-          throw new Error('Local symmetric ChaCha20-Poly1305 self-memo verification failed')
-        }
-
-        const laneId = 0
-        const leafIndex = 0n
-        const leaves = [commitment]
-        const { siblings: intraSiblings, positions: intraPositions } = extractIntraSubtreeSiblings(
-          leaves,
-          1,
-          0,
-        )
-        const lane0Root = computeSubtree256Root(leaves, 1)
-        const emptyLaneRoot = ZERO_HASHES_4ARY[18]!
-        const laneRoots = Array.from({ length: NUM_LANES }, (_, i) =>
-          i === laneId ? lane0Root : emptyLaneRoot,
-        )
-        const path = buildWitnessFromFrozenSubsiblings({
-          laneId,
-          targetLeafIdx: leafIndex,
-          intraSiblings,
-          intraPositions,
-          laneRoots,
-          laneLeafCount: 1n,
-          finalizedSubtreeRoots: [],
-          frontierPageLeaves: leaves,
-        })
-        const superRoot = computeMerkleRoot4Ary(path, commitment)
-
+        const built = buildOfflineSingleNoteState(keys, selectedAmount, memoPaymentId)
         setSandboxNote({
           isLiveDevnet: false,
-          laneId,
-          leafIndex,
+          bundleIndex: 0n,
           amountLamports: selectedAmount,
-          tweak,
-          blinding,
-          stealthOwner,
           assetId,
-          commitment,
-          memo,
-          paymentId: dec.paymentId,
-          path,
-          superRoot,
+          memo: built.memo,
+          paymentId: built.ownedNote.paymentId,
+          store: built.store,
+          treeRaw: built.treeRaw,
+          rootHistory: built.rootHistory,
+          ownedNote: built.ownedNote,
+          aGlobalHex: built.aGlobalHex,
         })
         return
       }
 
-      // Live Devnet unified Deposit via faucet, then decrypt real on-chain memo & sync Merkle witness
+      // Live Devnet unified Deposit via faucet (hybrid PQ X-Wing to audpq1...), then sync CompactWalletStore.
+      // If a pending or confirmed deposit was already broadcast for this session (e.g. 503 hydration lag
+      // or 504 confirmation timeout), recover that exact deposit by cryptographic userPre/bundleIndex
+      // instead of double-POSTing /api/devnet/deposit.
       setFundingDevnet(true)
+      if (pendingDevnetDeposit) {
+        if (
+          pendingDevnetDeposit.memoB64 &&
+          (pendingDevnetDeposit.bundleIndex || pendingDevnetDeposit.userPreHex)
+        ) {
+          const memo = fromBase64(pendingDevnetDeposit.memoB64)
+          const recoveryBirthdaySlot =
+            pendingDevnetDeposit.preDepositSlot && /^\d+$/.test(pendingDevnetDeposit.preDepositSlot)
+              ? BigInt(pendingDevnetDeposit.preDepositSlot)
+              : 0n
+          const recoveryStore =
+            pendingDepositStoreRef.current ?? new CompactWalletStore(0, recoveryBirthdaySlot)
+          pendingDepositStoreRef.current = recoveryStore
+          const hydrated = await syncLiveDevnetNote(
+            keys,
+            pendingDevnetDeposit.bundleIndex ? BigInt(pendingDevnetDeposit.bundleIndex) : null,
+            memo,
+            pendingDevnetDeposit.signature,
+            recoveryStore,
+            pendingDevnetDeposit.hintMinBundleIndex
+              ? BigInt(pendingDevnetDeposit.hintMinBundleIndex)
+              : 0n,
+            {
+              userPreHex: pendingDevnetDeposit.userPreHex,
+              amountLamports: pendingDevnetDeposit.amountLamports
+                ? BigInt(pendingDevnetDeposit.amountLamports)
+                : undefined,
+            },
+          )
+          if (sandboxEpochRef.current !== startEpoch) return
+          setSandboxNote(hydrated)
+          setPendingDevnetDeposit(null)
+          pendingDepositStoreRef.current = null
+          pendingDepositIdemKeyRef.current = null
+          setNoteSpentOnDevnet(null)
+          setPendingTransferSig(null)
+          setPendingTransferCheckedUnspent(false)
+          return
+        }
+        throw new Error(
+          `Previous Devnet deposit tx ${shortHash(pendingDevnetDeposit.signature, 10, 8)} is still pending confirmation without recovery metadata. Check Solscan or generate fresh sandbox keys in Step 1 before retrying.`,
+        )
+      }
+      let preDepositSlot: string | undefined
       const poolRes = await fetch('/api/devnet/pool').catch(() => null)
       if (sandboxEpochRef.current !== startEpoch) return
       if (poolRes?.ok) {
         const pool = (await poolRes.json().catch(() => null)) as DevnetPoolSnapshot | null
         if (sandboxEpochRef.current !== startEpoch) return
+        if (pool?.currentSlot && /^\d+$/.test(pool.currentSlot)) {
+          preDepositSlot = pool.currentSlot
+        }
         if (pool?.relayerAddress) setDevnetRelayerAddress(pool.relayerAddress)
         if (pool?.initialized && !pool.rootHistory) {
           setDevnetRootHistoryMigrating(true)
@@ -552,66 +814,101 @@ export function DevnetDemoExperience() {
           setDevnetRootHistoryMigrating(false)
         }
       }
+      if (!pendingDepositIdemKeyRef.current) {
+        const rand = crypto.getRandomValues(new Uint8Array(12))
+        pendingDepositIdemKeyRef.current = toHex(rand)
+      }
       const res = await fetch('/api/devnet/deposit', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
-          recipientAddress: keys.address,
+          recipientAddress: keys.fullAddress,
           amountLamports: selectedAmount.toString(),
           poolId: 0,
+          idempotencyKey: pendingDepositIdemKeyRef.current,
           ...(sandboxMemoText.trim() ? { paymentId: sandboxMemoText.trim() } : {}),
         }),
       })
       const j = (await res.json().catch(() => ({}))) as {
         signature?: string
-        laneId?: number
-        leafIndex?: string
+        bundleIndex?: string
+        hintMinBundleIndex?: string
         amountLamports?: string
-        commitmentHex?: string
+        bundleLeafHex?: string
+        userPreHex?: string
         memoB64?: string
+        confirmed?: boolean
+        timedOut?: boolean
         error?: string
       }
       if (sandboxEpochRef.current !== startEpoch) return
-      if (!res.ok || !j.signature || !j.memoB64 || !j.commitmentHex) {
+      if (!res.ok || !j.signature || !j.memoB64 || !j.bundleIndex) {
         if (j.error?.includes('GlobalRootHistory')) {
           setDevnetRootHistoryMigrating(true)
         }
-        const sigNote = j.signature ? ` (tx ${shortHash(j.signature, 10, 8)} landed on Devnet)` : ''
+        if (j.signature) {
+          pendingDepositStoreRef.current = new CompactWalletStore(
+            0,
+            preDepositSlot ? BigInt(preDepositSlot) : 0n,
+          )
+          setPendingDevnetDeposit({
+            signature: j.signature,
+            bundleIndex: j.bundleIndex,
+            hintMinBundleIndex: j.hintMinBundleIndex,
+            preDepositSlot,
+            memoB64: j.memoB64,
+            amountLamports: j.amountLamports,
+            userPreHex: j.userPreHex,
+            confirmed: Boolean(j.confirmed),
+          })
+        }
+        const sigNote = j.signature
+          ? j.confirmed
+            ? ` (tx ${shortHash(j.signature, 10, 8)} confirmed on Devnet; awaiting page sync)`
+            : ` (tx ${shortHash(j.signature, 10, 8)} broadcast to Devnet; confirmation still pending)`
+          : ''
         throw new Error(
-          `${j.error ?? `Devnet faucet deposit failed (HTTP ${res.status})`}${sigNote}. You can also try the Offline Sandbox button while Devnet catches up.`,
+          `${j.error ?? `Devnet faucet deposit failed (HTTP ${res.status})`}${sigNote}. Click again to recover without double-funding, or try Offline Sandbox while Devnet catches up.`,
         )
       }
 
+      // Persist confirmed deposit coordinates BEFORE page hydration so any transient RPC retry
+      // re-hydrates this note instead of sending a duplicate faucet deposit.
+      const depositStore = new CompactWalletStore(
+        0,
+        preDepositSlot ? BigInt(preDepositSlot) : 0n,
+      )
+      pendingDepositStoreRef.current = depositStore
+      setPendingDevnetDeposit({
+        signature: j.signature,
+        bundleIndex: j.bundleIndex,
+        preDepositSlot,
+        memoB64: j.memoB64,
+        amountLamports: j.amountLamports,
+        userPreHex: j.userPreHex,
+        confirmed: true,
+      })
       const memo = fromBase64(j.memoB64)
-      const cmBytes = fromHex(j.commitmentHex)
-      const dec = tryDecryptAndVerifyMemo(fvk, memo, cmBytes)
-      if (!dec) {
-        throw new Error('Failed to decrypt & verify live Devnet 106 B memo against on-chain commitment')
-      }
-      const tweak = dec.tweak
-      const blinding = dec.blinding
-      const stealthOwner = deriveStealthOwner(keys.spendPk, tweak)
-      const commitment = frFromBeBytesStrict(cmBytes)
-
-      const baseNote: SandboxNote = {
-        isLiveDevnet: true,
-        laneId: j.laneId ?? 0,
-        leafIndex: BigInt(j.leafIndex ?? '0'),
-        amountLamports: dec.amount,
-        tweak,
-        blinding,
-        stealthOwner,
-        assetId,
-        commitment,
+      const hydrated = await syncLiveDevnetNote(
+        keys,
+        BigInt(j.bundleIndex),
         memo,
-        paymentId: dec.paymentId,
-        path: null,
-        superRoot: null,
-        devnetSig: j.signature,
-      }
-      const hydrated = await syncLiveDevnetWitness(baseNote)
+        j.signature,
+        depositStore,
+        undefined,
+        {
+          userPreHex: j.userPreHex,
+          amountLamports: j.amountLamports ? BigInt(j.amountLamports) : undefined,
+        },
+      )
       if (sandboxEpochRef.current !== startEpoch) return
       setSandboxNote(hydrated)
+      setPendingDevnetDeposit(null)
+      pendingDepositStoreRef.current = null
+      pendingDepositIdemKeyRef.current = null
+      setNoteSpentOnDevnet(null)
+      setPendingTransferSig(null)
+      setPendingTransferCheckedUnspent(false)
     } catch (err) {
       if (sandboxEpochRef.current === startEpoch) {
         setErrorMsg(err instanceof Error ? err.message : String(err))
@@ -627,8 +924,6 @@ export function DevnetDemoExperience() {
     if (
       !keys ||
       !sandboxNote ||
-      !sandboxNote.path ||
-      sandboxNote.superRoot === null ||
       fundingDevnet ||
       proving ||
       verifyingReceipt ||
@@ -648,113 +943,84 @@ export function DevnetDemoExperience() {
       const sendAmt = sandboxNote.amountLamports / 2n
       const changeAmt = sandboxNote.amountLamports - sendAmt
       const recKeys = deriveKeysFromSeed(crypto.getRandomValues(new Uint8Array(32)))
+      const fvk = exportFullViewingKey(keys)
 
-      let outLaneId = pickRandomLaneId(4)
-      let outSubSeq = 0n
-      let outRootSeq = 0n
-      let outMemoSeq = 0n
-      let outNfSeq = 0n
-      let rollover: { nextSubSeq?: bigint | null; nextMemoSeq?: bigint | null; nextNfSeq?: bigint | null } | undefined
       let relayerPayer = devnetRelayerAddress
-
-      if (broadcastLiveTransact) {
-        const poolRes = await fetch('/api/devnet/pool')
-        const pool = (await poolRes.json().catch(() => ({}))) as DevnetPoolSnapshot
-        if (sandboxEpochRef.current !== startEpoch) return
-        if (poolRes.ok && pool.initialized && !pool.rootHistory) {
-          setDevnetRootHistoryMigrating(true)
-          throw new Error('Devnet Pool #0 is syncing; retry in a moment')
-        }
-        if (poolRes.ok && pool.rootHistory) {
-          setDevnetRootHistoryMigrating(false)
-        }
-        if (!poolRes.ok || !pool.initialized || !pool.relayerAddress) {
-          throw new Error(
-            pool.error ??
-              'Live Devnet sandbox relayer is temporarily unavailable. You can still run proofs locally in Offline WASM mode.',
-          )
-        }
-        if (pool.paused) {
-          throw new Error(
-            pool.paused === PAUSE_HARD_FREEZE
-              ? 'Devnet Pool #0 is hard-frozen (PAUSE_HARD_FREEZE); all live spends are frozen'
-              : 'Devnet Pool #0 is currently paused; private spends are temporarily disabled',
-          )
-        }
-        relayerPayer = pool.relayerAddress
-        setDevnetRelayerAddress(pool.relayerAddress)
-        const activeLanes = pool.activeLanes ?? 0
-        if (!Number.isInteger(activeLanes) || activeLanes <= 0) {
-          throw new Error('Devnet Pool #0 has no active lanes yet')
-        }
-        outLaneId = pickRandomLaneId(activeLanes)
-        const outLane = pool.lanes?.[outLaneId]
-        if (!outLane) {
-          throw new Error(`Devnet Pool #0 lane #${outLaneId} state is unavailable; retry in a moment`)
-        }
-        const nextLeaf = BigInt(outLane.nextLeaf)
-        const nfCount = BigInt(outLane.nfCount)
-        const roll = computePageRollovers({
-          leafCount: nextLeaf,
-          outputCount: 3,
-          nfCount,
-          spentNullifiers: 2,
-        })
-        outSubSeq = BigInt(roll.outSubSeq)
-        outRootSeq = BigInt(roll.outRootSeq)
-        outMemoSeq = BigInt(roll.outMemoSeq)
-        outNfSeq = BigInt(roll.nfPageSeq)
-        rollover = {
-          nextSubSeq: roll.nextSubSeq !== undefined ? BigInt(roll.nextSubSeq) : null,
-          nextMemoSeq: roll.nextMemoSeq !== undefined ? BigInt(roll.nextMemoSeq) : null,
-          nextNfSeq: roll.nextNfSeq !== undefined ? BigInt(roll.nextNfSeq) : null,
-        }
-      }
-
       let activeNote = sandboxNote
       if (activeNote.isLiveDevnet) {
-        activeNote = await syncLiveDevnetWitness(activeNote)
+        if (broadcastLiveTransact) {
+          const poolRes = await fetch('/api/devnet/pool')
+          const pool = (await poolRes.json().catch(() => ({}))) as DevnetPoolSnapshot
+          if (sandboxEpochRef.current !== startEpoch) return
+          if (poolRes.ok && pool.initialized && !pool.rootHistory) {
+            setDevnetRootHistoryMigrating(true)
+            throw new Error('Devnet Pool #0 is syncing; retry in a moment')
+          }
+          if (poolRes.ok && pool.rootHistory) {
+            setDevnetRootHistoryMigrating(false)
+          }
+          if (!poolRes.ok || !pool.initialized || !pool.relayerAddress) {
+            throw new Error(
+              pool.error ??
+                'Live Devnet sandbox relayer is temporarily unavailable. You can still run proofs locally in Offline WASM mode.',
+            )
+          }
+          if (pool.paused) {
+            throw new Error(
+              pool.paused === PAUSE_HARD_FREEZE
+                ? 'Devnet Pool #0 is hard-frozen (PAUSE_HARD_FREEZE); all live spends are frozen'
+                : 'Devnet Pool #0 is currently paused; private spends are temporarily disabled',
+            )
+          }
+          relayerPayer = pool.relayerAddress
+          setDevnetRelayerAddress(pool.relayerAddress)
+        }
+        activeNote = await syncLiveDevnetNote(
+          keys,
+          activeNote.bundleIndex,
+          activeNote.memo,
+          activeNote.devnetSig,
+          activeNote.store,
+        )
         if (sandboxEpochRef.current !== startEpoch) return
         setSandboxNote(activeNote)
       }
-      if (!activeNote.path || activeNote.superRoot === null) {
-        throw new Error('Failed to synchronize fresh Devnet GlobalRootHistory witness before proving')
-      }
+
+      const { snapshot, paths } = activeNote.store.buildWitnessesFromTreeAndRoots(
+        [activeNote.ownedNote],
+        activeNote.treeRaw,
+        activeNote.rootHistory,
+      )
+      const notePath = paths[0]!
+      const treeState = decodeTreeState(activeNote.treeRaw)
 
       const mintBytes = WSOL_MINT_BYTES
       const transferPid = sandboxMemoText.trim() ? encodePaymentId(sandboxMemoText.trim()) : undefined
-      const m0 = encryptNoteMemo(recKeys.viewPk, crypto.getRandomValues(new Uint8Array(32)), sendAmt, mintBytes, transferPid)
-      const recOwner = deriveStealthOwner(recKeys.spendPk, m0.tweak)
-      const m1 = encryptSelfNoteMemo(keys.nkBytes, crypto.getRandomValues(new Uint8Array(32)), changeAmt, mintBytes)
-      const chOwner = deriveStealthOwner(keys.spendPk, m1.tweak)
-      const dummyKeys = deriveKeysFromSeed(crypto.getRandomValues(new Uint8Array(32)))
-      const m2 = encryptNoteMemo(dummyKeys.viewPk, crypto.getRandomValues(new Uint8Array(32)), 0n, mintBytes)
-      const dummyOwner = deriveStealthOwner(dummyKeys.spendPk, m2.tweak)
+      // Output 0: third-party recipient via hybrid PQ X-Wing (kemMask bit 0)
+      const m0 = encryptNoteMemo(recKeys.fullAddress, sendAmt, mintBytes, transferPid)
+      // Output 1 & 2: sender change + dummy via PQ symmetric nk self-memo
+      const m1 = encryptSelfNoteMemo(fvk, changeAmt, mintBytes)
+      const m2 = encryptSelfNoteMemo(fvk, 0n, mintBytes)
+      const memos = [m0.memoEntry, m1.memoEntry, m2.memoEntry]
+      const memosConcat = new Uint8Array(m0.memoEntry.byteLength * 3)
+      memosConcat.set(m0.memoEntry, 0)
+      memosConcat.set(m1.memoEntry, m0.memoEntry.byteLength)
+      memosConcat.set(m2.memoEntry, m0.memoEntry.byteLength * 2)
 
-      const memosConcat = new Uint8Array(
-        m0.memo.byteLength + m1.memo.byteLength + m2.memo.byteLength,
-      )
-      memosConcat.set(m0.memo, 0)
-      memosConcat.set(m1.memo, m0.memo.byteLength)
-      memosConcat.set(m2.memo, m0.memo.byteLength + m1.memo.byteLength)
-
+      const kemMask = 0b001
       const ctxHash = computeTransactCtxHash({
         poolId: 0,
         vkId: VK_ID_DEFAULT,
-        outLaneId,
         outputMask: 0b111,
+        kemMask,
         assetMode: ASSET_MODE_PRIVATE,
         unwrapWsol: false,
-        recipient: null,
-        relayerFeeRecipient: null,
-        publicAssetId: new Uint8Array(32),
-        publicAmountOut: 0n,
-        relayerFeeAmount: 0n,
         memosBytes: memosConcat,
       })
 
+      const note = activeNote.ownedNote
       const { result, elapsedMs } = await proveJoinsplitInBrowser({
-        superRoot: activeNote.superRoot,
+        peaks: snapshot.peaks.map((b) => frFromBeBytesStrict(b)),
         txAssetId: activeNote.assetId,
         publicAssetId: 0n,
         publicAmountOut: 0n,
@@ -765,32 +1031,44 @@ export function DevnetDemoExperience() {
           {
             isDummy: false,
             spendSk: keys.spendSk,
-            tweak: activeNote.tweak,
+            tweak: frFromBeBytesStrict(note.tweak),
             assetId: activeNote.assetId,
-            amount: activeNote.amountLamports,
-            blinding: activeNote.blinding,
-            merklePath: activeNote.path,
+            amount: note.amount,
+            blinding: frFromBeBytesStrict(note.blinding),
+            bundleKind: note.bundleKind,
+            slotInBundle: note.slotInBundle,
+            bundleIndex: note.bundleIndex,
+            sibA: frFromBeBytesStrict(note.sibA),
+            sibB: frFromBeBytesStrict(note.sibB),
+            sibC: frFromBeBytesStrict(note.sibC),
+            producerNf0: frFromBeBytesStrict(note.producerNf0),
+            execOtherOutAmount: note.execOtherOutAmount,
+            execOtherRfdAmount: note.execOtherRfdAmount,
+            merklePath: notePath,
           },
           dummyInputWitness(keys.spendSk, activeNote.assetId, randomFr()),
         ],
         outputs: [
           {
-            stealthOwner: recOwner,
+            isActive: true,
+            stealthOwner: frFromBeBytesStrict(m0.stealthOwner),
             assetId: activeNote.assetId,
             amount: sendAmt,
-            blinding: m0.blinding,
+            blinding: frFromBeBytesStrict(m0.blinding),
           },
           {
-            stealthOwner: chOwner,
+            isActive: true,
+            stealthOwner: frFromBeBytesStrict(m1.stealthOwner),
             assetId: activeNote.assetId,
             amount: changeAmt,
-            blinding: m1.blinding,
+            blinding: frFromBeBytesStrict(m1.blinding),
           },
           {
-            stealthOwner: dummyOwner,
+            isActive: true,
+            stealthOwner: frFromBeBytesStrict(m2.stealthOwner),
             assetId: activeNote.assetId,
             amount: 0n,
-            blinding: m2.blinding,
+            blinding: frFromBeBytesStrict(m2.blinding),
           },
         ],
       })
@@ -799,24 +1077,25 @@ export function DevnetDemoExperience() {
       let transactDevnetSig: string | undefined
       let wireBytes: number | undefined
       if (broadcastLiveTransact) {
-        if (
-          !relayerPayer ||
-          activeNote.rootRingKind === undefined ||
-          activeNote.rootRingIdx === undefined
-        ) {
-          throw new Error('Live Devnet GlobalRootHistory snapshot or relayer address is missing')
+        if (!relayerPayer) {
+          throw new Error('Live Devnet sandbox relayer address is missing')
         }
+        const roll = computePageRollovers({
+          tree: treeState,
+          numBundles: 1,
+          numSiblings: 1,
+          numMemos: 3,
+          numKems: 1,
+          numNfs: 2,
+          includeBurstLookahead: true,
+        })
         const ix = buildTransactInstruction({
           poolId: 0,
           vkId: VK_ID_DEFAULT,
-          rootRingKind: activeNote.rootRingKind,
-          rootRingIdx: activeNote.rootRingIdx,
-          outLaneId,
-          outSubSeq,
-          outRootSeq,
-          outMemoSeq,
-          outNfSeq,
-          rollover,
+          outputMask: 0b111,
+          kemMask,
+          rootRingKind: snapshot.ringKind,
+          rootRingIdx: snapshot.ringIdx,
           payer: relayerPayer,
           proof192: result.proof192,
           nf0: result.nf0,
@@ -824,12 +1103,22 @@ export function DevnetDemoExperience() {
           cm0: result.cm0,
           cm1: result.cm1,
           cm2: result.cm2,
-          outputMask: 0b111,
-          assetMode: ASSET_MODE_PRIVATE,
-          unwrapWsol: false,
+          bInner: result.bInner,
           publicAmountOut: 0n,
           relayerFeeAmount: 0n,
-          memosBytes: memosConcat,
+          memos,
+          kemCts: [m0.kemCt],
+          bundleSeq: roll.bundleSeq,
+          siblingSeq: roll.siblingSeq,
+          subrootSeq: roll.subrootSeq,
+          memoSeq: roll.memoSeq,
+          nfPageSeq: roll.nfSeq,
+          kemSeq: roll.kemSeq,
+          nextBundleSeq: roll.nextBundleSeq,
+          nextSiblingSeq: roll.nextSiblingSeq,
+          nextMemoSeq: roll.nextMemoSeq,
+          nextKemSeq: roll.nextKemSeq,
+          nextNfSeq: roll.nextNfSeq,
         })
         const subRes = await fetch('/api/relay/submit', {
           method: 'POST',
@@ -847,14 +1136,27 @@ export function DevnetDemoExperience() {
         const subJson = (await subRes.json().catch(() => ({}))) as {
           signature?: string
           wireBytes?: number
+          timedOut?: boolean
           error?: string
         }
         if (sandboxEpochRef.current !== startEpoch) return
         if (!subRes.ok || !subJson.signature) {
-          throw new Error(subJson.error ?? `Devnet relay submit HTTP ${subRes.status}`)
+          if (subJson.signature) {
+            setPendingTransferSig(subJson.signature)
+            setPendingTransferCheckedUnspent(false)
+          }
+          const pendingSuffix = subJson.signature
+            ? ` (tx ${shortHash(subJson.signature, 10, 8)} broadcast to Devnet; confirmation still pending)`
+            : ''
+          throw new Error(
+            `${subJson.error ?? `Devnet relay submit HTTP ${subRes.status}`}${pendingSuffix}`,
+          )
         }
         transactDevnetSig = subJson.signature
         wireBytes = subJson.wireBytes
+        setPendingTransferSig(null)
+        setPendingTransferCheckedUnspent(false)
+        setNoteSpentOnDevnet(subJson.signature)
       }
 
       if (sandboxEpochRef.current !== startEpoch) return
@@ -870,7 +1172,7 @@ export function DevnetDemoExperience() {
         cm0Hex: toHex(result.cm0),
         recipientAmountLamports: sendAmt,
         changeAmountLamports: changeAmt,
-        transactDevnetSig,
+        transactDevnetSig: transactDevnetSig ?? noteSpentOnDevnet ?? undefined,
         wireBytes,
       })
     } catch (err) {
@@ -886,6 +1188,7 @@ export function DevnetDemoExperience() {
 
   const handleCheckSelectiveDisclosure = async (tamper: boolean) => {
     if (
+      !keys ||
       !sandboxNote ||
       fundingDevnet ||
       proving ||
@@ -901,20 +1204,14 @@ export function DevnetDemoExperience() {
     setReceiptValid(null)
     setReceiptSourceNote(null)
     try {
-      const sdp: SelectiveDisclosureProof = {
-        poolId: 0,
-        laneId: sandboxNote.laneId,
-        leafIndex: sandboxNote.leafIndex,
-        stealthOwner: frToBeBytes(sandboxNote.stealthOwner),
-        mint: WSOL_MINT_BYTES,
-        amount: tamper ? sandboxNote.amountLamports + 1n : sandboxNote.amountLamports,
-        blinding: frToBeBytes(sandboxNote.blinding),
-        commitment: frToBeBytes(sandboxNote.commitment),
-      }
+      const baseProof = exportSelectiveDisclosureProof(sandboxNote.ownedNote, keys.spendPkBytes)
+      const sdp = tamper
+        ? { ...baseProof, amount: baseProof.amount + 1n }
+        : baseProof
       if (sandboxNote.isLiveDevnet) {
-        const subSeq = sandboxNote.leafIndex / BigInt(SUBTREE_LEAVES)
-        const offset = Number(sandboxNote.leafIndex % BigInt(SUBTREE_LEAVES))
-        const pda = deriveSubtreePdaSync(0, sandboxNote.laneId, subSeq, AUDREN_PROGRAM_ID).address
+        const bundleSeq = sandboxNote.bundleIndex / BigInt(BUNDLES_PER_PAGE)
+        const offset = Number(sandboxNote.bundleIndex % BigInt(BUNDLES_PER_PAGE))
+        const pda = deriveBundlePdaSync(0, bundleSeq, AUDREN_PROGRAM_ID).address
         const rpcRes = await fetch('/api/rpc/accounts', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
@@ -928,13 +1225,13 @@ export function DevnetDemoExperience() {
         }
         if (sandboxEpochRef.current !== startEpoch) return
         if (!rpcRes.ok || !rpcJson.accounts) {
-          throw new Error(rpcJson.error ?? `RPC SubtreePage fetch HTTP ${rpcRes.status}`)
+          throw new Error(rpcJson.error ?? `RPC BundlePage fetch HTTP ${rpcRes.status}`)
         }
         const rawB64 = rpcJson.accounts[0]
         const owner = rpcJson.owners?.[0] ?? null
         if (!rawB64) {
           setReceiptValid(false)
-          setReceiptSourceNote(`On-chain SubtreePage ${shortHash(pda, 6, 4)} not found on Devnet`)
+          setReceiptSourceNote(`On-chain BundlePage ${shortHash(pda, 6, 4)} not found on Devnet`)
           return
         }
         if (owner !== AUDREN_PROGRAM_ID) {
@@ -944,27 +1241,29 @@ export function DevnetDemoExperience() {
           )
           return
         }
-        const page = decodeSubtreePage(fromBase64(rawB64))
-        if (page.poolId !== 0 || page.laneId !== sandboxNote.laneId || page.pageSeq !== subSeq) {
+        const page = decodeBundlePage(fromBase64(rawB64))
+        if (page.poolId !== 0 || page.pageSeq !== bundleSeq) {
           setReceiptValid(false)
           setReceiptSourceNote(
-            `SubtreePage header mismatch on ${shortHash(pda, 6, 4)} (got pool=${page.poolId}, lane=${page.laneId}, seq=${page.pageSeq.toString()})`,
+            `BundlePage header mismatch on ${shortHash(pda, 6, 4)} (got pool=${page.poolId}, seq=${page.pageSeq.toString()})`,
           )
           return
         }
-        const leaf = offset < page.count ? page.leaves[offset] : undefined
+        const leaf = offset < page.count ? page.bundles[offset] : undefined
         if (!leaf) {
           setReceiptValid(false)
           setReceiptSourceNote(
-            `Leaf #${sandboxNote.leafIndex.toString()} out of range on Devnet SubtreePage ${shortHash(pda, 6, 4)}`,
+            `Bundle #${sandboxNote.bundleIndex.toString()} out of range on Devnet BundlePage ${shortHash(pda, 6, 4)}`,
           )
           return
         }
-        setReceiptValid(verifySelectiveDisclosureProof(sdp, leaf))
-        setReceiptSourceNote(`Verified against live Devnet SubtreePage ${shortHash(pda, 6, 4)}`)
+        setReceiptValid(verifySelectiveDisclosureAgainstOnchainBundle(sdp, leaf, null))
+        setReceiptSourceNote(`Verified against live Devnet BundlePage ${shortHash(pda, 6, 4)}`)
       } else {
-        setReceiptValid(verifySelectiveDisclosureProof(sdp, frToBeBytes(sandboxNote.commitment)))
-        setReceiptSourceNote('Verified against local offline SubtreePage leaf')
+        setReceiptValid(
+          verifySelectiveDisclosureAgainstOnchainBundle(sdp, sandboxNote.ownedNote.bundleLeaf, null),
+        )
+        setReceiptSourceNote('Verified against local offline BundlePage entry')
       }
     } catch (err) {
       if (sandboxEpochRef.current === startEpoch) {
@@ -982,8 +1281,6 @@ export function DevnetDemoExperience() {
     if (
       !keys ||
       !sandboxNote ||
-      !sandboxNote.path ||
-      sandboxNote.superRoot === null ||
       fundingDevnet ||
       proving ||
       verifyingReceipt ||
@@ -1000,60 +1297,34 @@ export function DevnetDemoExperience() {
     try {
       let activeNote = sandboxNote
       if (activeNote.isLiveDevnet) {
-        // Refresh GlobalRootHistory witness (prefers durable ROOT_RING_EPOCH over short-lived slot ring)
-        // so subsequent live Devnet verification never races 128-slot ring eviction.
-        activeNote = await syncLiveDevnetWitness(activeNote)
+        activeNote = await syncLiveDevnetNote(
+          keys,
+          activeNote.bundleIndex,
+          activeNote.memo,
+          activeNote.devnetSig,
+          activeNote.store,
+        )
         if (sandboxEpochRef.current !== startEpoch) return
         setSandboxNote(activeNote)
       }
-      if (!activeNote.path || activeNote.superRoot === null) {
-        throw new Error('Sandbox note Merkle witness is missing')
-      }
       const thresholdLamports =
         kind === 'ownership' ? 1n : activeNote.amountLamports / 2n || 1n
-      const globalLeafIndex = (BigInt(activeNote.laneId) << 36n) | activeNote.leafIndex
-      const ownedNote: OwnedNote = {
-        poolId: 0,
-        laneId: activeNote.laneId,
-        leafIndex: activeNote.leafIndex,
-        globalLeafIndex,
-        mint: WSOL_MINT_BYTES,
-        amount: activeNote.amountLamports,
-        tweak: frToBeBytes(activeNote.tweak),
-        blinding: frToBeBytes(activeNote.blinding),
-        stealthOwner: frToBeBytes(activeNote.stealthOwner),
-        commitment: frToBeBytes(activeNote.commitment),
-        nullifier: frToBeBytes(computeRealNullifier(keys.nk, activeNote.commitment, globalLeafIndex)),
-        paymentId: activeNote.paymentId,
-        isDynamic: false,
-        spent: false,
-        frozenIntraSiblings: null,
-        frozenIntraPositions: null,
-      }
-      const challengeHex = toHex(generateBalanceProofChallenge())
+      const challengeBytes = crypto.getRandomValues(new Uint8Array(32))
+      const challengeHex = toHex(challengeBytes)
       const expiresAtUnix = Math.floor(Date.now() / 1000) + 900
       const prepared = buildThresholdBalanceWitnesses({
-        keys,
+        spendSk: keys.spendSk,
+        store: activeNote.store,
+        treeRaw: activeNote.treeRaw,
+        rootHistory: activeNote.rootHistory,
         programId: AUDREN_PROGRAM_ID,
-        poolId: 0,
         mint: WSOL_MINT,
         minThreshold: thresholdLamports,
         verifierDomain: 'audren.xyz',
-        challenge: challengeHex,
+        challenge: challengeBytes,
         expiresAtUnix,
-        omitNf1: false,
-        subInputs: [
-          {
-            notes: [ownedNote],
-            merklePaths: [activeNote.path],
-            subThreshold: thresholdLamports,
-            superRoot: activeNote.superRoot,
-            rootRingKind: activeNote.rootRingKind ?? ROOT_RING_EPOCH,
-            rootRingIdx: activeNote.rootRingIdx ?? 0,
-          },
-        ],
       })
-      const { result } = await proveJoinsplitInBrowser(prepared.subWitnesses[0]!.witness)
+      const { result } = await proveJoinsplitInBrowser(prepared.chunks[0]!.witness)
       if (sandboxEpochRef.current !== startEpoch) return
       const proof = assembleThresholdBalanceProof(prepared, [result])
       const header = encodeBalanceProofHeader(proof)
@@ -1086,10 +1357,11 @@ export function DevnetDemoExperience() {
       const expectation = {
         programId: AUDREN_PROGRAM_ID,
         poolId: 0,
+        expectedVkId: VK_ID_DEFAULT,
         mint: WSOL_MINT,
         minThreshold: sandboxMode3Artifact.thresholdLamports,
         verifierDomain: 'audren.xyz',
-        challenge: sandboxMode3Artifact.challengeHex,
+        challenge: fromHex(sandboxMode3Artifact.challengeHex),
         nowUnix: Math.floor(Date.now() / 1000),
         requireExpiry: true,
       }
@@ -1098,55 +1370,60 @@ export function DevnetDemoExperience() {
           ? 'SOL ownership (amount hidden, >= 1 lamport)'
           : `>= ${(Number(sandboxMode3Artifact.thresholdLamports) / 1e9).toFixed(4)} SOL`
 
+      const summary = verifyThresholdBalanceProofCrypto(sandboxMode3Artifact.proof, expectation)
       if (!liveDevnet) {
-        const summary = verifyThresholdBalanceProofCrypto(sandboxMode3Artifact.proof, expectation)
         if (sandboxEpochRef.current !== startEpoch) return
         setSandboxMode3Verdict({
           kind: 'valid',
-          detail: `Offline BN254 Groth16 pairing valid (${Math.round(performance.now() - t0)} ms) · ${threshLabel} · ${summary.uniqueNullifiers.length} padded nullifiers`,
+          detail: `Offline BLS12-381 Groth16 pairing valid (${Math.round(performance.now() - t0)} ms) · ${threshLabel} · ${summary.uniqueNullifiers.length} padded nullifiers`,
         })
         return
       }
 
-      const summary = await verifyHoldings(sandboxMode3Artifact.proof, expectation, {
-        commitment: 'confirmed',
-        fetchMultipleAccountsWithOwner: async (addresses, commitment) => {
-          const res = await fetch('/api/rpc/accounts', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({
-              cluster: 'devnet',
-              addresses,
-              commitment,
-            }),
-          })
-          const json = (await res.json().catch(() => ({}))) as {
-            accounts?: Array<string | null>
-            owners?: Array<string | null>
-            error?: string
-          }
-          if (
-            !res.ok ||
-            !Array.isArray(json.accounts) ||
-            !Array.isArray(json.owners) ||
-            json.owners.length !== json.accounts.length
-          ) {
-            throw new Error(json.error ?? `Devnet RPC accounts proxy HTTP ${res.status}`)
-          }
-          return json.accounts.map((rawB64, idx) => {
-            const owner = json.owners![idx]
-            const hasData = rawB64 !== null && rawB64 !== undefined
-            const hasOwner = typeof owner === 'string' && owner.length > 0
-            if (!hasData && (owner === null || owner === undefined)) return null
-            if (!hasData || !hasOwner || typeof rawB64 !== 'string') {
-              throw new Error('Devnet RPC accounts proxy returned malformed account entry')
-            }
-            return {
-              owner,
-              data: rawB64 === '' ? new Uint8Array(0) : fromBase64(rawB64),
-            }
-          })
-        },
+      const rpcSpec = deriveBalanceProofRpcAccounts(summary)
+      const queryAddrs = [
+        rpcSpec.rootsPda,
+        ...rpcSpec.checkpointPdas.map((c) => c.pda),
+        ...rpcSpec.nullifierPdas.map((n) => n.pda),
+      ]
+      const res = await fetch('/api/rpc/accounts', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          cluster: 'devnet',
+          addresses: queryAddrs,
+          commitment: 'confirmed',
+        }),
+      })
+      const json = (await res.json().catch(() => ({}))) as {
+        accounts?: Array<string | null>
+        owners?: Array<string | null>
+        error?: string
+      }
+      if (
+        !res.ok ||
+        !Array.isArray(json.accounts) ||
+        !Array.isArray(json.owners) ||
+        json.owners.length !== json.accounts.length
+      ) {
+        throw new Error(json.error ?? `Devnet RPC accounts proxy HTTP ${res.status}`)
+      }
+      const rootsB64 = json.accounts[0]
+      if (!rootsB64 || json.owners[0] !== summary.programId) {
+        throw new Error('Devnet GlobalRootHistory account missing')
+      }
+      const cpLen = rpcSpec.checkpointPdas.length
+      const checkpointsRaw = json.accounts
+        .slice(1, 1 + cpLen)
+        .map((b64, idx) => (b64 && json.owners![1 + idx] === summary.programId ? fromBase64(b64) : null))
+      const nullifiersOwnedByProgram = json.accounts
+        .slice(1 + cpLen)
+        .map((b64, idx) => Boolean(b64 !== null && json.owners![1 + cpLen + idx] === summary.programId))
+      verifyBalanceProofOnChainState({
+        summary,
+        rootsRaw: fromBase64(rootsB64),
+        checkpointsRaw,
+        nullifiersOwnedByProgram,
       })
       if (sandboxEpochRef.current !== startEpoch) return
       setSandboxMode3Verdict({
@@ -1351,7 +1628,7 @@ export function DevnetDemoExperience() {
                       }}
                     >
                       <span className="mono" style={{ fontSize: '12px', opacity: 0.78 }}>
-                        aud1… address
+                        audpq1… full PQ address (zero-RPC X-Wing)
                       </span>
                       <div
                         style={{
@@ -1374,14 +1651,14 @@ export function DevnetDemoExperience() {
                             wordBreak: 'normal',
                           }}
                         >
-                          {shortHash(keys.address, 10, 8)}
+                          {shortHash(keys.fullAddress, 12, 8)}
                         </code>
                         <button
                           type="button"
                           className="lv-copy-chip"
                           style={{ flexShrink: 0 }}
                           onClick={() => {
-                            navigator.clipboard?.writeText(keys.address).catch(() => {})
+                            navigator.clipboard?.writeText(keys.fullAddress).catch(() => {})
                             setCopied(true)
                             setTimeout(() => setCopied(false), 1500)
                           }}
@@ -1395,17 +1672,17 @@ export function DevnetDemoExperience() {
                     <div className="lv-balance-list">
                       <div className="lv-balance-row">
                         <div>
-                          <span className="lv-row-title">Spend public key (BN254 Fr)</span>
-                          <span className="mono">Poseidon2(DOMAIN_PK, spend_sk)</span>
+                          <span className="lv-row-title">Spend public key (BLS12-381 Fr)</span>
+                          <span className="mono">Poseidon2(DOMAIN_PK, spend_sk, 0)</span>
                         </div>
                         <span className="mono">{shortHash(toHex(keys.spendPkBytes), 10, 8)}</span>
                       </div>
                       <div className="lv-balance-row">
                         <div>
-                          <span className="lv-row-title">View public key (X25519)</span>
-                          <span className="mono">72 B versioned AEAD memo · 106 B SoA entry</span>
+                          <span className="lv-row-title">KEM key hash (X-Wing ML-KEM-768 + X25519)</span>
+                          <span className="mono">1,120 B hybrid PQ capsule · 106 B SoA memo</span>
                         </div>
-                        <span className="mono">{shortHash(toHex(keys.viewPk), 10, 8)}</span>
+                        <span className="mono">{shortHash(toHex(keys.kemKeyHash), 10, 8)}</span>
                       </div>
                     </div>
 
@@ -1413,20 +1690,20 @@ export function DevnetDemoExperience() {
                       <div className="sb-mini-proof is-dark-proof">
                         <div className="sb-mini-proof-top">
                           <span className="mono">
-                            {sandboxNote.isLiveDevnet ? 'Live Devnet note' : 'Local note'} (lane #{sandboxNote.laneId} · leaf #{sandboxNote.leafIndex.toString()})
+                            {sandboxNote.isLiveDevnet ? 'Live Devnet note' : 'Local note'} (bundle #{sandboxNote.bundleIndex.toString()})
                           </span>
-                          <span className="sb-confirmed-pill mono">Poseidon verified</span>
+                          <span className="sb-confirmed-pill mono">Poseidon2 verified</span>
                         </div>
                         {strangerView ? (
                           <p className="mono">
                             View tag: 0x{toHex(sandboxNote.memo.subarray(0, 2))} · Memo (106 B):{' '}
                             {shortHash(toHex(sandboxNote.memo), 18, 12)} · Commitment:{' '}
-                            {shortHash(toHex(frToBeBytes(sandboxNote.commitment)), 12, 8)}
+                            {shortHash(toHex(sandboxNote.ownedNote.commitment), 12, 8)}
                           </p>
                         ) : (
                           <p>
                             {sandboxNote.isLiveDevnet ? (
-                              <>Decrypted locally via X25519 viewing key (faucet-funded deposit):</>
+                              <>Decrypted locally via hybrid PQ X-Wing viewing key (faucet-funded deposit):</>
                             ) : (
                               <>
                                 Decrypted locally via PQ symmetric <code>nk</code> self-memo:
@@ -1440,12 +1717,12 @@ export function DevnetDemoExperience() {
                                 <code className="mono">{formatPaymentId(sandboxNote.paymentId)}</code>
                               </>
                             )}
-                            {sandboxNote.superRoot !== null && (
+                            {sandboxNote.aGlobalHex && (
                               <>
                                 {' '}
-                                · SuperRoot:{' '}
+                                · A_global:{' '}
                                 <code className="mono">
-                                  {shortHash(toHex(frToBeBytes(sandboxNote.superRoot)), 12, 8)}
+                                  {shortHash(sandboxNote.aGlobalHex, 12, 8)}
                                 </code>
                               </>
                             )}
@@ -1461,11 +1738,9 @@ export function DevnetDemoExperience() {
                             >
                               Devnet Deposit {shortHash(sandboxNote.devnetSig, 8, 6)} <ArrowUpRight size={12} />
                             </a>
-                            {sandboxNote.rootCommitment && (
-                              <span className="mono" style={{ fontSize: '0.75rem', opacity: 0.78 }}>
-                                GlobalRootHistory ({sandboxNote.rootCommitment}) · instant spend
-                              </span>
-                            )}
+                            <span className="mono" style={{ fontSize: '0.75rem', opacity: 0.78 }}>
+                              GlobalRootHistory (confirmed) · instant spend
+                            </span>
                           </div>
                         )}
                       </div>
@@ -1540,10 +1815,24 @@ export function DevnetDemoExperience() {
                             <ArrowUpRight size={15} />
                           )}
                           {fundingDevnet
-                            ? 'Sending Devnet test SOL…'
+                            ? pendingDevnetDeposit
+                              ? 'Recovering Devnet deposit…'
+                              : 'Sending Devnet test SOL…'
                             : !devnetPoolLoaded
                               ? 'Checking Devnet pool…'
-                              : 'Broadcast live Devnet Deposit'}
+                              : pendingDevnetDeposit
+                                ? 'Recover pending Devnet Deposit'
+                                : 'Broadcast live Devnet Deposit'}
+                        </button>
+                      )}
+                      {pendingDevnetDeposit && (
+                        <button
+                          type="button"
+                          className="btn-secondary lv-submit-btn"
+                          disabled={fundingDevnet || proving}
+                          onClick={initSandboxKeys}
+                        >
+                          <RotateCcw size={15} /> Clear pending &amp; reset sandbox keys
                         </button>
                       )}
                       <button
@@ -1580,7 +1869,6 @@ export function DevnetDemoExperience() {
                         className="lv-mini-btn"
                         disabled={
                           !sandboxNote ||
-                          !sandboxNote.path ||
                           fundingDevnet ||
                           proving ||
                           verifyingReceipt ||
@@ -1603,7 +1891,6 @@ export function DevnetDemoExperience() {
                         className="lv-mini-btn"
                         disabled={
                           !sandboxNote ||
-                          !sandboxNote.path ||
                           fundingDevnet ||
                           proving ||
                           verifyingReceipt ||
@@ -1713,8 +2000,7 @@ export function DevnetDemoExperience() {
                             type="button"
                             className="btn-primary lv-submit-btn"
                             disabled={
-                              !sandboxNote.path ||
-                              Boolean(proofArtifact?.transactDevnetSig) ||
+                              Boolean(noteSpentOnDevnet || pendingTransferSig || proofArtifact?.transactDevnetSig) ||
                               fundingDevnet ||
                               proving ||
                               verifyingReceipt ||
@@ -1724,11 +2010,108 @@ export function DevnetDemoExperience() {
                             onClick={() => handleRunBrowserWasmProof(true)}
                           >
                             {proving ? <Loader2 size={15} className="spin" /> : <ArrowUpRight size={15} />}
-                            {proofArtifact?.transactDevnetSig
+                            {noteSpentOnDevnet || proofArtifact?.transactDevnetSig
                               ? 'Already spent on Devnet'
-                              : 'Prove & broadcast live Devnet Transact'}
+                              : pendingTransferSig
+                                ? `Transfer pending (${shortHash(pendingTransferSig, 6, 4)})`
+                                : 'Prove & broadcast live Devnet Transact'}
                           </button>
                         )}
+                      {pendingTransferSig && sandboxNote?.isLiveDevnet && !noteSpentOnDevnet && (
+                        <>
+                          <button
+                            type="button"
+                            className="btn-secondary lv-submit-btn"
+                            disabled={checkingPendingTransfer || proving}
+                            onClick={async () => {
+                              if (!sandboxNote) return
+                              const startEpoch = sandboxEpochRef.current
+                              setCheckingPendingTransfer(true)
+                              setErrorMsg(null)
+                              try {
+                                const nfPda = deriveNullifierPdaSync(
+                                  0,
+                                  sandboxNote.ownedNote.nullifier,
+                                  AUDREN_PROGRAM_ID,
+                                ).address
+                                const res = await fetch('/api/rpc/accounts', {
+                                  method: 'POST',
+                                  headers: { 'content-type': 'application/json' },
+                                  body: JSON.stringify({
+                                    cluster: 'devnet',
+                                    commitment: 'confirmed',
+                                    addresses: [nfPda],
+                                  }),
+                                })
+                                const json = (await res.json().catch(() => ({}))) as {
+                                  accounts?: Array<string | null>
+                                  owners?: Array<string | null>
+                                  error?: string
+                                }
+                                if (sandboxEpochRef.current !== startEpoch) return
+                                if (
+                                  !res.ok ||
+                                  !Array.isArray(json.accounts) ||
+                                  !Array.isArray(json.owners) ||
+                                  json.accounts.length !== 1 ||
+                                  json.owners.length !== 1
+                                ) {
+                                  throw new Error(
+                                    json.error ?? `Devnet RPC accounts proxy HTTP ${res.status}`,
+                                  )
+                                }
+                                // NullifierPDA is a 0-byte program-owned account (data === "", owner === AUDREN_PROGRAM_ID)
+                                const isSpent = Boolean(
+                                  json.accounts[0] !== null && json.owners[0] === AUDREN_PROGRAM_ID,
+                                )
+                                if (isSpent) {
+                                  setNoteSpentOnDevnet(pendingTransferSig)
+                                  setPendingTransferSig(null)
+                                  setPendingTransferCheckedUnspent(false)
+                                } else {
+                                  setPendingTransferCheckedUnspent(true)
+                                  setErrorMsg(
+                                    `Nullifier is not yet spent on Devnet (tx ${shortHash(pendingTransferSig, 8, 6)} may still be confirming or expired). Check Solscan first, then click "Allow retry broadcast" only after confirming the previous tx expired.`,
+                                  )
+                                }
+                              } catch (err) {
+                                if (sandboxEpochRef.current === startEpoch) {
+                                  setErrorMsg(
+                                    err instanceof Error
+                                      ? err.message
+                                      : 'Failed to check Devnet spend status',
+                                  )
+                                }
+                              } finally {
+                                if (sandboxEpochRef.current === startEpoch) {
+                                  setCheckingPendingTransfer(false)
+                                }
+                              }
+                            }}
+                          >
+                            {checkingPendingTransfer ? (
+                              <Loader2 size={15} className="spin" />
+                            ) : (
+                              <RefreshCw size={15} />
+                            )}
+                            Check Devnet status
+                          </button>
+                          {pendingTransferCheckedUnspent && (
+                            <button
+                              type="button"
+                              className="btn-secondary lv-submit-btn"
+                              disabled={checkingPendingTransfer || proving}
+                              onClick={() => {
+                                setPendingTransferSig(null)
+                                setPendingTransferCheckedUnspent(false)
+                                setErrorMsg(null)
+                              }}
+                            >
+                              Allow retry broadcast
+                            </button>
+                          )}
+                        </>
+                      )}
                       <button
                         type="button"
                         className={`${
@@ -1741,7 +2124,6 @@ export function DevnetDemoExperience() {
                         } lv-submit-btn`}
                         disabled={
                           !sandboxNote ||
-                          !sandboxNote.path ||
                           fundingDevnet ||
                           proving ||
                           verifyingReceipt ||
@@ -1813,7 +2195,7 @@ export function DevnetDemoExperience() {
                           <div className="lv-balance-row">
                             <div>
                               <span className="lv-row-title">Proof wire bytes (pi_a || pi_b || pi_c)</span>
-                              <span className="mono">{proofArtifact.proofBytes} bytes · alt_bn128 pairing ready</span>
+                              <span className="mono">{proofArtifact.proofBytes} bytes · BLS12-381 SIMD-0388 pairing ready</span>
                             </div>
                             <code className="mono">{shortHash(proofArtifact.proofHex, 12, 10)}</code>
                           </div>

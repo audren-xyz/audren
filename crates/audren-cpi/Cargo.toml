@@ -1,6 +1,6 @@
 [package]
 name = "audren-cpi"
-version = "1.7.0"
+version = "2.0.0"
 edition = "2021"
 license = "Apache-2.0"
 publish = true
@@ -16,7 +16,7 @@ default = ["pinocchio"]
 pinocchio = ["dep:pinocchio", "dep:solana-address"]
 
 [dependencies]
-audren-core = { path = "../audren-core", version = "1.7.0" }
+audren-core = { path = "../audren-core", version = "2.0.0" }
 pinocchio = { version = "0.12.0", default-features = false, features = ["copy", "cpi"], optional = true }
 
 [target.'cfg(not(any(target_os = "solana", target_arch = "bpf")))'.dependencies]

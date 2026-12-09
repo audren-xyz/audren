@@ -1,6 +1,7 @@
 import { computeToken2022NetAmount, type Token2022TransferFee } from '@audren-xyz/sdk'
+import { sha256 } from '@noble/hashes/sha2.js'
 import type { Env, RelayPolicyConfig } from '../env'
-import { TOKEN_2022_PROGRAM_ID_STR, WSOL_MINT_STR } from '../solana/codec'
+import { TOKEN_2022_PROGRAM_ID_STR, WSOL_MINT_STR, toHex, utf8 } from '../solana/codec'
 import type { LiveRentSchedule } from '../solana/rpc'
 import type { Cluster, NativeFeeQuote, SwapFeePlan } from '../types'
 
@@ -153,33 +154,42 @@ export async function fetchMintPricesUsd(
   env: Env,
   mints: string[],
 ): Promise<Record<string, number>> {
+  const apiKey = env.JUPITER_API_KEY?.trim() || ''
+  const customUrl = env.JUPITER_API_URL?.trim() || ''
+  if (!apiKey && !customUrl) {
+    return {}
+  }
+  const base = (customUrl || 'https://api.jup.ag')
+    .replace(/\/+$/, '')
+    .replace(/\/swap\/v1$/, '')
+  const apiKeyScope = apiKey ? toHex(sha256(utf8(apiKey))).slice(0, 16) : 'anon'
+  const cacheScope = `${base}|${apiKeyScope}`
+
   const now = Date.now()
   const out: Record<string, number> = {}
   const missing: string[] = []
 
   for (const m of mints) {
-    const cached = PRICE_CACHE.get(m)
+    const cacheKey = `${cacheScope}|${m}`
+    const cached = PRICE_CACHE.get(cacheKey)
     const ttl = cached?.usd === null ? NEGATIVE_PRICE_TTL_MS : PRICE_TTL_MS
     if (cached && now - cached.fetchedAt < ttl) {
       if (cached.usd !== null) {
         out[m] = cached.usd
       }
     } else {
-      if (cached) PRICE_CACHE.delete(m)
+      if (cached) PRICE_CACHE.delete(cacheKey)
       if (!missing.includes(m)) {
         missing.push(m)
       }
     }
   }
 
-  if (missing.length > 0 && (env.JUPITER_API_KEY?.trim() || env.JUPITER_API_URL?.trim())) {
+  if (missing.length > 0) {
     const ids = missing.join(',')
-    const base = (env.JUPITER_API_URL?.trim() || 'https://api.jup.ag')
-      .replace(/\/+$/, '')
-      .replace(/\/swap\/v1$/, '')
     const headers: Record<string, string> = {
       accept: 'application/json',
-      ...(env.JUPITER_API_KEY?.trim() ? { 'x-api-key': env.JUPITER_API_KEY.trim() } : {}),
+      ...(apiKey ? { 'x-api-key': apiKey } : {}),
     }
 
     try {
@@ -201,11 +211,12 @@ export async function fetchMintPricesUsd(
         for (const m of missing) {
           const entry = map[m]
           const val = Number(entry?.usdPrice ?? entry?.price ?? NaN)
+          const cacheKey = `${cacheScope}|${m}`
           if (Number.isFinite(val) && val > 0) {
             out[m] = val
-            setBoundedPriceCache(m, { usd: val, fetchedAt: now }, now)
+            setBoundedPriceCache(cacheKey, { usd: val, fetchedAt: now }, now)
           } else {
-            setBoundedPriceCache(m, { usd: null, fetchedAt: now }, now)
+            setBoundedPriceCache(cacheKey, { usd: null, fetchedAt: now }, now)
           }
         }
       }
@@ -365,7 +376,7 @@ export function computeSwapFeePlan(params: {
     if (swapSolValue !== null && swapSolValue > 0) {
       const reqBpsWithAta = computeRequiredSwapBps(totalLamportsIfCreatingAta, swapSolValue)
       if (reqBpsWithAta <= cfg.maxSelfPayBps) {
-        const feeBps = Math.max(cfg.baseSwapFeeBps, reqBpsWithAta)
+        const feeBps = Math.min(cfg.maxSelfPayBps, Math.max(cfg.baseSwapFeeBps, reqBpsWithAta))
         const estimatedFeeUsd =
           estimatedSwapUsd !== null ? (estimatedSwapUsd * feeBps) / 10_000 : null
         return {
@@ -404,9 +415,10 @@ export function computeSwapFeePlan(params: {
   }
 
   if (swapSolValue === null || swapSolValue <= 0) {
+    const fallbackFeeBps = Math.min(cfg.maxSelfPayBps, cfg.baseSwapFeeBps)
     return {
       billingMode: 'sponsored',
-      platformFeeBps: cfg.baseSwapFeeBps,
+      platformFeeBps: fallbackFeeBps,
       feeMint: outputMint,
       feeSide: 'output',
       feeAccount,
@@ -416,13 +428,13 @@ export function computeSwapFeePlan(params: {
       estimatedRelayCostUsd,
       estimatedSwapUsd: null,
       estimatedFeeUsd: null,
-      reason: `${(cfg.baseSwapFeeBps / 100).toFixed(2)}% relay fee (price feed unavailable for this token; guarded by sponsor limits).`,
+      reason: `${(fallbackFeeBps / 100).toFixed(2)}% relay fee (price feed unavailable for this token; guarded by sponsor limits).`,
     }
   }
 
   const requiredBps = computeRequiredSwapBps(baseSwapLamports, swapSolValue)
   if (requiredBps <= cfg.maxSelfPayBps) {
-    const feeBps = Math.max(cfg.baseSwapFeeBps, requiredBps)
+    const feeBps = Math.min(cfg.maxSelfPayBps, Math.max(cfg.baseSwapFeeBps, requiredBps))
     const estimatedFeeUsd =
       estimatedSwapUsd !== null ? (estimatedSwapUsd * feeBps) / 10_000 : null
     return {
@@ -484,6 +496,8 @@ export function computeNativeFeeQuote(params: {
   /** Used for `withdraw` / `exec_escrow` self-pay sizing; optional and ignored for `transfer`. */
   amount?: bigint
   outputCount?: number
+  /** Number of X-Wing KEM capsules attached (`0..=2`), priced into v2 KEM page rent. */
+  kemCount?: number
   /** Omit second nullifier (`nf1 = 0`). Defaults to `false` (2 nullifiers) across ALL ops. */
   omitNf1?: boolean
   missingAtaCount?: number
@@ -519,6 +533,7 @@ export function computeNativeFeeQuote(params: {
     feeTokenProgram,
     feeDecimals,
     outputCount = op === 'transfer' ? 3 : op === 'exec_escrow' ? 2 : 0,
+    kemCount = op === 'transfer' ? 2 : 0,
     omitNf1 = false,
     missingAtaCount = 0,
     extraAtaRentLamports,
@@ -545,6 +560,8 @@ export function computeNativeFeeQuote(params: {
   const nullifierRent =
     nullifierCount * (rentSchedule.nullifierRentLamports + rentSchedule.nfPageRentPerNfLamports)
   const noteRent = clampedOutputs * rentSchedule.noteRentPerLeafLamports
+  const clampedKems = BigInt(Math.max(0, Math.min(2, Math.trunc(kemCount))))
+  const kemRent = clampedKems * (rentSchedule.kemRentPerCapsuleLamports ?? 0n)
   const effectiveAtaRent = estimateAtaRentLamports(
     rentSchedule.ataRentLamports,
     feeTokenProgram,
@@ -556,7 +573,7 @@ export function computeNativeFeeQuote(params: {
         ? extraAtaRentLamports
         : 0n
       : BigInt(Math.max(0, Math.min(7, Math.trunc(missingAtaCount)))) * effectiveAtaRent
-  const txBaseLamports = nullifierRent + noteRent + extraAtas + 20_000n
+  const txBaseLamports = nullifierRent + noteRent + kemRent + extraAtas + 20_000n
   const withAtaLamports = txBaseLamports + effectiveAtaRent
   const marginBps = BigInt(Math.max(cfg.selfPayMarginBps, 10_000))
 
@@ -586,7 +603,9 @@ export function computeNativeFeeQuote(params: {
         feeRecipientExists: false,
         needsFeeAtaSetup: false,
         relayerFee: '0',
+        minFlatFeeUnits: '0',
         feeBps: 0,
+        maxFeeBps: null,
         flatFee: true,
         nullifierCount: Number(nullifierCount),
         ...metaFields,
@@ -625,7 +644,9 @@ export function computeNativeFeeQuote(params: {
         feeRecipientExists: true,
         needsFeeAtaSetup: false,
         relayerFee: flatTokenUnits.toString(),
+        minFlatFeeUnits: flatTokenUnits.toString(),
         feeBps: 0,
+        maxFeeBps: null,
         flatFee: true,
         nullifierCount: Number(nullifierCount),
         ...metaFields,
@@ -652,7 +673,9 @@ export function computeNativeFeeQuote(params: {
       feeRecipientExists: true,
       needsFeeAtaSetup: false,
       relayerFee: '0',
+      minFlatFeeUnits: '0',
       feeBps: 0,
+      maxFeeBps: null,
       flatFee: true,
       nullifierCount: Number(nullifierCount),
       ...metaFields,
@@ -679,7 +702,9 @@ export function computeNativeFeeQuote(params: {
       feeRecipientExists: hasUnsafeSelfPayExt || !mintAllowedForSelfPay ? feeRecipientExists : false,
       needsFeeAtaSetup: false,
       relayerFee: '0',
+      minFlatFeeUnits: '0',
       feeBps: 0,
+      maxFeeBps: null,
       flatFee: false,
       nullifierCount: Number(nullifierCount),
       ...metaFields,
@@ -699,7 +724,10 @@ export function computeNativeFeeQuote(params: {
     const pctFee = (amount * BigInt(cfg.baseSwapFeeBps)) / 10_000n
     const candidateFee = neededLamports > pctFee ? neededLamports : pctFee
     const effBps = Number((candidateFee * 10_000n) / amount)
-    if (candidateFee < amount && effBps <= cfg.maxSelfPayBps) {
+    if (
+      candidateFee < amount &&
+      candidateFee * 10_000n <= amount * BigInt(cfg.maxSelfPayBps)
+    ) {
       return {
         ok: true,
         cluster,
@@ -716,6 +744,7 @@ export function computeNativeFeeQuote(params: {
         relayerFee: candidateFee.toString(),
         minFlatFeeUnits: neededLamports.toString(),
         feeBps: Math.max(1, effBps),
+        maxFeeBps: cfg.maxSelfPayBps,
         flatFee: false,
         nullifierCount: Number(nullifierCount),
         ...metaFields,
@@ -741,6 +770,7 @@ export function computeNativeFeeQuote(params: {
       relayerFee: '0',
       minFlatFeeUnits: neededLamports.toString(),
       feeBps: 0,
+      maxFeeBps: cfg.maxSelfPayBps,
       flatFee: false,
       nullifierCount: Number(nullifierCount),
       ...metaFields,
@@ -767,7 +797,10 @@ export function computeNativeFeeQuote(params: {
     const pctFee = (amount * BigInt(cfg.baseSwapFeeBps)) / 10_000n
     const candidateFee = neededTokenUnits > pctFee ? neededTokenUnits : pctFee
     const effBps = Number((candidateFee * 10_000n) / amount)
-    if (candidateFee < amount && effBps <= cfg.maxSelfPayBps) {
+    if (
+      candidateFee < amount &&
+      candidateFee * 10_000n <= amount * BigInt(cfg.maxSelfPayBps)
+    ) {
       return {
         ok: true,
         cluster,
@@ -784,6 +817,7 @@ export function computeNativeFeeQuote(params: {
         relayerFee: candidateFee.toString(),
         minFlatFeeUnits: neededTokenUnits.toString(),
         feeBps: Math.max(1, effBps),
+        maxFeeBps: cfg.maxSelfPayBps,
         flatFee: false,
         nullifierCount: Number(nullifierCount),
         ...metaFields,
@@ -810,8 +844,9 @@ export function computeNativeFeeQuote(params: {
     feeRecipientExists,
     needsFeeAtaSetup: false,
     relayerFee: '0',
-    ...(neededTokenUnits !== null ? { minFlatFeeUnits: neededTokenUnits.toString() } : {}),
+    minFlatFeeUnits: neededTokenUnits !== null ? neededTokenUnits.toString() : '0',
     feeBps: 0,
+    maxFeeBps: cfg.maxSelfPayBps,
     flatFee: false,
     nullifierCount: Number(nullifierCount),
     ...metaFields,

@@ -1,56 +1,55 @@
 # `program/` — On-Chain Solana sBPFv3 Program Agent Rules
 
-Read the root [`AGENTS.md`](../AGENTS.md) first. This directory holds the isolated `#![no_std]` Solana sBPFv3 program (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`, `pinocchio 0.12.0` SIMD-0449 `r2` entrypoint, `groth16-solana`).
+Read the root [`AGENTS.md`](../AGENTS.md) first. This directory holds the isolated `#![no_std]` zero-BN254 Audren v2 Solana sBPFv3 program (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`, `pinocchio 0.12.0` SIMD-0449 `r2` entrypoint, Solana `SIMD-0388` BLS12-381 syscalls, radix-2^29 HorizenLabs `Poseidon2(t=3)`).
 
 ## 1. Frozen Release & Isolated Workspace Boundaries
 
-- **Frozen on-chain binary:** Do **not** modify `program/src/lib.rs`, `program/Cargo.toml`, or `program/src/vk_generated.rs` unless executing a deliberate, audited protocol upgrade (see [`docs/DEPLOYMENTS.md`](../docs/DEPLOYMENTS.md)). The currently deployed Mainnet & Devnet binary is `203,792 B` (`v1.7.0`, OtterSec verified commit `b932f8c520f78a1beb4468f5e8c1f071e307330a`, `solana-verify` hash `d1953ccc875084900609c1a0553ee497f2121211492a08853521f01bc53a0e0e`).
-- **Frozen `vk_generated.rs` SHA-256 pin:** `ceremony/transcript.json` pins `vk_generated_rs_sha256` (`a93911a19ea782bf276f8325e9e97f21fd4004372919bf3ca2a38a9851e668e8`), enforced by `ceremony verify` and `idl/verify-idl.py`. Never regenerate `program/src/vk_generated.rs` with `gen_vk` or `ceremony export` unless adopting a brand-new ceremony.
-- **Excluded from root workspace:** `program/` has its own `Cargo.toml` and `Cargo.lock` (isolated from host `ark-groth16`/`litesvm` dependencies and intentionally excluded from `.github/dependabot.yml`). Always pass `--manifest-path program/Cargo.toml` when running `cargo check`, `cargo clippy`, or `cargo test`.
+- **Frozen ceremony verifying key:** `program/src/vk_generated.rs` (`VK_IS_CEREMONY_FROZEN = true`, SHA-256 `4341cc94e0b899b420a1d817b809d478c635215506228ca8ab60b29925d1a622`) is pinned in `ceremony/transcript.json` and enforced by both `ceremony verify` and `idl/verify-idl.py`. Never overwrite `vk_generated.rs` unless executing a deliberate ceremony adoption or `RotateVk` table addition.
+- **Artifact-Level Zero-BN254 Gate:** `program/Cargo.toml`, `program/Cargo.lock`, `program/src/**`, and the compiled `audren.so` binary MUST contain ZERO references to `bn254`, `alt_bn128`, or `sol_poseidon` (enforced mechanically by `python3 idl/verify-idl.py`).
+- **Excluded from root workspace:** `program/` has its own `Cargo.toml` and `Cargo.lock` (isolated from host `ark-groth16`/`litesvm` dependencies). Always pass `--manifest-path program/Cargo.toml` for `cargo check`, `cargo clippy`, and `cargo test`.
 - **Metadata pins checked by `idl/verify-idl.py`:** Keep `[lib] name = "audren"`, `[workspace.metadata.cli] solana = "4.3.0"`, and the embedded `.security.txt` (`link_section = ".security.txt"`, `email:security@audren.xyz`, `env!("CARGO_PKG_VERSION")`).
-- **Cryptographic & Post-Quantum Readiness Sync (root `AGENTS.md` Section 11):** Any change to `SetPaused`, `PoolGuardian`, `VaultGuard`, `TripSoundnessCanary`, BN254 verifier keys, upgrade authority, or Solana L1 PQ syscall/precompile adoption MUST trigger a full primary-source review and synchronized update of [`docs/CRYPTOGRAPHIC_RESPONSE.md`](../docs/CRYPTOGRAPHIC_RESPONSE.md) and all listed ecosystem surfaces.
+- **Test-only feature `test-vk-rotation`:** NEVER enable `--features test-vk-rotation` for Devnet or Mainnet production deploys! Production ELFs (`target/deploy/audren.so`, `303,792 B`) are built with zero extra features; `target/deploy-vk-rot/audren.so` is built separately only for the LiteSVM `RotateVk` test suite.
 
 ## 2. Source Layout
 
-- `program/src/lib.rs` — Pinocchio entrypoint, instruction dispatcher (`0x00..=0x0A`, incl. `v1.7.0` `Deposit` `0x10 SEPARATE_RENT_PAYER` / `0x20 DYNAMIC_MEMO` and `Tag 10 ArchiveRoot` with ring hint + scan fallback), PDA/ATA/Token-2022 TLV validation, `SysvarRent` pure-integer emulation, disjoint SBF heap arenas, `GlobalRootHistory` inline updater, `PoolGuardian` / `VaultGuard` / `TripSoundnessCanary` blast-radius protection, `ExecViaEscrow` `WatchedEscrowBuf` firewall, atomic `audren_unwrap`, and `.security.txt`.
-- `program/src/state.rs` — Zero-copy byte-slice views over all 11 `AUD1*` accounts (`PoolState`, `LaneRentVault`, `LaneTreeState`, `SubtreePage`, `SubtreeRootPage`, `MemoPage`, `NullifierPage`, `GlobalRootHistory`, `PoolGuardian`, `VaultGuard`, `RootCheckpoint`).
-- `program/src/poseidon.rs` — On-chain Circom BN254 Poseidon wrapper over Solana's `sol_poseidon` syscall (plus host-test fallback).
-- `program/src/verifier.rs` — `192 B` BN254 Groth16 verification via `groth16-solana` + `alt_bn128` syscall.
-- `program/src/vk_generated.rs` — Frozen BGM17 verifying key constants (`vk_id = 0`).
+- `program/src/lib.rs` — Pinocchio entrypoint, instruction dispatcher (`0x10..=0x19`; legacy v1 `0x00..=0x0A` fail closed with `Custom(6000)`), disjoint SBF heap arenas, `KemEnvelopePage`/`KemKeyRegistry`, selective timelock + `RotateVk`, `PoolGuardian` / `VaultGuard` / provably unsatisfiable `TripSoundnessCanary`, `128 B` `ArchiveRoot`, `ExecViaEscrow` firewall, atomic `audren_pq1_unwrap`, and `.security.txt`.
+- `program/src/state.rs` — Zero-copy byte-slice views over all 14 `AUDQ*` accounts (`PoolState`, `RentVault`, `TreeState`, `BundlePage`, `SiblingPage`, `SubrootPage`, `MemoPage`, `KemEnvelopePage`, `KemKeyRegistry`, `NullifierPage`, `GlobalRootHistory`, `PoolGuardian`, `VaultGuard`, `RootCheckpoint`).
+- `program/src/custody.rs` — Canonical PDA/ATA derivation & validation, Token-2022 TLV inspection (`TransferFeeConfig`/`TransferHook`), pure-`u128` IEEE-754 `SysvarRent` emulation, and SPL/Token-2022 transfer CPI helpers.
+- `program/src/forest.rs` — Unified `H = 26` Regular Redundant Binary Forest updater, incremental BLS12-381 `A_global` G1 peak accumulation, CoW `stable_peaks` snapshot management, and parallel 4-ary depth-14 `SHA-256` migration frontier.
+- `program/src/poseidon.rs` — Constant-stack radix-2^29 HorizenLabs `Poseidon2(t=3)` over BLS12-381 `Fr` with strict `< r` canonical checks.
+- `program/src/verifier.rs` — `192 B` BLS12-381 Groth16 verifier using Solana `SIMD-0388` syscalls checking exact `576 B` `GT` equality against pre-accumulated `A_global` + 17 direct scalars.
+- `program/src/vk_generated.rs` — Frozen BLS12-381 BGM17 verifying key constants (`vk_id = 0`, `VK_IS_CEREMONY_FROZEN = true`).
+- `program/src/vk_rotation_test.rs` — Test-only (`#[cfg(feature = "test-vk-rotation")]`) secondary verifying key used exclusively by `litesvm_e2e` to exercise in-place `RotateVk`.
 
 ## 3. Hard sBPFv3 Runtime & Safety Constraints
 
-1. **Zero allocator & disjoint 32 KiB SBF heap arenas (`pinocchio::no_allocator!()`):**
-   - `[ 0 ..  8 KiB)`: `WatchedEscrowBuf` (`5,640 B`) — pre/post-CPI escrow account snapshot table for `ExecViaEscrow`.
-   - `[ 8 .. 12 KiB)`: `RouterAccsHashBuf` (`2,112 B`) — normalized `router_accounts` writability-promoted hash buffer.
-   - `[16 .. 20 KiB)`: `InstructionAccount` metas (`<= 4 KiB`).
-   - `[20 .. 32 KiB)`: `CpiAccount` views (`<= 12 KiB`).
-   - Never overlap offsets, never remove compile-time size/alignment `const _: () = assert!(...)` guards, and never introduce `liballoc` / `serde` / `bincode` / `core::fmt`.
-2. **4,096 B stack-frame ceiling:** Keep large CPI/verifier/Merkle scratch buffers `#[inline(never)]` and out of shared caller frames; verify every binary via `python3 scripts/build-sbf.py --check-elf <so>` and full LiteSVM tests (watch for compiler `Stack offset ... exceeded max offset of 4096` warnings).
-3. **Pure-`u128` IEEE-754 `SysvarRent` emulation & `>= 1` lamport zero-rent floor:** Never use floating-point ops in `program/`; keep `compute_rent_minimum_balance` reading raw `SysvarRent` bytes and keep `required.max(1)` on `create_pda_safe` and `OpenPage` so PDAs and `NullifierPDA`s cannot be reaped on zero-rent clusters.
-4. **Zero `realloc` & `<= 10,240 B` CPI allocation limit:** Every fixed account (`SubtreePage` `8,256 B`, `SubtreeRootPage` `9,664 B`, `MemoPage` `10,240 B`, `NullifierPage` `9,664 B`, `GlobalRootHistory` `10,216 B`) must remain `<= 10,240 B`.
+1. **Zero allocator & disjoint 32 KiB SBF heap arenas (`pinocchio::no_allocator!()`):** Never overlap heap arena offsets, never remove compile-time size/alignment `const _: () = assert!(...)` guards, and never introduce `liballoc` / `serde` / `bincode` / `core::fmt`.
+2. **4,096 B stack-frame ceiling:** Keep large CPI/verifier/forest scratch buffers `#[inline(never)]` and out of shared caller frames; compile via `python3 scripts/build-sbf.py` (which fails on any `Stack offset ... exceeded max offset of 4096` compiler diagnostic) and verify artifact identity/headers via `python3 scripts/build-sbf.py --check-elf <so>`.
+3. **Pure-`u128` IEEE-754 `SysvarRent` emulation & `>= 1` lamport zero-rent floor:** Never use floating-point ops in `program/`; keep `required.max(1)` on PDA creation so PDAs and `NullifierPDA`s cannot be reaped on zero-rent clusters.
+4. **Zero `realloc` & `<= 10,240 B` CPI allocation limit:** Every fixed account must remain `<= 10,240 B`.
 
 ## 4. Build, Check & LiteSVM Verification Commands
 
 ```bash
-# Host checks, clippy, and unit tests (both default and no-entrypoint builds)
+# Host checks, clippy, and unit tests
 cargo check --manifest-path program/Cargo.toml
 cargo check --manifest-path program/Cargo.toml --features no-entrypoint
 cargo clippy --manifest-path program/Cargo.toml -- -D warnings
 cargo clippy --manifest-path program/Cargo.toml --features no-entrypoint -- -D warnings
 cargo test --manifest-path program/Cargo.toml
 
-# Local deterministic sBPFv3 ELF builds for LiteSVM & Devnet (`target/deploy/*.so`)
+# Local deterministic sBPFv3 ELF builds (production + RotateVk test binary + mocks)
 python3 scripts/build-sbf.py --manifest-path program/Cargo.toml --sbf-out-dir target/deploy
+python3 scripts/build-sbf.py --manifest-path program/Cargo.toml --features test-vk-rotation --sbf-out-dir target/deploy-vk-rot
 python3 scripts/build-sbf.py --manifest-path tests/mock-router/Cargo.toml --sbf-out-dir target/deploy
 python3 scripts/build-sbf.py --manifest-path tests/mock-hook/Cargo.toml --sbf-out-dir target/deploy
 python3 scripts/build-sbf.py --manifest-path tests/mock-cpi-caller/Cargo.toml --sbf-out-dir target/deploy
 
-# Full LiteSVM E2E (25 suites) & cross-SDK LiteSVM (requires packages/sdk built first)
-pnpm --dir packages/sdk install --frozen-lockfile && pnpm --dir packages/sdk build
+# Full LiteSVM E2E & cross-SDK LiteSVM (requires packages/sdk built first)
+CI=1 npx --yes pnpm@10 --dir packages/sdk install --frozen-lockfile && CI=1 npx --yes pnpm@10 --dir packages/sdk build
 cargo test -p audren-client --release --test litesvm_e2e -- --nocapture
 cargo test -p audren-ffi --release --test cross_sdk_litesvm -- --nocapture
 
-# Mainnet Docker verifiable build (`program/target/deploy/audren.so` + `audren.verifiable.json`)
+# Mainnet Docker verifiable build
 ./scripts/upgrade-program.sh build-verifiable
 ```

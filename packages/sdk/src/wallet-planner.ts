@@ -2,13 +2,12 @@ import { base58Encode, toPubkeyBytes } from './pda.js';
 import type { OwnedNote } from './store.js';
 
 /**
- * Unopinionated UTXO note selection & multi-note consolidation planner for Audren wallets.
+ * Unopinionated UTXO note selection & multi-note consolidation planner for Audren v2 wallets.
  *
  * Low-level callers can always pick any 1 or 2 `OwnedNote`s manually and pass them directly
  * to `buildTransactInstruction` / `buildExecViaEscrowInstruction`. Higher-level wallets can
  * compose `selectInputNotes`, `planConsolidationPairs`, and `planMultiNoteSpend` to handle
- * fragmented balances (for example, holding `[0.03, 0.02, 0.01]` and paying `0.005`, `0.045`,
- * or `0.055`) naturally with zero duplicate wallet-side logic.
+ * fragmented balances naturally with zero duplicate wallet-side logic.
  */
 
 export type NoteSelectionStrategy = 'privacy_consolidate' | 'economy' | 'largest_first';
@@ -26,8 +25,8 @@ export interface SelectInputNotesOptions {
   strategy?: NoteSelectionStrategy;
   /** Optional caller-pinned primary note (must exist in `sameMintNotes`). */
   preferredNote?: OwnedNote | null;
-  /** Optional `GlobalRootHistory.stableLaneCounts` to prefer epoch-settled notes over fresh slot-ring notes. */
-  stableLaneCounts?: readonly bigint[] | null;
+  /** Optional `TreeStateHeader.stableBundleIndex` to prefer epoch-settled notes over fresh slot-ring notes. */
+  stableBundleIndex?: bigint | null;
   /**
    * Optional iterable (e.g. Array or Set) of in-flight / reserved 32-byte nullifiers (64-char hex
    * or `Uint8Array`) to exclude from selection so concurrent transactions never pick the same note
@@ -46,7 +45,7 @@ export type MultiNoteSpendPlan =
     }
   | {
       status: 'needs_consolidation';
-      /** Up to `maxBatchPairs` (default 4) disjoint 2->1 pairs ready for 1 Solana Transaction v1 merge batch. */
+      /** Up to `maxBatchPairs` (default 2, or 1 when paid cm2 consolidation fees apply) disjoint 2->1 pairs ready for 1 Solana Transaction v1 merge batch. */
       mergePairs: Array<[OwnedNote, OwnedNote]>;
       /** Estimated consolidation rounds needed before a single 2-input JoinSplit covers `requiredAmount`. */
       roundsNeeded: number;
@@ -63,7 +62,13 @@ export type MultiNoteSpendPlan =
 const U64_MAX = 0xffff_ffff_ffff_ffffn;
 
 function sameOwnedNote(a: OwnedNote, b: OwnedNote): boolean {
-  return a.poolId === b.poolId && a.laneId === b.laneId && a.leafIndex === b.leafIndex;
+  return (
+    a.poolId === b.poolId &&
+    a.bundleIndex === b.bundleIndex &&
+    a.slotInBundle === b.slotInBundle &&
+    sameMintBytes(a.commitment, b.commitment) &&
+    sameMintBytes(a.nullifier, b.nullifier)
+  );
 }
 
 function sameMintBytes(a: Uint8Array, b: Uint8Array): boolean {
@@ -110,13 +115,13 @@ function normalizeExcludeNullifiers(
       const trimmed = raw.trim();
       const body = trimmed.startsWith('0x') || trimmed.startsWith('0X') ? trimmed.slice(2) : trimmed;
       if (!/^[0-9a-fA-F]{64}$/.test(body)) {
-        throw new RangeError(
-          `excludeNullifiers[${i}] must be a 64-character hex nullifier`,
-        );
+        throw new RangeError(`excludeNullifiers[${i}] must be a 64-character hex nullifier`);
       }
       set.add(body.toLowerCase());
     } else {
-      throw new RangeError(`excludeNullifiers[${i}] must be a 32-byte Uint8Array or 64-char hex string`);
+      throw new RangeError(
+        `excludeNullifiers[${i}] must be a 32-byte Uint8Array or 64-char hex string`,
+      );
     }
     i += 1;
   }
@@ -124,10 +129,8 @@ function normalizeExcludeNullifiers(
 }
 
 /**
- * Filter unspent positive-amount notes, deduplicate by `(poolId, laneId, leafIndex)`, drop
- * caller-excluded in-flight nullifiers, and verify single-poolId & single-mint homogeneity so
- * callers can never double-spend a duplicate note, waste slots on 0-amount notes, or mix pools /
- * mints inside a JoinSplit plan.
+ * Filter unspent positive-amount notes, deduplicate by `(poolId, bundleIndex, slotInBundle)`, drop
+ * caller-excluded in-flight nullifiers, and verify single-poolId & single-mint homogeneity.
  */
 function normalizeSameMintNotes(
   notes: readonly OwnedNote[],
@@ -139,9 +142,9 @@ function normalizeSameMintNotes(
   let expectedPoolId: number | null = null;
   let expectedMint: Uint8Array | null = null;
   for (const n of notes) {
-    if (n.spent || n.amount <= 0n) continue;
+    if (n.spent || !n.authenticated || n.amount <= 0n) continue;
     if (excluded !== null && excluded.has(bytesToLowerHex32(n.nullifier))) continue;
-    const key = `${n.poolId}:${n.laneId}:${n.leafIndex}`;
+    const key = `${n.poolId}:${n.bundleIndex}:${n.slotInBundle}`;
     if (seen.has(key)) continue;
     seen.add(key);
     if (expectedPoolId === null) {
@@ -161,37 +164,33 @@ function normalizeSameMintNotes(
   return out;
 }
 
-function clampBatchPairs(maxPairs: number | undefined): number {
-  const n = typeof maxPairs === 'number' && Number.isFinite(maxPairs) ? Math.trunc(maxPairs) : 4;
-  return Math.max(1, Math.min(4, n));
+function clampBatchPairs(maxPairs: number | undefined, feePerMerge = 0n): number {
+  const maxAllowed = feePerMerge > 0n ? 1 : 2;
+  const n = typeof maxPairs === 'number' && Number.isFinite(maxPairs) ? Math.trunc(maxPairs) : maxAllowed;
+  return Math.max(1, Math.min(maxAllowed, n));
 }
 
-function isEpochSettled(
-  note: OwnedNote,
-  stableLaneCounts: readonly bigint[] | null | undefined,
-): boolean {
-  if (!stableLaneCounts || note.laneId < 0 || note.laneId >= stableLaneCounts.length) {
+function isEpochSettled(note: OwnedNote, stableBundleIndex: bigint | null | undefined): boolean {
+  if (stableBundleIndex === null || stableBundleIndex === undefined) {
     return true;
   }
-  const stableCount = stableLaneCounts[note.laneId];
-  return stableCount !== undefined && note.leafIndex < stableCount;
+  return note.bundleIndex < stableBundleIndex;
 }
 
 function cmpAsc(a: OwnedNote, b: OwnedNote): number {
   if (a.amount !== b.amount) return a.amount < b.amount ? -1 : 1;
-  if (a.leafIndex !== b.leafIndex) return a.leafIndex < b.leafIndex ? -1 : 1;
-  return a.laneId - b.laneId;
+  if (a.bundleIndex !== b.bundleIndex) return a.bundleIndex < b.bundleIndex ? -1 : 1;
+  return a.slotInBundle - b.slotInBundle;
 }
 
 function cmpDesc(a: OwnedNote, b: OwnedNote): number {
   if (a.amount !== b.amount) return a.amount > b.amount ? -1 : 1;
-  if (a.leafIndex !== b.leafIndex) return a.leafIndex < b.leafIndex ? -1 : 1;
-  return a.laneId - b.laneId;
+  if (a.bundleIndex !== b.bundleIndex) return a.bundleIndex < b.bundleIndex ? -1 : 1;
+  return a.slotInBundle - b.slotInBundle;
 }
 
 /**
  * Filter unspent notes to a single mint (Base58 pubkey, 64-char hex, or 32-byte Uint8Array).
- * Throws `RangeError` if `mint` is not a valid 32-byte Solana mint pubkey.
  */
 export function filterNotesByMint(
   notes: readonly OwnedNote[],
@@ -230,8 +229,6 @@ export function filterNotesByMint(
 
 /**
  * Select 1 or 2 same-mint notes covering `requiredAmount` under the requested strategy.
- * Returns `null` when `requiredAmount` exceeds the largest 2-note pair (call `planMultiNoteSpend`
- * to plan 1-tx parallel 2->1 consolidation before spending).
  */
 export function selectInputNotes(
   sameMintNotes: readonly OwnedNote[],
@@ -247,11 +244,14 @@ export function selectInputNotes(
 
   const asc = [...normalized].sort(cmpAsc);
   const desc = [...normalized].sort(cmpDesc);
-  const settledAsc = asc.filter((n) => isEpochSettled(n, options.stableLaneCounts));
-  const settledDesc = desc.filter((n) => isEpochSettled(n, options.stableLaneCounts));
+  const settledAsc = asc.filter((n) => isEpochSettled(n, options.stableBundleIndex));
+  const settledDesc = desc.filter((n) => isEpochSettled(n, options.stableBundleIndex));
   const preferred = options.preferredNote
     ? (normalized.find((n) => sameOwnedNote(n, options.preferredNote!)) ?? null)
     : null;
+  if (options.preferredNote && !preferred) {
+    return null;
+  }
 
   if (normalized.length === 1) {
     const only = asc[0]!;
@@ -259,15 +259,10 @@ export function selectInputNotes(
   }
 
   if (strategy === 'economy') {
-    if (preferred && (requiredAmount <= 0n || preferred.amount >= requiredAmount)) {
-      return [preferred];
-    }
-    if (requiredAmount <= 0n) return [settledDesc[0] ?? desc[0]!];
-    const smallestSettledCovering = settledAsc.find((n) => n.amount >= requiredAmount);
-    if (smallestSettledCovering) return [smallestSettledCovering];
-    const smallestCovering = asc.find((n) => n.amount >= requiredAmount);
-    if (smallestCovering) return [smallestCovering];
     if (preferred) {
+      if (requiredAmount <= 0n || preferred.amount >= requiredAmount) {
+        return [preferred];
+      }
       const deficit = requiredAmount - preferred.amount;
       const settledPartner = settledAsc.find(
         (n) => !sameOwnedNote(n, preferred) && n.amount >= deficit,
@@ -275,7 +270,13 @@ export function selectInputNotes(
       if (settledPartner) return [preferred, settledPartner];
       const partner = asc.find((n) => !sameOwnedNote(n, preferred) && n.amount >= deficit);
       if (partner) return [preferred, partner];
+      return null;
     }
+    if (requiredAmount <= 0n) return [settledDesc[0] ?? desc[0]!];
+    const smallestSettledCovering = settledAsc.find((n) => n.amount >= requiredAmount);
+    if (smallestSettledCovering) return [smallestSettledCovering];
+    const smallestCovering = asc.find((n) => n.amount >= requiredAmount);
+    if (smallestCovering) return [smallestCovering];
     if (
       settledDesc.length >= 2 &&
       settledDesc[0]!.amount + settledDesc[1]!.amount >= requiredAmount
@@ -300,14 +301,13 @@ export function selectInputNotes(
       settledOthersDesc.find((n) => n.amount >= deficit) ??
       othersDesc.find((n) => n.amount >= deficit);
     if (partner) return [primary, partner];
+    if (preferred) return null;
     if (desc[0]!.amount + desc[1]!.amount >= requiredAmount) {
       return [desc[0]!, desc[1]!];
     }
     return null;
   }
 
-  // Default `'privacy_consolidate'`: prefer epoch-settled notes so spends stay in `ROOT_RING_EPOCH`,
-  // and opportunistically pair the smallest remaining epoch-settled note for free 2->1 consolidation.
   const primary =
     preferred ??
     (requiredAmount > 0n
@@ -316,7 +316,7 @@ export function selectInputNotes(
         settledDesc[0] ??
         desc[0]!)
       : (settledDesc[0] ?? desc[0]!));
-  const primarySettled = isEpochSettled(primary, options.stableLaneCounts);
+  const primarySettled = isEpochSettled(primary, options.stableBundleIndex);
   const othersAsc = asc.filter((n) => !sameOwnedNote(n, primary));
   const settledOthersAsc = settledAsc.filter((n) => !sameOwnedNote(n, primary));
 
@@ -343,6 +343,7 @@ export function selectInputNotes(
   const bestPartner = othersAsc.find((n) => n.amount >= deficit);
   if (bestPartner) return [primary, bestPartner];
 
+  if (preferred) return null;
   if (
     settledDesc.length >= 2 &&
     settledDesc[0]!.amount + settledDesc[1]!.amount >= requiredAmount
@@ -356,23 +357,20 @@ export function selectInputNotes(
 }
 
 /**
- * Plan disjoint 2->1 note merge pairs (up to `maxPairs`, default `4` matching a single
- * Solana Transaction v1 `0x81` batch of 4 parallel private `Transact` merges).
- * Pairs smallest/oldest notes first to eliminate UTXO dust fragmentation quickly while skipping
- * any pair whose merged sum would overflow Solana's `u64` note amount ceiling.
+ * Plan disjoint 2->1 note merge pairs (up to `maxPairs`, default `2`, matching Gateway/Relay `MAX_BATCH_SIZE = 2`).
  */
 export function planConsolidationPairs(
   sameMintNotes: readonly OwnedNote[],
-  maxPairs = 4,
+  maxPairs = 2,
   options?: {
-    stableLaneCounts?: readonly bigint[] | null;
+    stableBundleIndex?: bigint | null;
     excludeNullifiers?: Iterable<string | Uint8Array> | null;
   },
 ): Array<[OwnedNote, OwnedNote]> {
   const cap = clampBatchPairs(maxPairs);
   const sorted = normalizeSameMintNotes(sameMintNotes, options?.excludeNullifiers).sort((a, b) => {
-    const sa = isEpochSettled(a, options?.stableLaneCounts) ? 0 : 1;
-    const sb = isEpochSettled(b, options?.stableLaneCounts) ? 0 : 1;
+    const sa = isEpochSettled(a, options?.stableBundleIndex) ? 0 : 1;
+    const sb = isEpochSettled(b, options?.stableBundleIndex) ? 0 : 1;
     if (sa !== sb) return sa - sb;
     return cmpAsc(a, b);
   });
@@ -391,15 +389,13 @@ export function planConsolidationPairs(
 
 /**
  * Full multi-note spend planner handling single-tx spends, opportunistic 2->1 consolidation,
- * optional per-merge consolidation fees, and fragmented balances spanning >= 3 notes
- * (e.g. `[0.03, 0.02, 0.01]` paying `0.055`).
+ * optional per-merge consolidation fees, and fragmented balances spanning >= 3 notes.
  */
 export function planMultiNoteSpend(
   sameMintNotes: readonly OwnedNote[],
   requiredAmount: bigint,
   options: SelectInputNotesOptions & {
     maxBatchPairs?: number;
-    /** Optional per-merge fee deducted from the same mint during each 2->1 consolidation step (default `0n`). */
     consolidationFeePerTx?: bigint;
   } = {},
 ): MultiNoteSpendPlan {
@@ -433,26 +429,141 @@ export function planMultiNoteSpend(
     };
   }
 
+  const preferred = options.preferredNote
+    ? (normalized.find((n) => sameOwnedNote(n, options.preferredNote!)) ?? null)
+    : null;
+  if (options.preferredNote && !preferred) {
+    return {
+      status: 'insufficient_balance',
+      totalAvailable,
+      deficit: requiredAmount,
+    };
+  }
+
+  const maxBatchPairs = clampBatchPairs(options.maxBatchPairs, feePerMerge);
+
+  if (preferred) {
+    const othersDesc = normalized
+      .filter((n) => !sameOwnedNote(n, preferred))
+      .sort(cmpDesc);
+    const maxSingleTxAmount = preferred.amount + (othersDesc[0]?.amount ?? 0n);
+    if (othersDesc.length < 2) {
+      return {
+        status: 'insufficient_balance',
+        totalAvailable,
+        deficit: requiredAmount > maxSingleTxAmount ? requiredAmount - maxSingleTxAmount : 0n,
+      };
+    }
+
+    let accOthers = 0n;
+    let neededOthersCount = 0;
+    for (const n of othersDesc) {
+      accOthers += n.amount;
+      neededOthersCount += 1;
+      const estMerges = BigInt(Math.max(0, neededOthersCount - 1));
+      if (neededOthersCount >= 2 && preferred.amount + accOthers >= requiredAmount + estMerges * feePerMerge) {
+        break;
+      }
+    }
+    const estMerges = BigInt(Math.max(0, neededOthersCount - 1));
+    const totalNeededWithFees = requiredAmount + estMerges * feePerMerge;
+    if (neededOthersCount < 2 || preferred.amount + accOthers < totalNeededWithFees) {
+      return {
+        status: 'insufficient_balance',
+        totalAvailable,
+        deficit:
+          totalNeededWithFees > preferred.amount + accOthers
+            ? totalNeededWithFees - (preferred.amount + accOthers)
+            : 0n,
+      };
+    }
+
+    const mergePool = othersDesc.slice(0, neededOthersCount);
+    const mergePairs: Array<[OwnedNote, OwnedNote]> = [];
+    let idx = mergePool.length - 1;
+    while (idx >= 1 && mergePairs.length < maxBatchPairs) {
+      const a = mergePool[idx - 1]!;
+      const b = mergePool[idx]!;
+      const merged = a.amount + b.amount;
+      if (merged > feePerMerge && merged - feePerMerge <= U64_MAX) {
+        mergePairs.push([a, b]);
+        idx -= 2;
+      } else {
+        idx -= 1;
+      }
+    }
+    if (mergePairs.length === 0) {
+      return {
+        status: 'insufficient_balance',
+        totalAvailable,
+        deficit: requiredAmount > maxSingleTxAmount ? requiredAmount - maxSingleTxAmount : 0n,
+      };
+    }
+
+    let simOthers = mergePool.map((n) => n.amount);
+    let roundsNeeded = 0;
+    const maxSimRounds = mergePool.length;
+    while (simOthers.length > 1 && roundsNeeded < maxSimRounds) {
+      simOthers.sort((a, b) => (a > b ? -1 : a < b ? 1 : 0));
+      if (preferred.amount + simOthers[0]! >= requiredAmount) break;
+      roundsNeeded += 1;
+      const pairsThisRound = Math.min(maxBatchPairs, Math.floor(simOthers.length / 2));
+      const next: bigint[] = [];
+      const startIdx = simOthers.length - pairsThisRound * 2;
+      for (let i = 0; i < startIdx; i++) next.push(simOthers[i]!);
+      for (let i = startIdx; i + 1 < simOthers.length; i += 2) {
+        const merged = simOthers[i]! + simOthers[i + 1]!;
+        if (merged <= feePerMerge) {
+          return {
+            status: 'insufficient_balance',
+            totalAvailable,
+            deficit: requiredAmount > maxSingleTxAmount ? requiredAmount - maxSingleTxAmount : 0n,
+          };
+        }
+        const net = merged - feePerMerge;
+        if (net > U64_MAX) {
+          return { status: 'insufficient_balance', totalAvailable, deficit: 0n };
+        }
+        next.push(net);
+      }
+      simOthers = next;
+    }
+    simOthers.sort((a, b) => (a > b ? -1 : a < b ? 1 : 0));
+    if (simOthers.length === 0 || preferred.amount + simOthers[0]! < requiredAmount || roundsNeeded === 0) {
+      return {
+        status: 'insufficient_balance',
+        totalAvailable,
+        deficit: requiredAmount > maxSingleTxAmount ? requiredAmount - maxSingleTxAmount : 0n,
+      };
+    }
+
+    return {
+      status: 'needs_consolidation',
+      mergePairs,
+      roundsNeeded,
+      maxSingleTxAmount,
+      totalAvailable,
+    };
+  }
+
   const desc = [...normalized].sort(cmpDesc);
   const maxSingleTxAmount = (desc[0]?.amount ?? 0n) + (desc[1]?.amount ?? 0n);
-  const maxBatchPairs = clampBatchPairs(options.maxBatchPairs);
 
-  // Pick shortest descending prefix covering `requiredAmount + estMerges * consolidationFeePerTx`.
   let acc = 0n;
   let neededCount = 0;
   for (const n of desc) {
     acc += n.amount;
     neededCount += 1;
     const estMerges = BigInt(Math.max(0, neededCount - 2));
-    if (acc >= requiredAmount + estMerges * feePerMerge) break;
+    if (neededCount >= 3 && acc >= requiredAmount + estMerges * feePerMerge) break;
   }
   const estMerges = BigInt(Math.max(0, neededCount - 2));
   const totalNeededWithFees = requiredAmount + estMerges * feePerMerge;
-  if (acc < totalNeededWithFees) {
+  if (neededCount < 3 || acc < totalNeededWithFees) {
     return {
       status: 'insufficient_balance',
       totalAvailable,
-      deficit: totalNeededWithFees - acc,
+      deficit: totalNeededWithFees > acc ? totalNeededWithFees - acc : 0n,
     };
   }
 
@@ -480,7 +591,8 @@ export function planMultiNoteSpend(
 
   let simulated = mergePool.map((n) => n.amount);
   let roundsNeeded = 0;
-  while (simulated.length > 2) {
+  const maxSimRounds = mergePool.length;
+  while (simulated.length > 2 && roundsNeeded < maxSimRounds) {
     simulated.sort((a, b) => (a > b ? -1 : a < b ? 1 : 0));
     if (simulated[0]! + simulated[1]! >= requiredAmount) break;
     roundsNeeded += 1;
@@ -490,16 +602,29 @@ export function planMultiNoteSpend(
     for (let i = 0; i < startIdx; i++) next.push(simulated[i]!);
     for (let i = startIdx; i + 1 < simulated.length; i += 2) {
       const merged = simulated[i]! + simulated[i + 1]!;
-      const net = merged > feePerMerge ? merged - feePerMerge : 0n;
+      if (merged <= feePerMerge) {
+        return {
+          status: 'insufficient_balance',
+          totalAvailable,
+          deficit: requiredAmount > maxSingleTxAmount ? requiredAmount - maxSingleTxAmount : 0n,
+        };
+      }
+      const net = merged - feePerMerge;
       if (net > U64_MAX) {
         return { status: 'insufficient_balance', totalAvailable, deficit: 0n };
       }
       next.push(net);
     }
     simulated = next;
-    if (roundsNeeded > 64) break;
   }
-  roundsNeeded = Math.max(1, roundsNeeded);
+  simulated.sort((a, b) => (a > b ? -1 : a < b ? 1 : 0));
+  if (simulated.length < 2 || simulated[0]! + simulated[1]! < requiredAmount || roundsNeeded === 0) {
+    return {
+      status: 'insufficient_balance',
+      totalAvailable,
+      deficit: requiredAmount > maxSingleTxAmount ? requiredAmount - maxSingleTxAmount : 0n,
+    };
+  }
 
   return {
     status: 'needs_consolidation',

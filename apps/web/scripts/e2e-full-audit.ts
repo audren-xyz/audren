@@ -14,73 +14,59 @@ import {
   ASSET_MODE_PRIVATE,
   ASSET_MODE_PUBLIC,
   AUDREN_PROGRAM_ID,
+  BUNDLE_KIND_DEPOSIT,
   CU_LIMIT_DEPOSIT,
   CU_LIMIT_EXEC_VIA_ESCROW_BASE,
   CU_LIMIT_TRANSACT_FULL_EXIT,
   CU_LIMIT_TRANSACT_PRIVATE,
   CU_LIMIT_TRANSACT_WITHDRAW,
+  DEPOSIT_FLAG_DYNAMIC_MEMO,
   DEPOSIT_FLAG_FEE_FROM_AMOUNT,
+  DEPOSIT_FLAG_NATIVE_SOL,
+  DEPOSIT_FLAG_NEXT_KEM,
   DEPOSIT_FLAG_SEPARATE_RENT_PAYER,
+  DYN_MEMO_MAGIC,
   MEMO_ENTRY_WIRE_LEN,
-  NUM_LANES,
-  PROTOCOL_VERSION,
-  ROOTS_MAGIC,
-  ROOT_HISTORY_LEN,
+  OPEN_PAGE_WIRE_LEN,
   ROOT_RING_EPOCH,
   ROOT_RING_SLOT,
-  RT_OFF_BUMP,
-  RT_OFF_EPOCH_COUNT,
-  RT_OFF_EPOCH_CURSOR,
-  RT_OFF_EPOCH_INTERVAL,
-  RT_OFF_EPOCH_RING,
-  RT_OFF_LATEST_LANE_COUNTS,
-  RT_OFF_LATEST_LANE_ROOTS,
-  RT_OFF_LATEST_SLOT,
-  RT_OFF_LATEST_SUPER_ROOT,
-  RT_OFF_POOL_ID,
-  RT_OFF_SLOT_COUNT,
-  RT_OFF_SLOT_CURSOR,
-  RT_OFF_SLOT_RING,
-  RT_OFF_STABLE_LANE_COUNTS,
-  RT_OFF_STABLE_LANE_ROOTS,
-  RT_OFF_STABLE_SLOT,
-  RT_OFF_STABLE_SUPER_ROOT,
-  RT_OFF_VERSION,
+  TAG_DEPOSIT,
+  TAG_TRIP_SOUNDNESS_CANARY,
   VK_ID_DEFAULT,
   WSOL_MINT,
-  ZERO_HASHES_4ARY,
+  RedundantForest,
   audrenInstructionToSolana,
   base58Decode,
   buildDepositInstruction,
   buildExecViaEscrowInstruction,
+  buildOpenPageInstruction,
   buildTransactInstruction,
   buildTripSoundnessCanaryInstruction,
-  buildWitnessFromFrozenSubsiblings,
   bytesEqual,
-  computeMerkleRoot4Ary,
+  computeDepositBundle,
+  computeDepositUserPre,
   computeNoteCommitment,
-  computeSubtree256Root,
-  computeSuperRoot4Ary,
   computeTransactCtxHash,
-  decodeGlobalRootHistory,
   deriveAssetId,
   deriveKeysFromSeed,
   deriveRootsPdaSync,
-  deriveStealthOwner,
+  deriveVaultAuthPdaSync,
   deriveVaultGuardPdaSync,
   encryptNoteMemo,
   encryptSelfNoteMemo,
   exportFullViewingKey,
-  extractIntraSubtreeSiblings,
   formatAudrenAddress,
+  formatAudrenFullAddress,
+  frFromBeBytesStrict,
   frToBeBytes,
   parseAudrenAddress,
   prepareDynamicSelfNoteMemo,
   recommendedDepositCuLimit,
   recommendedTransactCuLimit,
-  selectRootSnapshotForNotes,
-  tryDecryptAndVerifyMemo,
-  verifySelectiveDisclosureProof,
+  tryDecryptMemoEntry,
+  verifySelectiveDisclosureAgainstOnchainBundle,
+  verifySelectiveDisclosureFieldConsistency,
+  OPEN_PAGE_KIND_MEMO,
 } from '../lib/audren-crypto'
 import {
   CLASSIC_TOKEN_PROGRAM_ID,
@@ -94,6 +80,9 @@ import {
   dummyInputWitness,
   dummyOutputWitness,
   proveJoinsplitInBrowser,
+  type JoinSplitInputWitness,
+  type JoinSplitOutputWitness,
+  type JoinSplitWitness,
 } from '../lib/audren-prover'
 import { AUDREN, getPool0LookupTable } from '../lib/protocol'
 import { compileKitV0Transaction, verifySignedTransactionMessageIntegrity } from '../lib/solana-wallet'
@@ -117,17 +106,26 @@ async function main() {
   const keys = deriveKeysFromSeed(seed)
   const fvk = exportFullViewingKey(keys)
 
-  // Verify canonical 114-char lowercase BIP-350 Bech32m `aud1...` codec & typo rejection
-  if (!keys.address.startsWith('aud1') || keys.address.length !== 114) {
-    throw new Error(`Expected 114-char Bech32m aud1 address, got ${keys.address.length}`)
+  // Verify canonical BIP-350 Bech32m `aud1...` (short) & `audpq1...` (full X-Wing) codecs & typo rejection
+  if (!keys.shortAddress.startsWith('aud1') || keys.shortAddress.length !== 114) {
+    throw new Error(`Expected 114-char Bech32m aud1 address, got ${keys.shortAddress.length}`)
   }
-  const parsedAddr = parseAudrenAddress(keys.address)
-  const reencoded = formatAudrenAddress(parsedAddr.spendPk, parsedAddr.viewPk)
-  if (reencoded !== keys.address) {
+  if (!keys.fullAddress.startsWith('audpq1')) {
+    throw new Error(`Expected audpq1 full address, got ${keys.fullAddress.slice(0, 12)}`)
+  }
+  const parsedShort = parseAudrenAddress(keys.shortAddress)
+  const parsedFull = parseAudrenAddress(keys.fullAddress)
+  if (parsedShort.kind !== 'compact' || parsedFull.kind !== 'full') {
+    throw new Error('Unexpected parsed address kinds')
+  }
+  if (formatAudrenAddress(parsedShort.spendPk, parsedShort.kemKeyHash) !== keys.shortAddress) {
     throw new Error('Bech32m aud1 round-trip mismatch')
   }
+  if (formatAudrenFullAddress(parsedFull.spendPk, parsedFull.xwingPk) !== keys.fullAddress) {
+    throw new Error('Bech32m audpq1 round-trip mismatch')
+  }
   const typoAddr =
-    keys.address.slice(0, -1) + (keys.address.endsWith('q') ? 'p' : 'q')
+    keys.shortAddress.slice(0, -1) + (keys.shortAddress.endsWith('q') ? 'p' : 'q')
   let typoRejected = false
   try {
     parseAudrenAddress(typoAddr)
@@ -142,43 +140,31 @@ async function main() {
   const assetId = deriveAssetId(mint)
   const amount = 5_000_000n
 
-  const { tweak, blinding, memo } = encryptNoteMemo(
-    keys.viewPk,
-    new Uint8Array(32).fill(9),
-    amount,
-    mint,
-  )
-  if (memo.byteLength !== MEMO_ENTRY_WIRE_LEN) {
-    throw new Error(`Expected ${MEMO_ENTRY_WIRE_LEN}-byte memo, got ${memo.byteLength}`)
+  // X-Wing hybrid PQ 3rd-party note memo encryption/decryption
+  const encXw = encryptNoteMemo(keys.fullAddress, amount, mint)
+  if (encXw.memoEntry.byteLength !== MEMO_ENTRY_WIRE_LEN || encXw.kemCt.byteLength !== 1120) {
+    throw new Error(`Expected ${MEMO_ENTRY_WIRE_LEN} B memo + 1120 B X-Wing capsule`)
   }
-  const stealthOwner = deriveStealthOwner(keys.spendPk, tweak)
+  const stealthOwner = frFromBeBytesStrict(encXw.stealthOwner)
+  const blinding = frFromBeBytesStrict(encXw.blinding)
+  const tweak = frFromBeBytesStrict(encXw.tweak)
   const commitment = computeNoteCommitment(stealthOwner, assetId, amount, blinding)
+  const userPre = computeDepositUserPre(stealthOwner, blinding)
+  const bundleLeaf = computeDepositBundle(userPre, assetId, amount, 0n)
 
-  const dec = tryDecryptAndVerifyMemo(fvk, memo, frToBeBytes(commitment))
+  const dec = tryDecryptMemoEntry(fvk, encXw.memoEntry, encXw.kemCt, false, false)
   if (!dec || dec.amount !== amount) {
-    throw new Error('106 B versioned memo decryption/verification mismatch')
+    throw new Error('106 B + 1,120 B X-Wing memo decryption/verification mismatch')
   }
 
-  const leaves = [commitment]
-  const { siblings, positions } = extractIntraSubtreeSiblings(leaves, 1, 0)
-  const lane0Root = computeSubtree256Root(leaves, 1)
-  const laneRoots = Array.from({ length: NUM_LANES }, (_, i) =>
-    i === 0 ? lane0Root : ZERO_HASHES_4ARY[18]!,
-  )
-  const path = buildWitnessFromFrozenSubsiblings({
-    laneId: 0,
-    targetLeafIdx: 0n,
-    intraSiblings: siblings,
-    intraPositions: positions,
-    laneRoots,
-    laneLeafCount: 1n,
-    finalizedSubtreeRoots: [],
-    frontierPageLeaves: leaves,
-  })
-  const superRoot = computeMerkleRoot4Ary(path, commitment)
+  // Build H=26 RedundantForest witness for Deposit bundle #0
+  const forest = new RedundantForest()
+  forest.append(bundleLeaf)
+  const path = forest.witness(0n)
+  const peaksFr = forest.peaks
 
   const wasmBytes = await readFile(resolve(process.cwd(), 'public/wasm/audren_circuits.wasm'))
-  const pkCompressed = await readFile(resolve(process.cwd(), 'public/wasm/audren_joinsplit.pk'))
+  const pkUncompressed = await readFile(resolve(process.cwd(), 'public/wasm/audren_joinsplit.upk'))
   const workerPinSrc = await readFile(resolve(process.cwd(), 'public/wasm/prover-worker.js'), 'utf8')
   const workerShaMatch = workerPinSrc.match(/CANONICAL_WASM_SHA256\s*=\s*\n?\s*'([0-9a-f]{64})'/)
   if (!workerShaMatch) {
@@ -190,25 +176,22 @@ async function main() {
       `public/wasm/audren_circuits.wasm SHA-256 mismatch: got ${actualWasmSha}, expected ${workerShaMatch[1]}`,
     )
   }
-  // actualWasmSha was already verified fail-closed against prover-worker.js CANONICAL_WASM_SHA256 above;
-  // verifyWasmHash: false keeps this script resilient if a future WASM rebuild precedes an npm SDK bump.
-  const prover = await AudrenWasmProver.init({ wasmBytes, pkCompressed, verifyWasmHash: false })
+  const prover = await AudrenWasmProver.init({ wasmBytes, pkUncompressed, verifyWasmHash: false })
+  const selfOut = encryptSelfNoteMemo(fvk, amount, mint)
   const ctxHash = computeTransactCtxHash({
     poolId: 0,
     vkId: VK_ID_DEFAULT,
-    outLaneId: 1,
     outputMask: 0b001,
+    kemMask: 0,
     assetMode: ASSET_MODE_PRIVATE,
     unwrapWsol: false,
-    recipient: null,
-    relayerFeeRecipient: null,
     publicAssetId: new Uint8Array(32),
     publicAmountOut: 0n,
     relayerFeeAmount: 0n,
-    memosBytes: memo,
+    memosBytes: selfOut.memoEntry,
   })
-  const sampleWitness = {
-    superRoot,
+  const sampleWitness: JoinSplitWitness = {
+    peaks: peaksFr,
     txAssetId: assetId,
     publicAssetId: 0n,
     publicAmountOut: 0n,
@@ -223,41 +206,39 @@ async function main() {
         assetId,
         amount,
         blinding,
+        bundleKind: BUNDLE_KIND_DEPOSIT,
+        slotInBundle: 0,
+        bundleIndex: 0n,
+        sibA: 0n,
+        sibB: 0n,
+        sibC: 0n,
+        producerNf0: 0n,
+        execOtherOutAmount: 0n,
+        execOtherRfdAmount: 0n,
         merklePath: path,
-      },
+      } satisfies JoinSplitInputWitness,
       dummyInputWitness(keys.spendSk, assetId, 11n),
-    ] as [
-      {
-        isDummy: false
-        spendSk: bigint
-        tweak: bigint
-        assetId: bigint
-        amount: bigint
-        blinding: bigint
-        merklePath: typeof path
-      },
-      ReturnType<typeof dummyInputWitness>,
     ],
     outputs: [
-      { stealthOwner, assetId, amount, blinding },
-      dummyOutputWitness(assetId, 12n),
-      dummyOutputWitness(assetId, 13n),
-    ] as [
-      { stealthOwner: bigint; assetId: bigint; amount: bigint; blinding: bigint },
-      ReturnType<typeof dummyOutputWitness>,
-      ReturnType<typeof dummyOutputWitness>,
+      {
+        isActive: true,
+        stealthOwner: frFromBeBytesStrict(selfOut.stealthOwner),
+        assetId,
+        amount,
+        blinding: frFromBeBytesStrict(selfOut.blinding),
+      } satisfies JoinSplitOutputWitness,
+      dummyOutputWitness(assetId),
+      dummyOutputWitness(assetId),
     ],
   }
   const t0 = performance.now()
-  const proved = prover.proveJoinsplit(sampleWitness)
+  const proved = prover.prove(sampleWitness)
   const ms = Math.round(performance.now() - t0)
   if (proved.proof192.byteLength !== 192) {
     throw new Error(`Expected 192-byte Groth16 proof, got ${proved.proof192.byteLength}`)
   }
 
   // Empirical regression test: proveJoinsplitInBrowser transfers wb.buffer & s.buffer
-  // to the Web Worker (genuinely detaching both ArrayBuffers via structuredClone transfer).
-  // The finally block MUST NOT throw TypeError when attempting to zero detached TypedArrays.
   {
     const g = globalThis as unknown as { Worker?: typeof Worker }
     const origWorker = g.Worker
@@ -298,124 +279,66 @@ async function main() {
     }
   }
 
-  const sdpOk = verifySelectiveDisclosureProof(
-    {
-      poolId: 0,
-      laneId: 0,
-      leafIndex: 0n,
-      stealthOwner: frToBeBytes(stealthOwner),
-      mint,
-      amount,
-      blinding: frToBeBytes(blinding),
-      commitment: frToBeBytes(commitment),
-    },
-    frToBeBytes(commitment),
-  )
-  if (!sdpOk) throw new Error('SelectiveDisclosureProof failed')
+  // Mode 1 SelectiveDisclosureProof verification against Deposit bundle leaf
+  const validSdp = {
+    recipientSpendPk: keys.spendPkBytes,
+    mint,
+    amount,
+    tweak: encXw.tweak,
+    effectiveBlinding: encXw.blinding,
+    stealthOwner: encXw.stealthOwner,
+    commitment: frToBeBytes(commitment),
+    bundleIndex: 0n,
+    slotInBundle: 0,
+  }
+  if (
+    !verifySelectiveDisclosureFieldConsistency(validSdp) ||
+    !verifySelectiveDisclosureAgainstOnchainBundle(validSdp, frToBeBytes(bundleLeaf), null)
+  ) {
+    throw new Error('SelectiveDisclosureProof failed on valid Deposit bundle')
+  }
+  // Reject forged u64::MAX + 1 amount
+  if (verifySelectiveDisclosureFieldConsistency({ ...validSdp, amount: 0x1_0000_0000_0000_0000n })) {
+    throw new Error('SelectiveDisclosureProof failed to reject amount > u64::MAX')
+  }
 
-  // Reject forged u64::MAX + 1 amount in Mode 1 SelectiveDisclosureProof
-  const forgedAmountOk = verifySelectiveDisclosureProof(
-    {
-      poolId: 0,
-      laneId: 0,
-      leafIndex: 0n,
-      stealthOwner: frToBeBytes(stealthOwner),
-      mint,
-      amount: 0x1_0000_0000_0000_0000n,
-      blinding: frToBeBytes(blinding),
-      commitment: frToBeBytes(commitment),
-    },
-    frToBeBytes(commitment),
-  )
-  if (forgedAmountOk) throw new Error('SelectiveDisclosureProof failed to reject amount > u64::MAX')
-
-  // Verify v1.7.0 register, canonical rootsPda, GlobalRootHistory decoder + selector,
-  // frozen Pool #0 ALTs (73 entries each), prover-worker.js, tight CU limits, & v0 ALT compression <= 1,232 B
-  if (AUDREN.version !== '1.7.0' || AUDREN.releaseTag !== 'v1.7.0') {
-    throw new Error(`Expected AUDREN version 1.7.0 / v1.7.0, got ${AUDREN.version} / ${AUDREN.releaseTag}`)
+  // Verify v2.0.0 register, canonical rootsPda, prover-worker.js pins, tight CU limits, & Tx v1 compilation
+  if (AUDREN.version !== '2.0.0' || AUDREN.releaseTag !== 'v2.0.0') {
+    throw new Error(`Expected AUDREN version 2.0.0 / v2.0.0, got ${AUDREN.version} / ${AUDREN.releaseTag}`)
   }
   const derivedRoots = deriveRootsPdaSync(0, AUDREN_PROGRAM_ID)
-  if (derivedRoots.address !== AUDREN.rootsPda || derivedRoots.bump !== 254) {
+  if (derivedRoots.address !== AUDREN.rootsPda) {
     throw new Error(
-      `rootsPda mismatch: expected ${AUDREN.rootsPda} (bump 254), got ${derivedRoots.address} (bump ${derivedRoots.bump})`,
+      `rootsPda mismatch: expected ${AUDREN.rootsPda}, got ${derivedRoots.address}`,
     )
   }
 
-  // Synthesize canonical 10,216 B GlobalRootHistory (`AUD1RT01`) and verify decode + snapshot selection
-  const rootsBuf = new Uint8Array(ROOT_HISTORY_LEN)
-  rootsBuf.set(new TextEncoder().encode(ROOTS_MAGIC), 0)
-  rootsBuf[RT_OFF_VERSION] = PROTOCOL_VERSION
-  rootsBuf[RT_OFF_BUMP] = derivedRoots.bump
-  const dv = new DataView(rootsBuf.buffer)
-  dv.setUint16(RT_OFF_SLOT_CURSOR, 0, true)
-  dv.setUint32(RT_OFF_POOL_ID, 0, true)
-  dv.setUint16(RT_OFF_EPOCH_CURSOR, 0, true)
-  dv.setUint16(RT_OFF_SLOT_COUNT, 1, true)
-  dv.setUint16(RT_OFF_EPOCH_COUNT, 1, true)
-  dv.setBigUint64(RT_OFF_LATEST_SLOT, 100n, true)
-  dv.setBigUint64(RT_OFF_STABLE_SLOT, 64n, true)
-  dv.setBigUint64(RT_OFF_EPOCH_INTERVAL, 32n, true)
-  const superRootBytes = frToBeBytes(superRoot)
-  const emptyLaneRoots = Array.from({ length: NUM_LANES }, () => ZERO_HASHES_4ARY[18]!)
-  const emptySuperRootBytes = frToBeBytes(computeSuperRoot4Ary(emptyLaneRoots))
-  rootsBuf.set(superRootBytes, RT_OFF_LATEST_SUPER_ROOT)
-  rootsBuf.set(emptySuperRootBytes, RT_OFF_STABLE_SUPER_ROOT)
-  for (let l = 0; l < NUM_LANES; l++) {
-    rootsBuf.set(frToBeBytes(laneRoots[l]!), RT_OFF_LATEST_LANE_ROOTS + l * 32)
-    dv.setBigUint64(RT_OFF_LATEST_LANE_COUNTS + l * 8, l === 0 ? 1n : 0n, true)
-    rootsBuf.set(frToBeBytes(emptyLaneRoots[l]!), RT_OFF_STABLE_LANE_ROOTS + l * 32)
-    dv.setBigUint64(RT_OFF_STABLE_LANE_COUNTS + l * 8, 0n, true)
-  }
-  rootsBuf.set(superRootBytes, RT_OFF_SLOT_RING)
-  dv.setBigUint64(RT_OFF_SLOT_RING + 32, 100n, true)
-  rootsBuf.set(emptySuperRootBytes, RT_OFF_EPOCH_RING)
-  dv.setBigUint64(RT_OFF_EPOCH_RING + 32, 64n, true)
-  const decodedRoots = decodeGlobalRootHistory(rootsBuf)
-  const instantSnap = selectRootSnapshotForNotes(decodedRoots, [{ laneId: 0, leafIndex: 0n }])
-  if (!instantSnap || instantSnap.ringKind !== ROOT_RING_SLOT || instantSnap.ringIdx !== 0) {
-    throw new Error('selectRootSnapshotForNotes failed instant slot-ring fallback for fresh note')
-  }
-  const stableSnap = selectRootSnapshotForNotes(decodedRoots, [])
-  if (!stableSnap || stableSnap.ringKind !== ROOT_RING_EPOCH || stableSnap.ringIdx !== 0) {
-    throw new Error('selectRootSnapshotForNotes failed stable epoch-ring preference')
-  }
-
   for (const cluster of ['mainnet', 'devnet'] as const) {
-    const alt = AUDREN[cluster].pool0Alt
-    if (alt.entries.length !== 73 || alt.entries[0] !== AUDREN_PROGRAM_ID) {
-      throw new Error(`Invalid ${cluster} Pool #0 ALT register`)
-    }
-    for (const addr of alt.entries) {
-      if (base58Decode(addr).byteLength !== 32) {
-        throw new Error(`Invalid pubkey in ${cluster} Pool #0 ALT: ${addr}`)
-      }
+    const altMap = getPool0LookupTable(cluster)
+    if (Object.keys(altMap).length !== 0) {
+      throw new Error(`Audren v2 must not attach stale v1 Pool #0 ALTs on ${cluster}`)
     }
   }
   const workerSrc = await readFile(resolve(process.cwd(), 'public/wasm/prover-worker.js'), 'utf8')
   if (
-    !workerSrc.includes('?v=1f9c110f') ||
+    !workerSrc.includes('?v=e7fd40f1') ||
     !workerSrc.includes('CANONICAL_WASM_BYTES') ||
     !workerSrc.includes('WebAssembly.RuntimeError') ||
     !workerSrc.includes('CANONICAL_WASM_SHA256') ||
     !workerSrc.includes('pkPtr, pkBytes.byteLength).fill(0)') ||
     !workerSrc.includes('oPtr, PROVE_OUTPUT_BYTES).fill(0)')
   ) {
-    throw new Error('prover-worker.js missing 1f9c110f cache-buster, byte-length check, RuntimeError reset, WASM SHA-256 pin, or pkPtr/oPtr scrub')
+    throw new Error('prover-worker.js missing e7fd40f1 cache-buster, byte-length check, RuntimeError reset, WASM SHA-256 pin, or pkPtr/oPtr scrub')
   }
-  const sampleMemos = new Uint8Array(MEMO_ENTRY_WIRE_LEN * 3)
-  sampleMemos.set(memo, 0)
-  sampleMemos.set(memo, MEMO_ENTRY_WIRE_LEN)
-  sampleMemos.set(memo, MEMO_ENTRY_WIRE_LEN * 2)
+  const vaultAuthPda = deriveVaultAuthPdaSync(0, AUDREN_PROGRAM_ID).address
+  const wsolVaultAta = deriveAssociatedTokenAddressSync(vaultAuthPda, WSOL_MINT, CLASSIC_TOKEN_PROGRAM_ID).address
   const sampleIx = buildTransactInstruction({
     poolId: 0,
     vkId: VK_ID_DEFAULT,
+    outputMask: 0b111,
+    kemMask: 0,
     rootRingKind: ROOT_RING_SLOT,
     rootRingIdx: 0,
-    outLaneId: 0,
-    outSubSeq: 0n,
-    outRootSeq: 0n,
-    outMemoSeq: 0n,
-    outNfSeq: 0n,
     payer: AUDREN.mainnetRelayer,
     proof192: proved.proof192,
     nf0: proved.nf0,
@@ -423,12 +346,15 @@ async function main() {
     cm0: proved.cm0,
     cm1: proved.cm1,
     cm2: proved.cm2,
-    outputMask: 0b111,
-    assetMode: ASSET_MODE_PRIVATE,
-    unwrapWsol: false,
+    bInner: proved.bInner,
     publicAmountOut: 0n,
     relayerFeeAmount: 0n,
-    memosBytes: sampleMemos,
+    memos: [selfOut.memoEntry, selfOut.memoEntry, selfOut.memoEntry],
+    bundleSeq: 0n,
+    siblingSeq: 0n,
+    subrootSeq: 0n,
+    memoSeq: 0n,
+    nfPageSeq: 0n,
   })
   if (sampleIx.accounts[2]?.pubkey !== AUDREN.rootsPda || !sampleIx.accounts[2].isWritable) {
     throw new Error('Private Transact accounts[2] must be writable canonical rootsPda')
@@ -436,13 +362,10 @@ async function main() {
   const fullExitIx = buildTransactInstruction({
     poolId: 0,
     vkId: VK_ID_DEFAULT,
+    outputMask: 0,
+    kemMask: 0,
     rootRingKind: ROOT_RING_EPOCH,
     rootRingIdx: 0,
-    outLaneId: 0,
-    outSubSeq: 0n,
-    outRootSeq: 0n,
-    outMemoSeq: 0n,
-    outNfSeq: 0n,
     payer: AUDREN.mainnetRelayer,
     proof192: proved.proof192,
     nf0: proved.nf0,
@@ -450,51 +373,56 @@ async function main() {
     cm0: proved.cm0,
     cm1: proved.cm1,
     cm2: proved.cm2,
-    outputMask: 0,
-    assetMode: ASSET_MODE_PUBLIC,
-    unwrapWsol: true,
+    bInner: proved.bInner,
     publicAmountOut: amount,
     relayerFeeAmount: 0n,
-    recipient: AUDREN.mainnetRelayer,
-    memosBytes: new Uint8Array(0),
+    memos: [],
+    bundleSeq: 0n,
+    siblingSeq: 0n,
+    subrootSeq: 0n,
+    memoSeq: 0n,
+    nfPageSeq: 0n,
+    publicOutflow: {
+      mint: WSOL_MINT,
+      vaultAta: wsolVaultAta,
+      tokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
+      recipient: AUDREN.mainnetRelayer,
+      unwrapWsol: true,
+    },
   })
   if (fullExitIx.accounts[2]?.pubkey !== AUDREN.rootsPda || fullExitIx.accounts[2].isWritable) {
     throw new Error('Full-exit Transact (outputMask=0) accounts[2] must be read-only rootsPda')
   }
   const expectedWsolGuard = deriveVaultGuardPdaSync(0, WSOL_MINT, AUDREN_PROGRAM_ID).address
-  if (fullExitIx.accounts[18]?.pubkey !== expectedWsolGuard || !fullExitIx.accounts[18].isWritable) {
-    throw new Error('Public Transact accounts[18] must be writable VaultGuard PDA')
+  if (!fullExitIx.accounts.some((a) => a.pubkey === expectedWsolGuard && a.isWritable)) {
+    throw new Error('Public Transact must include writable VaultGuard PDA')
   }
-  // Verify Track 1 TripSoundnessCanary (Tag 9) builder + Track 2 PQ self-memos
+  // Verify TripSoundnessCanary (Tag 0x18) builder + PQ self-memos
   const canaryIx = buildTripSoundnessCanaryInstruction({
     poolId: 0,
     vkId: VK_ID_DEFAULT,
     proof192: new Uint8Array(192),
   })
-  if (canaryIx.data[0] !== 9 || canaryIx.data.byteLength !== 198 || canaryIx.accounts.length !== 1) {
+  if (canaryIx.data[0] !== TAG_TRIP_SOUNDNESS_CANARY || canaryIx.data.byteLength !== 198 || canaryIx.accounts.length !== 1) {
     throw new Error(`Invalid TripSoundnessCanary instruction shape (tag=${canaryIx.data[0]}, len=${canaryIx.data.byteLength}, accs=${canaryIx.accounts.length})`)
   }
-  const selfMemo = encryptSelfNoteMemo(keys.nkBytes, new Uint8Array(32).fill(0x21), amount, base58Decode(WSOL_MINT))
-  const selfOwner = deriveStealthOwner(keys.spendPk, selfMemo.tweak)
-  const selfCm = computeNoteCommitment(selfOwner, deriveAssetId(base58Decode(WSOL_MINT)), amount, selfMemo.blinding)
-  const decSelf = tryDecryptAndVerifyMemo(fvk, selfMemo.memo, frToBeBytes(selfCm))
+  const selfMemo = encryptSelfNoteMemo(fvk, amount, mint, undefined, new Uint8Array(32).fill(0x21))
+  const decSelf = tryDecryptMemoEntry(fvk, selfMemo.memoEntry, null, false, false)
   if (!decSelf || decSelf.amount !== amount) {
-    throw new Error('Track 2 PQ self-memo round-trip verification failed')
+    throw new Error('PQ self-memo round-trip verification failed')
   }
-  const dynSelf = prepareDynamicSelfNoteMemo(keys.nkBytes, new Uint8Array(32).fill(0x31))
+  const dynSelf = prepareDynamicSelfNoteMemo(fvk, new Uint8Array(32).fill(0x31))
   const dynMaskPayload = new Uint8Array(72)
-  dynMaskPayload.set(new TextEncoder().encode('AUD1DYN1'), 0)
+  dynMaskPayload.set(new TextEncoder().encode(DYN_MEMO_MAGIC), 0)
   new DataView(dynMaskPayload.buffer).setBigUint64(8, amount, true)
-  dynMaskPayload.set(base58Decode(WSOL_MINT), 16)
+  dynMaskPayload.set(mint, 16)
   for (let i = 0; i < 72; i++) dynMaskPayload[i] = dynMaskPayload[i]! ^ dynSelf.dynMask72[i]!
   const dynWire = new Uint8Array(106)
-  dynWire.set(dynSelf.dynHead34, 0)
+  dynWire.set(dynSelf.dynMemoHead, 0)
   dynWire.set(dynMaskPayload, 34)
-  const dynOwner = deriveStealthOwner(keys.spendPk, dynSelf.tweak)
-  const dynCm = computeNoteCommitment(dynOwner, deriveAssetId(base58Decode(WSOL_MINT)), amount, dynSelf.blinding)
-  const decDyn = tryDecryptAndVerifyMemo(fvk, dynWire, frToBeBytes(dynCm))
+  const decDyn = tryDecryptMemoEntry(fvk, dynWire, null, true, false)
   if (!decDyn || decDyn.amount !== amount) {
-    throw new Error('Track 2 PQ dynamic self-memo round-trip verification failed')
+    throw new Error('PQ dynamic self-memo round-trip verification failed')
   }
   if (
     recommendedDepositCuLimit() !== CU_LIMIT_DEPOSIT ||
@@ -505,7 +433,7 @@ async function main() {
     recommendedTransactCuLimit({ assetMode: ASSET_MODE_PRIVATE, outputMask: 0b111 }) !==
       CU_LIMIT_TRANSACT_PRIVATE
   ) {
-    throw new Error('Calibrated CU limit helpers drifted from canonical v1.6.0 budgets')
+    throw new Error('Calibrated CU limit helpers drifted from canonical v2.0.0 budgets')
   }
 
   const v0Wire = compileKitV0Transaction({
@@ -516,8 +444,8 @@ async function main() {
     computeUnitLimit: CU_LIMIT_TRANSACT_PRIVATE,
     lookupTables: getPool0LookupTable('mainnet'),
   })
-  if (v0Wire.byteLength > 1232) {
-    throw new Error(`Direct Self-Pay v0 Transact with Pool #0 ALT exceeded 1,232 B (${v0Wire.byteLength} B)`)
+  if (v0Wire.byteLength > 4096) {
+    throw new Error(`Direct Self-Pay Transact exceeded Solana Tx v1 4,096 B (${v0Wire.byteLength} B)`)
   }
 
   // Verify SEO canonical redirects (www -> apex, non-slash -> 301 slash, agent aliases) & Accept: text/markdown negotiation
@@ -652,33 +580,34 @@ async function main() {
     throw new Error(`Expected 403 when both Origin and Sec-Fetch-Site are absent, got ${missingOriginReject.status}`)
   }
 
-  // Verify /api/rpc/send accepts 23-byte OpenPage and rejects truncated 15-byte OpenPage
-  const { buildOpenPageInstruction, OPEN_PAGE_KIND_MEMO } = await import('@audren-xyz/sdk')
-  const openPage23 = buildOpenPageInstruction({
+  // Verify /api/rpc/send accepts 22-byte v2 OpenPage (0x11) and rejects truncated 14-byte OpenPage
+  const openPage22 = buildOpenPageInstruction({
     payer: AUDREN.mainnetRelayer,
     pageKind: OPEN_PAGE_KIND_MEMO,
     poolId: 0,
-    laneId: 0,
     pageSeq: 1n,
     maxPayerDeficit: 0n,
   })
-  const tx23 = compileKitV0Transaction({
+  if (openPage22.data.byteLength !== OPEN_PAGE_WIRE_LEN) {
+    throw new Error(`Expected ${OPEN_PAGE_WIRE_LEN}-byte OpenPage, got ${openPage22.data.byteLength}`)
+  }
+  const tx22 = compileKitV0Transaction({
     feePayer: AUDREN.mainnetRelayer,
     recentBlockhash: '11111111111111111111111111111111',
     lastValidBlockHeight: 1n,
-    instructions: [audrenInstructionToSolana(openPage23)],
+    instructions: [audrenInstructionToSolana(openPage22)],
     computeUnitLimit: 60_000,
   })
-  const openPage15 = { ...openPage23, data: openPage23.data.slice(0, 15) }
-  const tx15 = compileKitV0Transaction({
+  const openPage14 = { ...openPage22, data: openPage22.data.slice(0, 14) }
+  const tx14 = compileKitV0Transaction({
     feePayer: AUDREN.mainnetRelayer,
     recentBlockhash: '11111111111111111111111111111111',
     lastValidBlockHeight: 1n,
-    instructions: [audrenInstructionToSolana(openPage15)],
+    instructions: [audrenInstructionToSolana(openPage14)],
     computeUnitLimit: 60_000,
   })
   const envWithDummyRpc = { ...dummyEnv, MAINNET_RPC_URL: 'https://rpc.example.invalid' }
-  const res15 = await webWorker.fetch(
+  const res14 = await webWorker.fetch(
     new Request('https://audren.xyz/api/rpc/send', {
       method: 'POST',
       headers: {
@@ -686,17 +615,24 @@ async function main() {
         origin: 'https://audren.xyz',
         'sec-fetch-site': 'same-origin',
       },
-      body: JSON.stringify({ cluster: 'mainnet', transactionB64: Buffer.from(tx15).toString('base64') }),
+      body: JSON.stringify({ cluster: 'mainnet', transactionB64: Buffer.from(tx14).toString('base64') }),
     }),
     envWithDummyRpc,
   )
-  if (res15.status !== 403) {
-    throw new Error(`Expected 403 for legacy 15-byte OpenPage on /api/rpc/send, got ${res15.status}`)
+  if (res14.status !== 403) {
+    throw new Error(`Expected 403 for truncated 14-byte OpenPage on /api/rpc/send, got ${res14.status}`)
   }
   const origFetch = globalThis.fetch
+  const tx22ExpectedSig = base58Encode(tx22.subarray(1, 65))
   try {
     globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
       const rpcBody = JSON.parse(String(init?.body ?? '{}')) as { method?: string }
+      if (rpcBody.method === 'getGenesisHash') {
+        return new Response(
+          JSON.stringify({ jsonrpc: '2.0', id: 1, result: '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d' }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
       if (rpcBody.method === 'getSignatureStatuses') {
         return new Response(
           JSON.stringify({
@@ -708,11 +644,11 @@ async function main() {
         )
       }
       return new Response(
-        JSON.stringify({ jsonrpc: '2.0', id: 1, result: '5OpenPage23OkSig11111111111111111111111111' }),
+        JSON.stringify({ jsonrpc: '2.0', id: 1, result: tx22ExpectedSig }),
         { status: 200, headers: { 'content-type': 'application/json' } },
       )
     }) as typeof fetch
-    const res23 = await webWorker.fetch(
+    const res22 = await webWorker.fetch(
       new Request('https://audren.xyz/api/rpc/send', {
         method: 'POST',
         headers: {
@@ -720,12 +656,209 @@ async function main() {
           origin: 'https://audren.xyz',
           'sec-fetch-site': 'same-origin',
         },
-        body: JSON.stringify({ cluster: 'mainnet', transactionB64: Buffer.from(tx23).toString('base64') }),
+        body: JSON.stringify({ cluster: 'mainnet', transactionB64: Buffer.from(tx22).toString('base64') }),
       }),
       envWithDummyRpc,
     )
-    if (res23.status !== 200) {
-      throw new Error(`Expected 200 for canonical 23-byte OpenPage on /api/rpc/send, got ${res23.status}`)
+    if (res22.status !== 200) {
+      throw new Error(`Expected 200 for canonical 22-byte OpenPage on /api/rpc/send, got ${res22.status}`)
+    }
+    // Round 8 regression: spoofed RPC signature MUST return 504 pending with localSig (never 200)
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const rpcBody = JSON.parse(String(init?.body ?? '{}')) as { method?: string }
+      if (rpcBody.method === 'getGenesisHash') {
+        return new Response(
+          JSON.stringify({ jsonrpc: '2.0', id: 1, result: '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d' }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', id: 1, result: '5SpoofedWrongSig111111111111111111111111111' }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }) as typeof fetch
+    const resSpoofed = await webWorker.fetch(
+      new Request('https://audren.xyz/api/rpc/send', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: 'https://audren.xyz',
+          'sec-fetch-site': 'same-origin',
+        },
+        body: JSON.stringify({ cluster: 'mainnet', transactionB64: Buffer.from(tx22).toString('base64') }),
+      }),
+      envWithDummyRpc,
+    )
+    const spoofedJson = (await resSpoofed.json().catch(() => ({}))) as {
+      signature?: string
+      timedOut?: boolean
+      broadcasted?: boolean
+    }
+    if (
+      resSpoofed.status !== 504 ||
+      spoofedJson.signature !== tx22ExpectedSig ||
+      spoofedJson.timedOut !== true ||
+      spoofedJson.broadcasted === false
+    ) {
+      throw new Error(
+        `Expected 504 with localSig on mismatched sendTransaction result, got ${resSpoofed.status} ${JSON.stringify(spoofedJson)}`,
+      )
+    }
+    // Round 8 regression: AlreadyProcessed (-32002) MUST return 503 BROADCAST_AMBIGUOUS with localSig (NOT 422 broadcasted:false)
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const rpcBody = JSON.parse(String(init?.body ?? '{}')) as { method?: string }
+      if (rpcBody.method === 'getGenesisHash') {
+        return new Response(
+          JSON.stringify({ jsonrpc: '2.0', id: 1, result: '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d' }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          error: {
+            code: -32002,
+            message: 'Transaction simulation failed: This transaction has already been processed',
+            data: { err: 'AlreadyProcessed', logs: [] },
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }) as typeof fetch
+    const resAlready = await webWorker.fetch(
+      new Request('https://audren.xyz/api/rpc/send', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: 'https://audren.xyz',
+          'sec-fetch-site': 'same-origin',
+        },
+        body: JSON.stringify({ cluster: 'mainnet', transactionB64: Buffer.from(tx22).toString('base64') }),
+      }),
+      envWithDummyRpc,
+    )
+    const alreadyJson = (await resAlready.json().catch(() => ({}))) as {
+      code?: string
+      signature?: string
+      broadcasted?: boolean
+    }
+    if (
+      resAlready.status !== 503 ||
+      alreadyJson.code !== 'BROADCAST_AMBIGUOUS' ||
+      alreadyJson.signature !== tx22ExpectedSig ||
+      alreadyJson.broadcasted === false
+    ) {
+      throw new Error(
+        `Expected 503 BROADCAST_AMBIGUOUS on AlreadyProcessed, got ${resAlready.status} ${JSON.stringify(alreadyJson)}`,
+      )
+    }
+    // Round 8 regression: getGenesisHash JSON-RPC error on primary MUST fail over to fallback URL
+    let fallbackUsed = false
+    globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = String(url)
+      const rpcBody = JSON.parse(String(init?.body ?? '{}')) as { method?: string }
+      if (urlStr.includes('primary-genesis-err.example.invalid')) {
+        return new Response(
+          JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code: -32005, message: 'Node behind' } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      fallbackUsed = true
+      if (rpcBody.method === 'getGenesisHash') {
+        return new Response(
+          JSON.stringify({ jsonrpc: '2.0', id: 1, result: '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d' }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (rpcBody.method === 'getSignatureStatuses') {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            result: { value: [{ slot: 123_457, err: null, confirmationStatus: 'confirmed' }] },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', id: 1, result: tx22ExpectedSig }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }) as typeof fetch
+    const resFailover = await webWorker.fetch(
+      new Request('https://audren.xyz/api/rpc/send', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: 'https://audren.xyz',
+          'sec-fetch-site': 'same-origin',
+        },
+        body: JSON.stringify({ cluster: 'mainnet', transactionB64: Buffer.from(tx22).toString('base64') }),
+      }),
+      {
+        ...envWithDummyRpc,
+        MAINNET_RPC_URL: 'https://primary-genesis-err.example.invalid',
+        MAINNET_RPC_FALLBACK_URL: 'https://fallback-genesis-ok.example.invalid',
+      },
+    )
+    if (resFailover.status !== 200 || !fallbackUsed) {
+      throw new Error(
+        `Expected 200 failover when primary getGenesisHash returns JSON-RPC error, got ${resFailover.status} fallbackUsed=${fallbackUsed}`,
+      )
+    }
+    // Round 8 regression: explicit empty/null cluster MUST return 400 INVALID_CLUSTER
+    const resEmptyClusterQuery = await webWorker.fetch(
+      new Request('https://audren.xyz/api/rpc/blockhash?cluster=', { method: 'GET' }),
+      envWithDummyRpc,
+    )
+    const resNullClusterBody = await webWorker.fetch(
+      new Request('https://audren.xyz/api/rpc/send', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: 'https://audren.xyz',
+          'sec-fetch-site': 'same-origin',
+        },
+        body: JSON.stringify({ cluster: null, transactionB64: Buffer.from(tx22).toString('base64') }),
+      }),
+      envWithDummyRpc,
+    )
+    if (resEmptyClusterQuery.status !== 400 || resNullClusterBody.status !== 400) {
+      throw new Error(
+        `Expected 400 INVALID_CLUSTER for empty/null cluster, got query=${resEmptyClusterQuery.status} body=${resNullClusterBody.status}`,
+      )
+    }
+    // Wrong-cluster genesis hash MUST fail closed 503 RPC_CLUSTER_MISMATCH before sendTransaction
+    let sentOnMismatch = false
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const rpcBody = JSON.parse(String(init?.body ?? '{}')) as { method?: string }
+      if (rpcBody.method === 'getGenesisHash') {
+        return new Response(
+          JSON.stringify({ jsonrpc: '2.0', id: 1, result: 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG' }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (rpcBody.method === 'sendTransaction') sentOnMismatch = true
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: null }), { status: 200 })
+    }) as typeof fetch
+    const resMismatch = await webWorker.fetch(
+      new Request('https://audren.xyz/api/rpc/send', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: 'https://audren.xyz',
+          'sec-fetch-site': 'same-origin',
+        },
+        body: JSON.stringify({ cluster: 'mainnet', transactionB64: Buffer.from(tx22).toString('base64') }),
+      }),
+      { ...envWithDummyRpc, MAINNET_RPC_URL: 'https://wrong-cluster-rpc.example.invalid' },
+    )
+    const mismatchJson = (await resMismatch.json().catch(() => ({}))) as { code?: string }
+    if (resMismatch.status !== 503 || mismatchJson.code !== 'RPC_CLUSTER_MISMATCH' || sentOnMismatch) {
+      throw new Error(
+        `Expected 503 RPC_CLUSTER_MISMATCH with 0 broadcasts on wrong genesis, got ${resMismatch.status}/${mismatchJson.code} sent=${sentOnMismatch}`,
+      )
     }
   } finally {
     globalThis.fetch = origFetch
@@ -761,16 +894,18 @@ async function main() {
 
   const depIx = buildDepositInstruction({
     poolId: 0,
-    laneId: 0,
-    subPageSeq: 0n,
-    rootPageSeq: 0n,
-    memoPageSeq: 0n,
     depositor: blockedDepositor,
     nativeSol: true,
+    mint: WSOL_MINT,
+    sourceAccount: blockedDepositor,
+    vaultAta: wsolVaultAta,
+    tokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
     amount,
-    stealthOwner,
-    blinding,
-    memo,
+    userPre: frToBeBytes(userPre),
+    memo106: selfMemo.memoEntry,
+    bundleSeq: 0n,
+    subrootSeq: 0n,
+    memoSeq: 0n,
   })
   const depWire = compileKitV0Transaction({
     feePayer: blockedDepositor,
@@ -836,33 +971,40 @@ async function main() {
     throw new Error(`Expected fail-closed 503 SCREENING_UNAVAILABLE when snapshot missing, got ${unavailRes.status}`)
   }
 
-  // Regression: Tag 5 Transact (ASSET_MODE_PUBLIC) must screen `accounts[17]` (`relayer_fee_acc`) when relayerFeeAmount > 0
+  // Regression: Tag 0x14 Transact (ASSET_MODE_PUBLIC) must screen relayer_fee_acc when relayerFeeAmount > 0
   const cleanPayer = '3WzAUVNX5tm9gJWS2Y2Vg3wMnAtTm23fFX2jHaYy67bV'
   const cleanRecipient = 'H2JcTKgrP5Hqj7v2hTuz5u6Tt1VB8yrznotT62hhp3vY'
   const feeAccScreenIx = buildTransactInstruction({
     payer: cleanPayer,
     poolId: 0,
+    vkId: VK_ID_DEFAULT,
+    outputMask: 0,
+    kemMask: 0,
     rootRingKind: ROOT_RING_SLOT,
     rootRingIdx: 0,
-    outLaneId: 0,
-    outSubSeq: 0n,
-    outRootSeq: 0n,
-    outMemoSeq: 0n,
-    outNfSeq: 0n,
-    outputMask: 0,
-    assetMode: ASSET_MODE_PUBLIC,
-    unwrapWsol: true,
     proof192: new Uint8Array(192).fill(1),
     nf0: new Uint8Array(32).fill(2),
     nf1: new Uint8Array(32),
     cm0: new Uint8Array(32),
     cm1: new Uint8Array(32),
     cm2: new Uint8Array(32),
+    bInner: new Uint8Array(32),
     publicAmountOut: 1n,
     relayerFeeAmount: 100_000n,
-    recipient: cleanRecipient,
-    relayerFeeRecipient: blockedDepositor,
-    memosBytes: new Uint8Array(0),
+    memos: [],
+    bundleSeq: 0n,
+    siblingSeq: 0n,
+    subrootSeq: 0n,
+    memoSeq: 0n,
+    nfPageSeq: 0n,
+    publicOutflow: {
+      mint: WSOL_MINT,
+      vaultAta: wsolVaultAta,
+      tokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
+      recipient: cleanRecipient,
+      relayerFeeRecipient: blockedDepositor,
+      unwrapWsol: true,
+    },
   })
   const feeAccWire = compileKitV0Transaction({
     feePayer: cleanPayer,
@@ -886,45 +1028,56 @@ async function main() {
   )
   if (blockedFeeAccRes.status !== 403) {
     throw new Error(
-      `Expected opaque 403 POLICY_DENIED for blocked Tag 5 accounts[17] relayer_fee_acc, got ${blockedFeeAccRes.status}: ${await blockedFeeAccRes.text()}`,
+      `Expected opaque 403 POLICY_DENIED for blocked Tag 0x14 relayer_fee_acc, got ${blockedFeeAccRes.status}: ${await blockedFeeAccRes.text()}`,
     )
   }
 
-  // Regression: Tag 6 ExecViaEscrow post-simulation screening catches mid-CPI SPL account initialization to a sanctioned owner
+  // Regression: Tag 0x15 ExecViaEscrow post-simulation screening catches mid-CPI SPL account initialization to a sanctioned owner
   const execRouterProg = 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4'
   const execRouterAcc = '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P'
+  const usdcMintAddr = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+  const execEscrow0 = deriveEscrowPdaSync(0, 0, AUDREN_PROGRAM_ID).address
   const execIx = buildExecViaEscrowInstruction({
     payer: cleanPayer,
     poolId: 0,
-    rootRingKind: ROOT_RING_SLOT,
-    rootRingIdx: 0,
-    outLaneId: 0,
-    outSubSeq: 0n,
-    outRootSeq: 0n,
-    outMemoSeq: 0n,
-    outNfSeq: 0n,
+    vkId: VK_ID_DEFAULT,
     escrowShard: 0,
     changeMask: 0,
-    feeOnOutput: false,
+    options: { feeOnOutput: false },
+    rootRingKind: ROOT_RING_SLOT,
+    rootRingIdx: 0,
     proof192: new Uint8Array(192).fill(1),
     nf0: new Uint8Array(32).fill(3),
     nf1: new Uint8Array(32),
     cm0: new Uint8Array(32),
     cm1: new Uint8Array(32),
-    cm2: new Uint8Array(32),
-    inLeg: { mint: WSOL_MINT },
-    outLeg: { mint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v' },
+    execPre: new Uint8Array(32).fill(4),
+    outPre: new Uint8Array(32).fill(5),
+    rfdPre: new Uint8Array(32).fill(6),
     amountIn: 1_000_000n,
-    relayerFeeAmount: 0n,
     minAmountOut: 100n,
-    outStealthOwner: new Uint8Array(32).fill(4),
-    outBlinding: new Uint8Array(32).fill(5),
-    dynMemoHead: new Uint8Array(34).fill(6),
-    dynMemoMask: new Uint8Array(72).fill(7),
-    changeMemos: new Uint8Array(0),
-    routerProg: execRouterProg,
+    relayerFeeAmount: 0n,
+    outStealthOwner: dynSelf.stealthOwner,
+    outBlinding: dynSelf.blinding,
+    dynMemoHead: dynSelf.dynMemoHead,
+    dynMask72: dynSelf.dynMask72,
+    routerProgram: execRouterProg,
     routerIxData: new Uint8Array([1, 2, 3]),
     routerAccounts: [{ pubkey: execRouterAcc, isSigner: false, isWritable: true }],
+    changeMemos: [],
+    mintIn: WSOL_MINT,
+    vaultInAta: wsolVaultAta,
+    escrowInSlot: deriveAssociatedTokenAddressSync(execEscrow0, WSOL_MINT, CLASSIC_TOKEN_PROGRAM_ID).address,
+    tokenProgIn: CLASSIC_TOKEN_PROGRAM_ID,
+    mintOut: usdcMintAddr,
+    vaultOutAta: deriveAssociatedTokenAddressSync(vaultAuthPda, usdcMintAddr, CLASSIC_TOKEN_PROGRAM_ID).address,
+    escrowOutSlot: deriveAssociatedTokenAddressSync(execEscrow0, usdcMintAddr, CLASSIC_TOKEN_PROGRAM_ID).address,
+    tokenProgOut: CLASSIC_TOKEN_PROGRAM_ID,
+    bundleSeq: 0n,
+    siblingSeq: 0n,
+    subrootSeq: 0n,
+    memoSeq: 0n,
+    nfPageSeq: 0n,
   })
   const execWire = compileKitV0Transaction({
     feePayer: cleanPayer,
@@ -941,6 +1094,16 @@ async function main() {
   let postSimRpcSimulated = false
   globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
     const rpcReq = JSON.parse(String(init?.body ?? '{}')) as { method?: string }
+    if (rpcReq.method === 'getGenesisHash') {
+      return new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          result: '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }
     if (rpcReq.method === 'getMultipleAccounts') {
       // Account does not exist pre-simulation
       return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { value: [null] } }))
@@ -1084,6 +1247,13 @@ async function main() {
         typeof init?.body === 'string'
           ? (JSON.parse(init.body) as { method?: string; params?: unknown[] })
           : null
+      if (rpcBody?.method === 'getGenesisHash') {
+        return Response.json({
+          jsonrpc: '2.0',
+          id: 1,
+          result: '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d',
+        })
+      }
       const addrsLen =
         rpcBody?.method === 'getMultipleAccounts' && Array.isArray(rpcBody.params?.[0])
           ? rpcBody.params[0].length
@@ -1272,18 +1442,18 @@ async function main() {
     globalThis.fetch = origSwapFetch
   }
 
-  // Verify Web Vault IndexedDB AES-256-GCM nk-v2 KDF, domain separation, tamper checks,
-  // and strict fail-closed rejection of deleted legacy v1 (`viewSk`) envelopes.
+  // Verify Web Vault IndexedDB AES-256-GCM nk-pq1 KDF, domain separation, tamper checks,
+  // and strict fail-closed rejection of deleted legacy v1 envelopes.
   {
     const storeV2 = new CompactWalletStore(0)
-    const v2Json = storeV2.toJSON()
+    const v2Json = JSON.stringify(storeV2.toJSON())
     const v2Raw = await encryptCompactStoreEnvelope(keys, 'mainnet', 0, v2Json)
     const v2Parsed = JSON.parse(v2Raw) as { kdf?: string; iv: string; ct: string }
-    if (v2Parsed.kdf !== 'nk-v2') {
-      throw new Error(`Expected compact store v2 kdf="nk-v2", got ${String(v2Parsed.kdf)}`)
+    if (v2Parsed.kdf !== 'nk-pq1') {
+      throw new Error(`Expected compact store v2 kdf="nk-pq1", got ${String(v2Parsed.kdf)}`)
     }
 
-    // 1. Decrypts cleanly with nkBytes alone (even with viewSk omitted!)
+    // 1. Decrypts cleanly with nkBytes alone
     const decOk = await decryptCompactStoreEnvelope(
       { spendPkBytes: keys.spendPkBytes, nkBytes: keys.nkBytes },
       'mainnet',
@@ -1294,20 +1464,20 @@ async function main() {
       throw new Error('v2 CompactWalletStore envelope round-trip failed')
     }
 
-    // 2. Fails decryption when only viewSk is known (substituting viewSk for nkBytes)
-    let viewSkFailed = false
+    // 2. Fails decryption when substituting xwingSeed for nkBytes
+    let wrongKeyFailed = false
     try {
       await decryptCompactStoreEnvelope(
-        { spendPkBytes: keys.spendPkBytes, nkBytes: keys.viewSk },
+        { spendPkBytes: keys.spendPkBytes, nkBytes: keys.xwingSeed },
         'mainnet',
         0,
         v2Raw,
       )
     } catch {
-      viewSkFailed = true
+      wrongKeyFailed = true
     }
-    if (!viewSkFailed) {
-      throw new Error('v2 CompactWalletStore ciphertext MUST NOT decrypt with viewSk alone')
+    if (!wrongKeyFailed) {
+      throw new Error('v2 CompactWalletStore ciphertext MUST NOT decrypt with xwingSeed')
     }
 
     // 3. Domain separation: v2 store ciphertext MUST NOT decrypt as v2 mint-meta (and vice versa)
@@ -1321,7 +1491,7 @@ async function main() {
     }
     const v2MetaRaw = await encryptMintMetaEnvelope(keys, 'mainnet', 0, sampleMeta)
     const v2MetaParsed = JSON.parse(v2MetaRaw) as { v: number; kdf?: string; iv: string; ct: string }
-    if (v2MetaParsed.v !== 2 || v2MetaParsed.kdf !== 'nk-v2') {
+    if (v2MetaParsed.v !== 2 || v2MetaParsed.kdf !== 'nk-pq1') {
       throw new Error(`Expected mint meta v2 envelope, got ${v2MetaRaw}`)
     }
     let crossDomainFailed = false
@@ -1330,7 +1500,7 @@ async function main() {
         keys,
         'mainnet',
         0,
-        JSON.stringify({ v: 2, kdf: 'nk-v2', iv: v2Parsed.iv, ct: v2Parsed.ct }),
+        JSON.stringify({ v: 2, kdf: 'nk-pq1', iv: v2Parsed.iv, ct: v2Parsed.ct }),
       )
     } catch {
       crossDomainFailed = true
@@ -1362,7 +1532,7 @@ async function main() {
             keys,
             'mainnet',
             0,
-            JSON.stringify({ kdf: 'nk-v2', iv: v2Parsed.iv, ct: tamperedCtBytes.toString('base64') }),
+            JSON.stringify({ kdf: 'nk-pq1', iv: v2Parsed.iv, ct: tamperedCtBytes.toString('base64') }),
           ),
       },
       {
@@ -1376,13 +1546,13 @@ async function main() {
           ),
       },
       {
-        label: 'unknown kdf version',
+        label: 'legacy nk-v2 rejection',
         run: () =>
           decryptCompactStoreEnvelope(
             keys,
             'mainnet',
             0,
-            JSON.stringify({ kdf: 'nk-v99', iv: v2Parsed.iv, ct: v2Parsed.ct }),
+            JSON.stringify({ kdf: 'nk-v2', iv: v2Parsed.iv, ct: v2Parsed.ct }),
           ),
       },
       {
@@ -1422,7 +1592,7 @@ async function main() {
             keys,
             'mainnet',
             0,
-            JSON.stringify({ kdf: 'nk-v2', iv: v2MetaParsed.iv, ct: v2MetaParsed.ct }),
+            JSON.stringify({ kdf: 'nk-pq1', iv: v2MetaParsed.iv, ct: v2MetaParsed.ct }),
           ),
       },
       {
@@ -1432,7 +1602,7 @@ async function main() {
             keys,
             'mainnet',
             0,
-            JSON.stringify({ kdf: 'nk-v2', iv: Buffer.alloc(16, 1).toString('base64'), ct: v2Parsed.ct }),
+            JSON.stringify({ kdf: 'nk-pq1', iv: Buffer.alloc(16, 1).toString('base64'), ct: v2Parsed.ct }),
           ),
       },
     ]
@@ -1526,12 +1696,12 @@ async function main() {
       if (!threw) throw new Error(`Vault backup check MUST fail closed on ${bfc.label}`)
     }
 
-    // 5. Legacy v1 (`viewSk`) envelopes are strictly rejected (zero-legacy nk-v2 only); direct v2 save/load works cleanly
+    // 5. Legacy envelopes are strictly rejected (zero-legacy nk-pq1 only); direct v2 save/load works cleanly
     const enc = new TextEncoder()
     const v1Info = enc.encode('audren/v1/compact-store-key:mainnet:0')
-    const v1Pre = new Uint8Array(keys.viewSk.byteLength + v1Info.byteLength)
-    v1Pre.set(keys.viewSk, 0)
-    v1Pre.set(v1Info, keys.viewSk.byteLength)
+    const v1Pre = new Uint8Array(keys.xwingSeed.byteLength + v1Info.byteLength)
+    v1Pre.set(keys.xwingSeed, 0)
+    v1Pre.set(v1Info, keys.xwingSeed.byteLength)
     const v1Digest = new Uint8Array(await crypto.subtle.digest('SHA-256', v1Pre))
     const v1AesKey = await crypto.subtle.importKey('raw', v1Digest, 'AES-GCM', false, ['encrypt'])
     const v1Aad = new Uint8Array(keys.spendPkBytes)
@@ -1575,9 +1745,9 @@ async function main() {
       },
     }
     try {
-      const hashPre = enc.encode(`audren/v1/store-key:mainnet:0:local:${base58Encode(keys.spendPkBytes)}`)
+      const hashPre = enc.encode(`audren/pq1/store-key:mainnet:0:local:${base58Encode(keys.spendPkBytes)}`)
       const hashHex = Buffer.from(await crypto.subtle.digest('SHA-256', hashPre)).toString('hex')
-      const hashedKey = `audren_store_v2:mainnet:0:${hashHex}`
+      const hashedKey = `audren_pq1_store:mainnet:0:${hashHex}`
       const metaKey = `${hashedKey}:mints`
 
       memStorage.set(hashedKey, legacyStorePayload)
@@ -1597,8 +1767,8 @@ async function main() {
       await saveEncryptedMintMeta({ spendPkBytes: keys.spendPkBytes, nkBytes: keys.nkBytes }, 'mainnet', 0, sampleMeta, 'local')
       const reloadNoView = await loadEncryptedCompactStore({ spendPkBytes: keys.spendPkBytes, nkBytes: keys.nkBytes }, 'mainnet', 0, 'local')
       const reloadMetaNoView = await loadEncryptedMintMeta({ spendPkBytes: keys.spendPkBytes, nkBytes: keys.nkBytes }, 'mainnet', 0, 'local')
-      if (!reloadNoView || reloadNoView.toJSON() !== v2Json || reloadMetaNoView.EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v?.decimals !== 6) {
-        throw new Error('v2 save/load without viewSk failed')
+      if (!reloadNoView || JSON.stringify(reloadNoView.toJSON()) !== v2Json || reloadMetaNoView.EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v?.decimals !== 6) {
+        throw new Error('v2 save/load with nkBytes failed')
       }
     } finally {
       if (origWindow === undefined) {
@@ -1617,16 +1787,18 @@ async function main() {
     const testDepIx = audrenInstructionToSolana(
       buildDepositInstruction({
         poolId: 0,
-        laneId: 0,
-        subPageSeq: 0n,
-        rootPageSeq: 0n,
-        memoPageSeq: 0n,
         depositor: testFeePayer,
         nativeSol: true,
+        mint: WSOL_MINT,
+        sourceAccount: testFeePayer,
+        vaultAta: wsolVaultAta,
+        tokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
         amount,
-        stealthOwner,
-        blinding,
-        memo,
+        userPre: frToBeBytes(userPre),
+        memo106: selfMemo.memoEntry,
+        bundleSeq: 0n,
+        subrootSeq: 0n,
+        memoSeq: 0n,
       }),
     )
     const expectedWire = compileKitV0Transaction({
@@ -1728,6 +1900,12 @@ async function main() {
     try {
       globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
         const rpcBody = JSON.parse(String(init?.body ?? '{}')) as { method?: string }
+        if (rpcBody.method === 'getGenesisHash') {
+          return new Response(
+            JSON.stringify({ jsonrpc: '2.0', id: 1, result: '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d' }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
         if (rpcBody.method === 'getSignatureStatuses') {
           return new Response(
             JSON.stringify({
@@ -1739,7 +1917,11 @@ async function main() {
           )
         }
         return new Response(
-          JSON.stringify({ jsonrpc: '2.0', id: 1, result: '5LighthouseOkSig111111111111111111111111111' }),
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            result: base58Encode(phantomAdjustedWire.subarray(1, 65)),
+          }),
           { status: 200, headers: { 'content-type': 'application/json' } },
         )
       }) as typeof fetch
@@ -1762,9 +1944,9 @@ async function main() {
         throw new Error(`Expected 200 for Deposit + Phantom Lighthouse on /api/rpc/send, got ${lhRes.status}`)
       }
 
-      // Regression: Deposit with unsupported flag bit (0x40) MUST be rejected by /api/rpc/send
+      // Regression: Deposit with DEPOSIT_FLAG_NEXT_KEM without DEPOSIT_FLAG_KEM_CAPSULE MUST be rejected
       const badFlagDepData = new Uint8Array(testDepIx.data)
-      badFlagDepData[6] = 0x40
+      badFlagDepData[5] = DEPOSIT_FLAG_NEXT_KEM
       const badFlagWire = compileKitV0Transaction({
         feePayer: testFeePayer,
         recentBlockhash: '11111111111111111111111111111111',
@@ -1789,13 +1971,17 @@ async function main() {
         { ...dummyEnv, MAINNET_RPC_URL: 'https://rpc.example.invalid' },
       )
       const badFlagText = await badFlagRes.text()
-      if (badFlagRes.status !== 403 || !/Unsupported Deposit flags/i.test(badFlagText)) {
-        throw new Error(`Expected 403 Unsupported Deposit flags for 0x40, got ${badFlagRes.status}: ${badFlagText}`)
+      if (badFlagRes.status !== 403 || !/DEPOSIT_FLAG_NEXT_KEM/i.test(badFlagText)) {
+        throw new Error(`Expected 403 DEPOSIT_FLAG_NEXT_KEM error, got ${badFlagRes.status}: ${badFlagText}`)
       }
 
       // Regression: Deposit with mutually exclusive DEPOSIT_FLAG_SEPARATE_RENT_PAYER | DEPOSIT_FLAG_FEE_FROM_AMOUNT MUST be rejected
       const badComboDepData = new Uint8Array(testDepIx.data)
-      badComboDepData[6] = DEPOSIT_FLAG_SEPARATE_RENT_PAYER | DEPOSIT_FLAG_FEE_FROM_AMOUNT
+      badComboDepData[5] =
+        DEPOSIT_FLAG_NATIVE_SOL |
+        DEPOSIT_FLAG_DYNAMIC_MEMO |
+        DEPOSIT_FLAG_SEPARATE_RENT_PAYER |
+        DEPOSIT_FLAG_FEE_FROM_AMOUNT
       const badComboWire = compileKitV0Transaction({
         feePayer: testFeePayer,
         recentBlockhash: '11111111111111111111111111111111',
@@ -1827,10 +2013,9 @@ async function main() {
       }
 
       // Regression: Deposit with DEPOSIT_FLAG_SEPARATE_RENT_PAYER (0x10) has rent_payer at slot 14 (NOT a TransferHook account).
-      // High priority fee must NOT trigger external-CPI cap falsely, and screening MUST screen slot 14 as a non-hook signer.
       const rentPayerBytes = new Uint8Array(32).fill(0x9a)
       const sepRentDepData = new Uint8Array(testDepIx.data)
-      sepRentDepData[6] = DEPOSIT_FLAG_SEPARATE_RENT_PAYER
+      sepRentDepData[5] = DEPOSIT_FLAG_SEPARATE_RENT_PAYER | DEPOSIT_FLAG_NATIVE_SOL
       const sepRentAccounts = [
         ...testDepIx.accounts.slice(0, 14),
         { pubkey: rentPayerBytes, isSigner: true, isWritable: true },
@@ -1963,7 +2148,7 @@ async function main() {
         {
           programId: base58Decode(AUDREN_PROGRAM_ID),
           accounts: [],
-          data: Uint8Array.from([3, 0, 0, 0, 0]),
+          data: Uint8Array.from([TAG_DEPOSIT, 0, 0, 0, 0]),
         },
       ],
       computeUnitLimit: 300_000,
@@ -2033,8 +2218,100 @@ async function main() {
     }
   }
 
+  // Round 9 regressions:
+  // (a) Wrong-cluster genesis hash on READ routes (/api/rpc/accounts) MUST fail closed 503 RPC_CLUSTER_MISMATCH
+  // (b) All-URLs-failed-genesis on /api/rpc/send MUST return pre-broadcast broadcasted: false (NOT timedOut/pending)
+  {
+    const origFetchR9 = globalThis.fetch
+    try {
+      let readMethodCalledOnWrongCluster = false
+      globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+        const rpcBody = JSON.parse(String(init?.body ?? '{}')) as { method?: string }
+        if (rpcBody.method === 'getGenesisHash') {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              result: 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG', // Devnet genesis on Mainnet endpoint
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        readMethodCalledOnWrongCluster = true
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { value: [null] } }))
+      }) as typeof fetch
+      const readMismatchRes = await webWorker.fetch(
+        new Request('https://audren.xyz/api/rpc/accounts', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            origin: 'https://audren.xyz',
+            'sec-fetch-site': 'same-origin',
+          },
+          body: JSON.stringify({
+            cluster: 'mainnet',
+            addresses: [AUDREN_PROGRAM_ID],
+          }),
+        }),
+        { ...dummyEnv, MAINNET_RPC_URL: 'https://wrong-cluster-read-r9.example.invalid' },
+      )
+      const readMismatchJson = (await readMismatchRes.json()) as { code?: string }
+      if (
+        readMismatchRes.status !== 503 ||
+        readMismatchJson.code !== 'RPC_CLUSTER_MISMATCH' ||
+        readMethodCalledOnWrongCluster
+      ) {
+        throw new Error(
+          `Expected 503 RPC_CLUSTER_MISMATCH with 0 read calls on wrong genesis, got ${readMismatchRes.status}/${readMismatchJson.code} readCalled=${readMethodCalledOnWrongCluster}`,
+        )
+      }
+
+      let sendCalledWhenGenesisDown = false
+      globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+        const rpcBody = JSON.parse(String(init?.body ?? '{}')) as { method?: string }
+        if (rpcBody.method === 'getGenesisHash') {
+          return new Response('upstream down', { status: 503 })
+        }
+        sendCalledWhenGenesisDown = true
+        return new Response('unexpected', { status: 500 })
+      }) as typeof fetch
+      const preBroadcastRes = await webWorker.fetch(
+        new Request('https://audren.xyz/api/rpc/send', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            origin: 'https://audren.xyz',
+            'sec-fetch-site': 'same-origin',
+          },
+          body: JSON.stringify({
+            cluster: 'mainnet',
+            transactionB64: Buffer.from(v0Wire).toString('base64'),
+          }),
+        }),
+        { ...dummyEnv, MAINNET_RPC_URL: 'https://genesis-503-r9.example.invalid' },
+      )
+      const preBroadcastJson = (await preBroadcastRes.json()) as {
+        broadcasted?: boolean
+        timedOut?: boolean
+        code?: string
+      }
+      if (
+        preBroadcastRes.status !== 503 ||
+        preBroadcastJson.broadcasted !== false ||
+        preBroadcastJson.timedOut === true ||
+        sendCalledWhenGenesisDown
+      ) {
+        throw new Error(
+          `Expected 503 broadcasted:false (pre-broadcast) when genesis check fails on all URLs, got ${preBroadcastRes.status} ${JSON.stringify(preBroadcastJson)} sendCalled=${sendCalledWhenGenesisDown}`,
+        )
+      }
+    } finally {
+      globalThis.fetch = origFetchR9
+    }
+  }
+
   console.log(
-    `Audren v1.7.0 full crypto + GlobalRootHistory + Bech32m + Pool #0 ALT (${v0Wire.byteLength} B v0) + Worker CSRF/headers/OpenPage23/Layer1-Screening/Lighthouse/Kamino-DeFi/6-Aggregator-Router + VaultStorage-nkV2 + WASM prover audit PASSED (192 B Groth16 in ${ms} ms)`,
+    `Audren v2.0.0 full BLS12-381 + X-Wing + RedundantForest + Bech32m + Tx v1 (${v0Wire.byteLength} B) + Worker CSRF/headers/OpenPage22/Layer1-Screening/Lighthouse/Kamino-DeFi/6-Aggregator-Router + VaultStorage-nkPq1 + WASM prover audit PASSED (192 B BLS12-381 Groth16 in ${ms} ms)`,
   )
 }
 

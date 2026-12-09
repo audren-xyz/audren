@@ -63,67 +63,72 @@ kt_patches = [
     (
         "FfiAudrenKeys",
         '    override fun toString(): String =\n'
-        '        "FfiAudrenKeys(spendSk=<REDACTED>, spendPk=<32B>, nk=<REDACTED>, viewSk=<REDACTED>, viewPk=<32B>, address=$address)"\n',
+        '        "FfiAudrenKeys(spendSk=<REDACTED>, spendPk=<${spendPk.size}B>, nk=<REDACTED>, xwingSeed=<REDACTED>, xwingPk=<${xwingPk.size}B>, kemKeyHash=<${kemKeyHash.size}B>, shortAddress=$shortAddress, fullAddress=<${fullAddress.length}c>)"\n',
     ),
     (
         "FfiDefiSessionKeypair",
         '    override fun toString(): String =\n'
-        '        "FfiDefiSessionKeypair(sessionIndex=$sessionIndex, secretSeed=<REDACTED>, pubkeyB58=$pubkeyB58)"\n',
+        '        "FfiDefiSessionKeypair(protocolTag=$protocolTag, sessionNonce=$sessionNonce, secretKey=<REDACTED>, pubkeyB58=$pubkeyB58)"\n',
     ),
     (
         "FfiFullViewingKey",
         '    override fun toString(): String =\n'
-        '        "FfiFullViewingKey(spendPk=<32B>, nk=<REDACTED>, viewSk=<REDACTED>, viewPk=<32B>)"\n',
+        '        "FfiFullViewingKey(spendPk=<${spendPk.size}B>, nk=<REDACTED>, xwingSeed=<REDACTED>)"\n',
+    ),
+    (
+        "FfiXWingEncapResult",
+        '    override fun toString(): String =\n'
+        '        "FfiXWingEncapResult(sharedSecret=<REDACTED>, ciphertext=<${ciphertext.size}B>, kemId=<${kemId.size}B>)"\n',
     ),
     (
         "FfiProveHoldingsParams",
         '    override fun toString(): String =\n'
-        '        "FfiProveHoldingsParams(spendSk=<REDACTED>, storeJson=<REDACTED>, rootHistoryAccountData=<${rootHistoryAccountData.size}B>, programId=$programId, poolId=$poolId, mint=$mint, minThreshold=$minThreshold, verifierDomain=$verifierDomain, expiresAtUnix=$expiresAtUnix, omitNf1=$omitNf1, maxSubProofs=$maxSubProofs)"\n',
+        '        "FfiProveHoldingsParams(spendSk=<REDACTED>, storeJson=<REDACTED>, treeAccountData=<${treeAccountData.size}B>, rootsAccountData=<${rootsAccountData.size}B>, programId=$programId, mint=$mint, minThreshold=$minThreshold, verifierDomain=$verifierDomain, expiresAtUnix=$expiresAtUnix, maxSubProofs=$maxSubProofs)"\n',
     ),
     (
-        "FfiEncryptedMemo",
+        "FfiEncryptedXWingMemo",
         '    override fun toString(): String =\n'
-        '        "FfiEncryptedMemo(tweak=<REDACTED>, blinding=<REDACTED>, stealthOwner=<${stealthOwner.size}B>, commitment=<${commitment.size}B>, memo106=<${memo106.size}B>)"\n',
+        '        "FfiEncryptedXWingMemo(memoEntry=<${memoEntry.size}B>, kemCt=<${kemCt.size}B>, stealthOwner=<${stealthOwner.size}B>, tweak=<REDACTED>, blinding=<REDACTED>)"\n',
+    ),
+    (
+        "FfiEncryptedSelfMemo",
+        '    override fun toString(): String =\n'
+        '        "FfiEncryptedSelfMemo(memoEntry=<${memoEntry.size}B>, stealthOwner=<${stealthOwner.size}B>, tweak=<REDACTED>, blinding=<REDACTED>)"\n',
     ),
     (
         "FfiDynamicMemoPrep",
         '    override fun toString(): String =\n'
-        '        "FfiDynamicMemoPrep(tweak=<REDACTED>, blinding=<REDACTED>, dynHead34=<${dynHead34.size}B>, dynMask72=<REDACTED>)"\n',
-    ),
-    (
-        "FfiDynamicDepositPrep",
-        '    override fun toString(): String =\n'
-        '        "FfiDynamicDepositPrep(stealthOwner=<${stealthOwner.size}B>, blinding=<REDACTED>, dynMemoHead34=<${dynMemoHead34.size}B>, dynMask72=<REDACTED>, dynamicMemoInput106=<REDACTED>)"\n',
+        '        "FfiDynamicMemoPrep(dynMemoHead=<${dynMemoHead.size}B>, dynMask72=<REDACTED>, memoInput106=<REDACTED>, kemCt=<${kemCt?.size ?: 0}B>, stealthOwner=<${stealthOwner.size}B>, userPre=<${userPre.size}B>, tweak=<REDACTED>, blinding=<REDACTED>)"\n',
     ),
     (
         "FfiDecryptedMemo",
         '    override fun toString(): String =\n'
-        '        "FfiDecryptedMemo(tweak=<REDACTED>, blinding=<REDACTED>, amount=$amount, mint=<${mint.size}B>, memoVersion=$memoVersion, memoFlags=$memoFlags, isDynamic=$isDynamic)"\n',
+        '        "FfiDecryptedMemo(stealthOwner=<${stealthOwner.size}B>, tweak=<REDACTED>, blinding=<REDACTED>, amount=$amount, mint=<${mint.size}B>, isDynamic=$isDynamic, isRefund=$isRefund)"\n',
+    ),
+    (
+        "FfiSelectiveDisclosureProof",
+        '    override fun toString(): String =\n'
+        '        "FfiSelectiveDisclosureProof(recipientSpendPk=<${recipientSpendPk.size}B>, mint=<${mint.size}B>, amount=$amount, tweak=<REDACTED>, effectiveBlinding=<REDACTED>, commitment=<${commitment.size}B>, bundleIndex=$bundleIndex, slotInBundle=$slotInBundle)"\n',
     ),
     (
         "FfiDepositParams",
         '    override fun toString(): String =\n'
-        '        "FfiDepositParams(programId=$programId, depositor=$depositor, poolId=$poolId, mint=$mint, laneId=$laneId, amount=$amount, blinding=<REDACTED>, memo106=<${memo106.size}B>)"\n',
+        '        "FfiDepositParams(programId=$programId, depositor=$depositor, poolId=$poolId, mint=$mint, amount=$amount, userPre=<${userPre.size}B>, memo106=<REDACTED>)"\n',
     ),
     (
         "FfiExecCtxHashParams",
         '    override fun toString(): String =\n'
-        '        "FfiExecCtxHashParams(programId=$programId, poolId=$poolId, outLaneId=$outLaneId, escrowShard=$escrowShard, amountIn=$amountIn, minAmountOut=$minAmountOut, outBlinding=<REDACTED>, dynMask72=<REDACTED>, routerProg=$routerProg)"\n',
+        '        "FfiExecCtxHashParams(programId=$programId, poolId=$poolId, escrowShard=$escrowShard, amountIn=$amountIn, minAmountOut=$minAmountOut, outBlinding=<REDACTED>, rfdBlinding=<REDACTED>, dynMask72=<REDACTED>, routerProg=$routerProg)"\n',
     ),
     (
         "FfiExecViaEscrowParams",
         '    override fun toString(): String =\n'
-        '        "FfiExecViaEscrowParams(programId=$programId, payer=$payer, poolId=$poolId, outLaneId=$outLaneId, escrowShard=$escrowShard, amountIn=$amountIn, minAmountOut=$minAmountOut, outBlinding=<REDACTED>, dynMask72=<REDACTED>, routerProg=$routerProg)"\n',
+        '        "FfiExecViaEscrowParams(programId=$programId, payer=$payer, poolId=$poolId, escrowShard=$escrowShard, amountIn=$amountIn, minAmountOut=$minAmountOut, outBlinding=<REDACTED>, dynMask72=<REDACTED>, routerProg=$routerProg)"\n',
     ),
     (
-        "FfiIngestLanePagesResult",
+        "FfiStoreMutationResult",
         '    override fun toString(): String =\n'
-        '        "FfiIngestLanePagesResult(storeJson=<REDACTED>, discoveredCount=$discoveredCount)"\n',
-    ),
-    (
-        "FfiIngestNullifierPagesResult",
-        '    override fun toString(): String =\n'
-        '        "FfiIngestNullifierPagesResult(storeJson=<REDACTED>, newlySpentCount=$newlySpentCount)"\n',
+        '        "FfiStoreMutationResult(storeJson=<REDACTED>, count=$count)"\n',
     ),
     (
         "FfiJoinSplitOutputSpec",
@@ -133,32 +138,32 @@ kt_patches = [
     (
         "FfiProveJoinSplitFromStoreParams",
         '    override fun toString(): String =\n'
-        '        "FfiProveJoinSplitFromStoreParams(spendSk=<REDACTED>, storeJson=<REDACTED>, inputNotesCount=${inputNotes.size}, outputsCount=${outputs.size}, publicAssetMint=$publicAssetMint, publicAmountOut=$publicAmountOut, relayerFeeAmount=$relayerFeeAmount, omitNf1=$omitNf1, seed32=<REDACTED>)"\n',
+        '        "FfiProveJoinSplitFromStoreParams(spendSk=<REDACTED>, storeJson=<REDACTED>, inputCoordsCount=${inputCoords.size}, outputsCount=${outputs.size}, txAssetMint=$txAssetMint, publicAssetMint=$publicAssetMint, publicAmountOut=$publicAmountOut, relayerFeeAmount=$relayerFeeAmount, omitNf1=$omitNf1, execOutBlinding=<REDACTED>, execRfdBlinding=<REDACTED>)"\n',
     ),
     (
         "FfiEncodeBearerNoteParams",
         '    override fun toString(): String =\n'
-        '        "FfiEncodeBearerNoteParams(network=$network, poolId=$poolId, laneId=$laneId, leafIndex=$leafIndex, secret=<REDACTED>)"\n',
+        '        "FfiEncodeBearerNoteParams(network=$network, poolId=$poolId, bundleIndex=$bundleIndex, memoIndex=$memoIndex, secret=<REDACTED>)"\n',
     ),
     (
         "FfiDecodedBearerNote",
         '    override fun toString(): String =\n'
-        '        "FfiDecodedBearerNote(token=<REDACTED>, version=$version, network=$network, poolId=$poolId, laneId=$laneId, leafIndex=$leafIndex, secret=<REDACTED>)"\n',
+        '        "FfiDecodedBearerNote(version=$version, network=$network, poolId=$poolId, bundleIndex=$bundleIndex, memoIndex=$memoIndex, secret=<REDACTED>, shortAddress=$shortAddress)"\n',
     ),
     (
         "FfiPreparedBearerNote",
         '    override fun toString(): String =\n'
-        '        "FfiPreparedBearerNote(stealthOwner=<${stealthOwner.size}B>, tweak=<REDACTED>, blinding=<REDACTED>, commitment=<${commitment.size}B>, memo106=<${memo106.size}B>, amount=$amount, mint=<${mint.size}B>)"\n',
+        '        "FfiPreparedBearerNote(stealthOwner=<${stealthOwner.size}B>, tweak=<REDACTED>, blinding=<REDACTED>, userPre=<${userPre.size}B>, memoEntry=<${memoEntry.size}B>, amount=$amount, mint=<${mint.size}B>)"\n',
     ),
     (
         "FfiPreparedDynamicBearerDeposit",
         '    override fun toString(): String =\n'
-        '        "FfiPreparedDynamicBearerDeposit(stealthOwner=<${stealthOwner.size}B>, tweak=<REDACTED>, blinding=<REDACTED>, dynMemoHead34=<${dynMemoHead34.size}B>, dynMask72=<REDACTED>, dynamicMemoInput106=<REDACTED>)"\n',
+        '        "FfiPreparedDynamicBearerDeposit(stealthOwner=<${stealthOwner.size}B>, tweak=<REDACTED>, blinding=<REDACTED>, userPre=<${userPre.size}B>, dynMemoHead=<${dynMemoHead.size}B>, dynMask72=<REDACTED>, memoInput106=<REDACTED>)"\n',
     ),
     (
         "FfiInspectedBearerNote",
         '    override fun toString(): String =\n'
-        '        "FfiInspectedBearerNote(status=$status, network=$network, poolId=$poolId, laneId=$laneId, leafIndex=$leafIndex, mintB58=$mintB58, amount=$amount, paymentIdDisplay=$paymentIdDisplay, isDynamic=$isDynamic, nullifierPda=$nullifierPda, tweak=<REDACTED>, blinding=<REDACTED>)"\n',
+        '        "FfiInspectedBearerNote(status=$status, network=$network, poolId=$poolId, bundleIndex=$bundleIndex, slotInBundle=$slotInBundle, mintB58=$mintB58, amount=$amount, paymentIdDisplay=$paymentIdDisplay, isDynamic=$isDynamic, nullifierPda=$nullifierPda, tweak=<REDACTED>, blinding=<REDACTED>, ownedNoteJson=<REDACTED>)"\n',
     ),
 ]
 for cls, override_code in kt_patches:
@@ -180,91 +185,98 @@ swift_redaction = """
 // Secret-redacted string descriptions for sensitive key material (re-applied by scripts/build-mobile-sdks.sh)
 extension FfiAudrenKeys: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String {
-        "FfiAudrenKeys(spendSk=<REDACTED>, spendPk=<32B>, nk=<REDACTED>, viewSk=<REDACTED>, viewPk=<32B>, address=\\(address))"
+        "FfiAudrenKeys(spendSk=<REDACTED>, spendPk=<\\(spendPk.count)B>, nk=<REDACTED>, xwingSeed=<REDACTED>, xwingPk=<\\(xwingPk.count)B>, kemKeyHash=<\\(kemKeyHash.count)B>, shortAddress=\\(shortAddress), fullAddress=<\\(fullAddress.count)c>)"
     }
     public var debugDescription: String { description }
 }
 
 extension FfiDefiSessionKeypair: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String {
-        "FfiDefiSessionKeypair(sessionIndex=\\(sessionIndex), secretSeed=<REDACTED>, pubkeyB58=\\(pubkeyB58))"
+        "FfiDefiSessionKeypair(protocolTag=\\(protocolTag), sessionNonce=\\(sessionNonce), secretKey=<REDACTED>, pubkeyB58=\\(pubkeyB58))"
     }
     public var debugDescription: String { description }
 }
 
 extension FfiFullViewingKey: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String {
-        "FfiFullViewingKey(spendPk=<32B>, nk=<REDACTED>, viewSk=<REDACTED>, viewPk=<32B>)"
+        "FfiFullViewingKey(spendPk=<\\(spendPk.count)B>, nk=<REDACTED>, xwingSeed=<REDACTED>)"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiXWingEncapResult: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiXWingEncapResult(sharedSecret=<REDACTED>, ciphertext=<\\(ciphertext.count)B>, kemId=<\\(kemId.count)B>)"
     }
     public var debugDescription: String { description }
 }
 
 extension FfiProveHoldingsParams: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String {
-        "FfiProveHoldingsParams(spendSk=<REDACTED>, storeJson=<REDACTED>, rootHistoryAccountData=<\\(rootHistoryAccountData.count)B>, programId=\\(String(describing: programId)), poolId=\\(poolId), mint=\\(mint), minThreshold=\\(minThreshold), verifierDomain=\\(verifierDomain), expiresAtUnix=\\(String(describing: expiresAtUnix)), omitNf1=\\(omitNf1), maxSubProofs=\\(maxSubProofs))"
+        "FfiProveHoldingsParams(spendSk=<REDACTED>, storeJson=<REDACTED>, treeAccountData=<\\(treeAccountData.count)B>, rootsAccountData=<\\(rootsAccountData.count)B>, programId=\\(String(describing: programId)), mint=\\(mint), minThreshold=\\(minThreshold), verifierDomain=\\(verifierDomain), expiresAtUnix=\\(expiresAtUnix), maxSubProofs=\\(maxSubProofs))"
     }
     public var debugDescription: String { description }
 }
 
-extension FfiEncryptedMemo: CustomStringConvertible, CustomDebugStringConvertible {
+extension FfiEncryptedXWingMemo: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String {
-        "FfiEncryptedMemo(tweak=<REDACTED>, blinding=<REDACTED>, stealthOwner=<\\(stealthOwner.count)B>, commitment=<\\(commitment.count)B>, memo106=<\\(memo106.count)B>)"
+        "FfiEncryptedXWingMemo(memoEntry=<\\(memoEntry.count)B>, kemCt=<\\(kemCt.count)B>, stealthOwner=<\\(stealthOwner.count)B>, tweak=<REDACTED>, blinding=<REDACTED>)"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiEncryptedSelfMemo: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiEncryptedSelfMemo(memoEntry=<\\(memoEntry.count)B>, stealthOwner=<\\(stealthOwner.count)B>, tweak=<REDACTED>, blinding=<REDACTED>)"
     }
     public var debugDescription: String { description }
 }
 
 extension FfiDynamicMemoPrep: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String {
-        "FfiDynamicMemoPrep(tweak=<REDACTED>, blinding=<REDACTED>, dynHead34=<\\(dynHead34.count)B>, dynMask72=<REDACTED>)"
-    }
-    public var debugDescription: String { description }
-}
-
-extension FfiDynamicDepositPrep: CustomStringConvertible, CustomDebugStringConvertible {
-    public var description: String {
-        "FfiDynamicDepositPrep(stealthOwner=<\\(stealthOwner.count)B>, blinding=<REDACTED>, dynMemoHead34=<\\(dynMemoHead34.count)B>, dynMask72=<REDACTED>, dynamicMemoInput106=<REDACTED>)"
+        "FfiDynamicMemoPrep(dynMemoHead=<\\(dynMemoHead.count)B>, dynMask72=<REDACTED>, memoInput106=<REDACTED>, kemCt=<\\(kemCt?.count ?? 0)B>, stealthOwner=<\\(stealthOwner.count)B>, userPre=<\\(userPre.count)B>, tweak=<REDACTED>, blinding=<REDACTED>)"
     }
     public var debugDescription: String { description }
 }
 
 extension FfiDecryptedMemo: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String {
-        "FfiDecryptedMemo(tweak=<REDACTED>, blinding=<REDACTED>, amount=\\(amount), mint=<\\(mint.count)B>, memoVersion=\\(memoVersion), memoFlags=\\(memoFlags), isDynamic=\\(isDynamic))"
+        "FfiDecryptedMemo(stealthOwner=<\\(stealthOwner.count)B>, tweak=<REDACTED>, blinding=<REDACTED>, amount=\\(amount), mint=<\\(mint.count)B>, isDynamic=\\(isDynamic), isRefund=\\(isRefund))"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiSelectiveDisclosureProof: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiSelectiveDisclosureProof(recipientSpendPk=<\\(recipientSpendPk.count)B>, mint=<\\(mint.count)B>, amount=\\(amount), tweak=<REDACTED>, effectiveBlinding=<REDACTED>, commitment=<\\(commitment.count)B>, bundleIndex=\\(bundleIndex), slotInBundle=\\(slotInBundle))"
     }
     public var debugDescription: String { description }
 }
 
 extension FfiDepositParams: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String {
-        "FfiDepositParams(programId=\\(programId), depositor=\\(depositor), poolId=\\(poolId), mint=\\(mint), laneId=\\(laneId), amount=\\(amount), blinding=<REDACTED>, memo106=<\\(memo106.count)B>)"
+        "FfiDepositParams(programId=\\(programId), depositor=\\(depositor), poolId=\\(poolId), mint=\\(mint), amount=\\(amount), userPre=<\\(userPre.count)B>, memo106=<REDACTED>)"
     }
     public var debugDescription: String { description }
 }
 
 extension FfiExecCtxHashParams: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String {
-        "FfiExecCtxHashParams(programId=\\(programId), poolId=\\(poolId), outLaneId=\\(outLaneId), escrowShard=\\(escrowShard), amountIn=\\(amountIn), minAmountOut=\\(minAmountOut), outBlinding=<REDACTED>, dynMask72=<REDACTED>, routerProg=\\(routerProg))"
+        "FfiExecCtxHashParams(programId=\\(programId), poolId=\\(poolId), escrowShard=\\(escrowShard), amountIn=\\(amountIn), minAmountOut=\\(minAmountOut), outBlinding=<REDACTED>, rfdBlinding=<REDACTED>, dynMask72=<REDACTED>, routerProg=\\(routerProg))"
     }
     public var debugDescription: String { description }
 }
 
 extension FfiExecViaEscrowParams: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String {
-        "FfiExecViaEscrowParams(programId=\\(programId), payer=\\(payer), poolId=\\(poolId), outLaneId=\\(outLaneId), escrowShard=\\(escrowShard), amountIn=\\(amountIn), minAmountOut=\\(minAmountOut), outBlinding=<REDACTED>, dynMask72=<REDACTED>, routerProg=\\(routerProg))"
+        "FfiExecViaEscrowParams(programId=\\(programId), payer=\\(payer), poolId=\\(poolId), escrowShard=\\(escrowShard), amountIn=\\(amountIn), minAmountOut=\\(minAmountOut), outBlinding=<REDACTED>, dynMask72=<REDACTED>, routerProg=\\(routerProg))"
     }
     public var debugDescription: String { description }
 }
 
-extension FfiIngestLanePagesResult: CustomStringConvertible, CustomDebugStringConvertible {
+extension FfiStoreMutationResult: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String {
-        "FfiIngestLanePagesResult(storeJson=<REDACTED>, discoveredCount=\\(discoveredCount))"
-    }
-    public var debugDescription: String { description }
-}
-
-extension FfiIngestNullifierPagesResult: CustomStringConvertible, CustomDebugStringConvertible {
-    public var description: String {
-        "FfiIngestNullifierPagesResult(storeJson=<REDACTED>, newlySpentCount=\\(newlySpentCount))"
+        "FfiStoreMutationResult(storeJson=<REDACTED>, count=\\(count))"
     }
     public var debugDescription: String { description }
 }
@@ -278,42 +290,42 @@ extension FfiJoinSplitOutputSpec: CustomStringConvertible, CustomDebugStringConv
 
 extension FfiProveJoinSplitFromStoreParams: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String {
-        "FfiProveJoinSplitFromStoreParams(spendSk=<REDACTED>, storeJson=<REDACTED>, inputNotesCount=\\(inputNotes.count), outputsCount=\\(outputs.count), publicAssetMint=\\(String(describing: publicAssetMint)), publicAmountOut=\\(publicAmountOut), relayerFeeAmount=\\(relayerFeeAmount), omitNf1=\\(omitNf1), seed32=<REDACTED>)"
+        "FfiProveJoinSplitFromStoreParams(spendSk=<REDACTED>, storeJson=<REDACTED>, inputCoordsCount=\\(inputCoords.count), outputsCount=\\(outputs.count), txAssetMint=\\(txAssetMint), publicAssetMint=\\(String(describing: publicAssetMint)), publicAmountOut=\\(publicAmountOut), relayerFeeAmount=\\(relayerFeeAmount), omitNf1=\\(omitNf1), execOutBlinding=<REDACTED>, execRfdBlinding=<REDACTED>)"
     }
     public var debugDescription: String { description }
 }
 
 extension FfiEncodeBearerNoteParams: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String {
-        "FfiEncodeBearerNoteParams(network=\\(network), poolId=\\(poolId), laneId=\\(laneId), leafIndex=\\(leafIndex), secret=<REDACTED>)"
+        "FfiEncodeBearerNoteParams(network=\\(network), poolId=\\(poolId), bundleIndex=\\(bundleIndex), memoIndex=\\(memoIndex), secret=<REDACTED>)"
     }
     public var debugDescription: String { description }
 }
 
 extension FfiDecodedBearerNote: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String {
-        "FfiDecodedBearerNote(token=<REDACTED>, version=\\(version), network=\\(network), poolId=\\(poolId), laneId=\\(laneId), leafIndex=\\(leafIndex), secret=<REDACTED>)"
+        "FfiDecodedBearerNote(version=\\(version), network=\\(network), poolId=\\(poolId), bundleIndex=\\(bundleIndex), memoIndex=\\(memoIndex), secret=<REDACTED>, shortAddress=\\(shortAddress))"
     }
     public var debugDescription: String { description }
 }
 
 extension FfiPreparedBearerNote: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String {
-        "FfiPreparedBearerNote(stealthOwner=<\\(stealthOwner.count)B>, tweak=<REDACTED>, blinding=<REDACTED>, commitment=<\\(commitment.count)B>, memo106=<\\(memo106.count)B>, amount=\\(amount), mint=<\\(mint.count)B>)"
+        "FfiPreparedBearerNote(stealthOwner=<\\(stealthOwner.count)B>, tweak=<REDACTED>, blinding=<REDACTED>, userPre=<\\(userPre.count)B>, memoEntry=<\\(memoEntry.count)B>, amount=\\(amount), mint=<\\(mint.count)B>)"
     }
     public var debugDescription: String { description }
 }
 
 extension FfiPreparedDynamicBearerDeposit: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String {
-        "FfiPreparedDynamicBearerDeposit(stealthOwner=<\\(stealthOwner.count)B>, tweak=<REDACTED>, blinding=<REDACTED>, dynMemoHead34=<\\(dynMemoHead34.count)B>, dynMask72=<REDACTED>, dynamicMemoInput106=<REDACTED>)"
+        "FfiPreparedDynamicBearerDeposit(stealthOwner=<\\(stealthOwner.count)B>, tweak=<REDACTED>, blinding=<REDACTED>, userPre=<\\(userPre.count)B>, dynMemoHead=<\\(dynMemoHead.count)B>, dynMask72=<REDACTED>, memoInput106=<REDACTED>)"
     }
     public var debugDescription: String { description }
 }
 
 extension FfiInspectedBearerNote: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String {
-        "FfiInspectedBearerNote(status=\\(status), network=\\(network), poolId=\\(poolId), laneId=\\(laneId), leafIndex=\\(leafIndex), mintB58=\\(mintB58), amount=\\(amount), paymentIdDisplay=\\(String(describing: paymentIdDisplay)), isDynamic=\\(isDynamic), nullifierPda=\\(nullifierPda), tweak=<REDACTED>, blinding=<REDACTED>)"
+        "FfiInspectedBearerNote(status=\\(status), network=\\(network), poolId=\\(poolId), bundleIndex=\\(bundleIndex), slotInBundle=\\(slotInBundle), mintB58=\\(mintB58), amount=\\(amount), paymentIdDisplay=\\(String(describing: paymentIdDisplay)), isDynamic=\\(isDynamic), nullifierPda=\\(nullifierPda), tweak=<REDACTED>, blinding=<REDACTED>, ownedNoteJson=<REDACTED>)"
     }
     public var debugDescription: String { description }
 }

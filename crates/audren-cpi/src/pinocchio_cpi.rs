@@ -1,19 +1,21 @@
-//! Zero-allocation `pinocchio` CPI wrappers, canonical PDA derivation helpers, and on-chain
-//! `RootCheckpoint` verifier for calling Audren from Solana sBPFv3 programs.
+//! Zero-allocation `pinocchio` CPI wrappers, all 18 canonical `audren_pq1_*` PDA derivation helpers,
+//! and on-chain `RootCheckpoint` verifier for calling Audren v2 (`H = 26` unified global pool)
+//! from Solana sBPFv3 programs.
 
 use core::mem::MaybeUninit;
 
 use audren_core::{
     instruction::{
-        ARCHIVE_ROOT_WIRE_LEN, ASSET_MODE_PRIVATE, ASSET_MODE_PUBLIC, DEPOSIT_FLAG_DYNAMIC_MEMO,
-        DEPOSIT_FLAG_FEE_FROM_AMOUNT, DEPOSIT_FLAG_NATIVE_SOL, DEPOSIT_FLAG_SEPARATE_RENT_PAYER,
-        OPEN_PAGE_WIRE_LEN, WITHDRAW_FLAG_UNWRAP_WSOL,
+        ARCHIVE_ROOT_WIRE_LEN, ASSET_MODE_PRIVATE, ASSET_MODE_PUBLIC, OPEN_PAGE_WIRE_LEN,
+        REGISTER_KEM_KEY_WIRE_LEN, TRANSACT_FLAG_NEXT_BUNDLE, TRANSACT_FLAG_NEXT_KEM,
+        TRANSACT_FLAG_NEXT_MEMO, TRANSACT_FLAG_NEXT_NF, TRANSACT_FLAG_NEXT_SIBLING,
+        WITHDRAW_FLAG_UNWRAP_WSOL,
     },
     layout::{RootCheckpoint, MEMO_ENTRY_WIRE_LEN},
-    AudrenError, ASSOCIATED_TOKEN_PROGRAM_ID, ESCROW_SEED, GUARDIAN_SEED, LANE_RENT_SEED,
-    LANE_SEED, MEMO_SEED, NF_PAGE_SEED, NULLIFIER_SEED, POOL_SEED, ROOTS_SEED,
-    ROOT_CHECKPOINT_SEED, SUBROOT_SEED, SUBTREE_SEED, UNWRAP_SEED, VAULT_AUTH_SEED,
-    VAULT_GUARD_SEED,
+    AudrenError, ASSOCIATED_TOKEN_PROGRAM_ID, BUNDLE_SEED, ESCROW_SEED, GUARDIAN_SEED,
+    KEM_KEY_SEED, KEM_SEED, MEMO_SEED, NF_PAGE_SEED, NULLIFIER_SEED, POOL_SEED, RENT_VAULT_SEED,
+    ROOTS_SEED, ROOT_CHECKPOINT_SEED, SIBLING_SEED, SUBROOT_SEED, TREE_SEED, UNWRAP_SEED,
+    VAULT_AUTH_SEED, VAULT_GUARD_SEED, XWING_CT_LEN, XWING_PK_LEN,
 };
 use pinocchio::{
     cpi::{invoke_signed, invoke_signed_unchecked, CpiAccount, Signer},
@@ -23,8 +25,9 @@ use pinocchio::{
 };
 
 use crate::wire::{
-    encode_archive_root_data, encode_deposit_data, encode_open_page_data, encode_transact_data,
-    DepositFlags, TransactWireParams, DEPOSIT_WIRE_LEN, TRANSACT_MAX_WIRE_LEN,
+    encode_archive_root_data, encode_deposit_data, encode_open_page_data,
+    encode_register_kem_key_data, encode_transact_data, DepositFlags, TransactWireParams,
+    DEPOSIT_MAX_WIRE_LEN, TRANSACT_MAX_WIRE_LEN,
 };
 
 /// Maximum CPI accounts supported by stack-allocated `deposit` / `transact` CPI helpers.
@@ -37,7 +40,7 @@ pub const AUDREN_PROGRAM_ADDRESS: Address = Address::new_from_array(audren_core:
 pub const ATA_PROGRAM_ADDRESS: Address = Address::new_from_array(ASSOCIATED_TOKEN_PROGRAM_ID);
 
 // =============================================================================
-// Canonical 15 PDA derivation helpers + canonical ATA
+// Canonical 18 `audren_pq1_*` PDA derivation helpers + canonical ATA
 // =============================================================================
 
 #[inline]
@@ -51,43 +54,37 @@ pub fn vault_auth_pda(program_id: &Address, pool_id: u32) -> (Address, u8) {
 }
 
 #[inline]
-pub fn lane_pda(program_id: &Address, pool_id: u32, lane_id: u8) -> (Address, u8) {
-    Address::find_program_address(&[LANE_SEED, &pool_id.to_le_bytes(), &[lane_id]], program_id)
+pub fn tree_pda(program_id: &Address, pool_id: u32) -> (Address, u8) {
+    Address::find_program_address(&[TREE_SEED, &pool_id.to_le_bytes()], program_id)
 }
 
 #[inline]
-pub fn lane_rent_pda(program_id: &Address, pool_id: u32, lane_id: u8) -> (Address, u8) {
+pub fn rent_vault_pda(program_id: &Address, pool_id: u32) -> (Address, u8) {
+    Address::find_program_address(&[RENT_VAULT_SEED, &pool_id.to_le_bytes()], program_id)
+}
+
+#[inline]
+pub fn bundle_pda(program_id: &Address, pool_id: u32, page_seq: u64) -> (Address, u8) {
     Address::find_program_address(
-        &[LANE_RENT_SEED, &pool_id.to_le_bytes(), &[lane_id]],
+        &[BUNDLE_SEED, &pool_id.to_le_bytes(), &page_seq.to_le_bytes()],
         program_id,
     )
 }
 
 #[inline]
-pub fn subtree_pda(program_id: &Address, pool_id: u32, lane_id: u8, page_seq: u64) -> (Address, u8) {
+pub fn sibling_pda(program_id: &Address, pool_id: u32, page_seq: u64) -> (Address, u8) {
     Address::find_program_address(
-        &[
-            SUBTREE_SEED,
-            &pool_id.to_le_bytes(),
-            &[lane_id],
-            &page_seq.to_le_bytes(),
-        ],
+        &[SIBLING_SEED, &pool_id.to_le_bytes(), &page_seq.to_le_bytes()],
         program_id,
     )
 }
 
 #[inline]
-pub fn subroot_pda(
-    program_id: &Address,
-    pool_id: u32,
-    lane_id: u8,
-    root_page_seq: u64,
-) -> (Address, u8) {
+pub fn subroot_pda(program_id: &Address, pool_id: u32, root_page_seq: u64) -> (Address, u8) {
     Address::find_program_address(
         &[
             SUBROOT_SEED,
             &pool_id.to_le_bytes(),
-            &[lane_id],
             &root_page_seq.to_le_bytes(),
         ],
         program_id,
@@ -95,27 +92,30 @@ pub fn subroot_pda(
 }
 
 #[inline]
-pub fn memo_pda(program_id: &Address, pool_id: u32, lane_id: u8, page_seq: u64) -> (Address, u8) {
+pub fn memo_pda(program_id: &Address, pool_id: u32, page_seq: u64) -> (Address, u8) {
     Address::find_program_address(
-        &[
-            MEMO_SEED,
-            &pool_id.to_le_bytes(),
-            &[lane_id],
-            &page_seq.to_le_bytes(),
-        ],
+        &[MEMO_SEED, &pool_id.to_le_bytes(), &page_seq.to_le_bytes()],
         program_id,
     )
 }
 
 #[inline]
-pub fn nf_page_pda(program_id: &Address, pool_id: u32, lane_id: u8, page_seq: u64) -> (Address, u8) {
+pub fn kem_pda(program_id: &Address, pool_id: u32, page_seq: u64) -> (Address, u8) {
     Address::find_program_address(
-        &[
-            NF_PAGE_SEED,
-            &pool_id.to_le_bytes(),
-            &[lane_id],
-            &page_seq.to_le_bytes(),
-        ],
+        &[KEM_SEED, &pool_id.to_le_bytes(), &page_seq.to_le_bytes()],
+        program_id,
+    )
+}
+
+#[inline]
+pub fn kem_key_registry_pda(program_id: &Address, xwing_pk_sha256: &[u8; 32]) -> (Address, u8) {
+    Address::find_program_address(&[KEM_KEY_SEED, xwing_pk_sha256], program_id)
+}
+
+#[inline]
+pub fn nf_page_pda(program_id: &Address, pool_id: u32, page_seq: u64) -> (Address, u8) {
+    Address::find_program_address(
+        &[NF_PAGE_SEED, &pool_id.to_le_bytes(), &page_seq.to_le_bytes()],
         program_id,
     )
 }
@@ -157,10 +157,14 @@ pub fn vault_guard_pda(program_id: &Address, pool_id: u32, mint: &Address) -> (A
 pub fn root_checkpoint_pda(
     program_id: &Address,
     pool_id: u32,
-    super_root: &[u8; 32],
+    checkpoint_seed_hash: &[u8; 32],
 ) -> (Address, u8) {
     Address::find_program_address(
-        &[ROOT_CHECKPOINT_SEED, &pool_id.to_le_bytes(), super_root],
+        &[
+            ROOT_CHECKPOINT_SEED,
+            &pool_id.to_le_bytes(),
+            checkpoint_seed_hash,
+        ],
         program_id,
     )
 }
@@ -178,33 +182,90 @@ pub fn canonical_ata(owner: &Address, token_program: &Address, mint: &Address) -
 // On-chain account verification helpers
 // =============================================================================
 
-/// Verify that `checkpoint_acc` is a genuine, Audren-owned `RootCheckpoint` (`AUD1CP01`) PDA for
-/// `(pool_id, expected_super_root)` and return its decoded `RootCheckpoint`.
+/// Verify that `checkpoint_acc` is a genuine Audren v2 `RootCheckpoint` (`AUDQCP01`) PDA
+/// matching the caller's explicit `expected_vk_id` (prevents accidentally accepting retired-VK
+/// checkpoints after an in-place `RotateVk`).
 #[inline]
 pub fn verify_root_checkpoint(
     audren_program_id: &Address,
     checkpoint_acc: &AccountView,
     pool_id: u32,
-    expected_super_root: &[u8; 32],
+    checkpoint_seed_hash: &[u8; 32],
+    expected_a_global: &[u8; 48],
+    expected_sha256_root: &[u8; 32],
+    expected_vk_id: u8,
 ) -> Result<RootCheckpoint, ProgramError> {
+    verify_root_checkpoint_with_vk(
+        audren_program_id,
+        checkpoint_acc,
+        pool_id,
+        checkpoint_seed_hash,
+        expected_a_global,
+        expected_sha256_root,
+        Some(expected_vk_id),
+    )
+}
+
+/// Verify a genuine Audren v2 `RootCheckpoint` (`AUDQCP01`) PDA regardless of its `vk_id`
+/// (use ONLY for archival/migration inspection where retired-VK checkpoints are intentionally accepted).
+#[inline]
+pub fn verify_root_checkpoint_any_vk(
+    audren_program_id: &Address,
+    checkpoint_acc: &AccountView,
+    pool_id: u32,
+    checkpoint_seed_hash: &[u8; 32],
+    expected_a_global: &[u8; 48],
+    expected_sha256_root: &[u8; 32],
+) -> Result<RootCheckpoint, ProgramError> {
+    verify_root_checkpoint_with_vk(
+        audren_program_id,
+        checkpoint_acc,
+        pool_id,
+        checkpoint_seed_hash,
+        expected_a_global,
+        expected_sha256_root,
+        None,
+    )
+}
+
+/// Verify that `checkpoint_acc` is a genuine Audren v2 `RootCheckpoint` (`AUDQCP01`) PDA,
+/// optionally enforcing `cp.vk_id == expected_vk_id` (recommended after VK rotations).
+#[inline]
+pub fn verify_root_checkpoint_with_vk(
+    audren_program_id: &Address,
+    checkpoint_acc: &AccountView,
+    pool_id: u32,
+    checkpoint_seed_hash: &[u8; 32],
+    expected_a_global: &[u8; 48],
+    expected_sha256_root: &[u8; 32],
+    expected_vk_id: Option<u8>,
+) -> Result<RootCheckpoint, ProgramError> {
+    if audren_program_id != &AUDREN_PROGRAM_ADDRESS {
+        return Err(ProgramError::IncorrectProgramId);
+    }
     if !checkpoint_acc.owned_by(audren_program_id) {
         return Err(ProgramError::Custom(AudrenError::InvalidAccount as u32));
     }
-    let (exp_pda, exp_bump) = root_checkpoint_pda(audren_program_id, pool_id, expected_super_root);
+    let (exp_pda, exp_bump) = root_checkpoint_pda(audren_program_id, pool_id, checkpoint_seed_hash);
     if checkpoint_acc.address() != &exp_pda {
         return Err(ProgramError::Custom(AudrenError::InvalidPda as u32));
     }
     let data = checkpoint_acc.try_borrow()?;
     let cp = RootCheckpoint::decode(&data)
         .ok_or(ProgramError::Custom(AudrenError::InvalidAccount as u32))?;
-    if cp.bump != exp_bump || cp.pool_id != pool_id || &cp.super_root != expected_super_root {
+    if cp.bump != exp_bump
+        || cp.pool_id != pool_id
+        || &cp.a_global != expected_a_global
+        || &cp.sha256_root != expected_sha256_root
+        || expected_vk_id.is_some_and(|vk| cp.vk_id != vk)
+    {
         return Err(ProgramError::Custom(AudrenError::InvalidAccount as u32));
     }
     Ok(cp)
 }
 
 // =============================================================================
-// Internal dynamic-length stack CPI invoker (`#[inline(never)]` keeps caller stack lean)
+// Internal dynamic-length stack CPI invoker
 // =============================================================================
 
 #[inline(never)]
@@ -214,6 +275,9 @@ fn invoke_dynamic<'a>(
     accounts: &[(&'a AccountView, bool, bool)],
     signers: &[Signer],
 ) -> ProgramResult {
+    if program_id != &AUDREN_PROGRAM_ADDRESS {
+        return Err(ProgramError::IncorrectProgramId);
+    }
     const _: () = assert!(
         core::mem::size_of::<[MaybeUninit<InstructionAccount<'static>>; MAX_CPI_ACCOUNTS]>()
             + core::mem::size_of::<[MaybeUninit<CpiAccount<'static>>; MAX_CPI_ACCOUNTS]>()
@@ -261,34 +325,30 @@ fn invoke_dynamic<'a>(
 }
 
 // =============================================================================
-// Tier-1 Frozen CPI Wrappers (`OpenPage`, `ArchiveRoot`, `Deposit`, `Transact`)
+// Tier-1 CPI Wrappers (`OpenPage`, `RegisterKemKey`, `ArchiveRoot`, `Deposit`, `Transact`)
 // =============================================================================
 
-/// Accounts for `OpenPage` (`Tag 2`) CPI.
 pub struct OpenPageAccounts<'a> {
     pub payer: &'a AccountView,
     pub pool: &'a AccountView,
-    pub lane: &'a AccountView,
-    pub lane_rent_vault: &'a AccountView,
+    pub tree: &'a AccountView,
+    pub rent_vault: &'a AccountView,
     pub page: &'a AccountView,
     pub system_program: &'a AccountView,
 }
 
-/// Invoke `OpenPage` (`Tag 2`) via CPI.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 pub fn open_page(
     audren_program_id: &Address,
     accounts: &OpenPageAccounts<'_>,
     page_kind: u8,
     pool_id: u32,
-    lane_id: u8,
     page_seq: u64,
     max_payer_deficit: u64,
     signers: &[Signer],
 ) -> ProgramResult {
     let data: [u8; OPEN_PAGE_WIRE_LEN] =
-        encode_open_page_data(page_kind, pool_id, lane_id, page_seq, max_payer_deficit);
+        encode_open_page_data(page_kind, pool_id, page_seq, max_payer_deficit);
     let payer_meta = if max_payer_deficit == 0 && !accounts.payer.is_writable() {
         InstructionAccount::readonly_signer(accounts.payer.address())
     } else {
@@ -297,8 +357,8 @@ pub fn open_page(
     let metas = [
         payer_meta,
         InstructionAccount::readonly(accounts.pool.address()),
-        InstructionAccount::readonly(accounts.lane.address()),
-        InstructionAccount::writable(accounts.lane_rent_vault.address()),
+        InstructionAccount::readonly(accounts.tree.address()),
+        InstructionAccount::writable(accounts.rent_vault.address()),
         InstructionAccount::writable(accounts.page.address()),
         InstructionAccount::readonly(accounts.system_program.address()),
     ];
@@ -307,13 +367,16 @@ pub fn open_page(
         accounts: &metas,
         data: &data,
     };
+    if audren_program_id != &AUDREN_PROGRAM_ADDRESS {
+        return Err(ProgramError::IncorrectProgramId);
+    }
     invoke_signed(
         &ix,
         &[
             accounts.payer,
             accounts.pool,
-            accounts.lane,
-            accounts.lane_rent_vault,
+            accounts.tree,
+            accounts.rent_vault,
             accounts.page,
             accounts.system_program,
         ],
@@ -321,7 +384,42 @@ pub fn open_page(
     )
 }
 
-/// Accounts for `ArchiveRoot` (`Tag 10`) CPI (`roots` is read-only).
+pub struct RegisterKemKeyAccounts<'a> {
+    pub payer: &'a AccountView,
+    pub kem_key_registry: &'a AccountView,
+    pub system_program: &'a AccountView,
+}
+
+#[inline(never)]
+pub fn register_kem_key(
+    audren_program_id: &Address,
+    accounts: &RegisterKemKeyAccounts<'_>,
+    xwing_pk: &[u8; XWING_PK_LEN],
+    signers: &[Signer],
+) -> ProgramResult {
+    let mut data = [0u8; REGISTER_KEM_KEY_WIRE_LEN];
+    encode_register_kem_key_data(xwing_pk, &mut data)
+        .ok_or(ProgramError::Custom(AudrenError::InvalidInstruction as u32))?;
+    let metas = [
+        InstructionAccount::writable_signer(accounts.payer.address()),
+        InstructionAccount::writable(accounts.kem_key_registry.address()),
+        InstructionAccount::readonly(accounts.system_program.address()),
+    ];
+    let ix = InstructionView {
+        program_id: audren_program_id,
+        accounts: &metas,
+        data: &data,
+    };
+    if audren_program_id != &AUDREN_PROGRAM_ADDRESS {
+        return Err(ProgramError::IncorrectProgramId);
+    }
+    invoke_signed(
+        &ix,
+        &[accounts.payer, accounts.kem_key_registry, accounts.system_program],
+        signers,
+    )
+}
+
 pub struct ArchiveRootAccounts<'a> {
     pub payer: &'a AccountView,
     pub roots: &'a AccountView,
@@ -329,19 +427,25 @@ pub struct ArchiveRootAccounts<'a> {
     pub system_program: &'a AccountView,
 }
 
-/// Invoke `ArchiveRoot` (`Tag 10`) via CPI (permissionless, pause-exempt, read-only `GlobalRootHistory`).
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub fn archive_root(
     audren_program_id: &Address,
     accounts: &ArchiveRootAccounts<'_>,
     pool_id: u32,
     ring_kind: u8,
     ring_idx: u8,
-    expected_super_root: &[u8; 32],
+    expected_a_global: &[u8; 48],
+    expected_sha256_root: &[u8; 32],
     signers: &[Signer],
 ) -> ProgramResult {
-    let data: [u8; ARCHIVE_ROOT_WIRE_LEN] =
-        encode_archive_root_data(pool_id, ring_kind, ring_idx, expected_super_root);
+    let data: [u8; ARCHIVE_ROOT_WIRE_LEN] = encode_archive_root_data(
+        pool_id,
+        ring_kind,
+        ring_idx,
+        expected_a_global,
+        expected_sha256_root,
+    );
     let metas = [
         InstructionAccount::writable_signer(accounts.payer.address()),
         InstructionAccount::readonly(accounts.roots.address()),
@@ -353,6 +457,9 @@ pub fn archive_root(
         accounts: &metas,
         data: &data,
     };
+    if audren_program_id != &AUDREN_PROGRAM_ADDRESS {
+        return Err(ProgramError::IncorrectProgramId);
+    }
     invoke_signed(
         &ix,
         &[
@@ -365,7 +472,6 @@ pub fn archive_root(
     )
 }
 
-/// Accounts for `Deposit` (`Tag 3`) CPI.
 pub struct DepositAccounts<'a> {
     pub depositor: &'a AccountView,
     pub pool: &'a AccountView,
@@ -375,38 +481,31 @@ pub struct DepositAccounts<'a> {
     pub source_account: &'a AccountView,
     pub vault_ata: &'a AccountView,
     pub token_program: &'a AccountView,
-    pub lane: &'a AccountView,
-    pub lane_rent_vault: &'a AccountView,
-    pub subtree: &'a AccountView,
+    pub tree: &'a AccountView,
+    pub rent_vault: &'a AccountView,
+    pub bundle: &'a AccountView,
     pub subroot: &'a AccountView,
     pub memo: &'a AccountView,
     pub system_program: &'a AccountView,
-    pub next_subtree: Option<&'a AccountView>,
+    pub kem_page: Option<&'a AccountView>,
+    pub next_bundle: Option<&'a AccountView>,
     pub next_memo: Option<&'a AccountView>,
-    /// Optional separate writable System-owned signer paying `LaneRentVault` fee
-    /// (enables 0-lamport read-only PDA `depositor` on SPL / Token-2022 deposits).
+    pub next_kem: Option<&'a AccountView>,
     pub rent_payer: Option<&'a AccountView>,
-    /// Optional trailing Token-2022 `TransferHook` accounts (passed non-signer).
     pub hook_accounts: &'a [AccountView],
 }
 
-/// Parameters for `Deposit` (`Tag 3`) CPI.
 pub struct DepositParams<'a> {
     pub pool_id: u32,
-    pub lane_id: u8,
     pub amount: u64,
-    pub stealth_owner: &'a [u8; 32],
-    pub blinding: &'a [u8; 32],
-    /// Either a pre-encrypted `106 B` SoA memo (`dynamic_memo == false`) or
-    /// `dyn_memo_head[34] || dyn_mask_72[72]` (`dynamic_memo == true`).
+    pub user_pre: &'a [u8; 32],
     pub memo_or_dynamic_input_106: &'a [u8; MEMO_ENTRY_WIRE_LEN],
+    pub kem_ct: Option<&'a [u8; XWING_CT_LEN]>,
     pub native_sol: bool,
     pub fee_from_amount: bool,
     pub dynamic_memo: bool,
 }
 
-/// Invoke `Deposit` (`Tag 3`) via CPI (supports 0-lamport read-only PDA `depositor` when
-/// `!native_sol && accounts.rent_payer.is_some()` and on-chain `AUD1DYN1` dynamic memo stamping).
 #[inline(never)]
 pub fn deposit<'a>(
     audren_program_id: &Address,
@@ -417,38 +516,33 @@ pub fn deposit<'a>(
     if params.native_sol && accounts.source_account.address() != accounts.depositor.address() {
         return Err(ProgramError::Custom(AudrenError::InvalidAccount as u32));
     }
-    let flags_spec = DepositFlags {
-        has_next_subtree: accounts.next_subtree.is_some(),
-        has_next_memo: accounts.next_memo.is_some(),
+    if params.kem_ct.is_some() != accounts.kem_page.is_some() {
+        return Err(ProgramError::Custom(AudrenError::InvalidInstruction as u32));
+    }
+    let flags = DepositFlags {
+        next_bundle: accounts.next_bundle.is_some(),
+        next_memo: accounts.next_memo.is_some(),
         fee_from_amount: params.fee_from_amount,
         native_sol: params.native_sol,
         separate_rent_payer: accounts.rent_payer.is_some(),
         dynamic_memo: params.dynamic_memo,
-    };
-    let flags = flags_spec
-        .encode()
-        .ok_or(ProgramError::Custom(AudrenError::InvalidInstruction as u32))?;
-    // Sanity check flag bits align with expected constants
-    debug_assert_eq!(
-        (flags & DEPOSIT_FLAG_SEPARATE_RENT_PAYER) != 0,
-        accounts.rent_payer.is_some()
-    );
-    debug_assert_eq!((flags & DEPOSIT_FLAG_DYNAMIC_MEMO) != 0, params.dynamic_memo);
-    debug_assert_eq!((flags & DEPOSIT_FLAG_NATIVE_SOL) != 0, params.native_sol);
-    debug_assert_eq!(
-        (flags & DEPOSIT_FLAG_FEE_FROM_AMOUNT) != 0,
-        params.fee_from_amount
-    );
+        kem_capsule: params.kem_ct.is_some(),
+        next_kem: accounts.next_kem.is_some(),
+    }
+    .encode()
+    .ok_or(ProgramError::Custom(AudrenError::InvalidInstruction as u32))?;
 
-    let data: [u8; DEPOSIT_WIRE_LEN] = encode_deposit_data(
+    let mut data_buf = [0u8; DEPOSIT_MAX_WIRE_LEN];
+    let data_len = encode_deposit_data(
         params.pool_id,
-        params.lane_id,
         flags,
         params.amount,
-        params.stealth_owner,
-        params.blinding,
+        params.user_pre,
         params.memo_or_dynamic_input_106,
-    );
+        params.kem_ct,
+        &mut data_buf,
+    )
+    .ok_or(ProgramError::Custom(AudrenError::InvalidInstruction as u32))?;
 
     let depositor_writable = params.native_sol || accounts.rent_payer.is_none();
     let mut list: [(&'a AccountView, bool, bool); MAX_CPI_ACCOUNTS] =
@@ -461,20 +555,28 @@ pub fn deposit<'a>(
     list[5] = (accounts.source_account, true, params.native_sol);
     list[6] = (accounts.vault_ata, true, false);
     list[7] = (accounts.token_program, false, false);
-    list[8] = (accounts.lane, true, false);
-    list[9] = (accounts.lane_rent_vault, true, false);
-    list[10] = (accounts.subtree, true, false);
+    list[8] = (accounts.tree, true, false);
+    list[9] = (accounts.rent_vault, true, false);
+    list[10] = (accounts.bundle, true, false);
     list[11] = (accounts.subroot, true, false);
     list[12] = (accounts.memo, true, false);
     list[13] = (accounts.system_program, false, false);
 
     let mut n = 14usize;
-    if let Some(ns) = accounts.next_subtree {
-        list[n] = (ns, true, false);
+    if let Some(kp) = accounts.kem_page {
+        list[n] = (kp, true, false);
+        n += 1;
+    }
+    if let Some(nb) = accounts.next_bundle {
+        list[n] = (nb, true, false);
         n += 1;
     }
     if let Some(nm) = accounts.next_memo {
         list[n] = (nm, true, false);
+        n += 1;
+    }
+    if let Some(nk) = accounts.next_kem {
+        list[n] = (nk, true, false);
         n += 1;
     }
     if let Some(rp) = accounts.rent_payer {
@@ -491,10 +593,9 @@ pub fn deposit<'a>(
         n += 1;
         h += 1;
     }
-    invoke_dynamic(audren_program_id, &data, &list[..n], signers)
+    invoke_dynamic(audren_program_id, &data_buf[..data_len], &list[..n], signers)
 }
 
-/// Public outflow accounts for `Transact` (`Tag 5`, `ASSET_MODE_PUBLIC`) CPI.
 pub struct TransactPublicOutflowAccounts<'a> {
     pub vault_auth: &'a AccountView,
     pub mint: &'a AccountView,
@@ -506,29 +607,30 @@ pub struct TransactPublicOutflowAccounts<'a> {
     pub unwrap_pda: Option<&'a AccountView>,
 }
 
-/// Accounts for `Transact` (`Tag 5`) CPI.
 pub struct TransactAccounts<'a> {
     pub payer: &'a AccountView,
     pub pool: &'a AccountView,
     pub roots: &'a AccountView,
     pub nf0: &'a AccountView,
     pub nf1_or_system: &'a AccountView,
-    pub lane: &'a AccountView,
-    pub lane_rent_vault: &'a AccountView,
-    pub subtree: &'a AccountView,
+    pub tree: &'a AccountView,
+    pub rent_vault: &'a AccountView,
+    pub bundle: &'a AccountView,
+    pub sibling: &'a AccountView,
     pub subroot: &'a AccountView,
     pub memo: &'a AccountView,
     pub nf_page: &'a AccountView,
     pub system_program: &'a AccountView,
     pub public_outflow: Option<TransactPublicOutflowAccounts<'a>>,
-    pub next_subtree: Option<&'a AccountView>,
+    pub kem_page: Option<&'a AccountView>,
+    pub next_bundle: Option<&'a AccountView>,
+    pub next_sibling: Option<&'a AccountView>,
     pub next_memo: Option<&'a AccountView>,
+    pub next_kem: Option<&'a AccountView>,
     pub next_nf: Option<&'a AccountView>,
     pub hook_accounts: &'a [AccountView],
 }
 
-/// Invoke `Transact` (`Tag 5`) via CPI (supports public withdraw, full exit, atomic WSOL unwrap,
-/// economy 1-in mode, private transfer, rollovers, and Token-2022 `TransferHook` accounts).
 #[inline(never)]
 pub fn transact<'a>(
     audren_program_id: &Address,
@@ -542,9 +644,14 @@ pub fn transact<'a>(
 
     let has_nf1 = *params.nf1 != [0u8; 32];
     let unwrap_wsol = (params.rollover_flags & WITHDRAW_FLAG_UNWRAP_WSOL) != 0;
-    if accounts.next_subtree.is_some() != ((params.rollover_flags & 1) != 0)
-        || accounts.next_memo.is_some() != ((params.rollover_flags & 2) != 0)
-        || accounts.next_nf.is_some() != ((params.rollover_flags & 4) != 0)
+    if accounts.kem_page.is_some() != (params.kem_mask != 0)
+        || accounts.next_bundle.is_some()
+            != ((params.rollover_flags & TRANSACT_FLAG_NEXT_BUNDLE) != 0)
+        || accounts.next_sibling.is_some()
+            != ((params.rollover_flags & TRANSACT_FLAG_NEXT_SIBLING) != 0)
+        || accounts.next_memo.is_some() != ((params.rollover_flags & TRANSACT_FLAG_NEXT_MEMO) != 0)
+        || accounts.next_kem.is_some() != ((params.rollover_flags & TRANSACT_FLAG_NEXT_KEM) != 0)
+        || accounts.next_nf.is_some() != ((params.rollover_flags & TRANSACT_FLAG_NEXT_NF) != 0)
     {
         return Err(ProgramError::Custom(AudrenError::InvalidInstruction as u32));
     }
@@ -557,19 +664,23 @@ pub fn transact<'a>(
     list[2] = (accounts.roots, has_outputs, false);
     list[3] = (accounts.nf0, true, false);
     list[4] = (accounts.nf1_or_system, has_nf1, false);
-    list[5] = (accounts.lane, true, false);
-    list[6] = (accounts.lane_rent_vault, true, false);
-    list[7] = (accounts.subtree, has_outputs, false);
-    list[8] = (accounts.subroot, has_outputs, false);
-    list[9] = (accounts.memo, has_outputs, false);
-    list[10] = (accounts.nf_page, true, false);
-    list[11] = (accounts.system_program, false, false);
+    list[5] = (accounts.tree, true, false);
+    list[6] = (accounts.rent_vault, true, false);
+    list[7] = (accounts.bundle, has_outputs, false);
+    list[8] = (accounts.sibling, has_outputs, false);
+    list[9] = (accounts.subroot, has_outputs, false);
+    list[10] = (accounts.memo, has_outputs, false);
+    list[11] = (accounts.nf_page, true, false);
+    list[12] = (accounts.system_program, false, false);
 
-    let mut n = 12usize;
+    let mut n = 13usize;
     if params.asset_mode == ASSET_MODE_PUBLIC {
         let Some(po) = &accounts.public_outflow else {
             return Err(ProgramError::Custom(AudrenError::InvalidInstruction as u32));
         };
+        if params.relayer_fee_amount > 0 && po.relayer_fee_account.address().as_ref() == [0u8; 32] {
+            return Err(ProgramError::Custom(AudrenError::InvalidAccount as u32));
+        }
         list[n] = (po.vault_auth, false, false);
         list[n + 1] = (po.mint, false, false);
         list[n + 2] = (po.vault_ata, true, false);
@@ -595,12 +706,24 @@ pub fn transact<'a>(
         return Err(ProgramError::Custom(AudrenError::InvalidInstruction as u32));
     }
 
-    if let Some(ns) = accounts.next_subtree {
+    if let Some(kp) = accounts.kem_page {
+        list[n] = (kp, true, false);
+        n += 1;
+    }
+    if let Some(nb) = accounts.next_bundle {
+        list[n] = (nb, true, false);
+        n += 1;
+    }
+    if let Some(ns) = accounts.next_sibling {
         list[n] = (ns, true, false);
         n += 1;
     }
     if let Some(nm) = accounts.next_memo {
         list[n] = (nm, true, false);
+        n += 1;
+    }
+    if let Some(nk) = accounts.next_kem {
+        list[n] = (nk, true, false);
         n += 1;
     }
     if let Some(nn) = accounts.next_nf {

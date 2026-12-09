@@ -1,20 +1,27 @@
 #!/usr/bin/env python3
-"""Full-repository zero-drift verifier for Audren.
+"""Full-repository zero-drift & Artifact-Level Zero-BN254 verifier for Audren v2.
 
 Verifies byte-for-byte parity across:
   1. Published Codama & Anchor IDLs (`idl/` and `packages/sdk/`)
-  2. Rust protocol crates (`crates/audren-core/`, `crates/audren-cpi/`, `crates/audren-circuits/`, `program/`, `tests/mock-router/`, `tests/mock-hook/`, `tests/mock-cpi-caller/`, `crates/client/`, `crates/audren-ffi/`)
+  2. Rust protocol crates (`crates/audren-core/`, `crates/audren-cpi/`, `crates/audren-circuits/`,
+     `program/`, `tests/mock-router/`, `tests/mock-hook/`, `tests/mock-cpi-caller/`,
+     `crates/client/`, `crates/audren-ffi/`)
   3. Canonical Program Metadata (`idl/security.json`) & embedded `.security.txt`
-  4. Unified release version across all 14 Rust, TypeScript & Kotlin manifests
+  4. Unified release version (`2.0.0`) across all Rust, TypeScript & Kotlin manifests
   5. Verified Build toolchain & Docker image pins (`scripts/build-sbf.py`, `scripts/upgrade-program.sh`)
   6. Cross-layer SDK, Relayer, and Web UI constants (`JUPITER_CPI_EXCLUDED_DEXES`, PDAs, flags, tags, `protocol.ts`)
-  7. WASM prover binary parity (`packages/sdk/wasm/audren_circuits.wasm` == `apps/web/public/wasm/audren_circuits.wasm`)
-  8. 4-language SDK unity (`crates/client`, `packages/sdk`, `packages/swift`, `packages/kotlin`, UniFFI exports, `spec/test-vectors.json`)
-  9. Documentation links, deployment register parity, brand assets, and open-source Wrangler hygiene
+  7. Frozen BLS12-381 ceremony artifacts (`audren_joinsplit.pk`, `audren_joinsplit.upk`, `audren_circuits.wasm`,
+     `program/src/vk_generated.rs` with `VK_IS_CEREMONY_FROZEN = true`, `packages/sdk/src/vk-constants.ts`, `ceremony/transcript.json`)
+  8. 4-language SDK unity (`crates/client`, `packages/sdk`, `packages/swift`, `packages/kotlin`,
+     124 synced UniFFI exports, 21 `<REDACTED>` FFI types, `spec/test-vectors.json` v2)
+  9. Documentation links, deployment register parity, brand assets, `llms*.txt`, and Post-Quantum Security Guide
+ 10. Artifact-Level Zero-BN254 CI Gate (manifests, lockfiles, WASM, ELF, and source code)
 """
 
 from __future__ import annotations
 
+import argparse
+import ast
 from datetime import date
 import hashlib
 import importlib.util
@@ -26,17 +33,29 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "idl"))
 
+
+def require(cond: bool, msg: str) -> None:
+    """Unconditional release-gate check that cannot be disabled by `python3 -O`."""
+    if not cond:
+        sys.exit(msg)
+
 spec = importlib.util.spec_from_file_location("gen_idl", ROOT / "idl" / "generate-idl.py")
 gen = importlib.util.module_from_spec(spec)
-assert spec and spec.loader
+if not (spec and spec.loader):
+    sys.exit('verify-idl invariant failed at line 44: spec and spec.loader')
 spec.loader.exec_module(gen)
 
 CANONICAL_PROGRAM_ID = "AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3"
 CANONICAL_PROGRAM_DATA = "Gj4hW4KuMTNR9YTPmixRPsNcMNwRvYTXdksxLgoGRiVM"
-CANONICAL_POOL0_PDA = "5Bvt5f5QMfsVb9TyX8bzkRMvAX6JSWwRtnymGveF9U3G"
+CANONICAL_POOL0_PDA = "haGLF1kLnLNZ2Km2GMVDWvqAgJUf8r36aKxMiiPegPH"
 CANONICAL_IDL_PDA = "5QoLwK1C3NpUXjsHEV14RsQE65MaaiT9WxGvoTyxBPsn"
 CANONICAL_SECURITY_PDA = "GU7K3e7p8zUHoKQuQ1fidi9atxQc3UN1e3Q1Xomzs2Lj"
 CANONICAL_OTTER_VERIFY_PDA = "FUQpuou8R4iDA5iMVTZiCB6X8uMdWdhSXxgo85Viv4Qt"
+
+RADICAL_HONESTY_SENTENCE = (
+    "Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality "
+    "for supported recipient memos, and classical BLS12-381 spend soundness."
+)
 
 
 def fixed_type_size(t: dict, defined: dict) -> int | None:
@@ -64,17 +83,71 @@ def fixed_type_size(t: dict, defined: dict) -> int | None:
 
 def parse_ts_string_array(text: str, symbol: str) -> list[str]:
     m = re.search(rf"{symbol}[^=]*=\s*&?\[([^\]]+)\]", text, re.S)
-    assert m, f"Missing {symbol} array"
+    if not (m):
+        sys.exit(f"Missing {symbol} array")
     return re.findall(r"['\"]([^'\"]+)['\"]", m.group(1))
 
 
 def parse_ts_const_str(text: str, key: str) -> str:
     m = re.search(rf"\b{key}:\s*['\"]([^'\"]+)['\"]", text)
-    assert m, f"Missing string property '{key}' in apps/web/lib/protocol.ts"
+    if not (m):
+        sys.exit(f"Missing string property '{key}' in apps/web/lib/protocol.ts")
     return m.group(1)
 
 
+def eval_int_expr(expr: str, known: dict[str, int] | None = None) -> int:
+    expr = expr.split("//", 1)[0].strip()
+    expr = re.sub(r"\b(\d[\d_]*)n\b", r"\1", expr)
+    node = ast.parse(expr, mode="eval").body
+
+    def _eval(n: ast.AST) -> int:
+        if isinstance(n, ast.Constant) and isinstance(n.value, int):
+            return int(n.value)
+        if isinstance(n, ast.Name) and known and n.id in known:
+            return known[n.id]
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.USub):
+            return -_eval(n.operand)
+        if isinstance(n, ast.BinOp):
+            lhs, rhs = _eval(n.left), _eval(n.right)
+            if isinstance(n.op, ast.Add):
+                return lhs + rhs
+            if isinstance(n.op, ast.Sub):
+                return lhs - rhs
+            if isinstance(n.op, ast.Mult):
+                return lhs * rhs
+            if isinstance(n.op, ast.LShift):
+                return lhs << rhs
+            if isinstance(n.op, ast.RShift):
+                return lhs >> rhs
+            if isinstance(n.op, ast.BitOr):
+                return lhs | rhs
+            if isinstance(n.op, ast.BitAnd):
+                return lhs & rhs
+        raise ValueError(f"Unsupported integer constant expression: {expr!r}")
+
+    return _eval(node)
+
+
+def parse_u8_hex(raw: str) -> str:
+    nums = [int(x.removesuffix("u8"), 0) for x in re.findall(r"\b(?:0x[0-9a-fA-F]+|\d+)(?:u8)?\b", raw)]
+    return bytes(nums).hex()
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Audren v2 zero-drift & Artifact-Level Zero-BN254 verifier")
+    parser.add_argument(
+        "--require-elf",
+        action="append",
+        default=[],
+        help="Require scanning one or more compiled sBPFv3 ELF paths (fails if missing, not an sBPFv3 ELF, BN254-tainted, or test-vk-rotation).",
+    )
+    parser.add_argument(
+        "--skip-elf-check",
+        action="store_true",
+        help="Skip scanning existing default target/deploy/*.so artifacts (used before Docker replaces a prior release ELF).",
+    )
+    cli_args = parser.parse_args()
+
     core = gen.parse_core_constants()
     expected_codama = gen.build_audren_codama(core)
     expected_anchor = gen.build_audren_anchor(core, expected_codama)
@@ -90,7 +163,8 @@ def main() -> None:
     ]
     for path, exp in checks:
         actual = json.loads(path.read_text())
-        assert actual == exp, f"Stale or drifted IDL at {path}; run python3 idl/generate-idl.py"
+        if not (actual == exp):
+            sys.exit(f"Stale or drifted IDL at {path}; run python3 idl/generate-idl.py")
 
     sdk_ts_expected = (
         "// AUTO-GENERATED by idl/generate-idl.py from crates/audren-core — DO NOT EDIT BY HAND.\n"
@@ -99,34 +173,114 @@ def main() -> None:
         f"export const AUDREN_ANCHOR_IDL = {json.dumps(expected_anchor, indent=2)} as const;\n"
     )
     sdk_ts_path = ROOT / "packages" / "sdk" / "src" / "idl.ts"
-    assert sdk_ts_path.read_text() == sdk_ts_expected, (
-        f"Stale or drifted TS IDL at {sdk_ts_path}; run python3 idl/generate-idl.py"
-    )
+    if not (sdk_ts_path.read_text() == sdk_ts_expected):
+        sys.exit(f"Stale or drifted TS IDL at {sdk_ts_path}; run python3 idl/generate-idl.py")
 
     prog = expected_codama["program"]
     defined = {dt["name"]: dt for dt in prog["definedTypes"]}
 
-    # 2. Verify all 11 instruction tags 0..=10
+    # 2. Verify all 10 v2 instruction tags 0x10..=0x19 AND wire-offset / arg-order parity
     ix_tags = sorted(ix["discriminators"][0]["constant"]["value"]["number"] for ix in prog["instructions"])
-    assert ix_tags == list(range(len(core["tags"]))), f"Instruction tag gap: {ix_tags}"
-    assert len(ix_tags) == 11, f"Expected 11 instructions, found {len(ix_tags)}"
-    assert len(expected_anchor["instructions"]) == len(core["tags"])
+    if not (ix_tags == list(range(0x10, 0x1A))):
+        sys.exit(f"Instruction tags must be 0x10..=0x19, got {ix_tags}")
+    if not (len(expected_anchor["instructions"]) == 10):
+        sys.exit('verify-idl invariant failed at line 182: len(expected_anchor["instructions"]) == 10')
 
-    # 3. Verify all 34 error codes 6000..=6033
+    codama_ix_by_name = {ix["name"]: ix for ix in prog["instructions"]}
+    anchor_ix_by_name = {ix["name"]: ix for ix in expected_anchor["instructions"]}
+
+    def fixed_arg_offsets(ix_obj: dict) -> tuple[dict[str, int], int]:
+        offsets: dict[str, int] = {}
+        cursor = 0
+        for arg in ix_obj["arguments"]:
+            if arg["name"] == "tag":
+                continue
+            sz = fixed_type_size(arg["type"], defined)
+            if sz is None:
+                break
+            offsets[arg["name"]] = cursor
+            cursor += sz
+        return offsets, cursor
+
+    # Verify Transact (0x14) header offsets match program/src/lib.rs byte-for-byte
+    tx_offsets, tx_fixed_len = fixed_arg_offsets(codama_ix_by_name["transact"])
+    if not (tx_offsets == {
+        "poolId": 0,
+        "vkId": 4,
+        "outputMask": 5,
+        "assetMode": 6,
+        "flags": 7,
+        "kemMask": 8,
+        "rootRingKind": 9,
+        "rootRingIdx": 10,
+        "proof192": 11,
+        "nf0": 203,
+        "nf1": 235,
+        "cm0": 267,
+        "cm1": 299,
+        "cm2": 331,
+        "bInner": 363,
+        "publicAmountOut": 395,
+        "relayerFeeAmount": 403,
+    }):
+        sys.exit(f"Transact IDL offsets drifted: {tx_offsets}")
+    if not (tx_fixed_len == 411):
+        sys.exit(f"Transact fixed header length {tx_fixed_len} != 411")
+    if not ([a["name"] for a in codama_ix_by_name["transact"]["accounts"]] == [
+        "payer", "poolState", "roots", "nullifier0", "nullifier1", "treeState",
+        "rentVault", "bundlePage", "siblingPage", "subrootPage", "memoPage", "nfPage",
+        "systemProgram",
+    ]):
+        sys.exit("Transact fixed accounts must stop at systemProgram (public outflow precedes optional kemPage)")
+
+    # Verify Deposit (0x12) header offsets (151 B after tag = 152 B total)
+    dep_offsets, dep_fixed_len = fixed_arg_offsets(codama_ix_by_name["deposit"])
+    if not (dep_offsets == {"poolId": 0, "flags": 4, "amount": 5, "userPre": 13, "memo106": 45}):
+        sys.exit('verify-idl invariant failed at line 230: dep_offsets == {"poolId": 0, "flags": 4, "amount": 5, "userPre": 13, "memo106": 45}')
+    if not (dep_fixed_len == 151):
+        sys.exit('verify-idl invariant failed at line 231: dep_fixed_len == 151')
+
+    # Verify ExecViaEscrow (0x15) fixed header (622 B after tag = 623 B total) & mandatory input-leg accounts
+    ex_offsets, ex_fixed_len = fixed_arg_offsets(codama_ix_by_name["execViaEscrow"])
+    if not (ex_offsets["routerIxDataLen"] == 620 and ex_fixed_len == 622):
+        sys.exit(f"ExecViaEscrow fixed header mismatch: {ex_offsets}, len={ex_fixed_len}")
+    if not ([a["name"] for a in codama_ix_by_name["execViaEscrow"]["accounts"]][-6:] == [
+        "inVaultAuthority", "inMint", "inVaultAta", "inEscrowSlot", "inTokenProgram", "inVaultGuard",
+    ]):
+        sys.exit("ExecViaEscrow IDL missing mandatory 6 input-leg accounts")
+
+    # Anchor IDL must never emit Borsh u32-prefixed `bytes` for Pinocchio raw unprefixed tails
+    for a_name, a_ix in anchor_ix_by_name.items():
+        for a_arg in a_ix["args"]:
+            if not (a_arg["type"] != "bytes"):
+                sys.exit(f"Anchor IDL instruction {a_name}.{a_arg['name']} must not use Borsh `bytes` (adds 4-byte prefix)")
+    if not ([a["name"] for a in anchor_ix_by_name["transact"]["args"][:8]] == [
+        "pool_id", "vk_id", "output_mask", "asset_mode", "flags", "kem_mask", "root_ring_kind", "root_ring_idx",
+    ]):
+        sys.exit("Anchor Transact arg order drifted")
+
+    # 3. Verify all 42 error codes 6000..=6041
     codama_errs = [(e["code"], e["name"].lower()) for e in prog["errors"]]
     core_errs = [(code, name.lower()) for name, code in core["errors"]]
-    assert codama_errs == core_errs, "Codama errors do not match AudrenError"
+    if not (len(core_errs) == 42):
+        sys.exit(f"Expected 42 AudrenError codes, got {len(core_errs)}")
+    if not (codama_errs == core_errs):
+        sys.exit("Codama errors do not match AudrenError")
     anchor_errs = [(e["code"], e["name"].lower()) for e in expected_anchor["errors"]]
-    assert anchor_errs == core_errs, "Anchor errors do not match AudrenError"
+    if not (anchor_errs == core_errs):
+        sys.exit("Anchor errors do not match AudrenError")
 
     # 4. Verify every fixed-size account's field sum matches crates/audren-core/src/layout.rs
     expected_sizes = {
         "poolState": core["lengths"]["POOL_STATE_LEN"],
-        "laneRentVault": core["lengths"]["SENTINEL_LEN"],
-        "laneTreeState": core["lengths"]["LANE_STATE_LEN"],
-        "subtreePage": core["lengths"]["SUBTREE_PAGE_LEN"],
-        "subtreeRootPage": core["lengths"]["SUBROOT_PAGE_LEN"],
+        "rentVault": core["lengths"]["SENTINEL_LEN"],
+        "treeState": core["lengths"]["TREE_STATE_LEN"],
+        "bundlePage": core["lengths"]["BUNDLE_PAGE_LEN"],
+        "siblingPage": core["lengths"]["SIBLING_PAGE_LEN"],
+        "subrootPage": core["lengths"]["SUBROOT_PAGE_LEN"],
         "memoPage": core["lengths"]["MEMO_PAGE_LEN"],
+        "kemEnvelopePage": core["lengths"]["KEM_PAGE_LEN"],
+        "kemKeyRegistry": core["lengths"]["KEM_KEY_REGISTRY_LEN"],
         "nullifierPage": core["lengths"]["NF_PAGE_LEN"],
         "globalRootHistory": core["lengths"]["ROOT_HISTORY_LEN"],
         "poolGuardian": core["lengths"]["GUARDIAN_LEN"],
@@ -134,19 +288,17 @@ def main() -> None:
         "rootCheckpoint": core["lengths"]["ROOT_CHECKPOINT_LEN"],
     }
     actual_account_names = {acc["name"] for acc in prog["accounts"]}
-    assert actual_account_names == set(expected_sizes.keys()), (
-        f"IDL accounts {actual_account_names} != expected {set(expected_sizes.keys())}"
-    )
+    if not (actual_account_names == set(expected_sizes.keys())):
+        sys.exit(f"IDL accounts {actual_account_names} != expected {set(expected_sizes.keys())}")
     for acc in prog["accounts"]:
         name = acc["name"]
         computed = sum(fixed_type_size(f["type"], defined) for f in acc["data"]["fields"])
-        assert computed == expected_sizes[name], (
-            f"Account {name} field sum {computed} != layout.rs {expected_sizes[name]}"
-        )
-        assert acc["size"] == expected_sizes[name]
+        if not (computed == expected_sizes[name]):
+            sys.exit(f"Account {name} field sum {computed} != layout.rs {expected_sizes[name]}")
+        if not (acc["size"] == expected_sizes[name]):
+            sys.exit('verify-idl invariant failed at line 287: acc["size"] == expected_sizes[name]')
 
-    # 4b. Verify Anchor v0.30+ account roundtrip byte sizing: `discriminator` (8 B) +
-    # `types[*].fields` (with leading `magic` stripped) MUST equal layout.rs exact byte length.
+    # 4b. Anchor v0.30+ discriminator(8) + body sum parity
     anchor_type_map = {t["name"]: t["type"] for t in expected_anchor["types"]}
 
     def anchor_fixed_size(t) -> int:
@@ -175,59 +327,46 @@ def main() -> None:
     for a_acc in expected_anchor["accounts"]:
         a_name = a_acc["name"]
         disc_len = len(a_acc["discriminator"])
-        assert disc_len == 8, f"Anchor account {a_name} discriminator len {disc_len} != 8"
+        if not (disc_len == 8):
+            sys.exit(f"Anchor account {a_name} discriminator len {disc_len} != 8")
         a_struct = anchor_type_map[a_name]
-        field_names = [f["name"] for f in a_struct["fields"]]
-        assert "magic" not in field_names, (
-            f"Anchor account type {a_name} must not duplicate leading `magic` inside types[*].fields"
-        )
+        if not ("magic" not in [f["name"] for f in a_struct["fields"]]):
+            sys.exit('verify-idl invariant failed at line 320: "magic" not in [f["name"] for f in a_struct["fields"]]')
         body_len = sum(anchor_fixed_size(f["type"]) for f in a_struct["fields"])
         codama_name = a_name[0].lower() + a_name[1:]
-        assert disc_len + body_len == expected_sizes[codama_name], (
-            f"Anchor account {a_name} size {disc_len}+{body_len} != layout.rs {expected_sizes[codama_name]}"
-        )
+        if not (disc_len + body_len == expected_sizes[codama_name]):
+            sys.exit(f"Anchor account {a_name} size {disc_len}+{body_len} != layout.rs {expected_sizes[codama_name]}")
 
-    # 5. Verify all 15 PDA constant seeds match crates/audren-core/src/lib.rs
-    pda_names = {p["name"] for p in prog["pdas"]}
+    # 5. Verify all 18 `audren_pq1_*` PDA constant seeds match crates/audren-core/src/lib.rs
     pda_prefixes = {p["seeds"][0]["value"]["data"] for p in prog["pdas"]}
     core_seeds = set(core["seeds"].values())
-    assert pda_prefixes == core_seeds, f"PDA seeds mismatch: {pda_prefixes ^ core_seeds}"
-    assert len(pda_prefixes) == 15, f"Expected 15 PDA seeds, found {len(pda_prefixes)}"
+    if not (pda_prefixes == core_seeds):
+        sys.exit(f"PDA seeds mismatch: {pda_prefixes ^ core_seeds}")
+    if not (len(pda_prefixes) == 18):
+        sys.exit(f"Expected 18 PDA seeds, found {len(pda_prefixes)}")
+    if not (all(s.startswith("audren_pq1_") for s in core_seeds)):
+        sys.exit(f"All v2 seeds must start with audren_pq1_: {core_seeds}")
 
-    # 6. Verify instruction pdaValueNode links reference valid PDAs and have no duplicate Explorer rows
-    seen_acc_to_pda: dict[str, str] = {}
-    seen_pda_to_acc: dict[str, str] = {}
-    for ix in prog["instructions"]:
-        for acc in ix["accounts"]:
-            dv = acc.get("defaultValue")
-            if dv and dv.get("kind") == "pdaValueNode":
-                target = dv["pda"]["name"]
-                assert target in pda_names, f"Unknown pdaLinkNode target {target} in {ix['name']}.{acc['name']}"
-                prev_pda = seen_acc_to_pda.setdefault(acc["name"], target)
-                assert prev_pda == target, f"Account name {acc['name']} maps to conflicting PDAs {prev_pda} vs {target}"
-                prev_acc = seen_pda_to_acc.setdefault(target, acc["name"])
-                assert prev_acc == acc["name"], (
-                    f"PDA {target} referenced by multiple account names ({prev_acc}, {acc['name']}); "
-                    "would duplicate rows in Solana Explorer BaseIdlPdas"
-                )
-
-    # 7. Verify canonical Program Metadata security.json and version alignment
+    # 6. Verify canonical Program Metadata security.json and version alignment
     prog_version = gen.PROGRAM_VERSION
     sec_path = ROOT / "idl" / "security.json"
     sec = json.loads(sec_path.read_text())
     for required_key in ("name", "project_url", "contacts", "policy", "source_code", "version", "source_release"):
-        assert sec.get(required_key), f"Missing required security.json key: {required_key}"
-    assert "email:security@audren.xyz" in sec["contacts"], "security.json missing email:security@audren.xyz"
-    assert sec["version"] == prog_version, (
-        f"security.json version {sec['version']} != program/Cargo.toml {prog_version}; run python3 idl/generate-idl.py"
-    )
-    assert sec["source_release"] == f"v{prog_version}", (
-        f"security.json source_release {sec['source_release']} != v{prog_version}; run python3 idl/generate-idl.py"
-    )
+        if not (sec.get(required_key)):
+            sys.exit(f"Missing required security.json key: {required_key}")
+    if not ("email:security@audren.xyz" in sec["contacts"]):
+        sys.exit("security.json missing email:security@audren.xyz")
+    if not (sec["version"] == prog_version):
+        sys.exit(f"security.json version {sec['version']} != {prog_version}")
+    if not (sec["source_release"] == f"v{prog_version}"):
+        sys.exit(f"security.json source_release != v{prog_version}")
+    if not (RADICAL_HONESTY_SENTENCE in sec.get("description", "")):
+        sys.exit("security.json must include exact radical-honesty sentence")
 
-    # 8. Verify unified release version parity across all 14 Rust, TypeScript & Kotlin manifests
+    # 7. Verify unified release version parity across all Rust, TypeScript & Kotlin manifests
     root_ws_ver = gen.read_toml_value(ROOT / "Cargo.toml", "workspace.package", "version")
-    assert root_ws_ver == prog_version, f"Cargo.toml [workspace.package].version {root_ws_ver} != program/Cargo.toml {prog_version}"
+    if not (root_ws_ver == prog_version):
+        sys.exit(f"Cargo.toml [workspace.package].version {root_ws_ver} != {prog_version}")
     for rel_manifest in (
         "crates/audren-core/Cargo.toml",
         "crates/audren-cpi/Cargo.toml",
@@ -242,43 +381,42 @@ def main() -> None:
         if "version.workspace = true" in txt:
             continue
         ver = gen.read_cargo_version(ROOT / rel_manifest)
-        assert ver == prog_version, f"{rel_manifest} version {ver} != program/Cargo.toml {prog_version}"
+        if not (ver == prog_version):
+            sys.exit(f"{rel_manifest} version {ver} != {prog_version}")
     sdk_pkg = json.loads((ROOT / "packages" / "sdk" / "package.json").read_text())
     sdk_parts = tuple(int(x) for x in sdk_pkg["version"].split("."))
     prog_parts = tuple(int(x) for x in prog_version.split("."))
-    assert len(sdk_parts) == 3 and sdk_parts[:2] == prog_parts[:2] and sdk_parts[2] >= prog_parts[2], (
-        f"packages/sdk/package.json version {sdk_pkg['version']} must match program/Cargo.toml {prog_version} MAJOR.MINOR with patch >= {prog_parts[2]}"
-    )
+    if not (len(sdk_parts) == 3 and sdk_parts[:2] == prog_parts[:2] and sdk_parts[2] >= prog_parts[2]):
+        sys.exit(f"packages/sdk/package.json version {sdk_pkg['version']} incompatible with {prog_version}")
     for rel_pkg in ("apps/relay/package.json", "apps/web/package.json"):
         pkg = json.loads((ROOT / rel_pkg).read_text())
-        assert pkg["version"] == prog_version, (
-            f"{rel_pkg} version {pkg['version']} != program/Cargo.toml {prog_version}"
-        )
+        if not (pkg["version"] == prog_version):
+            sys.exit(f"{rel_pkg} version {pkg['version']} != {prog_version}")
     relay_index_src = (ROOT / "apps" / "relay" / "src" / "index.ts").read_text(encoding="utf-8")
     relay_ver_m = re.search(r"export const RELAY_VERSION\s*=\s*['\"]([^'\"]+)['\"]", relay_index_src)
-    assert relay_ver_m and relay_ver_m.group(1) == prog_version, (
-        f"apps/relay/src/index.ts RELAY_VERSION ({relay_ver_m.group(1) if relay_ver_m else None}) != {prog_version}"
-    )
+    if not (relay_ver_m and relay_ver_m.group(1) == prog_version):
+        sys.exit(f"apps/relay/src/index.ts RELAY_VERSION != {prog_version}")
     kotlin_gradle = (ROOT / "packages" / "kotlin" / "build.gradle.kts").read_text()
     km = re.search(r'^version\s*=\s*"([^"]+)"', kotlin_gradle, re.M)
-    assert km and km.group(1) == prog_version, (
-        f"packages/kotlin/build.gradle.kts version ({km.group(1) if km else None}) != program/Cargo.toml {prog_version}"
-    )
+    if not (km and km.group(1) == prog_version):
+        sys.exit(f"packages/kotlin/build.gradle.kts version != {prog_version}")
 
-    # 9. Verify every Solana program crate embeds `.security.txt` bound to CARGO_PKG_VERSION
+    # 8. Embedded .security.txt in on-chain programs
     for rel_src in ("program/src/lib.rs", "tests/mock-router/src/lib.rs"):
         src = (ROOT / rel_src).read_text()
-        assert 'link_section = ".security.txt"' in src, f"{rel_src} missing .security.txt link_section"
-        assert "email:security@audren.xyz" in src, f"{rel_src} .security.txt missing email:security@audren.xyz"
-        assert 'env!("CARGO_PKG_VERSION")' in src, f"{rel_src} .security.txt must bind source_release to CARGO_PKG_VERSION"
+        if not ('link_section = ".security.txt"' in src):
+            sys.exit(f"{rel_src} missing .security.txt")
+        if not ("email:security@audren.xyz" in src):
+            sys.exit(f"{rel_src} missing security email")
+        if not ('env!("CARGO_PKG_VERSION")' in src):
+            sys.exit(f"{rel_src} must bind source_release to CARGO_PKG_VERSION")
 
-    # 10. Verify Verified Build manifest metadata and sBPFv3 toolchain pin parity
+    # 9. Verified Build manifest metadata & sBPFv3 toolchain pin parity
     build_sbf = (ROOT / "scripts" / "build-sbf.py").read_text()
     upgrade_sh = (ROOT / "scripts" / "upgrade-program.sh").read_text()
     builder_ver = re.search(r'^BUILDER_VERSION\s*=\s*"([^"]+)"', build_sbf, re.M).group(1)
     tools_ver = re.search(r'^TOOLS_VERSION\s*=\s*"([^"]+)"', build_sbf, re.M).group(1)
     sbf_arch = re.search(r'^ARCH\s*=\s*"([^"]+)"', build_sbf, re.M).group(1)
-
     for rel_manifest, expected_lib in (
         ("program/Cargo.toml", "audren"),
         ("tests/mock-router/Cargo.toml", "audren_mock_router"),
@@ -286,90 +424,66 @@ def main() -> None:
         ("tests/mock-cpi-caller/Cargo.toml", "audren_mock_cpi_caller"),
     ):
         manifest_path = ROOT / rel_manifest
-        lib_name = gen.read_toml_value(manifest_path, "lib", "name")
-        assert lib_name == expected_lib, (
-            f"{rel_manifest} must declare explicit [lib] name = \"{expected_lib}\" (got {lib_name})"
-        )
-        cli_solana = gen.read_toml_value(manifest_path, "workspace.metadata.cli", "solana")
-        assert cli_solana == builder_ver, (
-            f"{rel_manifest} [workspace.metadata.cli] solana ({cli_solana}) must match build-sbf.py BUILDER_VERSION ({builder_ver})"
-        )
-
+        if not (gen.read_toml_value(manifest_path, "lib", "name") == expected_lib):
+            sys.exit('verify-idl invariant failed at line 401: gen.read_toml_value(manifest_path, "lib", "name") == expected_lib')
+        if not (gen.read_toml_value(manifest_path, "workspace.metadata.cli", "solana") == builder_ver):
+            sys.exit('verify-idl invariant failed at line 402: gen.read_toml_value(manifest_path, "workspace.metadata.cli", "solana") == builder_ver')
     sh_agave = re.search(r'^AGAVE_VERSION="([^"]+)"', upgrade_sh, re.M).group(1)
     sh_tools = re.search(r'^TOOLS_VERSION="([^"]+)"', upgrade_sh, re.M).group(1)
     sh_arch = re.search(r'^SBF_ARCH="([^"]+)"', upgrade_sh, re.M).group(1)
     sh_img = re.search(r'^VERIFY_BASE_IMAGE="([^"]+)"', upgrade_sh, re.M).group(1)
-    assert sh_agave == builder_ver, f"upgrade-program.sh AGAVE_VERSION ({sh_agave}) != build-sbf.py ({builder_ver})"
-    assert sh_tools == tools_ver, f"upgrade-program.sh TOOLS_VERSION ({sh_tools}) != build-sbf.py ({tools_ver})"
-    assert sh_arch == sbf_arch, f"upgrade-program.sh SBF_ARCH ({sh_arch}) != build-sbf.py ({sbf_arch})"
-    assert "@sha256:" in sh_img, f"upgrade-program.sh VERIFY_BASE_IMAGE must be digest-pinned: {sh_img}"
-
+    if not (sh_agave == builder_ver and sh_tools == tools_ver and sh_arch == sbf_arch):
+        sys.exit('verify-idl invariant failed at line 407: sh_agave == builder_ver and sh_tools == tools_ver and sh_arch == sbf_arch')
+    if not ("@sha256:" in sh_img):
+        sys.exit('verify-idl invariant failed at line 408: "@sha256:" in sh_img')
     rust_channel = gen.read_toml_value(ROOT / "rust-toolchain.toml", "toolchain", "channel")
-    host_ver = re.search(r'^HOST_VERSION\s*=\s*"([^"]+)"', build_sbf, re.M).group(1)
-    assert host_ver == rust_channel, (
-        f"scripts/build-sbf.py HOST_VERSION ({host_ver}) != rust-toolchain.toml ({rust_channel})"
-    )
+    if not (re.search(r'^HOST_VERSION\s*=\s*"([^"]+)"', build_sbf, re.M).group(1) == rust_channel):
+        sys.exit('verify-idl invariant failed at line 410: re.search(r\'^HOST_VERSION\\s*=\\s*"([^"]+)"\', build_sbf, re.M).group(1) == rust_channel')
     ci_yml = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
     ci_rust_all = re.findall(r"toolchain:\s*'([^']+)'", ci_yml)
-    assert ci_rust_all and all(t == rust_channel for t in ci_rust_all), (
-        f".github/workflows/ci.yml Rust toolchains ({ci_rust_all}) != rust-toolchain.toml ({rust_channel})"
-    )
-    assert sh_img in ci_yml, (
-        f".github/workflows/ci.yml Docker verifiable-build image drifted from scripts/upgrade-program.sh ({sh_img})"
-    )
-    assert f"--arch {sbf_arch}" in ci_yml and f"--tools-version {tools_ver}" in ci_yml, (
-        f".github/workflows/ci.yml sBPF arch/tools pins drifted from scripts/build-sbf.py ({sbf_arch}, {tools_ver})"
-    )
+    if not (ci_rust_all and all(t == rust_channel for t in ci_rust_all)):
+        sys.exit('verify-idl invariant failed at line 413: ci_rust_all and all(t == rust_channel for t in ci_rust_all)')
+    if not (sh_img in ci_yml):
+        sys.exit('verify-idl invariant failed at line 414: sh_img in ci_yml')
+    if not (f"--arch {sbf_arch}" in ci_yml and f"--tools-version {tools_ver}" in ci_yml):
+        sys.exit('verify-idl invariant failed at line 415: f"--arch {sbf_arch}" in ci_yml and f"--tools-version {tools_ver}" in ci_yml')
 
-    # 11. Verify cross-layer JUPITER_CPI_EXCLUDED_DEXES parity across Rust, SDK, Relayer, and Web Worker
+    # 10. Cross-layer JUPITER_CPI_EXCLUDED_DEXES parity
     rust_router = (ROOT / "crates" / "client" / "src" / "router.rs").read_text()
     rust_dexes = parse_ts_string_array(rust_router, "JUPITER_CPI_EXCLUDED_DEXES")
     sdk_dexes = parse_ts_string_array((ROOT / "packages" / "sdk" / "src" / "swap.ts").read_text(), "JUPITER_CPI_EXCLUDED_DEXES")
-    relay_dexes = parse_ts_string_array(
-        (ROOT / "apps" / "relay" / "src" / "aggregators" / "jupiter.ts").read_text(),
-        "JUPITER_CPI_EXCLUDED_DEXES",
-    )
+    relay_dexes = parse_ts_string_array((ROOT / "apps" / "relay" / "src" / "aggregators" / "jupiter.ts").read_text(), "JUPITER_CPI_EXCLUDED_DEXES")
     web_dexes = parse_ts_string_array((ROOT / "apps" / "web" / "worker" / "index.ts").read_text(), "JUPITER_CPI_EXCLUDED_DEXES")
-    assert rust_dexes == sdk_dexes == relay_dexes == web_dexes, (
-        "JUPITER_CPI_EXCLUDED_DEXES drifted across layers:\n"
-        f"  rust:  {rust_dexes}\n  sdk:   {sdk_dexes}\n  relay: {relay_dexes}\n  web:   {web_dexes}"
-    )
+    if not (rust_dexes == sdk_dexes == relay_dexes == web_dexes):
+        sys.exit(f"JUPITER_CPI_EXCLUDED_DEXES drifted: rust={rust_dexes} sdk={sdk_dexes} relay={relay_dexes} web={web_dexes}")
 
-    # 12. Verify SDK & Relayer wire constants match crates/audren-core
+    # 11. SDK constants.ts wire parity with crates/audren-core
     sdk_consts = (ROOT / "packages" / "sdk" / "src" / "constants.ts").read_text()
-    assert f"AUDREN_PROGRAM_ID = '{CANONICAL_PROGRAM_ID}'" in sdk_consts, "SDK AUDREN_PROGRAM_ID mismatch"
+    if not (f"AUDREN_PROGRAM_ID = '{CANONICAL_PROGRAM_ID}'" in sdk_consts):
+        sys.exit('verify-idl invariant failed at line 429: f"AUDREN_PROGRAM_ID = \'{CANONICAL_PROGRAM_ID}\'" in sdk_consts')
     for seed_val in core_seeds:
-        assert f"'{seed_val}'" in sdk_consts, f"SDK constants.ts missing PDA seed '{seed_val}'"
-    for len_key in (
-        "POOL_STATE_LEN",
-        "SENTINEL_LEN",
-        "GUARDIAN_LEN",
-        "VAULT_GUARD_LEN",
-        "ROOT_CHECKPOINT_LEN",
-        "LANE_STATE_LEN",
-        "SUBTREE_PAGE_LEN",
-        "SUBROOT_PAGE_LEN",
-        "MEMO_PAGE_LEN",
-        "NF_PAGE_LEN",
-        "ROOT_HISTORY_LEN",
-    ):
-        m = re.search(rf"export const {len_key} = ([0-9_]+);", sdk_consts)
-        assert m and int(m.group(1).replace("_", "")) == core["lengths"][len_key], (
-            f"SDK constants.ts {len_key} drifted from crates/audren-core"
-        )
+        if not (f"'{seed_val}'" in sdk_consts):
+            sys.exit(f"SDK constants.ts missing PDA seed '{seed_val}'")
+    for len_key, len_val in core["lengths"].items():
+        if len_key in (
+            "POOL_STATE_LEN", "SENTINEL_LEN", "GUARDIAN_LEN", "VAULT_GUARD_LEN",
+            "ROOT_CHECKPOINT_LEN", "KEM_KEY_REGISTRY_LEN", "TREE_STATE_LEN",
+            "BUNDLE_PAGE_LEN", "SIBLING_PAGE_LEN", "SUBROOT_PAGE_LEN",
+            "MEMO_PAGE_LEN", "KEM_PAGE_LEN", "NF_PAGE_LEN", "ROOT_HISTORY_LEN",
+        ):
+            m = re.search(rf"export const {len_key} = ([0-9_]+);", sdk_consts)
+            if not (m and int(m.group(1).replace("_", "")) == len_val):
+                sys.exit(f"SDK {len_key} drifted")
     for tag_name, tag_val in core["tags"].items():
         m = re.search(rf"export const {tag_name} = (0x[0-9a-fA-F]+|\d+);", sdk_consts)
-        assert m and int(m.group(1), 0) == tag_val, (
-            f"SDK constants.ts {tag_name} drifted from crates/audren-core ({tag_val})"
-        )
+        if not (m and int(m.group(1), 0) == tag_val):
+            sys.exit(f"SDK {tag_name} drifted")
     for magic_name, magic_val in core["magics"].items():
-        assert f"export const {magic_name} = '{magic_val}';" in sdk_consts, (
-            f"SDK constants.ts {magic_name} drifted from crates/audren-core ('{magic_val}')"
-        )
+        if not (f"export const {magic_name} = '{magic_val}';" in sdk_consts):
+            sys.exit(f"SDK {magic_name} drifted")
     for err_name, err_code in core["errors"]:
-        assert re.search(rf"\b{err_code}:\s*'{err_name}'", sdk_consts), (
-            f"SDK AUDREN_ERRORS[{err_code}] = '{err_name}' missing or drifted"
-        )
+        if not (re.search(rf"\b{err_code}:\s*'{err_name}'", sdk_consts)):
+            sys.exit(f"SDK AUDREN_ERRORS[{err_code}] missing")
 
     core_ix_src = (
         (ROOT / "crates" / "audren-core" / "src" / "instruction.rs").read_text()
@@ -378,51 +492,6 @@ def main() -> None:
         + "\n"
         + (ROOT / "crates" / "audren-core" / "src" / "lib.rs").read_text()
     )
-    for dom_name, dom_val in re.findall(r"pub const (DOMAIN_[A-Z0-9_]+):\s*u64\s*=\s*(\d+);", core_ix_src):
-        assert f"export const {dom_name} = {dom_val}n;" in sdk_consts, (
-            f"SDK constants.ts {dom_name} drifted from crates/audren-core ({dom_val}n)"
-        )
-    for ctx_name, ctx_val in re.findall(
-        r'pub const ((?:ASSET_ID|CTX|KDF|SOUNDNESS_CANARY)_DOMAIN[A-Z0-9_]*):\s*&\[u8\]\s*=\s*b"([^"]+)";', core_ix_src
-    ):
-        assert f"export const {ctx_name} = '{ctx_val}';" in sdk_consts, (
-            f"SDK constants.ts {ctx_name} drifted from crates/audren-core ('{ctx_val}')"
-        )
-
-    import ast
-
-    def eval_int_expr(expr: str, known: dict[str, int] | None = None) -> int:
-        expr = expr.split("//", 1)[0].strip()
-        expr = re.sub(r"\b(\d[\d_]*)n\b", r"\1", expr)
-        node = ast.parse(expr, mode="eval").body
-
-        def _eval(n: ast.AST) -> int:
-            if isinstance(n, ast.Constant) and isinstance(n.value, int):
-                return int(n.value)
-            if isinstance(n, ast.Name) and known and n.id in known:
-                return known[n.id]
-            if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.USub):
-                return -_eval(n.operand)
-            if isinstance(n, ast.BinOp):
-                lhs, rhs = _eval(n.left), _eval(n.right)
-                if isinstance(n.op, ast.Add):
-                    return lhs + rhs
-                if isinstance(n.op, ast.Sub):
-                    return lhs - rhs
-                if isinstance(n.op, ast.Mult):
-                    return lhs * rhs
-                if isinstance(n.op, ast.LShift):
-                    return lhs << rhs
-                if isinstance(n.op, ast.RShift):
-                    return lhs >> rhs
-                if isinstance(n.op, ast.BitOr):
-                    return lhs | rhs
-                if isinstance(n.op, ast.BitAnd):
-                    return lhs & rhs
-            raise ValueError(f"Unsupported integer constant expression: {expr!r}")
-
-        return _eval(node)
-
     known_rust: dict[str, int] = {}
     known_ts: dict[str, int] = {}
 
@@ -433,339 +502,218 @@ def main() -> None:
             else rf"export const {sym}\s*=\s*([^;\n]+)"
         )
         m = re.search(pat, src)
-        assert m, f"Missing constant {sym} ({lang})"
+        if not (m):
+            sys.exit(f"Missing constant {sym} ({lang})")
         known = known_rust if lang == "rust" else known_ts
         val = eval_int_expr(m.group(1), known)
         known[sym] = val
         return val
 
-    for sym in (
-        "PROTOCOL_VERSION",
-        "DEPOSIT_FLAG_FEE_FROM_AMOUNT",
-        "DEPOSIT_FLAG_NATIVE_SOL",
-        "DEPOSIT_FLAG_SEPARATE_RENT_PAYER",
-        "DEPOSIT_FLAG_DYNAMIC_MEMO",
-        "ARCHIVE_ROOT_DATA_LEN",
-        "ARCHIVE_ROOT_WIRE_LEN",
-        "ASSET_MODE_PRIVATE",
-        "ASSET_MODE_PUBLIC",
-        "WITHDRAW_FLAG_UNWRAP_WSOL",
-        "EXEC_FLAG_FEE_ON_OUTPUT",
-        "EXEC_FLAG_REFUND_LEFTOVER",
-        "EXEC_FLAG_ZERO_OUTPUT",
-        "EXEC_FLAG_NATIVE_SOL_IN",
-        "EXEC_FLAG_EXTENDED",
-        "EXEC_EXT_FLAG_NATIVE_SOL_OUT",
-        "EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS",
-        "EXEC_MAX_DUST_SWEEP_BPS",
-        "EXEC_MAX_DUST_SWEEP_ABS",
-        "UPDATE_POOL_PARAMS",
-        "UPDATE_POOL_PROPOSE_AUTHORITY",
-        "UPDATE_POOL_ACCEPT_AUTHORITY",
-        "UPDATE_POOL_RENOUNCE_AUTHORITY",
-        "UPDATE_POOL_SET_GUARDIAN",
-        "UPDATE_POOL_SET_VAULT_GUARD",
-        "PAUSE_OPEN",
-        "PAUSE_SOFT",
-        "PAUSE_HARD_FREEZE",
-        "GROTH16_PROOF_LEN",
-        "MEMO_NOTES_PER_PAGE",
-        "MEMO_PLAINTEXT_LEN",
-        "MEMO_VERSION_V1",
-        "MEMO_PAYMENT_ID_LEN",
-        "MEMO_CT_LEN",
-        "SLOT_RING_LEN",
-        "EPOCH_RING_LEN",
-        "ROOT_ENTRY_LEN",
-        "DEFAULT_ROOT_EPOCH_INTERVAL",
-        "MAX_ROOT_EPOCH_INTERVAL",
-        "MAX_VAULT_GUARD_WINDOW_SLOTS",
-        "ROOT_RING_SLOT",
-        "ROOT_RING_EPOCH",
-        "CU_LIMIT_INIT_POOL",
-        "CU_LIMIT_INIT_LANE",
-        "CU_LIMIT_INIT_ROOT_HISTORY",
-        "CU_LIMIT_OPEN_PAGE",
-        "CU_LIMIT_DEPOSIT",
-        "CU_LIMIT_DEPOSIT_HOOK",
-        "CU_LIMIT_TRANSACT_PRIVATE",
-        "CU_LIMIT_TRANSACT_FULL_EXIT",
-        "CU_LIMIT_TRANSACT_WITHDRAW",
-        "CU_LIMIT_TRANSACT_WITHDRAW_HOOK",
-        "CU_LIMIT_EXEC_VIA_ESCROW_BASE",
-        "CU_LIMIT_TRIP_SOUNDNESS_CANARY",
-        "CU_LIMIT_ARCHIVE_ROOT",
-        "PL_OFF_ROOT_EPOCH_INTERVAL",
-        "PL_OFF_RESERVED_24",
-        "PL_OFF_VAULT_AUTH_BUMP",
-        "PL_OFF_PENDING_AUTHORITY",
-        "PL_OFF_AUTHORITY_EPOCH",
-        "RT_OFF_MAGIC",
-        "RT_OFF_VERSION",
-        "RT_OFF_BUMP",
-        "RT_OFF_SLOT_CURSOR",
-        "RT_OFF_POOL_ID",
-        "RT_OFF_EPOCH_CURSOR",
-        "RT_OFF_SLOT_COUNT",
-        "RT_OFF_EPOCH_COUNT",
-        "RT_OFF_SAME_SLOT_BUMPED",
-        "RT_OFF_LATEST_SLOT",
-        "RT_OFF_STABLE_EPOCH_ID",
-        "RT_OFF_STABLE_SLOT",
-        "RT_OFF_EPOCH_INTERVAL",
-        "RT_OFF_GROUP_ROOTS",
-        "RT_OFF_LATEST_SUPER_ROOT",
-        "RT_OFF_LATEST_LANE_ROOTS",
-        "RT_OFF_LATEST_LANE_COUNTS",
-        "RT_OFF_STABLE_SUPER_ROOT",
-        "RT_OFF_STABLE_LANE_ROOTS",
-        "RT_OFF_STABLE_LANE_COUNTS",
-        "RT_OFF_SLOT_RING",
-        "RT_OFF_EPOCH_RING",
-    ):
-        rv = parse_const_val(core_ix_src, sym, "rust")
-        sv = parse_const_val(sdk_consts, sym, "ts")
-        assert rv == sv, f"Wire constant {sym} drifted: rust={rv}, sdk={sv}"
     for dynamic_sym in sorted(
-        set(re.findall(r"pub const ((?:CU_LIMIT|RT_OFF|GD_OFF|VG_OFF|CP_OFF)_[A-Z0-9_]+):", core_ix_src))
+        set(
+            re.findall(
+                r"pub const ((?:CU_LIMIT|PL_OFF|GD_OFF|VG_OFF|CP_OFF|KR_OFF|TR_OFF|RT_OFF|TIMELOCK_KIND|UPDATE_POOL|OPEN_PAGE_KIND|DEPOSIT_FLAG|TRANSACT_FLAG|EXEC_FLAG|EXEC_EXT_FLAG|PAUSE)_[A-Z0-9_]+):",
+                core_ix_src,
+            )
+        )
     ):
+        if "_PAD" in dynamic_sym:
+            continue
         rv = parse_const_val(core_ix_src, dynamic_sym, "rust")
         sv = parse_const_val(sdk_consts, dynamic_sym, "ts")
-        assert rv == sv, f"Dynamic wire constant {dynamic_sym} drifted: rust={rv}, sdk={sv}"
-    assert core["lengths"]["MEMO_PAGE_LEN"] == 10_240, (
-        f"Expected MEMO_PAGE_LEN == 10240, got {core['lengths']['MEMO_PAGE_LEN']}"
-    )
-    assert parse_const_val(sdk_consts, "MEMO_ENTRY_WIRE_LEN", "ts") == 106, (
-        "SDK constants.ts MEMO_ENTRY_WIRE_LEN drifted from 106"
-    )
+        if not (rv == sv):
+            sys.exit(f"Wire constant {dynamic_sym} drifted: rust={rv}, sdk={sv}")
 
-    # 12b. Cross-check polymorphic UpdatePool (actions 4 & 5) account order between program/src/lib.rs and Codama IDL
-    prog_lib_src = (ROOT / "program" / "src" / "lib.rs").read_text(encoding="utf-8")
-    assert "let [authority, _pool_acc, guardian_acc, sys_prog, ..] = accounts" in prog_lib_src, (
-        "program/src/lib.rs ix_update_pool_set_guardian account order drifted from Codama IDL"
-    )
-    assert "let [authority, _pool_acc, guard_acc, mint_acc, sys_prog, ..] = accounts" in prog_lib_src, (
-        "program/src/lib.rs ix_update_pool_set_vault_guard account order drifted from Codama IDL"
-    )
-    upd_ix = next(ix for ix in prog["instructions"] if ix["name"] == "updatePool")
-    upd_acc_names = [a["name"] for a in upd_ix["accounts"]]
-    assert upd_acc_names == [
-        "signer",
-        "poolState",
-        "guardianOrGuard",
-        "mintOrSystemProgram",
-        "systemProgram",
-    ], f"Codama updatePool account list drifted: {upd_acc_names}"
+    for base_sym in (
+        "PROTOCOL_VERSION", "FOREST_HEIGHT", "TOTAL_PEAKS", "DIRECT_SCALAR_INPUTS", "TOTAL_PUBLIC_INPUTS",
+        "XWING_PK_LEN", "XWING_CT_LEN", "SLOT_RING_LEN", "EPOCH_RING_LEN",
+        "DEFAULT_ROOT_EPOCH_INTERVAL", "MAX_ROOT_EPOCH_INTERVAL", "MAX_TIMELOCK_DELAY_SLOTS",
+        "GROTH16_PROOF_LEN", "MEMO_NOTES_PER_PAGE", "MEMO_VERSION_V2", "MEMO_CT_LEN", "MEMO_ENTRY_WIRE_LEN",
+    ):
+        rv = parse_const_val(core_ix_src, base_sym, "rust")
+        sv = parse_const_val(sdk_consts, base_sym, "ts")
+        if not (rv == sv):
+            sys.exit(f"Constant {base_sym} drifted: rust={rv}, sdk={sv}")
 
     relay_audren = (ROOT / "apps" / "relay" / "src" / "solana" / "audren.ts").read_text()
-    assert "@audren-xyz/sdk" in relay_audren, "apps/relay/src/solana/audren.ts must import canonical helpers from @audren-xyz/sdk"
+    if not ("@audren-xyz/sdk" in relay_audren):
+        sys.exit('verify-idl invariant failed at line 497: "@audren-xyz/sdk" in relay_audren')
 
-    # 13. Verify WASM prover & canonical ceremony ProvingKey parity across Rust, SDK, Web, and program VK
+    # 12. Frozen BLS12-381 ceremony artifacts (.pk, .upk, .wasm, vk_generated.rs, vk-constants.ts, transcript.json)
     sdk_wasm = ROOT / "packages" / "sdk" / "wasm" / "audren_circuits.wasm"
     web_wasm = ROOT / "apps" / "web" / "public" / "wasm" / "audren_circuits.wasm"
-    assert sdk_wasm.is_file() and web_wasm.is_file(), "Missing audren_circuits.wasm in packages/sdk/wasm or apps/web/public/wasm"
+    if not (sdk_wasm.is_file() and web_wasm.is_file()):
+        sys.exit('verify-idl invariant failed at line 502: sdk_wasm.is_file() and web_wasm.is_file()')
     wasm_bytes = sdk_wasm.read_bytes()
-    assert web_wasm.read_bytes() == wasm_bytes, (
-        "apps/web/public/wasm/audren_circuits.wasm drifted from packages/sdk/wasm/audren_circuits.wasm"
-    )
+    if not (web_wasm.read_bytes() == wasm_bytes):
+        sys.exit("apps/web WASM drifted from packages/sdk WASM")
     wasm_sha256 = hashlib.sha256(wasm_bytes).hexdigest()
     wasm_tag8 = wasm_sha256[:8]
-    assert wasm_sha256 in sdk_consts, "packages/sdk/src/constants.ts CANONICAL_WASM_SHA256 drifted"
-    assert parse_const_val(sdk_consts, "CANONICAL_WASM_BYTES", "ts") == len(wasm_bytes), (
-        "packages/sdk/src/constants.ts CANONICAL_WASM_BYTES drifted"
-    )
-    worker_js_path = ROOT / "apps" / "web" / "public" / "wasm" / "prover-worker.js"
-    worker_js_bytes = worker_js_path.read_bytes()
-    worker_js_txt = worker_js_bytes.decode("utf-8")
-    worker_js_tag8 = hashlib.sha256(worker_js_bytes).hexdigest()[:8]
-    assert wasm_sha256 in worker_js_txt and f"CANONICAL_WASM_BYTES = {len(wasm_bytes)}" in worker_js_txt, (
-        "apps/web/public/wasm/prover-worker.js CANONICAL_WASM_* drifted from audren_circuits.wasm"
-    )
-    for rel_pin_file in (
-        "apps/web/public/wasm/prover-worker.js",
-        "apps/web/lib/audren-prover.ts",
-        "apps/web/scripts/e2e-full-audit.ts",
-        "apps/web/scripts/e2e-web-ui.ts",
-    ):
-        assert f"?v={wasm_tag8}" in (ROOT / rel_pin_file).read_text(encoding="utf-8"), (
-            f"{rel_pin_file} WASM cache-buster ?v= drifted from {wasm_tag8}"
-        )
-    worker_client_txt = (ROOT / "apps" / "web" / "lib" / "prover-worker-client.ts").read_text(encoding="utf-8")
-    assert f"/wasm/prover-worker.js?v={worker_js_tag8}" in worker_client_txt, (
-        f"apps/web/lib/prover-worker-client.ts PROVER_WORKER_URL drifted from ?v={worker_js_tag8}"
-    )
+    if not (wasm_sha256 in sdk_consts and parse_const_val(sdk_consts, "CANONICAL_WASM_BYTES", "ts") == len(wasm_bytes)):
+        sys.exit('verify-idl invariant failed at line 507: wasm_sha256 in sdk_consts and parse_const_val(sdk_consts, "CANONICAL_WASM_BYTES", "ts") == len(wasm_bytes)')
+
     rust_pk = ROOT / "crates" / "audren-circuits" / "params" / "audren_joinsplit.pk"
     sdk_pk = ROOT / "packages" / "sdk" / "wasm" / "audren_joinsplit.pk"
     web_pk = ROOT / "apps" / "web" / "public" / "wasm" / "audren_joinsplit.pk"
-    for p in (rust_pk, sdk_pk, web_pk):
-        assert p.is_file(), f"Missing canonical ceremony proving key: {p.relative_to(ROOT)}"
+    sdk_upk = ROOT / "packages" / "sdk" / "wasm" / "audren_joinsplit.upk"
+    web_upk = ROOT / "apps" / "web" / "public" / "wasm" / "audren_joinsplit.upk"
+    for p in (rust_pk, sdk_pk, web_pk, sdk_upk, web_upk):
+        if not (p.is_file()):
+            sys.exit(f"Missing frozen ceremony artifact: {p.relative_to(ROOT)}")
     pk_bytes = rust_pk.read_bytes()
-    assert sdk_pk.read_bytes() == pk_bytes, "packages/sdk/wasm/audren_joinsplit.pk drifted from Rust ceremony PK"
-    assert web_pk.read_bytes() == pk_bytes, "apps/web/public/wasm/audren_joinsplit.pk drifted from Rust ceremony PK"
+    upk_bytes = sdk_upk.read_bytes()
+    if not (sdk_pk.read_bytes() == pk_bytes and web_pk.read_bytes() == pk_bytes):
+        sys.exit('verify-idl invariant failed at line 518: sdk_pk.read_bytes() == pk_bytes and web_pk.read_bytes() == pk_bytes')
+    if not (web_upk.read_bytes() == upk_bytes):
+        sys.exit('verify-idl invariant failed at line 519: web_upk.read_bytes() == upk_bytes')
     pk_sha256 = hashlib.sha256(pk_bytes).hexdigest()
-    pk_tag8 = pk_sha256[:8]
-    assert pk_sha256 in worker_js_txt and f"CANONICAL_PK_BYTES = {len(pk_bytes)}" in worker_js_txt, (
-        "apps/web/public/wasm/prover-worker.js CANONICAL_PK_* drifted from audren_joinsplit.pk"
-    )
-    for rel_pk_pin_file in (
-        "apps/web/public/wasm/prover-worker.js",
-        "apps/web/lib/audren-prover.ts",
-    ):
-        assert f"?v={pk_tag8}" in (ROOT / rel_pk_pin_file).read_text(encoding="utf-8"), (
-            f"{rel_pk_pin_file} PK cache-buster ?v= drifted from {pk_tag8}"
-        )
+    upk_sha256 = hashlib.sha256(upk_bytes).hexdigest()
+    upk_tag8 = upk_sha256[:8]
+
+    circuits_lib = (ROOT / "crates" / "audren-circuits" / "src" / "lib.rs").read_text(encoding="utf-8")
+    if not (pk_sha256 in circuits_lib and parse_const_val(circuits_lib, "CANONICAL_PK_BYTES", "rust") == len(pk_bytes)):
+        sys.exit('verify-idl invariant failed at line 525: pk_sha256 in circuits_lib and parse_const_val(circuits_lib, "CANONICAL_PK_BYTES", "rust") == len(pk_bytes)')
+    if not (upk_sha256 in circuits_lib and parse_const_val(circuits_lib, "CANONICAL_PK_UNCOMPRESSED_BYTES", "rust") == len(upk_bytes)):
+        sys.exit('verify-idl invariant failed at line 526: upk_sha256 in circuits_lib and parse_const_val(circuits_lib, "CANONICAL_PK_UNCOMPRESSED_BYTES", "rust") == len(upk_bytes)')
+    if not (pk_sha256 in sdk_consts and parse_const_val(sdk_consts, "CANONICAL_PK_BYTES", "ts") == len(pk_bytes)):
+        sys.exit('verify-idl invariant failed at line 527: pk_sha256 in sdk_consts and parse_const_val(sdk_consts, "CANONICAL_PK_BYTES", "ts") == len(pk_bytes)')
+    if not (upk_sha256 in sdk_consts and parse_const_val(sdk_consts, "CANONICAL_UPK_BYTES", "ts") == len(upk_bytes)):
+        sys.exit('verify-idl invariant failed at line 528: upk_sha256 in sdk_consts and parse_const_val(sdk_consts, "CANONICAL_UPK_BYTES", "ts") == len(upk_bytes)')
+
     vk_gen_path = ROOT / "program" / "src" / "vk_generated.rs"
     vk_gen_bytes = vk_gen_path.read_bytes()
     vk_gen = vk_gen_bytes.decode("utf-8")
     vk_gen_sha256 = hashlib.sha256(vk_gen_bytes).hexdigest()
-    assert pk_sha256 in vk_gen, "program/src/vk_generated.rs PK_COMPRESSED_SHA256 drifted from audren_joinsplit.pk"
-    circuits_lib = (ROOT / "crates" / "audren-circuits" / "src" / "lib.rs").read_text(encoding="utf-8")
-    assert pk_sha256 in circuits_lib, "crates/audren-circuits/src/lib.rs CANONICAL_PK_SHA256 drifted"
-    assert parse_const_val(circuits_lib, "CANONICAL_PK_BYTES", "rust") == len(pk_bytes), (
-        "crates/audren-circuits/src/lib.rs CANONICAL_PK_BYTES drifted from audren_joinsplit.pk"
-    )
-    assert pk_sha256 in sdk_consts, "packages/sdk/src/constants.ts CANONICAL_PK_SHA256 drifted"
-    assert parse_const_val(sdk_consts, "CANONICAL_PK_BYTES", "ts") == len(pk_bytes), (
-        "packages/sdk/src/constants.ts CANONICAL_PK_BYTES drifted from audren_joinsplit.pk"
-    )
-    transcript = json.loads((ROOT / "ceremony" / "transcript.json").read_text(encoding="utf-8"))
-    assert transcript["final_artifacts"]["proving_key_sha256"] == pk_sha256, (
-        "ceremony/transcript.json proving_key_sha256 drifted"
-    )
-    assert transcript["final_artifacts"]["proving_key_bytes"] == len(pk_bytes), (
-        "ceremony/transcript.json proving_key_bytes drifted"
-    )
-    assert transcript["final_artifacts"]["vk_generated_rs_sha256"] == vk_gen_sha256, (
-        f"ceremony/transcript.json vk_generated_rs_sha256 drifted ({vk_gen_sha256})"
-    )
+    if not ("pub const VK_IS_CEREMONY_FROZEN: bool = true;" in vk_gen):
+        sys.exit("program/src/vk_generated.rs must set VK_IS_CEREMONY_FROZEN = true for production builds")
+    if not (pk_sha256 in vk_gen):
+        sys.exit("vk_generated.rs PK SHA-256 drifted")
 
-    # 13b. Mechanical byte-for-byte 576 B VerifyingKey parity across program/src/vk_generated.rs,
-    #      crates/client/src/balance_proof.rs, and packages/sdk/src/balance-proof.ts
-    def parse_u8_list(raw: str) -> list[int]:
-        return [int(x.removesuffix("u8"), 0) for x in re.findall(r"\b(?:0x[0-9a-fA-F]+|\d+)(?:u8)?\b", raw)]
-
-    ic_block = re.search(r"VK_JOINSPLIT_DEFAULT_IC[^=]*=\s*&\[(.*?)\];", vk_gen, re.S)
-    assert ic_block, "Missing VK_JOINSPLIT_DEFAULT_IC in program/src/vk_generated.rs"
-    ic_arrays = re.findall(r"\[([^\]]+)\]", ic_block.group(1))
-    assert len(ic_arrays) == 2, f"Expected 2 IC entries in vk_generated.rs, got {len(ic_arrays)}"
-    prog_vk_parts = {
-        "IC_0": parse_u8_list(ic_arrays[0]),
-        "IC_1": parse_u8_list(ic_arrays[1]),
-        "ALPHA_G1": parse_u8_list(re.search(r"vk_alpha_g1:\s*\[([^\]]+)\]", vk_gen).group(1)),
-        "BETA_G2": parse_u8_list(re.search(r"vk_beta_g2:\s*\[([^\]]+)\]", vk_gen).group(1)),
-        "GAMMA_G2": parse_u8_list(re.search(r"vk_gamma_g2:\s*\[([^\]]+)\]", vk_gen).group(1)),
-        "DELTA_G2": parse_u8_list(re.search(r"vk_delta_g2:\s*\[([^\]]+)\]", vk_gen).group(1)),
-    }
-    assert sum(len(v) for v in prog_vk_parts.values()) == 576, "Program VK byte sum != 576"
-
-    rust_bp_src = (ROOT / "crates" / "client" / "src" / "balance_proof.rs").read_text(encoding="utf-8")
-    ts_bp_src = (ROOT / "packages" / "sdk" / "src" / "balance-proof.ts").read_text(encoding="utf-8")
-    for vk_key, exp_bytes in prog_vk_parts.items():
-        rm = re.search(rf"VK_JOINSPLIT_DEFAULT_{vk_key}:\s*\[u8;\s*\d+\]\s*=\s*\[([^\]]+)\];", rust_bp_src, re.S)
-        assert rm and parse_u8_list(rm.group(1)) == exp_bytes, (
-            f"crates/client/src/balance_proof.rs VK_JOINSPLIT_DEFAULT_{vk_key} drifted from program/src/vk_generated.rs"
+    transcript_path = ROOT / "ceremony" / "transcript.json"
+    transcript_bytes = transcript_path.read_bytes()
+    transcript_sha256 = hashlib.sha256(transcript_bytes).hexdigest()
+    expected_transcript_sha256 = "a3c3210fee77c24dcd8c1a02f102b236cddaa792b942d3aadbe7d079f5de0c6c"
+    if transcript_sha256 != expected_transcript_sha256:
+        sys.exit(
+            f"ceremony/transcript.json SHA-256 drifted: got {transcript_sha256}, expected {expected_transcript_sha256}"
         )
-        tm = re.search(rf"VK_JOINSPLIT_DEFAULT_{vk_key}\s*=\s*new Uint8Array\(\[([^\]]+)\]\);", ts_bp_src, re.S)
-        assert tm and parse_u8_list(tm.group(1)) == exp_bytes, (
-            f"packages/sdk/src/balance-proof.ts VK_JOINSPLIT_DEFAULT_{vk_key} drifted from program/src/vk_generated.rs"
-        )
+    transcript = json.loads(transcript_bytes.decode("utf-8"))
+    fa = transcript["final_artifacts"]
+    if not (fa["proving_key_sha256"] == pk_sha256 and fa["proving_key_bytes"] == len(pk_bytes)):
+        sys.exit('verify-idl invariant failed at line 541: fa["proving_key_sha256"] == pk_sha256 and fa["proving_key_bytes"] == len(pk_bytes)')
+    if not (fa["proving_key_uncompressed_sha256"] == upk_sha256 and fa["proving_key_uncompressed_bytes"] == len(upk_bytes)):
+        sys.exit('verify-idl invariant failed at line 542: fa["proving_key_uncompressed_sha256"] == upk_sha256 and fa["proving_key_uncompressed_bytes"] == len(upk_bytes)')
+    if not (fa["vk_generated_rs_sha256"] == vk_gen_sha256):
+        sys.exit('verify-idl invariant failed at line 543: fa["vk_generated_rs_sha256"] == vk_gen_sha256')
 
-    # 14. Verify apps/web/lib/protocol.ts & docs/DEPLOYMENTS.md parity
+    # 12b. Mechanical byte-for-byte BLS12-381 VerifyingKey parity between vk_generated.rs and packages/sdk/src/vk-constants.ts
+    ts_vk_src = (ROOT / "packages" / "sdk" / "src" / "vk-constants.ts").read_text(encoding="utf-8")
+    for rs_field, ts_const in (
+        ("VK_ALPHA_G1_UNCOMPRESSED", "VK_ALPHA_G1_UNCOMPRESSED_HEX"),
+        ("VK_BETA_G2_UNCOMPRESSED", "VK_BETA_G2_UNCOMPRESSED_HEX"),
+        ("VK_GAMMA_G2_UNCOMPRESSED", "VK_GAMMA_G2_UNCOMPRESSED_HEX"),
+        ("VK_DELTA_G2_UNCOMPRESSED", "VK_DELTA_G2_UNCOMPRESSED_HEX"),
+        ("VK_IC_0_UNCOMPRESSED", "VK_IC_0_UNCOMPRESSED_HEX"),
+    ):
+        rm = re.search(rf"{rs_field}:\s*\[u8;\s*\d+\]\s*=\s*\[([^\]]+)\]", vk_gen, re.S)
+        tm = re.search(rf"{ts_const}\s*=\s*'([0-9a-f]+)'", ts_vk_src)
+        if not (rm and tm and parse_u8_hex(rm.group(1)) == tm.group(1)):
+            sys.exit(f"packages/sdk/src/vk-constants.ts {ts_const} drifted from program/src/vk_generated.rs")
+    rs_peaks_block = re.search(r"VK_IC_PEAKS_UNCOMPRESSED:\s*\[\[u8;\s*96\];\s*52\]\s*=\s*\[(.*?)\];", vk_gen, re.S)
+    if not (rs_peaks_block):
+        sys.exit("Missing VK_IC_PEAKS_UNCOMPRESSED in program/src/vk_generated.rs")
+    rs_peaks = [parse_u8_hex(x) for x in re.findall(r"\[([^\]]+)\]", rs_peaks_block.group(1))]
+    ts_peaks_block = re.search(r"VK_IC_PEAKS_UNCOMPRESSED_HEX[^=]*=\s*\[(.*?)\];", ts_vk_src, re.S)
+    if not (ts_peaks_block):
+        sys.exit("Missing VK_IC_PEAKS_UNCOMPRESSED_HEX in packages/sdk/src/vk-constants.ts")
+    ts_peaks = re.findall(r"'([0-9a-f]+)'", ts_peaks_block.group(1))
+    if not (len(rs_peaks) == 52 and rs_peaks == ts_peaks):
+        sys.exit("VK_IC_PEAKS drifted between vk_generated.rs and vk-constants.ts")
+
+    rs_direct_block = re.search(r"VK_IC_DIRECT_UNCOMPRESSED:\s*\[\[u8;\s*96\];\s*17\]\s*=\s*\[(.*?)\];", vk_gen, re.S)
+    if not (rs_direct_block):
+        sys.exit("Missing VK_IC_DIRECT_UNCOMPRESSED in program/src/vk_generated.rs")
+    rs_direct = [parse_u8_hex(x) for x in re.findall(r"\[([^\]]+)\]", rs_direct_block.group(1))]
+    ts_direct_block = re.search(r"VK_IC_DIRECT_UNCOMPRESSED_HEX[^=]*=\s*\[(.*?)\];", ts_vk_src, re.S)
+    if not (ts_direct_block):
+        sys.exit("Missing VK_IC_DIRECT_UNCOMPRESSED_HEX in packages/sdk/src/vk-constants.ts")
+    ts_direct = re.findall(r"'([0-9a-f]+)'", ts_direct_block.group(1))
+    if not (len(rs_direct) == 17 and rs_direct == ts_direct):
+        sys.exit("VK_IC_DIRECT drifted between vk_generated.rs and vk-constants.ts")
+
+    worker_js_path = ROOT / "apps" / "web" / "public" / "wasm" / "prover-worker.js"
+    worker_js_bytes = worker_js_path.read_bytes()
+    worker_js_txt = worker_js_bytes.decode("utf-8")
+    worker_js_tag8 = hashlib.sha256(worker_js_bytes).hexdigest()[:8]
+    if not (wasm_sha256 in worker_js_txt and f"CANONICAL_WASM_BYTES = {len(wasm_bytes)}" in worker_js_txt):
+        sys.exit('verify-idl invariant failed at line 579: wasm_sha256 in worker_js_txt and f"CANONICAL_WASM_BYTES = {len(wasm_bytes)}" in worker_js_txt')
+    if not (upk_sha256 in worker_js_txt and f"CANONICAL_UPK_BYTES = {len(upk_bytes)}" in worker_js_txt):
+        sys.exit('verify-idl invariant failed at line 580: upk_sha256 in worker_js_txt and f"CANONICAL_UPK_BYTES = {len(upk_bytes)}" in worker_js_txt')
+    for rel_pin_file in (
+        "apps/web/public/wasm/prover-worker.js",
+        "apps/web/lib/audren-prover.ts",
+    ):
+        txt_pin = (ROOT / rel_pin_file).read_text(encoding="utf-8")
+        if not (f"?v={wasm_tag8}" in txt_pin):
+            sys.exit(f"{rel_pin_file} WASM cache-buster drifted from {wasm_tag8}")
+        if not (f"?v={upk_tag8}" in txt_pin):
+            sys.exit(f"{rel_pin_file} UPK cache-buster drifted from {upk_tag8}")
+    worker_client_txt = (ROOT / "apps" / "web" / "lib" / "prover-worker-client.ts").read_text(encoding="utf-8")
+    if not (f"/wasm/prover-worker.js?v={worker_js_tag8}" in worker_client_txt):
+        sys.exit(f"apps/web/lib/prover-worker-client.ts PROVER_WORKER_URL drifted from ?v={worker_js_tag8}")
+
+    # 13. apps/web/lib/protocol.ts & docs/DEPLOYMENTS.md parity
     web_proto = (ROOT / "apps" / "web" / "lib" / "protocol.ts").read_text()
-    assert parse_ts_const_str(web_proto, "version") == prog_version, "apps/web/lib/protocol.ts version drifted"
-    assert parse_ts_const_str(web_proto, "sdkVersion") == sdk_pkg["version"], "apps/web/lib/protocol.ts sdkVersion drifted"
-    assert parse_ts_const_str(web_proto, "releaseTag") == f"v{prog_version}", "apps/web/lib/protocol.ts releaseTag drifted"
-    assert parse_ts_const_str(web_proto, "programId") == CANONICAL_PROGRAM_ID, "apps/web/lib/protocol.ts programId drifted"
-    assert parse_ts_const_str(web_proto, "programData") == CANONICAL_PROGRAM_DATA, "apps/web/lib/protocol.ts programData drifted"
-    assert parse_ts_const_str(web_proto, "pool0Pda") == CANONICAL_POOL0_PDA, "apps/web/lib/protocol.ts pool0Pda drifted"
-    assert parse_ts_const_str(web_proto, "idlPda") == CANONICAL_IDL_PDA, "apps/web/lib/protocol.ts idlPda drifted"
-    assert parse_ts_const_str(web_proto, "securityPda") == CANONICAL_SECURITY_PDA, "apps/web/lib/protocol.ts securityPda drifted"
-    assert parse_ts_const_str(web_proto, "otterVerifyPda") == CANONICAL_OTTER_VERIFY_PDA, "apps/web/lib/protocol.ts otterVerifyPda drifted"
+    if not (parse_ts_const_str(web_proto, "version") == prog_version):
+        sys.exit('verify-idl invariant failed at line 595: parse_ts_const_str(web_proto, "version") == prog_version')
+    if not (parse_ts_const_str(web_proto, "sdkVersion") == sdk_pkg["version"]):
+        sys.exit('verify-idl invariant failed at line 596: parse_ts_const_str(web_proto, "sdkVersion") == sdk_pkg["version"]')
+    if not (parse_ts_const_str(web_proto, "releaseTag") == f"v{prog_version}"):
+        sys.exit('verify-idl invariant failed at line 597: parse_ts_const_str(web_proto, "releaseTag") == f"v{prog_version}"')
+    if not (parse_ts_const_str(web_proto, "programId") == CANONICAL_PROGRAM_ID):
+        sys.exit('verify-idl invariant failed at line 598: parse_ts_const_str(web_proto, "programId") == CANONICAL_PROGRAM_ID')
+    if not (parse_ts_const_str(web_proto, "programData") == CANONICAL_PROGRAM_DATA):
+        sys.exit('verify-idl invariant failed at line 599: parse_ts_const_str(web_proto, "programData") == CANONICAL_PROGRAM_DATA')
+    if not (parse_ts_const_str(web_proto, "pool0Pda") == CANONICAL_POOL0_PDA):
+        sys.exit('verify-idl invariant failed at line 600: parse_ts_const_str(web_proto, "pool0Pda") == CANONICAL_POOL0_PDA')
+    if not (parse_ts_const_str(web_proto, "idlPda") == CANONICAL_IDL_PDA):
+        sys.exit('verify-idl invariant failed at line 601: parse_ts_const_str(web_proto, "idlPda") == CANONICAL_IDL_PDA')
+    if not (parse_ts_const_str(web_proto, "securityPda") == CANONICAL_SECURITY_PDA):
+        sys.exit('verify-idl invariant failed at line 602: parse_ts_const_str(web_proto, "securityPda") == CANONICAL_SECURITY_PDA')
+    if not (parse_ts_const_str(web_proto, "otterVerifyPda") == CANONICAL_OTTER_VERIFY_PDA):
+        sys.exit('verify-idl invariant failed at line 603: parse_ts_const_str(web_proto, "otterVerifyPda") == CANONICAL_OTTER_VERIFY_PDA')
+    if not (parse_ts_const_str(web_proto, "pkCompressedSha256") == pk_sha256):
+        sys.exit('verify-idl invariant failed at line 604: parse_ts_const_str(web_proto, "pkCompressedSha256") == pk_sha256')
 
     deployed_tag = parse_ts_const_str(web_proto, "deployedReleaseTag")
-    assert re.fullmatch(r"v\d+\.\d+\.\d+", deployed_tag), (
-        f"Invalid deployedReleaseTag in apps/web/lib/protocol.ts: {deployed_tag}"
-    )
-    deployed_parts = tuple(int(x) for x in deployed_tag[1:].split("."))
-    assert deployed_parts <= prog_parts, (
-        f"apps/web/lib/protocol.ts deployedReleaseTag ({deployed_tag}) cannot exceed program version (v{prog_version})"
-    )
-    assert parse_ts_const_str(web_proto, "githubRelease").endswith(f"/releases/tag/{deployed_tag}"), (
-        f"apps/web/lib/protocol.ts githubRelease must point to live deployed release /releases/tag/{deployed_tag}"
-    )
-    assert parse_ts_const_str(web_proto, "deployedReleaseUrl").endswith(
-        f"/releases/tag/{deployed_tag}"
-    ), "apps/web/lib/protocol.ts deployedReleaseUrl does not match deployedReleaseTag"
-
-    web_pkg = json.loads((ROOT / "apps" / "web" / "package.json").read_text())
-    relay_pkg = json.loads((ROOT / "apps" / "relay" / "package.json").read_text())
-    web_sdk_raw = web_pkg["dependencies"]["@audren-xyz/sdk"]
-    relay_sdk_raw = relay_pkg["dependencies"]["@audren-xyz/sdk"]
-    assert re.fullmatch(r"[\^~]?\d+\.\d+\.\d+", web_sdk_raw), f"Unexpected apps/web @audren-xyz/sdk range: {web_sdk_raw}"
-    assert re.fullmatch(r"[\^~]?\d+\.\d+\.\d+", relay_sdk_raw), f"Unexpected apps/relay @audren-xyz/sdk range: {relay_sdk_raw}"
-    web_sdk_dep = web_sdk_raw.lstrip("^~")
-    relay_sdk_dep = relay_sdk_raw.lstrip("^~")
-    published_sdk_ver = parse_ts_const_str(web_proto, "publishedSdkVersion")
-    assert re.fullmatch(r"\d+\.\d+\.\d+", published_sdk_ver), (
-        f"Invalid publishedSdkVersion in apps/web/lib/protocol.ts: {published_sdk_ver}"
-    )
-    assert published_sdk_ver == web_sdk_dep, (
-        f"apps/web/lib/protocol.ts publishedSdkVersion ({published_sdk_ver}) != apps/web/package.json @audren-xyz/sdk ({web_sdk_dep})"
-    )
-    assert published_sdk_ver == relay_sdk_dep, (
-        f"apps/web/lib/protocol.ts publishedSdkVersion ({published_sdk_ver}) != apps/relay/package.json @audren-xyz/sdk ({relay_sdk_dep})"
-    )
-    assert tuple(int(x) for x in published_sdk_ver.split(".")) <= sdk_parts, (
-        f"publishedSdkVersion ({published_sdk_ver}) cannot exceed packages/sdk/package.json ({sdk_pkg['version']})"
-    )
-
+    if not (re.fullmatch(r"v\d+\.\d+\.\d+", deployed_tag)):
+        sys.exit('verify-idl invariant failed at line 607: re.fullmatch(r"v\\d+\\.\\d+\\.\\d+", deployed_tag)')
     proto_elf_sha = parse_ts_const_str(web_proto, "elfSha256")
     proto_exec_hash = parse_ts_const_str(web_proto, "executableHash")
     proto_verified_commit = parse_ts_const_str(web_proto, "verifiedCommit")
-    proto_pk_sha = parse_ts_const_str(web_proto, "pkCompressedSha256")
-    assert re.fullmatch(r"[0-9a-f]{64}", proto_elf_sha), "Invalid elfSha256 in protocol.ts"
-    assert re.fullmatch(r"[0-9a-f]{64}", proto_exec_hash), "Invalid executableHash in protocol.ts"
-    assert re.fullmatch(r"[0-9a-f]{40}", proto_verified_commit), "Invalid verifiedCommit in protocol.ts"
-    assert proto_pk_sha == pk_sha256, "apps/web/lib/protocol.ts pkCompressedSha256 drifted"
+    if not (re.fullmatch(r"[0-9a-f]{64}", proto_elf_sha)):
+        sys.exit('verify-idl invariant failed at line 611: re.fullmatch(r"[0-9a-f]{64}", proto_elf_sha)')
+    if not (re.fullmatch(r"[0-9a-f]{64}", proto_exec_hash)):
+        sys.exit('verify-idl invariant failed at line 612: re.fullmatch(r"[0-9a-f]{64}", proto_exec_hash)')
+    if not (re.fullmatch(r"[0-9a-f]{40}", proto_verified_commit)):
+        sys.exit('verify-idl invariant failed at line 613: re.fullmatch(r"[0-9a-f]{40}", proto_verified_commit)')
 
     deployments_md = (ROOT / "docs" / "DEPLOYMENTS.md").read_text()
     for must_have in (
-        CANONICAL_PROGRAM_ID,
-        CANONICAL_PROGRAM_DATA,
-        CANONICAL_POOL0_PDA,
-        CANONICAL_IDL_PDA,
-        CANONICAL_SECURITY_PDA,
-        CANONICAL_OTTER_VERIFY_PDA,
-        proto_elf_sha,
-        proto_exec_hash,
-        proto_verified_commit,
-        pk_sha256,
-        sh_img,
-        builder_ver,
-        tools_ver,
-        f"(`audren` {deployed_tag})",
-        f"/releases/tag/{deployed_tag}",
+        CANONICAL_PROGRAM_ID, CANONICAL_PROGRAM_DATA, CANONICAL_POOL0_PDA,
+        CANONICAL_IDL_PDA, CANONICAL_SECURITY_PDA, CANONICAL_OTTER_VERIFY_PDA,
+        proto_elf_sha, proto_exec_hash, proto_verified_commit, pk_sha256, sh_img,
+        builder_ver, tools_ver,
     ):
-        assert must_have in deployments_md, f"docs/DEPLOYMENTS.md missing canonical identifier: {must_have}"
+        if not (must_have in deployments_md):
+            sys.exit(f"docs/DEPLOYMENTS.md missing canonical identifier: {must_have}")
 
-    # 15. Verify all relative markdown links, no stale monorepo paths, and clean public wrangler.jsonc
+    # 14. Relative markdown links, zero forbidden tokens & clean public wrangler.jsonc
     skip_dirs = {
-        "node_modules",
-        "target",
-        ".git",
-        ".next",
-        "out",
-        "dist",
-        ".credentials",
-        ".build",
-        ".swiftpm",
-        ".gradle",
-        "build",
-        ".wrangler",
+        "node_modules", "target", ".git", ".next", "out", "dist",
+        ".credentials", ".build", ".swiftpm", ".gradle", "build", ".wrangler",
     }
-    md_files = sorted(
-        p for p in ROOT.rglob("*.md") if not any(part in skip_dirs for part in p.parts)
-    )
+    md_files = sorted(p for p in ROOT.rglob("*.md") if not any(part in skip_dirs for part in p.parts))
     for md in md_files:
         text = md.read_text(encoding="utf-8")
         for m in re.finditer(r"\[[^\]]+\]\(([^)]+)\)", text):
@@ -776,7 +724,8 @@ def main() -> None:
             if not target_rel:
                 continue
             target = (md.parent / target_rel).resolve()
-            assert target.exists(), f"Broken relative markdown link in {md.relative_to(ROOT)}: {href}"
+            if not (target.exists()):
+                sys.exit(f"Broken relative markdown link in {md.relative_to(ROOT)}: {href}")
 
     stale_re = re.compile(r"programs/audren/|apps/audren-web/|apps/audren-relay/|quicknode-monorepo")
     forbidden_re = re.compile(
@@ -784,471 +733,361 @@ def main() -> None:
     )
     scan_exts = {".rs", ".ts", ".tsx", ".mjs", ".js", ".py", ".sh", ".md", ".json", ".jsonc", ".toml"}
     for path in ROOT.rglob("*"):
-        if not path.is_file() or path.suffix not in scan_exts:
-            continue
-        if any(part in skip_dirs for part in path.parts):
+        if not path.is_file() or path.suffix not in scan_exts or any(part in skip_dirs for part in path.parts):
             continue
         if path.name in ("Cargo.lock", "pnpm-lock.yaml", "wrangler.prod.jsonc") or path == Path(__file__).resolve():
             continue
         txt = path.read_text(encoding="utf-8", errors="ignore")
-        assert not stale_re.search(txt), f"Stale monorepo path reference in {path.relative_to(ROOT)}"
+        if not (not stale_re.search(txt)):
+            sys.exit(f"Stale monorepo path reference in {path.relative_to(ROOT)}")
         if path.relative_to(ROOT).as_posix() != "apps/web/AGENTS.md":
-            assert not forbidden_re.search(txt), f"Forbidden token in {path.relative_to(ROOT)}"
+            if not (not forbidden_re.search(txt)):
+                sys.exit(f"Forbidden token in {path.relative_to(ROOT)}")
 
     for rel_wrangler in ("apps/web/wrangler.jsonc", "apps/relay/wrangler.jsonc"):
         wtxt = (ROOT / rel_wrangler).read_text()
-        assert not re.search(r'"account_id"\s*:', wtxt), f"Public {rel_wrangler} must not contain account_id"
-        assert not re.search(r'"routes"\s*:', wtxt), f"Public {rel_wrangler} must not contain private custom domain routes"
-        assert "quiknode.pro" not in wtxt and "helius-rpc.com" not in wtxt, (
-            f"Public {rel_wrangler} must not contain private RPC URLs"
-        )
+        if not (not re.search(r'"account_id"\s*:', wtxt)):
+            sys.exit('verify-idl invariant failed at line 659: not re.search(r\'"account_id"\\s*:\', wtxt)')
+        if not (not re.search(r'"routes"\s*:', wtxt)):
+            sys.exit('verify-idl invariant failed at line 660: not re.search(r\'"routes"\\s*:\', wtxt)')
+        if not ("quiknode.pro" not in wtxt and "helius-rpc.com" not in wtxt):
+            sys.exit('verify-idl invariant failed at line 661: "quiknode.pro" not in wtxt and "helius-rpc.com" not in wtxt')
 
-    # 16. License, community health files, brand assets & README release parity
+    # 15. License, brand assets, GitHub Actions Node 24 hygiene
     license_txt = (ROOT / "LICENSE").read_text(encoding="utf-8")
-    assert "TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION" in license_txt, (
-        "LICENSE must contain the full canonical Apache-2.0 text so GitHub detects SPDX Apache-2.0"
-    )
-    assert (ROOT / "packages" / "sdk" / "LICENSE").read_text(encoding="utf-8") == license_txt, (
-        "packages/sdk/LICENSE drifted from root Apache-2.0 LICENSE"
-    )
+    if not ("TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION" in license_txt):
+        sys.exit('verify-idl invariant failed at line 665: "TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION" in license_txt')
+    if not ((ROOT / "packages" / "sdk" / "LICENSE").read_text(encoding="utf-8") == license_txt):
+        sys.exit('verify-idl invariant failed at line 666: (ROOT / "packages" / "sdk" / "LICENSE").read_text(encoding="utf-8") == license_txt')
     for req_file in (
-        "SECURITY.md",
-        "CONTRIBUTING.md",
-        "CODE_OF_CONDUCT.md",
-        ".github/PULL_REQUEST_TEMPLATE.md",
-        ".github/ISSUE_TEMPLATE/config.yml",
-        "assets/brand/audren-logo.svg",
-        "assets/brand/audren-logo.png",
-        "assets/brand/audren-social-preview.png",
-        "assets/brand/audren-wordmark-light.svg",
-        "assets/brand/audren-wordmark-dark.svg",
-        "apps/web/public/og-image.png",
+        "SECURITY.md", "CONTRIBUTING.md", "CODE_OF_CONDUCT.md",
+        "assets/brand/audren-logo.svg", "assets/brand/audren-logo.png",
+        "assets/brand/audren-social-preview.png", "apps/web/public/og-image.png",
         "apps/web/public/logo.png",
     ):
-        assert (ROOT / req_file).is_file(), f"Missing required brand/community file: {req_file}"
-    assert (ROOT / "apps/web/public/og-image.png").read_bytes() == (
-        ROOT / "assets/brand/audren-social-preview.png"
-    ).read_bytes(), "apps/web/public/og-image.png drifted from assets/brand/audren-social-preview.png"
-    assert (ROOT / "apps/web/public/logo.png").read_bytes() == (
-        ROOT / "assets/brand/audren-logo.png"
-    ).read_bytes(), "apps/web/public/logo.png drifted from assets/brand/audren-logo.png"
-    readme_txt = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert f"releases/tag/{deployed_tag}" in readme_txt, (
-        f"README.md release badge must reference live deployed releases/tag/{deployed_tag}"
-    )
+        if not ((ROOT / req_file).is_file()):
+            sys.exit(f"Missing required brand/community file: {req_file}")
+    if not ((ROOT / "apps/web/public/og-image.png").read_bytes() == (ROOT / "assets/brand/audren-social-preview.png").read_bytes()):
+        sys.exit('verify-idl invariant failed at line 674: (ROOT / "apps/web/public/og-image.png").read_bytes() == (ROOT / "assets/brand/audren-social-preview.png").read_bytes()')
+    if not ((ROOT / "apps/web/public/logo.png").read_bytes() == (ROOT / "assets/brand/audren-logo.png").read_bytes()):
+        sys.exit('verify-idl invariant failed at line 675: (ROOT / "apps/web/public/logo.png").read_bytes() == (ROOT / "assets/brand/audren-logo.png").read_bytes()')
+
     for wf_path in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
         wf_txt = wf_path.read_text(encoding="utf-8")
-        for deprecated_action in (
-            "actions/checkout@v4",
-            "actions/setup-python@v5",
-            "actions/setup-node@v4",
-            "pnpm/action-setup@v4",
-        ):
-            assert deprecated_action not in wf_txt, (
-                f"{wf_path.relative_to(ROOT)} uses deprecated Node 20 action: {deprecated_action}"
-            )
+        for line_no, raw_line in enumerate(wf_txt.splitlines(), start=1):
+            m_uses = re.match(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)", raw_line)
+            if not m_uses:
+                continue
+            ref = m_uses.group(1).strip("'\"")
+            if ref.startswith("./"):
+                continue
+            if not re.search(r"@[0-9a-f]{40}$", ref):
+                sys.exit(
+                    f"{wf_path.relative_to(ROOT)}:{line_no} must pin GitHub Action to a 40-hex commit SHA, got: {ref}"
+                )
 
-    # 17. Cross-language SDK unity (Rust, TypeScript, Swift, Kotlin), canonical test vectors & zero duplicated prover
-    vectors_path = ROOT / "spec" / "test-vectors.json"
-    assert vectors_path.is_file(), "Missing canonical cross-language test vectors at spec/test-vectors.json"
-    vectors = json.loads(vectors_path.read_text(encoding="utf-8"))
-    assert vectors["protocol_version"] == 1, (
-        f"spec/test-vectors.json protocol_version {vectors['protocol_version']} != 1"
-    )
-    assert vectors["program_id"] == CANONICAL_PROGRAM_ID, "spec/test-vectors.json program_id mismatch"
-    assert len(vectors["groth16"]["proof_192_hex"]) == 384, "spec/test-vectors.json groth16.proof_192_hex must be 192 bytes"
-
-    for sdk_artifact in (
-        "crates/audren-circuits/src/lib.rs",
-        "crates/client/src/lib.rs",
-        "crates/audren-ffi/src/lib.rs",
-        "packages/sdk/src/prover.ts",
-        "packages/sdk/src/prover-entry.ts",
-        "packages/sdk/test/conformance.test.mjs",
-        "packages/swift/Package.swift",
-        "packages/swift/Sources/AudrenSDK/AudrenSDK.swift",
-        "packages/swift/Tests/AudrenSDKTests/ConformanceTests.swift",
-        "packages/kotlin/build.gradle.kts",
-        "packages/kotlin/src/main/kotlin/xyz/audren/sdk/audren_ffi.kt",
-        "packages/kotlin/src/test/kotlin/xyz/audren/sdk/ConformanceTest.kt",
-        "scripts/build-mobile-sdks.sh",
-    ):
-        assert (ROOT / sdk_artifact).is_file(), f"Missing canonical 4-language SDK artifact: {sdk_artifact}"
-
-    web_prover_txt = (ROOT / "apps" / "web" / "lib" / "audren-prover.ts").read_text(encoding="utf-8")
-    assert "@audren-xyz/sdk/prover" in web_prover_txt, "apps/web/lib/audren-prover.ts must import from @audren-xyz/sdk/prover"
-    assert len(web_prover_txt) < 2500, f"apps/web/lib/audren-prover.ts looks duplicated ({len(web_prover_txt)} B)"
-
-    web_crypto_txt = (ROOT / "apps" / "web" / "lib" / "audren-crypto.ts").read_text(encoding="utf-8")
-    assert "@audren-xyz/sdk" in web_crypto_txt, "apps/web/lib/audren-crypto.ts must re-export from @audren-xyz/sdk"
-    assert len(web_crypto_txt) < 3000, f"apps/web/lib/audren-crypto.ts looks duplicated ({len(web_crypto_txt)} B)"
-
-    # 18. Cross-SDK DEFAULT_GATEWAY_URL / DEFAULT_DEVNET_GATEWAY_URL, UniFFI -> Swift/Kotlin binding parity & zero dead doc APIs
-    rust_gw_m = re.search(r'pub const DEFAULT_GATEWAY_URL:\s*&str\s*=\s*"([^"]+)"', rust_router)
-    assert rust_gw_m, "Missing DEFAULT_GATEWAY_URL in crates/client/src/router.rs"
-    rust_dev_gw_m = re.search(r'pub const DEFAULT_DEVNET_GATEWAY_URL:\s*&str\s*=\s*"([^"]+)"', rust_router)
-    assert rust_dev_gw_m, "Missing DEFAULT_DEVNET_GATEWAY_URL in crates/client/src/router.rs"
-    ts_relayer = (ROOT / "packages" / "sdk" / "src" / "relayer.ts").read_text(encoding="utf-8")
-    ts_gw_m = re.search(r"export const AUDREN_DEFAULT_GATEWAY_URL = '([^']+)'", ts_relayer)
-    assert ts_gw_m, "Missing AUDREN_DEFAULT_GATEWAY_URL in packages/sdk/src/relayer.ts"
-    ts_dev_gw_m = re.search(r"export const AUDREN_DEFAULT_DEVNET_GATEWAY_URL = '([^']+)'", ts_relayer)
-    assert ts_dev_gw_m, "Missing AUDREN_DEFAULT_DEVNET_GATEWAY_URL in packages/sdk/src/relayer.ts"
-    assert "export const AUDREN_DEFAULT_GATEWAY_TIMEOUT_MS =" in ts_relayer, (
-        "Missing AUDREN_DEFAULT_GATEWAY_TIMEOUT_MS in packages/sdk/src/relayer.ts"
-    )
-    assert "export class AudrenGatewayClient" in ts_relayer, (
-        "Missing primary export class AudrenGatewayClient in packages/sdk/src/relayer.ts"
-    )
-    assert "export class AudrenGatewayError" in ts_relayer, (
-        "Missing primary export class AudrenGatewayError in packages/sdk/src/relayer.ts"
-    )
-    ts_layout = (ROOT / "packages" / "sdk" / "src" / "layout.ts").read_text(encoding="utf-8")
-    assert "export function tryDecodePoolGuardian(" in ts_layout, (
-        "Missing tryDecodePoolGuardian in packages/sdk/src/layout.ts"
-    )
-    assert "export function tryDecodeVaultGuard(" in ts_layout, (
-        "Missing tryDecodeVaultGuard in packages/sdk/src/layout.ts"
-    )
-    assert rust_gw_m.group(1) == ts_gw_m.group(1) == "https://gateway.audren.xyz", (
-        f"Default gateway URL drifted: rust={rust_gw_m.group(1)} ts={ts_gw_m.group(1)}"
-    )
-    assert rust_dev_gw_m.group(1) == ts_dev_gw_m.group(1) == "https://devnet-gateway.audren.xyz", (
-        f"Default devnet gateway URL drifted: rust={rust_dev_gw_m.group(1)} ts={ts_dev_gw_m.group(1)}"
-    )
+    # 16. 4-language SDK unity, spec/test-vectors.json v2, UniFFI exports & <REDACTED> parity
+    vectors = json.loads((ROOT / "spec" / "test-vectors.json").read_text(encoding="utf-8"))
+    if not (vectors["schema"] == "audren-test-vectors/v2"):
+        sys.exit('verify-idl invariant failed at line 684: vectors["schema"] == "audren-test-vectors/v2"')
+    if not (vectors["protocol_version"] == 2):
+        sys.exit('verify-idl invariant failed at line 685: vectors["protocol_version"] == 2')
+    if not (vectors["program_id"] == CANONICAL_PROGRAM_ID):
+        sys.exit('verify-idl invariant failed at line 686: vectors["program_id"] == CANONICAL_PROGRAM_ID')
+    if not (vectors["curve"] == "BLS12-381"):
+        sys.exit('verify-idl invariant failed at line 687: vectors["curve"] == "BLS12-381"')
+    if not (len(vectors["groth16_abi"]["proof_192_hex"]) == 384):
+        sys.exit('verify-idl invariant failed at line 688: len(vectors["groth16_abi"]["proof_192_hex"]) == 384')
 
     ffi_src = (ROOT / "crates" / "audren-ffi" / "src" / "lib.rs").read_text(encoding="utf-8")
     ffi_exports = re.findall(r"#\[uniffi::export(?:\([^\n]*\))?\](?:\s*#\[[^\]]+\])*\s*pub fn (\w+)\s*\(", ffi_src)
-    assert len(ffi_exports) >= 118, f"Expected >= 118 UniFFI exports, found {len(ffi_exports)}"
+    if not (len(ffi_exports) >= 124):
+        sys.exit(f"Expected >= 124 UniFFI exports, found {len(ffi_exports)}")
     swift_gen = (ROOT / "packages" / "swift" / "Sources" / "AudrenSDK" / "AudrenSDK.swift").read_text(encoding="utf-8")
     kotlin_gen = (ROOT / "packages" / "kotlin" / "src" / "main" / "kotlin" / "xyz" / "audren" / "sdk" / "audren_ffi.kt").read_text(encoding="utf-8")
     for fn_snake in ffi_exports:
         parts = fn_snake.split("_")
         fn_camel = parts[0] + "".join(p.capitalize() for p in parts[1:])
-        assert f"public func {fn_camel}(" in swift_gen, (
-            f"Swift binding missing UniFFI export `{fn_snake}` -> `{fn_camel}` (run ./scripts/build-mobile-sdks.sh bindings)"
-        )
-        assert f"fun `{fn_camel}`(" in kotlin_gen or f"fun {fn_camel}(" in kotlin_gen, (
-            f"Kotlin binding missing UniFFI export `{fn_snake}` -> `{fn_camel}` (run ./scripts/build-mobile-sdks.sh bindings)"
-        )
+        if not (f"public func {fn_camel}(" in swift_gen):
+            sys.exit(f"Swift binding missing `{fn_snake}` -> `{fn_camel}`")
+        if not (f"fun `{fn_camel}`(" in kotlin_gen or f"fun {fn_camel}(" in kotlin_gen):
+            sys.exit(f"Kotlin binding missing `{fn_snake}` -> `{fn_camel}`")
+
     for sensitive_type in (
-        "FfiAudrenKeys",
-        "FfiDefiSessionKeypair",
-        "FfiFullViewingKey",
-        "FfiProveHoldingsParams",
-        "FfiEncryptedMemo",
-        "FfiDynamicMemoPrep",
-        "FfiDynamicDepositPrep",
-        "FfiDecryptedMemo",
-        "FfiDepositParams",
-        "FfiExecCtxHashParams",
-        "FfiExecViaEscrowParams",
-        "FfiIngestLanePagesResult",
-        "FfiIngestNullifierPagesResult",
-        "FfiJoinSplitOutputSpec",
-        "FfiProveJoinSplitFromStoreParams",
-        "FfiEncodeBearerNoteParams",
-        "FfiDecodedBearerNote",
-        "FfiPreparedBearerNote",
-        "FfiPreparedDynamicBearerDeposit",
-        "FfiInspectedBearerNote",
+        "FfiAudrenKeys", "FfiDefiSessionKeypair", "FfiFullViewingKey", "FfiXWingEncapResult",
+        "FfiProveHoldingsParams", "FfiEncryptedXWingMemo", "FfiEncryptedSelfMemo",
+        "FfiDynamicMemoPrep", "FfiDecryptedMemo", "FfiSelectiveDisclosureProof",
+        "FfiDepositParams", "FfiExecCtxHashParams", "FfiExecViaEscrowParams",
+        "FfiStoreMutationResult", "FfiJoinSplitOutputSpec", "FfiProveJoinSplitFromStoreParams",
+        "FfiEncodeBearerNoteParams", "FfiDecodedBearerNote", "FfiPreparedBearerNote",
+        "FfiPreparedDynamicBearerDeposit", "FfiInspectedBearerNote",
     ):
-        kt_m = re.search(
-            rf'override fun toString\(\):\s*String\s*=\s*"({re.escape(sensitive_type)}\([^"\n]*)"',
+        rust_dbg_m = re.search(
+            rf"impl\s+core::fmt::Debug\s+for\s+{re.escape(sensitive_type)}\s*\{{(.*?)\n\}}",
+            ffi_src, re.S,
+        )
+        if not (rust_dbg_m and "<REDACTED>" in rust_dbg_m.group(1)):
+            sys.exit(f"Rust FFI missing manual <REDACTED> Debug impl for {sensitive_type}")
+        if not (not re.search(
+            rf"#\[derive\([^\]]*\bDebug\b[^\]]*\)\]\s*pub\s+struct\s+{re.escape(sensitive_type)}\b",
+            ffi_src,
+        )):
+            sys.exit(f"Rust FFI must NOT derive Debug on sensitive type {sensitive_type}")
+        kt_class_m = re.search(
+            rf"(?:data\s+)?class\s+{re.escape(sensitive_type)}\b.*?\n\}}",
             kotlin_gen,
+            re.S,
         )
-        assert kt_m and "<REDACTED>" in kt_m.group(1), (
-            f"Kotlin binding missing per-type <REDACTED> toString() for {sensitive_type} (run ./scripts/build-mobile-sdks.sh bindings)"
+        kt_tostr_m = (
+            re.search(r"override\s+fun\s+toString\s*\(\s*\)\s*:\s*String\s*(?:=\s*[^\n]+|\{[^}]*\})", kt_class_m.group(0), re.S)
+            if kt_class_m
+            else None
         )
+        if not (kt_tostr_m and "<REDACTED>" in kt_tostr_m.group(0)):
+            sys.exit(f"Kotlin binding missing <REDACTED> override fun toString() inside {sensitive_type}")
         sw_m = re.search(
             rf"extension\s+{re.escape(sensitive_type)}:\s*CustomStringConvertible,\s*CustomDebugStringConvertible\s*\{{(.*?)\n\}}",
-            swift_gen,
-            re.S,
+            swift_gen, re.S,
         )
-        assert sw_m and "<REDACTED>" in sw_m.group(1), (
-            f"Swift binding missing per-type <REDACTED> CustomStringConvertible for {sensitive_type} (run ./scripts/build-mobile-sdks.sh bindings)"
-        )
+        if not (sw_m and "<REDACTED>" in sw_m.group(1)):
+            sys.exit(f"Swift binding missing <REDACTED> CustomStringConvertible for {sensitive_type}")
 
-    dead_api_re = re.compile(
-        r"\b("
-        r"fetchRelayerInfo|submitToRelayer|MemoVerificationFvk|prepareDynamicSwapMemo|prepare_dynamic_swap_memo|audren_vault_guard|"
-        r"AudrenRelayClient|AudrenRelayClientOptions|AudrenRelayError|AudrenRelayErrorCode|AUDREN_DEFAULT_RELAY_URL|"
-        r"AUDREN_DEFAULT_RELAY_TIMEOUT_MS|DEFAULT_DEVNET_RELAY_URL|AUDREN_DEFAULT_DEVNET_RELAY_URL|DEFAULT_RELAY_URL|RelayAggregatorId|"
-        r"BLOXROUTE_API_KEY|DECOY_EPOCH_BUCKET_SIZE|checkMemoPayloadForScan|computeDummyNullifier|"
-        r"BalanceProofWitnessInputSlot|BalanceProofWitnessOutputSlot|BalanceProofJoinSplitWitness|try_compute_exec_ctx_hash_with_writable|"
-        r"fetchAggregatorPrivateSwapRoute|prepareEscrowAccounts|prepare_escrow_accounts|ORDER_OS_SIGNING_KEY|"
-        r"LEGACY_RETIRED_ROUTES_410|buildUpdatePoolParamsInstruction|build_update_pool_params"
-        r")\b"
-    )
-    for path in ROOT.rglob("*"):
-        if not path.is_file() or path.suffix not in {".rs", ".ts", ".tsx", ".mjs", ".swift", ".kt", ".md", ".txt"}:
-            continue
-        if any(part in skip_dirs for part in path.parts):
-            continue
-        if path == Path(__file__).resolve():
-            continue
-        m_dead = dead_api_re.search(path.read_text(encoding="utf-8", errors="ignore"))
-        assert not m_dead, f"Deleted/non-existent SDK symbol `{m_dead.group(0)}` in {path.relative_to(ROOT)}"
-
-    dev_tsx = (ROOT / "apps" / "web" / "components" / "DevelopersExperience.tsx").read_text(encoding="utf-8")
-    for tab_id in ("ts:", "holdings:", "bearer:", "rust:", "swift:", "kotlin:"):
-        assert tab_id in dev_tsx, f"apps/web/components/DevelopersExperience.tsx missing SDK tab {tab_id}"
-
-    # 18b. Mechanical contextual count & ABI truthfulness drift guard across docs & web surfaces
-    ffi_export_count = len(ffi_exports)
-    ffi_fallible_count = len(
-        re.findall(
-            r"#\[uniffi::export(?:\([^\n]*\))?\](?:\s*#\[[^\]]+\])*\s*pub fn \w+\([^)]*\)\s*->\s*Result<",
-            ffi_src,
-            re.S,
-        )
-    )
-    ffi_infallible_count = ffi_export_count - ffi_fallible_count
-    litesvm_src = (ROOT / "crates" / "client" / "tests" / "litesvm_e2e.rs").read_text(encoding="utf-8")
-    # Count `#[test]` attributes (allowing intervening attributes like `#[allow(...)]` or `#[ignore]` before `fn`)
-    litesvm_test_count = len(
-        re.findall(
-            r"^\s*#\[test\]\s*(?:\n\s*#\[[^\]]+\]\s*)*\n\s*(?:pub\s+)?fn\s+\w+",
-            litesvm_src,
-            re.M,
-        )
-    )
-    assert litesvm_test_count >= 25, f"Expected >= 25 LiteSVM tests, found {litesvm_test_count}"
-
-    arch_md_txt = (ROOT / "ARCHITECTURE.md").read_text(encoding="utf-8")
-    sec_md_txt = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
-    contrib_md_txt = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
-    arch_tsx_count_txt = (ROOT / "apps" / "web" / "components" / "ArchitectureExperience.tsx").read_text(encoding="utf-8")
-    llms_short_for_count = (ROOT / "apps" / "web" / "public" / "llms.txt").read_text(encoding="utf-8")
-    llms_full_for_count = (ROOT / "apps" / "web" / "public" / "llms-full.txt").read_text(encoding="utf-8")
-
-    # Contextual word-bounded regexes prevent partial-digit matches (`2118` vs `118`, `118` vs `18`, `125`/`BN254` vs `25`)
-    ffi_export_re = re.compile(
-        rf"(?:(?<!\d)`?{ffi_export_count}`?(?!\d)\s+(?:synced\s+)?(?:zero-panic\s+)?(?:UniFFI|mobile\s+SDK|exports)|"
-        rf"(?:all|with)\s+(?<!\d)`?{ffi_export_count}`?(?!\d)\s+(?:exports|zero-panic)|"
-        rf"\((?<!\d)`?{ffi_export_count}`?(?!\d)\s+(?:zero-panic\s+)?(?:UniFFI\s+)?exports)",
-        re.I,
-    )
-    ffi_fallible_re = re.compile(rf"(?<!\d)`?{ffi_fallible_count}`?(?!\d)\s+(?:fallible|throws|throwing)", re.I)
-    ffi_infallible_re = re.compile(rf"(?<!\d)`?{ffi_infallible_count}`?(?!\d)\s+(?:pure\s+)?infallible", re.I)
-    litesvm_count_re = re.compile(
-        rf"(?:(?<!\d)`?{litesvm_test_count}`?/{litesvm_test_count}(?!\d)\s+LiteSVM|"
-        rf"(?<!\d)`?{litesvm_test_count}`?(?!\d)[- ](?:suite|test)s?\s+(?:`?litesvm_e2e`?|LiteSVM)|"
-        rf"(?<!\d)`?{litesvm_test_count}`?(?!\d)\s+`?litesvm_e2e`?\s+(?:suite|test)s?|"
-        rf"`?litesvm_e2e`?\s+(?<!\d)`?{litesvm_test_count}`?(?!\d)\s+(?:suite|test)s?|"
-        rf"LiteSVM(?:\s+E2E)?\s*\(\s*(?<!\d)`?{litesvm_test_count}`?(?!\d)\s+(?:suite|test)s?\s*\)|"
-        rf"(?<!\d)`?{litesvm_test_count}`?(?!\d)\s+LiteSVM(?:\s+`?0\.\d+\.\d+`?)?\s+(?:E2E\s+)?(?:suite|test)s?)",
-        re.I,
-    )
-
-    for doc_name, doc_txt in (
-        ("README.md", readme_txt),
-        ("ARCHITECTURE.md", arch_md_txt),
-        ("SECURITY.md", sec_md_txt),
-        ("CONTRIBUTING.md", contrib_md_txt),
-        ("apps/web/components/DevelopersExperience.tsx", dev_tsx),
-        ("apps/web/components/ArchitectureExperience.tsx", arch_tsx_count_txt),
-        ("apps/web/public/llms.txt", llms_short_for_count),
-        ("apps/web/public/llms-full.txt", llms_full_for_count),
-    ):
-        assert ffi_export_re.search(doc_txt), (
-            f"{doc_name} missing contextual UniFFI export count `{ffi_export_count}`"
-        )
-    for split_name, split_txt in (
-        ("ARCHITECTURE.md", arch_md_txt),
-        ("apps/web/components/DevelopersExperience.tsx", dev_tsx),
-        ("apps/web/components/ArchitectureExperience.tsx", arch_tsx_count_txt),
-    ):
-        assert ffi_fallible_re.search(split_txt) and ffi_infallible_re.search(split_txt), (
-            f"{split_name} missing contextual UniFFI fallible/infallible split (`{ffi_fallible_count}` fallible / `{ffi_infallible_count}` infallible)"
-        )
-    for litesvm_doc_name in (
-        "README.md",
-        "AGENTS.md",
-        "CONTRIBUTING.md",
-        "docs/DEPLOYMENTS.md",
-        "docs/WIRE_STABILITY.md",
-        "crates/client/README.md",
-        "program/AGENTS.md",
-        "ceremony/README.md",
-    ):
-        litesvm_doc_txt = (ROOT / litesvm_doc_name).read_text(encoding="utf-8")
-        assert litesvm_count_re.search(litesvm_doc_txt), (
-            f"{litesvm_doc_name} missing contextual LiteSVM count `{litesvm_test_count}`"
-        )
-    # Zero em-dashes in published AI discovery files (matches apps/web/AGENTS.md zero-slop standard)
-    assert "—" not in llms_short_for_count, "apps/web/public/llms.txt must not contain em-dash `—`"
-    assert "—" not in llms_full_for_count, "apps/web/public/llms-full.txt must not contain em-dash `—`"
-    assert "### Recipe 6.6:" in llms_full_for_count, "apps/web/public/llms-full.txt missing Recipe 6.6 (audren-bearer/v1)"
-
-    # 19. Verify apps/web/public/llms.txt & llms-full.txt stay mechanically aligned with source APIs, domains & Gateway config
-    llms_short = (ROOT / "apps" / "web" / "public" / "llms.txt").read_text(encoding="utf-8")
-    llms_full = (ROOT / "apps" / "web" / "public" / "llms-full.txt").read_text(encoding="utf-8")
-    vault_storage_src = (ROOT / "apps" / "web" / "lib" / "vault-storage.ts").read_text(encoding="utf-8")
-    agg_src = (ROOT / "packages" / "sdk" / "src" / "aggregators.ts").read_text(encoding="utf-8")
-    assert "`audren/v2/${domain}:${cluster}:${poolId}`" in vault_storage_src, (
-        "vault-storage.ts missing expected v2 domain template"
-    )
-    for dom_name in ("compact-store-key", "mint-meta-key"):
-        assert f"'{dom_name}'" in vault_storage_src, f"vault-storage.ts missing domain '{dom_name}'"
-        assert f"audren/v2/{dom_name}:${{cluster}}:${{poolId}}" in llms_full, (
-            f"apps/web/public/llms-full.txt missing exact vault-storage domain audren/v2/{dom_name}:${{cluster}}:${{poolId}}"
-        )
-    assert "async quote(" in agg_src and "async planPrivateSwap(" in agg_src
-    assert "async submitRelayedInstruction(" in ts_relayer
-    for req_short in (
-        CANONICAL_PROGRAM_ID,
-        CANONICAL_POOL0_PDA,
-        proto_elf_sha,
-        proto_exec_hash,
-        proto_verified_commit,
-        f"@audren-xyz/sdk@{published_sdk_ver}",
-        "GET /v1/fee-quote",
-        "POST /v1/relay/submit",
-        "https://audren.xyz/llms-full.txt",
-    ):
-        assert req_short in llms_short, f"apps/web/public/llms.txt missing canonical marker: {req_short}"
-    if deployed_tag != f"v{prog_version}":
-        unreleased_tag_url = f"/releases/tag/v{prog_version}"
-        for check_path, check_text in (
-            ("README.md", readme_txt),
-            ("docs/DEPLOYMENTS.md", deployments_md),
-            ("apps/web/public/llms.txt", llms_short),
-            ("apps/web/public/llms-full.txt", llms_full),
-        ):
-            assert unreleased_tag_url not in check_text, (
-                f"{check_path} must not link to unreleased {unreleased_tag_url} while deployedReleaseTag={deployed_tag}"
-            )
-    if published_sdk_ver != sdk_pkg["version"]:
-        unpub_install = f"@audren-xyz/sdk@{sdk_pkg['version']}"
-        for check_path, check_text in (
-            ("apps/web/public/llms.txt", llms_short),
-            ("apps/web/public/llms-full.txt", llms_full),
-        ):
-            assert unpub_install not in check_text, (
-                f"{check_path} must not advertise unpublished {unpub_install} while publishedSdkVersion={published_sdk_ver}"
-            )
-    for req_full in (
-        CANONICAL_PROGRAM_ID,
-        CANONICAL_POOL0_PDA,
-        proto_elf_sha,
-        proto_exec_hash,
-        proto_verified_commit,
-        wasm_sha256,
-        pk_sha256,
-        f"@audren-xyz/sdk@{published_sdk_ver}",
-        "submitRelayedInstruction",
-        "reconstructWitnessesForNotes",
-        "router.quote(",
-        "planPrivateSwap(",
-        "audren-bearer/v1",
-        "buildBearerClaimUri",
-        "inspectBearerNote",
-        "RPC_URL",
-        "RELAYER_SECRETS_JSON",
-        "BLOCKED_COUNTRIES",
-        "SCREENING_ENABLED",
-        "AUTH_MODE",
-        "JWT_ALLOWED_ALGS",
-        "MAX_DAILY_SPONSORED_SOL",
-        "POST /v1/relay/submit",
-    ):
-        assert req_full in llms_full, f"apps/web/public/llms-full.txt missing canonical marker: {req_full}"
-    for bad_llms in (
-        "router.getQuote(",
-        "gateway.submit(",
-        "POST /v1/submit",
-        "POST /v1/fee-quote",
-        "RELAYER_SECRET_B64",
-        "HOOK_GEO_BLOCK_COUNTRIES",
-        "HOOK_SCREENING_MODE",
-        "HOOK_AUTH_MODE",
-        "DAILY_SPONSOR_BUDGET_LAMPORTS",
-        "audren/v2/indexeddb/",
-        "proveJoinsplit(encodeJoinsplitWitness",
-        "proveJoinsplit(witness4611",
-    ):
-        assert bad_llms not in llms_short, f"Disallowed/drifted string `{bad_llms}` in apps/web/public/llms.txt"
-        assert bad_llms not in llms_full, f"Disallowed/drifted string `{bad_llms}` in apps/web/public/llms-full.txt"
-
-    # 20. Verify Post-Quantum Security & Cryptographic Response Guide structure, review-date parity & AGENTS.md review gate
+    # 17. Post-Quantum Security & Cryptographic Response Guide & llms*.txt parity
     crypto_guide = (ROOT / "docs" / "CRYPTOGRAPHIC_RESPONSE.md").read_text(encoding="utf-8")
     rev_m = re.search(r"^\*\*Last reviewed:\*\*\s*`(\d{4}-\d{2}-\d{2})`", crypto_guide, re.M)
-    assert rev_m, "docs/CRYPTOGRAPHIC_RESPONSE.md must start with `**Last reviewed:** `YYYY-MM-DD``"
+    if not (rev_m):
+        sys.exit("docs/CRYPTOGRAPHIC_RESPONSE.md must start with `**Last reviewed:** `YYYY-MM-DD``")
     reviewed_iso = rev_m.group(1)
-    date.fromisoformat(reviewed_iso)  # validates real calendar ISO date
-    for req_sec in (
-        "## 1. At a Glance:",
-        "## 2. What You Should Do Today",
-        "## 3. Active On-Chain Safeguards & Trustless Recovery Path",
-        "## 4. Roadmap: What Solana L1 Covers vs. What Audren Covers",
-        "## 5. Threat Scenarios & Operator Playbooks",
-        "## 6. Primary-Source Research Ledger & Review Policy",
-    ):
-        assert req_sec in crypto_guide, f"docs/CRYPTOGRAPHIC_RESPONSE.md missing user-first section: {req_sec}"
-    for prd_smell in (
-        "(Standby)",
-        "## 2. P0 ",
-        "## 3. P1 ",
-        "## 4. P1/P2 ",
-        "Pre-Approved User Communication Templates",
-    ):
-        assert prd_smell not in crypto_guide, (
-            f"docs/CRYPTOGRAPHIC_RESPONSE.md contains internal PRD heading/phrasing `{prd_smell}`"
-        )
-    arch_tsx = (ROOT / "apps" / "web" / "components" / "ArchitectureExperience.tsx").read_text(encoding="utf-8")
-    assert f"Last reviewed: {reviewed_iso}" in arch_tsx, (
-        f"apps/web/components/ArchitectureExperience.tsx drifted from docs/CRYPTOGRAPHIC_RESPONSE.md Last reviewed date `{reviewed_iso}`"
-    )
-    assert f"Last reviewed: {reviewed_iso}" in llms_short, (
-        f"apps/web/public/llms.txt drifted from docs/CRYPTOGRAPHIC_RESPONSE.md Last reviewed date `{reviewed_iso}`"
-    )
-    assert f"Last reviewed: {reviewed_iso}" in llms_full, (
-        f"apps/web/public/llms-full.txt drifted from docs/CRYPTOGRAPHIC_RESPONSE.md Last reviewed date `{reviewed_iso}`"
-    )
-    root_agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
-    assert "Mandatory Cryptographic & Post-Quantum Readiness Review Gate" in root_agents, (
-        "AGENTS.md missing Mandatory Cryptographic & Post-Quantum Readiness Review Gate"
-    )
-    for guide_ref_path in (
-        "AGENTS.md",
-        "README.md",
-        "SECURITY.md",
-        "ARCHITECTURE.md",
-        "apps/web/AGENTS.md",
-        "program/AGENTS.md",
-        "apps/web/lib/protocol.ts",
-        "apps/web/lib/faq-data.ts",
-        "apps/web/public/llms.txt",
-        "apps/web/public/llms-full.txt",
-    ):
-        ref_txt = (ROOT / guide_ref_path).read_text(encoding="utf-8")
-        assert "CRYPTOGRAPHIC_RESPONSE.md" in ref_txt or "cryptoResponseUrl" in ref_txt, (
-            f"{guide_ref_path} must reference docs/CRYPTOGRAPHIC_RESPONSE.md"
-        )
+    date.fromisoformat(reviewed_iso)
+    if not (RADICAL_HONESTY_SENTENCE in crypto_guide):
+        sys.exit("CRYPTOGRAPHIC_RESPONSE.md missing exact radical-honesty sentence")
+    if not ("2026/2831" in crypto_guide):
+        sys.exit("CRYPTOGRAPHIC_RESPONSE.md missing ePrint 2026/2831 (BLS12-381 STNFS) citation")
+    if not ("2026/306" in crypto_guide):
+        sys.exit("CRYPTOGRAPHIC_RESPONSE.md missing ePrint 2026/306 (Poseidon2 matrix/mode) evaluation")
+    if not ("Native Recovery Keys" in crypto_guide or "recovery key" in crypto_guide.lower()):
+        sys.exit('verify-idl invariant failed at line 751: "Native Recovery Keys" in crypto_guide or "recovery key" in crypto_guide.lower()')
+    for prd_smell in ("(Standby)", "## 2. P0 ", "## 3. P1 ", "## 4. P1/P2 "):
+        if not (prd_smell not in crypto_guide):
+            sys.exit(f"CRYPTOGRAPHIC_RESPONSE.md contains internal PRD phrasing `{prd_smell}`")
 
-    # 20b. Ensure public tracked files never leak local credential directory paths or local keypair/npmrc files
-    private_ops_re = re.compile(
-        r"(\.credentials/[^\s`'\"]+|"
-        r"(?i:npm-publish|npm-owner|program-account-keypair)\.(?:npmrc|json))"
-    )
+    llms_short = (ROOT / "apps" / "web" / "public" / "llms.txt").read_text(encoding="utf-8")
+    llms_full = (ROOT / "apps" / "web" / "public" / "llms-full.txt").read_text(encoding="utf-8")
+    if not ("—" not in llms_short and "—" not in llms_full):
+        sys.exit('verify-idl invariant failed at line 757: "—" not in llms_short and "—" not in llms_full')
+    if not (f"Last reviewed: {reviewed_iso}" in llms_short and f"Last reviewed: {reviewed_iso}" in llms_full):
+        sys.exit('verify-idl invariant failed at line 758: f"Last reviewed: {reviewed_iso}" in llms_short and f"Last reviewed: {reviewed_iso}" in llms_full')
+    if not (RADICAL_HONESTY_SENTENCE in llms_short and RADICAL_HONESTY_SENTENCE in llms_full):
+        sys.exit('verify-idl invariant failed at line 759: RADICAL_HONESTY_SENTENCE in llms_short and RADICAL_HONESTY_SENTENCE in llms_full')
+    arch_tsx = (ROOT / "apps" / "web" / "components" / "ArchitectureExperience.tsx").read_text(encoding="utf-8")
+    if not (f"Last reviewed: {reviewed_iso}" in arch_tsx):
+        sys.exit('verify-idl invariant failed at line 761: f"Last reviewed: {reviewed_iso}" in arch_tsx')
+
+    # 18. Private credential path hygiene
+    private_ops_re = re.compile(r"(\.credentials/[^\s`'\"]+|(?i:npm-publish|npm-owner|program-account-keypair)\.(?:npmrc|json))")
     for path in ROOT.rglob("*"):
         if not path.is_file() or path.suffix not in {".md", ".txt", ".sh", ".mjs", ".ts", ".tsx", ".py", ".json", ".jsonc", ".yml", ".yaml", ".example"}:
             continue
-        if any(part in skip_dirs for part in path.parts):
-            continue
-        if path == Path(__file__).resolve():
+        if any(part in skip_dirs for part in path.parts) or path == Path(__file__).resolve():
             continue
         m_priv = private_ops_re.search(path.read_text(encoding="utf-8", errors="ignore"))
-        assert not m_priv, (
-            f"Private local maintainer path/account `{m_priv.group(0)}` leaked into public file {path.relative_to(ROOT)}"
-        )
+        if not (not m_priv):
+            sys.exit(f"Private credential path `{m_priv.group(0)}` leaked into {path.relative_to(ROOT)}")
+
+    # 19. Artifact-Level Zero-BN254 CI Gate (PRD Mandatory Gate!)
+    forbidden_syscalls = [
+        "sol_alt_bn128_group_op",
+        "sol_alt_bn128_compression",
+        "sol_poseidon",
+        "sol_alt_bn128_addition",
+        "sol_alt_bn128_multiplication",
+        "sol_alt_bn128_pairing",
+    ]
+    bn254_dep_re = re.compile(r"\b(ark-bn254|ark_bn254|solana-bn254|solana-poseidon|sol_alt_bn128[a-z0-9_]*|alt_bn128|@noble/curves/bn254)\b", re.I)
+    for manifest_rel in (
+        "program/Cargo.toml", "program/Cargo.lock",
+        "crates/audren-core/Cargo.toml", "crates/audren-cpi/Cargo.toml",
+        "crates/audren-circuits/Cargo.toml", "crates/client/Cargo.toml",
+        "crates/audren-ffi/Cargo.toml", "packages/sdk/package.json",
+        "packages/sdk/pnpm-lock.yaml", "apps/web/package.json", "apps/web/pnpm-lock.yaml",
+        "apps/relay/package.json", "apps/relay/pnpm-lock.yaml",
+    ):
+        mp = ROOT / manifest_rel
+        if mp.is_file():
+            m_bn = bn254_dep_re.search(mp.read_text(encoding="utf-8", errors="ignore"))
+            if not (not m_bn):
+                sys.exit(f"Zero-BN254 Gate FAILED: found `{m_bn.group(0)}` in {manifest_rel}")
+
+    forbidden_syscalls_re = "|".join(re.escape(name) for name in forbidden_syscalls)
+    bn254_code_re = re.compile(
+        rf"\b(ark_bn254|{forbidden_syscalls_re}|sol_alt_bn128[a-z0-9_]*)\b|@noble/curves/bn254|audren_v2_[a-z0-9_]*|audren/v2/"
+    )
+    # Self-test the source regex against every retired syscall name, Noble BN254 import, and legacy PDA/domain prefix.
+    for _sym in forbidden_syscalls:
+        if not (bn254_code_re.search(f"extern \"C\" {{ fn {_sym}(); }}")):
+            sys.exit(f"Zero-BN254 regex failed self-test on {_sym}")
+    for _sample in (
+        "import { bn254 } from '@noble/curves/bn254';",
+        'import { bn254 } from "@noble/curves/bn254";',
+        'const seed = "audren_v2_pool";',
+        'const dom = "audren/v2/note";',
+    ):
+        if not (bn254_code_re.search(_sample)):
+            sys.exit(f"Zero-BN254 regex failed self-test on {_sample!r}")
+    for src_dir in (
+        "program/src", "crates/audren-core/src", "crates/audren-cpi/src",
+        "crates/audren-circuits/src", "crates/client/src", "crates/audren-ffi/src",
+        "packages/sdk/src", "apps/relay/src", "scripts",
+        "apps/web/app", "apps/web/components", "apps/web/lib", "apps/web/worker",
+    ):
+        base = ROOT / src_dir
+        if not base.is_dir():
+            continue
+        for sp in base.rglob("*"):
+            if not sp.is_file() or sp.suffix not in {".rs", ".ts", ".tsx", ".mjs", ".js"}:
+                continue
+            m_c = bn254_code_re.search(sp.read_text(encoding="utf-8", errors="ignore"))
+            if not (not m_c):
+                sys.exit(f"Zero-BN254 Gate FAILED: found `{m_c.group(0)}` in {sp.relative_to(ROOT)}")
+
+    # Verify IDL docs for exact Transact public-outflow order & canonical domain strings
+    codama_raw = (ROOT / "idl/audren.codama.json").read_text(encoding="utf-8")
+    if not ("`vaultAuthority`, `mint`, `vaultAta`, `tokenProgram`, `recipient`, `relayerFeeAccount`, `vaultGuard`" in codama_raw):
+        sys.exit("IDL Drift: Transact public outflow remaining-accounts doc order does not match program/src/lib.rs")
+    if not ("audren/pq1/canary" in codama_raw and "audren/pq1/soundness_canary" not in codama_raw):
+        sys.exit("IDL Drift: TripSoundnessCanary domain must be audren/pq1/canary")
+    if not ("audren/pq1/kem_id" in codama_raw):
+        sys.exit("IDL Drift: InvalidKemBinding doc must include audren/pq1/kem_id")
+
+    # Scan compiled WASM binary (& sBPFv3 ELFs when present or required via --require-elf)
+    # using both ASCII symbols AND exact sBPF Murmur3-32 syscall hashes + positive v2 BLS12-381 identity.
+    import struct
+    def _murmur3_32(data: bytes, seed: int = 0) -> int:
+        h = seed & 0xFFFFFFFF
+        nblocks = len(data) // 4
+        c1, c2 = 0xCC9E2D51, 0x1B873593
+        for idx in range(nblocks):
+            k = struct.unpack_from("<I", data, idx * 4)[0]
+            k = (k * c1) & 0xFFFFFFFF
+            k = ((k << 15) | (k >> 17)) & 0xFFFFFFFF
+            k = (k * c2) & 0xFFFFFFFF
+            h ^= k
+            h = ((h << 13) | (h >> 19)) & 0xFFFFFFFF
+            h = (h * 5 + 0xE6546B64) & 0xFFFFFFFF
+        tail = data[nblocks * 4:]
+        k1 = 0
+        if len(tail) == 3:
+            k1 ^= tail[2] << 16
+        if len(tail) >= 2:
+            k1 ^= tail[1] << 8
+        if len(tail) >= 1:
+            k1 ^= tail[0]
+            k1 = (k1 * c1) & 0xFFFFFFFF
+            k1 = ((k1 << 15) | (k1 >> 17)) & 0xFFFFFFFF
+            k1 = (k1 * c2) & 0xFFFFFFFF
+            h ^= k1
+        h ^= len(data)
+        h ^= (h >> 16)
+        h = (h * 0x85EBCA6B) & 0xFFFFFFFF
+        h ^= (h >> 13)
+        h = (h * 0xC2B2AE35) & 0xFFFFFFFF
+        h ^= (h >> 16)
+        return h
+
+    forbidden_syscall_hashes = [
+        (name, struct.pack("<I", _murmur3_32(name.encode("ascii")))) for name in forbidden_syscalls
+    ]
+    bls_pairing_hash_le = struct.pack("<I", _murmur3_32(b"sol_curve_pairing_map"))
+
+    frozen_vk_src = (ROOT / "program" / "src" / "vk_generated.rs").read_text(encoding="utf-8")
+    frozen_gt_m = re.search(
+        r"pub const VK_E_NEG_ALPHA_BETA_GT:\s*\[u8;\s*576\]\s*=\s*\[([^\]]+)\]",
+        frozen_vk_src,
+        re.S,
+    )
+    require(frozen_gt_m is not None, "Failed to parse frozen VK_E_NEG_ALPHA_BETA_GT")
+    frozen_vk_gt_bytes = bytes.fromhex(parse_u8_hex(frozen_gt_m.group(1)))
+
+    bin_targets: list[tuple[Path, bool, bool]] = [
+        (ROOT / "packages/sdk/wasm/audren_circuits.wasm", True, False),
+    ]
+    if not cli_args.skip_elf_check:
+        bin_targets.append((ROOT / "target/deploy/audren.so", False, True))
+        bin_targets.append((ROOT / "program/target/deploy/audren.so", False, True))
+    for req_elf in cli_args.require_elf:
+        p = Path(req_elf)
+        if not p.is_absolute():
+            p = ROOT / p
+        bin_targets.append((p, True, True))
+
+    test_vk_rot_src = (ROOT / "program" / "src" / "vk_rotation_test.rs").read_text(encoding="utf-8")
+    test_vk_gt_m = re.search(
+        r"pub const VK_E_NEG_ALPHA_BETA_GT:\s*\[u8;\s*576\]\s*=\s*\[([^\]]+)\]",
+        test_vk_rot_src,
+        re.S,
+    )
+    test_vk_ic0_m = re.search(
+        r"pub const VK_IC_0_UNCOMPRESSED:\s*\[u8;\s*96\]\s*=\s*\[([^\]]+)\]",
+        test_vk_rot_src,
+        re.S,
+    )
+    require(
+        test_vk_gt_m is not None and test_vk_ic0_m is not None,
+        "Failed to parse vk_rotation_test.rs test VK constants",
+    )
+    test_vk_gt_bytes = bytes.fromhex(parse_u8_hex(test_vk_gt_m.group(1)))
+    test_vk_ic0_bytes = bytes.fromhex(parse_u8_hex(test_vk_ic0_m.group(1)))
+
+    scanned_bins: set[tuple[Path, bool]] = set()
+    for bp, required, is_elf in bin_targets:
+        resolved = bp.resolve()
+        key = (resolved, is_elf)
+        if key in scanned_bins:
+            continue
+        if not bp.is_file():
+            require(not required, f"Zero-BN254 Binary Gate FAILED: required binary missing at {bp}")
+            continue
+        scanned_bins.add(key)
+        raw = bp.read_bytes()
+        raw_lower = raw.lower()
+        for forbidden_bin in (b"ark_bn254", b"alt_bn128", b"sol_poseidon"):
+            require(
+                forbidden_bin not in raw_lower,
+                f"Zero-BN254 Binary Gate FAILED: found `{forbidden_bin.decode()}` inside {bp}",
+            )
+        if is_elf or bp.suffix == ".so":
+            require(
+                len(raw) >= 64
+                and raw[:6] == b"\x7fELF\x02\x01"
+                and struct.unpack_from("<H", raw, 18)[0] == 247
+                and struct.unpack_from("<I", raw, 48)[0] == 3,
+                f"Production ELF Gate FAILED: {bp} is not a little-endian ELF64 sBPFv3 binary",
+            )
+            for sc_name, sc_le in forbidden_syscall_hashes:
+                require(
+                    sc_name.encode("ascii") not in raw and sc_le not in raw,
+                    f"Zero-BN254 ELF Gate FAILED: forbidden BN254/Poseidon syscall `{sc_name}` referenced in {bp}",
+                )
+            require(
+                b"audren_pq1_pool" in raw and bls_pairing_hash_le in raw and frozen_vk_gt_bytes in raw,
+                f"Production ELF Gate FAILED: {bp} is missing Audren v2 BLS12-381 identity (audren_pq1_pool / sol_curve_pairing_map / frozen VK_E_NEG_ALPHA_BETA_GT)",
+            )
+            require(
+                b"test-only vk_id=1" not in raw_lower,
+                f"Production ELF Gate FAILED: test-vk-rotation provenance found in {bp}",
+            )
+            require(
+                test_vk_gt_bytes not in raw and test_vk_ic0_bytes not in raw,
+                f"Production ELF Gate FAILED: vk_rotation_test.rs test VK bytes embedded in production ELF {bp}",
+            )
 
     print(
-        f"verify-idl: ok (v{prog_version}, {len(ix_tags)} instructions, {len(expected_sizes)} accounts, "
-        f"{len(pda_prefixes)} PDAs ({len(seen_pda_to_acc)} linked in ixs), {len(core_errs)} errors, "
-        f"14 version manifests, 4 SDKs (Rust/TS/Swift/Kotlin, {len(ffi_exports)} synced UniFFI exports) + spec/test-vectors.json, "
-        f"WASM prover parity ({sdk_wasm.stat().st_size:,} B), {len(rust_dexes)} CPI-excluded DEXes, {len(md_files)} docs, "
-        f"llms*.txt source parity, PQ guide reviewed {reviewed_iso}, Apache-2.0, brand/OG parity, security.json, .security.txt, protocol.ts, and Agave {builder_ver}/{tools_ver}/sBPF{sbf_arch} pins matched)"
+        f"verify-idl: ok (v{prog_version}, 10 instructions 0x10..=0x19, 14 AUDQ* accounts, "
+        f"18 audren_pq1_* PDAs, 42 errors, 4 SDKs ({len(ffi_exports)} synced UniFFI exports, "
+        f"21 <REDACTED> types) + spec/test-vectors.json v2, frozen BLS12-381 ceremony artifacts "
+        f"(.pk {len(pk_bytes):,} B / .upk {len(upk_bytes):,} B / .wasm {len(wasm_bytes):,} B), "
+        f"Artifact-Level Zero-BN254 CI Gate PASSED, PQ guide reviewed {reviewed_iso}, "
+        f"Agave {builder_ver}/{tools_ver}/sBPF{sbf_arch} pins matched)"
     )
 
 

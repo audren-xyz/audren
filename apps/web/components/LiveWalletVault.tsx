@@ -1,7 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ed25519, x25519 } from '@noble/curves/ed25519.js'
+import { ed25519 } from '@noble/curves/ed25519.js'
 import {
   AlertCircle,
   ArrowDownToLine,
@@ -36,23 +36,26 @@ import {
   AUDREN_DEFAULT_DEVNET_GATEWAY_URL,
   AUDREN_DEFAULT_GATEWAY_URL,
   AUDREN_PROGRAM_ID,
+  BUNDLES_PER_PAGE,
   CLASSIC_TOKEN_PROGRAM_ID,
   CU_LIMIT_EXEC_VIA_ESCROW_BASE,
   CU_LIMIT_OPEN_PAGE,
+  CU_LIMIT_REGISTER_KEM_KEY,
   CU_LIMIT_TRANSACT_PRIVATE,
   CompactWalletStore,
   MEMO_NOTES_PER_PAGE,
   NUM_ESCROW_SHARDS,
+  OPEN_PAGE_KIND_BUNDLE,
+  OPEN_PAGE_KIND_KEM,
   OPEN_PAGE_KIND_MEMO,
   OPEN_PAGE_KIND_NULLIFIER,
+  OPEN_PAGE_KIND_SIBLING,
   OPEN_PAGE_KIND_SUBROOT,
-  OPEN_PAGE_KIND_SUBTREE,
   PAUSE_HARD_FREEZE,
   PAUSE_SOFT,
   PROTOCOL_VERSION,
   ROOT_RING_EPOCH,
-  SUBROOTS_PER_PAGE,
-  SUBTREE_LEAVES,
+  SIBLINGS_PER_PAGE,
   TOKEN_2022_PROGRAM_ID,
   VK_ID_DEFAULT,
   WSOL_MINT,
@@ -66,31 +69,44 @@ import {
   buildDepositInstruction,
   buildExecViaEscrowInstruction,
   buildOpenPageInstruction,
+  buildRegisterKemKeyInstruction,
   buildTransactInstruction,
   bytes32ToFrMasked,
   bytesEqual,
+  computeDepositUserPre,
   computeExecCtxHash,
-  computeNoteCommitment,
+  computeKemKeyHash,
   computePageRollovers,
   computeToken2022NetAmount,
   computeTransactCtxHash,
   concatBytes,
   decodeAudrenProgramError,
   decodeBalanceProofHeader,
+  decodeBundlePage,
+  decodeGlobalRootHistory,
+  decodeKemKeyRegistry,
+  decodeMemoPage,
   decodePoolState,
-  decodeSubtreePage,
+  decodeSiblingPage,
+  decodeTreeState,
   deriveAssetId,
   deriveAssociatedTokenAddressSync,
+  deriveBundlePdaSync,
+  deriveDecoyKey,
   deriveDefiSessionKeypair,
   deriveEscrowPdaSync,
+  deriveKemPdaSync,
   deriveKeysFromSeed,
-  deriveLaneRentVaultPdaSync,
   deriveMemoPdaSync,
   deriveNfPagePdaSync,
-  deriveStealthOwner,
+  deriveNullifierPdaSync,
+  deriveRefundBlinding,
+  deriveRentVaultPdaSync,
+  deriveRootsPdaSync,
+  deriveSiblingPdaSync,
   deriveSubaccountKeys,
   deriveSubrootPdaSync,
-  deriveSubtreePdaSync,
+  deriveTreePdaSync,
   deriveVaultAuthPdaSync,
   encodeBalanceProofHeader,
   encodePaymentId,
@@ -98,8 +114,8 @@ import {
   encryptSelfNoteMemo,
   exportFullViewingKey,
   exportSelectiveDisclosureProof,
-  fetchGlobalRootHistory,
   formatAudrenAddress,
+  formatAudrenFullAddress,
   formatPaymentId,
   frFromBeBytesStrict,
   frToBeBytes,
@@ -111,29 +127,33 @@ import {
   parseAudrenPaymentUri,
   parseToken2022TransferFeeConfig,
   parseToken2022TransferHook,
-  pickRandomEscrowShard,
-  pickRandomLaneId,
   planAutoOpenPages,
+  planKemKeyRegistryLookup,
+  planMultiNoteSpend,
   prepareDynamicNoteMemo,
   prepareDynamicSelfNoteMemo,
   prepareEscrowAccountsForAudren,
   recommendedDepositCuLimit,
   recommendedTransactCuLimit,
-  reconstructWitnessesForNotes,
   sanitizeBalanceProofInputString,
   selectInputNotes,
-  syncCompactStoreWithRpc,
+  syncCompactWalletStore,
   toBase64,
   toHex,
   validateNk,
-  verifySelectiveDisclosureProof,
+  verifySelectiveDisclosureAgainstOnchainBundle,
+  verifySelectiveDisclosureFieldConsistency,
+  xwingPublicKeyFromSeed,
   type AccountBatchFetcher,
   type AudrenInstruction,
   type AudrenKeys,
-  type DecodedGlobalRootHistory,
+  type ForestMerklePath,
+  type FullViewingKey,
+  type GlobalRootHistory,
   type HoldingsGatePolicyInfo,
-  type MerklePath4Ary,
   type OwnedNote,
+  type ParsedAudrenPaymentUri,
+  type ParsedFullAudrenAddress,
   type RelayInfoResponse,
   type RelayInstructionPayload,
   type RelaySetupAta,
@@ -141,6 +161,7 @@ import {
   type SelectiveDisclosureProof,
   type SwapAggregatorId,
   type Token2022TransferFee,
+  type TreeState,
 } from '@/lib/audren-crypto'
 import {
   clearEncryptedCompactStore,
@@ -160,6 +181,7 @@ import {
   type PersistedMintMeta,
 } from '@/lib/audren-prover'
 import {
+  PartialBatchSendError,
   compileKitV0Transaction,
   connectSolanaWallet,
   disconnectSolanaWallet,
@@ -179,6 +201,7 @@ import {
   getPool0LookupTable,
   shortHash,
   solscanAddress,
+  solscanTx,
 } from '@/lib/protocol'
 import {
   DemoPrivacyLens,
@@ -230,19 +253,35 @@ interface TokenMetaEntry {
 interface PoolApiSnapshot {
   error?: string
   initialized?: boolean
-  activeLanes?: number
   paused?: number | boolean
+  vkId?: number
   rootsPda?: string
+  treePda?: string
   rootEpochInterval?: string
   noteRentFee?: string
   deterministicNoteRentFee?: string
+  deterministicNoteRentFeeWithKem?: string
+  nfRentFee?: string
+  kemRentFee?: string
   currentSlot?: string
   currentEpoch?: string
+  totalBundles?: string
   totalNotes?: string
   totalNullifiers?: string
+  totalKems?: string
   wsolVaultLamports?: string
-  lanes?: Array<{ laneId: number; nextLeaf: string; nfCount: string } | null>
+  tree?: {
+    nextBundleIndex: string
+    nextSiblingIndex: string
+    nextMemoIndex: string
+    nextKemIndex: string
+    nfCount: string
+    subrootCount: string
+    stableBundleIndex: string
+    stableEpochId: string
+  } | null
   rootHistory?: {
+    vkId?: number
     slotCursor: number
     epochCursor: number
     slotCount: number
@@ -251,28 +290,32 @@ interface PoolApiSnapshot {
     stableSlot: string
     stableEpochId?: string
     epochInterval: string
-    latestSuperRoot: string
-    stableSuperRoot: string
-    latestLaneCounts: string[]
-    stableLaneCounts: string[]
+    latestAGlobalHex: string
+    stableAGlobalHex: string
+    latestSha256RootHex: string
+    stableSha256RootHex: string
   } | null
 }
 
 interface PoolSummary {
   initialized: boolean
   hasRootHistory: boolean
-  activeLanes: number
   paused: number
+  vkId: number
   rootsPda: string
   rootEpochInterval: bigint
   currentSlot: bigint
   currentEpoch: bigint
+  totalBundles: string
   totalNotes: string
   totalNullifiers: string
+  totalKems: string
   wsolVaultLamports: bigint
   latestRootSlot: bigint | null
   stableRootSlot: bigint | null
-  stableLaneCounts: bigint[] | null
+  stableBundleIndex: bigint | null
+  deterministicNoteRentFee?: bigint
+  deterministicNoteRentFeeWithKem?: bigint
 }
 
 type ActionReceipt = StoryboardReceipt
@@ -301,16 +344,16 @@ function normalizePauseLevel(raw: unknown): number {
 }
 
 async function hashedLocalFlagKey(prefix: string, cluster: SolanaCluster, material: string): Promise<string> {
-  const bytes = new TextEncoder().encode(`audren/v1/${prefix}:${cluster}:${material}`)
+  const bytes = new TextEncoder().encode(`audren/pq1/${prefix}:${cluster}:${material}`)
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))
   let hex = ''
   for (let i = 0; i < digest.byteLength; i++) hex += digest[i]!.toString(16).padStart(2, '0')
-  return `audren_${prefix}_v1:${cluster}:${hex.slice(0, 32)}`
+  return `audren_${prefix}_pq1:${cluster}:${hex.slice(0, 32)}`
 }
 const GATEWAY_AUTH_TOKEN_SESSION_KEY = 'audren_gateway_auth_token'
 const GATEWAY_AUTH_ORIGIN_SESSION_KEY = 'audren_gateway_auth_origin'
 const GATEWAY_HOLDINGS_PROOF_SESSION_KEY = 'audren_gateway_holdings_proof'
-const MAX_PARALLEL_MERGE_IXS = 4
+const MAX_PARALLEL_MERGE_IXS = 2
 
 function normalizeRelayUrlForCompare(raw: string): string {
   return raw.trim().replace(/\/+$/, '')
@@ -587,15 +630,104 @@ function randomFr(): bigint {
   return bytes32ToFrMasked(crypto.getRandomValues(new Uint8Array(32)))
 }
 
-function pickDistinctRandomLanes(activeLanes: number, count: number): number[] {
-  const pool = Array.from({ length: activeLanes }, (_, i) => i)
-  for (let i = pool.length - 1; i > 0; i--) {
-    const j = pickRandomLaneId(i + 1)
-    const tmp = pool[i]!
-    pool[i] = pool[j]!
-    pool[j] = tmp
+function zeroFvk(fvk: FullViewingKey): void {
+  fvk.nk.fill(0)
+  fvk.xwingSeed.fill(0)
+}
+
+interface ParsedAudrenInvoiceInput {
+  parsed: ParsedAudrenPaymentUri
+  cluster: SolanaCluster | null
+  effectiveMint: string | undefined
+}
+
+/**
+ * Unified parser for BOTH `audren:<aud1...|audpq1...>?...` URIs AND composer HTTPS links
+ * (`https://audren.xyz/demo/?to=...` or `?pay=audren:...`). Deterministically binds an
+ * amount-only invoice without an explicit `mint=` parameter to `WSOL_MINT` across every surface.
+ */
+function parseAudrenInvoiceInput(raw: string): ParsedAudrenInvoiceInput {
+  const asciiTrimmed = raw.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '')
+  if (!asciiTrimmed) throw new Error('Empty payment URI')
+  let parsed: ParsedAudrenPaymentUri
+  let cluster: SolanaCluster | null = null
+  if (/^audren:/i.test(asciiTrimmed)) {
+    parsed = parseAudrenPaymentUri(raw)
+  } else if (/^https:\/\//i.test(asciiTrimmed)) {
+    const url = new URL(asciiTrimmed)
+    if (url.protocol !== 'https:') {
+      throw new Error('Payment links must use https://')
+    }
+    const allowedHosts = new Set(['audren.xyz', 'www.audren.xyz'])
+    if (typeof window !== 'undefined' && window.location.host) {
+      allowedHosts.add(window.location.host.toLowerCase())
+    }
+    const normalizedPath = url.pathname.replace(/\/+$/, '') || '/'
+    if (!allowedHosts.has(url.host.toLowerCase()) || normalizedPath !== '/demo') {
+      throw new Error('Unsupported Audren payment link origin or path')
+    }
+    const seenParamKeys = new Set<string>()
+    for (const k of url.searchParams.keys()) {
+      if (seenParamKeys.has(k)) {
+        throw new Error(`Duplicate query parameter "${k}" in payment link`)
+      }
+      seenParamKeys.add(k)
+    }
+    const rawClusterParam = url.searchParams.get('cluster')
+    if (rawClusterParam !== null && rawClusterParam.trim() !== '') {
+      const normalizedCluster = rawClusterParam.trim().toLowerCase()
+      if (normalizedCluster !== 'mainnet' && normalizedCluster !== 'devnet') {
+        throw new Error('Unsupported cluster parameter in payment link')
+      }
+      cluster = normalizedCluster
+    }
+    const rawPayRaw = url.searchParams.get('pay') ?? ''
+    const rawPayAscii = rawPayRaw.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '')
+    const rawTo = (url.searchParams.get('to') ?? '').replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '')
+    const hasExplicitPaymentParams =
+      url.searchParams.has('to') ||
+      url.searchParams.has('amount') ||
+      url.searchParams.has('mint') ||
+      url.searchParams.has('memo')
+    if (rawPayAscii) {
+      if (hasExplicitPaymentParams) {
+        throw new Error('Payment link cannot combine pay with to, amount, mint, or memo parameters')
+      }
+      if (!rawPayAscii.toLowerCase().startsWith('audren:')) {
+        throw new Error('Payment link pay parameter must be an audren: URI')
+      }
+      parsed = parseAudrenPaymentUri(rawPayRaw)
+    } else if (rawTo) {
+      const rawAmt = (url.searchParams.get('amount') ?? '').replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '')
+      const rawMintParam = (url.searchParams.get('mint') ?? '').replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '')
+      const rawMemoParam = url.searchParams.get('memo') ?? ''
+      let parsedAmt: bigint | undefined
+      if (rawAmt) {
+        if (!/^[1-9][0-9]*$/.test(rawAmt)) throw new Error('Invalid amount parameter')
+        parsedAmt = BigInt(rawAmt)
+      }
+      const rebuilt = buildAudrenPaymentUri({
+        address: rawTo,
+        ...(rawMintParam ? { mint: rawMintParam } : {}),
+        ...(parsedAmt !== undefined ? { amount: parsedAmt } : {}),
+        ...(rawMemoParam ? { memo: rawMemoParam } : {}),
+      })
+      parsed = parseAudrenPaymentUri(rebuilt)
+    } else {
+      throw new Error('Payment link is missing recipient parameters')
+    }
+  } else {
+    throw new Error('Not an Audren payment URI or HTTPS link')
   }
-  return pool.slice(0, Math.min(count, activeLanes))
+  const effectiveMint = parsed.mint ?? (parsed.amount !== null ? WSOL_MINT : undefined)
+  return { parsed, cluster, effectiveMint }
+}
+
+function pickRandomEscrowShard(maxShards: number = NUM_ESCROW_SHARDS): number {
+  const bound = Math.max(1, Math.min(NUM_ESCROW_SHARDS, Math.trunc(maxShards)))
+  const rand = new Uint32Array(1)
+  crypto.getRandomValues(rand)
+  return rand[0]! % bound
 }
 
 function formatUnits(raw: bigint, decimals: number): string {
@@ -620,8 +752,8 @@ function formatUnitsExact(raw: bigint, decimals: number): string {
 const MAX_U64_UNITS = 0xffff_ffff_ffff_ffffn
 
 function parseUnits(input: string, decimals: number): bigint | null {
-  const raw = input.trim().replace(/,/g, '')
-  if (!raw || raw === '.') return null
+  const raw = input.trim()
+  if (!raw || raw === '.' || raw.includes(',')) return null
   const clean = raw.startsWith('.') ? `0${raw}` : raw.endsWith('.') ? raw.slice(0, -1) : raw
   if (!/^\d+(\.\d+)?$/.test(clean)) return null
   const [w, f = ''] = clean.split('.')
@@ -633,6 +765,8 @@ function parseUnits(input: string, decimals: number): bigint | null {
     return null
   }
 }
+
+const COMMA_DECIMAL_ERROR = 'Omit commas and use a period (.) for decimals (e.g. 0.5).'
 
 function safeStorageGet(storage: 'local' | 'session', key: string): string | null {
   if (typeof window === 'undefined') return null
@@ -662,7 +796,7 @@ function safeStorageRemove(storage: 'local' | 'session', key: string): void {
 }
 
 function isLoopbackHost(hostname: string): boolean {
-  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]' || hostname === '::1'
+  return hostname === 'localhost' || hostname === '127.0.0.1'
 }
 
 function isAllowedRelayUrl(raw: string): boolean {
@@ -684,7 +818,7 @@ const KNOWN_GATEWAY_ENDPOINT_RE =
 
 /**
  * Normalize a user-pasted custom Gateway URL:
- *  - Auto-prepends `https://` for bare hostnames (or `http://` for localhost/127.0.0.1/[::1])
+ *  - Auto-prepends `https://` for bare hostnames (or `http://` for localhost/127.0.0.1)
  *  - Strips accidentally copied `/v1/info`, `/v1/fee-quote`, `/v1/relay/submit`, `/health` suffixes
  *  - Strips trailing slashes and validates scheme/host strictly
  */
@@ -693,7 +827,7 @@ function normalizeCustomGatewayUrl(raw: string): string | null {
   if (!trimmed || /\s/.test(trimmed)) return null
   let candidate = trimmed
   if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(candidate)) {
-    if (/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/.*)?$/i.test(candidate)) {
+    if (/^(?:localhost|127\.0\.0\.1)(?::\d+)?(?:\/.*)?$/i.test(candidate)) {
       candidate = `http://${candidate}`
     } else if (/^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+(?::\d+)?(?:\/.*)?$/.test(candidate)) {
       candidate = `https://${candidate}`
@@ -881,9 +1015,8 @@ function createWorkerBatchFetcher(
   cluster: SolanaCluster,
   commitment: 'confirmed' | 'finalized' = 'confirmed',
 ): AccountBatchFetcher {
-  return async (addresses: readonly string[], options) => {
+  return async (addresses: readonly string[]) => {
     const out: (Uint8Array | null)[] = new Array(addresses.length).fill(null)
-    const dataSlice = options?.dataSlice
     for (let off = 0; off < addresses.length; off += 100) {
       const chunk = addresses.slice(off, off + 100)
       const res = await fetch('/api/rpc/accounts', {
@@ -893,7 +1026,6 @@ function createWorkerBatchFetcher(
           cluster,
           addresses: chunk,
           commitment,
-          ...(dataSlice ? { dataSlice } : {}),
         }),
       })
       const json = (await res.json().catch(() => ({}))) as { accounts?: Array<string | null>; error?: string }
@@ -914,7 +1046,7 @@ function popcount3(mask: number): number {
 }
 
 function noteKey(n: OwnedNote): string {
-  return `${n.laneId}:${n.leafIndex.toString()}`
+  return `${n.bundleIndex.toString()}:${n.slotInBundle}`
 }
 
 function formatMintBalance(amount: bigint, meta: TokenMetaEntry): string {
@@ -922,22 +1054,90 @@ function formatMintBalance(amount: bigint, meta: TokenMetaEntry): string {
   return `${formatUnits(amount, meta.decimals)} ${meta.symbol}`
 }
 
-function isNoteEpochSettled(note: OwnedNote, stableLaneCounts?: readonly bigint[] | null): boolean {
-  if (!stableLaneCounts || note.laneId < 0 || note.laneId >= stableLaneCounts.length) return true
-  const stableCount = stableLaneCounts[note.laneId]
-  return stableCount !== undefined && note.leafIndex < stableCount
+function isNoteEpochSettled(note: OwnedNote, stableBundleIndex?: bigint | null): boolean {
+  if (stableBundleIndex == null) return true
+  return note.bundleIndex < stableBundleIndex
+}
+
+function noteToInputWitness(
+  note: OwnedNote,
+  path: ForestMerklePath,
+  spendSk: bigint,
+  assetId: bigint,
+): JoinSplitInputWitness {
+  return {
+    isDummy: false,
+    spendSk,
+    tweak: frFromBeBytesStrict(note.tweak),
+    assetId,
+    amount: note.amount,
+    blinding: frFromBeBytesStrict(note.blinding),
+    bundleKind: note.bundleKind,
+    slotInBundle: note.slotInBundle,
+    bundleIndex: note.bundleIndex,
+    sibA: frFromBeBytesStrict(note.sibA),
+    sibB: frFromBeBytesStrict(note.sibB),
+    sibC: frFromBeBytesStrict(note.sibC),
+    producerNf0: frFromBeBytesStrict(note.producerNf0),
+    execOtherOutAmount: note.execOtherOutAmount,
+    execOtherRfdAmount: note.execOtherRfdAmount,
+    merklePath: path,
+  }
+}
+
+const KNOWN_KEM_REGISTRY_PDAS_BY_SCOPE = new Map<string, Set<string>>()
+
+function clearKnownKemRegistryCache(): void {
+  KNOWN_KEM_REGISTRY_PDAS_BY_SCOPE.clear()
+}
+
+async function resolveFullRecipientAddress(
+  rawAddr: string,
+  nkBytes: Uint8Array,
+  fetcher: AccountBatchFetcher,
+  scopeKey: string,
+  candidateExistingPdas?: readonly string[],
+): Promise<ParsedFullAudrenAddress> {
+  const parsed = parseAudrenAddress(rawAddr.trim())
+  if (parsed.kind === 'full') return parsed
+  let scopeSet = KNOWN_KEM_REGISTRY_PDAS_BY_SCOPE.get(scopeKey)
+  if (!scopeSet) {
+    scopeSet = new Set<string>()
+    KNOWN_KEM_REGISTRY_PDAS_BY_SCOPE.set(scopeKey, scopeSet)
+  }
+  const mergedCandidates = new Set<string>(scopeSet)
+  if (candidateExistingPdas) {
+    for (const pda of candidateExistingPdas) mergedCandidates.add(pda)
+  }
+  const plan = planKemKeyRegistryLookup({
+    targetKemKeyHash: parsed.kemKeyHash,
+    decoyKey: deriveDecoyKey(nkBytes),
+    decoyCount: 7,
+    ...(mergedCandidates.size > 0 ? { candidateExistingPdas: Array.from(mergedCandidates) } : {}),
+    programId: AUDREN_PROGRAM_ID,
+  })
+  const raws = await fetcher(plan.addresses)
+  for (let i = 0; i < plan.addresses.length; i++) {
+    if (raws[i]) scopeSet.add(plan.addresses[i]!)
+  }
+  const targetRaw = raws[plan.targetIndex] ?? null
+  if (!targetRaw) {
+    throw new Error(
+      'Recipient compact address (aud1…) has not registered its X-Wing KEM key on-chain yet. Ask them to share their full audpq1… address (zero RPC lookup) or click Register compact aud1… first.',
+    )
+  }
+  const reg = decodeKemKeyRegistry(targetRaw, parsed.kemKeyHash)
+  return {
+    kind: 'full',
+    encoded: formatAudrenFullAddress(parsed.spendPk, reg.xwingPk),
+    spendPk: parsed.spendPk,
+    xwingPk: reg.xwingPk,
+    kemKeyHash: parsed.kemKeyHash,
+  }
 }
 
 /**
  * Select 1 or 2 unspent notes of the active mint to satisfy `requiredAmount`.
- *
- * Privacy & anti-fragmentation policy:
- * - In default privacy mode (`!economyMode`), whenever `sameMintNotes.length >= 2`,
- *   opportunistically pair the smallest remaining epoch-settled same-mint note into input slot 1
- *   (even if slot 0 alone already covers `requiredAmount`) for free automatic 2 -> 1 consolidation
- *   without dragging a brand-new deposit into the slot ring and downgrading `ROOT_RING_EPOCH`.
- * - Tie-breaks prefer older notes (lower `leafIndex`) so aged notes are consolidated first.
- * - In explicit `economyMode`, prefer a single note when it alone covers `requiredAmount`.
  */
 function selectInputNotesForMint(
   sameMintNotes: readonly OwnedNote[],
@@ -945,31 +1145,31 @@ function selectInputNotesForMint(
   options: {
     economyMode: boolean
     preferredNote?: OwnedNote | null
-    stableLaneCounts?: readonly bigint[] | null
+    stableBundleIndex?: bigint | null
   },
 ): OwnedNote[] | null {
   return selectInputNotes(sameMintNotes, requiredAmount, {
     strategy: options.economyMode ? 'economy' : 'privacy_consolidate',
     preferredNote: options.preferredNote ?? null,
-    stableLaneCounts: options.stableLaneCounts ?? null,
+    stableBundleIndex: options.stableBundleIndex ?? null,
   })
 }
 
 function createZeroDummyOutput(
+  fvk: FullViewingKey,
   assetId: bigint,
   mintBytes: Uint8Array,
 ): { witness: JoinSplitOutputWitness; memo: Uint8Array } {
-  const dummyKeys = deriveKeysFromSeed(crypto.getRandomValues(new Uint8Array(32)))
-  const m = encryptNoteMemo(
-    dummyKeys.viewPk,
-    crypto.getRandomValues(new Uint8Array(32)),
-    0n,
-    mintBytes,
-  )
-  const stealthOwner = deriveStealthOwner(dummyKeys.spendPk, m.tweak)
+  const m = encryptSelfNoteMemo(fvk, 0n, mintBytes)
   return {
-    witness: { stealthOwner, assetId, amount: 0n, blinding: m.blinding },
-    memo: m.memo,
+    witness: {
+      isActive: true,
+      stealthOwner: frFromBeBytesStrict(m.stealthOwner),
+      assetId,
+      amount: 0n,
+      blinding: frFromBeBytesStrict(m.blinding),
+    },
+    memo: m.memoEntry,
   }
 }
 
@@ -991,55 +1191,107 @@ function countUniqueTransactionAccounts(
   return unique.size
 }
 
-const LANE_RENT_VAULT_RESERVE_FLOOR = 731_520n
+const RENT_VAULT_RESERVE_FLOOR = 1_002_240n
 const PAGE_RENT_FALLBACK_BY_KIND: Record<number, bigint> = {
-  [OPEN_PAGE_KIND_SUBTREE]: 42_590_720n,
-  [OPEN_PAGE_KIND_SUBROOT]: 49_743_360n,
-  [OPEN_PAGE_KIND_MEMO]: 52_669_440n,
-  [OPEN_PAGE_KIND_NULLIFIER]: 49_743_360n,
+  [OPEN_PAGE_KIND_BUNDLE]: 72_161_280n,
+  [OPEN_PAGE_KIND_SIBLING]: 72_161_280n,
+  [OPEN_PAGE_KIND_SUBROOT]: 72_161_280n,
+  [OPEN_PAGE_KIND_MEMO]: 69_265_920n,
+  [OPEN_PAGE_KIND_KEM]: 71_493_120n,
+  [OPEN_PAGE_KIND_NULLIFIER]: 68_152_320n,
 }
 
-async function ensureLanePagesPreIxs(params: {
+interface LiveClusterRent {
+  byKind: Record<number, bigint>
+  rentVaultReserve: bigint
+}
+const LIVE_CLUSTER_RENT_CACHE = new Map<SolanaCluster, { fetchedAt: number; rent: LiveClusterRent }>()
+
+async function fetchLiveClusterRent(cluster: SolanaCluster): Promise<LiveClusterRent> {
+  const cached = LIVE_CLUSTER_RENT_CACHE.get(cluster)
+  if (cached && Date.now() - cached.fetchedAt < 10 * 60_000) {
+    return cached.rent
+  }
+  try {
+    const res = await fetch(`/api/rpc/rent?cluster=${cluster}`)
+    if (res.ok) {
+      const j = (await res.json().catch(() => null)) as {
+        bundlePageLamports?: string
+        siblingPageLamports?: string
+        subrootPageLamports?: string
+        memoPageLamports?: string
+        kemPageLamports?: string
+        nfPageLamports?: string
+        rentVaultReserveLamports?: string
+      } | null
+      const toPos = (raw: string | undefined, fb: bigint) => {
+        if (!raw || !/^\d+$/.test(raw)) return fb
+        const v = BigInt(raw)
+        return v === 0n ? 1n : v
+      }
+      if (j) {
+        const rent: LiveClusterRent = {
+          byKind: {
+            [OPEN_PAGE_KIND_BUNDLE]: toPos(j.bundlePageLamports, PAGE_RENT_FALLBACK_BY_KIND[OPEN_PAGE_KIND_BUNDLE]!),
+            [OPEN_PAGE_KIND_SIBLING]: toPos(j.siblingPageLamports, PAGE_RENT_FALLBACK_BY_KIND[OPEN_PAGE_KIND_SIBLING]!),
+            [OPEN_PAGE_KIND_SUBROOT]: toPos(j.subrootPageLamports, PAGE_RENT_FALLBACK_BY_KIND[OPEN_PAGE_KIND_SUBROOT]!),
+            [OPEN_PAGE_KIND_MEMO]: toPos(j.memoPageLamports, PAGE_RENT_FALLBACK_BY_KIND[OPEN_PAGE_KIND_MEMO]!),
+            [OPEN_PAGE_KIND_KEM]: toPos(j.kemPageLamports, PAGE_RENT_FALLBACK_BY_KIND[OPEN_PAGE_KIND_KEM]!),
+            [OPEN_PAGE_KIND_NULLIFIER]: toPos(j.nfPageLamports, PAGE_RENT_FALLBACK_BY_KIND[OPEN_PAGE_KIND_NULLIFIER]!),
+          },
+          rentVaultReserve: toPos(j.rentVaultReserveLamports, RENT_VAULT_RESERVE_FLOOR),
+        }
+        LIVE_CLUSTER_RENT_CACHE.set(cluster, { fetchedAt: Date.now(), rent })
+        return rent
+      }
+    }
+  } catch {
+    // Fall back safely to static conservative rent upper bounds
+  }
+  return { byKind: PAGE_RENT_FALLBACK_BY_KIND, rentVaultReserve: RENT_VAULT_RESERVE_FLOOR }
+}
+
+async function ensurePoolPagesPreIxs(params: {
   cluster: SolanaCluster
   fetcher: AccountBatchFetcher
   payer: string
-  laneId: number
-  nextLeaf: bigint
-  nfCount: bigint
-  numOutputs: number
+  tree: Pick<
+    TreeState,
+    | 'nextBundleIndex'
+    | 'nextSiblingIndex'
+    | 'subrootCount'
+    | 'nextMemoIndex'
+    | 'nextKemIndex'
+    | 'nfCount'
+    | 'digits'
+  >
+  numBundles: number
+  numSiblings: number
+  numMemos: number
+  numKems: number
   numNfs: number
-  subSeq: bigint
-  rootSeq: bigint
-  memoSeq: bigint
-  nfSeq: bigint
-  nextSubSeq?: bigint | null
-  nextRootSeq?: bigint | null
-  nextMemoSeq?: bigint | null
-  nextNfSeq?: bigint | null
-  includeOutputs: boolean
   maxMandatoryPayerDeficit?: bigint
 }): Promise<AudrenInstruction[]> {
   const {
     cluster,
     fetcher,
     payer,
-    laneId,
-    nextLeaf,
-    nfCount,
-    numOutputs,
+    tree,
+    numBundles,
+    numSiblings,
+    numMemos,
+    numKems,
     numNfs,
-    subSeq,
-    rootSeq,
-    memoSeq,
-    nfSeq,
-    nextSubSeq,
-    nextRootSeq,
-    nextMemoSeq,
-    nextNfSeq,
-    includeOutputs,
     maxMandatoryPayerDeficit = MAX_DIRECT_OPEN_PAGE_DEFICIT,
   } = params
-  const effectiveOutputs = includeOutputs ? Math.max(1, numOutputs) : 0
+  const roll = computePageRollovers({
+    tree,
+    numBundles,
+    numSiblings,
+    numMemos,
+    numKems,
+    numNfs,
+  })
   const candidates: Array<{ pageKind: number; pageSeq: bigint; pda: string; mandatory: boolean }> = []
   const seen = new Set<string>()
   const addCandidate = (pageKind: number, pageSeq: bigint, pda: string, mandatory: boolean) => {
@@ -1048,75 +1300,46 @@ async function ensureLanePagesPreIxs(params: {
     candidates.push({ pageKind, pageSeq, pda, mandatory })
   }
 
-  if (includeOutputs) {
-    addCandidate(
-      OPEN_PAGE_KIND_SUBTREE,
-      subSeq,
-      deriveSubtreePdaSync(0, laneId, subSeq, AUDREN_PROGRAM_ID).address,
-      true,
-    )
-    addCandidate(
-      OPEN_PAGE_KIND_SUBROOT,
-      rootSeq,
-      deriveSubrootPdaSync(0, laneId, rootSeq, AUDREN_PROGRAM_ID).address,
-      true,
-    )
-    addCandidate(
-      OPEN_PAGE_KIND_MEMO,
-      memoSeq,
-      deriveMemoPdaSync(0, laneId, memoSeq, AUDREN_PROGRAM_ID).address,
-      true,
-    )
-    if (nextSubSeq != null) {
-      addCandidate(
-        OPEN_PAGE_KIND_SUBTREE,
-        nextSubSeq,
-        deriveSubtreePdaSync(0, laneId, nextSubSeq, AUDREN_PROGRAM_ID).address,
-        true,
-      )
+  if (numBundles > 0) {
+    addCandidate(OPEN_PAGE_KIND_BUNDLE, roll.bundleSeq, deriveBundlePdaSync(0, roll.bundleSeq, AUDREN_PROGRAM_ID).address, true)
+    addCandidate(OPEN_PAGE_KIND_SUBROOT, roll.subrootSeq, deriveSubrootPdaSync(0, roll.subrootSeq, AUDREN_PROGRAM_ID).address, true)
+    if (roll.nextBundleSeq != null) {
+      addCandidate(OPEN_PAGE_KIND_BUNDLE, roll.nextBundleSeq, deriveBundlePdaSync(0, roll.nextBundleSeq, AUDREN_PROGRAM_ID).address, true)
     }
-    if (nextRootSeq != null) {
-      addCandidate(
-        OPEN_PAGE_KIND_SUBROOT,
-        nextRootSeq,
-        deriveSubrootPdaSync(0, laneId, nextRootSeq, AUDREN_PROGRAM_ID).address,
-        true,
-      )
+  }
+  if (numSiblings > 0) {
+    addCandidate(OPEN_PAGE_KIND_SIBLING, roll.siblingSeq, deriveSiblingPdaSync(0, roll.siblingSeq, AUDREN_PROGRAM_ID).address, true)
+    if (roll.nextSiblingSeq != null) {
+      addCandidate(OPEN_PAGE_KIND_SIBLING, roll.nextSiblingSeq, deriveSiblingPdaSync(0, roll.nextSiblingSeq, AUDREN_PROGRAM_ID).address, true)
     }
-    if (nextMemoSeq != null) {
-      addCandidate(
-        OPEN_PAGE_KIND_MEMO,
-        nextMemoSeq,
-        deriveMemoPdaSync(0, laneId, nextMemoSeq, AUDREN_PROGRAM_ID).address,
-        true,
-      )
+  }
+  if (numMemos > 0) {
+    addCandidate(OPEN_PAGE_KIND_MEMO, roll.memoSeq, deriveMemoPdaSync(0, roll.memoSeq, AUDREN_PROGRAM_ID).address, true)
+    if (roll.nextMemoSeq != null) {
+      addCandidate(OPEN_PAGE_KIND_MEMO, roll.nextMemoSeq, deriveMemoPdaSync(0, roll.nextMemoSeq, AUDREN_PROGRAM_ID).address, true)
+    }
+  }
+  if (numKems > 0) {
+    addCandidate(OPEN_PAGE_KIND_KEM, roll.kemSeq, deriveKemPdaSync(0, roll.kemSeq, AUDREN_PROGRAM_ID).address, true)
+    if (roll.nextKemSeq != null) {
+      addCandidate(OPEN_PAGE_KIND_KEM, roll.nextKemSeq, deriveKemPdaSync(0, roll.nextKemSeq, AUDREN_PROGRAM_ID).address, true)
     }
   }
   if (numNfs > 0) {
-    addCandidate(
-      OPEN_PAGE_KIND_NULLIFIER,
-      nfSeq,
-      deriveNfPagePdaSync(0, laneId, nfSeq, AUDREN_PROGRAM_ID).address,
-      true,
-    )
-    if (nextNfSeq != null) {
-      addCandidate(
-        OPEN_PAGE_KIND_NULLIFIER,
-        nextNfSeq,
-        deriveNfPagePdaSync(0, laneId, nextNfSeq, AUDREN_PROGRAM_ID).address,
-        true,
-      )
+    addCandidate(OPEN_PAGE_KIND_NULLIFIER, roll.nfSeq, deriveNfPagePdaSync(0, roll.nfSeq, AUDREN_PROGRAM_ID).address, true)
+    if (roll.nextNfSeq != null) {
+      addCandidate(OPEN_PAGE_KIND_NULLIFIER, roll.nextNfSeq, deriveNfPagePdaSync(0, roll.nextNfSeq, AUDREN_PROGRAM_ID).address, true)
     }
   }
 
-  // Zero-crank Auto-OpenPage: merge >=90% lookahead targets from @audren-xyz/sdk with `mandatory` preserved.
   const autoTargets = planAutoOpenPages({
     programId: AUDREN_PROGRAM_ID,
     poolId: 0,
-    laneId,
-    nextLeaf,
-    nfCount,
-    numOutputs: effectiveOutputs,
+    tree,
+    numBundles,
+    numSiblings,
+    numMemos,
+    numKems,
     numNfs,
   })
   for (const t of autoTargets) {
@@ -1124,55 +1347,56 @@ async function ensureLanePagesPreIxs(params: {
   }
 
   if (candidates.length === 0) return []
-  const laneRentVaultPda = deriveLaneRentVaultPdaSync(0, laneId, AUDREN_PROGRAM_ID).address
-  const needsVaultBalanceCheck =
-    candidates.some((c) => !c.mandatory) || maxMandatoryPayerDeficit < MAX_DIRECT_OPEN_PAGE_DEFICIT
+  const liveRent = await fetchLiveClusterRent(cluster)
+  const rentVaultPda = deriveRentVaultPdaSync(0, AUDREN_PROGRAM_ID).address
   const existingPages = new Set<string>()
+  const pagePrefundedLamports = new Map<string, bigint>()
   let vaultAvail = 0n
   let vaultBalanceKnown = false
 
-  if (needsVaultBalanceCheck) {
-    try {
-      const resp = await fetch('/api/rpc/accounts', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          cluster,
-          addresses: [...candidates.map((c) => c.pda), laneRentVaultPda],
-          commitment: 'confirmed',
-          dataSlice: { offset: 0, length: 8 },
-        }),
-      })
-      const body = (await resp.json().catch(() => ({}))) as {
-        accounts?: Array<string | null>
-        lamports?: Array<number | null>
-      }
-      if (resp.ok && Array.isArray(body.accounts) && body.accounts.length === candidates.length + 1) {
-        for (let i = 0; i < candidates.length; i++) {
-          if (body.accounts[i]) existingPages.add(candidates[i]!.pda)
-        }
-        const rawVaultLamports = BigInt(body.lamports?.[candidates.length] ?? 0)
-        vaultAvail =
-          rawVaultLamports > LANE_RENT_VAULT_RESERVE_FLOOR
-            ? rawVaultLamports - LANE_RENT_VAULT_RESERVE_FLOOR
-            : 0n
-        vaultBalanceKnown = true
-      } else {
-        const res = await fetcher(candidates.map((c) => c.pda))
-        for (let i = 0; i < candidates.length; i++) {
-          if (res[i]) existingPages.add(candidates[i]!.pda)
+  try {
+    const resp = await fetch('/api/rpc/accounts', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        cluster,
+        addresses: [...candidates.map((c) => c.pda), rentVaultPda],
+        commitment: 'confirmed',
+        dataSlice: { offset: 0, length: 64 },
+      }),
+    })
+    const body = (await resp.json().catch(() => ({}))) as {
+      accounts?: Array<string | null>
+      owners?: Array<string | null>
+      lamports?: Array<number | null>
+    }
+    if (resp.ok && Array.isArray(body.accounts) && body.accounts.length === candidates.length + 1) {
+      for (let i = 0; i < candidates.length; i++) {
+        const b64 = body.accounts[i]
+        const owner = body.owners?.[i]
+        const decodedLen = b64 ? fromBase64(b64).byteLength : 0
+        if (owner === AUDREN_PROGRAM_ID && decodedLen >= 64) {
+          existingPages.add(candidates[i]!.pda)
+        } else if (typeof body.lamports?.[i] === 'number' && body.lamports[i]! > 0) {
+          pagePrefundedLamports.set(candidates[i]!.pda, BigInt(body.lamports[i]!))
         }
       }
-    } catch {
+      const rawVaultLamports = BigInt(body.lamports?.[candidates.length] ?? 0)
+      vaultAvail =
+        rawVaultLamports > liveRent.rentVaultReserve
+          ? rawVaultLamports - liveRent.rentVaultReserve
+          : 0n
+      vaultBalanceKnown = true
+    } else {
       const res = await fetcher(candidates.map((c) => c.pda))
       for (let i = 0; i < candidates.length; i++) {
-        if (res[i]) existingPages.add(candidates[i]!.pda)
+        if (res[i] && res[i]!.byteLength >= 64) existingPages.add(candidates[i]!.pda)
       }
     }
-  } else {
+  } catch {
     const res = await fetcher(candidates.map((c) => c.pda))
     for (let i = 0; i < candidates.length; i++) {
-      if (res[i]) existingPages.add(candidates[i]!.pda)
+      if (res[i] && res[i]!.byteLength >= 64) existingPages.add(candidates[i]!.pda)
     }
   }
 
@@ -1180,24 +1404,24 @@ async function ensureLanePagesPreIxs(params: {
   const ixs: AudrenInstruction[] = []
   for (const c of candidates) {
     if (existingPages.has(c.pda) || emittedPdas.has(c.pda)) continue
-    const pageRent = PAGE_RENT_FALLBACK_BY_KIND[c.pageKind] ?? 52_669_440n
+    const pageRent = liveRent.byKind[c.pageKind] ?? liveRent.byKind[OPEN_PAGE_KIND_BUNDLE] ?? 72_161_280n
+    const prefunded = pagePrefundedLamports.get(c.pda) ?? 0n
+    const neededRent = pageRent > prefunded ? pageRent - prefunded : 0n
     if (!c.mandatory) {
-      // Optional >= 90% lookahead: prepend ONLY when LaneRentVault covers full rent (0 payer deficit).
-      if (vaultAvail < pageRent) continue
-      vaultAvail -= pageRent
+      if (!vaultBalanceKnown || vaultAvail < neededRent) continue
+      vaultAvail -= neededRent
     } else {
-      if (vaultBalanceKnown && vaultAvail + maxMandatoryPayerDeficit < pageRent) {
+      if (vaultBalanceKnown && vaultAvail + maxMandatoryPayerDeficit < neededRent) {
         throw new Error(
-          `Lane ${laneId} requires opening a mandatory rollover page (${formatUnits(pageRent, 9)} SOL), which exceeds the lane rent vault balance. Retry to select another active lane.`,
+          `Pool #0 requires opening a mandatory rollover page (${formatUnits(neededRent, 9)} SOL remaining rent), which exceeds the pool rent vault balance.`,
         )
       }
-      vaultAvail = vaultAvail > pageRent ? vaultAvail - pageRent : 0n
+      vaultAvail = vaultAvail > neededRent ? vaultAvail - neededRent : 0n
     }
     emittedPdas.add(c.pda)
     ixs.push(
       buildOpenPageInstruction({
         poolId: 0,
-        laneId,
         pageKind: c.pageKind,
         pageSeq: c.pageSeq,
         payer,
@@ -1210,27 +1434,28 @@ async function ensureLanePagesPreIxs(params: {
 
 function formatAudrenAddressError(rawInput: string, err?: unknown): string {
   const trimmed = rawInput.trim()
-  if (!trimmed) return 'Enter a valid Audren private address starting with aud1…'
+  if (!trimmed) return 'Enter a valid Audren private address starting with audpq1… or aud1…'
   if (/^https?:\/\//i.test(trimmed)) {
-    return 'That looks like a URL. Paste an Audren private address starting with aud1…'
+    return 'That looks like a URL. Paste an Audren private address starting with audpq1… or aud1…'
   }
   if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(trimmed)) {
     try {
       if (base58Decode(trimmed).byteLength === 32) {
-        return 'That looks like a public Solana wallet address, not an Audren private address (aud1…). To send to a public Solana wallet, use the Withdraw tab instead.'
+        return 'That looks like a public Solana wallet address, not an Audren private address (audpq1… / aud1…). To send to a public Solana wallet, use the Withdraw tab instead.'
       }
     } catch {
       // fall through
     }
   }
-  if (!trimmed.toLowerCase().startsWith('aud1')) {
-    return 'Audren private addresses start with aud1… (for public Solana wallets, use the Withdraw tab).'
+  const lower = trimmed.toLowerCase()
+  if (!lower.startsWith('aud1') && !lower.startsWith('audpq1')) {
+    return 'Audren private addresses start with audpq1… (full PQ) or aud1… (compact registered). For public Solana wallets, use the Withdraw tab.'
   }
   const detail = err instanceof Error ? err.message : ''
   if (/checksum/i.test(detail)) {
-    return 'That aud1… address has a typo (checksum mismatch). Double-check or copy it again.'
+    return 'That Audren address has a typo (Bech32m checksum mismatch). Double-check or copy it again.'
   }
-  return 'Invalid Audren private address. Make sure you copied the complete aud1… address.'
+  return 'Invalid Audren private address. Make sure you copied the complete audpq1… or aud1… address.'
 }
 
 interface LiveWalletVaultProps {
@@ -1267,6 +1492,12 @@ export function LiveWalletVault({
   const seedBytesRef = useRef<Uint8Array | null>(null)
   const [keys, setKeys] = useState<AudrenKeys | null>(null)
   const [store, setStore] = useState<CompactWalletStore | null>(null)
+  const latestTreeRawRef = useRef<Uint8Array | null>(null)
+  const latestRootHistoryRef = useRef<GlobalRootHistory | null>(null)
+  const [kemKeyRegisteredScope, setKemKeyRegisteredScope] = useState<string | null>(null)
+  const currentKemScope = keys ? `${cluster}:${toHex(keys.kemKeyHash)}` : null
+  const kemKeyRegistered = Boolean(currentKemScope && kemKeyRegisteredScope === currentKemScope)
+  const [registeringKemKey, setRegisteringKemKey] = useState<boolean>(false)
   const [birthdayByCluster, setBirthdayByCluster] = useState<Record<SolanaCluster, bigint>>({
     devnet: 0n,
     mainnet: 0n,
@@ -1287,13 +1518,60 @@ export function LiveWalletVault({
     memo?: string
     warning?: string | null
   } | null>(null)
+  type PendingInvoiceSendState = {
+    signature: string
+    cluster: SolanaCluster
+    address: string
+    mint?: string
+    amountBase?: bigint
+    memo?: string
+    nf0Pda: string
+  }
+  const [pendingInvoiceSend, setPendingInvoiceSendState] = useState<PendingInvoiceSendState | null>(null)
+  const pendingInvoiceSendRef = useRef<PendingInvoiceSendState | null>(null)
+  const checkPendingInvoiceSeqRef = useRef(0)
+  const [checkingPendingInvoice, setCheckingPendingInvoice] = useState(false)
+  const setPendingInvoiceSend = useCallback((next: PendingInvoiceSendState | null) => {
+    checkPendingInvoiceSeqRef.current += 1
+    pendingInvoiceSendRef.current = next
+    setPendingInvoiceSendState(next)
+    setCheckingPendingInvoice(false)
+  }, [])
   const paymentRequestRef = useRef<{
+    cluster: SolanaCluster
     address: string
     mint?: string
     amountBase?: bigint
     memo?: string
     paymentIdBytes?: Uint8Array
   } | null>(null)
+  const depositPaymentRequestRef = useRef<{
+    cluster: SolanaCluster
+    address: string
+    mint?: string
+    amountBase?: bigint
+    memo?: string
+    paymentIdBytes?: Uint8Array
+  } | null>(null)
+  const [depositHasFixedInvoice, setDepositHasFixedInvoice] = useState(false)
+  const setDepositPaymentRequest = useCallback(
+    (
+      next: {
+        cluster: SolanaCluster
+        address: string
+        mint?: string
+        amountBase?: bigint
+        memo?: string
+        paymentIdBytes?: Uint8Array
+      } | null,
+    ) => {
+      depositPaymentRequestRef.current = next
+      setDepositHasFixedInvoice(
+        next?.amountBase !== undefined && (!next.mint || next.mint === WSOL_MINT),
+      )
+    },
+    [],
+  )
   const [gatewayHoldingsPolicy, setGatewayHoldingsPolicy] = useState<HoldingsGatePolicyInfo | null>(null)
   const [sessionBalance, setSessionBalance] = useState<{ scope: string; lamports: bigint } | null>(null)
   const [loadingSessionBal, setLoadingSessionBal] = useState<boolean>(false)
@@ -1479,6 +1757,7 @@ export function LiveWalletVault({
   const [depositMemoText, setDepositMemoText] = useState<string>('')
   const [showDepositCustomRecipient, setShowDepositCustomRecipient] = useState<boolean>(false)
   const [depositCustomRecipient, setDepositCustomRecipient] = useState<string>('')
+  const [depositInvoiceWarning, setDepositInvoiceWarning] = useState<string | null>(null)
   const [feeFromAmount, setFeeFromAmount] = useState<boolean>(false)
 
   const [selectedMintStr, setSelectedMintStr] = useState<string>(WSOL_MINT)
@@ -1705,10 +1984,15 @@ export function LiveWalletVault({
     [],
   )
   const [receiptJson, setReceiptJson] = useState<string>('')
-  const [receiptVerdict, setReceiptVerdict] = useState<'valid' | 'invalid' | null>(null)
+  const [receiptVerdict, setReceiptVerdict] = useState<'valid' | 'invalid' | 'unavailable' | null>(null)
   const [receiptVerdictDetail, setReceiptVerdictDetail] = useState<string | null>(null)
   const [verifyingReceipt, setVerifyingReceipt] = useState(false)
   const [showFvk, setShowFvk] = useState(false)
+  const [revealedFvkState, setRevealedFvkState] = useState<{ scope: string; json: string } | null>(null)
+  const revealedFvkJson =
+    showFvk && currentKemScope && revealedFvkState?.scope === currentKemScope
+      ? revealedFvkState.json
+      : null
   const [backupPassphrase, setBackupPassphrase] = useState('')
   const [backupPassphraseConfirm, setBackupPassphraseConfirm] = useState('')
   const [exportingBackup, setExportingBackup] = useState(false)
@@ -1772,7 +2056,7 @@ export function LiveWalletVault({
     if (masterForFlag !== keys) {
       masterForFlag.spendSkBytes.fill(0)
       masterForFlag.nkBytes.fill(0)
-      masterForFlag.viewSk.fill(0)
+      masterForFlag.xwingSeed.fill(0)
     }
     void hashedLocalFlagKey('backup_done', cluster, masterAddressForFlag)
       .then((flagKey) => {
@@ -1869,7 +2153,7 @@ export function LiveWalletVault({
       if (keysRef.current) {
         keysRef.current.spendSkBytes.fill(0)
         keysRef.current.nkBytes.fill(0)
-        keysRef.current.viewSk.fill(0)
+        keysRef.current.xwingSeed.fill(0)
         keysRef.current = null
       }
     }
@@ -2040,6 +2324,8 @@ export function LiveWalletVault({
     setReceiptVerdict(null)
     setReceiptVerdictDetail(null)
     setShowFvk(false)
+    setRevealedFvkState(null)
+    setDepositInvoiceWarning(null)
     setKaminoAmount('')
     setKaminoQuote(null)
     setKaminoQuoteError(null)
@@ -2101,24 +2387,38 @@ export function LiveWalletVault({
     if (keysRef.current) {
       keysRef.current.spendSkBytes.fill(0)
       keysRef.current.nkBytes.fill(0)
-      keysRef.current.viewSk.fill(0)
+      keysRef.current.xwingSeed.fill(0)
       keysRef.current = null
     }
+    latestTreeRawRef.current = null
+    latestRootHistoryRef.current = null
+    setKemKeyRegisteredScope(null)
+    clearKnownKemRegistryCache()
+    setShowFvk(false)
+    setRevealedFvkState(null)
     setKeys(null)
     setSeedBytes(null)
     setUnlockSource(null)
     subaccountIndexRef.current = 0
     setSubaccountIndex(0)
     setWatchFvkInput('')
+    setSendRecipient('')
+    setSendAmount('')
     setSendMemoText('')
+    setSendFeePreview(null)
     setDepositMemoText('')
     setDepositCustomRecipient('')
+    setDepositInvoiceWarning(null)
+    setDepositPaymentRequest(null)
     setShowDepositCustomRecipient(false)
     setInvoiceMemoText('')
     setInvoiceAmountText('')
     setInvoiceCustomMint('')
     setPaymentRequestBanner(null)
     paymentRequestRef.current = null
+    setPendingInvoiceSend(null)
+    setCheckingPendingInvoice(false)
+    clearKnownKemRegistryCache()
     setGatewayHoldingsPolicy(null)
     setStore(null)
     setAllNotes([])
@@ -2155,7 +2455,7 @@ export function LiveWalletVault({
     setErrorMsg(null)
     setSyncError(null)
     setStatusMsg(nextStatusMsg)
-  }, [clearGatewayAuthState])
+  }, [clearGatewayAuthState, setDepositPaymentRequest, setPendingInvoiceSend])
 
   useEffect(() => {
     let active = true
@@ -2234,19 +2534,27 @@ export function LiveWalletVault({
         if (needsConfirmGw) {
           setPendingGatewayPrompt(gwParam)
         }
-        // Pre-fill Send tab from shielded invoice / payment deep-links (?to=aud1...&memo=...&amount=...&mint=...)
+        // Pre-fill Send tab from shielded invoice / payment deep-links
+        // Supports BOTH `audren:...` (via `?pay=audren:...`) AND composer HTTPS links
+        // (`https://audren.xyz/demo/?to=aud1...|audpq1...&memo=...&amount=...&mint=...`).
         // Never silently coerce unknown decimals or apply a foreign-token amount onto SOL.
         try {
-          const parsedLink = parseAudrenPaymentUri(window.location.href)
+          const {
+            parsed: parsedLink,
+            cluster: parsedLinkCluster,
+            effectiveMint: effectiveReqMint,
+          } = parseAudrenInvoiceInput(
+            window.location.href,
+          )
           setSendRecipient(parsedLink.address)
-          setSendMemoText(parsedLink.paymentIdDisplay ?? '')
-          const reqMint = parsedLink.mint ?? WSOL_MINT
+          setSendMemoText(parsedLink.memo ?? '')
+          const reqMint = effectiveReqMint ?? WSOL_MINT
           const knownMeta = WELL_KNOWN_TOKENS[reqMint]
           let warning: string | null = null
-          if (parsedLink.mint) {
-            setSelectedMintStr(parsedLink.mint)
+          if (effectiveReqMint) {
+            setSelectedMintStr(effectiveReqMint)
           }
-          if (parsedLink.amount !== undefined) {
+          if (parsedLink.amount !== null) {
             if (knownMeta) {
               setSendAmount(formatUnitsExact(parsedLink.amount, knownMeta.decimals))
             } else {
@@ -2254,20 +2562,19 @@ export function LiveWalletVault({
               warning = `Payment link requested ${parsedLink.amount.toString()} raw units of ${shortHash(reqMint, 6, 4)}. Resolve token decimals after unlocking before entering the amount.`
             }
           }
-          const effectiveReqMint =
-            parsedLink.mint ?? (parsedLink.amount !== undefined ? WSOL_MINT : undefined)
           paymentRequestRef.current = {
+            cluster: parsedLinkCluster ?? initialCluster,
             address: parsedLink.address,
             mint: effectiveReqMint,
-            amountBase: parsedLink.amount,
-            memo: parsedLink.paymentIdDisplay,
-            paymentIdBytes: parsedLink.paymentIdBytes,
+            amountBase: parsedLink.amount ?? undefined,
+            memo: parsedLink.memo ?? undefined,
+            paymentIdBytes: parsedLink.paymentId ?? undefined,
           }
           setPaymentRequestBanner({
             address: parsedLink.address,
             mint: effectiveReqMint,
-            amountBase: parsedLink.amount,
-            memo: parsedLink.paymentIdDisplay,
+            amountBase: parsedLink.amount ?? undefined,
+            memo: parsedLink.memo ?? undefined,
             warning,
           })
           setTab('send')
@@ -2367,6 +2674,9 @@ export function LiveWalletVault({
         setPubSolLamports(0n)
         setPubTokens([])
         setDepositSource(DEPOSIT_NATIVE_SOL)
+        setDepositAmount('')
+        setDepositInvoiceWarning(null)
+        setDepositPaymentRequest(null)
         setWithdrawRecipient((r) => (prevAddr && r === prevAddr ? '' : r))
         if (unlockSourceRef.current === 'wallet') {
           lockWalletVaultState('Solana wallet disconnected. Reconnect the same wallet anytime to restore your vault.')
@@ -2399,6 +2709,9 @@ export function LiveWalletVault({
       setPubSolLamports(0n)
       setPubTokens([])
       setDepositSource(DEPOSIT_NATIVE_SOL)
+      setDepositAmount('')
+      setDepositInvoiceWarning(null)
+      setDepositPaymentRequest(null)
       if (prevAddr) {
         if (unlockSourceRef.current === 'wallet') {
           syncSeqRef.current += 1
@@ -2420,7 +2733,14 @@ export function LiveWalletVault({
       }
       setConnected(next)
     })
-  }, [connectedWalletName, discovered, lockWalletVaultState, resetTransientActionState, clearGatewayAuthState])
+  }, [
+    connectedWalletName,
+    discovered,
+    lockWalletVaultState,
+    resetTransientActionState,
+    clearGatewayAuthState,
+    setDepositPaymentRequest,
+  ])
 
   const copyText = useCallback(async (label: string, text: string): Promise<boolean> => {
     if (typeof navigator === 'undefined' || !navigator.clipboard) {
@@ -2452,21 +2772,26 @@ export function LiveWalletVault({
             setPoolInfo({
               initialized: Boolean(pj.initialized),
               hasRootHistory: Boolean(pj.rootHistory),
-              activeLanes: pj.activeLanes ?? 4,
               paused: normalizePauseLevel(pj.paused),
+              vkId: pj.vkId ?? VK_ID_DEFAULT,
               rootsPda: pj.rootsPda ?? AUDREN.rootsPda,
               rootEpochInterval: BigInt(pj.rootEpochInterval ?? '32'),
               currentSlot: BigInt(pj.currentSlot ?? '0'),
               currentEpoch: BigInt(pj.currentEpoch ?? '0'),
+              totalBundles: pj.totalBundles ?? '0',
               totalNotes: pj.totalNotes ?? '0',
               totalNullifiers: pj.totalNullifiers ?? '0',
+              totalKems: pj.totalKems ?? '0',
               wsolVaultLamports: BigInt(pj.wsolVaultLamports ?? '0'),
               latestRootSlot: pj.rootHistory ? BigInt(pj.rootHistory.latestSlot) : null,
               stableRootSlot: pj.rootHistory ? BigInt(pj.rootHistory.stableSlot) : null,
-              stableLaneCounts:
-                pj.rootHistory && Array.isArray(pj.rootHistory.stableLaneCounts)
-                  ? pj.rootHistory.stableLaneCounts.map((c) => parseBigIntSafe(c) ?? 0n)
-                  : null,
+              stableBundleIndex: pj.tree ? parseBigIntSafe(pj.tree.stableBundleIndex) : null,
+              deterministicNoteRentFee: pj.deterministicNoteRentFee
+                ? parseBigIntSafe(pj.deterministicNoteRentFee) ?? undefined
+                : undefined,
+              deterministicNoteRentFeeWithKem: pj.deterministicNoteRentFeeWithKem
+                ? parseBigIntSafe(pj.deterministicNoteRentFeeWithKem) ?? undefined
+                : undefined,
             })
           }
         } catch {
@@ -2686,18 +3011,17 @@ export function LiveWalletVault({
         let syncWarning: string | null = null
         let incompleteSync = false
         try {
-          const syncRes = await syncCompactStoreWithRpc({
-            store: curStore,
-            fvk,
-            fetchBatch: fetcher,
-            birthdaySlot: effectiveBirthdaySlot,
+          const syncRes = await syncCompactWalletStore(curStore, fvk, fetcher, {
+            privacyMode: 'strict',
+            programId: AUDREN_PROGRAM_ID,
           })
           if (!isCurrent()) return
-          incompleteSync = Boolean(syncRes.incomplete)
-          // For brand-new Master #0 wallets whose full initial scan confirms zero historical notes,
-          // pin and persist the pre-scan on-chain slot as birthdaySlot so future rescans and
-          // exported backups carry an accurate non-zero birthday slot without ever hiding
-          // deposits confirmed during the scan or existing notes on a fresh browser.
+          latestTreeRawRef.current = syncRes.treeRaw
+          latestRootHistoryRef.current = syncRes.rootHistory
+          incompleteSync = !syncRes.fullyCaughtUp
+          // Strict RPC privacy: NEVER query the owner's singleton KemKeyRegistry PDA during sync.
+          // Invoices safely default to the zero-RPC full `audpq1...` address until the user
+          // explicitly registers their compact `aud1...` handle on-chain.
           if (
             isMasterSubaccount &&
             !incompleteSync &&
@@ -2713,6 +3037,8 @@ export function LiveWalletVault({
         } catch (syncErr) {
           if (!isCurrent()) return
           syncWarning = formatUserActionError(syncErr)
+        } finally {
+          zeroFvk(fvk)
         }
         if (!isCurrent()) return
 
@@ -2722,6 +3048,24 @@ export function LiveWalletVault({
         setUnspentNotes(unspent)
         setAllNotes(everyNote)
         setSyncIncomplete(incompleteSync)
+        const curPendingSend = pendingInvoiceSendRef.current
+        if (
+          curPendingSend &&
+          curPendingSend.cluster === targetCluster &&
+          everyNote.some(
+            (n) =>
+              n.spent &&
+              deriveNullifierPdaSync(n.poolId, n.nullifier, AUDREN_PROGRAM_ID).address ===
+                curPendingSend.nf0Pda,
+          )
+        ) {
+          setPendingInvoiceSend(null)
+          setSendAmount('')
+          setSendMemoText('')
+          setSendFeePreview(null)
+          setPaymentRequestBanner(null)
+          paymentRequestRef.current = null
+        }
         if (unspent.length > 0) {
           const mints = Array.from(new Set(unspent.map((n) => base58Encode(n.mint))))
           const pendingReq = paymentRequestRef.current
@@ -2743,9 +3087,6 @@ export function LiveWalletVault({
             })
           }
           setSelectedMintStr((prev) => (mints.includes(prev) ? prev : mints[0]!))
-          setManualNoteKey((prev) => (prev && unspent.some((n) => noteKey(n) === prev) ? prev : ''))
-        } else {
-          setManualNoteKey('')
         }
         if (everyNote.length > 0) {
           setComplianceNoteKey((prev) =>
@@ -2776,7 +3117,7 @@ export function LiveWalletVault({
         }
       }
     },
-    [],
+    [setPendingInvoiceSend],
   )
 
   const handleClusterSwitch = (nextCluster: SolanaCluster) => {
@@ -2815,6 +3156,23 @@ export function LiveWalletVault({
     setErrorMsg(null)
     setSyncError(null)
     setStatusMsg(null)
+    setDepositAmount('')
+    setDepositMemoText('')
+    setDepositCustomRecipient('')
+    setDepositInvoiceWarning(null)
+    setShowDepositCustomRecipient(false)
+    setDepositPaymentRequest(null)
+    setSendRecipient('')
+    setSendAmount('')
+    setSendMemoText('')
+    setPaymentRequestBanner(null)
+    paymentRequestRef.current = null
+    setPendingInvoiceSend(null)
+    setCheckingPendingInvoice(false)
+    setWithdrawAmount('')
+    setSwapAmount('')
+    setKaminoAmount('')
+    clearKnownKemRegistryCache()
     resetTransientActionState()
     const nextDefaultRelay = nextCluster === 'devnet' ? defaultDevnetRelay : defaultMainnetRelay
     const nextEffectiveRelay = customRelayByCluster[nextCluster] ?? nextDefaultRelay
@@ -2875,6 +3233,9 @@ export function LiveWalletVault({
         setPubSolLamports(0n)
         setPubTokens([])
         setDepositSource(DEPOSIT_NATIVE_SOL)
+        setDepositAmount('')
+        setDepositInvoiceWarning(null)
+        setDepositPaymentRequest(null)
         if (unlockSourceRef.current === 'wallet') {
           syncSeqRef.current += 1
           setSyncing(false)
@@ -2952,6 +3313,9 @@ export function LiveWalletVault({
       setPubSolLamports(0n)
       setPubTokens([])
       setDepositSource(DEPOSIT_NATIVE_SOL)
+      setDepositAmount('')
+      setDepositInvoiceWarning(null)
+      setDepositPaymentRequest(null)
       setWithdrawRecipient((r) => (prevAddr && r === prevAddr ? '' : r))
       if (unlockSourceRef.current === 'wallet') {
         lockWalletVaultState(null)
@@ -2982,8 +3346,21 @@ export function LiveWalletVault({
       scope: string,
       options?: { birthdaySlot?: bigint; resetStore?: boolean },
     ): Promise<number | null> => {
+      if (seed.byteLength !== 32) {
+        throw new Error('Recovery seed must be exactly 32 bytes')
+      }
+      if (
+        options?.birthdaySlot !== undefined &&
+        (options.birthdaySlot < 0n || options.birthdaySlot > U64_MAX)
+      ) {
+        throw new Error('Birthday slot must be a valid u64 (0 to 18446744073709551615)')
+      }
       if (clusterRef.current !== targetCluster) return null
       if (source === 'wallet' && connectedAddrRef.current !== scope) return null
+      // Own an isolated copy of the 32-byte master seed so caller `finally` cleanup can never
+      // zero out `seedBytesRef.current` while the vault is active.
+      const ownedSeed = new Uint8Array(seed)
+      const derived = deriveKeysFromSeed(ownedSeed)
       sessionEpochRef.current += 1
       const unlockedVaultEpoch = ++vaultEpochRef.current
       maxSendSeqRef.current += 1
@@ -2996,27 +3373,29 @@ export function LiveWalletVault({
       setQuotingMaxSwap(false)
       setQuotingMaxKamino(false)
       setVerifyingReceipt(false)
+      setPendingInvoiceSend(null)
+      setCheckingPendingInvoice(false)
       setBackupStatus(null)
       setMintMetaHydratedScope(null)
       setTokenMeta(INITIAL_TOKEN_META)
       tokenMetaRef.current = INITIAL_TOKEN_META
-      const derived = deriveKeysFromSeed(seed)
       if (keysRef.current && keysRef.current.address !== derived.address) {
-        // Switching to a different shielded vault identity: scrub previous gateway credentials & Mode 3 proof
+        // Switching to a different shielded vault identity: scrub previous gateway credentials, KEM cache & Mode 3 proof
         clearGatewayAuthState()
+        clearKnownKemRegistryCache()
       }
-      if (seedBytesRef.current && seedBytesRef.current !== seed) {
+      if (seedBytesRef.current) {
         seedBytesRef.current.fill(0)
       }
-      if (keysRef.current && keysRef.current !== derived) {
+      if (keysRef.current) {
         keysRef.current.spendSkBytes.fill(0)
         keysRef.current.nkBytes.fill(0)
-        keysRef.current.viewSk.fill(0)
+        keysRef.current.xwingSeed.fill(0)
       }
-      seedBytesRef.current = seed
+      seedBytesRef.current = ownedSeed
       keysRef.current = derived
       unlockSourceRef.current = source
-      setSeedBytes(seed)
+      setSeedBytes(ownedSeed)
       subaccountIndexRef.current = 0
       setSubaccountIndex(0)
       setKeys(derived)
@@ -3030,14 +3409,30 @@ export function LiveWalletVault({
       setEphemeralSeedConfirmInput('')
       setEphemeralBackupDownloaded(false)
       setSyncIncomplete(false)
-      await syncVault(derived, targetCluster, null, scope, { ...options, source })
+      try {
+        await syncVault(derived, targetCluster, null, scope, { ...options, source })
+      } catch (err) {
+        if (vaultEpochRef.current === unlockedVaultEpoch) {
+          ownedSeed.fill(0)
+          derived.spendSkBytes.fill(0)
+          derived.nkBytes.fill(0)
+          derived.xwingSeed.fill(0)
+          seedBytesRef.current = null
+          keysRef.current = null
+          unlockSourceRef.current = null
+          setSeedBytes(null)
+          setKeys(null)
+          setUnlockSource(null)
+        }
+        throw err
+      }
       return vaultEpochRef.current === unlockedVaultEpoch &&
         clusterRef.current === targetCluster &&
         (source !== 'wallet' || connectedAddrRef.current === scope)
         ? unlockedVaultEpoch
         : null
     },
-    [syncVault, clearGatewayAuthState],
+    [syncVault, clearGatewayAuthState, setPendingInvoiceSend],
   )
 
   const handleSwitchSubaccount = async (nextIndex: number) => {
@@ -3047,12 +3442,19 @@ export function LiveWalletVault({
     sessionEpochRef.current += 1
     vaultEpochRef.current += 1
     resetTransientActionState()
-    const derived = deriveSubaccountKeys(seedBytes, nextIndex)
+    const derived =
+      nextIndex === 0 ? deriveKeysFromSeed(seedBytes) : deriveSubaccountKeys(seedBytes, nextIndex)
     if (keysRef.current && keysRef.current !== derived) {
       keysRef.current.spendSkBytes.fill(0)
       keysRef.current.nkBytes.fill(0)
-      keysRef.current.viewSk.fill(0)
+      keysRef.current.xwingSeed.fill(0)
     }
+    latestTreeRawRef.current = null
+    latestRootHistoryRef.current = null
+    setKemKeyRegisteredScope(null)
+    clearKnownKemRegistryCache()
+    setShowFvk(false)
+    setRevealedFvkState(null)
     keysRef.current = derived
     subaccountIndexRef.current = nextIndex
     setSubaccountIndex(nextIndex)
@@ -3062,6 +3464,14 @@ export function LiveWalletVault({
     setAllNotes([])
     setSyncIncomplete(false)
     setLastReceipt(null)
+    setSendRecipient('')
+    setSendAmount('')
+    setSendMemoText('')
+    setSendFeePreview(null)
+    setPaymentRequestBanner(null)
+    paymentRequestRef.current = null
+    setPendingInvoiceSend(null)
+    setCheckingPendingInvoice(false)
     clearGatewayAuthState()
     await syncVault(derived, targetCluster, null, scope, { source: unlockSource })
   }
@@ -3071,7 +3481,7 @@ export function LiveWalletVault({
     setErrorMsg(null)
     const raw = watchFvkInput.trim()
     if (!raw) {
-      setErrorMsg('Paste a Mode 2 FullViewingKey JSON (spendPk, nk, viewSk, viewPk).')
+      setErrorMsg('Paste a Mode 2 FullViewingKey JSON (spendPk, nk, xwingSeed).')
       return
     }
     let parsed: Record<string, unknown>
@@ -3082,34 +3492,30 @@ export function LiveWalletVault({
       }
       parsed = json as Record<string, unknown>
     } catch {
-      setErrorMsg('Invalid JSON. Paste a Mode 2 FullViewingKey JSON exported from an Audren vault.')
+      setErrorMsg('Invalid JSON. Paste a Mode 2 FullViewingKey JSON exported from an Audren v2 vault.')
       return
     }
     try {
       const spendPkHex = String(parsed.spendPk ?? '').trim()
       const nkHex = String(parsed.nk ?? '').trim()
-      const viewSkHex = String(parsed.viewSk ?? '').trim()
-      const viewPkHex = String(parsed.viewPk ?? '').trim()
+      const xwingSeedHex = String(parsed.xwingSeed ?? '').trim()
       if (
         !STRICT_HEX_64_RE.test(spendPkHex) ||
         !STRICT_HEX_64_RE.test(nkHex) ||
-        !STRICT_HEX_64_RE.test(viewSkHex) ||
-        !STRICT_HEX_64_RE.test(viewPkHex)
+        !STRICT_HEX_64_RE.test(xwingSeedHex)
       ) {
-        throw new Error('FullViewingKey must include 64-char hex spendPk, nk, viewSk, and viewPk.')
+        throw new Error('FullViewingKey must include 64-char hex spendPk, nk, and xwingSeed.')
       }
       const spendPkBytes = fromHex(spendPkHex)
       const nkBytes = fromHex(nkHex)
-      const viewSk = fromHex(viewSkHex)
-      const viewPk = fromHex(viewPkHex)
-      const derivedViewPk = x25519.getPublicKey(viewSk)
-      if (!bytesEqual(derivedViewPk, viewPk)) {
-        throw new Error('Invalid FullViewingKey: viewSk does not derive the provided viewPk.')
-      }
+      const xwingSeed = fromHex(xwingSeedHex)
       const spendPk = frFromBeBytesStrict(spendPkBytes)
       validateNk(nkBytes)
       const nk = frFromBeBytesStrict(nkBytes)
-      const address = formatAudrenAddress(spendPkBytes, viewPk)
+      const xwingPk = xwingPublicKeyFromSeed(xwingSeed)
+      const kemKeyHash = computeKemKeyHash(xwingPk)
+      const shortAddress = formatAudrenAddress(spendPkBytes, kemKeyHash)
+      const fullAddress = formatAudrenFullAddress(spendPkBytes, xwingPk)
       const watchKeys: AudrenKeys = {
         spendSk: 0n,
         spendSkBytes: new Uint8Array(32),
@@ -3117,12 +3523,26 @@ export function LiveWalletVault({
         spendPkBytes,
         nk,
         nkBytes,
-        viewSk,
-        viewPk,
-        address,
+        xwingSeed,
+        xwingPk,
+        kemKeyHash,
+        shortAddress,
+        fullAddress,
+        address: shortAddress,
       }
       const birthdayRaw = restoreBirthdayInput.trim()
-      const birthdaySlot = /^\d+$/.test(birthdayRaw) ? BigInt(birthdayRaw) : 0n
+      let birthdaySlot = 0n
+      if (birthdayRaw.length > 0) {
+        if (!/^\d+$/.test(birthdayRaw)) {
+          setErrorMsg('Birthday slot override must be a non-negative integer')
+          return
+        }
+        birthdaySlot = BigInt(birthdayRaw)
+        if (birthdaySlot > U64_MAX) {
+          setErrorMsg('Birthday slot override must be a valid u64 (0 to 18446744073709551615)')
+          return
+        }
+      }
       setBusy(true)
       sessionEpochRef.current += 1
       vaultEpochRef.current += 1
@@ -3134,8 +3554,11 @@ export function LiveWalletVault({
       if (keysRef.current) {
         keysRef.current.spendSkBytes.fill(0)
         keysRef.current.nkBytes.fill(0)
-        keysRef.current.viewSk.fill(0)
+        keysRef.current.xwingSeed.fill(0)
       }
+      latestTreeRawRef.current = null
+      latestRootHistoryRef.current = null
+      setKemKeyRegisteredScope(null)
       keysRef.current = watchKeys
       unlockSourceRef.current = 'watch'
       setSeedBytes(null)
@@ -3143,6 +3566,8 @@ export function LiveWalletVault({
       setSubaccountIndex(0)
       setKeys(watchKeys)
       setUnlockSource('watch')
+      setPendingInvoiceSend(null)
+      setCheckingPendingInvoice(false)
       setErrorMsg(null)
       setStatusMsg(null)
       setEphemeralBackedUp(true)
@@ -3213,7 +3638,6 @@ export function LiveWalletVault({
     let sigVerify: Uint8Array | null = null
     let bufView: Uint8Array | null = null
     let digest: Uint8Array | null = null
-    let transferredToVault = false
     try {
       const msg = `Audren Vault Key Derivation\nCluster: ${targetCluster}\nWallet: ${targetWallet}`
       sig = await signUtf8MessageWithWallet(connected, msg)
@@ -3289,8 +3713,7 @@ export function LiveWalletVault({
       }
       setBirthdayByCluster({ devnet: 0n, mainnet: 0n })
       setWalletBackupNudgeDismissed(false)
-      const unlockedEpoch = await unlockFromSeed(digest, targetCluster, 'wallet', targetWallet)
-      transferredToVault = unlockedEpoch !== null
+      await unlockFromSeed(digest, targetCluster, 'wallet', targetWallet)
     } catch (err) {
       if (
         clusterRef.current === targetCluster &&
@@ -3303,9 +3726,7 @@ export function LiveWalletVault({
       sig?.fill(0)
       sigVerify?.fill(0)
       bufView?.fill(0)
-      if (!transferredToVault) {
-        digest?.fill(0)
-      }
+      digest?.fill(0)
       setBusy(false)
     }
   }
@@ -3316,7 +3737,6 @@ export function LiveWalletVault({
     setBusy(true)
     setErrorMsg(null)
     let freshSeed: Uint8Array | null = null
-    let transferredToVault = false
     try {
       // Capture current cluster slot as birthdaySlot so brand-new ephemeral vaults skip old closed pages
       let capturedBirthday = poolInfo?.currentSlot ?? 0n
@@ -3326,7 +3746,10 @@ export function LiveWalletVault({
             r.json(),
           )) as PoolApiSnapshot
           if (snap.currentSlot && /^\d+$/.test(snap.currentSlot)) {
-            capturedBirthday = BigInt(snap.currentSlot)
+            const parsedSlot = BigInt(snap.currentSlot)
+            if (parsedSlot >= 0n && parsedSlot <= U64_MAX) {
+              capturedBirthday = parsedSlot
+            }
           }
         } catch {
           // Offline preview fallback: birthdaySlot stays 0n
@@ -3342,7 +3765,6 @@ export function LiveWalletVault({
         birthdaySlot: capturedBirthday,
         resetStore: true,
       })
-      transferredToVault = unlockedEpoch !== null
       if (unlockedEpoch === null) return
       setStatusMsg(
         capturedBirthday > 0n
@@ -3354,9 +3776,7 @@ export function LiveWalletVault({
         setErrorMsg(formatUserActionError(err))
       }
     } finally {
-      if (!transferredToVault) {
-        freshSeed?.fill(0)
-      }
+      freshSeed?.fill(0)
       setBusy(false)
     }
   }
@@ -3376,27 +3796,29 @@ export function LiveWalletVault({
         return
       }
       effectiveBirthday = BigInt(overrideTrimmed)
+      if (effectiveBirthday > U64_MAX) {
+        setErrorMsg('Birthday slot override must be a valid u64 (0 to 18446744073709551615)')
+        return
+      }
     }
     const targetCluster = cluster
     setBusy(true)
     setErrorMsg(null)
     setBackupStatus(null)
     let restoredSeed: Uint8Array | null = null
-    let transferredToVault = false
     try {
       restoredSeed = fromHex(trimmedHex)
+      const unlockedEpoch = await unlockFromSeed(restoredSeed, targetCluster, 'backup', 'local', {
+        birthdaySlot: effectiveBirthday,
+        resetStore: true,
+      })
+      if (unlockedEpoch === null) return
       setRestoreSeedInput('')
       setRestoreBirthdayInput('')
       setBirthdayByCluster((prev) => ({
         ...prev,
         [targetCluster]: effectiveBirthday,
       }))
-      const unlockedEpoch = await unlockFromSeed(restoredSeed, targetCluster, 'backup', 'local', {
-        birthdaySlot: effectiveBirthday,
-        resetStore: true,
-      })
-      if (unlockedEpoch === null) return
-      transferredToVault = true
       setStatusMsg(
         effectiveBirthday > 0n
           ? `Restored Audren vault from 64-hex seed on ${targetCluster} (birthday slot #${effectiveBirthday.toString()}).`
@@ -3407,9 +3829,7 @@ export function LiveWalletVault({
         setErrorMsg(formatUserActionError(err))
       }
     } finally {
-      if (!transferredToVault) {
-        restoredSeed?.fill(0)
-      }
+      restoredSeed?.fill(0)
       setBusy(false)
     }
   }
@@ -3465,11 +3885,16 @@ export function LiveWalletVault({
 
   const maxSpendableNotePair = useMemo(() => {
     if (activeMintNotesDesc.length === 0) return 0n
+    if (manualNoteKey) {
+      if (!manualPreferredNote) return 0n
+      const largestOther = activeMintNotesDesc.find((n) => noteKey(n) !== manualNoteKey)
+      return manualPreferredNote.amount + (largestOther?.amount ?? 0n)
+    }
     if (activeMintNotesDesc.length >= 2) {
       return activeMintNotesDesc[0]!.amount + activeMintNotesDesc[1]!.amount
     }
     return activeMintNotesDesc[0]!.amount
-  }, [activeMintNotesDesc])
+  }, [activeMintNotesDesc, manualNoteKey, manualPreferredNote])
 
   // Inline BIP-350 Bech32m checksum validation for Send recipient
   const sendRecipientCheck = useMemo(() => {
@@ -3484,16 +3909,16 @@ export function LiveWalletVault({
   }, [sendRecipient])
 
   // Fee-independent input note selection used for live fee quotes (prevents feePreview feedback loops!)
-  const stableLaneCounts = poolInfo?.stableLaneCounts ?? null
+  const stableBundleIndex = poolInfo?.stableBundleIndex ?? null
   const sendInputNotesBase = useMemo(() => {
     if (activeMintNotes.length === 0) return null
     const amt = parseUnits(sendAmount, activeMintDecimals) ?? 0n
     return selectInputNotesForMint(activeMintNotes, amt, {
       economyMode,
       preferredNote: manualPreferredNote,
-      stableLaneCounts,
+      stableBundleIndex,
     })
-  }, [activeMintNotes, sendAmount, activeMintDecimals, economyMode, manualPreferredNote, stableLaneCounts])
+  }, [activeMintNotes, sendAmount, activeMintDecimals, economyMode, manualPreferredNote, stableBundleIndex])
 
   const withdrawInputNotesBase = useMemo(() => {
     if (activeMintNotes.length === 0) return null
@@ -3501,9 +3926,9 @@ export function LiveWalletVault({
     return selectInputNotesForMint(activeMintNotes, amt, {
       economyMode,
       preferredNote: manualPreferredNote,
-      stableLaneCounts,
+      stableBundleIndex,
     })
-  }, [activeMintNotes, withdrawAmount, activeMintDecimals, economyMode, manualPreferredNote, stableLaneCounts])
+  }, [activeMintNotes, withdrawAmount, activeMintDecimals, economyMode, manualPreferredNote, stableBundleIndex])
 
   const knownSelfRecipientHasAta =
     Boolean(connectedAddress) &&
@@ -3535,7 +3960,7 @@ export function LiveWalletVault({
       selectInputNotesForMint(activeMintNotes, amt + fee, {
         economyMode,
         preferredNote: manualPreferredNote,
-        stableLaneCounts,
+        stableBundleIndex,
       }) ?? sendInputNotesBase
     )
   }, [
@@ -3545,7 +3970,7 @@ export function LiveWalletVault({
     activeSendFeePreview,
     economyMode,
     manualPreferredNote,
-    stableLaneCounts,
+    stableBundleIndex,
     sendInputNotesBase,
   ])
 
@@ -3557,7 +3982,7 @@ export function LiveWalletVault({
       selectInputNotesForMint(activeMintNotes, amt + fee, {
         economyMode,
         preferredNote: manualPreferredNote,
-        stableLaneCounts,
+        stableBundleIndex,
       }) ?? withdrawInputNotesBase
     )
   }, [
@@ -3567,7 +3992,7 @@ export function LiveWalletVault({
     activeWithdrawFeePreview,
     economyMode,
     manualPreferredNote,
-    stableLaneCounts,
+    stableBundleIndex,
     withdrawInputNotesBase,
   ])
 
@@ -3577,9 +4002,9 @@ export function LiveWalletVault({
     return selectInputNotesForMint(activeMintNotes, amt, {
       economyMode,
       preferredNote: manualPreferredNote,
-      stableLaneCounts,
+      stableBundleIndex,
     })
-  }, [activeMintNotes, swapAmount, activeMintDecimals, economyMode, manualPreferredNote, stableLaneCounts])
+  }, [activeMintNotes, swapAmount, activeMintDecimals, economyMode, manualPreferredNote, stableBundleIndex])
 
   const currentSwapQuoteKey = `${cluster}|${swapProviderChoice}|${swapEscrowShard ?? ''}|${useRelayer}|${useRelayer ? relayUrl : ''}|${useRelayer ? gatewayAuthEpoch : 0}|${activeMintStr}|${activeMintDecimals}|${swapOutMint}|${swapAmount}|${swapSlippageBps}|${swapFeeOnOutput}`
 
@@ -4265,7 +4690,7 @@ export function LiveWalletVault({
       const maxPairNotes = selectInputNotesForMint(activeMintNotes, maxSpendableNotePair, {
         economyMode,
         preferredNote: manualPreferredNote,
-        stableLaneCounts,
+        stableBundleIndex,
       })
       const omitNf1 = economyMode && (maxPairNotes?.length ?? Math.min(2, activeMintNotes.length)) <= 1
       const relayScope = `${targetCluster}|${relayUrl}`
@@ -4391,7 +4816,7 @@ export function LiveWalletVault({
       const maxPairNotes = selectInputNotesForMint(activeMintNotes, maxSpendableNotePair, {
         economyMode,
         preferredNote: manualPreferredNote,
-        stableLaneCounts,
+        stableBundleIndex,
       })
       const omitNf1 = economyMode && (maxPairNotes?.length ?? Math.min(2, activeMintNotes.length)) <= 1
       const outputCount = computeWithdrawOutputCount({
@@ -4696,10 +5121,9 @@ export function LiveWalletVault({
     const combinedIxs = [...allPre, ...params.mainIxs]
     const lastValidBlockHeight = BigInt(bh.lastValidBlockHeight ?? '0')
 
-    // Reserve ~180 B headroom below Solana's 1,232 B UDP packet limit when setup instructions can
-    // be split into a separate Step 1 tx; when there are no setup pre-instructions, allow up to
-    // 1,200 B so valid single-tx Direct sends/swaps/Kamino calls are never falsely rejected.
-    const combinedWireCap = allPre.length > 0 ? 1_050 : 1_200
+    // Reserve ~240 B headroom below Solana Transaction v1's 4,096 B limit for optional wallet
+    // Lighthouse safety guards; compileKitV0Transaction auto-upgrades > 1,232 B to v1 (0x81).
+    const combinedWireCap = allPre.length > 0 ? 3_800 : 3_950
 
     let combinedTxWire: Uint8Array | null = null
     if (countUniqueTransactionAccounts(connected.address, combinedIxs) <= 64) {
@@ -4773,15 +5197,15 @@ export function LiveWalletVault({
         ...(params.heapSize !== undefined ? { heapSize: params.heapSize } : {}),
         lookupTables: mergedLookupTables,
       })
-      if (preWire.byteLength > 1200 || probeMainWire.byteLength > 1200) {
+      if (preWire.byteLength > 3_950 || probeMainWire.byteLength > 3_950) {
         const offending = Math.max(preWire.byteLength, probeMainWire.byteLength)
         throw new Error(
-          `Direct wallet transaction is ${offending} B (too large for Solana's 1,232 B v0 packet limit after wallet safety guards). Switch on Gateway Relay (supports 4,096 B Transaction v1) or try a simpler swap route.`,
+          `Direct wallet transaction is ${offending} B (exceeds Solana Transaction v1 4,096 B limit after wallet safety guards). Try a simpler swap route or Economy mode.`,
         )
       }
 
       if (!isSessionStillValid()) return null
-      setStatusMsg('Step 1 of 2: Approve pool/token account setup in your wallet…')
+      setStatusMsg('Step 1 of 2: Approve pool/token account setup in your wallet (setup account rent persists on-chain if you cancel Step 2)…')
       const signedPre = await signCompiledTransactionsWithWallet(
         connected,
         params.targetCluster,
@@ -4859,80 +5283,114 @@ export function LiveWalletVault({
         computeUnitLimit: params.combinedCuLimit,
         lookupTables: mergedLookupTables,
       })
-      detail = `is ${wire.byteLength} B (too large for Solana's 1,232 B v0 limit after wallet safety guards)`
+      detail = `is ${wire.byteLength} B (exceeds Solana Transaction v1 4,096 B limit after wallet safety guards)`
     }
     throw new Error(
-      `Direct wallet transaction ${detail}. Enable Gateway Relay (uses 4,096 B Solana Transaction v1) or switch to Economy mode.`,
+      `Direct wallet transaction ${detail}. Enable Gateway Relay or switch to Economy mode.`,
     )
   }
 
-  const fetchRootSnapshotForNotes = async (
+  const fetchLiveTreeAndRoots = async (
     targetCluster: SolanaCluster,
     notesToSpend: readonly OwnedNote[],
   ): Promise<{
-    history: DecodedGlobalRootHistory
-    snapshot: RootSnapshotChoice
-    commitment: 'finalized' | 'confirmed'
-    witnessFetcher: AccountBatchFetcher
+    treeRaw: Uint8Array
+    tree: TreeState
+    rootHistory: GlobalRootHistory
+    fetcher: AccountBatchFetcher
   }> => {
+    const treePda = deriveTreePdaSync(0, AUDREN_PROGRAM_ID).address
+    const rootsPda = deriveRootsPdaSync(0, AUDREN_PROGRAM_ID).address
     const fetchFinalized = createWorkerBatchFetcher(targetCluster, 'finalized')
     const fetchConfirmed = createWorkerBatchFetcher(targetCluster, 'confirmed')
-    const { history, snapshot, commitment } = await fetchGlobalRootHistory({
-      poolId: 0,
-      programId: AUDREN_PROGRAM_ID,
-      fetchFinalized,
-      fetchConfirmed,
-      requiredNotes: notesToSpend.map((n) => ({ laneId: n.laneId, leafIndex: n.leafIndex })),
-    })
-    return {
-      history,
-      snapshot,
-      commitment,
-      witnessFetcher: commitment === 'finalized' ? fetchFinalized : fetchConfirmed,
+    let fetcher = fetchFinalized
+    let [treeRaw, rootsRaw] = await fetchFinalized([treePda, rootsPda])
+    let tree = treeRaw ? decodeTreeState(treeRaw) : null
+    const needsConfirmed =
+      !tree ||
+      !rootsRaw ||
+      notesToSpend.some((n) => n.bundleIndex >= tree!.nextBundleIndex)
+    if (needsConfirmed) {
+      fetcher = fetchConfirmed
+      ;[treeRaw, rootsRaw] = await fetchConfirmed([treePda, rootsPda])
+      tree = treeRaw ? decodeTreeState(treeRaw) : null
     }
+    if (!treeRaw || !tree || !rootsRaw) {
+      throw new Error(`Pool #0 TreeState or GlobalRootHistory unavailable on ${targetCluster}`)
+    }
+    const rootHistory = decodeGlobalRootHistory(rootsRaw)
+    latestTreeRawRef.current = treeRaw
+    latestRootHistoryRef.current = rootHistory
+    return { treeRaw, tree, rootHistory, fetcher }
   }
 
-  const buildLocalOrRpcWitnesses = async (params: {
+  const buildLocalWitnesses = (params: {
     activeStore: CompactWalletStore
-    fetcher: AccountBatchFetcher
-    history: DecodedGlobalRootHistory
-    snapshot: RootSnapshotChoice
+    treeRaw: Uint8Array
+    rootHistory: GlobalRootHistory
     inputNotes: readonly OwnedNote[]
-  }): Promise<{
-    rootRingKind: number
-    rootRingIdx: number
-    superRoot: bigint
-    paths: MerklePath4Ary[]
-  }> => {
-    const { activeStore, fetcher, history, snapshot, inputNotes } = params
-    try {
-      // Pass full `DecodedGlobalRootHistory` so offline `CompactWalletStore` can fall back
-      // from `ROOT_RING_EPOCH` to `ROOT_RING_SLOT` locally without hitting RPC.
-      const localBatch = activeStore.buildWitnessesForNotes(inputNotes, history)
-      if (localBatch.paths.length === inputNotes.length) {
-        return {
-          rootRingKind: localBatch.rootRingKind,
-          rootRingIdx: localBatch.rootRingIdx,
-          superRoot: localBatch.superRoot,
-          paths: localBatch.paths,
-        }
-      }
-    } catch {
-      // Fall back cleanly to ONE batched decoy-padded RPC reconstruction across all input notes
+  }): {
+    snapshot: RootSnapshotChoice
+    peaksFr: bigint[]
+    paths: ForestMerklePath[]
+  } => {
+    if (params.rootHistory.vkId !== VK_ID_DEFAULT) {
+      throw new Error(
+        `Pool #0 has rotated to verifying key vk_id=${params.rootHistory.vkId} (this vault build bundles proving key vk_id=${VK_ID_DEFAULT}). Refresh the app to load the rotated proving key before proving.`,
+      )
     }
-    const res = await reconstructWitnessesForNotes({
-      fetchBatch: fetcher,
-      poolId: 0,
-      notes: inputNotes.map((n) => ({ laneId: n.laneId, leafIndex: n.leafIndex })),
-      rootHistory: history,
-      rootSnapshot: snapshot,
-      nk: keys?.nkBytes,
-    })
-    return {
-      rootRingKind: res.rootRingKind,
-      rootRingIdx: res.rootRingIdx,
-      superRoot: res.superRoot,
-      paths: res.paths,
+    const { snapshot, paths } = params.activeStore.buildWitnessesFromTreeAndRoots(
+      params.inputNotes,
+      params.treeRaw,
+      params.rootHistory,
+    )
+    const peaksFr = snapshot.peaks.map((p) => frFromBeBytesStrict(p))
+    return { snapshot, peaksFr, paths }
+  }
+
+  const handleRegisterKemKey = async () => {
+    if (busy || connecting || registeringKemKey || !connected || !keys || isWatchOnly) return
+    const targetCluster = cluster
+    const startSession = sessionEpochRef.current
+    const startVaultEpoch = vaultEpochRef.current
+    setRegisteringKemKey(true)
+    setBusy(true)
+    setErrorMsg(null)
+    setStatusMsg('Registering your 1,216 B X-Wing KEM key on-chain for compact aud1… addresses…')
+    try {
+      const ix = buildRegisterKemKeyInstruction({
+        payer: connected.address,
+        xwingPk: keys.xwingPk,
+      })
+      const sent = await signAndBroadcastDirect({
+        mainIxs: [ix],
+        baseCuLimit: CU_LIMIT_REGISTER_KEM_KEY,
+        combinedCuLimit: CU_LIMIT_REGISTER_KEM_KEY,
+        expectedSession: startSession,
+        targetCluster,
+      })
+      if (!sent) return
+      if (vaultEpochRef.current !== startVaultEpoch || clusterRef.current !== targetCluster) return
+      const registeredScope = `${targetCluster}:${toHex(keys.kemKeyHash)}`
+      if (sent.pending) {
+        setKemKeyRegisteredScope((prev) => (prev === registeredScope ? null : prev))
+        setStatusMsg(
+          `Compact aud1… registration transaction submitted (${shortHash(sent.signature, 8, 6)}) but still pending confirmation. Invoices will remain on your full audpq1… address until registration confirms on-chain.`,
+        )
+      } else {
+        setKemKeyRegisteredScope(registeredScope)
+        setStatusMsg(
+          `Registered compact aud1… X-Wing KEM key on ${targetCluster} (${shortHash(sent.signature, 8, 6)}). Senders can now use either aud1… or audpq1….`,
+        )
+      }
+    } catch (err) {
+      if (sessionEpochRef.current === startSession && clusterRef.current === targetCluster) {
+        setStatusMsg(null)
+        setErrorMsg(formatUserActionError(err))
+      }
+    } finally {
+      setRegisteringKemKey(false)
+      setBusy(false)
     }
   }
 
@@ -4955,10 +5413,17 @@ export function LiveWalletVault({
     setStatusMsg(null)
     try {
       const isNativeSol = depositSource === DEPOSIT_NATIVE_SOL
-      const targetMint = isNativeSol ? WSOL_MINT : depositSource
+      const selectedDepositTok = isNativeSol
+        ? undefined
+        : (pubTokens.find((t) => t.ata === depositSource) ?? pubTokens.find((t) => t.mint === depositSource))
+      const targetMint = isNativeSol ? WSOL_MINT : (selectedDepositTok?.mint ?? depositSource)
+      const selectedSourceAta = selectedDepositTok?.ata ?? null
       const preDecimals = isNativeSol
         ? 9
-        : (pubTokens.find((t) => t.mint === targetMint)?.decimals ?? getTokenMeta(targetMint).decimals)
+        : (selectedDepositTok?.decimals ?? getTokenMeta(targetMint).decimals)
+      if (depositAmount.includes(',')) {
+        throw new Error(COMMA_DECIMAL_ERROR)
+      }
       const preParsed = parseUnits(depositAmount, preDecimals)
       if (!preParsed || preParsed <= 0n) {
         throw new Error(
@@ -4970,7 +5435,11 @@ export function LiveWalletVault({
       let liveLoaded = pubBalancesLoadedRef.current
       let livePartial = pubTokensPartialRef.current
       const minFeeReserve = feeFromAmount ? 100_000n : 2_000_000n
-      const cachedTokBal = !isNativeSol ? liveTokens.find((t) => t.mint === targetMint) : undefined
+      const cachedTokBal = !isNativeSol
+        ? (selectedSourceAta
+            ? liveTokens.find((t) => t.ata === selectedSourceAta)
+            : liveTokens.find((t) => t.mint === targetMint))
+        : undefined
       const cachedTokRaw = cachedTokBal ? BigInt(cachedTokBal.amount) : 0n
       const needsFreshBalanceCheck =
         !liveLoaded ||
@@ -5030,7 +5499,9 @@ export function LiveWalletVault({
             )
           }
         } else {
-          const tokBal = liveTokens.find((t) => t.mint === targetMint)
+          const tokBal = selectedSourceAta
+            ? liveTokens.find((t) => t.ata === selectedSourceAta)
+            : liveTokens.find((t) => t.mint === targetMint)
           if (tokBal || !livePartial) {
             const availRaw = tokBal ? BigInt(tokBal.amount) : 0n
             if (preParsed > availRaw) {
@@ -5048,18 +5519,17 @@ export function LiveWalletVault({
       }
 
       const fetcher = createWorkerBatchFetcher(targetCluster)
-      const [poolRaw] = await fetcher([AUDREN.pool0Pda])
-      if (!poolRaw) throw new Error(`Pool #0 is not initialized on ${targetCluster} yet`)
+      const treePda = deriveTreePdaSync(0, AUDREN_PROGRAM_ID).address
+      const [poolRaw, treeRaw] = await fetcher([AUDREN.pool0Pda, treePda])
+      if (!poolRaw || !treeRaw) throw new Error(`Pool #0 is not initialized on ${targetCluster} yet`)
       const pool = decodePoolState(poolRaw)
+      const liveTree = decodeTreeState(treeRaw)
       if (pool.paused) {
         throw new Error(
           pool.paused === PAUSE_HARD_FREEZE
             ? 'Pool #0 is cryptographically hard-frozen; deposits are disabled'
             : 'Pool #0 is currently paused; deposits are disabled',
         )
-      }
-      if (pool.activeLanes === 0) {
-        throw new Error(`Pool #0 has no active lanes on ${targetCluster} yet`)
       }
       const poolSnapRes = await fetch(`/api/pool?cluster=${targetCluster}&poolId=0`)
       const poolSnap = (await poolSnapRes.json().catch(() => ({}))) as PoolApiSnapshot
@@ -5097,7 +5567,11 @@ export function LiveWalletVault({
           ? BigInt(poolSnap.currentEpoch)
           : 0n
 
-      const tok = isNativeSol ? undefined : pubTokens.find((t) => t.mint === targetMint)
+      const tok = isNativeSol
+        ? undefined
+        : (selectedSourceAta
+            ? liveTokens.find((t) => t.ata === selectedSourceAta) ?? selectedDepositTok
+            : liveTokens.find((t) => t.mint === targetMint) ?? selectedDepositTok)
       const mintInfo = await resolveMintOnChain(targetCluster, targetMint, currentEpoch)
       if (!isSessionActive()) return
       if (!isNativeSol && mintInfo.transferHookProgram) {
@@ -5109,37 +5583,174 @@ export function LiveWalletVault({
       const amount = parseUnits(depositAmount, decimals)
       if (!amount || amount <= 0n) throw new Error('Enter a valid positive amount')
 
-      const laneId = Number(BigInt(poolSnap.totalNotes ?? '0') % BigInt(pool.activeLanes))
-      const targetLane = poolSnap.lanes?.[laneId]
-      if (!targetLane) {
-        throw new Error(`Pool #0 lane #${laneId} state is unavailable; retry in a moment`)
-      }
-      const nextLeaf = BigInt(targetLane.nextLeaf)
-      const nfCount = BigInt(targetLane.nfCount)
-      const subPageSeq = nextLeaf / BigInt(SUBTREE_LEAVES)
-      const rootPageSeq = subPageSeq / BigInt(SUBROOTS_PER_PAGE)
-      const memoPageSeq = nextLeaf / BigInt(MEMO_NOTES_PER_PAGE)
-
       const tokenProgram = isNativeSol
         ? CLASSIC_TOKEN_PROGRAM_ID
         : mintInfo.tokenProgram ?? tok?.tokenProgram ?? CLASSIC_TOKEN_PROGRAM_ID
       const vaultAuth = deriveVaultAuthPdaSync(0, AUDREN_PROGRAM_ID).address
       const vaultAta = deriveAssociatedTokenAddressSync(vaultAuth, targetMint, tokenProgram).address
 
-      const openPagePreIxs = await ensureLanePagesPreIxs({
+      const mintBytes = base58Decode(targetMint)
+      const isCustomRecipient = Boolean(showDepositCustomRecipient && depositCustomRecipient.trim())
+      let resolvedThirdParty: ParsedFullAudrenAddress | null = null
+      if (isCustomRecipient) {
+        let parsedRec
+        try {
+          parsedRec = parseAudrenAddress(depositCustomRecipient.trim())
+        } catch (err) {
+          throw new Error(formatAudrenAddressError(depositCustomRecipient.trim(), err))
+        }
+        const isSelfAddr =
+          bytesEqual(parsedRec.spendPk, keys.spendPkBytes) &&
+          bytesEqual(parsedRec.kemKeyHash, keys.kemKeyHash)
+        if (!isSelfAddr) {
+          resolvedThirdParty = await resolveFullRecipientAddress(
+            depositCustomRecipient.trim(),
+            keys.nkBytes,
+            fetcher,
+            `${targetCluster}:${keys.address}`,
+          )
+          if (!isSessionActive()) return
+        }
+      }
+
+      const rawDetFee = resolvedThirdParty
+        ? (poolSnap.deterministicNoteRentFeeWithKem ?? poolSnap.deterministicNoteRentFee!)
+        : poolSnap.deterministicNoteRentFee!
+      const detNoteFee = isNativeSol && feeFromAmount ? BigInt(rawDetFee) : 0n
+      const committedAmount = isNativeSol
+        ? feeFromAmount
+          ? amount - detNoteFee
+          : amount
+        : computeToken2022NetAmount(amount, mintInfo.transferFee)
+      const t22Fee = !isNativeSol && amount > committedAmount ? amount - committedAmount : 0n
+      if (committedAmount <= 0n) {
+        throw new Error(
+          isNativeSol
+            ? `Deposit amount must exceed deterministic ${resolvedThirdParty ? 'note + X-Wing KEM ' : 'note '}rent fee (${formatUnitsExact(detNoteFee, 9)} SOL)`
+            : 'Net deposit amount after Token-2022 TransferFee must be > 0',
+        )
+      }
+
+      const matchingDepReq =
+        depositPaymentRequestRef.current &&
+        showDepositCustomRecipient &&
+        depositPaymentRequestRef.current.address === depositCustomRecipient.trim()
+          ? depositPaymentRequestRef.current
+          : null
+      if (matchingDepReq) {
+        const depSym = isNativeSol ? 'SOL' : getTokenMeta(targetMint).symbol
+        const depDec = isNativeSol ? 9 : (mintInfo.decimals ?? preDecimals)
+        if (matchingDepReq.cluster !== targetCluster) {
+          throw new Error(
+            `This payment invoice targets ${matchingDepReq.cluster === 'devnet' ? 'Devnet' : 'Mainnet'}, while your vault is on ${targetCluster === 'devnet' ? 'Devnet' : 'Mainnet'}. Switch cluster or dismiss the invoice before shielding.`,
+          )
+        }
+        if (matchingDepReq.mint && matchingDepReq.mint !== targetMint) {
+          throw new Error(
+            `This payment invoice requests ${getTokenMeta(matchingDepReq.mint).symbol}, while ${depSym} is selected. Select the invoiced asset or dismiss the invoice before shielding.`,
+          )
+        }
+        if (isNativeSol && feeFromAmount && matchingDepReq.amountBase !== undefined) {
+          throw new Error(
+            'Fixed-amount SOL invoices cannot be combined with "Deduct note rent from amount" because on-chain note rent is deducted from the gross amount based on pool rent fee settings and the live Solana rent schedule. Uncheck rent deduction so the recipient receives the exact invoiced amount.',
+          )
+        }
+        if (matchingDepReq.amountBase !== undefined && committedAmount !== matchingDepReq.amountBase) {
+          throw new Error(
+            committedAmount < matchingDepReq.amountBase
+              ? `Net shielded amount (${formatUnitsExact(committedAmount, depDec)} ${depSym} after ${formatUnitsExact(detNoteFee + t22Fee, depDec)} ${depSym} fee) is below the invoiced ${formatUnitsExact(matchingDepReq.amountBase, depDec)} ${depSym}. Increase the gross deposit amount or uncheck rent deduction so the recipient receives the exact invoice amount.`
+              : `Net shielded amount (${formatUnitsExact(committedAmount, depDec)} ${depSym}) exceeds the invoiced ${formatUnitsExact(matchingDepReq.amountBase, depDec)} ${depSym}. Match the exact invoice amount or dismiss the invoice before shielding.`,
+          )
+        }
+      }
+      const activeDepReq = matchingDepReq
+
+      let depositPid: Uint8Array | undefined
+      if (
+        activeDepReq?.paymentIdBytes &&
+        activeDepReq.memo === depositMemoText
+      ) {
+        depositPid = activeDepReq.paymentIdBytes
+      } else if (depositMemoText.trim()) {
+        depositPid = encodePaymentId(depositMemoText.trim())
+      }
+      if (isNativeSol && feeFromAmount && depositPid) {
+        throw new Error(
+          'Static invoice memos cannot be combined with "Deduct note rent from amount" (on-chain dynamic stamping). Clear the memo or uncheck rent deduction.',
+        )
+      }
+      if (!isNativeSol && t22Fee > 0n && depositPid) {
+        throw new Error(
+          'Token-2022 mints with an active transfer fee require on-chain dynamic memo stamping (DEPOSIT_FLAG_DYNAMIC_MEMO) because static deposits require gross === net on-chain. Clear the private memo to shield this Token-2022 asset.',
+        )
+      }
+      if (!isNativeSol && mintInfo.transferFeeChangesNextEpoch && activeDepReq?.amountBase !== undefined) {
+        throw new Error(
+          'This Token-2022 mint has a scheduled transfer fee change at the next epoch boundary, so the on-chain net shielded amount could drop below the invoiced amount if confirmation crosses the epoch. Wait for the next epoch or dismiss the invoice.',
+        )
+      }
+      if (!isNativeSol && mintInfo.hasTransferFeeConfig && mintInfo.transferFeeChangesNextEpoch && depositPid) {
+        throw new Error(
+          'This Token-2022 mint has a scheduled transfer fee change at the next epoch boundary, so static invoice memos could fail or diverge if confirmation crosses the epoch. Clear the private memo to use an on-chain dynamic memo (DEPOSIT_FLAG_DYNAMIC_MEMO) or wait for the next epoch.',
+        )
+      }
+
+      const fvk = exportFullViewingKey(keys)
+      const useDynamicMemo =
+        (isNativeSol && feeFromAmount) || (!isNativeSol && mintInfo.hasTransferFeeConfig && !depositPid)
+      let userPre: Uint8Array
+      let memo106: Uint8Array
+      let kemCt: Uint8Array | null = null
+      try {
+        if (useDynamicMemo) {
+          const dyn = resolvedThirdParty
+            ? prepareDynamicNoteMemo(resolvedThirdParty)
+            : prepareDynamicSelfNoteMemo(fvk)
+          userPre = dyn.userPre
+          memo106 = dyn.memoInput106
+          kemCt = dyn.kemCt
+        } else if (resolvedThirdParty) {
+          const enc = encryptNoteMemo(resolvedThirdParty, committedAmount, mintBytes, depositPid)
+          userPre = frToBeBytes(
+            computeDepositUserPre(
+              frFromBeBytesStrict(enc.stealthOwner),
+              frFromBeBytesStrict(enc.blinding),
+            ),
+          )
+          memo106 = enc.memoEntry
+          kemCt = enc.kemCt
+        } else {
+          const enc = encryptSelfNoteMemo(fvk, committedAmount, mintBytes, depositPid)
+          userPre = frToBeBytes(
+            computeDepositUserPre(
+              frFromBeBytesStrict(enc.stealthOwner),
+              frFromBeBytesStrict(enc.blinding),
+            ),
+          )
+          memo106 = enc.memoEntry
+        }
+      } finally {
+        zeroFvk(fvk)
+      }
+
+      const roll = computePageRollovers({
+        tree: liveTree,
+        numBundles: 1,
+        numSiblings: 0,
+        numMemos: 1,
+        numKems: kemCt ? 1 : 0,
+        numNfs: 0,
+      })
+      const openPagePreIxs = await ensurePoolPagesPreIxs({
         cluster: targetCluster,
         fetcher,
         payer: connected.address,
-        laneId,
-        nextLeaf,
-        nfCount,
-        numOutputs: 1,
+        tree: liveTree,
+        numBundles: 1,
+        numSiblings: 0,
+        numMemos: 1,
+        numKems: kemCt ? 1 : 0,
         numNfs: 0,
-        subSeq: subPageSeq,
-        rootSeq: rootPageSeq,
-        memoSeq: memoPageSeq,
-        nfSeq: 0n,
-        includeOutputs: true,
       })
       const [vaultAtaRaw] = await fetcher([vaultAta])
       const ataPreIxs: AudrenInstruction[] = []
@@ -5155,117 +5766,30 @@ export function LiveWalletVault({
         )
       }
 
-      const mintBytes = base58Decode(targetMint)
-      const detNoteFee =
-        isNativeSol && feeFromAmount ? BigInt(poolSnap.deterministicNoteRentFee!) : 0n
-      const committedAmount = isNativeSol
-        ? feeFromAmount
-          ? amount - detNoteFee
-          : amount
-        : computeToken2022NetAmount(amount, mintInfo.transferFee)
-      if (committedAmount <= 0n) {
-        throw new Error(
-          isNativeSol
-            ? `Deposit amount must exceed deterministic note rent fee (${formatUnits(detNoteFee, 9)} SOL)`
-            : 'Net deposit amount after Token-2022 TransferFee must be > 0',
-        )
-      }
-
-      let depositPid: Uint8Array | undefined
-      if (depositMemoText.trim()) {
-        depositPid = encodePaymentId(depositMemoText.trim())
-      }
-      if (!isNativeSol && mintInfo.hasTransferFeeConfig && depositPid && mintInfo.transferFeeChangesNextEpoch) {
-        throw new Error(
-          'This Token-2022 mint has a scheduled transfer fee change at the next epoch boundary, so static invoice memos could become unrecoverable if confirmation crosses the epoch. Clear the private memo to use an on-chain dynamic memo (DEPOSIT_FLAG_DYNAMIC_MEMO) or wait for the next epoch.',
-        )
-      }
-      const isCustomRecipient = Boolean(showDepositCustomRecipient && depositCustomRecipient.trim())
-      let targetViewPk = keys.viewPk
-      let targetSpendPkFr = keys.spendPk
-      if (isCustomRecipient) {
-        let parsedRec
-        try {
-          parsedRec = parseAudrenAddress(depositCustomRecipient.trim())
-        } catch (err) {
-          throw new Error(formatAudrenAddressError(depositCustomRecipient.trim(), err))
-        }
-        targetViewPk = parsedRec.viewPk
-        targetSpendPkFr = frFromBeBytesStrict(parsedRec.spendPk)
-      }
-
-      // Token-2022 TransferFeeConfig deposits without a private invoice memo use DEPOSIT_FLAG_DYNAMIC_MEMO
-      // so the on-chain program stamps the exact measured post-fee vault delta (immune to epoch fee transitions).
-      const useDynamicMemo = !isNativeSol && mintInfo.hasTransferFeeConfig && !depositPid
-      let tweak: bigint
-      let blinding: bigint
-      let memo: Uint8Array
-      if (useDynamicMemo) {
-        const dyn = isCustomRecipient
-          ? prepareDynamicNoteMemo(targetViewPk, crypto.getRandomValues(new Uint8Array(32)))
-          : prepareDynamicSelfNoteMemo(keys.nkBytes, crypto.getRandomValues(new Uint8Array(32)))
-        tweak = dyn.tweak
-        blinding = dyn.blinding
-        memo = concatBytes(dyn.dynHead34, dyn.dynMask72)
-      } else {
-        const enc = isCustomRecipient
-          ? encryptNoteMemo(
-              targetViewPk,
-              crypto.getRandomValues(new Uint8Array(32)),
-              committedAmount,
-              mintBytes,
-              depositPid,
-            )
-          : encryptSelfNoteMemo(
-              keys.nkBytes,
-              crypto.getRandomValues(new Uint8Array(32)),
-              committedAmount,
-              mintBytes,
-              depositPid,
-            )
-        tweak = enc.tweak
-        blinding = enc.blinding
-        memo = enc.memo
-      }
-      const stealthOwner = deriveStealthOwner(targetSpendPkFr, tweak)
-
-      const depositIx = isNativeSol
-        ? buildDepositInstruction({
-            poolId: 0,
-            laneId,
-            subPageSeq,
-            rootPageSeq,
-            memoPageSeq,
-            depositor: connected.address,
-            nativeSol: true,
-            feeFromAmount,
-            mint: WSOL_MINT,
-            vaultAta,
-            tokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
-            amount,
-            stealthOwner,
-            blinding,
-            memo,
-          })
-        : buildDepositInstruction({
-            poolId: 0,
-            laneId,
-            subPageSeq,
-            rootPageSeq,
-            memoPageSeq,
-            depositor: connected.address,
-            nativeSol: false,
-            mint: targetMint,
-            sourceAccount:
-              tok?.ata ?? deriveAssociatedTokenAddressSync(connected.address, targetMint, tokenProgram).address,
-            vaultAta,
-            tokenProgram,
-            amount,
-            stealthOwner,
-            blinding,
-            memo,
-            dynamicMemo: useDynamicMemo,
-          })
+      const depositIx = buildDepositInstruction({
+        poolId: 0,
+        depositor: connected.address,
+        nativeSol: isNativeSol,
+        feeFromAmount: isNativeSol ? feeFromAmount : false,
+        dynamicMemo: useDynamicMemo,
+        mint: isNativeSol ? WSOL_MINT : targetMint,
+        sourceAccount: isNativeSol
+          ? connected.address
+          : (tok?.ata ?? deriveAssociatedTokenAddressSync(connected.address, targetMint, tokenProgram).address),
+        vaultAta,
+        tokenProgram,
+        amount,
+        userPre,
+        memo106,
+        kemCt,
+        bundleSeq: roll.bundleSeq,
+        subrootSeq: roll.subrootSeq,
+        memoSeq: roll.memoSeq,
+        kemSeq: kemCt ? roll.kemSeq : null,
+        nextBundleSeq: roll.nextBundleSeq ?? null,
+        nextMemoSeq: roll.nextMemoSeq ?? null,
+        nextKemSeq: kemCt ? (roll.nextKemSeq ?? null) : null,
+      })
 
       const depositAtaCu = ataPreIxs.length * (tokenProgram === TOKEN_2022_PROGRAM_ID ? 45_000 : 30_000)
       const depositMainCu = Math.min(
@@ -5286,8 +5810,13 @@ export function LiveWalletVault({
         }) + depositAtaCu,
       )
 
+      const totalOpenPageDeficitCap = BigInt(openPagePreIxs.length) * MAX_DIRECT_OPEN_PAGE_DEFICIT
       if (!isSessionActive()) return
-      setStatusMsg('Waiting for wallet approval…')
+      setStatusMsg(
+        openPagePreIxs.length > 0
+          ? `Waiting for wallet approval… Includes ${openPagePreIxs.length} rollover ${openPagePreIxs.length === 1 ? 'page' : 'pages'} (wallet shortfall cap up to ${formatUnitsExact(totalOpenPageDeficitCap, 9)} SOL if RentVault is low).`
+          : 'Waiting for wallet approval…',
+      )
       const res = await signAndBroadcastDirect({
         mainIxs: [depositIx],
         openPagePreIxs,
@@ -5306,29 +5835,58 @@ export function LiveWalletVault({
       if (!res || !isVaultActive()) return
       const customRecTrimmed = showDepositCustomRecipient ? depositCustomRecipient.trim() : ''
       const sym = getTokenMeta(targetMint).symbol
+      const depDecimals = isNativeSol ? 9 : (mintInfo.decimals ?? preDecimals)
+      const totalDeductedFee = detNoteFee + t22Fee
+      const isDynamicToken2022Net = useDynamicMemo && !isNativeSol && mintInfo.hasTransferFeeConfig
+      const netDisplay = isDynamicToken2022Net
+        ? `est. ${formatUnitsExact(committedAmount, depDecimals)} ${sym}`
+        : `${formatUnitsExact(committedAmount, depDecimals)} ${sym}`
+      const separateWalletRentSol = !isNativeSol || !feeFromAmount ? BigInt(rawDetFee) : 0n
+      const extraCostNotes: string[] = []
+      if (totalDeductedFee > 0n) {
+        extraCostNotes.push(
+          `debit ${formatUnitsExact(amount, depDecimals)} ${sym}, ${isDynamicToken2022Net ? 'est. ' : ''}fee ${formatUnitsExact(totalDeductedFee, depDecimals)} ${sym}, net shielded ${netDisplay}${isDynamicToken2022Net ? ' stamped on-chain' : ''}`,
+        )
+      } else if (isDynamicToken2022Net) {
+        extraCostNotes.push('final net stamped on-chain')
+      }
+      if (separateWalletRentSol > 0n) {
+        extraCostNotes.push(
+          `up to ${formatUnitsExact(separateWalletRentSol, 9)} SOL note rent cap (0 if RentVault funded)`,
+        )
+      }
+      if (openPagePreIxs.length > 0) {
+        extraCostNotes.push(
+          `${openPagePreIxs.length} rollover ${openPagePreIxs.length === 1 ? 'page' : 'pages'} setup (total shortfall cap ${formatUnitsExact(totalOpenPageDeficitCap, 9)} SOL)`,
+        )
+      }
+      const feeBreakdownText = extraCostNotes.length > 0 ? ` (${extraCostNotes.join(' · ')})` : ''
       setLastReceipt({
         kind: isNativeSol
-          ? 'Deposit · SOL (Tag 3)'
+          ? 'Deposit · SOL (0x12)'
           : mintInfo.isToken2022
-            ? 'Deposit · Token-2022 (Tag 3)'
-            : 'Deposit · SPL (Tag 3)',
+            ? 'Deposit · Token-2022 (0x12)'
+            : 'Deposit · SPL (0x12)',
         category: 'deposit',
         signature: res.signature,
         cluster: targetCluster,
         relayed: false,
         pending: res.pending,
-        isSelfDeposit: !customRecTrimmed,
+        isSelfDeposit: !resolvedThirdParty,
+        isDynamicMemo: useDynamicMemo,
         walletAddress: connectedAddrRef.current,
         walletLabel: connected?.name ?? 'connected wallet',
         summary: res.pending
-          ? `Submitted ${depositAmount} ${sym} deposit to Solana; confirmation timed out at the proxy. Check Solscan and click Sync RPC before retrying.`
-          : `Shielded ${depositAmount} ${sym}${mintInfo.isToken2022 ? ' (Token-2022)' : ''}${
+          ? `Submitted ${formatUnitsExact(amount, depDecimals)} ${sym}${feeBreakdownText} deposit to Solana; confirmation timed out at the proxy. Check Solscan and click Sync RPC before retrying.`
+          : `Shielded ${netDisplay}${feeBreakdownText}${mintInfo.isToken2022 ? ' (Token-2022)' : ''}${
               customRecTrimmed ? ` to ${shortHash(customRecTrimmed, 10, 6)}` : ' into Pool #0 (instant spend ready)'
             }`,
       })
       setDepositAmount('')
       setDepositMemoText('')
       setDepositCustomRecipient('')
+      setDepositInvoiceWarning(null)
+      setDepositPaymentRequest(null)
       setShowDepositCustomRecipient(false)
       setStatusMsg(
         res.pending
@@ -5374,9 +5932,10 @@ export function LiveWalletVault({
     const isPreSubmitActive = () => (useRelayer ? isVaultActive() : isSessionActive())
     const initialMaxWithdraw = lastQuotedMaxWithdrawRef.current
     let broadcastStarted = false
+    let provedNf0Pda: string | null = null
     setBusy(true)
     setErrorMsg(null)
-    setStatusMsg('Loading GlobalRootHistory and building local 4-ary Depth-20 Merkle witness…')
+    setStatusMsg('Loading GlobalRootHistory and building local H=26 Redundant Forest witness…')
     let sponsoredSkippedRecipientAta = false
     try {
       const mintStr = activeMintStr
@@ -5404,10 +5963,6 @@ export function LiveWalletVault({
       }
       if (mode === 'send' && poolPaused) {
         throw new Error('Pool #0 is currently paused; private sends are disabled. Full exits remain open.')
-      }
-      const activeLanes = snap.activeLanes ?? 0
-      if (!Number.isInteger(activeLanes) || activeLanes <= 0) {
-        throw new Error(`Pool #0 has no active lanes on ${targetCluster} yet`)
       }
       if (
         mode === 'withdraw' &&
@@ -5459,7 +6014,11 @@ export function LiveWalletVault({
       }
       const decimals = mintInfo.decimals ?? localMeta.decimals
       const symbol = localMeta.symbol
-      const parsedAmount = parseUnits(mode === 'send' ? sendAmount : withdrawAmount, decimals)
+      const rawActionAmt = mode === 'send' ? sendAmount : withdrawAmount
+      if (rawActionAmt.includes(',')) {
+        throw new Error(COMMA_DECIMAL_ERROR)
+      }
+      const parsedAmount = parseUnits(rawActionAmt, decimals)
       if (!parsedAmount || parsedAmount <= 0n) {
         throw new Error(`Enter a valid positive ${symbol} amount`)
       }
@@ -5508,6 +6067,11 @@ export function LiveWalletVault({
       const allowCliffMaxSelfPayFold =
         wasMaxWithdrawClick && quotedMaxBillingMode === 'self_paying' && quotedMaxFee > 0n
 
+      if (manualNoteKey && !manualPreferredNote) {
+        throw new Error(
+          'Pinned note is no longer unspent on-chain. Switch UTXO note selection back to Automatic before spending.',
+        )
+      }
       // When submitting a Max Withdraw that quoted a self-paying fee (including
       // Regime-3 cliff-band balances on 3+ note wallets), select notes covering `amount + quotedMaxFee`
       // upfront so note selection picks the full `maxSpendableNotePair` rather than a smaller pair.
@@ -5516,7 +6080,7 @@ export function LiveWalletVault({
       let inputNotes = selectInputNotesForMint(workingNotes, initialSelectTarget, {
         economyMode,
         preferredNote: manualPreferredNote,
-        stableLaneCounts,
+        stableBundleIndex,
       })
       if (!inputNotes) {
         throw new Error(
@@ -5635,19 +6199,23 @@ export function LiveWalletVault({
           mode === 'send'
             ? await relayClient.getFeeQuote({
                 cluster: targetCluster,
+                poolId: 0,
                 op: 'transfer',
                 mint: mintStr,
                 outputCount: 3,
+                kemCount: 2,
                 omitNf1: curOmitNf1,
                 relayerPubkey: payerPubkey,
               })
             : await relayClient.getFeeQuote({
                 cluster: targetCluster,
+                poolId: 0,
                 op: 'withdraw',
                 mint: mintStr,
                 amount: amount.toString(),
                 unwrapWsol: isWsolUnwrap,
                 outputCount: withdrawOutCount,
+                kemCount: 0,
                 missingAtaCount: missingRecipientAta ? 1 : 0,
                 omitNf1: curOmitNf1,
                 relayerPubkey: payerPubkey,
@@ -5799,7 +6367,7 @@ export function LiveWalletVault({
             const expanded = selectInputNotesForMint(workingNotes, requiredWithFee, {
               economyMode,
               preferredNote: manualPreferredNote,
-              stableLaneCounts,
+              stableBundleIndex,
             })
             if (!expanded) {
               throw new Error(
@@ -6035,165 +6603,214 @@ export function LiveWalletVault({
 
       if (inputNotes.length > 1) omitNf1 = false
 
-      const {
-        history: rootHistory,
-        snapshot: rootSnapshot,
-        witnessFetcher,
-      } = await fetchRootSnapshotForNotes(targetCluster, inputNotes)
-      const witnessBatch = await buildLocalOrRpcWitnesses({
+      const { treeRaw, tree: liveTree, rootHistory } = await fetchLiveTreeAndRoots(
+        targetCluster,
+        inputNotes,
+      )
+      const witnessBatch = buildLocalWitnesses({
         activeStore: store,
-        fetcher: witnessFetcher,
-        history: rootHistory,
-        snapshot: rootSnapshot,
+        treeRaw,
+        rootHistory,
         inputNotes,
       })
-      const superRoot = witnessBatch.superRoot
 
-      const outLaneId = pickRandomLaneId(activeLanes)
-      const outLane = snap.lanes?.[outLaneId]
-      if (!outLane) {
-        throw new Error(`Pool #0 lane #${outLaneId} state is unavailable; retry in a moment`)
-      }
-      const outNextLeaf = BigInt(outLane.nextLeaf)
-      const outNfCount = BigInt(outLane.nfCount)
-
+      const fvk = exportFullViewingKey(keys)
       const assetId = deriveAssetId(mintBytes)
-      const buildRealInput = (note: OwnedNote, path: MerklePath4Ary): JoinSplitInputWitness => ({
-        isDummy: false,
-        spendSk: keys.spendSk,
-        tweak: frFromBeBytesStrict(note.tweak),
-        assetId,
-        amount: note.amount,
-        blinding: frFromBeBytesStrict(note.blinding),
-        merklePath: path,
-      })
       const inputs: [JoinSplitInputWitness, JoinSplitInputWitness] = [
-        buildRealInput(inputNotes[0]!, witnessBatch.paths[0]!),
+        noteToInputWitness(inputNotes[0]!, witnessBatch.paths[0]!, keys.spendSk, assetId),
         inputNotes[1]
-          ? buildRealInput(inputNotes[1]!, witnessBatch.paths[1]!)
+          ? noteToInputWitness(inputNotes[1]!, witnessBatch.paths[1]!, keys.spendSk, assetId)
           : dummyInputWitness(keys.spendSk, assetId, randomFr()),
       ]
 
       const outputs: [JoinSplitOutputWitness, JoinSplitOutputWitness, JoinSplitOutputWitness] = [
-        dummyOutputWitness(assetId, randomFr()),
-        dummyOutputWitness(assetId, randomFr()),
-        dummyOutputWitness(assetId, randomFr()),
+        dummyOutputWitness(assetId),
+        dummyOutputWitness(assetId),
+        dummyOutputWitness(assetId),
       ]
       const memos: Uint8Array[] = []
+      const kemCts: Uint8Array[] = []
       let outputMask = 0
+      let kemMask = 0
 
-      if (mode === 'send') {
-        const effectiveShieldedFee = feeShieldedAddr ? relayerFeeAmount : 0n
-        const rec = parseAudrenAddress(sendRecipient.trim())
-        const changeAmt = totalIn - amount - effectiveShieldedFee
-        if (changeAmt < 0n) {
-          throw new Error(
-            `Insufficient note balance to cover send + gateway fee (${formatUnits(effectiveShieldedFee, decimals)} ${symbol}). Use "Max" to auto-fit.`,
-          )
-        }
-
-        // Uniform outputMask = 0b111: always emit 3 indistinguishable versioned 106 B memos
-        // and CSPRNG-shuffle output positions so recipient/change/pad slots are not fixed.
-        // Shielded cm2 relayer fee notes remain in slot 2 (`cm2`) for FVK verification.
-        let sendPid: Uint8Array | undefined
-        if (
-          paymentRequestRef.current?.paymentIdBytes &&
-          paymentRequestRef.current.memo === sendMemoText &&
-          paymentRequestRef.current.address === sendRecipient.trim()
-        ) {
-          sendPid = paymentRequestRef.current.paymentIdBytes
-        } else if (sendMemoText.trim()) {
-          sendPid = encodePaymentId(sendMemoText.trim())
-        }
-        const mRec = encryptNoteMemo(
-          rec.viewPk,
-          crypto.getRandomValues(new Uint8Array(32)),
-          amount,
-          mintBytes,
-          sendPid,
-        )
-        const recOwner = deriveStealthOwner(frFromBeBytesStrict(rec.spendPk), mRec.tweak)
-        const recSlot = {
-          witness: { stealthOwner: recOwner, assetId, amount, blinding: mRec.blinding },
-          memo: mRec.memo,
-        }
-
-        let changeSlot: { witness: JoinSplitOutputWitness; memo: Uint8Array }
-        if (changeAmt > 0n) {
-          const mCh = encryptSelfNoteMemo(keys.nkBytes, crypto.getRandomValues(new Uint8Array(32)), changeAmt, mintBytes)
-          const chOwner = deriveStealthOwner(keys.spendPk, mCh.tweak)
-          changeSlot = {
-            witness: { stealthOwner: chOwner, assetId, amount: changeAmt, blinding: mCh.blinding },
-            memo: mCh.memo,
+      try {
+        if (mode === 'send') {
+          const effectiveShieldedFee = feeShieldedAddr ? relayerFeeAmount : 0n
+          const recParsed = parseAudrenAddress(sendRecipient.trim())
+          const changeAmt = totalIn - amount - effectiveShieldedFee
+          if (changeAmt < 0n) {
+            throw new Error(
+              `Insufficient note balance to cover send + gateway fee (${formatUnits(effectiveShieldedFee, decimals)} ${symbol}). Use "Max" to auto-fit.`,
+            )
           }
-        } else {
-          changeSlot = createZeroDummyOutput(assetId, mintBytes)
-        }
 
-        const hasShieldedCm2Fee = effectiveShieldedFee > 0n && Boolean(feeShieldedAddr)
-        let thirdSlot: { witness: JoinSplitOutputWitness; memo: Uint8Array }
-        if (hasShieldedCm2Fee && feeShieldedAddr) {
-          const feeRec = parseAudrenAddress(feeShieldedAddr)
-          const mFee = encryptNoteMemo(
-            feeRec.viewPk,
-            crypto.getRandomValues(new Uint8Array(32)),
-            effectiveShieldedFee,
-            mintBytes,
-          )
-          const feeOwner = deriveStealthOwner(frFromBeBytesStrict(feeRec.spendPk), mFee.tweak)
-          thirdSlot = {
-            witness: { stealthOwner: feeOwner, assetId, amount: effectiveShieldedFee, blinding: mFee.blinding },
-            memo: mFee.memo,
+          const matchingSendReq =
+            paymentRequestRef.current &&
+            paymentRequestRef.current.address === sendRecipient.trim()
+              ? paymentRequestRef.current
+              : null
+          if (matchingSendReq) {
+            if (matchingSendReq.cluster !== targetCluster) {
+              throw new Error(
+                `This payment request targets ${matchingSendReq.cluster === 'devnet' ? 'Devnet' : 'Mainnet'}, while your vault is on ${targetCluster === 'devnet' ? 'Devnet' : 'Mainnet'}. Switch cluster or dismiss the payment request before sending.`,
+              )
+            }
+            if (matchingSendReq.mint && matchingSendReq.mint !== mintStr) {
+              throw new Error(
+                `This payment request asks for ${getTokenMeta(matchingSendReq.mint).symbol}, while ${symbol} is selected. Switch to the requested asset or dismiss the payment request before sending.`,
+              )
+            }
+            if (matchingSendReq.amountBase !== undefined && amount !== matchingSendReq.amountBase) {
+              throw new Error(
+                `Send amount (${formatUnitsExact(amount, decimals)} ${symbol}) does not match the invoiced ${formatUnitsExact(matchingSendReq.amountBase, decimals)} ${symbol}. Match the exact invoiced amount or dismiss the payment request before sending.`,
+              )
+            }
           }
-        } else {
-          thirdSlot = createZeroDummyOutput(assetId, mintBytes)
-        }
+          let sendPid: Uint8Array | undefined
+          if (
+            matchingSendReq?.paymentIdBytes &&
+            matchingSendReq.memo === sendMemoText
+          ) {
+            sendPid = matchingSendReq.paymentIdBytes
+          } else if (sendMemoText.trim()) {
+            sendPid = encodePaymentId(sendMemoText.trim())
+          }
+          const isSelfSendRecipient =
+            bytesEqual(recParsed.spendPk, keys.spendPkBytes) &&
+            bytesEqual(recParsed.kemKeyHash, keys.kemKeyHash)
+          type OutSlot = { witness: JoinSplitOutputWitness; memo: Uint8Array; kemCt: Uint8Array | null }
+          let recSlot: OutSlot
+          if (isSelfSendRecipient) {
+            const mSelf = encryptSelfNoteMemo(fvk, amount, mintBytes, sendPid)
+            recSlot = {
+              witness: {
+                isActive: true,
+                stealthOwner: frFromBeBytesStrict(mSelf.stealthOwner),
+                assetId,
+                amount,
+                blinding: frFromBeBytesStrict(mSelf.blinding),
+              },
+              memo: mSelf.memoEntry,
+              kemCt: null,
+            }
+          } else {
+            const fullRec = await resolveFullRecipientAddress(
+              sendRecipient.trim(),
+              keys.nkBytes,
+              fetcher,
+              `${targetCluster}:${keys.address}`,
+            )
+            if (!isPreSubmitActive()) return
+            const mRec = encryptNoteMemo(fullRec, amount, mintBytes, sendPid)
+            recSlot = {
+              witness: {
+                isActive: true,
+                stealthOwner: frFromBeBytesStrict(mRec.stealthOwner),
+                assetId,
+                amount,
+                blinding: frFromBeBytesStrict(mRec.blinding),
+              },
+              memo: mRec.memoEntry,
+              kemCt: mRec.kemCt,
+            }
+          }
 
-        const orderedSlots = hasShieldedCm2Fee
-          ? [...shuffleWithCsprng([recSlot, changeSlot]), thirdSlot]
-          : shuffleWithCsprng([recSlot, changeSlot, thirdSlot])
-        outputs[0] = orderedSlots[0]!.witness
-        outputs[1] = orderedSlots[1]!.witness
-        outputs[2] = orderedSlots[2]!.witness
-        memos.push(orderedSlots[0]!.memo, orderedSlots[1]!.memo, orderedSlots[2]!.memo)
-        outputMask = 0b111
-      } else {
-        const changeAmt = totalIn - amount - relayerFeeAmount
-        if (changeAmt < 0n) {
-          throw new Error(
-            `Insufficient note balance to cover withdrawal + gateway fee (${formatUnits(relayerFeeAmount, decimals)} ${symbol}). Click "Max" to auto-fit.`,
-          )
+          let changeSlot: OutSlot
+          if (changeAmt > 0n) {
+            const mCh = encryptSelfNoteMemo(fvk, changeAmt, mintBytes)
+            changeSlot = {
+              witness: {
+                isActive: true,
+                stealthOwner: frFromBeBytesStrict(mCh.stealthOwner),
+                assetId,
+                amount: changeAmt,
+                blinding: frFromBeBytesStrict(mCh.blinding),
+              },
+              memo: mCh.memoEntry,
+              kemCt: null,
+            }
+          } else {
+            const pad = createZeroDummyOutput(fvk, assetId, mintBytes)
+            changeSlot = { ...pad, kemCt: null }
+          }
+
+          const hasShieldedCm2Fee = effectiveShieldedFee > 0n && Boolean(feeShieldedAddr)
+          let thirdSlot: OutSlot
+          if (hasShieldedCm2Fee && feeShieldedAddr) {
+            const fullFeeRec = await resolveFullRecipientAddress(
+              feeShieldedAddr,
+              keys.nkBytes,
+              fetcher,
+              `${targetCluster}:${keys.address}`,
+            )
+            if (!isPreSubmitActive()) return
+            const mFee = encryptNoteMemo(fullFeeRec, effectiveShieldedFee, mintBytes)
+            thirdSlot = {
+              witness: {
+                isActive: true,
+                stealthOwner: frFromBeBytesStrict(mFee.stealthOwner),
+                assetId,
+                amount: effectiveShieldedFee,
+                blinding: frFromBeBytesStrict(mFee.blinding),
+              },
+              memo: mFee.memoEntry,
+              kemCt: mFee.kemCt,
+            }
+          } else {
+            const pad = createZeroDummyOutput(fvk, assetId, mintBytes)
+            thirdSlot = { ...pad, kemCt: null }
+          }
+
+          const orderedSlots = hasShieldedCm2Fee
+            ? [...shuffleWithCsprng([recSlot, changeSlot]), thirdSlot]
+            : shuffleWithCsprng([recSlot, changeSlot, thirdSlot])
+          for (let i = 0; i < 3; i++) {
+            const s = orderedSlots[i]!
+            outputs[i] = s.witness
+            memos.push(s.memo)
+            if (s.kemCt) {
+              kemMask |= 1 << i
+              kemCts.push(s.kemCt)
+            }
+          }
+          outputMask = 0b111
+        } else {
+          const changeAmt = totalIn - amount - relayerFeeAmount
+          if (changeAmt < 0n) {
+            throw new Error(
+              `Insufficient note balance to cover withdrawal + gateway fee (${formatUnits(relayerFeeAmount, decimals)} ${symbol}). Click "Max" to auto-fit.`,
+            )
+          }
+          if (changeAmt > 0n) {
+            const mCh = encryptSelfNoteMemo(fvk, changeAmt, mintBytes)
+            outputs[0] = {
+              isActive: true,
+              stealthOwner: frFromBeBytesStrict(mCh.stealthOwner),
+              assetId,
+              amount: changeAmt,
+              blinding: frFromBeBytesStrict(mCh.blinding),
+            }
+            outputMask = 1
+            memos.push(mCh.memoEntry)
+          } else if (!economyMode && !poolPaused) {
+            const padCh = createZeroDummyOutput(fvk, assetId, mintBytes)
+            outputs[0] = padCh.witness
+            outputMask = 1
+            memos.push(padCh.memo)
+          }
         }
-        if (changeAmt > 0n) {
-          const mCh = encryptSelfNoteMemo(keys.nkBytes, crypto.getRandomValues(new Uint8Array(32)), changeAmt, mintBytes)
-          const chOwner = deriveStealthOwner(keys.spendPk, mCh.tweak)
-          outputs[0] = { stealthOwner: chOwner, assetId, amount: changeAmt, blinding: mCh.blinding }
-          outputMask = 1
-          memos.push(mCh.memo)
-        } else if (!economyMode && !poolPaused) {
-          // Default privacy mode on unpaused pools: pad full withdrawals to outputMask = 1
-          // so full exits are indistinguishable on-chain from partial withdrawals with change.
-          const padCh = createZeroDummyOutput(assetId, mintBytes)
-          outputs[0] = padCh.witness
-          outputMask = 1
-          memos.push(padCh.memo)
-        }
+      } finally {
+        zeroFvk(fvk)
       }
 
       const roll = computePageRollovers({
-        leafCount: outNextLeaf,
-        outputCount: popcount3(outputMask),
-        nfCount: outNfCount,
-        spentNullifiers: omitNf1 ? 1 : 2,
+        tree: liveTree,
+        numBundles: outputMask !== 0 ? 1 : 0,
+        numSiblings: outputMask !== 0 ? 1 : 0,
+        numMemos: popcount3(outputMask),
+        numKems: kemCts.length,
+        numNfs: omitNf1 ? 1 : 2,
       })
-      const outSubSeq = BigInt(roll.outSubSeq)
-      const outRootSeq = BigInt(roll.outRootSeq)
-      const outMemoSeq = BigInt(roll.outMemoSeq)
-      const outNfSeq = BigInt(roll.nfPageSeq)
-      const nextSubSeq = roll.nextSubSeq !== undefined ? BigInt(roll.nextSubSeq) : null
-      const nextRootSeq = roll.nextRootSeq !== undefined ? BigInt(roll.nextRootSeq) : null
-      const nextMemoSeq = roll.nextMemoSeq !== undefined ? BigInt(roll.nextMemoSeq) : null
-      const nextNfSeq = roll.nextNfSeq !== undefined ? BigInt(roll.nextNfSeq) : null
 
       const memosConcat = concatBytes(...memos)
 
@@ -6204,12 +6821,12 @@ export function LiveWalletVault({
       const ctxHash = computeTransactCtxHash({
         poolId: 0,
         vkId: VK_ID_DEFAULT,
-        outLaneId,
         outputMask,
+        kemMask,
         assetMode,
         unwrapWsol: isWsolUnwrap,
-        recipient: recipientPubkey,
-        relayerFeeRecipient: pubFeeAmt > 0n ? relayerFeeRecipient : null,
+        recipientKey: recipientPubkey ?? undefined,
+        relayerFeeKey: pubFeeAmt > 0n && relayerFeeRecipient ? relayerFeeRecipient : undefined,
         publicAssetId: pubAssetIdBytes,
         publicAmountOut: pubOutAmt,
         relayerFeeAmount: pubFeeAmt,
@@ -6217,9 +6834,9 @@ export function LiveWalletVault({
       })
 
       if (!isPreSubmitActive()) return
-      setStatusMsg('Generating 192-byte BN254 Groth16 proof in Web Worker…')
+      setStatusMsg('Generating 192-byte BLS12-381 Groth16 proof in Web Worker…')
       const { result, elapsedMs } = await proveJoinsplitInBrowser({
-        superRoot,
+        peaks: witnessBatch.peaksFr,
         txAssetId: assetId,
         publicAssetId: mode === 'withdraw' ? assetId : 0n,
         publicAmountOut: pubOutAmt,
@@ -6230,19 +6847,16 @@ export function LiveWalletVault({
         outputs,
       })
       if (!isPreSubmitActive()) return
+      provedNf0Pda = deriveNullifierPdaSync(0, result.nf0, AUDREN_PROGRAM_ID).address
 
       const vaultAuth = deriveVaultAuthPdaSync(0, AUDREN_PROGRAM_ID).address
       const ix = buildTransactInstruction({
         poolId: 0,
         vkId: VK_ID_DEFAULT,
-        rootRingKind: witnessBatch.rootRingKind,
-        rootRingIdx: witnessBatch.rootRingIdx,
-        outLaneId,
-        outSubSeq,
-        outRootSeq,
-        outMemoSeq,
-        outNfSeq,
-        rollover: { nextSubSeq, nextMemoSeq, nextNfSeq },
+        outputMask,
+        kemMask,
+        rootRingKind: witnessBatch.snapshot.ringKind,
+        rootRingIdx: witnessBatch.snapshot.ringIdx,
         payer: payerPubkey,
         proof192: result.proof192,
         nf0: result.nf0,
@@ -6250,20 +6864,31 @@ export function LiveWalletVault({
         cm0: result.cm0,
         cm1: result.cm1,
         cm2: result.cm2,
-        outputMask,
-        assetMode,
-        unwrapWsol: isWsolUnwrap,
+        bInner: result.bInner,
         publicAmountOut: pubOutAmt,
         relayerFeeAmount: pubFeeAmt,
-        memosBytes: memosConcat,
-        recipient: recipientPubkey ?? undefined,
-        relayerFeeRecipient: pubFeeAmt > 0n ? relayerFeeRecipient ?? undefined : undefined,
+        memos,
+        kemCts,
+        bundleSeq: roll.bundleSeq,
+        siblingSeq: roll.siblingSeq,
+        subrootSeq: roll.subrootSeq,
+        memoSeq: roll.memoSeq,
+        nfPageSeq: roll.nfSeq,
+        kemSeq: kemCts.length > 0 ? roll.kemSeq : null,
+        nextBundleSeq: outputMask !== 0 ? (roll.nextBundleSeq ?? null) : null,
+        nextSiblingSeq: outputMask !== 0 ? (roll.nextSiblingSeq ?? null) : null,
+        nextMemoSeq: outputMask !== 0 ? (roll.nextMemoSeq ?? null) : null,
+        nextKemSeq: kemCts.length > 0 ? (roll.nextKemSeq ?? null) : null,
+        nextNfSeq: roll.nextNfSeq ?? null,
         publicOutflow:
           assetMode === ASSET_MODE_PUBLIC
             ? {
                 mint: mintStr,
                 vaultAta: deriveAssociatedTokenAddressSync(vaultAuth, mintStr, tokenProgram).address,
                 tokenProgram,
+                recipient: recipientPubkey!,
+                relayerFeeRecipient: pubFeeAmt > 0n && relayerFeeRecipient ? relayerFeeRecipient : undefined,
+                unwrapWsol: isWsolUnwrap,
               }
             : null,
       })
@@ -6315,28 +6940,20 @@ export function LiveWalletVault({
           ),
         })
         signature = sub.signature
-        if (sub.status === 'sent_unconfirmed') {
+        if (sub.status !== 'confirmed') {
           receiptPending = true
         }
       } else {
-        const openPagePreIxs = await ensureLanePagesPreIxs({
+        const openPagePreIxs = await ensurePoolPagesPreIxs({
           cluster: targetCluster,
           fetcher,
           payer: payerPubkey,
-          laneId: outLaneId,
-          nextLeaf: outNextLeaf,
-          nfCount: outNfCount,
-          numOutputs: popcount3(outputMask),
+          tree: liveTree,
+          numBundles: outputMask !== 0 ? 1 : 0,
+          numSiblings: outputMask !== 0 ? 1 : 0,
+          numMemos: popcount3(outputMask),
+          numKems: kemCts.length,
           numNfs: omitNf1 ? 1 : 2,
-          subSeq: outSubSeq,
-          rootSeq: outRootSeq,
-          memoSeq: outMemoSeq,
-          nfSeq: outNfSeq,
-          nextSubSeq,
-          nextRootSeq,
-          nextMemoSeq,
-          nextNfSeq,
-          includeOutputs: outputMask !== 0,
         })
         if (!isSessionActive()) return
         const otherPreIxs: AudrenInstruction[] = []
@@ -6374,8 +6991,13 @@ export function LiveWalletVault({
             createAtaCount: 0,
           }) + directAtaCu,
         )
+        const directOpenPageDeficitCap = BigInt(openPagePreIxs.length) * MAX_DIRECT_OPEN_PAGE_DEFICIT
         if (!isSessionActive()) return
-        setStatusMsg('Waiting for wallet approval…')
+        setStatusMsg(
+          openPagePreIxs.length > 0
+            ? `Waiting for wallet approval… Includes ${openPagePreIxs.length} rollover ${openPagePreIxs.length === 1 ? 'page' : 'pages'} (wallet shortfall cap up to ${formatUnitsExact(directOpenPageDeficitCap, 9)} SOL if RentVault is low).`
+            : 'Waiting for wallet approval…',
+        )
         const sent = await signAndBroadcastDirect({
           mainIxs: [ix],
           openPagePreIxs,
@@ -6407,7 +7029,7 @@ export function LiveWalletVault({
         }
       })()
       setLastReceipt({
-        kind: mode === 'send' ? 'Transact Private Transfer (Tag 5)' : 'Transact Withdraw (Tag 5)',
+        kind: mode === 'send' ? 'Transact Private Transfer (0x14)' : 'Transact Withdraw (0x14)',
         category: mode === 'send' ? 'send' : 'withdraw',
         signature,
         cluster: targetCluster,
@@ -6417,22 +7039,40 @@ export function LiveWalletVault({
         gatewayHost: useRelayer ? receiptGatewayHost : undefined,
         walletAddress: connectedAddrRef.current,
         walletLabel: connected?.name ?? 'connected wallet',
+        withdrawRecipient: mode === 'withdraw' ? rawRecipient : undefined,
         summary: receiptPending
           ? 'Transaction submitted to Solana; confirmation timed out at the proxy. Check Solscan and click Sync RPC before retrying.'
           : mode === 'send'
-            ? `Sent ${sendAmount} ${symbol} privately (${inputNotes.length} ${inputNotes.length === 1 ? 'note' : 'notes'} · 192 B Groth16 · ${witnessBatch.rootRingKind === ROOT_RING_EPOCH ? 'epoch' : 'slot'} ring #${witnessBatch.rootRingIdx})`
-            : `Withdrew ${withdrawAmount} ${symbol}${isWsolUnwrap ? ' as native SOL' : ''}${inputNotes.length === 2 ? ' (2-note consolidation)' : ''}`,
+            ? `Sent ${formatUnitsExact(amount, decimals)} ${symbol} privately (${inputNotes.length} ${inputNotes.length === 1 ? 'note' : 'notes'} · 192 B BLS12-381 Groth16 · ${witnessBatch.snapshot.ringKind === ROOT_RING_EPOCH ? 'epoch' : 'slot'} ring #${witnessBatch.snapshot.ringIdx})`
+            : `Withdrew ${formatUnitsExact(amount, decimals)} ${symbol}${isWsolUnwrap ? ' as native SOL' : ''}${inputNotes.length === 2 ? ' (2-note consolidation)' : ''}`,
       })
-      if (mode === 'withdraw') {
-        setWithdrawAmount('')
-        setWithdrawFeePreview(null)
-        lastQuotedMaxWithdrawRef.current = null
-      } else {
-        setSendAmount('')
-        setSendMemoText('')
-        setSendFeePreview(null)
-        setPaymentRequestBanner(null)
-        paymentRequestRef.current = null
+      if (receiptPending && mode === 'send' && provedNf0Pda) {
+        setPendingInvoiceSend({
+          signature,
+          cluster: targetCluster,
+          address: sendRecipient.trim(),
+          mint: activeMintStr,
+          amountBase: paymentRequestRef.current?.amountBase,
+          memo: sendMemoText.trim() || undefined,
+          nf0Pda: provedNf0Pda,
+        })
+      }
+      if (!receiptPending) {
+        if (manualNoteKey && inputNotes.some((n) => noteKey(n) === manualNoteKey)) {
+          setManualNoteKey('')
+        }
+        if (mode === 'withdraw') {
+          setWithdrawAmount('')
+          setWithdrawFeePreview(null)
+          lastQuotedMaxWithdrawRef.current = null
+        } else {
+          setSendAmount('')
+          setSendMemoText('')
+          setSendFeePreview(null)
+          setPaymentRequestBanner(null)
+          paymentRequestRef.current = null
+          setPendingInvoiceSend(null)
+        }
       }
       setStatusMsg(
         receiptPending
@@ -6445,8 +7085,19 @@ export function LiveWalletVault({
     } catch (err) {
       if (useRelayer || broadcastStarted ? isVaultActive() : isSessionActive()) {
         if (err instanceof AudrenGatewayError && err.code === 'BROADCAST_AMBIGUOUS' && err.signature) {
+          if (mode === 'send' && provedNf0Pda) {
+            setPendingInvoiceSend({
+              signature: err.signature,
+              cluster: targetCluster,
+              address: sendRecipient.trim(),
+              mint: activeMintStr,
+              amountBase: paymentRequestRef.current?.amountBase,
+              memo: sendMemoText.trim() || undefined,
+              nf0Pda: provedNf0Pda,
+            })
+          }
           setLastReceipt({
-            kind: mode === 'send' ? 'Transact Private Transfer (Tag 5)' : 'Transact Withdraw (Tag 5)',
+            kind: mode === 'send' ? 'Transact Private Transfer (0x14)' : 'Transact Withdraw (0x14)',
             category: mode === 'send' ? 'send' : 'withdraw',
             signature: err.signature,
             cluster: targetCluster,
@@ -6454,6 +7105,7 @@ export function LiveWalletVault({
             pending: true,
             walletAddress: connectedAddrRef.current,
             walletLabel: connected?.name ?? 'connected wallet',
+            withdrawRecipient: mode === 'withdraw' ? (withdrawRecipient.trim() || undefined) : undefined,
             summary:
               'Gateway broadcast outcome is pending confirmation on Solana. Check Solscan and click Sync RPC before retrying so you do not resubmit the same spend.',
           })
@@ -6487,7 +7139,13 @@ export function LiveWalletVault({
    */
   const handleBatchMergeNotes = async (
     mintStr: string,
-    opts?: { allowWhileBusy?: boolean; keepBusyOnSuccess?: boolean; overrideNotes?: readonly OwnedNote[] },
+    opts?: {
+      allowWhileBusy?: boolean
+      keepBusyOnSuccess?: boolean
+      overrideNotes?: readonly OwnedNote[]
+      excludeNote?: OwnedNote | null
+      targetAmount?: bigint
+    },
   ): Promise<OwnedNote[] | null> => {
     if (isWatchOnly) {
       setErrorMsg('Watch-only Mode 2 vault has zero spend authority and cannot consolidate notes.')
@@ -6495,10 +7153,27 @@ export function LiveWalletVault({
     }
     if ((!opts?.allowWhileBusy && busy) || connecting || !keys || !store) return null
     const sourceNotes = opts?.overrideNotes ?? unspentNotes
-    const candidates = sourceNotes
-      .filter((n) => base58Encode(n.mint) === mintStr)
+    const allSameMintNotes = sourceNotes.filter((n) => base58Encode(n.mint) === mintStr)
+    const effectiveExcludeNote =
+      opts?.excludeNote !== undefined
+        ? opts.excludeNote
+        : mintStr === activeMintStr
+          ? manualPreferredNote
+          : null
+    const excludedKey = effectiveExcludeNote ? noteKey(effectiveExcludeNote) : null
+    const candidates = allSameMintNotes
+      .filter((n) => !excludedKey || noteKey(n) !== excludedKey)
       .sort((a, b) => (a.amount < b.amount ? -1 : a.amount > b.amount ? 1 : 0))
-    if (candidates.length < 2) return null
+    if (candidates.length < 2) {
+      if (opts?.allowWhileBusy) {
+        throw new Error(
+          excludedKey
+            ? 'At least 2 non-pinned notes are required to consolidate while keeping your pinned note intact.'
+            : 'At least 2 notes are required to consolidate.',
+        )
+      }
+      return null
+    }
 
     const info = getTokenMeta(mintStr)
     const mintBytes = base58Decode(mintStr)
@@ -6538,10 +7213,6 @@ export function LiveWalletVault({
             : 'Pool #0 is currently paused; note consolidation is disabled',
         )
       }
-      const activeLanes = snap.activeLanes ?? 0
-      if (!Number.isInteger(activeLanes) || activeLanes <= 0) {
-        throw new Error(`Pool #0 has no active lanes on ${targetCluster} yet`)
-      }
       let decimals = info.decimals
 
       const relayClient = createRelayClient(relayUrl)
@@ -6550,7 +7221,6 @@ export function LiveWalletVault({
       let feeShieldedAddr: string | null = null
       let candidateMaxBatch = Math.min(
         MAX_PARALLEL_MERGE_IXS,
-        activeLanes,
         Math.floor(candidates.length / 2),
       )
       let initialQuotedOutputs = candidateMaxBatch > 1 ? 2 : 3
@@ -6608,9 +7278,11 @@ export function LiveWalletVault({
         if (batchTransferMode.kind === 'fvk_quote') {
           const fq = await relayClient.getFeeQuote({
             cluster: targetCluster,
+            poolId: 0,
             op: 'transfer',
             mint: mintStr,
             outputCount: initialQuotedOutputs,
+            kemCount: 1,
             omitNf1: false,
             relayerPubkey: payerPubkey,
           })
@@ -6655,14 +7327,46 @@ export function LiveWalletVault({
         return pairs
       }
 
+      const selectMergePairs = (
+        feePerIx: bigint,
+        maxPairs: number,
+      ): { ready: boolean; pairs: Array<[OwnedNote, OwnedNote]> } => {
+        if (opts?.targetAmount !== undefined) {
+          const plan = planMultiNoteSpend(allSameMintNotes, opts.targetAmount, {
+            strategy: economyMode ? 'economy' : 'privacy_consolidate',
+            preferredNote: opts.excludeNote ?? null,
+            stableBundleIndex,
+            maxBatchPairs: maxPairs,
+            consolidationFeePerTx: feePerIx,
+          })
+          if (plan.status === 'ready') {
+            return { ready: true, pairs: [] }
+          }
+          if (plan.status === 'insufficient_balance') {
+            throw new Error(
+              `Insufficient ${info.symbol} balance after consolidation fees (${formatUnits(feePerIx, decimals)} ${info.symbol} per merge; deficit ${formatUnits(plan.deficit, decimals)} ${info.symbol}). Re-enter a lower amount or click Max.`,
+            )
+          }
+          return { ready: false, pairs: plan.mergePairs }
+        }
+        return { ready: false, pairs: buildValidPairs(feePerIx, maxPairs) }
+      }
+
       let effectiveShieldedFee = useRelayer && feeShieldedAddr ? relayerFeePerIx : 0n
-      // Legacy relays and hybrid/onchain gateways require self-paying fees for multi-ix batches;
-      // standalone `free`/`offchain` Gateways advertising `batch-private` accept multi-ix zero-fee batches.
+      // Each paid consolidation merge attaches a 1,120 B X-Wing cm2 fee capsule; 2 paid merges
+      // exceed Solana Tx v1's 4,096 B wire ceiling (~4,182 B), so paid merges execute 1 pair per tx.
+      // Sponsored / direct merges carry 0 KEM capsules and pack up to 2 merges per Tx v1 cleanly.
       const maxBatch =
-        useRelayer && effectiveShieldedFee === 0n && !gatewayAllowsZeroFeeBatch
+        effectiveShieldedFee > 0n
           ? 1
-          : candidateMaxBatch
-      let validPairs = buildValidPairs(effectiveShieldedFee, maxBatch)
+          : useRelayer && !gatewayAllowsZeroFeeBatch
+            ? 1
+            : candidateMaxBatch
+      let selectedPlan = selectMergePairs(effectiveShieldedFee, maxBatch)
+      if (selectedPlan.ready) {
+        return allSameMintNotes
+      }
+      let validPairs = selectedPlan.pairs
       if (validPairs.length === 0) {
         throw new Error(
           `No ${info.symbol} note pair exceeds the gateway fee (${formatUnits(effectiveShieldedFee, decimals)} ${info.symbol}).`,
@@ -6675,9 +7379,11 @@ export function LiveWalletVault({
       if (useRelayer && feeShieldedAddr && validPairs.length === 1 && initialQuotedOutputs !== 3) {
         const fq3 = await relayClient.getFeeQuote({
           cluster: targetCluster,
+          poolId: 0,
           op: 'transfer',
           mint: mintStr,
           outputCount: 3,
+          kemCount: 1,
           omitNf1: false,
           relayerPubkey: payerPubkey,
         })
@@ -6688,7 +7394,11 @@ export function LiveWalletVault({
         relayerFeePerIx = BigInt(fq3.relayerFee || '0')
         feeShieldedAddr = fq3.feeShieldedAddress
         effectiveShieldedFee = feeShieldedAddr ? relayerFeePerIx : 0n
-        validPairs = buildValidPairs(effectiveShieldedFee, 1)
+        selectedPlan = selectMergePairs(effectiveShieldedFee, 1)
+        if (selectedPlan.ready) {
+          return allSameMintNotes
+        }
+        validPairs = selectedPlan.pairs
         if (validPairs.length === 0) {
           throw new Error(
             `No ${info.symbol} note pair exceeds the gateway fee (${formatUnits(effectiveShieldedFee, decimals)} ${info.symbol}).`,
@@ -6744,118 +7454,98 @@ export function LiveWalletVault({
         singleMergeFallbackNote ??
           `Consolidating ${activeInputs.length} ${info.symbol} notes via ${validPairs.length} parallel 2-to-1 ${validPairs.length === 1 ? 'merge' : 'merges'}…`,
       )
-      const {
-        history: rootHistory,
-        snapshot: rootSnapshot,
-        witnessFetcher,
-      } = await fetchRootSnapshotForNotes(targetCluster, activeInputs)
+      const { treeRaw, tree: initialTree, rootHistory } = await fetchLiveTreeAndRoots(
+        targetCluster,
+        activeInputs,
+      )
       if (!isPreSubmitActive()) return null
 
-      const witnessBatch = await buildLocalOrRpcWitnesses({
+      const witnessBatch = buildLocalWitnesses({
         activeStore: store,
-        fetcher: witnessFetcher,
-        history: rootHistory,
-        snapshot: rootSnapshot,
+        treeRaw,
+        rootHistory,
         inputNotes: activeInputs,
       })
 
-      // Assign distinct random output lanes so every merge in the batch updates disjoint lane pages
-      const outLaneIds = pickDistinctRandomLanes(activeLanes, validPairs.length)
+      const fvk = exportFullViewingKey(keys)
       const assetId = deriveAssetId(mintBytes)
-
       const builtMerges: Array<{
         ix: AudrenInstruction
-        outLaneId: number
-        outNextLeaf: bigint
-        outNfCount: bigint
-        outSubSeq: bigint
-        outRootSeq: bigint
-        outMemoSeq: bigint
-        outNfSeq: bigint
-        nextSubSeq: bigint | null
-        nextRootSeq: bigint | null
-        nextMemoSeq: bigint | null
-        nextNfSeq: bigint | null
+        treeSnap: TreeState
+        numKems: number
       }> = []
 
+      let curTree: TreeState = { ...initialTree, digits: new Uint8Array(initialTree.digits) }
       let totalProverMs = 0
       let totalMergedOut = 0n
+
+      try {
+      const fullFeeRec =
+        effectiveShieldedFee > 0n && feeShieldedAddr
+          ? await resolveFullRecipientAddress(
+              feeShieldedAddr,
+              keys.nkBytes,
+              fetcher,
+              `${targetCluster}:${keys.address}`,
+            )
+          : null
+      if (!isPreSubmitActive()) return null
 
       for (let k = 0; k < validPairs.length; k++) {
         const [noteA, noteB] = validPairs[k]!
         const pathA = witnessBatch.paths[2 * k]!
         const pathB = witnessBatch.paths[2 * k + 1]!
-        const outLaneId = outLaneIds[k]!
-        const outLane = snap.lanes?.[outLaneId]
-        if (!outLane) {
-          throw new Error(`Pool #0 lane #${outLaneId} state is unavailable; retry in a moment`)
-        }
-        const outNextLeaf = BigInt(outLane.nextLeaf)
-        const outNfCount = BigInt(outLane.nfCount)
-
-        const roll = computePageRollovers({
-          leafCount: outNextLeaf,
-          outputCount: mergeOutputCount,
-          nfCount: outNfCount,
-          spentNullifiers: 2,
-        })
-        const outSubSeq = BigInt(roll.outSubSeq)
-        const outRootSeq = BigInt(roll.outRootSeq)
-        const outMemoSeq = BigInt(roll.outMemoSeq)
-        const outNfSeq = BigInt(roll.nfPageSeq)
-        const nextSubSeq = roll.nextSubSeq !== undefined ? BigInt(roll.nextSubSeq) : null
-        const nextRootSeq = roll.nextRootSeq !== undefined ? BigInt(roll.nextRootSeq) : null
-        const nextMemoSeq = roll.nextMemoSeq !== undefined ? BigInt(roll.nextMemoSeq) : null
-        const nextNfSeq = roll.nextNfSeq !== undefined ? BigInt(roll.nextNfSeq) : null
 
         const mergedAmount = noteA.amount + noteB.amount - effectiveShieldedFee
         totalMergedOut += mergedAmount
 
-        const mSelf = encryptSelfNoteMemo(
-          keys.nkBytes,
-          crypto.getRandomValues(new Uint8Array(32)),
-          mergedAmount,
-          mintBytes,
-        )
-        const selfOwner = deriveStealthOwner(keys.spendPk, mSelf.tweak)
-        const pad1 = isMultiIxBatch ? null : createZeroDummyOutput(assetId, mintBytes)
-        const out1Witness = pad1 ? pad1.witness : dummyOutputWitness(assetId, randomFr())
+        const mSelf = encryptSelfNoteMemo(fvk, mergedAmount, mintBytes)
+        const pad1 = isMultiIxBatch ? null : createZeroDummyOutput(fvk, assetId, mintBytes)
+        const out1Witness = pad1 ? pad1.witness : dummyOutputWitness(assetId)
 
         let out2Witness: JoinSplitOutputWitness
         let out2Memo: Uint8Array
-        if (effectiveShieldedFee > 0n && feeShieldedAddr) {
-          const feeRec = parseAudrenAddress(feeShieldedAddr)
-          const mFee = encryptNoteMemo(
-            feeRec.viewPk,
-            crypto.getRandomValues(new Uint8Array(32)),
-            effectiveShieldedFee,
-            mintBytes,
-          )
+        let feeKemCt: Uint8Array | null = null
+        if (effectiveShieldedFee > 0n && fullFeeRec) {
+          const mFee = encryptNoteMemo(fullFeeRec, effectiveShieldedFee, mintBytes)
           out2Witness = {
-            stealthOwner: deriveStealthOwner(frFromBeBytesStrict(feeRec.spendPk), mFee.tweak),
+            isActive: true,
+            stealthOwner: frFromBeBytesStrict(mFee.stealthOwner),
             assetId,
             amount: effectiveShieldedFee,
-            blinding: mFee.blinding,
+            blinding: frFromBeBytesStrict(mFee.blinding),
           }
-          out2Memo = mFee.memo
+          out2Memo = mFee.memoEntry
+          feeKemCt = mFee.kemCt
         } else {
-          const pad2 = createZeroDummyOutput(assetId, mintBytes)
+          const pad2 = createZeroDummyOutput(fvk, assetId, mintBytes)
           out2Witness = pad2.witness
           out2Memo = pad2.memo
         }
 
-        const memosConcat = pad1
-          ? concatBytes(mSelf.memo, pad1.memo, out2Memo)
-          : concatBytes(mSelf.memo, out2Memo)
+        const mergeMemos = pad1
+          ? [mSelf.memoEntry, pad1.memo, out2Memo]
+          : [mSelf.memoEntry, out2Memo]
+        const mergeKemCts = feeKemCt ? [feeKemCt] : []
+        const mergeKemMask = feeKemCt ? 0b100 : 0
+        const memosConcat = concatBytes(...mergeMemos)
+
+        const roll = computePageRollovers({
+          tree: curTree,
+          numBundles: 1,
+          numSiblings: 1,
+          numMemos: mergeOutputCount,
+          numKems: mergeKemCts.length,
+          numNfs: 2,
+        })
+
         const ctxHash = computeTransactCtxHash({
           poolId: 0,
           vkId: VK_ID_DEFAULT,
-          outLaneId,
           outputMask: mergeOutputMask,
+          kemMask: mergeKemMask,
           assetMode: ASSET_MODE_PRIVATE,
           unwrapWsol: false,
-          recipient: null,
-          relayerFeeRecipient: null,
           publicAssetId: new Uint8Array(32),
           publicAmountOut: 0n,
           relayerFeeAmount: 0n,
@@ -6867,7 +7557,7 @@ export function LiveWalletVault({
           `Proving merge ${k + 1} of ${validPairs.length} in Web Worker…`,
         )
         const { result, elapsedMs } = await proveJoinsplitInBrowser({
-          superRoot: witnessBatch.superRoot,
+          peaks: witnessBatch.peaksFr,
           txAssetId: assetId,
           publicAssetId: 0n,
           publicAmountOut: 0n,
@@ -6875,27 +7565,17 @@ export function LiveWalletVault({
           ctxHash,
           omitNf1: false,
           inputs: [
-            {
-              isDummy: false,
-              spendSk: keys.spendSk,
-              tweak: frFromBeBytesStrict(noteA.tweak),
-              assetId,
-              amount: noteA.amount,
-              blinding: frFromBeBytesStrict(noteA.blinding),
-              merklePath: pathA,
-            },
-            {
-              isDummy: false,
-              spendSk: keys.spendSk,
-              tweak: frFromBeBytesStrict(noteB.tweak),
-              assetId,
-              amount: noteB.amount,
-              blinding: frFromBeBytesStrict(noteB.blinding),
-              merklePath: pathB,
-            },
+            noteToInputWitness(noteA, pathA, keys.spendSk, assetId),
+            noteToInputWitness(noteB, pathB, keys.spendSk, assetId),
           ],
           outputs: [
-            { stealthOwner: selfOwner, assetId, amount: mergedAmount, blinding: mSelf.blinding },
+            {
+              isActive: true,
+              stealthOwner: frFromBeBytesStrict(mSelf.stealthOwner),
+              assetId,
+              amount: mergedAmount,
+              blinding: frFromBeBytesStrict(mSelf.blinding),
+            },
             out1Witness,
             out2Witness,
           ],
@@ -6905,14 +7585,10 @@ export function LiveWalletVault({
         const ix = buildTransactInstruction({
           poolId: 0,
           vkId: VK_ID_DEFAULT,
-          rootRingKind: witnessBatch.rootRingKind,
-          rootRingIdx: witnessBatch.rootRingIdx,
-          outLaneId,
-          outSubSeq,
-          outRootSeq,
-          outMemoSeq,
-          outNfSeq,
-          rollover: { nextSubSeq, nextMemoSeq, nextNfSeq },
+          outputMask: mergeOutputMask,
+          kemMask: mergeKemMask,
+          rootRingKind: witnessBatch.snapshot.ringKind,
+          rootRingIdx: witnessBatch.snapshot.ringIdx,
           payer: payerPubkey,
           proof192: result.proof192,
           nf0: result.nf0,
@@ -6920,32 +7596,59 @@ export function LiveWalletVault({
           cm0: result.cm0,
           cm1: result.cm1,
           cm2: result.cm2,
-          outputMask: mergeOutputMask,
-          assetMode: ASSET_MODE_PRIVATE,
-          unwrapWsol: false,
+          bInner: result.bInner,
           publicAmountOut: 0n,
           relayerFeeAmount: 0n,
-          memosBytes: memosConcat,
+          memos: mergeMemos,
+          kemCts: mergeKemCts,
+          bundleSeq: roll.bundleSeq,
+          siblingSeq: roll.siblingSeq,
+          subrootSeq: roll.subrootSeq,
+          memoSeq: roll.memoSeq,
+          nfPageSeq: roll.nfSeq,
+          kemSeq: mergeKemCts.length > 0 ? roll.kemSeq : null,
+          nextBundleSeq: roll.nextBundleSeq ?? null,
+          nextSiblingSeq: roll.nextSiblingSeq ?? null,
+          nextMemoSeq: roll.nextMemoSeq ?? null,
+          nextKemSeq: mergeKemCts.length > 0 ? (roll.nextKemSeq ?? null) : null,
+          nextNfSeq: roll.nextNfSeq ?? null,
         })
 
         builtMerges.push({
           ix,
-          outLaneId,
-          outNextLeaf,
-          outNfCount,
-          outSubSeq,
-          outRootSeq,
-          outMemoSeq,
-          outNfSeq,
-          nextSubSeq,
-          nextRootSeq,
-          nextMemoSeq,
-          nextNfSeq,
+          treeSnap: curTree,
+          numKems: mergeKemCts.length,
         })
+        // Advance local Regular Redundant Binary Forest & page cursors for subsequent atomic instructions.
+        const nextDigits = new Uint8Array(curTree.digits)
+        let nextSubrootCount = curTree.subrootCount
+        const lowestTwo = nextDigits.findIndex((d) => d === 2)
+        if (lowestTwo >= 0 && lowestTwo + 1 < nextDigits.length) {
+          nextDigits[lowestTwo] = 0
+          nextDigits[lowestTwo + 1] = (nextDigits[lowestTwo + 1] ?? 0) + 1
+          if (lowestTwo === 7) {
+            nextSubrootCount += 1n
+          }
+        }
+        nextDigits[0] = (nextDigits[0] ?? 0) + 1
+        curTree = {
+          ...curTree,
+          digits: nextDigits,
+          subrootCount: nextSubrootCount,
+          nextBundleIndex: curTree.nextBundleIndex + 1n,
+          nextSiblingIndex: curTree.nextSiblingIndex + 1n,
+          nextMemoIndex: curTree.nextMemoIndex + BigInt(mergeOutputCount),
+          nextKemIndex: curTree.nextKemIndex + BigInt(mergeKemCts.length),
+          nfCount: curTree.nfCount + 2n,
+        }
+      }
+      } finally {
+        zeroFvk(fvk)
       }
 
       let signature: string
       let mergePending = false
+      let mergePendingSummary: string | null = null
       if (useRelayer) {
         if (!isVaultActive()) return null
         const payloads: RelayInstructionPayload[] = builtMerges.map((m) => ({
@@ -6974,7 +7677,7 @@ export function LiveWalletVault({
                 computeUnitLimit: batchCuLimit,
               })
         signature = sub.signature
-        if (sub.status === 'sent_unconfirmed') {
+        if (sub.status !== 'confirmed') {
           mergePending = true
         }
       } else {
@@ -6994,25 +7697,19 @@ export function LiveWalletVault({
         const combinedSpecs: Array<{ ixs: AudrenInstruction[]; cuLimit: number; wire: Uint8Array }> = []
         const splitPreTxs: Uint8Array[] = []
         const splitMainSpecs: Array<{ ix: AudrenInstruction; cuLimit: number }> = []
+        let splitOpenPageCount = 0
+        let combinedOpenPageCount = 0
         for (const m of builtMerges) {
-          const openPagePreIxs = await ensureLanePagesPreIxs({
+          const openPagePreIxs = await ensurePoolPagesPreIxs({
             cluster: targetCluster,
             fetcher,
             payer: payerPubkey,
-            laneId: m.outLaneId,
-            nextLeaf: m.outNextLeaf,
-            nfCount: m.outNfCount,
-            numOutputs: mergeOutputCount,
+            tree: m.treeSnap,
+            numBundles: 1,
+            numSiblings: 1,
+            numMemos: mergeOutputCount,
+            numKems: m.numKems,
             numNfs: 2,
-            subSeq: m.outSubSeq,
-            rootSeq: m.outRootSeq,
-            memoSeq: m.outMemoSeq,
-            nfSeq: m.outNfSeq,
-            nextSubSeq: m.nextSubSeq,
-            nextRootSeq: m.nextRootSeq,
-            nextMemoSeq: m.nextMemoSeq,
-            nextNfSeq: m.nextNfSeq,
-            includeOutputs: true,
           })
           if (!isSessionActive()) return null
           const baseCu = recommendedTransactCuLimit({
@@ -7026,7 +7723,7 @@ export function LiveWalletVault({
             openPageCount: openPagePreIxs.length,
           })
           const combinedIxs = [...openPagePreIxs, m.ix]
-          const mergeWireCap = openPagePreIxs.length > 0 ? 1_050 : 1_200
+          const mergeWireCap = openPagePreIxs.length > 0 ? 3_800 : 3_950
           let combinedWire: Uint8Array | null = null
           if (countUniqueTransactionAccounts(connected.address, combinedIxs) <= 64) {
             try {
@@ -7045,6 +7742,7 @@ export function LiveWalletVault({
           }
           if (combinedWire) {
             combinedSpecs.push({ ixs: combinedIxs, cuLimit: combinedCu, wire: combinedWire })
+            combinedOpenPageCount += openPagePreIxs.length
           } else if (openPagePreIxs.length > 0) {
             const openWire = compileKitV0Transaction({
               feePayer: connected.address,
@@ -7062,14 +7760,21 @@ export function LiveWalletVault({
               computeUnitLimit: baseCu,
               lookupTables: pool0LookupTables,
             })
-            if (openWire.byteLength > 1_200 || probeMainWire.byteLength > 1_200) {
+            if (openWire.byteLength > 3_950 || probeMainWire.byteLength > 3_950) {
               throw new Error(
-                `Direct v0 merge transaction is ${Math.max(openWire.byteLength, probeMainWire.byteLength)} B (too large for Solana's 1,232 B v0 limit after wallet safety guards). Enable Gateway Relay (uses 4,096 B Transaction v1) to execute this consolidation.`,
+                `Direct merge transaction is ${Math.max(openWire.byteLength, probeMainWire.byteLength)} B (exceeds Solana Transaction v1 4,096 B limit). Enable Gateway Relay to execute this consolidation.`,
               )
             }
             splitPreTxs.push(openWire)
+            splitOpenPageCount += openPagePreIxs.length
             splitMainSpecs.push({ ix: m.ix, cuLimit: baseCu })
           } else {
+            const uniqueAccounts = countUniqueTransactionAccounts(connected.address, [m.ix])
+            if (uniqueAccounts > 64) {
+              throw new Error(
+                `Direct merge transaction #${combinedSpecs.length + splitMainSpecs.length + 1} requires ${uniqueAccounts} unique accounts (exceeds Solana's 64-account transaction limit). Enable Gateway Relay or consolidate fewer notes at once.`,
+              )
+            }
             const w = compileKitV0Transaction({
               feePayer: connected.address,
               recentBlockhash: bh.blockhash,
@@ -7079,14 +7784,15 @@ export function LiveWalletVault({
               lookupTables: pool0LookupTables,
             })
             throw new Error(
-              `Direct v0 merge transaction #${combinedSpecs.length + splitMainSpecs.length + 1} is ${w.byteLength} B (too large for Solana's 1,232 B v0 limit). Enable Gateway Relay (uses 4,096 B Transaction v1) to execute this consolidation.`,
+              `Direct merge transaction #${combinedSpecs.length + splitMainSpecs.length + 1} is ${w.byteLength} B (exceeds Solana Transaction v1 4,096 B limit). Enable Gateway Relay to execute this consolidation.`,
             )
           }
         }
         if (!isSessionActive()) return null
         if (splitPreTxs.length > 0) {
+          const splitCap = BigInt(splitOpenPageCount) * MAX_DIRECT_OPEN_PAGE_DEFICIT
           setStatusMsg(
-            `Step 1 of 2: Approve pool page setup (${splitPreTxs.length} ${splitPreTxs.length === 1 ? 'tx' : 'txs'}) in your wallet…`,
+            `Step 1 of 2: Approve pool page setup (${splitPreTxs.length} ${splitPreTxs.length === 1 ? 'tx' : 'txs'}, ${splitOpenPageCount} rollover ${splitOpenPageCount === 1 ? 'page' : 'pages'}, wallet shortfall cap up to ${formatUnitsExact(splitCap, 9)} SOL if RentVault is low) in your wallet…`,
           )
           const signedPre = await signCompiledTransactionsWithWallet(
             connected,
@@ -7140,8 +7846,11 @@ export function LiveWalletVault({
               }),
             ),
           ]
+          const step2CombinedCap = BigInt(combinedOpenPageCount) * MAX_DIRECT_OPEN_PAGE_DEFICIT
           setStatusMsg(
-            `Step 2 of 2: Waiting for wallet approval (${step2Txs.length} merge ${step2Txs.length === 1 ? 'tx' : 'txs'})…`,
+            combinedOpenPageCount > 0
+              ? `Step 2 of 2: Waiting for wallet approval (${step2Txs.length} merge ${step2Txs.length === 1 ? 'tx' : 'txs'} · includes ${combinedOpenPageCount} rollover ${combinedOpenPageCount === 1 ? 'page' : 'pages'}, wallet shortfall cap up to ${formatUnitsExact(step2CombinedCap, 9)} SOL if RentVault is low)…`
+              : `Step 2 of 2: Waiting for wallet approval (${step2Txs.length} merge ${step2Txs.length === 1 ? 'tx' : 'txs'})…`,
           )
           const signedMain = await signCompiledTransactionsWithWallet(
             connected,
@@ -7155,13 +7864,25 @@ export function LiveWalletVault({
               confirmedDirectTxs += 1
             },
           })
-          const last = sent[sent.length - 1]
-          if (!last) throw new Error('Broadcast returned no signature')
-          signature = last.signature
-          mergePending = sent.some((r) => Boolean(r.pending))
+          const firstPending = sent.find((r) => Boolean(r.pending))
+          const primary = firstPending ?? sent[sent.length - 1]
+          if (!primary) throw new Error('Broadcast returned no signature')
+          signature = primary.signature
+          mergePending = Boolean(firstPending)
+          if (mergePending) {
+            const pendingCount = sent.filter((r) => Boolean(r.pending)).length
+            const confirmedCount = sent.length - pendingCount
+            const sigPreview = sent.map((r) => shortHash(r.signature, 6, 4)).join(', ')
+            mergePendingSummary = `Consolidation batch submitted (${confirmedCount}/${sent.length} confirmed, ${pendingCount} pending confirmation: ${sigPreview}). Check Solscan and click Sync RPC before retrying.`
+          }
         } else {
           const combinedTxs = combinedSpecs.map((s) => s.wire)
-          setStatusMsg(`Waiting for wallet approval (${combinedTxs.length} merge ${combinedTxs.length === 1 ? 'tx' : 'txs'})…`)
+          const combinedCap = BigInt(combinedOpenPageCount) * MAX_DIRECT_OPEN_PAGE_DEFICIT
+          setStatusMsg(
+            combinedOpenPageCount > 0
+              ? `Waiting for wallet approval (${combinedTxs.length} merge ${combinedTxs.length === 1 ? 'tx' : 'txs'} · includes ${combinedOpenPageCount} rollover ${combinedOpenPageCount === 1 ? 'page' : 'pages'}, wallet shortfall cap up to ${formatUnitsExact(combinedCap, 9)} SOL if RentVault is low)…`
+              : `Waiting for wallet approval (${combinedTxs.length} merge ${combinedTxs.length === 1 ? 'tx' : 'txs'})…`,
+          )
           const signed = await signCompiledTransactionsWithWallet(
             connected,
             targetCluster,
@@ -7178,10 +7899,17 @@ export function LiveWalletVault({
               confirmedDirectTxs += 1
             },
           })
-          const last = sent[sent.length - 1]
-          if (!last) throw new Error('Broadcast returned no signature')
-          signature = last.signature
-          mergePending = sent.some((r) => Boolean(r.pending))
+          const firstPending = sent.find((r) => Boolean(r.pending))
+          const primary = firstPending ?? sent[sent.length - 1]
+          if (!primary) throw new Error('Broadcast returned no signature')
+          signature = primary.signature
+          mergePending = Boolean(firstPending)
+          if (mergePending) {
+            const pendingCount = sent.filter((r) => Boolean(r.pending)).length
+            const confirmedCount = sent.length - pendingCount
+            const sigPreview = sent.map((r) => shortHash(r.signature, 6, 4)).join(', ')
+            mergePendingSummary = `Consolidation batch submitted (${confirmedCount}/${sent.length} confirmed, ${pendingCount} pending confirmation: ${sigPreview}). Check Solscan and click Sync RPC before retrying.`
+          }
         }
       }
 
@@ -7196,8 +7924,8 @@ export function LiveWalletVault({
       setLastReceipt({
         kind:
           builtMerges.length > 1
-            ? `Transact Batched Merge (${builtMerges.length}x 2->1 · Tag 5)`
-            : 'Transact Note Merge 2->1 (Tag 5)',
+            ? `Transact Batched Merge (${builtMerges.length}x 2->1 · 0x14)`
+            : 'Transact Note Merge 2->1 (0x14)',
         category: 'merge',
         signature,
         cluster: targetCluster,
@@ -7208,7 +7936,8 @@ export function LiveWalletVault({
         walletAddress: connectedAddrRef.current,
         walletLabel: connected?.name ?? 'connected wallet',
         summary: mergePending
-          ? 'Consolidation submitted to Solana; confirmation timed out at the proxy. Check Solscan and click Sync RPC before retrying.'
+          ? mergePendingSummary ??
+            'Consolidation submitted to Solana; confirmation timed out at the proxy. Check Solscan and click Sync RPC before retrying.'
           : `Consolidated ${activeInputs.length} ${info.symbol} notes into ${builtMerges.length} (${formatMintBalance(totalMergedOut, info)})${useRelayer && builtMerges.length > 1 ? ' in 1 Transaction v1' : ''}`,
       })
       setStatusMsg(
@@ -7224,7 +7953,22 @@ export function LiveWalletVault({
         .filter((n) => base58Encode(n.mint) === mintStr)
       return mergePending ? null : freshMintNotes
     } catch (err) {
-      if (confirmedDirectTxs > 0 && isVaultActive()) {
+      if (err instanceof PartialBatchSendError && err.results.length > 0 && isVaultActive()) {
+        const priorSigs = err.results.map((r) => shortHash(r.signature, 6, 4)).join(', ')
+        const lastSubmitted = err.results[err.results.length - 1]!
+        setLastReceipt({
+          kind: 'Transact Batched Merge · Partial (0x14)',
+          category: 'merge',
+          signature: lastSubmitted.signature,
+          cluster: targetCluster,
+          relayed: false,
+          pending: err.results.some((r) => Boolean(r.pending)),
+          walletAddress: connectedAddrRef.current,
+          walletLabel: connected?.name ?? 'connected wallet',
+          summary: `Partial consolidation batch: ${err.results.length} tx(s) submitted (${priorSigs}) before tx #${err.failedIndex + 1} failed. Syncing private balance before any retry.`,
+        })
+      }
+      if ((confirmedDirectTxs > 0 || err instanceof PartialBatchSendError) && isVaultActive()) {
         await syncVault(keys, targetCluster, store, walletScope).catch(() => {})
         if (isVaultActive()) {
           await refreshPoolAndBalances(targetCluster, connectedAddrRef.current).catch(() => {})
@@ -7233,7 +7977,7 @@ export function LiveWalletVault({
       if (useRelayer || broadcastStarted ? isVaultActive() : isSessionActive()) {
         if (err instanceof AudrenGatewayError && err.code === 'BROADCAST_AMBIGUOUS' && err.signature) {
           setLastReceipt({
-            kind: 'Transact Note Merge (Tag 5)',
+            kind: 'Transact Note Merge (0x14)',
             category: 'merge',
             signature: err.signature,
             cluster: targetCluster,
@@ -7336,10 +8080,6 @@ export function LiveWalletVault({
             ? 'Pool #0 is hard-frozen; shielded swaps are disabled'
             : 'Pool #0 is currently paused; shielded swaps are disabled',
         )
-      }
-      const activeLanes = snap.activeLanes ?? 0
-      if (!Number.isInteger(activeLanes) || activeLanes <= 0) {
-        throw new Error(`Pool #0 has no active lanes on ${targetCluster} yet`)
       }
       if (!useRelayer && (snap.currentEpoch == null || !/^\d+$/.test(snap.currentEpoch))) {
         throw new Error('Pool #0 snapshot is missing currentEpoch; retry to read live Token-2022 fees')
@@ -7445,10 +8185,15 @@ export function LiveWalletVault({
         throw new Error(`Invalid swap input amount (max ${formatUnits(workingMaxPair, inDec)} ${inSym})`)
       }
 
+      if (manualNoteKey && !manualPreferredNote) {
+        throw new Error(
+          'Pinned note is no longer unspent on-chain. Switch UTXO note selection back to Automatic before swapping.',
+        )
+      }
       let inputNotes = selectInputNotesForMint(workingNotes, amountIn, {
         economyMode,
         preferredNote: manualPreferredNote,
-        stableLaneCounts,
+        stableBundleIndex,
       })
       if (!inputNotes) {
         throw new Error(
@@ -7871,7 +8616,7 @@ export function LiveWalletVault({
               const expanded = selectInputNotesForMint(workingNotes, requiredWithFee, {
                 economyMode,
                 preferredNote: manualPreferredNote,
-                stableLaneCounts,
+                stableBundleIndex,
               })
               if (!expanded) {
                 throw new Error(
@@ -8063,28 +8808,18 @@ export function LiveWalletVault({
       }
       const minOut = netMinOut
 
-      const {
-        history: rootHistory,
-        snapshot: rootSnapshot,
-        witnessFetcher,
-      } = await fetchRootSnapshotForNotes(targetCluster, inputNotes)
-      const witnessBatch = await buildLocalOrRpcWitnesses({
+      const { treeRaw, tree: liveTree, rootHistory } = await fetchLiveTreeAndRoots(
+        targetCluster,
+        inputNotes,
+      )
+      const witnessBatch = buildLocalWitnesses({
         activeStore: store,
-        fetcher: witnessFetcher,
-        history: rootHistory,
-        snapshot: rootSnapshot,
+        treeRaw,
+        rootHistory,
         inputNotes,
       })
-      const superRoot = witnessBatch.superRoot
 
-      const outLaneId = pickRandomLaneId(activeLanes)
-      const outLane = snap.lanes?.[outLaneId]
-      if (!outLane) {
-        throw new Error(`Pool #0 lane #${outLaneId} state is unavailable; retry in a moment`)
-      }
-      const outNextLeaf = BigInt(outLane.nextLeaf)
-      const outNfCount = BigInt(outLane.nfCount)
-
+      const fvk = exportFullViewingKey(keys)
       const assetIn = deriveAssetId(inMintBytes)
       const outMintBytes = base58Decode(swapOutMint)
       const assetOut = deriveAssetId(outMintBytes)
@@ -8098,98 +8833,102 @@ export function LiveWalletVault({
       }
 
       const outputs: [JoinSplitOutputWitness, JoinSplitOutputWitness, JoinSplitOutputWitness] = [
-        dummyOutputWitness(assetIn, randomFr()),
-        dummyOutputWitness(assetIn, randomFr()),
-        dummyOutputWitness(assetIn, randomFr()),
+        dummyOutputWitness(assetIn),
+        dummyOutputWitness(assetIn),
+        dummyOutputWitness(assetIn),
       ]
-      let changeMemos: Uint8Array = new Uint8Array(0)
+      const changeMemosArr: Uint8Array[] = []
       let changeMask = 0
-      if (changeAmt > 0n) {
-        const mCh = encryptSelfNoteMemo(keys.nkBytes, crypto.getRandomValues(new Uint8Array(32)), changeAmt, inMintBytes)
-        const chOwner = deriveStealthOwner(keys.spendPk, mCh.tweak)
-        outputs[0] = { stealthOwner: chOwner, assetId: assetIn, amount: changeAmt, blinding: mCh.blinding }
-        changeMask = 1
-        changeMemos = mCh.memo
-      } else if (!economyMode) {
-        const padCh = createZeroDummyOutput(assetIn, inMintBytes)
-        outputs[0] = padCh.witness
-        changeMask = 1
-        changeMemos = padCh.memo
+      let dyn: ReturnType<typeof prepareDynamicSelfNoteMemo>
+      try {
+        if (changeAmt > 0n) {
+          const mCh = encryptSelfNoteMemo(fvk, changeAmt, inMintBytes)
+          outputs[0] = {
+            isActive: true,
+            stealthOwner: frFromBeBytesStrict(mCh.stealthOwner),
+            assetId: assetIn,
+            amount: changeAmt,
+            blinding: frFromBeBytesStrict(mCh.blinding),
+          }
+          changeMask = 1
+          changeMemosArr.push(mCh.memoEntry)
+        } else if (!economyMode) {
+          const padCh = createZeroDummyOutput(fvk, assetIn, inMintBytes)
+          outputs[0] = padCh.witness
+          changeMask = 1
+          changeMemosArr.push(padCh.memo)
+        }
+        dyn = prepareDynamicSelfNoteMemo(fvk)
+      } finally {
+        zeroFvk(fvk)
       }
+      const changeMemos = concatBytes(...changeMemosArr)
 
       const roll = computePageRollovers({
-        leafCount: outNextLeaf,
-        outputCount: 1 + popcount3(changeMask),
-        nfCount: outNfCount,
-        spentNullifiers: omitNf1 ? 1 : 2,
+        tree: liveTree,
+        numBundles: 1,
+        numSiblings: 1,
+        numMemos: 1 + popcount3(changeMask),
+        numKems: 0,
+        numNfs: omitNf1 ? 1 : 2,
       })
-      const outSubSeq = BigInt(roll.outSubSeq)
-      const outRootSeq = BigInt(roll.outRootSeq)
-      const outMemoSeq = BigInt(roll.outMemoSeq)
-      const outNfSeq = BigInt(roll.nfPageSeq)
-      const nextSubSeq = roll.nextSubSeq !== undefined ? BigInt(roll.nextSubSeq) : null
-      const nextRootSeq = roll.nextRootSeq !== undefined ? BigInt(roll.nextRootSeq) : null
-      const nextMemoSeq = roll.nextMemoSeq !== undefined ? BigInt(roll.nextMemoSeq) : null
-      const nextNfSeq = roll.nextNfSeq !== undefined ? BigInt(roll.nextNfSeq) : null
 
-      const dyn = prepareDynamicSelfNoteMemo(keys.nkBytes, crypto.getRandomValues(new Uint8Array(32)))
-      const outStealthOwner = deriveStealthOwner(keys.spendPk, dyn.tweak)
+      const rfdBlindingBytes = deriveRefundBlinding(dyn.blinding)
 
       const ctxHash = computeExecCtxHash({
         poolId: 0,
         vkId: VK_ID_DEFAULT,
-        outLaneId,
         escrowShard,
         changeMask,
-        feeOnOutput: effectiveFeeOnOutput,
+        options: { feeOnOutput: effectiveFeeOnOutput },
         assetIn: frToBeBytes(assetIn),
         amountIn,
         relayerFeeAmount,
-        relayerFeeRecipient: relayerFeeAmount > 0n ? relayerFeeRecipient : null,
+        relayerFeeKey: relayerFeeAmount > 0n && relayerFeeRecipient ? relayerFeeRecipient : undefined,
         assetOut: frToBeBytes(assetOut),
         minAmountOut: minOut,
-        routerProg,
+        routerProgram: routerProg,
         routerAccounts,
-        payer: payerPubkey,
-        escrowInAta: inEscrowAta,
-        escrowOutAta: outEscrowAta,
-        vaultInAta: inVaultAta,
-        vaultOutAta: outVaultAta,
-        extraWritablePubkeys,
-        outStealthOwner: frToBeBytes(outStealthOwner),
-        outBlinding: frToBeBytes(dyn.blinding),
-        dynMemoHead: dyn.dynHead34,
-        dynMemoMask: dyn.dynMask72,
+        writableCtx: {
+          payer: payerPubkey,
+          escrowInAta: inEscrowAta,
+          escrowOutAta: outEscrowAta,
+          vaultInAta: inVaultAta,
+          vaultOutAta: outVaultAta,
+          extraWritable: extraWritablePubkeys,
+        },
+        outStealthOwner: dyn.stealthOwner,
+        outBlinding: dyn.blinding,
+        rfdBlinding: rfdBlindingBytes,
+        dynMemoHead: dyn.dynMemoHead,
+        dynMask72: dyn.dynMask72,
         routerIxData,
         changeMemos,
       })
 
-      const buildSwapInput = (note: OwnedNote, path: MerklePath4Ary): JoinSplitInputWitness => ({
-        isDummy: false,
-        spendSk: keys.spendSk,
-        tweak: frFromBeBytesStrict(note.tweak),
-        assetId: assetIn,
-        amount: note.amount,
-        blinding: frFromBeBytesStrict(note.blinding),
-        merklePath: path,
-      })
       const swapInputs: [JoinSplitInputWitness, JoinSplitInputWitness] = [
-        buildSwapInput(inputNotes[0]!, witnessBatch.paths[0]!),
+        noteToInputWitness(inputNotes[0]!, witnessBatch.paths[0]!, keys.spendSk, assetIn),
         inputNotes[1]
-          ? buildSwapInput(inputNotes[1]!, witnessBatch.paths[1]!)
+          ? noteToInputWitness(inputNotes[1]!, witnessBatch.paths[1]!, keys.spendSk, assetIn)
           : dummyInputWitness(keys.spendSk, assetIn, randomFr()),
       ]
 
       if (!isPreSubmitActive()) return
-      setStatusMsg('Generating 192-byte BN254 Groth16 proof in Web Worker…')
+      setStatusMsg('Generating 192-byte BLS12-381 Groth16 proof in Web Worker…')
       const { result, elapsedMs } = await proveJoinsplitInBrowser({
-        superRoot,
+        peaks: witnessBatch.peaksFr,
         txAssetId: assetIn,
         publicAssetId: assetIn,
         publicAmountOut: amountIn,
         relayerFeeAmount: inFee,
         ctxHash,
         omitNf1,
+        execParams: {
+          outAssetId: assetOut,
+          outStealthOwner: frFromBeBytesStrict(dyn.stealthOwner),
+          outBlinding: frFromBeBytesStrict(dyn.blinding),
+          rfdBlinding: frFromBeBytesStrict(rfdBlindingBytes),
+        },
         inputs: swapInputs,
         outputs,
       })
@@ -8198,49 +8937,50 @@ export function LiveWalletVault({
       const ix = buildExecViaEscrowInstruction({
         poolId: 0,
         vkId: VK_ID_DEFAULT,
-        rootRingKind: witnessBatch.rootRingKind,
-        rootRingIdx: witnessBatch.rootRingIdx,
-        outLaneId,
         escrowShard,
-        outSubSeq,
-        outRootSeq,
-        outMemoSeq,
-        outNfSeq,
-        rollover: { nextSubSeq, nextMemoSeq, nextNfSeq },
+        changeMask,
+        options: { feeOnOutput: effectiveFeeOnOutput },
+        rootRingKind: witnessBatch.snapshot.ringKind,
+        rootRingIdx: witnessBatch.snapshot.ringIdx,
         payer: payerPubkey,
         proof192: result.proof192,
         nf0: result.nf0,
         nf1: result.nf1,
         cm0: result.cm0,
         cm1: result.cm1,
-        cm2: result.cm2,
-        changeMask,
-        feeOnOutput: effectiveFeeOnOutput,
+        execPre: result.execPre,
+        outPre: result.outPre,
+        rfdPre: result.rfdPre,
         amountIn,
-        relayerFeeAmount,
         minAmountOut: minOut,
-        outStealthOwner: frToBeBytes(outStealthOwner),
-        outBlinding: frToBeBytes(dyn.blinding),
-        dynMemoHead: dyn.dynHead34,
-        dynMemoMask: dyn.dynMask72,
-        changeMemos,
-        routerProg,
-        routerAccounts,
-        extraWritablePubkeys,
+        relayerFeeAmount,
+        outStealthOwner: dyn.stealthOwner,
+        outBlinding: dyn.blinding,
+        dynMemoHead: dyn.dynMemoHead,
+        dynMask72: dyn.dynMask72,
+        routerProgram: routerProg,
         routerIxData,
-        inLeg: {
-          mint: inMintStr,
-          vaultAta: inVaultAta,
-          escrowAta: inEscrowAta,
-          tokenProgram: inTokenProgram,
-        },
-        outLeg: {
-          mint: swapOutMint,
-          vaultAta: outVaultAta,
-          escrowAta: outEscrowAta,
-          tokenProgram: outTokenProgram,
-        },
-        relayerFeeRecipient: relayerFeeAmount > 0n ? relayerFeeRecipient : null,
+        routerAccounts,
+        changeMemos: changeMemosArr,
+        mintIn: inMintStr,
+        vaultInAta: inVaultAta,
+        escrowInSlot: inEscrowAta,
+        tokenProgIn: inTokenProgram,
+        feeInAta: !effectiveFeeOnOutput && relayerFeeAmount > 0n ? relayerFeeRecipient : null,
+        mintOut: swapOutMint,
+        vaultOutAta: outVaultAta,
+        escrowOutSlot: outEscrowAta,
+        tokenProgOut: outTokenProgram,
+        feeOutAta: effectiveFeeOnOutput && relayerFeeAmount > 0n ? relayerFeeRecipient : null,
+        bundleSeq: roll.bundleSeq,
+        siblingSeq: roll.siblingSeq,
+        subrootSeq: roll.subrootSeq,
+        memoSeq: roll.memoSeq,
+        nfPageSeq: roll.nfSeq,
+        nextBundleSeq: roll.nextBundleSeq ?? null,
+        nextSiblingSeq: roll.nextSiblingSeq ?? null,
+        nextMemoSeq: roll.nextMemoSeq ?? null,
+        nextNfSeq: roll.nextNfSeq ?? null,
       })
 
       const swapHeapSize =
@@ -8255,7 +8995,7 @@ export function LiveWalletVault({
       let swapPending = false
       if (useRelayer) {
         if (!isVaultActive()) return
-        setStatusMsg('Relaying ExecViaEscrow (Tag 6) via Transaction v1 (0x81)…')
+        setStatusMsg('Relaying ExecViaEscrow (0x15) via Transaction v1 (0x81)…')
         const sub = await relayClient.submitRelayedInstruction({
           cluster: targetCluster,
           instructionDataB64: toBase64(ix.data),
@@ -8265,28 +9005,20 @@ export function LiveWalletVault({
           ...(swapHeapSize !== undefined ? { heapSize: swapHeapSize } : {}),
         })
         signature = sub.signature
-        if (sub.status === 'sent_unconfirmed') {
+        if (sub.status !== 'confirmed') {
           swapPending = true
         }
       } else {
-        const openPagePreIxs = await ensureLanePagesPreIxs({
+        const openPagePreIxs = await ensurePoolPagesPreIxs({
           cluster: targetCluster,
           fetcher,
           payer: payerPubkey,
-          laneId: outLaneId,
-          nextLeaf: outNextLeaf,
-          nfCount: outNfCount,
-          numOutputs: 1 + popcount3(changeMask),
+          tree: liveTree,
+          numBundles: 1,
+          numSiblings: 1,
+          numMemos: 1 + popcount3(changeMask),
+          numKems: 0,
           numNfs: omitNf1 ? 1 : 2,
-          subSeq: outSubSeq,
-          rootSeq: outRootSeq,
-          memoSeq: outMemoSeq,
-          nfSeq: outNfSeq,
-          nextSubSeq,
-          nextRootSeq,
-          nextMemoSeq,
-          nextNfSeq,
-          includeOutputs: true,
         })
         if (!isSessionActive()) return
         const directAtaCandidates: Array<{
@@ -8335,8 +9067,13 @@ export function LiveWalletVault({
           1_400_000,
           baseCuLimit + openPagePreIxs.length * CU_LIMIT_OPEN_PAGE,
         )
+        const directOpenPageDeficitCap = BigInt(openPagePreIxs.length) * MAX_DIRECT_OPEN_PAGE_DEFICIT
         if (!isSessionActive()) return
-        setStatusMsg('Waiting for wallet approval…')
+        setStatusMsg(
+          openPagePreIxs.length > 0
+            ? `Waiting for wallet approval… Includes ${openPagePreIxs.length} rollover ${openPagePreIxs.length === 1 ? 'page' : 'pages'} (wallet shortfall cap up to ${formatUnitsExact(directOpenPageDeficitCap, 9)} SOL if RentVault is low).`
+            : 'Waiting for wallet approval…',
+        )
         const sent = await signAndBroadcastDirect({
           mainIxs: [ix],
           openPagePreIxs,
@@ -8367,7 +9104,7 @@ export function LiveWalletVault({
         }
       })()
       setLastReceipt({
-        kind: 'ExecViaEscrow Shielded Swap (Tag 6)',
+        kind: 'ExecViaEscrow Shielded Swap (0x15)',
         category: 'swap',
         signature,
         cluster: targetCluster,
@@ -8383,8 +9120,13 @@ export function LiveWalletVault({
           ? 'Swap submitted to Solana; confirmation timed out at the proxy. Check Solscan and click Sync RPC before retrying.'
           : `Swapped ${swapAmount} ${inSym} -> ${getTokenMeta(swapOutMint).symbol} via Escrow #${escrowShard} (${winningProvider})${inputNotes.length === 2 ? ' · 2-note consolidation' : ''}`,
       })
-      setSwapAmount('')
-      clearSwapQuoteState()
+      if (!swapPending) {
+        if (manualNoteKey && inputNotes.some((n) => noteKey(n) === manualNoteKey)) {
+          setManualNoteKey('')
+        }
+        setSwapAmount('')
+        clearSwapQuoteState()
+      }
       const nextShardCandidate = pickRandomEscrowShard(NUM_ESCROW_SHARDS)
       setSwapEscrowShard(
         nextShardCandidate === escrowShard
@@ -8403,7 +9145,7 @@ export function LiveWalletVault({
       if (useRelayer || broadcastStarted ? isVaultActive() : isSessionActive()) {
         if (err instanceof AudrenGatewayError && err.code === 'BROADCAST_AMBIGUOUS' && err.signature) {
           setLastReceipt({
-            kind: 'ExecViaEscrow Shielded Swap (Tag 6)',
+            kind: 'ExecViaEscrow Shielded Swap (0x15)',
             category: 'swap',
             signature: err.signature,
             cluster: targetCluster,
@@ -8447,10 +9189,16 @@ export function LiveWalletVault({
         .sort((a, b) => (a.amount > b.amount ? -1 : a.amount < b.amount ? 1 : 0)),
     [unspentNotes, kaminoInMint],
   )
-  const kaminoMaxPair = useMemo(
-    () => (kaminoNotes[0]?.amount ?? 0n) + (kaminoNotes[1]?.amount ?? 0n),
-    [kaminoNotes],
-  )
+  const kaminoPinnedKey = kaminoInMint === activeMintStr ? manualNoteKey : ''
+  const kaminoPreferredNote = kaminoInMint === activeMintStr ? manualPreferredNote : null
+  const kaminoMaxPair = useMemo(() => {
+    if (kaminoPinnedKey) {
+      if (!kaminoPreferredNote) return 0n
+      const largestOther = kaminoNotes.find((n) => noteKey(n) !== kaminoPinnedKey)
+      return kaminoPreferredNote.amount + (largestOther?.amount ?? 0n)
+    }
+    return (kaminoNotes[0]?.amount ?? 0n) + (kaminoNotes[1]?.amount ?? 0n)
+  }, [kaminoNotes, kaminoPinnedKey, kaminoPreferredNote])
   const kaminoTotal = useMemo(
     () => kaminoNotes.reduce((s, n) => s + n.amount, 0n),
     [kaminoNotes],
@@ -8458,7 +9206,7 @@ export function LiveWalletVault({
   const currentKaminoUnits = parseUnits(kaminoAmount.trim(), 6)
   const currentKaminoFeeKey =
     currentKaminoUnits && currentKaminoUnits > 0n
-      ? `${kaminoAction}|${currentKaminoUnits.toString()}|${kaminoEscrowShard}|${relayUrl}|${gatewayAuthEpoch}|${economyMode}`
+      ? `${kaminoAction}|${currentKaminoUnits.toString()}|${kaminoEscrowShard}|${relayUrl}|${gatewayAuthEpoch}|${economyMode}|${kaminoPinnedKey}`
       : ''
   const kaminoPreviewOmitNf1 = useMemo(() => {
     if (!economyMode) return false
@@ -8467,10 +9215,11 @@ export function LiveWalletVault({
     }
     const sel = selectInputNotesForMint(kaminoNotes, currentKaminoUnits, {
       economyMode,
-      stableLaneCounts,
+      preferredNote: kaminoPreferredNote,
+      stableBundleIndex,
     })
     return (sel?.length ?? Math.min(2, kaminoNotes.length)) <= 1
-  }, [economyMode, currentKaminoUnits, kaminoNotes, stableLaneCounts])
+  }, [economyMode, currentKaminoUnits, kaminoNotes, kaminoPreferredNote, stableBundleIndex])
   const activeKaminoFeePreview =
     useRelayer && kaminoFeePreview && currentKaminoFeeKey && kaminoFeePreview.key === currentKaminoFeeKey
       ? kaminoFeePreview
@@ -8498,6 +9247,8 @@ export function LiveWalletVault({
     targetAmount: bigint
     initialNotes: readonly OwnedNote[]
     actionLabel: string
+    preferredNote?: OwnedNote | null
+    requirePinnedNoteKey?: string
     preflightCheck?: () => Promise<void>
     runAction: (freshNotes: readonly OwnedNote[]) => Promise<void>
   }) => {
@@ -8506,10 +9257,16 @@ export function LiveWalletVault({
     setErrorMsg(null)
     let handedOff = false
     try {
+      if (params.requirePinnedNoteKey && !params.preferredNote) {
+        throw new Error(
+          'Pinned note is no longer unspent on-chain. Switch UTXO note selection back to Automatic before spending.',
+        )
+      }
       if (params.preflightCheck) {
-        setStatusMsg(`Checking gateway eligibility before consolidating for ${params.actionLabel}…`)
+        setStatusMsg(`Validating requirements before consolidating for ${params.actionLabel}…`)
         await params.preflightCheck()
       }
+      const pinnedNote = params.preferredNote ?? null
       let curNotes: readonly OwnedNote[] = params.initialNotes
       for (let round = 0; round < 3; round++) {
         const curTotal = curNotes.reduce((s, n) => s + n.amount, 0n)
@@ -8520,8 +9277,8 @@ export function LiveWalletVault({
         }
         const covered = selectInputNotesForMint(curNotes, params.targetAmount, {
           economyMode,
-          preferredNote: manualPreferredNote,
-          stableLaneCounts,
+          preferredNote: pinnedNote,
+          stableBundleIndex,
         })
         if (covered) break
         if (curNotes.length < 2) {
@@ -8534,6 +9291,8 @@ export function LiveWalletVault({
           allowWhileBusy: true,
           keepBusyOnSuccess: true,
           overrideNotes: curNotes,
+          excludeNote: pinnedNote,
+          targetAmount: params.targetAmount,
         })
         if (!nextNotes) {
           return
@@ -8548,8 +9307,8 @@ export function LiveWalletVault({
       }
       const finalCheck = selectInputNotesForMint(curNotes, params.targetAmount, {
         economyMode,
-        preferredNote: manualPreferredNote,
-        stableLaneCounts,
+        preferredNote: pinnedNote,
+        stableBundleIndex,
       })
       if (!finalCheck) {
         throw new Error(
@@ -8707,7 +9466,7 @@ export function LiveWalletVault({
           return
         }
         setKaminoFeePreview({
-          key: `${kaminoAction}|${rawUnits.toString()}|${kaminoEscrowShard}|${relayUrl}|${gatewayAuthEpoch}|${economyMode}`,
+          key: `${kaminoAction}|${rawUnits.toString()}|${kaminoEscrowShard}|${relayUrl}|${gatewayAuthEpoch}|${economyMode}|${kaminoPinnedKey}`,
           relayerFee: parsedFee,
           feeMint: fq.feeMint || feeMint,
           feeDecimals: 6,
@@ -8748,6 +9507,7 @@ export function LiveWalletVault({
     kaminoInMint,
     kaminoOutMint,
     kaminoPreviewOmitNf1,
+    kaminoPinnedKey,
     getCachedRelayInfo,
     createRelayClient,
     gatewayAuthEpoch,
@@ -8761,6 +9521,7 @@ export function LiveWalletVault({
   }, [kaminoAction, useRelayer, relayUrl, cluster, economyMode])
 
   const handleClickMaxKamino = async () => {
+    if (kaminoPinnedKey && !kaminoPreferredNote) return
     const grossMax = kaminoNotes.length > 2 ? kaminoTotal : kaminoMaxPair
     if (kaminoNotes.length === 0 || grossMax <= 0n) return
     const mySeq = ++maxKaminoSeqRef.current
@@ -8906,13 +9667,28 @@ export function LiveWalletVault({
       setErrorMsg('Enter a valid positive amount (6 decimals)')
       return
     }
+    const kaminoEffectivePreferredNote = kaminoPinnedKey
+      ? (workingKaminoNotes.find((n) => noteKey(n) === kaminoPinnedKey) ?? null)
+      : null
+    if (kaminoPinnedKey && !kaminoEffectivePreferredNote) {
+      setStatusMsg(null)
+      setErrorMsg(
+        'Pinned note is no longer unspent on-chain. Switch UTXO note selection back to Automatic before spending.',
+      )
+      return
+    }
     const workingKaminoMaxPair = (() => {
       const desc = [...workingKaminoNotes].sort((a, b) => (a.amount > b.amount ? -1 : a.amount < b.amount ? 1 : 0))
+      if (kaminoEffectivePreferredNote) {
+        const largestOther = desc.find((n) => noteKey(n) !== kaminoPinnedKey)
+        return kaminoEffectivePreferredNote.amount + (largestOther?.amount ?? 0n)
+      }
       return (desc[0]?.amount ?? 0n) + (desc[1]?.amount ?? 0n)
     })()
     let inputNotes = selectInputNotesForMint(workingKaminoNotes, amountIn, {
       economyMode,
-      stableLaneCounts,
+      preferredNote: kaminoEffectivePreferredNote,
+      stableBundleIndex,
     })
     if (!inputNotes) {
       const sym = getTokenMeta(kaminoInMint).symbol
@@ -8927,7 +9703,7 @@ export function LiveWalletVault({
 
     setBusy(true)
     setErrorMsg(null)
-    setStatusMsg('Fetching live Kamino rate and building ExecViaEscrow (Tag 6)…')
+    setStatusMsg('Fetching live Kamino rate and building ExecViaEscrow (0x15)…')
     let broadcastStarted = false
     try {
       const [snapRes, quoteRes] = await Promise.all([
@@ -8944,7 +9720,7 @@ export function LiveWalletVault({
       if (!quoteRes.ok || expectedOutBig === null || expectedOutBig <= 0n) {
         throw new Error(liveQuote.error ?? 'Failed to fetch live Kamino exchange rate')
       }
-      if (!snapRes.ok || !snap.initialized || !snap.lanes) {
+      if (!snapRes.ok || !snap.initialized || !snap.tree) {
         throw new Error(snap.error ?? 'Pool #0 state unavailable')
       }
       if (!snap.rootHistory) {
@@ -8958,7 +9734,6 @@ export function LiveWalletVault({
             : 'Pool #0 is currently paused; only full exits are allowed.',
         )
       }
-      const activeLanes = Math.max(1, snap.activeLanes ?? 4)
 
       const escrowShard = kaminoEscrowShard
       const escrowPda = deriveEscrowPdaSync(0, escrowShard).address
@@ -9077,11 +9852,12 @@ export function LiveWalletVault({
             if (totalIn < requiredWithFee) {
               const expanded = selectInputNotesForMint(workingKaminoNotes, requiredWithFee, {
                 economyMode,
-                stableLaneCounts,
+                preferredNote: kaminoEffectivePreferredNote,
+                stableBundleIndex,
               })
               if (!expanded) {
                 setKaminoFeePreview({
-                  key: `${kaminoAction}|${amountIn.toString()}|${escrowShard}|${relayUrl}|${gatewayAuthEpoch}|${economyMode}`,
+                  key: `${kaminoAction}|${amountIn.toString()}|${escrowShard}|${relayUrl}|${gatewayAuthEpoch}|${economyMode}|${kaminoPinnedKey}`,
                   relayerFee: relayerFeeAmount,
                   feeMint: inMintStr,
                   feeDecimals: 6,
@@ -9139,7 +9915,7 @@ export function LiveWalletVault({
       if (changeAmt < 0n) {
         if (useRelayer && inFee > 0n) {
           setKaminoFeePreview({
-            key: `${kaminoAction}|${amountIn.toString()}|${escrowShard}|${relayUrl}|${gatewayAuthEpoch}|${economyMode}`,
+            key: `${kaminoAction}|${amountIn.toString()}|${escrowShard}|${relayUrl}|${gatewayAuthEpoch}|${economyMode}|${kaminoPinnedKey}`,
             relayerFee: inFee,
             feeMint: inMintStr,
             feeDecimals: 6,
@@ -9166,7 +9942,7 @@ export function LiveWalletVault({
           )
         }
         // Fail-closed preview verification: never silently pay an unpreviewed or jumped gateway fee.
-        const feePreviewKey = `${kaminoAction}|${amountIn.toString()}|${escrowShard}|${relayUrl}|${gatewayAuthEpoch}|${economyMode}`
+        const feePreviewKey = `${kaminoAction}|${amountIn.toString()}|${escrowShard}|${relayUrl}|${gatewayAuthEpoch}|${economyMode}|${kaminoPinnedKey}`
         const matchingPreview =
           kaminoFeePreview &&
           kaminoFeePreview.key === feePreviewKey &&
@@ -9220,114 +9996,119 @@ export function LiveWalletVault({
         extraWritablePubkeys,
       )
 
-      const {
-        history: rootHistory,
-        snapshot: rootSnapshot,
-        witnessFetcher,
-      } = await fetchRootSnapshotForNotes('mainnet', inputNotes)
-      const witnessBatch = await buildLocalOrRpcWitnesses({
+      const { treeRaw, tree: liveTree, rootHistory } = await fetchLiveTreeAndRoots(
+        'mainnet',
+        inputNotes,
+      )
+      const witnessBatch = buildLocalWitnesses({
         activeStore: store,
-        fetcher: witnessFetcher,
-        history: rootHistory,
-        snapshot: rootSnapshot,
+        treeRaw,
+        rootHistory,
         inputNotes,
       })
 
-      const outLaneId = pickRandomLaneId(activeLanes)
-      const outLane = snap.lanes?.[outLaneId]
-      if (!outLane) throw new Error(`Pool #0 lane #${outLaneId} unavailable`)
-      const outNextLeaf = BigInt(outLane.nextLeaf)
-      const outNfCount = BigInt(outLane.nfCount)
-
+      const fvk = exportFullViewingKey(keys)
       const inMintBytes = base58Decode(inMintStr)
       const outMintBytes = base58Decode(outMintStr)
       const assetIn = deriveAssetId(inMintBytes)
       const assetOut = deriveAssetId(outMintBytes)
 
       const outputs: [JoinSplitOutputWitness, JoinSplitOutputWitness, JoinSplitOutputWitness] = [
-        dummyOutputWitness(assetIn, randomFr()),
-        dummyOutputWitness(assetIn, randomFr()),
-        dummyOutputWitness(assetIn, randomFr()),
+        dummyOutputWitness(assetIn),
+        dummyOutputWitness(assetIn),
+        dummyOutputWitness(assetIn),
       ]
-      let changeMemos: Uint8Array = new Uint8Array(0)
+      const changeMemosArr: Uint8Array[] = []
       let changeMask = 0
-      if (changeAmt > 0n) {
-        const mCh = encryptSelfNoteMemo(keys.nkBytes, crypto.getRandomValues(new Uint8Array(32)), changeAmt, inMintBytes)
-        const chOwner = deriveStealthOwner(keys.spendPk, mCh.tweak)
-        outputs[0] = { stealthOwner: chOwner, assetId: assetIn, amount: changeAmt, blinding: mCh.blinding }
-        changeMask = 1
-        changeMemos = mCh.memo
-      } else if (!economyMode) {
-        const padCh = createZeroDummyOutput(assetIn, inMintBytes)
-        outputs[0] = padCh.witness
-        changeMask = 1
-        changeMemos = padCh.memo
+      let dyn: ReturnType<typeof prepareDynamicSelfNoteMemo>
+      try {
+        if (changeAmt > 0n) {
+          const mCh = encryptSelfNoteMemo(fvk, changeAmt, inMintBytes)
+          outputs[0] = {
+            isActive: true,
+            stealthOwner: frFromBeBytesStrict(mCh.stealthOwner),
+            assetId: assetIn,
+            amount: changeAmt,
+            blinding: frFromBeBytesStrict(mCh.blinding),
+          }
+          changeMask = 1
+          changeMemosArr.push(mCh.memoEntry)
+        } else if (!economyMode) {
+          const padCh = createZeroDummyOutput(fvk, assetIn, inMintBytes)
+          outputs[0] = padCh.witness
+          changeMask = 1
+          changeMemosArr.push(padCh.memo)
+        }
+        dyn = prepareDynamicSelfNoteMemo(fvk)
+      } finally {
+        zeroFvk(fvk)
       }
+      const changeMemos = concatBytes(...changeMemosArr)
 
       const roll = computePageRollovers({
-        leafCount: outNextLeaf,
-        outputCount: 1 + popcount3(changeMask),
-        nfCount: outNfCount,
-        spentNullifiers: omitNf1 ? 1 : 2,
+        tree: liveTree,
+        numBundles: 1,
+        numSiblings: 1,
+        numMemos: 1 + popcount3(changeMask),
+        numKems: 0,
+        numNfs: omitNf1 ? 1 : 2,
       })
-      const dyn = prepareDynamicSelfNoteMemo(keys.nkBytes, crypto.getRandomValues(new Uint8Array(32)))
-      const outStealthOwner = deriveStealthOwner(keys.spendPk, dyn.tweak)
+      const rfdBlindingBytes = deriveRefundBlinding(dyn.blinding)
 
       const ctxHash = computeExecCtxHash({
         poolId: 0,
         vkId: VK_ID_DEFAULT,
-        outLaneId,
         escrowShard,
         changeMask,
-        feeOnOutput: effectiveFeeOnOutput,
+        options: { feeOnOutput: effectiveFeeOnOutput },
         assetIn: frToBeBytes(assetIn),
         amountIn,
         relayerFeeAmount,
-        relayerFeeRecipient: relayerFeeAmount > 0n ? relayerFeeRecipient : null,
+        relayerFeeKey: relayerFeeAmount > 0n && relayerFeeRecipient ? relayerFeeRecipient : undefined,
         assetOut: frToBeBytes(assetOut),
         minAmountOut: minOut,
-        routerProg: plan.routerProg,
+        routerProgram: plan.routerProg,
         routerAccounts,
-        payer: payerPubkey,
-        escrowInAta: inEscrowAta,
-        escrowOutAta: outEscrowAta,
-        vaultInAta: inVaultAta,
-        vaultOutAta: outVaultAta,
-        extraWritablePubkeys,
-        outStealthOwner: frToBeBytes(outStealthOwner),
-        outBlinding: frToBeBytes(dyn.blinding),
-        dynMemoHead: dyn.dynHead34,
-        dynMemoMask: dyn.dynMask72,
+        writableCtx: {
+          payer: payerPubkey,
+          escrowInAta: inEscrowAta,
+          escrowOutAta: outEscrowAta,
+          vaultInAta: inVaultAta,
+          vaultOutAta: outVaultAta,
+          extraWritable: extraWritablePubkeys,
+        },
+        outStealthOwner: dyn.stealthOwner,
+        outBlinding: dyn.blinding,
+        rfdBlinding: rfdBlindingBytes,
+        dynMemoHead: dyn.dynMemoHead,
+        dynMask72: dyn.dynMask72,
         routerIxData: plan.routerIxData,
         changeMemos,
       })
 
-      const mkInput = (note: OwnedNote, path: MerklePath4Ary): JoinSplitInputWitness => ({
-        isDummy: false,
-        spendSk: keys.spendSk,
-        tweak: frFromBeBytesStrict(note.tweak),
-        assetId: assetIn,
-        amount: note.amount,
-        blinding: frFromBeBytesStrict(note.blinding),
-        merklePath: path,
-      })
       const execInputs: [JoinSplitInputWitness, JoinSplitInputWitness] = [
-        mkInput(inputNotes[0]!, witnessBatch.paths[0]!),
+        noteToInputWitness(inputNotes[0]!, witnessBatch.paths[0]!, keys.spendSk, assetIn),
         inputNotes[1]
-          ? mkInput(inputNotes[1]!, witnessBatch.paths[1]!)
+          ? noteToInputWitness(inputNotes[1]!, witnessBatch.paths[1]!, keys.spendSk, assetIn)
           : dummyInputWitness(keys.spendSk, assetIn, randomFr()),
       ]
 
       if (!isVaultActive()) return
-      setStatusMsg(`Proving 192 B Groth16 for ${plan.protocolLabel} in Web Worker…`)
+      setStatusMsg(`Proving 192 B BLS12-381 Groth16 for ${plan.protocolLabel} in Web Worker…`)
       const { result, elapsedMs } = await proveJoinsplitInBrowser({
-        superRoot: witnessBatch.superRoot,
+        peaks: witnessBatch.peaksFr,
         txAssetId: assetIn,
         publicAssetId: assetIn,
         publicAmountOut: amountIn,
         relayerFeeAmount: inFee,
         ctxHash,
         omitNf1,
+        execParams: {
+          outAssetId: assetOut,
+          outStealthOwner: frFromBeBytesStrict(dyn.stealthOwner),
+          outBlinding: frFromBeBytesStrict(dyn.blinding),
+          rfdBlinding: frFromBeBytesStrict(rfdBlindingBytes),
+        },
         inputs: execInputs,
         outputs,
       })
@@ -9336,61 +10117,58 @@ export function LiveWalletVault({
       const ix = buildExecViaEscrowInstruction({
         poolId: 0,
         vkId: VK_ID_DEFAULT,
-        rootRingKind: witnessBatch.rootRingKind,
-        rootRingIdx: witnessBatch.rootRingIdx,
-        outLaneId,
         escrowShard,
-        outSubSeq: BigInt(roll.outSubSeq),
-        outRootSeq: BigInt(roll.outRootSeq),
-        outMemoSeq: BigInt(roll.outMemoSeq),
-        outNfSeq: BigInt(roll.nfPageSeq),
-        rollover: {
-          nextSubSeq: roll.nextSubSeq !== undefined ? BigInt(roll.nextSubSeq) : null,
-          nextMemoSeq: roll.nextMemoSeq !== undefined ? BigInt(roll.nextMemoSeq) : null,
-          nextNfSeq: roll.nextNfSeq !== undefined ? BigInt(roll.nextNfSeq) : null,
-        },
+        changeMask,
+        options: { feeOnOutput: effectiveFeeOnOutput },
+        rootRingKind: witnessBatch.snapshot.ringKind,
+        rootRingIdx: witnessBatch.snapshot.ringIdx,
         payer: payerPubkey,
         proof192: result.proof192,
         nf0: result.nf0,
         nf1: result.nf1,
         cm0: result.cm0,
         cm1: result.cm1,
-        cm2: result.cm2,
-        changeMask,
-        feeOnOutput: effectiveFeeOnOutput,
+        execPre: result.execPre,
+        outPre: result.outPre,
+        rfdPre: result.rfdPre,
         amountIn,
-        relayerFeeAmount,
         minAmountOut: minOut,
-        outStealthOwner: frToBeBytes(outStealthOwner),
-        outBlinding: frToBeBytes(dyn.blinding),
-        dynMemoHead: dyn.dynHead34,
-        dynMemoMask: dyn.dynMask72,
-        changeMemos,
-        routerProg: plan.routerProg,
-        routerAccounts,
-        extraWritablePubkeys,
+        relayerFeeAmount,
+        outStealthOwner: dyn.stealthOwner,
+        outBlinding: dyn.blinding,
+        dynMemoHead: dyn.dynMemoHead,
+        dynMask72: dyn.dynMask72,
+        routerProgram: plan.routerProg,
         routerIxData: plan.routerIxData,
-        inLeg: {
-          mint: inMintStr,
-          vaultAta: inVaultAta,
-          escrowAta: inEscrowAta,
-          tokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
-        },
-        outLeg: {
-          mint: outMintStr,
-          vaultAta: outVaultAta,
-          escrowAta: outEscrowAta,
-          tokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
-        },
-        relayerFeeRecipient: relayerFeeAmount > 0n ? relayerFeeRecipient : null,
+        routerAccounts,
+        changeMemos: changeMemosArr,
+        mintIn: inMintStr,
+        vaultInAta: inVaultAta,
+        escrowInSlot: inEscrowAta,
+        tokenProgIn: CLASSIC_TOKEN_PROGRAM_ID,
+        feeInAta: !effectiveFeeOnOutput && relayerFeeAmount > 0n ? relayerFeeRecipient : null,
+        mintOut: outMintStr,
+        vaultOutAta: outVaultAta,
+        escrowOutSlot: outEscrowAta,
+        tokenProgOut: CLASSIC_TOKEN_PROGRAM_ID,
+        feeOutAta: effectiveFeeOnOutput && relayerFeeAmount > 0n ? relayerFeeRecipient : null,
+        bundleSeq: roll.bundleSeq,
+        siblingSeq: roll.siblingSeq,
+        subrootSeq: roll.subrootSeq,
+        memoSeq: roll.memoSeq,
+        nfPageSeq: roll.nfSeq,
+        nextBundleSeq: roll.nextBundleSeq ?? null,
+        nextSiblingSeq: roll.nextSiblingSeq ?? null,
+        nextMemoSeq: roll.nextMemoSeq ?? null,
+        nextNfSeq: roll.nextNfSeq ?? null,
       })
 
-      const defiCuLimit = Math.min(1_400_000, Math.max(CU_LIMIT_EXEC_VIA_ESCROW_BASE, 285_000) + plan.routerCuLimit)
+      const defiCuLimit = Math.min(1_400_000, Math.max(CU_LIMIT_EXEC_VIA_ESCROW_BASE, 420_000) + plan.routerCuLimit)
       let signature: string
       let defiPending = false
 
       if (useRelayer) {
-        setStatusMsg(`Relaying ${plan.protocolLabel} (Tag 6) via Transaction v1 (0x81)…`)
+        setStatusMsg(`Relaying ${plan.protocolLabel} (0x15) via Transaction v1 (0x81)…`)
         const sub = await relayClient.submitRelayedInstruction({
           cluster: 'mainnet',
           instructionDataB64: toBase64(ix.data),
@@ -9400,26 +10178,18 @@ export function LiveWalletVault({
           computeUnitLimit: defiCuLimit,
         })
         signature = sub.signature
-        defiPending = sub.status === 'sent_unconfirmed'
+        defiPending = sub.status !== 'confirmed'
       } else {
-        const openPagePreIxs = await ensureLanePagesPreIxs({
+        const openPagePreIxs = await ensurePoolPagesPreIxs({
           cluster: 'mainnet',
           fetcher,
           payer: payerPubkey,
-          laneId: outLaneId,
-          nextLeaf: outNextLeaf,
-          nfCount: outNfCount,
-          numOutputs: 1 + popcount3(changeMask),
+          tree: liveTree,
+          numBundles: 1,
+          numSiblings: 1,
+          numMemos: 1 + popcount3(changeMask),
+          numKems: 0,
           numNfs: omitNf1 ? 1 : 2,
-          subSeq: BigInt(roll.outSubSeq),
-          rootSeq: BigInt(roll.outRootSeq),
-          memoSeq: BigInt(roll.outMemoSeq),
-          nfSeq: BigInt(roll.nfPageSeq),
-          nextSubSeq: roll.nextSubSeq !== undefined ? BigInt(roll.nextSubSeq) : null,
-          nextRootSeq: roll.nextRootSeq !== undefined ? BigInt(roll.nextRootSeq) : null,
-          nextMemoSeq: roll.nextMemoSeq !== undefined ? BigInt(roll.nextMemoSeq) : null,
-          nextNfSeq: roll.nextNfSeq !== undefined ? BigInt(roll.nextNfSeq) : null,
-          includeOutputs: true,
         })
         if (!isSessionActive()) return
         const otherPreIxs: AudrenInstruction[] = []
@@ -9445,7 +10215,12 @@ export function LiveWalletVault({
         }))
         const atomicPreCu = atomicPreIxs.length * 40_000
         const mainDefiCu = Math.min(1_400_000, defiCuLimit + atomicPreCu)
-        setStatusMsg('Waiting for wallet approval…')
+        const kaminoOpenPageDeficitCap = BigInt(openPagePreIxs.length) * MAX_DIRECT_OPEN_PAGE_DEFICIT
+        setStatusMsg(
+          openPagePreIxs.length > 0
+            ? `Waiting for wallet approval… Includes ${openPagePreIxs.length} rollover ${openPagePreIxs.length === 1 ? 'page' : 'pages'} (wallet shortfall cap up to ${formatUnitsExact(kaminoOpenPageDeficitCap, 9)} SOL if RentVault is low).`
+            : 'Waiting for wallet approval…',
+        )
         const sent = await signAndBroadcastDirect({
           mainIxs: [...atomicPreIxs, ix],
           openPagePreIxs,
@@ -9475,7 +10250,7 @@ export function LiveWalletVault({
         }
       })()
       setLastReceipt({
-        kind: `${plan.protocolLabel} (Tag 6)`,
+        kind: `${plan.protocolLabel} (0x15)`,
         category: 'defi',
         signature,
         cluster: 'mainnet',
@@ -9491,9 +10266,14 @@ export function LiveWalletVault({
           ? `${plan.protocolLabel} submitted; confirmation pending. Check Solscan and click Sync RPC.`
           : `${kaminoAmount} ${inSym} -> ${outSym} atomically via Escrow #${escrowShard} (${plan.protocolLabel})`,
       })
-      setKaminoAmount('')
-      setKaminoQuote(null)
-      setKaminoFeePreview(null)
+      if (!defiPending) {
+        if (kaminoPinnedKey && inputNotes.some((n) => noteKey(n) === kaminoPinnedKey)) {
+          setManualNoteKey('')
+        }
+        setKaminoAmount('')
+        setKaminoQuote(null)
+        setKaminoFeePreview(null)
+      }
       kaminoAtaProbeCacheRef.current = {}
       setKaminoEscrowShard(pickRandomEscrowShard(NUM_ESCROW_SHARDS))
       setStatusMsg(defiPending ? 'Kamino DeFi pending confirmation. Syncing…' : 'Confirmed. Syncing private balance…')
@@ -9504,7 +10284,7 @@ export function LiveWalletVault({
       if (useRelayer || broadcastStarted ? isVaultActive() : isSessionActive()) {
         if (err instanceof AudrenGatewayError && err.code === 'BROADCAST_AMBIGUOUS' && err.signature) {
           setLastReceipt({
-            kind: 'Kamino DeFi (Tag 6)',
+            kind: 'Kamino DeFi (0x15)',
             category: 'defi',
             signature: err.signature,
             cluster: 'mainnet',
@@ -9598,16 +10378,19 @@ export function LiveWalletVault({
     }
   }, [showDepositCustomRecipient, depositCustomRecipient])
   const depositAmountError = useMemo(() => {
-    const raw = depositAmount.trim().replace(/,/g, '')
+    const raw = depositAmount.trim()
     if (!raw) return null
+    if (raw.includes(',')) return COMMA_DECIMAL_ERROR
     if (raw.startsWith('-')) return 'Deposit amount must be greater than 0.'
     if (raw === '0' || /^0+\.?0*$/.test(raw)) return 'Deposit amount must be greater than 0.'
+    const selectedTok =
+      depositSource === DEPOSIT_NATIVE_SOL
+        ? undefined
+        : (pubTokens.find((t) => t.ata === depositSource) ?? pubTokens.find((t) => t.mint === depositSource))
     const decimals =
       depositSource === DEPOSIT_NATIVE_SOL
         ? 9
-        : (pubTokens.find((t) => t.mint === depositSource)?.decimals ??
-          getTokenMeta(depositSource).decimals ??
-          9)
+        : (selectedTok?.decimals ?? getTokenMeta(selectedTok?.mint ?? depositSource).decimals ?? 9)
     const parsed = parseUnits(raw, decimals)
     if (parsed === null || parsed <= 0n) {
       return `Enter a valid positive number (up to ${decimals} decimal places).`
@@ -9615,27 +10398,27 @@ export function LiveWalletVault({
     return null
   }, [depositAmount, depositSource, pubTokens, getTokenMeta])
 
-  // StrictMode-safe: keep ONLY public Session B_i fields in memoized state and zeroize secretSeed immediately.
+  // StrictMode-safe: keep ONLY public Session B_i fields in memoized state and zeroize secretKey immediately.
   const defiSession = useMemo(() => {
     if (!seedBytes) return null
-    const kp = deriveDefiSessionKeypair(seedBytes, sessionIndex)
+    const kp = deriveDefiSessionKeypair(seedBytes, 'audren-web-session', sessionIndex)
     const pub = {
-      sessionIndex: kp.sessionIndex,
+      sessionIndex,
       pubkey: new Uint8Array(kp.pubkey),
       pubkeyBase58: kp.pubkeyBase58,
     }
-    kp.secretSeed.fill(0)
+    kp.secretKey.fill(0)
     return pub
   }, [seedBytes, sessionIndex])
 
   const buildSessionSecretKeyBase58 = useCallback((): string | null => {
     if (!seedBytes) return null
-    const kp = deriveDefiSessionKeypair(seedBytes, sessionIndex)
-    const key64 = concatBytes(kp.secretSeed, kp.pubkey)
+    const kp = deriveDefiSessionKeypair(seedBytes, 'audren-web-session', sessionIndex)
+    const key64 = concatBytes(kp.secretKey, kp.pubkey)
     try {
       return base58Encode(key64)
     } finally {
-      kp.secretSeed.fill(0)
+      kp.secretKey.fill(0)
       key64.fill(0)
     }
   }, [seedBytes, sessionIndex])
@@ -9725,44 +10508,40 @@ export function LiveWalletVault({
       }
       const detNoteFee = BigInt(poolSnap.deterministicNoteRentFee)
 
-      const activeLanes = Math.max(1, poolSnap.activeLanes ?? 4)
-      const laneId = pickRandomLaneId(activeLanes)
-      const targetLane = poolSnap.lanes?.[laneId]
-      const nextLeaf = BigInt(targetLane?.nextLeaf ?? '0')
-      const nfCount = BigInt(targetLane?.nfCount ?? '0')
-      const roll = computePageRollovers({
-        leafCount: nextLeaf,
-        outputCount: 1,
-        nfCount,
-        spentNullifiers: 0,
-      })
-      const subPageSeq = BigInt(roll.outSubSeq)
-      const rootPageSeq = BigInt(roll.outRootSeq)
-      const memoPageSeq = BigInt(roll.outMemoSeq)
       const fetcher = createWorkerBatchFetcher(targetCluster)
-      const openPagePreIxs = await ensureLanePagesPreIxs({
+      const [treeRaw] = await fetcher([deriveTreePdaSync(0, AUDREN_PROGRAM_ID).address])
+      if (!treeRaw) throw new Error('Pool #0 TreeState is unavailable right now')
+      const liveTree = decodeTreeState(treeRaw)
+      const roll = computePageRollovers({
+        tree: liveTree,
+        numBundles: 1,
+        numSiblings: 0,
+        numMemos: 1,
+        numKems: 0,
+        numNfs: 0,
+      })
+      const openPagePreIxs = await ensurePoolPagesPreIxs({
         cluster: targetCluster,
         fetcher,
         payer: targetSessionPubkey,
-        laneId,
-        nextLeaf,
-        nfCount,
-        numOutputs: 1,
+        tree: liveTree,
+        numBundles: 1,
+        numSiblings: 0,
+        numMemos: 1,
+        numKems: 0,
         numNfs: 0,
-        subSeq: subPageSeq,
-        rootSeq: rootPageSeq,
-        memoSeq: memoPageSeq,
-        nfSeq: 0n,
-        includeOutputs: true,
         maxMandatoryPayerDeficit: 0n,
       })
       if (!isStillActive()) return
 
       // Compute exact Solana base fee + priority fee matching compileKitV0Transaction to the single lamport
       const cuLimit = Math.min(
-        400_000,
-        recommendedDepositCuLimit({ hasTransferHook: false }) +
-          openPagePreIxs.length * CU_LIMIT_OPEN_PAGE,
+        1_400_000,
+        recommendedDepositCuLimit({
+          hasTransferHook: false,
+          openPageCount: openPagePreIxs.length,
+          createAtaCount: 0,
+        }),
       )
       const sweepPriorityMicroLamports = 10_000n
       const priorityFeeLamports =
@@ -9783,31 +10562,31 @@ export function LiveWalletVault({
       const vaultAuth = deriveVaultAuthPdaSync(0, AUDREN_PROGRAM_ID).address
       const vaultAta = deriveAssociatedTokenAddressSync(vaultAuth, WSOL_MINT, CLASSIC_TOKEN_PROGRAM_ID).address
       const committedAmount = sweepAmount - detNoteFee
-      const mintBytes = base58Decode(WSOL_MINT)
-      const { tweak, blinding, memo } = encryptSelfNoteMemo(
-        keys.nkBytes,
-        crypto.getRandomValues(new Uint8Array(32)),
-        committedAmount,
-        mintBytes,
-        encodePaymentId(`SESS-B${targetIdx}`),
-      )
-      const stealthOwner = deriveStealthOwner(keys.spendPk, tweak)
+      const fvk = exportFullViewingKey(keys)
+      let dyn: ReturnType<typeof prepareDynamicSelfNoteMemo>
+      try {
+        dyn = prepareDynamicSelfNoteMemo(fvk)
+      } finally {
+        zeroFvk(fvk)
+      }
       const depositIx = buildDepositInstruction({
         poolId: 0,
-        laneId,
-        subPageSeq,
-        rootPageSeq,
-        memoPageSeq,
         depositor: targetSessionPubkey,
         nativeSol: true,
         feeFromAmount: true,
+        dynamicMemo: true,
         mint: WSOL_MINT,
+        sourceAccount: targetSessionPubkey,
         vaultAta,
         tokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
         amount: sweepAmount,
-        stealthOwner,
-        blinding,
-        memo,
+        userPre: dyn.userPre,
+        memo106: dyn.memoInput106,
+        bundleSeq: roll.bundleSeq,
+        subrootSeq: roll.subrootSeq,
+        memoSeq: roll.memoSeq,
+        nextBundleSeq: roll.nextBundleSeq ?? null,
+        nextMemoSeq: roll.nextMemoSeq ?? null,
       })
 
       const bhRes = await fetch(`/api/rpc/blockhash?cluster=${targetCluster}`)
@@ -9830,16 +10609,21 @@ export function LiveWalletVault({
         priorityMicroLamportsPerCu: sweepPriorityMicroLamports,
         lookupTables: getPool0LookupTable(targetCluster),
       })
-      if (unsignedWire[0] !== 1 || unsignedWire.byteLength <= 65) {
-        throw new Error('Unexpected compiled transaction layout for Session sweep')
-      }
       const signedWire = new Uint8Array(unsignedWire)
-      const ephemeralKp = deriveDefiSessionKeypair(seedBytes, targetIdx)
+      const ephemeralKp = deriveDefiSessionKeypair(seedBytes, 'audren-web-session', targetIdx)
       try {
-        const sigBytes = ed25519.sign(unsignedWire.subarray(65), ephemeralKp.secretSeed)
-        signedWire.set(sigBytes, 1)
+        if (unsignedWire[0] === 0x81) {
+          const msgLen = unsignedWire.byteLength - 64
+          const sigBytes = ed25519.sign(unsignedWire.subarray(0, msgLen), ephemeralKp.secretKey)
+          signedWire.set(sigBytes, msgLen)
+        } else if (unsignedWire[0] === 1 && unsignedWire.byteLength > 65) {
+          const sigBytes = ed25519.sign(unsignedWire.subarray(65), ephemeralKp.secretKey)
+          signedWire.set(sigBytes, 1)
+        } else {
+          throw new Error('Unexpected compiled transaction layout for Session sweep')
+        }
       } finally {
-        ephemeralKp.secretSeed.fill(0)
+        ephemeralKp.secretKey.fill(0)
       }
       setStatusMsg(`Sweeping ${formatUnits(committedAmount, 9)} SOL from Session B_${targetIdx} back into Pool #0…`)
       const sent = await sendAndConfirmSignedTransactions(targetCluster, [signedWire])
@@ -9853,11 +10637,11 @@ export function LiveWalletVault({
       } else {
         setSessionBalance({ scope: targetScope, lamports: 0n })
         setStatusMsg(
-          `Swept Session B_${targetIdx} to 0 lamports (${formatUnits(committedAmount, 9)} SOL reshielded with memo SESS-B${targetIdx}).`,
+          `Swept Session B_${targetIdx} to 0 lamports (${formatUnits(committedAmount, 9)} SOL reshielded, tx ${shortHash(last.signature, 8, 6)}).`,
         )
       }
       setLastReceipt({
-        kind: 'Deposit · Zero-Dust Session Sweep (Tag 3)',
+        kind: 'Deposit · Zero-Dust Session Sweep (0x12)',
         category: 'deposit',
         cluster: targetCluster,
         signature: last.signature,
@@ -9866,6 +10650,7 @@ export function LiveWalletVault({
         walletAddress: targetSessionPubkey,
         walletLabel: `Session B_${targetIdx}`,
         isSelfDeposit: true,
+        isDynamicMemo: true,
         summary: last.pending
           ? `Zero-dust sweep broadcast (pending confirmation) from Session B_${targetIdx}: +${formatUnits(committedAmount, 9)} SOL`
           : `Zero-dust sweep from Session B_${targetIdx}: +${formatUnits(committedAmount, 9)} SOL reshielded`,
@@ -9882,36 +10667,42 @@ export function LiveWalletVault({
     }
   }
 
-  const fvkExport = useMemo(() => {
+  const serializeFvkExport = useCallback((): string | null => {
     if (!keys) return null
     const fvk = exportFullViewingKey(keys)
-    return JSON.stringify(
-      {
-        protocolVersion: PROTOCOL_VERSION,
-        spendPk: toHex(fvk.spendPk),
-        nk: toHex(fvk.nk),
-        viewSk: toHex(fvk.viewSk),
-        viewPk: toHex(fvk.viewPk),
-      },
-      null,
-      2,
-    )
+    try {
+      return JSON.stringify(
+        {
+          protocolVersion: PROTOCOL_VERSION,
+          spendPk: toHex(fvk.spendPk),
+          nk: toHex(fvk.nk),
+          xwingSeed: toHex(fvk.xwingSeed),
+        },
+        null,
+        2,
+      )
+    } finally {
+      zeroFvk(fvk)
+    }
   }, [keys])
 
   const handleGenerateReceipt = () => {
-    if (!complianceNote) return
+    if (!complianceNote || !keys) return
     verifyReceiptSeqRef.current += 1
     setVerifyingReceipt(false)
-    const proof = exportSelectiveDisclosureProof(complianceNote)
+    const proof = exportSelectiveDisclosureProof(complianceNote, keys.spendPkBytes)
     const json = JSON.stringify(
       {
-        poolId: proof.poolId,
-        laneId: proof.laneId,
-        leafIndex: proof.leafIndex.toString(),
+        protocolVersion: PROTOCOL_VERSION,
+        poolId: complianceNote.poolId,
+        bundleIndex: proof.bundleIndex.toString(),
+        slotInBundle: proof.slotInBundle,
+        recipientSpendPkHex: toHex(proof.recipientSpendPk),
+        tweakHex: toHex(proof.tweak),
+        effectiveBlindingHex: toHex(proof.effectiveBlinding),
         stealthOwnerHex: toHex(proof.stealthOwner),
         mint: base58Encode(proof.mint),
         amount: proof.amount.toString(),
-        blindingHex: toHex(proof.blinding),
         commitmentHex: toHex(proof.commitment),
       },
       null,
@@ -9923,11 +10714,10 @@ export function LiveWalletVault({
   }
 
   /**
-   * Real on-chain Mode 1 Selective Disclosure verification:
-   * strictly validates integer & 32-byte field bounds (`0 <= amount <= u64::MAX`),
-   * fetches the live `SubtreePage` for `(poolId, laneId, leafIndex)` from Solana RPC,
-   * verifies `account.owner === AUDREN_PROGRAM_ID` and header `(poolId, laneId, pageSeq)`
-   * with `AUD1SB01` magic, recomputes Poseidon5, and verifies via `@audren-xyz/sdk`.
+   * Real on-chain Mode 1 Selective Disclosure verification (Audren v2):
+   * validates canonical BLS12-381 Poseidon2 note commitment, fetches the live `BundlePage`
+   * (and matching `SiblingPage` if applicable), verifies program ownership & header fields,
+   * and verifies via `verifySelectiveDisclosureAgainstOnchainBundle`.
    */
   const handleVerifyReceipt = async (overrideJson?: string) => {
     const mySeq = ++verifyReceiptSeqRef.current
@@ -9945,8 +10735,8 @@ export function LiveWalletVault({
       if (!trimmedReceipt) {
         throw new Error('Paste a single-payment receipt JSON payload before verifying.')
       }
-      if (/^aud1[a-z0-9]{20,}$/i.test(trimmedReceipt)) {
-        throw new Error('That is an Audren private address (aud1…), not a payment receipt JSON.')
+      if (/^aud(?:pq)?1[a-z0-9]{20,}$/i.test(trimmedReceipt)) {
+        throw new Error('That is an Audren private address, not a payment receipt JSON.')
       }
       let parsed: unknown
       try {
@@ -9960,7 +10750,7 @@ export function LiveWalletVault({
         throw new Error('Receipt must be a JSON object starting with "{" and ending with "}".')
       }
       const p = parsed as Record<string, unknown>
-      if (p.schema === 'audren-balance-proof/v1') {
+      if (typeof p.schema === 'string' && p.schema.startsWith('audren-balance-proof/')) {
         throw new Error(
           'That looks like a Mode 3 balance proof, not a Mode 1 single-payment receipt. Paste it in the Mode 3 holdings proof verifier above.',
         )
@@ -10034,45 +10824,55 @@ export function LiveWalletVault({
         return decoded
       }
 
-      const poolId = parseStrictInt(p.poolId, 'poolId', U32_MAX)
-      const laneId = parseStrictInt(p.laneId, 'laneId', 15)
-      const leafIndex = parseStrictU64(p.leafIndex, 'leafIndex', false)
+      const poolId = p.poolId !== undefined ? parseStrictInt(p.poolId, 'poolId', U32_MAX) : 0
+      const bundleIndex = parseStrictU64(p.bundleIndex, 'bundleIndex', false)
+      const slotInBundle = parseStrictInt(p.slotInBundle, 'slotInBundle', 3)
       const amount = parseStrictU64(p.amount, 'amount', true)
+      const recipientSpendPk = parseStrictHex32(p.recipientSpendPkHex ?? p.recipientSpendPk, 'recipientSpendPk')
+      const tweak = parseStrictHex32(p.tweakHex ?? p.tweak, 'tweak')
+      const effectiveBlinding = parseStrictHex32(
+        p.effectiveBlindingHex ?? p.effectiveBlinding ?? p.blindingHex ?? p.blinding,
+        'effectiveBlinding',
+      )
       const stealthOwner = parseStrictHex32(p.stealthOwnerHex ?? p.stealthOwner, 'stealthOwner')
-      const blinding = parseStrictHex32(p.blindingHex ?? p.blinding, 'blinding')
       const commitment = parseStrictHex32(p.commitmentHex ?? p.commitment, 'commitment')
       const mint = parseMint32(p.mint, p.mintHex)
 
       const sdp: SelectiveDisclosureProof = {
-        poolId,
-        laneId,
-        leafIndex,
-        stealthOwner,
+        recipientSpendPk,
         mint,
         amount,
-        blinding,
+        tweak,
+        effectiveBlinding,
+        stealthOwner,
         commitment,
+        bundleIndex,
+        slotInBundle,
       }
-      if (!verifySelectiveDisclosureProof(sdp, sdp.commitment)) {
+      if (!verifySelectiveDisclosureFieldConsistency(sdp)) {
         setReceiptVerdict('invalid')
-        setReceiptVerdictDetail('Receipt commitment or field bounds failed local Poseidon5 verification.')
+        setReceiptVerdictDetail('Receipt commitment or field bounds failed local BLS12-381 Poseidon2 verification.')
         return
       }
 
-      const subPageSeq = sdp.leafIndex / BigInt(SUBTREE_LEAVES)
-      const leafOffset = Number(sdp.leafIndex % BigInt(SUBTREE_LEAVES))
-      const subtreePda = deriveSubtreePdaSync(
-        sdp.poolId,
-        sdp.laneId,
-        subPageSeq,
-        AUDREN_PROGRAM_ID,
-      ).address
+      const bundlePageSeq = sdp.bundleIndex / BigInt(BUNDLES_PER_PAGE)
+      const bundleOffset = Number(sdp.bundleIndex % BigInt(BUNDLES_PER_PAGE))
+      const bundlePda = deriveBundlePdaSync(poolId, bundlePageSeq, AUDREN_PROGRAM_ID).address
+      const treePda = deriveTreePdaSync(poolId, AUDREN_PROGRAM_ID).address
 
-      const rpcRes = await fetch('/api/rpc/accounts', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ cluster: targetCluster, addresses: [subtreePda] }),
-      })
+      let rpcRes: Response
+      try {
+        rpcRes = await fetch('/api/rpc/accounts', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ cluster: targetCluster, addresses: [bundlePda, treePda] }),
+        })
+      } catch {
+        if (!isCurrent()) return
+        setReceiptVerdict('unavailable')
+        setReceiptVerdictDetail('RPC network request failed; retry shortly.')
+        return
+      }
       if (!isCurrent()) return
       const rpcJson = (await rpcRes.json().catch(() => ({}))) as {
         accounts?: Array<string | null>
@@ -10081,60 +10881,196 @@ export function LiveWalletVault({
       }
       if (!isCurrent()) return
       if (!rpcRes.ok || !rpcJson.accounts) {
-        throw new Error(rpcJson.error ?? `RPC SubtreePage fetch HTTP ${rpcRes.status}`)
+        setReceiptVerdict('unavailable')
+        setReceiptVerdictDetail(
+          rpcJson.error ?? `RPC BundlePage fetch failed (HTTP ${rpcRes.status}); retry shortly.`,
+        )
+        return
       }
       const rawB64 = rpcJson.accounts[0]
       const owner = rpcJson.owners?.[0] ?? null
       if (!rawB64) {
         setReceiptVerdict('invalid')
         setReceiptVerdictDetail(
-          `On-chain SubtreePage ${shortHash(subtreePda, 6, 4)} not found on ${targetCluster}.`,
+          `On-chain BundlePage ${shortHash(bundlePda, 6, 4)} not found on ${targetCluster}.`,
         )
         return
       }
       if (owner !== AUDREN_PROGRAM_ID) {
         setReceiptVerdict('invalid')
         setReceiptVerdictDetail(
-          `Account owner mismatch on ${shortHash(subtreePda, 6, 4)}: expected Audren program ${shortHash(AUDREN_PROGRAM_ID, 6, 4)}.`,
+          `Account owner mismatch on ${shortHash(bundlePda, 6, 4)}: expected Audren program ${shortHash(AUDREN_PROGRAM_ID, 6, 4)}.`,
         )
         return
       }
 
-      const page = decodeSubtreePage(fromBase64(rawB64))
-      if (page.poolId !== sdp.poolId || page.laneId !== sdp.laneId || page.pageSeq !== subPageSeq) {
+      const page = decodeBundlePage(fromBase64(rawB64))
+      if (page.poolId !== poolId || page.pageSeq !== bundlePageSeq) {
         setReceiptVerdict('invalid')
         setReceiptVerdictDetail(
-          `SubtreePage header mismatch on ${shortHash(subtreePda, 6, 4)} (got pool=${page.poolId}, lane=${page.laneId}, seq=${page.pageSeq.toString()}).`,
+          `BundlePage header mismatch on ${shortHash(bundlePda, 6, 4)} (got pool=${page.poolId}, seq=${page.pageSeq.toString()}).`,
         )
         return
       }
-      const onChainLeafCommitment = leafOffset < page.count ? page.leaves[leafOffset] : undefined
-      if (!onChainLeafCommitment) {
+      const onChainBundleLeaf = bundleOffset < page.count ? page.bundles[bundleOffset] : undefined
+      if (!onChainBundleLeaf) {
         setReceiptVerdict('invalid')
         setReceiptVerdictDetail(
-          `Leaf #${sdp.leafIndex.toString()} does not exist yet on ${targetCluster} SubtreePage ${shortHash(subtreePda, 6, 4)}.`,
+          `Bundle #${sdp.bundleIndex.toString()} does not exist yet on ${targetCluster} BundlePage ${shortHash(bundlePda, 6, 4)}.`,
         )
         return
       }
 
-      const computedCommitment = frToBeBytes(
-        computeNoteCommitment(
-          frFromBeBytesStrict(sdp.stealthOwner),
-          deriveAssetId(sdp.mint),
-          sdp.amount,
-          frFromBeBytesStrict(sdp.blinding),
-        ),
-      )
-      const ok =
-        bytesEqual(onChainLeafCommitment, computedCommitment) &&
-        verifySelectiveDisclosureProof(sdp, onChainLeafCommitment)
+      let ok = verifySelectiveDisclosureAgainstOnchainBundle(sdp, onChainBundleLeaf, null)
+      if (!ok) {
+        // Non-deposit (Transact / ExecViaEscrow) bundle: resolve exact `siblingIndex` via O(log N)
+        // binary search over monotonically ordered `MemoPage` metadata, then fetch the exact `SiblingPage`.
+        const treeRawB64 = rpcJson.accounts[1]
+        if (treeRawB64 && rpcJson.owners?.[1] === AUDREN_PROGRAM_ID) {
+          const liveTree = decodeTreeState(fromBase64(treeRawB64))
+          if (liveTree.nextMemoIndex > 0n) {
+            let lo = 0n
+            let hi = (liveTree.nextMemoIndex - 1n) / BigInt(MEMO_NOTES_PER_PAGE)
+            let resolvedSiblingIdx: bigint | null = null
+            for (let step = 0; step < 32 && lo <= hi && resolvedSiblingIdx === null; step++) {
+              const mid = (lo + hi) >> 1n
+              const memoPda = deriveMemoPdaSync(poolId, mid, AUDREN_PROGRAM_ID).address
+              let mRes: Response
+              try {
+                mRes = await fetch('/api/rpc/accounts', {
+                  method: 'POST',
+                  headers: { 'content-type': 'application/json' },
+                  body: JSON.stringify({ cluster: targetCluster, addresses: [memoPda] }),
+                })
+              } catch {
+                if (!isCurrent()) return
+                setReceiptVerdict('unavailable')
+                setReceiptVerdictDetail('RPC MemoPage lookup failed; retry shortly.')
+                return
+              }
+              if (!isCurrent()) return
+              const mJson = (await mRes.json().catch(() => ({}))) as {
+                accounts?: Array<string | null>
+                owners?: Array<string | null>
+              }
+              if (!isCurrent()) return
+              if (!mRes.ok) {
+                setReceiptVerdict('unavailable')
+                setReceiptVerdictDetail(`RPC MemoPage fetch failed (HTTP ${mRes.status}); retry shortly.`)
+                return
+              }
+              const mRaw = mJson.accounts?.[0]
+              if (!mRaw || mJson.owners?.[0] !== AUDREN_PROGRAM_ID) break
+              const mp = decodeMemoPage(fromBase64(mRaw))
+              if (mp.entries.length === 0) break
+              const firstBi = BigInt(mp.entries[0]!.meta.bundleIndex)
+              const lastBi = BigInt(mp.entries[mp.entries.length - 1]!.meta.bundleIndex)
+              if (sdp.bundleIndex < firstBi) {
+                if (mid === 0n) break
+                hi = mid - 1n
+              } else if (sdp.bundleIndex > lastBi) {
+                lo = mid + 1n
+              } else {
+                const matched = mp.entries.find(
+                  (e) =>
+                    BigInt(e.meta.bundleIndex) === sdp.bundleIndex &&
+                    e.meta.slotInBundle === sdp.slotInBundle,
+                )
+                if (matched) {
+                  resolvedSiblingIdx = BigInt(matched.meta.siblingIndex)
+                } else {
+                  // Handle rare bundle straddling two adjacent MemoPages
+                  const adjAddrs: string[] = []
+                  if (mid > 0n) adjAddrs.push(deriveMemoPdaSync(poolId, mid - 1n, AUDREN_PROGRAM_ID).address)
+                  if (mid < hi) adjAddrs.push(deriveMemoPdaSync(poolId, mid + 1n, AUDREN_PROGRAM_ID).address)
+                  if (adjAddrs.length > 0) {
+                    let adjRes: Response
+                    try {
+                      adjRes = await fetch('/api/rpc/accounts', {
+                        method: 'POST',
+                        headers: { 'content-type': 'application/json' },
+                        body: JSON.stringify({ cluster: targetCluster, addresses: adjAddrs }),
+                      })
+                    } catch {
+                      if (!isCurrent()) return
+                      setReceiptVerdict('unavailable')
+                      setReceiptVerdictDetail('RPC adjacent MemoPage lookup failed; retry shortly.')
+                      return
+                    }
+                    if (!isCurrent()) return
+                    if (!adjRes.ok) {
+                      setReceiptVerdict('unavailable')
+                      setReceiptVerdictDetail(`RPC adjacent MemoPage fetch failed (HTTP ${adjRes.status}); retry shortly.`)
+                      return
+                    }
+                    const adjJson = (await adjRes.json().catch(() => ({}))) as {
+                      accounts?: Array<string | null>
+                      owners?: Array<string | null>
+                    }
+                    if (!isCurrent()) return
+                    for (let a = 0; a < (adjJson.accounts?.length ?? 0) && resolvedSiblingIdx === null; a++) {
+                      const aRaw = adjJson.accounts?.[a]
+                      if (!aRaw || adjJson.owners?.[a] !== AUDREN_PROGRAM_ID) continue
+                      const amp = decodeMemoPage(fromBase64(aRaw))
+                      const mAdj = amp.entries.find(
+                        (e) =>
+                          BigInt(e.meta.bundleIndex) === sdp.bundleIndex &&
+                          e.meta.slotInBundle === sdp.slotInBundle,
+                      )
+                      if (mAdj) resolvedSiblingIdx = BigInt(mAdj.meta.siblingIndex)
+                    }
+                  }
+                }
+                break
+              }
+            }
+            if (resolvedSiblingIdx !== null) {
+              const sibPageSeq = resolvedSiblingIdx / BigInt(SIBLINGS_PER_PAGE)
+              const sibSlot = Number(resolvedSiblingIdx % BigInt(SIBLINGS_PER_PAGE))
+              const sibPda = deriveSiblingPdaSync(poolId, sibPageSeq, AUDREN_PROGRAM_ID).address
+              let sibRes: Response
+              try {
+                sibRes = await fetch('/api/rpc/accounts', {
+                  method: 'POST',
+                  headers: { 'content-type': 'application/json' },
+                  body: JSON.stringify({ cluster: targetCluster, addresses: [sibPda] }),
+                })
+              } catch {
+                if (!isCurrent()) return
+                setReceiptVerdict('unavailable')
+                setReceiptVerdictDetail('RPC SiblingPage lookup failed; retry shortly.')
+                return
+              }
+              if (!isCurrent()) return
+              const sibJson = (await sibRes.json().catch(() => ({}))) as {
+                accounts?: Array<string | null>
+                owners?: Array<string | null>
+              }
+              if (!isCurrent()) return
+              if (!sibRes.ok) {
+                setReceiptVerdict('unavailable')
+                setReceiptVerdictDetail(`RPC SiblingPage fetch failed (HTTP ${sibRes.status}); retry shortly.`)
+                return
+              }
+              const sRaw = sibJson.accounts?.[0]
+              if (sRaw && sibJson.owners?.[0] === AUDREN_PROGRAM_ID) {
+                const sp = decodeSiblingPage(fromBase64(sRaw))
+                const rec = sibSlot < sp.records.length ? sp.records[sibSlot] : undefined
+                if (rec) {
+                  ok = verifySelectiveDisclosureAgainstOnchainBundle(sdp, onChainBundleLeaf, rec)
+                }
+              }
+            }
+          }
+        }
+      }
 
       if (!isCurrent()) return
       setReceiptVerdict(ok ? 'valid' : 'invalid')
       setReceiptVerdictDetail(
         ok
-          ? `Matched live ${targetCluster} SubtreePage ${shortHash(subtreePda, 6, 4)} (lane #${sdp.laneId} · leaf #${sdp.leafIndex.toString()}).`
-          : `Poseidon commitment does not match live ${targetCluster} SubtreePage ${shortHash(subtreePda, 6, 4)} leaf #${leafOffset}.`,
+          ? `Matched live ${targetCluster} BundlePage ${shortHash(bundlePda, 6, 4)} (bundle #${sdp.bundleIndex.toString()} · slot #${sdp.slotInBundle}).`
+          : `Poseidon2 bundle opening does not match live ${targetCluster} BundlePage ${shortHash(bundlePda, 6, 4)} bundle #${sdp.bundleIndex.toString()}.`,
       )
     } catch (err) {
       if (!isCurrent()) return
@@ -10188,7 +11124,7 @@ export function LiveWalletVault({
         if (masterForMeta !== keys) {
           masterForMeta.spendSkBytes.fill(0)
           masterForMeta.nkBytes.fill(0)
-          masterForMeta.viewSk.fill(0)
+          masterForMeta.xwingSeed.fill(0)
         }
       }
       const nextSlots: Record<SolanaCluster, bigint> = {
@@ -10245,11 +11181,22 @@ export function LiveWalletVault({
     setBackupStatus(null)
     setErrorMsg(null)
     let restoredSeed: Uint8Array | null = null
-    let transferredToVault = false
     try {
       const parsed = JSON.parse(await file.text()) as AudrenEncryptedBackupFile
       const restored = await importEncryptedVaultBackup(parsed, backupPassphrase)
       restoredSeed = restored.seed
+      const derivedCheck = deriveKeysFromSeed(restored.seed)
+      const derivedMatchesBackup =
+        derivedCheck.shortAddress === restored.backupAddress ||
+        derivedCheck.fullAddress === restored.backupAddress
+      derivedCheck.spendSkBytes.fill(0)
+      derivedCheck.nkBytes.fill(0)
+      derivedCheck.xwingSeed.fill(0)
+      if (!restored.legacyV1Backup && !derivedMatchesBackup) {
+        throw new Error(
+          'Vault backup identity mismatch: derived Audren v2 address does not match the authenticated backup address.',
+        )
+      }
       const overrideTrimmed = restoreBirthdayInput.trim()
       let effectiveBirthday = restored.birthdaySlot
       if (overrideTrimmed.length > 0) {
@@ -10257,6 +11204,17 @@ export function LiveWalletVault({
           throw new Error('Birthday slot override must be a non-negative integer')
         }
         effectiveBirthday = BigInt(overrideTrimmed)
+      }
+      if (effectiveBirthday < 0n || effectiveBirthday > U64_MAX) {
+        throw new Error('Birthday slot override must be a valid u64 (0 to 18446744073709551615)')
+      }
+      if (
+        restored.birthdaySlots.devnet < 0n ||
+        restored.birthdaySlots.devnet > U64_MAX ||
+        restored.birthdaySlots.mainnet < 0n ||
+        restored.birthdaySlots.mainnet > U64_MAX
+      ) {
+        throw new Error('Backup contains an out-of-range birthday slot')
       }
       const restoredSlots: Record<SolanaCluster, bigint> = {
         devnet: restored.birthdaySlots.devnet,
@@ -10279,6 +11237,27 @@ export function LiveWalletVault({
       setManualNoteKey('')
       setComplianceNoteKey('')
       setStatusMsg(null)
+      setShowInvoiceComposer(false)
+      setInvoiceTokenKind('SOL')
+      setInvoiceCustomMint('')
+      setInvoiceAmountText('')
+      setInvoiceMemoText('')
+      setDepositAmount('')
+      setDepositMemoText('')
+      setDepositCustomRecipient('')
+      setDepositInvoiceWarning(null)
+      setShowDepositCustomRecipient(false)
+      setDepositPaymentRequest(null)
+      setSendRecipient('')
+      setSendAmount('')
+      setSendMemoText('')
+      setPaymentRequestBanner(null)
+      paymentRequestRef.current = null
+      setWithdrawRecipient('')
+      setWithdrawAmount('')
+      setSwapAmount('')
+      setKaminoAmount('')
+      clearKnownKemRegistryCache()
       if (clusterChanged) {
         poolSeqRef.current += 1
         setPoolInfo(null)
@@ -10287,6 +11266,9 @@ export function LiveWalletVault({
         setPubSolLamports(0n)
         setPubTokens([])
         setDepositSource(DEPOSIT_NATIVE_SOL)
+        setDepositAmount('')
+        setDepositInvoiceWarning(null)
+        setDepositPaymentRequest(null)
         const nextDefaultRelay = restored.cluster === 'devnet' ? defaultDevnetRelay : defaultMainnetRelay
         const nextEffectiveRelay = customRelayByCluster[restored.cluster] ?? nextDefaultRelay
         setRelayDraft(nextEffectiveRelay)
@@ -10307,23 +11289,22 @@ export function LiveWalletVault({
         birthdaySlot: effectiveBirthday,
         resetStore: true,
       })
-      transferredToVault = unlockedEpoch !== null
       if (unlockedEpoch === null) return
       setBackupPassphrase('')
       setBackupPassphraseConfirm('')
       setRestoreBirthdayInput('')
       setShowTopBackupPanel(false)
       setBackupStatus(
-        `Restored Audren vault on ${restored.cluster} (birthday slot #${effectiveBirthday.toString()})`,
+        restored.legacyV1Backup
+          ? `Imported legacy Audren v1 backup seed into Audren v2 on ${restored.cluster}. Audren v2 derives fresh PQ addresses (aud1… / audpq1…) from this seed and does not hold retired v1 Pool #0 balances.`
+          : `Restored Audren v2 vault on ${restored.cluster} (birthday slot #${effectiveBirthday.toString()})`,
       )
     } catch (err) {
       const msg = formatUserActionError(err)
       setBackupStatus(msg)
       setErrorMsg(msg)
     } finally {
-      if (!transferredToVault) {
-        restoredSeed?.fill(0)
-      }
+      restoredSeed?.fill(0)
       setBusy(false)
     }
   }
@@ -10336,6 +11317,55 @@ export function LiveWalletVault({
 
   const activePlannedNotes =
     tab === 'send' ? plannedSendNotes : tab === 'withdraw' ? plannedWithdrawNotes : tab === 'swap' ? plannedSwapNotes : null
+
+  const handleSelectShieldedMint = (nextMint: string, rotateEscrowShard = false) => {
+    maxSendSeqRef.current += 1
+    maxWithdrawSeqRef.current += 1
+    maxSwapSeqRef.current += 1
+    setQuotingMaxSend(false)
+    setQuotingMaxWithdraw(false)
+    setQuotingMaxSwap(false)
+    lastQuotedMaxWithdrawRef.current = null
+    setSendFeePreview(null)
+    setWithdrawFeePreview(null)
+    setMergeFeeApproval(null)
+    setSelectedMintStr(nextMint)
+    const activeReq = paymentRequestRef.current
+    const reqMint = activeReq?.mint
+    if (activeReq && reqMint) {
+      if (reqMint !== nextMint) {
+        if (activeReq.amountBase !== undefined) {
+          setSendAmount('')
+        }
+        const reqSym = getTokenMeta(reqMint).symbol
+        setPaymentRequestBanner({
+          ...activeReq,
+          warning: `This payment request asks for ${reqSym}, while ${getTokenMeta(nextMint).symbol} is selected. Switch back to ${reqSym} or click Dismiss to clear the request.`,
+        })
+      } else {
+        setPaymentRequestBanner({
+          ...activeReq,
+          warning:
+            activeReq.cluster !== cluster
+              ? `This payment request targets ${activeReq.cluster === 'devnet' ? 'Devnet' : 'Mainnet'}, while your vault is on ${cluster === 'devnet' ? 'Devnet' : 'Mainnet'}. Switch cluster or dismiss this request before sending.`
+              : undefined,
+        })
+      }
+    }
+    setManualNoteKey('')
+    if (rotateEscrowShard) {
+      setSwapEscrowShard(pickRandomEscrowShard(NUM_ESCROW_SHARDS))
+    }
+    if (nextMint === swapOutMint) {
+      setSwapOutMint(
+        nextMint === WSOL_MINT
+          ? cluster === 'devnet'
+            ? USDC_DEVNET_MINT
+            : USDC_MAINNET_MINT
+          : WSOL_MINT,
+      )
+    }
+  }
 
   const resetGatewayToDefault = () => {
     maxSendSeqRef.current += 1
@@ -10384,7 +11414,9 @@ export function LiveWalletVault({
     if (!normalized) {
       setGatewayTestResult(null)
       setGatewayConfigError(
-        'Enter a valid https:// Gateway URL (or http://localhost / http://127.0.0.1 for local dev).',
+        /\[::1\]|(?:^|\/\/)::1(?::|\/|$)/.test(relayDraft.trim())
+          ? 'IPv6 loopback [::1] is not supported by browser CSP; use http://127.0.0.1 or http://localhost instead.'
+          : 'Enter a valid https:// Gateway URL (or http://localhost / http://127.0.0.1 for local dev).',
       )
       return
     }
@@ -10446,7 +11478,9 @@ export function LiveWalletVault({
     const normalized = normalizeCustomGatewayUrl(relayDraft)
     if (!normalized) {
       setGatewayConfigError(
-        'Enter a valid https:// Gateway URL (or http://localhost / http://127.0.0.1 for local dev).',
+        /\[::1\]|(?:^|\/\/)::1(?::|\/|$)/.test(relayDraft.trim())
+          ? 'IPv6 loopback [::1] is not supported by browser CSP; use http://127.0.0.1 or http://localhost instead.'
+          : 'Enter a valid https:// Gateway URL (or http://localhost / http://127.0.0.1 for local dev).',
       )
       return
     }
@@ -10584,7 +11618,7 @@ export function LiveWalletVault({
         <div className="lv-wallet-bar">
           {poolInfo && (
             <span className="lv-wallet-pill mono">
-              Pool #0 · {poolInfo.activeLanes} lanes · {poolInfo.totalNotes} notes
+              Pool #0 · H=26 · {poolInfo.totalNotes} notes
             </span>
           )}
           {connected ? (
@@ -11163,7 +12197,7 @@ export function LiveWalletVault({
                       rows={3}
                       value={watchFvkInput}
                       onChange={(e) => setWatchFvkInput(e.target.value)}
-                      placeholder='{"spendPk":"…","nk":"…","viewSk":"…","viewPk":"…"}'
+                      placeholder='{"spendPk":"…","nk":"…","xwingSeed":"…"}'
                     />
                     <div className="lv-receipt-actions" style={{ marginTop: '6px' }}>
                       <button
@@ -11217,7 +12251,7 @@ export function LiveWalletVault({
               }
             })()}
             useRelayer={useRelayer}
-            activeLanes={poolInfo?.activeLanes ?? 4}
+            activeLanes={1}
             shieldedAssetCount={totalShieldedByMint.length}
             unspentNoteCount={unspentNotes.length}
             poolTotalNotes={poolInfo?.totalNotes ?? '0'}
@@ -11392,7 +12426,7 @@ export function LiveWalletVault({
                       return
                     }
                     resetTransientActionState()
-                    lockWalletVaultState('Vault locked and secret keys scrubbed from memory.')
+                    lockWalletVaultState('Vault locked and secret key bytes cleared from memory.')
                   }}
                 >
                   <Lock size={12} /> Lock
@@ -11447,23 +12481,7 @@ export function LiveWalletVault({
                             <button
                               type="button"
                               className="lv-mini-btn"
-                              onClick={() => {
-                                maxSendSeqRef.current += 1
-                                maxWithdrawSeqRef.current += 1
-                                maxSwapSeqRef.current += 1
-                                setQuotingMaxSend(false)
-                                setQuotingMaxWithdraw(false)
-                                setQuotingMaxSwap(false)
-                                lastQuotedMaxWithdrawRef.current = null
-                                setSendFeePreview(null)
-                                setWithdrawFeePreview(null)
-                                setMergeFeeApproval(null)
-                                setSelectedMintStr(m)
-                                setManualNoteKey('')
-                                if (m === swapOutMint) {
-                                  setSwapOutMint(m === WSOL_MINT ? (cluster === 'devnet' ? USDC_DEVNET_MINT : USDC_MAINNET_MINT) : WSOL_MINT)
-                                }
-                              }}
+                              onClick={() => handleSelectShieldedMint(m, false)}
                             >
                               Select
                             </button>
@@ -11473,7 +12491,11 @@ export function LiveWalletVault({
                               type="button"
                               className="lv-mini-btn"
                               disabled={busy || poolSoftOrHardPaused || isWatchOnly || rootHistoryMigrationInProgress}
-                              onClick={() => handleBatchMergeNotes(m)}
+                              onClick={() =>
+                                handleBatchMergeNotes(m, {
+                                  excludeNote: activeMintStr === m ? manualPreferredNote : null,
+                                })
+                              }
                             >
                               <Layers size={12} /> Consolidate
                             </button>
@@ -11509,11 +12531,11 @@ export function LiveWalletVault({
                     )}
                     {[...allNotes]
                       .sort((a, b) =>
-                        b.leafIndex > a.leafIndex
+                        b.bundleIndex > a.bundleIndex
                           ? 1
-                          : b.leafIndex < a.leafIndex
+                          : b.bundleIndex < a.bundleIndex
                             ? -1
-                            : b.laneId - a.laneId,
+                            : b.slotInBundle - a.slotInBundle,
                       )
                       .slice(0, 25)
                       .map((n) => {
@@ -11532,7 +12554,7 @@ export function LiveWalletVault({
                                 {n.spent ? ' · Spent' : ''}
                               </span>
                               <span className="mono" style={{ fontSize: '12px' }}>
-                                Lane #{n.laneId} · Leaf #{n.leafIndex.toString()}
+                                Bundle #{n.bundleIndex.toString()} · Slot #{n.slotInBundle}
                                 {memoStr ? ` · Memo: ${memoStr}` : ''}
                               </span>
                             </div>
@@ -11600,7 +12622,7 @@ export function LiveWalletVault({
                 <>
                   <div className="lv-addr-row">
                     <span className="mono">
-                      {cluster === 'mainnet' ? 'Mainnet' : 'Devnet'} aud1 receive address (Bech32m)
+                      {cluster === 'mainnet' ? 'Mainnet' : 'Devnet'} PQ receive address (audpq1… zero-RPC)
                     </span>
                     {mainnetEphemeralGateActive ? (
                       <>
@@ -11623,18 +12645,46 @@ export function LiveWalletVault({
                       </>
                     ) : (
                       <>
-                        <code className="mono">{shortHash(keys.address, 14, 10)}</code>
+                        <code className="mono">{shortHash(keys.fullAddress, 14, 10)}</code>
                         <button
                           type="button"
                           className="lv-copy-chip"
                           onClick={() => {
                             if (mainnetEphemeralGateActive) return
-                            copyText('addr', keys.address)
+                            copyText('addr', keys.fullAddress)
                           }}
                         >
                           {copiedField === 'addr' ? <Check size={12} /> : <Copy size={12} />}
-                          {copiedField === 'addr' ? 'Copied' : 'Copy'}
+                          {copiedField === 'addr' ? 'Copied PQ' : 'Copy audpq1…'}
                         </button>
+                        <button
+                          type="button"
+                          className="lv-copy-chip"
+                          onClick={() => {
+                            if (mainnetEphemeralGateActive) return
+                            copyText('shortAddr', keys.shortAddress)
+                          }}
+                          title={
+                            kemKeyRegistered
+                              ? 'Compact aud1… address (KEM key registered on-chain)'
+                              : 'Compact aud1… address (register your X-Wing KEM key on-chain before sharing)'
+                          }
+                        >
+                          {copiedField === 'shortAddr' ? <Check size={12} /> : <Copy size={12} />}
+                          {copiedField === 'shortAddr' ? 'Copied aud1…' : 'aud1…'}
+                        </button>
+                        {!isWatchOnly && connected && !kemKeyRegistered && (
+                          <button
+                            type="button"
+                            className="lv-copy-chip"
+                            disabled={busy || registeringKemKey}
+                            onClick={() => void handleRegisterKemKey()}
+                            title="One-time on-chain X-Wing key registration (Tag 0x13) so senders can use your compact aud1… address"
+                          >
+                            {registeringKemKey ? <Loader2 size={12} className="spin" /> : <KeyRound size={12} />}
+                            {registeringKemKey ? 'Registering…' : 'Register aud1…'}
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="lv-copy-chip"
@@ -11773,18 +12823,16 @@ export function LiveWalletVault({
                             const pidBytes = memoTrimmed ? encodePaymentId(memoTrimmed) : null
                             const nonZeroPid = pidBytes && !isZeroPaymentId(pidBytes) ? pidBytes : null
                             const includeMint = Boolean(rawAmt || invoiceTokenKind !== 'SOL')
+                            const invoiceAddress = kemKeyRegistered ? keys.shortAddress : keys.fullAddress
+                            const canonicalMemo = nonZeroPid ? formatPaymentId(nonZeroPid) : null
                             uriOut = buildAudrenPaymentUri({
-                              address: keys.address,
+                              address: invoiceAddress,
                               ...(includeMint && targetMint ? { mint: targetMint } : {}),
                               ...(rawAmt ? { amount: rawAmt } : {}),
-                              ...(nonZeroPid ? { paymentId: nonZeroPid } : {}),
+                              ...(canonicalMemo ? { memo: canonicalMemo } : {}),
                             })
-                            const qs = new URLSearchParams({ to: keys.address })
-                            if (cluster === 'devnet') qs.set('cluster', 'devnet')
-                            if (nonZeroPid) {
-                              const canonicalMemo = formatPaymentId(nonZeroPid)
-                              if (canonicalMemo) qs.set('memo', canonicalMemo)
-                            }
+                            const qs = new URLSearchParams({ to: invoiceAddress, cluster })
+                            if (canonicalMemo) qs.set('memo', canonicalMemo)
                             if (includeMint && targetMint) qs.set('mint', targetMint)
                             if (rawAmt) qs.set('amount', rawAmt.toString())
                             webLinkOut = `https://audren.xyz/demo/?${qs.toString()}`
@@ -11796,23 +12844,28 @@ export function LiveWalletVault({
                           return <span className="lv-receipt-verdict is-forged">{invErr}</span>
                         }
                         return (
-                          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                            <button
-                              type="button"
-                              className="lv-mini-btn is-active"
-                              onClick={() => uriOut && copyText('invUri', uriOut)}
-                            >
-                              {copiedField === 'invUri' ? <Check size={12} /> : <Copy size={12} />}
-                              {copiedField === 'invUri' ? 'Copied audren: URI' : 'Copy audren: URI'}
-                            </button>
-                            <button
-                              type="button"
-                              className="lv-mini-btn"
-                              onClick={() => webLinkOut && copyText('invLink', webLinkOut)}
-                            >
-                              {copiedField === 'invLink' ? <Check size={12} /> : <Copy size={12} />}
-                              {copiedField === 'invLink' ? 'Copied web link' : 'Copy shareable link'}
-                            </button>
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                              <button
+                                type="button"
+                                className="lv-mini-btn is-active"
+                                onClick={() => webLinkOut && copyText('invLink', webLinkOut)}
+                              >
+                                {copiedField === 'invLink' ? <Check size={12} /> : <Copy size={12} />}
+                                {copiedField === 'invLink' ? 'Copied web link' : 'Copy shareable link'}
+                              </button>
+                              <button
+                                type="button"
+                                className="lv-mini-btn"
+                                onClick={() => uriOut && copyText('invUri', uriOut)}
+                              >
+                                {copiedField === 'invUri' ? <Check size={12} /> : <Copy size={12} />}
+                                {copiedField === 'invUri' ? 'Copied audren: URI' : 'Copy audren: URI'}
+                              </button>
+                            </div>
+                            <span style={{ fontSize: '11.5px', color: 'var(--ink-secondary)' }}>
+                              Shareable link pins cluster={cluster}. Raw audren: URIs omit network cluster.
+                            </span>
                           </div>
                         )
                       })()}
@@ -12235,15 +13288,48 @@ export function LiveWalletVault({
                     <select
                       className="lv-select mono"
                       value={depositSource}
-                      onChange={(e) => setDepositSource(e.target.value)}
+                      onChange={(e) => {
+                        const nextSrc = e.target.value
+                        setDepositSource(nextSrc)
+                        const nextTok =
+                          nextSrc === DEPOSIT_NATIVE_SOL
+                            ? undefined
+                            : (pubTokens.find((t) => t.ata === nextSrc) ??
+                              pubTokens.find((t) => t.mint === nextSrc))
+                        const nextMint = nextSrc === DEPOSIT_NATIVE_SOL ? WSOL_MINT : (nextTok?.mint ?? nextSrc)
+                        const depReq = depositPaymentRequestRef.current
+                        const depReqMint = depReq?.mint
+                        if (depReq && depReqMint) {
+                          if (depReqMint !== nextMint) {
+                            if (depReq.amountBase !== undefined) {
+                              setDepositAmount('')
+                            }
+                            const reqSym = getTokenMeta(depReqMint).symbol
+                            const selSym = nextSrc === DEPOSIT_NATIVE_SOL ? 'SOL' : getTokenMeta(nextMint).symbol
+                            setDepositInvoiceWarning(
+                              `This payment invoice requests ${reqSym}, while ${selSym} is selected. Switch back to ${reqSym} or click Dismiss to clear the invoice.`,
+                            )
+                          } else {
+                            setDepositInvoiceWarning(
+                              depReq.cluster !== cluster
+                                ? `This payment invoice targets ${depReq.cluster === 'devnet' ? 'Devnet' : 'Mainnet'}, while your vault is on ${cluster === 'devnet' ? 'Devnet' : 'Mainnet'}. Switch cluster or dismiss this invoice before shielding.`
+                                : null,
+                            )
+                          }
+                        }
+                      }}
                     >
                       <option value={DEPOSIT_NATIVE_SOL}>SOL ({formatUnits(pubSolLamports, 9)} available)</option>
-                      {pubTokens.map((t) => (
-                        <option key={t.mint} value={t.mint}>
-                          {t.mint === WSOL_MINT ? 'WSOL (SPL)' : getTokenMeta(t.mint).symbol}
-                          {t.tokenProgram === TOKEN_2022_PROGRAM_ID ? ' [Token-2022]' : ' [SPL]'} ({t.uiAmountString} available)
-                        </option>
-                      ))}
+                      {pubTokens.map((t) => {
+                        const duplicateMint = pubTokens.filter((x) => x.mint === t.mint).length > 1
+                        return (
+                          <option key={t.ata} value={t.ata}>
+                            {t.mint === WSOL_MINT ? 'WSOL (SPL)' : getTokenMeta(t.mint).symbol}
+                            {t.tokenProgram === TOKEN_2022_PROGRAM_ID ? ' [Token-2022]' : ' [SPL]'}
+                            {duplicateMint ? ` · ${shortHash(t.ata, 4, 4)}` : ''} ({t.uiAmountString} available)
+                          </option>
+                        )
+                      })}
                     </select>
                   </div>
                   <div className="lv-field-block">
@@ -12255,14 +13341,24 @@ export function LiveWalletVault({
                           className="lv-inline-link mono"
                           onClick={() => {
                             if (depositSource === DEPOSIT_NATIVE_SOL) {
-                              const reserve = feeFromAmount ? 500_000n : 5_000_000n
+                              const isCustomRec =
+                                showDepositCustomRecipient && Boolean(depositCustomRecipient.trim())
+                              const noteRent =
+                                (isCustomRec
+                                  ? (poolInfo?.deterministicNoteRentFeeWithKem ?? poolInfo?.deterministicNoteRentFee)
+                                  : poolInfo?.deterministicNoteRentFee) ??
+                                (isCustomRec ? 9_605_514n : 1_661_834n)
+                              const txFeeBuffer = 100_000n
+                              const reserve = feeFromAmount ? txFeeBuffer : noteRent + 2_500_000n
                               const maxLamports =
                                 pubSolLamports > reserve ? pubSolLamports - reserve : 0n
                               setDepositAmount(
                                 maxLamports > 0n ? formatUnitsExact(maxLamports, 9) : '',
                               )
                             } else {
-                              const tok = pubTokens.find((t) => t.mint === depositSource)
+                              const tok =
+                                pubTokens.find((t) => t.ata === depositSource) ??
+                                pubTokens.find((t) => t.mint === depositSource)
                               if (tok) setDepositAmount(tok.uiAmountString)
                             }
                           }}
@@ -12309,7 +13405,11 @@ export function LiveWalletVault({
                           className="lv-inline-link mono"
                           onClick={() =>
                             setShowDepositCustomRecipient((v) => {
-                              if (v) setDepositCustomRecipient('')
+                              if (v) {
+                                setDepositCustomRecipient('')
+                                setDepositInvoiceWarning(null)
+                                setDepositPaymentRequest(null)
+                              }
                               return !v
                             })
                           }
@@ -12337,20 +13437,93 @@ export function LiveWalletVault({
                           value={depositCustomRecipient}
                           onChange={(e) => {
                             const val = e.target.value
-                            if (/^(?:audren:|https?:\/\/)/i.test(val.trim())) {
+                            const asciiTrimmedVal = val.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '')
+                            if (/^(?:audren:|https?:\/\/)/i.test(asciiTrimmedVal)) {
                               try {
-                                const parsed = parseAudrenPaymentUri(val.trim())
+                                const {
+                                  parsed,
+                                  cluster: pastedCluster,
+                                  effectiveMint,
+                                } = parseAudrenInvoiceInput(val)
                                 setDepositCustomRecipient(parsed.address)
-                                if (parsed.paymentIdDisplay) setDepositMemoText(parsed.paymentIdDisplay)
+                                // Always overwrite previous memo/amount so stale recipient fields never leak
+                                setDepositMemoText(parsed.memo ?? '')
+                                setDepositAmount('')
+                                if (parsed.amount !== null) {
+                                  // Disable rent-from-amount deduction so an invoiced amount settles in full
+                                  setFeeFromAmount(false)
+                                }
+                                setDepositPaymentRequest({
+                                  cluster: pastedCluster ?? cluster,
+                                  address: parsed.address,
+                                  mint: effectiveMint,
+                                  amountBase: parsed.amount ?? undefined,
+                                  memo: parsed.memo ?? undefined,
+                                  paymentIdBytes: parsed.paymentId ?? undefined,
+                                })
+                                let warning: string | null = null
+                                if (pastedCluster && pastedCluster !== cluster) {
+                                  const reqLabel = pastedCluster === 'devnet' ? 'Devnet' : 'Mainnet'
+                                  const activeLabel = cluster === 'devnet' ? 'Devnet' : 'Mainnet'
+                                  warning = `This payment link targets ${reqLabel}, while your vault is on ${activeLabel}. Amount was cleared so you do not shield funds on the wrong network. Switch cluster first or verify before entering an amount.`
+                                } else if (effectiveMint) {
+                                  const meta = getTokenMeta(effectiveMint)
+                                  if (effectiveMint === WSOL_MINT) {
+                                    setDepositSource(DEPOSIT_NATIVE_SOL)
+                                    if (parsed.amount !== null) {
+                                      setDepositAmount(formatUnitsExact(parsed.amount, 9))
+                                    }
+                                  } else {
+                                    const matchTok = pubTokens.find((t) => t.mint === effectiveMint)
+                                    if (matchTok) {
+                                      setDepositSource(matchTok.ata)
+                                      if (parsed.amount !== null) {
+                                        setDepositAmount(formatUnitsExact(parsed.amount, matchTok.decimals))
+                                      }
+                                    } else {
+                                      const amtDesc =
+                                        parsed.amount !== null
+                                          ? meta.decimalsKnown
+                                            ? `${formatUnitsExact(parsed.amount, meta.decimals)} ${meta.symbol}`
+                                            : `${parsed.amount.toString()} raw units of ${meta.symbol}`
+                                          : meta.symbol
+                                      warning = `This payment URI requests ${amtDesc}, which is not in your connected wallet token balances yet. Amount was cleared so you do not shield the wrong asset by mistake.`
+                                    }
+                                  }
+                                }
+                                setDepositInvoiceWarning(warning)
                                 return
                               } catch {
                                 // fall through so inline validation reports malformed URI
                               }
                             }
+                            setDepositInvoiceWarning(null)
+                            if (
+                              depositPaymentRequestRef.current &&
+                              val.trim() !== depositPaymentRequestRef.current.address
+                            ) {
+                              setDepositPaymentRequest(null)
+                            }
                             setDepositCustomRecipient(val)
                           }}
                           placeholder="Recipient aud1… address or audren: URI (leave blank for your own vault)"
                         />
+                        {depositInvoiceWarning && (
+                          <div className="lv-notice-bar is-warn" style={{ marginTop: '6px' }}>
+                            <AlertCircle size={14} style={{ flexShrink: 0 }} />
+                            <span style={{ flex: 1, fontSize: '13px' }}>{depositInvoiceWarning}</span>
+                            <button
+                              type="button"
+                              className="lv-mini-btn"
+                              onClick={() => {
+                                setDepositInvoiceWarning(null)
+                                setDepositPaymentRequest(null)
+                              }}
+                            >
+                              Dismiss
+                            </button>
+                          </div>
+                        )}
                         {depositCustomRecipientError && (
                           <span className="lv-receipt-verdict is-forged">{depositCustomRecipientError}</span>
                         )}
@@ -12383,11 +13556,31 @@ export function LiveWalletVault({
                         : 'Install a Solana wallet to shield'
                       : mainnetEphemeralGateActive
                         ? 'Confirm seed backup above to enable Mainnet deposit'
-                        : showDepositCustomRecipient && depositCustomRecipient.trim()
-                          ? `Shield ${depositSource === DEPOSIT_NATIVE_SOL ? 'SOL' : getTokenMeta(depositSource).symbol} to ${shortHash(depositCustomRecipient.trim(), 8, 5)}`
-                          : depositSource === DEPOSIT_NATIVE_SOL
-                            ? 'Shield SOL into private pool'
-                            : `Shield ${getTokenMeta(depositSource).symbol} into private pool`}
+                        : (() => {
+                            const depTok =
+                              depositSource === DEPOSIT_NATIVE_SOL
+                                ? undefined
+                                : (pubTokens.find((t) => t.ata === depositSource) ??
+                                  pubTokens.find((t) => t.mint === depositSource))
+                            const depDec =
+                              depositSource === DEPOSIT_NATIVE_SOL
+                                ? 9
+                                : (depTok?.decimals ??
+                                  getTokenMeta(depTok?.mint ?? depositSource).decimals ??
+                                  9)
+                            const depSym =
+                              depositSource === DEPOSIT_NATIVE_SOL
+                                ? 'SOL'
+                                : getTokenMeta(depTok?.mint ?? depositSource).symbol
+                            const depAmtParsed = parseUnits(depositAmount, depDec)
+                            const depAmtText =
+                              depAmtParsed && depAmtParsed > 0n
+                                ? `${formatUnitsExact(depAmtParsed, depDec)} ${depSym}`
+                                : depSym
+                            return showDepositCustomRecipient && depositCustomRecipient.trim()
+                              ? `Shield ${depAmtText} to ${shortHash(depositCustomRecipient.trim(), 8, 5)}`
+                              : `Shield ${depAmtText} into private pool`
+                          })()}
                   </button>
                 </>
               )}
@@ -12418,31 +13611,7 @@ export function LiveWalletVault({
                     <select
                       className="lv-select mono"
                       value={activeMintStr}
-                      onChange={(e) => {
-                        const nextMint = e.target.value
-                        maxSendSeqRef.current += 1
-                        maxWithdrawSeqRef.current += 1
-                        maxSwapSeqRef.current += 1
-                        setQuotingMaxSend(false)
-                        setQuotingMaxWithdraw(false)
-                        setQuotingMaxSwap(false)
-                        lastQuotedMaxWithdrawRef.current = null
-                        setSendFeePreview(null)
-                        setWithdrawFeePreview(null)
-                        setMergeFeeApproval(null)
-                        setSelectedMintStr(nextMint)
-                        setManualNoteKey('')
-                        setSwapEscrowShard(pickRandomEscrowShard(NUM_ESCROW_SHARDS))
-                        if (nextMint === swapOutMint) {
-                          setSwapOutMint(
-                            nextMint === WSOL_MINT
-                              ? cluster === 'devnet'
-                                ? USDC_DEVNET_MINT
-                                : USDC_MAINNET_MINT
-                              : WSOL_MINT,
-                          )
-                        }
-                      }}
+                      onChange={(e) => handleSelectShieldedMint(e.target.value, true)}
                       disabled={totalShieldedByMint.length === 0}
                     >
                       {totalShieldedByMint.length === 0 ? (
@@ -12494,7 +13663,11 @@ export function LiveWalletVault({
                         type="button"
                         className="lv-mini-btn"
                         disabled={busy || poolSoftOrHardPaused || isWatchOnly || rootHistoryMigrationInProgress}
-                        onClick={() => void handleBatchMergeNotes(activeMintStr)}
+                        onClick={() =>
+                          void handleBatchMergeNotes(activeMintStr, {
+                            excludeNote: manualPreferredNote,
+                          })
+                        }
                       >
                         <Layers size={12} /> Consolidate only
                       </button>
@@ -12527,42 +13700,37 @@ export function LiveWalletVault({
                           value={sendRecipient}
                           onChange={(e) => {
                             const val = e.target.value
-                            if (/^(?:audren:|https?:\/\/)/i.test(val.trim())) {
+                            const asciiTrimmedVal = val.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '')
+                            if (/^(?:audren:|https?:\/\/)/i.test(asciiTrimmedVal)) {
                               try {
-                                const trimmedVal = val.trim()
-                                const parsed = parseAudrenPaymentUri(trimmedVal)
-                                let pastedCluster: SolanaCluster | null = null
-                                if (/^https?:\/\//i.test(trimmedVal)) {
-                                  try {
-                                    const cp = new URL(trimmedVal).searchParams.get('cluster')?.trim().toLowerCase()
-                                    if (cp === 'devnet' || cp === 'mainnet') pastedCluster = cp
-                                  } catch {
-                                    // URL already validated by parseAudrenPaymentUri
-                                  }
-                                }
+                                const {
+                                  parsed,
+                                  cluster: pastedCluster,
+                                  effectiveMint,
+                                } = parseAudrenInvoiceInput(val)
                                 setSendRecipient(parsed.address)
                                 // Always overwrite previous memo/amount so stale recipient fields never leak
-                                setSendMemoText(parsed.paymentIdDisplay ?? '')
+                                setSendMemoText(parsed.memo ?? '')
                                 setSendAmount('')
                                 let warning: string | null = null
-                                const reqMint = parsed.mint ?? activeMintStr
+                                const reqMint = effectiveMint ?? activeMintStr
                                 const hasMint = totalShieldedByMint.some(([m]) => m === reqMint)
                                 const meta = getTokenMeta(reqMint)
                                 if (pastedCluster && pastedCluster !== cluster) {
                                   const reqLabel = pastedCluster === 'devnet' ? 'Devnet' : 'Mainnet'
                                   const activeLabel = cluster === 'devnet' ? 'Devnet' : 'Mainnet'
                                   warning = `This payment link targets ${reqLabel}, while your vault is on ${activeLabel}. Amount was cleared so you do not send funds on the wrong network. Switch cluster first or verify before entering an amount.`
-                                } else if (parsed.mint && !hasMint && totalShieldedByMint.length > 0) {
+                                } else if (effectiveMint && !hasMint && totalShieldedByMint.length > 0) {
                                   const amtDesc =
-                                    parsed.amount !== undefined
+                                    parsed.amount !== null
                                       ? meta.decimalsKnown
                                         ? `${formatUnitsExact(parsed.amount, meta.decimals)} ${meta.symbol}`
                                         : `${parsed.amount.toString()} raw units of ${meta.symbol}`
                                       : meta.symbol
                                   warning = `This payment URI requests ${amtDesc}, which is not in your shielded vault yet. Amount was cleared so you do not send ${activeMintMeta.symbol} by mistake.`
                                 } else {
-                                  if (parsed.mint) setSelectedMintStr(parsed.mint)
-                                  if (parsed.amount !== undefined) {
+                                  if (effectiveMint) setSelectedMintStr(effectiveMint)
+                                  if (parsed.amount !== null) {
                                     if (meta.decimalsKnown) {
                                       setSendAmount(formatUnitsExact(parsed.amount, meta.decimals))
                                     } else {
@@ -12571,17 +13739,18 @@ export function LiveWalletVault({
                                   }
                                 }
                                 paymentRequestRef.current = {
+                                  cluster: pastedCluster ?? cluster,
                                   address: parsed.address,
-                                  mint: parsed.mint,
-                                  amountBase: parsed.amount,
-                                  memo: parsed.paymentIdDisplay,
-                                  paymentIdBytes: parsed.paymentIdBytes,
+                                  mint: effectiveMint,
+                                  amountBase: parsed.amount ?? undefined,
+                                  memo: parsed.memo ?? undefined,
+                                  paymentIdBytes: parsed.paymentId ?? undefined,
                                 }
                                 setPaymentRequestBanner({
                                   address: parsed.address,
-                                  mint: parsed.mint,
-                                  amountBase: parsed.amount,
-                                  memo: parsed.paymentIdDisplay,
+                                  mint: effectiveMint,
+                                  amountBase: parsed.amount ?? undefined,
+                                  memo: parsed.memo ?? undefined,
                                   warning,
                                 })
                                 return
@@ -12590,6 +13759,13 @@ export function LiveWalletVault({
                               }
                             }
                             setSendRecipient(val)
+                            if (
+                              paymentRequestRef.current &&
+                              val.trim() !== paymentRequestRef.current.address
+                            ) {
+                              paymentRequestRef.current = null
+                              setPaymentRequestBanner(null)
+                            }
                           }}
                           placeholder="aud1… or paste audren: payment URI"
                         />
@@ -12651,6 +13827,9 @@ export function LiveWalletVault({
                           }}
                           placeholder="e.g. 0.01"
                         />
+                        {sendAmount.includes(',') && (
+                          <span className="lv-receipt-verdict is-forged">{COMMA_DECIMAL_ERROR}</span>
+                        )}
                       </div>
                       {activeSendFeePreview && (
                         <div className="lv-quote-card">
@@ -12666,6 +13845,110 @@ export function LiveWalletVault({
                           </p>
                         </div>
                       )}
+                      {pendingInvoiceSend && pendingInvoiceSend.cluster === cluster && (
+                        <div className="lv-notice-bar is-warn" style={{ flexDirection: 'column', alignItems: 'stretch', gap: '8px' }}>
+                          <div style={{ display: 'flex', alignItems: 'flex-start', gap: '8px' }}>
+                            <AlertCircle size={14} style={{ flexShrink: 0, marginTop: '2px' }} />
+                            <span style={{ flex: 1, fontSize: '13px' }}>
+                              Previous private send ({shortHash(pendingInvoiceSend.signature, 8, 6)}) is pending confirmation on Solana. Check on-chain status before sending again so you do not double-pay.
+                            </span>
+                          </div>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
+                            <a
+                              href={solscanTx(pendingInvoiceSend.signature, pendingInvoiceSend.cluster)}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="lv-mini-btn"
+                            >
+                              View on Solscan <ArrowUpRight size={12} />
+                            </a>
+                            <button
+                              type="button"
+                              className="lv-mini-btn"
+                              disabled={checkingPendingInvoice || busy}
+                              onClick={async () => {
+                                const pending = pendingInvoiceSend
+                                if (!pending) return
+                                const myCheckSeq = ++checkPendingInvoiceSeqRef.current
+                                const startVaultEpoch = vaultEpochRef.current
+                                const startCluster = clusterRef.current
+                                const isStillSamePending = () =>
+                                  checkPendingInvoiceSeqRef.current === myCheckSeq &&
+                                  vaultEpochRef.current === startVaultEpoch &&
+                                  clusterRef.current === startCluster &&
+                                  pendingInvoiceSendRef.current?.signature === pending.signature
+                                setCheckingPendingInvoice(true)
+                                setErrorMsg(null)
+                                try {
+                                  const res = await fetch('/api/rpc/accounts', {
+                                    method: 'POST',
+                                    headers: { 'content-type': 'application/json' },
+                                    body: JSON.stringify({
+                                      cluster: pending.cluster,
+                                      addresses: [pending.nf0Pda],
+                                      commitment: 'confirmed',
+                                    }),
+                                  })
+                                  if (!isStillSamePending()) return
+                                  const json = (await res.json().catch(() => ({}))) as {
+                                    accounts?: Array<string | null>
+                                    owners?: Array<string | null>
+                                    error?: string
+                                  }
+                                  if (!isStillSamePending()) return
+                                  if (!res.ok || !Array.isArray(json.accounts)) {
+                                    throw new Error(json.error ?? `RPC status check failed (HTTP ${res.status})`)
+                                  }
+                                  // NullifierPDA is a 0-byte account whose base64 data is `""` (empty string),
+                                  // so check `!== null && !== undefined` rather than truthiness!
+                                  if (
+                                    json.accounts[0] !== null &&
+                                    json.accounts[0] !== undefined &&
+                                    json.owners?.[0] === AUDREN_PROGRAM_ID
+                                  ) {
+                                    setPendingInvoiceSend(null)
+                                    setSendAmount('')
+                                    setSendMemoText('')
+                                    setSendFeePreview(null)
+                                    setPaymentRequestBanner(null)
+                                    paymentRequestRef.current = null
+                                    setStatusMsg('Previous private send confirmed on-chain. Syncing private balance…')
+                                    if (keys && store) {
+                                      void syncVault(keys, pending.cluster, store, walletScope).catch(() => {})
+                                    }
+                                  } else {
+                                    setStatusMsg(
+                                      `Nullifier for tx ${shortHash(pending.signature, 8, 6)} is not confirmed on-chain yet. Check Solscan and retry shortly, or unlock below only if Solscan shows the transaction failed or expired.`,
+                                    )
+                                  }
+                                } catch (checkErr) {
+                                  if (isStillSamePending()) {
+                                    setErrorMsg(formatUserActionError(checkErr))
+                                  }
+                                } finally {
+                                  if (checkPendingInvoiceSeqRef.current === myCheckSeq) {
+                                    setCheckingPendingInvoice(false)
+                                  }
+                                }
+                              }}
+                            >
+                              {checkingPendingInvoice ? <Loader2 size={12} className="spin" /> : <RefreshCw size={12} />}
+                              Check status on-chain
+                            </button>
+                            <button
+                              type="button"
+                              className="lv-mini-btn"
+                              disabled={checkingPendingInvoice || busy}
+                              onClick={() => {
+                                setPendingInvoiceSend(null)
+                                setStatusMsg('Pending send guard cleared after Solscan verification.')
+                              }}
+                            >
+                              Confirmed failed on Solscan · unlock
+                            </button>
+                          </div>
+                        </div>
+                      )}
                       <button
                         type="button"
                         className="btn-primary lv-submit-btn"
@@ -12677,16 +13960,47 @@ export function LiveWalletVault({
                           !activeMintMeta.decimalsKnown ||
                           !sendRecipientCheck.valid ||
                           Boolean(sendMemoCheck.error) ||
-                          rootHistoryMigrationInProgress
+                          rootHistoryMigrationInProgress ||
+                          Boolean(pendingInvoiceSend && pendingInvoiceSend.cluster === cluster)
                         }
                         onClick={() => {
                           if (needsBatchConsolidation) {
-                            const reqAmt = (parseUnits(sendAmount, activeMintDecimals) ?? 0n) + (activeSendFeePreview?.relayerFee ?? 0n)
+                            const parsedSendAmt = parseUnits(sendAmount, activeMintDecimals) ?? 0n
+                            const reqAmt = parsedSendAmt + (activeSendFeePreview?.relayerFee ?? 0n)
                             void handleAutoConsolidateAndRun({
                               mintStr: activeMintStr,
                               targetAmount: reqAmt,
                               initialNotes: activeMintNotes,
                               actionLabel: `sending ${activeMintMeta.symbol}`,
+                              preferredNote: manualPreferredNote,
+                              requirePinnedNoteKey: manualNoteKey,
+                              preflightCheck: async () => {
+                                const matchingSendReq =
+                                  paymentRequestRef.current &&
+                                  paymentRequestRef.current.address === sendRecipient.trim()
+                                    ? paymentRequestRef.current
+                                    : null
+                                if (matchingSendReq) {
+                                  if (matchingSendReq.cluster !== cluster) {
+                                    throw new Error(
+                                      `This payment request targets ${matchingSendReq.cluster === 'devnet' ? 'Devnet' : 'Mainnet'}, while your vault is on ${cluster === 'devnet' ? 'Devnet' : 'Mainnet'}. Switch cluster or dismiss the payment request before sending.`,
+                                    )
+                                  }
+                                  if (matchingSendReq.mint && matchingSendReq.mint !== activeMintStr) {
+                                    throw new Error(
+                                      `This payment request asks for ${getTokenMeta(matchingSendReq.mint).symbol}, while ${activeMintMeta.symbol} is selected. Switch to the requested asset or dismiss the payment request before sending.`,
+                                    )
+                                  }
+                                  if (
+                                    matchingSendReq.amountBase !== undefined &&
+                                    parsedSendAmt !== matchingSendReq.amountBase
+                                  ) {
+                                    throw new Error(
+                                      `Send amount (${formatUnitsExact(parsedSendAmt, activeMintDecimals)} ${activeMintMeta.symbol}) does not match the invoiced ${formatUnitsExact(matchingSendReq.amountBase, activeMintDecimals)} ${activeMintMeta.symbol}. Match the exact invoiced amount or dismiss the payment request before sending.`,
+                                    )
+                                  }
+                                }
+                              },
                               runAction: (freshNotes) =>
                                 handleTransactAction('send', { overrideNotes: freshNotes, allowWhileBusy: true }),
                             })
@@ -12696,9 +14010,16 @@ export function LiveWalletVault({
                         }}
                       >
                         {busy ? <Loader2 size={15} className="spin" /> : needsBatchConsolidation ? <Layers size={15} /> : <Send size={15} />}
-                        {needsBatchConsolidation
-                          ? `Consolidate & send ${activeMintMeta.symbol} privately`
-                          : `Send ${activeMintMeta.symbol} privately`}
+                        {(() => {
+                          const parsedSend = parseUnits(sendAmount, activeMintDecimals)
+                          const label =
+                            parsedSend && parsedSend > 0n
+                              ? `${formatUnitsExact(parsedSend, activeMintDecimals)} ${activeMintMeta.symbol}`
+                              : activeMintMeta.symbol
+                          return needsBatchConsolidation
+                            ? `Consolidate & send ${label} privately`
+                            : `Send ${label} privately`
+                        })()}
                       </button>
                     </>
                   )}
@@ -12725,7 +14046,7 @@ export function LiveWalletVault({
                         <div className="lv-notice-bar is-warn">
                           <AlertCircle size={14} />
                           <span style={{ flex: 1 }}>
-                            Direct wallet submission uses 1,232 B Solana v0 packets: padded 2-nullifier or multi-hop swaps require a Gateway (4,096 B Transaction v1), or switch to Economy mode (1-input) in Advanced controls for compact 1-hop direct swaps.
+                            Direct wallet submission compiles Solana Transaction v1 (0x81, up to 4,096 B) automatically when payloads exceed 1,232 B; your connected wallet signs directly as fee payer.
                           </span>
                         </div>
                       )}
@@ -12798,6 +14119,9 @@ export function LiveWalletVault({
                           }}
                           placeholder="e.g. 0.05"
                         />
+                        {swapAmount.includes(',') && (
+                          <span className="lv-receipt-verdict is-forged">{COMMA_DECIMAL_ERROR}</span>
+                        )}
                       </div>
                       {cluster === 'mainnet' && (
                         <div className="lv-field-block">
@@ -12979,6 +14303,8 @@ export function LiveWalletVault({
                               targetAmount: reqAmt,
                               initialNotes: activeMintNotes,
                               actionLabel: `swapping ${activeMintMeta.symbol}`,
+                              preferredNote: manualPreferredNote,
+                              requirePinnedNoteKey: manualNoteKey,
                               runAction: (freshNotes) =>
                                 handleShieldedSwap({ overrideNotes: freshNotes, allowWhileBusy: true }),
                             })
@@ -12988,11 +14314,17 @@ export function LiveWalletVault({
                         }}
                       >
                         {busy ? <Loader2 size={15} className="spin" /> : needsBatchConsolidation ? <Layers size={15} /> : <ArrowLeftRight size={15} />}
-                        {cluster !== 'mainnet'
-                          ? 'Shielded swap available on Mainnet only'
-                          : needsBatchConsolidation
-                            ? `Consolidate & swap ${activeMintMeta.symbol} to ${swapOutMeta.symbol}`
-                            : `Swap ${activeMintMeta.symbol} to ${swapOutMeta.symbol} privately`}
+                        {(() => {
+                          if (cluster !== 'mainnet') return 'Shielded swap available on Mainnet only'
+                          const parsedSwap = parseUnits(swapAmount, activeMintDecimals)
+                          const inLabel =
+                            parsedSwap && parsedSwap > 0n
+                              ? `${formatUnitsExact(parsedSwap, activeMintDecimals)} ${activeMintMeta.symbol}`
+                              : activeMintMeta.symbol
+                          return needsBatchConsolidation
+                            ? `Consolidate & swap ${inLabel} to ${swapOutMeta.symbol}`
+                            : `Swap ${inLabel} to ${swapOutMeta.symbol} privately`
+                        })()}
                       </button>
                     </>
                   )}
@@ -13029,9 +14361,9 @@ export function LiveWalletVault({
                           }}
                           placeholder="Public Solana address (for example: 7xKX…)"
                         />
-                        {/^aud1[a-z0-9]{10,}$/i.test(withdrawRecipient.trim()) && (
+                        {/^(audpq1|aud1)[a-z0-9]{10,}$/i.test(withdrawRecipient.trim()) && (
                           <p className="lv-quote-loading" style={{ color: '#9c2d19' }}>
-                            That is a private <code>aud1…</code> address. Switch to the{' '}
+                            That is a private <code>audpq1… / aud1…</code> address. Switch to the{' '}
                             <button
                               type="button"
                               className="lv-inline-link"
@@ -13077,6 +14409,9 @@ export function LiveWalletVault({
                           }}
                           placeholder="e.g. 0.01"
                         />
+                        {withdrawAmount.includes(',') && (
+                          <span className="lv-receipt-verdict is-forged">{COMMA_DECIMAL_ERROR}</span>
+                        )}
                         {activeMintStr === WSOL_MINT && unwrapWsol && (
                           <span className="lv-quote-loading mono" style={{ color: 'var(--vault)' }}>
                             Arrives as native SOL · works for brand-new 0-SOL wallets
@@ -13146,6 +14481,8 @@ export function LiveWalletVault({
                               targetAmount: reqAmt,
                               initialNotes: activeMintNotes,
                               actionLabel: `withdrawing ${activeMintMeta.symbol}`,
+                              preferredNote: manualPreferredNote,
+                              requirePinnedNoteKey: manualNoteKey,
                               preflightCheck: useRelayer
                                 ? async () => {
                                     const client = createRelayClient(relayUrl)
@@ -13176,9 +14513,16 @@ export function LiveWalletVault({
                         }}
                       >
                         {busy ? <Loader2 size={15} className="spin" /> : needsBatchConsolidation ? <Layers size={15} /> : <ArrowUpFromLine size={15} />}
-                        {needsBatchConsolidation
-                          ? `Consolidate & withdraw ${activeMintMeta.symbol}`
-                          : `Withdraw ${activeMintMeta.symbol}`}
+                        {(() => {
+                          const parsedWd = parseUnits(withdrawAmount, activeMintDecimals)
+                          const label =
+                            parsedWd && parsedWd > 0n
+                              ? `${formatUnitsExact(parsedWd, activeMintDecimals)} ${activeMintMeta.symbol}`
+                              : activeMintMeta.symbol
+                          return needsBatchConsolidation
+                            ? `Consolidate & withdraw ${label}`
+                            : `Withdraw ${label}`
+                        })()}
                       </button>
                     </>
                   )}
@@ -13306,6 +14650,9 @@ export function LiveWalletVault({
                         }}
                         placeholder={kaminoAction.endsWith('supply') || kaminoAction.endsWith('deposit') ? 'e.g. 1.00' : 'e.g. 0.80'}
                       />
+                      {kaminoAmount.includes(',') && (
+                        <span className="lv-receipt-verdict is-forged">{COMMA_DECIMAL_ERROR}</span>
+                      )}
                     </div>
 
                     <div className="lv-quote-card">
@@ -13431,6 +14778,8 @@ export function LiveWalletVault({
                             mintStr: kaminoInMint,
                             targetAmount: reqAmt,
                             initialNotes: kaminoNotes,
+                            preferredNote: kaminoPreferredNote,
+                            requirePinnedNoteKey: kaminoPinnedKey,
                             actionLabel: 'executing Kamino DeFi',
                             runAction: (freshNotes) =>
                               handleKaminoDefiExec({ overrideNotes: freshNotes, allowWhileBusy: true }),
@@ -13441,20 +14790,32 @@ export function LiveWalletVault({
                       }}
                     >
                       {busy ? <Loader2 size={15} className="spin" /> : needsKaminoBatchConsolidation ? <Layers size={15} /> : <Landmark size={15} />}
-                      {needsKaminoBatchConsolidation
-                        ? `Consolidate & execute ${kaminoAction.startsWith('klend_') ? 'Kamino Lending' : 'Kamino Vault'}`
-                        : kaminoAction === 'klend_supply'
-                          ? 'Supply USDC -> shielded cUSDC (Kamino Lending)'
-                          : kaminoAction === 'klend_redeem'
-                            ? 'Redeem cUSDC -> shielded USDC (Kamino Lending)'
-                            : kaminoAction === 'kvault_deposit'
-                              ? 'Deposit USDC -> shielded kPrimeUSDC (Kamino Vault)'
-                              : 'Withdraw kPrimeUSDC -> shielded USDC (Kamino Vault)'}
+                      {(() => {
+                        const parsedKamino = parseUnits(kaminoAmount, 6)
+                        const kaminoInSym = getTokenMeta(kaminoInMint).symbol
+                        const amtText =
+                          parsedKamino && parsedKamino > 0n
+                            ? `${formatUnitsExact(parsedKamino, 6)} ${kaminoInSym}`
+                            : kaminoInSym
+                        if (needsKaminoBatchConsolidation) {
+                          return `Consolidate & execute ${amtText} (${kaminoAction.startsWith('klend_') ? 'Kamino Lending' : 'Kamino Vault'})`
+                        }
+                        if (kaminoAction === 'klend_supply') {
+                          return `Supply ${amtText} -> shielded cUSDC (Kamino Lending)`
+                        }
+                        if (kaminoAction === 'klend_redeem') {
+                          return `Redeem ${amtText} -> shielded USDC (Kamino Lending)`
+                        }
+                        if (kaminoAction === 'kvault_deposit') {
+                          return `Deposit ${amtText} -> shielded kPrimeUSDC (Kamino Vault)`
+                        }
+                        return `Withdraw ${amtText} -> shielded USDC (Kamino Vault)`
+                      })()}
                     </button>
                   </div>
 
                   <div className={lensStyles.defiCard}>
-                    <span className="lv-label">Liquid staking &amp; perps LP (atomic Tag 6)</span>
+                    <span className="lv-label">Liquid staking &amp; perps LP (atomic 0x15)</span>
                     <div className={lensStyles.defiQuickGrid}>
                       <button
                         type="button"
@@ -13680,12 +15041,17 @@ export function LiveWalletVault({
                         <label className="lv-checkbox-card">
                           <input
                             type="checkbox"
-                            checked={feeFromAmount}
+                            checked={feeFromAmount && !depositHasFixedInvoice}
+                            disabled={depositHasFixedInvoice}
                             onChange={(e) => setFeeFromAmount(e.target.checked)}
                           />
                           <div>
-                            <span className="lv-checkbox-title">Zero-dust sweep (DEPOSIT_FLAG_FEE_FROM_AMOUNT)</span>
-                            <span>Deducts amortized page rent from the shielded SOL amount so ephemeral wallets sweep cleanly to 0 lamports.</span>
+                            <span className="lv-checkbox-title">Deduct note rent from amount (DEPOSIT_FLAG_FEE_FROM_AMOUNT)</span>
+                              <span>
+                                {depositHasFixedInvoice
+                                  ? 'Disabled while a fixed-amount SOL invoice is active so the recipient always receives the exact invoiced amount.'
+                                  : 'Deducts amortized page rent from the shielded SOL amount while keeping at least 0.0001 SOL in your connected wallet for Solana network fees (use the DeFi Session sweep below for exact 0-lamport sweeps).'}
+                              </span>
                           </div>
                         </label>
                       )}
@@ -13779,11 +15145,16 @@ export function LiveWalletVault({
                                 disabled={activeMintNotes.length === 0}
                               >
                                 <option value="">Automatic (opportunistic 2-note pairing)</option>
+                                {manualNoteKey && !manualPreferredNote && (
+                                  <option value={manualNoteKey}>
+                                    Pinned note unavailable (spent) · select Automatic to clear
+                                  </option>
+                                )}
                                 {activeMintNotes.map((n) => {
                                   const k = noteKey(n)
                                   return (
                                     <option key={k} value={k}>
-                                      Lane #{n.laneId} · Leaf #{n.leafIndex.toString()} · {formatUnits(n.amount, activeMintDecimals)} {activeMintMeta.symbol}
+                                      Bundle #{n.bundleIndex.toString()} · Slot #{n.slotInBundle} · {formatUnits(n.amount, activeMintDecimals)} {activeMintMeta.symbol}
                                     </option>
                                   )
                                 })}
@@ -13794,11 +15165,11 @@ export function LiveWalletVault({
                                   {activePlannedNotes
                                     .map(
                                       (n) =>
-                                        `Lane #${n.laneId} Leaf #${n.leafIndex.toString()} (${formatUnits(n.amount, activeMintDecimals)} ${activeMintMeta.symbol})`,
+                                        `Bundle #${n.bundleIndex.toString()} Slot #${n.slotInBundle} (${formatUnits(n.amount, activeMintDecimals)} ${activeMintMeta.symbol})`,
                                     )
                                     .join(' + ')}
-                                  {stableLaneCounts
-                                    ? activePlannedNotes.every((n) => isNoteEpochSettled(n, stableLaneCounts))
+                                  {stableBundleIndex !== null
+                                    ? activePlannedNotes.every((n) => isNoteEpochSettled(n, stableBundleIndex))
                                       ? ' · Witness root: stable epoch ring (ROOT_RING_EPOCH)'
                                       : ' · Witness root: fast slot ring (ROOT_RING_SLOT)'
                                     : ''}
@@ -13813,9 +15184,13 @@ export function LiveWalletVault({
                                 type="button"
                                 className="lv-mini-btn"
                                 disabled={busy || poolSoftOrHardPaused || isWatchOnly || rootHistoryMigrationInProgress}
-                                onClick={() => handleBatchMergeNotes(activeMintStr)}
+                                onClick={() =>
+                                  void handleBatchMergeNotes(activeMintStr, {
+                                    excludeNote: manualPreferredNote,
+                                  })
+                                }
                               >
-                                <Layers size={13} /> Consolidate up to 4 pairs ({activeMintNotes.length} {activeMintMeta.symbol} notes)
+                                <Layers size={13} /> Consolidate up to 2 free pairs (1 if paid) ({activeMintNotes.length} {activeMintMeta.symbol} notes)
                               </button>
                             </div>
                           )}
@@ -13863,26 +15238,17 @@ export function LiveWalletVault({
                     showProver={!isWatchOnly}
                     keys={keys}
                     unspentNotes={unspentNotes}
-                    stableLaneCounts={stableLaneCounts ?? undefined}
+                    stableBundleIndex={stableBundleIndex}
                     getTokenMeta={getTokenMeta}
                     gatewayHoldingsPolicy={gatewayHoldingsPolicy}
                     onAttachGatewayProof={handleAttachGatewayHoldingsProof}
-                    buildWitnesses={async (notesToProve) => {
+                    getHoldingsProverState={async () => {
                       const activeStore = store
                       if (!activeStore) {
                         throw new Error('Vault store is not initialized yet. Sync RPC and try again.')
                       }
-                      const { history, snapshot, witnessFetcher } = await fetchRootSnapshotForNotes(
-                        cluster,
-                        notesToProve,
-                      )
-                      return buildLocalOrRpcWitnesses({
-                        activeStore,
-                        fetcher: witnessFetcher,
-                        history,
-                        snapshot,
-                        inputNotes: notesToProve,
-                      })
+                      const { treeRaw, rootHistory } = await fetchLiveTreeAndRoots(cluster, unspentNotes)
+                      return { store: activeStore, treeRaw, rootHistory }
                     }}
                   />
 
@@ -13899,7 +15265,7 @@ export function LiveWalletVault({
                       </button>
                     </div>
                     <p className="lv-receipt-copy">
-                      Proves one payment&apos;s exact token and amount against its live Solana <code>SubtreePage</code> leaf (works for both unspent and spent historical notes) without revealing your private encrypted memo text (<code>payment_id</code>), viewing key, or any other note.
+                      Proves one payment&apos;s exact token and amount against its live Solana <code>BundlePage</code> leaf (works for both unspent and spent historical notes) without revealing your private encrypted memo text (<code>payment_id</code>), viewing key, or any other note.
                     </p>
                     {allNotes.length > 0 && (
                       <select
@@ -13914,7 +15280,7 @@ export function LiveWalletVault({
                           const memoStr = formatPaymentId(n.paymentId)
                           return (
                             <option key={k} value={k}>
-                              Lane #{n.laneId} · Leaf #{n.leafIndex.toString()} · {formatMintBalance(n.amount, info)}
+                              Bundle #{n.bundleIndex.toString()} · Slot #{n.slotInBundle} · {formatMintBalance(n.amount, info)}
                               {memoStr ? ` · Memo: ${memoStr}` : ''}
                               {n.spent ? ' [Spent]' : ''}
                             </option>
@@ -13943,7 +15309,7 @@ export function LiveWalletVault({
                         onClick={() => void handleVerifyReceipt()}
                       >
                         {verifyingReceipt ? <Loader2 size={13} className="spin" /> : <ShieldCheck size={13} />}
-                        {verifyingReceipt ? 'Checking SubtreePage…' : `Verify on-chain (${cluster})`}
+                        {verifyingReceipt ? 'Checking BundlePage…' : `Verify on-chain (${cluster})`}
                       </button>
                       <button
                         type="button"
@@ -13954,10 +15320,20 @@ export function LiveWalletVault({
                         <ShieldAlert size={13} /> Test +1 unit tamper
                       </button>
                       {receiptVerdict && (
-                        <span className={`lv-receipt-verdict ${receiptVerdict === 'valid' ? 'is-valid' : 'is-forged'}`}>
+                        <span
+                          className={`lv-receipt-verdict ${
+                            receiptVerdict === 'valid'
+                              ? 'is-valid'
+                              : receiptVerdict === 'unavailable'
+                                ? 'is-unavailable'
+                                : 'is-forged'
+                          }`}
+                        >
                           {receiptVerdict === 'valid'
                             ? `Valid · ${receiptVerdictDetail ?? 'On-chain leaf verified'}`
-                            : `Invalid · ${receiptVerdictDetail ?? 'Commitment mismatch'}`}
+                            : receiptVerdict === 'unavailable'
+                              ? `Unavailable · ${receiptVerdictDetail ?? 'RPC check failed; retry shortly'}`
+                              : `Invalid · ${receiptVerdictDetail ?? 'Commitment mismatch'}`}
                         </span>
                       )}
                     </div>
@@ -13967,27 +15343,45 @@ export function LiveWalletVault({
                     <div className="lv-receipt-head">
                       <span className="lv-box-title">Mode 2 · Read-only FullViewingKey</span>
                       <div style={{ display: 'flex', gap: '6px' }}>
-                        {fvkExport && (
+                        {keys && (
                           <button
                             type="button"
                             className="lv-mini-btn"
-                            onClick={() => copyText('fvk', fvkExport)}
+                            onClick={() => {
+                              const json = serializeFvkExport()
+                              if (json) copyText('fvk', json)
+                            }}
                           >
                             {copiedField === 'fvk' ? <Check size={12} /> : <Copy size={12} />}
                             {copiedField === 'fvk' ? 'Copied FVK' : 'Copy FVK'}
                           </button>
                         )}
-                        <button type="button" className="lv-mini-btn" onClick={() => setShowFvk((v) => !v)}>
-                          {showFvk ? 'Hide FVK' : 'Reveal FVK'}
+                        <button
+                          type="button"
+                          className="lv-mini-btn"
+                          onClick={() => {
+                            if (revealedFvkJson) {
+                              setShowFvk(false)
+                              setRevealedFvkState(null)
+                            } else if (currentKemScope) {
+                              const json = serializeFvkExport()
+                              if (json) {
+                                setRevealedFvkState({ scope: currentKemScope, json })
+                                setShowFvk(true)
+                              }
+                            }
+                          }}
+                        >
+                          {revealedFvkJson ? 'Hide FVK' : 'Reveal FVK'}
                         </button>
                       </div>
                     </div>
                     <p>
                       Grants read-only visibility into incoming payments, encrypted <code>payment_id</code> invoice memos, and outgoing spends for merchant checkout, payroll, or treasury accounting with zero spend authority.
                     </p>
-                    {showFvk && fvkExport && (
+                    {showFvk && revealedFvkJson && (
                       <pre className="mono" style={{ fontSize: '13px', overflowX: 'auto' }}>
-                        {fvkExport}
+                        {revealedFvkJson}
                       </pre>
                     )}
                   </div>
@@ -14200,9 +15594,7 @@ export function LiveWalletVault({
       <div className="lv-notice-bar is-warn">
         <AlertCircle size={15} />
         <span style={{ flex: 1 }}>
-          <span className="lv-strong">Audren (Program {AUDREN.deployedReleaseTag} · SDK v{AUDREN.publishedSdkVersion} on {cluster}):</span> 192 B BN254 Groth16 global 4-ary MASP (17,861 R1CS) ·
-          Hermez Perpetual Powers of Tau (54 contributions + beacon) + 2-contribution release-environment Phase-2 ceremony (<code>{shortHash(AUDREN.pkCompressedSha256, 8, 6)}</code>) ·
-          Pre-audit release with active program upgrade authority · Program ID:{' '}
+          <span className="lv-strong">Audren v{AUDREN.version} (SDK v{AUDREN.publishedSdkVersion} on {cluster}):</span> Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality for supported recipient memos, and classical BLS12-381 spend soundness. 192 B BLS12-381 Groth16 (27,166 R1CS) · Zcash phase1radix2m15 Phase-1 + self-contained Phase-2 ceremony (<code>{shortHash(AUDREN.pkCompressedSha256, 8, 6)}</code>) · Program ID:{' '}
           <a href={solscanAddress(AUDREN.programId, cluster)} target="_blank" rel="noreferrer" className="mono" style={{ textDecoration: 'underline' }}>
             {shortHash(AUDREN.programId, 8, 6)}
           </a>

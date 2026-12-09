@@ -17,6 +17,11 @@ on:
         type: choice
         options:
           - web
+      allow_unpromoted_deploy:
+        description: 'Override Commit-2 promotion gate (emergency only)'
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: deploy-production
@@ -31,22 +36,52 @@ jobs:
     name: Check Production Deploy Credentials
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment: production
     outputs:
       deploy_web: ${{ steps.check.outputs.deploy_web }}
     steps:
-      - name: Validate Cloudflare CI/CD secrets
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+      - name: Guard against redeploying stale workflow_run reruns
+        if: github.event_name == 'workflow_run'
+        env:
+          CANDIDATE_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          git fetch --depth=1 origin main
+          MAIN_SHA=$(git rev-parse origin/main)
+          if [[ "$CANDIDATE_SHA" != "$MAIN_SHA" ]]; then
+            echo "::error::Refusing to deploy stale workflow_run commit $CANDIDATE_SHA (origin/main is at $MAIN_SHA)."
+            exit 1
+          fi
+      - name: Validate Cloudflare CI/CD secrets & Commit 2 Mainnet readiness
         id: check
         env:
           HAS_CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
           HAS_CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
           HAS_WEB_CFG: ${{ secrets.WRANGLER_WEB_PROD_CONFIG != '' }}
           EVENT_NAME: ${{ github.event_name }}
+          ALLOW_UNPROMOTED: ${{ inputs.allow_unpromoted_deploy || false }}
         run: |
           set -euo pipefail
+          REL_TAG=$(grep -oE "releaseTag: '[^']+'" apps/web/lib/protocol.ts | head -n1 | cut -d"'" -f2)
+          DEP_TAG=$(grep -oE "deployedReleaseTag: '[^']+'" apps/web/lib/protocol.ts | head -n1 | cut -d"'" -f2)
+          if [[ "$REL_TAG" != "$DEP_TAG" && "$ALLOW_UNPROMOTED" != "true" ]]; then
+            echo "### Production CD Deferred (Awaiting Mainnet Upgrade Commit 2)" >> "$GITHUB_STEP_SUMMARY"
+            echo "Skipping audren.xyz deploy because \`releaseTag\` (\`$REL_TAG\`) != \`deployedReleaseTag\` (\`$DEP_TAG\`). Complete the Mainnet upgrade and push Commit 2 first (or explicitly pass \`allow_unpromoted_deploy=true\`)." >> "$GITHUB_STEP_SUMMARY"
+            echo "::notice::Production CD deferred (releaseTag=$REL_TAG != deployedReleaseTag=$DEP_TAG)."
+            echo "deploy_web=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           MISSING=()
           [[ "$HAS_CF_TOKEN" != "true" ]] && MISSING+=("CLOUDFLARE_API_TOKEN")
           [[ "$HAS_CF_ACCOUNT" != "true" ]] && MISSING+=("CLOUDFLARE_ACCOUNT_ID")
@@ -69,9 +104,39 @@ jobs:
 
           echo "deploy_web=true" >> "$GITHUB_OUTPUT"
 
+  build-web:
+    name: Build & Audit audren-web (secret-free)
+    needs: preflight
+    if: needs.preflight.outputs.deploy_web == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+        with:
+          version: 10
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '22'
+      - name: Install, build & audit audren-web (no production secrets)
+        run: |
+          set -euo pipefail
+          pnpm --dir apps/web install --frozen-lockfile
+          pnpm --dir apps/web check
+          pnpm --dir apps/web e2e:audit
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: audren-web-out
+          path: apps/web/out
+          include-hidden-files: true
+          retention-days: 1
+
   deploy-web:
     name: Deploy audren.xyz
-    needs: preflight
+    needs: [preflight, build-web]
     if: needs.preflight.outputs.deploy_web == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -79,29 +144,69 @@ jobs:
       name: production
       url: https://audren.xyz
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
-      - uses: pnpm/action-setup@v6
+          fetch-depth: 0
+      - name: Guard against redeploying stale workflow_run reruns
+        if: github.event_name == 'workflow_run'
+        env:
+          CANDIDATE_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          git fetch --depth=1 origin main
+          MAIN_SHA=$(git rev-parse origin/main)
+          if [[ "$CANDIDATE_SHA" != "$MAIN_SHA" ]]; then
+            echo "::error::Refusing to deploy stale workflow_run commit $CANDIDATE_SHA (origin/main is at $MAIN_SHA)."
+            exit 1
+          fi
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
         with:
           version: 10
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
-      - name: Build, verify & deploy audren-web
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: audren-web-out
+          path: apps/web/out
+      - name: Verify hidden .well-known/security.txt survived artifact transfer
+        run: |
+          set -euo pipefail
+          test -f apps/web/out/.well-known/security.txt
+          grep -q "^Contact: mailto:security@audren.xyz" apps/web/out/.well-known/security.txt
+      - name: Install locked Cloudflare Wrangler CLI (no build scripts)
+        run: pnpm --dir apps/web install --frozen-lockfile --ignore-scripts
+      - name: Deploy audren-web to Cloudflare Workers
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           WRANGLER_WEB_PROD_CONFIG: ${{ secrets.WRANGLER_WEB_PROD_CONFIG }}
         run: |
           set -euo pipefail
-          pnpm --dir apps/web install --frozen-lockfile
-          pnpm --dir apps/web check
-          pnpm --dir apps/web e2e:audit
           umask 077
           printf '%s\n' "$WRANGLER_WEB_PROD_CONFIG" > apps/web/wrangler.prod.jsonc
           trap 'rm -f apps/web/wrangler.prod.jsonc' EXIT
           (cd apps/web && CI=1 pnpm exec wrangler deploy --config wrangler.prod.jsonc)
+
+  verify-web:
+    name: Verify Live audren.xyz (secret-free)
+    needs: [preflight, deploy-web]
+    if: needs.preflight.outputs.deploy_web == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+        with:
+          version: 10
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '22'
+      - name: Install locked test runner
+        run: pnpm --dir apps/web install --frozen-lockfile --ignore-scripts
       - name: Post-deploy live audren.xyz verification
         env:
           BASE_URL: https://audren.xyz
@@ -118,6 +223,9 @@ jobs:
           LIVE_PK=$(curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors https://audren.xyz/wasm/audren_joinsplit.pk | sha256sum | awk '{print $1}')
           REPO_PK=$(sha256sum crates/audren-circuits/params/audren_joinsplit.pk | awk '{print $1}')
           test "$LIVE_PK" = "$REPO_PK"
+          LIVE_UPK=$(curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors https://audren.xyz/wasm/audren_joinsplit.upk | sha256sum | awk '{print $1}')
+          REPO_UPK=$(sha256sum packages/sdk/wasm/audren_joinsplit.upk | awk '{print $1}')
+          test "$LIVE_UPK" = "$REPO_UPK"
           LIVE_PW=$(curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors https://audren.xyz/wasm/prover-worker.js | sha256sum | awk '{print $1}')
           REPO_PW=$(sha256sum apps/web/public/wasm/prover-worker.js | awk '{print $1}')
           test "$LIVE_PW" = "$REPO_PW"

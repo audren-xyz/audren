@@ -18,8 +18,8 @@ function asBufferSource(u8: Uint8Array): {
 
 // ============================================================================
 // AES-256-GCM Encrypted IndexedDB Persistence for CompactWalletStore
-// Discards every sealed SubtreePage/MemoPage immediately; persists only frozen
-// intra-subtree siblings, 32 B finalized subroots, frontier leaves, & 16 B nf prefixes.
+// Discards every sealed BundlePage/SiblingPage/MemoPage immediately; persists only
+// finalized 32 B subroots, frontier bundles, owned notes, & 16 B nf prefixes.
 // ============================================================================
 
 const IDB_NAME = 'audren_vault_store'
@@ -33,13 +33,13 @@ async function hashedStoreKey(
   walletScope = 'local',
 ): Promise<string> {
   const preimage = encoder.encode(
-    `audren/v1/store-key:${cluster}:${poolId}:${walletScope}:${base58Encode(spendPkBytes)}`,
+    `audren/pq1/store-key:${cluster}:${poolId}:${walletScope}:${base58Encode(spendPkBytes)}`,
   )
   const src = asBufferSource(preimage)
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', src.view))
   let hex = ''
   for (let i = 0; i < digest.byteLength; i++) hex += digest[i]!.toString(16).padStart(2, '0')
-  return `audren_store_v2:${cluster}:${poolId}:${hex}`
+  return `audren_pq1_store:${cluster}:${poolId}:${hex}`
 }
 
 async function openVaultDb(): Promise<IDBDatabase | null> {
@@ -171,7 +171,7 @@ async function idbDelete(key: string): Promise<void> {
   })
 }
 
-const COMPACT_STORE_KDF_V2 = 'nk-v2' as const
+const COMPACT_STORE_KDF_V2 = 'nk-pq1' as const
 
 type VaultStorageKeys = Pick<AudrenKeys, 'spendPkBytes' | 'nkBytes'>
 
@@ -202,9 +202,9 @@ async function deriveStoreAesKeyRaw(
 }
 
 /**
- * v2 AES-256-GCM key derived from `nkBytes` (`Poseidon2(DOMAIN_NK, spendSk)`), which has zero
- * public elliptic-curve point (unlike `viewSk -> viewPk = X25519(viewSk, G)` in `aud1...`),
- * with distinct domain separators for `CompactWalletStore` vs `PersistedMintMeta`.
+ * v2 AES-256-GCM key derived from `nkBytes` (`Poseidon2(DOMAIN_NK, spendSk, 0)`), which has zero
+ * public elliptic-curve point, with distinct `audren/pq1/*` domain separators for
+ * `CompactWalletStore` vs `PersistedMintMeta`.
  */
 async function deriveStoreAesKeyV2(
   nkBytes: Uint8Array,
@@ -213,7 +213,7 @@ async function deriveStoreAesKeyV2(
   domain: 'compact-store-key' | 'mint-meta-key',
   usages: KeyUsage[],
 ): Promise<CryptoKey> {
-  return deriveStoreAesKeyRaw(nkBytes, `audren/v2/${domain}:${cluster}:${poolId}`, usages)
+  return deriveStoreAesKeyRaw(nkBytes, `audren/pq1/${domain}:${cluster}:${poolId}`, usages)
 }
 
 export async function encryptCompactStoreEnvelope(
@@ -512,7 +512,7 @@ export async function saveEncryptedCompactStore(
 ): Promise<void> {
   if (typeof window === 'undefined') return
   try {
-    const payload = await encryptCompactStoreEnvelope(keys, cluster, poolId, store.toJSON())
+    const payload = await encryptCompactStoreEnvelope(keys, cluster, poolId, JSON.stringify(store.toJSON()))
     const hashedKey = await hashedStoreKey(cluster, poolId, keys.spendPkBytes, walletScope)
     await idbSet(hashedKey, payload)
   } catch {
@@ -539,7 +539,7 @@ export async function clearEncryptedCompactStore(
 // ============================================================================
 
 export interface AudrenEncryptedBackupFile {
-  format: 'audren-vault-backup-v1'
+  format: 'audren-vault-backup-v2' | 'audren-vault-backup-v1'
   kdf: 'PBKDF2-SHA256'
   iterations: number
   saltB64: string
@@ -613,13 +613,13 @@ export async function exportEncryptedVaultBackup(params: {
     mainnet: mainnetSlot.toString(),
   }
   const payload = {
-    version: 1,
+    version: 2,
     cluster: params.cluster,
     seedB64: toBase64(params.seed),
     birthdaySlot: birthdaySlotStr,
     birthdaySlots: serializedSlots,
   }
-  const aad = encoder.encode(`audren-vault-backup-v1:${params.cluster}:${params.audrenAddress}`)
+  const aad = encoder.encode(`audren-vault-backup-v2:${params.cluster}:${params.audrenAddress}`)
   const aadSrc = asBufferSource(aad)
   const payloadBytes = encoder.encode(JSON.stringify(payload))
   const payloadSrc = asBufferSource(payloadBytes)
@@ -636,7 +636,7 @@ export async function exportEncryptedVaultBackup(params: {
     aadSrc.ownedCopy?.fill(0)
   }
   return {
-    format: 'audren-vault-backup-v1',
+    format: 'audren-vault-backup-v2',
     kdf: 'PBKDF2-SHA256',
     iterations: BACKUP_PBKDF2_ITERATIONS,
     saltB64: toBase64(salt),
@@ -658,11 +658,15 @@ export async function importEncryptedVaultBackup(
   cluster: 'devnet' | 'mainnet'
   birthdaySlot: bigint
   birthdaySlots: Record<'devnet' | 'mainnet', bigint>
+  backupAddress: string
+  legacyV1Backup: boolean
 }> {
   if (!backup || typeof backup !== 'object' || Array.isArray(backup)) {
     throw new Error('Unsupported Audren vault backup format')
   }
-  if (backup.format !== 'audren-vault-backup-v1' || backup.kdf !== 'PBKDF2-SHA256') {
+  const isV2 = backup.format === 'audren-vault-backup-v2'
+  const isV1 = backup.format === 'audren-vault-backup-v1'
+  if ((!isV2 && !isV1) || backup.kdf !== 'PBKDF2-SHA256') {
     throw new Error('Unsupported Audren vault backup format')
   }
   if (backup.cluster !== 'devnet' && backup.cluster !== 'mainnet') {
@@ -701,7 +705,9 @@ export async function importEncryptedVaultBackup(
     Math.min(2_000_000, Number.isFinite(parsedIterations) ? Math.trunc(parsedIterations) : 600_000),
   )
   const aesKey = await deriveBackupAesKey(passphrase, saltBytes, iterations)
-  const aad = encoder.encode(`audren-vault-backup-v1:${backup.cluster}:${backup.audrenAddress}`)
+  const expectedPrefix = isV2 ? 'audren-vault-backup-v2' : 'audren-vault-backup-v1'
+  const expectedInnerVersion = isV2 ? 2 : 1
+  const aad = encoder.encode(`${expectedPrefix}:${backup.cluster}:${backup.audrenAddress}`)
   const aadSrc = asBufferSource(aad)
   const ivSrc = asBufferSource(ivBytes)
   const ctSrc = asBufferSource(ctBytes)
@@ -736,7 +742,7 @@ export async function importEncryptedVaultBackup(
     !parsed ||
     typeof parsed !== 'object' ||
     Array.isArray(parsed) ||
-    parsed.version !== 1 ||
+    parsed.version !== expectedInnerVersion ||
     typeof parsed.seedB64 !== 'string' ||
     !parsed.seedB64 ||
     (parsed.cluster !== 'devnet' && parsed.cluster !== 'mainnet') ||
@@ -760,5 +766,7 @@ export async function importEncryptedVaultBackup(
     cluster: parsed.cluster,
     birthdaySlot: birthdaySlots[parsed.cluster],
     birthdaySlots,
+    backupAddress: backup.audrenAddress,
+    legacyV1Backup: isV1,
   }
 }

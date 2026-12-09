@@ -1,1917 +1,1807 @@
 /**
- * Zero-indexer `CompactWalletStore` & 4-ary Depth-20 Merkle witness builder matching
- * `crates/audren-circuits/src/merkle.rs` and `crates/client/src/store.rs` bit-for-bit.
+ * Zero-indexer unified `CompactWalletStore` for Audren v2 (`H = 26` Regular Redundant Binary
+ * Forest, `52` uncompressed peaks, `100,663,295` bundle capacity) matching
+ * `crates/client/src/store.rs` bit-for-bit.
  *
- * Discards every sealed `SubtreePage` (`8,256 B`), `MemoPage` (`10,240 B`), and stranger
- * `NullifierPage` prefix immediately after scanning, persisting only frozen 12-sibling
- * intra-subtree paths (`384 B` per owned note), `32 B` finalized level-4 subroots (`1.28 MB`
- * at 10M pool notes), unsealed frontier tail leaves, and at most one just-sealed page per lane
- * until `GlobalRootHistory.stable` crosses it.
+ * Retains ONLY:
+ * - Frozen 8-level binary intra-chunk siblings (`8 × 32 B = 256 B`) for each owned unspent note
+ *   whose 256-bundle chunk has sealed into `SubrootPage`
+ * - `32 B` finalized height-8 subroots (`~1.28 MB` total at 10M pool bundles)
+ * - Unsealed frontier tail bundles (pruned once sealed & crossed by `stableBundleIndex`)
+ * - Owned notes with verified bundle-opening siblings across all 3 bundle types (`Deposit`,
+ *   `Transact` slots `0..=2`, `ExecViaEscrow` slots `0..=3`)
  */
 
 import {
-  LANE_DEPTH_4ARY,
+  BN_OFF_BUNDLES,
+  BUNDLES_PER_PAGE,
+  BUNDLE_KIND_DEPOSIT,
+  BUNDLE_KIND_EXEC,
+  BUNDLE_KIND_TRANSACT,
+  BUNDLE_MAGIC,
+  BUNDLE_PAGE_LEN,
+  DOMAIN_TRIPLE,
+  FOREST_HEIGHT,
+  FOREST_PATH_STEPS,
+  KEMS_PER_PAGE,
+  KEM_PAGE_LEN,
+  KEM_PAGE_MAGIC,
+  KM_OFF_CAPSULES,
+  MAX_BUNDLES,
+  MEMO_CT_LEN,
+  MEMO_ENTRY_WIRE_LEN,
+  MEMO_INDEX_NONE,
+  MEMO_MAGIC,
+  MEMO_META_FLAG_DYNAMIC,
+  MEMO_META_FLAG_HAS_KEM,
+  MEMO_META_FLAG_REFUND,
+  MEMO_META_LEN,
   MEMO_NOTES_PER_PAGE,
+  MEMO_PAGE_LEN,
   MEMO_PAYMENT_ID_LEN,
+  MM_OFF_CIPHERTEXTS,
+  MM_OFF_EPHEMERAL_PKS,
+  MM_OFF_METAS,
+  MM_OFF_VIEW_TAGS,
+  NF_OFF_PREFIXES,
+  NF_PAGE_LEN,
+  NF_PAGE_MAGIC,
   NF_PER_PAGE,
   NF_PREFIX_LEN,
-  NUM_LANES,
+  PG_OFF_COUNT,
+  PG_OFF_MAGIC,
+  PG_OFF_PAGE_SEQ,
+  PG_OFF_POOL_ID,
+  PG_OFF_VERSION,
+  PROTOCOL_VERSION,
   ROOT_RING_EPOCH,
   ROOT_RING_SLOT,
+  SB_OFF_RECORDS,
+  SIBLINGS_PER_PAGE,
+  SIBLING_MAGIC,
+  SIBLING_PAGE_LEN,
+  SIBLING_RECORD_LEN,
+  SR_OFF_ROOTS,
   SUBROOTS_PER_PAGE,
-  SUBTREE_LEAVES,
-  SUBTREE_LEVELS_4ARY,
-  TOTAL_DEPTH_4ARY,
-  ZERO_HASHES_4ARY,
+  SUBROOT_CHUNK_BUNDLES,
+  SUBROOT_CHUNK_LEVELS,
+  SUBROOT_MAGIC,
+  SUBROOT_PAGE_LEN,
+  XWING_CT_LEN,
 } from './constants.js';
-import {
-  deriveSelfMemoKey,
-  encodePaymentId,
-  tryDecryptAndVerifyMemoEntryWithKey,
-  type DecryptedMemo,
-} from './crypto.js';
+import { attachSecretRedaction, tryDecryptMemoEntry, type DecryptedMemo } from './crypto.js';
 import type { FullViewingKey, SelectiveDisclosureProof } from './keys.js';
-import { fvkRealNullifier, fvkStealthOwner } from './keys.js';
 import {
-  MAX_LEAVES_PER_LANE,
-  decodeMemoPage,
-  decodeNullifierPage,
-  decodeSubtreePage,
-  decodeSubtreeRootPage,
-  selectRootSnapshotForNotes,
-  type DecodedGlobalRootHistory,
-  type RootSnapshotChoice,
+  decodeMemoMeta,
+  decodeSiblingRecord,
+  decodeTreeState,
+  type GlobalRootHistory,
+  type MemoMeta,
+  type SiblingRecord,
 } from './layout.js';
-import { base58Decode } from './pda.js';
+import { base58Encode } from './pda.js';
 import {
+  computeBinaryChunk256RootAndSiblings,
+  computeDepositBundle,
+  computeDepositUserPre,
+  computeExecBundle,
+  computeExecOutPre,
+  computeExecPre,
+  computeExecRfdPre,
   computeNoteCommitment,
-  computeSubtree256Root,
-  computeSuperRoot4Ary,
+  computePair01Nf,
+  computeRealNullifier,
+  computeTransactBundle,
+  computeTransactEffBlinding,
   deriveAssetId,
+  deriveStealthOwner,
+  forestPathPeakIndex,
   frFromBeBytesStrict,
   frToBeBytes,
-  poseidon4,
+  isCanonicalFr,
+  poseidon2Hash3,
+  poseidon2Node,
+  verifyForestPathPeak,
+  type ForestMerklePath,
 } from './poseidon.js';
-import { validateGlobalRootHistory, validateRootSnapshotChoice } from './scanner.js';
+import { computeAGlobalCompressed } from './vk-constants.js';
+import { computeKemId } from './xwing.js';
 
-const MAX_SUBROOTS_PER_LANE = MAX_LEAVES_PER_LANE / BigInt(SUBTREE_LEAVES);
-const U32_MAX = 0xffff_ffff;
+const asciiDecoder = new TextDecoder('ascii');
+const MAX_SUBROOTS = MAX_BUNDLES / SUBROOT_CHUNK_BUNDLES;
 const U64_MAX = 0xffff_ffff_ffff_ffffn;
-const STORE_INSPECT_CUSTOM = Symbol.for('nodejs.util.inspect.custom');
 
-class MissingFrontierLeavesError extends Error {
-  constructor() {
-    super('Missing frontier SubtreePage leaves');
-  }
+export interface RootSnapshotChoice {
+  ringKind: number;
+  ringIdx: number;
+  slot: bigint;
+  aGlobal: Uint8Array; // 48 B compressed G1
+  sha256Root: Uint8Array; // 32 B
+  bundleCount: bigint;
+  digits: Uint8Array; // 26 B
+  peaks: Uint8Array[]; // 52 × 32 B BE Fr
 }
-
-function laneCountsEqual(a: readonly bigint[], b: readonly bigint[]): boolean {
-  for (let l = 0; l < NUM_LANES; l++) {
-    if (a[l] !== b[l]) return false;
-  }
-  return true;
-}
-
-export interface MerklePath4Ary {
-  siblings: bigint[][]; // [20][3]
-  positions: number[]; // [20] each in 0..3
-}
-
-export function emptyMerklePath4Ary(): MerklePath4Ary {
-  return {
-    siblings: Array.from({ length: TOTAL_DEPTH_4ARY }, () => [0n, 0n, 0n]),
-    positions: new Array<number>(TOTAL_DEPTH_4ARY).fill(0),
-  };
-}
-
-export function computeMerkleRoot4Ary(path: MerklePath4Ary, leaf: bigint): bigint {
-  let cur = leaf;
-  for (let h = 0; h < TOTAL_DEPTH_4ARY; h++) {
-    const s = path.siblings[h]!;
-    const pos = path.positions[h]!;
-    let c0: bigint, c1: bigint, c2: bigint, c3: bigint;
-    if (pos === 0) {
-      [c0, c1, c2, c3] = [cur, s[0]!, s[1]!, s[2]!];
-    } else if (pos === 1) {
-      [c0, c1, c2, c3] = [s[0]!, cur, s[1]!, s[2]!];
-    } else if (pos === 2) {
-      [c0, c1, c2, c3] = [s[0]!, s[1]!, cur, s[2]!];
-    } else if (pos === 3) {
-      [c0, c1, c2, c3] = [s[0]!, s[1]!, s[2]!, cur];
-    } else {
-      throw new RangeError(`Invalid 4-ary Merkle position at depth ${h}: ${pos}`);
-    }
-    cur = poseidon4(c0, c1, c2, c3);
-  }
-  return cur;
-}
-
-export function extractIntraSubtreeSiblings(
-  pageLeaves: readonly bigint[],
-  validLen: number,
-  targetOffset: number,
-): { siblings: bigint[][]; positions: number[] } {
-  if (
-    !Number.isInteger(validLen) ||
-    !Number.isInteger(targetOffset) ||
-    targetOffset < 0 ||
-    targetOffset >= validLen ||
-    validLen > SUBTREE_LEAVES ||
-    pageLeaves.length < validLen
-  ) {
-    throw new RangeError(
-      `Invalid targetOffset=${targetOffset}, validLen=${validLen}, leaves=${pageLeaves.length}`,
-    );
-  }
-  const pageNodes = new Array<bigint>(SUBTREE_LEAVES).fill(0n);
-  for (let i = 0; i < validLen; i++) pageNodes[i] = pageLeaves[i]!;
-
-  const siblings: bigint[][] = [];
-  const positions: number[] = [];
-  let curIdx = targetOffset;
-  let curLen = SUBTREE_LEAVES;
-
-  for (let h = 0; h < SUBTREE_LEVELS_4ARY; h++) {
-    const groupStart = Math.floor(curIdx / 4) * 4;
-    const pos = curIdx % 4;
-    positions.push(pos);
-    const sib: bigint[] = [];
-    for (let k = 0; k < 4; k++) {
-      if (k !== pos) sib.push(pageNodes[groupStart + k]!);
-    }
-    siblings.push(sib);
-
-    const nextLen = curLen >>> 2;
-    for (let j = 0; j < nextLen; j++) {
-      pageNodes[j] = poseidon4(
-        pageNodes[4 * j]!,
-        pageNodes[4 * j + 1]!,
-        pageNodes[4 * j + 2]!,
-        pageNodes[4 * j + 3]!,
-      );
-    }
-    curIdx = Math.floor(curIdx / 4);
-    curLen = nextLen;
-  }
-  return { siblings, positions };
-}
-
-export type WitnessLaneSnapshotParams = {
-  laneRoots: readonly bigint[];
-  laneLeafCount: bigint;
-};
-
-export function buildWitnessFromFrozenSubsiblings(
-  params: {
-    laneId: number;
-    targetLeafIdx: bigint;
-    intraSiblings: readonly (readonly bigint[])[];
-    intraPositions: readonly number[];
-    finalizedSubtreeRoots: readonly bigint[];
-    frontierPageLeaves?: readonly bigint[];
-  } & WitnessLaneSnapshotParams,
-): MerklePath4Ary {
-  const {
-    laneId,
-    targetLeafIdx,
-    intraSiblings,
-    intraPositions,
-    laneRoots: snapLaneRoots,
-    laneLeafCount: snapLaneLeafCount,
-    finalizedSubtreeRoots,
-    frontierPageLeaves,
-  } = params;
-  if (!Number.isInteger(laneId) || laneId < 0 || laneId >= NUM_LANES) {
-    throw new RangeError(`Invalid laneId ${laneId}`);
-  }
-  if (!snapLaneRoots || snapLaneRoots.length !== NUM_LANES) {
-    throw new RangeError(`laneRoots must have ${NUM_LANES} entries`);
-  }
-  if (typeof snapLaneLeafCount !== 'bigint' || snapLaneLeafCount < 0n || snapLaneLeafCount > MAX_LEAVES_PER_LANE) {
-    throw new RangeError(`laneLeafCount out of range: ${String(snapLaneLeafCount)}`);
-  }
-  if (typeof targetLeafIdx !== 'bigint' || targetLeafIdx < 0n || targetLeafIdx >= snapLaneLeafCount) {
-    throw new RangeError('targetLeafIdx >= laneLeafCount');
-  }
-
-  const path = emptyMerklePath4Ary();
-  for (let h = 0; h < SUBTREE_LEVELS_4ARY; h++) {
-    path.siblings[h] = [...intraSiblings[h]!];
-    path.positions[h] = intraPositions[h]!;
-  }
-
-  const targetPageIdx = Number(targetLeafIdx / BigInt(SUBTREE_LEAVES));
-  const frontierPageIdx = Number(snapLaneLeafCount / BigInt(SUBTREE_LEAVES));
-  const frontierRem = Number(snapLaneLeafCount % BigInt(SUBTREE_LEAVES));
-
-  if (finalizedSubtreeRoots.length < frontierPageIdx) {
-    throw new Error(
-      `Missing finalizedSubtreeRoots: have ${finalizedSubtreeRoots.length}, need ${frontierPageIdx}`,
-    );
-  }
-  let levelNodes: bigint[] = [];
-  for (let p = 0; p < frontierPageIdx; p++) {
-    levelNodes.push(finalizedSubtreeRoots[p]!);
-  }
-  if (frontierRem > 0) {
-    if (!frontierPageLeaves || frontierPageLeaves.length < frontierRem) {
-      throw new Error('Missing frontierPageLeaves for unsealed snapshot tail');
-    }
-    levelNodes.push(computeSubtree256Root(frontierPageLeaves, frontierRem));
-  }
-
-  let nodeIdx = targetPageIdx;
-  for (let h = SUBTREE_LEVELS_4ARY; h < LANE_DEPTH_4ARY; h++) {
-    const zeroAtH = ZERO_HASHES_4ARY[h]!;
-    const groupStart = Math.floor(nodeIdx / 4) * 4;
-    const pos = nodeIdx % 4;
-    path.positions[h] = pos;
-
-    const sib: bigint[] = [];
-    for (let k = 0; k < 4; k++) {
-      if (k !== pos) {
-        const childI = groupStart + k;
-        sib.push(childI < levelNodes.length ? levelNodes[childI]! : zeroAtH);
-      }
-    }
-    path.siblings[h] = sib;
-
-    const nextLen = Math.ceil(levelNodes.length / 4);
-    const nextLevel: bigint[] = [];
-    for (let g = 0; g < nextLen; g++) {
-      const base = g * 4;
-      nextLevel.push(
-        poseidon4(
-          base < levelNodes.length ? levelNodes[base]! : zeroAtH,
-          base + 1 < levelNodes.length ? levelNodes[base + 1]! : zeroAtH,
-          base + 2 < levelNodes.length ? levelNodes[base + 2]! : zeroAtH,
-          base + 3 < levelNodes.length ? levelNodes[base + 3]! : zeroAtH,
-        ),
-      );
-    }
-    levelNodes = nextLevel;
-    nodeIdx = Math.floor(nodeIdx / 4);
-  }
-
-  const group4 = Math.floor(laneId / 4);
-  const pos18 = laneId % 4;
-  path.positions[LANE_DEPTH_4ARY] = pos18;
-  const sib18: bigint[] = [];
-  for (let k = 0; k < 4; k++) {
-    if (k !== pos18) sib18.push(snapLaneRoots[group4 * 4 + k]!);
-  }
-  path.siblings[LANE_DEPTH_4ARY] = sib18;
-
-  const groupHashes = [
-    poseidon4(snapLaneRoots[0]!, snapLaneRoots[1]!, snapLaneRoots[2]!, snapLaneRoots[3]!),
-    poseidon4(snapLaneRoots[4]!, snapLaneRoots[5]!, snapLaneRoots[6]!, snapLaneRoots[7]!),
-    poseidon4(snapLaneRoots[8]!, snapLaneRoots[9]!, snapLaneRoots[10]!, snapLaneRoots[11]!),
-    poseidon4(snapLaneRoots[12]!, snapLaneRoots[13]!, snapLaneRoots[14]!, snapLaneRoots[15]!),
-  ];
-  path.positions[LANE_DEPTH_4ARY + 1] = group4;
-  const sib19: bigint[] = [];
-  for (let k = 0; k < 4; k++) {
-    if (k !== group4) sib19.push(groupHashes[k]!);
-  }
-  path.siblings[LANE_DEPTH_4ARY + 1] = sib19;
-
-  return path;
-}
-
-export function buildHistoricalWitness4Ary(
-  params: {
-    laneId: number;
-    targetLeafIdx: bigint;
-    finalizedSubtreeRoots: readonly bigint[];
-    targetPageLeaves: readonly bigint[];
-    frontierPageLeaves?: readonly bigint[];
-  } & WitnessLaneSnapshotParams,
-): MerklePath4Ary {
-  const snapLaneRoots = params.laneRoots;
-  const snapLaneLeafCount = params.laneLeafCount;
-  if (typeof snapLaneLeafCount !== 'bigint' || snapLaneLeafCount < 0n || snapLaneLeafCount > MAX_LEAVES_PER_LANE) {
-    throw new RangeError(`laneLeafCount out of range: ${String(snapLaneLeafCount)}`);
-  }
-  if (typeof params.targetLeafIdx !== 'bigint' || params.targetLeafIdx < 0n || params.targetLeafIdx >= snapLaneLeafCount) {
-    throw new RangeError(`targetLeafIdx out of range: ${String(params.targetLeafIdx)}`);
-  }
-  const targetPageIdx = Number(params.targetLeafIdx / BigInt(SUBTREE_LEAVES));
-  const targetOffset = Number(params.targetLeafIdx % BigInt(SUBTREE_LEAVES));
-  const frontierPageIdx = Number(snapLaneLeafCount / BigInt(SUBTREE_LEAVES));
-  const frontierRem = Number(snapLaneLeafCount % BigInt(SUBTREE_LEAVES));
-  const validLen = targetPageIdx === frontierPageIdx ? frontierRem : SUBTREE_LEAVES;
-  const { siblings, positions } = extractIntraSubtreeSiblings(
-    params.targetPageLeaves,
-    validLen,
-    targetOffset,
-  );
-  return buildWitnessFromFrozenSubsiblings({
-    laneId: params.laneId,
-    targetLeafIdx: params.targetLeafIdx,
-    intraSiblings: siblings,
-    intraPositions: positions,
-    laneRoots: snapLaneRoots,
-    laneLeafCount: snapLaneLeafCount,
-    finalizedSubtreeRoots: params.finalizedSubtreeRoots,
-    frontierPageLeaves: params.frontierPageLeaves,
-  });
-}
-
-// =============================================================================
-// CompactWalletStore (JSON-serializable for Browser IndexedDB & Node.js disk)
-// =============================================================================
 
 export interface OwnedNote {
   poolId: number;
-  laneId: number;
-  leafIndex: bigint;
-  globalLeafIndex: bigint;
-  mint: Uint8Array;
+  bundleIndex: bigint;
+  slotInBundle: number;
+  bundleKind: number;
+  memoIndex: bigint;
+  mint: Uint8Array; // 32 B
   amount: bigint;
-  tweak: Uint8Array;
-  blinding: Uint8Array;
-  stealthOwner: Uint8Array;
-  commitment: Uint8Array;
-  nullifier: Uint8Array;
-  paymentId: Uint8Array;
+  tweak: Uint8Array; // 32 B BE Fr
+  /** Effective blinding for JoinSplitInputWitness (already mixed with rho_j for Transact/Exec change slots). */
+  blinding: Uint8Array; // 32 B BE Fr
+  stealthOwner: Uint8Array; // 32 B BE Fr
+  commitment: Uint8Array; // 32 B BE Fr
+  bundleLeaf: Uint8Array; // 32 B BE Fr
+  nullifier: Uint8Array; // 32 B BE Fr
+  sibA: Uint8Array; // 32 B BE Fr
+  sibB: Uint8Array; // 32 B BE Fr
+  sibC: Uint8Array; // 32 B BE Fr
+  producerNf0: Uint8Array; // 32 B BE Fr
+  execOtherOutAmount: bigint;
+  execOtherRfdAmount: bigint;
+  paymentId: Uint8Array; // 14 B
   isDynamic: boolean;
+  isRefund: boolean;
   spent: boolean;
-  frozenIntraSiblings: Uint8Array[][] | null; // [4][3] 32-byte BE
-  frozenIntraPositions: number[] | null; // [4]
+  /** `true` ONLY once FVK ownership, opening, height-26 Merkle witness against verified `A_global`, and nullifier catch-up are verified. */
+  authenticated: boolean;
+  /** Frozen 8-level binary intra-chunk siblings (8 × 32 B) once the 256-bundle chunk seals. */
+  frozenIntraSiblings: Uint8Array[] | null;
 }
 
-export interface CompactLaneState {
-  finalizedSubroots: Uint8Array[];
-  frontierSubSeq: bigint;
-  frontierLeaves: Uint8Array[];
-  prevSealedSubSeq: bigint | null;
-  prevSealedLeaves: Uint8Array[];
-  nextMemoLeaf: bigint;
-  nextNfIndex: bigint;
+export interface SerializedOwnedNote {
+  poolId: number;
+  bundleIndex: string;
+  slotInBundle: number;
+  bundleKind: number;
+  memoIndex: string;
+  mint: string;
+  amount: string;
+  tweak: string;
+  blinding: string;
+  stealthOwner: string;
+  commitment: string;
+  bundleLeaf: string;
+  nullifier: string;
+  sibA: string;
+  sibB: string;
+  sibC: string;
+  producerNf0: string;
+  execOtherOutAmount: string;
+  execOtherRfdAmount: string;
+  paymentId: string;
+  isDynamic: boolean;
+  isRefund: boolean;
+  spent: boolean;
+  authenticated: boolean;
+  frozenIntraSiblings: string[] | null;
 }
 
-const HEX_RE = /^[0-9a-fA-F]*$/;
-const DEC_UINT_RE = /^\d+$/;
+export interface SerializedCompactWalletStore {
+  version: 2;
+  poolId: number;
+  birthdaySlot: string;
+  finalizedSubroots: string[];
+  frontierBundleStart: string;
+  frontierBundles: string[];
+  nextMemoIndex: string;
+  nextNfIndex: string;
+  notes: SerializedOwnedNote[];
+}
+
+export interface PageInput {
+  pageSeq: bigint | number;
+  data: Uint8Array;
+}
 
 function bytesToHex(b: Uint8Array): string {
-  if (!(b instanceof Uint8Array)) {
-    throw new RangeError(`Expected Uint8Array, got ${String(b)}`);
-  }
-  let s = '';
-  for (let i = 0; i < b.byteLength; i++) s += b[i]!.toString(16).padStart(2, '0');
-  return s;
+  let out = '';
+  for (let i = 0; i < b.byteLength; i++) out += b[i]!.toString(16).padStart(2, '0');
+  return out;
 }
 
-function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array) || a.byteLength !== b.byteLength) {
-    return false;
-  }
-  for (let i = 0; i < a.byteLength; i++) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
-}
-
-function hexOrBytesExact(h: unknown, expectedLen: number, label: string): Uint8Array {
-  if (Array.isArray(h)) {
-    if (h.length !== expectedLen) {
-      throw new Error(
-        `Invalid CompactWalletStore JSON ${label}: expected ${expectedLen} bytes (or ${expectedLen * 2} hex characters)`,
-      );
-    }
-    const out = new Uint8Array(expectedLen);
-    for (let i = 0; i < expectedLen; i++) {
-      const v = h[i];
-      if (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > 255) {
-        throw new Error(
-          `Invalid CompactWalletStore JSON ${label}: invalid byte value at index ${i}`,
-        );
-      }
-      out[i] = v;
-    }
-    return out;
-  }
-  if (typeof h !== 'string' || h.length !== expectedLen * 2 || !HEX_RE.test(h)) {
-    throw new Error(
-      `Invalid CompactWalletStore JSON ${label}: expected ${expectedLen * 2} hex characters`,
-    );
+function hexToBytesExact(hex: string, expectedLen: number, label: string): Uint8Array {
+  if (typeof hex !== 'string' || hex.length !== expectedLen * 2 || !/^[0-9a-fA-F]+$/.test(hex)) {
+    throw new RangeError(`Invalid ${label}: expected ${expectedLen * 2} hex chars`);
   }
   const out = new Uint8Array(expectedLen);
   for (let i = 0; i < expectedLen; i++) {
-    out[i] = Number.parseInt(h.slice(i * 2, i * 2 + 2), 16);
+    out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
   }
   return out;
 }
 
-function parseU64Decimal(v: unknown, label: string): bigint {
-  if (typeof v === 'number') {
-    if (!Number.isSafeInteger(v) || v < 0) {
-      throw new Error(
-        `Invalid CompactWalletStore JSON ${label}: expected unsigned decimal string or safe u64 integer`,
-      );
-    }
-    return BigInt(v);
-  }
-  if (typeof v !== 'string' || !DEC_UINT_RE.test(v)) {
-    throw new Error(`Invalid CompactWalletStore JSON ${label}: expected unsigned decimal string`);
-  }
-  const n = BigInt(v);
-  if (n < 0n || n > U64_MAX) {
-    throw new Error(`Invalid CompactWalletStore JSON ${label}: out of u64 range`);
-  }
-  return n;
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  let diff = 0;
+  for (let i = 0; i < a.byteLength; i++) diff |= a[i]! ^ b[i]!;
+  return diff === 0;
 }
 
-export function exportSelectiveDisclosureProof(note: OwnedNote): SelectiveDisclosureProof {
-  if (
-    !note ||
-    typeof note !== 'object' ||
-    !(note.stealthOwner instanceof Uint8Array) ||
-    note.stealthOwner.byteLength !== 32 ||
-    !(note.mint instanceof Uint8Array) ||
-    note.mint.byteLength !== 32 ||
-    !(note.blinding instanceof Uint8Array) ||
-    note.blinding.byteLength !== 32 ||
-    !(note.commitment instanceof Uint8Array) ||
-    note.commitment.byteLength !== 32
-  ) {
-    throw new RangeError('OwnedNote must provide 32-byte Uint8Array stealthOwner, mint, blinding, and commitment');
+function sliceEqual(a: Uint8Array, aOff: number, b: Uint8Array, bOff: number, len: number): boolean {
+  let diff = 0;
+  for (let i = 0; i < len; i++) diff |= a[aOff + i]! ^ b[bOff + i]!;
+  return diff === 0;
+}
+
+function toBigSeq(seq: bigint | number): bigint {
+  if (typeof seq === 'bigint') {
+    if (seq < 0n || seq > U64_MAX) throw new RangeError(`pageSeq out of u64 range: ${seq}`);
+    return seq;
+  }
+  if (!Number.isSafeInteger(seq) || seq < 0) throw new RangeError(`pageSeq invalid: ${seq}`);
+  return BigInt(seq);
+}
+
+function readMagic(raw: Uint8Array): string {
+  return asciiDecoder.decode(raw.subarray(PG_OFF_MAGIC, PG_OFF_MAGIC + 8));
+}
+
+function parseStrictU64(raw: string | number | bigint, label: string): bigint {
+  let v: bigint;
+  if (typeof raw === 'bigint') {
+    v = raw;
+  } else if (typeof raw === 'string') {
+    if (!/^(0|[1-9]\d*)$/.test(raw)) {
+      throw new RangeError(`${label} must be a canonical base-10 u64 integer string`);
+    }
+    v = BigInt(raw);
+  } else if (typeof raw === 'number') {
+    if (!Number.isSafeInteger(raw) || raw < 0) {
+      throw new RangeError(`${label} must be a non-negative safe integer`);
+    }
+    v = BigInt(raw);
+  } else {
+    throw new RangeError(`${label} must be a valid u64 integer`);
+  }
+  if (v < 0n || v > U64_MAX) {
+    throw new RangeError(`${label} out of u64 bounds`);
+  }
+  return v;
+}
+
+/** Strict JSON u64 parser: requires a canonical base-10 string to prevent silent IEEE-754 rounding. */
+function parseStrictJsonU64(raw: unknown, label: string): bigint {
+  if (typeof raw !== 'string') {
+    throw new RangeError(`${label} must be a canonical base-10 u64 string in serialized JSON`);
+  }
+  return parseStrictU64(raw, label);
+}
+
+function redactOwnedNote(note: OwnedNote): OwnedNote {
+  return attachSecretRedaction(
+    note,
+    ['tweak', 'blinding'],
+    () => ({
+      poolId: note.poolId,
+      bundleIndex: note.bundleIndex.toString(),
+      slotInBundle: note.slotInBundle,
+      bundleKind: note.bundleKind,
+      memoIndex: note.memoIndex.toString(),
+      amount: note.amount.toString(),
+      spent: note.spent,
+      tweak: '[REDACTED]',
+      blinding: '[REDACTED]',
+    }),
+    'OwnedNote',
+  );
+}
+
+function cloneNote(n: OwnedNote): OwnedNote {
+  return redactOwnedNote({
+    poolId: n.poolId,
+    bundleIndex: n.bundleIndex,
+    slotInBundle: n.slotInBundle,
+    bundleKind: n.bundleKind,
+    memoIndex: n.memoIndex,
+    mint: n.mint.slice(),
+    amount: n.amount,
+    tweak: n.tweak.slice(),
+    blinding: n.blinding.slice(),
+    stealthOwner: n.stealthOwner.slice(),
+    commitment: n.commitment.slice(),
+    bundleLeaf: n.bundleLeaf.slice(),
+    nullifier: n.nullifier.slice(),
+    sibA: n.sibA.slice(),
+    sibB: n.sibB.slice(),
+    sibC: n.sibC.slice(),
+    producerNf0: n.producerNf0.slice(),
+    execOtherOutAmount: n.execOtherOutAmount,
+    execOtherRfdAmount: n.execOtherRfdAmount,
+    paymentId: n.paymentId.slice(),
+    isDynamic: n.isDynamic,
+    isRefund: n.isRefund,
+    spent: n.spent,
+    authenticated: n.authenticated,
+    frozenIntraSiblings: n.frozenIntraSiblings ? n.frozenIntraSiblings.map((s) => s.slice()) : null,
+  });
+}
+
+/** Export a Mode 1 `SelectiveDisclosureProof` (zero keys revealed) for an owned note. */
+export function exportSelectiveDisclosureProof(
+  note: OwnedNote,
+  recipientSpendPk: Uint8Array,
+): SelectiveDisclosureProof {
+  if (!(recipientSpendPk instanceof Uint8Array) || recipientSpendPk.byteLength !== 32) {
+    throw new RangeError('recipientSpendPk must be 32 bytes');
   }
   return {
-    poolId: note.poolId,
-    laneId: note.laneId,
-    leafIndex: note.leafIndex,
-    stealthOwner: new Uint8Array(note.stealthOwner),
-    mint: new Uint8Array(note.mint),
+    recipientSpendPk: recipientSpendPk.slice(),
+    mint: note.mint.slice(),
     amount: note.amount,
-    blinding: new Uint8Array(note.blinding),
-    commitment: new Uint8Array(note.commitment),
+    tweak: note.tweak.slice(),
+    effectiveBlinding: note.blinding.slice(),
+    stealthOwner: note.stealthOwner.slice(),
+    commitment: note.commitment.slice(),
+    bundleIndex: note.bundleIndex,
+    slotInBundle: note.slotInBundle,
   };
 }
 
-export class CompactWalletStore {
+/**
+ * Cryptographically verify a decrypted memo against its on-chain `BundlePage` leaf and (when
+ * `Transact` or `ExecViaEscrow`) its verified `192 B` `SiblingRecord`, returning a spend-ready `OwnedNote`.
+ */
+export function buildVerifiedOwnedNote(params: {
   poolId: number;
+  fvk: FullViewingKey;
+  memoIndex: bigint;
+  meta: MemoMeta;
+  dec: DecryptedMemo;
+  bundleLeafBe: Uint8Array;
+  siblingRecord: SiblingRecord | null;
+}): OwnedNote {
+  const { poolId, fvk, memoIndex, meta, dec, bundleLeafBe, siblingRecord } = params;
+  if (dec.amount <= 0n || dec.amount > U64_MAX) {
+    throw new Error('owned note amount must be positive u64');
+  }
+  const bundleIndex = BigInt(meta.bundleIndex >>> 0);
+  if (bundleIndex >= MAX_BUNDLES) {
+    throw new Error('bundleIndex exceeds MAX_BUNDLES');
+  }
+  const spk = frFromBeBytesStrict(fvk.spendPk);
+  const nk = frFromBeBytesStrict(fvk.nk);
+  const tweakFr = frFromBeBytesStrict(dec.tweak);
+  const rawBlindFr = frFromBeBytesStrict(dec.blinding);
+  const bundleLeafFr = frFromBeBytesStrict(bundleLeafBe);
+  const stealth = deriveStealthOwner(spk, tweakFr);
+  if (!bytesEqual(frToBeBytes(stealth), dec.stealthOwner)) {
+    throw new Error('stealthOwner mismatch');
+  }
+  const assetId = deriveAssetId(dec.mint);
+
+  let effBlindFr: bigint;
+  let sibA = 0n;
+  let sibB = 0n;
+  let sibC = 0n;
+  let producerNf0Fr = 0n;
+  let execOtherOut = 0n;
+  let execOtherRfd = 0n;
+
+  if (meta.bundleKind === BUNDLE_KIND_DEPOSIT) {
+    if (meta.slotInBundle !== 0) throw new Error('Deposit slotInBundle must be 0');
+    const userPre = computeDepositUserPre(stealth, rawBlindFr);
+    if (computeDepositBundle(userPre, assetId, dec.amount, bundleIndex) !== bundleLeafFr) {
+      throw new Error('Deposit bundle leaf mismatch');
+    }
+    effBlindFr = rawBlindFr;
+  } else if (meta.bundleKind === BUNDLE_KIND_TRANSACT) {
+    if (!siblingRecord || siblingRecord.kind !== 'transact') {
+      throw new Error('missing Transact SiblingRecord');
+    }
+    const cm0Fr = frFromBeBytesStrict(siblingRecord.cm0);
+    const cm1Fr = frFromBeBytesStrict(siblingRecord.cm1);
+    const cm2Fr = frFromBeBytesStrict(siblingRecord.cm2);
+    const nf0Fr = frFromBeBytesStrict(siblingRecord.nf0);
+    if (computeTransactBundle(cm0Fr, cm1Fr, cm2Fr, nf0Fr) !== bundleLeafFr) {
+      throw new Error('Transact bundle leaf mismatch');
+    }
+    effBlindFr = computeTransactEffBlinding(nf0Fr, meta.slotInBundle, rawBlindFr);
+    const cm = computeNoteCommitment(stealth, assetId, dec.amount, effBlindFr);
+    producerNf0Fr = nf0Fr;
+    if (meta.slotInBundle === 0) {
+      if (cm !== cm0Fr) throw new Error('Transact cm0 mismatch');
+      sibA = cm1Fr;
+      sibB = cm2Fr;
+    } else if (meta.slotInBundle === 1) {
+      if (cm !== cm1Fr) throw new Error('Transact cm1 mismatch');
+      sibA = cm0Fr;
+      sibB = cm2Fr;
+    } else if (meta.slotInBundle === 2) {
+      if (cm !== cm2Fr) throw new Error('Transact cm2 mismatch');
+      sibB = computePair01Nf(cm0Fr, cm1Fr, nf0Fr);
+    } else {
+      throw new Error('invalid Transact slotInBundle');
+    }
+  } else if (meta.bundleKind === BUNDLE_KIND_EXEC) {
+    if (!siblingRecord || siblingRecord.kind !== 'exec') {
+      throw new Error('missing ExecViaEscrow SiblingRecord');
+    }
+    if (siblingRecord.bundleIndex !== bundleIndex) {
+      throw new Error('ExecViaEscrow SiblingRecord bundleIndex mismatch');
+    }
+    const cm0Fr = frFromBeBytesStrict(siblingRecord.cm0);
+    const cm1Fr = frFromBeBytesStrict(siblingRecord.cm1);
+    const outPreFr = frFromBeBytesStrict(siblingRecord.outPre);
+    const rfdPreFr = frFromBeBytesStrict(siblingRecord.rfdPre);
+    const nf0Fr = frFromBeBytesStrict(siblingRecord.nf0);
+    const pair01Nf = computePair01Nf(cm0Fr, cm1Fr, nf0Fr);
+    const execPre = computeExecPre(pair01Nf, outPreFr, rfdPreFr);
+    if (
+      computeExecBundle(execPre, siblingRecord.actualOut, siblingRecord.netRefund, bundleIndex) !==
+      bundleLeafFr
+    ) {
+      throw new Error('Exec bundle leaf mismatch');
+    }
+    producerNf0Fr = nf0Fr;
+    execOtherOut = siblingRecord.actualOut;
+    execOtherRfd = siblingRecord.netRefund;
+    if (meta.slotInBundle === 0) {
+      effBlindFr = computeTransactEffBlinding(nf0Fr, 0, rawBlindFr);
+      const cm = computeNoteCommitment(stealth, assetId, dec.amount, effBlindFr);
+      if (cm !== cm0Fr) throw new Error('Exec cm0 mismatch');
+      sibA = cm1Fr;
+      sibB = outPreFr;
+      sibC = rfdPreFr;
+    } else if (meta.slotInBundle === 1) {
+      effBlindFr = computeTransactEffBlinding(nf0Fr, 1, rawBlindFr);
+      const cm = computeNoteCommitment(stealth, assetId, dec.amount, effBlindFr);
+      if (cm !== cm1Fr) throw new Error('Exec cm1 mismatch');
+      sibA = cm0Fr;
+      sibB = outPreFr;
+      sibC = rfdPreFr;
+    } else if (meta.slotInBundle === 2) {
+      if (dec.amount !== siblingRecord.actualOut) throw new Error('Exec actualOut mismatch');
+      if (computeExecOutPre(stealth, assetId, rawBlindFr) !== outPreFr) {
+        throw new Error('Exec outPre mismatch');
+      }
+      effBlindFr = rawBlindFr;
+      sibA = pair01Nf;
+      sibC = rfdPreFr;
+    } else if (meta.slotInBundle === 3) {
+      if (dec.amount !== siblingRecord.netRefund) throw new Error('Exec netRefund mismatch');
+      if (computeExecRfdPre(stealth, assetId, rawBlindFr) !== rfdPreFr) {
+        throw new Error('Exec rfdPre mismatch');
+      }
+      effBlindFr = rawBlindFr;
+      sibA = pair01Nf;
+      sibB = outPreFr;
+    } else {
+      throw new Error('invalid Exec slotInBundle');
+    }
+  } else {
+    throw new Error(`unsupported bundleKind: ${meta.bundleKind}`);
+  }
+
+  const commitment = frToBeBytes(computeNoteCommitment(stealth, assetId, dec.amount, effBlindFr));
+  const nullifier = frToBeBytes(computeRealNullifier(nk, bundleLeafFr, meta.slotInBundle));
+
+  return redactOwnedNote({
+    poolId,
+    bundleIndex,
+    slotInBundle: meta.slotInBundle,
+    bundleKind: meta.bundleKind,
+    memoIndex,
+    mint: dec.mint.slice(),
+    amount: dec.amount,
+    tweak: dec.tweak.slice(),
+    blinding: frToBeBytes(effBlindFr),
+    stealthOwner: dec.stealthOwner.slice(),
+    commitment,
+    bundleLeaf: bundleLeafBe.slice(),
+    nullifier,
+    sibA: frToBeBytes(sibA),
+    sibB: frToBeBytes(sibB),
+    sibC: frToBeBytes(sibC),
+    producerNf0: frToBeBytes(producerNf0Fr),
+    execOtherOutAmount: execOtherOut,
+    execOtherRfdAmount: execOtherRfd,
+    paymentId: dec.paymentId.slice(),
+    isDynamic: dec.isDynamic,
+    isRefund: dec.isRefund,
+    spent: false,
+    authenticated: false,
+    frozenIntraSiblings: null,
+  });
+}
+
+function verifyOwnedNoteOpening(note: OwnedNote): void {
+  if (note.amount <= 0n || note.amount > U64_MAX) {
+    throw new Error('owned note amount must be > 0');
+  }
+  const stealth = frFromBeBytesStrict(note.stealthOwner);
+  const blind = frFromBeBytesStrict(note.blinding);
+  const leaf = frFromBeBytesStrict(note.bundleLeaf);
+  const sibA = frFromBeBytesStrict(note.sibA);
+  const sibB = frFromBeBytesStrict(note.sibB);
+  const sibC = frFromBeBytesStrict(note.sibC);
+  const nf0 = frFromBeBytesStrict(note.producerNf0);
+  const assetId = deriveAssetId(note.mint);
+  const cm = computeNoteCommitment(stealth, assetId, note.amount, blind);
+  if (!bytesEqual(frToBeBytes(cm), note.commitment)) {
+    throw new Error('owned note commitment disagrees with opening');
+  }
+
+  let expectedLeaf: bigint;
+  if (note.bundleKind === BUNDLE_KIND_DEPOSIT && note.slotInBundle === 0) {
+    expectedLeaf = computeDepositBundle(
+      computeDepositUserPre(stealth, blind),
+      assetId,
+      note.amount,
+      note.bundleIndex,
+    );
+  } else if (note.bundleKind === BUNDLE_KIND_TRANSACT && note.slotInBundle === 0) {
+    expectedLeaf = computeTransactBundle(cm, sibA, sibB, nf0);
+  } else if (note.bundleKind === BUNDLE_KIND_TRANSACT && note.slotInBundle === 1) {
+    expectedLeaf = computeTransactBundle(sibA, cm, sibB, nf0);
+  } else if (note.bundleKind === BUNDLE_KIND_TRANSACT && note.slotInBundle === 2) {
+    expectedLeaf = poseidon2Hash3(sibB, cm, DOMAIN_TRIPLE);
+  } else if (note.bundleKind === BUNDLE_KIND_EXEC && note.slotInBundle === 0) {
+    expectedLeaf = computeExecBundle(
+      computeExecPre(computePair01Nf(cm, sibA, nf0), sibB, sibC),
+      note.execOtherOutAmount,
+      note.execOtherRfdAmount,
+      note.bundleIndex,
+    );
+  } else if (note.bundleKind === BUNDLE_KIND_EXEC && note.slotInBundle === 1) {
+    expectedLeaf = computeExecBundle(
+      computeExecPre(computePair01Nf(sibA, cm, nf0), sibB, sibC),
+      note.execOtherOutAmount,
+      note.execOtherRfdAmount,
+      note.bundleIndex,
+    );
+  } else if (note.bundleKind === BUNDLE_KIND_EXEC && note.slotInBundle === 2) {
+    expectedLeaf = computeExecBundle(
+      computeExecPre(sibA, computeExecOutPre(stealth, assetId, blind), sibC),
+      note.amount,
+      note.execOtherRfdAmount,
+      note.bundleIndex,
+    );
+  } else if (note.bundleKind === BUNDLE_KIND_EXEC && note.slotInBundle === 3) {
+    expectedLeaf = computeExecBundle(
+      computeExecPre(sibA, sibB, computeExecRfdPre(stealth, assetId, blind)),
+      note.execOtherOutAmount,
+      note.amount,
+      note.bundleIndex,
+    );
+  } else {
+    throw new Error('invalid owned note bundleKind or slotInBundle');
+  }
+  if (expectedLeaf !== leaf) {
+    throw new Error('owned note opening disagrees with bundleLeaf');
+  }
+}
+
+export class CompactWalletStore {
+  readonly poolId: number;
   birthdaySlot: bigint;
-  lanes: CompactLaneState[];
-  notes: OwnedNote[];
+  finalizedSubroots: Uint8Array[] = [];
+  frontierBundleStart = 0n;
+  frontierBundles: Uint8Array[] = [];
+  nextMemoIndex = 0n;
+  nextNfIndex = 0n;
+  notes: OwnedNote[] = [];
+  private _generation = 0;
 
   constructor(poolId = 0, birthdaySlot = 0n) {
-    if (!Number.isInteger(poolId) || poolId < 0 || poolId > U32_MAX) {
-      throw new RangeError(`poolId must be a u32 integer in 0..=${U32_MAX}, got ${String(poolId)}`);
-    }
-    if (typeof birthdaySlot !== 'bigint' || birthdaySlot < 0n || birthdaySlot > U64_MAX) {
-      throw new RangeError(`birthdaySlot must be a u64 bigint, got ${String(birthdaySlot)}`);
+    if (!Number.isInteger(poolId) || poolId < 0 || poolId > 0xffff_ffff) {
+      throw new RangeError(`poolId must be u32, got ${poolId}`);
     }
     this.poolId = poolId;
-    this.birthdaySlot = birthdaySlot;
-    this.lanes = Array.from({ length: NUM_LANES }, () => ({
-      finalizedSubroots: [],
-      frontierSubSeq: 0n,
-      frontierLeaves: [],
-      prevSealedSubSeq: null,
-      prevSealedLeaves: [],
-      nextMemoLeaf: 0n,
-      nextNfIndex: 0n,
-    }));
-    this.notes = [];
+    this.birthdaySlot = parseStrictU64(birthdaySlot, 'birthdaySlot');
   }
 
-  /** Clear all cached lane state and notes and optionally set a new `birthdaySlot` for clean rescanning. */
+  /** Monotonic generation counter incremented by `reset()` / `resetForRescan()` so in-flight scans cannot overwrite a reset store. */
+  get generation(): number {
+    return this._generation;
+  }
+
+  clone(): CompactWalletStore {
+    const c = new CompactWalletStore(this.poolId, this.birthdaySlot);
+    c.finalizedSubroots = this.finalizedSubroots.map((s) => s.slice());
+    c.frontierBundleStart = this.frontierBundleStart;
+    c.frontierBundles = this.frontierBundles.map((b) => b.slice());
+    c.nextMemoIndex = this.nextMemoIndex;
+    c.nextNfIndex = this.nextNfIndex;
+    c.notes = this.notes.map(cloneNote);
+    return c;
+  }
+
   reset(birthdaySlot = 0n): void {
-    if (typeof birthdaySlot !== 'bigint' || birthdaySlot < 0n || birthdaySlot > U64_MAX) {
-      throw new RangeError(`birthdaySlot must be a u64 bigint, got ${String(birthdaySlot)}`);
+    const nextBirthday = parseStrictU64(birthdaySlot, 'birthdaySlot');
+    for (const n of this.notes) {
+      n.tweak.fill(0);
+      n.blinding.fill(0);
     }
-    this.birthdaySlot = birthdaySlot;
-    this.lanes = Array.from({ length: NUM_LANES }, () => ({
-      finalizedSubroots: [],
-      frontierSubSeq: 0n,
-      frontierLeaves: [],
-      prevSealedSubSeq: null,
-      prevSealedLeaves: [],
-      nextMemoLeaf: 0n,
-      nextNfIndex: 0n,
-    }));
+    this.birthdaySlot = nextBirthday;
+    this.finalizedSubroots = [];
+    this.frontierBundleStart = 0n;
+    this.frontierBundles = [];
+    this.nextMemoIndex = 0n;
+    this.nextNfIndex = 0n;
     this.notes = [];
+    this._generation += 1;
   }
 
   /**
-   * Return unspent notes, optionally filtered by mint (accepts 64-char hex, Solana base58 pubkey,
-   * or 32-byte `Uint8Array`).
+   * Clear all memo- and nullifier-derived wallet state (`notes`, `nextMemoIndex`, `nextNfIndex`)
+   * and set a trusted `birthdaySlot`, preserving ONLY the `A_global`-verifiable forest cache.
    */
-  unspentNotes(mint?: string | Uint8Array): OwnedNote[] {
-    if (mint === undefined) {
-      return this.notes.filter((n) => !n.spent);
-    }
-    let targetHex: string;
-    if (mint instanceof Uint8Array) {
-      if (mint.byteLength !== 32) {
-        throw new RangeError(`mint must be 32 bytes, got ${mint.byteLength}`);
-      }
-      targetHex = bytesToHex(mint);
-    } else if (/^[0-9a-fA-F]{64}$/.test(mint)) {
-      targetHex = mint.toLowerCase();
-    } else {
-      const decoded = base58Decode(mint);
-      if (decoded.byteLength !== 32) {
-        throw new RangeError(`mint must be a 64-char hex string or 32-byte base58 pubkey`);
-      }
-      targetHex = bytesToHex(decoded);
-    }
-    return this.notes.filter((n) => !n.spent && bytesToHex(n.mint) === targetHex);
-  }
-
-  /**
-   * Look up owned notes matching an encrypted 14-byte `paymentId` (accepts a UTF-8 label like
-   * `"INV-1042"`, `"0x..."` hex string, or `<= 14 B` `Uint8Array`).
-   * Defaults to `includeSpent: true` so merchant invoice & payroll reconciliation still finds
-   * paid invoices after treasury sweeps.
-   */
-  notesByPaymentId(
-    paymentId: Uint8Array | string,
-    options: { includeSpent?: boolean; mint?: string | Uint8Array } = {},
-  ): OwnedNote[] {
-    const targetHex = bytesToHex(encodePaymentId(paymentId));
-    const includeSpent = options.includeSpent ?? true;
-    let mintHex: string | null = null;
-    if (options.mint !== undefined) {
-      if (options.mint instanceof Uint8Array) {
-        if (options.mint.byteLength !== 32) {
-          throw new RangeError(`mint must be 32 bytes, got ${options.mint.byteLength}`);
-        }
-        mintHex = bytesToHex(options.mint);
-      } else if (/^[0-9a-fA-F]{64}$/.test(options.mint)) {
-        mintHex = options.mint.toLowerCase();
-      } else {
-        const decoded = base58Decode(options.mint);
-        if (decoded.byteLength !== 32) {
-          throw new RangeError(`mint must be a 64-char hex string or 32-byte base58 pubkey`);
-        }
-        mintHex = bytesToHex(decoded);
-      }
-    }
-    return this.notes.filter(
-      (n) =>
-        (includeSpent || !n.spent) &&
-        bytesToHex(n.paymentId) === targetHex &&
-        (mintHex === null || bytesToHex(n.mint) === mintHex),
-    );
-  }
-
-  balancesByMintHex(): Map<string, bigint> {
-    const out = new Map<string, bigint>();
+  resetForRescan(trustedBirthdaySlot: bigint): void {
+    const nextBirthday = parseStrictU64(trustedBirthdaySlot, 'trustedBirthdaySlot');
     for (const n of this.notes) {
-      if (n.spent) continue;
-      const k = bytesToHex(n.mint);
-      out.set(k, (out.get(k) ?? 0n) + n.amount);
+      n.tweak.fill(0);
+      n.blinding.fill(0);
     }
-    return out;
+    this.birthdaySlot = nextBirthday;
+    this.nextMemoIndex = 0n;
+    this.nextNfIndex = 0n;
+    this.notes = [];
+    this._generation += 1;
   }
 
-  /** Record a decrypted and commitment-verified owned note if not already tracked. */
-  recordVerifiedMemo(params: {
-    fvk: FullViewingKey;
-    laneId: number;
-    leafIdx: bigint;
-    decrypted: DecryptedMemo;
-    cmBe: Uint8Array;
-  }): boolean {
-    if (!params || typeof params !== 'object') {
-      throw new RangeError('recordVerifiedMemo params must be an object');
-    }
-    const { fvk, laneId, leafIdx, decrypted, cmBe } = params;
-    if (!Number.isInteger(laneId) || laneId < 0 || laneId >= NUM_LANES) {
-      throw new RangeError(`Invalid laneId ${String(laneId)}`);
-    }
-    if (typeof leafIdx !== 'bigint' || leafIdx < 0n || leafIdx >= MAX_LEAVES_PER_LANE) {
-      throw new RangeError(`Invalid leafIdx ${String(leafIdx)}`);
-    }
-    if (!(cmBe instanceof Uint8Array) || cmBe.byteLength !== 32) {
-      throw new RangeError(
-        `cmBe must be a 32-byte Uint8Array, got ${cmBe instanceof Uint8Array ? cmBe.byteLength : String(cmBe)}`,
-      );
-    }
-    if (
-      !decrypted ||
-      typeof decrypted !== 'object' ||
-      !(decrypted.mint instanceof Uint8Array) ||
-      decrypted.mint.byteLength !== 32
-    ) {
-      throw new RangeError('decrypted memo must provide a 32-byte Uint8Array mint');
-    }
-    if (typeof decrypted.amount !== 'bigint' || decrypted.amount < 0n || decrypted.amount > U64_MAX) {
-      throw new RangeError(`decrypted.amount must be a u64 bigint, got ${String(decrypted.amount)}`);
-    }
-    if (
-      decrypted.paymentId !== undefined &&
-      (!(decrypted.paymentId instanceof Uint8Array) ||
-        decrypted.paymentId.byteLength !== MEMO_PAYMENT_ID_LEN)
-    ) {
-      throw new RangeError(
-        `decrypted.paymentId must be a ${MEMO_PAYMENT_ID_LEN}-byte Uint8Array, got ${decrypted.paymentId instanceof Uint8Array ? decrypted.paymentId.byteLength : String(decrypted.paymentId)}`,
-      );
-    }
-    if (this.notes.some((n) => n.laneId === laneId && n.leafIndex === leafIdx)) {
-      return false;
-    }
-    const globalLeaf = (BigInt(laneId) << 36n) | leafIdx;
-    const stealth = fvkStealthOwner(fvk, decrypted.tweak);
-    const cmFr = computeNoteCommitment(
-      stealth,
-      deriveAssetId(decrypted.mint),
-      decrypted.amount,
-      decrypted.blinding,
-    );
-    const computedCmBe = frToBeBytes(cmFr);
-    for (let i = 0; i < 32; i++) {
-      if (computedCmBe[i] !== cmBe[i]) {
-        throw new Error('Note commitment mismatch in recordVerifiedMemo');
-      }
-    }
-    const nf = fvkRealNullifier(fvk, cmFr, globalLeaf);
-    this.notes.push({
-      poolId: this.poolId,
-      laneId,
-      leafIndex: leafIdx,
-      globalLeafIndex: globalLeaf,
-      mint: new Uint8Array(decrypted.mint),
-      amount: decrypted.amount,
-      tweak: frToBeBytes(decrypted.tweak),
-      blinding: frToBeBytes(decrypted.blinding),
-      stealthOwner: frToBeBytes(stealth),
-      commitment: new Uint8Array(cmBe),
-      nullifier: nf,
-      paymentId: decrypted.paymentId
-        ? new Uint8Array(decrypted.paymentId)
-        : new Uint8Array(MEMO_PAYMENT_ID_LEN),
-      isDynamic: decrypted.isDynamic,
-      spent: false,
-      frozenIntraSiblings: null,
-      frozenIntraPositions: null,
-    });
-    return true;
-  }
-
-  /**
-   * Freeze 12-sibling intra-subtree Merkle paths for every owned note in sealed
-   * `(laneId, subSeq)` so the `8,256 B` `SubtreePage` can be permanently discarded.
-   */
-  freezeOwnedNotesInSubtreePage(
-    laneId: number,
-    subSeq: bigint,
-    leaves: readonly Uint8Array[],
-  ): void {
-    if (!Number.isInteger(laneId) || laneId < 0 || laneId >= NUM_LANES) {
-      throw new RangeError(`Invalid laneId ${String(laneId)}`);
-    }
-    if (typeof subSeq !== 'bigint' || subSeq < 0n || subSeq >= MAX_SUBROOTS_PER_LANE) {
-      throw new RangeError(`Invalid subSeq ${String(subSeq)}`);
-    }
-    if (!Array.isArray(leaves)) {
-      throw new RangeError('leaves must be an array of 32-byte Uint8Arrays');
-    }
-    if (leaves.length !== SUBTREE_LEAVES) return;
-    let frLeaves: bigint[] | null = null;
-    for (const note of this.notes) {
-      if (
-        note.laneId === laneId &&
-        note.leafIndex / BigInt(SUBTREE_LEAVES) === subSeq &&
-        !note.frozenIntraSiblings
-      ) {
-        const offset = Number(note.leafIndex % BigInt(SUBTREE_LEAVES));
-        if (!bytesEqual(leaves[offset]!, note.commitment)) {
-          continue;
-        }
-        if (!frLeaves) frLeaves = leaves.map((b) => frFromBeBytesStrict(b));
-        const { siblings, positions } = extractIntraSubtreeSiblings(
-          frLeaves,
-          SUBTREE_LEAVES,
-          offset,
-        );
-        note.frozenIntraSiblings = siblings.map((lvl) => lvl.map((x) => frToBeBytes(x)));
-        note.frozenIntraPositions = positions;
-      }
-    }
-  }
-
-  /**
-   * Ingest one or more `SubtreeRootPage` accounts (`9,664 B`, 300 finalized subroots each)
-   * without downloading sealed `SubtreePage` accounts for subtrees containing no owned notes.
-   *
-   * Validates every page in sorted sequence order and enforces strict contiguity (zero
-   * zero-filled gaps, zero sparse amplification DoS, zero partial mutation on error) BEFORE
-   * writing any subroots into `finalizedSubroots`.
-   */
-  ingestSubrootPages(params: {
-    laneId: number;
-    subrootPages: ReadonlyArray<{ rootPageSeq: bigint; raw: Uint8Array }>;
-    finalizedCount?: bigint;
-  }): void {
-    const { laneId, subrootPages, finalizedCount } = params;
-    if (!Number.isInteger(laneId) || laneId < 0 || laneId >= NUM_LANES) {
-      throw new RangeError(`Invalid laneId ${laneId}`);
-    }
-    if (finalizedCount !== undefined && typeof finalizedCount !== 'bigint') {
-      throw new RangeError(`Invalid finalizedCount=${String(finalizedCount)}`);
-    }
-    const lane = this.lanes[laneId]!;
-    const maxRootsBig =
-      finalizedCount !== undefined
-        ? finalizedCount < 0n
-          ? 0n
-          : finalizedCount > MAX_SUBROOTS_PER_LANE
-            ? MAX_SUBROOTS_PER_LANE
-            : finalizedCount
-        : MAX_SUBROOTS_PER_LANE;
-    const srPerPageBig = BigInt(SUBROOTS_PER_PAGE);
-
-    const dedupPages = new Map<bigint, ReturnType<typeof decodeSubtreeRootPage>>();
-    for (const entry of subrootPages) {
-      if (typeof entry.rootPageSeq !== 'bigint' || entry.rootPageSeq < 0n) {
-        throw new RangeError(`Invalid SubtreeRootPage rootPageSeq=${String(entry.rootPageSeq)}`);
-      }
-      const dec = decodeSubtreeRootPage(entry.raw);
-      if (
-        dec.poolId !== this.poolId ||
-        dec.laneId !== laneId ||
-        dec.rootPageSeq !== entry.rootPageSeq
-      ) {
-        throw new Error(
-          `SubtreeRootPage header mismatch (expected pool=${this.poolId}, lane=${laneId}, seq=${entry.rootPageSeq}; got pool=${dec.poolId}, lane=${dec.laneId}, seq=${dec.rootPageSeq})`,
-        );
-      }
-      const baseIdxBig = entry.rootPageSeq * srPerPageBig;
-      if (baseIdxBig > MAX_SUBROOTS_PER_LANE) {
-        throw new RangeError(`SubtreeRootPage rootPageSeq out of range: ${entry.rootPageSeq}`);
-      }
-      const baseIdx = Number(baseIdxBig);
-      for (let i = 0; i < dec.roots.length; i++) {
-        frFromBeBytesStrict(dec.roots[i]!);
-        const subIdx = baseIdx + i;
-        if (
-          subIdx < lane.finalizedSubroots.length &&
-          !bytesEqual(lane.finalizedSubroots[subIdx]!, dec.roots[i]!)
-        ) {
-          throw new Error(
-            `SubtreeRootPage subroot mismatch against persisted finalizedSubroots at index ${subIdx}`,
-          );
-        }
-      }
-      const existing = dedupPages.get(entry.rootPageSeq);
-      if (existing) {
-        const overlap = Math.min(existing.roots.length, dec.roots.length);
-        for (let i = 0; i < overlap; i++) {
-          if (!bytesEqual(existing.roots[i]!, dec.roots[i]!)) {
-            throw new Error(
-              `Conflicting duplicate SubtreeRootPage entries at seq=${entry.rootPageSeq}`,
-            );
-          }
-        }
-        if (dec.roots.length > existing.roots.length) {
-          dedupPages.set(entry.rootPageSeq, dec);
-        }
-      } else {
-        dedupPages.set(entry.rootPageSeq, dec);
-      }
-    }
-    const sortedSeqs = [...dedupPages.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-
-    let runningLen = lane.finalizedSubroots.length;
-    const validated: Array<{ baseIdx: number; roots: Uint8Array[] }> = [];
-    for (const rootPageSeq of sortedSeqs) {
-      const dec = dedupPages.get(rootPageSeq)!;
-      const baseIdxBig = rootPageSeq * srPerPageBig;
-      if (baseIdxBig > MAX_SUBROOTS_PER_LANE) {
-        throw new RangeError(`SubtreeRootPage rootPageSeq out of range: ${rootPageSeq}`);
-      }
-      const baseIdx = Number(baseIdxBig);
-      if (baseIdx > runningLen) {
-        throw new RangeError(
-          `SubtreeRootPage page_seq jump exceeds limit (sequence gap): ${rootPageSeq}`,
-        );
-      }
-      const endIdxBig =
-        baseIdxBig + BigInt(dec.roots.length) < maxRootsBig
-          ? baseIdxBig + BigInt(dec.roots.length)
-          : maxRootsBig;
-      if (endIdxBig <= baseIdxBig) continue;
-      const writeCnt = Number(endIdxBig - baseIdxBig);
-      const roots: Uint8Array[] = [];
-      for (let i = 0; i < writeCnt; i++) {
-        frFromBeBytesStrict(dec.roots[i]!);
-        roots.push(new Uint8Array(dec.roots[i]!));
-      }
-      const endIdx = Number(endIdxBig);
-      if (endIdx > runningLen) runningLen = endIdx;
-      validated.push({ baseIdx, roots });
-    }
-
-    for (const { baseIdx, roots } of validated) {
-      for (let i = 0; i < roots.length; i++) {
-        lane.finalizedSubroots[baseIdx + i] = roots[i]!;
-      }
-    }
-  }
-
-  /**
-   * Stream a single `NullifierPage` against our `O(owned_unspent_notes)` prefix index,
-   * marking matches `spent = true`, advancing `nextNfIndex`, and discarding stranger prefixes.
-   */
-  ingestNullifierPage(params: {
-    laneId: number;
-    pageSeq: bigint;
-    raw: Uint8Array;
-    maxNfIndex?: bigint;
-  }): number {
-    return this.ingestNullifierPages({
-      laneId: params.laneId,
-      nfPages: [{ pageSeq: params.pageSeq, raw: params.raw }],
-      maxNfIndex: params.maxNfIndex,
-    });
-  }
-
-  private _validateNullifierPages(params: {
-    laneId: number;
-    nfPages: ReadonlyArray<{ pageSeq: bigint; raw: Uint8Array }>;
-    maxNfIndex?: bigint;
-  }): Array<{
-    pageBase: bigint;
-    startSlot: number;
-    limitSlot: number;
-    prefixes: Uint8Array[];
-  }> {
-    const { laneId, nfPages, maxNfIndex } = params;
-    if (!Number.isInteger(laneId) || laneId < 0 || laneId >= NUM_LANES) {
-      throw new RangeError(`Invalid laneId ${String(laneId)}`);
-    }
-    if (
-      maxNfIndex !== undefined &&
-      (typeof maxNfIndex !== 'bigint' || maxNfIndex < 0n || maxNfIndex > U64_MAX)
-    ) {
-      throw new RangeError(`NullifierPage maxNfIndex out of range: ${String(maxNfIndex)}`);
-    }
-    if (nfPages.length === 0) return [];
-    const lane = this.lanes[laneId]!;
-
-    for (const entry of nfPages) {
-      if (typeof entry.pageSeq !== 'bigint' || entry.pageSeq < 0n || entry.pageSeq > U64_MAX) {
-        throw new RangeError(`NullifierPage pageSeq out of range: ${String(entry.pageSeq)}`);
-      }
-    }
-    const sortedNfPages = [...nfPages].sort((a, b) =>
-      a.pageSeq < b.pageSeq ? -1 : a.pageSeq > b.pageSeq ? 1 : 0,
-    );
-
-    let runningNfIndex = lane.nextNfIndex;
-    const validated: Array<{
-      pageBase: bigint;
-      startSlot: number;
-      limitSlot: number;
-      prefixes: Uint8Array[];
-    }> = [];
-    for (const { pageSeq, raw } of sortedNfPages) {
-      const nfPage = decodeNullifierPage(raw);
-      if (nfPage.poolId !== this.poolId || nfPage.laneId !== laneId || nfPage.pageSeq !== pageSeq) {
-        throw new Error(
-          `NullifierPage header mismatch (expected pool=${this.poolId}, lane=${laneId}, seq=${pageSeq}; got pool=${nfPage.poolId}, lane=${nfPage.laneId}, seq=${nfPage.pageSeq})`,
-        );
-      }
-      const pageBase = pageSeq * BigInt(NF_PER_PAGE);
-      if (pageBase + BigInt(nfPage.count) > U64_MAX) {
-        throw new RangeError(`NullifierPage pageSeq overflow: ${pageSeq}`);
-      }
-      if (pageBase > runningNfIndex) {
-        throw new RangeError(
-          `NullifierPage sequence gap: pageSeq=${pageSeq} starts at ${pageBase} > nextNfIndex=${runningNfIndex}`,
-        );
-      }
-      const startSlot =
-        runningNfIndex > pageBase
-          ? Number(
-              runningNfIndex - pageBase > BigInt(NF_PER_PAGE)
-                ? BigInt(NF_PER_PAGE)
-                : runningNfIndex - pageBase,
-            )
-          : 0;
-      let limitSlot = nfPage.count;
-      if (maxNfIndex !== undefined) {
-        const capSlots =
-          maxNfIndex > pageBase
-            ? Number(
-                maxNfIndex - pageBase > BigInt(NF_PER_PAGE)
-                  ? BigInt(NF_PER_PAGE)
-                  : maxNfIndex - pageBase,
-              )
-            : 0;
-        if (capSlots < limitSlot) limitSlot = capSlots;
-      }
-      if (limitSlot > startSlot) {
-        const endIdx = pageBase + BigInt(limitSlot);
-        if (endIdx > runningNfIndex) runningNfIndex = endIdx;
-      }
-      validated.push({ pageBase, startSlot, limitSlot, prefixes: nfPage.prefixes });
-    }
-    return validated;
-  }
-
-  private _applyValidatedNullifierPages(
-    laneId: number,
-    validated: ReadonlyArray<{
-      pageBase: bigint;
-      startSlot: number;
-      limitSlot: number;
-      prefixes: Uint8Array[];
-    }>,
-  ): number {
-    if (validated.length === 0) return 0;
-    const lane = this.lanes[laneId]!;
-
-    // Build an O(owned_unspent_notes) prefix lookup table across ALL lanes.
-    const unspentByPrefix = new Map<string, OwnedNote[]>();
-    for (const note of this.notes) {
-      if (note.spent) continue;
-      const prefHex = bytesToHex(note.nullifier.subarray(0, NF_PREFIX_LEN));
-      const bucket = unspentByPrefix.get(prefHex);
-      if (bucket) {
-        bucket.push(note);
-      } else {
-        unspentByPrefix.set(prefHex, [note]);
-      }
-    }
-
-    let newlySpent = 0;
-    for (const { pageBase, startSlot, limitSlot, prefixes } of validated) {
-      for (let slot = startSlot; slot < limitSlot; slot++) {
-        if (unspentByPrefix.size > 0) {
-          const prefHex = bytesToHex(prefixes[slot]!);
-          const matched = unspentByPrefix.get(prefHex);
-          if (matched) {
-            for (const note of matched) {
-              if (!note.spent) {
-                note.spent = true;
-                newlySpent++;
-              }
-            }
-            unspentByPrefix.delete(prefHex);
-          }
-        }
-        const nextIdx = pageBase + BigInt(slot) + 1n;
-        if (nextIdx > lane.nextNfIndex) lane.nextNfIndex = nextIdx;
-      }
-    }
-    return newlySpent;
-  }
-
-  /**
-   * Stream `NullifierPage`s in ascending sequence order against an `O(owned_unspent_notes)`
-   * lookup map (across all lanes), marking matching notes `spent = true`, advancing
-   * `nextNfIndex`, and immediately discarding every stranger prefix.
-   *
-   * Pre-validates every page header, bounds, and strict contiguity (`pageBase <= runningNfIndex`)
-   * BEFORE mutating any note or advancing `nextNfIndex`.
-   */
-  ingestNullifierPages(params: {
-    laneId: number;
-    nfPages: ReadonlyArray<{ pageSeq: bigint; raw: Uint8Array }>;
-    maxNfIndex?: bigint;
-  }): number {
-    const validated = this._validateNullifierPages(params);
-    return this._applyValidatedNullifierPages(params.laneId, validated);
-  }
-
-  /**
-   * Prune retained `prevSealedLeaves` on any lane whose `GlobalRootHistory.stable` snapshot
-   * (or `ROOT_RING_EPOCH` `RootSnapshotChoice`) has crossed past it.
-   * Validates `source` strictly (including `poolId` binding for `DecodedGlobalRootHistory`)
-   * before pruning any lane, and refuses to prune on `ROOT_RING_SLOT` (`latest`) snapshots so
-   * `prevSealedLeaves` needed for offline `stable` witness builds are never wiped prematurely.
-   */
-  pruneSealedBeforeSnapshot(
-    source: DecodedGlobalRootHistory | RootSnapshotChoice,
-  ): void {
-    if (!source || typeof source !== 'object') {
-      throw new RangeError('pruneSealedBeforeSnapshot source must be an object');
-    }
-    let laneCounts: readonly bigint[];
-    if ('slotRing' in source || 'stableLaneCounts' in source) {
-      validateGlobalRootHistory(source as DecodedGlobalRootHistory, this.poolId);
-      laneCounts = (source as DecodedGlobalRootHistory).stableLaneCounts;
-    } else {
-      validateRootSnapshotChoice(source);
-      if (source.ringKind !== ROOT_RING_EPOCH) {
-        return;
-      }
-      laneCounts = source.laneCounts;
-    }
-    for (let l = 0; l < NUM_LANES; l++) {
-      const lane = this.lanes[l]!;
-      const snapFrontierPage = laneCounts[l]! / BigInt(SUBTREE_LEAVES);
-      if (lane.prevSealedSubSeq !== null && snapFrontierPage > lane.prevSealedSubSeq) {
-        lane.prevSealedSubSeq = null;
-        lane.prevSealedLeaves = [];
-      }
-    }
-  }
-
-  ingestLanePages(params: {
-    fvk: FullViewingKey;
-    laneId: number;
-    subtreePages: ReadonlyArray<{ pageSeq: bigint; raw: Uint8Array }>;
-    memoPages: ReadonlyArray<{ pageSeq: bigint; raw: Uint8Array }>;
-    nfPages: ReadonlyArray<{ pageSeq: bigint; raw: Uint8Array }>;
-  }): number {
-    if (!params || typeof params !== 'object') {
-      throw new RangeError('ingestLanePages params must be an object');
-    }
-    const { fvk, laneId, subtreePages, memoPages, nfPages } = params;
-    if (!Number.isInteger(laneId) || laneId < 0 || laneId >= NUM_LANES) {
-      throw new RangeError(`Invalid laneId ${String(laneId)}`);
-    }
-    if (!Array.isArray(subtreePages)) {
-      throw new RangeError('ingestLanePages requires subtreePages array');
-    }
-    const lane = this.lanes[laneId]!;
-
-    // Phase 1: Pre-validate ALL SubtreePages (headers, counts, canonical BN254 Fr on BOTH sealed
-    // and unsealed leaves, and contiguous sealed pageSeq), ALL MemoPages, held frontier leaves,
-    // FVK scalars, and ALL NullifierPages BEFORE mutating ANY store state (100% atomic on error).
-    const pageLeavesMap = new Map<bigint, { leaves: Uint8Array[]; frLeaves: bigint[] }>();
-    for (const { pageSeq, raw } of subtreePages) {
-      const dec = decodeSubtreePage(raw);
-      if (typeof pageSeq !== 'bigint' || pageSeq < 0n || pageSeq > U64_MAX) {
-        throw new RangeError(`SubtreePage pageSeq out of range: ${String(pageSeq)}`);
-      }
-      if (dec.poolId !== this.poolId || dec.laneId !== laneId || dec.pageSeq !== pageSeq) {
-        throw new Error(
-          `SubtreePage header mismatch (expected pool=${this.poolId}, lane=${laneId}, seq=${pageSeq}; got pool=${dec.poolId}, lane=${dec.laneId}, seq=${dec.pageSeq})`,
-        );
-      }
-      const frLeaves = dec.leaves.map((b) => frFromBeBytesStrict(b));
-      // Enforce append-only prefix immutability against persisted frontier & prevSealed leaves
-      if (lane.frontierLeaves.length > 0 && pageSeq === lane.frontierSubSeq) {
-        const prefixLen = Math.min(dec.leaves.length, lane.frontierLeaves.length);
-        for (let i = 0; i < prefixLen; i++) {
-          if (!bytesEqual(dec.leaves[i]!, lane.frontierLeaves[i]!)) {
-            throw new Error(
-              'SubtreePage frontier prefix mismatch against persisted frontierLeaves',
-            );
-          }
-        }
-      }
-      if (lane.prevSealedLeaves.length > 0 && lane.prevSealedSubSeq === pageSeq) {
-        const prefixLen = Math.min(dec.leaves.length, lane.prevSealedLeaves.length);
-        for (let i = 0; i < prefixLen; i++) {
-          if (!bytesEqual(dec.leaves[i]!, lane.prevSealedLeaves[i]!)) {
-            throw new Error(
-              'SubtreePage prefix mismatch against persisted prevSealedLeaves',
-            );
-          }
-        }
-      }
-      // Enforce immutability against already-persisted `finalizedSubroots[pageSeq]`
-      if (dec.leaves.length === SUBTREE_LEAVES && pageSeq < BigInt(lane.finalizedSubroots.length)) {
-        const seqNum = Number(pageSeq);
-        const subroot = frToBeBytes(computeSubtree256Root(frLeaves, SUBTREE_LEAVES));
-        if (!bytesEqual(subroot, lane.finalizedSubroots[seqNum]!)) {
-          throw new Error(
-            `SubtreePage subroot mismatch against persisted finalizedSubroots at seq=${pageSeq}`,
-          );
-        }
-      }
-      const existing = pageLeavesMap.get(pageSeq);
-      if (existing) {
-        const overlap = Math.min(existing.leaves.length, dec.leaves.length);
-        for (let i = 0; i < overlap; i++) {
-          if (!bytesEqual(existing.leaves[i]!, dec.leaves[i]!)) {
-            throw new Error(`Conflicting duplicate SubtreePage entries at seq=${pageSeq}`);
-          }
-        }
-        if (dec.leaves.length > existing.leaves.length) {
-          pageLeavesMap.set(pageSeq, { leaves: dec.leaves, frLeaves });
-        }
-      } else {
-        pageLeavesMap.set(pageSeq, { leaves: dec.leaves, frLeaves });
-      }
-    }
-
-    if (!Array.isArray(memoPages)) {
-      throw new RangeError('ingestLanePages requires memoPages array');
-    }
-    const memoMap = new Map<bigint, ReturnType<typeof decodeMemoPage>>();
-    for (const { pageSeq, raw } of memoPages) {
-      const dec = decodeMemoPage(raw);
-      if (typeof pageSeq !== 'bigint' || pageSeq < 0n || pageSeq > U64_MAX) {
-        throw new RangeError(`MemoPage pageSeq out of range: ${String(pageSeq)}`);
-      }
-      if (dec.poolId !== this.poolId || dec.laneId !== laneId || dec.pageSeq !== pageSeq) {
-        throw new Error(
-          `MemoPage header mismatch (expected pool=${this.poolId}, lane=${laneId}, seq=${pageSeq}; got pool=${dec.poolId}, lane=${dec.laneId}, seq=${dec.pageSeq})`,
-        );
-      }
-      const existing = memoMap.get(pageSeq);
-      if (!existing || dec.count > existing.count) {
-        memoMap.set(pageSeq, dec);
-      }
-    }
-
-    if (!Array.isArray(nfPages)) {
-      throw new RangeError('ingestLanePages requires nfPages array');
-    }
-    const validatedNfPages = this._validateNullifierPages({ laneId, nfPages });
-
-    const sortedSeqs = [...pageLeavesMap.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    let runningSubrootLen = lane.finalizedSubroots.length;
-    const validatedSealed = new Map<bigint, { frLeaves: bigint[]; subroot: Uint8Array }>();
-    for (const seq of sortedSeqs) {
-      const { leaves, frLeaves } = pageLeavesMap.get(seq)!;
-      if (leaves.length < SUBTREE_LEAVES && seq < BigInt(lane.finalizedSubroots.length)) {
-        const hasFullHeldCopy =
-          (seq === lane.frontierSubSeq && lane.frontierLeaves.length === SUBTREE_LEAVES) ||
-          (lane.prevSealedSubSeq === seq && lane.prevSealedLeaves.length === SUBTREE_LEAVES);
-        if (!hasFullHeldCopy) {
-          throw new Error(
-            `Truncated SubtreePage at seq=${seq} cannot be verified against persisted finalizedSubroots`,
-          );
-        }
-      }
-      if (leaves.length === SUBTREE_LEAVES) {
-        if (seq < 0n || seq >= MAX_SUBROOTS_PER_LANE) {
-          throw new RangeError(`SubtreePage pageSeq out of range: ${seq}`);
-        }
-        const seqNum = Number(seq);
-        if (seqNum > runningSubrootLen) {
-          throw new RangeError(
-            `SubtreePage page_seq jump exceeds limit (sequence gap): ${seq}`,
-          );
-        }
-        const subroot = frToBeBytes(computeSubtree256Root(frLeaves, SUBTREE_LEAVES));
-        if (seqNum + 1 > runningSubrootLen) runningSubrootLen = seqNum + 1;
-        validatedSealed.set(seq, { frLeaves, subroot });
-      }
-    }
-
-    const suppliedFrontier = pageLeavesMap.get(lane.frontierSubSeq);
-    const heldSealed =
-      lane.frontierLeaves.length === SUBTREE_LEAVES &&
-      (!suppliedFrontier || suppliedFrontier.leaves.length < SUBTREE_LEAVES);
-    const heldFrLeaves = heldSealed
-      ? lane.frontierLeaves.map((b) => frFromBeBytesStrict(b))
-      : null;
-
-    // Validate FVK unconditionally (even when `memoPages` is empty) in Phase 1 before any
-    // state mutation so malformed/all-zero `fvk.nk`, non-canonical `spendPk`, or bad `viewSk`
-    // fails CLOSED instead of mutating lane/note state.
-    if (
-      !fvk ||
-      typeof fvk !== 'object' ||
-      !(fvk.viewSk instanceof Uint8Array) ||
-      fvk.viewSk.byteLength !== 32
-    ) {
-      throw new RangeError('ingestLanePages requires fvk.viewSk as a 32-byte Uint8Array');
-    }
-    frFromBeBytesStrict(fvk.spendPk);
-    frFromBeBytesStrict(fvk.nk);
-    let selfMemoKey: Uint8Array | null = null;
-    if (memoMap.size > 0) {
-      // Derive `selfMemoKey` ONCE in Phase 1 (also validates non-zero canonical `fvk.nk`).
-      selfMemoKey = deriveSelfMemoKey(fvk.nk);
-    } else {
-      // Still validate non-zero canonical `fvk.nk` upfront even when zero MemoPages were passed.
-      const probeSmk = deriveSelfMemoKey(fvk.nk);
-      probeSmk.fill(0);
-    }
-
-    // Phase 2: All inputs validated cleanly — commit memos, subroots, freezes, frontiers, & NFs.
-    let discovered = 0;
-    try {
-      if (selfMemoKey !== null) {
-        for (;;) {
-          const leafIdx = lane.nextMemoLeaf;
-          if (leafIdx >= MAX_LEAVES_PER_LANE) break;
-          const mSeq = leafIdx / BigInt(MEMO_NOTES_PER_PAGE);
-          const mSlot = Number(leafIdx % BigInt(MEMO_NOTES_PER_PAGE));
-          const mPage = memoMap.get(mSeq);
-          if (!mPage || mSlot >= mPage.count) break;
-
-          const sSeq = leafIdx / BigInt(SUBTREE_LEAVES);
-          const sSlot = Number(leafIdx % BigInt(SUBTREE_LEAVES));
-          const supplied = pageLeavesMap.get(sSeq)?.leaves;
-          const bestLeaves =
-            sSeq === lane.frontierSubSeq
-              ? supplied && supplied.length > lane.frontierLeaves.length
-                ? supplied
-                : lane.frontierLeaves
-              : supplied;
-          if (!bestLeaves || sSlot >= bestLeaves.length) break;
-          const cmBe = bestLeaves[sSlot]!;
-
-          const entry = mPage.entries[mSlot]!;
-          const dec = tryDecryptAndVerifyMemoEntryWithKey(
-            fvk,
-            selfMemoKey,
-            entry.viewTag,
-            entry.ephemeralPk,
-            entry.ciphertext,
-            cmBe!,
-          );
-          if (dec) {
-            if (
-              this.recordVerifiedMemo({
-                fvk,
-                laneId,
-                leafIdx,
-                decrypted: dec,
-                cmBe: cmBe!,
-              })
-            ) {
-              discovered++;
-            }
-          }
-          lane.nextMemoLeaf = leafIdx + 1n;
-        }
-      }
-    } finally {
-      selfMemoKey?.fill(0);
-    }
-
-    const freezeNotesInPage = (
-      seq: bigint,
-      rawLeaves: readonly Uint8Array[],
-      frLeaves: readonly bigint[],
-    ) => {
-      for (const note of this.notes) {
-        if (
-          note.laneId === laneId &&
-          note.leafIndex / BigInt(SUBTREE_LEAVES) === seq &&
-          !note.frozenIntraSiblings
-        ) {
-          const offset = Number(note.leafIndex % BigInt(SUBTREE_LEAVES));
-          if (!bytesEqual(rawLeaves[offset]!, note.commitment)) {
-            continue;
-          }
-          const { siblings, positions } = extractIntraSubtreeSiblings(
-            frLeaves,
-            SUBTREE_LEAVES,
-            offset,
-          );
-          note.frozenIntraSiblings = siblings.map((lvl) => lvl.map((x) => frToBeBytes(x)));
-          note.frozenIntraPositions = positions;
-        }
-      }
-    };
-
-    if (heldSealed && heldFrLeaves) {
-      const heldSeq = lane.frontierSubSeq;
-      freezeNotesInPage(heldSeq, lane.frontierLeaves, heldFrLeaves);
-      const pageEndLeaf = (heldSeq + 1n) * BigInt(SUBTREE_LEAVES);
-      if (lane.nextMemoLeaf >= pageEndLeaf) {
-        lane.prevSealedSubSeq = heldSeq;
-        lane.prevSealedLeaves = lane.frontierLeaves;
-        lane.frontierSubSeq = heldSeq + 1n;
-        lane.frontierLeaves = [];
-      }
-    }
-
-    for (const seq of sortedSeqs) {
-      const { leaves } = pageLeavesMap.get(seq)!;
-      const memoSubSeq = lane.nextMemoLeaf / BigInt(SUBTREE_LEAVES);
-      if (leaves.length === SUBTREE_LEAVES) {
-        const seqNum = Number(seq);
-        const { frLeaves, subroot } = validatedSealed.get(seq)!;
-        lane.finalizedSubroots[seqNum] = subroot;
-        freezeNotesInPage(seq, leaves, frLeaves);
-
-        const pageEndLeaf = (seq + 1n) * BigInt(SUBTREE_LEAVES);
-        if (lane.nextMemoLeaf >= pageEndLeaf) {
-          if (seq >= lane.frontierSubSeq) {
-            lane.prevSealedSubSeq = seq;
-            lane.prevSealedLeaves = leaves.map((b) => new Uint8Array(b));
-            lane.frontierSubSeq = seq + 1n;
-            lane.frontierLeaves = [];
-          }
-        } else if (
-          seq === memoSubSeq &&
-          seq >= lane.frontierSubSeq &&
-          (seq > lane.frontierSubSeq || leaves.length > lane.frontierLeaves.length)
-        ) {
-          // Hold sealed page leaves until MemoPages finish scanning all 256 leaves in this page
-          lane.frontierSubSeq = seq;
-          lane.frontierLeaves = leaves.map((b) => new Uint8Array(b));
-        }
-      } else if (
-        seq >= BigInt(lane.finalizedSubroots.length) &&
-        seq >= lane.frontierSubSeq &&
-        seq <= memoSubSeq &&
-        (seq > lane.frontierSubSeq || leaves.length > lane.frontierLeaves.length)
-      ) {
-        lane.frontierSubSeq = seq;
-        lane.frontierLeaves = leaves.map((b) => new Uint8Array(b));
-      }
-    }
-
-    this._applyValidatedNullifierPages(laneId, validatedNfPages);
-    return discovered;
-  }
-
-  private _buildSingleWitnessWithSnapshot(
-    note: OwnedNote,
-    chosen: RootSnapshotChoice,
-  ): { superRoot: bigint; path: MerklePath4Ary } {
-    const lane = this.lanes[note.laneId]!;
-    const snapCount = chosen.laneCounts[note.laneId]!;
-    if (typeof snapCount !== 'bigint' || snapCount < 0n || snapCount > MAX_LEAVES_PER_LANE) {
-      throw new RangeError(
-        `RootSnapshotChoice laneCounts[${note.laneId}] out of range: ${String(snapCount)}`,
-      );
-    }
-    if (note.leafIndex >= snapCount) {
-      throw new Error('Note not yet included in root snapshot');
-    }
-    const targetPage = note.leafIndex / BigInt(SUBTREE_LEAVES);
-    const targetOffset = Number(note.leafIndex % BigInt(SUBTREE_LEAVES));
-    const frontierPage = snapCount / BigInt(SUBTREE_LEAVES);
-    const frontierRem = Number(snapCount % BigInt(SUBTREE_LEAVES));
-
-    const resolveFrontierLeaves = (): Uint8Array[] | null => {
-      if (lane.frontierSubSeq === frontierPage && lane.frontierLeaves.length >= frontierRem) {
-        return lane.frontierLeaves;
-      }
-      if (
-        lane.prevSealedSubSeq !== null &&
-        lane.prevSealedSubSeq === frontierPage &&
-        lane.prevSealedLeaves.length >= frontierRem
-      ) {
-        return lane.prevSealedLeaves;
-      }
-      return null;
-    };
-
-    let intraSiblings: bigint[][];
-    let intraPositions: number[];
-    if (targetPage < frontierPage) {
-      if (!note.frozenIntraSiblings || !note.frozenIntraPositions) {
-        throw new Error('Missing frozen intra-subtree siblings for sealed note');
-      }
-      if (
-        note.frozenIntraSiblings.length !== SUBTREE_LEVELS_4ARY ||
-        note.frozenIntraPositions.length !== SUBTREE_LEVELS_4ARY
-      ) {
-        throw new Error('Malformed frozen intra-subtree witness');
-      }
-      for (const p of note.frozenIntraPositions) {
-        if (!Number.isInteger(p) || p < 0 || p > 3) {
-          throw new RangeError(`Invalid frozen intra-subtree position: ${p}`);
-        }
-      }
-      intraSiblings = note.frozenIntraSiblings.map((lvl) =>
-        lvl.map((b) => frFromBeBytesStrict(b)),
-      );
-      intraPositions = [...note.frozenIntraPositions];
-    } else {
-      const fLeaves = resolveFrontierLeaves();
-      if (!fLeaves) {
-        throw new MissingFrontierLeavesError();
-      }
-      const fFr = fLeaves.slice(0, frontierRem).map((b) => frFromBeBytesStrict(b));
-      const res = extractIntraSubtreeSiblings(fFr, frontierRem, targetOffset);
-      intraSiblings = res.siblings;
-      intraPositions = res.positions;
-    }
-
-    const snapRootsFr = chosen.laneRoots.map((b) => frFromBeBytesStrict(b));
-    if (lane.finalizedSubroots.length < Number(frontierPage)) {
-      throw new Error('Missing finalized subroots');
-    }
-    const finalizedFr = lane.finalizedSubroots
-      .slice(0, Number(frontierPage))
-      .map((b) => frFromBeBytesStrict(b));
-    let frontierFr: bigint[] | undefined;
-    if (frontierRem > 0) {
-      const fLeaves = resolveFrontierLeaves();
-      if (!fLeaves) {
-        throw new MissingFrontierLeavesError();
-      }
-      frontierFr = fLeaves.slice(0, frontierRem).map((b) => frFromBeBytesStrict(b));
-    }
-
-    const path = buildWitnessFromFrozenSubsiblings({
-      laneId: note.laneId,
-      targetLeafIdx: note.leafIndex,
-      intraSiblings,
-      intraPositions,
-      laneRoots: snapRootsFr,
-      laneLeafCount: snapCount,
-      finalizedSubtreeRoots: finalizedFr,
-      frontierPageLeaves: frontierFr,
-    });
-    const superRoot = frFromBeBytesStrict(chosen.superRoot);
-    const cm = frFromBeBytesStrict(note.commitment);
-    if (
-      computeSuperRoot4Ary(snapRootsFr) !== superRoot ||
-      computeMerkleRoot4Ary(path, cm) !== superRoot
-    ) {
-      throw new Error('Reconstructed Merkle root mismatch');
-    }
-    return { superRoot, path };
-  }
-
-  /**
-   * Select ONE shared `RootSnapshotChoice` covering ALL `notes` (preferring `stable`
-   * `ROOT_RING_EPOCH`, falling back to `latest` `ROOT_RING_SLOT` when any note is newer OR when
-   * the local store lacks pre-seal frontier leaves for an older `stable` page) and build offline
-   * 4-ary Depth-20 Merkle witnesses for every note against that shared snapshot.
-   */
-  buildWitnessesForNotes(
-    notes: readonly OwnedNote[],
-    rootSource: DecodedGlobalRootHistory | RootSnapshotChoice,
-  ): {
-    snapshot: RootSnapshotChoice;
-    superRoot: bigint;
-    paths: MerklePath4Ary[];
-    rootRingKind: number;
-    rootRingIdx: number;
-    snapshotSlot: bigint;
-  } {
-    if (!Array.isArray(notes) || notes.length === 0) {
-      throw new RangeError('notes must be a non-empty array');
-    }
-    for (const note of notes) {
-      if (!note || typeof note !== 'object') {
-        throw new RangeError('OwnedNote must be an object');
-      }
-      if (note.poolId !== this.poolId) {
-        throw new Error(`Note poolId mismatch (expected ${this.poolId}, got ${note.poolId})`);
-      }
-      if (!Number.isInteger(note.laneId) || note.laneId < 0 || note.laneId >= NUM_LANES) {
-        throw new RangeError(`Invalid laneId ${note.laneId}`);
-      }
-      if (
-        typeof note.leafIndex !== 'bigint' ||
-        note.leafIndex < 0n ||
-        note.leafIndex >= MAX_LEAVES_PER_LANE
-      ) {
-        throw new RangeError(`Invalid leafIndex ${String(note.leafIndex)}`);
-      }
-    }
-    if (!rootSource || typeof rootSource !== 'object') {
-      throw new RangeError('rootSource must be a GlobalRootHistory or RootSnapshotChoice');
-    }
-
-    let chosen: RootSnapshotChoice;
-    let history: DecodedGlobalRootHistory | null = null;
-    if ('slotRing' in rootSource || 'stableLaneCounts' in rootSource) {
-      history = rootSource as DecodedGlobalRootHistory;
-      validateGlobalRootHistory(history, this.poolId);
-      const selected = selectRootSnapshotForNotes(
-        history,
-        notes.map((n) => ({ laneId: n.laneId, leafIndex: n.leafIndex })),
-      );
-      if (!selected) {
-        throw new Error(
-          notes.length === 1
-            ? 'Note not yet included in GlobalRootHistory'
-            : 'Notes not yet included in GlobalRootHistory',
-        );
-      }
-      chosen = selected;
-    } else {
-      validateRootSnapshotChoice(rootSource);
-      chosen = rootSource;
-    }
-
-    const buildAll = (
-      snap: RootSnapshotChoice,
-    ): { superRoot: bigint; paths: MerklePath4Ary[] } => {
-      const paths: MerklePath4Ary[] = [];
-      let superRoot = 0n;
-      for (const note of notes) {
-        const res = this._buildSingleWitnessWithSnapshot(note, snap);
-        superRoot = res.superRoot;
-        paths.push(res.path);
-      }
-      return { superRoot, paths };
-    };
-
-    let built: { superRoot: bigint; paths: MerklePath4Ary[] };
-    try {
-      built = buildAll(chosen);
-    } catch (err) {
-      if (
-        err instanceof MissingFrontierLeavesError &&
-        history !== null &&
-        chosen.ringKind === ROOT_RING_EPOCH &&
-        !laneCountsEqual(history.latestLaneCounts, history.stableLaneCounts) &&
-        notes.every((n) => n.leafIndex < history!.latestLaneCounts[n.laneId]!)
-      ) {
-        const latestChoice: RootSnapshotChoice = {
-          ringKind: ROOT_RING_SLOT,
-          ringIdx: history.slotCursor,
-          slot: history.latestSlot,
-          superRoot: history.latestSuperRoot,
-          laneRoots: history.latestLaneRoots,
-          laneCounts: history.latestLaneCounts,
-        };
-        built = buildAll(latestChoice);
-        chosen = latestChoice;
-      } else {
-        throw err;
-      }
-    }
-
-    const touchedLanes = new Set(notes.map((n) => n.laneId));
-    for (const laneId of touchedLanes) {
-      const lane = this.lanes[laneId]!;
-      if (lane.prevSealedSubSeq !== null) {
-        const stableFrontierPage = history
-          ? history.stableLaneCounts[laneId]! / BigInt(SUBTREE_LEAVES)
-          : chosen.ringKind === ROOT_RING_EPOCH
-            ? chosen.laneCounts[laneId]! / BigInt(SUBTREE_LEAVES)
-            : -1n;
-        if (stableFrontierPage > lane.prevSealedSubSeq) {
-          lane.prevSealedSubSeq = null;
-          lane.prevSealedLeaves = [];
-        }
-      }
-    }
-
+  toJSON(): SerializedCompactWalletStore {
     return {
-      snapshot: chosen,
-      superRoot: built.superRoot,
-      paths: built.paths,
-      rootRingKind: chosen.ringKind,
-      rootRingIdx: chosen.ringIdx,
-      snapshotSlot: chosen.slot,
-    };
-  }
-
-  buildWitnessForNote(
-    note: OwnedNote,
-    rootSource: DecodedGlobalRootHistory | RootSnapshotChoice,
-  ): {
-    superRoot: bigint;
-    path: MerklePath4Ary;
-    rootRingKind: number;
-    rootRingIdx: number;
-    snapshotSlot: bigint;
-  } {
-    const res = this.buildWitnessesForNotes([note], rootSource);
-    return {
-      superRoot: res.superRoot,
-      path: res.paths[0]!,
-      rootRingKind: res.rootRingKind,
-      rootRingIdx: res.rootRingIdx,
-      snapshotSlot: res.snapshotSlot,
-    };
-  }
-
-  /**
-   * Redacted `util.inspect` formatter for Node.js debugging so note secrets (`tweak`, `blinding`,
-   * `nullifier`) are never accidentally dumped to logs.
-   */
-  [STORE_INSPECT_CUSTOM](): string {
-    let unspentCount = 0;
-    for (const n of this.notes) {
-      if (!n.spent) unspentCount += 1;
-    }
-    return `CompactWalletStore ${JSON.stringify({
+      version: 2,
       poolId: this.poolId,
       birthdaySlot: this.birthdaySlot.toString(),
-      noteCount: this.notes.length,
-      unspentCount,
-    })}`;
-  }
-
-  /**
-   * Serialize the wallet store to a canonical JSON string for cross-SDK persistence.
-   *
-   * **Security warning:** Returns plaintext wallet secrets (`tweak`, `blinding`, `stealthOwner`,
-   * `nullifier`, amounts, and `paymentId`) intended **solely** for encrypted at-rest storage
-   * (e.g. AES-GCM / ChaCha20-Poly1305 encrypted IndexedDB or encrypted disk backups). Never emit
-   * this output to unencrypted logs, telemetry, or error reports.
-   */
-  toJSON(): string {
-    return JSON.stringify({
-      poolId: this.poolId,
-      birthdaySlot: this.birthdaySlot.toString(),
-      lanes: this.lanes.map((l) => ({
-        finalizedSubroots: l.finalizedSubroots.map(bytesToHex),
-        frontierSubSeq: l.frontierSubSeq.toString(),
-        frontierLeaves: l.frontierLeaves.map(bytesToHex),
-        ...(l.prevSealedSubSeq !== null && l.prevSealedLeaves.length > 0
-          ? {
-              prevSealedSubSeq: l.prevSealedSubSeq.toString(),
-              prevSealedLeaves: l.prevSealedLeaves.map(bytesToHex),
-            }
-          : {}),
-        nextMemoLeaf: l.nextMemoLeaf.toString(),
-        nextNfIndex: l.nextNfIndex.toString(),
-      })),
+      finalizedSubroots: this.finalizedSubroots.map(bytesToHex),
+      frontierBundleStart: this.frontierBundleStart.toString(),
+      frontierBundles: this.frontierBundles.map(bytesToHex),
+      nextMemoIndex: this.nextMemoIndex.toString(),
+      nextNfIndex: this.nextNfIndex.toString(),
       notes: this.notes.map((n) => ({
         poolId: n.poolId,
-        laneId: n.laneId,
-        leafIndex: n.leafIndex.toString(),
-        globalLeafIndex: n.globalLeafIndex.toString(),
+        bundleIndex: n.bundleIndex.toString(),
+        slotInBundle: n.slotInBundle,
+        bundleKind: n.bundleKind,
+        memoIndex: n.memoIndex.toString(),
         mint: bytesToHex(n.mint),
         amount: n.amount.toString(),
         tweak: bytesToHex(n.tweak),
         blinding: bytesToHex(n.blinding),
         stealthOwner: bytesToHex(n.stealthOwner),
         commitment: bytesToHex(n.commitment),
+        bundleLeaf: bytesToHex(n.bundleLeaf),
         nullifier: bytesToHex(n.nullifier),
+        sibA: bytesToHex(n.sibA),
+        sibB: bytesToHex(n.sibB),
+        sibC: bytesToHex(n.sibC),
+        producerNf0: bytesToHex(n.producerNf0),
+        execOtherOutAmount: n.execOtherOutAmount.toString(),
+        execOtherRfdAmount: n.execOtherRfdAmount.toString(),
         paymentId: bytesToHex(n.paymentId),
         isDynamic: n.isDynamic,
+        isRefund: n.isRefund,
         spent: n.spent,
-        frozenIntraSiblings: n.frozenIntraSiblings
-          ? n.frozenIntraSiblings.map((lvl) => lvl.map(bytesToHex))
-          : null,
-        frozenIntraPositions: n.frozenIntraPositions,
+        authenticated: n.authenticated,
+        frozenIntraSiblings: n.frozenIntraSiblings ? n.frozenIntraSiblings.map(bytesToHex) : null,
       })),
-    });
+    };
   }
 
-  static fromJSON(json: string): CompactWalletStore {
-    // Losslessly preserve bare >2^53-1 JSON u64 integers emitted by Rust/UniFFI stores before JSON.parse.
-    const safeJson = json.replace(
-      /(:\s*)(\d{16,20})(?=\s*[,}\]])/g,
-      (full, prefix: string, digits: string) => {
-        try {
-          const n = BigInt(digits);
-          if (n > BigInt(Number.MAX_SAFE_INTEGER) && n <= U64_MAX) {
-            return `${prefix}"${digits}"`;
-          }
-        } catch {
-          // leave unchanged
-        }
-        return full;
-      },
-    );
-    const raw = JSON.parse(safeJson) as Record<string, unknown>;
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-      throw new Error('Invalid CompactWalletStore JSON');
-    }
-    const rawPoolId = raw.poolId !== undefined ? raw.poolId : raw.pool_id;
-    if (
-      typeof rawPoolId !== 'number' ||
-      !Number.isInteger(rawPoolId) ||
-      rawPoolId < 0 ||
-      rawPoolId > U32_MAX
-    ) {
-      throw new Error(`Invalid CompactWalletStore JSON poolId=${String(rawPoolId)}`);
-    }
-    const rawBirthday = raw.birthdaySlot !== undefined ? raw.birthdaySlot : raw.birthday_slot;
-    const birthdaySlot = parseU64Decimal(rawBirthday, 'birthdaySlot');
-    if (!Array.isArray(raw.lanes) || raw.lanes.length !== NUM_LANES) {
-      throw new Error(
-        `Invalid CompactWalletStore JSON: expected ${NUM_LANES} lanes, got ${Array.isArray(raw.lanes) ? raw.lanes.length : typeof raw.lanes}`,
-      );
-    }
-    if (!Array.isArray(raw.notes)) {
-      throw new Error('Invalid CompactWalletStore JSON: notes must be an array');
-    }
-    const store = new CompactWalletStore(rawPoolId, birthdaySlot);
-    store.lanes = raw.lanes.map((laneRaw, laneIdx) => {
-      if (!laneRaw || typeof laneRaw !== 'object' || Array.isArray(laneRaw)) {
-        throw new Error(`Invalid CompactWalletStore JSON lane[${laneIdx}]`);
-      }
-      const l = laneRaw as Record<string, unknown>;
-      const rawFinalizedSubroots =
-        l.finalizedSubroots !== undefined ? l.finalizedSubroots : l.finalized_subroots;
-      if (!Array.isArray(rawFinalizedSubroots)) {
-        throw new Error(`Invalid CompactWalletStore JSON lane[${laneIdx}].finalizedSubroots`);
-      }
-      if (BigInt(rawFinalizedSubroots.length) > MAX_SUBROOTS_PER_LANE) {
-        throw new Error(
-          `Invalid CompactWalletStore JSON lane[${laneIdx}].finalizedSubroots exceeds limit`,
-        );
-      }
-      const rawFrontierLeaves =
-        l.frontierLeaves !== undefined ? l.frontierLeaves : l.frontier_leaves;
-      if (!Array.isArray(rawFrontierLeaves)) {
-        throw new Error(`Invalid CompactWalletStore JSON lane[${laneIdx}].frontierLeaves`);
-      }
-      if (rawFrontierLeaves.length > SUBTREE_LEAVES) {
-        throw new Error('Invalid CompactWalletStore JSON: lane leaves exceed SUBTREE_LEAVES');
-      }
-      const rawPrevSealedLeaves =
-        l.prevSealedLeaves !== undefined ? l.prevSealedLeaves : l.prev_sealed_leaves;
-      if (rawPrevSealedLeaves !== undefined && !Array.isArray(rawPrevSealedLeaves)) {
-        throw new Error(`Invalid CompactWalletStore JSON lane[${laneIdx}].prevSealedLeaves`);
-      }
-      if (Array.isArray(rawPrevSealedLeaves) && rawPrevSealedLeaves.length > SUBTREE_LEAVES) {
-        throw new Error('Invalid CompactWalletStore JSON: lane leaves exceed SUBTREE_LEAVES');
-      }
-      const finalizedSubroots = rawFinalizedSubroots.map((h, i) => {
-        const b = hexOrBytesExact(h, 32, `lane[${laneIdx}].finalizedSubroots[${i}]`);
-        frFromBeBytesStrict(b);
-        return b;
-      });
-      const frontierLeaves = rawFrontierLeaves.map((h, i) => {
-        const b = hexOrBytesExact(h, 32, `lane[${laneIdx}].frontierLeaves[${i}]`);
-        frFromBeBytesStrict(b);
-        return b;
-      });
-      const prevSealedLeaves = Array.isArray(rawPrevSealedLeaves)
-        ? rawPrevSealedLeaves.map((h, i) => {
-            const b = hexOrBytesExact(h, 32, `lane[${laneIdx}].prevSealedLeaves[${i}]`);
-            frFromBeBytesStrict(b);
-            return b;
-          })
-        : [];
-      const rawFrontierSubSeq =
-        l.frontierSubSeq !== undefined ? l.frontierSubSeq : l.frontier_sub_seq;
-      const frontierSubSeq = parseU64Decimal(
-        rawFrontierSubSeq,
-        `lane[${laneIdx}].frontierSubSeq`,
-      );
-      if (frontierSubSeq > MAX_SUBROOTS_PER_LANE) {
-        throw new Error(
-          `Invalid CompactWalletStore JSON lane[${laneIdx}].frontierSubSeq out of range`,
-        );
-      }
-      const rawPrevSealedSubSeq =
-        l.prevSealedSubSeq !== undefined ? l.prevSealedSubSeq : l.prev_sealed_sub_seq;
-      const prevSealedSubSeq =
-        rawPrevSealedSubSeq !== undefined && rawPrevSealedSubSeq !== null
-          ? parseU64Decimal(rawPrevSealedSubSeq, `lane[${laneIdx}].prevSealedSubSeq`)
-          : null;
-      if (prevSealedSubSeq !== null && prevSealedSubSeq >= MAX_SUBROOTS_PER_LANE) {
-        throw new Error(
-          `Invalid CompactWalletStore JSON lane[${laneIdx}].prevSealedSubSeq out of range`,
-        );
-      }
-      const rawNextMemoLeaf = l.nextMemoLeaf !== undefined ? l.nextMemoLeaf : l.next_memo_leaf;
-      const nextMemoLeaf = parseU64Decimal(rawNextMemoLeaf, `lane[${laneIdx}].nextMemoLeaf`);
-      if (nextMemoLeaf > MAX_LEAVES_PER_LANE) {
-        throw new Error(
-          `Invalid CompactWalletStore JSON lane[${laneIdx}].nextMemoLeaf out of range`,
-        );
-      }
-      const rawNextNfIndex = l.nextNfIndex !== undefined ? l.nextNfIndex : l.next_nf_index;
-      const nextNfIndex = parseU64Decimal(rawNextNfIndex, `lane[${laneIdx}].nextNfIndex`);
-      return {
-        finalizedSubroots,
-        frontierSubSeq,
-        frontierLeaves,
-        prevSealedSubSeq,
-        prevSealedLeaves,
-        nextMemoLeaf,
-        nextNfIndex,
-      };
-    });
-    const seenNotes = new Set<string>();
-    store.notes = raw.notes.map((noteRaw, noteIdx) => {
-      if (!noteRaw || typeof noteRaw !== 'object' || Array.isArray(noteRaw)) {
-        throw new Error(`Invalid CompactWalletStore JSON note[${noteIdx}]`);
-      }
-      const n = noteRaw as Record<string, unknown>;
-      const notePoolId = n.poolId !== undefined ? n.poolId : n.pool_id;
-      if (
-        typeof notePoolId !== 'number' ||
-        !Number.isInteger(notePoolId) ||
-        notePoolId < 0 ||
-        notePoolId > U32_MAX
-      ) {
-        throw new Error(`Invalid CompactWalletStore JSON note[${noteIdx}].poolId=${String(notePoolId)}`);
-      }
-      if (notePoolId !== rawPoolId) {
-        throw new Error(
-          `Invalid CompactWalletStore JSON note[${noteIdx}].poolId=${notePoolId} does not match store poolId=${rawPoolId}`,
-        );
-      }
-      const noteLaneId = n.laneId !== undefined ? n.laneId : n.lane_id;
-      if (
-        typeof noteLaneId !== 'number' ||
-        !Number.isInteger(noteLaneId) ||
-        noteLaneId < 0 ||
-        noteLaneId >= NUM_LANES
-      ) {
-        throw new Error(`Invalid CompactWalletStore JSON note laneId=${String(noteLaneId)}`);
-      }
-      const leafIndex = parseU64Decimal(
-        n.leafIndex !== undefined ? n.leafIndex : n.leaf_index,
-        `note[${noteIdx}].leafIndex`,
-      );
-      if (leafIndex >= MAX_LEAVES_PER_LANE) {
-        throw new Error(`Invalid CompactWalletStore JSON note[${noteIdx}].leafIndex out of range`);
-      }
-      const noteKey = `${noteLaneId}:${leafIndex.toString()}`;
-      if (seenNotes.has(noteKey)) {
-        throw new Error(
-          `Invalid CompactWalletStore JSON: duplicate note at (laneId=${noteLaneId}, leafIndex=${leafIndex})`,
-        );
-      }
-      seenNotes.add(noteKey);
-      const globalLeafIndex = parseU64Decimal(
-        n.globalLeafIndex !== undefined ? n.globalLeafIndex : n.global_leaf_index,
-        `note[${noteIdx}].globalLeafIndex`,
-      );
-      const expectedGlobalLeaf = (BigInt(noteLaneId) << 36n) | leafIndex;
-      if (globalLeafIndex !== expectedGlobalLeaf) {
-        throw new Error(
-          `Invalid CompactWalletStore JSON note[${noteIdx}].globalLeafIndex mismatch`,
-        );
-      }
-      const amount = parseU64Decimal(n.amount, `note[${noteIdx}].amount`);
-      const isDynamic = n.isDynamic !== undefined ? n.isDynamic : n.is_dynamic;
-      if (typeof isDynamic !== 'boolean') {
-        throw new Error(`Invalid CompactWalletStore JSON note[${noteIdx}].isDynamic`);
-      }
-      if (typeof n.spent !== 'boolean') {
-        throw new Error(`Invalid CompactWalletStore JSON note[${noteIdx}].spent`);
-      }
-      const rawPaymentId = n.paymentId !== undefined ? n.paymentId : n.payment_id;
-      const paymentId =
-        rawPaymentId === undefined
-          ? new Uint8Array(MEMO_PAYMENT_ID_LEN)
-          : hexOrBytesExact(rawPaymentId, MEMO_PAYMENT_ID_LEN, `note[${noteIdx}].paymentId`);
+  toJsonString(): string {
+    return JSON.stringify(this.toJSON());
+  }
 
-      const rawFrozenSibs =
-        n.frozenIntraSiblings !== undefined ? n.frozenIntraSiblings : n.frozen_intra_siblings;
-      const rawFrozenPos =
-        n.frozenIntraPositions !== undefined ? n.frozenIntraPositions : n.frozen_intra_positions;
-      const hasSibs = rawFrozenSibs !== null && rawFrozenSibs !== undefined;
-      const hasPos = rawFrozenPos !== null && rawFrozenPos !== undefined;
-      if (hasSibs !== hasPos) {
-        throw new Error(
-          `Invalid CompactWalletStore JSON note[${noteIdx}]: frozenIntraSiblings and frozenIntraPositions must both be present or both null`,
-        );
+  static fromJSON(raw: SerializedCompactWalletStore | string): CompactWalletStore {
+    const data: SerializedCompactWalletStore =
+      typeof raw === 'string' ? (JSON.parse(raw) as SerializedCompactWalletStore) : raw;
+    if (!data || typeof data !== 'object' || data.version !== 2) {
+      throw new Error('Invalid or unsupported CompactWalletStore version (expected v2)');
+    }
+    const store = new CompactWalletStore(data.poolId, parseStrictJsonU64(data.birthdaySlot, 'birthdaySlot'));
+    if (BigInt(data.finalizedSubroots.length) > MAX_SUBROOTS) {
+      throw new Error('finalizedSubroots exceeds MAX_SUBROOTS');
+    }
+    store.finalizedSubroots = data.finalizedSubroots.map((h, i) => {
+      const b = hexToBytesExact(h, 32, `finalizedSubroots[${i}]`);
+      if (!isCanonicalFr(b)) throw new Error(`Non-canonical Fr at finalizedSubroots[${i}]`);
+      return b;
+    });
+    store.frontierBundleStart = parseStrictJsonU64(data.frontierBundleStart, 'frontierBundleStart');
+    if (
+      store.frontierBundleStart % SUBROOT_CHUNK_BUNDLES !== 0n ||
+      store.frontierBundleStart > MAX_BUNDLES ||
+      store.frontierBundleStart > BigInt(store.finalizedSubroots.length) * SUBROOT_CHUNK_BUNDLES
+    ) {
+      throw new Error('frontierBundleStart must be 256-aligned and contiguous with finalizedSubroots');
+    }
+    store.frontierBundles = data.frontierBundles.map((h, i) => {
+      const b = hexToBytesExact(h, 32, `frontierBundles[${i}]`);
+      if (!isCanonicalFr(b)) throw new Error(`Non-canonical Fr at frontierBundles[${i}]`);
+      return b;
+    });
+    store.nextMemoIndex = parseStrictJsonU64(data.nextMemoIndex, 'nextMemoIndex');
+    store.nextNfIndex = parseStrictJsonU64(data.nextNfIndex, 'nextNfIndex');
+
+    const seen = new Set<string>();
+    store.notes = data.notes.map((sn, i) => {
+      if (sn.poolId !== store.poolId) {
+        throw new Error(`store note[${i}] poolId mismatch`);
       }
-      let frozenIntraSiblings: Uint8Array[][] | null = null;
-      let frozenIntraPositions: number[] | null = null;
-      if (hasSibs && hasPos) {
-        if (
-          !Array.isArray(rawFrozenSibs) ||
-          rawFrozenSibs.length !== SUBTREE_LEVELS_4ARY
-        ) {
-          throw new Error(
-            `Invalid CompactWalletStore JSON note[${noteIdx}].frozenIntraSiblings length`,
-          );
+      const bundleIndex = parseStrictJsonU64(sn.bundleIndex, `notes[${i}].bundleIndex`);
+      if (bundleIndex >= MAX_BUNDLES || !Number.isInteger(sn.slotInBundle) || sn.slotInBundle < 0 || sn.slotInBundle > 3 || !Number.isInteger(sn.bundleKind) || sn.bundleKind < 0 || sn.bundleKind > 2) {
+        throw new Error(`store note[${i}] coordinates out of range`);
+      }
+      const key = `${bundleIndex}:${sn.slotInBundle}`;
+      if (seen.has(key)) throw new Error(`duplicate (${key}) in store`);
+      seen.add(key);
+
+      const tweak = hexToBytesExact(sn.tweak, 32, `notes[${i}].tweak`);
+      const blinding = hexToBytesExact(sn.blinding, 32, `notes[${i}].blinding`);
+      const stealthOwner = hexToBytesExact(sn.stealthOwner, 32, `notes[${i}].stealthOwner`);
+      const commitment = hexToBytesExact(sn.commitment, 32, `notes[${i}].commitment`);
+      const bundleLeaf = hexToBytesExact(sn.bundleLeaf, 32, `notes[${i}].bundleLeaf`);
+      const nullifier = hexToBytesExact(sn.nullifier, 32, `notes[${i}].nullifier`);
+      const sibA = hexToBytesExact(sn.sibA, 32, `notes[${i}].sibA`);
+      const sibB = hexToBytesExact(sn.sibB, 32, `notes[${i}].sibB`);
+      const sibC = hexToBytesExact(sn.sibC, 32, `notes[${i}].sibC`);
+      const producerNf0 = hexToBytesExact(sn.producerNf0, 32, `notes[${i}].producerNf0`);
+      for (const f of [tweak, blinding, stealthOwner, commitment, bundleLeaf, nullifier, sibA, sibB, sibC, producerNf0]) {
+        if (!isCanonicalFr(f)) throw new Error(`Non-canonical Fr field in notes[${i}]`);
+      }
+      let frozenIntraSiblings: Uint8Array[] | null = null;
+      if (sn.frozenIntraSiblings !== null) {
+        if (sn.frozenIntraSiblings.length !== SUBROOT_CHUNK_LEVELS) {
+          throw new Error(`notes[${i}].frozenIntraSiblings must have length ${SUBROOT_CHUNK_LEVELS}`);
         }
-        frozenIntraSiblings = rawFrozenSibs.map((lvl, h) => {
-          if (!Array.isArray(lvl) || lvl.length !== 3) {
-            throw new Error(
-              `Invalid CompactWalletStore JSON note[${noteIdx}].frozenIntraSiblings[${h}]`,
-            );
-          }
-          return lvl.map((entry, k) => {
-            const b = hexOrBytesExact(
-              entry,
-              32,
-              `note[${noteIdx}].frozenIntraSiblings[${h}][${k}]`,
-            );
-            frFromBeBytesStrict(b);
-            return b;
-          });
-        });
-        if (
-          !Array.isArray(rawFrozenPos) ||
-          rawFrozenPos.length !== SUBTREE_LEVELS_4ARY
-        ) {
-          throw new Error(
-            `Invalid CompactWalletStore JSON note[${noteIdx}].frozenIntraPositions length`,
-          );
-        }
-        frozenIntraPositions = rawFrozenPos.map((p, h) => {
-          if (typeof p !== 'number' || !Number.isInteger(p) || p < 0 || p > 3) {
-            throw new Error(
-              `Invalid CompactWalletStore JSON note[${noteIdx}].frozenIntraPositions[${h}]=${String(p)}`,
-            );
-          }
-          return p;
+        frozenIntraSiblings = sn.frozenIntraSiblings.map((h, j) => {
+          const b = hexToBytesExact(h, 32, `notes[${i}].frozenIntraSiblings[${j}]`);
+          if (!isCanonicalFr(b)) throw new Error(`Non-canonical Fr in frozenIntraSiblings`);
+          return b;
         });
       }
-      const tweak = hexOrBytesExact(n.tweak, 32, `note[${noteIdx}].tweak`);
-      const blinding = hexOrBytesExact(n.blinding, 32, `note[${noteIdx}].blinding`);
-      const stealthOwner = hexOrBytesExact(
-        n.stealthOwner !== undefined ? n.stealthOwner : n.stealth_owner,
-        32,
-        `note[${noteIdx}].stealthOwner`,
-      );
-      const commitment = hexOrBytesExact(n.commitment, 32, `note[${noteIdx}].commitment`);
-      const nullifier = hexOrBytesExact(n.nullifier, 32, `note[${noteIdx}].nullifier`);
-      frFromBeBytesStrict(tweak);
-      frFromBeBytesStrict(blinding);
-      frFromBeBytesStrict(stealthOwner);
-      frFromBeBytesStrict(commitment);
-      frFromBeBytesStrict(nullifier);
-      return {
-        poolId: notePoolId,
-        laneId: noteLaneId,
-        leafIndex,
-        globalLeafIndex,
-        mint: hexOrBytesExact(n.mint, 32, `note[${noteIdx}].mint`),
-        amount,
+      return redactOwnedNote({
+        poolId: sn.poolId,
+        bundleIndex,
+        slotInBundle: sn.slotInBundle,
+        bundleKind: sn.bundleKind,
+        memoIndex: parseStrictJsonU64(sn.memoIndex, `notes[${i}].memoIndex`),
+        mint: hexToBytesExact(sn.mint, 32, `notes[${i}].mint`),
+        amount: parseStrictJsonU64(sn.amount, `notes[${i}].amount`),
         tweak,
         blinding,
         stealthOwner,
         commitment,
+        bundleLeaf,
         nullifier,
-        paymentId,
-        isDynamic,
-        spent: n.spent,
+        sibA,
+        sibB,
+        sibC,
+        producerNf0,
+        execOtherOutAmount: parseStrictJsonU64(sn.execOtherOutAmount, `notes[${i}].execOtherOutAmount`),
+        execOtherRfdAmount: parseStrictJsonU64(sn.execOtherRfdAmount, `notes[${i}].execOtherRfdAmount`),
+        paymentId: hexToBytesExact(sn.paymentId, MEMO_PAYMENT_ID_LEN, `notes[${i}].paymentId`),
+        isDynamic: Boolean(sn.isDynamic),
+        isRefund: Boolean(sn.isRefund),
+        spent: Boolean(sn.spent),
+        authenticated: Boolean(sn.authenticated),
         frozenIntraSiblings,
-        frozenIntraPositions,
-      };
+      });
     });
     return store;
   }
+
+  /**
+   * Restore ONLY the `A_global`-verifiable forest cache from an untrusted backup JSON while
+   * discarding cached notes, payment IDs, spent flags, and scan cursors and setting `trustedBirthdaySlot`.
+   */
+  static fromUntrustedCacheWithBirthday(
+    raw: SerializedCompactWalletStore | string,
+    expectedPoolId: number,
+    trustedBirthdaySlot: bigint,
+  ): CompactWalletStore {
+    const store = CompactWalletStore.fromJSON(raw);
+    if (store.poolId !== expectedPoolId) {
+      throw new Error('untrusted backup poolId disagrees with expectedPoolId');
+    }
+    store.resetForRescan(trustedBirthdaySlot);
+    return store;
+  }
+
+  unspentNotes(mint?: Uint8Array | null): OwnedNote[] {
+    return this.notes.filter(
+      (n) => n.authenticated && !n.spent && (!mint || bytesEqual(n.mint, mint)),
+    );
+  }
+
+  notesByPaymentId(
+    paymentId: Uint8Array,
+    includeSpent = false,
+    mint?: Uint8Array | null,
+  ): OwnedNote[] {
+    return this.notes.filter(
+      (n) =>
+        n.authenticated &&
+        (includeSpent || !n.spent) &&
+        bytesEqual(n.paymentId, paymentId) &&
+        (!mint || bytesEqual(n.mint, mint)),
+    );
+  }
+
+  /** Authenticated unspent balances keyed by Base58 Solana mint address. */
+  balances(): Map<string, bigint> {
+    const out = new Map<string, bigint>();
+    for (const n of this.notes) {
+      if (n.authenticated && !n.spent) {
+        const key = base58Encode(n.mint);
+        out.set(key, (out.get(key) ?? 0n) + n.amount);
+      }
+    }
+    return out;
+  }
+
+  /** Ingest `SubrootPage` accounts (`10,240 B`, 318 height-8 roots each) contiguously and atomically. */
+  ingestSubrootPages(subrootPages: readonly PageInput[], finalizedCount?: bigint | null): void {
+    const maxRoots = finalizedCount != null && finalizedCount < MAX_SUBROOTS ? finalizedCount : MAX_SUBROOTS;
+    const dedup = new Map<bigint, { raw: Uint8Array; cnt: number }>();
+
+    for (const { pageSeq: rawSeq, data: raw } of subrootPages) {
+      const pageSeq = toBigSeq(rawSeq);
+      if (raw.byteLength !== SUBROOT_PAGE_LEN) throw new Error('invalid SubrootPage length');
+      const v = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+      if (
+        readMagic(raw) !== SUBROOT_MAGIC ||
+        raw[PG_OFF_VERSION] !== PROTOCOL_VERSION ||
+        v.getUint32(PG_OFF_POOL_ID, true) !== this.poolId ||
+        v.getBigUint64(PG_OFF_PAGE_SEQ, true) !== pageSeq
+      ) {
+        throw new Error('invalid SubrootPage header');
+      }
+      const cnt = v.getUint16(PG_OFF_COUNT, true);
+      if (cnt > SUBROOTS_PER_PAGE) throw new Error('SubrootPage count exceeds capacity');
+      const baseIdx = pageSeq * BigInt(SUBROOTS_PER_PAGE);
+      if (baseIdx > MAX_SUBROOTS) throw new Error('SubrootPage seq out of range');
+      for (let i = 0; i < cnt; i++) {
+        const root = raw.subarray(SR_OFF_ROOTS + i * 32, SR_OFF_ROOTS + (i + 1) * 32);
+        if (!isCanonicalFr(root)) throw new Error('Non-canonical Fr in SubrootPage');
+        const idx = Number(baseIdx) + i;
+        if (idx < this.finalizedSubroots.length && !bytesEqual(this.finalizedSubroots[idx]!, root)) {
+          throw new Error('SubrootPage conflicts with persisted finalizedSubroots');
+        }
+      }
+      const prev = dedup.get(pageSeq);
+      if (prev) {
+        const overlap = Math.min(prev.cnt, cnt);
+        if (!sliceEqual(prev.raw, SR_OFF_ROOTS, raw, SR_OFF_ROOTS, overlap * 32)) {
+          throw new Error('conflicting duplicate SubrootPage');
+        }
+        if (cnt > prev.cnt) dedup.set(pageSeq, { raw, cnt });
+      } else {
+        dedup.set(pageSeq, { raw, cnt });
+      }
+    }
+
+    const sortedSeqs = [...dedup.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    let runningLen = this.finalizedSubroots.length;
+    const validated: Array<{ baseIdx: number; roots: Uint8Array[] }> = [];
+    for (const seq of sortedSeqs) {
+      const { raw, cnt } = dedup.get(seq)!;
+      const baseIdx = Number(seq * BigInt(SUBROOTS_PER_PAGE));
+      if (baseIdx > runningLen) {
+        throw new Error('SubrootPage sequence gap exceeds contiguous frontier');
+      }
+      const endBig = BigInt(baseIdx + cnt) < maxRoots ? BigInt(baseIdx + cnt) : maxRoots;
+      const endIdx = Number(endBig);
+      if (endIdx <= baseIdx) continue;
+      const roots: Uint8Array[] = [];
+      for (let i = 0; i < endIdx - baseIdx; i++) {
+        roots.push(raw.slice(SR_OFF_ROOTS + i * 32, SR_OFF_ROOTS + (i + 1) * 32));
+      }
+      runningLen = Math.max(runningLen, endIdx);
+      validated.push({ baseIdx, roots });
+    }
+
+    for (const { baseIdx, roots } of validated) {
+      for (let i = 0; i < roots.length; i++) {
+        const idx = baseIdx + i;
+        if (idx === this.finalizedSubroots.length) {
+          this.finalizedSubroots.push(roots[i]!);
+        } else {
+          this.finalizedSubroots[idx] = roots[i]!;
+        }
+      }
+    }
+  }
+
+  /** Ingest `BundlePage` accounts contiguously and atomically, freezing complete 256-bundle chunks. */
+  ingestBundlePages(bundlePages: readonly PageInput[], maxBundleIndex?: bigint | null): void {
+    const cap = maxBundleIndex ?? U64_MAX;
+    const byIdx = new Map<bigint, Uint8Array>();
+
+    for (const { pageSeq: rawSeq, data: raw } of bundlePages) {
+      const pageSeq = toBigSeq(rawSeq);
+      if (raw.byteLength !== BUNDLE_PAGE_LEN) throw new Error('invalid BundlePage length');
+      const v = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+      if (
+        readMagic(raw) !== BUNDLE_MAGIC ||
+        raw[PG_OFF_VERSION] !== PROTOCOL_VERSION ||
+        v.getUint32(PG_OFF_POOL_ID, true) !== this.poolId ||
+        v.getBigUint64(PG_OFF_PAGE_SEQ, true) !== pageSeq
+      ) {
+        throw new Error('invalid BundlePage header');
+      }
+      const cnt = v.getUint16(PG_OFF_COUNT, true);
+      if (cnt > BUNDLES_PER_PAGE) throw new Error('BundlePage count exceeds capacity');
+      const base = pageSeq * BigInt(BUNDLES_PER_PAGE);
+      for (let i = 0; i < cnt; i++) {
+        const bIdx = base + BigInt(i);
+        if (bIdx >= cap) break;
+        const leaf = raw.slice(BN_OFF_BUNDLES + i * 32, BN_OFF_BUNDLES + (i + 1) * 32);
+        if (!isCanonicalFr(leaf)) throw new Error('Non-canonical Fr in BundlePage');
+        const prev = byIdx.get(bIdx);
+        if (prev && !bytesEqual(prev, leaf)) {
+          throw new Error('conflicting duplicate BundlePage');
+        }
+        byIdx.set(bIdx, leaf);
+      }
+    }
+
+    const sortedIdxs = [...byIdx.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const curEnd = this.frontierBundleStart + BigInt(this.frontierBundles.length);
+    const toAppend: Uint8Array[] = [];
+    for (const idx of sortedIdxs) {
+      if (idx < this.frontierBundleStart) continue;
+      const leaf = byIdx.get(idx)!;
+      const rel = Number(idx - this.frontierBundleStart);
+      if (rel < this.frontierBundles.length) {
+        if (!bytesEqual(this.frontierBundles[rel]!, leaf)) {
+          throw new Error('BundlePage leaf mismatch against persisted frontier');
+        }
+      } else if (idx === curEnd + BigInt(toAppend.length)) {
+        toAppend.push(leaf);
+      } else if (idx > curEnd + BigInt(toAppend.length)) {
+        throw new Error('BundlePage gap exceeds contiguous frontier');
+      }
+    }
+
+    const staged = this.clone();
+    staged.frontierBundles.push(...toAppend);
+    staged.freezeCompleteFrontierChunks();
+    this.adopt(staged);
+  }
+
+  /**
+   * Freeze 8-level binary intra-chunk siblings for owned notes in complete 256-bundle frontier chunks,
+   * AND unconditionally authenticate EVERY complete chunk against `finalizedSubroots`.
+   */
+  freezeCompleteFrontierChunks(): void {
+    const chunkSize = Number(SUBROOT_CHUNK_BUNDLES);
+    const completeChunks = Math.floor(this.frontierBundles.length / chunkSize);
+    if (completeChunks === 0) return;
+
+    const pendingUpdates: Array<{ noteIdx: number; sibs: Uint8Array[] }> = [];
+    for (let c = 0; c < completeChunks; c++) {
+      const chunkStart = this.frontierBundleStart + BigInt(c) * SUBROOT_CHUNK_BUNDLES;
+      const chunkEnd = chunkStart + SUBROOT_CHUNK_BUNDLES;
+      const chunkSlice = this.frontierBundles.slice(c * chunkSize, (c + 1) * chunkSize);
+      const chunkIdx = Number(chunkStart / SUBROOT_CHUNK_BUNDLES);
+      const hasSubroot = chunkIdx < this.finalizedSubroots.length;
+      const needNoteFreeze = this.notes.some(
+        (n) =>
+          n.bundleIndex >= chunkStart &&
+          n.bundleIndex < chunkEnd &&
+          n.frozenIntraSiblings === null,
+      );
+      if (!hasSubroot && !needNoteFreeze) continue;
+
+      const frs = chunkSlice.map((b) => frFromBeBytesStrict(b));
+      if (hasSubroot) {
+        const { root } = computeBinaryChunk256RootAndSiblings(frs, 0);
+        if (!bytesEqual(this.finalizedSubroots[chunkIdx]!, frToBeBytes(root))) {
+          throw new Error('frontier 256-bundle chunk root disagrees with finalizedSubroots');
+        }
+      }
+      for (let noteIdx = 0; noteIdx < this.notes.length; noteIdx++) {
+        const note = this.notes[noteIdx]!;
+        if (
+          note.bundleIndex >= chunkStart &&
+          note.bundleIndex < chunkEnd &&
+          note.frozenIntraSiblings === null
+        ) {
+          const offset = Number(note.bundleIndex - chunkStart);
+          if (!bytesEqual(chunkSlice[offset]!, note.bundleLeaf)) {
+            throw new Error('owned note bundleLeaf disagrees with frontier chunk');
+          }
+          const { siblings } = computeBinaryChunk256RootAndSiblings(frs, offset);
+          pendingUpdates.push({ noteIdx, sibs: siblings.map((s) => frToBeBytes(s)) });
+        }
+      }
+    }
+    for (const { noteIdx, sibs } of pendingUpdates) {
+      this.notes[noteIdx]!.frozenIntraSiblings = sibs;
+    }
+  }
+
+  /**
+   * Prune sealed 256-bundle chunks from the head of `frontierBundles` once finalized, below
+   * `stableBundleIndex`, and every unspent owned note inside them has frozen intra-chunk siblings.
+   */
+  pruneFrontier(stableBundleIndex: bigint): void {
+    const chunkSize = Number(SUBROOT_CHUNK_BUNDLES);
+    const totalChunks = Math.floor(this.frontierBundles.length / chunkSize);
+    let dropChunks = 0;
+    while (dropChunks < totalChunks) {
+      const chunkStart = this.frontierBundleStart + BigInt(dropChunks) * SUBROOT_CHUNK_BUNDLES;
+      const chunkEnd = chunkStart + SUBROOT_CHUNK_BUNDLES;
+      const chunkIdx = Number(chunkStart / SUBROOT_CHUNK_BUNDLES);
+      if (chunkEnd > stableBundleIndex || chunkIdx >= this.finalizedSubroots.length) break;
+      const hasUnfrozen = this.notes.some(
+        (n) =>
+          !n.spent &&
+          n.bundleIndex >= chunkStart &&
+          n.bundleIndex < chunkEnd &&
+          n.frozenIntraSiblings === null,
+      );
+      if (hasUnfrozen) break;
+      dropChunks++;
+    }
+    if (dropChunks > 0) {
+      const dropN = dropChunks * chunkSize;
+      this.frontierBundles.splice(0, dropN);
+      this.frontierBundleStart += BigInt(dropN);
+    }
+  }
+
+  /**
+   * Ingest `MemoPage`s, verifying public sealed-chunk roots, `KemEnvelopePage` digests, and
+   * `BundlePage <-> SiblingRecord` hashes BEFORE memo decryption (zero ownership oracle).
+   * Returns the number of newly discovered owned notes.
+   */
+  ingestMemoPages(params: {
+    fvk: FullViewingKey;
+    memoPages: readonly PageInput[];
+    bundlePages: readonly PageInput[];
+    siblingPages: readonly PageInput[];
+    kemPages: readonly PageInput[];
+    maxMemoIndex?: bigint | null;
+  }): number {
+    const bundlesMap = new Map<bigint, Uint8Array>();
+    for (let i = 0; i < this.frontierBundles.length; i++) {
+      bundlesMap.set(this.frontierBundleStart + BigInt(i), this.frontierBundles[i]!);
+    }
+    for (const { pageSeq: rawSeq, data: raw } of params.bundlePages) {
+      const seq = toBigSeq(rawSeq);
+      if (raw.byteLength !== BUNDLE_PAGE_LEN) throw new Error('invalid BundlePage');
+      const v = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+      if (
+        readMagic(raw) !== BUNDLE_MAGIC ||
+        raw[PG_OFF_VERSION] !== PROTOCOL_VERSION ||
+        v.getUint32(PG_OFF_POOL_ID, true) !== this.poolId ||
+        v.getBigUint64(PG_OFF_PAGE_SEQ, true) !== seq
+      ) {
+        throw new Error('invalid BundlePage header');
+      }
+      const cnt = v.getUint16(PG_OFF_COUNT, true);
+      if (cnt > BUNDLES_PER_PAGE) throw new Error('BundlePage count out of range');
+      const base = seq * BigInt(BUNDLES_PER_PAGE);
+      for (let i = 0; i < cnt; i++) {
+        const bi = base + BigInt(i);
+        const leaf = raw.slice(BN_OFF_BUNDLES + i * 32, BN_OFF_BUNDLES + (i + 1) * 32);
+        if (!isCanonicalFr(leaf)) throw new Error('Non-canonical Fr in BundlePage');
+        const existing = bundlesMap.get(bi);
+        if (existing) {
+          if (!bytesEqual(existing, leaf)) {
+            throw new Error('BundlePage leaf conflicts with persisted frontier or duplicate page');
+          }
+        } else {
+          bundlesMap.set(bi, leaf);
+        }
+      }
+    }
+
+    const siblingsMap = new Map<number, SiblingRecord>();
+    for (const { pageSeq: rawSeq, data: raw } of params.siblingPages) {
+      const seq = toBigSeq(rawSeq);
+      if (raw.byteLength !== SIBLING_PAGE_LEN) throw new Error('invalid SiblingPage');
+      const v = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+      if (
+        readMagic(raw) !== SIBLING_MAGIC ||
+        raw[PG_OFF_VERSION] !== PROTOCOL_VERSION ||
+        v.getUint32(PG_OFF_POOL_ID, true) !== this.poolId ||
+        v.getBigUint64(PG_OFF_PAGE_SEQ, true) !== seq
+      ) {
+        throw new Error('invalid SiblingPage header');
+      }
+      const cnt = v.getUint16(PG_OFF_COUNT, true);
+      if (cnt > SIBLINGS_PER_PAGE) throw new Error('SiblingPage count out of range');
+      const base = seq * BigInt(SIBLINGS_PER_PAGE);
+      for (let i = 0; i < cnt; i++) {
+        const off = SB_OFF_RECORDS + i * SIBLING_RECORD_LEN;
+        const rec = decodeSiblingRecord(raw, off);
+        if (!rec) throw new Error('corrupt SiblingRecord');
+        const idxBig = base + BigInt(i);
+        if (idxBig <= 0xffff_ffffn) {
+          const idx = Number(idxBig);
+          const prev = siblingsMap.get(idx);
+          if (prev) {
+            if (!siblingRecordsEqual(prev, rec)) throw new Error('conflicting duplicate SiblingPage');
+          } else {
+            siblingsMap.set(idx, rec);
+          }
+        }
+      }
+    }
+
+    const kemsMap = new Map<number, Uint8Array>();
+    for (const { pageSeq: rawSeq, data: raw } of params.kemPages) {
+      const seq = toBigSeq(rawSeq);
+      if (raw.byteLength !== KEM_PAGE_LEN) throw new Error('invalid KemEnvelopePage');
+      const v = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+      if (
+        readMagic(raw) !== KEM_PAGE_MAGIC ||
+        raw[PG_OFF_VERSION] !== PROTOCOL_VERSION ||
+        v.getUint32(PG_OFF_POOL_ID, true) !== this.poolId ||
+        v.getBigUint64(PG_OFF_PAGE_SEQ, true) !== seq
+      ) {
+        throw new Error('invalid KemEnvelopePage header');
+      }
+      const cnt = v.getUint16(PG_OFF_COUNT, true);
+      if (cnt > KEMS_PER_PAGE) throw new Error('KemEnvelopePage count out of range');
+      const base = seq * BigInt(KEMS_PER_PAGE);
+      for (let i = 0; i < cnt; i++) {
+        const ct = raw.subarray(KM_OFF_CAPSULES + i * XWING_CT_LEN, KM_OFF_CAPSULES + (i + 1) * XWING_CT_LEN);
+        const idxBig = base + BigInt(i);
+        if (idxBig <= 0xffff_ffffn) {
+          const idx = Number(idxBig);
+          const prev = kemsMap.get(idx);
+          if (prev) {
+            if (!bytesEqual(prev, ct)) throw new Error('conflicting duplicate KemEnvelopePage');
+          } else {
+            kemsMap.set(idx, ct);
+          }
+        }
+      }
+    }
+
+    // Deduplicate MemoPages ONLY when overlapping entries agree byte-for-byte
+    const sortedRaw = params.memoPages
+      .map((p) => ({ seq: toBigSeq(p.pageSeq), raw: p.data }))
+      .sort((a, b) => (a.seq < b.seq ? -1 : a.seq > b.seq ? 1 : 0));
+    const sortedMemos: Array<{ seq: bigint; raw: Uint8Array }> = [];
+    for (const item of sortedRaw) {
+      const last = sortedMemos[sortedMemos.length - 1];
+      if (last && last.seq === item.seq) {
+        if (last.raw.byteLength !== MEMO_PAGE_LEN || item.raw.byteLength !== MEMO_PAGE_LEN) {
+          throw new Error('invalid duplicate MemoPage length');
+        }
+        const v0 = new DataView(last.raw.buffer, last.raw.byteOffset, last.raw.byteLength);
+        const v1 = new DataView(item.raw.buffer, item.raw.byteOffset, item.raw.byteLength);
+        const c0 = v0.getUint16(PG_OFF_COUNT, true);
+        const c1 = v1.getUint16(PG_OFF_COUNT, true);
+        if (c0 > MEMO_NOTES_PER_PAGE || c1 > MEMO_NOTES_PER_PAGE) {
+          throw new Error('MemoPage count out of range');
+        }
+        const overlap = Math.min(c0, c1);
+        if (
+          !sliceEqual(last.raw, MM_OFF_VIEW_TAGS, item.raw, MM_OFF_VIEW_TAGS, overlap * 2) ||
+          !sliceEqual(last.raw, MM_OFF_EPHEMERAL_PKS, item.raw, MM_OFF_EPHEMERAL_PKS, overlap * 32) ||
+          !sliceEqual(last.raw, MM_OFF_CIPHERTEXTS, item.raw, MM_OFF_CIPHERTEXTS, overlap * MEMO_CT_LEN) ||
+          !sliceEqual(last.raw, MM_OFF_METAS, item.raw, MM_OFF_METAS, overlap * MEMO_META_LEN)
+        ) {
+          throw new Error('conflicting duplicate MemoPage in batch');
+        }
+        if (c1 > c0) sortedMemos[sortedMemos.length - 1] = item;
+        continue;
+      }
+      sortedMemos.push(item);
+    }
+
+    // Public sealed-chunk authentication BEFORE decryption (zero ownership oracle)
+    const verifiedChunks = new Map<bigint, bigint[]>();
+    const candidateChunks = new Set<bigint>();
+    for (const bi of bundlesMap.keys()) {
+      const chunkIdx = bi / SUBROOT_CHUNK_BUNDLES;
+      if (Number(chunkIdx) < this.finalizedSubroots.length) candidateChunks.add(chunkIdx);
+    }
+    for (const chunkIdx of candidateChunks) {
+      const startBi = chunkIdx * SUBROOT_CHUNK_BUNDLES;
+      const chunkFr: bigint[] = [];
+      let haveAll = true;
+      for (let off = 0n; off < SUBROOT_CHUNK_BUNDLES; off++) {
+        const leafB = bundlesMap.get(startBi + off);
+        if (!leafB) {
+          haveAll = false;
+          break;
+        }
+        chunkFr.push(frFromBeBytesStrict(leafB));
+      }
+      if (haveAll) {
+        const { root } = computeBinaryChunk256RootAndSiblings(chunkFr, 0);
+        if (!bytesEqual(frToBeBytes(root), this.finalizedSubroots[Number(chunkIdx)]!)) {
+          throw new Error('BundlePage sealed chunk root disagrees with finalizedSubroots');
+        }
+        verifiedChunks.set(chunkIdx, chunkFr);
+      }
+    }
+
+    const capMemo = params.maxMemoIndex ?? U64_MAX;
+    let pendingNextMemo = this.nextMemoIndex;
+    const newNotes: OwnedNote[] = [];
+    const seenCoords = new Set<string>(this.notes.map((n) => `${n.bundleIndex}:${n.slotInBundle}`));
+
+    for (const { seq, raw } of sortedMemos) {
+      if (raw.byteLength !== MEMO_PAGE_LEN) throw new Error('invalid MemoPage length');
+      const v = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+      if (
+        readMagic(raw) !== MEMO_MAGIC ||
+        raw[PG_OFF_VERSION] !== PROTOCOL_VERSION ||
+        v.getUint32(PG_OFF_POOL_ID, true) !== this.poolId ||
+        v.getBigUint64(PG_OFF_PAGE_SEQ, true) !== seq
+      ) {
+        throw new Error('invalid MemoPage header');
+      }
+      const cnt = v.getUint16(PG_OFF_COUNT, true);
+      if (cnt > MEMO_NOTES_PER_PAGE) throw new Error('MemoPage count out of range');
+      const pageBase = seq * BigInt(MEMO_NOTES_PER_PAGE);
+      if (pageBase > pendingNextMemo) {
+        throw new Error('MemoPage sequence gap exceeds nextMemoIndex');
+      }
+      const startSlot = pendingNextMemo > pageBase ? Number(pendingNextMemo - pageBase) : 0;
+      const pageEnd = pageBase + BigInt(cnt);
+      const limitU64 = pageEnd < capMemo ? pageEnd : capMemo;
+      const limitSlot = limitU64 > pageBase ? Number(limitU64 - pageBase) : 0;
+
+      for (let slot = startSlot; slot < limitSlot; slot++) {
+        const memoIdx = pageBase + BigInt(slot);
+        const meta = decodeMemoMeta(raw, MM_OFF_METAS + slot * MEMO_META_LEN);
+        if (!meta) throw new Error('corrupt MemoMeta');
+
+        const memoEntry = new Uint8Array(MEMO_ENTRY_WIRE_LEN);
+        memoEntry.set(raw.subarray(MM_OFF_VIEW_TAGS + slot * 2, MM_OFF_VIEW_TAGS + (slot + 1) * 2), 0);
+        memoEntry.set(
+          raw.subarray(MM_OFF_EPHEMERAL_PKS + slot * 32, MM_OFF_EPHEMERAL_PKS + (slot + 1) * 32),
+          2,
+        );
+        memoEntry.set(
+          raw.subarray(
+            MM_OFF_CIPHERTEXTS + slot * MEMO_CT_LEN,
+            MM_OFF_CIPHERTEXTS + (slot + 1) * MEMO_CT_LEN,
+          ),
+          34,
+        );
+
+        const hasKem = (meta.flags & MEMO_META_FLAG_HAS_KEM) !== 0 && meta.kemIndex !== MEMO_INDEX_NONE;
+        let kemCtOpt: Uint8Array | null = null;
+        if (hasKem) {
+          const ct = kemsMap.get(meta.kemIndex);
+          if (!ct) throw new Error('missing KemEnvelopePage for memo');
+          if (!bytesEqual(computeKemId(ct), memoEntry.subarray(2, 34))) {
+            throw new Error('KemEnvelopePage capsule digest disagrees with MemoPage kem_id');
+          }
+          kemCtOpt = ct;
+        }
+
+        const bi = BigInt(meta.bundleIndex >>> 0);
+        const chunkIdx = bi / SUBROOT_CHUNK_BUNDLES;
+        if (Number(chunkIdx) < this.finalizedSubroots.length && !verifiedChunks.has(chunkIdx)) {
+          throw new Error(
+            'incomplete sealed 256-bundle chunk for memo (all 256 leaves required before decryption)',
+          );
+        }
+        const bundleLeaf = bundlesMap.get(bi);
+        if (!bundleLeaf) throw new Error('missing BundlePage for memo');
+        const bundleLeafFr = frFromBeBytesStrict(bundleLeaf);
+
+        let sibOpt: SiblingRecord | null = null;
+        if (meta.siblingIndex !== MEMO_INDEX_NONE) {
+          sibOpt = siblingsMap.get(meta.siblingIndex) ?? null;
+          if (!sibOpt) throw new Error('missing SiblingPage for memo');
+        }
+
+        // Public BundlePage <-> SiblingRecord check BEFORE decryption
+        if (meta.bundleKind === BUNDLE_KIND_TRANSACT) {
+          if (!sibOpt || sibOpt.kind !== 'transact') {
+            throw new Error('missing or wrong-kind Transact SiblingRecord');
+          }
+          if (
+            computeTransactBundle(
+              frFromBeBytesStrict(sibOpt.cm0),
+              frFromBeBytesStrict(sibOpt.cm1),
+              frFromBeBytesStrict(sibOpt.cm2),
+              frFromBeBytesStrict(sibOpt.nf0),
+            ) !== bundleLeafFr
+          ) {
+            throw new Error('Transact SiblingRecord disagrees with BundlePage leaf');
+          }
+        } else if (meta.bundleKind === BUNDLE_KIND_EXEC) {
+          if (!sibOpt || sibOpt.kind !== 'exec') {
+            throw new Error('missing or wrong-kind ExecViaEscrow SiblingRecord');
+          }
+          if (sibOpt.bundleIndex !== bi) {
+            throw new Error('ExecViaEscrow SiblingRecord bundleIndex mismatch');
+          }
+          const pair01Nf = computePair01Nf(
+            frFromBeBytesStrict(sibOpt.cm0),
+            frFromBeBytesStrict(sibOpt.cm1),
+            frFromBeBytesStrict(sibOpt.nf0),
+          );
+          const execPre = computeExecPre(
+            pair01Nf,
+            frFromBeBytesStrict(sibOpt.outPre),
+            frFromBeBytesStrict(sibOpt.rfdPre),
+          );
+          if (computeExecBundle(execPre, sibOpt.actualOut, sibOpt.netRefund, bi) !== bundleLeafFr) {
+            throw new Error('ExecViaEscrow SiblingRecord disagrees with BundlePage leaf');
+          }
+        } else if (meta.bundleKind !== BUNDLE_KIND_DEPOSIT) {
+          throw new Error('unsupported bundleKind in MemoMeta');
+        }
+
+        const isDynamic = (meta.flags & MEMO_META_FLAG_DYNAMIC) !== 0;
+        const isRefund = (meta.flags & MEMO_META_FLAG_REFUND) !== 0;
+        const dec = tryDecryptMemoEntry(params.fvk, memoEntry, kemCtOpt, isDynamic, isRefund);
+        if (dec) {
+          const coordKey = `${bi}:${meta.slotInBundle}`;
+          if (!seenCoords.has(coordKey)) {
+            const verifiedChunk = verifiedChunks.get(chunkIdx);
+            const frozenSibs = verifiedChunk
+              ? computeBinaryChunk256RootAndSiblings(
+                  verifiedChunk,
+                  Number(bi % SUBROOT_CHUNK_BUNDLES),
+                ).siblings.map((s) => frToBeBytes(s))
+              : null;
+            try {
+              const note = buildVerifiedOwnedNote({
+                poolId: this.poolId,
+                fvk: params.fvk,
+                memoIndex: memoIdx,
+                meta,
+                dec,
+                bundleLeafBe: bundleLeaf,
+                siblingRecord: sibOpt,
+              });
+              if (!note.frozenIntraSiblings) note.frozenIntraSiblings = frozenSibs;
+              seenCoords.add(coordKey);
+              newNotes.push(note);
+            } catch {
+              // Sender-crafted malformed memo against an already-authenticated leaf/sibling -> skip safely
+            }
+          }
+        }
+        pendingNextMemo = memoIdx + 1n;
+      }
+    }
+
+    const staged = this.clone();
+    staged.notes.push(...newNotes);
+    staged.nextMemoIndex = pendingNextMemo;
+    staged.freezeCompleteFrontierChunks();
+    this.adopt(staged);
+    return newNotes.length;
+  }
+
+  /**
+   * Verify that `this.finalizedSubroots` and `this.frontierBundles` reproduce EVERY covered peak
+   * in `TreeState.livePeaks` AND that `TreeState.livePeaks` matches `GlobalRootHistory.aGlobal`
+   * under the frozen verifying key (`vkId = 0`) — identically for every wallet (zero oracle).
+   */
+  verifyForestAgainstTreeAndVk(
+    treeRaw: Uint8Array,
+    roots: GlobalRootHistory,
+  ): RootSnapshotChoice {
+    const treeHdr = decodeTreeState(treeRaw);
+    const { live: liveSnap } = CompactWalletStore.snapshotsFromTreeAndRoots(treeRaw, roots);
+    let expectedSubrootCount = 0n;
+    for (let h = SUBROOT_CHUNK_LEVELS; h < FOREST_HEIGHT; h++) {
+      expectedSubrootCount += BigInt(liveSnap.digits[h]!) << BigInt(h - SUBROOT_CHUNK_LEVELS);
+    }
+    if (treeHdr.subrootCount !== expectedSubrootCount) {
+      throw new Error('TreeState subrootCount disagrees with live peak digits');
+    }
+    const peaksFr = liveSnap.peaks.map((b) => frFromBeBytesStrict(b));
+    const computedAGlobal = computeAGlobalCompressed(peaksFr);
+    if (!bytesEqual(computedAGlobal, liveSnap.aGlobal)) {
+      throw new Error('TreeState live peaks A_global disagrees with GlobalRootHistory under active VK');
+    }
+
+    if (this.frontierBundleStart > BigInt(this.finalizedSubroots.length) * SUBROOT_CHUNK_BUNDLES) {
+      throw new Error('frontierBundleStart leaves an unverified gap past finalizedSubroots');
+    }
+    const frontierEnd = this.frontierBundleStart + BigInt(this.frontierBundles.length);
+    let cursor = 0n;
+    for (let h = FOREST_HEIGHT - 1; h >= 0; h--) {
+      const size = 1n << BigInt(h);
+      const d = liveSnap.digits[h]!;
+      for (let slot = 0; slot < d; slot++) {
+        const end = cursor + size;
+        const expectedPeak = peaksFr[2 * h + slot]!;
+        if (h < SUBROOT_CHUNK_LEVELS) {
+          if (cursor >= this.frontierBundleStart && end <= frontierEnd) {
+            const lo = Number(cursor - this.frontierBundleStart);
+            const hi = lo + Number(size);
+            let layer = this.frontierBundles.slice(lo, hi).map((b) => frFromBeBytesStrict(b));
+            while (layer.length > 1) {
+              const next: bigint[] = [];
+              for (let i = 0; i < layer.length; i += 2) {
+                next.push(poseidon2Node(layer[i]!, layer[i + 1]!));
+              }
+              layer = next;
+            }
+            if (layer[0] !== expectedPeak) {
+              throw new Error('frontier BundlePage leaves disagree with TreeState live peak');
+            }
+          }
+        } else {
+          const firstSr = Number(cursor / SUBROOT_CHUNK_BUNDLES);
+          const numSr = Number(size / SUBROOT_CHUNK_BUNDLES);
+          if (firstSr + numSr <= this.finalizedSubroots.length) {
+            let layer = this.finalizedSubroots
+              .slice(firstSr, firstSr + numSr)
+              .map((b) => frFromBeBytesStrict(b));
+            while (layer.length > 1) {
+              const next: bigint[] = [];
+              for (let i = 0; i < layer.length; i += 2) {
+                next.push(poseidon2Node(layer[i]!, layer[i + 1]!));
+              }
+              layer = next;
+            }
+            if (layer[0] !== expectedPeak) {
+              throw new Error('SubrootPage entries disagree with TreeState live peak');
+            }
+          }
+        }
+        cursor = end;
+      }
+    }
+    return liveSnap;
+  }
+
+  /**
+   * Cryptographically authenticate EVERY note in `this.notes` against ALL FOUR invariants:
+   * 1. Verified `A_global` accumulator + exact `subrootCount` + full forest/memo/nullifier catch-up,
+   * 2. Strict `FullViewingKey` ownership (`stealthOwner` & `nullifier`),
+   * 3. Full note opening (`commitment` & `bundleLeaf`), AND
+   * 4. Full height-26 Merkle witness against the verified `TreeState` peaks.
+   */
+  authenticateNotesWithFvk(
+    fvk: FullViewingKey,
+    treeRaw: Uint8Array,
+    roots: GlobalRootHistory,
+  ): number {
+    const treeHdr = decodeTreeState(treeRaw);
+    const liveSnap = this.verifyForestAgainstTreeAndVk(treeRaw, roots);
+    if (
+      BigInt(this.finalizedSubroots.length) !== treeHdr.subrootCount ||
+      this.frontierBundleStart + BigInt(this.frontierBundles.length) < treeHdr.nextBundleIndex ||
+      this.nextMemoIndex < treeHdr.nextMemoIndex ||
+      this.nextNfIndex < treeHdr.nfCount
+    ) {
+      throw new Error('wallet store has not caught up to TreeState forest, memo & nullifier head');
+    }
+    const spk = frFromBeBytesStrict(fvk.spendPk);
+    const nk = frFromBeBytesStrict(fvk.nk);
+    const staged = this.clone();
+    let promoted = 0;
+    for (const note of staged.notes) {
+      if (note.bundleIndex >= treeHdr.nextBundleIndex) {
+        throw new Error('owned note bundleIndex exceeds TreeState snapshot head');
+      }
+      const tweak = frFromBeBytesStrict(note.tweak);
+      const leaf = frFromBeBytesStrict(note.bundleLeaf);
+      if (!bytesEqual(note.stealthOwner, frToBeBytes(deriveStealthOwner(spk, tweak)))) {
+        throw new Error('owned note stealthOwner does not belong to FullViewingKey');
+      }
+      if (!bytesEqual(note.nullifier, frToBeBytes(computeRealNullifier(nk, leaf, note.slotInBundle)))) {
+        throw new Error('owned note nullifier does not match FullViewingKey');
+      }
+      verifyOwnedNoteOpening(note);
+      staged.buildWitnessForNote(note, liveSnap);
+      if (!note.authenticated) {
+        note.authenticated = true;
+        promoted++;
+      }
+    }
+    this.adopt(staged);
+    return promoted;
+  }
+
+  /** Stream `NullifierPage`s (`9,664 B`, 600 × 16 B prefixes) contiguously and atomically. */
+  ingestNullifierPages(nfPages: readonly PageInput[], maxNfIndex?: bigint | null): number {
+    if (nfPages.length === 0) return 0;
+    const sortedRaw = nfPages
+      .map((p) => ({ seq: toBigSeq(p.pageSeq), raw: p.data }))
+      .sort((a, b) => (a.seq < b.seq ? -1 : a.seq > b.seq ? 1 : 0));
+    const sorted: Array<{ seq: bigint; raw: Uint8Array }> = [];
+    for (const item of sortedRaw) {
+      const last = sorted[sorted.length - 1];
+      if (last && last.seq === item.seq) {
+        if (last.raw.byteLength !== NF_PAGE_LEN || item.raw.byteLength !== NF_PAGE_LEN) {
+          throw new Error('invalid duplicate NullifierPage length');
+        }
+        const v0 = new DataView(last.raw.buffer, last.raw.byteOffset, last.raw.byteLength);
+        const v1 = new DataView(item.raw.buffer, item.raw.byteOffset, item.raw.byteLength);
+        const c0 = v0.getUint16(PG_OFF_COUNT, true);
+        const c1 = v1.getUint16(PG_OFF_COUNT, true);
+        if (c0 > NF_PER_PAGE || c1 > NF_PER_PAGE) throw new Error('NullifierPage count out of range');
+        const overlap = Math.min(c0, c1);
+        if (
+          !sliceEqual(last.raw, NF_OFF_PREFIXES, item.raw, NF_OFF_PREFIXES, overlap * NF_PREFIX_LEN)
+        ) {
+          throw new Error('conflicting duplicate NullifierPage in batch');
+        }
+        if (c1 > c0) sorted[sorted.length - 1] = item;
+        continue;
+      }
+      sorted.push(item);
+    }
+
+    const prefixToNotes = new Map<string, number[]>();
+    for (let i = 0; i < this.notes.length; i++) {
+      const n = this.notes[i]!;
+      if (!n.spent) {
+        const key = bytesToHex(n.nullifier.subarray(0, NF_PREFIX_LEN));
+        const list = prefixToNotes.get(key);
+        if (list) list.push(i);
+        else prefixToNotes.set(key, [i]);
+      }
+    }
+
+    const capNf = maxNfIndex ?? U64_MAX;
+    let pendingNextNf = this.nextNfIndex;
+    const toMark: number[] = [];
+
+    for (const { seq, raw } of sorted) {
+      if (raw.byteLength !== NF_PAGE_LEN) throw new Error('invalid NullifierPage length');
+      const v = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+      if (
+        readMagic(raw) !== NF_PAGE_MAGIC ||
+        raw[PG_OFF_VERSION] !== PROTOCOL_VERSION ||
+        v.getUint32(PG_OFF_POOL_ID, true) !== this.poolId ||
+        v.getBigUint64(PG_OFF_PAGE_SEQ, true) !== seq
+      ) {
+        throw new Error('invalid NullifierPage header');
+      }
+      const cnt = v.getUint16(PG_OFF_COUNT, true);
+      if (cnt > NF_PER_PAGE) throw new Error('NullifierPage count out of range');
+      const pageBase = seq * BigInt(NF_PER_PAGE);
+      if (pageBase > pendingNextNf) {
+        throw new Error('NullifierPage sequence gap exceeds nextNfIndex');
+      }
+      const startSlot = pendingNextNf > pageBase ? Number(pendingNextNf - pageBase) : 0;
+      const pageEnd = pageBase + BigInt(cnt);
+      const limitU64 = pageEnd < capNf ? pageEnd : capNf;
+      const limitSlot = limitU64 > pageBase ? Number(limitU64 - pageBase) : 0;
+
+      for (let slot = startSlot; slot < limitSlot; slot++) {
+        const off = NF_OFF_PREFIXES + slot * NF_PREFIX_LEN;
+        const key = bytesToHex(raw.subarray(off, off + NF_PREFIX_LEN));
+        const idxs = prefixToNotes.get(key);
+        if (idxs) toMark.push(...idxs);
+        pendingNextNf = pageBase + BigInt(slot) + 1n;
+      }
+    }
+
+    let marked = 0;
+    for (const ni of toMark) {
+      if (!this.notes[ni]!.spent) {
+        this.notes[ni]!.spent = true;
+        marked++;
+      }
+    }
+    this.nextNfIndex = pendingNextNf;
+    return marked;
+  }
+
+  /** Decode live (`slotRing`) and stable (`epochRing`) `RootSnapshotChoice`s directly from `TreeState` + `GlobalRootHistory`. */
+  static snapshotsFromTreeAndRoots(
+    treeRaw: Uint8Array,
+    roots: GlobalRootHistory,
+  ): { live: RootSnapshotChoice; stable: RootSnapshotChoice } {
+    const hdr = decodeTreeState(treeRaw);
+    if (hdr.poolId !== roots.poolId) {
+      throw new Error('TreeState / GlobalRootHistory poolId mismatch');
+    }
+    const latestEntry = roots.slotRing[roots.slotCursor];
+    const stableEntry = roots.epochRing[roots.epochCursor];
+    if (!latestEntry || !stableEntry) {
+      throw new Error('GlobalRootHistory cursor out of bounds');
+    }
+    return {
+      live: {
+        ringKind: ROOT_RING_SLOT,
+        ringIdx: roots.slotCursor,
+        slot: latestEntry.slot,
+        aGlobal: latestEntry.aGlobal.slice(),
+        sha256Root: roots.latestSha256Root.slice(),
+        bundleCount: hdr.nextBundleIndex,
+        digits: hdr.digits.slice(),
+        peaks: hdr.livePeaks.map((p) => p.slice()),
+      },
+      stable: {
+        ringKind: ROOT_RING_EPOCH,
+        ringIdx: roots.epochCursor,
+        slot: stableEntry.slot,
+        aGlobal: stableEntry.aGlobal.slice(),
+        sha256Root: stableEntry.sha256Root.slice(),
+        bundleCount: hdr.stableBundleIndex,
+        digits: hdr.stableDigits.slice(),
+        peaks: hdr.stablePeaks.map((p) => p.slice()),
+      },
+    };
+  }
+
+  /** Build & cryptographically verify the exact `ForestMerklePath` for `note` against `snapshot`. */
+  buildWitnessForNote(note: OwnedNote, snapshot: RootSnapshotChoice): ForestMerklePath {
+    if (note.poolId !== this.poolId) throw new Error('note poolId mismatch');
+    let total = 0n;
+    for (let h = 0; h < FOREST_HEIGHT; h++) {
+      const d = snapshot.digits[h]!;
+      if (d > 2) throw new Error('RootSnapshotChoice contains invalid digit (> 2)');
+      total += BigInt(d) << BigInt(h);
+    }
+    if (total !== snapshot.bundleCount) {
+      throw new Error('snapshot digits sum != bundleCount');
+    }
+    if (note.bundleIndex >= total) {
+      throw new Error('note not yet included in root snapshot');
+    }
+
+    let cursor = 0n;
+    let found: { peakH: number; peakSlot: number; start: bigint; size: bigint } | null = null;
+    for (let h = FOREST_HEIGHT - 1; h >= 0; h--) {
+      const size = 1n << BigInt(h);
+      const d = snapshot.digits[h]!;
+      for (let slot = 0; slot < d; slot++) {
+        const end = cursor + size;
+        if (note.bundleIndex >= cursor && note.bundleIndex < end) {
+          found = { peakH: h, peakSlot: slot, start: cursor, size };
+          break;
+        }
+        cursor = end;
+      }
+      if (found) break;
+    }
+    if (!found) throw new Error('covering peak not found');
+
+    const { peakH, peakSlot, start, size } = found;
+    const siblings = new Array<bigint>(FOREST_PATH_STEPS).fill(0n);
+    const dirs = new Array<boolean>(FOREST_PATH_STEPS).fill(false);
+
+    if (peakH < SUBROOT_CHUNK_LEVELS) {
+      const frontierEnd = this.frontierBundleStart + BigInt(this.frontierBundles.length);
+      if (start >= this.frontierBundleStart && start + size <= frontierEnd) {
+        const lo = Number(start - this.frontierBundleStart);
+        const hi = lo + Number(size);
+        let layer = this.frontierBundles.slice(lo, hi).map((b) => frFromBeBytesStrict(b));
+        let pos = Number(note.bundleIndex - start);
+        for (let h = 0; h < peakH; h++) {
+          dirs[h] = (pos & 1) === 1;
+          siblings[h] = layer[pos ^ 1]!;
+          const next: bigint[] = [];
+          for (let i = 0; i < layer.length; i += 2) {
+            next.push(poseidon2Node(layer[i]!, layer[i + 1]!));
+          }
+          layer = next;
+          pos >>>= 1;
+        }
+      } else if (note.frozenIntraSiblings) {
+        const pos = Number(note.bundleIndex - start);
+        for (let h = 0; h < peakH; h++) {
+          dirs[h] = ((pos >>> h) & 1) === 1;
+          siblings[h] = frFromBeBytesStrict(note.frozenIntraSiblings[h]!);
+        }
+      } else {
+        throw new Error('missing frontier BundlePage leaves and frozen intra siblings for small peak');
+      }
+    } else {
+      let intraSibs: bigint[];
+      if (note.frozenIntraSiblings) {
+        intraSibs = note.frozenIntraSiblings.map((s) => frFromBeBytesStrict(s));
+      } else {
+        const chunkStart = (note.bundleIndex / SUBROOT_CHUNK_BUNDLES) * SUBROOT_CHUNK_BUNDLES;
+        const frontierEnd = this.frontierBundleStart + BigInt(this.frontierBundles.length);
+        if (chunkStart < this.frontierBundleStart || chunkStart + SUBROOT_CHUNK_BUNDLES > frontierEnd) {
+          throw new Error('missing frozen intra-chunk siblings');
+        }
+        const lo = Number(chunkStart - this.frontierBundleStart);
+        const frs = this.frontierBundles
+          .slice(lo, lo + Number(SUBROOT_CHUNK_BUNDLES))
+          .map((b) => frFromBeBytesStrict(b));
+        intraSibs = computeBinaryChunk256RootAndSiblings(
+          frs,
+          Number(note.bundleIndex - chunkStart),
+        ).siblings;
+      }
+
+      const intraOffset = Number(note.bundleIndex % SUBROOT_CHUNK_BUNDLES);
+      for (let h = 0; h < SUBROOT_CHUNK_LEVELS; h++) {
+        dirs[h] = ((intraOffset >>> h) & 1) === 1;
+        siblings[h] = intraSibs[h]!;
+      }
+
+      const srStart = Number(start / SUBROOT_CHUNK_BUNDLES);
+      const srCount = Number(size / SUBROOT_CHUNK_BUNDLES);
+      if (srStart + srCount > this.finalizedSubroots.length) {
+        throw new Error('missing finalized subroots');
+      }
+      let layer = this.finalizedSubroots
+        .slice(srStart, srStart + srCount)
+        .map((b) => frFromBeBytesStrict(b));
+      let pos = Number((note.bundleIndex - start) / SUBROOT_CHUNK_BUNDLES);
+      for (let h = SUBROOT_CHUNK_LEVELS; h < peakH; h++) {
+        dirs[h] = (pos & 1) === 1;
+        siblings[h] = layer[pos ^ 1]!;
+        const next: bigint[] = [];
+        for (let i = 0; i < layer.length; i += 2) {
+          next.push(poseidon2Node(layer[i]!, layer[i + 1]!));
+        }
+        layer = next;
+        pos >>>= 1;
+      }
+    }
+
+    const path: ForestMerklePath = { peakHeight: peakH, peakSlot, dirs, siblings };
+    const leafFr = frFromBeBytesStrict(note.bundleLeaf);
+    const expectedPeak = frFromBeBytesStrict(snapshot.peaks[forestPathPeakIndex(path)]!);
+    if (verifyForestPathPeak(leafFr, path) !== expectedPeak) {
+      throw new Error('reconstructed forest peak root mismatch');
+    }
+    return path;
+  }
+
+  /**
+   * Select ONE shared snapshot (preferring `stable` `epochRing`, falling back atomically to `live`
+   * `slotRing` for freshly created notes) and build verified `ForestMerklePath`s for every note.
+   */
+  buildWitnessesFromTreeAndRoots(
+    notes: readonly OwnedNote[],
+    treeRaw: Uint8Array,
+    roots: GlobalRootHistory,
+  ): { snapshot: RootSnapshotChoice; paths: ForestMerklePath[] } {
+    if (notes.length === 0) throw new Error('notes slice must not be empty');
+    const { live, stable } = CompactWalletStore.snapshotsFromTreeAndRoots(treeRaw, roots);
+    const allInStable = notes.every((n) => n.bundleIndex < stable.bundleCount);
+    if (allInStable && stable.bundleCount > 0n) {
+      try {
+        const paths = notes.map((n) => this.buildWitnessForNote(n, stable));
+        return { snapshot: stable, paths };
+      } catch {
+        // Fall through cleanly to `live`
+      }
+    }
+    const paths = notes.map((n) => this.buildWitnessForNote(n, live));
+    return { snapshot: live, paths };
+  }
+
+  private adopt(other: CompactWalletStore): void {
+    this.birthdaySlot = other.birthdaySlot;
+    this.finalizedSubroots = other.finalizedSubroots;
+    this.frontierBundleStart = other.frontierBundleStart;
+    this.frontierBundles = other.frontierBundles;
+    this.nextMemoIndex = other.nextMemoIndex;
+    this.nextNfIndex = other.nextNfIndex;
+    this.notes = other.notes;
+  }
+}
+
+function siblingRecordsEqual(a: SiblingRecord, b: SiblingRecord): boolean {
+  if (a.kind !== b.kind) return false;
+  if (a.kind === 'transact' && b.kind === 'transact') {
+    return (
+      bytesEqual(a.cm0, b.cm0) &&
+      bytesEqual(a.cm1, b.cm1) &&
+      bytesEqual(a.cm2, b.cm2) &&
+      bytesEqual(a.nf0, b.nf0)
+    );
+  }
+  if (a.kind === 'exec' && b.kind === 'exec') {
+    return (
+      bytesEqual(a.cm0, b.cm0) &&
+      bytesEqual(a.cm1, b.cm1) &&
+      bytesEqual(a.outPre, b.outPre) &&
+      bytesEqual(a.rfdPre, b.rfdPre) &&
+      bytesEqual(a.nf0, b.nf0) &&
+      a.actualOut === b.actualOut &&
+      a.netRefund === b.netRefund &&
+      a.bundleIndex === b.bundleIndex &&
+      a.flags === b.flags
+    );
+  }
+  return false;
 }

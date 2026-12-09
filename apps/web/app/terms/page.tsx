@@ -100,8 +100,8 @@ export default function TermsPage() {
                 spend your notes.
               </p>
               <ul className={styles.dashList}>
-                <li>During pre-audit releases, the program&rsquo;s upgrade authority can replace the program code, including its custody logic. While Pool #0 verifies classical BN254 Groth16 proofs, the upgrade authority is also intentionally kept mutable (planned for multisig plus Solana PQ Recovery Keys) so an emergency freeze or migration to a post-quantum proof system remains possible; see the <a href={AUDREN.cryptoResponseUrl} target="_blank" rel="noreferrer" className={styles.textLink}>Post-Quantum Security &amp; Cryptographic Response Guide</a>. Verify the deployed hash below before use.</li>
-                <li>The pool authority cannot spend notes. Under a soft pause (<code>PAUSE_SOFT</code>), deposits, private sends, DeFi CPIs, and partial exits halt while 100% full exits remain open with read-only <code>GlobalRootHistory</code>. In a cryptographic soundness emergency, the pool authority, a delegated <code>PoolGuardian</code>, or a permissionless <code>TripSoundnessCanary</code> forgery proof can engage <code>PAUSE_HARD_FREEZE</code>, halting all outflows (including full exits) until the pool authority unpauses; per-mint <code>VaultGuard</code> rolling caps can also rate-limit outflows per window. On-chain rent-fee charges remain bounded by fixed program ceilings, and <code>root_epoch_interval</code> is immutable after initialization.</li>
+                <li>During pre-audit releases, the Solana BPF Upgradeable Loader upgrade authority can replace the program binary directly (the loader itself does not enforce a timelock). Pool #0 governance de-escalation, VaultGuard cap loosening, authority transfer, and in-place verifying-key rotation are enforced by <code>PoolState</code>&rsquo;s on-chain selective timelock (<code>timelock_delay_slots</code>). Zero BN254 remains in Audren v2, and BLS12-381 spend soundness is treated explicitly as an interim classical curve: the upgrade authority is intentionally kept mutable (planned for hardware multisig plus Q1 2027 Solana PQ Recovery Keys) so an emergency freeze or future STARK cutover remains possible; see the <a href={AUDREN.cryptoResponseUrl} target="_blank" rel="noreferrer" className={styles.textLink}>Post-Quantum Security &amp; Cryptographic Response Guide</a>. Verify the deployed hash below before use.</li>
+                <li>The pool authority cannot spend notes. Under a soft pause (<code>PAUSE_SOFT</code>), deposits, private sends, DeFi CPIs, and partial exits halt while 100% full exits remain open with read-only <code>GlobalRootHistory</code>. In a cryptographic soundness emergency, the pool authority, a delegated <code>PoolGuardian</code>, or a permissionless provably unsatisfiable <code>TripSoundnessCanary</code> forgery proof can engage <code>PAUSE_HARD_FREEZE</code> immediately, halting all outflows until the pool authority unpauses (subject to <code>timelock_delay_slots</code>); per-mint <code>VaultGuard</code> rolling caps rate-limit outflows per window (tightening immediately, loosening via timelock), and <code>UpdatePool(RotateVk)</code> enables timelocked in-place verifying-key rotation.</li>
                 <li>Both authorities are currently one operator key (<code style={{ wordBreak: 'break-all' }}>{AUDREN.operatorAuthority}</code>), not a multisig.</li>
                 <li>Token issuers keep their own controls: a freeze authority, permanent delegate, pausable mint, or upgradable transfer hook applies to the shared vault account for that token and so to every Audren holder of it.</li>
                 <li>Users and institutions are solely responsible for safeguarding master seeds, viewing keys, and auditor keys.</li>
@@ -113,14 +113,15 @@ export default function TermsPage() {
               <span className={styles.cellIndex}>Pre-audit status</span>
               <h3>Independent verification</h3>
               <p className={styles.cellLead}>
-                Audren is in active pre-audit release using Groth16 keys derived from the official
-                Hermez Perpetual Powers of Tau (54 contributions plus a beacon) plus Audren&rsquo;s
-                two-contribution BGM17 Phase-2 ceremony (<code>ceremony/transcript.json</code>). Both
-                Phase-2 contributions were made by Audren, so until an independent contributor joins,
-                proof soundness depends on Audren having destroyed those secrets. No
-                independent audit has been published yet, and the Solana upgrade authority remains
-                mutable during pre-audit releases; any decision to revoke it will be announced
-                separately.
+                Audren v2 is in active pre-audit release using BLS12-381 Groth16 keys derived from
+                the Zcash Powers of Tau (<code>phase1radix2m15</code>, 87 contributors plus Bitcoin
+                beacon #88) plus Audren&rsquo;s three-contribution BGM17 Phase-2 ceremony sealed with
+                an authenticated drand Quicknet BLS12-381 beacon and Solana Mainnet blockhash (
+                <code>ceremony/transcript.json</code>). All three Phase-2 contributions were made in
+                Audren&rsquo;s release environment, so until independent community contributors join
+                and <code>UpdatePool(RotateVk)</code> adopts the new verifying key in place,
+                Phase-2 soundness depends on Audren having discarded those secrets. No independent
+                audit has been published yet, and the Solana upgrade authority remains mutable.
               </p>
               <ul className={styles.dashList}>
                 <li>Before committing capital, review the sBPFv3 source code and Groth16 circuit in <code>audren-xyz/audren</code> and verify deployed ProgramData hashes on-chain.</li>
@@ -182,7 +183,7 @@ export default function TermsPage() {
                     </td>
                   </tr>
                   <tr>
-                    <td><span className={styles.tableLead}>GlobalRootHistory PDA (Pool #0, AUD1RT01, 10,216&nbsp;B)</span></td>
+                    <td><span className={styles.tableLead}>GlobalRootHistory PDA (Pool #0, AUDQRT01, 10,144&nbsp;B)</span></td>
                     <td><code>{AUDREN.rootsPda}</code></td>
                     <td>
                       <a href={solscanAddress(AUDREN.rootsPda)} target="_blank" rel="noreferrer" className={styles.textLink}>
@@ -218,10 +219,16 @@ export default function TermsPage() {
                     </td>
                   </tr>
                   <tr>
-                    <td><span className={styles.tableLead}>Deployed ELF SHA-256 ({AUDREN.elfBytes.toLocaleString()}&nbsp;B)</span></td>
+                    <td>
+                      <span className={styles.tableLead}>
+                        {String(AUDREN.deployedReleaseTag) === String(AUDREN.releaseTag)
+                          ? `Deployed ELF SHA-256 (${AUDREN.elfBytes.toLocaleString()}\u00A0B)`
+                          : `Release ${AUDREN.releaseTag} ELF SHA-256 (${AUDREN.elfBytes.toLocaleString()}\u00A0B, awaiting upgrade)`}
+                      </span>
+                    </td>
                     <td><code>{AUDREN.elfSha256}</code></td>
                     <td>
-                      <a href={AUDREN.deployedReleaseUrl} target="_blank" rel="noreferrer" className={styles.textLink}>
+                      <a href={AUDREN.githubRelease} target="_blank" rel="noreferrer" className={styles.textLink}>
                         GitHub Release <ArrowUpRight size={12} />
                       </a>
                     </td>
@@ -272,7 +279,7 @@ export default function TermsPage() {
                     </td>
                   </tr>
                   <tr>
-                    <td><span className={styles.tableLead}>PoolGuardian PDA (AUD1GD01, 64&nbsp;B)</span></td>
+                    <td><span className={styles.tableLead}>PoolGuardian PDA (AUDQGD01, 64&nbsp;B)</span></td>
                     <td><code>{AUDREN.guardianPda}</code></td>
                     <td>
                       <a href={solscanAddress(AUDREN.guardianPda)} target="_blank" rel="noreferrer" className={styles.textLink}>
@@ -290,25 +297,25 @@ export default function TermsPage() {
                     </td>
                   </tr>
                   <tr>
-                    <td><span className={styles.tableLead}>Frozen Pool #0 Address Lookup Table (Mainnet, 73 entries)</span></td>
-                    <td><code>{AUDREN.mainnet.pool0Alt.address}</code></td>
+                    <td><span className={styles.tableLead}>TreeState PDA (AUDQTR01, 4,816&nbsp;B, unified H = 26 forest)</span></td>
+                    <td><code>{AUDREN.treePda}</code></td>
                     <td>
-                      <a href={solscanAddress(AUDREN.mainnet.pool0Alt.address)} target="_blank" rel="noreferrer" className={styles.textLink}>
+                      <a href={solscanAddress(AUDREN.treePda)} target="_blank" rel="noreferrer" className={styles.textLink}>
                         Solscan <ArrowUpRight size={12} />
                       </a>
                     </td>
                   </tr>
                   <tr>
-                    <td><span className={styles.tableLead}>Frozen Pool #0 Address Lookup Table (Devnet, 73 entries)</span></td>
-                    <td><code>{AUDREN.devnet.pool0Alt.address}</code></td>
+                    <td><span className={styles.tableLead}>RentVault PDA (AUDQRV01, 16&nbsp;B)</span></td>
+                    <td><code>{AUDREN.rentVaultPda}</code></td>
                     <td>
-                      <a href={solscanAddress(AUDREN.devnet.pool0Alt.address, 'devnet')} target="_blank" rel="noreferrer" className={styles.textLink}>
-                        Solscan Devnet <ArrowUpRight size={12} />
+                      <a href={solscanAddress(AUDREN.rentVaultPda)} target="_blank" rel="noreferrer" className={styles.textLink}>
+                        Solscan <ArrowUpRight size={12} />
                       </a>
                     </td>
                   </tr>
                   <tr>
-                    <td><span className={styles.tableLead}>Frozen Groth16 Proving Key SHA-256 (3,927,280&nbsp;B)</span></td>
+                    <td><span className={styles.tableLead}>Frozen BLS12-381 Groth16 Proving Key SHA-256 (8,105,136&nbsp;B compressed)</span></td>
                     <td><code>{AUDREN.pkCompressedSha256}</code></td>
                     <td>
                       <a href={AUDREN.deployedReleaseUrl} target="_blank" rel="noreferrer" className={styles.textLink}>

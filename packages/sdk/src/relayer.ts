@@ -5,10 +5,12 @@
  * Supports all three on-chain fee settlement modes:
  * 1. `transfer` (`ASSET_MODE_PRIVATE`): shielded `cm2` fee note verified via gateway read-only FVK.
  * 2. `withdraw` (`ASSET_MODE_PUBLIC` / `WITHDRAW_FLAG_UNWRAP_WSOL`): public fee deduction.
- * 3. `exec_escrow` (`ExecViaEscrow` Tag 6): input-leg fee or `EXEC_FLAG_FEE_ON_OUTPUT`.
+ * 3. `exec_escrow` (`ExecViaEscrow` `0x15`): input-leg fee or `EXEC_FLAG_FEE_ON_OUTPUT`.
  */
 
 import type { RouterAccountMeta, RouterSwapInstruction } from './swap.js';
+import { WSOL_MINT } from './constants.js';
+import { base58Decode, toPubkeyBytes } from './pda.js';
 import {
   AudrenBalanceProofError,
   BALANCE_PROOF_HTTP_HEADER,
@@ -20,11 +22,74 @@ import {
 } from './balance-proof.js';
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
+const MAX_GATEWAY_RESPONSE_BYTES = 1_048_576;
+const MAX_GATEWAY_ERROR_MSG_CHARS = 512;
+const VALID_GATEWAY_ERROR_CODE_RE = /^[A-Z0-9_]{1,64}$/;
+
+function sanitizeGatewayErrorMessage(raw: string): string {
+  const cleaned = raw.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (cleaned.length <= MAX_GATEWAY_ERROR_MSG_CHARS) return cleaned;
+  return `${cleaned.slice(0, MAX_GATEWAY_ERROR_MSG_CHARS - 3)}...`;
+}
+
+function sanitizeGatewayErrorCode(raw: unknown): string | undefined {
+  return typeof raw === 'string' && VALID_GATEWAY_ERROR_CODE_RE.test(raw) ? raw : undefined;
+}
+
+async function readResponseTextBounded(res: Response, maxBytes: number): Promise<string> {
+  const cl = res.headers?.get?.('content-length');
+  if (cl && /^\d+$/.test(cl) && Number(cl) > maxBytes) {
+    await res.body?.cancel?.().catch(() => {});
+    throw new AudrenGatewayError(`Gateway response exceeded ${maxBytes} byte limit`, {
+      status: res.status || 502,
+      code: 'RESPONSE_TOO_LARGE',
+    });
+  }
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const text = await res.text();
+    const byteLen = new TextEncoder().encode(text).byteLength;
+    if (byteLen > maxBytes) {
+      throw new AudrenGatewayError(`Gateway response exceeded ${maxBytes} byte limit`, {
+        status: res.status || 502,
+        code: 'RESPONSE_TOO_LARGE',
+      });
+    }
+    return text;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new AudrenGatewayError(`Gateway response exceeded ${maxBytes} byte limit`, {
+          status: res.status || 502,
+          code: 'RESPONSE_TOO_LARGE',
+        });
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    merged.set(c, off);
+    off += c.byteLength;
+  }
+  return new TextDecoder().decode(merged);
+}
 
 function normalizeTimeoutMs(raw: number | undefined, fallback: number): number {
   if (raw === undefined) return fallback;
   if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) {
-    throw new RangeError(`timeoutMs must be a non-negative finite number, got ${String(raw)}`);
+    throw new RangeError(`timeoutMs must be a non-negative finite number (got ${typeof raw})`);
   }
   return Math.min(MAX_TIMEOUT_MS, Math.trunc(raw));
 }
@@ -157,12 +222,16 @@ export interface RelayRentSchedule {
   nullifierRentLamports: string;
   nfPageRentPerNfLamports?: string;
   noteRentPerLeafLamports?: string;
+  kemRentPerCapsuleLamports?: string;
   ataRentLamports: string;
   swapBaselineLamports: string;
 }
 
 export interface RelayRootHistoryInfo {
+  poolId?: number;
+  pda?: string;
   rootsPda?: string;
+  vkId?: number | null;
   latestSlot?: string | number;
   stableSlot?: string | number;
   stableEpochId?: string | number;
@@ -306,17 +375,21 @@ export interface RelayInfoResponse {
 export interface RelayFeeQuoteRequest {
   cluster?: RelayCluster;
   op: RelayOperation;
+  /** Target pool ID (defaults to Gateway's first configured pool when omitted). */
+  poolId?: number;
   /** Required for `withdraw` / `exec_escrow` and priced self-pay transfers; omit on sponsored transfers to avoid revealing hidden shielded mints. */
   mint?: string;
   amount?: string | bigint;
   unwrapWsol?: boolean;
   feeOnOutput?: boolean;
   outputCount?: number;
+  /** Number of X-Wing KEM capsules attached (`0..=2`), used for v2 KEM page rent estimation. */
+  kemCount?: number;
   omitNf1?: boolean;
   missingAtaCount?: number;
   extraAtaMints?: string[];
   relayerPubkey?: string;
-  /** Optional Tag 6 target program ID for operator per-protocol toll/bps schedules. */
+  /** Optional `ExecViaEscrow` (`0x15`) target program ID for operator per-protocol toll/bps schedules. */
   targetProgramId?: string;
 }
 
@@ -372,12 +445,12 @@ export interface RelaySubmitRequest {
   /** Single-instruction accounts (omit when passing batched `instructions`). */
   accounts?: RouterAccountMeta[];
   /**
-   * Optional multi-instruction batch (up to 4 parallel `2 -> 1` private `Transact` merges
-   * packed into one Solana Transaction v1 `0x81`).
+   * Optional multi-instruction batch (up to 2 free or 1 paid parallel `2 -> 1` private `Transact`
+   * merges packed into one Solana Transaction v1 `0x81`).
    */
   instructions?: RelayInstructionPayload[];
   setupAtas?: RelaySetupAta[];
-  /** Optional zero-signer crank pre-instructions allowlisted strictly for `ExecViaEscrow` (Tag 6). */
+  /** Optional zero-signer crank pre-instructions allowlisted strictly for `ExecViaEscrow` (`0x15`). */
   preInstructions?: RouterSwapInstruction[];
   computeUnitLimit?: number;
   /** Optional Solana Transaction v1 heap size in bytes (`32_768..=262_144`, multiple of `1024`), e.g. for bloXroute split routes. */
@@ -538,7 +611,7 @@ export class AudrenGatewayClient {
     try {
       parsed = new URL(trimmed);
     } catch {
-      throw new RangeError(`AudrenGatewayClient baseUrl is not a valid URL: ${String(baseUrl)}`);
+      throw new RangeError('AudrenGatewayClient baseUrl is not a valid URL');
     }
     const isHttps = parsed.protocol === 'https:';
     const isLoopbackHttp =
@@ -633,6 +706,18 @@ export class AudrenGatewayClient {
       timeoutMs?: number;
     },
   ): Promise<T> {
+    const { data } = await this.requestJsonWithStatus<T>(path, init);
+    return data;
+  }
+
+  private async requestJsonWithStatus<T>(
+    path: string,
+    init?: RequestInit & {
+      omitHeaders?: ReadonlySet<string>;
+      omitDefaultHeaders?: ReadonlySet<string>;
+      timeoutMs?: number;
+    },
+  ): Promise<{ status: number; data: T }> {
     const controller = new AbortController();
     let timedOut = false;
     const effectiveTimeoutMs = normalizeTimeoutMs(init?.timeoutMs, this.timeoutMs);
@@ -676,7 +761,7 @@ export class AudrenGatewayClient {
           },
         );
       }
-      text = await res.text();
+      text = await readResponseTextBounded(res, MAX_GATEWAY_RESPONSE_BYTES);
     } catch (err) {
       if (err instanceof AudrenGatewayError) throw err;
       if (timedOut) {
@@ -726,14 +811,14 @@ export class AudrenGatewayClient {
           : obj && 'message' in obj
             ? obj.message
             : undefined;
-      const msg =
+      const rawMsg =
         typeof rawErr === 'string' && rawErr.trim().length > 0
-          ? rawErr.trim()
+          ? rawErr
           : rawErr !== undefined && rawErr !== null && typeof rawErr === 'object'
             ? JSON.stringify(rawErr)
             : `Gateway HTTP ${res.status}${res.status >= 500 ? ' (gateway temporarily unavailable; retry shortly)' : ''}`;
-      const code =
-        obj && typeof obj.code === 'string' ? obj.code : undefined;
+      const msg = sanitizeGatewayErrorMessage(rawMsg) || `Gateway HTTP ${res.status}`;
+      const code = sanitizeGatewayErrorCode(obj?.code);
       const retryHeader = res.headers?.get?.('retry-after');
       const retryAfterSec =
         obj && typeof obj.retryAfterSec === 'number'
@@ -756,10 +841,25 @@ export class AudrenGatewayClient {
         ...(Object.keys(responseHeaders).length > 0 ? { headers: responseHeaders } : {}),
       });
     }
-    if (parseFailed) {
-      throw new AudrenGatewayError('Gateway returned invalid JSON', { status: res.status });
+    if (parseFailed || !parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new AudrenGatewayError('Gateway returned invalid or empty JSON object', {
+        status: res.status,
+      });
     }
-    return parsed as T;
+    const obj = parsed as Record<string, unknown>;
+    if (obj.ok === false) {
+      const msg =
+        typeof obj.error === 'string' && obj.error.trim().length > 0
+          ? sanitizeGatewayErrorMessage(obj.error) || 'Gateway returned ok: false'
+          : 'Gateway returned ok: false';
+      throw new AudrenGatewayError(msg, {
+        status: res.status,
+        code: sanitizeGatewayErrorCode(obj.code) ?? 'GATEWAY_ERROR',
+        signature: typeof obj.signature === 'string' ? obj.signature : undefined,
+        details: obj,
+      });
+    }
+    return { status: res.status, data: parsed as T };
   }
 
   private mergeRequestOptions(
@@ -859,13 +959,33 @@ export class AudrenGatewayClient {
       query.mint = params.mint;
     }
     // Privacy invariant: NEVER transmit private transfer amounts to the relayer.
+    let canonicalReqAmount: bigint | null = null;
     if (params.op !== 'transfer' && params.amount !== undefined) {
-      query.amount = typeof params.amount === 'bigint' ? params.amount.toString() : params.amount;
+      if (typeof params.amount === 'bigint') {
+        if (params.amount < 0n || params.amount > U64_MAX) {
+          throw new RangeError('amount must be a non-negative u64 bigint');
+        }
+        canonicalReqAmount = params.amount;
+      } else if (typeof params.amount === 'string') {
+        if (!/^(0|[1-9]\d*)$/.test(params.amount)) {
+          throw new RangeError('amount must be a canonical non-negative base-10 integer string');
+        }
+        const parsed = BigInt(params.amount);
+        if (parsed > U64_MAX) {
+          throw new RangeError('amount exceeds u64::MAX');
+        }
+        canonicalReqAmount = parsed;
+      } else {
+        throw new RangeError('amount must be a bigint or canonical base-10 integer string');
+      }
+      query.amount = canonicalReqAmount.toString();
     }
     if (params.cluster) query.cluster = params.cluster;
+    if (params.poolId !== undefined) query.poolId = String(params.poolId);
     if (params.unwrapWsol !== undefined) query.unwrapWsol = String(params.unwrapWsol);
     if (params.feeOnOutput !== undefined) query.feeOnOutput = String(params.feeOnOutput);
     if (params.outputCount !== undefined) query.outputCount = String(params.outputCount);
+    if (params.kemCount !== undefined) query.kemCount = String(params.kemCount);
     if (params.omitNf1 !== undefined) query.omitNf1 = String(params.omitNf1);
     if (params.missingAtaCount !== undefined) {
       query.missingAtaCount = String(params.missingAtaCount);
@@ -880,10 +1000,179 @@ export class AudrenGatewayClient {
       query.targetProgramId = params.targetProgramId;
     }
     const qs = new URLSearchParams(query);
-    return this.requestJson<RelayFeeQuoteResponse>(
+    const quote = await this.requestJson<RelayFeeQuoteResponse>(
       `/v1/fee-quote?${qs.toString()}`,
       this.mergeRequestOptions(undefined, options),
     );
+    if ((quote as unknown as { ok?: unknown }).ok !== true) {
+      throw new AudrenGatewayError('Gateway fee quote response omitted ok: true', {
+        status: 502,
+        code: 'INVALID_FEE_QUOTE',
+      });
+    }
+    if (quote.cluster !== 'mainnet' && quote.cluster !== 'devnet') {
+      throw new AudrenGatewayError('Gateway returned invalid or missing cluster in fee quote', {
+        status: 502,
+        code: 'INVALID_FEE_QUOTE',
+      });
+    }
+    if (typeof quote.feeMint !== 'string' || quote.feeMint.length === 0) {
+      throw new AudrenGatewayError('Gateway returned missing feeMint in fee quote', {
+        status: 502,
+        code: 'INVALID_FEE_QUOTE',
+      });
+    }
+    try {
+      toPubkeyBytes(quote.feeMint);
+    } catch {
+      throw new AudrenGatewayError('Gateway returned invalid feeMint pubkey in fee quote', {
+        status: 502,
+        code: 'INVALID_FEE_QUOTE',
+      });
+    }
+    const expectedFeeMint =
+      params.op === 'withdraw' && params.unwrapWsol === true
+        ? WSOL_MINT
+        : params.mint && params.mint.length > 0
+          ? params.mint
+          : null;
+    if (expectedFeeMint !== null && quote.feeMint !== expectedFeeMint) {
+      throw new AudrenGatewayError('Gateway returned mismatched feeMint in fee quote', {
+        status: 502,
+        code: 'INVALID_FEE_QUOTE',
+      });
+    }
+    if (quote.billingMode !== 'self_paying' && quote.billingMode !== 'sponsored') {
+      throw new AudrenGatewayError('Gateway returned invalid billingMode in fee quote', {
+        status: 502,
+        code: 'INVALID_FEE_QUOTE',
+      });
+    }
+    if (quote.feeSide !== 'in' && quote.feeSide !== 'out' && quote.feeSide !== 'shielded_cm2') {
+      throw new AudrenGatewayError('Gateway returned invalid feeSide in fee quote', {
+        status: 502,
+        code: 'INVALID_FEE_QUOTE',
+      });
+    }
+    if (
+      typeof quote.feeRecipientExists !== 'boolean' ||
+      typeof quote.needsFeeAtaSetup !== 'boolean'
+    ) {
+      throw new AudrenGatewayError('Gateway returned invalid boolean flags in fee quote', {
+        status: 502,
+        code: 'INVALID_FEE_QUOTE',
+      });
+    }
+    for (const [field, val] of [
+      ['relayerPubkey', quote.relayerPubkey],
+      ['feeOwner', quote.feeOwner],
+      ['feeRecipient', quote.feeRecipient],
+      ['feeTokenProgram', quote.feeTokenProgram],
+    ] as const) {
+      if (val !== undefined && val !== null) {
+        if (typeof val !== 'string') {
+          throw new AudrenGatewayError(`Gateway returned non-string ${field} in fee quote`, {
+            status: 502,
+            code: 'INVALID_FEE_QUOTE',
+          });
+        }
+        try {
+          toPubkeyBytes(val);
+        } catch {
+          throw new AudrenGatewayError(`Gateway returned invalid ${field} pubkey in fee quote`, {
+            status: 502,
+            code: 'INVALID_FEE_QUOTE',
+          });
+        }
+      }
+    }
+    const feeRaw = quote.relayerFee;
+    if (
+      typeof feeRaw !== 'string' ||
+      !/^(0|[1-9]\d*)$/.test(feeRaw) ||
+      BigInt(feeRaw) > U64_MAX
+    ) {
+      throw new AudrenGatewayError('Gateway returned invalid relayerFee in fee quote', {
+        status: 502,
+        code: 'INVALID_FEE_QUOTE',
+      });
+    }
+    const feeUnits = BigInt(feeRaw);
+    if (
+      typeof quote.feeBps !== 'number' ||
+      !Number.isInteger(quote.feeBps) ||
+      quote.feeBps < 0 ||
+      quote.feeBps > 10_000
+    ) {
+      throw new AudrenGatewayError('Gateway returned invalid feeBps in fee quote', {
+        status: 502,
+        code: 'INVALID_FEE_QUOTE',
+      });
+    }
+    if (
+      typeof quote.minFlatFeeUnits !== 'string' ||
+      !/^(0|[1-9]\d*)$/.test(quote.minFlatFeeUnits) ||
+      BigInt(quote.minFlatFeeUnits) > U64_MAX
+    ) {
+      throw new AudrenGatewayError('Gateway returned invalid or missing minFlatFeeUnits in fee quote', {
+        status: 502,
+        code: 'INVALID_FEE_QUOTE',
+      });
+    }
+    if (!('maxFeeBps' in quote)) {
+      throw new AudrenGatewayError('Gateway omitted required maxFeeBps in fee quote', {
+        status: 502,
+        code: 'INVALID_FEE_QUOTE',
+      });
+    }
+    if (
+      quote.maxFeeBps !== null &&
+      (typeof quote.maxFeeBps !== 'number' ||
+        !Number.isInteger(quote.maxFeeBps) ||
+        quote.maxFeeBps < 0 ||
+        quote.maxFeeBps > 10_000)
+    ) {
+      throw new AudrenGatewayError('Gateway returned invalid maxFeeBps in fee quote', {
+        status: 502,
+        code: 'INVALID_FEE_QUOTE',
+      });
+    }
+    if (quote.maxFeeBps !== null && quote.feeBps > quote.maxFeeBps) {
+      throw new AudrenGatewayError('Gateway feeBps exceeds declared maxFeeBps in fee quote', {
+        status: 502,
+        code: 'INVALID_FEE_QUOTE',
+      });
+    }
+    if (quote.op !== params.op) {
+      throw new AudrenGatewayError('Gateway returned mismatched op in fee quote', {
+        status: 502,
+        code: 'INVALID_FEE_QUOTE',
+      });
+    }
+    if (params.cluster && quote.cluster !== params.cluster) {
+      throw new AudrenGatewayError('Gateway returned mismatched cluster in fee quote', {
+        status: 502,
+        code: 'INVALID_FEE_QUOTE',
+      });
+    }
+    if (canonicalReqAmount !== null && canonicalReqAmount > 0n) {
+      if (feeUnits >= canonicalReqAmount) {
+        throw new AudrenGatewayError('Gateway quoted relayerFee >= requested amount', {
+          status: 502,
+          code: 'INVALID_FEE_QUOTE',
+        });
+      }
+      if (
+        quote.maxFeeBps !== null &&
+        feeUnits * 10_000n > canonicalReqAmount * BigInt(quote.maxFeeBps)
+      ) {
+        throw new AudrenGatewayError('Gateway quoted relayerFee exceeding declared maxFeeBps', {
+          status: 502,
+          code: 'INVALID_FEE_QUOTE',
+        });
+      }
+    }
+    return quote;
   }
 
   async submitRelayedInstruction(
@@ -905,36 +1194,28 @@ export class AudrenGatewayClient {
     if (params.priorityFeeLamports !== undefined) {
       if (typeof params.priorityFeeLamports === 'bigint') {
         if (params.priorityFeeLamports < 0n || params.priorityFeeLamports > U64_MAX) {
-          throw new RangeError(
-            `priorityFeeLamports bigint must be in 0..=2^64-1, got ${params.priorityFeeLamports.toString()}`,
-          );
+          throw new RangeError('priorityFeeLamports bigint must be in 0..=2^64-1');
         }
         serializedPriorityFee = params.priorityFeeLamports.toString();
       } else if (typeof params.priorityFeeLamports === 'number') {
         if (!Number.isSafeInteger(params.priorityFeeLamports) || params.priorityFeeLamports < 0) {
-          throw new RangeError(
-            `priorityFeeLamports number must be a non-negative safe integer, got ${String(params.priorityFeeLamports)}`,
-          );
+          throw new RangeError('priorityFeeLamports number must be a non-negative safe integer');
         }
         serializedPriorityFee = String(params.priorityFeeLamports);
       } else if (typeof params.priorityFeeLamports === 'string') {
         const trimmed = params.priorityFeeLamports.trim();
         if (!/^\d+$/.test(trimmed)) {
           throw new RangeError(
-            `priorityFeeLamports string must be an unsigned base-10 integer in 0..=2^64-1, got ${JSON.stringify(params.priorityFeeLamports)}`,
+            'priorityFeeLamports string must be an unsigned base-10 integer in 0..=2^64-1',
           );
         }
         const stripped = trimmed.replace(/^0+(?=\d)/, '');
         if (stripped.length > 20) {
-          throw new RangeError(
-            `priorityFeeLamports string must be in 0..=2^64-1, got ${JSON.stringify(params.priorityFeeLamports)}`,
-          );
+          throw new RangeError('priorityFeeLamports string must be in 0..=2^64-1');
         }
         const parsed = BigInt(stripped);
         if (parsed > U64_MAX) {
-          throw new RangeError(
-            `priorityFeeLamports string must be in 0..=2^64-1, got ${JSON.stringify(params.priorityFeeLamports)}`,
-          );
+          throw new RangeError('priorityFeeLamports string must be in 0..=2^64-1');
         }
         serializedPriorityFee = parsed.toString();
       } else {
@@ -950,9 +1231,7 @@ export class AudrenGatewayClient {
           params.maxValidBlockHeight <= 0n ||
           params.maxValidBlockHeight > BigInt(Number.MAX_SAFE_INTEGER)
         ) {
-          throw new RangeError(
-            `maxValidBlockHeight bigint must be a positive safe integer, got ${params.maxValidBlockHeight.toString()}`,
-          );
+          throw new RangeError('maxValidBlockHeight bigint must be a positive safe integer');
         }
         serializedMaxValidBlockHeight = Number(params.maxValidBlockHeight);
       } else if (
@@ -963,7 +1242,7 @@ export class AudrenGatewayClient {
         serializedMaxValidBlockHeight = params.maxValidBlockHeight;
       } else {
         throw new RangeError(
-          `maxValidBlockHeight must be a positive safe integer or bigint, got ${String(params.maxValidBlockHeight)}`,
+          `maxValidBlockHeight must be a positive safe integer or bigint (got ${typeof params.maxValidBlockHeight})`,
         );
       }
     }
@@ -975,10 +1254,90 @@ export class AudrenGatewayClient {
         : {}),
     };
     const reqInit = this.mergeRequestOptions({ 'content-type': 'application/json' }, options);
-    return this.requestJson<RelaySubmitResponse>('/v1/relay/submit', {
-      method: 'POST',
-      ...reqInit,
-      body: JSON.stringify(wirePayload),
-    });
+    const { status: httpStatus, data: resp } = await this.requestJsonWithStatus<RelaySubmitResponse>(
+      '/v1/relay/submit',
+      {
+        method: 'POST',
+        ...reqInit,
+        body: JSON.stringify(wirePayload),
+      },
+    );
+    if (
+      typeof resp.signature !== 'string' ||
+      resp.signature.length === 0 ||
+      resp.signature !== resp.signature.trim() ||
+      resp.signature.length > 128
+    ) {
+      throw new AudrenGatewayError('Gateway returned invalid or missing signature in submit response', {
+        status: 502,
+        code: 'INVALID_SUBMIT_RESPONSE',
+        details: resp as unknown as Record<string, unknown>,
+      });
+    }
+    let sigBytes: Uint8Array;
+    try {
+      sigBytes = base58Decode(resp.signature, 128);
+    } catch {
+      throw new AudrenGatewayError('Gateway returned malformed base58 signature in submit response', {
+        status: 502,
+        code: 'INVALID_SUBMIT_RESPONSE',
+        details: resp as unknown as Record<string, unknown>,
+      });
+    }
+    if (sigBytes.byteLength !== 64) {
+      throw new AudrenGatewayError('Gateway returned signature with invalid byte length in submit response', {
+        status: 502,
+        code: 'INVALID_SUBMIT_RESPONSE',
+        details: resp as unknown as Record<string, unknown>,
+      });
+    }
+    if (resp.ok !== true) {
+      throw new AudrenGatewayError('Gateway submit response omitted ok: true', {
+        status: 502,
+        code: 'INVALID_SUBMIT_RESPONSE',
+        signature: resp.signature,
+        details: resp as unknown as Record<string, unknown>,
+      });
+    }
+    if (resp.cluster !== 'mainnet' && resp.cluster !== 'devnet') {
+      throw new AudrenGatewayError('Gateway submit response returned invalid or missing cluster', {
+        status: 502,
+        code: 'INVALID_SUBMIT_RESPONSE',
+        signature: resp.signature,
+        details: resp as unknown as Record<string, unknown>,
+      });
+    }
+    if (params.cluster && resp.cluster !== params.cluster) {
+      throw new AudrenGatewayError('Gateway submit response returned mismatched cluster', {
+        status: 502,
+        code: 'INVALID_SUBMIT_RESPONSE',
+        signature: resp.signature,
+        details: resp as unknown as Record<string, unknown>,
+      });
+    }
+    if (resp.status !== 'confirmed' && resp.status !== 'sent_unconfirmed') {
+      throw new AudrenGatewayError('Gateway returned invalid status in submit response', {
+        status: 502,
+        code: 'INVALID_SUBMIT_RESPONSE',
+        signature: resp.signature,
+        details: resp as unknown as Record<string, unknown>,
+      });
+    }
+    if (
+      (httpStatus === 200 && resp.status !== 'confirmed') ||
+      (httpStatus === 202 && resp.status !== 'sent_unconfirmed') ||
+      (httpStatus !== 200 && httpStatus !== 202)
+    ) {
+      throw new AudrenGatewayError(
+        `Gateway HTTP ${httpStatus} disagrees with submit status "${resp.status}"`,
+        {
+          status: 502,
+          code: 'INVALID_SUBMIT_RESPONSE',
+          signature: resp.signature,
+          details: resp as unknown as Record<string, unknown>,
+        },
+      );
+    }
+    return resp;
   }
 }

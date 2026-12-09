@@ -1,163 +1,67 @@
-//! On-chain `sol_poseidon` BN254 x^5 hashing, 4-ary Depth-18 incremental frontier append,
-//! and canonical note / public-input hashing.
+//! In-program BLS12-381 `Poseidon2(t=3)` feed-forward wrappers (`audren_core::poseidon2` radix-2^29 kernel).
+//!
+//! Zero legacy BN-curve hash syscalls — every hash strictly rejects non-canonical inputs `>= r`
+//! and applies standard Poseidon2 compression `Tr_1(Perm(a, b, c) + (a, b, c)) = (Perm(a, b, c)[0] + a) mod r` (ePrint 2023/323 §4.1).
 
 use audren_core::{
-    is_canonical_fr, mask_to_fr_be as core_mask_to_fr_be, pack_u64_pair_be32, u64_to_be32,
-    DOMAIN_NOTE, DOMAIN_PUB_HASH_A, DOMAIN_PUB_HASH_B, DOMAIN_PUB_HASH_FINAL, ZERO_HASHES_4ARY,
+    is_canonical_fr, pack_deposit_amt_pos_be32, pack_exec_amounts_pos_be32,
+    poseidon2::{try_fr_sub_be, try_poseidon2_hash3},
+    AudrenError, DOMAIN_EXEC_BUNDLE, DOMAIN_NODE,
 };
 use pinocchio::error::ProgramError;
-use solana_poseidon::{hashv, Endianness, Parameters};
-
-use crate::state::{
-    err, read_u64, AudrenError, LANE_DEPTH_4ARY, LN_OFF_CURRENT_ROOT, LN_OFF_FRONTIER,
-    LN_OFF_NEXT_LEAF, MAX_LEAVES_PER_LANE,
-};
 
 #[inline(always)]
 pub fn ensure_canonical_fr(bytes: &[u8; 32]) -> Result<(), ProgramError> {
     if is_canonical_fr(bytes) {
         Ok(())
     } else {
-        Err(err(AudrenError::InvalidFieldElement))
+        Err(ProgramError::Custom(AudrenError::InvalidFieldElement as u32))
     }
 }
 
+#[inline(never)]
+pub fn poseidon2_hash3(
+    a: &[u8; 32],
+    b: &[u8; 32],
+    c: &[u8; 32],
+) -> Result<[u8; 32], ProgramError> {
+    try_poseidon2_hash3(a, b, c).ok_or(ProgramError::Custom(AudrenError::InvalidFieldElement as u32))
+}
+
 #[inline(always)]
-pub fn mask_to_fr_be(bytes: &[u8; 32]) -> [u8; 32] {
-    core_mask_to_fr_be(*bytes)
+pub fn fr_sub_be(a: &[u8; 32], b: &[u8; 32]) -> Result<[u8; 32], ProgramError> {
+    try_fr_sub_be(a, b).ok_or(ProgramError::Custom(AudrenError::InvalidFieldElement as u32))
 }
 
-#[inline]
-pub fn poseidon4(
-    a: &[u8; 32],
-    b: &[u8; 32],
-    c: &[u8; 32],
-    d: &[u8; 32],
-) -> Result<[u8; 32], ProgramError> {
-    hashv(Parameters::Bn254X5, Endianness::BigEndian, &[a, b, c, d])
-        .map(|h| h.to_bytes())
-        .map_err(|_| err(AudrenError::PoseidonFailed))
-}
-
-#[inline]
-pub fn poseidon5(
-    a: &[u8; 32],
-    b: &[u8; 32],
-    c: &[u8; 32],
-    d: &[u8; 32],
-    e: &[u8; 32],
-) -> Result<[u8; 32], ProgramError> {
-    hashv(
-        Parameters::Bn254X5,
-        Endianness::BigEndian,
-        &[a, b, c, d, e],
-    )
-    .map(|h| h.to_bytes())
-    .map_err(|_| err(AudrenError::PoseidonFailed))
-}
-
-/// Canonical multi-asset note commitment:
-/// `Poseidon5(DOMAIN_NOTE, stealth_owner, asset_id, amount, blinding)`.
-pub fn compute_note_commitment(
-    stealth_owner: &[u8; 32],
+/// Deposit bundle hash (`1` Poseidon2 call on-chain):
+/// `B_dep = H(user_pre, asset_id, committed_amount + (bundle_index << 64) + (0xD1 << 128))`.
+#[inline(never)]
+pub fn compute_deposit_bundle(
+    user_pre: &[u8; 32],
     asset_id: &[u8; 32],
-    amount: u64,
-    blinding: &[u8; 32],
+    committed_amount: u64,
+    bundle_index: u64,
 ) -> Result<[u8; 32], ProgramError> {
-    let dom = u64_to_be32(DOMAIN_NOTE);
-    let amt = u64_to_be32(amount);
-    poseidon5(&dom, stealth_owner, asset_id, &amt, blinding)
+    let amt_pos = pack_deposit_amt_pos_be32(committed_amount, bundle_index);
+    poseidon2_hash3(user_pre, asset_id, &amt_pos)
 }
 
-/// Fold all public statement fields into the single Groth16 `public_input_hash`.
-#[allow(clippy::too_many_arguments)]
-pub fn compute_public_input_hash(
-    super_root: &[u8; 32],
-    nf0: &[u8; 32],
-    nf1: &[u8; 32],
-    cm0: &[u8; 32],
-    cm1: &[u8; 32],
-    cm2: &[u8; 32],
-    public_asset_id: &[u8; 32],
-    public_amount_out: u64,
-    relayer_fee_amount: u64,
-    ctx_hash: &[u8; 32],
+/// ExecViaEscrow bundle hash (`1` Poseidon2 call on-chain):
+/// `B_exec = H(exec_pre, actual_out + (net_refund << 64) + (bundle_index << 128), DOMAIN_EXEC_BUNDLE)`.
+#[inline(never)]
+pub fn compute_exec_bundle(
+    exec_pre: &[u8; 32],
+    actual_out: u64,
+    net_refund: u64,
+    bundle_index: u64,
 ) -> Result<[u8; 32], ProgramError> {
-    let dom_a = u64_to_be32(DOMAIN_PUB_HASH_A);
-    let dom_b = u64_to_be32(DOMAIN_PUB_HASH_B);
-    let dom_f = u64_to_be32(DOMAIN_PUB_HASH_FINAL);
-    let packed = pack_u64_pair_be32(public_amount_out, relayer_fee_amount);
-
-    let h_a = poseidon5(&dom_a, super_root, nf0, nf1, cm0)?;
-    let h_b = poseidon5(&dom_b, cm1, cm2, public_asset_id, &packed)?;
-    poseidon4(&dom_f, &h_a, &h_b, ctx_hash)
+    let packed = pack_exec_amounts_pos_be32(actual_out, net_refund, bundle_index);
+    poseidon2_hash3(exec_pre, &packed, &DOMAIN_EXEC_BUNDLE)
 }
 
-#[inline(always)]
-fn frontier_offset(level: usize, slot: usize) -> usize {
-    LN_OFF_FRONTIER + (level * 3 + slot) * 32
-}
-
-/// Append one leaf directly into `LaneTreeState` in-place (zero-copy, 18x `sol_poseidon(4)`).
-pub fn append_leaf_4ary_in_place(
-    lane_data: &mut [u8],
-    leaf: &[u8; 32],
-) -> Result<(u64, Option<[u8; 32]>), ProgramError> {
-    let idx = read_u64(lane_data, LN_OFF_NEXT_LEAF);
-    if idx >= MAX_LEAVES_PER_LANE {
-        return Err(err(AudrenError::Overflow));
-    }
-    let mut cur = *leaf;
-    let mut k = idx;
-    let mut finalized_sub_root: Option<[u8; 32]> = None;
-
-    for (h, &z) in ZERO_HASHES_4ARY.iter().enumerate().take(LANE_DEPTH_4ARY) {
-        let pos = (k & 3) as usize;
-        if pos < 3 {
-            let off = frontier_offset(h, pos);
-            lane_data[off..off + 32].copy_from_slice(&cur);
-        }
-
-        let mut f0 = [0u8; 32];
-        let mut f1 = [0u8; 32];
-        let mut f2 = [0u8; 32];
-        if pos >= 1 {
-            let off0 = frontier_offset(h, 0);
-            f0.copy_from_slice(&lane_data[off0..off0 + 32]);
-        }
-        if pos >= 2 {
-            let off1 = frontier_offset(h, 1);
-            f1.copy_from_slice(&lane_data[off1..off1 + 32]);
-        }
-        if pos == 3 {
-            let off2 = frontier_offset(h, 2);
-            f2.copy_from_slice(&lane_data[off2..off2 + 32]);
-        }
-
-        let c0 = if pos == 0 { &cur } else { &f0 };
-        let c1 = match pos {
-            0 => &z,
-            1 => &cur,
-            _ => &f1,
-        };
-        let c2 = match pos {
-            0 | 1 => &z,
-            2 => &cur,
-            _ => &f2,
-        };
-        let c3 = if pos == 3 { &cur } else { &z };
-
-        cur = poseidon4(c0, c1, c2, c3)?;
-
-        if h == 3 && ((idx + 1) & 0xFF) == 0 {
-            finalized_sub_root = Some(cur);
-        }
-
-        k >>= 2;
-    }
-
-    lane_data[LN_OFF_CURRENT_ROOT..LN_OFF_CURRENT_ROOT + 32].copy_from_slice(&cur);
-    lane_data[LN_OFF_NEXT_LEAF..LN_OFF_NEXT_LEAF + 8].copy_from_slice(&(idx + 1).to_le_bytes());
-
-    Ok((idx, finalized_sub_root))
+/// Regular Redundant Binary Forest internal node merge:
+/// `H(left, right, DOMAIN_NODE)`.
+#[inline(never)]
+pub fn compute_forest_node(left: &[u8; 32], right: &[u8; 32]) -> Result<[u8; 32], ProgramError> {
+    poseidon2_hash3(left, right, &DOMAIN_NODE)
 }

@@ -1,6 +1,6 @@
 {
   "name": "audren-web",
-  "version": "1.7.0",
+  "version": "2.0.0",
   "private": true,
   "engines": {
     "node": ">=22.0.0"
@@ -13,13 +13,13 @@
     "check": "pnpm typecheck && pnpm lint && pnpm build",
     "deploy": "pnpm check && wrangler deploy",
     "deploy:prod": "pnpm check && wrangler deploy --config wrangler.prod.jsonc",
-    "e2e:api": "npx tsx scripts/e2e-live.ts",
-    "e2e:ui": "npx tsx scripts/e2e-web-ui.ts",
-    "e2e:chaos": "npx tsx scripts/e2e-phantom-chaos.ts",
-    "e2e:audit": "npx tsx scripts/e2e-full-audit.ts"
+    "e2e:api": "tsx scripts/e2e-live.ts",
+    "e2e:ui": "tsx scripts/e2e-web-ui.ts",
+    "e2e:chaos": "tsx scripts/e2e-phantom-chaos.ts",
+    "e2e:audit": "tsx scripts/e2e-full-audit.ts"
   },
   "dependencies": {
-    "@audren-xyz/sdk": "^1.7.4",
+    "@audren-xyz/sdk": "^2.0.0",
     "@noble/curves": "^2.4.0",
     "@noble/hashes": "^2.4.0",
     "@solana/kit": "^8.6.0",
@@ -39,6 +39,7 @@
     "eslint": "^9.39.5",
     "eslint-config-next": "16.4.6",
     "tailwindcss": "^4.3.3",
+    "tsx": "^4.21.0",
     "typescript": "^5.9.3",
     "wrangler": "4.169.0"
   },

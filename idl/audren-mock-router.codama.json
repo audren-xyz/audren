@@ -6,10 +6,10 @@
     "kind": "programNode",
     "name": "audrenMockRouter",
     "publicKey": "11111111111111111111111111111111",
-    "version": "1.7.0",
+    "version": "2.0.0",
     "origin": "shank",
     "docs": [
-      "Minimal Pinocchio sBPFv3 mock AMM, yield vault, and adversarial CPI harness for Audren ExecViaEscrow integration tests."
+      "Minimal Pinocchio sBPFv3 mock AMM, yield vault, and adversarial CPI harness for Audren v2 ExecViaEscrow integration tests."
     ],
     "accounts": [],
     "definedTypes": [],
