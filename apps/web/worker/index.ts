@@ -1,4 +1,5 @@
 import { ed25519 } from '@noble/curves/ed25519.js'
+import { sha256 } from '@noble/hashes/sha2.js'
 import {
   ARCHIVE_ROOT_WIRE_LEN,
   ASSET_MODE_PRIVATE,
@@ -400,9 +401,49 @@ const RATE_BUCKETS_SWEEP_THRESHOLD = 512
 const RATE_BUCKETS_MAX_ENTRIES = 2_048
 
 const COMPUTE_BUDGET_PROGRAM_ID = 'ComputeBudget111111111111111111111111111111'
-/** Official Phantom / Blowfish Lighthouse read-only state assertion program on Solana. */
+/** Official Phantom / Blowfish Lighthouse state assertion program on Solana. */
 const LIGHTHOUSE_PROGRAM_ID = 'L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95'
+const LIGHTHOUSE_PROGRAM_ID_BYTES = base58Decode(LIGHTHOUSE_PROGRAM_ID)
+const LIGHTHOUSE_MEMORY_SEED = new TextEncoder().encode('memory')
+const SOLANA_PDA_MARKER = new TextEncoder().encode('ProgramDerivedAddress')
 const MAX_RPC_SEND_LIGHTHOUSE_IXS = 24
+
+function deriveLighthouseMemoryPdaWorker(
+  payerB58: string,
+  memoryId: number,
+  memoryBump: number,
+): string | null {
+  try {
+    const payerBytes = base58Decode(payerB58)
+    if (payerBytes.byteLength !== 32) return null
+    const buf = new Uint8Array(
+      LIGHTHOUSE_MEMORY_SEED.byteLength +
+        32 +
+        2 +
+        32 +
+        SOLANA_PDA_MARKER.byteLength,
+    )
+    let off = 0
+    buf.set(LIGHTHOUSE_MEMORY_SEED, off)
+    off += LIGHTHOUSE_MEMORY_SEED.byteLength
+    buf.set(payerBytes, off)
+    off += 32
+    buf[off++] = memoryId & 0xff
+    buf[off++] = memoryBump & 0xff
+    buf.set(LIGHTHOUSE_PROGRAM_ID_BYTES, off)
+    off += 32
+    buf.set(SOLANA_PDA_MARKER, off)
+    const candidate = sha256(buf)
+    try {
+      ed25519.Point.fromBytes(candidate)
+      return null
+    } catch {
+      return base58Encode(candidate)
+    }
+  } catch {
+    return null
+  }
+}
 const RPC_SEND_ALLOWED_COMPANION_PROGRAMS = new Set<string>([
   AUDREN_PROGRAM_ID,
   COMPUTE_BUDGET_PROGRAM_ID,
@@ -1937,6 +1978,7 @@ async function handleWalletBalances(url: URL, env: Env): Promise<Response> {
       decimals: row.account.data.parsed.info.tokenAmount.decimals,
       uiAmountString: row.account.data.parsed.info.tokenAmount.uiAmountString,
       tokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
+      unsupportedReason: undefined as string | undefined,
     })),
     ...t22Settled.rows.map((row) => ({
       ata: row.pubkey,
@@ -1945,8 +1987,71 @@ async function handleWalletBalances(url: URL, env: Env): Promise<Response> {
       decimals: row.account.data.parsed.info.tokenAmount.decimals,
       uiAmountString: row.account.data.parsed.info.tokenAmount.uiAmountString,
       tokenProgram: TOKEN_2022_PROGRAM_ID,
+      unsupportedReason: undefined as string | undefined,
     })),
   ].filter((t) => BigInt(t.amount) > 0n)
+
+  // Inspect held Token-2022 mint TLVs once so the Deposit UI can immediately flag unsupported
+  // extensions (PermanentDelegate TLV 12 / NonTransferable TLV 9) before the user pays a tx fee.
+  const t22Mints = Array.from(
+    new Set(tokens.filter((t) => t.tokenProgram === TOKEN_2022_PROGRAM_ID).map((t) => t.mint)),
+  ).slice(0, 32)
+  if (t22Mints.length > 0) {
+    try {
+      const mintRes = await solanaRpc<{
+        value: Array<{ owner?: string; data?: [string, string] } | null>
+      }>(env, cluster, 'getMultipleAccounts', [t22Mints, { encoding: 'base64', commitment: 'confirmed' }])
+      const reasonByMint = new Map<string, string>()
+      for (let i = 0; i < t22Mints.length; i++) {
+        const acc = mintRes?.value?.[i]
+        const b64 = Array.isArray(acc?.data) ? acc.data[0] : null
+        if (!b64 || acc?.owner !== TOKEN_2022_PROGRAM_ID) continue
+        const bytes = fromBase64(b64)
+        if (bytes.byteLength <= 166 || bytes[165] !== 1) continue
+        const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+        let pos = 166
+        while (pos + 4 <= bytes.byteLength) {
+          const extType = dv.getUint16(pos, true)
+          if (extType === 0) break
+          const extLen = dv.getUint16(pos + 2, true)
+          const valStart = pos + 4
+          const valEnd = valStart + extLen
+          if (valEnd > bytes.byteLength) break
+          if (extType === 12 && extLen >= 32) {
+            let nonZero = false
+            for (let j = 0; j < 32; j++) {
+              if (bytes[valStart + j] !== 0) {
+                nonZero = true
+                break
+              }
+            }
+            if (nonZero) {
+              reasonByMint.set(
+                t22Mints[i]!,
+                'This Token-2022 mint enables PermanentDelegate (issuer can seize or burn vaulted tokens), which Audren rejects on-chain to protect shared pool solvency.',
+              )
+              break
+            }
+          } else if (extType === 9) {
+            reasonByMint.set(
+              t22Mints[i]!,
+              'This Token-2022 mint is NonTransferable and cannot be transferred into the shielded vault.',
+            )
+            break
+          }
+          pos = valEnd
+        }
+      }
+      if (reasonByMint.size > 0) {
+        for (const t of tokens) {
+          const r = reasonByMint.get(t.mint)
+          if (r) t.unsupportedReason = r
+        }
+      }
+    } catch {
+      // Never block balance loading on secondary TLV metadata lookup; handleDeposit also checks live.
+    }
+  }
 
   return jsonResponse({
     cluster,
@@ -2206,7 +2311,8 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
       400,
     )
   }
-  const { signers, instructions, writableAccountIndices } = parsedTx
+  const { signers, staticKeys, instructions, writableAccountIndices } = parsedTx
+  const feePayerB58 = staticKeys[0] ?? ''
   const coreReferencedAccountIndices = new Set<number>()
   for (const ix of instructions) {
     if (ix.programId !== LIGHTHOUSE_PROGRAM_ID) {
@@ -2218,6 +2324,8 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
   let audrenCount = 0
   let ataCreateIdempotentCount = 0
   let lighthouseCount = 0
+  const openedLighthouseMemIndices = new Set<number>()
+  const closedLighthouseMemIndices = new Set<number>()
   let klendRefreshCount = 0
   let hasExternalCpiTx = false
   for (const ix of instructions) {
@@ -2229,26 +2337,89 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
     }
     if (ix.programId === LIGHTHOUSE_PROGRAM_ID) {
       lighthouseCount += 1
-      if (
-        lighthouseCount > MAX_RPC_SEND_LIGHTHOUSE_IXS ||
-        ix.data.byteLength === 0 ||
-        ix.data[0]! < 2
-      ) {
+      if (lighthouseCount > MAX_RPC_SEND_LIGHTHOUSE_IXS || ix.data.byteLength === 0) {
         return jsonResponse(
           { error: 'Invalid or stateful Lighthouse instruction in RPC broadcast proxy' },
           403,
         )
       }
-      for (const accIdx of ix.accountIndices) {
+      const lhOp = ix.data[0]!
+      if (lhOp === 0) {
+        // MemoryWrite: must target feePayer's own canonical Lighthouse memory PDA and be closed in-tx
+        if (ix.data.byteLength < 4 || ix.accountIndices.length < 4 || ix.accountIndices.length > 5) {
+          return jsonResponse(
+            { error: 'Invalid or stateful Lighthouse instruction in RPC broadcast proxy' },
+            403,
+          )
+        }
+        const [lhIdx, sysIdx, payerIdx, memIdx, srcIdx] = ix.accountIndices
+        const expectedMemPda = deriveLighthouseMemoryPdaWorker(feePayerB58, ix.data[1]!, ix.data[2]!)
         if (
-          accIdx !== 0 &&
-          writableAccountIndices.has(accIdx) &&
-          !coreReferencedAccountIndices.has(accIdx)
+          !expectedMemPda ||
+          staticKeys[lhIdx!] !== LIGHTHOUSE_PROGRAM_ID ||
+          staticKeys[sysIdx!] !== SYSTEM_PROGRAM_ID ||
+          payerIdx !== 0 ||
+          memIdx === undefined ||
+          memIdx === 0 ||
+          staticKeys[memIdx] !== expectedMemPda ||
+          !writableAccountIndices.has(memIdx) ||
+          coreReferencedAccountIndices.has(memIdx)
+        ) {
+          return jsonResponse(
+            { error: 'Invalid or stateful Lighthouse instruction in RPC broadcast proxy' },
+            403,
+          )
+        }
+        if (
+          srcIdx !== undefined &&
+          srcIdx !== 0 &&
+          writableAccountIndices.has(srcIdx) &&
+          !coreReferencedAccountIndices.has(srcIdx)
         ) {
           return jsonResponse(
             { error: 'Lighthouse guard instruction may not add new writable accounts' },
             403,
           )
+        }
+        openedLighthouseMemIndices.add(memIdx)
+      } else if (lhOp === 1) {
+        // MemoryClose: must close a previously opened Lighthouse memory PDA back to feePayer
+        if (ix.data.byteLength !== 3 || ix.accountIndices.length !== 3) {
+          return jsonResponse(
+            { error: 'Invalid or stateful Lighthouse instruction in RPC broadcast proxy' },
+            403,
+          )
+        }
+        const [lhIdx, payerIdx, memIdx] = ix.accountIndices
+        const expectedMemPda = deriveLighthouseMemoryPdaWorker(feePayerB58, ix.data[1]!, ix.data[2]!)
+        if (
+          !expectedMemPda ||
+          staticKeys[lhIdx!] !== LIGHTHOUSE_PROGRAM_ID ||
+          payerIdx !== 0 ||
+          memIdx === undefined ||
+          staticKeys[memIdx] !== expectedMemPda ||
+          !writableAccountIndices.has(memIdx) ||
+          !openedLighthouseMemIndices.has(memIdx)
+        ) {
+          return jsonResponse(
+            { error: 'Invalid or stateful Lighthouse instruction in RPC broadcast proxy' },
+            403,
+          )
+        }
+        closedLighthouseMemIndices.add(memIdx)
+      } else {
+        for (const accIdx of ix.accountIndices) {
+          if (
+            accIdx !== 0 &&
+            writableAccountIndices.has(accIdx) &&
+            !coreReferencedAccountIndices.has(accIdx) &&
+            !openedLighthouseMemIndices.has(accIdx)
+          ) {
+            return jsonResponse(
+              { error: 'Lighthouse guard instruction may not add new writable accounts' },
+              403,
+            )
+          }
         }
       }
     } else if (ix.programId === KLEND_PROGRAM_ID) {
@@ -2319,6 +2490,14 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
       },
       403,
     )
+  }
+  for (const openedIdx of openedLighthouseMemIndices) {
+    if (!closedLighthouseMemIndices.has(openedIdx)) {
+      return jsonResponse(
+        { error: 'Lighthouse MemoryWrite PDA must be closed back to fee payer in the same transaction' },
+        403,
+      )
+    }
   }
   if (ataCreateIdempotentCount > 5 || (audrenCount === 0 && ataCreateIdempotentCount < 1)) {
     return jsonResponse(

@@ -21,7 +21,7 @@ export const FAQS: readonly FaqItem[] = [
     category: 'privacy',
     catLabel: 'Getting started',
     q: 'Which Solana wallets work with Audren, and how fast does it feel?',
-    a: 'Audren works directly in your browser with Phantom, Solflare, Backpack, and any Wallet Standard Solana wallet, and you can try private transfers and balance proofs on Devnet with zero wallet required at /demo/?mode=sandbox. Generating a zero-knowledge proof takes about 2–3 seconds on your device, transactions settle at normal Solana confirmation speed, and Audren charges zero protocol fee (you only pay Solana network fees/rent and any optional Gateway fee).',
+    a: 'Audren works directly in your browser with Phantom, Solflare, Backpack, and any Wallet Standard Solana wallet, and you can try private transfers and balance proofs on Devnet with zero wallet required at /demo/?mode=sandbox. Generating a zero-knowledge proof takes about 4 seconds on your device, transactions settle at normal Solana confirmation speed, and Audren charges zero protocol fee (you only pay Solana network fees/rent and any optional Gateway fee).',
   },
   {
     id: 'holdings-proof',

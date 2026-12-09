@@ -241,6 +241,7 @@ interface PublicTokenBalance {
   decimals: number
   uiAmountString: string
   tokenProgram: string
+  unsupportedReason?: string
 }
 
 interface TokenMetaEntry {
@@ -497,6 +498,10 @@ function formatUserActionError(err: unknown): string {
     return `${decoded.message} ${decoded.hint}`.replace(/\bAudren v2\b/g, 'Audren')
   }
   const raw = extractWalletErrorMessage(err).replace(/\bAudren v2\b/g, 'Audren')
+  const excludedMatch = /Aggregator\s+"([^"]+)"\s+routed via PDA-CPI-excluded venue\s+"([^"]+)"/i.exec(raw)
+  if (excludedMatch) {
+    return `${excludedMatch[1]} currently routed via ${excludedMatch[2]}, which does not support shielded escrow CPI. Choose Auto (Best) or another router.`
+  }
   if (/failed to fetch|networkerror|load failed/i.test(raw)) {
     return 'Network error while reaching Solana RPC or gateway. Check your internet connection and retry.'
   }
@@ -945,6 +950,36 @@ function isValidSolanaPubkey(raw: string): boolean {
   }
 }
 
+function parseToken2022UnsupportedReason(data: Uint8Array | null): string | null {
+  if (!data || data.byteLength <= 166 || data[165] !== 1) return null
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength)
+  let pos = 166
+  while (pos + 4 <= data.byteLength) {
+    const extType = dv.getUint16(pos, true)
+    if (extType === 0) break
+    const extLen = dv.getUint16(pos + 2, true)
+    const valStart = pos + 4
+    const valEnd = valStart + extLen
+    if (valEnd > data.byteLength) break
+    if (extType === 12 && extLen >= 32) {
+      let nonZero = false
+      for (let i = 0; i < 32; i++) {
+        if (data[valStart + i] !== 0) {
+          nonZero = true
+          break
+        }
+      }
+      if (nonZero) {
+        return 'This Token-2022 mint enables PermanentDelegate (issuer can seize or burn vaulted tokens), which Audren rejects on-chain to protect shared pool solvency.'
+      }
+    } else if (extType === 9) {
+      return 'This Token-2022 mint is NonTransferable and cannot be transferred into the shielded vault.'
+    }
+    pos = valEnd
+  }
+  return null
+}
+
 async function resolveMintOnChain(
   cluster: SolanaCluster,
   mintStr: string,
@@ -958,6 +993,7 @@ async function resolveMintOnChain(
   transferFeeChangesNextEpoch: boolean
   transferHookProgram: string | null
   hasTransferHook: boolean
+  unsupportedReason: string | null
 }> {
   const wellKnown = WELL_KNOWN_TOKENS[mintStr]
   if (wellKnown && wellKnown.tokenProgram === CLASSIC_TOKEN_PROGRAM_ID) {
@@ -970,6 +1006,7 @@ async function resolveMintOnChain(
       transferFeeChangesNextEpoch: false,
       transferHookProgram: null,
       hasTransferHook: false,
+      unsupportedReason: null,
     }
   }
   const res = await fetch('/api/rpc/accounts', {
@@ -1000,6 +1037,7 @@ async function resolveMintOnChain(
       (transferFee?.maxFee ?? 0n) !== (nextEpochTransferFee?.maxFee ?? 0n),
   )
   const transferHookProgram = isToken2022 ? parseToken2022TransferHook(data) : null
+  const unsupportedReason = isToken2022 ? parseToken2022UnsupportedReason(data) : null
   return {
     tokenProgram: isToken2022 ? TOKEN_2022_PROGRAM_ID : CLASSIC_TOKEN_PROGRAM_ID,
     isToken2022,
@@ -1009,6 +1047,7 @@ async function resolveMintOnChain(
     transferFeeChangesNextEpoch,
     transferHookProgram,
     hasTransferHook: Boolean(transferHookProgram),
+    unsupportedReason,
   }
 }
 
@@ -1418,8 +1457,18 @@ async function ensurePoolPagesPreIxs(params: {
 function formatAudrenAddressError(rawInput: string, err?: unknown): string {
   const trimmed = rawInput.trim()
   if (!trimmed) return 'Enter a valid Audren private address starting with audpq1… or aud1…'
-  if (/^https?:\/\//i.test(trimmed)) {
-    return 'That looks like a URL. Paste an Audren private address starting with audpq1… or aud1…'
+  if (/^(?:audren:|https?:\/\/)/i.test(trimmed)) {
+    try {
+      parseAudrenInvoiceInput(trimmed)
+    } catch (parseErr) {
+      const msg = parseErr instanceof Error ? parseErr.message : ''
+      if (msg) {
+        return `Invalid Audren payment link: ${msg}`
+      }
+    }
+    if (/^https?:\/\//i.test(trimmed)) {
+      return 'That looks like a URL. Paste an Audren private address starting with audpq1… or aud1…'
+    }
   }
   if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(trimmed)) {
     try {
@@ -1650,6 +1699,7 @@ export function LiveWalletVault({
   const [showRelayConfig, setShowRelayConfig] = useState(false)
   const [gatewayConfigError, setGatewayConfigError] = useState<string | null>(null)
   const [gatewayInfoError, setGatewayInfoError] = useState<string | null>(null)
+  const [relayAcceptedFeeMints, setRelayAcceptedFeeMints] = useState<string[] | null>(null)
   const [gatewayTestPending, setGatewayTestPending] = useState(false)
   const [gatewayTestResult, setGatewayTestResult] = useState<{
     ok: boolean
@@ -1884,6 +1934,7 @@ export function LiveWalletVault({
         if (isCurrentTarget()) {
           setGatewayInfoError(describeGatewayInfoHealth(targetRelayUrl, targetCluster, cached.info))
           setGatewayHoldingsPolicy(validateGatewayHoldingsPolicy(cached.info.policy?.holdingsGate, targetRelayUrl))
+          setRelayAcceptedFeeMints(Array.isArray(cached.info.acceptedFeeMints) ? cached.info.acceptedFeeMints : null)
         }
         return cached.info
       }
@@ -1891,6 +1942,7 @@ export function LiveWalletVault({
       if (cachedErr && cachedErr.scope === scope && Date.now() - cachedErr.fetchedAt < 15_000) {
         if (isCurrentTarget()) {
           setGatewayHoldingsPolicy(null)
+          setRelayAcceptedFeeMints(null)
           setGatewayInfoError(cachedErr.message)
         }
         return null
@@ -1903,10 +1955,12 @@ export function LiveWalletVault({
         relayInfoErrorCacheRef.current = null
         setGatewayInfoError(describeGatewayInfoHealth(targetRelayUrl, targetCluster, info))
         setGatewayHoldingsPolicy(validateGatewayHoldingsPolicy(info.policy?.holdingsGate, targetRelayUrl))
+        setRelayAcceptedFeeMints(Array.isArray(info.acceptedFeeMints) ? info.acceptedFeeMints : null)
         return info
       } catch (err) {
         if (isCurrentTarget()) {
           setGatewayHoldingsPolicy(null)
+          setRelayAcceptedFeeMints(null)
           const errMsg = formatGatewayInfoError(targetRelayUrl, targetCluster, err)
           relayInfoErrorCacheRef.current = { scope, fetchedAt: Date.now(), message: errMsg }
           setGatewayInfoError(errMsg)
@@ -1922,6 +1976,50 @@ export function LiveWalletVault({
     if (!useRelayer || !keys) return
     void getCachedRelayInfo(cluster, relayUrl)
   }, [useRelayer, keys, cluster, relayUrl, gatewayAuthEpoch, getCachedRelayInfo])
+
+  // Privacy-preserving check for whether the active sub-account's compact aud1… X-Wing KEM key
+  // is already registered on-chain (uses 7 HRW decoys via planKemKeyRegistryLookup; zero pinpoint probe).
+  useEffect(() => {
+    if (!keys) return
+    const targetCluster = cluster
+    const startVaultEpoch = vaultEpochRef.current
+    const scope = `${targetCluster}:${toHex(keys.kemKeyHash)}`
+    if (kemKeyRegisteredScope === scope) return
+    let cancelled = false
+    const fetcher = createWorkerBatchFetcher(targetCluster)
+    const plan = planKemKeyRegistryLookup({
+      targetKemKeyHash: keys.kemKeyHash,
+      decoyKey: deriveDecoyKey(keys.nkBytes),
+      decoyCount: 7,
+      programId: AUDREN_PROGRAM_ID,
+    })
+    void fetcher(plan.addresses)
+      .then((raws) => {
+        if (
+          cancelled ||
+          vaultEpochRef.current !== startVaultEpoch ||
+          clusterRef.current !== targetCluster
+        ) {
+          return
+        }
+        const raw = raws[plan.targetIndex] ?? null
+        if (!raw) return
+        try {
+          const decoded = decodeKemKeyRegistry(raw, keys.kemKeyHash)
+          if (bytesEqual(decoded.xwingPk, keys.xwingPk)) {
+            setKemKeyRegisteredScope(scope)
+          }
+        } catch {
+          // ignore malformed or mismatched account bytes
+        }
+      })
+      .catch(() => {
+        // non-fatal: user can still register or share audpq1…
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [keys, cluster, kemKeyRegisteredScope])
 
   const [withdrawRecipient, setWithdrawRecipient] = useState<string>('')
   const [withdrawAmount, setWithdrawAmount] = useState<string>('')
@@ -3992,7 +4090,15 @@ export function LiveWalletVault({
     })
   }, [activeMintNotes, swapAmount, activeMintDecimals, economyMode, manualPreferredNote, stableBundleIndex])
 
-  const currentSwapQuoteKey = `${cluster}|${swapProviderChoice}|${swapEscrowShard ?? ''}|${useRelayer}|${useRelayer ? relayUrl : ''}|${useRelayer ? gatewayAuthEpoch : 0}|${activeMintStr}|${activeMintDecimals}|${swapOutMint}|${swapAmount}|${swapSlippageBps}|${swapFeeOnOutput}`
+  const swapOutFeeMintSupported =
+    !relayAcceptedFeeMints || relayAcceptedFeeMints.includes(swapOutMint)
+  const swapInFeeMintSupported =
+    !relayAcceptedFeeMints || relayAcceptedFeeMints.includes(activeMintStr)
+  const swapFeeOnOutputForcedOff =
+    useRelayer && !swapOutFeeMintSupported && swapInFeeMintSupported
+  const effectiveSwapFeeOnOutput = swapFeeOnOutput && !swapFeeOnOutputForcedOff
+
+  const currentSwapQuoteKey = `${cluster}|${swapProviderChoice}|${swapEscrowShard ?? ''}|${useRelayer}|${useRelayer ? relayUrl : ''}|${useRelayer ? gatewayAuthEpoch : 0}|${activeMintStr}|${activeMintDecimals}|${swapOutMint}|${swapAmount}|${swapSlippageBps}|${effectiveSwapFeeOnOutput}`
 
   // Detect when user entered an amount covered by total shielded balance but requiring >2 notes
   const needsBatchConsolidation = useMemo(() => {
@@ -4007,7 +4113,7 @@ export function LiveWalletVault({
           ? activeWithdrawFeePreview.relayerFee
           : tab === 'swap' &&
               useRelayer &&
-              !swapFeeOnOutput &&
+              !effectiveSwapFeeOnOutput &&
               swapFeePreview &&
               swapFeePreview.quoteKey === currentSwapQuoteKey &&
               !swapFeePreview.feeOnOutput
@@ -4025,7 +4131,7 @@ export function LiveWalletVault({
     activeSendFeePreview,
     activeWithdrawFeePreview,
     useRelayer,
-    swapFeeOnOutput,
+    effectiveSwapFeeOnOutput,
     swapFeePreview,
     currentSwapQuoteKey,
     maxSpendableNotePair,
@@ -4329,7 +4435,7 @@ export function LiveWalletVault({
         relayUrl,
         useRelayer,
         swapEscrowShard,
-        swapFeeOnOutput,
+        effectiveSwapFeeOnOutput,
         swapProviderChoice,
         currentSwapQuoteKey,
       )
@@ -4347,7 +4453,7 @@ export function LiveWalletVault({
     swapOutMint,
     swapAmount,
     swapSlippageBps,
-    swapFeeOnOutput,
+    effectiveSwapFeeOnOutput,
     swapProviderChoice,
     cluster,
     relayUrl,
@@ -4736,7 +4842,7 @@ export function LiveWalletVault({
   const handleClickMaxSwap = async () => {
     if (activeMintNotes.length === 0 || maxSpendableNotePair <= 0n) return
     const mySeq = ++maxSwapSeqRef.current
-    if (!useRelayer || swapFeeOnOutput) {
+    if (!useRelayer || effectiveSwapFeeOnOutput) {
       setQuotingMaxSwap(false)
       setSwapAmount(formatUnitsExact(maxSpendableNotePair, activeMintDecimals))
       return
@@ -5573,6 +5679,9 @@ export function LiveWalletVault({
             : liveTokens.find((t) => t.mint === targetMint) ?? selectedDepositTok)
       const mintInfo = await resolveMintOnChain(targetCluster, targetMint, currentEpoch)
       if (!isSessionActive()) return
+      if (!isNativeSol && mintInfo.unsupportedReason) {
+        throw new Error(mintInfo.unsupportedReason)
+      }
       if (!isNativeSol && mintInfo.transferHookProgram) {
         throw new Error(
           `This Token-2022 mint enforces an active TransferHook program (${shortHash(mintInfo.transferHookProgram, 6, 4)}). Automatic ExtraAccountMetaList resolution is not built into the Web Vault yet; deposit this mint via @audren-xyz/sdk or audren-client with explicit hookAccounts.`,
@@ -8423,18 +8532,18 @@ export function LiveWalletVault({
           atas.some((a) => a.mint !== inMintStr && a.mint !== swapOutMint)
         let needsSwapFeeAtaSetup = false
         const computeSwapOutputCount = (curTotalIn: bigint, curInFee: bigint) => {
-          const inputFee = swapFeeOnOutput ? 0n : curInFee
+          const inputFee = effectiveSwapFeeOnOutput ? 0n : curInFee
           return 1 + (curTotalIn > amountIn + inputFee ? 1 : 0)
         }
 
         const quoteExecFee = async (curOmitNf1: boolean, curOutputCount: number) => {
-          const feeMint = swapFeeOnOutput ? swapOutMint : inMintStr
+          const feeMint = effectiveSwapFeeOnOutput ? swapOutMint : inMintStr
           const fq = await relayClient.getFeeQuote({
             cluster: targetCluster,
             op: 'exec_escrow',
             mint: feeMint,
-            amount: swapFeeOnOutput ? activeQuoteOut : amountIn.toString(),
-            feeOnOutput: swapFeeOnOutput,
+            amount: effectiveSwapFeeOnOutput ? activeQuoteOut : amountIn.toString(),
+            feeOnOutput: effectiveSwapFeeOnOutput,
             outputCount: curOutputCount,
             missingAtaCount: baseMissingAtaCount,
             ...(baseExtraAtaMints.length > 0 ? { extraAtaMints: baseExtraAtaMints } : {}),
@@ -8578,7 +8687,7 @@ export function LiveWalletVault({
         // Economy-mode reconciliation for input-side fee: if quoting 2 outputs (before knowing fee)
         // leaves zero change once fee is deducted, speculatively check 1 output without entering a dead-zone.
         if (
-          !swapFeeOnOutput &&
+          !effectiveSwapFeeOnOutput &&
           economyMode &&
           quotedOutputCount === 2 &&
           totalIn <= amountIn + relayerFeeAmount
@@ -8590,7 +8699,7 @@ export function LiveWalletVault({
           }
         }
 
-        if (!swapFeeOnOutput) {
+        if (!effectiveSwapFeeOnOutput) {
           let quotedOmitNf1 = omitNf1
           for (let pass = 0; pass < 4; pass++) {
             const requiredWithFee = amountIn + relayerFeeAmount
@@ -8673,8 +8782,8 @@ export function LiveWalletVault({
         }
 
         if (relayerFeeAmount > 0n) {
-          const feeMint = swapFeeOnOutput ? swapOutMint : inMintStr
-          const feeTp = swapFeeOnOutput ? outTokenProgram : inTokenProgram
+          const feeMint = effectiveSwapFeeOnOutput ? swapOutMint : inMintStr
+          const feeTp = effectiveSwapFeeOnOutput ? outTokenProgram : inTokenProgram
           const matchedSwapOwner = allowedSwapFeeOwners.find(
             (owner) =>
               deriveAssociatedTokenAddressSync(owner, feeMint, feeTp).address === relayerFeeRecipient,
@@ -8703,7 +8812,7 @@ export function LiveWalletVault({
       const outEscrowAta = deriveAssociatedTokenAddressSync(escrowPda, swapOutMint, outTokenProgram).address
 
       // On-chain ExecViaEscrow forbids EXEC_FLAG_FEE_ON_OUTPUT when relayer_fee_amount == 0
-      const effectiveFeeOnOutput = swapFeeOnOutput && relayerFeeAmount > 0n
+      const effectiveFeeOnOutput = effectiveSwapFeeOnOutput && relayerFeeAmount > 0n
       if (useRelayer && relayerFeeAmount > 0n) {
         const feeMint = effectiveFeeOnOutput ? swapOutMint : inMintStr
         const feeTp = effectiveFeeOnOutput ? outTokenProgram : inTokenProgram
@@ -10621,12 +10730,12 @@ export function LiveWalletVault({
         relayed: false,
         pending: last.pending,
         walletAddress: targetSessionPubkey,
-        walletLabel: `Session B_${targetIdx}`,
+        walletLabel: `Session B${targetIdx}`,
         isSelfDeposit: true,
         isDynamicMemo: true,
         summary: last.pending
-          ? `Zero-dust sweep broadcast (pending confirmation) from Session B_${targetIdx}: +${formatUnits(committedAmount, 9)} SOL`
-          : `Zero-dust sweep from Session B_${targetIdx}: +${formatUnits(committedAmount, 9)} SOL reshielded`,
+          ? `Zero-dust sweep broadcast (pending confirmation) from Session B${targetIdx}: +${formatUnits(committedAmount, 9)} SOL`
+          : `Zero-dust sweep from Session B${targetIdx}: +${formatUnits(committedAmount, 9)} SOL reshielded`,
       })
       void syncVault(keys, targetCluster, store, walletScope)
     } catch (err) {
@@ -11856,7 +11965,7 @@ export function LiveWalletVault({
                 <span className="lv-step-dot">3</span>
                 <div>
                   <span className="lv-step-title">Send, swap, or prove holdings privately</span>
-                  <p>Builds zero-knowledge proofs locally in ~2–3 seconds while your keys never leave your device. Want to verify or try sample proofs with no wallet? Switch to <span className="lv-strong">Verify &amp; try sample proofs</span> above.</p>
+                  <p>Builds zero-knowledge proofs locally in ~4 seconds while your keys never leave your device. Want to verify or try sample proofs with no wallet? Switch to <span className="lv-strong">Verify &amp; try sample proofs</span> above.</p>
                 </div>
               </li>
             </ul>
@@ -12509,7 +12618,11 @@ export function LiveWalletVault({
                         const info = getTokenMeta(mStr)
                         const memoStr = formatPaymentId(n.paymentId)
                         const kindLabel = n.isDynamic
-                          ? 'DeFi / Refund output'
+                          ? n.slotInBundle === 0
+                            ? 'Deposit (fee from amount)'
+                            : n.slotInBundle === 3
+                              ? 'DeFi refund'
+                              : 'DeFi / Swap output'
                           : 'Transfer / Deposit'
                         const k = noteKey(n)
                         return (
@@ -13257,6 +13370,7 @@ export function LiveWalletVault({
                       onChange={(e) => {
                         const nextSrc = e.target.value
                         setDepositSource(nextSrc)
+                        setErrorMsg(null)
                         const nextTok =
                           nextSrc === DEPOSIT_NATIVE_SOL
                             ? undefined
@@ -13292,11 +13406,25 @@ export function LiveWalletVault({
                           <option key={t.ata} value={t.ata}>
                             {t.mint === WSOL_MINT ? 'WSOL (SPL)' : getTokenMeta(t.mint).symbol}
                             {t.tokenProgram === TOKEN_2022_PROGRAM_ID ? ' [Token-2022]' : ' [SPL]'}
+                            {t.unsupportedReason ? ' [Unsupported]' : ''}
                             {duplicateMint ? ` · ${shortHash(t.ata, 4, 4)}` : ''} ({t.uiAmountString} available)
                           </option>
                         )
                       })}
                     </select>
+                    {(() => {
+                      if (depositSource === DEPOSIT_NATIVE_SOL) return null
+                      const selTok =
+                        pubTokens.find((t) => t.ata === depositSource) ??
+                        pubTokens.find((t) => t.mint === depositSource)
+                      if (!selTok?.unsupportedReason) return null
+                      return (
+                        <div className="lv-notice-bar is-warn" role="alert" style={{ marginTop: '6px' }}>
+                          <AlertCircle size={14} style={{ flexShrink: 0 }} />
+                          <span style={{ fontSize: '12.5px' }}>{selTok.unsupportedReason}</span>
+                        </div>
+                      )
+                    })()}
                   </div>
                   <div className="lv-field-block">
                     <div className="lv-receipt-head">
@@ -13329,7 +13457,7 @@ export function LiveWalletVault({
                             }
                           }}
                         >
-                          Max (leaves fee buffer)
+                          {depositSource === DEPOSIT_NATIVE_SOL ? 'Max (leaves fee buffer)' : 'Max'}
                         </button>
                       )}
                     </div>
@@ -13338,7 +13466,10 @@ export function LiveWalletVault({
                       inputMode="decimal"
                       className="lv-input lv-amount-big mono"
                       value={depositAmount}
-                      onChange={(e) => setDepositAmount(e.target.value)}
+                      onChange={(e) => {
+                        setErrorMsg(null)
+                        setDepositAmount(e.target.value)
+                      }}
                       placeholder={depositSource === DEPOSIT_NATIVE_SOL ? 'e.g. 0.05 SOL' : 'Enter token amount'}
                     />
                     {depositAmountError && (
@@ -13388,12 +13519,23 @@ export function LiveWalletVault({
                       type="text"
                       className="lv-input mono"
                       value={depositMemoText}
-                      onChange={(e) => setDepositMemoText(e.target.value)}
+                      onChange={(e) => {
+                        setErrorMsg(null)
+                        setDepositMemoText(e.target.value)
+                      }}
                       placeholder="e.g. INV-1042, Rent, or 0x… hex (optional)"
                     />
                     {depositMemoCheck.error && (
                       <span className="lv-receipt-verdict is-forged">{depositMemoCheck.error}</span>
                     )}
+                    {!depositMemoCheck.error &&
+                      depositSource === DEPOSIT_NATIVE_SOL &&
+                      feeFromAmount &&
+                      depositMemoText.trim().length > 0 && (
+                        <span className="lv-receipt-verdict is-forged">
+                          Static invoice memos cannot be combined with &quot;Deduct note rent from amount&quot;. Clear the memo or uncheck rent deduction in Advanced controls.
+                        </span>
+                      )}
                     {showDepositCustomRecipient && (
                       <>
                         <input
@@ -13504,6 +13646,16 @@ export function LiveWalletVault({
                       poolSoftOrHardPaused ||
                       Boolean(depositAmountError) ||
                       Boolean(depositMemoCheck.error) ||
+                      Boolean(
+                        depositSource === DEPOSIT_NATIVE_SOL &&
+                          feeFromAmount &&
+                          depositMemoText.trim().length > 0,
+                      ) ||
+                      Boolean(
+                        depositSource !== DEPOSIT_NATIVE_SOL &&
+                          (pubTokens.find((t) => t.ata === depositSource) ??
+                            pubTokens.find((t) => t.mint === depositSource))?.unsupportedReason,
+                      ) ||
                       Boolean(depositCustomRecipientError) ||
                       (connected ? mainnetEphemeralGateActive : discovered.length === 0)
                     }
@@ -13926,6 +14078,8 @@ export function LiveWalletVault({
                           activeMintNotes.length === 0 ||
                           !activeMintMeta.decimalsKnown ||
                           !sendRecipientCheck.valid ||
+                          !sendAmount.trim() ||
+                          sendAmount.includes(',') ||
                           Boolean(sendMemoCheck.error) ||
                           Boolean(pendingInvoiceSend && pendingInvoiceSend.cluster === cluster)
                         }
@@ -14151,7 +14305,7 @@ export function LiveWalletVault({
                                 ? swapFeePreview
                                 : null
                             const outputFeeDeduction =
-                              matchingSwapFee && swapFeeOnOutput ? matchingSwapFee.relayerFee : 0n
+                              matchingSwapFee && effectiveSwapFeeOnOutput ? matchingSwapFee.relayerFee : 0n
                             const minAfterRelayerFee =
                               minGuaranteedGross > outputFeeDeduction
                                 ? minGuaranteedGross - outputFeeDeduction
@@ -14191,7 +14345,7 @@ export function LiveWalletVault({
                                   <p className="lv-quote-loading mono">
                                     {matchingSwapFee
                                       ? matchingSwapFee.relayerFee > 0n
-                                        ? `Gateway fee (${swapFeeOnOutput ? 'deducted from output' : 'deducted from input'}): ${formatUnits(matchingSwapFee.relayerFee, matchingSwapFee.feeDecimals)} ${swapFeeOnOutput ? swapOutMeta.symbol : activeMintMeta.symbol}`
+                                        ? `Gateway fee (${effectiveSwapFeeOnOutput ? 'deducted from output' : 'deducted from input'}): ${formatUnits(matchingSwapFee.relayerFee, matchingSwapFee.feeDecimals)} ${effectiveSwapFeeOnOutput ? swapOutMeta.symbol : activeMintMeta.symbol}`
                                         : 'Gateway fee: 0 (sponsored micro-swap)'
                                       : 'Gateway fee preview unavailable; submit will require explicit confirmation if non-zero.'}
                                   </p>
@@ -14256,7 +14410,7 @@ export function LiveWalletVault({
                           if (needsBatchConsolidation) {
                             const swapInputFee =
                               useRelayer &&
-                              !swapFeeOnOutput &&
+                              !effectiveSwapFeeOnOutput &&
                               swapFeePreview &&
                               swapFeePreview.quoteKey === currentSwapQuoteKey &&
                               !swapFeePreview.feeOnOutput
@@ -14343,6 +14497,13 @@ export function LiveWalletVault({
                             for private transfers, or paste a public Solana wallet address here.
                           </p>
                         )}
+                        {withdrawRecipient.trim() &&
+                          !/^(audpq1|aud1)[a-z0-9]{10,}$/i.test(withdrawRecipient.trim()) &&
+                          !isValidSolanaPubkey(withdrawRecipient) && (
+                            <span className="lv-receipt-verdict is-forged">
+                              Enter a valid 32-byte public Solana wallet address (Base58).
+                            </span>
+                          )}
                       </div>
                       <div className="lv-field-block">
                         <div className="lv-receipt-head">
@@ -14435,7 +14596,9 @@ export function LiveWalletVault({
                           activeMintNotes.length === 0 ||
                           !activeMintMeta.decimalsKnown ||
                           !withdrawRecipient.trim() ||
-                          !withdrawAmount.trim()
+                          !isValidSolanaPubkey(withdrawRecipient) ||
+                          !withdrawAmount.trim() ||
+                          withdrawAmount.includes(',')
                         }
                         onClick={() => {
                           if (needsBatchConsolidation) {
@@ -14951,6 +15114,10 @@ export function LiveWalletVault({
                           className="btn-secondary"
                           onClick={() => {
                             setWithdrawRecipient(defiSession.pubkeyBase58)
+                            if (totalShieldedByMint.some(([m]) => m === WSOL_MINT)) {
+                              setSelectedMintStr(WSOL_MINT)
+                              setUnwrapWsol(true)
+                            }
                             setTab('withdraw')
                           }}
                         >
@@ -15071,7 +15238,8 @@ export function LiveWalletVault({
                             <label className="lv-checkbox-card">
                               <input
                                 type="checkbox"
-                                checked={swapFeeOnOutput}
+                                checked={effectiveSwapFeeOnOutput}
+                                disabled={swapFeeOnOutputForcedOff}
                                 onChange={(e) => {
                                   maxSwapSeqRef.current += 1
                                   setQuotingMaxSwap(false)
@@ -15080,7 +15248,11 @@ export function LiveWalletVault({
                               />
                               <div>
                                 <span className="lv-checkbox-title">Pay gateway fee from swap output</span>
-                                <span>Deducts the gateway fee automatically from the tokens you receive instead of your input balance.</span>
+                                <span>
+                                  {swapFeeOnOutputForcedOff
+                                    ? `Active gateway does not settle fees in ${swapOutMeta.symbol}; gateway fee will be paid from ${activeMintMeta.symbol} input instead.`
+                                    : 'Deducts the gateway fee automatically from the tokens you receive instead of your input balance.'}
+                                </span>
                               </div>
                             </label>
                           )}
@@ -15091,7 +15263,7 @@ export function LiveWalletVault({
                         <>
                           {tab !== 'defi' && (
                             <div className="lv-field-block">
-                              <label className="lv-label">UTXO note selection ({activeMintNotes.length} notes for {activeMintMeta.symbol})</label>
+                              <label className="lv-label">UTXO note selection ({activeMintNotes.length} {activeMintNotes.length === 1 ? 'note' : 'notes'} for {activeMintMeta.symbol})</label>
                               <select
                                 className="lv-select mono"
                                 value={manualNoteKey}

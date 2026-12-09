@@ -417,8 +417,11 @@ function formatFriendlyVerificationError(err: unknown, meta?: Mode3TokenMeta | n
         return 'The proven balance is lower than your required minimum threshold.'
       case 'INVALID_PARAMETERS':
       case 'INVALID_FORMAT':
-        if (/expiresAtUnix|requireExpiry/i.test(msg)) {
-          return 'This proof has no expiration time, and "Require non-expired proof" is enabled.'
+        if (/expiresAtUnix|requireExpiry|expiry required/i.test(msg)) {
+          return 'This proof has no expiration time, and "Proof must have an expiration time" is enabled.'
+        }
+        if (/parameters do not match expectation/i.test(msg)) {
+          return 'Proof does not satisfy your custom verifier rules (token, minimum threshold, domain, or challenge mismatch).'
         }
         if (/challenge/i.test(msg)) {
           return 'Invalid challenge format. Enter a 64-character hex string or leave blank.'
@@ -1229,6 +1232,38 @@ export function Mode3HoldingsPanel({
           challenge: fromHex(cleanExpChallenge),
           nowUnix: nowUnixSec(),
           requireExpiry: reqExp,
+        }
+
+        // Surface specific custom-rule mismatches clearly before generic SDK parameter validation
+        if (rawDom.trim() && proof.verifierDomain !== expDomain) {
+          throw new Error(
+            `Verifier domain mismatch: this proof is bound to "${proof.verifierDomain}", not "${expDomain}".`,
+          )
+        }
+        if (rawChal.trim() && proof.challengeHex.toLowerCase() !== cleanExpChallenge.toLowerCase()) {
+          throw new Error(
+            'Challenge mismatch: this proof was generated for a different verification challenge.',
+          )
+        }
+        if (rawMint.trim() && proof.mint !== expMint) {
+          const proofMintMeta = getTokenMeta(proof.mint)
+          throw new Error(
+            `Token mismatch: this proof is for ${proofMintMeta.symbol}, not your required ${meta.symbol}.`,
+          )
+        }
+        if (rawThr.trim() && /^\d{1,20}$/.test(proof.minThreshold.trim())) {
+          const proofThr = BigInt(proof.minThreshold.trim())
+          const reqThr = BigInt(expThresholdBase.trim())
+          if (proofThr < reqThr) {
+            if (meta.decimalsKnown !== false) {
+              throw new Error(
+                `Proof only proves ${formatThresholdLabel(proofThr, meta)}, which is below your required ${formatBaseUnits(reqThr, meta.decimals)} ${meta.symbol}.`,
+              )
+            }
+            throw new Error(
+              `Proof only proves >= ${proofThr.toString()} base units, which is below your required ${reqThr.toString()} base units.`,
+            )
+          }
         }
 
         const summary = verifyThresholdBalanceProofCrypto(proof, expectation)

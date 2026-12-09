@@ -24,6 +24,7 @@ import {
   type Instruction,
 } from '@solana/kit'
 import { ed25519 } from '@noble/curves/ed25519.js'
+import { sha256 } from '@noble/hashes/sha2.js'
 import { getWallets } from '@wallet-standard/app'
 import { SOLANA_DEVNET_CHAIN, SOLANA_MAINNET_CHAIN } from '@solana/wallet-standard-chains'
 import {
@@ -75,12 +76,159 @@ const COMPUTE_BUDGET_PROGRAM_ID_STR = 'ComputeBudget1111111111111111111111111111
 const COMPUTE_BUDGET_PROGRAM_ID = base58Decode(COMPUTE_BUDGET_PROGRAM_ID_STR)
 /** Official Phantom / Blowfish Lighthouse read-only state assertion program on Solana. */
 const LIGHTHOUSE_PROGRAM_ID_STR = 'L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95'
+const LIGHTHOUSE_PROGRAM_ID_BYTES = base58Decode(LIGHTHOUSE_PROGRAM_ID_STR)
+const SYSTEM_PROGRAM_ID_STR = '11111111111111111111111111111111'
+const LIGHTHOUSE_MEMORY_SEED = utf8('memory')
+const SOLANA_PDA_MARKER = utf8('ProgramDerivedAddress')
 const MAX_WALLET_PRIORITY_MICRO_LAMPORTS_PER_CU = 50_000_000n
 /** Hard cap on total wallet-added priority fee (0.005 SOL) to block priority-fee drain attacks. */
 const MAX_WALLET_PRIORITY_FEE_LAMPORTS = 5_000_000n
 const MAX_WALLET_LIGHTHOUSE_IXS = 24
 const MIN_WALLET_SOLANA_CU_LIMIT = 10_000
 const MAX_SOLANA_CU_LIMIT = 1_400_000
+
+/**
+ * Derive a Lighthouse temporary memory PDA (`create_program_address(["memory", payer, [id], [bump]], LIGHTHOUSE)`).
+ * Returns `null` if the hash falls on the Ed25519 curve (invalid Solana PDA).
+ */
+function deriveLighthouseMemoryPda(
+  payerB58: string,
+  memoryId: number,
+  memoryBump: number,
+): string | null {
+  try {
+    const payerBytes = base58Decode(payerB58)
+    if (payerBytes.byteLength !== 32) return null
+    const preimage = concatBytes(
+      LIGHTHOUSE_MEMORY_SEED,
+      payerBytes,
+      new Uint8Array([memoryId & 0xff]),
+      new Uint8Array([memoryBump & 0xff]),
+      LIGHTHOUSE_PROGRAM_ID_BYTES,
+      SOLANA_PDA_MARKER,
+    )
+    const candidate = sha256(preimage)
+    try {
+      ed25519.Point.fromBytes(candidate)
+      return null
+    } catch {
+      return base58Encode(candidate)
+    }
+  } catch {
+    return null
+  }
+}
+
+interface LighthouseMemoryTracker {
+  opened: Set<string>
+  closed: Set<string>
+}
+
+function validateWalletLighthouseInstruction(params: {
+  data: Uint8Array
+  accs: ReadonlyArray<{ key: string; isSigner: boolean; isWritable: boolean }>
+  expectedFeePayer: string
+  expWritableKeys: ReadonlySet<string>
+  expSignerKeys: ReadonlySet<string>
+  tracker: LighthouseMemoryTracker
+}): { ok: true } | { ok: false; reason: string } {
+  const { data, accs, expectedFeePayer, expWritableKeys, expSignerKeys, tracker } = params
+  if (data.byteLength === 0) {
+    return { ok: false, reason: 'empty Lighthouse guard instruction added by wallet' }
+  }
+  const op = data[0]!
+  const feePayerKey = `pubkey:${expectedFeePayer}`
+  const lighthouseKey = `pubkey:${LIGHTHOUSE_PROGRAM_ID_STR}`
+  const systemKey = `pubkey:${SYSTEM_PROGRAM_ID_STR}`
+
+  // Lighthouse MemoryWrite (opcode 0): snapshots pre-swap state into a fee-payer-derived
+  // temporary Lighthouse memory PDA (must be paired with a matching MemoryClose back to feePayer).
+  if (op === 0) {
+    if (data.byteLength < 4 || accs.length < 4 || accs.length > 5) {
+      return { ok: false, reason: 'malformed Lighthouse MemoryWrite guard instruction' }
+    }
+    const memPda = deriveLighthouseMemoryPda(expectedFeePayer, data[1]!, data[2]!)
+    if (!memPda) {
+      return { ok: false, reason: 'invalid Lighthouse MemoryWrite PDA derivation' }
+    }
+    const memKey = `pubkey:${memPda}`
+    const [lhAcc, sysAcc, payerAcc, memAcc, srcAcc] = accs
+    if (
+      lhAcc!.key !== lighthouseKey ||
+      lhAcc!.isWritable ||
+      lhAcc!.isSigner ||
+      sysAcc!.key !== systemKey ||
+      sysAcc!.isWritable ||
+      sysAcc!.isSigner ||
+      payerAcc!.key !== feePayerKey ||
+      !payerAcc!.isWritable ||
+      !payerAcc!.isSigner ||
+      memAcc!.key !== memKey ||
+      !memAcc!.isWritable ||
+      memAcc!.isSigner ||
+      expWritableKeys.has(memKey)
+    ) {
+      return { ok: false, reason: 'disallowed Lighthouse MemoryWrite account layout' }
+    }
+    if (srcAcc) {
+      if (srcAcc.isWritable && !expWritableKeys.has(srcAcc.key)) {
+        return { ok: false, reason: 'Lighthouse MemoryWrite promoted an unexpected writable source account' }
+      }
+      if (srcAcc.isSigner && !expSignerKeys.has(srcAcc.key)) {
+        return { ok: false, reason: 'Lighthouse MemoryWrite added an unexpected signer account' }
+      }
+    }
+    tracker.opened.add(memKey)
+    return { ok: true }
+  }
+
+  // Lighthouse MemoryClose (opcode 1): closes a temporary Lighthouse memory PDA opened in
+  // this transaction and refunds 100% of rent lamports back to expectedFeePayer.
+  if (op === 1) {
+    if (data.byteLength !== 3 || accs.length !== 3) {
+      return { ok: false, reason: 'malformed Lighthouse MemoryClose guard instruction' }
+    }
+    const memPda = deriveLighthouseMemoryPda(expectedFeePayer, data[1]!, data[2]!)
+    if (!memPda) {
+      return { ok: false, reason: 'invalid Lighthouse MemoryClose PDA derivation' }
+    }
+    const memKey = `pubkey:${memPda}`
+    const [lhAcc, payerAcc, memAcc] = accs
+    if (
+      lhAcc!.key !== lighthouseKey ||
+      lhAcc!.isWritable ||
+      lhAcc!.isSigner ||
+      payerAcc!.key !== feePayerKey ||
+      !payerAcc!.isWritable ||
+      !payerAcc!.isSigner ||
+      memAcc!.key !== memKey ||
+      !memAcc!.isWritable ||
+      memAcc!.isSigner ||
+      !tracker.opened.has(memKey)
+    ) {
+      return { ok: false, reason: 'disallowed Lighthouse MemoryClose account layout' }
+    }
+    tracker.closed.add(memKey)
+    return { ok: true }
+  }
+
+  // Standard read-only Lighthouse assertion guards (opcodes >= 2, including AssertAccountDelta)
+  for (const a of accs) {
+    if (a.isWritable && !expWritableKeys.has(a.key) && !tracker.opened.has(a.key)) {
+      return {
+        ok: false,
+        reason: 'Lighthouse guard instruction promoted an unexpected account to writable',
+      }
+    }
+    if (a.isSigner && !expSignerKeys.has(a.key)) {
+      return {
+        ok: false,
+        reason: 'Lighthouse guard instruction added an unexpected signer account',
+      }
+    }
+  }
+  return { ok: true }
+}
 
 /**
  * Extract a clean human-readable message from any Wallet Standard / browser wallet error
@@ -709,22 +857,24 @@ export function verifySignedTransactionMessageIntegrity(
     }))
     let matchedIdx = 0
     let lighthouseCount = 0
+    const lighthouseMem: LighthouseMemoryTracker = { opened: new Set(), closed: new Set() }
     for (const ix of actV1.instructions) {
       const prog = actV1.accounts[ix.programIdx]!
       const accs = ix.accountIndices.map((idx) => actV1.accounts[idx]!)
       if (prog.key === `pubkey:${LIGHTHOUSE_PROGRAM_ID_STR}`) {
         lighthouseCount += 1
-        if (lighthouseCount > MAX_WALLET_LIGHTHOUSE_IXS || ix.data.byteLength === 0 || ix.data[0]! < 2) {
-          return { ok: false, reason: 'disallowed Lighthouse guard instruction in v1 transaction' }
+        if (lighthouseCount > MAX_WALLET_LIGHTHOUSE_IXS) {
+          return { ok: false, reason: 'too many Lighthouse guard instructions in v1 transaction' }
         }
-        for (const a of accs) {
-          if (a.isWritable && !expWritableKeys.has(a.key)) {
-            return { ok: false, reason: 'Lighthouse promoted an unexpected writable account' }
-          }
-          if (a.isSigner && !expSignerKeys.has(a.key)) {
-            return { ok: false, reason: 'Lighthouse added an unexpected signer account' }
-          }
-        }
+        const lhVerdict = validateWalletLighthouseInstruction({
+          data: ix.data,
+          accs,
+          expectedFeePayer,
+          expWritableKeys,
+          expSignerKeys,
+          tracker: lighthouseMem,
+        })
+        if (!lhVerdict.ok) return lhVerdict
         continue
       }
       const nextExp = expCore[matchedIdx]
@@ -749,6 +899,11 @@ export function verifySignedTransactionMessageIntegrity(
     }
     if (matchedIdx !== expCore.length) {
       return { ok: false, reason: 'one or more v1 core instructions were removed by wallet' }
+    }
+    for (const openedPda of lighthouseMem.opened) {
+      if (!lighthouseMem.closed.has(openedPda)) {
+        return { ok: false, reason: 'Lighthouse MemoryWrite PDA in v1 transaction was not closed back to fee payer' }
+      }
     }
     return { ok: true }
   }
@@ -841,6 +996,7 @@ export function verifySignedTransactionMessageIntegrity(
 
   let matchedCoreIdx = 0
   let lighthouseCount = 0
+  const lighthouseMemV0: LighthouseMemoryTracker = { opened: new Set(), closed: new Set() }
   let computeBudgetCount = 0
   const seenComputeTags = new Set<number>()
   let actualCuLimit: number | null = null
@@ -883,31 +1039,15 @@ export function verifySignedTransactionMessageIntegrity(
           reason: `too many Lighthouse guard instructions added by wallet (${lighthouseCount} > ${MAX_WALLET_LIGHTHOUSE_IXS})`,
         }
       }
-      if (data.byteLength === 0) {
-        return { ok: false, reason: 'empty Lighthouse guard instruction added by wallet' }
-      }
-      // Lighthouse opcodes 0 (MemoryWrite) and 1 (MemoryClose) allocate/write rent-bearing PDA
-      // memory; only read-only assertion opcodes (>= 2) are safe wallet-injected guards.
-      if (data[0]! < 2) {
-        return {
-          ok: false,
-          reason: `disallowed stateful Lighthouse opcode ${data[0]} added by wallet`,
-        }
-      }
-      for (const a of accs) {
-        if (a.isWritable && !expWritableKeys.has(a.key)) {
-          return {
-            ok: false,
-            reason: 'Lighthouse guard instruction promoted an unexpected account to writable',
-          }
-        }
-        if (a.isSigner && !expSignerKeys.has(a.key)) {
-          return {
-            ok: false,
-            reason: 'Lighthouse guard instruction added an unexpected signer account',
-          }
-        }
-      }
+      const lhVerdict = validateWalletLighthouseInstruction({
+        data,
+        accs,
+        expectedFeePayer,
+        expWritableKeys,
+        expSignerKeys,
+        tracker: lighthouseMemV0,
+      })
+      if (!lhVerdict.ok) return lhVerdict
       continue
     }
 
@@ -944,6 +1084,11 @@ export function verifySignedTransactionMessageIntegrity(
 
   if (matchedCoreIdx !== expCoreIxs.length) {
     return { ok: false, reason: 'one or more core instructions were removed by wallet' }
+  }
+  for (const openedPda of lighthouseMemV0.opened) {
+    if (!lighthouseMemV0.closed.has(openedPda)) {
+      return { ok: false, reason: 'Lighthouse MemoryWrite PDA was not closed back to fee payer' }
+    }
   }
   if (actualCuPriceMicroLamports > 0n) {
     const defaultRuntimeCu = Math.min(MAX_SOLANA_CU_LIMIT, actual.instructions.length * 200_000)

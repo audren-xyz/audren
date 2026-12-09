@@ -1837,6 +1837,89 @@ async function main() {
       throw new Error(`Expected Phantom ComputeBudget+Lighthouse tx pass, got: ${phantomOk.reason}`)
     }
 
+    // Phantom Blowfish/Lighthouse MemoryWrite (0) + AssertAccountDelta (4) + MemoryClose (1) closed pair
+    {
+      const { sha256: sha256Audit } = await import('@noble/hashes/sha2.js')
+      const { ed25519: ed25519Audit } = await import('@noble/curves/ed25519.js')
+      const lhProgBytes = base58Decode('L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95')
+      const sysProgBytes = base58Decode('11111111111111111111111111111111')
+      const payerBytes = base58Decode(testFeePayer)
+      let memBump = 255
+      let memPdaBytes: Uint8Array | null = null
+      const memSeed = new TextEncoder().encode('memory')
+      const pdaMarker = new TextEncoder().encode('ProgramDerivedAddress')
+      for (let b = 255; b >= 0; b--) {
+        const pre = new Uint8Array(memSeed.byteLength + 32 + 2 + 32 + pdaMarker.byteLength)
+        let o = 0
+        pre.set(memSeed, o); o += memSeed.byteLength
+        pre.set(payerBytes, o); o += 32
+        pre[o++] = 0
+        pre[o++] = b
+        pre.set(lhProgBytes, o); o += 32
+        pre.set(pdaMarker, o)
+        const cand = sha256Audit(pre)
+        let onCurve = false
+        try { ed25519Audit.Point.fromBytes(cand); onCurve = true } catch { onCurve = false }
+        if (!onCurve) { memBump = b; memPdaBytes = cand; break }
+      }
+      if (!memPdaBytes) throw new Error('Failed to derive Lighthouse test memory PDA')
+      const memWriteIx = {
+        programId: lhProgBytes,
+        accounts: [
+          { pubkey: lhProgBytes, isSigner: false, isWritable: false },
+          { pubkey: sysProgBytes, isSigner: false, isWritable: false },
+          { pubkey: payerBytes, isSigner: true, isWritable: true },
+          { pubkey: memPdaBytes, isSigner: false, isWritable: true },
+          { pubkey: payerBytes, isSigner: false, isWritable: false },
+        ],
+        data: new Uint8Array([0, 0, memBump, 0, 1, 0]),
+      }
+      const assertDeltaIx = {
+        programId: lhProgBytes,
+        accounts: [
+          { pubkey: payerBytes, isSigner: false, isWritable: false },
+          { pubkey: memPdaBytes, isSigner: false, isWritable: false },
+        ],
+        data: new Uint8Array([4, 0, 0, 1]),
+      }
+      const memCloseIx = {
+        programId: lhProgBytes,
+        accounts: [
+          { pubkey: lhProgBytes, isSigner: false, isWritable: false },
+          { pubkey: payerBytes, isSigner: true, isWritable: true },
+          { pubkey: memPdaBytes, isSigner: false, isWritable: true },
+        ],
+        data: new Uint8Array([1, 0, memBump]),
+      }
+      const pairedWire = compileKitV0Transaction({
+        feePayer: testFeePayer,
+        recentBlockhash: '11111111111111111111111111111111',
+        lastValidBlockHeight: 1n,
+        instructions: [memWriteIx, testDepIx, assertDeltaIx, memCloseIx],
+        computeUnitLimit: CU_LIMIT_DEPOSIT + 60_000,
+        priorityMicroLamportsPerCu: 50_000n,
+        lookupTables: getPool0LookupTable('mainnet'),
+      })
+      const pairedRes = verifySignedTransactionMessageIntegrity(expectedMsg, extractMsg(pairedWire), testFeePayer)
+      if (!pairedRes.ok) {
+        throw new Error(`Expected paired Lighthouse MemoryWrite+MemoryClose pass, got: ${pairedRes.reason}`)
+      }
+      // Unclosed MemoryWrite without MemoryClose must be rejected
+      const unclosedWire = compileKitV0Transaction({
+        feePayer: testFeePayer,
+        recentBlockhash: '11111111111111111111111111111111',
+        lastValidBlockHeight: 1n,
+        instructions: [memWriteIx, testDepIx, assertDeltaIx],
+        computeUnitLimit: CU_LIMIT_DEPOSIT + 60_000,
+        priorityMicroLamportsPerCu: 50_000n,
+        lookupTables: getPool0LookupTable('mainnet'),
+      })
+      const unclosedRes = verifySignedTransactionMessageIntegrity(expectedMsg, extractMsg(unclosedWire), testFeePayer)
+      if (unclosedRes.ok) {
+        throw new Error('Expected unclosed Lighthouse MemoryWrite without MemoryClose to be rejected')
+      }
+    }
+
     // Malicious extra SystemProgram instruction must be rejected
     const rogueSysIx = {
       programId: base58Decode('11111111111111111111111111111111'),
