@@ -802,7 +802,8 @@ export interface AutoOpenPageTarget {
 
 /**
  * Plan zero-crank idempotent `OpenPage` (`0x11`) targets across all 6 unified v2 page kinds at
- * exact rollover (mandatory) and `>= 90%` lookahead (proactive, `maxPayerDeficit = 0n`).
+ * exact rollover (mandatory) and per-kind on-chain lookahead thresholds (`286/318` bundle &
+ * subroot, `47/53` sibling, `72/80` memo, `540/600` nullifier, `6/9` KEM; `maxPayerDeficit = 0n`).
  */
 export function planAutoOpenPages(params: {
   programId?: string | Uint8Array;

@@ -292,18 +292,57 @@ function removeLocalStorageIfUnchangedOrOlder(
   }
 }
 
+function clearSeqStorageKey(key: string): string {
+  return `${key}:clearSeq`
+}
+
+async function readIdbClearSeq(key: string): Promise<number | null> {
+  const db = await openVaultDb()
+  if (!db) return null
+  try {
+    return await new Promise<number>((resolve) => {
+      let seq = 0
+      let settled = false
+      const finish = () => {
+        if (settled) return
+        settled = true
+        resolve(seq)
+      }
+      try {
+        const tx = db.transaction(IDB_STORE, 'readonly')
+        const req = tx.objectStore(IDB_STORE).get(clearSeqStorageKey(key))
+        req.onsuccess = () => {
+          seq = parseClearClockValue(req.result)
+        }
+        tx.oncomplete = finish
+        tx.onerror = finish
+        tx.onabort = finish
+      } catch {
+        finish()
+      }
+    })
+  } finally {
+    try {
+      db.close()
+    } catch {
+      // ignore
+    }
+  }
+}
+
 async function readIdbRawWithClearClock(
   db: IDBDatabase,
   key: string,
-): Promise<{ value: string | null; clearClock: number }> {
-  return await new Promise<{ value: string | null; clearClock: number }>((resolve) => {
+): Promise<{ value: string | null; clearClock: number; clearSeq: number }> {
+  return await new Promise<{ value: string | null; clearClock: number; clearSeq: number }>((resolve) => {
     let result: string | null = null
     let clearClock = 0
+    let clearSeq = 0
     let settled = false
     const finish = () => {
       if (settled) return
       settled = true
-      resolve({ value: result, clearClock })
+      resolve({ value: result, clearClock, clearSeq })
     }
     try {
       const tx = db.transaction(IDB_STORE, 'readonly')
@@ -315,6 +354,10 @@ async function readIdbRawWithClearClock(
       const ccReq = store.get(clearClockStorageKey(key))
       ccReq.onsuccess = () => {
         clearClock = parseClearClockValue(ccReq.result)
+      }
+      const csReq = store.get(clearSeqStorageKey(key))
+      csReq.onsuccess = () => {
+        clearSeq = parseClearClockValue(csReq.result)
       }
       tx.oncomplete = finish
       tx.onerror = finish
@@ -352,10 +395,12 @@ async function idbGet(key: string): Promise<string | null> {
   }
   let idbVal: string | null = null
   let idbClearClock = 0
+  let idbClearSeq = 0
   try {
     const read = await readIdbRawWithClearClock(db, key)
     idbVal = read.value
     idbClearClock = read.clearClock
+    idbClearSeq = read.clearSeq
   } finally {
     try {
       db.close()
@@ -418,7 +463,11 @@ async function idbGet(key: string): Promise<string | null> {
     if (compareEnvelopeOrder(fallbackOrder, idbOrder) > 0) {
       let mig: IdbSetResult = { status: 'failed' }
       try {
-        mig = await idbSet(key, fallbackVal, { preserveRevision: true, clearEpoch: clearEpochAtStart })
+        mig = await idbSet(key, fallbackVal, {
+          preserveRevision: true,
+          clearEpoch: clearEpochAtStart,
+          expectedClearSeq: idbClearSeq,
+        })
       } catch {
         // Leave localStorage untouched and reread below
       }
@@ -431,7 +480,11 @@ async function idbGet(key: string): Promise<string | null> {
   if (fallbackVal !== null) {
     let mig: IdbSetResult = { status: 'failed' }
     try {
-      mig = await idbSet(key, fallbackVal, { preserveRevision: true, clearEpoch: clearEpochAtStart })
+      mig = await idbSet(key, fallbackVal, {
+        preserveRevision: true,
+        clearEpoch: clearEpochAtStart,
+        expectedClearSeq: idbClearSeq,
+      })
     } catch {
       // Leave localStorage untouched and reread below
     }
@@ -452,6 +505,7 @@ async function idbSet(
   options?: {
     preserveRevision?: boolean
     clearEpoch?: number
+    expectedClearSeq?: number | null
     walletClearKey?: string
     walletClearGen?: number
     saveSlot?: string
@@ -537,14 +591,20 @@ async function idbSet(
       try {
         const tx = db.transaction(IDB_STORE, 'readwrite')
         const store = tx.objectStore(IDB_STORE)
-        // Claude R7 L2 / Codex R7 #5 & #6 / Codex R10 #8 / Codex R11 #6: Read current IndexedDB
-        // state AND cross-tab clear watermark atomically inside the SAME readwrite transaction so
-        // a delayed save from another tab can NEVER overwrite a newer snapshot or resurrect data
-        // after a completed Clear.
+        // Claude R7 L2 / Codex R7 #5 & #6 / Codex R10 #8 / Codex R11 #6 / Codex R12 #14: Read
+        // current IndexedDB state, cross-tab clear watermark, AND clock-independent atomic IndexedDB
+        // clear sequence (`clearSeq`) inside the SAME readwrite transaction so a delayed save from
+        // another tab can NEVER overwrite a newer snapshot or resurrect data after a completed Clear
+        // — even when `localStorage` is disabled and tab clocks differ.
         const ccReq = store.get(clearClockStorageKey(key))
         let idbClearClock = 0
         ccReq.onsuccess = () => {
           idbClearClock = parseClearClockValue(ccReq.result)
+        }
+        const csReq = store.get(clearSeqStorageKey(key))
+        let idbClearSeq = 0
+        csReq.onsuccess = () => {
+          idbClearSeq = parseClearClockValue(csReq.result)
         }
         const getReq = store.get(key)
         getReq.onsuccess = () => {
@@ -552,6 +612,9 @@ async function idbSet(
           if (effectiveClear > 0) writePersistedClearClock(key, effectiveClear)
           if (
             isStaleClear() ||
+            (options?.expectedClearSeq !== undefined &&
+              options.expectedClearSeq !== null &&
+              idbClearSeq !== options.expectedClearSeq) ||
             (writtenOrder.savedAtMs > 0 && effectiveClear > 0 && writtenOrder.savedAtMs <= effectiveClear)
           ) {
             outcome = { status: 'cleared' }
@@ -752,6 +815,11 @@ async function idbDelete(key: string): Promise<ClearCacheResult> {
         ccReq.onsuccess = () => {
           const prev = parseClearClockValue(ccReq.result)
           store.put(Math.max(prev, clearedAtMs), clearClockStorageKey(key))
+        }
+        const csReq = store.get(clearSeqStorageKey(key))
+        csReq.onsuccess = () => {
+          const prevSeq = parseClearClockValue(csReq.result)
+          store.put(prevSeq + 1, clearSeqStorageKey(key))
         }
         tx.oncomplete = done
         tx.onerror = () => fail(tx.error ?? new Error('IndexedDB delete transaction failed'))
@@ -1121,11 +1189,14 @@ export async function saveEncryptedMintMeta(
     (walletClearGenByScope.get(wClearKey) ?? 0) !== wClearGen ||
     (saveSeqBySlot.get(saveSlot) ?? 0) !== mySaveSeq
   try {
-    const payload = await encryptMintMetaEnvelope(keys, cluster, poolId, meta)
-    if (isSuperseded()) return
     const key = await mintMetaKey(keys.spendPkBytes, cluster, poolId, walletScope)
     if (isSuperseded()) return
+    const expectedClearSeq = await readIdbClearSeq(key)
+    if (isSuperseded()) return
+    const payload = await encryptMintMetaEnvelope(keys, cluster, poolId, meta)
+    if (isSuperseded()) return
     await idbSet(key, payload, {
+      expectedClearSeq,
       walletClearKey: wClearKey,
       walletClearGen: wClearGen,
       saveSlot,
@@ -1153,11 +1224,14 @@ export async function saveEncryptedCompactStore(
     (walletClearGenByScope.get(wClearKey) ?? 0) !== wClearGen ||
     (saveSeqBySlot.get(saveSlot) ?? 0) !== mySaveSeq
   try {
-    const payload = await encryptCompactStoreEnvelope(keys, cluster, poolId, JSON.stringify(store.toJSON()))
-    if (isSuperseded()) return
     const hashedKey = await hashedStoreKey(cluster, poolId, keys.spendPkBytes, walletScope)
     if (isSuperseded()) return
+    const expectedClearSeq = await readIdbClearSeq(hashedKey)
+    if (isSuperseded()) return
+    const payload = await encryptCompactStoreEnvelope(keys, cluster, poolId, JSON.stringify(store.toJSON()))
+    if (isSuperseded()) return
     await idbSet(hashedKey, payload, {
+      expectedClearSeq,
       walletClearKey: wClearKey,
       walletClearGen: wClearGen,
       saveSlot,

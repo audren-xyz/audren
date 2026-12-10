@@ -567,9 +567,9 @@ export interface RelaySubmitRequest {
 }
 
 export interface RelaySubmitResponse {
-  ok?: boolean;
+  ok: true;
   /** `'confirmed'` on HTTP 200; `'sent_unconfirmed'` on HTTP 202 when broadcast confirmation timed out or upstream transport returned an ambiguous result (tx may still land or expire). */
-  status?: 'confirmed' | 'sent_unconfirmed';
+  status: 'confirmed' | 'sent_unconfirmed';
   signature: string;
   cluster: RelayCluster;
   relayerPubkey: string;

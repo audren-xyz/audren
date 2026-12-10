@@ -407,6 +407,47 @@ async function getRentExemptFloor(dataLen) {
   return raw === 0n ? 1n : raw;
 }
 
+const FEATURE_GATE_PROGRAM_ID = 'Feature111111111111111111111111111111111111';
+// Canonical Agave v4.5.0 SIMD-0437 rent-reduction feature gates (lamports per byte-2yr).
+const SIMD_0437_TIERS = [
+  { lpb: 6_333n, pubkey: '4a6f7o7iTcA8hRDCrPLkSatnt5Ykxiu36wo5p1Tt12wC' },
+  { lpb: 5_080n, pubkey: '61BtM7BkDEE8Yq5fskEVAQT9mYA8qCejJWoLe5apqg81' },
+  { lpb: 2_575n, pubkey: 'rntCigrTppP5JdZz7K8TyN9sMzLdAcXp8SejYpVpX6D' },
+  { lpb: 1_322n, pubkey: '4FHGMQnBFgEQWE9YVqPQq1gdNUNJGWUC2xkHRgaiQGx6' },
+];
+const BASELINE_RENT_LPB = 6_960n;
+
+async function makeSlotRentFloorResolver(txSlot) {
+  const res = await rpc('getMultipleAccounts', [
+    SIMD_0437_TIERS.map((t) => t.pubkey),
+    { encoding: 'base64', commitment: 'finalized' },
+  ]);
+  const vals = res?.value ?? [];
+  let slotLpb = BASELINE_RENT_LPB;
+  let hasLaterActivation = false;
+  for (let i = 0; i < SIMD_0437_TIERS.length; i++) {
+    const acc = vals[i];
+    if (acc && acc.owner === FEATURE_GATE_PROGRAM_ID && acc.data?.[0]) {
+      const raw = Buffer.from(acc.data[0], 'base64');
+      if (raw.length >= 9 && raw[0] === 1) {
+        const activatedAt = raw.readBigUInt64LE(1);
+        if (activatedAt <= txSlot) {
+          if (SIMD_0437_TIERS[i].lpb < slotLpb) slotLpb = SIMD_0437_TIERS[i].lpb;
+        } else {
+          hasLaterActivation = true;
+        }
+      }
+    }
+  }
+  if (!hasLaterActivation) {
+    return async (dataLen) => await getRentExemptFloor(dataLen);
+  }
+  return async (dataLen) => {
+    const calc = (BigInt(dataLen) + 128n) * slotLpb;
+    return calc === 0n ? 1n : calc;
+  };
+}
+
 async function verifyFinalizedWithdrawalReceipt(
   txSig,
   vaultWsolAta,
@@ -486,9 +527,13 @@ async function verifyFinalizedWithdrawalReceipt(
     );
   }
 
-  // Pin every rent-bearing account individually against live SysvarRent so no rent sink can mask a payout reduction.
+  // Pin every rent-bearing account individually against the exact consensus SysvarRent floor at
+  // `tx.slot` (resolved via on-chain SIMD-0437 Feature11111... activation slots so both historical
+  // pre-activation receipts and live runs crossing a rent activation verify cleanly).
   // Supports both brand-new (preBalance === 0) and prefunded System-owned empty PDAs (charging exact deficit).
-  const expectedNfRent = await getRentExemptFloor(0);
+  const txSlot = toExactBigInt(tx.slot, 'tx.slot');
+  const rentFloorAtSlot = await makeSlotRentFloorResolver(txSlot);
+  const expectedNfRent = await rentFloorAtSlot(0);
   const expectedNfDeficit = preBalances[nf0Idx] < expectedNfRent ? expectedNfRent - preBalances[nf0Idx] : 0n;
   if (postBalances[nf0Idx] !== preBalances[nf0Idx] + expectedNfDeficit) {
     throw new Error(
@@ -508,7 +553,7 @@ async function verifyFinalizedWithdrawalReceipt(
     if (pDelta === 0n) continue; // idempotent no-op OpenPage
     const pageAcc = await getAccountRaw(pagePda, 'finalized');
     if (!pageAcc) throw new Error(`${label}: created OpenPage PDA ${pagePda} not found finalized on-chain`);
-    const expectedPageRent = await getRentExemptFloor(pageAcc.data.length);
+    const expectedPageRent = await rentFloorAtSlot(pageAcc.data.length);
     const expectedPageDeficit = preBalances[pIdx] < expectedPageRent ? expectedPageRent - preBalances[pIdx] : 0n;
     if (postBalances[pIdx] !== preBalances[pIdx] + expectedPageDeficit) {
       throw new Error(
@@ -518,24 +563,23 @@ async function verifyFinalizedWithdrawalReceipt(
     createdPagesRentSum += expectedPageDeficit;
   }
 
-  // Canonical RentVault fee bounds matching program/src/custody.rs (`NF_PER_PAGE = 600`, target_balance & PoolState.nf_rent_fee).
+  // Canonical RentVault fee bounds matching program/src/custody.rs:982-991 (`NF_PER_PAGE = 600` &
+  // target_balance at `tx.slot`). Bound by the immutable protocol cap `livePerNf` at `tx.slot` so
+  // later legal governance adjustments to `PoolState.nf_rent_fee` never reject historical receipts.
   const rentVaultPda = deriveRentVaultPdaSync(0, PROGRAM_ID).address;
   const rvIdx = keys.indexOf(rentVaultPda);
   const rvPre = rvIdx >= 0 ? preBalances[rvIdx] : 0n;
   const rvDelta = rvIdx >= 0 ? postBalances[rvIdx] - rvPre : 0n;
-  const poolAcc = await getAccountRaw(derivePoolPdaSync(0, PROGRAM_ID).address, 'finalized');
-  if (!poolAcc) throw new Error(`${label}: PoolState(0) not found finalized on-chain`);
-  const poolCfg = decodePoolState(poolAcc.data);
   const [minVaultRent, page10kRent, memoPageRent, kemPageRent, nfPageRent] = await Promise.all([
-    getRentExemptFloor(16),
-    getRentExemptFloor(10_240),
-    getRentExemptFloor(9_824),
-    getRentExemptFloor(10_144),
-    getRentExemptFloor(NF_PAGE_LEN),
+    rentFloorAtSlot(16),
+    rentFloorAtSlot(10_240),
+    rentFloorAtSlot(9_824),
+    rentFloorAtSlot(10_144),
+    rentFloorAtSlot(NF_PAGE_LEN),
   ]);
   const rentVaultTarget = minVaultRent + page10kRent * 3n + memoPageRent + kemPageRent + nfPageRent;
   const livePerNf = (nfPageRent + 599n) / 600n;
-  const nfUnitCap = poolCfg.nfRentFee < livePerNf ? poolCfg.nfRentFee : livePerNf;
+  const nfUnitCap = livePerNf;
   const nf1AllZero = wdIx.rawData.subarray(236, 268).every((b) => b === 0);
   const numNfs = nf1AllZero ? 1n : 2n;
   const maxRvDeficitAfterPages =
@@ -790,13 +834,12 @@ const PAGE_DATA_LEN_BY_KIND = {
   [OPEN_PAGE_KIND_NULLIFIER]: NF_PAGE_LEN,
 };
 const RENT_VAULT_SENTINEL_DATA_LEN = 16;
-const rentExemptCache = new Map();
 
-// Codex R10 #28: Compute exact Solana Rent sysvar minimum balance per page data length
-// (matching on-chain `Rent::get().minimum_balance(data_len)` to the lamport, e.g. 72,161,280
-// lamports for 10,240-byte pages) instead of hardcoded overestimates that skip funded rollovers.
-async function getRentExemptLamports(dataLen) {
-  if (rentExemptCache.has(dataLen)) return rentExemptCache.get(dataLen);
+// Codex R10 #28 + R12 #3: Query exact live Solana Rent sysvar minimum balance per page data length
+// (never retaining a process-lifetime cached rent rate across a SIMD-0437 activation boundary).
+// Pass an optional per-call `batchCache` map to deduplicate identical sizes within one planning step.
+async function getRentExemptLamports(dataLen, batchCache = null) {
+  if (batchCache && batchCache.has(dataLen)) return batchCache.get(dataLen);
   try {
     const res = await rpc('getMinimumBalanceForRentExemption', [dataLen, { commitment: 'confirmed' }]);
     let lamports = null;
@@ -809,8 +852,7 @@ async function getRentExemptLamports(dataLen) {
       // Match on-chain `program/src/lib.rs:659` zero-rent 1-lamport floor so zero-rent clusters
       // never misclassify a valid `0` RPC response as a failure and fall back to 6,960 lpb.
       const effective = lamports === 0n ? 1n : lamports;
-      // Only cache live RPC responses; never pin a transient-fallback estimate for the rest of the run.
-      rentExemptCache.set(dataLen, effective);
+      if (batchCache) batchCache.set(dataLen, effective);
       return effective;
     }
   } catch {
@@ -829,9 +871,10 @@ async function buildFundedAutoOpenPages(treeHeader, counts) {
   if (candidates.length === 0) return [];
   const rentVaultPda = deriveRentVaultPdaSync(0, PROGRAM_ID).address;
   const addrs = [rentVaultPda, ...candidates.map((c) => c.pda)];
+  const callRentCache = new Map();
   const [res, sentinelReserve] = await Promise.all([
     rpc('getMultipleAccounts', [addrs, { encoding: 'base64', commitment: 'confirmed' }]),
-    getRentExemptLamports(RENT_VAULT_SENTINEL_DATA_LEN),
+    getRentExemptLamports(RENT_VAULT_SENTINEL_DATA_LEN, callRentCache),
   ]);
   const vals = res?.value ?? [];
   const vaultLamports = BigInt(vals[0]?.lamports ?? 0);
@@ -843,7 +886,7 @@ async function buildFundedAutoOpenPages(treeHeader, counts) {
     if (pageAcc && pageAcc.owner === PROGRAM_ID && pageDataLen >= 64) continue; // already initialized on-chain
     const c = candidates[i];
     const targetDataLen = PAGE_DATA_LEN_BY_KIND[c.pageKind] ?? BUNDLE_PAGE_LEN;
-    const pageRent = await getRentExemptLamports(targetDataLen);
+    const pageRent = await getRentExemptLamports(targetDataLen, callRentCache);
     const existingLamports = BigInt(pageAcc?.lamports ?? 0);
     const pageDeficit = pageRent > existingLamports ? pageRent - existingLamports : 0n;
     if (!c.mandatory) {

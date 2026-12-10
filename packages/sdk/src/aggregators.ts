@@ -674,8 +674,13 @@ function bindManagedResponse(res: Response, managed: ManagedFetchSignal): Respon
           get(target, prop) {
             if (prop === 'cancel') {
               return (reason?: unknown) => {
-                managed.cleanup();
-                return target.cancel(reason);
+                const cancelPromise = target.cancel(reason);
+                cancelPromise.catch(() => {});
+                if (!signal) {
+                  managed.cleanup();
+                  return cancelPromise;
+                }
+                return runBodyRead(() => cancelPromise);
               };
             }
             if (prop === 'getReader' && typeof target.getReader === 'function') {
@@ -684,39 +689,56 @@ function bindManagedResponse(res: Response, managed: ManagedFetchSignal): Respon
                   ...args,
                 );
                 if (!signal) return reader;
+                const raceReaderAbort = async <T>(
+                  op: () => Promise<T>,
+                  cleanupOnSettle: boolean,
+                  onAbortSideEffect?: () => void,
+                ): Promise<T> => {
+                  if (signal.aborted) {
+                    onAbortSideEffect?.();
+                    managed.cleanup();
+                    throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+                  }
+                  let onAbort: (() => void) | undefined;
+                  try {
+                    const abortPromise = new Promise<never>((_, reject) => {
+                      onAbort = () => {
+                        onAbortSideEffect?.();
+                        managed.cleanup();
+                        reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
+                      };
+                      signal.addEventListener('abort', onAbort, { once: true });
+                    });
+                    return await Promise.race([op(), abortPromise]);
+                  } finally {
+                    if (onAbort) signal.removeEventListener('abort', onAbort);
+                    if (cleanupOnSettle) managed.cleanup();
+                  }
+                };
                 return new Proxy(reader, {
                   get(rTarget, rProp) {
                     if (rProp === 'read') {
                       return async () => {
-                        if (signal.aborted) {
-                          void rTarget.cancel(signal.reason).catch(() => {});
+                        const resChunk = await raceReaderAbort(
+                          () => rTarget.read(),
+                          false,
+                          () => {
+                            void rTarget.cancel(signal.reason).catch(() => {});
+                          },
+                        );
+                        if (resChunk.done) {
                           managed.cleanup();
-                          throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
                         }
-                        let onAbort: (() => void) | undefined;
-                        try {
-                          const abortPromise = new Promise<never>((_, reject) => {
-                            onAbort = () => {
-                              void rTarget.cancel(signal.reason).catch(() => {});
-                              managed.cleanup();
-                              reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
-                            };
-                            signal.addEventListener('abort', onAbort, { once: true });
-                          });
-                          const resChunk = await Promise.race([rTarget.read(), abortPromise]);
-                          if (resChunk.done) {
-                            managed.cleanup();
-                          }
-                          return resChunk;
-                        } finally {
-                          if (onAbort) signal.removeEventListener('abort', onAbort);
-                        }
+                        return resChunk;
                       };
                     }
                     if (rProp === 'cancel') {
                       return (reason?: unknown) => {
-                        managed.cleanup();
-                        return rTarget.cancel(reason);
+                        // Codex R12 #16: Keep the fallback deadline active while awaiting stream
+                        // cancellation so a hanging `cancel()` cannot outrun the request timeout.
+                        const cancelPromise = rTarget.cancel(reason);
+                        cancelPromise.catch(() => {});
+                        return raceReaderAbort(() => cancelPromise, true);
                       };
                     }
                     if (rProp === 'releaseLock') {
@@ -2504,6 +2526,10 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
       const rawJson = await res.json();
       if (!isPlainObject(rawJson)) throw new Error('Bedrock returned non-object quote JSON');
       const raw = rawJson as BedrockQuoteRaw;
+      const inBi = parsePositiveUintString(raw.inAmount ?? raw.amount);
+      if (inBi === null) {
+        throw new Error('Bedrock returned missing or invalid inAmount');
+      }
       const outBi = parsePositiveUintString(raw.outAmount);
       if (outBi === null) throw new Error('Bedrock returned invalid or zero outAmount');
 
@@ -2517,7 +2543,7 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
               ammKey: si.ammKey,
               inputMint: si.inputMint ?? req.inputMint,
               outputMint: si.outputMint ?? req.outputMint,
-              inAmount: si.inAmount ?? req.amount,
+              inAmount: si.inAmount ?? inBi.toString(),
               outAmount: si.outAmount ?? outBi.toString(),
               percent: item.percent,
             },
@@ -2527,8 +2553,17 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
 
       const feeObj = raw.fee ?? raw.platformFee;
       const parsedSlippage = Number(raw.slippageBps);
+      const effectiveSlippageBps =
+        Number.isFinite(parsedSlippage) && parsedSlippage >= 0 && parsedSlippage <= 10_000
+          ? Math.trunc(parsedSlippage)
+          : req.slippageBps;
+      // Codex R12 #28: Persist the validated `inAmount` and exact quoted `slippageBps` onto
+      // `rawQuote` so `swapInstructions` never rejects a quote accepted by `quote()` or silently
+      // overrides an explicit slippage quote with a 50 bps fallback.
       const rawWithParams: BedrockQuoteRaw = {
         ...raw,
+        inAmount: inBi.toString(),
+        slippageBps: effectiveSlippageBps,
         _audrenQuoteParams: {
           ...(onlyDirectRoutes ? { onlyDirectRoutes: true } : {}),
           maxAccounts: safeMaxAccounts,
@@ -2545,10 +2580,10 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
         provider: 'bedrock',
         inputMint: raw.inputMint ?? req.inputMint,
         outputMint: raw.outputMint ?? req.outputMint,
-        inAmount: raw.inAmount ?? req.amount,
+        inAmount: inBi.toString(),
         outAmount: outBi.toString(),
         otherAmountThreshold: raw.otherAmountThreshold ?? outBi.toString(),
-        slippageBps: Number.isFinite(parsedSlippage) && parsedSlippage >= 0 ? parsedSlippage : req.slippageBps,
+        slippageBps: effectiveSlippageBps,
         priceImpactPct: raw.priceImpactPct ?? null,
         platformFee: feeObj?.amount
           ? {

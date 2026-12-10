@@ -1,4 +1,4 @@
-# `@audren-xyz/sdk` (`v2.0.12`) — Audren TypeScript SDK
+# `@audren-xyz/sdk` (`v2.0.13`) — Audren TypeScript SDK
 
 Official Apache-2.0 TypeScript ESM SDK for **Audren** (`PROTOCOL_VERSION = 2`, Program ID `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`). Zero runtime dependencies beyond `@noble/curves`, `@noble/hashes`, and `@noble/post-quantum`; works in Browsers, Node `22+`, Bun, Deno, and Cloudflare Workers.
 
@@ -7,7 +7,7 @@ Official Apache-2.0 TypeScript ESM SDK for **Audren** (`PROTOCOL_VERSION = 2`, P
 ## Install
 
 ```bash
-npm install @audren-xyz/sdk@2.0.12
+npm install @audren-xyz/sdk@2.0.13
 ```
 
 ## Subpath Exports
@@ -133,7 +133,7 @@ try {
 
 ### 4. Multi-Aggregator Shielded Swaps (`AudrenSwapRouter`) & Token-2022 Rules
 
-- **6 built-in DEX aggregators:** Jupiter, DFlow, OKX, Titan, Bedrock, and bloXroute (`selection: 'auto'` races all configured adapters and filters PDA-incompatible venues).
+- **6 built-in DEX aggregators:** Jupiter, DFlow, OKX, Titan, Bedrock, and bloXroute (`provider: 'auto'` races all configured adapters and filters PDA-incompatible venues).
 - **Token-2022 custody rules:** `TransferFeeConfig` (net vault delta) and `TransferHook` (sanitized extra accounts) are supported; `PermanentDelegate` mints are rejected on-chain (`AudrenError::InvalidTokenAccount`); `NonTransferable` mints are rejected by Token-2022 and SDK preflight (`inspectToken2022SelfPaySafety`).
 
 ```ts

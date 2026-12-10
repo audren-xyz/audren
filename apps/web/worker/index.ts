@@ -4692,7 +4692,7 @@ async function handleDevnetRelaySubmit(request: Request, env: Env): Promise<Resp
     decodedAccounts.push({ pubkey: pk, isSigner: Boolean(a.isSigner), isWritable: Boolean(a.isWritable) })
   }
 
-  // Ensure primary, atomic rollover, and >=90% lookahead pages exist on Devnet Pool #0
+  // Ensure primary, atomic rollover, and per-kind lookahead pages (286/318, 47/53, 72/80, 540/600, 6/9) exist on Devnet Pool #0
   const preIxs: V1Instruction[] = []
   const nf1Off = 236
   let hasNf1 = false

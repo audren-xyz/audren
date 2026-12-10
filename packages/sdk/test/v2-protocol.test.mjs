@@ -3076,12 +3076,13 @@ test('R9 regressions: frozen VK hex arrays, strict Mode 3 shape, bearer host par
     'https://evil.com\\x',
     'https://audren.xyz/foo\\bar',
     'https://bücher.example',
+    'https://xn--bcher-kva.example/claim',
   ]) {
     assert.throws(() => buildBearerClaimUri(bTok, badBase), `must reject ${badBase}`);
     assert.throws(() => decodeBearerNote(`${badBase}#${bTok}`), `must reject decode of ${badBase}`);
   }
-  const punyUri = buildBearerClaimUri(bTok, 'https://xn--bcher-kva.example/claim');
-  assert.equal(decodeBearerNote(punyUri).token, bTok);
+  const asciiUri = buildBearerClaimUri(bTok, 'https://wallet.audren.xyz/claim');
+  assert.equal(decodeBearerNote(asciiUri).token, bTok);
 
   // R9 #13: Caller AbortSignal does NOT disable router timeoutMs
   const callerCtrl = new AbortController();
@@ -3681,7 +3682,126 @@ test('R10 regressions: multi-bundle subroot carry (#11), Token-2022 357B Multisi
       'R11-fix #8: stalled HTTP error getReader() must abort near timeout',
     );
     assert.ok(Date.now() - tErr0 < 100, 'stalled HTTP error stream must abort near 15ms timeout');
+
+    // R12-fix #16: Hanging reader.cancel() after filling maxBytes must still respect the request deadline
+    const slowCancelRouter = new AudrenSwapRouter({
+      timeoutMs: 15,
+      providers: ['dflow'],
+      dflow: { apiKey: 'test-key' },
+      fetchImpl: async () =>
+        new Response(
+          new ReadableStream({
+            start(ctrl) {
+              ctrl.enqueue(new Uint8Array(8_192).fill(65));
+            },
+            cancel() {
+              return new Promise((resolve) => setTimeout(resolve, 150));
+            },
+          }),
+          { status: 500, statusText: 'Internal Server Error', headers: { 'content-type': 'text/plain' } },
+        ),
+    });
+    const tCancel0 = Date.now();
+    await assert.rejects(
+      () =>
+        slowCancelRouter.quote({
+          provider: 'dflow',
+          inputMint: WSOL_MINT,
+          outputMint: usdcMint,
+          amount: '1000',
+          slippageBps: 50,
+          signal: callerCtrl3.signal,
+        }),
+      /500/,
+      'R12-fix #16: slow reader.cancel() on error stream must not outrun 15ms deadline',
+    );
+    assert.ok(Date.now() - tCancel0 < 80, `slow cancel must abort near 15ms timeout, got ${Date.now() - tCancel0}ms`);
   } finally {
     Object.defineProperty(AbortSignal, 'any', { value: origAny3, configurable: true });
   }
+
+  // R12-fix #15 / Claude F1: Cross-SDK bearer URI parity rejects empty baseUrl and all xn--/IDN hosts identically to Rust
+  for (const badBase of [
+    '',
+    '   ',
+    'https://xn--mi7c.example/claim',
+    'https://xn--1ug.example/claim',
+    'https://xn--vhk.example/claim',
+    'https://xn--n3h.example/claim',
+    'https://xn--ll-0ea.example/claim',
+    'https://xn--bcher-kva.example/claim',
+    'https://bücher.example/claim',
+  ]) {
+    assert.throws(() => buildBearerClaimUri(bTok, badBase), `must reject ${badBase}`);
+  }
+  assert.ok(buildBearerClaimUri(bTok, undefined).startsWith('audren:claim#'));
+  assert.ok(buildBearerClaimUri(bTok, null).startsWith('audren:claim#'));
+
+  // R12-fix #28: Bedrock must fail closed on missing inAmount and preserve explicit quoted slippageBps
+  const bedrockMissingInRouter = new AudrenSwapRouter({
+    providers: ['bedrock'],
+    bedrock: { apiUrl: 'https://bedrock.example.test' },
+    fetchImpl: async () =>
+      new Response(JSON.stringify({ outAmount: '2000' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+  });
+  await assert.rejects(
+    () =>
+      bedrockMissingInRouter.quote({
+        provider: 'bedrock',
+        inputMint: WSOL_MINT,
+        outputMint: usdcMint,
+        amount: '1000',
+        slippageBps: 10,
+      }),
+    /missing or invalid inAmount/i,
+    'R12-fix #28: Bedrock quote must reject missing inAmount instead of substituting req.amount',
+  );
+  let capturedBedrockSwapBody = '';
+  const bedrockSlippageRouter = new AudrenSwapRouter({
+    providers: ['bedrock'],
+    bedrock: { apiUrl: 'https://bedrock.example.test' },
+    allowUnverifiedRouter: true,
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u.includes('/quote')) {
+        return new Response(
+          JSON.stringify({ inputMint: WSOL_MINT, outputMint: usdcMint, inAmount: '1000', outAmount: '2000' }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      capturedBedrockSwapBody = typeof init?.body === 'string' ? init.body : '';
+      return new Response(
+        JSON.stringify({
+          swapInstruction: {
+            programId: 'proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u',
+            accounts: [{ pubkey: WSOL_MINT, isSigner: false, isWritable: true }],
+            data: 'AQ==',
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    },
+  });
+  const brQ = await bedrockSlippageRouter.quote({
+    provider: 'bedrock',
+    inputMint: WSOL_MINT,
+    outputMint: usdcMint,
+    amount: '1000',
+    slippageBps: 10,
+  });
+  assert.equal(brQ.winner.slippageBps, 10);
+  await bedrockSlippageRouter.buildSwapInstructions({
+    provider: 'bedrock',
+    quoteResponse: brQ.winner.rawQuote,
+    escrowPubkey: WSOL_MINT,
+  });
+  const parsedBedrockBody = JSON.parse(capturedBedrockSwapBody);
+  assert.equal(
+    parsedBedrockBody.slippageBps,
+    10,
+    'R12-fix #28: Bedrock buildSwapInstructions must preserve quoted 10 bps slippage',
+  );
 });

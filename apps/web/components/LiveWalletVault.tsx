@@ -5437,15 +5437,20 @@ export function LiveWalletVault({
       const capAtBudget = (availableBudget * maxFeeBps) / 10_000n
       const t22Bps = activeT22Fee ? activeT22Fee.bps : 0n
       const t22Max = activeT22Fee ? activeT22Fee.maxFee : 0n
+      // Claude R12 F2 / Codex R12 #9: `grossUpT22Fee` charges TWO Token-2022 transfer-fee hops
+      // (`effectiveBps = bps * 2n`, `byCap = net + 2n * maxFee`), so upper-bound `kUpper` with
+      // exact 2-hop bounds (`effT22Max = 2n * t22Max`, `effT22Bps = 2n * t22Bps`).
+      const effT22Bps = t22Bps * 2n
+      const effT22Max = t22Max * 2n
       let kUpper = capAtBudget
       if (maxFeeBps > bps) {
         const diff = maxFeeBps - bps
-        // Hard upper bound using `grossUpT22Fee(raw) <= raw + t22Max`
-        const kByAbsCap = (bps + (rawFlatToll + t22Max + 2n) * maxFeeBps) / diff + 4n
+        // Hard upper bound using `grossUpT22Fee(raw) <= raw + 2 * t22Max`
+        const kByAbsCap = (bps + (rawFlatToll + effT22Max + 2n) * maxFeeBps) / diff + 4n
         if (kByAbsCap < kUpper) kUpper = kByAbsCap
-        // Tighter proportional upper bound when `t22Max` is huge (e.g. u64::MAX) and `t22Bps` is small
-        if (t22Bps > 0n && t22Bps < 10_000n) {
-          const propDen = (10_000n - t22Bps) * maxFeeBps - 10_000n * bps
+        // Tighter proportional upper bound when `t22Max` is huge (e.g. u64::MAX) and `2 * t22Bps < 10_000`
+        if (effT22Bps > 0n && effT22Bps < 10_000n) {
+          const propDen = (10_000n - effT22Bps) * maxFeeBps - 10_000n * bps
           if (propDen > 0n) {
             const kByProp = ((rawFlatToll + 4n) * 10_000n * maxFeeBps) / propDen + 8n
             if (kByProp < kUpper) kUpper = kByProp
@@ -5604,9 +5609,10 @@ export function LiveWalletVault({
           ? KNOWN_ROUTER_BY_PROVIDER[swapQuoteProvider ?? 'jupiter']
           : KNOWN_ROUTER_BY_PROVIDER[swapProviderChoice]
 
-      // Codex R11 #5: Probe missing vault/escrow ATAs for the active swap pair & shard just like
-      // `handleSwap` / `handleClickMaxKamino` so input-side WSOL fee quotes include ATA setup rent
-      // and Swap Max never populates a larger amount than the wallet can actually spend.
+      // Codex R11 #5 + R12 #13: Probe missing vault/escrow ATAs for the active swap pair, shard,
+      // AND any known intermediate-hop mints (plus WSOL when neither endpoint is WSOL and multi-hop
+      // routing through WSOL is possible), failing conservatively (`false`) on batch RPC error so
+      // Swap Max never undercounts ATA setup rent vs submission.
       const targetShard = swapQuoteShard ?? swapEscrowShard ?? 0
       const inMeta = getTokenMeta(targetMint)
       const inTp = inMeta.tokenProgram ?? WELL_KNOWN_TOKENS[targetMint]?.tokenProgram ?? CLASSIC_TOKEN_PROGRAM_ID
@@ -5619,24 +5625,68 @@ export function LiveWalletVault({
       const escrowPda = deriveEscrowPdaSync(0, targetShard).address
       const ataAddrs: string[] = []
       const ataMints: string[] = []
-      if (targetOutMint && targetOutMint !== targetMint) {
-        ataAddrs.push(
-          deriveAssociatedTokenAddressSync(vaultAuth, targetOutMint, outTp).address,
-          deriveAssociatedTokenAddressSync(escrowPda, targetOutMint, outTp).address,
-        )
-        ataMints.push(targetOutMint, targetOutMint)
+      const seenAtaAddrs = new Set<string>()
+      const pushAtaProbe = (addr: string, mintStr: string) => {
+        if (seenAtaAddrs.has(addr)) return
+        seenAtaAddrs.add(addr)
+        ataAddrs.push(addr)
+        ataMints.push(mintStr)
       }
-      ataAddrs.push(deriveAssociatedTokenAddressSync(escrowPda, targetMint, inTp).address)
-      ataMints.push(targetMint)
+      if (targetOutMint && targetOutMint !== targetMint) {
+        pushAtaProbe(deriveAssociatedTokenAddressSync(vaultAuth, targetOutMint, outTp).address, targetOutMint)
+        pushAtaProbe(deriveAssociatedTokenAddressSync(escrowPda, targetOutMint, outTp).address, targetOutMint)
+      }
+      pushAtaProbe(deriveAssociatedTokenAddressSync(escrowPda, targetMint, inTp).address, targetMint)
+      const rawPlanItems =
+        swapQuoteRaw &&
+        typeof swapQuoteRaw === 'object' &&
+        Array.isArray((swapQuoteRaw as { routePlan?: unknown }).routePlan)
+          ? ((swapQuoteRaw as { routePlan: unknown[] }).routePlan as Array<{
+              swapInfo?: { inputMint?: unknown; outputMint?: unknown }
+            }>)
+          : []
+      const intermediateMints = new Set<string>()
+      for (const leg of rawPlanItems) {
+        for (const m of [leg?.swapInfo?.inputMint, leg?.swapInfo?.outputMint]) {
+          if (typeof m === 'string' && isValidSolanaPubkey(m) && m !== targetMint && m !== targetOutMint) {
+            intermediateMints.add(m)
+          }
+        }
+      }
+      if (
+        intermediateMints.size === 0 &&
+        targetOutMint &&
+        targetMint !== WSOL_MINT &&
+        targetOutMint !== WSOL_MINT
+      ) {
+        // Common Solana 2-hop pairs (e.g. USDC -> WSOL -> JLP) route through an intermediate WSOL escrow ATA.
+        intermediateMints.add(WSOL_MINT)
+      }
+      for (const midMint of intermediateMints) {
+        const midMeta = getTokenMeta(midMint)
+        const midTp = midMeta.tokenProgram ?? WELL_KNOWN_TOKENS[midMint]?.tokenProgram ?? CLASSIC_TOKEN_PROGRAM_ID
+        pushAtaProbe(deriveAssociatedTokenAddressSync(escrowPda, midMint, midTp).address, midMint)
+      }
       const fetcher = createWorkerBatchFetcher(targetCluster)
-      const ataRes = await fetcher(ataAddrs).catch(() => ataAddrs.map(() => true))
+      const ataRes = await fetcher(ataAddrs).catch(() => ataAddrs.map(() => false))
       if (!isCurrent()) return
       const extraAtaMints: string[] = []
       for (let i = 0; i < ataAddrs.length; i++) {
         if (!ataRes[i]) extraAtaMints.push(ataMints[i]!)
       }
       const missingAtaCount = extraAtaMints.length
-      const omitNf1ForMax = activeMintNotes.length === 1 && economyMode
+      // Codex R12 #12: Compute `omitNf1` from the actual selected input notes for each candidate
+      // amount (matching `handleSwap`'s `selectInputNotesForMint`) instead of total mint note count.
+      const omitNf1ForAmount = (amt: bigint): boolean => {
+        if (!economyMode) return false
+        const sel = selectInputNotesForMint(activeMintNotes, amt, {
+          economyMode,
+          preferredNote: manualPreferredNote,
+          stableBundleIndex,
+        })
+        return (sel?.length ?? Math.min(2, activeMintNotes.length)) <= 1
+      }
+      const omitNf1ForMax = omitNf1ForAmount(maxSpendableNotePair)
 
       const fq = await client.getFeeQuote({
         cluster: targetCluster,
@@ -5657,18 +5707,20 @@ export function LiveWalletVault({
       }
       const resolvedDecimals = WELL_KNOWN_TOKENS[targetMint]?.decimals ?? activeMintDecimals
       hydrateMintMeta(fq.feeMint || targetMint, undefined, fq.feeTokenProgram)
-      const netMax = solveInputSideMaxFromQuote(maxSpendableNotePair, maxSpendableNotePair, fq, targetMint)
-      // Codex R11 #4: On hybrid gateways, a larger micro-subsidized candidate can strictly dominate
-      // the largest self-paying `netMax` (e.g. sponsored 27 > paid 19 for 28 available units).
-      // Always check whether a larger sponsored candidate beats `netMax` before committing `netMax`.
+      let bestAmt = solveInputSideMaxFromQuote(maxSpendableNotePair, maxSpendableNotePair, fq, targetMint)
+      // Codex R11 #4 + R12 #12: On hybrid gateways, verify whether a larger micro-subsidized
+      // candidate beats `bestAmt` using the exact `omitNf1` that submission will select for that
+      // candidate. If single-note economy pricing flips `sponsoredCand` to self-paying, re-solve
+      // under that 1-note tariff so Swap Max never quotes an unspendable sponsored amount.
       const sponsoredCand = solveMaxSponsoredInputFromQuote(
         maxSpendableNotePair,
         maxSpendableNotePair,
         fq,
         targetMint,
       )
-      if (sponsoredCand > netMax && (info?.feeModel === 'hybrid' || netMax === 0n)) {
+      if (sponsoredCand > bestAmt && (info?.feeModel === 'hybrid' || bestAmt === 0n)) {
         try {
+          const omitNf1ForSponsored = omitNf1ForAmount(sponsoredCand)
           const fallbackFq = await client.getFeeQuote({
             cluster: targetCluster,
             op: 'exec_escrow',
@@ -5676,7 +5728,7 @@ export function LiveWalletVault({
             amount: sponsoredCand.toString(),
             feeOnOutput: false,
             outputCount: 1,
-            omitNf1: omitNf1ForMax,
+            omitNf1: omitNf1ForSponsored,
             ...(missingAtaCount > 0 ? { missingAtaCount, extraAtaMints } : {}),
             ...(maxTargetProgramId ? { targetProgramId: maxTargetProgramId } : {}),
             ...(pinnedRelayer ? { relayerPubkey: pinnedRelayer } : {}),
@@ -5686,13 +5738,44 @@ export function LiveWalletVault({
             setSwapAmount(formatUnitsExact(sponsoredCand, resolvedDecimals))
             return
           }
+          if (omitNf1ForSponsored !== omitNf1ForMax && fallbackFq.billingMode === 'self_paying') {
+            const paid1 = solveInputSideMaxFromQuote(maxSpendableNotePair, sponsoredCand, fallbackFq, targetMint)
+            if (paid1 > bestAmt && omitNf1ForAmount(paid1) === omitNf1ForSponsored) {
+              bestAmt = paid1
+            }
+            const sp1 = solveMaxSponsoredInputFromQuote(
+              sponsoredCand > 1n ? sponsoredCand - 1n : 0n,
+              sponsoredCand,
+              fallbackFq,
+              targetMint,
+            )
+            if (sp1 > bestAmt && omitNf1ForAmount(sp1) === omitNf1ForSponsored) {
+              const verifySp1 = await client.getFeeQuote({
+                cluster: targetCluster,
+                op: 'exec_escrow',
+                mint: targetMint,
+                amount: sp1.toString(),
+                feeOnOutput: false,
+                outputCount: 1,
+                omitNf1: omitNf1ForSponsored,
+                ...(missingAtaCount > 0 ? { missingAtaCount, extraAtaMints } : {}),
+                ...(maxTargetProgramId ? { targetProgramId: maxTargetProgramId } : {}),
+                ...(pinnedRelayer ? { relayerPubkey: pinnedRelayer } : {}),
+              })
+              if (!isCurrent()) return
+              if (verifySp1.billingMode === 'sponsored') {
+                setSwapAmount(formatUnitsExact(sp1, resolvedDecimals))
+                return
+              }
+            }
+          }
         } catch {
-          // fall through to netMax or error
+          // fall through to bestAmt or error
         }
       }
       if (!isCurrent()) return
-      if (netMax > 0n) {
-        setSwapAmount(formatUnitsExact(netMax, resolvedDecimals))
+      if (bestAmt > 0n) {
+        setSwapAmount(formatUnitsExact(bestAmt, resolvedDecimals))
       } else {
         setErrorMsg(
           'Spendable note balance is too small to satisfy this gateway fee floor under its maxFeeBps cap. Uncheck "Use Audren Gateway" for Direct Self-Pay or choose another gateway.',
@@ -6011,12 +6094,12 @@ export function LiveWalletVault({
               : maxSelfPayBps
 
         // If `feeBps > 0`, perform one balance-independent probe strictly above the fee floor so
-        // any additive `flatTollUnits` (or universal hybrid micro-sponsorship when bps + toll/T22
-        // exceeds maxFeeBps at every amount) is measured cleanly without leaking the user's balance.
+        // any additive `flatTollUnits` is measured cleanly without leaking the user's balance.
+        // Codex R12 #10: NEVER generalize a `10^15` micro-subsidy (or `AMOUNT_TOO_SMALL`) probe
+        // downward to smaller balances — integer floor rounding can make a small balance (e.g. 149
+        // under 10% fee / 11% cap / 5% 2-hop T22 fee -> fee 16 <= cap 16) chargeable even when the
+        // `10^15` probe exceeds `maxFeeBps`. Always evaluate `solveLocalFixedPoint` directly.
         let inferredRawFlatToll = 0n
-        let probeSponsored = false
-        let probeSponsoredReason: string | null = null
-        let probeAmountUsed = 0n
         if (fq.billingMode === 'self_paying' && effectiveFeeBps > 0n) {
           const minProbeForBps =
             rawFlatFloorUnits > 0n
@@ -6030,7 +6113,6 @@ export function LiveWalletVault({
             minProbeForBps > minProbeForMaxCap ? minProbeForBps : minProbeForMaxCap
           const baseProbe = desiredProbe > 1_000_000_000_000_000n ? desiredProbe : 1_000_000_000_000_000n
           const tollProbeAmount = baseProbe > U64_MAX / 2n ? U64_MAX / 2n : baseProbe
-          probeAmountUsed = tollProbeAmount
           try {
             const fqProbe = await client.getFeeQuote({
               cluster: targetCluster,
@@ -6054,41 +6136,13 @@ export function LiveWalletVault({
               ) {
                 inferredRawFlatToll = probeFeeTotalRaw - probeBpsFloor
               }
-            } else if (
-              fqProbe.billingMode === 'sponsored' &&
-              allowSponsoredMicroFallback &&
-              !requiresWithdrawRecipientAta &&
-              /micro-subsidy/i.test(fqProbe.reason ?? '')
-            ) {
-              // Codex R9 #6 + R10 #4 & #6: Only generalize a sponsored `tollProbeAmount` probe to
-              // smaller balances when the Gateway explicitly reports hybrid micro-subsidy — NEVER
-              // when a custom `onQuoteFee` hook sponsors only the large probe (including bps == maxFeeBps).
-              probeSponsored = true
-              probeSponsoredReason =
-                fqProbe.reason || 'Small action sponsored under relay rate limits.'
             }
-          } catch (probeErr) {
-            if (
-              probeErr instanceof AudrenGatewayError &&
-              probeErr.code === 'AMOUNT_TOO_SMALL' &&
-              maxSpendableNotePair <= tollProbeAmount
-            ) {
-              setWithdrawFeePreview(null)
-              setErrorMsg(
-                `This gateway's fee schedule exceeds its maximum fee cap for this withdrawal (${probeErr.message}). Uncheck "Use Audren Gateway" for Direct Self-Pay or choose another gateway.`,
-              )
-              return
-            }
-            // Fall back to base tariff without extra flat toll if secondary probe fails
+          } catch {
+            // Fall back to base tariff without extra flat toll if secondary probe fails or rejects
           }
         }
 
-        if (probeSponsored && maxSpendableNotePair <= probeAmountUsed) {
-          netMax = maxSpendableNotePair
-          finalFee = 0n
-          finalBillingMode = 'sponsored'
-          finalReason = probeSponsoredReason ?? 'Small action sponsored under relay rate limits.'
-        } else if (fq.billingMode === 'self_paying' && (rawFlatFloorUnits > 0n || effectiveFeeBps > 0n)) {
+        if (fq.billingMode === 'self_paying' && (rawFlatFloorUnits > 0n || effectiveFeeBps > 0n)) {
           const solved = solveLocalFixedPoint(
             rawFlatFloorUnits,
             effectiveFeeBps,
@@ -9802,16 +9856,16 @@ export function LiveWalletVault({
           }
         }
 
-        // Economy-mode reconciliation for input-side fee: if quoting 2 outputs (before knowing fee)
-        // leaves zero change once fee is deducted, speculatively check 1 output without entering a dead-zone.
+        // Codex R12 #11: Zero-change 1-output reconciliation applies in BOTH default and economy
+        // modes whenever an initial 2-output fee quote leaves zero change (`totalIn <= amountIn + fee`),
+        // matching Swap Max (`outputCount: 1`) so submission never rejects a valid Max amount.
         if (
           !effectiveSwapFeeOnOutput &&
-          economyMode &&
           quotedOutputCount === 2 &&
           totalIn <= amountIn + relayerFeeAmount
         ) {
           const q1 = await quoteExecFee(omitNf1, 1)
-          if (totalIn <= amountIn + q1.fee) {
+          if (totalIn === amountIn + q1.fee) {
             applyExecFee(q1)
             quotedOutputCount = 1
           }
@@ -9828,6 +9882,14 @@ export function LiveWalletVault({
                 stableBundleIndex,
               })
               if (!expanded) {
+                if (quotedOutputCount === 2) {
+                  const q1 = await quoteExecFee(omitNf1, 1)
+                  if (totalIn === amountIn + q1.fee) {
+                    applyExecFee(q1)
+                    quotedOutputCount = 1
+                    break
+                  }
+                }
                 throw new Error(
                   `Insufficient note balance for swap + input fee (${formatUnits(relayerFeeAmount, inDec)} ${inSym})`,
                 )
@@ -9844,12 +9906,11 @@ export function LiveWalletVault({
 
             if (!needsRequote) {
               if (
-                economyMode &&
                 neededOutputCount < quotedOutputCount &&
                 totalIn <= amountIn + relayerFeeAmount
               ) {
                 const q1 = await quoteExecFee(omitNf1, neededOutputCount)
-                if (totalIn <= amountIn + q1.fee) {
+                if (totalIn === amountIn + q1.fee) {
                   applyExecFee(q1)
                   quotedOutputCount = neededOutputCount
                 }
@@ -9866,12 +9927,11 @@ export function LiveWalletVault({
             quotedOutputCount = neededOutputCount
 
             if (
-              economyMode &&
               quotedOutputCount === 2 &&
               totalIn <= amountIn + relayerFeeAmount
             ) {
               const q1 = await quoteExecFee(omitNf1, 1)
-              if (totalIn <= amountIn + q1.fee) {
+              if (totalIn === amountIn + q1.fee) {
                 applyExecFee(q1)
                 quotedOutputCount = 1
               }
@@ -9895,7 +9955,7 @@ export function LiveWalletVault({
 
         if (relayerFeeAmount === 0n && hasIntermediateSetupAta(relaySetupAtas)) {
           throw new Error(
-            'This multi-hop swap requires creating an intermediate escrow token account (~0.00204 SOL rent), which gateways cannot sponsor on 0-fee micro-swaps. Increase the swap amount so the gateway fee covers setup, pick an aggregator with a direct pool, or switch to Direct Self-Pay.',
+            'This multi-hop swap requires creating an intermediate escrow token account (ATA rent), which gateways cannot sponsor on 0-fee micro-swaps. Increase the swap amount so the gateway fee covers setup, pick an aggregator with a direct pool, or switch to Direct Self-Pay.',
           )
         }
 
@@ -10782,9 +10842,9 @@ export function LiveWalletVault({
         ).address
         const fetcher = createWorkerBatchFetcher('mainnet')
         const ataRes = await fetcher([outVaultAta, outEscrowAta, inEscrowAta]).catch(() => [
-          true,
-          true,
-          true,
+          false,
+          false,
+          false,
         ])
         if (!isCurrent()) return
         const extraMints: string[] = []
@@ -10795,6 +10855,18 @@ export function LiveWalletVault({
         kaminoAtaProbeCacheRef.current[ataProbeKey] = probedAtas
       }
       const targetProgramId = targetAction.startsWith('klend_') ? KLEND_PROGRAM_ID : KVAULT_PROGRAM_ID
+      // Codex R12 #12: Compute `omitNf1` from the actual selected notes for each candidate amount
+      // (matching `handleKaminoDefiExec`'s `selectInputNotesForMint`) instead of total note count.
+      const omitNf1ForKaminoAmt = (amt: bigint): boolean => {
+        if (!economyMode) return false
+        const sel = selectInputNotesForMint(kaminoNotes, amt, {
+          economyMode,
+          preferredNote: kaminoPreferredNote,
+          stableBundleIndex,
+        })
+        return (sel?.length ?? Math.min(2, kaminoNotes.length)) <= 1
+      }
+      const omitNf1ForKaminoMax = omitNf1ForKaminoAmt(grossMax)
       const fq = await rc.getFeeQuote({
         cluster: 'mainnet',
         op: 'exec_escrow',
@@ -10802,7 +10874,7 @@ export function LiveWalletVault({
         amount: grossMax.toString(),
         feeOnOutput: false,
         outputCount: 1,
-        omitNf1: kaminoNotes.length === 1 && economyMode,
+        omitNf1: omitNf1ForKaminoMax,
         missingAtaCount: probedAtas.missingCount,
         extraAtaMints: probedAtas.extraAtaMints,
         targetProgramId,
@@ -10831,9 +10903,9 @@ export function LiveWalletVault({
         }
       }
       const availableAfterMerges = grossMax > mergeFees ? grossMax - mergeFees : 0n
-      const netMax = solveInputSideMaxFromQuote(availableAfterMerges, grossMax, fq, kaminoInMint)
-      // Codex R10 #6 / R11 #4: Always check whether a hybrid micro-subsidized candidate strictly
-      // beats the largest self-paying `netMax` (e.g. sponsored 27 > paid 19 for 28 available units).
+      let bestKaminoAmt = solveInputSideMaxFromQuote(availableAfterMerges, grossMax, fq, kaminoInMint)
+      // Codex R10 #6 / R11 #4 / R12 #12: Verify whether a hybrid micro-subsidized candidate beats
+      // `bestKaminoAmt` using the exact `omitNf1` that submission will select for that candidate.
       let sponsoredAmt: bigint | null = null
       const sponsoredCand = solveMaxSponsoredInputFromQuote(
         availableAfterMerges,
@@ -10841,8 +10913,9 @@ export function LiveWalletVault({
         fq,
         kaminoInMint,
       )
-      if (sponsoredCand > netMax && info?.feeModel === 'hybrid') {
+      if (sponsoredCand > bestKaminoAmt && info?.feeModel === 'hybrid') {
         try {
+          const omitNf1ForSponsored = omitNf1ForKaminoAmt(sponsoredCand)
           const checkFq = await rc.getFeeQuote({
             cluster: 'mainnet',
             op: 'exec_escrow',
@@ -10850,7 +10923,7 @@ export function LiveWalletVault({
             amount: sponsoredCand.toString(),
             feeOnOutput: false,
             outputCount: 1,
-            omitNf1: kaminoNotes.length === 1 && economyMode,
+            omitNf1: omitNf1ForSponsored,
             missingAtaCount: probedAtas.missingCount,
             extraAtaMints: probedAtas.extraAtaMints,
             targetProgramId,
@@ -10859,16 +10932,46 @@ export function LiveWalletVault({
           if (!isCurrent()) return
           if (checkFq.billingMode === 'sponsored') {
             sponsoredAmt = sponsoredCand
+          } else if (omitNf1ForSponsored !== omitNf1ForKaminoMax && checkFq.billingMode === 'self_paying') {
+            const paid1 = solveInputSideMaxFromQuote(availableAfterMerges, sponsoredCand, checkFq, kaminoInMint)
+            if (paid1 > bestKaminoAmt && omitNf1ForKaminoAmt(paid1) === omitNf1ForSponsored) {
+              bestKaminoAmt = paid1
+            }
+            const sp1 = solveMaxSponsoredInputFromQuote(
+              sponsoredCand > 1n ? sponsoredCand - 1n : 0n,
+              sponsoredCand,
+              checkFq,
+              kaminoInMint,
+            )
+            if (sp1 > bestKaminoAmt && omitNf1ForKaminoAmt(sp1) === omitNf1ForSponsored) {
+              const verifySp1 = await rc.getFeeQuote({
+                cluster: 'mainnet',
+                op: 'exec_escrow',
+                mint: kaminoInMint,
+                amount: sp1.toString(),
+                feeOnOutput: false,
+                outputCount: 1,
+                omitNf1: omitNf1ForSponsored,
+                missingAtaCount: probedAtas.missingCount,
+                extraAtaMints: probedAtas.extraAtaMints,
+                targetProgramId,
+                ...(pinned ? { relayerPubkey: pinned } : {}),
+              })
+              if (!isCurrent()) return
+              if (verifySp1.billingMode === 'sponsored') {
+                sponsoredAmt = sp1
+              }
+            }
           }
         } catch {
-          // fall through to netMax or error
+          // fall through to bestKaminoAmt or error
         }
       }
       if (!isCurrent()) return
       if (sponsoredAmt !== null) {
         setKaminoAmount(formatUnitsExact(sponsoredAmt, 6))
-      } else if (netMax > 0n) {
-        setKaminoAmount(formatUnitsExact(netMax, 6))
+      } else if (bestKaminoAmt > 0n) {
+        setKaminoAmount(formatUnitsExact(bestKaminoAmt, 6))
       } else {
         setErrorMsg(
           'Spendable note balance is too small to satisfy this gateway fee floor under its maxFeeBps cap. Uncheck "Use Audren Gateway" for Direct Self-Pay or choose another gateway.',
@@ -11144,6 +11247,23 @@ export function LiveWalletVault({
         relayerFeeRecipient = q.feeRecipient
         needsFeeAtaSetup = q.needsFeeAtaSetup
 
+        // Codex R12 #11: Zero-change 1-output reconciliation before failing or expanding, matching
+        // Kamino Max (`outputCount: 1`) in both default and economy modes.
+        if (
+          !plan.feeOnOutput &&
+          quotedOutputCount === 2 &&
+          totalIn <= amountIn + relayerFeeAmount
+        ) {
+          const q1 = await quoteKaminoFee(omitNf1, 1)
+          if (!isVaultActive()) return
+          if (totalIn === amountIn + q1.fee) {
+            relayerFeeAmount = q1.fee
+            relayerFeeRecipient = q1.feeRecipient
+            needsFeeAtaSetup = q1.needsFeeAtaSetup
+            quotedOutputCount = 1
+          }
+        }
+
         if (!plan.feeOnOutput) {
           for (let pass = 0; pass < 4; pass++) {
             const requiredWithFee = amountIn + relayerFeeAmount
@@ -11154,6 +11274,17 @@ export function LiveWalletVault({
                 stableBundleIndex,
               })
               if (!expanded) {
+                if (quotedOutputCount === 2) {
+                  const q1 = await quoteKaminoFee(omitNf1, 1)
+                  if (!isVaultActive()) return
+                  if (totalIn === amountIn + q1.fee) {
+                    relayerFeeAmount = q1.fee
+                    relayerFeeRecipient = q1.feeRecipient
+                    needsFeeAtaSetup = q1.needsFeeAtaSetup
+                    quotedOutputCount = 1
+                    break
+                  }
+                }
                 setKaminoFeePreview({
                   key: `${kaminoAction}|${amountIn.toString()}|${escrowShard}|${relayUrl}|${gatewayAuthEpoch}|${economyMode}|${kaminoPinnedKey}`,
                   relayerFee: relayerFeeAmount,
@@ -11175,6 +11306,16 @@ export function LiveWalletVault({
             omitNf1 = nextOmitNf1
             const neededOutputCount = computeKaminoOutCount(totalIn, relayerFeeAmount)
             if (nextOmitNf1 === quotedOmitNf1 && neededOutputCount <= quotedOutputCount) {
+              if (neededOutputCount < quotedOutputCount && totalIn <= amountIn + relayerFeeAmount) {
+                const q1 = await quoteKaminoFee(omitNf1, neededOutputCount)
+                if (!isVaultActive()) return
+                if (totalIn === amountIn + q1.fee) {
+                  relayerFeeAmount = q1.fee
+                  relayerFeeRecipient = q1.feeRecipient
+                  needsFeeAtaSetup = q1.needsFeeAtaSetup
+                  quotedOutputCount = neededOutputCount
+                }
+              }
               if (totalIn >= amountIn + relayerFeeAmount) break
             }
             quotedOmitNf1 = nextOmitNf1

@@ -671,7 +671,8 @@ pub fn compute_page_rollovers(
 }
 
 /// Plan zero-crank idempotent `OpenPage` (`0x11`) specs across all 6 unified v2 page kinds at
-/// exact rollover (mandatory) and `>= 90%` lookahead (proactive, `max_payer_deficit = 0`).
+/// exact rollover (mandatory) and per-kind on-chain lookahead thresholds (`286/318` bundle &
+/// subroot, `47/53` sibling, `72/80` memo, `540/600` nullifier, `6/9` KEM; `max_payer_deficit = 0`).
 #[allow(clippy::too_many_arguments)]
 pub fn plan_auto_open_pages(
     program_id: &Address,

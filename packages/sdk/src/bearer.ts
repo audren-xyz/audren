@@ -492,11 +492,15 @@ function isValidHttpsHost(host: string): boolean {
   }
   const labels = host.split('.');
   const labelsOk = labels.every((label) => {
+    const lowerLabel = label.toLowerCase();
+    // Claude R12 F1 / Codex R12 #15: Reject all `xn--` Punycode/IDN labels identically to Rust
+    // (eliminating UTS-46 cross-runtime drift and IDN homograph phishing on bearer claim links).
     return (
       label.length > 0 &&
       label.length <= 63 &&
       !label.startsWith('-') &&
       !label.endsWith('-') &&
+      !lowerLabel.startsWith('xn--') &&
       /^[a-zA-Z0-9-]+$/.test(label)
     );
   });
@@ -589,7 +593,9 @@ function validateBearerClaimBaseUrl(raw: string): void {
   }
   if (u.username || u.password) throw new Error('invalid bearer claim base URL');
   if (u.protocol === 'https:') {
-    if (!u.hostname) throw new Error('invalid bearer claim base URL');
+    if (!u.hostname || u.hostname.split('.').some((l) => l.toLowerCase().startsWith('xn--'))) {
+      throw new Error('invalid bearer claim base URL');
+    }
   } else if (u.protocol === 'http:') {
     if (u.hostname !== 'localhost' && u.hostname !== '127.0.0.1' && u.hostname !== '[::1]') {
       throw new Error('HTTP bearer claim base URL is allowed only for localhost/loopback');
@@ -602,7 +608,7 @@ function validateBearerClaimBaseUrl(raw: string): void {
 /** Build a `#fragment`-only bearer claim URI (`audren:claim#<audb1...>` or `<https-base>#<audb1...>`). */
 export function buildBearerClaimUri(token: string, baseUrl?: string | null): string {
   const decoded = decodeRawAudb1(token.trim());
-  if (!baseUrl) return `audren:claim#${decoded.token}`;
+  if (baseUrl === undefined || baseUrl === null) return `audren:claim#${decoded.token}`;
   validateBearerClaimBaseUrl(baseUrl);
   return `${baseUrl.trim()}#${decoded.token}`;
 }

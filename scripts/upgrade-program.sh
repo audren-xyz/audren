@@ -1618,16 +1618,20 @@ verify_mainnet_release_readiness() {
   rpc_url="$(resolve_rpc mainnet)"
   echo "Pre-flight: verifying live Mainnet v2 Pool #0 + finalized smoke receipts (${receipt_path})..."
   node --input-type=module - "$rpc_url" "$PROGRAM_ID" "$receipt_path" <<'JS'
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import {
   ASSET_MODE_PRIVATE,
   ASSET_MODE_PUBLIC,
   BPF_LOADER_UPGRADEABLE_PROGRAM_ID,
+  BUNDLES_PER_PAGE,
   CLASSIC_TOKEN_PROGRAM_ID,
   NF_PAGE_LEN,
   PAUSE_OPEN,
   ROOT_RING_EPOCH,
   ROOT_RING_SLOT,
+  SHA256_NODE_DOMAIN,
+  SHA256_TREE_DEPTH_4ARY,
   SYSTEM_PROGRAM_ID,
   TAG_ARCHIVE_ROOT,
   TAG_DEPOSIT,
@@ -1636,6 +1640,8 @@ import {
   WITHDRAW_FLAG_UNWRAP_WSOL,
   WSOL_MINT,
   base58Decode,
+  computeTransactBundle,
+  decodeBundlePage,
   decodeGlobalRootHistory,
   decodePoolGuardian,
   decodePoolState,
@@ -1643,6 +1649,7 @@ import {
   decodeTreeState,
   decodeVaultGuard,
   deriveAssociatedTokenAddressSync,
+  deriveBundlePdaSync,
   deriveGuardianPdaSync,
   deriveNullifierPdaSync,
   derivePoolPdaSync,
@@ -1706,10 +1713,80 @@ const rpc = async (method, params) => {
   }
   return body.result;
 };
+const FEATURE_GATE_PROGRAM_ID = 'Feature111111111111111111111111111111111111';
+// Canonical Agave v4.5.0 SIMD-0437 rent-reduction feature gates (lamports per byte-2yr).
+const SIMD_0437_TIERS = [
+  { lpb: 6_333n, pubkey: '4a6f7o7iTcA8hRDCrPLkSatnt5Ykxiu36wo5p1Tt12wC' },
+  { lpb: 5_080n, pubkey: '61BtM7BkDEE8Yq5fskEVAQT9mYA8qCejJWoLe5apqg81' },
+  { lpb: 2_575n, pubkey: 'rntCigrTppP5JdZz7K8TyN9sMzLdAcXp8SejYpVpX6D' },
+  { lpb: 1_322n, pubkey: '4FHGMQnBFgEQWE9YVqPQq1gdNUNJGWUC2xkHRgaiQGx6' },
+];
+const BASELINE_RENT_LPB = 6_960n;
+let cachedSimd0437Activations = null;
+const getSimd0437Activations = async () => {
+  if (cachedSimd0437Activations !== null) return cachedSimd0437Activations;
+  const res = await rpc('getMultipleAccounts', [
+    SIMD_0437_TIERS.map((t) => t.pubkey),
+    { encoding: 'base64', commitment: 'finalized' },
+  ]);
+  const vals = res?.value ?? [];
+  const active = [];
+  for (let i = 0; i < SIMD_0437_TIERS.length; i++) {
+    const acc = vals[i];
+    if (acc && acc.owner === FEATURE_GATE_PROGRAM_ID && acc.data?.[0]) {
+      const raw = Uint8Array.from(Buffer.from(acc.data[0], 'base64'));
+      if (raw.length >= 9 && raw[0] === 1) {
+        active.push({ lpb: SIMD_0437_TIERS[i].lpb, activatedAt: readU64Le(raw, 1) });
+      }
+    }
+  }
+  cachedSimd0437Activations = active;
+  return active;
+};
 const getRentExemptFloor = async (dataLen) => {
   const raw = toExactBigInt(await rpc('getMinimumBalanceForRentExemption', [dataLen]), `rent(${dataLen})`);
   return raw === 0n ? 1n : raw;
 };
+// Resolve the exact consensus SysvarRent floor for any finalized slot using on-chain SIMD-0437
+// Feature11111... activation slots (never inferring the rate circularly from observed tx balances).
+const makeSlotRentFloorResolver = async (txSlot) => {
+  const activations = await getSimd0437Activations();
+  let slotLpb = BASELINE_RENT_LPB;
+  let hasLaterActivation = false;
+  for (const tier of activations) {
+    if (tier.activatedAt <= txSlot) {
+      if (tier.lpb < slotLpb) slotLpb = tier.lpb;
+    } else {
+      hasLaterActivation = true;
+    }
+  }
+  if (!hasLaterActivation) {
+    // At or after the latest active SIMD-0437 tier: live RPC reflects any future stepdown or zero-rent cluster.
+    return async (dataLen) => await getRentExemptFloor(dataLen);
+  }
+  return async (dataLen) => {
+    const calc = (BigInt(dataLen) + 128n) * slotLpb;
+    return calc === 0n ? 1n : calc;
+  };
+};
+const sha256Node4Ary = (c0, c1, c2, c3) =>
+  Uint8Array.from(
+    createHash('sha256')
+      .update(SHA256_NODE_DOMAIN)
+      .update(c0)
+      .update(c1)
+      .update(c2)
+      .update(c3)
+      .digest(),
+  );
+const SHA256_ZERO_4ARY = (() => {
+  const zeros = [new Uint8Array(32)];
+  for (let lvl = 1; lvl < SHA256_TREE_DEPTH_4ARY; lvl++) {
+    const z = zeros[lvl - 1];
+    zeros.push(sha256Node4Ary(z, z, z, z));
+  }
+  return zeros;
+})();
 
 async function main() {
   let receipt;
@@ -1909,48 +1986,17 @@ async function main() {
     if (preBals[vIdx] - postBals[vIdx] !== onChainWdAmt) {
       throw new Error(`Withdrawal ${wd.signature} WSOL vault lamport debit mismatch`);
     }
-    // Pin every rent-bearing account individually against Solana's SysvarRent formula so no rent
-    // sink can mask a reduced payout — while remaining compatible with historical withdrawals
-    // finalized before a SIMD-0437 rent-reduction activation (e.g. 5,080 lpb before slot 479,520,000).
-    // Supports both brand-new (preBalance === 0) and prefunded System-owned empty PDAs (charging exact deficit).
-    const MAX_HISTORICAL_LPB = 6_960n;
-    const currentNfRent = await getRentExemptFloor(0);
-    const currentLpb = currentNfRent > 1n && currentNfRent % 128n === 0n ? currentNfRent / 128n : 0n;
-    let slotLpb = currentLpb;
-    let expectedNfRent = currentNfRent;
-    if (postBals[nf0Idx] > preBals[nf0Idx]) {
-      if (postBals[nf0Idx] === currentNfRent) {
-        expectedNfRent = currentNfRent;
-      } else if (
-        postBals[nf0Idx] > currentNfRent &&
-        postBals[nf0Idx] <= 128n * MAX_HISTORICAL_LPB &&
-        postBals[nf0Idx] % 128n === 0n
-      ) {
-        const inferredLpb = postBals[nf0Idx] / 128n;
-        if (inferredLpb < currentLpb || inferredLpb > MAX_HISTORICAL_LPB) {
-          throw new Error(
-            `Withdrawal ${wd.signature} NullifierPDA ${nf0Pda} implies illegal historical rent rate (${inferredLpb} lpb)`,
-          );
-        }
-        slotLpb = inferredLpb;
-        expectedNfRent = postBals[nf0Idx];
-      } else {
-        throw new Error(
-          `Withdrawal ${wd.signature} NullifierPDA ${nf0Pda} transition (${preBals[nf0Idx]} -> ${postBals[nf0Idx]}) != valid rent floor (live ${currentNfRent})`,
-        );
-      }
-    }
+    // Pin every rent-bearing account individually against the exact consensus SysvarRent floor at
+    // `wdTx.txSlot` (derived from on-chain SIMD-0437 Feature11111... activation slots, never from
+    // the observed nullifier balance itself). Supports both brand-new and prefunded empty PDAs.
+    const rentFloorAtSlot = await makeSlotRentFloorResolver(wdTx.txSlot);
+    const expectedNfRent = await rentFloorAtSlot(0);
     const expectedNfDeficit = preBals[nf0Idx] < expectedNfRent ? expectedNfRent - preBals[nf0Idx] : 0n;
     if (postBals[nf0Idx] !== preBals[nf0Idx] + expectedNfDeficit) {
       throw new Error(
         `Withdrawal ${wd.signature} NullifierPDA ${nf0Pda} transition (${preBals[nf0Idx]} -> ${postBals[nf0Idx]}) != expected top-up (+${expectedNfDeficit} to ${preBals[nf0Idx] + expectedNfDeficit})`,
       );
     }
-    const rentFloorAtSlot = async (dataLen) => {
-      if (slotLpb === currentLpb) return await getRentExemptFloor(dataLen);
-      const calc = (BigInt(dataLen) + 128n) * slotLpb;
-      return calc === 0n ? 1n : calc;
-    };
     // OpenPage (0x11) canonical account order: [0]=payer, [1]=pool, [2]=tree, [3]=rent_vault, [4]=page, [5]=system.
     const openPagePdas = Array.from(
       new Set(
@@ -1971,24 +2017,7 @@ async function main() {
         throw new Error(`Withdrawal ${wd.signature} created OpenPage PDA ${pagePda} missing on-chain`);
       }
       const pageLen = Buffer.from(pageAccRes.value.data[0], 'base64').length;
-      const denom = BigInt(pageLen) + 128n;
-      let expectedPageRent = await rentFloorAtSlot(pageLen);
-      // If NullifierPDA was already prefunded (so slotLpb stayed at currentLpb) and this historical
-      // withdrawal created a page under an earlier SIMD-0437 tier, infer slotLpb once and enforce it
-      // consistently across every subsequent page and RentVault bound in this tx.
-      if (
-        postBals[nf0Idx] === preBals[nf0Idx] &&
-        slotLpb === currentLpb &&
-        postBals[pIdx] > expectedPageRent &&
-        postBals[pIdx] <= denom * MAX_HISTORICAL_LPB &&
-        postBals[pIdx] % denom === 0n
-      ) {
-        const inferredPageLpb = postBals[pIdx] / denom;
-        if (inferredPageLpb >= currentLpb && inferredPageLpb <= MAX_HISTORICAL_LPB) {
-          slotLpb = inferredPageLpb;
-          expectedPageRent = postBals[pIdx];
-        }
-      }
+      const expectedPageRent = await rentFloorAtSlot(pageLen);
       const expectedPageDeficit = preBals[pIdx] < expectedPageRent ? expectedPageRent - preBals[pIdx] : 0n;
       if (postBals[pIdx] !== preBals[pIdx] + expectedPageDeficit) {
         throw new Error(
@@ -1997,31 +2026,27 @@ async function main() {
       }
       createdPagesRentSum += expectedPageDeficit;
     }
-    // Canonical RentVault fee bounds matching program/src/custody.rs (`NF_PER_PAGE = 600`, target_balance & PoolState.nf_rent_fee).
+    // Canonical RentVault fee bounds matching program/src/custody.rs:982-991 (`NF_PER_PAGE = 600` &
+    // target_balance at `wdTx.txSlot`). Because `PoolState.nf_rent_fee` is governance-mutable after
+    // `wdTx.txSlot` (`program/src/lib.rs:3185`), bound historical receipts by the immutable protocol
+    // cap `livePerNf = ceil(nfPageRent(wdTx.txSlot) / 600)` rather than today's mutable `ps.nfRentFee`.
     const rvIdx = wdTx.keys.indexOf(rentVaultPda);
     const rvPre = rvIdx >= 0 ? preBals[rvIdx] : 0n;
     const rvDelta = rvIdx >= 0 ? postBals[rvIdx] - rvPre : 0n;
-    // If both NullifierPDA and all pages were already prefunded, upper-bound RentVault against MAX_HISTORICAL_LPB
-    // so historical pre-SIMD-0437 receipts still validate cleanly while strictly bounded by PoolState.nf_rent_fee.
-    const rvFloorFn =
-      postBals[nf0Idx] === preBals[nf0Idx] && createdPagesRentSum === 0n && slotLpb === currentLpb
-        ? async (dataLen) => (BigInt(dataLen) + 128n) * MAX_HISTORICAL_LPB
-        : rentFloorAtSlot;
     const [minVaultRent, page10kRent, memoPageRent, kemPageRent, nfPageRent] = await Promise.all([
-      rvFloorFn(16),
-      rvFloorFn(10_240),
-      rvFloorFn(9_824),
-      rvFloorFn(10_144),
-      rvFloorFn(NF_PAGE_LEN),
+      rentFloorAtSlot(16),
+      rentFloorAtSlot(10_240),
+      rentFloorAtSlot(9_824),
+      rentFloorAtSlot(10_144),
+      rentFloorAtSlot(NF_PAGE_LEN),
     ]);
     const rentVaultTarget = minVaultRent + page10kRent * 3n + memoPageRent + kemPageRent + nfPageRent;
     const livePerNf = (nfPageRent + 599n) / 600n;
-    const nfUnitCap = ps.nfRentFee < livePerNf ? ps.nfRentFee : livePerNf;
     const numNfs = isAllZero(wdIx.rawData.subarray(236, 268)) ? 1n : 2n;
     const maxRvDeficitAfterPages =
       rentVaultTarget + createdPagesRentSum > rvPre ? rentVaultTarget + createdPagesRentSum - rvPre : 0n;
     const maxDeterministicNfSlotFee =
-      nfUnitCap * numNfs < maxRvDeficitAfterPages ? nfUnitCap * numNfs : maxRvDeficitAfterPages;
+      livePerNf * numNfs < maxRvDeficitAfterPages ? livePerNf * numNfs : maxRvDeficitAfterPages;
     if (rvDelta < -createdPagesRentSum || rvDelta > maxDeterministicNfSlotFee) {
       throw new Error(
         `Withdrawal ${wd.signature} RentVault ${rentVaultPda} delta (${rvDelta}) outside legal bounds [${-createdPagesRentSum}, ${maxDeterministicNfSlotFee}]`,
@@ -2107,10 +2132,82 @@ async function main() {
   }
   // On-chain ArchiveRoot may resolve a root from the epoch ring fallback and is idempotent if an
   // identical checkpoint PDA already exists (preserving its original archivedSlot >= rootSlot).
-  // Ordering against the final withdrawal is proved by finalized arch.txSlot >= maxWithdrawSlot above,
-  // and cp.rootSlot >= priv.txSlot proves the archived root commits to the smoke PrivateTransfer.
+  // Slot equality alone (`cp.rootSlot === priv.txSlot`) does NOT prove transaction order when two
+  // appends share a slot, so when `cp.rootSlot === priv.txSlot`, cryptographically prove that
+  // `cp.sha256Root` commits to `priv`'s exact on-chain bundle leaf via the canonical 4-ary depth-14
+  // SHA-256 frontier over finalized BundlePages.
   if (cp.rootSlot < priv.txSlot) {
     throw new Error(`Archived RootCheckpoint rootSlot (${cp.rootSlot}) predates smoke PrivateTransfer slot (${priv.txSlot})`);
+  }
+  if (cp.rootSlot === priv.txSlot) {
+    const privNf0 = privIx.rawData.subarray(204, 236);
+    const privCm0 = privIx.rawData.subarray(268, 300);
+    const privCm1 = privIx.rawData.subarray(300, 332);
+    const privCm2 = privIx.rawData.subarray(332, 364);
+    const privBundleCm = computeTransactBundle(privCm0, privCm1, privCm2, privNf0);
+    // Find which BundlePage holds `privBundleCm` (checking both `privIx.ixAccounts[7]` and rollover page if set).
+    const candidateBundlePdas = [privIx.ixAccounts[7]];
+    const privPageAccs = (
+      await rpc('getMultipleAccounts', [candidateBundlePdas, { encoding: 'base64', commitment: 'finalized' }])
+    )?.value ?? [];
+    if (!privPageAccs[0]?.data?.[0]) {
+      throw new Error(`PrivateTransfer BundlePage ${candidateBundlePdas[0]} missing finalized on-chain`);
+    }
+    const startPage = decodeBundlePage(Uint8Array.from(Buffer.from(privPageAccs[0].data[0], 'base64')));
+    const totalPagesToScan = Number(startPage.pageSeq) + 2;
+    const maxPageSeq = Math.min(totalPagesToScan, Number(ts.nextBundle / BigInt(BUNDLES_PER_PAGE)) + 1);
+    const frontier = Array.from({ length: SHA256_TREE_DEPTH_4ARY }, () => [
+      new Uint8Array(32),
+      new Uint8Array(32),
+      new Uint8Array(32),
+    ]);
+    let bundleIdx = 0n;
+    let privBundleIdx = null;
+    let cpMatchedAtOrAfterPriv = false;
+    for (let baseSeq = 0; baseSeq < maxPageSeq && !cpMatchedAtOrAfterPriv; baseSeq += 100) {
+      const endSeq = Math.min(maxPageSeq, baseSeq + 100);
+      const batchPdas = [];
+      for (let seq = baseSeq; seq < endSeq; seq++) {
+        batchPdas.push(deriveBundlePdaSync(0, BigInt(seq), programId).address);
+      }
+      const batchVals = (
+        await rpc('getMultipleAccounts', [batchPdas, { encoding: 'base64', commitment: 'finalized' }])
+      )?.value ?? [];
+      for (let j = 0; j < batchVals.length && !cpMatchedAtOrAfterPriv; j++) {
+        const acc = batchVals[j];
+        if (!acc || acc.owner !== programId || !acc.data?.[0]) break;
+        const page = decodeBundlePage(Uint8Array.from(Buffer.from(acc.data[0], 'base64')));
+        for (let k = 0; k < page.bundles.length; k++) {
+          const leaf = page.bundles[k];
+          if (privBundleIdx === null && eqBytes(leaf, privBundleCm)) {
+            privBundleIdx = bundleIdx;
+          }
+          let cur = leaf;
+          let idx = bundleIdx;
+          for (let lvl = 0; lvl < SHA256_TREE_DEPTH_4ARY; lvl++) {
+            const pos = Number(idx & 3n);
+            if (pos < 3) frontier[lvl][pos] = cur;
+            const z = SHA256_ZERO_4ARY[lvl];
+            const c0 = pos === 0 ? cur : frontier[lvl][0];
+            const c1 = pos < 1 ? z : pos === 1 ? cur : frontier[lvl][1];
+            const c2 = pos < 2 ? z : pos === 2 ? cur : frontier[lvl][2];
+            const c3 = pos === 3 ? cur : z;
+            cur = sha256Node4Ary(c0, c1, c2, c3);
+            idx >>= 2n;
+          }
+          if (privBundleIdx !== null && eqBytes(cur, cp.sha256Root)) {
+            cpMatchedAtOrAfterPriv = true;
+            break;
+          }
+          bundleIdx += 1n;
+        }
+      }
+    }
+    if (privBundleIdx === null || !cpMatchedAtOrAfterPriv) {
+      throw new Error(
+        `Archived RootCheckpoint (${expectedCpPda}) at same slot ${cp.rootSlot} does not cryptographically commit to smoke PrivateTransfer bundle`,
+      );
+    }
   }
   if (cp.archivedSlot < cp.rootSlot) {
     throw new Error(`Archived RootCheckpoint archivedSlot (${cp.archivedSlot}) predates rootSlot (${cp.rootSlot})`);

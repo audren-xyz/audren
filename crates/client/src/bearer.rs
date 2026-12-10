@@ -441,109 +441,6 @@ fn is_numeric_tail_label(label: &str) -> bool {
     false
 }
 
-fn is_valid_punycode_label(rest: &str) -> bool {
-    if rest.is_empty() {
-        return false;
-    }
-    const BASE: u32 = 36;
-    const TMIN: u32 = 1;
-    const TMAX: u32 = 26;
-    const SKEW: u32 = 38;
-    const DAMP: u32 = 700;
-    let (basic, encoded) = match rest.rfind('-') {
-        Some(pos) => (&rest[..pos], &rest[pos + 1..]),
-        None => ("", rest),
-    };
-    if encoded.is_empty() || !basic.is_ascii() {
-        return false;
-    }
-    let mut output: Vec<char> = basic.chars().collect();
-    let mut n: u32 = 128;
-    let mut i: u32 = 0;
-    let mut bias: u32 = 72;
-    let bytes = encoded.as_bytes();
-    let mut pos = 0usize;
-    let mut decoded_non_ascii = 0usize;
-    while pos < bytes.len() {
-        let old_i = i;
-        let mut w: u32 = 1;
-        let mut k: u32 = BASE;
-        loop {
-            if pos >= bytes.len() {
-                return false;
-            }
-            let b = bytes[pos];
-            pos += 1;
-            let digit = match b {
-                b'a'..=b'z' => (b - b'a') as u32,
-                b'0'..=b'9' => (b - b'0') as u32 + 26,
-                _ => return false,
-            };
-            let Some(delta) = digit.checked_mul(w) else {
-                return false;
-            };
-            let Some(next_i) = i.checked_add(delta) else {
-                return false;
-            };
-            i = next_i;
-            let t = if k <= bias {
-                TMIN
-            } else if k >= bias + TMAX {
-                TMAX
-            } else {
-                k - bias
-            };
-            if digit < t {
-                break;
-            }
-            let Some(next_w) = w.checked_mul(BASE - t) else {
-                return false;
-            };
-            w = next_w;
-            k += BASE;
-        }
-        let out_len_plus_1 = (output.len() as u32) + 1;
-        // RFC 3492 adapt(i - old_i, out_len_plus_1, old_i == 0)
-        let mut d = if old_i == 0 {
-            (i - old_i) / DAMP
-        } else {
-            (i - old_i) >> 1
-        };
-        d += d / out_len_plus_1;
-        let mut adapt_k: u32 = 0;
-        while d > ((BASE - TMIN) * TMAX) / 2 {
-            d /= BASE - TMIN;
-            adapt_k += BASE;
-        }
-        bias = adapt_k + ((BASE - TMIN + 1) * d) / (d + SKEW);
-
-        let Some(next_n) = n.checked_add(i / out_len_plus_1) else {
-            return false;
-        };
-        n = next_n;
-        i %= out_len_plus_1;
-        if n < 128 {
-            return false;
-        }
-        let Some(ch) = char::from_u32(n) else {
-            return false;
-        };
-        // Reject C1 controls, whitespace, uppercase, and non-IDNA symbols (matching WHATWG UTS #46
-        // rejection of e.g. `xn--a.example` decoding to U+0080).
-        if ch.is_control()
-            || ch.is_whitespace()
-            || ch.is_uppercase()
-            || (!ch.is_alphanumeric() && !matches!(ch, '\u{200C}' | '\u{200D}'))
-        {
-            return false;
-        }
-        output.insert(i as usize, ch);
-        decoded_non_ascii += 1;
-        i += 1;
-    }
-    decoded_non_ascii > 0 && output.len() <= 63
-}
-
 fn is_valid_https_host(host: &str) -> bool {
     if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.ends_with('.') {
         return false;
@@ -552,19 +449,20 @@ fn is_valid_https_host(host: &str) -> bool {
         let inner = &host[1..host.len() - 1];
         return inner.parse::<std::net::Ipv6Addr>().is_ok();
     }
+    // Claude R12 F1 / Codex R12 #15: Reject all `xn--` Punycode/IDN labels identically in Rust and
+    // TypeScript (preventing both Unicode/UTS-46 cross-runtime drift and IDN homograph phishing on
+    // portable bearer claim URLs). Strictly allow canonical ASCII LDH labels, IPv4, and `[IPv6]`.
     let labels_ok = host.split('.').all(|label| {
         if label.is_empty()
             || label.len() > 63
             || label.starts_with('-')
             || label.ends_with('-')
+            || label.starts_with("xn--")
             || !label
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         {
             return false;
-        }
-        if let Some(puny_rest) = label.strip_prefix("xn--") {
-            return is_valid_punycode_label(puny_rest);
         }
         true
     });
@@ -1019,6 +917,8 @@ mod tests {
         assert_eq!(decode_bearer_note(&uri).unwrap().bundle_index, 123);
         assert!(decode_bearer_note(&format!("https://audren.xyz/claim?t={token}")).is_err());
         for bad in [
+            "",
+            "   ",
             "https:///evil.com",
             "https://ex_ample.com",
             "https://-bad-.com",
@@ -1038,10 +938,15 @@ mod tests {
             "https://xn--a.example/claim",
             "https://xn--.example/claim",
             "https://xn--abc-.example/claim",
+            "https://xn--bcher-kva.example/claim",
+            "https://xn--mi7c.example/claim",
+            "https://xn--1ug.example/claim",
+            "https://xn--vhk.example/claim",
+            "https://xn--n3h.example/claim",
+            "https://xn--ll-0ea.example/claim",
         ] {
             assert!(build_bearer_claim_uri(&token, Some(bad)).is_err(), "must reject {bad}");
         }
-        assert!(build_bearer_claim_uri(&token, Some("https://xn--bcher-kva.example/claim")).is_ok());
         assert!(build_bearer_claim_uri(&token, Some("https://[::1]/claim")).is_ok());
         assert!(build_bearer_claim_uri(&token, Some("https://192.0.2.1/claim")).is_ok());
 
