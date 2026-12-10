@@ -549,14 +549,23 @@ pub fn plan_threshold_balance_proof_excluding(
             });
         }
         let mut best_pair: Option<(u128, usize, usize)> = None;
-        for i in 0..asc.len() {
-            for j in (i + 1)..asc.len() {
-                let sum = (asc[i].amount as u128) + (asc[j].amount as u128);
+        // Codex R10 #15: Exact O(n) two-pointer scan on ascending-sorted notes finds the minimum-overshoot
+        // 2-note pair without O(n^2) stalls on heavily fragmented wallets.
+        if asc.len() >= 2 {
+            let mut lo = 0usize;
+            let mut hi = asc.len() - 1;
+            while lo < hi {
+                let sum = (asc[lo].amount as u128) + (asc[hi].amount as u128);
                 if sum >= req128 {
                     let excess = sum - req128;
-                    if best_pair.is_none_or(|(be, _, _)| excess < be) {
-                        best_pair = Some((excess, i, j));
+                    if best_pair.is_none_or(|(be, bi, bj)| {
+                        excess < be || (excess == be && (lo < bi || (lo == bi && hi < bj)))
+                    }) {
+                        best_pair = Some((excess, lo, hi));
                     }
+                    hi -= 1;
+                } else {
+                    lo += 1;
                 }
             }
         }

@@ -31,7 +31,7 @@ All addresses below are public on-chain Solana accounts. No private keys or RPC 
 
 ## Pool `#0` Active `VaultGuard` PDAs (`audren_pq1_guard`, `96 B` `AUDQVG01`)
 
-All Pool `#0` `VaultGuard` caps use a rolling `216,000`-slot linear refill window (`~24 h`). Tightening caps is instant; loosening caps is timelocked (`TIMELOCK_KIND_LOOSEN_VAULT_GUARD = 2`):
+All Pool `#0` `VaultGuard` caps use a rolling `216,000`-slot linear refill window (`~12.8 h` at Mainnet's active `200 ms` / `~4.68 slots/s` cadence under `SIMD-0525`). Tightening caps is instant; loosening caps is timelocked (`TIMELOCK_KIND_LOOSEN_VAULT_GUARD = 2`):
 
 | Cluster | Asset | Mint | `VaultGuard` PDA | Rolling Window Cap | Single-Tx Cap |
 |---|---|---|---|---:|---:|
@@ -70,15 +70,18 @@ Mainnet releases use deterministic Linux/Docker builds via the Solana Foundation
 
 ## Measured Local LiteSVM On-Chain Compute Units (Frozen BLS12-381 Keys)
 
-Measured on LiteSVM `0.18.3` against the frozen `303,792 B` production sBPFv3 binary (`d16b022a...` Docker verifiable):
+Measured on LiteSVM `0.18.3` against the frozen `303,792 B` production sBPFv3 binary (`program/target/deploy/audren.so`, `d16b022a...` Docker verifiable). On the unified `H = 26` Regular Redundant Binary Forest, **0-merge** appends occur only at `27` powers-of-two boundaries (`next_bundle = 2^k - 1`, `k = 0..=26`, e.g. empty-pool bundles `0` and `1`); **99.999973%** of steady-state appends execute **exactly 1 on-chain `Poseidon2(t=3)` merge** (`~210k CU`). Full matrix, Agave `4.5.0-rc.1` saturation benchmarks, and live `SIMD-0437-3` (`2,575` lamports/byte) rent economics are documented in [`docs/ENGINEERING_REVIEW.md`](ENGINEERING_REVIEW.md):
 
-| Flow | Instruction & Mode | Measured CU | Notes |
-|---|---|---|---|
-| **Pool Initialization** | `0x10 InitPool` | `48,117 CU` | Unified `H = 26` forest + `GlobalRootHistory` + `RentVault` |
-| **Native SOL Deposit + X-Wing** | `0x12 Deposit` (`NATIVE_SOL \| KEM_CAPSULE`) | `243,246 CU` | Includes `1,120 B` X-Wing envelope write + `Poseidon2(t=3)` + `A_global` G1 update |
-| **Private Transfer (1 X-Wing + 1 PQ Self-Memo)** | `0x14 Transact` (TS WASM BLS12-381 proof) | `143,780 CU` | Full BLS12-381 Groth16 verification + `Poseidon2` forest update + X-Wing envelope |
-| **Full Exit + Atomic WSOL Unwrap** | `0x14 Transact` (`UNWRAP_WSOL`, UniFFI / TS WASM) | `123,298`–`124,129 CU` | Read-only `GlobalRootHistory` |
-| **In-Place Saturated `RotateVk`** | `0x17 UpdatePool(RotateVk = 9)` | `554,058 CU` | Worst-case 104-G1-mul recomputation of `A_global` (52 live + 52 stable peaks), `<= 600,000 CU` budget |
+| Flow | Instruction & Mode | Measured CU (0-Merge / Steady 1-Merge) | Pinned Budget | Notes |
+|---|---|---|---|---|
+| **Pool Initialization** | `0x10 InitPool` | `52,742 CU` | `85,000` | Unified `H = 26` forest + `GlobalRootHistory` + `RentVault` |
+| **Register KEM Key** | `0x13 RegisterKemKey` | `11,109 CU` *(fresh)* / `9,324 CU` *(idem)* | `25,000` | `1,216 B` X-Wing PK registration (`AUDQKR01`) |
+| **Native SOL Deposit + X-Wing** | `0x12 Deposit` (`NATIVE_SOL \| KEM_CAPSULE`) | `246,936 CU` *(0-merge)* / **`458,547 CU`** *(1-merge)* | `520,000` | Worst-case `h = 24` + CoW `stable_peaks` snapshot `466,480 CU`; `h = 7` Subroot + CoW + 2 `OpenPage`s `500,151 CU` |
+| **Private Transfer (1–2 X-Wing + Self-Memo)** | `0x14 Transact` (`ASSET_MODE_PRIVATE`) | `143,780–163,468 CU` *(0-merge)* / **`371,574–389,224 CU`** *(1-merge)* | `680,000` | Worst-case 2-in/3-out + 2-KEM + `h = 7` Subroot + CoW + 4 `OpenPage`s `455,124 CU` (`~402k CU` ix alone) |
+| **Withdraw + Change (WSOL Unwrap / T22 Hook)** | `0x14 Transact` (`ASSET_MODE_PUBLIC`, change) | **`394,337 CU`** *(WSOL)* / **`385,853 CU`** *(T22 Hook)* | `720,000` / `800,000` | 1-merge steady state + `VaultGuard` + atomic WSOL unwrap / hook CPI |
+| **Full Exit + Atomic WSOL Unwrap** | `0x14 Transact` (`output_mask == 0`, `UNWRAP_WSOL`) | **`123,298–146,757 CU`** *(always, no merge)* | `200,000` | Read-only `GlobalRootHistory` (still writes `TreeState`/`RentVault`); succeeds at `MAX_BUNDLES` for notes `<= max_single_tx` |
+| **Private DeFi Swap + Refund + KEM** | `0x15 ExecViaEscrow` (mock router, 1-merge) | **`643,083 CU`** *(2 Poseidon2s + router CPI)* | `720,000` + route | Live Mainnet Jupiter/Kamino txs consume `498k–764k CU` |
+| **In-Place Saturated `RotateVk`** | `0x17 UpdatePool(RotateVk = 9)` | `554,062 CU` | `600,000` | Worst-case 104-G1-mul recomputation of `A_global` (52 live + 52 stable peaks) |
 
 ## Live Audren `v2.0.0` Mainnet & Devnet Receipts (Finalized Dec 9, 2026)
 
@@ -133,7 +136,7 @@ Measured on LiteSVM `0.18.3` against the frozen `303,792 B` production sBPFv3 bi
 python3 idl/generate-idl.py && python3 idl/verify-idl.py
 CI=1 npx --yes pnpm@10 --dir packages/sdk install --frozen-lockfile
 CI=1 npx --yes pnpm@10 --dir packages/sdk build
-# Publish @audren-xyz/sdk@2.0.10 (and update downstream lockfiles) -> push clean Commit 1 -> wait for 4/4 CI green.
+# Publish @audren-xyz/sdk@2.0.11 (and update downstream lockfiles) -> push clean Commit 1 -> wait for 4/4 CI green.
 
 # Build deterministic Linux/Docker sBPFv3 artifact
 ./scripts/upgrade-program.sh build-verifiable

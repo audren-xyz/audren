@@ -3127,3 +3127,469 @@ test('R9 regressions: frozen VK hex arrays, strict Mode 3 shape, bearer host par
   store.ingestBundlePages(pages);
   assert.equal(store.frontierBundleStart + BigInt(store.frontierBundles.length), BigInt(512 * 318));
 });
+
+test('R10 regressions: multi-bundle subroot carry (#11), Token-2022 357B Multisig padding (#12), exact inAmount (#13), object holdingsProof (#14), O(n) pair planner (#15), IPv4 host parity (#16), fallback AbortSignal listener cleanup (#17), SubmitResponse validation (#24)', async () => {
+  const {
+    AUDREN_PROGRAM_ID,
+    AudrenBalanceProofError,
+    AudrenGatewayClient,
+    AudrenSwapRouter,
+    OPEN_PAGE_KIND_SUBROOT,
+    WSOL_MINT,
+    buildBearerClaimUri,
+    decodeBearerNote,
+    encodeBearerNote,
+    inspectToken2022SelfPaySafety,
+    parseToken2022TransferFeeConfig,
+    parseToken2022TransferHook,
+    planAutoOpenPages,
+    planThresholdBalanceProof,
+  } = await import('../dist/index.js');
+
+  // R10 #11: planAutoOpenPages simulates sequential Regular Redundant Binary Forest carries
+  // across `numBundles` (digits[0..7] == 1, subrootCount == 317 -> 1st bundle leaves h=7 at 1
+  // and 2nd bundle carries h=7 -> emits subroot #317 -> next subroot #318 opens SubrootPage #1!).
+  const digits = new Uint8Array(26);
+  for (let h = 0; h < 8; h++) digits[h] = 1;
+  const rollovers2 = planAutoOpenPages({
+    tree: {
+      nextBundleIndex: 81_790n,
+      nextMemoIndex: 0n,
+      nextSiblingIndex: 0n,
+      nextKemIndex: 0n,
+      nfCount: 0n,
+      subrootCount: 317n,
+      digits,
+    },
+    numBundles: 2,
+    numMemos: 0,
+    numSiblings: 0,
+    numKems: 0,
+    numNfs: 0,
+  });
+  assert.ok(
+    rollovers2.some((r) => r.pageKind === OPEN_PAGE_KIND_SUBROOT && r.pageSeq === 1n),
+    `Expected SubrootPage #1 rollover for 2 bundles at carry boundary, got ${JSON.stringify(rollovers2, (_k, v) => (typeof v === 'bigint' ? v.toString() : v))}`,
+  );
+  const rollovers1 = planAutoOpenPages({
+    tree: {
+      nextBundleIndex: 81_790n,
+      nextMemoIndex: 0n,
+      nextSiblingIndex: 0n,
+      nextKemIndex: 0n,
+      nfCount: 0n,
+      subrootCount: 317n,
+      digits,
+    },
+    numBundles: 1,
+    numMemos: 0,
+    numSiblings: 0,
+    numKems: 0,
+    numNfs: 0,
+  });
+  assert.equal(
+    rollovers1.some((r) => r.pageKind === OPEN_PAGE_KIND_SUBROOT && r.mandatory),
+    false,
+    'Single bundle before carry must not spuriously mark SubrootPage #1 mandatory',
+  );
+
+  // R10 #12: Token-2022 TLV parser handles SPL Token-2022 Multisig::LEN (355 -> 357 B) 2-byte
+  // ExtensionType::Uninitialized trailing zero padding without rejecting valid mint extensions.
+  const paddedMint = new Uint8Array(357);
+  paddedMint[165] = 1; // AccountType::Mint
+  const pdv = new DataView(paddedMint.buffer);
+  // First TLV: TransferFeeConfig (type = 1, len = 108) at offset 166..278
+  pdv.setUint16(166, 1, true);
+  pdv.setUint16(168, 108, true);
+  // olderTransferFee at +72: epoch=0, maxFee=5000, bps=150
+  pdv.setBigUint64(170 + 72, 0n, true);
+  pdv.setBigUint64(170 + 80, 5000n, true);
+  pdv.setUint16(170 + 88, 150, true);
+  // newerTransferFee at +90: epoch=0, maxFee=5000, bps=150
+  pdv.setBigUint64(170 + 90, 0n, true);
+  pdv.setBigUint64(170 + 98, 5000n, true);
+  pdv.setUint16(170 + 106, 150, true);
+  // Second TLV: dummy extension type=99, len=73 at offset 278..355 (leaving exactly 2 zero bytes at 355..357)
+  pdv.setUint16(278, 99, true);
+  pdv.setUint16(280, 73, true);
+  // Trailing bytes [355, 356] == [0, 0] (ExtensionType::Uninitialized)
+  const parsedTf = parseToken2022TransferFeeConfig(paddedMint, 0n);
+  assert.ok(parsedTf !== null);
+  assert.equal(parsedTf.bps, 150n);
+  assert.equal(parsedTf.maxFee, 5000n);
+  assert.equal(parseToken2022TransferHook(paddedMint), null);
+  assert.equal(inspectToken2022SelfPaySafety(paddedMint).safe, true);
+  // Non-zero 2-byte trailer at offset 355 must still fail closed (malformed TLV)
+  const badTrailer = paddedMint.slice();
+  badTrailer[355] = 7;
+  assert.equal(inspectToken2022SelfPaySafety(badTrailer).safe, false);
+
+  // R10 #13: AudrenSwapRouter & Jupiter adapter reject mismatched inAmount
+  const mismatchRouter = new AudrenSwapRouter({
+    providers: ['jupiter'],
+    jupiter: { apiKey: 'test-key' },
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          inputMint: WSOL_MINT,
+          outputMint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+          inAmount: '500000', // half of requested 1_000_000!
+          outAmount: '200000',
+          otherAmountThreshold: '198000',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+  });
+  await assert.rejects(
+    () =>
+      mismatchRouter.quote({
+        inputMint: WSOL_MINT,
+        outputMint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+        amount: '1000000',
+        slippageBps: 50,
+      }),
+    /inAmount|mismatch/i,
+  );
+
+  // R10 #14: AudrenGatewayClient rejects malformed object holdingsProof identically to string input
+  assert.throws(
+    () =>
+      new AudrenGatewayClient('https://gw.test', {
+        holdingsProof: /** @type {any} */ ({
+          schema: 'audren-balance-proof/v2',
+          programId: AUDREN_PROGRAM_ID,
+          poolId: 0,
+          vkId: 0,
+          mint: WSOL_MINT,
+          minThreshold: '1000',
+          verifierDomain: 'example.com',
+          challengeHex: '22'.repeat(32),
+          expiresAtUnix: 0,
+          proofs: [],
+        }),
+      }),
+    (e) => e instanceof AudrenBalanceProofError && e.code === 'INVALID_FORMAT',
+  );
+
+  // R10 #15: O(n) two-pointer Mode 3 pair planner handles 20,000 one-unit notes in milliseconds
+  const mint32 = new Uint8Array(32).fill(0x11);
+  const bigNotes = Array.from({ length: 20_000 }, (_, i) => {
+    const nf = new Uint8Array(32);
+    new DataView(nf.buffer).setUint32(0, i, true);
+    return {
+      poolId: 0,
+      bundleIndex: BigInt(i),
+      slotInBundle: 0,
+      amount: 1n,
+      mint: mint32,
+      nullifier: nf,
+      spent: false,
+      authenticated: true,
+    };
+  });
+  const tStart = Date.now();
+  const plan = planThresholdBalanceProof(bigNotes, 3n);
+  const planMs = Date.now() - tStart;
+  assert.ok(plan !== null);
+  assert.equal(plan.chunks.length, 2);
+  assert.equal(plan.totalCovered, 3n);
+  assert.ok(planMs < 250, `Expected O(n) pair planner < 250ms for 20k notes, took ${planMs}ms`);
+
+  // R10 #16 / Claude F1: Numeric IPv4 host parity across Rust & TS (rejects non-canonical octets)
+  const bTok = encodeBearerNote({
+    network: 'mainnet',
+    poolId: 0,
+    secret: new Uint8Array(32).fill(0x52),
+    bundleIndex: 1n,
+    memoIndex: 2n,
+  });
+  for (const badIp of [
+    'https://192.0.2.256/claim',
+    'https://1.2.3/claim',
+    'https://2130706433/claim',
+    'https://192.0.02.1/claim',
+    'https://foo.0x1/claim',
+  ]) {
+    assert.throws(() => buildBearerClaimUri(bTok, badIp), `must reject non-canonical IPv4 ${badIp}`);
+    assert.throws(() => decodeBearerNote(`${badIp}#${bTok}`), `must reject decode of ${badIp}`);
+  }
+  const okIpUri = buildBearerClaimUri(bTok, 'https://192.0.2.1/claim');
+  assert.equal(decodeBearerNote(okIpUri).token, bTok);
+
+  // R10 #17: Fallback AbortSignal.any listener cleanup does not leak on reused caller AbortController
+  const origAny = AbortSignal.any;
+  try {
+    Object.defineProperty(AbortSignal, 'any', { value: undefined, configurable: true });
+    let addCount = 0;
+    let removeCount = 0;
+    const ctrl = new AbortController();
+    const origAdd = ctrl.signal.addEventListener.bind(ctrl.signal);
+    const origRem = ctrl.signal.removeEventListener.bind(ctrl.signal);
+    ctrl.signal.addEventListener = (...args) => {
+      addCount++;
+      return origAdd(...args);
+    };
+    ctrl.signal.removeEventListener = (...args) => {
+      removeCount++;
+      return origRem(...args);
+    };
+    const cleanupRouter = new AudrenSwapRouter({
+      providers: ['jupiter'],
+      jupiter: { apiKey: 'test-key' },
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            inputMint: WSOL_MINT,
+            outputMint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+            inAmount: '1000000',
+            outAmount: '200000',
+            otherAmountThreshold: '198000',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+    });
+    await cleanupRouter.quote({
+      inputMint: WSOL_MINT,
+      outputMint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+      amount: '1000000',
+      slippageBps: 50,
+      signal: ctrl.signal,
+    });
+    assert.equal(addCount, 1);
+    assert.equal(removeCount, 1, 'fallback AbortController listener must be removed in finally');
+  } finally {
+    Object.defineProperty(AbortSignal, 'any', { value: origAny, configurable: true });
+  }
+
+  // R10 #24: submitRelayedInstruction validates mandatory SubmitResponse fields
+  const validSig64 = '1'.repeat(64);
+  for (const [label, body] of [
+    [
+      'missing relayerPubkey',
+      { ok: true, status: 'confirmed', cluster: 'mainnet', signature: validSig64, openedPagesCount: 0, feeMode: 'self_paying' },
+    ],
+    [
+      'invalid openedPagesCount',
+      { ok: true, status: 'confirmed', cluster: 'mainnet', signature: validSig64, relayerPubkey: WSOL_MINT, openedPagesCount: -1, feeMode: 'self_paying' },
+    ],
+    [
+      'invalid feeMode',
+      { ok: true, status: 'confirmed', cluster: 'mainnet', signature: validSig64, relayerPubkey: WSOL_MINT, openedPagesCount: 0, feeMode: 'bogus' },
+    ],
+  ]) {
+    const cli = new AudrenGatewayClient('https://gw.test', {
+      fetch: async () =>
+        new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+    });
+    await assert.rejects(
+      () => cli.submitRelayedInstruction({ instructionDataB64: 'AA==', accounts: [] }),
+      (err) => err.code === 'INVALID_SUBMIT_RESPONSE' && err.signature === validSig64,
+      `Must reject SubmitResponse with ${label}`,
+    );
+  }
+
+  // R10-fix #4: planAutoOpenPages checks proactive SubrootPage lookahead against PRE-append subrootCount
+  const digitsCarryH7 = new Uint8Array(26);
+  for (let h = 0; h < 7; h++) digitsCarryH7[h] = 1;
+  digitsCarryH7[7] = 2;
+  const targets285 = planAutoOpenPages({
+    programId: AUDREN_PROGRAM_ID,
+    poolId: 0,
+    tree: {
+      nextBundleIndex: 73_343n,
+      nextSiblingIndex: 0n,
+      subrootCount: 285n,
+      nextMemoIndex: 0n,
+      nextKemIndex: 0n,
+      nfCount: 0n,
+      digits: digitsCarryH7,
+    },
+    numBundles: 1,
+    numSiblings: 0,
+    numMemos: 0,
+    numKems: 0,
+    numNfs: 0,
+  });
+  assert.equal(
+    targets285.some((t) => t.pageKind === OPEN_PAGE_KIND_SUBROOT),
+    false,
+    'R10-fix #4: must NOT schedule proactive SubrootPage[1] when pre-append subrootCount=285 < 286',
+  );
+  const targets286 = planAutoOpenPages({
+    programId: AUDREN_PROGRAM_ID,
+    poolId: 0,
+    tree: {
+      nextBundleIndex: 73_344n,
+      nextSiblingIndex: 0n,
+      subrootCount: 286n,
+      nextMemoIndex: 0n,
+      nextKemIndex: 0n,
+      nfCount: 0n,
+      digits: new Uint8Array(26),
+    },
+    numBundles: 1,
+    numSiblings: 0,
+    numMemos: 0,
+    numKems: 0,
+    numNfs: 0,
+  });
+  assert.equal(
+    targets286.some((t) => t.pageKind === OPEN_PAGE_KIND_SUBROOT && t.pageSeq === 1n && !t.mandatory),
+    true,
+    'R10-fix #4: must schedule proactive SubrootPage[1] when pre-append subrootCount=286 >= 286',
+  );
+
+  // R10-fix #5: Explicit provider selection validates inAmount/mints, OKX propagates fromTokenAmount,
+  // and leading-zero request amounts normalize cleanly to match canonical provider inAmount
+  const usdcMint = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+  const dflowMismatchRouter = new AudrenSwapRouter({
+    providers: ['dflow'],
+    dflow: { apiKey: 'test-key' },
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          inputMint: WSOL_MINT,
+          outputMint: usdcMint,
+          inAmount: '500',
+          outAmount: '2000',
+          otherAmountThreshold: '1980',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+  });
+  await assert.rejects(
+    () =>
+      dflowMismatchRouter.quote({
+        provider: 'dflow',
+        inputMint: WSOL_MINT,
+        outputMint: usdcMint,
+        amount: '1000',
+        slippageBps: 50,
+      }),
+    /mismatched inAmount/i,
+    'R10-fix #5: explicit provider selection must reject mismatched inAmount',
+  );
+  const leadingZeroRouter = new AudrenSwapRouter({
+    providers: ['dflow'],
+    dflow: { apiKey: 'test-key' },
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          inputMint: WSOL_MINT,
+          outputMint: usdcMint,
+          inAmount: '1000',
+          outAmount: '2000',
+          otherAmountThreshold: '1980',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+  });
+  const lzRes = await leadingZeroRouter.quote({
+    provider: 'dflow',
+    inputMint: WSOL_MINT,
+    outputMint: usdcMint,
+    amount: '01000',
+    slippageBps: 50,
+  });
+  assert.equal(lzRes.winner.inAmount, '1000', 'R10-fix #5: leading-zero input must match canonical 1000');
+  const okxMismatchRouter = new AudrenSwapRouter({
+    providers: ['okx'],
+    okx: { apiKey: 'k', secretKey: 's', passphrase: 'p' },
+    allowUnverifiedRouter: true,
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          code: '0',
+          data: [
+            {
+              routerResult: {
+                fromTokenAmount: '500',
+                toTokenAmount: '2000',
+              },
+              instructionLists: [
+                {
+                  programId: '6m2CDdhRgxpH4WjvdzxAYbGxwdGUz5MziiL5jek2kBma',
+                  accounts: [
+                    { pubkey: WSOL_MINT, isSigner: true, isWritable: false },
+                  ],
+                  data: 'AA==',
+                },
+              ],
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+  });
+  await assert.rejects(
+    () =>
+      okxMismatchRouter.quote({
+        provider: 'okx',
+        escrowPubkey: WSOL_MINT,
+        inputMint: WSOL_MINT,
+        outputMint: usdcMint,
+        amount: '1000',
+        slippageBps: 50,
+      }),
+    /mismatched inAmount/i,
+    'R10-fix #5: OKX must propagate routerResult.fromTokenAmount instead of substituting req.amount',
+  );
+
+  // R10-fix #14: Stalled HTTP body read must still abort on timeout when AbortSignal.any is absent
+  const origAny2 = AbortSignal.any;
+  try {
+    Object.defineProperty(AbortSignal, 'any', { value: undefined, configurable: true });
+    const callerCtrl2 = new AbortController();
+    const slowBodyRouter = new AudrenSwapRouter({
+      timeoutMs: 15,
+      providers: ['dflow'],
+      dflow: { apiKey: 'test-key' },
+      fetchImpl: async () =>
+        /** @type {Response} */ ({
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          type: 'basic',
+          headers: new Headers({ 'content-type': 'application/json' }),
+          body: { cancel: async () => {} },
+          json: () =>
+            new Promise((resolve) =>
+              setTimeout(
+                () =>
+                  resolve({
+                    inputMint: WSOL_MINT,
+                    outputMint: usdcMint,
+                    inAmount: '1000',
+                    outAmount: '2000',
+                  }),
+                120,
+              ),
+            ),
+          text: async () => '',
+        }),
+    });
+    const tBody0 = Date.now();
+    await assert.rejects(
+      () =>
+        slowBodyRouter.quote({
+          provider: 'dflow',
+          inputMint: WSOL_MINT,
+          outputMint: usdcMint,
+          amount: '1000',
+          slippageBps: 50,
+          signal: callerCtrl2.signal,
+        }),
+      'R10-fix #14: stalled body read must abort under fallback timeout signal',
+    );
+    assert.ok(Date.now() - tBody0 < 100, 'stalled body read must abort near 15ms timeout');
+  } finally {
+    Object.defineProperty(AbortSignal, 'any', { value: origAny2, configurable: true });
+  }
+
+  // R10-fix #27: Bearer URL host parity rejects bare 0x / 0X tail labels
+  assert.throws(() => buildBearerClaimUri(bTok, 'https://foo.0x/claim'));
+  assert.throws(() => buildBearerClaimUri(bTok, 'https://foo.0X/claim'));
+});

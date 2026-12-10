@@ -155,7 +155,7 @@ export function inspectToken2022SelfPaySafety(
   const dv = new DataView(mintData.buffer, mintData.byteOffset, mintData.byteLength);
   let pos = TOKEN_2022_TLV_START;
   while (pos < mintData.byteLength) {
-    if (pos + 4 > mintData.byteLength) {
+    if (pos + 2 > mintData.byteLength) {
       return {
         safe: false,
         reason: 'Token-2022 TLV extension header is truncated.',
@@ -163,7 +163,16 @@ export function inspectToken2022SelfPaySafety(
       };
     }
     const extType = dv.getUint16(pos, true);
+    // SPL Token-2022 uses a 2-byte `ExtensionType::Uninitialized` (`0x0000`) terminator
+    // (including 355 -> 357 byte Multisig::LEN padding in `adjust_len_for_multisig`).
     if (extType === 0) break;
+    if (pos + 4 > mintData.byteLength) {
+      return {
+        safe: false,
+        reason: 'Token-2022 TLV extension header is truncated.',
+        extensions: ['MalformedTlv'],
+      };
+    }
     const extLen = dv.getUint16(pos + 2, true);
     const valStart = pos + 4;
     const valEnd = valStart + extLen;

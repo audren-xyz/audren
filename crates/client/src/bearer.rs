@@ -410,6 +410,37 @@ fn decode_raw_audb1(raw_token: &str) -> Result<DecodedBearerNote, ClientError> {
     })
 }
 
+fn is_canonical_ipv4(host: &str) -> bool {
+    let mut count = 0usize;
+    for part in host.split('.') {
+        count += 1;
+        if count > 4 || part.is_empty() || part.len() > 3 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        if part.len() > 1 && part.starts_with('0') {
+            return false;
+        }
+        if part.parse::<u8>().is_err() {
+            return false;
+        }
+    }
+    count == 4
+}
+
+fn is_numeric_tail_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if label.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(hex) = label.strip_prefix("0x").or_else(|| label.strip_prefix("0X")) {
+        // WHATWG URL parses bare `0x` / `0X` as numeric IPv4 tail `0` and rejects hosts like `foo.0x`.
+        return hex.is_empty() || hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    false
+}
+
 fn is_valid_https_host(host: &str) -> bool {
     if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.ends_with('.') {
         return false;
@@ -418,7 +449,7 @@ fn is_valid_https_host(host: &str) -> bool {
         let inner = &host[1..host.len() - 1];
         return inner.parse::<std::net::Ipv6Addr>().is_ok();
     }
-    host.split('.').all(|label| {
+    let labels_ok = host.split('.').all(|label| {
         !label.is_empty()
             && label.len() <= 63
             && !label.starts_with('-')
@@ -426,7 +457,19 @@ fn is_valid_https_host(host: &str) -> bool {
             && label
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    })
+    });
+    if !labels_ok {
+        return false;
+    }
+    // Claude R10 F1 / Codex R10 #16: Enforce WHATWG URL "ends-in-a-number" rule identically
+    // across Rust/Swift/Kotlin and TypeScript: any host whose last label is numeric (or 0x hex)
+    // must be a strict canonical dotted-quad IPv4 address (rejecting e.g. 1.2.3.256, 1.2.3.4.5, 12345).
+    if let Some(last) = host.rsplit('.').next() {
+        if is_numeric_tail_label(last) {
+            return is_canonical_ipv4(host);
+        }
+    }
+    true
 }
 
 fn is_valid_port(port: &str) -> bool {
@@ -874,11 +917,19 @@ mod tests {
             "https://audren.xyz/foo\\bar",
             "https://bücher.example",
             "https://[1::2::3]/claim",
+            "https://192.0.2.256/claim",
+            "https://1.2.3/claim",
+            "https://2130706433/claim",
+            "https://192.0.02.1/claim",
+            "https://foo.0x1/claim",
+            "https://foo.0x/claim",
+            "https://foo.0X/claim",
         ] {
             assert!(build_bearer_claim_uri(&token, Some(bad)).is_err(), "must reject {bad}");
         }
         assert!(build_bearer_claim_uri(&token, Some("https://xn--bcher-kva.example/claim")).is_ok());
         assert!(build_bearer_claim_uri(&token, Some("https://[::1]/claim")).is_ok());
+        assert!(build_bearer_claim_uri(&token, Some("https://192.0.2.1/claim")).is_ok());
 
         let prep = prepare_bearer_note(&secret, [0x99u8; 32], 50_000, &audren_core::WSOL_MINT, [0u8; 14])
             .unwrap();

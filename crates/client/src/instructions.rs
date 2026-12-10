@@ -776,23 +776,45 @@ pub fn plan_auto_open_pages(
     );
     let _ = check_kind;
     if num_bundles > 0 {
+        // Codex R10 #11: Simulate each sequential bundle append through the Regular Redundant Binary
+        // Forest digit state (matching `program/src/forest.rs:252-302`) so multi-bundle batches whose
+        // 2nd+ append carries at h=7 across a SubrootPage boundary emit the mandatory SubrootPage target.
         let sr_cap = SUBROOTS_PER_PAGE as u64;
-        let sr_seq = tree.subroot_count / sr_cap;
-        let sr_slot = tree.subroot_count % sr_cap;
-        let emits_subroot = tree.digits.iter().position(|&d| d == 2) == Some(7);
-        if sr_seq > 0 && sr_slot == 0 && emits_subroot {
-            maybe_push(
-                OPEN_PAGE_KIND_SUBROOT,
-                sr_seq,
-                derive_subroot_pda(program_id, pool_id, sr_seq).0,
-                true,
-            );
+        let mut sim_digits = tree.digits;
+        let mut sim_sr_count = tree.subroot_count;
+        for _ in 0..num_bundles {
+            if let Some(h) = sim_digits.iter().position(|&d| d == 2) {
+                sim_digits[h] = 0;
+                if h + 1 < sim_digits.len() {
+                    sim_digits[h + 1] = sim_digits[h + 1].saturating_add(1);
+                }
+                if h == 7 {
+                    let sr_seq = sim_sr_count / sr_cap;
+                    let sr_slot = sim_sr_count % sr_cap;
+                    if sr_seq > 0 && sr_slot == 0 {
+                        maybe_push(
+                            OPEN_PAGE_KIND_SUBROOT,
+                            sr_seq,
+                            derive_subroot_pda(program_id, pool_id, sr_seq).0,
+                            true,
+                        );
+                    }
+                    sim_sr_count = sim_sr_count.saturating_add(1);
+                }
+            }
+            sim_digits[0] = sim_digits[0].saturating_add(1);
         }
-        if sr_slot >= OPEN_PAGE_SUBROOT_LOOKAHEAD_SLOT {
+        // Codex R10 #4: Check proactive SubrootPage lookahead against the PRE-append
+        // `tree.subroot_count` (matching on-chain `program/src/lib.rs:596-597, 631-632`), NOT the
+        // post-append `sim_sr_count`, so prepended `OpenPage(Subroot, cur_seq + 1)` is never
+        // rejected with `PageSeqOutOfRange` at boundaries like `next_bundle = 73,343` (`subroot = 285`).
+        let cur_sr_seq = tree.subroot_count / sr_cap;
+        let cur_sr_slot = tree.subroot_count % sr_cap;
+        if cur_sr_slot >= OPEN_PAGE_SUBROOT_LOOKAHEAD_SLOT {
             maybe_push(
                 OPEN_PAGE_KIND_SUBROOT,
-                sr_seq + 1,
-                derive_subroot_pda(program_id, pool_id, sr_seq + 1).0,
+                cur_sr_seq + 1,
+                derive_subroot_pda(program_id, pool_id, cur_sr_seq + 1).0,
                 false,
             );
         }
@@ -2364,5 +2386,56 @@ mod tests {
             &[],
         )
         .is_err());
+    }
+
+    #[test]
+    fn subroot_proactive_lookahead_uses_pre_append_count() {
+        let prog = Address::new_from_array([7u8; 32]);
+        let existing = BTreeSet::new();
+        // Reachable state: `next_bundle = 73_343`, `subroot_count = 285` (< lookahead 286),
+        // with `digits[7] == 2` so the next append will carry at h=7 and produce subroot 286.
+        // Prepending `OpenPage(Subroot, 1)` BEFORE the append would fail on-chain with PageSeqOutOfRange.
+        let mut digits = [0u8; 26];
+        digits[0] = 1;
+        digits[1] = 1;
+        digits[2] = 1;
+        digits[3] = 1;
+        digits[4] = 1;
+        digits[5] = 1;
+        digits[6] = 1;
+        digits[7] = 2;
+        let tree_285 = TreeStateHeader {
+            version: audren_core::PROTOCOL_VERSION,
+            bump: 255,
+            rent_bump: 254,
+            pool_id: 0,
+            next_bundle_index: 73_343,
+            next_sibling_index: 0,
+            subroot_count: 285,
+            next_memo_index: 0,
+            next_kem_index: 0,
+            nf_count: 0,
+            stable_epoch_id: 0,
+            stable_bundle_index: 0,
+            digits,
+            stable_digits: [0u8; 26],
+        };
+        let specs_285 = plan_auto_open_pages(&prog, 0, &tree_285, 1, 0, 0, 0, 0, &existing);
+        assert!(
+            !specs_285.iter().any(|s| s.page_kind == OPEN_PAGE_KIND_SUBROOT),
+            "must NOT schedule proactive SubrootPage[1] when pre-append subroot_count=285 < 286"
+        );
+
+        let tree_286 = TreeStateHeader {
+            subroot_count: 286,
+            ..tree_285
+        };
+        let specs_286 = plan_auto_open_pages(&prog, 0, &tree_286, 1, 0, 0, 0, 0, &existing);
+        assert!(
+            specs_286
+                .iter()
+                .any(|s| s.page_kind == OPEN_PAGE_KIND_SUBROOT && s.page_seq == 1 && !s.mandatory),
+            "must schedule proactive SubrootPage[1] once pre-append subroot_count=286 >= 286"
+        );
     }
 }

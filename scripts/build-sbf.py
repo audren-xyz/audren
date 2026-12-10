@@ -143,17 +143,6 @@ def main():
     output = args.sbf_out_dir.resolve()
     artifact = output / f"{name}.so"
     stamp = output / f"{name}.build.json"
-    stamp.unlink(missing_ok=True)
-    if not BUILDER.exists():
-        if args.offline:
-            parser.error("pinned builder is absent; run a build without --offline to install it")
-        subprocess.run([
-            "cargo", f"+{HOST_VERSION}", "install", "cargo-build-sbf",
-            "--version", BUILDER_VERSION, "--locked", "--root", str(INSTALL),
-        ], check=True)
-    actual = subprocess.check_output([str(BUILDER), "--version"], text=True)
-    if actual.splitlines()[0] != f"cargo-build-sbf {BUILDER_VERSION}":
-        raise ValueError("pinned cargo-build-sbf version mismatch")
     cargo_args = args.cargo_args
     if cargo_args[:1] == ["--"]:
         cargo_args = cargo_args[1:]
@@ -170,16 +159,12 @@ def main():
         if output in prod_dirs:
             parser.error("refusing to build --features test-vk-rotation into production target/deploy directory")
         feature_args = ["--features", "test-vk-rotation"]
-    command = [str(BUILDER), "--arch", ARCH, "--tools-version", TOOLS_VERSION,
-               "--manifest-path", str(manifest), "--sbf-out-dir", str(output)]
     if args.offline:
         tools = Path.home() / ".cache" / "solana" / TOOLS_VERSION / "platform-tools"
         if not (tools / "rust" / "bin" / "rustc").is_file():
             parser.error("pinned platform tools are absent; an offline build cannot install them")
-        command += ["--offline", "--skip-tools-install"]
-    if args.jobs:
-        command += ["--jobs", str(args.jobs)]
-    command += ["--", *([] if "--locked" in cargo_args else ["--locked"]), *feature_args, *cargo_args]
+        if not BUILDER.exists():
+            parser.error("pinned builder is absent; run a build without --offline to install it")
     env = os.environ.copy()
     # The compiler owns target selection and -z defs (unresolved symbols are fatal).
     # Ambient overrides must not silently change this build's architecture or linkage.
@@ -190,6 +175,24 @@ def main():
             parser.error(f"unset {key}; build the pinned target without ambient compiler overrides")
     if any(key.startswith("CARGO_PROFILE_") for key in env):
         parser.error("unset CARGO_PROFILE_*; release optimization is defined in the workspace manifest")
+    # Codex R10 #27: Remove stale stamp ONLY AFTER all CLI, output-dir, offline, and environment
+    # validations pass so rejected invocations never erase an existing production build stamp.
+    if not BUILDER.exists():
+        subprocess.run([
+            "cargo", f"+{HOST_VERSION}", "install", "cargo-build-sbf",
+            "--version", BUILDER_VERSION, "--locked", "--root", str(INSTALL),
+        ], check=True)
+    actual = subprocess.check_output([str(BUILDER), "--version"], text=True)
+    if actual.splitlines()[0] != f"cargo-build-sbf {BUILDER_VERSION}":
+        raise ValueError("pinned cargo-build-sbf version mismatch")
+    command = [str(BUILDER), "--arch", ARCH, "--tools-version", TOOLS_VERSION,
+               "--manifest-path", str(manifest), "--sbf-out-dir", str(output)]
+    if args.offline:
+        command += ["--offline", "--skip-tools-install"]
+    if args.jobs:
+        command += ["--jobs", str(args.jobs)]
+    command += ["--", *([] if "--locked" in cargo_args else ["--locked"]), *feature_args, *cargo_args]
+    stamp.unlink(missing_ok=True)
     env["CARGO_INCREMENTAL"] = "0"
     env["CARGO_TARGET_SBPFV3_SOLANA_SOLANA_RUSTFLAGS"] = f"--remap-path-prefix={ROOT}=/audren-source"
     source_sha256_before = compute_source_sha256(manifest)

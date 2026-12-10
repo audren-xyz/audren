@@ -1221,6 +1221,16 @@ export function GatewaysExperience() {
       .replace(/[^\x21-\x7e]/g, '')
       .toLowerCase()
 
+  const holdingsGateDomainError = useMemo(() => {
+    const raw = holdingsGateDomain.trim()
+    if (!raw) return null
+    const norm = normalizeHoldingsDomain(raw)
+    if (norm.length > 128) {
+      return `verifierDomain is ${norm.length} ASCII bytes; maximum allowed by createHoldingsThresholdGateHook is 128 bytes.`
+    }
+    return null
+  }, [holdingsGateDomain])
+
   const holdingsGateDomainWarning = useMemo(() => {
     const raw = holdingsGateDomain.trim()
     if (!raw) {
@@ -1285,11 +1295,11 @@ export function GatewaysExperience() {
     const raw = holdingsGateMaxRootAgeSlots.trim()
     if (!raw) return null
     if (!/^\d+$/.test(raw)) {
-      return 'Must be a positive whole integer >= 1 (or leave blank to disable maxRootAgeSlots).'
+      return 'Must be a non-negative whole integer >= 0 (0 = current slot only; leave blank to disable maxRootAgeSlots).'
     }
     const val = Number(raw)
-    if (!Number.isSafeInteger(val) || val < 1) {
-      return 'Must be a positive whole integer >= 1 (or leave blank to disable maxRootAgeSlots).'
+    if (!Number.isSafeInteger(val) || val < 0) {
+      return 'Must be a non-negative whole integer >= 0 (0 = current slot only; leave blank to disable maxRootAgeSlots).'
     }
     return null
   }, [holdingsGateMaxRootAgeSlots])
@@ -1329,18 +1339,28 @@ export function GatewaysExperience() {
     return null
   }, [holdingsGateRateLimitPerMin])
 
+  const effectiveDefaultVerifyPerIp = useMemo(() => {
+    const rawRate = holdingsGateRateLimitPerMin.trim()
+    const parsedRate =
+      /^\d+$/.test(rawRate) && Number.isSafeInteger(Number(rawRate)) && Number(rawRate) >= 1
+        ? Number(rawRate)
+        : 30
+    return Math.max(60, parsedRate * 2)
+  }, [holdingsGateRateLimitPerMin])
+
   const holdingsGateVerifyPerIpError = useMemo(() => {
     const raw = holdingsGateVerifyPerIpPerMin.trim()
     if (!raw) return null
     if (!/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) {
-      return 'Must be a non-negative whole integer >= 0 (0 disables IP pre-pairing limit; blank uses default 60).'
+      return `Must be a non-negative whole integer >= 0 (0 disables IP pre-pairing limit; blank uses default ${effectiveDefaultVerifyPerIp} = max(60, 2x rateLimitPerMin)).`
     }
     return null
-  }, [holdingsGateVerifyPerIpPerMin])
+  }, [holdingsGateVerifyPerIpPerMin, effectiveDefaultVerifyPerIp])
 
   const holdingsGateHookErrors = useMemo(() => {
     return [
       holdingsGateMintError,
+      holdingsGateDomainError,
       holdingsGateThresholdError,
       holdingsGateBucketSecError,
       holdingsGateMaxRootAgeError,
@@ -1351,6 +1371,7 @@ export function GatewaysExperience() {
     ].filter((err): err is string => Boolean(err))
   }, [
     holdingsGateMintError,
+    holdingsGateDomainError,
     holdingsGateThresholdError,
     holdingsGateBucketSecError,
     holdingsGateMaxRootAgeError,
@@ -1468,7 +1489,7 @@ export function GatewaysExperience() {
       )
     }
     optionLines.push(`    requireExpiry: ${holdingsGateRequireExpiry ? 'true' : 'false'},`)
-    if (maxRootAgeNum !== null && maxRootAgeNum > 0) {
+    if (maxRootAgeNum !== null && maxRootAgeNum >= 0) {
       optionLines.push(`    maxRootAgeSlots: ${maxRootAgeNum},`)
     }
     if (maxSubProofsNum !== null && maxSubProofsNum >= 1 && maxSubProofsNum <= 8) {
@@ -2158,7 +2179,9 @@ ${optionLines.join('\n')}
                             onChange={(e) => setHoldingsGateDomain(e.target.value)}
                             placeholder={`${sanitizedWorkerName}.<your-subdomain>.workers.dev`}
                           />
-                          {holdingsGateDomainWarning ? (
+                          {holdingsGateDomainError ? (
+                            <span className={styles.errorNote}>{holdingsGateDomainError}</span>
+                          ) : holdingsGateDomainWarning ? (
                             <span className={styles.warnNote}>{holdingsGateDomainWarning}</span>
                           ) : !holdingsGateDomain.trim() ? (
                             <span className={styles.fieldHint}>
@@ -2448,7 +2471,7 @@ ${optionLines.join('\n')}
                               className={`${styles.input} mono`}
                               value={holdingsGateMaxRootAgeSlots}
                               onChange={(e) => setHoldingsGateMaxRootAgeSlots(e.target.value)}
-                              placeholder="Optional (disabled by default, e.g. 500)"
+                              placeholder="Optional (0 = current slot only, e.g. 500)"
                             />
                             {holdingsGateMaxRootAgeError && (
                               <span className={styles.errorNote}>{holdingsGateMaxRootAgeError}</span>
@@ -2496,11 +2519,15 @@ ${optionLines.join('\n')}
                               className={`${styles.input} mono`}
                               value={holdingsGateVerifyPerIpPerMin}
                               onChange={(e) => setHoldingsGateVerifyPerIpPerMin(e.target.value)}
-                              placeholder="60"
+                              placeholder={`Default ${effectiveDefaultVerifyPerIp} (max(60, 2x rateLimitPerMin))`}
                             />
-                            {holdingsGateVerifyPerIpError && (
+                            {holdingsGateVerifyPerIpError ? (
                               <span className={styles.errorNote}>{holdingsGateVerifyPerIpError}</span>
-                            )}
+                            ) : !holdingsGateVerifyPerIpPerMin.trim() ? (
+                              <span className={styles.fieldHint}>
+                                Blank uses default {effectiveDefaultVerifyPerIp} attempts/min (max(60, 2x rateLimitPerMin)); 0 disables.
+                              </span>
+                            ) : null}
                           </label>
                           <label className={`${styles.checkRow} ${styles.fieldFull}`}>
                             <input

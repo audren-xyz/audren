@@ -27,7 +27,7 @@ const INSTRUCTIONS = [
     tag: '0x12',
     name: 'Deposit',
     summary:
-      'Unified entry for Native SOL (atomic SyncNative wrap into canonical WSOL vault ATA with optional DEPOSIT_FLAG_FEE_FROM_AMOUNT zero-dust sweep), Classic SPL, and Token-2022 (243,246 to 380,000 CU measured, 520k budget; Token-2022 Fee+Hook 620k budget; 0 ZK proof). Commits measured net vault balance delta, updates the unified H = 26 forest via radix-2^29 Poseidon2(t=3) plus incremental BLS12-381 A_global and parallel SHA-256 frontier, writes a 106 B memo plus on-chain 16 B MemoMeta, optionally stores a 1,120 B X-Wing capsule in KemEnvelopePage, and supports DEPOSIT_FLAG_SEPARATE_RENT_PAYER (0x10) and DEPOSIT_FLAG_DYNAMIC_MEMO (0x20, AUDQDYN1).',
+      'Unified entry for Native SOL (atomic SyncNative wrap into canonical WSOL vault ATA with optional DEPOSIT_FLAG_FEE_FROM_AMOUNT zero-dust sweep), Classic SPL, and Token-2022 (241k CU on 0-merge to 459k CU steady-state 1-merge, 466k CU with CoW stable_peaks snapshot, 520k budget; Token-2022 Fee+Hook 620k budget; 0 ZK proof). Commits measured net vault balance delta, updates the unified H = 26 forest via radix-2^29 Poseidon2(t=3) plus incremental BLS12-381 A_global and constant 14-level 4-ary SHA-256 frontier, writes a 106 B memo plus on-chain 16 B MemoMeta, optionally stores a 1,120 B X-Wing capsule in KemEnvelopePage, and supports DEPOSIT_FLAG_SEPARATE_RENT_PAYER (0x10) and DEPOSIT_FLAG_DYNAMIC_MEMO (0x20, AUDQDYN1).',
   },
   {
     tag: '0x13',
@@ -39,7 +39,7 @@ const INSTRUCTIONS = [
     tag: '0x14',
     name: 'Transact',
     summary:
-      '192 B BLS12-381 Groth16 (verified via native Solana BLS12-381 syscalls with exact 576 B GT check) 2-in/3-out spend across the unified H = 26 MASP proving against GlobalRootHistory. Full exits (output_mask == 0, read-only GlobalRootHistory avoiding root-history write-lock contention while still writing TreeState and NullifierPage, open during PAUSE_SOFT and halted only under PAUSE_HARD_FREEZE) measure 123,298 to 124,129 CU (200k budget); private 2-in/3-out transfers with up to 2 X-Wing 1,120 B capsules in a single Transaction v1 (<= 4,096 B) measure 143,780 to 520,000 CU (680k budget); SPL / WSOL unwrap withdrawals measure 185,000 to 590,000 CU (720k budget; Token-2022 + Hook 800k budget).',
+      '192 B BLS12-381 Groth16 (verified via native Solana BLS12-381 syscalls with exact 576 B GT check) 2-in/3-out spend across the unified H = 26 MASP proving against GlobalRootHistory. Full exits (output_mask == 0, read-only GlobalRootHistory avoiding root-history write-lock contention while still writing TreeState and NullifierPage, open during PAUSE_SOFT and halted only under PAUSE_HARD_FREEZE) measure 123k to 147k CU (200k budget); private 2-in/3-out transfers with up to 2 X-Wing 1,120 B capsules in a single Transaction v1 (<= 4,096 B) measure 144k CU (0-merge) and 372k to 402k CU in steady-state 1-merge (455k CU worst-case with 4 inline OpenPages, 680k base budget); SPL / WSOL unwrap withdrawals with change measure 387k to 395k CU steady-state (720k budget; Token-2022 + Hook 800k budget).',
   },
   {
     tag: '0x15',
@@ -663,12 +663,13 @@ export function ArchitectureExperience() {
                     outputs, and <code>ExecViaEscrow</code>) appends one domain-separated bundle into
                     the unified H = 26 Regular Redundant Binary Forest (<code>TreeState</code>, 52
                     peaks, 100,663,295 bundles), updates the incremental BLS12-381{' '}
-                    <code>A_global</code> accumulator and parallel 4-ary SHA-256 frontier in O(1)
-                    amortized work (1 to 26 Poseidon2 hashes, no multi-lane duplication), and updates{' '}
+                    <code>A_global</code> accumulator and constant 14-level 4-ary SHA-256 frontier in O(1)
+                    worst-case work (at most 1 on-chain Poseidon2 merge per append, no multi-lane duplication), and updates{' '}
                     <code>GlobalRootHistory</code> (<code>AUDQRT01</code>, 10,144 B: 104-entry{' '}
                     <code>slot_ring</code> + 44-entry <code>epoch_ring</code>) inline. Full exits (
-                    <code>output_mask == 0</code>) lock <code>GlobalRootHistory</code> read-only with
-                    zero global write-lock contention.
+                    <code>output_mask == 0</code>) lock <code>GlobalRootHistory</code> read-only
+                    (avoiding root-history write-lock contention while still writing{' '}
+                    <code>TreeState</code> and <code>RentVault</code>).
                   </li>
                   <li>
                     Mode 1 <code>SelectiveDisclosureProof</code> is a commitment preimage opening
@@ -767,7 +768,7 @@ export function ArchitectureExperience() {
                 <h2>Post-quantum security, clear boundaries, and what to do today.</h2>
               </div>
               <p>
-                Last reviewed: 2026-12-09. Hash-based note ownership, hybrid post-quantum
+                Last reviewed: 2026-12-10. Hash-based note ownership, hybrid post-quantum
                 confidentiality for supported recipient memos, and classical BLS12-381 spend
                 soundness. BLS12-381 is treated explicitly as an interim classical curve until
                 Solana L1 supports practical single-transaction post-quantum proof verification and

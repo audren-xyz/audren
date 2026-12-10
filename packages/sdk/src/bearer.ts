@@ -467,6 +467,21 @@ function decodeRawAudb1(rawToken: string): DecodedBearerNote {
   }
 }
 
+function isCanonicalIpv4(host: string): boolean {
+  const parts = host.split('.');
+  if (parts.length !== 4) return false;
+  for (const part of parts) {
+    if (!/^(?:0|[1-9][0-9]{0,2})$/.test(part)) return false;
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return false;
+  }
+  return true;
+}
+
+function isNumericTailLabel(label: string): boolean {
+  return /^[0-9]+$/.test(label) || /^0[xX][0-9a-fA-F]+$/.test(label);
+}
+
 function isValidHttpsHost(host: string): boolean {
   if (host.length === 0 || host.length > 253 || host.startsWith('.') || host.endsWith('.')) {
     return false;
@@ -475,7 +490,8 @@ function isValidHttpsHost(host: string): boolean {
     const inner = host.slice(1, -1);
     return inner.length > 0 && /^[0-9a-fA-F:.]+$/.test(inner);
   }
-  return host.split('.').every((label) => {
+  const labels = host.split('.');
+  const labelsOk = labels.every((label) => {
     return (
       label.length > 0 &&
       label.length <= 63 &&
@@ -484,6 +500,14 @@ function isValidHttpsHost(host: string): boolean {
       /^[a-zA-Z0-9-]+$/.test(label)
     );
   });
+  if (!labelsOk) return false;
+  // Claude R10 F1 / Codex R10 #16: Mirror Rust `is_valid_https_host` verbatim so numeric-tail
+  // hosts must be strict canonical dotted-quad IPv4 addresses (rejecting 1.2.3.256, 12345, 0177.0.0.1).
+  const last = labels[labels.length - 1] ?? '';
+  if (isNumericTailLabel(last)) {
+    return isCanonicalIpv4(host);
+  }
+  return true;
 }
 
 function isValidPort(port: string): boolean {

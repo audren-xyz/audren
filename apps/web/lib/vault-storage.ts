@@ -85,11 +85,30 @@ async function openVaultDb(): Promise<IDBDatabase | null> {
 
 let lastEnvelopeSavedAtMs = 0
 const lastRevisionByKey = new Map<string, number>()
+const SAVE_CLOCK_STORAGE_KEY = 'audren:v2:save-clock'
 
 function nextEnvelopeSavedAtMs(): number {
   const now = Date.now()
-  lastEnvelopeSavedAtMs = now > lastEnvelopeSavedAtMs ? now : lastEnvelopeSavedAtMs + 1
-  return lastEnvelopeSavedAtMs
+  let persisted = 0
+  try {
+    if (typeof window !== 'undefined' && 'localStorage' in window && window.localStorage) {
+      const raw = window.localStorage.getItem(SAVE_CLOCK_STORAGE_KEY)
+      const parsed = raw ? Number(raw) : 0
+      if (Number.isSafeInteger(parsed) && parsed > 0) persisted = parsed
+    }
+  } catch {
+    // ignore storage access failure
+  }
+  const next = Math.max(now, lastEnvelopeSavedAtMs + 1, persisted + 1)
+  lastEnvelopeSavedAtMs = next
+  try {
+    if (typeof window !== 'undefined' && 'localStorage' in window && window.localStorage) {
+      window.localStorage.setItem(SAVE_CLOCK_STORAGE_KEY, String(next))
+    }
+  } catch {
+    // ignore storage access failure
+  }
+  return next
 }
 
 interface EnvelopeOrder {
@@ -165,6 +184,10 @@ function writePersistedRevision(key: string, revision: number): void {
 
 const clearEpochByKey = new Map<string, number>()
 const walletClearGenByScope = new Map<string, number>()
+// Codex R10 #2: Monotonic per-slot save sequence assigned synchronously at save entry so an
+// older overlapping `saveEncryptedCompactStore` / `saveEncryptedMintMeta` whose async WebCrypto
+// or IndexedDB work finishes late can NEVER stamp a higher revision over a newer snapshot.
+const saveSeqBySlot = new Map<string, number>()
 
 function walletClearScopeKey(
   spendPkBytes: Uint8Array,
@@ -348,6 +371,8 @@ async function idbSet(
     clearEpoch?: number
     walletClearKey?: string
     walletClearGen?: number
+    saveSlot?: string
+    saveSeq?: number
   },
 ): Promise<IdbSetResult> {
   const expectedClearEpoch = options?.clearEpoch ?? (clearEpochByKey.get(key) ?? 0)
@@ -355,7 +380,10 @@ async function idbSet(
     (clearEpochByKey.get(key) ?? 0) !== expectedClearEpoch ||
     (options?.walletClearKey !== undefined &&
       options?.walletClearGen !== undefined &&
-      (walletClearGenByScope.get(options.walletClearKey) ?? 0) !== options.walletClearGen)
+      (walletClearGenByScope.get(options.walletClearKey) ?? 0) !== options.walletClearGen) ||
+    (options?.saveSlot !== undefined &&
+      options?.saveSeq !== undefined &&
+      (saveSeqBySlot.get(options.saveSlot) ?? 0) !== options.saveSeq)
   if (isStaleClear()) return { status: 'cleared' }
   const preFallbackVal = readLocalStorageRaw(key)
   const preFallbackOrder = extractEnvelopeOrder(preFallbackVal)
@@ -374,11 +402,17 @@ async function idbSet(
     if (options?.preserveRevision) {
       return { status: 'failed' }
     }
+    const latestLsOrder = extractEnvelopeOrder(readLocalStorageRaw(key))
+    const incomingOrder = extractEnvelopeOrder(value)
+    if (latestLsOrder.savedAtMs >= incomingOrder.savedAtMs && incomingOrder.savedAtMs > 0) {
+      return { status: 'newer_in_idb', value: readLocalStorageRaw(key) ?? '' }
+    }
     const nextRev =
       Math.max(
         lastRevisionByKey.get(key) ?? 0,
         readPersistedRevision(key),
         Math.max(0, preFallbackOrder.revision),
+        Math.max(0, latestLsOrder.revision),
       ) + 1
     const finalVal = stampEnvelopeRevision(value, nextRev)
     if (isStaleClear()) return { status: 'cleared' }
@@ -392,31 +426,6 @@ async function idbSet(
   let writtenOrder = extractEnvelopeOrder(value)
   let outcome: IdbSetResult = { status: 'written' }
   try {
-    if (!options?.preserveRevision) {
-      const preIdbVal = await readIdbRaw(db, key)
-      if (isStaleClear()) {
-        try {
-          db.close()
-        } catch {
-          // ignore
-        }
-        return { status: 'cleared' }
-      }
-      const preIdbOrder = extractEnvelopeOrder(preIdbVal)
-      const latestLsOrder = extractEnvelopeOrder(readLocalStorageRaw(key))
-      const nextRev =
-        Math.max(
-          lastRevisionByKey.get(key) ?? 0,
-          readPersistedRevision(key),
-          Math.max(0, preIdbOrder.revision),
-          Math.max(0, preFallbackOrder.revision),
-          Math.max(0, latestLsOrder.revision),
-        ) + 1
-      lastRevisionByKey.set(key, nextRev)
-      writePersistedRevision(key, nextRev)
-      finalVal = stampEnvelopeRevision(value, nextRev)
-      writtenOrder = extractEnvelopeOrder(finalVal)
-    }
     await new Promise<void>((resolve, reject) => {
       let settled = false
       const closeDb = () => {
@@ -441,37 +450,61 @@ async function idbSet(
       try {
         const tx = db.transaction(IDB_STORE, 'readwrite')
         const store = tx.objectStore(IDB_STORE)
-        if (options?.preserveRevision) {
-          // Claude R7 L2 / Codex R7 #5 & #6: Perform revision comparison and clear-epoch check
-          // atomically inside the SAME readwrite transaction so a delayed migration can NEVER
-          // overwrite a newer IndexedDB revision or resurrect a cleared cache.
-          const getReq = store.get(key)
-          getReq.onsuccess = () => {
-            if (isStaleClear()) {
-              outcome = { status: 'cleared' }
-              return
-            }
+        // Claude R7 L2 / Codex R7 #5 & #6 / Codex R10 #8: Always read current IndexedDB state and
+        // check `savedAtMs` / `revision` atomically inside the SAME readwrite transaction so a
+        // delayed save from another tab (or delayed migration) can NEVER overwrite a newer snapshot.
+        const getReq = store.get(key)
+        getReq.onsuccess = () => {
+          if (isStaleClear()) {
+            outcome = { status: 'cleared' }
+            return
+          }
+          const curRaw = typeof getReq.result === 'string' ? getReq.result : null
+          const curOrder = extractEnvelopeOrder(curRaw)
+          if (options?.preserveRevision) {
             const latestLs = readLocalStorageRawDetailed(key)
             if (latestLs.ok && latestLs.value === null) {
               outcome = { status: 'cleared' }
               return
             }
-            const curRaw = typeof getReq.result === 'string' ? getReq.result : null
-            if (curRaw !== null) {
-              const curOrder = extractEnvelopeOrder(curRaw)
-              if (compareEnvelopeOrder(curOrder, writtenOrder) >= 0) {
-                outcome = { status: 'newer_in_idb', value: curRaw }
-                return
-              }
+            if (curRaw !== null && compareEnvelopeOrder(curOrder, writtenOrder) >= 0) {
+              outcome = { status: 'newer_in_idb', value: curRaw }
+              return
             }
             store.put(finalVal, key)
+            return
           }
-        } else {
-          if (isStaleClear()) {
-            outcome = { status: 'cleared' }
-          } else {
-            store.put(finalVal, key)
+          const latestLsRaw = readLocalStorageRaw(key)
+          const latestLsOrder = extractEnvelopeOrder(latestLsRaw)
+          if (
+            curRaw !== null &&
+            writtenOrder.savedAtMs > 0 &&
+            curOrder.savedAtMs >= writtenOrder.savedAtMs
+          ) {
+            outcome = { status: 'newer_in_idb', value: curRaw }
+            return
           }
+          if (
+            latestLsRaw !== null &&
+            writtenOrder.savedAtMs > 0 &&
+            latestLsOrder.savedAtMs >= writtenOrder.savedAtMs
+          ) {
+            outcome = { status: 'newer_in_idb', value: latestLsRaw }
+            return
+          }
+          const nextRev =
+            Math.max(
+              lastRevisionByKey.get(key) ?? 0,
+              readPersistedRevision(key),
+              Math.max(0, curOrder.revision),
+              Math.max(0, preFallbackOrder.revision),
+              Math.max(0, latestLsOrder.revision),
+            ) + 1
+          lastRevisionByKey.set(key, nextRev)
+          writePersistedRevision(key, nextRev)
+          finalVal = stampEnvelopeRevision(value, nextRev)
+          writtenOrder = extractEnvelopeOrder(finalVal)
+          store.put(finalVal, key)
         }
         tx.oncomplete = succeed
         tx.onerror = () => fail(tx.error ?? new Error('IndexedDB transaction error'))
@@ -494,9 +527,24 @@ async function idbSet(
     if (options?.preserveRevision) {
       return { status: 'failed' }
     }
-    // Fall back to localStorage with the allocated monotonic `revision` so next reload reconciles forward.
+    // Fall back to localStorage with the allocated monotonic `revision` if not superseded by a newer save.
     try {
       if (typeof window !== 'undefined' && window.localStorage) {
+        const latestLsOrder = extractEnvelopeOrder(readLocalStorageRaw(key))
+        const incomingOrder = extractEnvelopeOrder(value)
+        if (latestLsOrder.savedAtMs >= incomingOrder.savedAtMs && incomingOrder.savedAtMs > 0) {
+          return { status: 'newer_in_idb', value: readLocalStorageRaw(key) ?? '' }
+        }
+        const nextRev =
+          Math.max(
+            lastRevisionByKey.get(key) ?? 0,
+            readPersistedRevision(key),
+            Math.max(0, preFallbackOrder.revision),
+            Math.max(0, latestLsOrder.revision),
+          ) + 1
+        lastRevisionByKey.set(key, nextRev)
+        writePersistedRevision(key, nextRev)
+        finalVal = stampEnvelopeRevision(value, nextRev)
         window.localStorage.setItem(key, finalVal)
         return { status: 'written' }
       }
@@ -672,6 +720,9 @@ export async function encryptCompactStoreEnvelope(
 ): Promise<string> {
   assertKeyBytes32(keys.spendPkBytes, 'spendPkBytes')
   assertKeyBytes32(keys.nkBytes, 'nkBytes')
+  // Codex R10 #8: Allocate cross-tab monotonic `savedAtMs` SYNCHRONOUSLY at capture entry before
+  // async WebCrypto work so an earlier slow encryption can never outrank a newer tab's save.
+  const savedAtMs = nextEnvelopeSavedAtMs()
   const iv = crypto.getRandomValues(new Uint8Array(12))
   const aesKey = await deriveStoreAesKey(keys.nkBytes, cluster, poolId, 'compact-store-key', [
     'encrypt',
@@ -697,7 +748,7 @@ export async function encryptCompactStoreEnvelope(
   }
   return JSON.stringify({
     kdf: COMPACT_STORE_KDF,
-    savedAtMs: nextEnvelopeSavedAtMs(),
+    savedAtMs,
     iv: toBase64(iv),
     ct: toBase64(new Uint8Array(ct)),
   })
@@ -832,6 +883,8 @@ export async function encryptMintMetaEnvelope(
 ): Promise<string> {
   assertKeyBytes32(keys.spendPkBytes, 'spendPkBytes')
   assertKeyBytes32(keys.nkBytes, 'nkBytes')
+  // Codex R10 #8: Allocate cross-tab monotonic `savedAtMs` SYNCHRONOUSLY at capture entry.
+  const savedAtMs = nextEnvelopeSavedAtMs()
   const iv = crypto.getRandomValues(new Uint8Array(12))
   const aesKey = await deriveStoreAesKey(keys.nkBytes, cluster, poolId, 'mint-meta-key', [
     'encrypt',
@@ -858,7 +911,7 @@ export async function encryptMintMetaEnvelope(
   return JSON.stringify({
     v: 2,
     kdf: COMPACT_STORE_KDF,
-    savedAtMs: nextEnvelopeSavedAtMs(),
+    savedAtMs,
     iv: toBase64(iv),
     ct: toBase64(new Uint8Array(ct)),
   })
@@ -945,16 +998,28 @@ export async function saveEncryptedMintMeta(
   walletScope = 'local',
 ): Promise<void> {
   if (typeof window === 'undefined') return
-  // Codex R8 #5: Capture synchronous wallet clear generation BEFORE awaiting AES-GCM encryption
-  // so an in-flight background save can NEVER commit after `clearEncryptedCompactStore`.
+  // Codex R8 #5 & R10 #2: Capture synchronous wallet clear generation AND per-slot save sequence
+  // BEFORE awaiting AES-GCM encryption so an in-flight older or pre-clear save can NEVER commit
+  // over a newer save or after `clearEncryptedCompactStore`.
   const wClearKey = walletClearScopeKey(keys.spendPkBytes, cluster, poolId, walletScope)
   const wClearGen = walletClearGenByScope.get(wClearKey) ?? 0
+  const saveSlot = `${wClearKey}:mints`
+  const mySaveSeq = (saveSeqBySlot.get(saveSlot) ?? 0) + 1
+  saveSeqBySlot.set(saveSlot, mySaveSeq)
+  const isSuperseded = (): boolean =>
+    (walletClearGenByScope.get(wClearKey) ?? 0) !== wClearGen ||
+    (saveSeqBySlot.get(saveSlot) ?? 0) !== mySaveSeq
   try {
     const payload = await encryptMintMetaEnvelope(keys, cluster, poolId, meta)
-    if ((walletClearGenByScope.get(wClearKey) ?? 0) !== wClearGen) return
+    if (isSuperseded()) return
     const key = await mintMetaKey(keys.spendPkBytes, cluster, poolId, walletScope)
-    if ((walletClearGenByScope.get(wClearKey) ?? 0) !== wClearGen) return
-    await idbSet(key, payload, { walletClearKey: wClearKey, walletClearGen: wClearGen })
+    if (isSuperseded()) return
+    await idbSet(key, payload, {
+      walletClearKey: wClearKey,
+      walletClearGen: wClearGen,
+      saveSlot,
+      saveSeq: mySaveSeq,
+    })
   } catch {
     // non-fatal
   }
@@ -970,12 +1035,23 @@ export async function saveEncryptedCompactStore(
   if (typeof window === 'undefined') return
   const wClearKey = walletClearScopeKey(keys.spendPkBytes, cluster, poolId, walletScope)
   const wClearGen = walletClearGenByScope.get(wClearKey) ?? 0
+  const saveSlot = `${wClearKey}:store`
+  const mySaveSeq = (saveSeqBySlot.get(saveSlot) ?? 0) + 1
+  saveSeqBySlot.set(saveSlot, mySaveSeq)
+  const isSuperseded = (): boolean =>
+    (walletClearGenByScope.get(wClearKey) ?? 0) !== wClearGen ||
+    (saveSeqBySlot.get(saveSlot) ?? 0) !== mySaveSeq
   try {
     const payload = await encryptCompactStoreEnvelope(keys, cluster, poolId, JSON.stringify(store.toJSON()))
-    if ((walletClearGenByScope.get(wClearKey) ?? 0) !== wClearGen) return
+    if (isSuperseded()) return
     const hashedKey = await hashedStoreKey(cluster, poolId, keys.spendPkBytes, walletScope)
-    if ((walletClearGenByScope.get(wClearKey) ?? 0) !== wClearGen) return
-    await idbSet(hashedKey, payload, { walletClearKey: wClearKey, walletClearGen: wClearGen })
+    if (isSuperseded()) return
+    await idbSet(hashedKey, payload, {
+      walletClearKey: wClearKey,
+      walletClearGen: wClearGen,
+      saveSlot,
+      saveSeq: mySaveSeq,
+    })
   } catch {
     // ignore storage quota errors
   }
@@ -995,10 +1071,12 @@ export async function clearEncryptedCompactStore(
       unavailableBackends: ['indexedDB', 'localStorage'],
     }
   }
-  // Codex R8 #5: Bump synchronous wallet clear generation BEFORE any async hash/delete work so
-  // concurrent in-flight saves started prior to Clear immediately abort before committing.
+  // Codex R8 #5 & R10 #2: Bump synchronous wallet clear generation AND save sequences BEFORE any
+  // async hash/delete work so concurrent in-flight saves immediately abort before committing.
   const wClearKey = walletClearScopeKey(spendPkBytes, cluster, poolId, walletScope)
   walletClearGenByScope.set(wClearKey, (walletClearGenByScope.get(wClearKey) ?? 0) + 1)
+  saveSeqBySlot.set(`${wClearKey}:store`, (saveSeqBySlot.get(`${wClearKey}:store`) ?? 0) + 1)
+  saveSeqBySlot.set(`${wClearKey}:mints`, (saveSeqBySlot.get(`${wClearKey}:mints`) ?? 0) + 1)
   const hashedKey = await hashedStoreKey(cluster, poolId, spendPkBytes, walletScope)
   const results = await Promise.all([
     idbDelete(hashedKey),

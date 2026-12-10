@@ -97,7 +97,22 @@ function normalizeTimeoutMs(raw: number | undefined, fallback: number): number {
   return Math.min(MAX_TIMEOUT_MS, Math.trunc(raw));
 }
 
-function normalizeHoldingsProofHeaderInput(raw: string): string {
+function normalizeHoldingsProofHeaderInput(raw: string | ThresholdBalanceProof): string {
+  if (typeof raw !== 'string') {
+    const encoded = encodeBalanceProofHeader(raw);
+    const decoded = decodeBalanceProofHeader(encoded);
+    if (
+      decoded.schema !== BALANCE_PROOF_SCHEMA ||
+      decoded.proofs.length === 0 ||
+      decoded.proofs.length > MAX_BALANCE_PROOF_SUB_PROOFS
+    ) {
+      throw new AudrenBalanceProofError(
+        'INVALID_FORMAT',
+        'holdingsProof must use audren-balance-proof/v2 with 1..=8 sub-proofs',
+      );
+    }
+    return encoded;
+  }
   const cleaned = sanitizeBalanceProofInputString(raw);
   if (!cleaned) {
     throw new AudrenBalanceProofError(
@@ -734,11 +749,7 @@ export class AudrenGatewayClient {
       merged.set('authorization', `Bearer ${bearerToken}`);
     }
     if (options?.holdingsProof !== undefined) {
-      const encoded =
-        typeof options.holdingsProof === 'string'
-          ? normalizeHoldingsProofHeaderInput(options.holdingsProof)
-          : encodeBalanceProofHeader(options.holdingsProof);
-      merged.set(BALANCE_PROOF_HTTP_HEADER, encoded);
+      merged.set(BALANCE_PROOF_HTTP_HEADER, normalizeHoldingsProofHeaderInput(options.holdingsProof));
     }
     const pairs: Array<readonly [string, string]> = [];
     merged.forEach((value, key) => {
@@ -979,11 +990,7 @@ export class AudrenGatewayClient {
       headers.delete(BALANCE_PROOF_HTTP_HEADER);
       omitHeaders = new Set([HOLDINGS_PROOF_HEADER_LOWER]);
     } else if (options?.holdingsProof !== undefined) {
-      const encoded =
-        typeof options.holdingsProof === 'string'
-          ? normalizeHoldingsProofHeaderInput(options.holdingsProof)
-          : encodeBalanceProofHeader(options.holdingsProof);
-      headers.set(BALANCE_PROOF_HTTP_HEADER, encoded);
+      headers.set(BALANCE_PROOF_HTTP_HEADER, normalizeHoldingsProofHeaderInput(options.holdingsProof));
     }
     const hasHeaders = Array.from(headers.keys()).length > 0;
     return {
@@ -1771,6 +1778,53 @@ export class AudrenGatewayClient {
           details: resp as unknown as Record<string, unknown>,
         },
       );
+    }
+    if (
+      typeof resp.relayerPubkey !== 'string' ||
+      resp.relayerPubkey.length === 0
+    ) {
+      throw new AudrenGatewayError('Gateway submit response omitted valid relayerPubkey', {
+        status: 502,
+        code: 'INVALID_SUBMIT_RESPONSE',
+        signature: resp.signature,
+        details: resp as unknown as Record<string, unknown>,
+      });
+    }
+    try {
+      if (base58Decode(resp.relayerPubkey, 64).byteLength !== 32) {
+        throw new Error('bad pubkey len');
+      }
+    } catch {
+      throw new AudrenGatewayError('Gateway submit response returned invalid relayerPubkey', {
+        status: 502,
+        code: 'INVALID_SUBMIT_RESPONSE',
+        signature: resp.signature,
+        details: resp as unknown as Record<string, unknown>,
+      });
+    }
+    if (
+      typeof resp.openedPagesCount !== 'number' ||
+      !Number.isInteger(resp.openedPagesCount) ||
+      resp.openedPagesCount < 0
+    ) {
+      throw new AudrenGatewayError('Gateway submit response returned invalid or missing openedPagesCount', {
+        status: 502,
+        code: 'INVALID_SUBMIT_RESPONSE',
+        signature: resp.signature,
+        details: resp as unknown as Record<string, unknown>,
+      });
+    }
+    if (
+      resp.feeMode !== 'self_paying' &&
+      resp.feeMode !== 'sponsored' &&
+      resp.feeMode !== 'exempt'
+    ) {
+      throw new AudrenGatewayError('Gateway submit response returned invalid or missing feeMode', {
+        status: 502,
+        code: 'INVALID_SUBMIT_RESPONSE',
+        signature: resp.signature,
+        details: resp as unknown as Record<string, unknown>,
+      });
     }
     return resp;
   }

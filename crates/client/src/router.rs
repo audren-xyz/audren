@@ -371,12 +371,17 @@ pub fn inspect_token2022_unsafe_self_pay(mint_data: &[u8]) -> bool {
     }
     let mut pos = TOKEN_2022_TLV_START;
     while pos < mint_data.len() {
-        if pos + 4 > mint_data.len() {
+        if pos + 2 > mint_data.len() {
             return true;
         }
         let ext_type = u16::from_le_bytes([mint_data[pos], mint_data[pos + 1]]);
+        // SPL Token-2022 uses a 2-byte `ExtensionType::Uninitialized` (`0x0000`) terminator
+        // (including 355 -> 357 byte Multisig::LEN padding in `adjust_len_for_multisig`).
         if ext_type == 0 {
             break;
+        }
+        if pos + 4 > mint_data.len() {
+            return true;
         }
         let ext_len = u16::from_le_bytes([mint_data[pos + 2], mint_data[pos + 3]]) as usize;
         let val_start = pos + 4;

@@ -939,13 +939,24 @@ export function planThresholdBalanceProof(
       };
     }
     let bestPair: { excess: bigint; i: number; j: number } | null = null;
-    for (let i = 0; i < asc.length; i++) {
-      for (let j = i + 1; j < asc.length; j++) {
-        const sum = asc[i]!.amount + asc[j]!.amount;
-        if (sum >= minThreshold) {
-          const excess = sum - minThreshold;
-          if (!bestPair || excess < bestPair.excess) bestPair = { excess, i, j };
+    // Codex R10 #15: Exact O(n) two-pointer scan on ascending-sorted notes finds the minimum-overshoot
+    // 2-note pair (with identical lexicographic (i, j) tie-breaking) without O(n^2) UI stalls.
+    let lo = 0;
+    let hi = asc.length - 1;
+    while (lo < hi) {
+      const sum = asc[lo]!.amount + asc[hi]!.amount;
+      if (sum >= minThreshold) {
+        const excess = sum - minThreshold;
+        if (
+          !bestPair ||
+          excess < bestPair.excess ||
+          (excess === bestPair.excess && (lo < bestPair.i || (lo === bestPair.i && hi < bestPair.j)))
+        ) {
+          bestPair = { excess, i: lo, j: hi };
         }
+        hi--;
+      } else {
+        lo++;
       }
     }
     if (bestPair) {

@@ -5230,6 +5230,249 @@ export function LiveWalletVault({
     }
   }
 
+  // Exact parity with Gateway v1 `pricing.ts:grossUpToken2022Amount` (2 hops)
+  const grossUpT22Fee = (
+    netRequired: bigint,
+    fee: Token2022TransferFee | null,
+  ): bigint => {
+    if (netRequired <= 0n || !fee || fee.bps <= 0n) return netRequired
+    const effectiveBps = fee.bps * 2n
+    if (effectiveBps >= 10_000n) return netRequired + 2n * fee.maxFee
+    const denom = 10_000n - effectiveBps
+    const byBps = (netRequired * 10_000n + denom - 1n) / denom
+    const byCap = netRequired + 2n * fee.maxFee
+    let gross = byBps < byCap ? byBps : byCap
+    const netAfter = (g: bigint): bigint => {
+      const afterOne = computeToken2022NetAmount(g, fee)
+      const singleFee = g > afterOne ? g - afterOne : 0n
+      const totalFee = singleFee * 2n
+      return g > totalFee ? g - totalFee : 0n
+    }
+    for (let i = 0; i < 6 && netAfter(gross) < netRequired; i++) {
+      gross += 1n
+    }
+    return gross
+  }
+
+  // Invert monotonic `grossUpT22Fee` so raw pre-gross-up floor/toll match Gateway `pricing.ts`
+  const invertGrossUpT22Fee = (
+    grossTarget: bigint,
+    fee: Token2022TransferFee | null,
+  ): bigint => {
+    if (grossTarget <= 0n || !fee || fee.bps <= 0n) return grossTarget
+    let lo = 0n
+    let hi = grossTarget
+    while (lo < hi) {
+      const mid = (lo + hi + 1n) >> 1n
+      if (grossUpT22Fee(mid, fee) <= grossTarget) {
+        lo = mid
+      } else {
+        hi = mid - 1n
+      }
+    }
+    return lo
+  }
+
+  // Codex R10 #5: Solve exact fixed point `netMax + fee(netMax) <= availableBudget` for
+  // input-side Swap / Kamino Max instead of subtracting the fee quoted at `grossQuotedAmount`
+  // (which over-deducts `fee(gross) - fee(net)` on percentage-priced gateways).
+  const solveInputSideMaxFromQuote = (
+    availableBudget: bigint,
+    grossQuotedAmount: bigint,
+    fq: {
+      billingMode?: string | null
+      relayerFee?: string | null
+      feeBps?: number | null
+      maxFeeBps?: number | null
+      minFlatFeeUnits?: string | null
+      feeTokenProgram?: string | null
+      feeMintTransferFee?: { bps?: unknown; maxFee?: unknown } | null
+    },
+    mintStr: string,
+  ): bigint => {
+    if (availableBudget <= 0n) return 0n
+    if (fq.billingMode !== 'self_paying') return availableBudget
+    const grossQuotedFee = parseBigIntSafe(fq.relayerFee || '0') ?? 0n
+    if (grossQuotedFee <= 0n) return availableBudget
+    const bps =
+      typeof fq.feeBps === 'number' && Number.isFinite(fq.feeBps)
+        ? BigInt(Math.max(0, Math.min(2_000, Math.trunc(fq.feeBps))))
+        : 0n
+    const rawTf = fq.feeMintTransferFee
+    const activeT22Fee: Token2022TransferFee | null =
+      fq.feeTokenProgram === TOKEN_2022_PROGRAM_ID &&
+      mintStr !== WSOL_MINT &&
+      rawTf &&
+      typeof rawTf === 'object' &&
+      typeof rawTf.bps === 'number' &&
+      Number.isInteger(rawTf.bps) &&
+      rawTf.bps >= 0 &&
+      rawTf.bps <= 10_000 &&
+      typeof rawTf.maxFee === 'string' &&
+      /^(?:0|[1-9]\d*)$/.test(rawTf.maxFee)
+        ? {
+            epoch: 0n,
+            bps: BigInt(rawTf.bps),
+            maxFee: BigInt(rawTf.maxFee),
+          }
+        : null
+    const grossMinFlat =
+      typeof fq.minFlatFeeUnits === 'string' && /^\d+$/.test(fq.minFlatFeeUnits)
+        ? BigInt(fq.minFlatFeeUnits)
+        : 0n
+    const rawMinFlat = invertGrossUpT22Fee(grossMinFlat, activeT22Fee)
+    const rawQuotedFee = invertGrossUpT22Fee(grossQuotedFee, activeT22Fee)
+    const bpsFeeAtGross = (grossQuotedAmount * bps) / 10_000n
+
+    let rawFlatToll = 0n
+    let rawBaseFloor = rawMinFlat
+    if (rawQuotedFee > rawMinFlat) {
+      const inferredToll = rawQuotedFee > bpsFeeAtGross ? rawQuotedFee - bpsFeeAtGross : 0n
+      if (rawMinFlat > 0n) {
+        rawFlatToll = inferredToll <= rawMinFlat ? inferredToll : rawMinFlat
+        rawBaseFloor = rawMinFlat - rawFlatToll
+      } else {
+        rawFlatToll = inferredToll
+        rawBaseFloor = 0n
+      }
+    }
+
+    const maxFeeBps: bigint | null =
+      typeof fq.maxFeeBps === 'number' && Number.isFinite(fq.maxFeeBps) && fq.maxFeeBps > 0
+        ? BigInt(Math.trunc(fq.maxFeeBps))
+        : null
+
+    const rawFeeFor = (cand: bigint): bigint => {
+      const pct = (cand * bps) / 10_000n
+      return (pct > rawBaseFloor ? pct : rawBaseFloor) + rawFlatToll
+    }
+    const grossFeeFor = (cand: bigint): bigint => grossUpT22Fee(rawFeeFor(cand), activeT22Fee)
+    const feeAcceptable = (cand: bigint): { ok: boolean; exceedsCap: boolean } => {
+      const rawFee = rawFeeFor(cand)
+      const grossFee = grossUpT22Fee(rawFee, activeT22Fee)
+      if (rawFee >= cand || grossFee >= cand) return { ok: false, exceedsCap: false }
+      if (maxFeeBps !== null) {
+        const cap = (cand * maxFeeBps) / 10_000n
+        if (rawFee > cap || grossFee > cap) return { ok: false, exceedsCap: true }
+      }
+      return { ok: true, exceedsCap: false }
+    }
+
+    let lo = 0n
+    let hi = availableBudget
+    while (lo < hi) {
+      const mid = (lo + hi + 1n) >> 1n
+      if (mid + grossFeeFor(mid) <= availableBudget) {
+        lo = mid
+      } else {
+        hi = mid - 1n
+      }
+    }
+    if (lo <= 0n) return 0n
+    // Codex R10 #6: Enforce Gateway `maxFeeBps` and `fee < amount` on the solved Swap/Kamino Max
+    // (including integer-floor step-down when `bps < maxFeeBps`) so Max never populates an
+    // unquotable amount (e.g. 90 with a 10-unit floor under a 10% cap where max allowed fee is 9).
+    const loCheck = feeAcceptable(lo)
+    if (loCheck.ok) return lo
+    if (loCheck.exceedsCap && bps > 0n && (maxFeeBps === null || bps < maxFeeBps)) {
+      const maxScan = 10_000n
+      for (let step = 1n; step <= maxScan && lo > step; step++) {
+        const cand = lo - step
+        if (feeAcceptable(cand).ok) return cand
+        if ((cand * bps) / 10_000n <= rawBaseFloor) break
+      }
+    }
+    return 0n
+  }
+
+  /**
+   * Find the largest candidate in `[1, availableBudget]` where `feeAcceptable(cand)` is FALSE
+   * (so a hybrid gateway with micro-subsidy sponsors it at zero fee). Returns `0n` if none exists.
+   */
+  const solveMaxSponsoredInputFromQuote = (
+    availableBudget: bigint,
+    grossQuotedAmount: bigint,
+    fq: {
+      billingMode?: string | null
+      relayerFee?: string | null
+      feeBps?: number | null
+      maxFeeBps?: number | null
+      minFlatFeeUnits?: string | null
+      feeTokenProgram?: string | null
+      feeMintTransferFee?: { bps?: unknown; maxFee?: unknown } | null
+    },
+    mintStr: string,
+  ): bigint => {
+    if (availableBudget <= 0n || fq.billingMode !== 'self_paying') return 0n
+    const grossQuotedFee = parseBigIntSafe(fq.relayerFee || '0') ?? 0n
+    if (grossQuotedFee <= 0n) return 0n
+    const bps =
+      typeof fq.feeBps === 'number' && Number.isFinite(fq.feeBps)
+        ? BigInt(Math.max(0, Math.min(2_000, Math.trunc(fq.feeBps))))
+        : 0n
+    const rawTf = fq.feeMintTransferFee
+    const activeT22Fee: Token2022TransferFee | null =
+      fq.feeTokenProgram === TOKEN_2022_PROGRAM_ID &&
+      mintStr !== WSOL_MINT &&
+      rawTf &&
+      typeof rawTf === 'object' &&
+      typeof rawTf.bps === 'number' &&
+      Number.isInteger(rawTf.bps) &&
+      rawTf.bps >= 0 &&
+      rawTf.bps <= 10_000 &&
+      typeof rawTf.maxFee === 'string' &&
+      /^(?:0|[1-9]\d*)$/.test(rawTf.maxFee)
+        ? { epoch: 0n, bps: BigInt(rawTf.bps), maxFee: BigInt(rawTf.maxFee) }
+        : null
+    const grossMinFlat =
+      typeof fq.minFlatFeeUnits === 'string' && /^\d+$/.test(fq.minFlatFeeUnits)
+        ? BigInt(fq.minFlatFeeUnits)
+        : 0n
+    const rawMinFlat = invertGrossUpT22Fee(grossMinFlat, activeT22Fee)
+    const rawQuotedFee = invertGrossUpT22Fee(grossQuotedFee, activeT22Fee)
+    const bpsFeeAtGross = (grossQuotedAmount * bps) / 10_000n
+    let rawFlatToll = 0n
+    let rawBaseFloor = rawMinFlat
+    if (rawQuotedFee > rawMinFlat) {
+      const inferredToll = rawQuotedFee > bpsFeeAtGross ? rawQuotedFee - bpsFeeAtGross : 0n
+      if (rawMinFlat > 0n) {
+        rawFlatToll = inferredToll <= rawMinFlat ? inferredToll : rawMinFlat
+        rawBaseFloor = rawMinFlat - rawFlatToll
+      } else {
+        rawFlatToll = inferredToll
+        rawBaseFloor = 0n
+      }
+    }
+    const maxFeeBps: bigint | null =
+      typeof fq.maxFeeBps === 'number' && Number.isFinite(fq.maxFeeBps) && fq.maxFeeBps > 0
+        ? BigInt(Math.trunc(fq.maxFeeBps))
+        : null
+    const isUnacceptable = (cand: bigint): boolean => {
+      const pct = (cand * bps) / 10_000n
+      const rawFee = (pct > rawBaseFloor ? pct : rawBaseFloor) + rawFlatToll
+      const grossFee = grossUpT22Fee(rawFee, activeT22Fee)
+      if (rawFee >= cand || grossFee >= cand) return true
+      if (maxFeeBps !== null) {
+        const cap = (cand * maxFeeBps) / 10_000n
+        if (rawFee > cap || grossFee > cap) return true
+      }
+      return false
+    }
+    if (isUnacceptable(availableBudget)) return availableBudget
+    if (!isUnacceptable(1n)) return 0n
+    let sLo = 1n
+    let sHi = availableBudget - 1n
+    while (sLo < sHi) {
+      const mid = (sLo + sHi + 1n) >> 1n
+      if (isUnacceptable(mid)) {
+        sLo = mid
+      } else {
+        sHi = mid - 1n
+      }
+    }
+    return isUnacceptable(sLo) ? sLo : 0n
+  }
+
   const handleClickMaxSwap = async () => {
     if (activeMintNotes.length === 0 || maxSpendableNotePair <= 0n) return
     const mySeq = ++maxSwapSeqRef.current
@@ -5274,9 +5517,45 @@ export function LiveWalletVault({
       }
       const resolvedDecimals = WELL_KNOWN_TOKENS[targetMint]?.decimals ?? activeMintDecimals
       hydrateMintMeta(fq.feeMint || targetMint, undefined, fq.feeTokenProgram)
-      const fee = BigInt(fq.relayerFee || '0')
-      const netMax = maxSpendableNotePair > fee ? maxSpendableNotePair - fee : 0n
-      setSwapAmount(formatUnitsExact(netMax, resolvedDecimals))
+      const netMax = solveInputSideMaxFromQuote(maxSpendableNotePair, maxSpendableNotePair, fq, targetMint)
+      if (netMax > 0n) {
+        setSwapAmount(formatUnitsExact(netMax, resolvedDecimals))
+      } else {
+        // Codex R10 #6: Balance after fee cannot satisfy Gateway's `maxFeeBps` / floor cap;
+        // probe the largest micro-subsidy candidate (e.g. 99 for 100 available with 10 floor / 10% cap).
+        const sponsoredCand = solveMaxSponsoredInputFromQuote(
+          maxSpendableNotePair,
+          maxSpendableNotePair,
+          fq,
+          targetMint,
+        )
+        if (sponsoredCand > 0n) {
+          try {
+            const fallbackFq = await client.getFeeQuote({
+              cluster: targetCluster,
+              op: 'exec_escrow',
+              mint: targetMint,
+              amount: sponsoredCand.toString(),
+              feeOnOutput: false,
+              outputCount: 1,
+              omitNf1: false,
+              ...(maxTargetProgramId ? { targetProgramId: maxTargetProgramId } : {}),
+              ...(pinnedRelayer ? { relayerPubkey: pinnedRelayer } : {}),
+            })
+            if (!isCurrent()) return
+            if (fallbackFq.billingMode === 'sponsored') {
+              setSwapAmount(formatUnitsExact(sponsoredCand, resolvedDecimals))
+              return
+            }
+          } catch {
+            // fall through to clear error
+          }
+        }
+        if (!isCurrent()) return
+        setErrorMsg(
+          'Spendable note balance is too small to satisfy this gateway fee floor under its maxFeeBps cap. Uncheck "Use Audren Gateway" for Direct Self-Pay or choose another gateway.',
+        )
+      }
     } catch {
       if (!isCurrent()) return
       setSwapAmount(formatUnitsExact(maxSpendableNotePair, activeMintDecimals))
@@ -5350,49 +5629,6 @@ export function LiveWalletVault({
       let finalFeeRecipient: string | null = null
       let netMax = maxSpendableNotePair
       const requiresWithdrawRecipientAta = !unwrapFlag && effectiveRelayedMissingAta > 0
-
-      // Exact parity with Gateway v1 `pricing.ts:grossUpToken2022Amount` (2 hops)
-      const grossUpT22Fee = (
-        netRequired: bigint,
-        fee: Token2022TransferFee | null,
-      ): bigint => {
-        if (netRequired <= 0n || !fee || fee.bps <= 0n) return netRequired
-        const effectiveBps = fee.bps * 2n
-        if (effectiveBps >= 10_000n) return netRequired + 2n * fee.maxFee
-        const denom = 10_000n - effectiveBps
-        const byBps = (netRequired * 10_000n + denom - 1n) / denom
-        const byCap = netRequired + 2n * fee.maxFee
-        let gross = byBps < byCap ? byBps : byCap
-        const netAfter = (g: bigint): bigint => {
-          const afterOne = computeToken2022NetAmount(g, fee)
-          const singleFee = g > afterOne ? g - afterOne : 0n
-          const totalFee = singleFee * 2n
-          return g > totalFee ? g - totalFee : 0n
-        }
-        for (let i = 0; i < 6 && netAfter(gross) < netRequired; i++) {
-          gross += 1n
-        }
-        return gross
-      }
-
-      // Invert monotonic `grossUpT22Fee` so raw pre-gross-up floor/toll match Gateway `pricing.ts`
-      const invertGrossUpT22Fee = (
-        grossTarget: bigint,
-        fee: Token2022TransferFee | null,
-      ): bigint => {
-        if (grossTarget <= 0n || !fee || fee.bps <= 0n) return grossTarget
-        let lo = 0n
-        let hi = grossTarget
-        while (lo < hi) {
-          const mid = (lo + hi + 1n) >> 1n
-          if (grossUpT22Fee(mid, fee) <= grossTarget) {
-            lo = mid
-          } else {
-            hi = mid - 1n
-          }
-        }
-        return lo
-      }
 
       const solveLocalFixedPoint = (
         rawFlatFloorUnits: bigint,
@@ -5477,10 +5713,45 @@ export function LiveWalletVault({
           return !feeAcceptable(sLo).ok ? { net: sLo, fee: 0n, selfPaying: false } : null
         }
 
+        // Codex R10 #6: If micro-subsidy is enabled and the full available balance itself triggers
+        // sponsorship (`!feeAcceptable(maxSpendableNotePair).ok`), the Gateway sponsors the ENTIRE
+        // `maxSpendableNotePair` at zero fee — strictly dominating any smaller self-paying `lo - k`!
+        if (canMicroSubsidize && !feeAcceptable(maxSpendableNotePair).ok) {
+          return { net: maxSpendableNotePair, fee: 0n, selfPaying: false }
+        }
+
         if (lo > 0n) {
           const check = feeAcceptable(lo)
+          let bestPaid: { net: bigint; fee: bigint; selfPaying: true } | null = null
           if (check.ok) {
-            return { net: lo, fee: check.grossFee, selfPaying: true }
+            bestPaid = { net: lo, fee: check.grossFee, selfPaying: true }
+          } else if (
+            // Codex R10 #3: Independent floor rounding of `floor(cand * bps / 10_000)` vs
+            // `floor(cand * maxFeeBps / 10_000)` can fail at `lo` by 1 unit while `lo - k` succeeds.
+            // Scan down to the next bps step (stopping as soon as `floorBps` hits `rawBaseFloor`).
+            check.exceedsCap &&
+            effectiveBps > 0n &&
+            (effectiveMaxFeeBps === null || effectiveBps < effectiveMaxFeeBps)
+          ) {
+            const maxScan = 10_000n
+            for (let step = 1n; step <= maxScan && lo > step; step++) {
+              const cand = lo - step
+              const c = feeAcceptable(cand)
+              if (c.ok) {
+                bestPaid = { net: cand, fee: c.grossFee, selfPaying: true }
+                break
+              }
+              if (floorBps(cand) <= rawBaseFloor) break
+            }
+          }
+          if (bestPaid) {
+            if (canMicroSubsidize) {
+              const sponsored = solveMaxSponsored(1n)
+              if (sponsored && sponsored.net > bestPaid.net) {
+                return sponsored
+              }
+            }
+            return bestPaid
           }
           if (!canMicroSubsidize) {
             return {
@@ -5647,11 +5918,15 @@ export function LiveWalletVault({
               ) {
                 inferredRawFlatToll = probeFeeTotalRaw - probeBpsFloor
               }
-            } else if (fqProbe.billingMode === 'sponsored' && !requiresWithdrawRecipientAta) {
-              // Codex R9 #6: Because `fee(x) / x` is monotonically non-increasing in `x`, a
-              // sponsored probe at `tollProbeAmount` proves every smaller withdrawal (e.g. hybrid
-              // schedule with `bps == maxFeeBps` plus additive flat toll / T22 gross-up or
-              // sponsorship hook) is sponsored at zero fee.
+            } else if (
+              fqProbe.billingMode === 'sponsored' &&
+              allowSponsoredMicroFallback &&
+              !requiresWithdrawRecipientAta &&
+              /micro-subsidy/i.test(fqProbe.reason ?? '')
+            ) {
+              // Codex R9 #6 + R10 #4 & #6: Only generalize a sponsored `tollProbeAmount` probe to
+              // smaller balances when the Gateway explicitly reports hybrid micro-subsidy — NEVER
+              // when a custom `onQuoteFee` hook sponsors only the large probe (including bps == maxFeeBps).
               probeSponsored = true
               probeSponsoredReason =
                 fqProbe.reason || 'Small action sponsored under relay rate limits.'
@@ -5672,11 +5947,7 @@ export function LiveWalletVault({
           }
         }
 
-        if (
-          probeSponsored &&
-          (maxSpendableNotePair <= probeAmountUsed ||
-            (effectiveMaxFeeBps !== null && effectiveFeeBps >= effectiveMaxFeeBps))
-        ) {
+        if (probeSponsored && maxSpendableNotePair <= probeAmountUsed) {
           netMax = maxSpendableNotePair
           finalFee = 0n
           finalBillingMode = 'sponsored'
@@ -10402,7 +10673,7 @@ export function LiveWalletVault({
         ...(pinned ? { relayerPubkey: pinned } : {}),
       })
       if (!isCurrent()) return
-      let totalFee = parseBigIntSafe(fq.relayerFee || '0') ?? 0n
+      let mergeFees = 0n
       // Account for shielded consolidation fees when > 2 notes must be merged on a paid gateway
       if (kaminoNotes.length > 2 && info?.relayerShieldedAddress) {
         try {
@@ -10418,13 +10689,55 @@ export function LiveWalletVault({
           if (!isCurrent()) return
           const perMergeFee =
             mergeFq.billingMode === 'self_paying' ? (parseBigIntSafe(mergeFq.relayerFee || '0') ?? 0n) : 0n
-          totalFee += perMergeFee * BigInt(kaminoNotes.length - 2)
+          mergeFees = perMergeFee * BigInt(kaminoNotes.length - 2)
         } catch {
           // ignore optional merge fee preview failure
         }
       }
-      const netMax = grossMax > totalFee ? grossMax - totalFee : 0n
-      setKaminoAmount(formatUnitsExact(netMax, 6))
+      const availableAfterMerges = grossMax > mergeFees ? grossMax - mergeFees : 0n
+      const netMax = solveInputSideMaxFromQuote(availableAfterMerges, grossMax, fq, kaminoInMint)
+      if (netMax > 0n) {
+        setKaminoAmount(formatUnitsExact(netMax, 6))
+      } else {
+        // Codex R10 #6: Probe the largest micro-subsidy candidate on hybrid gateways instead of setting an unquotable Max.
+        let sponsoredAmt: bigint | null = null
+        const sponsoredCand = solveMaxSponsoredInputFromQuote(
+          availableAfterMerges,
+          grossMax,
+          fq,
+          kaminoInMint,
+        )
+        if (sponsoredCand > 0n && info?.feeModel === 'hybrid') {
+          try {
+            const checkFq = await rc.getFeeQuote({
+              cluster: 'mainnet',
+              op: 'exec_escrow',
+              mint: kaminoInMint,
+              amount: sponsoredCand.toString(),
+              feeOnOutput: false,
+              outputCount: 1,
+              omitNf1: kaminoNotes.length === 1 && economyMode,
+              missingAtaCount: probedAtas.missingCount,
+              extraAtaMints: probedAtas.extraAtaMints,
+              targetProgramId,
+              ...(pinned ? { relayerPubkey: pinned } : {}),
+            })
+            if (!isCurrent()) return
+            if (checkFq.billingMode === 'sponsored') {
+              sponsoredAmt = sponsoredCand
+            }
+          } catch {
+            // fall through to clear error
+          }
+        }
+        if (sponsoredAmt !== null) {
+          setKaminoAmount(formatUnitsExact(sponsoredAmt, 6))
+        } else {
+          setErrorMsg(
+            'Spendable note balance is too small to satisfy this gateway fee floor under its maxFeeBps cap. Uncheck "Use Audren Gateway" for Direct Self-Pay or choose another gateway.',
+          )
+        }
+      }
     } catch {
       if (!isCurrent()) return
       const fallbackFee =

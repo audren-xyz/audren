@@ -1805,13 +1805,27 @@ async function sendAndConfirmV1(
       continue
     }
     const cur = st.value?.[0]
+    if (!cur || typeof cur !== 'object') continue
     const isConfirmed =
-      cur?.confirmationStatus === 'confirmed' || cur?.confirmationStatus === 'finalized'
-    if (isConfirmed && cur?.err) {
-      throw new Error(`Transaction failed on-chain: ${JSON.stringify(cur.err)}`)
+      cur.confirmationStatus === 'confirmed' || cur.confirmationStatus === 'finalized'
+    const hasErrField = Object.prototype.hasOwnProperty.call(cur, 'err')
+    if (hasErrField && cur.err !== null && cur.err !== undefined) {
+      if (isConfirmed) {
+        throw new Error(`Transaction failed on-chain: ${JSON.stringify(cur.err)}`)
+      }
+      continue
     }
-    if (isConfirmed) {
-      slot = cur.slot ?? 0
+    // Codex R10 #1: Require explicit `err === null` and a positive safe-integer `slot`
+    // before treating a confirmed status as succeeded (matching Gateway `confirmSignature`).
+    if (
+      isConfirmed &&
+      hasErrField &&
+      cur.err === null &&
+      typeof cur.slot === 'number' &&
+      Number.isSafeInteger(cur.slot) &&
+      cur.slot > 0
+    ) {
+      slot = cur.slot
       confirmed = true
       break
     }
@@ -3224,9 +3238,11 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
       continue
     }
     const cur = st.value?.[0]
+    if (!cur || typeof cur !== 'object') continue
     const isConfirmed =
-      cur?.confirmationStatus === 'confirmed' || cur?.confirmationStatus === 'finalized'
-    if (isConfirmed && cur?.err) {
+      cur.confirmationStatus === 'confirmed' || cur.confirmationStatus === 'finalized'
+    const hasErrField = Object.prototype.hasOwnProperty.call(cur, 'err')
+    if (isConfirmed && hasErrField && cur.err !== null && cur.err !== undefined) {
       let txLogs: string[] | undefined
       for (let attempt = 0; attempt < 2; attempt++) {
         if (attempt > 0) {
@@ -3267,8 +3283,17 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
         : `On-chain error: ${JSON.stringify(cur.err)}`
       return jsonResponse({ error: errMsg, signature }, 422)
     }
-    if (isConfirmed) {
-      slot = cur.slot ?? 0
+    // Codex R10 #1: Require explicit `err === null` and a positive safe-integer `slot`
+    // before treating a confirmed status as succeeded (matching Gateway `confirmSignature`).
+    if (
+      isConfirmed &&
+      hasErrField &&
+      cur.err === null &&
+      typeof cur.slot === 'number' &&
+      Number.isSafeInteger(cur.slot) &&
+      cur.slot > 0
+    ) {
+      slot = cur.slot
       confirmed = true
       break
     }

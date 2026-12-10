@@ -594,53 +594,142 @@ function validateAggregatorBaseUrl(raw: string, providerLabel: string): string {
   return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
 }
 
-function buildFetchSignal(signal?: AbortSignal, timeoutMs = 10_000): AbortSignal | undefined {
+interface ManagedFetchSignal {
+  signal: AbortSignal | undefined;
+  cleanup: () => void;
+}
+
+const NOOP_CLEANUP = (): void => {};
+
+function buildFetchSignal(signal?: AbortSignal, timeoutMs = 10_000): ManagedFetchSignal {
   const timeoutSignal =
     typeof AbortSignal !== 'undefined' &&
     typeof AbortSignal.timeout === 'function' &&
     timeoutMs > 0
       ? AbortSignal.timeout(timeoutMs)
       : undefined;
-  if (!signal) return timeoutSignal;
-  if (!timeoutSignal) return signal;
+  if (!signal) return { signal: timeoutSignal, cleanup: NOOP_CLEANUP };
+  if (!timeoutSignal) return { signal, cleanup: NOOP_CLEANUP };
   if (typeof AbortSignal.any === 'function') {
-    return AbortSignal.any([signal, timeoutSignal]);
+    return { signal: AbortSignal.any([signal, timeoutSignal]), cleanup: NOOP_CLEANUP };
   }
   const ctrl = new AbortController();
-  const forward = (src: AbortSignal): void => {
-    if (!ctrl.signal.aborted) ctrl.abort(src.reason);
+  const onCallerAbort = (): void => {
+    cleanup();
+    if (!ctrl.signal.aborted) ctrl.abort(signal.reason);
+  };
+  const onTimeoutAbort = (): void => {
+    cleanup();
+    if (!ctrl.signal.aborted) ctrl.abort(timeoutSignal.reason);
+  };
+  const cleanup = (): void => {
+    signal.removeEventListener('abort', onCallerAbort);
+    timeoutSignal.removeEventListener('abort', onTimeoutAbort);
   };
   if (signal.aborted) {
-    forward(signal);
-  } else if (timeoutSignal.aborted) {
-    forward(timeoutSignal);
-  } else {
-    signal.addEventListener('abort', () => forward(signal), { once: true });
-    timeoutSignal.addEventListener('abort', () => forward(timeoutSignal), { once: true });
+    ctrl.abort(signal.reason);
+    return { signal: ctrl.signal, cleanup: NOOP_CLEANUP };
   }
-  return ctrl.signal;
+  if (timeoutSignal.aborted) {
+    ctrl.abort(timeoutSignal.reason);
+    return { signal: ctrl.signal, cleanup: NOOP_CLEANUP };
+  }
+  signal.addEventListener('abort', onCallerAbort, { once: true });
+  timeoutSignal.addEventListener('abort', onTimeoutAbort, { once: true });
+  return { signal: ctrl.signal, cleanup };
+}
+
+function bindManagedResponse(res: Response, managed: ManagedFetchSignal): Response {
+  const signal = managed.signal;
+  if (!signal || managed.cleanup === NOOP_CLEANUP) {
+    return res;
+  }
+  const runBodyRead = async <T>(read: () => Promise<T>): Promise<T> => {
+    if (signal.aborted) {
+      await res.body?.cancel?.().catch(() => {});
+      managed.cleanup();
+      throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+    }
+    let onAbort: (() => void) | null = null;
+    try {
+      const abortPromise = new Promise<never>((_, reject) => {
+        onAbort = () => {
+          void res.body?.cancel?.().catch(() => {});
+          reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      });
+      return await Promise.race([read(), abortPromise]);
+    } finally {
+      if (onAbort) {
+        signal.removeEventListener('abort', onAbort);
+      }
+      managed.cleanup();
+    }
+  };
+  const rawBody = res.body;
+  const wrappedBody =
+    rawBody && typeof rawBody.cancel === 'function'
+      ? new Proxy(rawBody, {
+          get(target, prop) {
+            if (prop === 'cancel') {
+              return (reason?: unknown) => {
+                managed.cleanup();
+                return target.cancel(reason);
+              };
+            }
+            const val = Reflect.get(target, prop, target);
+            return typeof val === 'function' ? val.bind(target) : val;
+          },
+        })
+      : rawBody;
+  return new Proxy(res, {
+    get(target, prop) {
+      if (prop === 'text') return () => runBodyRead(() => target.text());
+      if (prop === 'json') return () => runBodyRead(() => target.json());
+      if (prop === 'arrayBuffer') return () => runBodyRead(() => target.arrayBuffer());
+      if (prop === 'body') return wrappedBody;
+      const val = Reflect.get(target, prop, target);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  });
 }
 
 async function safeAggregatorFetch(
   fetchImpl: typeof fetch,
   url: string,
-  init: RequestInit,
+  init: Omit<RequestInit, 'signal'> & { signal?: AbortSignal | ManagedFetchSignal },
   providerLabel: string,
 ): Promise<Response> {
-  const res = await fetchImpl(url, {
-    ...init,
-    // Cloudflare Workers (`workerd`) throws on `redirect: 'error'`; use `'manual'` and reject 3xx explicitly
-    redirect: 'manual',
-  });
-  if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
-    await res.body?.cancel?.().catch(() => {});
-    throw new Error(
-      res.type === 'opaqueredirect'
-        ? `${providerLabel} returned unexpected opaque HTTP redirect`
-        : `${providerLabel} returned unexpected HTTP ${res.status} redirect`,
-    );
+  const managed =
+    init.signal && typeof init.signal === 'object' && 'cleanup' in init.signal
+      ? init.signal
+      : { signal: init.signal, cleanup: NOOP_CLEANUP };
+  let handedOff = false;
+  try {
+    const res = await fetchImpl(url, {
+      ...init,
+      signal: managed.signal,
+      // Cloudflare Workers (`workerd`) throws on `redirect: 'error'`; use `'manual'` and reject 3xx explicitly
+      redirect: 'manual',
+    });
+    if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+      await res.body?.cancel?.().catch(() => {});
+      throw new Error(
+        res.type === 'opaqueredirect'
+          ? `${providerLabel} returned unexpected opaque HTTP redirect`
+          : `${providerLabel} returned unexpected HTTP ${res.status} redirect`,
+      );
+    }
+    // Codex R10 #14: Keep fallback abort listeners armed until the HTTP body is consumed or
+    // cancelled so stalled response bodies still honor the timeout on runtimes without `AbortSignal.any`.
+    handedOff = true;
+    return bindManagedResponse(res, managed);
+  } finally {
+    if (!handedOff) {
+      managed.cleanup();
+    }
   }
-  return res;
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -1196,6 +1285,14 @@ export function createJupiterSwapAdapter(config: JupiterAdapterConfig = {}): Swa
       const raw = first.data;
       const outBi = parsePositiveUintString(raw.outAmount);
       if (outBi === null) throw new Error('Jupiter returned invalid or zero outAmount');
+      if (raw.inAmount !== undefined) {
+        const inBi = parsePositiveUintString(raw.inAmount);
+        if (inBi === null || inBi.toString() !== req.amount) {
+          throw new Error(
+            `Jupiter returned mismatched inAmount (${String(raw.inAmount)} != requested ${req.amount})`,
+          );
+        }
+      }
 
       const routePlan = (Array.isArray(raw.routePlan) ? raw.routePlan : [])
         .filter((item): item is NonNullable<typeof item> => Boolean(item && typeof item === 'object'))
@@ -1505,6 +1602,8 @@ interface OkxSwapIxData {
   routerResult?: {
     toTokenAmount?: string;
     fromTokenAmount?: string;
+    fromToken?: { tokenContractAddress?: string };
+    toToken?: { tokenContractAddress?: string };
     priceImpactPercentage?: string;
     dexRouterList?: Array<Record<string, unknown> | null | undefined>;
   };
@@ -1722,11 +1821,27 @@ export function createOkxSwapAdapter(config: OkxAdapterConfig = {}): SwapAggrega
       }
 
       const feeApplied = Boolean(req.platformFeeBps && req.platformFeeBps > 0 && req.feeOwnerWallet);
+      // Codex R10 #5: Surface OKX's returned `fromTokenAmount` and token mints verbatim instead
+      // of echoing `req.*`, so mismatched provider quotes are rejected consistently.
+      const quotedInAmount =
+        rr.fromTokenAmount !== undefined && rr.fromTokenAmount !== null
+          ? String(rr.fromTokenAmount)
+          : req.amount;
+      const quotedInputMint =
+        typeof rr.fromToken?.tokenContractAddress === 'string' &&
+        rr.fromToken.tokenContractAddress.trim().length > 0
+          ? rr.fromToken.tokenContractAddress.trim()
+          : req.inputMint;
+      const quotedOutputMint =
+        typeof rr.toToken?.tokenContractAddress === 'string' &&
+        rr.toToken.tokenContractAddress.trim().length > 0
+          ? rr.toToken.tokenContractAddress.trim()
+          : req.outputMint;
       return {
         provider: 'okx',
-        inputMint: req.inputMint,
-        outputMint: req.outputMint,
-        inAmount: req.amount,
+        inputMint: quotedInputMint,
+        outputMint: quotedOutputMint,
+        inAmount: quotedInAmount,
         outAmount,
         otherAmountThreshold: minOut,
         slippageBps: req.slippageBps,
@@ -3410,8 +3525,10 @@ export class AudrenSwapRouter {
       req.escrowPubkey ??
       deriveEscrowPdaSync(req.poolId ?? 0, shardId, req.programId ?? AUDREN_PROGRAM_ID)
         .address;
+    const normalizedAmount = parsePositiveUintString(req.amount)!.toString();
     const baseAdapterReq: SwapAdapterQuoteRequest = {
       ...req,
+      amount: normalizedAmount,
       escrowPubkey,
       allowedRouterPrograms: req.allowedRouterPrograms ?? this.allowedRouterPrograms,
       allowUnverifiedRouter: req.allowUnverifiedRouter ?? this.allowUnverifiedRouter,
@@ -3440,6 +3557,17 @@ export class AudrenSwapRouter {
       const quote = await adapter.quote(adapterReq);
       if (parsePositiveUintString(quote.outAmount) === null) {
         throw new Error(`Aggregator "${chosen}" returned invalid non-positive outAmount`);
+      }
+      // Codex R10 #5: Apply the same inAmount and input/output mint invariants to explicit
+      // provider selection as automatic selection, using canonical numeric equality.
+      const quotedInBi = parsePositiveUintString(quote.inAmount);
+      if (quotedInBi === null || quotedInBi !== BigInt(adapterReq.amount)) {
+        throw new Error(
+          `Aggregator "${chosen}" returned mismatched inAmount (${String(quote.inAmount)} != requested ${adapterReq.amount})`,
+        );
+      }
+      if (quote.inputMint !== adapterReq.inputMint || quote.outputMint !== adapterReq.outputMint) {
+        throw new Error(`Aggregator "${chosen}" returned mismatched input/output mints`);
       }
       const badVenue =
         effectiveExcluded.length > 0 ? findExcludedCpiVenue(quote, effectiveExcluded) : null;
@@ -3496,6 +3624,26 @@ export class AudrenSwapRouter {
             provider: id,
             latencyMs: res.value.latencyMs,
             error: 'Aggregator returned invalid non-positive outAmount',
+          });
+          return;
+        }
+        const quotedInBi = parsePositiveUintString(res.value.inAmount);
+        if (quotedInBi === null || quotedInBi !== BigInt(entry.adapterReq.amount)) {
+          candidates.push({
+            provider: id,
+            latencyMs: res.value.latencyMs,
+            error: `Aggregator returned mismatched inAmount (${String(res.value.inAmount)} != requested ${entry.adapterReq.amount})`,
+          });
+          return;
+        }
+        if (
+          res.value.inputMint !== entry.adapterReq.inputMint ||
+          res.value.outputMint !== entry.adapterReq.outputMint
+        ) {
+          candidates.push({
+            provider: id,
+            latencyMs: res.value.latencyMs,
+            error: 'Aggregator returned mismatched input/output mints',
           });
           return;
         }

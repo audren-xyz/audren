@@ -447,7 +447,7 @@ export function DevnetDemoExperience() {
   const [sandboxMode3Verifying, setSandboxMode3Verifying] = useState(false)
   const [sandboxMode3Artifact, setSandboxMode3Artifact] = useState<SandboxMode3Artifact | null>(null)
   const [sandboxMode3Verdict, setSandboxMode3Verdict] = useState<{
-    kind: 'valid' | 'invalid'
+    kind: 'valid' | 'invalid' | 'error'
     detail: string
   } | null>(null)
   const [sandboxMode3Copied, setSandboxMode3Copied] = useState(false)
@@ -1378,11 +1378,14 @@ export function DevnetDemoExperience() {
         !Array.isArray(json.owners) ||
         json.owners.length !== json.accounts.length
       ) {
-        throw new Error(json.error ?? `Devnet RPC accounts proxy HTTP ${res.status}`)
+        throw new AudrenBalanceProofError(
+          'RPC_ERROR',
+          json.error ?? `Devnet RPC accounts proxy HTTP ${res.status}`,
+        )
       }
       const rootsB64 = json.accounts[0]
       if (!rootsB64 || json.owners[0] !== summary.programId) {
-        throw new Error('Devnet GlobalRootHistory account missing')
+        throw new AudrenBalanceProofError('RPC_ERROR', 'Devnet GlobalRootHistory account missing')
       }
       const cpLen = rpcSpec.checkpointPdas.length
       const checkpointsRaw = json.accounts
@@ -1404,6 +1407,9 @@ export function DevnetDemoExperience() {
       })
     } catch (err) {
       if (sandboxEpochRef.current === startEpoch) {
+        const isRpcFailure =
+          (err instanceof AudrenBalanceProofError && err.code === 'RPC_ERROR') ||
+          !(err instanceof AudrenBalanceProofError)
         const detail =
           err instanceof AudrenBalanceProofError && err.code === 'NOTE_SPENT'
             ? 'This sandbox note has already been spent on Devnet, so the proof no longer passes a live unspent check (double-spend protection worked!). Shield a fresh test note in Step 2 to generate a new live proof.'
@@ -1413,7 +1419,7 @@ export function DevnetDemoExperience() {
                 ? err.message
                 : String(err)
         setSandboxMode3Verdict({
-          kind: 'invalid',
+          kind: isRpcFailure ? 'error' : 'invalid',
           detail,
         })
       }
@@ -1944,7 +1950,9 @@ export function DevnetDemoExperience() {
                           >
                             {sandboxMode3Verdict.kind === 'valid'
                               ? `Valid · ${sandboxMode3Verdict.detail}`
-                              : `Rejected · ${sandboxMode3Verdict.detail}`}
+                              : sandboxMode3Verdict.kind === 'error'
+                                ? `Verification unavailable (RPC error) · ${sandboxMode3Verdict.detail}`
+                                : `Rejected · ${sandboxMode3Verdict.detail}`}
                           </div>
                         )}
                       </div>
@@ -2195,7 +2203,9 @@ export function DevnetDemoExperience() {
                               >
                                 {sandboxMode3Verdict.kind === 'valid'
                                   ? `Valid · ${sandboxMode3Verdict.detail}`
-                                  : `Rejected · ${sandboxMode3Verdict.detail}`}
+                                  : sandboxMode3Verdict.kind === 'error'
+                                    ? `Verification unavailable (RPC error) · ${sandboxMode3Verdict.detail}`
+                                    : `Rejected · ${sandboxMode3Verdict.detail}`}
                               </div>
                             )}
                           </div>

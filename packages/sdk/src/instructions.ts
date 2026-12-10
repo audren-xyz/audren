@@ -913,30 +913,52 @@ export function planAutoOpenPages(params: {
   );
 
   if (params.numBundles > 0) {
+    // Codex R10 #11: Simulate each sequential bundle append through the Regular Redundant Binary
+    // Forest digit state (matching `program/src/forest.rs:252-302`) so multi-bundle batches whose
+    // 2nd+ append carries at h=7 across a SubrootPage boundary emit the mandatory SubrootPage target.
     const srCap = BigInt(SUBROOTS_PER_PAGE);
-    const srSeq = params.tree.subrootCount / srCap;
-    const srSlot = params.tree.subrootCount % srCap;
-    let firstTwo = -1;
-    for (let h = 0; h < params.tree.digits.length; h++) {
-      if (params.tree.digits[h] === 2) {
-        firstTwo = h;
-        break;
+    const simDigits = Array.from(params.tree.digits);
+    let simSrCount = params.tree.subrootCount;
+    for (let step = 0; step < params.numBundles; step++) {
+      let firstTwo = -1;
+      for (let h = 0; h < simDigits.length; h++) {
+        if (simDigits[h] === 2) {
+          firstTwo = h;
+          break;
+        }
       }
+      if (firstTwo >= 0) {
+        simDigits[firstTwo] = 0;
+        if (firstTwo + 1 < simDigits.length) {
+          simDigits[firstTwo + 1] = (simDigits[firstTwo + 1] ?? 0) + 1;
+        }
+        if (firstTwo === 7) {
+          const srSeq = simSrCount / srCap;
+          const srSlot = simSrCount % srCap;
+          if (srSeq > 0n && srSlot === 0n) {
+            maybePush(
+              OPEN_PAGE_KIND_SUBROOT,
+              srSeq,
+              deriveSubrootPdaSync(poolId, srSeq, programId).address,
+              true,
+            );
+          }
+          simSrCount += 1n;
+        }
+      }
+      simDigits[0] = (simDigits[0] ?? 0) + 1;
     }
-    const emitsSubroot = firstTwo === 7;
-    if (srSeq > 0n && srSlot === 0n && emitsSubroot) {
+    // Codex R10 #4: Check proactive SubrootPage lookahead against the PRE-append
+    // `params.tree.subrootCount` (matching on-chain `program/src/lib.rs:596-597, 631-632`), NOT
+    // post-append `simSrCount`, so prepended `OpenPage(Subroot, curSeq + 1)` is never rejected
+    // with `PageSeqOutOfRange` at boundaries like `next_bundle = 73,343` (`subroot = 285`).
+    const curSrSeq = params.tree.subrootCount / srCap;
+    const curSrSlot = params.tree.subrootCount % srCap;
+    if (curSrSlot >= OPEN_PAGE_SUBROOT_LOOKAHEAD_SLOT) {
       maybePush(
         OPEN_PAGE_KIND_SUBROOT,
-        srSeq,
-        deriveSubrootPdaSync(poolId, srSeq, programId).address,
-        true,
-      );
-    }
-    if (srSlot >= OPEN_PAGE_SUBROOT_LOOKAHEAD_SLOT) {
-      maybePush(
-        OPEN_PAGE_KIND_SUBROOT,
-        srSeq + 1n,
-        deriveSubrootPdaSync(poolId, srSeq + 1n, programId).address,
+        curSrSeq + 1n,
+        deriveSubrootPdaSync(poolId, curSrSeq + 1n, programId).address,
         false,
       );
     }

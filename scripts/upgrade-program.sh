@@ -1487,9 +1487,9 @@ PY
     echo "4. Checking GitHub Release ${tag} (${REPO_URL}/releases/tag/${tag})..."
     local release_json
     release_json="$(gh_api_get "repos/${REPO_OWNER_NAME}/releases/tags/${tag}")"
-    python3 - "$release_json" "$status_json" "$ROOT" "$tag" <<'PY'
+    python3 - "$release_json" "$status_json" "$ROOT" "$tag" "$REPO_OWNER_NAME" <<'PY'
 import hashlib, json, pathlib, re, sys, urllib.request
-rel_raw, status_raw, root_str, tag = sys.argv[1:]
+rel_raw, status_raw, root_str, tag, repo_owner_name = sys.argv[1:]
 root = pathlib.Path(root_str)
 rel = json.loads(rel_raw)
 data = json.loads(status_raw)
@@ -1571,6 +1571,16 @@ for name, rel_path in metadata_files.items():
     )
     if tag_blob.returncode == 0 and tag_blob.stdout:
         accepted_shas.add(hashlib.sha256(tag_blob.stdout).hexdigest())
+    else:
+        # Codex R10 #29: Shallow checkouts without local git tags must still accept the exact
+        # immutable tagged file from GitHub instead of reporting false metadata drift against HEAD.
+        try:
+            tag_sha, _ = fetch_sha256_and_bytes(
+                f"https://raw.githubusercontent.com/{repo_owner_name}/refs/tags/{tag}/{rel_path}"
+            )
+            accepted_shas.add(tag_sha)
+        except Exception:
+            pass
     actual_sha, _ = fetch_sha256_and_bytes(assets[name])
     if actual_sha not in accepted_shas:
         sys.exit(f"Drift detected: downloaded Release {tag} asset {name} ({actual_sha}) != repo HEAD or immutable tag {tag} ({sorted(accepted_shas)})")
@@ -2294,8 +2304,10 @@ def verify_devnet_finalized_tx(
     ])
     if not tx or not isinstance(tx.get("meta"), dict):
         sys.exit(f"Error: Devnet smoke {label} ({sig}) not found at finalized commitment on Devnet.")
-    if tx["meta"].get("err") is not None:
-        sys.exit(f"Error: Devnet smoke {label} ({sig}) failed on-chain: {tx['meta']['err']}.")
+    if "err" not in tx["meta"] or tx["meta"]["err"] is not None:
+        sys.exit(
+            f"Error: Devnet smoke {label} ({sig}) failed or returned incomplete meta: {tx['meta'].get('err', '<missing err>')}."
+        )
     tx_slot = int(tx.get("slot", 0))
     if tx_slot < live_devnet_slot:
         sys.exit(

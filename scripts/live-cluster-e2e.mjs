@@ -34,12 +34,15 @@ import {
   ASSET_MODE_PUBLIC,
   AUDREN_PROGRAM_ID,
   BPF_LOADER_UPGRADEABLE_PROGRAM_ID,
+  BUNDLE_PAGE_LEN,
   CLASSIC_TOKEN_PROGRAM_ID,
   CU_LIMIT_ARCHIVE_ROOT,
   CU_LIMIT_INIT_POOL,
   CU_LIMIT_REGISTER_KEM_KEY,
   DEFAULT_ROOT_EPOCH_INTERVAL,
+  KEM_PAGE_LEN,
   MEMO_ENTRY_WIRE_LEN,
+  MEMO_PAGE_LEN,
   NF_PAGE_LEN,
   OPEN_PAGE_KIND_BUNDLE,
   OPEN_PAGE_KIND_KEM,
@@ -48,6 +51,8 @@ import {
   OPEN_PAGE_KIND_SIBLING,
   OPEN_PAGE_KIND_SUBROOT,
   ROOT_RING_SLOT,
+  SIBLING_PAGE_LEN,
+  SUBROOT_PAGE_LEN,
   TAG_OPEN_PAGE,
   TAG_TRANSACT,
   VK_ID_DEFAULT,
@@ -776,15 +781,41 @@ async function ensureGuards(poolState) {
   }
 }
 
-const PAGE_RENT_EXACT_BY_KIND = {
-  [OPEN_PAGE_KIND_BUNDLE]: 72_192_960n,
-  [OPEN_PAGE_KIND_SIBLING]: 72_192_960n,
-  [OPEN_PAGE_KIND_SUBROOT]: 72_192_960n,
-  [OPEN_PAGE_KIND_MEMO]: 69_297_600n,
-  [OPEN_PAGE_KIND_KEM]: 71_524_800n,
-  [OPEN_PAGE_KIND_NULLIFIER]: 68_184_000n,
+const PAGE_DATA_LEN_BY_KIND = {
+  [OPEN_PAGE_KIND_BUNDLE]: BUNDLE_PAGE_LEN,
+  [OPEN_PAGE_KIND_SIBLING]: SIBLING_PAGE_LEN,
+  [OPEN_PAGE_KIND_SUBROOT]: SUBROOT_PAGE_LEN,
+  [OPEN_PAGE_KIND_MEMO]: MEMO_PAGE_LEN,
+  [OPEN_PAGE_KIND_KEM]: KEM_PAGE_LEN,
+  [OPEN_PAGE_KIND_NULLIFIER]: NF_PAGE_LEN,
 };
-const RENT_VAULT_SENTINEL_RESERVE = 1_002_240n;
+const RENT_VAULT_SENTINEL_DATA_LEN = 16;
+const rentExemptCache = new Map();
+
+// Codex R10 #28: Compute exact Solana Rent sysvar minimum balance per page data length
+// (matching on-chain `Rent::get().minimum_balance(data_len)` to the lamport, e.g. 72,161,280
+// lamports for 10,240-byte pages) instead of hardcoded overestimates that skip funded rollovers.
+async function getRentExemptLamports(dataLen) {
+  if (rentExemptCache.has(dataLen)) return rentExemptCache.get(dataLen);
+  try {
+    const res = await rpc('getMinimumBalanceForRentExemption', [dataLen, { commitment: 'confirmed' }]);
+    let lamports = null;
+    if (typeof res === 'number' && Number.isSafeInteger(res) && res > 0) {
+      lamports = BigInt(res);
+    } else if (typeof res === 'string' && /^\d+$/.test(res)) {
+      const parsed = BigInt(res);
+      if (parsed > 0n) lamports = parsed;
+    }
+    if (lamports !== null) {
+      // Only cache live RPC responses; never pin a transient-fallback estimate for the rest of the run.
+      rentExemptCache.set(dataLen, lamports);
+      return lamports;
+    }
+  } catch {
+    // Fall back to baseline formula `(dataLen + 128) * 3480 * 2` without caching on transient RPC failure
+  }
+  return (BigInt(dataLen) + 128n) * 6_960n;
+}
 
 async function buildFundedAutoOpenPages(treeHeader, counts) {
   const candidates = planAutoOpenPages({
@@ -796,17 +827,21 @@ async function buildFundedAutoOpenPages(treeHeader, counts) {
   if (candidates.length === 0) return [];
   const rentVaultPda = deriveRentVaultPdaSync(0, PROGRAM_ID).address;
   const addrs = [rentVaultPda, ...candidates.map((c) => c.pda)];
-  const res = await rpc('getMultipleAccounts', [addrs, { encoding: 'base64', commitment: 'confirmed' }]);
+  const [res, sentinelReserve] = await Promise.all([
+    rpc('getMultipleAccounts', [addrs, { encoding: 'base64', commitment: 'confirmed' }]),
+    getRentExemptLamports(RENT_VAULT_SENTINEL_DATA_LEN),
+  ]);
   const vals = res?.value ?? [];
   const vaultLamports = BigInt(vals[0]?.lamports ?? 0);
-  let vaultAvail = vaultLamports > RENT_VAULT_SENTINEL_RESERVE ? vaultLamports - RENT_VAULT_SENTINEL_RESERVE : 0n;
+  let vaultAvail = vaultLamports > sentinelReserve ? vaultLamports - sentinelReserve : 0n;
   const out = [];
   for (let i = 0; i < candidates.length; i++) {
     const pageAcc = vals[i + 1];
     const pageDataLen = pageAcc?.data?.[0] ? Buffer.from(pageAcc.data[0], 'base64').length : 0;
     if (pageAcc && pageAcc.owner === PROGRAM_ID && pageDataLen >= 64) continue; // already initialized on-chain
     const c = candidates[i];
-    const pageRent = PAGE_RENT_EXACT_BY_KIND[c.pageKind] ?? 72_192_960n;
+    const targetDataLen = PAGE_DATA_LEN_BY_KIND[c.pageKind] ?? BUNDLE_PAGE_LEN;
+    const pageRent = await getRentExemptLamports(targetDataLen);
     if (!c.mandatory) {
       if (vaultAvail < pageRent) continue; // omit optional page if RentVault cannot subsidize it
       vaultAvail -= pageRent;
