@@ -1007,6 +1007,47 @@ function validateQuoteParams(req: SwapAdapterQuoteRequest): void {
   }
 }
 
+function validateQuotedSlippageAndMinOut(
+  providerLabel: string,
+  outBi: bigint,
+  reqSlippageBps: number,
+  rawSlippageBps: unknown,
+  rawThreshold: unknown,
+): { effectiveSlippageBps: number; thresholdBi: bigint } {
+  // Codex R13 #4 + R14 #1: Fail closed across ALL swap adapters if a provider widens `slippageBps`
+  // above the caller's request OR supplies an `otherAmountThreshold` below `floor(out * (10000 - slippageBps) / 10000)`.
+  let effectiveSlippageBps = reqSlippageBps;
+  if (rawSlippageBps !== undefined && rawSlippageBps !== null) {
+    const rawSlip =
+      typeof rawSlippageBps === 'number'
+        ? rawSlippageBps
+        : typeof rawSlippageBps === 'string' && /^\d+$/.test(rawSlippageBps.trim())
+          ? Number(rawSlippageBps.trim())
+          : NaN;
+    if (!Number.isInteger(rawSlip) || rawSlip < 0 || rawSlip > reqSlippageBps) {
+      throw new Error(
+        `${providerLabel} returned slippageBps (${String(rawSlippageBps)}) exceeding requested limit (${reqSlippageBps})`,
+      );
+    }
+    effectiveSlippageBps = rawSlip;
+  }
+  const exactFloor = (outBi * BigInt(10_000 - effectiveSlippageBps)) / 10_000n;
+  const requiredMinOut = exactFloor > 0n ? exactFloor : 1n;
+  if (rawThreshold !== undefined && rawThreshold !== null) {
+    const parsedThresh = parsePositiveUintString(rawThreshold);
+    if (parsedThresh === null || parsedThresh > outBi) {
+      throw new Error(`${providerLabel} returned invalid otherAmountThreshold`);
+    }
+    if (parsedThresh < requiredMinOut) {
+      throw new Error(
+        `${providerLabel} returned otherAmountThreshold (${parsedThresh.toString()}) below slippage minimum (${requiredMinOut.toString()})`,
+      );
+    }
+    return { effectiveSlippageBps, thresholdBi: parsedThresh };
+  }
+  return { effectiveSlippageBps, thresholdBi: requiredMinOut };
+}
+
 function isValidRouterInstruction(v: unknown): v is RouterSwapInstruction {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
   const ix = v as Record<string, unknown>;
@@ -1406,14 +1447,22 @@ export function createJupiterSwapAdapter(config: JupiterAdapterConfig = {}): Swa
           return { swapInfo: leg, percent: item.percent };
         });
 
+      const { effectiveSlippageBps, thresholdBi } = validateQuotedSlippageAndMinOut(
+        'Jupiter',
+        outBi,
+        req.slippageBps,
+        raw.slippageBps,
+        raw.otherAmountThreshold,
+      );
+
       return {
         provider: 'jupiter',
         inputMint: raw.inputMint ?? req.inputMint,
         outputMint: raw.outputMint ?? req.outputMint,
         inAmount: raw.inAmount ?? req.amount,
         outAmount: outBi.toString(),
-        otherAmountThreshold: raw.otherAmountThreshold ?? outBi.toString(),
-        slippageBps: raw.slippageBps ?? req.slippageBps,
+        otherAmountThreshold: thresholdBi.toString(),
+        slippageBps: effectiveSlippageBps,
         priceImpactPct: raw.priceImpactPct ?? null,
         platformFee: raw.platformFee?.amount
           ? {
@@ -1607,14 +1656,22 @@ export function createDFlowSwapAdapter(config: DFlowAdapterConfig = {}): SwapAgg
         return { swapInfo: info, percent: pct };
       });
 
+      const { effectiveSlippageBps, thresholdBi } = validateQuotedSlippageAndMinOut(
+        'DFlow',
+        outBi,
+        req.slippageBps,
+        raw.slippageBps,
+        raw.minOutAmount ?? raw.otherAmountThreshold,
+      );
+
       return {
         provider: 'dflow',
         inputMint: raw.inputMint ?? req.inputMint,
         outputMint: raw.outputMint ?? req.outputMint,
         inAmount: String(raw.inAmount ?? req.amount),
         outAmount: outBi.toString(),
-        otherAmountThreshold: String(raw.minOutAmount ?? raw.otherAmountThreshold ?? outBi.toString()),
-        slippageBps: raw.slippageBps ?? req.slippageBps,
+        otherAmountThreshold: thresholdBi.toString(),
+        slippageBps: effectiveSlippageBps,
         priceImpactPct: raw.priceImpactPct ?? null,
         platformFee: raw.platformFee?.amount
           ? {
@@ -2299,8 +2356,15 @@ export function createTitanSwapAdapter(config: TitanAdapterConfig = {}): SwapAgg
       }
       const { decoded, winnerKey, route, routeOut, swapIx } = chosen;
 
+      const { effectiveSlippageBps, thresholdBi } = validateQuotedSlippageAndMinOut(
+        'Titan',
+        routeOut,
+        req.slippageBps,
+        route.slippageBps,
+        undefined,
+      );
       const outAmount = routeOut.toString();
-      const minOut = ((routeOut * BigInt(10_000 - req.slippageBps)) / 10_000n).toString();
+      const minOut = thresholdBi.toString();
       const steps = Array.isArray(route.steps)
         ? route.steps.filter((s): s is NonNullable<typeof s> => Boolean(s && typeof s === 'object'))
         : [];
@@ -2341,7 +2405,7 @@ export function createTitanSwapAdapter(config: TitanAdapterConfig = {}): SwapAgg
         inAmount: String(route.inAmount ?? req.amount),
         outAmount,
         otherAmountThreshold: minOut,
-        slippageBps: route.slippageBps ?? req.slippageBps,
+        slippageBps: effectiveSlippageBps,
         platformFee: feeApplied
           ? {
               amount: ((routeOut * BigInt(req.platformFeeBps!)) / 10_000n).toString(),
@@ -2573,34 +2637,13 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
         });
 
       const feeObj = raw.fee ?? raw.platformFee;
-      // Codex R13 #4: Fail closed if Bedrock widens slippageBps beyond caller's requested limit or
-      // supplies a non-numeric/out-of-bounds otherAmountThreshold (preventing weakened price protection).
-      let effectiveSlippageBps = req.slippageBps;
-      if (raw.slippageBps !== undefined && raw.slippageBps !== null) {
-        const rawSlip =
-          typeof raw.slippageBps === 'number'
-            ? raw.slippageBps
-            : typeof raw.slippageBps === 'string' && /^\d+$/.test(raw.slippageBps.trim())
-              ? Number(raw.slippageBps.trim())
-              : NaN;
-        if (!Number.isInteger(rawSlip) || rawSlip < 0 || rawSlip > req.slippageBps) {
-          throw new Error(
-            `Bedrock returned slippageBps (${String(raw.slippageBps)}) exceeding requested limit (${req.slippageBps})`,
-          );
-        }
-        effectiveSlippageBps = rawSlip;
-      }
-      let thresholdBi: bigint;
-      if (raw.otherAmountThreshold !== undefined && raw.otherAmountThreshold !== null) {
-        const parsedThresh = parsePositiveUintString(raw.otherAmountThreshold);
-        if (parsedThresh === null || parsedThresh > outBi) {
-          throw new Error('Bedrock returned invalid otherAmountThreshold');
-        }
-        thresholdBi = parsedThresh;
-      } else {
-        const computedFloor = (outBi * BigInt(10_000 - effectiveSlippageBps)) / 10_000n;
-        thresholdBi = computedFloor > 0n ? computedFloor : 1n;
-      }
+      const { effectiveSlippageBps, thresholdBi } = validateQuotedSlippageAndMinOut(
+        'Bedrock',
+        outBi,
+        req.slippageBps,
+        raw.slippageBps,
+        raw.otherAmountThreshold,
+      );
       // Codex R12 #28 + R13 #4: Persist the validated `inAmount`, `otherAmountThreshold`, and
       // bounded `slippageBps` onto `rawQuote` so `swapInstructions` always enforces strict price protection.
       const rawWithParams: BedrockQuoteRaw = {
@@ -2673,6 +2716,16 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
         Number.isFinite(parsedSlippage) && parsedSlippage >= 0 && parsedSlippage <= 10_000
           ? Math.trunc(parsedSlippage)
           : 50;
+      const origOutBi = parsePositiveUintString(origRaw?.outAmount);
+      if (origOutBi !== null) {
+        const requiredOrigFloor = (origOutBi * BigInt(10_000 - slippageBps)) / 10_000n;
+        const effectiveFloor = requiredOrigFloor > 0n ? requiredOrigFloor : 1n;
+        if (origMinOut < effectiveFloor || origMinOut > origOutBi) {
+          throw new Error(
+            `Invalid Bedrock quoteResponse: otherAmountThreshold (${origMinOut.toString()}) outside slippage floor [${effectiveFloor.toString()}, ${origOutBi.toString()}]`,
+          );
+        }
+      }
       const savedParams = isPlainObject(origRaw?._audrenQuoteParams)
         ? origRaw._audrenQuoteParams
         : null;
@@ -3236,9 +3289,13 @@ export function createBloxrouteSwapAdapter(config: BloxrouteAdapterConfig = {}):
         if (inBi === null || outBi === null) {
           throw new Error('bloXroute returned invalid inputAmount or outputAmount');
         }
-        const fallbackMinOut = (outBi * BigInt(10_000 - req.slippageBps)) / 10_000n;
-        const parsedMinOut = parsePositiveUintString(decoded.outputAmountMin);
-        const minOutBi = parsedMinOut !== null && parsedMinOut <= outBi ? parsedMinOut : fallbackMinOut;
+        const { thresholdBi: minOutBi } = validateQuotedSlippageAndMinOut(
+          'bloXroute',
+          outBi,
+          req.slippageBps,
+          undefined,
+          decoded.outputAmountMin,
+        );
 
         if (!isValidRouterInstruction(decoded.swapInstruction)) {
           throw new Error('bloXroute returned missing or malformed swapInstruction');
@@ -3764,11 +3821,28 @@ export class AudrenSwapRouter {
       const entry = eligible[idx]!;
       const id = entry.key;
       if (res.status === 'fulfilled') {
-        if (parsePositiveUintString(res.value.outAmount) === null) {
+        const quotedOutBi = parsePositiveUintString(res.value.outAmount);
+        if (quotedOutBi === null) {
           candidates.push({
             provider: id,
             latencyMs: res.value.latencyMs,
             error: 'Aggregator returned invalid non-positive outAmount',
+          });
+          return;
+        }
+        try {
+          validateQuotedSlippageAndMinOut(
+            id,
+            quotedOutBi,
+            entry.adapterReq.slippageBps,
+            res.value.slippageBps,
+            res.value.otherAmountThreshold,
+          );
+        } catch (slipErr) {
+          candidates.push({
+            provider: id,
+            latencyMs: res.value.latencyMs,
+            error: slipErr instanceof Error ? slipErr.message : String(slipErr),
           });
           return;
         }

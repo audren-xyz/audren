@@ -3345,7 +3345,7 @@ test('R10 regressions: multi-bundle subroot carry (#11), Token-2022 357B Multisi
             outputMint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
             inAmount: '1000000',
             outAmount: '200000',
-            otherAmountThreshold: '198000',
+            otherAmountThreshold: '199000',
           }),
           { status: 200, headers: { 'content-type': 'application/json' } },
         ),
@@ -3457,7 +3457,7 @@ test('R10 regressions: multi-bundle subroot carry (#11), Token-2022 357B Multisi
           outputMint: usdcMint,
           inAmount: '500',
           outAmount: '2000',
-          otherAmountThreshold: '1980',
+          otherAmountThreshold: '1990',
         }),
         { status: 200, headers: { 'content-type': 'application/json' } },
       ),
@@ -3484,7 +3484,7 @@ test('R10 regressions: multi-bundle subroot carry (#11), Token-2022 357B Multisi
           outputMint: usdcMint,
           inAmount: '1000',
           outAmount: '2000',
-          otherAmountThreshold: '1980',
+          otherAmountThreshold: '1990',
         }),
         { status: 200, headers: { 'content-type': 'application/json' } },
       ),
@@ -3952,5 +3952,148 @@ test('R10 regressions: multi-bundle subroot carry (#11), Token-2022 357B Multisi
         }),
       /INVALID_SUBMIT_RESPONSE|slot|idempotentReplay/i,
     );
+  }
+
+  // R14-fix #1: All swap adapters MUST reject quoted otherAmountThreshold below caller's slippageBps floor
+  // AND server-widened slippageBps > req.slippageBps (outAmount=2000, slippageBps=10 => min floor = 1998).
+  const bedrockLowThreshRouter = new AudrenSwapRouter({
+    providers: ['bedrock'],
+    bedrock: { apiUrl: 'https://bedrock.example.test' },
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          inputMint: WSOL_MINT,
+          outputMint: usdcMint,
+          inAmount: '1000',
+          outAmount: '2000',
+          otherAmountThreshold: '1900',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+  });
+  await assert.rejects(
+    () =>
+      bedrockLowThreshRouter.quote({
+        provider: 'bedrock',
+        inputMint: WSOL_MINT,
+        outputMint: usdcMint,
+        amount: '1000',
+        slippageBps: 10,
+      }),
+    /otherAmountThreshold.*below.*slippage/i,
+    'R14-fix #1: Bedrock quote must reject explicit otherAmountThreshold 1900 < 1998',
+  );
+  // Also reject tampered Bedrock rawQuote passed directly to buildSwapInstructions
+  await assert.rejects(
+    () =>
+      bedrockSlippageRouter.buildSwapInstructions({
+        provider: 'bedrock',
+        quoteResponse: {
+          inputMint: WSOL_MINT,
+          outputMint: usdcMint,
+          inAmount: '1000',
+          outAmount: '2000',
+          slippageBps: 10,
+          otherAmountThreshold: '1900',
+        },
+        escrowPubkey: WSOL_MINT,
+      }),
+    /otherAmountThreshold.*(?:below.*slippage|outside slippage floor)/i,
+    'R14-fix #1: Bedrock buildSwapInstructions must reject tampered otherAmountThreshold 1900 < 1998',
+  );
+  for (const prov of ['jupiter', 'dflow']) {
+    const widenedRouter = new AudrenSwapRouter({
+      providers: [prov],
+      ...(prov === 'jupiter' ? { jupiter: { apiKey: 'test-key' } } : { dflow: { apiKey: 'test-key' } }),
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            inputMint: WSOL_MINT,
+            outputMint: usdcMint,
+            inAmount: '1000',
+            outAmount: '2000',
+            slippageBps: 500,
+            otherAmountThreshold: '1900',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+    });
+    await assert.rejects(
+      () =>
+        widenedRouter.quote({
+          provider: prov,
+          inputMint: WSOL_MINT,
+          outputMint: usdcMint,
+          amount: '1000',
+          slippageBps: 10,
+        }),
+      /exceeding requested limit|below.*slippage/i,
+      `R14-fix #1: ${prov} must reject echoed 500 bps / 1900 threshold against 10 bps request`,
+    );
+  }
+
+  // R14-fix #8: AudrenGatewayClient.getInfo() MUST reject empty or out-of-range uint32 allowedPoolIds
+  for (const badPools of [[], [0, 4294967296], [0, -1]]) {
+    const gwBadPools = new AudrenGatewayClient('https://gw.example.test', {
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            spec: 'audren-gateway/v1',
+            configured: true,
+            protocolVersion: 2,
+            cluster: 'devnet',
+            programId: AUDREN_PROGRAM_ID,
+            rootsPda: 'CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY',
+            allowedPoolIds: badPools,
+            relayerPubkey: WSOL_MINT,
+            feeOwner: WSOL_MINT,
+            feeModel: 'free',
+            acceptedFeeMints: [],
+            balanceSol: null,
+            lowBalance: false,
+            auth: { mode: 'none', required: false, infoRequiresAuth: false },
+            limits: {
+              maxBodyBytes: 65536,
+              maxTxOutflowLamports: '1000000000',
+              maxPriorityFeeLamports: '1000000',
+              sponsoredPerIpPerHour: 10,
+              sponsoredPerIpPerDay: 50,
+              sponsoredCooldownSec: 5,
+              selfPayPerIpPer10m: 40,
+            },
+            policy: {
+              geoRestricted: false,
+              screeningEnabled: false,
+              allowPublicOnboardingSubsidy: false,
+              allowMicroSubsidy: false,
+              allowedTargetPrograms: [],
+            },
+            capabilities: ['fee-quote', 'v1-tx', 'auto-open-page'],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+    });
+    await assert.rejects(() => gwBadPools.getInfo(), /allowedPoolIds/i);
+  }
+
+  // R14-fix #11 (Claude #1): Rust/TS ASCII whitespace parity on bearer claim URIs & tokens (reject BOM & U+0085)
+  for (const badBase of [
+    '\uFEFFhttps://example.test/claim',
+    'https://example.test/claim\uFEFF',
+    '\u0085https://example.test/claim',
+    'https://example.test/claim\u0085',
+  ]) {
+    assert.throws(() => buildBearerClaimUri(bTok, badBase), `R14-fix #11: must reject ${JSON.stringify(badBase)}`);
+  }
+  const canonicalBearerUri = buildBearerClaimUri(bTok, 'https://example.test/claim');
+  for (const badInput of [
+    `\uFEFF${bTok}`,
+    `${bTok}\uFEFF`,
+    `\u0085${bTok}`,
+    `${bTok}\u0085`,
+    `\uFEFF${canonicalBearerUri}`,
+    `\u0085${canonicalBearerUri}`,
+  ]) {
+    assert.throws(() => decodeBearerNote(badInput), `R14-fix #11: must reject ${JSON.stringify(badInput)}`);
   }
 });

@@ -1716,15 +1716,16 @@ const rpc = async (method, params) => {
   return body.result;
 };
 const FEATURE_GATE_PROGRAM_ID = 'Feature111111111111111111111111111111111111';
-// Canonical Agave v4.5.0 SIMD-0437 rent-reduction feature gates (in activation order) plus
-// SIMD-0438 reset safeguard (`agave-feature-set 4.5.0/src/lib.rs`).
+// Canonical Agave v4.5.0 SIMD-0437 rent-reduction feature gates plus SIMD-0438 reset safeguard
+// (`agave-feature-set 4.5.0/src/lib.rs`, `solana-runtime-4.5.0/src/bank.rs:6361-6403`).
+// `order` breaks same-epoch activation ties (lower SIMD-0437 tier wins; SIMD-0438 reset wins last).
 const SIMD_0437_TIERS = [
-  { lpb: 6_333n, pubkey: '4a6f7o7iTcA8hRDCrPLkSatnt5Ykxiu36wo5p1Tt12wC', isReset: false },
-  { lpb: 5_080n, pubkey: '61BtM7BkDEE8Yq5fskEVAQT9mYA8qCejJWoLe5apqg81', isReset: false },
-  { lpb: 2_575n, pubkey: 'rntCigrTppP5JdZz7K8TyN9sMzLdAcXp8SejYpVpX6D', isReset: false },
-  { lpb: 1_322n, pubkey: '4FHGMQnBFgEQWE9YVqPQq1gdNUNJGWUC2xkHRgaiQGx6', isReset: false },
-  { lpb: 696n, pubkey: '4u5Ax8mtSGzGSQsG1cX8XKpizhocnmUTTdZyuxUfKgME', isReset: false },
-  { lpb: 6_960n, pubkey: 'FKHykrPqQnrgc2NEmgRC3TTH62TAW7MkmHNmdcoL5CzM', isReset: true },
+  { order: 0, lpb: 6_333n, pubkey: '4a6f7o7iTcA8hRDCrPLkSatnt5Ykxiu36wo5p1Tt12wC' },
+  { order: 1, lpb: 5_080n, pubkey: '61BtM7BkDEE8Yq5fskEVAQT9mYA8qCejJWoLe5apqg81' },
+  { order: 2, lpb: 2_575n, pubkey: 'rntCigrTppP5JdZz7K8TyN9sMzLdAcXp8SejYpVpX6D' },
+  { order: 3, lpb: 1_322n, pubkey: '4FHGMQnBFgEQWE9YVqPQq1gdNUNJGWUC2xkHRgaiQGx6' },
+  { order: 4, lpb: 696n, pubkey: '4u5Ax8mtSGzGSQsG1cX8XKpizhocnmUTTdZyuxUfKgME' },
+  { order: 5, lpb: 6_960n, pubkey: 'FKHykrPqQnrgc2NEmgRC3TTH62TAW7MkmHNmdcoL5CzM' },
 ];
 const BASELINE_RENT_LPB = 6_960n;
 const fetchRentGateSnapshot = async () => {
@@ -1741,8 +1742,8 @@ const fetchRentGateSnapshot = async () => {
       const raw = Uint8Array.from(Buffer.from(acc.data[0], 'base64'));
       if (raw.length >= 9 && raw[0] === 1) {
         active.push({
+          order: SIMD_0437_TIERS[i].order,
           lpb: SIMD_0437_TIERS[i].lpb,
-          isReset: SIMD_0437_TIERS[i].isReset,
           activatedAt: readU64Le(raw, 1),
         });
       }
@@ -1751,19 +1752,22 @@ const fetchRentGateSnapshot = async () => {
   return { contextSlot, active };
 };
 const evalRentLpbAtSlot = (active, targetSlot) => {
-  // Mirrors Agave v4.5.0 / litesvm-0.18.0: apply active SIMD-0437 tiers in order, then SIMD-0438 reset last.
-  let lpb = BASELINE_RENT_LPB;
-  let resetActive = false;
+  // Exact Agave v4.5.0 `solana-runtime/src/bank.rs:6361-6403` activation-epoch semantics:
+  // the most recently activated gate (`activatedAt <= targetSlot`) wins, breaking same-epoch ties
+  // by canonical `order` (lowest SIMD-0437 tier, then SIMD-0438 reset safeguard).
+  let winner = null;
   for (const tier of active) {
     if (tier.activatedAt <= targetSlot) {
-      if (tier.isReset) {
-        resetActive = true;
-      } else {
-        lpb = tier.lpb;
+      if (
+        winner === null ||
+        tier.activatedAt > winner.activatedAt ||
+        (tier.activatedAt === winner.activatedAt && tier.order > winner.order)
+      ) {
+        winner = tier;
       }
     }
   }
-  return resetActive ? BASELINE_RENT_LPB : lpb;
+  return winner ? winner.lpb : BASELINE_RENT_LPB;
 };
 const getRentExemptFloor = async (dataLen) => {
   const raw = toExactBigInt(await rpc('getMinimumBalanceForRentExemption', [dataLen]), `rent(${dataLen})`);

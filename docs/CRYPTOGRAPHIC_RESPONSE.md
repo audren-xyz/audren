@@ -68,7 +68,7 @@
    Follow the **T1 vs. T3 Guardrail** in [Section 5](#5-threat-scenarios-operator-playbooks--stark-cutover-runbook): never pin `P-256` edge certs or restrict JWTs to `EdDSA`/`ES256` when responding to a 256-bit ECC advisory.
 3. **Isolate hot fee-payer float from accumulated fee revenue.**  
    Keep `RELAYER_SECRETS_JSON` funded only with operational SOL (`~0.15–0.25 SOL`), route revenue to a cold/hardware `FEE_OWNER_PUBKEY`, and use read-only `RELAYER_FVK_JSON` (zero spend capability) for shielded `cm2` fee verification (which decapsulates the `1,120 B` X-Wing capsule on `cm2` and rejects self-memos or dynamic memos).
-4. **Run `audren-xyz/gateway` (`audren-gateway/v1`, `@audren-xyz/gateway-core@2.0.13`).**  
+4. **Run `audren-xyz/gateway` (`audren-gateway/v1`, `@audren-xyz/gateway-core@2.0.14`).**  
    Audren Gateway enforces `audren_pq1_*` PDA allowlists, instruction tags `0x14`/`0x15` (rejecting all other tags), calibrated compute-unit caps (`<= 1,400,000 CU`), 2-capsule X-Wing `cm2` fee verification, and pre-flight `PAUSE_SOFT`/`PAUSE_HARD_FREEZE` + `VaultGuard` checks.
 
 ---

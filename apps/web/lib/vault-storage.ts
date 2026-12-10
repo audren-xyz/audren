@@ -298,23 +298,33 @@ function clearSeqStorageKey(key: string): string {
   return `${key}:clearSeq`
 }
 
-async function readIdbClearSeq(key: string): Promise<number | null> {
+// Codex R14 #6: Read BOTH `clearSeq` AND current envelope `revision` atomically inside one
+// readonly IndexedDB transaction at save entry so same-millisecond cross-tab saves with
+// localStorage disabled can distinguish sequential saves (accept!) from paused concurrent saves (reject!).
+async function readIdbStartState(key: string): Promise<{ clearSeq: number; revision: number } | null> {
   const db = await openVaultDb()
   if (!db) return null
   try {
-    return await new Promise<number>((resolve) => {
-      let seq = 0
+    return await new Promise<{ clearSeq: number; revision: number }>((resolve) => {
+      let clearSeq = 0
+      let revision = -1
       let settled = false
       const finish = () => {
         if (settled) return
         settled = true
-        resolve(seq)
+        resolve({ clearSeq, revision })
       }
       try {
         const tx = db.transaction(IDB_STORE, 'readonly')
-        const req = tx.objectStore(IDB_STORE).get(clearSeqStorageKey(key))
-        req.onsuccess = () => {
-          seq = parseClearClockValue(req.result)
+        const store = tx.objectStore(IDB_STORE)
+        const seqReq = store.get(clearSeqStorageKey(key))
+        seqReq.onsuccess = () => {
+          clearSeq = parseClearClockValue(seqReq.result)
+        }
+        const valReq = store.get(key)
+        valReq.onsuccess = () => {
+          const raw = typeof valReq.result === 'string' ? valReq.result : null
+          revision = extractEnvelopeOrder(raw).revision
         }
         tx.oncomplete = finish
         tx.onerror = finish
@@ -508,6 +518,8 @@ async function idbSet(
     preserveRevision?: boolean
     clearEpoch?: number
     expectedClearSeq?: number | null
+    expectedRevision?: number | null
+    expectedLsRevision?: number | null
     walletClearKey?: string
     walletClearGen?: number
     saveSlot?: string
@@ -541,14 +553,21 @@ async function idbSet(
     if (options?.preserveRevision) {
       return { status: 'failed' }
     }
-    const latestLsOrder = extractEnvelopeOrder(readLocalStorageRaw(key))
+    const latestLsRaw = readLocalStorageRaw(key)
+    const latestLsOrder = extractEnvelopeOrder(latestLsRaw)
     const incomingOrder = extractEnvelopeOrder(value)
     const persistedClear = readPersistedClearClock(key)
+    const expectedLsRev = options?.expectedLsRevision ?? preFallbackOrder.revision
     if (incomingOrder.savedAtMs > 0 && persistedClear > 0 && incomingOrder.savedAtMs <= persistedClear) {
       return { status: 'cleared' }
     }
-    if (latestLsOrder.savedAtMs >= incomingOrder.savedAtMs && incomingOrder.savedAtMs > 0) {
-      return { status: 'newer_in_idb', value: readLocalStorageRaw(key) ?? '' }
+    if (
+      latestLsRaw !== null &&
+      incomingOrder.savedAtMs > 0 &&
+      (latestLsOrder.savedAtMs > incomingOrder.savedAtMs ||
+        (latestLsOrder.savedAtMs === incomingOrder.savedAtMs && latestLsOrder.revision > expectedLsRev))
+    ) {
+      return { status: 'newer_in_idb', value: latestLsRaw }
     }
     const nextRev =
       Math.max(
@@ -639,18 +658,29 @@ async function idbSet(
           }
           const latestLsRaw = readLocalStorageRaw(key)
           const latestLsOrder = extractEnvelopeOrder(latestLsRaw)
-          if (
+          const expectedLsRev = options?.expectedLsRevision ?? preFallbackOrder.revision
+          // Codex R14 #6: Reject strictly newer `savedAtMs` unconditionally; on an exact same-ms
+          // tie (`curOrder.savedAtMs === writtenOrder.savedAtMs`), reject ONLY if another tab
+          // committed a higher `revision` AFTER this save sampled `expectedRevision` (or if
+          // `expectedRevision` was unavailable), so sequential cross-tab saves within the same
+          // millisecond with localStorage disabled are never dropped while concurrent races still fail closed.
+          const idbNewerSameMs =
             curRaw !== null &&
             writtenOrder.savedAtMs > 0 &&
-            curOrder.savedAtMs >= writtenOrder.savedAtMs
-          ) {
-            outcome = { status: 'newer_in_idb', value: curRaw }
+            (curOrder.savedAtMs > writtenOrder.savedAtMs ||
+              (curOrder.savedAtMs === writtenOrder.savedAtMs &&
+                (options?.expectedRevision === undefined ||
+                  options.expectedRevision === null ||
+                  curOrder.revision > options.expectedRevision)))
+          if (idbNewerSameMs) {
+            outcome = { status: 'newer_in_idb', value: curRaw! }
             return
           }
           if (
             latestLsRaw !== null &&
             writtenOrder.savedAtMs > 0 &&
-            latestLsOrder.savedAtMs >= writtenOrder.savedAtMs
+            (latestLsOrder.savedAtMs > writtenOrder.savedAtMs ||
+              (latestLsOrder.savedAtMs === writtenOrder.savedAtMs && latestLsOrder.revision > expectedLsRev))
           ) {
             outcome = { status: 'newer_in_idb', value: latestLsRaw }
             return
@@ -693,14 +723,21 @@ async function idbSet(
     // Fall back to localStorage with the allocated monotonic `revision` if not superseded by a newer save.
     try {
       if (typeof window !== 'undefined' && window.localStorage) {
-        const latestLsOrder = extractEnvelopeOrder(readLocalStorageRaw(key))
+        const latestLsRaw = readLocalStorageRaw(key)
+        const latestLsOrder = extractEnvelopeOrder(latestLsRaw)
         const incomingOrder = extractEnvelopeOrder(value)
         const persistedClear = readPersistedClearClock(key)
+        const expectedLsRev = options?.expectedLsRevision ?? preFallbackOrder.revision
         if (incomingOrder.savedAtMs > 0 && persistedClear > 0 && incomingOrder.savedAtMs <= persistedClear) {
           return { status: 'cleared' }
         }
-        if (latestLsOrder.savedAtMs >= incomingOrder.savedAtMs && incomingOrder.savedAtMs > 0) {
-          return { status: 'newer_in_idb', value: readLocalStorageRaw(key) ?? '' }
+        if (
+          latestLsRaw !== null &&
+          incomingOrder.savedAtMs > 0 &&
+          (latestLsOrder.savedAtMs > incomingOrder.savedAtMs ||
+            (latestLsOrder.savedAtMs === incomingOrder.savedAtMs && latestLsOrder.revision > expectedLsRev))
+        ) {
+          return { status: 'newer_in_idb', value: latestLsRaw }
         }
         const nextRev =
           Math.max(
@@ -1197,16 +1234,19 @@ export async function saveEncryptedMintMeta(
   saveSeqBySlot.set(saveSlot, mySaveSeq)
   const capturedSavedAtMs = nextEnvelopeSavedAtMs()
   const key = mintMetaKey(keys.spendPkBytes, cluster, poolId, walletScope)
+  const expectedLsRevision = extractEnvelopeOrder(readLocalStorageRaw(key)).revision
   const isSuperseded = (): boolean =>
     (walletClearGenByScope.get(wClearKey) ?? 0) !== wClearGen ||
     (saveSeqBySlot.get(saveSlot) ?? 0) !== mySaveSeq
   try {
-    const expectedClearSeq = await readIdbClearSeq(key)
+    const startState = await readIdbStartState(key)
     if (isSuperseded()) return
     const payload = await encryptMintMetaEnvelope(keys, cluster, poolId, meta, capturedSavedAtMs)
     if (isSuperseded()) return
     await idbSet(key, payload, {
-      expectedClearSeq,
+      expectedClearSeq: startState?.clearSeq ?? null,
+      expectedRevision: startState?.revision ?? null,
+      expectedLsRevision,
       walletClearKey: wClearKey,
       walletClearGen: wClearGen,
       saveSlot,
@@ -1232,11 +1272,12 @@ export async function saveEncryptedCompactStore(
   saveSeqBySlot.set(saveSlot, mySaveSeq)
   const capturedSavedAtMs = nextEnvelopeSavedAtMs()
   const hashedKey = hashedStoreKey(cluster, poolId, keys.spendPkBytes, walletScope)
+  const expectedLsRevision = extractEnvelopeOrder(readLocalStorageRaw(hashedKey)).revision
   const isSuperseded = (): boolean =>
     (walletClearGenByScope.get(wClearKey) ?? 0) !== wClearGen ||
     (saveSeqBySlot.get(saveSlot) ?? 0) !== mySaveSeq
   try {
-    const expectedClearSeq = await readIdbClearSeq(hashedKey)
+    const startState = await readIdbStartState(hashedKey)
     if (isSuperseded()) return
     const payload = await encryptCompactStoreEnvelope(
       keys,
@@ -1247,7 +1288,9 @@ export async function saveEncryptedCompactStore(
     )
     if (isSuperseded()) return
     await idbSet(hashedKey, payload, {
-      expectedClearSeq,
+      expectedClearSeq: startState?.clearSeq ?? null,
+      expectedRevision: startState?.revision ?? null,
+      expectedLsRevision,
       walletClearKey: wClearKey,
       walletClearGen: wClearGen,
       saveSlot,

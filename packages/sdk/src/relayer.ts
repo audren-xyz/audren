@@ -1078,7 +1078,10 @@ export class AudrenGatewayClient {
     }
     if (
       !Array.isArray(info.allowedPoolIds) ||
-      !info.allowedPoolIds.every((id) => typeof id === 'number' && Number.isInteger(id) && id >= 0)
+      info.allowedPoolIds.length === 0 ||
+      !info.allowedPoolIds.every(
+        (id) => typeof id === 'number' && Number.isInteger(id) && id >= 0 && id <= 0xffff_ffff,
+      )
     ) {
       throw new AudrenGatewayError('Gateway discovery response has invalid or missing allowedPoolIds', {
         status: 502,

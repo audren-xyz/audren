@@ -509,17 +509,26 @@ fn parse_host_and_port(auth: &str) -> Option<(&str, Option<&str>)> {
     }
 }
 
+/// Claude R14 #1 / Codex R14 #11: Strict ASCII whitespace trimming identical across Rust/Swift/Kotlin
+/// and TypeScript (eliminating JS `String.trim()` U+FEFF vs Rust `str::trim()` U+0085 divergence).
+fn trim_ascii_whitespace(s: &str) -> &str {
+    s.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'))
+}
+
 fn validate_bearer_claim_base_url(raw: &str) -> Result<(), ClientError> {
-    let trimmed = raw.trim();
+    let trimmed = trim_ascii_whitespace(raw);
     if trimmed.is_empty()
         || trimmed.contains('?')
         || trimmed.contains('#')
         || trimmed.contains('%')
         || trimmed.contains('\\')
         || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || trimmed
+            .chars()
+            .any(|c| matches!(c, '\u{0080}'..='\u{009F}' | '\u{FEFF}'))
     {
         return Err(ClientError::InvalidEncoding(
-            "bearer claim base URL must not contain whitespace, backslash, query, fragment, or percent-encoding",
+            "bearer claim base URL must not contain whitespace, control characters, backslash, query, fragment, or percent-encoding",
         ));
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -543,18 +552,18 @@ pub fn build_bearer_claim_uri(
     token: &str,
     base_url: Option<&str>,
 ) -> Result<String, ClientError> {
-    let decoded = decode_raw_audb1(token.trim())?;
+    let decoded = decode_raw_audb1(trim_ascii_whitespace(token))?;
     match base_url {
         None => Ok(format!("audren:claim#{}", decoded.token)),
         Some(raw) => {
             validate_bearer_claim_base_url(raw)?;
-            Ok(format!("{}#{}", raw.trim(), decoded.token))
+            Ok(format!("{}#{}", trim_ascii_whitespace(raw), decoded.token))
         }
     }
 }
 
 pub fn decode_bearer_note(input: &str) -> Result<DecodedBearerNote, ClientError> {
-    let trimmed = input.trim();
+    let trimmed = trim_ascii_whitespace(input);
     if trimmed.is_empty() {
         return Err(ClientError::InvalidEncoding("empty bearer input"));
     }
@@ -579,7 +588,7 @@ pub fn decode_bearer_note(input: &str) -> Result<DecodedBearerNote, ClientError>
         } else {
             validate_bearer_claim_base_url(before_hash)?;
         }
-        return decode_raw_audb1(frag.trim());
+        return decode_raw_audb1(trim_ascii_whitespace(frag));
     }
     decode_raw_audb1(trimmed)
 }
@@ -944,8 +953,22 @@ mod tests {
             "https://xn--vhk.example/claim",
             "https://xn--n3h.example/claim",
             "https://xn--ll-0ea.example/claim",
+            "\u{FEFF}https://example.test/claim",
+            "https://example.test/claim\u{FEFF}",
+            "\u{0085}https://example.test/claim",
+            "https://example.test/claim\u{0085}",
         ] {
             assert!(build_bearer_claim_uri(&token, Some(bad)).is_err(), "must reject {bad}");
+        }
+        for bad_tok in [
+            format!("\u{FEFF}{token}"),
+            format!("{token}\u{FEFF}"),
+            format!("\u{0085}{token}"),
+            format!("{token}\u{0085}"),
+            format!("\u{FEFF}{uri}"),
+            format!("\u{0085}{uri}"),
+        ] {
+            assert!(decode_bearer_note(&bad_tok).is_err(), "must reject non-ASCII whitespace/BOM bearer input");
         }
         assert!(build_bearer_claim_uri(&token, Some("https://[::1]/claim")).is_ok());
         assert!(build_bearer_claim_uri(&token, Some("https://192.0.2.1/claim")).is_ok());

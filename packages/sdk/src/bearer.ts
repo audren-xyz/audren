@@ -549,18 +549,24 @@ function parseHostAndPort(auth: string): { host: string; port?: string } | null 
   return { host: auth };
 }
 
+// Claude R14 #1 / Codex R14 #11: Strict ASCII whitespace trimming identical to Rust
+// `trim_ascii_whitespace` (eliminating JS U+FEFF vs Rust U+0085 divergence).
+function trimAsciiWhitespace(s: string): string {
+  return s.replace(/^[\t\n\v\f\r ]+|[\t\n\v\f\r ]+$/g, '');
+}
+
 function validateBearerClaimBaseUrl(raw: string): void {
-  const trimmed = raw.trim();
+  const trimmed = trimAsciiWhitespace(raw);
   if (
     trimmed.length === 0 ||
     trimmed.includes('?') ||
     trimmed.includes('#') ||
     trimmed.includes('%') ||
     trimmed.includes('\\') ||
-    /[\x00-\x20\x7f]/.test(trimmed)
+    /[\x00-\x20\x7f\u0080-\u009f\ufeff]/.test(trimmed)
   ) {
     throw new Error(
-      'bearer claim base URL must not contain whitespace, backslash, query, fragment, or percent-encoding',
+      'bearer claim base URL must not contain whitespace, control characters, backslash, query, fragment, or percent-encoding',
     );
   }
   const lower = asciiLowerCase(trimmed);
@@ -613,31 +619,31 @@ function validateBearerClaimBaseUrl(raw: string): void {
 
 /** Build a `#fragment`-only bearer claim URI (`audren:claim#<audb1...>` or `<https-base>#<audb1...>`). */
 export function buildBearerClaimUri(token: string, baseUrl?: string | null): string {
-  const decoded = decodeRawAudb1(token.trim());
+  const decoded = decodeRawAudb1(trimAsciiWhitespace(token));
   if (baseUrl === undefined || baseUrl === null) return `audren:claim#${decoded.token}`;
   validateBearerClaimBaseUrl(baseUrl);
-  return `${baseUrl.trim()}#${decoded.token}`;
+  return `${trimAsciiWhitespace(baseUrl)}#${decoded.token}`;
 }
 
 /** Decode a raw `audb1...` token or `#fragment`-only bearer claim URI (strictly rejects `?query`/`/path` leaks). */
 export function decodeBearerNote(input: string): DecodedBearerNote {
   if (typeof input !== 'string') throw new Error('bearer input must be a string');
-  const trimmed = input.trim();
+  const trimmed = trimAsciiWhitespace(input);
   if (!trimmed) throw new Error('empty bearer input');
-  const lower = trimmed.slice(0, 8).toLowerCase();
+  const lower = asciiLowerCase(trimmed.slice(0, 8));
   if (lower.startsWith('audren:') || lower.startsWith('https://') || lower.startsWith('http://')) {
     const hashIdx = trimmed.indexOf('#');
     if (hashIdx < 0) throw new Error('bearer claim URI must place audb1 strictly in #fragment');
     const beforeHash = trimmed.slice(0, hashIdx);
     const frag = trimmed.slice(hashIdx + 1);
     if (lower.startsWith('audren:')) {
-      if (beforeHash.toLowerCase() !== 'audren:claim') {
+      if (asciiLowerCase(beforeHash) !== 'audren:claim') {
         throw new Error('native bearer claim URI must use exact audren:claim#<audb1...> action');
       }
     } else {
       validateBearerClaimBaseUrl(beforeHash);
     }
-    return decodeRawAudb1(frag.trim());
+    return decodeRawAudb1(trimAsciiWhitespace(frag));
   }
   return decodeRawAudb1(trimmed);
 }
